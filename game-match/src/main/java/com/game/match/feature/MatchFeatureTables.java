@@ -4,6 +4,11 @@ import com.game.match.feature.pb.MatchBattleReportRow;
 import com.game.match.feature.pb.MatchBattleScriptLoadoutRow;
 import com.game.match.feature.pb.MatchBattleScriptReviewRow;
 import com.game.match.feature.pb.MatchBattleScriptRow;
+import com.game.match.feature.pb.MatchGrudgeAppliedRow;
+import com.game.match.feature.pb.MatchGrudgeLogRow;
+import com.game.match.feature.pb.MatchGrudgeRelationRow;
+import com.game.match.feature.pb.MatchJianghuDuelCooldownRow;
+import com.game.match.feature.pb.MatchJianghuDuelInvitationRow;
 import com.game.match.feature.pb.MatchPlayerBattleReportRow;
 import com.game.match.feature.pb.MatchRankedBattleRow;
 import com.game.match.feature.pb.MatchRankedFeaturedBuildRow;
@@ -59,6 +64,11 @@ public final class MatchFeatureTables {
     public static final String TOURNAMENT_CHEER = "match_tournament_cheer";
     public static final String TOURNAMENT_REWARD = "match_tournament_reward";
     public static final String TOURNAMENT_PREDICTION = "match_tournament_prediction";
+    public static final String JIANGHU_DUEL_INVITATION = "match_jianghu_duel_invitation";
+    public static final String JIANGHU_DUEL_COOLDOWN = "match_jianghu_duel_cooldown";
+    public static final String GRUDGE_RELATION = "match_grudge_relation";
+    public static final String GRUDGE_LOG = "match_grudge_log";
+    public static final String GRUDGE_APPLIED = "match_grudge_applied";
 
     public static final List<Message> PROTOTYPES = List.of(
             MatchBattleReportRow.getDefaultInstance(),
@@ -84,7 +94,12 @@ public final class MatchFeatureTables {
             MatchTournamentMatchGameRow.getDefaultInstance(),
             MatchTournamentCheerRow.getDefaultInstance(),
             MatchTournamentRewardRow.getDefaultInstance(),
-            MatchTournamentPredictionRow.getDefaultInstance());
+            MatchTournamentPredictionRow.getDefaultInstance(),
+            MatchJianghuDuelInvitationRow.getDefaultInstance(),
+            MatchJianghuDuelCooldownRow.getDefaultInstance(),
+            MatchGrudgeRelationRow.getDefaultInstance(),
+            MatchGrudgeLogRow.getDefaultInstance(),
+            MatchGrudgeAppliedRow.getDefaultInstance());
 
     @FunctionalInterface
     public interface SchemaSync {

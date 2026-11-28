@@ -4,11 +4,15 @@ import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
 import com.game.match.dispatch.MatchMethodHandler;
 import com.game.match.dispatch.MatchMethods;
-import com.game.proto.contracts.kafka.BattleResultEvent;
+import com.game.match.jianghu.JianghuDuelStore.CreateResult;
+import com.game.match.jianghu.JianghuDuelStore.CreateStatus;
+import com.game.match.jianghu.JianghuDuelStore.GrudgeApplyResult;
+import com.game.match.jianghu.JianghuDuelStore.InviteRecord;
 import com.game.proto.JianghuDuelBattleContext;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.chat.PublishSystemWorldNoticeRequest;
 import com.game.proto.chat.SystemWorldNoticeTemplate;
+import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.eBattleOutcome;
 import com.game.proto.match.ConfirmJianghuDuelMemberRequest;
 import com.game.proto.match.ConfirmJianghuDuelMemberResponse;
@@ -19,7 +23,6 @@ import com.game.proto.match.DismissJianghuGrudgeResponse;
 import com.game.proto.match.JianghuDuelInviteState;
 import com.game.proto.match.JianghuDuelInviteView;
 import com.game.proto.match.JianghuDuelMemberView;
-import com.game.proto.match.JianghuGrudgeBattleLogEntry;
 import com.game.proto.match.JianghuGrudgeEntry;
 import com.game.proto.match.JianghuWritTier;
 import com.game.proto.match.ListJianghuGrudgesRequest;
@@ -33,12 +36,11 @@ import com.game.table.JianghuRuleTable;
 import com.game.table.MatchErrorTip;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -46,10 +48,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 江湖恩怨与天墉生死状一期 match 侧领域服务（Java 双版对账，行为与 Go {@code go/match/internal/logic/jianghu_duel_logic.go} 严格一致）。
@@ -58,12 +63,14 @@ import java.util.function.Supplier;
  * <ul>
  *   <li>1V1 单人直发目标确认；2-5V2-5 两阶段全员 30 秒确认，任意队员拒绝/超时/变动整单 0 扣费作废；</li>
  *   <li>严守拉黑拦截、闭关免战开关（全员互为好友可绕过）、同目标 5 分钟冷却与单日 20 次未成局上限（成局返还次数）；</li>
+ *   <li>全部战书、冷却、每日计数与个人恩怨录经 {@link JianghuDuelStore} 落 SQL，开战 RPC 严守在锁/事务外执行；</li>
  *   <li>战果不触碰任何排位 Elo，按 {@code (player_id, owner_revision, peer_player_id)} 隔离个人恩怨录（至多 50 宿敌 × 20 战报），
- *       支持宿敌 ≥3 连胜 / 终结连胜高光全服播报与单向一笔勾销（再战自动重现）；</li>
- *   <li>异常作废 / 0 回合局普通战书 500 银两（{@link CurrencyType#CURRENCY_TYPE_GOLD} = 0）严格按 {@code duel_invite_id} 单次幂等邮件退还。</li>
+ *       支持宿敌 ≥3 连胜 / 终结连胜高光全服播报与单向一笔勾销（再战自动重现）。</li>
  * </ul>
  */
 public final class JianghuDuelService {
+
+    private static final Logger log = LoggerFactory.getLogger(JianghuDuelService.class);
 
     public static final int MAX_TEAM_SIZE = 5;
     public static final int MAX_RIVALS = 50;
@@ -148,106 +155,23 @@ public final class JianghuDuelService {
         }
     }
 
-    private static final class InviteRecord {
-        long duelInviteId;
-        JianghuWritTier writTier;
-        int teamSize;
-        JianghuDuelInviteState state;
-        long challengerCaptainId;
-        long targetCaptainId;
-        long sideAGuildId;
-        String sideAGuildName;
-        long sideBGuildId;
-        String sideBGuildName;
-        final List<JianghuDuelMemberView.Builder> challengers = new ArrayList<>();
-        final List<JianghuDuelMemberView.Builder> targets = new ArrayList<>();
-        long createdAtMs;
-        long expiresAtMs;
-        long confirmDeadlineMs;
-        long battleId;
-
-        JianghuDuelInviteView toView(long nowMs) {
-            JianghuDuelInviteView.Builder b = JianghuDuelInviteView.newBuilder()
-                    .setDuelInviteId(duelInviteId)
-                    .setWritTier(writTier)
-                    .setTeamSize(teamSize)
-                    .setState(state)
-                    .setChallengerCaptainId(challengerCaptainId)
-                    .setChallengerCaptainName(captainName(challengers, challengerCaptainId))
-                    .setTargetCaptainId(targetCaptainId)
-                    .setTargetCaptainName(captainName(targets, targetCaptainId))
-                    .setSideAGuildId(sideAGuildId)
-                    .setSideAGuildName(sideAGuildName == null ? "" : sideAGuildName)
-                    .setSideBGuildId(sideBGuildId)
-                    .setSideBGuildName(sideBGuildName == null ? "" : sideBGuildName)
-                    .setCreatedAtMs(createdAtMs)
-                    .setExpiresAtMs(expiresAtMs)
-                    .setConfirmDeadlineMs(confirmDeadlineMs)
-                    .setBattleId(battleId)
-                    .setServerTimeMs(nowMs);
-            for (JianghuDuelMemberView.Builder m : challengers) {
-                b.addChallengerMembers(m.build());
-            }
-            for (JianghuDuelMemberView.Builder m : targets) {
-                b.addTargetMembers(m.build());
-            }
-            return b.build();
-        }
-
-        private static String captainName(List<JianghuDuelMemberView.Builder> list, long captainId) {
-            for (JianghuDuelMemberView.Builder m : list) {
-                if (m.getPlayerId() == captainId && !m.getName().isEmpty()) {
-                    return m.getName();
-                }
-            }
-            return "道友" + Long.toUnsignedString(captainId);
-        }
-    }
-
-    private record GrudgeKey(long playerId, long ownerRevision, long peerPlayerId) {
-    }
-
-    private static final class GrudgeState {
-        final long peerPlayerId;
-        String peerName;
-        int wins;
-        int losses;
-        int draws;
-        int winStreak;
-        int loseStreak;
-        long lastBattleMs;
-        boolean dismissed;
-        final List<JianghuGrudgeBattleLogEntry> logs = new ArrayList<>();
-
-        GrudgeState(long peerPlayerId, String peerName) {
-            this.peerPlayerId = peerPlayerId;
-            this.peerName = peerName;
-        }
-    }
-
-    private record CooldownKey(long challengerId, long targetId) {
-    }
-
-    private static final class DailyCounter {
-        int dayKey;
-        int unmatchedCount;
-    }
-
     private final Supplier<JianghuRuleTable> ruleSupplier;
     private final Ports ports;
+    private final JianghuDuelStore store;
     private final LongSupplier clockMs;
     private final LongSupplier idGenerator;
-    private final Object stateLock = new Object();
-    private final Map<Long, InviteRecord> invites = new HashMap<>();
-    private final Map<CooldownKey, Long> sameTargetCooldownUntil = new HashMap<>();
-    private final Map<Long, DailyCounter> dailyCounters = new HashMap<>();
-    private final Map<GrudgeKey, GrudgeState> grudges = new HashMap<>();
-    private final Set<Long> appliedBattleIds = ConcurrentHashMap.newKeySet();
 
+    /** 纯内存默认构造（仅用于无库单测）；生产装配请使用带 {@link JianghuDuelStore} 的 5 参构造。 */
     public JianghuDuelService(Supplier<JianghuRuleTable> ruleSupplier, Ports ports,
                               LongSupplier clockMs, LongSupplier idGenerator) {
+        this(ruleSupplier, ports, JianghuDuelStore.inMemory(), clockMs, idGenerator);
+    }
+
+    public JianghuDuelService(Supplier<JianghuRuleTable> ruleSupplier, Ports ports,
+                              JianghuDuelStore store, LongSupplier clockMs, LongSupplier idGenerator) {
         this.ruleSupplier = Objects.requireNonNull(ruleSupplier, "ruleSupplier");
         this.ports = Objects.requireNonNull(ports, "ports");
+        this.store = Objects.requireNonNull(store, "store");
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.idGenerator = idGenerator != null ? idGenerator : new AtomicLong(1000L)::incrementAndGet;
     }
@@ -331,69 +255,61 @@ public final class JianghuDuelService {
         GuildSummary guildB = ports.pureGuildOf(sideB);
         long nowMs = clockMs.getAsLong();
 
-        synchronized (stateLock) {
-            CooldownKey cdKey = new CooldownKey(callerId, targetId);
-            if (sameTargetCooldownUntil.getOrDefault(cdKey, 0L) > nowMs) {
+        long inviteId = idGenerator.getAsLong();
+        if (inviteId == 0L) {
+            return CreateJianghuDuelInviteResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
+        }
+        InviteRecord rec = new InviteRecord();
+        rec.duelInviteId = inviteId;
+        rec.writTier = tier;
+        rec.teamSize = sideA.size();
+        rec.challengerCaptainId = callerId;
+        rec.targetCaptainId = targetId;
+        rec.challengerAccount = session.getAccount();
+        rec.challengerRevision = session.getOwnerRevision();
+        rec.sideAGuildId = guildA.guildId();
+        rec.sideAGuildName = guildA.guildName();
+        rec.sideBGuildId = guildB.guildId();
+        rec.sideBGuildName = guildB.guildName();
+        rec.createdAtMs = nowMs;
+        for (long pid : sideA) {
+            rec.challengers.add(JianghuDuelMemberView.newBuilder()
+                    .setPlayerId(pid).setName(ports.displayName(pid)).setConfirmed(pid == callerId));
+        }
+        for (long pid : sideB) {
+            rec.targets.add(JianghuDuelMemberView.newBuilder()
+                    .setPlayerId(pid).setName(ports.displayName(pid)).setConfirmed(false));
+        }
+        if (rec.teamSize == 1) {
+            rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET;
+            rec.expiresAtMs = nowMs + rule.inviteTtlMs();
+        } else {
+            rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM;
+            rec.confirmDeadlineMs = nowMs + rule.teamConfirmMs();
+            rec.expiresAtMs = rec.confirmDeadlineMs + rule.inviteTtlMs();
+        }
+
+        try {
+            CreateResult res = store.createInvite(rec, rule.sameTargetCooldownMs(), rule.dailyUnmatchedLimit(), nowMs);
+            if (res.status() == CreateStatus.SAME_TARGET_COOLDOWN) {
                 return CreateJianghuDuelInviteResponse.newBuilder()
                         .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuSameTargetCooldown_VALUE)).build();
             }
-            int today = gameDayKey(nowMs);
-            DailyCounter dc = dailyCounters.computeIfAbsent(callerId, k -> new DailyCounter());
-            if (dc.dayKey == today && dc.unmatchedCount >= rule.dailyUnmatchedLimit()) {
+            if (res.status() == CreateStatus.DAILY_LIMIT_REACHED) {
                 return CreateJianghuDuelInviteResponse.newBuilder()
                         .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuDailyInviteLimitReached_VALUE)).build();
             }
-            for (InviteRecord existing : invites.values()) {
-                if (existing.targetCaptainId == targetId
-                        && (existing.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET
-                                || existing.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM)
-                        && existing.expiresAtMs > nowMs) {
-                    return CreateJianghuDuelInviteResponse.newBuilder()
-                            .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
-                }
-            }
-
-            long inviteId = idGenerator.getAsLong();
-            if (inviteId == 0L) {
+            if (res.status() == CreateStatus.TARGET_BUSY) {
                 return CreateJianghuDuelInviteResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
+                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
             }
-            InviteRecord rec = new InviteRecord();
-            rec.duelInviteId = inviteId;
-            rec.writTier = tier;
-            rec.teamSize = sideA.size();
-            rec.challengerCaptainId = callerId;
-            rec.targetCaptainId = targetId;
-            rec.sideAGuildId = guildA.guildId();
-            rec.sideAGuildName = guildA.guildName();
-            rec.sideBGuildId = guildB.guildId();
-            rec.sideBGuildName = guildB.guildName();
-            rec.createdAtMs = nowMs;
-            for (long pid : sideA) {
-                rec.challengers.add(JianghuDuelMemberView.newBuilder()
-                        .setPlayerId(pid).setName(ports.displayName(pid)).setConfirmed(pid == callerId));
-            }
-            for (long pid : sideB) {
-                rec.targets.add(JianghuDuelMemberView.newBuilder()
-                        .setPlayerId(pid).setName(ports.displayName(pid)).setConfirmed(false));
-            }
-            if (rec.teamSize == 1) {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET;
-                rec.expiresAtMs = nowMs + rule.inviteTtlMs();
-            } else {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM;
-                rec.confirmDeadlineMs = nowMs + rule.teamConfirmMs();
-                rec.expiresAtMs = rec.confirmDeadlineMs + rule.inviteTtlMs();
-            }
-            invites.put(rec.duelInviteId, rec);
-            sameTargetCooldownUntil.put(cdKey, nowMs + rule.sameTargetCooldownMs());
-            if (dc.dayKey == today) {
-                dc.unmatchedCount++;
-            } else {
-                dc.dayKey = today;
-                dc.unmatchedCount = 1;
-            }
-            return CreateJianghuDuelInviteResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
+            return CreateJianghuDuelInviteResponse.newBuilder().setInvite(res.invite().toView(nowMs)).build();
+        } catch (SQLException e) {
+            log.warn("[jianghu] createInvite sql failed caller={} target={}: {}",
+                    Long.toUnsignedString(callerId), Long.toUnsignedString(targetId), e.getMessage());
+            return CreateJianghuDuelInviteResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
         }
     }
 
@@ -405,61 +321,83 @@ public final class JianghuDuelService {
         }
         long callerId = session != null ? session.getPlayerId() : 0L;
         long nowMs = clockMs.getAsLong();
-        synchronized (stateLock) {
-            InviteRecord rec = invites.get(req.getDuelInviteId());
-            if (rec == null || (rec.state != JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM
-                    && rec.state != JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM)) {
-                return ConfirmJianghuDuelMemberResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
-            }
-            if (rec.confirmDeadlineMs > 0 && nowMs > rec.confirmDeadlineMs) {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
-                return ConfirmJianghuDuelMemberResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE))
-                        .setInvite(rec.toView(nowMs)).build();
-            }
-            List<JianghuDuelMemberView.Builder> activeSide =
-                    rec.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM
-                            ? rec.challengers : rec.targets;
-            JianghuDuelMemberView.Builder member = null;
-            for (JianghuDuelMemberView.Builder m : activeSide) {
-                if (m.getPlayerId() == callerId) {
-                    member = m;
-                    break;
+        AtomicInteger tipCode = new AtomicInteger(0);
+        AtomicBoolean includeInviteOnError = new AtomicBoolean(false);
+        AtomicBoolean readyToFinalize = new AtomicBoolean(false);
+        InviteRecord updated;
+        try {
+            updated = store.mutateInvite(req.getDuelInviteId(), (rec, checkTargetBusy) -> {
+                if (rec.state != JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM
+                        && rec.state != JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM) {
+                    tipCode.set(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE);
+                    return false;
                 }
-            }
-            if (member == null) {
-                return ConfirmJianghuDuelMemberResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuNotInviteParticipant_VALUE)).build();
-            }
-            if (!req.getAgree()) {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
-                return ConfirmJianghuDuelMemberResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
-            }
-            member.setConfirmed(true);
-            boolean allConfirmed = activeSide.stream().allMatch(JianghuDuelMemberView.Builder::getConfirmed);
-            if (!allConfirmed) {
-                return ConfirmJianghuDuelMemberResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
-            }
-            if (rec.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM) {
-                for (InviteRecord existing : invites.values()) {
-                    if (existing != rec && existing.targetCaptainId == rec.targetCaptainId
-                            && (existing.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET
-                                    || existing.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM)
-                            && existing.expiresAtMs > nowMs) {
-                        rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
-                        return ConfirmJianghuDuelMemberResponse.newBuilder()
-                                .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE))
-                                .setInvite(rec.toView(nowMs)).build();
+                if (rec.confirmDeadlineMs > 0 && nowMs > rec.confirmDeadlineMs) {
+                    rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
+                    tipCode.set(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE);
+                    includeInviteOnError.set(true);
+                    return true;
+                }
+                List<JianghuDuelMemberView.Builder> activeSide =
+                        rec.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM
+                                ? rec.challengers : rec.targets;
+                JianghuDuelMemberView.Builder member = null;
+                for (JianghuDuelMemberView.Builder m : activeSide) {
+                    if (m.getPlayerId() == callerId) {
+                        member = m;
+                        break;
                     }
                 }
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET;
-                rec.confirmDeadlineMs = 0L;
-                rec.expiresAtMs = nowMs + rule.inviteTtlMs();
-                return ConfirmJianghuDuelMemberResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
-            }
-            return finalizeMatchLocked(rec, rule, nowMs);
+                if (member == null) {
+                    tipCode.set(JianghuErrorTip.jianghu_error.kJianghuNotInviteParticipant_VALUE);
+                    return false;
+                }
+                if (!req.getAgree()) {
+                    rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
+                    return true;
+                }
+                member.setConfirmed(true);
+                boolean allConfirmed = activeSide.stream().allMatch(JianghuDuelMemberView.Builder::getConfirmed);
+                if (!allConfirmed) {
+                    return true;
+                }
+                if (rec.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM) {
+                    if (checkTargetBusy.isTargetBusy(rec.targetCaptainId, nowMs)) {
+                        rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
+                        tipCode.set(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE);
+                        includeInviteOnError.set(true);
+                        return true;
+                    }
+                    rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET;
+                    rec.confirmDeadlineMs = 0L;
+                    rec.expiresAtMs = nowMs + rule.inviteTtlMs();
+                    return true;
+                }
+                readyToFinalize.set(true);
+                return true;
+            }, nowMs);
+        } catch (SQLException e) {
+            log.warn("[jianghu] confirmMember sql failed invite={}: {}",
+                    Long.toUnsignedString(req.getDuelInviteId()), e.getMessage());
+            return ConfirmJianghuDuelMemberResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
         }
+        if (updated == null) {
+            return ConfirmJianghuDuelMemberResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
+        }
+        if (tipCode.get() != 0) {
+            ConfirmJianghuDuelMemberResponse.Builder b = ConfirmJianghuDuelMemberResponse.newBuilder()
+                    .setErrorMessage(tip(tipCode.get()));
+            if (includeInviteOnError.get()) {
+                b.setInvite(updated.toView(nowMs));
+            }
+            return b.build();
+        }
+        if (readyToFinalize.get()) {
+            return finalizeMatch(updated, JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM, rule, nowMs);
+        }
+        return ConfirmJianghuDuelMemberResponse.newBuilder().setInvite(updated.toView(nowMs)).build();
     }
 
     public RespondJianghuDuelInviteResponse respondInvite(SessionContext session, RespondJianghuDuelInviteRequest req) {
@@ -470,38 +408,69 @@ public final class JianghuDuelService {
         }
         long callerId = session != null ? session.getPlayerId() : 0L;
         long nowMs = clockMs.getAsLong();
-        synchronized (stateLock) {
-            InviteRecord rec = invites.get(req.getDuelInviteId());
-            if (rec == null || rec.state != JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET) {
-                return RespondJianghuDuelInviteResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
-            }
-            if (rec.targetCaptainId != callerId) {
-                return RespondJianghuDuelInviteResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuNotInviteParticipant_VALUE)).build();
-            }
-            if (rec.expiresAtMs > 0 && nowMs > rec.expiresAtMs) {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
-                return RespondJianghuDuelInviteResponse.newBuilder()
-                        .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE))
-                        .setInvite(rec.toView(nowMs)).build();
-            }
-            if (!req.getAccept()) {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_DECLINED;
-                return RespondJianghuDuelInviteResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
-            }
-            for (JianghuDuelMemberView.Builder m : rec.targets) {
-                if (m.getPlayerId() == callerId) {
-                    m.setConfirmed(true);
+        AtomicInteger tipCode = new AtomicInteger(0);
+        AtomicBoolean includeInviteOnError = new AtomicBoolean(false);
+        AtomicBoolean readyToFinalize = new AtomicBoolean(false);
+        InviteRecord updated;
+        try {
+            updated = store.mutateInvite(req.getDuelInviteId(), (rec, ignored) -> {
+                if (rec.state != JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET) {
+                    tipCode.set(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE);
+                    return false;
                 }
+                if (rec.targetCaptainId != callerId) {
+                    tipCode.set(JianghuErrorTip.jianghu_error.kJianghuNotInviteParticipant_VALUE);
+                    return false;
+                }
+                if (rec.expiresAtMs > 0 && nowMs > rec.expiresAtMs) {
+                    rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
+                    tipCode.set(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE);
+                    includeInviteOnError.set(true);
+                    return true;
+                }
+                if (!req.getAccept()) {
+                    rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_DECLINED;
+                    return true;
+                }
+                if (session != null) {
+                    rec.targetAccount = session.getAccount();
+                    rec.targetRevision = session.getOwnerRevision();
+                }
+                for (JianghuDuelMemberView.Builder m : rec.targets) {
+                    if (m.getPlayerId() == callerId) {
+                        m.setConfirmed(true);
+                    }
+                }
+                if (rec.teamSize > 1) {
+                    rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM;
+                    rec.confirmDeadlineMs = nowMs + rule.teamConfirmMs();
+                    rec.expiresAtMs = rec.confirmDeadlineMs;
+                    return true;
+                }
+                readyToFinalize.set(true);
+                return true;
+            }, nowMs);
+        } catch (SQLException e) {
+            log.warn("[jianghu] respondInvite sql failed invite={}: {}",
+                    Long.toUnsignedString(req.getDuelInviteId()), e.getMessage());
+            return RespondJianghuDuelInviteResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
+        }
+        if (updated == null) {
+            return RespondJianghuDuelInviteResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
+        }
+        if (tipCode.get() != 0) {
+            RespondJianghuDuelInviteResponse.Builder b = RespondJianghuDuelInviteResponse.newBuilder()
+                    .setErrorMessage(tip(tipCode.get()));
+            if (includeInviteOnError.get()) {
+                b.setInvite(updated.toView(nowMs));
             }
-            if (rec.teamSize > 1) {
-                rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM;
-                rec.confirmDeadlineMs = nowMs + rule.teamConfirmMs();
-                rec.expiresAtMs = rec.confirmDeadlineMs;
-                return RespondJianghuDuelInviteResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
-            }
-            ConfirmJianghuDuelMemberResponse matched = finalizeMatchLocked(rec, rule, nowMs);
+            return b.build();
+        }
+        if (readyToFinalize.get()) {
+            ConfirmJianghuDuelMemberResponse matched =
+                    finalizeMatch(updated, JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET, rule, nowMs);
             RespondJianghuDuelInviteResponse.Builder out = RespondJianghuDuelInviteResponse.newBuilder();
             if (matched.hasErrorMessage()) {
                 out.setErrorMessage(matched.getErrorMessage());
@@ -511,6 +480,7 @@ public final class JianghuDuelService {
             }
             return out.build();
         }
+        return RespondJianghuDuelInviteResponse.newBuilder().setInvite(updated.toView(nowMs)).build();
     }
 
     public ListJianghuGrudgesResponse listGrudges(SessionContext session) {
@@ -518,55 +488,51 @@ public final class JianghuDuelService {
         long ownerRev = session != null ? session.getOwnerRevision() : 0L;
         long nowMs = clockMs.getAsLong();
         ListJianghuGrudgesResponse.Builder out = ListJianghuGrudgesResponse.newBuilder().setServerTimeMs(nowMs);
-        synchronized (stateLock) {
-            List<GrudgeState> mine = new ArrayList<>();
-            for (Map.Entry<GrudgeKey, GrudgeState> e : grudges.entrySet()) {
-                if (e.getKey().playerId() == playerId && e.getKey().ownerRevision() == ownerRev && !e.getValue().dismissed) {
-                    mine.add(e.getValue());
-                }
-            }
-            mine.sort(Comparator.comparingLong((GrudgeState g) -> g.lastBattleMs).reversed());
-            for (GrudgeState g : mine) {
-                out.addGrudges(JianghuGrudgeEntry.newBuilder()
-                        .setPeerPlayerId(g.peerPlayerId)
-                        .setPeerName(g.peerName)
-                        .setWins(g.wins)
-                        .setLosses(g.losses)
-                        .setDraws(g.draws)
-                        .setWinStreak(g.winStreak)
-                        .setLoseStreak(g.loseStreak)
-                        .setLastBattleMs(g.lastBattleMs)
-                        .setPeerOnline(ports.isPlayerOnline(g.peerPlayerId))
-                        .addAllRecentLogs(g.logs)
+        try {
+            for (JianghuGrudgeEntry entry : store.listGrudges(playerId, ownerRev)) {
+                out.addGrudges(entry.toBuilder()
+                        .setPeerOnline(ports.isPlayerOnline(entry.getPeerPlayerId()))
                         .build());
             }
-            for (InviteRecord r : invites.values()) {
-                if ((r.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_CHALLENGER_TEAM
-                        || r.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_PENDING_TARGET
-                        || r.state == JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_AWAITING_TARGET_TEAM)
-                        && r.expiresAtMs > nowMs && containsPlayer(r, playerId)) {
+            LinkedHashSet<Long> queryCaptains = new LinkedHashSet<>();
+            if (playerId != 0L) {
+                queryCaptains.add(playerId);
+                ports.authoritativeTeamOf(playerId).ifPresent(queryCaptains::addAll);
+            }
+            for (InviteRecord r : store.listActiveInvitesForCaptains(new ArrayList<>(queryCaptains), nowMs)) {
+                if (r.containsPlayer(playerId)) {
                     out.addActiveInvites(r.toView(nowMs));
                 }
             }
+            return out.build();
+        } catch (SQLException e) {
+            log.warn("[jianghu] listGrudges sql failed player={}: {}",
+                    Long.toUnsignedString(playerId), e.getMessage());
+            return ListJianghuGrudgesResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE))
+                    .setServerTimeMs(nowMs).build();
         }
-        return out.build();
     }
 
     public DismissJianghuGrudgeResponse dismissGrudge(SessionContext session, DismissJianghuGrudgeRequest req) {
         long playerId = session != null ? session.getPlayerId() : 0L;
         long ownerRev = session != null ? session.getOwnerRevision() : 0L;
-        synchronized (stateLock) {
-            GrudgeState state = grudges.get(new GrudgeKey(playerId, ownerRev, req.getPeerPlayerId()));
-            if (state == null || state.dismissed) {
+        try {
+            boolean found = store.dismissGrudge(playerId, ownerRev, req.getPeerPlayerId());
+            if (!found) {
                 return DismissJianghuGrudgeResponse.newBuilder()
                         .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuGrudgeNotFound_VALUE)).build();
             }
-            state.dismissed = true;
             return DismissJianghuGrudgeResponse.getDefaultInstance();
+        } catch (SQLException e) {
+            log.warn("[jianghu] dismissGrudge sql failed player={} peer={}: {}",
+                    Long.toUnsignedString(playerId), Long.toUnsignedString(req.getPeerPlayerId()), e.getMessage());
+            return DismissJianghuGrudgeResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
         }
     }
 
-    /** 消费天墉生死状终局事件（绝不触碰排位 Elo）：VOID/0 回合幂等退 500 银两；正常完赛更新双方队长恩怨录并按阈值播报高光。 */
+    /** 消费天墉生死状终局事件（绝不触碰排位 Elo）：VOID/0 回合跳过；正常完赛幂等入账双方队长恩怨录并按阈值播报高光。 */
     public boolean applyBattleResult(BattleResultEvent event, Map<Long, Long> ownerRevs) {
         if (event == null || event.getBattleId() == 0L
                 || event.getMatchMode() != MatchMode.MATCH_MODE_JIANGHU_DUEL_VALUE
@@ -579,50 +545,17 @@ public final class JianghuDuelService {
             // 单通道防刷银两（批 X / jianghu_duel_logic.go）：银两退还唯一由 scene JianghuService.applyDuelSettlement 执行，match 侧严禁再发退款邮件
             return false;
         }
-        if (!appliedBattleIds.add(event.getBattleId())) {
+        long finishedMs = event.getFinishedAtMs() != 0L ? event.getFinishedAtMs() : clockMs.getAsLong();
+        GrudgeApplyResult res;
+        try {
+            res = store.applyBattleResult(event, ownerRevs, finishedMs);
+        } catch (SQLException e) {
+            throw new IllegalStateException("江湖生死状恩怨录入账失败 battle=" + Long.toUnsignedString(event.getBattleId()), e);
+        }
+        if (!res.applied()) {
             return false;
         }
-        long capA = ctx.getChallengerCaptainId();
-        long capB = ctx.getTargetCaptainId();
-        long revA = ownerRevs != null ? ownerRevs.getOrDefault(capA, 0L) : 0L;
-        long revB = ownerRevs != null ? ownerRevs.getOrDefault(capB, 0L) : 0L;
-        int outA;
-        int outB;
-        boolean draw = false;
-        String winnerName = ctx.getChallengerCaptainName();
-        String loserName = ctx.getTargetCaptainName();
-        switch (event.getOutcome()) {
-            case BATTLE_OUTCOME_SIDE_A_WIN -> {
-                outA = 1;
-                outB = 2;
-            }
-            case BATTLE_OUTCOME_SIDE_B_WIN -> {
-                outA = 2;
-                outB = 1;
-                winnerName = ctx.getTargetCaptainName();
-                loserName = ctx.getChallengerCaptainName();
-            }
-            case BATTLE_OUTCOME_DRAW -> {
-                outA = 3;
-                outB = 3;
-                draw = true;
-            }
-            default -> {
-                return false;
-            }
-        }
-        int winnerNewStreak = 0;
-        int loserPrevStreak = 0;
-        long finishedMs = event.getFinishedAtMs() != 0L ? event.getFinishedAtMs() : clockMs.getAsLong();
-        synchronized (stateLock) {
-            int[] resA = updateSideGrudgeLocked(capA, revA, capB, ctx.getTargetCaptainName(), outA, event, ctx, finishedMs);
-            int[] resB = updateSideGrudgeLocked(capB, revB, capA, ctx.getChallengerCaptainName(), outB, event, ctx, finishedMs);
-            if (!draw) {
-                winnerNewStreak = outA == 1 ? resA[0] : resB[0];
-                loserPrevStreak = outA == 2 ? resA[1] : resB[1];
-            }
-        }
-        if (draw) {
+        if (res.isDraw()) {
             ports.publishWorldNotice(PublishSystemWorldNoticeRequest.newBuilder()
                     .setNoticeId("jh_duel:" + Long.toUnsignedString(event.getBattleId()) + ":end")
                     .setTemplateId(SystemWorldNoticeTemplate.SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_DRAW)
@@ -641,30 +574,30 @@ public final class JianghuDuelService {
                 .setNoticeId("jh_duel:" + Long.toUnsignedString(event.getBattleId()) + ":end")
                 .setTemplateId(endTmpl)
                 .setBattleId(event.getBattleId())
-                .setActorAName(winnerName)
-                .setActorBName(loserName)
+                .setActorAName(res.winnerName())
+                .setActorBName(res.loserName())
                 .setTotalRounds(event.getTotalRounds())
                 .setTeamSize(ctx.getTeamSize())
                 .build());
-        if (winnerNewStreak >= rule.streakHighlightThreshold()) {
+        if (res.winnerNewWinStreak() >= rule.streakHighlightThreshold()) {
             ports.publishWorldNotice(PublishSystemWorldNoticeRequest.newBuilder()
                     .setNoticeId("jh_duel:" + Long.toUnsignedString(event.getBattleId()) + ":streak")
                     .setTemplateId(SystemWorldNoticeTemplate.SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE)
                     .setBattleId(event.getBattleId())
-                    .setActorAName(winnerName)
-                    .setActorBName(loserName)
-                    .setStreakCount(winnerNewStreak)
+                    .setActorAName(res.winnerName())
+                    .setActorBName(res.loserName())
+                    .setStreakCount(res.winnerNewWinStreak())
                     .setTeamSize(ctx.getTeamSize())
                     .build());
         }
-        if (loserPrevStreak >= rule.streakHighlightThreshold()) {
+        if (res.loserPrevWinStreak() >= rule.streakHighlightThreshold()) {
             ports.publishWorldNotice(PublishSystemWorldNoticeRequest.newBuilder()
                     .setNoticeId("jh_duel:" + Long.toUnsignedString(event.getBattleId()) + ":streak_break")
                     .setTemplateId(SystemWorldNoticeTemplate.SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_BROKEN)
                     .setBattleId(event.getBattleId())
-                    .setActorAName(winnerName)
-                    .setActorBName(loserName)
-                    .setStreakCount(loserPrevStreak)
+                    .setActorAName(res.winnerName())
+                    .setActorBName(res.loserName())
+                    .setStreakCount(res.loserPrevWinStreak())
                     .setTeamSize(ctx.getTeamSize())
                     .build());
         }
@@ -701,92 +634,79 @@ public final class JianghuDuelService {
                 inlineNoopHandler(MatchMethods.NOTIFY_JIANGHU_DUEL_STATUS));
     }
 
-    private ConfirmJianghuDuelMemberResponse finalizeMatchLocked(InviteRecord rec, RuleSnapshot rule, long nowMs) {
-        JianghuDuelInviteView preView = rec.toView(nowMs);
+    /**
+     * 先在 SQL FOR UPDATE 行锁内原子抢占 {@code MATCHED} 终态并释放锁，再在锁外调用 {@link Ports#launchBattle}，
+     * 杜绝持锁做跨服务网络 I/O 及并发拒战/超时与已发房竞态（对齐 Go {@code finalizeMatchFromInvite}）。
+     */
+    private ConfirmJianghuDuelMemberResponse finalizeMatch(
+            InviteRecord rec, JianghuDuelInviteState expectedState, RuleSnapshot rule, long nowMs) {
+        AtomicBoolean claimed = new AtomicBoolean(false);
+        InviteRecord claimedRec;
+        try {
+            claimedRec = store.mutateInvite(rec.duelInviteId, (cur, ignored) -> {
+                if (cur.state != expectedState) {
+                    return false;
+                }
+                if (cur.confirmDeadlineMs > 0 && nowMs > cur.confirmDeadlineMs) {
+                    return false;
+                }
+                if (cur.expiresAtMs > 0 && nowMs > cur.expiresAtMs) {
+                    return false;
+                }
+                cur.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_MATCHED;
+                cur.confirmDeadlineMs = 0L;
+                claimed.set(true);
+                return true;
+            }, nowMs);
+        } catch (SQLException e) {
+            log.warn("[jianghu] finalizeMatch claim sql failed invite={}: {}",
+                    Long.toUnsignedString(rec.duelInviteId), e.getMessage());
+            return ConfirmJianghuDuelMemberResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE)).build();
+        }
+        if (claimedRec == null || !claimed.get()) {
+            return ConfirmJianghuDuelMemberResponse.newBuilder()
+                    .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuInvitePendingOrExpired_VALUE)).build();
+        }
+
+        JianghuDuelInviteView preView = claimedRec.toView(nowMs);
         JianghuDuelBattleContext duelCtx = JianghuDuelBattleContext.newBuilder()
-                .setDuelInviteId(rec.duelInviteId)
-                .setWritTier(rec.writTier.getNumber())
-                .setChallengerCaptainId(rec.challengerCaptainId)
+                .setDuelInviteId(claimedRec.duelInviteId)
+                .setWritTier(claimedRec.writTier.getNumber())
+                .setChallengerCaptainId(claimedRec.challengerCaptainId)
                 .setChallengerCaptainName(preView.getChallengerCaptainName())
-                .setTargetCaptainId(rec.targetCaptainId)
+                .setTargetCaptainId(claimedRec.targetCaptainId)
                 .setTargetCaptainName(preView.getTargetCaptainName())
-                .setSideAGuildId(rec.sideAGuildId)
-                .setSideAGuildName(rec.sideAGuildName == null ? "" : rec.sideAGuildName)
-                .setSideBGuildId(rec.sideBGuildId)
-                .setSideBGuildName(rec.sideBGuildName == null ? "" : rec.sideBGuildName)
+                .setSideAGuildId(claimedRec.sideAGuildId)
+                .setSideAGuildName(claimedRec.sideAGuildName == null ? "" : claimedRec.sideAGuildName)
+                .setSideBGuildId(claimedRec.sideBGuildId)
+                .setSideBGuildName(claimedRec.sideBGuildName == null ? "" : claimedRec.sideBGuildName)
                 .setRoundLimitOverride(rule.duelRoundLimit())
-                .setTeamSize(rec.teamSize)
+                .setTeamSize(claimedRec.teamSize)
                 .build();
         long battleId = ports.launchBattle(preView, duelCtx);
         if (battleId == 0L) {
-            rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
-            rec.confirmDeadlineMs = 0L;
+            claimedRec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED;
+            claimedRec.confirmDeadlineMs = 0L;
+            try {
+                store.abortMatchedInvite(claimedRec.duelInviteId, nowMs);
+            } catch (SQLException e) {
+                log.warn("[jianghu] abortMatchedInvite sql failed invite={}: {}",
+                        Long.toUnsignedString(claimedRec.duelInviteId), e.getMessage());
+            }
             return ConfirmJianghuDuelMemberResponse.newBuilder()
                     .setErrorMessage(tip(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE))
-                    .setInvite(rec.toView(nowMs)).build();
+                    .setInvite(claimedRec.toView(nowMs)).build();
         }
-        rec.battleId = battleId;
-        rec.state = JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_MATCHED;
-        rec.confirmDeadlineMs = 0L;
-        DailyCounter dc = dailyCounters.get(rec.challengerCaptainId);
-        if (dc != null && dc.dayKey == gameDayKey(nowMs) && dc.unmatchedCount > 0) {
-            dc.unmatchedCount--;
+        claimedRec.battleId = battleId;
+        try {
+            store.setInviteBattleId(claimedRec.duelInviteId, battleId, nowMs);
+            store.decrementDailyUnmatchedOnMatch(claimedRec.challengerCaptainId, nowMs);
+        } catch (SQLException e) {
+            log.warn("[jianghu] post-launch sql update failed invite={} battle={}: {}",
+                    Long.toUnsignedString(claimedRec.duelInviteId), Long.toUnsignedString(battleId), e.getMessage());
         }
-        return ConfirmJianghuDuelMemberResponse.newBuilder().setInvite(rec.toView(nowMs)).build();
-    }
-
-    private int[] updateSideGrudgeLocked(long playerId, long ownerRev, long peerId, String peerName, int outcomeSelf,
-                                         BattleResultEvent event, JianghuDuelBattleContext ctx, long finishedMs) {
-        GrudgeKey key = new GrudgeKey(playerId, ownerRev, peerId);
-        GrudgeState state = grudges.computeIfAbsent(key, k -> new GrudgeState(peerId, peerName));
-        state.peerName = peerName;
-        state.lastBattleMs = finishedMs;
-        state.dismissed = false;
-        int prevWin = state.winStreak;
-        switch (outcomeSelf) {
-            case 1 -> {
-                state.wins++;
-                state.winStreak++;
-                state.loseStreak = 0;
-            }
-            case 2 -> {
-                state.losses++;
-                state.winStreak = 0;
-                state.loseStreak++;
-            }
-            case 3 -> state.draws++;
-            default -> { }
-        }
-        JianghuWritTier tierEnum = JianghuWritTier.forNumber(ctx.getWritTier());
-        state.logs.add(0, JianghuGrudgeBattleLogEntry.newBuilder()
-                .setBattleId(event.getBattleId())
-                .setOutcomeForSelf(outcomeSelf)
-                .setTotalRounds(event.getTotalRounds())
-                .setWritTier(tierEnum != null ? tierEnum : JianghuWritTier.JIANGHU_WRIT_TIER_UNSPECIFIED)
-                .setTeamSize(ctx.getTeamSize())
-                .setFinishedAtMs(finishedMs)
-                .build());
-        if (state.logs.size() > MAX_LOGS_PER_RIVAL) {
-            state.logs.subList(MAX_LOGS_PER_RIVAL, state.logs.size()).clear();
-        }
-        trimRivalsLocked(playerId, ownerRev);
-        return new int[] {state.winStreak, prevWin};
-    }
-
-    private void trimRivalsLocked(long playerId, long ownerRev) {
-        List<Map.Entry<GrudgeKey, GrudgeState>> list = new ArrayList<>();
-        for (Map.Entry<GrudgeKey, GrudgeState> e : grudges.entrySet()) {
-            if (e.getKey().playerId() == playerId && e.getKey().ownerRevision() == ownerRev) {
-                list.add(e);
-            }
-        }
-        if (list.size() <= MAX_RIVALS) {
-            return;
-        }
-        list.sort(Comparator.comparingLong((Map.Entry<GrudgeKey, GrudgeState> e) -> e.getValue().lastBattleMs).reversed());
-        for (int i = MAX_RIVALS; i < list.size(); i++) {
-            grudges.remove(list.get(i).getKey());
-        }
+        return ConfirmJianghuDuelMemberResponse.newBuilder().setInvite(claimedRec.toView(nowMs)).build();
     }
 
     private List<Long> resolveSide(long captainId, List<Long> requested) {
@@ -812,23 +732,6 @@ public final class JianghuDuelService {
             }
         }
         return new ArrayList<>(normalized);
-    }
-
-    private static boolean containsPlayer(InviteRecord rec, long playerId) {
-        if (rec.challengerCaptainId == playerId || rec.targetCaptainId == playerId) {
-            return true;
-        }
-        for (JianghuDuelMemberView.Builder m : rec.challengers) {
-            if (m.getPlayerId() == playerId) {
-                return true;
-            }
-        }
-        for (JianghuDuelMemberView.Builder m : rec.targets) {
-            if (m.getPlayerId() == playerId) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static TipInfoMessage tip(int tipId) {

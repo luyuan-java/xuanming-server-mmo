@@ -324,6 +324,7 @@ public class MatchInternalServiceImpl implements MatchInternalService {
                     }
                 }
                 com.game.match.script.BattleScriptStore.purgePlayerScripts(c, playerId);
+                com.game.match.jianghu.JdbcJianghuDuelStore.purgePlayerData(c, playerId);
                 c.commit();
             } catch (Exception e) {
                 try {

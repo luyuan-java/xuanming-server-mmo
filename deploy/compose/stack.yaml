@@ -245,6 +245,8 @@ services:
       GAME_MATCH_CONTENT_GUARD_ENABLED: "true"
       GAME_DUBBO_FRIENDURL: "tri://game-friend:20883"
       GAME_MATCH_FRIEND_ENABLED: "true"
+      GAME_DUBBO_CHATURL: "tri://game-chat:20884"
+      GAME_MATCH_CHAT_ENABLED: "true"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
       route-init: {condition: service_completed_successfully}
@@ -252,6 +254,7 @@ services:
       kafka: {condition: service_healthy}
       game-rank: {condition: service_healthy}
       game-friend: {condition: service_healthy}
+      game-chat: {condition: service_healthy}
       game-content-guard: {condition: service_healthy}
     healthcheck:
       <<: *health

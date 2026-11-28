@@ -1,5 +1,6 @@
 package com.game.match.feature;
 
+import com.game.api.ChatInternalService;
 import com.game.api.ContentGuardService;
 import com.game.api.DubboGroups;
 import com.game.api.FriendInternalService;
@@ -14,7 +15,9 @@ import com.game.match.global.GlobalMatchService;
 import com.game.match.global.pb.GlobalDirectIntentRow;
 import com.game.match.global.pb.GlobalFormationRow;
 import com.game.match.id.MatchIds;
+import com.game.match.jianghu.JdbcJianghuDuelStore;
 import com.game.match.jianghu.JianghuDuelService;
+import com.game.match.jianghu.JianghuDuelStore;
 import com.game.match.precheck.MemberPrecheck;
 import com.game.match.ranked.RankedService;
 import com.game.match.ranked.RankedStore;
@@ -600,10 +603,23 @@ public class MatchFeatureConfiguration {
                 DubboGroups.FRIEND, Duration.ofMillis(1500), "match-friend-connect");
     }
 
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(name = "game.match.chat-enabled", havingValue = "true")
+    public NodeRpcClients<ChatInternalService> matchChatClients() {
+        return new NodeRpcClients<>("match-chat-internal", ChatInternalService.class,
+                DubboGroups.CHAT, Duration.ofMillis(1200), "match-chat-connect");
+    }
+
+    @Bean
+    public JianghuDuelStore jianghuDuelStore(DataSource dataSource, FeatureSchemaReady schemaReady) {
+        return new JdbcJianghuDuelStore(dataSource);
+    }
+
     @Bean
     public JianghuDuelService jianghuDuelService(
             ConfigTables config,
             MatchIds matchIds,
+            ObjectProvider<JianghuDuelStore> jianghuStoreProvider,
             ObjectProvider<DataSource> dataSourceProvider,
             ObjectProvider<org.redisson.api.RedissonClient> redisProvider,
             ObjectProvider<com.game.discovery.RedisKeys> redisKeysProvider,
@@ -612,7 +628,9 @@ public class MatchFeatureConfiguration {
             ObjectProvider<GatherLauncher> gatherLauncherProvider,
             ObjectProvider<MemberPrecheck> memberPrecheckProvider,
             ObjectProvider<NodeRpcClients<FriendInternalService>> friendClientsProvider,
-            @Value("${game.dubbo.friend-url:tri://127.0.0.1:20883}") String friendUrl) {
+            @Value("${game.dubbo.friend-url:tri://127.0.0.1:20883}") String friendUrl,
+            ObjectProvider<NodeRpcClients<ChatInternalService>> chatClientsProvider,
+            @Value("${game.dubbo.chat-url:tri://127.0.0.1:20884}") String chatUrl) {
         DataSource ds = dataSourceProvider.getIfAvailable();
         org.redisson.api.RedissonClient redis = redisProvider.getIfAvailable();
         com.game.discovery.RedisKeys redisKeys = redisKeysProvider.getIfAvailable();
@@ -624,6 +642,8 @@ public class MatchFeatureConfiguration {
         MemberPrecheck precheck = memberPrecheckProvider.getIfAvailable();
         NodeRpcClients<FriendInternalService> friendClients = friendClientsProvider.getIfAvailable();
         NodeRpcClients.Target friendTarget = friendClients == null ? null : parseTriTarget("game.dubbo.friend-url", friendUrl);
+        NodeRpcClients<ChatInternalService> chatClients = chatClientsProvider.getIfAvailable();
+        NodeRpcClients.Target chatTarget = chatClients == null ? null : parseTriTarget("game.dubbo.chat-url", chatUrl);
         com.game.common.player.PlayerProfiles profiles;
         if (ds != null) {
             com.game.common.player.PlayerProfiles.ConnectionSource conns =
@@ -646,13 +666,16 @@ public class MatchFeatureConfiguration {
                     if (m == null || !m.inTeam() || m.info() == null) {
                         return java.util.Optional.empty();
                     }
-                    if (m.info().getLeaderId() != captainPlayerId) {
+                    long leaderId = m.info().getLeaderId();
+                    if (leaderId == 0L) {
                         return java.util.Optional.of(List.of());
                     }
+                    // 队长恒放首位：createInvite 通过 members.get(0) == callerId 拒收非队长发单，
+                    // listGrudges 也能让非队长队员查到队长名下的在途组队战书。
                     List<Long> ordered = new ArrayList<>();
-                    ordered.add(captainPlayerId);
+                    ordered.add(leaderId);
                     for (long pid : m.info().getMembersList()) {
-                        if (pid != captainPlayerId) {
+                        if (pid != leaderId) {
                             ordered.add(pid);
                         }
                     }
@@ -821,10 +844,35 @@ public class MatchFeatureConfiguration {
                         });
                 return battleId;
             }
+
+            @Override
+            public void publishWorldNotice(com.game.proto.chat.PublishSystemWorldNoticeRequest request) {
+                if (chatClients == null || chatTarget == null || request == null) {
+                    return;
+                }
+                try {
+                    chatClients.call(chatTarget, Duration.ofMillis(1200),
+                                    svc -> svc.publishSystemWorldNotice(request))
+                            .whenComplete((resp, err) -> {
+                                if (err != null) {
+                                    log.warn("[jianghu] world notice rpc failed notice_id={}: {}",
+                                            request.getNoticeId(), err.toString());
+                                } else if (resp != null && resp.hasErrorMessage() && resp.getErrorMessage().getId() != 0) {
+                                    log.warn("[jianghu] world notice rejected notice_id={} tip={}",
+                                            request.getNoticeId(), resp.getErrorMessage().getId());
+                                }
+                            });
+                } catch (RuntimeException e) {
+                    log.warn("[jianghu] world notice dispatch failed notice_id={}: {}",
+                            request.getNoticeId(), e.getMessage());
+                }
+            }
         };
+        JianghuDuelStore jianghuStore = jianghuStoreProvider.getIfAvailable(JianghuDuelStore::inMemory);
         return new JianghuDuelService(
                 () -> config.jianghuRule().find(1).orElse(null),
                 ports,
+                jianghuStore,
                 System::currentTimeMillis,
                 () -> matchIds.nextBattleId().orElse(0L));
     }

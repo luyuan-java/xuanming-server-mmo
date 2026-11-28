@@ -505,3 +505,89 @@ message MatchTacticalPuzzleClearRow {
   uint64 first_cleared_ms = 7;
   uint64 updated_ms = 8;
 }
+
+// ---- 江湖恩怨与天墉生死状一期权威表（对齐 match_authority.proto MatchJianghuDuel* / MatchGrudge*） ----
+
+message MatchJianghuDuelInvitationRow {
+  option (proto2mysql.table_name) = "match_jianghu_duel_invitation";
+  option (proto2mysql.primary_key) = "duel_invite_id";
+  option (proto2mysql.index) = "target_captain_id,state,expires_ms,duel_invite_id;challenger_captain_id,state,expires_ms,duel_invite_id";
+
+  uint64 duel_invite_id = 1;
+  uint32 writ_tier = 2;
+  uint32 team_size = 3;
+  uint32 state = 4;
+  uint64 challenger_captain_id = 5;
+  uint64 target_captain_id = 6;
+  string challenger_account = 7;
+  uint64 challenger_revision = 8;
+  string target_account = 9;
+  uint64 target_revision = 10;
+  uint32 zone_id = 11;
+  uint64 side_a_guild_id = 12;
+  string side_a_guild_name = 13;
+  uint64 side_b_guild_id = 14;
+  string side_b_guild_name = 15;
+  bytes members_payload = 16;
+  uint64 created_ms = 17;
+  uint64 expires_ms = 18;
+  uint64 confirm_deadline_ms = 19;
+  uint64 battle_id = 20;
+  uint64 updated_ms = 21;
+}
+
+message MatchJianghuDuelCooldownRow {
+  option (proto2mysql.table_name) = "match_jianghu_duel_cooldown";
+  option (proto2mysql.primary_key) = "challenger_player_id,target_player_id";
+  option (proto2mysql.index) = "challenger_player_id,day_key";
+
+  uint64 challenger_player_id = 1;
+  uint64 target_player_id = 2;
+  uint64 cooldown_until_ms = 3;
+  uint32 day_key = 4;
+  uint32 daily_unmatched_count = 5;
+  uint64 updated_ms = 6;
+}
+
+message MatchGrudgeRelationRow {
+  option (proto2mysql.table_name) = "match_grudge_relation";
+  option (proto2mysql.primary_key) = "player_id,owner_revision,peer_player_id";
+  option (proto2mysql.index) = "player_id,owner_revision,last_battle_ms";
+
+  uint64 player_id = 1;
+  uint64 owner_revision = 2;
+  uint64 peer_player_id = 3;
+  string peer_name = 4;
+  uint32 wins = 5;
+  uint32 losses = 6;
+  uint32 draws = 7;
+  uint32 win_streak = 8;
+  uint32 lose_streak = 9;
+  uint64 last_battle_ms = 10;
+  bool dismissed = 11;
+}
+
+message MatchGrudgeLogRow {
+  option (proto2mysql.table_name) = "match_grudge_log";
+  option (proto2mysql.primary_key) = "player_id,owner_revision,peer_player_id,battle_id";
+  option (proto2mysql.index) = "player_id,owner_revision,peer_player_id,finished_ms";
+
+  uint64 player_id = 1;
+  uint64 owner_revision = 2;
+  uint64 peer_player_id = 3;
+  uint64 battle_id = 4;
+  uint32 outcome_for_self = 5;
+  uint32 total_rounds = 6;
+  uint32 writ_tier = 7;
+  uint32 team_size = 8;
+  uint64 finished_ms = 9;
+}
+
+// 个人恩怨录入账闸门：一局一行、永不裁剪、删角保留（同 match_rating_applied，防止裁剪/过户后重放双计，r2-jh#3）。
+message MatchGrudgeAppliedRow {
+  option (proto2mysql.table_name) = "match_grudge_applied";
+  option (proto2mysql.primary_key) = "battle_id";
+
+  uint64 battle_id = 1;
+  uint64 applied_ms = 2;
+}

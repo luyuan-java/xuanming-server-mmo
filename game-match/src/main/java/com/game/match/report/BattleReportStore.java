@@ -275,6 +275,7 @@ public final class BattleReportStore {
             }
         }
         TrialChallengeCardStore.purgePlayerCards(c, playerId, released);
+        com.game.match.puzzle.TacticalPuzzleStore.purgePlayerPuzzles(c, playerId, released);
         com.game.match.ranked.RankedStore.purgePlayerRankedData(c, playerId);
         releaseBodies(c, released);
         return deleted;

@@ -880,6 +880,50 @@ public final class TacticalPuzzleStore {
                 .build();
     }
 
+    /**
+     * 账号注销删角同事务清理该玩家自创残局与挑战记录（对齐 Go {@code purgeTacticalPuzzlesTx}）：
+     * 删除本人创作的 UGC 残局正文、关联解题记录以及本人对他人残局的解题记录，并将已验证录像的引用扣减登记至 {@code released}。
+     */
+    public static void purgePlayerPuzzles(Connection c, long playerId, Map<Long, Integer> released) throws SQLException {
+        List<long[]> owned = new ArrayList<>();
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT puzzle_id,verified_battle_id FROM match_tactical_puzzle WHERE author_player_id=? ORDER BY puzzle_id")) {
+            ps.setObject(1, PbMysql.uint64(playerId));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    owned.add(new long[] {
+                            Long.parseUnsignedLong(rs.getString(1)),
+                            Long.parseUnsignedLong(rs.getString(2))
+                    });
+                }
+            }
+        } catch (SQLException e) {
+            String s = e.getSQLState();
+            if ("42S02".equals(s) || "42102".equals(s)) {
+                return;
+            }
+            throw e;
+        }
+        for (long[] item : owned) {
+            try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE puzzle_id=?")) {
+                ps.setObject(1, PbMysql.uint64(item[0]));
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "DELETE FROM match_tactical_puzzle WHERE puzzle_id=? AND author_player_id=?")) {
+                ps.setObject(1, PbMysql.uint64(item[0]));
+                ps.setObject(2, PbMysql.uint64(playerId));
+                if (ps.executeUpdate() == 1 && item[1] != 0L && released != null) {
+                    released.merge(item[1], 1, Integer::sum);
+                }
+            }
+        }
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE player_id=?")) {
+            ps.setObject(1, PbMysql.uint64(playerId));
+            ps.executeUpdate();
+        }
+    }
+
     private static void rollbackQuietly(Connection c, Throwable primary) {
         try {
             c.rollback();
