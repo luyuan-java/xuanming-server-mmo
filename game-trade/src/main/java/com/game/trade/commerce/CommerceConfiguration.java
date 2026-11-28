@@ -64,9 +64,15 @@ public class CommerceConfiguration {
             CommerceStore store, ListingIds ids, CommerceProperties p, DataSource source,
             ReferencePrice.Reader referencePrices,
             org.springframework.beans.factory.ObjectProvider<PlayerTradeGuard.FriendRelationReader> friends,
-            org.springframework.beans.factory.ObjectProvider<SellerCreditService> sellerCredits) {
+            org.springframework.beans.factory.ObjectProvider<SellerCreditService> sellerCredits,
+            org.springframework.beans.factory.ObjectProvider<RedissonClient> redisProvider,
+            org.springframework.beans.factory.ObjectProvider<RedisKeys> redisKeysProvider) {
         CommerceEngine engine = new CommerceEngine(store, ids::nextId, p.policy(), System::currentTimeMillis)
-                .withReferencePrices(referencePrices);
+                .withReferencePrices(referencePrices)
+                .withAfkPassActive(afkPassActiveProbe(
+                        redisProvider.getIfAvailable(),
+                        redisKeysProvider.getIfAvailable(),
+                        () -> System.currentTimeMillis() / 1000L));
         PlayerTradeGuard.Policy tradePolicy = p.playerTradePolicy();
         if (!tradePolicy.mode().isEmpty()) {
             engine = engine.withPlayerTradeGuard(new PlayerTradeGuard(
@@ -84,6 +90,31 @@ public class CommerceConfiguration {
             engine = engine.withWantedSkills(WantedSkillBook.SkillCatalog.fromTables(tables));
         }
         return engine;
+    }
+
+    /** 读玩家域 Redis 投影 {@code player:afk_pass:{id}} 判断仙途轻享卡是否生效；异常或缺失时 fail-safe 返回 false（按 10 单）。 */
+    static java.util.function.LongPredicate afkPassActiveProbe(
+            RedissonClient redis, RedisKeys keys, java.util.function.LongSupplier nowSec) {
+        if (redis == null || keys == null) {
+            return playerId -> false;
+        }
+        return playerId -> {
+            if (playerId == 0L) {
+                return false;
+            }
+            try {
+                org.redisson.api.RBucket<String> bucket =
+                        redis.getBucket(keys.playerAfkPass(playerId), org.redisson.client.codec.StringCodec.INSTANCE);
+                String raw = bucket.get();
+                if (raw == null || raw.isBlank()) {
+                    return false;
+                }
+                long expirySec = Long.parseUnsignedLong(raw.trim());
+                return Long.compareUnsigned(nowSec.getAsLong(), expirySec) < 0;
+            } catch (RuntimeException ignored) {
+                return false;
+            }
+        };
     }
     @Bean(destroyMethod = "close")
     public SceneAssetOpClients tradeAssetClients() {

@@ -19,6 +19,9 @@ import org.slf4j.LoggerFactory;
 /** SQL合同与可靠资产腿的业务边界。成功只来自已提交玩家SQL账本，未知永不补发新seq。 */
 public final class CommerceEngine {
     private static final Logger log = LoggerFactory.getLogger(CommerceEngine.class);
+    /** 集市同时在售挂单上限：普通玩家 10 单，仙途轻享卡生效期扩容至 20 单（纯便利零战力，对齐 Go engine.go）。 */
+    public static final int BASE_MARKET_LISTING_LIMIT = 10;
+    public static final int LIGHT_CARD_MARKET_LISTING_LIMIT = 20;
     /** 确定的持久数据错误，只隔离这一份合同，不能每轮阻塞全服。 */
     static class CorruptContract extends SQLException {
         CorruptContract(String message) {
@@ -43,14 +46,16 @@ public final class CommerceEngine {
     private final SellerCreditService credits;
     private final ReferencePrice.Reader referencePrices;
     private final WantedSkillBook.SkillCatalog wantedSkills;
+    private final java.util.function.LongPredicate afkPassActive;
     public CommerceEngine(CommerceStore store, LongSupplier ids, Policy policy, LongSupplier clock) {
-        this(store, ids, policy, clock, null, null, null, null, null);
+        this(store, ids, policy, clock, null, null, null, null, null, null);
     }
     private CommerceEngine(CommerceStore store, LongSupplier ids, Policy policy, LongSupplier clock,
                             com.game.api.proto.SessionContext actor,
                             PlayerTradeGuard playerTradeGuard, SellerCreditService credits,
                             ReferencePrice.Reader referencePrices,
-                            WantedSkillBook.SkillCatalog wantedSkills) {
+                            WantedSkillBook.SkillCatalog wantedSkills,
+                            java.util.function.LongPredicate afkPassActive) {
         this.store = Objects.requireNonNull(store);
         this.ids = Objects.requireNonNull(ids);
         this.policy = Objects.requireNonNull(policy);
@@ -60,33 +65,69 @@ public final class CommerceEngine {
         this.credits = credits;
         this.referencePrices = referencePrices;
         this.wantedSkills = wantedSkills;
+        this.afkPassActive = afkPassActive;
     }
     /** 挂载游戏内当面交易防骗门禁（返回共享底层账本的新引擎视图）。 */
     public CommerceEngine withPlayerTradeGuard(PlayerTradeGuard guard) {
         ReferencePrice.Reader effectivePrices = referencePrices != null ? referencePrices : (guard == null ? null : guard.prices());
-        return new CommerceEngine(store, ids, policy, clock, actor, guard, credits, effectivePrices, wantedSkills);
+        return new CommerceEngine(store, ids, policy, clock, actor, guard, credits, effectivePrices, wantedSkills, afkPassActive);
     }
     /** 挂载卖家店铺信用服务（官方托管首次结案后幂等计入真实成交）。 */
     public CommerceEngine withSellerCreditService(SellerCreditService service) {
-        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, service, referencePrices, wantedSkills);
+        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, service, referencePrices, wantedSkills, afkPassActive);
     }
     /** 挂载近 7 日真实成交中位参考价查询器。 */
     public CommerceEngine withReferencePrices(ReferencePrice.Reader reader) {
-        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, reader, wantedSkills);
+        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, reader, wantedSkills, afkPassActive);
     }
     /** 挂载悬赏求书（kind 7）技能目录（未挂载时悬赏求书关闭，统一回 FEATURE_DISABLED）。 */
     public CommerceEngine withWantedSkills(WantedSkillBook.SkillCatalog catalog) {
-        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, referencePrices, catalog);
+        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, referencePrices, catalog, afkPassActive);
+    }
+    /** 挂载仙途轻享卡生效探测（未挂载或探针异常时 fail-safe 返回 false，按基础 10 单）。 */
+    public CommerceEngine withAfkPassActive(java.util.function.LongPredicate active) {
+        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, referencePrices, wantedSkills, active);
     }
     PlayerTradeGuard playerTradeGuard() { return playerTradeGuard; }
     SellerCreditService credits() { return credits; }
     ReferencePrice.Reader referencePrices() { return referencePrices; }
     WantedSkillBook.SkillCatalog wantedSkills() { return wantedSkills; }
+    /** 返回玩家当前集市同时在售挂单上限（普通 10 单 / 仙途轻享卡 20 单）。 */
+    public int marketListingLimit(long playerId) {
+        if (afkPassActive != null && playerId != 0L) {
+            try {
+                if (afkPassActive.test(playerId)) {
+                    return LIGHT_CARD_MARKET_LISTING_LIMIT;
+                }
+            } catch (RuntimeException e) {
+                log.debug("[trade] afk_pass probe failed player={}: {}", Long.toUnsignedString(playerId), e.getMessage());
+            }
+        }
+        return BASE_MARKET_LISTING_LIMIT;
+    }
+    private static int countActiveSellerListings(Connection c, long seller, int limit) throws SQLException {
+        try (var st = c.prepareStatement(
+                "SELECT commerce_id FROM trade_commerce WHERE seller_player_id=? AND kind IN (3,4) "
+                        + "AND parent_id=0 AND status NOT IN (?,?) ORDER BY commerce_id LIMIT ? FOR UPDATE")) {
+            st.setQueryTimeout(2);
+            st.setObject(1, seller >= 0 ? (Object) seller : new java.math.BigInteger(Long.toUnsignedString(seller)));
+            st.setInt(2, CANCELLED);
+            st.setInt(3, SETTLED);
+            st.setInt(4, limit);
+            try (var rs = st.executeQuery()) {
+                int n = 0;
+                while (rs.next()) {
+                    n++;
+                }
+                return n;
+            }
+        }
+    }
     /** 每次客户端调用显式绑定原会话；共享的号源/仓储不变，不存线程局部或进程级请求状态。 */
     CommerceEngine forActor(com.game.api.proto.SessionContext actor) {
         if (actor == null || actor.getPlayerId() == 0 || actor.getAccount().isEmpty() || actor.getOwnerRevision() <= 0)
             throw new Refusal(INVALID);
-        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, referencePrices, wantedSkills);
+        return new CommerceEngine(store, ids, policy, clock, actor, playerTradeGuard, credits, referencePrices, wantedSkills, afkPassActive);
     }
     com.game.api.proto.SessionContext actor() { return actor; }
     private String playerRequestKey(long me, String request) {
@@ -228,6 +269,7 @@ public final class CommerceEngine {
             throw new Refusal(INVALID);
         if (in.getDesignatedBuyerPlayerId() == me)
             throw new Refusal(SELF);
+        int maxListings = marketListingLimit(me);
         return create(me, in.getClientRequestId(), in,
             TradeCommerceRow.newBuilder()
                 .setKind(3)
@@ -240,7 +282,12 @@ public final class CommerceEngine {
                 .setSellerAssets(in.getAssets())
                 .setDesignatedBuyerPlayerId(in.getDesignatedBuyerPlayerId())
                 .setStage("escrow"),
-            d);
+            d,
+            (c, nowMs) -> {
+                if (countActiveSellerListings(c, me, maxListings) >= maxListings) {
+                    throw new Refusal(ORDER_LIMIT);
+                }
+            });
     }
     public TradeCommerceRow lot(long me, CreateAuctionLotRequest in, Deadline d) throws SQLException {
         policy.selection(in.getAssets());
@@ -275,6 +322,7 @@ public final class CommerceEngine {
             selection.setCurrencyType(in.getCurrencyType()).setCurrencyAmount(in.getUnitPrice() * in.getQuantity());
         else
             selection.putItems(in.getItemConfigId(), in.getQuantity());
+        int maxListings = marketListingLimit(me);
         return create(me, in.getClientRequestId(), in,
             TradeCommerceRow.newBuilder()
                 .setKind(4)
@@ -286,7 +334,13 @@ public final class CommerceEngine {
                 .setUnitPrice(in.getUnitPrice())
                 .setQuantity(in.getQuantity())
                 .setCurrencyType(in.getCurrencyType()),
-            TradeCommerceWorkflow.newBuilder().setSellerAssets(selection).setStage("escrow"), d);
+            TradeCommerceWorkflow.newBuilder().setSellerAssets(selection).setStage("escrow"),
+            d,
+            (c, nowMs) -> {
+                if (countActiveSellerListings(c, me, maxListings) >= maxListings) {
+                    throw new Refusal(ORDER_LIMIT);
+                }
+            });
     }
     public TradeCommerceRow get(long me, long id) throws SQLException {
         var r = store.get(id);
