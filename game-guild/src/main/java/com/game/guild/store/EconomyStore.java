@@ -135,6 +135,52 @@ public interface EconomyStore {
         }
     }
 
+    /** B3 帮会定制帮徽解锁预留输入：仅扣帮主个人真实灵石，绝不动帮会资金。 */
+    record EmblemUnlockReserve(long opId, long playerId, long guildId, int emblemId, long costDiamond, long deadlineMs,
+                               long leaseUntilMs, long leaseToken, long nowMs, ByteString payload, ZoneFence fence,
+                               long clientRequestId) {
+        public EmblemUnlockReserve {
+            Objects.requireNonNull(payload, "payload");
+        }
+
+        public String invalidReason() {
+            if (opId == 0 || playerId == 0 || guildId == 0) {
+                return "ids must be non-zero";
+            }
+            if (emblemId <= 0 || costDiamond == 0 || nowMs == 0 || leaseToken == 0) {
+                return "emblem / cost / now / lease token must be non-zero";
+            }
+            if (Long.compareUnsigned(leaseUntilMs, nowMs) <= 0 || Long.compareUnsigned(deadlineMs, nowMs) <= 0) {
+                return "lease and deadline must be after now";
+            }
+            if (payload.isEmpty()) {
+                return "empty payload";
+            }
+            return null;
+        }
+    }
+
+    /** B3 帮会切换已解锁帮徽的结果。 */
+    record EmblemEquipped(long guildId, long actorId, int emblemId, List<Long> memberIds) {
+        public EmblemEquipped {
+            memberIds = List.copyOf(memberIds);
+        }
+
+        public Invalidation invalidation() {
+            return Invalidation.of(GuildTxOp.EMBLEM, guildId);
+        }
+
+        public List<Long> pushRecipients() {
+            List<Long> out = new ArrayList<>(memberIds.size());
+            for (long p : memberIds) {
+                if (p != actorId) {
+                    out.add(p);
+                }
+            }
+            return out;
+        }
+    }
+
     /** 一级的升级数据（GuildLevel 行的两列）：升到下一级要花的资金（0 = 满级）与这一级的成员上限。 */
     record UpgradeLevel(long upgradeCostFunds, int maxMembers) {
     }
@@ -247,6 +293,17 @@ public interface EconomyStore {
      */
     TxOutcome<Upgraded> upgradeGuild(long guildId, long playerId, int expectedLevel, UpgradeLevels levels, ZoneFence fence,
                                      Deadline deadline);
+
+    /** B3 帮会定制帮徽解锁预留：锁定帮会与帮主成员行 → 幂等复核 → 校验帮主且未解锁 → 写入 GUILD_DEBIT PENDING 行（绝不动帮会资金）。 */
+    default TxOutcome<Reserved> reserveEmblemUnlock(EmblemUnlockReserve in, Deadline deadline) {
+        throw new UnsupportedOperationException("reserveEmblemUnlock not implemented");
+    }
+
+    /** B3 帮会免费切换帮徽（0=默认，1..6 须已在本帮 unlocked_emblem_bits 中解锁）。 */
+    default TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, ZoneFence fence,
+                                                       Deadline deadline) {
+        throw new UnsupportedOperationException("equipGuildEmblem not implemented");
+    }
 
     // ================================================================ 读（自动提交，各 1000 ms 子预算）
 

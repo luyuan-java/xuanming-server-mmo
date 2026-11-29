@@ -89,6 +89,7 @@ public final class ContractSync {
     private static final List<String> MANAGED = List.of(PROTO_OUT, REGISTRY_OUT, TABLE_PROTO_OUT, TABLE_CONSTANTS_OUT,
             TIP_FAULTS_OUT, TABLE_DATA_OUT, SOURCE_INFO_OUT);
     private static final List<String> MAP_MANAGED = List.of(TABLE_DATA_OUT + "/basescene.pb",
+            TABLE_DATA_OUT + "/world.pb",
             TABLE_DATA_OUT + "/mysterymerchantspot.pb",
             TABLE_DATA_OUT + "/manifest.json", NAVIGATION_OUT, SOURCE_INFO_OUT);
 
@@ -239,7 +240,8 @@ public final class ContractSync {
         String merged = readText(out.resolve(TABLE_DATA_OUT + "/manifest.json"));
         String baseSceneBinaryHash = null;
         String baseSceneEntry = null;
-        for (String[] pair : new String[][]{{"BaseScene", "basescene.pb"}, {"MysteryMerchantSpot", "mysterymerchantspot.pb"}}) {
+        String worldBinaryHash = null;
+        for (String[] pair : new String[][]{{"BaseScene", "basescene.pb"}, {"World", "world.pb"}, {"MysteryMerchantSpot", "mysterymerchantspot.pb"}}) {
             String tableName = pair[0];
             String fileName = pair[1];
             JsonSpan sourceSpan = namedTable(sourceManifest, tableName);
@@ -260,6 +262,8 @@ public final class ContractSync {
             if ("BaseScene".equals(tableName)) {
                 baseSceneBinaryHash = binaryHash;
                 baseSceneEntry = entry;
+            } else if ("World".equals(tableName)) {
+                worldBinaryHash = binaryHash;
             }
         }
         String digest = manifestContentDigest(merged);
@@ -299,6 +303,7 @@ public final class ContractSync {
         info.put("maps.table.data.dirty", manifestValue(sourceManifest, "data_dirty"));
         info.put("maps.basescene.pb.sha256", baseSceneBinaryHash);
         info.put("maps.basescene.entry.sha256", sha256(baseSceneEntry.getBytes(StandardCharsets.UTF_8)));
+        info.put("maps.world.pb.sha256", worldBinaryHash);
         writeSourceInfo(out.resolve(SOURCE_INFO_OUT), info);
     }
 

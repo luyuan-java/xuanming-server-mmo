@@ -511,7 +511,7 @@ public class SceneNode implements SmartLifecycle {
                 ? new EquipmentRules(EquipmentTables.empty(), bound -> 0) : bagTables.equipmentRules();
         AttributeService attributes = new AttributeService(attributeTables, SceneClock.SYSTEM, currency, metrics, equipmentRules)
                 .withProgressionTables(battleProgressionTables);
-        BagFeature bagFeature = new BagFeature(bags);
+        BagFeature bagFeature = new BagFeature(bags, currency);
         EquipmentService equipment = new EquipmentService(equipmentRules, bags, currency, attributes, metrics);
         String proxyStallKey = redisKeys.craftProxyStalls(zoneId);
         String proxyReputationKey = redisKeys.craftProxyReputation(zoneId);
@@ -644,6 +644,9 @@ public class SceneNode implements SmartLifecycle {
         com.game.scene.appearance.AppearanceService appearanceService = appearanceTables == null ? null
                 : new com.game.scene.appearance.AppearanceService(appearanceTables, bags, SceneClock.SYSTEM, registry)
                         .withCurrency(currency);
+        if (rewardedAdService != null) {
+            rewardedAdService.withServices(seasonService, appearanceService, mysteryMerchantService);
+        }
         com.game.scene.rename.PlayerRenameService renameService = renameTables == null ? null
                 : new com.game.scene.rename.PlayerRenameService(renameTables, bags, SceneClock.SYSTEM, registry,
                         textGuard, guardPool, logic);

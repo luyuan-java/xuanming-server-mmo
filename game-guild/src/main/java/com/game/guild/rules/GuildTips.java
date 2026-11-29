@@ -140,6 +140,12 @@ public final class GuildTips {
     public static final int WAR_FEUD_NOT_FOUND = GuildErrorTip.guild_error.kGuildWarFeudNotFound_VALUE;
     public static final int WAR_FEUD_INVALID_TARGET = GuildErrorTip.guild_error.kGuildWarFeudInvalidTarget_VALUE;
 
+    /** B3 帮会定制帮徽（14076–14079）。 */
+    public static final int EMBLEM_INVALID = GuildErrorTip.guild_error.kGuildEmblemInvalid_VALUE;
+    public static final int EMBLEM_ALREADY_UNLOCKED = GuildErrorTip.guild_error.kGuildEmblemAlreadyUnlocked_VALUE;
+    public static final int EMBLEM_NOT_UNLOCKED = GuildErrorTip.guild_error.kGuildEmblemNotUnlocked_VALUE;
+    public static final int EMBLEM_PRICE_CHANGED = GuildErrorTip.guild_error.kGuildEmblemPriceChanged_VALUE;
+
     // ---- 通用段（tip_text.json） ----
 
     /** 信封故障：依赖故障、处理器异常、无会话、请求体非法、上行 8 / 220（§7.3）。 */
@@ -226,6 +232,8 @@ public final class GuildTips {
             case CLIENT_REQUEST_REPLAYED -> tip(GuildTip.WRITE_CONFLICT);
             case RENAME_COOLDOWN -> tip(GuildTip.RENAME_COOLDOWN);
             case RENAME_SAME_NAME -> tip(GuildTip.RENAME_SAME_NAME);
+            case EMBLEM_ALREADY_UNLOCKED -> tip(GuildTip.EMBLEM_ALREADY_UNLOCKED);
+            case EMBLEM_NOT_UNLOCKED -> tip(GuildTip.EMBLEM_NOT_UNLOCKED);
         };
     }
 

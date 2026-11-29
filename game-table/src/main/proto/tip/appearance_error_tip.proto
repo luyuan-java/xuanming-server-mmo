@@ -37,4 +37,32 @@ enum appearance_error {
 
   kAppearanceSeriesBundleCurrencyNotEnough = 33013;
 
+  kCityCelebrationNotSafeCity = 33014;
+
+  kCityCelebrationChannelFull = 33015;
+
+  kCityCelebrationNoItem = 33016;
+
+  kCityCelebrationNotFound = 33017;
+
+  kCityCelebrationAlreadyClaimed = 33018;
+
+  kCityCelebrationLevelTooLow = 33019;
+
+  kCityCelebrationWeeklyCapReached = 33020;
+
+  kCosmeticGiftNotFriend7Days = 33021;
+
+  kCosmeticGiftTargetAlreadyOwned = 33022;
+
+  kCosmeticGiftWeeklyLimitReached = 33023;
+
+  kCosmeticGiftInvalidTarget = 33024;
+
+  kCosmeticGiftCurrencyNotEnough = 33025;
+
+  kCosmeticGiftPriceChanged = 33026;
+
+  kCosmeticGiftServiceUnavailable = 33027;
+
 };

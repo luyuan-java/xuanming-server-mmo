@@ -47,8 +47,8 @@ class YuexiBayLoopbackTest {
         if (!root.resolve("tables/manifest.json").toFile().isFile()) root = Path.of("config-data");
         ConfigSceneTables tables = ConfigSceneTables.from(ConfigTables.load(root.resolve("tables")),
                 root.resolve("navmesh/current_maps"));
-        assertThat(tables.spawnPoint(3)).isEqualTo(new Vec3(36.73125, 20.19375, 0));
-        Vec3 dock = new Vec3(44.4375, 59.34375, 0);
+        assertThat(tables.spawnPoint(3)).isEqualTo(new Vec3(163.25, 89.75, 0));
+        Vec3 dock = new Vec3(197.5, 263.75, 0);
         var repository = new FakePlayerRepository();
         var server = new NodeLinkServer(1);
         var identity = new LinkIdentity(7, "yuexi-scene", 1);
@@ -91,7 +91,7 @@ class YuexiBayLoopbackTest {
                         .isEqualTo(dock.toProto());
                 assertThat(read(in).getPlayerEnterResult().getTipId()).isZero();
 
-                var requested = MoveSyncC2S.newBuilder().setLocation(Location.newBuilder().setX(dock.x()).setY(62))
+                var requested = MoveSyncC2S.newBuilder().setLocation(Location.newBuilder().setX(dock.x()).setY(268))
                         .setVelocity(Velocity.newBuilder().setY(8)).setInputSeq(42).build();
                 write(out, NodeLinkFrame.newBuilder().setClientForward(ClientForward.newBuilder()
                         .setSessionId(11).setPlayerId(1001).setMessageId(Contracts.IDS.moveSync())
@@ -100,7 +100,7 @@ class YuexiBayLoopbackTest {
                 var ack = MoveAckS2C.parseFrom(frame.getSerializedMessage());
                 assertThat(ack.getInputSeq()).isEqualTo(42);
                 assertThat(ack.getServerLocation().getX()).isEqualTo(dock.x());
-                assertThat(ack.getServerLocation().getY()).isBetween(59.4, 59.499);
+                assertThat(ack.getServerLocation().getY()).isBetween(265.9, 265.999);
                 assertThat(ack.getServerVelocity()).isEqualTo(Velocity.getDefaultInstance());
             } finally {
                 server.closeAndJoin(Duration.ofSeconds(6));

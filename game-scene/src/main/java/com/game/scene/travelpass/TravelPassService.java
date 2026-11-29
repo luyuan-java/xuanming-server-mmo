@@ -594,7 +594,36 @@ public final class TravelPassService {
         }
         int before = Math.min(prog.progressPoints(), active.maxPoints());
         if (before >= active.maxPoints()) {
-            return false;
+            ResolvedSeason fallback = null;
+            for (ResolvedSeason nxt : tables.enabledSeasons()) {
+                if (nxt.id() == active.id()) {
+                    continue;
+                }
+                SeasonProgress np = comp.season(nxt.id());
+                int nPts = np == null ? 0 : Math.min(np.progressPoints(), nxt.maxPoints());
+                boolean nUnlocked = np != null && np.premiumUnlocked();
+                if (isSeasonOpenForPlayer(nxt, nowMs, nUnlocked) && Integer.compareUnsigned(nPts, nxt.maxPoints()) < 0) {
+                    fallback = nxt;
+                    break;
+                }
+            }
+            if (fallback == null) {
+                return false;
+            }
+            active = fallback;
+            comp.setActivePassId(active.id());
+            gain = computeBattlePoints(active, settlement);
+            if (gain <= 0) {
+                return false;
+            }
+            prog = comp.findOrAddSeason(active.id());
+            if (prog == null) {
+                return false;
+            }
+            before = Math.min(prog.progressPoints(), active.maxPoints());
+            if (before >= active.maxPoints()) {
+                return false;
+            }
         }
         int after = before + Math.min(gain, active.maxPoints() - before);
         prog.setProgressPoints(after);
@@ -974,5 +1003,41 @@ public final class TravelPassService {
 
     private static EquipTravelPassCosmeticResponse rejectEquip(int tipId) {
         return EquipTravelPassCosmeticResponse.newBuilder().setErrorMessage(tip(tipId)).build();
+    }
+
+    /** 好友外观赠礼：授予目标期次游历手记典藏轨（返回 true 表示成功入账，false 表示目标原本已拥有需原路退款）。 */
+    public boolean grantPremiumFromGift(ScenePlayer player, int passId, long nowMs) {
+        ResolvedSeason season = tables.season(passId);
+        if (season == null) {
+            return false;
+        }
+        PlayerTravelPass comp = player.travelPass();
+        SeasonProgress existing = comp.season(passId);
+        if (existing != null && existing.premiumUnlocked()) {
+            return false;
+        }
+        SeasonProgress prog = comp.findOrAddSeason(passId);
+        if (prog == null) {
+            return false;
+        }
+        prog.setPremiumUnlocked(true);
+        prog.setPremiumUnlockedAtMs(nowMs);
+        prog.setLastUpdatedAtMs(nowMs);
+        comp.bumpRevision();
+        return true;
+    }
+
+    /** 渠道支付撤单（M-4）：撤销好友赠礼授予的游历手记典藏轨。 */
+    public boolean revokePremiumFromChargeback(ScenePlayer player, int passId, long nowMs) {
+        PlayerTravelPass comp = player.travelPass();
+        SeasonProgress existing = comp.season(passId);
+        if (existing == null || !existing.premiumUnlocked()) {
+            return true;
+        }
+        existing.setPremiumUnlocked(false);
+        existing.setPremiumUnlockedAtMs(0L);
+        existing.setLastUpdatedAtMs(nowMs);
+        comp.bumpRevision();
+        return true;
     }
 }

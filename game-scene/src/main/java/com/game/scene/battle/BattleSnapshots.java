@@ -117,6 +117,20 @@ public final class BattleSnapshots {
                 snapshot.putEquippedSkillVfx(skillId, cosmeticId);
             }
         });
+        int formSkinId = player.appearance().equippedShowcaseCosmetic(1);
+        if (formSkinId > 0) {
+            var sc = tables.showcaseCosmetic(formSkinId);
+            if (sc != null && sc.getSlotKind() == 1 && player.appearance().isShowcaseCosmeticOwned(formSkinId - 1)) {
+                snapshot.setFormationSkinId(formSkinId);
+            }
+        }
+        int entranceSkinId = player.appearance().equippedShowcaseCosmetic(2);
+        if (entranceSkinId > 0) {
+            var sc = tables.showcaseCosmetic(entranceSkinId);
+            if (sc != null && sc.getSlotKind() == 2 && player.appearance().isShowcaseCosmeticOwned(entranceSkinId - 1)) {
+                snapshot.setEntranceVictorySkinId(entranceSkinId);
+            }
+        }
         // 无装备战斗属性时保持旧快照的缺省 presence；消费者按 0 处理。
         if (!attributes.combat().equals(com.game.proto.CombatAttributes.getDefaultInstance())) {
             snapshot.setCombat(attributes.combat());

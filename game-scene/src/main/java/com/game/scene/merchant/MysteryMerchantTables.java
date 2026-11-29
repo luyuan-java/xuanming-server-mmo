@@ -63,6 +63,10 @@ public final class MysteryMerchantTables {
         return goodsById.get(goodsId);
     }
 
+    public java.util.Collection<MysteryMerchantGoodsTable> allGoods() {
+        return goodsById.values();
+    }
+
     /** 向上取整折后价：{@code ceil(price * percent / 100)}。 */
     public static long discountedPrice(long originalPrice, int percent) {
         return (originalPrice * percent + 99L) / 100L;

@@ -81,10 +81,10 @@ public final class GuildPushes {
     /** 未知的 kind 一律归到这个标签（基线 changeKindLabel 的 default）。 */
     public static final String OTHER_KIND = "other";
 
-    /** kind 标签的固定集合：14 个有意义的值 + other（基线 push.go:232-269，含 4.5 / 4.6 与改名；指标启动即全部预建）。 */
+    /** kind 标签的固定集合：15 个有意义的值 + other（基线 push.go:232-269，含 4.5 / 4.6、改名与帮徽；指标启动即全部预建）。 */
     public static final List<String> KIND_LABELS = List.of("member_joined", "member_left", "member_kicked", "role_changed",
             "leader_transferred", "disbanded", "application_received", "application_rejected", "funds_changed", "level_up",
-            "announcement_changed", "activity_changed", "delivery_done", "renamed", OTHER_KIND);
+            "announcement_changed", "activity_changed", "delivery_done", "renamed", "emblem_changed", OTHER_KIND);
 
     private final Pusher pusher;
     private final PushMetrics metrics;
@@ -198,6 +198,8 @@ public final class GuildPushes {
                     GUILD_ASSET_OP_KIND_WAR_REWARD, GUILD_ASSET_OP_KIND_BOUNTY_ESCROW,
                     GUILD_ASSET_OP_KIND_BOUNTY_PAYOUT ->
                     change = GuildChangeKind.GUILD_CHANGE_KIND_DELIVERY_DONE;
+            case GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK ->
+                    change = GuildChangeKind.GUILD_CHANGE_KIND_EMBLEM_CHANGED;
             default -> {
                 log.error("[GuildEconomy] finalized op of unknown kind={} guild={} player={}, no push", kind,
                         Long.toUnsignedString(guildId), Long.toUnsignedString(playerId));
@@ -213,6 +215,11 @@ public final class GuildPushes {
      */
     public void levelUp(long guildId, long actor, Collection<Long> recipients) {
         notify(GuildChangeKind.GUILD_CHANGE_KIND_LEVEL_UP, guildId, actor, 0, recipients);
+    }
+
+    /** 帮徽切换成功后的 EMBLEM_CHANGED 16：通知全帮除操作者。 */
+    public void emblemChanged(long guildId, long actor, Collection<Long> recipients) {
+        notify(GuildChangeKind.GUILD_CHANGE_KIND_EMBLEM_CHANGED, guildId, actor, 0, recipients);
     }
 
     private void record(String label, long guildId, List<Long> ids, Map<Long, PlayerPushes.Outcome> outcomes,
@@ -306,6 +313,7 @@ public final class GuildPushes {
             case GUILD_CHANGE_KIND_ACTIVITY_CHANGED -> "activity_changed";
             case GUILD_CHANGE_KIND_DELIVERY_DONE -> "delivery_done";
             case GUILD_CHANGE_KIND_RENAMED -> "renamed";
+            case GUILD_CHANGE_KIND_EMBLEM_CHANGED -> "emblem_changed";
             default -> OTHER_KIND;
         };
     }

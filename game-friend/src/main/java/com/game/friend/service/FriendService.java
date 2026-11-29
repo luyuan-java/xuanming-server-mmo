@@ -412,8 +412,12 @@ public final class FriendService {
                     .build();
         }
         try {
-            FriendStore.SocialRelationSummary res = store.batchCheckSocialRelations(
-                    request.getSideAPlayerIdsList(), request.getSideBPlayerIdsList(), listLimit, deadline);
+            long minDurationMs = Math.max(0L, request.getMinFriendDurationMs());
+            FriendStore.SocialRelationSummary res = minDurationMs > 0L
+                    ? store.batchCheckSocialRelations(request.getSideAPlayerIdsList(), request.getSideBPlayerIdsList(),
+                            listLimit, minDurationMs, clockMs.getAsLong(), deadline)
+                    : store.batchCheckSocialRelations(request.getSideAPlayerIdsList(), request.getSideBPlayerIdsList(),
+                            listLimit, deadline);
             return BatchCheckSocialRelationsResponse.newBuilder()
                     .setHasAnyBlock(res.hasAnyBlock())
                     .setAllAreFriends(res.allAreFriends())

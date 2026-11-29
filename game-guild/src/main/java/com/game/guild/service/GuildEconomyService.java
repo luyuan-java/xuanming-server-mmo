@@ -25,6 +25,8 @@ import com.game.guild.service.EconomyViews.OrderView;
 import com.game.guild.service.GuildAccess.Membership;
 import com.game.guild.store.EconomyStore;
 import com.game.guild.store.EconomyStore.Contribution;
+import com.game.guild.store.EconomyStore.EmblemEquipped;
+import com.game.guild.store.EconomyStore.EmblemUnlockReserve;
 import com.game.guild.store.EconomyStore.OpState;
 import com.game.guild.store.EconomyStore.Reserved;
 import com.game.guild.store.EconomyStore.ShopReserved;
@@ -35,10 +37,13 @@ import com.game.guild.store.TxOutcome;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.proto.TransactionType;
+import com.game.proto.common.base.CurrencyType;
 import com.game.proto.guild.BuyGuildShopGoodsRequest;
 import com.game.proto.guild.BuyGuildShopGoodsResponse;
 import com.game.proto.guild.DonateToGuildRequest;
 import com.game.proto.guild.DonateToGuildResponse;
+import com.game.proto.guild.EquipGuildEmblemRequest;
+import com.game.proto.guild.EquipGuildEmblemResponse;
 import com.game.proto.guild.GetGuildDonateOptionsRequest;
 import com.game.proto.guild.GetGuildDonateOptionsResponse;
 import com.game.proto.guild.GetGuildShopRequest;
@@ -47,6 +52,8 @@ import com.game.proto.guild.GuildAssetOrderStatus;
 import com.game.proto.guild.GuildDonationView;
 import com.game.proto.guild.GuildInfo;
 import com.game.proto.guild.GuildShopOrderView;
+import com.game.proto.guild.UnlockGuildEmblemRequest;
+import com.game.proto.guild.UnlockGuildEmblemResponse;
 import com.game.proto.guild.UpgradeGuildRequest;
 import com.game.proto.guild.UpgradeGuildResponse;
 import com.game.table.GuildDonateTable;
@@ -772,6 +779,160 @@ public final class GuildEconomyService {
 
     private static BuyGuildShopGoodsResponse buyTip(GuildTip tip) {
         return BuyGuildShopGoodsResponse.newBuilder().setErrorMessage(tip.proto()).build();
+    }
+
+    // ================================================================ UnlockGuildEmblem（598）& EquipGuildEmblem（599）
+
+    /** B3 帮会定制帮徽解锁：仅帮主个人真实灵石（CURRENCY_TYPE_DIAMOND=1）买断，0 数值加成，绝不动帮会资金。 */
+    public CompletableFuture<UnlockGuildEmblemResponse> unlockGuildEmblem(long me, UnlockGuildEmblemRequest request,
+                                                                          Deadline deadline) {
+        if (request.getClientRequestId() == 0L) {
+            return done(EconomyRpc.UNLOCK_EMBLEM, unlockEmblemTip(GuildTip.CLIENT_REQUEST_CONFLICT),
+                    EconomyResult.OTHER_REJECT);
+        }
+        int emblemId = request.getEmblemId();
+        long price = GuildLimits.emblemPriceDiamond(emblemId);
+        if (price == 0L) {
+            return done(EconomyRpc.UNLOCK_EMBLEM, unlockEmblemTip(GuildTip.EMBLEM_INVALID), EconomyResult.OTHER_REJECT);
+        }
+        if (request.getExpectedPriceDiamond() != 0L && request.getExpectedPriceDiamond() != price) {
+            return done(EconomyRpc.UNLOCK_EMBLEM, unlockEmblemTip(GuildTip.EMBLEM_PRICE_CHANGED),
+                    EconomyResult.OTHER_REJECT);
+        }
+        return withClientRequest(EconomyRpc.UNLOCK_EMBLEM, request.getClientRequestId(),
+                () -> replayEmblemUnlock(me, request, price, deadline),
+                () -> unlockEmblemOnce(me, request, price, deadline));
+    }
+
+    private Answer<UnlockGuildEmblemResponse> replayEmblemUnlock(long me, UnlockGuildEmblemRequest request, long price,
+                                                                 Deadline deadline) {
+        Optional<EconomyStore.ClientRequestHit> hit = clientRequestHit(me, request.getClientRequestId(), deadline);
+        if (hit.isEmpty()) {
+            return null;
+        }
+        GuildTip conflict = clientRequestMismatch(hit.get(), GuildAssetOpKind.GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK,
+                request.getEmblemId(), 1, 0L);
+        if (conflict != null) {
+            return new Answer<>(unlockEmblemTip(conflict), EconomyResult.REQUEST_CONFLICT);
+        }
+        GuildAssetOpRow row = hit.get().op().orElseThrow();
+        OrderView view = EconomyViews.orderViewOf(row.getStatus(), row.getLastReason(), row.getReasonTipId());
+        UnlockGuildEmblemResponse resp = unlockEmblemResponse(row.getOpId(), request.getEmblemId(), price, view, true,
+                freshGuildInfo(row.getGuildId(), me, deadline));
+        return new Answer<>(resp, EconomyResult.REPLAYED);
+    }
+
+    private Attempt<UnlockGuildEmblemResponse> unlockEmblemOnce(long me, UnlockGuildEmblemRequest request, long price,
+                                                                Deadline deadline) {
+        long start = clockMs.getAsLong();
+        Prelude p = economyCaller(me, deadline);
+        if (p.tip() != null) {
+            return Attempt.rejected(unlockEmblemTip(p.tip()), EconomyResult.NOT_MEMBER);
+        }
+        GuildData g = p.guild();
+        if (g.leaderId() != me) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.NOT_LEADER_EMBLEM), EconomyResult.RANK);
+        }
+        if (channel == null) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.ASSET_CHANNEL_DISABLED), EconomyResult.DISABLED);
+        }
+        int emblemId = request.getEmblemId();
+        if ((g.unlockedEmblemBits() & (1L << emblemId)) != 0L) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.EMBLEM_ALREADY_UNLOCKED), EconomyResult.OTHER_REJECT);
+        }
+        OptionalLong deadlineAfter = tables.assetOpDeadlineMs();
+        if (deadlineAfter.isEmpty()) {
+            throw new GuildFaultException("GuildRule row " + GuildTableRules.RULE_ROW_ID + " missing");
+        }
+        AssetBundle bundle = AssetBundle.newBuilder().addCurrencies(AssetCurrency.newBuilder()
+                .setCurrencyType(CurrencyType.CURRENCY_TYPE_DIAMOND_VALUE).setAmount(price)).build();
+        long token = AssetOpDecisions.leaseToken(tokens);
+        long opId = mintOpId(me);
+        if (opId == 0) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.ASSET_OP_ID_UNAVAILABLE), EconomyResult.ID_UNAVAILABLE);
+        }
+        long deadlineMs = start + deadlineAfter.getAsLong();
+        TxOutcome<Reserved> outcome = store.reserveEmblemUnlock(new EmblemUnlockReserve(opId, me, g.guildId(), emblemId,
+                price, deadlineMs, start + insertLeaseMs, token, start, bundle.toByteString(), access.txFence(),
+                request.getClientRequestId()), deadline);
+        if (outcome.rejection() == GuildReject.CLIENT_REQUEST_REPLAYED) {
+            return Attempt.replayRaced();
+        }
+        if (!(outcome instanceof TxOutcome.Ok<Reserved> ok)) {
+            Answer<GuildTip> reply = rejectReply(me, g.guildId(), outcome.rejection(), deadline);
+            return Attempt.rejected(unlockEmblemTip(reply.response()), reply.result());
+        }
+        Reserved reserved = ok.value();
+        AssetOp op = new AssetOp(opId, me, AssetStream.ASSET_STREAM_GUILD_DEBIT_VALUE, reserved.seq(), reserved.streamEpoch(),
+                opId, TransactionType.TX_GUILD_EMBLEM_UNLOCK_VALUE, bundle, 0, deadlineMs, token, 0);
+        Supplier<UnlockGuildEmblemResponse> fallback = () -> unlockEmblemResponse(opId, emblemId, price,
+                new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_PENDING, 0), false, null);
+        return Attempt.written(onWorker(EconomyRpc.UNLOCK_EMBLEM, deliverNow(op, AssetKind.EMBLEM_UNLOCK, deadline), () -> {
+            OrderView view = settledView(opId, deadline);
+            UnlockGuildEmblemResponse resp = unlockEmblemResponse(opId, emblemId, price, view, false,
+                    freshGuildInfo(g.guildId(), me, deadline));
+            return new Answer<>(resp, EconomyViews.resultOfOrder(view.status()));
+        }, () -> new Answer<>(fallback.get(), EconomyResult.PENDING), deadline));
+    }
+
+    private static UnlockGuildEmblemResponse unlockEmblemResponse(long opId, int emblemId, long price, OrderView view,
+                                                                  boolean replayed, GuildInfo guild) {
+        UnlockGuildEmblemResponse.Builder b = UnlockGuildEmblemResponse.newBuilder()
+                .setReplayed(replayed)
+                .setOpId(opId)
+                .setStatus(view.status())
+                .setReasonTipId(view.reason())
+                .setEmblemId(emblemId)
+                .setCostDiamond(price);
+        GuildTip reject = EconomyViews.donationRejectTip(view.status(), view.reason());
+        if (reject != null) {
+            b.setErrorMessage(reject.proto());
+        }
+        if (guild != null) {
+            b.setGuild(guild);
+        }
+        return b.build();
+    }
+
+    private static UnlockGuildEmblemResponse unlockEmblemTip(GuildTip tip) {
+        return UnlockGuildEmblemResponse.newBuilder().setErrorMessage(tip.proto()).build();
+    }
+
+    /** B3 帮会免费切换已解锁帮徽（0=默认免费帮徽；1..6 须已解锁），不经资产通道。 */
+    public EquipGuildEmblemResponse equipGuildEmblem(long me, EquipGuildEmblemRequest request, Deadline deadline) {
+        return counted(EconomyRpc.EQUIP_EMBLEM, () -> equipEmblem(me, request.getEmblemId(), deadline));
+    }
+
+    private Answer<EquipGuildEmblemResponse> equipEmblem(long me, int emblemId, Deadline deadline) {
+        if (Integer.compareUnsigned(emblemId, GuildLimits.MAX_GUILD_EMBLEM_ID) > 0) {
+            return new Answer<>(EquipGuildEmblemResponse.newBuilder().setErrorMessage(GuildTip.EMBLEM_INVALID.proto()).build(),
+                    EconomyResult.OTHER_REJECT);
+        }
+        Prelude p = economyCaller(me, deadline);
+        if (p.tip() != null) {
+            return new Answer<>(EquipGuildEmblemResponse.newBuilder().setErrorMessage(p.tip().proto()).build(),
+                    EconomyResult.NOT_MEMBER);
+        }
+        GuildData g = p.guild();
+        if (g.leaderId() != me) {
+            return new Answer<>(EquipGuildEmblemResponse.newBuilder().setErrorMessage(GuildTip.NOT_LEADER_EMBLEM.proto()).build(),
+                    EconomyResult.RANK);
+        }
+        TxOutcome<EmblemEquipped> outcome = store.equipGuildEmblem(g.guildId(), me, emblemId, access.txFence(), deadline);
+        if (!(outcome instanceof TxOutcome.Ok<EmblemEquipped> ok)) {
+            Answer<GuildTip> reply = rejectReply(me, g.guildId(), outcome.rejection(), deadline);
+            return new Answer<>(EquipGuildEmblemResponse.newBuilder().setErrorMessage(reply.response().proto()).build(),
+                    reply.result());
+        }
+        EmblemEquipped equipped = ok.value();
+        access.invalidate(equipped.invalidation(), deadline);
+        pushes.emblemChanged(g.guildId(), me, equipped.pushRecipients());
+        EquipGuildEmblemResponse.Builder resp = EquipGuildEmblemResponse.newBuilder();
+        GuildInfo info = freshGuildInfo(g.guildId(), me, deadline);
+        if (info != null) {
+            resp.setGuild(info);
+        }
+        return new Answer<>(resp.build(), EconomyResult.OK);
     }
 
     /**

@@ -84,7 +84,9 @@ public interface GuildAssetStore {
         /** 捐献扣款成功，帮会还在但捐献者已离帮：只记资金、跳过帮贡。 */
         DONATE_MEMBER_GONE("donate", "member_gone"),
         /** 兑换被永久拒绝，但兑换者已不是该帮成员：帮贡退不回去（限购照退）。 */
-        SHOP_REFUND_MEMBER_GONE("shop", "refund_member_gone");
+        SHOP_REFUND_MEMBER_GONE("shop", "refund_member_gone"),
+        /** 定制帮徽扣款成功，但绑定的帮会已解散：无法写入 unlocked_emblem_bits。 */
+        EMBLEM_GUILD_GONE("emblem_unlock", "guild_gone");
 
         private final String kind;
         private final String what;

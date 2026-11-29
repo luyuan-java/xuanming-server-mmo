@@ -51,6 +51,8 @@ public final class GuildMethods {
     public static final String UPGRADE_GUILD = "UpgradeGuild";
     public static final String GET_GUILD_SHOP = "GetGuildShop";
     public static final String BUY_GUILD_SHOP_GOODS = "BuyGuildShopGoods";
+    public static final String UNLOCK_GUILD_EMBLEM = "UnlockGuildEmblem";
+    public static final String EQUIP_GUILD_EMBLEM = "EquipGuildEmblem";
 
     // ---- 4.6 活动（生产使用真实 SQL 活动服务）----
     public static final String GET_GUILD_ACTIVITIES = "GetGuildActivities";
@@ -80,7 +82,7 @@ public final class GuildMethods {
             REVIEW_GUILD_APPLICATION, GET_GUILD_RANK, GET_GUILD_RANK_BY_GUILD);
 
     public static final List<String> ECONOMY_REQUESTS = List.of(GET_GUILD_DONATE_OPTIONS, DONATE_TO_GUILD, UPGRADE_GUILD,
-            GET_GUILD_SHOP, BUY_GUILD_SHOP_GOODS);
+            GET_GUILD_SHOP, BUY_GUILD_SHOP_GOODS, UNLOCK_GUILD_EMBLEM, EQUIP_GUILD_EMBLEM);
 
     public static final List<String> FORBIDDEN = List.of(UPDATE_GUILD_SCORE, NOTIFY_GUILD_CHANGED, NOTIFY_GUILD_WAR_ALERT);
 

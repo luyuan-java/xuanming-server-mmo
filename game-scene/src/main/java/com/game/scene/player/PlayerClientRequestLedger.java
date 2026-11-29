@@ -57,6 +57,13 @@ public final class PlayerClientRequestLedger {
     public static final int KIND_CLAIM_REWARDED_AD = 21;
     public static final int KIND_RENT_SKILL_LOADOUT_SLOTS = 30;
     public static final int KIND_BUY_APPEARANCE_SERIES_BUNDLE = 31;
+    public static final int KIND_EQUIP_SHOWCASE_COSMETIC = 32;
+    public static final int KIND_CAST_CITY_CELEBRATION = 33;
+    public static final int KIND_CLAIM_CITY_CELEBRATION_GIFT = 34;
+    public static final int KIND_SEND_COSMETIC_GIFT = 35;
+    public static final int KIND_EXPAND_BAG_CAPACITY = 36;
+    public static final int KIND_UNLOCK_PET_SQUAD_PRESET_SLOT = 37;
+    public static final int KIND_EXPAND_SAVED_BUILD_SLOTS = 38;
 
     public enum Verdict {
         NEW, REPLAY, MISMATCH

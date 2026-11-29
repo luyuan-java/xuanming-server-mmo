@@ -52,7 +52,11 @@ message GuildRow {
   uint64 score_version = 12;
   // 上一次帮会改名成功的时刻 Unix 毫秒（0 = 从未改过名；冷却判定以此为准）。
   uint64 renamed_ms = 13;
-  // 追加区：从 14 起。
+  // B3：当前装备的帮会定制徽记皮肤 ID（0 = 默认帮徽，1..6 = 帮主个人买断定制帮徽）。
+  uint32 emblem_skin_id = 14;
+  // B3：本帮已永久解锁的定制帮徽位图（bit (id - 1) 置 1 表示该帮徽永久归属本帮）。
+  uint64 unlocked_emblem_bits = 15;
+  // 追加区：从 16 起。
 }
 
 // S：玩家串行化守卫行（guild_db.proto:42-53）。每玩家一行，只作锁行；player_id = 0 是全局插入守卫哨兵行（启动期建好、永不删除）。
@@ -128,6 +132,7 @@ enum GuildAssetOpKind {
   GUILD_ASSET_OP_KIND_WAR_REWARD = 5;       // 帮战奖励（银两/宝箱/分红）：GUILD_CREDIT 流
   GUILD_ASSET_OP_KIND_BOUNTY_ESCROW = 6;    // 发布追杀令银两托管扣款：GUILD_DEBIT 流
   GUILD_ASSET_OP_KIND_BOUNTY_PAYOUT = 7;    // 追杀/反杀赏金与过期退本金：GUILD_CREDIT 流
+  GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK = 8;    // B3 帮主个人真实灵石买断本帮永久定制帮徽：GUILD_DEBIT 流
 }
 
 // 计数种类（guild_db.proto:117-122）。

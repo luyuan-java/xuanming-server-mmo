@@ -4,10 +4,14 @@ import static com.game.scene.world.SceneMessageIds.tip;
 
 import com.game.proto.BuyAppearanceSeriesBundleRequest;
 import com.game.proto.CancelAppearanceTrialRequest;
+import com.game.proto.CastCityCelebrationRequest;
+import com.game.proto.ClaimCityCelebrationGiftRequest;
 import com.game.proto.EquipPetCosmeticRequest;
+import com.game.proto.EquipShowcaseCosmeticRequest;
 import com.game.proto.EquipSkillVfxRequest;
 import com.game.proto.GetAppearanceInfoRequest;
 import com.game.proto.GetAppearanceInfoResponse;
+import com.game.proto.SendCosmeticGiftRequest;
 import com.game.proto.StartAppearanceTrialRequest;
 import com.game.proto.SwitchAppearanceRequest;
 import com.game.scene.world.BattlePolicy;
@@ -49,5 +53,13 @@ public final class AppearanceFeature implements SceneFeature {
                 (call, req) -> call.reply(service.equipSkillVfx(call.world(), call.player(), req)));
         r.on(SERVICE, "BuyAppearanceSeriesBundle", BuyAppearanceSeriesBundleRequest.class, FreezePolicy.GATED, BattlePolicy.ALLOW,
                 (call, req) -> call.reply(service.buySeriesBundle(call.world(), call.player(), req)));
+        r.on(SERVICE, "EquipShowcaseCosmetic", EquipShowcaseCosmeticRequest.class, FreezePolicy.GATED, BattlePolicy.ALLOW,
+                (call, req) -> call.reply(service.equipShowcaseCosmetic(call.world(), call.player(), req)));
+        r.on(SERVICE, "CastCityCelebration", CastCityCelebrationRequest.class, FreezePolicy.GATED, BattlePolicy.REJECT,
+                (call, req) -> call.reply(service.castCityCelebration(call.world(), call.player(), req)));
+        r.on(SERVICE, "ClaimCityCelebrationGift", ClaimCityCelebrationGiftRequest.class, FreezePolicy.GATED, BattlePolicy.ALLOW,
+                (call, req) -> call.reply(service.claimCityCelebrationGift(call.world(), call.player(), req)));
+        r.on(SERVICE, "SendCosmeticGift", SendCosmeticGiftRequest.class, FreezePolicy.GATED, BattlePolicy.ALLOW,
+                (call, req) -> call.reply(service.sendCosmeticGift(call.world(), call.player(), req)));
     }
 }

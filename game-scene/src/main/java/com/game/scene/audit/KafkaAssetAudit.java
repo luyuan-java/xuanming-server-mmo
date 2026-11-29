@@ -146,6 +146,15 @@ public final class KafkaAssetAudit implements AssetAudit {
             case JIANGHU_CLEAR_MARK -> TransactionReason.TX_ITEM_DESTROY;
             case APPEARANCE_SERIES_BUNDLE -> TransactionReason.TX_SHOP_BUY;
             case AFK_PASS_BONUS_GRANT -> TransactionReason.TX_SYSTEM_GRANT;
+            case SOCIAL_CELEBRATION_CAST -> TransactionReason.TX_ITEM_DESTROY;
+            case SOCIAL_CELEBRATION_CLAIM -> TransactionReason.TX_SYSTEM_GRANT;
+            case COSMETIC_GIFT_SEND -> TransactionReason.TX_SHOP_BUY;
+            case COSMETIC_GIFT_REFUND -> TransactionReason.TX_SYSTEM_GRANT;
+            case COSMETIC_GIFT_REVOKE -> TransactionReason.TX_PAYMENT_REVERSAL;
+            case BAG_EXPAND -> TransactionReason.TX_SHOP_BUY;
+            case PET_SQUAD_SLOT_UNLOCK -> TransactionReason.TX_SHOP_BUY;
+            case BUILD_BOOKMARK_EXPAND -> TransactionReason.TX_SHOP_BUY;
+            case GUILD_EMBLEM_UNLOCK -> TransactionReason.TX_SHOP_BUY;
         };
     }
 }

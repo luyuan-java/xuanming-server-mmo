@@ -20,7 +20,8 @@ public final class GuildSnapshots {
         GuildSnapshot.Builder b = GuildSnapshot.newBuilder()
                 .setGuildId(g.guildId()).setName(g.name()).setLeaderId(g.leaderId()).setLevel(g.level())
                 .setAnnouncement(g.announcement()).setCreateTimeMs(g.createTimeMs()).setMaxMembers(g.maxMembers())
-                .setZoneId(g.zoneId()).setScore(g.score()).setFunds(g.funds());
+                .setZoneId(g.zoneId()).setScore(g.score()).setFunds(g.funds())
+                .setEmblemSkinId(g.emblemSkinId()).setUnlockedEmblemBits(g.unlockedEmblemBits());
         for (GuildData.Member m : g.members()) {
             b.addMembers(GuildMemberSnapshot.newBuilder()
                     .setPlayerId(m.playerId()).setRole(m.role()).setJoinTimeMs(m.joinTimeMs())
@@ -38,6 +39,7 @@ public final class GuildSnapshots {
                     m.getContributionTotal(), m.getContributionBalance()));
         }
         return new GuildData(s.getGuildId(), s.getName(), s.getLeaderId(), s.getLevel(), s.getAnnouncement(),
-                s.getCreateTimeMs(), s.getMaxMembers(), s.getZoneId(), s.getScore(), s.getFunds(), members);
+                s.getCreateTimeMs(), s.getMaxMembers(), s.getZoneId(), s.getScore(), s.getFunds(), members,
+                s.getEmblemSkinId(), s.getUnlockedEmblemBits());
     }
 }

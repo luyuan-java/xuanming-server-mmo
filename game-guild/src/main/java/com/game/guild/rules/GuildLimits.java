@@ -218,6 +218,21 @@ public final class GuildLimits {
     /** 保留期判定的安全余量：{@code cutoff = now + 它 − TerminalRetention}。 */
     public static final long APPLIED_OPS_RETENTION_SAFETY_MS = 3_600_000L;
 
+    // ---- B3 帮会定制帮徽外观（仅帮主个人真实灵石买断，0 数值、不动帮会资金） ----
+
+    /** 定制帮徽 ID 上界（1..3=180 真实灵石，4..6=300 真实灵石；0=免费默认帮徽）。 */
+    public static final int MAX_GUILD_EMBLEM_ID = 6;
+
+    public static long emblemPriceDiamond(int emblemId) {
+        if (emblemId >= 1 && emblemId <= 3) {
+            return 180L;
+        }
+        if (emblemId >= 4 && emblemId <= MAX_GUILD_EMBLEM_ID) {
+            return 300L;
+        }
+        return 0L;
+    }
+
     private GuildLimits() {
     }
 }

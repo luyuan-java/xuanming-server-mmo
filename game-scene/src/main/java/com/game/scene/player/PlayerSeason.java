@@ -25,6 +25,7 @@ public final class PlayerSeason {
     private int equippedFormationId;
     private WuxingTowerState wuxingTower = WuxingTowerState.getDefaultInstance();
     private final List<SavedBattleBuildBookmarkState> savedBuilds = new ArrayList<>();
+    private int extraSavedBuildSlots;
     private UnknownFieldSet unknownFields = UnknownFieldSet.getDefaultInstance();
 
     private PlayerSeason() {
@@ -56,6 +57,7 @@ public final class PlayerSeason {
             out.wuxingTower = state.getWuxingTower();
         }
         out.savedBuilds.addAll(state.getSavedBuildsList());
+        out.extraSavedBuildSlots = state.getExtraSavedBuildSlots();
         out.unknownFields = state.getUnknownFields();
         return out;
     }
@@ -137,6 +139,14 @@ public final class PlayerSeason {
         }
     }
 
+    public int extraSavedBuildSlots() {
+        return extraSavedBuildSlots;
+    }
+
+    public void setExtraSavedBuildSlots(int extraSavedBuildSlots) {
+        this.extraSavedBuildSlots = extraSavedBuildSlots;
+    }
+
     public boolean isEmpty() {
         return records.isEmpty()
                 && unlockedHonorWords.isEmpty()
@@ -145,6 +155,7 @@ public final class PlayerSeason {
                 && equippedFormationId == 0
                 && wuxingTower.equals(WuxingTowerState.getDefaultInstance())
                 && savedBuilds.isEmpty()
+                && extraSavedBuildSlots == 0
                 && unknownFields.asMap().isEmpty();
     }
 
@@ -164,6 +175,9 @@ public final class PlayerSeason {
         }
         if (!savedBuilds.isEmpty()) {
             out.addAllSavedBuilds(savedBuilds);
+        }
+        if (extraSavedBuildSlots != 0) {
+            out.setExtraSavedBuildSlots(extraSavedBuildSlots);
         }
         out.setUnknownFields(unknownFields);
         return out.build();

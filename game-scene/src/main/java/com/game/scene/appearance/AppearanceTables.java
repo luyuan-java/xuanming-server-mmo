@@ -4,6 +4,7 @@ import com.game.table.AppearanceRuleTable;
 import com.game.table.AppearanceSeriesTable;
 import com.game.table.CharacterAppearanceTable;
 import com.game.table.ConfigTables;
+import com.game.table.CosmeticShowcaseTable;
 import com.game.table.PetCosmeticTable;
 import com.game.table.SkillVfxCosmeticTable;
 import java.util.ArrayList;
@@ -52,6 +53,11 @@ public final class AppearanceTables {
                                    long mallSkuId, String acquireHint, String desc,
                                    int cardItemId, int cardItemCount, int spiritShopGoodsId) { }
 
+    public record ShowcaseCosmetic(int configId, int bitIndex, String cosmeticKey, int slotKind,
+                                   String name, String assetKey, String secondaryAssetKey, int sortOrder,
+                                   int cardItemId, int cardItemCount, int spiritShopGoodsId,
+                                   String acquireHint, String desc) { }
+
     private final Rule rule;
     private final List<Entry> enabledEntries;
     private final Map<String, Entry> enabledByAppearanceId;
@@ -61,12 +67,20 @@ public final class AppearanceTables {
     private final Map<Integer, PetCosmetic> enabledPetCosmeticsById;
     private final List<SkillVfxCosmetic> enabledSkillVfxCosmetics;
     private final Map<Integer, SkillVfxCosmetic> enabledSkillVfxCosmeticsById;
+    private final List<ShowcaseCosmetic> enabledShowcaseCosmetics;
+    private final Map<Integer, ShowcaseCosmetic> enabledShowcaseCosmeticsById;
+    private final Map<Integer, Long> spiritShopGoodsPriceDiamond;
+    private final Map<Integer, Long> travelPassPriceDiamond;
 
     private AppearanceTables(Rule rule, List<Entry> enabledEntries, Map<String, Entry> enabledByAppearanceId,
                              Map<String, Entry> allByAppearanceId, List<Series> enabledSeries,
                              List<PetCosmetic> enabledPetCosmetics, Map<Integer, PetCosmetic> enabledPetCosmeticsById,
                              List<SkillVfxCosmetic> enabledSkillVfxCosmetics,
-                             Map<Integer, SkillVfxCosmetic> enabledSkillVfxCosmeticsById) {
+                             Map<Integer, SkillVfxCosmetic> enabledSkillVfxCosmeticsById,
+                             List<ShowcaseCosmetic> enabledShowcaseCosmetics,
+                             Map<Integer, ShowcaseCosmetic> enabledShowcaseCosmeticsById,
+                             Map<Integer, Long> spiritShopGoodsPriceDiamond,
+                             Map<Integer, Long> travelPassPriceDiamond) {
         this.rule = rule;
         this.enabledEntries = enabledEntries;
         this.enabledByAppearanceId = enabledByAppearanceId;
@@ -76,6 +90,10 @@ public final class AppearanceTables {
         this.enabledPetCosmeticsById = enabledPetCosmeticsById;
         this.enabledSkillVfxCosmetics = enabledSkillVfxCosmetics;
         this.enabledSkillVfxCosmeticsById = enabledSkillVfxCosmeticsById;
+        this.enabledShowcaseCosmetics = enabledShowcaseCosmetics;
+        this.enabledShowcaseCosmeticsById = enabledShowcaseCosmeticsById;
+        this.spiritShopGoodsPriceDiamond = spiritShopGoodsPriceDiamond;
+        this.travelPassPriceDiamond = travelPassPriceDiamond;
     }
 
     public static AppearanceTables from(ConfigTables tables) {
@@ -165,8 +183,18 @@ public final class AppearanceTables {
         entries.sort(Comparator.comparingInt(Entry::sortOrder).thenComparingInt(Entry::configId));
 
         Map<Integer, Integer> spiritShopGoodsItem1 = new LinkedHashMap<>();
+        Map<Integer, Long> spiritShopGoodsPrices = new LinkedHashMap<>();
         for (var g : tables.spiritShopGoods().all()) {
             spiritShopGoodsItem1.put(g.getId(), g.getItemId1());
+            if (g.getCurrencyType() == 1 && g.getPrice() > 0) {
+                spiritShopGoodsPrices.put(g.getId(), g.getPrice());
+            }
+        }
+        Map<Integer, Long> travelPassPrices = new LinkedHashMap<>();
+        for (var tp : tables.travelPassSeason().all()) {
+            if (tp.getEnabled() != 0 && tp.getPremiumCurrencyType() == 1 && tp.getPremiumPrice() > 0) {
+                travelPassPrices.put(tp.getId(), tp.getPremiumPrice());
+            }
         }
 
         List<PetCosmetic> petCosmetics = new ArrayList<>();
@@ -260,10 +288,52 @@ public final class AppearanceTables {
         }
         skillVfxs.sort(Comparator.comparingInt(SkillVfxCosmetic::sortOrder).thenComparingInt(SkillVfxCosmetic::configId));
 
+        List<ShowcaseCosmetic> showcases = new ArrayList<>();
+        Map<Integer, ShowcaseCosmetic> showcasesById = new LinkedHashMap<>();
+        Set<String> showcaseKeys = new HashSet<>();
+        for (CosmeticShowcaseTable row : tables.cosmeticShowcase().all()) {
+            if (row.getId() <= 0 || row.getCosmeticKey().isBlank() || row.getName().isBlank()
+                    || row.getAssetKey().isBlank() || row.getSlotKind() < 1 || row.getSlotKind() > 4) {
+                throw new IllegalStateException("CosmeticShowcase 非法行: id=" + row.getId());
+            }
+            if (row.getCardItemId() != 0) {
+                if (!tables.item().contains(row.getCardItemId())
+                        || row.getCardItemCount() <= 0 || row.getCardItemCount() > MAX_CARD_ITEM_COUNT) {
+                    throw new IllegalStateException("CosmeticShowcase 外观券配置非法: id=" + row.getId());
+                }
+            } else if (row.getCardItemCount() != 0) {
+                throw new IllegalStateException("CosmeticShowcase 无 card_item_id 却填了 card_item_count: id=" + row.getId());
+            }
+            if (row.getSpiritShopGoodsId() != 0) {
+                Integer goodsItem = spiritShopGoodsItem1.get(row.getSpiritShopGoodsId());
+                if (goodsItem == null || (row.getCardItemId() != 0 && goodsItem != row.getCardItemId())) {
+                    throw new IllegalStateException("CosmeticShowcase spirit_shop_goods_id 非法: id=" + row.getId());
+                }
+            }
+            if (!showcaseKeys.add(row.getCosmeticKey())) {
+                throw new IllegalStateException("CosmeticShowcase 重复 cosmetic_key=" + row.getCosmeticKey());
+            }
+            if (row.getEnabled() == 0) {
+                continue;
+            }
+            ShowcaseCosmetic item = new ShowcaseCosmetic(
+                    row.getId(), row.getId() - 1, row.getCosmeticKey(), row.getSlotKind(),
+                    row.getName(), row.getAssetKey(), row.getSecondaryAssetKey(), row.getSortOrder(),
+                    row.getCardItemId(), row.getCardItemCount(), row.getSpiritShopGoodsId(),
+                    row.getAcquireHint(), row.getDesc());
+            showcases.add(item);
+            showcasesById.put(item.configId(), item);
+        }
+        showcases.sort(Comparator.comparingInt(ShowcaseCosmetic::slotKind)
+                .thenComparingInt(ShowcaseCosmetic::sortOrder)
+                .thenComparingInt(ShowcaseCosmetic::configId));
+
         return new AppearanceTables(parsedRule, List.copyOf(entries), Map.copyOf(byAppearanceId),
                 Map.copyOf(allById), List.copyOf(seriesList),
                 List.copyOf(petCosmetics), Map.copyOf(petCosmeticsById),
-                List.copyOf(skillVfxs), Map.copyOf(skillVfxsById));
+                List.copyOf(skillVfxs), Map.copyOf(skillVfxsById),
+                List.copyOf(showcases), Map.copyOf(showcasesById),
+                Map.copyOf(spiritShopGoodsPrices), Map.copyOf(travelPassPrices));
     }
 
     public static boolean validTintHex(String hex) {
@@ -350,5 +420,21 @@ public final class AppearanceTables {
 
     public SkillVfxCosmetic findEnabledSkillVfxCosmetic(int configId) {
         return enabledSkillVfxCosmeticsById.get(configId);
+    }
+
+    public List<ShowcaseCosmetic> enabledShowcaseCosmetics() {
+        return enabledShowcaseCosmetics;
+    }
+
+    public ShowcaseCosmetic findEnabledShowcaseCosmetic(int configId) {
+        return enabledShowcaseCosmeticsById.get(configId);
+    }
+
+    public long spiritShopPriceDiamond(int goodsId) {
+        return spiritShopGoodsPriceDiamond.getOrDefault(goodsId, 0L);
+    }
+
+    public long travelPassPriceDiamond(int passId) {
+        return travelPassPriceDiamond.getOrDefault(passId, 0L);
     }
 }

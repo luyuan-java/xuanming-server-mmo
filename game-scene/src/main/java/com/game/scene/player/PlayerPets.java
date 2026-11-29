@@ -2,6 +2,7 @@ package com.game.scene.player;
 
 import com.game.player.store.state.PetEntry;
 import com.game.player.store.state.PetEntryPresetState;
+import com.game.player.store.state.PetSquadPresetState;
 import com.game.player.store.state.PetState;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.ArrayList;
@@ -298,6 +299,8 @@ public final class PlayerPets {
     private long lastPurchasePetId;
     private long lastPurchasePriceGold;
     private boolean starterPetGranted;
+    private final Map<Integer, PetSquadPresetState> squadPresets = new TreeMap<>(Integer::compareUnsigned);
+    private int unlockedSquadPresetSlots;
     private final UnknownFieldSet unknownFields;
 
     private PlayerPets(UnknownFieldSet unknownFields) {
@@ -320,6 +323,12 @@ public final class PlayerPets {
         restored.lastPurchasePetId = state.getLastPurchasePetId();
         restored.lastPurchasePriceGold = state.getLastPurchasePriceGold();
         restored.starterPetGranted = state.getStarterPetGranted();
+        for (PetSquadPresetState preset : state.getSquadPresetsList()) {
+            if (preset.getSlotId() != 0) {
+                restored.squadPresets.put(preset.getSlotId(), preset);
+            }
+        }
+        restored.unlockedSquadPresetSlots = state.getUnlockedSquadPresetSlots();
         return restored;
     }
 
@@ -356,6 +365,7 @@ public final class PlayerPets {
         if (petId == 0 || activePetId == petId || !pets.removeIf(pet -> pet.petId() == petId)) {
             throw new IllegalArgumentException("宝宝不存在或仍在出战");
         }
+        pruneSquadPresets();
     }
 
     public void commitPrepared(PlayerPets candidate) {
@@ -367,6 +377,54 @@ public final class PlayerPets {
         lastPurchasePetId = candidate.lastPurchasePetId;
         lastPurchasePriceGold = candidate.lastPurchasePriceGold;
         starterPetGranted = candidate.starterPetGranted;
+        squadPresets.clear();
+        squadPresets.putAll(candidate.squadPresets);
+        unlockedSquadPresetSlots = candidate.unlockedSquadPresetSlots;
+    }
+
+    public Map<Integer, PetSquadPresetState> squadPresets() {
+        return Collections.unmodifiableMap(squadPresets);
+    }
+
+    public int unlockedSquadPresetSlots() {
+        return unlockedSquadPresetSlots;
+    }
+
+    public void setUnlockedSquadPresetSlots(int slots) {
+        this.unlockedSquadPresetSlots = slots;
+    }
+
+    public void putSquadPreset(int slotId, int tag, List<Long> petIds) {
+        PetSquadPresetState.Builder b = PetSquadPresetState.newBuilder()
+                .setSlotId(slotId)
+                .setTag(tag);
+        for (long id : petIds) {
+            b.addPetIds(id);
+        }
+        squadPresets.put(slotId, b.build());
+    }
+
+    public void pruneSquadPresets() {
+        if (squadPresets.isEmpty()) {
+            return;
+        }
+        java.util.Set<Long> alive = new java.util.HashSet<>();
+        for (Pet pet : pets) {
+            alive.add(pet.petId());
+        }
+        for (Map.Entry<Integer, PetSquadPresetState> e : List.copyOf(squadPresets.entrySet())) {
+            PetSquadPresetState src = e.getValue();
+            List<Long> kept = new ArrayList<>();
+            java.util.Set<Long> seen = new java.util.HashSet<>();
+            for (long pid : src.getPetIdsList()) {
+                if (alive.contains(pid) && seen.add(pid) && kept.size() < 3) {
+                    kept.add(pid);
+                }
+            }
+            if (kept.size() != src.getPetIdsCount()) {
+                squadPresets.put(e.getKey(), src.toBuilder().clearPetIds().addAllPetIds(kept).build());
+            }
+        }
     }
 
     public boolean starterPetGranted() { return starterPetGranted; }
@@ -408,16 +466,22 @@ public final class PlayerPets {
     public boolean isPristine() {
         return pets.isEmpty() && activePetId == 0 && !starterPetGranted
                 && lastPurchaseSequence == 0 && lastPurchasePetTableId == 0
-                && lastPurchasePetId == 0 && lastPurchasePriceGold == 0 && unknownFields.asMap().isEmpty();
+                && lastPurchasePetId == 0 && lastPurchasePriceGold == 0
+                && squadPresets.isEmpty() && unlockedSquadPresetSlots == 0
+                && unknownFields.asMap().isEmpty();
     }
 
     public PetState toState() {
         PetState.Builder state = PetState.newBuilder().setActivePetId(activePetId).setUnknownFields(unknownFields)
                 .setLastPurchaseSequence(lastPurchaseSequence).setLastPurchasePetTableId(lastPurchasePetTableId)
                 .setLastPurchasePetId(lastPurchasePetId).setLastPurchasePriceGold(lastPurchasePriceGold)
-                .setStarterPetGranted(starterPetGranted);
+                .setStarterPetGranted(starterPetGranted)
+                .setUnlockedSquadPresetSlots(unlockedSquadPresetSlots);
         for (Pet pet : pets) {
             state.addPets(pet.toEntry());
+        }
+        for (PetSquadPresetState preset : squadPresets.values()) {
+            state.addSquadPresets(preset);
         }
         return state.build();
     }

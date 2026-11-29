@@ -20,6 +20,11 @@ public final class RewardedAdRules {
     /** bits 0..3: 微信小游戏 / 抖音小游戏 / iOS App / Android App。 */
     public static final int ALL_PLATFORM_MASK = 0x0F;
 
+    public static final int REWARD_KIND_BIND_GOLD = 1;
+    public static final int REWARD_KIND_TOWER_BOON_REROLL = 2;
+    public static final int REWARD_KIND_WARDROBE_1H_TRIAL = 3;
+    public static final int REWARD_KIND_MERCHANT_PERSONAL_REFRESH = 4;
+
     public record SlotConfig(
             int slotId,
             boolean enabled,
@@ -31,7 +36,23 @@ public final class RewardedAdRules {
             int currencyType,
             long rewardAmount,
             boolean requireSsv,
-            int platformMask) {
+            int platformMask,
+            int rewardKind) {
+        public SlotConfig(
+                int slotId,
+                boolean enabled,
+                int minLevel,
+                int dailyLimit,
+                int cooldownSec,
+                int minWatchSec,
+                int sessionTtlSec,
+                int currencyType,
+                long rewardAmount,
+                boolean requireSsv,
+                int platformMask) {
+            this(slotId, enabled, minLevel, dailyLimit, cooldownSec, minWatchSec, sessionTtlSec,
+                    currencyType, rewardAmount, requireSsv, platformMask, REWARD_KIND_BIND_GOLD);
+        }
     }
 
     public enum SessionVerdict {
@@ -98,11 +119,19 @@ public final class RewardedAdRules {
                 || Integer.compareUnsigned(cfg.sessionTtlSec(), MAX_SESSION_TTL_SEC) > 0) {
             return "invalid min_watch_sec or session_ttl_sec";
         }
+        if (cfg.rewardKind() < REWARD_KIND_BIND_GOLD
+                || cfg.rewardKind() > REWARD_KIND_MERCHANT_PERSONAL_REFRESH) {
+            return "reward_kind out of range 1..4";
+        }
         if (cfg.currencyType() != Wallet.BOUND_GOLD) {
             return "rewarded ad slot must grant CURRENCY_TYPE_BIND_GOLD (3) only";
         }
-        if (cfg.rewardAmount() <= 0L || Long.compareUnsigned(cfg.rewardAmount(), MAX_REWARD_AMOUNT) > 0) {
-            return "reward_amount out of range 1..100000";
+        if (cfg.rewardKind() == REWARD_KIND_BIND_GOLD) {
+            if (cfg.rewardAmount() <= 0L || Long.compareUnsigned(cfg.rewardAmount(), MAX_REWARD_AMOUNT) > 0) {
+                return "reward_amount out of range 1..100000";
+            }
+        } else if (cfg.rewardAmount() != 0L) {
+            return "non-currency rewarded ad slot must have reward_amount == 0";
         }
         if ((cfg.platformMask() & ~ALL_PLATFORM_MASK) != 0) {
             return "platform_mask has unknown bits";
@@ -110,7 +139,7 @@ public final class RewardedAdRules {
         return null;
     }
 
-    /** 抗时钟回拨的今日已领次数查询：只有 currentDayStartMs 严格前进才视为新的一天。 */
+    /** 抗时钟回拨的今日/本周已领次数查询：只有 currentDayStartMs 严格前进才归零。 */
     public static int effectiveClaimedToday(RewardedAdLedgerState ledger, long currentDayStartMs) {
         if (Long.compareUnsigned(currentDayStartMs, ledger.getDayStartsAtMs()) > 0) {
             return 0;
@@ -118,11 +147,38 @@ public final class RewardedAdRules {
         return ledger.getClaimedToday();
     }
 
-    /** 推进日账本（仅前进不清倒退）。 */
+    /** 按槽位查询本周已领次数（兼容旧档槽位 1 claimed_today 字段）。 */
+    public static int effectiveSlotClaimed(RewardedAdLedgerState ledger, int slotId, long currentWeekStartMs) {
+        if (Long.compareUnsigned(currentWeekStartMs, ledger.getDayStartsAtMs()) > 0) {
+            return 0;
+        }
+        int perSlot = ledger.getSlotClaimedThisWeekOrDefault(slotId, 0);
+        if (slotId == 1 && perSlot == 0) {
+            return ledger.getClaimedToday();
+        }
+        return perSlot;
+    }
+
+    /** 递增指定槽位本周已领次数，并同步维护槽位 1 的 claimed_today 兼容字段。 */
+    public static int incrementSlotClaimed(RewardedAdLedgerState.Builder ledger, int slotId) {
+        int cur = ledger.getSlotClaimedThisWeekOrDefault(slotId, 0);
+        if (slotId == 1 && cur == 0) {
+            cur = ledger.getClaimedToday();
+        }
+        int next = cur + 1;
+        ledger.putSlotClaimedThisWeek(slotId, next);
+        if (slotId == 1) {
+            ledger.setClaimedToday(next);
+        }
+        return next;
+    }
+
+    /** 推进周期账本（仅前进不清倒退）。 */
     public static void advanceDayIfNeeded(RewardedAdLedgerState.Builder ledger, long currentDayStartMs) {
         if (Long.compareUnsigned(currentDayStartMs, ledger.getDayStartsAtMs()) > 0) {
             ledger.setDayStartsAtMs(currentDayStartMs);
             ledger.setClaimedToday(0);
+            ledger.clearSlotClaimedThisWeek();
         }
     }
 

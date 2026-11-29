@@ -5,6 +5,7 @@ import com.game.battle.engine.BattleTableFingerprint;
 import com.game.table.BuffTable;
 import com.game.table.ClassTable;
 import com.game.table.ConfigTables;
+import com.game.table.CosmeticShowcaseTable;
 import com.game.table.DungeonTable;
 import com.game.table.ItemTable;
 import com.game.table.SkillTable;
@@ -26,30 +27,39 @@ public record SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Int
                                 Set<Integer> battleUsableItems, Map<Integer, ClassTable> classes,
                                 RankedPresetRules.Tables ranked, Map<Integer, DungeonTable> dungeons,
                                 Map<Integer, SkillVfxCosmeticTable> skillVfxCosmetics,
-                                Map<Integer, BuffTable> buffs) {
+                                Map<Integer, BuffTable> buffs,
+                                Map<Integer, CosmeticShowcaseTable> showcaseCosmetics) {
 
     public SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Integer> castableSkills,
                              Set<Integer> battleUsableItems, Map<Integer, ClassTable> classes) {
-        this(fingerprint, skills, castableSkills, battleUsableItems, classes, null, Map.of(), Map.of(), Map.of());
+        this(fingerprint, skills, castableSkills, battleUsableItems, classes, null, Map.of(), Map.of(), Map.of(), Map.of());
     }
 
     public SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Integer> castableSkills,
                              Set<Integer> battleUsableItems, Map<Integer, ClassTable> classes,
                              RankedPresetRules.Tables ranked) {
-        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, Map.of(), Map.of(), Map.of());
+        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, Map.of(), Map.of(), Map.of(), Map.of());
     }
 
     public SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Integer> castableSkills,
                              Set<Integer> battleUsableItems, Map<Integer, ClassTable> classes,
                              RankedPresetRules.Tables ranked, Map<Integer, DungeonTable> dungeons) {
-        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, dungeons, Map.of(), Map.of());
+        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, dungeons, Map.of(), Map.of(), Map.of());
     }
 
     public SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Integer> castableSkills,
                              Set<Integer> battleUsableItems, Map<Integer, ClassTable> classes,
                              RankedPresetRules.Tables ranked, Map<Integer, DungeonTable> dungeons,
                              Map<Integer, SkillVfxCosmeticTable> skillVfxCosmetics) {
-        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, dungeons, skillVfxCosmetics, Map.of());
+        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, dungeons, skillVfxCosmetics, Map.of(), Map.of());
+    }
+
+    public SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Integer> castableSkills,
+                             Set<Integer> battleUsableItems, Map<Integer, ClassTable> classes,
+                             RankedPresetRules.Tables ranked, Map<Integer, DungeonTable> dungeons,
+                             Map<Integer, SkillVfxCosmeticTable> skillVfxCosmetics,
+                             Map<Integer, BuffTable> buffs) {
+        this(fingerprint, skills, castableSkills, battleUsableItems, classes, ranked, dungeons, skillVfxCosmetics, buffs, Map.of());
     }
 
     public SceneBattleTables {
@@ -60,6 +70,7 @@ public record SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Int
         dungeons = dungeons == null ? Map.of() : Map.copyOf(dungeons);
         skillVfxCosmetics = skillVfxCosmetics == null ? Map.of() : Map.copyOf(skillVfxCosmetics);
         buffs = buffs == null ? Map.of() : Map.copyOf(buffs);
+        showcaseCosmetics = showcaseCosmetics == null ? Map.of() : Map.copyOf(showcaseCosmetics);
     }
 
     public static SceneBattleTables from(ConfigTables tables) {
@@ -97,8 +108,19 @@ public record SceneBattleTables(String fingerprint, Set<Integer> skills, Set<Int
                 buffs.put(row.getId(), row);
             }
         }
+        Map<Integer, CosmeticShowcaseTable> showcases = new HashMap<>();
+        for (CosmeticShowcaseTable row : tables.cosmeticShowcase().all()) {
+            if (row.getEnabled() != 0 && row.getId() > 0) {
+                showcases.put(row.getId(), row);
+            }
+        }
         return new SceneBattleTables(BattleTableFingerprint.compute(tables), skills, castable, usable, classes,
-                RankedPresetRules.Tables.from(tables), dungeons, skillVfxs, buffs);
+                RankedPresetRules.Tables.from(tables), dungeons, skillVfxs, buffs, showcases);
+    }
+
+    /** 已启用的排面装饰行；未启用或不存在为 null。 */
+    public CosmeticShowcaseTable showcaseCosmetic(int configId) {
+        return showcaseCosmetics.get(configId);
     }
 
     /** Buff 表行（用于带进回合战斗的实时 Buff 过滤与剩余时长换算）；没有为 null。 */

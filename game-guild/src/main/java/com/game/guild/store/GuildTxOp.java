@@ -31,6 +31,7 @@ public enum GuildTxOp {
     TRIAL_SETTLE("trial_settle"),
     DONATE("donate"),
     SHOP("shop"),
+    EMBLEM("emblem"),
     // ---- 启动期（guild_manage_repo.go:423-425）----
     INSERT_GUARD("insert_guard");
 

@@ -167,6 +167,13 @@ public enum GuildTip {
     /** 新帮名规范化后与当前帮名一致（guild_rename_logic.go:71）。 */
     RENAME_SAME_NAME(GuildTips.RENAME_SAME_NAME, "guild rename same name"),
 
+    // ---- 14076–14079 帮会定制帮徽 ----
+    EMBLEM_INVALID(GuildTips.EMBLEM_INVALID, "invalid guild emblem"),
+    EMBLEM_ALREADY_UNLOCKED(GuildTips.EMBLEM_ALREADY_UNLOCKED, "guild emblem already unlocked"),
+    EMBLEM_NOT_UNLOCKED(GuildTips.EMBLEM_NOT_UNLOCKED, "guild emblem not unlocked"),
+    EMBLEM_PRICE_CHANGED(GuildTips.EMBLEM_PRICE_CHANGED, "guild emblem price mismatch"),
+    NOT_LEADER_EMBLEM(GuildTips.NOT_LEADER, "only leader can manage guild emblem"),
+
     // ---- 通用段 ----
 
     /** Java 自有（D13）：4.5 / 4.6 的经济、活动 10 个号在 4.4 期间回 in-band 1006，写进各自应答的 error_message。 */

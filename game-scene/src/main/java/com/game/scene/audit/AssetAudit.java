@@ -111,7 +111,25 @@ public interface AssetAudit {
         /** 衣柜收藏系列 Steam 式按缺口折扣一键补齐（TX_APPEARANCE_SERIES_BUNDLE = 52）。 */
         APPEARANCE_SERIES_BUNDLE,
         /** 仙途轻享卡/季享卡开卡一次性绑定直赠（TX_AFK_PASS_BONUS_GRANT = 53）。 */
-        AFK_PASS_BONUS_GRANT;
+        AFK_PASS_BONUS_GRANT,
+        /** 主城全城同乐庆典消耗道具（TX_SOCIAL_CELEBRATION_CAST = 54）。 */
+        SOCIAL_CELEBRATION_CAST,
+        /** 主城全城同乐庆典领取绑定银两（TX_SOCIAL_CELEBRATION_CLAIM = 55）。 */
+        SOCIAL_CELEBRATION_CLAIM,
+        /** 好友纯外观/手记赠礼扣真实灵石（TX_COSMETIC_GIFT_SEND = 56）。 */
+        COSMETIC_GIFT_SEND,
+        /** 好友外观赠礼并发已拥有原路退还（TX_COSMETIC_GIFT_REFUND = 57）。 */
+        COSMETIC_GIFT_REFUND,
+        /** 渠道撤单连坐撤销受赠纯外观/手记（TX_COSMETIC_GIFT_REVOKE = 58）。 */
+        COSMETIC_GIFT_REVOKE,
+        /** 仓库容量永久扩容扣真实灵石（TX_BAG_EXPAND = 59）。 */
+        BAG_EXPAND,
+        /** 灵宠编队预设槽位永久解锁扣真实灵石（TX_PET_SQUAD_SLOT_UNLOCK = 60）。 */
+        PET_SQUAD_SLOT_UNLOCK,
+        /** 战报配装收藏夹永久扩容扣真实灵石（TX_BUILD_BOOKMARK_EXPAND = 61）。 */
+        BUILD_BOOKMARK_EXPAND,
+        /** 帮主个人真实灵石买断本帮定制帮徽（TX_GUILD_EMBLEM_UNLOCK = 62）。 */
+        GUILD_EMBLEM_UNLOCK;
 
         /**
          * 本次入账是否属于「新增获得」（受全服与单玩家获取封禁约束）。

@@ -90,6 +90,11 @@ public interface FriendStore {
      * 缺省基于权威 {@link #blocks} 与 {@link #friends} 读组合实现；存储层可按需覆写批量 SQL 优化。
      */
     default SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, int listLimit, Deadline deadline) {
+        return batchCheckSocialRelations(sideA, sideB, listLimit, 0L, System.currentTimeMillis(), deadline);
+    }
+
+    default SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, int listLimit,
+                                                            long minFriendDurationMs, long nowMs, Deadline deadline) {
         if (sideA == null || sideB == null || sideA.isEmpty() || sideB.isEmpty()) {
             return new SocialRelationSummary(false, false);
         }
@@ -112,12 +117,14 @@ public interface FriendStore {
         }
         boolean allFriends = true;
         for (long a : sideA) {
-            java.util.Set<Long> myFriends = new java.util.HashSet<>();
+            java.util.Map<Long, Long> myFriends = new java.util.HashMap<>();
             for (FriendEdge edge : friends(a, cap, deadline)) {
-                myFriends.add(edge.friendPlayerId());
+                myFriends.put(edge.friendPlayerId(), edge.sinceMs());
             }
             for (long b : sideB) {
-                if (!myFriends.contains(b)) {
+                Long sinceMs = myFriends.get(b);
+                if (sinceMs == null || (minFriendDurationMs > 0L
+                        && (sinceMs <= 0L || nowMs < sinceMs || (nowMs - sinceMs) < minFriendDurationMs))) {
                     allFriends = false;
                     break;
                 }

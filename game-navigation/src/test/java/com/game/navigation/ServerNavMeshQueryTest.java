@@ -119,6 +119,35 @@ class ServerNavMeshQueryTest {
         assertTrue(path.points().isEmpty());
     }
 
+    @Test void approachPathResolvesFarOutsideAndDisconnectedIslandWhileStrictFindPathStaysStrict() {
+        Tile mainland = splitSquare();
+        Tile island = square(1, 30, 40, 0, 10, x -> 0, 1);
+        var query = query(mainland, island);
+        Position from = new Position(5, 2, 0);
+        Position onIsland = new Position(7, 35, 0);
+        Position farOutside = new Position(5, 100, 0);
+
+        assertPathFailure(NavMeshPathQuery.Status.UNREACHABLE, query.findPath(from, onIsland));
+        assertPathFailure(NavMeshPathQuery.Status.INVALID_END, query.findPath(from, farOutside));
+
+        var toIsland = query.findApproachPath(from, onIsland);
+        assertEquals(NavMeshPathQuery.Status.COMPLETE, toIsland.status());
+        assertFalse(toIsland.points().isEmpty());
+        Position islandShore = toIsland.points().getLast().position();
+        assertEquals(10.0, islandShore.y(), 0.25);
+        assertEquals(7.0, islandShore.x(), 0.25);
+        for (int i = 1; i < toIsland.points().size(); i++) {
+            assertEquals(MoveStatus.CLEAR,
+                    query.move(toIsland.points().get(i - 1).position(), toIsland.points().get(i).position()).status());
+        }
+
+        var toOutside = query.findApproachPath(from, farOutside);
+        assertEquals(NavMeshPathQuery.Status.COMPLETE, toOutside.status());
+        Position edge = toOutside.points().getLast().position();
+        assertEquals(10.0, edge.y(), 0.25);
+        assertEquals(5.0, edge.x(), 0.25);
+    }
+
     @Test void filteredSurfaceIsNotAValidStartOrPlacement() {
         var query = new ServerNavMeshQuery(mesh(flatSquare()), new NavMeshQuery.Filter(0, 0),
                 NavMeshQuery.Limits.defaults(), NavMeshPathQuery.Limits.defaults());

@@ -36,6 +36,9 @@ public final class RewardedAdTables {
                 allValid = false;
                 continue;
             }
+            int rewardKind = row.getRewardKind() == 0
+                    ? RewardedAdRules.REWARD_KIND_BIND_GOLD
+                    : row.getRewardKind();
             SlotConfig cfg = new SlotConfig(
                     row.getId(),
                     enabled == 1,
@@ -47,7 +50,8 @@ public final class RewardedAdTables {
                     row.getCurrencyType(),
                     row.getRewardAmount(),
                     requireSsv == 1,
-                    row.getPlatformMask());
+                    row.getPlatformMask(),
+                    rewardKind);
             if (duplicates.contains(cfg.slotId()) || valid.containsKey(cfg.slotId())) {
                 log.error("[RewardedAd] conflicting duplicate RewardedAdSlot row id={}",
                         Integer.toUnsignedString(row.getId()));

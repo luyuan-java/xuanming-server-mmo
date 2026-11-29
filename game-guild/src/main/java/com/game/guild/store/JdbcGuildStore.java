@@ -92,7 +92,7 @@ public final class JdbcGuildStore implements GuildStore {
     static final String SELECT_GUILD_ZONE = "SELECT zone_id FROM guild WHERE guild_id = ?";
     /** G9：loadGuild 的帮会行。 */
     static final String SELECT_GUILD = "SELECT guild_id, name, leader_id, level, COALESCE(announcement, ''), create_time_ms,"
-            + " max_members, zone_id, score, funds FROM guild WHERE guild_id = ?";
+            + " max_members, zone_id, score, funds, emblem_skin_id, unlocked_emblem_bits FROM guild WHERE guild_id = ?";
     /** G10：排行重建的全表普通读。 */
     static final String SELECT_ALL_SCORES = "SELECT guild_id, zone_id, score FROM guild";
     /** G10 的单帮版（Java 增项）。 */
@@ -1166,7 +1166,8 @@ public final class JdbcGuildStore implements GuildStore {
     static GuildData loadGuild(GuildJdbc db, long guildId) throws SQLException {
         GuildData head = db.one(SELECT_GUILD, rs -> new GuildData(GuildJdbc.u64(rs, 1), rs.getString(2),
                 GuildJdbc.u64(rs, 3), GuildJdbc.u32(rs, 4), rs.getString(5), GuildJdbc.u64(rs, 6), GuildJdbc.u32(rs, 7),
-                GuildJdbc.u32(rs, 8), rs.getLong(9), GuildJdbc.u64(rs, 10), List.of()), guildId);
+                GuildJdbc.u32(rs, 8), rs.getLong(9), GuildJdbc.u64(rs, 10), List.of(),
+                GuildJdbc.u32(rs, 11), GuildJdbc.u64(rs, 12)), guildId);
         if (head == null) {
             return null;
         }
@@ -1174,7 +1175,8 @@ public final class JdbcGuildStore implements GuildStore {
                 GuildJdbc.u32(rs, 2), GuildJdbc.u64(rs, 3), GuildJdbc.u64(rs, 4), GuildJdbc.u64(rs, 5),
                 GuildJdbc.u64(rs, 6)), guildId);
         return new GuildData(head.guildId(), head.name(), head.leaderId(), head.level(), head.announcement(),
-                head.createTimeMs(), head.maxMembers(), head.zoneId(), head.score(), head.funds(), members);
+                head.createTimeMs(), head.maxMembers(), head.zoneId(), head.score(), head.funds(), members,
+                head.emblemSkinId(), head.unlockedEmblemBits());
     }
 
     private static GuildScore scoreRow(java.sql.ResultSet rs) throws SQLException {

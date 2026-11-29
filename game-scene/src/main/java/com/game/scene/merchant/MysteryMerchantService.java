@@ -40,6 +40,91 @@ public final class MysteryMerchantService {
     private static final Logger log = LoggerFactory.getLogger(MysteryMerchantService.class);
     public static final long NEXT_APPEAR_GRACE_MS = 30_000L;
     private static final long MAX_U32 = 0xFFFF_FFFFL;
+    private static final int[] PERSONAL_REROLL_DISCOUNTS = { 60, 50, 40 };
+
+    private static long splitMix64Step(long[] state) {
+        state[0] += 0x9E3779B97F4A7C15L;
+        long z = state[0];
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
+    }
+
+    /** B4 槽位 4 个人换货有效货架（与 C++/Python 同口径确定性 SplitMix64，不影响全服共享货架）。 */
+    public java.util.List<MysteryMerchantShelfEntry> effectiveShelfForPlayer(ScenePlayer player,
+                                                                              MysteryMerchantState state) {
+        if (player == null || state == null) {
+            return state == null ? java.util.List.of() : state.getShelfList();
+        }
+        var ad = player.clientRequestLedger().rewardedAd();
+        boolean personalRefreshed = ad.getMerchantRerollRoundId() == state.getRoundId()
+                && Integer.compareUnsigned(ad.getMerchantRerollSeq(), 0) > 0;
+        if (!personalRefreshed) {
+            return state.getShelfList();
+        }
+        java.util.List<Integer> candidates = new java.util.ArrayList<>();
+        for (var row : tables.allGoods()) {
+            if (row.getWeight() <= 0) {
+                continue;
+            }
+            MysteryMerchantShelfEntry probe = MysteryMerchantShelfEntry.newBuilder()
+                    .setGoodsId(row.getId())
+                    .setDiscountPercent(MysteryMerchantTables.MAX_DISCOUNT_PERCENT)
+                    .build();
+            if (tables.resolve(probe) != null) {
+                candidates.add(row.getId());
+            }
+        }
+        if (candidates.isEmpty()) {
+            return state.getShelfList();
+        }
+        candidates.sort(Integer::compareUnsigned);
+        int wantCount = Math.min(candidates.size(), Math.max(1, state.getShelfCount()));
+        long[] rng = { player.playerId()
+                ^ (state.getRoundId() * 0x9E3779B97F4A7C15L)
+                ^ (Integer.toUnsignedLong(ad.getMerchantRerollSeq()) * 0xBF58476D1CE4E5B9L) };
+        java.util.List<MysteryMerchantShelfEntry> out = new java.util.ArrayList<>(wantCount);
+        for (int i = 0; i < wantCount; i++) {
+            int rem = candidates.size() - i;
+            int pickIdx = i + (int) Long.remainderUnsigned(splitMix64Step(rng), rem);
+            int tmp = candidates.get(i);
+            candidates.set(i, candidates.get(pickIdx));
+            candidates.set(pickIdx, tmp);
+            int disc = PERSONAL_REROLL_DISCOUNTS[(int) Long.remainderUnsigned(splitMix64Step(rng), PERSONAL_REROLL_DISCOUNTS.length)];
+            out.add(MysteryMerchantShelfEntry.newBuilder()
+                    .setGoodsId(candidates.get(i))
+                    .setDiscountPercent(disc)
+                    .build());
+        }
+        return out;
+    }
+
+    /** 校验 B4 槽位 4 神秘商人个人换货资格（每轮限 1 次）。 */
+    public int validatePersonalShelfRefresh(ScenePlayer player, int expectedRoundIdLow32,
+                                            long nowMs, long[] outRoundId) {
+        outRoundId[0] = 0L;
+        MysteryMerchantState state = cached;
+        if (state == null || !isPresent(state, nowMs)) {
+            return NOT_PRESENT;
+        }
+        if (expectedRoundIdLow32 != 0 && (int) state.getRoundId() != expectedRoundIdLow32) {
+            return SHELF_CHANGED;
+        }
+        if (player.scene() == null || player.scene().sceneId() != state.getSceneId()) {
+            return NOT_HERE;
+        }
+        if (!withinInteractRange(player.position().x(), player.position().y(),
+                state.getPosition().getX(), state.getPosition().getY(), tables.interactRange())) {
+            return TOO_FAR;
+        }
+        var ad = player.clientRequestLedger().rewardedAd();
+        if (ad.getMerchantRerollRoundId() == state.getRoundId()
+                && Integer.compareUnsigned(ad.getMerchantRerollSeq(), 0) > 0) {
+            return LIMIT_REACHED;
+        }
+        outRoundId[0] = state.getRoundId();
+        return OK;
+    }
 
     static final int OK = 0;
     static final int INVALID_PARAMETER = CommonErrorTip.common_error.kInvalidParameter_VALUE;
@@ -157,7 +242,7 @@ public final class MysteryMerchantService {
             return out.build();
         }
         out.setHere(true);
-        for (MysteryMerchantShelfEntry entry : cached.getShelfList()) {
+        for (MysteryMerchantShelfEntry entry : effectiveShelfForPlayer(player, cached)) {
             ResolvedGoods g = tables.resolve(entry);
             if (g == null) {
                 continue;
@@ -224,7 +309,7 @@ public final class MysteryMerchantService {
             return rejectBuy(TOO_FAR);
         }
         MysteryMerchantShelfEntry shelfEntry = null;
-        for (MysteryMerchantShelfEntry entry : state.getShelfList()) {
+        for (MysteryMerchantShelfEntry entry : effectiveShelfForPlayer(player, state)) {
             if (entry.getGoodsId() == req.getGoodsId()) {
                 shelfEntry = entry;
                 break;

@@ -79,11 +79,11 @@ class FestivalTeleportTest {
     @EnabledIf("com.game.scene.world.CurrentMapNavigationTest#yuexiDataPresent")
     void 月汐湾场景3可归队到码头但停在海上被拒绝_旧版场景3仍保留范围规则() {
         Path root = CurrentMapNavigationTest.navigationRoot();
-        Vec3 ocean = new Vec3(40.275, 75.9375, 0);
+        Vec3 ocean = new Vec3(179.0, 337.5, 0);
         Fixture yuexi = enter(3, CurrentMapNavigation.loadYuexi(root));
         assertThat(yuexi.world.teleportWithinScene(yuexi.player, ocean, null, ADMIN)).isEqualTo(INVALID_TARGET);
         assertThat(yuexi.sink.to(1, 11)).isEmpty();
-        Vec3 dock = new Vec3(44.4375, 59.34375, 0.05);
+        Vec3 dock = new Vec3(197.5, 263.75, 0.05);
         assertThat(yuexi.world.teleportWithinScene(yuexi.player, dock, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
         assertThat(yuexi.player.position()).isEqualTo(new Vec3(dock.x(), dock.y(), 0));
     }

@@ -62,6 +62,10 @@ public final class JdbcEconomyStore implements EconomyStore {
     /** G13：升一级、扣当前等级行的花费、上限取下一级行（恰好一行；条件带 level 与 funds 作提交点复核）。 */
     static final String UPGRADE_GUILD = "UPDATE guild SET level = ?, funds = funds - ?, max_members = ?"
             + " WHERE guild_id = ? AND level = ? AND funds >= ?";
+    /** G16：B3 定制帮徽锁帮会行。 */
+    static final String LOCK_GUILD_FOR_EMBLEM = "SELECT leader_id, zone_id, unlocked_emblem_bits FROM guild WHERE guild_id = ? FOR UPDATE";
+    /** G17：B3 免费切换帮会已解锁帮徽。 */
+    static final String UPDATE_GUILD_EMBLEM_SKIN = "UPDATE guild SET emblem_skin_id = ? WHERE guild_id = ?";
 
     // ---------------------------------------------------------------- M：guild_member
     /** M12：T-S 锁本人成员行读可用帮贡。无行 → NOT_MEMBER。 */
@@ -363,6 +367,108 @@ public final class JdbcEconomyStore implements EconomyStore {
                     level + 1, cost, next.maxMembers(), guildId, level, cost);
             List<Long> members = t.ids(JdbcGuildStore.SELECT_MEMBER_IDS, guildId);
             return TxOutcome.ok(new Upgraded(guildId, playerId, true, level + 1, members, false));
+        });
+    }
+
+    // ================================================================ B3 帮会定制帮徽解锁与切换
+
+    @Override
+    public TxOutcome<Reserved> reserveEmblemUnlock(EmblemUnlockReserve in, Deadline deadline) {
+        String invalid = in.invalidReason();
+        if (invalid != null) {
+            throw new IllegalArgumentException("reserve emblem unlock op " + id(in.opId()) + ": " + invalid);
+        }
+        ZoneFence fence = in.fence() == null ? ZoneFence.OPEN : in.fence();
+        return tx.run(GuildTxOp.EMBLEM, deadline, t -> {
+            long[] guild = t.one(LOCK_GUILD_FOR_EMBLEM,
+                    rs -> new long[] {GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), GuildJdbc.u64(rs, 3)}, in.guildId());
+            if (guild == null) {
+                return TxOutcome.reject(GuildReject.GUILD_GONE);
+            }
+            long leaderId = guild[0];
+            int zoneId = (int) guild[1];
+            long unlockedBits = guild[2];
+            if (JdbcGuildStore.fenceRejects(fence, zoneId, in.guildId())) {
+                return TxOutcome.reject(GuildReject.ZONE_MERGING);
+            }
+            Integer role = t.one(JdbcGuildStore.LOCK_MEMBER_ROLE, rs -> GuildJdbc.u32(rs, 1), in.guildId(), in.playerId());
+            if (role == null) {
+                return TxOutcome.reject(GuildReject.NOT_MEMBER);
+            }
+            if (clientRequestApplied(t, in.playerId(), in.clientRequestId())) {
+                return TxOutcome.reject(GuildReject.CLIENT_REQUEST_REPLAYED);
+            }
+            if (leaderId != in.playerId() || GuildRoles.rank(role) != GuildRoles.Rank.LEADER) {
+                return TxOutcome.reject(GuildReject.RANK_TOO_LOW);
+            }
+            if ((unlockedBits & (1L << in.emblemId())) != 0L) {
+                return TxOutcome.reject(GuildReject.EMBLEM_ALREADY_UNLOCKED);
+            }
+            ensureSeqRowTx(t, in.playerId(), STREAM_GUILD_DEBIT, in.nowMs());
+            SeqAlloc alloc = allocateSeq(t, in.playerId(), STREAM_GUILD_DEBIT, in.nowMs());
+            if (alloc == null) {
+                return TxOutcome.reject(GuildReject.TOO_MANY_PENDING);
+            }
+            GuildAssetOpRow row = GuildAssetOpRow.newBuilder()
+                    .setOpId(in.opId())
+                    .setPlayerId(in.playerId())
+                    .setStream(STREAM_GUILD_DEBIT)
+                    .setSeq(alloc.seq())
+                    .setGuildId(in.guildId())
+                    .setKind(GuildAssetOpKind.GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK)
+                    .setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING)
+                    .setNextAttemptMs(in.leaseUntilMs())
+                    .setDeadlineMs(in.deadlineMs())
+                    .setPayload(in.payload())
+                    .setRefId(in.emblemId())
+                    .setRefCount(1)
+                    .setPeriodKey(0)
+                    .setContributionDelta(0)
+                    .setFundsDelta(0)
+                    .setCreatedMs(in.nowMs())
+                    .setUpdatedMs(in.nowMs())
+                    .setLeaseUntilMs(in.leaseUntilMs())
+                    .setLeaseToken(in.leaseToken())
+                    .setTxType(TransactionType.TX_GUILD_EMBLEM_UNLOCK_VALUE)
+                    .setStreamEpoch(alloc.epoch())
+                    .build();
+            t.update(AssetOpColumns.INSERT, AssetOpColumns.insertArgs(row));
+            if (!insertClientRequest(t, in.playerId(), in.clientRequestId(), in.opId(), in.nowMs())) {
+                return TxOutcome.reject(GuildReject.CLIENT_REQUEST_REPLAYED);
+            }
+            return TxOutcome.ok(new Reserved(alloc.seq(), alloc.epoch()));
+        });
+    }
+
+    @Override
+    public TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, ZoneFence fence,
+                                                      Deadline deadline) {
+        ZoneFence zoneFence = fence == null ? ZoneFence.OPEN : fence;
+        return tx.run(GuildTxOp.EMBLEM, deadline, t -> {
+            long[] guild = t.one(LOCK_GUILD_FOR_EMBLEM,
+                    rs -> new long[] {GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), GuildJdbc.u64(rs, 3)}, guildId);
+            if (guild == null) {
+                return TxOutcome.reject(GuildReject.GUILD_GONE);
+            }
+            long leaderId = guild[0];
+            int zoneId = (int) guild[1];
+            long unlockedBits = guild[2];
+            Integer role = t.one(JdbcGuildStore.LOCK_MEMBER_ROLE, rs -> GuildJdbc.u32(rs, 1), guildId, playerId);
+            if (role == null) {
+                return TxOutcome.reject(GuildReject.NOT_MEMBER);
+            }
+            if (leaderId != playerId || GuildRoles.rank(role) != GuildRoles.Rank.LEADER) {
+                return TxOutcome.reject(GuildReject.RANK_TOO_LOW);
+            }
+            if (JdbcGuildStore.fenceRejects(zoneFence, zoneId, guildId)) {
+                return TxOutcome.reject(GuildReject.ZONE_MERGING);
+            }
+            if (emblemId != 0 && (unlockedBits & (1L << emblemId)) == 0L) {
+                return TxOutcome.reject(GuildReject.EMBLEM_NOT_UNLOCKED);
+            }
+            t.update(UPDATE_GUILD_EMBLEM_SKIN, emblemId, guildId);
+            List<Long> members = t.ids(JdbcGuildStore.SELECT_MEMBER_IDS, guildId);
+            return TxOutcome.ok(new EmblemEquipped(guildId, playerId, emblemId, members));
         });
     }
 

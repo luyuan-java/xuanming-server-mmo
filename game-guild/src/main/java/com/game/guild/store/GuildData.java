@@ -16,7 +16,13 @@ import java.util.Objects;
  * 不可变，任意线程可读。
  */
 public record GuildData(long guildId, String name, long leaderId, int level, String announcement, long createTimeMs,
-                        int maxMembers, int zoneId, long score, long funds, List<Member> members) {
+                        int maxMembers, int zoneId, long score, long funds, List<Member> members,
+                        int emblemSkinId, long unlockedEmblemBits) {
+
+    public GuildData(long guildId, String name, long leaderId, int level, String announcement, long createTimeMs,
+                     int maxMembers, int zoneId, long score, long funds, List<Member> members) {
+        this(guildId, name, leaderId, level, announcement, createTimeMs, maxMembers, zoneId, score, funds, members, 0, 0L);
+    }
 
     /** 一名成员（GuildMemberRow 的全部列）。{@code lastActiveMs} 只在入帮时写，恒等于 {@code joinTimeMs}（§9.1 第 12 条）。 */
     public record Member(long playerId, int role, long joinTimeMs, long lastActiveMs, long contributionTotal,

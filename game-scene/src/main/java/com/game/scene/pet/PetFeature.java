@@ -105,6 +105,18 @@ public final class PetFeature implements SceneFeature {
             if (response.getErrorMessage().getId() == 0 && !response.getReplayed()) call.world().requestSave(call.player());
             call.reply(response);
         });
+        r.on(SERVICE, "SavePetSquadPreset", com.game.proto.SavePetSquadPresetRequest.class,
+                FreezePolicy.GATED, BattlePolicy.GATED, (call, request) -> {
+                    var response = pets.saveSquadPreset(call.player(), request);
+                    if (response.getErrorMessage().getId() == 0) call.world().requestSave(call.player());
+                    call.reply(response);
+                });
+        r.on(SERVICE, "UnlockPetSquadPresetSlot", com.game.proto.UnlockPetSquadPresetSlotRequest.class,
+                FreezePolicy.GATED, BattlePolicy.GATED, (call, request) -> {
+                    var outcome = pets.unlockSquadPresetSlot(call.player(), request);
+                    if (outcome.changed()) call.world().requestSave(call.player());
+                    call.reply(outcome.response());
+                });
         r.on(SERVICE, "GetPetList", GetPetListRequest.class, FreezePolicy.READ_ONLY, BattlePolicy.ALLOW, (call, request) -> call.reply(
                 GetPetListResponse.newBuilder().setErrorMessage(tip(0)).setPets(pets.buildList(call.player())).build()));
         r.on(SERVICE, "GetPetShop", GetPetShopRequest.class, FreezePolicy.READ_ONLY, BattlePolicy.ALLOW,

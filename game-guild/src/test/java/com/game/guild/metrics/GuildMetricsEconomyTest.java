@@ -23,9 +23,9 @@ class GuildMetricsEconomyTest {
 
     @Test
     void 经济与资产通道的标签组合启动即预建() {
-        assertThat(meters.find("game.guild.economy.requests").counters()).hasSize(5 * GuildMetrics.EconomyResult.values().length);
-        assertThat(meters.find("game.guild.asset.sync.skipped").counters()).hasSize(2);
-        assertThat(meters.find("game.guild.asset.orphans").counters()).hasSize(3);
+        assertThat(meters.find("game.guild.economy.requests").counters()).hasSize(7 * GuildMetrics.EconomyResult.values().length);
+        assertThat(meters.find("game.guild.asset.sync.skipped").counters()).hasSize(3);
+        assertThat(meters.find("game.guild.asset.orphans").counters()).hasSize(4);
         assertThat(meters.find("game.guild.asset.cleanup.deleted").counters()).hasSize(3);
         assertThat(meters.find("game.guild.internal.list.applied").counters()).hasSize(6);
         assertThat(meters.find("game.guild.assetop.rpc").counters()).hasSize(96);

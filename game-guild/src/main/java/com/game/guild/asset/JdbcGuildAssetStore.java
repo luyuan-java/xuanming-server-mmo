@@ -122,6 +122,9 @@ public final class JdbcGuildAssetStore implements GuildAssetStore {
     static final String LOCK_GUILD_FUNDS = "SELECT funds FROM guild WHERE guild_id = ? FOR UPDATE";
     /** G15：记资金（恰好一行）。 */
     static final String CREDIT_GUILD_FUNDS = "UPDATE guild SET funds = funds + ? WHERE guild_id = ?";
+    /** G18：B3 定制帮徽扣款终结写位图并首次自动穿戴（绝不动帮会资金）。 */
+    static final String UNLOCK_GUILD_EMBLEM = "UPDATE guild SET unlocked_emblem_bits = unlocked_emblem_bits | ?,"
+            + " emblem_skin_id = IF(emblem_skin_id = 0, ?, emblem_skin_id) WHERE guild_id = ?";
     /** M15：记帮贡（累计与可用同加；恰好一行）。 */
     static final String CREDIT_CONTRIBUTION = "UPDATE guild_member FORCE INDEX (PRIMARY)"
             + " SET contribution_total = contribution_total + ?, contribution_balance = contribution_balance + ?"
@@ -483,6 +486,8 @@ public final class JdbcGuildAssetStore implements GuildAssetStore {
         } else if (row.kind() == GuildAssetOpKind.GUILD_ASSET_OP_KIND_SHOP
                 && (status == AssetOpStatus.REJECTED || status == AssetOpStatus.ABORTED)) {
             memberOk = t.exists(JdbcGuildStore.LOCK_MEMBER_ROLE, row.guildId(), row.playerId());
+        } else if (row.kind() == GuildAssetOpKind.GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK && status == AssetOpStatus.APPLIED) {
+            guildOk = t.exists(LOCK_GUILD_FUNDS, row.guildId());
         }
         if (refundOf(row, status).isPresent()) {
             t.exists(LOCK_SEQ_GUARD, row.playerId(), row.stream());
@@ -551,6 +556,18 @@ public final class JdbcGuildAssetStore implements GuildAssetStore {
                         nextBountyStatus, resolvedMs, opId,
                         GuildWarBountyStatus.GUILD_WAR_BOUNTY_STATUS_ESCROW_PENDING_VALUE);
                 touched = true;
+            }
+            case GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK -> {
+                if (status == AssetOpStatus.APPLIED) {
+                    if (!locks.guildOk()) {
+                        return new Counterparty(false, Orphan.EMBLEM_GUILD_GONE, false);
+                    }
+                    if (row.refId() >= 1 && row.refId() <= GuildLimits.MAX_GUILD_EMBLEM_ID) {
+                        long bit = 1L << row.refId();
+                        t.update(UNLOCK_GUILD_EMBLEM, bit, row.refId(), row.guildId());
+                        touched = true;
+                    }
+                }
             }
             default -> unknownKind = true;
         }

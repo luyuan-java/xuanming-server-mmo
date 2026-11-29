@@ -212,6 +212,7 @@ public final class PetService {
                     Long.toUnsignedString(pets.activePetId()));
             pets.setActivePetId(0);
         }
+        pets.pruneSquadPresets();
         if (tables.pool() != null) {
             for (Pet pet : pets.pets()) {
                 for (Integer dimensionId : List.copyOf(pet.allocatedView().keySet())) {
@@ -447,12 +448,191 @@ public final class PetService {
 
     // ------------------------------------------------------------------ 列表
 
+    public static final int FREE_SQUAD_PRESET_SLOTS = 2;
+    public static final int MAX_PAID_SQUAD_PRESET_SLOTS = 5;
+    public static final long SQUAD_PRESET_SLOT_PRICE_DIAMOND = 60L;
+    public static final int MAX_PETS_PER_SQUAD_PRESET = 3;
+
+    public int unlockedSquadSlots(ScenePlayer player) {
+        int raw = player.pets().unlockedSquadPresetSlots();
+        return Math.max(FREE_SQUAD_PRESET_SLOTS,
+                Math.min(MAX_PAID_SQUAD_PRESET_SLOTS, raw == 0 ? FREE_SQUAD_PRESET_SLOTS : raw));
+    }
+
+    public int effectiveSquadSlots(ScenePlayer player) {
+        int base = unlockedSquadSlots(player);
+        long nowSec = clock.epochMillis() / 1000L;
+        if (Long.compareUnsigned(player.afkPassExpiresAt(), nowSec) > 0) {
+            return base + 1;
+        }
+        return base;
+    }
+
+    private void fillSquadPresets(ScenePlayer player, PetListInfo.Builder list) {
+        int unlocked = unlockedSquadSlots(player);
+        int effective = effectiveSquadSlots(player);
+        list.setUnlockedSquadPresetSlots(unlocked)
+                .setEffectiveSquadPresetSlots(effective)
+                .setMaxSquadPresetSlots(MAX_PAID_SQUAD_PRESET_SLOTS)
+                .setNextSquadSlotPriceDiamond(unlocked < MAX_PAID_SQUAD_PRESET_SLOTS
+                        ? SQUAD_PRESET_SLOT_PRICE_DIAMOND : 0L);
+        java.util.Set<Long> alive = new java.util.HashSet<>();
+        for (Pet pet : player.pets().pets()) {
+            alive.add(pet.petId());
+        }
+        for (var preset : player.pets().squadPresets().values()) {
+            var out = com.game.proto.PetSquadPresetInfo.newBuilder()
+                    .setSlotId(preset.getSlotId())
+                    .setTag(preset.getTag());
+            java.util.Set<Long> seen = new java.util.HashSet<>();
+            for (long pid : preset.getPetIdsList()) {
+                if (alive.contains(pid) && seen.add(pid) && out.getPetIdsCount() < MAX_PETS_PER_SQUAD_PRESET) {
+                    out.addPetIds(pid);
+                }
+            }
+            list.addSquadPresets(out);
+        }
+    }
+
+    /** 601 保存灵宠编队快捷预设（2 套免费 + 月卡期 +1 + 真实灵石解锁至 5 套；校验并去重在库宠物）。 */
+    public com.game.proto.SavePetSquadPresetResponse saveSquadPreset(ScenePlayer player,
+                                                                     com.game.proto.SavePetSquadPresetRequest request) {
+        int writable = checkWritable(player);
+        if (writable != OK) {
+            return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(writable)).build();
+        }
+        int slotId = request.getSlotId();
+        int effective = effectiveSquadSlots(player);
+        if (slotId == 0 || slotId > MAX_PAID_SQUAD_PRESET_SLOTS + 1 || request.getTag() > 3) {
+            return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build();
+        }
+        if (slotId > effective) {
+            return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
+                            PetErrorTip.pet_error.kPetSquadSlotLocked_VALUE)).build();
+        }
+        List<Long> cleaned = new ArrayList<>();
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        for (long pid : request.getPetIdsList()) {
+            if (player.pets().find(pid) == null) {
+                return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                        .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(NOT_FOUND)).build();
+            }
+            if (seen.add(pid)) {
+                cleaned.add(pid);
+                if (cleaned.size() > MAX_PETS_PER_SQUAD_PRESET) {
+                    return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                            .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build();
+                }
+            }
+        }
+        player.pets().pruneSquadPresets();
+        player.pets().putSquadPreset(slotId, request.getTag(), cleaned);
+        if (request.getSummonFirst() && !cleaned.isEmpty()) {
+            Pet first = player.pets().find(cleaned.getFirst());
+            if (first != null) {
+                PetTable row = tables.pet(first.petTableId());
+                if (row != null && ownerLevel(player) >= Math.max(
+                        Integer.toUnsignedLong(row.getUnlockLevel()), first.level())) {
+                    player.pets().setActivePetId(first.petId());
+                }
+            }
+        }
+        return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(OK))
+                .setPets(buildList(player))
+                .build();
+    }
+
+    public record UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse response, boolean changed) {
+    }
+
+    /** 602 永久解锁下一套灵宠编队快捷预设槽位（3..5 套，每套 60 真实灵石，绝不扣绑石，带幂等账本）。 */
+    public UnlockSquadSlotOutcome unlockSquadPresetSlot(ScenePlayer player,
+                                                        com.game.proto.UnlockPetSquadPresetSlotRequest request) {
+        long reqId = request.getClientRequestId();
+        if (reqId == 0L) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build(), false);
+        }
+        var ledger = player.clientRequestLedger();
+        if (!ledger.isValid()) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(SERVICE_UNAVAILABLE)).build(), false);
+        }
+        var fp = com.game.scene.player.PlayerClientRequestLedger.fingerprint(
+                request.toBuilder().clearClientRequestId().build());
+        var check = ledger.check(reqId,
+                com.game.scene.player.PlayerClientRequestLedger.KIND_UNLOCK_PET_SQUAD_PRESET_SLOT, fp);
+        if (check.verdict() == com.game.scene.player.PlayerClientRequestLedger.Verdict.MISMATCH) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build(), false);
+        }
+        if (check.verdict() == com.game.scene.player.PlayerClientRequestLedger.Verdict.REPLAY) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(OK))
+                    .setReplayed(true)
+                    .setUnlockedSlots(check.record().getPetSquadUnlockedSlots())
+                    .setSpentDiamond(check.record().getPetSquadSpentDiamond())
+                    .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
+                    .setPets(buildList(player))
+                    .build(), false);
+        }
+        int writable = checkWritable(player);
+        if (writable != OK) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(writable)).build(), false);
+        }
+        int curUnlocked = unlockedSquadSlots(player);
+        if (curUnlocked >= MAX_PAID_SQUAD_PRESET_SLOTS) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
+                            PetErrorTip.pet_error.kPetSquadMaxSlotsReached_VALUE)).build(), false);
+        }
+        if (request.getExpectedUnlockedSlots() != curUnlocked
+                || request.getExpectedPriceDiamond() != SQUAD_PRESET_SLOT_PRICE_DIAMOND) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
+                            PetErrorTip.pet_error.kPetSquadPriceChanged_VALUE)).build(), false);
+        }
+        if (player.wallet().balance(Wallet.DIAMOND) < SQUAD_PRESET_SLOT_PRICE_DIAMOND) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
+                            com.game.table.AssetErrorTip.asset_error.kAssetCurrencyInsufficient_VALUE)).build(), false);
+        }
+        Wallet.Change deducted = currency.deduct(player, Wallet.DIAMOND, SQUAD_PRESET_SLOT_PRICE_DIAMOND,
+                AssetAudit.Reason.PET_SQUAD_SLOT_UNLOCK, reqId);
+        if (!deducted.ok()) {
+            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(deducted.tipId())).build(), false);
+        }
+        int nextUnlocked = curUnlocked + 1;
+        player.pets().setUnlockedSquadPresetSlots(nextUnlocked);
+        ledger.remember(com.game.player.store.state.ClientRequestRecordState.newBuilder()
+                .setKey(reqId)
+                .setKind(com.game.scene.player.PlayerClientRequestLedger.KIND_UNLOCK_PET_SQUAD_PRESET_SLOT)
+                .setFingerprint(fp)
+                .setPetSquadUnlockedSlots(nextUnlocked)
+                .setPetSquadSpentDiamond(SQUAD_PRESET_SLOT_PRICE_DIAMOND));
+        return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(OK))
+                .setReplayed(false)
+                .setUnlockedSlots(nextUnlocked)
+                .setSpentDiamond(SQUAD_PRESET_SLOT_PRICE_DIAMOND)
+                .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
+                .setPets(buildList(player))
+                .build(), true);
+    }
+
     /** 面板全量（客户端零配表：维度名 / 说明 / 上限 / 剩余点 / 资质 / 成长率都在这里）。 */
     public PetListInfo buildList(ScenePlayer player) {
         PlayerPets pets = player.pets();
         PetListInfo.Builder list = PetListInfo.newBuilder()
                 .setActivePetId(pets.activePetId())
                 .setMaxPets((int) tables.maxPets());
+        fillSquadPresets(player, list);
         if (tables.hasRule()) {
             list.setRenameCostGold(tables.renameCostGold());
         }

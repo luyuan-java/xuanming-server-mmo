@@ -387,6 +387,9 @@ message RewardedAdLedgerState {
   uint64 active_session_id = 5;
   uint64 active_session_issued_ms = 6;
   uint32 active_session_slot_id = 7;
+  map<uint32, uint32> slot_claimed_this_week = 8;
+  uint64 merchant_reroll_round_id = 9;
+  uint32 merchant_reroll_seq = 10;
 }
 
 message BattleEconomyLedgerState {
@@ -435,6 +438,16 @@ message ClientRequestRecordState {
   uint64 skill_loadout_rent_spent_diamond = 35;
   uint32 appearance_bundle_unlocked_count = 36;
   uint64 appearance_bundle_spent_diamond = 37;
+  uint64 celebration_id = 38;
+  uint32 celebration_granted_bind_gold = 39;
+  uint64 cosmetic_gift_order_id = 40;
+  uint64 cosmetic_gift_spent_diamond = 41;
+  uint32 bag_expand_new_capacity = 42;
+  uint64 bag_expand_spent_diamond = 43;
+  uint32 pet_squad_unlocked_slots = 44;
+  uint64 pet_squad_spent_diamond = 45;
+  uint32 build_bookmark_new_capacity = 46;
+  uint64 build_bookmark_spent_diamond = 47;
 }
 
 message EquipmentMaterialRewardLedgerState {
@@ -470,6 +483,8 @@ message PlayerSeasonState {
   uint32 equipped_formation_id = 5;
   WuxingTowerState wuxing_tower = 6;
   repeated SavedBattleBuildBookmarkState saved_builds = 7;
+  // B3：已永久扩容的额外战报配装收藏夹格数（0/12/24/36；基础 12 + 额外 <= 48）。
+  uint32 extra_saved_build_slots = 8;
 }
 
 message WuxingTowerState {
@@ -484,6 +499,7 @@ message WuxingTowerState {
   uint32 weekly_best_floor = 9;
   uint32 weekly_best_rounds = 10;
   uint64 revision = 11;
+  uint64 ad_reroll_used_run_id = 12;
 }
 
 message SavedBattleBuildBookmarkState {
@@ -500,6 +516,7 @@ message SavedBattleBuildBookmarkState {
   repeated uint32 skill_table_ids = 11;
   repeated uint32 wuxing_sigil_ids = 12;
   uint64 saved_at_ms = 13;
+  bool pin_replay = 14;
 }
 
 message PlayerSeasonSealRecordState {
@@ -560,6 +577,15 @@ message AppearanceState {
   // 仙途轻享卡本周衣柜随心试穿周起点（UTC+8 周一 05:00 毫秒）与已用次数。
   uint64 light_card_trial_week_start_ms = 10;
   uint32 light_card_trial_used = 11;
+  // B2：排面三件套永久位图与当前穿戴槽位映射（slot_kind 1..4 -> CosmeticShowcase.id）。
+  bytes showcase_cosmetic_owned_bits = 12;
+  map<uint32, uint32> equipped_showcase_cosmetics = 13;
+  // B2：全城同乐绑银周上限账本（UTC+8 周一 05:00 毫秒，硬封顶 3000 绑定银两）。
+  uint64 celebration_week_start_ms = 14;
+  uint32 celebration_bind_gold_claimed = 15;
+  // B2：好友纯外观/手记赠礼周频控账本（每周至多 5 笔）。
+  uint64 cosmetic_gift_week_start_ms = 16;
+  uint32 cosmetic_gift_sent_count = 17;
 }
 
 message AppearanceRequestReceipt {
@@ -682,6 +708,15 @@ message PetState {
   uint64 last_purchase_price_gold = 6;
   // true = 已完成一次性起步灵狐判定（已发放或老号已有宠不再补发）。
   bool starter_pet_granted = 7;
+  // B3：灵宠编队快捷预设（默认 2 套免费，月卡期 +1，真实灵石永久解锁至 5 套）。
+  repeated PetSquadPresetState squad_presets = 8;
+  uint32 unlocked_squad_preset_slots = 9;
+}
+
+message PetSquadPresetState {
+  uint32 slot_id = 1;
+  uint32 tag = 2;
+  repeated uint64 pet_ids = 3;
 }
 
 message PetEntryPresetState {

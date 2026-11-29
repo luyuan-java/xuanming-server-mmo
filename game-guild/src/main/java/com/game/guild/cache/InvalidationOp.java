@@ -28,6 +28,7 @@ public enum InvalidationOp {
     TRIAL_SETTLE("trial_settle"),
     DONATE("donate"),
     SHOP("shop"),
+    EMBLEM("emblem"),
     // 启动期建全局插入守卫哨兵行（guild_manage_repo.go:423-425）
     INSERT_GUARD("insert_guard");
 

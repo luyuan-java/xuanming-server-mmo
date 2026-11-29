@@ -1,5 +1,6 @@
 package com.game.navigation;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -117,6 +118,76 @@ public final class NavMeshQuery {
         }
         return new NearestResult(nearest == null ? NearestStatus.NOT_FOUND : NearestStatus.FOUND,
                 Optional.ofNullable(nearest), distance);
+    }
+
+    /**
+     * 在起点所在的可通行连通域内寻找离 target 欧氏距离最近的地表点（无搜索半径限制、不截断 128 面）。
+     * 等距时优先靠近 startPoint，仍等距时按无符号面引用稳定选择。
+     */
+    public NearestResult nearestReachablePoint(long startReference, Vec3 startPoint, Vec3 target, Filter filter) {
+        checkPoint(startPoint); checkPoint(target); Objects.requireNonNull(filter);
+        Surface startSurface = surfaces.get(startReference);
+        if (startSurface == null || !filter.permits(startSurface.polygon()))
+            return new NearestResult(NearestStatus.NOT_FOUND, Optional.empty(), Double.POSITIVE_INFINITY);
+        var budget = new Work(limits.maxWork());
+        var visited = new HashSet<Long>();
+        var queue = new ArrayDeque<Surface>();
+        visited.add(startSurface.reference());
+        queue.add(startSurface);
+
+        SurfacePoint nearest = null;
+        double bestDistSq = Double.POSITIVE_INFINITY;
+        double bestStartDistSq = Double.POSITIVE_INFINITY;
+        try {
+            while (!queue.isEmpty()) {
+                Surface current = queue.removeFirst();
+                budget.charge();
+                var candidate = closest(current, target, budget);
+                if (candidate.isPresent()) {
+                    double distSq = distanceSquared(target, candidate.get());
+                    double startDistSq = distanceSquared(startPoint, candidate.get());
+                    if (nearest == null || distSq < bestDistSq - 1e-6
+                            || (Math.abs(distSq - bestDistSq) <= 1e-6
+                                && (startDistSq < bestStartDistSq - 1e-6
+                                    || (Math.abs(startDistSq - bestStartDistSq) <= 1e-6
+                                        && Long.compareUnsigned(current.reference(), nearest.polygonReference()) < 0)))) {
+                        nearest = new SurfacePoint(current.reference(), candidate.get());
+                        bestDistSq = distSq;
+                        bestStartDistSq = startDistSq;
+                    }
+                }
+                for (int edge = 0; edge < current.vertices().size(); edge++) {
+                    for (var connection : connections(current, edge, budget)) {
+                        Surface next = connection.target();
+                        if (visited.contains(next.reference()) || !filter.permits(next.polygon())) continue;
+                        Vec3 mid = interpolate(connection.start(), connection.end(), 0.5);
+                        var dep = onSurface(current, mid, budget);
+                        var arr = onSurface(next, mid, budget);
+                        if (dep.isEmpty() || arr.isEmpty()
+                                || Math.abs(dep.get().y() - arr.get().y()) > climb + EPSILON) continue;
+                        visited.add(next.reference());
+                        queue.addLast(next);
+                    }
+                }
+            }
+        } catch (LimitReached exhausted) {
+            return new NearestResult(NearestStatus.LIMIT_REACHED, Optional.empty(), Double.POSITIVE_INFINITY);
+        }
+        return new NearestResult(nearest == null ? NearestStatus.NOT_FOUND : NearestStatus.FOUND,
+                Optional.ofNullable(nearest), bestDistSq);
+    }
+
+    Optional<Vec3> surfaceCentroid(long reference) {
+        Surface surface = surfaces.get(reference);
+        if (surface == null) return Optional.empty();
+        double x = 0, z = 0;
+        for (Vec3 v : surface.vertices()) { x += v.x(); z += v.z(); }
+        int n = surface.vertices().size();
+        try {
+            return onSurface(surface, new Vec3(x / n, 0, z / n), new Work(limits.maxWork()));
+        } catch (LimitReached exhausted) {
+            return Optional.empty();
+        }
     }
 
     /**

@@ -33,19 +33,29 @@ public final class PlayerAppearance {
     private byte[] petCosmeticOwnedBits;
     private byte[] skillVfxOwnedBits;
     private final java.util.TreeMap<Integer, Integer> equippedSkillVfx;
+    private byte[] showcaseCosmeticOwnedBits;
+    private final java.util.TreeMap<Integer, Integer> equippedShowcaseCosmetics;
     private String trialAppearanceId;
     private long trialExpiresAt;
     private long switchSeq;
     private long lightCardTrialWeekStartMs;
     private int lightCardTrialUsed;
+    private long celebrationWeekStartMs;
+    private int celebrationBindGoldClaimed;
+    private long cosmeticGiftWeekStartMs;
+    private int cosmeticGiftSentCount;
     private long nextReceiptSeq;
     private final Map<Long, Receipt> receipts;
     private final UnknownFieldSet unknownFields;
 
     private PlayerAppearance(byte[] ownedBits, byte[] trialUsedBits, byte[] petCosmeticOwnedBits,
                              byte[] skillVfxOwnedBits, java.util.TreeMap<Integer, Integer> equippedSkillVfx,
+                             byte[] showcaseCosmeticOwnedBits,
+                             java.util.TreeMap<Integer, Integer> equippedShowcaseCosmetics,
                              String trialAppearanceId, long trialExpiresAt,
                              long switchSeq, long lightCardTrialWeekStartMs, int lightCardTrialUsed,
+                             long celebrationWeekStartMs, int celebrationBindGoldClaimed,
+                             long cosmeticGiftWeekStartMs, int cosmeticGiftSentCount,
                              Map<Long, Receipt> receipts, long nextReceiptSeq,
                              UnknownFieldSet unknownFields) {
         this.ownedBits = ownedBits;
@@ -53,11 +63,17 @@ public final class PlayerAppearance {
         this.petCosmeticOwnedBits = petCosmeticOwnedBits;
         this.skillVfxOwnedBits = skillVfxOwnedBits;
         this.equippedSkillVfx = equippedSkillVfx;
+        this.showcaseCosmeticOwnedBits = showcaseCosmeticOwnedBits;
+        this.equippedShowcaseCosmetics = equippedShowcaseCosmetics;
         this.trialAppearanceId = trialAppearanceId == null ? "" : trialAppearanceId;
         this.trialExpiresAt = trialExpiresAt;
         this.switchSeq = switchSeq;
         this.lightCardTrialWeekStartMs = lightCardTrialWeekStartMs;
         this.lightCardTrialUsed = lightCardTrialUsed;
+        this.celebrationWeekStartMs = celebrationWeekStartMs;
+        this.celebrationBindGoldClaimed = celebrationBindGoldClaimed;
+        this.cosmeticGiftWeekStartMs = cosmeticGiftWeekStartMs;
+        this.cosmeticGiftSentCount = cosmeticGiftSentCount;
         this.receipts = receipts;
         this.nextReceiptSeq = nextReceiptSeq;
         this.unknownFields = unknownFields == null ? UnknownFieldSet.getDefaultInstance() : unknownFields;
@@ -66,7 +82,8 @@ public final class PlayerAppearance {
     public static PlayerAppearance empty() {
         return new PlayerAppearance(new byte[0], new byte[0], new byte[0], new byte[0],
                 new java.util.TreeMap<>(Integer::compareUnsigned),
-                "", 0, 0, 0L, 0, new LinkedHashMap<>(), 1, UnknownFieldSet.getDefaultInstance());
+                new byte[0], new java.util.TreeMap<>(Integer::compareUnsigned),
+                "", 0, 0, 0L, 0, 0L, 0, 0L, 0, new LinkedHashMap<>(), 1, UnknownFieldSet.getDefaultInstance());
     }
 
     public static PlayerAppearance restore(AppearanceState state) {
@@ -93,17 +110,29 @@ public final class PlayerAppearance {
                 vfxMap.put(skillId, cosmeticId);
             }
         });
+        java.util.TreeMap<Integer, Integer> showcaseMap = new java.util.TreeMap<>(Integer::compareUnsigned);
+        state.getEquippedShowcaseCosmeticsMap().forEach((slotKind, cosmeticId) -> {
+            if (slotKind != 0 && cosmeticId != 0) {
+                showcaseMap.put(slotKind, cosmeticId);
+            }
+        });
         return new PlayerAppearance(
                 state.getOwnedBits().toByteArray(),
                 state.getTrialUsedBits().toByteArray(),
                 state.getPetCosmeticOwnedBits().toByteArray(),
                 state.getSkillVfxOwnedBits().toByteArray(),
                 vfxMap,
+                state.getShowcaseCosmeticOwnedBits().toByteArray(),
+                showcaseMap,
                 state.getTrialAppearanceId(),
                 state.getTrialExpiresAt(),
                 state.getSwitchSeq(),
                 state.getLightCardTrialWeekStartMs(),
                 state.getLightCardTrialUsed(),
+                state.getCelebrationWeekStartMs(),
+                state.getCelebrationBindGoldClaimed(),
+                state.getCosmeticGiftWeekStartMs(),
+                state.getCosmeticGiftSentCount(),
                 map,
                 maxSeq + 1,
                 state.getUnknownFields());
@@ -115,11 +144,17 @@ public final class PlayerAppearance {
                 && petCosmeticOwnedBits.length == 0
                 && skillVfxOwnedBits.length == 0
                 && equippedSkillVfx.isEmpty()
+                && showcaseCosmeticOwnedBits.length == 0
+                && equippedShowcaseCosmetics.isEmpty()
                 && trialAppearanceId.isEmpty()
                 && trialExpiresAt == 0
                 && switchSeq == 0
                 && lightCardTrialWeekStartMs == 0
                 && lightCardTrialUsed == 0
+                && celebrationWeekStartMs == 0
+                && celebrationBindGoldClaimed == 0
+                && cosmeticGiftWeekStartMs == 0
+                && cosmeticGiftSentCount == 0
                 && receipts.isEmpty()
                 && unknownFields.asMap().isEmpty();
     }
@@ -210,6 +245,110 @@ public final class PlayerAppearance {
         return out;
     }
 
+    public static byte[] clearBit(byte[] bits, int bitIndex) {
+        if (bitIndex < 0 || bits == null) {
+            return bits == null ? new byte[0] : bits;
+        }
+        int byteIdx = bitIndex >>> 3;
+        if (byteIdx >= bits.length) {
+            return trimTrailingZeros(bits);
+        }
+        byte[] out = Arrays.copyOf(bits, bits.length);
+        out[byteIdx] = (byte) (out[byteIdx] & ~(1 << (bitIndex & 7)));
+        return trimTrailingZeros(out);
+    }
+
+    private static byte[] trimTrailingZeros(byte[] bits) {
+        int end = bits.length;
+        while (end > 0 && bits[end - 1] == 0) {
+            end--;
+        }
+        return end == bits.length ? bits : Arrays.copyOf(bits, end);
+    }
+
+    public byte[] showcaseCosmeticOwnedBitsCopy() {
+        return Arrays.copyOf(showcaseCosmeticOwnedBits, showcaseCosmeticOwnedBits.length);
+    }
+
+    public boolean isShowcaseCosmeticOwned(int bitIndex) {
+        return isBitSet(showcaseCosmeticOwnedBits, bitIndex);
+    }
+
+    public void markShowcaseCosmeticOwned(int bitIndex) {
+        showcaseCosmeticOwnedBits = setBit(showcaseCosmeticOwnedBits, bitIndex);
+    }
+
+    public void clearShowcaseCosmeticOwned(int bitIndex) {
+        showcaseCosmeticOwnedBits = clearBit(showcaseCosmeticOwnedBits, bitIndex);
+    }
+
+    public void clearOwned(int bitIndex) {
+        ownedBits = clearBit(ownedBits, bitIndex);
+    }
+
+    public void clearPetCosmeticOwned(int bitIndex) {
+        petCosmeticOwnedBits = clearBit(petCosmeticOwnedBits, bitIndex);
+    }
+
+    public void clearSkillVfxOwned(int bitIndex) {
+        skillVfxOwnedBits = clearBit(skillVfxOwnedBits, bitIndex);
+    }
+
+    public Map<Integer, Integer> equippedShowcaseCosmeticsView() {
+        return java.util.Collections.unmodifiableMap(equippedShowcaseCosmetics);
+    }
+
+    public int equippedShowcaseCosmetic(int slotKind) {
+        return equippedShowcaseCosmetics.getOrDefault(slotKind, 0);
+    }
+
+    public void setEquippedShowcaseCosmetic(int slotKind, int cosmeticId) {
+        if (cosmeticId == 0) {
+            equippedShowcaseCosmetics.remove(slotKind);
+        } else {
+            equippedShowcaseCosmetics.put(slotKind, cosmeticId);
+        }
+    }
+
+    public void unequipShowcaseCosmeticId(int cosmeticId) {
+        equippedShowcaseCosmetics.values().removeIf(v -> v == cosmeticId);
+    }
+
+    public void unequipSkillVfxId(int cosmeticId) {
+        equippedSkillVfx.values().removeIf(v -> v == cosmeticId);
+    }
+
+    public int celebrationBindGoldClaimedForWeek(long weekStartMs) {
+        if (Long.compareUnsigned(celebrationWeekStartMs, weekStartMs) < 0) {
+            return 0;
+        }
+        return celebrationBindGoldClaimed;
+    }
+
+    public int addCelebrationBindGoldClaimed(int amount, long weekStartMs) {
+        if (Long.compareUnsigned(weekStartMs, celebrationWeekStartMs) > 0) {
+            celebrationWeekStartMs = weekStartMs;
+            celebrationBindGoldClaimed = 0;
+        }
+        celebrationBindGoldClaimed += amount;
+        return celebrationBindGoldClaimed;
+    }
+
+    public int cosmeticGiftSentForWeek(long weekStartMs) {
+        if (Long.compareUnsigned(cosmeticGiftWeekStartMs, weekStartMs) < 0) {
+            return 0;
+        }
+        return cosmeticGiftSentCount;
+    }
+
+    public int incrementCosmeticGiftSent(long weekStartMs) {
+        if (Long.compareUnsigned(weekStartMs, cosmeticGiftWeekStartMs) > 0) {
+            cosmeticGiftWeekStartMs = weekStartMs;
+            cosmeticGiftSentCount = 0;
+        }
+        return ++cosmeticGiftSentCount;
+    }
+
     public boolean isOwned(int bitIndex) {
         return isBitSet(ownedBits, bitIndex);
     }
@@ -228,6 +367,12 @@ public final class PlayerAppearance {
 
     public void startTrial(String targetAppearanceId, int bitIndex, long expiresAtSec) {
         markTrialUsed(bitIndex);
+        this.trialAppearanceId = targetAppearanceId;
+        this.trialExpiresAt = expiresAtSec;
+    }
+
+    /** B4 槽位 3 激励视频额外 1 小时试穿：仅写临时试穿态，绝不置位永久拥有位图或免费试用位图。 */
+    public void startAdTrial(String targetAppearanceId, long expiresAtSec) {
         this.trialAppearanceId = targetAppearanceId;
         this.trialExpiresAt = expiresAtSec;
     }
@@ -314,6 +459,24 @@ public final class PlayerAppearance {
         }
         if (lightCardTrialUsed != 0) {
             builder.setLightCardTrialUsed(lightCardTrialUsed);
+        }
+        if (showcaseCosmeticOwnedBits.length > 0) {
+            builder.setShowcaseCosmeticOwnedBits(ByteString.copyFrom(showcaseCosmeticOwnedBits));
+        }
+        if (!equippedShowcaseCosmetics.isEmpty()) {
+            builder.putAllEquippedShowcaseCosmetics(equippedShowcaseCosmetics);
+        }
+        if (celebrationWeekStartMs != 0) {
+            builder.setCelebrationWeekStartMs(celebrationWeekStartMs);
+        }
+        if (celebrationBindGoldClaimed != 0) {
+            builder.setCelebrationBindGoldClaimed(celebrationBindGoldClaimed);
+        }
+        if (cosmeticGiftWeekStartMs != 0) {
+            builder.setCosmeticGiftWeekStartMs(cosmeticGiftWeekStartMs);
+        }
+        if (cosmeticGiftSentCount != 0) {
+            builder.setCosmeticGiftSentCount(cosmeticGiftSentCount);
         }
         for (Receipt r : receipts.values()) {
             builder.addRecentRequests(AppearanceRequestReceipt.newBuilder()

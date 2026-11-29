@@ -6,6 +6,8 @@ import com.game.proto.BagInfo;
 import com.game.proto.BagItemInfo;
 import com.game.proto.BagLayoutInfo;
 import com.game.proto.BagSlotInfo;
+import com.game.proto.ExpandBagCapacityRequest;
+import com.game.proto.ExpandBagCapacityResponse;
 import com.game.proto.GetBagRequest;
 import com.game.proto.GetBagResponse;
 import com.game.proto.RetrieveTemporaryItemsRequest;
@@ -42,21 +44,45 @@ public final class BagFeature implements SceneFeature {
     static final int INVALID_PARAMETER = CommonErrorTip.common_error.kInvalidParameter_VALUE;
 
     private final BagService bags;
+    private final com.game.scene.currency.CurrencyService currency;
     private final com.game.scene.equip.EquipmentDisplay equipment;
 
     public BagFeature(BagService bags) {
+        this(bags, null);
+    }
+
+    public BagFeature(BagService bags, com.game.scene.currency.CurrencyService currency) {
         this.bags = bags;
+        this.currency = currency;
         this.equipment = bags.tables().equipmentRules() == null ? null
                 : new com.game.scene.equip.EquipmentDisplay(bags.tables().equipmentRules());
     }
 
-    /** 冻结策略（scene-handoff-spec §5.9）：191 只读；192 GATED；374 临时格取回交接冻结回 6017、战斗中放行。 */
+    /** 冻结策略（scene-handoff-spec §5.9）：191 只读；192/600 GATED；374 临时格取回交接冻结回 6017、战斗中放行。 */
     @Override
     public void register(Registrar r) {
         r.on(SERVICE, "GetBag", GetBagRequest.class, FreezePolicy.READ_ONLY, BattlePolicy.ALLOW, this::getBag);
         r.on(SERVICE, "SortBag", SortBagRequest.class, FreezePolicy.GATED, BattlePolicy.GATED, this::sortBag);
         r.on(SERVICE, "RetrieveTemporaryItems", RetrieveTemporaryItemsRequest.class,
                 FreezePolicy.GATED, BattlePolicy.ALLOW, this::retrieveTemporary);
+        r.on(SERVICE, "ExpandBagCapacity", ExpandBagCapacityRequest.class,
+                FreezePolicy.GATED, BattlePolicy.GATED, this::expandBagCapacity);
+    }
+
+    private void expandBagCapacity(PlayerCall call, ExpandBagCapacityRequest request) {
+        BagService.ExpandWarehouseOutcome outcome = bags.expandWarehouseCapacity(call.player(), currency, request);
+        if (outcome.changed()) {
+            call.world().requestSave(call.player());
+        }
+        ExpandBagCapacityResponse.Builder resp = ExpandBagCapacityResponse.newBuilder()
+                .setErrorMessage(tip(outcome.tip()))
+                .setReplayed(outcome.replayed())
+                .setNewCapacity(outcome.newCapacity())
+                .setSpentDiamond(outcome.spentDiamond());
+        if (outcome.tip() == 0) {
+            resp.setBag(snapshot(call.player(), BagType.WAREHOUSE));
+        }
+        call.reply(resp.build());
     }
 
     private void retrieveTemporary(PlayerCall call, RetrieveTemporaryItemsRequest request) {

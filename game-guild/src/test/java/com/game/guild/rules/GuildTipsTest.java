@@ -112,6 +112,10 @@ class GuildTipsTest {
         codes.put("WAR_FEUD_ALREADY_ACTIVE", GuildTips.WAR_FEUD_ALREADY_ACTIVE);
         codes.put("WAR_FEUD_NOT_FOUND", GuildTips.WAR_FEUD_NOT_FOUND);
         codes.put("WAR_FEUD_INVALID_TARGET", GuildTips.WAR_FEUD_INVALID_TARGET);
+        codes.put("EMBLEM_INVALID", GuildTips.EMBLEM_INVALID);
+        codes.put("EMBLEM_ALREADY_UNLOCKED", GuildTips.EMBLEM_ALREADY_UNLOCKED);
+        codes.put("EMBLEM_NOT_UNLOCKED", GuildTips.EMBLEM_NOT_UNLOCKED);
+        codes.put("EMBLEM_PRICE_CHANGED", GuildTips.EMBLEM_PRICE_CHANGED);
         return codes;
     }
 
@@ -280,6 +284,11 @@ class GuildTipsTest {
         want.put(GuildTip.TEXT_CHECK_UNAVAILABLE, new Object[] {14045, "content check unavailable"});
         want.put(GuildTip.RENAME_COOLDOWN, new Object[] {14046, "guild rename cooldown"});
         want.put(GuildTip.RENAME_SAME_NAME, new Object[] {14047, "guild rename same name"});
+        want.put(GuildTip.EMBLEM_INVALID, new Object[] {14076, "invalid guild emblem"});
+        want.put(GuildTip.EMBLEM_ALREADY_UNLOCKED, new Object[] {14077, "guild emblem already unlocked"});
+        want.put(GuildTip.EMBLEM_NOT_UNLOCKED, new Object[] {14078, "guild emblem not unlocked"});
+        want.put(GuildTip.EMBLEM_PRICE_CHANGED, new Object[] {14079, "guild emblem price mismatch"});
+        want.put(GuildTip.NOT_LEADER_EMBLEM, new Object[] {14005, "only leader can manage guild emblem"});
         want.put(GuildTip.FEATURE_UNAVAILABLE, new Object[] {1006, "guild feature unavailable"});
         // 客户端幂等键（mmorpg 05-economy.md 顶部「客户端幂等键」覆盖块；基线 economy_logic.go clientRequestMismatch 的原因串）
         want.put(GuildTip.CLIENT_REQUEST_CONFLICT, new Object[] {1005, "client_request_id reused with different parameters"});
@@ -335,6 +344,8 @@ class GuildTipsTest {
         want.put(GuildReject.CLIENT_REQUEST_REPLAYED, tip(GuildTip.WRITE_CONFLICT, MappingRepair.NONE));
         want.put(GuildReject.RENAME_COOLDOWN, tip(GuildTip.RENAME_COOLDOWN, MappingRepair.NONE));
         want.put(GuildReject.RENAME_SAME_NAME, tip(GuildTip.RENAME_SAME_NAME, MappingRepair.NONE));
+        want.put(GuildReject.EMBLEM_ALREADY_UNLOCKED, tip(GuildTip.EMBLEM_ALREADY_UNLOCKED, MappingRepair.NONE));
+        want.put(GuildReject.EMBLEM_NOT_UNLOCKED, tip(GuildTip.EMBLEM_NOT_UNLOCKED, MappingRepair.NONE));
 
         assertThat(want.keySet()).as("每个 GuildReject 都要登记").isEqualTo(EnumSet.allOf(GuildReject.class));
         want.forEach((reject, reply) ->

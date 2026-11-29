@@ -8,16 +8,33 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
 
 /** 与客户端共用的保守矩形栅格。服务器 (x,y,z) = Unity (z,x,y)。 */
 public final class CurrentMapNavigation implements SceneNavigation {
     private static final String YUEXI_REVISION = "yuexi-bay-20261115";
-    private static final String YUEXI_SOURCE_SHA = "99fec92614867c04f1c3cdd6bcf6e8bd0d3235d3b44409c3db6a3174951c8a86";
+    private static final String YUEXI_SOURCE_SHA = "937b4f83a5210ee3d24e881638708db287c9ef63a1fb480ded30faa3b11a138b";
     static final String YUEXI_FOLDER = "village/" + YUEXI_REVISION;
-    static final String BIYUAN_FOLDER = "biyuan-water-palace/biyuan-body-20261123";
+    static final String BIYUAN_FOLDER = "biyuan-water-palace/biyuan-body-20261127-v2";
     static final String BAJING_FOLDER = "island/bajingbody20261114";
+    static final String QINGLAN_FOLDER = "qinglan-town/qinglan-20261127-v002";
+    static final String CANGLAN_FOLDER = "canglan-harbor/canglan-harbor-20261128-v001";
+    static final String WATERWHEEL_FOLDER = "waterwheel-courtyard/waterwheel-hd8-20261128";
+    static final String SUMMIT_SNOW_FOLDER = "summit-snow/pc18000-summit-hd8-20261128";
+    static final String LINGHE_FERRY_FOLDER = "linghe-ferry/linghe-ferry-20261128-v001";
+    static final String YUNXIAO_PALACE_FOLDER = "yunxiao-palace/yunxiao-palace-20261128-v001";
+    static final String XUANYUAN_TOMB_F1_FOLDER = "xuanyuan-tomb-f1/xuanyuan-tomb-f1-20261128-v001";
+    static final String MAP19002_FOLDER = "map19002/pc19002-hd8-20261128";
+    static final String GUIDENG_MARKET_FOLDER = "guideng-market/guideng-market-20261128-v001";
+    static final String MAP19003_FOLDER = "map19003/pc19003-hd8-20261128";
+    static final String MAP08100_FOLDER = "map08100/pc08100-hd8-20261128";
+    static final String MAP10100_FOLDER = "map10100/pc10100-hd8-20261128";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;
@@ -47,9 +64,9 @@ public final class CurrentMapNavigation implements SceneNavigation {
                     || !"village".equals(source.path("key").asText())
                     || !YUEXI_REVISION.equals(source.path("revision").asText())
                     || !"base64-msb-first-row-major-top-to-bottom".equals(source.path("maskEncoding").asText())
-                    || !rectangleEquals(source.path("worldRect"), 0, 0, 86.4, 72)
-                    || !rectangleEquals(source.path("effectiveWorldRect"), 0, 0, 72, 72)
-                    || coordinate(source, "cellSize") != 0.5) {
+                    || !rectangleEquals(source.path("worldRect"), 0, 0, 384, 320)
+                    || !rectangleEquals(source.path("effectiveWorldRect"), 0, 0, 320, 320)
+                    || coordinate(source, "cellSize") != 1.0) {
                 throw new IllegalArgumentException("月汐湾导航身份或世界矩形不一致: " + folder);
             }
             CurrentMapNavigation map = loadRectangular(source, Files.readAllBytes(folder.resolve("walkmask.txt")), folder);
@@ -151,7 +168,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
 
     /** schema 2 为新版主世界与隔离联调地图共用的矩形和位图格式。 */
     static CurrentMapNavigation loadRectangular(JsonNode source, byte[] text, Path folder) {
-        byte[] mask = Base64.getDecoder().decode(text);
+        byte[] mask = Base64.getDecoder().decode(new String(text, java.nio.charset.StandardCharsets.US_ASCII).trim());
         if (!sha256(text).equals(source.path("walkmaskSha256").asText())
                 || !sha256(mask).equals(source.path("walkmaskPackedSha256").asText())) {
             throw new IllegalArgumentException("导航位图 SHA256 不一致: " + folder);
@@ -305,5 +322,268 @@ public final class CurrentMapNavigation implements SceneNavigation {
         double fraction = Math.max(0, at - (distance > 0 ? BACKOFF / distance : 0));
         return new Move(new Vec3(from.x() + (to.x() - from.x()) * fraction,
                 from.y() + (to.y() - from.y()) * fraction, 0), true);
+    }
+
+    /**
+     * 在起点所在 4-连通域内查找离 target 欧氏距离最近的可走点（无搜索半径限制）。
+     * 目标已可走且同连通域时返回精确目标点；否则返回最近可达格的有效中心（等距优先离起点更近）。
+     */
+    public Optional<Vec3> findNearestReachable(Vec3 from, Vec3 target) {
+        if (from == null || target == null || !isWalkable(from) || !target.isFinite()) return Optional.empty();
+        int startCol = clampIndex((int) Math.floor((from.y() - originX) / cellSize), columns);
+        int startRow = clampIndex((int) Math.floor((from.x() - originZ) / cellSize), rows);
+        int startDomain = connectedDomains[startRow * columns + startCol];
+        if (startDomain == 0) return Optional.empty();
+
+        if (isWalkable(target)) {
+            int targetCol = clampIndex((int) Math.floor((target.y() - originX) / cellSize), columns);
+            int targetRow = clampIndex((int) Math.floor((target.x() - originZ) / cellSize), rows);
+            if (connectedDomains[targetRow * columns + targetCol] == startDomain) {
+                return Optional.of(new Vec3(target.x(), target.y(), 0));
+            }
+        }
+
+        int bestIdx = findNearestReachableCellIndex(startDomain, from, target);
+        if (bestIdx < 0) return Optional.empty();
+        return Optional.of(cellCenter(bestIdx % columns, bestIdx / columns));
+    }
+
+    /**
+     * 贴近寻路：起点必须合法，终点允许在阻挡、地图外或孤岛；
+     * 输出从起点到起点连通域内欧氏最近可走点的合法路径（每段保证 trace 不阻挡）。
+     */
+    public List<Vec3> findApproachPath(Vec3 from, Vec3 target) {
+        Optional<Vec3> resolved = findNearestReachable(from, target);
+        if (resolved.isEmpty()) return List.of();
+        Vec3 start = new Vec3(from.x(), from.y(), 0);
+        Vec3 goal = resolved.get();
+        if (start.horizontalDistance(goal) <= 0.05) return List.of(start);
+        if (!trace(start, goal).blocked()) return List.of(start, goal);
+
+        int startCol = clampIndex((int) Math.floor((start.y() - originX) / cellSize), columns);
+        int startRow = clampIndex((int) Math.floor((start.x() - originZ) / cellSize), rows);
+        int goalCol = clampIndex((int) Math.floor((goal.y() - originX) / cellSize), columns);
+        int goalRow = clampIndex((int) Math.floor((goal.x() - originZ) / cellSize), rows);
+        int startIdx = startRow * columns + startCol;
+        int goalIdx = goalRow * columns + goalCol;
+        if (startIdx == goalIdx) return List.of(start, goal);
+
+        int total = columns * rows;
+        double[] g = new double[total];
+        Arrays.fill(g, Double.POSITIVE_INFINITY);
+        boolean[] closed = new boolean[total];
+        int[] parent = new int[total];
+        Arrays.fill(parent, -1);
+        g[startIdx] = 0;
+
+        int[] heapCells = new int[64];
+        double[] heapScores = new double[64];
+        int heapSize = 0;
+        heapCells[0] = startIdx;
+        heapScores[0] = octileHeuristic(startCol, startRow, goalCol, goalRow);
+        heapSize = 1;
+
+        final int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+        while (heapSize > 0) {
+            int cur = heapCells[0];
+            heapSize--;
+            if (heapSize > 0) {
+                int lastCell = heapCells[heapSize];
+                double lastScore = heapScores[heapSize];
+                int idx = 0;
+                while (true) {
+                    int left = (idx << 1) + 1;
+                    if (left >= heapSize) break;
+                    int right = left + 1;
+                    int smallest = (right < heapSize && heapScores[right] < heapScores[left]) ? right : left;
+                    if (lastScore <= heapScores[smallest]) break;
+                    heapCells[idx] = heapCells[smallest];
+                    heapScores[idx] = heapScores[smallest];
+                    idx = smallest;
+                }
+                heapCells[idx] = lastCell;
+                heapScores[idx] = lastScore;
+            }
+            if (closed[cur]) continue;
+            closed[cur] = true;
+            if (cur == goalIdx) break;
+
+            int cc = cur % columns, cr = cur / columns;
+            double curG = g[cur];
+            for (int[] d : dirs) {
+                int nc = cc + d[0], nr = cr + d[1];
+                if (!domainCell(nc, nr)) continue;
+                int next = nr * columns + nc;
+                if (closed[next]) continue;
+                boolean diag = d[0] != 0 && d[1] != 0;
+                if (diag && (!domainCell(cc + d[0], cr) || !domainCell(cc, cr + d[1]))) continue;
+                double tentative = curG + (diag ? 1.4142135623730951 : 1.0);
+                if (tentative >= g[next]) continue;
+                g[next] = tentative;
+                parent[next] = cur;
+                double f = tentative + octileHeuristic(nc, nr, goalCol, goalRow);
+                if (heapSize == heapCells.length) {
+                    heapCells = Arrays.copyOf(heapCells, heapCells.length * 2);
+                    heapScores = Arrays.copyOf(heapScores, heapScores.length * 2);
+                }
+                int pos = heapSize++;
+                while (pos > 0) {
+                    int p = (pos - 1) >> 1;
+                    if (heapScores[p] <= f) break;
+                    heapCells[pos] = heapCells[p];
+                    heapScores[pos] = heapScores[p];
+                    pos = p;
+                }
+                heapCells[pos] = next;
+                heapScores[pos] = f;
+            }
+        }
+        if (parent[goalIdx] < 0) return List.of();
+
+        List<Vec3> raw = new ArrayList<>();
+        raw.add(goal);
+        for (int cur = parent[goalIdx]; cur != startIdx && cur >= 0; cur = parent[cur]) {
+            raw.add(cellCenter(cur % columns, cur / columns));
+        }
+        raw.add(start);
+        Collections.reverse(raw);
+        if (raw.size() <= 2) return List.copyOf(raw);
+
+        List<Vec3> smoothed = new ArrayList<>();
+        smoothed.add(raw.getFirst());
+        int anchor = 0;
+        while (anchor < raw.size() - 1) {
+            int furthest = anchor + 1;
+            for (int cand = raw.size() - 1; cand > anchor + 1; cand--) {
+                if (!trace(raw.get(anchor), raw.get(cand)).blocked()) {
+                    furthest = cand;
+                    break;
+                }
+            }
+            smoothed.add(raw.get(furthest));
+            anchor = furthest;
+        }
+        return List.copyOf(smoothed);
+    }
+
+    private int findNearestReachableCellIndex(int startDomain, Vec3 from, Vec3 target) {
+        double tx = target.y(), tz = target.x();
+        int seedCol = clampIndex((int) Math.floor((tx - originX) / cellSize), columns);
+        int seedRow = clampIndex((int) Math.floor((tz - originZ) / cellSize), rows);
+        int maxRadius = Math.max(Math.max(seedCol, columns - 1 - seedCol), Math.max(seedRow, rows - 1 - seedRow));
+        double outsideX = tx < minX ? minX - tx : tx > maxX ? tx - maxX : 0;
+        double outsideZ = tz < minZ ? minZ - tz : tz > maxZ ? tz - maxZ : 0;
+
+        int bestIdx = -1;
+        double bestDistSq = Double.POSITIVE_INFINITY;
+        double bestStartDistSq = Double.POSITIVE_INFINITY;
+
+        for (int r = 0; r <= maxRadius; r++) {
+            if (bestIdx >= 0 && r > 0) {
+                double minVertXGap = Double.POSITIVE_INFINITY;
+                if (seedCol + r < columns)
+                    minVertXGap = Math.min(minVertXGap, Math.max(0, originX + (seedCol + r) * cellSize - tx));
+                if (seedCol - r >= 0)
+                    minVertXGap = Math.min(minVertXGap, Math.max(0, tx - (originX + (seedCol - r + 1) * cellSize)));
+
+                double minHorizZGap = Double.POSITIVE_INFINITY;
+                if (seedRow + r < rows)
+                    minHorizZGap = Math.min(minHorizZGap, Math.max(0, originZ + (seedRow + r) * cellSize - tz));
+                if (seedRow - r >= 0)
+                    minHorizZGap = Math.min(minHorizZGap, Math.max(0, tz - (originZ + (seedRow - r + 1) * cellSize)));
+
+                double vertMinSq = Double.isInfinite(minVertXGap) ? Double.POSITIVE_INFINITY
+                        : minVertXGap * minVertXGap + outsideZ * outsideZ;
+                double horizMinSq = Double.isInfinite(minHorizZGap) ? Double.POSITIVE_INFINITY
+                        : outsideX * outsideX + minHorizZGap * minHorizZGap;
+                if (Math.min(vertMinSq, horizMinSq) > bestDistSq + 1e-6) break;
+            }
+
+            if (r == 0) {
+                int idx = seedRow * columns + seedCol;
+                if (connectedDomains[idx] == startDomain) {
+                    Vec3 c = cellCenter(seedCol, seedRow);
+                    bestIdx = idx;
+                    bestDistSq = horizontalDistSq(c, target);
+                    bestStartDistSq = horizontalDistSq(c, from);
+                }
+                continue;
+            }
+
+            int minCol = Math.max(0, seedCol - r), maxCol = Math.min(columns - 1, seedCol + r);
+            int minRow = Math.max(0, seedRow - r + 1), maxRow = Math.min(rows - 1, seedRow + r - 1);
+
+            if (seedRow + r < rows) {
+                int row = seedRow + r;
+                for (int col = minCol; col <= maxCol; col++) {
+                    int idx = row * columns + col;
+                    if (connectedDomains[idx] != startDomain) continue;
+                    Vec3 c = cellCenter(col, row);
+                    double dSq = horizontalDistSq(c, target), sSq = horizontalDistSq(c, from);
+                    if (bestIdx < 0 || dSq < bestDistSq - 1e-6 || (Math.abs(dSq - bestDistSq) <= 1e-6 && sSq < bestStartDistSq)) {
+                        bestIdx = idx; bestDistSq = dSq; bestStartDistSq = sSq;
+                    }
+                }
+            }
+            if (seedRow - r >= 0) {
+                int row = seedRow - r;
+                for (int col = minCol; col <= maxCol; col++) {
+                    int idx = row * columns + col;
+                    if (connectedDomains[idx] != startDomain) continue;
+                    Vec3 c = cellCenter(col, row);
+                    double dSq = horizontalDistSq(c, target), sSq = horizontalDistSq(c, from);
+                    if (bestIdx < 0 || dSq < bestDistSq - 1e-6 || (Math.abs(dSq - bestDistSq) <= 1e-6 && sSq < bestStartDistSq)) {
+                        bestIdx = idx; bestDistSq = dSq; bestStartDistSq = sSq;
+                    }
+                }
+            }
+            if (seedCol - r >= 0) {
+                int col = seedCol - r;
+                for (int row = minRow; row <= maxRow; row++) {
+                    int idx = row * columns + col;
+                    if (connectedDomains[idx] != startDomain) continue;
+                    Vec3 c = cellCenter(col, row);
+                    double dSq = horizontalDistSq(c, target), sSq = horizontalDistSq(c, from);
+                    if (bestIdx < 0 || dSq < bestDistSq - 1e-6 || (Math.abs(dSq - bestDistSq) <= 1e-6 && sSq < bestStartDistSq)) {
+                        bestIdx = idx; bestDistSq = dSq; bestStartDistSq = sSq;
+                    }
+                }
+            }
+            if (seedCol + r < columns) {
+                int col = seedCol + r;
+                for (int row = minRow; row <= maxRow; row++) {
+                    int idx = row * columns + col;
+                    if (connectedDomains[idx] != startDomain) continue;
+                    Vec3 c = cellCenter(col, row);
+                    double dSq = horizontalDistSq(c, target), sSq = horizontalDistSq(c, from);
+                    if (bestIdx < 0 || dSq < bestDistSq - 1e-6 || (Math.abs(dSq - bestDistSq) <= 1e-6 && sSq < bestStartDistSq)) {
+                        bestIdx = idx; bestDistSq = dSq; bestStartDistSq = sSq;
+                    }
+                }
+            }
+        }
+        return bestIdx;
+    }
+
+    private Vec3 cellCenter(int col, int row) {
+        double x0 = Math.max(originX + col * cellSize, minX);
+        double x1 = Math.min(originX + (col + 1) * cellSize, maxX);
+        double z0 = Math.max(originZ + row * cellSize, minZ);
+        double z1 = Math.min(originZ + (row + 1) * cellSize, maxZ);
+        return new Vec3((z0 + z1) * 0.5, (x0 + x1) * 0.5, 0);
+    }
+
+    private static int clampIndex(int value, int limit) {
+        return Math.max(0, Math.min(limit - 1, value));
+    }
+
+    private static double horizontalDistSq(Vec3 a, Vec3 b) {
+        double dx = a.x() - b.x(), dy = a.y() - b.y();
+        return dx * dx + dy * dy;
+    }
+
+    private static double octileHeuristic(int c1, int r1, int c2, int r2) {
+        int dc = Math.abs(c1 - c2), dr = Math.abs(r1 - r2);
+        return Math.max(dc, dr) + 0.4142135623730951 * Math.min(dc, dr);
     }
 }

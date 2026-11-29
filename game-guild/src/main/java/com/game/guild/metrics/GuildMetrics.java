@@ -150,7 +150,7 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
 
     /** 经济 RPC（{@code game_guild_economy_requests_total{rpc}}，economy_logic.go:85-91）。 */
     public enum EconomyRpc {
-        GET_DONATE_OPTIONS, DONATE, UPGRADE, GET_SHOP, BUY_SHOP_GOODS;
+        GET_DONATE_OPTIONS, DONATE, UPGRADE, GET_SHOP, BUY_SHOP_GOODS, UNLOCK_EMBLEM, EQUIP_EMBLEM;
 
         public String label() {
             return tagValue(this);
@@ -173,7 +173,7 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
 
     /** 同步投递被跳过的指令种类（{@code game_guild_asset_sync_skipped_total{kind}}）。 */
     public enum AssetKind {
-        DONATE, SHOP;
+        DONATE, SHOP, EMBLEM_UNLOCK;
 
         public String label() {
             return tagValue(this);
@@ -239,7 +239,7 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
         }
         // in-band 故障：发号（14008）与内容安全不可用（14045）
         for (String method : List.of(GuildMethods.CREATE_GUILD, GuildMethods.SET_ANNOUNCEMENT, GuildMethods.RENAME_GUILD,
-                GuildMethods.DONATE_TO_GUILD, GuildMethods.BUY_GUILD_SHOP_GOODS)) {
+                GuildMethods.DONATE_TO_GUILD, GuildMethods.BUY_GUILD_SHOP_GOODS, GuildMethods.UNLOCK_GUILD_EMBLEM)) {
             timer(method, RequestResult.FAULT);
         }
         for (String method : GuildMethods.FORBIDDEN) {

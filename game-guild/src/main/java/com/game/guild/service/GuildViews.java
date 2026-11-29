@@ -84,7 +84,8 @@ public final class GuildViews {
                 .setGuildId(g.guildId()).setName(g.name()).setLeaderId(g.leaderId())
                 .setLeaderName(nameOf.getOrDefault(g.leaderId(), ""))
                 .setLevel(g.level()).setAnnouncement(g.announcement()).setCreateTimeMs(g.createTimeMs())
-                .setMaxMembers(g.maxMembers()).setZoneId(g.zoneId()).setFunds(g.funds());
+                .setMaxMembers(g.maxMembers()).setZoneId(g.zoneId()).setFunds(g.funds())
+                .setEmblemSkinId(g.emblemSkinId()).setUnlockedEmblemBits(g.unlockedEmblemBits());
         int officers = 0;
         for (GuildData.Member m : g.members()) {
             if (m.role() == GuildRoles.OFFICER) {

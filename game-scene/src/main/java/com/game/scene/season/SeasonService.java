@@ -581,7 +581,7 @@ public final class SeasonService {
                 targetIdx = i;
             }
         }
-        if (targetIdx < 0 && list.size() >= WuxingExpansionRules.MAX_SAVED_BUILD_BOOKMARKS) {
+        if (targetIdx < 0 && list.size() >= savedBuildCapacity(player.season())) {
             return new SaveBookmarkOutcome(SaveBattleBuildBookmarkResponse.newBuilder()
                     .setErrorMessage(tip(INVALID_PARAMETER))
                     .addAllAllBookmarks(buildBookmarkViews(player.season()))
@@ -600,7 +600,8 @@ public final class SeasonService {
                 .setSeasonSealId(src.getSeasonSealId())
                 .setActivePetTableId(src.getActivePetTableId())
                 .setActivePetName(clampUtf8Bytes(src.getActivePetName(), MAX_BOOKMARK_TEXT_BYTES))
-                .setSavedAtMs(nowMs);
+                .setSavedAtMs(nowMs)
+                .setPinReplay(src.getPinReplay());
         int skillCount = Math.min(MAX_BOOKMARK_SKILLS, src.getSkillTableIdsCount());
         for (int i = 0; i < skillCount; i++) {
             item.addSkillTableIds(src.getSkillTableIds(i));
@@ -714,6 +715,47 @@ public final class SeasonService {
                 floor, totalRounds, floor >= WuxingExpansionRules.TOWER_MAX_FLOORS);
     }
 
+    /**
+     * B4 槽位 2 激励视频五行幻境奇策重随（M-7 硬闸：按 {@code run_id} 每局最多重随 1 次）。
+     * {@code dryRun=true} 仅校验与预览不改状态。
+     */
+    public int rerollWuxingTowerOffersByAd(ScenePlayer player, int expectedRunIdLow32, long nowMs,
+                                           List<Integer> outOffers, boolean dryRun) {
+        outOffers.clear();
+        WuxingTowerState current = player.season().wuxingTower();
+        if (!current.getRunActive() || current.getRunId() == 0L || current.getPendingOfferSigilIdsCount() == 0) {
+            return CommonErrorTip.common_error.kInvalidParameter_VALUE;
+        }
+        if (expectedRunIdLow32 != 0 && (int) current.getRunId() != expectedRunIdLow32) {
+            return CommonErrorTip.common_error.kInvalidParameter_VALUE;
+        }
+        if (current.getAdRerollUsedRunId() == current.getRunId()) {
+            return com.game.scene.rewardedad.RewardedAdService.DAILY_LIMIT_REACHED;
+        }
+        int weekKey = current.getWeekKey() != 0
+                ? current.getWeekKey()
+                : WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
+        int floor = current.getCurrentFloor() > 0 ? current.getCurrentFloor() : 1;
+        long saltedRunId = current.getRunId() ^ 0x9E3779B97F4A7C15L;
+        List<Integer> offers = WuxingExpansionRules.rollTowerSigilOffer(
+                weekKey, saltedRunId, floor + 100, current.getActiveSigilIdsList());
+        if (offers.isEmpty()) {
+            return com.game.scene.rewardedad.RewardedAdService.UNAVAILABLE;
+        }
+        outOffers.addAll(offers);
+        if (dryRun) {
+            return 0;
+        }
+        WuxingTowerState updated = current.toBuilder()
+                .setAdRerollUsedRunId(current.getRunId())
+                .clearPendingOfferSigilIds()
+                .addAllPendingOfferSigilIds(offers)
+                .setRevision(bumpRevision(current.getRevision()))
+                .build();
+        player.season().setWuxingTower(updated);
+        return 0;
+    }
+
     private void recordTowerLeaderboard(ScenePlayer player, WuxingTowerState tower, int weekKey) {
         if (tower.getWeekKey() != weekKey || tower.getWeeklyBestFloor() <= 0) {
             return;
@@ -824,6 +866,91 @@ public final class SeasonService {
                 .addAllSkillTableIds(bm.getSkillTableIdsList())
                 .addAllWuxingSigilIds(bm.getWuxingSigilIdsList())
                 .setSavedAtMs(bm.getSavedAtMs())
+                .setPinReplay(bm.getPinReplay())
+                .build();
+    }
+
+    public static final int SAVED_BUILD_EXPAND_STEP = 12;
+    public static final int SAVED_BUILD_MAX_CAPACITY = 48;
+    public static final long SAVED_BUILD_EXPAND_PRICE_DIAMOND = 60L;
+
+    public static int savedBuildCapacity(PlayerSeason ps) {
+        return Math.min(SAVED_BUILD_MAX_CAPACITY,
+                WuxingExpansionRules.MAX_SAVED_BUILD_BOOKMARKS + Math.max(0, ps.extraSavedBuildSlots()));
+    }
+
+    public record ExpandSavedBuildOutcome(com.game.proto.ExpandSavedBuildSlotsResponse response, boolean changed) {
+    }
+
+    /** 603 永久扩容战报配装收藏夹（12->24->36->48，每次 60 真实灵石，绝不扣绑石，带幂等账本）。 */
+    public ExpandSavedBuildOutcome expandSavedBuildSlots(ScenePlayer player,
+                                                         com.game.proto.ExpandSavedBuildSlotsRequest request,
+                                                         long nowMs) {
+        long reqId = request.getClientRequestId();
+        if (reqId == 0L) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs, INVALID_PARAMETER, false, 0, 0L), false);
+        }
+        PlayerClientRequestLedger ledger = player.clientRequestLedger();
+        if (!ledger.isValid()) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs,
+                    com.game.table.CommonErrorTip.common_error.kServiceUnavailable_VALUE, false, 0, 0L), false);
+        }
+        var fp = PlayerClientRequestLedger.fingerprint(request.toBuilder().clearClientRequestId().build());
+        var check = ledger.check(reqId, PlayerClientRequestLedger.KIND_EXPAND_SAVED_BUILD_SLOTS, fp);
+        if (check.verdict() == PlayerClientRequestLedger.Verdict.MISMATCH) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs, INVALID_PARAMETER, false, 0, 0L), false);
+        }
+        if (check.verdict() == PlayerClientRequestLedger.Verdict.REPLAY) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs, OK, true,
+                    check.record().getBuildBookmarkNewCapacity(),
+                    check.record().getBuildBookmarkSpentDiamond()), false);
+        }
+        int writableErr = checkWritable(player, true);
+        if (writableErr != OK) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs, writableErr, false, 0, 0L), false);
+        }
+        int curCap = savedBuildCapacity(player.season());
+        if (curCap >= SAVED_BUILD_MAX_CAPACITY) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs,
+                    com.game.table.SeasonErrorTip.season_error.kSeasonBuildBookmarkMaxExpanded_VALUE,
+                    false, curCap, 0L), false);
+        }
+        if (request.getExpectedCapacity() != curCap
+                || request.getExpectedPriceDiamond() != SAVED_BUILD_EXPAND_PRICE_DIAMOND) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs,
+                    com.game.table.SeasonErrorTip.season_error.kSeasonBuildBookmarkPriceChanged_VALUE,
+                    false, curCap, 0L), false);
+        }
+        if (player.wallet().balance(Wallet.DIAMOND) < SAVED_BUILD_EXPAND_PRICE_DIAMOND) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs,
+                    com.game.table.AssetErrorTip.asset_error.kAssetCurrencyInsufficient_VALUE,
+                    false, curCap, 0L), false);
+        }
+        Wallet.Change deducted = currency.deduct(player, Wallet.DIAMOND, SAVED_BUILD_EXPAND_PRICE_DIAMOND,
+                AssetAudit.Reason.BUILD_BOOKMARK_EXPAND, reqId);
+        if (!deducted.ok()) {
+            return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs, deducted.tipId(), false, curCap, 0L), false);
+        }
+        int nextCap = Math.min(SAVED_BUILD_MAX_CAPACITY, curCap + SAVED_BUILD_EXPAND_STEP);
+        player.season().setExtraSavedBuildSlots(nextCap - WuxingExpansionRules.MAX_SAVED_BUILD_BOOKMARKS);
+        ledger.remember(ClientRequestRecordState.newBuilder()
+                .setKey(reqId)
+                .setKind(PlayerClientRequestLedger.KIND_EXPAND_SAVED_BUILD_SLOTS)
+                .setFingerprint(fp)
+                .setBuildBookmarkNewCapacity(nextCap)
+                .setBuildBookmarkSpentDiamond(SAVED_BUILD_EXPAND_PRICE_DIAMOND));
+        return new ExpandSavedBuildOutcome(expandBookmarkReply(player, nowMs, OK, false,
+                nextCap, SAVED_BUILD_EXPAND_PRICE_DIAMOND), true);
+    }
+
+    private com.game.proto.ExpandSavedBuildSlotsResponse expandBookmarkReply(ScenePlayer player, long nowMs, int tipId,
+                                                                             boolean replayed, int newCap, long spent) {
+        return com.game.proto.ExpandSavedBuildSlotsResponse.newBuilder()
+                .setErrorMessage(tip(tipId))
+                .setReplayed(replayed)
+                .setNewCapacity(newCap)
+                .setSpentDiamond(spent)
+                .setState(buildSnapshot(player, nowMs))
                 .build();
     }
 
@@ -1108,10 +1235,15 @@ public final class SeasonService {
     }
 
     private SeasonStateSnapshot buildSnapshot(ScenePlayer player, long nowMs) {
+        int bmCap = savedBuildCapacity(player.season());
         SeasonStateSnapshot.Builder out = SeasonStateSnapshot.newBuilder()
                 .setServerNowMs(nowMs)
                 .setEquippedFormationId(equippedFormationId(player))
-                .addAllSavedBuilds(buildBookmarkViews(player.season()));
+                .addAllSavedBuilds(buildBookmarkViews(player.season()))
+                .setSavedBuildCapacity(bmCap)
+                .setMaxSavedBuildCapacity(SAVED_BUILD_MAX_CAPACITY)
+                .setNextSavedBuildExpandPriceDiamond(bmCap < SAVED_BUILD_MAX_CAPACITY
+                        ? SAVED_BUILD_EXPAND_PRICE_DIAMOND : 0L);
         SeasonTables.ActiveSeason active = tables.resolveActive(nowMs);
         int activeSeasonId = active == null ? 0 : active.rule().getId();
         boolean[] retroExplicit = new boolean[1];

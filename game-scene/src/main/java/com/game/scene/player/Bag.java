@@ -58,7 +58,7 @@ public final class Bag {
         return type;
     }
 
-    void ensureCapacity(int minimum) {
+    public void ensureCapacity(int minimum) {
         if (cells.length < minimum) cells = java.util.Arrays.copyOf(cells, minimum);
     }
 

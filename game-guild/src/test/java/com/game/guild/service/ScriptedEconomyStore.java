@@ -50,10 +50,13 @@ public final class ScriptedEconomyStore implements EconomyStore {
     public Function<DonationReserve, TxOutcome<Reserved>> donate;
     public Function<ShopReserve, TxOutcome<ShopReserved>> shop;
     public BiFunction<Integer, UpgradeLevels, TxOutcome<Upgraded>> upgrade;
+    public Function<EmblemUnlockReserve, TxOutcome<Reserved>> emblemUnlock;
+    public BiFunction<Long, Integer, TxOutcome<EmblemEquipped>> emblemEquip;
 
     // ---- 记下的入参 ----
     final List<DonationReserve> donations = Collections.synchronizedList(new ArrayList<>());
     final List<ShopReserve> shopOrders = Collections.synchronizedList(new ArrayList<>());
+    final List<EmblemUnlockReserve> emblemUnlocks = Collections.synchronizedList(new ArrayList<>());
     volatile ZoneFence lastFence;
     volatile int lastDayKey;
     volatile int lastWeekKey;
@@ -117,6 +120,32 @@ public final class ScriptedEconomyStore implements EconomyStore {
         }
         lastFence = fence;
         return upgrade.apply(expectedLevel, levels);
+    }
+
+    @Override
+    public TxOutcome<Reserved> reserveEmblemUnlock(EmblemUnlockReserve in, Deadline deadline) {
+        journal.accept("economy.reserveEmblemUnlock " + Long.toUnsignedString(in.opId()));
+        if (emblemUnlock == null) {
+            throw new AssertionError("不该调用帮徽解锁预留");
+        }
+        String invalid = in.invalidReason();
+        if (invalid != null) {
+            throw new AssertionError("帮徽预留入参违约: " + invalid);
+        }
+        emblemUnlocks.add(in);
+        lastFence = in.fence();
+        return emblemUnlock.apply(in);
+    }
+
+    @Override
+    public TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, ZoneFence fence,
+                                                      Deadline deadline) {
+        journal.accept("economy.equipGuildEmblem " + guildId + " " + emblemId);
+        if (emblemEquip == null) {
+            throw new AssertionError("不该调用帮徽切换");
+        }
+        lastFence = fence;
+        return emblemEquip.apply(guildId, emblemId);
     }
 
     @Override

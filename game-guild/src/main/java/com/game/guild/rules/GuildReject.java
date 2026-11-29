@@ -79,7 +79,11 @@ public enum GuildReject {
     /** 距上一次帮会改名尚未满 GuildRule.rename_cooldown_seconds。 */
     RENAME_COOLDOWN("guild rename is in cooldown"),
     /** 新帮会名规范化后与当前帮会名一致。 */
-    RENAME_SAME_NAME("guild rename target equals current name");
+    RENAME_SAME_NAME("guild rename target equals current name"),
+    /** 帮会定制徽记已永久解锁。 */
+    EMBLEM_ALREADY_UNLOCKED("guild emblem already unlocked"),
+    /** 帮会定制徽记尚未解锁。 */
+    EMBLEM_NOT_UNLOCKED("guild emblem not unlocked");
 
     private final String sentinel;
 

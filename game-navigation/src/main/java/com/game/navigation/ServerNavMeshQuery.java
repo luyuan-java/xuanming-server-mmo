@@ -147,6 +147,73 @@ public final class ServerNavMeshQuery {
                 .map(ServerNavMeshQuery::toServer).toList());
     }
 
+    /**
+     * 贴近寻路：起点必须可合法落位；终点落在阻挡、地图外或孤岛时，
+     * 在起点所在连通域内找离目标欧氏距离最近的可走地表点并输出完整合法路径。
+     */
+    public PathResult findApproachPath(Position from, Position to) {
+        Objects.requireNonNull(from); Objects.requireNonNull(to);
+        var start = nearest(from);
+        if (start.status() == NavMeshQuery.NearestStatus.LIMIT_REACHED)
+            return pathFailure(NavMeshPathQuery.Status.LIMIT_REACHED);
+        if (start.status() != NavMeshQuery.NearestStatus.FOUND)
+            return pathFailure(NavMeshPathQuery.Status.INVALID_START);
+        var origin = start.surface().orElseThrow();
+
+        // 快速路径：目标本身就在可吸附且连通的地表上。
+        var end = nearest(to);
+        if (end.status() == NavMeshQuery.NearestStatus.FOUND) {
+            var direct = end.surface().orElseThrow();
+            var directPath = paths.findPath(origin.polygonReference(), origin.position(),
+                    direct.polygonReference(), direct.position(), filter);
+            if (directPath.status() == NavMeshPathQuery.Status.COMPLETE) {
+                return new PathResult(directPath.status(), directPath.corridor(), directPath.points().stream()
+                        .map(ServerNavMeshQuery::toServer).toList());
+            }
+        }
+
+        // 在起点连通域内无半径截断地求最近地表点，并在边线微小内缩兜底。
+        var targetNav = toNavigation(to);
+        var reachable = query.nearestReachablePoint(origin.polygonReference(), origin.position(), targetNav, filter);
+        if (reachable.status() == NavMeshQuery.NearestStatus.LIMIT_REACHED)
+            return pathFailure(NavMeshPathQuery.Status.LIMIT_REACHED);
+        if (reachable.status() != NavMeshQuery.NearestStatus.FOUND)
+            return pathFailure(NavMeshPathQuery.Status.UNREACHABLE);
+        var approach = reachable.surface().orElseThrow();
+        var approachPath = paths.findPath(origin.polygonReference(), origin.position(),
+                approach.polygonReference(), approach.position(), filter);
+        if (approachPath.status() == NavMeshPathQuery.Status.COMPLETE) {
+            return new PathResult(approachPath.status(), approachPath.corridor(), approachPath.points().stream()
+                    .map(ServerNavMeshQuery::toServer).toList());
+        }
+
+        var centroid = query.surfaceCentroid(approach.polygonReference());
+        if (centroid.isPresent()) {
+            NavMesh.Vec3 p = approach.position();
+            NavMesh.Vec3 c = centroid.get();
+            double dx = c.x() - p.x(), dz = c.z() - p.z();
+            double len = Math.hypot(dx, dz);
+            for (double inset : new double[]{0.02, 0.05, 0.1, 0.2}) {
+                if (len <= inset) continue;
+                double ratio = inset / len;
+                var candidate = new NavMesh.Vec3(p.x() + dx * ratio, p.y(), p.z() + dz * ratio);
+                var retried = paths.findPath(origin.polygonReference(), origin.position(),
+                        approach.polygonReference(), candidate, filter);
+                if (retried.status() == NavMeshPathQuery.Status.COMPLETE) {
+                    return new PathResult(retried.status(), retried.corridor(), retried.points().stream()
+                            .map(ServerNavMeshQuery::toServer).toList());
+                }
+            }
+            var toCenter = paths.findPath(origin.polygonReference(), origin.position(),
+                    approach.polygonReference(), c, filter);
+            if (toCenter.status() == NavMeshPathQuery.Status.COMPLETE) {
+                return new PathResult(toCenter.status(), toCenter.corridor(), toCenter.points().stream()
+                        .map(ServerNavMeshQuery::toServer).toList());
+            }
+        }
+        return new PathResult(approachPath.status(), List.of(), List.of());
+    }
+
     private NavMeshQuery.NearestResult nearest(Position position) {
         return query.nearestPoint(toNavigation(position), SNAP_EXTENTS, filter);
     }

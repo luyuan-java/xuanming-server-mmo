@@ -33,6 +33,7 @@ import com.game.proto.guild.ClaimGuildWarMilestoneRequest;
 import com.game.proto.guild.CreateGuildRequest;
 import com.game.proto.guild.DisbandGuildRequest;
 import com.game.proto.guild.DonateToGuildRequest;
+import com.game.proto.guild.EquipGuildEmblemRequest;
 import com.game.proto.guild.GetGuildDonateOptionsRequest;
 import com.game.proto.guild.GetGuildJianghuGrudgeWallRequest;
 import com.game.proto.guild.GetGuildShopRequest;
@@ -46,6 +47,7 @@ import com.game.proto.guild.RespondGuildWarFeudRequest;
 import com.game.proto.guild.SetGuildWarStanceRequest;
 import com.game.proto.guild.StartGuildWarBattleRequest;
 import com.game.proto.guild.TrackGuildWarBountyRequest;
+import com.game.proto.guild.UnlockGuildEmblemRequest;
 import com.game.proto.guild.UpgradeGuildRequest;
 import com.game.proto.guild.GetGuildRankByGuildRequest;
 import com.game.proto.guild.GetGuildRankRequest;
@@ -224,6 +226,8 @@ public final class GuildDispatcher {
         client(byId, GuildMethods.UPGRADE_GUILD, UpgradeGuildRequest.class, (session, request, deadline) -> economy.forActor(session).upgradeGuild(session.getPlayerId(), request, deadline));
         client(byId, GuildMethods.GET_GUILD_SHOP, GetGuildShopRequest.class, (session, request, deadline) -> economy.forActor(session).getGuildShop(session.getPlayerId(), request, deadline));
         clientAsync(byId, GuildMethods.BUY_GUILD_SHOP_GOODS, BuyGuildShopGoodsRequest.class, (session, request, deadline) -> economy.forActor(session).buyGuildShopGoods(session.getPlayerId(), request, deadline));
+        clientAsync(byId, GuildMethods.UNLOCK_GUILD_EMBLEM, UnlockGuildEmblemRequest.class, (session, request, deadline) -> economy.forActor(session).unlockGuildEmblem(session.getPlayerId(), request, deadline));
+        client(byId, GuildMethods.EQUIP_GUILD_EMBLEM, EquipGuildEmblemRequest.class, (session, request, deadline) -> economy.forActor(session).equipGuildEmblem(session.getPlayerId(), request, deadline));
         for (String method : GuildMethods.FORBIDDEN) {
             other(byId, method, Kind.FORBIDDEN);
         }

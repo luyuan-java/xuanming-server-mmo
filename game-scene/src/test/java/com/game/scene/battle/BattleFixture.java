@@ -174,8 +174,8 @@ public final class BattleFixture {
     public final SceneBattleMetrics battleMetrics = new SceneBattleMetrics(meters);
     public final CurrencyService currency;
     public final BagService bags;
-    final com.game.scene.appearance.AppearanceTables appearanceTables = com.game.scene.appearance.AppearanceTables.from(CONFIG);
-    final com.game.scene.appearance.AppearanceService appearance;
+    public final com.game.scene.appearance.AppearanceTables appearanceTables = com.game.scene.appearance.AppearanceTables.from(CONFIG);
+    public final com.game.scene.appearance.AppearanceService appearance;
     final com.game.scene.rename.PlayerRenameTables renameTables = com.game.scene.rename.PlayerRenameTables.from(CONFIG);
     final com.game.scene.rename.PlayerRenameService renameService;
     final com.game.scene.afkpass.AfkPassTables afkPassTables = com.game.scene.afkpass.AfkPassTables.from(CONFIG);
@@ -293,6 +293,7 @@ public final class BattleFixture {
         PetFeature petFeature = new PetFeature(pets, Contracts.REGISTRY);
         appearance = new com.game.scene.appearance.AppearanceService(appearanceTables, bags, clock, Contracts.REGISTRY)
                 .withCurrency(currency);
+        rewardedAd.withServices(season, appearance, merchant);
         trialJournal = new com.game.scene.trial.TrialJournalService(trialJournalTables, bags, appearance, clock, sceneMetrics,
                 season::activeSeasonId);
         skillCraft = new com.game.scene.craft.SkillCraftService(skillCraftTables, bags, currency, attributes, pets, clock, sceneMetrics)

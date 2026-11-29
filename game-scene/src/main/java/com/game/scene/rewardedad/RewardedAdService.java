@@ -11,8 +11,10 @@ import com.game.proto.ClaimRewardedAdResponse;
 import com.game.proto.GetRewardedAdInfoRequest;
 import com.game.proto.GetRewardedAdInfoResponse;
 import com.game.proto.RewardedAdSlotView;
+import com.game.scene.appearance.AppearanceService;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.currency.CurrencyService;
+import com.game.scene.merchant.MysteryMerchantService;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.player.PlayerClientRequestLedger;
 import com.game.scene.player.PlayerClientRequestLedger.Verdict;
@@ -20,6 +22,7 @@ import com.game.scene.player.PlayerLevels;
 import com.game.scene.player.Wallet;
 import com.game.scene.rewardedad.RewardedAdRules.SessionVerdict;
 import com.game.scene.rewardedad.RewardedAdRules.SlotConfig;
+import com.game.scene.season.SeasonService;
 import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
@@ -27,6 +30,8 @@ import com.game.table.CommonErrorTip;
 import com.game.table.RewardedAdErrorTip;
 import com.google.protobuf.ByteString;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,12 +66,25 @@ public final class RewardedAdService {
     private final SceneClock clock;
     private final SceneMetrics metrics;
     private final SecureRandom random = new SecureRandom();
+    private SeasonService seasonService;
+    private AppearanceService appearanceService;
+    private MysteryMerchantService merchantService;
 
     public RewardedAdService(RewardedAdTables tables, CurrencyService currency, SceneClock clock, SceneMetrics metrics) {
         this.tables = Objects.requireNonNull(tables, "tables");
         this.currency = Objects.requireNonNull(currency, "currency");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.metrics = Objects.requireNonNull(metrics, "metrics");
+    }
+
+    /** 注入 B4 多类型槽位协同服务（五行幻境 / 衣柜试穿 / 神秘商人）。 */
+    public RewardedAdService withServices(SeasonService seasonService,
+                                          AppearanceService appearanceService,
+                                          MysteryMerchantService merchantService) {
+        this.seasonService = seasonService;
+        this.appearanceService = appearanceService;
+        this.merchantService = merchantService;
+        return this;
     }
 
     public long nowMillis() {
@@ -132,22 +150,24 @@ public final class RewardedAdService {
             return rejectBegin(UNAVAILABLE);
         }
         RewardedAdLedgerState currentAd = ledger.rewardedAd();
-        if (Integer.compareUnsigned(RewardedAdRules.effectiveClaimedToday(currentAd, day[0]), cfg.dailyLimit()) >= 0) {
+        if (Integer.compareUnsigned(RewardedAdRules.effectiveSlotClaimed(currentAd, cfg.slotId(), day[0]), cfg.dailyLimit()) >= 0) {
             return rejectBegin(DAILY_LIMIT_REACHED);
         }
         long cooldownUntil = RewardedAdRules.cooldownUntilMs(currentAd, cfg.cooldownSec());
         if (cooldownUntil > 0L && Long.compareUnsigned(nowMs, cooldownUntil) < 0) {
             return rejectBegin(COOLDOWN);
         }
-        int addCheck = currency.checkAdd(player, Wallet.BOUND_GOLD, cfg.rewardAmount(), nowMs / 1000L);
-        if (addCheck == Wallet.BLOCKED) {
-            return rejectBegin(CURRENCY_BLOCKED);
-        }
-        if (addCheck == Wallet.FROZEN) {
-            return rejectBegin(FROZEN);
-        }
-        if (addCheck != 0) {
-            return rejectBegin(UNAVAILABLE);
+        if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_BIND_GOLD) {
+            int addCheck = currency.checkAdd(player, Wallet.BOUND_GOLD, cfg.rewardAmount(), nowMs / 1000L);
+            if (addCheck == Wallet.BLOCKED) {
+                return rejectBegin(CURRENCY_BLOCKED);
+            }
+            if (addCheck == Wallet.FROZEN) {
+                return rejectBegin(FROZEN);
+            }
+            if (addCheck != 0) {
+                return rejectBegin(UNAVAILABLE);
+            }
         }
 
         long sessionId = generateSessionId(currentAd.getActiveSessionId());
@@ -193,17 +213,18 @@ public final class RewardedAdService {
         }
         if (check.verdict() == Verdict.REPLAY) {
             ClientRequestRecordState rec = check.record();
+            SlotConfig cfgPrior = tables.slot(req.getSlotId());
             ClaimRewardedAdResponse.Builder out = ClaimRewardedAdResponse.newBuilder()
                     .setErrorMessage(tip(OK))
                     .setCurrencyType(rec.getRewardedAdCurrencyType())
                     .setRewardAmount(rec.getRewardedAdAmount())
                     .setCurrencyBalance(player.wallet().balance(Wallet.BOUND_GOLD))
                     .setGoldBalance(player.wallet().balance(Wallet.GOLD))
+                    .setRewardKind(cfgPrior != null ? cfgPrior.rewardKind() : RewardedAdRules.REWARD_KIND_BIND_GOLD)
                     .setReplayed(true);
-            SlotConfig cfg = tables.slot(req.getSlotId());
             long[] day = RewardedAdRules.resolveGameWeek(nowMs);
-            if (cfg != null && day != null) {
-                out.setSlot(buildSlotView(cfg, ledger.rewardedAd(), 0,
+            if (cfgPrior != null && day != null) {
+                out.setSlot(buildSlotView(cfgPrior, ledger.rewardedAd(), 0,
                         PlayerLevels.effective(player.level()), day[0], day[1], nowMs));
             }
             return out.build();
@@ -238,7 +259,7 @@ public final class RewardedAdService {
             return rejectClaim(UNAVAILABLE);
         }
         RewardedAdLedgerState currentAd = ledger.rewardedAd();
-        if (Integer.compareUnsigned(RewardedAdRules.effectiveClaimedToday(currentAd, day[0]), cfg.dailyLimit()) >= 0) {
+        if (Integer.compareUnsigned(RewardedAdRules.effectiveSlotClaimed(currentAd, cfg.slotId(), day[0]), cfg.dailyLimit()) >= 0) {
             return rejectClaim(DAILY_LIMIT_REACHED);
         }
         long cooldownUntil = RewardedAdRules.cooldownUntilMs(currentAd, cfg.cooldownSec());
@@ -271,42 +292,93 @@ public final class RewardedAdService {
             return rejectClaim(SSV_REQUIRED);
         }
 
-        // 5. 产出封禁与溢出预检
+        // 5. 按 reward_kind 分派前置预检（槽位 2..4 零货币通胀）
         long nowSec = nowMs / 1000L;
-        int addCheck = currency.checkAdd(player, Wallet.BOUND_GOLD, cfg.rewardAmount(), nowSec);
-        if (addCheck == Wallet.BLOCKED) {
-            return rejectClaim(CURRENCY_BLOCKED);
-        }
-        if (addCheck == Wallet.FROZEN) {
-            return rejectClaim(FROZEN);
-        }
-        if (addCheck != 0) {
+        List<Integer> rerolledOffers = new ArrayList<>();
+        long[] merchantRoundOut = { 0L };
+        if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_BIND_GOLD) {
+            int addCheck = currency.checkAdd(player, Wallet.BOUND_GOLD, cfg.rewardAmount(), nowSec);
+            if (addCheck == Wallet.BLOCKED) {
+                return rejectClaim(CURRENCY_BLOCKED);
+            }
+            if (addCheck == Wallet.FROZEN) {
+                return rejectClaim(FROZEN);
+            }
+            if (addCheck != 0) {
+                return rejectClaim(UNAVAILABLE);
+            }
+        } else if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_TOWER_BOON_REROLL) {
+            if (seasonService == null) {
+                return rejectClaim(UNAVAILABLE);
+            }
+            int err = seasonService.rerollWuxingTowerOffersByAd(
+                    player, req.getTargetParamU32(), nowMs, rerolledOffers, true);
+            if (err != OK) {
+                return rejectClaim(err);
+            }
+        } else if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_WARDROBE_1H_TRIAL) {
+            if (appearanceService == null) {
+                return rejectClaim(UNAVAILABLE);
+            }
+            int err = appearanceService.grantAdTrial(world, player, req.getTargetParamStr(), nowSec, true);
+            if (err != OK) {
+                return rejectClaim(err);
+            }
+        } else if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_MERCHANT_PERSONAL_REFRESH) {
+            if (merchantService == null) {
+                return rejectClaim(UNAVAILABLE);
+            }
+            int err = merchantService.validatePersonalShelfRefresh(
+                    player, req.getTargetParamU32(), nowMs, merchantRoundOut);
+            if (err != OK) {
+                return rejectClaim(err);
+            }
+        } else {
             return rejectClaim(UNAVAILABLE);
         }
 
-        // 6. 原子入账 + 推进日账本 + 写入幂等记录 + 关键进度存盘
-        Wallet.Change added = currency.add(player, Wallet.BOUND_GOLD, cfg.rewardAmount(),
-                AssetAudit.Reason.SYSTEM_GRANT, req.getAdSessionId(), nowSec);
-        if (!added.ok()) {
-            if (added.tipId() == Wallet.BLOCKED) {
-                return rejectClaim(CURRENCY_BLOCKED);
+        // 6. 原子生效 + 推进槽位周账本 + 写入幂等记录 + 关键进度存盘
+        long grantedAmount = 0L;
+        if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_BIND_GOLD) {
+            Wallet.Change added = currency.add(player, Wallet.BOUND_GOLD, cfg.rewardAmount(),
+                    AssetAudit.Reason.SYSTEM_GRANT, req.getAdSessionId(), nowSec);
+            if (!added.ok()) {
+                if (added.tipId() == Wallet.BLOCKED) {
+                    return rejectClaim(CURRENCY_BLOCKED);
+                }
+                if (added.tipId() == Wallet.FROZEN) {
+                    return rejectClaim(FROZEN);
+                }
+                log.error("[RewardedAd] currency add failed after precheck player_id={} slot_id={} amount={} tip={}",
+                        Long.toUnsignedString(player.playerId()), Integer.toUnsignedString(cfg.slotId()),
+                        Long.toUnsignedString(cfg.rewardAmount()), added.tipId());
+                return rejectClaim(UNAVAILABLE);
             }
-            if (added.tipId() == Wallet.FROZEN) {
-                return rejectClaim(FROZEN);
+            grantedAmount = cfg.rewardAmount();
+        } else if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_TOWER_BOON_REROLL) {
+            int err = seasonService.rerollWuxingTowerOffersByAd(
+                    player, req.getTargetParamU32(), nowMs, rerolledOffers, false);
+            if (err != OK) {
+                return rejectClaim(err);
             }
-            log.error("[RewardedAd] currency add failed after precheck player_id={} slot_id={} amount={} tip={}",
-                    Long.toUnsignedString(player.playerId()), Integer.toUnsignedString(cfg.slotId()),
-                    Long.toUnsignedString(cfg.rewardAmount()), added.tipId());
-            return rejectClaim(UNAVAILABLE);
+        } else if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_WARDROBE_1H_TRIAL) {
+            int err = appearanceService.grantAdTrial(world, player, req.getTargetParamStr(), nowSec, false);
+            if (err != OK) {
+                return rejectClaim(err);
+            }
         }
 
         RewardedAdLedgerState.Builder nextAd = currentAd.toBuilder();
         RewardedAdRules.advanceDayIfNeeded(nextAd, day[0]);
-        nextAd.setClaimedToday(nextAd.getClaimedToday() + 1)
-                .setLastClaimAtMs(nowMs)
+        int slotClaimed = RewardedAdRules.incrementSlotClaimed(nextAd, cfg.slotId());
+        nextAd.setLastClaimAtMs(nowMs)
                 .setActiveSessionId(0L)
                 .setActiveSessionIssuedMs(0L)
                 .setActiveSessionSlotId(0);
+        if (cfg.rewardKind() == RewardedAdRules.REWARD_KIND_MERCHANT_PERSONAL_REFRESH) {
+            nextAd.setMerchantRerollRoundId(merchantRoundOut[0])
+                    .setMerchantRerollSeq(1);
+        }
         if (nextAd.getTotalClaimedLifetime() != Long.MAX_VALUE) {
             nextAd.setTotalClaimedLifetime(nextAd.getTotalClaimedLifetime() + 1L);
         }
@@ -317,25 +389,29 @@ public final class RewardedAdService {
                 .setKind(PlayerClientRequestLedger.KIND_CLAIM_REWARDED_AD)
                 .setFingerprint(fingerprint)
                 .setRewardedAdCurrencyType(Wallet.BOUND_GOLD)
-                .setRewardedAdAmount(cfg.rewardAmount()));
+                .setRewardedAdAmount(grantedAmount));
 
         if (world != null) {
             world.requestKeyProgressSave(player);
         }
 
-        log.info("[RewardedAd] metric=rewarded_ad_claimed player_id={} slot_id={} currency_type={} reward_amount={} claimed_today={} client_request_id={}",
+        log.info("[RewardedAd] metric=rewarded_ad_claimed player_id={} slot_id={} reward_kind={} currency_type={} reward_amount={} claimed_slot={} client_request_id={}",
                 Long.toUnsignedString(player.playerId()), Integer.toUnsignedString(cfg.slotId()),
-                Wallet.BOUND_GOLD, Long.toUnsignedString(cfg.rewardAmount()),
-                committedAd.getClaimedToday(), Long.toUnsignedString(clientRequestId));
-        return ClaimRewardedAdResponse.newBuilder()
+                cfg.rewardKind(), Wallet.BOUND_GOLD, Long.toUnsignedString(grantedAmount),
+                slotClaimed, Long.toUnsignedString(clientRequestId));
+        ClaimRewardedAdResponse.Builder reply = ClaimRewardedAdResponse.newBuilder()
                 .setErrorMessage(tip(OK))
                 .setCurrencyType(Wallet.BOUND_GOLD)
-                .setRewardAmount(cfg.rewardAmount())
+                .setRewardAmount(grantedAmount)
                 .setCurrencyBalance(player.wallet().balance(Wallet.BOUND_GOLD))
                 .setGoldBalance(player.wallet().balance(Wallet.GOLD))
                 .setSlot(buildSlotView(cfg, committedAd, 0, playerLevel, day[0], day[1], nowMs))
-                .setReplayed(false)
-                .build();
+                .setRewardKind(cfg.rewardKind())
+                .setReplayed(false);
+        if (!rerolledOffers.isEmpty()) {
+            reply.addAllRerolledSigilIds(rerolledOffers);
+        }
+        return reply.build();
     }
 
     private long generateSessionId(long avoidId) {
@@ -360,11 +436,12 @@ public final class RewardedAdService {
                 .setEnabled(cfg.enabled() && platformOk && Integer.compareUnsigned(playerLevel, cfg.minLevel()) >= 0)
                 .setMinLevel(cfg.minLevel())
                 .setDailyLimit(cfg.dailyLimit())
-                .setClaimedToday(RewardedAdRules.effectiveClaimedToday(adLedger, dayStartMs))
+                .setClaimedToday(RewardedAdRules.effectiveSlotClaimed(adLedger, cfg.slotId(), dayStartMs))
                 .setNextResetMs(nextDayMs)
                 .setCooldownUntilMs(activeCooldown)
                 .setCurrencyType(cfg.currencyType())
                 .setRewardAmount(cfg.rewardAmount())
+                .setRewardKind(cfg.rewardKind())
                 .build();
     }
 

@@ -117,5 +117,14 @@ public final class SeasonFeature implements SceneFeature {
                     }
                     call.reply(outcome.response());
                 });
+        r.on(SERVICE, "ExpandSavedBuildSlots", com.game.proto.ExpandSavedBuildSlotsRequest.class,
+                FreezePolicy.GATED, BattlePolicy.GATED,
+                (call, request) -> {
+                    var outcome = season.expandSavedBuildSlots(call.player(), request, season.nowMillis());
+                    if (outcome.changed()) {
+                        call.world().requestKeyProgressSave(call.player());
+                    }
+                    call.reply(outcome.response());
+                });
     }
 }

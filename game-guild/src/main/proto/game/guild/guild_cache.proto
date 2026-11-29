@@ -25,6 +25,8 @@ message GuildSnapshot {
   int64 score = 9;              // 排行分的 MySQL 权威副本（ZSET 只是读加速）
   uint64 funds = 10;            // 帮会资金；4.4 恒 0，4.5 起写入
   repeated GuildMemberSnapshot members = 11;  // player_id 无符号升序
+  uint32 emblem_skin_id = 12;
+  uint64 unlocked_emblem_bits = 13;
 }
 
 // 一名成员（guild_member 行）。

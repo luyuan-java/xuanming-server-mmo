@@ -15,7 +15,7 @@ class PlayerStateSchemaLedgerTest {
     // ... 第二十一代追加 7 套非永久「战法·加点」流派方案自定义名称、按套租用状态（PlayerSkillBookState 8..9、SkillLoadoutSchemeState 6）及租用幂等回执字段（ClientRequestRecordState 33..35）；第二十二代追加赛季 V4 永久徽章动态位图、往季追忆目标与进度、按期重置标记及近期战果往季追忆回显（PlayerSeasonState 2..4、PlayerSeasonSealRecordState 7、BattleResultEntryState 47..51）；第二十三代追加离线/跨线名匠代打口碑、雅号与未读营业战报（PlayerCraftState 10..20）；第二十四代追加防“上班化”蓄水池滚存字段（EquipmentMaterialRewardLedgerState 12、BattleEconomyLedgerState 4..5）；第二十五代追加五行试炼志 V3 权威 battle_id、个人最高誓约纪录与近期战果誓约/回放回显（TrialJournalSoloRecordState 4、TrialJournalCoopRecordState 6、TrialJournalEntryRecordState 5..8、BattleResultEntryState 52..54）；第二十六代追加实时技能冷却与下线保留 Buff 存档字段（PlayerState 26..27：SkillCooldownListState、SavedBuffListState）。
     // ... 第二十六代追加实时技能冷却与下线保留 Buff 存档字段（PlayerState 26..27：SkillCooldownListState、SavedBuffListState）；第二十七代追加个人局外人观战交流偏好（PlayerState 28：spectate_chat_pref）；第二十八代追加战斗道具预留账本（PlayerState 29：BattleReservationBookState）与个人待寄邮件出箱物品附件（MailOutboxEntryState 9：items）；第二十九代追加游历手记在研期次与跨期附赠外观（PlayerTravelPassState 5..6）、月卡每周衣柜试穿账本（AppearanceState 10..11）及系列补齐包幂等回执（ClientRequestRecordState 36..37）；第三十代追加离线托管偏好与收获简报（PlayerState 30：HostedRecapState）及五行阵法/五行幻境爬塔/战报配装收藏夹（PlayerSeasonState 5..7：equipped_formation_id、WuxingTowerState、SavedBattleBuildBookmarkState）。
     private static final String GENESIS_SHA256 = "3cd2f18d61634eaabe7d5805df027877451816242bb41ff5aecb704177d7877d";
-    private static final String HEAD_SHA256 = "398dedd667a294dbd32101eb69d63b0ef34eac2a9fd8d052791fcd6c360093db";
+    private static final String HEAD_SHA256 = "71aab870da31592c0318b48af077804a77bfe01c11f005439efe6f491d0650cb";
 
     // 仅登记已经存在的领域 restore→修改→toState 未知字段往返证据；protobuf 自己的 parse/serialize 不能替代它。
     private static final Set<String> ALLOW_ADDITIONS = Set.of(
@@ -47,14 +47,17 @@ class PlayerStateSchemaLedgerTest {
             "game.storage.SavedBuffListState", // RealtimeCooldownBuffPersistenceTest：下线保留 Buff 列表未知字段往返。
             "game.storage.SavedBuffEntryState", // RealtimeCooldownBuffPersistenceTest：保留 Buff 条目与未识别表行未知字段往返。
             "game.storage.MailOutboxEntryState", // AuditOutboxAndReservationSchemaTest：待寄出箱条目未知字段往返。
-            "game.storage.PlayerTravelPassState"); // TravelPassFeatureAndServiceTest：游历手记书架未知字段往返。
+            "game.storage.PlayerTravelPassState", // TravelPassFeatureAndServiceTest：游历手记书架未知字段往返。
+            "game.storage.SavedBattleBuildBookmarkState", // SeasonFeatureAndServiceTest：配装收藏夹条目未知字段往返。
+            "game.storage.RewardedAdLedgerState", // RewardedAdFeatureAndServiceTest：多槽位周账本与神秘商人个人换货未知字段往返。
+            "game.storage.WuxingTowerState"); // RewardedAdFeatureAndServiceTest：幻境单局广告重随字段未知字段往返。
     // 当前根闭包没有 enum；未来 enum 新值须另有原始数值往返证据，不能沿用 unknown fields 证明。
 
     @Test void playerStateDescriptorMatchesRegisteredPersistentHistory() throws Exception {
         var current = PersistentSchemaSnapshot.capture(PlayerState.getDescriptor());
         int generation = verifyRegisteredSchema(Path.of("src/test/resources/persistent-schema"),
                 GENESIS_SHA256, HEAD_SHA256, current, ALLOW_ADDITIONS);
-        assertThat(generation).isEqualTo(30);
+        assertThat(generation).isEqualTo(33);
     }
 
     /** 已合法退役为不可达的类型仍须保留历史解冻政策，不能只用当前闭包判定策略名有效。 */

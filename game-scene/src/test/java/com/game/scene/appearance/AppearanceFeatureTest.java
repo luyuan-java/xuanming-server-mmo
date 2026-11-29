@@ -564,7 +564,7 @@ class AppearanceFeatureTest {
         ScenePlayer player = f.enter(11, 1088);
         assertThat(f.currency.add(player, com.game.scene.player.Wallet.BOUND_DIAMOND, 999L,
                 com.game.scene.audit.AssetAudit.Reason.GM_GRANT).ok()).isTrue();
-        assertThat(f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 1000L,
+        assertThat(f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 1100L,
                 com.game.scene.audit.AssetAudit.Reason.GM_GRANT).ok()).isTrue();
 
         int getAfkId = Contracts.REGISTRY.requireId(com.game.scene.afkpass.AfkPassFeature.SERVICE, "GetAfkPass");
@@ -586,7 +586,7 @@ class AppearanceFeatureTest {
         assertThat(afkBought.getInfo().getMarketListingLimit()).isEqualTo(20);
         assertThat(afkBought.getInfo().getStallDurationHours()).isEqualTo(96);
         assertThat(afkBought.getInfo().getWeeklyFreeTrialQuota()).isEqualTo(3);
-        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(220L);
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(320L);
         assertThat(player.bags().bag(com.game.scene.player.BagType.INVENTORY).total(3405)).isEqualTo(3L);
         assertThat(player.travelPass().hasCosmeticKey("frame_lightcard_season_s1")).isTrue();
 
@@ -614,24 +614,24 @@ class AppearanceFeatureTest {
                 f.pushes(player, infoId).stream().filter(m -> m.getId() == i1).findFirst().orElseThrow().getSerializedMessage());
         var s1 = appInfo.getInfo().getSeriesProgressList().stream()
                 .filter(sp -> sp.getSeriesId() == 1).findFirst().orElseThrow();
-        assertThat(s1.getMissingUnlockableCount()).isEqualTo(2);
-        assertThat(s1.getBundleDiscountDiamond()).isEqualTo(170L);
+        assertThat(s1.getMissingUnlockableCount()).isEqualTo(3);
+        assertThat(s1.getBundleDiscountDiamond()).isEqualTo(255L);
 
         int bundleId = Contracts.REGISTRY.requireId(SERVICE, "BuyAppearanceSeriesBundle");
         var bundleReq = com.game.proto.BuyAppearanceSeriesBundleRequest.newBuilder()
                 .setClientRequestId(9321L)
                 .setSeriesId(1)
                 .addAllExpectedMissingAppearanceIds(s1.getMissingAppearanceIdsList())
-                .setExpectedPriceDiamond(170L)
+                .setExpectedPriceDiamond(255L)
                 .build();
         long b1 = f.request(player, bundleId, bundleReq);
         var bundleResp = com.game.proto.BuyAppearanceSeriesBundleResponse.parseFrom(
                 f.pushes(player, bundleId).stream().filter(m -> m.getId() == b1).findFirst().orElseThrow().getSerializedMessage());
         assertThat(bundleResp.getErrorMessage().getId()).isZero();
         assertThat(bundleResp.getReplayed()).isFalse();
-        assertThat(bundleResp.getUnlockedCount()).isEqualTo(2);
-        assertThat(bundleResp.getSpentDiamond()).isEqualTo(170L);
-        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(50L);
+        assertThat(bundleResp.getUnlockedCount()).isEqualTo(3);
+        assertThat(bundleResp.getSpentDiamond()).isEqualTo(255L);
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(65L);
         assertThat(player.wallet().balance(com.game.scene.player.Wallet.BOUND_DIAMOND)).isEqualTo(999L);
 
         // 同键重放幂等
@@ -640,6 +640,92 @@ class AppearanceFeatureTest {
                 f.pushes(player, bundleId).stream().filter(m -> m.getId() == b2).findFirst().orElseThrow().getSerializedMessage());
         assertThat(bundleReplay.getErrorMessage().getId()).isZero();
         assertThat(bundleReplay.getReplayed()).isTrue();
-        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(50L);
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(65L);
+    }
+
+    @Test
+    void 批次B2排面装饰_全城同乐庆典与好友赠礼及撤单回收闭环() throws Exception {
+        var f = new com.game.scene.battle.BattleFixture();
+        ScenePlayer player = f.enter(21, 88101L);
+        ScenePlayer friend = f.enter(22, 88102L);
+        player.setLevel(15);
+        friend.setLevel(15);
+        assertThat(f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 500L,
+                com.game.scene.audit.AssetAudit.Reason.GM_GRANT).ok()).isTrue();
+        assertThat(f.bags.addItems(player, com.game.scene.player.BagType.INVENTORY,
+                java.util.Map.of(3417, 1L, 3418, 1L), true,
+                com.game.scene.audit.AssetAudit.Reason.GM_GRANT, 0L, null).tip()).isZero();
+
+        // 1. 排面装饰券解锁并穿戴五行阵纹 #1，确认 BattleSnapshots M-6 透传 formation_skin_id=1
+        int equipShowcaseId = Contracts.REGISTRY.requireId(SERVICE, "EquipShowcaseCosmetic");
+        long s1 = f.request(player, equipShowcaseId, com.game.proto.EquipShowcaseCosmeticRequest.newBuilder()
+                .setClientRequestId(9401L).setSlotKind(1).setCosmeticId(1).setExpectFreeEquip(false).build());
+        var scResp = com.game.proto.EquipShowcaseCosmeticResponse.parseFrom(
+                f.pushes(player, equipShowcaseId).stream().filter(m -> m.getId() == s1).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(scResp.getErrorMessage().getId()).isZero();
+        assertThat(scResp.getEquippedCosmeticId()).isEqualTo(1);
+        assertThat(scResp.getInfo().getEquippedShowcaseCosmeticsOrDefault(1, 0)).isEqualTo(1);
+
+        var battleSnap = com.game.scene.battle.BattleSnapshots.build(
+                player, f.tables, List.of(), com.game.proto.BattleRouting.getDefaultInstance());
+        assertThat(battleSnap.getFormationSkinId()).isEqualTo(1);
+
+        // 2. 全城同乐：安全区施放 3418 天墉灵灯 + 领 150 绑定银两 + 同场重复领拒
+        int castId = Contracts.REGISTRY.requireId(SERVICE, "CastCityCelebration");
+        long c1 = f.request(player, castId, com.game.proto.CastCityCelebrationRequest.newBuilder()
+                .setClientRequestId(9402L).setItemConfigId(3418).build());
+        var castResp = com.game.proto.CastCityCelebrationResponse.parseFrom(
+                f.pushes(player, castId).stream().filter(m -> m.getId() == c1).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(castResp.getErrorMessage().getId()).isZero();
+        long celId = castResp.getCelebration().getCelebrationId();
+        assertThat(celId).isPositive();
+
+        int claimId = Contracts.REGISTRY.requireId(SERVICE, "ClaimCityCelebrationGift");
+        long cl1 = f.request(friend, claimId, com.game.proto.ClaimCityCelebrationGiftRequest.newBuilder()
+                .setClientRequestId(9403L).setCelebrationId(celId).build());
+        var claimResp = com.game.proto.ClaimCityCelebrationGiftResponse.parseFrom(
+                f.pushes(friend, claimId).stream().filter(m -> m.getId() == cl1).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(claimResp.getErrorMessage().getId()).isZero();
+        assertThat(claimResp.getGrantedBindGold()).isEqualTo(150);
+        assertThat(friend.wallet().balance(com.game.scene.player.Wallet.BOUND_GOLD)).isEqualTo(150L);
+
+        long cl2 = f.request(friend, claimId, com.game.proto.ClaimCityCelebrationGiftRequest.newBuilder()
+                .setClientRequestId(9404L).setCelebrationId(celId).build());
+        var dupClaim = com.game.proto.ClaimCityCelebrationGiftResponse.parseFrom(
+                f.pushes(friend, claimId).stream().filter(m -> m.getId() == cl2).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(dupClaim.getErrorMessage().getId()).isEqualTo(AppearanceService.CELEBRATION_ALREADY_CLAIMED);
+
+        // 3. 好友赠礼：未满 7 天拒；满 7 天扣真实灵石并入箱 + M-4 拒付撤销清除位图
+        List<com.game.proto.player_inbox.CosmeticGiftCreditPayload> queued = new java.util.ArrayList<>();
+        f.appearance.withFriend7DayVerifier((a, b) -> false)
+                .withGiftInboxDispatcher((targetId, payload) -> { queued.add(payload); return true; });
+        int giftId = Contracts.REGISTRY.requireId(SERVICE, "SendCosmeticGift");
+        long g1 = f.request(player, giftId, com.game.proto.SendCosmeticGiftRequest.newBuilder()
+                .setClientRequestId(9405L).setTargetPlayerId(friend.playerId())
+                .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_SHOWCASE)
+                .setTargetIdU32(2).setExpectedPriceDiamond(80L).build());
+        var notFriend = com.game.proto.SendCosmeticGiftResponse.parseFrom(
+                f.pushes(player, giftId).stream().filter(m -> m.getId() == g1).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(notFriend.getErrorMessage().getId()).isEqualTo(AppearanceService.GIFT_NOT_FRIEND_7_DAYS);
+
+        f.appearance.withFriend7DayVerifier((a, b) -> true);
+        long g2 = f.request(player, giftId, com.game.proto.SendCosmeticGiftRequest.newBuilder()
+                .setClientRequestId(9406L).setTargetPlayerId(friend.playerId())
+                .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_SHOWCASE)
+                .setTargetIdU32(2).setExpectedPriceDiamond(80L).build());
+        var giftOk = com.game.proto.SendCosmeticGiftResponse.parseFrom(
+                f.pushes(player, giftId).stream().filter(m -> m.getId() == g2).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(giftOk.getErrorMessage().getId()).isZero();
+        assertThat(giftOk.getSpentDiamond()).isEqualTo(80L);
+        assertThat(queued).hasSize(1);
+
+        assertThat(f.appearance.applyCosmeticGiftCredit(friend, queued.getFirst(), f.travelPass)).isTrue();
+        friend.appearance().setEquippedShowcaseCosmetic(1, 2);
+        assertThat(f.appearance.applyCosmeticGiftRevoke(friend, com.game.proto.player_inbox.CosmeticGiftRevokePayload.newBuilder()
+                .setGiftId(queued.getFirst().getGiftId()).setSenderPlayerId(player.playerId())
+                .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_SHOWCASE_VALUE)
+                .setTargetIdU32(2).setReason("payment_reversal").build(), f.travelPass)).isTrue();
+        assertThat(friend.appearance().isShowcaseCosmeticOwned(2)).isFalse();
+        assertThat(friend.appearance().equippedShowcaseCosmetic(1)).isZero();
     }
 }

@@ -507,11 +507,75 @@ public final class BagService {
         }
     }
 
-    /**
-     * 冻结闸：跨节点换图的交出事务在途（{@link ScenePlayer#frozen()}）时拒绝写（基线回 1005）——冻结快照已在写库，之后的改动会随实例移除而丢。
+    /** 冻结闸：跨节点换图的交出事务在途（{@link ScenePlayer#frozen()}）时拒绝写（基线回 1005）——冻结快照已在写库，之后的改动会随实例移除而丢。
      * 选目标中（RESOLVING）不冻结，照常写。跨 zone 交接（5.4）共用同一个冻结状态。
      */
     private static boolean writable(ScenePlayer player) {
         return !player.frozen();
+    }
+
+    public static final int WAREHOUSE_DEFAULT_CAPACITY = 200;
+    public static final int WAREHOUSE_EXPAND_STEP = 20;
+    public static final int WAREHOUSE_MAX_CAPACITY = 300;
+    public static final long WAREHOUSE_EXPAND_PRICE_DIAMOND = 60L;
+
+    public record ExpandWarehouseOutcome(int tip, boolean replayed, int newCapacity, long spentDiamond, boolean changed) {
+    }
+
+    /** 600 仓库永久扩容（+20 格，最高 300 格，60 真实灵石，绝不扣绑石，带 client_request_id 幂等）。 */
+    public ExpandWarehouseOutcome expandWarehouseCapacity(ScenePlayer player,
+                                                          com.game.scene.currency.CurrencyService currency,
+                                                          com.game.proto.ExpandBagCapacityRequest request) {
+        long reqId = request.getClientRequestId();
+        if (reqId == 0L || request.getBagType() != BagType.WAREHOUSE.code()) {
+            return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
+        }
+        var ledger = player.clientRequestLedger();
+        if (!ledger.isValid()) {
+            return new ExpandWarehouseOutcome(com.game.table.CommonErrorTip.common_error.kServiceUnavailable_VALUE,
+                    false, 0, 0L, false);
+        }
+        var fp = com.game.scene.player.PlayerClientRequestLedger.fingerprint(
+                request.toBuilder().clearClientRequestId().build());
+        var check = ledger.check(reqId, com.game.scene.player.PlayerClientRequestLedger.KIND_EXPAND_BAG_CAPACITY, fp);
+        if (check.verdict() == com.game.scene.player.PlayerClientRequestLedger.Verdict.MISMATCH) {
+            return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
+        }
+        if (check.verdict() == com.game.scene.player.PlayerClientRequestLedger.Verdict.REPLAY) {
+            return new ExpandWarehouseOutcome(0, true, check.record().getBagExpandNewCapacity(),
+                    check.record().getBagExpandSpentDiamond(), false);
+        }
+        if (!writable(player) || player.inBattle() || currency == null) {
+            return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
+        }
+        Bag warehouse = player.bags().bag(BagType.WAREHOUSE);
+        int curCap = Math.max(WAREHOUSE_DEFAULT_CAPACITY, warehouse.capacity());
+        if (curCap >= WAREHOUSE_MAX_CAPACITY) {
+            return new ExpandWarehouseOutcome(com.game.table.BagErrorTip.bag_error.kBagExpandMaxReached_VALUE,
+                    false, curCap, 0L, false);
+        }
+        if (request.getExpectedCapacity() != curCap
+                || request.getExpectedPriceDiamond() != WAREHOUSE_EXPAND_PRICE_DIAMOND) {
+            return new ExpandWarehouseOutcome(com.game.table.BagErrorTip.bag_error.kBagExpandPriceChanged_VALUE,
+                    false, curCap, 0L, false);
+        }
+        if (player.wallet().balance(com.game.scene.player.Wallet.DIAMOND) < WAREHOUSE_EXPAND_PRICE_DIAMOND) {
+            return new ExpandWarehouseOutcome(com.game.table.AssetErrorTip.asset_error.kAssetCurrencyInsufficient_VALUE,
+                    false, curCap, 0L, false);
+        }
+        var deducted = currency.deduct(player, com.game.scene.player.Wallet.DIAMOND, WAREHOUSE_EXPAND_PRICE_DIAMOND,
+                AssetAudit.Reason.BAG_EXPAND, reqId);
+        if (!deducted.ok()) {
+            return new ExpandWarehouseOutcome(deducted.tipId(), false, curCap, 0L, false);
+        }
+        int nextCap = Math.min(WAREHOUSE_MAX_CAPACITY, curCap + WAREHOUSE_EXPAND_STEP);
+        warehouse.ensureCapacity(nextCap);
+        ledger.remember(com.game.player.store.state.ClientRequestRecordState.newBuilder()
+                .setKey(reqId)
+                .setKind(com.game.scene.player.PlayerClientRequestLedger.KIND_EXPAND_BAG_CAPACITY)
+                .setFingerprint(fp)
+                .setBagExpandNewCapacity(nextCap)
+                .setBagExpandSpentDiamond(WAREHOUSE_EXPAND_PRICE_DIAMOND));
+        return new ExpandWarehouseOutcome(0, false, nextCap, WAREHOUSE_EXPAND_PRICE_DIAMOND, true);
     }
 }
