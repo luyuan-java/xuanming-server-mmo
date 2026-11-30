@@ -50,6 +50,7 @@ class ConfigSceneTablesTest {
         assertThat(tables.spawnPoint(16)).isEqualTo(new Vec3(58.25, 100.25, 0));
         assertThat(tables.spawnPoint(22)).isEqualTo(new Vec3(58.25, 74.25, 0));
         assertThat(tables.spawnPoint(23)).isEqualTo(new Vec3(78.25, 58.25, 0));
+        assertThat(tables.spawnPoint(24)).isEqualTo(new Vec3(86.25, 108.25, 0));
         assertThat(tables.spawnPoint(8000)).isEqualTo(new Vec3(82.75, 134.25, 0));
         assertThat(tables.spawnPoint(8100)).isEqualTo(new Vec3(47.5, 102.5, 0));
         assertThat(tables.spawnPoint(8200)).isEqualTo(new Vec3(62.25, 56.25, 0));
@@ -63,8 +64,8 @@ class ConfigSceneTablesTest {
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
         }
-        assertThat(tables.worldSceneConfigIds()).contains(22, 23, 8000, 8100, 8200, 10100, 18000, 19000, 19002, 19003, 20000);
-        for (int id : new int[] {22, 23, 8000, 8100, 8200, 10100, 18000, 19000, 19002, 19003, 20000}) {
+        assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 8000, 8100, 8200, 10100, 18000, 19000, 19002, 19003, 20000);
+        for (int id : new int[] {22, 23, 24, 8000, 8100, 8200, 10100, 18000, 19000, 19002, 19003, 20000}) {
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isNotSameAs(tables.navigation(5));
@@ -331,6 +332,15 @@ class ConfigSceneTablesTest {
         assertThat(beihai.isWalkable(new Vec3(124.25, 28.25, 0))).isFalse();            // 西北海域
         assertThat(beihai.isWalkable(new Vec3(54.25, 44.25, 0))).isFalse();             // 西南双节椰树供案
         assertThat(beihai.isWalkable(new Vec3(10.25, 80.25, 0))).isFalse();             // 底部延展补边
+
+        CurrentMapNavigation wuming = (CurrentMapNavigation) tables.navigation(24);
+        assertThat(wuming.spawn()).isEqualTo(tables.spawnPoint(24));
+        assertThat(wuming.isWalkable(new Vec3(55.25, 55.25, 0))).isTrue();              // 木栈码头中央丁字口
+        assertThat(wuming.isWalkable(new Vec3(198.25, 56.25, 0))).isTrue();             // 西北主宅前庭石台
+        assertThat(wuming.isWalkable(new Vec3(232.25, 124.25, 0))).isTrue();            // 北侧上山土路
+        assertThat(wuming.isWalkable(new Vec3(136.25, 34.25, 0))).isFalse();            // 临海悬崖凉亭（无直连）
+        assertThat(wuming.isWalkable(new Vec3(90.25, 142.25, 0))).isFalse();            // 集市双节舞狮/玉兔月饼
+        assertThat(wuming.isWalkable(new Vec3(120.25, 196.25, 0))).isFalse();           // 右侧延展补边
 
         CurrentMapNavigation map08200 = (CurrentMapNavigation) tables.navigation(8200);
         assertThat(map08200.spawn()).isEqualTo(tables.spawnPoint(8200));

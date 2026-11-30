@@ -1,5 +1,11 @@
 # 双版本对账本（PARITY）
 
+## 2026-11-30 无名小镇（场景 24，`wuming-town`）双节高清地图四仓全量接入与严格导航
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **无名小镇四仓全量接入（`BaseScene` / `World` 新增 `24`，表版本 `v129`，不占用历史离线分支号 `23000`）**：Azure 提交 `c6cb94c2`（春节 #161 / 中秋 #158，母图 `11320×14150` RGB），`10×12 = 120` 块 `1024²` RGB24 运行切片 + `2560×3072` RGB24 总览，`worldRect = (0, 0, 200, 240)`、`effectiveWorldRect = (0, 0.05859375, 191.953125, 239.94140625)`（精确 `5/256 m/px`），`400×480 @ 0.5m` / `28,140` 可走格（单连通、双节差分重叠 0 格，合理排除无直连通道的临海悬崖凉亭、房屋、山泉池、摊位与右 412px/下 3px 补边），出生 Unity `(108.25, 0, 86.25)` / 服务端 `(86.25, 108.25, 0)`；Recast `--cs 0.125` 烘焙 `265,368 B`、`192,000` 格 `mismatches = 0`、16/16 探针 `ON MESH`。 | 设计落盘：`docs/design/wuming-town-scene24-nav-20261130.md`；C++：`prepare_batch_20261129_maps.py`、`data/scene_nav_bin/current_maps/wuming-town/wuming-town-20261128-hd8/`、`BaseScene.xlsx`/`World.xlsx`（`v129`）、`festival_navigation_test.cpp`、`scene_spawn_test.cpp`；Unity：240 块运行切片 + 2 张总览 + `.meta` + `WumingTown.unity` + `catalog.json` + 世界地图文案/菜单/单测与 `.gitattributes` `-text`。验证：C++ `bag_test` `*Batch20261129*` **25/25** & `*Navigation*:SceneSpawnTest.*` **97/97 PASS**、两项静态检查 26/26 OK、`gen_docs_index.py --check` OK；Unity `client_compile_check.ps1` **844/844 0 错误**、三程序集 Roslyn（844/89/67）0 错误、`MapDeliveryContract` **55/55 PASS**、`basescene.pb`/`world.pb` 五份 SHA-256 全一致。 | **Java 已对齐**：`ContractSync --scope current-maps` 同步（`--check` 通过），新增 `CurrentMapNavigation.WUMING_TOWN_FOLDER` 及 `ConfigSceneTablesTest` / `CurrentMapNavigationTest` **12/12 PASS**。<br>**Python 已对齐**：同步 `basescene`/`world`/`manifest` 与 `wuming-town` 导航，更新 `tests/test_navigation.py`（场景清单扩至 `1..24` 与场景 `24` 参数化严格导航/贴近寻路用例），`pytest` 专项 **2/2 PASS**。 | 已对齐（四仓全绿） |
+
 ## 2026-11-30 五张双节高清地图（2 八景岛升级 / 16 宫观阶台 / 22 轩辕坟三层 / 23 北海沙滩 / 8200 地图 08200）四仓全量接入与严格导航
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |

@@ -43,6 +43,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String PALACE_GALLERY_FOLDER = "palace-gallery/palace-gallery-20261129-v001";
     static final String XUANYUAN_TOMB_F3_FOLDER = "xuanyuan-tomb-f3/xuanyuan-tomb-f3-20261128-v003";
     static final String BEIHAI_BEACH_FOLDER = "beihai-beach/beihai-beach-20261128-v001";
+    static final String WUMING_TOWN_FOLDER = "wuming-town/wuming-town-20261128-hd8";
     static final String MAP08000_FOLDER = "map08000/pc08000-taiji-20261129-v001";
     static final String MAP08200_FOLDER = "map08200/pc08200-hd8-20261128";
     static final String MAP19000_FOLDER = "map19000/pc19000-hd8-20261128";

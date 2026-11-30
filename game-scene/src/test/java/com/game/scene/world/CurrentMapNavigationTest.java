@@ -209,6 +209,13 @@ class CurrentMapNavigationTest {
         assertThat(beihai.isWalkable(new Vec3(94.25, 148.25, 0))).isTrue();
         assertThat(beihai.isWalkable(new Vec3(10.25, 80.25, 0))).isFalse();
 
+        CurrentMapNavigation wuming = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.WUMING_TOWN_FOLDER, 24);
+        assertThat(wuming.isWalkable(wuming.spawn())).isTrue();
+        assertThat(wuming.isWalkable(new Vec3(198.25, 56.25, 0))).isTrue();
+        assertThat(wuming.isWalkable(new Vec3(136.25, 34.25, 0))).isFalse();
+        assertThat(wuming.isWalkable(new Vec3(120.25, 196.25, 0))).isFalse();
+
         CurrentMapNavigation map08200 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP08200_FOLDER, 8200);
         assertThat(map08200.isWalkable(map08200.spawn())).isTrue();
