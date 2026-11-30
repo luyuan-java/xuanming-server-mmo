@@ -1,5 +1,11 @@
 # 双版本对账本（PARITY）
 
+## 2026-11-30 五张双节高清地图（2 八景岛升级 / 16 宫观阶台 / 22 轩辕坟三层 / 23 北海沙滩 / 8200 地图 08200）四仓全量接入与严格导航
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **五图四仓全量接入（`BaseScene` 升级 `2`、槽位 `16` 替换最后一个碧渊占位并保留 `20000` 水车庭院、新增 `22/23/8200`，`World` 新增 `22/23/8200`，表版本 `v128`）**：① `2` 八景岛（`33e9fa78`，`11×8=88` RGB24，总览 `8184×5952` 配 `maxTextureSize=8192`，复用 `587×427` / `24,016` 可走格与 18 地标，出生 `(70.00000000000001, 205.0, 0)`）；② `16` 宫观阶台（`3ca184bd`，`5×3` RGB24，`400×240` / `42,365` 可走格，出生 `(58.25, 100.25, 0)`）；③ `22` 轩辕坟三层（`120b6f1b`，`5×3` RGBA32 `hasAlpha=true`，`400×240` / `19,269` 可走格，出生 `(58.25, 74.25, 0)`）；④ `23` 北海沙滩（`8baabcc8`，`4×4` RGB24，`320×320` / `24,925` 可走格，出生 `(78.25, 58.25, 0)`）；⑤ `8200` 地图 08200（`3002cd3b`，`5×3` RGB24 `runtime-rgb`，`400×240` / `13,520` 可走格，出生 `(62.25, 56.25, 0)`）。五图全部单连通、67/67 探针 `ON MESH`、`mismatches = 0`。 | 设计落盘：`docs/design/batch-5maps-bajing-palace-tombf3-beihai-08200-nav-20261129.md`；C++：`prepare_batch_20261129_maps.py`、`data/scene_nav_bin/current_maps/{island,palace-gallery,xuanyuan-tomb-f3,beihai-beach,map08200}/`、`BaseScene.xlsx`/`World.xlsx`（`v128`）、`festival_navigation_test.cpp`、`scene_spawn_test.cpp`；Unity：298 块运行切片+10 份总览+`.meta`+4 场景+`catalog.json`+世界地图文案/菜单/单测与 5 条 `.gitattributes` `-text`。验证：C++ `bag_test` `*Batch20261129*` **23/23** & `*Navigation*:SceneSpawnTest.*` **95/95 PASS**、两项静态检查 26/26 OK；Unity `client_compile_check.ps1` **844/844 0 错误**、三程序集 Roslyn（844/89/67）0 错误、`MapDeliveryContract` **55/55 PASS**、`basescene.pb`/`world.pb` 五份 SHA-256 全一致。 | **Java 已对齐**：`ContractSync --scope current-maps` 同步（`--check` 通过），更新 `CurrentMapNavigation.{BAJING,PALACE_GALLERY,XUANYUAN_TOMB_F3,BEIHAI_BEACH,MAP08200}_FOLDER` 及 `ConfigSceneTablesTest` / `CurrentMapNavigationTest` **12/12 PASS**。<br>**Python 已对齐**：同步 `basescene`/`world`/`manifest` 与五图导航，更新 `tests/test_navigation.py`（场景清单扩至 `1..23 + 8200`、改验 `meshes[1] is meshes[5]` 与五图参数化严格导航/贴近寻路用例），`pytest` 专项 **6/6 PASS**。 | 已对齐（四仓全绿） |
+
 ## 2026-11-29 地图 08000（太极平台，场景 8000）与云隐仙府（4x RGBA32，场景 15）四仓全量接入与严格导航
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |

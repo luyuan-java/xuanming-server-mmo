@@ -190,6 +190,30 @@ class CurrentMapNavigationTest {
         assertThat(map08000.isWalkable(map08000.spawn())).isTrue();
         assertThat(map08000.isWalkable(new Vec3(133.25, 70.75, 0))).isTrue();
         assertThat(map08000.isWalkable(new Vec3(95.25, 132.25, 0))).isFalse();
+
+        CurrentMapNavigation palaceGallery = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.PALACE_GALLERY_FOLDER, 16);
+        assertThat(palaceGallery.isWalkable(palaceGallery.spawn())).isTrue();
+        assertThat(palaceGallery.isWalkable(new Vec3(90.25, 37.25, 0))).isTrue();
+        assertThat(palaceGallery.isWalkable(new Vec3(60.25, 186.25, 0))).isFalse();
+
+        CurrentMapNavigation xuanyuanF3 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.XUANYUAN_TOMB_F3_FOLDER, 22);
+        assertThat(xuanyuanF3.isWalkable(xuanyuanF3.spawn())).isTrue();
+        assertThat(xuanyuanF3.isWalkable(new Vec3(102.25, 98.25, 0))).isTrue();
+        assertThat(xuanyuanF3.isWalkable(new Vec3(60.25, 186.25, 0))).isFalse();
+
+        CurrentMapNavigation beihai = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.BEIHAI_BEACH_FOLDER, 23);
+        assertThat(beihai.isWalkable(beihai.spawn())).isTrue();
+        assertThat(beihai.isWalkable(new Vec3(94.25, 148.25, 0))).isTrue();
+        assertThat(beihai.isWalkable(new Vec3(10.25, 80.25, 0))).isFalse();
+
+        CurrentMapNavigation map08200 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP08200_FOLDER, 8200);
+        assertThat(map08200.isWalkable(map08200.spawn())).isTrue();
+        assertThat(map08200.isWalkable(new Vec3(98.25, 96.25, 0))).isTrue();
+        assertThat(map08200.isWalkable(new Vec3(60.25, 188.25, 0))).isFalse();
     }
 
     @Test

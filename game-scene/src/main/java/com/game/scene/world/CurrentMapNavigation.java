@@ -22,7 +22,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     private static final String YUEXI_SOURCE_SHA = "937b4f83a5210ee3d24e881638708db287c9ef63a1fb480ded30faa3b11a138b";
     static final String YUEXI_FOLDER = "village/" + YUEXI_REVISION;
     static final String BIYUAN_FOLDER = "biyuan-water-palace/biyuan-body-20261127-v2";
-    static final String BAJING_FOLDER = "island/bajingbody20261114";
+    static final String BAJING_FOLDER = "island/bajing-continuous-20261127-v001";
     static final String QINGLAN_FOLDER = "qinglan-town/qinglan-20261127-v002";
     static final String CANGLAN_FOLDER = "canglan-harbor/canglan-harbor-20261128-v001";
     static final String WATERWHEEL_FOLDER = "waterwheel-courtyard/waterwheel-hd8-20261128";
@@ -40,7 +40,11 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String XUANCHAO_MARSH_FOLDER = "xuanchao-marsh/xuanchao-marsh-20261128-v001";
     static final String TINGZHU_VILLAGE_FOLDER = "tingzhu-village/tingzhu-village-20261128-v001";
     static final String YUNYIN_ESTATE_FOLDER = "yunyin-estate/yunyin-estate-20261128-v001";
+    static final String PALACE_GALLERY_FOLDER = "palace-gallery/palace-gallery-20261129-v001";
+    static final String XUANYUAN_TOMB_F3_FOLDER = "xuanyuan-tomb-f3/xuanyuan-tomb-f3-20261128-v003";
+    static final String BEIHAI_BEACH_FOLDER = "beihai-beach/beihai-beach-20261128-v001";
     static final String MAP08000_FOLDER = "map08000/pc08000-taiji-20261129-v001";
+    static final String MAP08200_FOLDER = "map08200/pc08200-hd8-20261128";
     static final String MAP19000_FOLDER = "map19000/pc19000-hd8-20261128";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
