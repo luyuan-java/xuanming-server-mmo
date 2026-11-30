@@ -35,6 +35,13 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP19003_FOLDER = "map19003/pc19003-hd8-20261128";
     static final String MAP08100_FOLDER = "map08100/pc08100-hd8-20261128";
     static final String MAP10100_FOLDER = "map10100/pc10100-hd8-20261128";
+    static final String XUANYUAN_TOMB_F2_FOLDER = "xuanyuan-tomb-f2/xuanyuan-tomb-f2-20261128-v001";
+    static final String HEFENG_WATER_PAVILION_FOLDER = "hefeng-water-pavilion/hefeng-water-pavilion-20261128-v002";
+    static final String XUANCHAO_MARSH_FOLDER = "xuanchao-marsh/xuanchao-marsh-20261128-v001";
+    static final String TINGZHU_VILLAGE_FOLDER = "tingzhu-village/tingzhu-village-20261128-v001";
+    static final String YUNYIN_ESTATE_FOLDER = "yunyin-estate/yunyin-estate-20261128-v001";
+    static final String MAP08000_FOLDER = "map08000/pc08000-taiji-20261129-v001";
+    static final String MAP19000_FOLDER = "map19000/pc19000-hd8-20261128";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;

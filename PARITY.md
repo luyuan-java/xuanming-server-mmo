@@ -1,5 +1,17 @@
 # 双版本对账本（PARITY）
 
+## 2026-11-29 地图 08000（太极平台，场景 8000）与云隐仙府（4x RGBA32，场景 15）四仓全量接入与严格导航
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **两图四仓全量接入（`BaseScene` 槽位 `15` 替换碧渊占位 + 新增 `8000`，`World` 新增 `8000`，表版本 `v127`；荷风水榭 `8d56f444` 已于前一批次作为场景 `12` 落地）**：① `15` 云隐仙府（`5e793de6`，`4×2` RGBA32 `hasAlpha=true`，`512×256` / `20,563` 可走格，出生 `(65.25, 125.25, 0)`）；② `8000` 地图 08000（`f57abaa1`，`12×9 = 108` RGB24，`384×288` / `41,904` 可走格，出生 `(82.75, 134.25, 0)`；历史 5 选版 `36220841` 仅归档不入正式目录）。两图单连通、23/23 探针 `ON MESH`、`mismatches = 0`。 | 设计落盘：`docs/design/map08000-and-yunyin-estate-nav-20261129.md`；C++：`prepare_batch_20261129_maps.py`、`data/scene_nav_bin/current_maps/{yunyin-estate,map08000}/`、`BaseScene.xlsx`/`World.xlsx`（`v127`）、`festival_navigation_test.cpp`、`scene_spawn_test.cpp`；Unity：232 块运行切片+总览+`.meta`+2 场景+`catalog.json`+世界地图文案/菜单/单测与 `.gitattributes`。验证：C++ `bag_test` `*Batch20261129*` **15/15** & `*Navigation*:SceneSpawnTest.*` **87/87 PASS**、两项静态检查 26/26 OK；Unity `client_compile_check.ps1` **844/844 0 错误**、三程序集 Roslyn（844/89/67）0 错误、`MapDeliveryContract` **55/55 PASS**、`basescene.pb`/`world.pb` 五份 SHA-256 全一致。 | **Java 已对齐**：`ContractSync --scope current-maps` 同步（`--check` 通过），新增 `CurrentMapNavigation.{YUNYIN_ESTATE,MAP08000}_FOLDER` 及 `ConfigSceneTablesTest` / `CurrentMapNavigationTest` **12/12 PASS**。<br>**Python 已对齐**：同步 `basescene`/`world`/`manifest` 与两图导航，更新 `tests/test_navigation.py`（场景清单含 `8000` 与两图参数化严格导航/贴近寻路用例），`pytest` 专项 **3/3 PASS**。 | 已对齐（四仓全绿） |
+
+## 2026-11-29 五张双节高清地图（11 轩辕坟二层 / 12 荷风水榭 / 13 玄潮泽 / 14 听竹里 / 19000）客户端 144 切片扩容与四仓严格导航对齐
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **五图四仓全量接入（`BaseScene` 槽位 `11..14` 替换碧渊占位 + 新增 `19000`，`World` 新增 `19000`，表版本 `v126`；听竹里 `12×12=144` 透明 RGBA32 切片驱动客户端 `MaximumTiles 128 → 144`）**：① `11` 轩辕坟二层（`0167199a`，`5×3` RGB24，`400×240` / `14,389` 可走格）；② `12` 荷风水榭（`8d56f444`，`6×5` RGB24，`480×400` / `17,135` 可走格）；③ `13` 玄潮泽（`58db7b31`，`4×4` RGB24，`300×300` / `9,241` 可走格）；④ `14` 听竹里（`f9bfe2aa`，`12×12` RGBA32 `hasAlpha=true`，`319×319` / `13,600` 可走格）；⑤ `19000` 地图 19000（`af3c7f92`，`4×4` RGB24，`320×320` / `22,503` 可走格）。五图全部单连通、48/48 地标探针 `ON MESH`、`mismatches = 0`。 | 设计落盘：`docs/design/batch-maps-11-14-19000-nav-20261129.md`；C++：`tools/navmesh_baker/prepare_batch_20261129_maps.py`、`data/scene_nav_bin/current_maps/{xuanyuan-tomb-f2,hefeng-water-pavilion,xuanchao-marsh,tingzhu-village,map19000}/`、`BaseScene.xlsx` / `World.xlsx`（`v126`）、`festival_navigation_test.cpp`、`scene_spawn_test.cpp`；Unity：`MapDeliveryContract.cs`（`MaximumTiles = 144`）、`tools/tests/map_delivery_contract/Program.cs`、442 块运行切片+总览+`.meta`+5 场景+`catalog.json`+世界地图文案/菜单/单测与 `.gitattributes`。验证：C++ `bag_test` `*Batch20261129*` **11/11** & `*Navigation*:SceneSpawnTest.*` **83/83 PASS**、两项静态检查 26/26 OK；Unity `client_compile_check.ps1` **844/844 0 错误**、三程序集 Roslyn 0 错误、`MapDeliveryContract` **55/55 PASS**、`basescene.pb`/`world.pb` 五份 SHA-256 全一致。 | **Java 已对齐**：`ContractSync --scope current-maps` 同步（`--check` 通过），新增 `CurrentMapNavigation.{XUANYUAN_TOMB_F2,HEFENG_WATER_PAVILION,XUANCHAO_MARSH,TINGZHU_VILLAGE,MAP19000}_FOLDER` 及 `ConfigSceneTablesTest` / `CurrentMapNavigationTest` **12/12 PASS**。<br>**Python 已对齐**：同步 `basescene`/`world`/`manifest` 与五图导航至 `src/xuanming/data/`，更新 `tests/test_navigation.py`（场景清单含 `19000` 与 5 图参数化严格导航/贴近寻路用例），`pytest` 专项 **6/6 PASS**。 | 已对齐（四仓全绿） |
+
 ## 2026-11-28 阻挡点贴近寻路（Approach Pathfinding，四仓统一：一严一宽双接口、加载期连通域 + 无截断欧氏最近点）
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
