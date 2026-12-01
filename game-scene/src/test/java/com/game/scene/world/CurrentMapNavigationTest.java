@@ -257,6 +257,14 @@ class CurrentMapNavigationTest {
         assertThat(map23007.isWalkable(map23007.spawn())).isTrue();
         assertThat(map23007.isWalkable(new Vec3(116.875, 72.5, 0))).isTrue();
         assertThat(map23007.isWalkable(new Vec3(44.375, 130.625, 0))).isFalse();
+
+        CurrentMapNavigation yunqi = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.YUNQI_ISLAND_FOLDER, 26);
+        assertThat(yunqi.isWalkable(yunqi.spawn())).isTrue();
+        assertThat(yunqi.isWalkable(new Vec3(246.0, 244.0625, 0))).isTrue();
+        assertThat(yunqi.isWalkable(new Vec3(70.6875, 241.875, 0))).isTrue();
+        assertThat(yunqi.isWalkable(new Vec3(179.125, 127.5, 0))).isFalse();
+        assertThat(yunqi.isWalkable(new Vec3(143.5, 285.625, 0))).isFalse();
     }
 
     @Test

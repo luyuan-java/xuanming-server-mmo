@@ -52,6 +52,7 @@ class ConfigSceneTablesTest {
         assertThat(tables.spawnPoint(23)).isEqualTo(new Vec3(78.25, 58.25, 0));
         assertThat(tables.spawnPoint(24)).isEqualTo(new Vec3(86.25, 108.25, 0));
         assertThat(tables.spawnPoint(25)).isEqualTo(new Vec3(57.875, 67.5, 0));
+        assertThat(tables.spawnPoint(26)).isEqualTo(new Vec3(191.0, 137.5, 0));
         assertThat(tables.spawnPoint(1007)).isEqualTo(new Vec3(64.0, 112.1875, 0));
         assertThat(tables.spawnPoint(5000).horizontalDistance(new Vec3(24.949536000000013, 43.04462000000001, 0))).isLessThan(1e-9);
         assertThat(tables.spawnPoint(8000)).isEqualTo(new Vec3(82.75, 134.25, 0));
@@ -70,8 +71,8 @@ class ConfigSceneTablesTest {
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
         }
-        assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 25, 1007, 5000, 8000, 8100, 8200, 9000, 10100, 15000, 18000, 19000, 19002, 19003, 20000, 23007);
-        for (int id : new int[] {22, 23, 24, 25, 1007, 5000, 8000, 8100, 8200, 9000, 10100, 15000, 18000, 19000, 19002, 19003, 20000, 23007}) {
+        assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 25, 26, 1007, 5000, 8000, 8100, 8200, 9000, 10100, 15000, 18000, 19000, 19002, 19003, 20000, 23007);
+        for (int id : new int[] {22, 23, 24, 25, 26, 1007, 5000, 8000, 8100, 8200, 9000, 10100, 15000, 18000, 19000, 19002, 19003, 20000, 23007}) {
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isNotSameAs(tables.navigation(5));
@@ -386,6 +387,16 @@ class ConfigSceneTablesTest {
         assertThat(map23007.spawn()).isEqualTo(tables.spawnPoint(23007));
         assertThat(map23007.isWalkable(new Vec3(116.875, 72.5, 0))).isTrue();
         assertThat(map23007.isWalkable(new Vec3(44.375, 130.625, 0))).isFalse();
+
+        CurrentMapNavigation yunqi = (CurrentMapNavigation) tables.navigation(26);
+        assertThat(yunqi.spawn()).isEqualTo(tables.spawnPoint(26));
+        assertThat(yunqi.isWalkable(new Vec3(177.25, 148.125, 0))).isTrue();       // 主殿前石阶
+        assertThat(yunqi.isWalkable(new Vec3(246.0, 244.0625, 0))).isTrue();       // 东北沙滩
+        assertThat(yunqi.isWalkable(new Vec3(70.6875, 241.875, 0))).isTrue();      // 东南木栈码头
+        assertThat(yunqi.isWalkable(new Vec3(179.125, 127.5, 0))).isFalse();       // 主殿院外双节供品区
+        assertThat(yunqi.isWalkable(new Vec3(193.65625, 253.4375, 0))).isFalse();  // 东岸荷塘水域
+        assertThat(yunqi.isWalkable(new Vec3(143.5, 285.625, 0))).isFalse();       // 右侧延展填充边
+        assertThat(yunqi.isWalkable(new Vec3(15.375, 140.625, 0))).isFalse();      // 底部延展填充边
     }
 
     @Test

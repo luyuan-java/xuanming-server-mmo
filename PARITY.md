@@ -1,5 +1,11 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-01 云栖仙岛（场景 26，`yunqi-island`）9055×7244 双节高清地图四仓全量接入与严格导航
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **云栖仙岛四仓全量接入（`BaseScene` / `World` 独立新增 `26`，表版本 `v131`，不覆盖已被八景岛占用的 `sceneId = 2`）**：Azure 图仓提交 `772315fc`（`designs/yunqi-island-hd8x-20261127/`，资源 ID `original:legacy-penglai-island`，清单 263 文件 SHA-256 校验 `bad = 0`），保留约定最大尺寸 `9055×7244` RGB24，春节/中秋各 `9×8 = 72` 块 `1024²` RGB24 运行切片 + `4608×4096` 总览；`worldRect = (0, 0, 288, 256)`、`effectiveWorldRect = (0, 29.625, 282.96875, 226.375)`（精确 `0.03125 m/px`）；`576×512 @ 0.5m` / `28,787` 可走格（单连通、双节差分重叠 0 格，覆盖主殿石庭、四石阶、五木桥、西岸双舍沙滩、东岸云亭荷塘与东南木栈码头）；出生点 Unity `(137.5, 0, 191.0)` / 服务端 `(191.0, 137.5, 0)`；Recast `--cs 0.125` 烘焙 `449,056 B`、`294,912` 格 `mismatches = 0`、`cross_component_bridges = 0`、20/20 探针 `ON MESH`。 | 设计落盘：`docs/design/yunqi-island-scene26-integration-20261130.md`；C++：`prepare_batch_20261129_maps.py`、`data/scene_nav_bin/current_maps/yunqi-island/yunqi-island-hd8x-20261127/`、`BaseScene.xlsx`/`World.xlsx`（`v131`，84 表）、`festival_navigation_test.cpp`、`scene_spawn_test.cpp`；Unity：144 块运行切片 + 2 张总览 + `.meta`（全仓 16,541 GUID 0 冲突）+ `YunqiIsland.unity` + `catalog.json` + 世界地图/菜单/单测与 `.gitattributes` `-text`。验证：C++ MSBuild `bag_test.vcxproj` 0 错误、`bag_test` `*Batch20261129*:*Navigation*:SceneSpawnTest.*` **113/113 PASS**（含 `Batch20261129` 40/40、`SceneSpawnTest` 24/24）、`scene.exe --validate-tables` PASS（`v131` 84 表）、两项静态检查 26/26 OK、`gen_docs_index.py --check` OK；Unity `MapDeliveryContract` **56/56 PASS**、6 个改动 `.cs` Roslyn 语法 0 错误、资产与 10 可走/6 阻挡点验真、`basescene.pb`/`world.pb` 五份 SHA-256 全一致（本机无 Unity 编辑器 DLL，待在安装 Unity 的机器补跑 `client_compile_check.ps1` 与 EditMode）。 | **Java 已对齐**：`ContractSync --scope current-maps` 同步（`--check` 0 漂移），新增 `CurrentMapNavigation.YUNQI_ISLAND_FOLDER` 及 `ConfigSceneTablesTest` / `CurrentMapNavigationTest` **12/12 PASS**（14/14 模块构建成功）。<br>**Python 已对齐**：同步 `basescene`/`world`/`manifest` 与 `yunqi-island` 导航目录，更新 `tests/test_navigation.py`（场景清单扩至 `1..26` 并新增场景 `26` 参数化严格导航/贴近寻路用例），`C:\Python314\python.exe` 直跑 `test_navigation.py` 3 项核心用例 **3/3 PASS**（本机未装 `pytest`/`[dev]`，待在完整 `.venv` 补跑全量 `pytest`）。 | 已对齐（C++/Java/Python/契约全绿；待 Unity 编辑器复验） |
+
 ## 2026-11-30 七张高清地图（3 月汐湾 8x 升级 / 25 桃柳林 / 1007 / 5000 天墉城街区 / 9000 / 15000 / 23007）四仓全量接入、2048² 切片支持与百万格掩码寻路扩容
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
@@ -11,6 +17,12 @@
 | 范围 | C++ / Go 权威版 | Java 版 | 状态 |
 |---|---|---|---|
 | 终局复核回答 COMPLETE、结算已在本实体应用过而待退标记还在时，按已消耗清掉、不退（缺陷兜底）。判反了玩家就少退 500 银两，原先只有一行 ERROR 日志、没人看得到：改为每清一次计数，健康时恒 0，出现就告警叫人按日志核对、确属误判就补发。同批另一处（角色官方过户不再清待退标记、随角色走）Java 的 `JianghuService.normalizeExpired` 本来就只清印记与徽记，已有等价实现，不另登记 | 主仓 `docs/planning/battle-jianghu-grudge-duel-phase1-implementation-plan.md` 问题 5、问题 6；`battle_freeze_hold_rules.h` 新事件 `duel_fee_consumed_after_applied`（`scene_battle_freeze_events_total{event}`），`player_battle.cpp` 按 `ConsumePendingSilverFee` 的返回值计数，告警 `deploy/k8s/battle-settlement-alerts.yaml` 的 `SceneJianghuDuelFeeConsumedAfterAppliedSettlement`（warning），契约 `tools/scripts/tests/battle_settlement_alerts_contract.tests.ps1`，用例 `BattleSilverFeeReviewTest.CompleteAppliedHereConsumesALeftoverFeeWithoutARefund` 断言计数；未编译、未运行，交 Gemini | `game-scene` 的 `JianghuService.consumePendingSilverFee` 清掉不退时只打 `log.error`：补一个低基数 Micrometer 计数（不带 player_id）与对应告警规则，口径同 C++（真的清掉才计、出现就报） | Java 待做 |
+
+## 2026-11-30 删角收尾清天墉生死状恩怨数据（账号注销清单补三张表，`docs/design/account-deletion.md` §6.2）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 删角收尾：本人的恩怨录 `match_grudge_relation`、交手摘要 `match_grudge_log`、他发起的冷却与每日计数 `match_jianghu_duel_cooldown` 整删；别人恩怨录里指向他的镜像行只清 `peer_name`，胜负与对方的交手摘要照留；`match_grudge_applied` 保留；帮派恩怨墙按两帮共有的对局历史保留 | `go/match/internal/authority/role_fence_purge.go` 的 `purgeJianghuGrudgesTx`：镜像行按新加的二级索引 `match_grudge_relation(peer_player_id)`（`proto/match/match_authority.proto`）普通读出完整主键、逐行主键点更新，启动核对 `CheckCandidateIndexes` 登记这条索引；用例 `TestPurgeTiDBRemovedRoleDeletesGrudgesAndClearsHisNameInOtherLists`、`TestTiDBCandidateIndexesRequireGrudgePeerIndex`；五项在主仓注销设计稿 §6.2「天墉生死状恩怨数据补进清单」；未生成、未编译、未运行，交 Gemini | `JdbcJianghuDuelStore.purgePlayerData` 已删本人三张表、清对端名字，口径一致；差一处：它按本人宿敌行回查对端（`SELECT DISTINCT peer_player_id ... WHERE player_id=?`），两边各自只留最近 50 位宿敌，他已裁掉、对方还留着的镜像行会漏清名字。补法同 C++：给 `match_grudge_relation` 加 `peer_player_id` 索引，按它找全再按主键清名字 | Java 待做（只差镜像行找全） |
 
 ## 2026-11-30 无名小镇（场景 24，`wuming-town`）双节高清地图四仓全量接入与严格导航
 

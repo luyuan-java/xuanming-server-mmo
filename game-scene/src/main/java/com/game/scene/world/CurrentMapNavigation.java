@@ -52,6 +52,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP15000_FOLDER = "map15000/pc15000-hd4x-20261128";
     static final String MAP19000_FOLDER = "map19000/pc19000-hd8-20261128";
     static final String MAP23007_FOLDER = "map23007/pc23007-hd8-20261128-v002";
+    static final String YUNQI_ISLAND_FOLDER = "yunqi-island/yunqi-island-hd8x-20261127";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;
