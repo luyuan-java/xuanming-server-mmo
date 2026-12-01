@@ -3215,7 +3215,7 @@ public final class SceneWorld {
             int configId = player.scene().configId();
             SceneNavigation navigation = tables.navigation(configId);
             CurrentMapNavigation grid = navigation instanceof CurrentMapNavigation current ? current : null;
-            if (FestivalMapNavigation.paddedId(configId) != null || grid != null && grid.requiresConnectedTeleport()) {
+            if (grid != null && grid.requiresConnectedTeleport()) {
                 if (grid == null || Math.abs(target.z()) > 0.2 || !grid.sameConnectedDomain(player.position(), target)) {
                     rejected = TeleportResult.INVALID_TARGET;
                 } else {

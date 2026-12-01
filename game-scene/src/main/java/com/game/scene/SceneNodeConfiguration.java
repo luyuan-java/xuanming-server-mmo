@@ -57,7 +57,7 @@ import org.springframework.core.env.Environment;
  * {@link RedissonClient} 来自 game-discovery，{@link PlayerStore} 来自 game-player-store 的自动装配。
  */
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties({SceneNodeProperties.class, AuditProperties.class, EvacuationProperties.class, FestivalTestProperties.class})
+@EnableConfigurationProperties({SceneNodeProperties.class, AuditProperties.class, EvacuationProperties.class})
 public class SceneNodeConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(SceneNodeConfiguration.class);
@@ -79,10 +79,9 @@ public class SceneNodeConfiguration {
     }
 
     @Bean
-    public SceneTables sceneTables(ConfigTables tables, SceneNodeProperties props, FestivalTestProperties festival) {
+    public SceneTables sceneTables(ConfigTables tables, SceneNodeProperties props) {
         Path configRoot = Path.of(props.tableDir()).toAbsolutePath().normalize().getParent();
-        Path festivalRoot = festival.festivalRoot(RunMode.parse(props.runMode()));
-        return ConfigSceneTables.from(tables, festival.currentRoot(configRoot.resolve("navmesh/current_maps")), festivalRoot);
+        return ConfigSceneTables.from(tables, configRoot.resolve("navmesh/current_maps"));
     }
 
     @Bean

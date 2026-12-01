@@ -23,50 +23,7 @@ import org.junit.jupiter.api.condition.EnabledIf;
 /** 从真实进场走统一瞬移入口；失败不能改坐标、移动锚点或发送成功瞬移消息。 */
 class FestivalTeleportTest {
     @Test
-    void 归队与管理瞬移不能跨10000双域或35004三域() throws Exception {
-        int[] ids = {10000, 35004, 35004};
-        // 冻结位图中各独立平台的安全格中心，均位于出生点以外的连通域。
-        Vec3[] targets = {new Vec3(87, 339, 0), new Vec3(173, 221, 0), new Vec3(163, 51, 0)};
-        for (int i = 0; i < ids.length; i++) {
-            CurrentMapNavigation grid = FestivalMapNavigation.load(FestivalMapNavigationTest.root(), String.valueOf(ids[i]));
-            Fixture fixture = enter(ids[i], grid);
-            assertThat(grid.isWalkable(targets[i])).isTrue();
-            for (var reason : List.of(ADMIN, TEAM_REGROUP)) {
-                assertThat(fixture.world.teleportWithinScene(fixture.player, targets[i], null, reason)).isEqualTo(INVALID_TARGET);
-                assertThat(fixture.player.position()).isEqualTo(grid.spawn());
-                assertThat(fixture.player.moveGuard().anchor()).isEqualTo(grid.spawn());
-                assertThat(fixture.player.teleportSettle()).isNull();
-                assertThat(fixture.sink.to(1, 11)).isEmpty();
-            }
-        }
-    }
-
-    @Test
-    void 同域可归队且贴地_阻挡和有效边界外仍拒绝() throws Exception {
-        CurrentMapNavigation grid = FestivalMapNavigation.load(FestivalMapNavigationTest.root(), "10000");
-        Fixture fixture = enter(10000, grid);
-        Vec3 target = new Vec3(183, 63, -0.05);
-        assertThat(fixture.world.teleportWithinScene(fixture.player, target, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
-        Vec3 landed = new Vec3(183, 63, 0);
-        assertThat(fixture.player.position()).isEqualTo(landed);
-        assertThat(fixture.player.moveGuard().anchor()).isEqualTo(landed);
-        assertThat(fixture.sink.messageIdsTo(1, 11)).contains(Contracts.IDS.notifyTeleport());
-        fixture.sink.clear();
-        assertThat(grid.isWalkable(Vec3.ORIGIN)).isFalse();
-        for (Vec3 blocked : List.of(Vec3.ORIGIN, new Vec3(10000, 10000, 0), new Vec3(landed.x(), landed.y(), 0.21))) {
-            assertThat(fixture.world.teleportWithinScene(fixture.player, blocked, null, ADMIN)).isEqualTo(INVALID_TARGET);
-            assertThat(fixture.player.position()).isEqualTo(landed);
-            assertThat(fixture.sink.to(1, 11)).isEmpty();
-        }
-    }
-
-    @Test
-    void 节庆导航缺失拒绝瞬移_旧图既有管理落点规则保持() {
-        Fixture unavailable = enter(19004, SceneNavigation.NONE);
-        Vec3 oldPosition = unavailable.player.position();
-        assertThat(unavailable.world.teleportWithinScene(unavailable.player, oldPosition, null, TEAM_REGROUP)).isEqualTo(INVALID_TARGET);
-        assertThat(unavailable.sink.to(1, 11)).isEmpty();
-
+    void 旧图既有管理落点规则保持() {
         CurrentMapNavigation oldGrid = CurrentMapNavigationTest.wallMap();
         Fixture legacy = enter(1, oldGrid);
         Vec3 oldBlockedTarget = new Vec3(21, 71, 7);
@@ -79,11 +36,11 @@ class FestivalTeleportTest {
     @EnabledIf("com.game.scene.world.CurrentMapNavigationTest#yuexiDataPresent")
     void 月汐湾场景3可归队到码头但停在海上被拒绝_旧版场景3仍保留范围规则() {
         Path root = CurrentMapNavigationTest.navigationRoot();
-        Vec3 ocean = new Vec3(179.0, 337.5, 0);
+        Vec3 ocean = new Vec3(138.8125, 226.5625, 0);
         Fixture yuexi = enter(3, CurrentMapNavigation.loadYuexi(root));
         assertThat(yuexi.world.teleportWithinScene(yuexi.player, ocean, null, ADMIN)).isEqualTo(INVALID_TARGET);
         assertThat(yuexi.sink.to(1, 11)).isEmpty();
-        Vec3 dock = new Vec3(197.5, 263.75, 0.05);
+        Vec3 dock = new Vec3(169.75, 181.25, 0.05);
         assertThat(yuexi.world.teleportWithinScene(yuexi.player, dock, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
         assertThat(yuexi.player.position()).isEqualTo(new Vec3(dock.x(), dock.y(), 0));
     }
