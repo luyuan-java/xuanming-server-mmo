@@ -221,6 +221,42 @@ class CurrentMapNavigationTest {
         assertThat(map08200.isWalkable(map08200.spawn())).isTrue();
         assertThat(map08200.isWalkable(new Vec3(98.25, 96.25, 0))).isTrue();
         assertThat(map08200.isWalkable(new Vec3(60.25, 188.25, 0))).isFalse();
+
+        CurrentMapNavigation taoliu = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.TAOLIU_FOREST_FOLDER, 25);
+        assertThat(taoliu.isWalkable(taoliu.spawn())).isTrue();
+        assertThat(taoliu.isWalkable(new Vec3(92.875, 68.125, 0))).isTrue();
+        assertThat(taoliu.isWalkable(new Vec3(70.375, 71.25, 0))).isFalse();
+
+        CurrentMapNavigation map01007 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP01007_FOLDER, 1007);
+        assertThat(map01007.isWalkable(map01007.spawn())).isTrue();
+        assertThat(map01007.isWalkable(new Vec3(79.625, 120.0, 0))).isTrue();
+        assertThat(map01007.isWalkable(new Vec3(75.25, 92.1875, 0))).isFalse();
+
+        CurrentMapNavigation map5000 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP5000_FOLDER, 5000);
+        assertThat(map5000.isWalkable(map5000.spawn())).isTrue();
+        assertThat(map5000.isWalkable(new Vec3(135.74906800000002, 178.740156, 0))).isTrue();
+        assertThat(map5000.isWalkable(new Vec3(90.58906800000001, 58.530184, 0))).isFalse();
+
+        CurrentMapNavigation map09000 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP09000_FOLDER, 9000);
+        assertThat(map09000.isWalkable(map09000.spawn())).isTrue();
+        assertThat(map09000.isWalkable(new Vec3(288.0, 269.0, 0))).isTrue();
+        assertThat(map09000.isWalkable(new Vec3(272.0, 83.00000000000001, 0))).isFalse();
+
+        CurrentMapNavigation map15000 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP15000_FOLDER, 15000);
+        assertThat(map15000.isWalkable(map15000.spawn())).isTrue();
+        assertThat(map15000.isWalkable(new Vec3(57.1875, 41.875, 0))).isTrue();
+        assertThat(map15000.isWalkable(new Vec3(128.75, 75.0, 0))).isFalse();
+
+        CurrentMapNavigation map23007 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP23007_FOLDER, 23007);
+        assertThat(map23007.isWalkable(map23007.spawn())).isTrue();
+        assertThat(map23007.isWalkable(new Vec3(116.875, 72.5, 0))).isTrue();
+        assertThat(map23007.isWalkable(new Vec3(44.375, 130.625, 0))).isFalse();
     }
 
     @Test

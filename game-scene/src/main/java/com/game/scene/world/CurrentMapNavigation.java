@@ -18,8 +18,7 @@ import java.util.Optional;
 
 /** 与客户端共用的保守矩形栅格。服务器 (x,y,z) = Unity (z,x,y)。 */
 public final class CurrentMapNavigation implements SceneNavigation {
-    private static final String YUEXI_REVISION = "yuexi-bay-20261115";
-    private static final String YUEXI_SOURCE_SHA = "937b4f83a5210ee3d24e881638708db287c9ef63a1fb480ded30faa3b11a138b";
+    private static final String YUEXI_REVISION = "yuexi-hd8x-20261128-v001";
     static final String YUEXI_FOLDER = "village/" + YUEXI_REVISION;
     static final String BIYUAN_FOLDER = "biyuan-water-palace/biyuan-body-20261127-v2";
     static final String BAJING_FOLDER = "island/bajing-continuous-20261127-v001";
@@ -44,9 +43,15 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String XUANYUAN_TOMB_F3_FOLDER = "xuanyuan-tomb-f3/xuanyuan-tomb-f3-20261128-v003";
     static final String BEIHAI_BEACH_FOLDER = "beihai-beach/beihai-beach-20261128-v001";
     static final String WUMING_TOWN_FOLDER = "wuming-town/wuming-town-20261128-hd8";
+    static final String TAOLIU_FOREST_FOLDER = "taoliu-forest/taoliu-forest-20261128-hd8";
+    static final String MAP01007_FOLDER = "map01007/pc01007-hd8-20261128";
+    static final String MAP5000_FOLDER = "map5000/streetplazav002";
     static final String MAP08000_FOLDER = "map08000/pc08000-taiji-20261129-v001";
     static final String MAP08200_FOLDER = "map08200/pc08200-hd8-20261128";
+    static final String MAP09000_FOLDER = "map09000/historical-shoreline-v006";
+    static final String MAP15000_FOLDER = "map15000/pc15000-hd4x-20261128";
     static final String MAP19000_FOLDER = "map19000/pc19000-hd8-20261128";
+    static final String MAP23007_FOLDER = "map23007/pc23007-hd8-20261128-v002";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;
@@ -62,44 +67,19 @@ public final class CurrentMapNavigation implements SceneNavigation {
         this(mask, spawn, RESOLUTION, RESOLUTION, CELL_SIZE, 50, 0, 50, 0, 350, 300);
     }
 
-    /** 场景 3 只有引用正式版本化资源路径时才切换到月汐湾矩形栅格。 */
+    /** 场景 3 只有引用正式版本化资源路径时才切换到月汐湾矩形栅格（单连通域校验）。 */
     static CurrentMapNavigation loadYuexi(Path root) {
-        Path folder = root.resolve(YUEXI_FOLDER);
-        try {
-            byte[] sourceBytes = Files.readAllBytes(folder.resolve("source.json"));
-            if (!YUEXI_SOURCE_SHA.equals(sha256(sourceBytes))) {
-                throw new IllegalArgumentException("月汐湾 source.json SHA256 不匹配正式交接: " + folder);
-            }
-            JsonNode source = new ObjectMapper().readTree(sourceBytes);
-            if (!source.path("schemaVersion").isIntegralNumber() || source.path("schemaVersion").intValue() != 2
-                    || !source.path("sceneId").isIntegralNumber() || source.path("sceneId").intValue() != 3
-                    || !"village".equals(source.path("key").asText())
-                    || !YUEXI_REVISION.equals(source.path("revision").asText())
-                    || !"base64-msb-first-row-major-top-to-bottom".equals(source.path("maskEncoding").asText())
-                    || !rectangleEquals(source.path("worldRect"), 0, 0, 384, 320)
-                    || !rectangleEquals(source.path("effectiveWorldRect"), 0, 0, 320, 320)
-                    || coordinate(source, "cellSize") != 1.0) {
-                throw new IllegalArgumentException("月汐湾导航身份或世界矩形不一致: " + folder);
-            }
-            CurrentMapNavigation map = loadRectangular(source, Files.readAllBytes(folder.resolve("walkmask.txt")), folder);
-            int count = 0;
-            for (int row = 0; row < map.rows; row++) {
-                for (int col = 0; col < map.columns; col++) {
-                    if (!map.cell(col, row)) continue;
-                    int label = map.connectedDomains[row * map.columns + col];
-                    if (label != 1) {
-                        throw new IllegalArgumentException("月汐湾导航含有效范围外或与出生点断开的可走格: " + folder);
-                    }
-                    count++;
+        CurrentMapNavigation map = loadVersionedCurrentMap(root, YUEXI_FOLDER, 3);
+        for (int row = 0; row < map.rows; row++) {
+            for (int col = 0; col < map.columns; col++) {
+                if (!map.cell(col, row)) continue;
+                int label = map.connectedDomains[row * map.columns + col];
+                if (label != 1) {
+                    throw new IllegalArgumentException("月汐湾导航含有效范围外或与出生点断开的可走格: " + root.resolve(YUEXI_FOLDER));
                 }
             }
-            if (count != positiveInteger(source, "walkableCellCount")) {
-                throw new IllegalArgumentException("月汐湾可走格计数不一致: " + folder);
-            }
-            return map;
-        } catch (IOException e) {
-            throw new UncheckedIOException("读取月汐湾导航失败: " + folder, e);
         }
+        return map;
     }
 
     /** 通用 schemaVersion=2 版本化主世界导航包（如场景 5 碧渊水宫）；校验 sceneId / key / revision 与位图 SHA256。 */
