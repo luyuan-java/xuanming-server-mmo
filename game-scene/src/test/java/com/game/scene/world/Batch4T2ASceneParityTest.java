@@ -328,7 +328,8 @@ class Batch4T2ASceneParityTest {
         assertThat(p.battleReservations().has(404L)).as("他局预留不受影响").isTrue();
         assertThat(p.mailOutbox().entries()).singleElement().satisfies(mail -> {
             assertThat(mail.getSource()).isEqualTo(PlayerMailOutbox.SOURCE_BATTLE_OVERFLOW);
-            assertThat(mail.getTitle()).isEqualTo("战斗奖励");
+            assertThat(mail.getTitle()).isEqualTo(com.game.localization.ServerTextIds.encode(
+                    com.game.localization.ServerTextIds.SERVER_MAIL_BATTLE_OVERFLOW_TITLE));
             assertThat(mail.getItemsList()).singleElement().satisfies(it -> {
                 assertThat(it.getConfigId()).isEqualTo(equipId);
                 assertThat(it.getCount()).isEqualTo(1L);

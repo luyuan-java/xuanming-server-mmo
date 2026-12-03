@@ -4,6 +4,7 @@ import com.game.api.DubboGroups;
 import com.game.api.MailAdminService;
 import com.game.common.deadline.Deadline;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
+import com.game.localization.ServerTextIds;
 import com.game.proto.mail.MailAttachments;
 import com.game.proto.mail.SendMailRequest;
 import java.util.concurrent.*;
@@ -109,8 +110,8 @@ public final class RankRewardWorker implements SmartLifecycle, AutoCloseable {
                                   .setRequestId(reward.id())
                                   .setExpireMs(expireMs)
                                   .setRecipientPlayerId(reward.player())
-                                  .setTitle("排行榜结算奖励")
-                                  .setBody("本次结算名次：" + Long.toUnsignedString(reward.rank()))
+                                  .setTitle(ServerTextIds.encode(ServerTextIds.SERVER_MAIL_RANK_REWARD_TITLE))
+                                  .setBody(ServerTextIds.encode(ServerTextIds.SERVER_MAIL_RANK_REWARD_BODY))
                                   .setAttachments(MailAttachments.parseFrom(reward.attachments()))
                                   .build();
             var signed = ServiceCallSignatures.sign(MailAdminService.PERSONAL_METHOD, request, "rank", secret, now);

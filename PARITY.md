@@ -1,5 +1,11 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-03 全链路多语言本地化体系（一期客户端 270 脚本批量清理 + 二期 46 张配置表与服务端系统邮件/全服公告跨端令牌）
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **多语言权威源表 + 按语种独立 `.pb` 包 + 跨端系统邮件/公告 `@@i18n:` 令牌协议**：<br>① `data/localization/` 落地 `UiText.xlsx`、`UiText_{Game,Ui,WorldAndCore}.xlsx`、`ServerText.xlsx`、`TipText.xlsx` 与 `TableText.xlsx`（总计 8,672 条 UI/服务端文案 + 624 条 Tip + 46 张非空业务配置表 1,797 单元格，永久 ID 台账 `state/localization/uitext_ids.json` 防复用）；<br>② 导表器同步生成客户端 `UiTextIds.cs` / `UiLanguageCatalog.cs` / `LocalePack.cs` / `TableLocalizationApplier.cs` 与服务端 `go/shared/localization/server_text_ids.go`、`cpp/generated/localization/server_text_ids.h`、`ServerTextIds.java`；<br>③ 服务端系统公告与系统邮件统一编码为确定性 `@@i18n:<id>\|args` 或 `@@i18n:tbl:<Table>:<RowId>:<Field>` 令牌（零 DB DDL 迁移、100% 兼容旧纯文本），客户端仅在可信通道（系统邮件、`Sender=0`/系统频道公告）展开，普通玩家聊天严禁展开防伪造。 | **C++ / Go**：`localization_gen.py`（支持 `--localization-only`）、`go/chat/internal/authority/system_notice.go`、`go/rank/internal/reward/worker.go`、`go/match/internal/tournament/catalog.go`、`cpp/libs/services/scene/player/system/player_mail_outbox.{h,cpp}`；验证：`test_localization_gen.py` **12/12 PASS**、C++ 两项静态守卫 **26/26 OK**、Go `chat` 系统公告 / `rank/reward` / `match/tournament` 单测全绿。<br>**Unity 客户端**：`UiLocalizationStore` / `UiText` / `ClientLocalizationBootstrap`（App 同步 + WebGL2/Android 单线程协程 + `SwitchToNextLanguage`）/ `LocalizedTmpText` / `TableLocalizationApplier`，通过 Roslyn AST 工具（`tools/LocalizationExtractor.cs`）安全重写 270 个业务/UI 脚本中的 10,625 处硬编码中文（跳过 21 个并发 WIP 文件与 `App/` 调试工具），接入 `BattleUiRoot`/`MailUiRoot`/`SocialUiRoot` 运行期热刷新；验证：`sync_tables.ps1` OK、`client_compile_check.ps1` **852/852 0 错**、`run_localization_tests.ps1`（含合规扫描与配置表/邮件/公告双语切换）与 `run_activity_tests.ps1`（30/30）全绿。 | **Java 已对齐**：`game-common` 新增 `com.game.localization.ServerTextIds`，对齐 `game-chat`（`SystemWorldNoticeTemplates`）、`game-rank`（`RankRewardWorker`）与 `game-scene`（`PlayerMailOutboxService`）的 `@@i18n:` 令牌输出并更新对应单测；17/17 相关模块构建通过，`SystemWorldNoticeTest`（2/2）与 `Batch4T2ASceneParityTest`（5/5）全绿。<br>**Python 服务端**：暂未托管聊天/邮件/排行榜系统发信路径，无需额外适配。 | 已对齐（C++/Go/Java/Unity 全链路实测全绿） |
+
 ## 2026-12-02 全量剩余 24 包收口接入（18 张既有在线图高清升级 + 6 张新图四仓联调；配表 `v138`，54 张在线大世界地图）
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |

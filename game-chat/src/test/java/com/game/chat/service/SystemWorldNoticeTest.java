@@ -2,11 +2,12 @@ package com.game.chat.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.localization.ServerTextIds;
 import com.game.proto.chat.PublishSystemWorldNoticeRequest;
 import com.game.proto.chat.SystemWorldNoticeTemplate;
 import org.junit.jupiter.api.Test;
 
-/** 天墉生死状一期系统世界播报模板与合规校验单测。 */
+/** 天墉生死状一期系统世界播报多语言令牌模板与合规校验单测。 */
 class SystemWorldNoticeTest {
 
     @Test
@@ -31,10 +32,20 @@ class SystemWorldNoticeTest {
                     .setTeamSize(3)
                     .build());
             assertThat(rendered).isNotBlank();
+            assertThat(rendered).startsWith(ServerTextIds.WIRE_TOKEN_PREFIX);
             assertThat(rendered).doesNotContain("\n").doesNotContain("\r").doesNotContain("\t");
             assertThat(rendered).contains("清风道人").contains("墨渊剑修");
             assertThat(rendered).doesNotContain("杀人").doesNotContain("强杀").doesNotContain("监狱").doesNotContain("认怂");
         }
+        String goldTeam = SystemWorldNoticeTemplates.render(PublishSystemWorldNoticeRequest.newBuilder()
+                .setNoticeId("jh_duel:7001:start")
+                .setTemplateId(SystemWorldNoticeTemplate.SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_START_GOLD)
+                .setActorAName("青风")
+                .setActorBName("墨渊")
+                .setTeamSize(3)
+                .build());
+        assertThat(goldTeam).isEqualTo(ServerTextIds.encode(
+                ServerTextIds.SERVER_NOTICE_JIANGHU_DUEL_START_GOLD_TEAM, "青风", "墨渊", "3", "3"));
     }
 
     @Test

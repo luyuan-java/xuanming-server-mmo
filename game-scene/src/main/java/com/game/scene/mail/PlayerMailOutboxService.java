@@ -1,5 +1,6 @@
 package com.game.scene.mail;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.MailOutboxCurrencyState;
 import com.game.player.store.state.MailOutboxEntryState;
 import com.game.player.store.state.PlayerState;
@@ -162,8 +163,8 @@ public final class PlayerMailOutboxService {
                     .setSourceId(battleId)
                     .setCreatedMs(nowMs)
                     .setRecipientPlayerId(player.playerId())
-                    .setTitle("战斗奖励")
-                    .setBody("您的背包与临时格已满，本场战斗掉落奖励已随邮件发放，请腾出背包空位后及时领取。")
+                    .setTitle(ServerTextIds.encode(ServerTextIds.SERVER_MAIL_BATTLE_OVERFLOW_TITLE))
+                    .setBody(ServerTextIds.encode(ServerTextIds.SERVER_MAIL_BATTLE_OVERFLOW_BODY))
                     .addAllItems(chunks.get(i))
                     .build();
             if (!player.mailOutbox().append(entry)) {
