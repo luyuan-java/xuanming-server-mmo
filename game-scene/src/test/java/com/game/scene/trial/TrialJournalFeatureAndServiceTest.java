@@ -94,7 +94,7 @@ class TrialJournalFeatureAndServiceTest {
                         .setInitialHumanCount(1)
                         .setSelfOrPetEverDied(false)
                         .setBossGuardHealTotal(0L)
-                        .setUsedPetTableId(1)
+                        .setUsedPetTableId(6)
                         .addUsedArtifactEffectIds(5)
                         .addUsedArtifactEffectIds(1)
                         .setUsedSeasonSealId(101))
@@ -134,7 +134,7 @@ class TrialJournalFeatureAndServiceTest {
                         .setSeasonId(0)
                         .setInitialHumanCount(2)
                         .addTeammateNames("明心道友")
-                        .setUsedPetTableId(2))
+                        .setUsedPetTableId(12))
                 .build();
         f.deliver(coopWin);
         f.drain();

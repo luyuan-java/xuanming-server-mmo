@@ -57,7 +57,7 @@ import org.slf4j.LoggerFactory;
  * 金币越界、掉落改投临时格 / 丢失、抽取次序、三类流水、账本淘汰、某一步出错时其余照做、a–d 返回不登记账本、可应用闸是各内部闸的超集、
  * 战斗冻结还挂着时照常应用。「恰好一次」（重复、重登、落盘销账）在 {@code SettlementApplyTest}。
  *
- * <p>全部用正式配表：新号（职业 3、1 级）气血上限 550 / 法力上限 840；灵狐（种类 1，1 级、资质取基准）442 / 830，石灵（种类 2，P04 一重气血 +15%）853 / 350；
+ * <p>全部用正式配表：新号（职业 3、1 级）气血上限 550 / 法力上限 840；绛铃（种类 6，1 级、资质取基准）442 / 830，苍嶂麟（种类 12，1 级、资质取基准）442 / 830；
  * 物品 10 / 11 可叠加 999 且是战斗道具，3 不可叠加；人物背包 100 格、临时格 200 格；任务 7 = 击杀 1 号怪 8 次、完成后自动接任务 8（击杀 1 号怪 9 次）。
  * 配表同步后这些值变了，下面的断言会指出要重看。
  */
@@ -105,7 +105,7 @@ class SettlementApplyValuesTest {
     }
 
     /**
-     * 除金币外每一步都会改状态的结算（配 {@link #withPets()}、背包里 5 瓶 {@link #POTION}、接了任务 7 的玩家）：气血 80 / 法力 20、灵狐回写成 300 / 200、
+     * 除金币外每一步都会改状态的结算（配 {@link #withPets()}、背包里 5 瓶 {@link #POTION}、接了任务 7 的玩家）：气血 80 / 法力 20、绛铃回写成 300 / 200、
      * 消耗 2 瓶药、掉落 3 个、击杀 2 只 1 号怪。金币由用例自己加。
      */
     private static BattleSettlementData.Builder loaded(long battleId) {
@@ -143,11 +143,11 @@ class SettlementApplyValuesTest {
         return bag.addItems(stack(1_099, DROP, 990, 99, BagType.INVENTORY));
     }
 
-    /** 两只宝宝：灵狐（出战，100 / 50）、石灵（200 / 60）。 */
+    /** 两只宝宝：绛铃（出战，100 / 50）、苍嶂麟（200 / 60）。 */
     private static PlayerState.Builder withPets() {
         return PlayerState.newBuilder().setPets(PetState.newBuilder().setActivePetId(FOX)
-                .addPets(PetEntry.newBuilder().setPetId(FOX).setPetTableId(1).setLevel(1).setHealth(100).setMana(50))
-                .addPets(PetEntry.newBuilder().setPetId(GOLEM).setPetTableId(2).setLevel(1).setHealth(200).setMana(60)));
+                .addPets(PetEntry.newBuilder().setPetId(FOX).setPetTableId(6).setLevel(1).setHealth(100).setMana(50))
+                .addPets(PetEntry.newBuilder().setPetId(GOLEM).setPetTableId(12).setLevel(1).setHealth(200).setMana(60)));
     }
 
     private Result apply(ScenePlayer player, BattleSettlementData settlement) {
@@ -281,8 +281,8 @@ class SettlementApplyValuesTest {
         Result result = apply(player, plain(X).addPets(pet(FOX, 9_999, 9_999, false)).addPets(pet(GOLEM, 5, 3, false)).build());
 
         assertThat(result).isEqualTo(Result.APPLIED);
-        assertThat(fox.health()).as("灵狐气血上限 442").isEqualTo(442);
-        assertThat(fox.mana()).as("灵狐法力上限 830").isEqualTo(830);
+        assertThat(fox.health()).as("绛铃气血上限 442").isEqualTo(442);
+        assertThat(fox.mana()).as("绛铃法力上限 830").isEqualTo(830);
         assertThat(golem.health()).isEqualTo(5);
         assertThat(golem.mana()).isEqualTo(3);
     }
@@ -299,8 +299,8 @@ class SettlementApplyValuesTest {
         assertThat(result).isEqualTo(Result.APPLIED);
         assertThat(fox.health()).as("is_dead：气血回到上限").isEqualTo(442);
         assertThat(fox.mana()).as("法力也回到上限").isEqualTo(830);
-        assertThat(golem.health()).as("气血 0：回到 P04 生效后的气血上限").isEqualTo(853);
-        assertThat(golem.mana()).isEqualTo(350);
+        assertThat(golem.health()).as("气血 0：回到 P04 生效后的气血上限").isEqualTo(442);
+        assertThat(golem.mana()).isEqualTo(830);
         assertThat(f.pets.buildBattleSnapshot(player)).as("回满后下一场能带进战斗").hasSize(1);
     }
 
@@ -339,8 +339,8 @@ class SettlementApplyValuesTest {
         assertThat(pets).extracting(PetInfo::getPetId).containsExactly(FOX, GOLEM);
         assertThat(pets.get(0).getDerived().getHealth()).isEqualTo(300);
         assertThat(pets.get(0).getDerived().getMana()).isEqualTo(200);
-        assertThat(pets.get(1).getDerived().getHealth()).as("阵亡的石灵已回满").isEqualTo(853);
-        assertThat(pets.get(1).getDerived().getMana()).isEqualTo(350);
+        assertThat(pets.get(1).getDerived().getHealth()).as("阵亡的苍嶂麟已回满").isEqualTo(442);
+        assertThat(pets.get(1).getDerived().getMana()).isEqualTo(830);
         BattleEndS2C end = f.battleEnds(player).get(0);
         assertThat(end.getBattleId()).isEqualTo(X);
         assertThat(end.getOutcome()).isEqualTo(settlement.getOutcome());
@@ -925,7 +925,7 @@ class SettlementApplyValuesTest {
         assertThat(player.attributes().mana()).isEqualTo(20);
         assertThat(player.pets().find(FOX).health()).as("宝宝回写").isEqualTo(300);
         assertThat(player.pets().find(FOX).mana()).isEqualTo(200);
-        assertThat(player.pets().find(GOLEM).health()).isEqualTo(853);
+        assertThat(player.pets().find(GOLEM).health()).isEqualTo(442);
         assertThat(f.gold(player)).isEqualTo(12);
         assertThat(inventory(player).total(POTION)).isEqualTo(3);
         assertThat(inventory(player).total(DROP)).isEqualTo(3);
@@ -939,7 +939,7 @@ class SettlementApplyValuesTest {
         var player = f.enter(SESSION, PLAYER);
         var before = BattleFixture.persistentState(player);
         var result = apply(player, vitals(X, 80, 20).setGoldGain(12)
-                .addCapturedPetTableIds(1).addCapturedPetTableIds(Integer.MAX_VALUE).build());
+                .addCapturedPetTableIds(6).addCapturedPetTableIds(Integer.MAX_VALUE).build());
         assertThat(result.outcome()).isEqualTo(Outcome.DEFERRED);
         assertThat(BattleFixture.persistentState(player)).isEqualTo(before);
     }
@@ -949,7 +949,7 @@ class SettlementApplyValuesTest {
         var player = f.enter(SESSION, PLAYER);
         var before = BattleFixture.persistentState(player);
         var settlement = vitals(X, 80, 20).setGoldGain(12);
-        for (int i = 0; i <= f.pets.availableCaptureSlots(player); ++i) settlement.addCapturedPetTableIds(1);
+        for (int i = 0; i <= f.pets.availableCaptureSlots(player); ++i) settlement.addCapturedPetTableIds(6);
         assertThat(apply(player, settlement.build()).outcome()).isEqualTo(Outcome.DEFERRED);
         assertThat(BattleFixture.persistentState(player)).isEqualTo(before);
     }
@@ -957,11 +957,11 @@ class SettlementApplyValuesTest {
     @Test
     void 捕获正常发放且重复结算保持同一实例() {
         var player = f.enter(SESSION, PLAYER);
-        var settlement = vitals(X, 80, 20).addCapturedPetTableIds(1).build();
+        var settlement = vitals(X, 80, 20).addCapturedPetTableIds(6).build();
         assertThat(apply(player, settlement)).isEqualTo(Result.APPLIED);
         var pets = player.pets().toState();
         assertThat(pets.getPetsList()).singleElement().satisfies(pet -> {
-            assertThat(pet.getPetTableId()).isEqualTo(1);
+            assertThat(pet.getPetTableId()).isEqualTo(6);
             assertThat(pet.getPetId()).isNotZero();
         });
         assertThat(apply(player, settlement)).isEqualTo(Result.ALREADY);

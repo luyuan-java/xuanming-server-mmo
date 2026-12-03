@@ -68,7 +68,7 @@ class TradeAssetReceiptTest {
     void 完整实例扣出及结果同存档_丢包重查_原ID到账_ACK后仍不重复应用() throws Exception {
         var item = BagItemState.newBuilder().setItemUuid(700).setConfigId(1).setStackSize(1).setPos(7).setAcquireSeq(9)
                 .setUnknownFields(extension("装备词条-强化-宝石-未来字段")).build();
-        var pet = PetEntry.newBuilder().setPetId(800).setPetTableId(1).setName("原宝宝").setLevel(10)
+        var pet = PetEntry.newBuilder().setPetId(800).setPetTableId(6).setName("原宝宝").setLevel(10)
                 .putAllocated(1, 7).putAptitude(2, 12000).setHealth(123).setMana(45).setCreatedAt(99)
                 .addSkillTableIds(100).setUnknownFields(extension("宝宝未来字段")).build();
         start(PlayerState.newBuilder().setBag(BagState.newBuilder().addItems(item)).setPets(PetState.newBuilder().addPets(pet)).build());

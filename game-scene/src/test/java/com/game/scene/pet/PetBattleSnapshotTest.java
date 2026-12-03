@@ -37,7 +37,7 @@ import org.junit.jupiter.api.Test;
  *   <li>种类 52「无蓝兽」：初值 气血 100 / 法力 0 / 速度 10——法力上限算出来是 0。</li>
  * </ul>
  * 5 级、401 维度加了 1 点的宝宝：维度值 2 × 5 + 1 = 11 → 气血上限 133、物伤 44、法伤 55、速度 76、防御 77。
- * 正式配表（灵狐）另有一条，钉住与面板同一套现算口径。
+ * 正式配表（绛铃）另有一条，钉住与面板同一套现算口径。
  */
 class PetBattleSnapshotTest {
 
@@ -51,7 +51,7 @@ class PetBattleSnapshotTest {
 
     private static final PetTables SYNTHETIC = synthetic(true);
 
-    /** 闭区间随机恒取下限：灵狐（种类 1）的资质 = 8000 / 10000 / 7000 / 11000。 */
+    /** 闭区间随机恒取下限：绛铃（种类 6）的资质 = 8000 / 10000 / 7000 / 11000。 */
     private static final RandomGenerator LOWEST = new RandomGenerator() {
         @Override
         public long nextLong() {
@@ -342,29 +342,29 @@ class PetBattleSnapshotTest {
     }
 
     /**
-     * 正式配表：GM 发放的灵狐（1 级，资质取区间下限 8000 / 10000 / 7000 / 11000）出战后的快照，数值与面板（{@code PetServiceTest}）同一套现算口径：
+     * 正式配表：GM 发放的绛铃（1 级，资质取区间下限 8000 / 10000 / 7000 / 11000）出战后的快照，数值与面板（{@code PetServiceTest}）同一套现算口径：
      * 气血上限 400 + 42 × 0.8 = 433、法力上限 800 + 30 = 830、物伤 40 × 0.7 = 28、法伤 33、速度 144 + 30 × 1.1 = 177、防御 45 × 0.8 = 36。
      */
     @Test
-    void 正式配表_发放并出战的灵狐_满血满蓝_数值同面板口径() {
+    void 正式配表_发放并出战的绛铃_满血满蓝_数值同面板口径() {
         PetService service = service(real);
         ScenePlayer player = WorldTestAccess.player(PLAYER);
         service.initializeOnLoad(player);
-        PetService.Grant grant = service.grant(player, 1);
+        PetService.Grant grant = service.grant(player, PetService.STARTER_PET_TABLE_ID);
         assertThat(grant.tip()).isZero();
         assertThat(service.buildBattleSnapshot(player)).as("发放不等于出战").isEmpty();
         assertThat(service.summon(player, grant.petId())).isZero();
 
         List<BattlePetSnapshot> snapshots = service.buildBattleSnapshot(player);
 
-        // 正式表 4aaf5e646e 起灵狐携带技能换成 10006；条目已启用但未投点：培养效果各方向都在、全为 0
+        // 正式表绛铃携带技能 10006；条目已启用但未投点：培养效果各方向都在、全为 0
         assertThat(snapshots).hasSize(1);
         BattlePetSnapshot snapshot = snapshots.getFirst();
         assertThat(snapshot.toBuilder().clearPetCultivation().build()).isEqualTo(BattlePetSnapshot.newBuilder()
                 .setPetId(grant.petId())
                 .setOwnerPlayerId(PLAYER)
-                .setPetName("灵狐")
-                .setPetTableId(1)
+                .setPetName("绛铃")
+                .setPetTableId(PetService.STARTER_PET_TABLE_ID)
                 .setLevel(1)
                 .setBaseAttributes(vitals(433, 830, 177))
                 .setMaxHealth(433)

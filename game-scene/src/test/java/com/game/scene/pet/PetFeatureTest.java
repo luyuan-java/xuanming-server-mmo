@@ -123,7 +123,7 @@ class PetFeatureTest {
         start(RunMode.DEV, null);
         assertThat(list().getPetsList()).isEmpty();
 
-        GmGrantPetResponse granted = grant(1);
+        GmGrantPetResponse granted = grant(6);
 
         assertThat(granted.getErrorMessage().getId()).isZero();
         assertThat(granted.getPetId()).isNotZero();
@@ -141,14 +141,14 @@ class PetFeatureTest {
     @Test
     void 生产模式_GM发放在分发入口回1006() throws Exception {
         start(RunMode.PROD, null);
-        assertThat(grant(1).getErrorMessage().getId()).isEqualTo(1006);
+        assertThat(grant(6).getErrorMessage().getId()).isEqualTo(1006);
         assertThat(list().getPetsList()).isEmpty();
     }
 
     @Test
     void 加点请求宝宝号0或没带维度回1005() throws Exception {
         start(RunMode.DEV, null);
-        long petId = grant(1).getPetId();
+        long petId = grant(6).getPetId();
         for (AllocatePetPointsRequest request : List.of(
                 AllocatePetPointsRequest.newBuilder().putAllocated(403, 1).build(),
                 AllocatePetPointsRequest.newBuilder().setPetId(petId).build())) {
@@ -161,7 +161,7 @@ class PetFeatureTest {
     @Test
     void 主人升级_先推170再推184再回175应答_宝宝跟着升级() throws Exception {
         start(RunMode.DEV, null);
-        long petId = grant(1).getPetId();
+        long petId = grant(6).getPetId();
 
         handler.onClientForward(LINK, forward("SceneAttributeClientPlayer", "GmSetPlayerLevel",
                 GmSetPlayerLevelRequest.newBuilder().setLevel(30).build()));
@@ -191,7 +191,7 @@ class PetFeatureTest {
     @Test
     void 宝宝随离场写回_重新进场列表原样() throws Exception {
         start(RunMode.DEV, null);
-        long petId = grant(1).getPetId();
+        long petId = grant(6).getPetId();
         SummonPetResponse summoned = SummonPetResponse.parseFrom(call(SERVICE, "SummonPet",
                 SummonPetRequest.newBuilder().setPetId(petId).build()).getSerializedMessage());
         assertThat(summoned.getErrorMessage().getId()).isZero();

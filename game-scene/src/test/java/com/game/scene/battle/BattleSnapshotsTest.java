@@ -147,7 +147,7 @@ class BattleSnapshotsTest {
     /** 整份快照逐字段：身份取玩家实例，气血法力取当前值，上限与攻防取派生属性，护甲 / 力量 / 暴击 / 抗性取本职业行的初值，stamina 0，buffs 恒空。 */
     @Test
     void 各字段来源_整份快照逐字段相等() {
-        BattlePetSnapshot pet = BattlePetSnapshot.newBuilder().setPetId(9_001).setOwnerPlayerId(PLAYER).setPetName("灵狐").build();
+        BattlePetSnapshot pet = BattlePetSnapshot.newBuilder().setPetId(9_001).setOwnerPlayerId(PLAYER).setPetName("绛铃").build();
 
         BattlePlayerSnapshot snapshot = BattleSnapshots.build(player(), tables(), List.of(pet), ROUTING);
 
@@ -197,7 +197,7 @@ class BattleSnapshotsTest {
 
     @Test
     void 宝宝列表原样带上_没有宝宝就是空表() {
-        BattlePetSnapshot pet = BattlePetSnapshot.newBuilder().setPetId(9_001).setOwnerPlayerId(PLAYER).setPetTableId(1)
+        BattlePetSnapshot pet = BattlePetSnapshot.newBuilder().setPetId(9_001).setOwnerPlayerId(PLAYER).setPetTableId(6)
                 .addSkillTableIds(5).build();
 
         assertThat(BattleSnapshots.build(player(), tables(), List.of(pet), ROUTING).getPetsList()).containsExactly(pet);
@@ -481,7 +481,7 @@ class BattleSnapshotsTest {
                         .addItems(stack(504, 10, 4, 3, BagType.INVENTORY))
                         .addItems(stack(505, 10, 50, 0, BagType.TEMPORARY)))
                 .setPets(PetState.newBuilder().setActivePetId(9_001)
-                        .addPets(PetEntry.newBuilder().setPetId(9_001).setPetTableId(1).setLevel(1).setHealth(100).setMana(50)))
+                        .addPets(PetEntry.newBuilder().setPetId(9_001).setPetTableId(6).setLevel(1).setHealth(100).setMana(50)))
                 .build();
         f.enter(SESSION, PLAYER, state);
 
@@ -491,8 +491,8 @@ class BattleSnapshotsTest {
         assertThat(snapshot.getPetsList()).singleElement().satisfies(pet -> {
             assertThat(pet.getPetId()).isEqualTo(9_001);
             assertThat(pet.getOwnerPlayerId()).isEqualTo(PLAYER);
-            assertThat(pet.getPetTableId()).isEqualTo(1);
-            assertThat(pet.getPetName()).isEqualTo("灵狐");
+            assertThat(pet.getPetTableId()).isEqualTo(6);
+            assertThat(pet.getPetName()).isEqualTo("绛铃");
         });
     }
 }

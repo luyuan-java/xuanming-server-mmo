@@ -58,7 +58,7 @@ import org.junit.jupiter.api.Test;
  * <ul>
  *   <li>第 11 代持久字段 4 个新增允许扩张类型的领域 {@code restore -> modify -> toState} 未知字段往返证据；</li>
  *   <li>{@code BagItem.bound} 绑定分堆隔离、整理不跨绑定合堆、优先扣绑定、纯可交易扣减与资产托管绑定拦截；</li>
- *   <li>起步首宠灵狐一次性发放（新号发并出战、重复进入不重发、已有宠老号只置位）；</li>
+ *   <li>起步首宠绛铃一次性发放（新号发并出战、重复进入不重发、已有宠老号只置位）；</li>
  *   <li>正式人宠会武走本人真实养成 vs 免费预设娱乐场走 3×3 预设 + 困难首领试炼准入门禁与普通首通持久解锁。</li>
  * </ul>
  */
@@ -180,7 +180,7 @@ class CoreGameplayLoopParityTest {
     }
 
     @Test
-    void 起步灵狐新号一次性发放并出战_老号已有宠仅置位不补发() {
+    void 起步绛铃新号一次性发放并出战_老号已有宠仅置位不补发() {
         AtomicLong seq = new AtomicLong(20_000L);
         ItemGuids guids = count -> {
             long[] out = new long[count];
@@ -191,7 +191,7 @@ class CoreGameplayLoopParityTest {
         CurrencyService currency = new CurrencyService(AssetAudit.log());
         PetService petService = new PetService(petTables, currency, guids, SceneClock.SYSTEM, new Random(7), metrics);
 
-        // 新号无宠：首次发 1 只灵狐(id=1)并自动出战；再调用或召回后永不重发
+        // 新号无宠：首次发 1 只绛铃(id=6)并自动出战；再调用或召回后永不重发
         ScenePlayer newbie = WorldTestAccess.player(201L, 1, 1, "新人", 1, List.of(), "acc1", PlayerState.getDefaultInstance());
         petService.initializeOnLoad(newbie);
         assertThat(petService.ensureStarterPetGranted(newbie)).isEqualTo(PetService.StarterGrantResult.GRANTED);

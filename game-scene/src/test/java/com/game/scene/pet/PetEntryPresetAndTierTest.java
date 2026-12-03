@@ -28,7 +28,7 @@ class PetEntryPresetAndTierTest {
     void 三套条目方案切换保留各自槽位_重放幂等且跨请求复用键拒绝() {
         BattleFixture f = new BattleFixture();
         ScenePlayer player = f.enter(11, 1001);
-        long petId = f.pets.grant(player, 1).petId();
+        long petId = f.pets.grant(player, PetService.STARTER_PET_TABLE_ID).petId();
         int configVersion = BattleFixture.CONFIG.petRule().all().getFirst().getEntryConfigVersion();
 
         // 在方案 1 保存 503=6 点。
@@ -100,7 +100,7 @@ class PetEntryPresetAndTierTest {
         var tier1 = BattleFixture.CONFIG.petTier().all().stream().filter(t -> t.getId() == 1).findFirst().orElseThrow();
         int minLevel = Math.max(60, tier1.getAscendMinPetLevel());
         assertThat(f.attributes.gmSetLevel(player, minLevel)).isZero();
-        long petId = f.pets.grant(player, 1).petId();
+        long petId = f.pets.grant(player, PetService.STARTER_PET_TABLE_ID).petId();
         assertThat(f.currency.add(player, Wallet.GOLD, 1_000, Reason.GM_GRANT).ok()).isTrue();
 
         // 缺材料时预览提示 kPetTierMaterialNotEnough，发起突破拒绝且不扣银两。
@@ -157,8 +157,8 @@ class PetEntryPresetAndTierTest {
     void 备用宝宝快照排除首发并满状态生成_未知字段随预设往返保留() {
         BattleFixture f = new BattleFixture();
         ScenePlayer player = f.enter(11, 1001);
-        long pet1 = f.pets.grant(player, 1).petId();
-        long pet2 = f.pets.grant(player, 1).petId();
+        long pet1 = f.pets.grant(player, PetService.STARTER_PET_TABLE_ID).petId();
+        long pet2 = f.pets.grant(player, PetService.STARTER_PET_TABLE_ID).petId();
         player.pets().find(pet2).setHealth(0); // 正式论剑备战 fullResources=true 允许满血满蓝出场
         List<BattlePetSnapshot> standby = f.pets.buildStandbyBattleSnapshots(player, pet1, 5, true);
         assertThat(standby).singleElement().satisfies(snap -> {
@@ -170,7 +170,7 @@ class PetEntryPresetAndTierTest {
         UnknownFieldSet extra = UnknownFieldSet.newBuilder()
                 .addField(99, UnknownFieldSet.Field.newBuilder().addVarint(777L).build()).build();
         PetState state = PetState.newBuilder()
-                .addPets(PetEntry.newBuilder().setPetId(10L).setPetTableId(1).setLevel(1)
+                .addPets(PetEntry.newBuilder().setPetId(10L).setPetTableId(PetService.STARTER_PET_TABLE_ID).setLevel(1)
                         .addEntryPresets(PetEntryPresetState.newBuilder().setSlotId(1).setTag(2).setUnknownFields(extra)))
                 .build();
         PetState roundTrip = PlayerPets.restore(state).toState();

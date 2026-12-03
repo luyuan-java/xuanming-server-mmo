@@ -186,8 +186,8 @@ class FestivalBeastFeatureAndServiceTest {
                 .isEqualTo(PlayerActivityEntryKind.PLAYER_ACTIVITY_ENTRY_FESTIVAL_BEAST);
 
         // 发放两只普通宠，第一只出战但 0 血倒地 → PET_DEAD；1 血存活 → 允许进入
-        long pet1Id = f.pets.grant(p, 1).petId();
-        long pet2Id = f.pets.grant(p, 2).petId();
+        long pet1Id = f.pets.grant(p, 6).petId();
+        long pet2Id = f.pets.grant(p, 12).petId();
         assertThat(f.pets.summon(p, pet1Id)).isZero();
         Pet pet1 = p.pets().find(pet1Id);
         pet1.setHealth(0L);
@@ -287,8 +287,9 @@ class FestivalBeastFeatureAndServiceTest {
         // 填满普通携带格（测试结束后验证专属神兽不受普通格满阻断）
         int normalCap = (int) f.pets.transferCapacity();
         long activePetId = 0L;
+        int[] activePetKinds = {6, 8, 12};
         for (int i = 0; i < normalCap; i++) {
-            long id = f.pets.grant(p, (i % 3) + 1).petId();
+            long id = f.pets.grant(p, activePetKinds[i % activePetKinds.length]).petId();
             assertThat(id).isPositive();
             if (i == 0) {
                 activePetId = id;

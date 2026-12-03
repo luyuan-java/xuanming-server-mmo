@@ -73,7 +73,7 @@ class RollbackJobSqlTest {
         return PlayerState.newBuilder()
                 .setCurrency(CurrencyState.newBuilder().addBalances(1000).addBalances(0))
                 .setBag(BagState.newBuilder().addItems(item(1, 100, 5, 0)))
-                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(9001).setPetTableId(1).setLevel(3)))
+                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(9001).setPetTableId(6).setLevel(3)))
                 .setMission(MissionState.newBuilder().addCompletedIds(11))
                 .setFacing(Facing.newBuilder().setX(1))
                 .build();
@@ -84,8 +84,8 @@ class RollbackJobSqlTest {
         return PlayerState.newBuilder()
                 .setCurrency(CurrencyState.newBuilder().addBalances(1500).addBalances(20).addBlockedTypes(0))
                 .setBag(BagState.newBuilder().addItems(item(1, 100, 7, 0)).addItems(item(2, 200, 1, 1)))
-                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(9001).setPetTableId(1).setLevel(5))
-                        .addPets(PetEntry.newBuilder().setPetId(9002).setPetTableId(2)))
+                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(9001).setPetTableId(6).setLevel(5))
+                        .addPets(PetEntry.newBuilder().setPetId(9002).setPetTableId(12)))
                 .setMission(MissionState.newBuilder().addCompletedIds(11).addCompletedIds(12))
                 .build();
     }

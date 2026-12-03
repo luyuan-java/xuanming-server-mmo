@@ -94,7 +94,7 @@ class ClassSkillClientTest {
 
     @Test void 正式人物和宝宝目录分流_宝宝独占技能不串给角色_重登归属和扣款一致() throws Exception {
         var f = new Fixture(funded(), 1);
-        long petId = f.pets.grant(f.player(), 1).petId();
+        long petId = f.pets.grant(f.player(), 6).petId();
         f.handler.onClientForward(1, ClientForward.newBuilder().setSessionId(11).setPlayerId(7).setRequestId(42)
                 .setMessageId(77).setBody(ListSkillsRequest.newBuilder().setPetId(petId).build().toByteString()).build());
         var book = ListSkillsResponse.parseFrom(f.sink.to(1,11).getLast().getSerializedMessage());

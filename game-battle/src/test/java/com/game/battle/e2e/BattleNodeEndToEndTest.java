@@ -439,7 +439,7 @@ class BattleNodeEndToEndTest {
         var equipment = player.getEquipmentEffectsBuilder().setShieldCapacityBps(1000).setSupportSourcesComplete(true);
         equipment.addSupportSourcesBuilder().setItemId(501).setAffixId(1).setKind(1).setEffectKind(2)
                 .setName("护盾词条").setRawBonusBps(1000).setEffectiveBonusBps(1000);
-        var pet = player.addPetsBuilder().setOwnerPlayerId(owner).setPetId(41).setPetTableId(1).setLevel(30)
+        var pet = player.addPetsBuilder().setOwnerPlayerId(owner).setPetId(41).setPetTableId(6).setLevel(30)
                 .setMaxHealth(10000).setMaxMana(10000).setMagicAttack(100).putSkillRanks(11005, 1).addSkillTableIds(11005);
         pet.getBaseAttributesBuilder().setHealth(10000).setMana(10000).setSpeed(200);
         pet.getPetCultivationBuilder().setShieldCapacityBps(1000);

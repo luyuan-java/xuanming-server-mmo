@@ -261,7 +261,7 @@ class TurnBattleInvariantTest {
                             .setPetId(nextPetId)
                             .setOwnerPlayerId(r.nextBoolean() ? playerId : 0)
                             .setPetName("随机宝宝")
-                            .setPetTableId(1)
+                            .setPetTableId(6)
                             .setLevel(pick(r, 1, 10, 30))
                             .setMaxHealth(r.nextInt(3) == 0 ? 0 : petHealth + r.nextInt(100))
                             .setPhysicalAttack(r.nextInt(40))

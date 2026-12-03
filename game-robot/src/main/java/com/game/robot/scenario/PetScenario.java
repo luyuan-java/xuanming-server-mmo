@@ -48,8 +48,8 @@ import java.util.Optional;
  * 宝宝系统端到端（对应 mmorpg robot pet_smoke，Java 用新号、另加改名 / 洗点扣费检查）：181 列表、187 GM 发放、183 出战、185 收回、
  * 186 加点、182 洗点、188 自动加点、189 改名、184 主人升级推送。需要 dev 运行模式（GM 方法放行）。
  * <ol>
- *   <li>新号列表为空（可携带 22、改名 200 金币）→ 发放灵狐（种类 1）：1 级、总点 5、四个维度都属宝宝池 4、资质在表区间内、成长率 = 资质均值、满血；</li>
- *   <li>池隔离：角色面板里没有宝宝池与宝宝维度；发放不存在的种类 26001；金猊（种类 3，要主人 10 级）出战 26003；</li>
+ *   <li>新号列表为空（可携带 22、改名 200 金币）→ 发放绛铃（种类 6）：1 级、总点 5、四个维度都属宝宝池 4、资质在表区间内、成长率 = 资质均值、满血；</li>
+ *   <li>池隔离：角色面板里没有宝宝池与宝宝维度；发放不存在的种类 26001；月弦师（种类 16，要主人 10 级）出战 26003；</li>
  *   <li>GM 设 30 级：先收到 184 再收到 175 应答、宝宝 30 级、总点 +145；</li>
  *   <li>洗点没分配过 26015 → 自动加点只算不落（建议增量和 = 剩余点）→ 按建议加点、剩余归零、气血上限变大 → 重发 26015、减点 26010、
  *       不存在的宝宝 26000；</li>
@@ -127,11 +127,11 @@ public final class PetScenario {
                     "新号列表为空，可携带 22、改名 200 金币", empty.toString().replace('\n', ' '), REF);
 
             pause();
-            GmGrantPetResponse granted = c.call(grant, GmGrantPetRequest.newBuilder().setPetTableId(1).build(),
+            GmGrantPetResponse granted = c.call(grant, GmGrantPetRequest.newBuilder().setPetTableId(6).build(),
                     GmGrantPetResponse.parser(), requestTimeout);
             long petId = granted.getPetId();
             PetInfo fox = find(granted.getPets(), petId);
-            report.check(granted.getErrorMessage().getId() == 0 && fox != null, "GM 发放灵狐回新号与全量列表",
+            report.check(granted.getErrorMessage().getId() == 0 && fox != null, "GM 发放绛铃回新号与全量列表",
                     "tip=" + granted.getErrorMessage().getId() + " pet_id=" + Long.toUnsignedString(petId), REF);
             if (fox == null) {
                 return report;
@@ -144,9 +144,9 @@ public final class PetScenario {
                     GmGrantPetResponse.parser(), requestTimeout);
             expect(report, unknown.getErrorMessage().getId(), 26001, "发放不存在的种类 99");
             pause();
-            long lion = c.call(grant, GmGrantPetRequest.newBuilder().setPetTableId(3).build(), GmGrantPetResponse.parser(),
+            long highLevelPet = c.call(grant, GmGrantPetRequest.newBuilder().setPetTableId(16).build(), GmGrantPetResponse.parser(),
                     requestTimeout).getPetId();
-            expect(report, summon(c, lion).getErrorMessage().getId(), 26003, "金猊要主人 10 级，1 级出战");
+            expect(report, summon(c, highLevelPet).getErrorMessage().getId(), 26003, "月弦师要主人 10 级，1 级出战");
 
             PetInfo at30 = levelUp(report, c, petId, fox);
 
@@ -250,8 +250,8 @@ public final class PetScenario {
         }
         report.check(fox.getLevel() == 1 && fox.getTotalPoints() == 5 && fox.getRemainingPoints() == 5
                         && dimensionsOk && fox.getGrowth() == aptitudeSum / 4 && fox.getDerived().getMaxHealth() > 0
-                        && fox.getDerived().getHealth() == fox.getDerived().getMaxHealth() && fox.getName().equals("灵狐"),
-                "灵狐：1 级、总点 5、维度 401–404 属宝宝池、资质在表区间内、成长率 = 资质均值、满血",
+                        && fox.getDerived().getHealth() == fox.getDerived().getMaxHealth() && fox.getName().equals("绛铃"),
+                "绛铃：1 级、总点 5、维度 401–404 属宝宝池、资质在表区间内、成长率 = 资质均值、满血",
                 fox.toString().replace('\n', ' '), REF);
     }
 

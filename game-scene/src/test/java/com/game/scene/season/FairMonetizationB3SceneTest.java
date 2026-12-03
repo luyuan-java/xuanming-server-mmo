@@ -83,8 +83,8 @@ class FairMonetizationB3SceneTest {
     void 灵宠编队预设_解锁3到5槽与死亡灵宠自动剪枝() {
         BattleFixture f = new BattleFixture();
         ScenePlayer player = enterPlayer(f, 12, 2002L);
-        long pet1 = f.pets.grant(player, 1).petId();
-        long pet2 = f.pets.grant(player, 1).petId();
+        long pet1 = f.pets.grant(player, 6).petId();
+        long pet2 = f.pets.grant(player, 6).petId();
 
         // 默认 2 槽，写槽 3 拒 kPetSquadSlotLocked (26024)
         SavePetSquadPresetResponse locked = f.pets.saveSquadPreset(player,

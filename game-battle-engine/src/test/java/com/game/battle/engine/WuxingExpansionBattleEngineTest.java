@@ -104,9 +104,9 @@ class WuxingExpansionBattleEngineTest {
     @Test
     void 人宠五行相生仅在第3_6_9回合触发合击事件与状态标记() {
         var req = request(3, 13);
-        // 门派 1（金）+ 宠物表 ID 3（水）：金生水
+        // 门派 1（金）+ 宠物表 ID 18（水）：金生水
         var a = addPlayer(req, PLAYER_A, 0, 20_000, 20_000, 100, 0, 0, 100).setClassId(1);
-        addPet(a, 5001L, 10_000, 10_000, 100, 90, 100).setPetTableId(3);
+        addPet(a, 5001L, 10_000, 10_000, 100, 90, 100).setPetTableId(18);
         addPlayer(req, PLAYER_B, 1, 20_000, 20_000, 100, 0, 0, 50);
 
         var eng = TestBattles.start(req, standard());

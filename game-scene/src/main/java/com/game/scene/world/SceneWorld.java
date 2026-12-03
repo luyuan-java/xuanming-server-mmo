@@ -390,7 +390,7 @@ public final class SceneWorld {
         return craftUnlockGateSupplier.getAsBoolean();
     }
 
-    /** 进场景战斗恢复后的扩展钩子（用于起步首宠灵狐一次性发放等场景逻辑线程后置动作）。 */
+    /** 进场景战斗恢复后的扩展钩子（用于起步首宠绛铃一次性发放等场景逻辑线程后置动作）。 */
     public SceneWorld withOnEnteredPostBattle(java.util.function.Consumer<ScenePlayer> hook) {
         this.onEnteredPostBattle = hook == null ? p -> {} : hook;
         return this;

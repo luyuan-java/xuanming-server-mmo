@@ -15,8 +15,8 @@ class TurnBattleCaptureTest {
         var data = standard();
         data.addDungeon(DUNGEON_CONFIG).setAllowPetCapture(1);
         data.setDungeonMonsters(DUNGEON_CONFIG, 91, 91);
-        data.addMonster(91).setHealth(1000).setSpeed(1).setCapturePetTableId(1).setCaptureRate(10000);
-        data.addPet(1).setUnlockLevel(1).setAcquisitionTier(tier);
+        data.addMonster(91).setHealth(1000).setSpeed(1).setCapturePetTableId(6).setCaptureRate(10000);
+        data.addPet(6).setUnlockLevel(1).setAcquisitionTier(tier);
         return data;
     }
 
@@ -40,7 +40,7 @@ class TurnBattleCaptureTest {
         assertThat(monster.getCapturedByPlayerId()).isEqualTo(PLAYER_A);
         assertThat(engine.submitAction(PLAYER_A, action(BATTLE_ACTION_CAPTURE, target + 1))).isFalse();
         var settlement = engine.buildSettlement(PLAYER_A);
-        assertThat(settlement.getCapturedPetTableIdsList()).containsExactly(1);
+        assertThat(settlement.getCapturedPetTableIdsList()).containsExactly(6);
         assertThat(settlement.getDefeatedMonstersList()).isEmpty();
         assertThat(engine.buildSettlement(PLAYER_A)).isEqualTo(settlement);
     }
@@ -62,7 +62,7 @@ class TurnBattleCaptureTest {
     @Test
     void 未到携带等级不能捕捉() {
         var data = captureData(0);
-        data.addPet(1).setUnlockLevel(11);
+        data.addPet(6).setUnlockLevel(11);
         var engine = TestBattles.start(captureRequest(1), data);
         assertThat(engine.submitAction(PLAYER_A, action(BATTLE_ACTION_CAPTURE, BattleConstants.MONSTER_ACTOR_ID_BASE))).isFalse();
     }
@@ -76,7 +76,7 @@ class TurnBattleCaptureTest {
         assertThat(engine.submitAction(PLAYER_A, action(BATTLE_ACTION_CAPTURE, target))).isFalse(); // 尚待另一位玩家。
         assertThat(engine.submitAction(PLAYER_B, action(BATTLE_ACTION_CAPTURE, target))).isTrue();
         engine.resolveCurrentRound();
-        assertThat(engine.buildSettlement(PLAYER_A).getCapturedPetTableIdsList()).containsExactly(1);
+        assertThat(engine.buildSettlement(PLAYER_A).getCapturedPetTableIdsList()).containsExactly(6);
         assertThat(engine.buildSettlement(PLAYER_B).getCapturedPetTableIdsList()).isEmpty();
     }
     @Test

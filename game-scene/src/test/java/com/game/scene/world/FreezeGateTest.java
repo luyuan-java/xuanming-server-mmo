@@ -566,7 +566,7 @@ class FreezeGateTest {
                         .setRequestId("freeze-vitality-1").build(), FEATURE_UNAVAILABLE));
 
         String petSvc = "ScenePetClientPlayer";
-        probes.add(new Probe(petSvc, "GmGrantPet", GmGrantPetRequest.newBuilder().setPetTableId(1).build(),
+        probes.add(new Probe(petSvc, "GmGrantPet", GmGrantPetRequest.newBuilder().setPetTableId(6).build(),
                 INVALID_PARAMETER));
         probes.add(new Probe(petSvc, "SummonPet", SummonPetRequest.newBuilder().setPetId(petId).build(),
                 INVALID_PARAMETER));
@@ -582,7 +582,7 @@ class FreezeGateTest {
                 AutoAllocatePetPointsRequest.newBuilder().setPetId(petId).build(), PASSED));
         probes.add(new Probe(petSvc, "GetPetList", GetPetListRequest.getDefaultInstance(), 0));
         probes.add(new Probe(petSvc, "GetPetShop", GetPetShopRequest.getDefaultInstance(), 0));
-        probes.add(new Probe(petSvc, "BuyPet", BuyPetRequest.newBuilder().setPetTableId(1).setPurchaseSequence(1).setPriceGold(1000).build(), 1005));
+        probes.add(new Probe(petSvc, "BuyPet", BuyPetRequest.newBuilder().setPetTableId(6).setPurchaseSequence(1).setPriceGold(1000).build(), 1005));
         // 宝宝条目 410–412：读与预览只读放行（预览带当前版本，避免把版本不符的 1005 误当闸门），保存是写、冻结闸住
         int entryVersion = config.petRule().all().getFirst().getEntryConfigVersion();
         probes.add(new Probe(petSvc, "GetPetEntries", com.game.proto.GetPetEntriesRequest.newBuilder().setPetId(petId).build(), PASSED));
@@ -628,7 +628,7 @@ class FreezeGateTest {
     /** 冻结前发一只宝宝（让宝宝的写操作都有对象），返回宝宝号。 */
     private long grantPet() throws Exception {
         MessageContent reply = send(new Probe("ScenePetClientPlayer", "GmGrantPet",
-                GmGrantPetRequest.newBuilder().setPetTableId(1).build(), 0)).getLast();
+                GmGrantPetRequest.newBuilder().setPetTableId(6).build(), 0)).getLast();
         GmGrantPetResponse granted = GmGrantPetResponse.parseFrom(reply.getSerializedMessage());
         assertThat(granted.getErrorMessage().getId()).isZero();
         sink.clear();

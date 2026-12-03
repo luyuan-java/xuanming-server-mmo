@@ -597,7 +597,7 @@ class GrowingPassiveSkillTest {
         data.addBuff(110090).setApplicationChance(1.0);
         CreateBattleRequest.Builder retreatReq = makePetRequest(20261127L);
         retreatReq.getPlayersBuilder(2).addPetsBuilder()
-                .setPetId(9002L).setPetTableId(1).setLevel(30)
+                .setPetId(9002L).setPetTableId(6).setLevel(30)
                 .setMaxHealth(20000L).setMaxMana(5000L).setPhysicalAttack(1000L).setMagicAttack(1000L)
                 .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(20000L).setMana(5000L).setSpeed(120))
                 .putSkillRanks(SKILL_B09, 1).addSkillTableIds(SKILL_B09)
@@ -619,7 +619,7 @@ class GrowingPassiveSkillTest {
     private CreateBattleRequest.Builder makePetRequest(long seed) {
         CreateBattleRequest.Builder req = baseRequest(0).setSeed(seed);
         req.getPlayersBuilder(0).addPetsBuilder()
-                .setPetId(9001L).setPetTableId(1).setLevel(30)
+                .setPetId(9001L).setPetTableId(6).setLevel(30)
                 .setMaxHealth(20000L).setMaxMana(5000L).setPhysicalAttack(1000L).setMagicAttack(1000L)
                 .setDefense(0L)
                 .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(20000L).setMana(5000L).setSpeed(280))

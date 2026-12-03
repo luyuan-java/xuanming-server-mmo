@@ -282,7 +282,7 @@ class BossTrialV2BattleEngineTest {
         // 1. 单人双卫同阵 112：3 怪（首领 101 + 回春 102 + 护势 103），护卫血量压缩至 75%，R1 错峰仅开护势与重劈预告
         BattlePlayerSnapshot soloWithPet = player(3001L, 120_000L, 950L, 400L, 400L).toBuilder()
                 .addPets(BattlePetSnapshot.newBuilder()
-                        .setPetId(300101L).setPetTableId(1).setLevel(60).setMaxHealth(30_000L).setMaxMana(1000L)
+                        .setPetId(300101L).setPetTableId(6).setLevel(60).setMaxHealth(30_000L).setMaxMana(1000L)
                         .setPhysicalAttack(200L)
                         .setBaseAttributes(BaseAttributesComp.newBuilder()
                                 .setHealth(30_000L).setMana(1000L).setSpeed(800L).build()))

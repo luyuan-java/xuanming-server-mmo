@@ -160,7 +160,7 @@ public final class BattleSettleScenario {
     static final long SEED = 20261005L;
     static final int MISSION_12 = 12;
     static final int MISSION_13 = 13;
-    static final int FOX = 1;
+    static final int FOX = 6;
     static final int POOL = 1;
     static final int GOLD = 0;
     static final int BAG_INVENTORY = 0;
@@ -434,10 +434,10 @@ public final class BattleSettleScenario {
         }
         GmGrantPetResponse granted = a.call(grantPet, GmGrantPetRequest.newBuilder().setPetTableId(FOX).build(), GmGrantPetResponse.parser());
         petId = granted.getPetId();
-        report.check(granted.getErrorMessage().getId() == 0 && petId != 0, "第 1 步 A 用 GM 187 领灵狐", "tip=" + granted.getErrorMessage().getId()
+        report.check(granted.getErrorMessage().getId() == 0 && petId != 0, "第 1 步 A 用 GM 187 领绛铃", "tip=" + granted.getErrorMessage().getId()
                 + " pet_id=" + uid(petId), REF);
         SummonPetResponse summoned = a.call(summonPet, SummonPetRequest.newBuilder().setPetId(petId).build(), SummonPetResponse.parser());
-        report.check(summoned.getErrorMessage().getId() == 0 && summoned.getPets().getActivePetId() == petId, "第 1 步 A 183 出战灵狐",
+        report.check(summoned.getErrorMessage().getId() == 0 && summoned.getPets().getActivePetId() == petId, "第 1 步 A 183 出战绛铃",
                 "tip=" + summoned.getErrorMessage().getId(), REF);
         GetMissionListResponse accepted = a.call(acceptMission, MissionActionRequest.newBuilder().setScope(0).setMissionId(MISSION_12).build(),
                 GetMissionListResponse.parser());

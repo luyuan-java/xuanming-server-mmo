@@ -133,7 +133,7 @@ class BattleViewsTest {
     @Test
     void 临阵唤灵私有备选宠仅本人可见_对手与观众清空() {
         BattlePrepPetOption opt = BattlePrepPetOption.newBuilder()
-                .setPetId(99001L).setPetTableId(2).setPetName("石灵").setLevel(30).build();
+                .setPetId(99001L).setPetTableId(12).setPetName("苍嶂麟").setLevel(30).build();
         BattleStateS2C polluted = full().toBuilder()
                 .setSummonPetUnlockRound(2)
                 .setSelfSummonPetRemaining(1)

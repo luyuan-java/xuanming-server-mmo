@@ -14,7 +14,7 @@ class PlayerPetsUnknownFieldsTest {
     void 宝宝实例未知字段与条目回执经恢复修改存盘后原样保留() {
         UnknownFieldSet extra = UnknownFieldSet.newBuilder()
                 .addField(99, UnknownFieldSet.Field.newBuilder().addVarint(7).build()).build();
-        PetEntry entry = PetEntry.newBuilder().setPetId(11).setPetTableId(1).setLevel(3)
+        PetEntry entry = PetEntry.newBuilder().setPetId(11).setPetTableId(6).setLevel(3)
                 .putEntryAllocated(2, 5).setEntryStateVersion(4).setEntryLastRequestId("r1")
                 .setEntryLastBaseVersion(3).setEntryLastConfigVersion(9).putEntryLastTarget(2, 5)
                 .setCultivationTier(2).setUnknownFields(extra).build();

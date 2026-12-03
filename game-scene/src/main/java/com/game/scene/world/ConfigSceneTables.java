@@ -78,10 +78,7 @@ public final class ConfigSceneTables implements SceneTables {
                 } else if (row.getId() == 3) {
                     throw new IllegalStateException("新版主世界导航与 BaseScene 不匹配: " + row.getId());
                 } else {
-                    // 新主城出图前，场景 1 与占位世界槽位 6..16 临时共享碧渊水宫(5)双节导航。
-                    int expectedSceneId = (row.getId() == 1 || (row.getId() >= 6 && row.getId() <= 16))
-                            && relativeFolder.startsWith("biyuan-water-palace/")
-                            ? 5 : row.getId();
+                    int expectedSceneId = row.getId();
                     grid = loaded.computeIfAbsent(relativeFolder,
                             k -> CurrentMapNavigation.loadVersionedCurrentMap(navigationRoot, k, expectedSceneId));
                 }

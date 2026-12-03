@@ -400,12 +400,12 @@ class RankedParityTest {
                     .addSettlements(com.game.proto.BattleSettlementData.newBuilder()
                             .setBattleId(66001L).setPlayerId(p1).setParticipated(true)
                             .setManualActionRounds(6).setEffectiveCombatContribution(true)
-                            .setPlayerDisplayName("青云").setFinalSeasonSealId(101).setStarterPetTableId(1)
+                            .setPlayerDisplayName("青云").setFinalSeasonSealId(101).setStarterPetTableId(6)
                             .addCoreSkillIds(10002).addCoreSkillIds(10018))
                     .addSettlements(com.game.proto.BattleSettlementData.newBuilder()
                             .setBattleId(66001L).setPlayerId(p2).setParticipated(true)
                             .setManualActionRounds(6).setEffectiveCombatContribution(true)
-                            .setPlayerDisplayName("玄烈").setFinalSeasonSealId(102).setStarterPetTableId(2)
+                            .setPlayerDisplayName("玄烈").setFinalSeasonSealId(102).setStarterPetTableId(12)
                             .addCoreSkillIds(10021).addCoreSkillIds(10002))
                     .build();
             assertThat(ratingStore.apply(b1).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);

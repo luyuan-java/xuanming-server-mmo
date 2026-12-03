@@ -486,7 +486,7 @@ public final class BattleCrashScenario {
 
     /**
      * 登录一个新号、领宝宝并出战、记下金币；先删掉上一轮的状态文件（脚本以「文件出现」为断点信号）。
-     * 宝宝与 battle-settle 第 1 步相同（GM 187 领灵狐、183 出战）：只有打赢才有 gold_gain（引擎只在 SIDE_A_WIN 且本人存活时结金币），
+     * 宝宝与 battle-settle 第 1 步相同（GM 187 领绛铃、183 出战）：只有打赢才有 gold_gain（引擎只在 SIDE_A_WIN 且本人存活时结金币），
      * 而金币是这两个变体见证「恰好一次」的那个量，battle-after-store 还要靠它撑开窗口。
      */
     private void loginFresh() throws RobotException {
@@ -498,7 +498,7 @@ public final class BattleCrashScenario {
                 SummonPetResponse.parser());
         goldBefore = gold(a);
         report.check(granted.getErrorMessage().getId() == 0 && granted.getPetId() != 0 && summoned.getErrorMessage().getId() == 0
-                        && summoned.getPets().getActivePetId() == granted.getPetId(), "A 登录进场，领灵狐并出战，记下金币",
+                        && summoned.getPets().getActivePetId() == granted.getPetId(), "A 登录进场，领绛铃并出战，记下金币",
                 "A=" + uid(a.id()) + " 金币 " + goldBefore + " 187 tip=" + granted.getErrorMessage().getId() + " 183 tip="
                         + summoned.getErrorMessage().getId() + " battle-admin=" + admin.baseUrl(), REF);
     }

@@ -799,14 +799,14 @@ class InBattleGateMatrixTest {
                 .setRequestId("battle-preset-0000001").build());
         out.put(PET + "AscendPetTier", s -> com.game.proto.AscendPetTierRequest.newBuilder().setPetId(s.activePet())
                 .setExpectedTier(1).setClientRequestId(9301L).build());
-        out.put(PET + "BuyPet", s -> BuyPetRequest.newBuilder().setPetTableId(1).setPurchaseSequence(1).setPriceGold(1000).build());
+        out.put(PET + "BuyPet", s -> BuyPetRequest.newBuilder().setPetTableId(6).setPurchaseSequence(1).setPriceGold(1000).build());
         out.put(PET + "SummonPet", s -> SummonPetRequest.newBuilder().setPetId(s.sparePet()).build());
         out.put(PET + "RecallPet", s -> RecallPetRequest.getDefaultInstance());
         out.put(PET + "AllocatePetPoints", s -> AllocatePetPointsRequest.newBuilder().setPetId(s.activePet())
                 .putAllocated(PET_DIMENSION, 2).build());
         out.put(PET + "ResetPetPoints", s -> ResetPetPointsRequest.newBuilder().setPetId(s.activePet()).build());
         out.put(PET + "RenamePet", s -> RenamePetRequest.newBuilder().setPetId(s.activePet()).setName("小冻").build());
-        out.put(PET + "GmGrantPet", s -> GmGrantPetRequest.newBuilder().setPetTableId(1).build());
+        out.put(PET + "GmGrantPet", s -> GmGrantPetRequest.newBuilder().setPetTableId(6).build());
         out.put(PET + "AutoAllocatePetPoints", s -> AutoAllocatePetPointsRequest.newBuilder().setPetId(s.activePet()).build());
         out.put(COMMON + "RenamePlayer", s -> com.game.proto.RenamePlayerRequest.newBuilder().setName("战中改名").build());
         out.put(TRIAL_JOURNAL + "GetTrialJournal", s -> com.game.proto.GetTrialJournalRequest.getDefaultInstance());
@@ -1213,8 +1213,8 @@ class InBattleGateMatrixTest {
         assertThat(w.currency.add(player, Wallet.GOLD, 1_000_000, Reason.GM_GRANT).ok()).isTrue();
         assertThat(w.attributes.allocate(player, PLAYER_POOL, Map.of(STRENGTH, 1))).isZero();
         assertThat(w.attributes.createScheme(player, "备用").tipId()).isZero();
-        long active = w.pets.grant(player, 1).petId();
-        long spare = w.pets.grant(player, 1).petId();
+        long active = w.pets.grant(player, 6).petId();
+        long spare = w.pets.grant(player, 6).petId();
         assertThat(active).isNotZero();
         assertThat(spare).isNotZero();
         assertThat(w.pets.summon(player, active)).isZero();

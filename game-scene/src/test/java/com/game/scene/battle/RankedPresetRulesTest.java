@@ -62,7 +62,7 @@ class RankedPresetRulesTest {
                         .setActivePetId(88001L)
                         .addPets(PetEntry.newBuilder()
                                 .setPetId(88001L)
-                                .setPetTableId(1)
+                                .setPetTableId(6)
                                 .setLevel(85)
                                 .setName("高配灵宠")
                                 .setHealth(9999)

@@ -72,7 +72,7 @@ class TrialJournalBattleEngineTest {
                 .setMatchMode(BattleConstants.MATCH_MODE_PVE_TEAM)
                 .setSeed(77L)
                 .addPlayers(strongPlayer(2002L, "队友乙", 0, 2))
-                .addPlayers(strongPlayer(2001L, "队长甲", 0, 1))
+                .addPlayers(strongPlayer(2001L, "队长甲", 0, 6))
                 .setTrialContext(TrialBattleContext.newBuilder()
                         .setJournalEntryId(101)
                         .setTrialRuleVersion(1)
@@ -100,7 +100,7 @@ class TrialJournalBattleEngineTest {
         assertThat(facts.getSelfOrPetEverDied()).isFalse();
         assertThat(facts.getBossGuardHealTotal()).isZero();
         assertThat(facts.getTeamDealtPhysicalDirectDamage()).isTrue();
-        assertThat(facts.getUsedPetTableId()).isEqualTo(1);
+        assertThat(facts.getUsedPetTableId()).isEqualTo(6);
         assertThat(facts.getUsedArtifactEffectIdsList()).containsExactly(1, 5);
         assertThat(facts.getUsedSeasonSealId()).isEqualTo(101);
 

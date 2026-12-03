@@ -1853,7 +1853,7 @@ class PlayerStoreSqlTest {
         long p=newPlayer(6011,"交易持久化");
         assertThat(store.claimOwnership(p)).isEqualTo(new ClaimResult.Claimed(1));
         var unknown=com.google.protobuf.UnknownFieldSet.newBuilder().addField(900,com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(123).build()).build();
-        var pet=com.game.player.store.state.PetEntry.newBuilder().setPetId(800).setPetTableId(1).setName("原宝宝").setLevel(30).putAllocated(1,17).setUnknownFields(unknown).build();
+        var pet=com.game.player.store.state.PetEntry.newBuilder().setPetId(800).setPetTableId(6).setName("原宝宝").setLevel(30).putAllocated(1,17).setUnknownFields(unknown).build();
         var item=com.game.player.store.state.BagItemState.newBuilder().setItemUuid(700).setConfigId(1).setStackSize(1).setUnknownFields(unknown).build();
         var receipt=com.game.player.store.state.AssetOpReceiptState.newBuilder().setSeq(1).setCorrelationId(999).setRequestDigest(com.google.protobuf.ByteString.copyFrom(new byte[32])).setSnapshotProto(item.toByteString()).build();
         var stream=com.game.player.store.state.AssetOpStreamLedgerState.newBuilder().setStream(3).setStreamEpoch(1).setMaxSeq(1).addReceipts(receipt);

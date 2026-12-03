@@ -102,14 +102,14 @@ class SnapshotDiffSqlTest {
                 .setCurrency(CurrencyState.newBuilder().addBalances(1000).addBalances(50))
                 .setBag(BagState.newBuilder().addItems(item(11, 501, 5, 0)).addItems(item(12, 501, 1, 1))
                         .addItems(item(13, 502, 1, 2)).addItems(item(14, 503, 1, 3)).addItems(item(15, 504, 2, 4)))
-                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(70).setPetTableId(9).setLevel(3)))
+                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(70).setPetTableId(8).setLevel(3)))
                 .setVitals(Vitals.newBuilder().setHealth(100))
                 .build();
         PlayerState after = PlayerState.newBuilder()
                 .setCurrency(CurrencyState.newBuilder().addBalances(400).addBalances(50).addBlockedTypes(1))
                 .setBag(BagState.newBuilder().addItems(item(11, 501, 2, 0)).addItems(item(15, 504, 2, 4))
                         .addItems(item(16, 505, 1, 5)))
-                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(71).setPetTableId(9).setLevel(1)))
+                .setPets(PetState.newBuilder().addPets(PetEntry.newBuilder().setPetId(71).setPetTableId(8).setLevel(1)))
                 .setVitals(Vitals.newBuilder().setHealth(80))
                 .setFacing(Facing.newBuilder().setY(1))
                 .build();

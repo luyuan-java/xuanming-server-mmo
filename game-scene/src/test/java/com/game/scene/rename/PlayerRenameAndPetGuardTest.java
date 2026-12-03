@@ -221,7 +221,7 @@ class PlayerRenameAndPetGuardTest {
     @Test
     void 宝宝改名接入内容安全_敏感回26017不可用回1003均不扣金币_通过后扣金币改名() throws Exception {
         assertThat(currency.add(player, Wallet.GOLD, 1_000_000L, Reason.GM_GRANT).ok()).isTrue();
-        long petId = petService.grant(player, 1).petId();
+        long petId = petService.grant(player, 6).petId();
         assertThat(petId).isNotZero();
         long goldBefore = player.wallet().balance(Wallet.GOLD);
         int renamePetId = Contracts.REGISTRY.requireId("ScenePetClientPlayer", "RenamePet");
@@ -284,7 +284,7 @@ class PlayerRenameAndPetGuardTest {
         assertThat(bags.addItems(player, BagType.INVENTORY,
                 Map.of(rule.renameItemId(), rule.renameItemCount()), Reason.GM_GRANT, 0, "").tip()).isZero();
         assertThat(currency.add(player, Wallet.GOLD, 1_000_000L, Reason.GM_GRANT).ok()).isTrue();
-        long petId = petService.grant(player, 1).petId();
+        long petId = petService.grant(player, 6).petId();
         assertThat(petId).isNotZero();
 
         // 1. PROD 未配置 content-guard：角色改名与宝宝改名均 fail-closed 退回不可用且退卡

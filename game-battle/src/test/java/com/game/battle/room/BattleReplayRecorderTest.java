@@ -201,7 +201,7 @@ class BattleReplayRecorderTest {
                 .setLevel(45)
                 .setFormationId(3);
         p.getEquipmentEffectsBuilder().getSeasonSealBuilder().setSealId(104);
-        p.addPetsBuilder().setPetTableId(3).setPetName("沧溟灵蛟");
+        p.addPetsBuilder().setPetTableId(18).setPetName("绯耳灵");
         for (int i = 1; i <= 15; i++) {
             p.addSkillTableIds(1000 + i);
         }
@@ -218,8 +218,8 @@ class BattleReplayRecorderTest {
             assertThat(b.getFormationId()).isEqualTo(3);
             assertThat(b.getWuxingElement()).isEqualTo(1);
             assertThat(b.getSeasonSealId()).isEqualTo(104);
-            assertThat(b.getActivePetTableId()).isEqualTo(3);
-            assertThat(b.getActivePetName()).isEqualTo("沧溟灵蛟");
+            assertThat(b.getActivePetTableId()).isEqualTo(18);
+            assertThat(b.getActivePetName()).isEqualTo("绯耳灵");
             assertThat(b.getActivePetElement()).isEqualTo(3);
             assertThat(b.getSkillTableIdsList()).hasSize(12);
             assertThat(b.getWuxingSigilIdsList()).containsExactly(101, 501);

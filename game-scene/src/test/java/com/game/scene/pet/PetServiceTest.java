@@ -33,7 +33,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * 宝宝服务（基线 PetSystem），配表用正式表（宝宝池 4：维度 401 体质 / 402 灵力 / 403 力量 / 404 敏捷，每级 5 点，
- * 30 级起洗点 300 金币；改名 200 金币；可携带 22 只）。资质随机数固定取区间下限：灵狐（种类 1）= 8000 / 10000 / 7000 / 11000。
+ * 30 级起洗点 300 金币；改名 200 金币；可携带 22 只）。资质随机数固定取区间下限：绛铃（种类 6）= 8000 / 10000 / 7000 / 11000。
  */
 class PetServiceTest {
 
@@ -110,7 +110,7 @@ class PetServiceTest {
      */
     @Test
     void 冻结中写操作都回1005_零写入零流水_自动加点照常_选目标中不冻结() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         player.wallet().add(Wallet.GOLD, 10_000);
         assertThat(service.allocate(player, petId, Map.of(403, 2L))).isZero();
         audit.currencies.clear();
@@ -122,7 +122,7 @@ class PetServiceTest {
         assertThat(service.allocate(player, petId, Map.of(403, 3L))).isEqualTo(1005);
         assertThat(service.reset(player, petId)).isEqualTo(1005);
         assertThat(service.rename(player, petId, "小白")).isEqualTo(1005);
-        assertThat(service.grant(player, 1).tip()).isEqualTo(1005);
+        assertThat(service.grant(player, PetService.STARTER_PET_TABLE_ID).tip()).isEqualTo(1005);
         assertThat(service.autoAllocate(player, petId).tip()).as("只算不落，不过写前置").isZero();
         assertThat(WorldTestAccess.persistentState(player)).isEqualTo(before);
         assertThat(audit.currencies).isEmpty();
@@ -145,11 +145,11 @@ class PetServiceTest {
 
     @Test
     void GM发放_铸号掷资质按主人等级定级_满血满蓝出生_列表全量() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
 
         PetInfo pet = info(petId);
-        assertThat(pet.getPetTableId()).isEqualTo(1);
-        assertThat(pet.getName()).isEqualTo("灵狐");
+        assertThat(pet.getPetTableId()).isEqualTo(PetService.STARTER_PET_TABLE_ID);
+        assertThat(pet.getName()).isEqualTo("绛铃");
         assertThat(pet.getLevel()).isEqualTo(1);
         assertThat(pet.getIsActive()).isFalse();
         assertThat(pet.getPoolId()).isEqualTo(4);
@@ -176,20 +176,20 @@ class PetServiceTest {
     void 发放拒绝码_种类缺失26001_槽位满26002_号源不可用26016且不留半只() {
         assertThat(service.grant(player, 99).tip()).isEqualTo(26001);
         for (int i = 0; i < 22; i++) {
-            grant(1);
+            grant(PetService.STARTER_PET_TABLE_ID);
         }
-        assertThat(service.grant(player, 1).tip()).isEqualTo(26002);
+        assertThat(service.grant(player, PetService.STARTER_PET_TABLE_ID).tip()).isEqualTo(26002);
 
         player = WorldTestAccess.player(PLAYER + 1);
         guidBudget = 0;
-        assertThat(service.grant(player, 1).tip()).isEqualTo(26016);
+        assertThat(service.grant(player, PetService.STARTER_PET_TABLE_ID).tip()).isEqualTo(26016);
         assertThat(player.pets().size()).isZero();
     }
 
     // ------------------------------------------------------------------ 出战
 
     static IntStream publishedPetKinds() {
-        return IntStream.rangeClosed(1, 22);
+        return IntStream.of(6, 8, 10, 12, 16, 17, 18, 20);
     }
 
     @ParameterizedTest(name = "正式宠物种类 {0} 发放、出战、战斗快照与重登")
@@ -223,15 +223,15 @@ class PetServiceTest {
 
     @Test
     void 出战与收回_同时只能一只_重复召唤26004_主人等级不够26003_没有出战再收回26005() {
-        long fox = grant(1);
-        long lion = grant(3);
+        long fox = grant(PetService.STARTER_PET_TABLE_ID);
+        long highLevelPet = grant(16);
         assertThat(service.summon(player, 12345)).isEqualTo(26000);
-        assertThat(service.summon(player, lion)).as("金猊要主人 10 级").isEqualTo(26003);
+        assertThat(service.summon(player, highLevelPet)).as("月弦师要主人 10 级").isEqualTo(26003);
         assertThat(service.summon(player, fox)).isZero();
         assertThat(service.summon(player, fox)).isEqualTo(26004);
         setLevel(10);
-        assertThat(service.summon(player, lion)).as("换一只出战").isZero();
-        assertThat(service.buildList(player).getActivePetId()).isEqualTo(lion);
+        assertThat(service.summon(player, highLevelPet)).as("换一只出战").isZero();
+        assertThat(service.buildList(player).getActivePetId()).isEqualTo(highLevelPet);
         assertThat(service.recall(player)).isZero();
         assertThat(service.recall(player)).isEqualTo(26005);
     }
@@ -240,7 +240,7 @@ class PetServiceTest {
 
     @Test
     void 自动加点只算不落_按方案权重分_余数按优先序补() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
 
         PetService.Suggestion suggestion = service.autoAllocate(player, petId);
 
@@ -257,7 +257,7 @@ class PetServiceTest {
 
     @Test
     void 加点按建议提交_剩余归零二级属性变大_幂等26015_减点26010_超剩余26009_维度不在池26012() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         long healthBefore = info(petId).getDerived().getMaxHealth();
 
         assertThat(service.allocate(player, petId, Map.of(401, 2L, 403, 3L))).isZero();
@@ -276,7 +276,7 @@ class PetServiceTest {
 
     @Test
     void 洗点_没分配过26015_30级以下免费_30级起扣300金币_余额不足26013不动() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         assertThat(service.reset(player, petId)).isEqualTo(26015);
         assertThat(service.allocate(player, petId, Map.of(403, 5L))).isZero();
         assertThat(service.reset(player, petId)).isZero();
@@ -297,7 +297,7 @@ class PetServiceTest {
 
     @Test
     void 加点洗点按比例保持当前气血_往返不能回血() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         setLevel(30);
         assertThat(service.allocate(player, petId, Map.of(401, 150L))).isZero();
         Pet pet = player.pets().find(petId);
@@ -316,10 +316,10 @@ class PetServiceTest {
 
     @Test
     void 改名_名字非法26007先于找宝宝_同名不收钱26015_扣200金币() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         assertThat(service.rename(player, 777, "   ")).isEqualTo(26007);
         assertThat(service.rename(player, petId, "一二三四五六七八九")).as("超 8 个码点").isEqualTo(26007);
-        assertThat(service.rename(player, petId, "灵狐")).as("与种类名相同").isEqualTo(26015);
+        assertThat(service.rename(player, petId, "绛铃")).as("与种类名相同").isEqualTo(26015);
         assertThat(service.rename(player, 777, "小白")).isEqualTo(26000);
         assertThat(service.rename(player, petId, "小白")).isEqualTo(26013);
         player.wallet().add(Wallet.GOLD, 200);
@@ -334,7 +334,7 @@ class PetServiceTest {
 
     @Test
     void 交易高等级宝宝换低级主人后加载保留成长且禁止越级召唤() {
-        var pet=PetEntry.newBuilder().setPetId(991).setPetTableId(1).setLevel(30).setHealth(100).setMana(30)
+        var pet=PetEntry.newBuilder().setPetId(991).setPetTableId(PetService.STARTER_PET_TABLE_ID).setLevel(30).setHealth(100).setMana(30)
                 .putAllocated(403,150).build();
         player=WorldTestAccess.player(PLAYER,10,PlayerState.newBuilder().setPets(PetState.newBuilder().addPets(pet)).build());
         service.initializeOnLoad(player);
@@ -350,7 +350,7 @@ class PetServiceTest {
 
     @Test
     void 主人升级宝宝跟着升_主人降级不削减宝宝等级和当前值() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         Pet pet = player.pets().find(petId);
         long max1 = info(petId).getDerived().getMaxHealth();
         pet.setHealth(max1 - 100);
@@ -369,7 +369,7 @@ class PetServiceTest {
 
     @Test
     void 主人降级后宝宝已分配点仍属于原等级实例() {
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         setLevel(30);
         assertThat(service.allocate(player, petId, Map.of(403, 150L))).isZero();
         setLevel(10);
@@ -381,7 +381,7 @@ class PetServiceTest {
     @Test
     void 加载_纠正悬空的出战号_清掉不属于宝宝池的维度_按旧等级换算当前值() {
         PetState saved = PetState.newBuilder()
-                .addPets(PetEntry.newBuilder().setPetId(5).setPetTableId(1).setLevel(1).setHealth(500).setMana(830)
+                .addPets(PetEntry.newBuilder().setPetId(5).setPetTableId(PetService.STARTER_PET_TABLE_ID).setLevel(1).setHealth(500).setMana(830)
                         .putAllocated(401, 2).putAllocated(103, 7)
                         .putAptitude(401, 8000).putAptitude(402, 10000).putAptitude(403, 7000).putAptitude(404, 11000))
                 .setActivePetId(99)
@@ -402,7 +402,7 @@ class PetServiceTest {
     @Test
     void 宝宝存档往返无损_没有宝宝时整段省略() {
         assertThat(player.pets().isPristine()).isTrue();
-        long petId = grant(1);
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
         assertThat(service.summon(player, petId)).isZero();
         player.wallet().add(Wallet.GOLD, 200);
         assertThat(service.rename(player, petId, "小白")).isZero();
@@ -422,9 +422,9 @@ class PetServiceTest {
         var future = com.google.protobuf.UnknownFieldSet.newBuilder().addField(999,
                 com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(73).build()).build();
         var saved = PetState.newBuilder().setUnknownFields(future)
-                .setLastPurchaseSequence(41).setLastPurchasePetTableId(1).setLastPurchasePetId(991)
+                .setLastPurchaseSequence(41).setLastPurchasePetTableId(PetService.STARTER_PET_TABLE_ID).setLastPurchasePetId(991)
                 .setLastPurchasePriceGold(1000)
-                .addPets(PetEntry.newBuilder().setPetId(991).setPetTableId(1).setLevel(1)
+                .addPets(PetEntry.newBuilder().setPetId(991).setPetTableId(PetService.STARTER_PET_TABLE_ID).setLevel(1)
                         .setHealth(100).setMana(30).setUnknownFields(future)).build();
         player = WorldTestAccess.player(PLAYER, 1, PlayerState.newBuilder().setPets(saved).build());
         service.initializeOnLoad(player);
@@ -435,11 +435,11 @@ class PetServiceTest {
         assertThat(stored.getPets(0).getUnknownFields()).isEqualTo(future);
         assertThat(stored.getPets(0).getName()).isEqualTo("小白");
         assertThat(stored.getLastPurchaseSequence()).isEqualTo(41);
-        assertThat(stored.getLastPurchasePetTableId()).isEqualTo(1);
+        assertThat(stored.getLastPurchasePetTableId()).isEqualTo(PetService.STARTER_PET_TABLE_ID);
         assertThat(stored.getLastPurchasePetId()).isEqualTo(991);
         assertThat(stored.getLastPurchasePriceGold()).isEqualTo(1000);
         var candidate = PlayerPets.restore(stored);
-        candidate.recordPurchase(42, 1, 992, 1000);
+        candidate.recordPurchase(42, PetService.STARTER_PET_TABLE_ID, 992, 1000);
         player.pets().commitPrepared(candidate);
         assertThat(WorldTestAccess.persistentState(player).getPets().getUnknownFields()).isEqualTo(future);
         assertThat(WorldTestAccess.persistentState(player).getPets().getLastPurchaseSequence()).isEqualTo(42);
@@ -449,8 +449,8 @@ class PetServiceTest {
     void 普通购买扣款与宠物和回执一起落存档_同请求重登重试不重复消费() {
         player.wallet().add(Wallet.GOLD, 100_000);
         var shop = service.shop(player);
-        var offer = shop.getOffersList().stream().filter(row -> row.getPetTableId() == 1).findFirst().orElseThrow();
-        var result = service.buy(player, 1, shop.getNextPurchaseSequence(), offer.getPriceGold());
+        var offer = shop.getOffersList().stream().filter(row -> row.getPetTableId() == PetService.STARTER_PET_TABLE_ID).findFirst().orElseThrow();
+        var result = service.buy(player, PetService.STARTER_PET_TABLE_ID, shop.getNextPurchaseSequence(), offer.getPriceGold());
         assertThat(result.tip()).isZero();
         assertThat(result.petId()).isNotZero();
         long gold = player.wallet().balance(Wallet.GOLD);
@@ -458,27 +458,27 @@ class PetServiceTest {
         assertThat(player.pets().size()).isEqualTo(1);
         var saved = WorldTestAccess.persistentState(player);
         var reloaded = WorldTestAccess.player(PLAYER, player.level(), saved);
-        var replay = service.buy(reloaded, 1, 1, offer.getPriceGold());
+        var replay = service.buy(reloaded, PetService.STARTER_PET_TABLE_ID, 1, offer.getPriceGold());
         assertThat(replay).isEqualTo(result);
         assertThat(reloaded.pets().size()).isEqualTo(1);
         assertThat(reloaded.wallet().balance(Wallet.GOLD)).isEqualTo(gold);
         assertThat(audit.currencies).hasSize(1);
         assertThat(service.nextPurchaseSequence(reloaded)).isEqualTo(2);
-        assertThat(service.buy(reloaded, 1, 1, offer.getPriceGold() + 1).tip()).isNotZero();
+        assertThat(service.buy(reloaded, PetService.STARTER_PET_TABLE_ID, 1, offer.getPriceGold() + 1).tip()).isNotZero();
     }
 
     @Test
     void 购买报价序号资金和号源错误都不扣钱不发宠物() {
-        long price = tables.pet(1).getShopPriceGold();
+        long price = tables.pet(PetService.STARTER_PET_TABLE_ID).getShopPriceGold();
         var before = WorldTestAccess.persistentState(player);
-        assertThat(service.buy(player, 1, 1, price).tip()).isNotZero();
+        assertThat(service.buy(player, PetService.STARTER_PET_TABLE_ID, 1, price).tip()).isNotZero();
         assertThat(WorldTestAccess.persistentState(player)).isEqualTo(before);
         player.wallet().add(Wallet.GOLD, 100_000);
         before = WorldTestAccess.persistentState(player);
-        assertThat(service.buy(player, 1, 2, price).tip()).isEqualTo(PetService.INVALID_PARAMETER);
-        assertThat(service.buy(player, 1, 1, price + 1).tip()).isEqualTo(PetService.INVALID_PARAMETER);
+        assertThat(service.buy(player, PetService.STARTER_PET_TABLE_ID, 2, price).tip()).isEqualTo(PetService.INVALID_PARAMETER);
+        assertThat(service.buy(player, PetService.STARTER_PET_TABLE_ID, 1, price + 1).tip()).isEqualTo(PetService.INVALID_PARAMETER);
         guidBudget = 0;
-        assertThat(service.buy(player, 1, 1, price).tip()).isEqualTo(PetService.ID_GENERATE_FAILED);
+        assertThat(service.buy(player, PetService.STARTER_PET_TABLE_ID, 1, price).tip()).isEqualTo(PetService.ID_GENERATE_FAILED);
         assertThat(WorldTestAccess.persistentState(player)).isEqualTo(before);
         assertThat(audit.currencies).isEmpty();
     }
@@ -487,14 +487,14 @@ class PetServiceTest {
     void 变异神兽即使误配售价也不能购买或捕捉() {
         player.wallet().add(Wallet.GOLD, 100_000);
         for (int tier : List.of(1, 2)) {
-            var restricted = tables.pet(1).toBuilder().setAcquisitionTier(tier).setShopPriceGold(1000).build();
-            var restrictedTables = new PetTables(Map.of(1, restricted),
+            var restricted = tables.pet(PetService.STARTER_PET_TABLE_ID).toBuilder().setAcquisitionTier(tier).setShopPriceGold(1000).build();
+            var restrictedTables = new PetTables(Map.of(PetService.STARTER_PET_TABLE_ID, restricted),
                     com.game.table.PetRuleTable.newBuilder().setMaxPets(22).build(), tables.pool(), tables.dimensions(), tables.autoPlan());
             var restrictedService = new PetService(restrictedTables, new CurrencyService(audit),
                     count -> new long[] { 12345 }, clock, LOWEST);
             assertThat(restrictedService.shop(player).getOffersList()).isEmpty();
-            assertThat(restrictedService.buy(player, 1, 1, 1000).tip()).isNotZero();
-            assertThat(restrictedService.prepareCapturedPets(player, List.of(1)).tip()).isNotZero();
+            assertThat(restrictedService.buy(player, PetService.STARTER_PET_TABLE_ID, 1, 1000).tip()).isNotZero();
+            assertThat(restrictedService.prepareCapturedPets(player, List.of(PetService.STARTER_PET_TABLE_ID)).tip()).isNotZero();
             assertThat(player.pets().size()).isZero();
             assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(100_000);
         }
@@ -503,10 +503,10 @@ class PetServiceTest {
     @Test
     void 捕捉候选先检查全组容量与种类_提交前不改玩家() {
         var before = player.pets().toState();
-        var prepared = service.prepareCapturedPets(player, List.of(1, 1));
+        var prepared = service.prepareCapturedPets(player, List.of(PetService.STARTER_PET_TABLE_ID, PetService.STARTER_PET_TABLE_ID));
         assertThat(prepared.tip()).isZero();
         assertThat(player.pets().toState()).isEqualTo(before);
-        assertThat(service.prepareCapturedPets(player, List.of(1, Integer.MAX_VALUE)).tip()).isNotZero();
+        assertThat(service.prepareCapturedPets(player, List.of(PetService.STARTER_PET_TABLE_ID, Integer.MAX_VALUE)).tip()).isNotZero();
         assertThat(player.pets().toState()).isEqualTo(before);
         service.commitCapturedPets(player, prepared);
         assertThat(player.pets().size()).isEqualTo(2);
@@ -520,15 +520,15 @@ class PetServiceTest {
                 com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
         var before = WorldTestAccess.persistentState(player);
         for (boolean unknownPool : List.of(false, true)) {
-            var row = unknownPool ? tables.pet(1) : tables.pet(1).toBuilder().setUnknownFields(future).build();
+            var row = unknownPool ? tables.pet(PetService.STARTER_PET_TABLE_ID) : tables.pet(PetService.STARTER_PET_TABLE_ID).toBuilder().setUnknownFields(future).build();
             var pool = unknownPool ? tables.pool().toBuilder().setUnknownFields(future).build() : tables.pool();
-            var futureTables = new PetTables(Map.of(1, row),
+            var futureTables = new PetTables(Map.of(PetService.STARTER_PET_TABLE_ID, row),
                     com.game.table.PetRuleTable.newBuilder().setMaxPets(22).build(), pool, tables.dimensions(), tables.autoPlan());
             var futureService = new PetService(futureTables, new CurrencyService(audit),
                     count -> { throw new AssertionError("unknown acquisition rules must not consume IDs"); }, clock, LOWEST);
             assertThat(futureService.shop(player).getOffersList()).isEmpty();
-            assertThat(futureService.buy(player, 1, 1, row.getShopPriceGold()).tip()).isEqualTo(PetService.INVALID_TABLE_DATA);
-            assertThat(futureService.prepareCapturedPets(player, List.of(1)).tip()).isEqualTo(PetService.INVALID_TABLE_DATA);
+            assertThat(futureService.buy(player, PetService.STARTER_PET_TABLE_ID, 1, row.getShopPriceGold()).tip()).isEqualTo(PetService.INVALID_TABLE_DATA);
+            assertThat(futureService.prepareCapturedPets(player, List.of(PetService.STARTER_PET_TABLE_ID)).tip()).isEqualTo(PetService.INVALID_TABLE_DATA);
             assertThat(WorldTestAccess.persistentState(player)).isEqualTo(before);
         }
     }
@@ -536,7 +536,7 @@ class PetServiceTest {
 
     @Test
     void independentEntriesRedistributeAndDurableReceiptSurvivesRelog() {
-        long id = grant(1);
+        long id = grant(PetService.STARTER_PET_TABLE_ID);
         var read = service.entries(player,id).getEntries();
         assertThat(read.getTotalPoints()).isEqualTo(20); assertThat(read.getEntriesCount()).isEqualTo(21);
         var request = com.game.proto.SavePetEntriesRequest.newBuilder().setPetId(id).setStateVersion(read.getStateVersion())
@@ -556,7 +556,7 @@ class PetServiceTest {
     }
     @Test
     void entryPreviewRangeOwnershipAndVersionAreAuthoritative() {
-        long id = grant(1);var current=service.entries(player,id).getEntries();
+        long id = grant(PetService.STARTER_PET_TABLE_ID);var current=service.entries(player,id).getEntries();
         var preview = com.game.proto.PreviewPetEntriesRequest.newBuilder().setPetId(id).setStateVersion(current.getStateVersion())
                 .setConfigVersion(current.getConfigVersion()).putTarget(501,2).build();
         assertThat(service.previewEntries(player,preview).getEntries().getEffects().getPhysicalDamageBps()).isEqualTo(100);
@@ -568,18 +568,18 @@ class PetServiceTest {
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1,普通", "2,变异", "3,灵兽", "4,神兽", "5,圣兽"})
     void 五阶身份随存档和交易实例保存且独立于品质(int tier, String name) {
-        long id=grant(1);assertThat(info(id).getCultivationTier()).isEqualTo(1);
+        long id=grant(PetService.STARTER_PET_TABLE_ID);assertThat(info(id).getCultivationTier()).isEqualTo(1);
         player.pets().find(id).setCultivationTier(tier);service.initializeOnLoad(player);
         assertThat(info(id).getCultivationTierName()).isEqualTo(name);
         var restored=PlayerPets.restore(player.pets().toState());assertThat(restored.find(id).cultivationTier()).isEqualTo(tier);
         var target = PlayerPets.empty(); target.putTransferred(restored.toState().getPets(0));
         assertThat(target.find(id).cultivationTier()).isEqualTo(tier);
-        assertThat(info(id).getQuality()).isEqualTo(tables.pet(1).getQuality());
+        assertThat(info(id).getQuality()).isEqualTo(tables.pet(PetService.STARTER_PET_TABLE_ID).getQuality());
     }
 
     @Test
     void 正式二十一方向各自保存预览并以同一数值进入宝宝快照() {
-        long id = grant(1);
+        long id = grant(PetService.STARTER_PET_TABLE_ID);
         assertThat(service.summon(player, id)).isZero();
         var current = service.entries(player,id).getEntries();
         assertThat(current.getEntriesCount()).isEqualTo(21);

@@ -879,12 +879,12 @@ class RankedBattleEngineTest {
         SeasonSealEffect seal101 = makeSeal(1, 101, 7, "破阵锐印");
         SeasonSealEffect seal103 = makeSeal(1, 103, 1, "固阵守印");
         BattlePetSnapshot petFox = BattlePetSnapshot.newBuilder()
-                .setPetId(9501L).setOwnerPlayerId(6601L).setPetTableId(1).setPetName("灵狐")
+                .setPetId(9501L).setOwnerPlayerId(6601L).setPetTableId(6).setPetName("绛铃")
                 .setLevel(30).setMaxHealth(2000).setMaxMana(500).setPhysicalAttack(100).setDefense(50)
                 .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(2000).setMana(500).setSpeed(150))
                 .build();
         BattlePetSnapshot petStone = BattlePetSnapshot.newBuilder()
-                .setPetId(9502L).setOwnerPlayerId(6601L).setPetTableId(2).setPetName("石灵")
+                .setPetId(9502L).setOwnerPlayerId(6601L).setPetTableId(12).setPetName("苍嶂麟")
                 .setLevel(30).setMaxHealth(2500).setMaxMana(500).setPhysicalAttack(100).setDefense(80)
                 .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(2500).setMana(500).setSpeed(120))
                 .build();
@@ -963,7 +963,7 @@ class RankedBattleEngineTest {
         assertThat(settleA.getRevengedWinsAfter()).isEqualTo(2);
         assertThat(settleA.getRevengedLossesAfter()).isEqualTo(2);
         assertThat(settleA.getFinalSeasonSealId()).isEqualTo(103);
-        assertThat(settleA.getStarterPetTableId()).isEqualTo(2);
+        assertThat(settleA.getStarterPetTableId()).isEqualTo(12);
         assertThat(settleA.getPlayerDisplayName()).isEqualTo("青云");
         assertThat(settleA.getCoreSkillIdsList()).containsExactlyElementsOf(expectedSkills);
         assertThat(settleA.getRematchOpponentId()).isEqualTo(6602L);

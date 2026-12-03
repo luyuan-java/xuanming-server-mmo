@@ -211,7 +211,7 @@ class SettlementApplyTest {
     @Test
     void t141_金币入账失败_气血宝宝道具任务都不动_冻结保留_解封后应用一次() {
         PlayerState state = bagOf(stack(501, POTION, 5, 0)).toBuilder().setPets(PetState.newBuilder().setActivePetId(PET)
-                .addPets(PetEntry.newBuilder().setPetId(PET).setPetTableId(1).setLevel(1).setHealth(100).setMana(50))).build();
+                .addPets(PetEntry.newBuilder().setPetId(PET).setPetTableId(6).setLevel(1).setHealth(100).setMana(50))).build();
         ScenePlayer player = f.enter(SESSION, PLAYER, state);
         watchKills(player);
         assertThat(f.currency.block(player, Wallet.GOLD)).isZero();

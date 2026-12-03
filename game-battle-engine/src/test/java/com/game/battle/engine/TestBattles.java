@@ -75,14 +75,14 @@ final class TestBattles {
         return addPet(owner, petId, health, maxHealth, strength, speed, 0);
     }
 
-    /** 基线 {@code AddPet}：主人取 owner 当前的 player_id，名字「小灵狐」，pet_table_id 1，等级随主人当前等级。 */
+    /** 基线 {@code AddPet}：主人取 owner 当前的 player_id，名字「小绛铃」，pet_table_id 6，等级随主人当前等级。 */
     static BattlePetSnapshot.Builder addPet(BattlePlayerSnapshot.Builder owner, long petId, long health, long maxHealth,
                                             long strength, long speed, long physicalAttack) {
         BattlePetSnapshot.Builder pet = owner.addPetsBuilder();
         pet.setPetId(petId);
         pet.setOwnerPlayerId(owner.getPlayerId());
-        pet.setPetName("小灵狐");
-        pet.setPetTableId(1);
+        pet.setPetName("小绛铃");
+        pet.setPetTableId(6);
         pet.setLevel(owner.getLevel());
         pet.setMaxHealth(maxHealth);
         pet.setPhysicalAttack(physicalAttack);
