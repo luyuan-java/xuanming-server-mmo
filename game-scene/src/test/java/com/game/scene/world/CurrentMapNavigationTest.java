@@ -221,6 +221,10 @@ class CurrentMapNavigationTest {
         assertThat(map08200.isWalkable(map08200.spawn())).isTrue();
         assertThat(map08200.isWalkable(new Vec3(98.25, 96.25, 0))).isTrue();
         assertThat(map08200.isWalkable(new Vec3(60.25, 188.25, 0))).isFalse();
+        assertThat(map08200.isWalkable(new Vec3(71.75, 65.25, 0))).isFalse();
+        assertThat(map08200.isWalkable(new Vec3(32.75, 93.25, 0))).isFalse();
+        assertThat(map08200.isWalkable(new Vec3(69.25, 115.75, 0))).isFalse();
+        assertThat(map08200.isWalkable(new Vec3(54.75, 156.25, 0))).isFalse();
 
         CurrentMapNavigation taoliu = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.TAOLIU_FOREST_FOLDER, 25);

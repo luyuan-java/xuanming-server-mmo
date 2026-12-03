@@ -376,6 +376,10 @@ class ConfigSceneTablesTest {
         assertThat(map08200.isWalkable(new Vec3(66.25, 90.25, 0))).isFalse();           // 中央大裂谷
         assertThat(map08200.isWalkable(new Vec3(62.25, 156.25, 0))).isFalse();          // 东侧双节聚宝盆/玉兔茶案
         assertThat(map08200.isWalkable(new Vec3(60.25, 188.25, 0))).isFalse();          // 右侧延展补边
+        assertThat(map08200.isWalkable(new Vec3(71.75, 65.25, 0))).isFalse();           // 西北暗渊裂口
+        assertThat(map08200.isWalkable(new Vec3(32.75, 93.25, 0))).isFalse();           // 南环坑东南峭壁
+        assertThat(map08200.isWalkable(new Vec3(69.25, 115.75, 0))).isFalse();          // 东阶左侧崖面
+        assertThat(map08200.isWalkable(new Vec3(54.75, 156.25, 0))).isFalse();          // 东口凸出崖石
 
         CurrentMapNavigation taoliu = (CurrentMapNavigation) tables.navigation(25);
         assertThat(taoliu.spawn()).isEqualTo(tables.spawnPoint(25));

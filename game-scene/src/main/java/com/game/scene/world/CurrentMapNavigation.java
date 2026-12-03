@@ -46,7 +46,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String TAOLIU_FOREST_FOLDER = "taoliu-forest/taoliu-forest-20261128-hd8";
     static final String MAP01007_FOLDER = "map01007/pc01007-hd8-20261128";
     static final String MAP08000_FOLDER = "map08000/pc08000-taiji-20261129-v001";
-    static final String MAP08200_FOLDER = "map08200/pc08200-hd8-20261128";
+    static final String MAP08200_FOLDER = "map08200/pc08200-hd4x-20261202";
     static final String MAP09000_FOLDER = "map09000/historical-shoreline-v006";
     static final String MAP15000_FOLDER = "map15000/pc15000-hd4x-20261128";
     static final String MAP19000_FOLDER = "map19000/pc19000-hd8-20261128";
@@ -56,7 +56,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String TAIXUAN_TEMPLE_FOLDER = "taixuan-temple/taixuan-temple-dual-20261127-v001";
     static final String MAP02000_FOLDER = "map02000/map09-02000-hd8x-20261128-v001";
     static final String MAP04000_FOLDER = "map04000/pc04000-hd-20261128-v001";
-    static final String MAP06000_FOLDER = "map06000/pc06000-festivals-20261128";
+    static final String MAP06000_FOLDER = "map06000/pc06000-lindi-hd4x-20261202";
     static final String MAP11005_FOLDER = "map11005/original20261127";
     static final String MAP24000_FOLDER = "map24000/festival24000s499m496";
     static final String MAP60000_FOLDER = "map60000/pc60000-hd8x-20261124";
