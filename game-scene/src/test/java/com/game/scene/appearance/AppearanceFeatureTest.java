@@ -141,9 +141,9 @@ class AppearanceFeatureTest {
         assertThat(infoResp.getErrorMessage().getId()).isZero();
         assertThat(infoResp.getInfo().getOwnedCardCount()).isEqualTo(1);
         assertThat(infoResp.getInfo().getMallPriceFen()).isEqualTo(1000L);
-        assertThat(infoResp.getInfo().getAppearancesCount()).isEqualTo(17);
+        assertThat(infoResp.getInfo().getAppearancesCount()).isEqualTo(41);
         assertThat(infoResp.getInfo().getAppearancesList().stream()
-                .filter(e -> e.getCardUnlockable()).count()).isEqualTo(16);
+                .filter(e -> e.getCardUnlockable()).count()).isEqualTo(40);
         assertThat(infoResp.getInfo().getAppearancesList().stream()
                 .filter(e -> !e.getCardUnlockable()).map(e -> e.getAppearanceId()).toList())
                 .containsExactly("20_star_formation_master_girl");
@@ -308,7 +308,7 @@ class AppearanceFeatureTest {
         start("00_reference_topright_boy", 1);
         GetAppearanceInfoResponse init = GetAppearanceInfoResponse.parseFrom(
                 call("GetAppearanceInfo", GetAppearanceInfoRequest.getDefaultInstance()).getSerializedMessage());
-        assertThat(init.getInfo().getSeriesProgressCount()).isEqualTo(4);
+        assertThat(init.getInfo().getSeriesProgressCount()).isEqualTo(5);
         var lantern = init.getInfo().getSeriesProgress(0);
         assertThat(lantern.getSeriesId()).isEqualTo(1);
         assertThat(lantern.getSeriesKey()).isEqualTo("lantern_courtyard");
@@ -361,7 +361,7 @@ class AppearanceFeatureTest {
         assertThat(AppearanceTables.biographyFieldsValid("星璇", "", "小传", "十八星印", "   ")).isFalse();
 
         var rows = config.characterAppearance().all();
-        assertThat(rows).hasSize(17);
+        assertThat(rows).hasSize(41);
         assertThat(rows).allSatisfy(row -> {
             assertThat(AppearanceTables.biographyFieldsValid(
                     row.getArchiveName(), row.getNickname(), row.getBiographySummary(),

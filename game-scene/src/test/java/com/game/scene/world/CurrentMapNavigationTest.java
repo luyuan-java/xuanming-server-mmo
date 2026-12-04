@@ -386,6 +386,22 @@ class CurrentMapNavigationTest {
         assertThat(map14Courtyard.isWalkable(new Vec3(88.75, 73.25, 0))).isFalse();
         assertThat(map14Courtyard.isWalkable(new Vec3(142.75, 1.25, 0))).isFalse();
 
+        CurrentMapNavigation dieyunPass = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.DIEYUN_PASS_FOLDER, 31);
+        assertThat(dieyunPass.isWalkable(dieyunPass.spawn())).isTrue();
+        assertThat(dieyunPass.isWalkable(new Vec3(37.13579, 91.192109, 0))).isTrue();
+        assertThat(dieyunPass.isWalkable(new Vec3(94.228201, 74.022903, 0))).isTrue();
+        assertThat(dieyunPass.isWalkable(new Vec3(106.0, 72.0, 0))).isFalse();
+        assertThat(dieyunPass.isWalkable(new Vec3(-6.0, 72.0, 0))).isFalse();
+
+        CurrentMapNavigation map07000 = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.MAP07000_FOLDER, 7000);
+        assertThat(map07000.isWalkable(map07000.spawn())).isTrue();
+        assertThat(map07000.isWalkable(new Vec3(85.75, 85.25, 0))).isTrue();
+        assertThat(map07000.isWalkable(new Vec3(190.75, 173.25, 0))).isTrue();
+        assertThat(map07000.isWalkable(new Vec3(118.75, 145.25, 0))).isFalse();
+        assertThat(map07000.isWalkable(new Vec3(1.75, 130.25, 0))).isFalse();
+
         CurrentMapNavigation map03000 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP03000_FOLDER, 3000);
         assertThat(map03000.isWalkable(map03000.spawn())).isTrue();
