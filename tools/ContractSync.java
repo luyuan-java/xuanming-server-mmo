@@ -84,7 +84,6 @@ public final class ContractSync {
     private static final String TIP_FAULTS_OUT = "game-table/src/main/java/com/game/table/tip/TipFaults.java";
     private static final String TABLE_DATA_OUT = "config-data/tables";
     private static final String NAVIGATION_OUT = "config-data/navmesh/current_maps";
-    private static final String YUEXI_NAVIGATION = "village/yuexi-bay-20261115";
     private static final String SOURCE_INFO_OUT = "contract/SOURCE.properties";
     private static final List<String> MANAGED = List.of(PROTO_OUT, REGISTRY_OUT, TABLE_PROTO_OUT, TABLE_CONSTANTS_OUT,
             TIP_FAULTS_OUT, TABLE_DATA_OUT, SOURCE_INFO_OUT);

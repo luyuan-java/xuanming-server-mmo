@@ -108,14 +108,6 @@ class CurrentMapNavigationTest {
         assertThat(guideng.isWalkable(new Vec3(41.484375, 111.71875, 0))).isFalse();
         assertThat(guideng.isWalkable(new Vec3(6.71875, 80.0, 0))).isFalse();
 
-        CurrentMapNavigation map19003 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP19003_FOLDER, 19003);
-        assertThat(map19003.isWalkable(map19003.spawn())).isTrue();
-        assertThat(map19003.isWalkable(new Vec3(98.125, 154.296875, 0))).isTrue();
-        assertThat(map19003.isWalkable(new Vec3(82.890625, 57.03125, 0))).isTrue();
-        assertThat(map19003.isWalkable(new Vec3(91.09375, 100.0, 0))).isFalse();
-        assertThat(map19003.isWalkable(new Vec3(61.40625, 226.5625, 0))).isFalse();
-
         CurrentMapNavigation xuanyuan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.XUANYUAN_TOMB_F1_FOLDER, 10);
         assertThat(xuanyuan.isWalkable(xuanyuan.spawn())).isTrue();
