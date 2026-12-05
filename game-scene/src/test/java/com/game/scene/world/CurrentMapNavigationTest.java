@@ -410,6 +410,15 @@ class CurrentMapNavigationTest {
         assertThat(chitaoMarket.isWalkable(new Vec3(74.125, 75.625, 0))).isFalse();
         assertThat(chitaoMarket.isWalkable(new Vec3(7.5, 75.0, 0))).isFalse();
 
+        CurrentMapNavigation waterfallTown = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.WATERFALL_TOWN_FOLDER, 34);
+        assertThat(waterfallTown.isWalkable(waterfallTown.spawn())).isTrue();
+        assertThat(waterfallTown.isWalkable(new Vec3(134.0, 179.0, 0))).isTrue();
+        assertThat(waterfallTown.isWalkable(new Vec3(104.0, 284.0, 0))).isTrue();
+        assertThat(waterfallTown.isWalkable(new Vec3(127.125, 200.0, 0))).isFalse();
+        assertThat(waterfallTown.isWalkable(new Vec3(76.0, 170.0, 0))).isFalse();
+        assertThat(waterfallTown.isWalkable(new Vec3(16.0, 156.5, 0))).isFalse();
+
         CurrentMapNavigation map07000 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP07000_FOLDER, 7000);
         assertThat(map07000.isWalkable(map07000.spawn())).isTrue();

@@ -57,7 +57,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP04000_FOLDER = "map04000/pc04000-hd4x-20261202-v001";
     static final String MAP06000_FOLDER = "map06000/pc06000-lindi-hd4x-20261202";
     static final String MAP11005_FOLDER = "map11005/pc11005-full-density-20261204-v001";
-    static final String MAP24000_FOLDER = "map24000/festival24000hd4xs499m496";
+    static final String MAP24000_FOLDER = "map24000/festival24000hd4xnf1s499m496";
     static final String MAP60000_FOLDER = "map60000/pc60000-double-halls-hd4x-close-detail-20261204";
     static final String MAP23000_FOLDER = "map23000/pc23000-hd-20261202-v003";
     static final String MAP11000_FOLDER = "map11000/map03-festivals-v001";
@@ -76,6 +76,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP08001_FOLDER = "map08001/pc08001-hd4x-20261124-v001";
     static final String MAP33009_FOLDER = "map33009/pc33009-festivals-20261123-v001";
     static final String MAP41081_FOLDER = "map41081/pc41081-festivals-20261123-v001";
+    static final String WATERFALL_TOWN_FOLDER = "waterfall-town/pc01000-map01-native-20261204";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;
