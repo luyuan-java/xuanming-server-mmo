@@ -394,6 +394,22 @@ class CurrentMapNavigationTest {
         assertThat(dieyunPass.isWalkable(new Vec3(106.0, 72.0, 0))).isFalse();
         assertThat(dieyunPass.isWalkable(new Vec3(-6.0, 72.0, 0))).isFalse();
 
+        CurrentMapNavigation lutingFerry = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.LUTING_FERRY_FOLDER, 32);
+        assertThat(lutingFerry.isWalkable(lutingFerry.spawn())).isTrue();
+        assertThat(lutingFerry.isWalkable(new Vec3(46.8125, 53.25, 0))).isTrue();
+        assertThat(lutingFerry.isWalkable(new Vec3(74.0, 115.3125, 0))).isTrue();
+        assertThat(lutingFerry.isWalkable(new Vec3(37.9375, 59.9375, 0))).isFalse();
+        assertThat(lutingFerry.isWalkable(new Vec3(6.0, 60.0, 0))).isFalse();
+
+        CurrentMapNavigation chitaoMarket = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.CHITAO_MARKET_FOLDER, 33);
+        assertThat(chitaoMarket.isWalkable(chitaoMarket.spawn())).isTrue();
+        assertThat(chitaoMarket.isWalkable(new Vec3(107.171875, 73.546875, 0))).isTrue();
+        assertThat(chitaoMarket.isWalkable(new Vec3(87.1875, 128.875, 0))).isTrue();
+        assertThat(chitaoMarket.isWalkable(new Vec3(74.125, 75.625, 0))).isFalse();
+        assertThat(chitaoMarket.isWalkable(new Vec3(7.5, 75.0, 0))).isFalse();
+
         CurrentMapNavigation map07000 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP07000_FOLDER, 7000);
         assertThat(map07000.isWalkable(map07000.spawn())).isTrue();

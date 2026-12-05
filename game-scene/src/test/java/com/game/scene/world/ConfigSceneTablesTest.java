@@ -58,6 +58,8 @@ class ConfigSceneTablesTest {
         assertThat(tables.spawnPoint(29)).isEqualTo(new Vec3(88.0, 120.0, 0));
         assertThat(tables.spawnPoint(30)).isEqualTo(new Vec3(52.0, 116.0, 0));
         assertThat(tables.spawnPoint(31).horizontalDistance(new Vec3(13.578734, 65.489711, 0))).isLessThan(1e-6);
+        assertThat(tables.spawnPoint(32)).isEqualTo(new Vec3(16.5625, 7.875, 0));
+        assertThat(tables.spawnPoint(33)).isEqualTo(new Vec3(27.421875, 16.25, 0));
         assertThat(tables.spawnPoint(1000).horizontalDistance(new Vec3(13.000001953125008, -10.00000976562498, 0))).isLessThan(1e-9);
         assertThat(tables.spawnPoint(1007)).isEqualTo(new Vec3(64.0, 112.1875, 0));
         assertThat(tables.spawnPoint(2000)).isEqualTo(new Vec3(240.0, 248.0, 0));
@@ -92,8 +94,8 @@ class ConfigSceneTablesTest {
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
         }
         assertThat(tables.worldSceneConfigIds()).doesNotContain(19003);
-        assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8001, 8100, 8200, 9000, 10100, 11000, 11005, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000);
-        for (int id : new int[] {22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8001, 8100, 8200, 9000, 10100, 11000, 11005, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}) {
+        assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8001, 8100, 8200, 9000, 10100, 11000, 11005, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000);
+        for (int id : new int[] {22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8001, 8100, 8200, 9000, 10100, 11000, 11005, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}) {
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isNotSameAs(tables.navigation(5));
@@ -513,6 +515,11 @@ class ConfigSceneTablesTest {
         assertThat(map07000.spawn()).isEqualTo(tables.spawnPoint(7000));
         assertThat(map07000.isWalkable(new Vec3(85.75, 85.25, 0))).isTrue();
         assertThat(map07000.isWalkable(new Vec3(118.75, 145.25, 0))).isFalse();
+
+        CurrentMapNavigation lutingFerry = (CurrentMapNavigation) tables.navigation(32);
+        assertThat(lutingFerry.spawn()).isEqualTo(tables.spawnPoint(32));
+        assertThat(lutingFerry.isWalkable(new Vec3(46.8125, 53.25, 0))).isTrue();
+        assertThat(lutingFerry.isWalkable(new Vec3(37.9375, 59.9375, 0))).isFalse();
     }
 
     @Test
