@@ -55,7 +55,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String TAIXUAN_TEMPLE_FOLDER = "taixuan-temple/taixuan-temple-dual-20261127-v001";
     static final String MAP02000_FOLDER = "map02000/map09-02000-1to1-20261204";
     static final String MAP04000_FOLDER = "map04000/pc04000-hd4x-20261202-v001";
-    static final String MAP06000_FOLDER = "map06000/pc06000-lindi-hd4x-20261202";
+    static final String MAP06000_FOLDER = "map06000/pc06000-lindi-hd4x-nearfix-20261205";
     static final String MAP11005_FOLDER = "map11005/pc11005-full-density-20261204-v001";
     static final String MAP24000_FOLDER = "map24000/festival24000hd4xnf1s499m496";
     static final String MAP60000_FOLDER = "map60000/pc60000-double-halls-hd4x-close-detail-20261204";
@@ -70,13 +70,14 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String DIEYUN_PASS_FOLDER = "dieyun-pass/dieyun-pass-hd4x-20261203";
     static final String LUTING_FERRY_FOLDER = "luting-ferry/luting-ferry-v003-20261204";
     static final String CHITAO_MARKET_FOLDER = "chitao-market/chitao-market-hd4x-20261204";
-    static final String MAP03000_FOLDER = "map03000/pc03000-festivals-20261123-v001";
+    static final String MAP03000_FOLDER = "map03000/pc03000-festivals-hd8-20261205-v001";
     static final String MAP07000_FOLDER = "map07000/pc07000-hd4x-20261202";
     static final String MAP07001_FOLDER = "map07001/pc07001-festivals-20261123-v001";
     static final String MAP08001_FOLDER = "map08001/pc08001-hd4x-20261124-v001";
     static final String MAP33009_FOLDER = "map33009/pc33009-festivals-20261123-v001";
     static final String MAP41081_FOLDER = "map41081/pc41081-festivals-20261123-v001";
     static final String WATERFALL_TOWN_FOLDER = "waterfall-town/pc01000-map01-native-20261204";
+    static final String WINDMOON_GARDEN_FOLDER = "windmoon-garden/pc07000-spring-255-20261203-v001";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;

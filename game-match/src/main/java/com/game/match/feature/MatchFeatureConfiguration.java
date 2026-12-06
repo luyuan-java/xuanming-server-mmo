@@ -927,7 +927,8 @@ public class MatchFeatureConfiguration {
             ObjectProvider<TournamentService.TextGuard> tournamentTextGuard,
             ObjectProvider<GatherLauncher> gatherLauncher,
             ObjectProvider<RankedTables> rankedTables,
-            ObjectProvider<com.game.common.RunMode> runModeProvider) {
+            ObjectProvider<com.game.common.RunMode> runModeProvider,
+            DataSource dataSource) {
         TournamentService.TextGuard guard = tournamentTextGuard.getIfAvailable();
         com.game.common.RunMode runMode = runModeProvider.getIfAvailable(() -> com.game.common.RunMode.PROD);
         com.game.match.puzzle.TacticalPuzzleService.TextGuard puzzleGuard;
@@ -969,8 +970,17 @@ public class MatchFeatureConfiguration {
                 ? () -> new com.game.match.puzzle.TacticalPuzzleService.RankedPresetMeta(1, "")
                 : () -> new com.game.match.puzzle.TacticalPuzzleService.RankedPresetMeta(
                         rt.ruleVersion(), rt.configFingerprint());
+        com.game.common.player.PlayerProfiles.ConnectionSource connections =
+                dataSource instanceof com.alibaba.druid.pool.DruidDataSource pool
+                        ? pool::getConnection
+                        : wait -> dataSource.getConnection();
+        var profiles = new com.game.common.player.PlayerProfiles(connections, 1);
         return new com.game.match.puzzle.TacticalPuzzleService(
-                store, () -> matchIds.nextBattleId().orElse(0L), puzzleGuard, puzzleLauncher, metaProvider);
+                store, () -> matchIds.nextBattleId().orElse(0L), puzzleGuard, puzzleLauncher, metaProvider)
+                .withPublicNames((playerId, deadline) -> {
+                    var profile = profiles.load(List.of(playerId), deadline).get(playerId);
+                    return profile == null ? "" : profile.name();
+                });
     }
 
     @Bean

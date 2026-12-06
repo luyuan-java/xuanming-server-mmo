@@ -76,6 +76,8 @@ public final class TacticalPuzzleService {
     private final TextGuard textGuard;
     private final BattleLauncher launcher;
     private final RankedPresetMetaProvider presetMetaProvider;
+    /** 作者公开角色名查询（对齐 Go {@code challengePublicName}）；查不到返回空串，由客户端本地化模板兜底。 */
+    private java.util.function.BiFunction<Long, Deadline, String> publicNames = (player, deadline) -> "";
 
     public TacticalPuzzleService(
             TacticalPuzzleStore store,
@@ -88,6 +90,11 @@ public final class TacticalPuzzleService {
         this.textGuard = textGuard;
         this.launcher = launcher;
         this.presetMetaProvider = presetMetaProvider != null ? presetMetaProvider : () -> new RankedPresetMeta(1, "");
+    }
+
+    public TacticalPuzzleService withPublicNames(java.util.function.BiFunction<Long, Deadline, String> names) {
+        this.publicNames = Objects.requireNonNull(names, "names");
+        return this;
     }
 
     public List<MatchMethodHandler> clientHandlers() {
@@ -177,7 +184,7 @@ public final class TacticalPuzzleService {
                 return MatchMethodHandler.Reply.body(SaveTacticalPuzzleDraftResponse.newBuilder().setErrorMessage(tip(hintGuard)).build());
             }
         }
-        String authorName = "道友" + Long.toUnsignedString(playerId);
+        String authorName = publicName(playerId);
         try {
             TacticalPuzzleSummaryView saved = store.saveDraft(
                     playerId, authorName, req.getPuzzleId(), text.title(), text.hint(),
@@ -309,6 +316,16 @@ public final class TacticalPuzzleService {
             return ERR_TEXT_REJECTED;
         }
         return 0;
+    }
+
+    /** 查名失败不阻塞保存草稿：与 Go 一致 1 秒预算，异常/缺失一律存空串，绝不回退中文占位或私有账号。 */
+    private String publicName(long playerId) {
+        try {
+            return Objects.requireNonNullElse(publicNames.apply(playerId, Deadline.after(1000)), "");
+        } catch (RuntimeException unavailable) {
+            log.debug("[tactical_puzzle] 作者公开角色名暂缺 player={}", Long.toUnsignedString(playerId));
+            return "";
+        }
     }
 
     private static long sessionPlayerId(SessionContext session) {

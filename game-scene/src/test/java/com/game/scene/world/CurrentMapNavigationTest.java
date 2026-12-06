@@ -419,6 +419,15 @@ class CurrentMapNavigationTest {
         assertThat(waterfallTown.isWalkable(new Vec3(76.0, 170.0, 0))).isFalse();
         assertThat(waterfallTown.isWalkable(new Vec3(16.0, 156.5, 0))).isFalse();
 
+        CurrentMapNavigation windmoonGarden = CurrentMapNavigation.loadVersionedCurrentMap(
+                navigationRoot(), CurrentMapNavigation.WINDMOON_GARDEN_FOLDER, 35);
+        assertThat(windmoonGarden.isWalkable(windmoonGarden.spawn())).isTrue();
+        assertThat(windmoonGarden.isWalkable(new Vec3(147.75, 130.25, 0))).isTrue();
+        assertThat(windmoonGarden.isWalkable(new Vec3(126.75, 215.75, 0))).isTrue();
+        assertThat(windmoonGarden.isWalkable(new Vec3(130.25, 129.25, 0))).isFalse();
+        assertThat(windmoonGarden.isWalkable(new Vec3(70.25, 42.75, 0))).isFalse();
+        assertThat(windmoonGarden.isWalkable(new Vec3(1.75, 130.25, 0))).isFalse();
+
         CurrentMapNavigation map07000 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP07000_FOLDER, 7000);
         assertThat(map07000.isWalkable(map07000.spawn())).isTrue();
