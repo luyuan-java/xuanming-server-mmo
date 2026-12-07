@@ -810,7 +810,7 @@ message GuildWarCreditOwedRecord {          // 锁序位置 24
   uint64 op_id = 2;                  // 事务前预发的指令号;转换时原样用作 guild_asset_op.op_id(幂等键)
   uint64 guild_id = 3;               // 转入指令行的 guild_id(审计)
   uint32 kind = 4;                   // 转入指令行的 GuildAssetOpKind:WAR_REWARD / BOUNTY_PAYOUT
-  uint32 tx_type = 5;                // 转入指令行的 rollback TransactionType:TX_GUILD_WAR_REWARD / TX_GUILD_BOUNTY_PAYOUT
+  uint32 tx_type = 5;                // 转入指令行的 rollback TransactionType:TX_GUILD_WAR_REWARD / TX_GUILD_BOUNTY_PAYOUT / TX_GUILD_BOUNTY_REFUND(发布人本金退还)
   uint32 ref_id = 6;                 // 转入指令行的 ref_id(灵脉号 / 追杀令档位)
   uint32 period_key = 7;             // 转入指令行的 period_key
   bytes payload = 8;                 // AssetBundle 序列化字节,原样转入指令行

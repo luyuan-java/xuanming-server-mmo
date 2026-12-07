@@ -253,6 +253,11 @@ enum GuildChangeKind {
   GUILD_CHANGE_KIND_EMBLEM_UNLOCK_NOT_CHARGED = 17;  // 帮徽买断没扣成(被拒 / 中止 / 放弃),灵石未扣,徽记未解锁
   GUILD_CHANGE_KIND_WAR_BOUNTY_ACTIVATED      = 18;  // 追杀令的托管银两已扣到账,追杀令生效(扣款确认中 → 追杀中)
   GUILD_CHANGE_KIND_WAR_BOUNTY_ESCROW_FAILED  = 19;  // 追杀令的托管银两没有足额扣到,追杀令作废(扣款确认中 → 扣款未成)
+  // 20 是收款人自己那一笔帮战入账(帮战奖励 WAR_REWARD;追杀令赏金与本金退还 BOUNTY_PAYOUT)没有全部到账的结局。
+  // 同样只发给收款人本人(target = 本人),只在他手上没有回包时发:后台重投循环终结的,以及帮战结算当场投递终结的
+  // (结算由 Kafka 消费触发,没有人拿着回包)。到账照旧发 DELIVERY_DONE。帮战没有经济页那样的"最近结果"可拉,
+  // 只发 DELIVERY_DONE 的话客户端重拉背包什么也没多,玩家不知道这笔没到。
+  GUILD_CHANGE_KIND_WAR_CREDIT_NOT_DELIVERED  = 20;  // 帮战奖励 / 追杀令赏金或退款没有全部到账(被拒 / 中止 / 放弃 / 只到一部分)
 }
 
 message GuildChangedS2C {

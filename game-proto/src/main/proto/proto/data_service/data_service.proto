@@ -431,6 +431,10 @@ message CloseRoleAdmissionsRequest {
   uint64 required_owner_epoch = 5;
   uint64 required_save_seq = 6;
   common.base.ServiceCallAuth auth = 7;
+  // 要关的这一代的原件(scene 本地最后一次登记),与上面的 player/instance/revision/through 逐字段一致。
+  // SQL 里没有这一代(登记结局未知、其实没落地)时据它写一行关到这一代的登记:迟到落地的同代登记被 closed_through 挡住,
+  // scene 不用一直重发(account-role-authority.md「scene 入场登记本地原件的回收与关闭栅栏」)。不带只能关 SQL 已有的世代。
+  common.base.RoleAdmissionIdentity identity = 8;
 }
 message CloseRoleAdmissionsResponse { uint64 closed_through = 1; }
 message AckRoleTradeDrainRequest {

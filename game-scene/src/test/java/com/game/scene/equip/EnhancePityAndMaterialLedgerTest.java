@@ -47,10 +47,10 @@ class EnhancePityAndMaterialLedgerTest {
         BagItem weapon = player.bags().bag(BagType.INVENTORY).items().stream()
                 .filter(i -> i.configId() == v1Weapon.getId()).findFirst().orElseThrow();
         weapon.equipment(EquipmentState.newBuilder().setEnhanceLevel(9).build());
-        // +9->+10 需 15 颗可交易百炼石，+10->+11 满 20 次硬保底需 20 × (9×3002 + 21×3421 绑定淬灵符)。
+        // +9->+10 需 15 颗可交易百炼石，+10->+11（95:5 双材）满 20 次硬保底需 20 × (1×3002 + 29×3421 绑定淬灵符)。
         assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.ENHANCEMENT_STONE_ID, 2015L),
                 AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
-        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.REFINE_TALISMAN_ID, 420L),
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.REFINE_TALISMAN_ID, 580L),
                 true, AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
 
         // +9 -> +10：100% 必成（即使随机源返回最大值 9999，10000 > 9999 仍必成，pity_limit=0）
@@ -125,7 +125,7 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID))
                 .isEqualTo(2015L - 15L - 20L * expectedPlus11Cost);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID))
-                .isEqualTo(420L - 20L * expectedPlus11Extra);
+                .isEqualTo(580L - 20L * expectedPlus11Extra);
         assertThat(fixedLoseRules.bonus(1, 11)).isEqualTo(2100L);
         assertThat(fixedLoseRules.bonus(1, 12)).isEqualTo(2200L);
         assertThat(fixedLoseRules.bonus(1, 13)).isEqualTo(2300L);
@@ -143,7 +143,7 @@ class EnhancePityAndMaterialLedgerTest {
         long[] week1 = EquipmentCraftService.resolveWeek(monWeek1);
         assertThat(week1).isNotNull();
 
-        // 1. 困难 PVE 胜局（difficulty=2）-> +15（1 可交易 + 14 绑定）
+        // 1. 困难 PVE 胜局（difficulty=2）-> +15 全绑定自用（95:5 收口后 0 可交易）
         BattleSettlementData hardPveWin = BattleSettlementData.newBuilder()
                 .setBattleId(1L).setPlayerId(player.playerId())
                 .setMatchMode(MatchMode.MATCH_MODE_PVE_SOLO_VALUE)
@@ -151,7 +151,7 @@ class EnhancePityAndMaterialLedgerTest {
                 .setTotalRounds(4).setBattleDifficulty(2).build();
         var d1 = EquipmentCraftService.creditBattleMaterialRewardDelta(player, hardPveWin, monWeek1);
         assertThat(d1.totalUnitsAdded()).isEqualTo(15);
-        assertThat(d1.tradableUnitsAdded()).isEqualTo(1);
+        assertThat(d1.tradableUnitsAdded()).isZero();
         assertThat(d1.pvpLossIneligible()).isFalse();
 
         // 2. PVP 负局未达防挂机门槛（仅 1 次手动回合）-> +0，pvpLossIneligible=true，且不消耗 660 池
@@ -173,7 +173,7 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(endPush.getMaterialPvpLossIneligible()).isTrue();
         assertThat(player.clientRequestLedger().materialReward().getLifetimeEarned()).isEqualTo(15);
 
-        // 3. PVP 胜局 -> +15（含 1 可交易），总余额 30（含 2 可交易），领取 1 打造 + 19 强化石 -> 1 打造可交易 + 1 强化石可交易 + 18 强化石绑定
+        // 3. PVP 胜局 -> +15 全绑定，总余额 30 全绑定，领取 1 打造 + 19 强化石 -> 全绑定入包
         BattleSettlementData pvpWin = BattleSettlementData.newBuilder()
                 .setBattleId(3L).setPlayerId(player.playerId())
                 .setMatchMode(MatchMode.MATCH_MODE_POLARITY_5V5_VALUE)
@@ -181,11 +181,11 @@ class EnhancePityAndMaterialLedgerTest {
                 .setTotalRounds(5).setManualActionRounds(4).setEffectiveCombatContribution(true).build();
         var d3 = EquipmentCraftService.creditBattleMaterialRewardDelta(player, pvpWin, monWeek1);
         assertThat(d3.totalUnitsAdded()).isEqualTo(15);
-        assertThat(d3.tradableUnitsAdded()).isEqualTo(1);
+        assertThat(d3.tradableUnitsAdded()).isZero();
         // 阶段一禁止领取天工淬灵符（3421），仅在阶段二解锁
         var stage1TalismanReject = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9100L).setExpectedRevision(0L)
-                .setCraftingMaterialCount(0).setEnhancementStoneCount(6).setRefineTalismanCount(14).build(), bagView, monWeek1);
+                .setCraftingMaterialCount(0).setEnhancementStoneCount(1).setRefineTalismanCount(19).build(), bagView, monWeek1);
         assertThat(stage1TalismanReject.getErrorMessage().getId())
                 .isEqualTo(com.game.table.CommonErrorTip.common_error.kInvalidParameter_VALUE);
 
@@ -193,15 +193,15 @@ class EnhancePityAndMaterialLedgerTest {
                 .setClientRequestId(9101L).setExpectedRevision(0L)
                 .setCraftingMaterialCount(1).setEnhancementStoneCount(19).build(), bagView, monWeek1);
         assertThat(claimRes.getErrorMessage().getId()).isZero();
-        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isEqualTo(1);
-        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(1);
+        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isZero();
+        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(19);
 
-        // 4. 推至阶段一尾段（lifetime=655，tradable=60）-> 再胜一场仅补满 660（+5）且 0 可交易
+        // 4. 推至阶段一尾段（lifetime=655，tradable=0）-> 再胜一场仅补满 660（+5）且 0 可交易
         player.clientRequestLedger().setMaterialReward(EquipmentMaterialRewardLedgerState.newBuilder()
                 .setMigratedToV2(true)
                 .setLifetimeEarned(655)
-                .setTradableEarnedTotal(60)
+                .setTradableEarnedTotal(0)
                 .setAvailableUnits(0)
                 .setAvailableTradableUnits(0)
                 .setRevision(1L)
@@ -266,14 +266,14 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(week14Delta.totalUnitsAdded()).isEqualTo(15);
         assertThat(player.clientRequestLedger().materialReward().getStage2PoolCap()).isEqualTo(600);
 
-        // 阶段二按 3:7 自选领取 6 颗百炼石 + 14 张天工淬灵符：天工淬灵符严格绑定且幂等账本校验合法
+        // 阶段二按 1:19（5:95）自选领取 1 颗百炼石 + 19 张天工淬灵符：全绑定且幂等账本校验合法
         long revBeforeStage2Claim = player.clientRequestLedger().materialReward().getRevision();
         var stage2TalismanClaim = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9155L).setExpectedRevision(revBeforeStage2Claim)
-                .setCraftingMaterialCount(0).setEnhancementStoneCount(6).setRefineTalismanCount(14).build(), bagView, week14Ms);
+                .setCraftingMaterialCount(0).setEnhancementStoneCount(1).setRefineTalismanCount(19).build(), bagView, week14Ms);
         assertThat(stage2TalismanClaim.getErrorMessage().getId()).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.REFINE_TALISMAN_ID)).isZero();
-        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isEqualTo(14L);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isEqualTo(19L);
         assertThat(player.clientRequestLedger().isValid()).isTrue();
     }
 
@@ -315,10 +315,10 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(18L);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(28L);
 
-        // 切到 +10->+11：可交易石 18 颗足够主材 9 颗，但副材天工淬灵符（3421）永久绑定 -> 快照提示 will_bind_on_enhance=true，未确认被拦 28027
+        // 切到 +10->+11（95:5 双材）：可交易石 18 颗足够主材 1 颗，但副材天工淬灵符（3421，29 枚）永久绑定 -> 快照提示 will_bind_on_enhance=true，未确认被拦 28027
         player.bags().bag(BagType.INVENTORY).item(weapon.guid())
                 .equipment(EquipmentState.newBuilder().setEnhanceLevel(10).build());
-        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.REFINE_TALISMAN_ID, 21L),
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.REFINE_TALISMAN_ID, 29L),
                 true, AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
         var snapPlus11 = bagView.snapshot(player, BagType.INVENTORY).getItemsList().stream()
                 .filter(i -> i.getItemId() == weapon.guid()).findFirst().orElseThrow();
@@ -331,7 +331,7 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(blocked.tip()).isEqualTo(equip_error.kEquipBindConfirmRequired_VALUE);
         assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).bound()).isFalse();
 
-        // 确认 allow_bound_materials=true：主材仍严扣可交易 3002（18->9，绑定 3002 不误耗），副材扣绑定 3421（21->0），即使 +11 失败也立刻传染变绑
+        // 确认 allow_bound_materials=true：主材仍严扣可交易 3002（18->17，绑定 3002 不误耗），副材扣绑定 3421（29->0），即使 +11 失败也立刻传染变绑
         var confirmedFail = service.enhance(player, EnhanceEquipRequest.newBuilder()
                 .setItemId(weapon.guid()).setExpectedLevel(10).setExpectedPityCount(0)
                 .setAllowBoundMaterials(true).setClientRequestId(5103L).build());
@@ -339,24 +339,17 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(confirmedFail.success()).isFalse();
         assertThat(confirmedFail.enhancePityCount()).isEqualTo(1);
         assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).bound()).isTrue();
-        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(9L);
-        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(19L);
+        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(17L);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(27L);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isZero();
     }
 
     @Test
-    void 账号级60可交易跨角色防刷_未确认领取FailClosed_二阶段月卡解锁可交易不增总量() {
+    void 官方95比5收口后阶段一与二阶段持轻享卡均全绑定零可交易产出() {
         BattleFixture f = new BattleFixture();
         BagFeature bagView = new BagFeature(f.bags);
         long monWeek1 = 1_795_384_800_000L;
-        // 模拟账号级 60 份配额表（主号已用 60，小号建角后不可再超发；同时支持手动释放回调验证 fail-closed）
-        java.util.concurrent.atomic.AtomicInteger accountUsed = new java.util.concurrent.atomic.AtomicInteger(60);
-        java.util.List<com.game.scene.testing.FakePlayerRepository.PendingStage1QuotaSync> pendingSyncs = new java.util.ArrayList<>();
-        f.repo.setStage1QuotaSyncHandler((sync, repo) -> pendingSyncs.add(sync));
-
         ScenePlayer alt = f.enter(11, 8820L);
-        // 进场自动发起了一次账号配额同步，先挂起不回包，模拟同步尚未完成时小号胜局入账
-        assertThat(pendingSyncs).hasSize(1);
         BattleSettlementData hardPveWin = BattleSettlementData.newBuilder()
                 .setBattleId(901L).setPlayerId(alt.playerId())
                 .setMatchMode(MatchMode.MATCH_MODE_PVE_SOLO_VALUE)
@@ -364,25 +357,9 @@ class EnhancePityAndMaterialLedgerTest {
                 .setTotalRounds(4).setBattleDifficulty(2).build();
         var delta = EquipmentCraftService.creditBattleMaterialRewardDelta(alt, hardPveWin, monWeek1);
         assertThat(delta.totalUnitsAdded()).isEqualTo(15);
-        assertThat(delta.tradableUnitsAdded()).isEqualTo(1);
+        assertThat(delta.tradableUnitsAdded()).isZero();
+        assertThat(f.craft.getMaterialReward(alt, monWeek1).getSnapshot().getTradableLifetimeLimit()).isZero();
 
-        // 未经账号目录确认前，领取含可交易份数的批次必须 fail-closed 拒回 kServiceUnavailable，并附带可用快照供客户端识别核验中提示
-        var blockedClaim = f.craft.claimMaterialReward(alt, ClaimEquipmentMaterialRewardRequest.newBuilder()
-                .setClientRequestId(9201L).setExpectedRevision(0L)
-                .setCraftingMaterialCount(10).setEnhancementStoneCount(5).build(), bagView, monWeek1, f.world);
-        assertThat(blockedClaim.getErrorMessage().getId())
-                .isEqualTo(com.game.table.CommonErrorTip.common_error.kServiceUnavailable_VALUE);
-        assertThat(blockedClaim.getOutcome()).isEqualTo(com.game.proto.ClaimEquipmentMaterialRewardResponse.Outcome.UNKNOWN);
-        assertThat(blockedClaim.getSnapshot().getAvailable()).isTrue();
-
-        // 账号目录回包：该账号已用 60/60，本小号确认额度 0 -> 本地超额未确认可交易额平滑降级为绑定自用（总份数 15 不变）
-        pendingSyncs.removeFirst().complete(new com.game.player.store.PlayerStore.Stage1TradableQuotaOutcome(true, 0, accountUsed.get()));
-        assertThat(alt.clientRequestLedger().materialReward().getTradableEarnedTotal()).isZero();
-        assertThat(alt.clientRequestLedger().materialReward().getAvailableTradableUnits()).isZero();
-        assertThat(alt.clientRequestLedger().materialReward().getAvailableUnits()).isEqualTo(15L);
-        assertThat(f.craft.getMaterialReward(alt, monWeek1).getSnapshot().getTradableEarnedTotal()).isEqualTo(60);
-
-        // 降级后可正常领取全部 15 份绑定材料（0 可交易）
         var boundClaim = f.craft.claimMaterialReward(alt, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9202L).setExpectedRevision(0L)
                 .setCraftingMaterialCount(10).setEnhancementStoneCount(5).build(), bagView, monWeek1, f.world);
@@ -390,13 +367,7 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(alt.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isZero();
         assertThat(alt.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isEqualTo(10L);
 
-        // 下一场胜局因本场景已知账号已达 60/60，直接产生 0 可交易
-        var altWin2 = EquipmentCraftService.creditBattleMaterialRewardDelta(
-                alt, hardPveWin.toBuilder().setBattleId(902L).build(), monWeek1);
-        assertThat(altWin2.totalUnitsAdded()).isEqualTo(15);
-        assertThat(altWin2.tradableUnitsAdded()).isZero();
-
-        // 推入二阶段（lifetime=660）：开通有效仙途轻享卡后，每周 150 池胜局含 1 份可交易且不增总额度
+        // 推入二阶段（lifetime=660）：开通有效仙途轻享卡后，每周 150 池胜局仍严格全绑定（0 可交易，不作搬砖门票）
         alt.clientRequestLedger().setMaterialReward(EquipmentMaterialRewardLedgerState.newBuilder()
                 .setMigratedToV2(true)
                 .setLifetimeEarned(660)
@@ -410,12 +381,12 @@ class EnhancePityAndMaterialLedgerTest {
         var stage2CardWin = EquipmentCraftService.creditBattleMaterialRewardDelta(
                 alt, hardPveWin.toBuilder().setBattleId(903L).build(), monWeek1);
         assertThat(stage2CardWin.totalUnitsAdded()).isEqualTo(15);
-        assertThat(stage2CardWin.tradableUnitsAdded()).isEqualTo(1);
+        assertThat(stage2CardWin.tradableUnitsAdded()).isZero();
         assertThat(alt.clientRequestLedger().isValid()).isTrue();
         var stage2Claim = f.craft.claimMaterialReward(alt, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9203L).setExpectedRevision(1L)
                 .setCraftingMaterialCount(5).setEnhancementStoneCount(10).build(), bagView, monWeek1, f.world);
         assertThat(stage2Claim.getErrorMessage().getId()).isZero();
-        assertThat(alt.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isEqualTo(1L);
+        assertThat(alt.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isZero();
     }
 }

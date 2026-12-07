@@ -31,7 +31,7 @@ public final class PlayerClientRequestLedger {
     public static final int BATTLE_MATERIAL_UNITS = 10;
     public static final int BONUS_MATERIAL_UNITS = 5;
     public static final int LIFETIME_MATERIAL_LIMIT = 660;
-    public static final int TRADABLE_LIFETIME_LIMIT = 60;
+    public static final int TRADABLE_LIFETIME_LIMIT = 0; // 2026-12-07 官方 95:5 收口：战利材料全绑定自用
     public static final int WEEKLY_MATERIAL_LIMIT = 150;
     public static final int WEEKLY_MATERIAL_ROLLOVER_MAX_WEEKS = 4;
     public static final int WEEKLY_MATERIAL_ROLLOVER_MAX_POOL = WEEKLY_MATERIAL_LIMIT * WEEKLY_MATERIAL_ROLLOVER_MAX_WEEKS;

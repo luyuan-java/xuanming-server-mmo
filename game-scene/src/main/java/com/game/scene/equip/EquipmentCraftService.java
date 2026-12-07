@@ -767,19 +767,15 @@ public final class EquipmentCraftService {
         if (Integer.compareUnsigned(prevLifetime, LIFETIME_LIMIT) < 0) {
             int stage1Remain = LIFETIME_LIMIT - prevLifetime;
             addTotal = Math.min(grossUnits, stage1Remain);
-            int effectiveAccountUsed = Math.max(prevTradableTotal, Math.min(Math.max(0, accountStage1TradableUsed), TRADABLE_LIFETIME_LIMIT));
-            if (eval.isWin() && addTotal >= BATTLE_UNITS
-                    && Integer.compareUnsigned(effectiveAccountUsed, TRADABLE_LIFETIME_LIMIT) < 0) {
-                addTradable = 1;
-            }
+            addTradable = 0;
             if (Long.compareUnsigned(prev.getAvailableUnits(), -1L - Integer.toUnsignedLong(addTotal)) > 0) {
                 return BattleCreditDelta.NONE;
             }
             next.setMigratedToV2(true)
                     .setLifetimeEarned(prevLifetime + addTotal)
-                    .setTradableEarnedTotal(prevTradableTotal + addTradable)
+                    .setTradableEarnedTotal(prevTradableTotal)
                     .setAvailableUnits(prev.getAvailableUnits() + Integer.toUnsignedLong(addTotal))
-                    .setAvailableTradableUnits(prevAvailableTradable + Integer.toUnsignedLong(addTradable));
+                    .setAvailableTradableUnits(prevAvailableTradable);
         } else {
             Stage2WeekState stage2 = resolveStage2WeekState(prev, weekStart);
             if (stage2.clockRollback()) {
@@ -789,7 +785,7 @@ public final class EquipmentCraftService {
                 return BattleCreditDelta.NONE;
             }
             addTotal = Math.min(grossUnits, stage2.poolCap() - stage2.earned());
-            addTradable = (lightCardActive && eval.isWin() && addTotal >= BATTLE_UNITS) ? 1 : 0;
+            addTradable = 0;
             if (Long.compareUnsigned(prev.getAvailableUnits(), -1L - Integer.toUnsignedLong(addTotal)) > 0) {
                 return BattleCreditDelta.NONE;
             }
@@ -798,9 +794,6 @@ public final class EquipmentCraftService {
                     .setStage2PoolCap(stage2.poolCap())
                     .setEarnedThisWeek(stage2.earned() + addTotal)
                     .setAvailableUnits(prev.getAvailableUnits() + Integer.toUnsignedLong(addTotal));
-            if (addTradable > 0) {
-                next.setAvailableTradableUnits(prevAvailableTradable + Integer.toUnsignedLong(addTradable));
-            }
         }
         EquipmentMaterialRewardLedgerState built = next.build();
         if (!PlayerClientRequestLedger.isMaterialRewardValid(built)) {
@@ -1637,9 +1630,7 @@ public final class EquipmentCraftService {
         }
         if (batchUnits == 0) {
             out.setUnavailableReason(ServerTextIds.encode(weeklyPhase
-                    ? (lightCardActive
-                    ? ServerTextIds.SERVER_MATERIAL_REWARD_WEEKLY_LIGHT_CARD
-                    : ServerTextIds.SERVER_MATERIAL_REWARD_WEEKLY_BOUND)
+                    ? ServerTextIds.SERVER_MATERIAL_REWARD_WEEKLY_BOUND
                     : ServerTextIds.SERVER_MATERIAL_REWARD_STARTER_POOL));
         } else if (writable == equip_error.kEquipInBattle_VALUE) {
             out.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_MATERIAL_REWARD_IN_BATTLE));

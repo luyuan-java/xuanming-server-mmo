@@ -433,7 +433,7 @@ public final class AfkPassService {
                 .setServerNow(nowSec)
                 .setAutoReturnCityOnTeamEnd(recap.getAutoReturnCityOnTeamEnd())
                 .setUnlockedLoadoutSlots(AfkPassRules.unlockedLoadoutSlots(active))
-                .setStage2TradableEnabled(active)
+                .setStage2TradableEnabled(false) // 2026-12-07 官方 95:5 收口：轻享卡专注纯便利，不再作为搬砖可交易门票
                 .setMarketListingLimit(AfkPassRules.marketListingLimit(active))
                 .setStallDurationHours(AfkPassRules.stallDurationHours(active))
                 .setWeeklyFreeTrialQuota(weeklyQuota)

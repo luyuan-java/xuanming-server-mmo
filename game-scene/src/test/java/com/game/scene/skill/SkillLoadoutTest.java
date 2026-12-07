@@ -299,7 +299,7 @@ class SkillLoadoutTest {
     }
 
     @Test
-    void 按套按月租用7套流派槽位_补差价扩容_180天封顶_防溢买_仅扣真实灵石与幂等重放() throws Exception {
+    void 单套永久买断7套流派槽位_补差扩容_永不过期_防溢买_仅扣真实灵石与幂等重放() throws Exception {
         var f = new Fixture();
         f.service.withClock(f.clock);
         ScenePlayer player = f.player();
@@ -308,65 +308,71 @@ class SkillLoadoutTest {
         f.currency.add(player, com.game.scene.player.Wallet.BOUND_DIAMOND, 5000L, com.game.scene.audit.AssetAudit.Reason.GM_GRANT);
         f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 100L, com.game.scene.audit.AssetAudit.Reason.GM_GRANT);
         long nowSec = Math.floorDiv(f.clock.epochMillis(), 1000L);
-        long period = SkillLoadoutRules.RENT_PERIOD_SECONDS;
+        long monthSec = 30L * SkillLoadoutRules.SECONDS_PER_DAY;
 
-        // 1. 仅真实灵石可付：租 5 套需 150 灵石，5000 绑灵不可抵扣。
+        // 1. 仅真实灵石可付：买断 5 套需 300 灵石，5000 绑灵不可抵扣。
         var noDiamond = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91001L).setTargetRentedSlots(5).setAddPeriods(1).setExpectedCostDiamond(150L).build());
+                .setClientRequestId(91001L).setTargetRentedSlots(5).setAddPeriods(0).setExpectedCostDiamond(300L).build());
         assertThat(noDiamond.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentDiamondNotEnough_VALUE);
         assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(100L);
         assertThat(player.wallet().balance(com.game.scene.player.Wallet.BOUND_DIAMOND)).isEqualTo(5000L);
 
         // 2. 报价不符拒绝。
         var badQuote = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91002L).setTargetRentedSlots(1).setAddPeriods(1).setExpectedCostDiamond(29L).build());
+                .setClientRequestId(91002L).setTargetRentedSlots(1).setAddPeriods(0).setExpectedCostDiamond(59L).build());
         assertThat(badQuote.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentPriceChanged_VALUE);
 
-        // 3. 走真实 565 分发新租 1 套 × 30 天 = 30 灵石；重放幂等不二扣，同键换参拒绝。
+        // 3. 走真实 565 分发永久买断第 1 套 = 60 灵石（expires=0）；重放幂等不二扣，同键换参拒绝。
         var rentReq = RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91003L).setTargetRentedSlots(1).setAddPeriods(1).setExpectedCostDiamond(30L).build();
+                .setClientRequestId(91003L).setTargetRentedSlots(1).setAddPeriods(0).setExpectedCostDiamond(60L).build();
         var rented = f.dispatchRent(rentReq);
         assertThat(rented.getErrorMessage().getId()).isZero();
         assertThat(rented.getReplayed()).isFalse();
         assertThat(rented.getRentedExtraSlots()).isEqualTo(1);
-        assertThat(rented.getRentExpiresAtSec()).isEqualTo(nowSec + period);
-        assertThat(rented.getSpentDiamond()).isEqualTo(30L);
+        assertThat(rented.getRentExpiresAtSec()).isZero();
+        assertThat(rented.getSpentDiamond()).isEqualTo(60L);
         assertThat(rented.getState().getLoadout().getUnlockedSchemes()).isEqualTo(3);
-        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(70L);
+        assertThat(rented.getState().getLoadout().getRentUnitPriceDiamond()).isEqualTo(60L);
+        assertThat(rented.getState().getLoadout().getRentPeriodDays()).isZero();
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(40L);
 
         var replay = f.dispatchRent(rentReq);
         assertThat(replay.getErrorMessage().getId()).isZero();
         assertThat(replay.getReplayed()).isTrue();
-        assertThat(replay.getSpentDiamond()).isEqualTo(30L);
-        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(70L);
+        assertThat(replay.getSpentDiamond()).isEqualTo(60L);
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(40L);
 
-        var mismatch = f.dispatchRent(rentReq.toBuilder().setTargetRentedSlots(2).setExpectedCostDiamond(60L).build());
+        var mismatch = f.dispatchRent(rentReq.toBuilder().setTargetRentedSlots(2).setExpectedCostDiamond(120L).build());
         assertThat(mismatch.getErrorMessage().getId()).isEqualTo(CommonErrorTip.common_error.kInvalidParameter_VALUE);
 
-        // 4. 推进 15 天后补差价扩容 1 → 3 套（add_periods=0）：ceil(2*30*0.5)=30，到期日不变。
-        f.clock.advanceSeconds(period / 2);
+        // 4. 补差永久扩容 1 → 3 套（2×60 = 120 灵石），且时间推进 10 年仍永不过期。
+        f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 1000L, com.game.scene.audit.AssetAudit.Reason.GM_GRANT);
         var expand = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91004L).setTargetRentedSlots(3).setAddPeriods(0).setExpectedCostDiamond(30L).build());
+                .setClientRequestId(91004L).setTargetRentedSlots(3).setAddPeriods(0).setExpectedCostDiamond(120L).build());
         assertThat(expand.getErrorMessage().getId()).isZero();
         assertThat(expand.getRentedExtraSlots()).isEqualTo(3);
-        assertThat(expand.getRentExpiresAtSec()).isEqualTo(nowSec + period);
+        assertThat(expand.getRentExpiresAtSec()).isZero();
         assertThat(expand.getState().getLoadout().getUnlockedSchemes()).isEqualTo(5);
         assertThat(f.attributes.buildPanel(player).getMaxSchemes()).isEqualTo(5);
 
-        // 5. 租期内禁止缩减，且 180 天封顶拦截。
+        f.clock.advanceSeconds(10L * 365L * SkillLoadoutRules.SECONDS_PER_DAY);
+        var decadeLater = ClassSkillService.book(player, 0, false, Math.floorDiv(f.clock.epochMillis(), 1000L), f.attributes);
+        assertThat(decadeLater.getLoadout().getRentedExtraSlots()).isEqualTo(3);
+        assertThat(decadeLater.getLoadout().getUnlockedSchemes()).isEqualTo(5);
+
+        // 5. 禁止缩减，且拒绝 add_periods > 1（StackLimit）。
         var shrink = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91005L).setTargetRentedSlots(2).setAddPeriods(1).setExpectedCostDiamond(60L).build());
+                .setClientRequestId(91005L).setTargetRentedSlots(2).setAddPeriods(0).setExpectedCostDiamond(60L).build());
         assertThat(shrink.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentSlotsInvalid_VALUE);
 
-        f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 1000L, com.game.scene.audit.AssetAudit.Reason.GM_GRANT);
-        var overCap = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91006L).setTargetRentedSlots(3).setAddPeriods(6).setExpectedCostDiamond(540L).build());
-        assertThat(overCap.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentStackLimit_VALUE);
+        var overPeriods = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
+                .setClientRequestId(91006L).setTargetRentedSlots(4).setAddPeriods(2).setExpectedCostDiamond(60L).build());
+        assertThat(overPeriods.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentStackLimit_VALUE);
 
-        // 6. 轻享卡生效期防溢买：2免费+2轻享卡，仅可租最多 3 套（总 7 套），租 4 套拒绝。
-        player.setAfkPassExpiresAt(nowSec + period * 10);
+        // 6. 轻享卡生效期防溢买：2免费+2轻享卡+3永久=7 套封顶，再买第 4 套拒绝。
+        player.setAfkPassExpiresAt(Math.floorDiv(f.clock.epochMillis(), 1000L) + monthSec);
         var overbuy = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(91007L).setTargetRentedSlots(4).setAddPeriods(0).setExpectedCostDiamond(1L).build());
+                .setClientRequestId(91007L).setTargetRentedSlots(4).setAddPeriods(0).setExpectedCostDiamond(60L).build());
         assertThat(overbuy.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentSlotsInvalid_VALUE);
         assertThat(f.attributes.buildPanel(player).getMaxSchemes()).isEqualTo(7);
     }
@@ -449,7 +455,7 @@ class SkillLoadoutTest {
         player.learnedSkills().setRank(12005, 1);
         f.currency.add(player, com.game.scene.player.Wallet.DIAMOND, 500L, com.game.scene.audit.AssetAudit.Reason.GM_GRANT);
         long nowSec = Math.floorDiv(f.clock.epochMillis(), 1000L);
-        long period = SkillLoadoutRules.RENT_PERIOD_SECONDS;
+        long monthSec = 30L * SkillLoadoutRules.SECONDS_PER_DAY;
 
         // 1. 84 级零氪免费 2 套，写第 3 套被拒；升 85 级满级自动免费 3 套，写第 3 套通过。
         var lv84Book = ClassSkillService.book(player, 0, false, nowSec, f.attributes);
@@ -470,32 +476,34 @@ class SkillLoadoutTest {
         assertThat(allow3.getErrorMessage().getId()).isZero();
         assertThat(allow3.getState().getLoadout().getActiveSchemeId()).isEqualTo(3);
 
-        // 2. 85 级无轻享卡最多可租 4 套（3+4=7），租 5 套防溢买拒回。
+        // 2. 85 级无轻享卡最多可永久买断 4 套（3+4=7），买断 5 套防溢买拒回。
         var over5 = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(92001L).setTargetRentedSlots(5).setAddPeriods(1).setExpectedCostDiamond(150L).build());
+                .setClientRequestId(92001L).setTargetRentedSlots(5).setAddPeriods(0).setExpectedCostDiamond(300L).build());
         assertThat(over5.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentSlotsInvalid_VALUE);
 
-        // 3. 84 级轻享卡曾租满 3 套（2+2+3=7），中途升 85 级后可按新上限 2 套续期 30 天（60 灵石）而不被缩减拦住。
+        // 3. 84 级轻享卡期间永久买断 3 套（2+2+3=7，180 灵石）；升 85 级防溢买拦截，轻享卡到期后可补买第 4 套（60 灵石）永久全开 7 套。
         player.setLevel(84);
-        player.setAfkPassExpiresAt(nowSec + period * 10);
+        player.setAfkPassExpiresAt(nowSec + monthSec * 10);
         var rent3 = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(92002L).setTargetRentedSlots(3).setAddPeriods(1).setExpectedCostDiamond(90L).build());
+                .setClientRequestId(92002L).setTargetRentedSlots(3).setAddPeriods(0).setExpectedCostDiamond(180L).build());
         assertThat(rent3.getErrorMessage().getId()).isZero();
         assertThat(rent3.getState().getLoadout().getUnlockedSchemes()).isEqualTo(7);
 
         player.setLevel(85);
         f.clock.advanceSeconds(100);
         var over3 = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(92003L).setTargetRentedSlots(3).setAddPeriods(1).setExpectedCostDiamond(90L).build());
+                .setClientRequestId(92003L).setTargetRentedSlots(3).setAddPeriods(0).setExpectedCostDiamond(180L).build());
         assertThat(over3.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutRentSlotsInvalid_VALUE);
 
-        var renew2 = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(92004L).setTargetRentedSlots(2).setAddPeriods(1).setExpectedCostDiamond(60L).build());
-        assertThat(renew2.getErrorMessage().getId()).isZero();
-        assertThat(renew2.getRentedExtraSlots()).isEqualTo(2);
-        assertThat(renew2.getSpentDiamond()).isEqualTo(60L);
-        assertThat(renew2.getState().getLoadout().getFreeSchemes()).isEqualTo(3);
-        assertThat(renew2.getState().getLoadout().getUnlockedSchemes()).isEqualTo(7);
+        player.setAfkPassExpiresAt(0L);
+        var buy4 = f.dispatchRent(RentSkillLoadoutSlotsRequest.newBuilder()
+                .setClientRequestId(92004L).setTargetRentedSlots(4).setAddPeriods(0).setExpectedCostDiamond(60L).build());
+        assertThat(buy4.getErrorMessage().getId()).isZero();
+        assertThat(buy4.getRentedExtraSlots()).isEqualTo(4);
+        assertThat(buy4.getRentExpiresAtSec()).isZero();
+        assertThat(buy4.getSpentDiamond()).isEqualTo(60L);
+        assertThat(buy4.getState().getLoadout().getFreeSchemes()).isEqualTo(3);
+        assertThat(buy4.getState().getLoadout().getUnlockedSchemes()).isEqualTo(7);
     }
 
     @Test

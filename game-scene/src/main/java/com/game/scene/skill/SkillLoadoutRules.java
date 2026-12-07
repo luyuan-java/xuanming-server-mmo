@@ -21,8 +21,8 @@ import java.util.function.IntFunction;
 /**
  * 人物「战法·加点」一体化流派方案纯规则（对齐 C++ {@code skill_loadout_rules.h} 与 {@code player_skill.cpp}）：
  * 永久免费 2 套 + 达 85 级满级自动永久再赠 1 套（0 氪长期纯玩共 3 套免费）+ 仙途轻享卡生效期额外 +2 套
- * + 按套按月租用额外槽位（单套 30 真实灵石/30 天，共享统一到期日，最多叠 180 天），封顶 7 套；
- * 每套含 1 开场 + 3 被动 + 1 追击 + 1:1 绑定的四维加点方案；到期只锁不删。
+ * + 单套永久买断额外槽位（单套 60 真实灵石永久买断，永不过期、永不锁槽），封顶 7 套；
+ * 每套含 1 开场 + 3 被动 + 1 追击 + 1:1 绑定的四维加点方案；轻享卡到期只锁不删、已买断席位永久有效。
  */
 public final class SkillLoadoutRules {
 
@@ -39,13 +39,14 @@ public final class SkillLoadoutRules {
     public static final int MAX_OPENING_SLOTS = 1;
     public static final int MAX_NAME_CODE_POINTS = 12;
 
-    public static final long RENT_UNIT_PRICE_DIAMOND = 30L;
-    public static final int RENT_PERIOD_DAYS = 30;
+    // 2026-12-07 官方 95:5 与时间保值升级：单套 60 真实灵石永久买断（period=0、expires=0 表示永不过期）。
+    public static final long RENT_UNIT_PRICE_DIAMOND = 60L;
+    public static final int RENT_PERIOD_DAYS = 0;
     public static final long SECONDS_PER_DAY = 86_400L;
-    public static final long RENT_PERIOD_SECONDS = RENT_PERIOD_DAYS * SECONDS_PER_DAY;
-    public static final int RENT_MAX_REMAINING_DAYS = 180;
-    public static final long RENT_MAX_REMAINING_SECONDS = RENT_MAX_REMAINING_DAYS * SECONDS_PER_DAY;
-    public static final int RENT_MAX_PERIODS_PER_CALL = 6;
+    public static final long RENT_PERIOD_SECONDS = 0L;
+    public static final int RENT_MAX_REMAINING_DAYS = 0;
+    public static final long RENT_MAX_REMAINING_SECONDS = 0L;
+    public static final int RENT_MAX_PERIODS_PER_CALL = 1;
 
     private static final String[] BLOCKED_TERMS = {
             "官方", "客服", "管理员", "系统消息", "外挂", "代充", "私服", "gm", "admin"
@@ -76,9 +77,7 @@ public final class SkillLoadoutRules {
     private SkillLoadoutRules() { }
 
     public static int activeRentedSlots(int storedRentedSlots, long rentExpiresAtSec, long nowUnixSec) {
-        if (Long.compareUnsigned(rentExpiresAtSec, nowUnixSec) <= 0) {
-            return 0;
-        }
+        // 永久买断席位永不过期，忽略历史到期时间戳。
         long u = Integer.toUnsignedLong(storedRentedSlots);
         return (int) Math.min(u, MAX_RENTED_EXTRA_SLOTS);
     }
@@ -210,57 +209,22 @@ public final class SkillLoadoutRules {
 
     public static RentPlan planRent(int freeSchemes, boolean lightCardActive, int storedRentedSlots, long currentExpiresAtSec,
                                     long nowUnixSec, int targetRentedSlots, int addPeriods) {
-        int maxRentable = maxRentableExtraSlots(freeSchemes, lightCardActive);
-        int activeRented = activeRentedSlots(storedRentedSlots, currentExpiresAtSec, nowUnixSec);
-        boolean rentActive = activeRented > 0 && Long.compareUnsigned(currentExpiresAtSec, nowUnixSec) > 0;
-        long remainingSec = rentActive ? (currentExpiresAtSec - nowUnixSec) : 0L;
+        int maxBuyable = maxRentableExtraSlots(freeSchemes, lightCardActive);
+        int currentOwned = activeRentedSlots(storedRentedSlots, currentExpiresAtSec, nowUnixSec);
 
         long targetUnsigned = Integer.toUnsignedLong(targetRentedSlots);
         long periodsUnsigned = Integer.toUnsignedLong(addPeriods);
-        if (targetUnsigned < 1 || targetUnsigned > maxRentable) {
-            return new RentPlan(kSkillLoadoutRentSlotsInvalid_VALUE, 0, 0, 0, 0, 0);
-        }
-        int minAllowedInTerm = Math.min(activeRented, maxRentable);
-        if (rentActive && targetUnsigned < minAllowedInTerm) {
-            return new RentPlan(kSkillLoadoutRentSlotsInvalid_VALUE, 0, 0, 0, 0, 0);
-        }
         if (periodsUnsigned > RENT_MAX_PERIODS_PER_CALL) {
             return new RentPlan(kSkillLoadoutRentStackLimit_VALUE, 0, 0, 0, 0, 0);
         }
-        if (!rentActive && periodsUnsigned == 0) {
-            return new RentPlan(kInvalidParameter_VALUE, 0, 0, 0, 0, 0);
-        }
-        if (rentActive && periodsUnsigned == 0 && targetUnsigned <= activeRented) {
-            return new RentPlan(kInvalidParameter_VALUE, 0, 0, 0, 0, 0);
-        }
-
-        long addSec = periodsUnsigned * RENT_PERIOD_SECONDS;
-        if (periodsUnsigned > 0) {
-            if (Long.compareUnsigned(remainingSec, RENT_MAX_REMAINING_SECONDS) > 0
-                    || Long.compareUnsigned(RENT_MAX_REMAINING_SECONDS - remainingSec, addSec) < 0) {
-                return new RentPlan(kSkillLoadoutRentStackLimit_VALUE, 0, 0, 0, 0, 0);
-            }
-            if (nowUnixSec < 0 || remainingSec > Long.MAX_VALUE - addSec || nowUnixSec > Long.MAX_VALUE - remainingSec - addSec) {
-                return new RentPlan(kSkillLoadoutRentStackLimit_VALUE, 0, 0, 0, 0, 0);
-            }
+        if (targetUnsigned < 1 || targetUnsigned > maxBuyable || targetUnsigned <= currentOwned) {
+            return new RentPlan(kSkillLoadoutRentSlotsInvalid_VALUE, 0, 0, 0, 0, 0);
         }
 
         int target = (int) targetUnsigned;
-        int addedSlots = (rentActive && target > activeRented) ? (target - activeRented) : 0;
-        long prorateCost = 0L;
-        if (addedSlots > 0 && remainingSec > 0) {
-            long perPeriod = addedSlots * RENT_UNIT_PRICE_DIAMOND;
-            long fullPeriods = Long.divideUnsigned(remainingSec, RENT_PERIOD_SECONDS);
-            long remSec = Long.remainderUnsigned(remainingSec, RENT_PERIOD_SECONDS);
-            prorateCost = fullPeriods * perPeriod
-                    + (remSec == 0L ? 0L : (perPeriod * remSec + RENT_PERIOD_SECONDS - 1L) / RENT_PERIOD_SECONDS);
-            if (prorateCost == 0L) {
-                prorateCost = 1L;
-            }
-        }
-        long renewCost = target * RENT_UNIT_PRICE_DIAMOND * periodsUnsigned;
-        long newExpires = periodsUnsigned > 0 ? (nowUnixSec + remainingSec + addSec) : currentExpiresAtSec;
-        return new RentPlan(0, target, newExpires, prorateCost, renewCost, prorateCost + renewCost);
+        int addedSlots = target - currentOwned;
+        long totalCost = addedSlots * RENT_UNIT_PRICE_DIAMOND;
+        return new RentPlan(0, target, 0L, 0L, totalCost, totalCost);
     }
 
     /** 校验一份待保存的构筑方案；0 表示通过，否则返回对应的 tip 码。 */
@@ -398,7 +362,7 @@ public final class SkillLoadoutRules {
                 .setFreeSchemes(freeSchemes)
                 .setLightCardBonusSchemes(ctx.lightCardActive() ? LIGHT_CARD_BONUS_SCHEMES : 0)
                 .setRentedExtraSlots(activeRented)
-                .setRentExpiresAtSec(activeRented > 0 ? owned.rentExpiresAtSec() : 0L)
+                .setRentExpiresAtSec(0L)
                 .setServerNowSec(ctx.nowUnixSec())
                 .setRentUnitPriceDiamond(RENT_UNIT_PRICE_DIAMOND)
                 .setRentPeriodDays(RENT_PERIOD_DAYS)

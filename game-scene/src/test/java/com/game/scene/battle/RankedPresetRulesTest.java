@@ -168,6 +168,6 @@ class RankedPresetRulesTest {
         assertThat(rankedDelta.tradableUnitsAdded()).isZero();
         assertThat(rankedDelta.pvpLossIneligible()).isFalse();
         assertThat(player.clientRequestLedger().materialReward().getAvailableUnits()).isEqualTo(30L);
-        assertThat(player.clientRequestLedger().materialReward().getAvailableTradableUnits()).isEqualTo(2L);
+        assertThat(player.clientRequestLedger().materialReward().getAvailableTradableUnits()).isZero();
     }
 }
