@@ -1,5 +1,6 @@
 package com.game.scene.player;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.AttributeScheme;
 import com.game.player.store.state.AttributeState;
 import com.game.player.store.state.Vitals;
@@ -25,7 +26,7 @@ public final class PlayerAttributes {
 
     /** 默认方案（基线 kDefaultSchemeId / kDefaultSchemeName）。 */
     public static final int DEFAULT_SCHEME_ID = 1;
-    public static final String DEFAULT_SCHEME_NAME = "方案一";
+    public static final String DEFAULT_SCHEME_NAME = ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_1);
 
     /** 一套加点方案：维度号 → 已分配点（只存非 0，值按 uint32 的无符号值放在 long 里）。 */
     public static final class Scheme {
@@ -74,8 +75,8 @@ public final class PlayerAttributes {
         }
 
         boolean isDefault() {
-            return id == DEFAULT_SCHEME_ID && DEFAULT_SCHEME_NAME.equals(name) && allocated.isEmpty()
-                    && unknownFields.asMap().isEmpty();
+            return id == DEFAULT_SCHEME_ID && (DEFAULT_SCHEME_NAME.equals(name) || "方案一".equals(name))
+                    && allocated.isEmpty() && unknownFields.asMap().isEmpty();
         }
     }
 

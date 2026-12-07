@@ -5,6 +5,7 @@ import static com.game.table.SeasonErrorTip.season_error.*;
 
 import com.game.battle.engine.SeasonRules;
 import com.game.battle.engine.WuxingExpansionRules;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.PlayerSeasonSealRecordState;
 import com.game.player.store.state.SavedBattleBuildBookmarkState;
@@ -588,7 +589,18 @@ public final class SeasonService {
                     .build(), false);
         }
         long assignedId = targetIdx >= 0 ? list.get(targetIdx).getBookmarkId() : maxId + 1L;
-        String title = src.getTitle().isEmpty() ? "道友配装" : clampUtf8Bytes(src.getTitle(), MAX_BOOKMARK_TEXT_BYTES);
+        String title;
+        if (src.getTitle().isEmpty()) {
+            title = ServerTextIds.encode(ServerTextIds.SERVER_BOOKMARK_DEFAULT_TITLE);
+        } else {
+            title = clampUtf8Bytes(src.getTitle(), MAX_BOOKMARK_TEXT_BYTES);
+            if (com.game.scene.skill.SkillLoadoutRules.hasReservedTokenPrefix(title)) {
+                return new SaveBookmarkOutcome(SaveBattleBuildBookmarkResponse.newBuilder()
+                        .setErrorMessage(tip(INVALID_PARAMETER))
+                        .addAllAllBookmarks(buildBookmarkViews(player.season()))
+                        .build(), false);
+            }
+        }
         SavedBattleBuildBookmarkState.Builder item = SavedBattleBuildBookmarkState.newBuilder()
                 .setBookmarkId(assignedId)
                 .setTitle(title)
@@ -1252,7 +1264,9 @@ public final class SeasonService {
                 .setRetroHonorTargetExplicit(retroExplicit[0]);
         if (active == null) {
             fillHonors(player, 0, 0, retroTargetId, out);
-            return out.setAvailable(false).setUnavailableReason("当前暂无进行中的赛季").build();
+            return out.setAvailable(false)
+                    .setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_NO_ACTIVE))
+                    .build();
         }
         SeasonRuleTable rule = active.rule();
         SeasonRules.ResolvedSeason resolved = active.resolved();
@@ -1298,9 +1312,9 @@ public final class SeasonService {
                 .setCanSwitchSeal(writableErr == OK)
                 .setCanCatchup(writableErr == OK && fullPlan != null);
         if (writableErr == kSeasonInBattle_VALUE) {
-            out.setActionUnavailableReason("战斗中暂不能更换或追赶赛季印，请在结算后重试");
+            out.setActionUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_ACTION_IN_BATTLE));
         } else if (writableErr != OK) {
-            out.setActionUnavailableReason("当前角色状态暂时不能操作赛季印，请稍后再试");
+            out.setActionUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_ACTION_UNAVAILABLE));
         }
         List<SeasonSealTable> validSeals = tables.validSealsOf(rule.getId());
         for (SeasonSealTable seal : validSeals) {
@@ -1394,21 +1408,21 @@ public final class SeasonService {
                 .setAffixId(affixId);
         switch (affixId) {
             case SeasonRules.WEEKLY_AFFIX_SHIELD_OVERLOAD -> affix
-                    .setName("护盾过载周")
-                    .setDescription("全员对称：本季常规对局中双方技能施加的护盾量额外 +15%。")
-                    .setStrategyTip("推荐搭配破盾赛季印与破甲/护盾技能抢占节奏。");
+                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHIELD_OVERLOAD_NAME))
+                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHIELD_OVERLOAD_DESC))
+                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHIELD_OVERLOAD_TIP));
             case SeasonRules.WEEKLY_AFFIX_SPIRIT_RECOVERY -> affix
-                    .setName("灵息充盈周")
-                    .setDescription("全员对称：本季常规对局中双方执行普通防御额外回复 3% 最大法力。")
-                    .setStrategyTip("推荐搭配聚息援印或固阵守印打稳守蓄蓝反击。");
+                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SPIRIT_RECOVERY_NAME))
+                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SPIRIT_RECOVERY_DESC))
+                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SPIRIT_RECOVERY_TIP));
             case SeasonRules.WEEKLY_AFFIX_OPENING_GUARD -> affix
-                    .setName("先机守势周")
-                    .setDescription("全员对称：本季常规对局前 2 回合双方受到的直伤降低 8%。")
-                    .setStrategyTip("前两回合爆发更克制，推荐蓄势增益或固阵守印后发制人。");
+                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_OPENING_GUARD_NAME))
+                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_OPENING_GUARD_DESC))
+                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_OPENING_GUARD_TIP));
             case SeasonRules.WEEKLY_AFFIX_SHARP_TEMPO -> affix
-                    .setName("锋芒竞速周")
-                    .setDescription("全员对称：本季常规对局中攻击无护盾目标的直伤提升 5%。")
-                    .setStrategyTip("先破盾再集火收益更高，推荐破阵锐印/玄印联动群攻技。");
+                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHARP_TEMPO_NAME))
+                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHARP_TEMPO_DESC))
+                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHARP_TEMPO_TIP));
             default -> {
             }
         }

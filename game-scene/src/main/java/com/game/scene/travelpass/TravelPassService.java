@@ -3,6 +3,7 @@ package com.game.scene.travelpass;
 import static com.game.scene.world.SceneMessageIds.tip;
 
 import com.game.battle.engine.BattleConstants;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.ClaimTravelPassRewardRequest;
@@ -135,7 +136,7 @@ public final class TravelPassService {
         if (season == null) {
             return TravelPassSnapshot.newBuilder()
                     .setAvailable(false)
-                    .setUnavailableReason("游历手记暂未开放")
+                    .setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_TRAVEL_PASS_UNAVAILABLE))
                     .setServerNowMs(nowMs)
                     .setPassRevision(comp.passRevision())
                     .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
@@ -718,10 +719,12 @@ public final class TravelPassService {
                         ? bookshelfClaimable
                         : (snap.getClaimableFreeCount() + snap.getClaimablePremiumCount());
                 String desc = claimableTotal > 0
-                        ? "有 " + claimableTotal + " 档游历好礼待领取 · 免费轨可领，典藏轨可先玩满再补票"
+                        ? ServerTextIds.encode(ServerTextIds.SERVER_TRAVEL_PASS_CATALOG_CLAIMABLE_FMT,
+                                Integer.toString(claimableTotal))
                         : snap.getPremiumUnlocked()
-                                ? "典藏手记已解锁（永不过期）· 正常打试炼/会武自动涨游历印，无每日打卡"
-                                : "无每日打卡、正常战斗自动涨点；免费领定星保底符，满点后可自愿 180 灵石领典藏外观";
+                                ? ServerTextIds.encode(ServerTextIds.SERVER_TRAVEL_PASS_CATALOG_PREMIUM_DESC)
+                                : ServerTextIds.encode(ServerTextIds.SERVER_TRAVEL_PASS_CATALOG_FREE_DESC_FMT,
+                                        Long.toUnsignedString(snap.getPremiumPrice() > 0 ? snap.getPremiumPrice() : 180L));
                 PlayerActivityInfo.Builder entry = PlayerActivityInfo.newBuilder()
                         .setActivityId(ACTIVITY_ID_TRAVEL_PASS)
                         .setName(snap.getName())
@@ -739,7 +742,7 @@ public final class TravelPassService {
                         .setCompletionCountKnown(true)
                         .setCompletedCount(snap.getProgressPoints())
                         .setCompletionLimit(snap.getMaxPoints())
-                        .setCompletionPeriod("整期累计 · 无日清")
+                        .setCompletionPeriod(ServerTextIds.encode(ServerTextIds.SERVER_TRAVEL_PASS_PERIOD_CUMULATIVE))
                         .setHasClaimableReward(claimableTotal > 0);
                 for (int itemId : new int[]{3405, 3402}) {
                     ItemTable itemRow = tables.item(itemId);
@@ -751,7 +754,7 @@ public final class TravelPassService {
                             .setCount(itemId == 3402 ? 2 : 1)
                             .setName(itemRow.getName())
                             .setIconKey(itemRow.getIconKey())
-                            .setBindingDescription("绑定仅自用"));
+                            .setBindingDescription(ServerTextIds.encode(ServerTextIds.SERVER_ITEM_BINDING_SELF_ONLY)));
                 }
                 out.add(entry.build());
             }
@@ -772,11 +775,12 @@ public final class TravelPassService {
                     }
                 }
                 String desc = trialAvailableCount > 0
-                        ? "还有 " + trialAvailableCount + " 位角色可免费试穿 1 小时，阅读人物志并随时自由切换（0 数值加成）"
-                        : "永久收藏衣柜与人物志合篇 · 已拥有形象随时免费切换，0 战力加成";
+                        ? ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_APPEARANCE_TRIAL_DESC_FMT,
+                                Integer.toString(trialAvailableCount))
+                        : ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_APPEARANCE_OWNED_DESC);
                 out.add(PlayerActivityInfo.newBuilder()
                         .setActivityId(ACTIVITY_ID_APPEARANCE_SHOWCASE)
-                        .setName("留灯风物 · 免费试穿")
+                        .setName(ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_APPEARANCE_NAME))
                         .setDescription(desc)
                         .setIconKey("UI/Ugui/TravelPassV1/showcase_appearance_icon")
                         .setStatus(PlayerActivityStatus.PLAYER_ACTIVITY_OPEN)
@@ -789,7 +793,7 @@ public final class TravelPassService {
                         .setCompletionCountKnown(true)
                         .setCompletedCount(ownedCount)
                         .setCompletionLimit(totalCount)
-                        .setCompletionPeriod("常驻体验 · 零强迫")
+                        .setCompletionPeriod(ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_APPEARANCE_PERIOD))
                         .setHasClaimableReward(false)
                         .build());
             }
@@ -810,8 +814,8 @@ public final class TravelPassService {
                 }
                 out.add(PlayerActivityInfo.newBuilder()
                         .setActivityId(ACTIVITY_ID_SPIRIT_SHOP_SHOWCASE)
-                        .setName("灵石百宝阁 · 轻便利")
-                        .setDescription("明码标价 6–30 元绑定提速包、定星保底符、角色形象卡与轻享卡，0 战力上限加成")
+                        .setName(ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_SPIRIT_SHOP_NAME))
+                        .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_SPIRIT_SHOP_DESC))
                         .setIconKey("UI/Ugui/TravelPassV1/showcase_spirit_shop_icon")
                         .setStatus(PlayerActivityStatus.PLAYER_ACTIVITY_OPEN)
                         .setCanParticipate(true)
@@ -823,7 +827,7 @@ public final class TravelPassService {
                         .setCompletionCountKnown(starterLimit > 0)
                         .setCompletedCount(Math.max(0, starterLimit - starterRemaining))
                         .setCompletionLimit(starterLimit)
-                        .setCompletionPeriod("终身限额 · 按需自愿")
+                        .setCompletionPeriod(ServerTextIds.encode(ServerTextIds.SERVER_SHOWCASE_SPIRIT_SHOP_PERIOD))
                         .setHasClaimableReward(false)
                         .build());
             }

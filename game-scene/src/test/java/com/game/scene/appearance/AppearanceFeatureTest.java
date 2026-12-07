@@ -387,7 +387,7 @@ class AppearanceFeatureTest {
         // 初始目录完整但全部未拥有，未拥有穿戴必须被拒绝
         GetAppearanceInfoResponse init = GetAppearanceInfoResponse.parseFrom(
                 call("GetAppearanceInfo", GetAppearanceInfoRequest.getDefaultInstance()).getSerializedMessage());
-        assertThat(init.getInfo().getPetCosmeticsCount()).isEqualTo(23);
+        assertThat(init.getInfo().getPetCosmeticsCount()).isEqualTo(47);
         assertThat(init.getInfo().getSkillVfxCosmeticsCount()).isEqualTo(3);
         assertThat(init.getInfo().getPetCosmeticsList()).allSatisfy(e -> assertThat(e.getOwned()).isFalse());
         assertThat(init.getInfo().getSkillVfxCosmeticsList()).allSatisfy(e -> assertThat(e.getOwned()).isFalse());

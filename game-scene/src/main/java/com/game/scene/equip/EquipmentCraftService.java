@@ -2,6 +2,7 @@ package com.game.scene.equip;
 
 import static com.game.scene.world.SceneMessageIds.tip;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.EquipmentFixedAffixState;
 import com.game.player.store.state.EquipmentGemState;
@@ -117,6 +118,7 @@ public final class EquipmentCraftService {
     public static final int PVP_MIN_MANUAL_ROUNDS_FOR_LOSS = 2;
     public static final int CRAFTING_MATERIAL_ID = 3001;
     public static final int ENHANCEMENT_STONE_ID = 3002;
+    public static final int REFINE_TALISMAN_ID = 3421;
     private static final long DAY_MS = 86_400_000L;
     private static final long WEEK_MS = 7L * DAY_MS;
     /** UTC+8 05:00 换日偏移（UTC + 3h）。 */
@@ -239,7 +241,8 @@ public final class EquipmentCraftService {
         if (name != null && !name.isEmpty()) {
             return name;
         }
-        return "宗师#" + Long.toUnsignedString(player.playerId());
+        return ServerTextIds.encode(ServerTextIds.SERVER_MASTER_FALLBACK_NAME_FMT,
+                Long.toUnsignedString(player.playerId()));
     }
 
     /** 404 获取打造配方、固定词条目录、5 档品相公示表、权威指纹、forge_revision 与铸器熟练度。 */
@@ -616,9 +619,18 @@ public final class EquipmentCraftService {
         }
         long craftingCount = Integer.toUnsignedLong(request.getCraftingMaterialCount());
         long stoneCount = Integer.toUnsignedLong(request.getEnhancementStoneCount());
-        long total = craftingCount + stoneCount;
+        long talismanCount = Integer.toUnsignedLong(request.getRefineTalismanCount());
+        long total = craftingCount + stoneCount + talismanCount;
         if (total == 0 || total != Integer.toUnsignedLong(snap.getBatchUnits())) {
             return rejectMaterial(reqId, currentRev, INVALID_PARAMETER, true);
+        }
+        if (talismanCount > 0) {
+            if (!snap.getWeeklyPhaseActive()) {
+                return rejectMaterial(reqId, currentRev, INVALID_PARAMETER, true);
+            }
+            if (validMaterialItem(rules.tables().item(REFINE_TALISMAN_ID)) == null) {
+                return rejectMaterial(reqId, currentRev, INVALID_TABLE_DATA, true);
+            }
         }
         int writableTip = checkWritable(player, true);
         if (writableTip != OK) {
@@ -632,19 +644,21 @@ public final class EquipmentCraftService {
                 ? Math.min(curState.getAvailableTradableUnits(), curState.getAvailableUnits())
                 : 0L;
         long batchTradable = Math.min(total, availTradable);
+        // 天工淬灵符（3421）永远只发绑定堆；可交易份数优先分给打造材料（3001），余量给百炼石（3002）。
+        long craftingTradable = Math.min(craftingCount, batchTradable);
+        long craftingBound = craftingCount - craftingTradable;
+        long stoneTradable = Math.min(stoneCount, batchTradable - craftingTradable);
+        long stoneBound = stoneCount - stoneTradable;
+        long usedTradable = craftingTradable + stoneTradable;
         // 账号级阶段一 60 份硬防线（fail-closed）：存在未由账号表确认的阶段一可交易份数时，
         // 禁止先铸造可交易材料，先触发异步同步并回 SERVICE_UNAVAILABLE，杜绝删角/双角竞态超发。
         boolean enforceAccountQuota = world != null && world.repository().supportsAccountStage1TradableSync();
-        if (enforceAccountQuota && batchTradable > 0 && curState.getMigratedToV2()
+        if (enforceAccountQuota && usedTradable > 0 && curState.getMigratedToV2()
                 && Integer.compareUnsigned(curState.getTradableEarnedTotal(), curState.getStage1TradableConfirmed()) > 0) {
             world.syncAccountStage1Tradable(player, nowMs);
             return rejectMaterial(reqId, currentRev, SERVICE_UNAVAILABLE, false)
                     .toBuilder().setSnapshot(snap).build();
         }
-        long craftingTradable = Math.min(craftingCount, batchTradable);
-        long craftingBound = craftingCount - craftingTradable;
-        long stoneTradable = Math.min(stoneCount, batchTradable - craftingTradable);
-        long stoneBound = stoneCount - stoneTradable;
 
         Map<Integer, Long> tradableGrants = new LinkedHashMap<>();
         if (craftingTradable > 0) {
@@ -659,6 +673,9 @@ public final class EquipmentCraftService {
         }
         if (stoneBound > 0) {
             boundGrants.put(ENHANCEMENT_STONE_ID, stoneBound);
+        }
+        if (talismanCount > 0) {
+            boundGrants.put(REFINE_TALISMAN_ID, talismanCount);
         }
         PlayerBags candidate = PlayerBags.restore(player.bags().toState());
         candidate.normalize(bags.tables());
@@ -680,10 +697,12 @@ public final class EquipmentCraftService {
             allWritten.addAll(addedBound.written());
         }
         long newRev = currentRev + 1L;
+        long nextAvailable = curState.getAvailableUnits() - total;
+        long nextTradable = Math.min(availTradable - usedTradable, nextAvailable);
         EquipmentMaterialRewardLedgerState nextState = curState.toBuilder()
                 .setMigratedToV2(true)
-                .setAvailableUnits(curState.getAvailableUnits() - total)
-                .setAvailableTradableUnits(availTradable - batchTradable)
+                .setAvailableUnits(nextAvailable)
+                .setAvailableTradableUnits(nextTradable)
                 .setRevision(newRev)
                 .build();
         player.bags().commitPrepared(candidate);
@@ -695,6 +714,7 @@ public final class EquipmentCraftService {
                 .setMaterialRewardRevision(newRev)
                 .setCraftingMaterialCount(request.getCraftingMaterialCount())
                 .setEnhancementStoneCount(request.getEnhancementStoneCount())
+                .setRefineTalismanCount(request.getRefineTalismanCount())
                 .setCraftingTradableCount((int) craftingTradable)
                 .setEnhancementTradableCount((int) stoneTradable));
         bags.auditEquipment(player, List.of(), allWritten, AssetAudit.Reason.ITEM_AWARD, reqId,
@@ -938,7 +958,9 @@ public final class EquipmentCraftService {
         prepared.proxyMasterPlayerId = proxyMasterId;
         prepared.proxyFeeGold = stall.getProxyForgeFeeGold();
         prepared.proxyMasterName = stall.getMasterName().isEmpty()
-                ? ("宗师#" + Long.toUnsignedString(proxyMasterId)) : stall.getMasterName();
+                ? ServerTextIds.encode(ServerTextIds.SERVER_MASTER_FALLBACK_NAME_FMT,
+                        Long.toUnsignedString(proxyMasterId))
+                : stall.getMasterName();
         prepared.effectiveMasteryTier = EquipCraftQualityRules.MASTERY_MASTER;
         return OK;
     }
@@ -1607,16 +1629,22 @@ public final class EquipmentCraftService {
                 .setCraftingMaterial(buildMaterial(player, craftMat.getId(), 0, false))
                 .setEnhancementStone(buildMaterial(player, enhanceStone.getId(), 0, false))
                 .setCanClaim(canClaim);
+        if (weeklyPhase) {
+            ItemTable refineTalisman = validMaterialItem(rules.tables().item(REFINE_TALISMAN_ID));
+            if (refineTalisman != null) {
+                out.setRefineTalisman(buildMaterial(player, refineTalisman.getId(), 0, false));
+            }
+        }
         if (batchUnits == 0) {
-            out.setUnavailableReason(weeklyPhase
+            out.setUnavailableReason(ServerTextIds.encode(weeklyPhase
                     ? (lightCardActive
-                    ? "完成主要战斗可获得材料自选份数（每周一 05:00 +150 滚存蓄水，最多存 4 周至 600 份；仙途轻享卡生效中：胜局含 1 份可交易）。"
-                    : "完成主要战斗可获得材料自选份数（每周一 05:00 +150 滚存蓄水，最多存 4 周至 600 份，全绑定；开通仙途轻享卡可解锁胜局可交易产出）。")
-                    : "完成主要战斗可获得首套材料自选份数（首套总池660份，无每日限制）。");
+                    ? ServerTextIds.SERVER_MATERIAL_REWARD_WEEKLY_LIGHT_CARD
+                    : ServerTextIds.SERVER_MATERIAL_REWARD_WEEKLY_BOUND)
+                    : ServerTextIds.SERVER_MATERIAL_REWARD_STARTER_POOL));
         } else if (writable == equip_error.kEquipInBattle_VALUE) {
-            out.setUnavailableReason("战斗中暂不能领取，请在结算完成后重试。");
+            out.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_MATERIAL_REWARD_IN_BATTLE));
         } else if (!canClaim) {
-            out.setUnavailableReason("当前状态暂不能领取，请稍后重试。");
+            out.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_MATERIAL_REWARD_UNAVAILABLE));
         }
         return OK;
     }

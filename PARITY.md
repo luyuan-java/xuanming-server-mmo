@@ -1,5 +1,17 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-06 玩家可见服务端文案多语言令牌对齐（`ServerTextIds` `202001–202213` / `@@i18n:`）
+
+| 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| 游历手记/展示入口（去人民币金额）、瑞兽迎春、战斗首领预告与结算、赛季周词缀与配装书签、试炼志、活跃度、装备材料与名匠/品相、属性与战法方案默认名及自定义名防 `@@i18n:` 伪造 | `cpp/libs/services/` 统一改用 `localization::Encode` / `EncodeTable` 下发 `@@i18n:` 令牌，并在 `scheme_name_rules.h` 拦截前导空白+`@@i18n:` 伪造。 | **Java 已对齐**：`TravelPassService`（含去「6–30 元」人民币字样、180 灵石走参数）、`FestivalBeastService`、`EncounterMechanics`、`SeasonService`、`TrialJournalService`、`ActivityVitalityService`、`EquipmentCraftService`、`EquipCraftQualityRules`、`AttributeService`、`PlayerAttributes`、`SkillLoadoutRules` 与 `NameRules` 全部改用 `ServerTextIds.encode` / `encodeTable` 并在自定义方案名/展示名/书签标题处拒绝 `@@i18n:` 前缀；同步更新单测并验证通过。 | Java 已对齐 |
+
+## 2026-12-06 战术残局（TacticalPuzzle）作者公开角色名查询对齐 Go 语义
+
+| 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| 战术残局保存草稿作者名（`SaveTacticalPuzzleDraft` / `match_tactical_puzzle.author_name`） | `go/match/internal/logic/tactical_puzzle_logic.go` 调用 `challengePublicName`（1 秒超时查 `DataServiceClient.BatchGetPlayerName`），查不到或失败返回空串 `""`，不写中文兜底且不阻塞保存。 | **Java 已对齐**（提交 `065a9d9a` 落地并已复验）：`TacticalPuzzleService` 改由 `withPublicNames`（`MatchFeatureConfiguration` 经 `PlayerProfiles` 查询，1 秒预算）获取公开角色名，查不到/异常存 `""` 不阻塞保存；`TacticalPuzzleAuthorNameTest` + `TacticalPuzzleParityTest` **4/4 PASS**。<br>**Python 未完全对齐**：`src/xuanming/match/tactical_puzzle.py` 虽支持 `author_name_lookup`，但空值/失败仍兜底写入 `f"道友{caller.player_id}"`（待后续按 Go 改为空串）。 | Java 已对齐；Python 待移除中文兜底 |
+
 ## 2026-12-06 卧龙坡 03000 双节 `12445×12445` 高清版（`pc03000-festivals-hd8-20261205-v001`）四仓升级与旧版清理（配表 `v154`，共 59 张在线大世界地图）
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
@@ -2704,3 +2716,4 @@ Java 独立服通过 `tools/ContractSync.java` 从 C++ 当前权威源同步了�
 6. **本区判死接管的注册表复核（`r2-sm#4`）**：主仓在判死放行前加一次 etcd 线性一致读。Java 版的场景管理是否有「只看本副本镜像判死」的路径待核对，主仓查找窗口预计不适用。
 7. **世界频道按「属主已死」处理之前的注册表复核（`r2-sm#4` 的同族修复，不属数据覆盖）**：主仓 2026-12-05 落码，未编译、未复核。init 的死节点改派、rebalance 的 node_gone 迁移、进场懒改派、EnterScene 指定场景的死节点自愈、缩容排空的死属主收尾，五处在搬走或拆掉频道之前都向 etcd 做一次线性一致读，确实不在册才动手，在册或读不到一个字节不改。主仓设计 `docs/design/cross-zone-scene-travel.md` §11.7。Java 版有没有「按负载视图判死之后搬频道 / 拆频道」的等价路径待核对。待做。
 8. **读不到注册表的副本不当领导者（同上）**：主仓 2026-12-05 落码，未编译、未复核。scene_manager 每个可参选副本每 2 秒对本 zone 的注册表前缀做一次线性一致读，连续 10 秒读不到就让位并停止竞选，读到了再参选；没有副本读得到时本 zone 没有领导者，领导者动作全部暂停，RPC 数据面照常。主仓设计同一文档 §11.8。Java 版的选主锁与节点注册表是否同样分在两个存储、有没有「够不着注册表仍在任」的同类情形待核对。待做。
+9. **注册表读必须带期限、复核持续读不到要告警（同上）**：主仓 2026-12-05 落码，未编译、未复核。scene_manager 的全量同步原来读 etcd 注册表不带期限（etcd 客户端缺省等连接就绪，连不上时一直挂着，既不报错也不重试），改为每次至多等 2 秒；判死放行前的三类复核（本区判死、顶替判定、别的区的判定）连续 10 分钟读不到时告警 `SceneManagerRegistryRecheckFailing`（etcd 读不到，或注册表里有解析不了 / 区号不符的值）。主仓设计同一文档 §11.6「同批订正」。Java 版的注册表全量读有没有期限、复核出错有没有告警待核对。待做。

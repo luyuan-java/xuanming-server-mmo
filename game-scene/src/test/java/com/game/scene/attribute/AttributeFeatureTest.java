@@ -6,6 +6,7 @@ import com.game.api.proto.ClientForward;
 import com.game.api.proto.PlayerEnter;
 import com.game.api.proto.PlayerLeave;
 import com.game.common.RunMode;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.AttributeScheme;
 import com.game.player.store.state.AttributeState;
 import com.game.player.store.state.PlayerState;
@@ -160,7 +161,8 @@ class AttributeFeatureTest {
         assertThat(strength.getSort()).isEqualTo(3);
         assertThat(panel.getSchemesList()).hasSize(1);
         assertThat(panel.getSchemes(0).getSchemeId()).isEqualTo(1);
-        assertThat(panel.getSchemes(0).getName()).isEqualTo("方案一");
+        assertThat(panel.getSchemes(0).getName())
+                .isEqualTo(ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_1));
         assertThat(panel.getActiveSchemeId()).isEqualTo(1);
         assertThat(panel.getMaxSchemes()).isEqualTo(3);
         assertThat(panel.getCreateSchemeCostGold()).isEqualTo(1000);
@@ -376,7 +378,10 @@ class AttributeFeatureTest {
         assertThat(second.getPanel().getActiveSchemeId()).as("新方案不自动生效").isEqualTo(1);
         assertThat(third.getSchemeId()).isEqualTo(3);
         assertThat(third.getPanel().getSchemesList()).extracting(s -> s.getSchemeId() + s.getName())
-                .containsExactly("1方案一", "2方案二", "3方案三");
+                .containsExactly(
+                        "1" + ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_1),
+                        "2" + ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_2),
+                        "3" + ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_3));
         assertThat(fourth.getErrorMessage().getId()).as("满了先于扣费判").isEqualTo(25007);
         assertThat(fourth.hasPanel()).isFalse();
         assertThat(player().wallet().balance(Wallet.GOLD)).isEqualTo(500);

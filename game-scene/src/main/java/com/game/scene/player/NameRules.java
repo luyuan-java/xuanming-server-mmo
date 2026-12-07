@@ -1,5 +1,7 @@
 package com.game.scene.player;
 
+import com.game.localization.ServerTextIds;
+
 /**
  * 玩家自定义展示名的校验（属性方案名、宝宝名共用，同基线 player_attribute.cpp / player_pet.cpp 的同一口径）：
  * 非空、码点数不超上限、不含控制字符（U+0000–U+001F、U+007F）、至少一个可见码点
@@ -11,9 +13,23 @@ public final class NameRules {
     private NameRules() {
     }
 
+    public static boolean hasReservedTokenPrefix(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        if (name.startsWith(ServerTextIds.WIRE_TOKEN_PREFIX)) {
+            return true;
+        }
+        int pos = 0;
+        while (pos < name.length() && (name.charAt(pos) == ' ' || name.charAt(pos) == '\t')) {
+            pos++;
+        }
+        return name.startsWith(ServerTextIds.WIRE_TOKEN_PREFIX, pos);
+    }
+
     /** @param maxCodePoints 码点数上限（uint32，long 承载） */
     public static boolean isValidDisplayName(String name, long maxCodePoints) {
-        if (name.isEmpty()) {
+        if (name.isEmpty() || hasReservedTokenPrefix(name)) {
             return false;
         }
         long codePoints = 0;

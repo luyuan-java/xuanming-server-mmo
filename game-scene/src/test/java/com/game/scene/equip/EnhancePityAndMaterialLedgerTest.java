@@ -47,9 +47,11 @@ class EnhancePityAndMaterialLedgerTest {
         BagItem weapon = player.bags().bag(BagType.INVENTORY).items().stream()
                 .filter(i -> i.configId() == v1Weapon.getId()).findFirst().orElseThrow();
         weapon.equipment(EquipmentState.newBuilder().setEnhanceLevel(9).build());
-        // +9->+10 需 15 颗，+10->+11 满 20 次硬保底需 20 × 100 = 2000 颗，合计 2015 颗。
-        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.ENHANCEMENT_STONE_ID, 2015L),
-                AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
+        // +9->+10 需 15 颗，+10->+11 满 20 次硬保底需 20 × (9×3002 + 21×3421)。
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(
+                EquipmentCraftService.ENHANCEMENT_STONE_ID, 2015L,
+                EquipmentCraftService.REFINE_TALISMAN_ID, 420L),
+                true, AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
 
         // +9 -> +10：100% 必成（即使随机源返回最大值 9999，10000 > 9999 仍必成，pity_limit=0）
         var to10 = service.enhance(player, EnhanceEquipRequest.newBuilder()
@@ -94,20 +96,25 @@ class EnhancePityAndMaterialLedgerTest {
             assertThat(res.enhancePityCount()).isEqualTo(attempt);
         }
 
-        // 展示视图明确公示 material_count（随契约表同步）、pity_limit=20、current_pity_count=19、pity_guaranteed_next=true
-        int expectedPlus11Cost = BattleFixture.CONFIG.equipEnhance().all().stream()
+        // 展示视图明确公示双材（3002 + 3421）、pity_limit=20、current_pity_count=19、pity_guaranteed_next=true
+        var plus11Row = BattleFixture.CONFIG.equipEnhance().all().stream()
                 .filter(row -> row.getProfileId() == 1 && row.getLevel() == 11)
-                .findFirst().orElseThrow().getMaterialCount();
+                .findFirst().orElseThrow();
+        int expectedPlus11Cost = plus11Row.getMaterialCount();
+        int expectedPlus11Extra = plus11Row.getExtraMaterialCount();
         BagItem liveWeapon = player.bags().bag(BagType.INVENTORY).item(weapon.guid());
         BagItemInfo.Builder view = BagItemInfo.newBuilder();
         display.item(liveWeapon, view);
+        assertThat(view.getEnhanceMaxLevel()).isEqualTo(15);
         assertThat(view.getEnhancePityCount()).isEqualTo(19);
         assertThat(view.getEnhanceNext().getMaterialCount()).isEqualTo(expectedPlus11Cost);
+        assertThat(view.getEnhanceNext().getExtraMaterialConfigId()).isEqualTo(EquipmentCraftService.REFINE_TALISMAN_ID);
+        assertThat(view.getEnhanceNext().getExtraMaterialCount()).isEqualTo(expectedPlus11Extra);
         assertThat(view.getEnhanceNext().getPityLimit()).isEqualTo(20);
         assertThat(view.getEnhanceNext().getCurrentPityCount()).isEqualTo(19);
         assertThat(view.getEnhanceNext().getPityGuaranteedNext()).isTrue();
 
-        // 第 20 次触发硬保底 100% 必成 +11，保底归零，消耗精确等于 +10(15) + 20 * expectedPlus11Cost，总加成 2400 万分比（+24%）
+        // 第 20 次触发硬保底 100% 必成 +11，保底归零，双材精确扣除，总加成 2100 万分比（+21%），且 +11..+15 逐级 +1% 至 +25%
         var pityWin = service.enhance(player, EnhanceEquipRequest.newBuilder()
                 .setItemId(weapon.guid()).setExpectedLevel(10).setExpectedPityCount(19).setClientRequestId(2020L).build());
         assertThat(pityWin.tip()).isZero();
@@ -116,7 +123,13 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(pityWin.enhancePityCount()).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID))
                 .isEqualTo(2015L - 15L - 20L * expectedPlus11Cost);
-        assertThat(fixedLoseRules.bonus(1, 11)).isEqualTo(2400L);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID))
+                .isEqualTo(420L - 20L * expectedPlus11Extra);
+        assertThat(fixedLoseRules.bonus(1, 11)).isEqualTo(2100L);
+        assertThat(fixedLoseRules.bonus(1, 12)).isEqualTo(2200L);
+        assertThat(fixedLoseRules.bonus(1, 13)).isEqualTo(2300L);
+        assertThat(fixedLoseRules.bonus(1, 14)).isEqualTo(2400L);
+        assertThat(fixedLoseRules.bonus(1, 15)).isEqualTo(2500L);
     }
 
     @Test
@@ -168,6 +181,13 @@ class EnhancePityAndMaterialLedgerTest {
         var d3 = EquipmentCraftService.creditBattleMaterialRewardDelta(player, pvpWin, monWeek1);
         assertThat(d3.totalUnitsAdded()).isEqualTo(15);
         assertThat(d3.tradableUnitsAdded()).isEqualTo(1);
+        // 阶段一禁止领取天工淬灵符（3421），仅在阶段二解锁
+        var stage1TalismanReject = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
+                .setClientRequestId(9100L).setExpectedRevision(0L)
+                .setCraftingMaterialCount(0).setEnhancementStoneCount(6).setRefineTalismanCount(14).build(), bagView, monWeek1);
+        assertThat(stage1TalismanReject.getErrorMessage().getId())
+                .isEqualTo(com.game.table.CommonErrorTip.common_error.kInvalidParameter_VALUE);
+
         var claimRes = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9101L).setExpectedRevision(0L)
                 .setCraftingMaterialCount(1).setEnhancementStoneCount(19).build(), bagView, monWeek1);
@@ -190,10 +210,12 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(capStage1.tradableUnitsAdded()).isZero();
         assertThat(player.clientRequestLedger().materialReward().getLifetimeEarned()).isEqualTo(660);
 
-        // 5. 自动进入阶段二（weekly_phase_active=true）：本周累计至 150 全绑定后封顶；时钟回拨到上周不重开；跨入下周一 05:00 后重新开放
+        // 5. 自动进入阶段二（weekly_phase_active=true）：解锁天工淬灵符 3 选一，本周累计至 150 全绑定后封顶；时钟回拨到上周不重开；跨入下周一 05:00 后重新开放
         EquipmentMaterialRewardSnapshot phase2Snap = f.craft.getMaterialReward(player, monWeek1).getSnapshot();
         assertThat(phase2Snap.getWeeklyPhaseActive()).isTrue();
         assertThat(phase2Snap.getWeeklyLimit()).isEqualTo(150);
+        assertThat(phase2Snap.hasRefineTalisman()).isTrue();
+        assertThat(phase2Snap.getRefineTalisman().getConfigId()).isEqualTo(EquipmentCraftService.REFINE_TALISMAN_ID);
 
         int weekEarned = 0;
         for (int i = 0; i < 9; i++) {
@@ -242,6 +264,16 @@ class EnhancePityAndMaterialLedgerTest {
                 player, hardPveWin.toBuilder().setBattleId(25L).build(), week14Ms);
         assertThat(week14Delta.totalUnitsAdded()).isEqualTo(15);
         assertThat(player.clientRequestLedger().materialReward().getStage2PoolCap()).isEqualTo(600);
+
+        // 阶段二按 3:7 自选领取 6 颗百炼石 + 14 张天工淬灵符：天工淬灵符严格绑定且幂等账本校验合法
+        long revBeforeStage2Claim = player.clientRequestLedger().materialReward().getRevision();
+        var stage2TalismanClaim = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
+                .setClientRequestId(9155L).setExpectedRevision(revBeforeStage2Claim)
+                .setCraftingMaterialCount(0).setEnhancementStoneCount(6).setRefineTalismanCount(14).build(), bagView, week14Ms);
+        assertThat(stage2TalismanClaim.getErrorMessage().getId()).isZero();
+        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.REFINE_TALISMAN_ID)).isZero();
+        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isEqualTo(14L);
+        assertThat(player.clientRequestLedger().isValid()).isTrue();
     }
 
     @Test
@@ -282,13 +314,15 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(18L);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(28L);
 
-        // 切到 +10->+11：可交易石不足（仅 18 颗），补发 100 颗绑定石 -> 快照提示 will_bind_on_enhance=true，未确认被拦 28027
+        // 切到 +10->+11：可交易石 18 颗足够主材 9 颗，但副材天工淬灵符（3421）永久绑定 -> 快照提示 will_bind_on_enhance=true，未确认被拦 28027
         player.bags().bag(BagType.INVENTORY).item(weapon.guid())
                 .equipment(EquipmentState.newBuilder().setEnhanceLevel(10).build());
-        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.ENHANCEMENT_STONE_ID, 100L),
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.REFINE_TALISMAN_ID, 21L),
                 true, AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
         var snapPlus11 = bagView.snapshot(player, BagType.INVENTORY).getItemsList().stream()
                 .filter(i -> i.getItemId() == weapon.guid()).findFirst().orElseThrow();
+        assertThat(snapPlus11.getEnhanceNext().getTradableMaterialAvailable()).isEqualTo(18L);
+        assertThat(snapPlus11.getEnhanceNext().getTradableExtraMaterialAvailable()).isZero();
         assertThat(snapPlus11.getEnhanceNext().getWillBindOnEnhance()).isTrue();
 
         var blocked = service.enhance(player, EnhanceEquipRequest.newBuilder()
@@ -296,7 +330,7 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(blocked.tip()).isEqualTo(equip_error.kEquipBindConfirmRequired_VALUE);
         assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).bound()).isFalse();
 
-        // 确认 allow_bound_materials=true：即使 +11 掷骰失败，消耗了绑定石也立刻传染变绑，杜绝洗白套现
+        // 确认 allow_bound_materials=true：主材仍严扣可交易 3002（18->9，绑定 3002 不误耗），副材扣绑定 3421（21->0），即使 +11 失败也立刻传染变绑
         var confirmedFail = service.enhance(player, EnhanceEquipRequest.newBuilder()
                 .setItemId(weapon.guid()).setExpectedLevel(10).setExpectedPityCount(0)
                 .setAllowBoundMaterials(true).setClientRequestId(5103L).build());
@@ -304,6 +338,9 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(confirmedFail.success()).isFalse();
         assertThat(confirmedFail.enhancePityCount()).isEqualTo(1);
         assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).bound()).isTrue();
+        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(9L);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(19L);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isZero();
     }
 
     @Test

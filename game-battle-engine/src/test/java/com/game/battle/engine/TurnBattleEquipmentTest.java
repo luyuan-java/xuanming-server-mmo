@@ -322,24 +322,24 @@ class TurnBattleEquipmentTest {
     }
 
     @Test
-    void 控辅强化上限3584与1696放行_速度上限200绝不松动() {
+    void 控辅强化上限3600与1700放行_速度上限200绝不松动() {
         var validActor = BattleActorState.newBuilder().setMaxHealth(1000).setMaxMana(500);
         var enhancedSupport = com.game.proto.EquipmentEffects.newBuilder()
-                .setOutgoingHealBps(3584)
-                .setShieldCapacityBps(3584)
+                .setOutgoingHealBps(3600)
+                .setShieldCapacityBps(3600)
                 .setSpeedBps(200)
-                .putAilmentHitBps(1, 1696)
+                .putAilmentHitBps(1, 1700)
                 .build();
         assertThat(BattleEquipment.initialize(validActor, enhancedSupport)).isTrue();
-        assertThat(validActor.getEquipmentEffects().getOutgoingHealBps()).isEqualTo(3584);
-        assertThat(validActor.getEquipmentEffects().getShieldCapacityBps()).isEqualTo(3584);
-        assertThat(validActor.getEquipmentEffects().getAilmentHitBpsOrDefault(1, 0)).isEqualTo(1696);
+        assertThat(validActor.getEquipmentEffects().getOutgoingHealBps()).isEqualTo(3600);
+        assertThat(validActor.getEquipmentEffects().getShieldCapacityBps()).isEqualTo(3600);
+        assertThat(validActor.getEquipmentEffects().getAilmentHitBpsOrDefault(1, 0)).isEqualTo(1700);
 
-        // 超出 +11 克制上限（3585 / 1697）或速度超 200 一律拒绝
+        // 超出 +15 克制上限（3601 / 1701）或速度超 200 一律拒绝
         assertThat(BattleEquipment.initialize(BattleActorState.newBuilder(),
-                com.game.proto.EquipmentEffects.newBuilder().setOutgoingHealBps(3585).build())).isFalse();
+                com.game.proto.EquipmentEffects.newBuilder().setOutgoingHealBps(3601).build())).isFalse();
         assertThat(BattleEquipment.initialize(BattleActorState.newBuilder(),
-                com.game.proto.EquipmentEffects.newBuilder().putAilmentHitBps(1, 1697).build())).isFalse();
+                com.game.proto.EquipmentEffects.newBuilder().putAilmentHitBps(1, 1701).build())).isFalse();
         assertThat(BattleEquipment.initialize(BattleActorState.newBuilder(),
                 com.game.proto.EquipmentEffects.newBuilder().setSpeedBps(201).build())).isFalse();
     }

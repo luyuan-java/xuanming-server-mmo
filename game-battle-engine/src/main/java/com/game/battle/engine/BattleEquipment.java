@@ -43,9 +43,9 @@ final class BattleEquipment {
 
     /** 哨兵下标：标识单槽赛季印（不进入永久法宝数组，使用独立 {@code season_seal_state} 与 {@code season_seal_id}）。 */
     static final int SEASON_SEAL_INDEX = -1;
-    /** 控辅 V1 基础装 +11 克制强化受益后的有效全身上限（施放治疗/护盾 50% 份额 3200->3584，控场命中 25% 份额 1600->1696；速度恒定 200）。 */
-    static final int MAX_EFFECTIVE_SUPPORT_BPS = 3584;
-    static final int MAX_EFFECTIVE_AILMENT_HIT_BPS = 1696;
+    /** 控辅 V1 基础装 +15 克制强化受益后的有效全身上限（施放治疗/护盾 50% 份额 3200->3600，控场命中 25% 份额 1600->1700；速度恒定 200）。 */
+    static final int MAX_EFFECTIVE_SUPPORT_BPS = 3600;
+    static final int MAX_EFFECTIVE_AILMENT_HIT_BPS = 1700;
 
     private static boolean validArtifact(EquipmentArtifactSource a) {
         return a.getItemId() > 0 && SeasonRules.validArtifactDefinition(a.getEffectId(), a.getBonusBps(),

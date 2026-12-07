@@ -205,22 +205,50 @@ public final class EquipmentService {
         if (row == null) return Outcome.refused(equip_error.kEquipInternalError_VALUE);
         if (!rules.isEnhanceRowAvailable(row)) return Outcome.refused(equip_error.kEquipEnhanceUnavailable_VALUE);
         boolean material = row.getMaterialId() != 0 && row.getMaterialCount() != 0;
+        boolean hasExtraId = row.getExtraMaterialId() != 0;
+        boolean hasExtraCount = row.getExtraMaterialCount() != 0;
+        if (hasExtraId != hasExtraCount) return Outcome.refused(equip_error.kEquipInternalError_VALUE);
+        boolean extraMaterial = hasExtraId;
+        if (extraMaterial && row.getExtraMaterialId() == row.getMaterialId())
+            return Outcome.refused(equip_error.kEquipInternalError_VALUE);
         ItemTable materialRow = rules.tables().item(row.getMaterialId());
         if (material && (materialRow == null || materialRow.getEquipKind() != 0
                 || (profile != 0 && materialRow.getBattleUsable() != 0)))
             return Outcome.refused(equip_error.kEquipInternalError_VALUE);
+        ItemTable extraMaterialRow = extraMaterial ? rules.tables().item(row.getExtraMaterialId()) : null;
+        if (extraMaterial && (extraMaterialRow == null || extraMaterialRow.getEquipKind() != 0
+                || (profile != 0 && extraMaterialRow.getBattleUsable() != 0)))
+            return Outcome.refused(equip_error.kEquipInternalError_VALUE);
         long count = Integer.toUnsignedLong(row.getMaterialCount());
+        long extraCount = Integer.toUnsignedLong(row.getExtraMaterialCount());
         int materialTip = material ? quantityTip(p, row.getMaterialId(), count, equip_error.kEquipEnhanceMaterialNotEnough_VALUE) : 0;
         if (materialTip != 0) return Outcome.refused(materialTip);
-        // 可交易装备强化 T/B 隔离：可交易石充足时始终仅扣可交易石（即使传 allow_bound_materials=true 也不误耗绑定石）；
-        // 可交易石不足时默认拒回 kEquipBindConfirmRequired，确认后按实际消耗绑定堆传染。
+        int extraMaterialTip = extraMaterial ? quantityTip(p, row.getExtraMaterialId(), extraCount, equip_error.kEquipEnhanceMaterialNotEnough_VALUE) : 0;
+        if (extraMaterialTip != 0) return Outcome.refused(extraMaterialTip);
+        // 可交易装备强化 T/B 隔离：任一所需材料可交易充足时该项严格仅扣可交易堆；
+        // 任一项可交易不足时默认拒回 kEquipBindConfirmRequired，确认后按实际消耗绑定堆传染。
         boolean equipCurrentlyBound = found.item().bound();
-        boolean tradableOnly = false;
-        if (material && !equipCurrentlyBound) {
-            long tradableAvail = p.bags().bag(BagType.INVENTORY).plainTradableQuantity(row.getMaterialId());
-            if (tradableAvail >= count) {
-                tradableOnly = true;
-            } else if (!allowBoundMaterials) {
+        boolean primaryTradableOnly = false;
+        boolean extraTradableOnly = false;
+        boolean needsAnyBound = false;
+        if (!equipCurrentlyBound) {
+            if (material) {
+                long tradableAvail = p.bags().bag(BagType.INVENTORY).plainTradableQuantity(row.getMaterialId());
+                if (tradableAvail >= count) {
+                    primaryTradableOnly = true;
+                } else {
+                    needsAnyBound = true;
+                }
+            }
+            if (extraMaterial) {
+                long tradableExtra = p.bags().bag(BagType.INVENTORY).plainTradableQuantity(row.getExtraMaterialId());
+                if (tradableExtra >= extraCount) {
+                    extraTradableOnly = true;
+                } else {
+                    needsAnyBound = true;
+                }
+            }
+            if (needsAnyBound && !allowBoundMaterials) {
                 return Outcome.refused(equip_error.kEquipBindConfirmRequired_VALUE);
             }
         }
@@ -235,12 +263,17 @@ public final class EquipmentService {
         boolean success = roll.success();
         int level = success ? current + 1 : (int) Math.max(0, current - Integer.toUnsignedLong(row.getFailLevelLoss()));
         PlayerBags next = candidate(p);
-        List<Bag.Drawn> removed = List.of();
+        List<Bag.Drawn> removed = new ArrayList<>();
         boolean consumedBound = false;
         if (material) {
-            Bag.DrainOutcome drain = next.bag(BagType.INVENTORY).drainPlainExact(row.getMaterialId(), count, tradableOnly);
-            removed = drain.drawn();
-            consumedBound = drain.consumedBound();
+            Bag.DrainOutcome drain = next.bag(BagType.INVENTORY).drainPlainExact(row.getMaterialId(), count, primaryTradableOnly);
+            removed.addAll(drain.drawn());
+            consumedBound |= drain.consumedBound();
+        }
+        if (extraMaterial) {
+            Bag.DrainOutcome extraDrain = next.bag(BagType.INVENTORY).drainPlainExact(row.getExtraMaterialId(), extraCount, extraTradableOnly);
+            removed.addAll(extraDrain.drawn());
+            consumedBound |= extraDrain.consumedBound();
         }
         BagItem target = locate(next, id).item();
         target.equipment(target.equipment().toBuilder()

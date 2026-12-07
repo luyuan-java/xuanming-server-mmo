@@ -2,6 +2,7 @@ package com.game.scene.mission;
 
 import static com.game.scene.world.SceneMessageIds.tip;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ActivityClaimRecordState;
 import com.game.player.store.state.ActivityPointSourceState;
 import com.game.player.store.state.PlayerState;
@@ -136,16 +137,16 @@ public final class ActivityVitalityService {
         PlayerActivityVitalitySnapshot.Builder out = PlayerActivityVitalitySnapshot.newBuilder();
         PlayerActivityVitality ledger = player.activityVitality();
         if (!validLedger(ledger)) {
-            return out.setUnavailableReason("活跃账本异常").build();
+            return out.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_VITALITY_INVALID)).build();
         }
         ActivityVitalityRuleTable rule = activeRule();
         if (rule == null) {
-            return out.setUnavailableReason("活跃规则与阈值奖励尚未配置").build();
+            return out.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_VITALITY_UNCONFIGURED)).build();
         }
         List<ActivityVitalityRewardTable> rewards = rewardsForRule(rule.getId());
         Period period = resolvePeriod(rule, nowMs);
         if (period == null || !validThresholds(rule, rewards)) {
-            return out.setUnavailableReason("活跃配置异常或尚未开放").build();
+            return out.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_VITALITY_INVALID)).build();
         }
         int points = currentPoints(ledger, rule, period.startsAtMs());
         out.setAvailable(true)
@@ -175,11 +176,13 @@ public final class ActivityVitalityService {
                     && mutable;
             shown.setClaimed(claimed).setDurable(durable).setCanClaim(canClaim);
             if (claimed) {
-                shown.setUnavailableReason(durable ? "已领取" : "奖励保存中，请重查原领取");
+                shown.setUnavailableReason(ServerTextIds.encode(durable
+                        ? ServerTextIds.SERVER_ACTIVITY_REWARD_CLAIMED
+                        : ServerTextIds.SERVER_ACTIVITY_REWARD_CONFIRMING));
             } else if (Integer.compareUnsigned(points, threshold.getRequiredPoints()) < 0) {
-                shown.setUnavailableReason("活跃积分尚未达到门槛");
+                shown.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_POINTS_NOT_ENOUGH));
             } else if (!canClaim) {
-                shown.setUnavailableReason("当前状态暂不可领取");
+                shown.setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_CANNOT_CLAIM_NOW));
             }
             out.addRewards(shown);
         }

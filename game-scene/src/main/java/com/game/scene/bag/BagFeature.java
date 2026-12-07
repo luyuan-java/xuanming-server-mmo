@@ -144,17 +144,36 @@ public final class BagFeature implements SceneFeature {
                 entry.setMaxStack(spec.maxStackSize()).setEquipKind(spec.equipKind());
             }
             if (equipment != null) equipment.item(item, entry);
-            if (entry.hasEnhanceNext()
-                    && entry.getEnhanceNext().getMaterialConfigId() != 0
-                    && entry.getEnhanceNext().getMaterialCount() > 0) {
-                int matId = entry.getEnhanceNext().getMaterialConfigId();
-                long matCount = Integer.toUnsignedLong(entry.getEnhanceNext().getMaterialCount());
-                Bag inv = player.bags().bag(BagType.INVENTORY);
-                long tradableAvail = inv.plainTradableQuantity(matId);
-                long totalAvail = inv.plainQuantity(matId);
-                entry.getEnhanceNextBuilder().setTradableMaterialAvailable(tradableAvail);
-                if (!item.bound() && tradableAvail < matCount && totalAvail >= matCount) {
-                    entry.getEnhanceNextBuilder().setWillBindOnEnhance(true);
+            if (entry.hasEnhanceNext()) {
+                boolean hasPrimary = entry.getEnhanceNext().getMaterialConfigId() != 0
+                        && entry.getEnhanceNext().getMaterialCount() > 0;
+                boolean hasExtra = entry.getEnhanceNext().getExtraMaterialConfigId() != 0
+                        && entry.getEnhanceNext().getExtraMaterialCount() > 0;
+                if (hasPrimary || hasExtra) {
+                    Bag inv = player.bags().bag(BagType.INVENTORY);
+                    boolean hasEnoughTotal = true;
+                    boolean needsBound = false;
+                    if (hasPrimary) {
+                        int matId = entry.getEnhanceNext().getMaterialConfigId();
+                        long matCount = Integer.toUnsignedLong(entry.getEnhanceNext().getMaterialCount());
+                        long tradableAvail = inv.plainTradableQuantity(matId);
+                        long totalAvail = inv.plainQuantity(matId);
+                        entry.getEnhanceNextBuilder().setTradableMaterialAvailable(tradableAvail);
+                        if (totalAvail < matCount) hasEnoughTotal = false;
+                        if (tradableAvail < matCount) needsBound = true;
+                    }
+                    if (hasExtra) {
+                        int extraId = entry.getEnhanceNext().getExtraMaterialConfigId();
+                        long extraCount = Integer.toUnsignedLong(entry.getEnhanceNext().getExtraMaterialCount());
+                        long tradableExtra = inv.plainTradableQuantity(extraId);
+                        long totalExtra = inv.plainQuantity(extraId);
+                        entry.getEnhanceNextBuilder().setTradableExtraMaterialAvailable(tradableExtra);
+                        if (totalExtra < extraCount) hasEnoughTotal = false;
+                        if (tradableExtra < extraCount) needsBound = true;
+                    }
+                    if (!item.bound() && hasEnoughTotal && needsBound) {
+                        entry.getEnhanceNextBuilder().setWillBindOnEnhance(true);
+                    }
                 }
             }
             info.addItems(entry);

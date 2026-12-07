@@ -203,6 +203,16 @@ public final class EquipmentTables {
             if (row.getMaterialId() != 0 && row.getMaterialCount() != 0
                     && (material == null || material.getEquipKind() != 0 || material.getBattleUsable() != 0))
                 issues.add("EquipEnhance 材料配置异常 id=" + row.getId());
+            boolean hasExtraId = row.getExtraMaterialId() != 0;
+            boolean hasExtraCount = row.getExtraMaterialCount() != 0;
+            if (hasExtraId != hasExtraCount) {
+                issues.add("EquipEnhance 附加材料与数量未成对配置 id=" + row.getId());
+            } else if (hasExtraId) {
+                var extraMaterial = item(row.getExtraMaterialId());
+                if (row.getExtraMaterialId() == row.getMaterialId()
+                        || extraMaterial == null || extraMaterial.getEquipKind() != 0 || extraMaterial.getBattleUsable() != 0)
+                    issues.add("EquipEnhance 附加材料配置异常 id=" + row.getId());
+            }
         }
         for (var row : gems.values()) {
             var item = item(row.getId());

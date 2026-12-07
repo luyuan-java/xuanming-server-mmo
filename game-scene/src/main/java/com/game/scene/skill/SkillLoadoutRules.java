@@ -3,6 +3,7 @@ package com.game.scene.skill;
 import static com.game.table.CommonErrorTip.common_error.kInvalidParameter_VALUE;
 import static com.game.table.SkillErrorTip.skill_error.*;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.PlayerSkillEntry;
 import com.game.player.store.state.SkillLoadoutSchemeState;
 import com.game.proto.SkillLoadoutSchemeInfo;
@@ -135,15 +136,31 @@ public final class SkillLoadoutRules {
 
     public static String defaultSchemeName(int schemeId) {
         return switch (schemeId) {
-            case 1 -> "方案一";
-            case 2 -> "方案二";
-            case 3 -> "方案三";
-            case 4 -> "方案四";
-            case 5 -> "方案五";
-            case 6 -> "方案六";
-            case 7 -> "方案七";
-            default -> "方案" + Integer.toUnsignedString(schemeId);
+            case 1 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_1);
+            case 2 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_2);
+            case 3 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_3);
+            case 4 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_4);
+            case 5 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_5);
+            case 6 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_6);
+            case 7 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_7);
+            case 8 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_8);
+            case 9 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_9);
+            default -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_FMT, Integer.toUnsignedString(schemeId));
         };
+    }
+
+    public static boolean hasReservedTokenPrefix(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        if (name.startsWith(ServerTextIds.WIRE_TOKEN_PREFIX)) {
+            return true;
+        }
+        int pos = 0;
+        while (pos < name.length() && (name.charAt(pos) == ' ' || name.charAt(pos) == '\t')) {
+            pos++;
+        }
+        return name.startsWith(ServerTextIds.WIRE_TOKEN_PREFIX, pos);
     }
 
     private static boolean isInvisibleCodePoint(int cp) {
@@ -151,9 +168,9 @@ public final class SkillLoadoutRules {
                 || cp == 0x202F || cp == 0x205F || cp == 0x2060 || cp == 0x3000 || cp == 0xFEFF;
     }
 
-    /** 方案名合法性校验：UTF-8 1..12 字符、非全空白、无控制字符/尖括号、过敏感词检查（对齐 C++ ValidateSchemeName）。 */
+    /** 方案名合法性校验：UTF-8 1..12 字符、非全空白、禁止 @@i18n: 前缀、无控制字符/尖括号、过敏感词检查（对齐 C++ ValidateSchemeName）。 */
     public static boolean validateSchemeName(String name) {
-        if (name == null || name.isEmpty()) {
+        if (name == null || name.isEmpty() || hasReservedTokenPrefix(name)) {
             return false;
         }
         int codePoints = 0;

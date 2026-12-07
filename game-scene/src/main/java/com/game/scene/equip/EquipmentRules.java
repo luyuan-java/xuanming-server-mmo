@@ -79,12 +79,20 @@ public final class EquipmentRules {
                 .setValue((int) (row.min() + below(row.cap() - row.min() + 1))));
     }
     public static final int V1_GUARANTEED_MAX_ENHANCE_LEVEL = 10;
-    public static final int V1_MAX_ENHANCE_LEVEL = 11;
+    public static final int V1_MAX_ENHANCE_LEVEL = 15;
     public static final int V1_ENHANCE_BONUS_PER_LEVEL = 200;
-    public static final int V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2400;
+    public static final int V1_HIGH_ENHANCE_BONUS_PER_LEVEL = 100;
+    public static final int V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2500;
     /** 控辅强化公平受益份额（万分比，对齐 C++ equip_attribute_rules.h）：奶盾 50%、控场命中 25%、速度永不缩放。 */
     public static final int V1_SUPPORT_ENHANCE_SHARE_PERMYRIAD = 5000;
     public static final int V1_CONTROL_ENHANCE_SHARE_PERMYRIAD = 2500;
+
+    public static int v1ExpectedEnhanceBonusPermyriad(int level) {
+        if (level <= 0 || level > V1_MAX_ENHANCE_LEVEL) return 0;
+        if (level <= V1_GUARANTEED_MAX_ENHANCE_LEVEL) return V1_ENHANCE_BONUS_PER_LEVEL * level;
+        return V1_ENHANCE_BONUS_PER_LEVEL * V1_GUARANTEED_MAX_ENHANCE_LEVEL
+                + V1_HIGH_ENHANCE_BONUS_PER_LEVEL * (level - V1_GUARANTEED_MAX_ENHANCE_LEVEL);
+    }
 
     public int level(BagItem item) {
         if (item.equipment() == null) return 0;
@@ -92,7 +100,7 @@ public final class EquipmentRules {
         int profile = row == null ? 0 : row.getEquipProfile();
         return (int) Math.min(Integer.toUnsignedLong(item.equipment().getEnhanceLevel()), tables.maxEnhance(profile));
     }
-    /** V1 强化行契约：+1..+10 100% 必成零金币无保底；+11 概率提前成+硬保底必成（+24%，不掉级，零金币）。 */
+    /** V1 强化行契约：+1..+10 100% 必成零金币无保底无副材；+11..+15 概率提前成+硬保底必成（每级 +1% 至 +25%，不掉级，零金币，双材 3002+3421）。 */
     public boolean isEnhanceRowAvailable(com.game.table.EquipEnhanceTable row) {
         if (row == null) return false;
         int profile = row.getProfileId();
@@ -105,11 +113,16 @@ public final class EquipmentRules {
                 && material != null && material.getEquipKind() == 0 && material.getBattleUsable() == 0;
         if (!baseMaterialOk || level <= 0 || level > V1_MAX_ENHANCE_LEVEL) return false;
         if (level <= V1_GUARANTEED_MAX_ENHANCE_LEVEL) {
-            return row.getBonusPermyriad() == V1_ENHANCE_BONUS_PER_LEVEL * level
-                    && row.getSuccessRate() == 10_000 && row.getPityLimit() == 0;
+            return row.getBonusPermyriad() == v1ExpectedEnhanceBonusPermyriad(level)
+                    && row.getSuccessRate() == 10_000 && row.getPityLimit() == 0
+                    && row.getExtraMaterialId() == 0 && row.getExtraMaterialCount() == 0;
         }
-        return level == V1_MAX_ENHANCE_LEVEL
-                && row.getBonusPermyriad() == V1_TOP_ENHANCE_BONUS_PERMYRIAD
+        var extraMaterial = tables.item(row.getExtraMaterialId());
+        boolean extraMaterialOk = row.getExtraMaterialId() != 0 && row.getExtraMaterialCount() > 0
+                && row.getExtraMaterialId() != row.getMaterialId()
+                && extraMaterial != null && extraMaterial.getEquipKind() == 0 && extraMaterial.getBattleUsable() == 0;
+        return extraMaterialOk
+                && row.getBonusPermyriad() == v1ExpectedEnhanceBonusPermyriad(level)
                 && row.getSuccessRate() > 0 && row.getSuccessRate() < 10_000
                 && row.getPityLimit() > 0;
     }

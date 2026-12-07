@@ -2,6 +2,7 @@ package com.game.battle.engine;
 
 import com.game.common.combat.CombatDamageRules;
 import com.game.common.math.Unsigned;
+import com.game.localization.ServerTextIds;
 import com.game.proto.BattleBuffEntry;
 import com.game.proto.BattleEventItem;
 import com.game.proto.BattlePlayerSnapshot;
@@ -512,7 +513,7 @@ final class EncounterMechanics {
                 BattleTelegraphEntry resolved = entry.toBuilder()
                         .setStatus(BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL)
                         .setStateVersion(++telegraphStateVersion)
-                        .setLabel("回春护卫阵亡，治疗中断触发灵力反噬")
+                        .setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_HEAL_GUARD_DIED))
                         .build();
                 ctx.events().addResolvedTelegraph(resolved);
                 updatedResolved.add(resolved);
@@ -1058,7 +1059,7 @@ final class EncounterMechanics {
                             .setIntentKind(BattleConstants.TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE)
                             .setStatus(BattleConstants.TELEGRAPH_STATUS_UPCOMING)
                             .setStateVersion(++telegraphStateVersion)
-                            .setLabel("春禧重击蓄力：下回合慢速物理重击锁定目标，防御可减半、控场可打断")
+                            .setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SPRING_HEAVY_CHARGE))
                             .build());
                 }
             }
@@ -1082,14 +1083,14 @@ final class EncounterMechanics {
                 long tid = pickEnemyTarget(boss);
                 entry.setIntentKind(BattleConstants.TELEGRAPH_KIND_BOSS_MAGIC_STRIKE)
                         .setTargetActorId(tid)
-                        .setLabel("灵障重击：下回合慢速法术重击，防御或护罩化解可触发首领破绽");
+                        .setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_BARRIER_HEAVY));
                 if (tid != 0L) {
                     entry.addTargetActorIds(tid);
                 }
             } else if (bossTrialKind == BattleConstants.BOSS_TRIAL_KIND_VENOM) {
                 entry.setIntentKind(BattleConstants.TELEGRAPH_KIND_BOSS_VENOM_AOE)
                         .setTargetActorId(0L)
-                        .setLabel("玄毒冲击：下回合慢速群体法术伤害，防御可减半、控场打断触发破绽");
+                        .setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_VENOM_SURGE));
             } else if (bossTrialKind == BattleConstants.BOSS_TRIAL_KIND_WILD_WIND) {
                 boolean dualTarget = initialAttackerHumanCount >= 3;
                 List<Long> targets = pickCleaveTargets(boss, dualTarget);
@@ -1100,7 +1101,7 @@ final class EncounterMechanics {
                         entry.addTargetActorIds(tid);
                     }
                 }
-                entry.setLabel("风眼引风：下回合慢速风袭锁定目标，防御或护盾化解可免折损并触发首领破绽");
+                entry.setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_GALE_EYE));
             } else {
                 boolean dualTarget = isBossTrial() && initialAttackerHumanCount >= 3;
                 List<Long> targets = pickCleaveTargets(boss, dualTarget);
@@ -1111,9 +1112,9 @@ final class EncounterMechanics {
                         entry.addTargetActorIds(tid);
                     }
                 }
-                entry.setLabel(targets.size() >= 2
-                        ? "裂地双劈：下回合慢速重劈双目标，全员防御/护盾化解触发完整破绽"
-                        : "蓄力重劈：下回合慢速物理重劈，防御/护盾/反震化解触发首领破绽");
+                entry.setLabel(ServerTextIds.encode(targets.size() >= 2
+                        ? ServerTextIds.SERVER_BATTLE_TELEGRAPH_DUAL_CLEAVE
+                        : ServerTextIds.SERVER_BATTLE_TELEGRAPH_CHARGED_CLEAVE));
             }
             activeTelegraphs.add(entry.build());
             if (bossPhase >= 2) {
@@ -1139,9 +1140,9 @@ final class EncounterMechanics {
                             .setIntentKind(BattleConstants.TELEGRAPH_KIND_GUARD_HEAL)
                             .setStatus(BattleConstants.TELEGRAPH_STATUS_UPCOMING)
                             .setStateVersion(++telegraphStateVersion)
-                            .setLabel(Integer.compareUnsigned(battleDifficulty, 2) >= 0
-                                    ? "回春祈愈（进阶）：下回合为首领回复10%血并净1减益；打断或击杀触发反噬破绽"
-                                    : "回春祈愈：下回合为首领回复8%最大生命；控断或击杀触发反噬破绽")
+                            .setLabel(ServerTextIds.encode(Integer.compareUnsigned(battleDifficulty, 2) >= 0
+                                    ? ServerTextIds.SERVER_BATTLE_TELEGRAPH_REJUVENATE_ADV
+                                    : ServerTextIds.SERVER_BATTLE_TELEGRAPH_REJUVENATE))
                             .build());
                 }
             }
@@ -1160,9 +1161,9 @@ final class EncounterMechanics {
                                     : BattleConstants.TELEGRAPH_KIND_GUARD_STANCE_MAGIC)
                             .setStatus(BattleConstants.TELEGRAPH_STATUS_EXECUTING)
                             .setStateVersion(++telegraphStateVersion)
-                            .setLabel(isPhysical
-                                    ? "物防联防阵：本回合展开全体物理减伤阵（可驱散崩势，物理直伤叠蓄势）"
-                                    : "法防联防阵：本回合展开全体法术减伤阵（可驱散崩势，法术直伤叠蓄势）")
+                            .setLabel(ServerTextIds.encode(isPhysical
+                                    ? ServerTextIds.SERVER_BATTLE_TELEGRAPH_STANCE_PHYS
+                                    : ServerTextIds.SERVER_BATTLE_TELEGRAPH_STANCE_MAGIC))
                             .build());
                 }
             }
@@ -1177,7 +1178,7 @@ final class EncounterMechanics {
                             .setIntentKind(BattleConstants.TELEGRAPH_KIND_GUARD_SHIELD)
                             .setStatus(BattleConstants.TELEGRAPH_STATUS_EXECUTING)
                             .setStateVersion(++telegraphStateVersion)
-                            .setLabel("灵障护佑：本回合为首领附加灵障护盾")
+                            .setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_BARRIER_WARD))
                             .build());
                 }
             } else if (otherGuard != null && bossTrialKind == BattleConstants.BOSS_TRIAL_KIND_VENOM) {
@@ -1193,7 +1194,7 @@ final class EncounterMechanics {
                             .setIntentKind(BattleConstants.TELEGRAPH_KIND_GUARD_BIND)
                             .setStatus(BattleConstants.TELEGRAPH_STATUS_UPCOMING)
                             .setStateVersion(++telegraphStateVersion)
-                            .setLabel("缚灵锁脉：下回合封控目标并消耗法力");
+                            .setLabel(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SOUL_SHACKLE));
                     if (tid != 0L) {
                         bindEntry.addTargetActorIds(tid);
                     }
@@ -1220,14 +1221,14 @@ final class EncounterMechanics {
             if (source == null || !source.isActive()) {
                 if (entry.getIntentKind() == BattleConstants.TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE) {
                     recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                            "首领已倒地，春禧重击取消");
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SPRING_BOSS_DOWN));
                 }
                 continue;
             }
             if (isActorControlLocked(source, checks)) {
                 if (entry.getIntentKind() == BattleConstants.TELEGRAPH_KIND_FESTIVAL_HEAVY_STRIKE) {
                     recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                            "春禧重击受控取消");
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SPRING_CC_CANCEL));
                 } else if (isBossTrial()) {
                     switch (entry.getIntentKind()) {
                         case BattleConstants.TELEGRAPH_KIND_SLOW_CLEAVE,
@@ -1239,9 +1240,9 @@ final class EncounterMechanics {
                             emitBossMechanicEvent(BattleConstants.BOSS_MECHANIC_CLEAVE_PARRY_EXPOSE,
                                     source.actorId(), source.actorId(), BattleConstants.BOSS_EXPOSED_FULL_PCT);
                             recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                                    entry.getIntentKind() == BattleConstants.TELEGRAPH_KIND_WILD_WIND_GUST
-                                            ? "风眼强袭受控取消，首领陷入破绽"
-                                            : "重击受控取消，首领陷入破绽");
+                                    ServerTextIds.encode(entry.getIntentKind() == BattleConstants.TELEGRAPH_KIND_WILD_WIND_GUST
+                                            ? ServerTextIds.SERVER_BATTLE_TELEGRAPH_GALE_CC_CANCEL
+                                            : ServerTextIds.SERVER_BATTLE_TELEGRAPH_HEAVY_CC_CANCEL));
                         }
                         case BattleConstants.TELEGRAPH_KIND_GUARD_HEAL -> {
                             BattleUnit boss = findAliveBoss();
@@ -1249,7 +1250,7 @@ final class EncounterMechanics {
                                 triggerRejuvBacklash(source.actorId(), boss);
                             }
                             recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                                    "回春被控打断，触发灵力反噬");
+                                    ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_REJUVENATE_CC_CANCEL));
                         }
                         case BattleConstants.TELEGRAPH_KIND_GUARD_STANCE_PHYS,
                              BattleConstants.TELEGRAPH_KIND_GUARD_STANCE_MAGIC -> {
@@ -1262,7 +1263,7 @@ final class EncounterMechanics {
                                         source.actorId(), boss.actorId(), BattleConstants.BOSS_EXPOSED_FULL_PCT);
                             }
                             recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                                    "切阵被控打断，触发崩势破绽");
+                                    ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_STANCE_CC_CANCEL));
                         }
                         case BattleConstants.TELEGRAPH_KIND_GUARD_SHIELD,
                              BattleConstants.TELEGRAPH_KIND_GUARD_BIND -> {
@@ -1274,9 +1275,9 @@ final class EncounterMechanics {
                                         source.actorId(), boss.actorId(), BattleConstants.BOSS_EXPOSED_PARTIAL_PCT);
                             }
                             recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_BY_CONTROL,
-                                    entry.getIntentKind() == BattleConstants.TELEGRAPH_KIND_GUARD_SHIELD
-                                            ? "灵障护佑被控打断，首领陷入破绽"
-                                            : "缚灵锁脉被控打断，首领陷入破绽");
+                                    ServerTextIds.encode(entry.getIntentKind() == BattleConstants.TELEGRAPH_KIND_GUARD_SHIELD
+                                            ? ServerTextIds.SERVER_BATTLE_TELEGRAPH_BARRIER_CC_CANCEL
+                                            : ServerTextIds.SERVER_BATTLE_TELEGRAPH_SHACKLE_CC_CANCEL));
                         }
                         default -> {
                         }
@@ -1289,7 +1290,7 @@ final class EncounterMechanics {
                     BattleUnit target = ctx.findActor(entry.getTargetActorId());
                     if (target == null || !target.isActive()) {
                         recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID,
-                                "目标已失效，春禧重击取消");
+                                ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SPRING_TARGET_INVALID));
                         break;
                     }
                     ctx.events().beginGroup();
@@ -1298,7 +1299,8 @@ final class EncounterMechanics {
                             ? Integer.toUnsignedLong(festivalBeast.getHeavyDamagePercent()) / 100.0
                             : 1.8;
                     dealBossStrike(source, target, CombatDamageRules.PHYSICAL_DAMAGE, scale);
-                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED, "春禧重击已发动");
+                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SPRING_EXECUTED));
                 }
                 case BattleConstants.TELEGRAPH_KIND_SLOW_CLEAVE,
                      BattleConstants.TELEGRAPH_KIND_BOSS_MAGIC_STRIKE,
@@ -1382,7 +1384,8 @@ final class EncounterMechanics {
                         bossMomentumStacks = 0;
                         if (validTargets == 0) {
                             recordResolved(roundResolved, entry,
-                                    BattleConstants.TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID, "目标已失效，重劈取消");
+                                    BattleConstants.TELEGRAPH_STATUS_CANCELLED_TARGET_INVALID,
+                                    ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_CLEAVE_TARGET_INVALID));
                         } else {
                             if (parriedTargets == targetIds.size() && invalidTargets == 0) {
                                 applyBossExposed(source.actorId(), BattleConstants.BOSS_EXPOSED_FULL_PCT, r + 1);
@@ -1399,7 +1402,8 @@ final class EncounterMechanics {
                                 onWeeklyAffixParryTriggered(source.actorId());
                             }
                             recordResolved(roundResolved, entry,
-                                    BattleConstants.TELEGRAPH_STATUS_EXECUTED, "慢速重劈已发动");
+                                    BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                                    ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_CLEAVE_EXECUTED));
                         }
                     }
                 }
@@ -1476,7 +1480,8 @@ final class EncounterMechanics {
                             onWeeklyAffixParryTriggered(source.actorId());
                         }
                     }
-                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED, "玄毒冲击已发动");
+                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_VENOM_EXECUTED));
                 }
                 case BattleConstants.TELEGRAPH_KIND_GUARD_HEAL -> {
                     BattleUnit boss = ctx.findActor(entry.getTargetActorId());
@@ -1531,7 +1536,8 @@ final class EncounterMechanics {
                                     source.actorId(), boss.actorId(), 1L);
                         }
                     }
-                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED, "回春祈愈已发动");
+                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_REJUVENATE_EXECUTED));
                 }
                 case BattleConstants.TELEGRAPH_KIND_GUARD_STANCE_PHYS,
                      BattleConstants.TELEGRAPH_KIND_GUARD_STANCE_MAGIC -> {
@@ -1556,7 +1562,9 @@ final class EncounterMechanics {
                                 source.actorId(), boss.actorId(), Integer.toUnsignedLong(bossMomentumStacks));
                     }
                     recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
-                            bossStanceType == POLARITY_PHYSICAL ? "物防联防阵已展开" : "法防联防阵已展开");
+                            ServerTextIds.encode(bossStanceType == POLARITY_PHYSICAL
+                                    ? ServerTextIds.SERVER_BATTLE_TELEGRAPH_STANCE_PHYS_EXECUTED
+                                    : ServerTextIds.SERVER_BATTLE_TELEGRAPH_STANCE_MAGIC_EXECUTED));
                 }
                 case BattleConstants.TELEGRAPH_KIND_GUARD_SHIELD -> {
                     BattleUnit boss = ctx.findActor(entry.getTargetActorId());
@@ -1570,7 +1578,8 @@ final class EncounterMechanics {
                     ctx.events().append(eBattleEventType.BATTLE_EVENT_SHIELD, source.actorId(), boss.actorId())
                             .setValue(addShield)
                             .setShieldAfter(bossBarrierShield);
-                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED, "灵障护盾已附加");
+                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_BARRIER_EXECUTED));
                 }
                 case BattleConstants.TELEGRAPH_KIND_GUARD_BIND -> {
                     BattleUnit target = ctx.findActor(entry.getTargetActorId());
@@ -1585,7 +1594,8 @@ final class EncounterMechanics {
                     if (ctx.rng().rollPercent(resist)) {
                         ctx.events().append(eBattleEventType.BATTLE_EVENT_RESIST, source.actorId(), target.actorId());
                         markAntiControlOrSeasonSkill(ownerPlayerIdOf(target));
-                        recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED, "缚灵锁脉已被抵抗");
+                        recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                                ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SHACKLE_RESISTED));
                         break;
                     }
                     long rawDrain = Math.max(1L, Long.divideUnsigned(target.maxMana() * 15L, 100L));
@@ -1598,7 +1608,8 @@ final class EncounterMechanics {
                                 .setTargetHealthAfter(target.health())
                                 .setTargetManaAfter(target.mana());
                     }
-                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED, "缚灵锁脉已发动");
+                    recordResolved(roundResolved, entry, BattleConstants.TELEGRAPH_STATUS_EXECUTED,
+                            ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_TELEGRAPH_SHACKLE_EXECUTED));
                 }
                 default -> {
                 }

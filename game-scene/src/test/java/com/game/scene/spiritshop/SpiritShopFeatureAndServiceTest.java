@@ -62,16 +62,26 @@ class SpiritShopFeatureAndServiceTest {
             assertThat(g.getResetKind()).isZero();
         });
         assertThat(infoResp.getInfo().getGoodsList()).extracting(SpiritShopGoodsView::getGoodsId)
-                .containsSubsequence(101, 102, 103, 201, 202, 203, 204, 301, 302, 303, 304)
+                .containsSubsequence(101, 102, 103, 201, 202, 203, 204, 205, 206, 301, 302, 303, 304)
                 .doesNotContain(401, 402);
         SpiritShopGoodsView unseal = goodsView(infoResp.getInfo().getGoodsList(), 203);
         SpiritShopGoodsView inherit = goodsView(infoResp.getInfo().getGoodsList(), 204);
+        SpiritShopGoodsView talisman60 = goodsView(infoResp.getInfo().getGoodsList(), 205);
+        SpiritShopGoodsView talisman300 = goodsView(infoResp.getInfo().getGoodsList(), 206);
         assertThat(unseal.getUnitPrice()).isEqualTo(60L);
         assertThat(unseal.getItems(0).getItemConfigId()).isEqualTo(3409);
         assertThat(unseal.getItems(0).getBound()).isTrue();
         assertThat(inherit.getUnitPrice()).isEqualTo(120L);
         assertThat(inherit.getItems(0).getItemConfigId()).isEqualTo(3410);
         assertThat(inherit.getItems(0).getBound()).isTrue();
+        assertThat(talisman60.getUnitPrice()).isEqualTo(60L);
+        assertThat(talisman60.getItems(0).getItemConfigId()).isEqualTo(3421);
+        assertThat(talisman60.getItems(0).getItemCount()).isEqualTo(60);
+        assertThat(talisman60.getItems(0).getBound()).isTrue();
+        assertThat(talisman300.getUnitPrice()).isEqualTo(300L);
+        assertThat(talisman300.getItems(0).getItemConfigId()).isEqualTo(3421);
+        assertThat(talisman300.getItems(0).getItemCount()).isEqualTo(300);
+        assertThat(talisman300.getItems(0).getBound()).isTrue();
 
         SpiritShopGoodsView pack60 = goodsView(infoResp.getInfo().getGoodsList(), 101);
         SpiritShopGoodsView pack180 = goodsView(infoResp.getInfo().getGoodsList(), 102);

@@ -154,7 +154,8 @@ public final class PlayerClientRequestLedger {
             }
             if (r.getKind() == KIND_EQUIPMENT_MATERIAL_REWARD) {
                 long total = Integer.toUnsignedLong(r.getCraftingMaterialCount())
-                        + Integer.toUnsignedLong(r.getEnhancementStoneCount());
+                        + Integer.toUnsignedLong(r.getEnhancementStoneCount())
+                        + Integer.toUnsignedLong(r.getRefineTalismanCount());
                 if (r.getMaterialRewardRevision() == 0
                         || Long.compareUnsigned(r.getMaterialRewardRevision(), materialReward.getRevision()) > 0
                         || total == 0 || total > MAX_CLAIM_BATCH_UNITS

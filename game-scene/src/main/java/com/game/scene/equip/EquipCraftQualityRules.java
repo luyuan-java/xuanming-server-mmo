@@ -1,5 +1,7 @@
 package com.game.scene.equip;
 
+import com.game.localization.ServerTextIds;
+
 /**
  * 装备 5 档词条品相、只升不降第 8 次硬保底打磨、轻量化 3 阶手艺熟练度与主城原子代打纯规则
  * （逐项对齐 C++ {@code equip_craft_quality_rules.h}）。
@@ -22,6 +24,8 @@ public final class EquipCraftQualityRules {
     public static final int UNSEAL_TALISMAN_CONFIG_ID = 3409;
     /** 流派副套继承符：无损继承强化等级至同部位副套（目标转绑定）。 */
     public static final int INHERIT_TALISMAN_CONFIG_ID = 3410;
+    /** 天工淬灵符：+11~+15 官方 7:3 永久绑定淬炼主材。 */
+    public static final int REFINE_TALISMAN_CONFIG_ID = 3421;
 
     public static final int MIN_QUALITY_TIER = 1;
     public static final int MAX_QUALITY_TIER = 5;
@@ -110,11 +114,11 @@ public final class EquipCraftQualityRules {
 
     public static String defaultQualityName(int tier) {
         return switch (tier) {
-            case 1 -> "凡品";
-            case 2 -> "良品";
-            case 3 -> "上品";
-            case 4 -> "珍品";
-            default -> "极品";
+            case 1 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_COMMON);
+            case 2 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_FINE);
+            case 3 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_SUPERIOR);
+            case 4 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_RARE);
+            default -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_SUPREME);
         };
     }
 
@@ -171,9 +175,9 @@ public final class EquipCraftQualityRules {
 
     public static String masteryTierName(int tier) {
         return switch (tier) {
-            case MASTERY_MASTER -> "宗师";
-            case MASTERY_ARTISAN -> "巧匠";
-            default -> "学徒";
+            case MASTERY_MASTER -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_MASTERY_MASTER);
+            case MASTERY_ARTISAN -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_MASTERY_ARTISAN);
+            default -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_MASTERY_APPRENTICE);
         };
     }
 
@@ -212,12 +216,12 @@ public final class EquipCraftQualityRules {
 
     public static String craftTitleName(int titleId) {
         return switch (titleId) {
-            case 1 -> "铸器宗师";
-            case 2 -> "百炼宗师";
-            case 3 -> "天工神匠";
-            case 4 -> "制卷宗师";
-            case 5 -> "万卷书圣";
-            case 6 -> "双绝天工";
+            case 1 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_FORGE_MASTER);
+            case 2 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_BAILIAN_MASTER);
+            case 3 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_TIANGONG_SMITH);
+            case 4 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_SCROLL_MASTER);
+            case 5 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_WANJUAN_SAGE);
+            case 6 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_DUAL_TIANGONG);
             default -> "";
         };
     }

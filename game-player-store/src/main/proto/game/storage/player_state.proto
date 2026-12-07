@@ -448,6 +448,7 @@ message ClientRequestRecordState {
   uint64 pet_squad_spent_diamond = 45;
   uint32 build_bookmark_new_capacity = 46;
   uint64 build_bookmark_spent_diamond = 47;
+  uint32 refine_talisman_count = 48;
 }
 
 message EquipmentMaterialRewardLedgerState {

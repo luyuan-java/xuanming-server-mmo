@@ -61,6 +61,11 @@ public final class EquipmentDisplay {
                 var material = rules.tables().item(next.getMaterialId());
                 if (material != null) preview.setMaterialName(material.getName()).setMaterialIconKey(material.getIconKey());
             }
+            if (next.getExtraMaterialId() != 0 && next.getExtraMaterialCount() != 0) {
+                preview.setExtraMaterialConfigId(next.getExtraMaterialId()).setExtraMaterialCount(next.getExtraMaterialCount());
+                var extraMaterial = rules.tables().item(next.getExtraMaterialId());
+                if (extraMaterial != null) preview.setExtraMaterialName(extraMaterial.getName()).setExtraMaterialIconKey(extraMaterial.getIconKey());
+            }
             info.setEnhanceNext(preview);
         }
         int sequence = 0;

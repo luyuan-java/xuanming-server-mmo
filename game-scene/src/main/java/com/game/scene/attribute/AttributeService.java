@@ -1,5 +1,6 @@
 package com.game.scene.attribute;
 
+import com.game.localization.ServerTextIds;
 import com.game.proto.AttributeDimensionInfo;
 import com.game.proto.AttributePanelInfo;
 import com.game.proto.AttributePoolInfo;
@@ -72,8 +73,7 @@ public final class AttributeService {
     static final int NO_AUTO_PLAN = AttributeErrorTip.attribute_error.kAttributeNoAutoPlan_VALUE;
     static final int NOTHING_TO_CHANGE = AttributeErrorTip.attribute_error.kAttributeNothingToChange_VALUE;
 
-    /** 方案自动命名：方案一 ~ 方案九，再往后用数字（基线 DefaultSchemeName）。 */
-    private static final String[] SCHEME_ORDINALS = {"一", "二", "三", "四", "五", "六", "七", "八", "九"};
+    /** 方案自动命名：方案一 ~ 方案九，再往后用数字（统一编码为 @@i18n: 令牌，对齐 C++ schemename::DefaultSchemeName）。 */
 
     /**
      * 重算的原因：决定当前气血 / 法力怎么跟随上限变化。
@@ -504,7 +504,7 @@ public final class AttributeService {
             long now = Math.floorDiv(clock.epochMillis(), 1000L);
             long cooldown = tables.switchCooldownSeconds();
             if (cooldown > 0 && attrs.lastSwitchTime() + cooldown > now) {
-                notice = "战法与加点方案已保存，但加点切换处于冷却中，冷却结束后可切换生效";
+                notice = ServerTextIds.encode(ServerTextIds.SERVER_ATTR_UNIFIED_SAVE_COOLDOWN_NOTICE);
             } else {
                 attrs.switchTo(schemeId, now);
             }
@@ -524,7 +524,7 @@ public final class AttributeService {
         long now = Math.floorDiv(clock.epochMillis(), 1000L);
         long cooldown = tables.switchCooldownSeconds();
         if (cooldown > 0 && attrs.lastSwitchTime() + cooldown > now) {
-            return "战法已切换；加点方案处于60秒切换冷却中，冷却结束后可重新切换同步";
+            return ServerTextIds.encode(ServerTextIds.SERVER_ATTR_SYNC_LINKED_COOLDOWN_NOTICE);
         }
         attrs.switchTo(schemeId, now);
         return "";
@@ -772,9 +772,14 @@ public final class AttributeService {
             return new SchemeCreation(SCHEME_LIMIT, 0, false);
         }
         String name = request.getName();
-        String finalName = name.isEmpty() ? defaultSchemeName(count + 1) : name;
-        if (!isSchemeNameValid(finalName)) {
-            return new SchemeCreation(SCHEME_NAME_INVALID, 0, false);
+        String finalName;
+        if (name.isEmpty()) {
+            finalName = defaultSchemeName(count + 1);
+        } else {
+            if (!isSchemeNameValid(name)) {
+                return new SchemeCreation(SCHEME_NAME_INVALID, 0, false);
+            }
+            finalName = name;
         }
         long cost = tables.createSchemeCost(count);
         int paid = payGold(player, cost, AssetAudit.Reason.ATTRIBUTE_SCHEME_CREATE);
@@ -959,10 +964,18 @@ public final class AttributeService {
     }
 
     static String defaultSchemeName(int ordinal) {
-        if (ordinal >= 1 && ordinal <= SCHEME_ORDINALS.length) {
-            return "方案" + SCHEME_ORDINALS[ordinal - 1];
-        }
-        return "方案" + ordinal;
+        return switch (ordinal) {
+            case 1 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_1);
+            case 2 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_2);
+            case 3 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_3);
+            case 4 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_4);
+            case 5 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_5);
+            case 6 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_6);
+            case 7 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_7);
+            case 8 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_8);
+            case 9 -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_9);
+            default -> ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_FMT, Integer.toUnsignedString(ordinal));
+        };
     }
 
     /** 方案名：规则同宝宝名（{@link NameRules}），码点数上限取表。 */

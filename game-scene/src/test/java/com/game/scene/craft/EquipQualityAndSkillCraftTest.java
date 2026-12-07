@@ -368,7 +368,7 @@ class EquipQualityAndSkillCraftTest {
         ScenePlayer player = f.enter(11, 2002L);
         assertThat(f.attributes.gmSetLevel(player, 60)).isZero();
         assertThat(f.currency.add(player, Wallet.GOLD, 10_000L, Reason.GM_GRANT).ok()).isTrue();
-        var grantedPet = f.pets.grant(player, 1);
+        var grantedPet = f.pets.grant(player, 6);
         assertThat(grantedPet.tip()).isZero();
         long petId = grantedPet.petId();
 
@@ -995,17 +995,17 @@ class EquipQualityAndSkillCraftTest {
                 .filter(i -> i.getItemId() == ids[0]).findFirst().orElseThrow();
         assertThat(weaponInfo.getFixedAffixSlots(0).getSelected().getValueBps()).isEqualTo(880);
 
-        // 四件全 +11（+24% * 50% = +12% -> 单件 896，四件 3584，不被旧 3200 上限吞掉）
+        // 四件全 +15（+25% * 50% = +12.5% -> 单件 900，四件 3600，不被旧 3200 上限吞掉）
         for (long id : ids) {
             BagItem piece = player.bags().bag(BagType.EQUIPMENT).item(id);
-            piece.equipment(piece.equipment().toBuilder().setEnhanceLevel(11).build());
+            piece.equipment(piece.equipment().toBuilder().setEnhanceLevel(15).build());
         }
         f.attributes.equipmentChanged(player);
-        assertThat(player.attributes().equipment().effects().getOutgoingHealBps()).isEqualTo(3584);
+        assertThat(player.attributes().equipment().effects().getOutgoingHealBps()).isEqualTo(3600);
         assertThat(com.game.battle.engine.SupportEffectRules.begin(player.attributes().equipment().effects())
-                .build().getHealing().getEquipmentCapBps()).isEqualTo(3584);
+                .build().getHealing().getEquipmentCapBps()).isEqualTo(3600);
 
-        // 鞋子(3184) +11 速度红线：防御按 +24% 放大，基础速度(attr 11)增幅严格为 0！
+        // 鞋子(3184) +15 速度红线：防御按 +25% 放大，基础速度(attr 11)增幅严格为 0！
         var shoesSnap = call(f, player, BAG_SERVICE, "GetBag",
                 GetBagRequest.newBuilder().setBagType(BagType.EQUIPMENT.code()).build(), GetBagResponse.parser());
         BagItemInfo shoesInfo = shoesSnap.getBag().getItemsList().stream()
@@ -1019,12 +1019,12 @@ class EquipQualityAndSkillCraftTest {
             assertThat(line.getEnhanceBonus()).isZero();
         });
 
-        // 控场命中(D05=105, 400 bps) 在 +11 武器上按 25% 份额受益：400 -> 424；纯输出 D01(101, 800 bps) 保持 800 不重复放大
+        // 控场命中(D05=105, 400 bps) 在 +15 武器上按 25% 份额受益：400 -> 425；纯输出 D01(101, 800 bps) 保持 800 不重复放大
         weapon.equipment(weapon.equipment().toBuilder().clearFixedAffixes()
                 .addFixedAffixes(EquipmentFixedAffixState.newBuilder().setSlot(1).setAffixId(105).setQualityTier(5))
                 .build());
         f.attributes.equipmentChanged(player);
-        assertThat(player.attributes().equipment().effects().getAilmentHitBpsOrDefault(1, 0)).isEqualTo(424);
+        assertThat(player.attributes().equipment().effects().getAilmentHitBpsOrDefault(1, 0)).isEqualTo(425);
 
         weapon.equipment(weapon.equipment().toBuilder().clearFixedAffixes()
                 .addFixedAffixes(EquipmentFixedAffixState.newBuilder().setSlot(1).setAffixId(101).setQualityTier(5))

@@ -2,6 +2,7 @@ package com.game.scene.player;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.AttributeScheme;
 import com.game.player.store.state.AttributeState;
 import com.google.protobuf.UnknownFieldSet;
@@ -19,7 +20,8 @@ class PlayerAttributesTest {
         PlayerAttributes attributes = PlayerAttributes.empty();
 
         assertThat(attributes.schemes()).extracting(PlayerAttributes.Scheme::id).containsExactly(1);
-        assertThat(attributes.schemes().get(0).name()).isEqualTo("方案一");
+        assertThat(attributes.schemes().get(0).name())
+                .isEqualTo(ServerTextIds.encode(ServerTextIds.SERVER_SCHEME_DEFAULT_1));
         assertThat(attributes.activeSchemeId()).isEqualTo(1);
         assertThat(attributes.isPristine()).isTrue();
         assertThat(PlayerAttributes.restore(attributes.toState()).isPristine()).isTrue();

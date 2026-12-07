@@ -497,4 +497,15 @@ class SkillLoadoutTest {
         assertThat(renew2.getState().getLoadout().getFreeSchemes()).isEqualTo(3);
         assertThat(renew2.getState().getLoadout().getUnlockedSchemes()).isEqualTo(7);
     }
+
+    @Test
+    void 方案名校验拒绝伪造i18n令牌前缀且默认方案名走ServerTextIds() {
+        assertThat(SkillLoadoutRules.defaultSchemeName(1))
+                .isEqualTo(com.game.localization.ServerTextIds.encode(com.game.localization.ServerTextIds.SERVER_SCHEME_DEFAULT_1));
+        assertThat(SkillLoadoutRules.validateSchemeName("@@i18n:202076")).isFalse();
+        assertThat(SkillLoadoutRules.validateSchemeName("  \t@@i18n:202076")).isFalse();
+        assertThat(com.game.scene.player.NameRules.isValidDisplayName("@@i18n:202076", 12)).isFalse();
+        assertThat(com.game.scene.player.NameRules.isValidDisplayName(" @@i18n:202076", 12)).isFalse();
+        assertThat(SkillLoadoutRules.validateSchemeName("破军流")).isTrue();
+    }
 }

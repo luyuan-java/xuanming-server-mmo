@@ -3,6 +3,7 @@ package com.game.scene.trial;
 import static com.game.scene.world.SceneMessageIds.tip;
 
 import com.game.battle.engine.TrialJournalRules;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.EquipmentState;
 import com.game.player.store.state.PlayerTrialJournalState;
@@ -546,12 +547,14 @@ public final class TrialJournalService {
                 .setBoundSandBalance(player.bags().bag(BagType.INVENTORY).total(TrialJournalRules.BOUND_REFORGE_SAND_ITEM_ID))
                 .setCanOperate(writableErr == OK);
         if (writableErr == IN_BATTLE) {
-            out.setActionUnavailableReason("战斗中暂不能领取里程碑或兑换法宝，请在结算后重试");
+            out.setActionUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_TRIAL_JOURNAL_ACTION_IN_BATTLE));
         } else if (writableErr != OK) {
-            out.setActionUnavailableReason("当前角色状态暂时不能操作试炼志，请稍后再试");
+            out.setActionUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_TRIAL_JOURNAL_ACTION_UNAVAILABLE));
         }
         if (entriesByChapter.isEmpty()) {
-            return out.setAvailable(false).setUnavailableReason("试炼志暂不可用").build();
+            return out.setAvailable(false)
+                    .setUnavailableReason(ServerTextIds.encode(ServerTextIds.SERVER_TRIAL_JOURNAL_UNAVAILABLE))
+                    .build();
         }
         out.setAvailable(true);
 
@@ -627,14 +630,16 @@ public final class TrialJournalService {
                 }
 
                 if (writableErr == IN_BATTLE) {
-                    ev.setCanEnter(false).setEnterBlockedReason("当前正在战斗中，暂不能前往试炼");
+                    ev.setCanEnter(false)
+                            .setEnterBlockedReason(ServerTextIds.encode(ServerTextIds.SERVER_TRIAL_JOURNAL_ENTER_IN_BATTLE));
                 } else if (entry.getUnlockMode() == TrialJournalRules.UNLOCK_MODE_REQUIRE_ANY_NORMAL_BREAKTHROUGH_CLEAR
                         && !hardBossTrialUnlocked) {
-                    ev.setCanEnter(false).setEnterBlockedReason("本人普通首领试炼通关一次后开启困难");
+                    ev.setCanEnter(false)
+                            .setEnterBlockedReason(ServerTextIds.encode(ServerTextIds.SERVER_TRIAL_JOURNAL_ENTER_NEED_NORMAL_CLEAR));
                 } else {
                     ev.setCanEnter(writableErr == OK);
                     if (writableErr != OK) {
-                        ev.setEnterBlockedReason("当前状态暂不可前往试炼");
+                        ev.setEnterBlockedReason(ServerTextIds.encode(ServerTextIds.SERVER_TRIAL_JOURNAL_ENTER_UNAVAILABLE));
                     }
                 }
             }

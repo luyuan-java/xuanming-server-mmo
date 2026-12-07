@@ -3,6 +3,7 @@ package com.game.scene.festivalbeast;
 import static com.game.scene.world.SceneMessageIds.push;
 import static com.game.scene.world.SceneMessageIds.tip;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.EquipmentMaterialRewardLedgerState;
 import com.game.player.store.state.FestivalBeastPendingLaunchState;
 import com.game.player.store.state.FestivalBeastPeriodProgressState;
@@ -219,11 +220,18 @@ public final class FestivalBeastService {
             case FESTIVAL_BEAST_PHASE_CLAIM_SHOWCASE, FESTIVAL_BEAST_PHASE_HISTORY -> PlayerActivityStatus.PLAYER_ACTIVITY_ENDED;
             default -> PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED;
         };
+        String bossNameArg = detail.getActivityInstanceId() != 0
+                ? ServerTextIds.encodeTable("FestivalBeastActivity", detail.getActivityInstanceId(), "boss_name")
+                : (detail.getRewardPetTableId() != 0
+                        ? ServerTextIds.encodeTable("Pet", detail.getRewardPetTableId(), "name")
+                        : detail.getBossName());
         return PlayerActivityInfo.newBuilder()
                 .setActivityId(detail.getActivityInstanceId())
                 .setName(detail.getActivityName())
-                .setDescription("单人携出战宝宝挑战" + detail.getBossName() + "，累计获胜"
-                        + Integer.toUnsignedString(detail.getRequiredWins()) + "次免费领取专属神兽")
+                .setDescription(ServerTextIds.encode(
+                        ServerTextIds.SERVER_FESTIVAL_BEAST_CATALOG_DESC_FMT,
+                        bossNameArg,
+                        Integer.toUnsignedString(detail.getRequiredWins())))
                 .setIconKey(detail.getIconKey())
                 .setStartsAtMs(detail.getEffectiveStartAtMs())
                 .setEndsAtMs(detail.getEffectiveEndAtMs())
@@ -238,7 +246,7 @@ public final class FestivalBeastService {
                 .setCompletionCountKnown(true)
                 .setCompletedCount(detail.getCurrentWins())
                 .setCompletionLimit(detail.getRequiredWins())
-                .setCompletionPeriod("本期累计")
+                .setCompletionPeriod(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_PERIOD_SEASON))
                 .setHasClaimableReward(detail.getCanClaimReward())
                 .setStatus(status)
                 .build();
@@ -262,7 +270,7 @@ public final class FestivalBeastService {
                             : FestivalBeastPhase.FESTIVAL_BEAST_PHASE_UNSCHEDULED)
                     .setCanStartChallenge(false)
                     .setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_NOT_OPEN)
-                    .setStartBlockReason("瑞兽迎春活动当前未排期");
+                    .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_UNSCHEDULED));
             if (unclaimedAny != null) {
                 resp.setRewardIdentity(unclaimedAny.getRewardIdentity())
                         .setRewardDefinitionVersion(unclaimedAny.getRewardDefinitionVersion())
@@ -275,30 +283,30 @@ public final class FestivalBeastService {
                     resp.setRewardPetModelId(petRow.getModelId())
                             .setRewardPetName(petRow.getName())
                             .setBossName(petRow.getName())
-                            .setActivityName("瑞兽迎春");
+                            .setActivityName(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_NAME));
                     boolean writable = !player.frozen();
                     boolean inBattle = player.inBattle();
                     boolean hasSlot = pets.hasExclusiveGiftSlot(player.pets(), petRow.getId());
                     resp.setCanClaimReward(writable && !inBattle && hasSlot);
                     if (!writable) {
                         resp.setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_FROZEN)
-                                .setClaimBlockReason("当前角色状态暂时不能领取，请稍后重试");
+                                .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_STATE_BLOCKED));
                     } else if (inBattle) {
                         resp.setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_IN_BATTLE)
-                                .setClaimBlockReason("战斗中暂不能领取神兽，请在结算后重试");
+                                .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_IN_BATTLE));
                     } else if (!hasSlot) {
                         resp.setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_EXCLUSIVE_SLOT_OCCUPIED)
-                                .setClaimBlockReason("已拥有该专属神兽，无需重复领取");
+                                .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_ALREADY_OWNED));
                     }
                 } else {
                     resp.setCanClaimReward(false)
                             .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_CONFIG_INVALID)
-                            .setClaimBlockReason("神兽配置或资源引用不完整，暂不可发放");
+                            .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_CONFIG_INCOMPLETE));
                 }
             } else {
                 resp.setCanClaimReward(false)
                         .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_NOT_ELIGIBLE)
-                        .setClaimBlockReason("尚未满足领取条件");
+                        .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_NOT_ELIGIBLE));
             }
             return resp.build();
         }
@@ -373,35 +381,35 @@ public final class FestivalBeastService {
         if (!cfg.valid()) {
             resp.setCanStartChallenge(false)
                     .setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_CONFIG_INVALID)
-                    .setStartBlockReason("瑞兽迎春活动配置不完整，暂未开放");
+                    .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_START_CONFIG_INCOMPLETE));
         } else if (phase != FestivalBeastPhase.FESTIVAL_BEAST_PHASE_OPEN) {
             resp.setCanStartChallenge(false)
                     .setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_NOT_OPEN)
-                    .setStartBlockReason(phase == FestivalBeastPhase.FESTIVAL_BEAST_PHASE_UPCOMING
-                            ? "活动尚未开始，请等待开放时间"
-                            : "本期活动挑战已结束");
+                    .setStartBlockReason(ServerTextIds.encode(phase == FestivalBeastPhase.FESTIVAL_BEAST_PHASE_UPCOMING
+                            ? ServerTextIds.SERVER_FESTIVAL_BEAST_UPCOMING
+                            : ServerTextIds.SERVER_FESTIVAL_BEAST_ENDED));
         } else if (!writable || sceneBusy) {
             resp.setCanStartChallenge(false)
                     .setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_FROZEN)
-                    .setStartBlockReason("当前角色状态暂时不能发起挑战，请稍后重试");
+                    .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_START_STATE_BLOCKED));
         } else if (inBattle) {
             resp.setCanStartChallenge(false)
                     .setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_IN_BATTLE)
-                    .setStartBlockReason("当前正在战斗中，请在结算完成后再试");
+                    .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_START_IN_BATTLE));
         } else if (hasActivePendingLaunch(state)) {
             resp.setCanStartChallenge(false)
                     .setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_LAUNCH_IN_FLIGHT)
-                    .setStartBlockReason("正在进入瑞兽迎春战斗或结果确认中，请稍候");
+                    .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_START_ENTERING));
         } else {
             PetCheckResult petCheck = validateActivePetForBattle(player, 0L);
             if (petCheck.tipId() != OK) {
                 resp.setCanStartChallenge(false);
                 if (petCheck.tipId() == PET_DEAD) {
                     resp.setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_PET_DEAD)
-                            .setStartBlockReason("当前出战宝宝已倒地，请先恢复气血或更换出战宝宝");
+                            .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_PET_DEAD));
                 } else {
                     resp.setStartBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_PET_REQUIRED)
-                            .setStartBlockReason("请先出战一只合法存活宝宝后再挑战");
+                            .setStartBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_PET_REQUIRED));
                 }
             } else {
                 resp.setCanStartChallenge(true)
@@ -414,34 +422,38 @@ public final class FestivalBeastService {
             resp.setCanClaimReward(false);
             if (resp.getRewardClaimDurable()) {
                 resp.setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_ALREADY_CLAIMED)
-                        .setClaimBlockReason("已领取该专属神兽，同一角色终身限领一只");
+                        .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIMED_LIFETIME));
             } else {
                 resp.setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_CLAIM_CONFIRMING)
-                        .setClaimBlockReason("正在确认神兽发放结果，请稍候或重试原请求");
+                        .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_CONFIRMING));
             }
         } else if (elig == null) {
+            String bossNameArg = row.getId() != 0
+                    ? ServerTextIds.encodeTable("FestivalBeastActivity", row.getId(), "boss_name")
+                    : row.getBossName();
             resp.setCanClaimReward(false)
                     .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_NOT_ELIGIBLE)
-                    .setClaimBlockReason("本期累计获胜 " + Integer.toUnsignedString(row.getRequiredWins())
-                            + " 次后可免费领取" + row.getBossName() + "（当前 "
-                            + Integer.toUnsignedString(resp.getCurrentWins()) + "/"
-                            + Integer.toUnsignedString(row.getRequiredWins()) + "）");
+                    .setClaimBlockReason(ServerTextIds.encode(
+                            ServerTextIds.SERVER_FESTIVAL_BEAST_PROGRESS_NEEDED_FMT,
+                            Integer.toUnsignedString(row.getRequiredWins()),
+                            bossNameArg,
+                            Integer.toUnsignedString(resp.getCurrentWins())));
         } else if (!FestivalBeastRules.isValidRewardPetRow(tables.pet(effectiveRewardPetId))) {
             resp.setCanClaimReward(false)
                     .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_CONFIG_INVALID)
-                    .setClaimBlockReason("正式神兽配置或资源引用不完整，暂不可发放");
+                    .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_FORMAL_CONFIG_INCOMPLETE));
         } else if (!writable) {
             resp.setCanClaimReward(false)
                     .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_FROZEN)
-                    .setClaimBlockReason("当前角色状态暂时不能领取，请稍后重试");
+                    .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_STATE_BLOCKED));
         } else if (inBattle) {
             resp.setCanClaimReward(false)
                     .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_IN_BATTLE)
-                    .setClaimBlockReason("战斗中暂不能领取神兽，请在结算完成后重试");
+                    .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_IN_BATTLE_SETTLE));
         } else if (!pets.hasExclusiveGiftSlot(player.pets(), effectiveRewardPetId)) {
             resp.setCanClaimReward(false)
                     .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_EXCLUSIVE_SLOT_OCCUPIED)
-                    .setClaimBlockReason("已拥有该专属神兽，无需重复领取");
+                    .setClaimBlockReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CLAIM_ALREADY_OWNED));
         } else {
             resp.setCanClaimReward(true)
                     .setClaimBlockCode(FestivalBeastActionBlockCode.FESTIVAL_BEAST_BLOCK_NONE);
@@ -577,7 +589,7 @@ public final class FestivalBeastService {
                     .build());
             return resp.setErrorMessage(tip(SERVICE_UNAVAILABLE))
                     .setLaunchState(FestivalBeastLaunchState.FESTIVAL_BEAST_LAUNCH_REJECTED)
-                    .setRejectReason("活动开局服务暂不可用，请稍后重试")
+                    .setRejectReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_LAUNCH_UNAVAILABLE))
                     .build();
         }
         return fillLatestLaunchResponse(player, reqId, resp, false).build();
@@ -738,7 +750,7 @@ public final class FestivalBeastService {
                                 .setLaunchState(FestivalBeastLaunchState.FESTIVAL_BEAST_LAUNCH_REJECTED_VALUE)
                                 .setBattleId(0L)
                                 .setRejectTipId(check.tipId())
-                                .setRejectReason("出战宝宝状态已变化，本次开局已取消"))
+                                .setRejectReason(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_PET_CHANGED_CANCELLED)))
                         .setStateRevision(state.getStateRevision() + 1L)
                         .build());
                 requestSave(world, player);
@@ -1087,15 +1099,15 @@ public final class FestivalBeastService {
     private static MatchRejectMapping mapMatchReject(ActivityBattleReject reject) {
         return switch (reject) {
             case ACTIVITY_BATTLE_REJECT_OUTSIDE_WINDOW ->
-                    new MatchRejectMapping(NOT_OPEN, "瑞兽迎春活动当前未开放挑战");
+                    new MatchRejectMapping(NOT_OPEN, ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_NOT_OPEN));
             case ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE ->
-                    new MatchRejectMapping(IN_BATTLE, "当前已在战斗中，请在结算后重试");
+                    new MatchRejectMapping(IN_BATTLE, ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_IN_BATTLE));
             case ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY ->
-                    new MatchRejectMapping(LAUNCH_IN_FLIGHT, "当前存在未完成的匹配或备战请求，请稍后再试");
+                    new MatchRejectMapping(LAUNCH_IN_FLIGHT, ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_LAUNCH_IN_FLIGHT));
             case ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT ->
-                    new MatchRejectMapping(CONFIG_INVALID, "挑战参数校验未通过，请刷新活动界面后重试");
+                    new MatchRejectMapping(CONFIG_INVALID, ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_CONFIG_INVALID_RETRY));
             default ->
-                    new MatchRejectMapping(SERVICE_UNAVAILABLE, "活动开局服务繁忙，请稍后重试");
+                    new MatchRejectMapping(SERVICE_UNAVAILABLE, ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_SERVICE_BUSY));
         };
     }
 
