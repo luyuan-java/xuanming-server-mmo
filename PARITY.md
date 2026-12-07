@@ -1,5 +1,11 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-07 装备高阶强化 `+11~+15`（每级 +1% / 材料 ×1.5）与官方 7:3 双轨淬炼（`3421 天工淬灵符` + `3002 百炼石`，配表 `v156`）
+
+| 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| V1 装备强化上限 `+11 → +15`（`+1..+10` 必成不变，`+11..+15` 每级 `+1%` 至 `+25%`，`10%` 概率 + `20` 次硬保底 + 0 掉级 + 0 银两，双材 30% `3002 百炼石` + 70% `3421 天工淬灵符`：`9+21 / 14+31 / 20+48 / 30+71 / 46+106`）、`3421` 永久绑定（百宝阁 `205/206` 直售 + 二阶段免费蓄水池 3 选一 `refine_talisman_count`）、控辅公平受益封顶同步（治疗/护盾 `3600` bps、控场命中 `1700` bps、速度恒定 `200` bps / 鞋子速度 0 放大） | 策划落盘 `docs/planning/equipment-enhance-v2-plus15-and-7to3.md`；schema `equipenhance_table.proto`（`11..12`）、`player_bag.proto`（预览 `15..19` / 快照 `24` / 领取 `5`）、`client_request_ledger_comp.proto`（`57`）；导表 `v156`（Deploy 18/18 OK）；C++ 规则/双材原子扣料与 T/B 隔离/二阶段 3 选一实现完成；`bag_test` 定向 7 套件 **278/278 PASS**、`turn_battle_engine_test` **101/101 PASS**、Go `shared/generated/table` **PASS**、英文日志与两项静态门禁全绿。 | **Java 已对齐**：`ContractSync --maps-source` 同步至 `v156`（`--check` 0 漂移），`ClientRequestRecordState.refine_talisman_count = 48` 登记持久字段台账第 **34** 代（`0034.schema`），更新 `BattleEquipment` / `EquipmentRules` / `EquipmentTables` / `EquipmentDisplay` / `BagFeature` / `EquipmentService` / `EquipCraftQualityRules` / `EquipmentCraftService` / `PlayerClientRequestLedger`；37/37 模块 `mvnw clean install -DskipTests` **BUILD SUCCESS**，单测 `PlayerStateSchemaLedgerTest`（1/1）+ `TurnBattleEquipmentTest`（20/20）+ `game-scene`（42/42）全绿。<br>**Python 已对齐**：同步 `player_bag.proto`/`client_request_ledger_comp.proto`、`v156` 3 表与 `_table_descriptors.pb`（JSON/PB 双格式加载通过），更新 `battle_dropin_effects.py` / `scene_player.py` / `scene_assets.py` / `scene_equip_craft.py`；`.venv` `pytest` 定向 7 文件 **47/47 PASS**。 | 已对齐（C++ / Go / Java / Python 四后端全绿） |
+
 ## 2026-12-06 玩家可见服务端文案多语言令牌对齐（`ServerTextIds` `202001–202213` / `@@i18n:`）
 
 | 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |

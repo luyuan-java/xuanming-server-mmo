@@ -47,10 +47,10 @@ class EnhancePityAndMaterialLedgerTest {
         BagItem weapon = player.bags().bag(BagType.INVENTORY).items().stream()
                 .filter(i -> i.configId() == v1Weapon.getId()).findFirst().orElseThrow();
         weapon.equipment(EquipmentState.newBuilder().setEnhanceLevel(9).build());
-        // +9->+10 需 15 颗，+10->+11 满 20 次硬保底需 20 × (9×3002 + 21×3421)。
-        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(
-                EquipmentCraftService.ENHANCEMENT_STONE_ID, 2015L,
-                EquipmentCraftService.REFINE_TALISMAN_ID, 420L),
+        // +9->+10 需 15 颗可交易百炼石，+10->+11 满 20 次硬保底需 20 × (9×3002 + 21×3421 绑定淬灵符)。
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.ENHANCEMENT_STONE_ID, 2015L),
+                AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(EquipmentCraftService.REFINE_TALISMAN_ID, 420L),
                 true, AssetAudit.Reason.GM_GRANT, 0L, "").ok()).isTrue();
 
         // +9 -> +10：100% 必成（即使随机源返回最大值 9999，10000 > 9999 仍必成，pity_limit=0）
@@ -72,9 +72,10 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(replay10.enhanceLevel()).isEqualTo(10);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(stonesAfter10);
 
-        // +10 -> +11 第 1 次失败：不掉级（仍为 +10），pity_count 增至 1，pity_limit=20
+        // +10 -> +11 第 1 次失败：不掉级（仍为 +10），pity_count 增至 1，pity_limit=20（消耗绑定 3421 须显式确认）
         var fail1 = service.enhance(player, EnhanceEquipRequest.newBuilder()
-                .setItemId(weapon.guid()).setExpectedLevel(10).setExpectedPityCount(0).setClientRequestId(2001L).build());
+                .setItemId(weapon.guid()).setExpectedLevel(10).setExpectedPityCount(0)
+                .setAllowBoundMaterials(true).setClientRequestId(2001L).build());
         assertThat(fail1.tip()).isZero();
         assertThat(fail1.success()).isFalse();
         assertThat(fail1.enhanceLevel()).isEqualTo(10);
