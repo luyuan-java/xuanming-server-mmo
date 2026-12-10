@@ -284,8 +284,8 @@ public final class GlobalMatchService implements AutoCloseable {
             if(mode==MatchModes.PVE_TEAM&&maximum==0)return MatchTips.joinRejected(MatchTip.JOIN_TEAM_SIZE_NOT_CONFIGURED);
             if(size<1) return MatchTips.joinRejected(mode==MatchModes.PVE_TEAM
                     ? MatchTip.JOIN_TEAM_SIZE_OVER_LIMIT : MatchTip.JOIN_MODE_NOT_OPEN);
-            if((mode==MatchModes.PVP_TEAM||mode==MatchModes.PVE_TEAM)&&rankedTables!=null){
-                int perSide=mode==MatchModes.PVP_TEAM?size/2:size;
+            if((mode==MatchModes.PVP_TEAM||mode==MatchModes.PVE_TEAM||mode==MatchModes.SKILL_CLONE)&&rankedTables!=null){
+                int perSide=(mode==MatchModes.PVP_TEAM||mode==MatchModes.SKILL_CLONE)?size/2:size;
                 if(!rankedTables.isAllowedTeamSize(mode,request.getBattleConfigId(),perSide)){
                     return MatchTips.joinRejected(MatchTip.JOIN_MODE_NOT_OPEN);
                 }
@@ -409,13 +409,15 @@ public final class GlobalMatchService implements AutoCloseable {
         response.setState(row.getState()<=1?QueueState.QUEUE_STATE_QUEUED:row.getState()==2?QueueState.QUEUE_STATE_MATCHED:QueueState.QUEUE_STATE_READY)
                 .setQueueTicket(row.getTicket()).setBattleId(row.getFormationId()).setSelectedRegion(row.getSelectedRegion())
                 .setQueuedSeconds(queuedSec).setRetryAfterMs(1000);
-        if(row.getMode()==MatchModes.PVP_TEAM){
+        if(row.getMode()==MatchModes.PVP_TEAM||row.getMode()==MatchModes.SKILL_CLONE){
             int perSide=row.getTeamSize()/2;
             response.setTeamSize(perSide>0?perSide:1)
-                    .setWaitPromptSeconds(rankedTables!=null?rankedTables.rule().getWaitPromptSeconds():120)
-                    .setCurrentRatingSpread(rankedTables!=null?rankedTables.spreadPoints(queuedSec):(int)(com.game.match.matcher.Tolerance.rankedHardCapCenti(queuedSec)/100L));
-            if(rankedStore!=null){
-                try{response.setSeasonId(rankedStore.ensureActiveSeason().getSeasonId());}catch(java.sql.SQLException ignored){}
+                    .setWaitPromptSeconds(rankedTables!=null?rankedTables.rule().getWaitPromptSeconds():120);
+            if(row.getMode()==MatchModes.PVP_TEAM){
+                response.setCurrentRatingSpread(rankedTables!=null?rankedTables.spreadPoints(queuedSec):(int)(com.game.match.matcher.Tolerance.rankedHardCapCenti(queuedSec)/100L));
+                if(rankedStore!=null){
+                    try{response.setSeasonId(rankedStore.ensureActiveSeason().getSeasonId());}catch(java.sql.SQLException ignored){}
+                }
             }
         }
         return response.build();
@@ -650,12 +652,13 @@ public final class GlobalMatchService implements AutoCloseable {
             var replay=store.teamReplay(key,request.getClientRequest(),request.getLaunchOriginal(),deadline);if(replay!=null)return replay;
             long stamp=store.now();
             int requestedMode=original.getRequest().getMatchModeValue();
-            int mode=requestedMode==MatchModes.PVP_TEAM?MatchModes.PVP_TEAM:MatchMode.MATCH_MODE_PVE_TEAM_VALUE;
+            int mode=requestedMode==MatchModes.PVP_TEAM?MatchModes.PVP_TEAM
+                    :(requestedMode==MatchModes.SKILL_CLONE?MatchModes.SKILL_CLONE:MatchMode.MATCH_MODE_PVE_TEAM_VALUE);
             int target=original.getRequest().getTargetTeamSize();
             if(com.game.common.team.TeamPolicyContract.isDisallowedPvpPartySize(requestedMode,roster.size(),target))
                 throw new IllegalArgumentException("5v5 PVP 池不收 4 人队");
-            if(mode==MatchModes.PVP_TEAM){
-                if(rankedTables!=null&&original.getRequest().getRankedRuleVersion()!=0
+            if(mode==MatchModes.PVP_TEAM||mode==MatchModes.SKILL_CLONE){
+                if(mode==MatchModes.PVP_TEAM&&rankedTables!=null&&original.getRequest().getRankedRuleVersion()!=0
                         &&original.getRequest().getRankedRuleVersion()!=rankedTables.ruleVersion()){
                     throw new IllegalStateException("kMatchRankedRuleVersionMismatch:"
                             +com.game.table.MatchErrorTip.match_error.kMatchRankedRuleVersionMismatch_VALUE);
@@ -663,7 +666,7 @@ public final class GlobalMatchService implements AutoCloseable {
                 int perSide=target==0?roster.size():target;
                 if(perSide<roster.size()||perSide>com.game.api.match.MatchBudgets.MAX_TEAM_SIZE
                         ||(rankedTables!=null&&!rankedTables.isAllowedTeamSize(mode,request.getBattleConfigId(),perSide))){
-                    throw new IllegalArgumentException("组队排位目标每侧人数超出范围");
+                    throw new IllegalArgumentException("组队 PVP 目标每侧人数超出范围");
                 }
             }else if(target>props.pveTeamSizeFor(request.getBattleConfigId())||target!=0&&target<roster.size()){
                 throw new IllegalArgumentException("整队目标人数超出副本范围");
@@ -748,7 +751,7 @@ public final class GlobalMatchService implements AutoCloseable {
             int[] teams;
             boolean hasExplicitTeams = f.getMode() == MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE
                     || f.getMode() == MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE
-                    || (f.getMode() == MatchModes.PVP_TEAM
+                    || ((f.getMode() == MatchModes.PVP_TEAM || f.getMode() == MatchModes.SKILL_CLONE)
                         && f.getMembersList().stream().anyMatch(m -> m.getTeamIndex() == 1));
             if (hasExplicitTeams) {
                 teams = new int[f.getMembersCount()];
@@ -778,8 +781,15 @@ public final class GlobalMatchService implements AutoCloseable {
                 }
                 rankedContext = maybeCtx.get();
             } else if (rankedContext == null && isFreePreset) {
-                int sideSize = f.getMode() == MatchModes.POLARITY_5V5 ? Math.max(1, roster.size() / 2) : roster.size();
+                int sideSize = (f.getMode() == MatchModes.POLARITY_5V5 || f.getMode() == MatchModes.SKILL_CLONE)
+                        ? Math.max(1, roster.size() / 2) : roster.size();
                 rankedContext = rankedStore.buildFreePresetContext(sideSize, roster, Map.of());
+                if (f.getMode() == MatchModes.SKILL_CLONE && rankedTables != null) {
+                    var cloneRule = rankedTables.skillCloneRule(f.getConfigId());
+                    if (cloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+                        rankedContext = rankedContext.toBuilder().setSkillCloneRule(cloneRule).build();
+                    }
+                }
             }
             BattleActivityContext activityContext = f.getActivityContext().isEmpty()
                     ? null : BattleActivityContext.parseFrom(f.getActivityContext());

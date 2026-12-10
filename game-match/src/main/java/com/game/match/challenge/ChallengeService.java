@@ -120,6 +120,14 @@ public final class ChallengeService {
         if (rules.getRematchSourceBattleId() != 0L && rules.getUseFreePreset()) {
             return false;
         }
+        com.game.proto.SkillCloneRuleKind cloneRule = rules.getSkillCloneRule();
+        if (cloneRule == com.game.proto.SkillCloneRuleKind.UNRECOGNIZED) {
+            return false;
+        }
+        if (cloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                && (!rules.getUseFreePreset() || banSlots > 0 || rules.getRematchSourceBattleId() != 0L)) {
+            return false;
+        }
         return true;
     }
 
@@ -146,12 +154,16 @@ public final class ChallengeService {
         if (tables != null && (!tables.isValidPair(chChar, chPet) || !tables.isValidPair(respChar, respPet))) {
             return null;
         }
-        return RankedMatchContext.newBuilder()
+        RankedMatchContext.Builder ctx = RankedMatchContext.newBuilder()
                 .setSeasonId(0)
                 .setRuleVersion(ruleVersion)
                 .setTeamSize(1)
                 .setConfigFingerprint(fingerprint)
-                .setUseFreePreset(true)
+                .setUseFreePreset(true);
+        if (rules != null && rules.getSkillCloneRule() != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            ctx.setSkillCloneRule(rules.getSkillCloneRule());
+        }
+        return ctx
                 .addMembers(RankedMemberLoadout.newBuilder()
                         .setPlayerId(challengerId)
                         .setPresets(RankedPresetSelection.newBuilder()

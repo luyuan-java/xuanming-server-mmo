@@ -14,6 +14,7 @@ import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPushes;
 import com.game.proto.team.ApplyJoinTeamRequest;
 import com.game.proto.team.ListMyInvitesResponse;
+import com.game.proto.team.RequestTeamVoiceTokenResponse;
 import com.game.proto.team.TeamResponse;
 import com.game.proto.team.TeamSnapshotS2C;
 import com.game.proto.team.TeamView;
@@ -159,9 +160,9 @@ class TeamDispatcherTest {
     private static final ByteString BAD_BODY = ByteString.copyFrom(new byte[] {(byte) 0xFF, 0x01});
 
     @Test
-    void 接管15个C2S与3个推送占位_号来自契约() {
+    void 接管16个C2S与3个推送占位_号来自契约() {
         TeamDispatcher d = dispatcher(Mode.THROW);
-        assertThat(d.routedMessageIds()).hasSize(15)
+        assertThat(d.routedMessageIds()).hasSize(16)
                 .containsExactlyInAnyOrderElementsOf(TeamMethods.REQUESTS.stream().map(TeamDispatcherTest::id).toList());
         assertThat(d.pushMessageIds()).containsExactlyInAnyOrder(id("NotifyTeamSnapshot"), id("NotifyTeamInvite"),
                 id("NotifyTeamEvent"));
@@ -195,6 +196,10 @@ class TeamDispatcherTest {
                 if (method.equals(TeamMethods.LIST_MY_INVITES)) {
                     ListMyInvitesResponse r = ListMyInvitesResponse.parseFrom(reply.getBody());
                     assertThat(r).isEqualTo(ListMyInvitesResponse.newBuilder()
+                            .setErrorMessage(com.game.proto.TipInfoMessage.newBuilder().setId(TeamTips.PLAYER_ID)).build());
+                } else if (method.equals(TeamMethods.REQUEST_TEAM_VOICE_TOKEN)) {
+                    RequestTeamVoiceTokenResponse r = RequestTeamVoiceTokenResponse.parseFrom(reply.getBody());
+                    assertThat(r).isEqualTo(RequestTeamVoiceTokenResponse.newBuilder()
                             .setErrorMessage(com.game.proto.TipInfoMessage.newBuilder().setId(TeamTips.PLAYER_ID)).build());
                 } else {
                     TeamResponse r = TeamResponse.parseFrom(reply.getBody());

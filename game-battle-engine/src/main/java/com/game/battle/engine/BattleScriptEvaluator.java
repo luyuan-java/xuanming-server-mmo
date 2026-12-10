@@ -128,6 +128,10 @@ final class BattleScriptEvaluator {
         return STATUS_BUFF_TYPES.contains(buffType);
     }
 
+    boolean hasScriptForTeam(int teamIndex) {
+        return teamIndex >= 0 && teamIndex < teamScripts.length && teamScripts[teamIndex] != null;
+    }
+
     /** 开局绑定并按本节点配表复核 {@code CreateBattleRequest.team_scripts}，派生怪物技能集。 */
     void bind(CreateBattleRequest request) {
         boolean[] seenTeam = new boolean[2];

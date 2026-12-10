@@ -670,15 +670,23 @@ class AppearanceFeatureTest {
                 player, f.tables, List.of(), com.game.proto.BattleRouting.getDefaultInstance());
         assertThat(battleSnap.getFormationSkinId()).isEqualTo(1);
 
-        // 2. 全城同乐：安全区施放 3418 天墉灵灯 + 领 150 绑定银两 + 同场重复领拒
+        // 2. 主城庆典 V2：安全区施放 3423 祥狮献瑞（0 概率、0 经济绑银、+60 永久福气自动解锁 #14）+ 路人摸狮头领纯视觉头饰并累赞
+        assertThat(f.bags.addItems(player, com.game.scene.player.BagType.INVENTORY,
+                java.util.Map.of(3423, 1L), true,
+                com.game.scene.audit.AssetAudit.Reason.GM_GRANT, 0L, null).tip()).isZero();
         int castId = Contracts.REGISTRY.requireId(SERVICE, "CastCityCelebration");
         long c1 = f.request(player, castId, com.game.proto.CastCityCelebrationRequest.newBuilder()
-                .setClientRequestId(9402L).setItemConfigId(3418).build());
+                .setClientRequestId(9402L).setItemConfigId(3423).setBlessingTemplateId(2).build());
         var castResp = com.game.proto.CastCityCelebrationResponse.parseFrom(
                 f.pushes(player, castId).stream().filter(m -> m.getId() == c1).findFirst().orElseThrow().getSerializedMessage());
         assertThat(castResp.getErrorMessage().getId()).isZero();
         long celId = castResp.getCelebration().getCelebrationId();
         assertThat(celId).isPositive();
+        assertThat(castResp.getCelebration().getBindGoldReward()).isZero();
+        assertThat(castResp.getCelebration().getCelebrationKind()).isEqualTo(AppearanceService.CELEBRATION_KIND_LION_DANCE);
+        assertThat(castResp.getCelebration().getBlessingTemplateId()).isEqualTo(2);
+        assertThat(castResp.getTotalFortunePoints()).isEqualTo(60L);
+        assertThat(castResp.getNewlyUnlockedShowcaseIdsList()).containsExactly(14);
 
         int claimId = Contracts.REGISTRY.requireId(SERVICE, "ClaimCityCelebrationGift");
         long cl1 = f.request(friend, claimId, com.game.proto.ClaimCityCelebrationGiftRequest.newBuilder()
@@ -686,8 +694,11 @@ class AppearanceFeatureTest {
         var claimResp = com.game.proto.ClaimCityCelebrationGiftResponse.parseFrom(
                 f.pushes(friend, claimId).stream().filter(m -> m.getId() == cl1).findFirst().orElseThrow().getSerializedMessage());
         assertThat(claimResp.getErrorMessage().getId()).isZero();
-        assertThat(claimResp.getGrantedBindGold()).isEqualTo(150);
-        assertThat(friend.wallet().balance(com.game.scene.player.Wallet.BOUND_GOLD)).isEqualTo(150L);
+        assertThat(claimResp.getGrantedBindGold()).isZero();
+        assertThat(claimResp.getVisualBuffId()).isEqualTo(AppearanceService.CELEBRATION_VISUAL_BUFF_LION_HEADGEAR);
+        assertThat(claimResp.getCheerCount()).isEqualTo(1);
+        assertThat(friend.wallet().balance(com.game.scene.player.Wallet.BOUND_GOLD)).isZero();
+        assertThat(player.appearance().celebrationCheerReceived()).isEqualTo(1);
 
         long cl2 = f.request(friend, claimId, com.game.proto.ClaimCityCelebrationGiftRequest.newBuilder()
                 .setClientRequestId(9404L).setCelebrationId(celId).build());

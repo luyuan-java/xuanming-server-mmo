@@ -831,6 +831,7 @@ public final class EquipmentCraftService {
             }
             case MatchMode.MATCH_MODE_1V1_VALUE, MatchMode.MATCH_MODE_5V5_VALUE,
                     MatchMode.MATCH_MODE_PVP_TEAM_VALUE, MatchMode.MATCH_MODE_POLARITY_5V5_VALUE,
+                    MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE, MatchMode.MATCH_MODE_SEASON_TOURNAMENT_VALUE -> {
                 if (settlement.getCompetitiveRanked() && !settlement.getParticipated()) {
                     yield new BattleEvaluation(false, false, !playerWon, 0, 0);

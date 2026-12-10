@@ -6,7 +6,7 @@
 
 ## 会话启动门禁
 
-0. **新电脑 / 新 AI Agent 环境必先安装必装 Skills**（`mattpocock/skills`、`DietrichGebert/ponytail` 及精选 ≥2 万 Star 代码工程 Skills，共 8 仓 618 项），清单与一键复原脚本见 → [docs/rules/required-skills.md](docs/rules/required-skills.md)
+0. **新电脑 / 新 AI Agent 环境必先安装必装 Skills**（基础工程 8 仓 80 项 + 游戏开发全量 38 仓 / 96 项核心直装与 `gamedev-skills-hub`，Codex / Claude Code / Antigravity / Copilot 通用），清单与一键脚本见 → [docs/rules/required-skills.md](docs/rules/required-skills.md)
 1. 本文件及任务涉及的 `docs/rules/*.md` 分章细则；
 2. `PARITY.md`（两版对齐状态）；
 3. `docs/design/architecture.md` 与 `tech-stack.md`；
@@ -17,7 +17,8 @@
 
 | 领域 | 核心约束摘要 | 完整规范文档 |
 |---|---|---|
-| 必装 Skills | 新电脑 / 新 Agent 必装 8 仓 618 个 Skills（含一键脚本与逐项明细） | [docs/rules/required-skills.md](docs/rules/required-skills.md) |
+| 必装 Skills | 基础工程 8 仓 80 项 + 游戏开发全量 38 仓（96 项直装 + `gamedev-skills-hub`，三端通用） | [docs/rules/required-skills.md](docs/rules/required-skills.md) |
+| **成品标杆品质门禁** | **核心逻辑已实现，UI/场景/角色动作手感/Python 万局数值仿真四大 90 分成品门禁** | [docs/rules/game-production-quality-gates.md](docs/rules/game-production-quality-gates.md) |
 | 工程设计与编码原则 | SOLID、KISS/YAGNI、**系统/模块间 Actor 消息通信（不可变消息、禁过度拆内部函数）**、**23 种设计模式主动采用并说明原因**、**高 Star 开源库（门槛按语言与领域生态浮动）交程序决定并说明原因**、实例与布局分层、线程/连接生命周期 | [docs/rules/engineering-principles.md](docs/rules/engineering-principles.md) |
 | 位图（Bit）与删表 ID | 纯布尔完成/领取状态优先 bit 存储、领取归属业务表、删表 ID 策划与程序红线 | [docs/rules/bit-storage-and-table-ids.md](docs/rules/bit-storage-and-table-ids.md) |
 | 命名与权限边界 | 命名清晰准确带单位、关联 GitHub 仓库清单、硬禁令与 push 授权边界 | [docs/rules/naming-and-boundaries.md](docs/rules/naming-and-boundaries.md) |

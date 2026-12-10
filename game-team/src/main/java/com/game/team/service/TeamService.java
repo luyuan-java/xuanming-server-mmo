@@ -18,6 +18,8 @@ import com.game.proto.team.LeaveTeamRequest;
 import com.game.proto.team.ListMyInvitesRequest;
 import com.game.proto.team.ListMyInvitesResponse;
 import com.game.proto.team.RecallTeamMembersRequest;
+import com.game.proto.team.RequestTeamVoiceTokenRequest;
+import com.game.proto.team.RequestTeamVoiceTokenResponse;
 import com.game.proto.team.RespondInviteRequest;
 import com.game.proto.team.SetTeamFormationRequest;
 import com.game.proto.team.StartTeamMatchRequest;
@@ -26,7 +28,10 @@ import com.game.proto.team.TeamIncomingInviteView;
 import com.game.proto.team.TeamMemberView;
 import com.game.proto.team.TeamResponse;
 import com.game.proto.team.TeamView;
+import com.game.proto.team.TeamVoicePlatform;
 import com.game.proto.team.TransferLeaderRequest;
+import com.game.table.CommonErrorTip;
+import com.game.team.voice.TeamVoiceIssuer;
 import com.game.team.match.TeamBattlePort;
 import com.game.team.metrics.TeamMetrics;
 import com.game.team.metrics.TeamMetrics.HealKind;
@@ -123,6 +128,7 @@ public final class TeamService {
     private final RuleConfig cfg;
     private final BooleanSupplier stopping;
     private final TeamRankedRules rankedRules;
+    private final TeamVoiceIssuer voiceIssuer;
 
     /**
      * @param sessions  规则用的会话四态与邀请目标的严格在线判定（{@code TeamSessions}）
@@ -139,12 +145,19 @@ public final class TeamService {
                        LongSupplier teamIds, TeamBattlePort battle, Executor matchEnd, TeamPushes pushes, TeamMetrics metrics,
                        RuleConfig cfg, BooleanSupplier stopping) {
         this(store, sessions, display, homeZones, teamIds, battle, matchEnd, pushes, metrics, cfg, stopping,
-                TeamRankedRules.defaults());
+                TeamRankedRules.defaults(), TeamVoiceIssuer.DISABLED);
     }
 
     public TeamService(TeamStore store, SessionReads sessions, DisplayLoader display, HomeZones homeZones,
                        LongSupplier teamIds, TeamBattlePort battle, Executor matchEnd, TeamPushes pushes, TeamMetrics metrics,
                        RuleConfig cfg, BooleanSupplier stopping, TeamRankedRules rankedRules) {
+        this(store, sessions, display, homeZones, teamIds, battle, matchEnd, pushes, metrics, cfg, stopping,
+                rankedRules, TeamVoiceIssuer.DISABLED);
+    }
+
+    public TeamService(TeamStore store, SessionReads sessions, DisplayLoader display, HomeZones homeZones,
+                       LongSupplier teamIds, TeamBattlePort battle, Executor matchEnd, TeamPushes pushes, TeamMetrics metrics,
+                       RuleConfig cfg, BooleanSupplier stopping, TeamRankedRules rankedRules, TeamVoiceIssuer voiceIssuer) {
         this.store = store;
         this.sessions = sessions;
         this.display = display;
@@ -157,13 +170,14 @@ public final class TeamService {
         this.cfg = cfg == null ? RuleConfig.DEFAULT : cfg;
         this.stopping = Objects.requireNonNull(stopping, "stopping");
         this.rankedRules = rankedRules == null ? TeamRankedRules.defaults() : rankedRules;
+        this.voiceIssuer = voiceIssuer == null ? TeamVoiceIssuer.DISABLED : voiceIssuer;
     }
 
     // ================================================================ RPC
 
     /** 每次RPC创建不可变的原身份视图；不使用ThreadLocal，也不从当前SQL归属补原会话。 */
     private TeamService forActor(SessionContext original,String method,com.google.protobuf.Message request) {
-        return new TeamService(store.forActor(original,method,request),sessions,display,homeZones,teamIds,battle,matchEnd,pushes,metrics,cfg,stopping,rankedRules);
+        return new TeamService(store.forActor(original,method,request),sessions,display,homeZones,teamIds,battle,matchEnd,pushes,metrics,cfg,stopping,rankedRules,voiceIssuer);
     }
     @FunctionalInterface private interface OriginalCall { TeamResponse apply(TeamService service); }
     private TeamResponse originalCall(SessionContext original,String method,com.google.protobuf.Message request,Deadline deadline,OriginalCall call) {
@@ -203,6 +217,10 @@ public final class TeamService {
     public ListMyInvitesResponse listMyInvites(SessionContext a,ListMyInvitesRequest q,Deadline d){
         try{return forActor(a,TeamMethods.LIST_MY_INVITES,q).listMyInvites(a.getPlayerId(),q,d);}
         catch(SecurityException|DependencyException invalid){return ListMyInvitesResponse.newBuilder().setErrorMessage(tipOf(TeamTips.INTERNAL,0)).build();}
+    }
+    public RequestTeamVoiceTokenResponse requestTeamVoiceToken(SessionContext a,RequestTeamVoiceTokenRequest q,Deadline d){
+        try{return forActor(a,TeamMethods.REQUEST_TEAM_VOICE_TOKEN,q).requestTeamVoiceToken(a.getPlayerId(),q,d);}
+        catch(SecurityException|DependencyException invalid){return RequestTeamVoiceTokenResponse.newBuilder().setErrorMessage(tipOf(TeamTips.INTERNAL,0)).build();}
     }
 
     /** CreateTeam（214，service.go:113-134）：已在队回 4003 + 当前视图（重放语义：客户端把 4003 且 leader 是自己当成功）。 */
@@ -472,6 +490,44 @@ public final class TeamService {
         return runMutate(caller, Bind.caller(caller, request.getExpectedTeamId()),
                 Op.recallMembers(caller),
                 MutateSpec.of(TeamMethods.RECALL_TEAM_MEMBERS), deadline).response();
+    }
+
+    /** RequestTeamVoiceToken（604）：校验调用者在队状态后按端分流签发实时语音短期凭证（默认关闭 fail-closed）。 */
+    public RequestTeamVoiceTokenResponse requestTeamVoiceToken(long caller, RequestTeamVoiceTokenRequest request, Deadline deadline) {
+        if (caller == 0) {
+            return RequestTeamVoiceTokenResponse.newBuilder().setErrorMessage(tipOf(TeamTips.PLAYER_ID, 0)).build();
+        }
+        if (request == null || request.getPlatform() == TeamVoicePlatform.TEAM_VOICE_PLATFORM_UNSPECIFIED) {
+            return RequestTeamVoiceTokenResponse.newBuilder()
+                    .setErrorMessage(tipOf(CommonErrorTip.common_error.kInvalidParameter_VALUE, 0)).build();
+        }
+        long expectedTeamId = request.getExpectedTeamId();
+        if (expectedTeamId == 0) {
+            return RequestTeamVoiceTokenResponse.newBuilder().setErrorMessage(tipOf(TeamTips.NO_TEAM, 0)).build();
+        }
+        if (!voiceIssuer.isSupported()) {
+            return RequestTeamVoiceTokenResponse.newBuilder()
+                    .setErrorMessage(tipOf(CommonErrorTip.common_error.kFeatureUnavailable_VALUE, 0)).build();
+        }
+        FreeRead read = readFree(TeamMethods.REQUEST_TEAM_VOICE_TOKEN, caller, deadline);
+        if (!read.ok()) {
+            return RequestTeamVoiceTokenResponse.newBuilder().setErrorMessage(tipOf(TeamTips.INTERNAL, 0)).build();
+        }
+        Snapshot snap = read.snapshot();
+        if (snap == null || snap.playerTeamId() == 0 || snap.playerTeamId() != expectedTeamId
+                || snap.record() == null || TeamRules.findMember(snap.record(), caller) == null) {
+            return RequestTeamVoiceTokenResponse.newBuilder().setErrorMessage(tipOf(TeamTips.NO_TEAM, 0)).build();
+        }
+        Map<Long, MemberDisplay> dc = display.load(List.of(caller), deadline);
+        MemberDisplay selfDisplay = dc == null ? null : dc.get(caller);
+        String name = selfDisplay != null ? selfDisplay.name() : "";
+        return voiceIssuer.issue(
+                request.getPlatform(),
+                caller,
+                snap.playerTeamId(),
+                snap.playerEpoch(),
+                name,
+                request.getMinigameLoginCode());
     }
 
     /**
@@ -922,6 +978,31 @@ public final class TeamService {
             commits.add(res.commit());
         }
         pushes.publish(caller, commits, res.healedOrphan() ? List.of(caller) : List.of());
+        revokeVoiceAfterCommits(commits);
+    }
+
+    /** 离队/被踢/解散提交落盘后异步撤回 LiveKit 语音权限（投到收尾池，绝不阻塞主请求或放大失败）。 */
+    private void revokeVoiceAfterCommits(List<CommitResult> commits) {
+        if (!voiceIssuer.canRevokeLiveKit() || commits.isEmpty()) {
+            return;
+        }
+        for (CommitResult c : commits) {
+            if (c == null || c.teamId() == 0 || c.decision() == null) {
+                continue;
+            }
+            if (c.decision().record() == null) {
+                long teamId = c.teamId();
+                inBackground("livekit_delete_room", teamId, () -> voiceIssuer.deleteLiveKitRoom(teamId));
+            } else if (!c.decision().left().isEmpty()) {
+                long teamId = c.teamId();
+                List<Long> left = List.copyOf(c.decision().left());
+                inBackground("livekit_remove_participant", teamId, () -> {
+                    for (long pid : left) {
+                        voiceIssuer.revokeLiveKitParticipant(teamId, pid);
+                    }
+                });
+            }
+        }
     }
 
     /**
@@ -942,7 +1023,7 @@ public final class TeamService {
         }
         Map<Long, MemberDisplay> dc = c.indexes().get(caller).teamId() != 0
                 ? display.load(TeamViews.rosterIds(c.decision().record()), deadline) : TeamViews.noDisplay();
-        TeamView view = store.projectMatchView(TeamViews.viewFromCommit(c, caller, dc).orElseThrow(),deadline);
+        TeamView view = withVoiceSupport(store.projectMatchView(TeamViews.viewFromCommit(c, caller, dc).orElseThrow(),deadline));
         return TeamResponse.newBuilder().setTeam(view).build();
     }
 
@@ -973,7 +1054,14 @@ public final class TeamService {
         }
         Map<Long, MemberDisplay> dc = snap.playerTeamId() != 0
                 ? display.load(TeamViews.rosterIds(snap.record()), deadline) : TeamViews.noDisplay();
-        return TeamViews.viewFromSnapshot(snap, dc).map(view->store.projectMatchView(view,deadline));
+        return TeamViews.viewFromSnapshot(snap, dc).map(view->withVoiceSupport(store.projectMatchView(view,deadline)));
+    }
+
+    private TeamView withVoiceSupport(TeamView view) {
+        if (view == null || !voiceIssuer.isSupported()) {
+            return view;
+        }
+        return view.toBuilder().setVoiceSupported(true).build();
     }
 
     /** 调用者自由读；失败时带现成的失败回包（4029 / 4030，不带视图；service.go:736-743）。 */

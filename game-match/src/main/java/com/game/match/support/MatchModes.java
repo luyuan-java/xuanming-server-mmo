@@ -20,6 +20,7 @@ public final class MatchModes {
     public static final int PVP_TEAM = MatchMode.MATCH_MODE_PVP_TEAM_VALUE;
     public static final int POLARITY_5V5 = MatchMode.MATCH_MODE_POLARITY_5V5_VALUE;
     public static final int SEASON_TOURNAMENT = MatchMode.MATCH_MODE_SEASON_TOURNAMENT_VALUE;
+    public static final int SKILL_CLONE = MatchMode.MATCH_MODE_SKILL_CLONE_VALUE;
 
     /** 5V5 一局的人数。 */
     public static final int FIVE_V_FIVE_PLAYERS = 10;
@@ -35,7 +36,7 @@ public final class MatchModes {
      */
     public static boolean joinable(int mode) {
         return mode == FIVE_V_FIVE || mode == ONE_V_ONE || mode == PVE_SOLO
-                || mode == PVE_TEAM || mode == PVP_TEAM || mode == POLARITY_5V5;
+                || mode == PVE_TEAM || mode == PVP_TEAM || mode == POLARITY_5V5 || mode == SKILL_CLONE;
     }
 
     /**
@@ -60,7 +61,7 @@ public final class MatchModes {
 
     /** PVE人数档：0用副本上限，其余须处于1..上限；PVP_TEAM：0按1V1（每侧1人共2人），1..5按每侧人数×2（共2..10人）；uint32高半区不会变成负数放行。 */
     public static int requestedPlayers(int mode,int maximum,int requested){
-        if(mode==PVP_TEAM){
+        if(mode==PVP_TEAM||mode==SKILL_CLONE){
             int perSide=requested==0?1:requested;
             return Integer.compareUnsigned(perSide,1)>=0&&Integer.compareUnsigned(perSide,com.game.api.match.MatchBudgets.MAX_TEAM_SIZE)<=0
                     ? perSide*2 : 0;
@@ -78,6 +79,6 @@ public final class MatchModes {
     /** 走队列凑单的模式（1V1、5V5、PVE_TEAM、PVP_TEAM、POLARITY_5V5）。PVE_SOLO 不入队（建票即 matched、立即 gather）。 */
     public static boolean queued(int mode) {
         return mode == ONE_V_ONE || mode == FIVE_V_FIVE || mode == PVE_TEAM
-                || mode == PVP_TEAM || mode == POLARITY_5V5;
+                || mode == PVP_TEAM || mode == POLARITY_5V5 || mode == SKILL_CLONE;
     }
 }

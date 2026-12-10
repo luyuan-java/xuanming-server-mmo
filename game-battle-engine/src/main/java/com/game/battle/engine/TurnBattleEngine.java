@@ -92,6 +92,16 @@ public final class TurnBattleEngine {
     /** 副本怪物 HFSM + 行为树 + 定点效用 AI 控制器（有序容器保确定性，不消耗 RNG）。 */
     private final NavigableMap<Long, DungeonMonsterAi.Controller> monsterAiControllers =
             new TreeMap<>(Long::compareUnsigned);
+    private static final class MonsterTargetMemory {
+        long recentHealingDone;
+        long recentDamageDone;
+        int defendStreak;
+    }
+    private final NavigableMap<Long, MonsterTargetMemory> monsterMemoryByTarget =
+            new TreeMap<>(Long::compareUnsigned);
+    private DungeonMonsterAi.DirectorDirective activeDirectorDirective;
+    private int activeDirectorExpireRound;
+    private String lastMonsterAiCallout = "";
     /** uint32；回合上限（{@code engine.h:228}）。 */
     private int maxRounds = BattleConstants.DEFAULT_MAX_ROUNDS;
     private eBattleOutcome outcome = eBattleOutcome.BATTLE_OUTCOME_ONGOING;
@@ -139,6 +149,14 @@ public final class TurnBattleEngine {
     private int teamBProtectedSkillId;
     private final List<Integer> counteredBanSkillIds = new ArrayList<>();
     private final List<Integer> bannedSkillIds = new ArrayList<>();
+    /** 万法同源 · 技能克隆（3 种投票子模式状态，纯确定性，零墙钟）。 */
+    private com.game.proto.SkillCloneRuleKind skillCloneRule = com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+    private int prepCloneVoteSlotsPerPlayer;
+    private final List<Integer> cloneCandidateSkillIds = new ArrayList<>();
+    private final TreeSet<Integer> cloneCandidateSkillSet = new TreeSet<>(Integer::compareUnsigned);
+    private final List<Integer> teamAClonedSkillIds = new ArrayList<>();
+    private final List<Integer> teamBClonedSkillIds = new ArrayList<>();
+    private final List<Integer> clonedSkillIds = new ArrayList<>();
     private long nextPetActorIndex;
     private final NavigableMap<Long, PrepPlayerOptions> prepOptionsByPlayer = new TreeMap<>(Long::compareUnsigned);
     /** 论剑 V5 临阵唤灵：validatedPetsByPlayer 冻结开局合规全量宠，standbyPetPoolByPlayer 冻结开打后剩余可唤宠。 */
@@ -160,6 +178,7 @@ public final class TurnBattleEngine {
         final List<BattlePetSnapshot> availablePets = new ArrayList<>();
         final List<Integer> nominatedBanSkillIds = new ArrayList<>();
         int nominatedProtectSkillId;
+        final List<Integer> nominatedCloneSkillIds = new ArrayList<>();
     }
 
     public record SurrenderVoteResult(int errorTip, BattleSurrenderVoteState voteState) {
@@ -175,6 +194,7 @@ public final class TurnBattleEngine {
         this.request = request;
         boolean competitivePvp = (request.hasRankedContext() && request.getRankedContext().getSeasonId() != 0)
                 || request.getMatchMode() == BattleConstants.MATCH_MODE_POLARITY_5V5
+                || request.getMatchMode() == BattleConstants.MATCH_MODE_SKILL_CLONE
                 || request.getMatchMode() == BattleConstants.MATCH_MODE_SEASON_TOURNAMENT
                 || request.getMatchMode() == BattleConstants.MATCH_MODE_JIANGHU_DUEL;
         // 基线 Initialize 第 4 步：拷请求、rng.seed(seed)、roundIndex = 1、outcome = ONGOING（engine.cpp:69-72）
@@ -209,7 +229,7 @@ public final class TurnBattleEngine {
      * @param data 表数据源，整局绑定；不得为 null
      */
     public static BattleStart start(CreateBattleRequest request, BattleData data) {
-        return start(request, data, Map.of());
+        return start(request, data, Map.of(), false);
     }
 
     /**
@@ -218,6 +238,16 @@ public final class TurnBattleEngine {
      */
     public static BattleStart start(CreateBattleRequest request, BattleData data,
                                     Map<Integer, DungeonMonsterAi.Profile> monsterAiProfiles) {
+        return start(request, data, monsterAiProfiles, false);
+    }
+
+    /**
+     * 同 {@link #start(CreateBattleRequest, BattleData, Map)}，支持开启常规 PvE 自动类玩家性格装配
+     * （孤立演武/残局/奇谈/瑞兽/显式剧本队自动豁免）。
+     */
+    public static BattleStart start(CreateBattleRequest request, BattleData data,
+                                    Map<Integer, DungeonMonsterAi.Profile> monsterAiProfiles,
+                                    boolean autoHumanLikeMonsterAi) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(data, "data");
         if (request.getBattleId() == 0) {
@@ -341,9 +371,81 @@ public final class TurnBattleEngine {
                 return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
                         "切磋免费预设与战前禁招互斥: battle_id=" + Long.toUnsignedString(request.getBattleId()));
             }
+            com.game.proto.SkillCloneRuleKind duelCloneCheck = rules.getSkillCloneRule();
+            if (duelCloneCheck == com.game.proto.SkillCloneRuleKind.UNRECOGNIZED) {
+                return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                        "切磋技能克隆子模式非法: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+            }
+            if (duelCloneCheck != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                    && (!rules.getUseFreePreset() || duelBanSlots != 0 || rules.getRematchSourceBattleId() != 0L)) {
+                return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                        "切磋技能克隆前提条件冲突: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+            }
             engine.ctx.setCustomDuelRules(rules);
             if (roundOverride > 0) {
                 engine.maxRounds = roundOverride;
+            }
+        }
+        // 万法同源 · 技能克隆（镜像百法/暗弈共池/万法归一）门禁校验与冻结（对齐 C++ turn_battle_engine.cpp:470-517）。
+        {
+            com.game.proto.SkillCloneRuleKind rankedCloneRule = request.hasRankedContext()
+                    ? request.getRankedContext().getSkillCloneRule()
+                    : com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+            if (rankedCloneRule == com.game.proto.SkillCloneRuleKind.UNRECOGNIZED) {
+                return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                        "ranked_context.skill_clone_rule 非法: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+            }
+            com.game.proto.SkillCloneRuleKind duelCloneRule = engine.ctx.hasCustomDuelRules()
+                    ? engine.ctx.customDuelRules().getSkillCloneRule()
+                    : com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+            int dungeonRuleNum = BattleConstants.skillCloneRuleFromBossTrialKind(bossTrialKind);
+            com.game.proto.SkillCloneRuleKind dungeonCloneRule =
+                    com.game.proto.SkillCloneRuleKind.forNumber(dungeonRuleNum);
+            if (dungeonCloneRule == null) {
+                dungeonCloneRule = com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+            }
+            if (rankedCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                    && duelCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                    && rankedCloneRule != duelCloneRule) {
+                return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                        "ranked 与 custom_duel 的 skill_clone_rule 冲突: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+            }
+            if (request.getMatchMode() == BattleConstants.MATCH_MODE_SKILL_CLONE) {
+                if (dungeonCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                        && rankedCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                        && dungeonCloneRule != rankedCloneRule) {
+                    return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                            "dungeon 与 ranked 的 skill_clone_rule 冲突: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+                }
+                engine.skillCloneRule = dungeonCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                        ? dungeonCloneRule : rankedCloneRule;
+                if (engine.skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+                    return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                            "技能克隆模式缺少子规则: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+                }
+            } else {
+                engine.skillCloneRule = duelCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                        ? duelCloneRule : rankedCloneRule;
+            }
+            engine.ctx.setSkillCloneRule(engine.skillCloneRule);
+            if (engine.skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+                if (engine.ctx.isPve() || !engine.usesFreePreset() || engine.isRankedBattle()) {
+                    return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                            "技能克隆前提条件不满足: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+                }
+                for (BattlePlayerSnapshot snap : request.getPlayersList()) {
+                    if (snap.getPetsCount() > 0 || snap.getStandbyPetsCount() > 0) {
+                        return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                                "技能克隆模式禁止携带灵宠: battle_id=" + Long.toUnsignedString(request.getBattleId())
+                                        + " player_id=" + Long.toUnsignedString(snap.getPlayerId()));
+                    }
+                }
+                if (!hasExplicitRoundLimit && !(engine.ctx.hasCustomDuelRules()
+                        && engine.ctx.customDuelRules().getRoundLimitOverride() > 0)) {
+                    engine.maxRounds = engine.skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL
+                            ? BattleConstants.SKILL_CLONE_SINGLE_DEFAULT_MAX_ROUNDS
+                            : BattleConstants.SKILL_CLONE_DEFAULT_MAX_ROUNDS;
+                }
             }
         }
         // 天墉生死状一期：默认 30 回合上限（支持 1..100 覆盖），打满双方存活权威判平。
@@ -463,6 +565,22 @@ public final class TurnBattleEngine {
         if (rejected != null) {
             return rejected;
         }
+        // 万法同源 · 技能克隆：双攻镜像对齐（physical_attack = magic_attack = max(patk, matk)），清空阵法与赛季印差异。
+        if (engine.skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            engine.ctx.clearTeamFormations();
+            for (BattleUnit unit : engine.ctx.units()) {
+                if (!unit.isPlayer()) {
+                    continue;
+                }
+                long patk = unit.state().getPhysicalAttack();
+                long matk = unit.state().getMagicAttack();
+                long dualAttack = Long.compareUnsigned(patk, matk) >= 0 ? patk : matk;
+                unit.state().setPhysicalAttack(dualAttack).setMagicAttack(dualAttack);
+                if (unit.state().hasEquipmentEffects()) {
+                    unit.state().getEquipmentEffectsBuilder().clearSeasonSeal();
+                }
+            }
+        }
         rejected = engine.initPets();
         if (rejected != null) {
             return rejected;
@@ -506,9 +624,9 @@ public final class TurnBattleEngine {
             engine.rebuildMidBattleStandbyPools();
             engine.ctx.configured.initialize();
         }
-        engine.bindDungeonMonsterAis(monsterAiProfiles);
         engine.scriptEvaluator.bind(request);
         engine.ctx.encounter.initSpecialState(request.getMatchMode(), engine.maxRounds);
+        engine.bindDungeonMonsterAis(monsterAiProfiles, autoHumanLikeMonsterAi);
         if (engine.tacticalPuzzleContext != null) {
             engine.applyTacticalPuzzleSetup();
             var puzzleSpec = engine.tacticalPuzzleContext.getSpec();
@@ -800,11 +918,83 @@ public final class TurnBattleEngine {
         teamBProtectedSkillId = 0;
         counteredBanSkillIds.clear();
         bannedSkillIds.clear();
+        prepCloneVoteSlotsPerPlayer = 0;
+        cloneCandidateSkillIds.clear();
+        cloneCandidateSkillSet.clear();
+        teamAClonedSkillIds.clear();
+        teamBClonedSkillIds.clear();
+        clonedSkillIds.clear();
         ctx.setBannedSkills(List.of());
         prepOptionsByPlayer.clear();
         validatedPetsByPlayer.clear();
         standbyPetPoolByPlayer.clear();
         summonPetRemainingByPlayer.clear();
+
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            int requiredMask = skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL
+                    ? BattleConstants.CLONE_POOL_MASK_SINGLE
+                    : BattleConstants.CLONE_POOL_MASK_GENERAL;
+            int voteSlots = skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_GLOBAL_SET
+                    ? BattleConstants.PREP_CLONE_GLOBAL_SLOTS
+                    : (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_TEAM_SPLIT
+                            ? BattleConstants.PREP_CLONE_TEAM_SPLIT_SLOTS
+                            : BattleConstants.PREP_CLONE_SINGLE_SLOTS);
+            int battleActiveSeasonId = 0;
+            for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
+                if (snapshot.getActiveSeasonId() != 0) {
+                    battleActiveSeasonId = snapshot.getActiveSeasonId();
+                    break;
+                }
+            }
+            boolean banControlInDuel = ctx.hasCustomDuelRules() && ctx.customDuelRules().getBanControlSkills();
+            for (int skillId : ctx.data().cloneEligibleSkillIds(battleActiveSeasonId, requiredMask)) {
+                Optional<SkillTable> rowOpt = ctx.data().skill(skillId);
+                if (rowOpt.isEmpty()) {
+                    continue;
+                }
+                SkillTable row = rowOpt.get();
+                if (row.getBattleModel() != 1 || row.getAbilityKind() != 1
+                        || (row.getClonePoolMask() & requiredMask) != requiredMask) {
+                    continue;
+                }
+                if (row.getSeasonId() != 0 && (battleActiveSeasonId == 0 || row.getSeasonId() != battleActiveSeasonId)) {
+                    continue;
+                }
+                if (banControlInDuel && ctx.isControlSkill(row)) {
+                    continue;
+                }
+                if (cloneCandidateSkillSet.add(skillId)) {
+                    cloneCandidateSkillIds.add(skillId);
+                }
+            }
+            cloneCandidateSkillIds.sort(Integer::compareUnsigned);
+            if (cloneCandidateSkillIds.isEmpty()) {
+                return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
+                        "技能克隆候选池为空: battle_id=" + Long.toUnsignedString(request.getBattleId()));
+            }
+            prepCloneVoteSlotsPerPlayer = voteSlots;
+            boolean hasHuman = false;
+            for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
+                PrepPlayerOptions opt = new PrepPlayerOptions();
+                opt.teamIndex = snapshot.getTeamIndex();
+                opt.activeSeasonId = snapshot.getActiveSeasonId();
+                opt.aiControlled = snapshot.getAiControlled();
+                opt.isTeamCaptain = snapshot.getIsTeamCaptain();
+                opt.ready = snapshot.getAiControlled();
+                if (!opt.aiControlled) {
+                    hasHuman = true;
+                }
+                prepOptionsByPlayer.put(snapshot.getPlayerId(), opt);
+            }
+            if (hasHuman) {
+                prepActive = true;
+            } else {
+                // 全 AI 局无真人投票：直接走确定性兜底抽选并覆盖双方技能
+                prepActive = true;
+                finalizePrepPhase();
+            }
+            return null;
+        }
 
         if (request.hasCustomDuelRules()) {
             var rules = request.getCustomDuelRules();
@@ -1439,18 +1629,213 @@ public final class TurnBattleEngine {
         return prepActive;
     }
 
-    /** 本局战前窗口总时长毫秒（启用禁招为 25s，否则 15s）。 */
+    /** 本局战前窗口总时长毫秒（万法归一 20s，其余技能克隆与禁招 25s，常规变阵 15s）。 */
     public long prepTimeoutMs() {
-        return prepSkillBanSlotsPerTeam > 0
-                ? BattleConstants.TACTICAL_PREP_WITH_BAN_TIMEOUT_MS
-                : BattleConstants.TACTICAL_PREP_TIMEOUT_MS;
+        if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL) {
+            return BattleConstants.TACTICAL_PREP_CLONE_SINGLE_TIMEOUT_MS;
+        }
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE || prepSkillBanSlotsPerTeam > 0) {
+            return BattleConstants.TACTICAL_PREP_WITH_BAN_TIMEOUT_MS;
+        }
+        return BattleConstants.TACTICAL_PREP_TIMEOUT_MS;
     }
 
-    /** 本局战前窗口总时长秒（启用禁招为 25，否则 15）。 */
+    /** 本局战前窗口总时长秒（万法归一 20，其余技能克隆与禁招 25，常规变阵 15）。 */
     public int prepDurationSeconds() {
-        return prepSkillBanSlotsPerTeam > 0
-                ? BattleConstants.TACTICAL_PREP_WITH_BAN_DURATION_SECONDS
-                : BattleConstants.TACTICAL_PREP_DURATION_SECONDS;
+        if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL) {
+            return BattleConstants.TACTICAL_PREP_CLONE_SINGLE_DURATION_SECONDS;
+        }
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE || prepSkillBanSlotsPerTeam > 0) {
+            return BattleConstants.TACTICAL_PREP_WITH_BAN_DURATION_SECONDS;
+        }
+        return BattleConstants.TACTICAL_PREP_DURATION_SECONDS;
+    }
+
+    public com.game.proto.SkillCloneRuleKind skillCloneRule() {
+        return skillCloneRule;
+    }
+
+    private static boolean isDamageCloneSkill(SkillTable row) {
+        return (row.getActionTags() & 3) != 0 || (row.getClonePoolMask() & BattleConstants.CLONE_POOL_MASK_SINGLE) != 0;
+    }
+
+    private List<Integer> aggregateTeamCloneVotes(int teamIndex, int maxSlots) {
+        if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE || maxSlots <= 0) {
+            return List.of();
+        }
+        Map<Integer, BanVoteEntry> tally = new java.util.HashMap<>();
+        for (PrepPlayerOptions opt : prepOptionsByPlayer.values()) {
+            if (opt.aiControlled || opt.teamIndex != teamIndex) {
+                continue;
+            }
+            for (int idx = 0; idx < opt.nominatedCloneSkillIds.size(); idx++) {
+                int sid = opt.nominatedCloneSkillIds.get(idx);
+                BanVoteEntry entry = tally.computeIfAbsent(sid, BanVoteEntry::new);
+                entry.votes++;
+                if (idx < entry.bestSlotRank) {
+                    entry.bestSlotRank = idx;
+                }
+                if (opt.isTeamCaptain) {
+                    entry.nominatedByCaptain = true;
+                }
+            }
+        }
+        if (tally.isEmpty()) {
+            return List.of();
+        }
+        List<BanVoteEntry> ordered = new ArrayList<>(tally.values());
+        long seed = request.getSeed();
+        long teamSalt = BattleConstants.PREP_CLONE_TEAM_HASH_SALT ^ (Integer.toUnsignedLong(teamIndex) << 32);
+        ordered.sort((lhs, rhs) -> {
+            if (lhs.votes != rhs.votes) return Integer.compare(rhs.votes, lhs.votes);
+            if (lhs.bestSlotRank != rhs.bestSlotRank) return Integer.compare(lhs.bestSlotRank, rhs.bestSlotRank);
+            if (lhs.nominatedByCaptain != rhs.nominatedByCaptain) return lhs.nominatedByCaptain ? -1 : 1;
+            long lh = splitMix64(seed ^ teamSalt ^ Integer.toUnsignedLong(lhs.skillId));
+            long rh = splitMix64(seed ^ teamSalt ^ Integer.toUnsignedLong(rhs.skillId));
+            int hc = Long.compareUnsigned(lh, rh);
+            if (hc != 0) return hc;
+            return Integer.compareUnsigned(lhs.skillId, rhs.skillId);
+        });
+        int limit = Math.min(ordered.size(), maxSlots);
+        List<Integer> out = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            out.add(ordered.get(i).skillId);
+        }
+        return out;
+    }
+
+    private List<Integer> aggregateGlobalCloneVotes(int maxSlots, long hashSalt) {
+        if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE || maxSlots <= 0) {
+            return List.of();
+        }
+        Map<Integer, BanVoteEntry> tally = new java.util.HashMap<>();
+        for (PrepPlayerOptions opt : prepOptionsByPlayer.values()) {
+            if (opt.aiControlled) {
+                continue;
+            }
+            for (int idx = 0; idx < opt.nominatedCloneSkillIds.size(); idx++) {
+                int sid = opt.nominatedCloneSkillIds.get(idx);
+                BanVoteEntry entry = tally.computeIfAbsent(sid, BanVoteEntry::new);
+                entry.votes++;
+                if (idx < entry.bestSlotRank) {
+                    entry.bestSlotRank = idx;
+                }
+            }
+        }
+        if (tally.isEmpty()) {
+            return List.of();
+        }
+        List<BanVoteEntry> ordered = new ArrayList<>(tally.values());
+        long seed = request.getSeed();
+        ordered.sort((lhs, rhs) -> {
+            if (lhs.votes != rhs.votes) return Integer.compare(rhs.votes, lhs.votes);
+            if (lhs.bestSlotRank != rhs.bestSlotRank) return Integer.compare(lhs.bestSlotRank, rhs.bestSlotRank);
+            long lh = splitMix64(seed ^ hashSalt ^ Integer.toUnsignedLong(lhs.skillId));
+            long rh = splitMix64(seed ^ hashSalt ^ Integer.toUnsignedLong(rhs.skillId));
+            int hc = Long.compareUnsigned(lh, rh);
+            if (hc != 0) return hc;
+            return Integer.compareUnsigned(lhs.skillId, rhs.skillId);
+        });
+        int limit = Math.min(ordered.size(), maxSlots);
+        List<Integer> out = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            out.add(ordered.get(i).skillId);
+        }
+        return out;
+    }
+
+    private List<Integer> pickDeterministicCloneFallback(int count, long extraSalt, boolean ensureDamage) {
+        List<Integer> result = new ArrayList<>();
+        if (count <= 0 || cloneCandidateSkillIds.isEmpty()) {
+            return result;
+        }
+        long seed = request.getSeed();
+        long salt = BattleConstants.PREP_CLONE_FALLBACK_HASH_SALT ^ extraSalt;
+        java.util.Comparator<Integer> byHash = (lhs, rhs) -> {
+            long lh = splitMix64(seed ^ salt ^ Integer.toUnsignedLong(lhs));
+            long rh = splitMix64(seed ^ salt ^ Integer.toUnsignedLong(rhs));
+            int hc = Long.compareUnsigned(lh, rh);
+            if (hc != 0) return hc;
+            return Integer.compareUnsigned(lhs, rhs);
+        };
+        List<Integer> damagePool = new ArrayList<>();
+        for (int sid : cloneCandidateSkillIds) {
+            Optional<SkillTable> rowOpt = ctx.data().skill(sid);
+            if (rowOpt.isPresent() && isDamageCloneSkill(rowOpt.get())) {
+                damagePool.add(sid);
+            }
+        }
+        damagePool.sort(byHash);
+        TreeSet<Integer> picked = new TreeSet<>(Integer::compareUnsigned);
+        if (ensureDamage) {
+            int minDamage = Math.min(damagePool.size(), count >= 4 ? 2 : 1);
+            for (int i = 0; i < minDamage && result.size() < count; i++) {
+                int sid = damagePool.get(i);
+                if (picked.add(sid)) {
+                    result.add(sid);
+                }
+            }
+        }
+        List<Integer> combined = new ArrayList<>(cloneCandidateSkillIds);
+        combined.sort(byHash);
+        for (int sid : combined) {
+            if (result.size() >= count) {
+                break;
+            }
+            if (picked.add(sid)) {
+                result.add(sid);
+            }
+        }
+        return result;
+    }
+
+    private void applyClonedSkillsToPlayers() {
+        if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            return;
+        }
+        List<Integer> finalSkills = new ArrayList<>(clonedSkillIds);
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL) {
+            boolean hasDamage = false;
+            for (int sid : finalSkills) {
+                Optional<SkillTable> rowOpt = ctx.data().skill(sid);
+                if (rowOpt.isPresent() && isDamageCloneSkill(rowOpt.get())) {
+                    hasDamage = true;
+                    break;
+                }
+            }
+            if (!hasDamage) {
+                int fallbackDamageId = 0;
+                if (ctx.data().skill(BattleConstants.SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID).isPresent()) {
+                    fallbackDamageId = BattleConstants.SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID;
+                } else {
+                    for (int sid : cloneCandidateSkillIds) {
+                        Optional<SkillTable> rowOpt = ctx.data().skill(sid);
+                        if (rowOpt.isPresent() && isDamageCloneSkill(rowOpt.get())) {
+                            fallbackDamageId = sid;
+                            break;
+                        }
+                    }
+                }
+                if (fallbackDamageId != 0 && !finalSkills.contains(fallbackDamageId)) {
+                    finalSkills.add(fallbackDamageId);
+                    clonedSkillIds.add(fallbackDamageId);
+                    clonedSkillIds.sort(Integer::compareUnsigned);
+                }
+            }
+        }
+        if (ctx.data().skill(BattleConstants.SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID).isPresent()
+                && !finalSkills.contains(BattleConstants.SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID)) {
+            finalSkills.add(BattleConstants.SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID);
+        }
+        for (BattleUnit unit : ctx.units()) {
+            if (!unit.isPlayer()) {
+                continue;
+            }
+            unit.state().clearSkillTableIds().clearSkillRanks();
+            for (int sid : finalSkills) {
+                unit.state().addSkillTableIds(sid).putSkillRanks(sid, 1);
+            }
+        }
     }
 
     public boolean isSkillBanned(int skillTableId) {
@@ -1584,10 +1969,20 @@ public final class TurnBattleEngine {
         return updateBattlePrep(playerId, selectedSealId, selectedPetId, ready, updateBannedSkills, bannedSkillIdsInput, false, 0);
     }
 
-    /** 论剑 V3+V2 战前变阵提交（换赛季印 / 换首发灵宠 / 每队 3 禁 + 1 保提名 / 锁定），对齐 C++ {@code UpdateBattlePrep}。 */
+    /** 论剑 V3+V2 战前变阵提交兼容重载（不含技能克隆提名）。 */
     public UpdatePrepResult updateBattlePrep(long playerId, int selectedSealId, long selectedPetId, boolean ready,
                                              boolean updateBannedSkills, List<Integer> bannedSkillIdsInput,
                                              boolean updateProtectedSkill, int protectedSkillIdInput) {
+        return updateBattlePrep(playerId, selectedSealId, selectedPetId, ready,
+                updateBannedSkills, bannedSkillIdsInput, updateProtectedSkill, protectedSkillIdInput,
+                false, List.of());
+    }
+
+    /** 论剑 V3+V2 战前变阵与万法同源技能克隆投票提交（对齐 C++ {@code UpdateBattlePrep}）。 */
+    public UpdatePrepResult updateBattlePrep(long playerId, int selectedSealId, long selectedPetId, boolean ready,
+                                             boolean updateBannedSkills, List<Integer> bannedSkillIdsInput,
+                                             boolean updateProtectedSkill, int protectedSkillIdInput,
+                                             boolean updateClonedSkills, List<Integer> clonedSkillIdsInput) {
         if (outcome != eBattleOutcome.BATTLE_OUTCOME_ONGOING || !prepActive) {
             return new UpdatePrepResult(ActionChecks.FEATURE_UNAVAILABLE, BattlePrepState.getDefaultInstance());
         }
@@ -1596,12 +1991,14 @@ public final class TurnBattleEngine {
             return new UpdatePrepResult(ActionChecks.INVALID_PARAMETER, BattlePrepState.getDefaultInstance());
         }
         List<Integer> banInput = bannedSkillIdsInput == null ? List.of() : bannedSkillIdsInput;
+        List<Integer> cloneInput = clonedSkillIdsInput == null ? List.of() : clonedSkillIdsInput;
         if (opt.ready) {
             boolean sealChanged = selectedSealId != 0 && selectedSealId != opt.selectedSealId;
             boolean petChanged = selectedPetId != 0L && selectedPetId != opt.selectedPetId;
             boolean banChanged = updateBannedSkills && !banInput.equals(opt.nominatedBanSkillIds);
             boolean protectChanged = updateProtectedSkill && protectedSkillIdInput != opt.nominatedProtectSkillId;
-            if (sealChanged || petChanged || banChanged || protectChanged) {
+            boolean cloneChanged = updateClonedSkills && !cloneInput.equals(opt.nominatedCloneSkillIds);
+            if (sealChanged || petChanged || banChanged || protectChanged || cloneChanged) {
                 return new UpdatePrepResult(ActionChecks.FEATURE_UNAVAILABLE, BattlePrepState.getDefaultInstance());
             }
             return new UpdatePrepResult(0, buildPrepStateForViewer(playerId, 0L));
@@ -1656,6 +2053,23 @@ public final class TurnBattleEngine {
                 return new UpdatePrepResult(ActionChecks.INVALID_PARAMETER, BattlePrepState.getDefaultInstance());
             }
         }
+        if (updateClonedSkills) {
+            if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE || prepCloneVoteSlotsPerPlayer == 0) {
+                if (!cloneInput.isEmpty()) {
+                    return new UpdatePrepResult(ActionChecks.FEATURE_UNAVAILABLE, BattlePrepState.getDefaultInstance());
+                }
+            } else {
+                if (cloneInput.size() > prepCloneVoteSlotsPerPlayer) {
+                    return new UpdatePrepResult(ActionChecks.INVALID_PARAMETER, BattlePrepState.getDefaultInstance());
+                }
+                TreeSet<Integer> seenClone = new TreeSet<>(Integer::compareUnsigned);
+                for (int sid : cloneInput) {
+                    if (!cloneCandidateSkillSet.contains(sid) || !seenClone.add(sid)) {
+                        return new UpdatePrepResult(ActionChecks.INVALID_PARAMETER, BattlePrepState.getDefaultInstance());
+                    }
+                }
+            }
+        }
         List<Integer> resultingBans = updateBannedSkills ? banInput : opt.nominatedBanSkillIds;
         int resultingProtect = updateProtectedSkill ? protectedSkillIdInput : opt.nominatedProtectSkillId;
         if (resultingProtect != 0 && resultingBans.contains(resultingProtect)) {
@@ -1673,6 +2087,10 @@ public final class TurnBattleEngine {
         }
         if (updateProtectedSkill) {
             opt.nominatedProtectSkillId = protectedSkillIdInput;
+        }
+        if (updateClonedSkills) {
+            opt.nominatedCloneSkillIds.clear();
+            opt.nominatedCloneSkillIds.addAll(cloneInput);
         }
         if (ready) {
             opt.ready = true;
@@ -1791,6 +2209,43 @@ public final class TurnBattleEngine {
             counteredBanSkillIds.clear();
             counteredBanSkillIds.addAll(countered);
             ctx.setBannedSkills(bannedSkillIds);
+        }
+
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            teamAClonedSkillIds.clear();
+            teamBClonedSkillIds.clear();
+            clonedSkillIds.clear();
+            if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_GLOBAL_SET) {
+                clonedSkillIds.addAll(aggregateGlobalCloneVotes(
+                        BattleConstants.PREP_CLONE_GLOBAL_SLOTS, BattleConstants.PREP_CLONE_GLOBAL_HASH_SALT));
+                if (clonedSkillIds.isEmpty()) {
+                    clonedSkillIds.addAll(pickDeterministicCloneFallback(
+                            BattleConstants.PREP_CLONE_GLOBAL_SLOTS, 1L, true));
+                }
+            } else if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_TEAM_SPLIT) {
+                teamAClonedSkillIds.addAll(aggregateTeamCloneVotes(0, BattleConstants.PREP_CLONE_TEAM_SPLIT_SLOTS));
+                teamBClonedSkillIds.addAll(aggregateTeamCloneVotes(1, BattleConstants.PREP_CLONE_TEAM_SPLIT_SLOTS));
+                if (teamAClonedSkillIds.isEmpty()) {
+                    teamAClonedSkillIds.addAll(pickDeterministicCloneFallback(
+                            BattleConstants.PREP_CLONE_TEAM_SPLIT_SLOTS, 0x10L, true));
+                }
+                if (teamBClonedSkillIds.isEmpty()) {
+                    teamBClonedSkillIds.addAll(pickDeterministicCloneFallback(
+                            BattleConstants.PREP_CLONE_TEAM_SPLIT_SLOTS, 0x20L, true));
+                }
+                TreeSet<Integer> mergedClone = new TreeSet<>(Integer::compareUnsigned);
+                mergedClone.addAll(teamAClonedSkillIds);
+                mergedClone.addAll(teamBClonedSkillIds);
+                clonedSkillIds.addAll(mergedClone);
+            } else if (skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL) {
+                clonedSkillIds.addAll(aggregateGlobalCloneVotes(
+                        BattleConstants.PREP_CLONE_SINGLE_SLOTS, BattleConstants.PREP_CLONE_SINGLE_HASH_SALT));
+                if (clonedSkillIds.isEmpty()) {
+                    clonedSkillIds.addAll(pickDeterministicCloneFallback(
+                            BattleConstants.PREP_CLONE_SINGLE_SLOTS, 0x30L, true));
+                }
+            }
+            applyClonedSkillsToPlayers();
         }
 
         prepActive = false;
@@ -2092,7 +2547,9 @@ public final class TurnBattleEngine {
                 .setDeadlineMs(deadlineMs)
                 .setDurationSeconds(prepDurationSeconds())
                 .setSkillBanSlotsPerTeam(prepSkillBanSlotsPerTeam)
-                .setSkillProtectSlotsPerTeam(prepSkillProtectSlotsPerTeam);
+                .setSkillProtectSlotsPerTeam(prepSkillProtectSlotsPerTeam)
+                .setSkillCloneRule(skillCloneRule)
+                .setCloneVoteSlotsPerPlayer(prepCloneVoteSlotsPerPlayer);
         if (viewerPlayerId == 0L) {
             return out.build();
         }
@@ -2102,6 +2559,10 @@ public final class TurnBattleEngine {
         }
         if (prepSkillBanSlotsPerTeam > 0) {
             out.addAllBanCandidateSkillIds(banCandidateSkillIds);
+        }
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            out.addAllCloneCandidateSkillIds(cloneCandidateSkillIds);
+            out.addAllTeamEffectiveCloneSkillIds(aggregateTeamCloneVotes(selfOpt.teamIndex, prepCloneVoteSlotsPerPlayer));
         }
         for (SeasonSealEffect seal : selfOpt.availableSeals) {
             out.addSelfAvailableSeals(BattlePrepSealOption.newBuilder()
@@ -2140,6 +2601,9 @@ public final class TurnBattleEngine {
             }
             if (prepSkillProtectSlotsPerTeam > 0 && opt.nominatedProtectSkillId != 0) {
                 ps.setNominatedProtectSkillId(opt.nominatedProtectSkillId);
+            }
+            if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+                ps.addAllNominatedCloneSkillIds(opt.nominatedCloneSkillIds);
             }
             if (opt.selectedPetId != 0L) {
                 for (BattlePetSnapshot pet : opt.availablePets) {
@@ -2468,6 +2932,7 @@ public final class TurnBattleEngine {
         }
         ctx.events().endRound();
         accumulateRoundMvpMetrics(result, resolvedEscalation);
+        updateMonsterAiMemoryAfterRound(result);
         return result.setState(buildStateSnapshot()).build();
     }
 
@@ -2630,19 +3095,208 @@ public final class TurnBattleEngine {
         return ctrl == null ? Optional.empty() : Optional.of(ctrl.currentPhase());
     }
 
-    private void bindDungeonMonsterAis(Map<Integer, DungeonMonsterAi.Profile> profiles) {
+    public boolean hasMonsterAiControllers() {
+        return !monsterAiControllers.isEmpty();
+    }
+
+    public Optional<DungeonMonsterAi.DirectorDirective> activeMonsterAiDirective() {
+        return Optional.ofNullable(activeDirectorDirective);
+    }
+
+    public String lastMonsterAiCallout() {
+        return lastMonsterAiCallout;
+    }
+
+    /** 注入节点层异步慢脑导演产出的纯值策略指令（epoch/阶段校验 + 硬限幅 + 喊话清洗）。 */
+    public boolean applyMonsterAiDirectorDirective(DungeonMonsterAi.DirectorDirective directive) {
+        if (directive == null || outcome != eBattleOutcome.BATTLE_OUTCOME_ONGOING || monsterAiControllers.isEmpty()) {
+            return false;
+        }
+        int currentRound = ctx.roundIndex();
+        if (directive.issuedRound() != 0 && Integer.compareUnsigned(currentRound, directive.issuedRound() + 2) > 0) {
+            return false;
+        }
+        if (directive.expectedPhase() != 0) {
+            DungeonMonsterAi.BossPhaseId primaryPhase = null;
+            for (BattleUnit unit : ctx.units()) {
+                if (!unit.isMonster() || !unit.isActive()) {
+                    continue;
+                }
+                DungeonMonsterAi.Controller ctrl = monsterAiControllers.get(unit.actorId());
+                if (ctrl == null) {
+                    continue;
+                }
+                if (unit.isBoss() || primaryPhase == null) {
+                    primaryPhase = ctrl.currentPhase();
+                    if (unit.isBoss()) {
+                        break;
+                    }
+                }
+            }
+            if (primaryPhase == null || primaryPhase.id() != directive.expectedPhase()) {
+                return false;
+            }
+        }
+
+        DungeonMonsterAi.DirectorDirective sanitized = DungeonMonsterAi.sanitizeAndClampDirective(directive);
+        long preferredTargetId = sanitized.preferredTargetId();
+        if (preferredTargetId != 0L) {
+            boolean targetAliveEnemy = false;
+            for (BattleUnit unit : ctx.units()) {
+                if (unit.actorId() == preferredTargetId && !unit.isMonster() && unit.isActive()) {
+                    targetAliveEnemy = true;
+                    break;
+                }
+            }
+            if (!targetAliveEnemy) {
+                sanitized = new DungeonMonsterAi.DirectorDirective(
+                        sanitized.issuedRound(), sanitized.expectedPhase(), sanitized.ttlRounds(),
+                        sanitized.stance(), 0L, sanitized.focusLowHpDelta(), sanitized.focusHealerDelta(),
+                        sanitized.focusThreatDelta(), sanitized.skillBiasDelta(), sanitized.defendBiasDelta(),
+                        sanitized.callout());
+            }
+        }
+        activeDirectorExpireRound = currentRound + sanitized.ttlRounds() - 1;
+        if (!sanitized.callout().isEmpty()) {
+            lastMonsterAiCallout = sanitized.callout();
+        }
+        activeDirectorDirective = sanitized;
+        return true;
+    }
+
+    /** 构造脱敏的公开战术摘要供节点层慢脑导演异步读取（纯只读、零隐藏属性）。 */
+    public Optional<DungeonMonsterAi.TacticalSummary> buildMonsterAiTacticalSummary() {
+        if (outcome != eBattleOutcome.BATTLE_OUTCOME_ONGOING || monsterAiControllers.isEmpty()) {
+            return Optional.empty();
+        }
+        BattleUnit primaryBoss = null;
+        DungeonMonsterAi.Controller primaryCtrl = null;
+        int aliveMonsters = 0;
+        for (BattleUnit unit : ctx.units()) {
+            if (!unit.isMonster() || !unit.isActive()) {
+                continue;
+            }
+            if (ctx.encounter.protectedGuardActorId() != 0L && unit.actorId() == ctx.encounter.protectedGuardActorId()) {
+                continue;
+            }
+            aliveMonsters++;
+            DungeonMonsterAi.Controller ctrl = monsterAiControllers.get(unit.actorId());
+            if (ctrl == null) {
+                continue;
+            }
+            if (primaryBoss == null || (!primaryBoss.isBoss() && unit.isBoss())) {
+                primaryBoss = unit;
+                primaryCtrl = ctrl;
+            }
+        }
+        if (primaryBoss == null || primaryCtrl == null) {
+            return Optional.empty();
+        }
+
+        int bossHpPermyriad = 0;
+        if (primaryBoss.maxHealth() != 0L) {
+            long clampedHp = Unsigned.minUnsigned(primaryBoss.health(), primaryBoss.maxHealth());
+            bossHpPermyriad = clampedHp == primaryBoss.maxHealth()
+                    ? MonsterUtilityAi.UTILITY_SCALE
+                    : (int) Long.divideUnsigned(clampedHp * MonsterUtilityAi.UTILITY_SCALE, primaryBoss.maxHealth());
+        }
+        DungeonMonsterAi.Stance activeStance = (activeDirectorDirective != null
+                && Integer.compareUnsigned(ctx.roundIndex(), activeDirectorExpireRound) <= 0)
+                ? activeDirectorDirective.stance()
+                : DungeonMonsterAi.Stance.NONE;
+
+        long maxRecentHeal = 1L;
+        long maxRecentDamage = 1L;
+        for (BattleUnit unit : ctx.units()) {
+            if (unit.teamIndex() == primaryBoss.teamIndex() || !unit.isActive()) {
+                continue;
+            }
+            MonsterTargetMemory mem = monsterMemoryByTarget.get(unit.actorId());
+            if (mem != null) {
+                if (Long.compareUnsigned(mem.recentHealingDone, maxRecentHeal) > 0) {
+                    maxRecentHeal = mem.recentHealingDone;
+                }
+                if (Long.compareUnsigned(mem.recentDamageDone, maxRecentDamage) > 0) {
+                    maxRecentDamage = mem.recentDamageDone;
+                }
+            }
+        }
+
+        List<DungeonMonsterAi.EnemyTargetDigest> enemies = new ArrayList<>();
+        for (BattleUnit unit : ctx.units()) {
+            if (unit.teamIndex() == primaryBoss.teamIndex() || !unit.isActive()) {
+                continue;
+            }
+            int hpPermyriad = 0;
+            if (unit.maxHealth() != 0L) {
+                long clamped = Unsigned.minUnsigned(unit.health(), unit.maxHealth());
+                hpPermyriad = clamped == unit.maxHealth()
+                        ? MonsterUtilityAi.UTILITY_SCALE
+                        : (int) Long.divideUnsigned(clamped * MonsterUtilityAi.UTILITY_SCALE, unit.maxHealth());
+            }
+            boolean controlled = ctx.actorHasBuffOfType(unit, BattleConstants.BUFF_TYPE_STUN)
+                    || ctx.actorHasBuffOfType(unit, BattleConstants.BUFF_TYPE_SILENCE)
+                    || ctx.actorHasBuffOfType(unit, BattleConstants.BUFF_TYPE_FREEZE);
+            int defendStreak = 0;
+            int healerScore = 0;
+            int damageScore = 0;
+            MonsterTargetMemory mem = monsterMemoryByTarget.get(unit.actorId());
+            if (mem != null) {
+                defendStreak = mem.defendStreak;
+                if (mem.recentHealingDone != 0L) {
+                    healerScore = (int) Unsigned.minUnsigned(MonsterUtilityAi.UTILITY_SCALE,
+                            Long.divideUnsigned(mem.recentHealingDone * MonsterUtilityAi.UTILITY_SCALE, maxRecentHeal));
+                }
+                if (mem.recentDamageDone != 0L) {
+                    damageScore = (int) Unsigned.minUnsigned(MonsterUtilityAi.UTILITY_SCALE,
+                            Long.divideUnsigned(mem.recentDamageDone * MonsterUtilityAi.UTILITY_SCALE, maxRecentDamage));
+                }
+            }
+            enemies.add(new DungeonMonsterAi.EnemyTargetDigest(
+                    unit.actorId(), unit.isPlayer(), hpPermyriad, controlled, defendStreak, healerScore, damageScore));
+        }
+
+        return Optional.of(new DungeonMonsterAi.TacticalSummary(
+                request.getBattleId(),
+                ctx.roundIndex(),
+                primaryBoss.actorId(),
+                primaryBoss.monsterTableId(),
+                primaryCtrl.currentPhase(),
+                bossHpPermyriad,
+                primaryCtrl.profile().archetype(),
+                aliveMonsters,
+                enemies.size(),
+                activeStance,
+                primaryBoss.state().getSkillTableIdsList(),
+                enemies));
+    }
+
+    private void bindDungeonMonsterAis(Map<Integer, DungeonMonsterAi.Profile> profiles, boolean autoHumanLikeMonsterAi) {
         monsterAiControllers.clear();
-        if (profiles == null || profiles.isEmpty()) {
+        boolean hasExplicit = profiles != null && !profiles.isEmpty();
+        if (!hasExplicit && !autoHumanLikeMonsterAi) {
             return;
         }
-        DungeonMonsterAi.Profile fallback = profiles.get(0);
+        DungeonMonsterAi.Profile fallback = hasExplicit ? profiles.get(0) : null;
+        boolean allowAutoArchetype = autoHumanLikeMonsterAi
+                && !BattleConstants.isNpcIsolatedEncounterKind(ctx.encounter.bossTrialKind())
+                && !isFestivalBeastBattle();
         for (BattleUnit unit : ctx.units()) {
             if (!unit.isMonster()) {
                 continue;
             }
-            DungeonMonsterAi.Profile profile = profiles.get(unit.monsterTableId());
+            if (ctx.encounter.protectedGuardActorId() != 0L && unit.actorId() == ctx.encounter.protectedGuardActorId()) {
+                continue;
+            }
+            DungeonMonsterAi.Profile profile = hasExplicit ? profiles.get(unit.monsterTableId()) : null;
             if (profile == null) {
                 profile = fallback;
+            }
+            if (profile == null && allowAutoArchetype) {
+                if (scriptEvaluator.hasScriptForTeam(unit.teamIndex())) {
+                    continue;
+                }
+                profile = DungeonMonsterAi.buildDefaultHumanLikeProfile(unit.monsterTableId(), unit.isBoss());
             }
             if (profile == null) {
                 continue;
@@ -2674,6 +3328,14 @@ public final class TurnBattleEngine {
         if (monsterAiControllers.isEmpty()) {
             return;
         }
+        if (activeDirectorDirective != null
+                && Integer.compareUnsigned(ctx.roundIndex(), activeDirectorExpireRound) > 0) {
+            activeDirectorDirective = null;
+            activeDirectorExpireRound = 0;
+        }
+
+        // 首领先行决策确立小队集火焦点，小怪随后读取共享黑板进行协同集火与错峰控场。
+        List<BattleUnit> activeMonsters = new ArrayList<>();
         for (BattleUnit actor : ctx.units()) {
             if (!actor.isMonster()) {
                 continue;
@@ -2692,6 +3354,27 @@ public final class TurnBattleEngine {
             if (ctx.encounter.protectedGuardActorId() != 0L && actor.actorId() == ctx.encounter.protectedGuardActorId()) {
                 continue;
             }
+            activeMonsters.add(actor);
+        }
+        if (activeMonsters.isEmpty()) {
+            return;
+        }
+        activeMonsters.sort((a, b) -> {
+            if (a.isBoss() != b.isBoss()) {
+                return a.isBoss() ? -1 : 1;
+            }
+            return Long.compareUnsigned(a.actorId(), b.actorId());
+        });
+
+        long squadFocusTargetId = 0L;
+        NavigableMap<Long, Integer> plannedAttackersByTarget = new TreeMap<>(Long::compareUnsigned);
+        TreeSet<Long> plannedControlTargets = new TreeSet<>(Long::compareUnsigned);
+
+        for (BattleUnit actor : activeMonsters) {
+            DungeonMonsterAi.Controller ctrl = monsterAiControllers.get(actor.actorId());
+            if (ctrl == null) {
+                continue;
+            }
 
             int selfHpPermyriad;
             if (actor.maxHealth() != 0L) {
@@ -2705,16 +3388,37 @@ public final class TurnBattleEngine {
 
             long rawMaxSpeed = ctx.maxAliveEnemySpeed(actor);
             long maxEnemySpeed = Long.compareUnsigned(rawMaxSpeed, 1L) > 0 ? rawMaxSpeed : 1L;
-            List<DungeonMonsterAi.Candidate> candidates = new ArrayList<>();
+            long maxRecentHeal = 1L;
+            long maxRecentDamage = 1L;
+            for (BattleUnit target : ctx.units()) {
+                if (target.teamIndex() == actor.teamIndex() || !target.isActive()) {
+                    continue;
+                }
+                MonsterTargetMemory mem = monsterMemoryByTarget.get(target.actorId());
+                if (mem != null) {
+                    if (Long.compareUnsigned(mem.recentHealingDone, maxRecentHeal) > 0) {
+                        maxRecentHeal = mem.recentHealingDone;
+                    }
+                    if (Long.compareUnsigned(mem.recentDamageDone, maxRecentDamage) > 0) {
+                        maxRecentDamage = mem.recentDamageDone;
+                    }
+                }
+            }
 
+            List<DungeonMonsterAi.Candidate> candidates = new ArrayList<>();
             for (BattleUnit target : ctx.units()) {
                 if (target.teamIndex() == actor.teamIndex() || !target.isActive()) {
                     continue;
                 }
                 int missingHp = 0;
-                if (target.maxHealth() != 0L && Long.compareUnsigned(target.maxHealth(), target.health()) > 0) {
-                    long missing = target.maxHealth() - target.health();
-                    missingHp = (int) Long.divideUnsigned(missing * MonsterUtilityAi.UTILITY_SCALE, target.maxHealth());
+                boolean likelyLethal = false;
+                if (target.maxHealth() != 0L) {
+                    long clampedHp = Unsigned.minUnsigned(target.health(), target.maxHealth());
+                    if (Long.compareUnsigned(target.maxHealth(), clampedHp) > 0) {
+                        long missing = target.maxHealth() - clampedHp;
+                        missingHp = (int) Long.divideUnsigned(missing * MonsterUtilityAi.UTILITY_SCALE, target.maxHealth());
+                    }
+                    likelyLethal = Long.compareUnsigned(clampedHp * 100L, target.maxHealth() * 18L) <= 0;
                 }
                 boolean controlled = ctx.actorHasBuffOfType(target, BattleConstants.BUFF_TYPE_STUN)
                         || ctx.actorHasBuffOfType(target, BattleConstants.BUFF_TYPE_SILENCE)
@@ -2726,12 +3430,28 @@ public final class TurnBattleEngine {
                         Long.divideUnsigned(effSpeed * MonsterUtilityAi.UTILITY_SCALE, maxEnemySpeed));
                 int targetIsPlayer = target.isPlayer() ? MonsterUtilityAi.UTILITY_SCALE : 3000;
 
+                int healerScore = 0;
+                int damageScore = 0;
+                int defendStreak = 0;
+                MonsterTargetMemory mem = monsterMemoryByTarget.get(target.actorId());
+                if (mem != null) {
+                    defendStreak = mem.defendStreak;
+                    if (mem.recentHealingDone != 0L) {
+                        healerScore = (int) Unsigned.minUnsigned(MonsterUtilityAi.UTILITY_SCALE,
+                                Long.divideUnsigned(mem.recentHealingDone * MonsterUtilityAi.UTILITY_SCALE, maxRecentHeal));
+                    }
+                    if (mem.recentDamageDone != 0L) {
+                        damageScore = (int) Unsigned.minUnsigned(MonsterUtilityAi.UTILITY_SCALE,
+                                Long.divideUnsigned(mem.recentDamageDone * MonsterUtilityAi.UTILITY_SCALE, maxRecentDamage));
+                    }
+                }
+
                 BattleAction attackAction = BattleAction.newBuilder()
                         .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK)
                         .setTargetId(target.actorId())
                         .build();
                 pushMonsterCandidateIfLegal(actor, target, attackAction, missingHp, uncontrolled, threat,
-                        0, targetIsPlayer, candidates);
+                        0, targetIsPlayer, healerScore, damageScore, defendStreak, false, likelyLethal, candidates);
 
                 for (int skillId : actor.state().getSkillTableIdsList()) {
                     BattleAction skillAction = BattleAction.newBuilder()
@@ -2739,20 +3459,90 @@ public final class TurnBattleEngine {
                             .setSkillTableId(skillId)
                             .setTargetId(target.actorId())
                             .build();
+                    boolean controlSkill = ctx.data().skill(skillId).map(ctx::isControlSkill).orElse(false);
                     pushMonsterCandidateIfLegal(actor, target, skillAction, missingHp, uncontrolled, threat,
-                            MonsterUtilityAi.UTILITY_SCALE, targetIsPlayer, candidates);
+                            MonsterUtilityAi.UTILITY_SCALE, targetIsPlayer, healerScore, damageScore,
+                            defendStreak, controlSkill, likelyLethal, candidates);
                 }
             }
 
             DungeonMonsterAi.DecisionInput input = new DungeonMonsterAi.DecisionInput(
-                    ctx.roundIndex(), selfHpPermyriad, true, true, candidates);
-            ctrl.decideAction(input).ifPresent(decided -> pendingActions.put(actor.actorId(), decided));
+                    ctx.roundIndex(), selfHpPermyriad, true, true, candidates,
+                    request.getSeed() ^ actor.actorId(),
+                    squadFocusTargetId,
+                    plannedAttackersByTarget,
+                    plannedControlTargets,
+                    activeDirectorDirective);
+            Optional<BattleAction> decidedOpt = ctrl.decideAction(input);
+            if (decidedOpt.isPresent()) {
+                BattleAction decided = decidedOpt.get();
+                long targetId = decided.getTargetId();
+                if (targetId != 0L) {
+                    plannedAttackersByTarget.merge(targetId, 1, Integer::sum);
+                    if (actor.isBoss() || squadFocusTargetId == 0L) {
+                        squadFocusTargetId = targetId;
+                    }
+                    if (decided.getActionType() == eBattleActionType.BATTLE_ACTION_SKILL && decided.getSkillTableId() != 0) {
+                        if (ctx.data().skill(decided.getSkillTableId()).map(ctx::isControlSkill).orElse(false)) {
+                            plannedControlTargets.add(targetId);
+                        }
+                    }
+                }
+                pendingActions.put(actor.actorId(), decided);
+            }
         }
+    }
+
+    private void updateMonsterAiMemoryAfterRound(TurnResultS2C.Builder result) {
+        if (monsterAiControllers.isEmpty()) {
+            return;
+        }
+        for (MonsterTargetMemory mem : monsterMemoryByTarget.values()) {
+            mem.recentHealingDone = Long.divideUnsigned(mem.recentHealingDone, 2L);
+            mem.recentDamageDone = Long.divideUnsigned(mem.recentDamageDone, 2L);
+        }
+        TreeSet<Long> defendedThisRound = new TreeSet<>(Long::compareUnsigned);
+        int count = result.getEventsCount();
+        for (int i = 0; i < count; i++) {
+            BattleEventItem ev = result.getEvents(i);
+            long srcId = ev.getSourceId();
+            if (srcId == 0L) {
+                continue;
+            }
+            if (ev.getEventType() == eBattleEventType.BATTLE_EVENT_HEAL
+                    || ev.getEventType() == eBattleEventType.BATTLE_EVENT_SHIELD) {
+                MonsterTargetMemory mem = monsterMemoryByTarget.computeIfAbsent(srcId, k -> new MonsterTargetMemory());
+                mem.recentHealingDone = saturatingUnsignedAdd(mem.recentHealingDone, ev.getValue());
+            } else if (ev.getEventType() == eBattleEventType.BATTLE_EVENT_DAMAGE) {
+                MonsterTargetMemory mem = monsterMemoryByTarget.computeIfAbsent(srcId, k -> new MonsterTargetMemory());
+                mem.recentDamageDone = saturatingUnsignedAdd(mem.recentDamageDone, ev.getValue());
+            } else if (ev.getEventType() == eBattleEventType.BATTLE_EVENT_DEFEND) {
+                defendedThisRound.add(srcId);
+            }
+        }
+        for (BattleUnit unit : ctx.units()) {
+            if (unit.isMonster()) {
+                continue;
+            }
+            MonsterTargetMemory mem = monsterMemoryByTarget.computeIfAbsent(unit.actorId(), k -> new MonsterTargetMemory());
+            if (defendedThisRound.contains(unit.actorId())) {
+                mem.defendStreak++;
+            } else {
+                mem.defendStreak = 0;
+            }
+        }
+    }
+
+    private static long saturatingUnsignedAdd(long a, long b) {
+        long sum = a + b;
+        return Long.compareUnsigned(sum, a) < 0 ? -1L : sum;
     }
 
     private void pushMonsterCandidateIfLegal(BattleUnit actor, BattleUnit target, BattleAction action,
                                              int missingHp, int uncontrolled, int threat, int isSkillFlag,
-                                             int targetIsPlayer, List<DungeonMonsterAi.Candidate> out) {
+                                             int targetIsPlayer, int healerScore, int damageScore,
+                                             int defendStreak, boolean isControlSkill, boolean likelyLethal,
+                                             List<DungeonMonsterAi.Candidate> out) {
         if (checks.checkActionPrerequisites(actor, action) != ActionChecks.SUCCESS) {
             return;
         }
@@ -2763,7 +3553,8 @@ public final class TurnBattleEngine {
         features[DungeonMonsterAi.FEATURE_IS_SKILL] = isSkillFlag;
         features[DungeonMonsterAi.FEATURE_PHASE_URGENCY] = 0; // 由行为树按当前 HFSM 阶段回填
         features[DungeonMonsterAi.FEATURE_TARGET_IS_PLAYER] = targetIsPlayer;
-        out.add(new DungeonMonsterAi.Candidate(action, target.state().getFormationSlot(), features));
+        out.add(new DungeonMonsterAi.Candidate(action, target.state().getFormationSlot(), features,
+                healerScore, damageScore, defendStreak, isControlSkill, likelyLethal));
     }
 
     /**
@@ -3081,7 +3872,8 @@ public final class TurnBattleEngine {
 
         long cooldownMs = ctx.data().cooldownDurationMs(row.getCooldownId());
         if (cooldownMs != 0) {
-            actor.state().putSkillCooldownRounds(action.getSkillTableId(), BattleRules.roundsFromMillis(cooldownMs));
+            actor.state().putSkillCooldownRounds(action.getSkillTableId(),
+                    ctx.effectiveCooldownRounds(BattleRules.roundsFromMillis(cooldownMs)));
         }
 
         ctx.events().append(eBattleEventType.BATTLE_EVENT_SKILL, actor.actorId(), primaryTargetId)
@@ -3322,7 +4114,9 @@ public final class TurnBattleEngine {
                         || isJianghuDuelBattle()
                         || ctx.hasCustomDuelRules()
                         || ctx.encounter.bossTrialKind() == BattleConstants.BOSS_TRIAL_KIND_POLARITY_5V5
-                        || request.getMatchMode() == BattleConstants.MATCH_MODE_POLARITY_5V5;
+                        || request.getMatchMode() == BattleConstants.MATCH_MODE_POLARITY_5V5
+                        || request.getMatchMode() == BattleConstants.MATCH_MODE_SKILL_CLONE
+                        || skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
                 outcome = drawOnCap ? eBattleOutcome.BATTLE_OUTCOME_DRAW : eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN;
             }
         }
@@ -3672,13 +4466,21 @@ public final class TurnBattleEngine {
         if (!counteredBanSkillIds.isEmpty()) {
             state.addAllCounteredBanSkillIds(counteredBanSkillIds);
         }
+        if (skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            state.setSkillCloneRule(skillCloneRule);
+            state.addAllClonedSkillIds(clonedSkillIds);
+            state.addAllTeamAClonedSkillIds(teamAClonedSkillIds);
+            state.addAllTeamBClonedSkillIds(teamBClonedSkillIds);
+        }
         if (outcome == eBattleOutcome.BATTLE_OUTCOME_ONGOING) {
             if (prepActive) {
                 state.getPrepStateBuilder()
                         .setActive(true)
                         .setDurationSeconds(prepDurationSeconds())
                         .setSkillBanSlotsPerTeam(prepSkillBanSlotsPerTeam)
-                        .setSkillProtectSlotsPerTeam(prepSkillProtectSlotsPerTeam);
+                        .setSkillProtectSlotsPerTeam(prepSkillProtectSlotsPerTeam)
+                        .setSkillCloneRule(skillCloneRule)
+                        .setCloneVoteSlotsPerPlayer(prepCloneVoteSlotsPerPlayer);
             } else {
                 for (BattleUnit unit : ctx.units()) {
                     if ((!unit.isPlayer() && !unit.isPet()) || !unit.isActive()) {

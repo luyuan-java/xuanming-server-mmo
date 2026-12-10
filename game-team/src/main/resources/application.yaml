@@ -74,6 +74,11 @@ game:
     # 整队开战加锁之后的收尾池（清开战锁、退票；一次收尾最坏阻塞 110 s，不占请求工作线程）
     match-end-threads: 4
     match-end-queue-capacity: 1024
+    # 组队实时语音分端签发（默认关闭 fail-closed；密钥只从环境变量 TEAM_VOICE_* 注入，不写进本文件）
+    voice:
+      enabled: false
+      token-ttl-seconds: 600
+      room-prefix: tv
 
 dubbo:
   application:

@@ -329,7 +329,7 @@ public final class PlayerBattleService implements BattleHooks {
                 return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
             }
         }
-        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（八景岛2 / 碧渊水宫5 / 月汐湾3），防原地跨图偷开。
+        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（八景岛2 / 青岚镇4 / 月汐湾3），防原地跨图偷开。
         if (com.game.battle.engine.BattleConstants.isWildBossTrialKind(bossTrialKind)
                 && dungeonRow != null && dungeonRow.getSceneId() > 1) {
             int currentSceneConfigId = player.scene() != null ? player.scene().configId() : 0;
@@ -416,20 +416,24 @@ public final class PlayerBattleService implements BattleHooks {
                     break;
                 }
             }
+            boolean isSkillClone = request.getMatchMode() == com.game.battle.engine.BattleConstants.MATCH_MODE_SKILL_CLONE
+                    || com.game.battle.engine.BattleConstants.isSkillCloneBossTrialKind(bossTrialKind)
+                    || (request.hasRankedContext()
+                            && request.getRankedContext().getSkillCloneRule() != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE);
             var rankedSnap = RankedPresetRules.buildCompetitiveSnapshot(
                     player, tables, request.getRankedContext(),
                     playerPresets,
                     route, clock.epochMillis() / 1000L,
-                    bossTrialKind == com.game.battle.engine.BattleConstants.BOSS_TRIAL_KIND_TACTICAL_PUZZLE);
+                    bossTrialKind == com.game.battle.engine.BattleConstants.BOSS_TRIAL_KIND_TACTICAL_PUZZLE || isSkillClone);
             if (rankedSnap.isEmpty()) {
                 log.warn("备战被拒：免费预设娱乐场规则指纹或预设校验失败 player={} battle_id={} rule_version={}",
                         Long.toUnsignedString(playerId), Long.toUnsignedString(battleId),
                         request.getRankedContext().getRuleVersion());
                 return prepareRejected(INVALID_PARAMETER, Prepare.INVALID);
             }
-            int formationId = seasonService != null
+            int formationId = isSkillClone ? 0 : (seasonService != null
                     ? seasonService.equippedFormationId(player)
-                    : player.season().equippedFormationId();
+                    : player.season().equippedFormationId());
             snapshot = formationId != 0
                     ? rankedSnap.get().toBuilder().setFormationId(formationId).build()
                     : rankedSnap.get();
@@ -1946,7 +1950,7 @@ public final class PlayerBattleService implements BattleHooks {
      * 判定指定 UTC 秒时刻某野外图是否处于灵潮珍兽激活窗口（与 Go world_map_overview.go / C++ PlayerBattleSystem 同口径）。
      */
     static boolean isWorldTideActiveOnScene(long nowUnixSec, int sceneConfigId) {
-        // shortcut: uses default tide schedule [2,3,5]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
+        // shortcut: uses default tide schedule [2,3,4]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
         if (sceneConfigId <= 0 || nowUnixSec < 0) {
             return false;
         }
@@ -1956,7 +1960,7 @@ public final class PlayerBattleService implements BattleHooks {
         }
         long roundIndex = nowUnixSec / 3600L;
         int mod = (int) (roundIndex % 3L);
-        int tideScene = mod == 0 ? 2 : (mod == 1 ? 3 : 5);
+        int tideScene = mod == 0 ? 2 : (mod == 1 ? 3 : 4);
         return tideScene == sceneConfigId;
     }
 

@@ -21,6 +21,7 @@ class BattleReplayPolicyTest {
                 MatchMode.MATCH_MODE_PVP_CHALLENGE,
                 MatchMode.MATCH_MODE_PVP_TEAM,
                 MatchMode.MATCH_MODE_POLARITY_5V5,
+                MatchMode.MATCH_MODE_SKILL_CLONE,
                 MatchMode.MATCH_MODE_GUILD_WAR_PVP,
                 MatchMode.MATCH_MODE_SEASON_TOURNAMENT)) {
             assertThat(BattleReplayPolicy.decide(pvp)).as(pvp.name()).isTrue();

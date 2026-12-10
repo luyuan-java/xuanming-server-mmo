@@ -29,12 +29,6 @@ class CurrentMapNavigationTest {
 
     @Test
     void 新版三张正式主世界导航可加载且出生点与外域阻挡一致() {
-        CurrentMapNavigation biyuan = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.BIYUAN_FOLDER, 5);
-        assertThat(biyuan.isWalkable(biyuan.spawn())).isTrue();
-        assertThat(biyuan.isWalkable(new Vec3(186.0, 116.25, 0))).isTrue();
-        assertThat(biyuan.isWalkable(new Vec3(252.0, 160.0, 0))).isFalse();
-
         CurrentMapNavigation bajing = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.BAJING_FOLDER, 2);
         assertThat(bajing.isWalkable(bajing.spawn())).isTrue();
@@ -87,26 +81,6 @@ class CurrentMapNavigationTest {
         assertThat(linghe.isWalkable(new Vec3(323.00376892089844, 164.3352508544922, 0))).isFalse();
         assertThat(linghe.isWalkable(new Vec3(204.00238037109375, 344.0840148925781, 0))).isFalse();
         assertThat(linghe.isWalkable(new Vec3(-28.333663940429688, 170.00198364257812, 0))).isFalse();
-
-        CurrentMapNavigation yunxiao = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.YUNXIAO_PALACE_FOLDER, 8);
-        assertThat(yunxiao.isWalkable(yunxiao.spawn())).isTrue();
-        assertThat(yunxiao.isWalkable(new Vec3(24.0, 33.25, 0))).isTrue();
-        assertThat(yunxiao.isWalkable(new Vec3(149.75, 51.0, 0))).isTrue();
-        assertThat(yunxiao.isWalkable(new Vec3(151.0, 159.0, 0))).isTrue();
-        assertThat(yunxiao.isWalkable(new Vec3(54.0, 145.0, 0))).isTrue();
-        assertThat(yunxiao.isWalkable(new Vec3(94.5, 42.0, 0))).isFalse();
-        assertThat(yunxiao.isWalkable(new Vec3(150.0, 62.0, 0))).isFalse();
-        assertThat(yunxiao.isWalkable(new Vec3(104.5, 100.0, 0))).isFalse();
-        assertThat(yunxiao.isWalkable(new Vec3(153.0, 147.5, 0))).isFalse();
-
-        CurrentMapNavigation guideng = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.GUIDENG_MARKET_FOLDER, 9);
-        assertThat(guideng.isWalkable(guideng.spawn())).isTrue();
-        assertThat(guideng.isWalkable(new Vec3(24.8828125, 10.3515625, 0))).isTrue();
-        assertThat(guideng.isWalkable(new Vec3(102.03125, 150.0, 0))).isTrue();
-        assertThat(guideng.isWalkable(new Vec3(41.484375, 111.71875, 0))).isFalse();
-        assertThat(guideng.isWalkable(new Vec3(6.71875, 80.0, 0))).isFalse();
 
         CurrentMapNavigation xuanyuan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.XUANYUAN_TOMB_F1_FOLDER, 10);
@@ -248,14 +222,6 @@ class CurrentMapNavigationTest {
         assertThat(map23007.isWalkable(new Vec3(116.875, 72.5, 0))).isTrue();
         assertThat(map23007.isWalkable(new Vec3(44.375, 130.625, 0))).isFalse();
 
-        CurrentMapNavigation yunqi = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.YUNQI_ISLAND_FOLDER, 26);
-        assertThat(yunqi.isWalkable(yunqi.spawn())).isTrue();
-        assertThat(yunqi.isWalkable(new Vec3(246.0, 244.0625, 0))).isTrue();
-        assertThat(yunqi.isWalkable(new Vec3(70.6875, 241.875, 0))).isTrue();
-        assertThat(yunqi.isWalkable(new Vec3(179.125, 127.5, 0))).isFalse();
-        assertThat(yunqi.isWalkable(new Vec3(143.5, 285.625, 0))).isFalse();
-
         CurrentMapNavigation guiyuan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAIN_GUIYUAN_FOLDER, 1);
         assertThat(guiyuan.isWalkable(guiyuan.spawn())).isTrue();
@@ -297,14 +263,6 @@ class CurrentMapNavigationTest {
         assertThat(map06000.isWalkable(new Vec3(8.0, 18.0, 0))).isTrue();
         assertThat(map06000.isWalkable(new Vec3(64.0, 80.0, 0))).isFalse();
         assertThat(map06000.isWalkable(new Vec3(48.0, 156.0, 0))).isFalse();
-
-        CurrentMapNavigation map11005 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP11005_FOLDER, 11005);
-        assertThat(map11005.isWalkable(map11005.spawn())).isTrue();
-        assertThat(map11005.isWalkable(new Vec3(151.9815, 271.9547, 0))).isTrue();
-        assertThat(map11005.isWalkable(new Vec3(42.9815, 258.9547, 0))).isTrue();
-        assertThat(map11005.isWalkable(new Vec3(119.9815, 166.4547, 0))).isFalse();
-        assertThat(map11005.isWalkable(new Vec3(119.9815, 316.4547, 0))).isFalse();
 
         CurrentMapNavigation map24000 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP24000_FOLDER, 24000);
@@ -396,14 +354,6 @@ class CurrentMapNavigationTest {
         assertThat(dieyunPass.isWalkable(new Vec3(106.0, 72.0, 0))).isFalse();
         assertThat(dieyunPass.isWalkable(new Vec3(-6.0, 72.0, 0))).isFalse();
 
-        CurrentMapNavigation lutingFerry = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.LUTING_FERRY_FOLDER, 32);
-        assertThat(lutingFerry.isWalkable(lutingFerry.spawn())).isTrue();
-        assertThat(lutingFerry.isWalkable(new Vec3(46.8125, 53.25, 0))).isTrue();
-        assertThat(lutingFerry.isWalkable(new Vec3(74.0, 115.3125, 0))).isTrue();
-        assertThat(lutingFerry.isWalkable(new Vec3(37.9375, 59.9375, 0))).isFalse();
-        assertThat(lutingFerry.isWalkable(new Vec3(6.0, 60.0, 0))).isFalse();
-
         CurrentMapNavigation chitaoMarket = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.CHITAO_MARKET_FOLDER, 33);
         assertThat(chitaoMarket.isWalkable(chitaoMarket.spawn())).isTrue();
@@ -453,14 +403,6 @@ class CurrentMapNavigationTest {
         assertThat(map07001.isWalkable(new Vec3(42.75, 183.25, 0))).isTrue();
         assertThat(map07001.isWalkable(new Vec3(68.75, 109.25, 0))).isFalse();
         assertThat(map07001.isWalkable(new Vec3(2.75, 189.25, 0))).isFalse();
-
-        CurrentMapNavigation map08001 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP08001_FOLDER, 8001);
-        assertThat(map08001.isWalkable(map08001.spawn())).isTrue();
-        assertThat(map08001.isWalkable(new Vec3(104.75, 105.25, 0))).isTrue();
-        assertThat(map08001.isWalkable(new Vec3(60.75, 177.25, 0))).isTrue();
-        assertThat(map08001.isWalkable(new Vec3(98.75, 85.25, 0))).isFalse();
-        assertThat(map08001.isWalkable(new Vec3(2.75, 221.25, 0))).isFalse();
 
         CurrentMapNavigation map33009 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP33009_FOLDER, 33009);
@@ -517,15 +459,15 @@ class CurrentMapNavigationTest {
     @Test
     void 合同缺失或遮罩被改动就拒绝加载(@TempDir Path root) throws Exception {
         assertThatThrownBy(() -> CurrentMapNavigation.loadVersionedCurrentMap(
-                root, CurrentMapNavigation.BIYUAN_FOLDER, 5)).isInstanceOf(RuntimeException.class);
-        Path target = Files.createDirectories(root.resolve(CurrentMapNavigation.BIYUAN_FOLDER));
-        Files.copy(navigationRoot().resolve(CurrentMapNavigation.BIYUAN_FOLDER).resolve("source.json"),
+                root, CurrentMapNavigation.QINGLAN_FOLDER, 4)).isInstanceOf(RuntimeException.class);
+        Path target = Files.createDirectories(root.resolve(CurrentMapNavigation.QINGLAN_FOLDER));
+        Files.copy(navigationRoot().resolve(CurrentMapNavigation.QINGLAN_FOLDER).resolve("source.json"),
                 target.resolve("source.json"));
-        byte[] bytes = Files.readAllBytes(navigationRoot().resolve(CurrentMapNavigation.BIYUAN_FOLDER).resolve("walkmask.txt"));
+        byte[] bytes = Files.readAllBytes(navigationRoot().resolve(CurrentMapNavigation.QINGLAN_FOLDER).resolve("walkmask.txt"));
         bytes[0] = bytes[0] == 'A' ? (byte) 'B' : (byte) 'A';
         Files.write(target.resolve("walkmask.txt"), bytes);
         assertThatThrownBy(() -> CurrentMapNavigation.loadVersionedCurrentMap(
-                root, CurrentMapNavigation.BIYUAN_FOLDER, 5))
+                root, CurrentMapNavigation.QINGLAN_FOLDER, 4))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SHA256");
     }
 

@@ -34,6 +34,7 @@ public final class BattleReplayPolicy {
         table.put(MatchMode.MATCH_MODE_GUILD_WAR_SIEGE, Boolean.FALSE);
         table.put(MatchMode.MATCH_MODE_SEASON_TOURNAMENT, Boolean.TRUE);
         table.put(MatchMode.MATCH_MODE_JIANGHU_DUEL, Boolean.TRUE);
+        table.put(MatchMode.MATCH_MODE_SKILL_CLONE, Boolean.TRUE);
         return Collections.unmodifiableMap(table);
     }
 

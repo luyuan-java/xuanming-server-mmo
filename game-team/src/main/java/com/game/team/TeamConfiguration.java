@@ -25,6 +25,7 @@ import com.game.team.rules.RuleConfig;
 import com.game.team.rules.TeamRankedRules;
 import com.game.team.service.TeamMethods;
 import com.game.team.service.TeamService;
+import com.game.team.voice.TeamVoiceIssuer;
 import com.game.table.ConfigTables;
 import com.game.team.store.RedissonTeamRedis;
 import com.game.team.store.TeamStore;
@@ -270,6 +271,11 @@ public class TeamConfiguration {
         return config != null ? TeamRankedRules.from(config) : TeamRankedRules.defaults();
     }
 
+    @Bean
+    public TeamVoiceIssuer teamVoiceIssuer(org.springframework.core.env.Environment environment) {
+        return TeamVoiceIssuer.fromEnvironment(environment::getProperty, System::getenv);
+    }
+
     /**
      * @param battle   整队开战的票据域端口（生产为 {@link TeamDubboConfiguration} 里的 {@code MatchTeamBattle}：调 game-match）
      * @param shutdown 停机标志：置位后异常完成的 gather 不再清锁、不推送
@@ -279,10 +285,10 @@ public class TeamConfiguration {
                                    TeamIds teamIds, TeamBattlePort battle,
                                    @Qualifier("teamMatchEndPool") TeamWorkerPool teamMatchEndPool, TeamPushes pushes,
                                    TeamMetrics metrics, TeamProperties props, TeamShutdown shutdown, DataSource source,
-                                   TeamRankedRules rankedRules) {
+                                   TeamRankedRules rankedRules, TeamVoiceIssuer voiceIssuer) {
         PlayerHomeZones homeZones = new PlayerHomeZones(source, props.homeZoneTimeout());
         return new TeamService(store, sessions, display, homeZones, teamIds::nextId, battle, teamMatchEndPool, pushes, metrics,
-                new RuleConfig(props.allowCrossZone(), props.pvpRatingGapMax()), shutdown::stopping, rankedRules);
+                new RuleConfig(props.allowCrossZone(), props.pvpRatingGapMax()), shutdown::stopping, rankedRules, voiceIssuer);
     }
 
     @Bean

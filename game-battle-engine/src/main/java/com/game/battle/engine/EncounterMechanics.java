@@ -139,11 +139,15 @@ final class EncounterMechanics {
     }
 
     long adjustWeeklySkillManaCost(BattleUnit actor, SkillTable skill, long baseCost) {
+        long cost = baseCost;
         if (bossWeeklyAffixId == BossTrialWeeklyAffixRules.AFFIX_WATER
                 && actor != null && actor.teamIndex() == 0 && isWeeklyWaterDiscountSkill(skill)) {
-            return BossTrialWeeklyAffixRules.discountWaterManaCost(baseCost);
+            cost = BossTrialWeeklyAffixRules.discountWaterManaCost(cost);
         }
-        return baseCost;
+        if (ctx.isSingleSkillCloneMode()) {
+            cost = Long.divideUnsigned(cost, 2L);
+        }
+        return cost;
     }
 
     void onWeeklyAffixDispelTriggered(BattleUnit caster) {

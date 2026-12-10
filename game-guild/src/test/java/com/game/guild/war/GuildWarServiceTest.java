@@ -50,8 +50,8 @@ final class GuildWarServiceTest {
         lastMatchReq = null;
         nextMatchResp = StartGuildWarBattleResponse.newBuilder().setBattleId(880_001L).build();
         locations = Map.of(
-                101L, new GuildWarService.SceneLocation(true, 5, 1, 5001L),
-                201L, new GuildWarService.SceneLocation(true, 5, 1, 5001L)
+                101L, new GuildWarService.SceneLocation(true, 4, 1, 5001L),
+                201L, new GuildWarService.SceneLocation(true, 4, 1, 5001L)
         );
         GuildWarService.GuildLookup lookup = new GuildWarService.GuildLookup() {
             @Override
@@ -157,7 +157,7 @@ final class GuildWarServiceTest {
         TrackGuildWarBountyResponse tracked = service.trackGuildWarBounty(
                 101L, TrackGuildWarBountyRequest.newBuilder().setBountyId(bountyId).build(), d);
         assertThat(tracked.getErrorMessage().getId()).isZero();
-        assertThat(tracked.getSceneConfigId()).isEqualTo(5);
+        assertThat(tracked.getSceneConfigId()).isEqualTo(4);
         assertThat(tracked.getSceneId()).isEqualTo(5001L);
         assertThat(alerts).anyMatch(a -> a.getKind() == GuildWarAlertKind.GUILD_WAR_ALERT_KIND_PURSUER_ENTERED_MAP);
 

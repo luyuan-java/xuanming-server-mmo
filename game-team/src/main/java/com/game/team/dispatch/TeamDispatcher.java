@@ -19,6 +19,7 @@ import com.game.proto.team.KickMemberRequest;
 import com.game.proto.team.LeaveTeamRequest;
 import com.game.proto.team.ListMyInvitesRequest;
 import com.game.proto.team.RecallTeamMembersRequest;
+import com.game.proto.team.RequestTeamVoiceTokenRequest;
 import com.game.proto.team.RespondInviteRequest;
 import com.game.proto.team.SetTeamFormationRequest;
 import com.game.proto.team.StartTeamMatchRequest;
@@ -136,6 +137,7 @@ public final class TeamDispatcher {
         addSession(byId, TeamMethods.CONFIRM_RANKED_PRESET, ConfirmRankedPresetRequest.class, service::confirmRankedPreset);
         addSession(byId, TeamMethods.SET_TEAM_FORMATION, SetTeamFormationRequest.class, service::setTeamFormation);
         addSession(byId, TeamMethods.RECALL_TEAM_MEMBERS, RecallTeamMembersRequest.class, service::recallTeamMembers);
+        addSession(byId, TeamMethods.REQUEST_TEAM_VOICE_TOKEN, RequestTeamVoiceTokenRequest.class, service::requestTeamVoiceToken);
         if (!byId.values().stream().map(Route::method).toList().containsAll(TeamMethods.REQUESTS)) {
             throw new IllegalStateException("组队 C2S 方法没有全部接管: " + TeamMethods.REQUESTS);
         }

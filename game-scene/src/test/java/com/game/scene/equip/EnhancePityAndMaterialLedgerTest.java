@@ -389,4 +389,24 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(stage2Claim.getErrorMessage().getId()).isZero();
         assertThat(alt.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isZero();
     }
+
+    @Test
+    void 收口前已落盘含历史可交易份数的账本加载仍合法但超60上限继续拦截() {
+        EquipmentMaterialRewardLedgerState legacyValid = EquipmentMaterialRewardLedgerState.newBuilder()
+                .setMigratedToV2(true)
+                .setLifetimeEarned(10)
+                .setTradableEarnedTotal(1)
+                .setStage1TradableConfirmed(1)
+                .setAvailableUnits(10)
+                .setAvailableTradableUnits(1)
+                .build();
+        assertThat(PlayerClientRequestLedger.isMaterialRewardValid(legacyValid)).isTrue();
+
+        EquipmentMaterialRewardLedgerState overLegacyCap = legacyValid.toBuilder()
+                .setLifetimeEarned(660)
+                .setTradableEarnedTotal(61)
+                .setStage1TradableConfirmed(61)
+                .build();
+        assertThat(PlayerClientRequestLedger.isMaterialRewardValid(overLegacyCap)).isFalse();
+    }
 }

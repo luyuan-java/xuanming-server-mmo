@@ -90,6 +90,14 @@ public interface BattleRoomService {
         return java.util.concurrent.CompletableFuture.completedFuture(new ShutdownReport(java.util.List.of()));
     }
 
+    /** 常规 PvE 房间自动装配类玩家怪物 AI 开关（缺省开启，支持 MMORPG_PVE_MONSTER_AI_ENABLED=0 关闭）。 */
+    default void setAutoHumanLikePveAiEnabled(boolean enabled) {
+    }
+
+    /** 注入节点级可选异步 PvE LLM 慢脑导演（缺省 null = 纯本地快脑）。 */
+    default void setPveLlmDirector(com.game.battle.ai.PveLlmDirector director) {
+    }
+
     /** 预算耗尽只说明仍未知，不能伪造 COMPLETE/ABORT；保留原身份供 SQL 对账。 */
     record UnconfirmedOutcome(long battleId,String operationId,String instanceId,int failures,boolean inFlight) { }
     record ShutdownReport(java.util.List<UnconfirmedOutcome> unconfirmed){

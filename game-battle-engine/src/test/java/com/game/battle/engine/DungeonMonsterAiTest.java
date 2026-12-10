@@ -205,4 +205,168 @@ class DungeonMonsterAiTest {
         assertThat(EngineTestSupport.deterministicBytes(a.resolveCurrentRound()))
                 .isEqualTo(EngineTestSupport.deterministicBytes(b.resolveCurrentRound()));
     }
+
+    @Test
+    void 拟人记忆反制连防坦克并优先转火后台持续奶妈() {
+        Profile profile = DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.TACTICIAN)
+                .withHumanImperfectionPermyriad(0);
+        Controller controller = new Controller(profile);
+
+        BattleAction tankSkill = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SKILL)
+                .setSkillTableId(BOSS_SLAM_SKILL_ID)
+                .setTargetId(TANK_PLAYER_ID)
+                .build();
+        BattleAction healerSkill = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SKILL)
+                .setSkillTableId(BOSS_SLAM_SKILL_ID)
+                .setTargetId(LOW_HP_PLAYER_ID)
+                .build();
+
+        Candidate tankCand = new Candidate(tankSkill, 0, new int[] {3000, 10000, 5000, 10000, 0, 10000},
+                0, 0, 3, false, false);
+        Candidate healerCand = new Candidate(healerSkill, 1, new int[] {3000, 10000, 5000, 10000, 0, 10000},
+                10000, 0, 0, false, false);
+
+        BattleAction chosen = controller.decideAction(
+                new DecisionInput(3, 8000, true, true, List.of(tankCand, healerCand))).orElseThrow();
+        assertThat(chosen.getTargetId()).isEqualTo(LOW_HP_PLAYER_ID);
+    }
+
+    @Test
+    void 小队协同响应首领焦点并避免同回合重叠交控() {
+        Profile profile = DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.TACTICIAN)
+                .withHumanImperfectionPermyriad(0);
+        Controller minion = new Controller(profile);
+
+        BattleAction overlapCtrl = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SKILL)
+                .setSkillTableId(BOSS_SLAM_SKILL_ID)
+                .setTargetId(LOW_HP_PLAYER_ID)
+                .build();
+        BattleAction assistSkill = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SKILL)
+                .setSkillTableId(BOSS_SLAM_SKILL_ID + 1)
+                .setTargetId(LOW_HP_PLAYER_ID)
+                .build();
+        BattleAction otherTarget = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SKILL)
+                .setSkillTableId(BOSS_SLAM_SKILL_ID + 1)
+                .setTargetId(TANK_PLAYER_ID)
+                .build();
+
+        DecisionInput input = new DecisionInput(
+                2, 9000, true, true,
+                List.of(
+                        new Candidate(overlapCtrl, 1, new int[] {4000, 10000, 5000, 10000, 0, 10000}, 0, 0, 0, true, false),
+                        new Candidate(assistSkill, 1, new int[] {4000, 10000, 5000, 10000, 0, 10000}, 0, 0, 0, false, false),
+                        new Candidate(otherTarget, 0, new int[] {4000, 10000, 5000, 10000, 0, 10000}, 0, 0, 0, false, false)),
+                0L, LOW_HP_PLAYER_ID, Map.of(LOW_HP_PLAYER_ID, 1), java.util.Set.of(LOW_HP_PLAYER_ID), null);
+
+        BattleAction chosen = minion.decideAction(input).orElseThrow();
+        assertThat(chosen.getTargetId()).isEqualTo(LOW_HP_PLAYER_ID);
+        assertThat(chosen.getSkillTableId()).isEqualTo(BOSS_SLAM_SKILL_ID + 1);
+    }
+
+    @Test
+    void 拟人不完美容差确定性可复现且绝不漏杀斩杀线目标() {
+        Profile profile = DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.BERSERKER)
+                .withHumanImperfectionPermyriad(3500);
+        BattleAction a1 = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(LOW_HP_PLAYER_ID).build();
+        BattleAction a2 = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(TANK_PLAYER_ID).build();
+
+        int switched = 0;
+        for (int r = 1; r <= 20; r++) {
+            DecisionInput in = new DecisionInput(r, 9000, true, true, List.of(
+                    new Candidate(a1, 0, new int[] {5200, 10000, 5000, 0, 0, 10000}, 0, 0, 0, false, false),
+                    new Candidate(a2, 1, new int[] {5000, 10000, 5000, 0, 0, 10000}, 0, 0, 0, false, false)),
+                    0x123456789ABCDEF0L, 0L, Map.of(), java.util.Set.of(), null);
+            BattleAction resA = new Controller(profile).decideAction(in).orElseThrow();
+            BattleAction resB = new Controller(profile).decideAction(in).orElseThrow();
+            assertThat(resA.getTargetId()).isEqualTo(resB.getTargetId());
+            if (resA.getTargetId() == TANK_PLAYER_ID) {
+                switched++;
+            }
+        }
+        assertThat(switched).isGreaterThan(0).isLessThan(20);
+
+        for (int r = 1; r <= 20; r++) {
+            DecisionInput lethalIn = new DecisionInput(r, 9000, true, true, List.of(
+                    new Candidate(a1, 0, new int[] {5200, 10000, 5000, 0, 0, 10000}, 0, 0, 0, false, true),
+                    new Candidate(a2, 1, new int[] {5000, 10000, 5000, 0, 0, 10000}, 0, 0, 0, false, false)),
+                    0x123456789ABCDEF0L, 0L, Map.of(), java.util.Set.of(), null);
+            assertThat(new Controller(profile).decideAction(lethalIn).orElseThrow().getTargetId())
+                    .isEqualTo(LOW_HP_PLAYER_ID);
+        }
+    }
+
+    @Test
+    void 慢脑指令硬夹紧权重并拒绝过期Epoch与错阶段同时按UTF8边界清洗喊话() {
+        MemoryBattleData data = makeDungeonData();
+        BattleStart started = TurnBattleEngine.start(makeDungeonRequest(1000, 900, 50), data, Map.of(), true);
+        assertThat(started).isInstanceOf(BattleStart.Started.class);
+        TurnBattleEngine engine = ((BattleStart.Started) started).engine();
+        assertThat(engine.hasMonsterAiControllers()).isTrue();
+
+        DungeonMonsterAi.DirectorDirective extreme = new DungeonMonsterAi.DirectorDirective(
+                1, BossPhaseId.OPENING.id(), 99, DungeonMonsterAi.Stance.HUNT_HEALER,
+                LOW_HP_PLAYER_ID, 999999, -999999, 0, 0, 0,
+                "休\n想\t偷\u0007奶，先斩你这后排医修！再多说一句超长截断测试一二三四五六七八九十一二三四五六七八九十");
+        assertThat(engine.applyMonsterAiDirectorDirective(extreme)).isTrue();
+
+        DungeonMonsterAi.DirectorDirective applied = engine.activeMonsterAiDirective().orElseThrow();
+        assertThat(applied.ttlRounds()).isEqualTo(DungeonMonsterAi.MAX_DIRECTOR_TTL_ROUNDS);
+        assertThat(applied.focusLowHpDelta()).isEqualTo(DungeonMonsterAi.MAX_DIRECTOR_WEIGHT_DELTA);
+        assertThat(applied.focusHealerDelta()).isEqualTo(-DungeonMonsterAi.MAX_DIRECTOR_WEIGHT_DELTA);
+        assertThat(applied.preferredTargetId()).isEqualTo(LOW_HP_PLAYER_ID);
+        assertThat(applied.callout().getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+                .isLessThanOrEqualTo(DungeonMonsterAi.MAX_DIRECTOR_CALLOUT_BYTES);
+        assertThat(applied.callout()).doesNotContain("\u0007");
+        assertThat(engine.lastMonsterAiCallout()).isEqualTo(applied.callout());
+
+        // 阶段不匹配拒绝
+        DungeonMonsterAi.DirectorDirective wrongPhase = new DungeonMonsterAi.DirectorDirective(
+                1, BossPhaseId.DESPERATE.id(), 3, DungeonMonsterAi.Stance.FORTIFY, 0L, 0, 0, 0, 0, 0, "");
+        assertThat(engine.applyMonsterAiDirectorDirective(wrongPhase)).isFalse();
+
+        // 推进 3 回合至 round=4，issuedRound=1 已过期被拒
+        BattleAction defend = BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build();
+        for (int i = 0; i < 3; i++) {
+            engine.submitAction(TANK_PLAYER_ID, defend);
+            engine.submitAction(LOW_HP_PLAYER_ID, defend);
+            engine.resolveCurrentRound();
+        }
+        assertThat(engine.currentRoundIndex()).isEqualTo(4);
+        assertThat(engine.applyMonsterAiDirectorDirective(extreme)).isFalse();
+
+        DungeonMonsterAi.TacticalSummary summary = engine.buildMonsterAiTacticalSummary().orElseThrow();
+        assertThat(summary.roundIndex()).isEqualTo(4);
+        assertThat(summary.bossActorId()).isEqualTo(BOSS_ACTOR_ID);
+        assertThat(summary.enemies()).hasSize(2);
+        assertThat(summary.enemies().get(0).defendStreak()).isEqualTo(3);
+    }
+
+    @Test
+    void 自动拟人性格装配产出逐字节一致的确定性回放() {
+        MemoryBattleData data = makeDungeonData();
+        List<String> first = runAutoHumanLikeRounds(data);
+        List<String> second = runAutoHumanLikeRounds(data);
+        assertThat(first).isNotEmpty().isEqualTo(second);
+    }
+
+    private static List<String> runAutoHumanLikeRounds(MemoryBattleData data) {
+        BattleStart started = TurnBattleEngine.start(makeDungeonRequest(1000, 650, 120), data, Map.of(), true);
+        TurnBattleEngine engine = ((BattleStart.Started) started).engine();
+        List<String> rounds = new ArrayList<>();
+        for (int r = 0; r < 4 && engine.outcome() == eBattleOutcome.BATTLE_OUTCOME_ONGOING; r++) {
+            engine.submitAction(TANK_PLAYER_ID, BattleAction.newBuilder()
+                    .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(BOSS_ACTOR_ID).build());
+            engine.submitAction(LOW_HP_PLAYER_ID, BattleAction.newBuilder()
+                    .setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build());
+            rounds.add(EngineTestSupport.hex(EngineTestSupport.deterministicBytes(engine.resolveCurrentRound())));
+        }
+        return rounds;
+    }
 }

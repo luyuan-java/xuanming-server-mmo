@@ -32,6 +32,7 @@ public final class PlayerClientRequestLedger {
     public static final int BONUS_MATERIAL_UNITS = 5;
     public static final int LIFETIME_MATERIAL_LIMIT = 660;
     public static final int TRADABLE_LIFETIME_LIMIT = 0; // 2026-12-07 官方 95:5 收口：战利材料全绑定自用
+    public static final int LEGACY_TRADABLE_LIFETIME_LIMIT = 60; // 收口前已落盘旧档允许的阶段一可交易历史上限
     public static final int WEEKLY_MATERIAL_LIMIT = 150;
     public static final int WEEKLY_MATERIAL_ROLLOVER_MAX_WEEKS = 4;
     public static final int WEEKLY_MATERIAL_ROLLOVER_MAX_POOL = WEEKLY_MATERIAL_LIMIT * WEEKLY_MATERIAL_ROLLOVER_MAX_WEEKS;
@@ -202,9 +203,10 @@ public final class PlayerClientRequestLedger {
         int earnedWeek = m.getEarnedThisWeek();
         int stage2Cap = m.getStage2PoolCap();
         int effectiveStage2Cap = stage2Cap == 0 ? WEEKLY_MATERIAL_LIMIT : stage2Cap;
+        int persistedTradableCap = Math.max(TRADABLE_LIFETIME_LIMIT, LEGACY_TRADABLE_LIFETIME_LIMIT);
         if (Integer.compareUnsigned(lifetime, LIFETIME_MATERIAL_LIMIT) > 0
                 || Integer.remainderUnsigned(lifetime, MIN_CLAIM_STEP_UNITS) != 0
-                || Integer.compareUnsigned(tradableTotal, TRADABLE_LIFETIME_LIMIT) > 0
+                || Integer.compareUnsigned(tradableTotal, persistedTradableCap) > 0
                 || Integer.compareUnsigned(tradableTotal, Integer.divideUnsigned(lifetime, BATTLE_MATERIAL_UNITS)) > 0
                 || Integer.compareUnsigned(stage1Confirmed, tradableTotal) > 0
                 || Long.remainderUnsigned(avail, MIN_CLAIM_STEP_UNITS) != 0

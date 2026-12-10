@@ -75,4 +75,9 @@ public interface BattleData {
     default List<Integer> banEligibleSkillIds(int activeSeasonId) {
         return List.of();
     }
+
+    /** 返回技能克隆指定掩码池（bit0 综合池 / bit1 单技池）的合法候选技能 ID 升序列表。 */
+    default List<Integer> cloneEligibleSkillIds(int activeSeasonId, int requiredPoolMask) {
+        return List.of();
+    }
 }

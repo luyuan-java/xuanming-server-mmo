@@ -301,8 +301,15 @@ public final class GatherPipeline {
                 }
             } else if (rankedContext == null && isFreePreset) {
                 try {
-                    int sideSize = mode == MatchMode.MATCH_MODE_POLARITY_5V5 ? Math.max(1, n / 2) : n;
+                    int sideSize = (mode == MatchMode.MATCH_MODE_POLARITY_5V5 || mode == MatchMode.MATCH_MODE_SKILL_CLONE)
+                            ? Math.max(1, n / 2) : n;
                     rankedContext = rankedStore.buildFreePresetContext(sideSize, plan.members(), Map.of());
+                    if (mode == MatchMode.MATCH_MODE_SKILL_CLONE) {
+                        var cloneRule = rankedStore.tables().skillCloneRule(plan.battleConfigId());
+                        if (cloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
+                            rankedContext = rankedContext.toBuilder().setSkillCloneRule(cloneRule).build();
+                        }
+                    }
                 } catch (java.sql.SQLException e) {
                     log.error("[gather] 构建免费预设上下文失败 battle_id={}", battle, e);
                     return fail(GatherOutcome.INTERNAL, 0);

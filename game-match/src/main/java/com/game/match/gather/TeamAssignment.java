@@ -38,7 +38,7 @@ public final class TeamAssignment {
         Objects.requireNonNull(mode, "mode");
         Objects.requireNonNull(members, "members");
         if (mode == MatchMode.MATCH_MODE_5V5 || mode == MatchMode.MATCH_MODE_PVP_TEAM
-                || mode == MatchMode.MATCH_MODE_POLARITY_5V5) {
+                || mode == MatchMode.MATCH_MODE_POLARITY_5V5 || mode == MatchMode.MATCH_MODE_SKILL_CLONE) {
             return snake(members, ratingCenti == null ? Map.of() : ratingCenti);
         }
         int[] teams = new int[members.size()];

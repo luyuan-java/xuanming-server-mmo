@@ -121,6 +121,8 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     private CompletableFuture<ShutdownReport> shutdown;
     private Cancellable shutdownTimeout=Cancellable.NONE;
     private boolean outcomeCommitsStopped;
+    private volatile boolean autoHumanLikePveAiEnabled = true;
+    private com.game.battle.ai.PveLlmDirector pveLlmDirector;
 
     public BattleRoomServiceImpl(RoomDependencies deps) {
         this.deps = Objects.requireNonNull(deps, "deps");
@@ -147,6 +149,19 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     /** 构造时给的依赖（装配与测试核对用）。 */
     public RoomDependencies dependencies() {
         return deps;
+    }
+
+    @Override
+    public void setAutoHumanLikePveAiEnabled(boolean enabled) {
+        this.autoHumanLikePveAiEnabled = enabled;
+    }
+
+    @Override
+    public void setPveLlmDirector(com.game.battle.ai.PveLlmDirector director) {
+        if (this.pveLlmDirector != null && this.pveLlmDirector != director) {
+            this.pveLlmDirector.stop();
+        }
+        this.pveLlmDirector = director;
     }
 
     // ===================================================================================== 控制面
@@ -189,8 +204,11 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                     .addParameters(fingerprints.rejectionText(request))).build();
         }
         // 4 引擎开局（房间还是局部对象，拒绝即无副作用）
+        boolean autoHumanLikePveAi = autoHumanLikePveAiEnabled
+                && (request.getMatchMode() == BattleConstants.MATCH_MODE_PVE_SOLO
+                || request.getMatchMode() == BattleConstants.MATCH_MODE_PVE_TEAM);
         TurnBattleEngine engine;
-        switch (TurnBattleEngine.start(request, deps.data())) {
+        switch (TurnBattleEngine.start(request, deps.data(), Map.of(), autoHumanLikePveAi)) {
             case BattleStart.Started started -> engine = started.engine();
             case BattleStart.Rejected rejected -> {
                 metrics.roomCreate(CreateResult.ENGINE_REJECT);
@@ -256,6 +274,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             armPrepTimer(room);
         } else {
             armRoundTimer(room);
+            maybeRequestSlowBrainAdvice(room);
         }
         BattleStateS2C start = fullState(room);
         if (request.getRecordReplay() && !inPrepPhase) {
@@ -363,6 +382,9 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         scheduler.assertInLoop();
         if(budget.isNegative())throw new IllegalArgumentException("停服预算不得为负");
         if(shutdown!=null)return shutdown;
+        if (pveLlmDirector != null) {
+            pveLlmDirector.stop();
+        }
         shutdown=new CompletableFuture<>();
         log.info("停服补交原SQL终局 rooms={} reason={} budget={}",rooms.size(),reason,budget);
         // 先停止普通回合和直连；还在打的房间（无待提交终局）发 166 SOURCE_LOST（不发 ABORTED，作废只由 match 持久 ABORT 宣布）；
@@ -1080,7 +1102,8 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         TurnBattleEngine.UpdatePrepResult res = room.engine.updateBattlePrep(
                 playerId, request.getSelectedSealId(), request.getSelectedPetId(), request.getReady(),
                 request.getUpdateBannedSkills(), request.getBannedSkillIdsList(),
-                request.getUpdateProtectedSkill(), request.getProtectedSkillId());
+                request.getUpdateProtectedSkill(), request.getProtectedSkillId(),
+                request.getUpdateClonedSkills(), request.getClonedSkillIdsList());
         if (res.errorTip() != 0) {
             return response.setErrorMessage(tip(res.errorTip())).build();
         }
@@ -1258,6 +1281,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         boolean ongoing = outcome == eBattleOutcome.BATTLE_OUTCOME_ONGOING;
         if (ongoing) {
             armRoundTimer(room);
+            maybeRequestSlowBrainAdvice(room);
             result.getStateBuilder().setActionDeadlineMs(room.actionDeadlineMs);
         } else {
             result.getStateBuilder().setActionDeadlineMs(0);
@@ -1280,6 +1304,34 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         }
         metrics.roundResolve(System.nanoTime() - started);
         return ongoing ? RoundOutcome.ONGOING : RoundOutcome.FINISHED;
+    }
+
+    /** 若节点启用了异步 LLM 慢脑导演且房间满足频控条件，则在逻辑线程发起非阻塞战术建议。 */
+    private void maybeRequestSlowBrainAdvice(BattleRoom room) {
+        if (pveLlmDirector == null || !pveLlmDirector.isEnabled() || room.closed
+                || room.pendingCompletion != null || !room.engine.hasMonsterAiControllers()) {
+            return;
+        }
+        Optional<com.game.battle.engine.DungeonMonsterAi.TacticalSummary> summaryOpt =
+                room.engine.buildMonsterAiTacticalSummary();
+        if (summaryOpt.isEmpty()) {
+            return;
+        }
+        var summary = summaryOpt.get();
+        if (!pveLlmDirector.shouldTriggerForRound(summary.roundIndex(), summary.bossPhase(),
+                room.lastSlowBrainRound, room.lastSlowBrainPhase)) {
+            return;
+        }
+        if (pveLlmDirector.requestAdvice(summary, (targetBattleId, directive) -> {
+            BattleRoom active = rooms.find(targetBattleId);
+            if (active == null || active.closed || active.pendingCompletion != null) {
+                return false;
+            }
+            return active.engine.applyMonsterAiDirectorDirective(directive);
+        })) {
+            room.lastSlowBrainRound = summary.roundIndex();
+            room.lastSlowBrainPhase = summary.bossPhase();
+        }
     }
 
     /** 整场期限（{@code OnBattleDeadline}，{@code room.cpp:1082-1105}）：仍未分胜负就盖 DRAW；没有终局 139；观众收 ABORTED + 该 outcome。 */

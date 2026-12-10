@@ -184,6 +184,10 @@ enum TransactionType
   // 不是新增获得,scene 不判获取封禁(GainBlockService::CountsAsGain)。2026-12-07 之前复用 TX_GUILD_BOUNTY_PAYOUT,
   // 被封禁获取银两的发布人这笔退款会被记成终局拒绝,本金就此消失。只追加,不复用旧编号。
   TX_GUILD_BOUNTY_REFUND = 63;
+  // 帮徽买断原额退回下单人(ASSET_OP_STREAM_GUILD_CREDIT,docs/design/fair-monetization-v2-asset-seams.md §1.4):
+  // 买断的真实灵石扣到账时帮会已解散 / 徽记编号无效,把同一个扣款包原样退回。退的是他本人付出的灵石,不是新增获得,
+  // scene 不判获取封禁(GainBlockService::CountsAsGain);只许单币种、不带物品(与 GUILD_DEBIT 的单币种契约对称)。只追加,不复用旧编号。
+  TX_GUILD_EMBLEM_REFUND = 64;
 }
 
 // A single transaction log entry.  Written to Kafka → Go DB → MySQL.

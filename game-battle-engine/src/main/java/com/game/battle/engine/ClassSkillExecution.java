@@ -81,7 +81,8 @@ final class ClassSkillExecution {
         int rank = rank(actor, skill);
         if (skill.getCooldownRounds() != 0) {
             // uint32 回合口径；本回合末先衰减一次，随后才经历配置数量的完整冷却回合。
-            actor.state().putSkillCooldownRounds(skill.getId(), skill.getCooldownRounds() + 1);
+            int cd = ctx.effectiveCooldownRounds(skill.getCooldownRounds() + 1);
+            actor.state().putSkillCooldownRounds(skill.getId(), cd);
         }
         ctx.events().append(eBattleEventType.BATTLE_EVENT_SKILL, actor.actorId(), targets.getFirst().actorId())
                 .setSkillTableId(skill.getId());

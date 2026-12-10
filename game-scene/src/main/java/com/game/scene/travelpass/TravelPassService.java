@@ -667,6 +667,7 @@ public final class TravelPassService {
                     MatchMode.MATCH_MODE_5V5_VALUE,
                     MatchMode.MATCH_MODE_PVP_TEAM_VALUE,
                     MatchMode.MATCH_MODE_POLARITY_5V5_VALUE,
+                    MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE -> {
                 if (!settlement.getParticipated()) {
@@ -695,6 +696,7 @@ public final class TravelPassService {
                     MatchMode.MATCH_MODE_5V5_VALUE,
                     MatchMode.MATCH_MODE_PVP_TEAM_VALUE,
                     MatchMode.MATCH_MODE_POLARITY_5V5_VALUE,
+                    MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE ->
                     won ? season.hardOrPvpWinPoints() : season.pvpQualifiedOtherPoints();

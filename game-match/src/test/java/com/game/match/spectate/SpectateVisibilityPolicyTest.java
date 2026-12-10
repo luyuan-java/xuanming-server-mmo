@@ -40,7 +40,7 @@ class SpectateVisibilityPolicyTest {
         assertThat(SpectateVisibilityPolicy.decide(MatchMode.MATCH_MODE_SEASON_TOURNAMENT, null)).isEqualTo(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC);
         assertThat(SpectateVisibilityPolicy.decide(MatchMode.MATCH_MODE_JIANGHU_DUEL, null)).isEqualTo(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC);
         for (MatchMode closed : List.of(MatchMode.MATCH_MODE_1V1, MatchMode.MATCH_MODE_5V5, MatchMode.MATCH_MODE_PVP_CHALLENGE,
-                MatchMode.MATCH_MODE_PVP_TEAM, MatchMode.MATCH_MODE_POLARITY_5V5, MatchMode.MATCH_MODE_3V3, MatchMode.MATCH_MODE_UNSPECIFIED)) {
+                MatchMode.MATCH_MODE_PVP_TEAM, MatchMode.MATCH_MODE_POLARITY_5V5, MatchMode.MATCH_MODE_SKILL_CLONE, MatchMode.MATCH_MODE_3V3, MatchMode.MATCH_MODE_UNSPECIFIED)) {
             assertThat(SpectateVisibilityPolicy.decide(closed, null)).as(closed.name()).isEqualTo(eSpectateVisibility.SPECTATE_VISIBILITY_PRIVATE);
         }
     }

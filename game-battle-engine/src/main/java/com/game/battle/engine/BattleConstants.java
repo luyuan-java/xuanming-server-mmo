@@ -27,6 +27,23 @@ public final class BattleConstants {
     public static final long PREP_PROTECT_HASH_SALT = 0x50524F54454354L;
     public static final long TACTICAL_PREP_WITH_BAN_TIMEOUT_MS = 25_000;
     public static final int TACTICAL_PREP_WITH_BAN_DURATION_SECONDS = 25;
+    /** 万法同源 · 技能克隆（3 种投票子模式常量与确定性哈希盐值，镜像 turn_battle_constants.h）。 */
+    public static final int PREP_CLONE_GLOBAL_SLOTS = 4;
+    public static final int PREP_CLONE_TEAM_SPLIT_SLOTS = 2;
+    public static final int PREP_CLONE_SINGLE_SLOTS = 1;
+    public static final long TACTICAL_PREP_CLONE_SINGLE_TIMEOUT_MS = 20_000;
+    public static final int TACTICAL_PREP_CLONE_SINGLE_DURATION_SECONDS = 20;
+    public static final int SKILL_CLONE_DEFAULT_MAX_ROUNDS = 16;
+    public static final int SKILL_CLONE_SINGLE_DEFAULT_MAX_ROUNDS = 12;
+    public static final int SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID = 10015;
+    public static final int SKILL_CLONE_FALLBACK_DAMAGE_SKILL_ID = 10002;
+    public static final int CLONE_POOL_MASK_GENERAL = 1;
+    public static final int CLONE_POOL_MASK_SINGLE = 2;
+    public static final int SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE = 2;
+    public static final long PREP_CLONE_GLOBAL_HASH_SALT = 0x434C4F4E45474C42L;
+    public static final long PREP_CLONE_TEAM_HASH_SALT = 0x434C4F4E45544541L;
+    public static final long PREP_CLONE_SINGLE_HASH_SALT = 0x434C4F4E4553494EL;
+    public static final long PREP_CLONE_FALLBACK_HASH_SALT = 0x434C4F4E4546414CL;
     /** 论剑 V4 队内一键战术标点、复盘高光徽记与连胜破势门槛（镜像 turn_battle_constants.h）。 */
     public static final int MAX_BATTLE_PINGS_PER_ROUND = 2;
     public static final int MIN_WIN_STREAK_HIGHLIGHT = 3;
@@ -54,6 +71,8 @@ public final class BattleConstants {
     public static final int MATCH_MODE_SEASON_TOURNAMENT = 11;
     /** 天墉生死状一期（镜像 {@code MatchMode.MATCH_MODE_JIANGHU_DUEL}）。 */
     public static final int MATCH_MODE_JIANGHU_DUEL = 12;
+    /** 万法同源 · 技能克隆（镜像 {@code MatchMode.MATCH_MODE_SKILL_CLONE}）。 */
+    public static final int MATCH_MODE_SKILL_CLONE = 13;
     /** 天墉生死状默认回合上限（打满双方存活判平，镜像 {@code kJianghuDuelDefaultMaxRounds}）。 */
     public static final int JIANGHU_DUEL_DEFAULT_MAX_ROUNDS = 30;
 
@@ -78,6 +97,20 @@ public final class BattleConstants {
     public static final int BOSS_TRIAL_KIND_WILD_WIND = 12;
     public static final int BOSS_TRIAL_KIND_WILD_BELL = 13;
     public static final int BOSS_TRIAL_KIND_WILD_TIDE = 14;
+    public static final int BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL = 15;
+    public static final int BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT = 16;
+    public static final int BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE = 17;
+
+    public static int skillCloneRuleFromBossTrialKind(int kind) {
+        if (kind == BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL) return 1;
+        if (kind == BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT) return 2;
+        if (kind == BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE) return 3;
+        return 0;
+    }
+
+    public static boolean isSkillCloneBossTrialKind(int kind) {
+        return kind >= BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL && kind <= BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE;
+    }
 
     public static boolean isWildBossTrialKind(int kind) {
         return kind >= BOSS_TRIAL_KIND_WILD_WIND && kind <= BOSS_TRIAL_KIND_WILD_TIDE;

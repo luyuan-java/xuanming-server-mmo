@@ -62,6 +62,8 @@ public final class SpectateVisibilityPolicy {
         table.put(MatchMode.MATCH_MODE_SEASON_TOURNAMENT, eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC);
         // 江湖恩怨·天墉生死状：全对局公开观战
         table.put(MatchMode.MATCH_MODE_JIANGHU_DUEL, eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC);
+        // 万法同源 · 技能克隆：纯娱乐匹配默认私密
+        table.put(MatchMode.MATCH_MODE_SKILL_CLONE, eSpectateVisibility.SPECTATE_VISIBILITY_PRIVATE);
         return Collections.unmodifiableMap(table);
     }
 

@@ -195,6 +195,14 @@ public final class BattleNode implements SmartLifecycle {
                 props.tableFingerprintMode(), logic, clock, id, tickets, tables.messageIds(), outbound.lobby(),
                 outbound.sceneEvents(), outbound.settlements(), outbound.activityResults(), outbound.results(), metrics,
                 RoomDependencies.observerSeatQuotaFor(props.effectiveMaxConnections()), outbound.spectateFrames()));
+        String rawAutoPveAi = System.getenv("MMORPG_PVE_MONSTER_AI_ENABLED");
+        boolean autoPveAi = rawAutoPveAi == null
+                || (!"0".equals(rawAutoPveAi.trim()) && !"false".equalsIgnoreCase(rawAutoPveAi.trim()));
+        roomService.setAutoHumanLikePveAiEnabled(autoPveAi);
+        var llmConfig = com.game.battle.ai.PveLlmDirector.Config.fromEnv(System::getenv);
+        if (llmConfig.enabled()) {
+            roomService.setPveLlmDirector(new com.game.battle.ai.PveLlmDirector(logic, llmConfig, null, null));
+        }
         rooms = roomService;
         metrics.bindRooms(() -> {
             BattleRoomService r = rooms;

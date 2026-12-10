@@ -67,6 +67,7 @@ final class BattleReplayRecorder {
                 .setStartState(start);
         int extraBytes = 0;
         boolean usedFreePreset = request.hasRankedContext() && request.getRankedContext().getUseFreePreset();
+        boolean isSkillClone = start.getSkillCloneRule() != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
         for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
             BattleActorBuildSummary.Builder summary = BattleActorBuildSummary.newBuilder()
                     .setPlayerId(snapshot.getPlayerId())
@@ -74,22 +75,34 @@ final class BattleReplayRecorder {
                     .setTeamIndex(snapshot.getTeamIndex())
                     .setClassId(snapshot.getClassId())
                     .setLevel(snapshot.getLevel())
-                    .setFormationId(snapshot.getFormationId())
+                    .setFormationId(isSkillClone ? 0 : snapshot.getFormationId())
                     .setWuxingElement(WuxingExpansionRules.elementOfClass(snapshot.getClassId()))
                     .setUsedFreePreset(usedFreePreset);
-            if (snapshot.hasEquipmentEffects() && snapshot.getEquipmentEffects().hasSeasonSeal()) {
+            if (!isSkillClone && snapshot.hasEquipmentEffects() && snapshot.getEquipmentEffects().hasSeasonSeal()) {
                 summary.setSeasonSealId(snapshot.getEquipmentEffects().getSeasonSeal().getSealId());
             }
-            if (snapshot.getPetsCount() > 0) {
+            if (!isSkillClone && snapshot.getPetsCount() > 0) {
                 BattlePetSnapshot pet = snapshot.getPets(0);
                 int petTableId = pet.getCombatPetTableId() != 0 ? pet.getCombatPetTableId() : pet.getPetTableId();
                 summary.setActivePetTableId(petTableId)
                         .setActivePetName(pet.getPetName())
                         .setActivePetElement(WuxingExpansionRules.elementOfPet(petTableId));
             }
-            int skillCap = Math.min(12, snapshot.getSkillTableIdsCount());
-            for (int i = 0; i < skillCap; i++) {
-                summary.addSkillTableIds(snapshot.getSkillTableIds(i));
+            if (isSkillClone) {
+                for (var actor : start.getActorsList()) {
+                    if (actor.getActorId() == snapshot.getPlayerId()) {
+                        int cap = Math.min(12, actor.getSkillTableIdsCount());
+                        for (int i = 0; i < cap; i++) {
+                            summary.addSkillTableIds(actor.getSkillTableIds(i));
+                        }
+                        break;
+                    }
+                }
+            } else {
+                int skillCap = Math.min(12, snapshot.getSkillTableIdsCount());
+                for (int i = 0; i < skillCap; i++) {
+                    summary.addSkillTableIds(snapshot.getSkillTableIds(i));
+                }
             }
             if (snapshot.hasTowerContext()) {
                 summary.addAllWuxingSigilIds(snapshot.getTowerContext().getActiveSigilIdsList());

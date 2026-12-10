@@ -41,6 +41,9 @@ public final class RankedTables {
     public static final int BOSS_TRIAL_KIND_PRACTICE_DUMMY = 9;
     public static final int BOSS_TRIAL_KIND_TACTICAL_PUZZLE = 10;
     public static final int BOSS_TRIAL_KIND_CHARACTER_TALE = 11;
+    public static final int BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL = 15;
+    public static final int BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT = 16;
+    public static final int BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE = 17;
     public static final long INITIAL_RATING_CENTI = 150_000L;
     public static final List<Integer> PRIMARY_TEAM_SIZES = List.of(1, 3, 5);
     public static final List<Integer> SPECIAL_TEAM_SIZES = List.of(2, 4);
@@ -417,7 +420,7 @@ public final class RankedTables {
                 if (mode == MatchModes.PVE_SOLO) {
                     throw new IllegalStateException("PlayMode id=" + row.getId() + ": PVE_SOLO 不允许配置 allowed_team_sizes");
                 }
-                if (mode != MatchModes.PVE_TEAM && mode != MatchModes.PVP_TEAM) {
+                if (mode != MatchModes.PVE_TEAM && mode != MatchModes.PVP_TEAM && mode != MatchModes.SKILL_CLONE) {
                     throw new IllegalStateException("PlayMode id=" + row.getId() + ": 固定人数模式不允许配置 allowed_team_sizes");
                 }
                 Set<Integer> seen = new HashSet<>();
@@ -435,7 +438,8 @@ public final class RankedTables {
                 }
                 cleaned.sort(Integer::compareTo);
                 result.put(modeConfigKey(mode, row.getBattleConfigId()), List.copyOf(cleaned));
-            } else if ((mode == MatchModes.PVE_TEAM || mode == MatchModes.PVP_TEAM) && teamSizeMax >= 1) {
+            } else if ((mode == MatchModes.PVE_TEAM || mode == MatchModes.PVP_TEAM || mode == MatchModes.SKILL_CLONE)
+                    && teamSizeMax >= 1) {
                 List<Integer> all = new ArrayList<>(teamSizeMax);
                 for (int s = 1; s <= teamSizeMax; s++) {
                     all.add(s);
@@ -466,9 +470,25 @@ public final class RankedTables {
         return bossTrialKindByDungeon.getOrDefault(configId, 0);
     }
 
-    /** 娱乐轮换免费 3×3 预设判定：物法易势 5V5 或 护卫救援（Dungeon 109, boss_trial_kind=5）。 */
+    /** 娱乐轮换免费 3×3 预设判定：物法易势 5V5、技能克隆或护卫救援（Dungeon 109, boss_trial_kind=5）。 */
     public boolean usesFreePreset(int mode, int configId) {
-        return mode == MatchModes.POLARITY_5V5 || bossTrialKind(configId) == BOSS_TRIAL_KIND_GUARD_RESCUE;
+        int kind = bossTrialKind(configId);
+        return mode == MatchModes.POLARITY_5V5
+                || mode == MatchModes.SKILL_CLONE
+                || kind == BOSS_TRIAL_KIND_GUARD_RESCUE
+                || kind == BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL
+                || kind == BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT
+                || kind == BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE;
+    }
+
+    /** 由副本 boss_trial_kind 解析技能克隆子模式规则（15=镜像百法 / 16=暗弈共池 / 17=万法归一）。 */
+    public com.game.proto.SkillCloneRuleKind skillCloneRule(int configId) {
+        return switch (bossTrialKind(configId)) {
+            case BOSS_TRIAL_KIND_SKILL_CLONE_GLOBAL -> com.game.proto.SkillCloneRuleKind.SKILL_CLONE_GLOBAL_SET;
+            case BOSS_TRIAL_KIND_SKILL_CLONE_TEAM_SPLIT -> com.game.proto.SkillCloneRuleKind.SKILL_CLONE_TEAM_SPLIT;
+            case BOSS_TRIAL_KIND_SKILL_CLONE_SINGLE -> com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL;
+            default -> com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+        };
     }
 
     /** 归元城残局考题（10）与人物奇谈（11）允许单人按票据选配免费 3×3 预设；演武木桩（9）禁止预设。 */

@@ -104,10 +104,28 @@ public final class AppearanceService {
     public static final int PET_NOT_FOUND = com.game.table.PetErrorTip.pet_error.kPetNotFound_VALUE;
 
     public static final int MAX_CONCURRENT_CELEBRATIONS_PER_SCENE = 5;
-    public static final long CELEBRATION_DURATION_SECONDS = 120L;
-    public static final int CELEBRATION_MIN_LEVEL = 10;
-    public static final int CELEBRATION_WEEKLY_BIND_GOLD_CAP = 3000;
+    public static final int CELEBRATION_MAX_BLESSING_TEMPLATE_ID = 8;
+    public static final int CELEBRATION_KIND_FIREWORK = 1;
+    public static final int CELEBRATION_KIND_LANTERN = 2;
+    public static final int CELEBRATION_KIND_LION_DANCE = 3;
+    public static final int CELEBRATION_KIND_TEA_TABLE = 4;
+    public static final int CELEBRATION_KIND_GRAND_FIREWORKS = 5;
+    public static final int CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH = 1;
+    public static final int CELEBRATION_VISUAL_BUFF_RED_LANTERN = 2;
+    public static final int CELEBRATION_VISUAL_BUFF_LION_HEADGEAR = 3;
+    public static final int CELEBRATION_VISUAL_BUFF_STARLIGHT_HALO = 4;
     public static final int COSMETIC_GIFT_WEEKLY_LIMIT = 5;
+
+    private record CelebrationSpec(int itemConfigId, int kind, long durationSec, int fortunePoints,
+                                   int defaultBlessingTemplateId, int visualBuffId, long visualBuffDurationSec) {}
+
+    private record FortuneMilestone(long requiredPoints, int showcaseCosmeticId) {}
+
+    private static final List<FortuneMilestone> CELEBRATION_FORTUNE_MILESTONES = List.of(
+            new FortuneMilestone(10L, 14),
+            new FortuneMilestone(100L, 15),
+            new FortuneMilestone(300L, 16)
+    );
 
     @FunctionalInterface
     public interface Friend7DayVerifier {
@@ -124,19 +142,29 @@ public final class AppearanceService {
         final long casterPlayerId;
         final String casterName;
         final int itemConfigId;
-        final int bindGoldReward;
+        final int blessingTemplateId;
+        final int celebrationKind;
+        final int fortunePoints;
+        final int visualBuffId;
+        final long visualBuffDurationSec;
         final long startedAtSec;
         final long expiresAtSec;
         final int sceneConfigId;
         final java.util.Set<Long> claimers = new java.util.HashSet<>();
 
         ActiveCelebration(long celebrationId, long casterPlayerId, String casterName, int itemConfigId,
-                          int bindGoldReward, long startedAtSec, long expiresAtSec, int sceneConfigId) {
+                          int blessingTemplateId, int celebrationKind, int fortunePoints,
+                          int visualBuffId, long visualBuffDurationSec,
+                          long startedAtSec, long expiresAtSec, int sceneConfigId) {
             this.celebrationId = celebrationId;
             this.casterPlayerId = casterPlayerId;
             this.casterName = casterName;
             this.itemConfigId = itemConfigId;
-            this.bindGoldReward = bindGoldReward;
+            this.blessingTemplateId = blessingTemplateId;
+            this.celebrationKind = celebrationKind;
+            this.fortunePoints = fortunePoints;
+            this.visualBuffId = visualBuffId;
+            this.visualBuffDurationSec = visualBuffDurationSec;
             this.startedAtSec = startedAtSec;
             this.expiresAtSec = expiresAtSec;
             this.sceneConfigId = sceneConfigId;
@@ -406,10 +434,19 @@ public final class AppearanceService {
             }
         });
         long weekStartMs = AfkPassRules.utc8Monday05WeekStartMs(nowSec * 1000L);
-        info.setCelebrationBindGoldClaimed(appearance.celebrationBindGoldClaimedForWeek(weekStartMs))
-                .setCelebrationBindGoldWeeklyCap(CELEBRATION_WEEKLY_BIND_GOLD_CAP)
+        info.setCelebrationBindGoldClaimed(0)
+                .setCelebrationBindGoldWeeklyCap(0)
+                .setCelebrationFortunePoints(appearance.celebrationFortunePoints())
+                .setCelebrationCheerReceived(appearance.celebrationCheerReceived())
                 .setCosmeticGiftSentThisWeek(appearance.cosmeticGiftSentForWeek(weekStartMs))
                 .setCosmeticGiftWeeklyLimit(COSMETIC_GIFT_WEEKLY_LIMIT);
+        var activeScene = player.scene();
+        if (activeScene != null && isSafeCitySceneConfig(activeScene.configId())) {
+            List<ActiveCelebration> activeList = pruneCelebrations(activeScene.sceneId(), nowSec);
+            for (ActiveCelebration cel : activeList) {
+                info.addActiveCityCelebrations(toCelebrationView(cel, player.playerId()));
+            }
+        }
         return info.build();
     }
 
@@ -1097,12 +1134,15 @@ public final class AppearanceService {
                 .setEquippedCosmeticId(cosmeticId).setReplayed(replayed).build();
     }
 
-    private static int celebrationRewardForItem(int itemConfigId) {
+    private static CelebrationSpec celebrationSpecForItem(int itemConfigId) {
         return switch (itemConfigId) {
-            case 3418 -> 150;
-            case 3419 -> 350;
-            case 3420 -> 450;
-            default -> 0;
+            case 3422 -> new CelebrationSpec(3422, CELEBRATION_KIND_FIREWORK, 45L, 10, 1, CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH, 900L);
+            case 3423 -> new CelebrationSpec(3423, CELEBRATION_KIND_LION_DANCE, 150L, 60, 2, CELEBRATION_VISUAL_BUFF_LION_HEADGEAR, 900L);
+            case 3424 -> new CelebrationSpec(3424, CELEBRATION_KIND_GRAND_FIREWORKS, 240L, 300, 3, CELEBRATION_VISUAL_BUFF_STARLIGHT_HALO, 1200L);
+            case 3418 -> new CelebrationSpec(3418, CELEBRATION_KIND_LANTERN, 90L, 20, 4, CELEBRATION_VISUAL_BUFF_RED_LANTERN, 900L);
+            case 3419 -> new CelebrationSpec(3419, CELEBRATION_KIND_FIREWORK, 120L, 50, 5, CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH, 900L);
+            case 3420 -> new CelebrationSpec(3420, CELEBRATION_KIND_TEA_TABLE, 150L, 60, 6, CELEBRATION_VISUAL_BUFF_RED_LANTERN, 900L);
+            default -> null;
         };
     }
 
@@ -1122,24 +1162,30 @@ public final class AppearanceService {
                 .setCasterPlayerId(c.casterPlayerId)
                 .setCasterName(c.casterName)
                 .setItemConfigId(c.itemConfigId)
-                .setBindGoldReward(c.bindGoldReward)
+                .setBindGoldReward(0)
                 .setStartedAtSec(c.startedAtSec)
                 .setExpiresAtSec(c.expiresAtSec)
                 .setSceneConfigId(c.sceneConfigId)
                 .setClaimedByMe(c.claimers.contains(viewerId))
+                .setBlessingTemplateId(c.blessingTemplateId)
+                .setCelebrationKind(c.celebrationKind)
+                .setCheerCount(c.claimers.size())
+                .setFortunePointsAwarded(c.fortunePoints)
                 .build();
     }
 
-    /** 594 CastCityCelebration：安全区主城施放全城同乐庆典道具（并发上限 5、120s 存活）。 */
+    /** 594 CastCityCelebration：安全区主城施放庆典道具（双零红线：0 概率、0 经济蹭包、永久福气解锁纯外观、并发上限 5）。 */
     public CastCityCelebrationResponse castCityCelebration(SceneWorld world, ScenePlayer player,
                                                            CastCityCelebrationRequest req) {
         long nowSec = nowSeconds();
         long reqId = req.getClientRequestId();
         int itemId = req.getItemConfigId();
-        int reward = celebrationRewardForItem(itemId);
-        if (reqId == 0L || reward <= 0) {
+        CelebrationSpec spec = celebrationSpecForItem(itemId);
+        int requestedTpl = req.getBlessingTemplateId();
+        if (reqId == 0L || spec == null || requestedTpl < 0 || requestedTpl > CELEBRATION_MAX_BLESSING_TEMPLATE_ID) {
             return CastCityCelebrationResponse.newBuilder().setErrorMessage(tip(INVALID_PARAMETER)).build();
         }
+        int blessingTpl = requestedTpl != 0 ? requestedTpl : spec.defaultBlessingTemplateId();
         PlayerClientRequestLedger ledger = player.clientRequestLedger();
         if (!ledger.isValid()) {
             return CastCityCelebrationResponse.newBuilder().setErrorMessage(tip(APPEARANCE_UNAVAILABLE)).build();
@@ -1150,7 +1196,21 @@ public final class AppearanceService {
             return CastCityCelebrationResponse.newBuilder().setErrorMessage(tip(INVALID_PARAMETER)).build();
         }
         if (check.verdict() == PlayerClientRequestLedger.Verdict.REPLAY) {
-            return CastCityCelebrationResponse.newBuilder().setErrorMessage(tip(0)).setReplayed(true).build();
+            CastCityCelebrationResponse.Builder replay = CastCityCelebrationResponse.newBuilder()
+                    .setErrorMessage(tip(0))
+                    .setTotalFortunePoints(player.appearance().celebrationFortunePoints())
+                    .setReplayed(true);
+            var replayScene = player.scene();
+            if (replayScene != null) {
+                long savedCelId = check.record().getCelebrationId();
+                for (ActiveCelebration c : pruneCelebrations(replayScene.sceneId(), nowSec)) {
+                    if (c.celebrationId == savedCelId) {
+                        replay.setCelebration(toCelebrationView(c, player.playerId()));
+                        break;
+                    }
+                }
+            }
+            return replay.build();
         }
         if (player.frozen()) {
             return CastCityCelebrationResponse.newBuilder().setErrorMessage(tip(APPEARANCE_FROZEN)).build();
@@ -1170,11 +1230,29 @@ public final class AppearanceService {
             return CastCityCelebrationResponse.newBuilder().setErrorMessage(tip(CELEBRATION_NO_ITEM)).build();
         }
         debit.commit(AssetAudit.Reason.SOCIAL_CELEBRATION_CAST, reqId);
+
+        long nextFortune = player.appearance().addCelebrationFortunePoints(spec.fortunePoints());
+        List<Integer> newlyUnlocked = new ArrayList<>();
+        for (FortuneMilestone milestone : CELEBRATION_FORTUNE_MILESTONES) {
+            if (Long.compareUnsigned(nextFortune, milestone.requiredPoints()) < 0) {
+                continue;
+            }
+            AppearanceTables.ShowcaseCosmetic row = tables.findEnabledShowcaseCosmetic(milestone.showcaseCosmeticId());
+            if (row == null || player.appearance().isShowcaseCosmeticOwned(row.bitIndex())) {
+                continue;
+            }
+            player.appearance().markShowcaseCosmeticOwned(row.bitIndex());
+            newlyUnlocked.add(milestone.showcaseCosmeticId());
+        }
+
         long celId = nextCelebrationId++;
         String casterName = player.name() != null && !player.name().isEmpty()
                 ? player.name() : ("道友 " + Long.toUnsignedString(player.playerId()));
-        ActiveCelebration cel = new ActiveCelebration(celId, player.playerId(), casterName, itemId, reward,
-                nowSec, nowSec + CELEBRATION_DURATION_SECONDS, sceneCfgId);
+        ActiveCelebration cel = new ActiveCelebration(
+                celId, player.playerId(), casterName, itemId,
+                blessingTpl, spec.kind(), spec.fortunePoints(),
+                spec.visualBuffId(), spec.visualBuffDurationSec(),
+                nowSec, nowSec + spec.durationSec(), sceneCfgId);
         active.add(cel);
         ledger.remember(ClientRequestRecordState.newBuilder()
                 .setKey(reqId)
@@ -1185,18 +1263,27 @@ public final class AppearanceService {
         if (world != null) {
             world.requestKeyProgressSave(player);
             CityCelebrationNotify notify = CityCelebrationNotify.newBuilder()
-                    .setCelebration(view).setActiveCountInScene(active.size()).build();
+                    .setCelebration(toCelebrationView(cel, 0L)).setActiveCountInScene(active.size()).build();
             for (ScenePlayer p : world.playersSnapshot()) {
                 if (p.scene() != null && p.scene().sceneId() == sceneId) {
                     world.sendTo(p, push(notifyCityCelebrationId, notify));
                 }
             }
+            if (!newlyUnlocked.isEmpty()) {
+                world.sendTo(player, push(notifyAppearanceStateId, AppearanceStateNotify.newBuilder()
+                        .setInfo(buildInfo(player, nowSec)).setTrialExpired(false).build()));
+            }
         }
         return CastCityCelebrationResponse.newBuilder()
-                .setErrorMessage(tip(0)).setCelebration(view).setReplayed(false).build();
+                .setErrorMessage(tip(0))
+                .setCelebration(view)
+                .setTotalFortunePoints(nextFortune)
+                .addAllNewlyUnlockedShowcaseIds(newlyUnlocked)
+                .setReplayed(false)
+                .build();
     }
 
-    /** 595 ClaimCityCelebrationGift：主城路人领取全城同乐绑银（≥10 级、每场限 1 次、周限 3000 绑定银两 M-5）。 */
+    /** 595 ClaimCityCelebrationGift：主城路人「抱拳贺岁/摸狮头」（双零红线：1 级可参与、0 经济/绑银产出、每场限 1 次、返纯视觉装扮并累赞）。 */
     public ClaimCityCelebrationGiftResponse claimCityCelebrationGift(SceneWorld world, ScenePlayer player,
                                                                      ClaimCityCelebrationGiftRequest req) {
         long nowSec = nowSeconds();
@@ -1214,30 +1301,38 @@ public final class AppearanceService {
         if (check.verdict() == PlayerClientRequestLedger.Verdict.MISMATCH) {
             return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(INVALID_PARAMETER)).build();
         }
+        var scene = player.scene();
         if (check.verdict() == PlayerClientRequestLedger.Verdict.REPLAY) {
-            long weekStartMs = AfkPassRules.utc8Monday05WeekStartMs(nowSec * 1000L);
+            int visualBuffId = CELEBRATION_VISUAL_BUFF_FORTUNE_GLYPH;
+            long visualDuration = 900L;
+            int cheerCount = 1;
+            if (scene != null) {
+                for (ActiveCelebration c : pruneCelebrations(scene.sceneId(), nowSec)) {
+                    if (c.celebrationId == celId) {
+                        visualBuffId = c.visualBuffId;
+                        visualDuration = c.visualBuffDurationSec;
+                        cheerCount = c.claimers.size();
+                        break;
+                    }
+                }
+            }
             return ClaimCityCelebrationGiftResponse.newBuilder()
                     .setErrorMessage(tip(0))
                     .setCelebrationId(celId)
-                    .setGrantedBindGold(check.record().getCelebrationGrantedBindGold())
-                    .setWeeklyClaimedTotal(player.appearance().celebrationBindGoldClaimedForWeek(weekStartMs))
-                    .setWeeklyCap(CELEBRATION_WEEKLY_BIND_GOLD_CAP)
+                    .setGrantedBindGold(0)
+                    .setWeeklyClaimedTotal(0)
+                    .setWeeklyCap(0)
+                    .setVisualBuffId(visualBuffId)
+                    .setVisualBuffExpiresAtSec(nowSec + visualDuration)
+                    .setCheerCount(cheerCount)
                     .setReplayed(true)
                     .build();
         }
         if (player.frozen()) {
             return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(APPEARANCE_FROZEN)).build();
         }
-        CurrencyService currencySvc = this.currency;
-        if (currencySvc == null) {
-            return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(APPEARANCE_UNAVAILABLE)).build();
-        }
-        var scene = player.scene();
         if (scene == null || !isSafeCitySceneConfig(scene.configId())) {
             return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(CELEBRATION_NOT_SAFE_CITY)).build();
-        }
-        if (player.level() < CELEBRATION_MIN_LEVEL) {
-            return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(CELEBRATION_LEVEL_TOO_LOW)).build();
         }
         List<ActiveCelebration> active = pruneCelebrations(scene.sceneId(), nowSec);
         ActiveCelebration cel = active.stream().filter(c -> c.celebrationId == celId).findFirst().orElse(null);
@@ -1247,35 +1342,50 @@ public final class AppearanceService {
         if (cel.claimers.contains(player.playerId())) {
             return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(CELEBRATION_ALREADY_CLAIMED)).build();
         }
-        long weekStartMs = AfkPassRules.utc8Monday05WeekStartMs(nowSec * 1000L);
-        int claimed = player.appearance().celebrationBindGoldClaimedForWeek(weekStartMs);
-        int remaining = CELEBRATION_WEEKLY_BIND_GOLD_CAP - claimed;
-        if (remaining <= 0) {
-            return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(CELEBRATION_WEEKLY_CAP_REACHED)).build();
-        }
-        int grant = Math.min(cel.bindGoldReward, remaining);
-        Wallet.Change credited = currencySvc.add(player, Wallet.BOUND_GOLD, grant,
-                AssetAudit.Reason.SOCIAL_CELEBRATION_CLAIM, reqId);
-        if (!credited.ok()) {
-            return ClaimCityCelebrationGiftResponse.newBuilder().setErrorMessage(tip(APPEARANCE_UNAVAILABLE)).build();
-        }
-        int newTotal = player.appearance().addCelebrationBindGoldClaimed(grant, weekStartMs);
         cel.claimers.add(player.playerId());
+        int cheerCount = cel.claimers.size();
+
+        if (world != null) {
+            for (ScenePlayer p : world.playersSnapshot()) {
+                if (p.playerId() == cel.casterPlayerId && !p.frozen()) {
+                    p.appearance().incrementCelebrationCheerReceived();
+                    world.requestSave(p);
+                    break;
+                }
+            }
+        }
         ledger.remember(ClientRequestRecordState.newBuilder()
                 .setKey(reqId)
                 .setKind(PlayerClientRequestLedger.KIND_CLAIM_CITY_CELEBRATION_GIFT)
                 .setFingerprint(fingerprint)
                 .setCelebrationId(celId)
-                .setCelebrationGrantedBindGold(grant));
+                .setCelebrationGrantedBindGold(0));
         if (world != null) {
-            world.requestKeyProgressSave(player);
+            world.requestSave(player);
+            if (cheerCount <= 5 || cheerCount % 5 == 0) {
+                String cheererName = player.name() != null && !player.name().isEmpty()
+                        ? player.name() : ("道友 " + Long.toUnsignedString(player.playerId()));
+                CityCelebrationNotify cheerNotify = CityCelebrationNotify.newBuilder()
+                        .setCelebration(toCelebrationView(cel, 0L))
+                        .setActiveCountInScene(active.size())
+                        .setLatestCheererName(cheererName)
+                        .build();
+                for (ScenePlayer p : world.playersSnapshot()) {
+                    if (p.scene() != null && p.scene().sceneId() == scene.sceneId()) {
+                        world.sendTo(p, push(notifyCityCelebrationId, cheerNotify));
+                    }
+                }
+            }
         }
         return ClaimCityCelebrationGiftResponse.newBuilder()
                 .setErrorMessage(tip(0))
                 .setCelebrationId(celId)
-                .setGrantedBindGold(grant)
-                .setWeeklyClaimedTotal(newTotal)
-                .setWeeklyCap(CELEBRATION_WEEKLY_BIND_GOLD_CAP)
+                .setGrantedBindGold(0)
+                .setWeeklyClaimedTotal(0)
+                .setWeeklyCap(0)
+                .setVisualBuffId(cel.visualBuffId)
+                .setVisualBuffExpiresAtSec(nowSec + cel.visualBuffDurationSec)
+                .setCheerCount(cheerCount)
                 .setReplayed(false)
                 .build();
     }

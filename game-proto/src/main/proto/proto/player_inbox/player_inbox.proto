@@ -180,7 +180,8 @@ enum PlayerInboxFinalizer {
   PLAYER_INBOX_FINALIZER_UNSPECIFIED = 0;
   PLAYER_INBOX_FINALIZER_CONSUMER = 1;
   PLAYER_INBOX_FINALIZER_ADMIN = 2;       // 只用于从未投递过的条目被作废
-  // 删角收尾作废这名玩家还没终结的赠礼条目(墓碑之后,不可逆):到账同一事务写退款发件行退回送礼方,退给他的款随账号作废。
+  // 删角收尾作废这名玩家还没终结的赠礼与 Battle 结算条目(墓碑之后,不可逆):赠礼到账同一事务写退款发件行退回送礼方,
+  // 退给他的款随账号作废;Battle 结算只改他自己的存档,随角色作废,Match 查到 VOIDED 即销账。
   PLAYER_INBOX_FINALIZER_ROLE_REMOVAL = 3;
 }
 

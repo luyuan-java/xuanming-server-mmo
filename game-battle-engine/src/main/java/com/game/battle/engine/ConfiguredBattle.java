@@ -347,7 +347,8 @@ final class ConfiguredBattle {
                             SeasonRules.RESONANCE_EVENT_BREATH_HALF_MANA, saved);
                 }
             }
-            if (skill.getCooldownRounds() > 0) actor.state().putSkillCooldownRounds(skill.getId(), skill.getCooldownRounds());
+            int effectiveCd = ctx.effectiveCooldownRounds(skill.getCooldownRounds());
+            if (effectiveCd > 0) actor.state().putSkillCooldownRounds(skill.getId(), effectiveCd);
             actor.state().putAbilityUseCounts(skill.getId(), actor.state().getAbilityUseCountsOrDefault(skill.getId(), 0) + 1);
             if (skill.getHealthCostMode() != 0) {
                 long after = skill.getHealthCostMode() == 1 ? 1 : 0;

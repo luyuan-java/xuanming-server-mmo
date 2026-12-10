@@ -1111,7 +1111,8 @@ public final class GlobalMatchStore {
                     || mode==com.game.proto.match.MatchMode.MATCH_MODE_SEASON_TOURNAMENT
                     || mode==com.game.proto.match.MatchMode.MATCH_MODE_GUILD_WAR_PVP
                     || mode==com.game.proto.match.MatchMode.MATCH_MODE_GUILD_WAR_SIEGE
-                    || mode==com.game.proto.match.MatchMode.MATCH_MODE_JIANGHU_DUEL;
+                    || mode==com.game.proto.match.MatchMode.MATCH_MODE_JIANGHU_DUEL
+                    || mode==com.game.proto.match.MatchMode.MATCH_MODE_SKILL_CLONE;
             if(mode==com.game.proto.match.MatchMode.MATCH_MODE_1V1||mode==com.game.proto.match.MatchMode.MATCH_MODE_PVP_CHALLENGE) {
                 if(create.getPlayersCount()!=2||team!=i)throw new SecurityException("固定单挑队伍不同");
             } else if(!twoTeamMode&&team!=0)throw new SecurityException("固定PVE队伍不同");
@@ -1119,7 +1120,8 @@ public final class GlobalMatchStore {
         }
         boolean symmetricTeamMode = mode==com.game.proto.match.MatchMode.MATCH_MODE_PVP_TEAM
                 || mode==com.game.proto.match.MatchMode.MATCH_MODE_SEASON_TOURNAMENT
-                || mode==com.game.proto.match.MatchMode.MATCH_MODE_JIANGHU_DUEL;
+                || mode==com.game.proto.match.MatchMode.MATCH_MODE_JIANGHU_DUEL
+                || mode==com.game.proto.match.MatchMode.MATCH_MODE_SKILL_CLONE;
         if((mode==com.game.proto.match.MatchMode.MATCH_MODE_5V5||mode==com.game.proto.match.MatchMode.MATCH_MODE_POLARITY_5V5)&&(teamA!=5||teamB!=5)
                 || symmetricTeamMode&&(teamA!=teamB||teamA<1||teamA>5)
                 || (mode==com.game.proto.match.MatchMode.MATCH_MODE_GUILD_WAR_PVP||mode==com.game.proto.match.MatchMode.MATCH_MODE_GUILD_WAR_SIEGE)&&(teamA<1||teamB<1)

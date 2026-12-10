@@ -89,6 +89,8 @@ final class BattleContext {
     private int trialVowMask;
     /** 道友切磋坊 / 论剑 V7：本局冻结的自定义切磋规则（非自定义为 null）。 */
     private com.game.proto.CustomDuelRules customDuelRules;
+    /** 万法同源 · 技能克隆：本局冻结的子模式规则（默认 NONE）。 */
+    private com.game.proto.SkillCloneRuleKind skillCloneRule = com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
     /** 模块 A/B：双方五行阵法 ID（0..5）、人宠相生合击本回合受益单位集合、五行幻境上下文与符印汇总。 */
     private int teamAFormationId;
     private int teamBFormationId;
@@ -133,6 +135,34 @@ final class BattleContext {
 
     void setCustomDuelRules(com.game.proto.CustomDuelRules rules) {
         this.customDuelRules = rules;
+    }
+
+    void setSkillCloneRule(com.game.proto.SkillCloneRuleKind rule) {
+        this.skillCloneRule = rule == null ? com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE : rule;
+    }
+
+    com.game.proto.SkillCloneRuleKind skillCloneRule() {
+        return skillCloneRule;
+    }
+
+    boolean isSkillCloneMode() {
+        return skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+    }
+
+    boolean isSingleSkillCloneMode() {
+        return skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL;
+    }
+
+    int effectiveCooldownRounds(int rawCooldownRounds) {
+        if (isSingleSkillCloneMode() && rawCooldownRounds > BattleConstants.SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE) {
+            return BattleConstants.SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE;
+        }
+        return rawCooldownRounds;
+    }
+
+    void clearTeamFormations() {
+        this.teamAFormationId = 0;
+        this.teamBFormationId = 0;
     }
 
     boolean hasCustomDuelRules() {

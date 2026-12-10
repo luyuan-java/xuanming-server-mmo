@@ -20,6 +20,7 @@ class MatchModesTest {
         assertThat(MatchModes.PVP_CHALLENGE).isEqualTo(6);
         assertThat(MatchModes.PVP_TEAM).isEqualTo(7);
         assertThat(MatchModes.POLARITY_5V5).isEqualTo(8);
+        assertThat(MatchModes.SKILL_CLONE).isEqualTo(13);
     }
 
     @Test
@@ -30,6 +31,7 @@ class MatchModesTest {
         assertThat(MatchModes.joinable(MatchModes.PVE_TEAM)).isTrue();
         assertThat(MatchModes.joinable(MatchModes.PVP_TEAM)).isTrue();
         assertThat(MatchModes.joinable(MatchModes.POLARITY_5V5)).isTrue();
+        assertThat(MatchModes.joinable(MatchModes.SKILL_CLONE)).isTrue();
         assertThat(MatchModes.joinable(MatchModes.THREE_V_THREE)).isFalse();
         assertThat(MatchModes.joinable(MatchModes.PVP_CHALLENGE)).as("切磋只能经切磋入口").isFalse();
         assertThat(MatchModes.joinable(MatchModes.UNSPECIFIED)).isFalse();
@@ -58,6 +60,7 @@ class MatchModesTest {
         assertThat(MatchModes.rated(MatchModes.ONE_V_ONE)).isTrue();
         assertThat(MatchModes.rated(MatchModes.FIVE_V_FIVE)).isTrue();
         assertThat(MatchModes.rated(MatchModes.PVP_TEAM)).isTrue();
+        assertThat(MatchModes.rated(MatchModes.SKILL_CLONE)).isFalse();
         assertThat(MatchModes.rated(MatchModes.PVE_SOLO)).isFalse();
         assertThat(MatchModes.rated(MatchModes.PVE_TEAM)).isFalse();
         assertThat(MatchModes.rated(MatchModes.PVP_CHALLENGE)).as("切磋不计分").isFalse();
@@ -70,6 +73,7 @@ class MatchModesTest {
         assertThat(MatchModes.queued(MatchModes.FIVE_V_FIVE)).isTrue();
         assertThat(MatchModes.queued(MatchModes.PVE_TEAM)).isTrue();
         assertThat(MatchModes.queued(MatchModes.PVP_TEAM)).isTrue();
+        assertThat(MatchModes.queued(MatchModes.SKILL_CLONE)).isTrue();
         assertThat(MatchModes.queued(MatchModes.PVE_SOLO)).isFalse();
         assertThat(MatchModes.queued(MatchModes.PVP_CHALLENGE)).isFalse();
     }

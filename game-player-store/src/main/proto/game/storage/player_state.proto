@@ -587,6 +587,9 @@ message AppearanceState {
   // B2：好友纯外观/手记赠礼周频控账本（每周至多 5 笔）。
   uint64 cosmetic_gift_week_start_ms = 16;
   uint32 cosmetic_gift_sent_count = 17;
+  // 主城庆典 V2（烟花与醒狮）：永久累计福气值（只增不减）与累计收获全城抱拳贺岁次数。
+  uint64 celebration_fortune_points = 18;
+  uint32 celebration_cheer_received = 19;
 }
 
 message AppearanceRequestReceipt {

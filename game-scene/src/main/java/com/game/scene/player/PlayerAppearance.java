@@ -42,6 +42,8 @@ public final class PlayerAppearance {
     private int lightCardTrialUsed;
     private long celebrationWeekStartMs;
     private int celebrationBindGoldClaimed;
+    private long celebrationFortunePoints;
+    private int celebrationCheerReceived;
     private long cosmeticGiftWeekStartMs;
     private int cosmeticGiftSentCount;
     private long nextReceiptSeq;
@@ -55,6 +57,7 @@ public final class PlayerAppearance {
                              String trialAppearanceId, long trialExpiresAt,
                              long switchSeq, long lightCardTrialWeekStartMs, int lightCardTrialUsed,
                              long celebrationWeekStartMs, int celebrationBindGoldClaimed,
+                             long celebrationFortunePoints, int celebrationCheerReceived,
                              long cosmeticGiftWeekStartMs, int cosmeticGiftSentCount,
                              Map<Long, Receipt> receipts, long nextReceiptSeq,
                              UnknownFieldSet unknownFields) {
@@ -72,6 +75,8 @@ public final class PlayerAppearance {
         this.lightCardTrialUsed = lightCardTrialUsed;
         this.celebrationWeekStartMs = celebrationWeekStartMs;
         this.celebrationBindGoldClaimed = celebrationBindGoldClaimed;
+        this.celebrationFortunePoints = celebrationFortunePoints;
+        this.celebrationCheerReceived = celebrationCheerReceived;
         this.cosmeticGiftWeekStartMs = cosmeticGiftWeekStartMs;
         this.cosmeticGiftSentCount = cosmeticGiftSentCount;
         this.receipts = receipts;
@@ -83,7 +88,7 @@ public final class PlayerAppearance {
         return new PlayerAppearance(new byte[0], new byte[0], new byte[0], new byte[0],
                 new java.util.TreeMap<>(Integer::compareUnsigned),
                 new byte[0], new java.util.TreeMap<>(Integer::compareUnsigned),
-                "", 0, 0, 0L, 0, 0L, 0, 0L, 0, new LinkedHashMap<>(), 1, UnknownFieldSet.getDefaultInstance());
+                "", 0, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, new LinkedHashMap<>(), 1, UnknownFieldSet.getDefaultInstance());
     }
 
     public static PlayerAppearance restore(AppearanceState state) {
@@ -131,6 +136,8 @@ public final class PlayerAppearance {
                 state.getLightCardTrialUsed(),
                 state.getCelebrationWeekStartMs(),
                 state.getCelebrationBindGoldClaimed(),
+                state.getCelebrationFortunePoints(),
+                state.getCelebrationCheerReceived(),
                 state.getCosmeticGiftWeekStartMs(),
                 state.getCosmeticGiftSentCount(),
                 map,
@@ -153,6 +160,8 @@ public final class PlayerAppearance {
                 && lightCardTrialUsed == 0
                 && celebrationWeekStartMs == 0
                 && celebrationBindGoldClaimed == 0
+                && celebrationFortunePoints == 0
+                && celebrationCheerReceived == 0
                 && cosmeticGiftWeekStartMs == 0
                 && cosmeticGiftSentCount == 0
                 && receipts.isEmpty()
@@ -334,6 +343,25 @@ public final class PlayerAppearance {
         return celebrationBindGoldClaimed;
     }
 
+    public long celebrationFortunePoints() {
+        return celebrationFortunePoints;
+    }
+
+    public long addCelebrationFortunePoints(long delta) {
+        if (delta > 0L) {
+            celebrationFortunePoints += delta;
+        }
+        return celebrationFortunePoints;
+    }
+
+    public int celebrationCheerReceived() {
+        return celebrationCheerReceived;
+    }
+
+    public int incrementCelebrationCheerReceived() {
+        return ++celebrationCheerReceived;
+    }
+
     public int cosmeticGiftSentForWeek(long weekStartMs) {
         if (Long.compareUnsigned(cosmeticGiftWeekStartMs, weekStartMs) < 0) {
             return 0;
@@ -471,6 +499,12 @@ public final class PlayerAppearance {
         }
         if (celebrationBindGoldClaimed != 0) {
             builder.setCelebrationBindGoldClaimed(celebrationBindGoldClaimed);
+        }
+        if (celebrationFortunePoints != 0L) {
+            builder.setCelebrationFortunePoints(celebrationFortunePoints);
+        }
+        if (celebrationCheerReceived != 0) {
+            builder.setCelebrationCheerReceived(celebrationCheerReceived);
         }
         if (cosmeticGiftWeekStartMs != 0) {
             builder.setCosmeticGiftWeekStartMs(cosmeticGiftWeekStartMs);

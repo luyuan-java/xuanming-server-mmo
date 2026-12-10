@@ -59,6 +59,7 @@ public final class SpectateChatPolicy {
         table.put(MatchMode.MATCH_MODE_5V5, Rule.PVP_TEAM);
         table.put(MatchMode.MATCH_MODE_PVP_TEAM, Rule.PVP_TEAM);
         table.put(MatchMode.MATCH_MODE_POLARITY_5V5, Rule.PVP_TEAM);
+        table.put(MatchMode.MATCH_MODE_SKILL_CLONE, Rule.PVP_TEAM);
         table.put(MatchMode.MATCH_MODE_GUILD_WAR_PVP, Rule.PVP_TEAM);
         table.put(MatchMode.MATCH_MODE_GUILD_WAR_SIEGE, Rule.PVP_TEAM);
         table.put(MatchMode.MATCH_MODE_SEASON_TOURNAMENT, Rule.TOURNAMENT);

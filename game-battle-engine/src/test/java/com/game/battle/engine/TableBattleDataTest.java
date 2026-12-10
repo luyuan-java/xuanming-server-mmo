@@ -121,6 +121,7 @@ class TableBattleDataTest {
                         || pm.getMatchMode() == com.game.proto.match.MatchMode.MATCH_MODE_5V5_VALUE
                         || pm.getMatchMode() == com.game.proto.match.MatchMode.MATCH_MODE_PVP_CHALLENGE_VALUE
                         || pm.getMatchMode() == com.game.proto.match.MatchMode.MATCH_MODE_POLARITY_5V5_VALUE
+                        || pm.getMatchMode() == com.game.proto.match.MatchMode.MATCH_MODE_SKILL_CLONE_VALUE
                         || pm.getMatchMode() == com.game.proto.match.MatchMode.MATCH_MODE_SEASON_TOURNAMENT_VALUE)
                 .map(com.game.table.PlayModeTable::getBattleConfigId).collect(java.util.stream.Collectors.toSet());
         java.util.Set<Integer> pveDungeons = tables.playMode().all().stream()

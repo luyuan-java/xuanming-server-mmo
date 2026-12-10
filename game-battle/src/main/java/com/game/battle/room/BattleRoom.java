@@ -99,6 +99,9 @@ final class BattleRoom {
     /** 仅当 originalCreate.record_replay 为真时存在，终局冻结一次后交给 PendingCompletion 复用于重试。 */
     BattleReplayRecorder replay;
     PendingCompletion pendingCompletion;
+    /** 异步慢脑导演的房间级频控水位（仅逻辑线程读写）。 */
+    int lastSlowBrainRound;
+    com.game.battle.engine.DungeonMonsterAi.BossPhaseId lastSlowBrainPhase;
 
     /** 原结果不可改；仅逻辑线程更新尝试状态，未知不构成终局。 */
     static final class PendingCompletion {

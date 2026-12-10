@@ -1294,12 +1294,12 @@ class PrepareBattleTest {
 
     @Test
     void 野外灵潮珍兽潮必须同时满足对应野外图与灵潮激活窗口() {
-        // 校验确定性灵潮窗口（[2, 3, 5] 每小时轮转，前 40 分钟激活，后 20 分钟休潮）。
+        // 校验确定性灵潮窗口（[2, 3, 4] 每小时轮转，前 40 分钟激活，后 20 分钟休潮）。
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(0L, 2)).isTrue();
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(2399L, 2)).isTrue();
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(2400L, 2)).isFalse();
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(3600L, 3)).isTrue();
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(7200L, 5)).isTrue();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(7200L, 4)).isTrue();
 
         // 对齐 ManualClock 到八景岛(2)灵潮激活窗口起点（roundIndex % 3 == 0, offset = 0）。
         long sec = f.clock.epochMillis() / 1000L;

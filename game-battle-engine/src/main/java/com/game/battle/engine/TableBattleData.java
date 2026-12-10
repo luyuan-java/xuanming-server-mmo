@@ -183,6 +183,29 @@ public final class TableBattleData implements BattleData {
         return List.copyOf(ids);
     }
 
+    @Override
+    public List<Integer> cloneEligibleSkillIds(int activeSeasonId, int requiredPoolMask) {
+        if (requiredPoolMask == 0) {
+            return List.of();
+        }
+        List<Integer> ids = new ArrayList<>();
+        for (SkillTable row : tables.skill().all()) {
+            if (row.getBattleModel() != 1 || row.getAbilityKind() != 1) {
+                continue;
+            }
+            if ((row.getClonePoolMask() & requiredPoolMask) != requiredPoolMask) {
+                continue;
+            }
+            int season = row.getSeasonId();
+            if (season != 0 && (activeSeasonId == 0 || season != activeSeasonId)) {
+                continue;
+            }
+            ids.add(row.getId());
+        }
+        ids.sort(Integer::compareUnsigned);
+        return List.copyOf(ids);
+    }
+
     /** 公式原文是否调用了 {@code random()}（口径见 {@link #RANDOM_CALL}）。 */
     static boolean callsRandom(String formula) {
         return formula != null && RANDOM_CALL.matcher(formula).find();

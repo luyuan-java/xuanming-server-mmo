@@ -1,5 +1,47 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-09 战斗技能禁用原因改由服务端逐技能回填（单一判定链）、被动清单只读下发、受控单位不等待不计空闲、封印对职业 / 旧技能生效
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **① 协议与客户端契约**：`battle_data.proto` 新增 `enum eBattleSkillBlockReason` 与 `BattleActorState.skill_block_reasons = 51`（只放此刻不可施放的主动技能，切磋规则禁控与试炼誓约禁控分成两个码）；`runtime_skills` 改为只给本人与本人宝宝下发；他人的 `skill_ranks`（技能等级，配装强度）脱敏时清空，技能清单照旧公开。前两者在节点脱敏时一律清空、再按收信人只给本人回填，观战 / 回放为空。客户端只按原因码展示、不再自判（耗蓝按减耗后、封印、受控、誓约禁控全由服务端给出）。<br>**② 单一判定链**：提交校验、出手复核、托管候选、混乱选技、快照回填共用 `CheckSkillCastable` + `ValidateSkillCastTarget`，原因与提交结果不会分叉。<br>**③ 一并修的服务端问题**：眩晕 / 冰冻 / 昏睡 / 混乱的玩家不再出现在待行动列表里（原先整回合空等 25 秒）；受控回合不计连续空闲；受控单位（含混乱）的提交一律拒收，与面板「受控」同口径；封物 / 封法对职业技能与旧技能按 `damage_type` 生效，技能失败降级普攻前也检查封物。<br>设计：C++ 仓 `docs/design/battle-skill-cast-verdict.md`。 | C++ 版已落码（未编译、未运行，待 Gemini）；客户端已落码。 | **Java：TODO**（战斗节点按同一判定顺序算原因并按收信人回填，`runtime_skills` 与 `skill_ranks` 只给本人单位，受控不等待、不计空闲、提交拒收，封印对职业 / 旧技能生效）。**Python（`nodes/battle*.py`）：TODO**，契约同左。不做时客户端表现为全部可点、无被动行，提交仍由服务端校验。 | C++ / 客户端待 Gemini 编译与单测；Java、Python 待做 |
+
+## 2026-12-09 GO-3 再入屏障起点改取同号现任实例的连续在册起点（整服重启后进场景要试几次）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| scene 进程非正常退出（整机宕机、强杀）后整服重启，scene_manager 拿不到旧实例消失的时刻，GO-3 只能从玩家第一次进场景起算 20s 再入屏障；期间 EnterScene 回 17、login 推 3023，玩家要点几次才进得去。现在屏障起点取两者中早的一个：本副本观察到旧实例消失的时刻，以及同号现任实例在本副本镜像里连续在册的起点（同键、同 `CreateRevision`、同实例）。客户端契约不变 | 主仓 `go/scene_manager/internal/logic/owner_replaced.go`、`load_reporter.go`、`enter_hosted_placement.go`、`owner_replaced_test.go`；设计 `docs/design/cross-zone-scene-travel.md` §13.11 | GO-3 一行 2026-11-27 核为「已有等价」：Java 没有交接资格，也没有这道屏障，本条不直接适用。**待核**：Java 整服重启后，scene 进程非正常退出时在线的玩家第一次进场景，会不会被类似的等待（节点号租约、实例目录承接）挡住；有的话，按同一思路取最早的安全证据 | Go 已改（未编译、未测试，交 Gemini 验证）；Java 待核 |
+
+## 2026-12-08 主城庆典「烟花与醒狮」V2（双零合规：0 概率 + 0 经济蹭包、6 档春节庆典、永久福气里程碑与归元城醒狮巡游，配表 `v160`，Java 第 35 代持久台账 `0035.schema`）
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **① 双零合规与 6 档全城庆典（复用 `594/595/596` 零新 RPC）**：严守 **0 随机概率**（无抽奖/开箱）与 **0 经济蹭包**（`bind_gold_reward = 0`、`granted_bind_gold = 0`，1 级即可互动，无等级/周绑银门槛），防小号挂城蹲包与合规拒审。在既有 `3418 归元灵灯 / 3419 庆功烟花 / 3420 仙茶同乐席` 基础上新增春节 3 档：`3422 迎春小爆竹`（`Goods 311` / 10 灵石 / 45s / +10 福气）、`3423 祥狮献瑞`（`Goods 312` / 60 灵石 / 150s / +60 福气 / 归元城主街闭环巡游）、`3424 满城烟火 · 天官赐福`（`Goods 313` / 300 灵石 / 240s / +300 福气）；预设白名单吉利话 `blessing_template_id ∈ [1, 8]`（零自由文本 UGC 风险）；同分线并发活跃上限 5 场。<br>**② 永久福气值与 3 档纯外观自动解锁**：`PlayerProfileComp` 尾插 `celebration_fortune_points = 26` / `celebration_cheer_received = 27`，累计 `10 / 100 / 300` 自动永久解锁 `CosmeticShowcase #14 迎春福气气泡 / #15 祥狮贺岁战报帖 / #16 万家灯火阵纹`（零战力、永不清零）。路人点击「抱拳贺岁 / 摸狮头」获得 15–20 分钟纯视觉头顶装扮（`visual_buff_id 1..4`）并向施放者飘致谢提示；`PlayerAppearanceInfo.active_city_celebrations = 35` 支持后进城玩家秒同步当前活跃演出。<br>**③ Unity 客户端全功能落地**：纯 C# 模型 `CityCelebrationModels` + 合成/资源回退音效 `CityCelebrationAudio`（最多 2 路并发、0.6s 节流）+ 场景舞台 `CityCelebrationStage`（火花粒子池、归元城已验证可走闭环醒狮巡游与点击摸狮头、本人头顶视觉装扮、切图/进战/断线清场）+ 安全区 HUD 快捷入口/庆典面板（按 `ClientDistributionPolicy.Current.IapEnabled` 隐藏无版号渠道购买跳转）+ 持久化「静默观礼」一键屏蔽开关。 | **策划与配表**：落盘 `docs/planning/fair-monetization-city-celebration-v2.md` 并刷新 `docs/README.md`（`gen_docs_index.py --check` **OK**）；`city_celebration_v2_xlsx_patch.py` 更新 `Item`/`SpiritShopGoods`/`CosmeticShowcase`/`Tip`/`TableText`/`UiText_Game`/`UiText_Ui`，导表 `v160`（84 表，Deploy 18/18 OK）与 `proto-gen-run` 全通。<br>**C++**：更新 `appearance_rules.h` / `player_appearance.cpp`（同步修复既有 `OnDirectorySync*` `muduo::LogStream << std::string_view` 编译阻塞）/ `player_appearance_test.cpp`；串行 MSBuild `scene.lib` + `bag_test.exe` **0 错**，`bag_test.exe --gtest_filter="*Appearance*:*SpiritShop*"` **39/39 PASS**，`test_cpp_no_raw_pointer_member.py`（13/13）& `test_cpp_async_callback_capture.py`（13/13）**OK**。<br>**Unity 客户端**：同步表/双语本地化/协议/消息号，新增 `CityCelebrationModels`/`CityCelebrationAudio`/`CityCelebrationStage`（含 3 份全局唯一 GUID `.meta`），更新 `SpiritShopModels`/`AppearanceClient`/`AppearanceUiArt`/`AppearanceUiRoot(.CelebrationAndGift)`/`AppearanceClientTests`；验证：`client_compile_check.ps1` **874/874 0 错**、`run_localization_tests.ps1` **30/30 PASS**（含 100% 英文覆盖与零诱导/捐赠合规扫描）、Roslyn+NUnit `AppearanceClientTests` 庆典/B2/B3 定向 **3/3 PASS**。 | **Java 已对齐**：`ContractSync --mmorpg --maps-source` 同步至 `v160`；`game-player-store` 尾插 `AppearanceState#18..19` 并追加第 **35** 代持久台账 `0035.schema`（`HEAD_SHA256=ac764de4a86f9fc12a3275e90f24e8e605b60c077e5179df86ab5f86b1d9f910`），`PlayerStateSchemaLedgerTest` + `PlayerStateSchemaPolicyTest` **5/5 PASS**；`game-scene` 对齐 `PlayerAppearance` / `AppearanceService` / `AppearanceFeatureTest`，Maven `PlayerAppearanceTest` + `AppearanceFeatureTest` + `*SpiritShop*` **14/14 PASS**。<br>**Python 已对齐**：同步 2 份 `.proto` + `schema.pb` 与 3 张配表/`manifest.json`，更新 `scene_appearance.py`、`test_scene_gm_afk_appearance.py` 与 `test_cpp_wt_spirit_shop.py`（货架数 `20→23`）；`.venv` `pytest` 定向 **8/8 PASS**。<br>**四仓表二进制一致**：`item.pb`（`2DCF0461EE401083`）、`spiritshopgoods.pb`（`E90F4FA8E0EB971B`）、`cosmeticshowcase.pb`（`5F0ABA6554F8D9E8`）四仓逐字节一致。 | 已对齐（四仓代码/协议/配表/单测与本地化全绿；Unity PlayMode 视觉目测与专属醒狮/烟花美术切片待编辑器与美术交付后复核；未执行 `git commit` / `git push`） |
+
+## 2026-12-08 发号器清环境保留水位、发号源接口改名与旧号段口径订正（数据覆写审计 r2 第 5 轮 partition-core 尾巴）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| **① dev 清 etcd 时保留发号水位**：dev 档三份预留记录缺失时自动补，从时间下限起步；但计数器可能超前时钟（每次重启作废一块，约 256 秒的号），只清记录、不清库，会把发过的号再发一次，静默串档。现在清 etcd 时保留 `/id_issuer/`、`/id_registry/` 两组键，只有连同所有库整套重建时才一起删。<br>**② 发号源接口改名**：data_service 的 `svc.IdSegmentStore` 改叫 `IdSegmentSource`，`MissingStores` 缺它时报 `id_issuer`（原来报 `id_segment`），只改名、行为不变。<br>**③ 旧号段口径订正**：现行文档里 10-30 之前的说法（`id_segment` 表、`BootstrapTags`、`-migrate` 种号段行、「恢复全局库前核对 max_id」）改掉，或在原处加〔2026-12-08 更正〕注 | 主仓 `tools/scripts/stress_round19.ps1`（wipe 按字节序分段删 etcd、跳开两组键）、`docs/ops/id-issuer-runbook.md` §1、`docs/rules/stress-testing.md` 第 6 条、`docs/design/player-data-tidb-scaling-plan.md` §6.4「清环境时发号水位怎么处理」；`go/data_service/internal/svc/servicecontext.go` 及其调用点与单测 | Java 永久号用雪花 + 节点号租约（见下文「永久身份号段」一行），没有发号器水位，①② 不直接适用。**待办**：① 核对 Java 的压测清库、清 etcd 脚本有没有别的「发过的号」要随库保留，比如节点号租约被清掉之后，还活着的旧进程会不会和新进程拿到同一个 worker、在同一毫秒发出同号；② 核对 Java 仓文档有没有照搬 `id_segment` 表的旧口径；③「永久身份号段」一行的 biz_tag 清单停在 7 个，主仓现为 18 个，顺手更新 | C++/Go 已改（未编译，交 Gemini 验证）；Java 待核 |
+
+## 2026-12-07 组队实时语音分端架构（`ITeamVoiceChannel`：App/PC/标准 WebGL 走 LiveKit，微信走 `wx.joinVoIPChat`，抖音走 `tt.getRtcEngine()`，默认关闭 fail-closed）
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **① 协议与首审零拒审门禁**：`proto/team/team.proto` 增量追加 `TeamView.voice_supported = 23` 与 `rpc RequestTeamVoiceToken`（`604=ClientPlayerTeamRequestTeamVoiceToken`），服务端默认 `Team.Voice.Enabled = false`（fail-closed）；密钥仅经环境变量注入、绝不落盘或打印日志。<br>**② 三端原生分流（不跨小游戏↔App 桥接）**：PC / iOS / Android / 标准 WebGL 签发 LiveKit HS256 JWT（`canPublish/canSubscribe` 绑定 `teamId + membershipEpoch`）并在离队/踢人/解散后异步调用 LiveKit Twirp `RemoveParticipant`/`DeleteRoom`；微信小游戏通过一次性 `wx.login()` code 换取 `session_key`（不落库不打日志）按官方规则计算 `HMAC-SHA256` 签名供 `wx.joinVoIPChat`；抖音小游戏签发火山引擎 RTC `001` AccessToken 供 `tt.getRtcEngine()`。<br>**③ 客户端极薄抽象与护栏**：Unity 抽离 `ITeamVoiceChannel`，默认关闭 LiveKit SDK 宏并整块隐藏语音条（`SetActive(false)`），`MinigameVoice.jslib` 严格按 `tt` 先于 `wx` 探测宿主，`TeamVoiceClient` 校验 `(teamId, membershipEpoch, generation)` 并在被踢/解散/切队/断线自动离房、切后台自动静音，`TeamVoiceStrings` 支持中/英热切零 CJK 泄露，`TeamVoiceBuildGuard` 拦截未显式开启时的 iOS/Android 麦克风权限残留。 | **设计与协议**：落盘 `docs/design/team-voice-channel.md` 并同步 `docs/README.md`；更新 `proto/team/team.proto` 并执行 `dev_tools.ps1 -Command proto-gen-run`（分配 `604`）。<br>**Go 权威端（`go/match`）与本地 LiveKit**：新增 `TeamVoiceConf`（`config.go`）、`voice*.go` 及 `voice_test.go` / `team_voice_conf_test.go`，接入 `server.go` / `party.go` / `service.go` / `notify.go`，补齐 `go/match/etc/match_service.yaml` 默认关闭配置块与 `deploy/docker-compose.livekit.yml` 本地联调 SFU；验证：`go test -count=1 ./internal/config/... ./internal/team/...` **ALL PASS**。<br>**Unity 客户端**：同步协议与 `MessageIds.cs`（208 项）/`RpcGuard.cs`，新增 `ITeamVoiceChannel` / `NullTeamVoiceChannel` / `LiveKitTeamVoiceChannel` / `MinigameVoiceBridges` / `MinigameVoice.jslib` / `TeamVoiceChannelFactory` / `TeamVoiceClient` / `TeamVoiceStrings` / `TeamVoiceBuildGuard` / `TeamVoiceClientTests` 并接入 `TeamUiRoot` / `TeamHudPanel` / `TeamWindow`（大窗与侧栏双入口，关闭时 `SetActive(false)` 零像素侵入）；验证：`client_compile_check.ps1` **869/869 0 错**、Editor `TeamVoiceBuildGuard.cs` 编译 **0 错**、`run_localization_tests.ps1` **30/30 PASS**、离线 NUnit `TeamVoiceClientTests` + `TeamProtocolCompatibilityTests` **13/13 PASS**。 | **Java 已对齐**：同步 `game-proto`（`team.proto` + `604`），`TeamVoiceIssuer` 支持 `fromEnvironment` 仅从环境变量读取密钥、默认 JDK `HttpClient` 微信 `jscode2session` 交换与 LiveKit Twirp 异步撤权，接入 `TeamConfiguration` / `application.yaml` / `TeamMethods` / `TeamDispatcher` / `TeamService`（含 `voice_supported` 透传与离队/解散撤权）并更新 `TeamDispatcherTest`（16 个 C2S）；Maven `game-team` 定向单测 **39/39 PASS**（`TeamDispatcherTest` 12 + `TeamConfigurationTest` 8 + `TeamPropertiesTest` 4 + `TeamViewsTest` 10 + `TeamVoiceIssuerTest` 5）。<br>**Python 已对齐**：同步 `team.proto` 与 `604`（保留 `10000..10002=Monopoly*`）并重跑 `tools/build_protocol.py`，`team_voice.py` 支持 `TeamVoiceConfig.from_env()`、默认 `jscode2session` 与 LiveKit Twirp 异步撤权，接入 `team_service.py`（`asyncio.to_thread` 非阻塞签发与退队/解散后台撤权）；`.venv` `pytest` 组队与语音全套件 **42/42 PASS**。 | 已对齐（四仓协议、Go/Java/Python 签发/环境变量装配/LiveKit 撤权与 Unity 编译/本地化/纯 C# 单测全绿；LiveKit 实服连通、微信/抖音真机麦克风联调与 Unity PlayMode 视觉复核留待配置真实凭证后执行；未执行 `git commit` / `git push`） |
+
+## 2026-12-07 万法同源 · 技能克隆模式（镜像百法 / 暗弈共池 / 万法归一，配表 `v159`，`skill.pb`/`dungeon.pb`/`playmode.pb` 四仓逐字节一致）
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **① 三套开局投票子模式**：`SKILL_CLONE_GLOBAL_SET(1)` **镜像百法**（25s 盲投、每人 `1..4` 顺位提名、亮牌取全场 Top 4、16 回合）、`SKILL_CLONE_TEAM_SPLIT(2)` **暗弈共池**（25s 队内盲投、每人 `1..2` 顺位、A 队 Top 2 ∪ B 队 Top 2 去重合并共享池、16 回合）、`SKILL_CLONE_SINGLE_SKILL(3)` **万法归一**（20s 盲投唯一 1 招、12 回合、**急律**存储冷却压缩 `min(raw,2)` 使回合末 `<=1` 且法力减半 `cost/2`）。<br>**② 纯公平娱乐镜像规则**：强制 `use_free_preset=true`、`season_id=0`（零 Elo）、纯人物禁灵宠、双攻镜像统一（`patk=matk=max(patk,matk)`）、零阵法/零赛季印、保留玩家外观与技能特效皮肤；全员固定追加保底回蓝 `10015`（不混入亮牌 `cloned_skill_ids`），子模式 1/2 零伤害防僵局兜底自动补齐 `10002`。<br>**③ 双入口与合规门禁**：公开匹配入口 `MATCH_MODE_SKILL_CLONE(13)`（`Dungeon 116/117/118`、`boss_trial_kind 15/16/17`、`PlayMode 302/303/304`、`allowed_team_sizes=[1,3]`，支持单排与组队，私密观战 + 录回放 + 复用模式 8 成长/材料/游历手记额度）+ 《道友切磋坊》1V1 自定义规则入口（`CustomDuelRules.skill_clone_rule`，与禁招/不服再战互斥）；引擎与匹配双侧 fail-closed 拦截携带灵宠/非免费预设/正式排位冲突。 | **策划与配表**：落盘 `docs/planning/battle-skill-clone-mode-v1.md`；更新 `skill_table.proto`（`clone_pool_mask=64`）、`dungeon_table.proto`、`playmode_table.proto` 与 `match_service.proto` / `battle_data.proto` / `player_battle.proto`；`battle_skill_clone_xlsx_patch.py` 更新 `Skill.xlsx`（通用池 90 / 单技池 40，非赛季常驻 50 / 20）、`Dungeon.xlsx`（116..118）、`PlayMode.xlsx`（302..304），导表 `v159`（84 表）与 `proto-gen-run` 全通。<br>**C++ / Go**：更新 `turn_battle_constants.h` / `battle_data_provider.h` / `table_battle_data_provider.{h,cpp}` / `turn_battle_engine.{h,cpp}` / `configured_battle_effects.cpp` / `battle_room_manager.cpp` / `player_battle.cpp` / `battle_progression_rules.h` / `player_equipment_material_reward.cpp` / `player_travel_pass.cpp` 与 `go/match`；验证：`turn_battle_engine_test.exe` 定向 **28/28 PASS**（SkillClone 4 + TableBattleDataProvider 3 + RankedBattle 20 + ClassSkillEngine 1；1 项无关历史用例 `ModernSkillCatalogTest` 95 vs 106）、`battle_room_manager.cpp` 单 TU `ClCompile` **0 错**（`scene.vcxproj` 整体编译被并发窗口 `gain_block_service.h: TX_GUILD_EMBLEM_REFUND` 阻塞，未触碰）、Go `match` `internal/{catalog,config,logic}` **ALL PASS**、两项 C++ 静态门禁 **26/26 OK**。<br>**Unity 客户端**：同步表/协议/消息号，更新 `BattleClient` / `BattleMatchEntryClient` / `BattleReportClient` / `BattleSkillBanModels` / `CoreGameplayLoop{Models,Client}` / `WuxingExpansionModels` / `CustomDuelChallengePanel` / `BattleChallengePopup` / `SeasonRotationPanel`（右侧无重叠三模式 + 1V1/3V3 入口条）/ `BattleScreen`（复用战前禁选面板支持 4 槽投票与无红叉亮牌）及 `BattleSkillBanTests`；验证：`client_compile_check.ps1` 主工程与 `MmorpgClient.Tests.EditMode.Battle.csproj` 均 **862/862 0 错**。 | **Java 已对齐**：`ContractSync` 同步 `proto=152 / schema=84 / data=84`，更新 `game-battle-engine`（含 `SkillCloneBattleEngineTest`）、`game-battle`（含战后刷新回放 `actor_builds`）、`game-match`（`MatchModes`/`RankedTables`/`ChallengeService`/`GatherPipeline`/`TeamAssignment`/`GlobalMatch{Service,Store}`/回放与观战策略）、`game-scene`（禁宠禁阵法/成长/材料/游历手记）；Maven 构建 `game-proto`/`game-table`/`game-battle-engine`/`game-match`/`game-scene`/`game-battle` **BUILD SUCCESS**，定向单测 **135/135 PASS**（`game-battle-engine` 19 + `game-match` 90 + `game-scene` 18 + `game-battle` 8）。<br>**Python 已对齐**：同步 3 份 `.proto` 与 `schema.pb`、`v159` 3 表与 `_table_descriptors.pb`（JSON/PB 双加载通过，指纹 `c87b2e05519dd9fe7e7a2f39600643a6`），更新 `battle_tables.py` / `battle_dropin_effects.py` / `battle_skills.py` / `battle.py` / `match/{model,spectate_chat,match_service,team_service,gather,store}.py` / `nodes/{scene_battle,scene_attributes,scene_travel_pass,battle_settlement}.py` 并新增 `tests/test_skill_clone_mode.py`；`.venv` `pytest` 定向 6 文件 **36/36 PASS**。<br>**四仓表一致性**：`skill.pb`（`f4407a19cc9d39a9`）、`dungeon.pb`（`e217347a136aabad`）、`playmode.pb`（`9a3dab3d9ae39392`）四仓逐字节一致。 | 已对齐（四仓代码/协议/配表与定向单测全绿；仅 C++ `scene.vcxproj` 整体链接待并发窗口补齐 `TX_GUILD_EMBLEM_REFUND`、Unity PlayMode 视觉目测与端到端实机联调待编辑器内执行；未执行 `git commit` / `git push`） |
+
+## 2026-12-07 经济「官方 95% : 工作室/玩家 5%」与「时间保值」四仓升级（`EquipEnhance`/`Item`/`SpiritShopGoods` 同步，`pb` 四仓逐字节一致）
+
+| 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **① 高阶强化 `+11~+15` 双材 `7:3 → 95:5`**：保留 `+11..+15` 温和精进（总等价 `30/45/68/101/152 = 396`、`10%`+`20` 保底、0 掉级、0 银两），改为 `3002 百炼石` `1/2/3/5/8`（`19`，4.80%）+ `3421 天工淬灵符` `29/43/65/96/144`（`377`，95.20%）；`SpiritShopGoods` 新增 `207 百炼石补给包（60枚绑定 / 60 灵石）`。<br>**② 战斗材料全绑定自用 & 轻享卡脱钩搬砖**：阶段一 `660` 与阶段二 `150/周`（4 周滚存 `600`）全部 100% 绑定自用（`TradableLifetimeLimit = 0`、`addTradable = 0`）；`AfkPassInfo.stage2_tradable_enabled` 恒为 `false`（轻享卡纯便利零数值）；`trade.yaml` 保持 `Rmb.Enabled: false`（fail-closed），自由银两集市天然收敛于 ≤5%（野生灵宠/宗师原子代工/常规技能书）。<br>**③ 7 套三合一共享流派席位由按月租用升级为单套永久买断**：复用 `RentSkillLoadoutSlots` 零协议破坏，`UnitPrice = 60` 真实灵石、`PeriodDays = 0`、`MaxRemainingDays = 0`、`ExpiresAtSec = 0`（永不过期、永不锁槽、仅补新增套数差额），保留 2 免 + 85 级 +1 免 + 轻享卡 +2 席。<br>**④ 客户端体验防焦虑**：首套 4 件 V1 `+10`（`equip_kind 11..14`）齐备前（或二阶段/已持有 `>+10` V1 装前），Unity 前端隐藏 `+11~+15` 强化展示与百宝阁 `205/206/207`；阶段二快捷按钮改为 `1:19`；流派扩容弹窗隐藏租期档位。 | **策划与配表**：落盘 `docs/planning/economy-95to5-time-value-v1.md`，更新 `project-vision.md` 等 6 份文档与 `docs/README.md`（`gen_docs_index.py --check` **OK**）；`economy_95to5_time_value_xlsx_patch.py` 更新 3 张数据表与 4 张双语本地化表，`dev.bat export` **Deploy 18/18 OK**（`9688 UiText / 625 Tip / 1808 TableText` 双语 100% 覆盖）。<br>**C++ / Go**：更新 `skill_loadout_rules.h` / `player_skill.cpp` / `player_equip_loadout.cpp` / `player_equipment_material_reward.{h,cpp}` / `afk_pass.cpp` / `player_equip.cpp` / `go/trade/etc/trade.yaml` 及 8 份 C++ 单测；验证：英文日志检查 **PASS**、两项 C++ 静态门禁 **26/26 OK**、Go `shared/generated/table` + `trade/internal/{config,logic}` **ALL PASS**、本轮 5 个生产 `.cpp` 与单测 TU MSVC `ClCompile` **0 错**（`scene.vcxproj`/`bag_test.vcxproj` 整体链接被并发窗口未生成 `TX_GUILD_EMBLEM_REFUND` 阻塞，未触碰并发代码）。<br>**Unity 客户端**：更新 17 个生产 `.cs` 与 9 份 EditMode 测试（补齐首套 `+10` 前隐藏 `+11~+15` 及 `205/206/207`、永久买断、轻享卡脱钩、`1:19` 分配用例）；`sync_tables.ps1` 无漂移、`client_compile_check.ps1` **862/862 0 错**、全部 **214 份 EditMode 测试编译 0 错**、`run_localization_tests.ps1` **30/30 PASS**、离线 NUnit 定向 10 套件 **224/224 PASS**。 | **Java 已对齐**（提交 `277cb794`）：同步 `equipenhance.pb`/`item.pb`/`spiritshopgoods.pb`，更新 `SkillLoadoutRules` / `PlayerClientRequestLedger` / `EquipmentCraftService` / `AfkPassService` 及 5 份单测；Maven 定向 6 套件（`EnhancePityAndMaterialLedgerTest`、`SkillLoadoutTest`、`SpiritShopFeatureAndServiceTest`、`RankedPresetRulesTest`、`MysteryMerchantAndEquipmentCraftTest`、`*AfkPass*`）**29/29 PASS**。<br>**Python 已对齐**（提交 `94bc359`）：同步 3 表与 `manifest.json`，更新 `scene_stats.py` / `scene_skills.py` / `scene_equip_loadout.py` / `scene_afk_pass.py` / `scene_equip_craft.py` 及 5 份单测；`.venv` `pytest` 定向 7 文件 **36/36 PASS**。<br>**四仓表一致性**：`equipenhance.pb`（`7c6c95f0c7d1b181`）、`item.pb`（`063070758845ca24`）、`spiritshopgoods.pb`（`0f83ab8ba56a7301`）四仓逐字节一致。 | 已对齐（四仓实现与验收全绿；仅 C++ 整体链接待并发窗口补齐 `TX_GUILD_EMBLEM_REFUND`、Unity PlayMode 视觉目测待编辑器内确认；未执行 `git push`） |
+
 ## 2026-12-07 装备高阶强化 `+11~+15`（每级 +1% / 材料 ×1.5）与官方 7:3 双轨淬炼（`3421 天工淬灵符` + `3002 百炼石`，配表 `v156`）
 
 | 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |
@@ -2726,9 +2768,89 @@ Java 独立服通过 `tools/ContractSync.java` 从 C++ 当前权威源同步了�
 10. **帮会资产指令终结之后的提示（帮战三种指令、帮徽买断没扣成；不属数据覆盖，查找窗口顺带补）**：主仓 2026-12-05～07 落码，未编译、未复核。推送类型 `GuildChangeKind` 追加 17～20：帮徽买断后台终结且没扣成只告诉下单人（17）；追杀令托管扣到账 / 没扣成只告诉发布人（18 / 19，只扣到一部分也算没扣成、追杀令作废）；帮战入账（战后奖励、战功宝箱、灵脉分红、追杀赏金与本金退还）没有全部到账只告诉收款人（20），全部到账推 `DELIVERY_DONE`。帮战结算当场投递不打同步投递标记（没人拿着回包，照常推）；当场投递带插行时的租约令牌，回包只在这一次真的终结时报终态；发追杀令回包回读追杀令。追杀令本金退还（到期退回、撕单退发布人那一半）改用新交易类型 `TX_GUILD_BOUNTY_REFUND = 63`，scene `GUILD_CREDIT` 放行、不判获取封禁。主仓设计 `docs/design/guild-phase2/05-economy.md` §5.30.1、`docs/design/fair-monetization-v2-asset-seams.md` §1.6～§1.7。推送类型与交易类型是两版共享的客户端契约，Java 版的帮会终结回调、帮战当场投递与 scene 资产通道白名单按同一口径对齐。待做。
 11. **改派拒绝「发生在任何落点写之前」由场景管理按本次执行声明（加载链窗口观察，不属数据覆盖，只伤活性）**：主仓 2026-12-05 落码，未编译、未复核。`EnterSceneResponse` 新增 `rejected_before_placement_or_route = 7`，scene_manager 按本次执行有没有写过落点、推过路由置位；scene 读不到 Redis 时的盲踢与托管改派重发，要声明与拒绝码白名单同时成立才做，旧版不填按可能写过处理。主仓设计 `docs/design/scene-enter-chain-residuals.md` §15。proto 已变，Java 仓须用 `tools/ContractSync.java` 同步契约；Java 版有没有「读不到权威存储时凭拒绝应答盲踢 / 重发」的同类判定待核对。待做。
 12. **同节点重新登记在栅栏阶段被拒时取代更早世代的持有（同上）**：主仓 2026-12-07 落码，未编译、未复核。同一节点上已有实体时再入场，SQL 登记已确认更新世代、栅栏 CAS 阶段却被拒，原来旧实体原样留着（入场资格已不认它、栅栏原件已被撤销轮换，交接与释放标记都写不出）；现在本节点的更早实体按新退出原因 `admission_superseded` 退出（强制存盘、可写释放标记），在途的更早载入建不出实体。登记阶段被拒（结果未知）照旧留着旧实体。主仓设计同一文档 §16。Java 版若没有「SQL 登记 + 栅栏 CAS」两段入场则不适用，有的话照此对齐。待做。
+13. **选主与分布式锁的收尾（分区推演窗口 12-07，独立复核顺带查出，不属数据覆盖，只伤活性）**：主仓 2026-12-07 落码，未编译、未复核。取锁的 SETNX 结局不明（报错、超时、取消恰落在在途，或回「已存在」之后的属主核对报错）时，先按属主校验删掉这次自己可能写下的值，释放不跟已取消的请求上下文走；选主器的 `Stop` 落在一次竞选途中时，拿到锁也不上任，放锁后退出；登录账号锁的释放不跟请求上下文走。主仓设计 `docs/design/cross-zone-scene-travel.md` §11.8「竞选途中被叫停时放锁」与 `docs/design/infra-reconnect-overview.md` §4.1 R8 的 12-07 补记。Java 版选主与各类 Redis 锁（登录、建角、玩家锁、排队出队选主）获取失败时是否清理、停服让位是否有同样的竞态、释放是否跟着已取消的请求走，待核对。待做。
+14. **第 5 轮独立复核之后的改动（主仓 2026-12-07 落码，未编译、未运行）**：主仓 r2 文档 §3.13 末「独立复核（2026-12-07）」与 §5.0。官方订单（`r2-mall#2`、`r2-mall#3`、新编号 `r2-mall#4`）：等退款的官方合同 `official_refund` 不再停靠复查，改记 Cancelled 终局；付款有效、买家不持有、各腿都有结局的官方合同结 `official_refund`，四个入口同一判据；扣回回执新增 `REFUND_PENDING`（只限偶数修订号），商城在回执事务里建退款待办；商城官方订单人工单只留 `RETRY_DELIVERY`、`RETRY_REVERSAL`、`MARK_REVERSED`（主仓 `jubaozhai-market.md` §15.7.2～§15.7.4）。帮徽买断扣款到账时帮会已解散（`r2-guild#3`）：不再记 orphan 等人工补，同一事务记欠款、自动原额退回（事务发件箱），加告警（主仓 `fair-monetization-v2-asset-seams.md` §1.4、§1.5）。选角目录外观投影（`r2-ds#3`）：登录侧按删除名单挡人之前先按存档投影、重读目录；投影先不加锁比，只有不同才开写事务；写过之后失败回 `Aborted`、调用方升级重放；确定性失败不重试，重试日志节流（主仓 `role-appearance-directory-projection.md` §3.5、§6.4）。充值 SKU 不拒收待退款回执：充值包发不出去照常转退款（主仓 `payment-recharge.md` §8.2 第 9 条定为不做）。
 
 ### 2026-12-07 生产 TiDB 档的存档库数只能是 64（Java 待做）
 
 主仓 `tools/scripts/k8s_deploy.ps1` 的 `Resolve-PlayerStoreShards` 在 prod 的 TiDB 档只认 `-PlayerStoreShards 64`，和目录片数同一道闸；MySQL 档不钉。原因：存档库数 K 上线后不能改，它就是以后整库搬集群的单位数，也是写者闸门的个数。prod 给 1 也能上线的话，之后既加不了库也拆不了库，全地域的存盘还挤在一个闸门上（主仓 `docs/design/player-data-tidb-scaling-plan.md` §7.2 决定 1、`docs/design/horizontal-scale-logical-db.md` §8.4）。主仓 2026-12-07 落码，契约测试还没跑。
 
 Java 待做：`RegionalSaveDbRouter` 接进运行时和部署入口时，生产 TiDB 档同样只认 K=64，MySQL 档不钉。主仓核对时发现：`RegionalSaveDbRouter` 目前只有它自己的单测引用，存盘主链路没有用它。这和「全层水平扩展」一行的「已有等价」、「2026-11-10 存档库和区脱钩」一节的「A17a/A17b/A17c 完整收口」对不上，请 Java 侧核对后改状态。
+
+### 2026-12-07 闸门表按槽号哈希分区，预切过的常驻表禁止合并（Java 待做）
+
+主仓 2026-12-07 落码，未编译、未运行。主仓设计见 `docs/design/db-write-fencing-mysql.md`「2026-12-07 闸门表按槽号哈希分区」和 `docs/design/horizontal-scale-logical-db.md` §8.4。
+
+- **原因**：每笔写事务的第一把悲观锁是 `writer_slot` 的一行，TiDB 把它选作两阶段提交的主键。这张小表只有一个 Region，一个库的全部写事务都压在一个 leader 上，加 TiKV、搬集群都提不高。
+- **主仓做法**：
+  - 建表语句末尾加 `/*T! PARTITION BY HASH(slot) PARTITIONS 16 */`。MySQL 当注释；主键 `(writer_key, slot)` 含分区列，闸门语句不改。
+  - TiDB 上设 `ALTER TABLE writer_slot ATTRIBUTES 'merge_option=deny'`，先查 `information_schema.attributes`，设过就不发 DDL。
+  - 校验时在 TiDB 上核 `information_schema.partitions`：必须是 `HASH(slot)`、16 区，否则拒绝并提示删库重建。
+  - 搬库切换之前在目标上补设属性，因为 BR 与 TiCDC 都不带表属性。
+  - 预切过的 `player_store` 同样设 `merge_option=deny`；审计发件箱这类先插后删的队列表故意不设，禁止合并会让删空的 Region 越积越多。
+- **Java 待做**：
+  - `game-common/src/main/resources/db/game-route-authority-schema.sql` 的 `writer_slot` 照加分区注释；
+  - TiDB 档建库后设 `merge_option=deny`，`SqlWriterSlotCatalog` 或启动核对里补上分区形状核对；
+  - Java 侧的预切与搬库工具（如有）按同样规则处理表属性。
+  - Java 的闸门 SQL 都带 `writer_key` 和 `slot`，对分区透明，不用改。
+
+### 2026-12-07 帮战灵脉易主 / 追杀令结案 / 单次反杀播报，解散与破旗占灵脉的竞态（Java 待做）
+
+主仓 2026-12-07 落码，未生成、未编译、未运行。主仓设计 `docs/planning/guild-play-v2-implementation-plan.md`「灵脉易主与追杀令播报（2026-12-07）」。`proto/guild/guild.proto` 改了，是两版共享的客户端契约，Java 仓须用 `tools/ContractSync.java` 同步；客户端已按新契约改好，两版服务端发的播报口径要一致。
+
+1. **结算提交之后发三类播报**（`GuildWarAlertS2C`）：`LEYLINE_CAPTURED = 2`（破旗占领，推攻方帮与原占领帮全体成员）、新种类 `LEYLINE_RETURNED_UNOWNED = 9`（破旗却占不了：攻方帮已占着别座，或开战之后已解散；推同上）、`BOUNTY_RESOLVED = 4`（带新字段 `bounty_status = 17`：COMPLETED / TORN_BY_TARGET，带 `reward_silver`；推发单帮与本局攻守两帮）、新种类 `BOUNTY_COUNTER_KILL = 10`（目标反杀一名不同追兵、还没到撕单数，带新字段 `counter_kills = 18`、`counter_kill_tear = 19`；推同上）。判据只取这一次提交写回的旗势与追杀令去向，不在提交之后再读；对局幂等行保证同一局至多播一次，只由提交成功的副本发出。待做。
+2. **解散帮会在同一事务里释放它占着的灵脉、删守旗快照；结算破旗时锁攻方帮会行复核「攻方帮还在」，算旗势时已解散则破旗回归无主**（不变量：把灵脉判给某帮的写者先持有该帮的帮会行锁）。主仓原先是解散提交之后另跑两条语句、错误被丢弃，且与结算破旗有竞态，灵脉可能永远插着已解散帮的旗。Java 版若同样在事务外释放，照此改。待做。
+3. **发追杀令回包的撕单数取配表**（`GuildWarRule.bounty_counter_kill_tear`，未填默认 2），与结算同一口径。待做。
+
+### 2026-12-07 注销不等已完赛、只等结算的一局（Java 待做）
+
+主仓 2026-12-07 落码，未生成、未编译、未运行。主仓设计 `docs/design/account-deletion.md` §6.2「已完赛、只等结算的一局」、`docs/design/player-inbox-service.md` §6.2「已完赛、只等结算的 Battle 条目不挡删角」、`docs/design/cross-zone-matchmaking.md` 文末 2026-12-07 一节。只改服务端内部，客户端契约不变（tip `kPlayerInboxRoleRemoved` 已有；`match_authority.proto`、`player_inbox.proto` 只改注释）。
+
+问题：一局 COMPLETE 之后，参与者的匹配票停在 3、整队开战停在 4，要等本人的 Battle 结算在收件箱 APPLIED 之后才释放。注销冷静期与执行期玩家进不了游戏，结算永远执行不了：票、整队与收件箱的 Battle 条目一直挡删角，Battle 域运维又不许作废，注销永远完不成；整队关不了，队友也一直被挡。
+
+主仓的改法（Java 照此对齐）：
+1. 删角挂起判定（删角令牌，含申请时的试探）放行「已完赛、只等结算」：票 state 3 且这一局有 COMPLETE 终局；整队 launch 与成员行都是 4 且这一局有 COMPLETE；收件箱 Battle 结算域里还在 PENDING 的条目（与好友赠礼域同一份判据，也是收尾作废的范围）。NULL、未知状态、进行中的战斗照旧挡；过户照旧挡。
+2. 墓碑之后各自收尾、不互相等：收件箱把这些条目改 VOIDED、`finalized_by=ROLE_REMOVAL`（不退给任何人）；match 把他的票 3 → 4（行保留）。
+3. match 个人结算发件箱：收件箱答 VOIDED，或答 `kPlayerInboxRoleRemoved`（只在从没入箱的行上合法，已入箱的行得到它按收据不符重投），销成 `dispatch_state=3`、不再投，计数 `outcome=role_removed`。收件箱在墓碑之后对 Battle 原件按永久收据答 seq 与状态（核玩家、原修订号与内容；原账号已去标识），没有收据回 `kPlayerInboxRoleRemoved`、不建条目。
+4. 整队关单锁全员原件时认删角成员的墓碑（只此一处），票照旧要到 4（由他的收尾释放）才关。
+
+Java 待核：匹配票、整队开战、收件箱 Battle 条目（若有）与删角挂起判定是否有同样的「只等结算」挂起，有就照此对齐。待做。
+
+补充（同日，r5-asset 支线会话复核上面这批改动时查出并当场修）：5. 过户（非删角令牌）的挂起判定还要算「在途的个人结算」：match 个人结算发件行 `match_battle_settlement_source` 的 `dispatch_state=1`（还没入箱，或已入箱、发件箱还没确认 APPLIED）挡过户，删角放行（墓碑之后发件箱销成 3）；0 旧归档、2 已确认、3 随角色作废不挡，NULL 与未知状态两边都挡。原因：ABORT 的作废结算在 ABORT 里就把票放回 4，票挡不住这一段；过户之后原件核原主永远核不过，这一行永远投不出去、也销不了账。主仓给这张表加了 `(player_id,dispatch_state,battle_id)` 索引，并列入 match 启动核对的必需索引（`CheckCandidateIndexes`）。Java 待做。
+
+### 2026-12-07 入站会话接管：同一 gate 重连时 scene 关掉它的旧入站连接（Java 待做）
+
+主仓：scene 收到同一 gate 进程（同一 node_uuid）在新连接上的握手并登记成功时，当场 forceClose 这个 gate 此前还开着的入站连接（MQTT 3.1.1 [MQTT-3.1.4-2] 的会话接管）。原因：scene 的 loop 卡顿 ≥ 15s 时，gate 按链路心跳关掉旧连接、给在途请求回 1003、立即重连并在新连接上发同一会话更新的请求；scene 恢复后旧连接上积压的数据要很多轮才读完，与新连接的消息交错执行，同一会话里较早的「目标值 / 设置」类请求（加点、方案切换、设置项）和旧移动排到新的之后执行，盖掉新值。接管表按对端 uuid 记、与节点实体分开（实体可能先于连接销毁），只存弱引用，每次登记先摘掉已释放的项。旧连接没读完的积压随连接丢弃，这些消息 gate 都已按结果未知处理过；丢掉的断线 ExitGame 由 Login 断线租约 → player_locator → scene_manager 定向释放兜底。设计见主仓 `docs/design/muduo-rpc-channel.md` §22。
+
+Java 待核：Netty 节点链路（gate `SceneLink` 出站、scene `NodeLinkHandler` 入站）里，同一 gate 重连后 scene 是否会关掉它的旧入站 channel；不会就照此补：新链路就绪时按 gate 实例号关掉同一 gate 的旧入站 channel，旧 channel 上没读完的消息不再派发。待做。
+
+### 2026-12-07 帮战每场奖励对齐策划表、结算强一致与约战收官宽限（Java 待做）
+
+主仓 2026-12-07 落码，未生成、未编译、未运行。主仓设计 `docs/planning/guild-play-v2-implementation-plan.md`「帮战奖励数值对齐策划表（2026-12-07）」（数值表、查到的 23 个问题、一致性设计、没选的做法都在那里）。客户端契约变了：`proto/guild/guild.proto` 的 `GetGuildWarBattleResultResponse` 删从来没填过的材料三项、`reserved 7, 8, 9`；`data/localization/UiText_Ui.xlsx` 改 UI_GUILD_0154～0157、0159。Java 仓须用 `tools/ContractSync.java` 同步。
+
+1. **每场奖励按策划第 2 层奖励表**：真人胜 80 帮贡 / 3,000 银两 / 30 战功、每方 400 资金；负或平 35 / 1,200 / 12、150；踢守旗阵胜 40 / 1,500 / 12、150，负 0；终结连胜悬赏 3 / 5 / 8+ 三档（100 / 200 / 350 帮贡，3,000 / 6,000 / 10,000 银两，20 战功，200 资金；被终结的连胜须来自 ≥ 2 名不同对手）；破旗首功 120 / 5,000 / 50、800（只认打空敌帮战旗，无主灵脉的守卫旗不算）；追杀成功 100 帮贡 + 全部托管 + 25 战功、200 资金；反杀每次 80 / 3,000 / 20、150（撕单那一次也算，另拿一半托管；银两与托管份额合成一条领赏，占当日 5 次之一）。待做。
+2. **谁拿**：基础奖励每人一份，资金每方一份，且这一方有人拿到基础奖励才发；逃跑的什么都不拿；负 / 平要过防挂机门槛（≥ 3 回合、本人或宝宝 ≥ 2 个手动回合、有效战斗贡献，取战斗服冻结的本人结算原件，没有原件不给）；平局并入负档；额外奖励只给胜方首人（反杀给追杀目标），本人没逃跑才给，不吃递减与金脉 / 宿敌倍率；AI 局（守旗阵 / 灵脉守卫）不计连胜，AI 守住了不给守旗帮资金、不记建帮首胜。待做。
+3. **递减**：同对手按本局两名首人近 30 分钟里的交手场数（两帮之间双向查近期对局；主仓加了组合索引 `(attacker_guild_id, defender_guild_id, finished_at_ms)`）；同一座守旗阵（同攻方帮、同守方帮、同灵脉）前 6 场全额，之后 50% / 20% / 0%。待做。
+4. **结算强一致**：事务外读两方首人的个人态（保护截止、连胜数、连胜内不同对手数、上一名对手），锁住个人态时逐项比对，不符整笔重算——挡住同一段连胜被并发的两局各终结一次、同一对人的两局都按 100% 发；追杀令奖励与去向在同一事务入账；约战比分在结算事务里计（锁约战行，复核仍在进行，否则重算成非约战局）；只结算胜 / 负 / 平三种终局。待做。
+5. **约战收官宽限**：到点后 10 分钟内不收官（约战结束前打完、结果还在路上的对局照常计分），收官的条件带上读到的比分；宽限内面板不展示约战条，发战书冷却到收官时刻。Java 版的宽限按它自己结果消费重试链的总时长定。待做。
+6. **结算页按查看者本人给数**：参战者按参战名单定一方，没参战的只看本帮入账的资金；额外奖励与横幅只给胜方首人，数额为合计；`streak_after` 填查看者此刻的连胜；材料一行由客户端取同一局 `BattleEndS2C`，服务端不再填。`guild_war_battle` 新列 `jackpot_merit`。待做。
+
+### 2026-12-08 存档库内的发件箱片号要先打散，不能直接对 player_id 取模（Java 待做）
+
+主仓发现：存档库按 `player_id % 64` 落库，发件箱片号原来是 `player_id % 16`。16 整除 64，一个库里全部玩家的片号相同：每库只用到 1 片，转发并行度和 TiDB 写入尾巴都只剩 1。主仓改成 `Mix64(player_id) % 16`（splitmix64 终结函数，和收件箱分片同一个），见 `go/db/internal/playerstore/audit_outbox.go` 的 `AuditShardOf`。设计见主仓 `docs/design/player-audit-outbox.md` §3「片号为什么先打散」和 `docs/design/player-data-tidb-scaling-plan.md` §7.2 节末。规则：同一个 id 上叠两级分片时，第二级不能直接对 id 取模。主仓 2026-12-08 落码，未编译、未运行。
+
+Java 待做（`RegionalSaveDbRouter` 接进存盘主链路时一起改）：
+- `game-player-store` 的 `player_audit_outbox.shard` 是 `MOD(player_id, 64)`（`AuditOutboxEntry.shardOf`）。K=64 时一个存档库里全部行的片号都等于库号，每库只有一个转发单位。要改成先打散再取模。
+- 同表主键 `outbox_id` 是 `AUTO_INCREMENT`，另有索引 `idx_audit_outbox_created (created_ms)`，两条都是单调追加，在 TiDB 上各是一条写入尾巴。主仓的做法是聚簇主键 `(shard, kind, created_ms, player_id, record_id)` 加按片预切，可作参考。
+### 2026-12-09 玩家数据瘦身第一批（Java 待做）
+
+主仓按容量审计（`docs/design/player-data-capacity-and-slimming-audit.md` §7）落了第一批，Java 版对齐时一起做。项目未上线，改完全量清档，不做旧数据兼容：
+- **资产账本窗口 1024 → 256 位**：每条流的窗口 4 个 fixed64；MaxSpan = W/2 = 128、MaxPending = 16、同纪元跳号上限 = W。旧账本按新上限 fail-closed。GM 回收的到账证据上限变成每名玩家 768 条（3 条入账流 × 256），更早的走人工核。
+- **存档背包条目只存实例**：`ItemEntry` 只留 `pos = 4`、`bag_type = 5`、`instance = 15`，其余字段号 reserved；读档遇到没有实例的条目打 ERROR 丢弃，不按投影字段还原。客户端协议与资产指令里的 `AssetItemInstance` 不变。
+- **审计快照只在会话边界拍**：LOGIN 只在首登 / 顶号 / 重连进场拍；LOGOUT 在换图换线改派、场景排空、身份冲突疏散时不拍，其余离场照拍。快照保留 14 天；流水仍是 180 天。
+- **收件箱终态载荷**：终态（APPLIED / REJECTED / VOIDED）满 14 天把 `payload` 置空，行与摘要留作收据；重投判重与 Battle 收据查询只核摘要。按片分给各副本。
+- **邮件**：过期清理出厂 `delete`；终态附件资产指令（APPLIED / REJECTED / ABANDONED）满 30 天删，PENDING、MANUAL 永不删。
+- **匹配**：
+  - 个人结算原件在落到终态（已入账 / 随角色作废）的同一条语句里清空，只留摘要。
+  - 已发布的 COMPLETE 整局原件满 30 天清空；可签发试炼约战帖的局（PVE 胜局里有带试炼志条目的胜者）原件保留。
+  - 同一局终局重放只核摘要。
