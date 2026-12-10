@@ -46,12 +46,12 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP01007_FOLDER = "map01007/pc01007-hd8x-2048-20261202";
     static final String MAP08000_FOLDER = "map08000/pc08000-taiji-hd4x-20261202";
     static final String MAP08200_FOLDER = "map08200/pc08200-hd4x-20261202";
-    static final String MAP09000_FOLDER = "map09000/historical-shoreline-v006";
+    static final String MAP09000_FOLDER = "map09000/pc09000-shoreline-v006-runtime2048-20261204";
     static final String MAP15000_FOLDER = "map15000/pc15000-spring-393-7680x9192-20261202";
     static final String MAP19000_FOLDER = "map19000/pc19000-hd4x-20261202-v001";
     static final String MAP23007_FOLDER = "map23007/pc23007-hd4x-v003-495-492";
     static final String YUNQI_ISLAND_FOLDER = "yunqi-island/yunqi-island-hd8x-20261127";
-    static final String MAIN_GUIYUAN_FOLDER = "main/guiyuan-rebuild-20261127";
+    static final String MAIN_GUIYUAN_FOLDER = "main/rebuild-20261204-hd4x-pure-q";
     static final String TAIXUAN_TEMPLE_FOLDER = "taixuan-temple/taixuan-temple-dual-20261127-v001";
     static final String MAP02000_FOLDER = "map02000/map09-02000-1to1-20261204";
     static final String MAP04000_FOLDER = "map04000/pc04000-hd4x-20261202-v001";
@@ -62,7 +62,7 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP23000_FOLDER = "map23000/pc23000-hd-20261202-v003";
     static final String MAP11000_FOLDER = "map11000/map03-festivals-v001";
     static final String WULONG_CAVERN_FOLDER = "wulong-cavern/map20-wulong-hd-20261202-v003";
-    static final String MAP01000_FOLDER = "map01000/pc01000-lowland-hd16x-20261202";
+    static final String MAP01000_FOLDER = "map01000/pc01000-lowland-near-detail-v2-20261204";
     static final String MAP50001_FOLDER = "map50001/pc50001-spring-hd4x-20261204-v004";
     static final String FENGHUANG_MOUNTAIN_FOLDER = "fenghuang-mountain/map04-fenghuang-hd8000-20261128";
     static final String MAP40140_FOLDER = "map40140/pc40140-hd4x-20261202";

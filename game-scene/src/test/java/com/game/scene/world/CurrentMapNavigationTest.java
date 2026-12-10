@@ -260,7 +260,9 @@ class CurrentMapNavigationTest {
                 navigationRoot(), CurrentMapNavigation.MAIN_GUIYUAN_FOLDER, 1);
         assertThat(guiyuan.isWalkable(guiyuan.spawn())).isTrue();
         assertThat(guiyuan.isWalkable(new Vec3(132.5, 35.0, 0))).isTrue();
+        assertThat(guiyuan.isWalkable(new Vec3(96.0, 208.0, 0))).isTrue();
         assertThat(guiyuan.isWalkable(new Vec3(140.625, 273.75, 0))).isTrue();
+        assertThat(guiyuan.isWalkable(new Vec3(122.5, 208.0, 0))).isFalse();
         assertThat(guiyuan.isWalkable(new Vec3(96.0, 56.0, 0))).isFalse();
         assertThat(guiyuan.isWalkable(new Vec3(72.0, 240.0, 0))).isFalse();
 
