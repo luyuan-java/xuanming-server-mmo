@@ -31,7 +31,6 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP10100_FOLDER = "map10100/pc10100-hd8-20261128";
     static final String XUANYUAN_TOMB_F2_FOLDER = "xuanyuan-tomb-f2/xuanyuan-tomb-f2-hd4x-20261202-v002";
     static final String HEFENG_WATER_PAVILION_FOLDER = "hefeng-water-pavilion/hefeng-water-pavilion-20261128-v002";
-    static final String XUANCHAO_MARSH_FOLDER = "xuanchao-marsh/xuanchao-marsh-20261128-v001";
     static final String TINGZHU_VILLAGE_FOLDER = "tingzhu-village/tingzhu-village-20261128-v001";
     static final String YUNYIN_ESTATE_FOLDER = "yunyin-estate/yunyin-estate-20261128-v001";
     static final String PALACE_GALLERY_FOLDER = "palace-gallery/palace-gallery-hd4-20261202-v001";
@@ -66,7 +65,6 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String MAP03000_FOLDER = "map03000/pc03000-festivals-hd8-20261205-v001";
     static final String MAP07000_FOLDER = "map07000/pc07000-hd4x-20261202";
     static final String MAP07001_FOLDER = "map07001/pc07001-festivals-20261123-v001";
-    static final String MAP33009_FOLDER = "map33009/pc33009-festivals-20261123-v001";
     static final String MAP41081_FOLDER = "map41081/pc41081-festivals-20261123-v001";
     static final String WATERFALL_TOWN_FOLDER = "waterfall-town/pc01000-map01-native-20261204";
     static final String WINDMOON_GARDEN_FOLDER = "windmoon-garden/pc07000-spring-255-20261203-v001";

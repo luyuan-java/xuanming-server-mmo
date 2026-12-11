@@ -118,12 +118,6 @@ class CurrentMapNavigationTest {
         assertThat(hefeng.isWalkable(new Vec3(123.75, 74.25, 0))).isTrue();
         assertThat(hefeng.isWalkable(new Vec3(102.25, 237.75, 0))).isFalse();
 
-        CurrentMapNavigation xuanchao = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.XUANCHAO_MARSH_FOLDER, 13);
-        assertThat(xuanchao.isWalkable(xuanchao.spawn())).isTrue();
-        assertThat(xuanchao.isWalkable(new Vec3(261.5, 186.5, 0))).isTrue();
-        assertThat(xuanchao.isWalkable(new Vec3(94.5, 227.5, 0))).isFalse();
-
         CurrentMapNavigation tingzhu = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.TINGZHU_VILLAGE_FOLDER, 14);
         assertThat(tingzhu.isWalkable(tingzhu.spawn())).isTrue();
@@ -394,14 +388,6 @@ class CurrentMapNavigationTest {
         assertThat(map07001.isWalkable(new Vec3(42.75, 183.25, 0))).isTrue();
         assertThat(map07001.isWalkable(new Vec3(68.75, 109.25, 0))).isFalse();
         assertThat(map07001.isWalkable(new Vec3(2.75, 189.25, 0))).isFalse();
-
-        CurrentMapNavigation map33009 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP33009_FOLDER, 33009);
-        assertThat(map33009.isWalkable(map33009.spawn())).isTrue();
-        assertThat(map33009.isWalkable(new Vec3(120.75, 71.25, 0))).isTrue();
-        assertThat(map33009.isWalkable(new Vec3(40.75, 133.25, 0))).isTrue();
-        assertThat(map33009.isWalkable(new Vec3(52.75, 93.25, 0))).isFalse();
-        assertThat(map33009.isWalkable(new Vec3(2.75, 157.25, 0))).isFalse();
 
         CurrentMapNavigation map41081 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP41081_FOLDER, 41081);
