@@ -2975,3 +2975,21 @@ Java 待做（接 12-10「上线后改不了的参数总表、三处金样」一
   - 客户端：`TournamentClient.DescribeTip` 对新码显示「角色达到 N 级才能参加群仙问道赛」（N 取总览里本季的 `min_level`），文案 `GAME_TOURNAMENT_0258` / `0259`。客户端两版共用，Java 版不用另改。
   - 冒烟：robot 新场景 `tournament-registration-smoke`、`tactical-puzzle-smoke`，`battle_smoke` 加单人 PvE 收益断言。场景打的是客户端契约，Java 版起服后可以直接拿来跑。
 - **Java 待做**：核对 Java 版的锦标赛建队、接受邀请有没有校验 `min_level`，没有就按同样的口径补（读已落盘的等级、事务外读、读不到就拒绝、回同一个 tip 码）；核对 Java 版残局与约战帖的 id 是不是在事务里发号，是就挪到事务前。
+
+### 2026-12-11 群仙问道赛开发期 GM「推进到下一阶段」与整季冒烟；孤队拿冠军档、淘汰赛到期裁决按快照判两处修正（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - 协议：`MatchService` 新增 `rpc GmAdvanceTournamentStage`。请求带调用方看到的 `season_id` 与 `expected_stage`，回包带推进之后的 `TournamentSeasonView`；没有新 tip 码。
+  - 语义：把赛季时钟拨到当前阶段的结束时刻（报名 → `qualifier_start_ms`，海选 → `knockout_start_ms`，淘汰 → `settle_start_ms`，展示 → `end_ms`），调定时推进的同一个入口，一次只走一步。（赛季号, 阶段）与现状不一致时回 `kMatchTournamentStageClosed` 和现状，不推进；推进之后没走动回内部错误。
+  - 放行：只在 dev / test 运行模式放行，生产 fail-closed，没有配置项能打开。gate 按消息号拦（GM 客户端消息清单现在 9 条），match 再按新环境变量 `MATCH_RUN_MODE` 拦一次，被拒回 `kFeatureUnavailable`。
+  - 两处结算修正：
+    - 全季只有 1 支已报名战队（不办淘汰赛）时，它原来按种子拿第 1 名（冠军档、冠军称号）。现在名次为 0，只按完赛场次发参与保底。
+    - 淘汰赛到期裁决原来按一次查出的快照逐个判，几轮同批到期时会跳过决赛或把刚晋级的一方判负。现在每场按事务内的最新行重读。
+  - 顺带订正文档：淘汰赛规模是不小于队数的最小 2 的幂（3 队 4 强、5 队 8 强），原注释和策划 2.2 写成「2..3 队 2 强、4..7 队 4 强」；代码没改。
+  - 冒烟：robot 新场景 `tournament-season-smoke`（推进赛季、两队海选、BO3 决赛、结算、领奖、助威、预测）；`tournament-registration-smoke` 不在报名期时改用这条 GM 推到下一个报名期。
+  - 见 C++ 仓 `docs/planning/season-team-tournament-v1.md` 第九节、`docs/design/smoke-only-defect-gates.md` §7 B「第三轮补齐」、`cpp/nodes/gate/SECURITY.md` §3。
+- **Java 待做**：
+  - `ContractSync` 同步新协议后，`game-match` 实现 `GmAdvanceTournamentStage`，语义同上（走 `TournamentSeasonDriver` 的同一个推进入口、一次一步、带期望阶段）。放行看 Java 版自己的运行模式开关，必须默认关闭、生产 fail-closed、不能靠配置打开；Java 网关的 GM 客户端消息清单同步加这个消息号。`MatchMethodsTest` 的方法数随之加一。
+  - 核对 `TournamentStore` / `TournamentRules` 有没有同样两处问题（孤队按种子拿第 1 名、到期裁决按快照），有就照改。
+  - 核对 Java 版的淘汰赛规模与 C++/Go 一致（取不小于队数的最小 2 的幂）。
+  - 两个锦标赛冒烟场景打的是客户端契约，Java 版有了这条 GM 之后可以直接拿来跑。
