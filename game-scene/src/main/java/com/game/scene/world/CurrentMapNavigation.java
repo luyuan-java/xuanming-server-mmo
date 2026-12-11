@@ -25,7 +25,6 @@ public final class CurrentMapNavigation implements SceneNavigation {
     static final String CANGLAN_FOLDER = "canglan-harbor/canglan-harbor-20261128-v001";
     static final String WATERWHEEL_FOLDER = "waterwheel-courtyard/waterwheel-hd8-20261128";
     static final String SUMMIT_SNOW_FOLDER = "summit-snow/pc18000-summit-hd8-20261128";
-    static final String LINGHE_FERRY_FOLDER = "linghe-ferry/linghe-ferry-20261128-v001";
     static final String XUANYUAN_TOMB_F1_FOLDER = "xuanyuan-tomb-f1/xuanyuan-tomb-f1-hd4x-20261202-v001";
     static final String MAP19002_FOLDER = "map19002/pc19002-hd8-20261128";
     static final String MAP08100_FOLDER = "map08100/pc08100-hd4x-20261202";

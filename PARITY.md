@@ -1,5 +1,27 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-11 Kafka 写入收口：命令分区对不上改为写入失败，broker 与客户端一律不自动建 topic（零协议改动）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| broker 关自动建 topic | 已做：C++ 仓 `deploy/docker-compose.yml`、`deploy/debug/compose.game.yml`、`deploy/k8s/manifests/infra/kafka.yaml` 设 `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`，C++ 客户端另设 `allow.auto.create.topics=false`；设计见 C++ 仓 `docs/design/control-plane-topic-partitioning-20260908.md` §10 | 早已关（`deploy/compose/infra.yaml`） | 已对齐 |
+| 命令 topic 分区对不上时写入失败（不再降级到哈希分区、回成功）；Go 命令生产者不自动建 | 已做：C++ 仓 `go/shared/kafkacmd/command_topic.go`，scene_manager 与 match 的命令 Writer | 没有按分区寻址的命令 topic，没有对应代码 | 不适用 |
+| C++ 资产获取异常告警 `anomaly_alert_topic` 补进预建清单（3 分区、7 天） | 已做 | `GainAnomalyDetector` 不发 Kafka，没有对应 topic | 不适用 |
+| 每个生产者发往的 topic 都有建立方（C++ 版从全部读写点往回盘点，找出靠自动建活着的 `anomaly_alert_topic`） | 已做，盘点表见上述设计 §10.2 | 未核：Java 各服务发往的 topic 是否都被启动自建（如 `AuditTopicInitializer`）覆盖。broker 已关，漏建的表现是发送失败，不会建坏 topic | Java TODO |
+
+## 2026-12-10 配表行 id 退役：台账 `retired=<id>` 拦复用、位序表必须声明 `(cfg_ids_permanent)`（零协议改动）
+
+| 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| 导表器：删行把台账这一行改成 `retired=<id>`，退役 id 回到表里整批不产出；带 `(cfg_bit_index)` 的表必须声明 `(cfg_ids_permanent)`，Mission、Reward 补上并建台账 | 已做：C++ 仓 `tools/data_table_exporter/core/{permanent_ids,schema_proto}.py`，设计见 C++ 仓 `docs/design/mixed-version-persist-field-protection.md` §13 第 10 条 | Java 不用改，用的是 C++ 仓导表器产出的配表。Python 版自带导表器 `src/xuanming/ops/table_exporter.py`（台账在它自己的 `_mapping/permanent_ids/`），还没有退役行和「位序表必须声明」这两条 | Python TODO |
+| 「克隆模式带宝宝要拒绝」用例改用现行宝宝种类 6 号绛铃，不再用已退役的 1 号（12-11） | 已改 `cpp/tests/turn_battle_engine_test/turn_battle_engine_test.cpp` | `game-battle-engine/src/test/java/com/game/battle/engine/SkillCloneBattleEngineTest.java:222` 的 `setPetTableId(1)` 改成 6 | Java TODO |
+
+## 2026-12-10 PvE 类玩家怪物 AI 升级与可选异步 LLM 慢脑导演（零 `.proto`/配表改动、100% 确定性回放、三后端全对齐）
+
+| 范围 | C++ / Go 权威版 | Java / Python 版 | 状态 |
+|---|---|---|---|
+| **① 本地 0 延迟确定性类玩家 PvE AI（三端同参数、零消耗主 RNG）**：升级既有 `HFSM + 共享行为树 + 定点效用打分`，新增 5 种性格画像（`Balanced / Assassin / Disruptor / Tactician / Berserker`，默认按 `monster_table_id` 与 `is_boss` 自动分派，跳过 NPC 孤立战/瑞兽/护卫救援/已挂 `team_scripts` 副本）、回合短期记忆反套路（后台奶妈仇恨、近回合伤害威胁衰减、反连防龟缩）、小队协同黑板（Boss 先手点名 + 防过度扎堆 + 防重叠控场）、集火黏性（上限 2 回合）、防技能机械复读、极残血斩杀加权（`<=18%` HP）与独立 `SplitMix64` Top-2 确定性微扰动（绝不跳过斩杀，不消耗战斗主 RNG）。环境变量 `MMORPG_PVE_MONSTER_AI_ENABLED` 默认开启。<br>**② 可选异步 LLM 慢脑导演（默认关闭，兼容本地 Ollama / 免费 OpenAI-compatible API）**：仅读取脱敏公开局势摘要，异步输出硬限幅权重补丁（`[-4000, +4000]`）、宏观姿态（`hunt_healer / burst_low_hp / disrupt_carry / fortify / pressure_all`）、`ttl_rounds ∈ [1, 5]` 与 UTF-8 码点安全清洗短喊话（`<=96 B`，不污染 `activeTelegraphs`）；经回合 epoch（`<= issued_round + 2`）与 Boss 阶段新鲜度校验后落位，过期记 `stale` 不触发熔断；内置并发信号量、连续失败/429 熔断器与半开单探、停机安全取消（零幽灵回调）及 Prometheus 指标 `battle_pve_llm_*`。环境变量 `MMORPG_PVE_LLM_*`（默认关闭）。<br>设计：`xuanming-server-mmo-cpp/docs/design/pve-humanlike-ai-and-slow-brain.md`。 | **C++ 已实现并验证**：`cpp/libs/services/battle/system/dungeon_monster_ai.{h,cpp}`、`turn_battle_engine.{h,cpp}`、`cpp/nodes/battle/logic/pve_llm_director.{h,cpp}`（单 EventLoop + `muduo::net::TcpClient` + BoringSSL `BIO_s_mem` + `boost::cobalt` 协程，零额外线程）、`battle_room_manager.{h,cpp}`、`main.cpp` 及 2 份单测。MSBuild `Debug\|x64` 全编通过；`turn_battle_engine_test.exe`（`DungeonMonsterAiTest.*:*CombatAi*:BattleScript*`）**36/36 PASS**；`rpc_controller_test.exe`（`PveLlmDirectorTest.*:*Battle*:*Observer*:*Spectate*` 含 Destroy-Before-Callback 与回环端到端）**150/150 PASS**；5 项静态门禁（无裸指针/无裸捕获/零新线程/无直连表/英文日志）全绿。 | **Java 21 已对齐并验证**：`DungeonMonsterAi.java`、`BattleScriptEvaluator.java`、`TurnBattleEngine.java`、`DungeonMonsterAiTest.java`、`PveLlmDirector.java`（JDK 21 `HttpClient.sendAsync` + `BattleScheduler.execute` 回切逻辑线程）、`BattleRoom.java`、`BattleRoomService{,Impl}.java`、`BattleNode.java`、`PveLlmDirectorTest.java`。Maven `game-battle-engine` 定向 **25/25 PASS**（含 `DungeonMonsterAiTest` 9/9）；`game-battle` `PveLlmDirectorTest` **6/6 PASS**（含真实回环 HTTP）及 `BattleNodeTest`/`room` 回归全绿（2 项既有 `BattleTacticalPrepRoomTest` 为工作区并发未提交改动所致）。<br>**Python 已对齐并验证**：`src/xuanming/nodes/battle_dropin_effects.py`、`pve_llm_director.py`（纯 stdlib `asyncio.open_connection` 零线程 HTTP/HTTPS）、`battle.py` 及 `tests/test_pve_humanlike_ai_and_llm_director.py`；`.venv` `pytest` 定向 4 文件 **29/29 PASS**（含真实 `asyncio` 回环端到端）。 | 已对齐（C++ / Java / Python 三后端实现、单测与静态门禁全绿；未执行 `git commit` / `git push`） |
+
 ## 2026-12-09 战斗技能禁用原因改由服务端逐技能回填（单一判定链）、被动清单只读下发、受控单位不等待不计空闲、封印对职业 / 旧技能生效
 
 | 范围 | C++ / Go 权威版 + Unity 客户端 | Java / Python 版 | 状态 |
@@ -10,7 +32,7 @@
 
 | 范围 | C++ / Go 权威版 | Java 版 | 状态 |
 |---|---|---|---|
-| scene 进程非正常退出（整机宕机、强杀）后整服重启，scene_manager 拿不到旧实例消失的时刻，GO-3 只能从玩家第一次进场景起算 20s 再入屏障；期间 EnterScene 回 17、login 推 3023，玩家要点几次才进得去。现在屏障起点取两者中早的一个：本副本观察到旧实例消失的时刻，以及同号现任实例在本副本镜像里连续在册的起点（同键、同 `CreateRevision`、同实例）。客户端契约不变 | 主仓 `go/scene_manager/internal/logic/owner_replaced.go`、`load_reporter.go`、`enter_hosted_placement.go`、`owner_replaced_test.go`；设计 `docs/design/cross-zone-scene-travel.md` §13.11 | GO-3 一行 2026-11-27 核为「已有等价」：Java 没有交接资格，也没有这道屏障，本条不直接适用。**待核**：Java 整服重启后，scene 进程非正常退出时在线的玩家第一次进场景，会不会被类似的等待（节点号租约、实例目录承接）挡住；有的话，按同一思路取最早的安全证据 | Go 已改（未编译、未测试，交 Gemini 验证）；Java 待核 |
+| scene 进程非正常退出（整机宕机、强杀）后整服重启，scene_manager 拿不到旧实例消失的时刻，GO-3 只能从玩家第一次进场景起算 20s 再入屏障；期间 EnterScene 回 17、login 推 3023，玩家要点几次才进得去。现在屏障起点取两者中早的一个：本副本观察到旧实例消失的时刻，以及同号现任实例在本副本镜像里连续在册的起点（同键、同 `CreateRevision`、同实例）。客户端契约不变。**2026-12-10 晚订正**：凭后一种证据放行之前，还要向 etcd 线性一致读证实镜像里那条注册仍在册、还是同一次存在；镜像会停住，停住期间节点号可能已经换过一轮，证实不了就只按前一种证据判 | 主仓 `go/scene_manager/internal/logic/owner_replaced.go`、`load_reporter.go`、`enter_hosted_placement.go`、`owner_replaced_test.go`，订正另改 `foreign_zone_registry.go`；设计 `docs/design/cross-zone-scene-travel.md` §13.11，事故复盘 `docs/ops/incident-local-restart-enter-scene-reentry-barrier-2026-12-09.md` §5.7 | GO-3 一行 2026-11-27 核为「已有等价」：Java 没有交接资格，也没有这道屏障，本条不直接适用。**待核**：Java 整服重启后，scene 进程非正常退出时在线的玩家第一次进场景，会不会被类似的等待（节点号租约、实例目录承接）挡住；有的话，按同一思路取最早的安全证据。12-10 晚的订正只涉及 scene_manager 的注册表镜像，Java 没有这份证据，不适用 | Go：12-09 的部分已随主仓 `17b25fe83` 提交，2026-12-10 三次整服重启实机生效；12-10 晚的订正已改（未提交、未编译、未测试，交 Gemini 验证）；Java 待核 |
 
 ## 2026-12-08 主城庆典「烟花与醒狮」V2（双零合规：0 概率 + 0 经济蹭包、6 档春节庆典、永久福气里程碑与归元城醒狮巡游，配表 `v160`，Java 第 35 代持久台账 `0035.schema`）
 
@@ -2854,3 +2876,102 @@ Java 待做（`RegionalSaveDbRouter` 接进存盘主链路时一起改）：
   - 个人结算原件在落到终态（已入账 / 随角色作废）的同一条语句里清空，只留摘要。
   - 已发布的 COMPLETE 整局原件满 30 天清空；可签发试炼约战帖的局（PVE 胜局里有带试炼志条目的胜者）原件保留。
   - 同一局终局重放只核摘要。
+
+**2026-12-10 补充（主仓同一份审计文档 §7.6、§9.1，未编译、未运行；Java 待做）**：
+- **建房原件随终局原件清**：成局表里的建房请求原件满 30 天清空，和终局原件在同一页里处置，先清建房原件、再处置终局行。只清终局已落定的成局；ABORT 的局同样留 30 天（要留给排查）。
+- **ABORT 终局行记落库时刻**：作废的局没有要发的结果，原来扫不到；主仓把落库时刻写进终局行的排期列，和 COMPLETE 局走同一个清理。
+- **请求收据的保留期**：入队意图、组队动作回执、玩家本人发起的点名成局意图（整队开战、单人开局、万象残局）、已关单的整队，终态满 30 天整行删。
+  - 前提是客户端那一半：客户端的原件从第一次落盘起只留 7 天（`mmorpg-client` 的 `DurableRequestFileStore.MatchRequestMaxAge`，两版共用同一个客户端，已改）。过期的 `request_id` 再来按新请求办，照常过准入。
+  - 只删终态行；记不清第一次落库时刻的行不删。
+  - 整队关单要把成员占用行和同主键的点名成局意图放在同一个事务里一起删，否则成员会被占用判定永久卡住，或同一请求重放永远报冲突。
+  - 由服务端业务发起的点名成局意图（帮会活动、赛事、瑞兽、帮战、生死状）和切磋不清；邀约表、发件判重收据不清。
+- **点名成局意图的类型号**：主仓统一成 1–8 的常量，万象残局从 7 改成 8（不再和天墉生死状共用），并把「谁发起、要不要核调用方会话」集中成两个判定。Java 版 `GlobalMatchStore` 里同样的豁免名单散在多处、互不一致（2026-12-10 grep 到 567、576、879、882 行，名单分别是 2/4/5、2/4/5/6、2/4、2/4），对齐时逐处核一遍；`TacticalPuzzleService` 用的类型号也要核。
+
+**2026-12-11 补充（主仓审计文档 §9.3–§9.5，未编译、未运行；Java 待做）**：
+- **已提交快照只留证据**：主仓 scene 每个在线玩家原来有三份整份存档，其中「最近一次确认提交」那份只被几处读来判断「已落盘」。现在只拷读者要的字段（资产账本、收件箱账本、待寄邮件、活跃账本、请求账本的两个提交水位、瑞兽领取回执、宠物身份、`player_id`）。Java 版若也留了整份的已提交副本，按同样的办法只留证据字段，名单集中一处并用单测钉住。
+- **删掉没人读的存档字段**（字段号写 `reserved`，不复用）：`PlayerProfileComp` 20、21（庆典周账本），`PlayerRenameOp` 6（改名发起时刻），`PlayerBattleResult` 44、45（本周战斗银两），`FestivalBeastPeriodProgress` 4、`FestivalBeastPermanentEligibility` 6，`TrialJournalSoloRecord` 2、`TrialJournalCoopRecord` 3，`TravelPassSeasonProgress` 8。
+  - 其中 `PlayerComp`、`PlayerBattleResultComp`、`PlayerTrialJournalComp` 在客户端的生成集合里，Java 同步协议时这几个字段会消失，要同时删掉 Java 里对它们的写入（2026-12-11 在本仓 grep 到引用：`CelebrationWeekStartMs`、`CelebrationBindGoldClaimed`、`BattleSilverWeekly*`、`AchievedAtMs` 等）。
+  - 其余是服务端内部存档，Java 版按自己的存档核一遍有没有同样只写不读的字段。
+  - 主仓留着 `BaseAttributesComp.stamina`：Java 战斗引擎里有它，存档里本来就是 0。
+- **表行数启动校验**：游历手记期次表超过 64 行、灵市限购商品超过 512 行或共享组超过 128 行时，主仓 scene 拒绝启动（玩家身上的记录到上限之后会静默拒收新期次、新商品）。Java 版加同样的启动校验。
+- **游历手记再补三处**（主仓审计文档 §9.3 末尾「同一次核实又修了三处」；未编译、未运行；Java、Python 待做）：
+  - **每期纪念键数**：一期的纪念键记满 64 个（`kMaxCosmeticsPerSeason`）之后，再领带键的档位永远领不到。主仓读表时数每期「档位 × 轨道」里带键的格子，超过 64 拒绝启动和热更。数格子、不数不同的键：领取位一次性，格子数就是玩家这一期键数的上界。
+  - **开卡附赠头像框**：轻享卡、季享卡开卡送的头像框，玩家附赠键已满 64 个、又没有这个框时，购卡在扣款前整单拒绝（`kAfkPassUnavailable`），零扣费；扣款之后记框的结果也要检查，不能吞掉。主仓原来是扣完款才记、记不进去静默丢框。
+  - **两张表的 id 钉死**：`TravelPassSeason`、`TravelPassTier` 加表级 `(cfg_ids_permanent)`（id 只增不删、退役 id 不复用，主仓导表器的台账拦住，两版共用这份表数据）；档位 id 必须等于 `pass_id × 100 + tier_index`（现有 60 行全部符合）。存档按期次 id 记进度、按序号记领取位，改序号或复用期次 id 会让领取位对到别的档上。Java 版在读表校验里加档位 id 规则。
+  - **`TravelPassSeasonProgress` 8 在 Java 仓的具体位置**（2026-12-11 grep）：`game-player-store` 的 `player_state.proto` 里的 `last_updated_at_ms`，`PlayerTravelPass.java` 复制它，`TravelPassService.java` 有 5 处写入，没有读者，一起删。
+  - **Python 版**（`xuanming-server-mmo-python` 的 `src/xuanming/nodes/scene_travel_pass.py`）：4 处写 `last_updated_at_ms`，同步协议时一起删；上面三处校验与预检照做。
+
+### 2026-12-10 上线后改不了的参数总表、三处金样（Java 待做）
+
+主仓整理了「上线后改不了的参数」总表（主仓 `docs/design/launch-irreversible-parameters.md`）：分片常量与分片函数、发号、账号与名字的键、每次部署必须照传的参数。每行写值与位置、为什么定死、谁守着（金样单测、部署闸、CHECK 约束、建池探针、落库记录）、真要改得做什么。同一次给发号计数器位布局（`TestCounterLayoutGolden`）、match 投榜来源片数（`TestRankSourceShardGolden`）和登录方式名（`TestAuthTypeNamesGolden`）补了字面金样，更正了审计发件箱片数的改动规则（换算法、加片不用清表，减片先排空）。主仓 2026-12-10 落码，未编译、未运行。不改客户端契约。
+
+Java 版的库表布局自己定，常量不必和主仓相同，但单向门同样要有表、有守卫。Java 待做：
+- 整理 Java 版自己的同一张表。起点（2026-12-10 在本仓 grep 到的）：`InboxShards.SHARD_COUNT = 64` 与 `mix64`（`game-common`）、`PlayerRouteAuthority.FENCE_SHARDS = 64`、`SqlWriterSlotCatalog.FENCE_SHARDS = 64`、`AuditTopicScalingPolicy.SHARD_COUNT = 16`、`AuditOutboxEntry.shardOf`（`game-player-store`），再加发号布局与打散、账号键前缀、名字归一化、存档库路由（`RegionalSaveDbRouter`）。
+- 每个单向门配一条字面金样：期望值写死，不引用被测常量。用被测常量拼期望值的单测不算守卫。
+- 按主仓总表 §7 的规则核一遍两级分片：第二级嵌在第一级的桶里时，不能直接对同一个 id 取模。12-08 那条的发件箱片号是已知的一处；TiDB 对整数列的哈希分区就是取模，也要算进去。
+- 两版必须相同的只有客户端契约：`auth_type` 名（`apple`、`google`、`wechat_minigame`、`douyin_minigame`、`passport` 等）、proto 字段号、tip 码。核对 Java 版的 `auth_type` 名与主仓一致。
+
+### 2026-12-10 闸门表分区数 16 → 64（Java 待做，并入 12-07「闸门表按槽号哈希分区」那条）
+
+主仓 2026-12-10 复核后改，未编译、未运行。主仓设计见 `docs/design/db-write-fencing-mysql.md`「2026-12-10 复核」。
+
+- **原因**：分区数上线后要停写重建表才能改。按王者量级的最坏估计，16 区时每个闸门 Region 贴着写预算假设的下沿。64 等于槽数，一个槽一个分区，已经是上限。
+- **主仓做法**：建表语句末尾是 `/*T! PARTITION BY HASH(slot) PARTITIONS 64 */`，校验核 64 区。已按 16 区建的 TiDB 库删库重建。
+- **Java 待做**：12-07 那条里的 16 一律按 64 做，其余不变。
+- 主仓同日给搬库工具 `dbmove` 的比对加了 TiDB 资源组参数。Java 版没有对应的搬库工具，不登记。
+
+### 2026-12-10 role_fence 在 TiDB 上预切并禁止合并（Java 待做）
+
+- C++/Go 版：`shared/rolefence.EnsureSchema` 建表后在 TiDB 上设 `merge_option=deny`，并把行数据和主键索引各按 i×2^59（i=1..15）切成 16 段（`authoritysql.PresplitByScatteredID`）；MySQL 上不做。原因和判定规则见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.4 第 3 条「2026-12-10 再更正」。
+- Java 版：未做。Java 侧的角色护栏副本表若同样是非聚簇主键加 `SHARD_ROW_ID_BITS`，建表后补同样三条语句。属于服务端内部实现，不涉及客户端契约。
+
+### 2026-12-11 上线后改不了的参数：静态守卫（Java 待做）
+
+主仓给「上线后改不了的参数」总表（主仓 `docs/design/launch-irreversible-parameters.md`）配了一条不用编译的静态守卫 `tools/scripts/check_launch_irreversible_parameters.py`：把总表每一行的值钉在源码文本上，核总表的行与守卫登记表一一对应、总表引用的文件和点名的单测都存在，CI 每次提交跑。总表的位置不再写行号，只写文件和符号名。主仓 2026-12-11 落码，Python 守卫已在本机跑过。不改客户端契约。
+
+Java 待做（接 12-10「上线后改不了的参数总表、三处金样」一条）：
+- 整理 Java 版的总表时，位置同样只写文件和符号名，不写行号。
+- 配同样的静态守卫：登记表里每条是（行号、文件、写死值的正则），核 Java 源码、SQL 脚本与部署清单；接进 Java 仓的 CI。
+- 理由同主仓：要编译才能跑的金样会淹在别的红里，部署清单与 SQL 里的值没有单测能钉。
+
+### 2026-12-11 本机起进程前先归档上一轮日志（Java 待做）
+
+- **主仓**（未运行，待 Gemini）：本机的 `go_services.ps1`、`cpp_nodes.ps1` 和 Linux 预发的 `deploy-staging.sh` 起每个实例之前，先把上一轮的日志挪进同目录的 `archive/<启动标识>/`，每个日志文件各留最近 20 代，从不覆盖已有归档。起因是重定向会清空同名文件，12-09 事故复盘时上一轮的日志已被冲掉。分析与没选的做法见主仓 `docs/ops/log-management.md`「上一轮的启动器日志」。
+- **Java 版的同类问题**：`tools/local/start-slice.sh`（第 416 行）与 `tools/local/battle-crash-window.sh`（第 215 行）的 `launch` 都用 `> "run/logs/$instance.log" 2>&1 &` 起进程，重启时上一轮的日志被清空。`battle-crash-window.sh` 第 613 行已经为被杀的那个进程手工另存了一份 `.before-kill.log`，其余情形没有。
+- **Java 待做**：两份脚本的 `launch` 在重定向之前归档同一路径，规则照主仓 `deploy-staging.sh` 的 `archive_previous_log`（按文件各留最近若干代、按最后写入时间排、已有同名归档时换带序号的目录）；`.before-kill.log` 那一段可以并进去。属于本机工具，不涉及客户端契约。
+
+### 2026-12-11 收件箱三张表在 TiDB 上预切并禁止合并；其余带 PRE_SPLIT_REGIONS 的表定了不补（Java 待做）
+
+- C++/Go 版：`player_inbox -migrate` 在 TiDB 上给 `player_inbox_stream`、`player_inbox_item`、`player_inbox_audit` 设 `merge_option=deny`，行数据按 i×2^59 切 16 段，主键、唯一键和每条普通索引按片号（0..63）每 4 片切一刀；MySQL 上不做。其余建表带 `SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4` 的表逐张定了不补。结论和依据见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.5。
+- C++/Go 版同日：`data_service -migrate` 对表齐全的库也重放 `writer_slot` 的禁止合并和流水库 `role_fence` 的禁止合并与预切（恢复、搬库之后表属性不跟着过去）。
+- Java 版：未做。Java 侧的收件箱三张表若同样以 `shard` 开头、非聚簇主键加 `SHARD_ROW_ID_BITS`，建表后补同样的语句；索引名以 Java 侧实际建出来的为准。迁移重跑时也要能重放表属性。属于服务端内部实现，不涉及客户端契约。
+- 合入时补记(2026-12-11 02:15):C++/Go 版同日把这几张表改成聚簇主键,上面「行数据按 i×2^59 切」改成按主键值切,见下一条。
+
+### 2026-12-11 主键一律聚簇、迁移时核主键布局；立即存盘不分级（Java 待做）
+
+- C++/Go 版：proto 声明的 72 张表去掉 `OptionTiDBNonclusteredPK`、`OptionTiDBShardRowIDBits`、`OptionTiDBPreSplitRegions`，9 条手写建表语句改成显式 `/*T![clustered_index] CLUSTERED */`，主键一律聚簇。迁移时在 TiDB 上读 `information_schema.TABLES.TIDB_PK_TYPE`，和期望不符就阻断（聚簇与非聚簇建表后不能互转，只能重建表）。预切改成按聚簇主键的值切，多列主键每个切点给全每一列，没有单独的主键索引可切。结论和依据见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.6。
+- C++/Go 版同日：立即存盘不按价值分级，货币、物品统一约 1 秒内提交，代码不动（C++ 仓 `docs/design/player-data-tidb-scaling-plan.md` §7.2 第 2 条）。
+- Java 版：未做。Java 侧在 TiDB 上建的表若有 `NONCLUSTERED` / `SHARD_ROW_ID_BITS` 写法，一律改成聚簇主键；迁移或启动时核 `TIDB_PK_TYPE`，不符就拒绝启动；预切（若有）按上面的切法。Java 侧若有同类的存盘合并窗口，保持统一口径、不按价值分级。属于服务端内部实现，不涉及客户端契约。
+
+### 2026-12-11 故障演练三个场景；只杀网关时清理窗口太长、战斗服立刻重启后死实例被反复选中（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - 演练脚本 `tools/scripts/fault_drill_scene_restart.ps1`、`fault_drill_battle_crash.ps1`、`fault_drill_gate_orphan_lease.ps1` 与机器人 `mode: fault-drill`：强杀场景服与 scene_manager 后第一次进场；建房前、中、后强杀战斗服，各再做一次同时重启 match；网关崩溃后在孤儿会话租约清理的那一刻重登。各给一个退出码，做法与判定见 C++ 仓 `docs/design/smoke-only-defect-gates.md` 第 7 节 C。
+  - `player_locator`：租约到期清理第一次请离场、持有节点还没放实体时，把重试从「认领超时 30 秒再等轮转」提前到 2 秒后。只杀网关时「清理中」原来持续 30~46 秒，login 只等 5 秒，重登仍收进入场景失败的提示。见 C++ 仓 `docs/design/location-release-binding.md` §19.8。
+  - `match`：建房前的能力查询失败也熔断该战斗服实例 30 秒。战斗服崩溃后立刻重启时，死实例的注册过期之前会被选点反复选中，能力查询失败只回队、不熔断，一局都开不出。见 C++ 仓 `docs/design/battle-instance-loss-early-abort.md` 第 9 节末尾。
+- **Java 待做**：核对 Java 版的定位服务与匹配服务有没有同样的两处问题（只有网关崩溃时，清理窗口是否远长于登录的等待；建房前探测战斗服失败时是否只回队、不熔断），有就按同样的思路改。Java 版的本机演练对照这三个场景补齐（Java 仓已有 `tools/local/battle-crash-window.sh`，它覆盖了哪些时点没有核对）。属于服务端内部实现与本机工具，不涉及客户端契约。
+
+### 2026-12-11 本机脚本认 PID 之前先核对进程身份（Java 待做）
+
+- **主仓**（未运行，待 Gemini）：`cpp_nodes.ps1`、`go_services.ps1` 的 `start`、`stop`、`status` 认 PID 文件里的号之前先核对进程是不是本实例（C++ 核可执行文件，Go 核可执行文件与本实例配置）。原因：重启之后同一个号可能已经发给了别的程序，`stop` 会把它杀掉。另外改成起一个进程写一次 PID 文件。说明见主仓 `docs/ops/run-directory.md`「PID 文件里的号不能直接信」。
+- **Java 版的同类问题**：`tools/local/start-slice.sh` 第 184–188 行用 `kill -0` 判断 `run/pids/*.pid` 里的进程是否还在，重启后号被别的程序重用，会误判「切片在跑」而拒绝启动。（`launch` 每起一个进程就写它的 `.pid`，「起一个记一个」Java 已经是对的。）
+- **Java 待做**：认 PID 之前核对进程的命令行就是本仓的 jar（Linux 读 `/proc/<pid>/cmdline`，Git Bash 下按 `/proc/<pid>/winpid` 查 Windows 进程的命令行）。属于本机工具，不涉及客户端契约。
+
+### 2026-12-11 群仙问道赛参赛等级在服务端校验；残局草稿与试炼约战帖的新 id 挪到事务外发号（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - 建队、接受邀请前查已落盘的角色等级，低于 `TournamentRule.min_level` 回新码 `MatchTournamentLevelTooLow`（`Tip.xlsx` 的 `//match_error` 段末，导表发号）；查不到等级就拒绝（fail-closed）；`min_level` ≤ 1 不查；拒绝邀请、邀请本身都不查。见 C++ 仓 `docs/planning/season-team-tournament-v1.md` 第八节。
+  - `SaveTacticalPuzzleDraft` 新建草稿、`CreateTrialChallengeCard` 新建约战帖：原来在持锁的 SQL 事务里调发号，号段用完时会 RPC 到 data_service；改成事务前发好号再传进存储层，被拒或幂等复用时这个号作废。见 C++ 仓 `docs/planning/tactical-puzzle-workshop-v1.md` 接口第 3 条、`docs/planning/trial-journal-v3-wild-bosses-vows-replay-share.md` `CreateTrialChallengeCard` 第 5 条。
+  - 客户端：`TournamentClient.DescribeTip` 对新码显示「角色达到 N 级才能参加群仙问道赛」（N 取总览里本季的 `min_level`），文案 `GAME_TOURNAMENT_0258` / `0259`。客户端两版共用，Java 版不用另改。
+  - 冒烟：robot 新场景 `tournament-registration-smoke`、`tactical-puzzle-smoke`，`battle_smoke` 加单人 PvE 收益断言。场景打的是客户端契约，Java 版起服后可以直接拿来跑。
+- **Java 待做**：核对 Java 版的锦标赛建队、接受邀请有没有校验 `min_level`，没有就按同样的口径补（读已落盘的等级、事务外读、读不到就拒绝、回同一个 tip 码）；核对 Java 版残局与约战帖的 id 是不是在事务里发号，是就挪到事务前。

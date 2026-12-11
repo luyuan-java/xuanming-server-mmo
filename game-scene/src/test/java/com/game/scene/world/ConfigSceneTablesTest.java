@@ -37,7 +37,6 @@ class ConfigSceneTablesTest {
         assertThat(tables.spawnPoint(3)).isEqualTo(new Vec3(152.0, 67.0, 0));
         assertThat(tables.spawnPoint(4)).isEqualTo(new Vec3(-65.1943359375, -83.6923828125, 0));
         assertThat(tables.spawnPoint(6).horizontalDistance(new Vec3(129.4218017965555, 23.110906512290242, 0))).isLessThan(1e-9);
-        assertThat(tables.spawnPoint(7).horizontalDistance(new Vec3(134.8682403564453, 56.667327880859375, 0))).isLessThan(1e-9);
         assertThat(tables.spawnPoint(10)).isEqualTo(new Vec3(55.0, 90.0, 0));
         assertThat(tables.spawnPoint(11)).isEqualTo(new Vec3(77.75, 93.75, 0));
         assertThat(tables.spawnPoint(12)).isEqualTo(new Vec3(70.25, 80.25, 0));
@@ -84,11 +83,11 @@ class ConfigSceneTablesTest {
         assertThat(tables.spawnPoint(41081)).isEqualTo(new Vec3(52.0, 66.0, 0));
         assertThat(tables.spawnPoint(50001)).isEqualTo(new Vec3(44.0, 68.0, 0));
         assertThat(tables.spawnPoint(60000)).isEqualTo(new Vec3(40.0, 70.0, 0));
-        for (int id : new int[] {1, 2, 3, 4, 6, 7, 10, 11, 12, 13, 14, 15, 16}) {
+        for (int id : new int[] {1, 2, 3, 4, 6, 10, 11, 12, 13, 14, 15, 16}) {
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
         }
-        assertThat(tables.worldSceneConfigIds()).doesNotContain(5, 8, 9, 26, 32, 8001, 11005, 19003);
+        assertThat(tables.worldSceneConfigIds()).doesNotContain(5, 7, 8, 9, 26, 32, 8001, 11005, 19003);
         assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 25, 27, 28, 29, 30, 31, 33, 34, 35, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000);
         for (int id : new int[] {22, 23, 24, 25, 27, 28, 29, 30, 31, 33, 34, 35, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 33009, 40140, 41081, 50001, 60000}) {
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
@@ -96,7 +95,7 @@ class ConfigSceneTablesTest {
             assertThat(tables.navigation(id)).isNotSameAs(tables.navigation(4));
         }
         assertThat(tables.navigation(1)).isNotSameAs(tables.navigation(4));
-        for (int id : new int[] {6, 7, 10, 11, 12, 13, 14, 15, 16}) {
+        for (int id : new int[] {6, 10, 11, 12, 13, 14, 15, 16}) {
             assertThat(tables.navigation(id)).isNotSameAs(tables.navigation(4));
         }
         assertThat(tables.navigation(17)).isSameAs(SceneNavigation.NONE);
@@ -154,20 +153,7 @@ class ConfigSceneTablesTest {
         assertThat(summit.isWalkable(new Vec3(184.21875, 300.78125, 0))).isFalse(); // 右侧填充边
         assertThat(summit.isWalkable(new Vec3(3.359375, 140.625, 0))).isFalse();    // 底部填充边
 
-        CurrentMapNavigation linghe = (CurrentMapNavigation) tables.navigation(7);
-        assertThat(linghe.spawn().horizontalDistance(tables.spawnPoint(7))).isLessThan(1e-9);
         Vec3 legacyPlaceholderSpawn = new Vec3(58.5, 222.5, 0);
-        assertThat(linghe.isWalkable(legacyPlaceholderSpawn)).isFalse();
-        assertThat(linghe.trace(legacyPlaceholderSpawn, linghe.spawn())).isEqualTo(new SceneNavigation.Move(linghe.spawn(), true));
-        assertThat(linghe.isWalkable(new Vec3(240.26947021484375, 170.00198364257812, 0))).isTrue();  // 主木桥桥面
-        assertThat(linghe.isWalkable(new Vec3(270.8698272705078, 279.9365997314453, 0))).isTrue();    // 东主屋月台
-        assertThat(linghe.isWalkable(new Vec3(155.2684783935547, 129.20150756835938, 0))).isTrue();   // 西渡口栈桥
-        assertThat(linghe.isWalkable(new Vec3(173.68535995483398, 248.20289611816406, 0))).isTrue();  // 东渡口栈桥
-        assertThat(linghe.isWalkable(new Vec3(323.00376892089844, 164.3352508544922, 0))).isFalse();  // 河道水域
-        assertThat(linghe.isWalkable(new Vec3(156.40182495117188, 173.4020233154297, 0))).isFalse();  // 系泊乌篷船
-        assertThat(linghe.isWalkable(new Vec3(204.00238037109375, 344.0840148925781, 0))).isFalse();  // 右侧填充边
-        assertThat(linghe.isWalkable(new Vec3(-28.333663940429688, 170.00198364257812, 0))).isFalse();// 底部填充边
-
         CurrentMapNavigation xuanyuan = (CurrentMapNavigation) tables.navigation(10);
         assertThat(xuanyuan.spawn()).isEqualTo(tables.spawnPoint(10));
         assertThat(xuanyuan.isWalkable(legacyPlaceholderSpawn)).isFalse();
