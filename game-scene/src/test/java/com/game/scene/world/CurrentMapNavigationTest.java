@@ -29,12 +29,6 @@ class CurrentMapNavigationTest {
 
     @Test
     void 新版三张正式主世界导航可加载且出生点与外域阻挡一致() {
-        CurrentMapNavigation bajing = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.BAJING_FOLDER, 2);
-        assertThat(bajing.isWalkable(bajing.spawn())).isTrue();
-        assertThat(bajing.isWalkable(new Vec3(200.41666666666666, 166.66666666666669, 0))).isTrue();
-        assertThat(bajing.isWalkable(new Vec3(198.33333333333334, -12.5, 0))).isFalse();
-
         CurrentMapNavigation yuexi = CurrentMapNavigation.loadYuexi(navigationRoot());
         assertThat(yuexi.isWalkable(yuexi.spawn())).isTrue();
         assertThat(yuexi.isWalkable(new Vec3(Double.NaN, 100, 0))).isFalse();

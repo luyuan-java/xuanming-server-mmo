@@ -33,7 +33,6 @@ class ConfigSceneTablesTest {
     void 首登主世界与当前地图出生点一致() {
         assertThat(tables.worldSceneConfigIds()).first().isEqualTo(1);
         assertThat(tables.spawnPoint(1)).isEqualTo(new Vec3(64.0, 150.0, 0));
-        assertThat(tables.spawnPoint(2).horizontalDistance(new Vec3(70.0, 205.0, 0))).isLessThan(1e-9);
         assertThat(tables.spawnPoint(3)).isEqualTo(new Vec3(152.0, 67.0, 0));
         assertThat(tables.spawnPoint(4)).isEqualTo(new Vec3(-65.1943359375, -83.6923828125, 0));
         assertThat(tables.spawnPoint(6).horizontalDistance(new Vec3(129.4218017965555, 23.110906512290242, 0))).isLessThan(1e-9);
@@ -81,11 +80,11 @@ class ConfigSceneTablesTest {
         assertThat(tables.spawnPoint(41081)).isEqualTo(new Vec3(52.0, 66.0, 0));
         assertThat(tables.spawnPoint(50001)).isEqualTo(new Vec3(44.0, 68.0, 0));
         assertThat(tables.spawnPoint(60000)).isEqualTo(new Vec3(40.0, 70.0, 0));
-        for (int id : new int[] {1, 2, 3, 4, 6, 10, 11, 12, 14, 15, 16}) {
+        for (int id : new int[] {1, 3, 4, 6, 10, 11, 12, 14, 15, 16}) {
             assertThat(tables.navigation(id).isWalkable(tables.spawnPoint(id))).isTrue();
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
         }
-        assertThat(tables.worldSceneConfigIds()).doesNotContain(5, 7, 8, 9, 13, 26, 32, 8001, 11005, 19003, 33009);
+        assertThat(tables.worldSceneConfigIds()).doesNotContain(2, 5, 7, 8, 9, 13, 26, 32, 8001, 11005, 19003, 33009);
         assertThat(tables.worldSceneConfigIds()).contains(22, 23, 24, 25, 27, 28, 29, 30, 31, 33, 34, 35, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 40140, 41081, 50001, 60000);
         for (int id : new int[] {22, 23, 24, 25, 27, 28, 29, 30, 31, 33, 34, 35, 1000, 1007, 2000, 3000, 4000, 6000, 7000, 7001, 8000, 8100, 8200, 9000, 10100, 11000, 15000, 18000, 19000, 19002, 20000, 23000, 23007, 24000, 40140, 41081, 50001, 60000}) {
             assertThat(tables.navigation(id)).isInstanceOf(CurrentMapNavigation.class);
@@ -101,18 +100,13 @@ class ConfigSceneTablesTest {
 
     @Test
     @EnabledIf("com.game.scene.world.CurrentMapNavigationTest#yuexiDataPresent")
-    void 月汐湾与八景岛均加载新版严格导航并阻挡旧坐标与外海() {
-        assertThat(tables.worldSceneConfigIds()).contains(2, 3, 4);
+    void 月汐湾与沧澜港均加载新版严格导航并阻挡旧坐标与外海() {
+        assertThat(tables.worldSceneConfigIds()).contains(3, 4, 6);
         CurrentMapNavigation yuexi = (CurrentMapNavigation) tables.navigation(3);
         assertThat(yuexi.spawn()).isEqualTo(tables.spawnPoint(3));
         Vec3 legacyVillageSpawn = new Vec3(147, 201, 0);
         assertThat(yuexi.isWalkable(legacyVillageSpawn)).isFalse();
         assertThat(yuexi.trace(legacyVillageSpawn, yuexi.spawn())).isEqualTo(new SceneNavigation.Move(yuexi.spawn(), true));
-
-        CurrentMapNavigation bajing = (CurrentMapNavigation) tables.navigation(2);
-        assertThat(bajing.spawn().horizontalDistance(tables.spawnPoint(2))).isLessThan(1e-9);
-        assertThat(bajing.isWalkable(new Vec3(200.41666666666666, 166.66666666666669, 0))).isTrue();
-        assertThat(bajing.isWalkable(new Vec3(198.33333333333334, -12.5, 0))).isFalse();
 
         CurrentMapNavigation qinglan = (CurrentMapNavigation) tables.navigation(4);
         assertThat(qinglan.spawn()).isEqualTo(tables.spawnPoint(4));

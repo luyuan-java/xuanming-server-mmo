@@ -1,5 +1,23 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-11 服务端不再下发配置表文字：只发行 ID，客户端按 ID 查表（改客户端可见协议）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 约 45 个消息删掉名字、说明类字段（`reserved`）；缺行 ID 的补 `attribute_id`、`socket_config_id` | 已做，未编译：C++ 仓 `docs/design/localization-ui-text-system.md` 第九节 | 未做：同步协议后 `SeasonService`、`AfkPassService`、`SkillCraftService`、`EquipmentCraftService`、`EquipmentDisplay`、`SpiritShopService`、`TrialJournalService` 等写这些字段的地方会编译不过，一起删 | TODO |
+| 混源字段（战斗 actor 名、支援来源名、活动名、节日兽详情）下发 `@@i18n:tbl:` 令牌 | 已做，未编译 | 未做 | TODO |
+| 宗师署名拆成 `crafter_title_id` + 纯玩家名 + `crafter_player_id`，有没有署名只看玩家 ID；打造预览补 `proxy_master_player_id`、`proxy_master_title_id` | 已做，未编译（含 `go/trade` 求购单判定） | 未做：`EquipCraftQualityRules` 的拼接与兜底令牌删掉；求购单判定同改 | TODO |
+| 灵宠名只发玩家起的名，没起过为空；起名拦 `@@i18n:` 前缀；改名免费只比已存的自定义名 | 已做，未编译 | 未做 | TODO |
+| `Skill` 表删 `category` 列（字段号 30 保留） | 已做，待导表 | 随导表同步；代码若读 `getCategory()` 改用 `ability_kind` 与 `passive` 推 | TODO |
+
+## 2026-12-11 直连 Go 服务的 gRPC 选点不再只认 READY、号段领段每种一个在途槽、scene 的组队成员关系靠重试与定期对账收敛（零协议改动）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 直连 Go 服务的选点：有 READY 只挑 READY，没有再挑 IDLE / CONNECTING（调用排在通道上、连上即发），TRANSIENT_FAILURE 不挑；玩家存盘是登记的例外 | 已做：C++ 仓 `cpp/libs/engine/core/network/node_utils.h` 的 `SendableGrpcNodes`，12 处选点改走它，源码守卫 `tools/scripts/tests/test_cpp_grpc_ready_only_pick.py`；设计见 C++ 仓 `docs/design/grpc-muduo-transport.md` §19 | 已核（2026-12-11 全仓 grep）：Java 仓没有手写的 `ConnectivityState` 判断，调用走 grpc-java 标准通道与选点器，没有 READY 时在 IDLE / CONNECTING 上排队 | 不适用 |
+| 号段领段：每种 GUID 一个在途槽，种类之间并发；冷启动不再把「别的种类在途」记成失败、打 ERROR | 已做：C++ 仓 `cpp/nodes/scene/id_segment_transport.h`；设计见上述 §19.1 | Java 仓没有号段客户端（未找到 `AllocateIdSegment` 调用） | 不适用 |
+| scene 缓存的组队成员关系自己核对收敛（组队事件只发一次、会丢）：没读成按 1→2→4→8→16→30 秒一直重试、不放弃；读成后隔约 5 分钟再对一次账；按缓存的队伍拒绝跨区传送时当场对账；只有比最晚那次没读成更晚发出的读成功才结清，并补做没做成的跟随 | 已做（未编译）：C++ 仓 `cpp/libs/services/scene/player/system/player_team.cpp` 的 `MembershipReadScheduleComp`；设计见 C++ 仓 `docs/design/team-system.md` §F.2 末「组队读什么时候再读」 | 跨区传送不用改：`TravelTeamChecks` 每次 226 都现读权威，读不到回 3027。要改的是跟随与队友视野用的缓存 `ScenePlayer.teamId`：已核（2026-12-11）`TeamFollowService.onRead` 读失败时只记指标就结束，没有重试，也没有定期对账，丢一次提示就旧到下一个触发 | Java TODO |
+
 ## 2026-12-11 Kafka 写入收口：命令分区对不上改为写入失败，broker 与客户端一律不自动建 topic（零协议改动）
 
 | 范围 | C++ / Go 权威版 | Java 版 | 状态 |
@@ -2895,10 +2913,10 @@ Java 待做（`RegionalSaveDbRouter` 接进存盘主链路时一起改）：
   - 其余是服务端内部存档，Java 版按自己的存档核一遍有没有同样只写不读的字段。
   - 主仓留着 `BaseAttributesComp.stamina`：Java 战斗引擎里有它，存档里本来就是 0。
 - **表行数启动校验**：游历手记期次表超过 64 行、灵市限购商品超过 512 行或共享组超过 128 行时，主仓 scene 拒绝启动（玩家身上的记录到上限之后会静默拒收新期次、新商品）。Java 版加同样的启动校验。
-- **游历手记再补三处**（主仓审计文档 §9.3 末尾「同一次核实又修了三处」；未编译、未运行；Java、Python 待做）：
-  - **每期纪念键数**：一期的纪念键记满 64 个（`kMaxCosmeticsPerSeason`）之后，再领带键的档位永远领不到。主仓读表时数每期「档位 × 轨道」里带键的格子，超过 64 拒绝启动和热更。数格子、不数不同的键：领取位一次性，格子数就是玩家这一期键数的上界。
-  - **开卡附赠头像框**：轻享卡、季享卡开卡送的头像框，玩家附赠键已满 64 个、又没有这个框时，购卡在扣款前整单拒绝（`kAfkPassUnavailable`），零扣费；扣款之后记框的结果也要检查，不能吞掉。主仓原来是扣完款才记、记不进去静默丢框。
-  - **两张表的 id 钉死**：`TravelPassSeason`、`TravelPassTier` 加表级 `(cfg_ids_permanent)`（id 只增不删、退役 id 不复用，主仓导表器的台账拦住，两版共用这份表数据）；档位 id 必须等于 `pass_id × 100 + tier_index`（现有 60 行全部符合）。存档按期次 id 记进度、按序号记领取位，改序号或复用期次 id 会让领取位对到别的档上。Java 版在读表校验里加档位 id 规则。
+- **游历手记再补三处**（主仓审计文档 §9.3 末尾「同一次核实又修了三处」，同日第二轮改成下面的规则；未编译、未运行；Java、Python 待做）：
+  - **每期纪念键数**：档位序号上限从 64 改成 32（主仓 `kMaxTiersPerSeason`），读表校验拦超过 32 的序号。纪念键只随领取位首次置位而记、一位最多一个，所以每期键数不超过 2 × 32 = 64（`kMaxCosmeticsPerSeason`），领奖不会因为键满失败。领取掩码仍是 `uint64`，只用低 32 位。不在表上数带键的格子：策划去掉已发布格子的键、再给新格子加键时会少算。
+  - **开卡附赠头像框**：每个挂机卡套餐对一个玩家只送一次。存档 `PlayerTravelPassComp` 加 `uint64 bonus_frame_granted_plan_mask = 7`，第 `AfkPassRule.id − 1` 位置位表示这个套餐的框已结算（送了，或玩家本来就有这个键）。套餐 id 限 1..64、永不复用（`AfkPassRule` 加 `(cfg_ids_permanent)`）。附赠键数不超过置位数，读档校验核这一条。购卡扣款前在副本上跑同一个授形函数，记不进去（只有坏存档会）整单拒绝（`kAfkPassUnavailable`）、零扣费；扣款后授形的结果也要检查，不能吞掉。给老玩家发新框要开新的套餐 id。主仓原来扣完款才记、记不进去静默丢框。
+  - **三张表的 id 钉死**：`TravelPassSeason`、`TravelPassTier`、`AfkPassRule` 加表级 `(cfg_ids_permanent)`（id 只增不删、退役 id 不复用，主仓导表器的台账拦住，两版共用这份表数据）；档位 id 必须等于 `pass_id × 100 + tier_index`（现有 60 行全部符合）。存档按期次 id 记进度、按序号记领取位，改序号或复用期次 id 会让领取位对到别的档上。Java 版在读表校验里加档位 id 规则。
   - **`TravelPassSeasonProgress` 8 在 Java 仓的具体位置**（2026-12-11 grep）：`game-player-store` 的 `player_state.proto` 里的 `last_updated_at_ms`，`PlayerTravelPass.java` 复制它，`TravelPassService.java` 有 5 处写入，没有读者，一起删。
   - **Python 版**（`xuanming-server-mmo-python` 的 `src/xuanming/nodes/scene_travel_pass.py`）：4 处写 `last_updated_at_ms`，同步协议时一起删；上面三处校验与预检照做。
 
@@ -2995,6 +3013,23 @@ Java 待做（接 12-10「上线后改不了的参数总表、三处金样」一
   - 核对 Java 版的淘汰赛规模与 C++/Go 一致（取不小于队数的最小 2 的幂）。
   - 两个锦标赛冒烟场景打的是客户端契约，Java 版有了这条 GM 之后可以直接拿来跑。
 
+### 2026-12-11 群仙问道赛续补：海选没打满参与保底场次的队不进淘汰赛、积分榜分段排序、GM 不越过在打的对局；对阵树冒烟（Java 待做）
+
+- **C++/Go 版**（参与保底门槛与积分榜排序已随 `81189e208` 提交；GM 的保护与冒烟未编译、未运行，待 Gemini）：
+  - 海选截止时，没打满 `participation_min_matches` 场（规则表 2 场）的已报名队出局，不排种子、不定名次、没有任何奖励；对阵树规模按达标队数定。原来所有已报名的队都进对阵树，一场不打也能靠对手缺席晋级、拿名次奖。
+  - 积分榜（`ListTournamentStandings`）分 4 段排：已定冠亚军 → 还在对阵树里的队（按种子）→ 其余已定名次（按名次）→ 没有名次（按海选积分序）。决赛先于季军战打完时，季军战双方排在冠亚军之后。客户端按这个顺序把晋级线画在最后一支对阵树里的队之后，所以榜序是客户端契约的一部分。
+  - `GmAdvanceTournamentStage` 在淘汰赛还有对局在打（`IN_BATTLE`）或在 BO3 局间换阵（`INTERMISSION`）时不拨钟，回 `kMatchTournamentMatchNotReady` 和现状：否则依赖这一场的下一轮被按缺席判掉，这一场的结果晚到还会改写已结算的名次。
+  - 界面文案：`UiText_Ui.xlsx` 的 `UI_TOURNAMENT_0074`、`0095`、`0176`、`0177` 改为「海选达标」的说法（脚本 `tools/scripts/tournament_knockout_entry_text_xlsx_patch.py`）。
+  - 客户端（两版共用）：本队可能被拉进一局时在后台续地域探测，Java 版不用做。
+  - 冒烟：robot 新场景 `tournament-bracket-smoke`（5 队、8 强对阵树、GM 拨钟同批到期裁决、按种子断言名次与奖励）；整季冒烟覆盖 BO3 局间自动开局。
+  - 见 C++ 仓 `docs/planning/season-team-tournament-v1.md` 9.6～9.9、`docs/design/smoke-only-defect-gates.md` §7 B「第三轮补齐（续）」。
+- **Java 待做**：
+  - `TournamentStore` 转淘汰赛时照同样口径过滤海选没打满的队：出局，种子与名次清零，不发奖；淘汰赛规模按达标队数定。
+  - 积分榜照同样的 4 段排序，段内规则也相同。
+  - Java 版有了 `GmAdvanceTournamentStage` 之后，同样在淘汰赛有在打或局间换阵的对局时拒绝推进，回同一个码和现状。
+  - 文案随 `ContractSync` 同步本地化表即可拿到。
+  - 三个锦标赛冒烟场景打的都是客户端契约，Java 版有了 GM 之后可以直接拿来跑；对阵树冒烟的名次与奖励档断言同样适用。
+
 ### 2026-12-11 protobuf 生成物漂移门禁（Java 待做）
 
 - **C++/Go 版**（未运行，待 Gemini）：主仓 CI 新加 `proto-binding-drift`。只装固定版本的 protoc，把 `.proto` 编成描述符集，与每个已入库生成物内嵌的文件描述符逐个比对：协议的 `go/proto`、`cpp/generated/proto`，配置表的 `go/shared/generated/pb/table`、`cpp/generated/table/proto`。拦的是「.proto 改了、生成物没跟、代码又恰好还编得过」，这会让服务端与按 .proto 生成的客户端对不上。做法与每条规范化的依据见 C++ 仓 `docs/design/smoke-only-defect-gates.md` §7 A「落地：protobuf 生成物漂移门禁」。
@@ -3007,3 +3042,57 @@ Java 待做（接 12-10「上线后改不了的参数总表、三处金样」一
 
 - C++/Go 版：`tools/scripts/check_launch_irreversible_parameters.py` 的 1.11 行原来只给改过的 8 个 proto 各登记 0 次，新加的 proto 表声明 `OptionTiDBNonclusteredPK` 时不红；迁移时的漂移检查拿 proto 声明比真实布局，两边都是非聚簇也不报，上线后这张表改不回聚簇。现在扫整棵 `proto/`，审过的例外（主键第一列单调又改不了键）在 REGISTRY 给那个文件登记次数。见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.6「守卫」第 3 条。
 - Java 版：未做。Java 侧做上面「主键一律聚簇」那条时，建表前的检查同样要覆盖全部表（`game-proto` 下的 proto 副本和 `game-pbmysql` 生成的建表语句），不能只钉改过的那几张。属于服务端内部实现，不涉及客户端契约。
+
+### 2026-12-11 建表连接在会话上钉住聚簇，不看集群的全局默认（Java 待做）
+
+- C++/Go 版：proto 生成的建表语句和不少手写建表语句不写聚簇关键字，原来靠 TiDB 的全局默认 `tidb_enable_clustered_index=ON`。现在经共享连接池（`go/shared/authoritysql/pool.go` 的 `tidbSettings`）建连的会话都 `SET SESSION tidb_enable_clustered_index=ON`，go/db 的迁移连接自己带上同一个变量；MySQL 档不设。见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.6「守卫」第 6 条。
+- Java 版：未做。Java 侧建表的连接（迁移、启动建表，按 Java 侧实际）在 TiDB 档同样在会话上钉住这个变量，例如连接初始化 SQL 或 JDBC 的会话变量参数；MySQL 档不设。属于服务端内部实现，不涉及客户端契约。
+
+### 2026-12-11 owner 权威表显式聚簇，启动时核布局（Java 待做）
+
+- C++/Go 版：`go/shared/ownerauthority` 的 TiDB 建表语句三张表都显式写聚簇（这份语句由运维重放，不经钉了会话变量的迁移连接）；scene_manager 启动时 `VerifySchema` 在 TiDB 上核这三张表的主键是聚簇的，不是就拒启。见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.6「守卫」第 7 条。
+- Java 版：未做。Java 侧对应的 owner 权威表，以及其他由运维重放、不经迁移连接的手写建表语句，TiDB 语句显式写聚簇，启动时读 `information_schema.TABLES.TIDB_PK_TYPE` 核布局。属于服务端内部实现，不涉及客户端契约。
+
+### 2026-12-11 故障演练第二轮：战斗服故障点、清理重试按 scene_manager 给的间隔、死实例递增熔断与不再选（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - 战斗服故障点 `cpp/nodes/battle/battle_fault_point.h`：环境变量 `BATTLE_FAULT_POINT` 点名，只在 `BATTLE_RUN_MODE=dev/test` 时生效。`crash_before_create_battle_reply` 在建房成功、应答发出之前往 stderr 写一行，然后立即退出。演练的「建房中」因此从碰运气变成确定。
+  - scene_manager 回「等持有者释放」时附 `google.rpc.RetryInfo`：已等多久就建议再等多久，钳在 2~30 秒。player_locator 按这个间隔排清理重试；认领心跳改为处理完一条就交还。这取代了第一轮的「第一次提前到 2 秒」。见 C++ 仓 `docs/design/location-release-binding.md` §19.8「第二轮」。
+  - match 的选点熔断按连续失败次数递增（30 秒 × 次数，封顶 300 秒）。能力查询带着建房操作号却回空包，说明登记地址上已是另一个实例，本副本从此不再选它；选点指标多一个取值 `gone`。这取代了第一轮固定的 30 秒。见 C++ 仓 `docs/design/battle-instance-loss-early-abort.md` 第 9 节末尾。
+  - 演练脚本读日志改为增量跟随，判红复用一键冒烟门禁的规则。做法与理由见 C++ 仓 `docs/design/smoke-only-defect-gates.md` 第 7 节 C。
+- **Java 待做**：
+  - 定位与离场：Java 版「等持有者释放」的应答带上建议的重试间隔，按 Java 惯用方式传；调用方按间隔排重试，并在信任边界上钳住；批处理期间的续期不能覆盖已经排好的截止。
+  - 匹配选点：节点熔断按连续次数递增并封顶；预检确认登记地址上已是另一个实例时，本副本不再选它。
+  - 演练：Java 版战斗服如果要同样确定的演练，按同一安全边界加故障点（只在开发 / 测试运行模式生效、启动时读一次、认不出的名字不开）；本机演练脚本对照补齐。
+  - 都是服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+- TODO 清单：C++ 仓 `docs/notes/todo_zh.md` 第 298 条。
+
+### 2026-12-11 常驻进程不建表、只读查表限时（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - 各 Go 服务的常驻进程不发 DDL，`-migrate` 是唯一建表入口，不限时；配置里显式把建表开关写成 true 就拒启。data_service 的样例配置也改成了 false。
+  - 常驻启动只跑只读的表结构核对，整体限时 30 秒（与 match 启动查表同值）。不一致、出错或超时都拒启，并给出补救命令。
+  - 做法与理由见 C++ 仓 `docs/design/xuanming-port-decisions-20260910.md`「D-14 修订(2026-12-11)」。
+- **Java 待做**：
+  - trade、guild、match 的常驻进程启动时仍建表或同步表结构：trade 是 `TradeTables` 的 `PbMysql#syncAll`；guild 是 `GuildWarStore`、`GuildJianghuGrudgeService` 的 `ensureSchema()`；match 是 `MatchFeatureTables`、`GlobalMatchStore`、`MatchRatingTables`、`BattleCompletionStore` 的 `syncAll` 与 `RatingRankOutbox.ensureRankRemovalTable`。`GlobalMatchStore` 的 `skipSchemaSync` 只给 H2 单测用，不是开关。
+  - 改法：DDL 移到一次性的迁移入口（Java 惯用方式即可，例如独立命令或 Job）；常驻进程只读核对表结构，整体限时，不一致就拒启。
+  - 服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+- TODO 清单：C++ 仓 `docs/notes/todo_zh.md` 第 299 条。
+
+### 2026-12-11 收件箱删掉启动整表核对；补全常驻建表待办的模块清单（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - player_inbox 删掉 `inbox.CheckRowShards`：启动与 `-migrate` 都不再用 `SELECT DISTINCT shard, player_id` 整表核对行分片。
+  - 原因：每场战斗结算都给每个参战者入箱一行，终态行永久保留，表只增不减；每次启动整表扫描的代价随行数线性增长，违背水平扩展。
+  - 它防的只是 2026-10-16 改分片公式之前、开发库写出的旧行。TiDB 上收件箱的表 12-11 起改为聚簇主键，旧表过不了主键布局守卫；项目未上线，玩家数据可以清空。
+  - 剩下的保障：分片号只由一个函数算（有金样单测）；按分片逐行扫描的读都核 shard，旧行一被扫到就整片报错。
+  - 做法、理由与没采用的做法见 C++ 仓 `docs/design/player-inbox-service.md` §4.2 的 2026-12-11 修订。
+- **Java 待做**：
+  - `game-inbox` 的 `InboxTables.sync`（`InboxConfiguration` 的 bean，每次启动都跑）里的 `checkRowShards` 做的是同样的 `SELECT DISTINCT` 整表核对，照上面删掉；`InboxSql.checkRowShard` 读出断言保留。
+  - 同一处的 `checkOwnerOriginals` 是无索引条件加 `LIMIT 1`，库里没有坏行时要读完整张条目表，同属启动代价随数据量增长，按同一口径评估。
+  - 补正同日「常驻进程不建表、只读查表限时」一条：
+    - 那条只列了 trade、guild、match，漏了别的模块。
+    - 那条把 `RatingRankOutbox.ensureRankRemovalTable` 算作启动建表也不对，它只有 H2 单测调用。
+    - 常驻启动时执行 `PbMysql#syncAll` 或 `ensureSchema()` 的完整清单：data、friend、guild（`GuildTables`、`ActivityTables`，加 `GuildWarStore`、`GuildJianghuGrudgeService` 的 `ensureSchema()`）、inbox、mail、match、rank、team、trade。各模块的调用点见 TODO 清单。
+  - 服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+- TODO 清单：C++ 仓 `docs/notes/todo_zh.md` 第 299 条（同日补全模块清单，加上收件箱一项）。

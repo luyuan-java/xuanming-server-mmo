@@ -55,7 +55,7 @@ public final class GuildWarRules {
     }
 
     public static final List<LeylineMeta> ALL_LEYLINES = List.of(
-            new LeylineMeta(1, "八仙岛·灵脉", 2),
+            new LeylineMeta(1, "沧澜港·灵脉", 6),
             new LeylineMeta(2, "青岚镇·灵脉", 4),
             new LeylineMeta(3, "月汐湾·灵脉", 3)
     );

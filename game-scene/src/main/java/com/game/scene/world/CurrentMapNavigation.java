@@ -20,7 +20,6 @@ import java.util.Optional;
 public final class CurrentMapNavigation implements SceneNavigation {
     private static final String YUEXI_REVISION = "yuexi-hd8x-20261128-v001";
     static final String YUEXI_FOLDER = "village/" + YUEXI_REVISION;
-    static final String BAJING_FOLDER = "island/bajing-continuous-20261127-v001";
     static final String QINGLAN_FOLDER = "qinglan-town/qinglan-20261127-v002";
     static final String CANGLAN_FOLDER = "canglan-harbor/canglan-harbor-20261128-v001";
     static final String WATERWHEEL_FOLDER = "waterwheel-courtyard/waterwheel-hd8-20261128";
