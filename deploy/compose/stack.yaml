@@ -305,6 +305,7 @@ services:
       GAME_MATCH_FRIEND_ENABLED: "true"
       GAME_DUBBO_CHATURL: "tri://game-chat:20884"
       GAME_MATCH_CHAT_ENABLED: "true"
+      MMORPG_MATCH_INTERNAL_SECRET_GUILD: "${MMORPG_MATCH_INTERNAL_SECRET_GUILD:?缺少 MMORPG_MATCH_INTERNAL_SECRET_GUILD}"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
       tidb-schema-init: {condition: service_completed_successfully}
@@ -360,6 +361,7 @@ services:
       GAME_MATCH_URL: "tri://game-match:20888"
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_GUILD_CONTENT_GUARD_ENABLED: "true"
+      MMORPG_MATCH_INTERNAL_SECRET_GUILD: "${MMORPG_MATCH_INTERNAL_SECRET_GUILD:?缺少 MMORPG_MATCH_INTERNAL_SECRET_GUILD}"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
       tidb-schema-init: {condition: service_completed_successfully}
