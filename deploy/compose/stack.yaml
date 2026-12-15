@@ -45,6 +45,7 @@ x-db-env: &db-env
   SPRING_DATASOURCE_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000&useAffectedRows=true"
   SPRING_DATASOURCE_USERNAME: "${GAME_NAMESPACE:?}_app"
   SPRING_DATASOURCE_PASSWORD: "${GAME_MYSQL_PASSWORD:?}"
+  SPRING_DATASOURCE_DRUID_MAX_WAIT: "10000"
   MMORPG_SQL_USERNAME: "${GAME_NAMESPACE:?}_app"
   MMORPG_SQL_PASSWORD: "${GAME_MYSQL_PASSWORD:?}"
   MMORPG_SQL_DEPLOYMENT_ID: "dev-${GAME_NAMESPACE:?}"
