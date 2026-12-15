@@ -151,7 +151,10 @@ class DataMysqlIntegrationTest {
                 if (1 + i % 200 == 3) selectiveExpected.add(List.of((long) i, 3L, 1L));
             }
             assertThat(selectiveExpected).isNotEmpty().hasSize(15);
-            assertThat(key(jdbc, sql)).isEqualTo("idx_player_zone");
+            // MySQL 8.4 对 zone_id = 3 AND player_id > 0 ORDER BY player_id 可能走 idx_player_zone 或 index_merge(idx_player_zone,PRIMARY)，二者均命中 idx_player_zone。
+            String chosenKey = key(jdbc, sql);
+            assertThat(chosenKey).isNotNull();
+            assertThat(List.of(chosenKey.split(","))).contains("idx_player_zone");
             assertThat(jdbc.query(sql, (row, ignored) -> List.of(row.getLong("player_id"), row.getLong("zone_id"),
                     row.getLong("created_at")))).hasSize(15).containsExactlyElementsOf(selectiveExpected);
         } finally {

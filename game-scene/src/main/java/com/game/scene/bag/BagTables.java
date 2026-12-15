@@ -54,8 +54,9 @@ public final class BagTables implements ItemCatalog {
     }
 
     public static BagTables from(ConfigTables tables) {
+        // Temurin 21 JRE 镜像不含 jdk.random（L32X64MixRandom），改用 java.base 内建的 ThreadLocalRandom。
         return from(tables, new com.game.scene.equip.EquipmentRules(com.game.scene.equip.EquipmentTables.from(tables),
-                java.util.random.RandomGenerator.getDefault()::nextLong));
+                bound -> java.util.concurrent.ThreadLocalRandom.current().nextLong(bound)));
     }
 
     public static BagTables from(ConfigTables tables, com.game.scene.equip.EquipmentRules equipment) {
