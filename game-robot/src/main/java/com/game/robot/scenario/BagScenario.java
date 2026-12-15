@@ -17,14 +17,14 @@ import java.time.Duration;
 
 /**
  * 背包读取 / 整理端到端（191 GetBag、192 SortBag）。物品来源要等战斗（任务完成要击杀，路线图 6.3；任务奖励入包由 scene 单测覆盖），所以只核对空包的契约：
- * 四个包的布局总在、bag_type 回显、容量 100 / 200 / 10 / 200、只有人物背包与仓库可整理、没有物品；bag_type 4 与 2^32−1 回 1005；
+ * 四个包的布局总在、bag_type 回显、容量 100 / 200 / 11 / 200（装备栏按 EquipSlot 最大具名槽号 + 1）、只有人物背包与仓库可整理、没有物品；bag_type 4 与 2^32−1 回 1005；
  * 装备栏与临时格整理回 1005；人物背包连整理两次都 changed=false 且整包相同；背包里的货币与 54 一致；重登后背包原样。
  */
 public final class BagScenario {
 
     private static final String SERVICE = "SceneBagClientPlayer";
     private static final int TIP_INVALID_PARAMETER = 1005;
-    private static final int[] CAPACITIES = {100, 200, 10, 200};
+    private static final int[] CAPACITIES = {100, 200, 11, 200};
     private static final String REF = "PARITY「背包」行";
     private static final Duration CALL_SPACING = Duration.ofMillis(400);
 
