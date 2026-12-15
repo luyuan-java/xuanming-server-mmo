@@ -59,9 +59,9 @@ class MovementPlanTest {
     }
 
     @Test
-    void 瞬移候选偏移均距原位50米且断线离场上限覆盖25秒保留窗口() {
+    void 瞬移候选偏移均超过50米视野且断线离场上限覆盖25秒保留窗口() {
         assertThat(MovementScenario.TELEPORT_OFFSETS).isNotEmpty().allSatisfy(offset -> {
-            assertThat(offset.length()).isEqualTo(50.0);
+            assertThat(offset.length()).isGreaterThanOrEqualTo(65.0);
             assertThat(offset.length()).isGreaterThan(MovementScenario.VIEW_RADIUS);
         });
         assertThat(MovementScenario.MIN_DISCONNECT_LEAVE_TIMEOUT).isGreaterThanOrEqualTo(java.time.Duration.ofSeconds(35));

@@ -67,9 +67,9 @@ public final class MovementScenario {
     static final Vec3 FACING = new Vec3(0, 0, 90);
     /** 入视野半径（米，AOI §2.2）：先保证A、B互见才能验证133与66。 */
     static final double VIEW_RADIUS = 10.0;
-    /** 瞬移去程候选偏移（均距原位 50 m、远超视野半径）：默认 +x，遇地图不可走障碍回 1005 时顺延其余方向。 */
+    /** 瞬移去程候选偏移（均距原位 ≥ 65 m、远超服务端 50 m 视野半径）：默认 +x，遇地图不可走障碍回 1005 时顺延其余方向。 */
     static final List<Vec3> TELEPORT_OFFSETS = List.of(
-            DIRECTION.scaled(50), new Vec3(0, 50, 0), new Vec3(0, -50, 0), DIRECTION.scaled(-50));
+            DIRECTION.scaled(65), new Vec3(0, -80, 0), new Vec3(0, 80, 0), DIRECTION.scaled(-80));
     /** scene 启用 25s 普通断线保留窗口（ConnectionLostHold.HOLD_WINDOW_SECONDS），等 51 离场至少留 35s。 */
     static final Duration MIN_DISCONNECT_LEAVE_TIMEOUT = Duration.ofSeconds(35);
     /** 超速跳跃的距离（米）：远超 10 m/s × 0.25 s = 2.5 m，也超过 Java 版位移令牌桶的上限 24 m。 */
@@ -588,7 +588,8 @@ public final class MovementScenario {
         send(a, InputKind.SYNC, original, DIRECTION.scaled(4), 31);
         sleep(STOP_SETTLE);
         report.check(a.inbox().snapshot(staleMark).stream().noneMatch(r -> r.messageId() == ids.notifyMoveAck()),
-                "瞬移：收到130后立即发旧位置132不收137", "旧位置距落点50m，应整条丢弃", "movement-broadcast-spec §5.8/11.6");
+                "瞬移：收到130后立即发旧位置132不收137", "旧位置距落点" + fmt(original.distance(target)) + "m，应整条丢弃",
+                "movement-broadcast-spec §5.8/11.6");
         Vec3 settled = Vec3.of(moved.self().getTransform().getLocation()).plus(DIRECTION);
         send(a, InputKind.STOP, settled, Vec3.ZERO, 32);
         sleep(STOP_SETTLE);

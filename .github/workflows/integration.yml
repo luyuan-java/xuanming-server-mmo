@@ -144,8 +144,9 @@ jobs:
         # 不加 -T：各模块的集成测试共用 Redis 的 DB 与同一个 broker，必须串行。
         # 第一阶段把 game.it.mysql 指向真 MySQL 8.4.11（13316），把 game.it.authority.jdbc / game.it.tidb / game.it.chat.tidb 指向真 TiDB 8.5.8（24000），
         # 并排除 13 个借用 game.it.mysql 但要求真 TiDB 方言/强读证明/同物理权威入口的用例（由第二阶段专项跑真 TiDB，避免混用两种后端）。
+        # 第一阶段用 install（等价 verify 并把本轮各模块 JAR 写入本地 .m2），供第二阶段 -pl 直接解析兄弟依赖而不重复编全仓。
         run: >-
-          ./mvnw -B -ntp -fae verify
+          ./mvnw -B -ntp -fae install
           -Dgame.it.redis=redis://127.0.0.1:13379
           -Dgame.it.mysql=jdbc:mysql://127.0.0.1:13316
           -Dgame.it.kafka=127.0.0.1:9092
