@@ -94,6 +94,27 @@ class GmAdminHttpTest {
     }
 
     @Test
+    void SpringBoot可按构造器绑定GmAdminProperties() {
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withUserConfiguration(PropertiesBindingTestConfig.class)
+                .withPropertyValues(
+                        "game.gm.gateway-url=http://game-data:18106",
+                        "game.gm.allow-insecure-internal-gateway=true",
+                        "game.gm.auto-init-schema=false")
+                .run(ctx -> {
+                    org.assertj.core.api.Assertions.assertThat(ctx).hasSingleBean(GmAdminProperties.class);
+                    GmAdminProperties bound = ctx.getBean(GmAdminProperties.class);
+                    org.assertj.core.api.Assertions.assertThat(bound.gatewayUrl()).isEqualTo("http://game-data:18106");
+                    org.assertj.core.api.Assertions.assertThat(bound.allowInsecureInternalGateway()).isTrue();
+                    org.assertj.core.api.Assertions.assertThat(bound.autoInitSchema()).isFalse();
+                });
+    }
+
+    @org.springframework.boot.context.properties.EnableConfigurationProperties(GmAdminProperties.class)
+    static class PropertiesBindingTestConfig {
+    }
+
+    @Test
     void 鉴权RBAC与严格用户名和JSON重复键校验() throws Exception {
         mvc.perform(get("/gm/overview")).andExpect(status().isUnauthorized());
         mvc.perform(get("/gm/overview").header("Authorization", "Bearer " + BAD_NAME_TOKEN))
