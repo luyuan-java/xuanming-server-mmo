@@ -19,7 +19,6 @@ if mysql --connect-timeout=3 -h tidb -P 4000 -u root -e 'SELECT 1' >/dev/null 2>
   mysql --connect-timeout=3 -h tidb -P 4000 -u root <<SQL
 CREATE DATABASE IF NOT EXISTS test CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 SET GLOBAL tidb_txn_mode='pessimistic';
-SET GLOBAL tidb_read_consistency='strict';
 ALTER USER 'root'@'%' IDENTIFIED BY '$GAME_MYSQL_PASSWORD';
 FLUSH PRIVILEGES;
 SQL

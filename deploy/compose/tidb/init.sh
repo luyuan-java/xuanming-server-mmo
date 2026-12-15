@@ -21,7 +21,6 @@ CREATE USER IF NOT EXISTS '${GAME_NAMESPACE}_app'@'%' IDENTIFIED BY '$GAME_MYSQL
 ALTER USER '${GAME_NAMESPACE}_app'@'%' IDENTIFIED BY '$GAME_MYSQL_PASSWORD';
 GRANT ALL PRIVILEGES ON \`$GAME_NAMESPACE\`.* TO '${GAME_NAMESPACE}_app'@'%';
 SET GLOBAL tidb_txn_mode='pessimistic';
-SET GLOBAL tidb_read_consistency='strict';
 SQL
 # scene-manager 启动即核路由结构；冷库先执行同一受版本管理的结构，避免等 login 的依赖环。
 mysql -h tidb -P 4000 -u root "$GAME_NAMESPACE" < /route-schema.sql
