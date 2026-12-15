@@ -199,8 +199,6 @@ public final class SkillCraftService {
         for (SkillScrollCraftTable row : tables.enabledScrolls()) {
             SkillScrollCatalogInfo.Builder entry = SkillScrollCatalogInfo.newBuilder()
                     .setScrollId(row.getId())
-                    .setName(row.getName())
-                    .setDescription(row.getDescription())
                     .setRarityTier(row.getRarityTier())
                     .setFragmentItemId(row.getFragmentItemId())
                     .setRandomFragmentCount(row.getRandomFragmentCount())

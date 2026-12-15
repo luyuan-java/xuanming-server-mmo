@@ -307,21 +307,12 @@ public final class CommerceClientService {
             .setDesignatedBuyerPlayerId(w.getDesignatedBuyerPlayerId())
             .build();
     }
-    String title(int config) {
-        return engine.policy.markets()
-            .stream()
-            .filter(m -> m.getItemConfigId() == config)
-            .map(TradeMarketView::getTitle)
-            .findFirst()
-            .orElse("");
-    }
     void summary(TradeAssetSelection selection, TradeCommerceLeg leg,
         java.util.function.Consumer<TradeOfferInstance> item, java.util.function.Consumer<TradeOfferInstance> pet) {
         selection.getItemsMap().forEach((config, count)
                                             -> item.accept(TradeOfferInstance.newBuilder()
                                                     .setConfigId(config)
                                                     .setCount(count)
-                                                    .setName(title(config))
                                                     .build()));
         if (leg == null || leg.getOutcome() != 2)
             return;
@@ -330,14 +321,14 @@ public final class CommerceClientService {
                     .setInstanceId(i.getItemUuid())
                     .setConfigId(i.getConfigId())
                     .setCount(i.getStackSize())
-                    .setName(title(i.getConfigId()))
+                    .setLevel(enhanceLevel(i.getInstanceProto()))
                     .build());
         if (leg.getSnapshot().hasPet()) {
             var p = leg.getSnapshot().getPet();
             pet.accept(TradeOfferInstance.newBuilder()
                     .setInstanceId(p.getPetId())
                     .setConfigId(p.getPetTableId())
-                    .setName(p.getName())
+                    .setPetCustomName(p.getName())
                     .setLevel(p.getLevel())
                     .build());
         }
@@ -367,6 +358,7 @@ public final class CommerceClientService {
             .setCurrencyType(r.getCurrencyType())
             .setState(CommerceEngine.workflow(r).getStage())
             .setCreatedMs(r.getCreatedMs())
+            .setOrderStateValue(r.getStatus())
             .build();
     }
     AuctionLotView lot(TradeCommerceRow r) throws SQLException {
@@ -383,7 +375,16 @@ public final class CommerceClientService {
             .setState(w.getStage())
             .setVersion(r.getVersion())
             .setOrderId(Long.toUnsignedString(r.getCommerceId()))
+            .setOrderStateValue(r.getStatus())
             .build();
+    }
+    /** 物品名不下发（客户端按 config_id 查表）；装备带强化等级，对齐 Go offerItem。 */
+    static int enhanceLevel(com.google.protobuf.ByteString instanceProto) {
+        try {
+            return com.game.proto.ItemComp.parseFrom(instanceProto).getEquip().getEnhanceLevel();
+        } catch (com.google.protobuf.InvalidProtocolBufferException e) {
+            return 0;
+        }
     }
     Message browse(BrowseCommerceOffersRequest in) throws SQLException {
         if (in.getKindValue() != 3 && in.getKindValue() != 5)

@@ -344,8 +344,6 @@ class AppearanceFeatureTest {
         assertThat(done.getOwnedCount()).isEqualTo(3);
         assertThat(done.getTotalCount()).isEqualTo(3);
         assertThat(done.getCompleted()).isTrue();
-        assertThat(done.getCompletionBadgeName()).isEqualTo("留灯同袍");
-        assertThat(done.getEpilogueTitle()).isEqualTo("灯下三碗面");
         assertThat(grantedNotify.getInfo().getSeriesProgress(1).getOwnedCount()).isZero();
         assertThat(grantedNotify.getInfo().getSeriesProgress(2).getOwnedCount()).isZero();
     }

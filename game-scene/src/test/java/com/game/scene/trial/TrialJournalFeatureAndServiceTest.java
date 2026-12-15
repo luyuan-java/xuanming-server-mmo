@@ -310,12 +310,10 @@ class TrialJournalFeatureAndServiceTest {
         TrialJournalMilestoneView m105View = initResp.getSnapshot().getMilestonesList().stream()
                 .filter(m -> m.getMilestoneId() == 105).findFirst().orElseThrow();
         assertThat(m105View.getGrantSkillVfxId()).isEqualTo(3);
-        assertThat(m105View.getGrantSkillVfxName()).isEqualTo("寒星流华");
 
         TrialJournalMilestoneView m302View = initResp.getSnapshot().getMilestonesList().stream()
                 .filter(m -> m.getMilestoneId() == 302).findFirst().orElseThrow();
         assertThat(m302View.getGrantPetCosmeticId()).isEqualTo(3);
-        assertThat(m302View.getGrantPetCosmeticName()).isEqualTo("月弦师");
 
         assertThat(f.trialJournalTables.isValidExclusivePetCosmetic(1)).isFalse();
         assertThat(f.trialJournalTables.isValidExclusivePetCosmetic(3)).isTrue();

@@ -270,7 +270,6 @@ public final class ActivityRules {
         GuildActivityView.Builder view = GuildActivityView.newBuilder()
                                                  .setActivityId(row.getId())
                                                  .setTypeValue(type)
-                                                 .setName(row.getName())
                                                  .setStateValue(state)
                                                  .setStartAtMs(row.getStartAtMs())
                                                  .setEndAtMs(row.getEndAtMs())

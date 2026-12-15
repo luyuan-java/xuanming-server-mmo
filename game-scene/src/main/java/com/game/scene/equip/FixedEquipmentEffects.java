@@ -64,7 +64,7 @@ final class FixedEquipmentEffects {
                     continue;
                 }
                 result.addArtifacts(EquipmentArtifactSource.newBuilder().setItemId(item.guid()).setEffectId(artifact.getId())
-                        .setName(artifact.getName()).setBonusBps(artifact.getBonusBps()).setCapBps(artifact.getCapBps())
+                        .setBonusBps(artifact.getBonusBps()).setCapBps(artifact.getCapBps())
                         .setPerRoundLimit(artifact.getPerRoundLimit()).setBattleLimit(artifact.getBattleLimit())
                         .setActiveRounds(artifact.getActiveRounds()).setHealthThresholdBps(artifact.getHealthThresholdBps()));
             }

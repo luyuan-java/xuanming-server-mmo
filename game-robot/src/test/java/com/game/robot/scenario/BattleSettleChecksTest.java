@@ -209,7 +209,9 @@ class BattleSettleChecksTest {
                         Map.entry("skill", 2.0), Map.entry("move", 1.0));
         assertThat(BattleSettleChecks.gateRejectDeltas(before, after, BattleSettleChecks.UNEXERCISED_GATES))
                 .containsExactly(Map.entry("asset", 0.0), Map.entry("default", 0.0), Map.entry("zone_travel", 0.0),
-                        Map.entry("equipment", 0.0));
+                        Map.entry("equipment", 0.0), Map.entry("mystery_merchant", 0.0), Map.entry("season", 0.0),
+                        Map.entry("trial_journal", 0.0), Map.entry("spirit_shop", 0.0), Map.entry("rewarded_ad", 0.0),
+                        Map.entry("travel_pass", 0.0));
     }
 
     @Test

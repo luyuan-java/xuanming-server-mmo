@@ -144,7 +144,6 @@ class AttributeFeatureTest {
         assertThat(panel.getLevel()).isEqualTo(1);
         assertThat(panel.getPoolsList()).extracting(AttributePoolInfo::getPoolId).as("宝宝池 4 不进角色面板").containsExactly(1);
         AttributePoolInfo pool = panel.getPools(0);
-        assertThat(pool.getName()).isEqualTo("属性点");
         assertThat(pool.getTotal()).isEqualTo(5);
         assertThat(pool.getRemaining()).isEqualTo(5);
         assertThat(pool.getUnlocked()).isTrue();
@@ -153,8 +152,6 @@ class AttributeFeatureTest {
         assertThat(panel.getDimensionsList()).extracting(AttributeDimensionInfo::getDimensionId)
                 .containsExactly(101, 102, 103, 104);
         AttributeDimensionInfo strength = panel.getDimensions(2);
-        assertThat(strength.getName()).isEqualTo("力量");
-        assertThat(strength.getDesc()).isEqualTo("力量:提高物伤。");
         assertThat(strength.getPoolId()).isEqualTo(1);
         assertThat(strength.getValue()).as("面板值是点数：每级自然成长 1 点").isEqualTo(1);
         assertThat(strength.getAllocated()).isZero();

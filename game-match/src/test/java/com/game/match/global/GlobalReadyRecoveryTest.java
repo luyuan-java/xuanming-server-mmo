@@ -59,7 +59,8 @@ class GlobalReadyRecoveryTest {
     @Test void 前两张长期活房或未知票不挡后续离线结束票()throws Exception {
         var store=mock(GlobalMatchStore.class);var battle=mock(BattleNodeService.class);var ids=mock(MatchIds.class);
         var first=ticket(1,101);var second=ticket(2,102);var third=ticket(3,103);
-        when(store.readyCandidates(0,0)).thenReturn(List.of(first,second,third));when(store.readyCandidates(2,2)).thenReturn(List.of(third));
+        when(store.readyCandidates(eq(0L),eq(0L),any())).thenReturn(List.of(first,second,third));
+        when(store.readyCandidates(eq(2L),eq(2L),any())).thenReturn(List.of(third));
         when(store.formation(101)).thenReturn(formation(first));when(store.formation(102)).thenReturn(formation(second));when(store.formation(103)).thenReturn(formation(third));
         var checked=new CountDownLatch(2);var released=new CountDownLatch(1);
         when(battle.queryBattleCreation(any())).thenAnswer(call->{QueryBattleCreationRequest request=call.getArgument(0);long id=request.getBattleId();

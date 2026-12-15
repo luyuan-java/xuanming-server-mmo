@@ -643,8 +643,6 @@ public final class RankedTables {
                 .setPresetId(row.getId())
                 .setRoleKind(row.getRoleKind())
                 .setCode(row.getCode())
-                .setName(row.getName())
-                .setRoleTag(row.getRoleTag())
                 .setPetTableId(row.getPetTableId())
                 .addWeights(row.getWeightCon())
                 .addWeights(row.getWeightSpi())
@@ -654,7 +652,6 @@ public final class RankedTables {
                 .addAllPetEntryIds(row.getPetEntryIdsList())
                 .addAllPetEntryPoints(row.getPetEntryPointsList())
                 .setSort(row.getSort())
-                .setDesc(row.getDesc())
                 .build();
     }
 }

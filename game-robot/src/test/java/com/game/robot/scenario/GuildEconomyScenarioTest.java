@@ -46,30 +46,27 @@ class GuildEconomyScenarioTest {
     void 写死的捐献与升级期望值与同步来的配表一致() {
         ConfigTables tables = tables();
         assertThat(tables.guildDonate().size()).isEqualTo(GuildEconomyScenario.DONATE_OPTION_COUNT);
-        for (GuildEconomyScenario.DonateRow row : List.of(GuildEconomyScenario.DONATE_BIG, GuildEconomyScenario.DONATE_SPIRIT)) {
-            GuildDonateTable t = tables.guildDonate().get(row.id());
-            assertThat(new GuildEconomyScenario.DonateRow(t.getId(), t.getCurrencyType(), t.getCostAmount(), t.getContributionGain(),
-                    t.getFundsGain(), t.getDailyLimit(), t.getMinGuildLevel())).isEqualTo(row);
-            assertThat(t.getName()).as("捐献页按名字展示").isNotEmpty();
-        }
-        assertThat(GuildEconomyScenario.DONATE_BIG.currencyType()).isEqualTo(GuildEconomyScenario.CURRENCY_SILVER);
-        assertThat(GuildEconomyScenario.DONATE_SPIRIT.currencyType()).isEqualTo(GuildEconomyScenario.CURRENCY_SPIRIT);
+        GuildEconomyScenario.DonateRow row = GuildEconomyScenario.DONATE_SILVER;
+        GuildDonateTable t = tables.guildDonate().get(row.id());
+        assertThat(new GuildEconomyScenario.DonateRow(t.getId(), t.getCurrencyType(), t.getCostAmount(), t.getContributionGain(),
+                t.getFundsGain(), t.getDailyLimit(), t.getMinGuildLevel())).isEqualTo(row);
+        assertThat(t.getName()).as("捐献页按名字展示").isNotEmpty();
+        assertThat(row.currencyType()).isEqualTo(GuildEconomyScenario.CURRENCY_SILVER);
         assertThat(tables.guildDonate().contains(GuildScenario.UNKNOWN_DONATE_ID)).as("未知捐献项必须查不到").isFalse();
-        // 第 6 步要撞上限、第 7 步资金要够升级：两次大捐 + 灵石捐的资金减去 1 级花费 = 第 9 步的 24,000
-        assertThat(GuildEconomyScenario.DONATE_BIG.dailyLimit()).isEqualTo(2);
+        // 第 5–6 步捐满每日上限后撞上限、资金够升 Lv.2 但升 Lv.3 不够：3 次 × 2,000 − 5,000 = 1,000 < 12,000
+        assertThat(row.dailyLimit()).isEqualTo(3);
         GuildLevelTable level1 = tables.guildLevel().get(1);
         GuildLevelTable level2 = tables.guildLevel().get(2);
         assertThat(level1.getUpgradeCostFunds()).isEqualTo(GuildEconomyScenario.LEVEL1_UPGRADE_COST);
         assertThat(level2.getUpgradeCostFunds()).isEqualTo(GuildEconomyScenario.LEVEL2_UPGRADE_COST);
         assertThat(level1.getMaxMembers()).isEqualTo(GuildEconomyScenario.LEVEL1_MAX_MEMBERS);
         assertThat(level2.getMaxMembers()).isEqualTo(GuildEconomyScenario.LEVEL2_MAX_MEMBERS);
-        long funds = 2 * GuildEconomyScenario.DONATE_BIG.fundsGain() + GuildEconomyScenario.DONATE_SPIRIT.fundsGain();
+        long funds = (long) row.dailyLimit() * row.fundsGain();
         assertThat(funds).isGreaterThanOrEqualTo(GuildEconomyScenario.LEVEL1_UPGRADE_COST);
-        assertThat(funds - GuildEconomyScenario.LEVEL1_UPGRADE_COST).isEqualTo(24_000)
+        assertThat(funds - GuildEconomyScenario.LEVEL1_UPGRADE_COST).isEqualTo(1_000)
                 .as("第 9 步 Lv.2 再升要撞 14022").isLessThan(GuildEconomyScenario.LEVEL2_UPGRADE_COST);
-        // GM 发的钱刚好够第 5–7 步
-        assertThat(GuildEconomyScenario.GM_SILVER).isGreaterThanOrEqualTo(2 * GuildEconomyScenario.DONATE_BIG.cost());
-        assertThat(GuildEconomyScenario.GM_SPIRIT).isGreaterThanOrEqualTo(GuildEconomyScenario.DONATE_SPIRIT.cost());
+        // GM 发的钱刚好够第 5–6 步
+        assertThat(GuildEconomyScenario.GM_SILVER).isGreaterThanOrEqualTo((long) row.dailyLimit() * row.cost());
     }
 
     @Test
@@ -87,15 +84,16 @@ class GuildEconomyScenarioTest {
         assertThat(tables.guildShop().contains(GuildEconomyScenario.UNKNOWN_GOODS_ID)).isFalse();
         // 第 12 / 13 步的前提
         assertThat(GuildEconomyScenario.GOODS_AMULET.maxBuyCount()).as("堆叠 1 的物品单次 1 份").isEqualTo(1);
+        assertThat(GuildEconomyScenario.GOODS_AMULET.limitPeriod()).isEqualTo(GameDay.PERIOD_LIFETIME);
         assertThat(GuildEconomyScenario.GOODS_LEVEL2.requiredLevel()).isEqualTo(2);
         assertThat(GuildEconomyScenario.GOODS_LEVEL3.requiredLevel()).isEqualTo(3);
-        assertThat(GuildEconomyScenario.GOODS_LANTERN.limitPeriod()).as("花灯每游戏日限购").isEqualTo(GameDay.PERIOD_DAILY);
-        assertThat(GuildEconomyScenario.GOODS_PILL.limitPeriod()).isEqualTo(GameDay.PERIOD_DAILY);
-        long balance = 2 * GuildEconomyScenario.DONATE_BIG.contributionGain() + GuildEconomyScenario.DONATE_SPIRIT.contributionGain();
-        assertThat(balance).isEqualTo(440);
-        long after = balance - GuildEconomyScenario.GOODS_PILL.cost()
-                - GuildEconomyScenario.GOODS_LANTERN.limitCount() * GuildEconomyScenario.GOODS_LANTERN.cost();
-        assertThat(after).as("101 一份 + 301 五份之后").isEqualTo(160);
+        assertThat(GuildEconomyScenario.GOODS_LEVEL3.limitPeriod()).isEqualTo(GameDay.PERIOD_WEEKLY);
+        assertThat(GuildEconomyScenario.GOODS_LANTERN.limitPeriod()).isEqualTo(GameDay.PERIOD_NONE);
+        assertThat(GuildEconomyScenario.GOODS_PILL.limitPeriod()).isEqualTo(GameDay.PERIOD_NONE);
+        long balance = (long) GuildEconomyScenario.DONATE_SILVER.dailyLimit() * GuildEconomyScenario.DONATE_SILVER.contributionGain();
+        assertThat(balance).isEqualTo(60);
+        long after = balance - 2 * GuildEconomyScenario.GOODS_PILL.cost();
+        assertThat(after).as("101 两份（第 11 步 + 第 13 步）之后帮贡清零").isZero();
         // 第 12 步 B 帮贡 0 兑 101 → 14031；A 兑 104 → 14029（Lv.2 < 3）
         assertThat(GuildEconomyScenario.GOODS_PILL.cost()).isPositive();
     }
@@ -162,13 +160,14 @@ class GuildEconomyScenarioTest {
 
     @Test
     void 捐献视图判定_op_id_与配表行() {
-        GuildDonationView ok = donation(GuildEconomyScenario.DONATE_BIG).build();
-        assertThat(GuildEconomyScenario.donationViewProblem(ok, GuildEconomyScenario.DONATE_BIG)).isEmpty();
-        assertThat(GuildEconomyScenario.donationViewProblem(ok.toBuilder().setOpId(0).build(), GuildEconomyScenario.DONATE_BIG))
+        GuildDonationView ok = donation(GuildEconomyScenario.DONATE_SILVER).build();
+        assertThat(GuildEconomyScenario.donationViewProblem(ok, GuildEconomyScenario.DONATE_SILVER)).isEmpty();
+        assertThat(GuildEconomyScenario.donationViewProblem(ok.toBuilder().setOpId(0).build(), GuildEconomyScenario.DONATE_SILVER))
                 .contains("op_id");
-        assertThat(GuildEconomyScenario.donationViewProblem(ok.toBuilder().setCostAmount(1).build(), GuildEconomyScenario.DONATE_BIG))
+        assertThat(GuildEconomyScenario.donationViewProblem(ok.toBuilder().setCostAmount(1).build(), GuildEconomyScenario.DONATE_SILVER))
                 .contains("与配表行不符");
-        assertThat(GuildEconomyScenario.donationViewProblem(ok, GuildEconomyScenario.DONATE_SPIRIT)).contains("donate_id=3");
+        GuildEconomyScenario.DonateRow other = new GuildEconomyScenario.DonateRow(2, 0, 10_000, 20, 2_000, 3, 1);
+        assertThat(GuildEconomyScenario.donationViewProblem(ok, other)).contains("donate_id=2");
         assertThat(GuildEconomyScenario.describe(ok)).contains("op=9223372036854775809", "GUILD_ASSET_ORDER_STATUS_APPLIED")
                 .doesNotContain("-");
     }
@@ -176,18 +175,16 @@ class GuildEconomyScenarioTest {
     @Test
     void 捐献页判定_升序_字段_解锁位() {
         GetGuildDonateOptionsResponse ok = GetGuildDonateOptionsResponse.newBuilder()
-                .addOptions(GuildDonateOptionView.newBuilder().setDonateId(1).setName("小捐"))
-                .addOptions(option(GuildEconomyScenario.DONATE_BIG, true))
-                .addOptions(option(GuildEconomyScenario.DONATE_SPIRIT, true)).build();
+                .addOptions(option(GuildEconomyScenario.DONATE_SILVER, true)).build();
         assertThat(GuildEconomyScenario.donateOptionsProblem(ok, 1)).isEmpty();
-        GetGuildDonateOptionsResponse unsorted = ok.toBuilder().clearOptions()
-                .addOptions(option(GuildEconomyScenario.DONATE_SPIRIT, true))
-                .addOptions(option(GuildEconomyScenario.DONATE_BIG, true)).build();
+        GetGuildDonateOptionsResponse unsorted = GetGuildDonateOptionsResponse.newBuilder()
+                .addOptions(GuildDonateOptionView.newBuilder().setDonateId(2))
+                .addOptions(option(GuildEconomyScenario.DONATE_SILVER, true)).build();
         assertThat(GuildEconomyScenario.donateOptionsProblem(unsorted, 1)).contains("升序");
         assertThat(GuildEconomyScenario.donateOptionsProblem(ok, 0)).as("等级 0 < 门槛 1，unlocked 应为 false").contains("unlocked=false");
-        GetGuildDonateOptionsResponse missing = ok.toBuilder().removeOptions(2).build();
-        assertThat(GuildEconomyScenario.donateOptionsProblem(missing, 1)).contains("缺少选项 3");
-        assertThat(GuildEconomyScenario.option(missing, 3).getDonateId()).isZero();
+        GetGuildDonateOptionsResponse missing = GetGuildDonateOptionsResponse.getDefaultInstance();
+        assertThat(GuildEconomyScenario.donateOptionsProblem(missing, 1)).contains("缺少选项 1");
+        assertThat(GuildEconomyScenario.option(missing, 1).getDonateId()).isZero();
     }
 
     @Test
@@ -262,7 +259,7 @@ class GuildEconomyScenarioTest {
     }
 
     private static GuildDonateOptionView option(GuildEconomyScenario.DonateRow row, boolean unlocked) {
-        return GuildDonateOptionView.newBuilder().setDonateId(row.id()).setName("捐" + row.id()).setCurrencyType(row.currencyType())
+        return GuildDonateOptionView.newBuilder().setDonateId(row.id()).setCurrencyType(row.currencyType())
                 .setCostAmount(row.cost()).setContributionGain(row.contributionGain()).setFundsGain(row.fundsGain())
                 .setDailyLimit(row.dailyLimit()).setMinGuildLevel(row.minGuildLevel()).setUnlocked(unlocked).build();
     }
@@ -271,7 +268,7 @@ class GuildEconomyScenarioTest {
     private static GetGuildShopResponse shop(int guildLevel) {
         GetGuildShopResponse.Builder out = GetGuildShopResponse.newBuilder();
         for (GuildEconomyScenario.GoodsRow row : GuildEconomyScenario.CHECKED_GOODS) {
-            out.addGoods(GuildShopGoodsView.newBuilder().setGoodsId(row.id()).setName("货" + row.id()).setCategory(row.id() / 100)
+            out.addGoods(GuildShopGoodsView.newBuilder().setGoodsId(row.id()).setCategory(row.id() / 100)
                     .setItemId(row.itemId()).setItemCount(row.itemCount()).setCostContribution(row.cost())
                     .setRequiredGuildLevel(row.requiredLevel()).setUnlocked(guildLevel >= row.requiredLevel())
                     .setLimitPeriod(row.limitPeriod()).setLimitCount(row.limitCount()).setMaxBuyCount(row.maxBuyCount()));

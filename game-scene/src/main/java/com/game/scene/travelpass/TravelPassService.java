@@ -729,7 +729,6 @@ public final class TravelPassService {
                                         Long.toUnsignedString(snap.getPremiumPrice() > 0 ? snap.getPremiumPrice() : 180L));
                 PlayerActivityInfo.Builder entry = PlayerActivityInfo.newBuilder()
                         .setActivityId(ACTIVITY_ID_TRAVEL_PASS)
-                        .setName(snap.getName())
                         .setDescription(desc)
                         .setIconKey(snap.getIconKey())
                         .setStatus(PlayerActivityStatus.PLAYER_ACTIVITY_OPEN)
@@ -754,7 +753,6 @@ public final class TravelPassService {
                     entry.addRewards(PlayerActivityRewardItem.newBuilder()
                             .setItemConfigId(itemId)
                             .setCount(itemId == 3402 ? 2 : 1)
-                            .setName(itemRow.getName())
                             .setIconKey(itemRow.getIconKey())
                             .setBindingDescription(ServerTextIds.encode(ServerTextIds.SERVER_ITEM_BINDING_SELF_ONLY)));
                 }
@@ -903,8 +901,6 @@ public final class TravelPassService {
                 .setPassRevision(comp.passRevision())
                 .setPassId(season.id())
                 .setConfigRevision(season.configRevision())
-                .setName(season.name())
-                .setDescription(season.description())
                 .setIconKey(season.iconKey())
                 .setBannerAssetKey(season.bannerAssetKey())
                 .setStartsAtMs(season.startsAtMs())
@@ -931,7 +927,6 @@ public final class TravelPassService {
             }
             out.addBookshelf(TravelPassCatalogEntry.newBuilder()
                     .setPassId(shelf.id())
-                    .setName(shelf.name())
                     .setSortOrder(shelf.sortOrder())
                     .setIsArchived(shelf.archived())
                     .setIsActive(shelf.id() == activePassId)
@@ -967,20 +962,16 @@ public final class TravelPassService {
                     .setReached(reached)
                     .setFreeItemId(tier.freeItemId())
                     .setFreeItemCount(tier.freeItemCount())
-                    .setFreeItemName(tier.freeItemName())
                     .setFreeItemIconKey(tier.freeItemIconKey())
                     .setFreeGold(tier.freeGold())
                     .setFreeCosmeticKey(tier.freeCosmeticKey())
-                    .setFreeCosmeticName(tier.freeCosmeticName())
                     .setFreeClaimed(freeClaimed)
                     .setFreeCanClaim(freeCanClaim)
                     .setPremiumItemId(tier.premiumItemId())
                     .setPremiumItemCount(tier.premiumItemCount())
-                    .setPremiumItemName(tier.premiumItemName())
                     .setPremiumItemIconKey(tier.premiumItemIconKey())
                     .setPremiumGold(tier.premiumGold())
                     .setPremiumCosmeticKey(tier.premiumCosmeticKey())
-                    .setPremiumCosmeticName(tier.premiumCosmeticName())
                     .setPremiumClaimed(premClaimed)
                     .setPremiumCanClaim(premCanClaim));
         }

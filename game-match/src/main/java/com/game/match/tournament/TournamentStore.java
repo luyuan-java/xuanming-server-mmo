@@ -1109,6 +1109,22 @@ public final class TournamentStore {
         });
     }
 
+    /** 统计赛季中正在战斗或 BO3 局间换阵的淘汰赛对局数（供开发期 GM 推进前防误拨钟，对齐 Go CountLiveTournamentKnockoutGames）。 */
+    public int countLiveKnockoutGames(int seasonId) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT COUNT(*) FROM " + MatchFeatureTables.TOURNAMENT_MATCH
+                             + " WHERE season_id=? AND phase=? AND state IN (?,?)")) {
+            ps.setInt(1, seasonId);
+            ps.setInt(2, TournamentMatchPhase.TOURNAMENT_MATCH_PHASE_KNOCKOUT_VALUE);
+            ps.setInt(3, TournamentMatchState.TOURNAMENT_MATCH_STATE_IN_BATTLE_VALUE);
+            ps.setInt(4, TournamentMatchState.TOURNAMENT_MATCH_STATE_INTERMISSION_VALUE);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+    }
+
     /** 可恢复驱动锦标赛四阶段推进（REGISTRATION -> QUALIFIER -> KNOCKOUT -> SETTLED -> 下一赛季）。 */
     public void advanceSeason(long nowOverrideMs, LongSupplier idGenerator) throws SQLException {
         long now = nowOverrideMs > 0L ? nowOverrideMs : clockMs.getAsLong();
@@ -3173,7 +3189,6 @@ public final class TournamentStore {
                 TournamentHighlightTag tagEnum = TournamentHighlightTag.forNumber(cand.cls().tag());
                 resp.addHighlights(TournamentHighlightEntry.newBuilder()
                         .setTag(tagEnum == null ? TournamentHighlightTag.TOURNAMENT_HIGHLIGHT_TAG_UNSPECIFIED : tagEnum)
-                        .setTagLabel(cand.cls().label())
                         .setMatch(toMatchView(cand.rec(), squads, cand.gameIds()))
                         .build());
             }
@@ -3352,7 +3367,6 @@ public final class TournamentStore {
         TournamentSeasonView.Builder b = TournamentSeasonView.newBuilder()
                 .setSeasonId(r.seasonId())
                 .setSeasonKey(r.seasonKey())
-                .setSeasonName(r.seasonName())
                 .setRuleVersion(r.ruleVersion())
                 .setStage(stage == null ? TournamentStage.TOURNAMENT_STAGE_UNSPECIFIED : stage)
                 .setEnabled(rule.getEnabled())

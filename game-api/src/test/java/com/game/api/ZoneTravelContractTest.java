@@ -108,7 +108,8 @@ class ZoneTravelContractTest {
         assertThat(old.getTicketPlayerId()).isZero();
         assertThat(old.getTicketTargetZoneId()).isZero();
         assertThat(old.getOwnerRevision()).isZero();
-        assertThat(SessionContext.getDescriptor().getFields()).hasSize(10);
+        // 11 ticket_account_digest / 12 release_track 由后续批次追加，见 game-api 的 client_call.proto。
+        assertThat(SessionContext.getDescriptor().getFields()).hasSize(12);
         FieldDescriptor revision = SessionContext.getDescriptor().findFieldByNumber(10);
         assertThat(revision.getName()).isEqualTo("owner_revision");
         assertThat(revision.getType()).isEqualTo(FieldDescriptor.Type.UINT64);

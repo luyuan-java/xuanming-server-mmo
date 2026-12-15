@@ -79,7 +79,7 @@ class CurrencyFeatureTest {
     }
 
     @Test
-    void 新号查余额_三个币种槽全0_tip为0() throws Exception {
+    void 新号查余额_四个币种槽全0_tip为0() throws Exception {
         start(RunMode.DEV, null);
 
         GetCurrencyListResponse response = GetCurrencyListResponse.parseFrom(call("GetCurrencyList",
@@ -87,7 +87,7 @@ class CurrencyFeatureTest {
 
         assertThat(response.hasErrorMessage()).isTrue();
         assertThat(response.getErrorMessage().getId()).isZero();
-        assertThat(response.getCurrency().getValuesList()).containsExactly(0L, 0L, 0L);
+        assertThat(response.getCurrency().getValuesList()).containsExactly(0L, 0L, 0L, 0L);
     }
 
     @Test
@@ -113,7 +113,7 @@ class CurrencyFeatureTest {
         assertThat(audits).containsExactly(
                 new Audited(PLAYER, Wallet.DIAMOND, 500, 0, 500, Reason.GM_GRANT),
                 new Audited(PLAYER, Wallet.DIAMOND, -120, 500, 380, Reason.GM_DEDUCT));
-        assertThat(balances()).containsExactly(0L, 380L, 0L);
+        assertThat(balances()).containsExactly(0L, 380L, 0L, 0L);
     }
 
     @Test
@@ -133,7 +133,7 @@ class CurrencyFeatureTest {
         assertThat(blocked.getErrorMessage().getId()).isZero();
         assertThat(rejected.getErrorMessage().getId()).isEqualTo(27005);
         assertThat(list.getCurrency().getBlockedTypesList()).containsExactly(Wallet.GOLD);
-        assertThat(balances()).containsExactly(1L, 0L, 0L);
+        assertThat(balances()).containsExactly(1L, 0L, 0L, 0L);
         assertThat(audits).hasSize(1);
     }
 
@@ -148,7 +148,7 @@ class CurrencyFeatureTest {
         GmAddCurrencyResponse response = GmAddCurrencyResponse.parseFrom(reply.getSerializedMessage());
         assertThat(response.getErrorMessage().getId()).isEqualTo(1006);
         assertThat(audits).isEmpty();
-        assertThat(balances()).containsExactly(0L, 0L, 0L);
+        assertThat(balances()).containsExactly(0L, 0L, 0L, 0L);
     }
 
     /**
@@ -175,7 +175,7 @@ class CurrencyFeatureTest {
             assertThat(reply.getSerializedMessage().isEmpty()).as("信封错误，不带应答体").isTrue();
         });
         assertThat(audits).isEmpty();
-        assertThat(balances()).containsExactly(0L, 0L, 0L);
+        assertThat(balances()).containsExactly(0L, 0L, 0L, 0L);
     }
 
     @Test
@@ -188,12 +188,12 @@ class CurrencyFeatureTest {
 
         PlayerSave save = repo.saves().getLast();
         CurrencyState saved = save.state().getCurrency();
-        assertThat(saved.getBalancesList()).containsExactly(0L, 0L, 7L);
+        assertThat(saved.getBalancesList()).containsExactly(0L, 0L, 7L, 0L);
         assertThat(saved.getBlockedTypesList()).containsExactly(Wallet.GOLD);
 
         sink.clear();
         start(RunMode.DEV, save.state(), save.ownerEpoch() + 1);
-        assertThat(balances()).containsExactly(0L, 0L, 7L);
+        assertThat(balances()).containsExactly(0L, 0L, 7L, 0L);
     }
 
     @Test

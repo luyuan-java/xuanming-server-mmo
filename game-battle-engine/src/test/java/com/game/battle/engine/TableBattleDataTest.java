@@ -89,6 +89,11 @@ class TableBattleDataTest {
                 .filter(d -> BattleConstants.isNpcIsolatedEncounterKind(d.getBossTrialKind()))
                 .flatMap(d -> data.dungeonMonsterIds(d.getId()).stream())
                 .collect(java.util.stream.Collectors.toSet());
+        // 帮会全天帮战灵脉守卫（go/guild/internal/war/rules.go GuardianBattleConfigID = 401/402/403）：奖励走帮战结算，零普通经验/银两/不可捕捉。
+        java.util.Set<Integer> guildWarGuardianMonsters = tables.dungeon().all().stream()
+                .filter(d -> d.getId() >= 401 && d.getId() <= 403)
+                .flatMap(d -> data.dungeonMonsterIds(d.getId()).stream())
+                .collect(java.util.stream.Collectors.toSet());
         for (MonsterTable row : tables.monster().all()) {
             MonsterTable found = data.monster(row.getId()).orElseThrow();
             assertThat(found.getHealth()).as("0 血怪物开局即死 id=%d", row.getId()).isNotZero();
@@ -107,6 +112,13 @@ class TableBattleDataTest {
                 assertThat(found.getExpReward()).as("归元城NPC隔离玩法不应配普通经验 id=%d", row.getId()).isZero();
                 assertThat(found.getGoldReward()).as("归元城NPC隔离玩法不应配普通银两 id=%d", row.getId()).isZero();
                 assertThat(found.getCapturePetTableId()).as("归元城NPC隔离玩法不应可捕捉 id=%d", row.getId()).isZero();
+                continue;
+            }
+            if (guildWarGuardianMonsters.contains(row.getId())) {
+                assertThat(found.getStrength()).as("0 力量怪物打不出伤害 id=%d", row.getId()).isNotZero();
+                assertThat(found.getExpReward()).as("帮战灵脉守卫不应配普通经验 id=%d", row.getId()).isZero();
+                assertThat(found.getGoldReward()).as("帮战灵脉守卫不应配普通银两 id=%d", row.getId()).isZero();
+                assertThat(found.getCapturePetTableId()).as("帮战灵脉守卫不应可捕捉 id=%d", row.getId()).isZero();
                 continue;
             }
             assertThat(found.getStrength()).as("0 力量怪物打不出伤害 id=%d", row.getId()).isNotZero();

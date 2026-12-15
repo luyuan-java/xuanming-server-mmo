@@ -101,34 +101,32 @@ public final class GuildEconomyScenario {
     record GoodsRow(int id, int itemId, int itemCount, long cost, int requiredLevel, int limitPeriod, int limitCount, int maxBuyCount) {
     }
 
-    // ---- 期望值来自默认配表 GuildDonate / GuildShop / GuildLevel / Item。与基线一样**故意写死**（Go :59-95）：同时盯住「配表被人改了」
-    // 与「服务端没按配表算」；GuildEconomyScenarioTest 核对它们与同步来的配表一致，配表真要改就改这里。----
-    static final DonateRow DONATE_BIG = new DonateRow(2, 0, 100_000, 120, 12_000, 2, 1);
-    static final DonateRow DONATE_SPIRIT = new DonateRow(3, 1, 100, 200, 20_000, 1, 1);
-    static final int DONATE_OPTION_COUNT = 3;
+    // ---- 期望值来自默认配表 GuildDonate / GuildShop / GuildLevel / Item（去打卡化后仅保留 1 档银两捐献与去日限购商店）。与基线一样**故意写死**：
+    // 同时盯住「配表被人改了」与「服务端没按配表算」；GuildEconomyScenarioTest 核对它们与同步来的配表一致，配表真要改就改这里。----
+    static final DonateRow DONATE_SILVER = new DonateRow(1, 0, 10_000, 20, 2_000, 3, 1);
+    static final int DONATE_OPTION_COUNT = 1;
 
-    static final long LEVEL1_UPGRADE_COST = 20_000;
-    static final long LEVEL2_UPGRADE_COST = 50_000;
+    static final long LEVEL1_UPGRADE_COST = 5_000;
+    static final long LEVEL2_UPGRADE_COST = 12_000;
     static final int LEVEL1_MAX_MEMBERS = 30;
     static final int LEVEL2_MAX_MEMBERS = 35;
 
-    static final int SHOP_GOODS_COUNT = 11;
-    /** 培元丹：物品 15 × 5，帮贡 30，每日 10 份；物品堆叠 999 → 单次 min(999 / 5, 20) = 20 份。 */
-    static final GoodsRow GOODS_PILL = new GoodsRow(101, 15, 5, 30, 1, 1, 10, 20);
-    /** 需帮会 Lv.2。 */
-    static final GoodsRow GOODS_LEVEL2 = new GoodsRow(103, 17, 1, 80, 2, 1, 5, 20);
-    /** 需帮会 Lv.3（每周 5 份）。 */
-    static final GoodsRow GOODS_LEVEL3 = new GoodsRow(104, 18, 1, 150, 3, 2, 5, 20);
-    /** 堆叠 1 的物品：单次最多 1 份。 */
-    static final GoodsRow GOODS_AMULET = new GoodsRow(202, 12, 1, 800, 4, 2, 1, 1);
-    /** 花灯：帮贡 50，每日 5 份。 */
-    static final GoodsRow GOODS_LANTERN = new GoodsRow(301, 21, 1, 50, 1, 1, 5, 20);
+    static final int SHOP_GOODS_COUNT = 17;
+    /** 培元丹：物品 15 × 5，帮贡 30，不限购；物品堆叠 999 → 单次 min(999 / 5, 20) = 20 份。 */
+    static final GoodsRow GOODS_PILL = new GoodsRow(101, 15, 5, 30, 1, GameDay.PERIOD_NONE, 0, 20);
+    /** 需帮会 Lv.2，不限购。 */
+    static final GoodsRow GOODS_LEVEL2 = new GoodsRow(103, 17, 1, 80, 2, GameDay.PERIOD_NONE, 0, 20);
+    /** 需帮会 Lv.3（每周 3 份）。 */
+    static final GoodsRow GOODS_LEVEL3 = new GoodsRow(104, 18, 1, 150, 3, GameDay.PERIOD_WEEKLY, 3, 20);
+    /** 堆叠 1 的物品（终身 1 份）：单次最多 1 份。 */
+    static final GoodsRow GOODS_AMULET = new GoodsRow(202, 12, 1, 800, 4, GameDay.PERIOD_LIFETIME, 1, 1);
+    /** 花灯：帮贡 50，不限购。 */
+    static final GoodsRow GOODS_LANTERN = new GoodsRow(301, 21, 1, 50, 1, GameDay.PERIOD_NONE, 0, 20);
     static final List<GoodsRow> CHECKED_GOODS = List.of(GOODS_PILL, GOODS_LEVEL2, GOODS_LEVEL3, GOODS_AMULET, GOODS_LANTERN);
     /** 配表里没有的商品（表校验要求 id ≠ 0）。 */
     static final int UNKNOWN_GOODS_ID = 0;
 
-    static final long GM_SILVER = 300_000;
-    static final long GM_SPIRIT = 100;
+    static final long GM_SILVER = 50_000;
     /** 货币槽位：银两 = 金币 0、灵石 = 钻石 1（Go :97-103；与 CurrencyScenario 同序）。 */
     static final int CURRENCY_SILVER = 0;
     static final int CURRENCY_SPIRIT = 1;
@@ -276,7 +274,7 @@ public final class GuildEconomyScenario {
                 "第 2 步 A 读捐献页：" + DONATE_OPTION_COUNT + " 个选项、没有结算中", describe(options));
         String optionsProblem = donateOptionsProblem(options, 1);
         report.check(optionsProblem.isEmpty() && options.getContributionTotal() == 0 && options.getContributionBalance() == 0,
-                "第 2 步 选项按 donate_id 升序；大捐 / 灵石捐的币种、花费、收益、每日次数、门槛与配表一致且已解锁；本人帮贡 0 / 0",
+                "第 2 步 选项按 donate_id 升序；银两捐献的币种、花费、收益、每日次数、门槛与配表一致且已解锁；本人帮贡 0 / 0",
                 optionsProblem.isEmpty() ? describe(options) : optionsProblem, REF);
         report.check(resetMatches(options.getNextDailyResetMs(), before, after, GameDay::nextDailyResetMillis),
                 "第 2 步 捐献页 next_daily_reset_ms 是下一个游戏日切点（UTC+8 05:00）",
@@ -295,73 +293,58 @@ public final class GuildEconomyScenario {
                 "第 2 步 商店 next_daily / next_weekly_reset_ms 是下一个游戏日 / 游戏周切点（周一 05:00）",
                 resetDetail(shopPage.getNextDailyResetMs(), before, GameDay::nextDailyResetMillis) + "；"
                         + resetDetail(shopPage.getNextWeeklyResetMs(), before, GameDay::nextWeeklyResetMillis), REF);
-        int bigUsed = option(options, DONATE_BIG.id()).getUsedToday();
-        int spiritUsed = option(options, DONATE_SPIRIT.id()).getUsedToday();
-        int pillUsed = goods(shopPage, GOODS_PILL.id()).getUsedCount();
-        int lanternUsed = goods(shopPage, GOODS_LANTERN.id()).getUsedCount();
-        must(bigUsed == 0 && spiritUsed == 0 && pillUsed == 0 && lanternUsed == 0, "第 2 步 今日用量全为 0（基线 full 模式）",
-                "大捐 " + bigUsed + " 灵石捐 " + spiritUsed + " 兑 101 " + pillUsed + " 兑 301 " + lanternUsed
-                        + "；非 0 说明同一游戏日重复用了同一个 --run-tag（计数按玩家、按游戏日，解散清不掉），省略 --run-tag 换新号");
+        int donateUsed = option(options, DONATE_SILVER.id()).getUsedToday();
+        must(donateUsed == 0, "第 2 步 今日捐献用量为 0（基线 full 模式）",
+                "银两捐献 " + donateUsed + "；非 0 说明同一游戏日重复用了同一个 --run-tag（计数按玩家、按游戏日，解散清不掉），省略 --run-tag 换新号");
         report.note("economy mode=full guild_id=" + uid(guildId));
 
-        // ---- 第 3 步：B 的灵石清零（第 8 步要 B 余额不足；Go :218-222） ----
-        long bSpirit = currency(bag(b), CURRENCY_SPIRIT);
-        if (bSpirit != 0) {
-            GmDeductCurrencyResponse deducted = gmDeduct(b, CURRENCY_SPIRIT, bSpirit);
-            must(deducted.getErrorMessage().getId() == 0 && deducted.getBalanceAfter() == 0, "第 3 步 GM 把 B 的灵石扣到 0（49）",
+        // ---- 第 3 步：B 的银两清零（第 8 步要 B 余额不足） ----
+        long bSilver = currency(bag(b), CURRENCY_SILVER);
+        if (bSilver != 0) {
+            GmDeductCurrencyResponse deducted = gmDeduct(b, CURRENCY_SILVER, bSilver);
+            must(deducted.getErrorMessage().getId() == 0 && deducted.getBalanceAfter() == 0, "第 3 步 GM 把 B 的银两扣到 0（49）",
                     "tip=" + deducted.getErrorMessage().getId() + " balance_after=" + uid(deducted.getBalanceAfter()));
         } else {
-            report.note("第 3 步 B 的灵石本就是 0（新号），不用 GM 扣");
+            report.note("第 3 步 B 的银两本就是 0（新号），不用 GM 扣");
         }
 
-        // ---- 第 4 步：GM 发钱（Go :240-245） ----
+        // ---- 第 4 步：GM 发钱 ----
         BagInfo aBag0 = bag(a);
         long silver0 = currency(aBag0, CURRENCY_SILVER);
-        long spirit0 = currency(aBag0, CURRENCY_SPIRIT);
         GmAddCurrencyResponse silverAdded = gmAdd(a, CURRENCY_SILVER, GM_SILVER);
         must(silverAdded.getErrorMessage().getId() == 0 && silverAdded.getBalanceAfter() == silver0 + GM_SILVER,
                 "第 4 步 GM 给 A 加 " + GM_SILVER + " 银两（37）", "tip=" + silverAdded.getErrorMessage().getId() + " balance_after="
                         + uid(silverAdded.getBalanceAfter()) + "，期望 " + uid(silver0 + GM_SILVER));
-        GmAddCurrencyResponse spiritAdded = gmAdd(a, CURRENCY_SPIRIT, GM_SPIRIT);
-        must(spiritAdded.getErrorMessage().getId() == 0 && spiritAdded.getBalanceAfter() == spirit0 + GM_SPIRIT,
-                "第 4 步 GM 给 A 加 " + GM_SPIRIT + " 灵石（37）", "tip=" + spiritAdded.getErrorMessage().getId() + " balance_after="
-                        + uid(spiritAdded.getBalanceAfter()) + "，期望 " + uid(spirit0 + GM_SPIRIT));
 
-        // ---- 第 5 / 6 步：大捐两次，第三次撞每日上限（Go :247-256） ----
+        // ---- 第 5 / 6 步：银两捐献满每日上限（3 次），第 4 次撞上限 ----
         int aSection = a.mark();
         int bSection = b.mark();
-        donateApplied(a, DONATE_BIG, "第 5 步");
-        checkGuild(a, "第 5 步", 1, DONATE_BIG.fundsGain(), DONATE_BIG.contributionGain(), DONATE_BIG.contributionGain());
-        donateApplied(a, DONATE_BIG, "第 6 步");
-        long funds = 2 * DONATE_BIG.fundsGain();
-        long total = 2 * DONATE_BIG.contributionGain();
-        checkGuild(a, "第 6 步", 1, funds, total, total);
-        DonateToGuildResponse limited = donate(a, DONATE_BIG.id());
+        long funds = 0;
+        long total = 0;
+        for (int i = 1; i <= DONATE_SILVER.dailyLimit(); i++) {
+            donateApplied(a, DONATE_SILVER, "第 5 步 第 " + i + " 次");
+            funds += DONATE_SILVER.fundsGain();
+            total += DONATE_SILVER.contributionGain();
+            checkGuild(a, "第 5 步 第 " + i + " 次", 1, funds, total, total);
+        }
+        long balance = total;
+        DonateToGuildResponse limited = donate(a, DONATE_SILVER.id());
         report.check(GuildScenario.tipOf(limited) == TIP_DONATE_LIMIT && !limited.hasDonation(),
-                "第 6 步 第 " + (DONATE_BIG.dailyLimit() + 1) + " 次大捐 → 14024，不写行、不带捐献视图",
+                "第 6 步 第 " + (DONATE_SILVER.dailyLimit() + 1) + " 次捐献 → 14024，不写行、不带捐献视图",
                 describe(limited) + dayHint(startDay), REF);
-        checkGuild(a, "第 6 步 撞上限之后", 1, funds, total, total);
+        checkGuild(a, "第 6 步 撞上限之后", 1, funds, total, balance);
         GetGuildDonateOptionsResponse afterLimit = donateOptions(a);
-        report.check(option(afterLimit, DONATE_BIG.id()).getUsedToday() == DONATE_BIG.dailyLimit()
-                        && afterLimit.getContributionTotal() == total && afterLimit.getContributionBalance() == total,
-                "第 6 步 捐献页：大捐今日用量 " + DONATE_BIG.dailyLimit() + "（撞上限的那次不占）、本人帮贡 " + total + " / " + total,
+        report.check(option(afterLimit, DONATE_SILVER.id()).getUsedToday() == DONATE_SILVER.dailyLimit()
+                        && afterLimit.getContributionTotal() == total && afterLimit.getContributionBalance() == balance,
+                "第 6 步 捐献页：银两捐献今日用量 " + DONATE_SILVER.dailyLimit() + "（撞上限的那次不占）、本人帮贡 " + total + " / " + balance,
                 describe(afterLimit), REF);
 
-        // ---- 第 7 步：灵石捐，核对货币（Go :258-271） ----
-        donateApplied(a, DONATE_SPIRIT, "第 7 步");
-        funds += DONATE_SPIRIT.fundsGain(); // 44,000
-        total += DONATE_SPIRIT.contributionGain(); // 440
-        long balance = total;
-        checkGuild(a, "第 7 步", 1, funds, total, balance);
+        // ---- 第 7 步：核对货币 ----
         BagInfo aBag1 = bag(a);
-        long wantSilver = silver0 + GM_SILVER - 2 * DONATE_BIG.cost();
-        long wantSpirit = spirit0 + GM_SPIRIT - DONATE_SPIRIT.cost();
+        long wantSilver = silver0 + GM_SILVER - (long) DONATE_SILVER.dailyLimit() * DONATE_SILVER.cost();
         report.check(currency(aBag1, CURRENCY_SILVER) == wantSilver,
-                "第 7 步 A 的银两 = 初值 " + uid(silver0) + " + " + GM_SILVER + " − " + 2 * DONATE_BIG.cost(),
+                "第 7 步 A 的银两 = 初值 " + uid(silver0) + " + " + GM_SILVER + " − " + (long) DONATE_SILVER.dailyLimit() * DONATE_SILVER.cost(),
                 "银两 " + uid(currency(aBag1, CURRENCY_SILVER)) + "，期望 " + uid(wantSilver), REF);
-        report.check(currency(aBag1, CURRENCY_SPIRIT) == wantSpirit,
-                "第 7 步 A 的灵石 = 初值 " + uid(spirit0) + " + " + GM_SPIRIT + " − " + DONATE_SPIRIT.cost(),
-                "灵石 " + uid(currency(aBag1, CURRENCY_SPIRIT)) + "，期望 " + uid(wantSpirit), REF);
 
         // ---- 第 8 步：B 余额不足（Go :273-274） ----
         memberCannotAfford(b, "第 8 步");
@@ -437,23 +420,16 @@ public final class GuildEconomyScenario {
         report.check(GuildScenario.tipOf(unknownDonate) == TIP_ASSET_REJECTED && !unknownDonate.hasDonation(),
                 "捐献项 " + GuildScenario.UNKNOWN_DONATE_ID + "（配表没有）→ 14027，不带捐献视图", describe(unknownDonate), REF);
 
-        // ---- 第 13 步：限购（Go :323-334；同号连发由 Bot 的节拍退火） ----
-        for (int i = 1; i <= GOODS_LANTERN.limitCount(); i++) {
-            balance -= GOODS_LANTERN.cost();
-            // Java 增项：第 1 份不填份数（老客户端），服务端按 1 份算（spec §3.5 第 4 步）
-            buyApplied(a, GOODS_LANTERN, i == 1 ? 0 : 1, balance, "第 13 步 第 " + i + " 份");
-        }
-        expectBuyRejected(a, GOODS_LANTERN.id(), 1, TIP_SHOP_LIMIT,
-                "第 13 步 第 " + (GOODS_LANTERN.limitCount() + 1) + " 份 " + GOODS_LANTERN.id() + "（每日 " + GOODS_LANTERN.limitCount()
-                        + " 份）→ 14030" + dayHint(startDay));
+        // ---- 第 13 步：老客户端不填份数按 1 份，且用完帮贡后再兑被拒 ----
+        balance -= GOODS_PILL.cost(); // 0
+        buyApplied(a, GOODS_PILL, 0, balance, "第 13 步 份数 0 按 1 份");
+        expectBuyRejected(a, GOODS_PILL.id(), 1, TIP_CONTRIBUTION_INSUFFICIENT,
+                "第 13 步 A 帮贡用尽后再兑 " + GOODS_PILL.id() + " → 14031");
 
         // ---- 收尾核对（Java 增项） ----
         GetGuildShopResponse finalShop = shop(a);
-        report.check(goods(finalShop, GOODS_PILL.id()).getUsedCount() == 1
-                        && goods(finalShop, GOODS_LANTERN.id()).getUsedCount() == GOODS_LANTERN.limitCount()
-                        && finalShop.getContributionBalance() == balance && finalShop.getPendingOrdersCount() == 0,
-                "收尾 商店：" + GOODS_PILL.id() + " 用量 1、" + GOODS_LANTERN.id() + " 用量 " + GOODS_LANTERN.limitCount()
-                        + "、可用帮贡 " + balance + "、没有待发放", describe(finalShop), REF);
+        report.check(finalShop.getContributionBalance() == balance && finalShop.getPendingOrdersCount() == 0,
+                "收尾 商店：可用帮贡 " + balance + "、没有待发放", describe(finalShop), REF);
         checkGuild(a, "收尾", 2, funds, total, balance);
         checkPushCount(a, aSection, GuildChangeKind.GUILD_CHANGE_KIND_FUNDS_CHANGED,
                 "收尾 A 收到的 FUNDS_CHANGED 条数 = 后台终结的捐献笔数（同步投递当场终结的不推）");
@@ -474,7 +450,7 @@ public final class GuildEconomyScenario {
             GetGuildShopResponse goneShop = shop(a);
             report.check(GuildScenario.tipOf(goneShop) == TIP_NOT_IN_GUILD, "解散后 A 读商店 → 14002",
                     GuildScenario.describeTip(goneShop), REF);
-            DonateToGuildResponse goneDonate = donate(a, DONATE_BIG.id());
+            DonateToGuildResponse goneDonate = donate(a, DONATE_SILVER.id());
             report.check(GuildScenario.tipOf(goneDonate) == TIP_NOT_IN_GUILD && !goneDonate.hasDonation(),
                     "解散后 A 捐献 → 14002、不带捐献视图", describe(goneDonate), REF);
         }
@@ -507,31 +483,31 @@ public final class GuildEconomyScenario {
                 step + " 后台终结推 FUNDS_CHANGED 给本人（actor = 0、target = " + bot.name + "）");
     }
 
-    /** B 灵石为 0 时捐灵石 → 货币不足且视图 REJECTED；次数退回、最近结果记下原因（Go econMemberCannotAfford）。 */
+    /** B 银两为 0 时捐献 → 货币不足且视图 REJECTED；次数退回、最近结果记下原因。 */
     private void memberCannotAfford(GuildScenario.Bot bot, String step) throws RobotException {
         int mark = bot.mark();
-        DonateToGuildResponse response = donate(bot, DONATE_SPIRIT.id());
+        DonateToGuildResponse response = donate(bot, DONATE_SILVER.id());
         int tip = GuildScenario.tipOf(response);
         GuildDonationView view = response.getDonation();
         if (tip == TIP_CURRENCY_INSUFFICIENT && view.getStatus() == REJECTED) {
             report.check(response.hasDonation() && view.getOpId() != 0 && view.getReasonTipId() == REASON_CURRENCY_INSUFFICIENT
                             && response.getGuild().getGuildId() == guildId,
-                    step + " " + bot.name + " 灵石捐献 → 14025、视图 REJECTED（原因 27000）、仍带帮会快照", describe(response), REF);
+                    step + " " + bot.name + " 银两捐献 → 14025、视图 REJECTED（原因 27000）、仍带帮会快照", describe(response), REF);
         } else if (tip == 0 && view.getStatus() == PENDING) {
             // scene 已判拒但还没落盘（未 durable）：视图是结算中，等它落定
-            report.note(step + " 灵石捐献回包结算中（reason " + view.getReasonTipId() + "），轮询捐献页等落定");
+            report.note(step + " 银两捐献回包结算中（reason " + view.getReasonTipId() + "），轮询捐献页等落定");
             GuildDonationView settled = awaitDonation(bot, view.getOpId(), step);
             report.check(settled.getStatus() == REJECTED && settled.getReasonTipId() == REASON_CURRENCY_INSUFFICIENT,
-                    step + " " + bot.name + " 灵石捐献最终 REJECTED、原因 27000", describe(settled), REF);
+                    step + " " + bot.name + " 银两捐献最终 REJECTED、原因 27000", describe(settled), REF);
             expectBackgroundPush(bot, mark, GuildChangeKind.GUILD_CHANGE_KIND_FUNDS_CHANGED,
                     step + " 后台终结（含拒绝）推 FUNDS_CHANGED 给本人（actor = 0、target = " + bot.name + "）");
         } else {
-            report.fail(step + " " + bot.name + " 灵石捐献 → 14025 + REJECTED",
+            report.fail(step + " " + bot.name + " 银两捐献 → 14025 + REJECTED",
                     describe(response) + "，期望 tip=" + TIP_CURRENCY_INSUFFICIENT + " 且 REJECTED（或结算中再落定为 REJECTED）" + hint(tip), REF);
         }
         GetGuildDonateOptionsResponse options = donateOptions(bot);
-        report.check(option(options, DONATE_SPIRIT.id()).getUsedToday() == 0,
-                step + " 被拒之后 " + bot.name + " 的灵石捐献今日用量仍为 0（REJECTED 退回次数）", describe(options), REF);
+        report.check(option(options, DONATE_SILVER.id()).getUsedToday() == 0,
+                step + " 被拒之后 " + bot.name + " 的银两捐献今日用量仍为 0（REJECTED 退回次数）", describe(options), REF);
         List<GuildDonationView> recent = options.getRecentResultsList();
         report.check(!recent.isEmpty() && recent.get(0).getStatus() == REJECTED
                         && recent.get(0).getReasonTipId() == REASON_CURRENCY_INSUFFICIENT,
@@ -871,13 +847,13 @@ public final class GuildEconomyScenario {
                 return "选项没有按 donate_id 严格升序：" + describeOptionIds(list);
             }
         }
-        for (DonateRow row : List.of(DONATE_BIG, DONATE_SPIRIT)) {
+        for (DonateRow row : List.of(DONATE_SILVER)) {
             GuildDonateOptionView view = option(options, row.id());
             if (view.getDonateId() != row.id()) {
                 return "缺少选项 " + row.id() + "：" + describeOptionIds(list);
             }
             boolean unlocked = guildLevel >= row.minGuildLevel();
-            if (view.getName().isEmpty() || view.getCurrencyType() != row.currencyType() || view.getCostAmount() != row.cost()
+            if (view.getCurrencyType() != row.currencyType() || view.getCostAmount() != row.cost()
                     || view.getContributionGain() != row.contributionGain() || view.getFundsGain() != row.fundsGain()
                     || view.getDailyLimit() != row.dailyLimit() || view.getMinGuildLevel() != row.minGuildLevel()
                     || view.getUnlocked() != unlocked) {
@@ -909,7 +885,7 @@ public final class GuildEconomyScenario {
                 return "缺少商品 " + row.id();
             }
             boolean unlocked = guildLevel >= row.requiredLevel();
-            if (view.getName().isEmpty() || view.getItemId() != row.itemId() || view.getItemCount() != row.itemCount()
+            if (view.getItemId() != row.itemId() || view.getItemCount() != row.itemCount()
                     || view.getCostContribution() != row.cost() || view.getRequiredGuildLevel() != row.requiredLevel()
                     || view.getLimitPeriod() != row.limitPeriod() || view.getLimitCount() != row.limitCount()
                     || view.getMaxBuyCount() != row.maxBuyCount() || view.getUnlocked() != unlocked) {
@@ -955,13 +931,13 @@ public final class GuildEconomyScenario {
     }
 
     static String describe(GuildDonateOptionView view) {
-        return view.getDonateId() + "「" + view.getName() + "」currency=" + view.getCurrencyType() + " cost=" + uid(view.getCostAmount())
+        return view.getDonateId() + " currency=" + view.getCurrencyType() + " cost=" + uid(view.getCostAmount())
                 + " gain=" + uid(view.getContributionGain()) + " funds=" + uid(view.getFundsGain()) + " used=" + view.getUsedToday()
                 + "/" + view.getDailyLimit() + " min_level=" + view.getMinGuildLevel() + " unlocked=" + view.getUnlocked();
     }
 
     static String describe(GuildShopGoodsView view) {
-        return view.getGoodsId() + "「" + view.getName() + "」category=" + view.getCategory() + " item=" + view.getItemId() + "×"
+        return view.getGoodsId() + " category=" + view.getCategory() + " item=" + view.getItemId() + "×"
                 + view.getItemCount() + " cost=" + uid(view.getCostContribution()) + " level=" + view.getRequiredGuildLevel() + " unlocked="
                 + view.getUnlocked() + " limit=" + view.getLimitPeriod() + "/" + view.getLimitCount() + " used=" + view.getUsedCount()
                 + " max_buy=" + view.getMaxBuyCount();

@@ -336,7 +336,7 @@ public final class BattleFixture {
         // 226 的在队检查缺省经逻辑线程回「不在队」（drain 之后才回，同真实现的投递）；选目标缺省挂起
         teamChecks.replyWith(logic, call -> TeamCheck.NOT_IN_TEAM);
         battle.attach(world);
-        BagFeature bagFeature = new BagFeature(bags);
+        BagFeature bagFeature = new BagFeature(bags, currency);
         repo.setRenameClock(clock::epochMillis);
         renameService = new com.game.scene.rename.PlayerRenameService(renameTables, bags, clock, Contracts.REGISTRY);
         afkPassService = new com.game.scene.afkpass.AfkPassService(afkPassTables, currency, clock,

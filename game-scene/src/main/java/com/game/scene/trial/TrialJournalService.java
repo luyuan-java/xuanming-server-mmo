@@ -566,7 +566,6 @@ public final class TrialJournalService {
             TrialJournalChapterView.Builder chView = out.addChaptersBuilder()
                     .setChapterId(chapterId)
                     .setSeasonId(chapterEntries.getFirst().getSeasonId())
-                    .setChapterName(chapterEntries.getFirst().getChapterName())
                     .setLitSealCount(counts.litByChapter.getOrDefault(chapterId, 0))
                     .setTotalSealCount(counts.totalByChapter.getOrDefault(chapterId, 0));
 
@@ -579,11 +578,8 @@ public final class TrialJournalService {
                         .setDifficulty(entry.getDifficulty())
                         .setVariantKey(entry.getVariantKey())
                         .setRuleVersion(entry.getRuleVersion())
-                        .setRuleVersionName(entry.getRuleVersionName())
                         .setSortOrder(entry.getSortOrder())
-                        .setDisplayName(entry.getDisplayName())
                         .setIconKey(entry.getIconKey())
-                        .setDesc(entry.getDesc())
                         .setJumpTarget(entry.getJumpTarget());
 
                 int entryLit = 0;
@@ -602,8 +598,6 @@ public final class TrialJournalService {
                             .setSealSlotKind(seal.getSealSlotKind())
                             .setConditionType(seal.getConditionType())
                             .setConditionParam(seal.getConditionParam())
-                            .setTitle(seal.getTitle())
-                            .setDesc(seal.getDesc())
                             .setLit(lit));
                 }
                 ev.setLitSealCount(entryLit).setTotalSealCount(entryTotal);
@@ -664,21 +658,13 @@ public final class TrialJournalService {
                     .setSeasonId(m.getSeasonId())
                     .setRequiredSeals(m.getRequiredSeals())
                     .setCurrentSeals(curSeals)
-                    .setTitle(m.getTitle())
-                    .setDesc(m.getDesc())
                     .setBoundSandCount(m.getBoundSandCount())
                     .setBoundArtifactVoucherCount(m.getBoundArtifactVoucherCount())
                     .setBadgeKey(m.getBadgeKey())
-                    .setBadgeName(m.getBadgeName())
                     .setCommentaryKey(m.getCommentaryKey())
-                    .setCommentaryTitle(m.getCommentaryTitle())
-                    .setCommentaryBody(m.getCommentaryBody())
                     .setGrantAppearanceId(m.getGrantAppearanceId())
-                    .setGrantAppearanceName(tables.appearanceDisplayName(m.getGrantAppearanceId()))
                     .setGrantPetCosmeticId(m.getGrantPetCosmeticId())
-                    .setGrantPetCosmeticName(tables.petCosmeticDisplayName(m.getGrantPetCosmeticId()))
                     .setGrantSkillVfxId(m.getGrantSkillVfxId())
-                    .setGrantSkillVfxName(tables.skillVfxDisplayName(m.getGrantSkillVfxId()))
                     .setReached(reached)
                     .setClaimed(claimed)
                     .setClaimable(reached && !claimed && writableErr == OK));
@@ -690,8 +676,6 @@ public final class TrialJournalService {
             out.addRedeemableArtifacts(TrialRedeemableArtifactOption.newBuilder()
                     .setItemConfigId(ra.item().getId())
                     .setArtifactEffectId(ra.artifact().getId())
-                    .setName(ra.artifact().getName())
-                    .setDescription(ra.artifact().getDescription())
                     .setIconKey(ra.item().getIconKey())
                     .setOwnedCount((int) Math.min(owned, Integer.MAX_VALUE)));
         }
@@ -866,7 +850,6 @@ public final class TrialJournalService {
         TrialJournalLoadoutSnapshotState lo = s.getLoadout();
         return TrialJournalSoloRecord.newBuilder()
                 .setBestRounds(s.getBestRounds())
-                .setAchievedAtMs(s.getAchievedAtMs())
                 .setLoadout(TrialJournalLoadoutSnapshot.newBuilder()
                         .setPetTableId(lo.getPetTableId())
                         .addAllArtifactEffectIds(lo.getArtifactEffectIdsList())
@@ -879,7 +862,6 @@ public final class TrialJournalService {
         return TrialJournalCoopRecord.newBuilder()
                 .setBestRounds(c.getBestRounds())
                 .setPartySize(c.getPartySize())
-                .setAchievedAtMs(c.getAchievedAtMs())
                 .setPetTableId(c.getPetTableId())
                 .addAllTeammateNames(c.getTeammateNamesList())
                 .setBattleId(c.getBattleId())

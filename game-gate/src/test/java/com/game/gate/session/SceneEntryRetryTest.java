@@ -48,7 +48,7 @@ class SceneEntryRetryTest {
     private final SceneLinkManager links = new SceneLinkManager(() -> LinkHello.newBuilder().setZoneId(1).build(), link -> {
         attempts.add(link);
         if (missing) new NettyLinkConnector(node -> Optional.empty(), Runnable::run, null, Duration.ofSeconds(3)).connect(link);
-    }, new LinkSettings(Duration.ZERO, 100));
+    }, new LinkSettings(Duration.ZERO, 100), () -> true, GateMetrics.noop(), time::get);
     private final ClientDispatcher dispatcher = new ClientDispatcher(new GateIdentity(3, "gate", 1),
             GateTokens.ofUtf8("retry-test"), InstantSource.system(), id -> id == 17
                     ? new MessageRoute(id, "login", false, "ClientPlayerLogin.LeaveGame") : new MessageRoute(id, "login"), 23,
@@ -109,7 +109,7 @@ class SceneEntryRetryTest {
         PlayerEnter original = session.pendingSceneEntry.enter;
         assertThat(login.abandoned).isEmpty();
         assertThat(attempts).hasSize(1);
-        missing = false; advance(250);
+        missing = false; advance(700);
         assertThat(attempts).hasSize(2);
         assertThat(attempts.getLast().nodeId()).isEqualTo(7);
         EmbeddedChannel transport = tcp();
@@ -132,7 +132,7 @@ class SceneEntryRetryTest {
         long firstGen = session.sceneLinkGen;
         tcp().close(); client.runPendingTasks();
         assertThat(session.pendingSceneEntry.knownUnsent).isTrue();
-        advance(250);
+        advance(700);
         long secondGen = session.sceneLinkGen;
         assertThat(secondGen).isGreaterThan(firstGen);
         router.onEnterUndeliverable(7, firstGen, original, EnterFailure.CONNECT_UNAVAILABLE);
@@ -206,7 +206,7 @@ class SceneEntryRetryTest {
     @Test void 会话身份被替换时旧进场取消_不以新角色身份补发或关闭新会话() {
         missing = true; enter();
         session.playerId = 43; session.scenePlayerId = 43; session.sceneOwnerEpoch = 12;
-        missing = false; advance(250);
+        missing = false; advance(350);
         assertThat(attempts).hasSize(1);
         assertThat(session.pendingSceneEntry).isNull();
         assertThat(login.abandoned).hasSize(1);
@@ -277,14 +277,16 @@ class SceneEntryRetryTest {
     @Test void 退避策略封顶两秒_十六次纵深上限_缺席预算不能被恢复失败拉长() {
         PendingSceneEntry pending = new PendingSceneEntry(7, PlayerEnter.getDefaultInstance(), 0);
         pending.attempts = 1;
-        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0)).isEqualTo(Duration.ofMillis(250).toNanos());
+        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0, 0.5)).isEqualTo(Duration.ofMillis(250).toNanos());
+        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0))
+                .isBetween(Duration.ofMillis(187).toNanos(), Duration.ofMillis(313).toNanos());
         pending.attempts = 8;
-        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0)).isEqualTo(Duration.ofSeconds(2).toNanos());
-        pending.retryDelay(EnterFailure.NODE_MISSING, 0);
+        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0, 0.5)).isEqualTo(Duration.ofSeconds(2).toNanos());
+        pending.retryDelay(EnterFailure.NODE_MISSING, 0, 0.5);
         assertThat(pending.deadline).isEqualTo(Duration.ofSeconds(3).toNanos());
-        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, Duration.ofSeconds(3).toNanos())).isEqualTo(-1);
+        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, Duration.ofSeconds(3).toNanos(), 0.5)).isEqualTo(-1);
         pending.attempts = 16;
-        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0)).isEqualTo(-1);
-        assertThat(pending.retryDelay(EnterFailure.PERMANENT, 0)).isEqualTo(-1);
+        assertThat(pending.retryDelay(EnterFailure.CONNECT_UNAVAILABLE, 0, 0.5)).isEqualTo(-1);
+        assertThat(pending.retryDelay(EnterFailure.PERMANENT, 0, 0.5)).isEqualTo(-1);
     }
 }

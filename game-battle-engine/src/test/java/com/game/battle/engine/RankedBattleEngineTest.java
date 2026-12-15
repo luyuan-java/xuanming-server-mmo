@@ -491,7 +491,6 @@ class RankedBattleEngineTest {
                 .setSeasonId(seasonId)
                 .setSealId(sealId)
                 .setEffectId(effectId)
-                .setName(name)
                 .setBonusBps(1000)
                 .setPerRoundLimit(1)
                 .setBattleLimit(effectId == 7 ? 2 : 1)
@@ -505,22 +504,22 @@ class RankedBattleEngineTest {
         RankedPresetTable petB = tables.rankedPreset().find(203).orElseThrow();
 
         SeasonSealEffect sealDefMana = makeSeal(1, 1001, 7, "玄清回灵印");
-        SeasonSealEffect sealAntiCtrl = makeSeal(1, 1002, 8, "定心明神印");
+        SeasonSealEffect sealShield = makeSeal(1, 1002, 5, "固阵灵印");
 
         BattlePlayerSnapshot p1Base = playerWithRealPet(5101L, 91001L, 0, 220L, charPreset, petA);
         BattlePetSnapshot p1Standby = playerWithRealPet(5101L, 91002L, 0, 260L, charPreset, petB)
                 .getPets(0).toBuilder().setPetName("疾风备宠").build();
         BattlePlayerSnapshot p1 = p1Base.toBuilder()
                 .setActiveSeasonId(1)
-                .setEquipmentEffects(EquipmentEffects.newBuilder().setSeasonSeal(sealAntiCtrl))
+                .setEquipmentEffects(EquipmentEffects.newBuilder().setSeasonSeal(sealShield))
                 .addAvailableSeasonSeals(sealDefMana)
-                .addAvailableSeasonSeals(sealAntiCtrl)
+                .addAvailableSeasonSeals(sealShield)
                 .addStandbyPets(p1Standby)
                 .build();
 
         BattlePlayerSnapshot p2 = playerWithRealPet(5102L, 92001L, 1, 200L, charPreset, petA).toBuilder()
                 .setActiveSeasonId(1)
-                .addAvailableSeasonSeals(sealAntiCtrl)
+                .addAvailableSeasonSeals(sealShield)
                 .build();
 
         CreateBattleRequest req = CreateBattleRequest.newBuilder()
@@ -639,7 +638,7 @@ class RankedBattleEngineTest {
                 .setMatchMode(MatchMode.MATCH_MODE_POLARITY_5V5_VALUE)
                 .setSeed(103L).setRankedContext(freePresetCtx(1))
                 .addPlayers(playerWithTempPet(5201L, 0, 200L, charPreset, petA).toBuilder()
-                        .addAvailableSeasonSeals(s1).addAvailableSeasonSeals(makeSeal(1, 1002, 8, "二印")))
+                        .addAvailableSeasonSeals(s1).addAvailableSeasonSeals(makeSeal(1, 1002, 5, "二印")))
                 .addPlayers(playerWithTempPet(5202L, 1, 200L, charPreset, petA))
                 .build();
         TurnBattleEngine freePreset = ((BattleStart.Started) TurnBattleEngine.start(freePresetReq, data)).engine();

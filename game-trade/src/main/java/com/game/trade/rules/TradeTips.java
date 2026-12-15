@@ -56,6 +56,10 @@ public final class TradeTips {
     public static final int TITLE_SENSITIVE = TradeErrorTip.trade_error.kTradeTitleSensitive_VALUE;
     /** 内容安全服务不可达或超时，未检过的寄售标题拒绝放行（故障码）。 */
     public static final int TEXT_CHECK_UNAVAILABLE = TradeErrorTip.trade_error.kTradeTextCheckUnavailable_VALUE;
+    /** 求购悬赏单数量已达上限。 */
+    public static final int WANTED_ORDER_LIMIT_REACHED = TradeErrorTip.trade_error.kTradeWantedOrderLimitReached_VALUE;
+    /** 求购典籍与交付物不匹配。 */
+    public static final int WANTED_BOOK_MISMATCH = TradeErrorTip.trade_error.kTradeWantedBookMismatch_VALUE;
 
     // ---- 通用段（common_error_tip.proto:18、:22；tip_text.json） ----
 

@@ -52,6 +52,8 @@ class TradeTipsTest {
         codes.put("ASSET_NOT_TRADABLE", TradeTips.ASSET_NOT_TRADABLE);
         codes.put("TITLE_SENSITIVE", TradeTips.TITLE_SENSITIVE);
         codes.put("TEXT_CHECK_UNAVAILABLE", TradeTips.TEXT_CHECK_UNAVAILABLE);
+        codes.put("WANTED_ORDER_LIMIT_REACHED", TradeTips.WANTED_ORDER_LIMIT_REACHED);
+        codes.put("WANTED_BOOK_MISMATCH", TradeTips.WANTED_BOOK_MISMATCH);
         return codes;
     }
 
@@ -96,6 +98,8 @@ class TradeTipsTest {
         assertThat(TradeTips.ASSET_NOT_TRADABLE).isEqualTo(20015);
         assertThat(TradeTips.TITLE_SENSITIVE).isEqualTo(20016);
         assertThat(TradeTips.TEXT_CHECK_UNAVAILABLE).isEqualTo(20017);
+        assertThat(TradeTips.WANTED_ORDER_LIMIT_REACHED).isEqualTo(20018);
+        assertThat(TradeTips.WANTED_BOOK_MISMATCH).isEqualTo(20019);
         assertThat(TradeTips.SERVICE_UNAVAILABLE).isEqualTo(1003);
         assertThat(TradeTips.INVALID_PARAMETER).isEqualTo(1005);
         assertThat(TradeTips.FEATURE_UNAVAILABLE).isEqualTo(CommonErrorTip.common_error.kFeatureUnavailable.getNumber());

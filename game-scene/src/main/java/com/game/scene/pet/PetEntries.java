@@ -110,7 +110,7 @@ final class PetEntries {
                         .thenComparingLong(r -> unsigned(r.getId())))
                 .forEach(row -> {
                     int points = values.getOrDefault(row.getId(), 0); int bps = effective ? points * row.getPerPointBps() : 0;
-                    out.addEntries(PetEntryInfo.newBuilder().setId(row.getId()).setName(row.getName()).setDesc(row.getDesc())
+                    out.addEntries(PetEntryInfo.newBuilder().setId(row.getId())
                             .setCategory(row.getCategory()).setChannel(row.getChannel()).setStateKind(row.getStateKind()).setCap(row.getCap())
                             .setPerPointBps(row.getPerPointBps()).setAllocated(points).setEffectiveBps(bps).setSort(row.getSort()).setIcon(row.getIcon()));
                     switch (row.getChannel()) {

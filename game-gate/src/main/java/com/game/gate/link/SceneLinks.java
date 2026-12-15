@@ -25,4 +25,7 @@ public interface SceneLinks {
 
     /** 与首次 write 同锁竞争；true 表示已移除且以后不会发，false 必须按已发或未知处理。 */
     default boolean cancelQueuedEnter(int nodeId, long generation, PlayerEnter enter) { return false; }
+
+    /** 建链/握手失败冷却剩余纳秒；>0 时调用方可延迟到冷却结束再重试，避免刚进退避就被判 0 误杀进场预算。 */
+    default long connectCooldownRemainingNanos(int sceneNodeId) { return 0; }
 }

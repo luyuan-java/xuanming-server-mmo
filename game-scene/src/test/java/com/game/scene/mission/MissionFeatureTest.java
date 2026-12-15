@@ -310,13 +310,13 @@ class MissionFeatureTest {
     }
 
     @Test
-    void 满包领奖6006_列表照样显示可领_保留领奖资格() throws Exception {
+    void 满包领奖6014_列表照样显示可领_保留领奖资格() throws Exception {
         start(PlayerState.newBuilder()
                 .setBag(BagState.newBuilder().addCapacities(3))
                 .setMission(MissionState.newBuilder().addCompletedIds(12).addClaimableIds(12))
                 .build());
 
-        assertFailure(claim(0, 12), 6006);
+        assertFailure(claim(0, 12), com.game.scene.player.Bag.NO_SPACE);
 
         assertThat(row(list(), 12).getCanClaim()).isTrue();
         assertThat(items()).isZero();

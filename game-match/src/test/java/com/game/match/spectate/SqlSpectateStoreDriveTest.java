@@ -196,7 +196,6 @@ class SqlSpectateStoreDriveTest {
         when(authority.purgeRequests(eq(next), anyInt(), any())).thenReturn(new RequestPurge(RequestCursor.START, 0));
 
         store.purgeRequests();
-        store.purgeRequests();
 
         verify(authority).purgeRequests(eq(RequestCursor.START), anyInt(), any());
         verify(authority).purgeRequests(eq(next), anyInt(), any());

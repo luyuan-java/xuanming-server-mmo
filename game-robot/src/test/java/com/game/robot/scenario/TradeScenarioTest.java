@@ -204,7 +204,9 @@ class TradeScenarioTest {
                         "CreateAuctionLot", "PlaceAuctionBid", "GetAuctionLot", "CancelAuctionLot",
                         "BrowseCommerceOffers", "ListTradeMarkets",
                         "CreateRmbConsignment", "GetRmbConsignment", "ListRmbConsignments", "BuyRmbConsignment", "CancelRmbConsignment",
-                        "GetRmbOrder", "ListRmbOrders", "CancelRmbOrder", "ListSellerIncomes", "CreateWithdrawal", "GetWithdrawal");
+                        "GetRmbOrder", "ListRmbOrders", "CancelRmbOrder", "ListSellerIncomes", "CreateWithdrawal", "GetWithdrawal",
+                        "GetSellerCredit", "SubmitSellerReview", "GetMarketReferencePrice", "GetPlayerTradeQuota",
+                        "CreateWantedSkillBookOrder", "FulfillWantedSkillBookOrder", "ListWantedSkillBookOrders");
         for (MessageMethod method : jubaozhai) {
             assertThat(method.clientService()).as(method.key()).isTrue();
             Descriptors.FieldDescriptor field = method.responsePrototype().getDescriptorForType().findFieldByName("error_message");

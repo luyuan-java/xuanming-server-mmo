@@ -192,8 +192,7 @@ public final class TournamentTables {
                 .setMaxRank(row.getMaxRank())
                 .setGoldAmount(row.getGoldAmount())
                 .setTitleCode(row.getTitleCode())
-                .setBadgeCode(row.getBadgeCode())
-                .setDesc(row.getDesc());
+                .setBadgeCode(row.getBadgeCode());
         int n = Math.min(row.getItemIdsCount(), row.getItemCountsCount());
         for (int i = 0; i < n; i++) {
             int itemId = row.getItemIds(i);

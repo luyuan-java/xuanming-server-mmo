@@ -266,9 +266,9 @@ public final class ClassSkillService {
                 : full ? kSkillMaxRankReached_VALUE
                 : Integer.compareUnsigned(rank, limit) >= 0 ? kSkillLevelNotEnough_VALUE
                 : Long.compareUnsigned(cost, balance) > 0 ? kSkillGoldNotEnough_VALUE : 0;
-        return SkillCatalogEntry.newBuilder().setSkillTableId(row.getId()).setName(row.getName())
-                .setDescription(row.getDescription()).setIconKey(row.getIconKey()).setClassId(row.getClassId())
-                .setCategory(row.getCategory()).setPassive(ClassSkillCatalog.passive(row))
+        return SkillCatalogEntry.newBuilder().setSkillTableId(row.getId())
+                .setIconKey(row.getIconKey()).setClassId(row.getClassId())
+                .setPassive(ClassSkillCatalog.passive(row))
                 .setTargetTeam(row.getTargetTeam()).setMaxTargets(pet ? row.getPetMaxTargets() : row.getMaxTargets())
                 .setUnlockLevel(row.getUnlockLevel()).setMaxRank(row.getMaxRank()).setRank(rank).setRankLimit(limit)
                 .setManaPercent(row.getManaPercent()).setCooldownRounds(row.getCooldownRounds()).setNextRankCost(cost)

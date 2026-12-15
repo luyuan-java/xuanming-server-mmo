@@ -163,7 +163,6 @@ class EquipmentRulesTest {
         var layout = com.game.proto.BagLayoutInfo.newBuilder().setCapacity(10).addSlots(com.game.proto.BagSlotInfo.newBuilder().setSlot(1).setItemId(7));
         new EquipmentDisplay(new EquipmentRules(table, bound -> 0)).slots(layout);
         assertThat(layout.getEquipSlotsList()).extracting(com.game.proto.EquipSlotInfo::getSlot).containsExactly(1, 2);
-        assertThat(layout.getEquipSlots(1).getName()).isEqualTo("帽子");
     }
     @Test void 百分比面板封顶100但战斗快照保留装备原值() {
         var f = new EquipmentFixture(); long id = f.grant(1, 1); f.equipment.equip(f.player, id);

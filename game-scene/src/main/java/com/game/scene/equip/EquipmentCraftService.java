@@ -1566,7 +1566,7 @@ public final class EquipmentCraftService {
                 .setOwned(inv.total(materialId))
                 .setAvailable(tradableOnly ? inv.plainTradableQuantity(materialId) : inv.plainQuantity(materialId));
         if (mat != null) {
-            b.setName(mat.getName()).setIconKey(mat.getIconKey());
+            b.setIconKey(mat.getIconKey());
         }
         return b.build();
     }
@@ -1786,8 +1786,6 @@ public final class EquipmentCraftService {
                     .setCount(1)
                     .setMaxStack(row.getMaxStackSize())
                     .setEquipKind(row.getEquipKind())
-                    .setName(row.getName())
-                    .setDescription(row.getDescription())
                     .setIconKey(row.getIconKey())
                     .setEquipLevel(row.getEquipLevel())
                     .setEquipClass(row.getEquipClass());
@@ -1804,7 +1802,6 @@ public final class EquipmentCraftService {
             EquipAffixQualityTable q = tables.affixQuality(tier);
             out.addQualityTiers(EquipAffixQualityInfo.newBuilder()
                     .setQualityTier(q.getId())
-                    .setName(q.getName())
                     .setRatioPct(q.getRatioPct())
                     .setApprenticeRateBps(q.getApprenticeWeight())
                     .setArtisanRateBps(q.getArtisanWeight())

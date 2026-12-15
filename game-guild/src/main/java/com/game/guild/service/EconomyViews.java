@@ -182,7 +182,7 @@ public final class EconomyViews {
     /** 捐献页的一个选项（economy_logic.go:1099-1112）：{@code unlocked = 帮会等级 ≥ min_guild_level}（缓存快照的等级，无符号比较）。 */
     public static GuildDonateOptionView donateOptionView(GuildDonateTable row, int usedToday, int guildLevel) {
         return GuildDonateOptionView.newBuilder()
-                .setDonateId(row.getId()).setName(row.getName()).setCurrencyType(row.getCurrencyType())
+                .setDonateId(row.getId()).setCurrencyType(row.getCurrencyType())
                 .setCostAmount(row.getCostAmount()).setContributionGain(row.getContributionGain())
                 .setFundsGain(row.getFundsGain()).setDailyLimit(row.getDailyLimit()).setUsedToday(usedToday)
                 .setMinGuildLevel(row.getMinGuildLevel())
@@ -193,7 +193,7 @@ public final class EconomyViews {
     /** 商店的一件商品（economy_logic.go:1177-1197）：{@code unlocked = 帮会等级 ≥ required_guild_level}；单次上限由调用方按 Item 堆叠算好。 */
     public static GuildShopGoodsView shopGoodsView(GuildShopTable row, int usedCount, int maxBuyCount, int guildLevel) {
         return GuildShopGoodsView.newBuilder()
-                .setGoodsId(row.getId()).setName(row.getName()).setCategory(row.getCategory()).setItemId(row.getItemId())
+                .setGoodsId(row.getId()).setCategory(row.getCategory()).setItemId(row.getItemId())
                 .setItemCount(row.getItemCount()).setCostContribution(row.getCostContribution())
                 .setRequiredGuildLevel(row.getRequiredGuildLevel())
                 .setUnlocked(Integer.compareUnsigned(guildLevel, row.getRequiredGuildLevel()) >= 0)

@@ -147,7 +147,8 @@ final class RedisKeysSamples {
                 new Sample("matchSpectateChatCooldown", k -> k.matchSpectateChatCooldown(9), "game:spectate:chat:{9}:cd"),
                 new Sample("matchSpectateChatRate", k -> k.matchSpectateChatRate(9), "game:spectate:chat:{9}:rate"),
                 new Sample("matchSpectateChatClosed", k -> k.matchSpectateChatClosed(9), "game:spectate:chat:{9}:closed"),
-                new Sample("workShardMembers", k -> k.workShardMembers("trade", 0), "game:workshard:trade:0"));
+                new Sample("workShardMembers", k -> k.workShardMembers("trade", 0), "game:workshard:trade:0"),
+                new Sample("assetOpWakeChannel", RedisKeys::assetOpWakeChannel, "game:assetop:wake"));
     }
 
     /** 样例覆盖到的方法名。 */

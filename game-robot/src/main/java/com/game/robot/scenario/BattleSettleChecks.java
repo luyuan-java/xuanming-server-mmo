@@ -57,7 +57,8 @@ final class BattleSettleChecks {
      * 与 equipment（本场景不发装备写操作）。
      * 只进观察记录，不断言。
      */
-    static final List<String> UNEXERCISED_GATES = List.of("asset", "default", "zone_travel", "equipment");
+    static final List<String> UNEXERCISED_GATES = List.of("asset", "default", "zone_travel", "equipment",
+            "mystery_merchant", "season", "trial_journal", "spirit_shop", "rewarded_ad", "travel_pass");
 
     private BattleSettleChecks() {
     }

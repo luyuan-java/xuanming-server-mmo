@@ -461,13 +461,11 @@ public final class AfkPassService {
         for (AfkPassTables.Rule p : tables.plans()) {
             b.addPlans(AfkPassPlanView.newBuilder()
                     .setPlanId(p.planId())
-                    .setPlanName(p.planName())
                     .setPeriodDays(p.periodDays())
                     .setPriceCurrencyType(p.priceCurrencyType())
                     .setPrice(p.price())
                     .setBonusItemId(p.bonusItemId())
                     .setBonusItemCount(p.bonusItemCount())
-                    .setBonusItemName(p.bonusItemName())
                     .setBonusFrameKey(p.bonusFrameKey())
                     .setIconKey(p.iconKey()));
         }

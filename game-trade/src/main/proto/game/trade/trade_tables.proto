@@ -32,9 +32,6 @@ message TradeListingRow {
   option (proto2mysql.primary_key) = "listing_id";
   // idx_trade_listing_0 = 本区浏览；idx_trade_listing_1 = 全服浏览；idx_trade_listing_2 = 卖家货架（trade_table.proto:31-32）。
   option (proto2mysql.index) = "market_zone,status,category,subcategory,price_fen;status,category,subcategory,price_fen;seller_player_id,listing_id";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 listing_id = 1;              // game-trade 自己的全服雪花（NodeTypes.TRADE，作用域 0；T4）；基线是号段 biz_tag trade_listing（:38）
   uint64 seller_player_id = 2;
@@ -63,9 +60,6 @@ message TradeFavoriteRow {
   option (proto2mysql.table_name) = "trade_favorite";
   option (proto2mysql.primary_key) = "player_id,listing_id";
   option (proto2mysql.index) = "listing_id";  // idx_trade_favorite_0：P1 没有读者，留给按商品反查收藏者（§1.8）
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 player_id = 1;
   uint64 listing_id = 2;
@@ -79,9 +73,6 @@ message TradeCommerceRow {
   option (proto2mysql.primary_key) = "commerce_id";
   option (proto2mysql.unique_key) = "request_key";
   option (proto2mysql.index) = "status,updated_ms;seller_player_id,commerce_id;buyer_player_id,commerce_id;kind,market_id,item_config_id,side,status,on_order_book,unit_price,commerce_id;kind,status,expires_ms;parent_id,status;counterparty_id,status";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
   uint64 commerce_id=1; string request_key=2; bytes request_digest=3; uint32 kind=4; uint32 status=5;
   uint64 seller_player_id=6; uint64 buyer_player_id=7; uint32 market_id=8; uint32 item_config_id=9;
   uint32 side=10; uint64 unit_price=11; uint32 quantity=12; uint32 filled_quantity=13; uint32 currency_type=14;
@@ -115,9 +106,6 @@ message TradeAssetOpRow {
 message TradeSellerCreditRow {
   option (proto2mysql.table_name) = "trade_seller_credit";
   option (proto2mysql.primary_key) = "seller_player_id,owner_revision";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 seller_player_id = 1;
   uint64 owner_revision = 2;
@@ -148,9 +136,6 @@ message TradeSellerCompletedOrderRow {
   option (proto2mysql.primary_key) = "record_id";
   option (proto2mysql.unique_key) = "order_id";
   option (proto2mysql.index) = "seller_player_id,owner_revision";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 record_id = 1;
   string order_id = 2;
@@ -164,9 +149,6 @@ message TradeSellerReviewRow {
   option (proto2mysql.primary_key) = "review_id";
   option (proto2mysql.unique_key) = "order_id";
   option (proto2mysql.index) = "seller_player_id,seller_owner_revision,created_ms";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 review_id = 1;
   string order_id = 2;
@@ -187,9 +169,6 @@ message TradeSellerViolationRow {
   option (proto2mysql.primary_key) = "violation_id";
   option (proto2mysql.unique_key) = "case_id";
   option (proto2mysql.index) = "seller_player_id,seller_owner_revision";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 violation_id = 1;
   string case_id = 2;

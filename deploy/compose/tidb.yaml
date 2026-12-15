@@ -1,17 +1,17 @@
-# 固定 C++ 基线 92952c84b 的 TiDB 8.5.2 开发夹具。单 PD / TiKV 不提供故障耐久验收。
+# TiDB 8.5.8 开发夹具（含事务 DML 超时变量 tidb_dml_max_execution_time）。单 PD / TiKV 不提供故障耐久验收。
 # 不发布 SQL 端口；由 tidb-init 完成真实 SQL 就绪检查与部署命名空间初始化。
 services:
   pd:
-    image: pingcap/pd:v8.5.2@sha256:6d7a25550c58905a2b938f4d9f8b44e373811e9a0b84ca7ad85dfdfeaaa91811
+    image: pingcap/pd:v8.5.8@sha256:424e896800e42e1b7eb585b604c8daa3454110d0f0df5ab41f7c5f49164d3aef
     command: ["--name=pd", "--data-dir=/data", "--client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://pd:2379", "--peer-urls=http://0.0.0.0:2380", "--advertise-peer-urls=http://pd:2380", "--initial-cluster=pd=http://pd:2380", "--config=/etc/pd.toml"]
     volumes: ["pd-data:/data", "./tidb/pd.toml:/etc/pd.toml:ro"]
   tikv:
-    image: pingcap/tikv:v8.5.2@sha256:3ec043d2eddbd5a39be046e37271bab53e9819c6bf1de716b4ead38e0cb16678
+    image: pingcap/tikv:v8.5.8@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69
     command: ["--pd=pd:2379", "--addr=0.0.0.0:20160", "--advertise-addr=tikv:20160", "--data-dir=/data", "--config=/etc/tikv.toml"]
     volumes: ["tikv-data:/data", "./tidb/tikv.toml:/etc/tikv.toml:ro"]
     depends_on: [pd]
   tidb:
-    image: pingcap/tidb:v8.5.2@sha256:8719349fd679099c92db83c1d4b70c6f67cb8b54e80061ccfadd843ded2a82f3
+    image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
     command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb", "--config=/etc/tidb.toml"]
     volumes: ["./tidb/tidb.toml:/etc/tidb.toml:ro"]
     depends_on: [tikv]

@@ -216,8 +216,6 @@ public final class PlayerBattleResults {
                 .setLevelAfter(e.getLevelAfter())
                 .setTotalExpAfter(e.getTotalExpAfter())
                 .setNextLevelTotalExp(e.getNextLevelTotalExp())
-                .setBattleSilverWeeklyUsed(e.getBattleSilverWeeklyUsed())
-                .setBattleSilverWeeklySoftCap(e.getBattleSilverWeeklySoftCap())
                 .setBattleSilverDiminished(e.getBattleSilverDiminished());
         for (BattleResultCurrencyState c : e.getCurrenciesList()) {
             b.addCurrencies(PlayerBattleResultCurrency.newBuilder()

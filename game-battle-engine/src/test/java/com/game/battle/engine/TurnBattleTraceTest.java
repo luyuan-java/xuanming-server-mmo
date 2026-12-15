@@ -119,6 +119,11 @@ class TurnBattleTraceTest {
                 .setTotalRounds(5)
                 .setManualActionRounds(3)
                 .setEffectiveCombatContribution(true)
+                // 战报摘要（11-26 起结算带出）：本人总输出 / 承伤、高光与展示名
+                .setTotalDamageDealt(300)
+                .setDamageTaken(60)
+                .setHighlightKind(com.game.proto.BattleHighlightKind.BATTLE_HIGHLIGHT_IRON_GUARD)
+                .setPlayerDisplayName("测试玩家")
                 .build());
     }
 
@@ -516,6 +521,8 @@ class TurnBattleTraceTest {
                 .addDefeatedMonsters(BattleMonsterDefeat.newBuilder().setMonsterConfigId(TestTables.MONSTER_WITH_DROP).setCount(1))
                 .setManualActionRounds(1)
                 .setEffectiveCombatContribution(true)
+                .setTotalDamageDealt(1)
+                .setPlayerDisplayName("测试玩家")
                 .build());
     }
 

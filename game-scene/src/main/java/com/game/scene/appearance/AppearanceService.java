@@ -282,7 +282,6 @@ public final class AppearanceService {
             info.addAppearances(CharacterAppearanceEntry.newBuilder()
                     .setConfigId(entry.configId())
                     .setAppearanceId(entry.appearanceId())
-                    .setName(entry.name())
                     .setSortOrder(entry.sortOrder())
                     .setTrialUsed(appearance.isTrialUsed(entry.bitIndex()))
                     .setOwned(isOwned(player, entry))
@@ -297,10 +296,8 @@ public final class AppearanceService {
             CharacterAppearanceSeriesProgress.Builder progress = CharacterAppearanceSeriesProgress.newBuilder()
                     .setSeriesId(series.seriesId())
                     .setSeriesKey(series.seriesKey())
-                    .setName(series.name())
                     .setSortOrder(series.sortOrder())
-                    .setCompletionBadgeName(series.completionBadgeName())
-                    .setEpilogueTitle(series.epilogueTitle());
+                    ;
             for (AppearanceTables.Entry entry : tables.enabledEntries()) {
                 if (entry.seriesId() != series.seriesId()) {
                     continue;
@@ -349,15 +346,12 @@ public final class AppearanceService {
             info.addPetCosmetics(PetCosmeticEntry.newBuilder()
                     .setConfigId(petCosmetic.configId())
                     .setCosmeticKey(petCosmetic.cosmeticKey())
-                    .setName(petCosmetic.name())
                     .setTargetPetTableId(petCosmetic.targetPetTableId())
                     .setVisualPetTableId(petCosmetic.visualPetTableId())
                     .setVisualArtKey(petCosmetic.visualArtKey())
                     .setSortOrder(petCosmetic.sortOrder())
                     .setOwned(appearance.isPetCosmeticOwned(petCosmetic.bitIndex()))
                     .setMallSkuId(petCosmetic.mallSkuId())
-                    .setAcquireHint(petCosmetic.acquireHint())
-                    .setDesc(petCosmetic.desc())
                     .setCardItemId(petCosmetic.cardItemId())
                     .setCardItemCount(petCosmetic.cardItemCount())
                     .setOwnedCardCount(voucherOwned)
@@ -380,7 +374,6 @@ public final class AppearanceService {
             info.addSkillVfxCosmetics(SkillVfxCosmeticEntry.newBuilder()
                     .setConfigId(skillVfx.configId())
                     .setVfxKey(skillVfx.vfxKey())
-                    .setName(skillVfx.name())
                     .setSkillTableId(skillVfx.skillTableId())
                     .setFxId(skillVfx.fxId())
                     .setProjectileFxId(skillVfx.projectileFxId())
@@ -389,8 +382,6 @@ public final class AppearanceService {
                     .setSortOrder(skillVfx.sortOrder())
                     .setOwned(appearance.isSkillVfxOwned(skillVfx.bitIndex()))
                     .setMallSkuId(skillVfx.mallSkuId())
-                    .setAcquireHint(skillVfx.acquireHint())
-                    .setDesc(skillVfx.desc())
                     .setCardItemId(skillVfx.cardItemId())
                     .setCardItemCount(skillVfx.cardItemCount())
                     .setOwnedCardCount(voucherOwned)
@@ -413,7 +404,6 @@ public final class AppearanceService {
                     .setConfigId(sc.configId())
                     .setCosmeticKey(sc.cosmeticKey())
                     .setSlotKind(sc.slotKind())
-                    .setName(sc.name())
                     .setAssetKey(sc.assetKey())
                     .setSecondaryAssetKey(sc.secondaryAssetKey())
                     .setSortOrder(sc.sortOrder())
@@ -422,8 +412,6 @@ public final class AppearanceService {
                     .setCardItemCount(sc.cardItemCount())
                     .setOwnedCardCount(voucherOwned)
                     .setSpiritShopGoodsId(sc.spiritShopGoodsId())
-                    .setAcquireHint(sc.acquireHint())
-                    .setDesc(sc.desc())
                     .build());
         }
         appearance.equippedShowcaseCosmeticsView().forEach((slotKind, cosmeticId) -> {

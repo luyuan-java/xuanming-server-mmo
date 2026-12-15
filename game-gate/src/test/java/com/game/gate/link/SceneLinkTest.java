@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 /** 链路状态机：用 EmbeddedChannel 代替真实连接（LinkConnector 是网络隔离接缝）。 */
@@ -33,10 +34,11 @@ class SceneLinkTest {
     private final RecordingListener listener = new RecordingListener();
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final GateMetrics metrics = new GateMetrics(meters);
+    private final AtomicLong nanos = new AtomicLong();
 
     private SceneLinkManager manager(int maxQueued, LinkConnector connector) {
         SceneLinkManager manager = new SceneLinkManager(() -> HELLO, connector, new LinkSettings(Duration.ZERO, maxQueued),
-                () -> true, metrics);
+                () -> true, metrics, nanos::get, () -> 0.5);
         manager.bindListener(listener);
         return manager;
     }
@@ -79,6 +81,7 @@ class SceneLinkTest {
         assertThat(listener.undeliverable).containsExactly(new Event(NODE, gen, 1));
         assertThat(listener.linkDown).as("从未就绪的链路不报断链").isEmpty();
 
+        nanos.addAndGet(Duration.ofSeconds(1).toNanos());
         long next = manager.send(NODE, enter(2));
         assertThat(next).isGreaterThan(gen);
         assertThat(connects).hasSize(2);
@@ -93,6 +96,7 @@ class SceneLinkTest {
         assertThat(ch.isOpen()).isFalse();
         assertThat(listener.undeliverable).containsExactly(new Event(NODE, gen, 1));
 
+        nanos.addAndGet(Duration.ofSeconds(1).toNanos());
         long gen2 = manager.send(NODE, enter(2));
         EmbeddedChannel ch2 = new EmbeddedChannel(new SceneLinkHandler(connects.get(1)));
         ch2.writeInbound(ack(NODE + 1, 1, true));
@@ -165,7 +169,7 @@ class SceneLinkTest {
         AtomicInteger made = new AtomicInteger();
         SceneLinkManager manager = new SceneLinkManager(
                 () -> HELLO.toBuilder().setAuthTimestamp(made.incrementAndGet()).build(),
-                connects::add, new LinkSettings(Duration.ZERO, 100));
+                connects::add, new LinkSettings(Duration.ZERO, 100), () -> true, metrics, nanos::get, () -> 0.5);
         manager.bindListener(listener);
 
         manager.send(NODE, enter(1));
@@ -173,6 +177,7 @@ class SceneLinkTest {
         assertThat(((NodeLinkFrame) ch.readOutbound()).getHello().getAuthTimestamp()).isEqualTo(1);
         ch.close();
 
+        nanos.addAndGet(Duration.ofSeconds(1).toNanos());
         manager.send(NODE, enter(2));
         EmbeddedChannel ch2 = new EmbeddedChannel(new SceneLinkHandler(connects.get(1)));
         assertThat(((NodeLinkFrame) ch2.readOutbound()).getHello().getAuthTimestamp()).isEqualTo(2);

@@ -11,7 +11,7 @@ import java.util.Locale;
  *   <li>1 ≤ 后缀位数 ≤ {@value #MAX_GENERATED_SUFFIX_LEN}，前缀字数 + 后缀位数落在 [min, max]；</li>
  *   <li>撞名最多尝试次数在 [{@value #MIN_GENERATE_ATTEMPTS}, {@value #MAX_GENERATE_ATTEMPTS}]。</li>
  * </ul>
- * 与 mmorpg {@code playernamereg.rulesFromRow} 同一套规则；任一项不满足即拒绝建角（2020），不带着坏规则放行。
+ * 与 mmorpg {@code playernamereg.rulesFromRow} 同一套规则；任一项不满足即拒绝建角（2060），不带着坏规则放行。
  */
 public record RoleNameRules(int minChars, int maxChars, String generatedPrefix, int generatedSuffixLen,
                             int maxGenerateAttempts) {

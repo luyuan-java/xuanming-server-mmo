@@ -258,7 +258,7 @@ class FreezeGateTest {
                     pets.onOwnerLevelChanged(call);
                     missions.onLevelChanged(call.player());
                 }),
-                new BagFeature(bags), new com.game.scene.battle.BattleResultFeature(),
+                new BagFeature(bags, currency), new com.game.scene.battle.BattleResultFeature(),
                 new MissionFeature(missions), new ActivityFeature(missions),
                 new SkillFeature(skills), pets));
         assetOps = new AssetOpService(world, currency, bags, new AssetOpAuth(caller -> SECRET), clock, metrics);
@@ -306,6 +306,7 @@ class FreezeGateTest {
         expected.put("SceneBagClientPlayerGetBag", FreezePolicy.READ_ONLY);
         expected.put("SceneBagClientPlayerSortBag", FreezePolicy.GATED);
         expected.put("SceneBagClientPlayerRetrieveTemporaryItems", FreezePolicy.GATED);
+        expected.put("SceneBagClientPlayerExpandBagCapacity", FreezePolicy.GATED);
         expected.put("SceneBattleResultClientPlayerGetRecentBattleResults", FreezePolicy.READ_ONLY);
         expected.put("SceneBattleResultClientPlayerAckBattleResults", FreezePolicy.GATED);
         expected.put("SceneMissionClientPlayerGetMissionList", FreezePolicy.READ_ONLY);
@@ -319,7 +320,7 @@ class FreezeGateTest {
         expected.put("ScenePetClientPlayerPreviewPetEntries", FreezePolicy.READ_ONLY);
         for (String write : List.of("SummonPet", "RecallPet", "AllocatePetPoints", "ResetPetPoints",
                 "AutoAllocatePetPoints", "RenamePet", "GmGrantPet", "BuyPet", "SavePetEntries",
-                "SwitchPetEntryPreset", "AscendPetTier")) {
+                "SwitchPetEntryPreset", "AscendPetTier", "SavePetSquadPreset", "UnlockPetSquadPresetSlot")) {
             expected.put("ScenePetClientPlayer" + write, FreezePolicy.GATED);
         }
 
@@ -547,6 +548,12 @@ class FreezeGateTest {
         probes.add(new Probe("SceneBagClientPlayer", "RetrieveTemporaryItems",
                 com.game.proto.RetrieveTemporaryItemsRequest.newBuilder().setTakeAll(true).build(),
                 com.game.table.BagErrorTip.bag_error.kBagTemporaryRetrieveBusy_VALUE));
+        probes.add(new Probe("SceneBagClientPlayer", "ExpandBagCapacity",
+                com.game.proto.ExpandBagCapacityRequest.newBuilder().setClientRequestId(60001L)
+                        .setBagType(BagType.WAREHOUSE.code())
+                        .setExpectedCapacity(BagService.WAREHOUSE_DEFAULT_CAPACITY)
+                        .setExpectedPriceDiamond(BagService.WAREHOUSE_EXPAND_PRICE_DIAMOND).build(),
+                INVALID_PARAMETER));
         probes.add(new Probe("SceneBattleResultClientPlayer", "GetRecentBattleResults",
                 com.game.proto.GetRecentBattleResultsRequest.getDefaultInstance(), 0));
         probes.add(new Probe("SceneBattleResultClientPlayer", "AckBattleResults",
@@ -594,6 +601,11 @@ class FreezeGateTest {
                 .setSlotId(2).setTag(1).setStateVersion(1).setConfigVersion(entryVersion).setRequestId("freeze-preset-000001").build(), INVALID_PARAMETER));
         probes.add(new Probe(petSvc, "AscendPetTier", com.game.proto.AscendPetTierRequest.newBuilder().setPetId(petId)
                 .setExpectedTier(1).setClientRequestId(88001L).build(), INVALID_PARAMETER));
+        probes.add(new Probe(petSvc, "SavePetSquadPreset", com.game.proto.SavePetSquadPresetRequest.newBuilder()
+                .setSlotId(1).setTag(1).addPetIds(petId).build(), INVALID_PARAMETER));
+        probes.add(new Probe(petSvc, "UnlockPetSquadPresetSlot", com.game.proto.UnlockPetSquadPresetSlotRequest.newBuilder()
+                .setClientRequestId(88002L).setExpectedUnlockedSlots(0)
+                .setExpectedPriceDiamond(PetService.SQUAD_PRESET_SLOT_PRICE_DIAMOND).build(), INVALID_PARAMETER));
 
         probes.add(new Probe("SceneSkillClientPlayer", "ReleaseSkill", ReleaseSkillRequest.newBuilder()
                 .setSkillTableId(1).setTargetId(player.entity())

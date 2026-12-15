@@ -2567,8 +2567,7 @@ public final class TurnBattleEngine {
         for (SeasonSealEffect seal : selfOpt.availableSeals) {
             out.addSelfAvailableSeals(BattlePrepSealOption.newBuilder()
                     .setSealId(seal.getSealId())
-                    .setEffectId(seal.getEffectId())
-                    .setName(seal.getName()));
+                    .setEffectId(seal.getEffectId()));
         }
         for (BattlePetSnapshot pet : selfOpt.availablePets) {
             out.addSelfAvailablePets(toPetOption(pet));

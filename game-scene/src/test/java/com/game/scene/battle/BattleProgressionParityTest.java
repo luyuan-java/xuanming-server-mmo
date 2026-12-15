@@ -109,8 +109,6 @@ class BattleProgressionParityTest {
         assertThat(r.getExpGain()).isEqualTo(1000L);
         assertThat(r.getTotalExpAfter()).isEqualTo(1000L);
         assertThat(r.getNextLevelTotalExp()).isEqualTo(1400L);
-        assertThat(r.getBattleSilverWeeklyUsed()).isEqualTo(600L);
-        assertThat(r.getBattleSilverWeeklySoftCap()).isEqualTo(30000L);
         assertThat(r.getBattleSilverDiminished()).isFalse();
         assertThat(r.getCurrenciesList()).hasSize(1);
         assertThat(r.getCurrencies(0).getAmount()).isEqualTo(600L);

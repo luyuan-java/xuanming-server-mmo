@@ -69,8 +69,8 @@ public final class SceneLinkManager implements SceneLinks, AutoCloseable {
                 () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble());
     }
 
-    SceneLinkManager(Supplier<LinkHello> hellos, LinkConnector connector, LinkSettings settings,
-                     BooleanSupplier newLinksAllowed, GateMetrics metrics, LongSupplier nanoClock) {
+    public SceneLinkManager(Supplier<LinkHello> hellos, LinkConnector connector, LinkSettings settings,
+                            BooleanSupplier newLinksAllowed, GateMetrics metrics, LongSupplier nanoClock) {
         this(hellos, connector, settings, newLinksAllowed, metrics, nanoClock,
                 () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble());
     }
@@ -100,6 +100,14 @@ public final class SceneLinkManager implements SceneLinks, AutoCloseable {
             link = old == null ? null : old.link();
         }
         return link == null ? 0 : link.offer(frame, false);
+    }
+
+    @Override
+    public long connectCooldownRemainingNanos(int sceneNodeId) {
+        FailureCooldown cd = cooldowns.get(sceneNodeId);
+        if (cd == null) return 0;
+        long remaining = cd.readyAtNanos() - nanoClock.getAsLong();
+        return Math.max(0L, remaining);
     }
 
     @Override

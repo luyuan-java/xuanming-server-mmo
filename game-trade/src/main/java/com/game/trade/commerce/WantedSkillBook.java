@@ -312,15 +312,12 @@ public final class WantedSkillBook {
     public static WantedSkillBookOrderView view(TradeCommerceRow r, TradeCommerceWorkflow w,
                                                 long viewerPlayerId, SkillCatalog catalog) {
         TradeWantedSkillBookTerms t = w.getWantedSkillBook();
-        SkillInfo info = catalog == null ? null : catalog.lookup(t.getSkillTableId()).orElse(null);
         return WantedSkillBookOrderView.newBuilder()
                 .setOrderId(Long.toUnsignedString(r.getCommerceId()))
                 .setPosterPlayerId(r.getBuyerPlayerId())
                 .setPosterName(t.getPosterName())
                 .setSkillTableId(t.getSkillTableId())
-                .setSkillName(info == null ? "" : info.skillName())
                 .setScrollId(t.getScrollId())
-                .setScrollName(info == null ? "" : info.scrollName())
                 .setRequireMasterSignature(t.getRequireMasterSignature())
                 .setRewardGold(t.getRewardGold())
                 .setSellerNetGold(t.getSellerNetGold())

@@ -394,7 +394,7 @@ public class LoginConfiguration {
 
     /**
      * 雪花 worker 租约。租约无效（丢失，或续期滞后超过 2/3 TTL）期间 {@link PlayerIdGenerator} 拒绝发号，
-     * 建角回 2020（登录 / 进游戏不受影响）；续期滞后恢复后自动恢复，丢失则需重启。
+     * 建角回 2060（登录 / 进游戏不受影响）；续期滞后恢复后自动恢复，丢失则需重启。
      */
     @Bean(destroyMethod = "close")
     public NodeIdLease playerIdLease(RedissonClient redis, RedisKeys redisKeys, ScheduledExecutorService loginLeaseScheduler) {

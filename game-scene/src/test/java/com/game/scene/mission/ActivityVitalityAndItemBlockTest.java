@@ -191,7 +191,6 @@ class ActivityVitalityAndItemBlockTest {
         assertThat(snap.getPoints()).isEqualTo(100);
         assertThat(snap.getPointsLimit()).isEqualTo(100);
         assertThat(snap.getRewardsList()).hasSize(2);
-        assertThat(snap.getRewards(0).getItems(0).getName()).isEqualTo("灵石");
         assertThat(snap.getRewards(0).getCanClaim()).isTrue();
 
         // 首次领第 1 档 → 成功入包 5 个

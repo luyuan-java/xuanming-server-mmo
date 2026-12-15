@@ -120,10 +120,13 @@ public final class OfficialMallClient implements AutoCloseable {
                     continue;
                 out.addSkus(OfficialSkuView.newBuilder()
                                 .setSkuId(id)
-                                .setTitle(sku.path("title").asText())
                                 .setPriceMinor(sku.path("priceMinor").asLong())
                                 .setCurrency(sku.path("currency").asText())
-                                .setAvailable(sku.path("available").asLong()))
+                                .setAvailable(sku.path("available").asLong())
+                                .setGrantItemConfigId(sku.path("itemConfigId").asInt())
+                                .setGrantItemCount(sku.path("countPerUnit").asInt())
+                                .setGrantCurrencyType(sku.path("currencyType").asInt())
+                                .setGrantCurrencyAmount(sku.path("currencyAmount").asLong()))
                     .setNextSkuId(id);
                 if (out.getSkusCount() >= Math.min(Math.max(1, in.getLimit()), 100))
                     break;

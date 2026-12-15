@@ -422,7 +422,6 @@ class SeasonFeatureAndServiceTest {
         assertThat(initState.getHonorsList()).hasSize(10);
         assertThat(initState.getHonors(0)).satisfies(h -> {
             assertThat(h.getSeasonId()).isEqualTo(1);
-            assertThat(h.getHonorTitleName()).isEqualTo("破阵宗师");
             assertThat(h.getUnlocked()).isFalse();
         });
 
@@ -461,7 +460,6 @@ class SeasonFeatureAndServiceTest {
         var s2Snap = s2Service.getState(player, nowMs).getState();
         assertThat(s2Snap.getAvailable()).isTrue();
         assertThat(s2Snap.getSeasonId()).isEqualTo(2);
-        assertThat(s2Snap.getSeasonName()).isEqualTo("玄脉之季");
         assertThat(s2Snap.getEquippedSealId()).isEqualTo(201);
         assertThat(s2Snap.getProgressPoints()).isZero();
         assertThat(s2Snap.getSealsCount()).isEqualTo(4);

@@ -23,12 +23,18 @@ concurrency:
 
 env:
   INFRA: deploy/compose/infra.yaml
+  IT_OVERRIDE: deploy/compose/ci-it-override.yaml
 
 jobs:
   it:
-    name: 集成测试（真 MySQL / Redis / Kafka）
+    name: 集成测试（真 MySQL / TiDB / Redis / Kafka）
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      # 对齐集成测试硬编码的本机隔离端口：MySQL 13316（FriendConnectionPolicyTest）、Redis 13379（PasswordFailureQuotaIntegrationTest）。
+      GAME_MYSQL_HOST_PORT: "13316"
+      GAME_REDIS_HOST_PORT: "13379"
+      GAME_KAFKA_HOST_PORT: "9092"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,19 +63,26 @@ jobs:
           free -m
           df -h /
 
-      - name: 生成本次运行的秘密
+      - name: 生成本次运行的秘密与 SQL 夹具资格原件
         # 每次运行随机生成并 mask，只在这一次运行里存在；不使用任何 GitHub secret
         run: |
           v=$(openssl rand -hex 32)
           echo "::add-mask::$v"
           echo "GAME_MYSQL_PASSWORD=$v" >> "$GITHUB_ENV"
+          receipt_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sql-fixture-receipts.XXXXXX")
+          chmod 700 "$receipt_dir"
+          echo "MMORPG_SQL_FIXTURE_RECEIPT_DIR=$receipt_dir" >> "$GITHUB_ENV"
+          echo "MMORPG_SQL_FIXTURE_PHYSICAL_AUTHORITY_SHA256=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "MMORPG_SQL_FIXTURE_LOCK_QUALIFICATION_SHA256=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "MMORPG_SQL_FIXTURE_LOCK_PRIMITIVE=SELECT_ONLY" >> "$GITHUB_ENV"
 
       - name: compose 静态检查（含 :? 反例）
         # 这里是唯一真正执行 compose 校验的地方（本机没有 compose，spec Q3）：compose 拒绝 infra.yaml 的原因只在 job 日志里，
         # 匿名读不到，所以输出先落文件，失败时把最后 20 行编进 ::error（ci-logs/ 失败时随 artifact 上传）
         run: |
           mkdir -p ci-logs
-          if docker compose -f "$INFRA" config -q > ci-logs/compose-config.out 2>&1; then
+          if docker compose -f "$INFRA" config -q > ci-logs/compose-config.out 2>&1 \
+             && docker compose -f "$INFRA" -f "$IT_OVERRIDE" --profile init config -q >> ci-logs/compose-config.out 2>&1; then
             cat ci-logs/compose-config.out
           else
             rc=$?
@@ -85,15 +98,30 @@ jobs:
             exit 1
           fi
 
-      - name: 起依赖（infra.yaml）
+      - name: 起依赖（infra.yaml + ci-it-override.yaml）
         run: |
           # up 的输出经 tee 同时进日志与 ci-logs/compose-up.out：拉镜像限流（toomanyrequests）、钉死的 digest 不存在、
           # 端口被占时要么还没有容器、要么容器停在 created（logs 为空），真正的原因只在 up 自己的输出里。
           # 默认 shell 是 bash -e，没有 pipefail：不打开的话 if 拿到的是 tee 的退出码，up 失败也会走成功分支
           set -o pipefail
           mkdir -p ci-logs
-          if docker compose -f "$INFRA" up -d --wait --wait-timeout 180 2>&1 | tee ci-logs/compose-up.out; then
-            docker compose -f "$INFRA" ps
+          if docker compose -f "$INFRA" -f "$IT_OVERRIDE" up -d --wait --wait-timeout 240 2>&1 | tee ci-logs/compose-up.out; then
+            # 初始化 TiDB 8.5.8 一次性口令与 test 库，并确认 3 个 Kafka broker 全部注册就绪
+            docker compose -f "$INFRA" -f "$IT_OVERRIDE" --profile init run --rm tidb-it-init 2>&1 | tee -a ci-logs/compose-up.out
+            brokers=0
+            for ((i=0; i<30; i++)); do
+              brokers=$(docker compose -f "$INFRA" -f "$IT_OVERRIDE" exec -T kafka \
+                bash -c "KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 2>/dev/null | grep -c '(id:'" || true)
+              if [[ "$brokers" =~ ^[0-9]+$ ]] && (( brokers >= 3 )); then
+                break
+              fi
+              sleep 2
+            done
+            if [[ ! "$brokers" =~ ^[0-9]+$ ]] || (( brokers < 3 )); then
+              echo "::error file=$IT_OVERRIDE,title=Kafka 三节点未就绪::expected 3 brokers, got $brokers"
+              exit 1
+            fi
+            docker compose -f "$INFRA" -f "$IT_OVERRIDE" ps
             exit 0
           else
             rc=$?
@@ -101,43 +129,60 @@ jobs:
           # 失败：把 up 输出的最后 20 行、状态表和不健康服务日志的最后 30 行编进一条 ::error（日志匿名读不到）。
           # 收集命令都带 || true：默认 shell 是 bash -e，赋值里的命令替换失败会让脚本在输出 ::error 之前就退出
           report="--- up 退出码 $rc，输出最后 20 行"$'\n'"$(tail -n 20 ci-logs/compose-up.out 2>&1 || true)"
-          report+=$'\n'"--- 状态"$'\n'"$(docker compose -f "$INFRA" ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.Status}}' 2>&1 || true)"
-          for s in $(docker compose -f "$INFRA" ps -a --format '{{.Service}} {{.State}} {{.Health}}' \
+          report+=$'\n'"--- 状态"$'\n'"$(docker compose -f "$INFRA" -f "$IT_OVERRIDE" ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.Status}}' 2>&1 || true)"
+          for s in $(docker compose -f "$INFRA" -f "$IT_OVERRIDE" ps -a --format '{{.Service}} {{.State}} {{.Health}}' \
                      | awk '$2 != "running" || ($3 != "" && $3 != "healthy") {print $1}'); do
-            report+=$'\n'"--- $s 最后 30 行"$'\n'"$(docker compose -f "$INFRA" logs --no-color --tail 30 "$s" 2>&1 || true)"
+            report+=$'\n'"--- $s 最后 30 行"$'\n'"$(docker compose -f "$INFRA" -f "$IT_OVERRIDE" logs --no-color --tail 30 "$s" 2>&1 || true)"
           done
           echo "$report"
           report=${report//'%'/'%25'}; report=${report//$'\r'/'%0D'}; report=${report//$'\n'/'%0A'}
           echo "::error file=$INFRA,title=依赖没有就绪::$report"
           exit 1
 
-      - name: 构建与集成测试（mvnw verify -Dgame.it.*）
-        id: verify
+      - name: 构建与集成测试（第一阶段：全模块 MySQL / Redis / Kafka + TiDB 权威域）
+        id: verify_main
         # 不加 -T：各模块的集成测试共用 Redis 的 DB 与同一个 broker，必须串行。
-        # 测试从环境变量读 GAME_MYSQL_PASSWORD（game.it.mysql.user 缺省 root，各自建临时库）；测试用的其它密钥由各模块 surefire 配置注入。
-        # 部署命名空间是注入的：测试在同一个 JVM 里直接构造 game / nstest 两个实例（不靠系统属性、不分 surefire 执行）。三个 game.it.* 用例只验证名字层：
-        # Redis 键与节点号租约（NamespaceRedisIsolationIntegrationTest）、Kafka topic 建立（NamespaceKafkaTopicsIntegrationTest）、
-        # MySQL 库名（NamespaceMysqlDatabaseIntegrationTest）。它们不是两套部署同时运行，不覆盖消费组位点、pub/sub 频道、SCAN 稀释与 Nacos；
-        # 端到端的双部署验证按 architecture.md §6.2 的切片步骤手工做。
+        # 第一阶段把 game.it.mysql 指向真 MySQL 8.4.11（13316），把 game.it.authority.jdbc / game.it.tidb / game.it.chat.tidb 指向真 TiDB 8.5.8（24000），
+        # 并排除 7 个借用 game.it.mysql 但要求真 TiDB 方言的用例（由第二阶段专项跑真 TiDB，避免混用两种后端）。
         run: >-
           ./mvnw -B -ntp -fae verify
-          -Dgame.it.redis=redis://127.0.0.1:6379
-          -Dgame.it.mysql=jdbc:mysql://127.0.0.1:3306
+          -Dgame.it.redis=redis://127.0.0.1:13379
+          -Dgame.it.mysql=jdbc:mysql://127.0.0.1:13316
           -Dgame.it.kafka=127.0.0.1:9092
+          -Dgame.it.authority.jdbc=jdbc:mysql://127.0.0.1:24000
+          -Dgame.it.tidb=jdbc:mysql://127.0.0.1:24000/test
+          -Dgame.it.tidb.port=24000
+          -Dgame.it.chat.tidb=127.0.0.1:24000
+          -Dtest='!PlayerTradeStoreTest,!PlayerRouteAuthoritySqlTest,!PlayerTradeDrainSqlTest,!PlayerTradeEligibilityTest,!RolePendingFenceTest,!CommerceTiDbTest,!CommerceRuntimeTest'
+          -DfailIfNoTests=false
+
+      - name: 集成测试（第二阶段：要求真 TiDB 的 game.it.mysql / require-tidb 专项）
+        id: verify_tidb
+        # 这 8 个测试类经 game.it.mysql 或 game.it.require-tidb=true 直连真 TiDB 8.5.8；逐类独立 fork 防止 5 个 player-store 类累计逼近 1800s 时限。
+        run: >-
+          ./mvnw -B -ntp -fae test
+          -pl game-player-store,game-trade,game-data
+          -DfailIfNoTests=false
+          -DreuseForks=false
+          -Dtest='PlayerTradeStoreTest,PlayerRouteAuthoritySqlTest,PlayerTradeDrainSqlTest,PlayerTradeEligibilityTest,RolePendingFenceTest,CommerceTiDbTest,CommerceRuntimeTest,ZoneMergeSqlAuthorityTiDbTest'
+          -Dgame.it.mysql=jdbc:mysql://127.0.0.1:24000
+          -Dgame.it.authority.jdbc=jdbc:mysql://127.0.0.1:24000
+          -Dgame.it.tidb.port=24000
+          -Dgame.it.require-tidb=true
 
       - name: 测试报告
         if: ${{ !cancelled() }}
         env:
-          # 只在 Maven 本身成功时才要求「集成测试全部执行」：Maven 中途失败时后面的模块本来就没跑，不再叠加噪声
-          REQUIRE_IT: ${{ steps.verify.outcome == 'success' && '--require-it-executed' || '' }}
+          # 只在两阶段 Maven 都成功时才要求「集成测试全部执行」：中途失败时后面的模块本来就没跑，不再叠加噪声
+          REQUIRE_IT: ${{ (steps.verify_main.outcome == 'success' && steps.verify_tidb.outcome == 'success') && '--require-it-executed' || '' }}
         run: java tools/TestReport.java --summary "$GITHUB_STEP_SUMMARY" --annotate $REQUIRE_IT
 
       - name: 收集 compose 日志（失败时）
         if: ${{ failure() }}
         run: |
           mkdir -p ci-logs
-          docker compose -f "$INFRA" ps -a > ci-logs/compose-ps.txt 2>&1 || true
-          docker compose -f "$INFRA" logs --no-color --timestamps > ci-logs/compose.log 2>&1 || true
+          docker compose -f "$INFRA" -f "$IT_OVERRIDE" ps -a > ci-logs/compose-ps.txt 2>&1 || true
+          docker compose -f "$INFRA" -f "$IT_OVERRIDE" logs --no-color --timestamps > ci-logs/compose.log 2>&1 || true
       - name: 上传日志与 surefire 报告（失败时）
         if: ${{ failure() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -152,7 +197,7 @@ jobs:
       - name: 停依赖并清卷
         if: ${{ always() }}
         # compose 对任何子命令都先做变量插值：秘密那一步没跑到时给个占位值，免得 down 本身因 :? 失败
-        run: GAME_MYSQL_PASSWORD="${GAME_MYSQL_PASSWORD:-unused}" docker compose -f "$INFRA" down -v
+        run: GAME_MYSQL_PASSWORD="${GAME_MYSQL_PASSWORD:-unused}" docker compose -f "$INFRA" -f "$IT_OVERRIDE" --profile init down -v
 
   stack:
     name: Java 整栈与真实客户端冒烟

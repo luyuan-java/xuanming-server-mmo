@@ -161,21 +161,6 @@ public final class GuildWarRules {
         return 0L;
     }
 
-    public static String formatFeudSummary(int status, long issuerGuildId, String issuerGuildName,
-                                           long targetGuildId, String targetGuildName,
-                                           int issuerWins, int targetWins, long winnerGuildId) {
-        if (status != 3) {
-            return "";
-        }
-        if (winnerGuildId != 0 && winnerGuildId == issuerGuildId) {
-            return "约战大捷：" + issuerGuildName + " " + issuerWins + ":" + targetWins + " 胜 " + targetGuildName;
-        }
-        if (winnerGuildId != 0 && winnerGuildId == targetGuildId) {
-            return "约战大捷：" + targetGuildName + " " + targetWins + ":" + issuerWins + " 胜 " + issuerGuildName;
-        }
-        return "势均力敌：" + issuerGuildName + " " + issuerWins + ":" + targetWins + " 平 " + targetGuildName;
-    }
-
     public static boolean shouldBroadcastStreakAlert(int newStreak, int endedLoserStreak) {
         return newStreak == 5 || newStreak == 8 || endedLoserStreak >= STREAK_BROADCAST_MIN;
     }

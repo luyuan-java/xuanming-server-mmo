@@ -657,12 +657,12 @@ public final class PetService {
         int tierId = pet.cultivationTier() != 0 ? pet.cultivationTier() : row == null ? 0 : row.getCultivationTier();
         info.setCultivationTier(tierId);
         var tier = tables.tier(tierId);
-        if (tier != null) info.setCultivationTierName(tier.getName()).setCultivationArtKey(tier.getArtKey());
+        if (tier != null) info.setCultivationArtKey(tier.getArtKey());
         if (PetEntries.enabled(tables)) info.setEntries(PetEntries.info(tables, pet));
         fillTierAscension(player, pet, row, info);
         info.setName(!pet.name().isEmpty() ? pet.name() : (row != null ? row.getName() : ""));
         if (row != null) {
-            info.setQuality(row.getQuality()).setModelId(row.getModelId()).setDesc(row.getDesc());
+            info.setQuality(row.getQuality()).setModelId(row.getModelId());
             info.addAllSkillTableIds(tables.skills.petSkills(pet, row).keySet());
         }
         int resolvedCosmeticId = resolvePetCosmeticId(player, pet);
@@ -686,8 +686,6 @@ public final class PetService {
             info.addDimensions(PetDimensionInfo.newBuilder()
                     .setDimensionId(dimension.getId())
                     .setPoolId(dimension.getPoolId())
-                    .setName(dimension.getName())
-                    .setDesc(dimension.getDesc())
                     .setAllocated((int) input.allocated())
                     .setValue(PetRules.dimensionValue(input, pet.level()))
                     .setCap(pool.getDimensionCap())
@@ -750,7 +748,6 @@ public final class PetService {
         }
         info.setNextTier(PetTierAscensionInfo.newBuilder()
                 .setNextTier(nextRow.getId())
-                .setNextTierName(nextRow.getName())
                 .setNextArtKey(nextRow.getArtKey())
                 .setMinPetLevel(currentRow.getAscendMinPetLevel())
                 .setCostItemId(costItemId)
@@ -1058,8 +1055,8 @@ public final class PetService {
             return response.setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_TABLE_DATA)).build();
         }
         for (PetTable row : tables.shopRows()) {
-            response.addOffers(PetShopOffer.newBuilder().setPetTableId(row.getId()).setName(row.getName())
-                    .setModelId(row.getModelId()).setUnlockLevel(row.getUnlockLevel()).setPriceGold(row.getShopPriceGold()).setDesc(row.getDesc()));
+            response.addOffers(PetShopOffer.newBuilder().setPetTableId(row.getId())
+                    .setModelId(row.getModelId()).setUnlockLevel(row.getUnlockLevel()).setPriceGold(row.getShopPriceGold()));
         }
         return response.setGold(player.wallet().balance(Wallet.GOLD))
                 .setNextPurchaseSequence(nextPurchaseSequence(player)).build();

@@ -2089,8 +2089,19 @@ public final class ClientDispatcher {
     private void retrySceneEntry(ClientSession s, PendingSceneEntry pending) {
         pending.retry = null;
         if (!currentEntry(s, pending)) { cancelStaleSceneEntry(s, pending); return; }
-        if (nanoClock.getAsLong() - pending.deadline >= 0 || pending.attempts >= PendingSceneEntry.MAX_ATTEMPTS) {
+        long now = nanoClock.getAsLong();
+        if (now - pending.deadline >= 0 || pending.attempts >= PendingSceneEntry.MAX_ATTEMPTS) {
             expireSceneEntry(s, pending); return;
+        }
+        long cooldown = links.connectCooldownRemainingNanos(pending.nodeId);
+        if (cooldown > 0) {
+            // 建链冷却尚未结束：若仍在总预算内则顺延到冷却结束再重连，否则留给已挂好的 expiry 定时器到点收口。
+            if (pending.deadline - now > cooldown) {
+                try {
+                    pending.retry = s.channel().eventLoop().schedule(() -> retrySceneEntry(s, pending), cooldown, TimeUnit.NANOSECONDS);
+                } catch (RejectedExecutionException stopped) { expireSceneEntry(s, pending); }
+            }
+            return;
         }
         if (submitSceneEntry(s, pending) == 0) expireSceneEntry(s, pending);
     }

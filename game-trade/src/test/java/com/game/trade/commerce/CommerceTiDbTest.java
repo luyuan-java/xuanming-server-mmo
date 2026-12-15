@@ -56,7 +56,6 @@ class CommerceTiDbTest {
                     .setMarketId(1)
                     .setItemConfigId(10)
                     .setCurrencyType(1)
-                    .setTitle("玄铁")
                     .build()));
         e = new CommerceEngine(new CommerceStore(pool), ids::incrementAndGet, policy, System::currentTimeMillis);
     }

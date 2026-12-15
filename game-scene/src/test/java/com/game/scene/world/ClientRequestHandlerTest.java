@@ -245,7 +245,8 @@ class ClientRequestHandlerTest {
     @Test
     void 功能注册_重复_请求类型不符_非scene客户端服务_启动即失败() {
         FakeSceneTables tables = new FakeSceneTables();
-        SceneFeature duplicate = r -> r.on("SceneSkillClientPlayer", "ListSkills", ListSkillsRequest.class, (call, req) -> { });
+        SceneFeature duplicate = r -> r.on("SceneSceneClientPlayer", "EnterScene", com.game.proto.EnterSceneC2SRequest.class,
+                (call, req) -> { });
         SceneFeature wrongType = r -> r.on("SceneCurrencyClientPlayer", "GetCurrencyList", ListSkillsRequest.class,
                 (call, req) -> { });
         SceneFeature notScene = r -> r.on("ClientPlayerLogin", "Login", Message.class, (call, req) -> { });

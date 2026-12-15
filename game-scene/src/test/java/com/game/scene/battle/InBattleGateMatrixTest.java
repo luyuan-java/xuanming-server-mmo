@@ -215,7 +215,10 @@ class InBattleGateMatrixTest {
             new Row(412, PET, "SavePetEntries", BattlePolicy.GATED, PET_IN_BATTLE),
             new Row(500, PET, "SwitchPetEntryPreset", BattlePolicy.GATED, PET_IN_BATTLE),
             new Row(501, PET, "AscendPetTier", BattlePolicy.GATED, PET_IN_BATTLE),
+            new Row(601, PET, "SavePetSquadPreset", BattlePolicy.GATED, PET_IN_BATTLE),
+            new Row(602, PET, "UnlockPetSquadPresetSlot", BattlePolicy.GATED, PET_IN_BATTLE),
             new Row(192, BAG, "SortBag", BattlePolicy.GATED, INVALID_PARAMETER),
+            new Row(600, BAG, "ExpandBagCapacity", BattlePolicy.GATED, INVALID_PARAMETER),
             // 装备 2.11：六个入口均由装备业务闸拒绝，每次计 equipment 一次。
             new Row(246, BAG, "UnequipItem", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
             new Row(247, BAG, "GmGrantItem", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
@@ -229,6 +232,7 @@ class InBattleGateMatrixTest {
             new Row(510, SPIRIT_SHOP, "BuySpiritShopGoods", BattlePolicy.GATED, SPIRIT_SHOP_IN_BATTLE),
             new Row(527, ACTIVITY, "UnlockTravelPassPremium", BattlePolicy.GATED, TRAVEL_PASS_IN_BATTLE),
             new Row(528, ACTIVITY, "ClaimTravelPassReward", BattlePolicy.GATED, TRAVEL_PASS_IN_BATTLE),
+            new Row(591, ACTIVITY, "SelectActiveTravelPass", BattlePolicy.GATED, TRAVEL_PASS_IN_BATTLE),
             new Row(541, REWARDED_AD, "BeginRewardedAdSession", BattlePolicy.GATED, REWARDED_AD_IN_BATTLE),
             new Row(542, REWARDED_AD, "ClaimRewardedAd", BattlePolicy.GATED, REWARDED_AD_IN_BATTLE),
             new Row(454, SEASON, "EquipSeasonSeal", BattlePolicy.GATED, SEASON_IN_BATTLE),
@@ -240,6 +244,7 @@ class InBattleGateMatrixTest {
             new Row(520, SEASON, "SaveBattleBuildBookmark", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(521, SEASON, "DeleteBattleBuildBookmark", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(569, SEASON, "SetRetroHonorTarget", BattlePolicy.GATED, SEASON_IN_BATTLE),
+            new Row(603, SEASON, "ExpandSavedBuildSlots", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(457, TRIAL_JOURNAL, "ClaimTrialJournalMilestone", BattlePolicy.GATED, TRIAL_JOURNAL_IN_BATTLE),
             new Row(458, TRIAL_JOURNAL, "RedeemBoundArtifactVoucher", BattlePolicy.GATED, TRIAL_JOURNAL_IN_BATTLE),
             new Row(460, SKILL, "CraftSkillBook", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
@@ -290,6 +295,13 @@ class InBattleGateMatrixTest {
             new Row(443, APPEARANCE, "SwitchAppearance", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(444, APPEARANCE, "StartAppearanceTrial", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(445, APPEARANCE, "CancelAppearanceTrial", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(530, APPEARANCE, "EquipPetCosmetic", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(531, APPEARANCE, "EquipSkillVfx", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(592, APPEARANCE, "BuyAppearanceSeriesBundle", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(593, APPEARANCE, "EquipShowcaseCosmetic", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(594, APPEARANCE, "CastCityCelebration", BattlePolicy.REJECT, INVALID_PARAMETER),
+            new Row(595, APPEARANCE, "ClaimCityCelebrationGift", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(597, APPEARANCE, "SendCosmeticGift", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(428, COMMON, "RenamePlayer", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(381, MOVE, "TeamFollow", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(430, AFK_PASS, "GetAfkPass", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
@@ -391,7 +403,9 @@ class InBattleGateMatrixTest {
         assertThat(List.of(43, 253, 314, 453, 456, 459, 464, 77, 54, 167, 181, 190, 348, 476, 477, 478, 191, 374, 404, 405, 407, 371, 372, 193, 173, 188, 37, 49, 94, 95, 194, 195))
                 .allSatisfy(id -> assertThat(f.handler.battlePolicy(id)).as("%s", id).isEqualTo(BattlePolicy.ALLOW));
         assertThat(f.handler.battlePolicy(136)).as("没有处理器的方法没有策略（战斗与否都回 1006）").isNull();
-        assertThat(registered).as("现有方法逐个显式声明，没有一个落到缺省 REJECT（D11：没有行为变化）")
+        Map<String, BattlePolicy> nonCelebration = new TreeMap<>(registered);
+        nonCelebration.remove(APPEARANCE + "CastCityCelebration");
+        assertThat(nonCelebration).as("除主城庆典显式 REJECT 外，其余方法不落到缺省 REJECT（D11：没有行为变化）")
                 .doesNotContainValue(BattlePolicy.REJECT);
     }
 
@@ -622,6 +636,37 @@ class InBattleGateMatrixTest {
         out.put(APPEARANCE + "StartAppearanceTrial", s -> com.game.proto.StartAppearanceTrialRequest.newBuilder()
                 .setAppearanceId(s.appearanceTarget()).setClientRequestId(101).build());
         out.put(APPEARANCE + "CancelAppearanceTrial", s -> com.game.proto.CancelAppearanceTrialRequest.getDefaultInstance());
+        out.put(APPEARANCE + "EquipPetCosmetic", s -> com.game.proto.EquipPetCosmeticRequest.newBuilder()
+                .setClientRequestId(5301L).setPetId(s.activePet()).setCosmeticId(0).setExpectFreeEquip(true).build());
+        out.put(APPEARANCE + "EquipSkillVfx", s -> com.game.proto.EquipSkillVfxRequest.newBuilder()
+                .setClientRequestId(5311L).setSkillTableId(1).setCosmeticId(0).setExpectFreeEquip(true).build());
+        out.put(APPEARANCE + "BuyAppearanceSeriesBundle", s -> {
+            var bundle = firstBuyableSeries(s.world(), s.player());
+            return com.game.proto.BuyAppearanceSeriesBundleRequest.newBuilder()
+                    .setClientRequestId(5920L + bundle.seriesId())
+                    .setSeriesId(bundle.seriesId())
+                    .addAllExpectedMissingAppearanceIds(bundle.missingIds())
+                    .setExpectedPriceDiamond(bundle.discountPrice())
+                    .build();
+        });
+        out.put(APPEARANCE + "EquipShowcaseCosmetic", s -> com.game.proto.EquipShowcaseCosmeticRequest.newBuilder()
+                .setClientRequestId(5931L).setSlotKind(1).setCosmeticId(0).setExpectFreeEquip(true).build());
+        out.put(APPEARANCE + "CastCityCelebration", s -> com.game.proto.CastCityCelebrationRequest.newBuilder()
+                .setClientRequestId(5941L).setItemConfigId(3422).setBlessingTemplateId(1).build());
+        out.put(APPEARANCE + "ClaimCityCelebrationGift", s -> com.game.proto.ClaimCityCelebrationGiftRequest.newBuilder()
+                .setClientRequestId(5951L).setCelebrationId(1L).build());
+        out.put(APPEARANCE + "SendCosmeticGift", s -> {
+            var entry = s.world().appearanceTables.enabledEntries().stream()
+                    .filter(com.game.scene.appearance.AppearanceTables.Entry::cardUnlockable).findFirst().orElseThrow();
+            long price = Math.max(100L, s.world().appearanceTables.spiritShopPriceDiamond(301));
+            return com.game.proto.SendCosmeticGiftRequest.newBuilder()
+                    .setClientRequestId(5971L)
+                    .setTargetPlayerId(TWIN)
+                    .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_CHARACTER)
+                    .setTargetIdStr(entry.appearanceId())
+                    .setExpectedPriceDiamond(price)
+                    .build();
+        });
         out.put(MOVE + "MoveStart", s -> MoveStartC2S.newBuilder().setStartLocation(new Vec3(6, 5, 0).toLocation())
                 .setVelocity(new Vec3(1, 0, 0).toVelocity()).setInputSeq(1).build());
         out.put(MOVE + "MoveSync", s -> MoveSyncC2S.newBuilder().setLocation(new Vec3(6, 5, 0).toLocation())
@@ -764,9 +809,20 @@ class InBattleGateMatrixTest {
                 .setBookmark(com.game.proto.SavedBattleBuildBookmarkView.newBuilder().setTitle("测试").setFormationId(1)).build());
         out.put(SEASON + "DeleteBattleBuildBookmark", s -> com.game.proto.DeleteBattleBuildBookmarkRequest.newBuilder()
                 .setBookmarkId(1L).build());
+        out.put(SEASON + "ExpandSavedBuildSlots", s -> com.game.proto.ExpandSavedBuildSlotsRequest.newBuilder()
+                .setClientRequestId(6031L)
+                .setExpectedCapacity(com.game.battle.engine.WuxingExpansionRules.MAX_SAVED_BUILD_BOOKMARKS)
+                .setExpectedPriceDiamond(com.game.scene.season.SeasonService.SAVED_BUILD_EXPAND_PRICE_DIAMOND)
+                .build());
         out.put(BATTLE_RESULT + "GetRecentBattleResults", s -> com.game.proto.GetRecentBattleResultsRequest.getDefaultInstance());
         out.put(BATTLE_RESULT + "AckBattleResults", s -> com.game.proto.AckBattleResultsRequest.getDefaultInstance());
         out.put(BAG + "SortBag", s -> SortBagRequest.newBuilder().setBagType(BagType.INVENTORY.code()).build());
+        out.put(BAG + "ExpandBagCapacity", s -> com.game.proto.ExpandBagCapacityRequest.newBuilder()
+                .setClientRequestId(6001L)
+                .setBagType(BagType.WAREHOUSE.code())
+                .setExpectedCapacity(com.game.scene.bag.BagService.WAREHOUSE_DEFAULT_CAPACITY)
+                .setExpectedPriceDiamond(com.game.scene.bag.BagService.WAREHOUSE_EXPAND_PRICE_DIAMOND)
+                .build());
         out.put(BAG + "EquipItem", s -> com.game.proto.EquipItemRequest.newBuilder().setItemId(s.equipment().itemId()).build());
         out.put(BAG + "UnequipItem", s -> com.game.proto.UnequipItemRequest.newBuilder().setItemId(s.equipment().itemId()).build());
         out.put(BAG + "GmGrantItem", s -> com.game.proto.GmGrantItemRequest.newBuilder().setConfigId(s.equipment().configId()).setCount(1).build());
@@ -799,6 +855,13 @@ class InBattleGateMatrixTest {
                 .setRequestId("battle-preset-0000001").build());
         out.put(PET + "AscendPetTier", s -> com.game.proto.AscendPetTierRequest.newBuilder().setPetId(s.activePet())
                 .setExpectedTier(1).setClientRequestId(9301L).build());
+        out.put(PET + "SavePetSquadPreset", s -> com.game.proto.SavePetSquadPresetRequest.newBuilder()
+                .setSlotId(1).setTag(1).addPetIds(s.activePet()).build());
+        out.put(PET + "UnlockPetSquadPresetSlot", s -> com.game.proto.UnlockPetSquadPresetSlotRequest.newBuilder()
+                .setClientRequestId(6021L)
+                .setExpectedUnlockedSlots(com.game.scene.pet.PetService.FREE_SQUAD_PRESET_SLOTS)
+                .setExpectedPriceDiamond(com.game.scene.pet.PetService.SQUAD_PRESET_SLOT_PRICE_DIAMOND)
+                .build());
         out.put(PET + "BuyPet", s -> BuyPetRequest.newBuilder().setPetTableId(6).setPurchaseSequence(1).setPriceGold(1000).build());
         out.put(PET + "SummonPet", s -> SummonPetRequest.newBuilder().setPetId(s.sparePet()).build());
         out.put(PET + "RecallPet", s -> RecallPetRequest.getDefaultInstance());
@@ -839,7 +902,8 @@ class InBattleGateMatrixTest {
         out.put(SKILL + "SwitchSkillLoadout", s -> com.game.proto.SwitchSkillLoadoutRequest.newBuilder()
                 .setSchemeId(2).setStateVersion(1L).setRequestId("battle-loadout-000002").build());
         out.put(SKILL + "RentSkillLoadoutSlots", s -> com.game.proto.RentSkillLoadoutSlotsRequest.newBuilder()
-                .setClientRequestId(9204L).setTargetRentedSlots(1).setAddPeriods(1).setExpectedCostDiamond(30L).build());
+                .setClientRequestId(9204L).setTargetRentedSlots(1).setAddPeriods(1)
+                .setExpectedCostDiamond(com.game.scene.skill.SkillLoadoutRules.RENT_UNIT_PRICE_DIAMOND).build());
         out.put(SKILL + "AckCraftProxyDigest", s -> com.game.proto.AckCraftProxyDigestRequest.getDefaultInstance());
         out.put(ACTIVITY + "GetFestivalBeastDetail", s -> com.game.proto.GetFestivalBeastDetailRequest.getDefaultInstance());
         out.put(ACTIVITY + "StartFestivalBeastChallenge", s -> com.game.proto.StartFestivalBeastChallengeRequest.newBuilder()
@@ -874,6 +938,9 @@ class InBattleGateMatrixTest {
         out.put(ACTIVITY + "EquipTravelPassCosmetic", s -> com.game.proto.EquipTravelPassCosmeticRequest.newBuilder()
                 .setCosmeticSlot(com.game.scene.player.PlayerTravelPass.COSMETIC_SLOT_FRAME)
                 .setCosmeticKey("")
+                .build());
+        out.put(ACTIVITY + "SelectActiveTravelPass", s -> com.game.proto.SelectActiveTravelPassRequest.newBuilder()
+                .setPassId(s.world().travelPassTables.enabledSeasons().getFirst().id())
                 .build());
         out.put(REWARDED_AD + "GetRewardedAdInfo", s -> com.game.proto.GetRewardedAdInfoRequest.newBuilder()
                 .setClientPlatform(com.game.proto.AdClientPlatform.AD_CLIENT_PLATFORM_WECHAT_MINIGAME_VALUE)
@@ -1242,7 +1309,39 @@ class InBattleGateMatrixTest {
             } else if (row.method().equals("CancelAppearanceTrial")) {
                 var start = com.game.proto.StartAppearanceTrialRequest.newBuilder().setAppearanceId(subject.appearanceTarget()).setClientRequestId(102).build();
                 assertThat(w.appearance.startTrial(w.world, subject.player(), start).getErrorMessage().getId()).isZero();
+            } else if (row.method().equals("BuyAppearanceSeriesBundle")) {
+                assertThat(w.currency.add(subject.player(), Wallet.DIAMOND, 10_000L, Reason.GM_GRANT).ok()).isTrue();
+                w.sink.clear();
+            } else if (row.method().equals("CastCityCelebration")) {
+                grantProbeItem(w, subject.player(), 3422, 1L);
+                w.sink.clear();
+            } else if (row.method().equals("ClaimCityCelebrationGift")) {
+                grantProbeItem(w, subject.player(), 3422, 1L);
+                var cast = w.appearance.castCityCelebration(w.world, subject.player(),
+                        com.game.proto.CastCityCelebrationRequest.newBuilder()
+                                .setClientRequestId(5950L).setItemConfigId(3422).setBlessingTemplateId(1).build());
+                assertThat(cast.getErrorMessage().getId()).isZero();
+                w.sink.clear();
+            } else if (row.method().equals("SendCosmeticGift")) {
+                long price = Math.max(100L, w.appearanceTables.spiritShopPriceDiamond(301));
+                assertThat(w.currency.add(subject.player(), Wallet.DIAMOND, price * 2, Reason.GM_GRANT).ok()).isTrue();
+                w.sink.clear();
             }
+        }
+        if (row.service().equals(BAG) && row.method().equals("ExpandBagCapacity")) {
+            assertThat(w.currency.add(subject.player(), Wallet.DIAMOND,
+                    com.game.scene.bag.BagService.WAREHOUSE_EXPAND_PRICE_DIAMOND * 2, Reason.GM_GRANT).ok()).isTrue();
+            w.sink.clear();
+        }
+        if (row.service().equals(PET) && row.method().equals("UnlockPetSquadPresetSlot")) {
+            assertThat(w.currency.add(subject.player(), Wallet.DIAMOND,
+                    com.game.scene.pet.PetService.SQUAD_PRESET_SLOT_PRICE_DIAMOND * 2, Reason.GM_GRANT).ok()).isTrue();
+            w.sink.clear();
+        }
+        if (row.service().equals(SEASON) && row.method().equals("ExpandSavedBuildSlots")) {
+            assertThat(w.currency.add(subject.player(), Wallet.DIAMOND,
+                    com.game.scene.season.SeasonService.SAVED_BUILD_EXPAND_PRICE_DIAMOND * 2, Reason.GM_GRANT).ok()).isTrue();
+            w.sink.clear();
         }
         if (row.service().equals(COMMON) && row.method().equals("RenamePlayer")) {
             var rule = w.renameTables.rule();
@@ -1582,6 +1681,7 @@ class InBattleGateMatrixTest {
             case REWARDED_AD -> "rewarded_ad";
             case SEASON -> "season";
             case TRIAL_JOURNAL -> "trial_journal";
+            case APPEARANCE -> "default";
             default -> throw new AssertionError(row.key() + " 是 GATED，但没有登记它计在哪个闸上（规格 §9 的 gate 取值）");
         };
     }
@@ -1602,6 +1702,29 @@ class InBattleGateMatrixTest {
                 .setStreamEpoch(1_700_000_000_000L).setTxType(25).setCorrelationId(700 + seq)
                 .setBundle(AssetBundle.newBuilder().addCurrencies(AssetCurrency.newBuilder().setCurrencyType(Wallet.GOLD).setAmount(amount)))
                 .build();
+    }
+
+    private record SeriesBundleProbe(int seriesId, List<String> missingIds, long discountPrice) { }
+
+    private static SeriesBundleProbe firstBuyableSeries(BattleFixture w, ScenePlayer player) {
+        for (var series : w.appearanceTables.enabledSeries()) {
+            if (series.bundleDiscountBps() <= 0 || series.bundleDiscountBps() >= 10_000 || series.unitPriceDiamond() <= 0L) {
+                continue;
+            }
+            List<String> missing = w.appearanceTables.enabledEntries().stream()
+                    .filter(e -> e.seriesId() == series.seriesId() && e.cardUnlockable()
+                            && !player.appearanceId().equals(e.appearanceId())
+                            && !player.appearance().isOwned(e.bitIndex()))
+                    .map(com.game.scene.appearance.AppearanceTables.Entry::appearanceId)
+                    .sorted()
+                    .toList();
+            if (!missing.isEmpty()) {
+                long price = com.game.scene.appearance.AppearanceService.computeSeriesBundleDiscountDiamond(
+                        missing.size(), series.unitPriceDiamond(), series.bundleDiscountBps());
+                return new SeriesBundleProbe(series.seriesId(), missing, price);
+            }
+        }
+        throw new AssertionError("正式配表没有可购买的收藏系列补齐包");
     }
 
     private AssetOpRequest signed(AssetRpc rpc, AssetOpRequest request) {

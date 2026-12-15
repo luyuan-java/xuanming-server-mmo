@@ -321,7 +321,7 @@ public class LoginAccountService implements AccountLoginService {
     /** 申请注销（对齐 {@code RequestAccountDeletionLogic}）：要求重新凭据认证，拒绝 {@code access_token}。 */
     AccountDeletionResponse handleRequestDeletion(AccountDeletionRequest req) {
         if (accountDeletion == null) {
-            return AccountDeletionService.tipReply(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return AccountDeletionService.tipReply(LoginErrorTip.login_error.kLoginAccountDeletionBusy_VALUE);
         }
         String authType = req.getAuthType().isEmpty() ? "password" : req.getAuthType();
         if ("access_token".equals(authType)) {
@@ -357,7 +357,7 @@ public class LoginAccountService implements AccountLoginService {
     /** 撤销注销（对齐 {@code CancelAccountDeletionLogic}）：凭冷静期内的 {@code access_token} 鉴权。 */
     AccountDeletionResponse handleCancelDeletion(CancelAccountDeletionRequest req) {
         if (accountDeletion == null || tokens == null) {
-            return AccountDeletionService.tipReply(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return AccountDeletionService.tipReply(LoginErrorTip.login_error.kLoginAccountDeletionBusy_VALUE);
         }
         if (req.getAccessToken().isEmpty()) {
             return AccountDeletionService.tipReply(LoginErrorTip.login_error.kLoginAccountNotFound_VALUE);

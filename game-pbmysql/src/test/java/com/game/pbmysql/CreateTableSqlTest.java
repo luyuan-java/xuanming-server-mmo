@@ -301,9 +301,9 @@ class CreateTableSqlTest {
                 "  `player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',",
                 "  `friend_player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',",
                 "  `since_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',",
-                "  PRIMARY KEY (`player_id`,`friend_player_id`) /*T![clustered_index] NONCLUSTERED */,",
+                "  PRIMARY KEY (`player_id`,`friend_player_id`),",
                 "  INDEX `idx_friend_0` (`friend_player_id`)",
-                TAIL + " /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='friend';"));
+                TAIL + " COMMENT='friend';"));
     }
 
     @Test
@@ -323,11 +323,13 @@ class CreateTableSqlTest {
                 "  `name_norm` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:11',",
                 "  `score_version` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:12',",
                 "  `renamed_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:13',",
-                "  PRIMARY KEY (`guild_id`) /*T![clustered_index] NONCLUSTERED */,",
+                "  `emblem_skin_id` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:14',",
+                "  `unlocked_emblem_bits` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:15',",
+                "  PRIMARY KEY (`guild_id`),",
                 "  INDEX `idx_guild_0` (`zone_id`),",
                 "  INDEX `idx_guild_1` (`leader_id`),",
                 "  UNIQUE KEY `uk_guild` (`name_norm`)",
-                TAIL + " /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='guild';"));
+                TAIL + " COMMENT='guild';"));
         assertThat(sql(GuildMemberRecord.getDefaultInstance())).isEqualTo(ddl(
                 "CREATE TABLE IF NOT EXISTS `guild_member` (",
                 "  `guild_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',",
@@ -337,9 +339,9 @@ class CreateTableSqlTest {
                 "  `last_active_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',",
                 "  `contribution_total` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6',",
                 "  `contribution_balance` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:7',",
-                "  PRIMARY KEY (`guild_id`,`player_id`) /*T![clustered_index] NONCLUSTERED */,",
+                "  PRIMARY KEY (`guild_id`,`player_id`),",
                 "  UNIQUE KEY `uk_guild_member` (`player_id`)",
-                TAIL + " /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT='guild_member';"));
+                TAIL + " COMMENT='guild_member';"));
     }
 
     // ================================================================ 选项只以 unknown fields 存在

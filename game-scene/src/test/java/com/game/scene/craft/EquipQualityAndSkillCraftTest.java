@@ -150,7 +150,6 @@ class EquipQualityAndSkillCraftTest {
                 .filter(i -> i.getItemId() == itemId).findFirst().orElseThrow();
         var shownAffix = shown.getFixedAffixSlots(0).getSelected();
         assertThat(shownAffix.getQualityTier()).isEqualTo(1);
-        assertThat(shownAffix.getQualityName()).isEqualTo("凡品");
         assertThat(shownAffix.getQualityRatioPct()).isEqualTo(80);
         assertThat(shownAffix.getValueBps()).isEqualTo(EquipCraftQualityRules.scaleValueByQuality(affixA.getMaxValueBps(), 80));
 

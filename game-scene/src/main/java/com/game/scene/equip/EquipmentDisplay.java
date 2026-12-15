@@ -12,13 +12,13 @@ public final class EquipmentDisplay {
 
     private EquipAttrLineInfo.Builder line(EquipmentRules.AttributeValue value) {
         var attr = rules.tables().attribute(value.attributeId());
-        return EquipAttrLineInfo.newBuilder().setAttrId(value.attributeId()).setName(attr.getName())
+        return EquipAttrLineInfo.newBuilder().setAttrId(value.attributeId())
                 .setValue(value.value()).setCap(value.cap()).setTier(value.tier()).setSeq(value.sequence()).setPercent(attr.getPercent() != 0);
     }
     public void item(BagItem item, BagItemInfo.Builder info) {
         var row = rules.tables().item(item.configId());
         if (row == null) return;
-        info.setName(row.getName()).setDescription(row.getDescription()).setIconKey(row.getIconKey());
+        info.setIconKey(row.getIconKey());
         var gem = rules.tables().gem(item.configId());
         if (row.getEquipKind() == 0) {
             if (gem != null) {
@@ -59,12 +59,12 @@ public final class EquipmentDisplay {
             if (next.getMaterialId() != 0 && next.getMaterialCount() != 0) {
                 preview.setMaterialConfigId(next.getMaterialId()).setMaterialCount(next.getMaterialCount());
                 var material = rules.tables().item(next.getMaterialId());
-                if (material != null) preview.setMaterialName(material.getName()).setMaterialIconKey(material.getIconKey());
+                if (material != null) preview.setMaterialIconKey(material.getIconKey());
             }
             if (next.getExtraMaterialId() != 0 && next.getExtraMaterialCount() != 0) {
                 preview.setExtraMaterialConfigId(next.getExtraMaterialId()).setExtraMaterialCount(next.getExtraMaterialCount());
                 var extraMaterial = rules.tables().item(next.getExtraMaterialId());
-                if (extraMaterial != null) preview.setExtraMaterialName(extraMaterial.getName()).setExtraMaterialIconKey(extraMaterial.getIconKey());
+                if (extraMaterial != null) preview.setExtraMaterialIconKey(extraMaterial.getIconKey());
             }
             info.setEnhanceNext(preview);
         }
@@ -93,11 +93,11 @@ public final class EquipmentDisplay {
         var values = rules.gemValues(item); var seen = new HashSet<Integer>();
         for (var socket : rules.tables().sockets(row.getEquipKind())) {
             if (!seen.add(socket.getSocket())) continue;
-            var display = EquipGemSocketInfo.newBuilder().setSocket(socket.getSocket()).setGemType(socket.getGemType()).setName(socket.getName());
+            var display = EquipGemSocketInfo.newBuilder().setSocket(socket.getSocket()).setGemType(socket.getGemType());
             item.equipment().getGemsList().stream().filter(g -> g.getSocket() == socket.getSocket() && g.getGemConfigId() != 0).findFirst().ifPresent(g -> {
                 display.setGemConfigId(g.getGemConfigId());
                 var gemItem = rules.tables().item(g.getGemConfigId());
-                if (gemItem != null) display.setGemName(gemItem.getName()).setGemIconKey(gemItem.getIconKey());
+                if (gemItem != null) display.setGemIconKey(gemItem.getIconKey());
                 var value = values.get(socket.getSocket());
                 if (value != null) display.setAttr(line(value));
             });
@@ -142,8 +142,6 @@ public final class EquipmentDisplay {
         return EquipFixedAffixInfo.newBuilder()
                 .setAffixId(row.getId())
                 .setPool(row.getPool())
-                .setName(row.getName())
-                .setDescription(row.getDescription())
                 .setValueBps(row.getValuePermyriad())
                 .setSourceCapBps(row.getSourceCap())
                 .setEffect(row.getEffect())
@@ -182,7 +180,6 @@ public final class EquipmentDisplay {
                 equipProfile, row.getEffect(), qualityScaled, enhanceBonusPermyriad);
         var builder = affixInfo(row).toBuilder()
                 .setQualityTier(tier)
-                .setQualityName(tables.qualityName(tier))
                 .setQualityRatioPct(ratioPct)
                 .setValueBps(effectiveValue)
                 .setPolishPityCount((exempt || tier >= EquipCraftQualityRules.MAX_QUALITY_TIER)
@@ -198,8 +195,6 @@ public final class EquipmentDisplay {
     public static EquipArtifactInfo artifactInfo(com.game.table.EquipArtifactTable row) {
         return EquipArtifactInfo.newBuilder()
                 .setEffectId(row.getId())
-                .setName(row.getName())
-                .setDescription(row.getDescription())
                 .setBonusBps(row.getBonusBps())
                 .setCapBps(row.getCapBps())
                 .setPerRoundLimit(row.getPerRoundLimit())
@@ -213,6 +208,6 @@ public final class EquipmentDisplay {
         rules.tables().slots().stream().sorted(Comparator.comparing(com.game.table.EquipSlotTable::getId, Integer::compareUnsigned))
                 .filter(slot -> Integer.compareUnsigned(slot.getId(), layout.getCapacity()) < 0 && seen.add(slot.getId()))
                 .filter(slot -> !slot.getName().isEmpty() || layout.getSlotsList().stream().anyMatch(placed -> placed.getSlot() == slot.getId()))
-                .forEach(slot -> layout.addEquipSlots(EquipSlotInfo.newBuilder().setSlot(slot.getId()).setEquipKind(slot.getEquipKind()).setName(slot.getName())));
+                .forEach(slot -> layout.addEquipSlots(EquipSlotInfo.newBuilder().setSlot(slot.getId()).setEquipKind(slot.getEquipKind())));
     }
 }

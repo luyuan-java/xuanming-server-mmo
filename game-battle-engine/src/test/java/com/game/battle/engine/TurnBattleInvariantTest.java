@@ -713,8 +713,13 @@ class TurnBattleInvariantTest {
                 BattleEventItem event = events.get(i);
                 String where = "第 " + round + " 回合第 " + i + " 条事件 " + EngineTestSupport.describe(event);
                 int group = event.getGroupId();
-                // 不变量 5：组号 ≥ 1、单调不减
-                assertThat(group).as(where).isGreaterThanOrEqualTo(1).isGreaterThanOrEqualTo(previousGroup);
+                // 不变量 5：回合初五行合击事件在行动组前发出（group_id = 0，对齐 C++ turn_battle_engine.cpp），其余事件组号 ≥ 1 且单调不减
+                if (event.getEventType() == eBattleEventType.BATTLE_EVENT_WUXING_SYNERGY) {
+                    assertThat(group).as(where + "：回合初五行合击必须在行动组前发出").isZero();
+                    assertThat(previousGroup).as(where + "：回合初五行合击不得出现在行动组之后").isZero();
+                } else {
+                    assertThat(group).as(where).isGreaterThanOrEqualTo(1).isGreaterThanOrEqualTo(previousGroup);
+                }
                 previousGroup = group;
                 groups.computeIfAbsent(group, g -> new ArrayList<>()).add(event);
 

@@ -103,11 +103,12 @@ class MatchBackendForwardingTest {
         EmbeddedChannel ch = verified(Map.of(DubboGroups.MATCH, match, DubboGroups.FRIEND, friend));
         enterGame(ch);
         assertThat(matchMethods).extracting(MessageMethod::messageId)
-                .containsExactly(148, 151, 152, 153, 154, 156, 157, 163, 164, 179, 265, 275, 379, 380, 389, 390, 391, 392, 448, 449, 450, 451, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 507, 508, 511, 512, 513, 514, 534, 535, 548, 549, 550, 551, 552, 553, 554, 570, 571, 572, 575, 576, 577, 578, 579, 580, 581, 587, 588);
+                .containsExactly(148, 151, 152, 153, 154, 156, 157, 163, 164, 179, 265, 275, 379, 380, 389, 390, 391, 392, 448, 449, 450, 451, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 507, 508, 511, 512, 513, 514, 534, 535, 548, 549, 550, 551, 552, 553, 554, 570, 571, 572, 575, 576, 577, 578, 579, 580, 581, 587, 588, 605);
 
         long requestId = 100;
         int forwardedCount = 0;
         int pushDroppedCount = 0;
+        int gmRejectedCount = 0;
         for (MessageMethod method : matchMethods) {
             int id = method.messageId();
             requestId++;
@@ -119,6 +120,17 @@ class MatchBackendForwardingTest {
                 pushDroppedCount++;
                 assertThat(match.calls).as(method.key() + " PUSH 不转给后端").hasSize(forwardedCount);
                 assertThat((Object) ch.readOutbound()).as(method.key() + " PUSH 不回包").isNull();
+                continue;
+            }
+            if (route.gm()) {
+                // 生产模式 GM 指令由 gate 入口直接回信封 1006 并计非法包、绝不转发后端
+                gmRejectedCount++;
+                assertThat(match.calls).as(method.key() + " GM 不转给后端").hasSize(forwardedCount);
+                MessageContent gmOut = ch.readOutbound();
+                assertThat(gmOut).as(method.key() + " GM 回信封 1006").isNotNull();
+                assertThat(gmOut.getMessageId()).isEqualTo(id);
+                assertThat(gmOut.getId()).isEqualTo(requestId);
+                assertThat(gmOut.getErrorMessage().getId()).isEqualTo(ClientDispatcher.TIP_FEATURE_UNAVAILABLE);
                 continue;
             }
 
@@ -148,11 +160,12 @@ class MatchBackendForwardingTest {
         }
 
         assertThat(pushDroppedCount).as("154/156/553/554 四个 PUSH 号被 gate 丢弃").isEqualTo(4);
+        assertThat(gmRejectedCount).as("605 GmAdvanceTournamentStage 在生产模式被 GM 闸拒收").isEqualTo(1);
         assertThat(match.calls).hasSize(forwardedCount);
         assertThat(friend.calls).as("不串到别的后端").isEmpty();
         assertThat(login.calls).as("只有进游戏那一次").hasSize(1);
         assertThat(links.sent).as("不转给 scene（只有进场帧）").hasSize(1);
-        assertThat(session().illegalPackets).isEqualTo(pushDroppedCount);
+        assertThat(session().illegalPackets).isEqualTo(pushDroppedCount + gmRejectedCount);
         assertThat(ch.isOpen()).isTrue();
         assertThat(forwarded()).as("非 PUSH 号各计一次 route=match、result=forwarded").hasSize(forwardedCount)
                 .allSatisfy(c -> {
@@ -199,7 +212,8 @@ class MatchBackendForwardingTest {
         long requestId = 200;
         int expectedCalls = 0;
         for (MessageMethod method : matchMethods) {
-            if (routes.clientRoute(method.messageId()).pushOnly()) {
+            MessageRoute route = routes.clientRoute(method.messageId());
+            if (route.pushOnly() || route.gm()) {
                 continue;
             }
             requestId++;

@@ -32,8 +32,7 @@ import org.junit.jupiter.api.Test;
  */
 class TradeTablesTest {
 
-    private static final String TAIL = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-            + " /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */ COMMENT=";
+    private static final String TAIL = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT=";
 
     /** spec §1.5 的 trade_listing 原文。 */
     static final String LISTING_DDL = String.join("\n",
@@ -57,7 +56,7 @@ class TradeTablesTest {
             "  `created_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:17',",
             "  `updated_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:18',",
             "  `version` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:19',",
-            "  PRIMARY KEY (`listing_id`) /*T![clustered_index] NONCLUSTERED */,",
+            "  PRIMARY KEY (`listing_id`),",
             "  INDEX `idx_trade_listing_0` (`market_zone`,`status`,`category`,`subcategory`,`price_fen`),",
             "  INDEX `idx_trade_listing_1` (`status`,`category`,`subcategory`,`price_fen`),",
             "  INDEX `idx_trade_listing_2` (`seller_player_id`,`listing_id`)",
@@ -69,7 +68,7 @@ class TradeTablesTest {
             "  `player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',",
             "  `listing_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',",
             "  `created_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',",
-            "  PRIMARY KEY (`player_id`,`listing_id`) /*T![clustered_index] NONCLUSTERED */,",
+            "  PRIMARY KEY (`player_id`,`listing_id`),",
             "  INDEX `idx_trade_favorite_0` (`listing_id`)",
             TAIL + "'trade_favorite';");
 

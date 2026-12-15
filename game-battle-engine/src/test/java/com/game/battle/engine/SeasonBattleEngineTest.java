@@ -73,15 +73,13 @@ class SeasonBattleEngineTest {
                 .setSeasonDefenseBps(300)
                 .setSeasonSeal(SeasonSealEffect.newBuilder()
                         .setSeasonId(1).setSealId(104).setEffectId(7)
-                        .setBonusBps(400).setPerRoundLimit(1).setBattleLimit(3)
-                        .setName("聚息援印")));
+                        .setBonusBps(400).setPerRoundLimit(1).setBattleLimit(3)));
         a.getBaseAttributesBuilder().setMana(5_000);
         // B 佩戴 103 固阵守印（前 2 回合首次受敌方扣血直伤减少 10%，上限入战最大气血 3%，每场 1 次）
         b.setEquipmentEffects(EquipmentEffects.newBuilder()
                 .setSeasonSeal(SeasonSealEffect.newBuilder()
                         .setSeasonId(1).setSealId(103).setEffectId(6)
-                        .setBonusBps(1000).setCapBps(300).setActiveRounds(2).setBattleLimit(1)
-                        .setName("固阵守印")));
+                        .setBonusBps(1000).setCapBps(300).setActiveRounds(2).setBattleLimit(1)));
 
         var engine = TestBattles.start(req, standard());
         // 公开快照必须脱敏 season_seal_state

@@ -158,9 +158,11 @@ class ConfiguredBattleCatalogTest {
     }
 
     @Test void 每个正式主动技能都能被许可主体实际施放() {
-        var catalog = TABLES.skill().all().stream().filter(s -> s.getBattleModel() == 1).toList();
-        assertThat(catalog).hasSize(103);
-        assertThat(TABLES.buff().all().stream().filter(b -> b.getBattleOp() != 0).count()).isEqualTo(108);
+        // 与 C++ ModernSkillCatalogTest 同口径：正式主动目录不含赛季技能（赛季技能另有 SeasonBattleEngineTest 覆盖）。
+        var catalog = TABLES.skill().all().stream().filter(s -> s.getBattleModel() == 1 && s.getSeasonId() == 0).toList();
+        assertThat(catalog).hasSize(106);
+        // 102 原现代目录 + 18 横向卷宗 H 系 + 71 十季赛季技能 = 191
+        assertThat(TABLES.buff().all().stream().filter(b -> b.getBattleOp() != 0).count()).isEqualTo(191);
         assertThat(DATA.skill(10040).orElseThrow().getName()).isEqualTo("太清灵盾");
         assertThat(DATA.skill(10115).orElseThrow().getForbidCopy()).isEqualTo(1);
         assertThat(DATA.skill(10116).orElseThrow().getForbidCopy()).isEqualTo(1);

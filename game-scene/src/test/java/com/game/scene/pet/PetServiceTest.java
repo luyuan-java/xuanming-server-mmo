@@ -160,7 +160,6 @@ class PetServiceTest {
         assertThat(pet.getDimensionsList()).extracting(PetDimensionInfo::getDimensionId).containsExactly(401, 402, 403, 404);
         assertThat(pet.getDimensionsList()).extracting(PetDimensionInfo::getAptitude).containsExactly(8000, 10000, 7000, 11000);
         assertThat(pet.getDimensionsList()).extracting(PetDimensionInfo::getValue).containsOnly(1L);
-        assertThat(pet.getDimensionsList()).extracting(PetDimensionInfo::getName).containsExactly("体质", "灵力", "力量", "敏捷");
         assertThat(pet.getDerived().getMaxHealth()).as("400 + 42 × 0.8").isEqualTo(433);
         assertThat(pet.getDerived().getMaxMana()).as("800 + 30 × 1.0").isEqualTo(830);
         assertThat(pet.getDerived().getPhysicalAttack()).as("40 × 0.7").isEqualTo(28);
@@ -570,7 +569,6 @@ class PetServiceTest {
     void 五阶身份随存档和交易实例保存且独立于品质(int tier, String name) {
         long id=grant(PetService.STARTER_PET_TABLE_ID);assertThat(info(id).getCultivationTier()).isEqualTo(1);
         player.pets().find(id).setCultivationTier(tier);service.initializeOnLoad(player);
-        assertThat(info(id).getCultivationTierName()).isEqualTo(name);
         var restored=PlayerPets.restore(player.pets().toState());assertThat(restored.find(id).cultivationTier()).isEqualTo(tier);
         var target = PlayerPets.empty(); target.putTransferred(restored.toState().getPets(0));
         assertThat(target.find(id).cultivationTier()).isEqualTo(tier);

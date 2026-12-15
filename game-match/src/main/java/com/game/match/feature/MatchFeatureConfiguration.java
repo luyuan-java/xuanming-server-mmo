@@ -465,7 +465,8 @@ public class MatchFeatureConfiguration {
             };
         }
         return new TournamentService(store, () -> matchIds.nextBattleId().orElse(0L),
-                launcher.getIfAvailable(), effectiveGuard, mailSender.getIfAvailable());
+                launcher.getIfAvailable(), effectiveGuard, mailSender.getIfAvailable(),
+                runMode != com.game.common.RunMode.PROD);
     }
 
     @Bean
@@ -594,6 +595,11 @@ public class MatchFeatureConfiguration {
         return service.clientHandlers().get(18);
     }
 
+    @Bean
+    public MatchMethodHandler gmAdvanceTournamentStageHandler(TournamentService service) {
+        return service.clientHandlers().get(19);
+    }
+
     // ---- 江湖恩怨与天墉生死状一期(548..554) ----
 
     @Bean(destroyMethod = "close")
@@ -638,7 +644,6 @@ public class MatchFeatureConfiguration {
                 ? new com.game.discovery.team.TeamMembershipReader(redis, redisKeys) : null;
         com.game.discovery.presence.PlayerPresenceDirectory presence = presenceProvider.getIfAvailable();
         com.game.discovery.battle.BattleLockReader battleLocks = battleLockProvider.getIfAvailable();
-        GatherLauncher gatherLauncher = gatherLauncherProvider.getIfAvailable();
         MemberPrecheck precheck = memberPrecheckProvider.getIfAvailable();
         NodeRpcClients<FriendInternalService> friendClients = friendClientsProvider.getIfAvailable();
         NodeRpcClients.Target friendTarget = friendClients == null ? null : parseTriTarget("game.dubbo.friend-url", friendUrl);
@@ -806,6 +811,7 @@ public class MatchFeatureConfiguration {
             @Override
             public long launchBattle(com.game.proto.match.JianghuDuelInviteView invite,
                                      com.game.proto.JianghuDuelBattleContext duelContext) {
+                GatherLauncher gatherLauncher = gatherLauncherProvider.getIfAvailable();
                 if (gatherLauncher == null) {
                     return 0L;
                 }

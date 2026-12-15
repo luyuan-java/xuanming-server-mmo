@@ -40,7 +40,7 @@ public final class Bag {
     /** 参数错误（数量为 0 或越界）、物品 guid 发不出来。 */
     public static final int INVALID_PARAM = BagErrorTip.bag_error.kBagAddItemInvalidParam_VALUE;
     /** 放不下（基线批量入包的满包码，名字起错了但语义就是空间不足）。 */
-    public static final int NO_SPACE = BagErrorTip.bag_error.kBagItemNotStacked_VALUE;
+    public static final int NO_SPACE = BagErrorTip.bag_error.kBagInsufficientBagSpace_VALUE;
 
     private static final long MAX_COUNT = 0xFFFF_FFFFL;
 

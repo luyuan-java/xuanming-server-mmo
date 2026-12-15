@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "schema_digest": "6b59c958e9c95b9f",
-  "version": 159,
-  "content_digest": "cdb5ca46e30d4232558b6175893ba74874a9fadd61241e375330db94723d5112",
-  "generated_at": "2026-12-10T01:45:54Z",
+  "schema_digest": "b3f285eddd4cc33c",
+  "version": 164,
+  "content_digest": "8f6fcdcea67f5767e83d8a26ad599fa8ec0a3e57f65141bd9d58f17b8971405c",
+  "generated_at": "2026-12-12T02:34:01Z",
   "source_rev": {
-    "commit": "1313d539ba005d0e256fd2d1f915b29d3ad02f8e",
+    "commit": "81189e208d02d0ee3f1de17baf81f297056abdba",
     "data_dirty": true
   },
   "table_count": 84,
@@ -138,7 +138,7 @@
     {
       "name": "AfkPassRule",
       "hot_reload": false,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 2,
       "source": {
         "file": "AfkPassRule.xlsx",
@@ -413,25 +413,25 @@
     {
       "name": "Buff",
       "hot_reload": true,
-      "ids_permanent": false,
-      "rows": 216,
+      "ids_permanent": true,
+      "rows": 217,
       "source": {
         "file": "Buff.xlsx",
-        "size": 17322,
-        "sha256": "61ecc5007763996274ffb5547de06850cdba5bf835ca52ee1223b01de50206b0"
+        "size": 17580,
+        "sha256": "5946e83a2115b3b8e220bcb40a057b5932d67c8ea94a49e3b30f42a455d1c7b4"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "buff.json",
-          "size": 50186,
-          "sha256": "ce1d9a010a3213a20509e22970f67cf940e58b41f057fa719e194a0869e05254"
+          "size": 50280,
+          "sha256": "b88bd1f4b1e4c161d23ca710a010a1af4f7745faeb6a3a71b360b18ca8030615"
         },
         {
           "kind": "binary",
           "file": "buff.pb",
-          "size": 9479,
-          "sha256": "38553eaa0c8d819f7c9eef546cfbbebde0ab95c902fce0c72ecd4c5c575317a7"
+          "size": 9495,
+          "sha256": "b951db0f383717493fdd530b581e243bd01bfc8495fd6ca0edd8cf8ae254eeab"
         }
       ]
     },
@@ -564,24 +564,24 @@
       "name": "Dungeon",
       "hot_reload": false,
       "ids_permanent": false,
-      "rows": 38,
+      "rows": 41,
       "source": {
         "file": "Dungeon.xlsx",
-        "size": 6826,
-        "sha256": "1e13b7563713bb838d1956f91ab5ef35630121f5a736e5073457a5b1f9783e3f"
+        "size": 6924,
+        "sha256": "2ebf20b84df84c7fe2e4318e61c0be15a9d31b73eb6cf66ba98d7ba38d1f4bfd"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "dungeon.json",
-          "size": 8134,
-          "sha256": "be51ccf43c9880149a21e1aea6c7db07405e463ea4c68e26c02370bf0af1fb70"
+          "size": 8761,
+          "sha256": "13dedc37f6dabb174d51b5a52204c02898d6fc0f33b693eb653f24b7f6ef5b94"
         },
         {
           "kind": "binary",
           "file": "dungeon.pb",
-          "size": 782,
-          "sha256": "cdb00a0eb8af281e72256ff4fcc14f6d6631e0b53727e9b2ae57646b61570222"
+          "size": 830,
+          "sha256": "9cfd7ce6aeacd00c2e823da51f4efaa5da8c4699bdc75623a51b555dc05ab865"
         }
       ]
     },
@@ -1213,7 +1213,7 @@
     {
       "name": "Mission",
       "hot_reload": false,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 17,
       "source": {
         "file": "Mission.xlsx",
@@ -1239,24 +1239,24 @@
       "name": "Monster",
       "hot_reload": true,
       "ids_permanent": false,
-      "rows": 63,
+      "rows": 66,
       "source": {
         "file": "Monster.xlsx",
-        "size": 8807,
-        "sha256": "4a74bb96755465b84bc9d852359778793a62d79e025f1e6cf8b0915897dd926e"
+        "size": 8934,
+        "sha256": "d257c6b417ab3e99702d4ab0b8c5baffda3c715dea128575fe959201027ea175"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "monster.json",
-          "size": 18044,
-          "sha256": "f5fff1393bb445360195c4e4d18efb39e77fb55276394c33e670d9a3f7d175be"
+          "size": 18785,
+          "sha256": "009b5bb45a3fe7382e43b00b498fc28d8b373699b27bd2c6e597ca7e03b491aa"
         },
         {
           "kind": "binary",
           "file": "monster.pb",
-          "size": 1729,
-          "sha256": "fa0600eac971133c240fae7044bb5bbe4a41c1344eb5582aad9d63518890eb41"
+          "size": 1786,
+          "sha256": "48952d9965f9151d11b747445e1597d6ee971addae0fdf422338451d7947b23b"
         }
       ]
     },
@@ -1563,7 +1563,7 @@
     {
       "name": "Reward",
       "hot_reload": false,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 7,
       "source": {
         "file": "Reward.xlsx",
@@ -1688,25 +1688,25 @@
     {
       "name": "Skill",
       "hot_reload": true,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 192,
       "source": {
         "file": "Skill.xlsx",
-        "size": 39014,
-        "sha256": "6461ff7668dc1b1d4b3a81221ff12e2b0f471e68720d06dd5d7a9807a48ce2d7"
+        "size": 38326,
+        "sha256": "c895182fb8856013c965a1b6447e39f807adf035dd4b43cbdcf0d774424b95f9"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "skill.json",
-          "size": 183880,
-          "sha256": "3b142c3fef4b8831e4092286e2d06bb37c0850c2bc6c4680992ab8f8492755c5"
+          "size": 178683,
+          "sha256": "2a5ca9f94f35569404276c01321b80fc092f9f10bb50279069bb73577c767930"
         },
         {
           "kind": "binary",
           "file": "skill.pb",
-          "size": 40970,
-          "sha256": "f4407a19cc9d39a99a91b3cc518e51c4b49dd97dd05ad8943c34dd2d97fc368e"
+          "size": 38595,
+          "sha256": "d456cb1e3d9002e01ca023e405f0181379624e02fac4d868c05a70b56c1a981b"
         }
       ]
     },
@@ -1742,21 +1742,21 @@
       "rows": 9,
       "source": {
         "file": "SkillScrollCraft.xlsx",
-        "size": 6640,
-        "sha256": "a5c24bf7a2c2af303160969333cf2c4bd5b8ebff9c69d20f8dcaf5a844996044"
+        "size": 6529,
+        "sha256": "63fc66268a6cefec4a1634d6383f64e39addb192173f64d4e735c8ce1e3cb672"
       },
       "artifacts": [
         {
           "kind": "json",
           "file": "skillscrollcraft.json",
-          "size": 5263,
-          "sha256": "6bb6fcf178717a8d67684882fb26962d07b09c584de48652be6db28116135ef2"
+          "size": 5035,
+          "sha256": "6aaed0be14c106da140d3be88bc4765e53cee38ffc82ff74befbe73992859737"
         },
         {
           "kind": "binary",
           "file": "skillscrollcraft.pb",
-          "size": 1777,
-          "sha256": "03aa75617d3a0d2c257bdae01d3cb2779c7aa2b2c612ff00a34465975d140b50"
+          "size": 1546,
+          "sha256": "6c93a14ecb9c8053298f6e34752328b6020491e60be6ecab06408e857e2967f0"
         }
       ]
     },
@@ -1938,7 +1938,7 @@
     {
       "name": "TravelPassSeason",
       "hot_reload": true,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 6,
       "source": {
         "file": "TravelPassSeason.xlsx",
@@ -1963,7 +1963,7 @@
     {
       "name": "TravelPassTier",
       "hot_reload": true,
-      "ids_permanent": false,
+      "ids_permanent": true,
       "rows": 60,
       "source": {
         "file": "TravelPassTier.xlsx",

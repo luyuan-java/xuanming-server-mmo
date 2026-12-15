@@ -523,12 +523,12 @@ class MissionServiceTest {
     }
 
     @Test
-    void 满包6006保留领奖资格_领奖闸不看空间_扩容后重领成功() {
+    void 满包6014保留领奖资格_领奖闸不看空间_扩容后重领成功() {
         MissionState ready = state().addCompletedIds(12).addClaimableIds(12).build();
         player = withInventory(3, ready);
         assertThat(service.checkClaim(player, 0, 12)).isZero();
         assertThat(service.checkClaim(player, 0, 12)).isZero();
-        assertThat(service.claim(player, 0, 12)).isEqualTo(6006);
+        assertThat(service.claim(player, 0, 12)).isEqualTo(com.game.scene.player.Bag.NO_SPACE);
         assertThat(missions().isClaimable(12)).isTrue();
         assertThat(items()).isZero();
 
@@ -551,11 +551,11 @@ class MissionServiceTest {
     }
 
     @Test
-    void 奖励物品全服禁发_1005保留领奖资格() {
+    void 奖励物品全服禁发_27005保留领奖资格() {
         bags.applyGlobalBlocks(new GlobalGainBlocks(Set.of(), Set.of(1)));
         player = withMissions(state().addCompletedIds(12).addClaimableIds(12).build());
         assertThat(service.checkClaim(player, 0, 12)).isZero();
-        assertThat(service.claim(player, 0, 12)).isEqualTo(1005);
+        assertThat(service.claim(player, 0, 12)).isEqualTo(BagService.ITEM_BLOCKED);
         assertThat(missions().isClaimable(12)).isTrue();
         assertThat(items()).isZero();
     }

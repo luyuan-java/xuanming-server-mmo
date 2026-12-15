@@ -35,7 +35,7 @@ class EquipmentFeatureTest {
         var equip = EquipItemResponse.parseFrom(frames.getLast().getSerializedMessage());
         assertThat(equip.getErrorMessage().getId()).isZero(); assertThat(equip.hasBag()).isTrue(); assertThat(equip.hasEquipment()).isTrue();
         assertThat(equip.getEquipment().getItemsList()).singleElement().satisfies(item -> {
-            assertThat(item.getItemId()).isEqualTo(id); assertThat(item.getName()).isEqualTo("测试剑");
+            assertThat(item.getItemId()).isEqualTo(id);
             assertThat(item.getBaseAttrs(0).getValue()).isEqualTo(40); assertThat(item.getAffixes(0).getValue()).isEqualTo(100);
             assertThat(item.hasEnhanceNext()).isTrue(); assertThat(item.getGemSocketsCount()).isEqualTo(1);
         });

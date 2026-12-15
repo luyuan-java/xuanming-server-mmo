@@ -93,7 +93,8 @@ public final class SupportEffectRules {
                 if (artifact.getBattleLimit() > 0) condition += "，每场" + artifact.getBattleLimit() + "次";
                 part.addSources(SupportEffectSource.newBuilder().setKind(4).setItemId(artifact.getItemId())
                         .setEffectKind(kind).setConditional(true).setRawBonusBps(artifact.getBonusBps())
-                        .setName(artifact.getName()).setReason(condition + "，不计常驻总计"));
+                        .setName(com.game.localization.ServerTextIds.encodeTable("EquipArtifact", artifact.getEffectId(), "name"))
+                        .setReason(condition + "，不计常驻总计"));
             }
         }
         return summary;
@@ -115,11 +116,7 @@ public final class SupportEffectRules {
                 .setReferenceRank(referenceRank).setLearned(rank != 0).setComplete(complete)
                 .setBaseValue(base).setOutgoingBonusBps(bonus * 10000).setReferenceValue(whole(applyBonus(base, bonus)))
                 .setOriginalManaCost(mana).setManaCost(discountMana(mana, manaReductionBps))
-                .setScope(switch (kind) {
-                    case 2 -> "单目标初始容量，不含条件法宝，不读取缺血或减疗";
-                    case 3 -> "每次恢复的中立值，不含缺血封顶、目标增减疗和复活血量";
-                    default -> "单目标中立治疗，不含缺血封顶、目标增减疗、残血条件和法宝";
-                }).build());
+                .build());
     }
 
     private static long whole(double value) {

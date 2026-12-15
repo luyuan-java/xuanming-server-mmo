@@ -37,7 +37,8 @@ class GateNodeDirectoryEntryTest {
         GateNodeInfo info = GateNode.directoryEntry(2, 7, "instance-a", "10.0.0.7", 11010, 42, 1_800_000_000_123L);
 
         assertThat(info).isEqualTo(GateNodeInfo.newBuilder().setZoneId(2).setNodeId(7).setInstanceId("instance-a")
-                .setClientHost("10.0.0.7").setClientPort(11010).setPlayerCount(42).setStartedAtMs(1_800_000_000_123L).build());
+                .setClientHost("10.0.0.7").setClientPort(11010).setPlayerCount(42).setStartedAtMs(1_800_000_000_123L)
+                .setReleaseTrack("stable").build());
         assertThat(info.getStartedAtMs()).isEqualTo(1_800_000_000_123L);
         assertThat(info.getDraining()).as("gate 自己从不标排空").isFalse();
         // 线上形态：8 号字段、varint。旧版本读方不认识它也能解析（当未知字段跳过），旧条目读出来是 0

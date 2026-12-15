@@ -2,6 +2,9 @@ package com.game.inbox.registry;
 
 import com.game.inbox.rules.InboxRules;
 import com.game.inbox.rules.InboxTips;
+import com.game.proto.player_inbox.CosmeticGiftCreditPayload;
+import com.game.proto.player_inbox.CosmeticGiftRefundPayload;
+import com.game.proto.player_inbox.CosmeticGiftRevokePayload;
 import com.game.proto.player_inbox.GmCurrencyDebtPayload;
 import com.game.proto.player_inbox.GmCurrencyGainPayload;
 import com.game.proto.player_inbox.GmItemGainPayload;
@@ -90,7 +93,13 @@ public final class InboxRegistry {
             PlayerInboxMessageType.PLAYER_INBOX_MSG_GM_UNBLOCK_ITEM_GAIN,
             new PayloadRule(GmItemGainPayload.getDefaultInstance(), InboxRegistry::validateItemGain),
             PlayerInboxMessageType.PLAYER_INBOX_MSG_BATTLE_SETTLEMENT,
-            new PayloadRule(com.game.proto.BattleSettlementData.getDefaultInstance(), InboxRegistry::validateBattleSettlement));
+            new PayloadRule(com.game.proto.BattleSettlementData.getDefaultInstance(), InboxRegistry::validateBattleSettlement),
+            PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT,
+            new PayloadRule(CosmeticGiftCreditPayload.getDefaultInstance(), InboxRegistry::validateCosmeticGiftCredit),
+            PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_REFUND,
+            new PayloadRule(CosmeticGiftRefundPayload.getDefaultInstance(), InboxRegistry::validateCosmeticGiftRefund),
+            PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_REVOKE,
+            new PayloadRule(CosmeticGiftRevokePayload.getDefaultInstance(), InboxRegistry::validateCosmeticGiftRevoke));
 
     static String validateBattleSettlement(Message message) {
         var value = (com.game.proto.BattleSettlementData) message;
@@ -305,6 +314,42 @@ public final class InboxRegistry {
         }
         if (Long.compareUnsigned(debt.getExpiresAt(), MAX_DEBT_EXPIRES_AT_SECONDS) > 0) {
             return "expires_at 超过 Unix 秒上限（把毫秒当成秒了？）";
+        }
+        return null;
+    }
+
+    /** 好友纯绑定外观/手记典藏赠礼到账（对齐 mmorpg registry.go validateCosmeticGiftCreditPayload）。 */
+    static String validateCosmeticGiftCredit(Message message) {
+        if (!(message instanceof CosmeticGiftCreditPayload p)) {
+            return "want CosmeticGiftCreditPayload";
+        }
+        if (p.getGiftId() == 0 || p.getSenderPlayerId() == 0 || p.getTargetKind() < 1 || p.getTargetKind() > 5) {
+            return "invalid gift credit identity or target_kind";
+        }
+        if (p.getPaidDiamond() < 0) {
+            return "paid_diamond overflow";
+        }
+        return null;
+    }
+
+    /** 好友赠礼退款（对齐 mmorpg registry.go validateCosmeticGiftRefundPayload）。 */
+    static String validateCosmeticGiftRefund(Message message) {
+        if (!(message instanceof CosmeticGiftRefundPayload p)) {
+            return "want CosmeticGiftRefundPayload";
+        }
+        if (p.getGiftId() == 0 || p.getRefundDiamond() <= 0) {
+            return "invalid gift refund identity or amount";
+        }
+        return null;
+    }
+
+    /** 渠道支付撤单连坐回收（对齐 mmorpg registry.go validateCosmeticGiftRevokePayload）。 */
+    static String validateCosmeticGiftRevoke(Message message) {
+        if (!(message instanceof CosmeticGiftRevokePayload p)) {
+            return "want CosmeticGiftRevokePayload";
+        }
+        if (p.getGiftId() == 0 || p.getTargetKind() < 1 || p.getTargetKind() > 5) {
+            return "invalid gift revoke identity or target_kind";
         }
         return null;
     }

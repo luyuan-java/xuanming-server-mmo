@@ -143,7 +143,35 @@ class NamespaceLiteralGuardTest {
                     "game-scene", "game-battle", "game-gate", "game-gateway", "game-robot")),
             // 存进去的值（发号租约的持有者 id 前缀），不是名字
             Map.entry("game-data/src/main/java/com/game/data/DataConfiguration.java", Set.of("game-data-")),
-            Map.entry("game-data/src/main/java/com/game/data/tools/AuditFallbackReplay.java", Set.of("game-audit-replay-")));
+            Map.entry("game-data/src/main/java/com/game/data/tools/AuditFallbackReplay.java", Set.of("game-audit-replay-")),
+            // OTLP 链路导出器缺省服务名、全服 kill-switch 按 Spring 应用名推导节点类型、实名只读权限白名单应用名（均属代码身份，不跟命名空间走）
+            Map.entry("game-common/src/main/java/com/game/common/trace/OtlpHttpSpanExporter.java", Set.of("game-service")),
+            Map.entry("game-discovery/src/main/java/com/game/discovery/killswitch/KillSwitchAutoConfiguration.java", Set.of(
+                    "game-gate", "game-scene", "game-login", "game-battle", "game-match", "game-trade", "game-guild",
+                    "game-friend", "game-chat", "game-team", "game-mail", "game-rank", "game-payment", "game-data",
+                    "game-scene-manager", "game-gateway")),
+            Map.entry("game-login/src/main/java/com/game/login/compliance/LoginAdminRpcService.java", Set.of("game-payment")),
+            // 启动时钟校验 ClockCheck.mustPass 的进程名（仅日志 / 报错身份，不是共享中间件名字）
+            Map.entry("game-battle/src/main/java/com/game/battle/BattleApplication.java", Set.of("game-battle")),
+            Map.entry("game-chat/src/main/java/com/game/chat/ChatApplication.java", Set.of("game-chat")),
+            Map.entry("game-content-guard/src/main/java/com/game/contentguard/ContentGuardApplication.java", Set.of("game-content-guard")),
+            Map.entry("game-data/src/main/java/com/game/data/DataApplication.java", Set.of("game-data")),
+            Map.entry("game-friend/src/main/java/com/game/friend/FriendApplication.java", Set.of("game-friend")),
+            Map.entry("game-gate/src/main/java/com/game/gate/GateApplication.java", Set.of("game-gate")),
+            Map.entry("game-gateway/src/main/java/com/game/gateway/GatewayApplication.java", Set.of("game-gateway")),
+            Map.entry("game-gm-admin/src/main/java/com/game/gm/GmAdminApplication.java", Set.of("game-gm-admin")),
+            Map.entry("game-guild/src/main/java/com/game/guild/GuildApplication.java", Set.of("game-guild")),
+            Map.entry("game-inbox/src/main/java/com/game/inbox/InboxApplication.java", Set.of("game-inbox")),
+            Map.entry("game-login/src/main/java/com/game/login/LoginApplication.java", Set.of("game-login")),
+            Map.entry("game-mail/src/main/java/com/game/mail/MailApplication.java", Set.of("game-mail")),
+            Map.entry("game-mall/src/main/java/com/game/mall/MallApplication.java", Set.of("game-mall")),
+            Map.entry("game-match/src/main/java/com/game/match/MatchApplication.java", Set.of("game-match")),
+            Map.entry("game-payment/src/main/java/com/game/payment/PaymentApplication.java", Set.of("game-payment")),
+            Map.entry("game-rank/src/main/java/com/game/rank/RankApplication.java", Set.of("game-rank")),
+            Map.entry("game-scene-manager/src/main/java/com/game/scenemanager/SceneManagerApplication.java", Set.of("game-scene-manager")),
+            Map.entry("game-scene/src/main/java/com/game/scene/SceneApplication.java", Set.of("game-scene")),
+            Map.entry("game-team/src/main/java/com/game/team/TeamApplication.java", Set.of("game-team")),
+            Map.entry("game-trade/src/main/java/com/game/trade/TradeApplication.java", Set.of("game-trade")));
 
     /** 完整字面量 {@code "game-…"}（引号之间只有名字字符）。拆行、先赋给局部变量再传给 client.id 的写法同样挡得住：看的是字面量本身。 */
     private static final Pattern GAME_DASH_LITERAL = Pattern.compile("\"(game-[A-Za-z0-9._-]*)\"");
@@ -359,7 +387,8 @@ class NamespaceLiteralGuardTest {
                     + "&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true"
                     + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
             Map.entry("game-login", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000"),
+                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000"
+                    + "&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"),
             Map.entry("game-mail", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
                     + "&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true"
                     + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
@@ -378,7 +407,8 @@ class NamespaceLiteralGuardTest {
                     + "&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true"
                     + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
             Map.entry("game-scene", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&connectTimeout=3000&socketTimeout=10000"),
+                    + "&connectTimeout=3000&socketTimeout=10000"
+                    + "&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"),
             Map.entry("game-scene-manager", "jdbc:mysql://127.0.0.1:4000/game?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8"
                     + "&connectTimeout=3000&socketTimeout=5000"),
             Map.entry("game-team", "jdbc:mysql://127.0.0.1:4000/game?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000"

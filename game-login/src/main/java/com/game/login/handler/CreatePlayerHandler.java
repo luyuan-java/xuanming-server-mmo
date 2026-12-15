@@ -43,16 +43,16 @@ import org.slf4j.LoggerFactory;
  *   <li>角色数 ≥ 上限（默认 5）→ 2001（快照快速拒绝新建；权威判定在第 9 步的数据库事务里）；</li>
  *   <li>class_id：0 取 Class 表第一行；不存在 → 2015。gender：0 取 1；&gt; 2 → 2015。appearance_id 不在白名单 → 2015。
  *       退役外观只有精确匹配本账号已建角色时返回原列表，满额时也允许只读重试；</li>
- *   <li>RoleNameRule 读不出或不合法 → 2020；</li>
+ *   <li>RoleNameRule 读不出或不合法 → 2060；</li>
  *   <li>名字：敏感 → 2034；不合法 → 2032（parameters = [min, max]）；为空 → 服务端生成候选名（max_generate_attempts 个）；</li>
  *   <li>归属区（{@link #homeZoneRefused}）：新角色的归属区 = <b>会话所在的 zone</b>（gate 填的 {@code SessionContext.zone_id}），
- *       为 0 → 2020；合服围栏检查点 F1 判这个 zone，命中或读不到 → 2020。拒绝时不发号、不进事务；</li>
- *   <li>发号（雪花，租约无效——丢失或续期滞后——即失败）→ 失败 2020；发号之前请求预算已用完同样回 2020，
+ *       为 0 → 2060；合服围栏检查点 F1 判这个 zone，命中或读不到 → 2060。拒绝时不发号、不进事务；</li>
+ *   <li>发号（雪花，租约无效——丢失或续期滞后——即失败）→ 失败 2060；发号之前请求预算已用完同样回 2060，
  *       不发号、不进事务（见下文「请求预算」）；</li>
  *   <li>{@link PlayerStore#createPlayerWithinCap}：事务里锁账号行、重数角色（已满 → 2001）、逐个候选名插入。
  *       玩家给的名字被占：若占用者就是本账号下职业 / 性别 / 外观都相同的角色，视为上次建角应答丢失的重试，
- *       直接回当前列表（已有的那一行原样返回，归属区不变）；否则 2033。生成名全部撞名 → 2020。
- *       账号行不存在（数据不一致）→ 2020；事务没赶在请求预算截止前完成（已回滚）→ 2020。</li>
+ *       直接回当前列表（已有的那一行原样返回，归属区不变）；否则 2033。生成名全部撞名 → 2060。
+ *       账号行不存在（数据不一致）→ 2060；事务没赶在请求预算截止前完成（已回滚）→ 2060。</li>
  * </ol>
  * 每账号上限由第 9 步的数据库行锁保证，多个 login 实例并发建角也突破不了；本进程的在途闸门只用于快速回 2005。
  * 成功应答不设置 {@code error_message}；失败应答的 {@code players} 为空。
@@ -61,10 +61,10 @@ import org.slf4j.LoggerFactory;
  * {@link ClientMessageHandler#handle(SessionContext, Message, long)}）：gate 调 login 的 Dubbo 超时
  * （game-gate {@code dubbo.consumer.timeout}，5 s）一到就给客户端回带请求 id 的 1003、放行同一会话的下一条 login 请求，
  * 迟到的应答被丢弃，而本处理器还在工作线程上跑。建角唯一的提交点是第 9 步的事务，所以发号之前最后看一次预算
- * （其后的发号、造行都是纯内存操作）：用完就回 2020、不进事务，免得新角色晚于下一条请求落库
+ * （其后的发号、造行都是纯内存操作）：用完就回 2060、不进事务，免得新角色晚于下一条请求落库
  * （同 mmorpg createplayerlogic.go 的 abandonAfterDeadline，client-request-ordering.md §6.1；tip 也与它一致）。
  * 事务本身也按剩余预算设时限（{@link PlayerStore#createPlayerWithinCap(PlayerRow, int, List, Duration)}）：取连接的等待、行锁等待与每条语句
- * 都算在预算里，截止在事务里到点（含语句 / 事务超时）就回滚、不提交，同样回 2020。剩下的窗口只有「截止之前开始的提交在截止之后才完成」。
+ * 都算在预算里，截止在事务里到点（含语句 / 事务超时）就回滚、不提交，同样回 2060。剩下的窗口只有「截止之前开始的提交在截止之后才完成」。
  *
  * <p><b>归属区为什么取会话的 zone</b>：Java 的 login 不分 zone（一个 login 服务全部 zone，玩家号租约全服一份），
  * 进程自己的 {@code game.zone-id} 说明不了玩家是从哪个区进来的；会话 zone 是 gate 填的它自己的 zone，
@@ -298,7 +298,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
             nameRules = rules.roleNameRules();
         } catch (IllegalStateException e) {
             log.error("建角拒绝：配表规则不可用 account={}", account, e);
-            return error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         }
 
         PlayerNames.Normalized name = PlayerNames.normalize(request.getName(), nameRules);
@@ -355,29 +355,29 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
                 }
             } catch (IllegalStateException e) {
                 log.error("建角拒绝：生成默认名失败 account={}", account, e);
-                return error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
             }
         }
 
         if (homeZoneRefused(session, account)) {
-            return error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         }
         int homeZoneId = session.getZoneId();
 
         if (createDeadline - nanoClock.getAsLong() <= 0) {
             // 提交点之前最后一次看预算（之后只剩纯内存的发号与造行）：用完时 gate 可能已按超时放行同一会话的下一条请求，
-            // 这时再进事务，新角色会晚于下一条请求落库。不发号、不进事务；预算短于 gate 的超时，这份 2020
+            // 这时再进事务，新角色会晚于下一条请求落库。不发号、不进事务；预算短于 gate 的超时，这份 2060
             // （「此刻建不了角，稍后重试」）仍可能送到客户端，重试安全。
             log.warn("建角放弃：请求预算 {} 已用完，不发号、不进事务 account={} session={}", createBudget, account,
                     session.getSessionId());
-            return error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         }
         long playerId;
         try {
             playerId = playerIds.nextId();
         } catch (IllegalStateException e) {
             log.error("建角拒绝：发号失败 account={}", account, e);
-            return error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         }
         PlayerRow row = newRow(playerId, account, homeZoneId, classId, gender, appearanceId);
 
@@ -396,7 +396,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
             }
             case ACCOUNT_MISSING -> {
                 log.error("建角拒绝：账号行不存在（登录时应已建好）account={}", account);
-                yield error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                yield error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
             }
             case DELETION_PENDING -> {
                 log.info("建角拒绝：账号处于注销冷静期或执行中 account={}", account);
@@ -409,7 +409,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
                 // 同发号前的预算检查：gate 可能已按超时放行下一条请求，事务已回滚、新角色没有落库；号已烧掉（雪花号不复用，无害）。
                 log.warn("建角放弃：事务没赶在请求预算 {} 的截止前完成，已回滚、不提交 account={} session={} 作废 id={}",
                         createBudget, account, session.getSessionId(), row.getPlayerId());
-                yield error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                yield error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
             }
         };
     }
@@ -426,7 +426,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
 
     private static CreatePlayerResponse generatedNamesExhausted(String account, int attempts) {
         log.error("建角拒绝：{} 个生成名全部撞名 account={}（考虑加大 RoleNameRule.generated_suffix_len）", attempts, account);
-        return error(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+        return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
     }
 
     /**
@@ -447,7 +447,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
     }
 
     /**
-     * 归属区检查点，排在全部纯校验之后、发号之前：新角色的归属区取会话所在的 zone，这个 zone 不能用就整体拒绝建角（调用方回 2020）。
+     * 归属区检查点，排在全部纯校验之后、发号之前：新角色的归属区取会话所在的 zone，这个 zone 不能用就整体拒绝建角（调用方回 2060）。
      * <ul>
      *   <li>会话 zone 为 0：gate 恒填自己的 zone，0 只可能来自缺陷或伪造的内部调用。归属路径 fail-closed——
      *       不回落进程配置的 zone（那正是「在区 2 建的角被记成区 1」的来源），也不问围栏（围栏对 0 一律放行）；</li>
@@ -455,8 +455,8 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
      * </ul>
      * 与基线的次序差别：基线的归属登记排在发号与名字登记之后（createplayerlogic.go 的 6d，登记失败时号已烧掉、名字再释放）；
      * Java 的归属区与角色行同一条 INSERT，没有要补偿的中间态，所以提前到发号之前——拒绝时不烧号、不进事务。
-     * 客户端所见同为 14 {2020}；只在这个检查点拒绝时有一处可见差别：「名字被占」与「丢应答重试」在基线先于归属登记得出结论
-     * （2033 / 现有列表），在这里先得 2020。
+     * 客户端所见同为 14 {2060}；只在这个检查点拒绝时有一处可见差别：「名字被占」与「丢应答重试」在基线先于归属登记得出结论
+     * （2033 / 现有列表），在这里先得 2060。
      *
      * @return true = 拒绝建角
      */

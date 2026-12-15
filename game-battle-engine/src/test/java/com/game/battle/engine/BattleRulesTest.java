@@ -139,11 +139,12 @@ class BattleRulesTest {
     }
 
     @Test
-    void 展示分类不替代施放语义_旧空类型技能仍可施放() {
-        SkillTable displayOnly = skillWithTypes().toBuilder().setCategory("被动").build();
+    void 旧空类型技能仍可施放() {
+        // 展示分类列 category 已随 mmorpg 本地化瘦身删除；只保留「空类型技能仍可施放」这一施放语义。
+        SkillTable plain = skillWithTypes();
 
-        assertThat(displayOnly.getPassiveStat()).isEmpty();
-        assertThat(BattleRules.isTurnBattleCastableSkill(displayOnly)).isTrue();
+        assertThat(plain.getPassiveStat()).isEmpty();
+        assertThat(BattleRules.isTurnBattleCastableSkill(plain)).isTrue();
     }
 
     @Test

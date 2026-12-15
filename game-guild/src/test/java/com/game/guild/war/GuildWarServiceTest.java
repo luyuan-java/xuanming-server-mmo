@@ -274,7 +274,9 @@ final class GuildWarServiceTest {
         now.addAndGet(7_300_000L);
         GetGuildWarOverviewResponse afterEnd = service.getGuildWarOverview(101L, GetGuildWarOverviewRequest.getDefaultInstance(), d);
         assertThat(afterEnd.hasActiveFeud()).isFalse();
-        assertThat(afterEnd.getLastFeudSummary()).contains("约战大捷").contains("1:0");
+        assertThat(afterEnd.getLastFinishedFeud().getIssuerWins()).isEqualTo(1);
+        assertThat(afterEnd.getLastFinishedFeud().getTargetWins()).isZero();
+        assertThat(afterEnd.getLastFinishedFeud().getWinnerGuildId()).isEqualTo(afterEnd.getLastFinishedFeud().getIssuerGuildId());
 
         IssueGuildWarFeudResponse cdBlocked = service.issueGuildWarFeud(
                 101L, IssueGuildWarFeudRequest.newBuilder().setTargetGuildId(1002L).build(), d);

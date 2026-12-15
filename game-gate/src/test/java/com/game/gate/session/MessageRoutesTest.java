@@ -156,7 +156,7 @@ class MessageRoutesTest {
         List<String> pushes = List.of("NotifyTeamEvent", "NotifyTeamSnapshot", "NotifyTeamInvite");
         List<String> requests = List.of("CreateTeam", "GetMyTeam", "ApplyJoinTeam", "HandleApplication", "InviteToTeam",
                 "RespondInvite", "ListMyInvites", "LeaveTeam", "KickMember", "TransferLeader", "DisbandTeam", "StartTeamMatch",
-                "ConfirmRankedPreset", "SetTeamFormation", "RecallTeamMembers");
+                "ConfirmRankedPreset", "SetTeamFormation", "RecallTeamMembers", "RequestTeamVoiceToken");
         List<MessageMethod> team = registry.all().stream()
                 .filter(m -> m.serviceName().equals("ClientPlayerTeam")).toList();
         assertThat(team).as("契约里 ClientPlayerTeam 的方法").extracting(MessageMethod::methodName)
@@ -187,12 +187,12 @@ class MessageRoutesTest {
         List<String> guildWarV2 = List.of("GetGuildWarOverview", "SetGuildWarStance", "RegisterGuildWarGarrison",
                 "StartGuildWarBattle", "ClaimGuildWarMilestone", "ClaimGuildWarDividend", "PostGuildWarBounty",
                 "TrackGuildWarBounty", "GetGuildWarBattleResult", "InspectFieldWarTargets", "GetGuildJianghuGrudgeWall",
-                "IssueGuildWarFeud", "RespondGuildWarFeud");
+                "IssueGuildWarFeud", "RespondGuildWarFeud", "UnlockGuildEmblem", "EquipGuildEmblem");
         List<MessageMethod> guild = registry.all().stream().filter(m -> m.serviceName().equals("GuildService")).toList();
         assertThat(guild).as("契约里 GuildService 的方法").extracting(MessageMethod::methodName)
                 .containsExactlyInAnyOrderElementsOf(Stream.of(core, internalAndPush, economyAndActivity, guildWarV2)
                         .flatMap(List::stream).toList())
-                .hasSize(43);
+                .hasSize(45);
         for (MessageMethod method : guild) {
             MessageRoute route = routes.clientRoute(method.messageId());
             assertThat(route).as(method.key()).isNotNull();
@@ -201,7 +201,7 @@ class MessageRoutesTest {
                     || method.methodName().equals("NotifyGuildWarAlert");
             assertThat(route.hasResponse()).as(method.key()).isEqualTo(!isPush);
             assertThat(route.method()).isEqualTo("GuildService." + method.methodName());
-            assertThat(route.gm()).as(method.key()).isFalse();
+            assertThat(route.gm()).as(method.key()).isEqualTo(method.methodName().equals("GmAdvanceTournamentStage"));
             // 热关停规则按 rpcPath 匹配：与基线 etcd 键 /mmorpg/killswitch/guildpb.GuildService/<Method> 同名（guild-spec §7.2、D17）
             assertThat(route.rpcPath()).isEqualTo("/guildpb.GuildService/" + method.methodName());
             assertThat(KillSwitch.matchKeys(route.rpcPath()))
@@ -236,7 +236,7 @@ class MessageRoutesTest {
             assertThat(route.domain()).as(method.key()).isEqualTo(DubboGroups.TRADE);
             assertThat(route.hasResponse()).as(method.key()).isTrue();
             assertThat(route.method()).isEqualTo("ClientPlayerJubaozhai." + method.methodName());
-            assertThat(route.gm()).as(method.key()).isFalse();
+            assertThat(route.gm()).as(method.key()).isEqualTo(method.methodName().equals("GmAdvanceTournamentStage"));
             // 热关停规则按 rpcPath 匹配：与基线 trade.yaml:39-44 的键 trade.ClientPlayerJubaozhai/<Method> 同名（T9）
             assertThat(route.rpcPath()).isEqualTo("/trade.ClientPlayerJubaozhai/" + method.methodName());
             assertThat(KillSwitch.matchKeys(route.rpcPath()))
@@ -271,6 +271,7 @@ class MessageRoutesTest {
                 "SendTournamentSpectateCheer", "GetTournamentSpectateCheer",
                 "UpdateTournamentSquadEmblem", "StartTournamentWarmup", "PredictTournamentMatch",
                 "GetTournamentPredictionBoard", "BanTournamentLeyline", "GetTournamentHighlights",
+                "GmAdvanceTournamentStage",
                 "CreateJianghuDuelInvite", "ConfirmJianghuDuelMember", "RespondJianghuDuelInvite",
                 "ListJianghuGrudges", "DismissJianghuGrudge",
                 // 五行试炼志 V3 好友约战帖与受控 PVE 回放 570–572
@@ -288,6 +289,7 @@ class MessageRoutesTest {
                         448, 449, 450, 451, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 507, 508),
                 Stream.of("UpdateTournamentSquadEmblem", "StartTournamentWarmup", "PredictTournamentMatch",
                         "GetTournamentPredictionBoard", "BanTournamentLeyline", "GetTournamentHighlights",
+                        "GmAdvanceTournamentStage",
                         "CreateJianghuDuelInvite", "ConfirmJianghuDuelMember", "RespondJianghuDuelInvite",
                         "ListJianghuGrudges", "DismissJianghuGrudge", "NotifyJianghuDuelInvite", "NotifyJianghuDuelStatus",
                         "CreateTrialChallengeCard", "GetTrialChallengeCard", "GetSharedTrialReplay",
@@ -316,7 +318,7 @@ class MessageRoutesTest {
             assertThat(route.hasResponse()).as(method.key()).isEqualTo(replied.contains(method.methodName()));
             assertThat(route.directOnly()).as(method.key() + " 经 gate 中继，不是只走直连").isFalse();
             assertThat(route.method()).isEqualTo("MatchService." + method.methodName());
-            assertThat(route.gm()).as(method.key()).isFalse();
+            assertThat(route.gm()).as(method.key()).isEqualTo(method.methodName().equals("GmAdvanceTournamentStage"));
             // 热关停规则按 rpcPath 匹配：/match.MatchService/<Method>（proto package match），与基线路由表里这些号的 gRPC 全名
             // 逐字相同（mmorpg go/client_rpc_router/generated/pb/game/route_table.go 的 FullMethod）
             assertThat(route.rpcPath()).isEqualTo("/match.MatchService/" + method.methodName());

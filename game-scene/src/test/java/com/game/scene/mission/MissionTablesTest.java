@@ -27,7 +27,14 @@ class MissionTablesTest {
     void 正式表_可达怪物是副本里出现且怪物表里有的() {
         assertThat(MissionTables.reachableMonsters(MissionFixtures.SHIPPED.dungeon().all(),
                 MissionFixtures.SHIPPED.monster()::contains))
-                .containsExactlyInAnyOrder(1, 2, 6, 7, 11, 12, 16, 101, 102, 103, 104, 105, 106, 107, 108);
+                .containsExactlyInAnyOrder(
+                        1, 2, 6, 7, 11, 12, 16,
+                        101, 102, 103, 104, 105, 106, 107, 108,
+                        111, 112, 113, 114, 115, 116,
+                        201, 202, 203, 204, 205, 206, 207, 208, 209,
+                        211, 212, 213, 214, 215, 216, 217, 218, 219,
+                        301, 302, 303, 304, 311, 312, 313, 314, 315, 316, 321, 322, 323,
+                        401, 402, 403);
         DungeonTable withZero = DungeonTable.newBuilder().setId(9).addMonster(0).addMonster(99).addMonster(3).build();
         assertThat(MissionTables.reachableMonsters(List.of(withZero), id -> id != 99)).containsExactly(3);
     }

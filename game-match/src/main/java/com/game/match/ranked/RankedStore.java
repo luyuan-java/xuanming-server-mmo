@@ -1127,7 +1127,6 @@ public final class RankedStore {
         return RankedSeasonInfo.newBuilder()
                 .setSeasonId(row.getSeasonId())
                 .setSeasonKey(row.getSeasonKey())
-                .setSeasonName(row.getSeasonName())
                 .setRankGeneration(row.getRankGeneration())
                 .setRuleVersion(row.getRuleVersion())
                 .setState(state == null ? RankedSeasonState.RANKED_SEASON_STATE_UNSPECIFIED : state)

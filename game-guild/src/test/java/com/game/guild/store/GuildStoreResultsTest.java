@@ -115,6 +115,6 @@ class GuildStoreResultsTest {
         assertThat(java.util.Arrays.stream(GuildTxOp.values()).map(GuildTxOp::label)).containsExactly(
                 "create", "set_role", "kick", "transfer", "leave", "apply", "cancel", "review", "disband", "announcement",
                 "rename", "verify_mapping", "score", "upgrade", "asset_finalize", "activity", "trial_settle", "donate", "shop",
-                "insert_guard");
+                "emblem", "insert_guard");
     }
 }

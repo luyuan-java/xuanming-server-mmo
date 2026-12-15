@@ -99,8 +99,10 @@ class LinkLifecycleTest {
         wrong.writeInbound(ack("other", 99, 0));
         assertThat(wrong.isOpen()).isFalse();
         assertThat(undeliverable).containsExactly(first.generation());
+        time.addAndGet(Duration.ofSeconds(2).toNanos());
         EmbeddedChannel stale = connect("expected", 5, 4, 0);
         assertThat(stale.isOpen()).isFalse();
+        time.addAndGet(Duration.ofSeconds(2).toNanos());
         EmbeddedChannel unsigned = connect("expected", Long.MIN_VALUE, -1L, 0);
         assertThat(unsigned.isOpen()).isTrue();
         links.close();

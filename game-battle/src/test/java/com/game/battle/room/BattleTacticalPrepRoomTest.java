@@ -37,7 +37,6 @@ class BattleTacticalPrepRoomTest {
                 .setSeasonId(1)
                 .setSealId(sealId)
                 .setEffectId(effectId)
-                .setName(name)
                 .setBonusBps(800)
                 .setPerRoundLimit(1)
                 .setBattleLimit(2)
@@ -62,7 +61,7 @@ class BattleTacticalPrepRoomTest {
 
     private CreateBattleRequest.Builder ranked2v2(RoomHarness h, long battleId, boolean recordReplay) {
         SeasonSealEffect sealA = seal(101, 7, "玄清回灵印");
-        SeasonSealEffect sealB = seal(102, 8, "定心明神印");
+        SeasonSealEffect sealB = seal(102, 5, "固阵灵印");
 
         BattlePlayerSnapshot.Builder pA = RoomHarness.player(RoomHarness.A, 0, 50_000, 200)
                 .setActiveSeasonId(1)

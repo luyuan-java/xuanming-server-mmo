@@ -308,7 +308,6 @@ public final class GuildWarService {
                 int gCount = lr.ownerGuildId() == 0 ? 0 : store.listGarrison(lr.ownerGuildId()).size();
                 resp.addLeylines(GuildWarLeylineView.newBuilder()
                         .setLeylineId(lr.leylineId())
-                        .setName(meta != null ? meta.name() : ("灵脉#" + lr.leylineId()))
                         .setSceneConfigId(meta != null ? meta.sceneConfigId() : 0)
                         .setOwnerGuildId(lr.ownerGuildId())
                         .setOwnerGuildName(ownerName)
@@ -344,7 +343,6 @@ public final class GuildWarService {
                             .setGuildMerit(prog.guildMerit())
                             .setClaimed(claimed)
                             .setClaimable(claimable)
-                            .setRewardPreview(row.getRewardPreview())
                             .setRewardSilver(row.getRewardSilver())
                             .setRewardContribution(row.getRewardContribution());
                     if (row.getRewardItem1Id() != 0) {
@@ -458,10 +456,8 @@ public final class GuildWarService {
             GuildWarStore.FeudLookup feudLookup = store.getActiveOrPendingFeud(guild.guildId(), now);
             feudLookup.justFinished().ifPresent(fin -> broadcastFeudAlert(GuildWarAlertKind.GUILD_WAR_ALERT_KIND_FEUD_ENDED, fin, d));
             feudLookup.activeOrPending().ifPresent(f -> resp.setActiveFeud(toFeudView(f)));
-            store.getLastFinishedFeud(guild.guildId()).ifPresent(fin ->
-                    resp.setLastFeudSummary(GuildWarRules.formatFeudSummary(fin.status(), fin.issuerGuildId(),
-                            fin.issuerGuildName(), fin.targetGuildId(), fin.targetGuildName(),
-                            fin.issuerWins(), fin.targetWins(), fin.winnerGuildId())));
+            // 只下发约战本身，客户端按胜负用本地化模板渲染捷报（对齐 Go war_logic LastFinishedFeud）。
+            store.getLastFinishedFeud(guild.guildId()).ifPresent(fin -> resp.setLastFinishedFeud(toFeudView(fin)));
             long lastFeudAt = store.getLastFeudIssuedAt(guild.guildId());
             if (lastFeudAt > 0) {
                 long nextAllowed = lastFeudAt + GuildWarRules.DEFAULT_FEUD_COOLDOWN_SEC * 1000L;
@@ -911,7 +907,6 @@ public final class GuildWarService {
                             .setRequiredMerit(row.getRequiredGuildMerit())
                             .setClaimed(true)
                             .setClaimable(false)
-                            .setRewardPreview(row.getRewardPreview())
                             .setRewardSilver(row.getRewardSilver())
                             .setRewardContribution(row.getRewardContribution())
                             .build())

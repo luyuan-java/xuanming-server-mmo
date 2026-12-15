@@ -51,7 +51,7 @@ class CreatePlayerHandlerTest {
     private static final SessionContext SESSION = SessionContext.newBuilder()
             .setGateNodeId(1).setSessionId((1 << 17) | 5).setZoneId(ZONE).setAccount(ACCOUNT).build();
 
-    private static final int TIP_2020 = LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE;
+    private static final int TIP_2060 = LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE;
 
     private final PlayerStore store = mock(PlayerStore.class);
     private final CharacterRules rules = mock(CharacterRules.class);
@@ -307,14 +307,14 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 配表规则不可用回2020() throws Exception {
+    void 配表规则不可用回2060() throws Exception {
         when(rules.roleNameRules()).thenThrow(new IllegalStateException("缺行"));
         assertError(create(CreatePlayerRequest.getDefaultInstance()),
-                LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
 
         when(rules.defaultClassId()).thenThrow(new IllegalStateException("Class 表为空"));
         assertError(create(CreatePlayerRequest.getDefaultInstance()),
-                LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         verify(store, never()).createPlayer(any());
     }
 
@@ -389,18 +389,18 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 生成名全部撞名回2020() throws Exception {
+    void 生成名全部撞名回2060() throws Exception {
         when(store.createPlayer(any())).thenReturn(CreateResult.NAME_TAKEN);
         assertError(create(CreatePlayerRequest.getDefaultInstance()),
-                LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         verify(store, times(5)).createPlayer(any());
     }
 
     @Test
-    void 租约丢失不发号回2020() throws Exception {
+    void 租约丢失不发号回2060() throws Exception {
         leaseLost.set(true);
         assertError(create(CreatePlayerRequest.getDefaultInstance()),
-                LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         verify(store, never()).createPlayer(any());
     }
 
@@ -415,12 +415,12 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 账号行不存在_fail_closed回2020() throws Exception {
+    void 账号行不存在_fail_closed回2060() throws Exception {
         doReturn(new CreateOutcome(CreateStatus.ACCOUNT_MISSING, List.of()))
                 .when(store).createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
 
         assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()),
-                LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+                LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
     }
 
     @Test
@@ -486,11 +486,11 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 会话zone为0回2020_不回落进程zone_不问围栏_不发号_不插行() throws Exception {
-        assertThat(TIP_2020).isEqualTo(2020);
+    void 会话zone为0回2060_不回落进程zone_不问围栏_不发号_不插行() throws Exception {
+        assertThat(TIP_2060).isEqualTo(2060);
 
-        assertError(create(sessionIn(0), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2020);
-        assertError(create(sessionIn(0), CreatePlayerRequest.getDefaultInstance()), TIP_2020);
+        assertError(create(sessionIn(0), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
+        assertError(create(sessionIn(0), CreatePlayerRequest.getDefaultInstance()), TIP_2060);
 
         // 围栏对 zone 0 一律放行，问了也没有意义；发号器一次都没被调用。
         assertThat(events).isEmpty();
@@ -498,10 +498,10 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 合服围栏命中回2020_不发号_不插行() throws Exception {
+    void 合服围栏命中回2060_不发号_不插行() throws Exception {
         fence.merging = true;
 
-        assertError(create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2020);
+        assertError(create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
 
         assertThat(events).containsExactly("fence:2");
         assertNothingMintedOrInserted();
@@ -515,20 +515,20 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 合服围栏读不到按封锁处理回2020_不发号_不插行() throws Exception {
+    void 合服围栏读不到按封锁处理回2060_不发号_不插行() throws Exception {
         fence.unreadable = new IOException("redis 超时");
 
-        assertError(create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2020);
+        assertError(create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
 
         assertThat(events).containsExactly("fence:2");
         assertNothingMintedOrInserted();
     }
 
     @Test
-    void 合服围栏被中断按封锁处理回2020_保留线程的中断标记() throws Exception {
+    void 合服围栏被中断按封锁处理回2060_保留线程的中断标记() throws Exception {
         fence.unreadable = new InterruptedException("工作线程池正在关停");
         try {
-            assertError(create(sessionIn(2), CreatePlayerRequest.getDefaultInstance()), TIP_2020);
+            assertError(create(sessionIn(2), CreatePlayerRequest.getDefaultInstance()), TIP_2060);
 
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
             assertThat(events).containsExactly("fence:2");
@@ -597,7 +597,7 @@ class CreatePlayerHandlerTest {
     // ---- 请求预算：提交点之前用完就不再提交（mmorpg client-request-ordering.md §6.1）----
 
     @Test
-    void 请求预算在发号前用完_不发号不进事务_回2020_在途闸门释放() throws Exception {
+    void 请求预算在发号前用完_不发号不进事务_回2060_在途闸门释放() throws Exception {
         // 快照读慢到把预算正好用完（取连接排队、数据库抖动）：gate 随时会按 5 s 超时放行同一会话的下一条请求，
         // 这时再进事务，新角色会晚于下一条请求落库。截止当刻也算用完。
         when(store.listPlayers(ACCOUNT)).thenAnswer(inv -> {
@@ -605,7 +605,7 @@ class CreatePlayerHandlerTest {
             return List.of();
         }).thenReturn(List.of());
 
-        assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2020);
+        assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
 
         assertThat(events).containsExactly("fence:" + ZONE);
         assertNothingMintedOrInserted();
@@ -617,12 +617,12 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 工作队列排队已耗掉预算_不发号不进事务_回2020() throws Exception {
+    void 工作队列排队已耗掉预算_不发号不进事务_回2060() throws Exception {
         // 过载（开服、连接池耗尽）时 login 工作队列积压：gate 的 5 s 从发出请求就开始走，处理器开始跑时预算可能已经没了。
         // 截止按分发器受理的时刻算（含排队），不按处理器开始的时刻算——后者积压时本身就晚于 gate 放行。
         CreatePlayerRequest request = CreatePlayerRequest.newBuilder().setName("张三").build();
 
-        assertError(response(handler.handle(SESSION, request, BUDGET.toNanos()).get(5, TimeUnit.SECONDS)), TIP_2020);
+        assertError(response(handler.handle(SESSION, request, BUDGET.toNanos()).get(5, TimeUnit.SECONDS)), TIP_2060);
         assertNothingMintedOrInserted();
 
         // 对照：排队只耗掉预算减 1 ms，照常建角——排队时长是从预算里扣掉，不是「排过队就放弃」。
@@ -634,12 +634,12 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 调用方截止已尽_本地预算还很充足_也不发号不进事务_回2020() throws Exception {
+    void 调用方截止已尽_本地预算还很充足_也不发号不进事务_回2060() throws Exception {
         // gate 传来的剩余已经用完（gate 的超时调得比本地预算短、或请求在 gate 与 login 之间耽搁了）：gate 随时放行同一会话的下一条，
         // 这时建角会晚于下一条请求落库。截止取 min(本地预算, 调用方剩余)，与本地预算无关。
         CreatePlayerRequest request = CreatePlayerRequest.newBuilder().setName("张三").build();
 
-        assertError(response(handler.handle(SESSION, request, 0, 0).get(5, TimeUnit.SECONDS)), TIP_2020);
+        assertError(response(handler.handle(SESSION, request, 0, 0).get(5, TimeUnit.SECONDS)), TIP_2060);
         assertNothingMintedOrInserted();
     }
 
@@ -693,12 +693,12 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 建角事务没赶在预算截止前完成_已回滚_回2020_不计新建() throws Exception {
-        // 截止在事务里到点（取连接、行锁等待、语句超时）：PlayerStore 回滚、不提交，这里与发号前的预算检查同口径回 2020。
+    void 建角事务没赶在预算截止前完成_已回滚_回2060_不计新建() throws Exception {
+        // 截止在事务里到点（取连接、行锁等待、语句超时）：PlayerStore 回滚、不提交，这里与发号前的预算检查同口径回 2060。
         doReturn(new CreateOutcome(CreateStatus.TIMED_OUT, List.of()))
                 .when(store).createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
 
-        assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2020);
+        assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
 
         assertThat(events).as("号已发出（雪花号不复用，无害）").containsExactly("fence:" + ZONE, "mint");
         assertThat(playersCreated()).isZero();

@@ -24,6 +24,8 @@ import com.game.proto.match.GetTournamentPredictionBoardRequest;
 import com.game.proto.match.GetTournamentPredictionBoardResponse;
 import com.game.proto.match.GetTournamentSpectateCheerRequest;
 import com.game.proto.match.GetTournamentSpectateCheerResponse;
+import com.game.proto.match.GmAdvanceTournamentStageRequest;
+import com.game.proto.match.GmAdvanceTournamentStageResponse;
 import com.game.proto.match.InviteTournamentMemberRequest;
 import com.game.proto.match.InviteTournamentMemberResponse;
 import com.game.proto.match.LeaveTournamentSquadRequest;
@@ -46,11 +48,14 @@ import com.game.proto.match.TournamentInviteView;
 import com.game.proto.match.TournamentMatchState;
 import com.game.proto.match.TournamentMatchView;
 import com.game.proto.match.TournamentPlayerRewardView;
+import com.game.proto.match.TournamentSeasonView;
 import com.game.proto.match.TournamentSquadView;
+import com.game.proto.match.TournamentStage;
 import com.game.proto.match.UpdateTournamentLineupRequest;
 import com.game.proto.match.UpdateTournamentLineupResponse;
 import com.game.proto.match.UpdateTournamentSquadEmblemRequest;
 import com.game.proto.match.UpdateTournamentSquadEmblemResponse;
+import com.game.table.CommonErrorTip;
 import com.game.table.MatchErrorTip;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -104,19 +109,80 @@ public final class TournamentService {
     private final MatchLauncher launcher;
     private final TextGuard textGuard;
     private final RewardMailSender mailSender;
+    private final boolean gmCommandsAllowed;
     private final TournamentSpectateCheerHub cheerHub = new TournamentSpectateCheerHub();
 
     public TournamentService(TournamentStore store, LongSupplier idGenerator, MatchLauncher launcher) {
-        this(store, idGenerator, launcher, null, null);
+        this(store, idGenerator, launcher, null, null, false);
     }
 
     public TournamentService(TournamentStore store, LongSupplier idGenerator, MatchLauncher launcher,
                              TextGuard textGuard, RewardMailSender mailSender) {
+        this(store, idGenerator, launcher, textGuard, mailSender, false);
+    }
+
+    public TournamentService(TournamentStore store, LongSupplier idGenerator, MatchLauncher launcher,
+                             TextGuard textGuard, RewardMailSender mailSender, boolean gmCommandsAllowed) {
         this.store = Objects.requireNonNull(store, "store");
         this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator");
         this.launcher = launcher;
         this.textGuard = textGuard;
         this.mailSender = mailSender;
+        this.gmCommandsAllowed = gmCommandsAllowed;
+    }
+
+    /** 开发期 GM：推进锦标赛赛季阶段（对齐 Go tournament_gm_logic.go；prod 模式拒收并回 kFeatureUnavailable）。 */
+    public GmAdvanceTournamentStageResponse gmAdvanceStage(long playerId, GmAdvanceTournamentStageRequest req) {
+        if (!gmCommandsAllowed) {
+            log.error("[tournament] GmAdvanceTournamentStage refused player={}: GM client RPCs are closed in prod",
+                    Long.toUnsignedString(playerId));
+            return GmAdvanceTournamentStageResponse.newBuilder()
+                    .setErrorMessage(tip(CommonErrorTip.common_error.kFeatureUnavailable_VALUE)).build();
+        }
+        if (playerId == 0L) {
+            return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+        }
+        try {
+            GetTournamentOverviewResponse before = store.loadOverview(playerId, false);
+            TournamentSeasonView season = before.getCurrentSeason();
+            long stageEndMs = stageEndMs(season);
+            if (season.getSeasonId() != req.getSeasonId() || season.getStage() != req.getExpectedStage() || stageEndMs == 0L) {
+                return GmAdvanceTournamentStageResponse.newBuilder()
+                        .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentStageClosed_VALUE))
+                        .setSeason(season).build();
+            }
+            if (season.getStage() == TournamentStage.TOURNAMENT_STAGE_KNOCKOUT
+                    && store.countLiveKnockoutGames(season.getSeasonId()) > 0) {
+                return GmAdvanceTournamentStageResponse.newBuilder()
+                        .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE))
+                        .setSeason(season).build();
+            }
+            store.advanceSeason(stageEndMs, idGenerator);
+            TournamentSeasonView next = store.loadOverview(playerId, false).getCurrentSeason();
+            if (next.getSeasonId() == season.getSeasonId() && next.getStage() == season.getStage()) {
+                log.error("[tournament] GmAdvanceTournamentStage did not move season={} stage={} at now={}",
+                        season.getSeasonId(), season.getStage(), stageEndMs);
+                return GmAdvanceTournamentStageResponse.newBuilder()
+                        .setErrorMessage(tip(ERR_INTERNAL)).setSeason(next).build();
+            }
+            log.info("[tournament] GmAdvanceTournamentStage player={} season={} {} -> season={} {}",
+                    Long.toUnsignedString(playerId), season.getSeasonId(), season.getStage(),
+                    next.getSeasonId(), next.getStage());
+            return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(0)).setSeason(next).build();
+        } catch (SQLException e) {
+            log.error("[tournament] GmAdvanceTournamentStage failed player={}", Long.toUnsignedString(playerId), e);
+            return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+        }
+    }
+
+    private static long stageEndMs(TournamentSeasonView season) {
+        return switch (season.getStage()) {
+            case TOURNAMENT_STAGE_REGISTRATION -> season.getQualifierStartMs();
+            case TOURNAMENT_STAGE_QUALIFIER -> season.getKnockoutStartMs();
+            case TOURNAMENT_STAGE_KNOCKOUT -> season.getSettleStartMs();
+            case TOURNAMENT_STAGE_SETTLED -> season.getEndMs();
+            default -> 0L;
+        };
     }
 
     public GetTournamentOverviewResponse getOverview(long playerId, GetTournamentOverviewRequest req) {
@@ -674,7 +740,10 @@ public final class TournamentService {
                         () -> BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
                 handler(MatchMethods.GET_TOURNAMENT_HIGHLIGHTS,
                         (s, b) -> getHighlights(GetTournamentHighlightsRequest.parseFrom(b)),
-                        () -> GetTournamentHighlightsResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build())
+                        () -> GetTournamentHighlightsResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
+                handler(MatchMethods.GM_ADVANCE_TOURNAMENT_STAGE,
+                        (s, b) -> gmAdvanceStage(pid(s), GmAdvanceTournamentStageRequest.parseFrom(b)),
+                        () -> GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build())
         );
     }
 

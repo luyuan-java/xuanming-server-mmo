@@ -223,7 +223,6 @@ public final class SeasonService {
                 .setBattleLimit(seal.getBattleLimit())
                 .setActiveRounds(seal.getActiveRounds())
                 .setHealthThresholdBps(seal.getHealthThresholdBps())
-                .setName(seal.getName())
                 .setResonanceSkillId(seal.getResonanceSkillId())
                 .setResonanceKind(seal.getResonanceKind())
                 .setResonanceParam(seal.getResonanceParam())
@@ -1285,8 +1284,6 @@ public final class SeasonService {
 
         out.setAvailable(true)
                 .setSeasonId(rule.getId())
-                .setSeasonName(rule.getName())
-                .setSeasonDesc(rule.getDesc())
                 .setStartsAtMs(resolved.termStartMs())
                 .setEndsAtMs(resolved.termEndMs())
                 .setSeasonTerm(resolved.seasonTerm())
@@ -1320,8 +1317,6 @@ public final class SeasonService {
         for (SeasonSealTable seal : validSeals) {
             out.addSeals(SeasonSealOption.newBuilder()
                     .setSealId(seal.getId())
-                    .setName(seal.getName())
-                    .setDescription(seal.getDescription())
                     .setIconKey(seal.getIconKey())
                     .setEffectId(seal.getEffectId())
                     .setBonusBps(seal.getBonusBps())
@@ -1334,7 +1329,7 @@ public final class SeasonService {
                     .setResonanceSkillId(seal.getResonanceSkillId())
                     .setResonanceKind(seal.getResonanceKind())
                     .setResonanceParam(seal.getResonanceParam())
-                    .setResonanceDesc(seal.getResonanceDesc()));
+                    );
         }
         fillWeeklyAffix(active, nowMs, validSeals, out);
         int level = PlayerLevels.effective(player.level());
@@ -1342,10 +1337,7 @@ public final class SeasonService {
             int effRank = SeasonRules.effectiveSeasonalSkillRank(level, skill.getUnlockLevel(), skill.getMaxRank());
             out.addSeasonSkills(SeasonSkillSummary.newBuilder()
                     .setSkillTableId(skill.getId())
-                    .setName(skill.getName())
-                    .setDescription(skill.getDescription())
                     .setIconKey(skill.getIconKey())
-                    .setCategory(skill.getCategory())
                     .setTargetTeam(skill.getTargetTeam())
                     .setMaxTargets(skill.getMaxTargets())
                     .setManaPercent(skill.getManaPercent())
@@ -1382,8 +1374,6 @@ public final class SeasonService {
             }
             out.addHonors(SeasonHonorView.newBuilder()
                     .setSeasonId(sid)
-                    .setSeasonName(rule.getName())
-                    .setHonorTitleName(rule.getHonorTitleName())
                     .setHonorBadgeIconKey(rule.getHonorBadgeIconKey())
                     .setProgressPoints(progress)
                     .setMaxPoints(rule.getSealMaxPoints())
@@ -1406,26 +1396,6 @@ public final class SeasonService {
         SeasonWeeklyAffixView.Builder affix = SeasonWeeklyAffixView.newBuilder()
                 .setWeekIndex(weekIndex)
                 .setAffixId(affixId);
-        switch (affixId) {
-            case SeasonRules.WEEKLY_AFFIX_SHIELD_OVERLOAD -> affix
-                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHIELD_OVERLOAD_NAME))
-                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHIELD_OVERLOAD_DESC))
-                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHIELD_OVERLOAD_TIP));
-            case SeasonRules.WEEKLY_AFFIX_SPIRIT_RECOVERY -> affix
-                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SPIRIT_RECOVERY_NAME))
-                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SPIRIT_RECOVERY_DESC))
-                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SPIRIT_RECOVERY_TIP));
-            case SeasonRules.WEEKLY_AFFIX_OPENING_GUARD -> affix
-                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_OPENING_GUARD_NAME))
-                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_OPENING_GUARD_DESC))
-                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_OPENING_GUARD_TIP));
-            case SeasonRules.WEEKLY_AFFIX_SHARP_TEMPO -> affix
-                    .setName(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHARP_TEMPO_NAME))
-                    .setDescription(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHARP_TEMPO_DESC))
-                    .setStrategyTip(ServerTextIds.encode(ServerTextIds.SERVER_SEASON_AFFIX_SHARP_TEMPO_TIP));
-            default -> {
-            }
-        }
         for (SeasonSealTable seal : validSeals) {
             if (SeasonRules.isSealEffectRecommendedForAffix(affixId, seal.getEffectId())) {
                 affix.addRecommendedSealIds(seal.getId());

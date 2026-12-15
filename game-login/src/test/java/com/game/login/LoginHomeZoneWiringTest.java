@@ -169,7 +169,7 @@ class LoginHomeZoneWiringTest {
         CreatePlayerHandler handler = handlerWith(zone2Merging);
 
         CreatePlayerResponse refused = create(handler, sessionIn(2));
-        assertThat(refused.getErrorMessage().getId()).isEqualTo(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+        assertThat(refused.getErrorMessage().getId()).isEqualTo(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
         assertThat(refused.getPlayersList()).isEmpty();
         verify(store, never()).createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
 

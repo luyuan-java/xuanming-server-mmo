@@ -341,7 +341,7 @@ public final class ActivityVitalityService {
                     .setItemConfigId(entry.getKey())
                     .setCount(entry.getValue());
             if (display != null) {
-                item.setName(display.name()).setIconKey(display.iconKey());
+                item.setIconKey(display.iconKey());
             }
             out.addItems(item);
         }

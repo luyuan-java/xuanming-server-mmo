@@ -208,10 +208,10 @@ class CoreGameplayLoopParityTest {
         // 已有宠老号：保留原宠，仅置位 starter_pet_granted
         ScenePlayer veteran = WorldTestAccess.player(202L, 1, 30, "老号", 1, List.of(), "acc2", PlayerState.getDefaultInstance());
         petService.initializeOnLoad(veteran);
-        assertThat(petService.grant(veteran, 2).tip()).isZero();
+        assertThat(petService.grant(veteran, 16).tip()).isZero();
         assertThat(petService.ensureStarterPetGranted(veteran)).isEqualTo(PetService.StarterGrantResult.MARKED_EXISTING);
         assertThat(veteran.pets().size()).isEqualTo(1);
-        assertThat(veteran.pets().pets().getFirst().petTableId()).isEqualTo(2);
+        assertThat(veteran.pets().pets().getFirst().petTableId()).isEqualTo(16);
         assertThat(veteran.pets().starterPetGranted()).isTrue();
     }
 

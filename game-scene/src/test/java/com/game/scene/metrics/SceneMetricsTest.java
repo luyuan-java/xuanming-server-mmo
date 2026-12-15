@@ -183,7 +183,7 @@ class SceneMetricsTest {
                     "executor_queued_tasks{name=\"scene-storage\"}");
             assertThat(labelNames(text, "game_scene_"))
                     .isSubsetOf("scene_config", "kind", "result", "change", "op", "direction", "type", "reason", "le",
-                            "rpc", "outcome", "state", "event", "gate");
+                            "rpc", "outcome", "state", "event", "gate", "stage");
         } finally {
             executor.shutdownNow();
             prometheus.close();
@@ -489,7 +489,8 @@ class SceneMetricsTest {
             SceneMetrics exported = new SceneMetrics(prometheus);
             String before = prometheus.scrape();
             String[] gates = {"enter_scene", "skill", "attribute", "pet", "bag_sort", "asset", "move", "default",
-                    "zone_travel", "equipment", "mystery_merchant", "season", "trial_journal", "spirit_shop"};
+                    "zone_travel", "equipment", "mystery_merchant", "season", "trial_journal", "spirit_shop",
+                    "rewarded_ad", "travel_pass"};
             for (String gate : gates) {
                 assertThat(before).contains("game_scene_battle_gate_rejects_total{gate=\"" + gate + "\"} 0");
             }

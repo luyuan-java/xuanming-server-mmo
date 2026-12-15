@@ -113,7 +113,6 @@ public final class SpiritShopService {
             long used = shop.groupUsedWeight(group.groupId(), group.resetKind(), weekStartMs);
             out.addLimitGroups(SpiritShopLimitGroupView.newBuilder()
                     .setGroupId(group.groupId())
-                    .setName(group.name())
                     .setResetKind(group.resetKind())
                     .setMaxWeight(group.maxWeight())
                     .setUsedWeight((int) Math.min(used, MAX_U32))
@@ -130,10 +129,7 @@ public final class SpiritShopService {
                     .setGoodsId(g.goodsId())
                     .setTabId(g.tabId())
                     .setSortOrder(g.sortOrder())
-                    .setName(g.name())
-                    .setDescription(g.description())
                     .setIconKey(g.iconKey())
-                    .setBadgeText(g.badgeText())
                     .setCurrencyType(g.currencyType())
                     .setUnitPrice(g.unitPrice())
                     .setMaxBuyPerRequest(g.maxBuyPerRequest())

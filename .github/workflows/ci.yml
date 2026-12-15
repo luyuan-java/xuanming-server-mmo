@@ -102,6 +102,7 @@ jobs:
             generated/code/java/tip
             generated/tables
             cpp/generated/table/code/constants
+            cpp/libs/services/battle/constants
       - name: 稀疏检出地图覆盖来源（独立提交）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

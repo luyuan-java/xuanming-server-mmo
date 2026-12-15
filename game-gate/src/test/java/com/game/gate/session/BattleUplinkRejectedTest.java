@@ -60,6 +60,11 @@ class BattleUplinkRejectedTest {
     private final List<MessageMethod> battle = ids.all().stream()
             .filter(m -> m.serviceName().equals("BattleClientPlayer"))
             .sorted(Comparator.comparingInt(MessageMethod::messageId)).toList();
+    /** 客户端上行方法（非 CLIENT_RPC_PUSH）：走战斗直连闸回信封 1003、不计非法包；PUSH 号由 L743 入口静默丢弃并计非法包。 */
+    private final List<MessageMethod> battleUplinks = battle.stream()
+            .filter(m -> !routes.clientRoute(m.messageId()).pushOnly()).toList();
+    private final List<MessageMethod> battlePushes = battle.stream()
+            .filter(m -> routes.clientRoute(m.messageId()).pushOnly()).toList();
     private final GateTokens tokens = GateTokens.ofUtf8("test-secret");
     private final FakeLogin login = new FakeLogin();
     private final FakeLogin friend = new FakeLogin();
@@ -69,6 +74,7 @@ class BattleUplinkRejectedTest {
     private final GateMetrics metrics = new GateMetrics(meters);
     /** 限频用的单调时钟：用例自己推进，不依赖真实耗时。 */
     private final AtomicLong nanos = new AtomicLong(1);
+    private long nextExpire = NOW + 600;
 
     @Test
     void 大厅上发战斗服务的每个号_都回带id的信封1003_不计非法包不断连不转发() {
@@ -77,13 +83,13 @@ class BattleUplinkRejectedTest {
                 .containsExactly(139, 140, 143, 144, 149, 150, 158, 161, 162, 165, 166, 177, 479, 480, 504, 505, 532, 533);
 
         long requestId = 1;
-        for (MessageMethod method : battle) {
+        for (MessageMethod method : battleUplinks) {
             ch.writeInbound(request(requestId, method.messageId(), "battle"));
             expectRejected(ch, method.key(), requestId++, method.messageId());
         }
 
         ClientSession session = session();
-        assertThat(session.illegalPackets).as("合法协议号，不计非法包").isZero();
+        assertThat(session.illegalPackets).as("合法上行协议号，不计非法包").isZero();
         assertThat(ch.isOpen()).as("不断连").isTrue();
         assertThat(session.pending).as("不进待处理队列").isEmpty();
         assertThat(session.backendQueue).as("不进会话后端 lane").isEmpty();
@@ -92,8 +98,9 @@ class BattleUplinkRejectedTest {
         assertThat(login.calls).as("不转给 login").isEmpty();
         assertThat(friend.calls).as("不转给任何后端").isEmpty();
         assertThat(links.sent).as("不转给 scene").isEmpty();
-        assertThat(battleRejected()).as("18 个号各计一次 result=battle_rejected").hasSize(18)
-                .extracting(Counter::count).containsOnly(1.0);
+        assertThat(battleRejected()).hasSize(battle.size());
+        assertThat(battleUplinks).allSatisfy(m -> assertThat(rejected(m)).as(m.key()).isEqualTo(1.0));
+        assertThat(battlePushes).allSatisfy(m -> assertThat(rejected(m)).as(m.key()).isZero());
         assertThat(battleRejected()).extracting(c -> c.getId().getTag("route")).containsOnly(UNSUPPORTED);
         assertThat(requestCounters("unsupported")).as("6.2 的口径（缺省分支的 unsupported）不再出现").isEmpty();
         assertThat(disconnects()).isZero();
@@ -102,6 +109,15 @@ class BattleUplinkRejectedTest {
         ch.writeInbound(request(requestId, login48, "x"));
         assertThat(login.calls).as("同一连接上的正常请求照常转发").singleElement()
                 .satisfies(c -> assertThat(c.getMessageId()).isEqualTo(login48));
+
+        // 对照 L743（client-rpc-callback R4）：BattleClientPlayer 的 Notify* 推送号由客户端发起时静默丢弃并计非法包、绝不转发
+        EmbeddedChannel pushCh = verified(16, 50, Map.of("friend", friend));
+        for (MessageMethod push : battlePushes) {
+            pushCh.writeInbound(request(requestId++, push.messageId(), "push"));
+            assertThat((Object) pushCh.readOutbound()).as(push.key() + " PUSH 不回包").isNull();
+        }
+        assertThat(friend.calls).isEmpty();
+        assertThat(links.sent).isEmpty();
     }
 
     @Test
@@ -139,7 +155,7 @@ class BattleUplinkRejectedTest {
         assertThat((Object) ch.readOutbound()).isNull();
 
         long requestId = 10;
-        for (MessageMethod method : battle) {
+        for (MessageMethod method : battleUplinks) {
             ch.writeInbound(request(requestId, method.messageId(), "battle"));
             expectRejected(ch, method.key() + "（login 还没回来）", requestId++, method.messageId());
             assertThat(session.pending).as(method.key() + " 不进队列").hasSize(1)
@@ -147,7 +163,7 @@ class BattleUplinkRejectedTest {
         }
         assertThat(session.inFlight).isTrue();
         assertThat(login.calls).hasSize(1);
-        assertThat(battleRejected()).extracting(Counter::count).containsOnly(1.0).hasSize(18);
+        assertThat(battleUplinks).allSatisfy(m -> assertThat(rejected(m)).isEqualTo(1.0));
 
         // login 回来：先回它自己的应答，再轮到排队的 scene 请求（没进场景 → 带请求 id 的信封 1003，2026-10-15 起，原为 23 {1003}）；
         // 战斗拒绝不会再发第二遍
@@ -158,7 +174,7 @@ class BattleUplinkRejectedTest {
         assertThat(reply.getId()).isEqualTo(1);
         assertThat(reply.getSerializedMessage().toStringUtf8()).isEqualTo("login-resp");
         expectRejected(ch, "排队的 scene 请求（没进场景）", 2, listSkills);
-        assertThat(battleRejected()).extracting(Counter::count).containsOnly(1.0).hasSize(18);
+        assertThat(battleUplinks).allSatisfy(m -> assertThat(rejected(m)).isEqualTo(1.0));
         assertThat(ch.isOpen()).isTrue();
     }
 
@@ -174,7 +190,7 @@ class BattleUplinkRejectedTest {
         assertThat(ch.isOpen()).isTrue();
 
         long requestId = 10;
-        for (MessageMethod method : battle) {
+        for (MessageMethod method : battleUplinks) {
             ch.writeInbound(request(requestId, method.messageId(), "battle"));
             expectRejected(ch, method.key() + "（队列已满）", requestId++, method.messageId());
             assertThat(ch.isOpen()).as(method.key() + " 不触发溢出断连").isTrue();
@@ -184,7 +200,7 @@ class BattleUplinkRejectedTest {
         assertThat(session.illegalPackets).isZero();
         assertThat(disconnects()).isZero();
         assertThat(requestCounters("overflow")).isEmpty();
-        assertThat(battleRejected()).extracting(Counter::count).containsOnly(1.0).hasSize(18);
+        assertThat(battleUplinks).allSatisfy(m -> assertThat(rejected(m)).isEqualTo(1.0));
         assertThat(login.calls).hasSize(1);
 
         // 对照：队列确实是满的——再来一条普通请求就溢出断开
@@ -211,11 +227,11 @@ class BattleUplinkRejectedTest {
             ch.writeInbound(request(requestId, submit.messageId(), "action"));
             expectRejected(ch, "精确规则 " + submit.key(), requestId++, submit.messageId());
 
-            // 服务通配、全局规则：12 个号都命中，12 个号都仍由战斗闸先拒（不经热关停）
+            // 服务通配、全局规则：战斗上行号都命中，都仍由战斗闸先拒（不经热关停）
             for (String key : List.of("BattleClientPlayer/*", "*")) {
                 nanos.addAndGet(Duration.ofSeconds(1).toNanos());
                 killSwitch.setRules(Map.of(key, DENY));
-                for (MessageMethod method : battle) {
+                for (MessageMethod method : battleUplinks) {
                     assertThat(killSwitch.blocked(routes.clientRoute(method.messageId()).rpcPath()))
                             .as("规则 " + key + " 命中 " + method.key()).isPresent();
                     ch.writeInbound(request(requestId, method.messageId(), "battle"));
@@ -226,7 +242,7 @@ class BattleUplinkRejectedTest {
             assertThat(blocked).as("没有一条记成热关停短路").isEmpty();
             assertThat(requestCounters("killed")).isEmpty();
             assertThat(rejected(submit)).isEqualTo(3);
-            assertThat(battleRejected()).extracting(Counter::count).containsOnly(2.0, 3.0).hasSize(18);
+            assertThat(battleUplinks).allSatisfy(m -> assertThat(rejected(m)).isIn(2.0, 3.0));
             assertThat(session().illegalPackets).isZero();
 
             // 对照：全局规则还在，同一连接上的普通请求回的是带请求 id 的信封 1003，并记一次短路
@@ -257,7 +273,7 @@ class BattleUplinkRejectedTest {
         }
 
         long requestId = 1;
-        for (MessageMethod method : battle) {
+        for (MessageMethod method : battleUplinks) {
             ch.writeInbound(request(requestId, method.messageId(), "battle"));
             expectRejected(ch, method.key(), requestId++, method.messageId());
         }
@@ -266,7 +282,7 @@ class BattleUplinkRejectedTest {
         assertThat(session().backendQueue).isEmpty();
         assertThat(session().backendInFlight).isFalse();
         assertThat(requestCounters("forwarded")).isEmpty();
-        assertThat(battleRejected()).extracting(Counter::count).containsOnly(1.0).hasSize(18);
+        assertThat(battleUplinks).allSatisfy(m -> assertThat(rejected(m)).isEqualTo(1.0));
     }
 
     @Test
@@ -284,7 +300,7 @@ class BattleUplinkRejectedTest {
         assertThat(session().sceneNodeId).isEqualTo(7);
 
         long requestId = 10;
-        for (MessageMethod method : battle) {
+        for (MessageMethod method : battleUplinks) {
             ch.writeInbound(request(requestId, method.messageId(), "battle"));
             expectRejected(ch, method.key(), requestId++, method.messageId());
         }
@@ -358,7 +374,7 @@ class BattleUplinkRejectedTest {
         EmbeddedChannel ch = new EmbeddedChannel(
                 new ClientChannelHandler(registry, dispatcher(maxPending, illegalThreshold, backends)));
         ByteString payload = GateTokenPayload.newBuilder().setGateNodeId(GATE_NODE).setZoneId(ZONE)
-                .setExpireTimestamp(NOW + 600).build().toByteString();
+                .setExpireTimestamp(nextExpire++).build().toByteString();
         ch.writeInbound(ClientTokenVerifyRequest.newBuilder().setPayload(payload).setSignature(tokens.sign(payload)).build());
         assertThat(((ClientTokenVerifyResponse) ch.readOutbound()).getSuccess()).isTrue();
         return ch;

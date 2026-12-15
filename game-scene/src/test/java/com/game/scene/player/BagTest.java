@@ -73,7 +73,7 @@ class BagTest {
         assertThat(bag.itemCount()).isEqualTo(10);
 
         AddResult full = add(bag, 1, 1);
-        assertThat(full.tip()).isEqualTo(6006);
+        assertThat(full.tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(full.written()).isEmpty();
         assertThat(bag.itemCount()).isEqualTo(10);
     }
@@ -83,11 +83,11 @@ class BagTest {
         Bag bag = new Bag(BagType.INVENTORY, 10);
         assertThat(add(bag, 10, 9990).ok()).isTrue();
         assertThat(sizesBySlot(bag)).hasSize(10).containsOnly(999L);
-        assertThat(add(bag, 10, 1).tip()).isEqualTo(6006);
+        assertThat(add(bag, 10, 1).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(bag.total(10)).isEqualTo(9990);
 
         Bag empty = new Bag(BagType.INVENTORY, 10);
-        assertThat(add(empty, 10, 9991).tip()).isEqualTo(6006);
+        assertThat(add(empty, 10, 9991).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(empty.itemCount()).isZero();
         assertThat(add(empty, 10, 1000).ok()).isTrue();
         assertThat(empty.itemCount()).as("max+1 占两格").isEqualTo(2);
@@ -101,7 +101,7 @@ class BagTest {
             long n = i % 2 == 0 ? 1 : 2;
             AddResult result = add(bag, 9, n);
             if (!result.ok()) {
-                assertThat(result.tip()).isEqualTo(6006);
+                assertThat(result.tip()).isEqualTo(Bag.NO_SPACE);
                 break;
             }
             total += n;
@@ -138,22 +138,22 @@ class BagTest {
         assertThat(add(edge, counts(10, 998 + 9 * 999L)).ok()).isTrue();
         Bag over = new Bag(BagType.INVENTORY, 10);
         add(over, 10, 1);
-        assertThat(add(over, counts(10, 998 + 9 * 999L + 1)).tip()).isEqualTo(6006);
+        assertThat(add(over, counts(10, 998 + 9 * 999L + 1)).tip()).isEqualTo(Bag.NO_SPACE);
 
         Bag mixed = new Bag(BagType.INVENTORY, 10);
         add(mixed, 10, 1);
-        assertThat(add(mixed, counts(1, 9, 10, 1997)).tip()).isEqualTo(6006);
+        assertThat(add(mixed, counts(1, 9, 10, 1997)).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(add(mixed, counts(1, 9, 10, 998)).ok()).isTrue();
     }
 
     @Test
     void 不同的不可叠加配置一起占格_满堆没有空位() {
         assertThat(add(new Bag(BagType.INVENTORY, 10), counts(1, 4, 2, 6)).ok()).isTrue();
-        assertThat(add(new Bag(BagType.INVENTORY, 10), counts(1, 5, 2, 6)).tip()).isEqualTo(6006);
+        assertThat(add(new Bag(BagType.INVENTORY, 10), counts(1, 5, 2, 6)).tip()).isEqualTo(Bag.NO_SPACE);
 
         Bag bag = new Bag(BagType.INVENTORY, 10);
         add(bag, 10, 999);
-        assertThat(add(bag, 10, 8992).tip()).isEqualTo(6006);
+        assertThat(add(bag, 10, 8992).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(add(bag, 10, 8991).ok()).isTrue();
     }
 
@@ -256,7 +256,7 @@ class BagTest {
         Bag bag = new Bag(BagType.INVENTORY, 1);
         add(bag, 1, 1);
         AddResult result = add(bag, 2, 1);
-        assertThat(result.tip()).isEqualTo(6006);
+        assertThat(result.tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(result.evicted()).isEmpty();
         assertThat(bag.itemCount()).isEqualTo(1);
     }
@@ -271,7 +271,7 @@ class BagTest {
         AddResult result = add(bag, 2, 1);
 
         assertThat(result.ok()).isFalse();
-        assertThat(result.tip()).isEqualTo(6006);
+        assertThat(result.tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(result.evicted()).isEmpty();
         assertThat(bag.itemCount()).isEqualTo(3);
         assertThat(bag.item(a)).isNotNull();
@@ -284,7 +284,7 @@ class BagTest {
         Bag bag = new Bag(BagType.TEMPORARY, 2);
         add(bag, 1, 1);
         AddResult result = add(bag, 2, 3);
-        assertThat(result.tip()).isEqualTo(6006);
+        assertThat(result.tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(result.evicted()).isEmpty();
         assertThat(bag.itemCount()).isEqualTo(1);
     }
@@ -296,7 +296,7 @@ class BagTest {
         add(bag, 1, 1);
 
         // 9 的 maxStack=2：补 1 个可并入现有未满堆；补 3 个需要额外槽，整批拒绝且旧物保留
-        assertThat(add(bag, 9, 3).tip()).isEqualTo(6006);
+        assertThat(add(bag, 9, 3).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(bag.total(9)).isEqualTo(1);
         assertThat(bag.total(1)).isEqualTo(1);
 
@@ -326,29 +326,29 @@ class BagTest {
         long second = add(bag, 1, 1).written().get(0).guids().get(0);
         assertThat(bag.item(first).slot()).isZero();
         assertThat(bag.item(second).slot()).isEqualTo(1);
-        assertThat(add(bag, 1, 1).tip()).isEqualTo(6006);
+        assertThat(add(bag, 1, 1).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(bag.itemCount()).isEqualTo(2);
     }
 
     @Test
     void 部位预算整批算_零写入() {
-        assertThat(add(new Bag(BagType.EQUIPMENT, 10), 1, 3).tip()).isEqualTo(6006);
+        assertThat(add(new Bag(BagType.EQUIPMENT, 10), 1, 3).tip()).isEqualTo(Bag.NO_SPACE);
         Bag bag = new Bag(BagType.EQUIPMENT, 10);
-        assertThat(add(bag, counts(1, 2, 2, 1)).tip()).isEqualTo(6006);
+        assertThat(add(bag, counts(1, 2, 2, 1)).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(bag.itemCount()).isZero();
         assertThat(add(bag, counts(1, 1, 2, 1)).ok()).isTrue();
         assertThat(configsBySlot(bag)).containsExactly(1, 2);
 
         Bag worn = new Bag(BagType.EQUIPMENT, 10);
         add(worn, 1, 1);
-        assertThat(add(worn, 1, 2).tip()).isEqualTo(6006);
+        assertThat(add(worn, 1, 2).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(add(worn, 1, 1).ok()).isTrue();
     }
 
     @Test
     void 部位为0的物品进不了装备栏_扁平包不看部位() {
         Bag equipment = new Bag(BagType.EQUIPMENT, 10);
-        assertThat(add(equipment, 10, 1).tip()).isEqualTo(6006);
+        assertThat(add(equipment, 10, 1).tip()).isEqualTo(Bag.NO_SPACE);
         assertThat(equipment.itemCount()).isZero();
         assertThat(add(equipment, counts(3, 1, 12345, 1)).tip()).as("查表先于部位判定（同基线）").isEqualTo(1001);
         assertThat(add(equipment, counts(3, 1, TestCatalog.ZERO_STACK, 1)).tip()).isEqualTo(1002);
@@ -361,7 +361,7 @@ class BagTest {
     @Test
     void 槽号不小于容量的槽用不上() {
         Bag bag = new Bag(BagType.EQUIPMENT, 10);
-        assertThat(add(bag, TestCatalog.FAR_SLOT_ITEM, 1).tip()).isEqualTo(6006);
+        assertThat(add(bag, TestCatalog.FAR_SLOT_ITEM, 1).tip()).isEqualTo(Bag.NO_SPACE);
         Bag wide = new Bag(BagType.EQUIPMENT, 20);
         assertThat(add(wide, TestCatalog.FAR_SLOT_ITEM, 1).ok()).isTrue();
         assertThat(wide.items().get(0).slot()).isEqualTo(TestCatalog.FAR_SLOT);

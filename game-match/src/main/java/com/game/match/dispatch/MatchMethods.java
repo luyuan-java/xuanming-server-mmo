@@ -70,6 +70,8 @@ public final class MatchMethods {
     /** 全服赛季战队锦标赛《群仙问道赛》V4 BO3灵脉禁选与本季名局录。 */
     public static final String BAN_TOURNAMENT_LEYLINE = "BanTournamentLeyline";
     public static final String GET_TOURNAMENT_HIGHLIGHTS = "GetTournamentHighlights";
+    /** 《群仙问道赛》开发期 GM：把当前赛季推进到下一阶段（仅 dev/test 模式放行）。 */
+    public static final String GM_ADVANCE_TOURNAMENT_STAGE = "GmAdvanceTournamentStage";
     /** 江湖恩怨与天墉生死状一期(548..554)。 */
     public static final String CREATE_JIANGHU_DUEL_INVITE = "CreateJianghuDuelInvite";
     public static final String CONFIRM_JIANGHU_DUEL_MEMBER = "ConfirmJianghuDuelMember";
@@ -106,7 +108,7 @@ public final class MatchMethods {
             START_TOURNAMENT_MATCH, CHEER_TOURNAMENT_SQUAD, CLAIM_TOURNAMENT_REWARD,
             SEND_TOURNAMENT_SPECTATE_CHEER, GET_TOURNAMENT_SPECTATE_CHEER,
             UPDATE_TOURNAMENT_SQUAD_EMBLEM, START_TOURNAMENT_WARMUP, PREDICT_TOURNAMENT_MATCH, GET_TOURNAMENT_PREDICTION_BOARD,
-            BAN_TOURNAMENT_LEYLINE, GET_TOURNAMENT_HIGHLIGHTS,
+            BAN_TOURNAMENT_LEYLINE, GET_TOURNAMENT_HIGHLIGHTS, GM_ADVANCE_TOURNAMENT_STAGE,
             CREATE_JIANGHU_DUEL_INVITE, CONFIRM_JIANGHU_DUEL_MEMBER, RESPOND_JIANGHU_DUEL_INVITE,
             LIST_JIANGHU_GRUDGES, DISMISS_JIANGHU_GRUDGE, NOTIFY_JIANGHU_DUEL_INVITE, NOTIFY_JIANGHU_DUEL_STATUS,
             CREATE_TRIAL_CHALLENGE_CARD, GET_TRIAL_CHALLENGE_CARD, GET_SHARED_TRIAL_REPLAY,

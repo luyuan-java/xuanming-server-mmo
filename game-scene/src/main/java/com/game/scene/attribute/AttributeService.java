@@ -557,7 +557,6 @@ public final class AttributeService {
             long used = scheme != null ? usedPoints(scheme, pool.getId()) : 0;
             panel.addPools(AttributePoolInfo.newBuilder()
                     .setPoolId(pool.getId())
-                    .setName(pool.getName())
                     .setTotal((int) total)
                     .setRemaining((int) (total > used ? total - used : 0))
                     .setDimensionCap(pool.getDimensionCap())
@@ -570,8 +569,6 @@ public final class AttributeService {
             AttributeDimensionInfo.Builder info = AttributeDimensionInfo.newBuilder()
                     .setDimensionId(dimension.getId())
                     .setPoolId(dimension.getPoolId())
-                    .setName(dimension.getName())
-                    .setDesc(dimension.getDesc())
                     .setAllocated((int) allocated)
                     .setBonus((int) Math.min(0xffff_ffffL, attributes.equipment().primary(dimension.getId())))
                     .setValue(com.game.scene.equip.EquipmentRules.add(Integer.toUnsignedLong(dimension.getBasePerLevel()) * level + allocated,
@@ -611,7 +608,7 @@ public final class AttributeService {
                     long base = classRow == null ? 0 : (id == 1 || id == 2) ? classRow.getInitCritchance()
                             : (id == 14 || id == 15) ? classRow.getInitResistance() : 0;
                     long total = com.game.scene.equip.EquipmentRules.add(value, base < 0 ? Long.MAX_VALUE : base);
-                    panel.addCombat(com.game.proto.CombatAttributeInfo.newBuilder().setCombatId(id).setName(a.getName())
+                    panel.addCombat(com.game.proto.CombatAttributeInfo.newBuilder().setCombatId(id)
                             .setValue(a.getPercent() != 0 ? Math.min(100, total) : total)
                             .setPercent(a.getPercent() != 0).setSort(a.getSort()));
                 });

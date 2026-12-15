@@ -337,8 +337,7 @@ class WantedSkillBookTest {
         assertThat(resp.getErrorMessage().getId()).isZero();
         assertThat(resp.getOrdersCount()).isEqualTo(1);
         assertThat(resp.getOrders(0).getOrderId()).isEqualTo("201");
-        assertThat(resp.getOrders(0).getSkillName()).isEqualTo("青木回春诀");
-        assertThat(resp.getOrders(0).getScrollName()).isEqualTo("五行本源卷");
+        assertThat(resp.getOrders(0).getSkillTableId()).isEqualTo(5001);
         assertThat(resp.getOrders(0).getIsMine()).isTrue();
         // 扫满 limit=2 行，next_cursor 指向末行 (1000:202)
         assertThat(resp.getNextCursor()).isEqualTo("1000:202");

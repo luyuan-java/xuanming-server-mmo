@@ -876,7 +876,6 @@ public final class TacticalPuzzleStore {
                 .setTotalClearedCount(cleared)
                 .setTotalLikesReceived(likesReceived)
                 .setHonorTier(honor.tier())
-                .setHonorTitle(honor.title())
                 .build();
     }
 

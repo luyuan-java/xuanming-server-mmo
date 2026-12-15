@@ -127,7 +127,7 @@ public final class AccountDeletionService implements SmartLifecycle {
         } catch (RuntimeException e) {
             log.error("[account-deletion] request failed account={} err={}", maskAccount(account), e.toString());
             countRequest("error");
-            return tipReply(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return tipReply(LoginErrorTip.login_error.kLoginAccountDeletionBusy_VALUE);
         }
         AccountDeletionResponse reply = toProtoReply(outcome);
         countRequest(outcomeLabel(outcome.status()));
@@ -157,7 +157,7 @@ public final class AccountDeletionService implements SmartLifecycle {
             outcome = store.cancelAccountDeletion(account);
         } catch (RuntimeException e) {
             log.error("[account-deletion] cancel failed account={} err={}", maskAccount(account), e.toString());
-            return tipReply(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE);
+            return tipReply(LoginErrorTip.login_error.kLoginAccountDeletionBusy_VALUE);
         }
         if (outcome.status() == AccountDeletionStatus.OK) {
             log.info("[account-deletion] cancelled or idle account={}", maskAccount(account));
@@ -326,7 +326,7 @@ public final class AccountDeletionService implements SmartLifecycle {
                 }
             }
             case TOO_LATE -> b.setErrorMessage(Tips.of(LoginErrorTip.login_error.kLoginAccountDeletionInProgress_VALUE));
-            case RETRY -> b.setErrorMessage(Tips.of(LoginErrorTip.login_error.kLoginDataSerializeFailed_VALUE));
+            case RETRY -> b.setErrorMessage(Tips.of(LoginErrorTip.login_error.kLoginAccountDeletionBusy_VALUE));
         }
         return b.build();
     }

@@ -251,8 +251,6 @@ public final class MysteryMerchantService {
                     .setGoodsId(g.goodsId())
                     .setItemConfigId(g.itemConfigId())
                     .setItemCount(g.itemCount())
-                    .setName(g.name())
-                    .setDescription(g.description())
                     .setIconKey(g.iconKey())
                     .setCurrencyType(g.currencyType())
                     .setOriginalPrice(g.originalPrice())

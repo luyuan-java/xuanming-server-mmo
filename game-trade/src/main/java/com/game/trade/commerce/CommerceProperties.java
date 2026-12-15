@@ -134,7 +134,6 @@ public record CommerceProperties(
                                 .setMarketId(1)
                                 .setItemConfigId(m.itemConfigId())
                                 .setCurrencyType(m.currencyType())
-                                .setTitle(m.title())
                                 .build())
                         .toList());
     }

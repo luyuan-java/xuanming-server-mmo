@@ -545,7 +545,11 @@ public final class BagService {
             return new ExpandWarehouseOutcome(0, true, check.record().getBagExpandNewCapacity(),
                     check.record().getBagExpandSpentDiamond(), false);
         }
-        if (!writable(player) || player.inBattle() || currency == null) {
+        if (!writable(player) || currency == null) {
+            return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
+        }
+        if (player.inBattle()) {
+            battleGateRejected();
             return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
         }
         Bag warehouse = player.bags().bag(BagType.WAREHOUSE);
