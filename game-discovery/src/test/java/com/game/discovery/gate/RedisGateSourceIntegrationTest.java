@@ -77,7 +77,7 @@ class RedisGateSourceIntegrationTest {
         directory.publish(zone, 1, gate(1, "10.9.0.1", 11000, 0, 1_000L), Duration.ofSeconds(30));
         directory.publish(zone, 2, gate(2, "10.9.0.1", 11000, 40, 2_000L), Duration.ofSeconds(30));
         directory.publish(zone, 3, gate(3, "10.9.0.3", 11000, 60, 500L), Duration.ofSeconds(30));
-        RedisGateSource source = new RedisGateSource(redis, redisKeys);
+        RedisGateSource source = new RedisGateSource(redis, redisKeys, Duration.ZERO);
 
         List<GateNodeInfo> listed = source.listGates(zone);
         assertThat(listed).extracting(GateNodeInfo::getNodeId).containsExactlyInAnyOrder(1, 2, 3);

@@ -193,7 +193,11 @@ public class GuildWarStore {
 
     /** 幂等建表（MySQL / H2 通用 DDL，顺序即表间锁序 13..19）。 */
     public void ensureSchema() throws SQLException {
-        try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+        try (Connection c = dataSource.getConnection()) {
+            if (schemaReady(c)) {
+                return;
+            }
+            try (Statement st = c.createStatement()) {
             st.execute("""
                     CREATE TABLE IF NOT EXISTS guild_war_leyline (
                       zone_id INT NOT NULL,
@@ -384,7 +388,34 @@ public class GuildWarStore {
                       PRIMARY KEY (feud_id)
                     )
                     """);
+            }
         }
+    }
+
+    /** 只读探针：预建表全部就绪（含 escrow_guild_funds）时跳过 DDL，避免受管权威连接在正常启动期执行 CREATE/ALTER。 */
+    private static boolean schemaReady(Connection c) {
+        String[] probes = {
+                "SELECT 1 FROM guild_war_leyline WHERE 1=0",
+                "SELECT 1 FROM guild_war_garrison WHERE 1=0",
+                "SELECT 1 FROM guild_war_weekly_progress WHERE 1=0",
+                "SELECT 1 FROM guild_war_player_state WHERE 1=0",
+                "SELECT escrow_guild_funds FROM guild_war_bounty WHERE 1=0",
+                "SELECT 1 FROM guild_war_credit_owed WHERE 1=0",
+                "SELECT 1 FROM guild_war_battle WHERE 1=0",
+                "SELECT 1 FROM guild_war_rivalry WHERE 1=0",
+                "SELECT 1 FROM guild_war_feud WHERE 1=0"
+        };
+        for (String sql : probes) {
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+                if (rs == null) {
+                    return false;
+                }
+                rs.next();
+            } catch (SQLException missing) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public void ensureZoneLeylines(int zoneId, long nowMs) throws SQLException {

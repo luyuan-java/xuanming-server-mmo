@@ -101,12 +101,16 @@ public final class GuildJianghuGrudgeService {
                 Objects.requireNonNull(memberLookup, "帮派恩怨墙成员查询未装配"));
     }
 
-    /** 幂等建表（锁序位置 20 / 21 / 23，与 Go proto/guild/guild_db.proto 列名主键完全一致）。 */
+    /** 幂等建表（锁序位置 20 / 21 / 23，与 Go proto/guild/guild_db.proto 列名主键完全一致）；预建就绪时只读跳过 DDL。 */
     public void ensureSchema() throws SQLException {
         if (dataSource == null) {
             return;
         }
-        try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+        try (Connection c = dataSource.getConnection()) {
+            if (schemaReady(c)) {
+                return;
+            }
+            try (Statement st = c.createStatement()) {
             st.execute("""
                     CREATE TABLE IF NOT EXISTS guild_jianghu_rival_summary (
                       guild_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
@@ -152,7 +156,27 @@ public final class GuildJianghuGrudgeService {
                       PRIMARY KEY (battle_id)
                     )
                     """);
+            }
         }
+    }
+
+    private static boolean schemaReady(Connection c) {
+        String[] probes = {
+                "SELECT 1 FROM guild_jianghu_rival_summary WHERE 1=0",
+                "SELECT 1 FROM guild_jianghu_grudge_record WHERE 1=0",
+                "SELECT 1 FROM guild_jianghu_grudge_applied WHERE 1=0"
+        };
+        for (String sql : probes) {
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+                if (rs == null) {
+                    return false;
+                }
+                rs.next();
+            } catch (SQLException missing) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 幂等入账两帮纯同帮生死状战果；重复 battle_id、散人混编、同帮切磋或 VOID/0 回合局均忽略并返回 false。 */

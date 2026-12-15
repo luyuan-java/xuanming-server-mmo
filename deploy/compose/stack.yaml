@@ -13,6 +13,25 @@ x-java: &java
   mem_limit: 768m
   cpus: 2.0
   security_opt: ["no-new-privileges:true"]
+x-db-java: &db-java
+  init: false
+  restart: "no"
+  stop_grace_period: 60s
+  mem_limit: 768m
+  cpus: 2.0
+  security_opt: ["no-new-privileges:true"]
+  volumes:
+    - sql-boot:/boot:ro
+  entrypoint:
+    - bash
+    - -ec
+    - |
+      mkdir -p -m 700 /tmp/sql-consume
+      export MMORPG_SQL_WRITER_GRANT_FILE=/boot/grant/grant.json
+      export MMORPG_SQL_WRITER_GRANT_SHA256="$$(tr -d '\r\n' < /boot/grant/grant.json.sha256)"
+      export MMORPG_SQL_WRITER_CONSUME_DIR=/tmp/sql-consume
+      exec java -jar /app/app.jar "$$@"
+    - --
 x-common-env: &common-env
   GAME_NAMESPACE: "${GAME_NAMESPACE:?必须显式设置部署命名空间}"
   GAME_RUN_MODE: "dev"
@@ -26,6 +45,10 @@ x-db-env: &db-env
   SPRING_DATASOURCE_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000&useAffectedRows=true"
   SPRING_DATASOURCE_USERNAME: "${GAME_NAMESPACE:?}_app"
   SPRING_DATASOURCE_PASSWORD: "${GAME_MYSQL_PASSWORD:?}"
+  MMORPG_SQL_USERNAME: "${GAME_NAMESPACE:?}_app"
+  MMORPG_SQL_PASSWORD: "${GAME_MYSQL_PASSWORD:?}"
+  MMORPG_SQL_DEPLOYMENT_ID: "dev-${GAME_NAMESPACE:?}"
+  MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256: "${GAME_SQL_PHYSICAL_AUTHORITY_SHA256:?}"
 x-health: &health
   interval: 5s
   timeout: 5s
@@ -35,21 +58,52 @@ x-health: &health
 services:
   route-init:
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-data:${GAME_IMAGE_TAG:?}
-    entrypoint: ["java", "-cp", "/app/app.jar:/app/lib/*", "com.game.data.tools.InitializeRouteAuthority"]
-    command: ["--initialize-from-sql-player", "--generation", "${GAME_ROUTE_GENERATION:?必须保存独立路由世代UUID}", "--zones", "${GAME_INITIAL_ZONES:-1}", "--expect-database", "${GAME_NAMESPACE:?}"]
+    user: "0:0"
+    entrypoint: ["bash", "/route-init.sh"]
     environment:
       GAME_NAMESPACE: ${GAME_NAMESPACE:?}
-      GAME_MYSQL_USER: ${GAME_NAMESPACE:?}_app
-      GAME_MYSQL_PASSWORD: ${GAME_MYSQL_PASSWORD:?}
-      GAME_ROUTE_INIT_JDBC: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000"
+      GAME_ROUTE_GENERATION: "${GAME_ROUTE_GENERATION:?必须保存独立路由世代UUID}"
+      GAME_INITIAL_ZONES: "${GAME_INITIAL_ZONES:-1}"
+      MMORPG_SQL_SCHEMA_JDBC_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
+      MMORPG_SQL_SCHEMA_USER: "${GAME_NAMESPACE:?}_sc"
+      MMORPG_SQL_SCHEMA_PASSWORD: "${GAME_SQL_SCHEMA_PASSWORD:?}"
+      MMORPG_SQL_SCHEMA_PRINCIPAL: "${GAME_NAMESPACE:?}_sc@%"
+      MMORPG_SQL_OPERATOR_JDBC_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
+      MMORPG_SQL_OPERATOR_USER: "${GAME_NAMESPACE:?}_op"
+      MMORPG_SQL_OPERATOR_PASSWORD: "${GAME_SQL_OPERATOR_PASSWORD:?}"
+      MMORPG_SQL_OPERATOR_PRINCIPAL: "${GAME_NAMESPACE:?}_op@%"
+      MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256: "${GAME_SQL_PHYSICAL_AUTHORITY_SHA256:?}"
       JDK_JAVA_OPTIONS: "-Xms32m -Xmx128m -XX:+ExitOnOutOfMemoryError"
+    volumes:
+      - sql-boot:/boot
+      - ./tidb/route-init.sh:/route-init.sh:ro
+      - ../../game-common/src/main/resources/db/game-route-authority-schema.sql:/route-schema.sql:ro
+      - ../../game-player-store/src/main/resources/db/game-player-schema.sql:/player-schema.sql:ro
     depends_on:
       tidb-init: {condition: service_completed_successfully}
     mem_limit: 256m
     restart: "no"
 
+  tidb-schema-init:
+    image: mysql:8.4.11@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242
+    entrypoint: ["bash", "/post-init.sh"]
+    environment:
+      GAME_NAMESPACE: ${GAME_NAMESPACE:?}
+    volumes:
+      - ./tidb/post-init.sh:/post-init.sh:ro
+      - ./tidb/stack-tables.sql:/stack-tables.sql:ro
+      - ../../game-mall/src/main/resources/db/migration/V1__official_sku.sql:/mall-fresh-install.sql:ro
+      - ../../game-chat/src/main/resources/db/chat-authority.sql:/chat-schema.sql:ro
+      - ../../game-data/src/main/resources/db/game-data-schema.sql:/data-schema.sql:ro
+      - ../../game-gateway-store/src/main/resources/db/game-gateway-schema.sql:/gateway-schema.sql:ro
+      - ../../game-gm-admin/src/main/resources/db/gm-schema.sql:/gm-schema.sql:ro
+      - ../../game-payment/src/main/resources/db/payment-authority.sql:/payment-schema.sql:ro
+    depends_on:
+      route-init: {condition: service_completed_successfully}
+    restart: "no"
+
   game-scene-manager:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-scene-manager:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -64,7 +118,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_GATE_TOKEN_SECRET: "${GAME_GATE_TOKEN_SECRET:?缺少 GAME_GATE_TOKEN_SECRET}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
     healthcheck:
@@ -92,7 +146,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18119/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-content-guard/20919'"]
 
   game-login:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-login:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -111,7 +165,7 @@ services:
       GAME_LOGIN_CONTENT_GUARD_ENABLED: "true"
       GAME_LOGIN_MODE: "dev"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-scene-manager: {condition: service_healthy}
@@ -121,7 +175,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18101/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-login/20881'"]
 
   game-friend:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-friend:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -136,7 +190,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_FRIEND_REQUIRETIDB: "true"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -145,7 +199,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18107/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-friend/20883'"]
 
   game-chat:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-chat:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -161,7 +215,7 @@ services:
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_CHAT_CONTENT_GUARD_ENABLED: "true"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -171,7 +225,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18108/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-chat/20884'"]
 
   game-mail:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-mail:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -188,7 +242,7 @@ services:
       MAIL_PRODUCER_SECRET_RANK: "${MAIL_PRODUCER_SECRET_RANK:?缺少 MAIL_PRODUCER_SECRET_RANK}"
       GAME_ASSET_OP_SECRET_MAIL: "${GAME_ASSET_OP_SECRET_MAIL:?缺少 GAME_ASSET_OP_SECRET_MAIL}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -197,7 +251,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18116/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-mail/20916'"]
 
   game-rank:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-rank:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -214,7 +268,7 @@ services:
       GAME_RANK_MAILURL: "tri://game-mail:20916"
       MAIL_PRODUCER_SECRET_RANK: "${MAIL_PRODUCER_SECRET_RANK:?缺少 MAIL_PRODUCER_SECRET_RANK}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-mail: {condition: service_healthy}
@@ -223,7 +277,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18117/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-rank/20917'"]
 
   game-match:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-match:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -249,7 +303,7 @@ services:
       GAME_MATCH_CHAT_ENABLED: "true"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-rank: {condition: service_healthy}
@@ -261,7 +315,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18113/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-match/20888'"]
 
   game-team:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-team:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -276,7 +330,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-match: {condition: service_healthy}
@@ -285,7 +339,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18109/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-team/20885'"]
 
   game-guild:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-guild:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -303,7 +357,7 @@ services:
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_GUILD_CONTENT_GUARD_ENABLED: "true"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-match: {condition: service_healthy}
@@ -313,7 +367,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18110/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-guild/20886'"]
 
   game-mall:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-mall:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -331,7 +385,7 @@ services:
       GAME_MALL_ADMIN_SECRET: "${GAME_MALL_ADMIN_SECRET:?缺少 GAME_MALL_ADMIN_SECRET}"
       GAME_MALL_BIND_ADDRESS: "0.0.0.0"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -340,7 +394,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18121/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-mall/18120'"]
 
   game-payment:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-payment:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -358,7 +412,7 @@ services:
       GAME_DUBBO_LOGINURL: "tri://game-login:20881"
       GAME_PAYMENT_NOTIFY_ADDRESS: "0.0.0.0"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -368,7 +422,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18125/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-payment/20920'"]
 
   game-trade:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-trade:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -392,7 +446,7 @@ services:
       GAME_TRADE_CONTENT_GUARD_ENABLED: "true"
       GAME_ASSET_OP_SECRET_TRADE: "${GAME_ASSET_OP_SECRET_TRADE:?缺少 GAME_ASSET_OP_SECRET_TRADE}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -403,7 +457,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18111/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-trade/20887'"]
 
   game-data:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-data:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -422,7 +476,7 @@ services:
       GAME_DUBBO_GUILD_URL: "tri://game-guild:20886"
       GAME_DATA_MALL_ADMIN_URL: "http://game-mall:18120"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-guild: {condition: service_healthy}
@@ -432,7 +486,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18106/actuator/health/readiness > /dev/null"]
 
   game-gm-admin:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-gm-admin:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -453,7 +507,7 @@ services:
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
       MAIL_PRODUCER_SECRET_ADMIN: "${MAIL_PRODUCER_SECRET_ADMIN:?缺少 MAIL_PRODUCER_SECRET_ADMIN}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       game-data: {condition: service_healthy}
       game-mail: {condition: service_healthy}
@@ -463,7 +517,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18129/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-gm-admin/18128'"]
 
   game-inbox:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-inbox:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -478,7 +532,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       MMORPG_INTERNAL_SECRET_SCENE: "${MMORPG_INTERNAL_SECRET_SCENE:?缺少 MMORPG_INTERNAL_SECRET_SCENE}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -487,7 +541,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18118/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-inbox/20918'"]
 
   game-scene:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-scene:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -513,7 +567,7 @@ services:
       GAME_SCENE_CONTENT_GUARD_ENABLED: "true"
       GAME_ASSET_OP_SECRET_TRADE: "${GAME_ASSET_OP_SECRET_TRADE:?缺少 GAME_ASSET_OP_SECRET_TRADE}"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-scene-manager: {condition: service_healthy}
@@ -544,7 +598,7 @@ services:
       GAME_BATTLE_CLIENT_ADVERTISE_HOST: "${GAME_BATTLE_CLIENT_ADVERTISE_HOST:-game-battle}"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-match: {condition: service_healthy}
@@ -582,7 +636,7 @@ services:
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
       GAME_DUBBO_PAYMENTURL: "tri://game-payment:20920"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -602,7 +656,7 @@ services:
     ports: ["127.0.0.1:${GAME_GATE_HOST_PORT:-11000}:11000"]
 
   game-gateway:
-    <<: *java
+    <<: *db-java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-gateway:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -618,7 +672,7 @@ services:
       GAME_GATE_TOKEN_SECRET: "${GAME_GATE_TOKEN_SECRET:?缺少 GAME_GATE_TOKEN_SECRET}"
       GAME_DUBBO_LOGINURL: "tri://game-login:20881"
     depends_on:
-      route-init: {condition: service_completed_successfully}
+      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -646,3 +700,6 @@ services:
     command: ["smoke", "--gateway", "http://game-gateway:18081"]
     mem_limit: 512m
     restart: "no"
+
+volumes:
+  sql-boot: {}

@@ -865,7 +865,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
         if(normalized.startsWith("\uFEFF"))throw new SQLException("固定player DDL不接受UTF8 BOM");
         normalized=normalized.replace("\r\n","\n");
         if(normalized.indexOf('\r')>=0)throw new SQLException("固定player DDL含裸CR");
-        if(!HexFormat.of().formatHex(sha(normalized.getBytes(StandardCharsets.UTF_8))).equalsIgnoreCase("7ECA35D7CC982A9FC705E8D9A8A2C5161E2A09AE71CFB803E5DAF869197B6534"))throw new SQLException("本批正式player DDL规范化SHA不符");
+        if(!HexFormat.of().formatHex(sha(normalized.getBytes(StandardCharsets.UTF_8))).equalsIgnoreCase("C565C07C6FA0D28834B5D00F0084BBEAE30F1F12114C4DC3A99868A0AD285B00"))throw new SQLException("本批正式player DDL规范化SHA不符");
         // 仅CRLF转LF后的摘要和格式先验完成后才进入构造器；不重读或接受任意路径。
         return parseFixedPlayerSchema(normalized);
     }
@@ -893,7 +893,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
             if(!Character.isWhitespace(ch))lineBlank=false;sql.append(ch);
         }
         if(quoted||!sql.toString().isBlank())throw new SQLException("固定player DDL含未闭合字符串或缺分号语句");
-        var tables=List.of("account","player","player_trade_freeze","player_trade_drain","player_trade_transfer","player_state","player_final_save","player_trade_admission_recovery");
+        var tables=List.of("account","account_role_tradable_quota","account_deletion_receipt","account_channel_identity","player","player_trade_freeze","player_trade_drain","player_trade_transfer","player_state","player_final_save","player_trade_admission_recovery","player_name_hold","player_audit_outbox");
         if(statements.size()!=tables.size())throw new SQLException("固定player DDL表语句数量不符");
         for(int index=0;index<tables.size();index++)if(!statements.get(index).matches("(?s)CREATE TABLE IF NOT EXISTS "+tables.get(index)+" \\(.*\\) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_bin"))throw new SQLException("固定player DDL含未知表或语句格式");
         return List.copyOf(statements);

@@ -1,5 +1,5 @@
 # TiDB 8.5.8 开发夹具（含事务 DML 超时变量 tidb_dml_max_execution_time）。单 PD / TiKV 不提供故障耐久验收。
-# 不发布 SQL 端口；由 tidb-init 完成真实 SQL 就绪检查与部署命名空间初始化。
+# 不发布 SQL 端口；由 tidb-init 完成真实 SQL 就绪检查与空库/三权账号初始化。
 services:
   pd:
     image: pingcap/pd:v8.5.8@sha256:424e896800e42e1b7eb585b604c8daa3454110d0f0df5ab41f7c5f49164d3aef
@@ -21,11 +21,10 @@ services:
     environment:
       GAME_NAMESPACE: ${GAME_NAMESPACE:?必须显式设置部署命名空间}
       GAME_MYSQL_PASSWORD: ${GAME_MYSQL_PASSWORD:?必须设置独立数据库口令}
+      GAME_SQL_SCHEMA_PASSWORD: ${GAME_SQL_SCHEMA_PASSWORD:?必须设置独立schema主体口令}
+      GAME_SQL_OPERATOR_PASSWORD: ${GAME_SQL_OPERATOR_PASSWORD:?必须设置独立operator主体口令}
     volumes:
       - ./tidb/init.sh:/init-tidb.sh:ro
-      - ../../game-mall/src/main/resources/db/migration/V1__official_sku.sql:/mall-fresh-install.sql:ro
-      - ../../game-common/src/main/resources/db/game-route-authority-schema.sql:/route-schema.sql:ro
-      - ../../game-player-store/src/main/resources/db/game-player-schema.sql:/player-schema.sql:ro
     depends_on: [tidb]
     restart: "no"
 volumes:
