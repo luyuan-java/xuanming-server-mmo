@@ -98,7 +98,8 @@ public class ChatSqlConfiguration {
                                 throw new SQLException("聊天原件二进制列形状不符");
                             }
                         } else if (field.equals("account")) {
-                            if (type != java.sql.Types.VARCHAR || fields.getPrecision(index) < 191) {
+                            // 正式 player.account 定义为 VARCHAR(64) NOT NULL（game-player-schema.sql），兼容 >= 64 的测试夹具
+                            if (type != java.sql.Types.VARCHAR || fields.getPrecision(index) < 64) {
                                 throw new SQLException("聊天账号投影必须保持原字符串容量");
                             }
                         } else if (List.of("request_payload", "message_payload", "original_contract").contains(field)) {

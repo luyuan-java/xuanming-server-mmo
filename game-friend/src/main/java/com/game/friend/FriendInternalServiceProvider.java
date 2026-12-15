@@ -28,6 +28,7 @@ public class FriendInternalServiceProvider implements FriendInternalService {
     private final Executor executor;
     private final long budgetMillis;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public FriendInternalServiceProvider(FriendService friendService, FriendWorkerPool workerPool,
                                          FriendProperties props) {
         this(friendService, workerPool, props.requestBudget().toMillis());

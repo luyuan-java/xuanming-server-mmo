@@ -47,7 +47,7 @@ import org.slf4j.LoggerFactory;
  * 通过 {@code game-proto-codegen} 编译期生成的 {@link ClientPlayerPaymentContractDispatcher} 做零反射派发，
  * 并在独立有界业务线程池上执行阻塞 HTTP/SQL 操作，不占用 Dubbo I/O 线程。
  */
-@DubboService(group = DubboGroups.PAYMENT)
+@DubboService(group = DubboGroups.PAYMENT, interfaceClass = ClientMessageService.class)
 public final class PaymentRpcService implements ClientMessageService, ClientPlayerPaymentHandler<Long> {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentRpcService.class);
@@ -56,7 +56,8 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
     private final MessageIdRegistry registry;
     private final Executor executor;
 
-    public PaymentRpcService(PaymentService service, MessageIdRegistry registry, Executor executor) {
+    public PaymentRpcService(PaymentService service, MessageIdRegistry registry,
+                             @org.springframework.beans.factory.annotation.Qualifier("paymentRpcExecutor") Executor executor) {
         this.service = Objects.requireNonNull(service, "service");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.executor = Objects.requireNonNull(executor, "executor");

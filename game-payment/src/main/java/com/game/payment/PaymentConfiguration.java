@@ -23,7 +23,6 @@ import com.game.payment.core.PaymentWorkers;
 import com.game.payment.core.RealNameReader;
 import com.game.payment.mall.HttpMallClient;
 import com.game.payment.mall.MallClient;
-import com.game.payment.rpc.PaymentRpcService;
 import com.game.payment.store.JdbcPaymentStore;
 import com.game.payment.store.PaymentStore;
 import com.game.proto.payment.PayChannel;
@@ -197,12 +196,6 @@ public class PaymentConfiguration {
             t.setDaemon(true);
             return t;
         });
-    }
-
-    @Bean
-    public PaymentRpcService paymentRpcService(PaymentService service, MessageIdRegistry registry,
-                                               ExecutorService paymentRpcExecutor) {
-        return new PaymentRpcService(service, registry, paymentRpcExecutor);
     }
 
     @Bean
