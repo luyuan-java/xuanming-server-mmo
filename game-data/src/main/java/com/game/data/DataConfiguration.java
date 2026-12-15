@@ -50,6 +50,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
+import org.apache.ibatis.annotations.Mapper;
 import org.mybatis.spring.annotation.MapperScan;
 import org.mybatis.spring.boot.autoconfigure.ConfigurationCustomizer;
 import org.redisson.api.RedissonClient;
@@ -74,7 +75,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties({DataProperties.class, AuditProperties.class, MallAdminProperties.class})
-@MapperScan(basePackages = "com.game.data.store", basePackageClasses = PlayerMapper.class)
+@MapperScan(basePackages = "com.game.data.store", basePackageClasses = PlayerMapper.class, annotationClass = Mapper.class)
 public class DataConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(DataConfiguration.class);

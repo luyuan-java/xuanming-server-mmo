@@ -39,6 +39,14 @@ class AuthoritySqlFixtureGrantCacheTest {
         assertEquals(attempts,probe.grants.size());assertEquals(Set.of("first"),probe.confirmed());
     }
 
+    @Test void fixedPlayerBaseSchemaIndexPointsToPlayerTable()throws Exception{
+        Method read=AuthoritySqlFixture.class.getDeclaredMethod("readFixedPlayerSchema");read.setAccessible(true);
+        var idxField=AuthoritySqlFixture.class.getDeclaredField("FIXED_PLAYER_BASE_SCHEMA_INDEX");idxField.setAccessible(true);
+        @SuppressWarnings("unchecked") List<String> statements=(List<String>)read.invoke(null);
+        String ddl=statements.get((int)idxField.get(null));
+        assertTrue(ddl.startsWith("CREATE TABLE IF NOT EXISTS player ("),()->"unexpected base table DDL: "+ddl);
+    }
+
     private static final class Probe {
         final AuthoritySqlFixture fixture=mock(AuthoritySqlFixture.class);
         final AuthoritySqlFixture.UnpublishedSchemaLease lease;

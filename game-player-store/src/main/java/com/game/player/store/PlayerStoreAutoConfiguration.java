@@ -1,5 +1,6 @@
 package com.game.player.store;
 
+import org.apache.ibatis.annotations.Mapper;
 import org.mybatis.spring.annotation.MapperScan;
 import org.mybatis.spring.boot.autoconfigure.ConfigurationCustomizer;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -15,7 +16,7 @@ import org.springframework.beans.factory.annotation.Value;
  * 表结构只由 game-login 在启动时初始化（{@code db/game-player-schema.sql}），其他进程只读写。
  */
 @AutoConfiguration
-@MapperScan(basePackageClasses = PlayerMapper.class)
+@MapperScan(basePackageClasses = PlayerMapper.class, annotationClass = Mapper.class)
 public class PlayerStoreAutoConfiguration {
 
     @Bean

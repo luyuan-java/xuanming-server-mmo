@@ -143,7 +143,7 @@ jobs:
         id: verify_main
         # 不加 -T：各模块的集成测试共用 Redis 的 DB 与同一个 broker，必须串行。
         # 第一阶段把 game.it.mysql 指向真 MySQL 8.4.11（13316），把 game.it.authority.jdbc / game.it.tidb / game.it.chat.tidb 指向真 TiDB 8.5.8（24000），
-        # 并排除 7 个借用 game.it.mysql 但要求真 TiDB 方言的用例（由第二阶段专项跑真 TiDB，避免混用两种后端）。
+        # 并排除 11 个借用 game.it.mysql 但要求真 TiDB 方言/同物理权威入口的用例（由第二阶段专项跑真 TiDB，避免混用两种后端）。
         run: >-
           ./mvnw -B -ntp -fae verify
           -Dgame.it.redis=redis://127.0.0.1:13379
@@ -153,18 +153,18 @@ jobs:
           -Dgame.it.tidb=jdbc:mysql://127.0.0.1:24000/test
           -Dgame.it.tidb.port=24000
           -Dgame.it.chat.tidb=127.0.0.1:24000
-          -Dtest='!PlayerTradeStoreTest,!PlayerRouteAuthoritySqlTest,!PlayerTradeDrainSqlTest,!PlayerTradeEligibilityTest,!RolePendingFenceTest,!CommerceTiDbTest,!CommerceRuntimeTest'
+          -Dtest='!PlayerTradeStoreTest,!PlayerRouteAuthoritySqlTest,!PlayerTradeDrainSqlTest,!PlayerTradeEligibilityTest,!RolePendingFenceTest,!CommerceTiDbTest,!CommerceRuntimeTest,!CatalogAdminStoreTest,!MockPaymentStoreTest,!OfficialOrderOwnershipTest,!RmbConsignmentStoreTest'
           -DfailIfNoTests=false
 
       - name: 集成测试（第二阶段：要求真 TiDB 的 game.it.mysql / require-tidb 专项）
         id: verify_tidb
-        # 这 8 个测试类经 game.it.mysql 或 game.it.require-tidb=true 直连真 TiDB 8.5.8；逐类独立 fork 防止 5 个 player-store 类累计逼近 1800s 时限。
+        # 这 12 个测试类经 game.it.mysql 或 game.it.require-tidb=true 直连真 TiDB 8.5.8；逐类独立 fork 防止 5 个 player-store 类累计逼近 1800s 时限。
         run: >-
           ./mvnw -B -ntp -fae test
-          -pl game-player-store,game-trade,game-data
+          -pl game-player-store,game-trade,game-data,game-mall
           -DfailIfNoTests=false
           -DreuseForks=false
-          -Dtest='PlayerTradeStoreTest,PlayerRouteAuthoritySqlTest,PlayerTradeDrainSqlTest,PlayerTradeEligibilityTest,RolePendingFenceTest,CommerceTiDbTest,CommerceRuntimeTest,ZoneMergeSqlAuthorityTiDbTest'
+          -Dtest='PlayerTradeStoreTest,PlayerRouteAuthoritySqlTest,PlayerTradeDrainSqlTest,PlayerTradeEligibilityTest,RolePendingFenceTest,CommerceTiDbTest,CommerceRuntimeTest,ZoneMergeSqlAuthorityTiDbTest,CatalogAdminStoreTest,MockPaymentStoreTest,OfficialOrderOwnershipTest,RmbConsignmentStoreTest'
           -Dgame.it.mysql=jdbc:mysql://127.0.0.1:24000
           -Dgame.it.authority.jdbc=jdbc:mysql://127.0.0.1:24000
           -Dgame.it.tidb.port=24000

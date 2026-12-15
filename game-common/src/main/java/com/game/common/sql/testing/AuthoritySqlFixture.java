@@ -64,10 +64,11 @@ public final class AuthoritySqlFixture implements AutoCloseable {
             throw failure;
         }
     }
-    private static final int FIXED_PLAYER_BASE_SCHEMA_INDEX=1;
-    /** 只从固定正式八表源取player HOME真源；不加载account，避免覆盖Pb样本自己的同名表契约。 */
+    private static final List<String> FIXED_PLAYER_SCHEMA_TABLES=List.of("account","account_role_tradable_quota","account_deletion_receipt","account_channel_identity","player","player_trade_freeze","player_trade_drain","player_trade_transfer","player_state","player_final_save","player_trade_admission_recovery","player_name_hold","player_audit_outbox");
+    private static final int FIXED_PLAYER_BASE_SCHEMA_INDEX=FIXED_PLAYER_SCHEMA_TABLES.indexOf("player");
+    /** 只从固定正式表源取player HOME真源；不加载account，避免覆盖Pb样本自己的同名表契约。 */
     public static UnpublishedSchemaLease beginUnpublishedWithPlayerBaseSchema(Options options)throws Exception{
-        // readFixedPlayerSchema先核完整源摘要和八表顺序；不复制player列结构或接受外部DDL。
+        // readFixedPlayerSchema先核完整源摘要和固定表顺序；不复制player列结构或接受外部DDL。
         String playerDdl=readFixedPlayerSchema().get(FIXED_PLAYER_BASE_SCHEMA_INDEX);
         var lease=beginUnpublished(options);
         try{
@@ -734,7 +735,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
     }
 
     private static final Set<String> CONTROL=Set.of("route_meta","zone_merged_into","zone_merge_fence","writer_registry","writer_slot","writer_lifecycle_receipt","sql_writer_drain_run","sql_writer_freeze_ticket","sql_writer_maintenance_receipt","__sql_fixture_owner");
-    private final Options options;private final String database,user,password;private final byte[] nonce;private final Path ownerFile;private boolean owned,userCreated,unknown,closed;private WriterAuthority boot;
+    private final Options options;private final String database,user,password;private final byte[] nonce;private final Path ownerFile;private final boolean tidbServer;private boolean owned,userCreated,unknown,closed;private WriterAuthority boot;
     private record NormalAccount(String user,String password,String principal){}
     private final List<NormalAccount> normalAccounts=new ArrayList<>();
     private NormalAccount activeNormalAccount;
@@ -745,7 +746,11 @@ public final class AuthoritySqlFixture implements AutoCloseable {
         if(options.physical().length!=32||options.qualification().length!=32||Arrays.equals(options.physical(),new byte[32])||Arrays.equals(options.qualification(),new byte[32])||!Set.of("SELECT_ONLY","LOCK_TOUCH").contains(options.primitive()))throw new SQLException("fixture真实资格原件非法");
         WriterAuthority.requirePrivateDirectory(options.receipts());String suffix=HexFormat.of().formatHex(random(12));database=namespace==null?options.prefix()+"_it_"+suffix:namespace.value();user="wf_"+suffix;password=Base64.getUrlEncoder().withoutPadding().encodeToString(random(32));nonce=random(32);ownerFile=options.receipts().resolve(namespace==null?database+".owner":database+"."+suffix+".owner");write(ownerFile,ownerBytes());
         try(var admin=admin("");var statement=admin.createStatement()){
-            try(var rows=statement.executeQuery("SELECT VERSION()")){if(!rows.next()||!options.allowMySql()&&!rows.getString(1).toLowerCase(Locale.ROOT).contains("tidb"))throw new SQLException("fixture需要实际TiDB");}
+            try(var rows=statement.executeQuery("SELECT VERSION()")){
+                if(!rows.next())throw new SQLException("fixture缺数据库版本");
+                tidbServer=rows.getString(1).toLowerCase(Locale.ROOT).contains("tidb");
+                if(!options.allowMySql()&&!tidbServer)throw new SQLException("fixture需要实际TiDB");
+            }
             unknown=true;executeOwnerDdl(admin,statement,()->statement.execute("CREATE DATABASE "+name(database)+" CHARACTER SET utf8mb4"));unknown=false;
         }
         try(var admin=admin(database);var statement=admin.createStatement()){
@@ -893,7 +898,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
             if(!Character.isWhitespace(ch))lineBlank=false;sql.append(ch);
         }
         if(quoted||!sql.toString().isBlank())throw new SQLException("固定player DDL含未闭合字符串或缺分号语句");
-        var tables=List.of("account","account_role_tradable_quota","account_deletion_receipt","account_channel_identity","player","player_trade_freeze","player_trade_drain","player_trade_transfer","player_state","player_final_save","player_trade_admission_recovery","player_name_hold","player_audit_outbox");
+        var tables=FIXED_PLAYER_SCHEMA_TABLES;
         if(statements.size()!=tables.size())throw new SQLException("固定player DDL表语句数量不符");
         for(int index=0;index<tables.size();index++)if(!statements.get(index).matches("(?s)CREATE TABLE IF NOT EXISTS "+tables.get(index)+" \\(.*\\) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_bin"))throw new SQLException("固定player DDL含未知表或语句格式");
         return List.copyOf(statements);
@@ -944,6 +949,8 @@ public final class AuthoritySqlFixture implements AutoCloseable {
             List<String> tables=new ArrayList<>();try(var q=admin.prepareStatement("SELECT table_name FROM information_schema.tables WHERE table_schema=? AND table_type='BASE TABLE' ORDER BY table_name")){q.setString(1,database);try(var rows=q.executeQuery()){while(rows.next())tables.add(rows.getString(1));}}
             for(String table:tables)if(!table.equals("__sql_fixture_owner")){unknown=true;statement.execute("GRANT "+((CONTROL.contains(table)||table.equals("maintenance_recovery_target"))?"SELECT":"SELECT,INSERT,UPDATE,DELETE")+" ON "+name(database)+"."+name(table)+" TO "+literal(nextUser)+"@'%'");unknown=false;}
             if(options.primitive().equals("LOCK_TOUCH")){unknown=true;statement.execute("GRANT UPDATE(lock_touch) ON "+name(database)+".writer_slot TO "+literal(nextUser)+"@'%'");unknown=false;}
+            // MySQL 8.4 对 SELECT ... FOR UPDATE 额外校验 LOCK TABLES/UPDATE/DELETE；仅放开允许 MySQL 的测试且不授予控制表写权限。
+            if(options.allowMySql()&&!tidbServer){unknown=true;statement.execute("GRANT LOCK TABLES ON "+name(database)+".* TO "+literal(nextUser)+"@'%'");unknown=false;}
         }
         unknown=true;String principal;try(var normal=openFixtureConnection(jdbcUrl(""),nextUser,nextPassword)){
             principal=currentUser(normal);if(!account.principal().equals(principal))throw new SQLException("fixture新boot的实际SQL主体不同","08007");

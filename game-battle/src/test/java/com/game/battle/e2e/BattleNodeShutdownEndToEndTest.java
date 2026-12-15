@@ -146,10 +146,10 @@ class BattleNodeShutdownEndToEndTest {
 
                 node.stop();
 
-                // 观众：166{ABORTED, ONGOING} 完整到达之后才 FIN（N16）
+                // 观众：优雅停机发 166{SOURCE_LOST, ONGOING} 完整到达之后才 FIN（N16）
                 SpectateEndS2C end = SpectateEndS2C.parseFrom(cw.expect("push:" + NOTIFY_SPECTATE_END).content().getSerializedMessage());
                 assertThat(end.getBattleId()).isEqualTo(battleId);
-                assertThat(end.getReason()).isEqualTo(eSpectateEndReason.SPECTATE_END_BATTLE_ABORTED);
+                assertThat(end.getReason()).isEqualTo(eSpectateEndReason.SPECTATE_END_SOURCE_LOST);
                 assertThat(end.getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_ONGOING);
                 assertThat(cw.expectClosed(Duration.ofSeconds(2))).isEqualTo("fin");
                 // 参战者（O6）：没有 150、没有任何帧，只见 FIN
