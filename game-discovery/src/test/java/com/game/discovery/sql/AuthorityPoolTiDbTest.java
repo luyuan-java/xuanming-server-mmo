@@ -52,6 +52,23 @@ class AuthorityPoolTiDbTest {
             pool.setUrl("jdbc:h2:mem:missing_boot_must_not_connect");var failure=assertThrows(org.springframework.beans.BeansException.class,()->policy.postProcessBeforeInitialization(pool,"normalPool"));Throwable cause=failure;while(cause.getCause()!=null)cause=cause.getCause();assertInstanceOf(java.io.IOException.class,cause);assertFalse(pool.isInited());assertNull(pool.getDriver());
         }finally{definitions.destroySingletons();}
     }
+    @Test void druidWrapperWithDeferredBasicPropertiesResolvesUrlBeforeAfterPropertiesSet()throws Exception{
+        var definitions=new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        var boot=org.mockito.Mockito.mock(WriterAuthority.class);
+        definitions.registerSingleton("normalWriterBoot",boot);
+        var env=new org.springframework.mock.env.MockEnvironment()
+                .withProperty("spring.datasource.url","jdbc:mysql://tidb:4000/cistack?useSSL=false")
+                .withProperty("spring.datasource.driver-class-name","com.mysql.cj.jdbc.Driver");
+        var policy=new AuthorityDataSourcePolicy.Installer(env,definitions.getBeanProvider(WriterAuthority.class));
+        try(var pool=new DruidDataSource()){
+            assertNull(pool.getUrl());
+            policy.postProcessBeforeInitialization(pool,"dataSource");
+            assertEquals("jdbc:mysql://tidb:4000/cistack?useSSL=false",pool.getUrl());
+            assertEquals("com.mysql.cj.jdbc.Driver",pool.getDriverClassName());
+            assertInstanceOf(DruidAuthorityDriver.class,pool.getDriver());
+            assertFalse(pool.isInited());
+        }finally{definitions.destroySingletons();}
+    }
     @Test void 维护标记NORMAL可持行锁但数据库拒绝全部写与DDL()throws Exception{
         String root=System.getProperty("game.it.authority.jdbc",System.getProperty("game.it.mysql"));org.junit.jupiter.api.Assumptions.assumeTrue(root!=null&&!root.isBlank(),"未配置真实fixture：game.it.authority.jdbc（兼容game.it.mysql）");
         var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jmarkeracl",false,java.util.List.of(1));
