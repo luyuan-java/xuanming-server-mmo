@@ -265,7 +265,9 @@ class TeamServiceIntegrationTest {
                 } else if (m.getKey().equals(TeamMethods.REQUEST_TEAM_VOICE_TOKEN)) {
                     com.game.proto.team.RequestTeamVoiceTokenResponse r = com.game.proto.team.RequestTeamVoiceTokenResponse.parseFrom(reply.getBody());
                     assertThat(r.getErrorMessage().getId()).isEqualTo(TeamTips.PLAYER_ID);
-                    assertThat(r.getToken()).isEmpty();
+                    assertThat(r.getTeamId()).isZero();
+                    assertThat(r.hasWechat()).isFalse();
+                    assertThat(r.hasDouyin()).isFalse();
                 } else {
                     TeamResponse r = TeamResponse.parseFrom(reply.getBody());
                     assertThat(r.getErrorMessage().getId()).as("%s/%s", s.getKey(), m.getKey()).isEqualTo(TeamTips.PLAYER_ID);
