@@ -252,6 +252,11 @@ class CommerceTiDbTest {
         complete(2);
         restarted.advance(restarted.store.get(row.getCommerceId()), budget());
         assertThat(restarted.store.get(row.getCommerceId()).getStatus()).isEqualTo(4);
+        // 交付阶段先买家后卖家：先完成 buyer_receive 才会发出 seller_receive，再完成 seller_receive 后结算。
+        complete(2);
+        restarted.advance(restarted.store.get(row.getCommerceId()), budget());
+        assertThat(restarted.store.get(row.getCommerceId()).getStatus()).isEqualTo(4);
+        assertThat(restarted.store.ops("stream=4")).hasSize(2);
         complete(2);
         restarted.advance(restarted.store.get(row.getCommerceId()), budget());
         assertThat(restarted.store.get(row.getCommerceId()).getStatus()).isEqualTo(11);
@@ -376,6 +381,16 @@ class CommerceTiDbTest {
             server.createContext("/internal/deliveries/receipt", exchange -> {
                 try(exchange) { receipts.add(json.readTree(exchange.getRequestBody()));exchange.sendResponseHeaders(200,-1); }
             });
+            server.createContext("/internal/reversals/poll", exchange -> {
+                try (exchange) {
+                    exchange.getRequestBody().readAllBytes();
+                    var page = json.createObjectNode();
+                    page.putArray("entries");
+                    byte[] bytes = json.writeValueAsBytes(page);
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    exchange.getResponseBody().write(bytes);
+                }
+            });
             server.start();
             try {
                 var properties=new OfficialMallProperties(true,"http://127.0.0.1:"+server.getAddress().getPort(),
@@ -453,7 +468,7 @@ class CommerceTiDbTest {
             assertThat(e.store.ops("op_id=?",originalDebitId)).containsExactly(originalDebit);
             // 维护注入错误归属，原返还不能发给新主；保留rmb_return等待人工/恢复。
             fixtureStore.transaction(budget(), c -> {CommerceStore.execute(c,"UPDATE player SET account='new-seller-owner',owner_revision=2 WHERE player_id=11");return null;});
-            assertThatThrownBy(() -> service.advance(e.store.get(listingId),budget())).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> service.advance(e.store.get(listingId),budget())).isInstanceOf(CommerceEngine.OwnerChangedContract.class);
             assertThat(e.store.ops("ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
             assertThat(e.store.ops("op_id=?",originalDebitId)).containsExactly(originalDebit);
             assertThat(CommerceEngine.workflow(e.store.get(listingId)).getStage()).isEqualTo("rmb_return");
@@ -522,6 +537,9 @@ class CommerceTiDbTest {
         e.advance(e.store.get(second), budget());
         assertThat(e.store.get(second).getStatus()).isEqualTo(6);
         assertThat(CommerceEngine.workflow(e.store.get(second)).getStage()).isEqualTo("market_wait");
+        // 先完成子成交的 buyer_receive（与退差）再推进发出 seller_receive，随后完成 seller_receive 让子单结算。
+        complete(2);
+        for (var row : children) e.advance(e.store.get(row.getCommerceId()), budget());
         complete(2);
         for (var row : children) e.advance(e.store.get(row.getCommerceId()), budget());
         e.advance(e.store.get(second), budget());
