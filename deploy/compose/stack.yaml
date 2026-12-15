@@ -360,6 +360,7 @@ services:
       GAME_MATCH_URL: "tri://game-match:20888"
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_GUILD_CONTENT_GUARD_ENABLED: "true"
+      GLOBAL_MATCH_ENABLED: "false"
     depends_on:
       tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}

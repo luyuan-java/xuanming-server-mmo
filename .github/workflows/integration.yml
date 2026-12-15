@@ -153,18 +153,18 @@ jobs:
           -Dgame.it.tidb=jdbc:mysql://127.0.0.1:24000/test
           -Dgame.it.tidb.port=24000
           -Dgame.it.chat.tidb=127.0.0.1:24000
-          -Dtest='!PlayerTradeStoreTest,!PlayerRouteAuthoritySqlTest,!PlayerTradeDrainSqlTest,!PlayerTradeEligibilityTest,!RolePendingFenceTest,!CommerceTiDbTest,!CommerceRuntimeTest,!CatalogAdminStoreTest,!MockPaymentStoreTest,!OfficialOrderOwnershipTest,!RmbConsignmentStoreTest'
+          -Dtest='!PlayerTradeStoreTest,!PlayerRouteAuthoritySqlTest,!PlayerTradeDrainSqlTest,!PlayerTradeEligibilityTest,!RolePendingFenceTest,!CommerceTiDbTest,!CommerceRuntimeTest,!CatalogAdminStoreTest,!MockPaymentStoreTest,!OfficialOrderOwnershipTest,!RmbConsignmentStoreTest,!RecoverTradeAdmissionTest'
           -DfailIfNoTests=false
 
       - name: 集成测试（第二阶段：要求真 TiDB 的 game.it.mysql / require-tidb 专项）
         id: verify_tidb
-        # 这 12 个测试类经 game.it.mysql 或 game.it.require-tidb=true 直连真 TiDB 8.5.8；逐类独立 fork 防止 5 个 player-store 类累计逼近 1800s 时限。
+        # 这 13 个测试类经 game.it.mysql 或 game.it.require-tidb=true 直连真 TiDB 8.5.8；逐类独立 fork 防止 5 个 player-store 类累计逼近 1800s 时限。
         run: >-
           ./mvnw -B -ntp -fae test
           -pl game-player-store,game-trade,game-data,game-mall
           -DfailIfNoTests=false
           -DreuseForks=false
-          -Dtest='PlayerTradeStoreTest,PlayerRouteAuthoritySqlTest,PlayerTradeDrainSqlTest,PlayerTradeEligibilityTest,RolePendingFenceTest,CommerceTiDbTest,CommerceRuntimeTest,ZoneMergeSqlAuthorityTiDbTest,CatalogAdminStoreTest,MockPaymentStoreTest,OfficialOrderOwnershipTest,RmbConsignmentStoreTest'
+          -Dtest='PlayerTradeStoreTest,PlayerRouteAuthoritySqlTest,PlayerTradeDrainSqlTest,PlayerTradeEligibilityTest,RolePendingFenceTest,CommerceTiDbTest,CommerceRuntimeTest,ZoneMergeSqlAuthorityTiDbTest,RecoverTradeAdmissionTest,CatalogAdminStoreTest,MockPaymentStoreTest,OfficialOrderOwnershipTest,RmbConsignmentStoreTest'
           -Dgame.it.mysql=jdbc:mysql://127.0.0.1:24000
           -Dgame.it.authority.jdbc=jdbc:mysql://127.0.0.1:24000
           -Dgame.it.tidb.port=24000

@@ -107,7 +107,7 @@ class JdbcEconomyStoreMysqlTest {
                 "guild_asset_op", Map.of(
                         "PRIMARY", List.of("op_id"),
                         "uk_guild_asset_op", List.of("player_id", "stream", "stream_epoch", "seq"),
-                        "idx_guild_asset_op_0", List.of("status", "next_attempt_ms"),
+                        "idx_guild_asset_op_0", List.of("status", "next_attempt_ms", "op_id", "player_id"),
                         "idx_guild_asset_op_1", List.of("guild_id", "op_id"),
                         "idx_guild_asset_op_2", List.of("player_id", "stream", "stream_epoch", "status", "seq")),
                 "guild_daily_counter", Map.of(

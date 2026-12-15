@@ -79,6 +79,15 @@ class DataMysqlIntegrationTest {
             new ResourceDatabasePopulator(new ClassPathResource("db/game-data-migration-m8.sql")).execute(old);
             DriverManagerDataSource now = database(fresh);
             new ResourceDatabasePopulator(new ClassPathResource("db/game-data-schema.sql")).execute(now);
+            // 本例只验M8；后续新增的shard时间分桶列及分桶索引由独立分桶清理测试验收，不把旧M8迁移冒称最新迁移。
+            JdbcTemplate nowJdbc = new JdbcTemplate(now);
+            nowJdbc.execute("ALTER TABLE transaction_log DROP KEY idx_txlog_time,"
+                    + " DROP KEY idx_txlog_item, DROP KEY idx_txlog_currency, DROP KEY idx_txlog_uuid,"
+                    + " DROP COLUMN shard,"
+                    + " ADD KEY idx_txlog_time (time_ms), ADD KEY idx_txlog_item (kind, item_config_id, time_ms),"
+                    + " ADD KEY idx_txlog_currency (kind, currency_type, time_ms), ADD KEY idx_txlog_uuid (item_uuid, time_ms)");
+            nowJdbc.execute("ALTER TABLE player_snapshot DROP KEY idx_snapshot_time, DROP COLUMN shard,"
+                    + " ADD KEY idx_snapshot_time (time_ms)");
 
             for (String table : List.of("transaction_log", "player_snapshot")) {
                 assertThat(showCreate(old, table)).as(table).isEqualTo(showCreate(now, table));
@@ -103,8 +112,14 @@ class DataMysqlIntegrationTest {
             new ResourceDatabasePopulator(new ClassPathResource("db/game-player-migration-m9.sql")).execute(old);
             DriverManagerDataSource now = database(fresh);
             new ResourceDatabasePopulator(new ClassPathResource("db/game-player-schema.sql")).execute(now);
-            // 本例只验M9；M15交易列由玩家权威测试独立验收，不把旧M9迁移冒称最新迁移。
-            new JdbcTemplate(now).execute("ALTER TABLE player DROP COLUMN owner_revision, DROP COLUMN trade_listing_id");
+            // 本例只验M9；M9之后新增的账号实名/注销/配额列与角色交易/改名/挂机月卡列由各自权威测试独立验收，不把旧M9迁移冒称最新迁移。
+            JdbcTemplate nowJdbc = new JdbcTemplate(now);
+            nowJdbc.execute("ALTER TABLE account DROP KEY idx_account_deletion_due,"
+                    + " DROP COLUMN real_name_pi, DROP COLUMN deletion_state, DROP COLUMN deletion_requested_ms,"
+                    + " DROP COLUMN deletion_execute_after_ms, DROP COLUMN deletion_lease_until_ms,"
+                    + " DROP COLUMN deletion_source, DROP COLUMN stage1_tradable_material_used");
+            nowJdbc.execute("ALTER TABLE player DROP COLUMN owner_revision, DROP COLUMN trade_listing_id,"
+                    + " DROP COLUMN renamed_ms, DROP COLUMN afk_pass_expires_at, DROP COLUMN afk_pass_last_req_id");
             for (String table : List.of("account", "player", "player_state")) {
                 assertThat(showCreate(old, table)).as(table).isEqualTo(showCreate(now, table));
             }

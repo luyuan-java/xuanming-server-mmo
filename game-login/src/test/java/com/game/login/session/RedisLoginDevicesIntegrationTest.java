@@ -63,7 +63,8 @@ class RedisLoginDevicesIntegrationTest {
     @AfterEach
     void tearDown() {
         redis.getKeys().delete(REDIS_KEYS.loginDevices(account), REDIS_KEYS.loginDevices(other),
-                REDIS_KEYS.loginDeviceSession("g/1"), REDIS_KEYS.loginDeviceSession("g/2"), REDIS_KEYS.loginDeviceSession("g/9"));
+                REDIS_KEYS.loginDeviceSession("g/1"), REDIS_KEYS.loginDeviceSession("g/2"),
+                REDIS_KEYS.loginDeviceSession("g/3"), REDIS_KEYS.loginDeviceSession("g/9"));
         redis.shutdown();
     }
 
@@ -166,16 +167,25 @@ class RedisLoginDevicesIntegrationTest {
     }
 
     @Test
-    void 登录在途时会话结束_结束时还不知道归属_迟到的绑定撤销本次登记且不记归属() {
-        // 新会话第一次登录：admit 之后、bind 之前 gate 注销了会话（gate 记的账号为空，反查键也还没写），close 找不到它计在哪个账号下。
+    void 登录在途时会话结束_结束时按admit反查键即时注销_若反查键缺失则由迟到绑定撤销() {
+        // admit 现已经 TOUCH_SESSION_SCRIPT 写入反查键，close("") 可立即注销账号名单中的占位；迟到的 bind 仍失败且保留墓碑。
         assertThat(devices.admit(account, "g/2")).isEqualTo(Admission.ADMITTED);
         devices.close("g/2", "");
-        assertThat(set().contains("g/2")).isTrue();
+        assertThat(set().contains("g/2")).as("admit 已写反查键，close 立即撤销占位").isFalse();
 
         assertThat(devices.bind(account, "g/2", "")).isFalse();
 
-        assertThat(set().contains("g/2")).as("迟到的绑定撤销了这次登录的登记").isFalse();
+        assertThat(set().contains("g/2")).isFalse();
         assertThat(reverse("g/2").get()).isEqualTo(RedisLoginDevices.CLOSED_MARKER);
+
+        // 反查键尚未写/已丢失（如 Redis 故障切换或两次单键调用间隙）时，close 落墓碑，迟到的 bind 仍撤销本次登记。
+        assertThat(devices.admit(account, "g/3")).isEqualTo(Admission.ADMITTED);
+        reverse("g/3").delete();
+        devices.close("g/3", "");
+        assertThat(set().contains("g/3")).isTrue();
+        assertThat(devices.bind(account, "g/3", "")).isFalse();
+        assertThat(set().contains("g/3")).as("迟到的绑定撤销了这次登录的登记").isFalse();
+        assertThat(reverse("g/3").get()).isEqualTo(RedisLoginDevices.CLOSED_MARKER);
     }
 
     @Test

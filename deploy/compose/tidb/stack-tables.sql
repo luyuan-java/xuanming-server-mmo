@@ -612,6 +612,50 @@ CREATE TABLE IF NOT EXISTS `match_global_profile` (
   PRIMARY KEY (`player_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='match_global_profile';
 
+CREATE TABLE IF NOT EXISTS `match_global_queue_unit` (
+  `unit_id` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:1',
+  `state` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',
+  `mode` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
+  `config_id` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
+  `target_size` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
+  `member_count` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6',
+  `enqueued_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:7',
+  `not_before_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:8',
+  `expires_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:9',
+  `preferred_region` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:10',
+  `original_tickets` MEDIUMBLOB COMMENT 'pb:11',
+  `launch_original` MEDIUMBLOB COMMENT 'pb:12',
+  `team_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:13',
+  `battle_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:14',
+  `profile_digest` MEDIUMBLOB COMMENT 'pb:15',
+  `home_zone` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:16',
+  PRIMARY KEY (`unit_id`),
+  INDEX `idx_match_global_queue_unit_0` (`state`,`enqueued_ms`,`unit_id`),
+  INDEX `idx_match_global_queue_unit_1` (`team_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='match_global_queue_unit';
+
+CREATE TABLE IF NOT EXISTS `match_global_queue_unit_region` (
+  `unit_id` VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'pb:1',
+  `region` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',
+  `mode` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:3',
+  `config_id` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:4',
+  `target_size` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:5',
+  `member_count` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6',
+  `preferred_region` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:7',
+  `enqueued_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:8',
+  `not_before_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:9',
+  `expires_ms` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:10',
+  `max_rtt_ms` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:11',
+  `profile_digest` MEDIUMBLOB COMMENT 'pb:12',
+  `home_zone` int unsigned NOT NULL DEFAULT 0 COMMENT 'pb:13',
+  PRIMARY KEY (`unit_id`,`region`),
+  INDEX `idx_match_global_queue_unit_region_0` (`region`,`mode`,`config_id`,`target_size`,`member_count`,`home_zone`,`preferred_region`,`enqueued_ms`,`unit_id`),
+  INDEX `idx_match_global_queue_unit_region_1` (`region`,`mode`,`config_id`,`target_size`,`member_count`,`home_zone`,`enqueued_ms`,`unit_id`),
+  INDEX `idx_match_global_queue_unit_region_2` (`region`,`mode`,`config_id`,`target_size`,`member_count`,`preferred_region`,`enqueued_ms`,`unit_id`),
+  INDEX `idx_match_global_queue_unit_region_3` (`region`,`mode`,`config_id`,`target_size`,`member_count`,`enqueued_ms`,`unit_id`),
+  INDEX `idx_match_global_queue_unit_region_4` (`expires_ms`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='match_global_queue_unit_region';
+
 CREATE TABLE IF NOT EXISTS `match_global_rank_outbox` (
   `source_epoch` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:1',
   `source_cursor` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:2',

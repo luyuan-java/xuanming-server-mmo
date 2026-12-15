@@ -473,50 +473,60 @@ class GuildEconomyChannelIntegrationTest {
     @Test
     void 捐献兑换升级经真Dubbo投递到假scene_离线后由循环读已落盘账本终结() throws Exception {
         long startMs = System.currentTimeMillis();
-        scene.balances.put(0, 300_000L);
+        // 现行 GuildDonate 只有 1 档（id=1 随缘银两添香：扣 10000 银两、帮贡 +20、资金 +2000、每日 3 次），
+        // GuildShop 101 需帮贡 30，GuildLevel 1→2 需资金 5000。给 20000 银两连捐两笔耗尽余额，再测余额不足拒绝、兑换、升级不足与离线终结。
+        scene.balances.put(0, 20_000L);
         CreateGuildResponse created = call(GuildMethods.CREATE_GUILD, CreateGuildRequest.newBuilder()
                 .setName("资产" + Long.toHexString(a & 0xFFFFF)).build(), CreateGuildResponse.parser());
         long g = created.getGuild().getGuildId();
         guildIds.add(g);
 
-        // 1. 银两大捐：未 durable → 重查到 durable → 同步终结；资金 12000、帮贡 120
-        DonateToGuildResponse donated = call(GuildMethods.DONATE_TO_GUILD, DonateToGuildRequest.newBuilder().setDonateId(2).build(),
+        // 1. 银两捐献两笔：未 durable → 重查到 durable → 同步终结；资金 4000、帮贡 40、银两余额归零
+        DonateToGuildResponse donated = call(GuildMethods.DONATE_TO_GUILD, DonateToGuildRequest.newBuilder().setDonateId(1).build(),
                 DonateToGuildResponse.parser());
         assertThat(donated.hasErrorMessage()).isFalse();
         assertThat(donated.getDonation().getStatus()).isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED);
-        assertThat(donated.getGuild().getFunds()).isEqualTo(12_000);
-        assertThat(guildFunds(g)).isEqualTo(12_000);
-        assertThat(scene.balances.get(0)).isEqualTo(200_000L);
+        assertThat(donated.getGuild().getFunds()).isEqualTo(2_000);
+        assertThat(guildFunds(g)).isEqualTo(2_000);
+        assertThat(scene.balances.get(0)).isEqualTo(10_000L);
         assertThat(scene.badSignatures.get()).isZero();
         assertThat(scene.calls.get()).as("首投 + 一次重查").isGreaterThanOrEqualTo(2);
         assertThat(meters.get("game.guild.assetop.requery").tag("rpc", "debit").tag("result", "durable").counter().count())
                 .isGreaterThanOrEqualTo(1);
 
-        // 2. 灵石捐献：余额 0 → durable 拒绝 27000 → 14025、视图 REJECTED、今日次数退回
-        DonateToGuildResponse rejected = call(GuildMethods.DONATE_TO_GUILD, DonateToGuildRequest.newBuilder().setDonateId(3)
+        DonateToGuildResponse donated2 = call(GuildMethods.DONATE_TO_GUILD, DonateToGuildRequest.newBuilder().setDonateId(1).build(),
+                DonateToGuildResponse.parser());
+        assertThat(donated2.hasErrorMessage()).isFalse();
+        assertThat(donated2.getDonation().getStatus()).isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED);
+        assertThat(donated2.getGuild().getFunds()).isEqualTo(4_000);
+        assertThat(guildFunds(g)).isEqualTo(4_000);
+        assertThat(scene.balances.get(0)).isZero();
+
+        // 2. 银两余额 0 再次捐献：durable 拒绝 27000 → 14025、视图 REJECTED、今日次数退回（仍为 2）
+        DonateToGuildResponse rejected = call(GuildMethods.DONATE_TO_GUILD, DonateToGuildRequest.newBuilder().setDonateId(1)
                 .build(), DonateToGuildResponse.parser());
         assertThat(rejected.getErrorMessage()).isEqualTo(GuildTip.CURRENCY_INSUFFICIENT.proto());
         assertThat(rejected.getDonation().getStatus()).isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_REJECTED);
         GetGuildDonateOptionsResponse options = call(GuildMethods.GET_GUILD_DONATE_OPTIONS, null,
                 GetGuildDonateOptionsResponse.parser());
-        assertThat(options.getOptions(1).getUsedToday()).isEqualTo(1);
-        assertThat(options.getOptions(2).getUsedToday()).as("拒绝退回次数").isZero();
-        assertThat(options.getContributionBalance()).isEqualTo(120);
+        assertThat(options.getOptionsList()).hasSize(1);
+        assertThat(options.getOptions(0).getUsedToday()).as("两笔成功、第三笔拒绝退回次数").isEqualTo(2);
+        assertThat(options.getContributionBalance()).isEqualTo(40);
         assertThat(options.getRecentResultsList()).extracting(v -> v.getStatus())
                 .contains(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_REJECTED, GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED);
 
-        // 3. 兑换 101：帮贡先扣、发放 APPLIED
+        // 3. 兑换 101（需帮贡 30）：帮贡先扣、发放 APPLIED、剩余帮贡 10
         BuyGuildShopGoodsResponse bought = call(GuildMethods.BUY_GUILD_SHOP_GOODS, BuyGuildShopGoodsRequest.newBuilder()
                 .setGoodsId(101).build(), BuyGuildShopGoodsResponse.parser());
         assertThat(bought.hasErrorMessage()).isFalse();
         assertThat(bought.getOrder().getStatus()).isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED);
-        assertThat(bought.getContributionBalance()).isEqualTo(90);
+        assertThat(bought.getContributionBalance()).isEqualTo(10);
 
-        // 4. 升级：资金 12000 < 20000 → 14022，带最新 GuildInfo
+        // 4. 升级：资金 4000 < 5000 → 14022，带最新 GuildInfo
         UpgradeGuildResponse upgrade = call(GuildMethods.UPGRADE_GUILD, UpgradeGuildRequest.newBuilder().setExpectedLevel(1)
                 .build(), UpgradeGuildResponse.parser());
         assertThat(upgrade.getErrorMessage()).isEqualTo(GuildTip.FUNDS_INSUFFICIENT.proto());
-        assertThat(upgrade.getGuild().getFunds()).isEqualTo(12_000);
+        assertThat(upgrade.getGuild().getFunds()).isEqualTo(4_000);
 
         // 5. 玩家登出：同步投递本地 NOT_HERE → PENDING；scene 早已记账并落盘（player_state 里有这一 seq 的 APPLIED）→ 循环第 3 次起离线读账本终结
         locations.removeAsync(a, OWNER_EPOCH, 2).toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -543,7 +553,7 @@ class GuildEconomyChannelIntegrationTest {
         row = assetStore.getOp(opId, Deadline.after(2_000)).orElseThrow();
         assertThat(row.getStatus()).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED);
         assertThat(row.getDurable()).isEqualTo(1);
-        assertThat(guildFunds(g)).isEqualTo(13_000);
+        assertThat(guildFunds(g)).isEqualTo(6_000);
         assertThat(meters.get("game.guild.assetop.ledger.read").tag("result", "finalized").counter().count()
                 - finalizedLedgerReadsBeforeTick).isEqualTo(1);
         // 后台终结推 FUNDS_CHANGED 只推本人（玩家离线：计 offline；推送是异步的，等它落指标）
@@ -555,11 +565,11 @@ class GuildEconomyChannelIntegrationTest {
         assertThat(meters.get("game.guild.pushes").tag("kind", "funds_changed").tag("outcome", "offline").counter().count())
                 .isEqualTo(1);
 
-        // 6. 内部查询（回档前检查）：看得到三条已应用的行，看不到被拒的
+        // 6. 内部查询（回档前检查）：看得到四条已应用的行，看不到被拒的
         ListAppliedAssetOpsSinceResponse applied = internal.listAppliedAssetOpsSince(ListAppliedAssetOpsSinceRequest.newBuilder()
                 .addPlayerIds(a).setSinceMs(startMs - 1).build()).get(10, TimeUnit.SECONDS);
         assertThat(applied.getResult()).isEqualTo(ListAppliedResult.LIST_APPLIED_RESULT_OK);
-        assertThat(applied.getOpsList()).hasSize(3);
+        assertThat(applied.getOpsList()).hasSize(4);
         assertThat(applied.getOpsList()).extracting(o -> o.getStatus()).containsOnly(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_VALUE);
 
         // 解散（离帮提前截止钩子在事务里跑一遍）

@@ -126,10 +126,11 @@ class NppaLedgerBackstopAndGuardTest {
             assertThat(ledger.renew(conn)).isEqualTo(capMs);
             assertThat(ledger.readPlayDeadlineMs(conn)).isEqualTo(capMs);
 
-            // 3. 不再续租，过一个租约后再清扫 -> 删除兜底条目且不计入收尾数、不再报第二条下线
-            Thread.sleep(500L);
-            int swept2 = ledger.sweep();
-            assertThat(swept2).isZero();
+            // 3. 不再续租，按正常清扫节拍（< lease/3，不触发暂停护栏）过一个租约后 -> 删除兜底条目且不计入收尾数、不再报第二条下线
+            for (int i = 0; i < 7; i++) {
+                Thread.sleep(80L);
+                assertThat(ledger.sweep()).isZero();
+            }
             assertThat(ledger.renew(conn)).isZero();
             assertThat(ledger.claim(16)).isEmpty();
         } finally {

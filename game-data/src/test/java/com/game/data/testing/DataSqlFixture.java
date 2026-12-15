@@ -121,7 +121,7 @@ public final class DataSqlFixture implements AutoCloseable {
                     }
                 }else authority=AuthoritySqlFixture.prepare(options,builder);
                 database=authority.database();
-                String params="?useSSL=false&allowPublicKeyRetrieval=true&useAffectedRows=true&connectTimeout=3000&socketTimeout=10000";
+                String params="?useSSL=false&allowPublicKeyRetrieval=true&useAffectedRows=true&connectTimeout=3000&socketTimeout=10000&sessionVariables=transaction_isolation='READ-COMMITTED'";
                 if(strictTiDb){var pool=new DruidDataSource();ds=pool;pool.setUrl(authority.jdbcUrl(params));pool.setUsername(authority.normalUser());pool.setPassword(authority.normalPassword());pool.setMaxActive(4);pool.setMaxWait(1000);AuthorityDataSourcePolicy.protectDruid(pool,authority.writerBoot(),true);}
                 else ds=authority.normalDataSource(params);
                 OpsTables.sync(ds,Duration.ofMinutes(1));

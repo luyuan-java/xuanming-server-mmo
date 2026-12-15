@@ -982,7 +982,13 @@ class GuildLockOrderMysqlTest {
             }
         }
         assertThat(db.stateRows(0)).isEqualTo(1);
-        recorder.assertNoDeadlocks("启动期建哨兵：首插者回滚（同一主键原子 upsert）");
+        // 改为无 GET_LOCK 的单行原子 upsert 后，MySQL InnoDB 下首插者回滚会在等待同一主键的两方间触发经典 S→X 升级 1213，
+        // 由 GuildStartupChecks.insertGuardAtomically 有界重跑吸收；此处严禁 1205、预算耗尽、其他 op 死锁或多次重试。
+        assertThat(recorder.lockWaits).as("启动期建哨兵不得遇 1205").isEmpty();
+        assertThat(recorder.budgets).as("启动期建哨兵不得耗尽预算").isEmpty();
+        assertThat(recorder.deadlocks).as("仅允许首插回滚触发的有界 insert_guard 重跑（≤ 1 次）")
+                .allMatch("insert_guard"::equals)
+                .hasSizeLessThanOrEqualTo(1);
     }
 
     @Test
