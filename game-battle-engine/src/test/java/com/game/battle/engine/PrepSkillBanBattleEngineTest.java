@@ -29,9 +29,9 @@ final class PrepSkillBanBattleEngineTest {
 
     @BeforeAll
     static void loadTables() throws Exception {
-        Path tablesDir = Path.of("../../xuanming-server-mmo-cpp/generated/tables").toAbsolutePath().normalize();
+        Path tablesDir = Path.of("../config-data/tables").toAbsolutePath().normalize();
         if (!java.nio.file.Files.isDirectory(tablesDir)) {
-            tablesDir = Path.of("../xuanming-server-mmo-cpp/generated/tables").toAbsolutePath().normalize();
+            tablesDir = Path.of("config-data/tables").toAbsolutePath().normalize();
         }
         tables = ConfigTables.load(tablesDir);
         data = new TableBattleData(tables);

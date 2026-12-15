@@ -11,7 +11,7 @@ services:
     volumes: ["tikv-data:/data", "./tidb/tikv.toml:/etc/tikv.toml:ro"]
     depends_on: [pd]
   tidb:
-    image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
+    image: pingcap/tidb:v8.5.8-20261021-849a85c@sha256:d5d600cb1112350c25bab263af30134e34c1b7d4166d4a49f55ed0885a8ac783
     command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb", "--config=/etc/tidb.toml"]
     volumes: ["./tidb/tidb.toml:/etc/tidb.toml:ro"]
     depends_on: [tikv]

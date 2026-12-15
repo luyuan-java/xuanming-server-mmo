@@ -370,7 +370,8 @@ final class FakeMatchWorld implements AutoCloseable {
     private final int startTeamMatch;
     private final int notifyTeamSnapshot;
     private final HttpServer http;
-    private final NioEventLoopGroup group = new NioEventLoopGroup(2);
+    // 单 EventLoop 保证跨连接写入（例如大厅 163 触发直连 139→150）在直连读到后续 162 并 FIN 之前按序落盘
+    private final NioEventLoopGroup group = new NioEventLoopGroup(1);
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "fake-match-world-timer");
         t.setDaemon(true);
