@@ -67,6 +67,11 @@ public final class MovementScenario {
     static final Vec3 FACING = new Vec3(0, 0, 90);
     /** 入视野半径（米，AOI §2.2）：先保证A、B互见才能验证133与66。 */
     static final double VIEW_RADIUS = 10.0;
+    /** 瞬移去程候选偏移（均距原位 50 m、远超视野半径）：默认 +x，遇地图不可走障碍回 1005 时顺延其余方向。 */
+    static final List<Vec3> TELEPORT_OFFSETS = List.of(
+            DIRECTION.scaled(50), new Vec3(0, 50, 0), new Vec3(0, -50, 0), DIRECTION.scaled(-50));
+    /** scene 启用 25s 普通断线保留窗口（ConnectionLostHold.HOLD_WINDOW_SECONDS），等 51 离场至少留 35s。 */
+    static final Duration MIN_DISCONNECT_LEAVE_TIMEOUT = Duration.ofSeconds(35);
     /** 超速跳跃的距离（米）：远超 10 m/s × 0.25 s = 2.5 m，也超过 Java 版位移令牌桶的上限 24 m。 */
     static final double JUMP_DISTANCE = 200.0;
 
@@ -108,7 +113,8 @@ public final class MovementScenario {
         this.accountA = accountName(accountPrefix, runTag, "a");
         this.accountB = accountName(accountPrefix, runTag, "b");
         this.observeTimeout = observeTimeout;
-        this.leaveTimeout = leaveTimeout;
+        this.leaveTimeout = leaveTimeout.compareTo(MIN_DISCONNECT_LEAVE_TIMEOUT) < 0
+                ? MIN_DISCONNECT_LEAVE_TIMEOUT : leaveTimeout;
         this.expectJump = expectJump;
         this.admin = admin;
         this.expectDevAllowed = expectDevAllowed;
@@ -552,19 +558,28 @@ public final class MovementScenario {
         GameConnection a = again.player().connection();
         long entity = again.self().getEntity();
         Vec3 original = Vec3.of(again.self().getTransform().getLocation());
-        Vec3 target = original.plus(DIRECTION.scaled(50));
         int markA = a.inbox().size();
         int markB = b.connection().inbox().size();
-        SceneAdminClient.HttpResult result = admin.teleportRaw(again.player().playerId(), target.x(), target.y(), target.z());
+        Vec3 target = original.plus(TELEPORT_OFFSETS.getFirst());
         if (!expectDevAllowed) {
+            SceneAdminClient.HttpResult result = admin.teleportRaw(again.player().playerId(), target.x(), target.y(), target.z());
             report.check(result.status() == 403, "瞬移：prod管理口回403", "HTTP " + result.status() + " " + result.text(),
                     "movement-broadcast-spec §11.6");
             report.note("--expect-dev deny：已核对403，跳过瞬移段余下步骤，行走/重登/跳跃照跑");
             return again;
         }
-        if (result.status() != 200) throw new RobotException("瞬移管理口返回HTTP " + result.status()
-                + SceneAdminClient.statusHint(result.status()) + "：" + result.text());
-        requireTeleportTip(SceneAdminClient.teleportTip(result));
+        int tip = 1005;
+        for (Vec3 offset : TELEPORT_OFFSETS) {
+            target = original.plus(offset);
+            markA = a.inbox().size();
+            markB = b.connection().inbox().size();
+            SceneAdminClient.HttpResult result = admin.teleportRaw(again.player().playerId(), target.x(), target.y(), target.z());
+            if (result.status() != 200) throw new RobotException("瞬移管理口返回HTTP " + result.status()
+                    + SceneAdminClient.statusHint(result.status()) + "：" + result.text());
+            tip = SceneAdminClient.teleportTip(result);
+            if (tip != 1005) break;
+        }
+        requireTeleportTip(tip);
         Received outgoing = awaitTeleport(again, markA);
         TeleportS2C teleport = outgoing.parse(TeleportS2C.parser());
         Reentry moved = at(again, Vec3.of(teleport.getTransform().getLocation()));
