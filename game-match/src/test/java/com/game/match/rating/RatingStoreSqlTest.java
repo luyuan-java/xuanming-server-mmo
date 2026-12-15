@@ -169,10 +169,10 @@ class RatingStoreSqlTest extends RatingStoreCases {
 
         assertThat(columns).containsExactly(
                 "match_rating.player_id bigint unsigned", "match_rating.rating_centi bigint", "match_rating.games int unsigned",
-                "match_rating.updated_at_ms bigint unsigned",
+                "match_rating.updated_at_ms bigint unsigned", "match_rating.match_mode int",
                 "match_rating_applied.battle_id bigint unsigned", "match_rating_applied.match_mode int",
                 "match_rating_applied.delta_a_centi bigint", "match_rating_applied.applied_at_ms bigint unsigned");
-        assertThat(indexes).containsExactlyInAnyOrder("match_rating.PRIMARY(player_id)",
+        assertThat(indexes).containsExactlyInAnyOrder("match_rating.PRIMARY(player_id)", "match_rating.PRIMARY(match_mode)",
                 "match_rating_applied.idx_match_rating_applied_0(applied_at_ms)", "match_rating_applied.PRIMARY(battle_id)");
 
         db.putRating(1, 151_600, 1);

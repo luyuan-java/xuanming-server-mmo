@@ -188,7 +188,7 @@ class MemberPrecheckIntegrationTest {
         long b = online(1, 7);
         lock(b);
 
-        assertThat(precheck(redis).check(List.of(a, b), d())).isEqualTo(Result.failed(Reason.IN_BATTLE, b));
+        assertThat(precheck(redis).check(List.of(a, b), d())).isEqualTo(Result.failed(Reason.IN_BATTLE, b, 9001L));
         assertThat(ticketChecks).as("有锁的人不碰票据").containsExactly(a);
 
         redis.getKeys().delete(REDIS_KEYS.battleLock(b));
@@ -240,7 +240,7 @@ class MemberPrecheckIntegrationTest {
 
         Result blocked = precheck(redis).check(List.of(a, b), d());
 
-        assertThat(blocked).as("b 还在战斗里：先报战斗锁").isEqualTo(Result.failed(Reason.IN_BATTLE, b));
+        assertThat(blocked).as("b 还在战斗里：先报战斗锁").isEqualTo(Result.failed(Reason.IN_BATTLE, b, 9001L));
         assertThat(ticketOf(a)).as("a 没有战斗锁：ready 票是残留，已被条件删清掉").isEmpty();
         assertThat(ticketOf(b).orElseThrow().state()).as("b 有战斗锁：没走到票据这一项，ready 票原样").isEqualTo(TicketState.READY);
 

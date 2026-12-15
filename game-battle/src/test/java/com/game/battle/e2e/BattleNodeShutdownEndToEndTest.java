@@ -142,6 +142,8 @@ class BattleNodeShutdownEndToEndTest {
             cw.expect("verify-ok:" + battleId);
             cw.expect("push:" + NOTIFY_SPECTATE_STATE);
             try (DirectClient unverified = DirectClient.connect("127.0.0.1", CLIENT_PORT)) {
+                // 发 1 字节不完整长度头唤醒 Linux Epoll TCP_DEFER_ACCEPT，使连接真正进入 preAuth 池且仍保持未握手
+                unverified.sendRaw(new byte[] {0});
                 ca.expectSilence(Duration.ofMillis(200));
 
                 node.stop();

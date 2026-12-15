@@ -91,40 +91,69 @@ public final class KafkaTopicAdmin implements TopicAdmin {
 
     @Override
     public Map<String,Integer> minimumReplicaCounts(Collection<String> topics,Duration timeout){
-        try{
-            Map<String,Integer> counts=new HashMap<>();
-            for(var entry:admin.describeTopics(topics).allTopicNames().get(timeout.toMillis(),TimeUnit.MILLISECONDS).entrySet()){
-                int minimum=entry.getValue().partitions().stream().mapToInt(partition->
-                        (int)partition.replicas().stream().map(org.apache.kafka.common.Node::id).distinct().count()).min().orElse(0);
-                counts.put(entry.getKey(),minimum);
+        long deadline=System.nanoTime()+Math.max(1L,timeout.toNanos());
+        while(true){
+            long leftMs=Math.max(1L,TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime()));
+            try{
+                Map<String,Integer> counts=new HashMap<>();
+                for(var entry:admin.describeTopics(topics).allTopicNames().get(leftMs,TimeUnit.MILLISECONDS).entrySet()){
+                    int minimum=entry.getValue().partitions().stream().mapToInt(partition->
+                            (int)partition.replicas().stream().map(org.apache.kafka.common.Node::id).distinct().count()).min().orElse(0);
+                    counts.put(entry.getKey(),minimum);
+                }
+                return counts;
+            }catch(ExecutionException error){
+                if(error.getCause() instanceof UnknownTopicOrPartitionException && System.nanoTime()<deadline){
+                    sleepPropagation(deadline,"查询实际topic副本数被中断");
+                    continue;
+                }
+                throw unavailable("查询实际topic副本数失败",error.getCause());
             }
-            return counts;
-        }catch(ExecutionException error){throw unavailable("查询实际topic副本数失败",error.getCause());}
-        catch(TimeoutException error){throw unavailable("查询实际topic副本数超时",error);}
-        catch(InterruptedException error){Thread.currentThread().interrupt();throw unavailable("查询实际topic副本数被中断",error);}
+            catch(TimeoutException error){throw unavailable("查询实际topic副本数超时",error);}
+            catch(InterruptedException error){Thread.currentThread().interrupt();throw unavailable("查询实际topic副本数被中断",error);}
+        }
     }
 
     @Override
     public Map<String, String> configs(String topic, Collection<String> keys, Duration timeout) {
         ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
-        try {
-            Config config = admin.describeConfigs(List.of(resource)).all()
-                    .get(timeout.toMillis(), TimeUnit.MILLISECONDS).get(resource);
-            Map<String, String> out = new HashMap<>();
-            for (String key : keys) {
-                ConfigEntry entry = config.get(key);
-                if (entry != null && entry.value() != null) {
-                    out.put(key, entry.value());
+        long deadline = System.nanoTime() + Math.max(1L, timeout.toNanos());
+        while (true) {
+            long leftMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+            try {
+                Config config = admin.describeConfigs(List.of(resource)).all()
+                        .get(leftMs, TimeUnit.MILLISECONDS).get(resource);
+                Map<String, String> out = new HashMap<>();
+                for (String key : keys) {
+                    ConfigEntry entry = config.get(key);
+                    if (entry != null && entry.value() != null) {
+                        out.put(key, entry.value());
+                    }
                 }
+                return out;
+            } catch (ExecutionException ex) {
+                if (ex.getCause() instanceof UnknownTopicOrPartitionException && System.nanoTime() < deadline) {
+                    sleepPropagation(deadline, "读 topic 配置被中断");
+                    continue;
+                }
+                throw unavailable("读 topic " + topic + " 配置失败", ex.getCause());
+            } catch (TimeoutException ex) {
+                throw unavailable("读 topic " + topic + " 配置超时", ex);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw unavailable("读 topic 配置被中断", ex);
             }
-            return out;
-        } catch (ExecutionException ex) {
-            throw unavailable("读 topic " + topic + " 配置失败", ex.getCause());
-        } catch (TimeoutException ex) {
-            throw unavailable("读 topic " + topic + " 配置超时", ex);
-        } catch (InterruptedException ex) {
+        }
+    }
+
+    /** 多 broker KRaft 建表后元数据同步存在毫秒级窗口，命中瞬态 UnknownTopicOrPartition 时在预算内退避重试。 */
+    private static void sleepPropagation(long deadline, String interruptedMessage) {
+        long sleepMs = Math.min(100L, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
+        try {
+            Thread.sleep(sleepMs);
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw unavailable("读 topic 配置被中断", ex);
+            throw unavailable(interruptedMessage, e);
         }
     }
 

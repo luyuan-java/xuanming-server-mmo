@@ -161,7 +161,8 @@ class ChallengeStoreIntegrationTest extends ChallengeStoreContract {
                 Map.entry("target", Long.toUnsignedString(target)),
                 Map.entry("config", "4"),
                 Map.entry("expires_at_ms", Long.toString(expiresAtMs)),
-                Map.entry("now_ms", Long.toString(consumed.redisNowMs())));
+                Map.entry("now_ms", Long.toString(consumed.redisNowMs())),
+                Map.entry("custom_rules", ""));
         assertThat(pttl(REDIS_KEYS.matchChallengeDone(id))).isBetween(55_000L, 60_000L);
         assertThat(REDIS_KEYS.matchChallengeDone(id)).startsWith("game:{match}:challenge-done:");
     }

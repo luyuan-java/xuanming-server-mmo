@@ -36,4 +36,22 @@ class KafkaTopicAdminMetadataTest {
         assertThat(new KafkaTopicAdmin(api).minimumReplicaCounts(names, Duration.ofSeconds(1)))
                 .containsExactlyInAnyOrderEntriesOf(Map.of("audit", 2, "empty", 0));
     }
+
+    @Test void 瞬态未知topic在预算内重试后取到真实副本数() {
+        var api = mock(Admin.class);
+        var failing = mock(DescribeTopicsResult.class);
+        var ready = mock(DescribeTopicsResult.class);
+        var topic = mock(TopicDescription.class);
+        var part = mock(TopicPartitionInfo.class);
+        when(part.replicas()).thenReturn(List.of(new Node(1, "b1", 9092), new Node(2, "b2", 9092), new Node(3, "b3", 9092)));
+        when(topic.partitions()).thenReturn(List.of(part));
+        var failedFuture = new org.apache.kafka.common.internals.KafkaFutureImpl<Map<String, TopicDescription>>();
+        failedFuture.completeExceptionally(new org.apache.kafka.common.errors.UnknownTopicOrPartitionException("propagating"));
+        when(failing.allTopicNames()).thenReturn(failedFuture);
+        when(ready.allTopicNames()).thenReturn(KafkaFuture.completedFuture(Map.of("g9673", topic)));
+        when(api.describeTopics(List.of("g9673"))).thenReturn(failing, ready);
+
+        assertThat(new KafkaTopicAdmin(api).minimumReplicaCounts(List.of("g9673"), Duration.ofSeconds(2)))
+                .containsExactly(Map.entry("g9673", 3));
+    }
 }

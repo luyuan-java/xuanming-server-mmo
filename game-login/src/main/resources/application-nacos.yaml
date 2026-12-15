@@ -12,3 +12,5 @@ game:
   dubbo:
     scene-manager-url: ""
     content-guard-url: ""
+    guild-url: ""
+    match-url: ""

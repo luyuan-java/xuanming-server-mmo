@@ -99,13 +99,11 @@ public class AuthorityDataSourcePolicy {
             Collection<String> configured=(Collection<String>)get(bean,"getConnectionInitSqls");
             List<String> init=AuthorityDataSource.checkedInitialization(configured==null?List.of():configured);
             String url=(String)get(bean,"getUrl"), driverClass=(String)get(bean,"getDriverClassName");
-            // DruidDataSourceWrapper 在 afterPropertiesSet() 才回填 spring.datasource.*；BPP 阶段按同源环境读取并回写，避免误判缺 URL 或晚于 setDriver 覆写 driverClassName。
+            // DruidDataSourceWrapper 在 afterPropertiesSet() 才回填 spring.datasource.*；仅当 bean 尚未设 URL 时从同源环境回读 URL 与 driverClassName，避免覆盖测试池显式指定的 H2 URL。
             if((url==null||url.isBlank())&&environment!=null){
                 url=environment.getProperty("spring.datasource.url");
                 if(url!=null&&!url.isBlank())bean.getClass().getMethod("setUrl",String.class).invoke(bean,url);
-            }
-            if((driverClass==null||driverClass.isBlank())&&environment!=null){
-                driverClass=environment.getProperty("spring.datasource.driver-class-name");
+                if(driverClass==null||driverClass.isBlank())driverClass=environment.getProperty("spring.datasource.driver-class-name");
             }
             AuthorityDataSource.validateUrl(url);
             Driver actual=(Driver)get(bean,"getDriver");

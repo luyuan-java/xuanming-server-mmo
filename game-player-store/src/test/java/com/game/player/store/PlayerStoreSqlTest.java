@@ -2548,9 +2548,10 @@ class PlayerStoreSqlTest {
                 });
                 var pool=new DruidDataSource();normalPool=pool;
                 try{
-                    pool.setUrl(fixture.jdbcUrl("?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000"));
+                    pool.setUrl(fixture.jdbcUrl("?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000&sessionVariables=transaction_isolation='READ-COMMITTED'"));
                     pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());
                     pool.setMaxActive(12);pool.setMaxWait(1000);
+                    pool.setDefaultTransactionIsolation(java.sql.Connection.TRANSACTION_READ_COMMITTED);
                     AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),REQUIRE_TIDB);
                     try(var connection=pool.getConnection()){StrongTiDbConnectionPolicy.verify(connection,REQUIRE_TIDB);}
                     return pool;

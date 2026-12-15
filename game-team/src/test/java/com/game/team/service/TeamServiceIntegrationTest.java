@@ -243,6 +243,11 @@ class TeamServiceIntegrationTest {
                 .setExpectedTeamId(tid).build());
         bodies.put(TeamMethods.CONFIRM_RANKED_PRESET, com.game.proto.team.ConfirmRankedPresetRequest.newBuilder()
                 .setExpectedTeamId(tid).setCharacterPresetId(101).setPetPresetId(201).setRuleVersion(1).build());
+        bodies.put(TeamMethods.SET_TEAM_FORMATION, com.game.proto.team.SetTeamFormationRequest.newBuilder()
+                .setExpectedTeamId(tid).build());
+        bodies.put(TeamMethods.RECALL_TEAM_MEMBERS, com.game.proto.team.RecallTeamMembersRequest.newBuilder()
+                .setExpectedTeamId(tid).build());
+        bodies.put(TeamMethods.REQUEST_TEAM_VOICE_TOKEN, com.game.proto.team.RequestTeamVoiceTokenRequest.getDefaultInstance());
         assertThat(bodies.keySet()).containsExactlyElementsOf(TeamMethods.REQUESTS);
 
         Map<String, SessionContext> sessions = new LinkedHashMap<>();
@@ -257,6 +262,10 @@ class TeamServiceIntegrationTest {
                     ListMyInvitesResponse r = ListMyInvitesResponse.parseFrom(reply.getBody());
                     assertThat(r.getErrorMessage().getId()).isEqualTo(TeamTips.PLAYER_ID);
                     assertThat(r.getInvitesList()).isEmpty();
+                } else if (m.getKey().equals(TeamMethods.REQUEST_TEAM_VOICE_TOKEN)) {
+                    com.game.proto.team.RequestTeamVoiceTokenResponse r = com.game.proto.team.RequestTeamVoiceTokenResponse.parseFrom(reply.getBody());
+                    assertThat(r.getErrorMessage().getId()).isEqualTo(TeamTips.PLAYER_ID);
+                    assertThat(r.getToken()).isEmpty();
                 } else {
                     TeamResponse r = TeamResponse.parseFrom(reply.getBody());
                     assertThat(r.getErrorMessage().getId()).as("%s/%s", s.getKey(), m.getKey()).isEqualTo(TeamTips.PLAYER_ID);

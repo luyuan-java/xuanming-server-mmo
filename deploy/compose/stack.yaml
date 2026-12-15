@@ -139,6 +139,7 @@ services:
       <<: *common-env
       GAME_ADVERTISE_HOST: "game-content-guard"
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
+      GAME_LOGIN_URL: "tri://game-login:20881"
     depends_on:
       redis: {condition: service_healthy}
     healthcheck:
@@ -162,6 +163,8 @@ services:
       GAME_LOGIN_DEV_PASSWORD: "${GAME_LOGIN_DEV_PASSWORD:?缺少 GAME_LOGIN_DEV_PASSWORD}"
       GAME_DUBBO_SCENEMANAGERURL: "tri://game-scene-manager:20882"
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
+      GAME_DUBBO_GUILDURL: "tri://game-guild:20886"
+      GAME_DUBBO_MATCHURL: "tri://game-match:20888"
       GAME_LOGIN_CONTENT_GUARD_ENABLED: "true"
       GAME_LOGIN_MODE: "dev"
     depends_on:
@@ -503,6 +506,7 @@ services:
       GAME_GM_BIND_ADDRESS: "0.0.0.0"
       GAME_GM_GATEWAY_URL: "http://game-data:18106"
       GAME_GM_ALLOW_INSECURE_INTERNAL_GATEWAY: "true"
+      GAME_GM_AUTO_INIT_SCHEMA: "false"
       GAME_DUBBO_MAILURL: "tri://game-mail:20916"
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
       MAIL_PRODUCER_SECRET_ADMIN: "${MAIL_PRODUCER_SECRET_ADMIN:?缺少 MAIL_PRODUCER_SECRET_ADMIN}"

@@ -69,6 +69,21 @@ class AuthorityPoolTiDbTest {
             assertFalse(pool.isInited());
         }finally{definitions.destroySingletons();}
     }
+    @Test void explicitH2PoolUrlKeepsH2DriverDespiteMysqlEnvironmentDefault()throws Exception{
+        var definitions=new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        definitions.registerSingleton("normalWriterBoot",org.mockito.Mockito.mock(WriterAuthority.class));
+        var env=new org.springframework.mock.env.MockEnvironment()
+                .withProperty("game.run-mode","test")
+                .withProperty("game.sql-authority.require-tidb","false")
+                .withProperty("spring.datasource.driver-class-name","com.mysql.cj.jdbc.Driver");
+        var policy=new AuthorityDataSourcePolicy.Installer(env,definitions.getBeanProvider(WriterAuthority.class));
+        try(var pool=new DruidDataSource()){
+            pool.setUrl("jdbc:h2:mem:explicit_h2_keeps_driver");
+            try{policy.postProcessBeforeInitialization(pool,"dataSource");}
+            catch(IllegalStateException missingH2){assertInstanceOf(ClassNotFoundException.class,missingH2.getCause());}
+            assertEquals("org.h2.Driver",pool.getDriverClassName());
+        }finally{definitions.destroySingletons();}
+    }
     @Test void 维护标记NORMAL可持行锁但数据库拒绝全部写与DDL()throws Exception{
         String root=System.getProperty("game.it.authority.jdbc",System.getProperty("game.it.mysql"));org.junit.jupiter.api.Assumptions.assumeTrue(root!=null&&!root.isBlank(),"未配置真实fixture：game.it.authority.jdbc（兼容game.it.mysql）");
         var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jmarkeracl",false,java.util.List.of(1));
