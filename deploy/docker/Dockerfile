@@ -18,8 +18,14 @@ WORKDIR /x
 # 只会匹配一个文件（repackage 把原始包改名为 .jar.original）；匹配到多个时 COPY 直接报错，不会悄悄选错
 COPY ${MODULE}/target/${MODULE}-*.jar app.jar
 # Spring Boot 3.3 起的分层解包（jarmode=tools 取代已弃用的 layertools）：解出 app.jar（Class-Path 指向 lib/）与 lib/，
-# 按 dependencies / spring-boot-loader / snapshot-dependencies / application 四层分目录
-RUN java -Djarmode=tools -jar app.jar extract --layers --destination out
+# 按 dependencies / spring-boot-loader / snapshot-dependencies / application 四层分目录。
+# game-robot 不依赖 spring-core（pom.xml），Spring Boot 3.5 的 jarmode=tools 需要 org.springframework.util.ClassUtils，
+# 仅对 game-robot 退回到直接放入可执行 fat jar（其余所有 Spring 进程模块解包失败一律中止构建）。
+RUN if ! java -Djarmode=tools -jar app.jar extract --layers --destination out; then \
+      [ "${MODULE}" = "game-robot" ] || exit 1; \
+      mkdir -p out/dependencies out/spring-boot-loader out/snapshot-dependencies out/application; \
+      cp app.jar out/application/app.jar; \
+    fi
 
 FROM ${JRE_IMAGE}
 # 非 root：固定数字 uid / gid 10001（K8s 的 runAsNonRoot 只认数字，同基线各镜像）。

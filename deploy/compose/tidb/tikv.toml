@@ -1,2 +1,11 @@
 [raftstore]
 raft-entry-max-size = "32MB"
+
+[rocksdb]
+max-open-files = 4096
+
+[raftdb]
+max-open-files = 4096
+
+[storage.block-cache]
+capacity = "256MB"
