@@ -329,7 +329,7 @@ public final class PlayerBattleService implements BattleHooks {
                 return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
             }
         }
-        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（沧澜港6 / 青岚镇4 / 月汐湾3），防原地跨图偷开。
+        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（沧澜港6 / 瀑布镇34 / 听涛渔寨23007），防原地跨图偷开。
         if (com.game.battle.engine.BattleConstants.isWildBossTrialKind(bossTrialKind)
                 && dungeonRow != null && dungeonRow.getSceneId() > 1) {
             int currentSceneConfigId = player.scene() != null ? player.scene().configId() : 0;

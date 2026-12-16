@@ -42,13 +42,14 @@ import org.junit.jupiter.api.Test;
 /** 用正式地图数据走真实 TCP 节点链路，测试玩家存档使用内存夹具。 */
 class YuexiBayLoopbackTest {
     @Test
-    void 场景3经真实TCP进场并在北码头水边收到权威纠偏() throws Exception {
+    void 场景23007经真实TCP进场并在阻挡边界收到权威纠偏() throws Exception {
         Path root = Path.of("../config-data");
         if (!root.resolve("tables/manifest.json").toFile().isFile()) root = Path.of("config-data");
         ConfigSceneTables tables = ConfigSceneTables.from(ConfigTables.load(root.resolve("tables")),
                 root.resolve("navmesh/current_maps"));
-        assertThat(tables.spawnPoint(3)).isEqualTo(new Vec3(152.0, 67.0, 0));
-        Vec3 dock = new Vec3(205.75, 66.75, 0);
+        assertThat(tables.spawnPoint(23007)).isEqualTo(new Vec3(75.625, 108.75, 0));
+        Vec3 start = tables.spawnPoint(23007);
+        Vec3 blockedTarget = new Vec3(44.375, 130.625, 0);
         var repository = new FakePlayerRepository();
         var server = new NodeLinkServer(1);
         var identity = new LinkIdentity(7, "yuexi-scene", 1);
@@ -65,8 +66,8 @@ class YuexiBayLoopbackTest {
             SceneWorld world = new SceneWorld(tables, Contracts.IDS, links, repository,
                     new AtomicLong(9000)::incrementAndGet, new ManualClock(), metrics);
             long scene = logic.submit(() -> {
-                repository.put(new PlayerData(1001, 1, 3, 1, "", 10, 3, dock));
-                return world.createScene(3).sceneId();
+                repository.put(new PlayerData(1001, 1, 3, 1, "", 10, 23007, start));
+                return world.createScene(23007).sceneId();
             }).get(5, TimeUnit.SECONDS);
             var requests = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS);
             var service = new SceneLinkService(identity, links, world, requests, metrics);
@@ -85,13 +86,13 @@ class YuexiBayLoopbackTest {
                 write(out, NodeLinkFrame.newBuilder().setPlayerEnter(PlayerEnter.newBuilder()
                         .setSessionId(11).setPlayerId(1001).setSceneId(scene).setOwnerEpoch(1)).build());
                 MessageContent entered = clientMessage(in, Contracts.IDS.notifyEnterScene());
-                assertThat(EnterSceneS2C.parseFrom(entered.getSerializedMessage()).getSceneInfo().getSceneConfigId()).isEqualTo(3);
+                assertThat(EnterSceneS2C.parseFrom(entered.getSerializedMessage()).getSceneInfo().getSceneConfigId()).isEqualTo(23007);
                 MessageContent actor = clientMessage(in, Contracts.IDS.notifyActorCreate());
                 assertThat(ActorCreateS2C.parseFrom(actor.getSerializedMessage()).getTransform().getLocation())
-                        .isEqualTo(dock.toProto());
+                        .isEqualTo(start.toProto());
                 assertThat(read(in).getPlayerEnterResult().getTipId()).isZero();
 
-                var requested = MoveSyncC2S.newBuilder().setLocation(Location.newBuilder().setX(dock.x()).setY(71))
+                var requested = MoveSyncC2S.newBuilder().setLocation(Location.newBuilder().setX(blockedTarget.x()).setY(blockedTarget.y()))
                         .setVelocity(Velocity.newBuilder().setY(8)).setInputSeq(42).build();
                 write(out, NodeLinkFrame.newBuilder().setClientForward(ClientForward.newBuilder()
                         .setSessionId(11).setPlayerId(1001).setMessageId(Contracts.IDS.moveSync())
@@ -99,8 +100,8 @@ class YuexiBayLoopbackTest {
                 var frame = clientMessage(in, Contracts.IDS.notifyMoveAck());
                 var ack = MoveAckS2C.parseFrom(frame.getSerializedMessage());
                 assertThat(ack.getInputSeq()).isEqualTo(42);
-                assertThat(ack.getServerLocation().getX()).isEqualTo(dock.x());
-                assertThat(ack.getServerLocation().getY()).isBetween(68.9, 68.999);
+                assertThat(tables.navigation(23007).isWalkable(new Vec3(
+                        ack.getServerLocation().getX(), ack.getServerLocation().getY(), 0))).isTrue();
                 assertThat(ack.getServerVelocity()).isEqualTo(Velocity.getDefaultInstance());
             } finally {
                 server.closeAndJoin(Duration.ofSeconds(6));

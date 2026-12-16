@@ -33,16 +33,17 @@ class FestivalTeleportTest {
     }
 
     @Test
-    @EnabledIf("com.game.scene.world.CurrentMapNavigationTest#yuexiDataPresent")
-    void 月汐湾场景3可归队到码头但停在海上被拒绝_旧版场景3仍保留范围规则() {
+    void 听涛渔寨23007可归队到可走点但阻挡海域与不可走区域() {
         Path root = CurrentMapNavigationTest.navigationRoot();
-        Vec3 ocean = new Vec3(138.8125, 226.5625, 0);
-        Fixture yuexi = enter(3, CurrentMapNavigation.loadYuexi(root));
-        assertThat(yuexi.world.teleportWithinScene(yuexi.player, ocean, null, ADMIN)).isEqualTo(INVALID_TARGET);
-        assertThat(yuexi.sink.to(1, 11)).isEmpty();
-        Vec3 dock = new Vec3(169.75, 181.25, 0.05);
-        assertThat(yuexi.world.teleportWithinScene(yuexi.player, dock, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
-        assertThat(yuexi.player.position()).isEqualTo(new Vec3(dock.x(), dock.y(), 0));
+        CurrentMapNavigation map23007 = CurrentMapNavigation.loadVersionedCurrentMap(
+                root, CurrentMapNavigation.MAP23007_FOLDER, 23007);
+        Vec3 blocked = new Vec3(44.375, 130.625, 0);
+        Fixture hamlet = enter(23007, map23007);
+        assertThat(hamlet.world.teleportWithinScene(hamlet.player, blocked, null, ADMIN)).isEqualTo(INVALID_TARGET);
+        assertThat(hamlet.sink.to(1, 11)).isEmpty();
+        Vec3 plaza = new Vec3(116.875, 72.5, 0.05);
+        assertThat(hamlet.world.teleportWithinScene(hamlet.player, plaza, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
+        assertThat(hamlet.player.position()).isEqualTo(new Vec3(plaza.x(), plaza.y(), 0));
     }
 
     private record Fixture(SceneWorld world, ScenePlayer player, RecordingSink sink) { }

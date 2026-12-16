@@ -72,16 +72,9 @@ public final class ConfigSceneTables implements SceneTables {
                     throw new IllegalStateException("新版主世界导航路径缺少 /scene.bin: " + row.getId());
                 }
                 String relativeFolder = nav.substring(CURRENT_NAV_PREFIX.length(), nav.length() - "/scene.bin".length());
-                CurrentMapNavigation grid;
-                if (row.getId() == 3 && CurrentMapNavigation.YUEXI_FOLDER.equals(relativeFolder)) {
-                    grid = loaded.computeIfAbsent(relativeFolder, k -> CurrentMapNavigation.loadYuexi(navigationRoot));
-                } else if (row.getId() == 3) {
-                    throw new IllegalStateException("新版主世界导航与 BaseScene 不匹配: " + row.getId());
-                } else {
-                    int expectedSceneId = row.getId();
-                    grid = loaded.computeIfAbsent(relativeFolder,
-                            k -> CurrentMapNavigation.loadVersionedCurrentMap(navigationRoot, k, expectedSceneId));
-                }
+                int expectedSceneId = row.getId();
+                CurrentMapNavigation grid = loaded.computeIfAbsent(relativeFolder,
+                        k -> CurrentMapNavigation.loadVersionedCurrentMap(navigationRoot, k, expectedSceneId));
                 if (!spawn.isFinite() || spawn.z() != grid.spawn().z()
                         || grid.spawn().horizontalDistance(spawn) > 1e-9 || !grid.isWalkable(spawn)) {
                     throw new IllegalStateException("BaseScene 出生点与新版主世界导航不一致: " + row.getId());
