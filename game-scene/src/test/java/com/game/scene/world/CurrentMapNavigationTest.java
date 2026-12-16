@@ -27,7 +27,7 @@ class CurrentMapNavigationTest {
     }
 
     @Test
-    void 现役12张正式主世界导航可加载且出生点与外域阻挡一致() {
+    void 现役11张正式主世界导航可加载且出生点与外域阻挡一致() {
         CurrentMapNavigation guiyuan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAIN_GUIYUAN_FOLDER, 1);
         assertThat(guiyuan.isWalkable(guiyuan.spawn())).isTrue();
@@ -53,11 +53,6 @@ class CurrentMapNavigationTest {
                 navigationRoot(), CurrentMapNavigation.YUNYIN_ESTATE_FOLDER, 15);
         assertThat(yunyin.isWalkable(yunyin.spawn())).isTrue();
         assertThat(yunyin.isWalkable(new Vec3(64.25, 232.25, 0))).isFalse();
-
-        CurrentMapNavigation map08000 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP08000_FOLDER, 8000);
-        assertThat(map08000.isWalkable(map08000.spawn())).isTrue();
-        assertThat(map08000.isWalkable(new Vec3(95.25, 132.25, 0))).isFalse();
 
         CurrentMapNavigation map09000 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP09000_FOLDER, 9000);
