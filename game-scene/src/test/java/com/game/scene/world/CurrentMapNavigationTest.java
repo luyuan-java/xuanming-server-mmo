@@ -27,19 +27,11 @@ class CurrentMapNavigationTest {
     }
 
     @Test
-    void 现役14张正式主世界导航可加载且出生点与外域阻挡一致() {
+    void 现役12张正式主世界导航可加载且出生点与外域阻挡一致() {
         CurrentMapNavigation guiyuan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAIN_GUIYUAN_FOLDER, 1);
         assertThat(guiyuan.isWalkable(guiyuan.spawn())).isTrue();
         assertThat(guiyuan.isWalkable(new Vec3(Double.NaN, 100, 0))).isFalse();
-
-        CurrentMapNavigation waterwheel = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.WATERWHEEL_FOLDER, 20000);
-        assertThat(waterwheel.isWalkable(waterwheel.spawn())).isTrue();
-        assertThat(waterwheel.isWalkable(new Vec3(87.1875, 148.4375, 0))).isTrue();
-        assertThat(waterwheel.isWalkable(new Vec3(314.53125, 126.5625, 0))).isTrue();
-        assertThat(waterwheel.isWalkable(new Vec3(273.125, 22.65625, 0))).isFalse();
-        assertThat(waterwheel.isWalkable(new Vec3(16.0, 160.0, 0))).isFalse();
 
         CurrentMapNavigation canglan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.CANGLAN_FOLDER, 6);
@@ -88,11 +80,6 @@ class CurrentMapNavigationTest {
                 navigationRoot(), CurrentMapNavigation.MAP40140_FOLDER, 40140);
         assertThat(map40140.isWalkable(map40140.spawn())).isTrue();
         assertThat(map40140.isWalkable(new Vec3(46.0, 92.0, 0))).isFalse();
-
-        CurrentMapNavigation map50001 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP50001_FOLDER, 50001);
-        assertThat(map50001.isWalkable(map50001.spawn())).isTrue();
-        assertThat(map50001.isWalkable(new Vec3(94.0, 122.0, 0))).isFalse();
 
         CurrentMapNavigation map14Courtyard = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP14_COURTYARD_FOLDER, 30);
