@@ -7,11 +7,11 @@ import java.nio.file.Path;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-/** 用仓库里同步来的真实配置表（config-data/tables）核对 10 张现役地图的出生点与导航。 */
+/** 用仓库里同步来的真实配置表（config-data/tables）核对 9 张现役地图的出生点与导航。 */
 class ConfigSceneTablesTest {
 
     private static final int[] ACTIVE_WORLD_IDS = {
-            1, 15, 30, 34, 7000, 9000, 18000, 19000, 23007, 40140
+            1, 15, 30, 34, 9000, 18000, 19000, 23007, 40140
     };
 
     private static ConfigSceneTables tables;
@@ -32,17 +32,16 @@ class ConfigSceneTablesTest {
     }
 
     @Test
-    void 首登主世界与10张现役地图出生点一致() {
+    void 首登主世界与9张现役地图出生点一致() {
         assertThat(tables.worldSceneConfigIds()).first().isEqualTo(1);
         assertThat(tables.worldSceneConfigIds()).containsExactlyInAnyOrder(
-                1, 15, 30, 34, 7000, 9000, 18000, 19000, 23007, 40140);
-        assertThat(tables.worldSceneConfigIds()).doesNotContain(3, 4, 6, 25, 1007, 3000, 8000, 8100, 15000, 20000, 50001);
+                1, 15, 30, 34, 9000, 18000, 19000, 23007, 40140);
+        assertThat(tables.worldSceneConfigIds()).doesNotContain(3, 4, 6, 25, 1007, 3000, 7000, 8000, 8100, 15000, 20000, 50001);
 
         assertThat(tables.spawnPoint(1)).isEqualTo(new Vec3(64.0, 150.0, 0));
         assertThat(tables.spawnPoint(15)).isEqualTo(new Vec3(65.25, 125.25, 0));
         assertThat(tables.spawnPoint(30)).isEqualTo(new Vec3(52.0, 116.0, 0));
         assertThat(tables.spawnPoint(34)).isEqualTo(new Vec3(111.0, 167.5, 0));
-        assertThat(tables.spawnPoint(7000)).isEqualTo(new Vec3(123.75, 110.25, 0));
         assertThat(tables.spawnPoint(9000).horizontalDistance(new Vec3(85.0, 172.0, 0))).isLessThan(1e-9);
         assertThat(tables.spawnPoint(18000)).isEqualTo(new Vec3(249.84375, 148.4375, 0));
         assertThat(tables.spawnPoint(19000)).isEqualTo(new Vec3(87.75, 75.25, 0));
@@ -82,11 +81,6 @@ class ConfigSceneTablesTest {
         assertThat(map14Courtyard.spawn()).isEqualTo(tables.spawnPoint(30));
         assertThat(map14Courtyard.isWalkable(new Vec3(136.75, 5.25, 0))).isTrue();
         assertThat(map14Courtyard.isWalkable(new Vec3(88.75, 73.25, 0))).isFalse();
-
-        CurrentMapNavigation map07000 = (CurrentMapNavigation) tables.navigation(7000);
-        assertThat(map07000.spawn()).isEqualTo(tables.spawnPoint(7000));
-        assertThat(map07000.isWalkable(new Vec3(85.75, 85.25, 0))).isTrue();
-        assertThat(map07000.isWalkable(new Vec3(118.75, 145.25, 0))).isFalse();
 
         CurrentMapNavigation waterfallTown = (CurrentMapNavigation) tables.navigation(34);
         assertThat(waterfallTown.spawn()).isEqualTo(tables.spawnPoint(34));
