@@ -7,11 +7,11 @@ import java.nio.file.Path;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-/** 用仓库里同步来的真实配置表（config-data/tables）核对 11 张现役地图的出生点与导航。 */
+/** 用仓库里同步来的真实配置表（config-data/tables）核对 10 张现役地图的出生点与导航。 */
 class ConfigSceneTablesTest {
 
     private static final int[] ACTIVE_WORLD_IDS = {
-            1, 6, 15, 30, 34, 7000, 9000, 18000, 19000, 23007, 40140
+            1, 15, 30, 34, 7000, 9000, 18000, 19000, 23007, 40140
     };
 
     private static ConfigSceneTables tables;
@@ -32,14 +32,13 @@ class ConfigSceneTablesTest {
     }
 
     @Test
-    void 首登主世界与11张现役地图出生点一致() {
+    void 首登主世界与10张现役地图出生点一致() {
         assertThat(tables.worldSceneConfigIds()).first().isEqualTo(1);
         assertThat(tables.worldSceneConfigIds()).containsExactlyInAnyOrder(
-                1, 6, 15, 30, 34, 7000, 9000, 18000, 19000, 23007, 40140);
-        assertThat(tables.worldSceneConfigIds()).doesNotContain(3, 4, 25, 1007, 3000, 8000, 8100, 15000, 20000, 50001);
+                1, 15, 30, 34, 7000, 9000, 18000, 19000, 23007, 40140);
+        assertThat(tables.worldSceneConfigIds()).doesNotContain(3, 4, 6, 25, 1007, 3000, 8000, 8100, 15000, 20000, 50001);
 
         assertThat(tables.spawnPoint(1)).isEqualTo(new Vec3(64.0, 150.0, 0));
-        assertThat(tables.spawnPoint(6).horizontalDistance(new Vec3(129.4218017965555, 23.110906512290242, 0))).isLessThan(1e-9);
         assertThat(tables.spawnPoint(15)).isEqualTo(new Vec3(65.25, 125.25, 0));
         assertThat(tables.spawnPoint(30)).isEqualTo(new Vec3(52.0, 116.0, 0));
         assertThat(tables.spawnPoint(34)).isEqualTo(new Vec3(111.0, 167.5, 0));
@@ -68,12 +67,6 @@ class ConfigSceneTablesTest {
         assertThat(guiyuan.isWalkable(new Vec3(96.0, 208.0, 0))).isTrue();
         assertThat(guiyuan.isWalkable(new Vec3(122.5, 208.0, 0))).isFalse();
         assertThat(guiyuan.isWalkable(new Vec3(96.0, 56.0, 0))).isFalse();
-
-        CurrentMapNavigation canglan = (CurrentMapNavigation) tables.navigation(6);
-        assertThat(canglan.spawn().horizontalDistance(tables.spawnPoint(6))).isLessThan(1e-9);
-        assertThat(canglan.isWalkable(new Vec3(120.533616179, 148.266339535, 0))).isTrue();
-        assertThat(canglan.isWalkable(new Vec3(242.844505022, 239.644502001, 0))).isTrue();
-        assertThat(canglan.isWalkable(new Vec3(159.99997509270906, 270.22177312672136, 0))).isFalse();
 
         CurrentMapNavigation summit = (CurrentMapNavigation) tables.navigation(18000);
         assertThat(summit.spawn()).isEqualTo(tables.spawnPoint(18000));

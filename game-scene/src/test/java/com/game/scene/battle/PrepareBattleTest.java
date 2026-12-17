@@ -1247,7 +1247,7 @@ class PrepareBattleTest {
 
     @Test
     void 野外灵宠栖息地必须在对应野外图备战_主城演练不受限() {
-        // 玩家在主城(scene1, configId=1)请求沧澜港栖息地(Dungeon 202, allow_pet_capture=1, scene_id=6) -> 必须回 1006 且不写锁。
+        // 玩家在主城(scene1, configId=1)请求观海长堤栖息地(Dungeon 202, allow_pet_capture=1, scene_id=9000) -> 必须回 1006 且不写锁。
         f.enter(SESSION, PLAYER);
         var mismatchReq = f.prepareRequest(PLAYER, BATTLE, f.deadline(), f.prepareDeadline())
                 .toBuilder().setBattleConfigId(202).build();
@@ -1262,10 +1262,10 @@ class PrepareBattleTest {
         f.drain();
         assertThat(BattleFixture.tipOf(BattleFixture.done(practiceReply))).isZero();
 
-        // 另一名玩家身处沧澜港(configId=6)请求沧澜港栖息地(Dungeon 202) -> 正常通过。
-        var scene6 = f.world.createScene(6);
+        // 另一名玩家身处观海长堤(configId=9000)请求观海长堤栖息地(Dungeon 202) -> 正常通过。
+        var scene9000 = f.world.createScene(9000);
         long wildPlayer = PLAYER + 1;
-        f.enter(SESSION + 1, wildPlayer, 1, scene6, PlayerState.getDefaultInstance());
+        f.enter(SESSION + 1, wildPlayer, 1, scene9000, PlayerState.getDefaultInstance());
         var habitatReq = f.prepareRequest(wildPlayer, BATTLE + 2, f.deadline(), f.prepareDeadline())
                 .toBuilder().setBattleConfigId(202).build();
         var habitatReply = f.battle.prepare(habitatReq);
@@ -1275,7 +1275,7 @@ class PrepareBattleTest {
 
     @Test
     void 卷四三境明雷野外首领必须在对应野外图备战() {
-        // 主城(scene1, configId=1)请求沧澜港风眼明雷首领(Dungeon 113, boss_trial_kind=12, scene_id=6) -> 必须拒收(1006)且不写锁。
+        // 主城(scene1, configId=1)请求观海长堤风眼明雷首领(Dungeon 113, boss_trial_kind=12, scene_id=9000) -> 必须拒收(1006)且不写锁。
         f.enter(SESSION, PLAYER);
         var mismatchReq = f.prepareRequest(PLAYER, BATTLE, f.deadline(), f.prepareDeadline())
                 .toBuilder().setBattleConfigId(113).build();
@@ -1283,10 +1283,10 @@ class PrepareBattleTest {
         assertThat(BattleFixture.tipOf(mismatchResp)).isEqualTo(FEATURE_UNAVAILABLE);
         assertThat(f.locks.ops()).isEmpty();
 
-        // 身处沧澜港(configId=6)请求 Dungeon 113 -> 通过。
-        var scene6 = f.world.createScene(6);
+        // 身处观海长堤(configId=9000)请求 Dungeon 113 -> 通过。
+        var scene9000 = f.world.createScene(9000);
         long wildPlayer = PLAYER + 1;
-        f.enter(SESSION + 1, wildPlayer, 1, scene6, PlayerState.getDefaultInstance());
+        f.enter(SESSION + 1, wildPlayer, 1, scene9000, PlayerState.getDefaultInstance());
         var okReq = f.prepareRequest(wildPlayer, BATTLE + 1, f.deadline(), f.prepareDeadline())
                 .toBuilder().setBattleConfigId(113).build();
         var okReply = f.battle.prepare(okReq);
@@ -1296,29 +1296,29 @@ class PrepareBattleTest {
 
     @Test
     void 野外灵潮珍兽潮必须同时满足对应野外图与灵潮激活窗口() {
-        // 校验确定性灵潮窗口（[6, 3, 4] 每小时轮转，前 40 分钟激活，后 20 分钟休潮）。
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(0L, 6)).isTrue();
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(2399L, 6)).isTrue();
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(2400L, 6)).isFalse();
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(3600L, 3)).isTrue();
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(7200L, 4)).isTrue();
+        // 校验确定性灵潮窗口（[9000, 23007, 34] 每小时轮转，前 40 分钟激活，后 20 分钟休潮）。
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(0L, 9000)).isTrue();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(2399L, 9000)).isTrue();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(2400L, 9000)).isFalse();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(3600L, 23007)).isTrue();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(7200L, 34)).isTrue();
 
-        // 对齐 ManualClock 到沧澜港(6)灵潮激活窗口起点（roundIndex % 3 == 0, offset = 0）。
+        // 对齐 ManualClock 到观海长堤(9000)灵潮激活窗口起点（roundIndex % 3 == 0, offset = 0）。
         long sec = f.clock.epochMillis() / 1000L;
         long targetRound = ((sec / 3600L) / 3L + 1L) * 3L;
         long activeMs = targetRound * 3600_000L + 60_000L;
         f.advance(activeMs - f.clock.epochMillis());
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(f.clock.epochMillis() / 1000L, 6)).isTrue();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(f.clock.epochMillis() / 1000L, 9000)).isTrue();
 
-        // 身处沧澜港(6)在沧澜港灵潮期请求 Dungeon 212 -> 通过。
-        var scene6 = f.world.createScene(6);
-        f.enter(SESSION, PLAYER, 1, scene6, PlayerState.getDefaultInstance());
+        // 身处观海长堤(9000)在观海长堤灵潮期请求 Dungeon 212 -> 通过。
+        var scene9000 = f.world.createScene(9000);
+        f.enter(SESSION, PLAYER, 1, scene9000, PlayerState.getDefaultInstance());
         var okReply = f.battle.prepare(f.prepareRequest(PLAYER, BATTLE, f.deadline(), f.prepareDeadline())
                 .toBuilder().setBattleConfigId(212).build());
         f.drain();
         assertThat(BattleFixture.tipOf(BattleFixture.done(okReply))).isZero();
 
-        // 另一名玩家身处主城(1)在沧澜港灵潮期请求 Dungeon 212 -> 场景不符，回 1006 且不写锁。
+        // 另一名玩家身处主城(1)在观海长堤灵潮期请求 Dungeon 212 -> 场景不符，回 1006 且不写锁。
         long cityPlayer = PLAYER + 1;
         f.enter(SESSION + 1, cityPlayer, 1, f.scene1, PlayerState.getDefaultInstance());
         var wrongMapResp = BattleFixture.done(f.battle.prepare(
@@ -1326,11 +1326,11 @@ class PrepareBattleTest {
                         .toBuilder().setBattleConfigId(212).build()));
         assertThat(BattleFixture.tipOf(wrongMapResp)).isEqualTo(FEATURE_UNAVAILABLE);
 
-        // 推进时钟至休潮期（offset = 2460s >= 2400s）：沧澜港玩家请求灵潮珍兽(212)被拒(1006)，但常态栖息地(202)仍通过。
+        // 推进时钟至休潮期（offset = 2460s >= 2400s）：观海长堤玩家请求灵潮珍兽(212)被拒(1006)，但常态栖息地(202)仍通过。
         f.advance(2_400_000L);
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(f.clock.epochMillis() / 1000L, 6)).isFalse();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(f.clock.epochMillis() / 1000L, 9000)).isFalse();
         long restPlayer = PLAYER + 2;
-        f.enter(SESSION + 2, restPlayer, 1, scene6, PlayerState.getDefaultInstance());
+        f.enter(SESSION + 2, restPlayer, 1, scene9000, PlayerState.getDefaultInstance());
         var restTideResp = BattleFixture.done(f.battle.prepare(
                 f.prepareRequest(restPlayer, BATTLE + 2, f.deadline(), f.prepareDeadline())
                         .toBuilder().setBattleConfigId(212).build()));
@@ -1344,9 +1344,9 @@ class PrepareBattleTest {
 
     @Test
     void 归元城原创NPC演武木桩残局奇谈须在归元城备战_木桩禁预设_结算零刷取() {
-        // 玩家在野外沧澜港(configId=6)请求归元城演武木桩(301)/残局(311)/奇谈(321) -> 场景不符拒回 1006 且不写锁。
-        var scene6 = f.world.createScene(6);
-        f.enter(SESSION, PLAYER, 1, scene6, PlayerState.getDefaultInstance());
+        // 玩家在野外观海长堤(configId=9000)请求归元城演武木桩(301)/残局(311)/奇谈(321) -> 场景不符拒回 1006 且不写锁。
+        var scene9000 = f.world.createScene(9000);
+        f.enter(SESSION, PLAYER, 1, scene9000, PlayerState.getDefaultInstance());
         for (int cfgId : new int[] { 301, 311, 321 }) {
             var wrongMap = BattleFixture.done(f.battle.prepare(
                     f.prepareRequest(PLAYER, BATTLE + cfgId, f.deadline(), f.prepareDeadline())

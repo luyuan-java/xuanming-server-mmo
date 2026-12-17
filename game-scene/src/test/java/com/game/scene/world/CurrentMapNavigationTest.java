@@ -27,19 +27,11 @@ class CurrentMapNavigationTest {
     }
 
     @Test
-    void 现役11张正式主世界导航可加载且出生点与外域阻挡一致() {
+    void 现役10张正式主世界导航可加载且出生点与外域阻挡一致() {
         CurrentMapNavigation guiyuan = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAIN_GUIYUAN_FOLDER, 1);
         assertThat(guiyuan.isWalkable(guiyuan.spawn())).isTrue();
         assertThat(guiyuan.isWalkable(new Vec3(Double.NaN, 100, 0))).isFalse();
-
-        CurrentMapNavigation canglan = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.CANGLAN_FOLDER, 6);
-        assertThat(canglan.isWalkable(canglan.spawn())).isTrue();
-        assertThat(canglan.isWalkable(new Vec3(120.533616179, 148.266339535, 0))).isTrue();
-        assertThat(canglan.isWalkable(new Vec3(242.844505022, 239.644502001, 0))).isTrue();
-        assertThat(canglan.isWalkable(new Vec3(159.99997509270906, 270.22177312672136, 0))).isFalse();
-        assertThat(canglan.isWalkable(new Vec3(256.84799844026566, 331.99881315231323, 0))).isFalse();
 
         CurrentMapNavigation summit = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.SUMMIT_SNOW_FOLDER, 18000);

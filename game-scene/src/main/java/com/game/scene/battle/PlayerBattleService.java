@@ -329,7 +329,7 @@ public final class PlayerBattleService implements BattleHooks {
                 return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
             }
         }
-        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（沧澜港6 / 瀑布镇34 / 听涛渔寨23007），防原地跨图偷开。
+        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（观海长堤9000 / 瀑布镇34 / 听涛渔寨23007），防原地跨图偷开。
         if (com.game.battle.engine.BattleConstants.isWildBossTrialKind(bossTrialKind)
                 && dungeonRow != null && dungeonRow.getSceneId() > 1) {
             int currentSceneConfigId = player.scene() != null ? player.scene().configId() : 0;
@@ -1950,7 +1950,7 @@ public final class PlayerBattleService implements BattleHooks {
      * 判定指定 UTC 秒时刻某野外图是否处于灵潮珍兽激活窗口（与 Go world_map_overview.go / C++ PlayerBattleSystem 同口径）。
      */
     static boolean isWorldTideActiveOnScene(long nowUnixSec, int sceneConfigId) {
-        // shortcut: uses default tide schedule [6,3,4]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
+        // shortcut: uses default tide schedule [9000,23007,34]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
         if (sceneConfigId <= 0 || nowUnixSec < 0) {
             return false;
         }
@@ -1960,7 +1960,7 @@ public final class PlayerBattleService implements BattleHooks {
         }
         long roundIndex = nowUnixSec / 3600L;
         int mod = (int) (roundIndex % 3L);
-        int tideScene = mod == 0 ? 6 : (mod == 1 ? 3 : 4);
+        int tideScene = mod == 0 ? 9000 : (mod == 1 ? 23007 : 34);
         return tideScene == sceneConfigId;
     }
 
