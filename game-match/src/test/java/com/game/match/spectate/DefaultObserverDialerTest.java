@@ -100,8 +100,9 @@ class DefaultObserverDialerTest {
 
         @Override
         public synchronized CompletableFuture<com.game.proto.RemoveObserverResponse> removeObserver(RemoveObserverRequest request) {
-            removes.add(request);
+            // 先记线程名再发布 removes，保证主线程观察到 !removes.isEmpty() 时 threads 已可见
             threads.add(Thread.currentThread().getName() + (Thread.currentThread().isVirtual() ? "|virtual" : "|platform"));
+            removes.add(request);
             return removeScript.isEmpty() ? CompletableFuture.completedFuture(com.game.proto.RemoveObserverResponse.newBuilder().setCancelled(true).setSpectatorOperationId(request.getSpectatorOperationId()).setTargetInstanceId(request.getTargetInstanceId()).build()) : removeScript.remove(0);
         }
 

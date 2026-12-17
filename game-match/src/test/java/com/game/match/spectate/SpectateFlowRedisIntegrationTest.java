@@ -454,7 +454,8 @@ class SpectateFlowRedisIntegrationTest {
             assertThat(remove.observerId()).isEqualTo(late);
             assertThat(remove.reason()).isEqualTo("concurrent_queue");
         });
-        assertThat(fx.markOf(late)).as("自我清退：标记按值删掉了").isEmpty();
+        // 自我清退里的按值删标记经 releaseAsync 异步发往 Redis：等它落盘再断言
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(fx.markOf(late)).as("自我清退：标记按值删掉了").isEmpty());
         assertThat(evictions("concurrent_queue", "removed")).isEqualTo(1.0);
         assertThat(outcomes()).containsExactly(Map.entry("queued", 3.0));
         assertThat(fx.index()).as("互斥的拒绝不动索引").containsOnlyKeys(SpectateRules.member(x));
