@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetOutcome;
 import com.game.common.time.GameDay;
-import com.game.guild.asset.AssetOpMetrics.PendingClass;
+import com.game.discovery.asset.PendingClass;
 import com.game.guild.asset.GuildAssetStore.AppliedOpBrief;
 import com.game.guild.asset.GuildAssetStore.AppliedOpsPage;
 import com.game.guild.asset.GuildAssetStore.Claimed;

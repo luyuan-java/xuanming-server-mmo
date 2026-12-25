@@ -584,6 +584,8 @@ def self_test():
             java.cache_clear()
         assert any(expected in problem for problem in problems[baseline:]), f"not reported: {expected}"
     self_test_tracks(services)
+    assert memory_fits("-Xmx576m -XX:MaxDirectMemorySize=128m -XX:+UseG1GC", "1Gi")
+    assert not memory_fits("-Xmx576m -XX:MaxDirectMemorySize=256m", "1Gi") and not memory_fits("-XX:MaxRAMPercentage=60", "1Gi")
     print(f"ok: all {len(SABOTAGE)} planted mistakes were reported")
     return 0
 
@@ -608,8 +610,6 @@ def self_test_tracks(services):
                       workload("game-login-canary", "game-login", {"game/track": "canary"}, canary_track),
                       workload("game-gate-z1", "game-gate", {"game/zone": "1"}, gate_track, addresses)], services)
         assert any(expected in problem for problem in problems) if expected else not problems, (expected, problems)
-
-
 
 
 def main():

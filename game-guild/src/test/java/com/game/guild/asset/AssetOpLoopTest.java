@@ -7,9 +7,9 @@ import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetCurrency;
 import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
+import com.game.discovery.asset.PendingClass;
 import com.game.discovery.workshard.GaugeFreshness;
 import com.game.guild.asset.AssetOpCaller.Delivery;
-import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.asset.AssetOpProcessor.Processed;
 import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.asset.GuildAssetStore.PendingGroup;
@@ -188,7 +188,7 @@ class AssetOpLoopTest {
     }
 
     @Test
-    void 有结局但未落盘_500毫秒后用同一seq再查() {
+    void 有结局但未落盘_头一次500毫秒后用同一seq再查_还没落盘就退避() {
         AssetOp op = claimOne(InMemoryAssetStore.pending(1, 11, 1, GOLD).build());
         reply(AssetOutcome.ASSET_OUTCOME_APPLIED, false, 0);
         loop().processClaimed(op);
@@ -197,6 +197,10 @@ class AssetOpLoopTest {
         assertThat(row.getNextAttemptMs()).isEqualTo(NOW + 500);
         assertThat(row.getLastOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED_VALUE);
         assertThat(count("game.guild.assetop.reschedule", "stream", "guild_debit", "reason", "await_durable")).isEqualTo(1);
+
+        clock.addAndGet(500);
+        loop().processClaimed(loop().claim(new OpKey(1, 11)).orElseThrow());
+        assertThat(store.row(1).getNextAttemptMs()).as("一直证明不了的行不能每 500 毫秒投一次").isEqualTo(clock.get() + 2 * BASE_MS);
     }
 
     @Test

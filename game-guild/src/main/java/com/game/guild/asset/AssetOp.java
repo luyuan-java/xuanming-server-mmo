@@ -21,13 +21,14 @@ import java.util.Objects;
  * @param attempts      已投递次数（决定退避与是否读已落盘账本）；uint32
  * @param deadlineMs    到期改发 Abort；0 = 永不中止。循环路径取库里的值（看得到离帮提前截止），同步路径取内存值（§2.3）
  * @param leaseToken    本次领取的令牌（同步路径是插行令牌）；重排按它 CAS
+ * @param lastOutcome   上一次落库记下的结局（AssetOutcome 数值）；已经停在「有结局、没落盘」的行据此退避
  * @param lastReason    上一次答复留下的原因码；唯一用途是部分发放（27007）的粘性证据
  * @param createdMs     建行时刻；0 = 同步首投（只有自动放弃的判定要看）
  * @param lastSendMs    最近一次可能已把请求发出去的时刻；0 = 同步首投，或老行没有记录
  */
 public record AssetOp(long opId, long playerId, int stream, long seq, long streamEpoch, long correlationId, int txType,
-                      AssetBundle bundle, int attempts, long deadlineMs, long leaseToken, int lastReason, long createdMs,
-                      long lastSendMs) {
+                      AssetBundle bundle, int attempts, long deadlineMs, long leaseToken, int lastOutcome, int lastReason,
+                      long createdMs, long lastSendMs) {
 
     public AssetOp {
         Objects.requireNonNull(bundle, "bundle");
@@ -37,7 +38,7 @@ public record AssetOp(long opId, long playerId, int stream, long seq, long strea
     public AssetOp(long opId, long playerId, int stream, long seq, long streamEpoch, long correlationId, int txType,
                    AssetBundle bundle, int attempts, long deadlineMs, long leaseToken, int lastReason) {
         this(opId, playerId, stream, seq, streamEpoch, correlationId, txType, bundle, attempts, deadlineMs, leaseToken,
-                lastReason, 0, 0);
+                0, lastReason, 0, 0);
     }
 
     /**
@@ -51,7 +52,7 @@ public record AssetOp(long opId, long playerId, int stream, long seq, long strea
         }
         return new AssetOp(row.getOpId(), row.getPlayerId(), row.getStream(), row.getSeq(), row.getStreamEpoch(), row.getOpId(),
                 row.getTxType(), AssetBundle.parseFrom(row.getPayload()), row.getAttempts(), row.getDeadlineMs(), row.getLeaseToken(),
-                row.getLastReason(), row.getCreatedMs(), row.getLastSendMs());
+                row.getLastOutcome(), row.getLastReason(), row.getCreatedMs(), row.getLastSendMs());
     }
 
     /**

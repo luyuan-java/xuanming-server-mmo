@@ -1,7 +1,7 @@
 package com.game.guild.asset;
 
 import com.game.common.deadline.Deadline;
-import com.game.guild.asset.AssetOpMetrics.PendingClass;
+import com.game.discovery.asset.PendingClass;
 import com.game.guild.store.Invalidation;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;

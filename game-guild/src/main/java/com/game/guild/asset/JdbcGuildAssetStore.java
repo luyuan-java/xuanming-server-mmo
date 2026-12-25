@@ -6,8 +6,8 @@ import com.game.common.deadline.Deadline.DependencyException;
 import com.game.common.time.GameDay;
 import com.game.common.workshard.WorkShard;
 import com.game.common.zone.MergedZoneResolver;
+import com.game.discovery.asset.PendingClass;
 import com.game.guild.asset.AssetOpDecisions.CounterRefund;
-import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildTips;
 import com.game.guild.store.AssetOpColumns;
@@ -142,16 +142,11 @@ public final class JdbcGuildAssetStore implements GuildAssetStore {
     /** 帮徽买断扣到账却没处置：把原因写进指令行（恰好一行），回包与重放据此说真话。 */
     static final String SET_NOT_PLACED_REASON = "UPDATE guild_asset_op SET `reason_tip_id` = ? WHERE `op_id` = ? AND `player_id` = ?";
     /**
-     * O18：未决行按流与 {@link PendingClass}（取它的次序号）归类，先判到哪类算哪类。scene 自己回 NOT_HERE 一律带原因码，本地合成的不带、或带粘着的
-     * 27007，靠这个分开「在加载、在换图」与「不在线」。只看最该先重投的 {@link GuildLimits#ASSET_PENDING_AGE_SCAN_ROWS} 行：离线玩家的未决行会
-     * 停放很久、越攒越多，而指标每 30 秒问一次；该重投却没人投的行一定排在最前。<b>有意读全部分区</b>：全表口径的指标，不按玩家分工。
+     * O18：未决行按流与 {@link PendingClass}（取它的次序号）归类。只看最该先重投的 {@link GuildLimits#ASSET_PENDING_AGE_SCAN_ROWS} 行：离线玩家的
+     * 未决行会停放很久、越攒越多，而指标每 30 秒问一次；该重投却没人投的行一定排在最前。<b>有意读全部分区</b>：全表口径的指标，不按玩家分工。
      */
     static final String PENDING_BY_CLASS = "SELECT `stream`, `pending_class`, COUNT(*), MIN(`created_ms`) FROM (SELECT `stream`, `created_ms`,"
-            + " CASE WHEN `attempts` > 0 AND `last_outcome` = " + AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE
-            + " THEN " + PendingClass.ALERT.ordinal()
-            + " WHEN `last_outcome` = " + AssetOutcome.ASSET_OUTCOME_NOT_HERE_VALUE + " AND `last_reason` <> "
-            + AssetOpDecisions.REASON_PLAYER_NOT_HERE + " THEN " + PendingClass.OFFLINE.ordinal()
-            + " ELSE " + PendingClass.ONLINE_RETRY.ordinal() + " END AS `pending_class` FROM guild_asset_op"
+            + " " + PendingClass.sqlCase(AssetOpDecisions.REASON_PLAYER_NOT_HERE) + " AS `pending_class` FROM guild_asset_op"
             + " WHERE `status` = ? ORDER BY `next_attempt_ms` ASC, `op_id` ASC LIMIT ?) AS head GROUP BY `stream`, `pending_class`";
     /** O19：assetopfix list。<b>有意读全部分区</b>：运维列卡住的未决行，不按玩家分工。 */
     static final String LIST_STUCK = "SELECT " + AssetOpColumns.COLUMNS + " FROM guild_asset_op"

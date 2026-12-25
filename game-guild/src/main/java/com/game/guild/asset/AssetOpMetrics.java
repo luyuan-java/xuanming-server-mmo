@@ -3,6 +3,7 @@ package com.game.guild.asset;
 import com.game.api.asset.AssetRpc;
 import com.game.api.proto.AssetOutcome;
 import com.game.api.proto.AssetStream;
+import com.game.discovery.asset.PendingClass;
 import com.game.discovery.location.SceneAssetLocator.ResolveResult;
 import java.util.List;
 import java.util.Locale;
@@ -99,24 +100,6 @@ public interface AssetOpMetrics {
         SETTLE_REJECTED,
         /** Java 增项：同步投递的落库在执行器里排队太久、开工时已来不及在请求截止前回包（不落库，行留 PENDING 由循环接手并推送）。 */
         SETTLE_LATE;
-
-        public String label() {
-            return name().toLowerCase(Locale.ROOT);
-        }
-    }
-
-    /**
-     * 一行未决为什么还没终结（{@code pending_rows / pending_oldest_age_seconds{class}}；基线 audit.go ClassifyPending）。
-     * 「卡住了」的告警只看 {@link #ONLINE_RETRY}：发给离线玩家的分红、赏金、退款本来就会放很多天，混在一起那条告警永远在响。
-     * 基线另有「已够自动放弃的年龄」一类，这里不分：放弃与跳过各有计数，在线玩家身上挂了那么久的行更该算卡住。
-     */
-    enum PendingClass {
-        /** 正常重投：还没投过、没拿到答复，或 scene 让再试。 */
-        ONLINE_RETRY,
-        /** 最近一次没发出去：玩家不在线，或一时找不到持有他的节点。 */
-        OFFLINE,
-        /** 投过之后 scene 说不清结局，或流号、载荷解不开：要人看。 */
-        ALERT;
 
         public String label() {
             return name().toLowerCase(Locale.ROOT);

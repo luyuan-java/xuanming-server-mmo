@@ -8,12 +8,11 @@ import java.sql.SQLException;
  * （写法同 game-guild 的 {@code GuildSqlErrors}；不能直接依赖那个模块）。纯函数。
  *
  * <table>
- *   <caption>三类</caption>
+ *   <caption>两类</caption>
  *   <tr><td>{@link #isDuplicateKey}</td><td>入账标记撞主键 = 这一局已经入过账（重复投递），不是故障</td></tr>
  *   <tr><td>{@link #isRetryable}</td><td>死锁 / 锁等待超时 / 写冲突：事务已整体回滚，整笔重跑是安全的</td></tr>
- *   <tr><td>{@link #isDataError}</td><td>这一条数据本身写不进去（越界、约束）：重试多少次都一样，写毒丸日志后跳过</td></tr>
  * </table>
- * 三类都不是的（库不可达、超时、表还没建……）一律当可恢复故障：消费者暂停、退避、原记录重试，不提交位点、不跳过。
+ * 两类都不是的（库不可达、超时、表还没建、数据被库拒绝……）一律上抛：消费者暂停、退避、原记录重试，不提交位点、不跳过。
  */
 public final class RatingSqlErrors {
 
@@ -50,18 +49,5 @@ public final class RatingSqlErrors {
     public static boolean isRetryable(Throwable error) {
         SQLException sql = sqlCause(error);
         return sql != null && (AuthorityJdbc.rolledBackCause(sql, false) != null || STATE_SERIALIZATION_FAILURE.equals(sql.getSQLState()));
-    }
-
-    /**
-     * 数据错误：SQLState 22（数据异常：越界、截断）或 23（完整性约束）。调用方先判 {@link #isDuplicateKey}——入账标记的主键冲突是「重复」，
-     * 不走这里；评分行的补行用 {@code ON DUPLICATE KEY UPDATE}，不会报主键冲突。
-     */
-    public static boolean isDataError(Throwable error) {
-        SQLException sql = sqlCause(error);
-        if (sql == null || sql.getSQLState() == null) {
-            return false;
-        }
-        String state = sql.getSQLState();
-        return state.startsWith("22") || state.startsWith("23");
     }
 }

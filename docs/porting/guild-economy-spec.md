@@ -485,7 +485,7 @@ PENDING ──Debit/Credit 回 APPLIED+durable───────────�
 - **方向 `rpcFor`**（`reconcile.go:530-536`）：`deadline ≠ 0 && now ≥ deadline` → Abort；否则 `ApplyRPCOf`：*_DEBIT → Debit，*_CREDIT 与 SYSTEM_CREDIT → Credit，其余 → 坏行，按 Alert 重排、**绝不猜方向**（`:486-493`；`types.go:120-132`）。
 - **退避** `NextAttemptMs(now, attempts, base, max, rnd) = now + min(base << min(attempts, 16), max) × (0.8 + 0.4·rnd)`；rnd nil 取 0.5，越界夹回 [0, 1)（`decide.go:119-156`）。
   **基线 `Loop.Rand` 从未赋值**（全仓非测试代码无 `.Rand =`），所以生产**没有抖动**：attempts 0..5 → 1 / 2 / 4 / 8 / 16 / 32 s，之后 60 s 封顶。
-  AwaitDurable = now + 500 ms；Alert = now + MaxBackoff（`reconcile.go:507-527`、`:538-540`）。
+  AwaitDurable 头一次 = now + 500 ms，上一次也停在这里（last_outcome 已是 APPLIED / REJECTED）就按 Retry 退避；Alert = now + MaxBackoff（`reconcile.go:507-527`、`:538-540`）。
 
 ### 2.6 ProcessOne 与落库预算（`reconcile.go:478-633`）
 

@@ -35,8 +35,7 @@ import org.slf4j.LoggerFactory;
  *   <li>入账<b>成功才</b> {@code commitSync}（已入账、重复、不计分都算成功）——崩在两者之间只会重放，入账按 battle_id 幂等；</li>
  *   <li><b>失败的那条留在原位，只暂停它所在的分区</b>，别的分区照常消费（同 Go {@code kafkautil.BoundConsumerGroup}：每个分区各自取数、各自退避）。
  *       退避 1 s → 30 s 后重试<b>原记录</b>，不提交位点、不跳过、没有死信；期间 {@code game_match_rating_consumer_paused = 1}。
- *       库故障会自己恢复；解不出的消息与同局原字节冲突等人工处置，毒丸日志 {@value #POISON_LOGGER} 与对应计数每次重试都记；</li>
- *   <li>显式旧兼容模式（{@link FailurePolicy#LEGACY_REJECT_POISON}）把解不出的消息与数据错误（SQLState 22 / 23）写毒丸日志后跳过并提交；</li>
+ *       库故障会自己恢复；解不出的消息、同局原字节冲突与库拒绝的数据等人工处置，前两种每次重试都记毒丸日志 {@value #POISON_LOGGER} 与对应计数；</li>
  *   <li>等重试的分区被重平衡收走：放弃它没处理完的记录（位点没提交，新主人会重新拿到）；</li>
  *   <li>已提交的位点不在日志里（停得比保留期还久，没消费的结果被删了）：只停那个分区、打 ERROR，等人重置位点，不自己跳过。
  *       从没提交过的分区从日志起点读，先把起点提交下去，此后起点越过它就看得出丢了结果。</li>
@@ -46,8 +45,6 @@ import org.slf4j.LoggerFactory;
  * <p>线程：{@link #run()} 独占传入的消费者（KafkaConsumer 不是线程安全的）；只有 {@link #stop()} 可以从别的线程调。
  */
 public final class BattleResultConsumer implements Runnable {
-    public enum FailurePolicy { SQL_CONFIRMED, LEGACY_REJECT_POISON }
-    private final FailurePolicy failurePolicy;
 
     /** 毒丸日志：需要人工排查的消息（附受限长度的 Base64）。 */
     static final String POISON_LOGGER = "game.match.rating.poison";
@@ -58,14 +55,13 @@ public final class BattleResultConsumer implements Runnable {
     private static final Logger poison = LoggerFactory.getLogger(POISON_LOGGER);
 
     /**
-     * 入账一条结果（生产为 {@code ratingStore::apply}）：正常返回 = 终态（已入账 / 重复 / 不计分，各自的指标由实现记）；
-     * 抛异常 = 没入账；全球模式保留原记录，只有显式旧兼容模式才按数据错误分类跳过。
+     * 入账一条结果：正常返回 = 终态（已入账 / 重复 / 不计分，各自的指标由实现记）；抛异常 = 没入账，这条留在原位重试。
      */
     @FunctionalInterface
     public interface Handler {
         void handle(BattleResultEvent event);
 
-        /** 旧评分实现只关心事件；来源归档实现覆盖此入口，不能重序列化代替收到的原件。 */
+        /** 只关心事件的实现用上面那个；来源归档覆盖此入口，不能重序列化代替收到的原件。 */
         default void handle(Received received) { handle(received.event()); }
     }
 
@@ -177,21 +173,14 @@ public final class BattleResultConsumer implements Runnable {
 
     public BattleResultConsumer(Consumer<String, byte[]> consumer, String topic, Handler handler, MatchMetrics metrics,
                                 Duration pollTimeout, Duration retryInitial, Duration retryMax) {
-        this(consumer, topic, handler, metrics, pollTimeout, retryInitial, retryMax, FailurePolicy.SQL_CONFIRMED);
-    }
-
-    /** 仅装配层显式选择旧兼容策略；公开入口仍默认等 SQL 确认后才推进位点。 */
-    BattleResultConsumer(Consumer<String, byte[]> consumer, String topic, Handler handler, MatchMetrics metrics,
-                         Duration pollTimeout, Duration retryInitial, Duration retryMax, FailurePolicy policy) {
         this(consumer, topic, handler, metrics, pollTimeout, retryInitial, retryMax, delay -> {
             long until = System.nanoTime() + delay.toNanos();
             return () -> System.nanoTime() - until >= 0;
-        },policy);
+        });
     }
 
     BattleResultConsumer(Consumer<String, byte[]> consumer,String topic,Handler handler,MatchMetrics metrics,
-                         Duration pollTimeout,Duration retryInitial,Duration retryMax,Backoff backoff,FailurePolicy policy) {
-        this.failurePolicy=Objects.requireNonNull(policy);
+                         Duration pollTimeout,Duration retryInitial,Duration retryMax,Backoff backoff) {
         this.consumer = Objects.requireNonNull(consumer, "consumer");
         this.topic = Objects.requireNonNull(topic, "topic");
         this.handler = Objects.requireNonNull(handler, "handler");
@@ -309,7 +298,7 @@ public final class BattleResultConsumer implements Runnable {
         }
     }
 
-    /** @return true = 队首这条已有终态（入账 / 重复 / 不计分 / 旧兼容模式跳过），可以提交；false = 没入账，留在原位 */
+    /** @return true = 队首这条已有终态（入账 / 重复 / 不计分），可以提交；false = 没入账，留在原位 */
     private boolean handle(Backlog backlog) {
         ConsumerRecord<String, byte[]> record = backlog.records.peekFirst();
         com.game.common.trace.TraceContext consumerSpan =
@@ -358,7 +347,7 @@ public final class BattleResultConsumer implements Runnable {
                 poison.error("undecodable battle result topic={} partition={} offset={} key={} bytes={} error={}", record.topic(), record.partition(),
                         record.offset(), record.key(), encoded(record.value()), e.getMessage());
                 metrics.ratingUpdate(-1, RatingOutcome.DECODE_ERROR);
-                return failurePolicy == FailurePolicy.LEGACY_REJECT_POISON ? "" : e.getClass().getSimpleName();
+                return e.getClass().getSimpleName();
             }
             String key = record.key();
             if (key != null && !key.isEmpty() && !key.equals(Long.toUnsignedString(event.getBattleId()))) {
@@ -380,13 +369,6 @@ public final class BattleResultConsumer implements Runnable {
             metrics.ratingUpdate(event.getMatchMode(), RatingOutcome.ORIGINAL_CONFLICT);
             return conflict.getClass().getSimpleName();
         } catch (RuntimeException e) {
-            if (failurePolicy == FailurePolicy.LEGACY_REJECT_POISON && RatingSqlErrors.isDataError(e)) {
-                poison.error("battle result rejected by the database, skipped topic={} partition={} offset={} battle={} bytes={} error={}", record.topic(),
-                        record.partition(), record.offset(), battle, encoded(record.value()), rootMessage(e));
-                // 永久丢弃要有自己的计数：入账那一步记的 error 与可恢复故障每次重试记的是同一个标签，库抖动时分不出来
-                metrics.ratingUpdate(event.getMatchMode(), RatingOutcome.REJECTED);
-                return "";
-            }
             log.warn("[rating] failed to apply battle result battle={} partition={} offset={}: {}", battle,
                     record.partition(), record.offset(), e.toString());
             return e.getClass().getSimpleName();
@@ -412,10 +394,5 @@ public final class BattleResultConsumer implements Runnable {
             return "<" + value.length + " 字节，超过上限不记录；按位点从 Kafka 重读>";
         }
         return Base64.getEncoder().encodeToString(value);
-    }
-
-    private static String rootMessage(Throwable error) {
-        Throwable sql = RatingSqlErrors.sqlCause(error);
-        return sql == null ? error.toString() : sql.toString();
     }
 }

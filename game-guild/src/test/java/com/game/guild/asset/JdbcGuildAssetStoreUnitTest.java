@@ -8,7 +8,7 @@ import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
 import com.game.common.time.GameDay;
 import com.game.common.workshard.WorkShard;
-import com.game.guild.asset.AssetOpMetrics.PendingClass;
+import com.game.discovery.asset.PendingClass;
 import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.asset.GuildAssetStore.PendingGroup;
 import com.game.guild.asset.JdbcGuildAssetStore.CounterCutoffs;

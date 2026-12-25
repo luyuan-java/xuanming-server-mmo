@@ -3,11 +3,11 @@ package com.game.guild.asset;
 import com.game.api.asset.AssetRpc;
 import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
+import com.game.discovery.asset.PendingClass;
 import com.game.discovery.workshard.GaugeFreshness;
 import com.game.guild.asset.AssetOpCaller.Delivery;
 import com.game.guild.asset.AssetOpMetrics.ClaimResult;
 import com.game.guild.asset.AssetOpMetrics.LedgerReadResult;
-import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.asset.AssetOpMetrics.StoreOp;
 import com.game.guild.asset.GuildAssetStore.Claimed;
 import com.game.guild.asset.GuildAssetStore.FinalizeResult;
@@ -50,7 +50,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p><b>每个副本一个</b>：每 {@code reconcile-interval} 一次 Tick——ListDue（新行优先、老行补缺口）→ 主键 CAS 领取 → 处理 → 落库；
  * {@code min(workers, n)} 条专用 worker（{@code guild-asset-worker}）并发，<b>Tick 等本批全部结束才返回</b>，所以每副本同时在途的资产 RPC
- * ≤ workers；另每 30 s 刷新未决行的行数与最老年龄（按流、按 {@link AssetOpMetrics.PendingClass}）。
+ * ≤ workers；另每 30 s 刷新未决行的行数与最老年龄（按流、按 {@link PendingClass}）。
  *
  * <p><b>单行</b>（ProcessOne，reconcile.go:478-633）：截止已过 → 改发 Abort，否则按流的方向；流号非法 → 坏行，ALERT 重排、<b>绝不猜方向</b>。
  * 投递只拿 {@code op-budget − 700 ms}；没发出去（本地 NOT_HERE）且已试过 {@code ledger-read-min-attempts} 次 → 离线读已落盘账本（E8）。
@@ -58,7 +58,7 @@ import org.slf4j.LoggerFactory;
  * 下一轮再投一次（reconcile.go:36-56）。
  * <ul>
  *   <li>FINALIZE：{@link AssetOpDecisions#finalStatus}；算出 PENDING = bug，按 ALERT 重排、不写状态列；APPLIED_PARTIAL 打 ERROR 要求人工补偿；</li>
- *   <li>AWAIT_DURABLE：500 ms 后用同一请求再查；</li>
+ *   <li>AWAIT_DURABLE：头一次 500 ms 后用同一请求再查，还没落盘就改走 RETRY 的退避；</li>
  *   <li>RETRY：指数退避 + <b>±20% 抖动</b>（E10：基线 {@code Loop.Rand} 从未赋值、生产不抖动；Java 按配表与代码注释的设计意图启用）；
  *       玩家确实离线、已试过几次的改走停放档（{@link AssetOpDecisions#shouldPark}），上线时由 {@link #wakePlayer} 立刻处理；</li>
  *   <li>ALERT（UNKNOWN / 结局翻转 / 坏流号）：{@code max-backoff} 后再来，永不终结，转人工 assetopfix；</li>
@@ -562,8 +562,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
         }
         return switch (action) {
             case FINALIZE -> finalizeOp(op, origin, rpc, res, nowMs);
-            case AWAIT_DURABLE -> reschedule(op, nowMs + GuildLimits.ASSET_AWAIT_DURABLE_DELAY_MS, res, nowMs,
-                    AssetOpAction.AWAIT_DURABLE);
+            case AWAIT_DURABLE -> reschedule(op, awaitDurableNextMs(op, nowMs), res, nowMs, AssetOpAction.AWAIT_DURABLE);
             case RETRY -> reschedule(op, AssetOpDecisions.nextAttemptMs(nowMs, op.attempts(), config.baseBackoffMs(),
                     config.maxBackoff().toMillis(), jitter), res, nowMs, AssetOpAction.RETRY);
             // 不指数增长：每次都是停放间隔 ±20%
@@ -717,6 +716,17 @@ public final class AssetOpLoop implements AssetOpProcessor {
     private Processed rescheduleUnanswered(AssetOp op, long nextAttemptMs, AssetOutcome stored, long nowMs, AssetOpAction reason) {
         reschedule(op, nextAttemptMs, new AssetOpResult(stored, 0, false, false, false), nowMs, reason);
         return Processed.pending(null);
+    }
+
+    /**
+     * 「结局有了，落盘证据还没有」多久后再查。头一次多半只差一次存盘；上一次也停在这里就不是慢半拍了（收据被挤出账本、账本一直读不到），改走普通
+     * 退避，否则一行证明不了的指令一天要投给 scene 十七万次。
+     */
+    private long awaitDurableNextMs(AssetOp op, long nowMs) {
+        if (op.lastOutcome() == AssetOutcome.ASSET_OUTCOME_APPLIED_VALUE || op.lastOutcome() == AssetOutcome.ASSET_OUTCOME_REJECTED_VALUE) {
+            return AssetOpDecisions.nextAttemptMs(nowMs, op.attempts(), config.baseBackoffMs(), config.maxBackoff().toMillis(), jitter);
+        }
+        return nowMs + GuildLimits.ASSET_AWAIT_DURABLE_DELAY_MS;
     }
 
     private long alertNextMs(long nowMs) {

@@ -2,6 +2,7 @@ package com.game.guild.metrics;
 
 import com.game.api.asset.AssetRpc;
 import com.game.discovery.asset.AssetOpWakeSubscriber;
+import com.game.discovery.asset.PendingClass;
 import com.game.discovery.location.SceneAssetLocator.ResolveResult;
 import com.game.guild.asset.AssetOpAction;
 import com.game.guild.asset.AssetOpMetrics;

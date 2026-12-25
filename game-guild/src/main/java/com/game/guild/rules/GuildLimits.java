@@ -202,7 +202,7 @@ public final class GuildLimits {
     public static final long ASSET_LEASE_HEADROOM_MS = 2_000L;
     /** Workers 的上限。 */
     public static final int ASSET_MAX_WORKERS = 64;
-    /** 「结局有了但还没落盘」的短重排间隔（不进配置）。 */
+    /** 「结局有了但还没落盘」头一次重排的间隔（不进配置）；再停在这里就走普通退避。 */
     public static final long ASSET_AWAIT_DURABLE_DELAY_MS = 500L;
     /** ListDue 第一段「新行」的判据：{@code attempts < 它}。 */
     public static final int ASSET_FRESH_ATTEMPT_LIMIT = 3;
