@@ -2,6 +2,8 @@
 
 > **2026-10-13 宠物接入变更**：下文记录移植基线；宝宝技能的当前行为改为与本次 C++ 版一致。入场时按玩家相同规则过滤缺表和不可施放技能，保留快照顺序及重复项。补默认行动时固定取单位插入序的首个存活敌人，再按宝宝技能顺序尝试原行动校验；第一个可用技能走原施法、扣蓝、冷却及事件路径，没有可用技能则普攻。选择过程不耗 RNG，出手时仍重新校验并按原逻辑回退。玩家、怪物的默认普攻及宝宝不可提交客户端行动的权限保持不变。覆盖见 `TurnBattlePetSkillTest`。
 
+> **2026-12-25 现状**：正文写于移植当时（mmorpg `26ceb70ca`），之后 C++ 与 Java 一起改过很多轮。正文里写着旧行为的地方已就地改成现状；正文没有的（三种技能模型、直伤唯一路径、对人战规则、两段计时、奖励档、守旗阵）集中在 §0.7。文中 `engine.cpp:行号` 是基线的行号，找现在的代码按函数名找。以后改了引擎行为，先改对应章节，再改代码注释里引用的章节号。
+
 > **基线**：mmorpg `26ceb70ca`，与 `contract/SOURCE.properties:4` 的 `mmorpg.commit` 相同。
 > Java 侧以 `58afbba` 为准。工作区里有其他批次未提交的改动，本稿引用的 Java 文件都不在其中；生成类引用的是当前编译产物。
 >
@@ -27,7 +29,7 @@
 >
 > **本稿的来历**：由三份分区稿合并：
 > - 核心：状态、初始化、行动、回合、普攻 / 防御 / 逃跑、死亡、胜负、快照、RNG；
-> - 技能、buff、道具、掉落与结算、数据供给、配表指纹；
+> - 技能、buff、道具、奖励与结算、数据供给、配表指纹；
 > - Java 落地映射。
 >
 > 分区稿之间不一致、或与代码不符的地方，都回到代码重新核对过。对分区稿的勘误在 §11.5，对 inventory 的勘误在 §11.6。
@@ -87,17 +89,18 @@ scene（6.3）出 BattlePlayerSnapshot（带 table_fingerprint）
 - **建房**：一房一引擎。`Initialize` 失败回 1002 并打 ERROR（`room.cpp:536-548`）。
 - **指纹闸**：在建引擎之前。enforce 模式下不一致回 1006 kFeatureUnavailable，`parameters[0]` 写说明（`room.cpp:525-534`、`:408-451`）。
 - **提交**：先 `ValidateAction`；不是 1000 就回 tip，其中 0 兜底改成 1005；然后 `SubmitAction`，返回 true 就立即结算（`room.cpp:709-734`）。
-- **挂机**：先采样 `AllPlayersReady`。引擎返回 **0 = 成功**。只有在「未就绪 → 就绪」翻转时立即结算（`room.cpp:999-1020`）。
-- **回合窗口**：就绪时 2000 ms，否则 6000 ms（`room.cpp:1029-1030`）。
+- **挂机**：先采样 `AllPlayersReady`。引擎成功返回 1000（移植当时 C++ 返回 0，现在两版一致）。只有在「未就绪 → 就绪」翻转时立即结算（`room.cpp:999-1020`）。
+- **回合窗口**：先播上一回合的演出，再收指令：手动 25 s、首领试炼 18 s、全员自动 3 s（§0.7 第 5 条；移植当时是就绪 2000 ms、否则 6000 ms）。
 - **结算后**：节点回填 `action_deadline_ms`、`battle_id`，把 `LastActionOrder()` 抄进 `action_order`（`room.cpp:1050-1071`）。
-- **整场期限**：缺省 `now + (30+2)×6000`（`room.cpp:559-565`）；到期仍是 ONGOING 时，节点盖 DRAW（`room.cpp:1092-1096`、`:1146-1148`）。
+- **整场期限**：缺省 `now + (300+2)×6000`（`room.cpp:559-565`）；到期仍是 ONGOING 时，节点盖 DRAW（`room.cpp:1092-1096`、`:1146-1148`）。
 - **视角裁剪**：清掉非本人、非本人宝宝的冷却；`self_items` 只给本人（`room.cpp:1250-1281`）。
 
 Java 的做法：
 - 引擎只出「全知」快照，不碰时钟、视角和指纹闸。
 - `action_order` 仍由节点填。引擎返回的那份恒为空（`test.cpp:1571-1572`）。
 - 开局失败的原因由 `BattleStart.Rejected` 带出，节点照样回 1002 并打日志（D1）。
-- 挂机开关成功时 Java 返回 1000（D2）。
+- 挂机开关成功返回 1000，两版一致（D2 已不是差异）。
+- 建房应答、取状态、备战结束、回合广播这四处，节点先调 `fillSkillCastStateForViewer` 再裁剪（§0.7 第 4 条）。
 
 **6.3 scene 冻结与结算应用**
 
@@ -123,7 +126,7 @@ Java 的做法：
 
 **2.6 伤害公式（已移植）**
 
-- 基线：`rules.h:36-81` 是实时与回合共用的纯公式。暴击 ×2、PvP ×0.3、防御 ×0.5 都不在公式里（`rules.h:6-7`）。
+- 基线：`rules.h:36-81` 是实时与回合共用的纯公式。暴击 ×2、PvP ×0.25、防御 ×0.5 都不在公式里（`rules.h:6-7`）。
 - Java：直接复用 `com.game.common.combat.CombatDamageRules`（`game-common/src/main/java/com/game/common/combat/CombatDamageRules.java:38-94`；`PARITY.md:77`）。
   它的无符号换算 `unsignedToDouble` / `unsignedFromDouble` 是包私有的（`:97`、`:105`），要抽成公共件（§10.7）。
 
@@ -148,17 +151,17 @@ Java 的做法：
 | kDefaultMaxRounds | 300 | :18 | 回合上限的缺省值（2026-10-13 两版同步调整） |
 | kMatchModePveSolo / PveTeam | 4 / 5 | :22-23 | 判定 PVE（`engine.cpp:1312-1315`）。其余值一律按非 PVE 处理，包括 0、1 = 5V5、3 = 1V1、6 = 切磋（`game-proto/src/main/proto/proto/match/match_service.proto:56-62`） |
 | kMaxBattleTeamSize | 5 | :30 | 每队玩家上限 |
-| kAutoRoundIntervalMs | 2000 | :35 | 只有节点用 |
+| kActionTimeoutMs / kBossTrialActionTimeoutMs / kAutoCommandWindowMs | 25000 / 18000 / 3000 | — | 指令收集时长，只有节点用（§0.7 第 5 条）；旧的 `kAutoRoundIntervalMs` 已删 |
 | 技能类型位号 Passive / General / Channel / Toggle / Activate / BasicAttack | 0 / 1 / 2 / 3 / 4 / 5 | :40-45 | `skill_type` 存的是**位号**，不是掩码 |
 | 目标模式 NoTarget / Targeted / AOE | `1<<0` / `1<<1` / `1<<2` | :49-51 | `targeting_mode` 存位号，比较的是 `1u << 位号` |
-| buff 类型 Stun / Silence / Invincibility / Immunity / Dispel | 30 / 31 / 32 / 34 / 35 | :55-59 | 32、34 引擎从不引用 |
+| buff 类型 Stun / Silence / Invincibility / Immunity / Dispel / NextBasicAttack | 30 / 31 / 32 / 34 / 35 / 36 | :55-59 | 34 引擎从不引用；32 免伤（§5.4）；36 在下一次普攻时触发（§5.2） |
 | buff 类型 HealthRegen / ManaRegen / RegenByLostHealth | 40 / 41 / 42 | :60-62 | 41 引擎从不引用 |
 | buff 类型 Poison / Burn / Freeze | 50 / 51 / 52 | :63-65 | |
 | kCombatStateSilence | 1 | :70 | SkillPermission 的行 id |
 | kBasicAttackBaseDamage | 10.0 | :76 | 普攻的基础伤害 |
-| kPvpDamageScale | 0.3 | :84 | 非 PVE 时乘在直接伤害上；周期伤害不乘 |
+| kPvpDamageScale | 0.25 | :84 | 非 PVE 时乘在直接伤害上；持续伤害只有按攻击等属性折算的才乘，旧式毒、灼烧不乘（§0.7 第 6 条） |
 | kFleeBaseChance / kFleeSpeedFactor / Min / Max | 0.5 / `0.01 / 12.0` / 0.05 / 0.95 | :89-92 | `0.01/12.0` 编译期求值为 `8.333333333333334E-4`，Java 写同一表达式即逐位相同 |
-| kDropRateDenominator | 10000 | :99 | |
+| kMaxScaledPveMonsters | 10 | — | PVE 按人数放大怪物组时的只数上限（§1.7）。逐怪掉落已取消，`kDropRateDenominator` 已删 |
 | kMaxItemUsesPerBattlePvp | 5 | :104 | |
 | kMaxSubBuffDepth | 8 | :107 | 判定条件是 `depth > 8`，所以深度 0..8 共 9 层都生效 |
 | kBaseHitRate | 100 | :116 | 命中率 ≥ 100 时短路，不耗 RNG |
@@ -186,6 +189,8 @@ Java 的做法：
 | 1001 | kInvalidTableId | 同上 :14 | 同上 |
 | 1002 | kInvalidTableData | 同上 :16 | 同上 |
 | 1005 | kInvalidParameter | 同上 :22 | 同上 |
+| 1006 | kFeatureUnavailable（变阵期提交行动、开关挂机；没有临阵唤灵的玩法里唤灵） | 同上 :24 | 同上 |
+| 1008 | kRateLimitExceeded（战场标记每回合超过 2 次） | 同上 :28 | 同上 |
 | 1009 | kThisEntityIsInvalid | 同上 :30 | 同上 |
 | 6007 | kBagInsufficientItems | `game-table/src/main/proto/tip/bag_error_tip.proto:26` | `BagErrorTip.bag_error.kBagInsufficientItems_VALUE` |
 | 7001 | kSkillInvalidTargetId | `game-table/src/main/proto/tip/skill_error_tip.proto:14` | `SkillErrorTip.skill_error.*_VALUE` |
@@ -194,7 +199,7 @@ Java 的做法：
 | 7004 | kSkillCannotBeCastInCurrentState（法力不足也借用这个码） | 同上 :20 | 同上 |
 | 7005 | kSkillCannotBeCastSilenceRestriction（只会作为 SkillPermission 的格值原样回出） | 同上 :22 | 同上 |
 | 7006 | kSkillCannotBeCastStunRestriction | 同上 :24 | 同上 |
-| 0 | `SetActorAuto` 成功（基线专用，与 tip 码不同域） | `engine.cpp:363`；`engine.h:48-50` | Java 改回 1000（D2） |
+| 7028 | kSkillBannedInBattle（战前禁招、残局禁招） | 同上 :68 | 同上 |
 
 另外，SkillPermission 的格值会被原样回出（`engine.cpp:586-588`）。加载期 tip 引用校验保证它是 0 或现存的码（`docs/design/config-tables.md` §3 第 6 条）。
 
@@ -214,6 +219,83 @@ Java 的做法：
 - **clamp**：`std::clamp(v, lo, hi)` 的语义是 `v < lo ? lo : (hi < v ? hi : v)`；`std::max(x, 0.0)` 的语义是 `x < 0.0 ? 0.0 : x`。
   Java 照写，不用 `Math.clamp` / `Math.max`，以免 NaN、`-0.0` 时的行为不同。
 
+### 0.7 现状补充（2026-12-25）
+
+移植当时引擎里只有旧技能、旧 buff 和逐怪掉落。之后两版同步加了公共技能、职业技能、对人战规则、两段计时、奖励档和守旗阵。这里只写跨章节的规则，
+细节在代码与 C++ 仓 `docs/design/` 的这几篇：`turn-based-battle-server.md`（§25 直伤与有效贡献、「2026-10-23：结算奖励按场配置，与人数无关」）、
+`battle-skill-cast-verdict.md`、`battle-balance-round3-engine.md`、`battle-balance-round4-engine.md`、`afk-offline-hosted-battle.md`、
+`battle-report-replay.md`。
+
+**1. 三种技能模型**
+
+| 模型 | 判据 | 出手 | 冷却 |
+|---|---|---|---|
+| 公共技能 | `Skill.battle_model = 1` | `ConfiguredBattle.cast`，效果逐个走 `ConfiguredEffects.apply` | 按技能 id 记回合数；对人战放完一个行动控制技，自己其余行动控制技一起进入同样的冷却 |
+| 职业技能 | `BattleRules.isClassSkill` | `ClassSkillExecution.execute` | 只看自己的 id，不进共享冷却组 |
+| 旧技能 | 其余 | §4.7 | 按 `cooldown_id` 共享（§4.4） |
+
+buff 同样分两套：`Buff.battle_op != 0` 的行归 `ConfiguredEffects` / `ConfiguredBattle` 管（护盾、控制、增减益、持续伤害、复活、监听……），
+`battle_op = 0` 的行走 §5 的旧流程。公共技能与职业技能收尾共用 `finishActiveSkillCast`：花掉「下一次攻击」印记 → 技能掉血后的监听 → 施放治疗 / 护盾后的监听。
+
+**2. 直接伤害只有一条结算路径：`ConfiguredImpact.damage`**
+
+普攻、连击、反击、反震、旧技能、职业技能、公共技能、首领重击都从这里过；治疗对应 `ConfiguredImpact.heal`。同一落点的顺序固定：
+
+> 闪避 → 增减伤 → 无敌、防御减半 → 战意渐盛 → 首领与易势规则、首领灵障 → 分担 → 护盾类状态、法力护盾 → 装备减伤 → 开局护盾 →
+> 按当前气血封顶、扣血 → 倒下 → 法宝破盾 → 五行幻境局内效果 → 受击触发
+
+- **先过护盾再封顶**：高伤先被残血封顶，会让护盾余量异常保命。
+- 表里没有护盾、装备时各步自然不生效，不需要另开一条「旧路径」。以后加伤害规则只写这一处。
+- DAMAGE 事件带 `absorbed`、`hit_kind`、`damage_origin`、`instigator_id`、`is_primary_focus`、`is_splash_reduced`；
+  HEAL 事件由治疗结算产出，回 0 也发（演出要知道这一下奶给了谁）。
+- 旧式毒、灼烧不走这条路，走 §5.6 的 `applyLegacyPeriodicDamage`。
+
+**3. 有效贡献口径**（`EncounterMechanics.recordEffectiveContribution`，参战与奖励资格用）
+
+- 伤害：扣到血、或打在护盾上，都记给出手人；反震记给反震的一方。
+- 治疗、持续恢复、持续伤害：出了数值才记给施加者。
+- 控制：真的挂上才记给施法者。驱散：真的驱掉东西才记。
+- 护盾、法力护盾：真的挡下伤害时记给套盾的人；光挂着没挨打不算。
+- 只挂增减益、唤灵、用药不记；开局灵脉、阵法、词缀给的护盾挡伤害也不记。宝宝的贡献算主人的。
+
+**4. 施放判定只有一条链**（§4.2），原因随状态下发
+
+- 节点在建房应答、取状态、备战结束、回合广播这四处，对每个收信人调 `fillSkillCastStateForViewer(builder, playerId)`：
+  给本人和本人的宝宝逐技能写 `skill_block_reasons`，值就是 §4.2 那次判定的原因，与提交时回的 tip 不会互相矛盾。
+- 链外还有两个原因：`ACTION_LOCKED`（受无法行动类控制）、`NO_TARGET`（公共技能此刻全场没有合法目标）。
+- 旁观与回放里没有这些字段（节点裁剪，见节点规格 §5.6）。
+
+**5. 两段计时**
+
+一回合的截止时间 = 上一回合的演出时长 + 指令收集时长。`action_window_start_ms` 是演出结束、开始收指令的时刻。
+
+- 指令收集：手动 25 s（`ACTION_TIMEOUT_MS`），首领试炼 18 s（`BOSS_TRIAL_ACTION_TIMEOUT_MS`），全员自动 3 s（`AUTO_COMMAND_WINDOW_MS`）。
+- 演出时长：`estimateTurnPlaybackMs(result)` 按本回合事件估算。没有事件就是 0，手动开局的第一回合因此直接开始收指令。
+- `ROUND_DURATION_MS = 6000` 只用来把配表里的时间换成回合数，和算整场兜底期限 `(300 + 2) × 6000`，不再是操作窗口。
+
+**6. 对人战规则**（第三、四轮平衡；判定都用「不是 PVE」）
+
+- 直接伤害 × 0.25（`PVP_DAMAGE_SCALE`），再乘本技能的 `Skill.pvp_damage_pct`（0 当 100）。
+- 按攻击等属性折算的持续伤害（`Buff.value_basis != 0`）同样乘这两个系数；表里写死的固定值不乘。
+- 宝宝放技能时，按公式算出的治疗、护盾、持续伤害、回蓝再乘 `Skill.pet_pvp_value_pct`（0 当 100）。
+- 行动控制（封灵、封法、封物、混乱、昏睡、冰冻）最多命中 1 个目标；两边都有 3 名及以上玩家时 2 个。命中率在 5%～85% 的夹取之后再 × 0.8。
+- **控制递减**（对人、对怪都算，怪物自己不吃）：同一目标在窗口内第 1、2、3 次中敌方行动控制，命中率 × 1.0 / 0.5 / 0.25，第 4 次起免疫；
+  连续 3 个回合没再中就清零。免疫时不掷骰、不消耗清心与抗控法宝，但仍算一次控制尝试。
+- 公共技能提交后主目标倒下，出手时按本技能的规则补位；付气血的技能不补位，代价不花在玩家没点过的人身上。
+- 法攻增减益处处生效：职业技能、旧技能、公共技能的伤害与按法攻折算的治疗、护盾都读 `effectiveMagicAttack`。
+- 普攻整段被护盾接住也算打出去了，「下一次攻击」印记照样花掉；闪避、未命中则留着。
+- **决胜煞气**：从起算回合开始，每过一回合全场增伤加一层、治疗与护盾减同样多（最低留 20%）。帮战第 12 回合起、每层 15 个百分点；
+  其余竞技场次最后 8 回合（回合上限不到 10 就没有）、每层 10 个百分点。起算回合晚于回合上限等于不启用，下发的 `escalation_start_round` 是 0。
+  C++ 已把帮战的起算回合改成开战请求里冻结的 `GuildWarBattleContext.frenzy_start_round`、每层幅度随状态下发（`escalation_step_pct`）；
+  Java 的契约副本还没有这两个字段，同步之后跟进。
+
+**7. 怪物数量与强度**（§1.7）、**8. 守旗阵托管快照放宽**（§1.6）、**9. 奖励档**（§6.5）写在各自章节。
+
+**10. 引擎给节点的旁路输出**
+
+引擎不打日志。节点从这几处取：`garrisonWarnings()`（托管快照被跳过的装备与灵宠）、`scriptRejections()`（被拒的技能脚本）、
+`replayActorBuilds()`（战报的配装摘要）、`stripEngineOnlyState(builder)`（下发前清掉只给引擎自己用的状态）。
+
 ---
 
 ## 1 状态模型与初始化
@@ -227,7 +309,7 @@ Java 的做法：
 | `defeatedMonsters`（:220） | 击杀簿，按实际击杀顺序记，每条 `count = 1` | `ArrayList<BattleMonsterDefeat>` |
 | `actors`（:221） | 全部单位，按插入序稳定排列：玩家 → 宝宝 → 怪物。死亡、逃跑的单位也不删除 | `ArrayList<BattleUnit>`。**顺序即语义**：目标候选、buff tick、快照、`FindActor` 都按它走 |
 | `pendingActions`（:222） | actor_id → 本回合行动（`std::map`） | `TreeMap<Long, BattleAction>(Long::compareUnsigned)`。现在只做查找，用有序容器防止日后有人遍历它 |
-| `settlements`（:223） | player_id → 结算累积，InitPlayers 时建（`engine.cpp:171-173`） | `TreeMap<Long, BattleSettlementData.Builder>(Long::compareUnsigned)`。**掉落按 player_id 升序遍历**（`engine.cpp:1203`） |
+| `settlements`（:223） | player_id → 结算累积，InitPlayers 时建（`engine.cpp:171-173`） | `TreeMap<Long, BattleSettlementData.Builder>(Long::compareUnsigned)`。**发奖按 player_id 升序遍历**（§6.5） |
 | `itemUseCounts`（:224） | PVP 下每人已用道具次数 | `HashMap<Long, Integer>`，只做查找 |
 | `rng`（:226） | `std::mt19937_64` | 自写 `MersenneTwister64`（§8） |
 | `roundIndex = 1`（:227） | 正在收集的回合号 | `int`（uint32） |
@@ -259,7 +341,7 @@ C++ 把每个单位的状态直接放在 `BattleActorState` proto 里（`engine.
 | actor_id | `player_id` | `kPetActorIdBase + petIndex` | `kMonsterActorIdBase + monsterIndex` |
 | actor_type | PLAYER(1) | PET(3) | MONSTER(2) |
 | team_index | 快照值（≤ 1） | 主人快照的 team | 固定 1 |
-| name | `player_name` | `pet_name` | 固定 `"野怪"` |
+| name | `player_name` | `pet_name`；没起过名发 Pet 表的物种名令牌 | 可捕捉的发宠物名令牌，其余发「野怪」令牌（客户端按当前语种显示） |
 | level | 快照值，原样保留，可能为 0 | 宝宝快照值 | 参考等级（§1.7） |
 | attributes | `base_attributes` 整份拷贝 | `base_attributes` 整份拷贝 | 表行属性或默认值；stamina 与 mana 都是 0 |
 | max_health | `FallbackMax(max_health, health)`：声明值 > 0 用声明值，否则用当前值（`:27-29`） | 同玩家 | 表行 health，或 300 |
@@ -267,8 +349,8 @@ C++ 把每个单位的状态直接放在 `BattleActorState` proto 里（`engine.
 | physical_attack / magic_attack / defense | 快照值 | 快照值 | 0 |
 | formation_slot | `NextFormationSlot(team)` | 同左 | 同左 |
 | buffs | 快照原样拷贝，之后清洗（§5.8） | 无（宝宝快照没有这个字段，`battle_data.proto:64-80`） | 无 |
-| skill_table_ids | 过滤：表里有该行，且可施放（§4.1） | **不过滤**，原样拷贝 | 无 |
-| is_auto | false | **true**（`:230`） | false |
+| skill_table_ids | 过滤：表里有该行，且可施放（§4.1）；公共技能、职业技能还要有有效等级、赛季对得上 | 同左；职业技能一律不收 | 无 |
+| is_auto | false；守旗阵托管快照与离线托管快照为 true | 有公共技能等级的宝宝为 false（主人能给它下指令）；没有的、以及托管快照的宝宝为 **true** | false |
 | owner_player_id / pet_table_id / pet_id | — | 所在快照的 player_id / 快照值 / 真实 pet_id | — |
 | monster_table_id | — | — | 表 id；兜底怪为 0 |
 | appearance_id / class_id / gender | 快照值 | 不设置 | 不设置 |
@@ -279,15 +361,20 @@ C++ 把每个单位的状态直接放在 `BattleActorState` proto 里（`engine.
 2. `battle_id == 0` 或没有玩家，返回 false（`:47-49`）。
 3. **队伍人数**：只统计 `team_index ≤ 1` 的快照，任一队超过 5 人就打 ERROR 并返回 false（`:53-67`）。宝宝不计入。
 4. 拷贝请求；`rng.seed(request.seed())`，种子是完整的 uint64；`roundIndex = 1`；`outcome = ONGOING`（`:69-72`）。
-5. **回合上限**：`FindDungeon(battle_config_id)` 查到行、且 `time_limit > 0` 时，`maxRounds = RoundsFromMilliseconds((uint64) time_limit × 1000)`；否则为 300（`:75-79`；2026-10-13 两版同步调整）。
+5. **回合上限**：`Dungeon.round_limit` 填了就用它；没填时，`FindDungeon(battle_config_id)` 查到行、且 `time_limit > 0`，`maxRounds = RoundsFromMilliseconds((uint64) time_limit × 1000)`；否则为 300（`:75-79`；2026-10-13 两版同步调整）。
    - Java 写成 `Integer.toUnsignedLong(timeLimit) * 1000L`，不会溢出。
    - 真表：Dungeon 1 / 3 是 1800 s，即 300 回合；Dungeon 2 是 3600 s，即 600 回合。
+   - 各玩法另有自己的上限：正式排位与帮战至多 20；物法易势缺省 16；技能克隆 16（单技 12）；生死状缺省 30（战书可指定 1～100）；切磋可指定 8 / 12 / 20；瑞兽迎春、万象残局坊、限回合誓约按各自配置。
 6. `InitPlayers`，失败返回 false（`:81-83`，§1.5）。
 7. `InitPets`，失败返回 false（`:86-88`，§1.6）。**必须在全部玩家之后**：阵位按插入序排，主人先占位。
-8. 只有 PVE（match_mode 为 4 或 5）才 `InitMonsters`（`:90-94`，§1.7）。
-9. 两边都至少要有一个单位，否则返回 false（`:97-104`）。判定时 team 0 记 A 方，**其余一律记 B 方**。
+8. PVE（match_mode 为 4 或 5）先冻结奖励档，找不到或不合法就拒绝开局（`INVALID_REWARD_PROFILE`，§6.5），再 `InitMonsters`（`:90-94`，§1.7）。
+   攻旗（match_mode 10）没有守方快照时也刷怪：`battle_config_id` 对应的副本怪物组就是镇守使；没配怪物组的由第 9 步拒绝。镇守使守阵不按 PVE 发奖。
+9. 两边都至少要有一个单位，否则返回 false（`:97-104`；Java 为 `ONE_SIDED`）。判定时 team 0 记 A 方，**其余一律记 B 方**。
 10. 只对 PLAYER 单位做快照 buff 清洗（`:107-111`，§5.8）。**必须等全部单位就位之后**，因为 caster 改写要能查到怪物和宝宝。
-11. `initialized = true`（`:113`）。
+11. 开局收尾（现状 `turn_battle_engine.cpp:700-736`）：绑定战斗剧本与怪物 AI → 不在变阵期就跑开场被动 → 首领、易势机制 →
+    残局坊布置（题面的阵法整个换掉玩家自己的，不只是显示）→ 发开局护盾。灵脉与赛季周词缀在第 6 步之前就定好，开场绝学给的护盾也吃它们的加成。
+    变阵局的开场被动与开局护盾等锁阵后按最终阵容做（C++ 的开局护盾在变阵前就发，换上来的灵宠沿用旧宠的数额、新补的没有）。
+12. `initialized = true`（`:113`）。
 
 **失败语义**
 - 第 4 步之后失败时，`createRequest`、部分 `actors`、`settlements`、`nextBuffInstanceId` 都已被改写，但 `initialized` 仍是 false。
@@ -319,15 +406,23 @@ C++ 把每个单位的状态直接放在 `BattleActorState` proto 里（`engine.
   - `owner_player_id != 0` 且不等于所在快照的 `player_id`（`:211-216`，打 ERROR）。
 - 归属只认所在快照：`owner_player_id = snapshot.player_id`（`:217`）。
 - 宝宝**不建**结算条目。它的终值随主人结算带回（§6.6）。
+- **守旗阵托管快照放宽**（`ai_controlled = true`，成员登记守旗时抓拍，开打时可能已经过期）：
+  - 装备效果对不上当前配表 → 不带装备照常上阵；灵宠重号或不合法 → 那一只不上场。都不拒绝整局，否则一份旧快照就让本帮灵脉永远打不了。
+  - 同一只灵宠在真人快照里也有时，真人的优先；托管快照之间按快照顺序先到先得。守方灵宠一直自动出手。
+  - 每次放宽在 `garrisonWarnings()` 留一条英文说明，节点逐条打 WARN。真人快照取自开打这一刻，对不上照旧拒绝开局。
 
 ### 1.7 `InitMonsters` / `AppendMonsterActor`（`engine.cpp:240-297`）
+
+**PVE 人数档**（首领试炼、护卫救援、瑞兽迎春、五行幻境、万象残局坊等固定阵容除外）：每名进攻方玩家对应一整组怪，总数不超过 10 只（`MAX_SCALED_PVE_MONSTERS`）；生产的 `dungeonMonstersPerPlayer` 就是该副本完整怪物组的只数。
+首领试炼按人数加精英：2 人及以上加 109，4 人及以上再加 110（双护卫首领 3 人及以上才加 109），气血按人数放大；困难档气血 ×135%、力量 ×120%。
+`Dungeon.scale_by_entry_level = 1` 的副本再按入场等级档缩放气血与力量（`BattleConstants` 的 `ENTRY_LEVEL_SCALES`），五行幻境用自己的层数曲线，不叠加。
 
 - **参考等级** = `max(1, 所有玩家快照的 level)`（`:242-245`）。宝宝不参与。
 - **怪物列表** `monsterIds = GetDungeonMonsterIds(battle_config_id)`（`:247-251`）：
   - 为空时改成 `players_size()` 个 0，即每个玩家快照对应一只兜底怪；
   - 生产实现读 `DungeonTable.monster` 并**跳过 0**（`table_provider.cpp:44-59`）；测试实现原样返回（`mem.h:112-115`）。
 - **第 i 只怪的字段**：
-  - `actor_id = kMonsterActorIdBase + i`；team 1；名字 `"野怪"`；level 取参考等级；`monster_table_id` 取表 id；`formation_slot = NextFormationSlot(1)`（`:264-272`）。
+  - `actor_id = kMonsterActorIdBase + i`；team 1；名字见 §1.3；level 取参考等级；`monster_table_id` 取表 id；`formation_slot = NextFormationSlot(1)`（`:264-272`）。
   - **表行存在且 `health > 0`** 时：health / strength / armor / resistance / critchance 取表值；speed 取表值，为 0 时回落 60；`max_health = health`（`:276-285`）。
   - 否则全部用默认值 300 / 5 / 24 / 0 / 0 / 60，`max_health = 300`（`:286-294`）。
     注意：表行存在但 health 为 0 时也走默认值，此时 `monster_table_id` 仍是表 id，**击杀会被记账**（§6.4）。
@@ -354,7 +449,9 @@ if (actor 存在 && 是 PLAYER && 存活且未逃跑 && CheckActionPrerequisites
 return AllPlayersReady();                                         // 无论收没收，都返回就绪态
 ```
 
-- **只收 PLAYER**。对宝宝或怪物提交会被静默忽略（`test.cpp:1598-1600`）。
+- **只收 PLAYER**。对宝宝或怪物提交会被静默忽略（`test.cpp:1598-1600`）。节点给宝宝下指令走 `submitOwnedAction(owner, actorId, action)`：
+  收本人或本人宝宝的行动，校验链相同；宝宝只许普攻、技能、防御，其它回 1005。
+- 变阵期、托管快照玩家、受无法行动类控制的单位都不收（§2.2）。
 - **最后一次合法提交生效**：后一次不合法的提交**不会清掉**此前已收下的合法行动，函数照样返回就绪态。
   - 节点先调 `ValidateAction`，把错误 tip 回给客户端后就不再调 `SubmitAction`（`room.cpp:709-724`）。
   - 结果是：客户端看到错误，但先前排队的行动仍会执行。这是基线行为，照搬（§11.1）。
@@ -362,31 +459,33 @@ return AllPlayersReady();                                         // 无论收�
 
 ### 2.2 `ValidateAction`（`engine.cpp:333-346`，零副作用）
 
-1. 未初始化或已结束 → 1005。
-2. 单位不存在，或不是 PLAYER → 1005。
+1. 未初始化或已结束 → 1005；战前变阵还没结束 → 1006。
+2. 单位不存在、不是 PLAYER，或是守旗阵托管快照的玩家 → 1005。
 3. 已死或已逃 → 1009。
-4. 其余情况返回 `CheckActionPrerequisites`（§2.5）。
+4. 受无法行动类控制（眩晕、冰冻、昏睡、混乱，`BattleContext.isActionLocked`）→ 7004：本回合没有指令权，收下只会让客户端误以为已提交。
+5. 其余情况返回 `CheckActionPrerequisites`（§2.5）。
 
 与 `SubmitAction` 的接受条件逐条同源：`ValidateAction == 1000` 等价于这次提交会被收下（`engine.h:43-46`）。
 
 ### 2.3 `SetActorAuto`（`engine.cpp:348-364`）
 
-1. 未初始化或已结束 → 1005。
-2. 不存在或不是 PLAYER → 1005（`test.cpp:762-763`、`:1600`）。
+1. 未初始化或已结束 → 1005；战前变阵还没结束 → 1006。
+2. 不存在、不是 PLAYER，或是守旗阵托管快照的玩家 → 1005（`test.cpp:762-763`、`:1600`）。
 3. 已死或已逃 → 1009。
-4. 否则写入 `is_auto = enabled`，**返回 0**（Java 返回 1000，D2）。
+4. 否则写入 `is_auto = enabled`，名下有公共技能等级的宝宝跟着改，返回 1000（两版一致）。
 
 全程不耗 RNG，也不触发结算。
 
 ### 2.4 `AllPlayersReady`（`engine.cpp:366-380`）
 
-- 遍历全部单位，跳过：非 PLAYER、已死或已逃、`is_auto` 的单位。剩下的只要有一个没有 pending，就返回 false。
-- 没有任何需要提交的玩家时返回真（空真）。例如 A 方玩家全灭、只剩宝宝时，节点会按 2 s 节奏推进（`room.cpp:1029-1030`）。
+- 遍历全部**玩家与宝宝**，跳过：已死或已逃、`is_auto`、受无法行动类控制的单位。剩下的只要有一个没有 pending，就返回 false。战前变阵期恒为 false。
+- 没有任何需要提交的单位时返回真（空真）。例如 A 方玩家全灭、只剩自动宝宝时，节点按全员自动的节奏推进（演出 + 3 s）。
 - 不检查 `initialized` 和 `outcome`。
 
 ### 2.5 `CheckActionPrerequisites` 顶层（`engine.cpp:386-440`）
 
 **第一步：`CheckState`**（`:593-602`）
+- 身上有公共技能的冰冻、昏睡状态 → **7006**（先于死亡判断）。
 - 已死或已逃 → 1009。
 - 身上有眩晕(30) 或冰冻(52) 的 buff → **7006**。
 
@@ -396,13 +495,17 @@ return AllPlayersReady();                                         // 无论收�
 
 | action_type | 结果 |
 |---|---|
-| ATTACK(1) / DEFEND(3) | 1000。**不校验目标**：普攻目标失效、甚至指向队友，都由结算期重选（§3.6） |
+| ATTACK(1) | 被封物（含「禁物理」修正）→ 7004，否则 1000。**不校验目标**：普攻目标失效、甚至指向队友，都由结算期重选（§3.6） |
+| DEFEND(3) | 1000 |
 | FLEE(5) | PVE 为 1000，否则 1005 |
 | ITEM(4) | `CheckItemUse`（§6.1） |
 | SKILL(2) | 技能校验链（§4.2） |
+| CAPTURE | `checkCapture`：仅 PVE、A 方玩家、存活且可捕捉的敌方怪物、等级够、本局捕捉数没到上限，否则 1005 |
+| RECALL_PET | 召回自己被击退的宝宝，回合到了才行，否则 1005 |
+| SUMMON_PET | 临阵唤灵；本玩法没有这个功能 → 1006 |
 | NONE(0) 及未知值 | 1005 |
 
-**基线隐患（照搬）**：眩晕或冰冻中的手动玩家，提交任何行动都会被 7006 拒绝，所以永远到不了「就绪」，回合只能等满 6 s 窗口。`SetActorAuto` 不检查眩晕，开挂机可以绕开（§11.1）。
+**受控单位没有指令权**：眩晕、冰冻、昏睡、混乱中的单位提交一律 7004（§2.2），`AllPlayersReady` 不等它，这一回合也不计「连续未手动提交」。移植当时没有这条，被控的手动玩家会让整回合等到超时；两版已一起改掉。
 
 ---
 
@@ -427,7 +530,7 @@ if (outcome != ONGOING) { result.state = BuildStateSnapshot(); return result }  
 4. DecayCooldowns()                                                  // §4.4
 5. 所有单位 is_defending = false
 6. UpdateOutcome()                                                   // §3.11
-7. RollDrops()                                                       // §6.5，只在刚判出 SIDE_A_WIN 时掷点
+7. RollRewards()                                                     // §6.5，只在刚判出 SIDE_A_WIN 时发奖，用独立随机源
 pendingActions.clear(); if (outcome == ONGOING) ++roundIndex
 result.state = BuildStateSnapshot()                                  // §7.1
 return result                                                        // 不填 action_order
@@ -435,23 +538,38 @@ return result                                                        // 不填 a
 
 对应行号：`:610-612`、`:614-615`、`:617-620`、`:623`、`:627-629`、`:632-644`、`:647`、`:650`、`:653-655`、`:658`、`:662`、`:664-667`、`:669`。
 
+后来各玩法在这条主线上加的步骤，次序固定（两版相同）：
+- 变阵期先 `finalizePrepPhase`，再记下受控玩家（不计空闲）；
+- 补默认行动**之前**：公共技能的回合初处理 → 人宠相生共鸣（第 3 / 6 / 9 回合）→ 灵脉、阵法、幻境的回合初回蓝回血 → 五行幻境的回合初周期伤害；
+- 逐个出手**之后**、回合末 tick 之前：首领慢速重击与护卫机制；
+- 回合末 tick **之后**、冷却衰减之前：公共技能的回合末处理 → 五行幻境的灼烧；
+- 首领试炼判完胜负仍未结束时，跑一次首领回合末机制，再判一次。
+
 - `result.round_index` 是**本次结算的回合号**。
 - `result.state.round_index` 在未结束时是**下一回合号**，已结束时是**同一回合号**（`test.cpp:713-725`）。
 
 ### 3.2 `FillDefaultActions`（`engine.cpp:673-687`）
 
-按 `actors` 插入序，给每个存活、未逃、还没有 pending 的单位补一条 `{ATTACK, target_id = 0}`。
-- 覆盖对象：未提交的玩家、挂机玩家、全部怪物、全部宝宝，也包括被眩晕的单位（它们在执行时被跳过）。
+按 `actors` 插入序，给每个存活、未逃、还没有 pending 的单位补一条行动。先后次序：
+1. 有技能脚本的单位按脚本；副本怪物按怪物 AI；受保护的护卫补 DEFEND。
+2. 宝宝与自动玩家先试公共技能的自动选招（`ConfiguredBattle.auto`）；宝宝再按自己的技能顺序找第一个能放的，自动玩家再按收益选职业技能（`AutoClassSkillSelector`）。
+3. 都没有，补 `{ATTACK, target_id = 0}`；被封物、出不了普攻时补 DEFEND。
+
+- 覆盖对象：未提交的玩家、挂机玩家、全部怪物、全部宝宝，也包括被控制的单位（它们在执行时被跳过）。
 - 这一步不耗 RNG。
 
-挂机等价于「手动提交 ATTACK，目标 0」，两者的事件流与结算必须逐字节相同（`test.cpp:815-845`）。
+没有可放的公共技能、职业技能时，挂机等价于「手动提交 ATTACK，目标 0」，两者的事件流与结算必须逐字节相同（`test.cpp:815-845`）。
 
 ### 3.3 `BuildTurnOrder`（`engine.cpp:689-711`）
 
 - 只纳入回合开始时存活且未逃的单位。
-- 排序键：`speed` 降序，平手时 `actor_id` 升序。
+- 排序键依次为：
+  1. 本回合要放的公共 / 职业技能的 `initiative` 降序（此刻放不出来的按 0 算）；
+  2. **有效速度**降序（含增减益与阵法；阵法速度只加给人物）；
+  3. 正式排位与免费预设对局：`rankedTurnTieKey(seed, round, actorId)` 无符号升序，同速不再固定让小号先手；
+  4. `actor_id` 升序。
 - C++ 用不稳定的 `std::sort`，但 actor_id 唯一，键构成全序，所以结果唯一。
-- **Java 两个键都必须用无符号比较**：
+- **Java 的速度与 actor_id 都必须用无符号比较**（下面只写了最初的两个键）：
 
 ```java
 static final Comparator<BattleUnit> TURN_ORDER = (l, r) -> l.speed() != r.speed()
@@ -475,13 +593,13 @@ static final Comparator<BattleUnit> TURN_ORDER = (l, r) -> l.speed() != r.speed(
 
      所以事件流里的 group 号可能不连续。
   2. 回合末，每个存活、未逃且 **buff 列表非空**的单位开一组（`:1055-1060`），即使这一组不产出事件。buff 为空的单位不开组。
-- **`hit_index`**：只有技能逐目标落地时设为目标序 0..n-1，结束后归 0（`:847-855`）；其余情况都是 0。目标 i 引起的全部事件的 hit_index 都是 i，包括：
+- **`hit_index`**：技能逐目标落地时设为目标序 0..n-1，结束后归 0（`:847-855`）；普攻连击段为 1；其余情况都是 0。目标 i 引起的全部事件的 hit_index 都是 i，包括：
   - DAMAGE、DEATH；
-  - 挂在目标身上的 BUFF_ADD / BUFF_REMOVE；
-  - 经 `target_sub_buff` 挂回施法者身上的事件。
+  - 挂在目标身上的 BUFF_ADD / BUFF_REMOVE。
 
 ### 3.5 `ExecuteAction`（`engine.cpp:713-739`）
 
+- 蓄力到点的先放蓄力技；受冰冻、昏睡的什么也不做；混乱的随机打队友（或防御）。
 - 身上有眩晕或冰冻 buff 时**直接 return**，不发事件（组号已占）。
 - 否则按类型分派到 Attack(§3.6) / Skill(§4.7) / Defend(§3.8) / Item(§6.2) / Flee(§3.9)。未知类型什么也不做。
 
@@ -496,16 +614,21 @@ static final Comparator<BattleUnit> TURN_ORDER = (l, r) -> l.speed() != r.speed(
    - 默认行动的目标是 0，而 0 号单位不存在（player_id 0 已被拒），所以默认行动必然走重选。
    - 显式指定了存活的敌方目标时，**不耗 RNG**。
 2. 追加 `ATTACK` 事件：source = 出手者，target = 目标（`:757`）。
-3. `RollHit` 恒为真，不耗 RNG（`:1790-1802`）。`MISS` 分支（`:760-766`）不可达，但**保留骨架**：二期接表时会在暴击之前加一次掷骰（`constants.h:109-116`）。
-4. `finalDamage = CalculateFinalDamage(actor, target, 10.0, actor.physical_attack, 1.0)`（§3.7）。
-5. `dealt = ApplyDamage(target, finalDamage)`。
-6. 追加 `DAMAGE` 事件（`:774-778`）：
-   - `value = dealt`，**为 0 也发**；
-   - 带 `is_critical`、`target_health_after`、`target_mana_after`；
+3. 首段：`RollHit` 恒为真，不耗 RNG（`:1790-1802`）。`MISS` 分支（`:760-766`）不可达，但**保留骨架**：二期接表时会在暴击之前加一次掷骰（`constants.h:109-116`）。
+4. `finalDamage = CalculateFinalDamage(actor, target, 10.0, actor.physical_attack, 1.0)`（§3.7），再触发出手人身上的「下一次普攻」条目（§5.2）。
+5. 落血走全引擎唯一的直伤结算 `ConfiguredImpact.damage`（§0.7 第 2 条）。
+6. 它追加 `DAMAGE` 事件（`:774-778`）：
+   - `value` = 实扣，**为 0 也发**；被护盾接住的写在 `absorbed`；
+   - 带 `is_critical`、`target_health_after`、`target_mana_after`、`hit_kind`、`damage_origin`；
    - 不带 skill_table_id。
 7. 目标 `health == 0` 时调 `HandleDeath(target, actor.actor_id)`（§3.10）。
 
    注意：快照带进来的「0 血但活着」的单位，被打一下（伤害为 0）也会走到这里判死。
+8. 首段**没扣到血**（无敌、免伤、整段被护盾接住、闪避）就到此为止：不判反震、连击、反击。扣到血的依次是：
+   - 反震：按受击方的反震率掷骰，反回实扣的 50%；连击段同样会触发；
+   - 连击：按出手人的连击率掷骰，至多多打 1 段，伤害 50%；
+   - 反击：双方都还在场、受击方能行动且没被封物时，按反击率掷骰，另开一组打回一次普攻。
+   这三种概率为 0 时不耗 RNG。
 
 ### 3.7 伤害、治疗原语
 
@@ -515,14 +638,15 @@ static final Comparator<BattleUnit> TURN_ORDER = (l, r) -> l.speed() != r.speed(
 critChance = clamp(toDouble(caster.critchance) / 100.0, 0.0, 1.0)     // critchance 是 uint64
 d = CombatDamageRules.damageBeforeCritical(base, caster.strength, attack, mult,
         target.armor, target.defense, target.resistance, target.level)   // rules.h:63-73
-if (!IsPveMatch()) d *= 0.3                                           // 先乘 PvP 系数
+if (!IsPveMatch()) d *= 0.25                                          // 先乘 PvP 系数
 if (critChance > 0.0 && Rand01() < critChance) { d *= 2; crit = true }  // 暴击率为 0 时不耗 RNG；严格小于
 return d < 0.0 ? 0.0 : d                                              // std::max(d, 0.0)
 ```
 
 目标等级的取法：玩家与宝宝取快照等级，怪物取参考等级（`:1326`）。
+PvP 系数之后、暴击之前还有几组乘区，没有对应玩法时都是 1：灵脉、赛季周词缀、五行阵法与相生合击、幻境符印。攻击、防御取含增减益的有效值；暴击率另加装备对应类型的加成。
 
-**`ApplyDamage(target, raw)`**（`engine.cpp:1345-1359`）
+**`ApplyDamage(target, raw)`**（`engine.cpp:1345-1359`；**已被 `ConfiguredImpact.damage` 取代**，§0.7 第 2 条。下面是它的核心算术，新路径在减半与封顶之间多了战意、分担、护盾与减伤）
 
 ```
 if (raw <= 0) return 0                       // NaN 不进这个分支，由 damageToHealth 对非有限值返回 0
@@ -531,16 +655,18 @@ dmg = CombatDamageRules.damageToHealth(raw, health)    // ceil，封顶到当前
 health -= dmg; return dmg
 ```
 
-**`ApplyHeal(target, raw)`**（`engine.cpp:1361-1371`）
+**`ApplyHeal(target, raw)`**（`engine.cpp` 的 `LandedHeal` + `ApplyHeal`）
 
 ```
-if (raw <= 0 || target.is_dead) return 0
-after = minUnsigned(max_health, (uint64)(toDouble(health) + raw))   // 先加再截断
-health = after; return after - health_before                        // health_before > max_health 时回绕成巨大值
+if (!(raw > 0) || !isfinite(raw) || target.is_dead) return 0
+raw 依次乘灵脉（木 ×1.1）、战意渐盛的治疗折扣
+missing = max_health > health ? max_health - health : 0
+healed = min(missing, (uint64)raw)                                  // 只截断本次治疗量，再按缺口封顶
+health += healed; return healed
 ```
 
-- 回绕是基线行为，照搬。
-- C++ 的 NaN、无穷、结果 ≥ 2^64 都是 UB；Java 口径见 D5：非有限的 raw 按 0 处理，和 ≥ 2^64 时饱和到 UINT64_MAX。
+- **只补缺口**：满血、超过上限时回 0。移植当时是「先加再与上限取小」，当前值超上限会回绕成巨大收益，两版都已改掉。
+- 回蓝同一口径（`BattleUnit.restoreMana`）。C++ 用药回蓝那一处还是旧写法，见 §12.2 N7。
 
 ### 3.8 防御 `ExecuteDefend`（`engine.cpp:942-945`）
 
@@ -565,6 +691,7 @@ if (success) actor.fled = true
 ```
 
 - PVP 下 FLEE 在提交时就被拒（§2.5）。默认行动是 ATTACK，所以执行期的 PVP 分支不可达。
+- 首领试炼里玩家逃跑必定成功、不耗 RNG；首领试炼与瑞兽迎春里，玩家离场时名下宝宝一起离场。
 - 逃走的单位保留 buff 和冷却，但之后不再 tick buff（`:1040-1042`），也不会再被选为目标。
 
 ### 3.10 死亡 `HandleDeath(target, sourceActorId)`（`engine.cpp:1373-1396`）
@@ -582,6 +709,7 @@ if (success) actor.fled = true
    - 来源已死或已逃仍然算，例如施毒者先阵亡。
    - 来源为 0、来源是怪物，或者友伤，都不算（`test.cpp:1754-1784`）。
 3. `is_dead = true`，`is_defending = false`，**清空 buff，不发 BUFF_REMOVE**（`:1391-1394`）。
+   身上有公共技能的状态时改为逐条移除，被动、监听与 `keep_on_death` 的条目留下，被移除的发 BUFF_REMOVE。
 4. 追加 `DEATH` 事件，**source = target = 死者**，不是凶手（`:1395`）。
 
 调用点有三处：
@@ -596,11 +724,13 @@ A 灭 = SideWiped(0); B 灭 = SideWiped(1)        // 该队没有存活未逃的
 if (A 灭 && B 灭)                 outcome = DRAW
 else if (A 灭)                    outcome = SIDE_B_WIN
 else if (B 灭)                    outcome = SIDE_A_WIN
-else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻方判负，PVP 也一样（uint32 比较）
+else if (roundIndex >= maxRounds) outcome = 对称的对人玩法 ? DRAW : SIDE_B_WIN    // uint32 比较
 ```
 
+- **打满回合**：正式排位、帮战、生死状、切磋、物法易势、技能克隆判**平局**；其余（PVE、万象残局坊等）进攻方判负。
+- **护卫救援**先看特判：受保护的护卫倒下，或场上没有玩家了，直接判 B 胜。
 - `roundIndex` 是正在结算的回合号，判定时还没有加 1。`maxRounds = 2` 时，第 2 回合结算后判 B 胜，`total_rounds = 2`（`test.cpp:527-546`）。
-- **`CompletedRounds()`**：进行中为 `roundIndex - 1`，已结束为 `roundIndex`（`:1767-1770`）。
+- **`CompletedRounds()`**：进行中为 `roundIndex - 1`，已结束为 `roundIndex`（`:1767-1770`）。在收指令期投降结束的，这一回合没有结算过，也按 `roundIndex - 1` 算。
 - 全员逃跑同样算该方覆灭。单人逃跑成功会让 A 方判负（`test.cpp:628-630`）。
 - A 方玩家全灭、只剩宝宝时，战斗继续。宝宝若打赢，判 SIDE_A_WIN，但阵亡的玩家拿不到奖励（§6.6）。
 
@@ -614,28 +744,50 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
   `skill_type` 为空，或只含其它值（包括 ≥ 6 的值），一律放行。
 - **用在两处**：
   - InitPlayers 入场过滤（`:162-168`）；
-  - 校验链第 5 步（§4.2）。
+  - 校验链第 1 步（§4.2）。
 - scene 出快照时用同一规则再过滤一遍（`pb.cpp:973-988`）。注释要求两处同改（`engine.h:111-116`），Java 合成一处（D7）。
-- **宝宝的技能不过滤**（`:231-233`）。宝宝恒为挂机，永远只普攻，技能列表从不被使用。
+- **宝宝的技能按同一条规则过滤**，另外不收职业技能；公共技能还要求主体列对得上宝宝、且有生效等级（快照没带等级的，按等级能解锁就算 1 级）。
+  宝宝会用技能：默认行动（§3.2）与主人下的指令都走 §4.2。移植当时的「不过滤、永远只普攻」已改掉。
 
-### 4.2 SKILL 校验链（`CheckActionPrerequisites`，`engine.cpp:386-440`）
+### 4.2 SKILL 校验链（`ActionChecks.checkSkillCastable`，C++ `CheckSkillCastable`）
 
-提交期（`SubmitAction` / `ValidateAction`）和出手期（`ExecuteSkill` 开头）共用这一条链。**顺序固定，命中第一条即返回**：
+提交校验、出手复核、自动选招、混乱时替他选招、逐技能禁用原因（§0.7 第 4 条）都走这一条链，不许另写一份。
+**顺序固定，命中第一条即返回**：「原因」（`eBattleSkillBlockReason`）给技能面板，「码」给提交应答。
 
-| # | 检查 | 失败码 | 行 |
+提交和出手在进链之前先过三道：
+
+1. `CheckState`：公共技能的冰冻、昏睡 → 7006（先于死亡判断）；已死或已逃 → 1009；眩晕(30)、冰冻(52) 类型的 buff → 7006（表行缺失的条目不算）。
+2. `FindSkill(skill_table_id)` 为空，包括 id 为 0 → 1001。
+3. 不在 `actor.skill_table_ids` 里（线性查找）→ 1005。
+
+| # | 检查 | 原因 `BATTLE_SKILL_BLOCK_*` | 码 |
 |---|---|---|---|
-| 1 | `CheckState`：已死或已逃 | 1009 | :593-596 |
-| 2 | `CheckState`：有眩晕(30) 或冰冻(52) 类型的 buff（表行缺失的条目不算） | 7006 | :597-600 |
-| 3 | `FindSkill(skill_table_id)` 为空，包括 id 为 0 | 1001 | :404-407 |
-| 4 | 不在 `actor.skill_table_ids` 里（线性查找） | 1005 | :409-413 |
-| 5 | 黑名单（§4.1） | 7004 | :416-418 |
-| 6 | `ValidateSkillTarget`（§4.3） | 7001 | :419-422 |
-| 7 | `CheckCooldown`（§4.4） | 7003 | :423-425 |
-| 8 | `CheckPlayerLevel`：恒通过（桩，与实时侧同口径） | — | :552-558 |
-| 9 | `CheckBuff`：沉默许可（§4.5） | 1002 或格值 | :429-431 |
-| 10 | `CheckSkillCost`：法力（§4.6） | 7004 | :495-503 |
+| 1 | 类型不能主动施放（§4.1） | `UNAVAILABLE` | 7004 |
+| 2 | 本方被禁用控制技，而这是控制技：切磋约定 / 试炼心愿 | `DUEL_RULE_NO_CONTROL` / `TRIAL_VOW_NO_CONTROL` | 7004 |
+| 3 | 本局战前被 Ban | `BANNED` | 7028 |
+| 4 | 公共技能：生效等级为 0 | `UNAVAILABLE` | 7004 |
+| 5 | 职业技能：重数为 0，或不是本职业的 | `UNAVAILABLE` | 1005 |
+| 6 | 沉默许可 `CheckBuff`（§4.5） | `SILENCED` | 1002 或格值 |
+| 7 | 封灵 | `SEALED_ACTIVE` | 7004 |
+| 8 | 封物 / 封法 | `SEALED_PHYSICAL` / `SEALED_MAGIC` | 7004 |
+| 9 | 公共技能：正在蓄力，又要起一个蓄力技 | `CHARGING` | 7004 |
+| 10 | 冷却（§4.4） | `COOLDOWN` | 7003 |
+| 11 | `CheckPlayerLevel`：恒通过（桩，与实时侧同口径） | `UNAVAILABLE` | — |
+| 12 | 公共技能：本场使用次数用完 | `USES_EXHAUSTED` | 7004 |
+| 13 | 要付气血的公共技能：气血不超过 1 | `HEALTH` | 7004 |
+| 14 | 法力不够付实际消耗（§4.6） | `MANA` | 7004 |
 
-### 4.3 目标校验 `ValidateSkillTarget`（`engine.cpp:505-533`）
+- **封物、封法怎么认技能**：公共技能看 `action_tags`；旧技能与对敌的职业技能没有标签，按伤害类型折算；职业的治疗与增益只受封灵影响。
+- **目标在链外**（`validateSkillCastTarget`），链通过之后才查：
+  - 公共技能：目标为 0 时要求场上有合法目标；点了人就按配表的阵营与状态查。不合 → 7002。
+  - 职业技能：自身技能只收 0 或自己，否则 7002；对敌、对友技能收 0，单位不存在 → 7001，阵营不对 → 7002（倒下、离场的仍算有阵营，
+    出手时按规则补位）；阵营列认不出 → 1002。
+  - 旧技能：§4.3。
+- 移植当时的顺序是「目标 → 冷却 → 等级 → 沉默 → 耗蓝」，2026-12 起两版一起换成上表。
+
+### 4.3 旧技能的目标校验 `ValidateSkillTarget`（`engine.cpp:505-533`）
+
+公共技能与职业技能另有规则，见 §4.2 末尾。
 
 1. **零目标闸**：`targeting_mode` 非空、且 `target_id == 0` → 7001（`:510-512`）。无目标技能、AOE 技能也会被拦。
 2. 按 `targeting_mode` 的顺序逐个处理位号，令 `mode = 1u << 位号`（`:514-515`）：
@@ -665,10 +817,15 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 
 结果只是「存在与否」的布尔值，与遍历顺序无关。
 
+这是旧技能的规则。公共技能与职业技能只看自己那一项：`skill_cooldown_rounds[自己的 id] != 0` 就是冷却中，不参与共享冷却组。
+
 **开冷却**（`:828-832`）
 - 时机：目标集确定之后、SKILL 事件之前。
 - `GetCooldownDurationMs(cooldown_id) > 0` 时，执行 `map[action.skill_table_id] = RoundsFromMilliseconds(ms)`，**覆盖**原值。
 - `cooldown_id` 没有对应的 Cooldown 行，或 duration 为 0，就不写。
+- 职业技能写 `cooldown_rounds + 1`（本回合末先减一次，之后才是完整的冷却回合）；公共技能直接写本级的冷却回合数。
+- 对人战里放完一个行动控制技，自己其余行动控制技一起进入同样的冷却。
+- 五行幻境的减冷却在写入时生效，三种模型同一口径。
 
 **衰减 `DecayCooldowns`**（`:1169-1178`）
 - 时机：回合末，buff tick 之后（`:650`）。
@@ -698,6 +855,7 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 ### 4.6 耗蓝
 
 - **`SkillManaCost`**（`engine.cpp:913-922`）：对 `cost_resource[]` 里 `cost_resource_id == 1` 的各项，把 `cost_resource_cost`（uint32）累加成 uint64。其它资源 id 一律忽略，例如真表技能 1 的 `{2: 20}`。
+  这是表里的原始消耗。实际消耗是 `BattleEquipment.manaCost(actor, row)`，在它上面再算装备、赛季与周词缀的减耗；校验和扣除用同一个数。
 - **校验**：`cost > attributes.mana`（无符号）→ 7004（`:499-501`）。
 - **扣除 `ConsumeSkillMana`**（`:924-940`）：
   - 时机：SKILL 事件之后、算伤害之前。
@@ -707,8 +865,14 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 
 ### 4.7 出手 `ExecuteSkill`（`engine.cpp:785-856`）
 
-1. **重跑整条校验链**（`:789-792`）。失败则降级为 `ExecuteAttack(actor, action.target_id)`，事件落在同一组。表行查不到同样降级（`:794-798`）。
-   - 出手期真正可能触发的失败只有两种：被本回合先出手的单位挂上沉默；指向性目标已死或已逃。
+三种模型在入口分开：
+
+- **公共技能**：复核时把目标当 0 看（付气血的技能按原目标，不补位），通过就 `ConfiguredBattle.cast`；不通过这一手作废，不降级成普攻。
+- **职业技能**：`ClassSkillExecution.execute`。复核不过时，对敌技能且没被封物的降级成普攻，其余作废；没有可打的目标也作废。
+- **旧技能**：下面的流程。
+
+1. **重跑整条校验链**（`:789-792`）。失败则降级为 `ExecuteAttack(actor, action.target_id)`，事件落在同一组；被封物时普攻同样出不了手，这一手作废。表行查不到同样降级（`:794-798`）。
+   - 出手期真正可能触发的失败：被本回合先出手的单位挂上沉默或封印、抽掉法力；指向性目标已死或已逃。
    - 眩晕、冰冻已在 `ExecuteAction` 里提前返回。
    - 降级的普攻遇到已死、已逃或同队的目标会重选，消耗一次 RandIndex（R3）。
 2. **目标集**：
@@ -718,7 +882,8 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 3. **开冷却**（§4.4）。
 4. 出 SKILL 事件：source = 施法者，`target = targetIds[0]`，带 `skill_table_id`（`:834-835`）。
 5. 耗蓝（§4.6，`:838`）。
-6. `baseDamage = GetSkillDamage(skill_table_id, (double) 施法者等级)`。等级按 uint32 换成 double。**只求值一次**，所有目标共用（`:843-844`）。
+6. `baseDamage = GetSkillDamage(skill_table_id, 技能等级)`，技能等级 = 单位等级 + 装备的技能等级加成（uint64 饱和后换 double，不改单位等级）。
+   **只求值一次**，所有目标共用（`:843-844`）。
 7. **逐目标落地**（`:847-855`）：`currentHitIndex = 下标`；`FindActor` 为空就跳过，但下标照常递增；调 `ApplySkillToTarget`。循环结束后 hit 归 0。
 
 **`ApplySkillToTarget`**（`engine.cpp:858-901`）
@@ -726,9 +891,8 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 2. `baseDamage > 0` 时：
    - `attack = selectAttack(damage_type, 物伤, 法伤)`；
    - `final = CalculateFinalDamage(施法者, 目标, base, attack, attack_multiplier)`，暴击掷骰 R4 发生在这里；
-   - `dealt = ApplyDamage(目标, final)`；
-   - 出 DAMAGE 事件：带 `skill_table_id`、`value = dealt`、`is_critical`，以及两个 after 字段；
-   - 气血为 0 时调 `HandleDeath(目标, 施法者)`。
+   - `final × 本技能的对人战系数`（§0.7 第 6 条）交给 `ConfiguredImpact.damage`，减伤、护盾、扣血、DAMAGE 事件与死亡都在那里（§0.7 第 2 条）；
+   - 点了谁谁就是主目标，没点时群攻取第一个，认主目标的装备特效据此判断。
 
    `baseDamage` 为 0、负数或 NaN 时，整段跳过：没有 DAMAGE 事件，也不掷暴击（`rules.h:67-68`）。
 3. 目标没死，才按 `effect[]` 的表序逐个调用 `AddBuffToActor(目标, buffId, caster = 施法者, depth = 0)`（`:896-900`）。effect 里的 0 会因查表失败自然跳过。
@@ -752,7 +916,12 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 1. `depth > 8`，或目标已死 → return（`:1405-1407`）。
 2. 查不到 buff 行 → return（`:1409-1412`）。
 3. **免疫**（§5.3）→ return，不出任何事件（`:1415-1417`）。
-4. **驱散**（§5.3，`:1420`）。
+4. **禁控**：施法方被禁用控制技，而这是打向敌方的行动控制 → 出 RESIST 事件，return。
+   **抵抗**：敌方打来的异常，按目标的抗性（装备、五行阵法）掷一次；抵抗成功 → 出 RESIST 事件，return。
+   免疫先于抵抗，抵抗先于驱散、叠层和子 buff：没挂上的异常不能留下任何副作用。
+
+   然后 **驱散**（§5.3，`:1420`）。真驱掉了东西、或者这是打向敌方的行动控制，给施法者记一次有效贡献（§0.7 第 3 条）；
+   敌方打来的 35 型还会试着驱散首领架势。
 5. `buff_type == 35`（纯驱散）→ return：不落地，不出 ADD 事件（`:1423-1425`）。
 6. **叠层 / 刷新**（§5.3）。命中则 return（`:1428-1430`）。
 7. **新建条目**（`:1432-1447`）：`layer = 1`，`caster_id = casterId`。`remain_rounds` 的取值：
@@ -760,12 +929,21 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
    - 否则 `duration > 0` → `RoundsFromSeconds(duration)`；
    - 否则为 1（瞬时 buff）。
 8. 出 BUFF_ADD 事件：`source = casterId`，`target = 持有者`，带 `buff_table_id`，`value = 1`（`:1453-1455`）。
-9. `sub_buff[]` 按表序递归：`AddBuffToActor(target, sub, casterId, depth + 1)`，挂给持有者本人（`:1458-1460`）。
-10. `target_sub_buff` 非空，且 `FindActor(casterId)` 存在、**未死**（不检查是否已逃）时，按表序递归 `AddBuffToActor(施法者, tsub, caster = target.actor_id, depth + 1)`（`:1464-1471`）。
-    方向是对调的；自己对自己施放时，就挂回自己身上。
+9. `sub_buff[]` 按表序递归：`AddBuffToActor(target, sub, casterId, depth + 1)`，挂给持有者本人（`:1458-1460`）。本条目被前一个子 buff 驱散掉就停。
+   36 型（下一次普攻）的子 buff 不在这里挂，留到触发那一刻。
+10. `target_sub_buff` 挂载时**不处理**：它说的是「打中的那个人」，挂载时没有这个人。只有 36 型在触发时用它。
+    移植当时会反过来挂给施法者，两版都已改掉。
 11. **瞬时条目**（`infinite == 0 && duration <= 0`）：按 newBuffId 重新查找下标，找到就 `RemoveBuffAt`，出 BUFF_REMOVE 事件（`:1474-1479`）。
 
 **Java 注意**：第 9–10 步的递归可能把刚建的条目驱散掉，**不能持有 builder 引用跨过递归**，之后一律按实例号重新查找（`:1448-1451`）。
+
+**下一次普攻（36 型，`BuffEngine.triggerBeforeBasicAttack`，C++ `TriggerBeforeBasicAttackBuffs`）**
+
+- 只在普通行动的普攻首段落血之前触发。连击、反击、反震不触发，也不会消费本行动刚拿到的条目。
+- 附伤 `Buff.bonus_damage` 在伤害公式与暴击之后相加，不乘层数。只收有限的正数；相加溢出时封在最大有限值。
+- `sub_buff` 挂给出手人，`target_sub_buff` 挂给被打的人，施法者都沿用这个条目的；然后移除条目。
+- 要触发的条目先定下来：子效果可能驱散父条目，也可能再给一个「下一次普攻」，新给的留到下次。
+- 挂上或刷新的那个回合末不扣持续，保证还有一次完整的行动机会。
 
 ### 5.3 免疫、驱散、叠层、移除
 
@@ -775,7 +953,7 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 - **驱散 `DispelBuffsByTag`**（`engine.cpp:1499-1523`）：新 buff 的 `dispel_tag` 非空时执行。
   - 先按下标升序收集：表行存在、且其 `tag` 含 `dispel_tag` 任一键的现存条目；
   - 再**按下标降序**逐个调 `RemoveBuffAt`，所以 BUFF_REMOVE 事件按插入序的逆序产出；
-  - 不分施法者，也能驱掉提供免疫的 buff。
+  - 不分施法者，也能驱掉提供免疫的 buff；但被动、监听类的条目（`ctx.configured.listener`）不可驱散。
 - **叠层 / 刷新 `StackOrRefreshExistingBuff`**（`engine.cpp:1525-1551`）：按列表顺序找**第一个**同时满足以下条件的条目：
   `buff_table_id` 相同；并且 `no_caster != 0` 或 `existing.caster_id == casterId`。找到后：
   - `layer < max_layer`（uint32 比较）时 `layer + 1`。`max_layer = 0` 时永不加层；新建条目的 layer=1 不受 max_layer 约束；
@@ -784,7 +962,7 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
   - **不触发子 buff**，也不改条目原来的 `caster_id`。
 - **`RemoveBuffAt`**（`engine.cpp:1553-1564`）：删除该下标的条目，出 BUFF_REMOVE 事件：`source = 该条目的 caster_id`，`target = 持有者`，带 `buff_table_id`，不填 value。
 
-### 5.4 buff 类型的作用（只有这几种）
+### 5.4 旧 buff 类型的作用（`battle_op = 0` 的行，只有这几种）
 
 | buff_type | 作用点 |
 |---|---|
@@ -793,7 +971,10 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 | 40、42 回血 | 回合末周期回血（§5.6） |
 | 50、51 毒、灼烧 | 回合末周期伤害（§5.6） |
 | 35 驱散 | 纯驱散，不落地（§5.2 第 5 步） |
-| 其余全部（0–21、32 无敌、33、34、36、41 回蓝、43、100 等） | **在回合引擎里没有任何效果**。类型 32 不免伤，类型 41 不回蓝；`kBuffTypeInvincibility` / `kBuffTypeImmunity` / `kBuffTypeManaRegeneration` 三个常量没有任何读者（`constants.h:57-61`） |
+| 32 无敌 | 直接伤害与旧式毒、灼烧归零 |
+| 36 下一次普攻 | 下一次普攻时附伤并挂子效果（§5.2 末尾） |
+| 10 / 11 / 13，且条目带 `stat_percent` | 职业技能给的物攻 / 防御 / 速度增减益：增益取最大、减益取最小，合起来不低于 0.1 倍（`ClassSkillCombat`）。不带幅度的条目没有效果 |
+| 其余全部（33、34 免疫、41 回蓝、43、100 等） | **在回合引擎里没有任何效果**。免疫靠任意类型 buff 的 `immune_tag`（§5.3），不靠类型 34 |
 
 另外，任何 buff 的 `tag` / `immune_tag` / `dispel_tag` 都会参与 §5.3 的判定。
 
@@ -807,6 +988,7 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 2. 按快照里的 id 顺序逐个处理：
    - 按 id 找下标，找不到就跳过（`:1063-1066`）。
    - 复制条目，查表行。**行缺失就跳过，而且不递减**（`:1067-1071`）。正常数据下不可达：清洗会丢掉缺行的条目，引擎内又只新建有行的条目。
+   - `battle_op != 0` 的条目跳过：公共技能的状态在 `ConfiguredBattle` 里自己 tick、自己到期。
    - **周期效果**（`interval > 0` 时，`:1075-1094`），全部是 uint32 运算：
      - 周期回合数 `k = RoundsFromSeconds(interval)`；
      - 已持续回合数 `elapsed`：有限条目（`remain > 0`）令 `total = RoundsFromSeconds(duration)`，这是**表时长**，不是条目实际的初始剩余；
@@ -814,27 +996,32 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
      - 当 `elapsed % k == 0`，且 `interval_count == 0 || elapsed / k <= interval_count` 时，调 `ApplyBuffIntervalEffect`（§5.6）。
      - Java 用 `Integer.remainderUnsigned` / `divideUnsigned`。k 被截断成 0 时的口径见 D5。
    - 结算后若该单位已死，**结束本单位的 tick**，此时 buff 已被死亡清空（`:1097-1099`）。
-   - 按 id 重新查找下标：`remain == 0` 不动；`remain == 1` 调 `RemoveBuffAt`（出 BUFF_REMOVE）；否则 `remain - 1`（`:1102-1114`）。
+   - 按 id 重新查找下标：`remain == 0` 不动；`applied_round` 就是本回合的不动（职业增减益与「下一次普攻」挂上的那回合不扣）；
+     `remain == 1` 调 `RemoveBuffAt`（出 BUFF_REMOVE）；否则 `remain - 1`（`:1102-1114`）。
 
 **推论**
 - 有限 buff 剩 N 回合、k = 1 时，共 tick N 次，**挂上的当回合末就 tick 第一次**。
 - 叠层刷新会把 elapsed 重置为 1，计数重新开始。
 - 无限 buff 的 `interval_count` 按全局回合序号计数，开局很晚才挂上的 buff 也是这样。
-- 回合末的固定顺序：tick → 冷却衰减 → 撤掉全体防御 → 判胜负 → 掷掉落（`engine.cpp:646-662`）。
+- 回合末的固定顺序：tick → 冷却衰减 → 撤掉全体防御 → 判胜负 → 发奖（`engine.cpp:646-662`，全部步骤见 §3.1）。
 
 ### 5.6 周期效果 `ApplyBuffIntervalEffect`（`engine.cpp:1118-1167`）
+
+**持有者身上有公共技能的状态时**，两类都改走公共技能的结算（`ConfiguredImpact.heal` / `damage`），护盾、免伤与受疗修正照常生效，
+事件相应变成 HEAL / DAMAGE。下面写的是没有这类状态时的旧路径。
 
 **类型 40 / 42：回血**
 - `lost = toDouble(max_health - health)`。这是 **uint64 减法**，`health > max_health` 时会回绕成巨大值。
 - `heal = GetBuffHealthRegeneration(row.id, (double) level, lost)`。
 - `healed = ApplyHeal(...)`（§3.7）。
-- `healed > 0` 时出 BUFF_TICK 事件：`source = 条目的 caster_id`，`target = 本单位`，带 `buff_table_id`、`value = healed`，以及两个 after 字段。
+- `healed > 0` 时给施加者记一次有效贡献，出 BUFF_TICK 事件：`source = 条目的 caster_id`，`target = 本单位`，带 `buff_table_id`、`value = healed`，以及两个 after 字段。
 
 **类型 50 / 51：毒、灼烧**
 - `interval_effect` 为空时没有效果。
 - `raw = interval_effect[0] × (double) max(1, layer)`。层数为 uint32；0 层按 1 层算。**不乘 PvP 系数，不掷暴击，不过伤害公式**。
-- `dealt = ApplyDamage(...)`，防御中减半，再向上取整并封顶。
-- `dealt > 0` 时出 BUFF_TICK 事件，字段同回血。
+- 落血走 `applyLegacyPeriodicDamage`，顺序固定：无敌归零 → 防御减半 → 战意渐盛 → 向上取整 → 开局护盾 → 按当前气血封顶。
+  先过护盾再封顶：高伤先被残血封顶，会让护盾余量异常保命。
+- 实扣或护盾吸收不为 0 时，给施加者记一次有效贡献，出 BUFF_TICK 事件：字段同回血，另带 `absorbed`。
 - 然后**只要气血为 0**（包括本来就是 0 的单位）就调 `HandleDeath(本单位, 条目的 caster_id)`。
 
 **其余类型**：没有效果。
@@ -848,9 +1035,10 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 - 时机：全部单位就位之后，只对 PLAYER 执行（`engine.cpp:106-111`）。
 - 按快照顺序处理，保留的条目保持原来的相对顺序：
   1. 查不到表行 → 丢弃；
-  2. 类型是 30、52、31 → 丢弃；
+  2. `battle_op != 0`（公共技能的状态）→ 丢弃，这一条是 Java 独有的（D9）；类型是 30、52、31 → 丢弃；
   3. `infinite == 0 && duration <= 0`，即瞬时 buff → 丢弃；
-  4. `caster_id != 0` 且 `FindActor(caster)` 为空 → `caster_id` 置 0。查找范围包括怪物和宝宝；
+  4. `stat_percent` 与 `applied_round` 清零：这两个是局内权威字段，外部快照不能带进来；
+     `caster_id != 0` 且 `FindActor(caster)` 为空 → `caster_id` 置 0。查找范围包括怪物和宝宝；
   5. 有限条目：`tableRounds = RoundsFromSeconds(duration)`；`remain == 0 || remain > tableRounds` 时改成 tableRounds。
      **无限条目保留快照里的 remain**，非 0 的照样会递减、到期；
   6. layer **不夹**：0 层在毒伤里按 1 层算，超过 max_layer 的层数原样保留。
@@ -858,11 +1046,11 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 
 ---
 
-## 6 道具、掉落与结算
+## 6 道具、奖励与结算
 
 ### 6.1 `CheckItemUse`（`engine.cpp:442-480`，提交期和出手期共用）
 
-调用前已经过了 `CheckState`（1009 / 7006）。之后按以下顺序检查：
+调用前已经过了 `CheckState`（1009 / 7006）。瑞兽迎春局不许用道具，直接 1005。其余按以下顺序检查：
 
 | # | 条件 | 码 |
 |---|---|---|
@@ -888,10 +1076,9 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 4. 记消耗账：在 `settlements[本人].items_consumed` 里找第一条同 item id 的条目，找不到就追加；`count + 1`（`:978-991`）。**记在用药者名下**，给队友用药也一样。
 5. 回血：`healed = heal_hp > 0 ? ApplyHeal(target, toDouble(heal_hp)) : 0`（`:994-996`）。`heal_hp` 是 uint64（`game-table/src/main/proto/item_table.proto:28`）。
 6. 回蓝：`heal_mp > 0` 且目标未死时（`:998-1004`）：
-   - `after = minUnsigned(max_mana, before + heal_mp)`，加法按 uint64，可能回绕；
-   - `restored = after - before`，`before > max_mana` 时回绕成巨大值；
-   - 写回 mana。
+   - `restored = target.restoreMana(heal_mp)`：只补缺口，满蓝或超过上限时为 0（五行幻境的回蓝加成先乘在 `heal_mp` 上）。
 7. 出 ITEM 事件（`:1007-1011`）：`source = 用药者`，`target = 实际目标`，带 `item_table_id`，`value = healed > 0 ? healed : restored`，以及两个 after 字段。
+   药表配了回蓝的，再带 `mana_delta = restored`，满蓝也显式写 0。
    满血时用药会出 value=0 的事件，药照样消耗。
 
 ### 6.3 道具余量与 `SelfItems`
@@ -910,40 +1097,51 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 - 见 §3.10。每条记录 count 恒为 1，按实际死亡转移的顺序追加（`engine.h:220`）。
 - 毒和灼烧的击杀算在施加者名下（`test.cpp:1719-1752`）。
 
-### 6.5 掉落 `RollDrops`（`engine.cpp:1196-1243`）
+### 6.5 奖励档 `rollRewards`（C++ `RollRewards`；取代逐怪掉落）
 
-**执行时机**
-- 每回合结算都会调用，在 `UpdateOutcome` 之后（`:662`）。
-- 只在 `outcome == SIDE_A_WIN` 且击杀簿非空时才执行。
-- 战斗结束后 `ResolveCurrentRound` 会提前返回（`:617-620`），所以**整局恰好执行一次**，并且是在本回合全部战斗随机数之后。
+2026-10-23 起两版一致：`Monster` 表的 `exp_reward` / `gold_reward` / `drop` 三列**不再参与结算**，奖励与人数、怪物数、击杀数都无关。
 
-**遍历顺序（三层都固定）**
-1. 遍历 `settlements`，按 player_id 升序。跳过不合格的人：actor 不存在、team ≠ 0、已逃、已死（`:1203-1208`）。
-2. 遍历击杀簿，按击杀顺序。查不到怪物表行就跳过这一只（`:1209-1213`）。
-3. 遍历 `MonsterTable.drop[]`，按槽序：
-   - `drop_item`、`drop_count`、`drop_rate` 任一为 0，即视为空槽，**不掷骰**（`:1219-1221`）；
-   - 非空槽**一律掷一次 `Rand01`**，`drop_rate ≥ 10000` 也照样掷（R6，`:1224-1227`）。当 `Rand01() × 10000.0 >= toDouble(drop_rate)` 时不掉；
-   - 掉落时，在 `items_gained` 里找第一条同 item id 的条目，找不到就追加；`count += drop_count`（`:1228-1239`）。
+**配置**
 
-**口径**
-- 每人、每只怪、每个槽各掷一次：组队时人人独立掷骰，不做分赃（`:1222-1223`）。
-- 击杀簿的 count 恒为 1，**不按 count 放大**（`:1214-1216`）。
+- 契约是 `BattleRewardConfig`（JSON）。缺省用随 game-battle 打包的 `battle_rewards.json`，由 `ContractSync` 从 mmorpg `bin/etc/battle_rewards.json` 同步，不许手改；
+  `game.battle.reward-config-path`（环境变量 `BATTLE_REWARD_CONFIG_PATH`）填了路径就读外部文件，读不到或不合法**拒绝启动**，不回落到 jar 里那份。
+- 启动时读一次，随 `TableBattleData` 绑定，不热更；不属于配置表包，也不进战斗配表指纹（§9.5）。改文件要重启 battle 节点。
+- 校验（`BattleRewards`）：
+  - 1～256 档；键 `(battle_config_id, strategy_key)` 不重复，`strategy_key` 不超过 64 字节；必须有默认档 `(0, "")`；
+  - 货币：币种认得、不重复，金额不超过 int64 上限；
+  - 道具：`item_draws` ≤ 100，`random_items` ≤ 256 种；要抽就不能没有候选；道具存在且 `max_stack_size` 非 0，`count`、`weight` 非 0，不重复，`count × item_draws` 不超过 uint32。
+- 选档：先找本副本的 `(battle_config_id, "")`，没有就用默认档。带 `strategy_key` 的档只校验、不选用，与 C++ 一样，等按战斗行为选档的规则定下来再接。
+- 开局时冻结本局用的那一档，并再校验一遍；找不到或不合法 → `INVALID_REWARD_PROFILE`，拒绝开局。只有 PVE 局需要它。
+
+**发放**
+
+- 时机：PVE 刚判出 SIDE_A_WIN 时。战斗结束后 `resolveCurrentRound` 会提前返回，所以整局恰好一次。
+- 对象：team 0、未逃、未死的每名玩家，**各领一份完整的**，不按人头平分。
+- 内容：`exp_gain` 照抄；货币全部写进 `currency_gains`，旧字段 `gold_gain` 恒为 0；道具按权重有放回抽 `item_draws` 次，同种汇总、按道具号升序写进 `items_gained`。
+- 随机源独立：`mt19937_64(mix(seed ^ mix(player_id)))`，`mix` 是 SplitMix64；按权重取数用拒绝采样，没有取模偏差。**不碰战斗 RNG**：
+  抽多少次都不影响战斗，也与队友、遍历次序无关。
+- 瑞兽迎春、五行幻境、万象残局坊不发（各有自己的奖励结算）；镇守使攻旗局不是 PVE，奖励由 guild 发。
+
+**上线次序**：先升 scene 与客户端，再升 battle。旧 scene 只处理银两，`currency_gains` 里别的币种会漏发。
+
+覆盖：`BattleRewardTest`（档位校验、选档、独立随机源、合格玩家）。
 
 ### 6.6 `BuildSettlement(playerId)`（`engine.cpp:1570-1627`）
 
 这个函数是 const，可以重复读，因为节点的 outbox 会重投（`test.cpp:1716`）。
 
-1. 从 `settlements[playerId]` 拷贝一份（带上 `items_consumed`、`items_gained`）；没有就从空对象开始。
+1. 从 `settlements[playerId]` 拷贝一份（带上 `items_consumed`，以及终局已冻结的 `exp_gain`、`currency_gains`、`items_gained`）；没有就从空对象开始。
    Java 必须先 `build()` 出副本再修改，不能动存着的 builder。
 2. 写入 `battle_id`、`player_id`、`outcome`（全局胜负，不换视角）、`total_rounds = CompletedRounds()`；然后 `clear_defeated_monsters`（`:1576-1581`）。
 3. 玩家不在本局 → 返回到此为止的内容（`:1583-1586`）。
 4. 写入 `player_team_index`、`health`、`mana`、`is_dead`、`fled`。
 5. 该玩家名下的全部宝宝（`owner_player_id == playerId`，按 actors 插入序），不论死活，各追加一条 `pets{pet_id = 真实 pet_id, health, mana, is_dead}`（`:1594-1603`）。
-6. 仅当 `SIDE_A_WIN`、本人 team 为 0、未逃、未死时（`:1611-1625`）：
-   - 把击杀簿逐条拷进 `defeated_monsters`；
-   - `exp_gain` / `gold_gain` 分别是各怪物表行 `exp_reward` / `gold_reward` 的 uint64 和。查不到行的怪物照样拷贝，但不计数值；
-   - 组队时人人全额。
-7. 不合格的玩家：经验、金币为 0；`defeated_monsters` 为空；`items_gained` 为空（RollDrops 没给他写）；`items_consumed` 照常保留。
+6. 仅当 PVE（瑞兽迎春、五行幻境除外）、`SIDE_A_WIN`、本人 team 为 0、未逃、未死时，把击杀簿逐条拷进 `defeated_monsters`。
+   它只供任务记真实击杀，**不参与发奖**；奖励在终局那一刻已由 §6.5 写进累积条目。
+7. 不合格的玩家：经验、货币、道具都为空，`defeated_monsters` 为空；`items_consumed` 照常保留。
+8. 其余是给战后面板、排位与各玩法看的事实（伤害、治疗、控制、护盾、赛季印贡献、宿敌、残局坊、幻境层数……），字段含义看 proto 注释。
+   `manual_action_rounds` 与 `effective_combat_contribution` 只在非 PVE 局写（`turn_battle_engine.cpp:6677`）：它们只给对人局的负平局奖励用，结算又会原样发给客户端。
+   `participated` 与 `ranked_rule_version` 只在正式排位写（`:6857-6862`），免费预设娱乐局也不写。
 
 节点在强制平局时会覆盖 `outcome` 与 `battle_id`（`room.cpp:1146-1149`）。
 
@@ -953,12 +1151,13 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 
 ### 7.1 `BuildStateSnapshot`（`engine.cpp:1629-1656`）
 
-- `battle_id`、`round_index = roundIndex`、`outcome`；`action_deadline_ms = 0`，由节点回填（`:1634-1635`）。
+- `battle_id`、`round_index = roundIndex`、`outcome`；`action_deadline_ms` 与 `action_window_start_ms` 都为 0，由节点回填（引擎没有时钟，§0.7 第 5 条）。
 - `actors`：全部单位**按插入序整份拷贝**，包括死亡和逃跑的单位、全员冷却、buff。这是「全知」版本，下发前必须由节点裁剪（`engine.h:73-77`）。
   - Java 对每个单位调用 `builder.build()` 得到不可变副本，不能把可变 builder 交给调用方。
-- `pending_actor_ids`：只在 ONGOING 时填。按插入序，取 PLAYER、存活未逃、非挂机、还没有 pending 的单位（`:1641-1654`）。
+- `pending_actor_ids`：只在 ONGOING 时填。按插入序，取玩家与宝宝里存活未逃、非挂机、没被行动控制、还没有 pending 的单位（`:1641-1654`）；战前变阵期间不填，改给 `prep_state`。
   结算刚结束时 pending 已清空，所以这里就是下一回合全部需要提交的玩家。
-- `self_items` 不填，由节点按视角回填。
+- `self_items` 不填，由节点按视角回填；`skill_block_reasons` 也不填，由节点按收信人调 `fillSkillCastStateForViewer`。
+- 只给引擎自己用的状态（原始战斗属性、装备效果、使用次数……）也在这份快照里，下发前用 `stripEngineOnlyState(builder)` 清掉。
 
 ### 7.2 `TurnResultS2C`（`player_battle.proto:42-48`）
 
@@ -967,7 +1166,7 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 | battle_id | `createRequest.battle_id` | 再写一次（`room.cpp:1063`） |
 | round_index | 本次结算的回合号 | — |
 | events | 按结算顺序 | — |
-| state | `BuildStateSnapshot()` | `action_deadline_ms`、`battle_id`（`room.cpp:1053-1064`） |
+| state | `BuildStateSnapshot()` | `action_deadline_ms`、`action_window_start_ms`、`battle_id`（`room.cpp:1053-1064`） |
 | action_order | **不填** | `LastActionOrder()`（`room.cpp:1065-1071`） |
 
 ### 7.3 事件字段表（`battle_data.proto:137-169`）
@@ -986,8 +1185,12 @@ else if (roundIndex >= maxRounds) outcome = SIDE_B_WIN    // 打满回合进攻�
 | ITEM 10 | 用药者 | 实际目标 | item_table_id、value、hp_after、mana_after | `:1007-1011` |
 | FLEE 11 | 自己 | 自己 | success | `:1025-1026` |
 | MANA 14 | 施法者 | 施法者 | skill_table_id、value = 实耗、hp_after = 施法者气血、mana_after | `:935-939` |
-| MISS 12 | — | — | 有代码（`:761`、`:864`），但命中率 100，**不可达** | |
-| HEAL 4 / BLOCK 13 | — | — | **从不产出** | |
+| MISS 12 | 出手者 | 目标 | value = 0、skill_table_id（技能） | 闪避（`ConfiguredImpact`）；`RollHit` 那几处命中率 100，不可达 |
+| HEAL 4 | 施加者 | 受疗者 | skill_table_id、value = 实回（可为 0）、hp_after、mana_after | 治疗结算（`ConfiguredImpact.heal`） |
+| BLOCK 13 | — | — | **从不产出** | |
+
+这张表只列旧事件。DAMAGE 现在还带 `absorbed`、`hit_kind`、`damage_origin`、`instigator_id`、`is_primary_focus`、`is_splash_reduced`；
+后加的抵抗、捕捉、复活、气血上限、宝宝离场、护盾、法宝、首领机制、五行合击、临阵唤灵（15–24）看 `eBattleEventType` 的注释。
 
 所有事件都带 `group_id` / `hit_index`（§3.4）。
 
@@ -1089,19 +1292,28 @@ final class BattleRandom {                          // 包私有；带抽数计�
 | R3 | `ExecuteSkill` 降级为普攻（`:789-798`） | 走 R1 | 同 R1 |
 | R4 | `CalculateFinalDamage` 暴击（`:1337`） | 施法者暴击率 > 0，并且这次有伤害要算：普攻每次一次；技能逐目标各一次，且仅在 `baseDamage > 0` 时（`:873-878`） | 1 次 Rand01 |
 | R5 | `ExecuteFlee`（`:1016-1023`） | PVE | 1 次 Rand01 |
-| R6 | `RollDrops`（`:1224`） | 刚判出 SIDE_A_WIN 时，按「合格玩家（player_id 升序）× 击杀簿（击杀序）× 非空掉落槽（表序）」逐个掷 | 每槽 1 次 Rand01 |
+| R6 | 闪避（`ConfiguredImpact.damage`） | 目标闪避率 > 0 | 1 次 Rand01 |
+| R7 | 反震、连击、反击 | 对应比率在 1～99 之间；0 不掷，100 及以上必中也不掷（`BattleRandom.rollPercent`） | 每次判定 1 次 Rand01 |
+| R8 | 异常抵抗（`BuffEngine` 旧异常） | 抵抗率在 1～99 之间 | 1 次 Rand01 |
+| R9 | 公共技能的控制与中毒命中（`BattleEquipment.controlRoll`） | 折算后的命中率 > 0；控制递减到免疫时根本不进这里 | 1 次 Rand01 |
+| R10 | 公共技能的落地概率、监听触发概率、击退 | 概率在 0 和 1 之间（不含两端） | 每次判定 1 次 Rand01 |
+| R11 | 公共技能选人：副目标并列、随机补满、混乱时挑队友、复制技能挑一招 | 候选多于 1 个 | 每选一个 1 次 RandIndex |
+| R12 | 捕捉（`executeCapture`） | 成功率 < 1 | 1 次 Rand01 |
+| R13 | 首领机制：易势规则的初始属性、挑目标、劈砍副目标、护卫束缚的抵抗 | 走到那一步 | 选人每次 1 次 RandIndex（只有 1 个候选也掷）；抵抗同 R7 |
 | — | `RollHit`（`:1798-1800`） | 命中率 100，短路返回 | 0 |
 | — | AOE 选目标（`:803-807`） | 按插入序取全部敌人 | 0 |
-| — | `FillDefaultActions`、`BuildTurnOrder`、`SetActorAuto`、`ValidateAction`、buff 挂载与 tick、道具、防御 | — | 0 |
+| — | `FillDefaultActions`（含自动选招、剧本、首领怪物 AI）、`BuildTurnOrder`、`SetActorAuto`、`ValidateAction`、旧 buff 的 tick、道具、防御、首领试炼的逃跑 | — | 0 |
+| — | 终局发奖（§6.5） | 用独立的随机源，不占本局序列 | 0 |
 
 **单次出手内部的先后**
-- 普攻：R1 → R4。
-- 技能：R2 → 开冷却 → SKILL 事件 → MANA 事件 → 表达式求值一次 → 对每个目标依次：命中（不耗）→ R4 → 死亡 → effect buff。
-- 降级普攻：R1 → R4。
+- 普攻：R1 → R4 → R6 → 反震（R7）→ 每段连击：连击判定（R7）→ R4 → R6 → 反震 → 最后反击判定（R7）→ 反击自己的 R4 → R6。
+  首段没扣到血就到此为止，后面都不掷。
+- 旧技能：R2 → 开冷却 → SKILL 事件 → MANA 事件 → 表达式求值一次 → 对每个目标依次：命中（不耗）→ R4 → R6 → 死亡 → effect buff（R8）。
+- 降级普攻：同普攻。
+- 公共技能按效果表逐条走，次序以 `ConfiguredBattle.cast` 与 `ConfiguredEffects.apply` 为准。
 
 **真表上的提醒**
 - Monster 5–16 的 `critchance` 是 5–25，所以怪物普攻会掷暴击。
-- 怪物 2 的掉落是 `[10×1@5000, 11×1@2000]`，掉落掷点会实际影响结果（§9.9）。
 
 ### 8.5 表达式里的 `random()`
 
@@ -1138,7 +1350,12 @@ public interface BattleData {
     List<Integer> dungeonMonsterIds(int dungeonTableId);             // :40；生产实现去掉 0，缺行返回空
     double skillDamage(int skillTableId, double casterLevel);        // :45
     double buffHealthRegeneration(int buffTableId, double level, double lostHealth);   // :49
-    // 不移植 GetBuffBonusDamage（:52）：引擎里没有任何调用（D8）
+    double buffBonusDamage(int buffTableId);                         // GetBuffBonusDamage；只有「下一次普攻」读它（§5.2）
+    Optional<BattleRewardProfile> battleReward(int battleConfigId);  // FindBattleReward(id, "")：本副本的，没有就用默认档（§6.5）
+    Optional<PetTable> pet(int petTableId);                          // 以下带缺省实现，测试替身可以不管
+    int dungeonMonstersPerPlayer(int dungeonTableId);                // 每名进攻方玩家对应几只怪；0 = 固定阵容（§1.7）
+    List<Integer> banEligibleSkillIds(int activeSeasonId);           // 战前可 Ban 的技能，按 id 升序
+    List<Integer> cloneEligibleSkillIds(int activeSeasonId, int requiredPoolMask);     // 技能克隆的候选技能，按 id 升序
 }
 ```
 
@@ -1164,24 +1381,26 @@ public interface BattleData {
 - **当前数据**（读 mmorpg `generated/tables/{skill,buff}.json`，与 `config-data/tables` 同批）：
   - `Skill.damage` 只有 `100*level`、`1000*level`、`10000*level`；
   - `Buff.health_regeneration` 只有 `0` 和 `0.013*level*health`（buff 17）；
-  - **都不含 `random()`**。另外 `Buff.bonus_damage` 有一行 `66`（buff 19），引擎不读。
+  - **都不含 `random()`**。另外 `Buff.bonus_damage` 有一行 `66`（buff 19），下一次普攻的附伤读它（§5.2）。
 - **空串**：Java 编译成常量 0（`TableExpression.java:40-42`）。基础伤害为 0、负数或 NaN 时，经 `damageBeforeCritical` 都变成 0，即纯 buff 技能（`rules.h:67-68`）。
   基线对空串的返回值未定义，这一点已登记（`PARITY.md:53`）。
 - **求值顺序**：`0.013*level*health` 在 Java 里是左结合的 `(0.013*level)*health`（`TableExpression.java:199-212`）。
   - 向量：`(10, 100) → 13.0`，`(85, 12130) → 13403.65`。
   - exprtk 是否保持同一运算顺序，没有核对（exprtk 源码不在本机稀疏检出里），见 §12.3 Q7。
 - **`random()` 闸（D4）**
-  - 构造 `TableBattleData` 时，遍历 `Skill.damage` 与 `Buff.health_regeneration` 的全部行，任一公式调用了 `random()` 就抛 `TableLoadException`。
+  - 构造 `TableBattleData` 时，遍历 `Skill.damage`、`Buff.health_regeneration` 与 `Buff.bonus_damage` 的全部行，任一公式调用了 `random()` 就抛 `TableLoadException`。
   - 生成的 `SkillRows` / `BuffRows` **不暴露**每行的 `TableExpression`（`SkillRows.java:37`，私有）。所以只给 `TableExpression` 加一个 `usesRandom()` 不够，三种做法任选其一（§12.3 Q5）：
     - (a) 加 `usesRandom()`，在 `TableBattleData` 里按声明的参数名重新编译一遍再查；
     - (b) 对原串 `row.getDamage()` / `row.getHealthRegeneration()` 做大小写不敏感的正则 `\brandom\s*\(` 检查。函数名大小写不敏感、名字与括号之间允许空白（`TableExpression.java:250`、`:302`）；
     - (c) 改 codegen，暴露每行的表达式对象。
-  - `Buff.bonus_damage` 引擎不读，不纳入检查。
+  - 落地用的是 (b)：`TableBattleData.RANDOM_CALL`，与 `TableExpression` 的词法一致。
 
 ### 9.4 表快照绑定
 
 - **基线**：每次调用都读全局表管理器（`table_provider.cpp`）。热重载一旦接线，进行中的战斗会在中途读到新表；目前 `ReloadTables` 无人调用（`fp.h:17-19`）。
 - **Java**：每个引擎实例在开局时绑定**同一份** `ConfigTables` 快照，整局不换。快照不可变、整体替换（`docs/design/config-tables.md:55`）。热更只影响之后新开的局（D3）。
+  battle 节点目前只在启动时读一次配表，没有热更；换表要重启节点。
+- 奖励档（§6.5）与配表快照一起绑在 `TableBattleData(ConfigTables, BattleRewardConfig)` 上，不进指纹。
 
 ### 9.5 指纹算法（`fp.cpp:34-86`；`fp.h:38`）
 
@@ -1246,6 +1465,9 @@ private static void section(ByteArrayOutputStream buf, String name, List<? exten
 
 ### 9.9 当前正式表下的实际行为
 
+> **移植当时（2026-09）的快照，只作历史参考。** 之后技能、buff、怪物、副本都大改过：玩家用的是职业技能与公共技能，不再是 1 / 2 / 13；
+> `Monster` 的经验、金币、掉落三列也不再参与结算（§6.5）。要看现状直接读 `config-data/tables`。
+
 数据来自 `config-data/tables`（与 mmorpg `generated/tables` 字节相同）。正式表下玩家技能恒为 1 / 2 / 13（`PARITY.md:75`）。
 
 **玩家技能**
@@ -1266,7 +1488,7 @@ private static void section(ByteArrayOutputStream buf, String name, List<? exten
 **技能 13 命中存活目标 T（施法者 C）时**
 1. buff 14：类型 35，驱散 tag MovementSpeedReduction。纯驱散，没有 ADD 事件。
 2. buff 16：类型 13，2 s → 1 回合，immune_tag MovementSpeedReduction。产出 `BUFF_ADD(C→T, 16)`。
-3. buff 19：类型 36，5 s → 1 回合，interval 1 s。产出 `BUFF_ADD(C→T, 19)`。它的 target_sub_buff 20 挂到 C 身上：`BUFF_ADD(T→C, 20)`。
+3. buff 19：类型 36，5 s → 1 回合，interval 1 s。产出 `BUFF_ADD(C→T, 19)`。它的 target_sub_buff 20 此刻不挂，等 T 下一次普攻打中人时挂给被打的那个人（§5.2）。
 4. buff 20：类型 36，5 s → 1 回合。产出 `BUFF_ADD(C→T, 20)`。
 
 这些条目都是 1 回合，当回合末 tick（类型 13、36 没有效果）后移除，各出一条 BUFF_REMOVE（source 为条目的 caster）。buff 20 的 tag 叫「Silence」，但类型是 36，**不是沉默**。
@@ -1276,7 +1498,7 @@ private static void section(ByteArrayOutputStream buf, String name, List<? exten
   若将来出现沉默：SkillPermission 第 1 行宽 6、全是 1000，技能 13（类型 [1,1]）会放行；类型 ≥ 6 的技能会得到 1002。
 - 回血 buff 17：类型 42，无限，interval 1 s，`0.013*level*health`。它只能由快照带入，或作为 buff 18 的子 buff 挂上，而没有技能引用 buff 18。
 - **道具**：10 回血 300，11 回蓝 120，其余 26 种都不能在战斗中使用。
-- **掉落**：怪物 1 必掉物品 10×1（drop_rate 10000）。怪物 2 掉物品 10×1（5000，即 50%）和物品 11×1（2000）。其余怪物没有掉落。
+- **掉落**：怪物 1、2 的 `drop` 列当时有值；逐怪掉落取消后，这一列不再参与结算。
 - **副本**：1 → [1, 2]，2 → [6, 7]，3 → [11, 12, 16]；time_limit 1800 / 3600 / 1800 s（`tdp_test.cpp:94-100` 钉住了分组）。
 - **怪物**：怪物 1–4 的暴击率为 0，5–16 为 5–25。所有怪物的 hp、str、speed、exp、gold 都 > 0（`tdp_test.cpp:103-129`）。
 - 行数（skill / buff / cooldown / skillpermission / dungeon / monster / item）：13 / 20 / 9 / 3 / 3 / 16 / 28。
@@ -1313,6 +1535,13 @@ private static void section(ByteArrayOutputStream buf, String name, List<? exten
 | `BattleTableFingerprint`（public final） | 指纹 | `fp.{h,cpp}` |
 | `BattleUnit`（包私有） | 包着 `BattleActorState.Builder`，提供无符号访问器 | `engine.h:221` |
 | `EventLog`（包私有） | `group_id` / `hit_index` 计数与 `append` | `engine.cpp:1772-1788` |
+| `BattleRewards`（包私有） | 奖励档的校验、选档与终局抽取（§6.5） | `table_battle_data_provider.cpp`；`RollRewards` |
+| `ConfiguredBattle`、`ConfiguredEffects`、`ConfiguredImpact`、`BattleEffect`（包私有） | 公共技能的施放、选人、效果与监听；全引擎唯一的直伤 / 治疗结算（§0.7 第 2 条）；操作、目标、修正类型的枚举值 | `configured_battle_effects.cpp` |
+| `ClassSkillExecution`、`ClassSkillCombat`（包私有）、`ClassSkillRules`（public） | 职业技能的执行、增减益与治疗量；重数与倍率的纯规则，game-scene 共用 | `class_skill_rules.h` 与引擎里的职业分支 |
+| `AutoClassSkillSelector`、`DungeonMonsterAi`、`BattleScriptEvaluator` | 挂机选招；副本怪物的类玩家决策；战斗剧本的复核与求值。都不耗 RNG | 引擎里的自动选招；`battle_script.cpp` |
+| `BattleEquipment`、`EquipmentCombatRules`、`PetCultivationRules`（包私有）、`SupportEffectRules`（public） | 装备、法宝、赛季印、宝宝培养的战斗效果；施放方规则，场景预览与战斗结算共用 | 同名头文件 |
+| `EncounterMechanics`（包私有）、`BossTrialWeeklyAffixRules`、`TrialJournalRules`（public） | 首领试炼 / 护卫救援 / 易势 / 战意的机制，参战与有效贡献；周词缀与试炼志规则 | 引擎里的首领机制；同名头文件 |
+| `SeasonRules`、`TacticalPuzzleRules`、`WuxingExpansionRules`、`WuxingRealmRules`（public）、`WuxingRealmBattle`（包私有） | 赛季印与周环境词缀、万象残局坊、五行阵法与相生、五行幻境的规则 | 同名头文件 |
 | `ActionChecks`、`BuffEngine`、`ItemLedger`（包私有） | 行动校验链；buff 增删与 tick；道具副本与消耗账。只是按职责拆文件，共用同一份状态与同一个 RNG，调用顺序严格照 C++ | `engine.cpp:386-602`、`:1037-1167`、`:1402-1564`、`:947-1012`、`:1680-1711` |
 | `com.game.common.math.Unsigned`（game-common，新增） | 无符号 long 与 double 互转（含饱和变体）、`minUnsigned`。`CombatDamageRules` 改为委托它，行为不变 | `CombatDamageRules.java:96-111` |
 
@@ -1322,15 +1551,19 @@ private static void section(ByteArrayOutputStream buf, String name, List<? exten
 package com.game.battle.engine;
 
 public final class TurnBattleEngine {
-    /** 校验 + 初始化 + 播种；失败不产生实例（D1）。data 不得为 null。 */
-    public static BattleStart start(CreateBattleRequest request, BattleData data);
+    /** 校验 + 初始化 + 播种；失败不产生实例（D1）。data 不得为 null。后两个参数是副本怪物 AI，少传等于不用。 */
+    public static BattleStart start(CreateBattleRequest request, BattleData data,
+            Map<Integer, DungeonMonsterAi.Profile> monsterAiProfiles, boolean autoHumanLikeMonsterAi);
 
     public long battleId();
     /** 零副作用；返回 1000 或 tip（§2.2）。 */
     public int validateAction(long actorId, BattleAction action);
     /** 合法则落账（同回合内后到的合法提交覆盖先到的）；返回 allPlayersReady()（§2.1）。 */
     public boolean submitAction(long actorId, BattleAction action);
-    /** 返回 1000 / 1005 / 1009（基线成功返回 0，见 D2）。 */
+    /** 节点用这一对：owner 可以替自己和自己的宝宝下指令，多查一道归属。 */
+    public int validateOwnedAction(long owner, long actorId, BattleAction action);
+    public boolean submitOwnedAction(long owner, long actorId, BattleAction action);
+    /** 返回 1000 / 1005 / 1006（战前变阵中）/ 1009；名下宝宝跟着切换。 */
     public int setActorAuto(long actorId, boolean enabled);
     public boolean allPlayersReady();
     /** 结算一回合；action_order 不填，由节点从 lastActionOrder() 透传。 */
@@ -1342,6 +1575,14 @@ public final class TurnBattleEngine {
     /** 全知快照：含所有人的冷却，节点下发前必须按收信人裁剪。 */
     public BattleStateS2C buildStateSnapshot();
     public List<BattleItemEntry> selfItems(long playerId);
+    /** 给收信人本人与他的宝宝逐技能写禁用原因（§0.7 第 4 条）；清掉其他人的。 */
+    public void fillSkillCastStateForViewer(BattleStateS2C.Builder state, long viewerPlayerId);
+    /** 下发前清掉只给引擎自己用的状态。 */
+    public static void stripEngineOnlyState(BattleStateS2C.Builder state);
+    /** 这一回合的演出时长（毫秒），节点据此定下一回合的截止时间（§0.7 第 5 条）。 */
+    public static long estimateTurnPlaybackMs(TurnResultS2C result);
+    // 给节点打日志、出战报：garrisonWarnings()、scriptRejections()、replayActorBuilds()
+    // 另有战前变阵、投降投票、战术标记、临阵唤灵、副本怪物导演几组方法，看 Javadoc
 
     /** 测试钩子（包私有），对应 test.cpp:26-38 的友元：直接给单位挂 buff，产出的事件丢弃。 */
     boolean addBuffForTest(long targetId, int buffTableId, long sourceId);
@@ -1355,13 +1596,14 @@ public final class TurnBattleEngine {
 | `MISSING_BATTLE_ID` | `engine.cpp:47` |
 | `NO_PLAYERS` | `engine.cpp:47` |
 | `TEAM_OVERSIZE`（ERROR） | `engine.cpp:59-66` |
-| `INVALID_PLAYER`（player_id 为 0，或 team > 1） | `engine.cpp:119-121` |
+| `INVALID_PLAYER`（player_id 为 0，或 team > 1；装备、宝宝培养快照或玩法上下文不合法也用它，看 detail） | `engine.cpp:119-121` |
 | `RESERVED_PLAYER_ID`（ERROR） | `engine.cpp:124-128` |
 | `DUPLICATE_PLAYER` | `engine.cpp:129-131` |
 | `PET_ID_ZERO` | `engine.cpp:188-190` |
 | `DUPLICATE_PET`（ERROR） | `engine.cpp:192-196` |
 | `PET_OWNER_MISMATCH`（ERROR） | `engine.cpp:211-216` |
-| `ONE_SIDED` | `engine.cpp:102-104` |
+| `INVALID_REWARD_PROFILE`（PVE 局找不到奖励档，或那一档不合法） | `Initialize` 里的 `FindBattleReward` + `IsValidRewardProfile` |
+| `ONE_SIDED`（含镇守使攻旗局的副本没配怪物组） | `engine.cpp:102-104` |
 
 `detail` 带出 battle_id、team、人数、pet_id 等。
 
@@ -1381,13 +1623,13 @@ public final class TurnBattleEngine {
 |---|---|---|
 | `uint64 a < b` | `Long.compareUnsigned(a, b) < 0` | 速度排序（`engine.cpp:699-701`）；actor_id 升序（`:702`）；`MaxAliveEnemySpeed`（`:1742`）；法力比较（`:499`、`:932`）；`std::min<uint64_t>`（`:1001`、`:1366-1367`）；`buff_id >= next`（`:155`） |
 | `uint32 a < b` | `Integer.compareUnsigned` | 层数与 max_layer（`:1537`）；`elapsed` / `ticksDone`（`:1080-1090`）；`roundIndex >= maxRounds`（`:1190`）；SkillPermission 列下标（`:576`）；`SelfItems` 排序（`:1303`） |
-| `static_cast<double>(uint64)` | `Unsigned.toDouble(x)` | 速度差（`:1018-1019`）；损血（`:1125-1126`）；暴击率（`:1325`）；`healthBefore + heal`（`:1368`）；道具回血量（`:995`）；drop_rate（`:1225`） |
+| `static_cast<double>(uint64)` | `Unsigned.toDouble(x)` | 速度差（`:1018-1019`）；损血（`:1125-1126`）；暴击率（`:1325`）；道具回血量（`:995`） |
 | `static_cast<double>(uint32)` | `(double) Integer.toUnsignedLong(x)` | 等级（`:844`、`:1128`）；层数（`:1148`） |
 | `static_cast<uint64_t>(double)` | `Unsigned.fromDouble(d)`；越界与 NaN 的口径见 D5 | `ApplyHeal`（`:1368`）；`RoundsFromSeconds`（`constants.h:161`） |
 | `uint64 % n` | `Long.remainderUnsigned` | `RandIndex`（`:1810`） |
 | `(ms + 5999) / 6000` | `Long.divideUnsigned(ms + 5999, 6000)`，加法按 64 位回绕 | `constants.h:152` |
 | `static_cast<uint32_t>(uint64 rounds)` | `(int) rounds`，取低 32 位 | `constants.h:153` |
-| `uint64 a - b`（回绕） | `a - b`，补码位模式相同 | 损血（`:1126`）；`healed`（`:1370`）；`restoredMana`（`:1002`）；伤害后的气血（`:1357`） |
+| `uint64 a - b`（回绕） | `a - b`，补码位模式相同 | 损血（`:1126`）；伤害后的气血（`:1357`）。回血、回蓝不用这一行：只补缺口，满了就是 0（§3.7） |
 | `std::max(1u, layer)` | `layer == 0 ? 1 : layer`（无符号语义） | 周期伤害（`:1148`） |
 | `std::clamp` / `std::max(x, 0.0)` | 照写三元表达式，不用 `Math.clamp` / `Math.max` | 逃跑（`:1020-1021`）；暴击率（`:1324-1325`）；`:1342` |
 | `1u << modeBit` | `1 << modeBit` | `:515`、`:906`（§4.3 第 4 条） |
@@ -1430,14 +1672,18 @@ public final class TurnBattleEngine {
 
 ### 11.1 基线行为（Java 照搬，建议在 PARITY 备注；mmorpg 侧是否修由用户定）
 
+移植当时列了 13 条，之后两版一起改掉的就地注明「已改」，编号保留。
+
 1. **单体技能可以打队友或自己**（`engine.cpp:505-533`、`:808-822`）。真表技能 13 的伤害是 `10000*level`，组队 PVE 里对队友施放会把队友秒掉。这是客户端可见的友伤（N1）。
-2. **眩晕或冰冻中的手动玩家无法提交任何行动**，房间只能等满 6 s 才结算（§2.5）。
+   现在只剩旧技能还是这样；公共技能与职业技能都按阵营校验目标（§4.2）。
+2. **已改**：被行动控制的单位没有指令权，也不等他，其余人交齐就结算（§2.4、§2.5）。移植当时房间只能等满窗口。
 3. **不合法的重提交不会清掉旧行动**：客户端收到错误 tip，但先前排队的行动仍会执行（§2.1）。
 4. **技能 1 按指向性校验、按 AOE 结算**；名义目标死后，整个技能降级为普攻（§4.3）。
-5. **无敌(32)、免疫(34)、回蓝(41) 没有效果**；`GetBuffBonusDamage` 没有调用方；HEAL / BLOCK 事件从不产出；MISS 不可达（§5.4、§7.3）。
-6. **PVP 打满回合也判进攻方负**（§3.11）。
-7. **宝宝的技能不过滤，也永远只普攻**（§4.1）。
-8. **气血或法力超过上限时，回血 / 回蓝量回绕成巨大的 uint64**（§3.7、§6.2）：
+5. **免疫(34)、回蓝(41) 两个旧类型没有效果**，BLOCK 事件从不产出（§5.4、§7.3）。
+   已改：无敌(32) 免伤；下一次普攻(36) 读 `bonus_damage`；HEAL、MISS 分别由治疗结算与闪避产出。
+6. **已改**：排位、帮战、江湖恩怨、带约定的切磋、易势、技能克隆打满回合判平局；其余（PVE、残局坊、没带约定的切磋）仍判进攻方负（§3.11）。
+7. **已改**：宝宝的技能按同一规则过滤，也会放技能（§4.1）。
+8. **已改**：回血、回蓝只补缺口，不会再回绕（§3.7）；C++ 用药回蓝那一处还没改（N7）。移植当时的行为：
    - 事件 value 是这个巨大值，当前值被拉低到上限；
    - 只有快照带进来的当前值超过上限时才会出现。scene 出快照时只在上限缺失时回落，不夹当前值（`pb.cpp:930-941`），引擎也不夹（§1.5）。
 9. **满血时用药**也扣一个药，并出 value=0 的事件（§6.2）。
@@ -1483,9 +1729,9 @@ public final class TurnBattleEngine {
 | 毒杀怪物时施毒者已死 | 照样记击杀 | `:1382-1383` |
 | 两方在同一回合 tick 中都死光 | DRAW | `:1184-1185`；`test.cpp:548-573` |
 | A 方玩家全灭只剩宝宝 | 继续；宝宝打赢判 A 胜，阵亡玩家无奖励 | `:1758-1765`、`:1611-1612` |
-| 兜底怪被杀 | 不记击杀、不掉落、无经验 | `:1385` |
-| 表行存在但 health 为 0 的怪 | 用默认属性；击杀记账；经验金币取表值（可能为 0） | `:278`、`:1385` |
-| 回合上限 | `roundIndex >= maxRounds` 时判 B 胜；节点的整场期限通常更早触发并盖 DRAW | `:1190`；`room.cpp:559-565` |
+| 兜底怪被杀 | 不记击杀；奖励与击杀无关，胜了照发 | `:1385`；§6.5 |
+| 表行存在但 health 为 0 的怪 | 用默认属性；击杀记账 | `:278`、`:1385` |
+| 回合上限 | `roundIndex >= maxRounds` 时按玩法判平局或 B 胜（§3.11）；节点的整场期限到了更早触发并盖 DRAW | `:1190`；`room.cpp:559-565` |
 
 ### 11.5 对三份分区稿的勘误
 
@@ -1525,7 +1771,7 @@ public final class TurnBattleEngine {
   - 子 buff 是「depth > 8 截断」，深度 0..8 共 9 层都生效；
   - 周期伤害是 `interval_effect[0] × max(1, layer)`，防御中减半，不乘 PvP 系数；
   - 有 buff 但本回合没有任何事件的单位，回合末同样占一组。
-- **:190「Drops are rolled … with drop_rate/10000」**：补充：**每个非空槽都掷骰**，`drop_rate ≥ 10000` 也一样（§6.5）。
+- **:190「Drops are rolled … with drop_rate/10000」**：逐怪掉落已取消，换成奖励档（§6.5）。
 - **:207「Java protobuf deterministic serialization may not byte-match C++ for map fields」**：对现有数据不成立。七张表的 map 只有 `map<string,bool>`，Java 确定性重序列化与导表器字节一致，空表指纹与语言无关。只有 §9.8 列出的两种边角才会不同（向量见 §13.2）。
 
 ---
@@ -1537,27 +1783,29 @@ public final class TurnBattleEngine {
 | 编号 | 差异 | 基线 | Java | 客户端可见？ | 两版同改？ |
 |---|---|---|---|---|---|
 | D1 | 开局 API | `bool Initialize` + `initialized` 一次性标志；失败后残留半填状态；引擎内打 4 处 ERROR（`engine.cpp:42-115`） | 工厂 `start(...)` 返回 `BattleStart`，失败带 `InitRejection`，不产生实例；引擎不打日志，由节点打 | 否（节点照样回 1002） | 否 |
-| D2 | 挂机开关的成功码 | 返回 **0**，与 tip 不同域；节点专门注释过这个坑（`room.cpp:1002-1004`） | 返回 1000，与 `validateAction` 同域；节点成功时不填 `error_message` | 否 | 否 |
+| D2 | **已不是差异**：挂机开关的成功码 | 移植当时返回 0；2026-12-18 起成功一律返回 `kSuccess`（1000） | 一直返回 1000，与 `validateAction` 同域 | 否 | 已同步 |
 | D3 | 表快照绑定 | 每次读全局表管理器；指纹进程内缓存，靠 `Refresh` 保持同步（`fp.cpp:99-114`） | 每局绑定开局时的 `ConfigTables` 快照；指纹按快照计算、随快照替换 | 否（基线也没有热更） | 否 |
 | D4 | 战斗公式里的 `random()` | exprtk 的 `random()` 走 C 的 `rand()`，破坏确定性（`expr.h:6-11`） | 构造 `TableBattleData` 时拒绝（`TableLoadException`）；求值时传入的随机源一被调用就抛异常 | 否（现有数据不含） | 建议 mmorpg 导表期也拒绝（N11） |
 | D5 | C++ UB 改为有定义（现有数据都触达不到） | 见 §11.2 | ① `roundsFromSeconds`：`!(s > 0)`（含 NaN）→ 1；`s × 1000 ≥ 2^64`（含 +∞）→ 毫秒数按 UINT64_MAX 处理，结果为 1。② `ApplyHeal`：非有限 raw → 0（不回血、不出事件）；和 ≥ 2^64 → 饱和到 UINT64_MAX 再与上限取小。③ 周期回合数为 0 → 不 tick（不抛异常），递减照常。④ SkillPermission 位号 ≥ 2^31 → 1002，同 game-scene（`SkillRules.java:82-84`） | 否 | 否 |
 | D6 | `SelfItems` 排序 | 不稳定的 `std::sort` | 稳定排序，同 id 时保持快照顺序 | 否（scene 已按 id 合并，`pb.cpp:1059`） | 否 |
 | D7 | 可施放技能过滤 | 引擎与 scene 两处各写一份（`engine.h:115`；`pb.cpp:973-988`） | 都调用 `BattleRules.isTurnBattleCastableSkill` | 否 | 可选（mmorpg 合并一处） |
-| D8 | `BattleData` 没有 `bonus_damage` | 接口有，引擎不调用（`provider.h:52`） | 不移植 | 否 | 否 |
+| D8 | **已撤销**：`BattleData` 没有 `bonus_damage` | 移植当时引擎不调用；现在「下一次普攻」读它 | 已补 `buffBonusDamage`（§5.2、§9.1） | 是 | 已同步 |
+| D9 | 快照里的公共技能状态 | `SanitizeSnapshotBuffs` 不看 `battle_op` | 开局清洗时丢掉 `battle_op != 0` 的条目（§5.8）：它们的剩余回合、护盾余量都是局内权威字段，不能由快照带进来 | 否（scene 不会把这类状态放进快照） | 建议 mmorpg 也加 |
 
-**不是差异**：其余行为全部逐位照搬，包括 §11.1 列出的基线怪行为。理由是要与 C++ 金样逐字节一致。如需修改，先改 mmorpg，再两版同批改。
+**不是差异**：其余行为全部逐位照搬，包括 §11.1 里还没改掉的基线怪行为。理由是要与 C++ 金样逐字节一致。如需修改，先改 mmorpg，再两版同批改。
 
 ### 12.2 列出但不建议 Java 单方面改（需两版同改；建议登记「mmorpg 待做（可选）」）
 
 - **N1**：单体技能加阵营检查，禁止对队友或自己施放伤害技能（§11.1 第 1 条）。客户端可见；会改变真表技能 13 的行为。
-- **N2**：眩晕、冰冻中的手动玩家允许提交，或者让节点视其为就绪（§11.1 第 2 条）。
+- **N2**（已做，两版同改）：眩晕、冰冻中的手动玩家视为就绪（§11.1 第 2 条）。
 - **N3**：非法的重提交清掉旧行动，或者回包里说明旧行动仍有效（§11.1 第 3 条）。
 - **N4**：技能 1 的校验与结算同源，例如按 `IsAreaSkill` 跳过目标校验（§11.1 第 4 条）。
-- **N5**：让无敌、免疫、回蓝生效；或者从表与常量里删掉这三种类型（§11.1 第 5 条）。
-- **N6**：PVP 打满回合改判平局（§11.1 第 6 条）。
-- **N7**：回血、回蓝前先把当前值夹到上限，消除回绕（§11.1 第 8 条）。
+- **N5**：无敌已生效；免疫(34)、回蓝(41) 两个旧类型仍没有效果，可以从表与常量里删掉（§11.1 第 5 条）。
+- **N6**（已做，两版同改）：排位、帮战等对人玩法打满回合判平局（§11.1 第 6 条）。
+- **N7**：回血已两版改成只补缺口。**C++ 用药回蓝还是旧写法**（`ExecuteItem` 里 `min(max_mana, before + regen) - before`）：法力高于上限时
+  会把法力压到上限、事件里报出一个回绕的巨大值。Java 用药走 `restoreMana`，没有这个问题。只有快照法力高于上限才触发，建议 C++ 同改。
 - **N8**：`interval_count` 对无限 buff 改用「自身经过回合数」计数（§11.1 第 11 条）。
-- **N9**：宝宝技能过滤与使用：二期设计。
+- **N9**（已做，两版同改）：宝宝技能过滤与使用（§4.1）。
 - **N10**：C++ `Initialize` 失败后禁止重调。Java 已经用 D1 消除了这个问题，基线可以顺手修。
 - **N11**：mmorpg 导表器拒绝战斗公式里的 `random()`，与 D4 对齐。
 
@@ -1568,7 +1816,7 @@ public final class TurnBattleEngine {
    在此之前，Java 金样只起回归作用，PARITY 注明「跨语言金样待 mmorpg」。
 2. **Q2：金样夹具怎么进 Java 仓库？**
    方案 A：由 `tools/ContractSync.java` 新增一个「测试夹具」类别同步过来，`--check` 一并覆盖，不许手改（与契约同一纪律）。方案 B：人工拷贝，在文件头记录源 commit。推荐 A。
-3. **Q3：D2 挂机开关返回 1000 还是照搬 0？**
+3. **Q3：D2 挂机开关返回 1000 还是照搬 0？**（已定 1000，C++ 2026-12-18 也改了）
    推荐 1000：内部 API 统一 tip 域，基线节点里专门注释过这个坑（`room.cpp:1002-1004`）；客户端看不出差别。
 4. **Q4：模块名、包名**：`game-battle-engine` / `com.game.battle.engine`（推荐），还是并入 6.2 的进程模块？
    推荐独立库：6.3 的 scene 也要用 `BattleRules` 与指纹，不应依赖战斗进程。
@@ -1592,6 +1840,11 @@ public final class TurnBattleEngine {
 - 同步契约之后照 `AGENTS.md` §4 做 `clean install`。
 
 测试方法名用中文，与 `CombatDamageRulesTest` 一致。
+
+> §13.4、§13.5 的期望值写于移植当时，规则后来改过的以测试代码为准。凡写着 exp、gold、`items_gained`、掉落的都已作废：
+> 奖励改由 `BattleRewardTest` 与 `TurnBattleSettlementTest` 按奖励档核对。后加的规则各有用例：`NextBasicAttackBuffTest`、
+> `BalanceRulesBattleEngineTest`（第三、四轮平衡）、`EffectiveContributionBattleEngineTest`、`SkillCastVerdictBattleEngineTest`、
+> `GuildWarGarrisonBattleEngineTest`（守旗阵与镇守使）。
 
 ### 13.1 RNG 向量（`MersenneTwister64Test` / `BattleRandomTest`）
 
@@ -1888,9 +2141,9 @@ public final class TurnBattleEngine {
 5. 每回合 `group_id` 从 1 开始、单调不减；`hit_index` 小于该组的目标数。
 6. 战斗结束以后，再结算不产生事件、不耗 RNG；`total_rounds` 等于实际结算过的回合数。
 7. 击杀簿条目数 = 满足记账条件的怪物 DEATH 数。
-8. 只有 A 方胜才有掉落；每种物品的掉落数 ≤ 对应槽 drop_count 之和 × 合格人数 × 击杀次数。
+8. 只有 PVE 的 A 方胜才发奖，只发给合格玩家：经验与货币恰好是奖励档的额度，道具按抽取次数对得上账，与击杀数、怪物表的旧奖励列无关。
 9. 结算重复读取，字节相同。
-10. `validateAction == 1000` ⇔ 提交后该玩家从 pending 名单里消失。
+10. 提交收齐后，待行动名单 = 存活、未逃、非挂机、没被行动控制、且没有任何一次 `validateAction == 1000` 的玩家；`submitAction` 的返回值恒等于 `allPlayersReady()`。
 11. `BattleRandom.draws()` 等于按 §8.4 的账逐项累计的次数。
 
 ### 13.8 测试钩子
@@ -1920,8 +2173,8 @@ public final class TurnBattleEngine {
 | G4 | PVP 毒死平局 | — |
 | G5 | buff 全套：叠层、驱散、免疫、回血 | — |
 | G6 | 道具全套：回血、回蓝、给队友、PVP 次数上限 | — |
-| G7 | **真表**副本 1，两人挂机打到结束：怪物 2 的 5000 / 2000 掉落掷点 | — |
-| G8 | **真表**副本 3，五人挂机：怪物 11 / 12 / 16 的暴击率 15 / 15 / 25 产生暴击抽数；同时提交技能 1（AOE + 8 个瞬时 buff + 耗蓝 40 + 冷却 1 回合）与技能 13（effect 14 / 16 / 19 / 20，target_sub_buff 20 挂回施法者） | — |
+| G7 | **真表**副本 1，两人挂机打到结束：奖励档的独立随机源 | — |
+| G8 | **真表**副本 3，五人挂机：怪物 11 / 12 / 16 的暴击率 15 / 15 / 25 产生暴击抽数；同时提交技能 1（AOE + 8 个瞬时 buff + 耗蓝 40 + 冷却 1 回合）与技能 13（effect 14 / 16 / 19 / 20；19 的 target_sub_buff 20 等下一次普攻才挂） | — |
 | G9 | 宝宝 | — |
 | G10 | 毒 / 灼烧的击杀顺序 | — |
 | G11 | 打满回合上限 | — |

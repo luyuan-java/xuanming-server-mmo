@@ -159,8 +159,9 @@ class EconomyLockOrderMysqlTest {
         }, POOL);
     }
 
-    private FinalizeResult finalizeOp(long opId, AssetOpStatus status, com.game.guild.asset.AssetOpResult res, long now) {
-        return assets.finalizeOp(opId, status, res, now, DeliveryOrigin.LOOP, roomy());
+    private FinalizeResult finalizeOp(long opId, AssetOpStatus status, com.game.guild.asset.AssetOpResult res, long now)
+            throws SQLException {
+        return assets.finalizeOp(EconomyFixtures.opKey(db, opId), status, res, now, DeliveryOrigin.LOOP, roomy());
     }
 
     // ================================================================ 预留 ‖ 终结
@@ -505,8 +506,8 @@ class EconomyLockOrderMysqlTest {
             db.exec("DELETE FROM guild_member WHERE guild_id = ? AND player_id = ?", gOld, p);
             // 占锁事务点锁 q 的未决捐献：解散会停在提前截止的 O2（删成员与删申请之后）
             holder = db.begin();
-            execOn(holder, JdbcEconomyStore.LOCK_ASSET_OP, pendingDonation.opId());
-            disband = async(() -> guilds.disbandGuild(g, lg, NOW + 10, null, roomy()));
+            execOn(holder, JdbcEconomyStore.LOCK_ASSET_OP, pendingDonation.opId(), q);
+            disband = async(() -> guilds.disbandGuild(g, lg, NOW + 10, roomy()));
             db.awaitLockWaits(1, 300);
             approve = async(() -> guilds.reviewApplication(g2, l2, p, true, zone, NOW + 10, roomy()));
             db.awaitLockWaits(2, 300);

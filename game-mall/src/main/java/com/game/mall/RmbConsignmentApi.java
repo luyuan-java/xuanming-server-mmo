@@ -61,10 +61,4 @@ public final class RmbConsignmentApi {
     public record ReturnEntry(Return intent, String cursor) {}
     public record Returns(List<ReturnEntry> entries) {}
     public record ReturnReceipt(String listingId, String escrowReference, String escrowProof, String returnProof) {}
-    /** 逐单争议冻结 / 释放卖家收入管理请求（FREEZE_DISPUTE / RELEASE_DISPUTE）。 */
-    public record ResolveIncomeDispute(String requestId, String orderId, String action, long amountFen,
-                                       String caseId, String reason) {}
-    /** 管理人工处置结果，按 (actor, requestId) 幂等持久化在 commerce_admin_command。 */
-    public record IncomeDisputeResolution(String targetType, String targetId, String action, String resultingState,
-                                          String reason, long resolvedMs) {}
 }

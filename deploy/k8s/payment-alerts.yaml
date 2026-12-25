@@ -1,0 +1,105 @@
+# 支付服务（game-payment）的告警；期限与级别同主仓 deploy/k8s/payment-alerts.yaml。设计见 docs/design/payment.md。
+# 计数器在启动时按已启用的渠道置 0（PaymentMetrics），所以 increase 看得到第一次。
+# 安装：kubectl apply -n observability -f deploy/k8s/payment-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: payment-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: payment.rules
+      interval: 30s
+      rules:
+        - alert: PaymentMallSyncStalled
+          expr: |
+            max by (namespace) (payment_mall_oldest_pending_seconds) > 600
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "有付款超过 10 分钟还没记进商城（最老一笔已等 {{ $value | humanizeDuration }}）"
+            description: "渠道已收款、支付服务已记下事实，商城一直没记账，玩家付了钱拿不到货。查 game-mall 是否可达、两边的调用密钥是否一致、商城允许的渠道里有没有这个渠道。支付服务会一直重试，不用人工补单。"
+        - alert: PaymentMallRejected
+          expr: |
+            sum by (namespace) (increase(payment_mall_pushes_total{outcome="rejected"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "商城拒收了一笔付款或修订，需要人工处理"
+            description: "交易号已属于别的订单、金额币种与已记下的不同，或请求非法；这一笔不再重试。日志「the mall rejected a payment, manual handling needed」有渠道与交易号，核对两边记录后由人决定退款或补单，钱在渠道里。"
+        - alert: PaymentFactStoreFailing
+          expr: |
+            sum by (namespace) (rate(payment_facts_total{outcome="store_error"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "付款事实持续写不进支付库"
+            description: "回调会回失败让渠道重发，不丢钱，到账被推迟。查 game-payment 到支付库的连接与锁等待。"
+        - alert: PaymentFactNeedsManual
+          expr: |
+            sum by (namespace, channel, outcome) (increase(payment_facts_total{outcome=~"orphan|conflict"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.channel }} 有付款转人工（{{ $labels.outcome }}）"
+            description: "orphan：对不上订单、商品或买家，不推商城（谷歌的 3 天后自动退款）；conflict：同一交易号两次报来的内容不同。少量 orphan 多半是测试交易或过期订单，持续出现核对商品号映射与渠道后台的配置。日志「manual handling needed」有渠道与交易号。"
+        - alert: PaymentNotificationRetrying
+          expr: |
+            sum by (namespace, channel) (rate(payment_notifications_total{outcome="retry"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.channel }} 的回调持续处理不成"
+            description: "支付服务回了失败，渠道会重发，但重发次数有上限，拖久了要靠主动查单兜底。日志「notification failed, asking channel to retry」有原因，常见是支付库写不进。"
+        - alert: PaymentNotificationRejected
+          expr: |
+            sum by (namespace, channel) (rate(payment_notifications_total{outcome="rejected"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.channel }} 的回调持续验签不过"
+            description: "渠道换了证书或公钥而配置没跟上时，真回调会全部被拒；也可能是有人在探测回调地址。先核对渠道后台的密钥、证书与回调配置。"
+        - alert: PaymentChannelCallFailing
+          expr: |
+            sum by (namespace, channel, op) (rate(payment_channel_calls_total{outcome="error"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "调 {{ $labels.channel }} 的 {{ $labels.op }} 接口持续失败"
+            description: "传输失败或超时。下单失败玩家付不了款；查单、核验失败时到账只能等渠道回调。查出网、DNS 与渠道的服务状态。"
+        - alert: PaymentRefundFailed
+          expr: |
+            sum by (namespace, channel) (increase(payment_refunds_total{outcome="failed"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.channel }} 有退款退不了，已转人工"
+            description: "渠道没有开发者退款接口（苹果）或明确拒绝了退款。日志「the channel cannot refund this payment, manual handling needed」有交易号，在渠道后台手工处理后登记。"
+        - alert: PaymentFinalizeStalled
+          expr: |
+            max by (namespace) (payment_finalize_oldest_pending_seconds) > 86400
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有商店付款超过 24 小时未完成确认"
+            description: "谷歌超过 72 小时未确认的购买会被平台自动退款。查日志「[payment] finalize」、通道凭据与配额。"
+        # 主仓没有对应的规则，这一条是 Java 加的：两种结局都不会自己处理
+        - alert: PaymentMinorOverLimit
+          expr: |
+            sum by (namespace, outcome) (increase(payment_minor_gate_total{outcome=~"late_payment_over_limit|recounted_over_limit"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有未成年账号的付款事后算出超过充值限额（{{ $labels.outcome }}）"
+            description: "late_payment_over_limit：下单时没超、付款晚到时已超；recounted_over_limit：撤销的付款恢复入账后超了。钱已经收了，按合规要求由人决定退款。日志「[payment] compliance」有账号与交易号。"

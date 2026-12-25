@@ -77,7 +77,7 @@ final class MockPaymentTestDatabase implements AutoCloseable {
         boolean real = System.getProperty("game.it.mysql") != null;
         props = configuredProperties == null
                 ? new MallProperties(real, MallTestDatabase.GATEWAY_KEY, MallTestDatabase.PAYMENT_KEY,
-                    null, null, null, null, null, true, Set.of("test"))
+                    null, null, null, null, null, true, Set.of("test"), false)
                 : configuredProperties;
         AuthoritySqlFixture created = null;
         DataSource ready = null;
@@ -124,7 +124,7 @@ final class MockPaymentTestDatabase implements AutoCloseable {
             throw new SQLException("game.it.tidb.port与已批准的authority入口不一致");
         return AuthoritySqlFixture.Options.fromEnvironment(root,
                 System.getProperty("game.it.mysql.user", System.getenv().getOrDefault("GAME_MYSQL_USER", "root")),
-                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""), prefix, false, List.of(1));
+                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""), prefix, false);
     }
 
     static AuthoritySqlFixture createOwned(AuthoritySqlFixture.Options options, MallProperties properties,
@@ -209,13 +209,6 @@ final class MockPaymentTestDatabase implements AutoCloseable {
             try (Connection connection = source.getConnection()) { return work.run(connection); }
         } catch (RuntimeException | Error failure) { throw failure; }
         catch (Exception failure) { throw new IllegalStateException("商城owner工作失败，保留原错误链", failure); }
-    }
-    void migrate(String resource) {
-        // 同一owner monitor覆盖安装和Connection.close；UNKNOWN在精确DROP之前写回fixture。
-        ownerSchemaWork(connection -> {
-            install(new SingleConnectionDataSource(connection, true), resource);
-            return null;
-        });
     }
     void sku(long id, int stock, long price) {
         jdbc.update("INSERT INTO pms_sku_stock(id,product_id,sku_code,price_minor,currency,stock,lock_stock,published) VALUES(?,?,?,?,'CNY',?,0,1)", id, id, "mock-sku-" + id, price, stock);

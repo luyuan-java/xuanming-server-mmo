@@ -16,14 +16,12 @@ import com.game.friend.store.pb.FriendEdgeRow;
 import com.game.friend.store.pb.FriendRequestRow;
 import com.game.pbmysql.PbMysql;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -55,7 +53,7 @@ class RecommendAndSweepMysqlTest {
         db.register(FriendCapacityRow.getDefaultInstance());
         db.register(FriendBlockRow.getDefaultInstance());
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
-                BASE_URL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_friend_rs", true, List.of(1)), (c, principal) -> {
+                BASE_URL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_friend_rs", true), (c, principal) -> {
             db.initializeFresh(c, principal);
             try (Statement st = c.createStatement()) {
                 st.execute("CREATE TABLE player (player_id BIGINT UNSIGNED PRIMARY KEY, account VARBINARY(191) NOT NULL,"
@@ -167,10 +165,10 @@ class RecommendAndSweepMysqlTest {
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (5, 6, 1, 1, " + (now - 9 * DAY) + ")"); // pending 永不清
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (7, 8, 1, 3, " + (now - 1 * DAY) + ")"); // 未过期
         SweepStore s = new SweepStore(dataSource, 10);
-        assertThat(s.sweepTerminalRequests("report_only", 7, 1000, now, () -> true)).isEqualTo(SweepStore.Result.ok(2, 0));
-        assertThat(s.sweepTerminalRequests("bogus", 7, 1000, now, () -> true)).isEqualTo(SweepStore.Result.ok(2, 0));
-        assertThat(s.sweepTerminalRequests("delete", 7, 1, now, () -> true)).isEqualTo(SweepStore.Result.ok(1, 1));
-        assertThat(s.sweepTerminalRequests("delete", 7, 1000, now, () -> true)).isEqualTo(SweepStore.Result.ok(1, 1));
+        assertThat(s.sweepTerminalRequests("report_only", 7, 1000, now, () -> true, SweepStore.EVERY_REQUEST_SHARD)).isEqualTo(SweepStore.Result.ok(2, 0));
+        assertThat(s.sweepTerminalRequests("bogus", 7, 1000, now, () -> true, SweepStore.EVERY_REQUEST_SHARD)).isEqualTo(SweepStore.Result.ok(2, 0));
+        assertThat(s.sweepTerminalRequests("delete", 7, 1, now, () -> true, SweepStore.EVERY_REQUEST_SHARD)).isEqualTo(SweepStore.Result.ok(1, 1));
+        assertThat(s.sweepTerminalRequests("delete", 7, 1000, now, () -> true, SweepStore.EVERY_REQUEST_SHARD)).isEqualTo(SweepStore.Result.ok(1, 1));
         assertThat(requestKeys()).containsExactly("5-6", "7-8");
     }
 
@@ -179,8 +177,17 @@ class RecommendAndSweepMysqlTest {
         long now = 100 * DAY;
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (1, 2, 1, 2, 0)");
         SweepStore s = new SweepStore(dataSource, 10);
-        assertThat(s.sweepTerminalRequests("delete", 7, 1000, now, () -> true)).isEqualTo(SweepStore.Result.ok(1, 0));
+        assertThat(s.sweepTerminalRequests("delete", 7, 1000, now, () -> true, SweepStore.EVERY_REQUEST_SHARD)).isEqualTo(SweepStore.Result.ok(1, 0));
         assertThat(requestKeys()).containsExactly("1-2");
+    }
+
+    /** 直接跑清理用的那一条删除：候选读完之后行变了，提交点的条件要挡住它。 */
+    private static int deleteIdleCapacityRow(long playerId, long cutoff) throws SQLException {
+        try (Connection c = dataSource.getConnection(); PreparedStatement ps = c.prepareStatement(SweepStore.DELETE_IDLE_CAPACITY)) {
+            ps.setLong(1, playerId);
+            ps.setLong(2, cutoff);
+            return ps.executeUpdate();
+        }
     }
 
     @Test
@@ -193,7 +200,7 @@ class RecommendAndSweepMysqlTest {
         SweepStore s = new SweepStore(dataSource, 10);
         assertThat(s.sweepIdleCapacityRows("report_only", 7, 1000, now, () -> true)).isEqualTo(SweepStore.Result.ok(2, 0));
         // 提交点复核：直调删「此刻已有好友」的行不删
-        assertThat(s.deleteIdleCapacityRow(2, now - 7 * DAY)).isZero();
+        assertThat(deleteIdleCapacityRow(2, now - 7 * DAY)).isZero();
         assertThat(s.sweepIdleCapacityRows("delete", 7, 1000, now, () -> true)).isEqualTo(SweepStore.Result.ok(2, 2));
         assertThat(capacityIds()).containsExactly(2L, 3L);
         // 截止点非正：本轮什么都不做；参数越界 fail-fast
@@ -216,10 +223,9 @@ class RecommendAndSweepMysqlTest {
         exec("INSERT INTO friend_capacity VALUES (11, 0, " + now + ")");          // 刚被 ensure 重建
         exec("INSERT INTO friend_capacity VALUES (12, 0, " + cutoff + ")");       // 恰在截止点（< 不含等号）
         exec("INSERT INTO friend_capacity VALUES (13, 0, " + (cutoff - 1) + ")"); // 对照：过期
-        SweepStore s = new SweepStore(dataSource, 10);
-        assertThat(s.deleteIdleCapacityRow(11, cutoff)).isZero();
-        assertThat(s.deleteIdleCapacityRow(12, cutoff)).isZero();
-        assertThat(s.deleteIdleCapacityRow(13, cutoff)).isEqualTo(1);
+        assertThat(deleteIdleCapacityRow(11, cutoff)).isZero();
+        assertThat(deleteIdleCapacityRow(12, cutoff)).isZero();
+        assertThat(deleteIdleCapacityRow(13, cutoff)).isEqualTo(1);
         assertThat(capacityIds()).containsExactly(11L, 12L);
     }
 
@@ -229,7 +235,7 @@ class RecommendAndSweepMysqlTest {
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (1, 2, 1, 2, 0)");
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (3, 4, 1, 3, " + (now - 8 * DAY) + ")");
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (5, 6, 1, 2, " + (now - 9 * DAY) + ")");
-        SweepStore.Result r = new SweepStore(dataSource, 10).sweepTerminalRequests("delete", 7, 1000, now, () -> true);
+        SweepStore.Result r = new SweepStore(dataSource, 10).sweepTerminalRequests("delete", 7, 1000, now, () -> true, SweepStore.EVERY_REQUEST_SHARD);
         assertThat(r).isEqualTo(SweepStore.Result.ok(3, 0));
         assertThat(requestKeys()).containsExactly("1-2", "3-4", "5-6");
     }
@@ -240,12 +246,12 @@ class RecommendAndSweepMysqlTest {
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (1, 2, 1, 2, " + (now - 8 * DAY) + ")");
         exec("INSERT INTO friend_request (from_player_id,to_player_id,request_time_ms,status,updated_ms) VALUES (3, 4, 1, 3, " + (now - 8 * DAY) + ")");
         SweepStore s = new SweepStore(dataSource, 10);
-        SweepStore.Result none = s.sweepTerminalRequests("delete", 7, 1000, now, () -> false);
+        SweepStore.Result none = s.sweepTerminalRequests("delete", 7, 1000, now, () -> false, SweepStore.EVERY_REQUEST_SHARD);
         assertThat(none.seen()).isEqualTo(2);
         assertThat(none.deleted()).isZero();
         assertThat(none.error()).isNotNull();
         java.util.concurrent.atomic.AtomicInteger allowance = new java.util.concurrent.atomic.AtomicInteger(1);
-        SweepStore.Result one = s.sweepTerminalRequests("delete", 7, 1000, now, () -> allowance.getAndDecrement() > 0);
+        SweepStore.Result one = s.sweepTerminalRequests("delete", 7, 1000, now, () -> allowance.getAndDecrement() > 0, SweepStore.EVERY_REQUEST_SHARD);
         assertThat(one.deleted()).isEqualTo(1);
         assertThat(one.error()).isNotNull();
         assertThat(requestKeys()).hasSize(1);

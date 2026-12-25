@@ -16,19 +16,20 @@ public final class DubboSceneTeamSignals implements SceneTeamSignals {
     }
 
     @Override
-    public void refresh(long playerId, boolean follow, Deadline deadline) {
-        if (deadline.expired()) return;
-        var resolved = deadline.await(locator.resolveAsync(playerId), "组队场景定位");
-        if (resolved instanceof SceneAssetLocator.NoHolder) return;
+    public boolean refresh(long playerId, boolean follow, Deadline deadline) {
+        var resolved = deadline.await(locator.resolveAsync(playerId), "scene lookup for team refresh");
+        if (resolved instanceof SceneAssetLocator.NoHolder) return false;
         if (resolved instanceof SceneAssetLocator.Failure failure) {
             throw new Deadline.DependencyException(failure.reason());
         }
         var endpoint = ((SceneAssetLocator.Found) resolved).endpoint();
-        if (deadline.expired()) return;
+        long remainingMillis = deadline.remainingMillis();
+        if (remainingMillis == 0) throw new Deadline.DependencyException("no budget left for the scene team refresh");
         var request = SceneTeamRefresh.newBuilder().setPlayerId(playerId)
                 .setTargetInstanceId(endpoint.instanceId()).setFollow(follow).build();
         var reply = deadline.await(clients.call(endpoint,
-                Duration.ofMillis(deadline.remainingMillis()), service -> service.refresh(request)), "组队场景刷新");
-        if (!reply.getAccepted()) throw new Deadline.DependencyException("目标实例未接受组队刷新提示");
+                Duration.ofMillis(remainingMillis), service -> service.refresh(request)), "scene team refresh");
+        if (!reply.getAccepted()) throw new Deadline.DependencyException("the scene instance refused the team refresh");
+        return true;
     }
 }

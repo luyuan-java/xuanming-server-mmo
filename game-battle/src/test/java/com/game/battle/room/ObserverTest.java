@@ -184,8 +184,8 @@ class ObserverTest {
         add(9008, C);
         FakeLink c = h.connect(9008, C, eBattleTicketRole.BATTLE_TICKET_ROLE_OBSERVER);
 
-        h.scheduler.advance(6000);
-        h.scheduler.advance(6000);
+        h.scheduler.advance(com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
+        h.scheduler.advanceTo(h.service().room(9008).actionDeadlineMs);
 
         assertThat(c.messageIds()).containsExactly(161, 158, 158);
         for (MessageContent frame : c.frames) {

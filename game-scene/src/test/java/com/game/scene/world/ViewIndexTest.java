@@ -269,7 +269,7 @@ class ViewIndexTest {
     }
 
     @Test
-    void 表满不挤人_关系变成单向_腾出位置后再次移动补上() {
+    void 表满不挤人_关系变成单向_腾出位置后下一次刷新补上_不用等谁走动() {
         view = new ViewIndex(1);
         ScenePlayer a = player(1, 0, 0, 0);
         ScenePlayer b = player(2, 1, 0, 0);
@@ -285,7 +285,6 @@ class ViewIndexTest {
         assertThat(view.watchers(a)).containsExactlyInAnyOrder(b, c);
 
         view.leave(b);
-        moveTo(c, 2.5, 0, 0);
         view.refresh(changes);
 
         assertThat(changes.of(a).added()).containsExactly(c);
@@ -373,6 +372,35 @@ class ViewIndexTest {
         assertThat(view.watching(b)).isEmpty();
         assertThat(view.watchers(a)).isEmpty();
         assertThat(view.watchers(b)).isEmpty();
+    }
+
+    @Test
+    void 让出后回到原处_还显示着他的人按出视野的距离接着看得见_其余照常() {
+        ScenePlayer near = player(1, 0, 0, 0), edge = player(2, 100, 0, 0), far = player(3, 0, 100.1, 0), stranger = player(4, 0, -60, 0);
+        for (ScenePlayer each : List.of(near, edge, far, stranger)) view.enter(each);
+
+        ScenePlayer returned = player(5, 0, 0, 0);
+        ViewIndex.Entered entered = view.enter(returned, List.of(edge, far, player(6, 0, 0, 0)));
+
+        assertThat(entered.seers()).as("60 米外没显示着他的不算，不在本场景的也不算").containsExactlyInAnyOrder(near, edge);
+        assertThat(entered.seen()).containsExactlyInAnyOrder(near, edge);
+        assertThat(view.watchers(returned)).containsExactlyInAnyOrder(near, edge);
+        assertThat(view.watching(edge)).containsExactly(returned);
+        assertThat(view.watching(far)).isEmpty();
+    }
+
+    @Test
+    void 让出后回到原处_名额已被别人占满的旁人不算接着看得见() {
+        view = new ViewIndex(1);
+        ScenePlayer watcher = player(1, 0, 0, 0), other = player(2, 1, 0, 0);
+        view.enter(watcher);
+        view.enter(other);
+        assertThat(view.watching(watcher)).containsExactly(other);
+
+        ViewIndex.Entered entered = view.enter(player(3, 0, 0, 0), List.of(watcher));
+
+        assertThat(entered.seers()).isEmpty();
+        assertThat(view.watching(watcher)).containsExactly(other);
     }
 
     private void moveTo(ScenePlayer player, double x, double y, double z) {

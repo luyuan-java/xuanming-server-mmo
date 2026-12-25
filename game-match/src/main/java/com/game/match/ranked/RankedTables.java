@@ -10,7 +10,6 @@ import com.game.proto.match.RankedPresetView;
 import com.game.proto.match.RankedTier;
 import com.game.table.ConfigTables;
 import com.game.table.DungeonTable;
-import com.game.table.PlayModeTable;
 import com.game.table.RankedPresetTable;
 import com.game.table.RankedRuleTable;
 import com.game.table.SeasonRuleTable;
@@ -59,7 +58,7 @@ public final class RankedTables {
     private final Map<Integer, RankedPresetTable> presetsById;
     private final List<RankedPresetView> presetViews;
     private final String configFingerprint;
-    private final Map<Long, List<Integer>> allowedTeamSizesByModeConfig;
+    private final PlayModeCatalog playModes;
     private final Map<Integer, Integer> bossTrialKindByDungeon;
     private final Map<Integer, TrialBattleContext> trialContextsByDungeon;
     private final Map<Integer, Map<Integer, TrialBattleContext>> seasonalTrialContextsBySeason;
@@ -68,7 +67,7 @@ public final class RankedTables {
 
     private RankedTables(RankedRuleTable rule, Map<Integer, RankedPresetTable> presetsById,
                          List<RankedPresetView> presetViews, String configFingerprint,
-                         Map<Long, List<Integer>> allowedTeamSizesByModeConfig,
+                         PlayModeCatalog playModes,
                          Map<Integer, Integer> bossTrialKindByDungeon,
                          Map<Integer, TrialBattleContext> trialContextsByDungeon,
                          Map<Integer, Map<Integer, TrialBattleContext>> seasonalTrialContextsBySeason,
@@ -78,7 +77,7 @@ public final class RankedTables {
         this.presetsById = presetsById;
         this.presetViews = presetViews;
         this.configFingerprint = configFingerprint;
-        this.allowedTeamSizesByModeConfig = allowedTeamSizesByModeConfig;
+        this.playModes = playModes;
         this.bossTrialKindByDungeon = bossTrialKindByDungeon;
         this.trialContextsByDungeon = trialContextsByDungeon;
         this.seasonalTrialContextsBySeason = seasonalTrialContextsBySeason;
@@ -103,6 +102,9 @@ public final class RankedTables {
                 || defPet == null || defPet.getRoleKind() != ROLE_KIND_PET) {
             throw new IllegalStateException("RankedRule 默认人物/宝宝预设无效");
         }
+        if (Integer.compareUnsigned(defChar.getMinPvpTeamSize(), 1) > 0 || Integer.compareUnsigned(defPet.getMinPvpTeamSize(), 1) > 0) {
+            throw new IllegalStateException("RankedRule default presets must be offered in 1V1 (min_pvp_team_size <= 1)");
+        }
         if (Integer.compareUnsigned(rule.getSkillBanSlotsPerTeam(), 3) > 0) {
             throw new IllegalStateException("RankedRule.skill_ban_slots_per_team 越界: "
                     + Integer.toUnsignedString(rule.getSkillBanSlotsPerTeam()));
@@ -118,13 +120,6 @@ public final class RankedTables {
                 bossKinds.put(dungeon.getId(), dungeon.getBossTrialKind());
             }
         }
-        for (PlayModeTable row : config.playMode().all()) {
-            if (bossKinds.getOrDefault(row.getBattleConfigId(), 0) == BOSS_TRIAL_KIND_FESTIVAL_BEAST) {
-                throw new IllegalStateException("PlayMode id=" + row.getId()
-                        + " 禁止配置瑞兽迎春专属副本 dungeon=" + row.getBattleConfigId());
-            }
-        }
-        Map<Long, List<Integer>> allowedSizes = parsePlayModeAllowedSizes(config.playMode().all());
         Map<Integer, TrialBattleContext> trialByDungeon = new HashMap<>();
         Map<Integer, Map<Integer, TrialBattleContext>> seasonalBySeason = new HashMap<>();
         Map<Integer, TrialBattleContext> rankedBySeason = new HashMap<>();
@@ -134,7 +129,7 @@ public final class RankedTables {
         seasonalBySeason.forEach((sid, m) -> frozenSeasonal.put(sid, Map.copyOf(m)));
         List<SeasonRuleTable> seasonRules = List.copyOf(config.seasonRule().all());
         return new RankedTables(rule, Map.copyOf(byId), List.copyOf(views), fingerprint,
-                Map.copyOf(allowedSizes), Map.copyOf(bossKinds),
+                PlayModeCatalog.from(config), Map.copyOf(bossKinds),
                 Map.copyOf(trialByDungeon), Map.copyOf(frozenSeasonal),
                 Map.copyOf(rankedBySeason), seasonRules);
     }
@@ -410,59 +405,9 @@ public final class RankedTables {
         return Optional.empty();
     }
 
-    static Map<Long, List<Integer>> parsePlayModeAllowedSizes(List<PlayModeTable> rows) {
-        Map<Long, List<Integer>> result = new HashMap<>();
-        for (PlayModeTable row : rows) {
-            int mode = row.getMatchMode();
-            int teamSizeMax = row.getTeamSizeMax();
-            List<Integer> rawAllowed = row.getAllowedTeamSizesList();
-            if (!rawAllowed.isEmpty()) {
-                if (mode == MatchModes.PVE_SOLO) {
-                    throw new IllegalStateException("PlayMode id=" + row.getId() + ": PVE_SOLO 不允许配置 allowed_team_sizes");
-                }
-                if (mode != MatchModes.PVE_TEAM && mode != MatchModes.PVP_TEAM && mode != MatchModes.SKILL_CLONE) {
-                    throw new IllegalStateException("PlayMode id=" + row.getId() + ": 固定人数模式不允许配置 allowed_team_sizes");
-                }
-                Set<Integer> seen = new HashSet<>();
-                List<Integer> cleaned = new ArrayList<>(rawAllowed.size());
-                for (int size : rawAllowed) {
-                    if (size < 1 || size > teamSizeMax) {
-                        throw new IllegalStateException("PlayMode id=" + row.getId()
-                                + ": allowed_team_sizes 项 " + size + " 超出 1..team_size_max(" + teamSizeMax + ")");
-                    }
-                    if (!seen.add(size)) {
-                        throw new IllegalStateException("PlayMode id=" + row.getId()
-                                + ": allowed_team_sizes 含重复人数档 " + size);
-                    }
-                    cleaned.add(size);
-                }
-                cleaned.sort(Integer::compareTo);
-                result.put(modeConfigKey(mode, row.getBattleConfigId()), List.copyOf(cleaned));
-            } else if ((mode == MatchModes.PVE_TEAM || mode == MatchModes.PVP_TEAM || mode == MatchModes.SKILL_CLONE)
-                    && teamSizeMax >= 1) {
-                List<Integer> all = new ArrayList<>(teamSizeMax);
-                for (int s = 1; s <= teamSizeMax; s++) {
-                    all.add(s);
-                }
-                result.put(modeConfigKey(mode, row.getBattleConfigId()), List.copyOf(all));
-            }
-        }
-        return result;
-    }
-
-    private static long modeConfigKey(int mode, int configId) {
-        return (Integer.toUnsignedLong(mode) << 32) | Integer.toUnsignedLong(configId);
-    }
-
-    /** 返回 (mode, configId) 当前全部开放的人数档（升序）；未配置时返回空列表。 */
-    public List<Integer> allowedTeamSizes(int mode, int configId) {
-        return allowedTeamSizesByModeConfig.getOrDefault(modeConfigKey(mode, configId), List.of());
-    }
-
-    /** 判断指定人数档是否在 PlayMode 白名单内（若表中未登记该组合则回落按默认放行）。 */
-    public boolean isAllowedTeamSize(int mode, int configId, int size) {
-        List<Integer> allowed = allowedTeamSizes(mode, configId);
-        return allowed.isEmpty() || allowed.contains(size);
+    /** 玩法入口白名单与模板时长。 */
+    public PlayModeCatalog playModes() {
+        return playModes;
     }
 
     /** 返回 Dungeon 表的 boss_trial_kind（0=常规，1..4=首领试炼，5=护卫救援，6=物法易势）。 */
@@ -505,19 +450,6 @@ public final class RankedTables {
     public static final int RANKED_MIN_MANUAL_ROUNDS_FOR_LOSS = 2;
 
     /** 判定单名玩家在排位中是否满足有效参赛（与 C++/Go evaluateRankedParticipation 逐条一致）。 */
-    public static boolean evaluateParticipation(BattleParticipationFact fact, boolean fled) {
-        if (fled || fact == null) {
-            return false;
-        }
-        if (fact.getManualActionAccepted()) {
-            return true;
-        }
-        if (fact.getEnteredRoom() && fact.getExplicitAutoEnabled()) {
-            return true;
-        }
-        return fact.getEnteredRoom() && fact.getNoActionOpportunity();
-    }
-
     public static boolean evaluateParticipation(BattleParticipationFact fact, BattleSettlementData settlement,
                                                 int totalRounds, boolean playerWon, boolean fled) {
         if (totalRounds == 0 || fled || (settlement != null && settlement.getFled())) {
@@ -525,8 +457,8 @@ public final class RankedTables {
         }
         boolean noActionOpportunity = fact != null && fact.getEnteredRoom() && fact.getNoActionOpportunity();
         boolean baseParticipated = fact != null
-                ? evaluateParticipation(fact, false)
-                : (settlement != null && settlement.getParticipated());
+                ? fact.getManualActionAccepted() || noActionOpportunity || (fact.getEnteredRoom() && fact.getExplicitAutoEnabled())
+                : settlement != null && settlement.getParticipated();
         if (!baseParticipated) {
             return false;
         }
@@ -574,7 +506,8 @@ public final class RankedTables {
                         .append(':')
                         .append(Integer.toUnsignedString(p.getPetEntryPoints(i)));
             }
-            sb.append('\n');
+            // 与场景 RankedPresetRules 的指纹逐字节相同：差一段，免费预设的局会被场景整局拒收
+            sb.append(",team=").append(Integer.toUnsignedString(p.getMinPvpTeamSize())).append('\n');
         }
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(sb.toString().getBytes(StandardCharsets.UTF_8));
@@ -605,6 +538,18 @@ public final class RankedTables {
         RankedPresetTable pet = presetsById.get(petPresetId);
         return ch != null && ch.getRoleKind() == ROLE_KIND_CHARACTER
                 && pet != null && pet.getRoleKind() == ROLE_KIND_PET;
+    }
+
+    /** 预设能否用在每侧 {@code pvpTeamSize} 人的对人局：守心、护主这类支援预设只在 3 人以上开放；0 = 非对人局，不限。 */
+    public boolean isAvailableForPvpTeamSize(int presetId, int pvpTeamSize) {
+        RankedPresetTable preset = presetsById.get(presetId);
+        return preset != null && (pvpTeamSize == 0 || Integer.compareUnsigned(preset.getMinPvpTeamSize(), pvpTeamSize) <= 0);
+    }
+
+    /** 人物或宝宝预设是否带着这个技能；没有这条预设就是没带。 */
+    public boolean presetCarriesSkill(int presetId, int skillId) {
+        RankedPresetTable preset = presetsById.get(presetId);
+        return preset != null && preset.getSkillIdsList().contains(skillId);
     }
 
     /** 硬上限排位分差窗口（永不退化为 +Inf）。 */

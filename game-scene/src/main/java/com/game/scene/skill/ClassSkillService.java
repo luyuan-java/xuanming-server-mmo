@@ -5,6 +5,7 @@ import static com.game.table.SkillErrorTip.skill_error.*;
 
 import com.game.battle.engine.ClassSkillRules;
 import com.game.battle.engine.SeasonRules;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.SkillLoadoutSchemeState;
 import com.game.proto.ListSkillsResponse;
@@ -48,7 +49,7 @@ public final class ClassSkillService {
     private SceneMetrics metrics = SceneMetrics.noop();
     private com.game.scene.world.SceneClock clock = com.game.scene.world.SceneClock.SYSTEM;
     private java.util.function.IntSupplier activeSeason = () -> 0;
-    private java.util.function.BooleanSupplier craftUnlockGate = () -> false;
+    private java.util.function.BooleanSupplier craftUnlockGate = () -> true;
 
     public ClassSkillService(CurrencyService currency, AttributeService attributes) {
         this(currency, attributes, null);
@@ -74,7 +75,8 @@ public final class ClassSkillService {
         return SkillLoadoutRules.freeSchemesForLevel(PlayerLevels.effective(player.level()));
     }
 
-    private static int unlockedSchemesFor(ScenePlayer player, long nowSec) {
+    /** 现在开着几套流派席位（2..7）；战法、加点、装备方案共用这一个数。 */
+    public static int unlockedSchemesFor(ScenePlayer player, long nowSec) {
         boolean active = com.game.scene.afkpass.AfkPassRules.isActive(player.afkPassExpiresAt(), nowSec);
         PlayerSkills owned = player.learnedSkills();
         return SkillLoadoutRules.unlockedSchemes(freeSchemesFor(player), active, owned.rentedExtraSlots(), owned.rentExpiresAtSec(), nowSec);
@@ -90,7 +92,7 @@ public final class ClassSkillService {
     }
 
     public ClassSkillService withCraftUnlockGate(java.util.function.BooleanSupplier craftUnlockGate) {
-        this.craftUnlockGate = craftUnlockGate == null ? () -> false : craftUnlockGate;
+        this.craftUnlockGate = craftUnlockGate == null ? () -> true : craftUnlockGate;
         return this;
     }
 
@@ -99,12 +101,14 @@ public final class ClassSkillService {
                 ? kSkillUpgradeBusy_VALUE : 0;
     }
 
+    /** 可写回 {@code kSuccess}，否则回 {@code kSkillUpgradeBusy}（目录用的 {@link #busy} 是另一种约定：0 = 不阻挡）。 */
     private int checkWritable(ScenePlayer player) {
         if (player.inBattle()) {
             metrics.battleGateReject(SceneMetrics.BattleGate.SKILL);
             return kSkillUpgradeBusy_VALUE;
         }
-        return player.frozen() || player.switchPhase() != SwitchPhase.NONE ? kSkillUpgradeBusy_VALUE : 0;
+        return player.frozen() || player.switchPhase() != SwitchPhase.NONE
+                ? kSkillUpgradeBusy_VALUE : CommonErrorTip.common_error.kSuccess_VALUE;
     }
 
     static int stop(ClassSkillRules.UpgradeStop stop) {
@@ -144,9 +148,7 @@ public final class ClassSkillService {
         for (int id : player.skills()) {
             SkillTable row = catalog.row(id);
             if (row != null && row.getSeasonId() != 0) continue;
-            var entry = PlayerSkillComp.newBuilder().setSkillTableId(id);
-            if (ClassSkillCatalog.ranked(row)) entry.setRank(owned.rank(id));
-            list.addSkillList(entry);
+            list.addSkillList(PlayerSkillComp.newBuilder().setSkillTableId(id).setRank(owned.rank(id)));
         }
         var rows = new java.util.ArrayList<SkillTable>();
         for (SkillTable row : catalog.classRows(player.classId())) {
@@ -194,7 +196,7 @@ public final class ClassSkillService {
         Set<Integer> equippedNonActive = SkillLoadoutRules.collectEquippedNonActiveSkills(
                 catalog, player.classId(), level, owned);
         var previews = new java.util.HashMap<Integer, SupportSkillPreview>();
-        CharacterSupport.build(player).getPreviewsList().forEach(preview -> previews.put(preview.getSkillTableId(), preview));
+        CharacterSupport.build(player, activeSeasonId).getPreviewsList().forEach(preview -> previews.put(preview.getSkillTableId(), preview));
         int busyTip = busy(player);
         for (SkillTable row : rows) {
             int rank = row.getSeasonId() != 0
@@ -294,7 +296,7 @@ public final class ClassSkillService {
         if (!ClassSkillCatalog.characterCanLearn(row, player.classId()))
             return rejected(player, kSkillNotInClass_VALUE);
         int busy = checkWritable(player);
-        if (busy != 0) return rejected(player, busy);
+        if (busy != CommonErrorTip.common_error.kSuccess_VALUE) return rejected(player, busy);
         int oldRank = player.learnedSkills().rank(row.getId());
         if (oldRank == 0 && craftUnlockGate.getAsBoolean() && row.getScrollId() > 0
                 && !player.craft().isSkillBookUnlocked(row.getId())) {
@@ -341,7 +343,7 @@ public final class ClassSkillService {
                     .build();
         }
         int busy = checkWritable(player);
-        if (busy != 0) {
+        if (busy != CommonErrorTip.common_error.kSuccess_VALUE) {
             return failSaveLoadout(player, reqId, busy);
         }
         long currentVersion = SkillLoadoutRules.version(owned.loadoutStateVersion());
@@ -432,21 +434,14 @@ public final class ClassSkillService {
             return failSwitchLoadout(player, reqId, kSkillLoadoutSchemeInvalid_VALUE);
         }
         int busy = checkWritable(player);
-        if (busy != 0) {
+        if (busy != CommonErrorTip.common_error.kSuccess_VALUE) {
             return failSwitchLoadout(player, reqId, busy);
         }
         long currentVersion = SkillLoadoutRules.version(owned.loadoutStateVersion());
         if (request.getStateVersion() != currentVersion || owned.loadoutStateVersion() == -1L) {
             return failSwitchLoadout(player, reqId, kSkillLoadoutVersionChanged_VALUE);
         }
-        SkillLoadoutSchemeState existing = owned.loadoutScheme(request.getSchemeId());
-        if (existing == null) {
-            existing = SkillLoadoutSchemeState.newBuilder()
-                    .setSchemeId(request.getSchemeId())
-                    .setName(SkillLoadoutRules.defaultSchemeName(request.getSchemeId()))
-                    .build();
-            owned.putLoadoutScheme(existing);
-        }
+        SkillLoadoutSchemeState existing = findOrCreateScheme(owned, request.getSchemeId());
         String schemeName = existing.getName().isEmpty()
                 ? SkillLoadoutRules.defaultSchemeName(request.getSchemeId())
                 : existing.getName();
@@ -463,6 +458,39 @@ public final class ClassSkillService {
             out.setAttributeSyncNotice(attrNotice);
         }
         return out.build();
+    }
+
+    private static SkillLoadoutSchemeState findOrCreateScheme(PlayerSkills owned, int schemeId) {
+        SkillLoadoutSchemeState existing = owned.loadoutScheme(schemeId);
+        if (existing == null) {
+            existing = SkillLoadoutSchemeState.newBuilder()
+                    .setSchemeId(schemeId)
+                    .setName(SkillLoadoutRules.defaultSchemeName(schemeId))
+                    .build();
+            owned.putLoadoutScheme(existing);
+        }
+        return existing;
+    }
+
+    /**
+     * 换整套装备时带着切的战法方案（基线 {@code TrySwitchLinkedLoadout}）：不动战法自己的幂等回执，也不重算属性，
+     * 由换装在全部联动做完之后统一算一次。
+     *
+     * @return 给玩家看的提示令牌；空串 = 切好了，或本来就是它
+     */
+    public static String switchLinkedLoadout(ScenePlayer player, int schemeId, long nowSec) {
+        if (!SkillLoadoutRules.validSchemeId(schemeId, unlockedSchemesFor(player, nowSec))) {
+            return ServerTextIds.encode(ServerTextIds.SERVER_LOADOUT_LINKED_SKILL_LOCKED);
+        }
+        PlayerSkills owned = player.learnedSkills();
+        if (owned.activeLoadoutSchemeId() == schemeId) {
+            return "";
+        }
+        findOrCreateScheme(owned, schemeId);
+        long version = owned.loadoutStateVersion();
+        owned.commitLoadout(schemeId, version == -1L ? version : SkillLoadoutRules.version(version) + 1,
+                owned.loadoutLastRequestId(), owned.loadoutLastBaseVersion(), owned.loadoutLastSchemeId());
+        return "";
     }
 
     /** 565 按套按月灵石租用 / 补差价扩容 / 续期流派方案槽位（仅扣真实灵石，持久化幂等键去重）。 */
@@ -494,7 +522,7 @@ public final class ClassSkillService {
             return failRentLoadout(player, clientRequestId, CommonErrorTip.common_error.kInvalidParameter_VALUE);
         }
         int busy = checkWritable(player);
-        if (busy != 0) {
+        if (busy != CommonErrorTip.common_error.kSuccess_VALUE) {
             return failRentLoadout(player, clientRequestId, busy);
         }
         long nowSec = nowSeconds();

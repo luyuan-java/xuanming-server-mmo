@@ -36,28 +36,28 @@ public record Lexicon(List<Entry> deny, List<String> allow) {
 
     public static void validateWord(String word) {
         if (word == null || word.isEmpty()) {
-            throw new IllegalArgumentException("词条为空");
+            throw new IllegalArgumentException("the word is empty");
         }
         if (word.indexOf('\t') >= 0 || word.indexOf('\r') >= 0 || word.indexOf('\n') >= 0) {
-            throw new IllegalArgumentException("词条不能含制表符或换行");
+            throw new IllegalArgumentException("the word contains a tab or line break");
         }
         int cpCount = word.codePointCount(0, word.length());
         if (cpCount > MAX_WORD_CODE_POINTS) {
-            throw new IllegalArgumentException("词条超过字符上限: " + cpCount + " > " + MAX_WORD_CODE_POINTS);
+            throw new IllegalArgumentException("the word has " + cpCount + " characters, the limit is " + MAX_WORD_CODE_POINTS);
         }
     }
 
     public static void validateEntry(Entry entry) {
         validateWord(entry.word());
         if (entry.category() == WordCategory.UNSPECIFIED) {
-            throw new IllegalArgumentException("词条类别不能为空");
+            throw new IllegalArgumentException("the word has no category");
         }
     }
 
     /** 序列化为权威文本格式；任何一条不合法整体失败。 */
     public byte[] marshal() {
         if (deny.size() + allow.size() > MAX_ENTRIES) {
-            throw new IllegalArgumentException("词库条数超限: " + (deny.size() + allow.size()));
+            throw new IllegalArgumentException("the lexicon has more than " + MAX_ENTRIES + " entries");
         }
         StringBuilder sb = new StringBuilder(Math.max(64, (deny.size() + allow.size()) * 16));
         sb.append(FORMAT_HEADER).append('\n');
@@ -73,7 +73,10 @@ public record Lexicon(List<Entry> deny, List<String> allow) {
         return sb.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    /** 解析权威文本格式；任意行非法整体抛 {@link IllegalArgumentException}（fail-closed）。 */
+    /**
+     * 解析权威文本格式；任意行非法整体抛 {@link IllegalArgumentException}（宁可继续用旧词库，也不加载半份）。
+     * 报错只带行号、不带那一行的内容：加载失败会打日志，词库正文不能进日志。
+     */
     public static Lexicon parse(byte[] bytes) {
         String text;
         try {
@@ -83,11 +86,11 @@ public record Lexicon(List<Entry> deny, List<String> allow) {
                     .decode(ByteBuffer.wrap(bytes))
                     .toString();
         } catch (CharacterCodingException e) {
-            throw new IllegalArgumentException("词库不是合法 UTF-8", e);
+            throw new IllegalArgumentException("the lexicon text is not valid UTF-8", e);
         }
         String[] lines = text.split("\n", -1);
         if (lines.length == 0 || !stripTrailingCr(lines[0]).equals(FORMAT_HEADER)) {
-            throw new IllegalArgumentException("词库首行必须为 " + FORMAT_HEADER);
+            throw new IllegalArgumentException("the first line must be " + FORMAT_HEADER);
         }
         List<Entry> deny = new ArrayList<>();
         List<String> allow = new ArrayList<>();
@@ -101,34 +104,41 @@ public record Lexicon(List<Entry> deny, List<String> allow) {
             switch (fields[0]) {
                 case "D" -> {
                     if (fields.length != 4) {
-                        throw new IllegalArgumentException("第 " + lineNo + " 行 D 记录须有 4 列");
+                        throw new IllegalArgumentException("line " + lineNo + ": a deny entry needs 4 tab-separated fields");
                     }
                     WordCategory category = WordCategory.parse(fields[1]);
                     if (category == null) {
-                        throw new IllegalArgumentException("第 " + lineNo + " 行未知类别: " + fields[1]);
+                        throw new IllegalArgumentException("line " + lineNo + ": unknown category");
                     }
                     MatchMode mode = MatchMode.parse(fields[2]);
                     if (mode == null) {
-                        throw new IllegalArgumentException("第 " + lineNo + " 行未知匹配模式: " + fields[2]);
+                        throw new IllegalArgumentException("line " + lineNo + ": unknown match mode");
                     }
-                    Entry entry = new Entry(fields[3], category, mode);
-                    validateEntry(entry);
-                    deny.add(entry);
+                    validateWord(fields[3], lineNo);
+                    deny.add(new Entry(fields[3], category, mode));
                 }
                 case "A" -> {
                     if (fields.length != 2) {
-                        throw new IllegalArgumentException("第 " + lineNo + " 行 A 记录须有 2 列");
+                        throw new IllegalArgumentException("line " + lineNo + ": an allow entry needs 2 tab-separated fields");
                     }
-                    validateWord(fields[1]);
+                    validateWord(fields[1], lineNo);
                     allow.add(fields[1]);
                 }
-                default -> throw new IllegalArgumentException("第 " + lineNo + " 行未知记录类型: " + fields[0]);
+                default -> throw new IllegalArgumentException("line " + lineNo + ": unknown record type");
             }
             if (deny.size() + allow.size() > MAX_ENTRIES) {
-                throw new IllegalArgumentException("词库条数超过上限 " + MAX_ENTRIES);
+                throw new IllegalArgumentException("the lexicon has more than " + MAX_ENTRIES + " entries");
             }
         }
         return new Lexicon(deny, allow);
+    }
+
+    private static void validateWord(String word, int lineNo) {
+        try {
+            validateWord(word);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("line " + lineNo + ": " + e.getMessage());
+        }
     }
 
     private static String stripTrailingCr(String s) {

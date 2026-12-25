@@ -11,12 +11,10 @@ import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
 import com.game.common.deadline.Deadline;
-import com.game.proto.Empty;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.util.concurrent.CompletableFuture;
@@ -61,11 +59,6 @@ class MatchRpcAttachmentsTest {
                     ? TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_EXPIRED).build()
                     : TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_CREATED)
                             .setFailedPlayerId(deadline.remainingMillis()).build());
-        }
-
-        @Override
-        public CompletableFuture<Empty> releaseTeamTickets(TeamTicketsRelease request) {
-            return CompletableFuture.completedFuture(Empty.getDefaultInstance());
         }
 
         @Override

@@ -1,6 +1,7 @@
-// game-friend 的四张表（game 库），经 game-pbmysql 建表 / 补列 / 补索引（只扩展、从不删改）。
+// game-friend 的四张表（game 库），由发布步骤 --migrate 建表 / 补列，进程启动只读核对。
 // 形状与 mmorpg proto/friend/friend_table.proto 一致（表名、列、主键、二级索引、没有唯一键），但这是 Java 版自己的一份：
 // 同步来的那份是契约产物、不许手改，Java 的库表也不该随 mmorpg 漂移。
+// 主键首列都是玩家号，写入不集中在末尾，用聚簇主键（主仓 docs/design/horizontal-scale-logical-db.md §8.6）。
 // 字段号永不复用：删字段用 reserved 占住（pbmysql 按列注释 pb:N 识别字段）。
 // 「守卫之后只用完整主键点锁」的纪律以「四张表都没有唯一键」为前提（docs/porting/friend-spec.md §1.4），加唯一键前先回去核对。
 syntax = "proto3";
@@ -19,9 +20,6 @@ message FriendEdgeRow {
   option (proto2mysql.table_name) = "friend";
   option (proto2mysql.primary_key) = "player_id,friend_player_id";
   option (proto2mysql.index) = "friend_player_id";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 player_id = 1;
   uint64 friend_player_id = 2;
@@ -32,10 +30,9 @@ message FriendEdgeRow {
 message FriendRequestRow {
   option (proto2mysql.table_name) = "friend_request";
   option (proto2mysql.primary_key) = "from_player_id,to_player_id";
-  option (proto2mysql.index) = "to_player_id,status;status,updated_ms;request_id";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
+  // 清理索引以片号打头：每次发申请、同意、拒绝都把 updated_ms 写成当前时刻，不带片号时全服的写入挤在三个状态各自那一段的末尾。
+  // 这张表不能分区：一头按发起方读，一头按接收方读，按哪一头分，另一头都要读 64 个分区。
+  option (proto2mysql.index) = "to_player_id,status;work_shard,status,updated_ms;request_id";
 
   uint64 from_player_id = 1;
   uint64 to_player_id = 2;
@@ -43,6 +40,7 @@ message FriendRequestRow {
   uint32 status = 4;
   uint64 updated_ms = 5;       // 状态最后一次变更的时刻：凡改 status 的语句都在同一句里写它
   uint64 request_id = 6;       // 一次申请的身份；终态重发换号，0 仅为待补号的旧记录。
+  uint32 work_shard = 7;       // from_player_id % 64（WorkShard.shardOf），只在插入时写；只给清理索引打头。
 }
 
 // 容量守卫行：friend_count 是权威好友数，与 friend 表边数同事务同增同减；写路径先锁双方的这一行（升序）。
@@ -50,9 +48,6 @@ message FriendCapacityRow {
   option (proto2mysql.table_name) = "friend_capacity";
   option (proto2mysql.primary_key) = "player_id";
   option (proto2mysql.index) = "friend_count,created_ms";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 player_id = 1;
   uint32 friend_count = 2;
@@ -64,9 +59,6 @@ message FriendBlockRow {
   option (proto2mysql.table_name) = "friend_block";
   option (proto2mysql.primary_key) = "player_id,blocked_player_id";
   option (proto2mysql.index) = "blocked_player_id";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
 
   uint64 player_id = 1;
   uint64 blocked_player_id = 2;

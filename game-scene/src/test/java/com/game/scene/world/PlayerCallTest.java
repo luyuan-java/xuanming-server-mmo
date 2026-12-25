@@ -14,6 +14,7 @@ import com.game.scene.testing.FakePlayerRepository;
 import com.game.scene.testing.FakeSceneTables;
 import com.game.scene.testing.ManualClock;
 import com.game.scene.testing.RecordingSink;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,6 +36,7 @@ class PlayerCallTest {
     private static final GetCurrencyListResponse REFUSED =
             GetCurrencyListResponse.newBuilder().setErrorMessage(SceneMessageIds.tip(3026)).build();
 
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private RecordingSink sink;
     private SceneWorld world;
     private ScenePlayer player;
@@ -48,7 +50,7 @@ class PlayerCallTest {
         sink = new RecordingSink();
         FakePlayerRepository repo = new FakePlayerRepository();
         world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo, new AtomicLong(5000)::incrementAndGet,
-                new ManualClock(), SceneMetrics.noop());
+                new ManualClock(), new SceneMetrics(meters));
         Scene scene = world.createScene(1);
         repo.putNewPlayer(PLAYER, 1);
         world.onPlayerEnter(LINK, enterFrame(SESSION, PLAYER, scene.sceneId(), 1));
@@ -197,5 +199,24 @@ class PlayerCallTest {
 
         assertThat(sent()).as("发给发起请求的那个会话（会话已走时由 gate 丢弃）").hasSize(1);
         assertThat(sent().get(0).getId()).isEqualTo(REQUEST_ID);
+    }
+
+    /** tip-code-axis.md §2.13：故障码按「服务短名/方法 + 码」计数，业务拒绝、0 与没发出去的第二次应答都不计。 */
+    @Test
+    void 应答里的tip码按故障表定性_业务拒绝与成功不计_延迟应答只计发出去的那一次() {
+        call().reply(OK);
+        call().reply(REFUSED);
+        assertThat(meters.find("rpc.inband.fault").counters()).as("3026 是业务拒绝").isEmpty();
+
+        GetCurrencyListResponse fault =
+                GetCurrencyListResponse.newBuilder().setErrorMessage(SceneMessageIds.tip(1003)).build();
+        call().reply(fault);
+        DeferredReply deferred = call().defer();
+        assertThat(deferred.reply(fault)).isTrue();
+        assertThat(deferred.reply(fault)).isFalse();
+
+        assertThat(meters.get("rpc.inband.fault").tag("method", "SceneCurrencyClientPlayer/GetCurrencyList")
+                .tag("code", "1003").counter().count()).isEqualTo(2);
+        assertThat(meters.find("rpc.inband.fault").counters()).hasSize(1);
     }
 }

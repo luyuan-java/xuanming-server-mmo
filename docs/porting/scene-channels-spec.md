@@ -589,7 +589,7 @@ gRPC `scene_node_service.cpp:68-125`（旧入口 `scene_handler.cpp:926-976` 同
 
 ### 4.2 Redis 键（全部经 `RedisKeys` 生成，前缀 `game:`）
 
-一个 zone 的频道键共用 hash tag `{z:<zone>}`，多键 Lua 在 Cluster 下同槽（与 `game:{team}:*`、`game:guild:{g:<id>}:*` 同一惯例，`RedisKeys.java:138-221`）。
+一个 zone 的频道键共用 hash tag `{z:<zone>}`，多键 Lua 在 Cluster 下同槽（与 `game:guild:{g:<id>}:*` 同一惯例）。
 
 | 方法（新增） | 键 | 类型 / TTL | 写者 | 读者 |
 |---|---|---|---|---|
@@ -601,7 +601,7 @@ gRPC `scene_node_service.cpp:68-125`（旧入口 `scene_handler.cpp:926-976` 同
 | `worldReservations(zone, sceneId)` | `game:world:{z:<zone>}:resv:<scene_id>` | ZSET：成员 player_id 无符号十进制，分 = 到期毫秒；`PEXPIRE = 预占 TTL` | assign 的 Lua | assign 的 Lua、领导者（hash 模式择机迁移前） |
 | `worldZones()` | `game:world:zones` | SET：zone_id；无 TTL、只增 | scene 启动时 SADD | 领导者（决定竞选哪些 zone） |
 
-新增节点类型 `NodeTypes.SCENE_MANAGER = "scene-manager"`，作用域 0（全服），理由同 `TEAM` / `GUILD`（`NodeTypes.java:21-24`）；租约键沿用 `game:node-id:scene-manager:0:<id>`
+新增节点类型 `NodeTypes.SCENE_MANAGER = "scene-manager"`，作用域 0（全服），理由同 `TEAM` / `GUILD`（`NodeTypes.java:21-24`）；租约键沿用 `game:node-id:scene-manager:{z:0}:<id>`
 与 `game:node-id-epoch:…`（`RedisKeys.java:15-26`）。**时间源一律 Redis TIME**（同 team / gateway，`architecture.md:440`、`:528`）；Lua 里调 `TIME` 后再写已有先例（`RedisRateLimitStore.java:31`、
 `RedissonGuildCacheRedis.java:51`）。
 
@@ -661,8 +661,8 @@ message WorldChannel {
 
 - scene-manager 启动时占一个 `NodeTypes.SCENE_MANAGER` 全服租约（作用域 0，号段 `[1, 1023]`，`Snowflake.java:18-20`；TTL 15 s）；worker = 租约号。
   包成「租约有效才发号」：照 `SceneGuids`（`game-scene/.../SceneGuids.java:9-38`）的写法，建议把它挪到 game-common 共用（它只依赖 `Snowflake` 与 `BooleanSupplier`）。
-  发号前 `isValid()` 为假 → **跳过本拍全部新建**（fail-closed，计 `world_ticks_total{result=no_lease}`）；租约确认丢失 → 放掉全部 zone 锁、停止竞选、ERROR，等人工重启
-  （对应基线 `scene_manager_service.go:250-260`，Java 不自杀，同 scene 节点丢租约的口径 `SceneNode.java:542-557`）。
+  发号前 `isValid()` 为假 → **跳过本拍全部新建**（fail-closed，计 `world_ticks_total{result=no_lease}`）；租约确认丢失 → 放掉全部 zone 锁、停止竞选、ERROR，存活探针失败、由 K8s 换进程
+  （对应基线 `scene_manager_service.go:250-260`；2026-12-25 前是等人工重启）。Redis 中断不算丢失，恢复后续上原号。
 - **scene_id 与 (zone, node) 终生绑定**：频道换节点时发新号（D4）。节点用同一个节点号重启时会按计划把**同号**频道重新建出来（§4.10.5），等价于基线「节点重启后对全部频道重发 CreateScene」
   （`world_init.go:120`、`:246-249`）。
 - 节点侧 `SceneWorld.nextId` 只再用于**实体号**。场景号与实体号数值即使相同也无害：客户端里是不同字段，服务端在不同的表里（`SceneWorld.java:114`、`:118`）。
@@ -971,7 +971,7 @@ message WorldChannel {
 | scene-manager | `game_scene_manager_rebalance_migrations_total` | Counter | `reason`、`outcome` = planned / done | done = 旧记录收尾时 |
 | scene-manager | `game_scene_manager_assign_seconds` | Timer | 不变 | 预占 Lua 计入耗时 |
 | scene | `game_scene_channels` | Gauge | `state` = active / draining | 基线 Agones 单元计数的替代（`scene_event_handler.cpp:30-56`） |
-| scene | `game_scene_channel_plan_applies_total` | Counter | `result` = applied / rejected / skipped_lease | |
+| scene | `game_scene_channel_plan_applies_total` | Counter | `result` = applied / rejected / skipped_lease / orphan_drained | orphan_drained 按频道计数（本地有、计划里没有而被排空的频道），`deploy/k8s/scene-ownership-alerts.yaml` 用它告警 |
 | scene | `game_scene_channel_plan_poll_failures_total` | Counter | — | 拉取读失败 |
 | scene | `game_scene_channel_relocations_total` | Counter | `result` = same_map / default_world / blocked / enter_redirect | |
 | scene | `game_scene_team_follow_total` | Counter | `result` 新增 `leader_scene_draining` | 现有组队跟随指标的新取值 |
@@ -1008,7 +1008,7 @@ message WorldChannel {
 13. **B13 选频道并列依赖 SMEMBERS 顺序**（`scene_atomic.go:74-85`）。Java 写死 (人数, 节点号, 场景号)。
 14. **B14 SM `DestroyScene` 不 SREM `world_channels`**（`destroyscenelogic.go:40-120` 只改反向索引与镜像集合，`:98`、`:101`），对世界频道调用会留下陈旧成员；全仓没有 SM `DestroyScene` 的生产调用方。
 15. **B15 冷却读失败当「不在冷却」**（`world_autoscale.go:491-494`），Redis 抖动时可能连续伸缩。
-16. **B16 没有频道容量上限**：BaseScene 表无容量列；tip 有 `kEnterSceneMainFull=3002`、`kEnterSceneSceneFull=3006`、`kEnterSceneGsFull=3011`（`scene_error_tip.proto:16`、`:24`、`:34`），
+16. **B16 没有频道容量上限**：BaseScene 表无容量列；tip 有 `kEnterSceneMainFull=3002`、`kEnterSceneSceneFull=3006`、3011 已于 2026-12-11 退役（`scene_error_tip.proto:14`、`:22`），
     但基线 C++ / Go 都不发（只有 `go/shared/serverbase/tipcode_test.go:42-43` 引用）。组队跟随可以无限堆进一个频道。Java 也不加（N2）。
 17. **B17 多键 Lua 自称 Cluster-safe 但键无 hash tag**（`scene_atomic.go:51-68`），多候选时在 Cluster 上会 CROSSSLOT；基线部署是单机 Redis（yaml `:19-22`），实际无害。Java 键统一 `{z:<zone>}`。
 18. **B18 死代码 / 兜底路径**：`resolveScene` case 2（§2.1）；`createMainWorldScene` 与 SM `CreateScene(MAIN_WORLD)` 无生产调用方（§2.2）。

@@ -64,6 +64,8 @@ class AssetOpServiceTest {
     private static final int DIAMOND = 1;
     private static final int STACKABLE = 10;
     private static final int SINGLE = 1;
+    /** 装备行被误配成可叠加（正式表不会有，资产通道仍要拦）。 */
+    private static final int STACKABLE_GEAR = 11;
 
     private final ManualClock clock = new ManualClock();
     private final RecordingAssetAudit audit = new RecordingAssetAudit();
@@ -105,7 +107,8 @@ class AssetOpServiceTest {
     };
     private final BagTables tables = TestBagTables.of(Map.of(
             SINGLE, new ItemSpec(SINGLE, 1, 0),
-            STACKABLE, new ItemSpec(STACKABLE, 999, 0)), Map.of());
+            STACKABLE, new ItemSpec(STACKABLE, 999, 0),
+            STACKABLE_GEAR, new ItemSpec(STACKABLE_GEAR, 999, 2)), Map.of());
     private final CurrencyService currency = new CurrencyService(hooked, GainAnomalyDetector.off(), SceneMetrics.noop(),
             clock);
     private final BagService bags = new BagService(tables, guids, hooked, GainAnomalyDetector.off(), SceneMetrics.noop());
@@ -362,12 +365,13 @@ class AssetOpServiceTest {
     void 滑出窗口_跳号过远_旧纪元_都是UNKNOWN_0_不记账() {
         start();
         currency.add(player, GOLD, 10_000, Reason.GM_GRANT);
-        assertThat(call(AssetRpc.DEBIT, debit(1024, 1)).getOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED);
-        assertThat(call(AssetRpc.DEBIT, debit(2048, 1)).getOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED);
+        long window = AssetOpLedger.WINDOW_BITS;
+        assertThat(call(AssetRpc.DEBIT, debit(window, 1)).getOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED);
+        assertThat(call(AssetRpc.DEBIT, debit(2 * window, 1)).getOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED);
         AssetOpLedgerState before = player.assetLedger().toState();
         assertThat(call(AssetRpc.DEBIT, debit(5, 1))).as("seq 5 已滑出窗口").isEqualTo(response(AssetOutcome.ASSET_OUTCOME_UNKNOWN, 0, false));
-        assertThat(call(AssetRpc.DEBIT, debit(2048 + 1025, 1))).isEqualTo(response(AssetOutcome.ASSET_OUTCOME_UNKNOWN, 0, false));
-        assertThat(call(AssetRpc.DEBIT, debit(2049, 1).setStreamEpoch(EPOCH - 1)))
+        assertThat(call(AssetRpc.DEBIT, debit(3 * window + 1, 1))).isEqualTo(response(AssetOutcome.ASSET_OUTCOME_UNKNOWN, 0, false));
+        assertThat(call(AssetRpc.DEBIT, debit(2 * window + 1, 1).setStreamEpoch(EPOCH - 1)))
                 .isEqualTo(response(AssetOutcome.ASSET_OUTCOME_UNKNOWN, 0, false));
         assertThat(player.assetLedger().toState()).isEqualTo(before);
         assertThat(gold()).isEqualTo(9_998);
@@ -432,9 +436,12 @@ class AssetOpServiceTest {
                 AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(1))
                         .addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(2)),
                 AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(0)),
-                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(777).setCount(1)),
-                gold(1).addItemUuids(1),
-                AssetBundle.newBuilder().addCurrencies(AssetCurrency.newBuilder().setCurrencyType(-1).setAmount(1)));
+                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(4096))
+                        .addItems(AssetItem.newBuilder().setConfigId(SINGLE).setCount(1)),
+                // 配置号 0 在哪个版本上都是坏包；同包里还有本节点不认识的配置号也照记终局
+                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(777).setCount(1))
+                        .addItems(AssetItem.newBuilder().setCount(1)),
+                gold(1).addItemUuids(1));
         long seq = 1;
         for (AssetBundle.Builder bundle : bundles) {
             AssetOpResponse r = call(AssetRpc.CREDIT, credit(seq++, bundle));
@@ -448,6 +455,50 @@ class AssetOpServiceTest {
         assertThat(call(AssetRpc.CREDIT, credit(seq, tooMany)).getReason()).isEqualTo(AssetOpService.INVALID_BUNDLE);
         assertThat(gold()).isZero();
         assertThat(audit.items).isEmpty();
+    }
+
+    @Test
+    void 不认识的字段_币种_物品_宝宝种类是版本错位_RETRY_1006_不记账不存盘() {
+        start();
+        service.withPetRules(tableId -> tableId == 6, tableId -> true, pets -> true);
+        var newer = com.google.protobuf.UnknownFieldSet.newBuilder().addField(1001,
+                com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
+        var pet = com.game.player.store.state.PetEntry.newBuilder().setPetId(800).setPetTableId(99).setName("新种").setLevel(1).build();
+        var item = com.game.player.store.state.BagItemState.newBuilder().setItemUuid(700).setConfigId(777).setStackSize(1).build();
+        List<AssetOpRequest.Builder> requests = List.of(
+                credit(1, gold(1)).setUnknownFields(newer),
+                credit(1, gold(1).setUnknownFields(newer)),
+                credit(1, AssetBundle.newBuilder().addCurrencies(AssetCurrency.newBuilder().setCurrencyType(-1).setAmount(1))),
+                credit(1, AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(777).setCount(1))),
+                request(AssetStream.ASSET_STREAM_TRADE_CREDIT, 4, 1).setBundle(AssetBundle.newBuilder().addItemInstances(
+                        com.game.api.proto.AssetItemInstance.newBuilder().setItemUuid(700).setConfigId(777).setStackSize(1)
+                                .setInstanceProto(item.toByteString()))),
+                request(AssetStream.ASSET_STREAM_TRADE_CREDIT, 4, 1).setBundle(AssetBundle.newBuilder().setPetInstance(
+                        com.game.api.proto.AssetPetInstance.newBuilder().setPetId(800).setPetTableId(99).setName("新种").setLevel(1)
+                                .setInstanceProto(pet.toByteString()))));
+        for (AssetOpRequest.Builder request : requests) {
+            assertThat(call(AssetRpc.CREDIT, request)).as(request.toString())
+                    .isEqualTo(response(AssetOutcome.ASSET_OUTCOME_RETRY, BagService.VERSION_SKEW, false));
+        }
+        assertThat(player.assetLedger().isPristine()).isTrue();
+        assertThat(repo.pendingProgress()).isZero();
+        assertThat(audit.items).isEmpty();
+        assertThat(gold()).isZero();
+    }
+
+    @Test
+    void 按数量扣出_每条至多4096件_装备与不可叠加物不按数量扣() {
+        start();
+        List<AssetBundle.Builder> bundles = List.of(
+                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(4097)),
+                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setCount(1)),
+                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(SINGLE).setCount(1)),
+                AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(STACKABLE_GEAR).setCount(1)));
+        long seq = 1;
+        for (AssetBundle.Builder bundle : bundles) {
+            assertThat(call(AssetRpc.DEBIT, request(AssetStream.ASSET_STREAM_TRADE_DEBIT, 3, seq++).setBundle(bundle)))
+                    .as(bundle.toString()).isEqualTo(response(AssetOutcome.ASSET_OUTCOME_REJECTED, AssetOpService.INVALID_BUNDLE, false));
+        }
     }
 
     // ------------------------------------------------------------------ 发放
@@ -677,10 +728,46 @@ class AssetOpServiceTest {
                 continue;
             }
             assertThat(AssetOpService.ruledStreams()).as(stream.name()).contains(stream);
-            assertThat(AssetOpLedger.isValidStream(stream.getNumber())).isTrue();
+            assertThat(com.game.player.store.asset.AssetLedgerRules.isValidStream(stream.getNumber())).isTrue();
         }
         assertThat(AssetOpService.allowedTx(AssetStream.ASSET_STREAM_TRADE_CREDIT))
                 .containsOnlyKeys(4, 1, 30);
+        assertThat(AssetOpService.allowedTx(AssetStream.ASSET_STREAM_GUILD_CREDIT))
+                .containsOnlyKeys(25, 26, 42, 43, 63, 64);
+    }
+
+    /** 同 mmorpg asset_op_system_test 的 BountyRefund* / EmblemRefund*。 */
+    @Test
+    void 帮会两种退款不判获取封禁_但包里只许恰好一条货币() {
+        start();
+        currency.applyGlobalBlocks(new GlobalGainBlocks(Set.of(GOLD, DIAMOND), Set.of()));
+        assertThat(currency.block(player, GOLD)).isZero();
+        AssetStream guildCredit = AssetStream.ASSET_STREAM_GUILD_CREDIT;
+        assertThat(call(AssetRpc.CREDIT, request(guildCredit, 43, 1).setBundle(gold(5)))).as("领赏是新增获得，照常判封禁")
+                .isEqualTo(response(AssetOutcome.ASSET_OUTCOME_REJECTED, AssetOpService.BLOCKED, false));
+
+        assertThat(call(AssetRpc.CREDIT, request(guildCredit, 63, 2).setBundle(gold(40))).getOutcome())
+                .isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED);
+        assertThat(call(AssetRpc.CREDIT, request(guildCredit, 64, 3).setBundle(AssetBundle.newBuilder()
+                .addCurrencies(AssetCurrency.newBuilder().setCurrencyType(DIAMOND).setAmount(7)))).getOutcome())
+                .isEqualTo(AssetOutcome.ASSET_OUTCOME_APPLIED);
+        assertThat(audit.currencies).extracting(Currency::reason)
+                .containsExactly(Reason.GUILD_BOUNTY_REFUND, Reason.GUILD_EMBLEM_REFUND);
+
+        long seq = 4;
+        for (int tx : new int[] {63, 64}) {
+            for (AssetBundle.Builder bundle : List.of(
+                    gold(5).addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(1)),
+                    gold(5).addCurrencies(AssetCurrency.newBuilder().setCurrencyType(DIAMOND).setAmount(1)),
+                    AssetBundle.newBuilder().addItems(AssetItem.newBuilder().setConfigId(STACKABLE).setCount(1)))) {
+                assertThat(call(AssetRpc.CREDIT, request(guildCredit, tx, seq++).setBundle(bundle)))
+                        .as(tx + " " + bundle)
+                        .isEqualTo(response(AssetOutcome.ASSET_OUTCOME_REJECTED, AssetOpService.INVALID_BUNDLE, false));
+            }
+        }
+        assertThat(gold()).isEqualTo(40);
+        assertThat(player.wallet().balance(DIAMOND)).isEqualTo(7);
+        assertThat(audit.items).isEmpty();
     }
 
     @Test

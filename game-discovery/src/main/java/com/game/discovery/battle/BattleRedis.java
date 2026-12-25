@@ -691,20 +691,4 @@ public final class BattleRedis {
     static byte[] text(String value) {
         return value.getBytes(StandardCharsets.UTF_8);
     }
-
-    /** 测试用：把扁平数组按 ENTER_READ 的形状拼出来（字段名用原始字节）。 */
-    static List<Object> flatEnterRead(long ttl, Map<String, String> lock, List<SettlementField> settlements) {
-        List<Object> out = new ArrayList<>();
-        out.add(ttl);
-        out.add((long) lock.size() * 2);
-        lock.forEach((k, v) -> {
-            out.add(text(k));
-            out.add(text(v));
-        });
-        settlements.forEach(field -> {
-            out.add(field.rawName());
-            out.add(field.value());
-        });
-        return out;
-    }
 }

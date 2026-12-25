@@ -5,6 +5,7 @@ import static com.game.common.math.Unsigned.*;
 import static com.game.proto.eBattleEventType.*;
 
 import com.game.common.combat.CombatDamageRules;
+import com.game.localization.ServerTextIds;
 import com.game.proto.*;
 import com.game.table.BuffTable;
 import com.game.table.SkillTable;
@@ -58,6 +59,7 @@ final class BattleEquipment {
                 s.getResonanceSkillId(), s.getResonanceKind(), s.getResonanceParam());
     }
 
+    /** 校验不过返回 false，且不改 actor：守旗阵的旧快照对不上装备时，单位不带装备照常上阵。 */
     static boolean initialize(BattleActorState.Builder actor, EquipmentEffects equipment) {
         int[] values = {equipment.getPhysicalAttackBps(),equipment.getMagicAttackBps(),equipment.getMaxHealthBps(),
                 equipment.getSpeedBps(),equipment.getOutgoingHealBps(),equipment.getShieldCapacityBps(),equipment.getPhysicalCritBps(),
@@ -68,18 +70,19 @@ final class BattleEquipment {
                 || Integer.compareUnsigned(equipment.getSeasonDefenseBps(), SeasonRules.HARD_STAT_CAP_BPS) > 0) return false;
         if (!bounded(equipment.getAilmentHitBpsMap(),7,MAX_EFFECTIVE_AILMENT_HIT_BPS) || !bounded(equipment.getAilmentResistBpsMap(),7,1600)
                 || !bounded(equipment.getManaReductionBpsMap(),12,1200) || equipment.getArtifactsCount() > 2) return false;
+        if (equipment.hasSeasonSeal() && !validSeasonSeal(equipment.getSeasonSeal())) return false;
         var ids = new HashSet<Long>();
+        for (var artifact : equipment.getArtifactsList()) {
+            if (!validArtifact(artifact) || !ids.add(artifact.getItemId())) return false;
+        }
         var copy = equipment.toBuilder().clearArtifacts();
         for (var artifact : equipment.getArtifactsList().stream().sorted(Comparator.comparingLong(EquipmentArtifactSource::getItemId)).toList()) {
-            if (!validArtifact(artifact) || !ids.add(artifact.getItemId())) return false;
             copy.addArtifacts(artifact);
             actor.addArtifactStatesBuilder().setItemId(artifact.getItemId());
         }
         actor.clearSeasonSealState();
         if (equipment.hasSeasonSeal()) {
-            var seal = equipment.getSeasonSeal();
-            if (!validSeasonSeal(seal)) return false;
-            actor.getSeasonSealStateBuilder().setItemId(Integer.toUnsignedLong(seal.getSealId()));
+            actor.getSeasonSealStateBuilder().setItemId(Integer.toUnsignedLong(equipment.getSeasonSeal().getSealId()));
         }
         if (!validSources(equipment)) copy.clearSupportSources().clearSupportSourcesComplete();
         actor.setEquipmentEffects(copy).setEntryMaxHealth(actor.getMaxHealth()).setEntryMaxMana(actor.getMaxMana());
@@ -213,14 +216,34 @@ final class BattleEquipment {
         return source.state().getEquipmentEffects().getManaReductionBpsOrDefault(category,0) - 10000*battle.modifier(source,MANA_COST);
     }
 
+    /** 减耗后的实际耗蓝，三种技能模型共用（{@code SkillManaCost}）：判定链、出手扣蓝与挂机估值都读这一个数。装备减耗只给公共技能。 */
     long manaCost(BattleUnit source, SkillTable skill) {
-        long base = SupportEffectRules.discountMana(ClassSkillRules.manaCost(source.maxMana(), skill.getManaPercent()),
-                discount(source, skill));
-        long cost = ctx.encounter.adjustWeeklySkillManaCost(source, skill, base);
+        long cost = skill.getBattleModel() == 1
+                ? SupportEffectRules.discountMana(ClassSkillRules.manaCost(source.maxMana(), skill.getManaPercent()), discount(source, skill))
+                : BattleRules.skillManaCost(skill, source.maxMana());
+        cost = ctx.encounter.adjustWeeklySkillManaCost(source, skill, cost);
         int discountPct = defendManaDiscountResonancePct(source, skill.getId());
         if (discountPct > 0) {
             cost = SeasonRules.computeManaDiscounted(cost, discountPct);
         }
+        if (ctx.realm.firstCastFree(source)) return 0;
+        return source.isPlayer() && ctx.isEffectiveSingleClonedSkill(skill.getId()) ? Long.divideUnsigned(cost, 2L) : cost;
+    }
+
+    /**
+     * 出手扣蓝（{@code ConsumeSkillMana}；规格 §4.6），返回应扣的耗蓝：为 0 不出事件；判定链已保证蓝够，这里仍按 0 封底。
+     * MANA 事件 source = target = 施法者，value = 实耗，mana_delta 为负的实际量，越过 sint64 时饱和显示。
+     */
+    long consumeMana(BattleUnit source, SkillTable skill) {
+        long cost = manaCost(source, skill);
+        ctx.realm.markCast(source);
+        if (cost == 0) return 0;
+        long before = source.mana();
+        long after = Long.compareUnsigned(before, cost) > 0 ? before - cost : 0;
+        source.setMana(after);
+        ctx.events().append(BATTLE_EVENT_MANA, source.actorId(), source.actorId()).setSkillTableId(skill.getId())
+                .setValue(before - after).setManaDelta(EventLog.signedManaDelta(before - after, false))
+                .setTargetHealthAfter(source.health()).setTargetManaAfter(after);
         return cost;
     }
 
@@ -268,7 +291,8 @@ final class BattleEquipment {
             long manaBefore = source.mana();
             long missingMana = Long.compareUnsigned(source.maxMana(), manaBefore) > 0
                     ? source.maxMana() - manaBefore : 0L;
-            long gain = minUnsigned(missingMana, floorBps(source.state().getEntryMaxMana(), seal.getResonanceParam()));
+            long gain = minUnsigned(missingMana, ctx.realm.manaRegen(source,
+                    floorBps(source.state().getEntryMaxMana(), seal.getResonanceParam())));
             if (gain != 0L) {
                 source.setMana(manaBefore + gain);
                 ctx.events().append(BATTLE_EVENT_MANA, source.actorId(), source.actorId())
@@ -286,7 +310,8 @@ final class BattleEquipment {
         long missing = Long.compareUnsigned(actor.maxMana(),actor.mana()) > 0 ? actor.maxMana()-actor.mana() : 0;
         long total = 0;
         for (int index : available(actor,7)) {
-            long gain = minUnsigned(missing-total,floorBps(actor.state().getEntryMaxMana(),bonusBps(actor, index)));
+            long gain = minUnsigned(missing-total,ctx.realm.manaRegen(actor,
+                    floorBps(actor.state().getEntryMaxMana(),bonusBps(actor, index))));
             if (gain == 0) continue;
             total += gain;
             use(actor,index,actor,gain);
@@ -441,7 +466,12 @@ final class BattleEquipment {
         }
         resist = Math.max(0,resist + 100*toDouble(combat.getResistAllAilment()) - 100*toDouble(source.combat().getIgnoreAilmentResist()));
         double chance = Math.clamp(row.getApplicationChance() + (accuracy-resist)/10000,0.05,kind == POISON ? 0.95 : 0.85);
-        if (ctx.rng().rand01() < chance) return true;
+        // 控制递减：按目标窗口内已中控次数折算最终命中率；对人战再乘控制命中系数。中毒是持续伤害，两条都不算。
+        if (kind <= 6 && row.getBattleOp() == CONTROL) {
+            chance *= ctx.controlDiminishFactor(target);
+            if (!ctx.isPve()) chance *= BattleConstants.PVP_ACTION_CONTROL_CHANCE_FACTOR;
+        }
+        if (chance > 0 && ctx.rng().rand01() < chance) return true;
         ctx.events().append(BATTLE_EVENT_RESIST,source.actorId(),target.actorId()).setBuffTableId(row.getId());
         if (primary && !consumed) for (int i : available(source,3)) {
             var state = i == SEASON_SEAL_INDEX ? source.state().getSeasonSealStateBuilder() : source.state().getArtifactStatesBuilder(i);
@@ -478,7 +508,7 @@ final class BattleEquipment {
             var available = available(actor, part == healing ? 4 : 5);
             for (var detail : part.getSourcesBuilderList()) {
                 if (detail.getConditional() && available.stream().noneMatch(i -> i >= 0 && equipment.getArtifacts(i).getItemId() == detail.getItemId()))
-                    detail.setReason("当前次数/回合或角色状态不满足法宝条件，不计常驻总计");
+                    detail.setReason(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_ARTIFACT_COND_UNMET));
             }
         }
         for (int id : skills) {

@@ -1,5 +1,6 @@
 package com.game.payment.rpc;
 
+import com.game.api.CallerDeadline;
 import com.game.api.ClientMessageService;
 import com.game.api.DubboGroups;
 import com.game.api.proto.AbandonedEnter;
@@ -7,6 +8,7 @@ import com.game.api.proto.Ack;
 import com.game.api.proto.ClientCall;
 import com.game.api.proto.ClientReply;
 import com.game.api.proto.SessionClosed;
+import com.game.common.deadline.Deadline;
 import com.game.contract.MessageIdRegistry;
 import com.game.contract.MessageMethod;
 import com.game.contract.generated.service.ClientPlayerPaymentContractDispatcher;
@@ -46,11 +48,19 @@ import org.slf4j.LoggerFactory;
  * {@code ClientPlayerPayment}（396–399）Dubbo 入口（group {@link DubboGroups#PAYMENT}）。
  * 通过 {@code game-proto-codegen} 编译期生成的 {@link ClientPlayerPaymentContractDispatcher} 做零反射派发，
  * 并在独立有界业务线程池上执行阻塞 HTTP/SQL 操作，不占用 Dubbo I/O 线程。
+ *
+ * <p>截止在受理时就定下（含排队时间），不晚于网关给的：网关等到它就放行同一会话的下一条请求，排在队里的这一条之后再执行就会和下一条交错。
  */
 @DubboService(group = DubboGroups.PAYMENT, interfaceClass = ClientMessageService.class)
-public final class PaymentRpcService implements ClientMessageService, ClientPlayerPaymentHandler<Long> {
+public final class PaymentRpcService implements ClientMessageService, ClientPlayerPaymentHandler<PaymentRpcService.Caller> {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentRpcService.class);
+
+    /** 一条客户端请求的总预算（含排队），与 Go {@code payment} 的 rpc 超时相同。 */
+    private static final long REQUEST_BUDGET_MILLIS = 3_500L;
+
+    /** 发请求的玩家与这条请求的截止。 */
+    public record Caller(long playerId, Deadline deadline) {}
 
     private final PaymentService service;
     private final MessageIdRegistry registry;
@@ -74,9 +84,11 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
                             : CommonErrorTip.common_error.kMessageIdNotFound_VALUE)
                     .build());
         }
-        long playerId = call.getSession().getPlayerId();
+        // 调用方截止只能在这条 Dubbo 线程上读
+        Caller caller = new Caller(call.getSession().getPlayerId(),
+                Deadline.within(REQUEST_BUDGET_MILLIS, CallerDeadline.fromRpcContext()));
         try {
-            return CompletableFuture.supplyAsync(() -> execute(messageId, playerId, call), executor);
+            return CompletableFuture.supplyAsync(() -> execute(messageId, caller, call), executor);
         } catch (RejectedExecutionException e) {
             log.warn("[payment] worker pool saturated rejecting message_id={}", messageId);
             return CompletableFuture.completedFuture(ClientReply.newBuilder()
@@ -85,9 +97,13 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
         }
     }
 
-    private ClientReply execute(int messageId, long playerId, ClientCall call) {
+    private ClientReply execute(int messageId, Caller caller, ClientCall call) {
+        if (caller.deadline().expired()) {
+            log.warn("[payment] request waited in the queue past its deadline message_id={}", messageId);
+            return ClientReply.newBuilder().setTipId(PaymentTips.SERVICE_UNAVAILABLE).build();
+        }
         try {
-            Message response = ClientPlayerPaymentContractDispatcher.dispatch(messageId, playerId, call.getBody(), this);
+            Message response = ClientPlayerPaymentContractDispatcher.dispatch(messageId, caller, call.getBody(), this);
             if (response == null) {
                 return ClientReply.newBuilder().setTipId(CommonErrorTip.common_error.kFeatureUnavailable_VALUE).build();
             }
@@ -102,8 +118,8 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
     }
 
     @Override
-    public ListPayChannelsResponse listPayChannels(Long playerId, ListPayChannelsRequest req) {
-        if (playerId == null || playerId == 0L) {
+    public ListPayChannelsResponse listPayChannels(Caller caller, ListPayChannelsRequest req) {
+        if (caller.playerId() == 0L) {
             return ListPayChannelsResponse.newBuilder()
                     .setErrorMessage(PaymentTips.tip(PaymentTips.INVALID_PARAMETER))
                     .build();
@@ -118,17 +134,17 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
     }
 
     @Override
-    public CreatePayIntentResponse createPayIntent(Long playerId, CreatePayIntentRequest req) {
+    public CreatePayIntentResponse createPayIntent(Caller caller, CreatePayIntentRequest req) {
         long nowMs = service.clock().millis();
-        if (playerId == null || playerId == 0L) {
+        if (caller.playerId() == 0L) {
             return CreatePayIntentResponse.newBuilder()
                     .setErrorMessage(PaymentTips.tip(PaymentTips.INVALID_PARAMETER))
                     .setServerNowMs(nowMs)
                     .build();
         }
         CreateResult r = service.createIntent(new CreateRequest(
-                playerId, req.getOrderId(), req.getChannel(), platformName(req.getPlatform()),
-                req.getLoginCode(), req.getDeviceOs()));
+                caller.playerId(), req.getOrderId(), req.getChannel(), platformName(req.getPlatform()),
+                req.getLoginCode(), req.getDeviceOs()), caller.deadline());
         CreatePayIntentResponse.Builder b = CreatePayIntentResponse.newBuilder().setServerNowMs(service.clock().millis());
         if (r.tip() != PaymentTips.OK) {
             b.setErrorMessage(PaymentTips.tip(r.tip()));
@@ -150,14 +166,14 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
     }
 
     @Override
-    public GetPayIntentResponse getPayIntent(Long playerId, GetPayIntentRequest req) {
-        if (playerId == null || playerId == 0L) {
+    public GetPayIntentResponse getPayIntent(Caller caller, GetPayIntentRequest req) {
+        if (caller.playerId() == 0L) {
             return GetPayIntentResponse.newBuilder()
                     .setErrorMessage(PaymentTips.tip(PaymentTips.INVALID_PARAMETER))
                     .setServerNowMs(service.clock().millis())
                     .build();
         }
-        GetResult r = service.getIntent(playerId, req.getOrderId());
+        GetResult r = service.getIntent(caller.playerId(), req.getOrderId(), caller.deadline());
         GetPayIntentResponse.Builder b = GetPayIntentResponse.newBuilder().setServerNowMs(service.clock().millis());
         if (r.tip() != PaymentTips.OK) {
             b.setErrorMessage(PaymentTips.tip(r.tip()));
@@ -169,16 +185,16 @@ public final class PaymentRpcService implements ClientMessageService, ClientPlay
     }
 
     @Override
-    public SubmitPurchaseResponse submitPurchase(Long playerId, SubmitPurchaseRequest req) {
-        if (playerId == null || playerId == 0L) {
+    public SubmitPurchaseResponse submitPurchase(Caller caller, SubmitPurchaseRequest req) {
+        if (caller.playerId() == 0L) {
             return SubmitPurchaseResponse.newBuilder()
                     .setErrorMessage(PaymentTips.tip(PaymentTips.INVALID_PARAMETER))
                     .setServerNowMs(service.clock().millis())
                     .build();
         }
         SubmitResult r = service.submitPurchase(new SubmitRequest(
-                playerId, req.getChannel(), req.getOrderId(),
-                req.getAppleTransactionId(), req.getGooglePurchaseToken(), req.getGoogleProductId()));
+                caller.playerId(), req.getChannel(), req.getOrderId(),
+                req.getAppleTransactionId(), req.getGooglePurchaseToken(), req.getGoogleProductId()), caller.deadline());
         SubmitPurchaseResponse.Builder b = SubmitPurchaseResponse.newBuilder()
                 .setFinishTransaction(r.tip() == PaymentTips.OK && r.finish())
                 .setServerNowMs(service.clock().millis());

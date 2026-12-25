@@ -181,16 +181,39 @@ class AccountComplianceStoreTest {
         assertThat(notReady.remainingRoles()).isEqualTo(1);
 
         assertThat(store.releaseOwnership(301, epoch)).isTrue();
+        // 已落地的最终存档里是整份 PlayerState：跟角色一起删，不等后台按保留期清理
+        JdbcTemplate sql = new JdbcTemplate(context.getBean(DataSource.class));
+        sql.update("INSERT INTO player_final_save (player_id,owner_epoch,work_shard,save_seq,protocol_version,source_instance,status,"
+                + "data,created_at,next_attempt_at) VALUES (301,?,45,1,1,'scene-1','APPLIED',X'0A',1,1)", epoch);
         assertThat(store.removeRoleForDeletion("acc_del", 301, RoleDeletionPrecheck.NONE))
                 .isEqualTo(RoleRemovalStatus.REMOVED);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM player_final_save WHERE player_id=301", Integer.class)).isZero();
+
+        // 角色删了，各服务的数据还没清完：名单在库里，账号收不了尾；重放删角不再多记一行
+        assertThat(store.listUnsettledRemovals("acc_del")).containsExactly(301L);
+        CLOCK.addAndGet(5_000L);
+        assertThat(store.readDeletionBacklog(Duration.ZERO)).isEqualTo(new PlayerStore.DeletionBacklog(1, 5_000L));
+        assertThat(store.readDeletionBacklog(Duration.ofHours(24))).isEqualTo(new PlayerStore.DeletionBacklog(0, 5_000L));
+        assertThat(store.removeRoleForDeletion("acc_del", 301, RoleDeletionPrecheck.NONE))
+                .isEqualTo(RoleRemovalStatus.NOT_FOUND);
+        FinishDeletionOutcome unsettled = store.finishAccountDeletion("acc_del");
+        assertThat(unsettled.done()).isFalse();
+        assertThat(unsettled.remainingRoles()).isEqualTo(1);
+        store.settleRemoval(301);
+        assertThat(store.listUnsettledRemovals("acc_del")).isEmpty();
+        assertThat(store.readDeletionBacklog(Duration.ZERO).oldestRemovalAgeMs()).isZero();
 
         // 9. 全部角色清完 -> finishAccountDeletion 写回执并删账号行与渠道身份
+        store.upsertAccountChannelIdentity("acc_del", "wechat", "openid_del");
         long deletedAt = CLOCK.get();
         FinishDeletionOutcome done = store.finishAccountDeletion("acc_del");
         assertThat(done.done()).isTrue();
         assertThat(done.remainingRoles()).isZero();
         // 幂等重调
         assertThat(store.finishAccountDeletion("acc_del").done()).isTrue();
+        // 渠道身份（第三方 open_id）随账号删除；落在收尾之后的那次登录写入也补不回来
+        store.upsertAccountChannelIdentity("acc_del", "wechat", "openid_del");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM account_channel_identity", Integer.class)).isZero();
 
         // 10. 不建行读返回空（旧 access_token 不能复活已注销账号）；允许建行读创建新账号并带上次注销时刻
         assertThat(store.readAccountLifecycle("acc_del", false)).isEmpty();
@@ -225,7 +248,7 @@ class AccountComplianceStoreTest {
                     new ClassPathResource("db/role-pending-fence-fixture.sql")).execute(h2);
             try (var c = h2.getConnection(); var s = c.createStatement(); var rs = s.executeQuery("SELECT CURRENT_USER()")) {
                 if (!rs.next()) throw new java.sql.SQLException("缺主体");
-                com.game.common.player.RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), List.of(1), rs.getString(1));
+                com.game.common.player.RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), rs.getString(1));
             }
             h2Authority = new PlayerTradeStoreTest.H2Authority(h2);
             return h2Authority.normalSource();

@@ -19,7 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * 官方通行证（Casdoor）回调入口 {@code POST /internal/passport/events}（对齐主仓 {@code PassportEventController}）：
  * <ul>
- *   <li>未配 {@code game.gateway.passport.webhook-secret}（或 {@code passport.webhook-secret}）时恒回 404；已配但不足 32 字节拒启；</li>
+ *   <li>未配 {@code game.gateway.passport.webhook-secret}（环境变量 {@code GAME_GATEWAY_PASSPORT_WEBHOOK_SECRET}）时恒回 404；已配但不足 32 字节拒启；</li>
  *   <li>请求头 {@value #SECRET_HEADER} 按 SHA-256 摘要常量时间比较，不符回 401；</li>
  *   <li>鉴权通过后按 {@value #MAX_BODY_BYTES} 字节上限读取载荷，空或超限回 400；</li>
  *   <li>转发 {@link AccountLoginService#handlePassportEvent}：&ge; 0 回 200，-1 回 400，-2 或调用异常回 503（Casdoor 重投）。</li>
@@ -37,7 +37,7 @@ public class PassportEventController {
     private final byte[] secretDigest;
 
     public PassportEventController(AccountLoginService login,
-                                   @Value("${game.gateway.passport.webhook-secret:${passport.webhook-secret:}}") String secret) {
+                                   @Value("${game.gateway.passport.webhook-secret:}") String secret) {
         boolean enabled = secret != null && !secret.isBlank();
         if (enabled && secret.getBytes(StandardCharsets.UTF_8).length < MIN_SECRET_BYTES) {
             throw new IllegalStateException("passport webhook-secret must be at least " + MIN_SECRET_BYTES + " bytes");

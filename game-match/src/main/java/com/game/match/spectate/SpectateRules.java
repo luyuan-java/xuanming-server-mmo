@@ -5,14 +5,11 @@ import com.game.common.deadline.Deadline;
 import com.game.match.proto.BattlePlacement;
 import com.game.proto.match.BattleWatchSummary;
 import java.time.Duration;
-import java.util.HexFormat;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * 观战的纯函数（spectate-spec §4.1、§10.2）：建房窗口判定、列表条数收口、过期分界、落点 → 摘要、观战标记的编解码、索引成员的规范写法，
+ * 观战的纯函数（spectate-spec §4.1、§10.2）：建房窗口判定、列表条数收口、过期分界、落点 → 摘要、索引成员的规范写法，
  * 以及 163 / 开局清退 / 清退原因共用的小常量。不碰 Redis、不记指标、无状态；全部线程安全。
  */
 public final class SpectateRules {
@@ -30,11 +27,6 @@ public final class SpectateRules {
     public static final String REASON_CONCURRENT_QUEUE = "concurrent_queue";
     /** Add 的回包未知：按原件补取消，墓碑封闭先 Remove 后到的 Add。 */
     public static final String REASON_OUTCOME_UNKNOWN = "watch_outcome_unknown";
-
-    /** 标记值里 nonce 的长度：16 位小写十六进制（64 位随机数）。 */
-    public static final int NONCE_LENGTH = 16;
-
-    private static final HexFormat HEX = HexFormat.of();
 
     private SpectateRules() {
     }
@@ -91,7 +83,7 @@ public final class SpectateRules {
     }
 
     /**
-     * 过期分界：索引成员的分数（{@code created_at_ms}）<b>严格小于</b>它就是残留（那一场必已按 300 s 的期限收尾）。
+     * 过期分界：索引成员的分数（{@code created_at_ms}）<b>严格小于</b>它就是残留（那一场必已按期限收尾）。
      * = Redis 时间 − {@value MatchBudgets#SPECTATE_STALE_MS} ms。随机选场、列表、清扫同一个口径。
      */
     public static long staleCutoff(long redisNowMs) {
@@ -141,62 +133,6 @@ public final class SpectateRules {
         return id == 0 ? OptionalLong.empty() : OptionalLong.of(id);
     }
 
-    // ---------------------------------------------------------------- 观战标记
-
-    /**
-     * 一个观战标记的兼容摘要；新标记的完整恢复必须使用 LocalObserverOperation。
-     *
-     * @param battleId 这名玩家可能正在看的战斗（非 0）
-     * @param nonce    旧标记的随机串，或新原件的操作 UUID
-     */
-    public record Mark(long battleId, String nonce) {
-    }
-
-    /**
-     * 旧格式兼容工具：{@code "<battle_id 无符号十进制>:<nonce>"}，新写者使用 LocalObserverOperation.mark。带 nonce 是为了两件事：抢标记的脚本被 Redis 客户端重发时认得出自己写的值（不误报 16016）；
-     * 删标记按整串比较，两条并发 163 不会删掉对方刚抢到的标记（W3）。
-     *
-     * @throws IllegalArgumentException {@code battleId} 为 0，或 {@code nonce} 不是 {@link #newNonce} 的形状
-     */
-    public static String encodeMark(long battleId, String nonce) {
-        if (battleId == 0) {
-            throw new IllegalArgumentException("观战标记必须带 battle_id");
-        }
-        if (!validNonce(nonce)) {
-            throw new IllegalArgumentException("nonce 必须是 " + NONCE_LENGTH + " 位小写十六进制: " + nonce);
-        }
-        return member(battleId) + ":" + nonce;
-    }
-
-    /**
-     * 新原件与 {@link #encodeMark} 旧格式的兼容摘要解析。解析失败不能推断旧操作已经取消，
-     * 删除前必须按 LocalObserverOperation 的版本族规则保留未知或损坏的版本化原件。
-     */
-    public static Optional<Mark> decodeMark(String value) {
-        var original = LocalObserverOperation.decode(value);
-        if (original.isPresent()) {
-            return Optional.of(new Mark(original.get().battleId(), original.get().add().getSpectatorOperationId()));
-        }
-        if (value == null) {
-            return Optional.empty();
-        }
-        int colon = value.indexOf(':');
-        if (colon <= 0 || colon != value.lastIndexOf(':')) {
-            return Optional.empty();
-        }
-        long battleId = canonicalUnsigned(value.substring(0, colon));
-        String nonce = value.substring(colon + 1);
-        if (battleId == 0 || !validNonce(nonce)) {
-            return Optional.empty();
-        }
-        return Optional.of(new Mark(battleId, nonce));
-    }
-
-    /** 一个新的 nonce：{@value #NONCE_LENGTH} 位小写十六进制（64 位随机数；不要求密码学强度，只要求同一玩家的两次请求不撞）。 */
-    public static String newNonce() {
-        return HEX.toHexDigits(ThreadLocalRandom.current().nextLong());
-    }
-
     // ---------------------------------------------------------------- 预算（163 与开局清退共用的两步算术）
 
     /**
@@ -225,19 +161,6 @@ public final class SpectateRules {
     }
 
     // ---------------------------------------------------------------- 内部
-
-    private static boolean validNonce(String nonce) {
-        if (nonce == null || nonce.length() != NONCE_LENGTH) {
-            return false;
-        }
-        for (int i = 0; i < nonce.length(); i++) {
-            char c = nonce.charAt(i);
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-                return false;
-            }
-        }
-        return true;
-    }
 
     /** 规范的无符号 64 位十进制（只有 ASCII 数字、没有前导零、不溢出）的值；不是规范形、或值为 0 都返回 0。 */
     private static long canonicalUnsigned(String text) {

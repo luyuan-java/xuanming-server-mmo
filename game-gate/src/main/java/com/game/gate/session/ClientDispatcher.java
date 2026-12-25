@@ -5,7 +5,9 @@ import com.game.api.DubboGroups;
 import com.game.api.proto.AbandonedEnter;
 import com.game.api.proto.ClientCall;
 import com.game.api.proto.ClientForward;
+import com.game.api.proto.ClientForwardRetryLater;
 import com.game.api.proto.ClientReply;
+import com.game.api.proto.EnterGameWaiting;
 import com.game.api.proto.EnterScene;
 import com.game.api.proto.ExitGameReason;
 import com.game.api.proto.NodeLinkFrame;
@@ -33,14 +35,18 @@ import com.game.gate.metrics.GateMetrics.PushResult;
 import com.game.gate.metrics.GateMetrics.RedirectResult;
 import com.game.gate.metrics.GateMetrics.RedirectSource;
 import com.game.gate.metrics.GateMetrics.RequestResult;
+import com.game.gate.metrics.GateMetrics.SceneLaneEvent;
 import com.game.gate.metrics.GateMetrics.SceneTransferResult;
 import com.game.gate.session.ClientSession.BackendPending;
+import com.game.gate.session.ClientSession.EnterWait;
 import com.game.gate.session.ClientSession.PendingRequest;
 import com.game.proto.ClientRequest;
 import com.game.proto.ClientHeartbeatRequest;
 import com.game.proto.ClientHeartbeatResponse;
 import com.game.proto.ClientTokenVerifyRequest;
 import com.game.proto.ClientTokenVerifyResponse;
+import com.game.proto.EnterSceneC2SResponse;
+import com.game.proto.EnterSceneS2C;
 import com.game.proto.GameKickPlayerRequest;
 import com.game.proto.MessageContent;
 import com.game.proto.RedirectToGateNotify;
@@ -87,10 +93,11 @@ import org.slf4j.LoggerFactory;
  *   <li>后端（login 与 friend / match 等）调用失败或超时、热关停、会话后端 lane 满（1008）或排队超时：回带请求 id 的信封错误
  *       （与 C++ gate 路由 lane 同形，mmorpg client-request-ordering.md §4.7，2026-10-14 两版同批改），客户端按请求 id 当场对上失败；
  *       mmorpg 的 Go robot 同批改为读信封错误（以前只解 body，会把空 body 当成功）；</li>
+ *   <li>发往 scene 的请求每会话单飞，scene 说「没执行、稍后再投」的由 gate 重投（{@link SceneRequestLane}）；等不到应答回信封 1003；</li>
  *   <li>玩家不在场景、Java 版尚未实现的后端域：回带请求 id 的信封 1003（与 C++ {@code HandleTcpNodeMessage} 找不到场景节点、
  *       {@code HandleGrpcNodeMessage} 找不到业务节点时同形；2026-10-15 起由 23 {@code TipInfoMessage{1003}} 改为信封，
  *       mmorpg client-request-ordering.md O6「所有 gate 级失败回执都带请求 id」，两版同批）；不计非法包、不断连；</li>
- *   <li>战斗服务 {@code BattleClientPlayer} 的 12 个号（{@link MessageRoute#directOnly()}）：GM 闸之后当场回带请求 id 的信封 1003，
+ *   <li>战斗服务 {@code BattleClientPlayer} 的全部号（{@link MessageRoute#directOnly()}）：GM 闸之后当场回带请求 id 的信封 1003，
  *       不计非法包、不断连、不过热关停、不排在途请求之后（基线 {@code :937-950}；scene-battle-spec §2.5、§7.19，D12）；
  *       GM 闸拒绝同样回带请求 id 的信封 1006。两者 2026-10-15 起由 23 推送改为信封（mmorpg client-request-ordering.md O6，两版同批）；</li>
  *   <li>应答 {@code MessageContent.message_id} = 请求号、{@code id} = 请求 id；{@code error_message} 只在 tip≠0 时出现；</li>
@@ -116,6 +123,9 @@ public final class ClientDispatcher {
     private static final String LEAVE_GAME_METHOD = "ClientPlayerLogin.LeaveGame";
     /** RenewSession 在契约里的方法名（仅 gate 合成调用，不向客户端暴露）。 */
     private static final String RENEW_SESSION_METHOD = "ClientPlayerLogin.RenewSession";
+    /** 换图请求与「你已进入新场景」推送在契约里的方法名（{@link ClientSession#sceneId} 靠它们跟上换图）。 */
+    private static final String ENTER_SCENE_METHOD = "SceneSceneClientPlayer.EnterScene";
+    private static final String NOTIFY_ENTER_SCENE_METHOD = "SceneSceneClientPlayer.NotifyEnterScene";
     static final long DEFAULT_SESSION_RENEW_INITIAL_MS = TimeUnit.MINUTES.toMillis(10);
     static final long DEFAULT_SESSION_RENEW_RETRY_MS = TimeUnit.SECONDS.toMillis(30);
 
@@ -202,6 +212,8 @@ public final class ClientDispatcher {
     private final int redirectToGateMessageId;
     private final int kickPlayerMessageId;
     private final int renewSessionMessageId;
+    /** 0 = 路由表里没有（测试里手写的路由表不枚举）。 */
+    private final int notifyEnterSceneMessageId;
     private final ClientMessageService login;
     /** login 以外的客户端消息后端：Dubbo group（= 消息域）→ 服务（friend ……）。 */
     private final Map<String, ClientMessageService> backends;
@@ -294,6 +306,7 @@ public final class ClientDispatcher {
         // 战斗上行拒绝平时恒为 0：装配时把这几条时间序列先建出来（见 GateMetrics#registerRequest）。
         // 手写的路由表（测试里的 lambda）不枚举，all() 为空，什么也不建。
         int renewId = 0;
+        int enterNotifyId = 0;
         for (MessageRoute route : routes.all()) {
             if (route.directOnly()) {
                 metrics.registerRequest(route.domain(), route.method(), RequestResult.BATTLE_REJECTED);
@@ -301,8 +314,12 @@ public final class ClientDispatcher {
             if (RENEW_SESSION_METHOD.equals(route.method())) {
                 renewId = route.messageId();
             }
+            if (NOTIFY_ENTER_SCENE_METHOD.equals(route.method())) {
+                enterNotifyId = route.messageId();
+            }
         }
         this.renewSessionMessageId = renewId;
+        this.notifyEnterSceneMessageId = enterNotifyId;
     }
 
     /** 仅测试用：覆写会话首次续租与失败重试延迟。 */
@@ -375,6 +392,7 @@ public final class ClientDispatcher {
         }
         ClientSession s = opened.session();
         s.verified = true;
+        recordOrigin(s, request);
         s.ticketPlayerId = verdict.payload().getPlayerId();
         s.ticketTargetZoneId = verdict.payload().getTargetZoneId();
         s.ticketAccountDigest = verdict.payload().getAccountDigest();
@@ -506,6 +524,7 @@ public final class ClientDispatcher {
             return;
         }
         s.verified = true;
+        recordOrigin(s, request);
         // 只存不判（基线 DispatchTokenVerify :1092-1099）：gate 要到绑定会话才知道玩家，持票者是否就是进游戏的角色由 login 判（2011），
         // 在 gate 拒只会在 login 留下残留会话。普通登录令牌的 player_id 为 0
         s.ticketPlayerId = verdict.payload().getPlayerId();
@@ -514,6 +533,12 @@ public final class ClientDispatcher {
         s.cancelHandshakeTimeout();
         metrics.handshake(HandshakeResult.OK);
         sendVerified(s);
+    }
+
+    private static void recordOrigin(ClientSession s, ClientTokenVerifyRequest request) {
+        s.sourceAddress = ClientOrigin.publicAddress(s.channel().remoteAddress(),
+                s.channel().attr(com.game.net.client.WebSocketMuxHandler.FORWARDED_FOR).get());
+        s.deviceDigest = ClientOrigin.deviceDigest(request.getDeviceId());
     }
 
     private void sendVerified(ClientSession s) {
@@ -756,10 +781,12 @@ public final class ClientDispatcher {
         s.cancelRedirectLinger();
         // 后端 lane 的延后放行、会话续租与未成年人防沉迷截止定时器一并作废
         s.cancelBackendRelease();
+        s.cancelSceneLaneWake();
         s.cancelPlayDeadline();
         s.cancelSessionRenew();
+        s.cancelEnterWait();
         discardPending(s, RequestResult.DROPPED);
-        // 已重定向的会话没有场景绑定，这里什么也不发
+        // 跨 zone 重定向的会话没有场景绑定，这里什么也不发；排空迁移的还绑着场景，照普通断线发，玩家进断线保留等新连接
         ExitGameReason disconnectReason = s.leaveGameRequests > 0
                 ? ExitGameReason.EXIT_GAME_REASON_LOGOUT
                 : (s.exitSceneImmediatelyOnClose
@@ -789,9 +816,14 @@ public final class ClientDispatcher {
         switch (p.route().domain()) {
             case DOMAIN_LOGIN -> {
                 countRequest(p.route(), RequestResult.FORWARDED);
+                // 客户端自己又发了登录域请求（离开、重进、换角）：上一次进游戏不再替它等
+                s.cancelEnterWait();
                 callLogin(s, p.request());
             }
-            case DOMAIN_SCENE -> countRequest(p.route(), forwardToScene(s, p.request()));
+            case DOMAIN_SCENE -> {
+                s.sceneLane.submit(p.route(), p.request(), laneNowMs(), sceneLaneSender(s));
+                wakeSceneLane(s);
+            }
             default -> {
                 // Java 版尚未实现的后端域：与 C++ 找不到目标节点时同形。战斗服务 BattleClientPlayer 到不了这里：
                 // 它在 onRequest 的直连闸（route.directOnly()）当场被拒，不进待处理队列。
@@ -1029,9 +1061,14 @@ public final class ClientDispatcher {
         drainBackend(s);
     }
 
+    /** 转给 login：客户端刚发来的请求，或替它重发的 EnterGame（{@link #waitForOwnership}，只有这时 {@code enterWait} 非空）。 */
     private void callLogin(ClientSession s, ClientRequest request) {
+        SessionContext session = context(s);
+        if (s.enterWait != null) {
+            session = session.toBuilder().setWaitedOwnerEpoch(s.enterWait.heldOwnerEpoch()).build();
+        }
         ClientCall call = ClientCall.newBuilder()
-                .setSession(context(s))
+                .setSession(session)
                 .setMessageId(request.getMessageId())
                 .setBody(request.getBody())
                 .setRequestId(request.getId())
@@ -1087,7 +1124,22 @@ public final class ClientDispatcher {
             }
             return;
         }
-        if (error != null || reply == null) {
+        boolean answered = error == null && reply != null;
+        boolean resent = s.enterWait != null;
+        if (!answered || reply.getDirectivesList().stream().noneMatch(SessionDirective::hasEnterGameWaiting)) {
+            s.cancelEnterWait();
+        }
+        if (resent) {
+            // 替客户端重发的 EnterGame：它早已收到受理应答，这次的应答体不发给它。没有指令就是没进成（被拒，或调用失败），
+            // 与进场异步失败同形：推 23 {3023}，会话回到「已登录、未进游戏」
+            if (answered && reply.getDirectivesCount() > 0) {
+                applyDirectives(s, request, reply.getDirectivesList());
+            } else {
+                log.info("enter game failed while waiting to be let in session={} cause={}", sid(s),
+                        answered ? "refused by login" : rootCause(error).toString());
+                failEnter(s, TIP_ENTER_SCENE_FAILED);
+            }
+        } else if (!answered) {
             // 与后端失败同形:带请求 id 的信封 1003,客户端当场按请求 id 对上失败,不用等 15 s 超时。
             // 以前推 23 {1003} 不带 id(对齐 C++ 基线的失败桥);C++ 版 gate 路由 lane 起失败回执一律带 id,两版同批改
             // (mmorpg client-request-ordering.md §4.7)。
@@ -1097,7 +1149,7 @@ public final class ClientDispatcher {
             // 先回应答、再执行指令：登录期重定向（RedirectToGate）的 26 应答因此恒先于 124。
             // 已重定向之前转出、之后才回来的应答照常下发，其中的指令由 applyDirectives 一律忽略
             replyToClient(s, request, reply);
-            applyDirectives(s, reply.getDirectivesList());
+            applyDirectives(s, request, reply.getDirectivesList());
         }
         drain(s);
     }
@@ -1125,11 +1177,12 @@ public final class ClientDispatcher {
         s.send(out.build());
     }
 
-    private void applyDirectives(ClientSession s, List<SessionDirective> directives) {
+    /** @param request 产生这些指令的客户端请求；gate 自己发起的调用（会话续租）为 null */
+    private void applyDirectives(ClientSession s, ClientRequest request, List<SessionDirective> directives) {
         for (int i = 0; i < directives.size(); i++) {
             if (s.closing || s.redirected) {
                 // 会话已在关闭，或已重定向（之前的重定向帧 / 指令，或本应答里排在前面的 RedirectToGate）：余下的指令一律不再生效——
-                // 已重定向的会话没有场景绑定，UnbindPlayer / EnterScene 都不能再生效，CloseSession 由收口定时器覆盖（zone-travel-spec §5.7）
+                // 客户端正在换连接，UnbindPlayer / EnterScene 都不能再生效，CloseSession 由收口定时器覆盖（zone-travel-spec §5.7）
                 ignoreDirectives(s, directives.subList(i, directives.size()), s.closing ? "会话已在关闭" : "会话已重定向");
                 return;
             }
@@ -1140,9 +1193,44 @@ public final class ClientDispatcher {
                 case CLOSE_SESSION -> closeByServer(s, directive.getCloseSession().getTipId());
                 case UNBIND_PLAYER -> unbindPlayer(s);
                 case REDIRECT_TO_GATE -> redirectByLogin(s, directive.getRedirectToGate());
+                case ENTER_GAME_WAITING -> waitForOwnership(s, request, directive.getEnterGameWaiting());
                 case KIND_NOT_SET -> log.warn("login 下发了空会话指令 session={}", sid(s));
             }
         }
+    }
+
+    /**
+     * 进游戏已受理，角色的数据归属还在上一个写者手里，或 scene-manager 正在重启：隔一会儿把同一个请求重发给 login，直到进去、被拒，或等到了头
+     * （推 23 {3023}）。等待只占这个会话上的一个定时器，不占 login 的线程；会话还停在「已登录、未进游戏」，没有绑定玩家。
+     */
+    private void waitForOwnership(ClientSession s, ClientRequest request, EnterGameWaiting waiting) {
+        if (request == null) {
+            log.warn("login sent EnterGameWaiting outside an EnterGame reply, ignored session={}", sid(s));
+            return;
+        }
+        long now = nanoClock.getAsLong();
+        long delay = TimeUnit.MILLISECONDS.toNanos(Integer.toUnsignedLong(waiting.getRetryAfterMs()));
+        EnterWait before = s.enterWait;
+        long giveUpAt = before != null ? before.giveUpAtNanos()
+                : now + TimeUnit.MILLISECONDS.toNanos(Integer.toUnsignedLong(waiting.getGiveUpAfterMs()));
+        if (now + delay - giveUpAt > 0) {
+            log.warn("enter game gave up waiting session={} held_epoch={}", sid(s), waiting.getHeldOwnerEpoch());
+            s.cancelEnterWait();
+            failEnter(s, TIP_ENTER_SCENE_FAILED);
+            return;
+        }
+        if (before == null) {
+            log.info("enter game accepted, login asked to resend it later session={} held_epoch={} give_up_after_ms={}", sid(s),
+                    waiting.getHeldOwnerEpoch(), Integer.toUnsignedLong(waiting.getGiveUpAfterMs()));
+        }
+        int sessionId = s.sessionId();
+        s.waitToEnter(new EnterWait(request, waiting.getHeldOwnerEpoch(), giveUpAt), delay, () -> {
+            ClientSession current = registry.get(sessionId);
+            if (current != s || current.closed || current.closing || current.redirected || current.enterWait == null) {
+                return;
+            }
+            callLogin(current, current.enterWait.request());
+        });
     }
 
     private void applyBindAccount(ClientSession s, com.game.api.proto.BindAccount bind) {
@@ -1197,22 +1285,22 @@ public final class ClientDispatcher {
     }
 
     private void sendSessionRenew(ClientSession s, String expectedAccount) {
-        ClientCall call = ClientCall.newBuilder()
-                .setSession(context(s))
-                .setMessageId(renewSessionMessageId)
-                .setBody(com.google.protobuf.ByteString.EMPTY)
-                .setRequestId(0)
-                .build();
+        callLoginForGate(s, renewSessionMessageId)
+                .whenComplete((reply, error) -> s.execute(() -> onSessionRenewCompleted(s, expectedAccount, reply, error)));
+    }
+
+    /**
+     * gate 自己替会话发起的 login 调用（会话续租、排空迁移要票）：请求体为空、请求号 0，不占会话队列，也不算客户端请求。
+     * 会话线程上调；应答在 Dubbo 线程上到，由调用方投递回会话线程。
+     */
+    CompletableFuture<ClientReply> callLoginForGate(ClientSession s, int messageId) {
         CompletableFuture<ClientReply> future;
         try {
-            future = login.handle(call);
+            future = login.handle(ClientCall.newBuilder().setSession(context(s)).setMessageId(messageId).build());
         } catch (RuntimeException e) {
             future = CompletableFuture.failedFuture(e);
         }
-        if (future == null) {
-            future = CompletableFuture.failedFuture(new IllegalStateException("login RenewSession 返回 null future"));
-        }
-        future.whenComplete((reply, error) -> s.execute(() -> onSessionRenewCompleted(s, expectedAccount, reply, error)));
+        return future != null ? future : CompletableFuture.failedFuture(new IllegalStateException("login returned a null future"));
     }
 
     private void onSessionRenewCompleted(ClientSession s, String expectedAccount, ClientReply reply, Throwable error) {
@@ -1226,7 +1314,7 @@ public final class ClientDispatcher {
             return;
         }
         if (!reply.getDirectivesList().isEmpty()) {
-            applyDirectives(s, reply.getDirectivesList());
+            applyDirectives(s, null, reply.getDirectivesList());
         }
         if (s.closed || s.closing || s.redirected || !expectedAccount.equals(s.account)) {
             return;
@@ -1304,6 +1392,7 @@ public final class ClientDispatcher {
         s.loginGeneration = enter.getOwnerEpoch();
         s.ownerAccount = s.account;
         s.sceneNodeId = enter.getSceneNodeId();
+        s.sceneId = enter.getSceneId();
         s.scenePlayerId = enter.getPlayerId();
         s.sceneOwnerEpoch = enter.getOwnerEpoch();
         s.sceneMinorPlayDeadlineMs = enter.getMinorPlayDeadlineMs();
@@ -1349,15 +1438,9 @@ public final class ClientDispatcher {
     private void closeByServer(ClientSession s, int tipId) {
         log.info("login 指示关闭会话 session={} tip={} redirected={}", sid(s), tipId, s.redirected);
         metrics.disconnected(DisconnectReason.SERVER_DIRECTIVE);
-        boolean alreadyRedirected = s.redirected;
         s.closing = true;
         s.exitSceneImmediatelyOnClose = true;
         discardPending(s, RequestResult.DROPPED);
-        if (alreadyRedirected) {
-            // 推过 124 的迁移/重定向会话被踢时不推「账号在别处登录」、直接静默关闭
-            s.close();
-            return;
-        }
         if (isImmediateKickWithReason(tipId) && kickPlayerMessageId > 0) {
             s.sendThenClose(kickPlayer(tipId));
         } else if (tipId != 0) {
@@ -1384,76 +1467,52 @@ public final class ClientDispatcher {
         log.info("会话离开游戏 session={} player_id={} scene_node_id={}", sid(s), playerId, sceneNodeId);
     }
 
-    /** 转给会话所在的 scene；返回这个请求在 gate 的去向（记指标用）。 */
-    private RequestResult forwardToScene(ClientSession s, ClientRequest request) {
-        if (s.sceneNodeId == 0) {
-            // 与 C++ HandleTcpNodeMessage 找不到场景节点时同形：回带请求 id 的信封 1003（2026-10-15 起，原为 23 {1003}；
-            // mmorpg client-request-ordering.md O6，两版同批）。没有发出，客户端重试安全；应答类型为 Empty 的号同样回。
-            s.send(envelopeError(request, TIP_SERVICE_UNAVAILABLE));
-            return RequestResult.NOT_IN_SCENE;
-        }
-        ClientForward forward = ClientForward.newBuilder()
-                .setSessionId(s.sessionId())
-                .setPlayerId(s.scenePlayerId)
-                .setMessageId(request.getMessageId())
-                .setBody(request.getBody())
-                .setRequestId(request.getId())
-                .build();
-        long gen = links.send(s.sceneNodeId, s.sceneLinkGen, NodeLinkFrame.newBuilder().setClientForward(forward).build());
-        if (gen == 0) {
-            // 链路层没受理这一帧（确定未发出）：回带请求 id 的信封 1003，客户端当场按请求 id 对上失败、重试安全。
-            // 以前什么都不回，客户端只能等自己的 15 s 超时；对齐 mmorpg HandleTcpNodeMessage 的「RpcClient 未挂」
-            // （client-request-ordering.md O6，2026-10-15）。应答类型为 Empty 的号同样回。
-            s.send(envelopeError(request, TIP_SERVICE_UNAVAILABLE));
-            return RequestResult.LINK_UNAVAILABLE;
-        }
-        return RequestResult.FORWARDED;
+    // ================================================================ 发往 scene 的请求队列（SceneRequestLane）
+
+    private long laneNowMs() {
+        return TimeUnit.NANOSECONDS.toMillis(nanoClock.getAsLong());
     }
 
-    // ================================================================ scene 链路事件（已由 SceneEventRouter 投递到会话线程）
+    /** 场景车道动过之后：还有在途或等重投的，就挂一次到点检查。 */
+    private void wakeSceneLane(ClientSession s) {
+        long dueAtMs = s.sceneLane.nextDueMs();
+        if (dueAtMs != SceneRequestLane.NOTHING_DUE) {
+            s.wakeSceneLaneBy(dueAtMs, laneNowMs(), () -> tickSceneLane(s));
+        }
+    }
 
-    public void onToClient(ClientSession s, int sceneNodeId, long linkGen, MessageContent content) {
+    private void tickSceneLane(ClientSession s) {
         if (s.closing || s.closed) {
             return;
         }
-        if (!s.boundTo(sceneNodeId, linkGen)) {
-            log.debug("丢弃不属于会话当前场景链路的下行 session={} node={} gen={} message_id={}",
-                    sid(s), sceneNodeId, linkGen, content.getMessageId());
-            return;
-        }
-        s.send(content);
-        if (content.getId() != 0L) {
-            s.sceneLane.onResponse(content.getId(), clock.millis(), sceneLaneSender(s));
-        }
+        s.sceneLane.tick(laneNowMs(), sceneLaneSender(s));
+        wakeSceneLane(s);
     }
 
-    /** 场景 lane 确定未执行（会话未载入或交接冻结）：放回队头等待 >=200ms 重投，或超 2000ms 回 1003。 */
-    public void onClientForwardRetryLater(ClientSession s, int sceneNodeId, long linkGen,
-                                          com.game.api.proto.ClientForwardRetryLater retryLater) {
-        if (s.closing || s.closed || !s.boundTo(sceneNodeId, linkGen)) {
+    /** 这条链路上的在途请求再也等不到应答（链路断了，或跟着没送出去的进场帧一起作废）：当场回 1003，接着发下一条。 */
+    private void loseSceneRequest(ClientSession s, int sceneNodeId, long linkGen) {
+        if (s.closing || s.closed) {
             return;
         }
-        long nowMs = clock.millis();
-        SceneRequestLane.Sender sender = sceneLaneSender(s);
-        s.sceneLane.onRetryLater(retryLater.getRequestId(), nowMs, sender);
-        if (s.sceneLane.isHoldingForRetry()) {
-            long delayMs = Math.max(1L, s.sceneLane.retryNotBeforeMs() - nowMs);
-            try {
-                s.channel().eventLoop().schedule(
-                        () -> s.sceneLane.tick(clock.millis(), sceneLaneSender(s)),
-                        delayMs, TimeUnit.MILLISECONDS);
-            } catch (RejectedExecutionException ignored) {
-                s.sceneLane.clearOnDisconnect(sender);
-            }
-        }
+        s.sceneLane.onLinkLost(sceneNodeId, linkGen, laneNowMs(), sceneLaneSender(s));
+        wakeSceneLane(s);
     }
 
+    /**
+     * 没有场景、链路不受理这一帧时确定没有发出：车道当场回带请求 id 的信封 1003，客户端重试安全；应答类型为 Empty 的号同样回
+     * （与 C++ {@code HandleTcpNodeMessage} 找不到场景节点 / RpcClient 未挂同形；mmorpg client-request-ordering.md O6，两版同批）。
+     */
     private SceneRequestLane.Sender sceneLaneSender(ClientSession s) {
         return new SceneRequestLane.Sender() {
             @Override
-            public boolean sendToScene(ClientRequest request, boolean receivedOnPreviousRoute) {
+            public SceneRequestLane.RouteKey currentRoute() {
+                return new SceneRequestLane.RouteKey(s.sceneNodeId, s.sceneLinkGen, s.sceneId);
+            }
+
+            @Override
+            public RequestResult sendToScene(ClientRequest request, boolean receivedOnPreviousRoute) {
                 if (s.sceneNodeId == 0) {
-                    return false;
+                    return RequestResult.NOT_IN_SCENE;
                 }
                 ClientForward forward = ClientForward.newBuilder()
                         .setSessionId(s.sessionId())
@@ -1463,8 +1522,9 @@ public final class ClientDispatcher {
                         .setRequestId(request.getId())
                         .setReceivedOnPreviousRoute(receivedOnPreviousRoute)
                         .build();
-                return links.send(s.sceneNodeId, s.sceneLinkGen,
-                        NodeLinkFrame.newBuilder().setClientForward(forward).build()) != 0;
+                long gen = links.send(s.sceneNodeId, s.sceneLinkGen,
+                        NodeLinkFrame.newBuilder().setClientForward(forward).build());
+                return gen == 0 ? RequestResult.LINK_UNAVAILABLE : RequestResult.FORWARDED;
             }
 
             @Override
@@ -1473,10 +1533,88 @@ public final class ClientDispatcher {
             }
 
             @Override
-            public SceneRequestLane.RouteKey currentRoute() {
-                return new SceneRequestLane.RouteKey(s.sceneNodeId, s.sceneLinkGen, 0L);
+            public void count(MessageRoute route, RequestResult result) {
+                countRequest(route, result);
+            }
+
+            @Override
+            public void event(SceneLaneEvent event) {
+                metrics.sceneLane(event);
             }
         };
+    }
+
+    // ================================================================ scene 链路事件（已由 SceneEventRouter 投递到会话线程）
+
+    public void onToClient(ClientSession s, int sceneNodeId, long linkGen, MessageContent content) {
+        if (s.closing || s.closed) {
+            return;
+        }
+        if (content.getId() != 0L) {
+            onSceneReply(s, sceneNodeId, linkGen, content);
+            return;
+        }
+        if (!s.boundTo(sceneNodeId, linkGen)) {
+            log.debug("丢弃不属于会话当前场景链路的下行 session={} node={} gen={} message_id={}",
+                    sid(s), sceneNodeId, linkGen, content.getMessageId());
+            return;
+        }
+        if (notifyEnterSceneMessageId != 0 && content.getMessageId() == notifyEnterSceneMessageId) {
+            s.sceneId = enteredSceneId(content);
+        }
+        s.send(content);
+    }
+
+    /**
+     * 场景请求的应答：按这条请求<b>发出时</b>的链路认领，不看会话现在绑在哪——换节点时，源节点对在途请求的应答会在改绑之后才到，
+     * 按当前绑定判就会丢掉它，客户端白等一次、后面的请求也被堵到在途超时。认领不到的是迟到的（已按超时回过 1003），丢弃。
+     */
+    private void onSceneReply(ClientSession s, int sceneNodeId, long linkGen, MessageContent content) {
+        MessageRoute answered = s.sceneLane.takeAnswered(sceneNodeId, linkGen, content.getId());
+        if (answered == null) {
+            log.debug("dropping a scene reply that matches no request in flight session={} node={} gen={} message_id={} request_id={}",
+                    sid(s), sceneNodeId, linkGen, content.getMessageId(), content.getId());
+            metrics.sceneLane(SceneLaneEvent.LATE_DROPPED);
+            return;
+        }
+        if (ENTER_SCENE_METHOD.equals(answered.method()) && s.boundTo(sceneNodeId, linkGen) && sceneSwitched(content)) {
+            // scene 回完这条就在同一轮里换场景，79 紧跟在后面。排在它后面的请求马上会发出去，那时玩家已不在原来的场景
+            s.sceneId = 0;
+        }
+        s.send(content);
+        tickSceneLane(s);
+    }
+
+    private static boolean sceneSwitched(MessageContent reply) {
+        if (reply.hasErrorMessage()) {
+            return false;
+        }
+        try {
+            return EnterSceneC2SResponse.parseFrom(reply.getSerializedMessage()).getErrorMessage().getId() == 0;
+        } catch (InvalidProtocolBufferException e) {
+            return false;
+        }
+    }
+
+    /** 79 里的场景实例号；解析不了按「不知道」（0）处理，消息照常下发。 */
+    private static long enteredSceneId(MessageContent notify) {
+        try {
+            return EnterSceneS2C.parseFrom(notify.getSerializedMessage()).getSceneInfo().getSceneId();
+        } catch (InvalidProtocolBufferException e) {
+            return 0;
+        }
+    }
+
+    /** scene 确定没有执行这条请求（玩家还没装载好，或正在交给别的节点）：由车道稍后重投。认领口径同 {@link #onSceneReply}。 */
+    public void onClientForwardRetryLater(ClientSession s, int sceneNodeId, long linkGen, ClientForwardRetryLater retryLater) {
+        if (s.closing || s.closed) {
+            return;
+        }
+        if (!s.sceneLane.onRetryLater(sceneNodeId, linkGen, retryLater.getRequestId(), laneNowMs(), sceneLaneSender(s))) {
+            metrics.sceneLane(SceneLaneEvent.LATE_DROPPED);
+            return;
+        }
+        wakeSceneLane(s);
     }
 
     /**
@@ -1533,15 +1671,12 @@ public final class ClientDispatcher {
     }
 
     /**
-     * 兼容不可重试的未送达回报（如排队溢出）：告诉 login 释放原 E；不要求会话仍在（G10）。
-     * 生产临时故障经带 EnterFailure 的重载，在固定原身份与预算内补发；同 E 的旧尝试回调不能释放新尝试。
-     * 不可重试时普通进场回到未进游戏；交出进场推 23 {3023} 后断开。补发预算耗尽则两者均关闭。
+     * 进场帧确定没送到。临时故障在固定原身份与预算内补发；同 E 的旧尝试回调不能释放新尝试。
+     * 不可重试（如排队溢出）时告诉 login 释放原 E，不要求会话仍在（G10）：普通进场回到未进游戏，交出进场推 23 {3023} 后断开。
+     * 补发预算耗尽则两者均关闭。
      */
-    public void onEnterUndeliverable(ClientSession s, int sceneNodeId, long linkGen, PlayerEnter enter) {
-        onEnterUndeliverable(s, sceneNodeId, linkGen, enter, EnterFailure.PERMANENT);
-    }
-
     public void onEnterUndeliverable(ClientSession s, int sceneNodeId, long linkGen, PlayerEnter enter, EnterFailure failure) {
+        loseSceneRequest(s, sceneNodeId, linkGen);
         PendingSceneEntry pending = s.pendingSceneEntry;
         if (pending != null && pending.enter.getPlayerId() == enter.getPlayerId()
                 && pending.enter.getOwnerEpoch() == enter.getOwnerEpoch() && !pending.matches(sceneNodeId, linkGen, enter)) {
@@ -1684,6 +1819,7 @@ public final class ClientDispatcher {
         int targetNode = transfer.getTargetSceneNodeId();
         s.sceneNodeId = targetNode;
         s.sceneLinkGen = 0;
+        s.sceneId = transfer.getTargetSceneId();
         s.sceneOwnerEpoch = transfer.getToEpoch();
         s.transferEntering = true;
         metrics.sceneTransfer(SceneTransferResult.REBOUND);
@@ -1841,8 +1977,26 @@ public final class ClientDispatcher {
     }
 
     /**
+     * 排空迁移（{@link GateDrainMigrator}）：推 124 请客户端改连同区的另一台 gate。与跨 zone 的两种不同，这里<b>不解绑场景</b>：
+     * 旧连接断开时照常发 PlayerLeave，玩家进断线保留；新连接进游戏时按平常的重连回到原来的场景。会话线程上调。
+     *
+     * @return false = 票据内容不完整，什么也没做（会话照常留在本 gate）
+     */
+    boolean redirectForDrain(ClientSession s, ZoneRedirect redirect) {
+        if (invalidRedirect(redirect) != null) {
+            log.error("login returned an unusable gate migration ticket session={} gate={}:{} payload={}B signature={}B", sid(s),
+                    redirect.getGateHost(), Integer.toUnsignedString(redirect.getGatePort()), redirect.getTokenPayload().size(),
+                    redirect.getTokenSignature().size());
+            metrics.redirect(RedirectSource.DRAIN, RedirectResult.INVALID);
+            return false;
+        }
+        enterRedirected(s, RedirectSource.DRAIN, redirect);
+        return true;
+    }
+
+    /**
      * 会话转入已重定向：排队中的请求逐条回带请求 id 的信封 1003（计 {@code redirected}，{@link #failQueuedOnRedirect}）→ 推 124 → 挂收口定时器。
-     * 调用方已解绑场景（或会话本就不在场景里）。在途的 login / 后端调用不撤：它们的应答回来照常下发、指令忽略。
+     * 跨 zone 的两种由调用方先解绑场景（或会话本就不在场景里），排空迁移留着绑定。在途的 login / 后端调用不撤：它们的应答回来照常下发、指令忽略。
      */
     private void enterRedirected(ClientSession s, RedirectSource source, ZoneRedirect redirect) {
         s.redirected = true;
@@ -1981,12 +2135,13 @@ public final class ClientDispatcher {
         return !s.closed && !s.closing && s.presenceOnline && playerId != 0 && s.scenePlayerId == playerId;
     }
 
-    public void onSceneLinkDown(ClientSession s, int sceneNodeId, long linkGen) {
-        onSceneLinkDown(s, sceneNodeId, linkGen, false);
-    }
 
     public void onSceneLinkDown(ClientSession s, int sceneNodeId, long linkGen, boolean superseded) {
-        if (s.closed || !s.boundTo(sceneNodeId, linkGen)) {
+        if (s.closed) {
+            return;
+        }
+        if (!s.boundTo(sceneNodeId, linkGen)) {
+            loseSceneRequest(s, sceneNodeId, linkGen); // 会话已换到别的节点，但旧节点上可能还有一条在途
             return;
         }
         if (s.pendingSceneEntry != null && s.pendingSceneEntry.knownUnsent
@@ -2022,6 +2177,8 @@ public final class ClientDispatcher {
     }
 
     private void leaveScene(ClientSession s, boolean voluntary, boolean immediateExit, ExitGameReason reason) {
+        int sceneNodeId = s.sceneNodeId;
+        long linkGen = s.sceneLinkGen;
         PendingSceneEntry pending = s.pendingSceneEntry;
         if (pending != null) {
             boolean cancelled = pending.knownUnsent || links.cancelQueuedEnter(pending.nodeId, pending.generation, pending.enter);
@@ -2030,6 +2187,7 @@ public final class ClientDispatcher {
                 metrics.entryRetry(GateMetrics.EntryRetryOutcome.CANCELLED);
                 abandonEnter(s, pending.enter.getPlayerId(), pending.enter.getOwnerEpoch(), "客户端离开，撤销尚未发送的进场");
                 unbindScene(s);
+                loseSceneRequest(s, sceneNodeId, linkGen); // 排在进场帧后面的请求帧一起撤掉了
                 return;
             }
         }
@@ -2044,8 +2202,10 @@ public final class ClientDispatcher {
         if (immediateExit) {
             leave.setImmediateExit(true);
         }
-        links.send(s.sceneNodeId, s.sceneLinkGen, NodeLinkFrame.newBuilder().setPlayerLeave(leave).build());
+        links.send(sceneNodeId, linkGen, NodeLinkFrame.newBuilder().setPlayerLeave(leave).build());
         unbindScene(s);
+        // 玩家离开之后 scene 不保证再回在途那条（延迟应答会作废）：当场了结，不让它堵住同一连接上的下一次进游戏；之后才到的应答丢弃
+        loseSceneRequest(s, sceneNodeId, linkGen);
     }
 
     /** 解绑场景：场景绑定结束的唯一出口，在线目录同时撤销（离场、进场失败、被踢、链路断开、断线都经过这里）。 */
@@ -2059,6 +2219,7 @@ public final class ClientDispatcher {
         }
         s.sceneNodeId = 0;
         s.sceneLinkGen = 0;
+        s.sceneId = 0;
         s.scenePlayerId = 0;
         s.sceneOwnerEpoch = 0;
         s.sceneMinorPlayDeadlineMs = 0;
@@ -2157,6 +2318,7 @@ public final class ClientDispatcher {
         if (cancelled) {
             metrics.entryRetry(GateMetrics.EntryRetryOutcome.CANCELLED);
             abandonEnter(s, pending.enter.getPlayerId(), pending.enter.getOwnerEpoch(), "原进场身份已被会话替换");
+            loseSceneRequest(s, pending.nodeId, pending.generation);
         }
     }
 
@@ -2271,7 +2433,8 @@ public final class ClientDispatcher {
                 .setAccount(s.playerId != 0 ? s.ownerAccount : s.account)
                 .setPlayerId(s.playerId)
                 .setOwnerRevision(s.ownerRevision)
-                .setClientIp(s.clientIp())
+                .setClientIp(s.sourceAddress)
+                .setClientDeviceDigest(s.deviceDigest)
                 .setTicketPlayerId(s.ticketPlayerId)
                 .setTicketTargetZoneId(s.ticketTargetZoneId)
                 .setReleaseTrack(identity.releaseTrack().value());
@@ -2338,10 +2501,11 @@ public final class ClientDispatcher {
     }
 
     /**
-     * 丢弃还没处理的排队请求（login / scene 的会话队列与会话后端 lane），逐个计去向（每个请求在 gate 只计一次）。
+     * 丢弃还没处理的排队请求（login / scene 的会话队列、场景车道与会话后端 lane），逐个计去向（每个请求在 gate 只计一次）。
      * 只用于会话关闭（计 {@code dropped}）：连接已断或正要关，不再回执。转入已重定向见 {@link #failQueuedOnRedirect}。
      */
     private void discardPending(ClientSession s, RequestResult result) {
+        s.sceneLane.discard(result, sceneLaneSender(s));
         for (PendingRequest p : s.pending) {
             countRequest(p.route(), result);
         }

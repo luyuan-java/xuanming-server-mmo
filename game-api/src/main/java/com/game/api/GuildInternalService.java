@@ -27,9 +27,11 @@ public interface GuildInternalService {
 
     /**
      * 账号注销删角后的帮会收尾清理（幂等）：普通成员删行，帮主自动让位（职位→累计帮贡→入帮时间→ID）或独人解散（清帮战灵脉与守旗阵），
-     * 并删申请、帮战个人数据与状态行；提交后异步清缓存、解散摘榜并推帮众。返回 true 表示已清理完成（含不在帮）。
+     * 并删申请、帮战个人数据与状态行；提交后异步清缓存、解散摘榜并推帮众。可以分批，一批一个事务。
+     *
+     * @return true 已经没有剩（含不在帮）；false 这一批提交了、还有剩，调用方接着调。清不下去以异常完成，调用方下一轮再来
      */
     default CompletableFuture<Boolean> purgeRemovedRole(long playerId) {
-        return CompletableFuture.completedFuture(true);
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("guild role purge is not implemented by this provider"));
     }
 }

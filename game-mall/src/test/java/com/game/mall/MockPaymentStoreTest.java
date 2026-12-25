@@ -302,26 +302,6 @@ class MockPaymentStoreTest {
         }
     }
 
-    @Test void V3升级同一V4结构且保留冻结订单与预占_缺mock表拒启动() throws Exception {
-        try (var f = fixture()) {
-            f.sku(1, 5, 125);
-            var order = f.store.create("1", new MallApi.CreateOrder("mock-migration-order", 1, 2, "fixture-account", "1"));
-            var grant = f.jdbc.queryForMap("SELECT * FROM commerce_order_grant WHERE order_sn=?", order.orderId());
-            // 本例尚无退款数据，退回V3形状；不操作任何既有共享库。
-            f.schemaJdbc.execute("DROP TABLE commerce_mock_transaction");
-            f.schemaJdbc.execute("DROP TABLE commerce_refund_intent");
-            f.schemaJdbc.execute("CREATE TABLE commerce_refund_intent(channel VARBINARY(32) NOT NULL,transaction_id VARBINARY(128) NOT NULL,order_sn VARCHAR(36) NOT NULL,source VARCHAR(24) NOT NULL,status VARCHAR(24) NOT NULL,close_reason VARCHAR(64) NULL,PRIMARY KEY(channel,transaction_id))");
-            assertThrows(Exception.class, () -> new MallSchemaVerifier(f.source, f.props).verify());
-            f.migrate("db/migration/V4__mock_payment.sql");
-            new MallSchemaVerifier(f.source, f.props).verify();
-            assertEquals(order, f.store.get("1", new MallApi.OwnedOrder(order.orderId(), "fixture-account", "1")));
-            assertEquals(grant, f.jdbc.queryForMap("SELECT * FROM commerce_order_grant WHERE order_sn=?", order.orderId()));
-            assertEquals(5, f.value("pms_sku_stock", "stock"));
-            assertEquals(2, f.value("pms_sku_stock", "lock_stock"));
-            assertEquals(0, f.count("commerce_mock_transaction"));
-        }
-    }
-
     private static MockPaymentTestDatabase fixture() {
         return new MockPaymentTestDatabase();
     }
@@ -336,7 +316,7 @@ class MockPaymentStoreTest {
     }
     private static MallProperties properties(boolean enabled, Set<String> channels) {
         return new MallProperties(false, MallTestDatabase.GATEWAY_KEY, MallTestDatabase.PAYMENT_KEY,
-                null, null, null, null, null, enabled, channels);
+                null, null, null, null, null, enabled, channels, false);
     }
     private static byte[] ascii(String value) { return value.getBytes(StandardCharsets.US_ASCII); }
     private static void rejects(int status, Executable action) { assertEquals(status, assertThrows(MallException.class, action).status()); }

@@ -1,10 +1,14 @@
 package com.game.data.rollback;
 
 import com.game.data.snapshot.ItemInstanceDiff;
+import com.game.data.snapshot.LedgerDiff;
 import com.game.data.store.PersistedPlayer;
 import com.game.data.store.PlayerSnapshotEntry;
+import com.game.player.store.inbox.InboxLedgerRules;
 import com.game.player.store.state.BagItemState;
 import com.game.player.store.state.CurrencyState;
+import com.game.player.store.state.InboxDomainCursorState;
+import com.game.player.store.state.InboxLedgerState;
 import com.game.player.store.state.PlayerState;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -24,11 +28,15 @@ import java.util.TreeSet;
  *
  * <ul>
  *   <li><b>FULL</b>：等级 / 场景 / 坐标取快照值；{@code player_state} 整份换成快照内容（包括新版本写下、本版本不认识的字段；快照之后新增的段被清掉，
- *       修 H5）。<b>例外</b>：{@code currency.blocked_types}（GM 封禁获取的币种）保留现档值——处罚状态不是资产，回档不解除处罚（D6）。
- *       现档损坏时（FULL 正是修复手段，允许）封禁名单无从保留，取快照值并记进明细。</li>
+ *       修 H5）。<b>例外</b>：{@code currency.blocked_types}（GM 封禁获取的币种）、{@link RollbackSection#KEPT_FIELDS}（物品获取封锁）
+ *       与收件箱账本里的处置域保留现档值——处罚不是资产，回档不解除处罚（D6）。现档损坏时（FULL 正是修复手段，允许）无从保留，取快照值并记进明细。</li>
  *   <li><b>SECTIONS</b>：以现档为底（现档里不认识的字段保留），只把选中的段换成快照里的；快照没有这段就清掉。现档损坏 → {@link StateInvalidException}。
  *       选了 {@code assets} 而快照与现档的顶层未知字段不同 → {@link UnknownSectionsException}（不认识的段可能是新账本，不能留在快照之后）。</li>
  * </ul>
+ *
+ * <p><b>收件箱账本</b>（{@code inbox_ledger}）逐域跟着效果走，两种恢复同理：处置域的效果留现档，水位也留；其余域（战斗结算、赠礼）的效果随资产退回，
+ * 水位也回到快照——水位留在快照之后，没来得及确认的条目重投时会被当成「已执行过」直接确认掉，东西就没了。回到快照之后，没确认的重投、
+ * 相对快照恰好一次；已确认的不会再投，逐域列在明细 {@code inboxDecidedAfterSnapshot}，由运维核对补发。
  */
 public final class RestoreBuilder {
 
@@ -146,12 +154,7 @@ public final class RestoreBuilder {
         if (full) {
             PlayerState.Builder b = snap.toBuilder();
             if (currentValid) {
-                b.getCurrencyBuilder().clearBlockedTypes().addAllBlockedTypes(cur.getCurrency().getBlockedTypesList());
-                // 快照里本没有货币段、现档也没有封禁：不凭空造出一个空的货币段
-                if (!snap.hasCurrency() && cur.getCurrency().getBlockedTypesCount() == 0) {
-                    b.clearCurrency();
-                }
-                detail.put("blockedTypesKept", cur.getCurrency().getBlockedTypesList());
+                keepSanctions(b, cur, detail);
             } else {
                 detail.put("currentStateInvalid", true);
                 detail.put("blockedTypesFromSnapshot", snap.getCurrency().getBlockedTypesList());
@@ -169,11 +172,7 @@ public final class RestoreBuilder {
                 for (int field : RollbackSection.ASSET_FIELDS) {
                     copyField(b, snap, field);
                 }
-                // 封禁名单保留现档值（D6）
-                if (b.hasCurrency() || cur.getCurrency().getBlockedTypesCount() > 0) {
-                    b.getCurrencyBuilder().clearBlockedTypes().addAllBlockedTypes(cur.getCurrency().getBlockedTypesList());
-                }
-                detail.put("blockedTypesKept", cur.getCurrency().getBlockedTypesList());
+                keepSanctions(b, cur, detail);
             }
             restored = b.build();
         }
@@ -193,6 +192,12 @@ public final class RestoreBuilder {
         List<CurrencyChange> currency = new ArrayList<>();
         List<ItemChange> items = new ArrayList<>();
         if (assets && currentValid) {
+            Map<String, List<String>> decided = new LinkedHashMap<>();
+            for (LedgerDiff.InboxRow row : LedgerDiff.compare(snap, cur).inbox()) {
+                decided.put(Integer.toUnsignedString(row.domain()), List.of(Long.toUnsignedString(row.after()),
+                        Long.toUnsignedString(row.through())));
+            }
+            detail.put("inboxDecidedAfterSnapshot", decided);
             currency = currencyChanges(cur.getCurrency(), restored.getCurrency());
             items = itemChanges(cur, restored);
             List<Map<String, Object>> cv = new ArrayList<>();
@@ -225,11 +230,42 @@ public final class RestoreBuilder {
         return new Restored(restored, level, sceneConfigId, x, y, z, assets, currentValid, currency, items, detail);
     }
 
-    /** 快照有这段就整段换上，没有就清掉。 */
-    private static void copyField(PlayerState.Builder b, PlayerState snap, int number) {
+    /** 资产已换成快照的 {@code b}：把处罚放回现档值（D6）——封禁币种、物品获取封锁，以及执行出这两样的收件箱处置域的水位。 */
+    private static void keepSanctions(PlayerState.Builder b, PlayerState cur, Map<String, Object> detail) {
+        for (int field : RollbackSection.KEPT_FIELDS) {
+            copyField(b, cur, field);
+        }
+        List<Integer> blockedTypes = cur.getCurrency().getBlockedTypesList();
+        // 快照里本没有货币段、现档也没有封禁：不凭空造出一个空的货币段
+        if (b.hasCurrency() || !blockedTypes.isEmpty()) {
+            b.getCurrencyBuilder().clearBlockedTypes().addAllBlockedTypes(blockedTypes);
+        }
+        detail.put("blockedTypesKept", blockedTypes);
+        InboxLedgerState ledger = cur.getInboxLedger();
+        if (InboxLedgerRules.validate(ledger, false) != null) {
+            return; // 现档账本损坏、没有可信的水位可留：整本用快照的，顺带修好（重做一遍封禁的结果相同）
+        }
+        if (InboxLedgerRules.validate(b.getInboxLedger(), false) != null) {
+            b.setInboxLedger(ledger); // 快照账本损坏、没有水位可退：整本留现档（差集已判不可证明，运维接受了才会写）
+            return;
+        }
+        List<InboxDomainCursorState> cursors = new ArrayList<>();
+        b.getInboxLedger().getCursorsList().stream().filter(c -> !LedgerDiff.inboxEffectsKept(c.getDomain())).forEach(cursors::add);
+        ledger.getCursorsList().stream().filter(c -> LedgerDiff.inboxEffectsKept(c.getDomain())).forEach(cursors::add);
+        cursors.sort((x, y) -> Integer.compareUnsigned(x.getDomain(), y.getDomain())); // 与 scene 写出的次序一致
+        InboxLedgerState merged = b.getInboxLedger().toBuilder().clearCursors().addAllCursors(cursors).build();
+        if (merged.equals(InboxLedgerState.getDefaultInstance())) {
+            b.clearInboxLedger();
+        } else {
+            b.setInboxLedger(merged);
+        }
+    }
+
+    /** {@code source} 有这段就整段换上，没有就清掉。 */
+    private static void copyField(PlayerState.Builder b, PlayerState source, int number) {
         FieldDescriptor fd = PlayerState.getDescriptor().findFieldByNumber(number);
-        if (fd.isRepeated() ? snap.getRepeatedFieldCount(fd) > 0 : snap.hasField(fd)) {
-            b.setField(fd, snap.getField(fd));
+        if (fd.isRepeated() ? source.getRepeatedFieldCount(fd) > 0 : source.hasField(fd)) {
+            b.setField(fd, source.getField(fd));
         } else {
             b.clearField(fd);
         }

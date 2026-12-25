@@ -112,12 +112,10 @@ class InstanceChannelIsolationTest {
     }
 
     @Test
-    void 种类与契约取值互转_UNSPECIFIED当WORLD_不认识的为空() {
-        for (SceneKind kind : SceneKind.values()) {
-            assertThat(SceneKind.of(kind.channelKind())).contains(kind);
-        }
-        assertThat(SceneKind.of(ChannelKind.CHANNEL_KIND_UNSPECIFIED)).contains(SceneKind.WORLD);
-        assertThat(SceneKind.of(ChannelKind.UNRECOGNIZED)).isEmpty();
+    void 种类写进契约的取值_只有主世界频道不是实例() {
+        assertThat(SceneKind.WORLD.channelKind()).isEqualTo(ChannelKind.CHANNEL_KIND_WORLD);
+        assertThat(SceneKind.MIRROR.channelKind()).isEqualTo(ChannelKind.CHANNEL_KIND_MIRROR);
+        assertThat(SceneKind.DUNGEON.channelKind()).isEqualTo(ChannelKind.CHANNEL_KIND_DUNGEON);
         assertThat(SceneKind.WORLD.isInstance()).isFalse();
         assertThat(SceneKind.MIRROR.isInstance()).isTrue();
         assertThat(SceneKind.DUNGEON.isInstance()).isTrue();

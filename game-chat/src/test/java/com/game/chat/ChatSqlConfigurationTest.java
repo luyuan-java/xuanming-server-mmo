@@ -12,11 +12,9 @@ import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 import java.sql.SQLException;
 import java.util.List;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.mock.env.MockEnvironment;
-import org.springframework.core.io.ClassPathResource;
 
 class ChatSqlConfigurationTest {
     @Test void 默认强TiDB_生产不可关_逐物理连接采用既有强会话策略() {
@@ -31,6 +29,10 @@ class ChatSqlConfigurationTest {
 
     @Test void 缺表或可空原账号列拒绝启动_不自动安装聊天DDL() throws Exception {
         try (var f = new ChatSqlFixture(JdbcChatAuthorityTest.rules())) {
+            f.sql.execute("ALTER TABLE chat_report DROP COLUMN accepted_at"); // 没有到期列的旧表
+            try (var c = f.source.getConnection()) { assertThrows(SQLException.class, () -> ChatSqlConfiguration.verifySchema(c)); }
+            f.sql.execute("ALTER TABLE chat_report ADD COLUMN accepted_at DATETIME(3) NOT NULL");
+            try (var c = f.source.getConnection()) { ChatSqlConfiguration.verifySchema(c); }
             f.sql.execute("ALTER TABLE chat_send_authority ALTER COLUMN owner_account DROP NOT NULL");
             try (var c = f.source.getConnection()) { assertThrows(SQLException.class, () -> ChatSqlConfiguration.verifySchema(c)); }
             f.sql.execute("DROP TABLE chat_send_authority");
@@ -43,8 +45,7 @@ class ChatSqlConfigurationTest {
         try (var f = new ChatSqlFixture(rules)) {
             f.player(7, "A", 7);
             var changedWords = new ChatProperties(rules.maxContentBytes(), rules.rateLimitPerSecond(), rules.historyMaxEntries(),
-                    rules.historyTtl(), rules.historyDefaultLimit(), rules.historyMaxLimit(), rules.requestIdTtl(),
-                    rules.requestBudget(), List.of("不同词"));
+                    rules.historyTtl(), rules.historyDefaultLimit(), rules.historyMaxLimit(), rules.requestBudget(), List.of("不同词"));
             for (var changed : List.of(changedWords, JdbcChatAuthorityTest.rules(5, 199, 604800), JdbcChatAuthorityTest.rules(5, 200, 10))) {
                 var other = new JdbcChatStore(f.source, f.authority, changed);
                 assertThrows(SQLException.class, other::initializePolicy);
@@ -55,10 +56,7 @@ class ChatSqlConfigurationTest {
         }
     }
 
-    @Test void 正式默认不装配Redis热关停_命名空间键构造不提前建立Redis连接() {
-        var yaml = new YamlPropertiesFactoryBean();
-        yaml.setResources(new ClassPathResource("application.yaml"));
-        assertEquals("false", yaml.getObject().getProperty("game.killswitch.enabled"));
+    @Test void 命名空间键构造不提前建立Redis连接() {
         new ApplicationContextRunner().withConfiguration(AutoConfigurations.of(RedisAutoConfiguration.class,
                 KillSwitchAutoConfiguration.class, GameNamespaceAutoConfiguration.class))
                 .withPropertyValues("game.killswitch.enabled=false").run(context -> {

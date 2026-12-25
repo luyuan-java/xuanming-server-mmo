@@ -23,6 +23,7 @@ import com.game.guild.store.GuildStore.Left;
 import com.game.guild.store.GuildStore.RenameOutcome;
 import com.game.guild.store.GuildStore.Renamed;
 import com.game.guild.store.TxOutcome;
+import com.game.proto.SyncDomain;
 import com.game.proto.content_guard.CheckTextResponse;
 import com.game.proto.content_guard.TextScene;
 import com.game.proto.content_guard.TextVerdict;
@@ -44,6 +45,7 @@ import com.game.proto.guild.SetAnnouncementResponse;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,7 +54,7 @@ import org.slf4j.LoggerFactory;
  * 帮会核心：建 / 查 / 查本人 / 退 / 解散 / 公告（基线 guild_logic.go:193-556；guild-spec §3.2–§3.7）。
  *
  * <p>每个方法的前置按基线的<b>实际执行顺序</b>排列，顺序即错误优先级（§3）：会话（派发器已保证 {@code me ≠ 0}）→ 本方法的参数级检查 →
- * 归属区（14012 / 故障）→ 合服闸门（14013）→ 业务前置 → 事务。提交之后：先同步失效缓存，再清榜（解散）/ 入榜（建帮），最后推送；
+ * 归属区（14012 / 故障）→ 业务前置 → 事务。提交之后：先同步失效缓存，再清榜（解散）/ 入榜（建帮），最后推送；
  * 失效与推送的失败绝不改变已提交的结果（§0.6 第 5 条）。
  *
  * <p>结局三种形态：成功应答体；业务拒绝 → 应答体 error_message（in-band tip，带基线英文原因串）；故障 → 抛异常，派发器回信封 1003。
@@ -80,6 +82,7 @@ public final class GuildService {
     private final GuildTableLookup tables;
     private final LongSupplier clockMs;
     private final TextGuard textGuard;
+    private final LongConsumer feudForfeited;
 
     /**
      * @param guildIds 发 guild_id（生产 {@code GuildIds::nextId}；抛异常或返回 0 = 发号器不可用 → 14008）
@@ -87,12 +90,14 @@ public final class GuildService {
      */
     public GuildService(GuildStore store, GuildCache cache, GuildAccess access, GuildViews views, GuildRanks ranks,
                         GuildPushes pushes, LongSupplier guildIds, GuildTableLookup tables, LongSupplier clockMs) {
-        this(store, cache, access, views, ranks, pushes, guildIds, tables, clockMs, null);
+        this(store, cache, access, views, ranks, pushes, guildIds, tables, clockMs, null, feudId -> {
+        });
     }
 
+    /** @param feudForfeited 解散把正在打的约战判给了对手，提交之后告知约战号；不许抛 */
     public GuildService(GuildStore store, GuildCache cache, GuildAccess access, GuildViews views, GuildRanks ranks,
                         GuildPushes pushes, LongSupplier guildIds, GuildTableLookup tables, LongSupplier clockMs,
-                        TextGuard textGuard) {
+                        TextGuard textGuard, LongConsumer feudForfeited) {
         this.store = store;
         this.cache = cache;
         this.access = access;
@@ -103,16 +108,17 @@ public final class GuildService {
         this.tables = tables;
         this.clockMs = clockMs;
         this.textGuard = textGuard;
+        this.feudForfeited = feudForfeited;
     }
 
     // ================================================================ CreateGuild（15）
     public GuildService forActor(com.game.api.proto.SessionContext actor) {
         return new GuildService(store.forActor(actor), cache, access, views, ranks, pushes, guildIds, tables, clockMs,
-                textGuard);
+                textGuard, feudForfeited);
     }
 
     /**
-     * 建帮（guild_logic.go:193-291；§3.2）。前置：帮名（14009，先于任何外部查询）→ 归属区（覆盖请求体 zone_id）→ 闸门（放在发号之前）→
+     * 建帮（guild_logic.go:193-291；§3.2）。前置：帮名（14009，先于任何外部查询）→ 归属区（覆盖请求体 zone_id）→
      * GuildLevel[1]（缺行 → 故障）→ 已在帮预检（14000）→ 发号（14008）→ 事务（14000 / 14010 / 14021）。提交后入榜（失败只打 ERROR），
      * 不推送（帮里只有建帮者，他手上的响应就是最新状态）；回包用内存构造的帮会（不重读库）。
      */
@@ -125,12 +131,7 @@ public final class GuildService {
         if (zone.rejected()) {
             return createTip(zone.tip());
         }
-        // 闸门在发号与任何写之前：合服中的 zone 连号都不发
-        GuildTip fenced = access.mergeFenceTip(zone.zoneId());
-        if (fenced != null) {
-            return createTip(fenced);
-        }
-        // 读表在闸门之后、发号之前：配表缺行时既不越过闸门，也不白烧一个 guild_id
+        // 读表在发号之前：配表缺行时不白烧一个 guild_id
         OptionalInt maxMembers = tables.initialMaxMembers();
         if (maxMembers.isEmpty()) {
             log.error("[guild] GuildLevel row {} missing, cannot decide the member cap of a new guild",
@@ -158,6 +159,8 @@ public final class GuildService {
             return createTip(access.replyFor(me, guildId, 0, outcome.rejection(), deadline));
         }
         access.invalidate(ok.value().invalidation(), deadline);
+        // 建帮事务还清掉了他的全部申请，两个域都变了
+        pushes.bumpDigest(List.of(me), SyncDomain.SYNC_DOMAIN_GUILD, SyncDomain.SYNC_DOMAIN_GUILD_APPLICATION);
         // 新帮以 0 分入榜（无全服锁版本条件写）：失败可容忍（权威分在 MySQL，缺口由下次启动重建自愈；GuildRanks 永不抛）
         ranks.writeVersioned(guildId, zone.zoneId(), 0, 0L, now, deadline);
         log.info("[guild] CreateGuild ok guild={} leader={} zone={}", Long.toUnsignedString(guildId),
@@ -192,7 +195,7 @@ public final class GuildService {
 
     /**
      * 查帮（guild_logic.go:342-365；§3.3）：归属区 → 读快照（缓存 + 代次；出错 → 故障）→ 不存在或不在本区 → 14001（别区的帮与不存在的帮同一答复）。
-     * 无闸门、无推送；查别人的帮时 viewer 不是成员，待审数为 0。
+     * 无推送；查别人的帮时 viewer 不是成员，待审数为 0。
      */
     public GetGuildResponse getGuild(long me, GetGuildRequest request, Deadline deadline) {
         ZoneCheck zone = access.clientZone(me, deadline);
@@ -200,7 +203,7 @@ public final class GuildService {
             return GetGuildResponse.newBuilder().setErrorMessage(zone.tip().proto()).build();
         }
         Optional<GuildSnapshot> guild = cache.guild(request.getGuildId(), deadline);
-        if (guild.isEmpty() || guild.get().getZoneId() != zone.zoneId()) {
+        if (guild.isEmpty() || !access.sameZone(guild.get().getZoneId(), zone.zoneId())) {
             return GetGuildResponse.newBuilder().setErrorMessage(GuildTip.GUILD_NOT_FOUND.proto()).build();
         }
         return GetGuildResponse.newBuilder()
@@ -235,7 +238,7 @@ public final class GuildService {
     // ================================================================ LeaveGuild（29）
 
     /**
-     * 退帮（guild_logic.go:423-466；§3.5）：归属区 → 闸门 → operatorGuild（14002）→ 事务。事务说「不是成员 / 帮已没了」时以 MySQL 复核：
+     * 退帮（guild_logic.go:423-466；§3.5）：归属区 → operatorGuild（14002）→ 事务。事务说「不是成员 / 帮已没了」时以 MySQL 复核：
      * 复核为 0 → <b>幂等成功</b>；复核为别的帮 → 14000「guild membership changed, retry」（绝不按缓存里的旧 guild_id 去删别帮的成员行）；
      * 复核出错 → 故障。成功后推 MEMBER_LEFT（actor = target = 自己）给剩余全体。
      *
@@ -244,7 +247,7 @@ public final class GuildService {
      * 客户端拉 GetPlayerGuild 刷新即可）。0 = 旧客户端，以上流程逐字不变。
      */
     public LeaveGuildResponse leaveGuild(long me, LeaveGuildRequest request, Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return LeaveGuildResponse.newBuilder().setErrorMessage(zone.tip().proto()).build();
         }
@@ -279,6 +282,7 @@ public final class GuildService {
         }
         Left left = ok.value();
         access.invalidate(left.invalidation(), deadline);
+        pushes.bumpDigest(left.guild().memberIdsPlus(me), SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_MEMBER_LEFT, guildId, me, me, left.pushRecipients());
         return LeaveGuildResponse.getDefaultInstance();
     }
@@ -286,7 +290,7 @@ public final class GuildService {
     // ================================================================ DisbandGuild（38）
 
     /**
-     * 解散（guild_logic.go:468-520；§3.6）：归属区 → 闸门 → operatorGuild → 事务（授权只看 guild.leader_id；事务内再判一次闸门）。
+     * 解散（guild_logic.go:468-520；§3.6）：归属区 → operatorGuild → 事务（授权只看 guild.leader_id）。
      * RANK_TOO_LOW → 14005「not guild leader」（唯一不回 14016 的地方）。提交后：失效 → 按<b>事务内读到的 zone</b> 清榜（失败只打 ERROR）→
      * 推 DISBANDED（target = 0）给解散前全体成员除帮主（只提交过申请的人不通知）。
      *
@@ -295,7 +299,7 @@ public final class GuildService {
      * （NOT_MEMBER 与 RANK_TOO_LOW 一样回 14005，{@link com.game.guild.rules.GuildTips#forDisbandReject}）。
      */
     public DisbandGuildResponse disbandGuild(long me, DisbandGuildRequest request, Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return DisbandGuildResponse.newBuilder().setErrorMessage(zone.tip().proto()).build();
         }
@@ -309,7 +313,7 @@ public final class GuildService {
             return DisbandGuildResponse.newBuilder().setErrorMessage(bound.tip().proto()).build();
         }
         long guildId = bound.guildId();
-        TxOutcome<Disbanded> outcome = store.disbandGuild(guildId, me, clockMs.getAsLong(), access.txFence(), deadline);
+        TxOutcome<Disbanded> outcome = store.disbandGuild(guildId, me, clockMs.getAsLong(), deadline);
         if (!(outcome instanceof TxOutcome.Ok<Disbanded> ok)) {
             if (GuildAccess.expectedGuildLost(expected, outcome.rejection())) {
                 return DisbandGuildResponse.newBuilder().setErrorMessage(
@@ -323,24 +327,20 @@ public final class GuildService {
         access.invalidate(disbanded.invalidation(), deadline);
         // 无全服锁解散立 24h 墓碑并摘榜：只能用事务内读到的 zone，防止迟到写分复活
         ranks.disbandTombstone(guildId, disbanded.zoneId(), clockMs.getAsLong(), deadline);
+        pushes.bumpDigest(disbanded.memberIds(), SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_DISBANDED, guildId, me, 0, disbanded.pushRecipients());
+        if (disbanded.forfeitedFeudId() != 0) {
+            feudForfeited.accept(disbanded.forfeitedFeudId());
+        }
         log.info("[guild] DisbandGuild ok guild={} leader={} members={}", Long.toUnsignedString(guildId),
                 Long.toUnsignedString(me), disbanded.memberIds().size());
         return DisbandGuildResponse.getDefaultInstance();
     }
 
-    /** 原子更新帮会积分（同事务递增 score_version），再无全服锁按版本条件写入 Redis 榜。 */
-    public Optional<GuildStore.VersionedScore> updateGuildScore(long guildId, long score, Deadline deadline) {
-        Optional<GuildStore.VersionedScore> updated = store.updateGuildScore(guildId, score, deadline);
-        updated.ifPresent(v -> ranks.writeVersioned(v.guildId(), v.zoneId(), v.score(), v.scoreVersion(),
-                clockMs.getAsLong(), deadline));
-        return updated;
-    }
-
     // ================================================================ SetAnnouncement（39）
 
     /**
-     * 改公告（guild_logic.go:522-556；§3.7）：<b>最先</b>按未 trim 的 UTF-8 字节判超长（14011，先于身份与归属区）→ 归属区 → 闸门 → 事务
+     * 改公告（guild_logic.go:522-556；§3.7）：<b>最先</b>按未 trim 的 UTF-8 字节判超长（14011，先于身份与归属区）→ 归属区 → 事务
      * （guild_id 取自请求体，授权完全靠事务内锁行复核：不在该帮或档位不足 → 14006；帮会不存在 → 14001 并以请求体 guild_id 自愈映射）。
      * 提交后无条件失效（写同样的文本也算一次成功），推 ANNOUNCEMENT_CHANGED（target = 0）给快照除操作者；回包是事务内快照。
      */
@@ -348,7 +348,7 @@ public final class GuildService {
         if (GuildAnnouncements.tooLong(request.getAnnouncement())) {
             return SetAnnouncementResponse.newBuilder().setErrorMessage(GuildTip.ANNOUNCEMENT_TOO_LONG.proto()).build();
         }
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return SetAnnouncementResponse.newBuilder().setErrorMessage(zone.tip().proto()).build();
         }
@@ -365,6 +365,7 @@ public final class GuildService {
         }
         AnnouncementUpdated updated = ok.value();
         access.invalidate(updated.invalidation(), deadline);
+        pushes.bumpDigest(updated.guild().memberIds(), SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_ANNOUNCEMENT_CHANGED, guildId, me, 0, updated.pushRecipients());
         return SetAnnouncementResponse.newBuilder().setGuild(views.guildInfo(updated.guild(), me, deadline)).build();
     }
@@ -384,7 +385,7 @@ public final class GuildService {
         if (display == null) {
             return RenameGuildResponse.newBuilder().setErrorMessage(GuildTip.INVALID_GUILD_NAME.proto()).build();
         }
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return RenameGuildResponse.newBuilder().setErrorMessage(zone.tip().proto()).build();
         }
@@ -411,6 +412,7 @@ public final class GuildService {
         }
         Renamed renamed = ok.value();
         access.invalidate(renamed.invalidation(), deadline);
+        pushes.bumpDigest(renamed.guild().memberIds(), SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_RENAMED, guildId, me, 0, renamed.pushRecipients());
         return RenameGuildResponse.newBuilder()
                 .setGuild(views.guildInfo(renamed.guild(), me, deadline))
@@ -449,7 +451,7 @@ public final class GuildService {
     /** 请求体里的 player_id 对客户端无效；非 0 且与会话不一致只打 ERROR，以会话为准（guild_logic.go:139-148 callerOf）。 */
     static void bodyIdentity(String method, long me, long bodyPlayerId) {
         if (bodyPlayerId != 0 && bodyPlayerId != me) {
-            log.error("[guild] {} 请求体 player_id={} 与会话身份 {} 不一致，以会话为准", method, Long.toUnsignedString(bodyPlayerId),
+            log.error("[guild] {} body player_id={} differs from the session player {}, the session wins", method, Long.toUnsignedString(bodyPlayerId),
                     Long.toUnsignedString(me));
         }
     }

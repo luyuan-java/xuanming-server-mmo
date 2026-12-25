@@ -1,0 +1,263 @@
+// 帮战九张表与帮派恩怨墙三张表（game 库）。Java 版自己的一份：列与 GuildWarStore / GuildJianghuGrudgeService 的手写 SQL 一致，
+// 不随同步来的 guild_db.proto 变。改表纪律同 guild_tables.proto：字段只追加、字段号永不复用，索引组只追加到末尾。
+//
+// work_shard：给后台扫描用的片号列，= 主键 % 64（WorkShard.shardOf），插行时写、之后不变、只在条件里用。它打头的索引把
+// 「状态 + 时间」的写入末尾从一个摊成 64 个；读的一侧每次列出全部片号（WorkShard.allShardsColumnFilter）。
+// 前台按帮、按玩家、按主键读，没有能分区的列，所以加列而不分区（docs/design/db-migrations.md「TiDB 上怎么铺开」）。
+syntax = "proto3";
+
+package game.guild.war;
+
+import "proto2mysql/proto2mysql_option.proto";
+
+option java_package = "com.game.guild.war.pb";
+option java_multiple_files = true;
+option java_outer_classname = "GuildWarTablesProto";
+option (proto2mysql.db) = true;
+
+// 灵脉：每区固定三行。
+message GuildWarLeylineRow {
+  option (proto2mysql.table_name) = "guild_war_leyline";
+  option (proto2mysql.primary_key) = "zone_id,leyline_id";
+  option (proto2mysql.index) = "owner_guild_id";  // 解散时放掉本帮占着的灵脉
+
+  uint32 zone_id = 1;
+  uint32 leyline_id = 2;
+  uint64 owner_guild_id = 3;        // 0 = 无主
+  uint32 banner_hp = 4;
+  uint64 shield_until_ms = 5;
+  uint64 captured_at_ms = 6;
+  uint64 last_dividend_at_ms = 7;   // 分红时钟：主人的分红已经结到哪一刻；易主时从占下那一刻重新起算
+  reserved 8, 9;                    // 每座灵脉自己的每周份数：改记在主人的周进度行 dividend_pool_count 上
+  uint64 last_siege_alert_ms = 10;  // 上一次围攻警报
+  uint64 updated_ms = 11;
+}
+
+// 守旗阵：每帮至多五个槽位，一人至多占一个。
+message GuildWarGarrisonRow {
+  option (proto2mysql.table_name) = "guild_war_garrison";
+  option (proto2mysql.primary_key) = "guild_id,slot_index";
+  option (proto2mysql.unique_key) = "player_id";
+
+  uint64 guild_id = 1;
+  uint32 slot_index = 2;
+  uint64 player_id = 3;
+  string player_name = 4;
+  uint32 level = 5;
+  string appearance_id = 6;
+  string pet_name = 7;
+  uint32 pet_table_id = 8;
+  bytes snapshot_payload = 9;       // BattlePlayerSnapshot：登记时抓拍的本人养成
+  uint64 updated_ms = 10;
+}
+
+// 每帮每周的战功与分红池；week_key = 0 是建帮首胜的永久行。
+message GuildWarWeeklyProgressRow {
+  option (proto2mysql.table_name) = "guild_war_weekly_progress";
+  option (proto2mysql.primary_key) = "guild_id,week_key";
+
+  uint64 guild_id = 1;
+  uint32 week_key = 2;
+  uint64 guild_merit = 3;
+  uint32 dividend_pool_count = 4;
+  uint64 mvp1_player_id = 5;
+  uint64 mvp1_merit = 6;
+  uint64 mvp2_player_id = 7;
+  uint64 mvp2_merit = 8;
+  uint64 first_win_player1_id = 9;
+  uint64 first_win_player2_id = 10;
+  uint64 first_win_at_ms = 11;
+  uint64 updated_ms = 12;
+}
+
+// 玩家帮战个人态。两条索引各给战况总览的一份名单排好序，每次只读上榜的那几行。
+message GuildWarPlayerStateRow {
+  option (proto2mysql.table_name) = "guild_war_player_state";
+  option (proto2mysql.primary_key) = "player_id";
+  option (proto2mysql.index) = "zone_id,open_challenge,updated_ms;zone_id,streak_count,updated_ms";
+
+  uint64 player_id = 1;
+  uint32 zone_id = 2;
+  uint32 peace_mode = 3;
+  uint64 peace_ready_at_ms = 4;
+  uint32 open_challenge = 5;
+  uint64 protect_until_ms = 6;
+  uint32 streak_count = 7;
+  uint32 streak_distinct_count = 8;
+  uint64 last_streak_opponent_id = 9;
+  uint32 week_key = 10;
+  uint64 weekly_merit = 11;
+  uint32 milestone_claimed_mask = 12;
+  uint32 dividend_claimed_count = 13;
+  uint64 bounty_immunity_until_ms = 14;
+  uint64 next_garrison_refresh_ms = 15;
+  uint64 next_track_at_ms = 16;
+  uint64 updated_ms = 17;
+}
+
+// 追杀令。索引依次给：本人身上的追杀令、本区榜单、到期收尾与保留期清理、预扣指令终结时按指令号找它。
+message GuildWarBountyRow {
+  option (proto2mysql.table_name) = "guild_war_bounty";
+  option (proto2mysql.primary_key) = "bounty_id";
+  option (proto2mysql.index) = "target_player_id,status;zone_id,status,expires_at_ms;work_shard,status,expires_at_ms;escrow_op_id";
+
+  uint64 bounty_id = 1;
+  uint32 zone_id = 2;
+  uint64 issuer_player_id = 3;
+  uint64 issuer_guild_id = 4;
+  uint64 target_player_id = 5;
+  uint64 target_guild_id = 6;
+  uint32 tier = 7;
+  uint64 escrow_silver = 8;
+  uint64 tax_silver = 9;
+  uint32 public_board = 10;
+  uint32 status = 11;               // GuildWarBountyStatus
+  uint32 counter_kills = 12;
+  uint64 last_counter_attacker_id = 13;
+  uint64 escrow_op_id = 14;
+  uint64 created_at_ms = 15;
+  uint64 expires_at_ms = 16;
+  uint64 resolved_at_ms = 17;
+  uint64 winner_player_id = 18;
+  uint64 escrow_guild_funds = 19;
+  uint32 work_shard = 20;           // bounty_id % 64
+}
+
+// 帮战终局：结算的去重行，也是大事记与战报。索引依次给：本帮近期对局（攻、守各一路）、两帮之间的近期对局、保留期清理。
+message GuildWarBattleRow {
+  option (proto2mysql.table_name) = "guild_war_battle";
+  option (proto2mysql.primary_key) = "battle_id";
+  option (proto2mysql.index) = "attacker_guild_id,finished_at_ms;defender_guild_id,finished_at_ms;attacker_guild_id,defender_guild_id,finished_at_ms;work_shard,finished_at_ms";
+
+  uint64 battle_id = 1;
+  uint32 zone_id = 2;
+  uint32 war_battle_kind = 3;
+  uint32 leyline_id = 4;
+  uint64 bounty_id = 5;
+  uint64 attacker_guild_id = 6;
+  uint64 defender_guild_id = 7;
+  uint32 outcome = 8;
+  uint32 total_rounds = 9;
+  uint32 banner_hp_before = 10;
+  uint32 banner_hp_after = 11;
+  uint32 banner_shielded = 12;
+  uint32 bounty_outcome_tag = 13;
+  uint64 jackpot_contribution = 14;
+  uint64 jackpot_silver = 15;
+  uint64 jackpot_merit = 16;
+  uint32 diminish_percent = 17;
+  uint64 attacker_contribution = 18;
+  uint64 attacker_silver = 19;
+  uint64 attacker_funds = 20;
+  uint64 attacker_merit = 21;
+  uint64 defender_contribution = 22;
+  uint64 defender_silver = 23;
+  uint64 defender_funds = 24;
+  uint64 defender_merit = 25;
+  bytes summary_payload = 26;       // 名单与增益快照（GuildWarBattleSummary）
+  uint64 finished_at_ms = 27;
+  uint32 work_shard = 28;           // battle_id % 64
+}
+
+// 两帮的宿敌计数：一对帮会一周一行，新一周的第一次交手把往周的行删掉。两条索引给「本帮这一周交过手的帮」：帮会号可能在 a 也可能在 b。
+message GuildWarRivalryRow {
+  option (proto2mysql.table_name) = "guild_war_rivalry";
+  option (proto2mysql.primary_key) = "guild_a_id,guild_b_id,week_key";
+  option (proto2mysql.index) = "guild_a_id,week_key;guild_b_id,week_key";
+
+  uint64 guild_a_id = 1;            // 两帮里（无符号）较小的一个
+  uint64 guild_b_id = 2;
+  uint32 week_key = 3;
+  uint32 clash_count = 4;
+  uint32 mutual_bounty = 5;
+  uint64 updated_ms = 6;
+}
+
+// 宿敌约战战书。两条索引给「本帮发的」「发给本帮的」。
+message GuildWarFeudRow {
+  option (proto2mysql.table_name) = "guild_war_feud";
+  option (proto2mysql.primary_key) = "feud_id";
+  option (proto2mysql.index) = "issuer_guild_id,status,created_at_ms;target_guild_id,status,created_at_ms";
+
+  uint64 feud_id = 1;
+  uint32 zone_id = 2;
+  uint64 issuer_guild_id = 3;
+  string issuer_guild_name = 4;
+  uint64 target_guild_id = 5;
+  string target_guild_name = 6;
+  uint32 status = 7;
+  uint32 issuer_wins = 8;
+  uint32 target_wins = 9;
+  uint64 issuer_merit = 10;
+  uint64 target_merit = 11;
+  uint64 created_at_ms = 12;
+  uint64 accept_deadline_ms = 13;
+  uint64 started_at_ms = 14;
+  uint64 ends_at_ms = 15;
+  uint64 winner_guild_id = 16;
+  uint64 updated_ms = 17;
+}
+
+// 帮战入账的待入账行：本流未决指令已满或角色冻结时才写，补插成功就删。索引给补插循环按重试时刻取候选。
+message GuildWarCreditOwedRow {
+  option (proto2mysql.table_name) = "guild_war_credit_owed";
+  option (proto2mysql.primary_key) = "player_id,op_id";
+  option (proto2mysql.index) = "next_attempt_ms,created_ms,op_id";
+
+  uint64 player_id = 1;
+  uint64 op_id = 2;                 // 事务前预发的指令号，补插时原样用作 guild_asset_op.op_id
+  uint64 guild_id = 3;
+  uint32 kind = 4;
+  uint32 tx_type = 5;
+  uint32 ref_id = 6;
+  uint32 period_key = 7;
+  bytes payload = 8;                // AssetBundle 序列化字节
+  uint64 next_attempt_ms = 9;
+  uint64 created_ms = 10;
+  uint64 updated_ms = 11;
+}
+
+// 帮派生死状恩怨汇总：每对帮会每个方向一行。
+message GuildJianghuRivalSummaryRow {
+  option (proto2mysql.table_name) = "guild_jianghu_rival_summary";
+  option (proto2mysql.primary_key) = "guild_id,rival_guild_id";
+  option (proto2mysql.index) = "guild_id,last_battle_ms";
+
+  uint64 guild_id = 1;
+  uint64 rival_guild_id = 2;
+  string rival_guild_name = 3;
+  uint32 wins = 4;
+  uint32 losses = 5;
+  uint32 draws = 6;
+  uint64 last_battle_ms = 7;
+}
+
+// 恩怨墙近期战绩：每帮只留最近 20 场。
+message GuildJianghuGrudgeRecordRow {
+  option (proto2mysql.table_name) = "guild_jianghu_grudge_record";
+  option (proto2mysql.primary_key) = "guild_id,battle_id";
+  option (proto2mysql.index) = "guild_id,finished_ms";
+
+  uint64 guild_id = 1;
+  uint64 battle_id = 2;
+  uint64 rival_guild_id = 3;
+  string rival_guild_name = 4;
+  uint32 outcome_for_guild = 5;     // 1 胜、2 负、3 平
+  uint32 writ_tier = 6;
+  uint32 team_size = 7;
+  uint32 total_rounds = 8;
+  string our_captain_name = 9;
+  string rival_captain_name = 10;
+  uint64 finished_ms = 11;
+}
+
+// 恩怨墙的入账闸门：一局一行。不能靠战绩表去重：那张表每帮只留 20 场，被裁掉之后重投的旧结果会再算一遍胜负。
+message GuildJianghuGrudgeAppliedRow {
+  option (proto2mysql.table_name) = "guild_jianghu_grudge_applied";
+  option (proto2mysql.primary_key) = "battle_id";
+  option (proto2mysql.index) = "work_shard,applied_ms";
+
+  uint64 battle_id = 1;
+  uint64 applied_ms = 2;
+  uint32 work_shard = 3;            // battle_id % 64
+}

@@ -45,7 +45,7 @@ class WuxingExpansionBattleEngineTest {
         addPlayer(badReq, PLAYER_B, 1, 5000, 5000, 100, 0, 0, 100);
         assertThat(TurnBattleEngine.start(badReq.build(), standard())).isInstanceOf(BattleStart.Rejected.class);
 
-        // 3. 虎翼阵（5，直伤+0%，克天覆）打天覆阵（1，减伤0%）比打无阵法多出纯 +5% 克制直伤
+        // 3. 虎翼阵（5，克天覆）打天覆阵（1，没有减伤）比打无阵法多出纯 +5% 克制直伤
         var reqCounter = request(3, 42);
         addPlayer(reqCounter, PLAYER_A, 0, 10_000, 10_000, 1000, 0, 0, 100)
                 .setPhysicalAttack(1000).setFormationId(5);
@@ -82,11 +82,11 @@ class WuxingExpansionBattleEngineTest {
         var engDizai = TestBattles.start(reqDizai, standard());
         assertThat(engDizai.tournamentEarthShieldOf(PLAYER_A)).isEqualTo(400L);
 
-        // 5. 风扬阵（3）+6% 速度使低面板速反超先手，云垂阵（4）回合初 3% 回蓝（+300）
+        // 5. 风扬阵（3）人物速度 +2% 使低面板速反超先手（990 → 1009），云垂阵（4）回合初 3% 回蓝（+300）
         var reqSpdMana = request(3, 9);
-        addPlayer(reqSpdMana, PLAYER_A, 0, 10_000, 10_000, 100, 0, 0, 96)
+        addPlayer(reqSpdMana, PLAYER_A, 0, 10_000, 10_000, 100, 0, 0, 990)
                 .setMaxMana(10_000).setFormationId(3);
-        var bMana = addPlayer(reqSpdMana, PLAYER_B, 1, 10_000, 10_000, 100, 0, 0, 100)
+        var bMana = addPlayer(reqSpdMana, PLAYER_B, 1, 10_000, 10_000, 100, 0, 0, 1000)
                 .setMaxMana(10_000).setFormationId(4);
         bMana.getBaseAttributesBuilder().setMana(5_000);
         var engSpdMana = TestBattles.start(reqSpdMana, standard());
@@ -99,6 +99,18 @@ class WuxingExpansionBattleEngineTest {
         assertThat(firstAtk.getSourceId()).isEqualTo(PLAYER_A);
         assertThat(stateActor(engSpdMana.buildStateSnapshot(), PLAYER_B).getAttributes().getMana())
                 .isEqualTo(5_300L);
+    }
+
+    // 基线 TeamFormationComesFromTheFirstMemberOnly（season_battle_test.cpp）：修复前 1 号位没布阵时会往后找第一个布了阵的队友
+    @Test
+    void 组队阵法只取1号位_他没布阵全队就没有() {
+        for (int leadFormation : new int[] {0, 1}) {
+            var req = request(3, 7);
+            addPlayer(req, PLAYER_A, 0, 5000, 5000, 100, 0, 0, 100).setFormationId(leadFormation);
+            addPlayer(req, 5003L, 0, 5000, 5000, 100, 0, 0, 100).setFormationId(2);
+            addPlayer(req, PLAYER_B, 1, 5000, 5000, 100, 0, 0, 100);
+            assertThat(TestBattles.start(req, standard()).buildStateSnapshot().getTeamAFormationId()).isEqualTo(leadFormation);
+        }
     }
 
     @Test

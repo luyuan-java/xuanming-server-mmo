@@ -98,6 +98,10 @@ public record GuildProperties(
      * @param maxBackoff            退避封顶，也是 ALERT 的重排间隔（缺省 60 s，[1 s, 600 s]）
      * @param poisonDelay           毒行推迟多久（缺省 1 h，[60 s, 24 h]）
      * @param ledgerReadMinAttempts 离线读已落盘账本的尝试门槛（缺省 3，≥ 1；E8 接线后生效）
+     * @param offlineAfterAttempts  玩家确实离线、且已试过这么多次的行改走停放档（缺省 5；0 = 不停放）
+     * @param offlineBackoff        停放间隔（缺省 30 min，[max-backoff, 24 h]）；玩家上线时由落地唤醒立刻处理，不等它
+     * @param abandonAfter          未决超过这么久、且证实 scene 从没应用过的行自动放弃（缺省 180 d，≥ 30 d；0 = 不放弃）。不可逆
+     * @param abandonSafetyGap      放弃前距最后一次可能的发送至少多久（缺省 1 h，≥ 10 min 且 ≥ lease）
      * @param cleanupEnabled        清理开关（缺省 false，与 enabled 互相独立）
      * @param cleanupInterval       清理间隔（缺省 10 min，[1 min, 1440 min]）
      * @param terminalRetention     终态行保留期（缺省 30 d，[7 d, 365 d]）；也是内部查询可证明窗口的下界
@@ -113,6 +117,10 @@ public record GuildProperties(
             Duration maxBackoff,
             Duration poisonDelay,
             Integer ledgerReadMinAttempts,
+            Integer offlineAfterAttempts,
+            Duration offlineBackoff,
+            Duration abandonAfter,
+            Duration abandonSafetyGap,
             Boolean cleanupEnabled,
             Duration cleanupInterval,
             Duration terminalRetention,
@@ -131,6 +139,9 @@ public record GuildProperties(
         public static final Duration MAX_MAX_BACKOFF = Duration.ofSeconds(600);
         public static final Duration MIN_POISON_DELAY = Duration.ofSeconds(60);
         public static final Duration MAX_POISON_DELAY = Duration.ofHours(24);
+        public static final Duration MAX_OFFLINE_BACKOFF = Duration.ofHours(24);
+        public static final Duration MIN_ABANDON_AFTER = Duration.ofDays(30);
+        public static final Duration MIN_ABANDON_SAFETY_GAP = Duration.ofMinutes(10);
         public static final Duration MIN_CLEANUP_INTERVAL = Duration.ofMinutes(1);
         public static final Duration MAX_CLEANUP_INTERVAL = Duration.ofMinutes(1440);
         public static final Duration MIN_RETENTION = Duration.ofDays(7);
@@ -146,6 +157,10 @@ public record GuildProperties(
             maxBackoff = positive(maxBackoff, Duration.ofSeconds(60), "max-backoff");
             poisonDelay = positive(poisonDelay, Duration.ofHours(1), "poison-delay");
             ledgerReadMinAttempts = positive(ledgerReadMinAttempts, 3, "ledger-read-min-attempts");
+            offlineAfterAttempts = offlineAfterAttempts == null ? 5 : offlineAfterAttempts;
+            offlineBackoff = positive(offlineBackoff, Duration.ofMinutes(30), "offline-backoff");
+            abandonAfter = abandonAfter == null ? Duration.ofDays(180) : abandonAfter;
+            abandonSafetyGap = positive(abandonSafetyGap, Duration.ofHours(1), "abandon-safety-gap");
             cleanupEnabled = cleanupEnabled != null && cleanupEnabled;
             cleanupInterval = positive(cleanupInterval, Duration.ofMinutes(10), "cleanup-interval");
             terminalRetention = positive(terminalRetention, Duration.ofDays(30), "terminal-retention");
@@ -172,17 +187,36 @@ public record GuildProperties(
                 within(lease, opBudget.plus(LEASE_HEADROOM), MAX_LEASE, "lease");
                 within(maxBackoff, MIN_MAX_BACKOFF, MAX_MAX_BACKOFF, "max-backoff");
                 within(poisonDelay, MIN_POISON_DELAY, MAX_POISON_DELAY, "poison-delay");
+                if (offlineAfterAttempts < 0) {
+                    throw new IllegalArgumentException("game.guild.asset-op.offline-after-attempts must be >= 0 (0 = off): "
+                            + offlineAfterAttempts);
+                }
+                if (offlineAfterAttempts > 0) {
+                    within(offlineBackoff, maxBackoff, MAX_OFFLINE_BACKOFF, "offline-backoff");
+                }
+                if (!abandonAfter.isZero()) {
+                    atLeast(abandonAfter, MIN_ABANDON_AFTER, "abandon-after");
+                    // 间隔短于租约时，另一个副本可能还拿着旧租约在发
+                    atLeast(abandonSafetyGap, lease.compareTo(MIN_ABANDON_SAFETY_GAP) > 0 ? lease : MIN_ABANDON_SAFETY_GAP,
+                            "abandon-safety-gap");
+                }
             }
         }
 
         /** 整段缺省（通道关闭、清理关闭）。 */
         public static AssetOp defaults() {
-            return new AssetOp(null, null, null, null, null, null, null, null, null, null, null, null, null);
+            return new AssetOp(null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
         }
 
         private static void within(Duration value, Duration min, Duration max, String name) {
             if (value.compareTo(min) < 0 || value.compareTo(max) > 0) {
                 throw new IllegalArgumentException("game.guild.asset-op." + name + " 必须在 [" + min + ", " + max + "] 内: " + value);
+            }
+        }
+
+        private static void atLeast(Duration value, Duration min, String name) {
+            if (value.compareTo(min) < 0) {
+                throw new IllegalArgumentException("game.guild.asset-op." + name + " must be at least " + min + ": " + value);
             }
         }
 

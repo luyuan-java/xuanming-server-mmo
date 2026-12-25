@@ -2,6 +2,7 @@ package com.game.match.spectate;
 
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
 import com.game.match.dispatch.MatchMethodHandler;
 import com.game.match.dispatch.MatchMethods;
 import com.game.match.metrics.MatchMetrics;
@@ -47,7 +48,7 @@ public final class ListWatchableHandler implements MatchMethodHandler {
     @Override
     public Reply handle(SessionContext session, ByteString body, Deadline deadline) throws InvalidProtocolBufferException {
         ListWatchableBattlesRequest request = ListWatchableBattlesRequest.parseFrom(body);
-        return switch (service.list(request.getLimit(), deadline)) {
+        return switch (service.list(request.getLimit(), ReleaseTrack.parse(session.getReleaseTrack()))) {
             case WatchableListService.Result.Listed listed -> Reply.body(listed.response());
             case WatchableListService.Result.IndexUnavailable unavailable -> UNAVAILABLE;
         };

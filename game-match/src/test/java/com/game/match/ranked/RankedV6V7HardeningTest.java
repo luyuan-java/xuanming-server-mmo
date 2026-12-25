@@ -64,7 +64,7 @@ class RankedV6V7HardeningTest {
         }
 
         SpectateStore store = mock(SpectateStore.class);
-        when(store.list(anyInt(), any())).thenReturn(new SpectateStore.Listed(genericMembers.subList(0, 5), nowMs));
+        when(store.list(anyInt(), any(), any())).thenReturn(new SpectateStore.Listed(genericMembers.subList(0, 5), nowMs));
         when(store.readPlacements(any(), any())).thenAnswer(inv -> {
             List<Long> ids = inv.getArgument(0);
             Map<Long, SpectateStore.Record> out = new LinkedHashMap<>();
@@ -101,7 +101,7 @@ class RankedV6V7HardeningTest {
             WatchableListService svc = new WatchableListService(store, new MatchMetrics(meters, new MetricLabels(id -> false)))
                     .withFeatured(tiers)
                     .withRankedIndex(rankedIndex);
-            var res = svc.list(5, Deadline.after(3000));
+            var res = svc.list(5, com.game.common.release.ReleaseTrack.STABLE);
             assertThat(res).isInstanceOf(WatchableListService.Result.Listed.class);
             List<BattleWatchSummary> list = ((WatchableListService.Result.Listed) res).response().getBattlesList();
             assertThat(list).extracting(BattleWatchSummary::getBattleId)
@@ -116,14 +116,14 @@ class RankedV6V7HardeningTest {
     }
 
     @Test
-    void ensureActiveSeasonInTx复用调用方连接绝不嵌套建连() throws Exception {
+    void 成局事务里冻结赛季上下文_绝不另借连接() throws Exception {
         try (RatingTestDatabase db = RatingTestDatabase.h2()) {
             DataSource spyDs = mock(DataSource.class);
             var tables = RankedTables.from(com.game.table.ConfigTables.load(java.nio.file.Path.of("../config-data/tables")));
             RankedStore store = new RankedStore(spyDs, tables, System::currentTimeMillis);
             try (Connection existingTxConn = db.dataSource.getConnection()) {
-                var season = store.ensureActiveSeasonInTx(existingTxConn);
-                assertThat(season.getSeasonId()).isEqualTo(1);
+                var context = store.buildRankedContext(existingTxConn, List.of(1L, 2L), new int[]{0, 1}, java.util.Map.of(), System.currentTimeMillis());
+                assertThat(context.orElseThrow().getSeasonId()).isEqualTo(1);
             }
             // 事务内读取赛季全程不从 DataSource 另借第二条连接，杜绝连接池耗尽死锁
             verify(spyDs, never()).getConnection();

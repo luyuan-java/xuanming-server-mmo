@@ -65,6 +65,9 @@ class JianghuDuelBattleEngineTest {
         assertThat(engine.isJianghuDuelBattle()).isTrue();
         assertThat(engine.isCompetitivePvpBattle()).isTrue();
         assertThat(engine.maxRounds()).isEqualTo(BattleConstants.JIANGHU_DUEL_DEFAULT_MAX_ROUNDS);
+        // 覆盖值超出 100 按 100 算，不退回缺省
+        BattleStart tooLong = TurnBattleEngine.start(makeRequest(150), new MemoryBattleData());
+        assertThat(((BattleStart.Started) tooLong).engine().maxRounds()).isEqualTo(100);
     }
 
     @Test

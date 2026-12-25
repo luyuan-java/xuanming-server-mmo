@@ -3,6 +3,7 @@ package com.game.data.testing;
 import com.alibaba.druid.pool.DruidDataSource;
 import com.game.common.sql.testing.AuthoritySqlFixture;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
+import com.game.data.merge.ZoneMergeTables;
 import com.game.data.ops.OpsJobStore;
 import com.game.data.ops.OpsTables;
 import com.game.data.ops.fence.StrictClock;
@@ -20,7 +21,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.apache.ibatis.session.SqlSessionFactory;
@@ -36,7 +36,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * game-data 的 SQL 测试夹具：生产建表脚本（game-data-schema.sql + game-player-store 的 game-player-schema.sql）+ 运维作业表 + 生产 Mapper，
+ * game-data 的 SQL 测试夹具：生产建表脚本（game-data-schema.sql + game-player-store 的 game-player-schema.sql）+ 运维作业表与合服历史表 + 生产 Mapper，
  * MyBatis 经 MyBatis-Spring 加入 Spring 事务（与生产同一种接法：TransactionTemplate 里 Mapper 与 pbmysql 用同一条连接）。
  *
  * <p>缺省 H2 的 MySQL 兼容模式；{@code -Dgame.it.mysql=jdbc:mysql://127.0.0.1:3306} 时连真 MySQL（口令取 GAME_MYSQL_PASSWORD），
@@ -82,7 +82,7 @@ public final class DataSqlFixture implements AutoCloseable {
 
     /**
      * 与生产同口径的 {@link PlayerStore}（严格递增时钟、同一事务管理器）。不经 Spring 代理：普通写档由调用方事务包裹，
-     * 带时限夺权与历史恢复则使用 PlayerStore 自有事务，不能套外层事务；测试不依赖 {@code @Transactional} 代理。
+     * 带时限夺权则使用 PlayerStore 自有事务，不能套外层事务；测试不依赖 {@code @Transactional} 代理。
      */
     public PlayerStore playerStore(LongSupplier clockMs) {
         return new PlayerStore(playerMapper, new StrictClock(clockMs), transactionManager);
@@ -92,46 +92,33 @@ public final class DataSqlFixture implements AutoCloseable {
         return MYSQL_URL != null;
     }
 
-    private enum SchemaPreparation{LEGACY_PREPARE,UNPUBLISHED_OWNER}
-
     public static DataSqlFixture create()throws Exception{return create(null);}
-    public static DataSqlFixture create(AuthoritySqlFixture.SchemaBuilder additionalSchema) throws Exception {
-        return create(additionalSchema,SchemaPreparation.LEGACY_PREPARE);
-    }
-    /** 仅真实SQL合区回归：同一owner完成原fresh builder后立即发布，不暴露未发布lease。 */
-    public static DataSqlFixture createUnpublished(AuthoritySqlFixture.SchemaBuilder additionalSchema)throws Exception{
-        return create(additionalSchema,SchemaPreparation.UNPUBLISHED_OWNER);
-    }
-    private static DataSqlFixture create(AuthoritySqlFixture.SchemaBuilder additionalSchema,SchemaPreparation preparation)throws Exception{
+    public static DataSqlFixture create(AuthoritySqlFixture.SchemaBuilder additionalSchema)throws Exception{
         boolean strictTiDb=Boolean.getBoolean("game.it.require-tidb");
         if(strictTiDb&&!mysql())throw new IllegalStateException("强TiDB专项不能回退H2");
-        if(preparation==SchemaPreparation.UNPUBLISHED_OWNER&&!mysql())throw new IllegalStateException("未发布owner夹具仅接受真实MySQL/TiDB");
         AuthoritySqlFixture authority=null;H2Authority h2Authority=null;JdbcDataSource memory=null;DataSource ds=null;String database;PbMysql ops=OpsTables.registry();
         try{
             if(mysql()){
-                var options=AuthoritySqlFixture.Options.fromEnvironment(MYSQL_URL,MYSQL_USER,MYSQL_PASSWORD,"game_data",!strictTiDb,java.util.List.of(1,2,3,4,7,9,11));
+                var options=AuthoritySqlFixture.Options.fromEnvironment(MYSQL_URL,MYSQL_USER,MYSQL_PASSWORD,"game_data",!strictTiDb);
                 AuthoritySqlFixture.SchemaBuilder builder=(connection,principal)->{
                     new ResourceDatabasePopulator(new ClassPathResource("db/game-data-schema.sql"),new ClassPathResource("db/game-player-schema.sql"),new ClassPathResource("db/role-pending-fence-fixture.sql")).populate(connection);
-                    OpsTables.registry().initializeFresh(connection,principal);if(additionalSchema!=null)additionalSchema.create(connection,principal);
+                    OpsTables.registry().initializeFresh(connection,principal);ZoneMergeTables.registry().initializeFresh(connection,principal);
+                    if(additionalSchema!=null)additionalSchema.create(connection,principal);
                 };
-                if(preparation==SchemaPreparation.UNPUBLISHED_OWNER){
-                    try(var lease=AuthoritySqlFixture.beginUnpublished(options)){
-                        lease.withSchema((connection,principal,ownedDatabase)->{builder.create(connection,principal);return null;});
-                        authority=lease.publish();
-                    }
-                }else authority=AuthoritySqlFixture.prepare(options,builder);
+                authority=AuthoritySqlFixture.prepare(options,builder);
                 database=authority.database();
                 String params="?useSSL=false&allowPublicKeyRetrieval=true&useAffectedRows=true&connectTimeout=3000&socketTimeout=10000&sessionVariables=transaction_isolation='READ-COMMITTED'";
                 if(strictTiDb){var pool=new DruidDataSource();ds=pool;pool.setUrl(authority.jdbcUrl(params));pool.setUsername(authority.normalUser());pool.setPassword(authority.normalPassword());pool.setMaxActive(4);pool.setMaxWait(1000);AuthorityDataSourcePolicy.protectDruid(pool,authority.writerBoot(),true);}
                 else ds=authority.normalDataSource(params);
-                OpsTables.sync(ds,Duration.ofMinutes(1));
+                com.game.pbmysql.SchemaMigration.verify("game-data",ds,java.util.List.of(ops,ZoneMergeTables.registry()));
             }else{
                 database="game_data_it_"+UUID.randomUUID().toString().replace("-","").substring(0,12);JdbcDataSource h2=new JdbcDataSource();h2.setUser("sa");h2.setPassword("");memory=h2;h2.setURL("jdbc:h2:mem:"+database+";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000");ds=h2;
                 new ResourceDatabasePopulator(new ClassPathResource("db/game-data-schema.sql"),new ClassPathResource("db/game-route-authority-schema.sql"),new ClassPathResource("db/game-player-schema.sql"),new ClassPathResource("db/role-pending-fence-fixture.sql")).execute(ds);
                 try(var connection=ds.getConnection();var statement=connection.createStatement()){
                     String principal;try(var rows=statement.executeQuery("SELECT CURRENT_USER()")){if(!rows.next())throw new SQLException("缺H2 schema主体");principal=rows.getString(1);}
-                    com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),java.util.List.of(1,2,3,4,7,9,11),principal);
-                    for(TableSchema table:ops.tables())statement.execute(h2Ddl(table.createTableSql()));if(additionalSchema!=null)additionalSchema.create(connection,principal);
+                    com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),principal);
+                    for(PbMysql registry:java.util.List.of(ops,ZoneMergeTables.registry()))for(TableSchema table:registry.tables())statement.execute(h2Ddl(table.createTableSql()));
+                    if(additionalSchema!=null)additionalSchema.create(connection,principal);
                 }
                 h2Authority=new H2Authority(h2);ds=h2Authority.normalSource();
             }
@@ -223,10 +210,6 @@ public final class DataSqlFixture implements AutoCloseable {
         return new OpsJobStore(dataSource, ops);
     }
 
-    /** 仅SQL合区回归前置，不是完整P0-P9或真实非SQL证据。 */
-    public void seedNormalFrozenSqlSeam(String run)throws Exception{if(authority==null)throw new SQLException("SQL seam冻结必须真实隔离fixture");authority.seedNormalFrozenSqlSeam(run);}
-    /** 仅显式SQL-seam释放；旧NORMAL池继续持有原来已封闭的boot。 */
-    public void releaseNormalFrozenSqlSeam(String run)throws Exception{if(authority==null)throw new SQLException("SQL seam释放必须真实隔离fixture");authority.releaseNormalFrozenSqlSeam(run);}
     public DataSource schemaDataSource(){if(h2Authority!=null)h2Authority.schemaSource();return schemaSource;}
     public Connection schemaConnection()throws SQLException{return schemaDataSource().getConnection();}
     /** 业务SQL观测使用normal，和tx()/MyBatis/PbMysql是同一个DataSource。 */

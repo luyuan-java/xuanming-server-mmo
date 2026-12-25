@@ -81,7 +81,6 @@ public final class OpsJobService {
 
     /** 受理一个作业（见类注释）。返回 202 的应答体。 */
     public Map<String, Object> submit(Submission s) {
-        if(s.kind()==null||!java.util.Set.of(OpsJobKind.OPS_JOB_SNAPSHOT,OpsJobKind.OPS_JOB_ZONE_SNAPSHOT,OpsJobKind.OPS_JOB_ROLLBACK,OpsJobKind.OPS_JOB_RECALL,OpsJobKind.OPS_JOB_DEBT,OpsJobKind.OPS_JOB_CLAWBACK).contains(s.kind()))throw new OpsException(HttpStatus.NOT_IMPLEMENTED,"maintenance_not_implemented","此维护域尚未移植完整SQL原件、预检与恢复协议，拒绝受理");
         String hash = OpsRequests.requestHash("POST", s.path(), s.canonical());
         try {
             Optional<Map<String, Object>> replay = replay(s.kind(), s.idempotencyKey(), hash);
@@ -227,7 +226,7 @@ public final class OpsJobService {
         return out;
     }
 
-    /** 请求取消（幂等；只在第一笔写之前生效：执行线程在各阶段边界检查）。 */
+    /** 请求取消（幂等）：执行线程在各阶段边界检查，回档只在第一笔写之前生效，批量回收在两名玩家之间生效。 */
     public Map<String, Object> cancel(long jobId) {
         OpsJobRow job = jobs.findJob(jobId).orElseThrow(() -> notFound(jobId));
         boolean requested = jobs.requestCancel(jobId);
@@ -237,7 +236,7 @@ public final class OpsJobService {
         out.put("cancelRequested", requested);
         out.put("status", OpsJobRunner.outcomeName(requested ? job.getStatus()
                 : jobs.findJob(jobId).map(OpsJobRow::getStatus).orElse(job.getStatus())));
-        out.put("note", requested ? "取消只在第一笔写之前生效；已夺权的玩家全部释放、作业 CANCELLED；已进入写阶段的作业照常做完"
+        out.put("note", requested ? "回档只在第一笔写之前能取消，进入写阶段的照常做完；批量回收在两名玩家之间停下，已收的不撤销。占着的归属都会释放"
                 : "作业已终结，取消无效");
         return out;
     }

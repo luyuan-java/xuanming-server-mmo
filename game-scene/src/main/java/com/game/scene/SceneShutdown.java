@@ -50,11 +50,7 @@ final class SceneShutdown {
         Result(boolean writeBackRan,int playersSubmitted,int droppedTasks) {
             this(writeBackRan,playersSubmitted,droppedTasks,0,0,0,true,false,0);
         }
-        Result(boolean writeBackRan,int playersSubmitted,int droppedTasks,int unregisteredFinals,
-               int unsettledTransfers,int undeliveredFinalResults,boolean storageTerminated,boolean storageForceStopped) {
-            this(writeBackRan,playersSubmitted,droppedTasks,unregisteredFinals,unsettledTransfers,
-                    undeliveredFinalResults,storageTerminated,storageForceStopped,0);
-        }
+
         boolean clean(){return writeBackRan && droppedTasks==0 && unregisteredFinals==0 && unsettledTransfers==0
                 && undeliveredFinalResults==0 && storageTerminated && !storageForceStopped && storageWriteFailures==0;}
     }

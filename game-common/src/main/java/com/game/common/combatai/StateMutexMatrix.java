@@ -1,7 +1,6 @@
 package com.game.common.combatai;
 
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.IntConsumer;
@@ -11,7 +10,7 @@ import java.util.function.IntConsumer;
  *
  * <ul>
  *   <li>用 64 位 {@code long} 位图取代集合遍历与打断前拷贝，热路径校验为 O(1) 位运算且零堆分配。</li>
- *   <li>规范化规则（{@link StateRule}）显式携带 {@code (action, state, mode, tip)}，新增状态只需加行，不依赖定长槽位。</li>
+ *   <li>规则（{@link #setRule}）显式携带 {@code (action, state, mode, tip)}，新增状态只需加行，不依赖定长槽位。</li>
  *   <li>显式携带 {@code allowed} 与调用方传入的 {@code successTip}（兼容全仓 {@code kSuccess = 1000} 与 {@code 0} 口径）。</li>
  *   <li>两阶段执行：先纯只读校验（含入态边界），全部通过后再依次打断并触发退出钩子，最后入态，拒绝路径零副作用。</li>
  * </ul>
@@ -56,80 +55,8 @@ public final class StateMutexMatrix {
         INTERRUPTED
     }
 
-    /** 规范化单条互斥规则：显式携带 action 与 state 编号，消除定长槽位下标错位。 */
-    public record StateRule(int action, int state, StateMode mode, int tip) {
-    }
-
-    /** 兼容旧定长槽位行（第 i 槽隐式对应 state = i）。 */
-    public record LegacySlotEntry(int mode, int tip) {
-    }
-
     /** 纯只读评估结果。 */
     public record EvaluateResult(boolean allowed, int tip, long interruptMask) {
-    }
-
-    /**
-     * 支持多来源叠加（如多个 buff 同时施加沉默 / 眩晕）的引用计数位图。
-     * 计数 0 → 1 置位，1 → 0 清位；按 uint16 上限（65535）饱和截断，防溢出回绕导致状态误消失。
-     */
-    public static final class RefCountedStateBitset {
-        private static final int MAX_REF_COUNT = 0xFFFF;
-        private long activeMask;
-        private final int[] refCounts = new int[MAX_MUTEX_STATES];
-
-        public boolean acquire(int state) {
-            if (Integer.compareUnsigned(state, MAX_MUTEX_STATES) >= 0) {
-                return false;
-            }
-            boolean becameActive = refCounts[state] == 0;
-            if (refCounts[state] < MAX_REF_COUNT) {
-                refCounts[state]++;
-            }
-            if (becameActive) {
-                activeMask |= (1L << state);
-            }
-            return becameActive;
-        }
-
-        public boolean release(int state) {
-            if (Integer.compareUnsigned(state, MAX_MUTEX_STATES) >= 0 || refCounts[state] == 0) {
-                return false;
-            }
-            refCounts[state]--;
-            if (refCounts[state] == 0) {
-                activeMask &= ~(1L << state);
-                return true;
-            }
-            return false;
-        }
-
-        /** 强制清零某个状态（例如被驱散或被互斥动作打断），返回原先是否处于激活态。 */
-        public boolean clearState(int state) {
-            if (Integer.compareUnsigned(state, MAX_MUTEX_STATES) >= 0) {
-                return false;
-            }
-            boolean wasActive = refCounts[state] != 0;
-            refCounts[state] = 0;
-            activeMask &= ~(1L << state);
-            return wasActive;
-        }
-
-        public void reset() {
-            activeMask = 0L;
-            java.util.Arrays.fill(refCounts, 0);
-        }
-
-        public boolean has(int state) {
-            return Integer.compareUnsigned(state, MAX_MUTEX_STATES) < 0 && (activeMask & (1L << state)) != 0L;
-        }
-
-        public int refCount(int state) {
-            return Integer.compareUnsigned(state, MAX_MUTEX_STATES) < 0 ? refCounts[state] : 0;
-        }
-
-        public long mask() {
-            return activeMask;
-        }
     }
 
     /** 状态退出收尾回调。 */
@@ -150,17 +77,6 @@ public final class StateMutexMatrix {
             hooks[state] = hook;
         }
 
-        public void unregister(int state) {
-            if (Integer.compareUnsigned(state, MAX_MUTEX_STATES) >= 0) {
-                return;
-            }
-            hooks[state] = null;
-        }
-
-        public void clear() {
-            java.util.Arrays.fill(hooks, null);
-        }
-
         public void notifyExited(E entity, int state, StateExitReason reason) {
             if (Integer.compareUnsigned(state, MAX_MUTEX_STATES) >= 0) {
                 return;
@@ -179,10 +95,6 @@ public final class StateMutexMatrix {
     }
 
     private final Map<Integer, ActionPolicy> policies = new HashMap<>();
-
-    public void clear() {
-        policies.clear();
-    }
 
     /** 显式注册某动作（即使全部允许也能通过 {@link #hasAction(int)} 校验）。 */
     public void ensureAction(int action) {
@@ -213,41 +125,8 @@ public final class StateMutexMatrix {
         return true;
     }
 
-    /** 批量装载规范化规则列表；返回非法规则条数（0 表示全部合法）。 */
-    public int loadRules(Iterable<StateRule> rules) {
-        Objects.requireNonNull(rules, "rules");
-        int invalidCount = 0;
-        for (StateRule rule : rules) {
-            if (rule == null || !setRule(rule.action(), rule.state(), rule.mode(), rule.tip())) {
-                invalidCount++;
-            }
-        }
-        return invalidCount;
-    }
-
-    /** 兼容旧定长槽位行：第 i 槽对应 state = i。返回越界或非法 mode 的槽位数。 */
-    public int loadLegacyActionRow(int action, List<LegacySlotEntry> slots) {
-        Objects.requireNonNull(slots, "slots");
-        ensureAction(action);
-        int invalidCount = 0;
-        for (int i = 0; i < slots.size(); i++) {
-            LegacySlotEntry slot = slots.get(i);
-            StateMode mode = slot == null ? null : StateMode.fromCode(slot.mode());
-            if (i >= MAX_MUTEX_STATES || mode == null) {
-                invalidCount++;
-                continue;
-            }
-            setRule(action, i, mode, slot.tip());
-        }
-        return invalidCount;
-    }
-
     public boolean hasAction(int action) {
         return policies.containsKey(action);
-    }
-
-    public int actionCount() {
-        return policies.size();
     }
 
     /**

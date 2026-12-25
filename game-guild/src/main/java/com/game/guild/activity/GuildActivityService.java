@@ -20,21 +20,17 @@ public final class GuildActivityService {
         Map<Long, Boolean> inBattle(Collection<Long> players, Deadline deadline);
     }
     @FunctionalInterface
-    public interface Effects {
-        void committed(long guild, long actor, Collection<Long> players);
-    }
-    @FunctionalInterface
     private interface Work<T> {
         T run() throws SQLException;
     }
     private final GuildActivityStore store;
     private final Presence presence;
     private final Locks locks;
-    private final Effects effects;
+    private final ActivityEffects effects;
     private final LongSupplier now;
     private final boolean enabled;
     public GuildActivityService(
-            GuildActivityStore store, Presence presence, Locks locks, Effects effects, LongSupplier now, boolean enabled) {
+            GuildActivityStore store, Presence presence, Locks locks, ActivityEffects effects, LongSupplier now, boolean enabled) {
         this.store = store;
         this.presence = presence;
         this.locks = locks;
@@ -63,13 +59,11 @@ public final class GuildActivityService {
                 .findFirst()
                 .orElse(GuildActivityView.getDefaultInstance());
     }
-    private void changed(long guild, long player) {
-        try {
-            effects.committed(guild, player, store.members(guild, Deadline.after(500)));
-        } catch (Exception failure) {
-            org.slf4j.LoggerFactory.getLogger(GuildActivityService.class)
-                    .warn("活动已提交，提醒未确认 failure={}", failure.getClass().getSimpleName());
-        }
+    private GuildActivityView participate(long player, long guild, int type, int activity, int online, long at, Deadline d)
+            throws SQLException {
+        var committed = store.participate(player, guild, type, activity, online, at, d);
+        effects.participated(guild, player, committed.reachedNow(), committed.fundsGranted());
+        return committed.view();
     }
     public GetGuildActivitiesResponse list(long player, GetGuildActivitiesRequest request, Deadline d) {
         return run(() -> {
@@ -93,18 +87,17 @@ public final class GuildActivityService {
     public LightGuildLanternResponse lantern(long player, LightGuildLanternRequest request, Deadline d) {
         return run(() -> {
             long at = now.getAsLong(), guild = store.member(player, d).guild();
-            var committed = store.participate(player, guild, 1, request.getActivityId(), 0, at, d);
-            changed(guild, player);
+            var committed = participate(player, guild, 1, request.getActivityId(), 0, at, d);
             return LightGuildLanternResponse.newBuilder().setActivity(committed).build();
         }, tip -> LightGuildLanternResponse.newBuilder().setErrorMessage(tip).build());
     }
     public ClaimGuildReunionResponse reunion(long player, ClaimGuildReunionRequest request, Deadline d) {
         return run(() -> {
             long at = now.getAsLong(), guild = store.member(player, d).guild();
-            var qualified = store.qualifiedMembers(guild, at, d);
-            int online = presence.online(qualified, d).size();
-            var committed = store.participate(player, guild, 2, request.getActivityId(), online, at, d);
-            changed(guild, player);
+            // 这一期已经凑齐过就不再数人：在线读不到不该挡住后来的人领
+            int online = view(player, request.getActivityId(), at, d).getThresholdReached() ? 0
+                    : presence.online(store.qualifiedMembers(guild, at, d), d).size();
+            var committed = participate(player, guild, 2, request.getActivityId(), online, at, d);
             return ClaimGuildReunionResponse.newBuilder().setActivity(committed).build();
         }, tip -> ClaimGuildReunionResponse.newBuilder().setErrorMessage(tip).build());
     }
@@ -127,7 +120,9 @@ public final class GuildActivityService {
             var before = view(player, request.getActivityId(), at, d);
             rosterReady(ids, d);
             var lobby = store.start(player, guild, request, at, d);
-            changed(guild, player);
+            // 重发同一次发起拿回的是原来那间房，不再弹一次邀请
+            if (lobby.getLobbyId() != before.getTrialLobby().getLobbyId())
+                effects.trialInvited(guild, lobby.getMemberPlayerIdsList());
             return StartGuildTrialResponse.newBuilder().setActivity(before.toBuilder().setTrialLobby(lobby)).build();
         }, tip -> StartGuildTrialResponse.newBuilder().setErrorMessage(tip).build());
     }
@@ -142,7 +137,8 @@ public final class GuildActivityService {
             if (request.getAccept())
                 rosterReady(List.of(player), d);
             var lobby = store.respond(player, request, at, d);
-            changed(guild, player);
+            if (!lobby.equals(activity.getTrialLobby()))
+                effects.trialRosterChanged(guild, player, lobby.getMemberPlayerIdsList());
             return RespondGuildTrialInviteResponse.newBuilder().setActivity(activity.toBuilder().setTrialLobby(lobby)).build();
         }, tip -> RespondGuildTrialInviteResponse.newBuilder().setErrorMessage(tip).build());
     }

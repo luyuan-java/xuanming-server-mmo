@@ -18,6 +18,7 @@ import com.game.scene.player.Bag;
 import com.game.scene.player.BagItem;
 import com.game.scene.player.BagType;
 import com.game.scene.player.ItemCatalog.ItemSpec;
+import com.game.scene.player.Wallet;
 import com.game.scene.world.BattlePolicy;
 import com.game.scene.world.FreezePolicy;
 import com.game.scene.world.PlayerCall;
@@ -58,7 +59,7 @@ public final class BagFeature implements SceneFeature {
                 : new com.game.scene.equip.EquipmentDisplay(bags.tables().equipmentRules());
     }
 
-    /** 冻结策略（scene-handoff-spec §5.9）：191 只读；192/600 GATED；374 临时格取回交接冻结回 6017、战斗中放行。 */
+    /** 冻结策略（scene-handoff-spec §5.9）：191 只读；192 GATED 回 1005；600 GATED、冻结与战斗中都回 6017；374 临时格取回交接冻结回 6017、战斗中放行。 */
     @Override
     public void register(Registrar r) {
         r.on(SERVICE, "GetBag", GetBagRequest.class, FreezePolicy.READ_ONLY, BattlePolicy.ALLOW, this::getBag);
@@ -78,7 +79,12 @@ public final class BagFeature implements SceneFeature {
                 .setErrorMessage(tip(outcome.tip()))
                 .setReplayed(outcome.replayed())
                 .setNewCapacity(outcome.newCapacity())
+                .setMaxCapacity(BagService.WAREHOUSE_MAX_CAPACITY)
                 .setSpentDiamond(outcome.spentDiamond());
+        if (outcome.newCapacity() != 0) {
+            // 走到报价这一步的每种结局（成功、重放、已满格、报价变了、灵石不够）都带当前灵石余额，客户端据此刷新界面
+            resp.setDiamondBalance(call.player().wallet().balance(Wallet.DIAMOND));
+        }
         if (outcome.tip() == 0) {
             resp.setBag(snapshot(call.player(), BagType.WAREHOUSE));
         }
@@ -127,6 +133,21 @@ public final class BagFeature implements SceneFeature {
                 .build());
     }
 
+    /** 单件物品的展示；强化材料够不够要看整包，由 {@link #snapshot} 另填。 */
+    public BagItemInfo.Builder itemView(BagItem item) {
+        BagItemInfo.Builder entry = BagItemInfo.newBuilder()
+                .setItemId(item.guid())
+                .setConfigId(item.configId())
+                .setCount((int) item.size())
+                .setBound(item.bound());
+        ItemSpec spec = bags.tables().item(item.configId());
+        if (spec != null) {
+            entry.setMaxStack(spec.maxStackSize()).setEquipKind(spec.equipKind());
+        }
+        if (equipment != null) equipment.item(item, entry);
+        return entry;
+    }
+
     public BagInfo snapshot(ScenePlayer player, BagType type) {
         Bag bag = player.bags().bag(type);
         List<BagItem> items = bag.items();
@@ -134,16 +155,7 @@ public final class BagFeature implements SceneFeature {
         byGuid.sort(Comparator.comparing(BagItem::guid, Long::compareUnsigned));
         BagInfo.Builder info = BagInfo.newBuilder();
         for (BagItem item : byGuid) {
-            BagItemInfo.Builder entry = BagItemInfo.newBuilder()
-                    .setItemId(item.guid())
-                    .setConfigId(item.configId())
-                    .setCount((int) item.size())
-                    .setBound(item.bound());
-            ItemSpec spec = bags.tables().item(item.configId());
-            if (spec != null) {
-                entry.setMaxStack(spec.maxStackSize()).setEquipKind(spec.equipKind());
-            }
-            if (equipment != null) equipment.item(item, entry);
+            BagItemInfo.Builder entry = itemView(item);
             if (entry.hasEnhanceNext()) {
                 boolean hasPrimary = entry.getEnhanceNext().getMaterialConfigId() != 0
                         && entry.getEnhanceNext().getMaterialCount() > 0;

@@ -11,8 +11,8 @@ import com.game.contract.MessageIdRegistry;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.presence.PlayerPushes;
-import com.game.friend.cache.FriendCache;
-import com.game.friend.cache.RedissonFriendCacheRedis;
+import com.game.discovery.presence.PlayerSyncDigestWriter;
+import com.game.discovery.zone.MergedZoneCache;
 import com.game.friend.directory.OnlineDirectory;
 import com.game.friend.directory.RedissonDirectoryRedis;
 import com.game.friend.dispatch.FriendDispatcher;
@@ -24,16 +24,14 @@ import com.game.friend.quota.FriendRequestQuota;
 import com.game.friend.service.FriendService;
 import com.game.friend.service.RecommendService;
 import com.game.friend.store.FriendStore;
+import com.game.friend.store.FriendTables;
 import com.game.friend.store.JdbcFriendStore;
 import com.game.friend.store.RecommendPivot;
 import com.game.friend.store.RecommendStore;
 import com.game.friend.store.SweepStore;
-import com.game.friend.store.pb.FriendBlockRow;
-import com.game.friend.store.pb.FriendCapacityRow;
-import com.game.friend.store.pb.FriendEdgeRow;
-import com.game.friend.store.pb.FriendRequestRow;
 import com.game.friend.sweep.FriendSweep;
 import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.SchemaMigration;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -42,6 +40,7 @@ import java.sql.ResultSet;
 import java.util.Locale;
 import org.springframework.beans.factory.annotation.Value;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -49,6 +48,9 @@ import javax.sql.DataSource;
 import org.redisson.api.RedissonClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -63,8 +65,6 @@ public class FriendConfiguration {
     private static final Logger log = LoggerFactory.getLogger(FriendConfiguration.class);
 
     static final Duration WORKER_DRAIN_TIMEOUT = Duration.ofSeconds(10);
-    /** 结构同步连接的 socket 超时（咨询锁最多等 30 s，再加 DDL）。 */
-    static final Duration SCHEMA_SYNC_NETWORK_TIMEOUT = Duration.ofMinutes(2);
 
     /** 静态工厂避免为创建早期池策略而提前初始化整个业务装配类。 */
     @Bean
@@ -89,31 +89,11 @@ public class FriendConfiguration {
         return new FriendMetrics(meterRegistry);
     }
 
-    /**
-     * 四张表经 game-pbmysql 建表 / 只扩不缩地同步（在一条自动提交的连接上，整轮持咨询锁）；结构漂移即启动失败，由人工迁移。
-     */
+    /** 四张表只读核对，不建表（{@link SchemaMigration}）；与声明不一致或库类型不符即启动失败。 */
     @Bean
-    public PbMysql friendTables(DataSource dataSource, @Value("${game.friend.require-tidb:false}") boolean requireTiDb) throws SQLException {
-        PbMysql db = new PbMysql();
-        db.register(FriendEdgeRow.getDefaultInstance());
-        db.register(FriendRequestRow.getDefaultInstance());
-        db.register(FriendCapacityRow.getDefaultInstance());
-        db.register(FriendBlockRow.getDefaultInstance());
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(true);
-            verifyFriendDatabase(c, requireTiDb);
-            // 连接串的 socketTimeout（4 s）是给请求流量的；结构同步要等 30 s 的咨询锁、跑 DDL，这条连接上临时放宽，用完还原
-            int socketTimeout = c.getNetworkTimeout();
-            c.setNetworkTimeout(Runnable::run, (int) SCHEMA_SYNC_NETWORK_TIMEOUT.toMillis());
-            try {
-                db.syncAll(c);
-            } finally {
-                if (!c.isClosed()) {
-                    c.setNetworkTimeout(Runnable::run, socketTimeout);
-                }
-            }
-        }
-        log.info("好友表已同步: friend / friend_request / friend_capacity / friend_block");
+    public PbMysql friendTables(DataSource dataSource, @Value("${game.friend.require-tidb:false}") boolean requireTiDb) {
+        PbMysql db = FriendTables.registry();
+        SchemaMigration.verify("game-friend", dataSource, List.of(db), c -> verifyFriendDatabase(c, requireTiDb));
         return db;
     }
 
@@ -150,7 +130,7 @@ public class FriendConfiguration {
         }
     }
 
-    /** {@code friendTables} 参数只为保证「表同步完成之后才有存储」。 */
+    /** {@code friendTables} 参数只为保证「表核对通过之后才有存储」。 */
     @Bean
     public FriendStore friendStore(DataSource dataSource, PbMysql friendTables, FriendProperties props,
                                    FriendMetrics metrics, LeaseGatedSnowflake friendRequestIds) {
@@ -164,12 +144,18 @@ public class FriendConfiguration {
         return Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("friend-request-lease").daemon(true).factory());
     }
 
-    /** 申请 ID 在全部好友副本间唯一；全服 scope=0，失租时仅新代次发号失败。 */
+    /**
+     * 申请 ID 在全部好友副本间唯一；全服 scope=0。Redis 中断期间仅新代次发号失败，恢复后续上原号；号被别的实例占走就再也发不出，
+     * 存活探针随即失败，由 K8s 换一个进程重新占号。
+     */
     @Bean(destroyMethod = "close")
-    public NodeIdLease friendRequestLease(RedissonClient redis, RedisKeys keys, ScheduledExecutorService friendLeaseScheduler) {
-        return NodeIdLease.acquire(redis, keys, friendLeaseScheduler, NodeTypes.FRIEND_REQUEST, 0, 1, Snowflake.MAX_WORKER,
-                UUID.randomUUID().toString(), Duration.ofSeconds(15),
-                () -> log.error("好友申请号源租约丢失，停止创建新代次，需重启本进程"));
+    public NodeIdLease friendRequestLease(RedissonClient redis, RedisKeys keys, ScheduledExecutorService friendLeaseScheduler,
+                                          ApplicationEventPublisher events) {
+        return NodeIdLease.acquireRecoverable(redis, keys, friendLeaseScheduler, NodeTypes.FRIEND_REQUEST, 0, 1, Snowflake.MAX_WORKER,
+                UUID.randomUUID().toString(), Duration.ofSeconds(15), () -> {
+                    log.error("friend request id worker taken by another instance: no new requests until this process is restarted");
+                    AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);
+                });
     }
 
     @Bean
@@ -188,8 +174,8 @@ public class FriendConfiguration {
     }
 
     @Bean
-    public FriendCache friendCache(RedissonClient redis, RedisKeys keys, FriendProperties props, FriendMetrics metrics) {
-        return new FriendCache(new RedissonFriendCacheRedis(redis), keys, props.cacheTtl(), metrics);
+    public PlayerSyncDigestWriter playerSyncDigestWriter(RedissonClient redis, RedisKeys keys, MeterRegistry registry) {
+        return new PlayerSyncDigestWriter(redis, keys, "friend", registry);
     }
 
     @Bean
@@ -197,22 +183,29 @@ public class FriendConfiguration {
         return FriendRequestQuota.redisson(redis, keys, props.requestQuotaPerMinute(), metrics);
     }
 
-    @Bean
-    public PlayerProfiles playerProfiles(DataSource dataSource, FriendProperties props) {
-        // Druid 能按次限等连接：取连接不超过请求剩余预算（连接池的固定 max-wait 不认预算，见 PlayerProfiles.ConnectionSource）
-        PlayerProfiles.ConnectionSource connections = dataSource instanceof DruidDataSource druid
-                ? druid::getConnection : maxWait -> dataSource.getConnection();
-        return new PlayerProfiles(connections, (int) Math.max(1, props.queryTimeout().toSeconds()));
+    /** 好友资料和同区在线目录里的区都是合服之后的最终区（同 mmorpg {@code BatchGetPlayerHomeZone}）。 */
+    @Bean(destroyMethod = "close")
+    public MergedZoneCache mergedZoneCache(DataSource dataSource, MeterRegistry registry) {
+        return new MergedZoneCache(dataSource, registry);
     }
 
     @Bean
-    public FriendService friendService(FriendStore store, FriendCache cache, RedisKeys keys, FriendRequestQuota quota,
-                                       PlayerProfiles profiles, PlayerPresenceDirectory presence, PlayerPushes pushes,
+    public PlayerProfiles playerProfiles(DataSource dataSource, FriendProperties props, MergedZoneCache mergedZones) {
+        // Druid 能按次限等连接：取连接不超过请求剩余预算（连接池的固定 max-wait 不认预算，见 PlayerProfiles.ConnectionSource）
+        PlayerProfiles.ConnectionSource connections = dataSource instanceof DruidDataSource druid
+                ? druid::getConnection : maxWait -> dataSource.getConnection();
+        return new PlayerProfiles(connections, (int) Math.max(1, props.queryTimeout().toSeconds()),
+                zone -> mergedZones.current().resolveFinalZone(zone));
+    }
+
+    @Bean
+    public FriendService friendService(FriendStore store, FriendRequestQuota quota, PlayerProfiles profiles,
+                                       PlayerPresenceDirectory presence, PlayerSyncDigestWriter syncDigests, PlayerPushes pushes,
                                        FriendMetrics metrics, FriendProperties props, MessageIdRegistry registry) {
         int listLimit = props.listReadHardLimit();
-        return new FriendService(store, cache, keys, quota, profiles::load,
+        return new FriendService(store, quota, profiles::load,
                 ids -> presence.findAllStrictAsync(ids, listLimit),
-                pushes::pushToPlayer, metrics, listLimit, props.pushTimeout(), System::currentTimeMillis,
+                syncDigests::bump, pushes::pushToPlayer, metrics, listLimit, props.pushTimeout(), System::currentTimeMillis,
                 registry.requireId(FriendDispatcher.SERVICE, "NotifyFriendEvent"));
     }
 
@@ -233,12 +226,11 @@ public class FriendConfiguration {
     @Bean(initMethod = "start", destroyMethod = "close")
     public com.game.discovery.workshard.RedisWorkShardMembership friendWorkShardMembership(
             RedissonClient redis, RedisKeys keys,
-            @org.springframework.beans.factory.annotation.Value("${game.instance-id:}") String configuredInstanceId,
-            @org.springframework.beans.factory.annotation.Value("${game.track:stable}") String track) {
+            @org.springframework.beans.factory.annotation.Value("${game.instance-id:}") String configuredInstanceId) {
         String instanceId = configuredInstanceId == null || configuredInstanceId.isBlank()
                 ? "friend-" + UUID.randomUUID()
                 : configuredInstanceId.strip();
-        return new com.game.discovery.workshard.RedisWorkShardMembership(redis, keys, "friend", 0, instanceId, track);
+        return new com.game.discovery.workshard.RedisWorkShardMembership(redis, keys, "friend", 0, instanceId);
     }
 
     /** 后台清理：终态好友申请与零好友容量行（缺省 report_only 只数不删）。 */
@@ -250,7 +242,7 @@ public class FriendConfiguration {
         com.game.discovery.workshard.LoopLivenessMeters.bindOwnedShards(
                 registry, "friend", "friend_sweep_request", shards.membership());
         var liveness = com.game.discovery.workshard.LoopLivenessMeters.bind(
-                registry, new com.game.common.workshard.LoopLiveness("friend", "sweep"));
+                registry, new com.game.common.workshard.LoopLiveness("friend", "sweep", s.interval()));
         return new FriendSweep(new SweepStore(dataSource, (int) Math.max(1, props.queryTimeout().toSeconds())),
                 s.mode(), s.interval(), s.retentionDays(), s.batchLimit(), System::currentTimeMillis,
                 new FriendSweep.Gauges() {

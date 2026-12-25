@@ -17,13 +17,14 @@ public final class TeamPolicyContract {
     private TeamPolicyContract(){}
     public static String hardRules(){return "team-v1|"+CAPACITY+"|"+APPLICATION_TTL_MS+"|"+MAX_APPLICATIONS+"|"+INVITE_TTL_MS+"|"+MAX_INVITES_PER_TEAM+"|"+MAX_PENDING_INVITES_PER_INVITEE;}
 
-    /** 每侧 5 人的 PVP_TEAM 池拒绝 4 人队（4 人队可打每侧 4 人的池）。 */
+    /** 每侧 5 人的 PVP_TEAM 池拒绝 4 人队：第五个人永远只能是陌生单排。4 人队打每侧 4 人的池（目标人数不填就是按队伍人数）。 */
     public static boolean isDisallowedPvpPartySize(int matchMode, int rosterSize, int targetTeamSize) {
-        if (matchMode != MatchMode.MATCH_MODE_PVP_TEAM_VALUE) {
-            return false;
-        }
-        int effectiveTarget = targetTeamSize == 0 ? CAPACITY : targetTeamSize;
-        return rosterSize == 4 && effectiveTarget == 5;
+        return matchMode == MatchMode.MATCH_MODE_PVP_TEAM_VALUE && rosterSize == 4 && targetTeamSize == CAPACITY;
+    }
+
+    /** 论剑与技能克隆：人数按每侧算、整支队伍同侧，满员也要排队等真人对手。 */
+    public static boolean isSidedMode(int matchMode) {
+        return matchMode == MatchMode.MATCH_MODE_PVP_TEAM_VALUE || matchMode == MatchMode.MATCH_MODE_SKILL_CLONE_VALUE;
     }
 
     /** 是否属于需要校验队内评分差的计分组排模式。 */

@@ -12,9 +12,14 @@ import java.util.Objects;
  */
 public final class PlayerMailOutbox {
 
-    public static final int MAX_ENTRIES = 64;
+    /** 一名玩家至多几条待寄（C++ {@code mail_outbox_rules::kMaxEntries}）。正常是 0 条，邮件长期寄不出去才会攒；攒满之后新的改投不收，战斗结算整笔延后。 */
+    public static final int MAX_ENTRIES = 32;
     public static final int SOURCE_BATTLE_OVERFLOW = 1;
     public static final int SOURCE_CRAFT_PROXY_FEE = 2;
+    /** 好友赠礼的三封通知信（source_id = 礼单号）：收回、收到、退款。 */
+    public static final int SOURCE_COSMETIC_GIFT_REVOKED = 3;
+    public static final int SOURCE_COSMETIC_GIFT_RECEIVED = 4;
+    public static final int SOURCE_COSMETIC_GIFT_REFUNDED = 5;
 
     private PlayerMailOutboxState state;
 

@@ -1,30 +1,34 @@
 package com.game.scene.team;
 
 import com.game.scene.world.Vec3;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalDouble;
 
 /**
- * 队长走过的累计里程折线（对齐 C++ {@code TeamFollowTrail}，{@code team_follow_formation.{h,cpp}}）。
+ * 队长走过的路：按里程（沿折线累计的水平长度）寻址的折线（对齐 C++ {@code TeamFollowTrail}，{@code team_follow_formation.{h,cpp}}）。
+ * 相邻两点之间是队长实际走过的直线段，移动裁决已经保证可走，所以队员沿它走不会穿墙。里程严格递增。
  *
- * <p>核心性质：
- * <ul>
- *   <li>每喂入一个与头部水平距离 ≥ {@value #MIN_STEP} m 的点即追加折线段并累进 {@code odometer}；</li>
- *   <li>当队长折返经过旧轨迹（水平距离 ≤ {@value #RECYCLE_RADIUS} m 且绕行长度 ≥ {@value #RECYCLE_MIN_SKIP} m）且
- *       高于 {@code protectOdo}（不剪掉在途随从脚下的路）、直线可走时，剪除旧环路防止随从原路绕圈；</li>
- *   <li>支持按里程线性插值采样（{@link #pointAt}）、查找最近里程（{@link #nearestOdo}）、尾部拼接接近路径与裁剪旧历史。</li>
- * </ul>
+ * <p>回收：队长回到自己刚走过、还没有队员走到的那段路附近（水平距离 ≤ {@value #REWIND_RADIUS} m），而且直接连过去比沿轨迹绕过去
+ * 至少近 {@value #REWIND_MIN_GAIN} m 时，把那段回路剪掉，队员不会跟着画之字。只在头部 {@value #REWIND_SEARCH_LENGTH} m 之内找，
+ * 也不越过 {@code protectOdo}（最前面那名队员的里程）：队长真掉头穿过队伍往回走时，轨迹在第一名队员处折成发夹，
+ * 队员依次走到折返点再掉头，顺序不乱。
  */
 public final class TeamFollowTrail {
 
-    /** 最小采样步长（米）。 */
+    /** 队长移动小于这个水平距离（米）不加点：站着时的上报抖动、纯高度变化不进轨迹。 */
     public static final double MIN_STEP = 0.05;
-    /** 折返捷径回收判定半径（米）。 */
-    public static final double RECYCLE_RADIUS = 1.5;
-    /** 折返捷径最少要跳过的绕行路程（米）。 */
-    public static final double RECYCLE_MIN_SKIP = 1.5;
+    /** 队长的新位置离轨迹上某段路不超过它（米）才考虑回收。 */
+    static final double REWIND_RADIUS = 0.6;
+    /**
+     * 直接连过去至少近这么多（米）才回收。直走、缓弯、不超过 90° 的拐弯两者相等或只差毫米级，不会误剪；
+     * 横着来回晃时每次留下的小残段也要剪掉，否则队员每晃一次就被往前带一点。
+     */
+    static final double REWIND_MIN_GAIN = 0.05;
+    /** 回收只在头部这么长（米）的一段轨迹里找：小范围来回都发生在队长脚下。 */
+    static final double REWIND_SEARCH_LENGTH = 4.0;
 
     @FunctionalInterface
     public interface WalkableCheck {
@@ -36,14 +40,14 @@ public final class TeamFollowTrail {
     private record Sample(Vec3 point, double odo) {
     }
 
-    private final ArrayDeque<Sample> samples = new ArrayDeque<>();
+    private final List<Sample> samples = new ArrayList<>();
 
     public TeamFollowTrail(Vec3 start) {
         samples.add(new Sample(start, 0.0));
     }
 
     public static double horizontalDistance(Vec3 a, Vec3 b) {
-        return Math.hypot(a.x() - b.x(), a.y() - b.y());
+        return a.horizontalDistance(b);
     }
 
     public int pointCount() {
@@ -51,62 +55,71 @@ public final class TeamFollowTrail {
     }
 
     public Vec3 head() {
-        return samples.peekLast().point();
+        return samples.getLast().point();
     }
 
     public Vec3 tail() {
-        return samples.peekFirst().point();
+        return samples.getFirst().point();
     }
 
     public double headOdo() {
-        return samples.peekLast().odo();
+        return samples.getLast().odo();
     }
 
     public double tailOdo() {
-        return samples.peekFirst().odo();
+        return samples.getFirst().odo();
     }
 
-    /** 喂入队长本 tick 位置，必要时回收折返环路并追加新点。 */
+    /**
+     * 记录队长这一帧的位置，必要时先剪掉一段回路。
+     *
+     * @param protectOdo 回收不得越过的里程（最前面那名队员站的地方；没有队员时取极小值）
+     */
     public void feed(Vec3 leader, double protectOdo, WalkableCheck walkable) {
-        Sample head = samples.peekLast();
-        double dist = horizontalDistance(head.point(), leader);
-        if (dist < MIN_STEP) {
+        Sample head = samples.getLast();
+        double stepFromHead = horizontalDistance(head.point(), leader);
+        if (stepFromHead < MIN_STEP) {
             return;
         }
-        // 查找可回收的最早折返锚点（严格在 protectOdo 之后，避免截断正在走这段路的随从）
-        List<Sample> list = new ArrayList<>(samples);
-        int recycleIdx = -1;
-        for (int i = 0; i < list.size() - 1; i++) {
-            Sample candidate = list.get(i);
-            if (candidate.odo() < protectOdo) {
+        // 每一段上取新位置的投影，留下省得最多的那一处：往回走时是正在折返的那一段，绕小圈回到原处时是圈的起点
+        double floorOdo = Math.max(protectOdo, head.odo() - REWIND_SEARCH_LENGTH);
+        Sample best = null;
+        int bestSegmentEnd = 0;
+        double bestGain = REWIND_MIN_GAIN;
+        for (int end = samples.size() - 1; end >= 1; end--) {
+            Sample a = samples.get(end - 1);
+            Sample b = samples.get(end);
+            if (b.odo() <= floorOdo) {
+                break;
+            }
+            Sample candidate = project(a, b, leader);
+            if (candidate.odo() < floorOdo) {
+                candidate = atOdo(a, b, floorOdo);
+            }
+            double shortcut = horizontalDistance(candidate.point(), leader);
+            if (shortcut > REWIND_RADIUS) {
                 continue;
             }
-            if (head.odo() - candidate.odo() < RECYCLE_MIN_SKIP) {
-                break;
-            }
-            if (horizontalDistance(candidate.point(), leader) <= RECYCLE_RADIUS
-                    && walkable.walkable(candidate.point(), leader)) {
-                recycleIdx = i;
-                break;
+            double gain = head.odo() - candidate.odo() + stepFromHead - shortcut;
+            if (gain > bestGain) {
+                bestGain = gain;
+                best = candidate;
+                bestSegmentEnd = end;
             }
         }
-        if (recycleIdx >= 0) {
-            // 保留 [0..recycleIdx]，丢弃旧环路并直接连向 leader
-            samples.clear();
-            for (int i = 0; i <= recycleIdx; i++) {
-                samples.addLast(list.get(i));
+        if (best != null && walkable.walkable(best.point(), leader)) {
+            samples.subList(bestSegmentEnd, samples.size()).clear();
+            if (horizontalDistance(head(), best.point()) >= MIN_STEP) {
+                samples.add(best);
             }
-            Sample anchor = samples.peekLast();
-            double step = horizontalDistance(anchor.point(), leader);
-            if (step >= MIN_STEP) {
-                samples.addLast(new Sample(leader, anchor.odo() + step));
+            if (horizontalDistance(head(), leader) < MIN_STEP) {
+                return;
             }
-            return;
         }
-        samples.addLast(new Sample(leader, head.odo() + dist));
+        samples.add(new Sample(leader, headOdo() + horizontalDistance(head(), leader)));
     }
 
-    /** 按里程线性插值采样点；越界时夹取到头/尾。 */
+    /** 里程 {@code odo} 处的点（夹到头尾之间，段内线性插值，含高度）。 */
     public Vec3 pointAt(double odo) {
         if (odo <= tailOdo()) {
             return tail();
@@ -114,100 +127,80 @@ public final class TeamFollowTrail {
         if (odo >= headOdo()) {
             return head();
         }
-        Sample prev = null;
-        for (Sample cur : samples) {
-            if (prev != null && odo <= cur.odo()) {
-                double span = cur.odo() - prev.odo();
-                if (span <= 1e-9) {
-                    return cur.point();
-                }
-                double t = (odo - prev.odo()) / span;
-                return new Vec3(
-                        prev.point().x() + (cur.point().x() - prev.point().x()) * t,
-                        prev.point().y() + (cur.point().y() - prev.point().y()) * t,
-                        prev.point().z() + (cur.point().z() - prev.point().z()) * t);
-            }
-            prev = cur;
-        }
-        return head();
+        int found = Collections.binarySearch(samples, new Sample(Vec3.ORIGIN, odo), Comparator.comparingDouble(Sample::odo));
+        int end = found >= 0 ? found : -found - 1;
+        return atOdo(samples.get(end - 1), samples.get(end), odo).point();
     }
 
-    /** 查找轨迹上离 {@code position} 水平距离不超过 {@code maxRadius} 的最近里程（优先靠近头部）。 */
-    public OptionalDouble nearestOdo(Vec3 position, double maxRadius) {
-        double bestDist = maxRadius;
-        double bestOdo = Double.NaN;
-        Sample prev = null;
-        for (Sample cur : samples) {
-            if (prev == null) {
-                double d = horizontalDistance(cur.point(), position);
-                if (d <= bestDist) {
-                    bestDist = d;
-                    bestOdo = cur.odo();
-                }
-            } else {
-                double ax = prev.point().x(), ay = prev.point().y();
-                double bx = cur.point().x(), by = cur.point().y();
-                double dx = bx - ax, dy = by - ay;
-                double lenSq = dx * dx + dy * dy;
-                double t = lenSq <= 1e-12 ? 0.0 : Math.clamp(((position.x() - ax) * dx + (position.y() - ay) * dy) / lenSq, 0.0, 1.0);
-                double px = ax + dx * t, py = ay + dy * t;
-                double d = Math.hypot(position.x() - px, position.y() - py);
-                if (d <= bestDist) {
-                    bestDist = d;
-                    bestOdo = prev.odo() + (cur.odo() - prev.odo()) * t;
-                }
+    /** 轨迹上离 {@code position} 最近的那一处的里程；水平距离超过 {@code maxDistance} 就没有。 */
+    public OptionalDouble nearestOdo(Vec3 position, double maxDistance) {
+        double bestDistance = horizontalDistance(tail(), position);
+        double bestOdo = tailOdo();
+        for (int end = 1; end < samples.size(); end++) {
+            Sample projected = project(samples.get(end - 1), samples.get(end), position);
+            double distance = horizontalDistance(projected.point(), position);
+            // 等距时取里程更大的（离队长更近的那一趟）：发夹处不必把折返的路再走一遍
+            if (distance <= bestDistance) {
+                bestDistance = distance;
+                bestOdo = projected.odo();
             }
-            prev = cur;
         }
-        return Double.isNaN(bestOdo) ? OptionalDouble.empty() : OptionalDouble.of(bestOdo);
+        return bestDistance <= maxDistance ? OptionalDouble.of(bestOdo) : OptionalDouble.empty();
     }
 
-    /** 在轨迹尾部前接一段接近路径（{@code path[0]} 为随从位置，{@code path[last]} 为原队尾），里程向负方向延伸。 */
+    /** 在尾部之前接一段路：{@code path} 从远到近，首点成为新的尾部，末点就是（或紧挨着）现在的尾部。相邻点之间由调用方保证可走。 */
     public void prependPath(List<Vec3> path) {
-        if (path == null || path.size() < 2) {
-            return;
-        }
-        double curOdo = tailOdo();
-        Vec3 prev = tail();
-        for (int i = path.size() - 2; i >= 0; i--) {
-            Vec3 pt = path.get(i);
-            double d = horizontalDistance(prev, pt);
-            if (d < MIN_STEP && i > 0) {
-                continue;
+        for (int i = path.size() - 1; i >= 0; i--) {
+            double distance = horizontalDistance(path.get(i), tail());
+            if (distance >= MIN_STEP) {
+                samples.addFirst(new Sample(path.get(i), tailOdo() - distance));
             }
-            curOdo -= d;
-            samples.addFirst(new Sample(pt, curOdo));
-            prev = pt;
         }
     }
 
-    /** 把轨迹尾部裁切到指定里程，保证新随从接接近路径时不会绕远。 */
-    public void trimTailTo(double targetOdo) {
-        if (targetOdo <= tailOdo()) {
+    /** 把尾部剪到里程 {@code odo}（段内插值出新的尾点）；不大于尾部时不动，不小于头部时只留头部。 */
+    public void trimTailTo(double odo) {
+        if (odo <= tailOdo()) {
             return;
         }
-        if (targetOdo >= headOdo()) {
-            Sample h = samples.peekLast();
-            samples.clear();
-            samples.addLast(h);
+        if (odo >= headOdo()) {
+            samples.subList(0, samples.size() - 1).clear();
             return;
         }
-        Vec3 cutPoint = pointAt(targetOdo);
-        while (samples.size() > 1 && samples.peekFirst().odo() <= targetOdo) {
-            samples.pollFirst();
-        }
-        samples.addFirst(new Sample(cutPoint, targetOdo));
+        Sample cut = new Sample(pointAt(odo), odo);
+        pruneBefore(odo);
+        samples.set(0, cut);
     }
 
-    /** 清理不再被任何随从需要的旧尾部点（仅删除严格早于 {@code keepOdo} 且后继仍 ≤ {@code keepOdo} 的点）。 */
-    public void pruneBefore(double keepOdo) {
-        while (samples.size() > 2) {
-            Sample first = samples.pollFirst();
-            Sample second = samples.peekFirst();
-            if (second.odo() > keepOdo) {
-                samples.addFirst(first);
-                break;
-            }
+    /** 删掉不再需要的旧点：留着覆盖 {@code odo} 的那一段的起点，此后 {@code pointAt(≥ odo)} 不受影响。 */
+    public void pruneBefore(double odo) {
+        int keepFrom = 0;
+        while (keepFrom + 1 < samples.size() && samples.get(keepFrom + 1).odo() <= odo) {
+            keepFrom++;
         }
+        samples.subList(0, keepFrom).clear();
+    }
+
+    /** {@code point} 在线段 a→b 上的水平投影（夹在线段内），高度与里程按比例。 */
+    private static Sample project(Sample a, Sample b, Vec3 point) {
+        double dx = b.point().x() - a.point().x();
+        double dy = b.point().y() - a.point().y();
+        double lengthSquared = dx * dx + dy * dy;
+        double t = lengthSquared > 0
+                ? ((point.x() - a.point().x()) * dx + (point.y() - a.point().y()) * dy) / lengthSquared : 0;
+        return lerp(a, b, Math.clamp(t, 0.0, 1.0));
+    }
+
+    /** 线段 a→b 上里程为 {@code odo} 的点（夹在线段内）。 */
+    private static Sample atOdo(Sample a, Sample b, double odo) {
+        double span = b.odo() - a.odo();
+        return lerp(a, b, span > 0 ? Math.clamp((odo - a.odo()) / span, 0.0, 1.0) : 0);
+    }
+
+    private static Sample lerp(Sample a, Sample b, double t) {
+        Vec3 from = a.point();
+        Vec3 to = b.point();
+        return new Sample(new Vec3(from.x() + (to.x() - from.x()) * t, from.y() + (to.y() - from.y()) * t,
+                from.z() + (to.z() - from.z()) * t), a.odo() + (b.odo() - a.odo()) * t);
     }
 }

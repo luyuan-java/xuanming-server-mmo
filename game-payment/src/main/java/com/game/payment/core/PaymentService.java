@@ -1,6 +1,7 @@
 package com.game.payment.core;
 
 import com.game.common.compliance.AntiAddictionRules;
+import com.game.common.deadline.Deadline;
 import com.game.payment.PaymentMetrics;
 import com.game.payment.PaymentTips;
 import com.game.payment.channel.ChannelTypes;
@@ -60,6 +61,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.DoubleConsumer;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,8 +72,11 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>客户端意图管理（列渠道 / 建意图含未成年人额度预占 / 查意图含限频主动查单 / 提交商店购买）；</li>
  *   <li>渠道回调落账、退款墓碑、修订翻转与防冲突核对（含 2026-11-20 {@code sameFact} 实付金额与币种校验）；</li>
- *   <li>5 个后台推进原语（查单关单、推进商城、执行退款、渠道收尾、历史游标补漏）。</li>
+ *   <li>5 个后台推进原语（查单关单、推进商城、执行退款、渠道收尾、历史游标补漏）与一个只读的积压指标。</li>
  * </ul>
+ *
+ * <p>三个客户端入口带请求截止：过了它网关已经放行同一会话的下一条请求，所以截止之后不再建意图、不改意图上的渠道单号。
+ * 渠道已经核实的付款事实不受它限制，照记：钱已经收了，按交易号幂等，和同会话的其他请求没有先后关系。
  */
 public final class PaymentService {
 
@@ -82,6 +89,14 @@ public final class PaymentService {
 
     private static final Duration HISTORY_OVERLAP = Duration.ofMinutes(5);
     private static final int REFUND_POLL_MAX_PAGES = 20;
+
+    /** 客户端请求路径上一次渠道或商城调用的上限（还要受请求截止约束）。 */
+    private static final long REQUEST_CALL_MILLIS = 2_000L;
+    /** 后台与回调里一次渠道调用的上限。一次推进最多三次调用，合计 24 秒，落在 30 秒的租约之内。 */
+    private static final long BACKGROUND_CALL_MILLIS = 8_000L;
+    /** 一轮历史补漏（可能翻很多页）的上限，落在 90 秒的游标租约之内。 */
+    private static final long HISTORY_POLL_MILLIS = 25_000L;
+
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     /** 商品 SKU → 各按商品定价渠道的商品号与标题。 */
@@ -99,7 +114,7 @@ public final class PaymentService {
         }
     }
 
-    /** 服务运行参数（均有合理默认值）。 */
+    /** 服务运行参数；{@link #defaults} 的取值与 Go {@code core.Options.withDefaults} 相同。 */
     public record Options(
             Map<String, List<PayChannel>> platforms,
             Map<Long, ProductSpec> products,
@@ -125,19 +140,19 @@ public final class PaymentService {
                     platforms == null ? Map.of() : Map.copyOf(platforms),
                     products == null ? Map.of() : Map.copyOf(products),
                     testPolicies == null ? Map.of() : Map.copyOf(testPolicies),
-                    Duration.ofSeconds(30),
-                    Duration.ofHours(72),
-                    Duration.ofSeconds(15),
-                    Duration.ofSeconds(30),
-                    Duration.ofMinutes(2),
-                    Duration.ofHours(24),
-                    Duration.ofSeconds(3),
-                    Duration.ofSeconds(30),
-                    Duration.ofMinutes(5),
-                    Duration.ofMinutes(10),
-                    Duration.ofHours(24),
-                    64,
-                    "订单已取消或异常付款",
+                    Duration.ofMinutes(1), // minPayWindow：微信要求 time_expire 至少在一分钟之后
+                    Duration.ofHours(72),  // receiptWindow
+                    Duration.ofMinutes(1), // firstCheckDelay
+                    Duration.ofMinutes(2), // checkInterval
+                    Duration.ofMinutes(2), // closeGrace
+                    Duration.ofHours(24),  // giveUpAfter
+                    Duration.ofSeconds(3), // activeQueryInterval
+                    Duration.ofSeconds(30), // lease
+                    Duration.ofMinutes(10), // mallBackoffMax
+                    Duration.ofMinutes(30), // refundBackoffMax
+                    Duration.ofHours(72),  // historyLookback
+                    50,
+                    "游戏订单退款",
                     realNameGateEnabled);
         }
     }
@@ -187,6 +202,7 @@ public final class PaymentService {
             this.channels.put(ch.id(), ch);
             this.channelsByName.put(ch.name(), ch);
         }
+        this.metrics.registerChannels(channelsByName.keySet());
     }
 
     public void setKickCallback(Runnable kick) {
@@ -225,10 +241,11 @@ public final class PaymentService {
         return out;
     }
 
-    public CreateResult createIntent(CreateRequest in) {
+    public CreateResult createIntent(CreateRequest in, Deadline deadline) {
         Key128 key = PaymentKeys.orderKey(in.orderId());
         if (in.playerId() == 0L || key == null || in.channel() == null
-                || in.channel() == PayChannel.PAY_CHANNEL_UNSPECIFIED) {
+                || (in.loginCode() != null && in.loginCode().length() > 256)
+                || (in.deviceOs() != null && in.deviceOs().length() > 16)) {
             return CreateResult.err(PaymentTips.INVALID_PARAMETER, null);
         }
         if (in.platform() == null || in.platform().isEmpty() || !KNOWN_PLATFORMS.contains(in.platform())) {
@@ -245,7 +262,7 @@ public final class PaymentService {
         Instant now = clock.instant();
         IntentRecord intent = store.findIntent(key.hi(), key.lo());
         if (intent == null) {
-            OpenIntentResult opened = openIntent(in.playerId(), in.orderId(), key, ch, now);
+            OpenIntentResult opened = openIntent(in.playerId(), in.orderId(), key, ch, now, deadline);
             if (opened.tip() != PaymentTips.OK) {
                 return CreateResult.err(opened.tip(), null);
             }
@@ -272,12 +289,12 @@ public final class PaymentService {
             return CreateResult.err(PaymentTips.CHANNEL_UNAVAILABLE, view);
         }
         try {
-            Prepared prepared = prepareWithChannel(ch, intent, product, in, now);
+            Prepared prepared = prepareWithChannel(ch, intent, product, in, now, deadline);
             metrics.countIntent(ch.name(), "prepared");
             return CreateResult.ok(view, prepared.params());
         } catch (ChannelException e) {
             if (e.kind() == ChannelException.Kind.ORDER_PAID) {
-                IntentRecord refreshed = activeQuery(intent, true);
+                IntentRecord refreshed = activeQuery(intent, true, deadline);
                 return CreateResult.ok(refreshed.toView(), ClientParams.EMPTY);
             }
             if (e.kind() == ChannelException.Kind.LOGIN_REQUIRED) {
@@ -290,10 +307,11 @@ public final class PaymentService {
 
     private record OpenIntentResult(int tip, IntentRecord intent) {}
 
-    private OpenIntentResult openIntent(long playerId, String orderId, Key128 key, PaymentChannel ch, Instant now) {
+    private OpenIntentResult openIntent(long playerId, String orderId, Key128 key, PaymentChannel ch, Instant now,
+                                        Deadline deadline) {
         OrderView order;
         try {
-            order = mall.orderView(orderId);
+            order = mall.orderView(orderId, requestCall(deadline));
         } catch (MallClientException e) {
             if (e.kind() == MallClientException.Kind.NOT_FOUND || e.kind() == MallClientException.Kind.INVALID) {
                 return new OpenIntentResult(PaymentTips.ORDER_NOT_FOUND, null);
@@ -331,6 +349,10 @@ public final class PaymentService {
             return new OpenIntentResult(gated.tip(), null);
         }
         rec = gated.intent();
+        if (deadline.expired()) {
+            log.warn("[payment] request deadline passed before the intent was stored order={}", orderId);
+            return new OpenIntentResult(PaymentTips.BUSY, null);
+        }
 
         IntentRecord stored;
         boolean inserted;
@@ -347,6 +369,9 @@ public final class PaymentService {
             }
             stored = res.record();
             inserted = res.inserted();
+            if (inserted) {
+                metrics.countMinorGate("reserved");
+            }
         } else {
             InsertOutcome<IntentRecord> res = store.insertIntent(rec);
             stored = res.record();
@@ -367,19 +392,20 @@ public final class PaymentService {
         boolean platformManaged = isPlatformManagedMiniGame(channel);
         if (realNameReader == null) {
             // 对齐 Go minor.go:54：未装配实名读口时含小游戏渠道一律 fail-closed，防止 App 已实名未成年人跨端绕过合并限额。
-            metrics.countMinorGate("realname_unavailable");
+            metrics.countMinorGate("lookup_failed");
             return new GateResult(PaymentTips.BUSY, rec);
         }
         RealNameReader.RealNameStatus status;
         try {
             status = realNameReader.lookupByPlayer(rec.playerId());
         } catch (RuntimeException e) {
-            metrics.countMinorGate("realname_unavailable");
+            metrics.countMinorGate("lookup_failed");
             log.error("[payment] realname lookup failed player={}: {}", rec.playerId(), e.getMessage());
             return new GateResult(PaymentTips.BUSY, rec);
         }
         if (status != null && status.notFound()) {
-            metrics.countMinorGate("player_not_found");
+            log.error("[payment] the account directory has no record of the buyer, refusing the payment order={}", rec.orderId());
+            metrics.countMinorGate("real_name_required");
             return new GateResult(PaymentTips.REAL_NAME_REQUIRED, rec);
         }
         if (status == null || !status.verified() || status.pi() == null || status.pi().isEmpty()) {
@@ -387,13 +413,14 @@ public final class PaymentService {
                 metrics.countMinorGate("platform_managed");
                 return new GateResult(PaymentTips.OK, rec);
             }
-            metrics.countMinorGate("unverified");
+            metrics.countMinorGate("real_name_required");
             return new GateResult(PaymentTips.REAL_NAME_REQUIRED, rec);
         }
         LocalDate birth = AntiAddictionRules.birthDate(status.pi());
         if (birth == null) {
             // 对齐 Go minor.go:80-85：已实名但 pi 出生日期损坏属服务异常，回 BUSY 而非误导玩家重复实名。
-            metrics.countMinorGate("bad_pi");
+            log.error("[payment] the buyer's real-name record is malformed order={}", rec.orderId());
+            metrics.countMinorGate("lookup_failed");
             return new GateResult(PaymentTips.BUSY, rec);
         }
         int age = AntiAddictionRules.ageAt(birth, now);
@@ -407,7 +434,7 @@ public final class PaymentService {
             return new GateResult(PaymentTips.MINOR_NOT_ALLOWED, rec);
         }
         if (!"CNY".equals(rec.currency())) {
-            metrics.countMinorGate("non_cny_minor");
+            metrics.countMinorGate("currency");
             return new GateResult(PaymentTips.CURRENCY_UNSUPPORTED, rec);
         }
         if (rec.amountMinor() > limit.singleFen()) {
@@ -428,8 +455,8 @@ public final class PaymentService {
                 AntiAddictionRules.monthStartMs(now), AntiAddictionRules.dayStartMs(now));
     }
 
-    private Prepared prepareWithChannel(PaymentChannel ch, IntentRecord intent, String product, CreateRequest in, Instant now)
-            throws ChannelException {
+    private Prepared prepareWithChannel(PaymentChannel ch, IntentRecord intent, String product, CreateRequest in, Instant now,
+                                        Deadline deadline) throws ChannelException {
         String outTradeNo = PaymentKeys.outTradeNo(intent.orderId());
         Ref cached = intent.channelRef().isEmpty() ? Ref.EMPTY
                 : new Ref(intent.channelRef(), intent.channelRefMs() > 0 ? Instant.ofEpochMilli(intent.channelRefMs()) : null);
@@ -438,13 +465,17 @@ public final class PaymentService {
                 titleFor(intent.skuId()), in.loginCode(), in.deviceOs());
         Prepared prepared;
         try {
-            prepared = ch.prepare(order, cached);
+            prepared = ch.prepare(order, cached, requestCall(deadline));
             metrics.observeChannelCall(ch.name(), "prepare", null);
         } catch (ChannelException e) {
             metrics.observeChannelCall(ch.name(), "prepare", e);
             throw e;
         }
         if (prepared.ref().isPresent() || (prepared.payerId() != null && !prepared.payerId().isEmpty())) {
+            if (deadline.expired()) {
+                // 同一会话的下一次建单可能已经写了更新的渠道单号或会话密钥，不能用这一次的盖回去
+                throw new ChannelException(ChannelException.Kind.OTHER, "request deadline passed while the channel was preparing");
+            }
             String ref = prepared.ref().isPresent() ? prepared.ref().value() : intent.channelRef();
             long refMs = prepared.ref().at() != null ? prepared.ref().at().toEpochMilli() : intent.channelRefMs();
             String payer = (prepared.payerId() != null && !prepared.payerId().isEmpty()) ? prepared.payerId() : intent.payerId();
@@ -453,7 +484,7 @@ public final class PaymentService {
         return prepared;
     }
 
-    public GetResult getIntent(long playerId, String orderId) {
+    public GetResult getIntent(long playerId, String orderId, Deadline deadline) {
         Key128 key = PaymentKeys.orderKey(orderId);
         if (playerId == 0L || key == null) {
             return new GetResult(PaymentTips.INVALID_PARAMETER, null);
@@ -463,12 +494,12 @@ public final class PaymentService {
             return new GetResult(PaymentTips.ORDER_NOT_FOUND, null);
         }
         if (intent.state() == PaymentRecords.INTENT_CREATED) {
-            intent = activeQuery(intent, false);
+            intent = activeQuery(intent, false, deadline);
         }
         return new GetResult(PaymentTips.OK, intent.toView());
     }
 
-    private IntentRecord activeQuery(IntentRecord intent, boolean force) {
+    private IntentRecord activeQuery(IntentRecord intent, boolean force, Deadline deadline) {
         PayChannel chId = PayChannel.forNumber(intent.channel());
         PaymentChannel ch = chId == null ? null : channels.get(chId);
         if (ch == null || isReceiptChannel(ch)) {
@@ -476,7 +507,7 @@ public final class PaymentService {
         }
         long nowMs = clock.millis();
         if (!force) {
-            if (nowMs < intent.checkedMs() + opts.activeQueryInterval().toMillis()) {
+            if (deadline.expired() || nowMs < intent.checkedMs() + opts.activeQueryInterval().toMillis()) {
                 return intent;
             }
             if (!store.claimActiveQuery(intent, nowMs)) {
@@ -485,7 +516,7 @@ public final class PaymentService {
         }
         QueryResult result;
         try {
-            result = queryChannel(ch, intent);
+            result = queryChannel(ch, intent, requestCall(deadline));
         } catch (ChannelException e) {
             return intent;
         }
@@ -502,7 +533,7 @@ public final class PaymentService {
         return refreshed != null ? refreshed : intent;
     }
 
-    public SubmitResult submitPurchase(SubmitRequest in) {
+    public SubmitResult submitPurchase(SubmitRequest in, Deadline deadline) {
         if (in.playerId() == 0L
                 || (in.transactionId() != null && in.transactionId().length() > 64)
                 || (in.purchaseToken() != null && in.purchaseToken().length() > 512)
@@ -519,7 +550,8 @@ public final class PaymentService {
         }
         QueryResult res;
         try {
-            res = rc.verify(new Receipt(nullToEmpty(in.transactionId()), nullToEmpty(in.purchaseToken()), nullToEmpty(in.productId())));
+            res = rc.verify(new Receipt(nullToEmpty(in.transactionId()), nullToEmpty(in.purchaseToken()),
+                    nullToEmpty(in.productId())), requestCall(deadline));
             metrics.observeChannelCall(ch.name(), "verify", null);
         } catch (ChannelException e) {
             metrics.observeChannelCall(ch.name(), "verify", e);
@@ -593,7 +625,7 @@ public final class PaymentService {
             for (Receipt receipt : note.receipts()) {
                 QueryResult res;
                 try {
-                    res = rc.verify(receipt);
+                    res = rc.verify(receipt, Deadline.after(BACKGROUND_CALL_MILLIS));
                     metrics.observeChannelCall(ch.name(), "verify", null);
                 } catch (ChannelException e) {
                     metrics.observeChannelCall(ch.name(), "verify", e);
@@ -699,10 +731,11 @@ public final class PaymentService {
         boolean intentSettled = false;
 
         if (intent != null && intent.isMinor() && countsForIntent(rec, intent) && !refundedOutside) {
+            IntentRecord minor = intent;
             long effectivePaidMs = Math.max(nowMs, intent.createdMs());
             SpendLimitWindow limit = spendWindow(intent.minorAge(), Instant.ofEpochMilli(effectivePaidMs));
-            RecordMinorPaymentOutcome out = store.recordMinorPaymentTxn(
-                    rec, intent, limit, effectivePaidMs, nowMs, MINOR_LATE_OVER_LIMIT_REASON);
+            RecordMinorPaymentOutcome out = storeFact(ch, () -> store.recordMinorPaymentTxn(
+                    rec, minor, limit, effectivePaidMs, nowMs, MINOR_LATE_OVER_LIMIT_REASON));
             stored = out.stored();
             inserted = out.inserted();
             if (inserted) {
@@ -712,7 +745,7 @@ public final class PaymentService {
                 }
             }
         } else {
-            InsertOutcome<TxnRecord> out = store.insertTxn(rec);
+            InsertOutcome<TxnRecord> out = storeFact(ch, () -> store.insertTxn(rec));
             stored = out.record();
             inserted = out.inserted();
         }
@@ -745,6 +778,16 @@ public final class PaymentService {
         }
         kickCallback.run();
         return stored;
+    }
+
+    /** 把付款事实写库；写不进去要单独计数：渠道会重发，但这段时间收了钱却没有记录。 */
+    private <T> T storeFact(PaymentChannel ch, Supplier<T> write) {
+        try {
+            return write.get();
+        } catch (RuntimeException e) {
+            metrics.countFact(ch.name(), "store_error");
+            throw e;
+        }
     }
 
     /** 2026-11-20 审计加固：比对同一交易号两次报告，非商店渠道带实付金额/币种时必须一致，防篡改。 */
@@ -819,14 +862,24 @@ public final class PaymentService {
         } else if (!counts) {
             // 商店渠道不算数的付款不关意图
         } else if (!inserted && intent != null && intent.state() == PaymentRecords.INTENT_CLOSED && intent.isMinor()) {
-            long paidMs = Math.max(nowMs, intent.createdMs());
-            boolean within = store.reviveMinorIntent(intent, spendWindow(intent.minorAge(), Instant.ofEpochMilli(paidMs)),
-                    paidMs, nowMs, true);
-            if (!within) {
-                metrics.countMinorGate("recount_over_limit");
-            }
+            recountMinor(intent, nowMs);
         } else {
             store.markIntentPaid(fact.orderHi(), fact.orderLo(), nowMs);
+        }
+    }
+
+    /**
+     * 把一笔照样要发货的钱重新计入未成年人已关闭的意图（App Store 撤回退款；记账的第二步没做完、意图已到期关闭）。
+     * 超限也照样计入（钱在商户手里，商城照常收敛），记合规日志与指标等人工处理。
+     */
+    private void recountMinor(IntentRecord intent, long nowMs) {
+        long paidMs = Math.max(nowMs, intent.createdMs());
+        boolean within = store.reviveMinorIntent(intent,
+                spendWindow(intent.minorAge(), Instant.ofEpochMilli(paidMs)), paidMs, nowMs, true);
+        if (!within) {
+            metrics.countMinorGate("recounted_over_limit");
+            log.error("[payment] compliance: a payment counted again puts a minor over the spending limit, "
+                    + "manual handling needed order={}", intent.orderId());
         }
     }
 
@@ -915,6 +968,9 @@ public final class PaymentService {
                 applyFlip(txn.orderHi(), txn.orderLo(), nextState, nowMs);
             }
             metrics.countFact(ch.name(), rev.revoked() ? "revoked" : "reinstated");
+            log.info("[payment] applied a channel {} channel={} txn=...{} revision={} detail={}",
+                    rev.revoked() ? "revocation" : "reinstatement", ch.name(), tail(txn.transactionId()),
+                    txn.factRevision() + 1, rev.detail());
             kickCallback.run();
             return;
         }
@@ -925,12 +981,7 @@ public final class PaymentService {
         if (targetState == PaymentRecords.INTENT_PAID) {
             IntentRecord intent = store.findIntent(orderHi, orderLo);
             if (intent != null && intent.isMinor()) {
-                long paidMs = Math.max(nowMs, intent.createdMs());
-                boolean within = store.reviveMinorIntent(intent,
-                        spendWindow(intent.minorAge(), Instant.ofEpochMilli(paidMs)), paidMs, nowMs, true);
-                if (!within) {
-                    metrics.countMinorGate("reinstated_over_limit");
-                }
+                recountMinor(intent, nowMs);
                 return;
             }
         }
@@ -964,6 +1015,8 @@ public final class PaymentService {
         PaymentChannel ch = chId == null ? null : channels.get(chId);
         if (ch == null) {
             if (nowMs >= giveUp) {
+                log.error("[payment] giving up on an intent whose channel is not enabled any more order={} channel={}",
+                        intent.orderId(), intent.channel());
                 store.closeIntent(intent.orderHi(), intent.orderLo(), nowMs);
                 return;
             }
@@ -974,7 +1027,7 @@ public final class PaymentService {
         ChannelException queryErr = null;
         boolean unsupported = false;
         try {
-            result = queryChannel(ch, intent);
+            result = queryChannel(ch, intent, Deadline.after(BACKGROUND_CALL_MILLIS));
         } catch (ChannelException e) {
             queryErr = e;
             unsupported = e.kind() == ChannelException.Kind.QUERY_UNSUPPORTED;
@@ -995,7 +1048,7 @@ public final class PaymentService {
             if (!unsupported) {
                 String outTradeNo = PaymentKeys.outTradeNo(intent.orderId());
                 try {
-                    ch.close(outTradeNo);
+                    ch.close(outTradeNo, Deadline.after(BACKGROUND_CALL_MILLIS));
                     metrics.observeChannelCall(ch.name(), "close", null);
                 } catch (ChannelException e) {
                     metrics.observeChannelCall(ch.name(), "close", e);
@@ -1003,7 +1056,7 @@ public final class PaymentService {
                     return;
                 }
                 try {
-                    QueryResult fin = queryChannel(ch, intent);
+                    QueryResult fin = queryChannel(ch, intent, Deadline.after(BACKGROUND_CALL_MILLIS));
                     if (fin.state() == TradeState.PAID) {
                         recordPaymentInternal(ch, fin.payment(), false);
                         return;
@@ -1025,6 +1078,8 @@ public final class PaymentService {
             return;
         }
         if (queryErr != null && !unsupported && nowMs >= giveUp) {
+            log.error("[payment] giving up on an intent the channel never answered for, manual check needed "
+                    + "order={} channel={}: {}", intent.orderId(), ch.name(), queryErr.getMessage());
             store.closeIntent(intent.orderHi(), intent.orderLo(), nowMs);
             return;
         }
@@ -1037,11 +1092,28 @@ public final class PaymentService {
         store.scheduleCheck(intent, lease, next, nowMs);
     }
 
+    /**
+     * 两个「最老未完成」指标。与推进分开跑、分开时限：积压时这两个读最慢，绑在推进前面的话，读一超时整轮推进就不做了，
+     * 积压只会越来越大。读不出来时指标保留旧值，记日志。
+     */
+    public void observeOldestPending() {
+        observeOldest("mall", store::oldestMallPendingMs, metrics::setMallOldestPendingSeconds);
+        observeOldest("finalize", store::oldestFinalizePendingMs, metrics::setFinalizeOldestPendingSeconds);
+    }
+
+    private void observeOldest(String what, LongSupplier oldestMs, DoubleConsumer gauge) {
+        try {
+            long oldest = oldestMs.getAsLong();
+            long nowMs = clock.millis();
+            gauge.accept(oldest > 0L && nowMs > oldest ? (nowMs - oldest) / 1000.0 : 0.0);
+        } catch (RuntimeException e) {
+            log.error("[payment] reading the oldest pending {} payment failed, the gauge keeps its previous value: {}",
+                    what, e.getMessage());
+        }
+    }
+
     public void pushMall() {
-        long nowMs = clock.millis();
-        long oldest = store.oldestMallPendingMs();
-        metrics.setMallOldestPendingSeconds((oldest > 0L && nowMs > oldest) ? (nowMs - oldest) / 1000.0 : 0.0);
-        List<TxnRecord> due = store.dueMallTxns(nowMs, opts.batch());
+        List<TxnRecord> due = store.dueMallTxns(clock.millis(), opts.batch());
         for (TxnRecord txn : due) {
             try {
                 pushOneToMall(txn);
@@ -1073,6 +1145,10 @@ public final class PaymentService {
                     }
                 } else {
                     metrics.countMallPush("refund_queued");
+                    if ("AMOUNT_MISMATCH".equals(out.refundReason()) || "CURRENCY_MISMATCH".equals(out.refundReason())) {
+                        log.error("[payment] the mall queued a refund because the paid amount or currency does not match "
+                                + "channel={} txn=...{} order={} reason={}", chName, tail(txn.transactionId()), orderId, out.refundReason());
+                    }
                     store.settleMall(txn, lease, new MallSync(PaymentRecords.MALL_REFUND_QUEUED, out.refundReason(), 0, true, ""), nowMs);
                     TxnRecord latest = store.findTxn(txn.channel(), txn.txnHi(), txn.txnLo());
                     int latestRev = latest != null ? latest.factRevision() : txn.factRevision();
@@ -1085,6 +1161,8 @@ public final class PaymentService {
             } catch (MallClientException e) {
                 if (e.kind() == MallClientException.Kind.CONFLICT || e.kind() == MallClientException.Kind.INVALID) {
                     metrics.countMallPush("rejected");
+                    log.error("[payment] the mall rejected a payment, manual handling needed channel={} txn=...{} order={}: {}",
+                            chName, tail(txn.transactionId()), orderId, e.getMessage());
                     store.settleMall(txn, lease, new MallSync(PaymentRecords.MALL_REJECTED, "", txn.mallRevision(), false, errorClass(e)), nowMs);
                 } else {
                     metrics.countMallPush("retry");
@@ -1101,11 +1179,15 @@ public final class PaymentService {
                 store.settleMall(txn, lease, new MallSync(txn.mallState(), txn.mallRefundReason(), txn.factRevision(), true, ""), nowMs);
             } else {
                 metrics.countMallPush("retry");
+                log.error("[payment] the mall acknowledged an older fact revision channel={} txn=...{} pushed={} acknowledged={}",
+                        chName, tail(txn.transactionId()), txn.factRevision(), acked);
                 store.deferMall(txn, lease, nowMs + backoffMs(txn.mallAttempts() + 1, opts.mallBackoffMax()), "mall_revision_behind", nowMs);
             }
         } catch (MallClientException e) {
             if (e.kind() == MallClientException.Kind.INVALID) {
                 metrics.countMallPush("rejected");
+                log.error("[payment] the mall rejected a fact revision, manual handling needed channel={} txn=...{} revision={}: {}",
+                        chName, tail(txn.transactionId()), txn.factRevision(), e.getMessage());
                 store.settleMall(txn, lease, new MallSync(txn.mallState(), txn.mallRefundReason(), txn.mallRevision(), false, "mall_invalid_revision"), nowMs);
             } else {
                 metrics.countMallPush("retry");
@@ -1144,12 +1226,16 @@ public final class PaymentService {
         Key128 key = PaymentKeys.txnKey(item.transactionId());
         TxnRecord txn = store.findTxn(ch.id().getNumber(), key.hi(), key.lo());
         if (txn == null) {
+            log.error("[payment] the mall asks to refund a payment this service has no record of channel={} txn=...{} order={}",
+                    ch.name(), tail(item.transactionId()), item.orderId());
             closeRefundQuietly(ch, item, "TXN_NOT_FOUND");
             return;
         }
         if (!Objects.equals(txn.transactionId(), item.transactionId())
                 || txn.paidAmountMinor() != item.amountMinor()
                 || !Objects.equals(txn.paidCurrency(), item.currency())) {
+            log.error("[payment] the mall's refund request does not match the recorded payment channel={} txn=...{} order={}",
+                    ch.name(), tail(item.transactionId()), item.orderId());
             closeRefundQuietly(ch, item, "TXN_FACT_MISMATCH");
             return;
         }
@@ -1200,7 +1286,8 @@ public final class PaymentService {
             RefundResult res;
             try {
                 res = ch.refund(new RefundRequest(txn.outTradeNo(), txn.transactionId(), outRefundNo,
-                        txn.paidAmountMinor(), txn.paidCurrency(), opts.refundReason(), txn.channelToken(), txn.channelOrderId()));
+                        txn.paidAmountMinor(), txn.paidCurrency(), opts.refundReason(), txn.channelToken(), txn.channelOrderId()),
+                        Deadline.after(BACKGROUND_CALL_MILLIS));
                 metrics.observeChannelCall(ch.name(), "refund", null);
             } catch (ChannelException e) {
                 metrics.observeChannelCall(ch.name(), "refund", e);
@@ -1214,6 +1301,8 @@ public final class PaymentService {
             }
             if (res.state() == RefundState.FAILED) {
                 metrics.countRefund(ch.name(), "failed");
+                log.error("[payment] the channel cannot refund this payment, manual handling needed channel={} txn=...{} order={} detail={}",
+                        ch.name(), tail(txn.transactionId()), item.orderId(), res.detail());
                 long next = nowMs + 60_000L;
                 try {
                     mall.closeRefund(new RefundClosure(item.orderId(), ch.name(), item.transactionId(), closeReason(res.detail())));
@@ -1242,6 +1331,8 @@ public final class PaymentService {
             store.saveRefund(txn, lease, new RefundProgress(PaymentRecords.REFUND_REPORTED, outRefundNo, refundId, refundMs, 0L, ""), nowMs);
         } catch (MallClientException e) {
             if (e.kind() == MallClientException.Kind.CONFLICT) {
+                log.error("[payment] the mall rejected a refund receipt, manual handling needed channel={} txn=...{} order={}: {}",
+                        ch.name(), tail(txn.transactionId()), item.orderId(), e.getMessage());
                 store.saveRefund(txn, lease, new RefundProgress(PaymentRecords.REFUND_REPORTED, outRefundNo, refundId, refundMs, nowMs + 3_600_000L, "mall_conflict"), nowMs);
             } else {
                 store.saveRefund(txn, lease, new RefundProgress(state, outRefundNo, refundId, refundMs, retryAt, errorClass(e)), nowMs);
@@ -1258,10 +1349,7 @@ public final class PaymentService {
     }
 
     public void finalizePending() {
-        long nowMs = clock.millis();
-        long oldest = store.oldestFinalizePendingMs();
-        metrics.setFinalizeOldestPendingSeconds((oldest > 0L && nowMs > oldest) ? (nowMs - oldest) / 1000.0 : 0.0);
-        List<TxnRecord> due = store.dueFinalize(nowMs, opts.batch());
+        List<TxnRecord> due = store.dueFinalize(clock.millis(), opts.batch());
         for (TxnRecord txn : due) {
             try {
                 finalizeOne(txn);
@@ -1288,13 +1376,14 @@ public final class PaymentService {
             return;
         }
         try {
-            fin.finalizePurchase(txn.productId(), txn.channelToken());
+            fin.finalizePurchase(txn.productId(), txn.channelToken(), Deadline.after(BACKGROUND_CALL_MILLIS));
             metrics.observeChannelCall(ch.name(), "finalize", null);
             store.saveFinalize(txn, lease, PaymentRecords.FINALIZE_DONE, 0L, nowMs);
         } catch (ChannelException e) {
             metrics.observeChannelCall(ch.name(), "finalize", e);
-            if (e.kind() == ChannelException.Kind.CALL_ERROR
-                    && (e.status() == 400 || e.status() == 404 || e.status() == 410)) {
+            if (e.rejectsPurchase()) {
+                log.error("[payment] the channel permanently rejected finalizing a payment, manual handling needed channel={} txn=...{}: {}",
+                        ch.name(), tail(txn.transactionId()), e.getMessage());
                 store.saveFinalize(txn, lease, PaymentRecords.FINALIZE_FAILED, 0L, nowMs);
                 return;
             }
@@ -1304,34 +1393,46 @@ public final class PaymentService {
         }
     }
 
+    /** 逐个渠道补漏；一个渠道出错（连同它的游标读写失败）不耽误后面的渠道。 */
     public void pollHistory() {
         for (PaymentChannel ch : channels.values()) {
-            if (!(ch instanceof PaymentChannel.HistoryPoller poller)) {
-                continue;
-            }
-            long owner = SECURE_RANDOM.nextLong() | 1L;
-            Instant now = clock.instant();
-            long nowMs = now.toEpochMilli();
-            CursorClaim claim = store.claimCursor(ch.id().getNumber(), owner,
-                    now.minus(opts.historyLookback()).toEpochMilli(), nowMs + 90_000L, nowMs);
-            if (!claim.claimed()) {
-                continue;
-            }
-            long nextCursorMs = claim.cursorMs();
-            try {
-                Instant from = Instant.ofEpochMilli(claim.cursorMs()).minus(HISTORY_OVERLAP);
-                HistoryPollResult res = poller.pollHistory(from);
-                metrics.observeChannelCall(ch.name(), "history", null);
-                for (Notification note : res.notifications()) {
-                    handleNotification(ch, note);
+            if (ch instanceof PaymentChannel.HistoryPoller poller) {
+                try {
+                    pollOne(ch, poller);
+                } catch (ChannelException | RuntimeException e) {
+                    log.error("[payment] history catch-up of channel {} failed, the cursor stays: {}", ch.name(), e.getMessage());
                 }
-                nextCursorMs = res.through().toEpochMilli();
+            }
+        }
+    }
+
+    private void pollOne(PaymentChannel ch, PaymentChannel.HistoryPoller poller) throws ChannelException {
+        long owner = SECURE_RANDOM.nextLong() | 1L;
+        Instant now = clock.instant();
+        long nowMs = now.toEpochMilli();
+        CursorClaim claim = store.claimCursor(ch.id().getNumber(), owner,
+                now.minus(opts.historyLookback()).toEpochMilli(), nowMs + 90_000L, nowMs);
+        if (!claim.claimed()) {
+            return;
+        }
+        long nextCursorMs = claim.cursorMs();
+        try {
+            HistoryPollResult res;
+            try {
+                res = poller.pollHistory(Instant.ofEpochMilli(claim.cursorMs()).minus(HISTORY_OVERLAP),
+                        Deadline.after(HISTORY_POLL_MILLIS));
+                metrics.observeChannelCall(ch.name(), "history", null);
             } catch (ChannelException | RuntimeException e) {
                 metrics.observeChannelCall(ch.name(), "history", e);
-                log.error("[payment] pollHistory channel={} failed: {}", ch.name(), e.getMessage());
-            } finally {
-                store.advanceCursor(ch.id().getNumber(), owner, nextCursorMs, clock.millis());
+                throw e;
             }
+            for (Notification note : res.notifications()) {
+                handleNotification(ch, note);
+            }
+            nextCursorMs = res.through().toEpochMilli();
+        } finally {
+            // 没做完就不动游标，只交还租约
+            store.advanceCursor(ch.id().getNumber(), owner, nextCursorMs, clock.millis());
         }
     }
 
@@ -1339,13 +1440,18 @@ public final class PaymentService {
     // 辅助函数
     // ---------------------------------------------------------------------------
 
-    private QueryResult queryChannel(PaymentChannel ch, IntentRecord intent) throws ChannelException {
+    /** 请求路径上一次渠道或商城调用的截止：单次上限与请求剩余时间取早。 */
+    private static Deadline requestCall(Deadline request) {
+        return request.earlierOf(Deadline.after(REQUEST_CALL_MILLIS));
+    }
+
+    private QueryResult queryChannel(PaymentChannel ch, IntentRecord intent, Deadline deadline) throws ChannelException {
         String outTradeNo = PaymentKeys.outTradeNo(intent.orderId());
         Ref ref = intent.channelRef().isEmpty() ? Ref.EMPTY
                 : new Ref(intent.channelRef(), intent.channelRefMs() > 0 ? Instant.ofEpochMilli(intent.channelRefMs()) : null);
         QueryResult res;
         try {
-            res = ch.query(new QueryRequest(outTradeNo, intent.payerId(), ref, intent.amountMinor(), intent.currency()));
+            res = ch.query(new QueryRequest(outTradeNo, intent.payerId(), ref, intent.amountMinor(), intent.currency()), deadline);
             metrics.observeChannelCall(ch.name(), "query", null);
         } catch (ChannelException e) {
             if (e.kind() != ChannelException.Kind.QUERY_UNSUPPORTED) {

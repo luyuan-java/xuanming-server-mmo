@@ -24,7 +24,6 @@ import com.game.discovery.world.RedissonWorldChannelStore;
 import com.game.discovery.world.WorldChannelStore;
 import com.game.discovery.world.WorldPlanBatch;
 import com.game.discovery.world.WorldPlanWriteResult;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.proto.GateTokenPayload;
 import com.game.scenemanager.RedisSceneNodeSource;
 import com.game.scenemanager.SceneAssigner;
@@ -82,7 +81,7 @@ class TravelRouterRedisIntegrationTest {
         sceneDirectory = new NodeDirectory<>(redis, REDIS_KEYS, NodeTypes.SCENE, SceneNodeInfo.parser());
         marks = new GateDrainMarks(redis, REDIS_KEYS);
         router = new TravelRouter(store, new RedisSceneNodeSource(redis, REDIS_KEYS), new RedisGateSource(redis, REDIS_KEYS), WORLD,
-                ZoneMergeFence.OPEN, new GateTokenIssuer(GateTokens.ofUtf8(SECRET), Clock.systemUTC(), new SecureRandom()),
+                new GateTokenIssuer(GateTokens.ofUtf8(SECRET), Clock.systemUTC(), new SecureRandom()),
                 new SimpleMeterRegistry());
     }
 

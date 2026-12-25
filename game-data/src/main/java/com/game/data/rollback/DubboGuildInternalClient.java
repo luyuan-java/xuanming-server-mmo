@@ -82,6 +82,7 @@ public final class DubboGuildInternalClient implements GuildDivergenceGate.Clien
                     ref.setUrl(url);
                     ref.setRetries(0);
                     ref.setCheck(false);
+                    ref.setParameters(com.game.api.rpc.DubboReconnectParameters.asMap());
                     ref.setTimeout((int) Math.min(Integer.MAX_VALUE, defaultTimeout.toMillis()));
                     service = ref.get();
                     reference = ref;

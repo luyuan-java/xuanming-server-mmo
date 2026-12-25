@@ -222,6 +222,119 @@ class MallOrderStoreTest {
         }
     }
 
+    @Test
+    void 超过支付窗口加宽限仍未付款的订单被取消并释放预占_宽限内与已付款的不动() {
+        try (var db = new MallTestDatabase()) {
+            db.sku(1, 5);
+            var unpaid = db.store.create(BUYER, new MallApi.CreateOrder("expire-order-001", 1, 2, "fixture-account", "1"));
+            var paid = db.store.create(BUYER, new MallApi.CreateOrder("expire-order-002", 1, 1, "fixture-account", "1"));
+            db.store.recordTrustedPayment(payment(paid, "expire-paid-002"));
+            long due = unpaid.paymentDeadlineMs() + MallOrderStore.EXPIRY_GRACE_MS;
+            assertThat(at(db, due - 1).expireOverdueOrders()).as("宽限期内不提前取消").isZero();
+            assertThat(db.stock(1, "lock_stock")).isEqualTo(2);
+            assertThat(at(db, due).expireOverdueOrders()).isEqualTo(1);
+            assertThat(at(db, due).expireOverdueOrders()).as("重复扫描幂等").isZero();
+            assertThat(db.store.paymentOrderView(unpaid.orderId()).state()).isEqualTo("CANCELLED");
+            assertThat(db.store.paymentOrderView(paid.orderId()).state()).isEqualTo("DELIVERY_PENDING");
+            assertThat(db.stock(1, "lock_stock")).isZero();
+            assertThat(db.stock(1, "stock")).as("未付款的取消不扣库存").isEqualTo(4);
+            // 取消之后渠道才到的付款照常走迟到退款，不会把订单复活。
+            assertThat(db.store.recordTrustedPayment(payment(unpaid, "expire-late-001")).state()).isEqualTo("REFUND_PENDING");
+        }
+    }
+
+    private static MallOrderStore at(MallTestDatabase db, long nowMs) {
+        return new MallOrderStore(db.jdbc, new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.source),
+                java.time.Clock.fixed(java.time.Instant.ofEpochMilli(nowMs), java.time.ZoneOffset.UTC), MallTestDatabase.properties());
+    }
+
+    @Test
+    void 订单列表按下单先后翻页_同一毫秒的按订单号接着翻() {
+        try (var db = new MallTestDatabase()) {
+            db.sku(1, 5);
+            List<String> sameMs = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                sameMs.add(db.store.create(BUYER, new MallApi.CreateOrder("list-page-00" + i, 1, 1, "fixture-account", "1")).orderId());
+            }
+            sameMs.sort(null);
+            String earlier = at(db, 999_000).create(BUYER, new MallApi.CreateOrder("list-page-009", 1, 1, "fixture-account", "1")).orderId();
+            var first = db.store.list(BUYER, new DeliveryApi.OrderPage("", 2, "fixture-account", "1"));
+            assertThat(first).extracting(MallApi.Order::orderId).containsExactly(earlier, sameMs.get(0));
+            assertThat(db.store.list(BUYER, new DeliveryApi.OrderPage(sameMs.get(0), 10, "fixture-account", "1")))
+                    .extracting(MallApi.Order::orderId).containsExactly(sameMs.get(1), sameMs.get(2));
+        }
+    }
+
+    @Test
+    void 交付待办按订单号翻页_游标是最后处理到的单_到头为空串_畸形游标拒绝() {
+        try (var db = new MallTestDatabase()) {
+            db.sku(1, 5);
+            List<String> orders = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                var order = db.store.create(BUYER, new MallApi.CreateOrder("poll-page-00" + i, 1, 1, "fixture-account", "1"));
+                db.store.recordTrustedPayment(payment(order, "poll-pay-00" + i));
+                orders.add(order.orderId());
+            }
+            orders.sort(null);
+            var delivery = new DeliveryStore(db.jdbc, new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.source),
+                    MallTestDatabase.properties(), com.game.common.RunMode.TEST);
+            var first = delivery.poll(new DeliveryApi.Poll(2, "")).entries();
+            assertThat(first).extracting(entry -> entry.intent().orderId()).containsExactly(orders.get(0), orders.get(1));
+            assertThat(first).extracting(DeliveryApi.Entry::cursor).containsExactly(orders.get(0), orders.get(1));
+            assertThat(delivery.poll(new DeliveryApi.Poll(2, orders.get(1))).entries()).singleElement().satisfies(entry -> {
+                assertThat(entry.intent().orderId()).isEqualTo(orders.get(2));
+                assertThat(entry.cursor()).isEmpty();
+            });
+            assertThatThrownBy(() -> delivery.poll(new DeliveryApi.Poll(2, "v1:0:" + orders.get(0))))
+                    .isInstanceOfSatisfying(MallException.class, e -> assertThat(e.status()).isEqualTo(400));
+        }
+    }
+
+    @Test
+    void 列表与按请求号重放都带绑定付款的最新修订号() {
+        try (var db = new MallTestDatabase()) {
+            db.sku(1, 5);
+            var request = new MallApi.CreateOrder("revision-view-001", 1, 1, "fixture-account", "1");
+            var order = db.store.create(BUYER, request);
+            db.store.recordTrustedPayment(payment(order, "revision-view-pay"));
+            new PaymentRevisionStore(db.jdbc, new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.source), java.time.Clock.systemUTC(),
+                    MallTestDatabase.properties(), com.game.common.RunMode.TEST)
+                    .record(new MallApi.Revision(order.orderId(), "test-channel", "revision-view-pay", 1, "REVOKED"));
+            var view = db.store.paymentOrderView(order.orderId());
+            assertThat(view.state()).isEqualTo("REVERSING");
+            assertThat(view.paymentRevision()).isEqualTo(1);
+            assertThat(db.store.list(BUYER, new DeliveryApi.OrderPage("", 10, "fixture-account", "1"))).containsExactly(view);
+            assertThat(db.store.create(BUYER, request)).isEqualTo(view);
+        }
+    }
+
+    @Test
+    void 货币商品按数量冻结与下发_越过单笔上限或两种发放物都有的商品不能下单() {
+        try (var db = new MallTestDatabase()) {
+            db.sku(1, 10);
+            db.jdbc.update("UPDATE commerce_sku_grant SET item_config_id=0,count_per_unit=0,currency_type=1,currency_amount=180 WHERE sku_id=1");
+            var order = db.store.create(BUYER, new MallApi.CreateOrder("currency-order-001", 1, 3, "fixture-account", "1"));
+            db.store.recordTrustedPayment(payment(order, "currency-pay-001"));
+            var delivery = new DeliveryStore(db.jdbc, new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.source),
+                    MallTestDatabase.properties(), com.game.common.RunMode.TEST);
+            assertThat(delivery.poll(10)).singleElement().satisfies(intent -> {
+                assertThat(intent.itemConfigId()).isZero();
+                assertThat(intent.itemCount()).isZero();
+                assertThat(intent.currencyType()).isEqualTo(1);
+                assertThat(intent.currencyAmount()).isEqualTo(540);
+            });
+            db.jdbc.update("UPDATE commerce_sku_grant SET currency_amount=? WHERE sku_id=1", DeliveryStore.MAX_CURRENCY_GRANT);
+            assertThatThrownBy(() -> db.store.create(BUYER, new MallApi.CreateOrder("currency-order-002", 1, 2, "fixture-account", "1")))
+                    .isInstanceOfSatisfying(MallException.class, e -> assertThat(e.status()).isEqualTo(409));
+            assertThatThrownBy(() -> db.jdbc.update("UPDATE commerce_sku_grant SET item_config_id=10,count_per_unit=1 WHERE sku_id=1"))
+                    .as("两种发放物都有由表约束拦下").isInstanceOf(DataAccessException.class);
+            assertThat(db.stock(1, "lock_stock")).isZero();
+            // 冻结之后条款坏了：不猜，按存储损坏报错。
+            db.jdbc.update("UPDATE commerce_order_grant SET item_config_id=10,count_per_unit=1");
+            assertThatThrownBy(() -> delivery.poll(10)).isInstanceOfSatisfying(MallException.class, e -> assertThat(e.status()).isEqualTo(503));
+        }
+    }
+
     private static MallApi.Payment payment(MallApi.Order order, String transaction) {
         return new MallApi.Payment(order.orderId(), "test-channel", transaction, order.amountMinor(), order.currency());
     }

@@ -3,7 +3,6 @@ package com.game.common.token;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
-import com.game.common.RunMode;
 import com.game.proto.SpectateTicket;
 import com.game.proto.SpectateTicketPayload;
 import com.google.protobuf.ByteString;
@@ -92,22 +91,6 @@ class SpectateTicketsTest {
         assertThat(disabled.verify(tickets.sign(payload()), PLAYER, BATTLE, NOW).failure()).isEqualTo(SpectateTickets.Failure.NO_SECRET);
         assertThatIllegalStateException().isThrownBy(() -> disabled.sign(payload()));
         assertThat(SpectateTickets.ofUtf8(null)).isSameAs(SpectateTickets.disabled());
-    }
-
-    @Test
-    void 密钥门禁_prod拒绝空的太短的与别的信任域相同的_dev只告警() {
-        String good = "x".repeat(32);
-
-        assertThat(SpectateSecretPolicy.check(good, RunMode.PROD, "gate-secret", null).problem()).isEqualTo(SpectateSecretPolicy.Problem.NONE);
-        assertThat(SpectateSecretPolicy.check(good, RunMode.PROD).refused()).isFalse();
-        assertThat(SpectateSecretPolicy.check("", RunMode.PROD).refused()).isTrue();
-        assertThat(SpectateSecretPolicy.check(null, RunMode.PROD).problem()).isEqualTo(SpectateSecretPolicy.Problem.MISSING);
-        assertThat(SpectateSecretPolicy.check("  \t", RunMode.PROD).problem()).as("纯空白等于没配").isEqualTo(SpectateSecretPolicy.Problem.MISSING);
-        assertThat(SpectateSecretPolicy.check("x".repeat(31), RunMode.PROD).problem()).isEqualTo(SpectateSecretPolicy.Problem.TOO_SHORT);
-        assertThat(SpectateSecretPolicy.check(" " + good + "\n", RunMode.PROD, good).problem()).as("去首尾空白后比较")
-                .isEqualTo(SpectateSecretPolicy.Problem.SAME_AS_OTHER_DOMAIN);
-        assertThat(SpectateSecretPolicy.check("", RunMode.DEV).action()).isEqualTo(BattleSecretPolicy.Action.WARN);
-        assertThat(SpectateSecretPolicy.check("short", RunMode.TEST).action()).isEqualTo(BattleSecretPolicy.Action.WARN);
     }
 
     private static SpectateTicket ticketOf(ByteString bytes) {

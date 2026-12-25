@@ -4,6 +4,7 @@ import com.game.common.combat.CombatDamageRules;
 import com.game.proto.BattleAction;
 import com.game.proto.BattleEventItem;
 import com.game.proto.eBattleEventType;
+import com.game.proto.eBattleHitKind;
 import com.game.table.SkillTable;
 import java.util.ArrayList;
 import java.util.List;
@@ -56,7 +57,7 @@ final class ClassSkillExecution {
         for (BattleUnit candidate : ctx.units()) {
             if (candidate.isActive() && (actor.teamIndex() == candidate.teamIndex()) == allies) candidates.add(candidate);
         }
-        boolean healing = skill.getHealMultiplier() > 0 || skill.getHealPerLevel() > 0;
+        boolean healing = heals(skill);
         candidates.sort((left, right) -> {
             boolean leftPrimary = primaryTargetId != 0 && left.actorId() == primaryTargetId;
             boolean rightPrimary = primaryTargetId != 0 && right.actorId() == primaryTargetId;
@@ -74,19 +75,21 @@ final class ClassSkillExecution {
 
     Outcome execute(BattleUnit actor, BattleAction action, SkillTable skill) {
         if (checks.checkActionPrerequisites(actor, action) != ActionChecks.SUCCESS) {
-            return skill.getTargetTeam() == ENEMY ? Outcome.FALLBACK_ATTACK : Outcome.SKIPPED;
+            // 敌方技能放不出来降级成普攻，被封物时普攻同样出不了手；友方 / 自身技能不降级，这一手作废。
+            return skill.getTargetTeam() == ENEMY && !ctx.configured.isPhysicalSealed(actor) ? Outcome.FALLBACK_ATTACK : Outcome.SKIPPED;
         }
         List<BattleUnit> targets = selectTargets(actor, skill, action.getTargetId());
         if (targets.isEmpty()) return Outcome.SKIPPED;
         int rank = rank(actor, skill);
         if (skill.getCooldownRounds() != 0) {
             // uint32 回合口径；本回合末先衰减一次，随后才经历配置数量的完整冷却回合。
-            int cd = ctx.effectiveCooldownRounds(skill.getCooldownRounds() + 1);
-            actor.state().putSkillCooldownRounds(skill.getId(), cd);
+            actor.state().putSkillCooldownRounds(skill.getId(),
+                    ctx.realm.cooldownRounds(actor, skill.getCooldownRounds()) + 1);
         }
         ctx.events().append(eBattleEventType.BATTLE_EVENT_SKILL, actor.actorId(), targets.getFirst().actorId())
                 .setSkillTableId(skill.getId());
-        consumeMana(actor, skill);
+        ctx.configured.equipment.consumeMana(actor, skill);
+        int eventsBegin = ctx.events().eventCount();
         double baseDamage = skill.getTargetTeam() == ENEMY
                 ? ctx.data().skillDamage(skill.getId(), EquipmentCombatRules.skillLevel(actor.level(), actor.combat())) : 0;
         try {
@@ -99,17 +102,13 @@ final class ClassSkillExecution {
         } finally {
             ctx.events().setHitIndex(0);
         }
+        ctx.configured.finishActiveSkillCast(actor, skill.getDamageType(), eventsBegin, heals(skill),
+                new BattleEffect.Hit(skill.getId(), rank, BattleEffect.DIRECT, targets.getFirst().actorId()));
         return Outcome.EXECUTED;
     }
 
-    private void consumeMana(BattleUnit actor, SkillTable skill) {
-        long cost = ctx.encounter.adjustWeeklySkillManaCost(actor, skill, BattleRules.skillManaCost(skill, actor.maxMana()));
-        if (cost == 0) return;
-        long before = actor.mana();
-        actor.setMana(Long.compareUnsigned(before, cost) > 0 ? before - cost : 0);
-        long spent = before - actor.mana();
-        event(eBattleEventType.BATTLE_EVENT_MANA, actor, actor, skill).setValue(spent)
-                .setManaDelta(EventLog.signedManaDelta(spent, false));
+    static boolean heals(SkillTable skill) {
+        return skill.getHealMultiplier() > 0 || skill.getHealPerLevel() > 0;
     }
 
     private void apply(BattleUnit actor, BattleUnit target, SkillTable skill, int rank, double baseDamage, long primary) {
@@ -119,45 +118,25 @@ final class ClassSkillExecution {
                 return;
             }
             if (baseDamage > 0) {
-                long attack = CombatDamageRules.selectAttack(skill.getDamageType(), ctx.effectivePhysicalAttack(actor), actor.magicAttack());
+                long attack = CombatDamageRules.selectAttack(skill.getDamageType(), ctx.effectivePhysicalAttack(actor), ctx.effectiveMagicAttack(actor));
                 BattleContext.FinalDamage damage = ctx.calculateFinalDamage(actor, target, baseDamage, attack,
                         skill.getAttackMultiplier(), skill.getDamageType());
-                double amount = damage.value() * ClassSkillRules.damageRankFactor(rank);
-                boolean isMultiTarget = skill.getMaxTargets() > 1;
-                if (ctx.configured.activeFor(actor,target)) {
-                    var hit = new BattleEffect.Hit(skill.getId(),rank,BattleEffect.DIRECT,primary);
-                    hit.critical = damage.critical();
-                    hit.isMultiTargetSkill = isMultiTarget;
-                    ctx.configured.impact.damage(actor,target,amount,skill.getDamageType(),hit,com.game.proto.eBattleHitKind.BATTLE_HIT_NORMAL);
-                } else {
-                    boolean isPrimaryTarget = primary == 0L || target.actorId() == primary;
-                    boolean[] splashReduced = new boolean[1];
-                    long dealt = ctx.encounter.applyLegacyDamage(actor, target, amount, skill.getDamageType(), true,
-                            isMultiTarget, isPrimaryTarget, splashReduced);
-                    ctx.encounter.recordTrialDirectDamage(actor, target, skill.getDamageType(), dealt);
-                    if (dealt != 0) ctx.encounter.recordEffectiveContribution(actor);
-                    var dmgEv = event(eBattleEventType.BATTLE_EVENT_DAMAGE, actor, target, skill)
-                            .setValue(dealt).setIsCritical(damage.critical());
-                    if (splashReduced[0]) dmgEv.setIsSplashReduced(true);
-                    if (target.health() == 0) ctx.handleDeath(target, actor.actorId());
-                }
+                double amount = damage.value() * ClassSkillRules.damageRankFactor(rank) * ctx.pvpSkillDamageFactor(skill.getId());
+                var hit = new BattleEffect.Hit(skill.getId(), rank, BattleEffect.DIRECT, primary);
+                hit.critical = damage.critical();
+                hit.isMultiTargetSkill = Integer.compareUnsigned(actor.isPet() ? skill.getPetMaxTargets() : skill.getMaxTargets(), 1) > 0;
+                ctx.configured.impact.damage(actor, target, amount, skill.getDamageType(), hit, eBattleHitKind.BATTLE_HIT_NORMAL);
             }
         }
         if (target.isDead()) return;
-        if (skill.getHealMultiplier() > 0 || skill.getHealPerLevel() > 0) {
-            double amount = ctx.classSkillHealAmount(actor,skill,rank,target);
-            if (ctx.configured.hasEffects(actor) || ctx.configured.hasEffects(target)) {
-                ctx.configured.impact.heal(actor,target,amount,new BattleEffect.Hit(skill.getId(),rank,BattleEffect.DIRECT,primary),false,false);
-            } else {
-                long healed = ctx.applyHeal(target, amount);
-                ctx.encounter.recordTrialMonsterHeal(actor, target, healed);
-                if (healed != 0) ctx.encounter.recordEffectiveContribution(actor);
-                event(eBattleEventType.BATTLE_EVENT_HEAL, actor, target, skill).setValue(healed);
-            }
+        if (heals(skill)) {
+            // 满血也发一条（value = 0）：演出要知道这一下奶给了谁
+            ctx.configured.impact.heal(actor, target, ctx.classSkillHealAmount(actor, skill, rank, target),
+                    new BattleEffect.Hit(skill.getId(), rank, BattleEffect.DIRECT, 0), false, false);
         }
         if (skill.getRestoreManaPercent() > 0) {
             long amount = ClassSkillRules.ceilRatio(target.maxMana(), skill.getRestoreManaPercent() * ClassSkillRules.supportRankFactor(rank));
-            long restored = target.restoreMana(amount);
+            long restored = target.restoreMana(ctx.realm.manaRegen(target, amount));
             event(eBattleEventType.BATTLE_EVENT_MANA, actor, target, skill).setValue(restored)
                     .setManaDelta(EventLog.signedManaDelta(restored, true));
         }
@@ -176,8 +155,8 @@ final class ClassSkillExecution {
                 ctx.encounter.recordEffectiveContribution(actor);
                 clearedWeekly = true;
                 dispelledTotal += clearedDebuffs;
-                if (actor.teamIndex() == target.teamIndex()) {
-                    ctx.encounter.markAntiControlOrSeasonSkill(EncounterMechanics.ownerPlayerIdOf(actor));
+                if (actor.isPlayer() && actor.teamIndex() == target.teamIndex()) {
+                    ctx.encounter.markAntiControlOrSeasonSkill(actor.actorId());
                 }
             }
             if (dispelledTotal > 0) {

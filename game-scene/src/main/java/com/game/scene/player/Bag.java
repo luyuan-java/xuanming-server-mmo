@@ -97,6 +97,7 @@ public final class Bag {
         BagItem restored = new BagItem(source.getItemUuid(), source.getConfigId(), 1, nextAcquireSeq++,
                 source.getBound(), source.getUnknownFields());
         if (source.hasEquipment()) restored.equipment(source.getEquipment());
+        if (source.hasSealedSkillBook()) restored.sealedSkillBook(source.getSealedSkillBook());
         place(restored, slot);
         return OK;
     }
@@ -133,15 +134,14 @@ public final class Bag {
         if (source.guid() == 0 || source.guid() == -1L || source.size() <= 0 || byGuid.containsKey(source.guid()) || nextAcquireSeq == 0) {
             return INVALID_PARAM;
         }
-        boolean plainStackable = spec.stackable() && source.equipment() == null && source.unknownFields().asMap().isEmpty();
+        boolean plainStackable = spec.stackable() && plain(source);
         if (plainStackable) {
             long maxStack = Integer.toUnsignedLong(spec.maxStackSize());
             List<BagItem> partials = new ArrayList<>();
             long mergeCap = 0;
             for (BagItem existing : itemsByAcquireOrder()) {
                 if (existing.configId() == source.configId() && existing.bound() == source.bound()
-                        && existing.equipment() == null
-                        && existing.unknownFields().asMap().isEmpty() && existing.size() < maxStack) {
+                        && plain(existing) && existing.size() < maxStack) {
                     partials.add(existing);
                     mergeCap += maxStack - existing.size();
                 }
@@ -176,9 +176,8 @@ public final class Bag {
         }
         BagItem moved = new BagItem(source.guid(), source.configId(), source.size(), nextAcquireSeq++,
                 source.bound(), source.unknownFields());
-        if (source.equipment() != null) {
-            moved.equipment(source.equipment());
-        }
+        moved.equipment(source.equipment());
+        moved.sealedSkillBook(source.sealedSkillBook());
         place(moved, slot);
         return OK;
     }
@@ -253,7 +252,7 @@ public final class Bag {
      * 批量入包（基线 BagService::AddItems 的容器部分：ReserveForBatchAdd + 逐配置 AddItem）。整批原子。
      *
      * @param counts 配置号 → 数量（每项 1 .. 2^32−1）
-     * @return 0 = 成功；6004 数量非法或发不出号；1001 表里没有；1002 堆叠上限为 0；6006 放不下（含装备栏部位不符）
+     * @return 0 = 成功；6004 数量非法或发不出号；1001 表里没有；1002 堆叠上限为 0；{@link #NO_SPACE} 放不下（含装备栏部位不符）
      */
     public AddResult add(Map<Integer, Long> counts, ItemCatalog catalog, ItemGuids guids) {
         return add(counts, false, catalog, guids);
@@ -284,7 +283,7 @@ public final class Bag {
             specs.put(configId, spec);
         }
         if (type.layout() == BagType.Layout.SLOTTED) {
-            // 部位为 0 的物品进不了装备栏（基线 CanReserve 判否 → 6006）；同基线排在全部查表（1001 / 1002）之后
+            // 部位为 0 的物品进不了装备栏（基线 CanReserve 判否 → NO_SPACE）；同基线排在全部查表（1001 / 1002）之后
             for (ItemSpec spec : specs.values()) {
                 if (spec.equipKind() == 0) {
                     return AddResult.rejected(NO_SPACE);
@@ -433,7 +432,7 @@ public final class Bag {
     }
 
     private static boolean plain(BagItem item) {
-        return item.equipment() == null && item.unknownFields().asMap().isEmpty();
+        return item.equipment() == null && item.sealedSkillBook() == null && item.unknownFields().asMap().isEmpty();
     }
 
     /** 装备材料的候选扣除：先问足量，再只抽普通单位（优先扣绑定堆，保留可交易堆），版本不认识的整实例保持原样。 */
@@ -473,6 +472,7 @@ public final class Bag {
     /**
      * 按持有夹紧扣除某配置（回合制战斗结算的消耗；基线 {@code RemoveItemsClamped}）：优先扣绑定堆、同绑定态按<b>格子号升序</b>
      * 逐个实例抽取，直到抽满 {@code count} 或没有了；抽空的实例当场回收。扣不满不报错。
+     * 带更新版本字段的实例不当普通单位抽（同基线 {@code ItemStore::DrainStacks}）。
      *
      * @return 被抽到的实例（按抽取顺序）；没有持有为空表
      */
@@ -487,7 +487,8 @@ public final class Bag {
         }
         List<BagItem> candidates = new ArrayList<>();
         for (BagItem item : items()) {
-            if (item.configId() == configId && item.size() > 0 && (!tradableOnly || !item.bound())) {
+            if (item.configId() == configId && item.size() > 0 && !item.carriesNewerVersionFields()
+                    && (!tradableOnly || !item.bound())) {
                 candidates.add(item);
             }
         }

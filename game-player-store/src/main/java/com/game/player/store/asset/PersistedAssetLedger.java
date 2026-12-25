@@ -22,7 +22,7 @@ public final class PersistedAssetLedger {
 
     private static final PersistedAssetLedger EMPTY = new PersistedAssetLedger(Map.of(), null);
 
-    /** 流号 → 这条流（已通过校验：恰好 16 个字、原因与部分名单升序且在窗内）。 */
+    /** 流号 → 这条流（已通过校验：位图字数恰好、原因与部分名单升序且在窗内）。 */
     private final Map<Integer, AssetOpStreamLedgerState> streams;
     private final String invalidReason;
 
@@ -150,7 +150,7 @@ public final class PersistedAssetLedger {
         }
     }
 
-    /** 已校验的存档流的窗口视图（16 个字由校验保证）。 */
+    /** 已校验的存档流的窗口视图（位图字数由校验保证）。 */
     private record Window(AssetOpStreamLedgerState s) implements AssetLedgerRules.StreamWindow {
         @Override
         public long epoch() {

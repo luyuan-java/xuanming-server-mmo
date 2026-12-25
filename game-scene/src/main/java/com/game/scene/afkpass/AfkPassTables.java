@@ -74,15 +74,7 @@ public final class AfkPassTables {
         return new AfkPassTables(parsed);
     }
 
-    public static AfkPassTables fromRow(AfkPassRuleTable row) {
-        Rule parsed = parseRow(row, null);
-        return parsed == null ? unavailable() : new AfkPassTables(List.of(parsed));
-    }
-
     private static Rule parseRow(AfkPassRuleTable row, ConfigTables tables) {
-        if (row == null) {
-            return null;
-        }
         int planId = row.getId();
         int periodDays = row.getPeriodDays();
         int currencyType = row.getPriceCurrencyType();
@@ -92,7 +84,8 @@ public final class AfkPassTables {
         int bonusItemId = row.getBonusItemId();
         int bonusItemCount = row.getBonusItemCount();
         String bonusFrameKey = row.getBonusFrameKey();
-        if (planId <= 0
+        // 每个套餐对一个玩家只送一次附赠框，记在游历手记的套餐位图第 id-1 位，所以套餐 id 只能是 1..64
+        if (planId <= 0 || planId > PlayerTravelPass.MAX_BONUS_FRAME_PLAN_ID
                 || periodDays < 1 || periodDays > AfkPassRules.MAX_PERIOD_DAYS
                 || currencyType < 0 || currencyType > 2
                 || price < 1 || price > AfkPassRules.MAX_PRICE
@@ -100,13 +93,13 @@ public final class AfkPassTables {
                 || remindHours < 0 || remindHours > AfkPassRules.MAX_REMIND_BEFORE_HOURS
                 || ((bonusItemId == 0) != (bonusItemCount == 0))
                 || bonusItemCount < 0 || bonusItemCount > 99
-                || (!bonusFrameKey.isEmpty() && !PlayerTravelPass.isValidCosmeticKey(bonusFrameKey))) {
+                || (!bonusFrameKey.isEmpty() && !PlayerTravelPass.isFrameKey(bonusFrameKey))) {
             log.error("[AfkPass] AfkPassRule 规则行越界 plan_id={} period_days={} currency={} price={} max_remaining={} remind_hours={}",
                     planId, periodDays, currencyType, price, maxRemainingDays, remindHours);
             return null;
         }
         String bonusItemName = "";
-        if (bonusItemId != 0 && tables != null) {
+        if (bonusItemId != 0) {
             ItemTable item = tables.item().find(bonusItemId).orElse(null);
             if (item == null) {
                 log.error("[AfkPass] AfkPassRule plan_id={} 引用的直赠道具 bonus_item_id={} 不存在", planId, bonusItemId);

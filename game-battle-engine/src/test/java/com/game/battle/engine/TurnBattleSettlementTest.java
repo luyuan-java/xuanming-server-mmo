@@ -8,12 +8,10 @@ import static com.game.battle.engine.TestBattles.firstEvent;
 import static com.game.battle.engine.TestBattles.request;
 import static com.game.battle.engine.TestBattles.stateActor;
 import static com.game.battle.engine.TestTables.DUNGEON_CONFIG;
-import static com.game.battle.engine.TestTables.DUNGEON_WITH_DROP;
 import static com.game.battle.engine.TestTables.ITEM_MANA_POTION;
 import static com.game.battle.engine.TestTables.ITEM_NOT_BATTLE_USABLE;
 import static com.game.battle.engine.TestTables.ITEM_POTION;
 import static com.game.battle.engine.TestTables.MONSTER_ID;
-import static com.game.battle.engine.TestTables.MONSTER_WITH_DROP;
 import static com.game.battle.engine.TestTables.PET_A;
 import static com.game.battle.engine.TestTables.PLAYER_A;
 import static com.game.battle.engine.TestTables.PLAYER_B;
@@ -21,8 +19,10 @@ import static com.game.battle.engine.TestTables.PLAYER_C;
 import static com.game.battle.engine.TestTables.SKILL_NUKE;
 import static com.game.battle.engine.TestTables.SKILL_POISON;
 import static com.game.battle.engine.TestTables.SUCCESS;
+import static com.game.battle.engine.TestTables.assertConfiguredRewards;
+import static com.game.battle.engine.TestTables.assertNoRewards;
+import static com.game.battle.engine.TestTables.configureRandomRewardPool;
 import static com.game.battle.engine.TestTables.standard;
-import static com.game.battle.engine.TestTables.withDrops;
 import static com.game.proto.eBattleActionType.BATTLE_ACTION_ATTACK;
 import static com.game.proto.eBattleActionType.BATTLE_ACTION_DEFEND;
 import static com.game.proto.eBattleActionType.BATTLE_ACTION_FLEE;
@@ -50,9 +50,9 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
- * 道具、击杀簿、掉落与结算（规格 §6）。
+ * 道具、击杀簿与结算（规格 §6）；奖励档本身的规则在 {@link BattleRewardTest}。
  *
- * <p>前 16 个方法逐条移植基线 {@code turn_battle_engine_test.cpp}（【C++ 断言】），方法上方注明基线用例名与行号；
+ * <p>前几个方法逐条移植基线 {@code turn_battle_engine_test.cpp}（【C++ 断言】），方法上方注明基线用例名与行号；
  * 其后标「Java 追加」的用例按规格 §6 的条文手算。
  */
 class TurnBattleSettlementTest {
@@ -111,9 +111,9 @@ class TurnBattleSettlementTest {
         assertThat(settlement.getItemsConsumedList()).containsExactly(item(ITEM_POTION, 2));
     }
 
-    // 基线 RewardsAccumulateAcrossAllMonstersInGroup（test.cpp:1155-1206）【C++ 断言】
+    // 基线 RewardsStayConfiguredWhileAllMonsterKillsAreRecorded【C++ 断言】
     @Test
-    void 多怪副本按击杀逐只累加奖励() {
+    void 多怪副本奖励仍是固定一份_击杀逐只记录() {
         MemoryBattleData data = standard();
         int monsterX = 7004;
         int monsterY = 7005;
@@ -144,8 +144,7 @@ class TurnBattleSettlementTest {
         assertThat(rounds).as("2 只 × 2 刀，确定性").isEqualTo(4);
 
         BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
-        assertThat(settlement.getExpGain()).isEqualTo(25);
-        assertThat(settlement.getGoldGain()).isEqualTo(12);
+        assertConfiguredRewards(settlement);
         assertThat(settlement.getDefeatedMonstersList()).containsExactly(defeat(monsterX), defeat(monsterY));
         assertThat(engine.buildSettlement(PLAYER_A).getDefeatedMonstersCount()).isEqualTo(2);
     }
@@ -154,6 +153,7 @@ class TurnBattleSettlementTest {
     @Test
     void 胜方里逃跑的玩家不发奖() {
         MemoryBattleData data = standard();
+        configureRandomRewardPool(data, 0, 6);
         int rewardMonster = 7006;
         // 力量 1 每下只打几点，不会误杀；速度 12 最慢：B 的逃跑成功率被夹到上限 0.95
         data.addMonster(rewardMonster).setHealth(150).setStrength(1).setSpeed(12).setExpReward(40).setGoldReward(20);
@@ -186,21 +186,21 @@ class TurnBattleSettlementTest {
 
         BattleSettlementData settlementA = engine.buildSettlement(PLAYER_A);
         assertThat(settlementA.getFled()).isFalse();
-        assertThat(settlementA.getExpGain()).isEqualTo(40);
-        assertThat(settlementA.getGoldGain()).isEqualTo(20);
+        assertConfiguredRewards(settlementA);
+        assertThat(settlementA.getItemsGainedList()).isNotEmpty();
 
         BattleSettlementData settlementB = engine.buildSettlement(PLAYER_B);
         assertThat(settlementB.getFled()).isTrue();
         assertThat(settlementB.getDefeatedMonstersCount()).isZero();
         assertThat(settlementA.getDefeatedMonstersList()).containsExactly(defeat(rewardMonster));
-        assertThat(settlementB.getExpGain()).as("逃跑玩家不能吃队伍的胜利奖励").isZero();
-        assertThat(settlementB.getGoldGain()).isZero();
+        assertNoRewards(settlementB); // 逃跑玩家不能吃队伍的胜利奖励
     }
 
     // 基线 DeadPlayerOnWinningTeamGetsNoReward（test.cpp:1263-1312）【C++ 断言】
     @Test
     void 胜方里阵亡的玩家不发奖() {
         MemoryBattleData data = standard();
+        configureRandomRewardPool(data, 0, 6);
         int bruiserMonster = 7007;
         // 400 血够 A 慢慢磨；普攻 10 × (1 + 2.0) = 30，足以一击带走 1 血的 B
         data.addMonster(bruiserMonster).setHealth(400).setStrength(20).setSpeed(12).setExpReward(60).setGoldReward(30);
@@ -233,15 +233,14 @@ class TurnBattleSettlementTest {
 
         BattleSettlementData settlementA = engine.buildSettlement(PLAYER_A);
         assertThat(settlementA.getIsDead()).isFalse();
-        assertThat(settlementA.getExpGain()).isEqualTo(60);
-        assertThat(settlementA.getGoldGain()).isEqualTo(30);
+        assertConfiguredRewards(settlementA);
+        assertThat(settlementA.getItemsGainedList()).isNotEmpty();
 
         BattleSettlementData settlementB = engine.buildSettlement(PLAYER_B);
         assertThat(settlementB.getIsDead()).isTrue();
         assertThat(settlementB.getDefeatedMonstersCount()).isZero();
         assertThat(settlementA.getDefeatedMonstersList()).containsExactly(defeat(bruiserMonster));
-        assertThat(settlementB.getExpGain()).as("阵亡玩家不吃队伍的胜利奖励").isZero();
-        assertThat(settlementB.getGoldGain()).isZero();
+        assertNoRewards(settlementB); // 阵亡玩家不吃队伍的胜利奖励
     }
 
     // 基线 EveryQualifyingTeamMemberGetsFullReward（test.cpp:1316-1348）【C++ 断言】
@@ -266,12 +265,9 @@ class TurnBattleSettlementTest {
         }
         assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
 
-        BattleSettlementData settlementA = engine.buildSettlement(PLAYER_A);
-        BattleSettlementData settlementB = engine.buildSettlement(PLAYER_B);
-        assertThat(settlementA.getExpGain()).isEqualTo(80);
-        assertThat(settlementA.getGoldGain()).isEqualTo(40);
-        assertThat(settlementB.getExpGain()).as("队友不该被平分掉奖励").isEqualTo(80);
-        assertThat(settlementB.getGoldGain()).isEqualTo(40);
+        // 队友不该被平分掉奖励
+        assertConfiguredRewards(engine.buildSettlement(PLAYER_A));
+        assertConfiguredRewards(engine.buildSettlement(PLAYER_B));
     }
 
     // 基线 PetFinalStateGoesIntoOwnerSettlement（test.cpp:1608-1623）【C++ 断言】
@@ -292,10 +288,10 @@ class TurnBattleSettlementTest {
         assertThat(settlement.getPets(0).getIsDead()).isFalse();
     }
 
-    private static MemoryBattleData twoWeakMonsters(int xId, int yId, int xExp, int yExp, int xGold, int yGold) {
+    private static MemoryBattleData twoWeakMonsters(int xId, int yId) {
         MemoryBattleData data = standard();
-        data.addMonster(xId).setHealth(8).setStrength(1).setSpeed(12).setExpReward(xExp).setGoldReward(xGold);
-        data.addMonster(yId).setHealth(8).setStrength(1).setSpeed(12).setExpReward(yExp).setGoldReward(yGold);
+        data.addMonster(xId).setHealth(8).setStrength(1).setSpeed(12);
+        data.addMonster(yId).setHealth(8).setStrength(1).setSpeed(12);
         data.setDungeonMonsters(DUNGEON_CONFIG, xId, yId);
         return data;
     }
@@ -305,7 +301,7 @@ class TurnBattleSettlementTest {
     void 击杀簿按实际击杀顺序_重复读取字节相同() {
         int xId = 7701;
         int yId = 7702;
-        MemoryBattleData data = twoWeakMonsters(xId, yId, 10, 15, 5, 7);
+        MemoryBattleData data = twoWeakMonsters(xId, yId);
         CreateBattleRequest.Builder request = request(9701, PVE_SOLO, 7);
         addPlayer(request, PLAYER_A, 0, 1000, 1000, 0, 100, 0, 240);
         TurnBattleEngine engine = TestBattles.start(request, data);
@@ -318,8 +314,7 @@ class TurnBattleSettlementTest {
 
         BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
         assertThat(settlement.getDefeatedMonstersList()).containsExactly(defeat(yId), defeat(xId));
-        assertThat(settlement.getGoldGain()).isEqualTo(12);
-        assertThat(settlement.getExpGain()).isEqualTo(25);
+        assertConfiguredRewards(settlement);
         assertThat(engine.buildSettlement(PLAYER_A).toByteArray()).isEqualTo(settlement.toByteArray());
     }
 
@@ -329,7 +324,7 @@ class TurnBattleSettlementTest {
         for (int buffType : new int[] {BattleConstants.BUFF_TYPE_POISON, BattleConstants.BUFF_TYPE_BURN}) {
             int xId = 7711;
             int yId = 7712;
-            MemoryBattleData data = twoWeakMonsters(xId, yId, 0, 0, 3, 3);
+            MemoryBattleData data = twoWeakMonsters(xId, yId);
             data.addBuff(TestTables.BUFF_POISON).setBuffType(buffType);
             CreateBattleRequest.Builder request = request(9702, PVE_SOLO, 7);
             addPlayer(request, PLAYER_A, 0, 1000, 1000, 0, 100, 0, 240);
@@ -344,7 +339,7 @@ class TurnBattleSettlementTest {
             BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
             assertThat(settlement.getDefeatedMonstersList()).as("buff_type=%d", buffType)
                     .extracting(BattleMonsterDefeat::getMonsterConfigId).containsExactly(yId, xId);
-            assertThat(settlement.getGoldGain()).isEqualTo(6);
+            assertConfiguredRewards(settlement);
             assertThat(engine.buildSettlement(PLAYER_A).toByteArray()).isEqualTo(settlement.toByteArray());
         }
     }
@@ -355,7 +350,7 @@ class TurnBattleSettlementTest {
         for (long sourceId : new long[] {0, MONSTER_ID}) {
             int xId = 7721;
             int yId = 7722;
-            MemoryBattleData data = twoWeakMonsters(xId, yId, 0, 0, 3, 3);
+            MemoryBattleData data = twoWeakMonsters(xId, yId);
             CreateBattleRequest.Builder request = request(9703, PVE_SOLO, 7);
             addPlayer(request, PLAYER_A, 0, 1000, 1000, 0, 100, 0, 240);
             TurnBattleEngine engine = TestBattles.start(request, data);
@@ -369,42 +364,8 @@ class TurnBattleSettlementTest {
 
             BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
             assertThat(settlement.getDefeatedMonstersList()).containsExactly(defeat(xId));
-            assertThat(settlement.getGoldGain()).isEqualTo(3);
+            assertConfiguredRewards(settlement);
         }
-    }
-
-    // 基线 VictoryRollsMonsterDropsIntoSettlement（test.cpp:1884-1904）【C++ 断言】
-    @Test
-    void 胜利时掷掉落进结算_重复读取一致() {
-        CreateBattleRequest.Builder request = request(9301, PVE_SOLO, 42).setBattleConfigId(DUNGEON_WITH_DROP);
-        addPlayer(request, PLAYER_A, 0, 1000, 1000, 500, 0, 0, 500);
-        TurnBattleEngine engine = TestBattles.start(request, withDrops());
-
-        engine.submitAction(PLAYER_A, action(BATTLE_ACTION_ATTACK));
-        engine.resolveCurrentRound();
-        assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
-
-        BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
-        assertThat(settlement.getItemsGainedList()).containsExactly(item(ITEM_POTION, 2));
-        // 掉落只在终局摇一次：重复读取结算必须完全一致（节点侧 outbox 会重投，读多次）
-        BattleSettlementData again = engine.buildSettlement(PLAYER_A);
-        assertThat(again.getItemsGainedList()).containsExactly(item(ITEM_POTION, 2));
-    }
-
-    // 基线 DropRateZeroNeverDrops（test.cpp:1906-1920）【C++ 断言】
-    @Test
-    void 掉率为0永不掉落() {
-        MemoryBattleData data = withDrops();
-        data.addMonster(MONSTER_WITH_DROP).getDropBuilder(0).setDropRate(0);
-
-        CreateBattleRequest.Builder request = request(9302, PVE_SOLO, 42).setBattleConfigId(DUNGEON_WITH_DROP);
-        addPlayer(request, PLAYER_A, 0, 1000, 1000, 500, 0, 0, 500);
-        TurnBattleEngine engine = TestBattles.start(request, data);
-
-        engine.submitAction(PLAYER_A, action(BATTLE_ACTION_ATTACK));
-        engine.resolveCurrentRound();
-        assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
-        assertThat(engine.buildSettlement(PLAYER_A).getItemsGainedCount()).isZero();
     }
 
     // 基线 ItemEffectComesFromItemTableAndManaPotionRestoresMana（test.cpp:1922-1945）【C++ 断言】
@@ -616,7 +577,7 @@ class TurnBattleSettlementTest {
                 .build());
     }
 
-    // 规格 §3.10 / §11.4：兜底怪（monster_table_id 0）被杀不记击杀、不掉落、无经验；表行存在但 health 为 0 的怪用默认属性，击杀照样记账
+    // 规格 §3.10 / §11.4：兜底怪（monster_table_id 0）被杀不记击杀，奖励与击杀无关、照发；表行存在但 health 为 0 的怪用默认属性，击杀照样记账
     @Test
     void 兜底怪击杀不记账_表行health为0的怪击杀记账() {
         // 兜底怪
@@ -628,12 +589,11 @@ class TurnBattleSettlementTest {
         assertThat(fallbackEngine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
         BattleSettlementData fallbackSettlement = fallbackEngine.buildSettlement(PLAYER_A);
         assertThat(fallbackSettlement.getDefeatedMonstersList()).isEmpty();
-        assertThat(fallbackSettlement.getExpGain()).isZero();
-        assertThat(fallbackSettlement.getItemsGainedList()).isEmpty();
+        assertConfiguredRewards(fallbackSettlement);
 
         // 表行 health 0：属性取默认值，monster_table_id 仍是表 id
         MemoryBattleData data = standard();
-        data.addMonster(7900).setExpReward(9).setGoldReward(4).setSpeed(999);
+        data.addMonster(7900).setSpeed(999);
         data.setDungeonMonsters(DUNGEON_CONFIG, 7900);
         CreateBattleRequest.Builder zeroHealth = request(9645, PVE_SOLO, 1);
         addPlayer(zeroHealth, PLAYER_A, 0, 1000, 1000, 0, 100, 0, 120);
@@ -646,15 +606,13 @@ class TurnBattleSettlementTest {
         assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
         BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
         assertThat(settlement.getDefeatedMonstersList()).containsExactly(defeat(7900));
-        assertThat(settlement.getExpGain()).isEqualTo(9);
-        assertThat(settlement.getGoldGain()).isEqualTo(4);
     }
 
     // 规格 §3.10：宝宝的击杀记在主人名下；结算带宝宝终值
     @Test
     void 宝宝的击杀记在主人名下() {
         MemoryBattleData data = standard();
-        data.addMonster(7901).setHealth(8).setStrength(1).setSpeed(12).setExpReward(11).setGoldReward(6);
+        data.addMonster(7901).setHealth(8).setStrength(1).setSpeed(12);
         data.setDungeonMonsters(DUNGEON_CONFIG, 7901);
         CreateBattleRequest.Builder request = request(9646, PVE_SOLO, 1);
         BattlePlayerSnapshot.Builder owner = addPlayer(request, PLAYER_A, 0, 1000, 1000, 0, 100, 0, 120);
@@ -671,7 +629,6 @@ class TurnBattleSettlementTest {
         assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
         BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
         assertThat(settlement.getDefeatedMonstersList()).containsExactly(defeat(7901));
-        assertThat(settlement.getExpGain()).isEqualTo(11);
         assertThat(settlement.getPetsCount()).isEqualTo(1);
         assertThat(settlement.getPets(0).getPetId()).isEqualTo(PET_A);
         assertThat(settlement.getPets(0).getHealth()).isEqualTo(400);

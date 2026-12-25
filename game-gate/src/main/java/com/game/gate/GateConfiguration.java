@@ -8,7 +8,6 @@ import com.game.common.token.GmRequestAuth;
 import com.game.common.token.GmShutdownHandler;
 import com.game.common.RunMode;
 import com.game.common.token.NodeLinkAuth;
-import com.game.common.token.SpectateSecretPolicy;
 import com.game.common.token.SpectateTickets;
 import com.game.contract.MessageIdRegistry;
 import com.game.discovery.RedisKeys;
@@ -47,8 +46,6 @@ public class GateConfiguration {
     static final String TOKEN_SECRET_ENV = "GAME_GATE_TOKEN_SECRET";
     /** 环境变量名：game-match 用同一密钥签观战订阅凭证，gate 验签。 */
     static final String SPECTATE_SECRET_ENV = "GAME_SPECTATE_TOKEN_SECRET";
-    /** battle 票据密钥（进程能看到时才比较：观战凭证密钥不得与它相同）。 */
-    static final String BATTLE_SECRET_ENV = "GAME_BATTLE_TOKEN_SECRET";
 
     @Bean
     public MessageIdRegistry messageIdRegistry() {
@@ -65,21 +62,17 @@ public class GateConfiguration {
     }
 
     /**
-     * 观战订阅凭证的验签（mmorpg battle-spectate-tiered-fanout.md §15.7）。密钥只从环境变量读，与 gate / battle 令牌分域：prod 下缺失、太短或与它们相同拒启；
-     * dev / test 放行并 WARN，空密钥时一切 SubscribeSpectate 都被拒（fail-closed）。
+     * 观战订阅凭证的验签（mmorpg battle-spectate-tiered-fanout.md §15.7）。密钥只从环境变量读；没配时一切 SubscribeSpectate 都被拒（fail-closed）。
+     * 生产下缺失、太短、与别的信任域相同由 main 里的 {@link com.game.common.startup.ProductionGate} 拒启。
      */
     @Bean
-    public SpectateTickets gateSpectateTickets(Environment environment, @Value("${game.run-mode:prod}") String runMode) {
+    public SpectateTickets gateSpectateTickets(Environment environment) {
         String secret = environment.getProperty(SPECTATE_SECRET_ENV);
-        SpectateSecretPolicy.Verdict verdict = SpectateSecretPolicy.check(secret, RunMode.parse(runMode), environment.getProperty(TOKEN_SECRET_ENV),
-                environment.getProperty(BATTLE_SECRET_ENV));
-        if (verdict.refused()) {
-            throw new IllegalStateException("拒绝启动：" + verdict.describe(SPECTATE_SECRET_ENV));
+        if (secret == null || secret.isBlank()) {
+            LoggerFactory.getLogger(GateConfiguration.class).warn("{} is not set, every spectate subscription will be refused", SPECTATE_SECRET_ENV);
+            return SpectateTickets.disabled();
         }
-        if (verdict.problem() != SpectateSecretPolicy.Problem.NONE) {
-            LoggerFactory.getLogger(GateConfiguration.class).warn("安全告警：{}；只因运行模式不是 prod 才放行", verdict.describe(SPECTATE_SECRET_ENV));
-        }
-        return verdict.problem() == SpectateSecretPolicy.Problem.MISSING ? SpectateTickets.disabled() : SpectateTickets.ofUtf8(secret);
+        return SpectateTickets.ofUtf8(secret);
     }
 
     /** gate → scene 链路握手鉴权。密钥只从环境变量 {@code GAME_NODE_LINK_SECRET} 读，缺失即启动失败。 */

@@ -32,7 +32,7 @@ class BossTrialWeeklyAffixBattleEngineTest {
     @BeforeAll
     static void loadTables() {
         tables = ConfigTables.load(Path.of("../config-data/tables"));
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
         for (SkillTable s : tables.skill().all()) {
             if (s.getBattleModel() != 1 || s.getAbilityKind() != 1 || (s.getCasterMask() & 1) == 0) {
                 continue;

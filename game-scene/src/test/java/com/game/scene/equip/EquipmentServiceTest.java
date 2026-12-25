@@ -8,6 +8,8 @@ import com.game.scene.player.*;
 import com.game.scene.testing.RecordingAssetAudit;
 import com.game.scene.world.WorldTestAccess;
 import com.game.proto.BattleRouting;
+import com.game.table.CommonErrorTip;
+import com.game.table.EquipErrorTip.equip_error;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +54,28 @@ class EquipmentServiceTest {
         assertThat(f.player.bags().bag(BagType.EQUIPMENT).item(c).slot()).isZero();
         assertThat(f.player.bags().bag(BagType.INVENTORY).item(a).equipment()).isEqualTo(old);
         assertThat(f.player.bags().bag(BagType.EQUIPMENT).item(b)).isNotNull();
+    }
+    @Test void 点名了槽位就只用那一格_占着就换下_点到别的部位或越界回28004() {
+        var f = new EquipmentFixture(); long a = f.grant(1, 1), b = f.grant(1, 1), c = f.grant(2, 1);
+        assertThat(f.equipment.equip(f.player, a, 1).tip()).as("0 号空着也穿到点名的 1 号").isZero();
+        assertThat(f.item(a).slot()).isEqualTo(1);
+        assertThat(f.equipment.equip(f.player, b, 0).tip()).isZero();
+        assertThat(f.equipment.equip(f.player, c, 1).tip()).isZero();
+        var equipped = f.player.bags().bag(BagType.EQUIPMENT);
+        assertThat(equipped.item(c).slot()).isEqualTo(1);
+        assertThat(equipped.item(b).slot()).isZero();
+        assertThat(f.player.bags().bag(BagType.INVENTORY).item(a)).isNotNull();
+        var before = f.player.bags().toState();
+        for (int wrong : new int[] {2, 11, -1})
+            assertThat(f.equipment.equip(f.player, a, wrong).tip()).isEqualTo(equip_error.kEquipNoSlot_VALUE);
+        assertThat(f.player.bags().toState()).isEqualTo(before);
+    }
+    @Test void 更新版本才有的装备类型_铸出来不初始化_不能穿_也不给属性() {
+        var f = new EquipmentFixture(); long id = f.grant(3, 1);
+        assertThat(f.item(id).equipment()).isNull();
+        assertThat(f.equipment.equip(f.player, id).tip()).isEqualTo(CommonErrorTip.common_error.kFeatureUnavailable_VALUE);
+        assertThat(f.player.bags().bag(BagType.EQUIPMENT).items()).isEmpty();
+        assertThat(f.rules.values(f.item(id))).isEmpty();
     }
     @Test void 强化成功和概率失败均扣款材料_失败掉级_只放大基础属性() {
         var f = new EquipmentFixture(); long id = f.grant(1, 1); f.fund(); f.equipment.equip(f.player, id);
@@ -126,7 +150,7 @@ class EquipmentServiceTest {
         assertThat(debit.instances()).singleElement().satisfies(i -> assertThat(i.getEquipment()).isEqualTo(original));
         debit.commit(AssetAudit.Reason.TRADE, 77);
         var other = f.world.enter(21, 1002);
-        var credit = f.bags.prepareCredit(other, Map.of(), debit.instances()); assertThat(credit.tip()).isZero(); credit.commit(AssetAudit.Reason.TRADE, 77);
+        var credit = f.bags.prepareCredit(other, Map.of(), debit.instances(), AssetAudit.Reason.TRADE); assertThat(credit.tip()).isZero(); credit.commit(AssetAudit.Reason.TRADE, 77);
         assertThat(other.bags().bag(BagType.INVENTORY).item(id).equipment()).isEqualTo(original);
         var restored = PlayerBags.restore(other.bags().toState()); restored.normalize(f.bags.tables());
         assertThat(restored.bag(BagType.INVENTORY).item(id).equipment()).isEqualTo(original); assertThat(f.rolls).isEqualTo(rolls);
@@ -296,11 +320,37 @@ class EquipmentServiceTest {
         assertThatThrownBy(() -> current.commit(candidate, AssetAudit.Reason.EQUIP_ENHANCE, 77, "")).isInstanceOf(IllegalStateException.class);
         assertThat(f.player.wallet().balance(Wallet.GOLD)).isEqualTo(1000);
     }
-    @Test void 绑定宝石禁止镶嵌防拆卸洗白() {
+    @Test void 绑定宝石镶不进可交易装备_镶进绑定装备再取下仍是绑定的_不并进可交易堆() {
         var f = new EquipmentFixture(); long id = f.grant(1, 1);
         assertThat(f.bags.addItems(f.player, BagType.INVENTORY, Map.of(11, 1L), true, AssetAudit.Reason.GM_GRANT, 0, "").tip()).isZero();
         assertThat(f.equipment.inlay(f.player, id, 0, 11).tip()).isEqualTo(28016);
         assertThat(f.player.bags().bag(BagType.INVENTORY).total(11)).isEqualTo(1L);
-        assertThat(f.player.bags().bag(BagType.INVENTORY).plainTradableQuantity(11)).isZero();
+
+        f.item(id).setBound(true);
+        assertThat(f.equipment.inlay(f.player, id, 0, 11).tip()).isZero();
+        assertThat(f.item(id).equipment().getGems(0).getBound()).isTrue();
+        f.grant(11, 1);
+        assertThat(f.equipment.removeGem(f.player, id, 0).tip()).isZero();
+        assertThat(f.player.bags().bag(BagType.INVENTORY).total(11)).isEqualTo(2L);
+        assertThat(f.player.bags().bag(BagType.INVENTORY).plainTradableQuantity(11)).isEqualTo(1L);
+    }
+    @Test void 可交易宝石镶进绑定装备_取下仍可交易() {
+        var f = new EquipmentFixture(); long id = f.grant(1, 1); f.item(id).setBound(true); f.grant(11, 1);
+        assertThat(f.equipment.inlay(f.player, id, 0, 11).tip()).isZero();
+        assertThat(f.item(id).equipment().getGems(0).getBound()).isFalse();
+        assertThat(f.equipment.removeGem(f.player, id, 0).tip()).isZero();
+        assertThat(f.player.bags().bag(BagType.INVENTORY).plainTradableQuantity(11)).isEqualTo(1L);
+    }
+    @Test void 转绑只在原本可交易的装备上记下原本可交易_已经绑定的不补记() {
+        var f = new EquipmentFixture(); long tradable = f.grant(1, 1), bornBound = f.grant(2, 1), stone = f.grant(10, 1);
+        f.item(bornBound).setBound(true);
+        f.item(tradable).bindExisting(); f.item(bornBound).bindExisting(); f.item(stone).bindExisting();
+        assertThat(f.item(tradable).bound()).isTrue();
+        assertThat(f.item(tradable).equipment().getBoundFromTradable()).isTrue();
+        assertThat(f.item(bornBound).equipment().getBoundFromTradable()).isFalse();
+        assertThat(f.item(stone).bound()).isTrue();
+        assertThat(f.item(stone).equipment()).as("普通物品不会因此长出装备段").isNull();
+        var restored = PlayerBags.restore(f.player.bags().toState()); restored.normalize(f.bags.tables());
+        assertThat(restored.bag(BagType.INVENTORY).item(tradable).equipment().getBoundFromTradable()).isTrue();
     }
 }

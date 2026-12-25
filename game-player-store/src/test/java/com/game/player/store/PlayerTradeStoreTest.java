@@ -62,6 +62,9 @@ class PlayerTradeStoreTest {
             assertEquals(1, f.count("player_trade_freeze"));
             assertEquals(0, f.count("player_trade_transfer"));
             assertEquals(Status.UNLOCKED, store.cancelFreeze(request, BUDGET).status());
+            // 撤了冻结就再也过不了户，要回冲突让交易那边退款，回「稍后再来」会一直等下去
+            refuses(Code.CONFLICT, () -> store.transfer(transfer(501, 101, 1, "seller", "buyer", 1), BUDGET));
+            assertEquals(0, f.count("player_trade_transfer"));
             assertEquals(Status.UNLOCKED, f.trade(5, false).beginFreeze(request, BUDGET).status());
             assertEquals(Status.UNLOCKED, store.confirmFreeze(request, BUDGET).status());
             assertEquals(0, f.row(1).getTradeListingId());
@@ -127,6 +130,8 @@ class PlayerTradeStoreTest {
             store.beginFreeze(listing, BUDGET);
             store.confirmFreeze(listing, BUDGET);
             var command = transfer(501, 101, 1, "seller", "buyer", 1);
+            assertTrue(store.roleSlotFull("buyer"));
+            assertFalse(store.roleSlotFull("other"));
             refuses(Code.FULL, () -> store.transfer(command, BUDGET));
             assertEquals(0, f.count("player_trade_transfer"));
             assertEquals(101, f.row(1).getTradeListingId());
@@ -184,7 +189,6 @@ class PlayerTradeStoreTest {
             trades.beginFreeze(third, BUDGET);
             f.clock.addAndGet(PlayerStore.OWNER_LEASE.toMillis() * 2);
             assertEquals(new PlayerStore.ClaimResult.Held(1), f.players.claimOwnership(1, BUDGET));
-            assertEquals(new PlayerStore.ClaimResult.Held(1), f.players.recoverOwnershipAfterRestore(1, 5, 1, BUDGET));
             assertTrue(f.players.loadForScene(1, 1, "scene-a", BUDGET).isEmpty());
             assertEquals(0, f.count("player_final_save"));
             var row = f.row(1);
@@ -350,7 +354,7 @@ class PlayerTradeStoreTest {
                 } else {
                     var options=AuthoritySqlFixture.Options.fromEnvironment(endpoint,
                             System.getProperty("game.it.mysql.user", "root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""),
-                            "playertrade",false,List.of(1,2,3,7,9,11));
+                            "playertrade",false);
                     // owner建表逐句沿用既有DDL期限；发布NORMAL前撤销独立Schema会话。
                     try(var schemaLease=AuthoritySqlFixture.beginUnpublished(options)){
                         schemaLease.withSchema((connection,principal,schemaDatabase)->{
@@ -374,7 +378,7 @@ class PlayerTradeStoreTest {
                             new ClassPathResource("db/role-pending-fence-fixture.sql")).execute(memory);
                     try(var connection=memory.getConnection();var statement=connection.createStatement();var identity=statement.executeQuery("SELECT CURRENT_USER()")){
                         if(!identity.next())throw new java.sql.SQLException("H2 schema主体缺失");
-                        com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),List.of(1,2,3,7,9,11),identity.getString(1));
+                        com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),identity.getString(1));
                         if(additionalSchema!=null)additionalSchema.create(connection,identity.getString(1));
                     }
                 }

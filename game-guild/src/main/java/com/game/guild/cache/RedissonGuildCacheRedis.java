@@ -10,7 +10,7 @@ import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.ByteArrayCodec;
 
 /**
- * {@link GuildCache.CacheRedis} 的 Redisson 实现（脚本语义同 game-friend {@code RedissonFriendCacheRedis}，参数改成字节）。
+ * {@link GuildCache.CacheRedis} 的 Redisson 实现。
  *
  * <ul>
  *   <li>编解码一律 ByteArrayCodec：快照是任意字节（含 0x00、非法 UTF-8），StringCodec 会把它弄坏；数字参数写 ASCII 十进制

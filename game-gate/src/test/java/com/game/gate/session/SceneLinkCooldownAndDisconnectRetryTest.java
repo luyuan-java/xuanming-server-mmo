@@ -20,14 +20,14 @@ import org.junit.jupiter.api.Test;
 class SceneLinkCooldownAndDisconnectRetryTest {
 
     @Test
-    void connectBackoffDoublesFrom500msTo8sCapWithJitterAndPendingEntryJitters() {
-        // 中点 randomUnit=0.5 对应 1.0x 基础值：500 -> 1000 -> 2000 -> 4000 -> 8000 -> 8000
+    void connectBackoffDoublesFrom500msTo5sCapWithJitterAndPendingEntryJitters() {
+        // 中点 randomUnit=0.5 对应 1.0x 基础值：500 -> 1000 -> 2000 -> 4000 -> 5000 -> 5000
         assertThat(SceneLinkManager.connectBackoffMs(1, 0.5)).isEqualTo(500L);
         assertThat(SceneLinkManager.connectBackoffMs(2, 0.5)).isEqualTo(1_000L);
         assertThat(SceneLinkManager.connectBackoffMs(3, 0.5)).isEqualTo(2_000L);
         assertThat(SceneLinkManager.connectBackoffMs(4, 0.5)).isEqualTo(4_000L);
-        assertThat(SceneLinkManager.connectBackoffMs(5, 0.5)).isEqualTo(8_000L);
-        assertThat(SceneLinkManager.connectBackoffMs(9, 0.5)).isEqualTo(8_000L);
+        assertThat(SceneLinkManager.connectBackoffMs(5, 0.5)).isEqualTo(5_000L);
+        assertThat(SceneLinkManager.connectBackoffMs(9, 0.5)).isEqualTo(5_000L);
         // ±25% 抖动边界
         assertThat(SceneLinkManager.connectBackoffMs(1, 0.0)).isEqualTo(375L);
         assertThat(SceneLinkManager.connectBackoffMs(1, 1.0)).isEqualTo(625L);

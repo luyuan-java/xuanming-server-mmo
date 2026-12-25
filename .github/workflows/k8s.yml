@@ -1,0 +1,97 @@
+# K8s 清单门禁（批次 7.6，docs/porting/ops-release-spec.md §5）。检查内容都在 deploy/helm/check.sh，本机也能照样跑。
+# charts：每次推送与 PR 都跑，不要集群。
+# cluster：只手动触发（Actions → K8s → Run workflow），一次性 kind 集群里真装一遍、跑机器人、再滚动。
+#   什么时候跑、红了怎么办见 docs/ops/kubernetes.md「怎么检查这套清单」。
+# 共同约定（runner、权限、action 钉 SHA、失败转 annotation）见 ci.yml 文件头；helm / kind / kubectl 用 runner 自带的。
+name: K8s
+
+on:
+  push:
+    branches: [main]                       # 不按路径跳过：服务自己的端口、变量、停机时间改了，清单也要跟着对
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # 分组与取消的理由同 ci.yml
+  group: k8s-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  charts:
+    name: 清单与代码一致
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          problem-matcher: false
+      - name: 注册 Maven 问题匹配器
+        run: echo "::add-matcher::$GITHUB_WORKSPACE/.github/maven-problem-matcher.json"
+      - name: 守卫脚本要的 PyYAML
+        run: python3 -c 'import yaml' || { sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends python3-yaml; }
+      - name: 打部署工具
+        run: ./mvnw -B -ntp -DskipTests -pl game-ops -am package
+      - name: 静态对账、渲染、生产样例的部署前检查
+        run: bash deploy/helm/check.sh charts
+      - name: 保留渲染结果（失败时）
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: k8s-charts
+          path: ci-logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  cluster:
+    name: kind 集群里真装一遍
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    needs: charts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          problem-matcher: false
+      - name: 注册 Maven 问题匹配器
+        run: echo "::add-matcher::$GITHUB_WORKSPACE/.github/maven-problem-matcher.json"
+      - name: 腾磁盘（21 个镜像要在 docker 与 kind 里各存一份）
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - name: 环境自检
+        # 版本与容量写进日志，超时 / OOM 时先看这里
+        run: |
+          docker version
+          kind version
+          helm version
+          kubectl version --client
+          nproc; free -m; df -h /
+      - name: 构建全部进程 jar
+        run: >-
+          ./mvnw -B -ntp -DskipTests package
+          "-Dgame.build.commit=$(git rev-parse HEAD)"
+          "-Dgame.build.contract=$(sed -n 's/^mmorpg.commit=//p' contract/SOURCE.properties | tr -d '\r')"
+      - name: 部署、机器人、滚动、试新版本、弄崩、缩容、关区重开
+        run: bash deploy/helm/check.sh cluster
+      - name: 保留过程与失败现场
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: k8s-cluster
+          path: ci-logs/
+          retention-days: 14
+          if-no-files-found: warn

@@ -1,5 +1,6 @@
 package com.game.inbox.store;
 
+import static com.game.inbox.store.InboxSql.FORCE_STATE_INDEX;
 import static com.game.inbox.store.InboxSql.ITEM_COLUMNS;
 import static com.game.inbox.store.InboxSql.ITEM_PK;
 import static com.game.inbox.store.InboxSql.ITEM_TABLE;
@@ -25,7 +26,9 @@ import com.game.inbox.rules.InboxTips;
 import com.game.inbox.rules.LedgerProofs;
 import com.game.inbox.rules.LedgerProofs.ForceVoidProof;
 import com.game.player.store.inbox.InboxLedgerRules;
+import com.game.player.store.state.InboxDomainCursorState;
 import com.game.player.store.state.InboxLedgerState;
+import com.game.proto.common.base.AdminApproval;
 import com.game.proto.player_inbox.GetPlayerInboxSummaryResponse;
 import com.game.proto.player_inbox.ListPlayerInboxItemsRequest;
 import com.game.proto.player_inbox.ListPlayerInboxItemsResponse;
@@ -68,8 +71,8 @@ public final class InboxAdminStore {
 
     private static final Logger log = LoggerFactory.getLogger(InboxAdminStore.class);
 
-    /** ReconcilePlayer 单个玩家读出的行数上限（单条流在保留期内不超过数百行）。 */
-    static final int PLAYER_ITEMS_LIMIT = 5000;
+    /** ReconcilePlayer 一页的行数。终态行永久保留，所以没有总量上限：翻页读完这名玩家的全部行，读不完就报错。 */
+    static final int PLAYER_ITEMS_PAGE = 5000;
 
     /** 运维只读查询：一条尚未生效的 GM 封禁/解封物品获取单。 */
     public record PendingItemSanction(long seq, int msgType, int itemConfigId, long requestId, long issuedAtMs) {
@@ -116,7 +119,7 @@ public final class InboxAdminStore {
             AuthorityJdbc.check(budget);
             final long cursor = afterSeq;
             List<player_inbox_item_row> page = jdbc.read(budget, s -> s.list(
-                    "SELECT " + ITEM_COLUMNS + " FROM " + ITEM_TABLE
+                    "SELECT " + ITEM_COLUMNS + " FROM " + ITEM_TABLE + FORCE_STATE_INDEX
                             + " WHERE `shard` = ? AND `player_id` = ? AND `domain` = ? AND `state` = ?"
                             + " AND `msg_type` IN (?, ?) AND `seq` > ? ORDER BY `seq` ASC LIMIT ?",
                     InboxSql::item,
@@ -127,7 +130,7 @@ public final class InboxAdminStore {
                 try {
                     payload = com.game.proto.player_inbox.GmItemGainPayload.parseFrom(row.getPayload());
                 } catch (com.google.protobuf.InvalidProtocolBufferException e) {
-                    throw new SQLException("GM 物品封禁收件箱载荷解析失败 player=" + Long.toUnsignedString(playerId)
+                    throw new SQLException("GM item gain sanction payload is not decodable player=" + Long.toUnsignedString(playerId)
                             + " seq=" + Long.toUnsignedString(row.getSeq()), e);
                 }
                 pending.add(new PendingItemSanction(
@@ -148,9 +151,10 @@ public final class InboxAdminStore {
      *
      * @param note 进审计 reason；强制模式必填（工单号与依据）
      * @param mode 缺省 NORMAL = 原语义；FORCE_MISMATCH = 强制模式
+     * @param approval 双人复核批准记录（运维入口已核过），进审计
      */
     public record VoidParams(long playerId, PlayerInboxDomain domain, long seq, PlayerInboxVoidReason reason, String operator, String note,
-                             String peerAddr, PlayerInboxVoidMode mode) {
+                             String peerAddr, PlayerInboxVoidMode mode, AdminApproval approval) {
     }
 
     private final AuthorityJdbc jdbc;
@@ -176,8 +180,9 @@ public final class InboxAdminStore {
      */
     public VoidPlayerInboxItemResponse voidItem(Deadline budget, VoidParams p) throws SQLException {
         VoidPlayerInboxItemResponse.Builder resp = VoidPlayerInboxItemResponse.newBuilder();
-        // 战斗奖励的永久来源没有通用VOID/强制VOID出口；故障保留原件待恢复。
-        if (p.domain() == PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_BATTLE_SETTLEMENT)
+        // 战斗奖励的永久来源没有通用VOID/强制VOID出口；故障保留原件待恢复。赠礼同理：作废会给送礼方退款，而条目可能已经执行过。
+        if (p.domain() == PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_BATTLE_SETTLEMENT
+                || p.domain() == PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_COSMETIC_GIFT)
             return resp.setErrorMessage(tip(InboxTips.ITEM_STATE_CONFLICT)).build();
         if (registry.domain(p.domain()).isEmpty() || p.playerId() == 0 || p.seq() == 0 || p.reason() == null
                 || p.reason() == PlayerInboxVoidReason.PLAYER_INBOX_VOID_UNSPECIFIED || p.reason() == PlayerInboxVoidReason.UNRECOGNIZED
@@ -220,21 +225,21 @@ public final class InboxAdminStore {
                                     + " `updated_ms` = ? WHERE " + ITEM_PK + " AND `state` = ? AND `delivery_count` = 0",
                             PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED_VALUE, PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_ADMIN_VALUE,
                             p.reason().getNumber(), u64(now), shard, u64(p.playerId()), u32(p.domain().getNumber()), u64(p.seq()), PENDING),
-                            "作废条目");
-                    decrementOpen(s, shard, p, stream, now, "作废");
+                            "void item");
+                    decrementOpen(s, shard, p, stream, now, "void item");
                     state = PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED;
                 }
                 case DIRECTIVE -> {
                     InboxStore.requireOne(s.update("UPDATE " + ITEM_TABLE + " SET `directive` = ?, `void_reason` = ?, `updated_ms` = ? WHERE "
                                     + ITEM_PK + " AND `state` = ?", PlayerInboxDirective.PLAYER_INBOX_DIRECTIVE_VOID_VALUE, p.reason().getNumber(),
-                            u64(now), shard, u64(p.playerId()), u32(p.domain().getNumber()), u64(p.seq()), PENDING), "挂作废指令");
+                            u64(now), shard, u64(p.playerId()), u32(p.domain().getNumber()), u64(p.seq()), PENDING), "attach void directive");
                     state = PlayerInboxItemState.PLAYER_INBOX_ITEM_PENDING;
                 }
                 default -> state = PlayerInboxItemState.PLAYER_INBOX_ITEM_PENDING; // ALREADY_REQUESTED：幂等，不改行
             }
             // 内容列取自上面读到的 row（评审 L9）；void_reason 记本次请求的原因
             InboxStore.insertAudit(s, row, new InboxStore.Audit(PlayerInboxAuditAction.PLAYER_INBOX_AUDIT_VOID, p.operator(), p.peerAddr(),
-                    p.note(), p.reason()), now);
+                    p.note(), p.reason(), p.approval()), now);
             return new Outcome(action, state);
         });
         resp.setState(outcome.state()).setVoidRequested(outcome.action() == VoidAction.DIRECTIVE
@@ -300,10 +305,10 @@ public final class InboxAdminStore {
                             + " WHERE " + ITEM_PK + " AND `state` = ? AND `delivery_count` > 0 AND `request_id` = ?",
                     PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED_VALUE, PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_ADMIN_VALUE,
                     p.reason().getNumber(), u64(now), shard, u64(p.playerId()), u32(p.domain().getNumber()), u64(p.seq()), PENDING,
-                    u64(row.getRequestId())), "强制作废条目");
-            decrementOpen(s, shard, p, stream, now, "强制作废");
+                    u64(row.getRequestId())), "force void item");
+            decrementOpen(s, shard, p, stream, now, "force void item");
             InboxStore.insertAudit(s, row, new InboxStore.Audit(PlayerInboxAuditAction.PLAYER_INBOX_AUDIT_FORCE_VOID, p.operator(),
-                    p.peerAddr(), p.note(), p.reason()), now);
+                    p.peerAddr(), p.note(), p.reason(), p.approval()), now);
             return new Outcome(VoidAction.FORCED, proof, PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED, row.getRequestId());
         });
         resp.setState(outcome.state());
@@ -330,12 +335,12 @@ public final class InboxAdminStore {
 
     private void decrementOpen(Session s, int shard, VoidParams p, player_inbox_stream stream, long now, String what) throws SQLException {
         if (stream.getOpenCount() == 0) {
-            log.error("[PlayerInbox] {}一条 PENDING 行时 open_count 已是 0 player={} domain={} seq={}", what, Long.toUnsignedString(p.playerId()),
+            log.error("[PlayerInbox] {}: open_count was already 0 for a pending item player={} domain={} seq={}", what, Long.toUnsignedString(p.playerId()),
                     p.domain().getNumber(), Long.toUnsignedString(p.seq()));
         }
         InboxStore.requireOne(s.update("UPDATE " + STREAM_TABLE + " SET `open_count` = ?, `updated_ms` = ? WHERE " + STREAM_PK,
                 u32(InboxRules.subtractOpenCount(stream.getOpenCount(), 1)), u64(now), shard, u64(p.playerId()), u32(p.domain().getNumber())),
-                what + "后更新流行");
+                what + ": update stream row");
     }
 
     // ================================================================ 查询（设计 §5.2）
@@ -353,8 +358,8 @@ public final class InboxAdminStore {
         }
         Map<Integer, Aggregate> aggregates = new HashMap<>();
         jdbc.read(budget, s -> s.list("SELECT `domain`, COALESCE(SUM(CASE WHEN `delivery_count` > 0 THEN 1 ELSE 0 END), 0) AS delivered,"
-                + " COALESCE(MIN(`created_ms`), 0) AS oldest FROM " + ITEM_TABLE + " WHERE `shard` = ? AND `player_id` = ? AND `state` = ?"
-                + " GROUP BY `domain`", row -> aggregates.put(u32(row, "domain"),
+                + " COALESCE(MIN(`created_ms`), 0) AS oldest FROM " + ITEM_TABLE + FORCE_STATE_INDEX
+                + " WHERE `shard` = ? AND `player_id` = ? AND `state` = ? GROUP BY `domain`", row -> aggregates.put(u32(row, "domain"),
                 new Aggregate(row.getLong("delivered"), InboxSql.u64(row, "oldest"))), shard, u64(playerId), PENDING));
         long maxFence = 0;
         for (player_inbox_stream stream : streams) {
@@ -381,11 +386,12 @@ public final class InboxAdminStore {
             return resp.setErrorMessage(tip(InboxTips.INVALID_PARAMETER)).build();
         }
         int limit = InboxRules.clampItems(req.getLimit(), InboxRules.LIST_DEFAULT_LIMIT, InboxRules.LIST_MAX_LIMIT);
-        StringBuilder sql = new StringBuilder("SELECT " + ITEM_COLUMNS + " FROM " + ITEM_TABLE
+        boolean byState = req.getState() != PlayerInboxItemState.PLAYER_INBOX_ITEM_UNSPECIFIED;
+        StringBuilder sql = new StringBuilder("SELECT " + ITEM_COLUMNS + " FROM " + ITEM_TABLE + (byState ? FORCE_STATE_INDEX : "")
                 + " WHERE `shard` = ? AND `player_id` = ? AND `domain` = ? AND `seq` > ?");
         List<Object> args = new ArrayList<>(List.of(InboxShards.rowShard(req.getPlayerId()), u64(req.getPlayerId()),
                 u32(req.getDomainValue()), u64(req.getAfterSeq())));
-        if (req.getState() != PlayerInboxItemState.PLAYER_INBOX_ITEM_UNSPECIFIED) {
+        if (byState) {
             sql.append(" AND `state` = ?");
             args.add(req.getStateValue());
         }
@@ -449,7 +455,7 @@ public final class InboxAdminStore {
      * （回 StoreUnavailable 并记 ERROR：那份账本当不了证据，回空 diffs 会被读成「无差异」）。
      */
     public ReconcilePlayerInboxResponse reconcilePlayer(Deadline budget, ReconcilePlayerInboxRequest req) throws SQLException {
-        return reconcilePlayer(budget, req, PLAYER_ITEMS_LIMIT);
+        return reconcilePlayer(budget, req, PLAYER_ITEMS_PAGE);
     }
 
     /** 按主键 (domain, seq) 键集翻页读完该玩家全部条目（只读判定列，不读 payload）；预算耗尽抛错，绝不回半份结论。 */
@@ -470,7 +476,8 @@ public final class InboxAdminStore {
         }
         String invalid = InboxLedgerRules.validate(read.ledger(), true);
         if (invalid != null) {
-            throw new SQLException("玩家 " + Long.toUnsignedString(playerId) + " 的已落盘收件箱账本结构不合法（" + invalid + "）；对账结论未知");
+            throw new SQLException("persisted inbox ledger of player=" + Long.toUnsignedString(playerId) + " is structurally invalid (" + invalid
+                    + "); reconcile result is unknown");
         }
         int shard = InboxShards.rowShard(playerId);
         List<PlayerInboxDomain> domains = domain == PlayerInboxDomain.PLAYER_INBOX_DOMAIN_UNSPECIFIED ? registry.domains() : List.of(domain);
@@ -507,9 +514,17 @@ public final class InboxAdminStore {
                         shard, u64(playerId), u32(cursorDomain), u32(cursorDomain), u64(cursorSeq), pageSize));
             }
             for (player_inbox_item_row row : page) {
-                PlayerInboxReconcileDiffKind kind = LedgerProofs.reconcileDiff(row, InboxLedgerRules.findCursor(read.ledger(), row.getDomain()));
+                InboxDomainCursorState ledgerCursor = InboxLedgerRules.findCursor(read.ledger(), row.getDomain());
+                PlayerInboxReconcileDiffKind kind = LedgerProofs.reconcileDiff(row, ledgerCursor);
                 if (kind == PlayerInboxReconcileDiffKind.PLAYER_INBOX_RECONCILE_DIFF_UNSPECIFIED) {
                     continue;
+                }
+                if (kind == PlayerInboxReconcileDiffKind.PLAYER_INBOX_RECONCILE_FINAL_NOT_IN_LEDGER) {
+                    // 回包只有这一种，是哪一种缺口写进日志：处置办法按 gap 分（docs/design/reliable-player-inbox-20261014.md）
+                    log.error("[PlayerInbox] Reconcile mismatch player={} domain={} seq={} request_id={} msg_type={} state={} gap={}",
+                            Long.toUnsignedString(playerId), Integer.toUnsignedString(row.getDomain()), Long.toUnsignedString(row.getSeq()),
+                            Long.toUnsignedString(row.getRequestId()), row.getMsgType(), row.getState(),
+                            LedgerProofs.finalizedGap(row, ledgerCursor).label());
                 }
                 resp.addDiffs(PlayerInboxReconcileDiff.newBuilder().setDomainValue(row.getDomain()).setSeq(row.getSeq()).setKind(kind)
                         .setStateValue(row.getState()).setRequestId(row.getRequestId()));

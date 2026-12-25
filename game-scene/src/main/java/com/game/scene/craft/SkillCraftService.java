@@ -5,10 +5,17 @@ import static com.game.table.CommonErrorTip.common_error.*;
 import static com.game.table.EquipErrorTip.equip_error.*;
 import static com.game.table.SkillErrorTip.skill_error.*;
 
+import com.game.audit.PaidTo;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.CraftedSkillBookEntryState;
+import com.game.player.store.state.MailOutboxEntryState;
 import com.game.player.store.state.PlayerCraftState;
+import com.game.player.store.state.SealedSkillBookState;
 import com.game.proto.AckCraftProxyDigestResponse;
+import com.game.proto.BatchDismantleSkillBooksRequest;
+import com.game.proto.BatchDismantleSkillBooksResponse;
+import com.game.proto.ClaimScrollCollectionMilestoneRequest;
+import com.game.proto.ClaimScrollCollectionMilestoneResponse;
 import com.game.proto.CraftProxyDigestSummary;
 import com.game.proto.CraftProxyStallInfo;
 import com.game.proto.CraftSkillBookRequest;
@@ -20,21 +27,26 @@ import com.game.proto.GetSkillCraftingStateResponse;
 import com.game.proto.LearnSkillBookRequest;
 import com.game.proto.LearnSkillBookResponse;
 import com.game.proto.ListCraftProxyStallsResponse;
+import com.game.proto.SealSkillBookRequest;
+import com.game.proto.SealSkillBookResponse;
 import com.game.proto.SetCraftProxyStallRequest;
 import com.game.proto.SetCraftProxyStallResponse;
 import com.game.proto.SkillCraftMasterySnapshot;
 import com.game.proto.SkillCraftingStateSnapshot;
 import com.game.proto.SkillScrollCatalogInfo;
+import com.game.proto.TipInfoMessage;
+import com.game.proto.UnsealSkillBookRequest;
+import com.game.proto.UnsealSkillBookResponse;
 import com.game.scene.attribute.AttributeService;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.bag.BagService;
 import com.game.scene.currency.CurrencyService;
 import com.game.scene.equip.EquipCraftQualityRules;
-import com.game.scene.equip.EquipmentCraftService;
 import com.game.scene.mail.PlayerMailOutboxService;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.pet.PetService;
 import com.game.scene.player.Bag;
+import com.game.scene.player.BagItem;
 import com.game.scene.player.BagType;
 import com.game.scene.player.PlayerBags;
 import com.game.scene.player.PlayerClientRequestLedger;
@@ -45,25 +57,33 @@ import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
 import com.game.scene.world.SwitchPhase;
+import com.game.table.ItemTable;
 import com.game.table.SkillScrollCraftTable;
 import com.game.table.SkillTable;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.Message;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntUnaryOperator;
 
 /**
- * 率土式分卷宗永久技能制书、研习、拆页返还与主城宗师原子代打摊位（459–464；对齐 C++ {@code PlayerCraftSystem}）。
+ * 率土式分卷宗永久技能制书、研习、拆页返还与主城宗师原子代打摊位（459–464），以及封卷 / 开卷、收集里程碑与批量拆页
+ * （543、544、558、559）；对齐 C++ {@code PlayerCraftSystem}。
  * 仅在场景逻辑线程调用。
  */
 public final class SkillCraftService {
 
+    /** 成功应答 {@code error_message} 里的 id（不带错误码）。判定函数的成功码是 {@code kSuccess}，两者不能混用。 */
     private static final int OK = 0;
     /** 技能书架上限（数据覆写审计 r2-craft#2，对齐主仓 100 本）。 */
     public static final int MAX_SKILL_BOOKSHELF_SIZE = 100;
@@ -86,6 +106,14 @@ public final class SkillCraftService {
     public record AckOutcome(AckCraftProxyDigestResponse response, boolean mutated) {
     }
 
+    /** 543 / 544 / 558 / 559 的结果。 */
+    public record ShelfOutcome<R extends Message>(R response, boolean mutated) {
+    }
+
+    /** {@code replay} 非空 = 这个请求已经做过，照它回放。 */
+    private record ShelfGate(int tip, ClientRequestRecordState replay) {
+    }
+
     private final SkillCraftTables tables;
     private final BagService bags;
     private final CurrencyService currency;
@@ -95,7 +123,7 @@ public final class SkillCraftService {
     private final SceneMetrics metrics;
     private CraftProxyStallDirectory proxyDirectory;
     private PlayerMailOutboxService mailOutbox;
-    private boolean craftUnlockGateEnabled;
+    private boolean craftUnlockGateEnabled = true;
     private IntUnaryOperator craftRoll;
 
     public SkillCraftService(SkillCraftTables tables, BagService bags, CurrencyService currency,
@@ -125,7 +153,7 @@ public final class SkillCraftService {
         return craftUnlockGateEnabled;
     }
 
-    /** 默认关闭以兼容首测直接修习验收；开启后未研习对应技能书的新学请求回 kSkillCraftBookRequired。 */
+    /** 默认开启制书解锁门槛；未研习对应技能书的新学请求回 kSkillCraftBookRequired，仅供测试切换。 */
     public void setCraftUnlockGateForTest(boolean enabled) {
         this.craftUnlockGateEnabled = enabled;
     }
@@ -144,6 +172,7 @@ public final class SkillCraftService {
         return ThreadLocalRandom.current().nextInt(bound);
     }
 
+    /** 可写回 {@code kSuccess}，否则回 {@code kSkillUpgradeBusy}。 */
     private int checkWritable(ScenePlayer player) {
         if (player.frozen() || player.switchPhase() != SwitchPhase.NONE) {
             return kSkillUpgradeBusy_VALUE;
@@ -152,7 +181,7 @@ public final class SkillCraftService {
             metrics.battleGateReject(SceneMetrics.BattleGate.SKILL);
             return kSkillUpgradeBusy_VALUE;
         }
-        return OK;
+        return kSuccess_VALUE;
     }
 
     private static CraftedSkillBookEntry toProtoBook(CraftedSkillBookEntryState s) {
@@ -164,6 +193,7 @@ public final class SkillCraftService {
                 .setBound(s.getBound())
                 .setCrafterName(s.getCrafterName())
                 .setCrafterPlayerId(s.getCrafterPlayerId())
+                .setCrafterTitleId(s.getCrafterTitleId())
                 .build();
     }
 
@@ -237,7 +267,9 @@ public final class SkillCraftService {
                 .setSupremeForgedCount(craft.getSupremeForgedCount())
                 .setRareBooksCraftedCount(craft.getRareBooksCraftedCount())
                 .setMasterShowcaseTag(craft.getMasterShowcaseTag())
-                .setEquippedCraftTitleId(craft.getEquippedCraftTitleId())
+                .setEquippedCraftTitleId(EquipCraftQualityRules.activeCraftTitleId(craft))
+                .setTeamFreeProxy(craft.getTeamFreeProxy())
+                .setClaimedScrollMilestoneBits(craft.getClaimedScrollMilestoneBits())
                 .addAllUnlockedCraftTitleIds(EquipCraftQualityRules.unlockedCraftTitleIds(
                         forgeExp, scrollExp, craft.getSupremeForgedCount(),
                         craft.getRareBooksCraftedCount(), craft.getProxyOrdersCompleted()));
@@ -280,7 +312,7 @@ public final class SkillCraftService {
                     .setErrorMessage(tip(kServiceUnavailable_VALUE)).build(), false);
         }
         int busy = checkWritable(player);
-        if (busy != OK) {
+        if (busy != kSuccess_VALUE) {
             return new AckOutcome(AckCraftProxyDigestResponse.newBuilder()
                     .setErrorMessage(tip(busy))
                     .setState(buildStateSnapshot(player))
@@ -311,7 +343,7 @@ public final class SkillCraftService {
     }
 
     /** 460 拓印/定向制书（含巧匠/宗师额外返 2 张绑定残页、主城宗师原子代制与 client_request_id 幂等）。 */
-    public CraftOutcome craftSkillBook(ScenePlayer player, CraftSkillBookRequest request, SceneWorld world) {
+    public CraftOutcome craftSkillBook(ScenePlayer player, CraftSkillBookRequest request, SceneWorld world, ProxyOrderReads reads) {
         long reqId = request.getClientRequestId();
         PlayerClientRequestLedger ledger = player.clientRequestLedger();
         if (!ledger.isValid()) {
@@ -325,28 +357,21 @@ public final class SkillCraftService {
         var check = ledger.check(reqId, PlayerClientRequestLedger.KIND_SKILL_SCROLL_CRAFT, fingerprint);
         if (check.verdict() == Verdict.REPLAY) {
             ClientRequestRecordState first = check.record();
-            CraftSkillBookResponse.Builder resp = CraftSkillBookResponse.newBuilder()
+            return new CraftOutcome(CraftSkillBookResponse.newBuilder()
                     .setErrorMessage(tip(OK))
                     .setClientRequestId(reqId)
                     .setReplayed(true)
                     .setBonusFragmentsGranted(first.getScrollBonusFragments())
-                    .setState(buildStateSnapshot(player));
-            CraftedSkillBookEntryState existing = findBook(player.craft().state(), first.getCraftedSkillBookId());
-            if (existing != null) {
-                resp.setCraftedBook(toProtoBook(existing));
-            } else {
-                resp.setCraftedBook(CraftedSkillBookEntry.newBuilder()
-                        .setBookId(first.getCraftedSkillBookId())
-                        .setSkillTableId(first.getCraftedSkillTableId()));
-            }
-            return new CraftOutcome(resp.build(), false, null);
+                    .setCraftedBook(receiptBook(player, first))
+                    .setState(buildStateSnapshot(player))
+                    .build(), false, null);
         }
         if (check.verdict() == Verdict.MISMATCH) {
             return failCraft(player, reqId, kInvalidParameter_VALUE);
         }
 
         int busy = checkWritable(player);
-        if (busy != OK) {
+        if (busy != kSuccess_VALUE) {
             return failCraft(player, reqId, busy);
         }
         PlayerCraftState craft = player.craft().state();
@@ -356,6 +381,9 @@ public final class SkillCraftService {
         }
         if (request.getExpectedRevision() != revBefore) {
             return failCraft(player, reqId, kSkillCraftRevisionChanged_VALUE);
+        }
+        if (craft.getSkillBooksCount() >= MAX_SKILL_BOOKSHELF_SIZE) {
+            return failCraft(player, reqId, kSkillBookshelfFull_VALUE);
         }
         SkillScrollCraftTable scroll = tables.scroll(request.getScrollId());
         if (scroll == null || scroll.getEnabled() == 0) {
@@ -395,28 +423,29 @@ public final class SkillCraftService {
         } else {
             return failCraft(player, reqId, kInvalidParameter_VALUE);
         }
-        if (craft.getSkillBooksCount() >= MAX_SKILL_BOOKSHELF_SIZE) {
-            return failCraft(player, reqId, kSkillBookshelfFull_VALUE);
-        }
 
-        // 解析可选主城宗师原子代制摊位（支持跨节点/离线 24 小时营业，只读共享目录宗师档位，95% 净银两走邮件出箱异步入账）。
+        // 主城宗师原子代制（宗师可以在别的节点、可以不在线；署名与档位取自摊位，95% 净银两走邮件出箱异步入账）。
         long proxyMasterId = request.getProxyMasterPlayerId();
+        CraftProxyStallInfo stall = null;
         long proxyFeeGold = 0L;
         long proxyNetGold = 0L;
-        String proxyMasterName = "";
         int effectiveScrollTier = EquipCraftQualityRules.masteryTierForExp(craft.getScrollMasteryExp());
         if (proxyMasterId != 0L) {
-            CraftProxyStallInfo stall = resolveValidProxyScrollStall(player, proxyMasterId);
-            if (stall == null) {
+            stall = proxyDirectory == null ? null
+                    : proxyDirectory.resolve(player.playerId(), proxyMasterId, world.playerById(proxyMasterId), reads);
+            if (stall == null || stall.getScrollMasteryTier() < EquipCraftQualityRules.MASTERY_MASTER
+                    || !EquipCraftQualityRules.validProxyFee(stall.getProxyScrollFeeGold())) {
                 return failCraft(player, reqId, kEquipProxyMasterUnavailable_VALUE);
             }
-            proxyFeeGold = stall.getProxyScrollFeeGold();
+            proxyFeeGold = stall.getTeamFreeProxy() && reads.isTeammate(proxyMasterId) ? 0L : stall.getProxyScrollFeeGold();
+            // 买家只同意付到下单时看到的报价：此刻更贵（宗师调了价、已经不同队）就不成交，更便宜照实际收。
+            if (Long.compareUnsigned(proxyFeeGold, request.getMaxProxyFeeGold()) > 0) {
+                return failCraft(player, reqId, kEquipProxyFeeChanged_VALUE);
+            }
             proxyNetGold = EquipCraftQualityRules.proxyNetGold(proxyFeeGold);
-            if (proxyNetGold > 0L && (mailOutbox == null || !mailOutbox.canAccept(player))) {
+            if (proxyNetGold > 0L && currency.isGloballyBlocked(Wallet.GOLD)) {
                 return failCraft(player, reqId, kEquipProxyMasterUnavailable_VALUE);
             }
-            proxyMasterName = stall.getMasterName().isEmpty()
-                    ? ("宗师#" + Long.toUnsignedString(proxyMasterId)) : stall.getMasterName();
             effectiveScrollTier = EquipCraftQualityRules.MASTERY_MASTER;
         }
 
@@ -446,6 +475,14 @@ public final class SkillCraftService {
             }
         }
 
+        MailOutboxEntryState proxyPayout = null;
+        if (proxyNetGold > 0L) {
+            proxyPayout = mailOutbox == null ? null : mailOutbox.prepareProxyFee(player, proxyMasterId, proxyNetGold, reqId);
+            if (proxyPayout == null) {
+                return failCraft(player, reqId, kServiceUnavailable_VALUE);
+            }
+        }
+
         CurrencyService.PreparedDeduction payment = null;
         if (strictGold > 0L || preferBindGold > 0L) {
             payment = currency.prepareSplitGoldDeduction(player, strictGold, preferBindGold);
@@ -459,11 +496,14 @@ public final class SkillCraftService {
         Bag candInv = candidate.bag(BagType.INVENTORY);
         List<Bag.Drawn> removed = new ArrayList<>();
         boolean consumedBound = false;
+        // 常规卷宗可交易残页够就只耗可交易的：不让返还的少量绑定残页把一本可交易技能书染成绑定。
+        boolean tradableOnly = mode != CraftSkillBookRequest.CraftMode.TARGETED_RARE
+                && inventory.plainTradableQuantity(scroll.getFragmentItemId()) >= consumed.get(scroll.getFragmentItemId());
         for (Map.Entry<Integer, Long> entry : consumed.entrySet()) {
             if (entry.getValue() <= 0L) {
                 continue;
             }
-            Bag.DrainOutcome outcome = candInv.drainPlainExact(entry.getKey(), entry.getValue(), false);
+            Bag.DrainOutcome outcome = candInv.drainPlainExact(entry.getKey(), entry.getValue(), tradableOnly);
             removed.addAll(outcome.drawn());
             consumedBound |= outcome.consumedBound();
         }
@@ -493,32 +533,32 @@ public final class SkillCraftService {
                 // 防洗白硬隔离：稀世绝学产物强制仅自用绑定；常规书按实扣材料绑定性决定。
                 .setBound(mode == CraftSkillBookRequest.CraftMode.TARGETED_RARE || consumedBound);
         if (effectiveScrollTier == EquipCraftQualityRules.MASTERY_MASTER) {
-            long signerId = proxyMasterId != 0L ? proxyMasterId : player.playerId();
-            newBook.setCrafterPlayerId(signerId)
-                    .setCrafterName(proxyMasterId != 0L ? proxyMasterName : EquipmentCraftService.playerDisplayName(player));
+            newBook.setCrafterPlayerId(stall != null ? proxyMasterId : player.playerId())
+                    .setCrafterTitleId(stall != null ? stall.getEquippedCraftTitleId() : EquipCraftQualityRules.activeCraftTitleId(craft))
+                    .setCrafterName(stall != null ? stall.getMasterName() : player.name());
         }
         CraftedSkillBookEntryState builtBook = newBook.build();
 
         if (payment != null) {
-            payment.commit(candidate, AssetAudit.Reason.SKILL_SCROLL_CRAFT, reqId, "{\"operation\":\"skill_scroll_craft\"}");
+            payment.commit(candidate, AssetAudit.Reason.SKILL_SCROLL_CRAFT, reqId,
+                    proxyPayout == null ? "{\"operation\":\"skill_scroll_craft\"}"
+                            : PaidTo.extra("skill_scroll_craft", proxyMasterId, proxyNetGold));
         } else {
             player.bags().commitPrepared(candidate);
         }
-        if (proxyMasterId != 0L && proxyNetGold > 0L && mailOutbox != null) {
+        if (proxyPayout != null) {
             // 95% 净银两写入买家同事务 PlayerState.mail_outbox，落盘确认后经 game-mail -> asset_op 异步入账。
-            mailOutbox.enqueueProxyFee(player, proxyMasterId, proxyNetGold, reqId,
-                    EquipmentCraftService.playerDisplayName(player));
+            player.mailOutbox().append(proxyPayout);
         }
         ScenePlayer creditedProxyMaster = null;
-        if (proxyMasterId != 0L && proxyDirectory != null) {
-            ScenePlayer onlineMaster = world == null ? null : world.playerById(proxyMasterId);
+        if (stall != null) {
             creditedProxyMaster = proxyDirectory.recordOrderReputation(
                     proxyMasterId,
                     0,
                     mode == CraftSkillBookRequest.CraftMode.TARGETED_RARE ? 1 : 0,
                     proxyNetGold,
-                    EquipmentCraftService.playerDisplayName(player),
-                    onlineMaster);
+                    player.name(),
+                    world.playerById(proxyMasterId));
         }
 
         PlayerCraftState.Builder nextCraft = craft.toBuilder()
@@ -583,7 +623,7 @@ public final class SkillCraftService {
         }
 
         int busy = checkWritable(player);
-        if (busy != OK) {
+        if (busy != kSuccess_VALUE) {
             return failLearn(player, reqId, busy);
         }
         PlayerCraftState craft = player.craft().state();
@@ -688,7 +728,7 @@ public final class SkillCraftService {
         }
 
         int busy = checkWritable(player);
-        if (busy != OK) {
+        if (busy != kSuccess_VALUE) {
             return failDismantle(player, reqId, busy);
         }
         PlayerCraftState craft = player.craft().state();
@@ -720,8 +760,7 @@ public final class SkillCraftService {
                 Map.of(scroll.getFragmentItemId(), Integer.toUnsignedLong(scroll.getDismantleFragmentCount())),
                 book.getBound());
         if (!added.ok()) {
-            int tipId = added.tip() == Bag.NO_SPACE ? kEquipBagFull_VALUE : added.tip();
-            return failDismantle(player, reqId, tipId);
+            return failDismantle(player, reqId, added.tip());
         }
 
         player.bags().commitPrepared(candidate);
@@ -747,6 +786,246 @@ public final class SkillCraftService {
                 .build(), true);
     }
 
+    /** 543 封卷：书架上没绑定的常规技能书装进一件可交易的封卷道籍。 */
+    public ShelfOutcome<SealSkillBookResponse> sealSkillBook(ScenePlayer player, SealSkillBookRequest request) {
+        SealSkillBookResponse.Builder out = SealSkillBookResponse.newBuilder().setClientRequestId(request.getClientRequestId());
+        if (!player.clientRequestLedger().isValid()) {
+            return new ShelfOutcome<>(out.setErrorMessage(tip(kServiceUnavailable_VALUE)).build(), false);
+        }
+        int result = seal(player, request, out);
+        return new ShelfOutcome<>(out.setErrorMessage(answerTip(result)).setState(buildStateSnapshot(player)).build(),
+                result == kSuccess_VALUE && !out.getReplayed());
+    }
+
+    private int seal(ScenePlayer player, SealSkillBookRequest request, SealSkillBookResponse.Builder out) {
+        ClientRequestRecordState.Builder receipt = receipt(request.getClientRequestId(),
+                PlayerClientRequestLedger.KIND_SEAL_SKILL_BOOK, request.toBuilder().clearClientRequestId().build());
+        ShelfGate gate = shelfGate(player, receipt, request.getBookId() != 0L, request.getExpectedRevision());
+        if (gate.replay() != null) {
+            out.setReplayed(true).setItemId(gate.replay().getSealedBookItemId())
+                    .setSkillTableId(gate.replay().getCraftedSkillTableId());
+        }
+        if (gate.tip() != kSuccess_VALUE || gate.replay() != null) {
+            return gate.tip();
+        }
+        PlayerCraftState craft = player.craft().state();
+        int bookIdx = findBookIndex(craft, request.getBookId());
+        if (bookIdx < 0) {
+            return kSkillBookNotFound_VALUE;
+        }
+        CraftedSkillBookEntryState book = craft.getSkillBooks(bookIdx);
+        // 防洗白硬隔离：绑定书与稀世绝学不许封卷流通。
+        if (book.getBound() || book.getRarityTier() != 0 || tables.skill(book.getSkillTableId()) == null) {
+            return kInvalidParameter_VALUE;
+        }
+        int sealedConfigId = EquipCraftQualityRules.SEALED_SKILL_BOOK_CONFIG_ID;
+        ItemTable sealedRow = tables.item(sealedConfigId);
+        if (sealedRow == null || sealedRow.getMaxStackSize() != 1 || sealedRow.getEquipKind() != 0) {
+            return kInvalidTableData_VALUE;
+        }
+
+        PlayerBags candidate = candidateBags(player);
+        Bag.AddResult added = bags.prepareEquipmentGrant(player, candidate, Map.of(sealedConfigId, 1L));
+        if (!added.ok()) {
+            return added.tip();
+        }
+        long itemId = added.written().getFirst().guids().getFirst();
+        candidate.bag(BagType.INVENTORY).item(itemId).sealedSkillBook(SealedSkillBookState.newBuilder()
+                .setSkillTableId(book.getSkillTableId())
+                .setScrollId(book.getScrollId())
+                .setCrafterName(book.getCrafterName())
+                .setCrafterPlayerId(book.getCrafterPlayerId())
+                .setCrafterTitleId(book.getCrafterTitleId())
+                .build());
+        receipt.setCraftedSkillBookId(book.getBookId())
+                .setCraftedSkillTableId(book.getSkillTableId())
+                .setSealedBookItemId(itemId);
+        commitShelf(player, candidate, removeBookAt(craft, bookIdx), receipt, List.of(), added.written(), "skill_book_seal");
+        out.setItemId(itemId).setSkillTableId(book.getSkillTableId());
+        return kSuccess_VALUE;
+    }
+
+    /** 544 开卷：封卷道籍拆回书架，成为一本未学技能书；署名与绑定性随书。 */
+    public ShelfOutcome<UnsealSkillBookResponse> unsealSkillBook(ScenePlayer player, UnsealSkillBookRequest request) {
+        UnsealSkillBookResponse.Builder out = UnsealSkillBookResponse.newBuilder().setClientRequestId(request.getClientRequestId());
+        if (!player.clientRequestLedger().isValid()) {
+            return new ShelfOutcome<>(out.setErrorMessage(tip(kServiceUnavailable_VALUE)).build(), false);
+        }
+        int result = unseal(player, request, out);
+        return new ShelfOutcome<>(out.setErrorMessage(answerTip(result)).setState(buildStateSnapshot(player)).build(),
+                result == kSuccess_VALUE && !out.getReplayed());
+    }
+
+    private int unseal(ScenePlayer player, UnsealSkillBookRequest request, UnsealSkillBookResponse.Builder out) {
+        ClientRequestRecordState.Builder receipt = receipt(request.getClientRequestId(),
+                PlayerClientRequestLedger.KIND_UNSEAL_SKILL_BOOK, request.toBuilder().clearClientRequestId().build());
+        ShelfGate gate = shelfGate(player, receipt, request.getItemId() != 0L, request.getExpectedRevision());
+        if (gate.replay() != null) {
+            out.setReplayed(true).setUnsealedBook(receiptBook(player, gate.replay()));
+        }
+        if (gate.tip() != kSuccess_VALUE || gate.replay() != null) {
+            return gate.tip();
+        }
+        PlayerCraftState craft = player.craft().state();
+        Bag inventory = player.bags().bag(BagType.INVENTORY);
+        BagItem item = inventory.item(request.getItemId());
+        if (item == null) {
+            return kSkillBookNotFound_VALUE;
+        }
+        SealedSkillBookState sealed = item.sealedSkillBook();
+        if (item.configId() != EquipCraftQualityRules.SEALED_SKILL_BOOK_CONFIG_ID || item.size() != 1 || sealed == null
+                || sealed.getRarityTier() != 0 || tables.skill(sealed.getSkillTableId()) == null) {
+            return kInvalidParameter_VALUE;
+        }
+        if (inventory.total(item.configId()) <= player.battleReservations().totalReserved(item.configId())) {
+            return kFeatureUnavailable_VALUE;
+        }
+        // 书架满了不开卷，道籍留在背包里。
+        if (craft.getSkillBooksCount() >= MAX_SKILL_BOOKSHELF_SIZE) {
+            return kSkillBookshelfFull_VALUE;
+        }
+
+        long bookId = craft.getNextBookSeq() == 0L ? 1L : craft.getNextBookSeq();
+        CraftedSkillBookEntryState book = CraftedSkillBookEntryState.newBuilder()
+                .setBookId(bookId)
+                .setSkillTableId(sealed.getSkillTableId())
+                .setScrollId(sealed.getScrollId())
+                .setBound(item.bound())
+                .setCrafterName(sealed.getCrafterName())
+                .setCrafterPlayerId(sealed.getCrafterPlayerId())
+                .setCrafterTitleId(sealed.getCrafterTitleId())
+                .build();
+        PlayerBags candidate = candidateBags(player);
+        candidate.bag(BagType.INVENTORY).takeInstance(item.guid());
+        receipt.setCraftedSkillBookId(bookId)
+                .setCraftedSkillTableId(sealed.getSkillTableId())
+                .setSealedBookItemId(item.guid());
+        commitShelf(player, candidate, craft.toBuilder().addSkillBooks(book).setNextBookSeq(bookId + 1L), receipt,
+                List.of(new Bag.Drawn(item.guid(), item.configId(), 1L)), List.of(), "skill_book_unseal");
+        out.setUnsealedBook(toProtoBook(book));
+        return kSuccess_VALUE;
+    }
+
+    /** 558 领取卷宗收集里程碑：小成 20 张、圆满 40 张绑定残页，每卷每档终身一次。 */
+    public ShelfOutcome<ClaimScrollCollectionMilestoneResponse> claimScrollMilestone(
+            ScenePlayer player, ClaimScrollCollectionMilestoneRequest request) {
+        ClaimScrollCollectionMilestoneResponse.Builder out = ClaimScrollCollectionMilestoneResponse.newBuilder()
+                .setClientRequestId(request.getClientRequestId());
+        if (!player.clientRequestLedger().isValid()) {
+            return new ShelfOutcome<>(out.setErrorMessage(tip(kServiceUnavailable_VALUE)).build(), false);
+        }
+        int result = claimMilestone(player, request, out);
+        return new ShelfOutcome<>(out.setErrorMessage(answerTip(result)).setState(buildStateSnapshot(player)).build(),
+                result == kSuccess_VALUE && !out.getReplayed());
+    }
+
+    private int claimMilestone(ScenePlayer player, ClaimScrollCollectionMilestoneRequest request,
+                               ClaimScrollCollectionMilestoneResponse.Builder out) {
+        boolean half = request.getMilestoneTier() == EquipCraftQualityRules.SCROLL_MILESTONE_HALF_TIER;
+        ClientRequestRecordState.Builder receipt = receipt(request.getClientRequestId(),
+                PlayerClientRequestLedger.KIND_CLAIM_SCROLL_MILESTONE, request.toBuilder().clearClientRequestId().build());
+        ShelfGate gate = shelfGate(player, receipt, request.getScrollId() != 0
+                        && (half || request.getMilestoneTier() == EquipCraftQualityRules.SCROLL_MILESTONE_FULL_TIER),
+                request.getExpectedRevision());
+        if (gate.replay() != null) {
+            out.setReplayed(true).setRewardedFragments(gate.replay().getScrollBonusFragments());
+        }
+        if (gate.tip() != kSuccess_VALUE || gate.replay() != null) {
+            return gate.tip();
+        }
+        SkillScrollCraftTable scroll = tables.scroll(request.getScrollId());
+        List<Integer> skillIds = tables.scrollSkillIds(request.getScrollId());
+        if (scroll == null || scroll.getEnabled() == 0 || skillIds.isEmpty()) {
+            return kSkillScrollInvalid_VALUE;
+        }
+        long unlocked = skillIds.stream().filter(player.craft()::isSkillBookUnlocked).count();
+        PlayerCraftState craft = player.craft().state();
+        BitSet claimed = BitSet.valueOf(craft.getClaimedScrollMilestoneBits().toByteArray());
+        int bit = EquipCraftQualityRules.scrollMilestoneBitIndex(scroll.getId(), request.getMilestoneTier());
+        if (unlocked < (half ? (skillIds.size() + 1) / 2 : skillIds.size()) || claimed.get(bit)) {
+            return kInvalidParameter_VALUE;
+        }
+        int reward = half ? EquipCraftQualityRules.SCROLL_MILESTONE_HALF_REWARD_FRAGMENTS
+                : EquipCraftQualityRules.SCROLL_MILESTONE_FULL_REWARD_FRAGMENTS;
+        // 稀世卷宗的配方不用残页，表里没填时发通用残页。
+        int fragmentId = scroll.getFragmentItemId() != 0 ? scroll.getFragmentItemId()
+                : EquipCraftQualityRules.SCROLL_FRAGMENT_CONFIG_ID;
+        if (!tables.validStackableMaterial(fragmentId, reward)) {
+            return kInvalidTableData_VALUE;
+        }
+        PlayerBags candidate = candidateBags(player);
+        Bag.AddResult added = bags.prepareEquipmentGrant(player, candidate, Map.of(fragmentId, (long) reward), true);
+        if (!added.ok()) {
+            return added.tip();
+        }
+        claimed.set(bit);
+        commitShelf(player, candidate, craft.toBuilder().setClaimedScrollMilestoneBits(ByteString.copyFrom(claimed.toByteArray())),
+                receipt.setScrollBonusFragments(reward), List.of(), added.written(), "claim_scroll_milestone");
+        out.setRewardedFragments(reward);
+        return kSuccess_VALUE;
+    }
+
+    /** 559 批量拆页：1–20 本常规技能书一次拆完，全成或全不成；与单本拆页（462）不同，返还一律绑定。 */
+    public ShelfOutcome<BatchDismantleSkillBooksResponse> batchDismantleSkillBooks(
+            ScenePlayer player, BatchDismantleSkillBooksRequest request) {
+        BatchDismantleSkillBooksResponse.Builder out = BatchDismantleSkillBooksResponse.newBuilder()
+                .setClientRequestId(request.getClientRequestId());
+        if (!player.clientRequestLedger().isValid()) {
+            return new ShelfOutcome<>(out.setErrorMessage(tip(kServiceUnavailable_VALUE)).build(), false);
+        }
+        int result = batchDismantle(player, request, out);
+        return new ShelfOutcome<>(out.setErrorMessage(answerTip(result)).setState(buildStateSnapshot(player)).build(),
+                result == kSuccess_VALUE && !out.getReplayed());
+    }
+
+    private int batchDismantle(ScenePlayer player, BatchDismantleSkillBooksRequest request,
+                               BatchDismantleSkillBooksResponse.Builder out) {
+        ClientRequestRecordState.Builder receipt = receipt(request.getClientRequestId(),
+                PlayerClientRequestLedger.KIND_BATCH_DISMANTLE_SKILL_BOOKS, request.toBuilder().clearClientRequestId().build());
+        ShelfGate gate = shelfGate(player, receipt, request.getBookIdsCount() > 0
+                && request.getBookIdsCount() <= EquipCraftQualityRules.MAX_BATCH_DISMANTLE_COUNT, request.getExpectedRevision());
+        if (gate.replay() != null) {
+            // 回执没有单独的本数字段，本数记在 crafted_skill_table_id 里（同基线）。
+            out.setReplayed(true).setDismantledCount(gate.replay().getCraftedSkillTableId())
+                    .setRefundedFragments(gate.replay().getScrollBonusFragments());
+        }
+        if (gate.tip() != kSuccess_VALUE || gate.replay() != null) {
+            return gate.tip();
+        }
+        PlayerCraftState craft = player.craft().state();
+        Set<Long> bookIds = new HashSet<>();
+        Map<Integer, Long> refunds = new HashMap<>();
+        int totalRefund = 0;
+        for (long bookId : request.getBookIdsList()) {
+            if (bookId == 0L || !bookIds.add(bookId)) {
+                return kInvalidParameter_VALUE;
+            }
+            CraftedSkillBookEntryState book = findBook(craft, bookId);
+            if (book == null) {
+                return kSkillBookNotFound_VALUE;
+            }
+            SkillScrollCraftTable scroll = tables.scroll(book.getScrollId());
+            if (book.getRarityTier() != 0 || scroll == null
+                    || !tables.validStackableMaterial(scroll.getFragmentItemId(), scroll.getDismantleFragmentCount())) {
+                return kSkillBookNotDismantlable_VALUE;
+            }
+            refunds.merge(scroll.getFragmentItemId(), Integer.toUnsignedLong(scroll.getDismantleFragmentCount()), Long::sum);
+            totalRefund += scroll.getDismantleFragmentCount();
+        }
+        PlayerBags candidate = candidateBags(player);
+        Bag.AddResult added = bags.prepareEquipmentGrant(player, candidate, refunds, true);
+        if (!added.ok()) {
+            return added.tip();
+        }
+        PlayerCraftState.Builder nextCraft = craft.toBuilder().clearSkillBooks();
+        craft.getSkillBooksList().stream().filter(book -> !bookIds.contains(book.getBookId())).forEach(nextCraft::addSkillBooks);
+        commitShelf(player, candidate, nextCraft,
+                receipt.setCraftedSkillTableId(bookIds.size()).setScrollBonusFragments(totalRefund),
+                List.of(), added.written(), "batch_dismantle_skill_books");
+        out.setDismantledCount(bookIds.size()).setRefundedFragments(totalRefund);
+        return kSuccess_VALUE;
+    }
+
     /** 463 宗师开启/关闭主城原子代打摊位（铸器/制卷至少一项满宗师 >=60 熟练度，手工费 50..100 银两；支持招牌与已解锁雅号）。 */
     public StallOutcome setProxyStall(ScenePlayer player, SetCraftProxyStallRequest request) {
         if (!player.clientRequestLedger().isValid()) {
@@ -754,7 +1033,7 @@ public final class SkillCraftService {
                     .setErrorMessage(tip(kServiceUnavailable_VALUE)).build(), false);
         }
         int busy = checkWritable(player);
-        if (busy != OK) {
+        if (busy != kSuccess_VALUE) {
             return failStall(player, busy);
         }
         boolean drained = proxyDirectory != null && proxyDirectory.drainPendingReputation(player);
@@ -770,12 +1049,18 @@ public final class SkillCraftService {
                 craft.getProxyOrdersCompleted())) {
             return failStall(player, kInvalidParameter_VALUE, drained);
         }
+        boolean forgeMaster = EquipCraftQualityRules.masteryTierForExp(craft.getForgeMasteryExp())
+                >= EquipCraftQualityRules.MASTERY_MASTER;
+        boolean scrollMaster = EquipCraftQualityRules.masteryTierForExp(craft.getScrollMasteryExp())
+                >= EquipCraftQualityRules.MASTERY_MASTER;
         if (!request.getOpen()) {
-            player.craft().replace(craft.toBuilder()
-                    .setProxyStallOpen(false)
-                    .setMasterShowcaseTag(showcaseTag)
-                    .setEquippedCraftTitleId(craftTitleId)
-                    .build());
+            PlayerCraftState.Builder closed = craft.toBuilder().setProxyStallOpen(false);
+            if (forgeMaster || scrollMaster) {
+                closed.setMasterShowcaseTag(showcaseTag)
+                        .setEquippedCraftTitleId(craftTitleId)
+                        .setTeamFreeProxy(request.getTeamFreeProxy());
+            }
+            player.craft().replace(closed.build());
             if (proxyDirectory != null) {
                 proxyDirectory.syncPlayer(player);
             }
@@ -783,10 +1068,6 @@ public final class SkillCraftService {
                     .setErrorMessage(tip(OK)).setState(buildStateSnapshot(player)).build(), true);
         }
 
-        boolean forgeMaster = EquipCraftQualityRules.masteryTierForExp(craft.getForgeMasteryExp())
-                >= EquipCraftQualityRules.MASTERY_MASTER;
-        boolean scrollMaster = EquipCraftQualityRules.masteryTierForExp(craft.getScrollMasteryExp())
-                >= EquipCraftQualityRules.MASTERY_MASTER;
         if (!forgeMaster && !scrollMaster) {
             return failStall(player, kSkillProxyStallRequiresMaster_VALUE, drained);
         }
@@ -811,8 +1092,10 @@ public final class SkillCraftService {
                 .setProxyScrollFeeGold(scrollMaster ? request.getProxyScrollFeeGold() : 0L)
                 .setMasterShowcaseTag(showcaseTag)
                 .setEquippedCraftTitleId(craftTitleId)
+                .setTeamFreeProxy(request.getTeamFreeProxy())
                 .build());
         if (proxyDirectory != null) {
+            // 不等目录确认就回包：没写成由刷新周期重发，别的节点的买家下单时现读目录（mmorpg craft-proxy 设计 §8.4）。
             proxyDirectory.syncPlayer(player);
         }
         return new StallOutcome(SetCraftProxyStallResponse.newBuilder()
@@ -820,54 +1103,15 @@ public final class SkillCraftService {
     }
 
     /** 464 查询同区跨节点/离线营业中的宗师原子代打摊位列表（按玩家 ID 无符号升序）。 */
-    public ListCraftProxyStallsResponse listProxyStalls(SceneWorld world) {
+    public ListCraftProxyStallsResponse listProxyStalls(SceneWorld world, ProxyOrderReads reads) {
         ListCraftProxyStallsResponse.Builder out = ListCraftProxyStallsResponse.newBuilder().setErrorMessage(tip(OK));
         if (proxyDirectory != null) {
-            for (CraftProxyStallInfo stall : proxyDirectory.listStalls()) {
-                out.addStalls(stall);
-            }
-            return out.build();
-        }
-        if (world == null) {
-            return out.build();
-        }
-        List<ScenePlayer> masters = new ArrayList<>();
-        for (ScenePlayer p : world.playersSnapshot()) {
-            if (p.playerId() == 0L || p.frozen() || p.switchPhase() != SwitchPhase.NONE) {
-                continue;
-            }
-            if (CraftProxyStallDirectory.buildStallInfo(p) != null) {
-                masters.add(p);
-            }
-        }
-        masters.sort(Comparator.comparing(ScenePlayer::playerId, Long::compareUnsigned));
-        for (ScenePlayer p : masters) {
-            CraftProxyStallInfo info = CraftProxyStallDirectory.buildStallInfo(p);
-            if (info != null) {
-                out.addStalls(info);
-            }
+            out.addAllStalls(proxyDirectory.listStalls(world.playersSnapshot(), reads));
         }
         return out.build();
     }
 
     // ------------------------------------------------------------------ 内部辅助
-
-    private CraftProxyStallInfo resolveValidProxyScrollStall(ScenePlayer buyer, long masterId) {
-        if (masterId == 0L || masterId == buyer.playerId() || proxyDirectory == null) {
-            return null;
-        }
-        CraftProxyStallInfo stall = proxyDirectory.find(masterId);
-        if (stall == null
-                || stall.getScrollMasteryTier() < EquipCraftQualityRules.MASTERY_MASTER
-                || !EquipCraftQualityRules.validProxyFee(stall.getProxyScrollFeeGold())) {
-            return null;
-        }
-        long netFee = EquipCraftQualityRules.proxyNetGold(stall.getProxyScrollFeeGold());
-        if (netFee > 0L && currency.isGloballyBlocked(Wallet.GOLD)) {
-            return null;
-        }
-        return stall;
-    }
 
     private static int findBookIndex(PlayerCraftState craft, long bookId) {
         for (int i = 0; i < craft.getSkillBooksCount(); i++) {
@@ -885,6 +1129,68 @@ public final class SkillCraftService {
 
     private static PlayerCraftState.Builder removeBookAt(PlayerCraftState craft, int idx) {
         return craft.toBuilder().removeSkillBooks(idx);
+    }
+
+    /** 回放时给客户端看的书：还在书架上就给整本，已经学掉或拆掉就只给编号与技能号。 */
+    private static CraftedSkillBookEntry receiptBook(ScenePlayer player, ClientRequestRecordState receipt) {
+        CraftedSkillBookEntryState book = findBook(player.craft().state(), receipt.getCraftedSkillBookId());
+        return book != null ? toProtoBook(book) : CraftedSkillBookEntry.newBuilder()
+                .setBookId(receipt.getCraftedSkillBookId())
+                .setSkillTableId(receipt.getCraftedSkillTableId())
+                .build();
+    }
+
+    private static TipInfoMessage answerTip(int result) {
+        return tip(result == kSuccess_VALUE ? OK : result);
+    }
+
+    private static ClientRequestRecordState.Builder receipt(long reqId, int kind, Message requestWithoutId) {
+        return ClientRequestRecordState.newBuilder().setKey(reqId).setKind(kind)
+                .setFingerprint(PlayerClientRequestLedger.fingerprint(requestWithoutId));
+    }
+
+    /** 543 / 544 / 558 / 559 共用的闸，次序同 460–462：参数 → 重发 → 可写 → 版本用尽 → 版本不符。 */
+    private ShelfGate shelfGate(ScenePlayer player, ClientRequestRecordState.Builder receipt, boolean wellFormed,
+                                long expectedRevision) {
+        if (receipt.getKey() == 0L || !wellFormed) {
+            return new ShelfGate(kInvalidParameter_VALUE, null);
+        }
+        PlayerClientRequestLedger ledger = player.clientRequestLedger();
+        var check = ledger.check(receipt.getKey(), receipt.getKind(), receipt.getFingerprint());
+        if (check.verdict() == Verdict.REPLAY) {
+            return new ShelfGate(kSuccess_VALUE, check.record());
+        }
+        if (check.verdict() == Verdict.MISMATCH) {
+            return new ShelfGate(kInvalidParameter_VALUE, null);
+        }
+        int busy = checkWritable(player);
+        if (busy != kSuccess_VALUE) {
+            return new ShelfGate(busy, null);
+        }
+        PlayerCraftState craft = player.craft().state();
+        if (craft.getScrollCraftRevision() == -1L || craft.getNextBookSeq() == -1L || ledger.nextSeq() == -1L) {
+            return new ShelfGate(kServiceUnavailable_VALUE, null);
+        }
+        return new ShelfGate(expectedRevision == craft.getScrollCraftRevision()
+                ? kSuccess_VALUE : kSkillCraftRevisionChanged_VALUE, null);
+    }
+
+    private PlayerBags candidateBags(ScenePlayer player) {
+        PlayerBags candidate = PlayerBags.restore(player.bags().toState());
+        candidate.normalize(bags.tables());
+        return candidate;
+    }
+
+    /** 背包候选、书架（版本 +1）与回执一起提交，再记流水。 */
+    private void commitShelf(ScenePlayer player, PlayerBags candidate, PlayerCraftState.Builder nextCraft,
+                             ClientRequestRecordState.Builder receipt, List<Bag.Drawn> removed, List<Bag.Written> gained,
+                             String operation) {
+        long revision = nextCraft.getScrollCraftRevision() + 1L;
+        player.bags().commitPrepared(candidate);
+        player.craft().replace(nextCraft.setScrollCraftRevision(revision).build());
+        player.clientRequestLedger().remember(receipt.setScrollCraftRevision(revision));
+        bags.auditEquipment(player, removed, gained, AssetAudit.Reason.SKILL_SCROLL_CRAFT, receipt.getKey(),
+                "{\"operation\":\"" + operation + "\"}");
     }
 
     private CraftOutcome failCraft(ScenePlayer player, long reqId, int tipId) {

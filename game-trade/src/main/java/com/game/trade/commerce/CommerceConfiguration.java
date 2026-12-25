@@ -2,14 +2,19 @@ package com.game.trade.commerce;
 
 import com.game.api.asset.SceneAssetOpClients;
 import com.game.api.proto.SceneNodeInfo;
+import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
 import com.game.discovery.*;
+import com.game.discovery.asset.AssetOpWakeSubscriber;
 import com.game.discovery.asset.ReliableAssetDelivery;
 import com.game.discovery.location.*;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
+import com.game.pbmysql.TidbLayout;
 import com.game.player.store.asset.PersistedAssetLedgerReader;
 import com.game.trade.TradeConfiguration.SchemaReady;
 import com.game.trade.TradeProperties;
 import com.game.trade.id.ListingIds;
+import com.game.trade.metrics.TradeMetrics;
 import java.util.concurrent.*;
 import javax.sql.DataSource;
 import org.redisson.api.RedissonClient;
@@ -22,7 +27,9 @@ import org.springframework.context.annotation.*;
 @ConditionalOnProperty(name = "game.trade.commerce.enabled", havingValue = "true")
 public class CommerceConfiguration {
     @org.apache.dubbo.config.annotation.DubboReference(group = com.game.api.PlayerTradeService.GROUP,
-        check = false, url = "${game.dubbo.player-trade-url:}", timeout = 3000, retries = 0)
+        check = false, url = "${game.dubbo.player-trade-url:}", timeout = 3000, retries = 0,
+        parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
     private com.game.api.PlayerTradeService playerTrades;
     @Bean
     public static StrongTiDbConnectionPolicy tradeStrongSqlPolicy() {
@@ -32,11 +39,11 @@ public class CommerceConfiguration {
     public CommerceStore commerceStore(DataSource source, SchemaReady ready, TradeProperties p)
         throws java.sql.SQLException {
         if (!"global".equals(p.market().scope()))
-            throw new IllegalStateException("交易写面只支持全服市场");
+            throw new IllegalStateException("the trade write path must use the global market");
         try (var c = source.getConnection()) {
             StrongTiDbConnectionPolicy.verify(c, true);
         }
-        return new CommerceStore(source);
+        return new CommerceStore(source, TidbLayout.onTiDb(source));
     }
     @Bean
     public SellerCreditService.RoleOwnershipLookup tradeRoleOwnershipLookup(DataSource source) {
@@ -44,7 +51,7 @@ public class CommerceConfiguration {
     }
     @Bean
     public ReferencePrice.Reader tradeReferencePriceReader(DataSource source) {
-        return new ReferencePrice.SqlReader(source);
+        return new ReferencePrice.CachedReader(new ReferencePrice.SqlReader(source));
     }
     @Bean
     public PlayerTradeGuard.FriendRelationReader tradeFriendRelationReader(DataSource source) {
@@ -52,12 +59,10 @@ public class CommerceConfiguration {
     }
     @Bean
     public SellerCreditService sellerCreditService(
-            DataSource source, ListingIds ids, SellerCreditService.RoleOwnershipLookup ownership,
-            CommerceProperties p, com.fasterxml.jackson.databind.ObjectMapper json, SchemaReady ready) {
-        return new SellerCreditService(
-                new SellerCreditService.SqlStore(source, ids::nextId, System::currentTimeMillis, json),
-                ownership,
-                p.sellerCreditPolicy());
+            CommerceStore store, SellerCreditService.RoleOwnershipLookup ownership, CommerceProperties p,
+            TradeMetrics metrics) {
+        return new SellerCreditService(store, ownership, p.sellerCreditPolicy(), System::currentTimeMillis,
+                metrics::sellerCreditCleared);
     }
     @Bean
     public CommerceEngine commerceEngine(
@@ -132,7 +137,7 @@ public class CommerceConfiguration {
         var locator = new SceneAssetLocator(new PlayerLocationDirectory(redis, keys), scenes, (failure) -> {});
         String secret = System.getenv("GAME_ASSET_OP_SECRET_TRADE");
         if (secret == null || secret.isBlank())
-            throw new IllegalStateException("GAME_ASSET_OP_SECRET_TRADE 未配置");
+            throw new IllegalStateException("GAME_ASSET_OP_SECRET_TRADE is not set");
         return new ReliableAssetDelivery(locator, clients, "trade", secret, timer, System::currentTimeMillis);
     }
     @Bean
@@ -149,7 +154,9 @@ public class CommerceConfiguration {
     @ConditionalOnProperty(name = "game.trade.content-guard-enabled", havingValue = "true")
     static class ContentGuardClientConfiguration {
         @org.apache.dubbo.config.annotation.DubboReference(group = com.game.api.DubboGroups.CONTENT_GUARD,
-            check = false, url = "${game.dubbo.content-guard-url:}", timeout = 1500, retries = 0)
+            check = false, url = "${game.dubbo.content-guard-url:}", timeout = 1500, retries = 0,
+            parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                    org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
         private com.game.api.ContentGuardService contentGuard;
 
         @Bean
@@ -181,7 +188,7 @@ public class CommerceConfiguration {
         }
         if (runMode == com.game.common.RunMode.PROD) {
             org.slf4j.LoggerFactory.getLogger(CommerceConfiguration.class)
-                    .warn("[trade] prod 模式下未启用 game.trade.content-guard-enabled，寄售标题/卖家评价内容审核将 fail-closed 拒收");
+                    .warn("game.trade.content-guard-enabled is off in prod mode: consignment titles and seller reviews are refused");
             return (playerId, account, title, deadline) -> CommerceRules.TEXT_CHECK_UNAVAILABLE;
         }
         return RmbConsignmentService.TextGuard.ALLOW;
@@ -200,22 +207,21 @@ public class CommerceConfiguration {
     }
     @Bean
     public ManualContractService manualContractService(
-            CommerceStore store, DataSource source,
+            CommerceStore store, DataSource source, SellerCreditService credits,
             @org.springframework.beans.factory.annotation.Value("${game.trade.manual-resolution.environment:}") String env) {
-        return new ManualContractService(store, new ManualContractService.SqlRoleFactReader(source),
+        return new ManualContractService(store, new ManualContractService.SqlRoleFactReader(source), credits,
                 System::currentTimeMillis, env);
     }
     @Bean(initMethod = "start", destroyMethod = "close")
     public com.game.discovery.workshard.RedisWorkShardMembership tradeWorkShardMembership(
             RedissonClient redis, RedisKeys keys,
             @org.springframework.beans.factory.annotation.Value("${game.instance-id:}") String configuredInstanceId,
-            @org.springframework.beans.factory.annotation.Value("${game.track:stable}") String track,
             org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meters) {
         String instanceId = configuredInstanceId == null || configuredInstanceId.isBlank()
                 ? java.util.UUID.randomUUID().toString()
                 : configuredInstanceId.strip();
         var membership = new com.game.discovery.workshard.RedisWorkShardMembership(
-                redis, keys, NodeTypes.TRADE, 0, instanceId, track);
+                redis, keys, NodeTypes.TRADE, 0, instanceId);
         var registry = meters.getIfAvailable();
         if (registry != null) {
             com.game.discovery.workshard.LoopLivenessMeters.bindOwnedShards(registry, "trade", "trade_op", membership.membership());
@@ -226,19 +232,27 @@ public class CommerceConfiguration {
     }
     @Bean(initMethod = "start", destroyMethod = "close")
     public CommerceRuntime commerceRuntime(CommerceEngine e, ReliableAssetDelivery delivery,
-        PersistedAssetLedgerReader ledger, org.springframework.beans.factory.ObjectProvider<OfficialMallClient> mall,
+        PersistedAssetLedgerReader ledger, RedissonClient redis, RedisKeys keys, TradeMetrics metrics,
+        org.springframework.beans.factory.ObjectProvider<OfficialMallClient> mall,
         org.springframework.beans.factory.ObjectProvider<RmbConsignmentService> rmb,
         org.springframework.beans.factory.ObjectProvider<com.game.discovery.workshard.RedisWorkShardMembership> shards,
         org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meters) {
-        CommerceRuntime runtime = new CommerceRuntime(e, delivery, ledger, mall.getIfAvailable(), rmb.getIfAvailable());
+        CommerceRuntime runtime = new CommerceRuntime(e, delivery, ledger, mall.getIfAvailable(), rmb.getIfAvailable())
+                .withEvents(metrics);
         var membership = shards.getIfAvailable();
-        if (membership != null) {
-            runtime.withShardMembership(membership.membership());
+        WorkShard.Membership owned = membership == null ? null : membership.membership();
+        if (owned != null) {
+            runtime.withShardMembership(owned);
         }
+        runtime.withWake(new AssetOpWakeSubscriber(redis, keys, "trade",
+                shard -> owned == null || owned.owns(WorkShard.shardKey("trade_op", shard)), TradeAssetOpLoop.WAKE_CONCURRENCY,
+                playerId -> runtime.assetOps().wakePlayer(playerId, Deadline.after(TradeAssetOpLoop.WAKE_BUDGET_MS)), metrics));
         var live = new com.game.common.workshard.LoopLiveness("trade", "commerce_recovery", 120L, System::currentTimeMillis);
         var registry = meters.getIfAvailable();
         if (registry != null) {
             com.game.discovery.workshard.LoopLivenessMeters.bind(registry, live);
+            runtime.assetOps().liveness().forEach(
+                    loop -> com.game.discovery.workshard.LoopLivenessMeters.bind(registry, loop));
         }
         runtime.withLiveness(live);
         return runtime;

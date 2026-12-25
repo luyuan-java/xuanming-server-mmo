@@ -57,6 +57,13 @@ final class TextNormAndLexiconTest {
                 () -> Lexicon.parse((Lexicon.FORMAT_HEADER + "\nX\tfoo\n").getBytes(StandardCharsets.UTF_8)));
         assertThrows(IllegalArgumentException.class,
                 () -> Lexicon.parse(new byte[] {(byte) 0xFF, (byte) 0xFE}));
+
+        // 加载失败会打日志：报错只说第几行，不带那一行的内容
+        for (String line : List.of("加微信", "D\t加微信\tsub\tfoo", "D\tad\t加微信\tfoo", "D\tad\tsub\t" + "加微信".repeat(30), "A\t加微信\t加微信")) {
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> Lexicon.parse((Lexicon.FORMAT_HEADER + "\n" + line + "\n").getBytes(StandardCharsets.UTF_8)));
+            assertTrue(failure.getMessage().contains("line 2") && !failure.getMessage().contains("加微信"), failure.getMessage());
+        }
     }
 
     @Test

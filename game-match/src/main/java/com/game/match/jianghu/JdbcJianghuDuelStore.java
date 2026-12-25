@@ -1,5 +1,7 @@
 package com.game.match.jianghu;
 
+import com.game.match.support.MatchTx;
+import com.game.match.support.PurgeBatch;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.JianghuDuelBattleContext;
 import com.game.proto.contracts.kafka.BattleResultEvent;
@@ -8,6 +10,8 @@ import com.game.proto.match.JianghuDuelInviteState;
 import com.game.proto.match.JianghuGrudgeBattleLogEntry;
 import com.game.proto.match.JianghuGrudgeEntry;
 import com.game.proto.match.JianghuWritTier;
+import com.game.proto.team.TeamMemberRecord;
+import com.game.proto.team.TeamRecord;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -41,10 +45,56 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
                     + "side_a_guild_id,side_a_guild_name,side_b_guild_id,side_b_guild_name,members_payload,"
                     + "created_ms,expires_ms,confirm_deadline_ms,battle_id";
 
+    /** 在给定连接上读一名玩家的权威队伍。 */
+    @FunctionalInterface
+    interface TeamReader {
+        TeamRoster read(Connection c, long playerId) throws SQLException;
+    }
+
     private final DataSource dataSource;
+    private final TeamReader teams;
 
     public JdbcJianghuDuelStore(DataSource dataSource) {
+        this(dataSource, JdbcJianghuDuelStore::readTeam);
+    }
+
+    JdbcJianghuDuelStore(DataSource dataSource, TeamReader teams) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
+        this.teams = Objects.requireNonNull(teams, "teams");
+    }
+
+    @Override
+    public TeamRoster loadTeam(long playerId) throws SQLException {
+        try (Connection c = dataSource.getConnection()) {
+            return teams.read(c, playerId);
+        }
+    }
+
+    /**
+     * 队伍以组队服的权威行为准（与 match 同库），不读 Redis 里可以随时丢的投影：投影没了会把一整队人当成单人。
+     * 成员行说他在队里、队伍行却没有，是数据坏了，报错而不当成没有队伍。
+     */
+    static TeamRoster readTeam(Connection c, long playerId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT m.team_id,t.tombstone,t.record_proto FROM team_member_authority m "
+                        + "LEFT JOIN team_authority t ON t.team_id=m.team_id WHERE m.player_id=?")) {
+            ps.setObject(1, PbMysql.uint64(playerId));
+            try (ResultSet rs = ps.executeQuery()) {
+                long teamId = rs.next() ? readUnsignedLong(rs, 1) : 0L;
+                if (teamId == 0L) {
+                    return TeamRoster.solo(playerId);
+                }
+                byte[] record = rs.getBytes(3);
+                if (record == null || rs.getBoolean(2)) {
+                    throw new SQLException("team authority row is missing or closed team=" + Long.toUnsignedString(teamId));
+                }
+                TeamRecord team = TeamRecord.parseFrom(record);
+                return new TeamRoster(teamId, team.getLeaderId(),
+                        team.getMembersList().stream().map(TeamMemberRecord::getPlayerId).sorted(Long::compareUnsigned).toList());
+            } catch (InvalidProtocolBufferException e) {
+                throw new SQLException("team authority record is unreadable player=" + Long.toUnsignedString(playerId), e);
+            }
+        }
     }
 
     @Override
@@ -53,11 +103,16 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
         if (rec == null || rec.duelInviteId == 0L) {
             throw new IllegalArgumentException("duelInviteId must be non-zero");
         }
-        return inReadCommittedTx(c -> {
+        return MatchTx.run(dataSource, c -> {
+            // 双方队长各锁一行：冷却、每日次数和「目标同时只挂一张」都是先查后写，靠这两把锁排队。按无符号升序，两人互下也不会死锁
+            boolean challengerFirst = Long.compareUnsigned(rec.challengerCaptainId, rec.targetCaptainId) < 0;
+            lockCaptain(c, challengerFirst ? rec.challengerCaptainId : rec.targetCaptainId, nowMs);
+            lockCaptain(c, challengerFirst ? rec.targetCaptainId : rec.challengerCaptainId, nowMs);
+
             // 1. 核验同一目标冷却行
             try (PreparedStatement ps = c.prepareStatement(
                     "SELECT cooldown_until_ms FROM match_jianghu_duel_cooldown "
-                            + "WHERE challenger_player_id=? AND target_player_id=? FOR UPDATE")) {
+                            + "WHERE challenger_player_id=? AND target_player_id=?")) {
                 ps.setObject(1, PbMysql.uint64(rec.challengerCaptainId));
                 ps.setObject(2, PbMysql.uint64(rec.targetCaptainId));
                 try (ResultSet rs = ps.executeQuery()) {
@@ -72,7 +127,7 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
             int nextDailyCount = 1;
             try (PreparedStatement ps = c.prepareStatement(
                     "SELECT day_key, daily_unmatched_count FROM match_jianghu_duel_cooldown "
-                            + "WHERE challenger_player_id=? AND target_player_id=0 FOR UPDATE")) {
+                            + "WHERE challenger_player_id=? AND target_player_id=0")) {
                 ps.setObject(1, PbMysql.uint64(rec.challengerCaptainId));
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
@@ -157,7 +212,7 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
         if (duelInviteId == 0L || mutator == null) {
             return null;
         }
-        return inReadCommittedTx(c -> {
+        return MatchTx.run(dataSource, c -> {
             InviteRecord rec;
             try (PreparedStatement ps = c.prepareStatement(
                     "SELECT " + INVITE_COLS + " FROM match_jianghu_duel_invitation WHERE duel_invite_id=? FOR UPDATE")) {
@@ -169,13 +224,25 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
                     rec = readInvite(rs);
                 }
             }
-            boolean commit = mutator.mutate(rec, (targetCap, ts) -> isTargetBusyTx(c, targetCap, duelInviteId, ts));
+            boolean commit = mutator.mutate(rec, new InviteTx() {
+                @Override
+                public boolean targetBusy(long targetCaptainId, long ts) throws SQLException {
+                    lockCaptain(c, targetCaptainId, ts);
+                    return isTargetBusyTx(c, targetCaptainId, duelInviteId, ts);
+                }
+
+                @Override
+                public TeamRoster team(long playerId) throws SQLException {
+                    return teams.read(c, playerId);
+                }
+            });
             if (!commit) {
                 return rec;
             }
             try (PreparedStatement ps = c.prepareStatement(
                     "UPDATE match_jianghu_duel_invitation "
-                            + "SET state=?, members_payload=?, expires_ms=?, confirm_deadline_ms=?, battle_id=?, updated_ms=? "
+                            + "SET state=?, members_payload=?, expires_ms=?, confirm_deadline_ms=?, battle_id=?, updated_ms=?, "
+                            + "target_account=?, target_revision=? "
                             + "WHERE duel_invite_id=?")) {
                 ps.setInt(1, rec.state.getNumber());
                 ps.setBytes(2, rec.encodeMembersPayload());
@@ -183,7 +250,9 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
                 ps.setObject(4, PbMysql.uint64(rec.confirmDeadlineMs));
                 ps.setObject(5, PbMysql.uint64(rec.battleId));
                 ps.setObject(6, PbMysql.uint64(nowMs));
-                ps.setObject(7, PbMysql.uint64(rec.duelInviteId));
+                ps.setString(7, nonNull(rec.targetAccount));
+                ps.setObject(8, PbMysql.uint64(rec.targetRevision));
+                ps.setObject(9, PbMysql.uint64(rec.duelInviteId));
                 ps.executeUpdate();
             }
             return rec;
@@ -249,22 +318,21 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
             return List.of();
         }
         Map<Long, InviteRecord> dedup = new LinkedHashMap<>();
-        try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "SELECT " + INVITE_COLS + " FROM match_jianghu_duel_invitation "
-                             + "WHERE (challenger_captain_id=? OR target_captain_id=?) AND state IN (1, 2, 3) AND expires_ms>? "
-                             + "ORDER BY created_ms DESC LIMIT 20")) {
-            for (long cid : captainIds) {
-                if (cid == 0L) {
-                    continue;
-                }
-                ps.setObject(1, PbMysql.uint64(cid));
-                ps.setObject(2, PbMysql.uint64(cid));
-                ps.setObject(3, PbMysql.uint64(nowMs));
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        InviteRecord rec = readInvite(rs);
-                        dedup.putIfAbsent(rec.duelInviteId, rec);
+        try (Connection c = dataSource.getConnection()) {
+            // 发起方与目标方各走各的索引；写成一条 OR 会退化成扫表
+            for (String side : List.of("challenger_captain_id", "target_captain_id")) {
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT " + INVITE_COLS + " FROM match_jianghu_duel_invitation "
+                                + "WHERE " + side + "=? AND state IN (1, 2, 3) AND expires_ms>? ORDER BY created_ms DESC LIMIT 20")) {
+                    for (long captainId : captainIds) {
+                        ps.setObject(1, PbMysql.uint64(captainId));
+                        ps.setObject(2, PbMysql.uint64(nowMs));
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) {
+                                InviteRecord rec = readInvite(rs);
+                                dedup.putIfAbsent(rec.duelInviteId, rec);
+                            }
+                        }
                     }
                 }
             }
@@ -277,8 +345,7 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
     private record SideUpdate(long playerId, long ownerRev, long peerId, String peerName, int outcomeSelf) {}
 
     @Override
-    public GrudgeApplyResult applyBattleResult(BattleResultEvent event, Map<Long, Long> ownerRevs, long finishedMs)
-            throws SQLException {
+    public GrudgeApplyResult applyBattleResult(BattleResultEvent event) throws SQLException {
         if (event == null || event.getBattleId() == 0L || !event.hasJianghuDuelContext()) {
             return GrudgeApplyResult.SKIPPED;
         }
@@ -323,12 +390,10 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
             }
         }
 
-        long revA = ownerRevs != null ? ownerRevs.getOrDefault(capA, 0L) : 0L;
-        long revB = ownerRevs != null ? ownerRevs.getOrDefault(capB, 0L) : 0L;
-        long effectiveFinishedMs = finishedMs != 0L ? finishedMs : event.getBattleId();
+        long finishedMs = event.getFinishedAtMs();
         List<SideUpdate> sides = new ArrayList<>(2);
-        sides.add(new SideUpdate(capA, revA, capB, ctx.getTargetCaptainName(), outA));
-        sides.add(new SideUpdate(capB, revB, capA, ctx.getChallengerCaptainName(), outB));
+        sides.add(new SideUpdate(capA, ctx.getChallengerCaptainOwnerRevision(), capB, ctx.getTargetCaptainName(), outA));
+        sides.add(new SideUpdate(capB, ctx.getTargetCaptainOwnerRevision(), capA, ctx.getChallengerCaptainName(), outB));
         // 按无符号 player_id 升序加锁，杜绝双方同时完赛时的交叉死锁
         sides.sort((a, b) -> Long.compareUnsigned(a.playerId(), b.playerId()));
 
@@ -338,12 +403,12 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
         final String finalWinnerName = winnerName;
         final String finalLoserName = loserName;
 
-        return inReadCommittedTx(c -> {
+        return MatchTx.run(dataSource, c -> {
             // 0. 入账闸门（本事务第一把锁，永不裁剪，r2-jh#3）
             try (PreparedStatement ps = c.prepareStatement(
                     "INSERT INTO match_grudge_applied(battle_id, applied_ms) VALUES(?, ?)")) {
                 ps.setObject(1, PbMysql.uint64(event.getBattleId()));
-                ps.setObject(2, PbMysql.uint64(effectiveFinishedMs));
+                ps.setObject(2, PbMysql.uint64(System.currentTimeMillis()));
                 ps.executeUpdate();
             } catch (SQLException e) {
                 if (isDuplicateKey(e)) {
@@ -368,7 +433,7 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
                     ps.setInt(6, event.getTotalRounds());
                     ps.setInt(7, ctx.getWritTier());
                     ps.setInt(8, ctx.getTeamSize());
-                    ps.setObject(9, PbMysql.uint64(effectiveFinishedMs));
+                    ps.setObject(9, PbMysql.uint64(finishedMs));
                     ps.executeUpdate();
                 } catch (SQLException e) {
                     if (isDuplicateKey(e)) {
@@ -379,25 +444,39 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
                 }
 
                 // 2. 锁定并更新恩怨聚合行（单向一笔勾销后再次交手自动重新显现 dismissed=FALSE）
-                int wins = 0;
-                int losses = 0;
-                int draws = 0;
-                int winStreak = 0;
-                int loseStreak = 0;
+                String peerName;
+                int wins;
+                int losses;
+                int draws;
+                int winStreak;
+                int loseStreak;
+                // 先保证有这一行再锁：对不存在的行 FOR UPDATE 锁不住任何东西，两局同时结算会都从零起算
                 try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT wins,losses,draws,win_streak,lose_streak FROM match_grudge_relation "
+                        "INSERT INTO match_grudge_relation"
+                                + "(player_id,owner_revision,peer_player_id,peer_name,wins,losses,draws,win_streak,lose_streak,last_battle_ms,dismissed) "
+                                + "VALUES(?,?,?,'',0,0,0,0,0,0,FALSE) ON DUPLICATE KEY UPDATE dismissed=FALSE")) {
+                    ps.setObject(1, PbMysql.uint64(side.playerId()));
+                    ps.setObject(2, PbMysql.uint64(side.ownerRev()));
+                    ps.setObject(3, PbMysql.uint64(side.peerId()));
+                    ps.executeUpdate();
+                }
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT peer_name,wins,losses,draws,win_streak,lose_streak FROM match_grudge_relation "
                                 + "WHERE player_id=? AND owner_revision=? AND peer_player_id=? FOR UPDATE")) {
                     ps.setObject(1, PbMysql.uint64(side.playerId()));
                     ps.setObject(2, PbMysql.uint64(side.ownerRev()));
                     ps.setObject(3, PbMysql.uint64(side.peerId()));
                     try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) {
-                            wins = rs.getInt(1);
-                            losses = rs.getInt(2);
-                            draws = rs.getInt(3);
-                            winStreak = rs.getInt(4);
-                            loseStreak = rs.getInt(5);
+                        if (!rs.next()) {
+                            throw new SQLException("grudge relation row vanished under its own lock");
                         }
+                        // 名字没取到时留住上一次知道的那个
+                        peerName = side.peerName().isEmpty() ? nonNull(rs.getString(1)) : side.peerName();
+                        wins = rs.getInt(2);
+                        losses = rs.getInt(3);
+                        draws = rs.getInt(4);
+                        winStreak = rs.getInt(5);
+                        loseStreak = rs.getInt(6);
                     }
                 }
                 int prevWinStreak = winStreak;
@@ -422,22 +501,18 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
                     default -> {}
                 }
                 try (PreparedStatement ps = c.prepareStatement(
-                        "INSERT INTO match_grudge_relation"
-                                + "(player_id,owner_revision,peer_player_id,peer_name,wins,losses,draws,win_streak,lose_streak,last_battle_ms,dismissed) "
-                                + "VALUES(?,?,?,?,?,?,?,?,?,?,FALSE) "
-                                + "ON DUPLICATE KEY UPDATE peer_name=VALUES(peer_name),wins=VALUES(wins),losses=VALUES(losses),"
-                                + "draws=VALUES(draws),win_streak=VALUES(win_streak),lose_streak=VALUES(lose_streak),"
-                                + "last_battle_ms=VALUES(last_battle_ms),dismissed=FALSE")) {
-                    ps.setObject(1, PbMysql.uint64(side.playerId()));
-                    ps.setObject(2, PbMysql.uint64(side.ownerRev()));
-                    ps.setObject(3, PbMysql.uint64(side.peerId()));
-                    ps.setString(4, nonNull(side.peerName()));
-                    ps.setInt(5, wins);
-                    ps.setInt(6, losses);
-                    ps.setInt(7, draws);
-                    ps.setInt(8, winStreak);
-                    ps.setInt(9, loseStreak);
-                    ps.setObject(10, PbMysql.uint64(effectiveFinishedMs));
+                        "UPDATE match_grudge_relation SET peer_name=?,wins=?,losses=?,draws=?,win_streak=?,lose_streak=?,last_battle_ms=? "
+                                + "WHERE player_id=? AND owner_revision=? AND peer_player_id=?")) {
+                    ps.setString(1, peerName);
+                    ps.setInt(2, wins);
+                    ps.setInt(3, losses);
+                    ps.setInt(4, draws);
+                    ps.setInt(5, winStreak);
+                    ps.setInt(6, loseStreak);
+                    ps.setObject(7, PbMysql.uint64(finishedMs));
+                    ps.setObject(8, PbMysql.uint64(side.playerId()));
+                    ps.setObject(9, PbMysql.uint64(side.ownerRev()));
+                    ps.setObject(10, PbMysql.uint64(side.peerId()));
                     ps.executeUpdate();
                 }
 
@@ -528,63 +603,58 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
     }
 
     /**
-     * 账号注销删角同事务清理该玩家的个人恩怨录与冷却记录，并将对端镜像行中的昵称去标识化；
-     * 严格保留 {@code match_grudge_applied}（与 {@code match_rating_applied} 同理，防止终局重放给对手重计胜负）。
+     * 删角收尾：清一批他的恩怨录，回可能还有没有剩。别人恩怨录里指向他的行只清名字，对方的胜负是对方自己的历史；这些都清完了才删他自己的宿敌行与交手摘要。
+     *
+     * <p>指向他的行按 {@code peer_player_id} 索引找，不从他自己的宿敌行回查：两边各自只留最近 50 位宿敌，被他裁掉的对手可能还留着他。
+     * 按主键升序逐行更新，与入账按玩家号升序加锁同向。入账闸门 {@code match_grudge_applied} 只有对局号，保留；删了，重放会给对手再算一次胜负。
      */
-    public static void purgePlayerData(Connection c, long playerId) throws SQLException {
-        List<Long> peers = new ArrayList<>();
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT DISTINCT peer_player_id FROM match_grudge_relation WHERE player_id=? ORDER BY peer_player_id")) {
+    public static boolean purgeGrudges(Connection c, long playerId) throws SQLException {
+        List<long[]> mirrors = new ArrayList<>();
+        try (PreparedStatement ps = c.prepareStatement("SELECT player_id,owner_revision FROM match_grudge_relation "
+                + "WHERE peer_player_id=? AND peer_name<>'' ORDER BY player_id,owner_revision LIMIT ?")) {
             ps.setObject(1, PbMysql.uint64(playerId));
+            ps.setInt(2, PurgeBatch.STATEMENTS);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    peers.add(readUnsignedLong(rs, 1));
+                    mirrors.add(new long[]{readUnsignedLong(rs, 1), readUnsignedLong(rs, 2)});
                 }
             }
-        } catch (SQLException e) {
-            if (isMissingTable(e)) {
-                return;
-            }
-            throw e;
         }
-        for (long peerId : peers) {
-            try (PreparedStatement ps = c.prepareStatement(
-                    "UPDATE match_grudge_relation SET peer_name='' WHERE player_id=? AND peer_player_id=?")) {
-                ps.setObject(1, PbMysql.uint64(peerId));
-                ps.setObject(2, PbMysql.uint64(playerId));
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE match_grudge_relation SET peer_name='' WHERE player_id=? AND owner_revision=? AND peer_player_id=?")) {
+            for (long[] mirror : mirrors) {
+                ps.setObject(1, PbMysql.uint64(mirror[0]));
+                ps.setObject(2, PbMysql.uint64(mirror[1]));
+                ps.setObject(3, PbMysql.uint64(playerId));
                 ps.executeUpdate();
             }
         }
-        execIgnoreMissingTable(c, "DELETE FROM match_grudge_log WHERE player_id=?", playerId);
-        execIgnoreMissingTable(c, "DELETE FROM match_grudge_relation WHERE player_id=?", playerId);
-        execIgnoreMissingTable(c, "DELETE FROM match_jianghu_duel_cooldown WHERE challenger_player_id=?", playerId);
+        return !mirrors.isEmpty()
+                || PurgeBatch.full(c, "DELETE FROM match_grudge_log WHERE player_id=?", playerId)
+                || PurgeBatch.full(c, "DELETE FROM match_grudge_relation WHERE player_id=?", playerId);
     }
 
-    private static void execIgnoreMissingTable(Connection c, String sql, long playerId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setObject(1, PbMysql.uint64(playerId));
+    /** 锁住一名队长的计数行；一条语句，行在不在都锁得住。 */
+    private static void lockCaptain(Connection c, long captainId, long nowMs) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO match_jianghu_duel_cooldown"
+                        + "(challenger_player_id,target_player_id,cooldown_until_ms,day_key,daily_unmatched_count,updated_ms) "
+                        + "VALUES(?,0,0,0,0,?) ON DUPLICATE KEY UPDATE updated_ms=VALUES(updated_ms)")) {
+            ps.setObject(1, PbMysql.uint64(captainId));
+            ps.setObject(2, PbMysql.uint64(nowMs));
             ps.executeUpdate();
-        } catch (SQLException e) {
-            if (!isMissingTable(e)) {
-                throw e;
-            }
         }
     }
 
+    /** 调用方已锁住目标队长的计数行（{@link #lockCaptain}）。 */
     private static boolean isTargetBusyTx(Connection c, long targetCaptainId, long excludeInviteId, long nowMs)
             throws SQLException {
-        String sql = excludeInviteId == 0L
-                ? "SELECT duel_invite_id FROM match_jianghu_duel_invitation "
-                        + "WHERE target_captain_id=? AND state IN (2, 3) AND expires_ms>? LIMIT 1 FOR UPDATE"
-                : "SELECT duel_invite_id FROM match_jianghu_duel_invitation "
-                        + "WHERE target_captain_id=? AND duel_invite_id<>? AND state IN (2, 3) AND expires_ms>? LIMIT 1 FOR UPDATE";
-        try (PreparedStatement ps = c.prepareStatement(sql)) {
-            int idx = 1;
-            ps.setObject(idx++, PbMysql.uint64(targetCaptainId));
-            if (excludeInviteId != 0L) {
-                ps.setObject(idx++, PbMysql.uint64(excludeInviteId));
-            }
-            ps.setObject(idx, PbMysql.uint64(nowMs));
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT duel_invite_id FROM match_jianghu_duel_invitation "
+                        + "WHERE target_captain_id=? AND duel_invite_id<>? AND state IN (2, 3) AND expires_ms>? LIMIT 1")) {
+            ps.setObject(1, PbMysql.uint64(targetCaptainId));
+            ps.setObject(2, PbMysql.uint64(excludeInviteId));
+            ps.setObject(3, PbMysql.uint64(nowMs));
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next();
             }
@@ -689,45 +759,6 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
         return rec;
     }
 
-    @FunctionalInterface
-    private interface TxWork<T> {
-        T run(Connection c) throws SQLException;
-    }
-
-    private <T> T inReadCommittedTx(TxWork<T> work) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            boolean prevAuto = c.getAutoCommit();
-            int prevIso = c.getTransactionIsolation();
-            c.setAutoCommit(false);
-            if (prevIso != Connection.TRANSACTION_READ_COMMITTED) {
-                c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            }
-            try {
-                T out = work.run(c);
-                c.commit();
-                return out;
-            } catch (SQLException | RuntimeException e) {
-                try {
-                    c.rollback();
-                } catch (SQLException rb) {
-                    e.addSuppressed(rb);
-                }
-                throw e;
-            } finally {
-                try {
-                    if (prevIso != Connection.TRANSACTION_READ_COMMITTED) {
-                        c.setTransactionIsolation(prevIso);
-                    }
-                } catch (SQLException ignored) {
-                }
-                try {
-                    c.setAutoCommit(prevAuto);
-                } catch (SQLException ignored) {
-                }
-            }
-        }
-    }
-
     private static long readUnsignedLong(ResultSet rs, int col) throws SQLException {
         String raw = rs.getString(col);
         return raw == null || raw.isEmpty() ? 0L : Long.parseUnsignedLong(raw);
@@ -749,10 +780,5 @@ public final class JdbcJianghuDuelStore implements JianghuDuelStore {
             }
         }
         return false;
-    }
-
-    private static boolean isMissingTable(SQLException e) {
-        String s = e.getSQLState();
-        return "42S02".equals(s) || "42102".equals(s);
     }
 }

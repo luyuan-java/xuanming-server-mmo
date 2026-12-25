@@ -1,5 +1,6 @@
 package com.game.battle.engine;
 
+import com.game.proto.BattleRewardProfile;
 import com.game.table.BuffTable;
 import com.game.table.DungeonTable;
 import com.game.table.ItemTable;
@@ -18,11 +19,12 @@ import java.util.Optional;
  * <ul>
  *   <li>行以 builder 存在内存里。{@code addXxx(id)} 遇到已存在的 id 返回已有的那个 builder（并重设 id），用例靠这一点「改一列」；
  *       查询时现场 {@code build()}，所以开局前后对 builder 的修改都会被引擎看到（同基线返回行指针的语义）。</li>
- *   <li>两个表达式方法返回预设的定值，<strong>忽略</strong>等级与损血参数；没设过的返回 0.0。</li>
- *   <li>{@link #dungeonMonsterIds(int)} 原样返回设置的列表，<strong>不过滤 0</strong>；没设过的返回空列表。</li>
+ *   <li>三个表达式方法返回预设的定值，<strong>忽略</strong>等级与损血参数；没设过的返回 0.0。</li>
+ *   <li>{@link #dungeonMonsterIds(int)} 原样返回设置的列表，<strong>不过滤 0</strong>；没设过的返回空列表；</li>
+ *   <li>自带一份什么都不发的默认奖励档（基线用例逐个写的 {@code AddBattleReward(0)}），PVE 局才开得起来；{@link TestTables} 另配额度。</li>
  * </ul>
  * 内存手搭的行不属于任何 {@code ConfigTables} 快照，所以不走生成的 {@code evalXxx}；这与基线单测口径一致：引擎只关心求值结果。
- * 只做查找、不遍历，用 {@link HashMap} 不影响确定性。基线的 {@code SetBuffBonusDamage} 不移植（D8）。
+ * 只做查找、不遍历，用 {@link HashMap} 不影响确定性。
  */
 final class MemoryBattleData implements BattleData {
 
@@ -39,6 +41,8 @@ final class MemoryBattleData implements BattleData {
     private final Map<Integer, Double> skillDamageValues = new HashMap<>();
     private final Map<Integer, java.util.function.DoubleUnaryOperator> skillDamageFunctions = new HashMap<>();
     private final Map<Integer, Double> buffRegenValues = new HashMap<>();
+    private final Map<Integer, Double> buffBonusDamageValues = new HashMap<>();
+    private final Map<Integer, BattleRewardProfile.Builder> rewardProfiles = new HashMap<>(Map.of(0, BattleRewardProfile.newBuilder()));
 
     // ---- 数据装配（对应 AddXxx / SetXxx） ----
 
@@ -74,6 +78,15 @@ final class MemoryBattleData implements BattleData {
     /** 战斗道具行：battle_usable / battle_heal_hp / battle_heal_mp 由用例自己填。 */
     ItemTable.Builder addItem(int itemTableId) {
         return itemRows.computeIfAbsent(itemTableId, id -> ItemTable.newBuilder()).setId(itemTableId);
+    }
+
+    /** 一个副本的通用奖励档（0 = 默认档）。 */
+    BattleRewardProfile.Builder addBattleReward(int battleConfigId) {
+        return rewardProfiles.computeIfAbsent(battleConfigId, id -> BattleRewardProfile.newBuilder()).setBattleConfigId(battleConfigId);
+    }
+
+    void clearBattleRewards() {
+        rewardProfiles.clear();
     }
 
     /** 冷却时长毫秒（uint64）。 */
@@ -115,6 +128,11 @@ final class MemoryBattleData implements BattleData {
         buffRegenValues.put(buffTableId, regen);
     }
 
+    /** buff 附加伤害定值。 */
+    void setBuffBonusDamage(int buffTableId, double damage) {
+        buffBonusDamageValues.put(buffTableId, damage);
+    }
+
     // ---- BattleData ----
 
     @Override
@@ -148,6 +166,12 @@ final class MemoryBattleData implements BattleData {
     }
 
     @Override
+    public Optional<BattleRewardProfile> battleReward(int battleConfigId) {
+        return Optional.ofNullable(rewardProfiles.getOrDefault(battleConfigId, rewardProfiles.get(0)))
+                .map(BattleRewardProfile.Builder::build);
+    }
+
+    @Override
     public long cooldownDurationMs(int cooldownTableId) {
         return cooldownDurations.getOrDefault(cooldownTableId, 0L);
     }
@@ -167,5 +191,10 @@ final class MemoryBattleData implements BattleData {
     @Override
     public double buffHealthRegeneration(int buffTableId, double level, double lostHealth) {
         return buffRegenValues.getOrDefault(buffTableId, 0.0);
+    }
+
+    @Override
+    public double buffBonusDamage(int buffTableId) {
+        return buffBonusDamageValues.getOrDefault(buffTableId, 0.0);
     }
 }

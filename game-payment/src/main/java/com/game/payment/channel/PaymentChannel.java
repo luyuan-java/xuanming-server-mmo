@@ -1,5 +1,6 @@
 package com.game.payment.channel;
 
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -20,6 +21,8 @@ import java.time.Instant;
 /**
  * 支付渠道策略接口（Strategy 模式）：仅处理渠道协议（下单、查单、关单、退款、回调验签），不接触数据库或商城。
  * 全部实现必须线程安全。
+ *
+ * <p>会访问渠道的方法都带一个截止，覆盖这次操作里的全部 HTTP 往返：客户端请求路径上给得短（网关等不了多久），后台给得长。
  */
 public interface PaymentChannel {
 
@@ -31,13 +34,13 @@ public interface PaymentChannel {
 
     boolean needsProduct();
 
-    Prepared prepare(Order order, Ref cached) throws ChannelException;
+    Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException;
 
-    QueryResult query(QueryRequest req) throws ChannelException;
+    QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException;
 
-    void close(String outTradeNo) throws ChannelException;
+    void close(String outTradeNo, Deadline deadline) throws ChannelException;
 
-    RefundResult refund(RefundRequest req) throws ChannelException;
+    RefundResult refund(RefundRequest req, Deadline deadline) throws ChannelException;
 
     Notification parseNotification(HttpNotificationRequest req) throws ChannelException;
 
@@ -45,19 +48,19 @@ public interface PaymentChannel {
 
     /** 商店渠道（App Store / Google Play）：凭客户端上报交易号或令牌向商店服务端核实。 */
     interface ReceiptChannel {
-        QueryResult verify(Receipt receipt) throws ChannelException;
+        QueryResult verify(Receipt receipt, Deadline deadline) throws ChannelException;
 
         String accountRef(long playerId);
     }
 
     /** 记账后需向渠道做收尾动作的渠道（如 Google Play consume）。 */
     interface Finalizer {
-        void finalizePurchase(String productId, String purchaseToken) throws ChannelException;
+        void finalizePurchase(String productId, String purchaseToken, Deadline deadline) throws ChannelException;
     }
 
     /** 支持按时间窗游标补拉历史事件的渠道（App Store 通知历史、Google Play 作废列表）。 */
     interface HistoryPoller {
-        HistoryPollResult pollHistory(Instant since) throws ChannelException;
+        HistoryPollResult pollHistory(Instant since, Deadline deadline) throws ChannelException;
     }
 
     /** 支持 GET 回调地址配置握手的渠道（微信小游戏 / 抖音小游戏）。 */

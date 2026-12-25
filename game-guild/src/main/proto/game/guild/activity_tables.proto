@@ -6,11 +6,16 @@ import "proto2mysql/proto2mysql_option.proto";
 option (proto2mysql.db) = true;
 
 // 本版自有活动表；仅追加，不与Go部署混用。业务锁序G/M/Q/O/C/P/T/W。
+//
+// work_shard：给后台扫描用的片号列，= 主键 % 64（WorkShard.shardOf），插行时写、之后不变、只在条件里用。它打头的索引把
+// 「状态 + 时间」的写入末尾从一个摊成 64 个；读的一侧每次列出全部片号（WorkShard.allShardsColumnFilter）。
+// 前台按帮、按玩家、按主键读，没有能分区的列，所以加列而不分区（docs/design/db-migrations.md「TiDB 上怎么铺开」）。
 message ActivityProgressRow {
   option (proto2mysql.table_name) = "guild_activity_progress";
   option (proto2mysql.primary_key) = "guild_id,activity_id,period_key";
   uint64 guild_id=1; uint32 activity_id=2; uint32 period_key=3;
   uint32 progress=4; bool threshold_reached=5; bool funds_granted=6;
+  uint64 updated_ms=7;       // 最近一次写入；新周期第一笔删旧周期行时，写过没多久的不删
 }
 message ActivitySlotRow {
   option (proto2mysql.table_name) = "guild_activity_slot";
@@ -20,30 +25,58 @@ message ActivitySlotRow {
 message TrialLobbyRow {
   option (proto2mysql.table_name) = "guild_trial_lobby";
   option (proto2mysql.primary_key) = "lobby_id";
-  option (proto2mysql.index) = "state,next_attempt_ms;guild_id";
+  option (proto2mysql.index) = "work_shard,state,next_attempt_ms;guild_id";
   uint64 lobby_id=1; uint64 guild_id=2; uint32 activity_id=3; uint32 state=4;
   bytes view_proto=5; bytes request_proto=6;
+  // 下一次该处理它的时刻（0 = 没有）：1 等人 = 邀请到期，2 待开战 = 重投，4 已结束 = 过了保留期可删。
   uint64 next_attempt_ms=7; uint64 lease_token=8; uint64 lease_until_ms=9;
   uint64 created_ms=10; uint64 battle_id=11;
+  uint32 work_shard=12;
 }
 message TrialBattleRow {
   option (proto2mysql.table_name) = "guild_trial_battle";
   option (proto2mysql.primary_key) = "battle_id";
-  option (proto2mysql.index) = "state,next_inspect_ms;guild_id";
+  option (proto2mysql.index) = "work_shard,state,next_inspect_ms;guild_id";
   uint64 battle_id=1; uint64 guild_id=2; uint32 activity_id=3;
   bytes context_proto=4; uint32 state=5; uint64 created_ms=6;
   bytes result_hash=7; bytes result_proto=8; uint64 next_inspect_ms=9;
+  uint32 work_shard=10;
 }
 message ActivityRewardRow {
   option (proto2mysql.table_name) = "guild_activity_reward_owed";
   option (proto2mysql.primary_key) = "reward_id";
-  option (proto2mysql.index) = "status,next_attempt_ms,reward_id;player_id";
+  option (proto2mysql.index) = "work_shard,status,next_attempt_ms,reward_id;player_id;guild_id";
   uint64 reward_id=1; uint64 player_id=2; uint64 guild_id=3;
   uint32 activity_id=4; uint32 period_key=5; bytes payload=6;
   uint32 status=7; uint64 op_id=8; uint64 created_ms=9; uint64 next_attempt_ms=10;
+  uint32 work_shard=11;
 }
+// 处理不了的战报原件。查明并修好原因之后，运维把 replay_requested_ms 写成非 0，清扫就重新处理一遍：结成就删掉这一行，还不行清回 0。
 message ActivityPoisonRow {
   option (proto2mysql.table_name) = "guild_activity_result_poison";
   option (proto2mysql.primary_key) = "topic,partition_id,offset_id";
   uint32 partition_id=1; uint64 offset_id=2; bytes payload=3; string topic=4; uint64 created_ms=5;
+  uint64 replay_requested_ms=6;
+}
+// 历练开战原件：外部开战之前与全员角色锁、帮会锁同一笔事务提交，结果未知时只重放原请求。
+message TrialLaunchRow {
+  option (proto2mysql.table_name) = "guild_trial_launch";
+  option (proto2mysql.primary_key) = "request_id";
+  option (proto2mysql.index) = "work_shard,state,updated_ms";  // 恢复循环取最久没动过的 PREPARED 原件
+  uint64 request_id=1; uint64 battle_id=2;
+  uint32 state=3;            // 1 = PREPARED，2 = STARTED，3 = TERMINAL
+  bytes original_proto=4;    // GuildTrialLaunchOriginal 的确定性原字节
+  bytes request_digest=5; uint64 created_ms=6; uint64 updated_ms=7;
+  bytes cancel_receipt=8;    // 已核签且绑定原请求的取消回执原字节
+  uint32 work_shard=9;
+  bytes realtime_end_tip=10; // match 明确拒绝开局的原因（TipInfoMessage）：取消释放大厅时给全名单看，不参与释放判定
+}
+// 开战原件的名单投影：与原件同一笔事务写入与终结，过户、删角、匹配按玩家查他有没有没收尾的历练。
+message TrialLaunchRoleRow {
+  option (proto2mysql.table_name) = "guild_trial_launch_role";
+  option (proto2mysql.primary_key) = "player_id,request_id";
+  // 依次给：匹配按原请求核对全员投影；按玩家找没收尾的历练（过户、删角、入队）。
+  option (proto2mysql.index) = "request_id,player_id;player_id,state,request_id";
+  uint64 player_id=1; uint64 request_id=2; string account=3; uint64 owner_revision=4;
+  uint32 state=5;            // 1 = ACTIVE，2 = TERMINAL
 }

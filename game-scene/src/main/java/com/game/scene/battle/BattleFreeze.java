@@ -14,8 +14,8 @@ import java.util.Map;
  * <p><b>FIGHTING 的到期判据</b>（2026-10-30，与 mmorpg C++ 同批）：不是战斗期限本身，而是 {@link #fightingReleaseAtMs}「期限 + Match 终局宽限
  * {@link MatchBudgets#TERMINAL_OUTCOME_GRACE_MS} + 收件箱投递余量 {@link #INBOX_DELIVERY_MARGIN_MS}」。Match 在期限之后的宽限内仍接受原局 COMPLETE，
  * 个人结算随后才经收件箱到达；冻结若在此之前解开，资产通道（只看冻结）就会放行，玩家可先把本局消耗的物品转走、结算到达时消耗被夹紧，
- * 形成可逐局重复的有界资产复制。{@link #effectiveDeadlineMs()} 对 FIGHTING 就返回这个时刻，reaper 的宽限 / 判废与锁 TTL 都按它算
- * （锁 TTL = 它的剩余 + 60 s，锁仍比冻结多活 60 s）；锁里的 {@code d} 照旧写原始战斗期限。PREPARING 不变。
+ * 形成可逐局重复的有界资产复制。{@link #effectiveDeadlineMs()} 对 FIGHTING 就返回这个时刻，reaper 到了它才向 match 查这一局的 SQL 终局；
+ * 查不出「不会再有结算」就续冻，最多到 {@link #fightingHoldDeadlineMs}。锁里的 {@code d} 照旧写原始战斗期限。PREPARING 不变。
  */
 public final class BattleFreeze {
 
@@ -31,19 +31,48 @@ public final class BattleFreeze {
         FIGHTING
     }
 
-    /**
-     * FIGHTING 冻结的到期时刻：战斗期限 + {@link MatchBudgets#TERMINAL_OUTCOME_GRACE_MS} + {@link #INBOX_DELIVERY_MARGIN_MS}（饱和加法）。
-     * 期限 ≤ 0（缺失 / 损坏）原样返回，不凭空给出窗口。确认续锁、按锁重建复核、reaper 判到期都用它，锁 TTL 按它的剩余 + 60 s。
-     */
     /** r2-v1#1：FIGHTING 到期查 SQL 终局后的最大续冻上限（到期 + 15 分钟），到上限告警后解冻。 */
     public static final long MAX_FIGHTING_EXTEND_MS = 15L * 60_000L;
+    /** 续冻上限 + 锁余量：FIGHTING 锁比冻结的到期时刻多活这么久；剩余 TTL 不超过它就分不清锁是备战期的还是战斗期的。 */
+    private static final long LOCK_AFTER_FREEZE_EXPIRY_MS = MAX_FIGHTING_EXTEND_MS + BattleRedis.LOCK_EXTRA_TTL_SEC * 1000;
+    /** 写锁时 EXPIRE 的秒级下取整（≤ 1 s）与 TTL 读数的四舍五入（≤ 0.5 s）；反推期限时补上，只会偏晚。 */
+    private static final long LOCK_TTL_ROUNDING_SLACK_MS = 1_500L;
 
+    /**
+     * FIGHTING 冻结的到期时刻：战斗期限 + {@link MatchBudgets#TERMINAL_OUTCOME_GRACE_MS} + {@link #INBOX_DELIVERY_MARGIN_MS}（饱和加法）。
+     * 期限 ≤ 0（缺失 / 损坏）原样返回，不凭空给出窗口。
+     */
     public static long fightingReleaseAtMs(long deadlineMs) {
-        if (deadlineMs <= 0) {
-            return deadlineMs;
+        return saturatedAdd(deadlineMs, MatchBudgets.TERMINAL_OUTCOME_GRACE_MS + INBOX_DELIVERY_MARGIN_MS);
+    }
+
+    /**
+     * FIGHTING 冻结最晚可能的到期时刻：{@link #fightingReleaseAtMs} + {@link #MAX_FIGHTING_EXTEND_MS}（饱和加法；期限 ≤ 0 原样返回）。
+     * FIGHTING 锁的 TTL 从确认开局那一刻起就按它的剩余 + 60 s 写，不分到期之前还是续冻之中：锁若只活到到期时刻 + 60 s，玩家到期之前下线、
+     * 之后才重登就读不到锁、重建不出冻结，迟到的结算又会按当时持有量夹紧，match 也会提前放他进下一场。代价是结算一直不来的局最多多占锁一个续冻上限。
+     */
+    public static long fightingHoldDeadlineMs(long deadlineMs) {
+        return saturatedAdd(fightingReleaseAtMs(deadlineMs), MAX_FIGHTING_EXTEND_MS);
+    }
+
+    private static long saturatedAdd(long atMs, long addMs) {
+        if (atMs <= 0) {
+            return atMs;
         }
-        long window = MatchBudgets.TERMINAL_OUTCOME_GRACE_MS + INBOX_DELIVERY_MARGIN_MS;
-        return deadlineMs > Long.MAX_VALUE - window ? Long.MAX_VALUE : deadlineMs + window;
+        return atMs > Long.MAX_VALUE - addMs ? Long.MAX_VALUE : atMs + addMs;
+    }
+
+    /**
+     * 锁里没有期限时按剩余 TTL 反推一个（基线 {@code InferFightingDeadlineFromLockTtlMs}）。剩余 TTL 长过「续冻上限 + 锁余量」的一定是战斗期的锁，
+     * 扣掉锁比战斗期限多活的那几项，到期时刻落回原处（只会偏晚两秒以内）；短于它时分不清是不是备战期的锁，取「现在 + TTL」，宁可多冻。
+     */
+    private static long inferDeadlineFromLockTtl(long ttlSec, long nowMs) {
+        long ttlMs = Math.max(ttlSec, 0) * 1000;
+        if (ttlMs <= LOCK_AFTER_FREEZE_EXPIRY_MS) {
+            return nowMs + ttlMs;
+        }
+        return nowMs + ttlMs - LOCK_AFTER_FREEZE_EXPIRY_MS - MatchBudgets.TERMINAL_OUTCOME_GRACE_MS - INBOX_DELIVERY_MARGIN_MS
+                + LOCK_TTL_ROUNDING_SLACK_MS;
     }
 
     private static final java.util.concurrent.atomic.AtomicLong FREEZE_SEQ = new java.util.concurrent.atomic.AtomicLong(1L);
@@ -85,8 +114,7 @@ public final class BattleFreeze {
      * <ol>
      *   <li>字段缺失或不是无符号十进制 → 按 0（{@code n} 缺失 = 节点号 0）；battle_id 以调用方给的为准（锁的 {@code b} 已由调用方核对过）；</li>
      *   <li>{@code s} 只有等于 {@code P} 才是备战，缺失或不认识一律按 FIGHTING（保守：宁可多冻、不放过一场在打的局）；</li>
-     *   <li>{@code d} 为 0 → 按锁的剩余 TTL 反推：{@code now + max(ttl, 0) × 1000}（TTL 为 -1 / -2 时取 now）。FIGHTING 的锁 TTL 已经覆盖了
-     *       终局宽限 + 投递余量 + 60 s，反推出来的「期限」再经 {@link #effectiveDeadlineMs()} 叠加一次窗口——偏保守（多冻一会儿），不会提前解冻；</li>
+     *   <li>{@code d} 为 0 → 按锁的剩余 TTL 反推（{@link #inferDeadlineFromLockTtl}；TTL 为 -1 / -2 时取 now），偏保守（可能多冻一会儿），不会提前解冻；</li>
      *   <li>备战且 {@code p} 为 0 → 取 {@code d}；FIGHTING 的 {@code p} 原样（可以是 0）。</li>
      * </ol>
      * 结果 {@code preparedHere = false}（不是本实例备战的，确认 / 复核时还要推 144）、{@code lockExtended = (阶段 == FIGHTING)}
@@ -99,7 +127,7 @@ public final class BattleFreeze {
         boolean fighting = !BattleRedis.STATE_PREPARING.equals(lock.get(BattleRedis.FIELD_STATE));
         long deadline = BattleRedis.parseUnsigned(lock.get(BattleRedis.FIELD_DEADLINE));
         if (deadline == 0) {
-            deadline = nowMs + Math.max(ttlSec, 0) * 1000;
+            deadline = inferDeadlineFromLockTtl(ttlSec, nowMs);
         }
         long prepareDeadline = BattleRedis.parseUnsigned(lock.get(BattleRedis.FIELD_PREPARE_DEADLINE));
         if (!fighting && prepareDeadline == 0) {
@@ -136,7 +164,7 @@ public final class BattleFreeze {
     }
 
     /**
-     * 有效期限（reaper 判到期、锁 TTL 的基准）：PREPARING 看备战期限（0 时退回战斗期限）；FIGHTING 看 {@link #fightingReleaseAtMs}（战斗期限 +
+     * 有效期限（reaper 判到期的基准）：PREPARING 看备战期限（0 时退回战斗期限）；FIGHTING 看 {@link #fightingReleaseAtMs}（战斗期限 +
      * 终局宽限 + 收件箱投递余量），不是战斗期限本身——见类注释。
      */
     public long effectiveDeadlineMs() {
@@ -144,6 +172,11 @@ public final class BattleFreeze {
             return prepareDeadlineMs != 0 ? prepareDeadlineMs : deadlineMs;
         }
         return fightingReleaseAtMs(deadlineMs);
+    }
+
+    /** 锁 TTL 的基准（锁 = 它的剩余 + 60 s）：PREPARING 同 {@link #effectiveDeadlineMs()}；FIGHTING 取续冻上限 {@link #fightingHoldDeadlineMs}。 */
+    long lockDeadlineMs() {
+        return phase == Phase.PREPARING ? effectiveDeadlineMs() : fightingHoldDeadlineMs(deadlineMs);
     }
 
     public boolean preparedHere() {

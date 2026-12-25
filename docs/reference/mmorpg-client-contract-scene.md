@@ -321,7 +321,7 @@ robot 不处理的推送 id 只会产生 `Unhandled message` 日志，包括 66�
 - [ ] `Empty` 返回型方法（Notify*、43）不回包；43 改为推送 31 `SceneInfoS2C`。
 - [ ] 进场失败时推 23 `TipInfoMessage{id=3023}`。
 - [ ] 多人场景：给进场者推 47，内容为视野内（距离 ≤10）的其他 actor，字段同 21。建议同时给场内已有观察者补发 21。
-- [ ] 离场或断线：向视野内其他玩家广播 51 `ActorDestroyS2C{entity}`；不给离场者发消息。退出过程中收到的客户端请求回 `error_message.id=1006`。
+- [ ] 离场或断线保留到点：向视野内其他玩家广播 51 `ActorDestroyS2C{entity}`；不给离场者发消息。退出过程中收到的客户端请求回 `error_message.id=1006`。
 - [ ] 对 84 回 `ReleaseSkillResponse`（error_message 字段总在）；可选地广播 70 `SkillUsedS2C`。对 63 回 `EnterSceneC2SResponse`，拒绝码用 3004/3005/3008/3014/3023。robot 不等这两个应答，但也不能因此断连或崩溃。
 - [ ] proto 全名用裸名（没有 package），字段编号严格按本文和 `proto/` 原文件。
 - [ ] 时延：79 要在 EnterGame 之后 60s 内到达（最好是亚秒级）；77 的应答要在 5s 内。

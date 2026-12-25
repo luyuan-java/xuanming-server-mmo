@@ -1,6 +1,6 @@
 package com.game.data.tools.playerbundle;
 
-import java.net.InetAddress;
+import com.game.common.startup.AdvertiseHost;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Locale;
@@ -98,7 +98,7 @@ final class LocalTargets {
         if (bare.startsWith("[") && bare.endsWith("]")) {
             bare = bare.substring(1, bare.length() - 1);
         }
-        if (isLoopback(bare)) {
+        if (AdvertiseHost.isLoopback(bare)) {
             return null;
         }
         for (String allowed : allowHosts) {
@@ -108,29 +108,6 @@ final class LocalTargets {
         }
         return what + " 目标主机 " + bare + " 不是本机回环地址；导入只写隔离环境。确是本地 docker 服务名时用 --allow-target-host "
                 + bare + " 显式放行";
-    }
-
-    /** {@code localhost} 或回环 IP 字面量（IPv4 127/8、IPv6 ::1）；主机名一律不解析。 */
-    static boolean isLoopback(String host) {
-        if (host.equalsIgnoreCase("localhost")) {
-            return true;
-        }
-        if (!looksLikeIpLiteral(host)) {
-            return false;
-        }
-        try {
-            // 字面量才走到这里：InetAddress.getByName 对 IP 字面量只做格式解析，不查 DNS
-            return InetAddress.getByName(host).isLoopbackAddress();
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static boolean looksLikeIpLiteral(String host) {
-        if (host.indexOf(':') >= 0) {
-            return host.chars().allMatch(c -> Character.digit(c, 16) >= 0 || c == ':' || c == '.');
-        }
-        return host.chars().allMatch(c -> (c >= '0' && c <= '9') || c == '.') && host.chars().filter(c -> c == '.').count() == 3;
     }
 
     private static String hostOf(String authority) {

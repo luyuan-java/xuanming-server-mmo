@@ -65,6 +65,8 @@ final class EncounterMechanics {
     private int nextPhase2CleaveTelegraphRound;
     private int bossDisheartenedUntilRound;
     private long bossBarrierShield;
+    /** 灵障的上限：护卫每次加厚后等于当时的余量，挨打只掉余量不掉上限。 */
+    private long bossBarrierShieldCapacity;
     private long bossGuardHealTotal;
     private long telegraphStateVersion;
     private final boolean[] teamDealtPhysicalDirectDamage = new boolean[2];
@@ -138,16 +140,11 @@ final class EncounterMechanics {
         return false;
     }
 
+    /** 首领试炼水词缀周：玩家方持续伤害与蓄力类技能减耗蓝。 */
     long adjustWeeklySkillManaCost(BattleUnit actor, SkillTable skill, long baseCost) {
-        long cost = baseCost;
-        if (bossWeeklyAffixId == BossTrialWeeklyAffixRules.AFFIX_WATER
-                && actor != null && actor.teamIndex() == 0 && isWeeklyWaterDiscountSkill(skill)) {
-            cost = BossTrialWeeklyAffixRules.discountWaterManaCost(cost);
-        }
-        if (ctx.isSingleSkillCloneMode()) {
-            cost = Long.divideUnsigned(cost, 2L);
-        }
-        return cost;
+        return bossWeeklyAffixId == BossTrialWeeklyAffixRules.AFFIX_WATER
+                && actor.teamIndex() == 0 && isWeeklyWaterDiscountSkill(skill)
+                ? BossTrialWeeklyAffixRules.discountWaterManaCost(baseCost) : baseCost;
     }
 
     void onWeeklyAffixDispelTriggered(BattleUnit caster) {
@@ -317,6 +314,10 @@ final class EncounterMechanics {
         return bossBarrierShield;
     }
 
+    long bossBarrierShieldCapacity() {
+        return bossBarrierShieldCapacity;
+    }
+
     boolean guardStanceDispelled() {
         return guardStanceDispelled;
     }
@@ -345,14 +346,6 @@ final class EncounterMechanics {
 
     boolean clearSunder(long actorId) {
         return sunderUntilRound.remove(actorId) != null;
-    }
-
-    boolean hasShieldBreak(long playerId) {
-        return shieldBreakPlayers.contains(playerId);
-    }
-
-    boolean hasAntiControlOrSeasonSkill(long playerId) {
-        return antiControlOrSeasonSkillPlayers.contains(playerId);
     }
 
     void markAntiControlOrSeasonSkill(long playerId) {
@@ -421,10 +414,6 @@ final class EncounterMechanics {
             return actor.actorId();
         }
         return actor.isPet() ? actor.ownerPlayerId() : 0L;
-    }
-
-    boolean hasActiveDamageModifiers() {
-        return activePolarity != 0 || isBossTrial();
     }
 
     void emitBossMechanicEvent(int mechanicKind, long sourceId, long targetId, long value) {
@@ -687,52 +676,9 @@ final class EncounterMechanics {
         return lastChosenStanceType == POLARITY_PHYSICAL ? POLARITY_MAGIC : POLARITY_PHYSICAL;
     }
 
-    /** 存量非配置伤害路径的落血与特殊玩法修正合一；常规对局直接走原 {@link BattleUnit#applyDamage} 保逐字节兼容。 */
-    long applyLegacyDamage(BattleUnit source, BattleUnit target, double rawDamage, int damageType, boolean isDirectPrimary) {
-        return applyLegacyDamage(source, target, rawDamage, damageType, isDirectPrimary, false, true, null);
-    }
-
-    long applyLegacyDamage(BattleUnit source, BattleUnit target, double rawDamage, int damageType,
-                           boolean isDirectPrimary, boolean isMultiTargetSkill, boolean isPrimaryTarget,
-                           boolean[] outSplashReduced) {
-        if (outSplashReduced != null && outSplashReduced.length > 0) {
-            outSplashReduced[0] = false;
-        }
-        if (!hasActiveDamageModifiers()) {
-            return target.applyDamage(rawDamage);
-        }
-        if (rawDamage <= 0.0 || !Double.isFinite(rawDamage)) {
-            return 0L;
-        }
-        double effective = rawDamage;
-        if (ctx.actorHasBuffOfType(target, BattleConstants.BUFF_TYPE_INVINCIBILITY)) {
-            effective = 0.0;
-        }
-        if (target.isDefending()) {
-            effective *= 0.5;
-        }
-        long remaining = CombatDamageRules.damageToHealth(effective, -1L);
-        remaining = applyDamageModifiers(source, target, remaining, damageType, isDirectPrimary,
-                isMultiTargetSkill, isPrimaryTarget, outSplashReduced);
-        remaining -= target.absorbTournamentEarthShield(remaining);
-        long dealt = Unsigned.minUnsigned(target.health(), remaining);
-        target.setHealth(target.health() - dealt);
-        return dealt;
-    }
-
     static int polarityOfDamageType(int damageType) {
         return damageType == CombatDamageRules.PHYSICAL_DAMAGE ? POLARITY_PHYSICAL
                 : damageType == CombatDamageRules.MAGIC_DAMAGE ? POLARITY_MAGIC : POLARITY_NONE;
-    }
-
-    long applyDamageModifiers(BattleUnit source, BattleUnit target, long damage, int damageType, boolean isDirectPrimary) {
-        return applyDamageModifiers(source, target, damage, damageType, isDirectPrimary, false, true, null, false, false);
-    }
-
-    long applyDamageModifiers(BattleUnit source, BattleUnit target, long damage, int damageType, boolean isDirectPrimary,
-                              boolean isMultiTargetSkill, boolean isPrimaryTarget, boolean[] outSplashReduced) {
-        return applyDamageModifiers(source, target, damage, damageType, isDirectPrimary,
-                isMultiTargetSkill, isPrimaryTarget, outSplashReduced, false, false);
     }
 
     /** 物法易势 ×1.15、首领试炼 V2 聚火/溅射 60%、护势联防阵 35%/40%+蓄势反制、统一破绽+二阶段易伤、周常五行词缀与灵障护盾吸收。 */
@@ -750,6 +696,11 @@ final class EncounterMechanics {
         // 1. 物法易势 5V5：与当前易势同类型的直接主伤害 ×115/100（整数向下取整一次；1=物势，2=法势）。
         if (isDirectPrimary && activePolarity != POLARITY_NONE && activePolarity == dmgPolarity) {
             result = Long.divideUnsigned(result * BattleConstants.POLARITY_DAMAGE_NUM, BattleConstants.POLARITY_DAMAGE_DEN);
+        }
+        // 1.5 五行幻境火系灵品符印（402 焚心）：单体直伤额外 +12%。
+        if (isDirectPrimary && !isMultiTargetSkill && ctx.hasTowerContext() && source != null && source.teamIndex() == 0
+                && ctx.towerSigilTotals().singleTargetDamagePct > 0) {
+            result = Long.divideUnsigned(result * (100L + ctx.towerSigilTotals().singleTargetDamagePct), 100L);
         }
         // 1.8 卷四·三境明雷野外首领机制（碧渊水宫·阳钟阴鼓 / 月汐湾·涨退潮，纯整数定点数倍率）。
         if (isDirectPrimary && bossTrialKind == BattleConstants.BOSS_TRIAL_KIND_WILD_BELL
@@ -1579,6 +1530,7 @@ final class EncounterMechanics {
                     long pct = Integer.compareUnsigned(battleDifficulty, 2) >= 0 ? 18L : 12L;
                     long addShield = Math.max(1L, Long.divideUnsigned(boss.maxHealth() * pct, 100L));
                     bossBarrierShield = EquipmentCombatRules.addSaturated(bossBarrierShield, addShield);
+                    bossBarrierShieldCapacity = bossBarrierShield;
                     ctx.events().append(eBattleEventType.BATTLE_EVENT_SHIELD, source.actorId(), boss.actorId())
                             .setValue(addShield)
                             .setShieldAfter(bossBarrierShield);
@@ -1812,26 +1764,13 @@ final class EncounterMechanics {
 
     private void dealBossStrike(BattleUnit source, BattleUnit target, int damageType, double scale) {
         long phys = ctx.effectivePhysicalAttack(source);
-        long attack = damageType == CombatDamageRules.MAGIC_DAMAGE
-                ? (Long.compareUnsigned(source.magicAttack(), phys) >= 0 ? source.magicAttack() : phys)
-                : phys;
+        long magic = ctx.effectiveMagicAttack(source);
+        long attack = damageType == CombatDamageRules.MAGIC_DAMAGE && Long.compareUnsigned(magic, phys) > 0 ? magic : phys;
         BattleContext.FinalDamage raw = ctx.calculateFinalDamage(source, target,
                 BattleConstants.BASIC_ATTACK_BASE_DAMAGE * scale, attack, scale, damageType);
-        if (ctx.configured.activeFor(source, target)) {
-            BattleEffect.Hit hit = new BattleEffect.Hit(0, 1, BattleEffect.DIRECT, target.actorId());
-            hit.critical = raw.critical();
-            ctx.configured.impact.damage(source, target, raw.value(), damageType, hit, eBattleHitKind.BATTLE_HIT_NORMAL);
-        } else {
-            long dealt = applyLegacyDamage(source, target, raw.value(), damageType, true);
-            ctx.events().append(eBattleEventType.BATTLE_EVENT_DAMAGE, source.actorId(), target.actorId())
-                    .setValue(dealt)
-                    .setIsCritical(raw.critical())
-                    .setTargetHealthAfter(target.health())
-                    .setTargetManaAfter(target.mana());
-            if (target.health() == 0L) {
-                ctx.handleDeath(target, source.actorId());
-            }
-        }
+        BattleEffect.Hit hit = new BattleEffect.Hit(0, 1, BattleEffect.DIRECT, target.actorId());
+        hit.critical = raw.critical();
+        ctx.configured.impact.damage(source, target, raw.value(), damageType, hit, eBattleHitKind.BATTLE_HIT_NORMAL);
     }
 
     private boolean hasEntryFor(long sourceId, int execRound) {

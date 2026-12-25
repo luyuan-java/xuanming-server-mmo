@@ -13,8 +13,8 @@ import org.springframework.beans.factory.config.BeanPostProcessor;
 
 /**
  * 连库的服务进程在启动期核对库名（与三个命令行工具同一套 {@link NamespaceDatabaseCheck}）：每个 {@link DataSource} bean 初始化完成、交给任何使用者
- * （{@code spring.sql.init} 建表、pbmysql 同步、MyBatis、业务存储）之前，取一条连接执行 {@code SELECT DATABASE()}，必须等于部署命名空间；
- * 不一致抛 {@link IllegalStateException} 拒启（由 Spring Boot 的缺省流程报告），一行表都不建、一行数据都不写。
+ * （表结构只读核对、MyBatis、业务存储）之前，取一条连接执行 {@code SELECT DATABASE()}，必须等于部署命名空间；
+ * 不一致抛 {@link IllegalStateException} 拒启（由 Spring Boot 的缺省流程报告），一行数据都不写。
  *
  * <p>防的是「命名空间与库分属两个部署」：例如照抄了别的部署的整串 JDBC URL，{@code GAME_NAMESPACE=t1} 的进程会拿 t1 的 Redis 与 Kafka 去配 game 的库，
  * player 行、{@code owner_epoch} 围栏、运维表都写进另一个部署。规格是库名恒等于命名空间、部署只覆盖 host / port（deploy-ci-spec §2.2）；库名偏离规格的

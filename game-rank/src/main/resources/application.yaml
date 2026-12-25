@@ -7,7 +7,7 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: 20s
   datasource:
-    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"
     username: ${GAME_MYSQL_USER:root}
     password: ${GAME_MYSQL_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -29,7 +29,8 @@ game:
   table-dir: config-data/tables
   rank:
     require-tidb: true
-    request-budget-ms: 3500
+    # 应急开关：后台摘榜可以不带双人复核记录。生产开着就拒启，每次放行都计数告警
+    admin-allow-unapproved: ${GAME_RANK_ADMIN_ALLOW_UNAPPROVED:false}
   redis:
     address: ${GAME_REDIS_ADDRESS:redis://127.0.0.1:6379}
     database: 12

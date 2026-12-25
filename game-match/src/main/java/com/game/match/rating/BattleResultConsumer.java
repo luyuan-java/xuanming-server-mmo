@@ -5,18 +5,22 @@ import com.game.match.metrics.MatchMetrics.RatingOutcome;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.WakeupException;
 import org.slf4j.Logger;
@@ -27,13 +31,15 @@ import org.slf4j.LoggerFactory;
  * 把 {@code contracts.kafka.BattleResultEvent} 逐条交给评分入账。模式同 game-data 的 {@code ConsumerLoop}（不能直接依赖那个模块），
  * 区别是这里<b>逐条</b>处理、逐条提交（同基线）：
  * <ol>
- *   <li>全球模式解不出的消息写毒丸日志 {@value #POISON_LOGGER}，关闭本轮并保留原位点；显式旧兼容模式才跳过并提交；</li>
  *   <li>key 与 payload 里的 battle_id 不一致只打日志，以 payload 为准；</li>
  *   <li>入账<b>成功才</b> {@code commitSync}（已入账、重复、不计分都算成功）——崩在两者之间只会重放，入账按 battle_id 幂等；</li>
- *   <li>全球模式的数据错误（含 SQLState 22 / 23）也暂停重试原记录，修正原因前不提交；显式旧兼容模式才拒绝并跳过；</li>
- *   <li><b>其余故障一律可恢复、不跳过</b>（有意差异 M19；基线重试 3 次后跳过）：暂停全部分区（继续 poll 保住组成员身份）、退避
- *       1 s → 30 s 后重试<b>原记录</b>，不提交位点；期间 {@code game_match_rating_consumer_paused = 1}（评分整体停更，排队照常）；</li>
- *   <li>重试期间这条记录所在的分区被重平衡收走：放弃它与本批里同分区的后续记录（位点没提交，新主人会重新拿到）。</li>
+ *   <li><b>失败的那条留在原位，只暂停它所在的分区</b>，别的分区照常消费（同 Go {@code kafkautil.BoundConsumerGroup}：每个分区各自取数、各自退避）。
+ *       退避 1 s → 30 s 后重试<b>原记录</b>，不提交位点、不跳过、没有死信；期间 {@code game_match_rating_consumer_paused = 1}。
+ *       库故障会自己恢复；解不出的消息与同局原字节冲突等人工处置，毒丸日志 {@value #POISON_LOGGER} 与对应计数每次重试都记；</li>
+ *   <li>显式旧兼容模式（{@link FailurePolicy#LEGACY_REJECT_POISON}）把解不出的消息与数据错误（SQLState 22 / 23）写毒丸日志后跳过并提交；</li>
+ *   <li>等重试的分区被重平衡收走：放弃它没处理完的记录（位点没提交，新主人会重新拿到）；</li>
+ *   <li>已提交的位点不在日志里（停得比保留期还久，没消费的结果被删了）：只停那个分区、打 ERROR，等人重置位点，不自己跳过。
+ *       从没提交过的分区从日志起点读，先把起点提交下去，此后起点越过它就看得出丢了结果。</li>
  * </ol>
  * 停止：{@link #stop()} 唤醒轮询；没提交的记录留给下次启动重放。活动局的结果会被 battle 原字节重发几十次，每条都在入账那一步判成不计分。
  *
@@ -80,10 +86,24 @@ public final class BattleResultConsumer implements Runnable {
         }
     }
 
-    /** 退避等待（测试可替换）。等待期间要继续 poll，所以由循环传入 poll 动作。 */
+    /** 退避计时（测试可替换）：从现在起算 {@code delay}，返回「到点了没有」。 */
     @FunctionalInterface
     interface Backoff {
-        void await(Duration delay, Runnable pollWhilePaused);
+        BooleanSupplier start(Duration delay);
+    }
+
+    /** 一个分区里还没处理完的记录（按位点顺序）。只在本线程读写。 */
+    private static final class Backlog {
+        final ArrayDeque<ConsumerRecord<String, byte[]>> records;
+        /** 队首那条第一次解出来的原件：重试用的是同一份，不受 Kafka 缓冲复用影响。 */
+        Received head;
+        Duration delay;
+        BooleanSupplier due = () -> true;
+
+        Backlog(List<ConsumerRecord<String, byte[]>> records, Duration delay) {
+            this.records = new ArrayDeque<>(records);
+            this.delay = delay;
+        }
     }
 
     private final Consumer<String, byte[]> consumer;
@@ -94,10 +114,10 @@ public final class BattleResultConsumer implements Runnable {
     private final Duration retryInitial;
     private final Duration retryMax;
     private final Backoff backoff;
-    /** 本批处理期间被收走的分区（重平衡回调里置位，只在本线程读写）。 */
-    private final Set<TopicPartition> revoked = new HashSet<>();
-    /** 正在为入账重试而暂停消费（重平衡新分到的分区也要跟着暂停）。只在本线程读写。 */
-    private boolean pausedForRetry;
+    /** 每个分区手上没处理完的记录；一轮处理之后还留在这里的，都是暂停着等重试的分区。只在本线程读写。 */
+    private final Map<TopicPartition, Backlog> backlogs = new HashMap<>();
+    /** 已提交的位点不在日志里、停着等人的分区。只在本线程读写。 */
+    private final Set<TopicPartition> held = new HashSet<>();
     private volatile boolean running = true;
     private volatile byte[] maintenanceFrontier=new byte[0];
     private boolean groupAssigned;
@@ -131,7 +151,7 @@ public final class BattleResultConsumer implements Runnable {
     private void recordReadyPoll(){
         var request=readinessRequest.get();if(request==null||request.result.isDone())return;
         try{
-            if(!groupAssigned||!running||pausedForRetry){clearReadiness();return;}
+            if(!groupAssigned||!running||!backlogs.isEmpty()){clearReadiness();return;}
             var metadata=consumer.groupMetadata();if(metadata.generationId()<0||metadata.memberId().isBlank()||metadata.groupId().isBlank()){clearReadiness();return;}
             var seed=request.seed;var expected=new java.util.LinkedHashMap<TopicPartition,com.game.player.store.state.SqlWriterMaintenanceReceipt.KafkaPartitionClosure>();
             for(var original:seed.getExpectedPartitionsList())if(original.getGroup().equals(metadata.groupId())&&original.getTopicName().equals(topic)){
@@ -163,18 +183,12 @@ public final class BattleResultConsumer implements Runnable {
     /** 仅装配层显式选择旧兼容策略；公开入口仍默认等 SQL 确认后才推进位点。 */
     BattleResultConsumer(Consumer<String, byte[]> consumer, String topic, Handler handler, MatchMetrics metrics,
                          Duration pollTimeout, Duration retryInitial, Duration retryMax, FailurePolicy policy) {
-        this(consumer, topic, handler, metrics, pollTimeout, retryInitial, retryMax, (delay, pollWhilePaused) -> {
+        this(consumer, topic, handler, metrics, pollTimeout, retryInitial, retryMax, delay -> {
             long until = System.nanoTime() + delay.toNanos();
-            do {
-                pollWhilePaused.run();
-            } while (System.nanoTime() < until);
+            return () -> System.nanoTime() - until >= 0;
         },policy);
     }
 
-    BattleResultConsumer(Consumer<String, byte[]> consumer, String topic, Handler handler, MatchMetrics metrics,
-                         Duration pollTimeout, Duration retryInitial, Duration retryMax, Backoff backoff) {
-        this(consumer,topic,handler,metrics,pollTimeout,retryInitial,retryMax,backoff,FailurePolicy.SQL_CONFIRMED);
-    }
     BattleResultConsumer(Consumer<String, byte[]> consumer,String topic,Handler handler,MatchMetrics metrics,
                          Duration pollTimeout,Duration retryInitial,Duration retryMax,Backoff backoff,FailurePolicy policy) {
         this.failurePolicy=Objects.requireNonNull(policy);
@@ -193,24 +207,32 @@ public final class BattleResultConsumer implements Runnable {
         consumer.subscribe(List.of(topic), new ConsumerRebalanceListener() {
             @Override
             public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
-                groupAssigned=false;clearReadiness();revoked.addAll(partitions);
+                groupAssigned=false;clearReadiness();held.removeAll(partitions);
+                // 没处理完的记录交给新主人（位点没提交）；再分回来的也从已提交位点重新拿
+                for (TopicPartition partition : partitions) {
+                    if (backlogs.remove(partition) != null) {
+                        log.warn("[rating] partition {} revoked while waiting to retry, its uncommitted battle results will be redelivered", partition);
+                    }
+                }
             }
 
             @Override
             public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
                 groupAssigned=true;clearReadiness();log.info("[rating] 对局结果消费者分到分区 {}", partitions);
-                if (pausedForRetry) {
-                    consumer.pause(partitions);
-                }
+                startNeverCommitted(partitions);
             }
         });
         try {
             while (running) {
-                ConsumerRecords<String, byte[]> records = consumer.poll(pollTimeout);
-                if (!records.isEmpty()) {
-                    revoked.clear();
-                    process(records);
+                // 等重试的分区是暂停着的，这次 poll 只替它们保住组成员身份
+                ConsumerRecords<String, byte[]> records = poll();
+                for (TopicPartition partition : records.partitions()) {
+                    backlogs.put(partition, new Backlog(records.records(partition), retryInitial));
                 }
+                for (TopicPartition partition : List.copyOf(backlogs.keySet())) {
+                    drain(partition, backlogs.get(partition));
+                }
+                metrics.ratingConsumerPaused(!backlogs.isEmpty() || !held.isEmpty());
                 recordReadyPoll();
             }
         } catch (WakeupException e) {
@@ -226,6 +248,33 @@ public final class BattleResultConsumer implements Runnable {
         }
     }
 
+    private void startNeverCommitted(Collection<TopicPartition> partitions) {
+        Map<TopicPartition, OffsetAndMetadata> committed = consumer.committed(Set.copyOf(partitions));
+        List<TopicPartition> fresh = partitions.stream().filter(partition -> committed.get(partition) == null).toList();
+        if (fresh.isEmpty()) {
+            return; // seekToBeginning 收到空集合会重置全部分区
+        }
+        consumer.seekToBeginning(fresh);
+        Map<TopicPartition, OffsetAndMetadata> start = new HashMap<>();
+        for (TopicPartition partition : fresh) {
+            start.put(partition, new OffsetAndMetadata(consumer.position(partition)));
+        }
+        consumer.commitSync(start);
+        log.info("[rating] group never committed these partitions, starting at the beginning of the log: {}", start);
+    }
+
+    private ConsumerRecords<String, byte[]> poll() {
+        try {
+            return consumer.poll(pollTimeout);
+        } catch (OffsetOutOfRangeException lost) {
+            consumer.pause(lost.partitions());
+            held.addAll(lost.partitions());
+            log.error("[rating] committed offsets are outside the log, battle results in between were never applied;"
+                    + " these partitions stay stopped until an operator resets the group topic={} offsets={}", topic, lost.offsetOutOfRangePartitions());
+            return ConsumerRecords.empty();
+        }
+    }
+
     /** 任意线程：请求停止（唤醒阻塞中的 poll）。 */
     public void stop() {
         if(!running)return;
@@ -233,48 +282,52 @@ public final class BattleResultConsumer implements Runnable {
         consumer.wakeup();
     }
 
-    /** 按分区、按位点顺序逐条处理；每条成功后立即提交它的下一个位点。 */
-    private void process(ConsumerRecords<String, byte[]> records) {
-        for (TopicPartition partition : records.partitions()) {
-            for (ConsumerRecord<String, byte[]> record : records.records(partition)) {
-                if (!running) {
-                    return;
-                }
-                if (revoked.contains(partition)) {
-                    // 这个分区已不归自己：本批里它剩下的记录交给新主人（位点没提交）
-                    break;
-                }
-                if (!handle(partition, record)) {
-                    if (!running) {
-                        return;
-                    }
-                    break;
-                }
-                commit(partition, record.offset() + 1);
+    /** 按位点顺序逐条处理一个分区，每条成功后立即提交它的下一个位点；失败就只暂停这个分区，到点再从失败的那条继续。 */
+    private void drain(TopicPartition partition, Backlog backlog) {
+        if (!backlog.due.getAsBoolean()) {
+            return;
+        }
+        while (running && !backlog.records.isEmpty()) {
+            long offset = backlog.records.peekFirst().offset();
+            if (!handle(backlog)) {
+                consumer.pause(Set.of(partition));
+                backlog.due = backoff.start(backlog.delay);
+                log.warn("[rating] battle result kept in place partition={} offset={}, retrying in {}, other partitions keep going",
+                        partition.partition(), offset, backlog.delay);
+                Duration doubled = backlog.delay.multipliedBy(2);
+                backlog.delay = doubled.compareTo(retryMax) > 0 ? retryMax : doubled;
+                return;
             }
+            commit(partition, offset + 1);
+            backlog.records.removeFirst();
+            backlog.head = null;
+            backlog.delay = retryInitial;
+        }
+        if (backlog.records.isEmpty()) {
+            backlogs.remove(partition);
+            consumer.resume(Set.of(partition));
         }
     }
 
-    /** @return true = 这条已有终态（入账 / 重复 / 不计分 / 跳过），可以提交；false = 放弃（正在停止或分区被收走），不提交 */
-    private boolean handle(TopicPartition partition, ConsumerRecord<String, byte[]> record) {
-        String incomingTraceparent = lastTraceparentHeader(record);
+    /** @return true = 队首这条已有终态（入账 / 重复 / 不计分 / 旧兼容模式跳过），可以提交；false = 没入账，留在原位 */
+    private boolean handle(Backlog backlog) {
+        ConsumerRecord<String, byte[]> record = backlog.records.peekFirst();
         com.game.common.trace.TraceContext consumerSpan =
-                com.game.common.trace.TraceContext.continueOrRoot(incomingTraceparent, 0L);
+                com.game.common.trace.TraceContext.continueOrRoot(lastTraceparentHeader(record), 0L);
         long startNano = System.currentTimeMillis() * 1_000_000L;
-        boolean fault = false;
-        String errMsg = "";
+        String failure = "";
         try (com.game.common.trace.TraceContext.Scope ignored = consumerSpan.attach()) {
-            return handleWithTrace(partition, record);
-        } catch (RuntimeException ex) {
-            fault = true;
-            errMsg = ex.getClass().getSimpleName();
-            throw ex;
+            failure = attempt(backlog, record);
+            return failure.isEmpty();
+        } catch (RuntimeException | Error thrown) {
+            failure = thrown.getClass().getSimpleName();
+            throw thrown;
         } finally {
             com.game.common.trace.OtlpHttpSpanExporter.recordGlobal(new com.game.common.trace.OtlpHttpSpanExporter.SpanRecord(
                     consumerSpan.traceId(), consumerSpan.spanId(), consumerSpan.parentSpanId(),
                     record.topic(), com.game.common.trace.OtlpHttpSpanExporter.SpanKind.CONSUMER,
                     startNano, System.currentTimeMillis() * 1_000_000L,
-                    fault, errMsg, java.util.Map.of("messaging.system", "kafka")));
+                    !failure.isEmpty(), failure, java.util.Map.of("messaging.system", "kafka")));
         }
     }
 
@@ -292,79 +345,51 @@ public final class BattleResultConsumer implements Runnable {
         return last;
     }
 
-    private boolean handleWithTrace(TopicPartition partition, ConsumerRecord<String, byte[]> record) {
-        BattleResultEvent event;
-        try {
-            if (record.value() == null) {
-                throw new InvalidProtocolBufferException("消息体为空（墓碑）");
+    /** 试一次入账。@return 空串 = 已有终态；否则是失败的类名 */
+    private String attempt(Backlog backlog, ConsumerRecord<String, byte[]> record) {
+        if (backlog.head == null) {
+            BattleResultEvent event;
+            try {
+                if (record.value() == null) {
+                    throw new InvalidProtocolBufferException("empty record value (tombstone)");
+                }
+                event = BattleResultEvent.parseFrom(record.value());
+            } catch (InvalidProtocolBufferException e) {
+                poison.error("undecodable battle result topic={} partition={} offset={} key={} bytes={} error={}", record.topic(), record.partition(),
+                        record.offset(), record.key(), encoded(record.value()), e.getMessage());
+                metrics.ratingUpdate(-1, RatingOutcome.DECODE_ERROR);
+                return failurePolicy == FailurePolicy.LEGACY_REJECT_POISON ? "" : e.getClass().getSimpleName();
             }
-            event = BattleResultEvent.parseFrom(record.value());
-        } catch (InvalidProtocolBufferException e) {
-            poison.error("对局结果解不出 topic={} partition={} offset={} key={} bytes={} 错误={}", record.topic(), record.partition(),
-                    record.offset(), record.key(), encoded(record.value()), e.getMessage());
-            metrics.ratingUpdate(-1, RatingOutcome.DECODE_ERROR);
-            if(failurePolicy==FailurePolicy.SQL_CONFIRMED)throw new IllegalStateException("全球评级消息损坏，保留原位点等待恢复",e);
-            return true;
+            String key = record.key();
+            if (key != null && !key.isEmpty() && !key.equals(Long.toUnsignedString(event.getBattleId()))) {
+                // key 的契约是 battle_id；不一致只记日志，以 payload 为准
+                log.error("[rating] battle result key={} does not match battle_id={} partition={} offset={}", key,
+                        Long.toUnsignedString(event.getBattleId()), record.partition(), record.offset());
+            }
+            backlog.head = new Received(event, com.google.protobuf.ByteString.copyFrom(record.value()),
+                    record.topic(), record.partition(), record.offset());
         }
+        BattleResultEvent event = backlog.head.event();
         String battle = Long.toUnsignedString(event.getBattleId());
-        Received received=new Received(event,com.google.protobuf.ByteString.copyFrom(record.value()),
-                record.topic(),record.partition(),record.offset());
-        String key = record.key();
-        if (key != null && !key.isEmpty() && !key.equals(battle)) {
-            // key 的契约是 battle_id；不一致只记日志，以 payload 为准
-            log.error("[rating] 对局结果 key={} 与 battle_id={} 不一致 partition={} offset={}", key, battle, record.partition(), record.offset());
-        }
-        Duration delay = retryInitial;
-        boolean paused = false;
         try {
-            while (true) {
-                try {
-                    handler.handle(received);
-                    return true;
-                } catch (BattleCompletionStore.OriginalConflictException conflict) {
-                    poison.error("对局结果同局原字节冲突，保留位点等待人工处置 topic={} partition={} offset={} battle={} bytes={} 错误={}",
-                            record.topic(), record.partition(), record.offset(), battle, encoded(record.value()), conflict.getMessage());
-                    log.error("[rating] 对局结果同局原字节冲突，不评分不推进位点 battle={} partition={} offset={}: {}",
-                            battle, record.partition(), record.offset(), conflict.getMessage());
-                    metrics.ratingUpdate(event.getMatchMode(), RatingOutcome.ORIGINAL_CONFLICT);
-                    throw conflict;
-                } catch (RuntimeException e) {
-                    if (failurePolicy==FailurePolicy.LEGACY_REJECT_POISON&&RatingSqlErrors.isDataError(e)) {
-                        poison.error("对局结果被数据库拒绝，跳过 topic={} partition={} offset={} battle={} bytes={} 错误={}", record.topic(),
-                                record.partition(), record.offset(), battle, encoded(record.value()), String.valueOf(rootMessage(e)));
-                        // 永久丢弃要有自己的计数：入账那一步记的 error 与可恢复故障每次重试记的是同一个标签，库抖动时分不出来
-                        metrics.ratingUpdate(event.getMatchMode(), RatingOutcome.REJECTED);
-                        return true;
-                    }
-                    log.warn("[rating] 对局结果入账失败，{} 后重试（不提交位点、不跳过） battle={} partition={} offset={}: {}", delay, battle,
-                            record.partition(), record.offset(), e.toString());
-                }
-                if (!running) {
-                    return false;
-                }
-                if (!paused) {
-                    consumer.pause(consumer.assignment());
-                    paused = true;
-                    pausedForRetry = true;
-                    metrics.ratingConsumerPaused(true);
-                }
-                backoff.await(delay, this::pollWhilePaused);
-                if (!running || revoked.contains(partition)) {
-                    log.warn("[rating] 待入账的对局结果所在分区被收走或正在停止，放弃（位点未提交，会被重新消费） battle={} partition={} offset={}",
-                            battle, record.partition(), record.offset());
-                    return false;
-                }
-                delay = delay.multipliedBy(2).compareTo(retryMax) > 0 ? retryMax : delay.multipliedBy(2);
+            handler.handle(backlog.head);
+            return "";
+        } catch (BattleCompletionStore.OriginalConflictException conflict) {
+            poison.error("battle result differs from the stored original of the same battle, manual action needed topic={} partition={} offset={} battle={} bytes={} error={}",
+                    record.topic(), record.partition(), record.offset(), battle, encoded(record.value()), conflict.getMessage());
+            metrics.ratingUpdate(event.getMatchMode(), RatingOutcome.ORIGINAL_CONFLICT);
+            return conflict.getClass().getSimpleName();
+        } catch (RuntimeException e) {
+            if (failurePolicy == FailurePolicy.LEGACY_REJECT_POISON && RatingSqlErrors.isDataError(e)) {
+                poison.error("battle result rejected by the database, skipped topic={} partition={} offset={} battle={} bytes={} error={}", record.topic(),
+                        record.partition(), record.offset(), battle, encoded(record.value()), rootMessage(e));
+                // 永久丢弃要有自己的计数：入账那一步记的 error 与可恢复故障每次重试记的是同一个标签，库抖动时分不出来
+                metrics.ratingUpdate(event.getMatchMode(), RatingOutcome.REJECTED);
+                return "";
             }
-        } finally {
-            if (paused) {
-                pausedForRetry = false;
-                metrics.ratingConsumerPaused(false);
-                // 只恢复仍分配给自己的分区（重平衡收走的分区再 resume 会抛 IllegalStateException）
-                Set<TopicPartition> resume = new HashSet<>(consumer.paused());
-                resume.retainAll(consumer.assignment());
-                consumer.resume(resume);
-            }
+            log.warn("[rating] failed to apply battle result battle={} partition={} offset={}: {}", battle,
+                    record.partition(), record.offset(), e.toString());
+            return e.getClass().getSimpleName();
         }
     }
 
@@ -376,14 +401,6 @@ public final class BattleResultConsumer implements Runnable {
         } catch (RuntimeException e) {
             // 这条已有终态；提交失败只影响重放的起点，重放按 battle_id 去重
             log.warn("[rating] 提交对局结果位点失败（重放无害） partition={} offset={}: {}", partition.partition(), nextOffset, e.toString());
-        }
-    }
-
-    /** 暂停期间 poll（保住组成员身份、触发重平衡回调）；万一拉到记录（不该发生）就退回去，留待恢复后重新消费。 */
-    private void pollWhilePaused() {
-        ConsumerRecords<String, byte[]> unexpected = consumer.poll(pollTimeout);
-        for (TopicPartition partition : unexpected.partitions()) {
-            consumer.seek(partition, unexpected.records(partition).get(0).offset());
         }
     }
 

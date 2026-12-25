@@ -94,7 +94,38 @@ class GuildPropertiesTest {
                                                    Integer minAttempts, Boolean cleanup, Duration cleanupInterval,
                                                    Duration terminal, Duration counter) {
         return new GuildProperties.AssetOp(enabled, interval, batch, workers, lease, opBudget, maxBackoff, poison, minAttempts,
-                cleanup, cleanupInterval, terminal, counter);
+                null, null, null, null, cleanup, cleanupInterval, terminal, counter);
+    }
+
+    private static GuildProperties.AssetOp parkingAndAbandon(Boolean enabled, Duration lease, Integer offlineAfterAttempts,
+                                                             Duration offlineBackoff, Duration abandonAfter, Duration safetyGap) {
+        return new GuildProperties.AssetOp(enabled, null, null, null, lease, null, null, null, null, offlineAfterAttempts,
+                offlineBackoff, abandonAfter, safetyGap, null, null, null, null);
+    }
+
+    @Test
+    void 停放与自动放弃_缺省值与区间_零表示关闭() {
+        GuildProperties.AssetOp a = budget(null).assetOp();
+        assertThat(a.offlineAfterAttempts()).isEqualTo(5);
+        assertThat(a.offlineBackoff()).isEqualTo(Duration.ofMinutes(30));
+        assertThat(a.abandonAfter()).isEqualTo(Duration.ofDays(180));
+        assertThat(a.abandonSafetyGap()).isEqualTo(Duration.ofHours(1));
+
+        parkingAndAbandon(true, null, 1, Duration.ofSeconds(60), Duration.ofDays(30), Duration.ofMinutes(10));
+        // 关掉的那一半不校验
+        parkingAndAbandon(true, null, 0, Duration.ofSeconds(1), Duration.ZERO, Duration.ofSeconds(1));
+        parkingAndAbandon(false, null, -1, Duration.ofSeconds(1), Duration.ofDays(1), Duration.ofSeconds(1));
+        assertThatThrownBy(() -> parkingAndAbandon(true, null, -1, null, null, null)).hasMessageContaining("offline-after-attempts");
+        assertThatThrownBy(() -> parkingAndAbandon(true, null, null, Duration.ofSeconds(59), null, null))
+                .hasMessageContaining("offline-backoff");
+        assertThatThrownBy(() -> parkingAndAbandon(true, null, null, Duration.ofHours(25), null, null))
+                .hasMessageContaining("offline-backoff");
+        assertThatThrownBy(() -> parkingAndAbandon(true, null, null, null, Duration.ofDays(29), null))
+                .hasMessageContaining("abandon-after");
+        assertThatThrownBy(() -> parkingAndAbandon(true, null, null, null, null, Duration.ofMinutes(9)))
+                .hasMessageContaining("abandon-safety-gap");
+        assertThatThrownBy(() -> parkingAndAbandon(true, Duration.ofSeconds(599), null, null, null, Duration.ofSeconds(598)))
+                .hasMessageContaining("abandon-safety-gap");
     }
 
     private static GuildProperties.AssetOp enabledWith(Duration interval, Integer batch, Integer workers, Duration lease,

@@ -15,6 +15,7 @@ import com.game.discovery.NodeDirectory;
 import com.game.discovery.drain.SceneEvacuationMarks;
 import com.game.discovery.drain.SceneEvacuationMarks.Mark;
 import com.game.discovery.drain.SceneEvacuationMarks.MarkResult;
+import com.game.discovery.world.RedissonWorldChannelStore;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -32,8 +33,9 @@ class SceneEvacuationAdminControllerTest {
     @SuppressWarnings("unchecked")
     private final NodeDirectory<SceneNodeInfo> directory = mock(NodeDirectory.class);
     private final SceneEvacuationMarks marks = mock(SceneEvacuationMarks.class);
+    private final RedissonWorldChannelStore world = mock(RedissonWorldChannelStore.class);
     private final SceneEvacuationAdminController controller =
-            new SceneEvacuationAdminController(() -> directory, () -> marks, Duration.ofMinutes(30));
+            new SceneEvacuationAdminController(() -> directory, () -> marks, () -> world, Duration.ofMinutes(30));
     private final MockHttpServletRequest request = new MockHttpServletRequest();
 
     private static SceneNodeInfo node(int id, boolean evacuating, int players) {
@@ -63,6 +65,16 @@ class SceneEvacuationAdminControllerTest {
         assertThat(views.get(2).staleMark()).isTrue();
         assertThat(views.get(2).evacuatingSince()).isNull();
         assertThat(views.getFirst().evacuatingSince()).isEqualTo(123);
+    }
+
+    @Test
+    void 关区收尾_还有活着的scene就拒绝_没有才移出调度() {
+        when(directory.list(1)).thenReturn(List.of(node(1, true, 0)));
+        assertThatThrownBy(() -> controller.unregisterZone(1, request)).hasMessageContaining("409").hasMessageContaining("zone_has_scenes");
+        verifyNoInteractions(world);
+        when(directory.list(1)).thenReturn(List.of());
+        assertThat(controller.unregisterZone(1, request).getStatusCode().value()).isEqualTo(204);
+        verify(world).unregisterZone(1);
     }
 
     @Test
@@ -134,7 +146,7 @@ class SceneEvacuationAdminControllerTest {
         assertThatThrownBy(() -> controller.list(1)).isInstanceOf(ResponseStatusException.class).hasMessageContaining("503");
         assertThatThrownBy(() -> call(1L, 1L, null, true)).hasMessageContaining("503");
         var lazy = new SceneEvacuationAdminController(() -> { throw new NoSuchBeanDefinitionException("redis"); },
-                () -> marks, Duration.ofMinutes(30));
+                () -> marks, () -> world, Duration.ofMinutes(30));
         assertThatThrownBy(() -> lazy.list(1)).hasMessageContaining("503");
         doThrow(new RedisException("offline")).when(marks).clear(1, 1);
         assertThatThrownBy(() -> controller.cancel(1, 1, request)).hasMessageContaining("503");

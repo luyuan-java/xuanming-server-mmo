@@ -74,12 +74,16 @@ message TeamInviteRecord {
 }
 
 // 自有持久化表PB，统一经pbmysql登记；私有账号不进入TeamView/TeamInfo。
-message TeamAuthorityRow { uint64 team_id=1; uint64 version=2; bytes record_proto=3; bool tombstone=4; bytes projection_proto=5; string active_launch_id=6; }
+message TeamAuthorityRow { uint64 team_id=1; uint64 version=2; bytes record_proto=3; bool tombstone=4; bytes projection_proto=5; string active_launch_id=6;
+  // 闲置到期（SQL 时钟毫秒）：每次提交续到 24 小时后，读队伍时剩不到 12 小时也续；到期由后台解散。0 = 加这一列之前的行，按刚续过处理。
+  uint64 idle_expires_ms=7; }
 message TeamMemberAuthorityRow { uint64 player_id=1; uint64 team_id=2; uint64 epoch=3; string owner_account=4; uint64 owner_revision=5; }
 message TeamInviteAuthorityRow { uint64 invitee_id=1; uint64 team_id=2; uint64 expires_ms=3; string owner_account=4; uint64 owner_revision=5; uint64 initiator_player_id=6; }
 message TeamApplicationAuthorityRow { uint64 player_id=1; uint64 team_id=2; uint64 expires_ms=3; string owner_account=4; uint64 owner_revision=5; uint64 recipient_player_id=6; }
 message TeamLaunchRoleRow { uint64 player_id=1; string request_id=2; uint32 state=3; string owner_account=4; uint64 owner_revision=5; }
-message TeamActionRow { uint64 player_id=1; string request_id=2; string method=3; bytes request_digest=4; string owner_account=5; uint64 owner_revision=6; bytes result_proto=7; bytes response_proto=8; }
+message TeamActionRow { uint64 player_id=1; string request_id=2; string method=3; bytes request_digest=4; string owner_account=5; uint64 owner_revision=6; bytes result_proto=7; bytes response_proto=8;
+  // 第一次落库的时刻（SQL 时钟毫秒），满 30 天删；0 = 加这一列之前的行，年龄未知，不删。
+  uint64 created_ms=9; }
 message TeamLaunchRow { string request_id=1; uint64 team_id=2; uint64 team_version=3; string lock_token=4; uint64 actor_player_id=5; string owner_account=6; uint64 owner_revision=7; bytes request_proto=8; bytes record_proto=9; uint32 state=10; uint64 battle_id=11; uint64 updated_ms=12; bytes original_proto=13; bytes submission_proto=14; bool active=15; }
 message TeamLaunchSubmission { map<uint64,uint32> zones=1; uint32 lock_ttl_seconds=2; repeated TeamMemberAuthorityRow indexes=3; }
 message TeamPolicyRow { uint32 id=1; bytes contract=2; bool allow_cross_zone=3; bytes contract_digest=4; }

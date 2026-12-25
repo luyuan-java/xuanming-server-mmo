@@ -29,6 +29,8 @@ public enum InvalidationOp {
     DONATE("donate"),
     SHOP("shop"),
     EMBLEM("emblem"),
+    // 注销删角后的收尾（role_fence_purge.go）
+    ROLE_PURGE("role_purge"),
     // 启动期建全局插入守卫哨兵行（guild_manage_repo.go:423-425）
     INSERT_GUARD("insert_guard");
 

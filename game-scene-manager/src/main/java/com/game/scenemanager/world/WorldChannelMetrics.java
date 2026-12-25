@@ -1,5 +1,7 @@
 package com.game.scenemanager.world;
 
+import com.game.common.workshard.LoopLiveness;
+import com.game.discovery.workshard.LoopLivenessMeters;
 import com.game.scenemanager.world.PlanEvent.AutoscaleAction;
 import com.game.scenemanager.world.PlanEvent.AutoscaleOutcome;
 import com.game.scenemanager.world.PlanEvent.MigrationOutcome;
@@ -72,6 +74,7 @@ public final class WorldChannelMetrics {
     /** 每个领导 zone 的目录发布尝试恰好一次；不含 zone/地图/场景/玩家标签。 */
     public enum DirectoryPublishResult { OK, EMPTY, ERROR, FENCED }
 
+    private final MeterRegistry registry;
     private final AtomicInteger leaderZones = new AtomicInteger();
     private final Map<TickResult, Counter> ticks = new EnumMap<>(TickResult.class);
     private final Map<DirectoryPublishResult, Counter> directoryPublishes = new EnumMap<>(DirectoryPublishResult.class);
@@ -86,6 +89,7 @@ public final class WorldChannelMetrics {
 
     /** @param worldConfIds World 表的世界地图（{@code scene_config} 标签的全集，另加 {@code other}） */
     public WorldChannelMetrics(MeterRegistry registry, List<Integer> worldConfIds) {
+        this.registry = registry;
         String[] states = {"active", "evacuating", "stuck"};
         for (int i = 0; i < states.length; i++) {
             final int slot = i;
@@ -152,6 +156,11 @@ public final class WorldChannelMetrics {
 
     public Timer tickTimer() {
         return tickTimer;
+    }
+
+    /** 控制面一条循环的停摆与兜底指标。 */
+    void watchLoop(LoopLiveness loop) {
+        LoopLivenessMeters.bind(registry, loop);
     }
 
     public void leaderZones(int count) {

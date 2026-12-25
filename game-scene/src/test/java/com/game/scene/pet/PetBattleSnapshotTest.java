@@ -209,12 +209,13 @@ class PetBattleSnapshotTest {
                 .build());
     }
 
+    /** 没起过名就发空名：种类名由引擎按种类号下发表令牌，中文表名不进快照。 */
     @Test
-    void 名字为空时用表里的名字() {
+    void 没起过名的宝宝_快照里名字留空() {
         ScenePlayer player = WorldTestAccess.player(PLAYER);
         activePet(player, TURTLE, 120, 30);
 
-        assertThat(service(SYNTHETIC).buildBattleSnapshot(player).get(0).getPetName()).isEqualTo("铁甲龟");
+        assertThat(service(SYNTHETIC).buildBattleSnapshot(player).get(0).getPetName()).isEmpty();
     }
 
     /** 快照里的二级属性是按这只宝宝此刻的等级、已分配点、资质现算的（不是存下来的）：资质翻倍，维度贡献翻倍。 */
@@ -289,7 +290,7 @@ class PetBattleSnapshotTest {
         assertThat(snapshot.getMaxMana()).isZero();
         assertThat(snapshot.getBaseAttributes()).isEqualTo(vitals(120, 777, 76));
         assertThat(snapshot.getSkillTableIdsList()).as("这个种类没有自带技能").isEmpty();
-        assertThat(snapshot.getPetName()).isEqualTo("无蓝兽");
+        assertThat(snapshot.getPetName()).isEmpty();
     }
 
     // ------------------------------------------------------------------ 技能
@@ -363,7 +364,6 @@ class PetBattleSnapshotTest {
         assertThat(snapshot.toBuilder().clearPetCultivation().build()).isEqualTo(BattlePetSnapshot.newBuilder()
                 .setPetId(grant.petId())
                 .setOwnerPlayerId(PLAYER)
-                .setPetName("绛铃")
                 .setPetTableId(PetService.STARTER_PET_TABLE_ID)
                 .setLevel(1)
                 .setBaseAttributes(vitals(433, 830, 177))

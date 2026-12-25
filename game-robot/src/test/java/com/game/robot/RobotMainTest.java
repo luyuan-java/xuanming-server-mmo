@@ -55,6 +55,16 @@ class RobotMainTest {
         Run sizes = run("pve-team-size", port);
         assertThat(sizes.exit()).isEqualTo(RobotMain.EXIT_FAIL);
         assertThat(sizes.lastLine()).startsWith("PVE_TEAM_SIZE_FAIL");
+        Run craftProxy = run("craft-proxy-smoke", port);
+        assertThat(craftProxy.exit()).isEqualTo(RobotMain.EXIT_FAIL);
+        assertThat(craftProxy.lastLine()).startsWith("CRAFT_PROXY_SMOKE_FAIL step=1-login reason=流程中断：").contains("assign-gate");
+        for (Map.Entry<String, String> tournament : Map.of("tournament-registration-smoke", "TOURNAMENT_REGISTRATION_SMOKE_FAIL step=t1-login",
+                "tournament-season-smoke", "TOURNAMENT_SEASON_SMOKE_FAIL step=s1-login",
+                "tournament-bracket-smoke", "TOURNAMENT_BRACKET_SMOKE_FAIL step=b1-login").entrySet()) {
+            Run smoke = run(tournament.getKey(), port);
+            assertThat(smoke.exit()).isEqualTo(RobotMain.EXIT_FAIL);
+            assertThat(smoke.lastLine()).startsWith(tournament.getValue() + " reason=流程中断：").contains("assign-gate");
+        }
     }
 
     @Test

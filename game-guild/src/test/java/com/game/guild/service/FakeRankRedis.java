@@ -13,14 +13,13 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 
 /**
- * 服务单测用的内存版排行 Redis：只实现请求路径用到的操作（维护锁、入榜、区索引、清榜、分页、名次）；重建三件套不支持（服务单测不重建）。
- * 入榜 / 清榜写进 {@code journal}，用来断言「解散先清榜、再推送」。{@link #failReads} 打开后分页与名次读异常完成。
+ * 服务单测用的内存版排行 Redis：只实现请求路径用到的操作（入榜、区索引、清榜、分页、名次），不管版本与墓碑；维护锁和按版本摘除不支持
+ * （服务单测不重建、不折叠）。入榜 / 清榜写进 {@code journal}，用来断言「解散先清榜、再推送」。{@link #failReads} 打开后分页与名次读异常完成。
  */
 final class FakeRankRedis implements GuildRankRedis {
 
     final Map<String, Map<String, Double>> zsets = new HashMap<>();
     final Map<String, Set<String>> sets = new HashMap<>();
-    private final Map<String, String> locks = new HashMap<>();
     private final Consumer<String> journal;
     volatile boolean failReads;
 
@@ -28,59 +27,54 @@ final class FakeRankRedis implements GuildRankRedis {
         this.journal = journal;
     }
 
-    @Override
-    public synchronized CompletionStage<Boolean> tryLock(String lockKey, String token, long ttlMillis) {
-        String holder = locks.putIfAbsent(lockKey, token);
-        return CompletableFuture.completedFuture(holder == null || holder.equals(token));
+    private static <T> CompletionStage<T> unsupported() {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("服务单测不重建、不折叠排行"));
     }
 
     @Override
-    public synchronized CompletionStage<Boolean> renewLock(String lockKey, String token, long ttlMillis) {
-        return CompletableFuture.completedFuture(token.equals(locks.get(lockKey)));
+    public CompletionStage<Boolean> tryLock(String lockKey, String token, long ttlMillis) {
+        return unsupported();
     }
 
     @Override
-    public synchronized CompletionStage<Boolean> unlock(String lockKey, String token) {
-        return CompletableFuture.completedFuture(locks.remove(lockKey, token));
+    public CompletionStage<Boolean> renewLock(String lockKey, String token, long ttlMillis) {
+        return unsupported();
     }
 
     @Override
-    public synchronized CompletionStage<Boolean> add(String lockKey, String token, String allKey, String zonesKey,
-                                                     String zoneKey, String zoneMember, String score, String member) {
-        if (!token.equals(locks.get(lockKey))) {
-            return CompletableFuture.completedFuture(false);
-        }
+    public CompletionStage<Boolean> unlock(String lockKey, String token) {
+        return unsupported();
+    }
+
+    @Override
+    public CompletionStage<Boolean> removeZoneIfVersionAtMost(String verKey, String zonesKey, ZoneRank zone, long maxVersion,
+                                                              String member) {
+        return unsupported();
+    }
+
+    @Override
+    public CompletionStage<Set<String>> allMembers(String rankKey) {
+        return unsupported();
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> writeVersioned(String verKey, String tombKey, String allKey, String zonesKey, ZoneRank zone,
+                                                                long nowMs, long scoreVersion, String score, String member) {
         zsets.computeIfAbsent(allKey, k -> new HashMap<>()).put(member, Double.parseDouble(score));
-        if (zoneKey != null) {
-            zsets.computeIfAbsent(zoneKey, k -> new HashMap<>()).put(member, Double.parseDouble(score));
-            sets.computeIfAbsent(zonesKey, k -> new LinkedHashSet<>()).add(zoneMember);
+        if (zone != null) {
+            zsets.computeIfAbsent(zone.key(), k -> new HashMap<>()).put(member, Double.parseDouble(score));
+            sets.computeIfAbsent(zonesKey, k -> new LinkedHashSet<>()).add(zone.indexMember());
         }
         journal.accept("rank.add " + member);
         return CompletableFuture.completedFuture(true);
     }
 
     @Override
-    public synchronized CompletionStage<Boolean> writeVersioned(String verKey, String tombKey, String allKey, String zonesKey,
-                                                                String zoneKey, String zoneMember, long nowMs, long scoreVersion,
-                                                                String score, String member) {
-        zsets.computeIfAbsent(allKey, k -> new HashMap<>()).put(member, Double.parseDouble(score));
-        if (zoneKey != null) {
-            zsets.computeIfAbsent(zoneKey, k -> new HashMap<>()).put(member, Double.parseDouble(score));
-            sets.computeIfAbsent(zonesKey, k -> new LinkedHashSet<>()).add(zoneMember);
-        }
-        journal.accept("rank.add " + member);
-        return CompletableFuture.completedFuture(true);
-    }
-
-    @Override
-    public synchronized CompletionStage<Boolean> tombstoneRemove(String verKey, String tombKey, List<String> rankKeys,
-                                                                 long nowMs, long expireMs, long tombTtlMs, String member) {
-        for (String key : rankKeys) {
-            Map<String, Double> zset = zsets.get(key);
-            if (zset != null) {
-                zset.remove(member);
-            }
-        }
+    public synchronized CompletionStage<Boolean> tombstoneRemove(String verKey, String tombKey, String allKey, String zonesKey,
+                                                                 List<ZoneRank> zones, long nowMs, long expireMs, long tombTtlMs,
+                                                                 String member) {
+        zsets.getOrDefault(allKey, new HashMap<>()).remove(member);
+        zones.forEach(zone -> zsets.getOrDefault(zone.key(), new HashMap<>()).remove(member));
         journal.accept("rank.remove " + member);
         return CompletableFuture.completedFuture(true);
     }
@@ -90,37 +84,7 @@ final class FakeRankRedis implements GuildRankRedis {
         return CompletableFuture.completedFuture(new LinkedHashSet<>(sets.getOrDefault(setKey, Set.of())));
     }
 
-    @Override
-    public synchronized CompletionStage<Boolean> remove(String lockKey, String token, List<String> rankKeys, String member) {
-        if (!token.equals(locks.get(lockKey))) {
-            return CompletableFuture.completedFuture(false);
-        }
-        for (String key : rankKeys) {
-            Map<String, Double> zset = zsets.get(key);
-            if (zset != null) {
-                zset.remove(member);
-            }
-        }
-        journal.accept("rank.remove " + member);
-        return CompletableFuture.completedFuture(true);
-    }
-
-    @Override
-    public CompletionStage<Long> addTemp(String tmpKey, List<String> scoreMemberPairs, long ttlMillis) {
-        return CompletableFuture.failedFuture(new UnsupportedOperationException("服务单测不重建排行"));
-    }
-
-    @Override
-    public CompletionStage<Long> swap(SwapPlan plan) {
-        return CompletableFuture.failedFuture(new UnsupportedOperationException("服务单测不重建排行"));
-    }
-
-    @Override
-    public CompletionStage<Long> delete(List<String> keys) {
-        return CompletableFuture.completedFuture(0L);
-    }
-
-    /** 直接放一条（不经锁），给读路径的用例造数据。 */
+    /** 直接放一条，给读路径的用例造数据。 */
     synchronized void put(String key, long guildId, long score) {
         zsets.computeIfAbsent(key, k -> new HashMap<>()).put(Long.toUnsignedString(guildId), (double) score);
     }

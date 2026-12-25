@@ -10,9 +10,9 @@ import java.sql.Statement;
  * {@code ${game.namespace:game}}，部署只覆盖 host / port，deploy-ci-spec §2.2），期望库名缺省就是命名空间。偏离规格（库名另取）的存量部署
  * 只能经应急开关显式给出期望库名：服务进程 {@code game.mysql.expect-database}，命令行工具 {@code --expect-database} / {@code -expect-database}。
  *
- * <p>用错命名空间时 Redis 键 / Kafka 名字与库会分属两个部署：服务会把 player 行、{@code owner_epoch} 围栏、运维表写进另一个部署的库；回灌会在别的部署的
- * SCENE_GUID 池里占 worker、发出的号可能与目标库里已有的号相撞；assetopfix 会失效错误的缓存键；PasswordAdmin 会给另一个游戏的账号设口令。
- * 使用者：game-discovery 的 {@code NamespaceDatabaseVerifier}（全部连库的服务进程）、AuditFallbackReplay、assetopfix、PasswordAdmin。只依赖 java.sql。
+ * <p>用错命名空间时 Redis 键 / Kafka 名字与库会分属两个部署：服务会把 player 行、{@code owner_epoch} 围栏、运维表写进另一个部署的库；
+ * assetopfix 会失效错误的缓存键；PasswordAdmin 会给另一个游戏的账号设口令。
+ * 使用者：game-discovery 的 {@code NamespaceDatabaseVerifier}（全部连库的服务进程）、assetopfix、PasswordAdmin。只依赖 java.sql。
  *
  * <p>报错文本只含命名空间、DATABASE()、期望值与应急开关的写法，不含 JDBC URL（URL 里可能带口令）。
  */

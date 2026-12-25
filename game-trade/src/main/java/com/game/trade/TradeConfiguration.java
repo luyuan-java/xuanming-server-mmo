@@ -11,6 +11,7 @@ import com.game.contract.MessageIdRegistry;
 import com.game.discovery.NodeIdLease;
 import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
+import com.game.discovery.zone.MergedZoneCache;
 import com.game.trade.admin.TradeAdminAuthFilter;
 import com.game.trade.dispatch.TradeDispatcher;
 import com.game.trade.dispatch.TradeWorkerPool;
@@ -37,7 +38,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.DependsOn;
@@ -49,7 +53,7 @@ import org.springframework.context.annotation.DependsOn;
  * <ol>
  *   <li>校验 {@code game.trade.*}（{@link TradeProperties}：scope 必填且合法、页长、预算）与 {@code GAME_DUBBO_SECRET}（{@link #dubboCallAuth}）；
  *       聚宝斋不读配置表，没有配表校验这一步；</li>
- *   <li>game-pbmysql 建表 / 只扩不缩地同步 {@code trade_listing}、{@code trade_favorite}（{@link #tradeTables}；基线 ensureSchema，trade.go:166-170）；</li>
+ *   <li>只读核对全部表（{@link #tradeTables}；建表用同一个包带 {@code --migrate}）；</li>
  *   <li>数据库版本与会话参数检查（{@link #tradeSchemaReady}；Java 增项：MySQL 8.0+ / TiDB、会话 RC、STRICT_TRANS_TABLES）；</li>
  *   <li>listing_id 雪花租约（{@code NodeTypes.TRADE}，作用域 0）——{@link #tradeIdLease}。<b>申领失败拒启</b>（Q5 / T13；基线首段号段领不到只告警，
  *       trade.go:175-177）；</li>
@@ -72,12 +76,10 @@ public class TradeConfiguration {
     static final int LISTING_ID_LEASE_SCOPE = 0;
     static final Duration LEASE_TTL = Duration.ofSeconds(15);
     static final Duration DRAIN_TIMEOUT = Duration.ofSeconds(10);
-    /** 结构同步连接的 socket 超时（咨询锁最多等 30 s，再加 DDL）。 */
-    static final Duration SCHEMA_SYNC_NETWORK_TIMEOUT = Duration.ofMinutes(2);
     /** 启动期会话参数检查的语句超时。 */
     static final Duration STARTUP_CHECK_TIMEOUT = Duration.ofSeconds(5);
 
-    /** 建表与会话检查通过的标记；依赖它的 bean 一定排在两者之后。 */
+    /** 表结构与会话检查通过的标记；依赖它的 bean 一定排在两者之后。 */
     public record SchemaReady(TradeStartupChecks.Session session) {
     }
 
@@ -97,24 +99,22 @@ public class TradeConfiguration {
         return DubboCallAuth.requireFromEnvValue(System.getenv(DubboCallAuth.SECRET_ENV));
     }
 
-    // ================================================================ 启动第 2–3 步：建表与会话检查
+    // ================================================================ 启动第 2–3 步：表结构与会话检查
 
     /**
-     * 第 2 步：两张表经 game-pbmysql 建表 / 只扩不缩地同步（一条自动提交的连接，整轮持咨询锁）；结构漂移即启动失败，由人工迁移。
+     * 第 2 步：全部表只读核对，不建表；与声明不一致即启动失败。
      * {@code props} 与 {@code dubboCallAuth} 参数只为保证「配置与密钥校验通过之后才碰库」。
      */
     @Bean
-    public PbMysql tradeTables(DataSource dataSource, TradeProperties props, DubboCallAuth dubboCallAuth) throws SQLException {
-        PbMysql db = TradeTables.sync(dataSource, SCHEMA_SYNC_NETWORK_TIMEOUT);
-        log.info("聚宝斋表已同步: {}", TradeTables.NAMES);
-        return db;
+    public PbMysql tradeTables(DataSource dataSource, TradeProperties props, DubboCallAuth dubboCallAuth) {
+        return TradeTables.sync(dataSource);
     }
 
     /** 第 3 步：数据库版本下限与连接会话参数（RC、STRICT_TRANS_TABLES；锁等待不是 2 s 只告警）。 */
     @Bean
     public SchemaReady tradeSchemaReady(DataSource dataSource, PbMysql tradeTables) throws SQLException {
         TradeStartupChecks.Session session = TradeStartupChecks.check(dataSource, STARTUP_CHECK_TIMEOUT);
-        log.info("聚宝斋数据库 version={} isolation={} lock_wait={}s 满足要求", session.version(), session.isolation(),
+        log.info("trade database accepted version={} isolation={} lock_wait={}s", session.version(), session.isolation(),
                 session.lockWaitTimeoutSeconds());
         return new SchemaReady(session);
     }
@@ -135,21 +135,23 @@ public class TradeConfiguration {
 
     /**
      * 雪花 worker 租约（{@code NodeTypes.TRADE}，作用域 0，worker ∈ [1, {@value Snowflake#MAX_WORKER}]）。申领失败（号段全被占、Redis 不可达）抛异常 → 拒启
-     * （Q5）。租约无效（丢失，或续期滞后超过 2/3 TTL）期间 {@link ListingIds} 拒绝发号，播种回 in-band 1003（四个只读方法不受影响）；续期滞后恢复后
-     * 自动恢复，丢失则需重启。
+     * （Q5）。租约无效（Redis 中断、续期滞后超过 2/3 TTL，或已丢失）期间 {@link ListingIds} 拒绝发号，播种回 in-band 1003（四个只读方法不受影响）；
+     * Redis 恢复后续上原号，自动恢复。号被别的实例占走才算丢失，存活探针随即失败，由 K8s 换一个进程重新占号。
      */
     @Bean(destroyMethod = "close")
     public NodeIdLease tradeIdLease(RedissonClient redis, RedisKeys keys,
                                     @Qualifier("tradeLeaseScheduler") ScheduledExecutorService tradeLeaseScheduler,
-                                    SchemaReady tradeSchemaReady) {
-        return NodeIdLease.acquire(redis, keys, tradeLeaseScheduler, NodeTypes.TRADE, LISTING_ID_LEASE_SCOPE, 1, Snowflake.MAX_WORKER,
-                UUID.randomUUID().toString(), LEASE_TTL,
-                () -> log.error("trade 雪花 worker 租约丢失：停止发 listing_id（播种一律 in-band 1003），需要重启本进程"));
+                                    SchemaReady tradeSchemaReady, ApplicationEventPublisher events) {
+        return NodeIdLease.acquireRecoverable(redis, keys, tradeLeaseScheduler, NodeTypes.TRADE, LISTING_ID_LEASE_SCOPE, 1,
+                Snowflake.MAX_WORKER, UUID.randomUUID().toString(), LEASE_TTL, () -> {
+                    log.error("listing_id worker taken by another instance: listings answer in-band 1003 until this process is restarted");
+                    AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);
+                });
     }
 
     @Bean
     public ListingIds listingIds(NodeIdLease tradeIdLease) {
-        log.info("trade 雪花 worker={}（listing_id）", tradeIdLease.nodeId());
+        log.info("listing_id snowflake worker={}", tradeIdLease.nodeId());
         return new ListingIds(new Snowflake(tradeIdLease.nodeId()), tradeIdLease::isValid);
     }
 
@@ -167,10 +169,17 @@ public class TradeConfiguration {
         return new PlayerHomeZones(dataSource, Duration.ofMillis(TradeLimits.HOME_ZONE_LOOKUP_TIMEOUT_MS));
     }
 
+    /** 商品记的是上架时的原始区，合服不改写，读的时候才解析；映射读不到就起不来（同基线 trade.go 的 LoadMergedZones）。 */
+    @Bean(destroyMethod = "close")
+    public MergedZoneCache mergedZoneCache(DataSource dataSource, MeterRegistry meterRegistry) {
+        return new MergedZoneCache(dataSource, meterRegistry);
+    }
+
     @Bean
-    public JubaozhaiService jubaozhaiService(ListingStore store, HomeZones tradeHomeZones, TradeMetrics metrics,
-                                             TradeProperties props) {
-        return new JubaozhaiService(store, tradeHomeZones, metrics, props.market().settings(), System::currentTimeMillis);
+    public JubaozhaiService jubaozhaiService(ListingStore store, HomeZones tradeHomeZones, MergedZoneCache mergedZoneCache,
+                                             TradeMetrics metrics, TradeProperties props) {
+        return new JubaozhaiService(store, tradeHomeZones, mergedZoneCache::current, metrics, props.market().settings(),
+                System::currentTimeMillis);
     }
 
     /** dev 播种（T5 / T12：运行模式读 {@code game.run-mode}，认 development / local / testing 等别名；不认识的值按 prod 并告警）。 */
@@ -178,7 +187,7 @@ public class TradeConfiguration {
     public SeedListingService seedListingService(ListingStore store, HomeZones tradeHomeZones, ListingIds listingIds,
                                                  TradeMetrics metrics, @Value("${game.run-mode:prod}") String runMode) {
         if (!RunMode.isRecognized(runMode)) {
-            log.warn("game.run-mode（GAME_RUN_MODE）取值不认识，按 prod 运行（播种接口回 403）: '{}'", runMode);
+            log.warn("game.run-mode (GAME_RUN_MODE) is not recognized, running as prod (listing seeding answers 403): '{}'", runMode);
         }
         return new SeedListingService(store, tradeHomeZones, listingIds::nextId, metrics, RunMode.parse(runMode),
                 System::currentTimeMillis);
@@ -214,9 +223,10 @@ public class TradeConfiguration {
                                 textGuard.getIfAvailable(), seeds.runMode())))
                 .withReadOnlyOwnerCheck(com.game.common.player.PlayerSessionAuthority.readOnlyChecker(dataSource, 2));
         MarketSettings market = props.market().settings();
-        log.info("trade 接管的消息号={} 市场范围={} 页长={}/{} 页码上限={} 收藏上限={} 请求预算={} 播种={}（运行模式 {}） 库={} 用户={}",
+        log.info("trade ready message_ids={} market_scope={} page_size={}/{} max_page={} max_favorites={} request_budget={} seeding={}"
+                        + " run_mode={} database={} user={}",
                 dispatcher.clientMessageIds(), props.market().scope(), market.defaultPageSize(), market.maxPageSize(),
-                market.maxPage(), market.maxFavoritesPerPlayer(), props.requestBudget(), seeds.enabled() ? "开放" : "关闭（403）",
+                market.maxPage(), market.maxFavoritesPerPlayer(), props.requestBudget(), seeds.enabled() ? "open" : "closed(403)",
                 seeds.runMode(), databaseOf(dataSource), userOf(dataSource));
         return dispatcher;
     }
@@ -228,7 +238,8 @@ public class TradeConfiguration {
     public FilterRegistrationBean<TradeAdminAuthFilter> tradeAdminAuthFilter(TradeMetrics metrics) {
         TradeAdminAuthFilter filter = new TradeAdminAuthFilter(System.getenv(TradeAdminAuthFilter.TOKEN_ENV), metrics);
         if (!filter.tokenConfigured()) {
-            log.warn("运维令牌 {} 未配置：管理端口 /admin/**（含播种接口）一律 503", TradeAdminAuthFilter.TOKEN_ENV);
+            log.warn("admin token {} is not configured: /admin/** on the management port, listing seeding included, answers 503",
+                    TradeAdminAuthFilter.TOKEN_ENV);
         }
         FilterRegistrationBean<TradeAdminAuthFilter> registration = new FilterRegistrationBean<>(filter);
         registration.addUrlPatterns("/admin/*");
@@ -243,7 +254,7 @@ public class TradeConfiguration {
     /** 启动横幅里的库：连接串去掉查询参数（参数里可能带口令）。 */
     static String databaseOf(DataSource dataSource) {
         if (!(dataSource instanceof DruidDataSource druid) || druid.getUrl() == null) {
-            return "<未知>";
+            return "<unknown>";
         }
         String url = druid.getUrl();
         int query = url.indexOf('?');
@@ -251,6 +262,6 @@ public class TradeConfiguration {
     }
 
     private static String userOf(DataSource dataSource) {
-        return dataSource instanceof DruidDataSource druid && druid.getUsername() != null ? druid.getUsername() : "<未知>";
+        return dataSource instanceof DruidDataSource druid && druid.getUsername() != null ? druid.getUsername() : "<unknown>";
     }
 }

@@ -27,7 +27,7 @@ import java.util.stream.Stream;
 /**
  * 把 mmorpg（C++/Go 版）里两版共享的契约同步进本仓库。
  *
- * <p>两版共享的只有客户端契约（mmorpg AGENTS.md §12）：proto 源、消息号 / 事件号注册表、配置表 schema 与表数据。
+ * <p>两版共享的只有客户端契约（mmorpg AGENTS.md §12）：proto 源、消息号 / 事件号注册表、配置表 schema 与表数据，以及战斗奖励档。
  * 这些文件在本仓库里是<b>派生物</b>，不许手改，只能用本工具重新同步。
  *
  * <ul>
@@ -46,6 +46,7 @@ import java.util.stream.Stream;
  *   <li>具名行 id 常量（Excel 的 constants_name 列，不进 .pb）：取导表器产出的 C++ 常量头文件，
  *       生成 {@code com.game.table.TableConstants}。</li>
  *   <li>表数据 {@code generated/tables/*.pb} + {@code manifest.json}（行数与 sha256，运行时据此校验）+ {@code tip_text.json}。</li>
+ *   <li>PVE 奖励档 {@code bin/etc/battle_rewards.json}（game-battle 打进 jar 的缺省值）：玩家打赢能拿多少由它定，两版必须一样。</li>
  * </ul>
  *
  * <p>文本产物一律写 LF 行尾、文件按相对路径字符串排序，跨平台同步结果逐字节一致（SOURCE.properties 里的 sha256 才稳定）。
@@ -82,15 +83,18 @@ public final class ContractSync {
     private static final String TABLE_CONSTANTS_OUT = "game-table/src/main/java/com/game/table/TableConstants.java";
     private static final String TIP_FAULTS_SOURCE = "generated/code/java/tip/TipFaults.java";
     private static final String TIP_FAULTS_OUT = "game-table/src/main/java/com/game/table/tip/TipFaults.java";
+    private static final String BATTLE_REWARDS_OUT = "game-battle/src/main/resources/battle_rewards.json";
     private static final String TABLE_DATA_OUT = "config-data/tables";
     private static final String NAVIGATION_OUT = "config-data/navmesh/current_maps";
+    /** 副本与镜像场景的 Detour 网格：源目录 {@code data/scene_nav_bin} 下直接存放的 {@code *.bin}。 */
+    private static final String MESH_OUT = "config-data/navmesh/mset";
     private static final String SOURCE_INFO_OUT = "contract/SOURCE.properties";
     private static final List<String> MANAGED = List.of(PROTO_OUT, REGISTRY_OUT, TABLE_PROTO_OUT, TABLE_CONSTANTS_OUT,
-            TIP_FAULTS_OUT, TABLE_DATA_OUT, SOURCE_INFO_OUT);
+            TIP_FAULTS_OUT, BATTLE_REWARDS_OUT, TABLE_DATA_OUT, SOURCE_INFO_OUT);
     private static final List<String> MAP_MANAGED = List.of(TABLE_DATA_OUT + "/basescene.pb",
             TABLE_DATA_OUT + "/world.pb",
             TABLE_DATA_OUT + "/mysterymerchantspot.pb",
-            TABLE_DATA_OUT + "/manifest.json", NAVIGATION_OUT, SOURCE_INFO_OUT);
+            TABLE_DATA_OUT + "/manifest.json", NAVIGATION_OUT, MESH_OUT, SOURCE_INFO_OUT);
 
     private ContractSync() {
     }
@@ -155,6 +159,7 @@ public final class ContractSync {
                 String mapsCommit = opts.containsKey("maps-commit") ? opts.get("maps-commit") : gitHead(mapsSource);
                 syncCurrentMaps(mapsSource, scratch, mapsCommit, info);
                 managed.add(NAVIGATION_OUT);
+                managed.add(MESH_OUT);
             }
             if (opts.containsKey("check")) {
                 List<String> diffs = compare(scratch, repo, managed);
@@ -202,6 +207,7 @@ public final class ContractSync {
         // battle-engine 启动即读它，缺了不能悄悄跳过（CI 稀疏检出漏了这个目录时，--check 会报「多余」而不是给出可用的期望）。
         copyText(source.resolve("cpp/libs/services/battle/constants/retired_skill_ids.inc"),
                 registryOut.resolve("retired_skill_ids.txt"));
+        copyText(source.resolve("bin/etc/battle_rewards.json"), out.resolve(BATTLE_REWARDS_OUT));
         Path tableDataOut = out.resolve(TABLE_DATA_OUT);
         int tableDataCount = syncTableData(source.resolve("generated/tables"), tableDataOut);
         String manifest = readText(tableDataOut.resolve("manifest.json"));
@@ -291,6 +297,15 @@ public final class ContractSync {
                 Files.createDirectories(target.getParent());
                 Files.copy(navigationSource.resolve(map).resolve(name), target);
                 info.put("maps." + map + "." + name + ".sha256", sha256(target));
+            }
+        }
+        Path meshOut = out.resolve(MESH_OUT);
+        cleanDir(meshOut);
+        try (var meshes = Files.list(source.resolve("data/scene_nav_bin"))) {
+            for (Path mesh : meshes.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".bin")).toList()) {
+                Path target = meshOut.resolve(mesh.getFileName().toString());
+                Files.copy(mesh, target);
+                info.put("maps.mset." + target.getFileName() + ".sha256", sha256(target));
             }
         }
         info.put("maps.source.commit", commit);
@@ -894,10 +909,10 @@ public final class ContractSync {
         return files;
     }
 
-    /** 比对时容忍工作树的 CRLF（git autocrlf 检出）；.pb 按原字节。 */
+    /** 比对时容忍工作树的 CRLF（git autocrlf 检出）；.pb 与 .bin 按原字节。 */
     private static byte[] normalized(Path file) throws IOException {
         byte[] bytes = Files.readAllBytes(file);
-        if (file.toString().endsWith(".pb")) {
+        if (file.toString().endsWith(".pb") || file.toString().endsWith(".bin")) {
             return bytes;
         }
         return new String(bytes, StandardCharsets.UTF_8).replace("\r\n", "\n").getBytes(StandardCharsets.UTF_8);

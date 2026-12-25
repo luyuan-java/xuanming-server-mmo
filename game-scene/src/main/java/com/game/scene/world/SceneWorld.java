@@ -13,6 +13,7 @@ import com.game.api.proto.WorldChannel;
 import com.game.api.proto.ZoneRedirect;
 import com.game.proto.common.base.RoleAdmissionIdentity;
 import com.game.discovery.location.PlayerLocationDirectory;
+import com.game.discovery.presence.HostedRoles;
 import com.game.player.store.PlayerStore.HandOffMode;
 import com.game.player.store.state.PlayerState;
 import com.game.proto.ActorCreateS2C;
@@ -28,12 +29,14 @@ import com.game.proto.SceneInfoComp;
 import com.game.proto.SceneInfoS2C;
 import com.game.proto.SelfActorStateFlagsS2C;
 import com.game.proto.TravelToZoneResponse;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.metrics.SceneMetrics.BattleGate;
 import com.game.scene.metrics.SceneMetrics.ActorMoveDelivery;
 import com.game.scene.metrics.SceneMetrics.BroadcastKind;
 import com.game.scene.metrics.SceneMetrics.ChannelPlanApply;
 import com.game.scene.metrics.SceneMetrics.ChannelRelocation;
+import com.game.scene.metrics.SceneMetrics.HostedRoleEvent;
 import com.game.scene.metrics.SceneMetrics.InstanceEvent;
 import com.game.scene.metrics.SceneMetrics.InstanceKind;
 import com.game.scene.metrics.SceneMetrics.MirrorRequest;
@@ -44,6 +47,7 @@ import com.game.scene.metrics.SceneMetrics.TeleportReason;
 import com.game.scene.metrics.SceneMetrics.TeleportResult;
 import com.game.scene.metrics.SceneMetrics.TeleportSettle;
 import com.game.scene.metrics.SceneMetrics.SwitchResolve;
+import com.game.scene.metrics.SceneMetrics.TeamFollowEvent;
 import com.game.scene.metrics.SceneMetrics.TransferEnter;
 import com.game.scene.metrics.SceneMetrics.TransferReason;
 import com.game.scene.metrics.SceneMetrics.TransferResult;
@@ -51,6 +55,7 @@ import com.game.scene.metrics.SceneMetrics.TravelPlacement;
 import com.game.scene.metrics.SceneMetrics.TravelRequest;
 import com.game.scene.metrics.SceneMetrics.TravelResolve;
 import com.game.scene.player.PlayerLevels;
+import com.game.scene.skill.SkillService;
 import com.game.scene.team.TeamFollow;
 import com.game.scene.world.PlayerRepository.HandOffOutcome;
 import com.game.scene.world.PlayerRepository.LoadResult;
@@ -63,6 +68,7 @@ import com.game.table.CommonErrorTip;
 import com.game.table.CrossServerErrorTip;
 import com.game.table.LoginErrorTip;
 import com.game.table.SceneErrorTip;
+import com.game.table.tip.TipFaults;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -72,6 +78,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -121,7 +128,8 @@ import org.slf4j.LoggerFactory;
  *       没进成的进场（失败、取消、链路断开时还在加载）只释放（{@link PlayerRepository#release}），
  *       否则那份归属要等租约过期才能再被夺取；</li>
  *   <li>login 发来接管请求（{@link #onTakeoverRequested}，别的会话要进这个角色）：持有该 epoch 的实例写回释放，
- *       并通知 gate 把旧会话踢下线（23 {2017}）；</li>
+ *       并通知 gate 把旧会话踢下线（23 {2017}）。来的几乎都是他本人，所以旁人的画面替他留几秒（{@link Departed}）：
+ *       回到原处就沿用原实体号、旁人什么也不用收，没回来才发 51；</li>
  *   <li>续约报告失去归属（{@link #onOwnershipLost}）：实例的写回只会被围栏拒掉，立即移除（不写回）并踢掉会话。</li>
  *   <li>周期存盘（{@link #saveDuePlayers}，每秒一次）：{@code player_id} 对周期取模等于当前槽号的玩家到期，每人每周期恰好一次；
  *       与上次确认落库的快照相同就跳过（基线脏比较快路径），不同才提交在线存盘（{@link PlayerRepository#saveProgress}，不释放归属）。
@@ -232,7 +240,7 @@ public final class SceneWorld {
     private final Map<Long, ScenePlayer> playersByEntity = new HashMap<>();
     /** 关键进度存盘撞到已有在途写时记下待补存标记，等当前写回调完成后立即补发，不丢关键进度。 */
     private final java.util.Set<Long> pendingKeyProgressSaves = new java.util.HashSet<>();
-    /** 提交绑定审计发件箱暂存器（可选装配：存档确认后放行、围栏拒绝/夺权丢弃）。 */
+    /** 审计流水与快照请求的队列，随存档同一事务落库；没接审计的装配为 null。 */
     private com.game.scene.audit.PlayerAuditOutboxBuffer auditOutboxBuffer;
 
     public SceneWorld withAuditOutboxBuffer(com.game.scene.audit.PlayerAuditOutboxBuffer buffer) {
@@ -258,6 +266,7 @@ public final class SceneWorld {
 
     /** 帧内视野变化的复用缓冲（只在 {@link #step()} 里用）。 */
     private final ViewChanges viewChanges = new ViewChanges();
+    private final AoiLoadMonitor aoiLoad = new AoiLoadMonitor();
     private boolean acceptingEnters = true;
     private NodeEvacuation nodeEvacuation;
     private List<WorldChannel> latestChannelPlan = List.of();
@@ -286,36 +295,29 @@ public final class SceneWorld {
      * 也不随链路断开 / 停服清掉（由待落点写完的回调裁决，{@link #onPlacementWritten}）。
      */
     private final Map<SessionKey, TransferTombstone> transferTombstones = new HashMap<>();
+    /** 旁人的画面替让出归属的人留多久。login 第一轮让出退避合计 1.5 秒，正常的重连、顶号、换 gate 都在这之内回来。 */
+    static final long DEPARTED_PICTURE_NANOS = TimeUnit.SECONDS.toNanos(5);
+    /**
+     * 刚让出归属、旁人的客户端还显示着的人。{@code picture} 是他们看到的样子；{@code watchers} 是还显示着他的人，谁离开这个场景就随手划掉。
+     */
+    private record Departed(ScenePlayer actor, ActorCreateS2C picture, Set<ScenePlayer> watchers, long expiresAtNanos) { }
+    private final Map<Long, Departed> departed = new HashMap<>();
     /** 本机已切线、共享冷却仍在途：按玩家保留，重连重建实体也不能在写入前再手动选线。只由逻辑线程访问。 */
     private record ChannelCooldownWrite(long token, long deadlineNanos) { }
     /** 服务器驱动组队跟随协调器（单逻辑线程独占）。 */
-    private final com.game.scene.team.TeamFollowCoordinator teamFollowCoordinator = new com.game.scene.team.TeamFollowCoordinator();
+    private final com.game.scene.team.TeamFollowCoordinator teamFollowCoordinator;
+    private SkillService skills;
     /** 可选挂机月卡服务（加载/存盘提交/托管心跳同步 Redis 投影）。 */
     private com.game.scene.afkpass.AfkPassService afkPassService;
     /** 断线 25s 保留与挂机月卡离线托管开关（生产 SceneNode 默认开启；存量单测默认关闭以免改动旧断线即移出预期）。 */
     private boolean connectionLostHoldEnabled;
-    /** 可选异步挂机月卡探针（读 {@code player:afk_pass:{id}}；未配置时直读内存存档值）。 */
-    private ConnectionLostHold.AfkPassProbe afkPassProbe;
-    /** 离线托管搬迁、有界重试与在场心跳/归位控制器（默认空操作）。 */
-    private HostedPlacementController hostedPlacementController = HostedPlacementController.noop();
-    /** 本节点所属 zone 与节点持有者标识（写入托管归位信息与在场心跳）。 */
-    private int localZoneId;
-    private String holderNodeLabel = "";
+    private HostedPlacements hostedPlacements = HostedPlacements.NONE;
+    /** 已请目标节点收下、还没回话的托管角色数：回话之前不能关掉承担后续释放的存储池。 */
+    private int hostedPlacementsInFlight;
 
-    public SceneWorld withAfkPassProbe(ConnectionLostHold.AfkPassProbe probe) {
-        this.afkPassProbe = probe;
+    public SceneWorld withHostedPlacements(HostedPlacements hostedPlacements) {
+        this.hostedPlacements = Objects.requireNonNull(hostedPlacements, "hostedPlacements");
         return this;
-    }
-
-    public SceneWorld withHostedPlacement(HostedPlacementController controller, int localZoneId, String holderNodeLabel) {
-        this.hostedPlacementController = controller == null ? HostedPlacementController.noop() : controller;
-        this.localZoneId = localZoneId;
-        this.holderNodeLabel = holderNodeLabel == null ? "" : holderNodeLabel;
-        return this;
-    }
-
-    public HostedPlacementController hostedPlacementController() {
-        return hostedPlacementController;
     }
 
     public long nanoTime() {
@@ -334,6 +336,12 @@ public final class SceneWorld {
 
     public com.game.scene.team.TeamFollowCoordinator teamFollowCoordinator() {
         return teamFollowCoordinator;
+    }
+
+    /** 挂上实时技能：每个场景步离开「战斗」、组队跟随进出「跟随」都经它（不挂则没有行为状态，纯核心单测用）。 */
+    public void attachSkills(SkillService skills) {
+        this.skills = skills;
+        teamFollowCoordinator.attachSkills(skills);
     }
 
     /** 场景逻辑线程归属守卫（生产 SceneNode 绑定为 logic::inEventLoop；单测默认放行）。 */
@@ -367,7 +375,7 @@ public final class SceneWorld {
 
     private PlayerSyncDigests syncDigests = PlayerSyncDigests.UNAVAILABLE;
     private java.util.function.IntSupplier activeSeasonSupplier = () -> 0;
-    private java.util.function.BooleanSupplier craftUnlockGateSupplier = () -> false;
+    private java.util.function.BooleanSupplier craftUnlockGateSupplier = () -> true;
 
     public SceneWorld withSyncDigests(PlayerSyncDigests syncDigests) {
         this.syncDigests = syncDigests == null ? PlayerSyncDigests.UNAVAILABLE : syncDigests;
@@ -382,12 +390,23 @@ public final class SceneWorld {
     }
 
     public SceneWorld withCraftUnlockGate(java.util.function.BooleanSupplier supplier) {
-        this.craftUnlockGateSupplier = supplier == null ? () -> false : supplier;
+        this.craftUnlockGateSupplier = supplier == null ? () -> true : supplier;
         return this;
     }
 
     public boolean isCraftUnlockGateEnabled() {
         return craftUnlockGateSupplier.getAsBoolean();
+    }
+
+    private java.util.function.Consumer<ScenePlayer> wakeAssetsOnEntered = p -> {};
+    private java.util.function.Consumer<ScenePlayer> wakeAssetsOnUnfrozen = p -> {};
+
+    /** 进场完成、战斗解冻之后各唤醒一次帮会 / 交易的资产重投（{@code AssetWakePublisher}）；不设 = 不唤醒，只走退避。 */
+    public SceneWorld withAssetWakes(java.util.function.Consumer<ScenePlayer> onEntered,
+                                     java.util.function.Consumer<ScenePlayer> onBattleFreezeCleared) {
+        this.wakeAssetsOnEntered = Objects.requireNonNull(onEntered, "onEntered");
+        this.wakeAssetsOnUnfrozen = Objects.requireNonNull(onBattleFreezeCleared, "onBattleFreezeCleared");
+        return this;
     }
 
     /** 进场景战斗恢复后的扩展钩子（用于起步首宠绛铃一次性发放等场景逻辑线程后置动作）。 */
@@ -518,6 +537,7 @@ public final class SceneWorld {
         this.idGenerator = idGenerator;
         this.clock = clock;
         this.metrics = metrics;
+        this.teamFollowCoordinator = new com.game.scene.team.TeamFollowCoordinator(metrics);
     }
 
     // ------------------------------------------------------------------ 场景
@@ -692,6 +712,7 @@ public final class SceneWorld {
             if (scene.isWorldChannel() && !planned.contains(scene.sceneId()) && !scene.draining()) {
                 scene.setDraining(true);
                 drained++;
+                metrics.channelPlanApply(ChannelPlanApply.ORPHAN_DRAINED);
                 log.info("计划里没有本地场景，转为排空 scene_id={} scene_config_id={} 在场={}",
                         Long.toUnsignedString(scene.sceneId()), scene.configId(), scene.playerCount());
             }
@@ -738,6 +759,15 @@ public final class SceneWorld {
         return null;
     }
 
+    /** 每次推进排空最多搬走多少人（主仓 scene-node-ownership-reconcile.md：每轮每节点 200 名住户）；空场景不占这个数。 */
+    static final int MAX_DRAIN_RESIDENTS_PER_ROUND = 200;
+    private int maxDrainResidentsPerRound = MAX_DRAIN_RESIDENTS_PER_ROUND;
+
+    /** 只给测试调小。 */
+    void setMaxDrainResidentsPerRound(int maxResidents) {
+        maxDrainResidentsPerRound = maxResidents;
+    }
+
     /**
      * 推进一次排空（scene-channels-spec §4.10.3）：排空中的场景里每个在场玩家按「本节点同图承载中频道里人数最少的（并列取 scene_id 无符号小的）
      * → 本节点默认大世界（World 第一行）承载中频道里人数最少的 → 原地不动（计 blocked，下次再试）」改派，经 {@link #switchScene}：
@@ -753,17 +783,6 @@ public final class SceneWorld {
      *
      * @return 本次销毁的场景数
      */
-    /** 节点归属对账排空单轮住户限速（对齐主仓 scene-node-ownership-reconcile.md：每轮每节点 200 名住户，空场景不限）。 */
-    public static final int DEFAULT_MAX_DRAIN_RESIDENTS_PER_ROUND = 200;
-    private int maxDrainResidentsPerRound = DEFAULT_MAX_DRAIN_RESIDENTS_PER_ROUND;
-
-    public void setMaxDrainResidentsPerRound(int maxResidents) {
-        if (maxResidents < 1) {
-            throw new IllegalArgumentException("每轮排空住户限速须 >= 1: " + maxResidents);
-        }
-        this.maxDrainResidentsPerRound = maxResidents;
-    }
-
     public int drainStep() {
         long now = clock.nanoTime();
         // 计划排空过半预算进入自疏散：把尚未排空的本节点场景（含副本/实例）一并置入排空
@@ -839,20 +858,13 @@ public final class SceneWorld {
             if (player.scene() != from || relocationSwitchInFlight(player) || player.inBattle()) {
                 continue;
             }
-            // 断线保留 / 离线托管中的角色在排空/缩容时的分流：
-            // 1) 普通 25s 未确认月卡保留：直接存盘退出（不搬迁、不踢线）；
-            // 2) 已确认月卡离线托管：走同一条改派路径（托管落点），不存盘下线、不推客户端踢线。
-            ConnectionLostHold.State hold = player.connectionLostHold();
-            if (hold != null) {
-                long nowMs = clock.epochMillis();
-                long nowSec = Math.floorDiv(nowMs, 1000L);
-                if (!ConnectionLostHold.isHosting(hold.hostingStarted(), hold.afkPass(), hold.afkPassExpiresAtSec(),
-                        nowSec, player.minorPlayDeadlineMs(), nowMs)) {
-                    removePlayer(player, true);
-                    locations.disconnected(player);
-                    moved++;
-                    continue;
-                }
+            // 断线保留中的人存盘退出，不替他搬；离线托管中的照常改派，由目标节点接着托管
+            if (player.connectionLostHold() != null && !player.offlineHosted(clock.epochMillis())) {
+                endHosting(player);
+                removePlayer(player, true);
+                locations.disconnected(player);
+                moved++;
+                continue;
             }
             long now = clock.nanoTime();
             int wanted = relocationConfigId(from);
@@ -1546,11 +1558,6 @@ public final class SceneWorld {
         return scenes.get(sceneId);
     }
 
-    /** 43：普通请求保持原有零 IO 路径；显式请求目录或世界地图总览时异步读取，失败仍推一条 31。 */
-    void requestSceneInfo(ScenePlayer player, boolean withDirectory) {
-        requestSceneInfo(player, withDirectory, false);
-    }
-
     /** 253 落地恢复版本摘要：异步读共享 Redis，回调复核玩家仍在本节点同会话同代次后推 254。 */
     void requestSyncDigest(ScenePlayer player) {
         long playerId = player.playerId();
@@ -1566,6 +1573,7 @@ public final class SceneWorld {
         });
     }
 
+    /** 43：普通请求保持原有零 IO 路径；显式请求目录或世界地图总览时异步读取，失败仍推一条 31。 */
     void requestSceneInfo(ScenePlayer player, boolean withDirectory, boolean withOverview) {
         Scene source = player.scene();
         SceneInfoS2C.Builder info = SceneInfoS2C.newBuilder().addSceneInfo(source.info());
@@ -1669,8 +1677,9 @@ public final class SceneWorld {
     public void onPlayerEnter(long linkId, PlayerEnter enter) {
         boolean hostedPlacement = enter.getHostedPlacement();
         long playerId = enter.getPlayerId();
+        // 托管落点没有 gate 链路：用负的链路号占位，真实链路号都是正的
         SessionKey key = hostedPlacement
-                ? new SessionKey(-1L - (playerId & 0x7FFF_FFFFL), enter.getSessionId())
+                ? new SessionKey(-1L - (playerId & Long.MAX_VALUE), enter.getSessionId())
                 : new SessionKey(linkId, enter.getSessionId());
         SessionKey lostSessionForHosted = hostedPlacement && enter.getSessionId() != 0
                 ? new SessionKey(linkId, enter.getSessionId()) : null;
@@ -1709,33 +1718,9 @@ public final class SceneWorld {
         if(finalizing.containsKey(new FinalKey(playerId,epoch)) || tradeDrains.containsKey(new FinalKey(playerId,epoch))) {
             failEnter(pending,"该归属代已开始最终退出，禁止同代复活");return;
         }
-        // 同归属代重连接回断线保留 / 离线托管中的实体（免读库，保持在场位置、队形与战斗态）
-        ScenePlayer held = playersById.get(playerId);
-        if (held != null && held.connectionLostHold() != null && held.ownerEpoch() == epoch) {
-            if (hostedPlacement) {
-                // 实体已在本节点托管中：幂等忽略重复托管落点，不打扰在场实体
-                return;
-            }
-            if (!ConnectionLostHold.isNewLoginIdentity(held.connectionLostHold().lostSession(),
-                    held.loginGeneration(), key, enter.getLoginGeneration())) {
-                // 同一次登录的重复进场（相同会话号且登录代次不大于原代次）：不离场、不重发入场通知、不摘保留
-                log.debug("忽略同一次登录的重复进场，保持断线保留 player={} session={} login_gen={}",
-                        Long.toUnsignedString(playerId), key, enter.getLoginGeneration());
-                return;
-            }
-            if (original != null && held.admission() != null && !original.equals(held.admission())) {
-                failEnter(pending, "同一持有代的准入原件冲突");
-                return;
-            }
-            PendingEnter replaced = pendingEnters.remove(key);
-            if (replaced != null && (replaced.playerId() != playerId || replaced.ownerEpoch() != epoch)) {
-                releaseClaim(replaced);
-            }
-            held.setMinorPlayDeadlineMs(enter.getMinorPlayDeadlineMs());
-            if (enter.getLoginGeneration() != 0L) {
-                held.setLoginGeneration(enter.getLoginGeneration());
-            }
-            resumeConnectionLostHold(held, key);
+        ScenePlayer present = playersById.get(playerId);
+        if (hostedPlacement && present != null && present.ownerEpoch() == epoch) {
+            // 重复的托管落点：他已经在这里了，不管是还托管着还是已经重连
             return;
         }
         PendingEnter replaced = pendingEnters.put(key, pending);
@@ -1764,7 +1749,7 @@ public final class SceneWorld {
             if(tradeDrains.containsKey(key) && result instanceof LoadResult.Found found
                     && found.data().ownerEpoch()==key.epoch() && !finalizing.containsKey(key)
                     && (playersById.get(key.playerId())==null || playersById.get(key.playerId()).ownerEpoch()!=key.epoch())) {
-                beginFinalExitSnapshot(found.data().asPersisted());
+                beginFinalExitSnapshot(found.data().asPersisted(), SaveAudit.NONE);
             }
             finishPlayerLoaded(pending,result);
         }
@@ -1840,10 +1825,12 @@ public final class SceneWorld {
             }
         }
 
+        // 刚从本节点让出归属的人回来了：沿用原来的实体号
+        Departed left = departed.get(playerId);
         // actor 发号可能因时钟回拨失败：在移除旧实例或修改 AOI 前拒入并释放本次归属。
         final long actorEntity;
         try {
-            actorEntity = nextId();
+            actorEntity = left != null ? left.actor().entity() : nextId();
         } catch (RuntimeException e) {
             log.error("玩家 actor 发号失败 player={}", playerId, e);
             failEnter(pending, "玩家 actor 发号失败");
@@ -1860,9 +1847,10 @@ public final class SceneWorld {
 
         int savedConfigId = data.sceneConfigId();
         Vec3 savedPosition = data.position();
-        int level = PlayerLevels.clampStored(data.level());
-        if (level != data.level()) {
-            log.warn("存档等级超出上限，压回 {} player={} 存档等级={}", level, playerId, Integer.toUnsignedLong(data.level()));
+        int level = data.level();   // 原样带着、原样存回；玩法读 PlayerLevels.effective
+        if (level < 0 || level > PlayerLevels.MAX_LEVEL) {
+            log.warn("[PlayerLoad] metric=level_above_cap player_id={} stored_level={} cap={}; stored level carried as-is, capped level is effective",
+                    Long.toUnsignedString(playerId), Integer.toUnsignedString(level), PlayerLevels.MAX_LEVEL);
         }
         PlayerState state = data.state();
         String appearanceId = data.appearanceId();
@@ -1871,6 +1859,7 @@ public final class SceneWorld {
         long afkPassExpiresAt = data.afkPassExpiresAt();
         long afkPassLastReqId = data.afkPassLastReqId();
         List<Integer> skills = tables.initialSkills(data.classId());
+        boolean carriesPrevious = false;
         if (previous != null) {
             // 本节点上还挂着这个玩家的旧实例，而库里的归属已经被这次进场夺走——只会发生在旧实例失去归属之后
             // （续约失败、租约过期被强制夺权，续约检测还没来得及移除它）。它的 epoch 已过期，写回只会被围栏拒绝，所以不写。
@@ -1888,6 +1877,7 @@ public final class SceneWorld {
                 renamedMs = previous.renamedMs();
                 afkPassExpiresAt = previous.afkPassExpiresAt();
                 afkPassLastReqId = previous.toSave().afkPassLastReqId();
+                carriesPrevious = true;
                 // 持久技能已包含在 previous.persistentState()；只补本职业种子。
             } else {
                 // 期间别的节点夺过归属并写过库（或旧实例上次存盘结局不明）：库里那份才是权威，沿用旧内存会把别人已落库的改动
@@ -1895,15 +1885,22 @@ public final class SceneWorld {
                 log.warn("接管旧实例时库里的数据已不是它最近一次落库的样子，以库为准 player={} 旧epoch={} 新epoch={}",
                         playerId, previous.ownerEpoch(), epoch);
             }
-            removePlayer(previous, false);
+            // 沿用旧内存时，它还没落库的改动由新实例接着存，对应的审计记录也留给新实例
+            removePlayer(previous, false, carriesPrevious, false);
             if (previous.session() != null && !previous.session().equals(key)) {
                 kick(previous, KICKED_BY_ANOTHER, "被新的进场接管（旧实例已失去归属）");
             }
         }
+        if (!carriesPrevious) {
+            discardAudit(playerId);
+        }
 
+        // 让出时就站在这里的不重新落位：网格投影会动末位小数，旁人就得换一次人
+        boolean backInPlace = left != null && left.actor().scene() == scene && savedConfigId == scene.configId()
+                && left.actor().position().equals(savedPosition);
+        Vec3 enterAt = backInPlace ? savedPosition : resolveEnterPosition(scene.configId(), savedConfigId, savedPosition);
         ScenePlayer player = new ScenePlayer(playerId, actorEntity, pending.hostedPlacement() ? null : key, epoch, data.classId(),
-                data.gender(), data.appearanceId(), level, skills,
-                resolveEnterPosition(scene.configId(), savedConfigId, savedPosition), state, clock.nanoTime(), tables.classSkills());
+                data.gender(), data.appearanceId(), level, skills, enterAt, state, clock.nanoTime(), tables.classSkills());
         if (!java.util.Objects.equals(appearanceId, data.appearanceId())) {
             player.setPermanentAppearanceId(appearanceId);
         }
@@ -1912,8 +1909,7 @@ public final class SceneWorld {
         player.restoreAfkPass(afkPassExpiresAt, afkPassLastReqId);
         player.setMinorPlayDeadlineMs(pending.minorPlayDeadlineMs());
         player.setLoginGeneration(pending.loginGeneration());
-        player.setHostedPlacement(pending.hostedPlacement());
-        if (pending.admission() != null) player.bindAdmission(pending.admission());
+        if (pending.admission() != null) player.bindAdmission(pending.admission(), pending.account());
         if (previous != null && previous.ownerEpoch() == epoch) {
             player.continueLocationSeq(previous.locationSeq());
             // 顶号/同 epoch 进场会重建实例；旧快照的 SQL 仍在途，必须把唯一写槽交给新实例。
@@ -1939,11 +1935,17 @@ public final class SceneWorld {
             playersBySession.put(key, player);
         }
         playersByEntity.put(player.entity(), player);
-        enterScene(player, scene);
+        enterScene(player, scene, departed.remove(playerId));
         if (!pending.hostedPlacement()) {
             sink.enterResult(key.linkId(), key.sessionId(), playerId, epoch, 0);
         }
         locations.entered(player);
+        if (!pending.hostedPlacement()) {
+            // 有客户端进来，离线托管就结束了：收获简报还开着就在这里封，不看本节点有没有保留可接（托管中节点停了、归属被接管的都没有）。
+            // 不封的话它永远不弹，还会并进下一次托管（主仓 player-connection-lost-hold.md §4.1）
+            com.game.scene.afkpass.AfkPassService.onHostingEnded(
+                    this, player, Math.floorDiv(clock.epochMillis(), 1000L), true);
+        }
         if (transfer || pending.hostedPlacement()) {
             // 交出进场 / 托管落点：不是新登录，不拍 LOGIN 快照，立即单独续约一次把归属余量拉回来
             if (transfer) {
@@ -1966,7 +1968,6 @@ public final class SceneWorld {
             afkPassService.onPlayerLoaded(player);
         }
         syncAccountStage1Tradable(player, clock.epochMillis());
-        teamFollowCoordinator.resendStateAfterEntry(this, player);
         teamFollow.onEnteredScene(this, player);
         // 进场恢复（scene-battle-spec §7.8）：组队跟随之后（同基线组队 3.5 步在战斗 6 步之前）；同 epoch 接替旧实例时沿用它的冻结
         battle.onEntered(this, player, previous != null && previous.ownerEpoch() == epoch ? previous : null);
@@ -1976,6 +1977,11 @@ public final class SceneWorld {
         }
         // 收件箱落地拉取（mmorpg 设计 §7.3 第 1 条）：战斗进场恢复之后；同 epoch 接替旧实例时沿用它的运行时（不算新落地）
         inbox.onEntered(this, player, previous != null && previous.ownerEpoch() == epoch ? previous : null);
+        wakeAssetsOnEntered.accept(player);
+        if (auditOutboxBuffer != null && auditOutboxBuffer.hasPending(playerId)) {
+            // 进场快照随存档提交：玩法数据没变也立刻存一笔，不等周期存盘
+            requestKeyProgressSave(player);
+        }
     }
 
     /** 两份写回内容相同（不比 owner_epoch：库里的 epoch 已被这次进场夺权改掉）。 */
@@ -2004,24 +2010,36 @@ public final class SceneWorld {
     /**
      * 放进场景并当场发进场下行。基线进场落位会置 Transform 脏位、之后发一条不带 entity_id 的 66；
      * 这里不置：21 / 47 已经带了位置，那条 66 对客户端没有新信息（scene 契约文档 §7.4「可以不发」）。
+     *
+     * @param left 他几秒前从本节点让出归属时留下的画面，没有为 null。回到原处、样子没变，接着看得见他的人什么也不收；
+     *             别的还显示着旧画面的人先收 51
      */
-    private void enterScene(ScenePlayer player, Scene scene) {
+    private void enterScene(ScenePlayer player, Scene scene, Departed left) {
         player.setScene(scene);
         player.markActive(frame);
-        ViewIndex.Entered entered = scene.add(player);
+        ActorCreateS2C self = player.toActorCreate();
+        boolean unchanged = left != null && left.actor().scene() == scene && left.picture().equals(self);
+        ViewIndex.Entered entered = unchanged ? scene.add(player, left.watchers()) : scene.add(player);
         noteOccupancy(scene);
         publishPopulation(scene.configId());
         metrics.aoiEntered(entered.seen().size() + entered.seers().size());
         emitViewChanges(entered.displaced());
+        List<ScenePlayer> newSeers = new ArrayList<>(entered.seers());
+        if (left != null) {
+            if (unchanged) {
+                newSeers.removeAll(left.watchers());
+                left.watchers().removeAll(entered.seers());
+            }
+            broadcast(left.watchers(), destroyMessage(left.actor()));
+        }
         // 66 的新观察者补发保持原样；客户端可见初态另由 21 / 47 的朝向与 135 的速度提供。
         for (ScenePlayer seen : entered.seen()) {
             seen.markFullStateForNewWatcher();
         }
-        if (!entered.seers().isEmpty()) {
+        if (!newSeers.isEmpty()) {
             player.markFullStateForNewWatcher();
         }
 
-        ActorCreateS2C self = player.toActorCreate();
         sendTo(player, push(ids.notifyEnterScene(), EnterSceneS2C.newBuilder().setSceneInfo(scene.info()).build()));
         resendSelfStateFlagsAfterEntry(player);
         sendTo(player, push(ids.notifyActorCreate(), self));
@@ -2029,7 +2047,18 @@ public final class SceneWorld {
             sendTo(player, push(ids.notifyActorListCreate(), actorList(entered.seen())));
             catchUpMoves(player, entered.seen());
         }
-        broadcast(entered.seers(), push(ids.notifyActorCreate(), self));
+        broadcast(newSeers, push(ids.notifyActorCreate(), self));
+    }
+
+    /** 离开所在场景，返回看得见他的人（51 的收件人）。他自己的客户端也不再显示这里的任何人。 */
+    private List<ScenePlayer> leaveScene(ScenePlayer player) {
+        Scene scene = player.scene();
+        List<ScenePlayer> watchers = scene.remove(player);
+        departed.values().forEach(left -> left.watchers().remove(player));
+        noteOccupancy(scene);
+        publishPopulation(scene.configId());
+        metrics.aoiLeft(watchers.size());
+        return watchers;
     }
 
     /**
@@ -2037,11 +2066,19 @@ public final class SceneWorld {
      * 此处重置推送基线并在存在非零状态（且未冻结）时立刻单播一次；首次进场全 0 时不发多余包。
      */
     private void resendSelfStateFlagsAfterEntry(ScenePlayer player) {
-        var skillState = player.skillState();
-        skillState.resetSyncedStateBaseline();
+        player.skillState().resetSyncedStateBaseline();
+        syncSelfStateFlagsIfChanged(player);
+    }
+
+    /**
+     * 主角的行为 / 战斗异常状态位图比上次推送变了，就单播一次给本人。冻结中不推，基线也不动：玩家可能已在新节点进场（客户端序号归零），
+     * 迟到的一条会让它丢掉新节点随后的推送；攒下的变化由 {@link #unfreezeInPlace} 补，换到新节点的由进场重推。
+     */
+    public void syncSelfStateFlagsIfChanged(ScenePlayer player) {
         if (player.frozen()) {
             return;
         }
+        var skillState = player.skillState();
         long seq = skillState.nextStateSyncSeqIfChanged();
         if (seq == 0L) {
             return;
@@ -2059,10 +2096,6 @@ public final class SceneWorld {
      * 会让客户端收到两次同一提示。同时释放这次进场夺得的归属（带围栏：它已被更新的夺权取代时什么也不做），
      * 客户端重试进游戏不必等租约过期。交出进场（{@code transfer}）同样处理：gate 据结果推 23 后断开（不回大厅），释放的是交出铸出的 E+1。
      */
-    private void failEnter(SessionKey key, long playerId, long epoch, boolean transfer, String reason) {
-        failEnter(key, playerId, epoch, transfer, false, reason);
-    }
-
     private void failEnter(SessionKey key, long playerId, long epoch, boolean transfer, boolean hostedPlacement, String reason) {
         log.warn("进场失败 player={} session={} epoch={} 交出进场={} 托管落点={} 原因={}",
                 playerId, key, epoch, transfer, hostedPlacement, reason);
@@ -2071,6 +2104,9 @@ public final class SceneWorld {
         }
         if (!hostedPlacement) {
             sink.enterResult(key.linkId(), key.sessionId(), playerId, epoch, ENTER_FAILED);
+        } else if (transfer) {
+            // 源节点已经不管他了，没有客户端会来重试
+            hostedPlacements.recheckSoon(playerId);
         }
         // 原件尚未构造成功的生产请求只有拒绝权，不能凭裸E终结其它准入。
         if (admissions == null) releaseClaim(playerId, epoch);
@@ -2118,11 +2154,7 @@ public final class SceneWorld {
             return;
         }
         PlayerSwitch previousSwitch = player.switching();
-        List<ScenePlayer> oldWatchers = from.remove(player);
-        noteOccupancy(from);
-        publishPopulation(from.configId());
-        metrics.aoiLeft(oldWatchers.size());
-        broadcast(oldWatchers, destroyMessage(player));
+        broadcast(leaveScene(player), destroyMessage(player));
         Vec3 at = target.configId() != from.configId() ? tables.spawnPoint(target.configId()) : player.position();
         if (tables.navigation(target.configId()) != SceneNavigation.NONE) {
             at = resolveEnterPosition(target.configId(), from.configId(), player.position());
@@ -2132,7 +2164,7 @@ public final class SceneWorld {
         player.moveGuard().reset(at, clock.nanoTime());
         player.clearMoveBroadcast();
         voidTeleportSettle(player);
-        enterScene(player, target);
+        enterScene(player, target, null);
         if (previousSwitch != null && previousSwitch.purpose() == PlayerSwitch.Purpose.MIRROR_CREATE
                 && player.switching() == previousSwitch) {
             // 权威落点已提交：旧镜像取号永久作废，后来回到源频道也不能复活；普通换图槽由各自的完成路径收口。
@@ -2141,7 +2173,6 @@ public final class SceneWorld {
         locations.entered(player);
         log.info("玩家换场景 player={} {} -> {}", Long.toUnsignedString(player.playerId()),
                 Long.toUnsignedString(from.sceneId()), Long.toUnsignedString(target.sceneId()));
-        teamFollowCoordinator.resendStateAfterEntry(this, player);
         teamFollow.onEnteredScene(this, player);
     }
 
@@ -2179,6 +2210,29 @@ public final class SceneWorld {
             return false;
         }
         return true;
+    }
+
+    /** 还在世界里的玩家是不是正在离开本节点、因为谁（{@link #departure}）。 */
+    public enum Departure {
+        STAYING,
+        /** 客户端已经走了，实例只等交出结局出来就移除。 */
+        CLIENT_GONE,
+        /** 客户端还在，是服务器在搬他（排空改派），或他正从别处重新进游戏。 */
+        SERVER_MOVING
+    }
+
+    /** 备战用（主仓 turn-based-battle-server.md §23.5）。玩家自己发起的换图算 STAYING，由 {@link #switchInFlight} 判。 */
+    public Departure departure(ScenePlayer player) {
+        if (!switchInFlight(player)) {
+            return Departure.STAYING;
+        }
+        PlayerSwitch sw = player.switching();
+        return switch (sw.pendingAbort()) {
+            case LEAVE -> Departure.CLIENT_GONE;
+            case TAKEOVER -> Departure.SERVER_MOVING;
+            case NONE -> sw.reason() != SwitchReason.EVACUATE ? Departure.STAYING
+                    : player.session() == null ? Departure.CLIENT_GONE : Departure.SERVER_MOVING;
+        };
     }
 
     /**
@@ -2269,7 +2323,7 @@ public final class SceneWorld {
                 if (sw.reason() == SwitchReason.EVACUATE) {
                     evacuationsInFlight.remove(player, sw);
                     retryEvacuationOrUseLocalFallback(player);
-                } else pushTip(player, ENTER_SERVER_BUSY);
+                } else pushSwitchFailure(player, sw, ENTER_SERVER_BUSY);
             }
             case Selection.Refused refused -> {
                 player.setSwitching(null);
@@ -2280,11 +2334,24 @@ public final class SceneWorld {
                 if (sw.reason() == SwitchReason.EVACUATE) {
                     evacuationsInFlight.remove(player, sw);
                     retryEvacuationOrUseLocalFallback(player);
-                } else pushTip(player, ENTER_FAILED);
+                } else pushSwitchFailure(player, sw, switchRefusedTip(refused.tipId()));
             }
             case Selection.Chosen chosen -> onSwitchTargetChosen(player, sw, chosen);
         }
         if (sw.reason() == SwitchReason.EVACUATE) resumeEvacuations();
+    }
+
+    /**
+     * scene-manager 拒绝换图时推给玩家的 tip（主仓 SceneChangeRejectionTip，world-channel-switch.md §3.3）：主动选线的三种拒绝原样给，
+     * 玩家看得到是线不可用、满了还是冷却中；其余他做不了什么，统一 3023。多给一个码要同批改客户端，否则它会等满 75 秒。
+     */
+    private static int switchRefusedTip(int tipId) {
+        return switch (tipId) {
+            case SceneErrorTip.scene_error.kSceneChannelUnavailable_VALUE,
+                 SceneErrorTip.scene_error.kEnterSceneSceneFull_VALUE,
+                 SceneErrorTip.scene_error.kSceneChannelSwitchCooldown_VALUE -> tipId;
+            default -> ENTER_FAILED;
+        };
     }
 
     private void onSwitchTargetChosen(ScenePlayer player, PlayerSwitch sw, Selection.Chosen chosen) {
@@ -2302,7 +2369,7 @@ public final class SceneWorld {
             metrics.switchResolve(SwitchResolve.ERROR);
             log.error("scene-manager 的选目标应答残缺（节点号或场景号为 0），留在原地 player={} 应答={}",
                     Long.toUnsignedString(player.playerId()), chosen);
-            pushTip(player, ENTER_SERVER_BUSY);
+            pushSwitchFailure(player, sw, ENTER_SERVER_BUSY);
             return;
         }
         Scene local = scenes.get(chosen.sceneId());
@@ -2318,7 +2385,7 @@ public final class SceneWorld {
                 metrics.switchResolve(SwitchResolve.REJECTED);
                 log.info("选中的本节点场景在排空，留在原地 player={} scene_id={}", Long.toUnsignedString(player.playerId()),
                         Long.toUnsignedString(local.sceneId()));
-                pushTip(player, ENTER_FAILED);
+                pushSwitchFailure(player, sw, ENTER_FAILED);
                 return;
             }
             metrics.switchResolve(SwitchResolve.LOCAL);
@@ -2345,7 +2412,7 @@ public final class SceneWorld {
             metrics.switchResolve(SwitchResolve.REJECTED);
             log.warn("选目标指向本节点上已不存在的场景，留在原地 player={} scene_id={}",
                     Long.toUnsignedString(player.playerId()), Long.toUnsignedString(chosen.sceneId()));
-            pushTip(player, ENTER_FAILED);
+            pushSwitchFailure(player, sw, ENTER_FAILED);
             return;
         }
         // 选目标期间迟到的战斗确认只阻止跨节点交出；同节点换场保持既有语义，战斗冻结随人走。
@@ -2355,11 +2422,18 @@ public final class SceneWorld {
             if (sw.reason() == SwitchReason.EVACUATE) {
                 evacuationsInFlight.remove(player, sw);
                 evacuationRetries.failed(player, clock.nanoTime(), crossNode.evacuation());
-            } else pushTip(player, ENTER_FAILED);
+            } else pushSwitchFailure(player, sw, ENTER_FAILED);
             return;
         }
         metrics.switchResolve(SwitchResolve.REMOTE);
         freeze(player, sw, chosen);
+    }
+
+    /** 换图没成的提示；服务器自己发起的（组队跟随、托管回主城）不打扰玩家，日志已经记了。 */
+    private void pushSwitchFailure(ScenePlayer player, PlayerSwitch sw, int tipId) {
+        if (!sw.silentOnFailure()) {
+            pushTip(player, tipId);
+        }
     }
 
     /**
@@ -2374,7 +2448,7 @@ public final class SceneWorld {
         log.info("跨节点换图：冻结并提交交出 player={} token={} epoch={} → node={} scene_id={} scene_config_id={}",
                 Long.toUnsignedString(player.playerId()), sw.token(), player.ownerEpoch(), target.sceneNodeId(),
                 Long.toUnsignedString(target.sceneId()), target.sceneConfigId());
-        repository.handOff(snapshot, outcome -> onHandOffDone(player, sw, outcome));
+        repository.handOff(snapshot, auditFor(snapshot), HandOffMode.HOLD, outcome -> onHandOffDone(player, sw, outcome));
     }
 
     /** 冻结前停下（旁人当场收到零速 133，下一个同步帧仍收到 66）并拍冻结快照；跨节点换图与跨 zone 传送共用。 */
@@ -2455,6 +2529,10 @@ public final class SceneWorld {
                     sw.reason());
             return;
         }
+        if (auditOutboxBuffer != null) {
+            // 冻结前排着的审计记录已随交出事务落库，冻结期间不产生新的
+            auditOutboxBuffer.committed(playerId, Long.MAX_VALUE);
+        }
         if (!player.toSave().equals(sw.snapshot())) {
             // 冻结快照已经落库、内存却在冻结期间被改过：改动随实例移除而丢失。说明有入口漏了冻结闸（§5.9 事后检测），应恒为 0
             metrics.postFreezeMutation();
@@ -2472,6 +2550,7 @@ public final class SceneWorld {
             }
             case TAKEOVER -> {
                 finishTransfer(player, sw, TransferResult.TAKEN_OVER);
+                endHosting(player);
                 removePlayer(player, false);
                 releaseHandedOff(sw, playerId, newEpoch);
                 kick(player, KICKED_BY_ANOTHER, "冻结中数据归属被新的进游戏接管（交出已提交，不发帧）");
@@ -2509,67 +2588,86 @@ public final class SceneWorld {
         }
     }
 
+    public boolean hostsScene(long sceneId) {
+        return scenes.containsKey(sceneId);
+    }
+
     /**
-     * 服务端发起的跨节点组队跟随（在线队员走同条跨节点交接链，离线托管队员走托管落点；失败只记日志、绝不推客户端错提示）。
-     * 普通 25s 未确认挂机月卡的断线保留禁止跨节点换图。
+     * 组队跟随去别的节点上队长所在的场景实例：和玩家自己换图一样请 scene-manager 选（它会查满员、排空并预占位置）。
+     * 没成只记日志，下次检查再来。
+     *
+     * @return 已经在请 scene-manager 选
      */
-    public boolean followLeaderCrossNode(ScenePlayer player, int targetNodeId, long targetSceneId, int targetSceneConfigId) {
-        if (player == null || playersById.get(player.playerId()) != player
-                || switchInFlight(player) || player.inBattle()
-                || targetNodeId == 0 || targetSceneId == 0) {
+    public boolean followLeaderTo(ScenePlayer player, long targetSceneId, int targetSceneConfigId) {
+        if (playersById.get(player.playerId()) != player || targetSceneId == 0 || switchInFlight(player) || player.inBattle()
+                || player.connectionLostHold() != null && !player.offlineHosted(clock.epochMillis()) || !crossNode.enabled()) {
             return false;
         }
-        ConnectionLostHold.State hold = player.connectionLostHold();
-        if (hold != null) {
-            long nowMs = clock.epochMillis();
-            long nowSec = Math.floorDiv(nowMs, 1000L);
-            if (!ConnectionLostHold.isHosting(hold.hostingStarted(), hold.afkPass(), hold.afkPassExpiresAtSec(),
-                    nowSec, player.minorPlayDeadlineMs(), nowMs)) {
-                return false;
-            }
-            if (!hostedPlacementController.hasDispatcher()) {
-                return false;
-            }
-        } else if (player.session() == null) {
-            return false;
-        }
-        if (scenes.containsKey(targetSceneId)) {
-            Scene local = scenes.get(targetSceneId);
-            if (local == null || local.draining() || local == player.scene()) {
-                return false;
-            }
-            switchScene(player, local);
-            return true;
-        }
-        PlayerSwitch sw = PlayerSwitch.teamFollow(++switchTokens, targetSceneId, targetSceneConfigId,
+        selectServerDrivenTarget(player, targetSceneId, targetSceneConfigId);
+        return true;
+    }
+
+    /** 服务器替玩家发起的换图：与 63 走同一条链路，不占玩家的手动换线冷却，失败不提示。 */
+    private void selectServerDrivenTarget(ScenePlayer player, long sceneId, int sceneConfigId) {
+        Scene source = player.scene();
+        PlayerSwitch sw = PlayerSwitch.teamFollow(++switchTokens, sceneId, sceneConfigId,
                 clock.nanoTime() + crossNode.resolveTimeout().toNanos() + RESOLVE_SLOT_GRACE_NANOS);
         player.setSwitching(sw);
-        freeze(player, sw, new RemoteSwitchTargets.Selection.Chosen(targetNodeId, targetSceneId, targetSceneConfigId));
-        return true;
+        crossNode.targets().select(player.playerId(), source.sceneId(),
+                new RemoteSwitchTargets.Request(sceneId, sceneConfigId, 0, nodeEvacuating(), sw.reason(), false),
+                selection -> onSwitchTargetSelected(player, source, sw, selection));
+    }
+
+    /**
+     * 离线托管的角色已交出：没有 gate 可以改绑，直接请目标节点按新的一代收下他。没收下就在这里释放；没等到回话的不能释放，
+     * 目标可能已经用上这一代了，等租约到期。两种都请归位对账早点来看他，本节点不重试。
+     */
+    private void placeHosted(ScenePlayer player, PlayerSwitch sw, long newEpoch) {
+        long playerId = player.playerId();
+        SessionKey lostSession = player.connectionLostHold().lostSession();
+        player.setSwitching(null);
+        removePlayer(player, false);
+        finishTransfer(player, sw, TransferResult.HANDED_OFF);
+        recordHosting(player, newEpoch);
+        PlayerEnter enter = PlayerEnter.newBuilder()
+                .setSessionId(lostSession == null ? 0 : lostSession.sessionId())
+                .setPlayerId(playerId)
+                .setSceneId(sw.targetSceneId())
+                .setOwnerEpoch(newEpoch)
+                .setTransfer(true)
+                .setAccount(player.account())
+                .setOwnerRevision(player.admission() == null ? 0 : player.admission().getOwnerRevision())
+                .setLoginGeneration(player.loginGeneration())
+                .setMinorPlayDeadlineMs(player.minorPlayDeadlineMs())
+                .setHostedPlacement(true)
+                .build();
+        hostedPlacementsInFlight++;
+        hostedPlacements.place(sw.targetNodeId(), enter, result -> {
+            hostedPlacementsInFlight--;
+            switch (result) {
+                case ACCEPTED -> metrics.hostedRole(HostedRoleEvent.MOVED);
+                case NOT_TAKEN -> {
+                    metrics.hostedRole(HostedRoleEvent.MOVE_REFUSED);
+                    repository.release(playerId, newEpoch);
+                    locations.disconnected(player);
+                    hostedPlacements.recheckSoon(playerId);
+                }
+                case UNKNOWN -> {
+                    metrics.hostedRole(HostedRoleEvent.MOVE_UNKNOWN);
+                    hostedPlacements.recheckSoon(playerId);
+                }
+            }
+            log.info("Hosted role handed to another node player={} epoch {}->{} node={} scene_id={} result={}",
+                    Long.toUnsignedString(playerId), player.ownerEpoch(), newEpoch, sw.targetNodeId(),
+                    Long.toUnsignedString(sw.targetSceneId()), result);
+        });
     }
 
     private void sendTransfer(ScenePlayer player, PlayerSwitch sw, long newEpoch) {
         long playerId = player.playerId();
         SessionKey session = player.session();
-        ConnectionLostHold.State hold = player.connectionLostHold();
-        if (session == null && hold != null) {
-            // 离线托管角色（跨场景跟随 / 节点排空 / 频道缩容）：不发 gate 改绑、绝不推踢线，改走服务端托管落点与源端 5s/20s 有界重试
-            player.setSwitching(null);
-            removePlayer(player, false);
-            int lostSessionId = hold.lostSession() == null ? 0 : hold.lostSession().sessionId();
-            long ownerRev = player.admission() != null ? player.admission().getOwnerRevision() : 0L;
-            HostedPlacementController.PlacementRequest req = new HostedPlacementController.PlacementRequest(
-                    playerId, sw.targetNodeId(), sw.targetSceneId(), sw.targetConfigId(),
-                    newEpoch, player.loginGeneration(), lostSessionId, ownerRev, player.minorPlayDeadlineMs(), "");
-            finishTransfer(player, sw, TransferResult.HANDED_OFF);
-            if (!holderNodeLabel.isEmpty()) {
-                hostedPlacementController.homingSink().renewPresence(playerId, holderNodeLabel,
-                        ConnectionLostHold.HOSTED_PRESENCE_TTL_SECONDS);
-            }
-            hostedPlacementController.sendFromSource(req, id -> playersById.get(id) == null, clock.nanoTime());
-            log.info("离线托管角色已交出并发起托管落点 player={} epoch {}→{} → node={} scene_id={}",
-                    Long.toUnsignedString(playerId), player.ownerEpoch(), newEpoch, sw.targetNodeId(),
-                    Long.toUnsignedString(sw.targetSceneId()));
+        if (session == null) {
+            placeHosted(player, sw, newEpoch);
             return;
         }
         player.setSwitching(null);
@@ -2623,20 +2721,20 @@ public final class SceneWorld {
                         result);
             }
             case TAKEOVER -> {
+                endHosting(player);
                 removePlayer(player, true);
                 kick(player, KICKED_BY_ANOTHER, "冻结中数据归属被新的进游戏接管（交出没提交，写回并释放）");
             }
             case NONE -> {
                 log.info("交出没提交，原地解冻 player={} token={} 结局={} 用途={}", Long.toUnsignedString(player.playerId()),
                         sw.token(), result, sw.reason());
+                syncSelfStateFlagsIfChanged(player); // 冻结期间变了的状态没推过（例如跟随，冻结后的下一步就被摘掉）
                 // 跨 zone 传送推 3027（基线跨 zone 兜底码），跨节点换图推 3023；服务端跨节点跟随失败只记日志不推错提示
                 if (sw.reason() == SwitchReason.EVACUATE) {
                     evacuationRetries.failed(player, clock.nanoTime(), crossNode.evacuation());
                 } else if (!sw.silentOnFailure()) {
                     pushTip(player, sw.reason() == SwitchReason.TRAVEL ? TRAVEL_FAILED : ENTER_FAILED);
                 }
-                // 若此前因本玩家（队长）交接在途解散了队形，交接作废回原地后立刻唤醒原随从重新接回
-                teamFollowCoordinator.notifyLeaderOutcome(this, player.playerId());
                 // 冻结期间到达的确认只续了锁、没挂冻结，到达的结算被延后，销账回来也没 forget 账本（scene-battle-spec §7.7、§7.10、§7.12）：
                 // 原地解冻后重跑一次完整的进场恢复（第 1 步起，不是只补「锁步骤」；同规格 §7.8 末段、§10.5，D34）。期间 recovery = PENDING：
                 // 备战 1006、结算 DEFERRED，读失败由 reaper 重试
@@ -2757,7 +2855,22 @@ public final class SceneWorld {
 
     /** 给本人推 23 {@code TipInfoMessage{tip}}（异步换图的结局，应答早已回过）。 */
     private void pushTip(ScenePlayer player, int tipId) {
+        observeTip("SceneClientPlayerCommon", "SendTipToClient", tipId);
         sendTo(player, push(ids.sendTipToClient(), SceneMessageIds.tip(tipId)));
+    }
+
+    /**
+     * 回给玩家的 tip 码做故障定性（mmorpg {@code docs/design/tip-code-axis.md} §2.13，与 Go 的 serverbase 同一口径）：Tip.xlsx 标了
+     * fault 的码打稳定事件名 {@code rpc_inband_fault} 并计数，业务拒绝与 0 什么都不做。应答由 {@link PlayerCall#reply}、
+     * {@link DeferredReply#reply} 与分发处的拒绝调，推送由 {@link #pushTip} 调。热关停回的 1003 是运维主动关的，不经这里；
+     * 派发前丢弃的 1003 回执（{@code replyNotDispatched}）是「没执行」，与 C++ 版一样不算。
+     */
+    void observeTip(String service, String method, int tipId) {
+        if (TipFaults.isFault(tipId)) {
+            String label = service + "/" + method;
+            log.error("rpc_inband_fault method={} code={}", label, tipId);
+            metrics.inbandFault(label, tipId);
+        }
     }
 
     // ------------------------------------------------------------------ 跨 zone 传送（批次 5.4，zone-travel-spec §5.5）
@@ -3009,7 +3122,7 @@ public final class SceneWorld {
                 Long.toUnsignedString(player.playerId()), sw.token(), player.ownerEpoch(),
                 Integer.toUnsignedString(sw.toZoneId()), Integer.toUnsignedString(chosen.redirect().getGateNodeId()),
                 chosen.sceneConfigId());
-        repository.handOff(snapshot, HandOffMode.RELEASE, outcome -> onHandOffDone(player, sw, outcome));
+        repository.handOff(snapshot, auditFor(snapshot), HandOffMode.RELEASE, outcome -> onHandOffDone(player, sw, outcome));
     }
 
     /**
@@ -3166,7 +3279,7 @@ public final class SceneWorld {
             return;
         }
         SceneNavigation navigation = tables.navigation(player.scene().configId());
-        SceneNavigation.Move move = navigation.trace(player.position(), admitted.get());
+        SceneNavigation.Move move = navigation.traceReported(player.position(), admitted.get());
         Vec3 accepted = move.position();
         player.moveGuard().correctAnchor(accepted);
         player.scene().relocate(player, accepted);
@@ -3197,7 +3310,7 @@ public final class SceneWorld {
     // ------------------------------------------------------------------ 同场景瞬移
 
     /**
-     * 逻辑线程上同步瞬移；step 期间禁止调用，以免改动帧正在遍历的兴趣集合。
+     * 逻辑线程上同步瞬移；step 期间除组队跟随那一段之外禁止调用，以免改动帧正在遍历的兴趣集合。
      * facing 为 null 表示保持原朝向（Java 管理口扩展）。旧图保持世界范围校验；
      * 矩形版本化导航及隔离节庆图仅允许在已加载导航的同一可达域内落位，归队不能自动连通独立平台。
      */
@@ -3216,7 +3329,7 @@ public final class SceneWorld {
             SceneNavigation navigation = tables.navigation(configId);
             CurrentMapNavigation grid = navigation instanceof CurrentMapNavigation current ? current : null;
             if (grid != null && grid.requiresConnectedTeleport()) {
-                if (grid == null || Math.abs(target.z()) > 0.2 || !grid.sameConnectedDomain(player.position(), target)) {
+                if (Math.abs(target.z()) > 0.2 || !grid.sameConnectedDomain(player.position(), target)) {
                     rejected = TeleportResult.INVALID_TARGET;
                 } else {
                     // 与该图普通移动一致，权威落点使用平面高度；不改变旧图的高度规则。
@@ -3294,31 +3407,12 @@ public final class SceneWorld {
         return applyTeamMembership(player, teamId, epoch, false);
     }
 
-    private int defaultMainCityConfigId;
-
-    public SceneWorld withDefaultMainCityConfigId(int configId) {
-        this.defaultMainCityConfigId = Math.max(0, configId);
-        return this;
-    }
-
     /** 离线托管角色离队/被踢/解散时按偏好自动回到默认主城安全区（战中延迟至战斗解冻后生效）。 */
     public boolean tryAutoReturnHostedPlayerToMainCity(ScenePlayer player) {
         if (player == null || playerById(player.playerId()) != player) {
             return false;
         }
-        if (!player.hostedRecap().getAutoReturnCityOnTeamEnd()) {
-            player.setPendingAutoReturnCity(false);
-            return false;
-        }
-        if (player.session() != null) {
-            player.setPendingAutoReturnCity(false);
-            return false;
-        }
-        ConnectionLostHold.State hold = player.connectionLostHold();
-        long nowMs = clock.epochMillis();
-        long nowSec = Math.floorDiv(nowMs, 1000L);
-        if (hold == null || !ConnectionLostHold.isHosting(hold.hostingStarted(), hold.afkPass(),
-                hold.afkPassExpiresAtSec(), nowSec, player.minorPlayDeadlineMs(), nowMs)) {
+        if (!player.hostedRecap().getAutoReturnCityOnTeamEnd() || !player.offlineHosted(clock.epochMillis())) {
             player.setPendingAutoReturnCity(false);
             return false;
         }
@@ -3331,46 +3425,23 @@ public final class SceneWorld {
         if (player.frozen() || switchInFlight(player)) {
             return false;
         }
-        int targetConfId = resolveDefaultMainCityConfigId();
-        if (targetConfId == 0 || player.scene() == null || player.scene().configId() == targetConfId) {
-            player.setPendingAutoReturnCity(false);
+        player.setPendingAutoReturnCity(false);
+        // 默认主城是 World 表的第一张地图
+        int targetConfId = defaultWorldConfigId();
+        if (targetConfId == 0 || player.scene().configId() == targetConfId) {
             return false;
         }
-        player.setPendingAutoReturnCity(false);
-        for (Scene candidate : scenes.values()) {
-            if (!candidate.draining() && candidate.configId() == targetConfId) {
-                switchScene(player, candidate);
-                log.info("[PlayerTeam] metric=hosted_auto_return_city mode=local player_id={} target_scene_conf_id={}",
-                        Long.toUnsignedString(player.playerId()), targetConfId);
-                return true;
-            }
+        Scene local = leastLoadedActive(targetConfId, null);
+        if (local != null) {
+            switchScene(player, local);
+        } else if (crossNode.enabled()) {
+            selectServerDrivenTarget(player, 0L, targetConfId);
+        } else {
+            return false;
         }
-        if (crossNode.enabled() && hostedPlacementController.hasDispatcher()) {
-            Scene source = player.scene();
-            PlayerSwitch sw = PlayerSwitch.teamFollow(++switchTokens, 0L, targetConfId,
-                    clock.nanoTime() + crossNode.resolveTimeout().toNanos() + RESOLVE_SLOT_GRACE_NANOS);
-            player.setSwitching(sw);
-            crossNode.targets().select(player.playerId(), source.sceneId(),
-                    new RemoteSwitchTargets.Request(0L, targetConfId, 0, nodeEvacuating(), sw.reason(), false),
-                    selection -> onSwitchTargetSelected(player, source, sw, selection));
-            log.info("[PlayerTeam] metric=hosted_auto_return_city mode=cross_node player_id={} target_scene_conf_id={}",
-                    Long.toUnsignedString(player.playerId()), targetConfId);
-            return true;
-        }
-        return false;
-    }
-
-    private int resolveDefaultMainCityConfigId() {
-        if (defaultMainCityConfigId != 0) {
-            return defaultMainCityConfigId;
-        }
-        int best = 0;
-        for (Scene scene : scenes.values()) {
-            if (!scene.draining() && scene.configId() > 0 && (best == 0 || scene.configId() < best)) {
-                best = scene.configId();
-            }
-        }
-        return best;
+        log.info("[PlayerTeam] metric=hosted_auto_return_city mode={} player_id={} target_scene_conf_id={}",
+                local == null ? "cross_node" : "local", Long.toUnsignedString(player.playerId()), targetConfId);
+        return true;
     }
 
     public boolean applyTeamMembership(ScenePlayer player, long teamId, long epoch, boolean isLeader) {
@@ -3386,6 +3457,12 @@ public final class SceneWorld {
             player.setPendingAutoReturnCity(false);
         }
         return true;
+    }
+
+    /** GM 查实体（主仓 {@code Scene.GmDescribeEntity}）：这名玩家此刻内存里有哪些状态；不在本节点为 null。 */
+    public String describePlayer(long playerId, boolean includeValues) {
+        ScenePlayer player = playerById(playerId);
+        return player == null ? null : PlayerDescription.of(player, includeValues);
     }
 
     /** dev 管理口的逻辑线程入口；找人失败同样计一次请求，不碰 HTTP 线程上的世界状态。 */
@@ -3425,9 +3502,11 @@ public final class SceneWorld {
     // ------------------------------------------------------------------ 帧
 
     /**
-     * 跑一帧（固定步长 {@link MovementRules#STEP_SECONDS}）：兑现 133 → 外推 → 视野刷新（47 / 135 / 64）→ 偶数帧 66 → 帧号 +1。
+     * 跑一帧（固定步长 {@link MovementRules#STEP_SECONDS}）：兑现 133 → 外推 → 组队跟随 → 视野刷新（47 / 135 / 64）→ 偶数帧 66 → 帧号 +1。
      * 由 {@link SceneTicker} 在场景逻辑线程上调用。没有移动、没有脏字段时只是遍历一遍玩家，不新建集合、不发消息。
-     * 指标：整帧、移动兑现与视野变化每帧各一次；属性同步偶数帧一次。帧内禁止瞬移以免改动正在遍历的兴趣集合。
+     * 指标：整帧、移动兑现与视野变化每帧各一次；属性同步偶数帧一次。帧内禁止瞬移以免改动正在遍历的兴趣集合，
+     * 只有组队跟随那一段例外：那时没有人在遍历，它要把掉队的人直接放进槽位。
+     * 整帧耗时另外报给 {@link AoiLoadMonitor}，每秒按压力调一次每人最多显示多少人。
      */
     public void step() {
         assertLogicThread();
@@ -3444,12 +3523,16 @@ public final class SceneWorld {
             for (Scene scene : scenes.values()) {
                 integrate(scene);
             }
+            stepping = false;
             teamFollowCoordinator.tick(this, MovementRules.STEP_SECONDS, frame);
+            stepping = true;
             for (Scene scene : scenes.values()) {
                 scene.refreshViews(viewChanges);
+                scene.tickEngagements(start / 1_000_000L, viewChanges);
                 long emitStart = clock.nanoTime();
                 emitViewChanges();
                 viewBroadcastNanos += clock.nanoTime() - emitStart;
+                leaveFinishedCombat(scene);
             }
             metrics.broadcast(BroadcastKind.VIEW_CHANGES, viewBroadcastNanos);
             if (frame % 2 == 0) {
@@ -3460,9 +3543,33 @@ public final class SceneWorld {
                 metrics.broadcast(BroadcastKind.ATTRIBUTE_SYNC, clock.nanoTime() - syncStart);
             }
             frame++;
-            metrics.tick(clock.nanoTime() - start);
+            long elapsed = clock.nanoTime() - start;
+            metrics.tick(elapsed);
+            if (aoiLoad.observe(elapsed)) {
+                applyServerPressure();
+            }
         } finally {
             stepping = false;
+        }
+    }
+
+    /** 当前压力写进每个场景：容量变了的场景裁表或补回，每个观察者一条列表消息。新建的场景最迟 1 秒后拿到。 */
+    private void applyServerPressure() {
+        int trimmed = 0;
+        for (Scene scene : scenes.values()) {
+            trimmed += scene.applyServerCapacity(aoiLoad.serverCapacity(), viewChanges);
+        }
+        emitViewChanges();
+        metrics.aoiLoad(aoiLoad.utilizationPercent(), aoiLoad.pressurePercent(), trimmed);
+    }
+
+    /** 不在交手、也没有施法在途的离开「战斗」；不离开的话，放过一次实时技能，这次在线期间就再也不能跟随。 */
+    private void leaveFinishedCombat(Scene scene) {
+        if (skills == null) return;
+        for (ScenePlayer player : scene.players()) {
+            if (player.skillState().hasActionState(SkillService.STATE_COMBAT) && !scene.engagements().isEngaged(player)) {
+                skills.leaveFinishedCombat(this, player);
+            }
         }
     }
 
@@ -3515,6 +3622,9 @@ public final class SceneWorld {
      * <p><b>回合制战斗在途（有战斗冻结，备战或战斗中）的玩家整个跳过</b>：不外推、不动速度、不置脏位（基线 {@code MovementSystem::Update} 的
      * {@code exclude<InBattleComp>}：进战时的残留速度会让玩家在战斗中一路飘走，战后位置与客户端画面对不上）。Java 挂冻结时已经停步
      * （{@link #haltForBattle}）、在途的移动上行也不收速度，正常流程里在途玩家的速度恒为 0，这里是纵深防御；解冻后照常外推。
+     *
+     * <p><b>服务器带着走的队员也整个跳过</b>（基线排除 {@code TeamFollowerComp}）：他每帧的位置由组队跟随写，速度只给旁人外推用，
+     * 在这里再推一次就每帧走两遍；他的客户端不上报移动，也不能按挂机停推。
      */
     private void integrate(Scene scene) {
         for (ScenePlayer player : scene.players()) {
@@ -3522,7 +3632,7 @@ public final class SceneWorld {
             if (velocity.isOrigin()) {
                 continue;
             }
-            if (player.inBattle()) {
+            if (player.inBattle() || teamFollowCoordinator.isDriven(player)) {
                 continue;
             }
             if (frame - player.lastActiveFrame() >= MovementRules.AFK_FRAMES) {
@@ -3685,28 +3795,15 @@ public final class SceneWorld {
 
     /**
      * login 请本节点让出 (playerId, ownerEpoch)：别的会话要进这个角色（顶号），或上次离开的写回还没落库。
-     * 持有正是这个 epoch 的实例写回并释放、通知 gate 踢掉它的会话；还在加载中的进场取消并释放。
+     * 持有正是这个 epoch 的实例写回并释放、通知 gate 踢掉它的会话，旁人的画面先替他留着（{@link Departed}）；
+     * 还在加载中的进场取消并释放。
      * 别的 epoch（更旧或更新）一律不动：迟到的接管请求碰不到之后新进场的实例。幂等。
      * 冻结中（交出在途）的实例只记下「被请求让出」，等交出结局：没提交就照这里写回并释放、踢旧会话；已提交就释放 E+1、踢旧会话
      * （login 退避期内重试会再发，那时 E 已释放或 E+1 已释放）。交出提交后对 E+1 的让出请求在源节点什么也碰不到，由目标节点处理。
      */
     public void onTakeoverRequested(long playerId, long ownerEpoch) {
-        onTakeoverRequested(playerId, ownerEpoch, false);
-    }
-
-    /**
-     * 归属接管 / 托管归位探测入口：
-     * {@code keepHeld = true}（对齐主仓托管归位 {@code keep_held}）时，若本节点仍持有该存活实体则绝不打扰也不踢线，
-     * 仅在完全不持有该存活实体时允许清理卡住的加载或让出。
-     */
-    public void onTakeoverRequested(long playerId, long ownerEpoch, boolean keepHeld) {
         ScenePlayer player = playersById.get(playerId);
         if (player != null && player.ownerEpoch() == ownerEpoch) {
-            if (keepHeld) {
-                log.debug("托管归位探测 keep_held=true 命中存活实体，保持不动 player={} epoch={}",
-                        Long.toUnsignedString(playerId), ownerEpoch);
-                return;
-            }
             PlayerSwitch sw = player.switching();
             if (sw != null && sw.phase() == SwitchPhase.FREEZING) {
                 sw.requestTakeover();
@@ -3714,7 +3811,11 @@ public final class SceneWorld {
                         Long.toUnsignedString(playerId), sw.token(), ownerEpoch);
                 return;
             }
-            removePlayer(player, true);
+            endHosting(player);
+            // 旁人接着显示他，先让他们看到他停在哪里
+            haltMotion(player);
+            if (player.moveBroadcastPending()) broadcastMove(player);
+            removePlayer(player, true, false, true);
             kick(player, KICKED_BY_ANOTHER, "数据归属被新的进游戏接管");
             return;
         }
@@ -3897,7 +3998,7 @@ public final class SceneWorld {
 
     /**
      * 立刻为这个玩家提交一次在线存盘（不等周期）：资产通道记账后要尽快落盘、据实回报 durable（基线 SavePlayerToRedis）。
-     * 规则同周期存盘（同一玩家至多一个在途、与落库快照相同就不写、存储积压就不提交），只是不按槽号。
+     * 规则同周期存盘（同一玩家至多一个在途、与落库快照相同且没有待落库的审计记录就不写、存储积压就不提交），只是不按槽号。
      * 冻结中（交出在途）回 {@link SaveRequest#IN_FLIGHT}：那笔交出就是它的写（scene-handoff-spec §5.5）。
      */
     public SaveRequest requestSave(ScenePlayer player) {
@@ -3918,27 +4019,34 @@ public final class SceneWorld {
         metrics.saveStage(SceneMetrics.SaveStage.ASSEMBLE, t1 - t0);
         boolean unchanged = snapshot.equals(player.lastPersisted());
         metrics.saveStage(SceneMetrics.SaveStage.DIRTY_CHECK, clock.nanoTime() - t1);
-        if (unchanged) {
-            if (auditOutboxBuffer != null) {
-                auditOutboxBuffer.flushAllCommitted(player.playerId());
-            }
+        if (unchanged && (auditOutboxBuffer == null || !auditOutboxBuffer.hasPending(player.playerId()))) {
             return SaveRequest.UNCHANGED;
         }
         if (!repository.acceptsProgress()) {
             return SaveRequest.DEFERRED;
         }
-        long auditUpToSeq = auditOutboxBuffer != null
-                ? auditOutboxBuffer.captureBatchForSave(player.playerId()).upToSeq() : 0L;
-        player.setProgressSaveInFlight(true);
-        repository.saveProgress(snapshot, result -> onProgressSaved(player, snapshot, result, auditUpToSeq));
+        writeProgress(player, snapshot);
         return SaveRequest.WRITTEN;
     }
 
-    /** 在线存盘的结局（逻辑线程）。实例可能已经离场（离场不等在途的在线存盘），那就只清在途标记。 */
-    private void onProgressSaved(ScenePlayer player, PlayerSave snapshot, ProgressResult result) {
-        onProgressSaved(player, snapshot, result, 0L);
+    /** 提交一笔在线存盘，这名玩家排着的审计记录随它进同一个事务。 */
+    private void writeProgress(ScenePlayer player, PlayerSave snapshot) {
+        SaveAudit audit = auditFor(snapshot);
+        player.setProgressSaveInFlight(true);
+        repository.saveProgress(snapshot, audit, result -> onProgressSaved(player, snapshot, result, audit.upToSeq()));
     }
 
+    private SaveAudit auditFor(PlayerSave snapshot) {
+        return auditOutboxBuffer == null ? SaveAudit.NONE : auditOutboxBuffer.capture(snapshot);
+    }
+
+    private void discardAudit(long playerId) {
+        if (auditOutboxBuffer != null) {
+            auditOutboxBuffer.discard(playerId);
+        }
+    }
+
+    /** 在线存盘的结局（逻辑线程）。实例可能已经离场（离场不等在途的在线存盘），那就只清在途标记。 */
     private void onProgressSaved(ScenePlayer player, PlayerSave snapshot, ProgressResult result, long auditUpToSeq) {
         player.setProgressSaveInFlight(false);
         ScenePlayer current = playersById.get(player.playerId());
@@ -3950,8 +4058,8 @@ public final class SceneWorld {
         switch (result) {
             case SAVED -> {
                 player.markPersisted(snapshot);
-                if (auditOutboxBuffer != null && auditUpToSeq > 0L) {
-                    auditOutboxBuffer.onSaveCommitted(player.playerId(), auditUpToSeq);
+                if (auditOutboxBuffer != null) {
+                    auditOutboxBuffer.committed(player.playerId(), auditUpToSeq);
                 }
                 if (playersById.get(player.playerId()) == player) {
                     // 快路径销账（scene-battle-spec §7.12，D19）：账本条目此刻已在落库快照里的逐条销账
@@ -3973,9 +4081,6 @@ public final class SceneWorld {
                 log.warn("在线存盘失败，下个周期按最新状态重写 player={} epoch={}", player.playerId(), player.ownerEpoch());
             }
             case FENCED -> {
-                if (auditOutboxBuffer != null) {
-                    auditOutboxBuffer.discardPlayer(player.playerId());
-                }
                 // 归属已被夺走（epoch 变了）或已释放：实例写回只会被拒，按续约发现失去归属处理。离场后才回来的不动。
                 // 冻结中的不踢：冻结前就在途的在线存盘晚于交出提交时当然被拒，交出结局会裁决去留（scene-handoff-spec §5.5）。
                 if (playersById.get(player.playerId()) == player) {
@@ -4014,7 +4119,15 @@ public final class SceneWorld {
      * 交出结局出来后只做收尾（见 {@link #onHandedOff}）。交出结局自己的收尾先摘掉换图状态再移除，不会走到这里的标记。
      */
     private void removePlayer(ScenePlayer player, boolean save) {
-        PlayerSave finalSnapshot=save?beginFinalExit(player):null;
+        removePlayer(player, save, false, false);
+    }
+
+    /**
+     * @param keepAudit   未落库的改动由同一玩家的新实例接着存，审计队列留给它
+     * @param keepPicture 他多半马上回来：不当场发 51，旁人的画面替他留着（{@link Departed}）
+     */
+    private void removePlayer(ScenePlayer player, boolean save, boolean keepAudit, boolean keepPicture) {
+        if (save) beginFinalExit(player);
         PlayerSwitch sw = player.switching();
         evacuationRetries.forget(player);
         if (sw == null || sw.phase() != SwitchPhase.FREEZING) evacuationsInFlight.remove(player);
@@ -4023,33 +4136,35 @@ public final class SceneWorld {
         }
         player.stopMotion();
         teamFollowCoordinator.onPlayerRemoved(this, player);
-        List<ScenePlayer> watchers = player.scene().remove(player);
-        noteOccupancy(player.scene());
+        List<ScenePlayer> watchers = leaveScene(player);
         playersById.remove(player.playerId(), player);
         pendingKeyProgressSaves.remove(player.playerId());
         if (player.session() != null) {
             playersBySession.remove(player.session(), player);
         }
         playersByEntity.remove(player.entity(), player);
-        publishPopulation(player.scene().configId());
-        metrics.aoiLeft(watchers.size());
-        broadcast(watchers, destroyMessage(player));
-        if (finalSnapshot!=null) snapshots.capture(finalSnapshot,PlayerSnapshots.Cause.LOGOUT);
+        if (keepPicture) {
+            departed.put(player.playerId(), new Departed(player, player.toActorCreate(), new LinkedHashSet<>(watchers),
+                    clock.nanoTime() + DEPARTED_PICTURE_NANOS));
+        } else {
+            broadcast(watchers, destroyMessage(player));
+        }
         // 这里只补发此前player_state已确认的资产前缀；TX1接管凭据不提升persistedState。
         if (save) inbox.onLeaving(this, player);
-        else if (auditOutboxBuffer != null) auditOutboxBuffer.discardPlayer(player.playerId());
+        // 最终存档已带走的不在队列里了；还剩下的，对应的改动不会再落库
+        if (!keepAudit) discardAudit(player.playerId());
     }
-
 
     /** 先冻结并建立墓碑，再发SQL/移出索引；持久接管以前保留唯一原快照。 */
-    private PlayerSave beginFinalExit(ScenePlayer player) {
+    private void beginFinalExit(ScenePlayer player) {
         FinalKey key=new FinalKey(player.playerId(),player.ownerEpoch());
-        if(finalizing.containsKey(key)) return null;
+        if(finalizing.containsKey(key)) return;
         player.stopMotion();PlayerSave snapshot=player.toSave();
-        beginFinalExitSnapshot(snapshot);
-        return snapshot;
+        // 离场快照随最终存档提交，先请求再取走整个审计队列
+        snapshots.capture(snapshot,PlayerSnapshots.Cause.LOGOUT);
+        beginFinalExitSnapshot(snapshot,auditOutboxBuffer==null?SaveAudit.NONE:auditOutboxBuffer.take(snapshot));
     }
-    private void beginFinalExitSnapshot(PlayerSave snapshot) {
+    private void beginFinalExitSnapshot(PlayerSave snapshot,SaveAudit audit) {
         FinalKey key=new FinalKey(snapshot.playerId(),snapshot.ownerEpoch());
         if(finalizing.containsKey(key)) return;
         FinalExit exit=new FinalExit(snapshot);
@@ -4061,7 +4176,7 @@ public final class SceneWorld {
                 sink.enterResult(pending.session().linkId(),pending.session().sessionId(),key.playerId(),key.epoch(),ENTER_FAILED);
             }
         }
-        try {repository.saveFinal(snapshot,result->onFinalRegistered(key,exit,result));}
+        try {repository.saveFinal(snapshot,audit,result->onFinalRegistered(key,exit,result));}
         catch(RuntimeException failure) {log.error("最终接管投递异常，冻结快照保留且退出不报成功 epoch={}",key.epoch(),failure);}
     }
     private void onFinalRegistered(FinalKey key,FinalExit expected,PlayerRepository.FinalSaveRegistration result) {
@@ -4112,6 +4227,7 @@ public final class SceneWorld {
         }
         ScenePlayer player=playersById.get(playerId);
         if(player!=null && player.ownerEpoch()==epoch) {
+            endHosting(player);
             removePlayer(player,true);
             kick(player,ENTER_FAILED,"角色寄售排空");
         }
@@ -4139,6 +4255,7 @@ public final class SceneWorld {
      */
     public void battleFreezeCleared(ScenePlayer player) {
         inbox.onBattleFreezeCleared(this, player);
+        wakeAssetsOnUnfrozen.accept(player);
     }
 
     private MessageContent destroyMessage(ScenePlayer player) {
@@ -4186,10 +4303,11 @@ public final class SceneWorld {
         return true;
     }
 
-    /** 包含尚未冲刷的 gate 帧，不能只凭玩家实体已经移出就宣称排空。 */
+    /** 包含尚未冲刷的 gate 帧与还没回话的托管落点，不能只凭玩家实体已经移出就宣称排空。 */
     public boolean nodeEvacuated() {
         return playersById.isEmpty() && pendingEnters.isEmpty() && transfersInFlight == 0
-                && evacuationsInFlight.isEmpty() && travelFramesPending() == 0 && sink.pendingTransferWrites() == 0;
+                && evacuationsInFlight.isEmpty() && hostedPlacementsInFlight == 0
+                && travelFramesPending() == 0 && sink.pendingTransferWrites() == 0;
     }
 
     /** 不再接收新玩家（节点号租约丢失时）：已在场的玩家照常服务直到离开。 */
@@ -4222,6 +4340,7 @@ public final class SceneWorld {
         }
         pendingEnters.clear();
         channelCooldownWrites.clear();
+        departed.clear();
         transferTombstones.values().removeIf(tombstone -> !tombstone.redirectPending());
         List<ScenePlayer> all = List.copyOf(playersById.values());
         for (ScenePlayer player : all) {
@@ -4229,8 +4348,7 @@ public final class SceneWorld {
             if (sw != null && sw.phase() == SwitchPhase.FREEZING) {
                 sw.detach();
             }
-            PlayerSave written=beginFinalExit(player);
-            if(written!=null) snapshots.capture(written,PlayerSnapshots.Cause.LOGOUT);
+            beginFinalExit(player);
             // 同离场路径，只确认此前已落player_state的前缀，不把最终意图登记当资产耐久。
             inbox.onLeaving(this, player);
         }
@@ -4363,15 +4481,13 @@ public final class SceneWorld {
         if (!repository.acceptsProgress()) {
             return;
         }
-        PlayerSave snapshot = player.toSave();
-        long auditUpToSeq = auditOutboxBuffer != null
-                ? auditOutboxBuffer.captureBatchForSave(player.playerId()).upToSeq() : 0L;
-        player.setProgressSaveInFlight(true);
-        repository.saveProgress(snapshot, result -> onProgressSaved(player, snapshot, result, auditUpToSeq));
+        writeProgress(player, player.toSave());
     }
 
     /** 客户端发送 TeamFollowC2S：声明跟随（挂意图并刷新组队检查）或暂离（摘意图并立刻停止驱动）。 */
     void handleTeamFollow(ScenePlayer player, boolean follow) {
+        metrics.teamFollowEvent(follow ? TeamFollowEvent.INTENT_CLIENT_FOLLOW : TeamFollowEvent.INTENT_CLIENT_LEAVE);
+        log.info("[PlayerTeam] metric=team_follow_intent follow={} player_id={}", follow, Long.toUnsignedString(player.playerId()));
         teamFollowCoordinator.setFollowIntent(this, player, follow);
         if (follow) {
             teamFollow.onRefresh(this, player, true);
@@ -4388,6 +4504,12 @@ public final class SceneWorld {
 
     public void relocateTeamFollower(ScenePlayer follower, Vec3 target) {
         follower.scene().relocate(follower, target);
+    }
+
+    /** 不再带着他走，往后由他的客户端自己走：位移校验从此刻的位置算起，带走期间挂着的瞬移落位等待作废。 */
+    public void resumeClientMovement(ScenePlayer follower) {
+        voidTeleportSettle(follower);
+        follower.moveGuard().correctAnchor(follower.position());
     }
 
     public void sendTeamFollowState(ScenePlayer follower, com.game.proto.TeamFollowStateS2C state) {
@@ -4451,131 +4573,82 @@ public final class SceneWorld {
     }
 
     private void enterConnectionLostHold(ScenePlayer player, SessionKey lostSession, boolean triggerKeySave) {
-        long nowSec = Math.floorDiv(clock.epochMillis(), 1000L);
         if (lostSession != null) {
             playersBySession.remove(lostSession, player);
         }
         haltMotion(player);
-        ConnectionLostHold.State hold;
-        if (afkPassProbe != null) {
-            hold = ConnectionLostHold.State.unknown(clock.nanoTime(), lostSession, nowSec);
-            player.enterConnectionLostHold(hold);
-            probeAfkPassAsync(player, hold);
-        } else {
-            hold = new ConnectionLostHold.State(clock.nanoTime(), lostSession, player.afkPassExpiresAt(), nowSec);
-            player.enterConnectionLostHold(hold);
-            activateHostingIfEligible(player, hold, nowSec);
+        ConnectionLostHold.State hold = new ConnectionLostHold.State(clock.nanoTime(), lostSession);
+        player.enterConnectionLostHold(hold);
+        // 月卡只在这一刻看一次：之后才开出来的月卡管下一次断线
+        if (ConnectionLostHold.passCoversHosting(player.afkPassExpiresAt(), player.minorPlayDeadlineMs(), clock.epochMillis())) {
+            startHosting(player, hold);
         }
         if (triggerKeySave) {
             requestKeyProgressSave(player);
         }
         log.info("玩家进入断线保留 player={} hosting={} afk_expires_at={}",
-                Long.toUnsignedString(player.playerId()), hold.hostingStarted(), hold.afkPassExpiresAtSec());
+                Long.toUnsignedString(player.playerId()), hold.hostingStarted(), player.afkPassExpiresAt());
     }
 
-    private void activateHostingIfEligible(ScenePlayer player, ConnectionLostHold.State hold, long nowSec) {
-        long nowMs = clock.epochMillis();
-        if (!hold.hostingStarted()
-                && hold.afkPass() == ConnectionLostHold.AfkPassState.ACTIVE
-                && nowSec + ConnectionLostHold.HOSTING_EXIT_LEAD_SECONDS < hold.afkPassExpiresAtSec()
-                && (player.minorPlayDeadlineMs() <= 0L || nowMs < player.minorPlayDeadlineMs())) {
-            hold.markHostingStarted();
-            com.game.scene.afkpass.AfkPassService.onHostingStarted(this, player, nowSec);
-            recordHostedPresenceAndHoming(player, hold, nowSec);
-            // 2026-11-22 收口：即使尚未拿到 TeamId 快照，也先挂跟随意图并触发兜底检查；仅已确认无队跳过
-            if (!player.teamMembershipKnown() || player.teamId() != 0) {
-                teamFollowCoordinator.setFollowIntent(this, player, true);
+    private void startHosting(ScenePlayer player, ConnectionLostHold.State hold) {
+        long nowSec = Math.floorDiv(clock.epochMillis(), 1000L);
+        hold.startHosting(nowSec);
+        metrics.hostedRole(HostedRoleEvent.STARTED);
+        com.game.scene.afkpass.AfkPassService.onHostingStarted(this, player, nowSec);
+        recordHosting(player, player.ownerEpoch());
+        if (afkPassService != null) {
+            afkPassService.refreshProjection(player);
+        }
+        // 已确认不在队里的没有可跟的人；还没读到组队关系的先挂上意图，读到时立即接到队长身后。
+        // 队长也挂：托管期间队长被转让，刷新到达后他就跟上新队长。
+        if (!player.teamMembershipKnown() || player.teamId() != 0) {
+            metrics.teamFollowEvent(TeamFollowEvent.INTENT_OFFLINE_HOSTING);
+            log.info("[PlayerTeam] metric=team_follow_intent follow=true source=offline_hosting player_id={}",
+                    Long.toUnsignedString(player.playerId()));
+            teamFollowCoordinator.setFollowIntent(this, player, true);
+            if (!teamFollowCoordinator.isDriven(player) && !player.confirmedTeamLeader()) {
                 teamFollow.onRefresh(this, player, true);
             }
         }
     }
 
-    private void recordHostedPresenceAndHoming(ScenePlayer player, ConnectionLostHold.State hold, long nowSec) {
-        HostedPlacementController.HomingSink homingSink = hostedPlacementController.homingSink();
-        if (homingSink == HostedPlacementController.HomingSink.NONE) {
-            return;
-        }
-        if (!holderNodeLabel.isEmpty()) {
-            homingSink.renewPresence(player.playerId(), holderNodeLabel, ConnectionLostHold.HOSTED_PRESENCE_TTL_SECONDS);
-            hold.setLastPresenceHeartbeatSec(nowSec);
-        }
-        long ttlSec = Math.max(0L, hold.afkPassExpiresAtSec() - nowSec);
-        if (ttlSec > 0L) {
-            int lostSessionId = hold.lostSession() == null ? 0 : hold.lostSession().sessionId();
-            long ownerRev = player.admission() != null ? player.admission().getOwnerRevision() : 0L;
-            homingSink.writeHoming(player.playerId(), localZoneId, ownerRev, lostSessionId,
-                    player.loginGeneration(), hold.afkPassExpiresAtSec(), ttlSec);
+    /** 续在场心跳并重写归位信息。归位要凭完整的准入原件替他进场，没有原件的（单测）只续心跳。 */
+    private void recordHosting(ScenePlayer player, long ownerEpoch) {
+        hostedPlacements.renewPresence(player.playerId());
+        RoleAdmissionIdentity admission = player.admission();
+        if (admission != null) {
+            hostedPlacements.writeHoming(player.playerId(), new HostedRoles.Homing(admission.getZoneId(), ownerEpoch,
+                    admission.getOwnerRevision(), admission.getSessionId(), player.loginGeneration(),
+                    player.afkPassExpiresAt(), player.minorPlayDeadlineMs()));
         }
     }
 
-    private void probeAfkPassAsync(ScenePlayer player, ConnectionLostHold.State hold) {
-        if (afkPassProbe == null || hold.probeInFlight()) {
-            return;
-        }
-        hold.setProbeInFlight(true);
-        long playerId = player.playerId();
-        long epoch = player.ownerEpoch();
-        try {
-            afkPassProbe.readExpiresAtSec(playerId).whenComplete((optSec, err) -> {
-                if (playersById.get(playerId) != player || player.ownerEpoch() != epoch
-                        || player.connectionLostHold() != hold) {
-                    return;
-                }
-                hold.setProbeInFlight(false);
-                if (err != null || optSec == null) {
-                    return;
-                }
-                long nowSec = Math.floorDiv(clock.epochMillis(), 1000L);
-                long expiresAt = optSec.isPresent() ? optSec.getAsLong() : 0L;
-                hold.refreshPass(expiresAt, nowSec);
-                activateHostingIfEligible(player, hold, nowSec);
-            });
-        } catch (RuntimeException ex) {
-            hold.setProbeInFlight(false);
-            log.warn("异步读取挂机月卡投影失败 player={}", Long.toUnsignedString(playerId), ex);
+    /**
+     * 托管到此为止，之后不要再替他归位：重连了、到期了、被新的登录接管了、要卖掉了。
+     * 失去归属、停服和搬走的不调：他还该被托管，记录留给归位对账。
+     */
+    private void endHosting(ScenePlayer player) {
+        ConnectionLostHold.State hold = player.connectionLostHold();
+        if (hold != null && hold.hostingStarted()) {
+            hostedPlacements.end(player.playerId());
         }
     }
 
-    private void resumeConnectionLostHold(ScenePlayer player, SessionKey newSession) {
-        hostedPlacementController.homingSink().clearPresence(player.playerId());
-        ScenePlayer sessionOccupant = playersBySession.get(newSession);
-        if (sessionOccupant != null && sessionOccupant != player) {
-            removePlayer(sessionOccupant, true);
-            locations.loggedOut(sessionOccupant);
-        }
-        player.resumeConnectionLostHold(newSession);
-        player.setHostedPlacement(false);
-        player.setPendingAutoReturnCity(false);
-        com.game.scene.afkpass.AfkPassService.onHostingEnded(
-                this, player, Math.floorDiv(clock.epochMillis(), 1000L), true);
-        player.markActive(frame);
-        playersBySession.put(newSession, player);
-        Scene scene = player.scene();
-        ActorCreateS2C self = player.toActorCreate();
-        sendTo(player, push(ids.notifyEnterScene(), EnterSceneS2C.newBuilder().setSceneInfo(scene.info()).build()));
-        resendSelfStateFlagsAfterEntry(player);
-        sendTo(player, push(ids.notifyActorCreate(), self));
-        Set<ScenePlayer> visible = scene.watching(player);
-        if (!visible.isEmpty()) {
-            sendTo(player, push(ids.notifyActorListCreate(), actorList(visible)));
-            catchUpMoves(player, visible);
-        }
-        sink.enterResult(newSession.linkId(), newSession.sessionId(), player.playerId(), player.ownerEpoch(), 0);
-        locations.entered(player);
-        teamFollowCoordinator.resendStateAfterEntry(this, player);
-        teamFollow.onEnteredScene(this, player);
-        log.info("玩家断线保留无损接回 player={} session={} epoch={}",
-                Long.toUnsignedString(player.playerId()), newSession, player.ownerEpoch());
-    }
-
-    /** 1 秒周期巡检：判定断线保留/离线托管是否到期退出、20s 托管在场心跳、60s 托管投影刷新、15s 错峰跟随重查、队长离场等待与托管重试。 */
+    /**
+     * 1 秒周期巡检：让出归属后没回来的给旁人补 51、断线保留 / 离线托管到期退出、20s 托管在场心跳与归位信息、60s 月卡投影刷新、
+     * 15s 错峰跟随重查。返回到期退出的人数。
+     */
     public int sweepConnectionLostHolds() {
         long nowMs = clock.epochMillis();
         retryAccountStage1TradableSyncs(nowMs);
         long nowNanos = clock.nanoTime();
+        departed.values().removeIf(left -> {
+            if (nowNanos - left.expiresAtNanos() < 0) return false;
+            broadcast(left.watchers(), destroyMessage(left.actor()));
+            return true;
+        });
         long nowSec = Math.floorDiv(nowMs, 1000L);
-        teamFollowCoordinator.sweepLeaderOutcomeWaits(this, nowNanos);
-        hostedPlacementController.tick(nowNanos, holderNodeLabel);
+        teamFollow.sweepScheduledReads(this);
         int exited = 0;
         for (ScenePlayer player : new ArrayList<>(playersById.values())) {
             ConnectionLostHold.State hold = player.connectionLostHold();
@@ -4583,48 +4656,43 @@ public final class SceneWorld {
                 continue;
             }
             long heldSec = TimeUnit.NANOSECONDS.toSeconds(Math.max(0L, nowNanos - hold.lostAtNanos()));
-            long minorDeadlineMs = player.minorPlayDeadlineMs();
-            ConnectionLostHold.HoldVerdict verdict = ConnectionLostHold.judgeHold(
-                    heldSec, hold.afkPass(), hold.afkPassExpiresAtSec(), nowSec, hold.probeInFlight(),
-                    minorDeadlineMs, nowMs);
-            if (verdict == ConnectionLostHold.HoldVerdict.PROBE) {
-                if (afkPassProbe != null) {
-                    probeAfkPassAsync(player, hold);
-                } else {
-                    // 同步用内存中最新权威到期时刻复核（若续费/GM 修改已生效则延长托管）
-                    hold.refreshPass(player.afkPassExpiresAt(), nowSec);
+            boolean offlineHosted = player.offlineHosted(nowMs);
+            if (ConnectionLostHold.shouldExit(heldSec, offlineHosted, player.minorPlayDeadlineMs(), nowMs)) {
+                if (hold.hostingStarted()) {
+                    metrics.hostedRole(HostedRoleEvent.EXPIRED);
                 }
-                verdict = ConnectionLostHold.judgeHold(
-                        heldSec, hold.afkPass(), hold.afkPassExpiresAtSec(), nowSec, hold.probeInFlight(),
-                        minorDeadlineMs, nowMs);
-            }
-            if (verdict == ConnectionLostHold.HoldVerdict.EXIT) {
                 com.game.scene.afkpass.AfkPassService.onHostingEnded(this, player, nowSec, false);
-                hostedPlacementController.homingSink().clearPresence(player.playerId());
+                endHosting(player);
                 removePlayer(player, true);
                 locations.disconnected(player);
                 exited++;
                 continue;
             }
-            if (ConnectionLostHold.isHosting(hold.hostingStarted(), hold.afkPass(), hold.afkPassExpiresAtSec(),
-                    nowSec, minorDeadlineMs, nowMs)) {
+            if (offlineHosted) {
                 if (nowSec - hold.lastPresenceHeartbeatSec() >= ConnectionLostHold.HOSTED_PRESENCE_HEARTBEAT_SECONDS) {
-                    recordHostedPresenceAndHoming(player, hold, nowSec);
+                    hold.setLastPresenceHeartbeatSec(nowSec);
+                    recordHosting(player, player.ownerEpoch());
                 }
                 if (afkPassService != null
                         && nowSec - hold.lastProjectionRefreshSec() >= com.game.scene.afkpass.AfkPassRules.PROJECTION_REFRESH_PERIOD_SECONDS) {
                     hold.setLastProjectionRefreshSec(nowSec);
                     afkPassService.refreshProjection(player);
                 }
-                if (!player.confirmedTeamLeader()
-                        && !teamFollowCoordinator.isDriven(player)
-                        && teamFollowCoordinator.wantsFollow(player.playerId())
-                        && ConnectionLostHold.isHostedFollowRecheckDue(player.playerId(), nowSec)) {
+                if (needsHostedFollowRecheck(player) && ConnectionLostHold.isHostedFollowRecheckDue(player.playerId(), nowSec)) {
+                    metrics.teamFollowEvent(TeamFollowEvent.RECHECK_HOSTING_HEARTBEAT);
+                    log.debug("[PlayerTeam] metric=team_follow_recheck reason=hosting_heartbeat player_id={}",
+                            Long.toUnsignedString(player.playerId()));
                     teamFollow.onRefresh(this, player, true);
                 }
             }
         }
         return exited;
+    }
+
+    /** 托管中想跟却没接在队长身后：已确认不在队里的没有可跟的人，自己是队长的也不查。战斗、交接、换图在途由跟随检查自己挡。 */
+    private boolean needsHostedFollowRecheck(ScenePlayer player) {
+        return (!player.teamMembershipKnown() || player.teamId() != 0) && !player.confirmedTeamLeader()
+                && teamFollowCoordinator.wantsFollow(player.playerId()) && !teamFollowCoordinator.isDriven(player);
     }
 
     /** 异步向玩家库同步并占坑账号级阶段一 60 份可交易配额（逻辑线程调用，不阻塞场景主循环）。 */

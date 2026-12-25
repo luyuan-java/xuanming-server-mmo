@@ -7,11 +7,11 @@ import org.springframework.boot.actuate.health.HealthIndicator;
 
 /**
  * 健康组件 {@code matchLease}（lead 裁决 2；match-spec §9.8「租约丢失」）：发号租约<b>真正丢失</b>时 DOWN——{@code /actuator/health} 整体回 503，
- * 编排层据此重启进程。租约丢失不会自愈（号已不属于本进程），进程本身不退出：取消排队、查状态、补签 179 还要给手里有票、在打的玩家服务，
- * 但凑单已停、一切要发号的入口与排队入口都在拒收，只有重启才能恢复。本机切片没有编排层，看到这条 DOWN（或 {@code game_match_lease_lost = 1}、
- * 丢失时那条 ERROR 日志）要手工重启 game-match。
+ * 给人看原因。租约丢失不会自愈（号已不属于本进程）：取消排队、查状态、补签 179 还照常给手里有票、在打的玩家服务，但凑单已停、一切要发号的入口与
+ * 排队入口都在拒收，只有重启才能恢复。重启由存活探针触发（{@code MatchConfiguration.matchIdLease} 同时把存活状态置坏），不是靠这个组件；
+ * 本机切片没有编排层，看到这条 DOWN（或 {@code game_match_lease_lost = 1}、丢失时那条 ERROR 日志）要手工重启 game-match。
  *
- * <p><b>续期滞后不算 DOWN</b>：Redis 抖动时租约暂时不能用来发号（{@link MatchIds#leaseValid()} 为假）、续期恢复后自动恢复——那段时间重启进程没有任何好处，
+ * <p><b>续期滞后不算 DOWN</b>：Redis 抖动或中断时租约暂时不能用来发号（{@link MatchIds#leaseValid()} 为假）、恢复后自动恢复——那段时间重启进程没有任何好处，
  * 只在详情里标出来。
  *
  * <p>只读两个 volatile 标志，不碰 Redis：管理端口的探活线程上随便调。

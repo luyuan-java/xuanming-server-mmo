@@ -6,7 +6,11 @@ import com.game.audit.AuditTopicInitializer;
 import com.game.audit.BattleResultTopics;
 import com.game.audit.KafkaTopicAdmin;
 import com.game.audit.TopicAdmin;
+import com.game.audit.lag.ConsumerGroupProbe;
+import com.game.audit.lag.GroupOffsetSnapshot;
+import com.game.audit.lag.KafkaGroupOffsetReader;
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.battle.BattleLockReader;
 import com.game.discovery.presence.PlayerPresenceDirectory;
@@ -14,16 +18,16 @@ import com.game.discovery.sql.AuthorityJdbc;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 import com.game.guild.GuildConfiguration;
 import com.game.guild.asset.GuildAssetRuntime;
+import com.game.guild.cache.GuildCache;
 import com.game.guild.cache.GuildCacheInvalidator;
-import com.game.guild.cache.InvalidationOp;
 import com.game.guild.id.GuildIds;
 import com.game.guild.push.GuildPushes;
-import com.game.guild.service.GuildAccess;
 import com.game.guild.store.GuildActivityStore;
-import com.game.proto.guild.GuildChangeKind;
 import com.game.table.ConfigTables;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
 import javax.sql.DataSource;
@@ -31,8 +35,10 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.*;
 import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 
 /** 活动装配沿原生存储、资产、推送与MatchInternal接缝；缺资产工作器拒绝开放。 */
 @Configuration(proxyBeanMethods = false)
@@ -53,7 +59,6 @@ public class ActivityConfiguration {
         try (var connection = source.getConnection()) {
             StrongTiDbConnectionPolicy.verify(connection, require);
         }
-        ActivityTables.sync(source);
         try(var connection=source.getConnection();var statement=connection.createStatement()){
             statement.setQueryTimeout(3);
             try(var ignored=statement.executeQuery("SELECT player_id,state FROM match_global_ticket WHERE 1=0")){}
@@ -92,16 +97,12 @@ public class ActivityConfiguration {
     }
     @Bean
     public GuildActivityStore guildActivityStore(
-            DataSource source, ConfigTables tables, GuildIds ids, GuildAccess access, Ready guildActivityReady) {
-        return new GuildActivityStore(new AuthorityJdbc(source), tables, ids::nextId, access.txFence());
+            DataSource source, ConfigTables tables, GuildIds ids, Ready guildActivityReady) {
+        return new GuildActivityStore(new AuthorityJdbc(source), tables, ids::nextId);
     }
     @Bean
-    public GuildActivityService.Effects guildActivityEffects(GuildCacheInvalidator invalidator, GuildPushes pushes) {
-        return (guild, actor, players) -> {
-            invalidator.afterCommit(InvalidationOp.ACTIVITY, guild, players, Deadline.after(300));
-            for (long player : players)
-                pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_ACTIVITY_CHANGED, guild, actor, player, java.util.List.of(player));
-        };
+    public ActivityEffects guildActivityEffects(GuildCacheInvalidator invalidator, GuildCache cache, GuildPushes pushes) {
+        return new ActivityEffects(invalidator, cache, pushes);
     }
     private static <T> T await(CompletionStage<T> task, Deadline deadline) {
         try {
@@ -112,7 +113,7 @@ public class ActivityConfiguration {
     }
     @Bean
     public GuildActivityService guildActivityService(GuildActivityStore store, PlayerPresenceDirectory presence, RedissonClient redis,
-            RedisKeys keys, GuildActivityService.Effects effects, ResultReady resultReady,
+            RedisKeys keys, ActivityEffects effects, ResultReady resultReady,
             @Value("${game.guild.activity.enabled:true}") boolean enabled) {
         var locks = new BattleLockReader(redis, keys);
         return new GuildActivityService(store,
@@ -121,13 +122,33 @@ public class ActivityConfiguration {
                 (players, d) -> await(locks.existsAll(players), d), effects, System::currentTimeMillis, enabled);
     }
     @Bean
-    public GuildActivityRuntime guildActivityRuntime(GuildActivityStore store, RedissonClient redis, RedisKeys keys, KafkaNames names,
-            MeterRegistry metrics, GuildActivityService.Effects effects, GuildAssetRuntime assets, ResultReady resultReady,
+    public GuildActivityRuntime guildActivityRuntime(GuildActivityStore store, KafkaNames names,
+            MeterRegistry metrics, ActivityEffects effects, GuildAssetRuntime assets, ResultReady resultReady,
             @Value("${game.guild.activity.kafka-brokers:127.0.0.1:9092}") String brokers,
             @Value("${GAME_BATTLE_RESULT_TOPIC_GENERATION:1}") int generation, @Value("${GLOBAL_MATCH_ENABLED:true}") boolean globalMatch,
             @Value("${game.guild.activity.enabled:true}") boolean enabled) {
         if (enabled && assets.loop().isEmpty())
             throw new IllegalStateException("活动开放要求可靠Guild资产工作器");
-        return new GuildActivityRuntime(store, redis, keys, names, brokers, generation, enabled, globalMatch, metrics, effects);
+        return new GuildActivityRuntime(store, names, brokers, generation, enabled, globalMatch, metrics, effects);
+    }
+    /** 金丝雀副本不进战报消费组（{@link GuildActivityRuntime#start}），也就不替它报读数。 */
+    static final class StableReplica implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            return ReleaseTrack.fromEnv().runsGlobalBackgroundWork();
+        }
+    }
+    /** 战报消费组的积压、停滞与保留缺口：另起线程直接问 broker，消费线程停了或卡在一条上也照样报。 */
+    @Bean
+    @Conditional(StableReplica.class)
+    @ConditionalOnProperty(name = "game.guild.activity.enabled", matchIfMissing = true)
+    public ConsumerGroupProbe guildTrialGroupProbe(KafkaNames names, MeterRegistry metrics,
+            @Value("${game.guild.activity.kafka-brokers:127.0.0.1:9092}") String brokers,
+            @Value("${GAME_BATTLE_RESULT_TOPIC_GENERATION:1}") int generation) {
+        var target = new GroupOffsetSnapshot.Target("guild_trial", new BattleResultTopics(names).name(generation), generation,
+                names.guildTrialGroup(), BattleResultTopics.PARTITIONS);
+        var timing = ConsumerGroupProbe.Timing.DEFAULT;
+        return new ConsumerGroupProbe("guild-trial-group-probe", List.of(target), timing,
+                KafkaGroupOffsetReader.supplier(brokers, names.guildTrialClientId("probe"), timing.timeout()), Clock.systemUTC(), metrics);
     }
 }

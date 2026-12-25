@@ -15,6 +15,9 @@ import com.game.player.store.state.BagState;
 import com.game.player.store.state.CurrencyState;
 import com.game.player.store.state.EquipmentGemState;
 import com.game.player.store.state.EquipmentState;
+import com.game.player.store.state.InboxDomainCursorState;
+import com.game.player.store.state.InboxLedgerState;
+import com.game.player.store.state.ItemGainBlockState;
 import com.game.player.store.state.PlayerState;
 import com.game.player.store.state.PlayerSkillBookState;
 import com.game.player.store.state.PlayerSkillEntry;
@@ -276,9 +279,98 @@ class RestoreBuilderTest {
     void 资产组_描述符里除朝向属性任务气血以外的全部段_新加的段缺省归资产组() {
         assertThat(RollbackSection.ASSET_FIELDS).contains(PlayerState.CURRENCY_FIELD_NUMBER, PlayerState.BAG_FIELD_NUMBER,
                 PlayerState.PETS_FIELD_NUMBER, PlayerState.ASSET_LEDGER_FIELD_NUMBER);
-        assertThat(RollbackSection.ASSET_FIELDS).doesNotContainAnyElementsOf(RollbackSection.NON_ASSET_FIELDS);
-        assertThat(RollbackSection.ASSET_FIELDS.size() + RollbackSection.NON_ASSET_FIELDS.size())
+        assertThat(RollbackSection.ASSET_FIELDS).doesNotContainAnyElementsOf(RollbackSection.NON_ASSET_FIELDS)
+                .doesNotContainAnyElementsOf(RollbackSection.KEPT_FIELDS);
+        assertThat(RollbackSection.ASSET_FIELDS.size() + RollbackSection.NON_ASSET_FIELDS.size() + RollbackSection.KEPT_FIELDS.size())
                 .isEqualTo(PlayerState.getDescriptor().getFields().size());
+    }
+
+    /** 按（域, 水位）成对给出，域升序。 */
+    private static InboxLedgerState inboxLedger(long... domainAndDecidedThrough) {
+        InboxLedgerState.Builder ledger = InboxLedgerState.newBuilder();
+        for (int i = 0; i < domainAndDecidedThrough.length; i += 2) {
+            ledger.addCursors(InboxDomainCursorState.newBuilder().setDomain((int) domainAndDecidedThrough[i])
+                    .setDecidedThroughSeq(domainAndDecidedThrough[i + 1]));
+        }
+        return ledger.build();
+    }
+
+    /** 同一个域出现两次，过不了校验。 */
+    private static final InboxLedgerState DAMAGED_INBOX = inboxLedger(1, 1, 1, 2);
+
+    private static final List<Set<RollbackSection>> ASSET_CHOICES =
+            List.of(Set.<RollbackSection>of(), Set.of(RollbackSection.ASSETS));
+
+    private static PlayerState snapshotWithInbox(InboxLedgerState inbox) {
+        return RollbackJobSqlTest.snapshotState().toBuilder().setInboxLedger(inbox).build();
+    }
+
+    private static PlayerState currentWithInbox(InboxLedgerState inbox) {
+        return RollbackJobSqlTest.currentState().toBuilder().setInboxLedger(inbox).build();
+    }
+
+    @Test
+    void 收件箱账本逐域跟着效果走_处置域留现档_战斗与赠礼随资产回到快照_明细列出退掉的域() {
+        PlayerState snap = snapshotWithInbox(inboxLedger(1, 4, 3, 5));
+        PlayerState cur = currentWithInbox(inboxLedger(1, 9, 2, 3, 3, 8));
+        for (Set<RollbackSection> sections : ASSET_CHOICES) {
+            Restored r = RestoreBuilder.build(snapshot(snap), current(cur.toByteArray()), sections);
+            assertThat(r.state().getInboxLedger()).as("战斗域在快照里没消费过，回到没有").isEqualTo(inboxLedger(1, 9, 3, 5));
+            assertThat(r.detail()).containsEntry("inboxDecidedAfterSnapshot",
+                    Map.of("2", List.of("0", "3"), "3", List.of("5", "8")));
+        }
+        // 快照没消费过、现档只处置过：只剩处置域
+        PlayerState sanctioned = currentWithInbox(inboxLedger(1, 9));
+        for (Set<RollbackSection> sections : ASSET_CHOICES) {
+            Restored r = RestoreBuilder.build(snapshot(RollbackJobSqlTest.snapshotState()), current(sanctioned.toByteArray()), sections);
+            assertThat(r.state().getInboxLedger()).isEqualTo(inboxLedger(1, 9));
+            assertThat(r.detail()).containsEntry("inboxDecidedAfterSnapshot", Map.of());
+        }
+        // 快照处置过、现档没有（水位不会倒退，只在造数据时出现）：处置域以现档为准，剩下空账本就不留这一段
+        Restored none = RestoreBuilder.build(snapshot(snapshotWithInbox(inboxLedger(1, 4))),
+                current(RollbackJobSqlTest.currentState().toByteArray()), Set.of());
+        assertThat(none.state().hasInboxLedger()).isFalse();
+    }
+
+    @Test
+    void 收件箱账本损坏_用好的那一侧_两侧都坏留快照的() {
+        for (Set<RollbackSection> sections : ASSET_CHOICES) {
+            assertThat(RestoreBuilder.build(snapshot(snapshotWithInbox(inboxLedger(1, 4))),
+                    current(currentWithInbox(DAMAGED_INBOX).toByteArray()), sections).state().getInboxLedger())
+                    .as("现档坏了：整本用快照的，顺带修好").isEqualTo(inboxLedger(1, 4));
+            assertThat(RestoreBuilder.build(snapshot(snapshotWithInbox(DAMAGED_INBOX)),
+                    current(currentWithInbox(inboxLedger(1, 9, 3, 8)).toByteArray()), sections).state().getInboxLedger())
+                    .as("快照坏了：没有水位可退，整本留现档").isEqualTo(inboxLedger(1, 9, 3, 8));
+            assertThat(RestoreBuilder.build(snapshot(snapshotWithInbox(DAMAGED_INBOX)),
+                    current(currentWithInbox(DAMAGED_INBOX).toByteArray()), sections).state().getInboxLedger())
+                    .isEqualTo(DAMAGED_INBOX);
+        }
+    }
+
+    @Test
+    void 不动资产组时_收件箱账本与物品封锁原样留在现档() {
+        PlayerState cur = currentWithInbox(inboxLedger(1, 9, 2, 3)).toBuilder()
+                .setItemGainBlock(ItemGainBlockState.newBuilder().addBlockedItemConfigIds(200)).build();
+        Restored r = RestoreBuilder.build(snapshot(snapshotWithInbox(inboxLedger(1, 4))), current(cur.toByteArray()),
+                Set.of(RollbackSection.LEVEL, RollbackSection.FACING));
+        assertThat(r.state().getInboxLedger()).isEqualTo(cur.getInboxLedger());
+        assertThat(r.state().getItemGainBlock()).isEqualTo(cur.getItemGainBlock());
+        assertThat(r.detail()).doesNotContainKey("inboxDecidedAfterSnapshot");
+    }
+
+    @Test
+    void 物品封锁保留现档_整份与资产组同理_现档没有就不从快照带回() {
+        PlayerState snap = RollbackJobSqlTest.snapshotState().toBuilder()
+                .setItemGainBlock(ItemGainBlockState.newBuilder().addBlockedItemConfigIds(100)).build();
+        PlayerState cur = RollbackJobSqlTest.currentState().toBuilder()
+                .setItemGainBlock(ItemGainBlockState.newBuilder().addBlockedItemConfigIds(200)).build();
+        for (Set<RollbackSection> sections : ASSET_CHOICES) {
+            Restored r = RestoreBuilder.build(snapshot(snap), current(cur.toByteArray()), sections);
+            assertThat(r.state().getItemGainBlock()).isEqualTo(cur.getItemGainBlock());
+            assertThat(r.state().getBag()).isEqualTo(snap.getBag());
+            assertThat(RestoreBuilder.build(snapshot(snap), current(RollbackJobSqlTest.currentState().toByteArray()), sections)
+                    .state().hasItemGainBlock()).isFalse();
+        }
     }
 
     private static BattleLedgerState battleLedger(long... battleIds) {

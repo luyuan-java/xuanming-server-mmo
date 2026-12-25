@@ -1,10 +1,10 @@
 package com.game.data.tools.playerbundle;
 
-import com.alibaba.druid.pool.DruidDataSource;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.common.NamespaceDatabaseCheck;
+import com.game.common.sql.AuthorityDataSource;
 import com.game.discovery.namespace.GameNamespaceBinder;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 import com.game.player.store.PlayerTradeStore;
@@ -27,6 +27,8 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
  * 正式受控维护：默认只计划，只有完整计划SHA及同一专用维护目标的显式apply才会提交。
  * SQL业务判断全部委托PlayerTradeStore，不碰Redis、不伪造Scene ACK或APPLIED。
  * {@code --zone-id} 是角色 home 区；原入场（Scene）区不同（跨 zone 传送后入场）时，运维须另预置该区同 nonce / 同物理地址 / 同库的标记。
+ *
+ * <p>连接串放 {@code GAME_TRADE_RECOVERY_JDBC}，只写端点和库名；账号用人工修复专用的那个，三个环境变量见 {@link AuthorityDataSource#fromEnvironment}。
  *
  * <p>退出码：0 = 计划已生成或 apply 已提交 / 只读重放；1 = 未完成（参数、连接、门禁或 SQL 前置不满足：按 stderr 的分类处理后按同原件重查，
  * 只输出受控分类与固定说明，不输出异常正文）；3 = 这条旧OPEN已由永久恢复原件退休，本次没有生成新计划、没有改任何状态，
@@ -52,24 +54,13 @@ public final class RecoverTradeAdmission {
 
     /** 连接接缝只隔离目标/会话与生命周期；SQL提交仍使用生产Store。 */
     interface Connections {
-        DataSource open(String url,String user,String password) throws Exception;
+        DataSource open(String url,Map<String,String> env) throws Exception;
         default String identity(Connection connection) { return InstanceIdentity.mysql(connection); }
         default void verify(Connection connection) throws Exception { StrongTiDbConnectionPolicy.verify(connection,true); }
         default void close(DataSource source) throws Exception { if(source instanceof AutoCloseable closeable)closeable.close(); }
     }
-    private static final Connections REAL=new Connections() {
-        public DataSource open(String url,String user,String password) throws Exception {
-            var pool=new DruidDataSource();
-            try {
-                pool.setUrl(url);pool.setUsername(user);pool.setPassword(password);
-                pool.setInitialSize(0);pool.setMinIdle(0);pool.setMaxActive(1);pool.setMaxWait(3000);
-                pool.setConnectTimeout(3000);pool.setSocketTimeout(10_000);
-                new StrongTiDbConnectionPolicy("旧OPEN维护恢复",true).postProcessBeforeInitialization(pool,"recovery");
-                com.game.discovery.sql.AuthorityDataSourcePolicy.protectDruid(pool,com.game.common.sql.WriterAuthority.consumeEnvironment(),true);
-                pool.init();return pool;
-            } catch(Exception | Error failure) { pool.close();throw failure; }
-        }
-    };
+    /** 一次运行只有两三条连接，现连现关，不建池。 */
+    private static final Connections REAL=(url,env)->AuthorityDataSource.fromEnvironment(url+"?connectTimeout=3000&socketTimeout=10000",env);
     public static void main(String[] args) {
         System.exit(run(List.of(args),System.getenv(),System.getProperties(),System.out,System.err,REAL,System::currentTimeMillis));
     }
@@ -80,10 +71,9 @@ public final class RecoverTradeAdmission {
         try {
             Args args=parse(argv);
             if(PlayerBundleExport.checkOutputPath(args.out())!=null)throw new IllegalArgumentException();
-            String url=env.get("GAME_TRADE_RECOVERY_JDBC"),user=env.get("GAME_MYSQL_USER");
-            // 独立恢复目标仍走已登记NORMAL boot与原writable=1域围栏；不会因CLI名称升级为Operator。
+            String url=env.get("GAME_TRADE_RECOVERY_JDBC");
             String physicalAddress=recoveryJdbcAddress(url,args.database());
-            if(physicalAddress==null || user==null || user.isBlank())throw new IllegalArgumentException();
+            if(physicalAddress==null)throw new IllegalArgumentException();
             var target=new PlayerTradeStore.RecoveryTarget(args.targetNonce(),args.zoneId(),args.database(),physicalAddress,args.instance());
             var namespace=GameNamespaceBinder.bind(properties,env).namespace();
             Plan approved=null;
@@ -97,7 +87,7 @@ public final class RecoverTradeAdmission {
                         || !target.equals(approved.target()) || approved.original()==null || !args.database().equals(approved.original().database()))
                     throw new IllegalArgumentException();
             }
-            source=connections.open(url,user,env.getOrDefault("GAME_MYSQL_PASSWORD",""));
+            source=connections.open(url,env);
             try(var connection=source.getConnection()) {
                 connections.verify(connection);
                 if(NamespaceDatabaseCheck.verify(connection,args.database(),namespace,"--expect-database")!=null

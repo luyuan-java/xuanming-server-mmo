@@ -34,7 +34,7 @@ final class PrepSkillBanBattleEngineTest {
             tablesDir = Path.of("config-data/tables").toAbsolutePath().normalize();
         }
         tables = ConfigTables.load(tablesDir);
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
     }
 
     private static BattlePlayerSnapshot makePlayer(long playerId, long petId, int team, long speed,
@@ -74,9 +74,9 @@ final class PrepSkillBanBattleEngineTest {
     @Test
     void prepThreeSkillBanFullFlowPrivacyCaptainTiebreakAndEnforcement() {
         List<Integer> s1Pool = data.banEligibleSkillIds(1);
-        assertThat(s1Pool).hasSize(55);
+        assertThat(s1Pool).hasSize(62);
         assertThat(s1Pool).doesNotContain(10002, 10006, 10010, 10015, 10018, 11011, 11012, 11015);
-        assertThat(s1Pool).contains(10003, 10008, 10019, 10041, 15001);
+        assertThat(s1Pool).contains(10003, 10008, 10019, 10041, 15001, 16001, 16002, 16003, 16004, 16005, 16006, 16007);
         assertThat(s1Pool).doesNotContain(15101);
 
         RankedPresetTable petA = tables.rankedPreset().find(201).orElseThrow();
@@ -115,8 +115,8 @@ final class PrepSkillBanBattleEngineTest {
 
         // A队队长提名 [10003, 10008, 10019]；A队队员提名 [10003, 10012, 10016]
         // 汇总：10003(2票) 第一；槽位1平票 10008(队长) 胜 10012(非队长) 第二；10012(槽位1) 胜 10019(槽位2) 第三
-        assertThat(engine.updateBattlePrep(6501L, 0, 0L, true, true, List.of(10003, 10008, 10019)).errorTip()).isZero();
-        assertThat(engine.updateBattlePrep(6502L, 0, 0L, true, true, List.of(10003, 10012, 10016)).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(6501L, 0, 0L, true, true, List.of(10003, 10008, 10019)).errorTip()).isEqualTo(ActionChecks.SUCCESS);
+        assertThat(engine.updateBattlePrep(6502L, 0, 0L, true, true, List.of(10003, 10012, 10016)).errorTip()).isEqualTo(ActionChecks.SUCCESS);
 
         // 严格同队脱敏：B队和观众均不得看到 A 队提名或生效禁招
         BattlePrepState bPrep = engine.prepStateForViewer(6503L, 12345L);
@@ -128,7 +128,7 @@ final class PrepSkillBanBattleEngineTest {
         assertThat(obsPrep.getBanCandidateSkillIdsList()).isEmpty();
 
         // B队提名 [10003, 15001]（与 A 队撞车 10003）并锁定
-        assertThat(engine.updateBattlePrep(6503L, 0, 0L, true, true, List.of(10003, 15001)).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(6503L, 0, 0L, true, true, List.of(10003, 15001)).errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.allPrepPlayersReady()).isTrue();
         assertThat(engine.finalizePrepPhase()).isTrue();
 
@@ -282,19 +282,19 @@ final class PrepSkillBanBattleEngineTest {
         assertThat(engine.updateBattlePrep(7501L, 0, 0L, false, false, List.of(), true, 10002).errorTip())
                 .isEqualTo(ActionChecks.INVALID_PARAMETER);
         assertThat(engine.updateBattlePrep(7501L, 0, 0L, false, true, List.of(10003, 10023), false, 0).errorTip())
-                .isZero();
+                .isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.updateBattlePrep(7501L, 0, 0L, false, false, List.of(), true, 10003).errorTip())
                 .isEqualTo(ActionChecks.INVALID_PARAMETER);
 
         // 队长 7501 护招 10040，非队长 7502 护招 10020（1:1 队长胜出 -> 10040）
-        assertThat(engine.updateBattlePrep(7501L, 0, 0L, true, false, List.of(), true, 10040).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(7501L, 0, 0L, true, false, List.of(), true, 10040).errorTip()).isEqualTo(ActionChecks.SUCCESS);
         var rA2 = engine.updateBattlePrep(7502L, 0, 0L, true, false, List.of(), true, 10020);
-        assertThat(rA2.errorTip()).isZero();
+        assertThat(rA2.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(rA2.prepState().getTeamEffectiveProtectedSkillId()).isEqualTo(10040);
 
         // B1 禁 [10023, 10040]（撞车 10023 + 禁了 A 队护招 10040）、护招 10003（反制 A 队禁招 10003）
         assertThat(engine.updateBattlePrep(7503L, 0, 0L, true, true, List.of(10023, 10040), true, 10003).errorTip())
-                .isZero();
+                .isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.finalizePrepPhase()).isTrue();
 
         BattleStateS2C state = engine.buildStateSnapshot();

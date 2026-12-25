@@ -11,6 +11,8 @@ import com.game.api.proto.AssetOutcome;
 import com.game.api.proto.AssetStream;
 import com.game.common.deadline.Deadline;
 import com.game.discovery.location.SceneAssetLocator.Found;
+import com.game.discovery.location.SceneAssetLocator.NoHolder;
+import com.game.discovery.location.SceneAssetLocator.ResolveResult;
 import com.game.discovery.proto.PlayerLocation;
 import java.util.ArrayList;
 import java.util.List;
@@ -56,6 +58,22 @@ class ReliableAssetDeliveryTest {
         }
         assertThat(sent.get(1).getAuth().getTimestampMs()).isGreaterThan(sent.getFirst().getAuth().getTimestampMs());
         assertThat(request.hasAuth()).isFalse();
+    }
+
+    /** 停放只认「玩家确实不在任何节点上」；节点没注册、租约没续上马上就会恢复，按离线停放半小时会白白拖慢。 */
+    @Test
+    void 没发出去时区分玩家离线与节点失联() throws Exception {
+        for (var why : List.of(ResolveResult.NOT_ONLINE, ResolveResult.LOGGED_OUT, ResolveResult.LEASE, ResolveResult.NODE_UNKNOWN,
+                ResolveResult.NO_RPC_PORT)) {
+            var result = new ReliableAssetDelivery(player -> CompletableFuture.completedFuture(new NoHolder(why)),
+                    (target, rpc, signed, timeout) -> CompletableFuture.failedFuture(new AssertionError("must not send")),
+                    (rpc, unsigned, now) -> unsigned, timer, clock::get, new ReliableAssetDelivery.Observer() { }, 50, List.of())
+                    .deliver(AssetRpc.CREDIT, request, Deadline.after(1000)).get(1, TimeUnit.SECONDS);
+            assertThat(result.local()).as("%s", why).isTrue();
+            assertThat(result.response().getOutcome()).as("%s", why).isEqualTo(AssetOutcome.ASSET_OUTCOME_NOT_HERE);
+            assertThat(result.absent()).as("%s", why)
+                    .isEqualTo(why == ResolveResult.NOT_ONLINE || why == ResolveResult.LOGGED_OUT);
+        }
     }
 
     @Test

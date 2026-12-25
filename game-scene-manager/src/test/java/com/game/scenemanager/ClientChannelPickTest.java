@@ -181,7 +181,13 @@ class ClientChannelPickTest {
     }
     private static void assertRejected(SwitchTargetSelector.Selection selection, Result expected) {
         assertThat(selection.result()).isEqualTo(expected);
-        assertThat(selection.response().getTipId()).isEqualTo(SceneAssigner.TIP_NO_SCENE);
+        assertThat(selection.response().getTipId()).isEqualTo(switch (expected) {
+            case CHANNEL_CLOSING, CHANNEL_CONF_MISMATCH, CHANNEL_DISABLED, CHANNEL_UNAVAILABLE -> 3029;
+            case CHANNEL_FULL -> 3006;
+            case CHANNEL_COOLDOWN -> 3030;
+            case CHANNEL_READ_ERROR -> SceneAssigner.TIP_NO_SCENE;
+            default -> throw new AssertionError("不是选线拒绝 " + expected);
+        });
         assertThat(selection.response().getSceneId()).isZero();
         assertThat(selection.response().getSwitchCooldownSeconds()).isZero();
         assertThat(selection.response().toString()).doesNotContain("redis-secret");

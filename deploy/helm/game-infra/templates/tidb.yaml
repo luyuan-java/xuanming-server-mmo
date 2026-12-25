@@ -1,0 +1,176 @@
+# 启动参数与 deploy/compose/tidb.yaml 相同
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: tidb-config, namespace: {{ .Release.Namespace }}}
+data:
+  pd.toml: |
+    {{- .Files.Get "files/pd.toml" | nindent 4 }}
+  tikv.toml: |
+    {{- .Files.Get "files/tikv.toml" | nindent 4 }}
+  tidb.toml: |
+    {{- .Files.Get "files/tidb.toml" | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pd, namespace: {{ .Release.Namespace }}}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app.kubernetes.io/name: pd}
+  ports: [{name: client, port: 2379}, {name: peer, port: 2380}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: pd, namespace: {{ .Release.Namespace }}}
+spec:
+  serviceName: pd
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: pd}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: pd, app.kubernetes.io/part-of: game-java-infra}}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      containers:
+        - name: pd
+          image: {{ .Values.images.pd }}
+          args:
+            - --name=pd
+            - --data-dir=/data
+            - --client-urls=http://0.0.0.0:2379
+            - --advertise-client-urls=http://pd:2379
+            - --peer-urls=http://0.0.0.0:2380
+            - --advertise-peer-urls=http://pd:2380
+            - --initial-cluster=pd=http://pd:2380
+            - --config=/etc/tidb/pd.toml
+          readinessProbe: {tcpSocket: {port: 2379}, periodSeconds: 3}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: data, mountPath: /data}, {name: config, mountPath: /etc/tidb, readOnly: true}]
+      volumes: [{name: config, configMap: {name: tidb-config}}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.storage }}}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tikv, namespace: {{ .Release.Namespace }}}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app.kubernetes.io/name: tikv}
+  ports: [{name: tikv, port: 20160}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: tikv, namespace: {{ .Release.Namespace }}}
+spec:
+  serviceName: tikv
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: tikv}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: tikv, app.kubernetes.io/part-of: game-java-infra}}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      containers:
+        - name: tikv
+          image: {{ .Values.images.tikv }}
+          args: ["--pd=pd:2379", "--addr=0.0.0.0:20160", "--advertise-addr=tikv:20160", "--data-dir=/data", "--config=/etc/tidb/tikv.toml"]
+          readinessProbe: {tcpSocket: {port: 20160}, periodSeconds: 3}
+          resources: {requests: {cpu: 200m, memory: 768Mi}, limits: {memory: 2Gi}}
+          volumeMounts: [{name: data, mountPath: /data}, {name: config, mountPath: /etc/tidb, readOnly: true}]
+      volumes: [{name: config, configMap: {name: tidb-config}}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.storage }}}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tidb, namespace: {{ .Release.Namespace }}}
+spec:
+  selector: {app.kubernetes.io/name: tidb}
+  ports: [{name: mysql, port: 4000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: tidb, namespace: {{ .Release.Namespace }}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app.kubernetes.io/name: tidb}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: tidb, app.kubernetes.io/part-of: game-java-infra}}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      containers:
+        - name: tidb
+          image: {{ .Values.images.tidb }}
+          args: ["--store=tikv", "--path=pd:2379", "--advertise-address=$(POD_IP)", "--config=/etc/tidb/tidb.toml"]
+          env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+          startupProbe: {httpGet: {path: /status, port: 10080}, periodSeconds: 5, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /status, port: 10080}, periodSeconds: 5}
+          resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {memory: 2Gi}}
+          volumeMounts: [{name: config, mountPath: /etc/tidb, readOnly: true}]
+      volumes: [{name: config, configMap: {name: tidb-config}}]
+---
+# 建库与五个控制账号；生产由 DBA 做同样的事（docs/ops/kubernetes.md）。SQL 走标准输入，口令不进命令行和日志
+{{- $db := .Values.gameNamespace }}
+{{- $user := .Values.sqlAccountPrefix | default .Values.gameNamespace }}
+{{- if not (regexMatch "^[a-z][a-z0-9]{0,27}$" $db) }}{{- fail "gameNamespace must be 1-28 lowercase letters or digits, starting with a letter" }}{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tidb-init
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  template:
+    metadata: {labels: {app.kubernetes.io/name: tidb-init, app.kubernetes.io/part-of: game-java-infra}}
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      containers:
+        - name: init
+          image: {{ .Values.images.mysql }}
+          command: [bash, -euo, pipefail, -c]
+          args:
+            - |
+              for name in "${!MMORPG_SQL_@}" TIDB_ROOT_PASSWORD; do
+                [[ "${!name}" =~ ^[A-Za-z0-9_-]{32,128}$ ]] || { echo "$name must be 32-128 letters, digits, - or _" >&2; exit 1; }
+              done
+              export MYSQL_PWD="$TIDB_ROOT_PASSWORD"
+              sql() { mysql --connect-timeout=3 -h tidb -P 4000 -u root; }
+              for attempt in {1..60}; do
+                sql <<< 'SELECT 1' >/dev/null 2>&1 && break
+                # 第一次装：root 还没有口令
+                MYSQL_PWD= sql <<< "ALTER USER 'root'@'%' IDENTIFIED BY '$TIDB_ROOT_PASSWORD'" >/dev/null 2>&1 || sleep 2
+              done
+              account() { echo "CREATE USER IF NOT EXISTS '$1'@'%' IDENTIFIED BY '$2'; ALTER USER '$1'@'%' IDENTIFIED BY '$2';"; }
+              sql <<SQL
+              CREATE DATABASE IF NOT EXISTS {{ $db }} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+              $(account {{ $user }}_sc "$MMORPG_SQL_SCHEMA_PASSWORD")
+              $(account {{ $user }}_op "$MMORPG_SQL_OPERATOR_PASSWORD")
+              $(account {{ $user }}_gr "$MMORPG_SQL_GRANTER_PASSWORD")
+              $(account {{ $user }}_maint "$MMORPG_SQL_MAINTENANCE_PASSWORD")
+              $(account {{ $user }}_repair "$MMORPG_SQL_REPAIR_PASSWORD")
+              GRANT ALL PRIVILEGES ON {{ $db }}.* TO '{{ $user }}_sc'@'%';
+              GRANT SELECT, INSERT, UPDATE, DELETE ON {{ $db }}.* TO '{{ $user }}_gr'@'%' WITH GRANT OPTION;
+              GRANT SELECT ON mysql.tables_priv TO '{{ $user }}_gr'@'%';
+              GRANT CREATE USER ON *.* TO '{{ $user }}_gr'@'%';
+              SET GLOBAL tidb_txn_mode = 'pessimistic';
+              SET GLOBAL tidb_enable_check_constraint = ON;
+              SQL
+              echo "database {{ $db }} and its control accounts are ready"
+          env:
+            - name: TIDB_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: game-infra-secrets, key: TIDB_ROOT_PASSWORD}}
+            {{- range $role := list "SCHEMA" "OPERATOR" "GRANTER" "MAINTENANCE" "REPAIR" }}
+            - name: MMORPG_SQL_{{ $role }}_PASSWORD
+              valueFrom: {secretKeyRef: {name: game-infra-secrets, key: MMORPG_SQL_{{ $role }}_PASSWORD}}
+            {{- end }}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}

@@ -1,11 +1,14 @@
 package com.game.inbox.admin;
 
+import com.game.common.admin.DualControlValidator;
 import com.game.common.deadline.Deadline;
 import com.game.inbox.InboxProperties;
 import com.game.inbox.rules.InboxTips;
 import com.game.inbox.service.GmSanctions;
 import com.game.inbox.store.InboxAdminStore;
+import com.game.inbox.store.InboxGiftStore;
 import com.game.proto.TipInfoMessage;
+import com.game.proto.common.base.AdminApproval;
 import com.game.proto.player_inbox.GetPlayerInboxSummaryResponse;
 import com.game.proto.player_inbox.GmSanctionPlayerRequest;
 import com.game.proto.player_inbox.ListPlayerInboxItemsRequest;
@@ -17,6 +20,8 @@ import com.game.proto.player_inbox.PlayerInboxItemState;
 import com.game.proto.player_inbox.PlayerInboxProducerKind;
 import com.game.proto.player_inbox.ReconcilePlayerInboxRequest;
 import com.game.proto.player_inbox.ReconcilePlayerInboxResponse;
+import com.game.proto.player_inbox.RevokeCosmeticGiftsRequest;
+import com.game.proto.player_inbox.RevokeCosmeticGiftsResponse;
 import com.game.proto.player_inbox.VoidPlayerInboxItemRequest;
 import com.game.proto.player_inbox.VoidPlayerInboxItemResponse;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -47,13 +52,19 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <p>请求 / 应答体是契约 proto 消息的 JSON 形状（{@link JsonFormat}，字段名用 proto 原名，枚举用名字），形状与 mmorpg 的 grpcurl 调用一致：
  * 业务结论（含拒绝）在应答的 {@code error_message} 里、HTTP 200；只有请求本身不合法（路径 / 头 / JSON 解析失败、与路径不一致）回 400。
+ *
+ * <p>三种写（处置、作废、发起赠礼撤回）都要双人复核批准记录（体里的 {@code approval}）：发起人 = 操作人，有请求号的批准号就是请求号，一次批准只生效
+ * 一次；缺了或不合格回 403，不读库也不写库。
  * <ul>
  *   <li>{@code POST /admin/inbox/players/{id}/sanctions}：GM 处置入箱。{@code Idempotency-Key} = request_id（十进制 uint64，按工单只生成一次，
- *       重试原样带回，issued_at_ms 同理）；体 = {@code GmSanctionPlayerRequest}（issued_at_ms、block_gain / unblock_gain / attach_debt、reason）；</li>
+ *       重试原样带回，issued_at_ms 同理）；体 = {@code GmSanctionPlayerRequest}（issued_at_ms、reason，与 block_gain / unblock_gain / attach_debt /
+ *       block_item_gain / unblock_item_gain 之一）；</li>
  *   <li>{@code GET .../summary}、{@code GET .../items?domain=&state=&after_seq=&limit=}、{@code GET .../requests/{requestId}?producer_kind=}；</li>
  *   <li>{@code POST .../domains/{domain}/items/{seq}/void}：体 = {@code VoidPlayerInboxItemRequest}（reason、note、mode；强制模式 note 必填，
  *       以 force_verdict = PROVEN 且 state = VOIDED 判成功）；</li>
- *   <li>{@code GET .../reconcile?domain=}：按玩家对账（读已落盘账本）。</li>
+ *   <li>{@code GET .../reconcile?domain=}：按玩家对账（读已落盘账本）；</li>
+ *   <li>{@code POST .../cosmetic-gifts/revoke}：付款被渠道撤销后撤回这名<b>送礼方</b>送出的赠礼；体 = {@code RevokeCosmeticGiftsRequest}。
+ *       先 {@code dry_run = true}（只读，不要批准记录与请求号）拿计划摘要，再带 {@code expected_plan_digest} 与 {@code Idempotency-Key} 发起。</li>
  * </ul>
  */
 @RestController
@@ -68,11 +79,13 @@ public class InboxAdminController {
 
     private final GmSanctions sanctions;
     private final InboxAdminStore admin;
+    private final InboxGiftStore gifts;
     private final long budgetMs;
 
-    public InboxAdminController(GmSanctions sanctions, InboxAdminStore admin, InboxProperties properties) {
+    public InboxAdminController(GmSanctions sanctions, InboxAdminStore admin, InboxGiftStore gifts, InboxProperties properties) {
         this.sanctions = sanctions;
         this.admin = admin;
+        this.gifts = gifts;
         this.budgetMs = properties.requestBudget().toMillis();
     }
 
@@ -89,13 +102,50 @@ public class InboxAdminController {
         if (parsed != null) {
             return badRequest(parsed);
         }
-        String operator = operator(http);
+        String operator = InboxAdminAuthFilter.authenticatedOperator(http);
         if ((request.getPlayerId() != 0 && request.getPlayerId() != player) || (request.getRequestId() != 0 && request.getRequestId() != requestId)
                 || (!request.getOperator().isEmpty() && !request.getOperator().equals(operator))) {
             return badRequest("请求体里的 player_id / request_id / operator 与路径、" + IDEMPOTENCY_HEADER + "、操作人头不一致（不写也行）");
         }
+        String unapproved = unapproved(request.getApproval(), operator, requestId);
+        if (unapproved != null) {
+            return forbidden("GmSanctionPlayer", unapproved);
+        }
         request.setPlayerId(player).setRequestId(requestId).setOperator(operator);
         return ok(sanctions.sanction(Deadline.after(budgetMs), request.build(), peer(http)));
+    }
+
+    @PostMapping(path = "/{playerId}/cosmetic-gifts/revoke", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> revokeCosmeticGifts(@PathVariable String playerId,
+                                                      @RequestHeader(name = IDEMPOTENCY_HEADER, required = false) String key,
+                                                      @RequestBody(required = false) String body, HttpServletRequest http) {
+        long sender = parseU64(playerId);
+        RevokeCosmeticGiftsRequest.Builder request = RevokeCosmeticGiftsRequest.newBuilder();
+        String parsed = parse(body, request);
+        if (parsed != null) {
+            return badRequest(parsed);
+        }
+        long requestId = parseU64(key);
+        if (sender == 0 || (!request.getDryRun() && requestId == 0)) {
+            return badRequest("the sender player id in the path must be a non-zero decimal uint64; a non-dry-run revoke also needs "
+                    + IDEMPOTENCY_HEADER + " (non-zero decimal uint64)");
+        }
+        String operator = InboxAdminAuthFilter.authenticatedOperator(http);
+        if ((request.getSenderPlayerId() != 0 && request.getSenderPlayerId() != sender)
+                || (request.getRequestId() != 0 && request.getRequestId() != requestId)
+                || (!request.getOperator().isEmpty() && !request.getOperator().equals(operator))) {
+            return badRequest("sender_player_id / request_id / operator in the body must match the path, " + IDEMPOTENCY_HEADER
+                    + " and the operator header (or be left out)");
+        }
+        if (!request.getDryRun()) {
+            String unapproved = unapproved(request.getApproval(), operator, requestId);
+            if (unapproved != null) {
+                return forbidden("RevokeCosmeticGifts", unapproved);
+            }
+        }
+        request.setSenderPlayerId(sender).setRequestId(requestId).setOperator(operator);
+        return call(() -> gifts.revokeCosmeticGifts(Deadline.after(budgetMs), request.build(), peer(http)),
+                tip -> RevokeCosmeticGiftsResponse.newBuilder().setErrorMessage(tip).build());
     }
 
     @GetMapping(path = "/{playerId}/summary", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -159,14 +209,18 @@ public class InboxAdminController {
         if (parsed != null) {
             return badRequest(parsed);
         }
-        String operator = operator(http);
+        String operator = InboxAdminAuthFilter.authenticatedOperator(http);
         if ((request.getPlayerId() != 0 && request.getPlayerId() != player) || (request.getSeq() != 0 && request.getSeq() != s)
                 || (request.getDomainValue() != 0 && request.getDomain() != d)
                 || (!request.getOperator().isEmpty() && !request.getOperator().equals(operator))) {
             return badRequest("请求体里的 player_id / domain / seq / operator 与路径、操作人头不一致（不写也行）");
         }
+        String unapproved = unapproved(request.getApproval(), operator, 0);
+        if (unapproved != null) {
+            return forbidden("VoidItem", unapproved);
+        }
         InboxAdminStore.VoidParams params = new InboxAdminStore.VoidParams(player, d, s, request.getReason(), operator, request.getNote(),
-                peer(http), request.getMode());
+                peer(http), request.getMode(), request.getApproval());
         return call(() -> admin.voidItem(Deadline.after(budgetMs), params),
                 tip -> VoidPlayerInboxItemResponse.newBuilder().setErrorMessage(tip).build());
     }
@@ -202,7 +256,7 @@ public class InboxAdminController {
             return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON)
                     .body(formatItemGainBlocksJson(player, result));
         } catch (SQLException | RuntimeException e) {
-            log.error("[PlayerInbox] GetItemGainBlocks 失败 player={}", Long.toUnsignedString(player), e);
+            log.error("[PlayerInbox] GetItemGainBlocks failed player={}", Long.toUnsignedString(player), e);
             return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON)
                     .body("{\"error_message\":{\"id\":" + InboxTips.STORE_UNAVAILABLE + "}}");
         }
@@ -244,7 +298,7 @@ public class InboxAdminController {
         try {
             return ok(call.run());
         } catch (SQLException | RuntimeException e) {
-            log.error("[PlayerInbox] 运维接口失败", e);
+            log.error("[PlayerInbox] admin call failed", e);
             return ok(fault.apply(TipInfoMessage.newBuilder().setId(InboxTips.STORE_UNAVAILABLE).build()));
         }
     }
@@ -259,6 +313,22 @@ public class InboxAdminController {
 
     private static ResponseEntity<String> badRequest(String why) {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.TEXT_PLAIN).body(why);
+    }
+
+    private static ResponseEntity<String> forbidden(String method, String why) {
+        log.error("[PlayerInbox] {} rejected, no valid dual-control approval: {}", method, why);
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).contentType(MediaType.TEXT_PLAIN).body(why);
+    }
+
+    /** 核双人复核批准记录；合格回 null，否则是原因。requestId = 0 表示这个接口没有请求号，只核发起人就是操作人。 */
+    private static String unapproved(AdminApproval approval, String operator, long requestId) {
+        try {
+            DualControlValidator.validate(approval.getApprovalId(), approval.getProposer(), approval.getApprover(), approval.getApprovedAtMs(),
+                    operator, requestId == 0 ? null : Long.toUnsignedString(requestId), true);
+            return null;
+        } catch (SecurityException e) {
+            return e.getMessage();
+        }
     }
 
     /** JSON 体 → proto（不认识的字段拒绝）；空体按空消息。返回 null = 成功，否则是原因。 */
@@ -314,11 +384,6 @@ public class InboxAdminController {
                 return null;
             }
         }
-    }
-
-    private static String operator(HttpServletRequest http) {
-        String operator = InboxAdminAuthFilter.operator(http.getHeader(InboxAdminAuthFilter.OPERATOR_HEADER));
-        return operator == null ? "" : operator;
     }
 
     private static String peer(HttpServletRequest http) {

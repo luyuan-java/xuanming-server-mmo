@@ -20,7 +20,7 @@ import org.redisson.client.codec.StringCodec;
  *   <li>{@code drained}：判定循环写的「已可安全下线」信号，值 = 理由，TTL = draining 的剩余 TTL（不比它活得久），
  *       只在 draining 仍是判定时看到的那一份时写。</li>
  * </ul>
- * 只支持单节点 Redis（与其余键一样）。线程安全；阻塞（Redis），只在允许阻塞的线程上调用。
+ * 同一个 zone 的标记共用一个 hash tag，脚本里的键上 Cluster 也同槽。线程安全；阻塞（Redis），只在允许阻塞的线程上调用。
  */
 public final class GateDrainMarks {
 

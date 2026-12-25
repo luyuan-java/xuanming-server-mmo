@@ -7,8 +7,10 @@ import static org.mockito.Mockito.*;
 import com.game.api.proto.*;
 import com.game.contract.MessageIdRegistry;
 import com.game.guild.dispatch.GuildDispatcher;
+import com.game.guild.jianghu.GuildJianghuGrudgeService;
 import com.game.guild.metrics.GuildMetrics;
 import com.game.guild.service.*;
+import com.game.guild.war.GuildWarService;
 import com.game.proto.guild.*;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
@@ -16,7 +18,7 @@ import org.junit.jupiter.api.Test;
 
 class ActivityRoutingTest {
     @Test
-    void 五个活动契约实际进入处理器而非功能占位() throws Exception {
+    void 五个活动方法各进各的处理器() throws Exception {
         var activities = mock(GuildActivityService.class);
         when(activities.forActor(any())).thenReturn(activities); // 本例只测派发；SQL身份验证有独立回归。
         when(activities.list(eq(7L), any(), any())).thenReturn(GetGuildActivitiesResponse.getDefaultInstance());
@@ -27,7 +29,8 @@ class ActivityRoutingTest {
         var registry = MessageIdRegistry.loadFromClasspath();
         var dispatcher =
                 new GuildDispatcher(registry, mock(GuildService.class), mock(GuildManageService.class), mock(GuildRankService.class),
-                        mock(GuildEconomyService.class), activities, Runnable::run, new GuildMetrics(new SimpleMeterRegistry()), 3500);
+                        mock(GuildEconomyService.class), activities, mock(GuildWarService.class), mock(GuildJianghuGrudgeService.class),
+                        Runnable::run, new GuildMetrics(new SimpleMeterRegistry()), 3500);
         for (String method :
                 List.of("GetGuildActivities", "LightGuildLantern", "ClaimGuildReunion", "StartGuildTrial", "RespondGuildTrialInvite")) {
             var contract = registry.byId(registry.requireId("GuildService", method)).orElseThrow();

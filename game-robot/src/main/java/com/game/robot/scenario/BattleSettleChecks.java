@@ -2,6 +2,7 @@ package com.game.robot.scenario;
 
 import com.game.proto.BagInfo;
 import com.game.proto.BagItemInfo;
+import com.game.proto.BattleCurrencyGain;
 import com.game.proto.BattleEndS2C;
 import com.game.proto.BattleItemEntry;
 import com.game.proto.BattleMonsterDefeat;
@@ -11,6 +12,7 @@ import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.PrepareBattleResponse;
 import com.game.proto.SceneInfoComp;
+import com.game.proto.eBattleOutcome;
 import com.game.proto.team.TeamMemberView;
 import com.game.proto.team.TeamView;
 import com.game.robot.client.AdminClient;
@@ -48,7 +50,7 @@ final class BattleSettleChecks {
     /**
      * 本场景第 4 步会打到的在途闸（§13.8 第 13 步逐个断言有增长）。取值 = game-scene {@code SceneMetrics.BattleGate} 的枚举名小写
      * （{@code SceneMetrics.counters} 用 {@code tagValue}）：63 → enter_scene、168 → attribute、185 / 187 → pet、192 → bag_sort、
-     * 84（施法者 7004 与目标 7002）→ skill、134 → move。
+     * 84 → skill、134 → move。
      */
     static final List<String> EXERCISED_GATES = List.of("enter_scene", "attribute", "pet", "bag_sort", "skill", "move");
     /**
@@ -260,7 +262,7 @@ final class BattleSettleChecks {
      * 汇总行（§13.8 第 14 步）。全部检查通过且没有登记失败步骤才是 OK；失败时带出失败的步骤号（逗号分隔，按第一次失败的先后）。
      * 有失败却没有登记到任何步骤（不该发生：所有检查都包在步骤里）时写 {@code step=?}。
      *
-     * @param gold 完整一局的 gold_gain（没打到为 −1）
+     * @param gold 完整一局实际入账的银两（大厅 150 的 silver_gain；没打到为 −1）
      */
     static String summaryLine(boolean passed, List<String> failedSteps, long battleId, long gold, int mission, boolean reloginOk,
                               boolean offlineOk) {
@@ -293,7 +295,8 @@ final class BattleSettleChecks {
     }
 
     /**
-     * robot 自己发的 battle_id：毫秒时间戳 × 1000 + 序号，严格递增、跨次运行不重复（D13 的局序依赖 battle_id 随时间递增，§10.4）。
+     * robot 自己发的 battle_id：毫秒时间戳 × 1000 + 序号，严格递增、跨次运行不重复。robot 造的结算不带 finished_at_ms，
+     * scene 进场补应用时先比结束时刻、再比 battle_id，所以这里递增就等于按发出的先后应用。
      * 只在场景线程上用。
      */
     static final class BattleIdSequence {
@@ -461,6 +464,61 @@ final class BattleSettleChecks {
         }
         if (!lobby.getSettlement().equals(direct.getSettlement())) {
             return "settlement 不同：大厅 " + oneLine(lobby.getSettlement()) + " / 直连 " + oneLine(direct.getSettlement());
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------ 结算的收益
+
+    /**
+     * 结算里明写的银两：币种集合非空时只认集合（奖励按场配置之后引擎只写集合、gold_gain 恒为 0），为空时才看旧字段——与 game-scene 的
+     * {@code SettlementCurrencies} 同一口径。实际入账的数还要与进度奖励表取较大值、再过每周上限，只写在大厅 150 的 {@code silver_gain} 里。
+     */
+    static long explicitSilver(BattleSettlementData settlement) {
+        if (settlement.getCurrencyGainsCount() == 0) {
+            return settlement.getGoldGain();
+        }
+        long silver = 0;
+        for (BattleCurrencyGain gain : settlement.getCurrencyGainsList()) {
+            if (gain.getCurrencyType() == BattleSettleScenario.GOLD) {
+                silver += gain.getAmount();
+            }
+        }
+        return silver;
+    }
+
+    /** 结算落地后的钱包（54 按币种号排列）：银两加大厅 150 的 {@code silver_gain}，其余币种按结算条目原样加。 */
+    static List<Long> expectedCurrencies(List<Long> before, BattleSettlementData settlement, long silverGain) {
+        List<Long> after = new ArrayList<>(before);
+        after.set(BattleSettleScenario.GOLD, before.get(BattleSettleScenario.GOLD) + silverGain);
+        for (BattleCurrencyGain gain : settlement.getCurrencyGainsList()) {
+            int type = gain.getCurrencyType();
+            if (type != BattleSettleScenario.GOLD) {
+                after.set(type, after.get(type) + gain.getAmount());
+            }
+        }
+        return after;
+    }
+
+    /**
+     * 单人 PvE 一局的收益（大厅 150 上与近期战斗结果同源的那几个字段）说不说得通，判据同基线 {@code battleSmokeSoloRewardError}：
+     * 赢了经验一定大于 0（满级照加）、等级不倒退；银两受每周上限，封顶后可以是 0，但要带衰减标记；输了或打平两样都是 0。
+     * 符合返回 null，否则返回原因。
+     */
+    static String soloRewardProblem(BattleEndS2C lobbyEnd) {
+        long exp = lobbyEnd.getExpGain();
+        long silver = lobbyEnd.getSilverGain();
+        if (lobbyEnd.getOutcome() != eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN) {
+            return exp == 0 && silver == 0 ? null : "没有打赢却有收益：outcome=" + lobbyEnd.getOutcome() + " exp_gain=" + exp + " silver_gain=" + silver;
+        }
+        if (exp == 0 || lobbyEnd.getTotalExpAfter() < exp) {
+            return "打赢了但经验不对：exp_gain=" + exp + " total_exp_after=" + lobbyEnd.getTotalExpAfter();
+        }
+        if (lobbyEnd.getLevelBefore() == 0 || lobbyEnd.getLevelAfter() < lobbyEnd.getLevelBefore()) {
+            return "等级不对：level_before=" + lobbyEnd.getLevelBefore() + " level_after=" + lobbyEnd.getLevelAfter();
+        }
+        if (silver == 0 && !lobbyEnd.getBattleSilverDiminished()) {
+            return "打赢了但 silver_gain=0，又没有每周上限的标记 battle_silver_diminished";
         }
         return null;
     }

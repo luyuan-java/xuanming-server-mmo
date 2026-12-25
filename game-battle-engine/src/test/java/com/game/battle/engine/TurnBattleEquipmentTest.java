@@ -83,7 +83,7 @@ class TurnBattleEquipmentTest {
                 boolean critical = type == (physical ? 1 : 0);
                 assertThat(damage(r.result)).singleElement().satisfies(e -> {
                     assertThat(e.getIsCritical()).isEqualTo(critical);
-                    assertThat(e.getValue()).isEqualTo(type == 99 ? 3 : critical ? 60 : 30);
+                    assertThat(e.getValue()).isEqualTo(type == 99 ? 3 : critical ? 50 : 25);
                 });
                 assertThat(r.engine.rngDrawsForTest()).isEqualTo(critical ? 1 : 0);
             }
@@ -91,7 +91,7 @@ class TurnBattleEquipmentTest {
         var basic = fixture();
         basic.a.getCombatBuilder().setPhysicalCritRate(80);
         basic.a.getBaseAttributesBuilder().setCritchance(20);
-        assertThat(damage(round(basic).result)).singleElement().satisfies(e -> assertThat(e.getValue()).isEqualTo(60));
+        assertThat(damage(round(basic).result)).singleElement().satisfies(e -> assertThat(e.getValue()).isEqualTo(50));
     }
 
     @Test
@@ -103,11 +103,11 @@ class TurnBattleEquipmentTest {
             f.data.addSkill(SKILL_DAMAGE).setDamageType(type).setAttackMultiplier(1);
             f.data.setSkillDamage(SKILL_DAMAGE, 10);
             assertThat(damage(round(f, action(BATTLE_ACTION_SKILL, PLAYER_B, SKILL_DAMAGE)).result))
-                    .singleElement().satisfies(e -> assertThat(e.getValue()).isEqualTo(type == 1 ? 15 : type == 0 ? 21 : 3));
+                    .singleElement().satisfies(e -> assertThat(e.getValue()).isEqualTo(type == 1 ? 13 : type == 0 ? 18 : 3));
         }
         var f = fixture();
         f.b.setDefense(-1L).getCombatBuilder().setPhysicalResist(-1L);
-        assertThat(damage(round(f).result)).singleElement().satisfies(e -> assertThat(e.getValue()).isEqualTo(12));
+        assertThat(damage(round(f).result)).singleElement().satisfies(e -> assertThat(e.getValue()).isEqualTo(10));
     }
 
     @Test
@@ -115,18 +115,18 @@ class TurnBattleEquipmentTest {
         var f = fixture();
         f.a.getCombatBuilder().setComboRate(100).setPhysicalCritRate(100);
         var r = round(f);
-        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(60L, 30L);
+        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(50L, 25L);
         assertThat(damage(r.result)).extracting(BattleEventItem::getHitKind).containsExactly(BATTLE_HIT_NORMAL, BATTLE_HIT_COMBO);
         assertThat(damage(r.result)).extracting(BattleEventItem::getGroupId).containsExactly(1, 1);
         assertThat(damage(r.result)).extracting(BattleEventItem::getHitIndex).containsExactly(0, 1);
         assertThat(r.engine.rngDrawsForTest()).isEqualTo(2);
         var odd = fixture();
         odd.a.setPhysicalAttack(91).getCombatBuilder().setComboRate(100);
-        assertThat(damage(round(odd).result)).extracting(BattleEventItem::getValue).containsExactly(31L, 16L);
+        assertThat(damage(round(odd).result)).extracting(BattleEventItem::getValue).containsExactly(26L, 13L);
         var tiny = fixture();
         tiny.a.setPhysicalAttack(0).getCombatBuilder().setComboRate(100);
         tiny.b.setDefense(-1L);
-        assertThat(damage(round(tiny).result)).extracting(BattleEventItem::getValue).containsExactly(2L, 1L);
+        assertThat(damage(round(tiny).result)).as("10 × 0.1 × 0.25 = 0.25，两段都向上取整到 1").extracting(BattleEventItem::getValue).containsExactly(1L, 1L);
     }
 
     @Test
@@ -163,7 +163,7 @@ class TurnBattleEquipmentTest {
         f.a.setPhysicalAttack(91).setDefense(-1L).getCombatBuilder().setComboRate(100).setPhysicalResist(100);
         f.b.getCombatBuilder().setReflectRate(100);
         var r = round(f);
-        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(31L, 16L, 16L, 8L);
+        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(26L, 13L, 13L, 7L);
         assertThat(damage(r.result)).extracting(BattleEventItem::getHitIndex).containsExactly(0, 0, 1, 1);
         assertThat(damage(r.result)).extracting(BattleEventItem::getGroupId).containsExactly(1, 1, 1, 1);
         assertThat(damage(r.result).get(1).getSourceId()).isEqualTo(PLAYER_B);
@@ -178,7 +178,7 @@ class TurnBattleEquipmentTest {
         f.a.getCombatBuilder().setComboRate(50);
         f.b.getCombatBuilder().setReflectRate(100).setCounterRate(50);
         var r = round(f);
-        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(30L, 5L);
+        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(25L, 5L);
         assertThat(stateActor(r.result.getState(), PLAYER_A).getIsDead()).isTrue();
         assertThat(r.result.getState().getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN);
         assertThat(r.engine.rngDrawsForTest()).isZero();
@@ -192,7 +192,7 @@ class TurnBattleEquipmentTest {
         var engine = TestBattles.start(f.request, f.data);
         engine.submitAction(PLAYER_A, action(BATTLE_ACTION_DEFEND));
         engine.submitAction(PLAYER_B, action(BATTLE_ACTION_ATTACK, PLAYER_A));
-        assertThat(damage(engine.resolveCurrentRound())).extracting(BattleEventItem::getValue).containsExactly(15L, 8L);
+        assertThat(damage(engine.resolveCurrentRound())).extracting(BattleEventItem::getValue).containsExactly(13L, 7L);
     }
 
     @Test
@@ -217,7 +217,7 @@ class TurnBattleEquipmentTest {
         f.a.getCombatBuilder().setCounterRate(100).setReflectRate(100);
         f.b.getCombatBuilder().setCounterRate(100).setComboRate(100).setPhysicalCritRate(100);
         var r = round(f);
-        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(30L, 60L);
+        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(25L, 50L);
         assertThat(damage(r.result)).extracting(BattleEventItem::getHitKind).containsExactly(BATTLE_HIT_NORMAL, BATTLE_HIT_COUNTER);
         assertThat(damage(r.result)).extracting(BattleEventItem::getGroupId).containsExactly(1, 2);
         assertThat(damage(r.result)).extracting(BattleEventItem::getHitIndex).containsExactly(0, 0);
@@ -246,7 +246,7 @@ class TurnBattleEquipmentTest {
         f.a.getBaseAttributesBuilder().setHealth(5);
         f.b.getCombatBuilder().setCounterRate(100);
         var r = round(f);
-        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(30L, 5L);
+        assertThat(damage(r.result)).extracting(BattleEventItem::getValue).containsExactly(25L, 5L);
         assertThat(stateActor(r.result.getState(), PLAYER_A).getIsDead()).isTrue();
         assertThat(r.result.getState().getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN);
     }
@@ -263,7 +263,7 @@ class TurnBattleEquipmentTest {
         assertThat(levels).containsExactly(17.0);
         assertThat(stateActor(r.result.getState(), PLAYER_A).getLevel()).isEqualTo(10);
         assertThat(damage(r.result).stream().filter(e -> e.getSourceId() == PLAYER_A).toList())
-                .extracting(BattleEventItem::getValue).containsExactly(33L, 33L);
+                .extracting(BattleEventItem::getValue).containsExactly(27L, 27L);
     }
 
     @Test
@@ -275,18 +275,18 @@ class TurnBattleEquipmentTest {
             var oracle = new BattleRandom(seed);
             var expected = new ArrayList<String>();
             boolean critical = oracle.rand01() < .37;
-            long dealt = critical ? 60 : 30;
+            long dealt = critical ? 50 : 25;
             expected.add("1:0:NORMAL:" + dealt + ":" + critical);
-            if (oracle.rand01() * 100 < 41) expected.add("1:0:REFLECT:" + (dealt / 2) + ":false");
+            if (oracle.rand01() * 100 < 41) expected.add("1:0:REFLECT:" + ((dealt + 1) / 2) + ":false");
             if (oracle.rand01() * 100 < 53) {
                 critical = oracle.rand01() < .37;
-                dealt = critical ? 30 : 15;
+                dealt = critical ? 25 : 13;
                 expected.add("1:1:COMBO:" + dealt + ":" + critical);
                 if (oracle.rand01() * 100 < 41) expected.add("1:1:REFLECT:" + ((dealt + 1) / 2) + ":false");
             }
             if (oracle.rand01() * 100 < 61) {
                 critical = oracle.rand01() < .29;
-                expected.add("2:0:COUNTER:" + (critical ? 60 : 30) + ":" + critical);
+                expected.add("2:0:COUNTER:" + (critical ? 50 : 25) + ":" + critical);
             }
             var r = round(f);
             assertThat(damage(r.result)).extracting(e -> e.getGroupId() + ":" + e.getHitIndex() + ":"
@@ -342,5 +342,13 @@ class TurnBattleEquipmentTest {
                 com.game.proto.EquipmentEffects.newBuilder().putAilmentHitBps(1, 1701).build())).isFalse();
         assertThat(BattleEquipment.initialize(BattleActorState.newBuilder(),
                 com.game.proto.EquipmentEffects.newBuilder().setSpeedBps(201).build())).isFalse();
+
+        // 第一件法宝合法、第二件不合法：整份不收，也不留下第一件的触发状态（守旗阵旧快照会不带装备照常上阵）
+        var rejected = BattleActorState.newBuilder().setMaxHealth(1000);
+        var halfValid = com.game.proto.EquipmentEffects.newBuilder();
+        halfValid.addArtifactsBuilder().setItemId(1).setEffectId(1).setBonusBps(100).setPerRoundLimit(1);
+        halfValid.addArtifactsBuilder().setItemId(2).setEffectId(99).setBonusBps(100).setPerRoundLimit(1);
+        assertThat(BattleEquipment.initialize(rejected, halfValid.build())).isFalse();
+        assertThat(rejected.build()).isEqualTo(BattleActorState.newBuilder().setMaxHealth(1000).build());
     }
 }

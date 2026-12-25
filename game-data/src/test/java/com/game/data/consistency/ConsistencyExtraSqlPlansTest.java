@@ -118,7 +118,7 @@ class ConsistencyExtraSqlPlansTest {
 
             var result = run(db, "zone.guild_member_home");
 
-            assertThat(result.status()).isEqualTo(Status.BLOCK);
+            assertThat(result.status()).isEqualTo(Status.WARN);
             assertThat(result.scannedCount()).isEqualTo(2);
             assertThat(result.confirmedBad()).isEqualTo(1);
             assertThat(result.reasons()).containsExactly("guild_member_home_mismatch");
@@ -126,7 +126,32 @@ class ConsistencyExtraSqlPlansTest {
     }
 
     @Test
-    void 合服写闸关闭时成员与帮会分阶段归属不同只能未知() throws Exception {
+    void 合服后按最终区比较归属_映射中途变化或写坏时不下结论() throws Exception {
+        try (var db = memory()) {
+            guildSchema(db);
+            execute(db,
+                    "INSERT INTO zone_merged_into VALUES(1,2),(2,3)",
+                    "INSERT INTO guild VALUES(1,10,10,3),(2,20,10,2)",
+                    "INSERT INTO player VALUES(10,1),(20,4)",
+                    "INSERT INTO guild_member VALUES(1,10,3),(2,20,3)");
+            var merged = run(db, "zone.guild_member_home");
+            assertThat(merged.scannedCount()).isEqualTo(2);
+            assertThat(merged.confirmedBad()).as("只有 4 区的 20 号不同区").isEqualTo(1);
+
+            var changing = service(reader(db), budget -> update(db, "UPDATE zone_merged_into SET target_zone=5 WHERE zone_id=2"))
+                    .run(request("zone.guild_member_home")).results().getFirst();
+            assertThat(changing.confirmedBad()).isZero();
+            assertThat(changing.reasons()).containsExactly("concurrent_change");
+
+            execute(db, "UPDATE zone_merged_into SET target_zone=1 WHERE zone_id=2");
+            var broken = run(db, "zone.guild_member_home");
+            assertThat(broken.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(broken.reasons()).containsExactly("merged_zones_unresolved");
+        }
+    }
+
+    @Test
+    void 冻结维护写闸关闭时成员与帮会归属不同只能未知() throws Exception {
         try (var db = memory()) {
             guildSchema(db);
             execute(db,
@@ -145,7 +170,7 @@ class ConsistencyExtraSqlPlansTest {
     }
 
     @Test
-    void 合服写闸关闭时挂单区与卖家归属两项均未知而不报告坏行() throws Exception {
+    void 冻结维护写闸关闭时挂单区与卖家归属两项均未知而不报告坏行() throws Exception {
         try (var db = memory()) {
             tradeSchema(db);
             execute(db,
@@ -283,12 +308,12 @@ class ConsistencyExtraSqlPlansTest {
     }
 
     @Test
-    void 活跃挂单区为零缺失或退休均阻断_正常已知区通过() throws Exception {
+    void 活跃挂单区为零或缺失均阻断_已合走的区和正常区都通过() throws Exception {
         try (var db = memory()) {
             tradeSchema(db);
             execute(db,
                     "INSERT INTO zone_config VALUES(1),(2)",
-                    "INSERT INTO zone_merged_into VALUES(2)",
+                    "INSERT INTO zone_merged_into VALUES(2,1)",
                     "INSERT INTO trade_listing VALUES(1,1,1,0,10,1),(2,2,1,99,10,1),"
                             + "(3,3,1,2,10,1),(4,5,1,1,10,1)");
 
@@ -297,9 +322,8 @@ class ConsistencyExtraSqlPlansTest {
             assertThat(result.status()).isEqualTo(Status.BLOCK);
             assertThat(result.coverage()).isEqualTo(Coverage.COMPLETE);
             assertThat(result.scannedCount()).isEqualTo(4);
-            assertThat(result.confirmedBad()).isEqualTo(3);
-            assertThat(result.reasons()).containsExactlyInAnyOrder(
-                    "listing_zone_zero", "listing_zone_missing", "listing_zone_retired");
+            assertThat(result.confirmedBad()).isEqualTo(2);
+            assertThat(result.reasons()).containsExactlyInAnyOrder("listing_zone_zero", "listing_zone_missing");
         }
     }
 
@@ -525,7 +549,6 @@ class ConsistencyExtraSqlPlansTest {
         execute(db,
                 "CREATE TABLE player(player_id BIGINT PRIMARY KEY,zone_id BIGINT)",
                 "CREATE TABLE zone_config(zone_id BIGINT PRIMARY KEY)",
-                "CREATE TABLE zone_merged_into(zone_id BIGINT PRIMARY KEY)",
                 "CREATE TABLE trade_listing(listing_id BIGINT PRIMARY KEY,status INT,version BIGINT,market_zone BIGINT,"
                         + "seller_player_id BIGINT,seller_zone_at_listing BIGINT)",
                 "CREATE TABLE trade_favorite(player_id BIGINT,listing_id BIGINT,PRIMARY KEY(player_id,listing_id))");
@@ -534,7 +557,8 @@ class ConsistencyExtraSqlPlansTest {
     private static void routeSchema(Connection db) throws Exception {
         execute(db,
                 "CREATE TABLE route_meta(id INT PRIMARY KEY,generation VARCHAR(36),writable INT,fence_shards INT)",
-                "INSERT INTO route_meta VALUES(1,'00000000-0000-0000-0000-000000000001',1,64)");
+                "INSERT INTO route_meta VALUES(1,'00000000-0000-0000-0000-000000000001',1,64)",
+                "CREATE TABLE zone_merged_into(zone_id BIGINT PRIMARY KEY,target_zone BIGINT)");
     }
 
     private static void opsSchema(Connection db) throws Exception {

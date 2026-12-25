@@ -85,7 +85,7 @@ class GatherHooksCallSiteTest {
             spectate.putWatchable(OLD_BATTLE, T0 - 10_000);
             String mark = LocalObserverOperation.create(old, playerId,
                     BattleRouting.newBuilder().setGateNodeId(1).setGateInstanceId("gate-test").setSessionId(7).build(),
-                    "旧观众", java.util.UUID.randomUUID().toString(), T0).mark();
+                    "旧观众", java.util.UUID.randomUUID().toString(), T0, 0L).mark();
             spectate.putMark(playerId, mark);
             return mark;
         }

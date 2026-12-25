@@ -40,13 +40,14 @@ class PlayerStateSchemaLedgerTest {
             "game.storage.PlayerSeasonState", // SeasonFeatureAndServiceTest：PlayerSeason 恢复、解锁徽章与存盘保留未知字段往返。
             "game.storage.PlayerSeasonSealRecordState", // SeasonFeatureAndServiceTest：赛季印记录 toBuilder 原样保留未知字段往返。
             "game.storage.PlayerCraftState", // EquipQualityAndSkillCraftTest：PlayerCraft 恢复、确认战报与存盘保留未知字段往返。
+            "game.storage.CraftedSkillBookEntryState", // CraftProxyOrderTest：书架里没动过的书在另一本成书之后存盘保留未知字段往返。
             "game.storage.TrialJournalSoloRecordState", // TrialJournalFeatureAndServiceTest：单人最佳纪录恢复、更新与存盘保留未知字段往返。
             "game.storage.TrialJournalCoopRecordState", // TrialJournalFeatureAndServiceTest：合战最佳纪录恢复、更新与存盘保留未知字段往返。
             "game.storage.TrialJournalEntryRecordState", // TrialJournalFeatureAndServiceTest：试炼格纪录恢复、更新与存盘保留未知字段往返。
             "game.storage.SkillCooldownListState", // RealtimeCooldownBuffPersistenceTest：空/非空冷却列表未知字段往返。
             "game.storage.SavedBuffListState", // RealtimeCooldownBuffPersistenceTest：下线保留 Buff 列表未知字段往返。
             "game.storage.SavedBuffEntryState", // RealtimeCooldownBuffPersistenceTest：保留 Buff 条目与未识别表行未知字段往返。
-            "game.storage.MailOutboxEntryState", // AuditOutboxAndReservationSchemaTest：待寄出箱条目未知字段往返。
+            "game.storage.MailOutboxEntryState", // SaveComponentSchemaTest：待寄出箱条目未知字段往返。
             "game.storage.PlayerTravelPassState", // TravelPassFeatureAndServiceTest：游历手记书架未知字段往返。
             "game.storage.SavedBattleBuildBookmarkState", // SeasonFeatureAndServiceTest：配装收藏夹条目未知字段往返。
             "game.storage.RewardedAdLedgerState", // RewardedAdFeatureAndServiceTest：多槽位周账本与神秘商人个人换货未知字段往返。

@@ -1,299 +1,262 @@
 package com.game.gate.session;
 
+import com.game.gate.metrics.GateMetrics.RequestResult;
+import com.game.gate.metrics.GateMetrics.SceneLaneEvent;
 import com.game.proto.ClientRequest;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 
 /**
- * 每会话发往 scene 的保序队列与换节点暂存重投状态机（对齐 {@code docs/design/client-scene-request-handoff-hold.md} 定案及 S13 旧场景消息闸）：
+ * 一个会话发往 scene 的队列：请求一条回来了才发下一条；scene 说「这条没执行，稍后再投」的放回队头重投。
+ * 玩家在两个 scene 节点之间搬家的那一小段时间里，点背包、点任务这类请求靠它撑过去，不用玩家自己重试。
+ * 设计与取舍见 {@code docs/design/gate-scene-request-lane.md}；C++ 版是 {@code scene_lane.h} / {@code client_scene_lane.cpp}。
+ *
  * <ul>
- *   <li><b>请求-响应单飞</b>：同一时刻至多 1 条请求在途，后续请求与单向消息按到达顺序排队（上限 {@value #MAX_DEPTH}）；</li>
- *   <li><b>旧场景消息闸（S13）</b>：每条消息入队时记录收包时刻的场景路由 {@link RouteKey}；发出或重投时若当前路由已变，
- *       置 {@code receivedOnPreviousRoute = true} 交由 scene 拦截白名单外的场景绑定消息；</li>
- *   <li><b>稍后重投</b>：scene 回 {@code retry_later}（确定未执行）时放回队头，间隔不小于 {@value #RETRY_INTERVAL_MS} ms 重投，
- *       自收包起超过 {@value #MAX_WAIT_MS} ms（或已推 124 重定向）回信封 1003；超时/断连等结果未知不重投；</li>
- *   <li><b>单向消息</b>：前面没有未发请求即直发；有则跟在后面、待前面发出即刻跟发（不等回包）；队头进入重投等待时，
- *       排在后面的单向消息不等它并立刻按各自收包路由发出；超 2s 或队列满直接丢弃；</li>
- *   <li><b>在途超时兜底</b>：单条在途超过 {@value #INFLIGHT_WATCHDOG_MS} ms（12s 调用上限 + 1s ≤ 15s 客户端超时）主动判丢回 1003；</li>
- *   <li><b>重定向（124）收口</b>：尚未发出的排队请求逐条回 1003；在途那条照常下发回包，若之后回 {@code retry_later} 当场回 1003。</li>
+ *   <li><b>每个请求恰好一个结果</b>：scene 的应答，或 gate 回的信封 1003 / 1008。等不到应答的（{@value #IN_FLIGHT_TIMEOUT_MS} ms 没回、
+ *       那条链路没了）回 1003，<b>不重投</b>——它可能已经执行；之后才到的应答由调用方丢弃（{@link #takeAnswered} 认不出）。</li>
+ *   <li><b>按发出时的链路认领应答</b>，与会话现在绑在哪个场景无关：换节点时，源节点对在途请求的应答会在会话改绑之后才到。</li>
+ *   <li><b>单向消息</b>（移动等，没有应答）不占在途：前面没有排着的就直接发，有就跟在后面；队头在等重投时不陪它等。</li>
+ *   <li><b>旧路由标记</b>：发出时会话已不在收包时的那个场景，就在帧里带上，由 scene 决定这条在新场景里还能不能执行。</li>
  * </ul>
- * 仅在所属会话的 Netty EventLoop 线程上读写。
+ * 只在会话所属的 EventLoop 上用，不加锁；本类不挂定时器，到点由调用方按 {@link #nextDueMs} 来 {@link #tick}。
  */
-public final class SceneRequestLane {
+final class SceneRequestLane {
 
-    public static final int MAX_DEPTH = 32;
-    public static final long RETRY_INTERVAL_MS = 200L;
-    public static final long MAX_WAIT_MS = 2_000L;
-    /** 预算不变式：12000ms 调用上限 + 1000ms 兜底余量 + 2000ms 等待上限 <= 15000ms 客户端超时。 */
-    public static final long SCENE_CALL_TIMEOUT_MS = 12_000L;
-    public static final long INFLIGHT_WATCHDOG_MS = SCENE_CALL_TIMEOUT_MS + 1_000L;
+    /** 排队 + 在途的上限（C++ {@code kMaxSceneLaneDepth}）。 */
+    static final int MAX_DEPTH = 64;
+    /** 重投间隔。 */
+    static final long RETRY_INTERVAL_MS = 200L;
+    /** 从收包算起，最多等这么久还没（重新）发出就回 1003。 */
+    static final long MAX_WAIT_MS = 2_000L;
+    /** 一条请求发出后最多等这么久。不变式：本值 + {@link #MAX_WAIT_MS} + 1 s ≤ 客户端请求超时 15 s。 */
+    static final long IN_FLIGHT_TIMEOUT_MS = 12_000L;
+    /** {@link #nextDueMs}：现在没有要等的事。 */
+    static final long NOTHING_DUE = Long.MAX_VALUE;
 
-    /** 收包/发送时刻的场景路由身份（scene 节点 + 链路代次 + 可选场景实例号）。 */
-    public record RouteKey(int sceneNodeId, long linkGen, long sceneId) {
-        public static final RouteKey NONE = new RouteKey(0, 0L, 0L);
-
-        public boolean isSameRoute(RouteKey other) {
-            return other != null
-                    && this.sceneNodeId == other.sceneNodeId
-                    && this.linkGen == other.linkGen
-                    && this.sceneId == other.sceneId;
-        }
+    /** 会话此刻在哪个场景：节点、链路代次、场景实例（0 = 不在场景里，或正在换图、还不知道新的）。 */
+    record RouteKey(int sceneNodeId, long linkGen, long sceneId) {
     }
 
-    /** 发出一条场景帧的回调（由 ClientDispatcher 实现）。 */
-    public interface Sender {
-        /** @return true 已写入链路；false 确定未发出（无路由或链路不可用） */
-        boolean sendToScene(ClientRequest request, boolean receivedOnPreviousRoute);
+    /** 车道要会话层做的事（{@link ClientDispatcher} 实现）。 */
+    interface Sender {
+        RouteKey currentRoute();
 
-        /** 回带请求 id 的信封错误（1003 / 1008）。 */
+        /** 按会话当前的场景绑定发出。返回 {@code FORWARDED}，或确定没有发出的原因（{@code NOT_IN_SCENE} / {@code LINK_UNAVAILABLE}）。 */
+        RequestResult sendToScene(ClientRequest request, boolean receivedOnPreviousRoute);
+
+        /** 回带请求 id 的信封错误。 */
         void failRequest(ClientRequest request, int tipId);
 
-        /** 返回当前会话的场景路由。 */
-        RouteKey currentRoute();
+        /** 一条消息在 gate 的去向定了；每条恰好一次。 */
+        void count(MessageRoute route, RequestResult result);
+
+        void event(SceneLaneEvent event);
     }
 
     private static final class Entry {
+        final MessageRoute route;
         final ClientRequest request;
         final boolean oneWay;
-        final RouteKey receiptRoute;
+        final RouteKey receivedOn;
         final long receivedAtMs;
+        /** 最近一次发出走的路由；null = 从没发出过（去向还没计）。 */
+        RouteKey sentOn;
+        long sentAtMs;
 
-        Entry(ClientRequest request, boolean oneWay, RouteKey receiptRoute, long receivedAtMs) {
+        Entry(MessageRoute route, ClientRequest request, RouteKey receivedOn, long receivedAtMs) {
+            this.route = route;
             this.request = request;
-            this.oneWay = oneWay;
-            this.receiptRoute = receiptRoute;
+            // shortcut: 请求号为 0 的请求没法跟应答对上，按单向消息发（保序、不等它回来）；客户端从 1 起编号，要支持 0 得给链路帧加发送序号
+            this.oneWay = !route.hasResponse() || request.getId() == 0L;
+            this.receivedOn = receivedOn;
             this.receivedAtMs = receivedAtMs;
         }
     }
 
     private final ArrayDeque<Entry> queue = new ArrayDeque<>();
     private Entry inFlight;
-    private long inFlightSentAtMs;
-    /** 队头请求正在等待重投的解锁时刻（0 = 无重投等待）。 */
-    private long retryNotBeforeMs;
+    /** 队头是一条等重投的请求，到 {@link #retryAtMs} 才能再发。这期间没有在途。 */
+    private boolean holding;
+    private long retryAtMs;
     private boolean redirected;
 
-    /** 是否仍有在途或排队消息（gate 排空迁移遇到非空时本拍跳过）。 */
-    public boolean hasPendingWork() {
+    /** 还有在途或排着的（排空迁移遇到就跳过这个会话）。 */
+    boolean hasPendingWork() {
         return inFlight != null || !queue.isEmpty();
     }
 
-    public int depth() {
-        return queue.size() + (inFlight != null ? 1 : 0);
+    int depth() {
+        return queue.size() + (inFlight == null ? 0 : 1);
     }
 
-    public boolean isHoldingForRetry() {
-        return retryNotBeforeMs > 0L && inFlight == null && !queue.isEmpty() && !queue.peekFirst().oneWay;
+    /** 下一次必须 {@link #tick} 的时刻。 */
+    long nextDueMs() {
+        if (inFlight != null) {
+            return inFlight.sentAtMs + IN_FLIGHT_TIMEOUT_MS;
+        }
+        return holding ? retryAtMs : NOTHING_DUE;
     }
 
-    public long retryNotBeforeMs() {
-        return retryNotBeforeMs;
-    }
-
-    /**
-     * 入队一条发往 scene 的消息并尽量推进发出。
-     *
-     * @param oneWay true = 单向无应答（如移动上报）；false = 请求-响应
-     */
-    public void submit(ClientRequest request, boolean oneWay, long nowMs, Sender sender) {
-        Objects.requireNonNull(request, "request");
-        Objects.requireNonNull(sender, "sender");
-        RouteKey receipt = Objects.requireNonNullElse(sender.currentRoute(), RouteKey.NONE);
-        if (redirected) {
-            if (!oneWay) {
-                sender.failRequest(request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
-            }
+    /** 收到一条发往 scene 的消息：能发就发，不能就排着；排满时请求回 1008、单向消息丢弃。 */
+    void submit(MessageRoute route, ClientRequest request, long nowMs, Sender sender) {
+        Entry entry = new Entry(route, request, sender.currentRoute(), nowMs);
+        if (entry.oneWay && (queue.isEmpty() || holding)) {
+            deliver(entry, nowMs, sender);
             return;
         }
-        if (oneWay) {
-            // 定案 §2：前面没有还没发出的请求就直发；有则排在后面（队头等重投时不挡单向）
-            if (!hasUnsentRequestReadyToSend() && !isHoldingForRetry()) {
-                dispatchOneWay(new Entry(request, true, receipt, nowMs), nowMs, sender);
-                return;
-            }
-            if (isHoldingForRetry()) {
-                // 队头在等重投：单向消息不等它，立即按自身收包路由发出
-                dispatchOneWay(new Entry(request, true, receipt, nowMs), nowMs, sender);
-                return;
-            }
-            if (depth() >= MAX_DEPTH) {
-                return; // 单向队列满直接丢弃
-            }
-            queue.addLast(new Entry(request, true, receipt, nowMs));
-            return;
-        }
-        // 请求-响应
         if (depth() >= MAX_DEPTH) {
-            sender.failRequest(request, ClientDispatcher.TIP_RATE_LIMIT_EXCEEDED);
-            return;
-        }
-        queue.addLast(new Entry(request, false, receipt, nowMs));
-        pump(nowMs, sender);
-    }
-
-    /** 收到 scene 对应某请求 id 的业务回包（完成单飞并推进下一条）。 */
-    public void onResponse(long requestId, long nowMs, Sender sender) {
-        if (inFlight != null && inFlight.request.getId() == requestId) {
-            inFlight = null;
-            inFlightSentAtMs = 0L;
-            retryNotBeforeMs = 0L;
-            pump(nowMs, sender);
-        }
-    }
-
-    /**
-     * 收到 scene 回 {@code ClientForwardRetryLater}（确定未执行）：
-     * 放回队头、设定 >=200ms 重投等待；超 2000ms 或已重定向直接回 1003；立即冲刷排在其后的单向消息。
-     */
-    public void onRetryLater(long requestId, long nowMs, Sender sender) {
-        if (inFlight == null || inFlight.request.getId() != requestId) {
-            return;
-        }
-        Entry head = inFlight;
-        inFlight = null;
-        inFlightSentAtMs = 0L;
-        if (redirected || nowMs - head.receivedAtMs >= MAX_WAIT_MS) {
-            sender.failRequest(head.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
-            flushLeadingOneWays(nowMs, sender);
-            pump(nowMs, sender);
-            return;
-        }
-        queue.addFirst(head);
-        retryNotBeforeMs = nowMs + RETRY_INTERVAL_MS;
-        // 定案 §2：队头进入重投等待时，原排在其后的单向消息立即按各自收包路由发出
-        flushOneWaysBehindHeldHead(nowMs, sender);
-    }
-
-    /** 定时或路由变化时推进：检查在途看门狗超时（13s 不重投）与重投退避到期。 */
-    public void tick(long nowMs, Sender sender) {
-        if (inFlight != null && nowMs - inFlightSentAtMs >= INFLIGHT_WATCHDOG_MS) {
-            Entry timedOut = inFlight;
-            inFlight = null;
-            inFlightSentAtMs = 0L;
-            // 结果未知，绝不重投
-            sender.failRequest(timedOut.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
-        }
-        pump(nowMs, sender);
-    }
-
-    /**
-     * 会话推 124 重定向前调用：把队列里尚未受理的请求逐条回 1003，单向丢弃；
-     * 在途请求保持不取消（照常收正常回包；若回 retry_later 立即回 1003）。
-     */
-    public void onRedirect(Sender sender) {
-        redirected = true;
-        retryNotBeforeMs = 0L;
-        while (!queue.isEmpty()) {
-            Entry entry = queue.pollFirst();
+            sender.count(route, RequestResult.LANE_FULL);
             if (!entry.oneWay) {
-                sender.failRequest(entry.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
+                sender.failRequest(request, ClientDispatcher.TIP_RATE_LIMIT_EXCEEDED);
             }
+            return;
+        }
+        queue.addLast(entry);
+        pump(nowMs, sender);
+    }
+
+    /**
+     * 认领一条应答：确实是在途那条就结束它、返回它的路由；否则返回 null（迟到的应答，已回过 1003，丢弃）。
+     * 调用方把应答发给客户端之后再 {@link #tick}，下一条请求才不会抢在应答前面。
+     */
+    MessageRoute takeAnswered(int sceneNodeId, long linkGen, long requestId) {
+        if (!inFlightOn(sceneNodeId, linkGen) || inFlight.request.getId() != requestId) {
+            return null;
+        }
+        MessageRoute route = inFlight.route;
+        inFlight = null;
+        return route;
+    }
+
+    /**
+     * scene 说这条确定没执行、稍后再投：放回队头等 {@value #RETRY_INTERVAL_MS} ms；已等满或会话已重定向的回 1003。
+     *
+     * @return false = 不是在途那条（迟到）
+     */
+    boolean onRetryLater(int sceneNodeId, long linkGen, long requestId, long nowMs, Sender sender) {
+        if (!inFlightOn(sceneNodeId, linkGen) || inFlight.request.getId() != requestId) {
+            return false;
+        }
+        Entry entry = inFlight;
+        inFlight = null;
+        if (redirected || waitedTooLong(entry, nowMs)) {
+            abandon(entry, RequestResult.QUEUE_EXPIRED, sender);
+            pump(nowMs, sender);
+            return true;
+        }
+        sender.event(SceneLaneEvent.HELD);
+        queue.addFirst(entry);
+        holding = true;
+        retryAtMs = nowMs + RETRY_INTERVAL_MS;
+        List<Entry> oneWays = queue.stream().filter(e -> e.oneWay).toList();
+        queue.removeIf(e -> e.oneWay);
+        oneWays.forEach(e -> deliver(e, nowMs, sender));
+        return true;
+    }
+
+    /** 这条链路上的在途请求再也等不到应答：回 1003，接着发下一条。 */
+    void onLinkLost(int sceneNodeId, long linkGen, long nowMs, Sender sender) {
+        if (inFlightOn(sceneNodeId, linkGen)) {
+            loseInFlight(sender);
+            pump(nowMs, sender);
         }
     }
 
-    /** 链路断开或解绑场景时调用：在途（结果未知）不重投，未发出的排队请求回 1003。 */
-    public void clearOnDisconnect(Sender sender) {
+    /** 看在途等满没有、重投到点没有，能发的往下发。 */
+    void tick(long nowMs, Sender sender) {
+        if (inFlight != null && nowMs - inFlight.sentAtMs >= IN_FLIGHT_TIMEOUT_MS) {
+            loseInFlight(sender);
+        }
+        pump(nowMs, sender);
+    }
+
+    /** 会话要推 124 了：排着的请求逐条回 1003、单向消息丢弃；在途那条照常等它的应答。 */
+    void onRedirect(Sender sender) {
+        redirected = true;
+        holding = false;
+        for (Entry entry; (entry = queue.pollFirst()) != null; ) {
+            abandon(entry, RequestResult.REDIRECTED, sender);
+        }
+    }
+
+    /** 会话要关了：不再回执，只把从没发出过的计上去向。 */
+    void discard(RequestResult result, Sender sender) {
         inFlight = null;
-        inFlightSentAtMs = 0L;
-        retryNotBeforeMs = 0L;
-        while (!queue.isEmpty()) {
-            Entry entry = queue.pollFirst();
-            if (!entry.oneWay && sender != null) {
-                sender.failRequest(entry.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
+        holding = false;
+        for (Entry entry; (entry = queue.pollFirst()) != null; ) {
+            if (entry.sentOn == null) {
+                sender.count(entry.route, result);
             }
         }
     }
 
     private void pump(long nowMs, Sender sender) {
-        flushLeadingOneWays(nowMs, sender);
-        if (inFlight != null || queue.isEmpty()) {
-            return;
-        }
-        Entry head = queue.peekFirst();
-        if (head.oneWay) {
-            flushLeadingOneWays(nowMs, sender);
-            return;
-        }
-        if (nowMs - head.receivedAtMs >= MAX_WAIT_MS) {
+        for (Entry head; (head = queue.peekFirst()) != null; ) {
+            if (!head.oneWay && (inFlight != null || holding && nowMs < retryAtMs)) {
+                return;
+            }
             queue.pollFirst();
-            retryNotBeforeMs = 0L;
-            sender.failRequest(head.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
-            pump(nowMs, sender);
-            return;
-        }
-        if (retryNotBeforeMs > 0L && nowMs < retryNotBeforeMs) {
-            return;
-        }
-        queue.pollFirst();
-        retryNotBeforeMs = 0L;
-        RouteKey current = Objects.requireNonNullElse(sender.currentRoute(), RouteKey.NONE);
-        boolean stale = !head.receiptRoute.isSameRoute(current);
-        if (!sender.sendToScene(head.request, stale)) {
-            // 确定未发出：若尚未超等待上限，放回队头按 200ms 退避等待目标链路就绪
-            if (!redirected && nowMs - head.receivedAtMs < MAX_WAIT_MS) {
-                queue.addFirst(head);
-                retryNotBeforeMs = nowMs + RETRY_INTERVAL_MS;
-                flushOneWaysBehindHeldHead(nowMs, sender);
-            } else {
-                sender.failRequest(head.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
-                pump(nowMs, sender);
-            }
-            return;
-        }
-        inFlight = head;
-        inFlightSentAtMs = nowMs;
-        // 定案 §2：请求刚发出后，紧跟其后的单向消息立刻跟发，不等回包
-        flushLeadingOneWays(nowMs, sender);
-    }
-
-    private void flushLeadingOneWays(long nowMs, Sender sender) {
-        while (!queue.isEmpty() && queue.peekFirst().oneWay) {
-            Entry ow = queue.pollFirst();
-            dispatchOneWay(ow, nowMs, sender);
+            holding = false;
+            deliver(head, nowMs, sender);
         }
     }
 
-    private void flushOneWaysBehindHeldHead(long nowMs, Sender sender) {
-        if (queue.size() <= 1) {
+    private void deliver(Entry entry, long nowMs, Sender sender) {
+        if (waitedTooLong(entry, nowMs)) {
+            abandon(entry, RequestResult.QUEUE_EXPIRED, sender);
             return;
         }
-        List<Entry> kept = new ArrayList<>(queue.size());
-        List<Entry> toFlush = new ArrayList<>();
-        boolean first = true;
-        for (Entry e : queue) {
-            if (first) {
-                kept.add(e);
-                first = false;
-            } else if (e.oneWay) {
-                toFlush.add(e);
-            } else {
-                kept.add(e);
-            }
+        RouteKey route = sender.currentRoute();
+        boolean previousRoute = !route.equals(entry.receivedOn);
+        RequestResult result = sender.sendToScene(entry.request, previousRoute);
+        if (result != RequestResult.FORWARDED) {
+            // 没有发出：当场告诉客户端，不留着等场景回来（与 C++ 同；单向消息也回）
+            settle(entry, result, sender);
+            sender.failRequest(entry.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
+            return;
         }
-        queue.clear();
-        queue.addAll(kept);
-        for (Entry ow : toFlush) {
-            dispatchOneWay(ow, nowMs, sender);
+        if (entry.sentOn == null) {
+            sender.count(entry.route, RequestResult.FORWARDED);
+        }
+        if (previousRoute) {
+            sender.event(SceneLaneEvent.SENT_ON_PREVIOUS_ROUTE);
+        }
+        entry.sentOn = route;
+        entry.sentAtMs = nowMs;
+        if (!entry.oneWay) {
+            inFlight = entry;
         }
     }
 
-    private void dispatchOneWay(Entry entry, long nowMs, Sender sender) {
-        if (nowMs - entry.receivedAtMs > MAX_WAIT_MS) {
-            return; // 超过 2 秒等待上限丢弃
+    /** 不再发这条：请求回 1003，单向消息丢弃。 */
+    private static void abandon(Entry entry, RequestResult result, Sender sender) {
+        settle(entry, result, sender);
+        if (!entry.oneWay) {
+            sender.failRequest(entry.request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
         }
-        RouteKey current = Objects.requireNonNullElse(sender.currentRoute(), RouteKey.NONE);
-        boolean stale = !entry.receiptRoute.isSameRoute(current);
-        sender.sendToScene(entry.request, stale);
     }
 
-    private boolean hasUnsentRequestReadyToSend() {
-        for (Entry e : queue) {
-            if (!e.oneWay) {
-                return true;
-            }
+    /** 记下没有发出去的结局。发出过又等重投的已经计过 {@code FORWARDED}，这里另记事件，去向不重复计。 */
+    private static void settle(Entry entry, RequestResult result, Sender sender) {
+        if (entry.sentOn == null) {
+            sender.count(entry.route, result);
+        } else {
+            sender.event(SceneLaneEvent.HOLD_FAILED);
         }
-        return false;
+    }
+
+    private void loseInFlight(Sender sender) {
+        ClientRequest request = inFlight.request;
+        inFlight = null;
+        sender.event(SceneLaneEvent.IN_FLIGHT_LOST);
+        sender.failRequest(request, ClientDispatcher.TIP_SERVICE_UNAVAILABLE);
+    }
+
+    private boolean inFlightOn(int sceneNodeId, long linkGen) {
+        return inFlight != null && inFlight.sentOn.sceneNodeId() == sceneNodeId && inFlight.sentOn.linkGen() == linkGen;
+    }
+
+    private static boolean waitedTooLong(Entry entry, long nowMs) {
+        return nowMs - entry.receivedAtMs > MAX_WAIT_MS;
     }
 }

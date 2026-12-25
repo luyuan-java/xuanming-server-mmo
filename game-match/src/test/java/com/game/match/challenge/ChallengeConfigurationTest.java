@@ -63,7 +63,12 @@ class ChallengeConfigurationTest {
 
         @Bean
         MatchProperties matchProperties() {
-            return new MatchProperties(null, null, null, null, null, CHALLENGE_TTL, null, null, null, null, null, null, null);
+            return new MatchProperties(null, null, null, null, null, CHALLENGE_TTL, null, null, null, null, null, null);
+        }
+
+        @Bean
+        com.game.match.ranked.PlayModeCatalog playModeCatalog() {
+            return new com.game.match.testing.PlayModes().open(com.game.match.support.MatchModes.PVP_CHALLENGE, 3).catalog();
         }
 
         @Bean

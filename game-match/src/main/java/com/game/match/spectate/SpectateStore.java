@@ -1,6 +1,7 @@
 package com.game.match.spectate;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
 import com.game.match.proto.BattlePlacement;
 import java.util.List;
 import java.util.Map;
@@ -8,7 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * 观战的存储口（spectate-spec §4.2、§4.3）：<b>观战标记</b>（{@code RedisKeys#matchWatching(player)}，STRING，PX 360 s：这名玩家可能正在看哪一场）、
+ * 观战的存储口（spectate-spec §4.2、§4.3）：<b>观战标记</b>（{@code RedisKeys#matchWatching(player)}，STRING，PX 3780 s：这名玩家可能正在看哪一场）、
  * <b>可观战索引</b>（{@code RedisKeys#matchWatchable()}，ZSET：成员 = battle_id 无符号十进制，分数 = {@code created_at_ms}），以及对 6.4 的
  * <b>落点记录</b>（{@code RedisKeys#matchBattlePlacement(battle)}，HASH）的原子读与两种有条件的删除。三类键与票据同在 {@code {match}} 槽，
  * 每个方法对应一段 Lua（规格 §4.3 的九段 S_W_*，外加两段只读的批读 S_W_MARKS / S_W_RECORDS），只有 {@link #watchableCount} 是一条普通命令；
@@ -62,7 +63,7 @@ public interface SpectateStore {
 
     /** 抢标记的结果。 */
     enum Acquire {
-        /** 标记现在是 {@code markValue}：本次写入，或者它本来就等于 {@code markValue}（同一次请求被重放）。TTL 是本次或首次写入时设的 360 s。 */
+        /** 标记现在是 {@code markValue}：本次写入，或者它本来就等于 {@code markValue}（同一次请求被重放）。TTL 是本次或首次写入时设的 3780 s。 */
         OK,
         /** 票据键存在：没有写标记（163 回 16014，不调 AddObserver，W2）。<b>调用方仍要按本次的值 {@link #release} 一次</b>——
          * 命令被重发时首轮可能已经写入标记、两轮之间才建出票据。 */
@@ -75,14 +76,14 @@ public interface SpectateStore {
      * S_W_ACQUIRE：原子完成「没有票据 ∧ 没有标记 → {@code SET} 标记，PX {@code MatchBudgets.WATCHING_TTL_SECONDS}」。
      * 判定顺序：票据存在 → {@link Acquire#QUEUED}；标记等于 {@code markValue} → {@link Acquire#OK}（不刷新 TTL）；标记存在 → {@link Acquire#BUSY}；否则写入 → OK。
      *
-     * <p>可重放：值里带每次请求随机生成的 nonce，重发命中自己首轮写下的值回 OK，不会误报 BUSY。
+     * <p>可重放：值里带每次请求新生成的操作 UUID，重发命中自己首轮写下的值回 OK，不会误报 BUSY。
      * <b>抛异常（含等到 {@code d}）时结局不明</b>：标记可能已经写下——调用方尽力 {@link #releaseAsync}(本次的值) 再回 16004，
      * <b>这个 {@code markValue} 从此作废</b>（不要拿同一个值再抢）。等到 {@code d} 而命令还在路上的那一种，调用方当场发的释放可能先于客户端
      * 重发的那一遍到达 Redis（次序成了「首发、释放、重发」，重发又把标记写回）：Redis 实现会在在途的命令有了结局之后<b>再按值释放一次</b>。
      * 这仍是尽力而为——最后一遍在客户端判它超时之后才被 Redis 执行的话，标记留到 TTL；它只是提示，下一次 163 的第 7 行或开局清退会清掉
      * （多一次空操作的 RemoveObserver）。
      *
-     * @param markValue {@link SpectateRules#encodeMark} 编出来的整串（非空）
+     * @param markValue {@link LocalObserverOperation#mark} 编出来的整串（非空）
      */
     Acquire acquire(long playerId, String markValue, Deadline d);
 
@@ -184,6 +185,11 @@ public interface SpectateStore {
      */
     Pick pickRandom(double r, Deadline d);
 
+    /** 只在这个观众能看的对局里挑：稳定会话不看金丝雀战斗服上的。缺省不用分，本机匹配只选稳定轨道的战斗服。 */
+    default Pick pickRandom(double r, ReleaseTrack viewer, Deadline d) {
+        return pickRandom(r, d);
+    }
+
     // ================================================================ 剔除与公开
 
     /**
@@ -261,7 +267,7 @@ public interface SpectateStore {
 
     /**
      * {@link #evict} 的尽力批量版：发出即返回，不占调用线程，逐条互不影响，失败只记日志。164 在应答组好之后用它
-     * （剔除不阻塞应答，规格 §4.5）；一批至多 {@code MatchBudgets.WATCHABLE_LIST_MAX} 条。空表什么都不做。
+     * （剔除不阻塞应答，规格 §4.5）；一批至多三段候选那么多，即 3 × {@code MatchBudgets.WATCHABLE_LIST_MAX} 条。空表什么都不做。
      */
     void evictAsync(List<Eviction> batch);
 
@@ -306,6 +312,11 @@ public interface SpectateStore {
      */
     Listed list(int limit, Deadline d);
 
+    /** 同上，只列这个观众能看的；缺省不用分的理由见 {@link #pickRandom(double, ReleaseTrack, Deadline)}。 */
+    default Listed list(int limit, ReleaseTrack viewer, Deadline d) {
+        return list(limit, d);
+    }
+
     /**
      * 批量读落点记录（一段只读脚本 S_W_RECORDS，一次往返；不要求彼此是同一时刻）。164 用它取这一页成员的记录。
      * 某一把键被占成别的类型只坏它自己（那一条是 {@link Record.Corrupt}），不让整页读不出来。
@@ -324,6 +335,6 @@ public interface SpectateStore {
      */
     long sweep(Deadline d);
 
-    /** 索引此刻的大小（{@code ZCARD}；含还没被清扫的过期成员）。清扫器每轮采样 {@code game_match_watchable_battles}。 */
+    /** 索引此刻的大小（{@code ZCARD}；含还没被清扫的过期成员；全服 SQL 实现只在最近开打的一万场里数）。清扫器每轮采样 {@code game_match_watchable_battles}。 */
     long watchableCount(Deadline d);
 }

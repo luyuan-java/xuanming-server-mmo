@@ -13,6 +13,8 @@ import java.util.concurrent.CompletableFuture;
  *   <li>客服代办注销（对齐 {@code LoginAdmin.ScheduleAccountDeletion}）；</li>
  *   <li>支付服务按角色号查询账号实名 {@code pi}（供 {@code game-payment} 未成年人充值限额闸门使用）。</li>
  * </ul>
+ * 前两条是后台命令：只收 {@code game-gm-admin} 的调用，请求必须带双人复核批准记录（{@code approval}），发起人等于请求里的操作人；
+ * 不合格以 {@link SecurityException} 结束，调用方不对以 {@code RpcException} 结束。同一条命令重放收敛到同一个终态，结果未知可以重试。
  */
 public interface LoginAdminService {
 

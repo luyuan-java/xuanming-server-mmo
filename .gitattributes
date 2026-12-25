@@ -5,8 +5,9 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 
-# 二进制：配置表数据（protobuf 序列化）与 jar
+# 二进制：配置表数据（protobuf 序列化）、导航网格与 jar
 *.pb binary
+config-data/navmesh/mset/*.bin binary
 *.jar binary
 
 # 当前地图合同与客户端共用原字节 SHA，不能经换行转换。

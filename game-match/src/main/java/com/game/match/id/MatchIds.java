@@ -10,8 +10,7 @@ import java.util.function.BooleanSupplier;
  * game-match 的发号器（match-spec §9.1「发号」、§9.8「租约丢失」）：battle_id 与 challenge_id 出自同一个雪花 worker
  * （{@code NodeTypes.MATCH} 的全服节点号租约，作用域 0；基线 {@code svcCtx.BattleIDGen}，team_id 在 Java 归 game-team）。
  *
- * <p><b>battle_id 必须是时间在高位的雪花号</b>（随时间递增）：scene 的待结算记录每局一个字段，进场恢复按 battle_id 无符号升序应用并以此当作局序
- * （scene-battle-spec D13）。不许换成随机号。
+ * <p>号是打散过的（见 {@link Snowflake}），大小不代表先后：要按局序处理的地方用结束时刻，不用 battle_id。
  *
  * <p>fail-closed：租约无效（已丢失，或续期滞后超过 2/3 TTL）、时钟回拨超出容忍、或发出了 0，一律返回空——<b>绝不拿 0 或自造号顶替</b>；
  * 调用方按各入口的「内部错误」口径回（gather {@code internal}、切磋 16004、活动 INTERNAL）。

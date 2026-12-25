@@ -35,22 +35,6 @@ class MatchIdsTest {
     }
 
     @Test
-    void battle_id随时间递增_时间在高位_scene按它当局序() {
-        long first = ids.nextBattleId().orElseThrow();
-        long sameMs = ids.nextBattleId().orElseThrow();
-        clockMs.addAndGet(1);
-        long nextMs = ids.nextBattleId().orElseThrow();
-        clockMs.addAndGet(60_000);
-        long later = ids.nextBattleId().orElseThrow();
-
-        assertThat(Long.compareUnsigned(sameMs, first)).isPositive();
-        assertThat(Long.compareUnsigned(nextMs, sameMs)).isPositive();
-        assertThat(Long.compareUnsigned(later, nextMs)).isPositive();
-        assertThat(later - nextMs).as("隔 60 s 的两个号差出整个时间段：时间戳在序号与 worker 之上")
-                .isGreaterThan(60_000L << (Snowflake.WORKER_BITS + Snowflake.SEQUENCE_BITS - 1));
-    }
-
-    @Test
     void 续期滞后_停止发号_恢复后自动恢复_这期间不算丢失() {
         valid.set(false);
 

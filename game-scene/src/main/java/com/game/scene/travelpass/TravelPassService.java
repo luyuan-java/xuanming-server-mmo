@@ -58,8 +58,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import java.util.TreeSet;
 
 /**
  * 青云游历手记（不肝不逼氪双轨活动）场景侧服务（{@code SceneActivityClientPlayer} 526–529 与 190 目录聚合；
@@ -181,8 +179,7 @@ public final class TravelPassService {
         }
 
         ResolvedSeason season = tables.season(req.getPassId());
-        if (season == null || season.enabled() == 0
-                || (!season.archived() && !TravelPassTables.isWindowOpen(season.startsAtMs(), season.endsAtMs(), nowMs))) {
+        if (season == null || !season.isOnSale(nowMs)) {
             return rejectUnlock(NOT_OPEN);
         }
         if (req.getExpectedCurrencyType() != season.premiumCurrencyType()
@@ -213,7 +210,6 @@ public final class TravelPassService {
         }
         target.setPremiumUnlocked(true);
         target.setPremiumUnlockedAtMs(nowMs);
-        target.setLastUpdatedAtMs(nowMs);
 
         Wallet.Change deducted = currency.deduct(player, season.premiumCurrencyType(), cost,
                 AssetAudit.Reason.TRAVEL_PASS_UNLOCK, clientRequestId);
@@ -413,7 +409,6 @@ public final class TravelPassService {
                 return rejectClaim(UNAVAILABLE);
             }
         }
-        targetSeason.setLastUpdatedAtMs(nowMs);
 
         // 原子提交（预检全部通过后同帧发布）
         int claimedCount = targets.size();
@@ -502,10 +497,6 @@ public final class TravelPassService {
         if (player.frozen()) {
             return SelectActiveTravelPassResponse.newBuilder().setErrorMessage(tip(FROZEN)).build();
         }
-        if (player.inBattle()) {
-            metrics.battleGateReject(SceneMetrics.BattleGate.TRAVEL_PASS);
-            return SelectActiveTravelPassResponse.newBuilder().setErrorMessage(tip(IN_BATTLE)).build();
-        }
         PlayerTravelPass comp = player.travelPass();
         if (!comp.isValid()) {
             return SelectActiveTravelPassResponse.newBuilder().setErrorMessage(tip(UNAVAILABLE)).build();
@@ -513,7 +504,7 @@ public final class TravelPassService {
         ResolvedSeason season = tables.season(passId);
         SeasonProgress prog = comp.season(passId);
         boolean unlocked = prog != null && prog.premiumUnlocked();
-        if (season == null || !isSeasonOpenForPlayer(season, nowMs, unlocked)) {
+        if (season == null || (!season.isOnSale(nowMs) && !unlocked)) {
             return SelectActiveTravelPassResponse.newBuilder().setErrorMessage(tip(NOT_OPEN)).build();
         }
         if (comp.activePassId() != passId) {
@@ -529,120 +520,100 @@ public final class TravelPassService {
                 .build();
     }
 
-    private static boolean isSeasonOpenForPlayer(ResolvedSeason season, long nowMs, boolean unlocked) {
-        if (season.enabled() == 0) {
-            return unlocked;
+    /**
+     * 书架上的一册：售卖中的期次，加上玩家参加过的期次（停用、过了窗口的也留着，好继续补领）。
+     * 售卖中的都能涨点；过了窗口的只有解锁了典藏且没满点才能涨。
+     */
+    private record ShelfItem(ResolvedSeason season, SeasonProgress progress, boolean onSale, boolean progressEligible) {
+
+        int points() {
+            return pointsOf(season, progress);
         }
-        return unlocked || season.archived() || TravelPassTables.isWindowOpen(season.startsAtMs(), season.endsAtMs(), nowMs);
+
+        boolean canGainPoints() {
+            return progressEligible && points() < season.maxPoints();
+        }
     }
 
-    private ResolvedSeason resolveActiveSeason(PlayerTravelPass comp, long nowMs) {
-        List<ResolvedSeason> enabled = tables.enabledSeasons();
-        if (enabled.isEmpty()) {
-            return null;
-        }
-        int chosenId = comp.activePassId();
-        if (chosenId != 0) {
-            for (ResolvedSeason s : enabled) {
-                if (s.id() == chosenId) {
-                    SeasonProgress p = comp.season(s.id());
-                    boolean unlocked = p != null && p.premiumUnlocked();
-                    if (isSeasonOpenForPlayer(s, nowMs, unlocked)) {
-                        return s;
-                    }
-                    break;
-                }
-            }
-        }
-        for (ResolvedSeason s : enabled) {
-            SeasonProgress p = comp.season(s.id());
-            int pts = p == null ? 0 : Math.min(p.progressPoints(), s.maxPoints());
-            boolean unlocked = p != null && p.premiumUnlocked();
-            if (isSeasonOpenForPlayer(s, nowMs, unlocked) && Integer.compareUnsigned(pts, s.maxPoints()) < 0) {
-                return s;
-            }
-        }
-        for (ResolvedSeason s : enabled) {
-            SeasonProgress p = comp.season(s.id());
-            boolean unlocked = p != null && p.premiumUnlocked();
-            if (isSeasonOpenForPlayer(s, nowMs, unlocked)) {
-                return s;
-            }
-        }
-        return null;
+    private static int pointsOf(ResolvedSeason season, SeasonProgress progress) {
+        return progress == null ? 0 : Math.min(progress.progressPoints(), season.maxPoints());
     }
 
-    /** 战斗结算原子推进游历点（M-1 单册在研防多期同时吃满；满档自动切下一未满册）。 */
+    private List<ShelfItem> bookshelf(PlayerTravelPass comp, long nowMs) {
+        List<ShelfItem> shelf = new ArrayList<>();
+        for (ResolvedSeason season : tables.seasons()) {
+            SeasonProgress progress = comp.season(season.id());
+            boolean onSale = season.isOnSale(nowMs);
+            if (!onSale && progress == null) {
+                continue;
+            }
+            boolean progressEligible = onSale
+                    || (progress.premiumUnlocked() && pointsOf(season, progress) < season.maxPoints());
+            shelf.add(new ShelfItem(season, progress, onSale, progressEligible));
+        }
+        return shelf;
+    }
+
+    /**
+     * 唯一在研的那一册（一场战斗只给一册加点）：玩家选定且还能涨点的优先，否则取书架上第一册还能涨点的；
+     * 全都涨不动时留在选定的那册，再依次退到第一册售卖中的、最后一册还有奖没领的、书架第一册。书架为空返回 null。
+     */
+    private static ShelfItem activeItem(PlayerTravelPass comp, List<ShelfItem> shelf) {
+        ShelfItem chosen = null;
+        ShelfItem firstGaining = null;
+        ShelfItem firstOnSale = null;
+        ShelfItem lastClaimable = null;
+        for (ShelfItem item : shelf) {
+            if (item.season().id() == comp.activePassId()) {
+                chosen = item;
+            }
+            if (firstGaining == null && item.canGainPoints()) {
+                firstGaining = item;
+            }
+            if (firstOnSale == null && item.onSale()) {
+                firstOnSale = item;
+            }
+            if (countClaimable(item.season(), item.progress()) > 0) {
+                lastClaimable = item;
+            }
+        }
+        if (chosen != null && chosen.canGainPoints()) {
+            return chosen;
+        }
+        if (firstGaining != null) {
+            return firstGaining;
+        }
+        if (chosen != null) {
+            return chosen;
+        }
+        if (firstOnSale != null) {
+            return firstOnSale;
+        }
+        if (lastClaimable != null) {
+            return lastClaimable;
+        }
+        return shelf.isEmpty() ? null : shelf.getFirst();
+    }
+
+    /** 战斗结算推进游历点：只加在唯一在研的那一册上（防多期同时吃点），那册满点后下一场自动顺延。 */
     public boolean creditBattlePoints(ScenePlayer player, BattleSettlementData settlement, long nowMs) {
-        if (!isEligibleBattle(settlement)) {
-            return false;
-        }
         PlayerTravelPass comp = player.travelPass();
-        if (!comp.isValid()) {
+        if (!isEligibleBattle(settlement) || !comp.isValid()) {
             return false;
         }
-        ResolvedSeason active = resolveActiveSeason(comp, nowMs);
-        if (active == null) {
+        ShelfItem active = activeItem(comp, bookshelf(comp, nowMs));
+        if (active == null || !active.canGainPoints()) {
             return false;
         }
-        int gain = computeBattlePoints(active, settlement);
-        if (gain <= 0) {
+        ResolvedSeason season = active.season();
+        int gain = computeBattlePoints(season, settlement);
+        SeasonProgress progress = gain <= 0 ? null : comp.findOrAddSeason(season.id());
+        if (progress == null) {
             return false;
         }
-        SeasonProgress prog = comp.findOrAddSeason(active.id());
-        if (prog == null) {
-            return false;
-        }
-        int before = Math.min(prog.progressPoints(), active.maxPoints());
-        if (before >= active.maxPoints()) {
-            ResolvedSeason fallback = null;
-            for (ResolvedSeason nxt : tables.enabledSeasons()) {
-                if (nxt.id() == active.id()) {
-                    continue;
-                }
-                SeasonProgress np = comp.season(nxt.id());
-                int nPts = np == null ? 0 : Math.min(np.progressPoints(), nxt.maxPoints());
-                boolean nUnlocked = np != null && np.premiumUnlocked();
-                if (isSeasonOpenForPlayer(nxt, nowMs, nUnlocked) && Integer.compareUnsigned(nPts, nxt.maxPoints()) < 0) {
-                    fallback = nxt;
-                    break;
-                }
-            }
-            if (fallback == null) {
-                return false;
-            }
-            active = fallback;
-            comp.setActivePassId(active.id());
-            gain = computeBattlePoints(active, settlement);
-            if (gain <= 0) {
-                return false;
-            }
-            prog = comp.findOrAddSeason(active.id());
-            if (prog == null) {
-                return false;
-            }
-            before = Math.min(prog.progressPoints(), active.maxPoints());
-            if (before >= active.maxPoints()) {
-                return false;
-            }
-        }
-        int after = before + Math.min(gain, active.maxPoints() - before);
-        prog.setProgressPoints(after);
-        prog.setLastUpdatedAtMs(nowMs);
-        if (after >= active.maxPoints()) {
-            for (ResolvedSeason nxt : tables.enabledSeasons()) {
-                if (nxt.id() == active.id()) {
-                    continue;
-                }
-                SeasonProgress np = comp.season(nxt.id());
-                int nPts = np == null ? 0 : Math.min(np.progressPoints(), nxt.maxPoints());
-                boolean nUnlocked = np != null && np.premiumUnlocked();
-                if (isSeasonOpenForPlayer(nxt, nowMs, nUnlocked) && Integer.compareUnsigned(nPts, nxt.maxPoints()) < 0) {
-                    comp.setActivePassId(nxt.id());
-                    break;
-                }
-            }
-        }
+        int before = active.points();
+        progress.setProgressPoints(before + Math.min(gain, season.maxPoints() - before));
+        comp.setActivePassId(season.id());
         comp.bumpRevision();
         return true;
     }
@@ -670,7 +641,8 @@ public final class TravelPassService {
                     MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE,
                     MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE -> {
-                if (!settlement.getParticipated()) {
+                // participated 只有正式排位才填；娱乐、帮战与普通对人局恒为 false，拿它拦会让这些对局一点不给
+                if (settlement.getCompetitiveRanked() && !settlement.getParticipated()) {
                     yield false;
                 }
                 if (won) {
@@ -696,10 +668,11 @@ public final class TravelPassService {
                     MatchMode.MATCH_MODE_5V5_VALUE,
                     MatchMode.MATCH_MODE_PVP_TEAM_VALUE,
                     MatchMode.MATCH_MODE_POLARITY_5V5_VALUE,
-                    MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
-                    MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE,
-                    MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE ->
+                    MatchMode.MATCH_MODE_SKILL_CLONE_VALUE ->
                     won ? season.hardOrPvpWinPoints() : season.pvpQualifiedOtherPoints();
+            // 帮战胜局与普通 PVE 同档
+            case MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE, MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE ->
+                    won ? season.pveWinPoints() : season.pvpQualifiedOtherPoints();
             default -> 0;
         };
     }
@@ -729,6 +702,7 @@ public final class TravelPassService {
                                         Long.toUnsignedString(snap.getPremiumPrice() > 0 ? snap.getPremiumPrice() : 180L));
                 PlayerActivityInfo.Builder entry = PlayerActivityInfo.newBuilder()
                         .setActivityId(ACTIVITY_ID_TRAVEL_PASS)
+                        .setName(ServerTextIds.encodeTable("TravelPassSeason", snap.getPassId(), "name"))
                         .setDescription(desc)
                         .setIconKey(snap.getIconKey())
                         .setStatus(PlayerActivityStatus.PLAYER_ACTIVITY_OPEN)
@@ -838,26 +812,8 @@ public final class TravelPassService {
         if (requestedPassId != 0) {
             return tables.season(requestedPassId);
         }
-        ResolvedSeason active = resolveActiveSeason(comp, nowMs);
-        if (active != null) {
-            return active;
-        }
-        ResolvedSeason bestCarryover = null;
-        for (SeasonProgress prog : comp.seasons()) {
-            ResolvedSeason s = tables.season(prog.passId());
-            if (s == null) {
-                continue;
-            }
-            boolean retain = (prog.premiumUnlocked() && Integer.compareUnsigned(prog.progressPoints(), s.maxPoints()) < 0)
-                    || hasUnclaimedReward(s, prog);
-            if (!retain) {
-                continue;
-            }
-            if (bestCarryover == null || Integer.compareUnsigned(s.id(), bestCarryover.id()) > 0) {
-                bestCarryover = s;
-            }
-        }
-        return bestCarryover;
+        ShelfItem active = activeItem(comp, bookshelf(comp, nowMs));
+        return active == null ? null : active.season();
     }
 
     private static int countClaimable(ResolvedSeason season, SeasonProgress progress) {
@@ -880,20 +836,20 @@ public final class TravelPassService {
         return count;
     }
 
-    private static boolean hasUnclaimedReward(ResolvedSeason season, SeasonProgress progress) {
-        return countClaimable(season, progress) > 0;
+    private static long premiumGiftPrice(ResolvedSeason season, long nowMs) {
+        return season.isOnSale(nowMs) && season.premiumCurrencyType() == Wallet.DIAMOND ? season.premiumPrice() : 0L;
     }
 
     private TravelPassSnapshot fillSnapshot(ScenePlayer player, long nowMs, PlayerTravelPass comp, ResolvedSeason season) {
         SeasonProgress progress = comp.season(season.id());
-        int points = progress == null ? 0 : Math.min(progress.progressPoints(), season.maxPoints());
+        int points = pointsOf(season, progress);
         boolean premiumUnlocked = progress != null && progress.premiumUnlocked();
         long freeMask = progress == null ? 0L : progress.freeClaimedMask();
         long premiumMask = progress == null ? 0L : progress.premiumClaimedMask();
-        boolean windowOpen = season.enabled() != 0
-                && (season.archived() || TravelPassTables.isWindowOpen(season.startsAtMs(), season.endsAtMs(), nowMs));
-        ResolvedSeason activeSeason = resolveActiveSeason(comp, nowMs);
-        int activePassId = activeSeason == null ? 0 : activeSeason.id();
+        boolean windowOpen = season.isOnSale(nowMs);
+        List<ShelfItem> shelf = bookshelf(comp, nowMs);
+        ShelfItem active = activeItem(comp, shelf);
+        int activePassId = active == null ? 0 : active.season().id();
 
         TravelPassSnapshot.Builder out = TravelPassSnapshot.newBuilder()
                 .setAvailable(true)
@@ -916,26 +872,26 @@ public final class TravelPassService {
                 .setPremiumUnlockedAtMs(progress == null ? 0L : progress.premiumUnlockedAtMs())
                 .setPremiumCurrencyType(season.premiumCurrencyType())
                 .setPremiumPrice(season.premiumPrice())
+                .setPremiumGiftPriceDiamond(premiumGiftPrice(season, nowMs))
                 .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
                 .setBindDiamondBalance(player.wallet().balance(Wallet.BOUND_DIAMOND))
                 .setActivePassId(activePassId);
-        for (ResolvedSeason shelf : tables.enabledSeasons()) {
-            SeasonProgress sp = comp.season(shelf.id());
-            boolean sUnlocked = sp != null && sp.premiumUnlocked();
-            if (!isSeasonOpenForPlayer(shelf, nowMs, sUnlocked)) {
-                continue;
-            }
+        for (ShelfItem item : shelf) {
+            ResolvedSeason book = item.season();
+            boolean bookUnlocked = item.progress() != null && item.progress().premiumUnlocked();
             out.addBookshelf(TravelPassCatalogEntry.newBuilder()
-                    .setPassId(shelf.id())
-                    .setSortOrder(shelf.sortOrder())
-                    .setIsArchived(shelf.archived())
-                    .setIsActive(shelf.id() == activePassId)
-                    .setProgressPoints(sp == null ? 0 : Math.min(sp.progressPoints(), shelf.maxPoints()))
-                    .setMaxPoints(shelf.maxPoints())
-                    .setPremiumUnlocked(sUnlocked)
-                    .setClaimableCount(countClaimable(shelf, sp))
-                    .setIconKey(shelf.iconKey())
-                    .setBannerAssetKey(shelf.bannerAssetKey()));
+                    .setPassId(book.id())
+                    .setSortOrder(book.sortOrder())
+                    .setIsArchived(book.archived())
+                    .setIsActive(book.id() == activePassId)
+                    .setProgressPoints(item.points())
+                    .setMaxPoints(book.maxPoints())
+                    .setPremiumUnlocked(bookUnlocked)
+                    .setClaimableCount(countClaimable(book, item.progress()))
+                    .setIconKey(book.iconKey())
+                    .setBannerAssetKey(book.bannerAssetKey())
+                    .setOpenForProgress(item.progressEligible())
+                    .setOpenForUnlock(item.onSale() && !bookUnlocked));
         }
 
         int claimableFree = 0;
@@ -1002,39 +958,54 @@ public final class TravelPassService {
         return EquipTravelPassCosmeticResponse.newBuilder().setErrorMessage(tip(tipId)).build();
     }
 
-    /** 好友外观赠礼：授予目标期次游历手记典藏轨（返回 true 表示成功入账，false 表示目标原本已拥有需原路退款）。 */
-    public boolean grantPremiumFromGift(ScenePlayer player, int passId, long nowMs) {
+    /** 把这一期的典藏送给好友的价（真实灵石）；0 = 现在不能送：期次不存在、停用、不在售卖窗口、不收真实灵石。 */
+    public long premiumGiftPriceDiamond(int passId, long nowMs) {
         ResolvedSeason season = tables.season(passId);
-        if (season == null) {
-            return false;
-        }
-        PlayerTravelPass comp = player.travelPass();
-        SeasonProgress existing = comp.season(passId);
-        if (existing != null && existing.premiumUnlocked()) {
-            return false;
-        }
-        SeasonProgress prog = comp.findOrAddSeason(passId);
-        if (prog == null) {
-            return false;
-        }
-        prog.setPremiumUnlocked(true);
-        prog.setPremiumUnlockedAtMs(nowMs);
-        prog.setLastUpdatedAtMs(nowMs);
-        comp.bumpRevision();
-        return true;
+        return season == null ? 0L : premiumGiftPrice(season, nowMs);
     }
 
-    /** 渠道支付撤单（M-4）：撤销好友赠礼授予的游历手记典藏轨。 */
-    public boolean revokePremiumFromChargeback(ScenePlayer player, int passId, long nowMs) {
-        PlayerTravelPass comp = player.travelPass();
-        SeasonProgress existing = comp.season(passId);
-        if (existing == null || !existing.premiumUnlocked()) {
-            return true;
+    /**
+     * 好友外观赠礼入账：给受赠人解锁这一期的典藏轨。送出时期次在售、送到时窗口可能已过，所以这里只要求期次还启用。
+     *
+     * @return {@link #OK} = 已解锁；{@link #ALREADY_UNLOCKED} = 受赠人本来就有；其他提示码 = 送不进去、什么都没改
+     */
+    public int grantPremiumFromGift(ScenePlayer player, int passId, long nowMs) {
+        if (passId == 0) {
+            return INVALID_PARAMETER;
         }
-        existing.setPremiumUnlocked(false);
-        existing.setPremiumUnlockedAtMs(0L);
-        existing.setLastUpdatedAtMs(nowMs);
+        PlayerTravelPass comp = player.travelPass();
+        if (!comp.isValid()) {
+            return UNAVAILABLE;
+        }
+        ResolvedSeason season = tables.season(passId);
+        if (season == null || season.enabled() == 0) {
+            return NOT_OPEN;
+        }
+        SeasonProgress progress = comp.findOrAddSeason(passId);
+        if (progress == null) {
+            return UNAVAILABLE;
+        }
+        if (progress.premiumUnlocked()) {
+            return ALREADY_UNLOCKED;
+        }
+        progress.setPremiumUnlocked(true);
+        progress.setPremiumUnlockedAtMs(nowMs);
         comp.bumpRevision();
+        return OK;
+    }
+
+    /** 渠道支付撤单（M-4）：收回赠礼解锁的典藏轨，本来就没有也算收回成功。返回 false = 手记存档已坏、什么都没改。 */
+    public boolean revokePremiumFromChargeback(ScenePlayer player, int passId) {
+        PlayerTravelPass comp = player.travelPass();
+        if (passId == 0 || !comp.isValid()) {
+            return false;
+        }
+        SeasonProgress progress = comp.season(passId);
+        if (progress != null && progress.premiumUnlocked()) {
+            progress.setPremiumUnlocked(false);
+            progress.setPremiumUnlockedAtMs(0L);
+            comp.bumpRevision();
+        }
         return true;
     }
 }

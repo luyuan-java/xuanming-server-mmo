@@ -1,28 +1,22 @@
 package com.game.gm;
 
-import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
-import java.math.BigInteger;
-import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
+import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -30,14 +24,35 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 
-/** Web GM 后台 REST 入口：概览、玩家查询、个人/全服/活动邮件两阶段发放、战斗剧本审核与审计查询。 */
+/**
+ * Web GM 后台 REST 入口：概览、玩家查询、个人/全服/活动邮件两阶段发放、战斗剧本审核、网关管理写操作，
+ * 以及各类命令共用的批准、驳回与撤回。
+ */
 @RestController
 @RequestMapping(value = "/gm", produces = "application/json;charset=UTF-8")
-public class GmController {
+public class GmController extends GmRestSupport {
 
+    private static final Logger log = LoggerFactory.getLogger(GmController.class);
+    private static final String ID = "[1-9][0-9]{0,18}";
+    /**
+     * 单人就能做的网关管理写操作：区服目录、注册闸口、白名单、公告与熔断开关。只转发这张名单里的方法与路径。
+     * 路径里的百分号编码不许拼出斜杠、反斜杠或点，免得改写到名单外的路径。
+     */
+    private static final List<Pattern> GATEWAY_WRITES = List.of(
+            Pattern.compile("POST /admin/zones"),
+            Pattern.compile("(PUT|DELETE) /admin/zones/" + ID),
+            Pattern.compile("POST /admin/zones/" + ID + "/(maintenance|open|create-role/close|create-role/open)"),
+            Pattern.compile("PUT /admin/zones/" + ID + "/role-capacity"),
+            Pattern.compile("POST /admin/whitelist"),
+            Pattern.compile("DELETE /admin/whitelist/" + ID + "/(?!\\.{1,2}$)(?!.*%(?i:2F|5C|2E))(?:[A-Za-z0-9._~@:-]|%[0-9A-Fa-f]{2}){1,320}"),
+            Pattern.compile("POST /admin/announcements"),
+            Pattern.compile("DELETE /admin/announcements/" + ID),
+            Pattern.compile("PUT /admin/killswitch"),
+            Pattern.compile("DELETE /admin/killswitch\\?pattern=(?:[A-Za-z0-9_.$/*-]|%[0-9A-Fa-f]{2}){1,320}"));
+    private static final Duration GATEWAY_READ_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration GATEWAY_WRITE_TIMEOUT = Duration.ofSeconds(8);
     private static final Set<String> DRAFT_FIELDS = Set.of("clientRequestId", "playerId", "title", "body", "reason",
             "currencyType", "currencyAmount", "itemConfigId", "itemCount", "currencies", "items", "validDays");
     private static final Set<String> SYSTEM_MAIL_FIELDS = Set.of("clientRequestId", "title", "body", "reason", "validDays");
@@ -46,44 +61,22 @@ public class GmController {
     private static final Set<String> REVIEW_SCRIPT_FIELDS = Set.of("expectedRevision", "approve", "reason");
     private static final Set<String> CURRENCY_ENTRY_FIELDS = Set.of("currencyType", "amount");
     private static final Set<String> ITEM_ENTRY_FIELDS = Set.of("configId", "count");
-    private static final int DEFAULT_MAX_BODY_BYTES = 16_384;
     private static final int CAMPAIGN_MAX_BODY_BYTES = 512 * 1024;
     private static final int MAX_CURRENCIES = 4;
     private static final int MAX_ITEMS = 16;
     private static final int MAX_TOTAL_ITEM_COUNT = 4096;
 
-    private final ObjectMapper json;
     private final GmAdminAuth auth;
     private final GmGamePort port;
     private final GmCommandJournal journal;
-    private final URI gateway;
-    private final String gatewayKey;
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(2))
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .build();
+    private final GmHttp http;
 
-    public GmController(ObjectMapper json, GmAdminAuth auth, GmGamePort port, GmCommandJournal journal,
-                        GmAdminProperties properties) {
-        this.json = json;
+    public GmController(ObjectMapper json, GmAdminAuth auth, GmGamePort port, GmCommandJournal journal, GmHttp http) {
+        super(json);
         this.auth = auth;
         this.port = port;
         this.journal = journal;
-        this.gateway = URI.create(properties.gatewayUrl());
-        this.gatewayKey = properties.gatewayAdminKey();
-        String host = this.gateway.getHost();
-        boolean loopback = "127.0.0.1".equals(host) || "localhost".equals(host) || "[::1]".equals(host);
-        boolean allowHttp = loopback || Boolean.TRUE.equals(properties.allowInsecureInternalGateway());
-        if (host == null || this.gateway.getUserInfo() != null || this.gateway.getQuery() != null
-                || this.gateway.getFragment() != null
-                || !("https".equals(this.gateway.getScheme()) || ("http".equals(this.gateway.getScheme()) && allowHttp))) {
-            throw new IllegalArgumentException("GM gateway requires HTTPS, loopback HTTP, or allowInsecureInternalGateway");
-        }
-    }
-
-    @PreDestroy
-    void closeHttpClient() {
-        http.close();
+        this.http = http;
     }
 
     @GetMapping("/overview")
@@ -93,39 +86,82 @@ public class GmController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有此 GM 操作权限");
         }
         ObjectNode result = json.createObjectNode()
+                .put("dualControl", journal.dualControlRequired())
                 .put("mailEnabled", port.mailEnabled())
                 .put("battleScriptReviewEnabled", port.battleScriptReviewEnabled());
         ArrayNode currencies = port.currencyTypes();
         result.set("currencies", currencies != null ? currencies : json.createArrayNode());
         result.putArray("zones");
         if (principal.isPermitted("gm:zone:read")) {
-            try {
-                String path = gateway.toString().replaceAll("/+$", "") + "/admin/zones";
-                HttpRequest request = HttpRequest.newBuilder(URI.create(path))
-                        .timeout(Duration.ofSeconds(5))
-                        .header("X-Game-Admin-Token", gatewayKey)
-                        .header("X-Game-Operator", principal.username())
-                        .header("X-Admin-Key", gatewayKey)
-                        .GET().build();
-                HttpResponse<java.io.InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
-                try (var stream = response.body()) {
-                    byte[] bytes = stream.readNBytes(262_145);
-                    if (response.statusCode() != 200 || bytes.length > 262_144) {
-                        throw new IllegalStateException();
-                    }
-                    JsonNode zones = json.readTree(bytes);
-                    if (!zones.isArray()) {
-                        throw new IllegalStateException();
-                    }
-                    result.set("zones", zones);
-                    result.put("zonesAvailable", true);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                result.put("zonesAvailable", false);
-            } catch (Exception e) {
-                result.put("zonesAvailable", false);
+            JsonNode zones = zones(principal.username());
+            result.put("zonesAvailable", zones != null);
+            if (zones != null) {
+                result.set("zones", zones);
             }
+        }
+        return ok(result);
+    }
+
+    /** 区服目录；读不到时为空，概览的其余部分照常给。 */
+    private JsonNode zones(String operator) {
+        try {
+            GmHttp.Reply reply = http.send(http.gatewayRequest("/admin/zones", operator).GET().build(), GATEWAY_READ_TIMEOUT);
+            if (reply.status() == 200 && json.readTree(reply.body()) instanceof ArrayNode zones) {
+                return zones;
+            }
+            log.warn("Zone directory read was refused status={}", reply.status());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException e) {
+            log.warn("Zone directory read failed", e);
+        }
+        return null;
+    }
+
+    /**
+     * 网关管理面写操作的唯一人用入口：口令留在服务端，操作人取登录身份，运营数据服务据此写自己的操作日志。
+     * 下游的状态码与正文原样带回。区服整体编辑要核对版本号，经 {@code ifMatch} 带过去。
+     */
+    @PostMapping("/gateway/admin")
+    public String gatewayAdmin(HttpServletRequest req, @RequestBody String body) {
+        String operator = auth.require(req, "gm:gateway:write");
+        ObjectNode input = parse(body, DEFAULT_MAX_BODY_BYTES);
+        fields(input, Set.of("method", "path", "body", "ifMatch"));
+        String method = text(input, "method", 3, 6);
+        String path = text(input, "path", 1, 400);
+        if (GATEWAY_WRITES.stream().noneMatch(rule -> rule.matcher(method + " " + path).matches())) {
+            bad("不支持的网关管理操作");
+        }
+        JsonNode payload = input.get("body");
+        if (payload != null && !payload.isObject()) {
+            bad("body 必须是对象");
+        }
+        HttpRequest.Builder request = http.gatewayRequest(path, operator).method(method, payload == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8));
+        if (input.has("ifMatch")) {
+            String etag = text(input, "ifMatch", 1, 64);
+            if (!etag.matches("\"[A-Za-z0-9]+\"")) {
+                bad("ifMatch 无效");
+            }
+            request.header("If-Match", etag);
+        }
+        GmHttp.Reply reply;
+        try {
+            reply = http.send(request.build(), GATEWAY_WRITE_TIMEOUT);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "网关管理请求已取消，请刷新核对结果");
+        } catch (IOException e) {
+            log.warn("GM gateway admin write outcome unknown operator={} method={} path={}", operator, method, path, e);
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "网关管理请求结果未知，请刷新核对后再决定是否重做");
+        }
+        log.info("GM gateway admin write operator={} method={} path={} status={}", operator, method, path, reply.status());
+        ObjectNode result = json.createObjectNode().put("status", reply.status());
+        try {
+            result.set("body", reply.body().length == 0 ? json.nullNode() : json.readTree(reply.body()));
+        } catch (IOException notJson) {
+            result.put("body", new String(reply.body(), StandardCharsets.UTF_8));
         }
         return ok(result);
     }
@@ -133,7 +169,7 @@ public class GmController {
     @GetMapping("/players/{playerId}")
     public String player(HttpServletRequest req, @PathVariable("playerId") String playerId) {
         auth.require(req, "gm:player:read");
-        decimal(playerId, BigInteger.valueOf(Long.MAX_VALUE), "玩家 ID");
+        decimal(playerId, "玩家 ID");
         return ok(port.player(playerId));
     }
 
@@ -142,14 +178,9 @@ public class GmController {
         String actor = auth.require(req, "gm:mail:prepare");
         requireMailEnabled();
         ObjectNode input = parse(body, DEFAULT_MAX_BODY_BYTES);
-        input.fieldNames().forEachRemaining(key -> {
-            if (!DRAFT_FIELDS.contains(key)) {
-                bad("存在未知字段");
-            }
-        });
+        fields(input, DRAFT_FIELDS);
         String clientId = uuid(input);
-        String playerId = text(input, "playerId", 1, 19);
-        decimal(playerId, BigInteger.valueOf(Long.MAX_VALUE), "玩家 ID");
+        String playerId = decimal(text(input, "playerId", 1, 19), "玩家 ID");
         ObjectNode request = json.createObjectNode().put("senderKind", 1)
                 .put("title", text(input, "title", 1, 128))
                 .put("body", text(input, "body", 0, 4096))
@@ -165,7 +196,7 @@ public class GmController {
     public String send(HttpServletRequest req, @PathVariable("id") String id) {
         String actor = auth.require(req, "gm:mail:send");
         requireMailEnabled();
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
+        decimal(id, "命令 ID");
         return ok(journal.send(id, actor, port::sendMail));
     }
 
@@ -182,15 +213,13 @@ public class GmController {
     @GetMapping("/mail/commands/{id}")
     public String command(HttpServletRequest req, @PathVariable("id") String id) {
         auth.require(req, "gm:audit:read");
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.get(id, "MAIL"));
+        return ok(journal.get(decimal(id, "命令 ID"), "MAIL"));
     }
 
     @GetMapping("/mail/commands/{id}/audit")
     public String commandAudit(HttpServletRequest req, @PathVariable("id") String id) {
         auth.require(req, "gm:audit:read");
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.auditHistory(id, "MAIL"));
+        return ok(journal.auditHistory(decimal(id, "命令 ID"), "MAIL"));
     }
 
     @PostMapping("/system-mail/drafts")
@@ -198,11 +227,7 @@ public class GmController {
         String actor = auth.require(req, "gm:system-mail:prepare");
         requireMailEnabled();
         ObjectNode input = parse(body, DEFAULT_MAX_BODY_BYTES);
-        input.fieldNames().forEachRemaining(key -> {
-            if (!SYSTEM_MAIL_FIELDS.contains(key)) {
-                bad("存在未知字段");
-            }
-        });
+        fields(input, SYSTEM_MAIL_FIELDS);
         String clientId = uuid(input);
         ObjectNode request = json.createObjectNode().put("senderKind", 1)
                 .put("title", text(input, "title", 1, 128))
@@ -215,8 +240,7 @@ public class GmController {
     public String sendSystemMail(HttpServletRequest req, @PathVariable("id") String id) {
         String actor = auth.require(req, "gm:system-mail:send");
         requireMailEnabled();
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.sendSystemMail(id, actor, port::sendSystemMail));
+        return ok(journal.sendSystemMail(decimal(id, "命令 ID"), actor, port::sendSystemMail));
     }
 
     @GetMapping("/system-mail/commands")
@@ -231,15 +255,13 @@ public class GmController {
     @GetMapping("/system-mail/commands/{id}")
     public String systemMailCommand(HttpServletRequest req, @PathVariable("id") String id) {
         auth.require(req, "gm:audit:read");
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.get(id, "SYSTEM_MAIL"));
+        return ok(journal.get(decimal(id, "命令 ID"), "SYSTEM_MAIL"));
     }
 
     @GetMapping("/system-mail/commands/{id}/audit")
     public String systemMailAudit(HttpServletRequest req, @PathVariable("id") String id) {
         auth.require(req, "gm:audit:read");
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.auditHistory(id, "SYSTEM_MAIL"));
+        return ok(journal.auditHistory(decimal(id, "命令 ID"), "SYSTEM_MAIL"));
     }
 
     @PostMapping("/mail-campaigns/drafts")
@@ -247,11 +269,7 @@ public class GmController {
         String actor = auth.require(req, "gm:system-mail:prepare");
         requireMailEnabled();
         ObjectNode input = parse(body, CAMPAIGN_MAX_BODY_BYTES);
-        input.fieldNames().forEachRemaining(key -> {
-            if (!CAMPAIGN_FIELDS.contains(key)) {
-                bad("存在未知字段");
-            }
-        });
+        fields(input, CAMPAIGN_FIELDS);
         String clientId = uuid(input);
         JsonNode rawRecipients = input.get("recipientPlayerIds");
         if (rawRecipients == null || !rawRecipients.isArray() || rawRecipients.isEmpty()
@@ -294,8 +312,7 @@ public class GmController {
     public String sendMailCampaign(HttpServletRequest req, @PathVariable("id") String id) {
         String actor = auth.require(req, "gm:system-mail:send");
         requireMailEnabled();
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.sendMailCampaign(id, actor, port::sendMailCampaign));
+        return ok(journal.sendMailCampaign(decimal(id, "命令 ID"), actor, port::sendMailCampaign));
     }
 
     @GetMapping("/mail-campaigns/commands")
@@ -310,15 +327,13 @@ public class GmController {
     @GetMapping("/mail-campaigns/commands/{id}")
     public String mailCampaignCommand(HttpServletRequest req, @PathVariable("id") String id) {
         auth.require(req, "gm:audit:read");
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.get(id, "MAIL_CAMPAIGN"));
+        return ok(journal.get(decimal(id, "命令 ID"), "MAIL_CAMPAIGN"));
     }
 
     @GetMapping("/mail-campaigns/commands/{id}/audit")
     public String mailCampaignAudit(HttpServletRequest req, @PathVariable("id") String id) {
         auth.require(req, "gm:audit:read");
-        decimal(id, BigInteger.valueOf(Long.MAX_VALUE), "命令 ID");
-        return ok(journal.auditHistory(id, "MAIL_CAMPAIGN"));
+        return ok(journal.auditHistory(decimal(id, "命令 ID"), "MAIL_CAMPAIGN"));
     }
 
     @GetMapping("/battle-scripts/pending")
@@ -337,13 +352,9 @@ public class GmController {
         if (!port.battleScriptReviewEnabled()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "战斗剧本审核通道未配置");
         }
-        decimal(scriptId, BigInteger.valueOf(Long.MAX_VALUE), "剧本 ID");
+        decimal(scriptId, "剧本 ID");
         ObjectNode input = parse(body, DEFAULT_MAX_BODY_BYTES);
-        input.fieldNames().forEachRemaining(k -> {
-            if (!REVIEW_SCRIPT_FIELDS.contains(k)) {
-                bad("存在未知字段");
-            }
-        });
+        fields(input, REVIEW_SCRIPT_FIELDS);
         int expectedRevision = integer(input, "expectedRevision", 1, Integer.MAX_VALUE);
         JsonNode approveNode = input.get("approve");
         if (approveNode == null || !approveNode.isBoolean()) {
@@ -397,8 +408,7 @@ public class GmController {
                 if (!seen.add(currencyType)) {
                     bad("货币附件不能包含重复币种");
                 }
-                String amount = text(obj, "amount", 1, 19);
-                decimal(amount, BigInteger.valueOf(Long.MAX_VALUE), "货币数量");
+                String amount = decimal(text(obj, "amount", 1, 19), "货币数量");
                 if (out == null) {
                     out = attachments.putArray("currencies");
                 }
@@ -406,8 +416,7 @@ public class GmController {
                 currencyCount++;
             }
         } else if (hasFlatCurrency) {
-            String amount = text(input, "currencyAmount", 1, 19);
-            decimal(amount, BigInteger.valueOf(Long.MAX_VALUE), "货币数量");
+            String amount = decimal(text(input, "currencyAmount", 1, 19), "货币数量");
             int currencyType = input.hasNonNull("currencyType") ? integer(input, "currencyType", 0, Integer.MAX_VALUE) : 0;
             if (!port.supportsCurrency(currencyType)) {
                 bad("未知币种");
@@ -462,127 +471,43 @@ public class GmController {
         return attachments;
     }
 
-    private static String uuid(ObjectNode input) {
-        String clientId = text(input, "clientRequestId", 1, 36);
-        try {
-            if (!UUID.fromString(clientId).toString().equals(clientId)) {
-                bad("请求号无效");
-            }
-        } catch (IllegalArgumentException e) {
-            bad("请求号无效");
-        }
-        return clientId;
-    }
-
-    private ObjectNode parse(String body, int maxBytes) {
-        if (body == null || body.getBytes(StandardCharsets.UTF_8).length > maxBytes) {
-            bad("请求体过大");
-        }
-        try (JsonParser parser = json.getFactory().createParser(body)) {
-            parser.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
-            JsonNode node = json.readTree(parser);
-            if (!(node instanceof ObjectNode obj) || parser.nextToken() != null) {
-                bad("请求 JSON 无效");
-                return null;
-            }
-            return obj;
-        } catch (IOException e) {
-            bad("请求 JSON 无效");
-            return null;
-        }
-    }
-
-    private static String text(ObjectNode input, String field, int min, int max) {
-        JsonNode value = input.get(field);
-        if (value == null || !value.isTextual()) {
-            bad(field + " 必须是文本");
-        }
-        String result = value.textValue();
-        int length = result.codePointCount(0, result.length());
-        if (length < min || length > max || (min > 0 && result.isBlank())) {
-            bad(field + " 长度无效");
-        }
-        return result;
-    }
-
-    private static int integer(ObjectNode input, String field, int min, int max) {
-        JsonNode value = input.get(field);
-        if (value == null || !value.isIntegralNumber() || !value.canConvertToInt()
-                || value.intValue() < min || value.intValue() > max) {
-            bad(field + " 超出允许范围");
-        }
-        return value.intValue();
-    }
-
-    private static void decimal(String value, BigInteger max, String label) {
-        if (!value.matches("[1-9][0-9]{0,18}") || new BigInteger(value).compareTo(max) > 0) {
-            bad(label + " 必须是正整数文本");
-        }
-    }
-
-    private static void bad(String message) {
-        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
-    }
+    // ------------------------------------------------------------------ 双人复核：各类命令共用
 
     @PostMapping("/commands/{id}/approve")
     public String approveCommand(@PathVariable("id") String id, HttpServletRequest req) {
-        GmAdminAuth.Principal principal = auth.authenticate(req);
-        if (!principal.isPermittedAny(List.of("gm:mail:approve", "gm:system-mail:approve", "gm:player:approve",
-                "gm:trade:approve", "gm:mall:approve", "gm:rank:approve"))) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有双人复核批准权限");
-        }
-        return ok(journal.approve(id, principal.username()));
+        return ok(journal.approve(id, reviewer(req, id)));
     }
 
     @PostMapping("/commands/{id}/reject")
     public String rejectCommand(@PathVariable("id") String id, @RequestBody(required = false) String rawBody,
                                 HttpServletRequest req) {
-        GmAdminAuth.Principal principal = auth.authenticate(req);
-        if (!principal.isPermittedAny(List.of("gm:mail:approve", "gm:system-mail:approve", "gm:player:approve",
-                "gm:trade:approve", "gm:mall:approve", "gm:rank:approve"))) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有双人复核驳回权限");
-        }
+        String operator = reviewer(req, id);
         String reason = "rejected";
         if (rawBody != null && !rawBody.isBlank()) {
-            try {
-                JsonNode parsed = json.readTree(rawBody);
-                if (parsed.has("reason") && parsed.get("reason").isTextual()) {
-                    reason = parsed.get("reason").asText();
-                }
-            } catch (IOException e) {
-                bad("驳回请求 JSON 非法");
-            }
+            ObjectNode input = parse(rawBody, DEFAULT_MAX_BODY_BYTES);
+            fields(input, Set.of("reason"));
+            reason = text(input, "reason", 1, 191);
         }
-        return ok(journal.reject(id, principal.username(), reason));
+        return ok(journal.reject(id, operator, reason));
     }
 
     @PostMapping("/commands/{id}/withdraw")
     public String withdrawCommand(@PathVariable("id") String id, HttpServletRequest req) {
         GmAdminAuth.Principal principal = auth.authenticate(req);
-        return ok(journal.withdraw(id, principal.username()));
+        return ok(journal.withdraw(decimal(id, "命令 ID"), principal.username()));
     }
 
-    private String ok(JsonNode result) {
-        return json.createObjectNode().put("success", true).put("code", 200).put("message", "").set("result", result).toString();
-    }
-
-    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
-    public ResponseEntity<String> badParameter() {
-        return error(400, "请求参数格式无效");
-    }
-
-    @ExceptionHandler(ResponseStatusException.class)
-    public ResponseEntity<String> rejected(ResponseStatusException e) {
-        return error(e.getStatusCode().value(), e.getReason());
-    }
-
-    @ExceptionHandler(GmGamePort.CallFailure.class)
-    public ResponseEntity<String> upstream(GmGamePort.CallFailure e) {
-        return error(502, "游戏服务调用未完成：" + e.getCode());
-    }
-
-    private ResponseEntity<String> error(int code, String message) {
-        return ResponseEntity.status(code)
-                .body(json.createObjectNode().put("success", false).put("code", code).put("message", message == null ? "" : message).toString());
+    /** 复核权限按这条命令自己的类型查：能批邮件的人不能顺带批退款。 */
+    private String reviewer(HttpServletRequest req, String id) {
+        auth.authenticate(req);
+        ObjectNode command = journal.get(decimal(id, "命令 ID"));
+        String type = command.path("commandType").asText();
+        return auth.require(req, switch (type) {
+            case "MAIL" -> "gm:mail:approve";
+            case "SYSTEM_MAIL", "MAIL_CAMPAIGN" -> "gm:system-mail:approve";
+            case "PLAYER" -> "gm:player:approve";
+            case "OPS" -> GmOpsCatalog.permission(command.path("target").asText(), "approve");
+            default -> throw new IllegalStateException("Unknown command type " + type);
+        });
     }
 }

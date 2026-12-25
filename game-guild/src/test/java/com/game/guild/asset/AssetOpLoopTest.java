@@ -7,8 +7,12 @@ import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetCurrency;
 import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
+import com.game.discovery.workshard.GaugeFreshness;
 import com.game.guild.asset.AssetOpCaller.Delivery;
+import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.asset.AssetOpProcessor.Processed;
+import com.game.guild.asset.GuildAssetStore.OpKey;
+import com.game.guild.asset.GuildAssetStore.PendingGroup;
 import com.game.guild.metrics.GuildMetrics;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
@@ -39,14 +43,15 @@ import org.junit.jupiter.api.Test;
 
 /**
  * 重投循环（照基线 reconcile_test.go / reconcile_budget_test.go；guild-economy-spec §11.2 AssetOpLoopTest）：过截止改发 Abort；落库在父预算耗尽后
- * 仍可用；租约丢失只计数；离线读只在 attempts ≥ 3 且本地 NOT_HERE 时发生、读到未见不终结、读到结论直接终结；27007 粘性；坏流号按 ALERT 且不覆盖
- * 答复列；Tick 并发不超过 workers；毒行跳过；E12 传输失败不覆盖 last_outcome；E10 抖动。
+ * 仍可用；租约丢失只计数；离线读只在 attempts ≥ 3 且本地 NOT_HERE 时发生、读到未见不终结、读到结论直接终结；27007 粘性；坏流号按 ALERT；
+ * Tick 并发不超过 workers；毒行跳过；传输失败记 RETRY、不冒充 scene 答的 UNKNOWN；E10 抖动。
  */
 class AssetOpLoopTest {
 
     static final long NOW = 1_700_000_100_000L;
     static final long BASE_MS = 1_000;
     static final Duration MAX_BACKOFF = Duration.ofSeconds(60);
+    static final Duration OFFLINE_BACKOFF = Duration.ofMinutes(30);
     static final AssetBundle GOLD = AssetBundle.newBuilder()
             .addCurrencies(AssetCurrency.newBuilder().setCurrencyType(0).setAmount(100)).build();
 
@@ -70,7 +75,7 @@ class AssetOpLoopTest {
 
     private AssetOpLoop loop(int workerCount, java.util.concurrent.Executor settle) {
         AssetOpLoop.Config config = new AssetOpLoop.Config(Duration.ofSeconds(2), 100, workerCount, Duration.ofSeconds(10),
-                Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3);
+                Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3, 5, OFFLINE_BACKOFF);
         PersistedLedgerReader ledger = new PersistedLedgerReader(playerId -> {
             ledgerReads.incrementAndGet();
             return ledgersByPlayer.getOrDefault(playerId, ledgerRead);
@@ -104,7 +109,7 @@ class AssetOpLoopTest {
 
     private AssetOp claimOne(GuildAssetOpRow row) {
         store.insert(row);
-        return loop().claim(row.getOpId()).orElseThrow();
+        return loop().claim(new OpKey(row.getOpId(), row.getPlayerId())).orElseThrow();
     }
 
     private double count(String name, String... tags) {
@@ -139,7 +144,7 @@ class AssetOpLoopTest {
     }
 
     @Test
-    void 坏流号按ALERT重排_不猜方向_不覆盖答复列() {
+    void 坏流号按ALERT重排_不猜方向_记UNKNOWN等人处理() {
         AssetOp op = claimOne(InMemoryAssetStore.pending(1, 11, 1, GOLD).setStream(9).setLastOutcome(3).setLastReason(27001)
                 .build());
         Processed p = loop().processClaimed(op);
@@ -147,8 +152,8 @@ class AssetOpLoopTest {
         assertThat(p.finalized()).isFalse();
         GuildAssetOpRow row = store.row(1);
         assertThat(row.getNextAttemptMs()).isEqualTo(NOW + MAX_BACKOFF.toMillis());
-        assertThat(row.getLastOutcome()).isEqualTo(3);
-        assertThat(row.getLastReason()).isEqualTo(27001);
+        assertThat(row.getLastOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE);
+        assertThat(row.getLastReason()).isZero();
         assertThat(row.getAttempts()).isEqualTo(1);
         assertThat(count("game.guild.assetop.unknown", "stream", "other")).isEqualTo(1);
         assertThat(count("game.guild.assetop.reschedule", "stream", "other", "reason", "alert")).isEqualTo(1);
@@ -157,20 +162,20 @@ class AssetOpLoopTest {
     // ================================================================ Decide 各分支
 
     @Test
-    void 传输失败按退避重投_E12不覆盖last_outcome() {
-        AssetOp op = claimOne(InMemoryAssetStore.pending(1, 11, 1, GOLD).setLastOutcome(AssetOutcome.ASSET_OUTCOME_RETRY_VALUE)
-                .setLastReason(AssetOpDecisions.REASON_BAG_FULL).setDurable(0).build());
+    void 传输失败按退避重投_记RETRY_不冒充scene答的UNKNOWN() {
+        AssetOp op = claimOne(InMemoryAssetStore.pending(1, 11, 1, GOLD).setLastOutcome(AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE)
+                .setLastReason(AssetOpDecisions.REASON_PARTIAL_APPLIED).build());
         reply(Delivery.failed(new AssetDeliveryException("conn refused")));
         jitter = 0;
-        loop().processClaimed(op);
+        assertThat(loop().processClaimed(op).result()).as("调用方看到的仍是没拿到答复").isNull();
         GuildAssetOpRow row = store.row(1);
         assertThat(row.getLastOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_RETRY_VALUE);
-        assertThat(row.getLastReason()).isEqualTo(AssetOpDecisions.REASON_BAG_FULL);
+        assertThat(row.getLastReason()).as("部分发放的标记粘住").isEqualTo(AssetOpDecisions.REASON_PARTIAL_APPLIED);
+        assertThat(row.getLastSendMs()).as("可能已经发出去").isEqualTo(NOW);
         assertThat(row.getAttempts()).isEqualTo(1);
         // E10：attempts 0、base 1 s、抖动 0 → 0.8 s
         assertThat(row.getNextAttemptMs()).isEqualTo(NOW + 800);
         assertThat(row.getLeaseUntilMs()).isZero();
-        assertThat(store.journal).anyMatch(j -> j.startsWith("rescheduleWithoutAnswer 1"));
         assertThat(count("game.guild.assetop.reschedule", "stream", "guild_debit", "reason", "retry")).isEqualTo(1);
     }
 
@@ -228,9 +233,9 @@ class AssetOpLoopTest {
         loop().processClaimed(op);
         assertThat(store.row(1).getLastReason()).isEqualTo(AssetOpDecisions.REASON_PARTIAL_APPLIED);
 
-        op = loop().claim(1).orElseThrow(() -> new AssertionError("租约已清，应能再领"));
+        op = loop().claim(new OpKey(1, 11)).orElseThrow(() -> new AssertionError("租约已清，应能再领"));
         clock.addAndGet(60_000);
-        op = loop().claim(1).orElse(op);
+        op = loop().claim(new OpKey(1, 11)).orElse(op);
         deliveries.clear();
         reply(AssetOutcome.ASSET_OUTCOME_APPLIED, true, 0);
         ledgerRead = ledgerWith(2, 1_700_000_000_000L, 1, 0, 0, false);
@@ -263,6 +268,64 @@ class AssetOpLoopTest {
         assertThat(count("game.guild.assetop.store.errors", "op", "finalize")).isEqualTo(1);
     }
 
+    // ================================================================ 离线停放与落地唤醒
+
+    /** 只有「确定不在线」才停放：节点失联、租约没续上时他可能马上就回来，停放半小时会白白拖慢。 */
+    @Test
+    void 玩家确实离线且试满次数才停放_其余照常退避() {
+        AssetOpResult absent = new AssetOpResult(AssetOutcome.ASSET_OUTCOME_NOT_HERE, 0, false, false, true, true);
+        record Case(String name, AssetOpResult answer, int attempts, long nextAttemptMs, String reason) {
+        }
+        List<Case> cases = List.of(
+                new Case("离线且试满", absent, 5, NOW + OFFLINE_BACKOFF.toMillis(), "offline"),
+                new Case("停放不随次数增长", absent, 40, NOW + OFFLINE_BACKOFF.toMillis(), "offline"),
+                new Case("离线但没试满", absent, 4, NOW + 16_000, "retry"),
+                new Case("持有者节点失联", AssetOpResult.localNotHere(), 40, NOW + MAX_BACKOFF.toMillis(), "retry"));
+        for (int i = 0; i < cases.size(); i++) {
+            Case c = cases.get(i);
+            AssetOp op = claimOne(InMemoryAssetStore.pending(i + 1, 11, i + 1, GOLD).setAttempts(c.attempts()).build());
+            deliveries.clear();
+            reply(Delivery.answered(c.answer()));
+            double before = count("game.guild.assetop.reschedule", "stream", "guild_debit", "reason", c.reason());
+            assertThat(loop().processClaimed(op).finalized()).as(c.name()).isFalse();
+            assertThat(store.row(i + 1).getNextAttemptMs()).as(c.name()).isEqualTo(c.nextAttemptMs());
+            assertThat(count("game.guild.assetop.reschedule", "stream", "guild_debit", "reason", c.reason())).as(c.name())
+                    .isEqualTo(before + 1);
+        }
+    }
+
+    @Test
+    void 落地唤醒立刻处理这名玩家停放中的行_不碰别人的() {
+        long parkedUntil = NOW + OFFLINE_BACKOFF.toMillis();
+        store.insert(InMemoryAssetStore.pending(1, 11, 1, GOLD).setNextAttemptMs(parkedUntil).setAttempts(6).build());
+        store.insert(InMemoryAssetStore.pending(2, 12, 1, GOLD).setNextAttemptMs(parkedUntil).setAttempts(6).build());
+        reply(AssetOutcome.ASSET_OUTCOME_APPLIED, true, 0);
+        ledgerRead = ledgerWith(1_700_000_000_000L, 1, 0, 0, false);
+        AssetOpLoop loop = loop();
+        assertThat(loop.wakePlayer(11, Deadline.after(10_000))).as("循环没在跑就不开始任何一行").isZero();
+        loop.start();
+        try {
+            assertThat(loop.wakePlayer(11, Deadline.after(10_000))).isEqualTo(1);
+        } finally {
+            loop.stop(Duration.ofSeconds(5));
+        }
+        assertThat(store.row(1).getStatus()).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED);
+        assertThat(store.row(2).getStatus()).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING);
+        assertThat(store.finalized).extracting(GuildAssetStore.FinalizedOp::origin).as("玩家没在等回包，结果要推送")
+                .containsExactly(DeliveryOrigin.LOOP);
+    }
+
+    @Test
+    void 唤醒预算装不下一行就报错_列行失败计数并上抛() {
+        AssetOpLoop loop = loop();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> loop.wakePlayer(11, Deadline.after(2_000)))
+                .isInstanceOf(IllegalArgumentException.class);
+        store.failure = new Deadline.DependencyException("mysql down");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> loop.wakePlayer(11, Deadline.after(10_000)))
+                .isInstanceOf(Deadline.DependencyException.class);
+        assertThat(count("game.guild.assetop.store.errors", "op", "wake_list")).isEqualTo(1);
+    }
+
     // ================================================================ 离线读已落盘账本（E8）
 
     private static Read ledgerWith(long epoch, long appliedSeq, long rejectedSeq, int reason, boolean partial) {
@@ -276,8 +339,8 @@ class AssetOpLoopTest {
     /** 这些是循环调度的只读证明替身；实际到账由 scene 的独立真 TiDB 链测试验证。 */
     private static Read ledgerWith(int stream, long epoch, long appliedSeq, long rejectedSeq, int reason, boolean partial,
                                    long player, long correlation) {
-        long[] seen = new long[16];
-        long[] applied = new long[16];
+        long[] seen = new long[com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS];
+        long[] applied = new long[seen.length];
         AssetOpStreamLedgerState.Builder s = AssetOpStreamLedgerState.newBuilder().setStream(stream).setWatermark(0)
                 .setStreamEpoch(epoch).setMaxSeq(Math.max(appliedSeq, rejectedSeq));
         if (appliedSeq > 0) {
@@ -293,7 +356,7 @@ class AssetOpLoopTest {
                 s.addRejections(AssetOpRejectionState.newBuilder().setSeq(rejectedSeq).setReasonTipId(reason));
             }
         }
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < seen.length; i++) {
             s.addSeenBits(seen[i]);
             s.addAppliedBits(applied[i]);
         }
@@ -348,7 +411,8 @@ class AssetOpLoopTest {
         ledgerRead = ledgerWith(1, op.streamEpoch(), 1, 0, 0, false, 11, 999);
         assertThat(loop().processClaimed(op).finalized()).isFalse();
         var stream = AssetOpStreamLedgerState.newBuilder().setStream(1).setStreamEpoch(op.streamEpoch()).setMaxSeq(1);
-        for (int word = 0; word < 16; word++) stream.addSeenBits(word == 0 ? 1 : 0).addAppliedBits(word == 0 ? 1 : 0);
+        for (int word = 0; word < com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS; word++)
+            stream.addSeenBits(word == 0 ? 1 : 0).addAppliedBits(word == 0 ? 1 : 0);
         ledgerRead = new Read.Loaded(PersistedAssetLedger.restore(AssetOpLedgerState.newBuilder().addStreams(stream).build()));
         assertThat(loop().processClaimed(op).finalized()).isFalse();
         assertThat(store.row(91).getStatus()).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING);
@@ -395,7 +459,7 @@ class AssetOpLoopTest {
         ledgerRead = ledgerWith(2, 1_700_000_000_000L, 1, 0, 0, false, 11, 90);
         deliveries.clear();
         reply(AssetOutcome.ASSET_OUTCOME_APPLIED, true, 0);
-        AssetOp recovered = loop().claim(90).orElseThrow();
+        AssetOp recovered = loop().claim(new OpKey(90, 11)).orElseThrow();
         assertThat(loop().processClaimed(recovered).status()).isEqualTo(AssetOpStatus.APPLIED_PARTIAL);
     }
 
@@ -473,7 +537,7 @@ class AssetOpLoopTest {
     void 毒行跳过_计poison与decode() {
         store.insert(InMemoryAssetStore.pending(1, 11, 1, GOLD).setPayload(ByteString.copyFromUtf8("ÿÿ garbage"))
                 .build());
-        assertThat(loop().claim(1)).isEmpty();
+        assertThat(loop().claim(new OpKey(1, 11))).isEmpty();
         assertThat(store.row(1).getNextAttemptMs()).isEqualTo(NOW + Duration.ofHours(1).toMillis());
         assertThat(count("game.guild.assetop.claim", "result", "poison")).isEqualTo(1);
         assertThat(count("game.guild.assetop.store.errors", "op", "decode")).isEqualTo(1);
@@ -484,7 +548,7 @@ class AssetOpLoopTest {
         store.insert(InMemoryAssetStore.pending(1, 11, 1, GOLD).build());
         store.afterClaimCas = id -> store.rows.put(id, store.row(id).toBuilder()
                 .setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED).build());
-        assertThat(loop().claim(1)).isEmpty();
+        assertThat(loop().claim(new OpKey(1, 11))).isEmpty();
         assertThat(count("game.guild.assetop.claim", "result", "lost")).isEqualTo(1);
     }
 
@@ -591,31 +655,60 @@ class AssetOpLoopTest {
         assertThat(count("game.guild.assetop.store.errors", "op", "settle_late")).isEqualTo(1);
     }
 
-    // ================================================================ 最老未决年龄
+    // ================================================================ 未决行按类
+
+    private double pending(String reading, String stream, PendingClass pendingClass) {
+        return meters.get("game.guild.assetop.pending." + reading).tag("stream", stream).tag("class", pendingClass.label()).gauge().value();
+    }
 
     @Test
-    void 最老未决年龄按流刷新_没有未决为0() {
-        store.insert(InMemoryAssetStore.pending(1, 11, 1, GOLD).setCreatedMs(NOW - 90_000).build());
-        loop().refreshPendingAge();
-        assertThat(meters.get("game.guild.assetop.pending.oldest.age.seconds").tag("stream", "guild_debit").gauge().value())
-                .isEqualTo(90.0);
-        assertThat(meters.get("game.guild.assetop.pending.oldest.age.seconds").tag("stream", "guild_credit").gauge().value())
-                .isZero();
+    void 未决行按流与类别刷新_清空的那一类归零() {
+        store.pendingGroups = List.of(new PendingGroup(1, PendingClass.ONLINE_RETRY, 2, NOW - 90_000),
+                new PendingGroup(2, PendingClass.OFFLINE, 5, NOW + 1_000));
+        AssetOpLoop loop = loop();
+        loop.refreshPendingAge();
+        assertThat(pending("rows", "guild_debit", PendingClass.ONLINE_RETRY)).isEqualTo(2);
+        assertThat(pending("oldest.age.seconds", "guild_debit", PendingClass.ONLINE_RETRY)).isEqualTo(90);
+        assertThat(pending("rows", "guild_debit", PendingClass.OFFLINE)).as("别的类不受影响").isZero();
+        assertThat(pending("rows", "guild_credit", PendingClass.OFFLINE)).isEqualTo(5);
+        assertThat(pending("oldest.age.seconds", "guild_credit", PendingClass.OFFLINE)).as("建行时刻晚于本机的钟按 0").isZero();
+
+        store.pendingGroups = List.of();
+        loop.refreshPendingAge();
+        assertThat(pending("rows", "guild_debit", PendingClass.ONLINE_RETRY)).isZero();
+        assertThat(pending("oldest.age.seconds", "guild_debit", PendingClass.ONLINE_RETRY)).isZero();
+    }
+
+    @Test
+    void 读失败时读数留着上次的值_也不算刷新过() {
+        AssetOpLoop loop = loop().withPendingAgeFreshness(GaugeFreshness.expect(meters, "guild.assetop_pending_age", Duration.ofMinutes(5)));
+        store.pendingGroups = null;
+        loop.refreshPendingAge();
+        assertThat(meters.get("game.gauge.refresh.last.success.epoch_seconds").gauge().value()).isZero();
+        store.pendingGroups = List.of(new PendingGroup(1, PendingClass.ALERT, 3, NOW - 1_000));
+        loop.refreshPendingAge();
+        assertThat(meters.get("game.gauge.refresh.last.success.epoch_seconds").gauge().value()).isPositive();
+        store.pendingGroups = null;
+        loop.refreshPendingAge();
+        assertThat(pending("rows", "guild_debit", PendingClass.ALERT)).isEqualTo(3);
     }
 
     @Test
     void 循环参数校验同基线() {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AssetOpLoop.Config(Duration.ofSeconds(2), 4, 8,
-                Duration.ofSeconds(10), Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3))
+                Duration.ofSeconds(10), Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3, 5, OFFLINE_BACKOFF))
                 .hasMessageContaining("batch");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AssetOpLoop.Config(Duration.ofSeconds(2), 100, 8,
-                Duration.ofSeconds(4), Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3))
+                Duration.ofSeconds(4), Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3, 5, OFFLINE_BACKOFF))
                 .hasMessageContaining("lease");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AssetOpLoop.Config(Duration.ofSeconds(2), 100, 8,
-                Duration.ofSeconds(10), Duration.ofMillis(700), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3))
+                Duration.ofSeconds(10), Duration.ofMillis(700), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3, 5, OFFLINE_BACKOFF))
                 .hasMessageContaining("op-budget");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AssetOpLoop.Config(Duration.ofSeconds(2), 100, 8,
-                Duration.ofSeconds(10), Duration.ofMillis(2500), 0, MAX_BACKOFF, Duration.ofHours(1), 3))
+                Duration.ofSeconds(10), Duration.ofMillis(2500), 0, MAX_BACKOFF, Duration.ofHours(1), 3, 5, OFFLINE_BACKOFF))
                 .hasMessageContaining("退避");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AssetOpLoop.Config(Duration.ofSeconds(2), 100, 8,
+                Duration.ofSeconds(10), Duration.ofMillis(2500), BASE_MS, MAX_BACKOFF, Duration.ofHours(1), 3, 5,
+                MAX_BACKOFF.minusMillis(1))).hasMessageContaining("offline parking");
     }
 }

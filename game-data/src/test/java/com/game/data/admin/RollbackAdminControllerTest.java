@@ -14,6 +14,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.game.data.DataProperties;
 import com.game.data.ops.OpsJobService;
+import com.game.data.ops.OpsRequests;
 import com.game.data.ops.pb.OpsJobKind;
 import com.game.data.ops.pb.OpsJobStatus;
 import com.game.data.rollback.RollbackRequest;
@@ -44,15 +45,21 @@ class RollbackAdminControllerTest {
 
     @Test
     void 回档_受理回202_dry_run回200_请求体与幂等键原样交给服务() throws Exception {
-        when(rollbacks.handle(any(), eq("ops"), eq("k1"))).thenReturn(Map.of("jobId", "9", "replayed", false));
+        when(rollbacks.handle(any(), eq("ops"), eq("101"))).thenReturn(Map.of("jobId", "9", "replayed", false));
         when(rollbacks.handle(any(), eq("ops"), isNull())).thenReturn(Map.of("dryRun", true));
         String body = "{\"scope\":\"players\",\"players\":[\"1001\"],\"snapshotId\":\"5\",\"sections\":[\"assets\"],"
-                + "\"ifOnline\":\"kick\",\"reason\":\"客诉\"}";
+                + "\"ifOnline\":\"kick\",\"reason\":\"客诉\"," + OpsAdminControllersTest.approval("101", "ops", "lead") + "}";
         mvc(true).perform(post("/admin/rollbacks").contentType(MediaType.APPLICATION_JSON).content(body)
-                        .header("Idempotency-Key", "k1").header(AdminAuthFilter.OPERATOR_HEADER, "ops"))
+                        .header("Idempotency-Key", "101").header(AdminAuthFilter.OPERATOR_HEADER, "ops"))
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.jobId").value("9"));
         verify(rollbacks).handle(eq(new RollbackRequest.Body("players", List.of("1001"), null, null, "5", null,
-                List.of("assets"), "kick", null, null, "客诉", null)), eq("ops"), eq("k1"));
+                List.of("assets"), "kick", null, null, "客诉", null,
+                new OpsRequests.Approval("101", "ops", "lead", 1_700_000_000_000L))), eq("ops"), eq("101"));
+        // 同一份请求拿别的幂等键再提交：批准单对不上，不会再执行一次
+        mvc(true).perform(post("/admin/rollbacks").contentType(MediaType.APPLICATION_JSON).content(body)
+                        .header("Idempotency-Key", "102").header(AdminAuthFilter.OPERATOR_HEADER, "ops"))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("approval_rejected"));
+        verify(rollbacks, never()).handle(any(), eq("ops"), eq("102"));
         mvc(true).perform(post("/admin/rollbacks").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"scope\":\"players\",\"dryRun\":true}").header(AdminAuthFilter.OPERATOR_HEADER, "ops"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.dryRun").value(true));
@@ -83,11 +90,17 @@ class RollbackAdminControllerTest {
         when(jobs.players(7L, 3L, 10)).thenReturn(List.of());
         mvc(false).perform(get("/admin/ops-jobs/7/players?after=3&limit=10")).andExpect(status().isOk());
 
-        mvc(false).perform(post("/admin/ops-jobs/7/cancel")).andExpect(status().isServiceUnavailable())
+        // 批准单号是这次取消的，不必等于作业号
+        String approved = "{" + OpsAdminControllersTest.approval("101", "ops", "lead") + "}";
+        mvc(false).perform(post("/admin/ops-jobs/7/cancel").contentType(MediaType.APPLICATION_JSON).content(approved)
+                        .header(AdminAuthFilter.OPERATOR_HEADER, "ops")).andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.code").value("ops_disabled"));
+        mvc(true).perform(post("/admin/ops-jobs/7/cancel").header(AdminAuthFilter.OPERATOR_HEADER, "ops"))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("approval_rejected"));
         verify(jobs, never()).cancel(org.mockito.ArgumentMatchers.anyLong());
         when(jobs.cancel(7L)).thenReturn(Map.of("cancelRequested", true));
-        mvc(true).perform(post("/admin/ops-jobs/7/cancel")).andExpect(status().isAccepted())
+        mvc(true).perform(post("/admin/ops-jobs/7/cancel").contentType(MediaType.APPLICATION_JSON).content(approved)
+                        .header(AdminAuthFilter.OPERATOR_HEADER, "ops")).andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.cancelRequested").value(true));
     }
 }

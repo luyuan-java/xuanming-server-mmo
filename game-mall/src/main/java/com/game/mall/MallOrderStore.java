@@ -3,11 +3,13 @@ package com.game.mall;
 import com.macro.mall.model.OmsOrder;
 import com.macro.mall.model.PmsSkuStock;
 import com.game.common.RunMode;
+import com.game.common.workshard.WorkShard;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Objects;
@@ -17,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -30,6 +33,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class MallOrderStore {
     private static final Logger LOG = LoggerFactory.getLogger(MallOrderStore.class);
     static final long MAX_AMOUNT_MINOR = 9_000_000_000_000_000L;
+    /** 支付窗口过后再留的宽限：渠道在窗口末尾收下的钱，回执晚一点到也还能正常绑单，不必走迟到退款。 */
+    static final long EXPIRY_GRACE_MS = 60_000L;
+    private static final int EXPIRY_BATCH = 50;
     private static final Set<Integer> PAID_STATES = Set.of(1, 2, 5, 6, 7, 8, 9);
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -94,9 +100,9 @@ public final class MallOrderStore {
                 }
                 String orderId = UUID.randomUUID().toString();
                 long now = clock.millis();
-                // 15 分钟支付窗口供渠道适配器使用；超时仍保留预占，未接关单确认前不自动释放。
-                jdbc.update("INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms) VALUES (?,?,?,?,?,?,?,0,?,?)",
-                        orderId, buyer, ascii(in.requestId()), in.skuId(), in.quantity(), total, sku.currency(), now, now + 900_000);
+                // 15 分钟支付窗口供渠道适配器使用；过了窗口再加宽限仍没付款，由 expireOverdueOrders 取消并释放预占。
+                jdbc.update("INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,work_shard) VALUES (?,?,?,?,?,?,?,0,?,?,?)",
+                        orderId, buyer, ascii(in.requestId()), in.skuId(), in.quantity(), total, sku.currency(), now, now + 900_000, shardOf(orderId));
                 jdbc.update("INSERT INTO commerce_official_owner(order_sn,buyer_account,buyer_owner_revision) VALUES(?,?,?)",
                     orderId, in.buyerAccount().getBytes(StandardCharsets.UTF_8), ascii(in.buyerOwnerRevision()));
                 // 改自上游库存双计数：持主键行锁，预占条件在写入时原子复核，绝不先读后绝对值覆盖。
@@ -105,7 +111,15 @@ public final class MallOrderStore {
                 if (changed != 1) { throw new MallException(409, "库存不足"); }
                 jdbc.update("INSERT INTO oms_order_item(order_sn,product_id,product_sku_id,product_sku_code,product_quantity,product_price_minor) VALUES (?,?,?,?,?,?)",
                         orderId, model.getProductId(), in.skuId(), model.getSkuCode(), in.quantity(), unitPrice);
-                if(jdbc.update("INSERT INTO commerce_order_grant(order_sn,item_config_id,count_per_unit,title) SELECT ?,item_config_id,count_per_unit,title FROM commerce_sku_grant WHERE sku_id=? AND item_config_id>0 AND count_per_unit>0 AND count_per_unit*?<=4096 AND CHAR_LENGTH(TRIM(title))>0",orderId,in.skuId(),in.quantity())!=1)throw new MallException(409,"SKU没有合法游戏交付映射或单次数量越界");
+                // 发放物二选一（物品或货币）冻结进订单；物品一单至多 4096 件，货币一单至多 DeliveryStore.MAX_CURRENCY_GRANT。
+                // 货币乘数量先转 DECIMAL 再比：BIGINT 相乘越界在 MySQL / TiDB 是报错而不是假。
+                if (jdbc.update("INSERT INTO commerce_order_grant(order_sn,item_config_id,count_per_unit,currency_type,currency_amount,title) "
+                        + "SELECT ?,item_config_id,count_per_unit,currency_type,currency_amount,title FROM commerce_sku_grant WHERE sku_id=? AND CHAR_LENGTH(TRIM(title))>0 AND ("
+                        + "(item_config_id>0 AND count_per_unit>0 AND count_per_unit*?<=4096 AND currency_type=0 AND currency_amount=0) OR "
+                        + "(item_config_id=0 AND count_per_unit=0 AND currency_type IN (0,1,2) AND currency_amount>0 AND CAST(currency_amount AS DECIMAL(30,0))*?<=?))",
+                        orderId, in.skuId(), in.quantity(), in.quantity(), DeliveryStore.MAX_CURRENCY_GRANT) != 1) {
+                    throw new MallException(409, "SKU没有合法游戏交付映射或单次数量越界");
+                }
                 return view(Objects.requireNonNull(byId(orderId, false)));
             }));
         } catch (DuplicateKeyException conflict) {
@@ -144,11 +158,11 @@ public final class MallOrderStore {
                 Integer unpaid = jdbc.queryForObject("SELECT COUNT(*) FROM oms_order WHERE buyer_id=? AND status=0", Integer.class, input.buyerPlayerId());
                 if (unpaid == null || unpaid >= maxUnpaid) { throw new MallException(429, "未支付订单数量已达上限"); }
                 String orderId = UUID.randomUUID().toString();
-                var frozen = consignments.reserve(input, orderId);
                 long now = clock.millis();
+                var frozen = consignments.reserve(input, orderId, now);
                 // 寄售仍写同一OMS，sku_id=0明确区分唯一托管资产，不改PMS库存。
-                jdbc.update("INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms)"
-                    + " VALUES(?,?,?,0,1,?,'CNY',0,?,?)", orderId, input.buyerPlayerId(), ascii(input.requestId()), frozen.priceFen(), now, now + 900_000);
+                jdbc.update("INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,work_shard)"
+                    + " VALUES(?,?,?,0,1,?,'CNY',0,?,?,?)", orderId, input.buyerPlayerId(), ascii(input.requestId()), frozen.priceFen(), now, now + 900_000, shardOf(orderId));
                 jdbc.update("INSERT INTO oms_order_item(order_sn,product_id,product_sku_id,product_sku_code,product_quantity,product_price_minor)"
                     + " VALUES(?,0,0,?,1,?)", orderId, "consignment-" + frozen.listingId(), frozen.priceFen());
                 return view(Objects.requireNonNull(byId(orderId, false)));
@@ -176,10 +190,13 @@ public final class MallOrderStore {
             throw new MallException(400, "寄售订单分页非法");
         }
         RmbConsignmentStore.account(input.account());
-        long after = input.afterOrderId().isEmpty() ? 0 : consignmentOwned(new RmbConsignmentApi.OrderQuery(input.account(), input.afterOrderId()), false).model().getId();
-        return jdbc.query("SELECT o.* FROM oms_order o JOIN commerce_consignment_order c ON c.order_sn=o.order_sn "
-            + "WHERE c.buyer_account=? AND o.id>? ORDER BY o.id LIMIT ?", (row, index) -> view(stored(row)),
-            input.account().getBytes(StandardCharsets.UTF_8), after, input.limit());
+        long afterMs = input.afterOrderId().isEmpty() ? 0
+            : createdMs(consignmentOwned(new RmbConsignmentApi.OrderQuery(input.account(), input.afterOrderId()), false));
+        return jdbc.query("SELECT o.*,COALESCE(pr.revision,0) AS payment_revision FROM oms_order o JOIN commerce_consignment_order c ON c.order_sn=o.order_sn "
+            + "LEFT JOIN commerce_payment_receipt pr ON pr.order_sn=o.order_sn "
+            + "WHERE c.buyer_account=? AND (c.created_ms>? OR (c.created_ms=? AND c.order_sn>?)) ORDER BY c.created_ms,c.order_sn LIMIT ?",
+            (row, index) -> view(stored(row, row.getInt("payment_revision"))),
+            input.account().getBytes(StandardCharsets.UTF_8), afterMs, afterMs, input.afterOrderId(), input.limit());
     }
     private Stored consignmentOwned(RmbConsignmentApi.OrderQuery input, boolean lock) {
         RmbConsignmentStore.account(input.account()); requireOrderId(input.orderId());
@@ -203,10 +220,14 @@ public final class MallOrderStore {
     public List<MallApi.Order> list(String buyer,DeliveryApi.OrderPage page){
         MallAuthentication.requirePlayer(buyer);if(page==null||page.limit()<1||page.limit()>100||page.afterOrderId()==null)throw new MallException(400,"订单分页非法");
         CommerceIdentity.account(page.buyerAccount()); CommerceIdentity.revision(page.buyerOwnerRevision());
-        long after=0;if(!page.afterOrderId().isEmpty()){after=officialOwned(new MallApi.OwnedOrder(page.afterOrderId(),page.buyerAccount(),page.buyerOwnerRevision()),buyer,false).model().getId();}
-        return jdbc.query("SELECT o.* FROM oms_order o JOIN commerce_official_owner p ON p.order_sn=o.order_sn "
-            + "WHERE o.buyer_id=? AND p.buyer_account=? AND p.buyer_owner_revision=? AND o.sku_id<>0 AND o.id>? ORDER BY o.id LIMIT ?",
-            (row,n)->view(stored(row)),buyer,page.buyerAccount().getBytes(StandardCharsets.UTF_8),ascii(page.buyerOwnerRevision()),after,page.limit());
+        long afterMs = page.afterOrderId().isEmpty() ? 0
+            : createdMs(officialOwned(new MallApi.OwnedOrder(page.afterOrderId(), page.buyerAccount(), page.buyerOwnerRevision()), buyer, false));
+        return jdbc.query("SELECT o.*,COALESCE(pr.revision,0) AS payment_revision FROM oms_order o JOIN commerce_official_owner p ON p.order_sn=o.order_sn "
+            + "LEFT JOIN commerce_payment_receipt pr ON pr.order_sn=o.order_sn "
+            + "WHERE o.buyer_id=? AND p.buyer_account=? AND p.buyer_owner_revision=? AND o.sku_id<>0 "
+            + "AND (o.create_time_ms>? OR (o.create_time_ms=? AND o.order_sn>?)) ORDER BY o.create_time_ms,o.order_sn LIMIT ?",
+            (row, n) -> view(stored(row, row.getInt("payment_revision"))), buyer, page.buyerAccount().getBytes(StandardCharsets.UTF_8),
+            ascii(page.buyerOwnerRevision()), afterMs, afterMs, page.afterOrderId(), page.limit());
     }
 
     public MallApi.Order cancel(String buyer, String orderId) {
@@ -242,6 +263,51 @@ public final class MallOrderStore {
             }
             order.model().setStatus(4);
             return view(order);
+    }
+
+    /** 定时取消超过支付窗口加宽限仍没付款的订单，释放库存 / 寄售预占与未支付配额；逐单锁行复核，多副本同时跑也只取消一次。 */
+    @Scheduled(fixedDelay = 15_000, initialDelay = 15_000)
+    void runExpireOverdueOrders() {
+        try {
+            expireOverdueOrders();
+        } catch (RuntimeException failed) {
+            LOG.warn("scheduled unpaid order expiration failed: type={}", failed.getClass().getSimpleName());
+        }
+    }
+
+    public int expireOverdueOrders() {
+        long cutoff = clock.millis() - EXPIRY_GRACE_MS;
+        List<String> overdue = new ArrayList<>();
+        for (WorkShard.SqlFilter shards : WorkShard.shardColumnRing("work_shard")) {
+            if (overdue.size() < EXPIRY_BATCH) {
+                overdue.addAll(jdbc.queryForList("SELECT order_sn FROM oms_order WHERE " + shards.sql()
+                        + " AND status=0 AND payment_deadline_ms<=? ORDER BY work_shard,status,payment_deadline_ms LIMIT ?",
+                        String.class, shards.argsThen(cutoff, EXPIRY_BATCH - overdue.size())));
+            }
+        }
+        int expired = 0;
+        for (String orderId : overdue) {
+            try {
+                Boolean cancelled = transaction.execute(status -> {
+                    Stored order = byId(orderId, true);
+                    if (order == null || order.model().getStatus() != 0 || order.deadline() > cutoff) {
+                        return Boolean.FALSE;
+                    }
+                    cancelOrder(order);
+                    return Boolean.TRUE;
+                });
+                if (Boolean.TRUE.equals(cancelled)) {
+                    expired++;
+                }
+            } catch (RuntimeException failed) {
+                // 一张取消不了不挡后面的；下一轮还会再选到它。
+                LOG.warn("overdue unpaid order cancel failed: order={} type={}", orderId, failed.getClass().getSimpleName());
+            }
+        }
+        if (expired > 0) {
+            LOG.info("expired overdue unpaid orders: count={}", expired);
+        }
+        return expired;
     }
 
     /** 兼容已有调用方直接取订单视图；HTTP 边界走 {@link #recordTrustedPaymentOutcome(MallApi.Payment)}。 */
@@ -387,7 +453,9 @@ public final class MallOrderStore {
     }
 
     private Stored byRequest(String buyer, String requestId) {
-        List<Stored> rows = jdbc.query("SELECT * FROM oms_order WHERE buyer_id=? AND request_id=?", (rs, row) -> stored(rs), buyer, ascii(requestId));
+        List<Stored> rows = jdbc.query("SELECT o.*,COALESCE(pr.revision,0) AS payment_revision FROM oms_order o "
+                        + "LEFT JOIN commerce_payment_receipt pr ON pr.order_sn=o.order_sn WHERE o.buyer_id=? AND o.request_id=?",
+                (rs, row) -> stored(rs, rs.getInt("payment_revision")), buyer, ascii(requestId));
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
@@ -444,7 +512,7 @@ public final class MallOrderStore {
             case 5 -> "REFUND_PENDING";
             case 6 -> "REFUNDED";
             case 7 -> "MANUAL";
-            case 8 -> "REVERSAL_PENDING";
+            case 8 -> "REVERSING";
             case 9 -> "REVERSED";
             default -> throw new MallException(503, "订单状态无法处理");
         };
@@ -452,7 +520,11 @@ public final class MallOrderStore {
 
     private MallApi.Order view(Stored order) {
         int revision = order.paymentRevision();
-        if (revision < 0) {
+        int status = order.model().getStatus();
+        if (revision < 0 && (status == 0 || status == 4)) {
+            // 未付款、已取消的订单没有绑定付款。
+            revision = 0;
+        } else if (revision < 0) {
             var rev = jdbc.queryForList("SELECT revision FROM commerce_payment_receipt WHERE order_sn=?",
                     Integer.class, order.model().getOrderSn());
             revision = rev.isEmpty() ? 0 : rev.getFirst();
@@ -479,19 +551,24 @@ public final class MallOrderStore {
         return new Sku(model, row.getString("currency"), row.getInt("published") == 1);
     }
 
-    private static Stored stored(ResultSet row) throws SQLException {
-        return stored(row, 0);
-    }
-
+    /** {@code paymentRevision} 为绑定付款的最新修订号；加锁读只读订单行，传 -1，出视图时再查。 */
     private static Stored stored(ResultSet row, int paymentRevision) throws SQLException {
         OmsOrder model = new OmsOrder();
-        model.setId(row.getLong("id"));
         model.setOrderSn(row.getString("order_sn"));
         model.setPayAmount(BigDecimal.valueOf(row.getLong("pay_amount")));
         model.setStatus(row.getInt("status"));
         model.setCreateTime(new Date(row.getLong("create_time_ms")));
         return new Stored(model, row.getString("buyer_id"), row.getLong("sku_id"), row.getInt("quantity"),
                 row.getString("currency"), row.getLong("payment_deadline_ms"), paymentRevision);
+    }
+
+    private static long createdMs(Stored order) {
+        return order.model().getCreateTime().getTime();
+    }
+
+    /** 订单（随机 UUID）所在的工作分片，只写进 work_shard 给到期扫描的索引打头。 */
+    private static int shardOf(String orderId) {
+        return WorkShard.shardOf(UUID.fromString(orderId).getLeastSignificantBits());
     }
 
     private static byte[] ascii(String value) {

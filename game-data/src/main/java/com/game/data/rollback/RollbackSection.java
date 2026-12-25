@@ -16,6 +16,7 @@ import java.util.Set;
  *       必须与资产同记录、同一次写（{@code player_state.proto:32-34}）。不开放 {@code currency} / {@code bag} / {@code pets} 单独的段名；</li>
  *   <li>{@code mission} 必须与 {@code assets} 同选：单独恢复任务会让快照之后已领过的奖励（在资产里）可以再领一次；</li>
  *   <li>{@code level} / {@code position} / {@code facing} / {@code attribute} / {@code vitals} 自由组合。</li>
+ *   <li>物品获取封锁从不回退，见 {@link #KEPT_FIELDS}；收件箱账本逐域跟着效果走，见 {@link RestoreBuilder}。</li>
  * </ul>
  * 不给 sections = FULL（整份替换）；给了空列表 → 400（修 H4：基线 PARTIAL 不带字段 = 全量）。
  */
@@ -53,8 +54,11 @@ public enum RollbackSection {
     static final Set<Integer> NON_ASSET_FIELDS = Set.of(PlayerState.FACING_FIELD_NUMBER, PlayerState.ATTRIBUTE_FIELD_NUMBER,
             PlayerState.MISSION_FIELD_NUMBER, PlayerState.VITALS_FIELD_NUMBER);
 
+    /** 从不回退的段：FULL 与 {@code assets} 都保留现档值，与封禁币种同口径——处罚不是资产，回档不解除处罚（D6）。 */
+    static final Set<Integer> KEPT_FIELDS = Set.of(PlayerState.ITEM_GAIN_BLOCK_FIELD_NUMBER);
+
     /**
-     * 资产组包含的 PlayerState 字段 = 描述符里<b>除</b> {@link #NON_ASSET_FIELDS} 以外的全部字段（现在是 currency / bag / pets / asset_ledger，
+     * 资产组包含的 PlayerState 字段 = 描述符里<b>除</b> {@link #NON_ASSET_FIELDS} 与 {@link #KEPT_FIELDS} 以外的全部字段（现在是 currency / bag / pets / asset_ledger，
      * 以及以后新加的段）。新加的段缺省归资产组是保守的选择：账本类字段（资产通道账本、6.3 的战斗结算账本……）必须与资产同记录、同一次写，
      * 漏进资产组只会让 {@code assets} 回档多恢复一段，而漏出资产组会让资产与账本对不上（重复记账 / 扣款消失）。非资产的新段要显式加进
      * {@link #NON_ASSET_FIELDS} 并给自己的段名。
@@ -64,7 +68,7 @@ public enum RollbackSection {
     private static Set<Integer> assetFields() {
         java.util.TreeSet<Integer> out = new java.util.TreeSet<>();
         for (com.google.protobuf.Descriptors.FieldDescriptor fd : PlayerState.getDescriptor().getFields()) {
-            if (!NON_ASSET_FIELDS.contains(fd.getNumber())) {
+            if (!NON_ASSET_FIELDS.contains(fd.getNumber()) && !KEPT_FIELDS.contains(fd.getNumber())) {
                 out.add(fd.getNumber());
             }
         }

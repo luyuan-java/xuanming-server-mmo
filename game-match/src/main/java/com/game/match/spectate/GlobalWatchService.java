@@ -3,6 +3,7 @@ package com.game.match.spectate;
 import com.game.api.match.MatchBudgets;
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
 import com.game.discovery.battle.BattleRoutings;
 import com.game.match.global.GlobalWatchAuthority;
 import com.game.match.metrics.MatchMetrics.WatchOutcome;
@@ -63,8 +64,9 @@ public final class GlobalWatchService {
             if(players.inBattle(actor.getPlayerId(),deadline))return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_IN_BATTLE),deadline);
             // 可见性闸：按 id 观战（或重放已固定的选场）在互斥检查之后、清退旧观战 / 保留 / 发 Add 之前判定。成局不在与私密局回同一个
             // 「不存在或已结束」且都不清退旧观战——否则「旧观战有没有被拆」会成为探测私密局是否存在的旁路；回执持久化，重放同一结论
+            var viewer=ReleaseTrack.parse(actor.getReleaseTrack());
             long chosen=history.original().getBattleId()!=0?history.original().getBattleId():request.getBattleId();
-            if(chosen!=0&&!watchable(store.read(chosen,deadline)))return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_NOT_FOUND),deadline);
+            if(chosen!=0&&!watchable(store.read(chosen,deadline),viewer))return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_NOT_FOUND),deadline);
             var presence=players.presence(actor.getPlayerId(),deadline);
             if(presence.isEmpty())return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_OFFLINE),deadline);
             // 会话不符（原会话已被替代或缺会话）：同离线按业务拒绝回复并关闭意图，同 request_id 重放得到同一结论
@@ -75,14 +77,14 @@ public final class GlobalWatchService {
             long battle=history.original().getBattleId();
             if(battle==0){
                 battle=request.getBattleId();
-                if(battle==0){var picked=store.pickRandom(ThreadLocalRandom.current().nextDouble(),deadline);
+                if(battle==0){var picked=store.pickRandom(ThreadLocalRandom.current().nextDouble(),viewer,deadline);
                     if(picked instanceof SpectateStore.Pick.Member member)battle=Long.parseUnsignedLong(member.member());}
                 if(battle==0)return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_NO_BATTLE),deadline);
                 battle=authority.select(actor,request.getRequestId(),battle,deadline);
             }
             var snapshot=store.read(battle,deadline);
             // 随机挑中的场与指定场在这里按同一判定复核（纵深防御；SQL 选场本已跳过私密局，原 Add 提交点还会再核一次）
-            if(!watchable(snapshot))return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_NOT_FOUND),deadline);
+            if(!watchable(snapshot,viewer))return answer(actor,request,MatchTips.watchRejected(MatchTip.WATCH_NOT_FOUND),deadline);
             var found=(SpectateStore.Record.Found)snapshot.record();
             // 大厅档（mmorpg battle-spectate-tiered-fanout.md §15.6）：已是中继档的场不写占用行、不锁成局、不发 Add，意图直接以 LOBBY 结案。
             // 同一 UUID 已经写过占用行（上一次走到一半）：照直连路径把原 Add 走完，否则原件成了没人收尾的直连席
@@ -161,7 +163,7 @@ public final class GlobalWatchService {
         if(authority.entry(actor,actor.getPlayerId(),deadline).hasTicket())return verdict(MatchTips.watchRejected(MatchTip.WATCH_QUEUED));
         if(players.inBattle(actor.getPlayerId(),deadline))return verdict(MatchTips.watchRejected(MatchTip.WATCH_IN_BATTLE));
         var snapshot=store.read(stored.getBattleId(),deadline);
-        if(!watchable(snapshot))return verdict(MatchTips.watchRejected(MatchTip.WATCH_NOT_FOUND));
+        if(!watchable(snapshot,ReleaseTrack.parse(actor.getReleaseTrack())))return verdict(MatchTips.watchRejected(MatchTip.WATCH_NOT_FOUND));
         var presence=players.presence(actor.getPlayerId(),deadline);
         if(presence.isEmpty()||actor.getSessionId()==0||actor.getGateInstanceId().isEmpty()
                 ||presence.get().getSessionId()!=actor.getSessionId()
@@ -173,8 +175,9 @@ public final class GlobalWatchService {
         return admitLobby(placement,actor.getPlayerId(),snapshot.redisNowMs(),deadline);
     }
     /** 选中的场能不能看：成局已建房（读到好记录）且建房原件里冻结的可见性是 PUBLIC（{@link SpectateVisibilityPolicy}）。 */
-    private static boolean watchable(SpectateStore.Snapshot snapshot){
-        return snapshot.record() instanceof SpectateStore.Record.Found found&&SpectateVisibilityPolicy.isPublic(found.placement());
+    private static boolean watchable(SpectateStore.Snapshot snapshot,ReleaseTrack viewer){
+        return snapshot.record() instanceof SpectateStore.Record.Found found&&SpectateVisibilityPolicy.isPublic(found.placement())
+                &&SpectateVisibilityPolicy.sameTrack(viewer,found.placement());
     }
     /** 已有回执时 respond 读回首答：outcome 按实际回出的应答反查，重放与首答记同一个出口。 */
     private Verdict answer(SessionContext actor,WatchBattleRequest request,WatchBattleResponse response,Deadline deadline){

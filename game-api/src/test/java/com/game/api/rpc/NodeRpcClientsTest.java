@@ -14,7 +14,6 @@ import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.time.Duration;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -22,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
+import org.apache.dubbo.rpc.RpcException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,13 +38,17 @@ class NodeRpcClientsTest {
     private int port;
     private NodeRpcClients<SceneBattleService> clients;
 
-    /** 按方法回不同的状态 / 处置；player_id = 0 的备战永不完成。 */
+    /** 按方法回不同的状态 / 处置；player_id = 0 的备战永不完成，{@link #refusal} 不为空时备战按它异常完成。 */
     static final class FakeScene implements SceneBattleService {
         final AtomicInteger prepares = new AtomicInteger();
+        volatile RuntimeException refusal;
 
         @Override
         public CompletableFuture<SceneBattleReply> prepareBattle(SceneBattleCall call) {
             prepares.incrementAndGet();
+            if (refusal != null) {
+                return CompletableFuture.failedFuture(refusal);
+            }
             if (call.getPlayerId() == 0) {
                 return new CompletableFuture<>();
             }
@@ -146,7 +150,20 @@ class NodeRpcClientsTest {
     }
 
     @Test
-    void 同地址换实例重建_retainOnly与evict清掉不在目录里的() throws Exception {
+    void 对端不认调用方时认得出来_裸SecurityException过线后分不清() {
+        provider.refusal = new RpcException(RpcException.AUTHORIZATION_EXCEPTION, "caller is not authorized");
+        assertThat(NodeRpcClients.isUnauthenticated(prepareFailure())).isTrue();
+        provider.refusal = new SecurityException("caller is not authorized");
+        assertThat(NodeRpcClients.isUnauthenticated(prepareFailure())).isFalse();
+    }
+
+    private Throwable prepareFailure() {
+        return clients.call(target("a"), Duration.ofSeconds(5), s -> s.prepareBattle(call(7, "a")))
+                .handle((reply, failure) -> failure).orTimeout(10, TimeUnit.SECONDS).join();
+    }
+
+    @Test
+    void 同地址换实例重建_evict只清掉实例相符的() throws Exception {
         SceneBattleService first = clients.clientAsync(target("a")).get(10, TimeUnit.SECONDS);
         assertThat(clients.clientAsync(target("a")).get(10, TimeUnit.SECONDS)).isSameAs(first);
         SceneBattleService second = clients.clientAsync(target("b")).get(10, TimeUnit.SECONDS);
@@ -154,7 +171,7 @@ class NodeRpcClientsTest {
         assertThat(clients.size()).isEqualTo(1);
         clients.evict(target("a"));
         assertThat(clients.size()).as("实例不符的 evict 不动").isEqualTo(1);
-        clients.retainOnly(List.of(target("c")));
+        clients.evict(target("b"));
         assertThat(clients.size()).isZero();
     }
 

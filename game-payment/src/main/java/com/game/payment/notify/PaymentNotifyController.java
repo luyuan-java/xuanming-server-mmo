@@ -86,6 +86,10 @@ public final class PaymentNotifyController {
             }
             metrics.countNotification(ch.name(), "rejected");
             return toEntity(ch.ack(AckKind.REJECTED));
+        } catch (RuntimeException e) {
+            log.error("[payment] parsing {} notification failed unexpectedly, asking channel to retry", ch.name(), e);
+            metrics.countNotification(ch.name(), "retry");
+            return toEntity(ch.ack(AckKind.RETRY));
         }
         try {
             service.handleNotification(ch, note);

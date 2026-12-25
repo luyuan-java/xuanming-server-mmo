@@ -20,10 +20,13 @@ import com.game.common.GameNamespace;
 import com.game.common.KafkaNames;
 import com.game.data.consume.ConsumerLoop;
 import com.game.data.metrics.DataMetrics;
+import com.game.data.relay.KafkaAuditPublisher;
 import com.game.data.snapshot.PlayerSnapshotDecoder;
 import com.game.data.snapshot.PlayerSnapshotRow;
 import com.game.data.txlog.TransactionLogDecoder;
 import com.game.data.txlog.TransactionLogRow;
+import com.game.player.store.audit.AuditOutboxEntry;
+import com.game.player.store.audit.AuditOutboxRow;
 import com.google.protobuf.ByteString;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
@@ -146,7 +149,7 @@ class KafkaAuditPipelineTest {
     }
 
     @Test
-    void 快照接近大小上限也能经真broker缺省配置往返() throws Exception {
+    void 超过broker缺省单条上限的快照也能往返() throws Exception {
         String topic = AUDIT_TOPICS.playerSnapshot(GENERATION).name();
         try (KafkaTopicAdmin admin = new KafkaTopicAdmin(BOOTSTRAP, "game-it-admin")) {
             AuditTopicInitializer.ensure(admin, AUDIT_TOPICS.all(GENERATION), Mode.OWN, (short) 1, Duration.ofSeconds(20));
@@ -154,16 +157,14 @@ class KafkaAuditPipelineTest {
         long snapshotId = System.currentTimeMillis() * 1000;
         PlayerSnapshotRecord.Builder builder = PlayerSnapshotRecord.newBuilder().setSnapshotId(snapshotId).setPlayerId(1001)
                 .setTimeMs(1).setCause(SnapshotCause.SNAPSHOT_LOGOUT).setZoneId(1).setOwnerEpoch(1).setLevel(1);
-        // 凑到 scene 侧缺省上限（game.scene.snapshot-max-bytes=1000000）以内的最大值附近
-        builder.setPlayerState(ByteString.copyFrom(new byte[999_900 - builder.build().getSerializedSize()]));
+        // 发件箱里一份快照的上限；broker 缺省的 message.max.bytes 约 1 MiB，靠快照 topic 自己的 max.message.bytes 放行
+        builder.setPlayerState(ByteString.copyFrom(new byte[AuditOutboxEntry.MAX_SNAPSHOT_BYTES - 1024]));
         byte[] value = builder.build().toByteArray();
-        assertThat(value.length).isBetween(999_000, 1_000_000);
-        Properties pp = new Properties();
-        pp.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP);
-        pp.put(ProducerConfig.ACKS_CONFIG, "all");
-        try (KafkaProducer<String, byte[]> producer =
-                     new KafkaProducer<>(pp, new StringSerializer(), new ByteArraySerializer())) {
-            producer.send(new ProducerRecord<>(topic, AuditKeys.playerKey(1001), value)).get();
+        try (KafkaAuditPublisher publisher = new KafkaAuditPublisher(() -> new KafkaProducer<>(
+                KafkaAuditPublisher.producerConfig(BOOTSTRAP, "game-it-relay"), new StringSerializer(), new ByteArraySerializer()),
+                AUDIT_TOPICS.transactionLog(GENERATION).name(), topic, System::currentTimeMillis)) {
+            assertThat(publisher.publish(AuditOutboxEntry.KIND_SNAPSHOT, List.of(new AuditOutboxRow(1, 1001, snapshotId, value))))
+                    .containsExactly(true);
         }
 
         Map<Long, Integer> stored = new ConcurrentHashMap<>();

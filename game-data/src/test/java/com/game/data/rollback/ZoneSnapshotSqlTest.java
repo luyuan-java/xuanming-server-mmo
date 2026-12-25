@@ -70,7 +70,7 @@ class ZoneSnapshotSqlTest {
     // ------------------------------------------------------------------ 装配与素材
 
     private ZoneSnapshotService service(PersistedPlayerMapper players, OpsIds ids) {
-        return new ZoneSnapshotService(players, h.db.snapshots, ids, h.service, h.zones, h.db.tx(), Clock.systemUTC());
+        return new ZoneSnapshotService(players, h.db.snapshots, ids, h.service, h.zoneScope, h.db.tx(), Clock.systemUTC());
     }
 
     private ZoneSnapshotService service() {
@@ -202,6 +202,20 @@ class ZoneSnapshotSqlTest {
         assertThat(job.getRequestJson()).contains("\"zones\":[5,6]").contains("\"allZones\":true");
         assertThat(snapshotPlayerIds()).containsExactly(51L, 61L);
         assertThat(h.summary(job).get("byZone").toString()).isEqualTo("{\"5\":1,\"6\":1}");
+    }
+
+    @Test
+    void allZones_合走的区已从目录里删掉_记在它名下的人照样拍() throws Exception {
+        h = new RollbackHarness(Map.of());
+        h.zone(6, ZoneManualStatus.OPEN.code());
+        h.db.jdbc().update("INSERT INTO zone_merged_into (zone_id, target_zone, run_id, revision) VALUES (5, 6, 'run', 1)");
+        h.player(51, 5, STATE.toByteArray(), System.currentTimeMillis() - 1000, 2, false);
+        h.player(61, 6, STATE.toByteArray(), System.currentTimeMillis() - 1000, 2, false);
+
+        OpsJobRow job = h.await(jobId(service().submit(body(null, true, null), OPERATOR, "k1")));
+
+        assertThat(job.getRequestJson()).contains("\"zones\":[5,6]");
+        assertThat(snapshotPlayerIds()).containsExactly(51L, 61L);
     }
 
     @Test

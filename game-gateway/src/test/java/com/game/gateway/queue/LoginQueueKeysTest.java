@@ -24,11 +24,13 @@ import org.redisson.client.codec.ByteArrayCodec;
 
 /**
  * 登录排队传给 Lua 的 KEYS 与 ARGV 前缀取注入的 {@link RedisKeys}（脚本正文不含命名空间，放行槽与元数据的键由脚本按 ARGV 前缀拼出）：
- * 缺省 game 与以前逐字节相同，另一个命名空间的实例在同一个 JVM 里各用各的前缀。不连 Redis：{@link RScript} 是替身，只记下传进去的参数。
+ * 每段脚本碰的键都带同一个区标记（Cluster 下同槽），另一个命名空间的实例在同一个 JVM 里各用各的前缀；入队发的排队号签成令牌验得过。
+ * 不连 Redis：{@link RScript} 是替身，只记下传进去的参数。
  */
 class LoginQueueKeysTest {
 
     private static final int ZONE = 7;
+    private static final byte[] SECRET = "unit-only-queue-key".getBytes(StandardCharsets.UTF_8);
     private static final GateNodeInfo GATE = GateNodeInfo.newBuilder().setZoneId(ZONE).setNodeId(3).build();
 
     /** 一次 eval 的 KEYS 与 ARGV（ARGV 都是字节数组，按 US-ASCII 还原；放行槽是 protobuf 字节，照样还原、不看它）。 */
@@ -55,34 +57,38 @@ class LoginQueueKeysTest {
                 });
 
         LoginQueue queue = new LoginQueue(redis, new RedisKeys(GameNamespace.of(ns)), () -> 1_000L, Duration.ofMinutes(10),
-                Duration.ofSeconds(60));
-        String queueId = queue.enqueue(ZONE).queueId();
+                Duration.ofSeconds(60), SECRET, 0);
+        String queueId = queue.enqueue(ZONE, "alice").queueId();
         assertThat(queue.dispatch(ZONE, 10, 5, GATE)).isEqualTo(new LoginQueue.Dispatched(1, 0));
-        assertThat(queue.lookup(ZONE, queueId, "r1")).isInstanceOf(LoginQueue.Expired.class);
+        assertThat(queue.lookup(ZONE, queueId)).isInstanceOf(LoginQueue.Expired.class);
         assertThat(calls).hasSize(3);
         return new Round(queueId, calls.get(0), calls.get(1), calls.get(2));
     }
 
     @Test
-    void 缺省game_KEYS与ARGV前缀与以前逐字节相同() {
-        Round r = run("game");
-        assertThat(r.enqueue().keys()).containsExactly("game:login-queue:7", "game:login-queue-meta:" + r.queueId(),
-                "game:login-queue-admit:" + r.queueId());
-        assertThat(r.dispatch().keys()).containsExactly("game:login-queue:7", "game:login-queue-admitted:7");
-        assertThat(r.dispatch().argv().subList(5, 7)).as("放行脚本的 ARGV[6] / ARGV[7]：放行槽与元数据的键前缀")
-                .containsExactly("game:login-queue-admit:", "game:login-queue-meta:");
-        assertThat(r.lookup().keys()).containsExactly("game:login-queue-admit:" + r.queueId(), "game:login-queue-admitted:7",
-                "game:login-queue:7", "game:login-queue-meta:" + r.queueId());
+    void 缺省game_每段脚本的键都带同一个区标记() {
+        assertKeys(run("game"), "game:login-queue:{lq:7}:");
     }
 
     @Test
     void 另一个命名空间的实例_全部键与ARGV前缀换成它的前缀() {
-        Round r = run("nstest");
-        assertThat(r.enqueue().keys()).containsExactly("nstest:login-queue:7", "nstest:login-queue-meta:" + r.queueId(),
-                "nstest:login-queue-admit:" + r.queueId());
-        assertThat(r.dispatch().keys()).containsExactly("nstest:login-queue:7", "nstest:login-queue-admitted:7");
-        assertThat(r.dispatch().argv().subList(5, 7)).containsExactly("nstest:login-queue-admit:", "nstest:login-queue-meta:");
-        assertThat(r.lookup().keys()).containsExactly("nstest:login-queue-admit:" + r.queueId(), "nstest:login-queue-admitted:7",
-                "nstest:login-queue:7", "nstest:login-queue-meta:" + r.queueId());
+        assertKeys(run("nstest"), "nstest:login-queue:{lq:7}:");
+    }
+
+    private static void assertKeys(Round r, String prefix) {
+        assertThat(r.enqueue().keys()).containsExactly(prefix + "waiting", prefix + "meta:" + r.queueId(), prefix + "admit:" + r.queueId());
+        assertThat(r.dispatch().keys()).containsExactly(prefix + "waiting", prefix + "admitted");
+        assertThat(r.dispatch().argv().subList(5, 7)).as("放行脚本的 ARGV[6] / ARGV[7]：放行槽与元数据的键前缀")
+                .containsExactly(prefix + "admit:", prefix + "meta:");
+        assertThat(r.lookup().keys()).containsExactly(prefix + "admit:" + r.queueId(), prefix + "admitted", prefix + "waiting",
+                prefix + "meta:" + r.queueId());
+    }
+
+    @Test
+    void 入队发的排队号签成令牌验得过() {
+        String queueId = run("game").queueId();
+        QueueTokens tokens = new QueueTokens(SECRET);
+        assertThat(tokens.verify(tokens.sign(queueId, ZONE, 100), 50)).contains(new QueueTokens.Claims(queueId, ZONE, 100));
+        assertThat(run("game").queueId()).as("同一账号同一个区恒得同一个号").isEqualTo(queueId);
     }
 }

@@ -39,7 +39,8 @@ import java.util.OptionalInt;
  * </ul>
  *
  * <p><b>写出顺序</b>：处理器内部的推送经 {@link DirectLink#send} 立刻写出；直连面在处理器返回之后才写应答（R2）。收尾时房间先摘槽、
- * 再 {@link DirectLink#closeGracefully}（R3）。处理器可能当场结算并删房（R8）：实现必须在结算之前填完应答、之后不再碰房间。
+ * 再 {@link DirectLink#closeGracefully}（R3）。回合结算一律由回合计时器发起，不在上行方法里发生，所以促成它的应答先到、139 后到；
+ * 只有投降通过会在处理器里收尾并删房（R8）：实现必须在收尾之前填完应答、之后不再碰房间。
  *
  * <p><b>身份</b>：直连上行的 {@code playerId} 一律来自已验证的票据（直连面传入），请求体里没有、也不信任 player_id；房间按请求体里的
  * {@code battle_id} 查。业务错误一律放在应答的 {@code error_message} 里（成功时<b>不填</b>，应答体 0 字节），方法本身不因业务原因抛异常。
@@ -62,8 +63,6 @@ public interface BattleRoomService {
     }
     /** 固定执行实例内的房间存在性，只在逻辑线程查询。旧替身保守返回 false。 */
     default boolean containsBattle(long battleId){return false;}
-    /** 原结果可能已提交、尚未确认时，销毁不得先宣布作废。 */
-    default boolean resultCommitPending(long battleId){return false;}
 
     // ---------------------------------------------------------------- 控制面（逻辑线程）
 
@@ -75,7 +74,10 @@ public interface BattleRoomService {
      */
     CreateBattleResponse createBattle(CreateBattleRequest request, RoomOrigin origin);
 
-    /** 作废一间房（§4.7）：观众收 166 {ABORTED, ONGOING} 后关直连；参战者不收任何帧、只看到 FIN；不结算、不发结果事件。房间不在时幂等。 */
+    /**
+     * 作废一间房（§4.7）：观众收 166 {ABORTED, ONGOING} 后关直连；参战者不收任何帧、只看到 FIN；不结算、不发结果事件。房间不在时幂等。
+     * 带原建房操作（{@code placement_operation_id}）的活房间不销毁：它只由 match 的持久决定收尾。
+     */
     void destroyBattle(DestroyBattleRequest request);
 
     /**
@@ -92,6 +94,10 @@ public interface BattleRoomService {
 
     /** 常规 PvE 房间自动装配类玩家怪物 AI 开关（缺省开启，支持 MMORPG_PVE_MONSTER_AI_ENABLED=0 关闭）。 */
     default void setAutoHumanLikePveAiEnabled(boolean enabled) {
+    }
+
+    /** 故障演练：新建房间成功、应答返回之前执行一次（幂等命中与拒绝都不到这里）；缺省什么都不做。 */
+    default void setBeforeCreateBattleReply(java.util.function.LongConsumer action) {
     }
 
     /** 注入节点级可选异步 PvE LLM 慢脑导演（缺省 null = 纯本地快脑）。 */
@@ -160,8 +166,8 @@ public interface BattleRoomService {
     void detachDirect(long battleId, long playerId, DirectLink link);
 
     /**
-     * 149 提交行动（§5.2）：1012 → 1005（房间不在）→ 1005（非参战者，观众也算）→ 引擎 tip 原样（0 兜底成 1005）→ 收下；
-     * 全员就绪当场结算一回合（含全自动房间里的合法提交，B2）。成功时 error_message 不填（应答体 0 字节）。
+     * 149 提交行动（§5.2）：1012 → 1005（房间不在）→ 1005（非参战者，观众也算）→ 引擎 tip 原样（0 兜底成 1005）→ 收下并重排开打时刻：
+     * 指令齐了就在收集阶段开始时开打（已经开始则马上），没齐等到截止。成功时 error_message 不填（应答体 0 字节）。
      */
     SubmitBattleActionResponse submit(long playerId, SubmitBattleActionRequest request);
 
@@ -172,8 +178,8 @@ public interface BattleRoomService {
     BattleStateS2C getState(long playerId, GetBattleStateRequest request);
 
     /**
-     * 162 自动战斗开关（§5.4）：1012 → 1005 → 1005（观众不能切）→ 引擎 tip（成功码 1000）→ 只有 {@code enabled && !wasAllReady && allReady}
-     * 时当场结算。成功时 error_message 不填。
+     * 162 自动战斗开关（§5.4）：1012 → 1005 → 1005（观众不能切）→ 引擎 tip（成功码 1000）→ 开启时把本人与宝宝当前的指令存成自动指令、
+     * 关闭时删掉 → 重排开打时刻（同 {@link #submit}，本回合的三个时刻不变）。成功时 error_message 不填，回填本回合的窗口与本人的自动指令。
      */
     SetAutoBattleResponse setAuto(long playerId, SetAutoBattleRequest request);
 

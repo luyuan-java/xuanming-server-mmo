@@ -13,7 +13,7 @@ import java.util.Set;
  * <p>4.5 只交付提供方与仓储（Q7）；消费方随 7.2 回档接入。本类另带提供方要用的两个纯判定：入参校验
  * （{@link #requestError}，validateListAppliedRequest）与保留期下界（{@link #retentionCutoffMs}）。
  *
- * @param zoneId    0 = 不按 zone 收窄；非 0 时 LEFT JOIN guild，保留本 zone 与已解散帮会（guild 行已删）的行
+ * @param zoneId    0 = 不按 zone 收窄；非 0 时 LEFT JOIN guild，保留本 zone（含合服合进来的各区）与已解散帮会（guild 行已删）的行
  * @param playerIds 1..{@value GuildLimits#APPLIED_OPS_MAX_PLAYER_IDS} 个（去零、去重由提供方保证；重复只让 IN 冗余）
  * @param sinceMs   只返回 next_attempt_ms <b>严格大于</b>它的终态行（无符号）
  * @param afterOpId 游标：只返回 op_id 严格大于它的行；首页 0

@@ -1,0 +1,16 @@
+# 只给开发与 CI 集群：单副本 PD / TiKV / Redis，没有备份。生产的 TiDB、Redis、Kafka 由外部提供。
+# 装在自己的 namespace 里；口令在装之前就要有的 Secret game-infra-secrets 里，键见 templates/tidb.yaml 与 templates/redis.yaml。
+
+# 要建的库，= 服务的部署命名空间（GAME_NAMESPACE）
+gameNamespace: ""
+# 控制账号名前缀，要与 game-platform / game-zone 的同名值相同；空 = gameNamespace
+sqlAccountPrefix: ""
+storage: 5Gi
+# 与 deploy/compose 逐字相同，tools/k8s-chart-check.py 比对
+images:
+  pd: pingcap/pd:v8.5.8@sha256:424e896800e42e1b7eb585b604c8daa3454110d0f0df5ab41f7c5f49164d3aef
+  tikv: pingcap/tikv:v8.5.8@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69
+  tidb: pingcap/tidb:v8.5.8-20261021-849a85c@sha256:d5d600cb1112350c25bab263af30134e34c1b7d4166d4a49f55ed0885a8ac783
+  redis: redis:8.10.2@sha256:6f81e8915c60b065a524e6967e0ad1c639ba6efa84d669f823683ea04d9150ee
+  kafka: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  mysql: mysql:8.4.11@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242

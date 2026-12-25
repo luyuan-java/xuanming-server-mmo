@@ -3,6 +3,7 @@ package com.game.trade.commerce;
 import com.game.common.sql.testing.AuthoritySqlFixture;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
 
+import static com.game.trade.commerce.TradeH2.ops;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -45,7 +46,7 @@ class CommerceRuntimeTest {
     void 队头背压推迟但不挡后续合同_不把失败猜成资产终局() throws Exception {
         var blocked = row(11, "official_deliver");
         var healthy = row(12, "official_deliver");
-        when(store.due(now, 100)).thenReturn(List.of(blocked, healthy));
+        when(store.due(eq(now), eq(100), any())).thenReturn(List.of(blocked, healthy));
         doThrow(new CommerceStore.PendingBackpressure())
             .when(store).ensureSeqs(any(), eq(11L), eq(0L), eq(0L));
         try (var runtime = new CommerceRuntime(engine, delivery, ledger)) {
@@ -62,7 +63,7 @@ class CommerceRuntimeTest {
     @Test
     void 坏合同隔离且不挡后续合同() throws Exception {
         var corrupt = row(11, "unused").toBuilder().setWorkflowProto(ByteString.copyFrom(new byte[] {(byte) 255})).build();
-        when(store.due(now, 100)).thenReturn(List.of(corrupt, row(12, "official_deliver")));
+        when(store.due(eq(now), eq(100), any())).thenReturn(List.of(corrupt, row(12, "official_deliver")));
         when(store.quarantine(eq(corrupt), any())).thenReturn(true);
         try (var runtime = new CommerceRuntime(engine, delivery, ledger)) {
             runtime.tick(Deadline.after(10000));
@@ -76,7 +77,7 @@ class CommerceRuntimeTest {
     void 等待中的持有竞价按拍品截止推迟_不再永久占住队头() throws Exception {
         var held = row(11, "bid_held").toBuilder().setParentId(99).build();
         var parent = row(99, "lot_open").toBuilder().setExpiresMs(now + 90000).build();
-        when(store.due(now, 100)).thenReturn(List.of(held, row(12, "official_deliver")));
+        when(store.due(eq(now), eq(100), any())).thenReturn(List.of(held, row(12, "official_deliver")));
         when(store.get(99)).thenReturn(parent);
         try (var runtime = new CommerceRuntime(engine, delivery, ledger)) {
             runtime.tick(Deadline.after(10000));
@@ -97,8 +98,8 @@ class CommerceRuntimeTest {
                                                   : AssetBundle.getDefaultInstance().toByteString())
                               .build());
         var tail = firstPage.getLast().toBuilder().setOpId(51).setPlayerId(51).build();
-        when(store.ackDue(0, 50)).thenReturn(firstPage);
-        when(store.ackDue(50, 50)).thenReturn(List.of(tail));
+        when(store.ackDue(eq(0L), eq(50), any())).thenReturn(firstPage);
+        when(store.ackDue(eq(50L), eq(50), any())).thenReturn(List.of(tail));
         when(ledger.read(anyLong())).thenReturn(new PersistedAssetLedgerReader.Read.Absent());
         when(delivery.deliver(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(
             ReliableAssetDelivery.Delivery.failed(new IllegalStateException("离线"))));
@@ -108,9 +109,9 @@ class CommerceRuntimeTest {
             runtime.tick(Deadline.after(10000));
         }
         verify(ledger).read(51);
-        verify(store, times(2)).ackDue(0, 50);
-        verify(store).ackDue(50, 50);
-        verify(store, never()).transaction(any(), any());
+        verify(store, times(2)).ackDue(eq(0L), eq(50), any());
+        verify(store).ackDue(eq(50L), eq(50), any());
+        verify(store, never()).ackDone(any(), any());
     }
 
     @Test
@@ -118,7 +119,7 @@ class CommerceRuntimeTest {
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
         var valid = json.createObjectNode().put("orderId", "00112233-4455-6677-8899-aabbccddeeff")
                         .put("buyerId", "22").put("buyerAccount", "fixture-account-22").put("buyerOwnerRevision", "1")
-                        .put("itemConfigId", 10).put("itemCount", 1);
+                        .put("quantity", 1).put("itemConfigId", 10).put("itemCount", 1);
         var stored = row(100, "done").toBuilder().setStatus(CommerceRules.SETTLED)
                          .setRequestDigest(CommerceEngine.sha(json.writeValueAsBytes(valid))).build();
         var dependencyFailure = new SQLException("测试商城合同库不可用");
@@ -286,7 +287,7 @@ class CommerceRuntimeTest {
         var intents = deliveryIntents(json, 25);
         try (var fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(url,
                 System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                "trade_mall_page",false,List.of(1)),(connection,principal)->{
+                "trade_mall_page",false),(connection,principal)->{
                     com.game.trade.store.TradeTables.registry().initializeFresh(connection,principal);
                     try(var sql=connection.createStatement()){
                         sql.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,owner_revision BIGINT UNSIGNED NOT NULL,trade_listing_id BIGINT UNSIGNED NOT NULL,account VARCHAR(64) NOT NULL,zone_id INT UNSIGNED NOT NULL DEFAULT 1)");
@@ -298,7 +299,7 @@ class CommerceRuntimeTest {
                 pool.setUrl(fixture.jdbcUrl("?connectTimeout=3000&socketTimeout=30000"));
                 pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());pool.setMaxActive(12);pool.setMaxWait(5000);
                 AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),true);
-                com.game.trade.store.TradeTables.sync(pool,java.time.Duration.ofSeconds(30));
+                com.game.trade.store.TradeTables.sync(pool);
                 var real = new CommerceEngine(new CommerceStore(pool), new AtomicLong(10000)::incrementAndGet,
                     engine.policy, System::currentTimeMillis);
                 try (var server = new MallHttp(json, request -> request.path("cursor").asText().isEmpty()
@@ -316,12 +317,13 @@ class CommerceRuntimeTest {
                     when(absent.read(anyLong())).thenReturn(new PersistedAssetLedgerReader.Read.Absent());
                     try (var runtime = new CommerceRuntime(real, offline, absent)) {
                         runtime.tick(Deadline.after(60000));
+                        runtime.assetOps().tick();
                     }
-                    assertThat(real.store.ops("stream=4 AND status=1")).hasSize(20);
+                    assertThat(ops(real.store, "stream=4 AND status=1")).hasSize(20);
                     worker.tick(Deadline.after(60000));
                     assertThat(real.store.list("kind=1")).hasSize(25);
                     for (var row : real.store.list("kind=1")) real.advance(row, Deadline.after(10000));
-                    var originalOps = real.store.ops("stream=4 ORDER BY op_id");
+                    var originalOps = ops(real.store, "stream=4 ORDER BY op_id");
                     assertThat(originalOps).hasSize(25).allMatch(op -> op.getSeq() == 1 && op.getStatus() == 1);
                     assertThat(originalOps).extracting(TradeAssetOpRow::getOpId).doesNotHaveDuplicates();
                     // 仅给尾五项注入已提交 SQL 终局；这是交易状态机夹具，不是真实 scene 到账证明。
@@ -339,7 +341,7 @@ class CommerceRuntimeTest {
                             Long.parseUnsignedLong(intent.path("buyerId").asText()), intent.path("orderId").asText())),
                             Deadline.after(10000));
                     }
-                    var finalOps = real.store.ops("stream=4 ORDER BY op_id");
+                    var finalOps = ops(real.store, "stream=4 ORDER BY op_id");
                     assertThat(finalOps).filteredOn(op -> op.getStatus() == 1).hasSize(20);
                     assertThat(finalOps).filteredOn(op -> op.getStatus() == 2).hasSize(5);
                     assertThat(finalOps).extracting(TradeAssetOpRow::getOpId, TradeAssetOpRow::getStreamEpoch, TradeAssetOpRow::getSeq)
@@ -356,7 +358,7 @@ class CommerceRuntimeTest {
                     otherWorker.tick(Deadline.after(60000));
                     otherWorker.tick(Deadline.after(60000));
                     assertThat(real.store.list("kind=1")).hasSize(25);
-                    assertThat(real.store.ops("stream=4 ORDER BY op_id")).isEqualTo(finalOps);
+                    assertThat(ops(real.store, "stream=4 ORDER BY op_id")).isEqualTo(finalOps);
                     assertThat(server.receipts).hasSize(15).extracting(receipt -> receipt.path("orderId").asText())
                         .containsOnlyElementsOf(tailOrders);
                     for (var intent : intents) {
@@ -380,8 +382,7 @@ class CommerceRuntimeTest {
     }
 
     private static String deliveryCursor(List<com.fasterxml.jackson.databind.node.ObjectNode> intents, int index) {
-        return "v1:1000:" + intents.get(index).path("orderId").asText() + ":1000:"
-            + intents.getLast().path("orderId").asText();
+        return intents.get(index).path("orderId").asText();
     }
 
     private static com.fasterxml.jackson.databind.node.ObjectNode deliveryPage(

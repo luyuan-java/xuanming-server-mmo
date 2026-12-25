@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.discovery.workshard.LoopLivenessMeters;
 import com.game.match.MatchProperties;
 import com.game.match.dispatch.MatchMethodHandler;
 import com.game.match.dispatch.MatchMethodHandler.Reply;
@@ -21,12 +22,15 @@ import com.game.match.testing.ManualRedisClock;
 import com.game.proto.match.BattleWatchSummary;
 import com.game.proto.match.ListWatchableBattlesRequest;
 import com.game.proto.match.ListWatchableBattlesResponse;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -51,8 +55,12 @@ class WatchableConfigurationTest {
     private final WatchableConfiguration configuration = new WatchableConfiguration();
 
     private static MatchProperties props(Duration sweepInterval) {
-        return new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null,
+        return new MatchProperties(null, null, null, null, null, null, null, null, null, null, null,
                 new MatchProperties.Spectate(sweepInterval, null));
+    }
+
+    private static <T> ObjectProvider<T> none(Class<T> type) {
+        return new StaticListableBeanFactory().getBeanProvider(type);
     }
 
     private static BattlePlacement placement(long battleId, long createdAtMs) {
@@ -83,10 +91,11 @@ class WatchableConfigurationTest {
 
     @Test
     void 开局钩子是真的_开局前按完整原件清退观众_开局后登记进索引() {
-        GatherHooks hooks = configuration.gatherHooks(store, dialer, metrics);
+        GatherHooks hooks = configuration.gatherHooks(store, dialer, metrics, none(RankedSpectateIndex.class), none(SpectateTierStore.class),
+                none(SpectateChatHub.class));
         var original = LocalObserverOperation.create(placement(880510, T0 - 5_000), 1001,
                 com.game.proto.BattleRouting.newBuilder().setGateNodeId(1).setGateInstanceId("gate-original").setSessionId(8).build(),
-                "公开观众1001", "acafe001-1234-4567-8901-123456789abc", T0 - 5_000);
+                "公开观众1001", "acafe001-1234-4567-8901-123456789abc", T0 - 5_000, 0L);
         placements.put(original.placement());
         store.putMark(1001, original.mark());
         BattlePlacement started = placement(880511, T0);
@@ -111,8 +120,8 @@ class WatchableConfigurationTest {
     @Test
     void 清扫器是真的_只建不起_间隔取配置_起了之后才清扫() throws Exception {
         store.putWatchable(880520, T0 - 360_001);
-        SweeperControl idle = configuration.sweeperControl(store, metrics, props(null));
-        SweeperControl sweeper = configuration.sweeperControl(store, metrics, props(Duration.ofMillis(5)));
+        SweeperControl idle = configuration.sweeperControl(store, metrics, props(null), none(RankedSpectateIndex.class), none(MeterRegistry.class));
+        SweeperControl sweeper = configuration.sweeperControl(store, metrics, props(Duration.ofMillis(5)), none(RankedSpectateIndex.class), none(MeterRegistry.class));
         try {
             assertThat(sweeper).isInstanceOf(SpectateSweeper.class).isNotSameAs(SweeperControl.NOOP);
             assertThat(((SpectateSweeper) sweeper).isRunning()).as("不得自己启停：等 MatchLifecycle 在 Dubbo 导出之后起").isFalse();
@@ -136,8 +145,10 @@ class WatchableConfigurationTest {
     @Test
     void 三个bean按接口类型声明_清扫器不带initMethod_带幂等的destroyMethod兜底_不用代理() throws Exception {
         Method handler = WatchableConfiguration.class.getMethod("listWatchableBattlesHandler", WatchableListService.class, MatchMetrics.class);
-        Method hooks = WatchableConfiguration.class.getMethod("gatherHooks", SpectateStore.class, ObserverDialer.class, MatchMetrics.class);
-        Method sweeper = WatchableConfiguration.class.getMethod("sweeperControl", SpectateStore.class, MatchMetrics.class, MatchProperties.class);
+        Method hooks = WatchableConfiguration.class.getMethod("gatherHooks", SpectateStore.class, ObserverDialer.class, MatchMetrics.class,
+                ObjectProvider.class, ObjectProvider.class, ObjectProvider.class);
+        Method sweeper = WatchableConfiguration.class.getMethod("sweeperControl", SpectateStore.class, MatchMetrics.class, MatchProperties.class,
+                ObjectProvider.class, ObjectProvider.class);
 
         assertThat(handler.getReturnType()).as("派发器按 MatchMethodHandler 收集").isEqualTo(MatchMethodHandler.class);
         assertThat(hooks.getReturnType()).as("开局管线按 GatherHooks 注入").isEqualTo(GatherHooks.class);
@@ -157,6 +168,7 @@ class WatchableConfigurationTest {
                 .withBean(ObserverDialer.class, () -> dialer)
                 .withBean(MatchMetrics.class, () -> metrics)
                 .withBean(MatchProperties.class, () -> props(Duration.ofSeconds(30)))
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
                 .run(context -> {
                     assertThat(context).hasNotFailed().hasSingleBean(MatchMethodHandler.class).hasSingleBean(GatherHooks.class)
                             .hasSingleBean(SweeperControl.class).hasSingleBean(WatchableListService.class);
@@ -164,6 +176,8 @@ class WatchableConfigurationTest {
                     assertThat(context.getBean(GatherHooks.class)).isInstanceOf(SpectateGatherHooks.class);
                     holder[0] = (SpectateSweeper) context.getBean(SweeperControl.class);
                     assertThat(holder[0].isRunning()).as("容器刷新完成：没有人调 start，它就不跑").isFalse();
+                    assertThat(context.getBean(MeterRegistry.class).find(LoopLivenessMeters.METRIC_LAST_COMPLETED).tag("loop", "spectate_sweep").gauge())
+                            .as("循环停摆看得见").isNotNull();
 
                     holder[0].start(); // 模拟 MatchLifecycle 的启动第 8 步
                     assertThat(holder[0].isRunning()).isTrue();

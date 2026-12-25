@@ -9,6 +9,8 @@
 game:
   dubbo:
     content-guard-url: ""
+    friend-url: ""
+    team-url: ""
   guild:
     activity:
       match-url: ""

@@ -21,23 +21,11 @@ public record HttpLoginResponse(int code, String message, Long retryAfterMs, Lon
     public static final int CODE_AUTH_REJECTED = 401;
     public static final int CODE_INTERNAL = 500;
 
-    public HttpLoginResponse(int code, String message, Long retryAfterMs, Long queuePos, List<PlayerInfo> players,
-                             String accessToken, String refreshToken, Long accessTokenExpire, Long refreshTokenExpire) {
-        this(code, message, retryAfterMs, queuePos, players, accessToken, refreshToken, accessTokenExpire,
-                refreshTokenExpire, null, null, null, null);
-    }
-
     /** 角色摘要。level 恒为 0：login 的角色列表（loginpb.AccountSimplePlayer）不带等级（基线同）；zoneId 为归属区（0=未知）。 */
     public record PlayerInfo(long playerId, String name, int level, long zoneId) {
         public PlayerInfo(long playerId, String name, int level) {
             this(playerId, name, level, 0L);
         }
-    }
-
-    public static HttpLoginResponse ok(List<PlayerInfo> players, String accessToken, String refreshToken,
-                                       long accessTokenExpire, long refreshTokenExpire) {
-        return new HttpLoginResponse(CODE_OK, null, null, null, players, accessToken, refreshToken, accessTokenExpire,
-                refreshTokenExpire, null, null, null, null);
     }
 
     public static HttpLoginResponse ok(List<PlayerInfo> players, String accessToken, String refreshToken,

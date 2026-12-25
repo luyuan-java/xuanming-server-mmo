@@ -2,11 +2,9 @@ package com.game.friend.service;
 
 import com.game.api.proto.SessionContext;
 
-import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPresenceDirectory.StrictLookup;
 import com.game.discovery.presence.PlayerPushes;
 import com.game.discovery.proto.PlayerPresence;
-import com.game.friend.cache.FriendCache;
 import com.game.friend.metrics.FriendMetrics;
 import com.game.friend.metrics.FriendMetrics.PushOutcome;
 import com.game.friend.metrics.FriendMetrics.PushReason;
@@ -14,11 +12,11 @@ import com.game.common.player.PlayerProfiles;
 import com.game.common.player.PlayerProfiles.Profile;
 import com.game.friend.quota.FriendRequestQuota;
 import com.game.friend.store.FriendStore;
-import com.game.friend.store.FriendStore.AcceptResult;
 import com.game.friend.store.FriendStore.AcceptOutcome;
 import com.game.friend.store.FriendStore.AddOutcome;
 import com.game.friend.store.FriendStore.RejectOutcome;
 import com.game.friend.store.FriendStore.BlockEdge;
+import com.game.friend.store.FriendStore.BlockOutcome;
 import com.game.friend.store.FriendStore.BlockResult;
 import com.game.friend.store.FriendStore.FriendEdge;
 import com.game.friend.store.FriendStore.PendingRequest;
@@ -26,6 +24,7 @@ import com.game.friend.store.FriendStore.RejectResult;
 import com.game.friend.store.FriendStore.RemoveResult;
 import com.game.common.deadline.Deadline;
 import com.game.proto.MessageContent;
+import com.game.proto.SyncDomain;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.friend.AcceptFriendRequest;
 import com.game.proto.friend.AcceptFriendResponse;
@@ -56,11 +55,12 @@ import com.game.table.CommonErrorTip;
 import com.game.table.FriendErrorTip;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -73,10 +73,12 @@ import org.slf4j.LoggerFactory;
  * <p>全局规则（spec §0.5）：
  * <ul>
  *   <li>业务结果一律走应答体 {@code error_message}（in-band）；成功应答不设置它。</li>
- *   <li>依赖故障（MySQL / Redis / 在线目录）一律回 in-band 1003 {@code "storage unavailable"} 并打 ERROR；原始错误只进日志。</li>
+ *   <li>依赖故障（MySQL / Redis / 在线目录）一律回 in-band 1003 {@code "storage unavailable"} 并打 ERROR；原始错误只进日志。
+ *       角色身份核不过（自己或对方冻结、换主、已删角）是业务拒绝，回 1006，不算故障。</li>
  *   <li>「我」与原账号修订只从完整 {@code SessionContext} 取，传入不可变 Store 请求视图，在提交事务首锁 player 复核；目标 id 来自请求体，入口挡住 0 与「自己」——
  *       否则会落到存储层的非法玩家对、变成 1003 假告警。</li>
- *   <li>提交之后的失败（缓存失效、推送）不改变结果；顺序是「提交 → 失效完成 → 发起推送」，对方收到推送立即拉取时读到新值。</li>
+ *   <li>提交之后的失败（落地摘要、推送）不改变结果；列表不缓存、每次读库，对方收到推送立即拉取就读到新值。</li>
+ *   <li>落地摘要给「拉取结果会变的人」递增，操作者本人也算；对被动方只按存储报告的实际效果递增（{@code PlayerSyncDigestWriter}）。</li>
  * </ul>
  * 全部方法阻塞，只在工作线程上调用；每个调用都带一个整请求预算 {@link Deadline}。
  */
@@ -86,15 +88,14 @@ public final class FriendService {
 
     static final String STORAGE_UNAVAILABLE = "storage unavailable";
     static final int SERVICE_UNAVAILABLE = CommonErrorTip.common_error.kServiceUnavailable_VALUE;
+    static final int ROLE_NOT_VERIFIED = CommonErrorTip.common_error.kFeatureUnavailable_VALUE;
     static final int INVALID_PARAMETER = CommonErrorTip.common_error.kInvalidParameter_VALUE;
 
     private final FriendStore store;
-    private final FriendCache cache;
-    /** 本部署命名空间的键名（写后要失效的缓存数据键由它生成）。 */
-    private final RedisKeys redisKeys;
     private final FriendRequestQuota quota;
     private final BiFunction<List<Long>, Deadline, Map<Long, Profile>> profiles;
     private final Function<List<Long>, CompletionStage<StrictLookup>> onlineLookup;
+    private final BiConsumer<List<Long>, List<SyncDomain>> syncDigests;
     private final BiFunction<Long, MessageContent, CompletionStage<PlayerPushes.Outcome>> pusher;
     private final FriendMetrics metrics;
     private final int listLimit;
@@ -103,25 +104,25 @@ public final class FriendService {
     private final int notifyMessageId;
 
     /**
-     * @param redisKeys       本部署命名空间的键名
      * @param profiles        批量读展示资料（{@link PlayerProfiles#load}；失败时返回已读到的部分、永不抛）
      * @param onlineLookup    严格在线批量读（{@code PlayerPresenceDirectory.findAllStrictAsync}，按 listLimit 分批）
+     * @param syncDigests     给一组玩家递增落地摘要的若干域（{@code PlayerSyncDigestWriter.bump}；异步、不抛）
      * @param pusher          推一条 {@code MessageContent} 给一个玩家（{@code PlayerPushes.pushToPlayer}）
      * @param listLimit       列表读上限（ListReadHardLimit）
      * @param notifyMessageId 推送 {@code NotifyFriendEvent} 的消息号（取自契约注册表）
      */
-    public FriendService(FriendStore store, FriendCache cache, RedisKeys redisKeys, FriendRequestQuota quota,
+    public FriendService(FriendStore store, FriendRequestQuota quota,
                          BiFunction<List<Long>, Deadline, Map<Long, Profile>> profiles,
                          Function<List<Long>, CompletionStage<StrictLookup>> onlineLookup,
+                         BiConsumer<List<Long>, List<SyncDomain>> syncDigests,
                          BiFunction<Long, MessageContent, CompletionStage<PlayerPushes.Outcome>> pusher,
                          FriendMetrics metrics, int listLimit, Duration pushTimeout, LongSupplier clockMs,
                          int notifyMessageId) {
         this.store = store;
-        this.cache = cache;
-        this.redisKeys = Objects.requireNonNull(redisKeys, "redisKeys");
         this.quota = quota;
         this.profiles = profiles;
         this.onlineLookup = onlineLookup;
+        this.syncDigests = syncDigests;
         this.pusher = pusher;
         this.metrics = metrics;
         this.listLimit = listLimit;
@@ -169,8 +170,7 @@ public final class FriendService {
         if (!outcome.created()) {
             return AddFriendResponse.newBuilder().setRequestId(outcome.requestId()).build();
         }
-        // 申请行落在接收者的收件箱里，只失效 req(target)
-        cache.invalidateAfterCommit(List.of(redisKeys.friendPending(target)), deadline);
+        syncDigests.accept(List.of(target), List.of(SyncDomain.SYNC_DOMAIN_FRIEND_REQUEST));
         push(target, FriendEventReason.FRIEND_EVENT_REASON_REQUEST_RECEIVED, me);
         log.info("[friend] AddFriend ok from={} to={}", Long.toUnsignedString(me), Long.toUnsignedString(target));
         return AddFriendResponse.newBuilder().setRequestId(outcome.requestId()).build();
@@ -206,9 +206,8 @@ public final class FriendService {
             return AcceptFriendResponse.getDefaultInstance();
         }
         long from = outcome.fromPlayerId();
-        // req(from) 不能漏：反向 pending 落在 from 的收件箱里
-        cache.invalidateAfterCommit(List.of(redisKeys.friendList(from), redisKeys.friendList(me),
-                redisKeys.friendPending(me), redisKeys.friendPending(from)), deadline);
+        // 对方的申请域不能漏：反向的待处理申请落在他的收件箱里，同一事务也置成了已同意
+        syncDigests.accept(List.of(me, from), List.of(SyncDomain.SYNC_DOMAIN_FRIEND_LIST, SyncDomain.SYNC_DOMAIN_FRIEND_REQUEST));
         push(from, FriendEventReason.FRIEND_EVENT_REASON_REQUEST_ACCEPTED, me);
         log.info("[friend] AcceptFriend ok from={} me={}", Long.toUnsignedString(from), Long.toUnsignedString(me));
         return AcceptFriendResponse.getDefaultInstance();
@@ -233,7 +232,7 @@ public final class FriendService {
                     "no pending friend request")).build();
         }
         if (outcome.changed()) {
-            cache.invalidateAfterCommit(List.of(redisKeys.friendPending(me)), deadline);
+            syncDigests.accept(List.of(me), List.of(SyncDomain.SYNC_DOMAIN_FRIEND_REQUEST));
         }
         return RejectFriendResponse.getDefaultInstance();
     }
@@ -254,7 +253,7 @@ public final class FriendService {
             return RemoveFriendResponse.newBuilder().setErrorMessage(fault("RemoveFriend", e)).build();
         }
         if (result == RemoveResult.REMOVED) {
-            cache.invalidateAfterCommit(List.of(redisKeys.friendList(me), redisKeys.friendList(target)), deadline);
+            syncDigests.accept(List.of(me, target), List.of(SyncDomain.SYNC_DOMAIN_FRIEND_LIST));
         }
         return RemoveFriendResponse.getDefaultInstance(); // 不是好友也回成功（幂等），不推送
     }
@@ -268,19 +267,23 @@ public final class FriendService {
             // 不用 15000：那个文案是「不能加自己为好友」
             return BlockResponse.newBuilder().setErrorMessage(tip(INVALID_PARAMETER, "target_player_id invalid")).build();
         }
-        BlockResult result;
+        BlockOutcome outcome;
         try {
-            result = storeFor(session).block(me, target, deadline);
+            outcome = storeFor(session).block(me, target, deadline);
         } catch (RuntimeException e) {
             return BlockResponse.newBuilder().setErrorMessage(fault("Block", e)).build();
         }
-        if (result == BlockResult.BLOCK_LIST_FULL) {
+        if (outcome.result() == BlockResult.BLOCK_LIST_FULL) {
             return BlockResponse.newBuilder()
                     .setErrorMessage(tip(FriendErrorTip.friend_error.kFriendBlockListFull_VALUE, "block list full")).build();
         }
-        // 幂等命中（已拉黑过）也失效：事务里照样收敛了残留的边与 pending
-        cache.invalidateAfterCommit(List.of(redisKeys.friendList(me), redisKeys.friendList(target),
-                redisKeys.friendPending(me), redisKeys.friendPending(target)), deadline);
+        // 幂等命中（已拉黑过）也递增：事务里照样收敛了残留的边与申请
+        syncDigests.accept(List.of(me), List.of(SyncDomain.SYNC_DOMAIN_FRIEND_BLOCK, SyncDomain.SYNC_DOMAIN_FRIEND_LIST,
+                SyncDomain.SYNC_DOMAIN_FRIEND_REQUEST));
+        List<SyncDomain> changedForTarget = new ArrayList<>(2);
+        if (outcome.edgeRemoved()) changedForTarget.add(SyncDomain.SYNC_DOMAIN_FRIEND_LIST);
+        if (outcome.sentRequestRejected()) changedForTarget.add(SyncDomain.SYNC_DOMAIN_FRIEND_REQUEST);
+        if (!changedForTarget.isEmpty()) syncDigests.accept(List.of(target), changedForTarget);
         // 不推送：被拉黑者不该知道自己被拉黑了
         return BlockResponse.getDefaultInstance();
     }
@@ -296,7 +299,8 @@ public final class FriendService {
         } catch (RuntimeException e) {
             return UnblockResponse.newBuilder().setErrorMessage(fault("Unblock", e)).build();
         }
-        // 黑名单不缓存、不改好友边，不失效；不恢复好友关系
+        syncDigests.accept(List.of(me), List.of(SyncDomain.SYNC_DOMAIN_FRIEND_BLOCK));
+        // 不恢复好友关系
         return UnblockResponse.getDefaultInstance();
     }
 
@@ -307,7 +311,7 @@ public final class FriendService {
         List<FriendEdge> edges;
         StrictLookup online;
         try {
-            // 关系是权威结果；失效失败的旧缓存不能被成功返回。展示资料与在线投影另行补全。
+            // 关系每次读库；展示资料与在线状态另行补全
             edges = storeFor(session).friends(me, listLimit, deadline);
             online = onlineStatuses(edges, deadline);
         } catch (RuntimeException e) {
@@ -366,7 +370,6 @@ public final class FriendService {
         long me = session.getPlayerId();
         List<PendingRequest> pending;
         try {
-            // 直接 SQL；旧缓存不带代次且可能陈旧，不能参与申请处理或权威列表。
             pending = storeFor(session).pendingRequests(me, listLimit, deadline);
         } catch (RuntimeException e) {
             return GetPendingRequestsResponse.newBuilder().setErrorMessage(fault("GetPendingRequests", e)).build();
@@ -385,7 +388,7 @@ public final class FriendService {
         long me = session.getPlayerId();
         List<BlockEdge> blocks;
         try {
-            // 直读、不缓存（低频且写后必须立刻可见）；刻意不带在线状态（否则拉黑任意 id 就能探测对方是否在线）
+            // 刻意不带在线状态（否则拉黑任意 id 就能探测对方是否在线）
             blocks = storeFor(session).blocks(me, listLimit, deadline);
         } catch (RuntimeException e) {
             return ListBlocksResponse.newBuilder().setErrorMessage(fault("ListBlocks", e)).build();
@@ -401,23 +404,22 @@ public final class FriendService {
         return store.forActor(session.getPlayerId(), session.getAccount(), session.getOwnerRevision());
     }
 
-    // ================================================================ 内部只读批量关系校验
+    // ================================================================ 服务间入口
 
-    /** 供 match 天墉生死状校验两队间拉黑与全员好友关系（CLIENT_RPC_SERVER_ONLY，客户端入口已挡住）。 */
+    /** 两组角色间的拉黑与好友关系（天墉生死状、好友赠礼用；CLIENT_RPC_SERVER_ONLY，客户端入口已挡住）。 */
     public BatchCheckSocialRelationsResponse batchCheckSocialRelations(BatchCheckSocialRelationsRequest request, Deadline deadline) {
-        if (request == null || request.getSideAPlayerIdsCount() == 0 || request.getSideBPlayerIdsCount() == 0
-                || request.getSideAPlayerIdsCount() > 5 || request.getSideBPlayerIdsCount() > 5) {
+        List<Long> sideA = request.getSideAPlayerIdsList();
+        List<Long> sideB = request.getSideBPlayerIdsList();
+        if (sideA.isEmpty() || sideB.isEmpty() || sideA.size() > 5 || sideB.size() > 5
+                || sideA.contains(0L) || sideB.contains(0L) || !Collections.disjoint(sideA, sideB)
+                || request.getMinFriendDurationMs() < 0) {
             return BatchCheckSocialRelationsResponse.newBuilder()
-                    .setErrorMessage(tip(INVALID_PARAMETER, "invalid side player ids"))
+                    .setErrorMessage(tip(INVALID_PARAMETER, "invalid side player ids or friend duration"))
                     .build();
         }
         try {
-            long minDurationMs = Math.max(0L, request.getMinFriendDurationMs());
-            FriendStore.SocialRelationSummary res = minDurationMs > 0L
-                    ? store.batchCheckSocialRelations(request.getSideAPlayerIdsList(), request.getSideBPlayerIdsList(),
-                            listLimit, minDurationMs, clockMs.getAsLong(), deadline)
-                    : store.batchCheckSocialRelations(request.getSideAPlayerIdsList(), request.getSideBPlayerIdsList(),
-                            listLimit, deadline);
+            FriendStore.SocialRelationSummary res =
+                    store.batchCheckSocialRelations(sideA, sideB, request.getMinFriendDurationMs(), deadline);
             return BatchCheckSocialRelationsResponse.newBuilder()
                     .setHasAnyBlock(res.hasAnyBlock())
                     .setAllAreFriends(res.allAreFriends())
@@ -429,10 +431,15 @@ public final class FriendService {
         }
     }
 
+    /** 删角后的收尾清理，一次一批（{@link FriendStore#purgeRemovedRole}）；失败原样上抛，由注销执行器下一轮再来。 */
+    public boolean purgeRemovedRole(long playerId, Deadline deadline) {
+        return store.purgeRemovedRole(playerId, deadline);
+    }
+
     // ================================================================ 推送
 
     /**
-     * 推送好友事件（at-most-once，fire-and-forget）：只在提交、失效之后调；失败只记日志与指标，不影响应答；不推给操作者本人。
+     * 推送好友事件（at-most-once，fire-and-forget）：只在提交之后调；失败只记日志与指标，不影响应答；不推给操作者本人。
      * 结局：SENT → ok，OFFLINE → offline，没有订阅者 / Redis 故障 / 超时 → error（D3：基线写进 Kafka 即记 ok）。
      */
     void push(long to, FriendEventReason reason, long by) {
@@ -476,11 +483,11 @@ public final class FriendService {
 
     // ================================================================ 工具
 
-    /** 依赖故障：打 ERROR（原始错误只进日志），回 1003。 */
+    /** 依赖故障：打 ERROR（原始错误只进日志），回 1003。角色身份核不过不是故障（对方可能正挂着寄售，是正常状态），回 1006。 */
     private static TipInfoMessage fault(String method, RuntimeException e) {
         if (e instanceof SecurityException) {
-            log.warn("[friend] {} 原会话账号归属已失效", method);
-            return tip(SERVICE_UNAVAILABLE, STORAGE_UNAVAILABLE);
+            log.info("[friend] {} role not verified: {}", method, e.getMessage());
+            return tip(ROLE_NOT_VERIFIED, "role not verified");
         }
         log.error("[friend] {} 依赖故障: {}", method, e.toString(), e);
         return tip(SERVICE_UNAVAILABLE, STORAGE_UNAVAILABLE);

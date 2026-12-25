@@ -56,6 +56,8 @@ public final class TableSchema {
 
     static final String DEFAULT_TABLE_COLLATION = "utf8mb4_unicode_ci";
     static final String TIDB_NONCLUSTERED_PK_SQL = " /*T![clustered_index] NONCLUSTERED */";
+    /** TiDB 一张表的分区数上限。 */
+    private static final int MAX_TIDB_PARTITIONS = 8192;
 
     /** proto 类型 → MySQL 列类型（键列、Timestamp、容器另行处理），与 Go 版 MySQLFieldTypes 相同。 */
     private static final Map<FieldDescriptor.Type, String> FIELD_TYPES = new EnumMap<>(FieldDescriptor.Type.class);
@@ -87,6 +89,10 @@ public final class TableSchema {
     private final long tidbShardRowIdBits;
     private final long tidbPreSplitRegions;
     private final boolean tidbAutoIdCacheOne;
+    private final String tidbPartitionMethod;
+    private final String tidbPartitionColumn;
+    private final int tidbPartitions;
+    private final List<Long> tidbPresplitCuts;
 
     private final List<FieldDescriptor> fields;
     private final Map<String, FieldDescriptor> fieldsByName;
@@ -109,6 +115,10 @@ public final class TableSchema {
         this.tidbShardRowIdBits = spec.tidbShardRowIdBits;
         this.tidbPreSplitRegions = spec.tidbPreSplitRegions;
         this.tidbAutoIdCacheOne = spec.tidbAutoIdCacheOne;
+        this.tidbPartitionMethod = spec.tidbPartitionMethod;
+        this.tidbPartitionColumn = spec.tidbPartitionColumn == null ? "" : spec.tidbPartitionColumn;
+        this.tidbPartitions = spec.tidbPartitions;
+        this.tidbPresplitCuts = spec.tidbPresplitCuts;
 
         this.fields = List.copyOf(descriptor.getFields());
         Map<String, FieldDescriptor> byName = new LinkedHashMap<>();
@@ -195,6 +205,48 @@ public final class TableSchema {
 
     boolean tidbNonclusteredPk() {
         return tidbNonclusteredPk;
+    }
+
+    /** 分区方式（{@link TableOption#TIDB_HASH} / {@link TableOption#TIDB_KEY}）；只在声明了分区列时有意义。 */
+    String tidbPartitionMethod() {
+        return tidbPartitionMethod;
+    }
+
+    /** TiDB 分区列；空串表示不分区。 */
+    public String tidbPartitionColumn() {
+        return tidbPartitionColumn;
+    }
+
+    /** TiDB 分区数；不分区时为 0。 */
+    public int tidbPartitions() {
+        return tidbPartitions;
+    }
+
+    List<Long> tidbPresplitCuts() {
+        return tidbPresplitCuts;
+    }
+
+    /** 预切时跟着切的索引：整数列打头的普通索引与唯一键。字符串打头的按数字切不了。 */
+    List<String> tidbPresplitIndexes() {
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < indexes.size(); i++) {
+            names.add(indexName(i));
+        }
+        if (!uniqueKey.isEmpty()) {
+            names.add(uniqueKeyName());
+        }
+        names.removeIf(name -> !isAutoIncrementType(fieldsByName.get(columnsOfIndex(name).get(0)).getType()));
+        return names;
+    }
+
+    /** 按名字（{@code idx_<表>_<n>} / {@code uk_<表>}）取索引的列；不是本表声明的索引返回空列表。 */
+    List<String> columnsOfIndex(String name) {
+        for (int i = 0; i < indexes.size(); i++) {
+            if (indexName(i).equals(name)) {
+                return MysqlSyntax.splitTrimmed(indexes.get(i));
+            }
+        }
+        return !uniqueKey.isEmpty() && uniqueKeyName().equals(name) ? MysqlSyntax.splitTrimmed(uniqueKey) : List.of();
     }
 
     /** 全部字段（声明顺序 = 列顺序）。 */
@@ -355,7 +407,13 @@ public final class TableSchema {
         }
         return "CREATE TABLE IF NOT EXISTS " + escapeName(tableName) + " (\n  " + String.join(",\n  ", entries) + "\n)"
                 + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=" + DEFAULT_TABLE_COLLATION
-                + tidbTableOptionsSql() + " COMMENT='" + MysqlSyntax.escapeComment(tableName) + "'";
+                + tidbTableOptionsSql() + " COMMENT='" + MysqlSyntax.escapeComment(tableName) + "'" + tidbPartitionSql();
+    }
+
+    /** 分区子句放在表选项之后（MySQL 语法次序），整段包在 TiDB 注释里，与 Go 版 schemamigrate 追加的逐字节相同。 */
+    private String tidbPartitionSql() {
+        return tidbPartitionColumn.isEmpty() ? ""
+                : " /*T! PARTITION BY " + tidbPartitionMethod + "(" + escapeName(tidbPartitionColumn) + ") PARTITIONS " + tidbPartitions + " */";
     }
 
     /**
@@ -527,6 +585,7 @@ public final class TableSchema {
         }
         validateMaxLengths();
         validateIndexKeyBytes();
+        validateTidbLayout();
 
         if (autoIncrementKey.isEmpty()) {
             return;
@@ -543,6 +602,47 @@ public final class TableSchema {
         if (!autoIncrementIsFirstKeyColumn()) {
             throw invalidOption(String.format("表 %s 的 auto_increment_key %s 必须是某个主键/普通索引/唯一键的第一列",
                     tableName, goQuote(autoIncrementKey)));
+        }
+    }
+
+    /** 分区与预切只在 TiDB 上生效，但声明错了要在注册时就报，不能等到建表。 */
+    private void validateTidbLayout() {
+        if (!tidbPartitionColumn.isEmpty()) {
+            if (tidbPartitionMethod.equals(TableOption.TIDB_HASH)) {
+                requireLeadingInteger("tidb_hash_partitions", tidbPartitionColumn);
+            } else if (keyColumnKind(lookup("tidb_key_partitions", tidbPartitionColumn)) == null) {
+                throw invalidOption(String.format("table %s: tidb_key_partitions column %s must be a string/bytes key column; partition integers by HASH so that the partition number is the shard number",
+                        tableName, goQuote(tidbPartitionColumn)));
+            }
+            if (tidbPartitions < 2 || tidbPartitions > MAX_TIDB_PARTITIONS) {
+                throw invalidOption(String.format("table %s: the partition count %d is out of range, expected 2..%d",
+                        tableName, tidbPartitions, MAX_TIDB_PARTITIONS));
+            }
+            if (!primaryKey.contains(tidbPartitionColumn)
+                    || !uniqueKey.isEmpty() && !MysqlSyntax.splitTrimmed(uniqueKey).contains(tidbPartitionColumn)) {
+                throw invalidOption(String.format("table %s: partition column %s must be part of the primary key and of the unique key if there is one (TiDB restriction)",
+                        tableName, goQuote(tidbPartitionColumn)));
+            }
+        }
+        if (tidbPresplitCuts.isEmpty()) {
+            return;
+        }
+        if (!tidbPartitionColumn.isEmpty() || primaryKey.isEmpty()) {
+            throw invalidOption(String.format("table %s: tidb_presplit needs a primary key and no partitioning", tableName));
+        }
+        for (int i = 0; i < tidbPresplitCuts.size(); i++) {
+            if (tidbPresplitCuts.get(i) <= (i == 0 ? 0 : tidbPresplitCuts.get(i - 1))) {
+                throw invalidOption(String.format("table %s: tidb_presplit cuts must be positive and strictly increasing: %s", tableName, tidbPresplitCuts));
+            }
+        }
+        requireLeadingInteger("tidb_presplit", primaryKey.get(0));
+    }
+
+    private void requireLeadingInteger(String option, String column) {
+        FieldDescriptor fd = lookup(option, column);
+        if (fd.isRepeated() || !isAutoIncrementType(fd.getType())) {
+            throw invalidOption(String.format("table %s: %s column %s must be an int32/int64/uint32/uint64 scalar, got %s",
+                    tableName, option, goQuote(column), RowCodec.typeName(fd)));
         }
     }
 

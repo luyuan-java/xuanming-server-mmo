@@ -25,7 +25,6 @@ import com.game.api.proto.SessionContext;
 import com.game.api.proto.SessionDirective;
 import com.game.api.proto.ZoneRedirect;
 import com.game.discovery.proto.PlayerLocation;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.login.dispatch.HandlerReply;
 import com.game.login.metrics.LoginMetrics;
 import com.game.login.metrics.LoginMetrics.EnterRoute;
@@ -39,7 +38,6 @@ import com.game.table.LoginErrorTip;
 import com.game.table.SceneErrorTip;
 import com.google.protobuf.ByteString;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -49,7 +47,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
+import org.apache.dubbo.rpc.TriRpcStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -67,7 +65,7 @@ import org.mockito.ArgumentCaptor;
 /**
  * 批次 5.4 在 EnterGame 上加的东西（zone-travel-spec §5.8、§11.7）：持票者校验 2011 的位置与副作用、去向表经处理器落到
  * 分配请求上、登录期重定向（GO-5）与它的回落、签票回来后回到工作线程（§5.11）、回落链受进游戏时间预算约束（不超出 gate 调 login
- * 的等待）、合服围栏检查点 F2、第二条腿的夺权、夺权后复查位置的回归。
+ * 的等待）、第二条腿的夺权、夺权后复查位置的回归。
  * 去向表逐格的纯函数测试在 {@link EnterRoutesTest}；第二条腿对真实 SQL 的夺权在 {@link EnterGameSecondLegSqlTest}。
  */
 class EnterGameZoneTravelTest {
@@ -79,7 +77,7 @@ class EnterGameZoneTravelTest {
     private static final int G = 7;
     /** 别的 zone。 */
     private static final int H = 8;
-    /** 角色的归属区（player.zone_id），故意不等于入口 zone：F2 判的是它。 */
+    /** 角色的归属区（player.zone_id），故意不等于入口 zone：落地只看入口 zone。 */
     private static final int HOME = 1;
 
     /** 普通登录令牌进来的连接：Java 普通令牌 TP = 0、TZ = 签发 zone（X13）。 */
@@ -110,9 +108,8 @@ class EnterGameZoneTravelTest {
     private final AtomicLong nanos = new AtomicLong(1_000_000_000L);
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final LoginMetrics metrics = new LoginMetrics(meters);
-    /** 按发生次序记下：设备续期 {@code renew}、读位置 {@code find}、问围栏 {@code fence:<zone>}、分配 {@code assign:<zone>}、签票 {@code redirect:<zone>}。 */
+    /** 按发生次序记下：设备续期 {@code renew}、读位置 {@code find}、分配 {@code assign:<zone>}、签票 {@code redirect:<zone>}。 */
     private final List<String> events = new ArrayList<>();
-    private final FakeFence fence = new FakeFence();
     /** 位置记录的来源（按读的次序，第 n 次读用第 min(n, 最后) 个）。 */
     private List<Supplier<Optional<PlayerLocation>>> locationReads = List.of(Optional::empty);
     private final AtomicInteger reads = new AtomicInteger();
@@ -132,7 +129,7 @@ class EnterGameZoneTravelTest {
                     int n = reads.getAndIncrement();
                     return locationReads.get(Math.min(n, locationReads.size() - 1)).get();
                 },
-                fence, BUDGET);
+                BUDGET);
     }
 
     @BeforeEach
@@ -150,27 +147,6 @@ class EnterGameZoneTravelTest {
             events.add("redirect:" + inv.<RedirectToZoneRequest>getArgument(0).getToZoneId());
             return CompletableFuture.completedFuture(REDIRECTED);
         });
-    }
-
-    /** 假围栏：记下被问到的 zone，可脚本化「合服中」与「读不到」。进游戏在 login 工作线程上同步判，异步版调到即失败。 */
-    private final class FakeFence implements ZoneMergeFence {
-
-        private boolean merging;
-        private Exception unreadable;
-
-        @Override
-        public boolean inProgress(int zoneId) throws Exception {
-            events.add("fence:" + Integer.toUnsignedString(zoneId));
-            if (unreadable != null) {
-                throw unreadable;
-            }
-            return merging;
-        }
-
-        @Override
-        public CompletionStage<Boolean> inProgressAsync(int zoneId) {
-            throw new AssertionError("进游戏应同步判围栏 zone=" + Integer.toUnsignedString(zoneId));
-        }
     }
 
     @SafeVarargs
@@ -299,7 +275,7 @@ class EnterGameZoneTravelTest {
     // ================================================================ 持票者校验（2011）
 
     @Test
-    void 持票者不符回2011_排在2028之前_不续设备不读位置不问围栏不分配不夺权() throws Exception {
+    void 持票者不符回2011_排在2028之前_不续设备不读位置不分配不夺权() throws Exception {
         SessionContext wrongHolder = NORMAL.toBuilder().setTicketPlayerId(OTHER).build();
         locations(record(H, 4, 99_000_001L, 2));
 
@@ -312,7 +288,7 @@ class EnterGameZoneTravelTest {
         // 请求里没带角色号（0）而连接持票：同样不符。
         assertError(enter(PINNED, 0), LoginErrorTip.login_error.kLoginEnterGameGuid_VALUE);
 
-        assertThat(events).as("不续设备、不读位置、不问围栏、不分配、不签票").isEmpty();
+        assertThat(events).as("不续设备、不读位置、不分配、不签票").isEmpty();
         verify(store, never()).findPlayer(anyLong());
         verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
         verify(scenes, never()).assign(any());
@@ -338,7 +314,7 @@ class EnterGameZoneTravelTest {
 
         pending.complete(ASSIGNED);
         assertEntered(first.get(5, TimeUnit.SECONDS), 5);
-        assertThat(events).as("只有在途的那一次与撞 2005 的那一次续过设备").containsExactly("renew", "find", "fence:1", "fence:7", "renew");
+        assertThat(events).as("只有在途的那一次与撞 2005 的那一次续过设备").containsExactly("renew", "find", "renew");
         assertThat(ticketRejected()).isEqualTo(1);
     }
 
@@ -347,7 +323,7 @@ class EnterGameZoneTravelTest {
         assertEntered(enter(PINNED, PLAYER), 5);
         assertThat(ticketRejected()).isZero();
         assertOnlyRoute(EnterRoute.FIRST);
-        assertThat(events).containsExactly("renew", "find", "fence:1", "fence:7", "assign:7");
+        assertThat(events).containsExactly("renew", "find", "assign:7");
     }
 
     @Test
@@ -378,7 +354,7 @@ class EnterGameZoneTravelTest {
         assertThat(claims("claimed")).isEqualTo(1);
         assertThat(meters.get("game.login.owner.takeover.requests").counter().count()).isZero();
         assertOnlyRoute(EnterRoute.AWAITING);
-        assertThat(events).as("待落点不带实例，夺权后不复查").containsExactly("renew", "find", "fence:1", "fence:7", "assign:7");
+        assertThat(events).as("待落点不带实例，夺权后不复查").containsExactly("renew", "find", "assign:7");
         verify(scenes, never()).redirectToZone(any());
     }
 
@@ -466,7 +442,7 @@ class EnterGameZoneTravelTest {
         verify(scenes, never()).assign(any());
         verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
         verifyNoInteractions(takeovers);
-        assertThat(events).as("只读一次位置；重定向路径不问合服围栏（F3）").containsExactly("renew", "find", "redirect:8");
+        assertThat(events).as("只读一次位置").containsExactly("renew", "find", "redirect:8");
 
         assertOnlyRoute(EnterRoute.REDIRECT);
         assertThat(redirectCalls("ok")).isEqualTo(1);
@@ -528,7 +504,7 @@ class EnterGameZoneTravelTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("redirectFailures")
-    void 签票没成_退化为入口zone首登_过围栏_分配_夺权_计redirect_fallback(
+    void 签票没成_退化为入口zone首登_分配_夺权_计redirect_fallback(
             String name, Supplier<CompletableFuture<RedirectToZoneResponse>> outcome, String callResult) throws Exception {
         locations(record(H, 4, 99_000_001L, 2));
         doAnswer(inv -> {
@@ -540,11 +516,25 @@ class EnterGameZoneTravelTest {
 
         assertThat(assignRequests(1)).as("回落是本 zone 首登：不带别的 zone 记录里的任何东西")
                 .containsExactly(AssignSceneRequest.newBuilder().setZoneId(G).setPlayerId(PLAYER).build());
-        assertThat(events).containsExactly("renew", "find", "redirect:8", "fence:1", "fence:7", "assign:7");
+        assertThat(events).containsExactly("renew", "find", "redirect:8", "assign:7");
         verify(store, times(1)).claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class));
         assertOnlyRoute(EnterRoute.REDIRECT_FALLBACK);
         assertThat(redirectCalls(callResult)).isEqualTo(1);
         assertThat(redirectCalls("ok")).isZero();
+    }
+
+    @Test
+    void 签票时连不上scene_manager_先受理由gate重发_不回落到入口zone() {
+        locations(record(H, 4, 99_000_001L, 2));
+        doReturn(CompletableFuture.failedFuture(TriRpcStatus.fromCode(TriRpcStatus.Code.UNAVAILABLE)
+                .withDescription("upstream 10.0.0.1:20882 is unavailable").asException())).when(scenes).redirectToZone(any());
+
+        assertThat(enter(NORMAL, PLAYER).directives()).singleElement()
+                .satisfies(directive -> assertThat(directive.hasEnterGameWaiting()).isTrue());
+
+        verify(scenes, never()).assign(any());
+        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
+        assertThat(redirectCalls("error")).isEqualTo(1);
     }
 
     @Test
@@ -560,32 +550,10 @@ class EnterGameZoneTravelTest {
         assertThat(redirectCalls("error")).isEqualTo(1);
     }
 
-    @Test
-    void 签票没成后回落的落地路径同样过合服围栏_命中回3023() throws Exception {
-        locations(record(H, 4, 99_000_001L, 2));
-        doReturn(CompletableFuture.failedFuture(new IllegalStateException("down"))).when(scenes).redirectToZone(any());
-        fence.merging = true;
-
-        assertError(enter(NORMAL, PLAYER), SceneErrorTip.scene_error.kEnterSceneFailed_VALUE);
-
-        verify(scenes, never()).assign(any());
-        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
-        assertOnlyRoute(EnterRoute.REDIRECT_FALLBACK);
-    }
-
-    @Test
-    void 重定向路径不问合服围栏_围栏封锁着也照样送连接() throws Exception {
-        locations(record(H, 4, 99_000_001L, 2));
-        fence.merging = true;
-
-        assertThat(enter(NORMAL, PLAYER).directives().get(0).getRedirectToGate().getRedirect()).isEqualTo(REDIRECT);
-        assertThat(events).doesNotContain("fence:1");
-    }
-
     // ================================================================ 签票回来后回到工作线程（zone-travel-spec §5.11）
 
     @Test
-    void 签票没成_回落的围栏分配与夺权都回到工作线程上执行_不在签票的回调线程上() throws Exception {
+    void 签票没成_回落的分配与夺权都回到工作线程上执行_不在签票的回调线程上() throws Exception {
         ManualWorkers workers = new ManualWorkers();
         EnterGameHandler onWorkers = handler(workers, ASSIGN_TIMEOUT);
         locations(record(H, 4, 99_000_001L, 2));
@@ -593,7 +561,7 @@ class EnterGameZoneTravelTest {
 
         CompletableFuture<HandlerReply> result =
                 onWorkers.handle(NORMAL, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build());
-        // 签票失败由 Dubbo 的回调线程完成（这里是测试线程）：它只往工作线程池投递，自己不问围栏（7.3 起读 Redis）、不夺权（MySQL）。
+        // 签票失败由 Dubbo 的回调线程完成（这里是测试线程）：它只往工作线程池投递，自己不夺权（MySQL）。
         pending.completeExceptionally(new IllegalStateException("scene-manager 不可达"));
 
         assertThat(result).isNotDone();
@@ -601,9 +569,9 @@ class EnterGameZoneTravelTest {
         assertThat(workers.pending()).isEqualTo(1);
         assertNoRoute();
 
-        // 工作线程：定结局（计回落）→ 围栏 → 发起分配；分配的应答再投递回工作线程。
+        // 工作线程：定结局（计回落）→ 发起分配；分配的应答再投递回工作线程。
         workers.runNext();
-        assertThat(events).containsExactly("renew", "find", "redirect:8", "fence:1", "fence:7", "assign:7");
+        assertThat(events).containsExactly("renew", "find", "redirect:8", "assign:7");
         assertOnlyRoute(EnterRoute.REDIRECT_FALLBACK);
         verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
         assertThat(result).isNotDone();
@@ -675,7 +643,7 @@ class EnterGameZoneTravelTest {
     void 签票耗掉大半预算后回落_夺权只等到预算截止_不按claimWait等满() throws Exception {
         // scene-manager 变慢：签票 3 s 才失败，回落的分配 0.5 s 成功，夺权撞上角色在 H 的在线实例（Held）。
         // claimWait（3 s）本可以等到第 6.5 s，可 gate 调 login 5 s 就放弃、迟到的应答被丢弃，那时夺到的归属没人接，
-        // 玩家要等租约 30 s 过期——所以夺权只等到预算截止（4 s），回 2005 让客户端重试。
+        // 玩家要等租约 30 s 过期——所以夺权只等到预算截止（4 s），然后受理、请 gate 接着等。
         locations(record(H, 4, 99_000_001L, 2));
         long start = nanos.get();
         doAnswer(inv -> {
@@ -693,12 +661,15 @@ class EnterGameZoneTravelTest {
             return new ClaimResult.Held(4);
         });
 
-        assertError(enter(NORMAL, PLAYER), LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        HandlerReply reply = enter(NORMAL, PLAYER);
+        assertThat(EnterGameResponse.parseFrom(reply.body().orElseThrow().toByteString()).hasErrorMessage()).isFalse();
+        assertThat(reply.directives()).singleElement().satisfies(directive ->
+                assertThat(directive.getEnterGameWaiting().getHeldOwnerEpoch()).isEqualTo(4));
 
         assertThat(attempts).as("每次夺权都在预算之内发起").containsExactly(ms(3500), ms(3800));
         // 第 2 次夺权的结果在第 4.1 s 才回来、已过预算截止：不再请持有者让出（gate 放行之后迟到的让出请求可能踢掉客户端重试进来的新会话）。
         verify(takeovers, times(1)).request(PLAYER, 4);
-        assertThat(claims("timeout")).isEqualTo(1);
+        assertThat(claims("pending")).isEqualTo(1);
         assertOnlyRoute(EnterRoute.REDIRECT_FALLBACK);
     }
 
@@ -734,7 +705,7 @@ class EnterGameZoneTravelTest {
 
         assertError(enter(NORMAL, PLAYER), SceneErrorTip.scene_error.kEnterSceneFailed_VALUE);
 
-        assertThat(events).as("回落照样核归属区与目标区围栏，但不再发起分配").containsExactly("renew", "find", "redirect:8", "fence:1", "fence:7");
+        assertThat(events).as("不再发起分配").containsExactly("renew", "find", "redirect:8");
         verify(scenes, never()).assign(any());
         verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
         assertThat(assigns("error")).as("按调用超时计").isEqualTo(1);
@@ -781,54 +752,6 @@ class EnterGameZoneTravelTest {
         assertThat(reads.get()).as("只在定去向时读了一次").isEqualTo(1);
         assertThat(assignRequests(1).get(0).getPreferredSceneId()).isEqualTo(99_000_001L);
         assertOnlyRoute(EnterRoute.RESUME);
-    }
-
-    // ================================================================ 合服围栏检查点 F2
-
-    @Test
-    void 合服围栏在分配之前核对角色归属区和入口区() throws Exception {
-        assertEntered(enter(NORMAL, PLAYER), 5);
-        assertThat(events).containsExactly("renew", "find", "fence:1", "fence:7", "assign:7");
-    }
-
-    @Test
-    void 合服围栏命中回3023_不分配不夺权_撤掉后同一处理器照常进() throws Exception {
-        fence.merging = true;
-
-        assertError(enter(NORMAL, PLAYER), SceneErrorTip.scene_error.kEnterSceneFailed_VALUE);
-
-        verify(scenes, never()).assign(any());
-        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
-        verifyNoInteractions(takeovers);
-        assertOnlyRoute(EnterRoute.FIRST);
-
-        fence.merging = false;
-        assertEntered(enter(NORMAL, PLAYER), 5);
-    }
-
-    @Test
-    void 合服围栏读不到按封锁处理回3023() throws Exception {
-        fence.unreadable = new IOException("redis 超时");
-
-        assertError(enter(NORMAL, PLAYER), SceneErrorTip.scene_error.kEnterSceneFailed_VALUE);
-
-        verify(scenes, never()).assign(any());
-        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
-    }
-
-    @Test
-    void 合服围栏被中断按封锁处理回3023_保留线程的中断标记() throws Exception {
-        fence.unreadable = new InterruptedException("工作线程池正在关停");
-        try {
-            HandlerReply reply = handler.handle(NORMAL, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build())
-                    .getNow(null);
-            assertThat(reply).as("同步拒绝，链当场完成").isNotNull();
-            assertError(reply, SceneErrorTip.scene_error.kEnterSceneFailed_VALUE);
-            assertThat(Thread.currentThread().isInterrupted()).isTrue();
-        } finally {
-            Thread.interrupted();
-        }
-        verify(scenes, never()).assign(any());
     }
 
     // ================================================================ 夺权后复查位置（rerouteIfStale）的回归

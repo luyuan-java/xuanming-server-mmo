@@ -1,0 +1,103 @@
+# 场景侧战斗冻结、道具预留与战书费的收尾告警（对齐主仓 deploy/k8s/battle-settlement-alerts.yaml 的 scene.battle-settlement 组；
+# 流程见 docs/porting/scene-battle-spec.md「冻结到期查 SQL 终局」）。战书待退银两按已消耗清掉的那条在 audit-and-overwrite-alerts。
+# 计数器都是启动时预建的，但场景刚重启、第一次出现就发生时 increase 看不到，所以各补一段「十分钟前还没有这条序列」。
+# 安装：kubectl apply -n observability -f deploy/k8s/scene-battle-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: scene-battle-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: scene-battle.rules
+      interval: 30s
+      rules:
+        - alert: SceneBattleFreezeHoldCapReached
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_freeze_events_total{event="cap_reached"}[10m])) > 0
+            or
+            sum by (namespace) (
+              game_scene_battle_freeze_events_total{event="cap_reached"}
+              unless game_scene_battle_freeze_events_total{event="cap_reached"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有战斗冻结续到上限仍没收到结算，已照常解冻"
+            description: "要么 match 已提交终局而收件箱一直没投到，要么有原件却迟迟没有终局（match 不可用或作废补写滞后）。解冻只放开人：这一局带进战斗的道具仍被预留押着，结算晚到照样从预留里扣。场景日志「battle freeze held up to the cap」有玩家号与局号，按局号核对 match_battle_completion 与收件箱。"
+        - alert: SceneBattleItemHoldOverdue
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_freeze_events_total{event="item_hold_overdue"}[10m])) > 0
+            or
+            sum by (namespace) (
+              game_scene_battle_freeze_events_total{event="item_hold_overdue"}
+              unless game_scene_battle_freeze_events_total{event="item_hold_overdue"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有战斗道具预留超期没收尾"
+            description: "冻结已经不在，道具还押着，越过复核时刻 15 分钟（每局每 10 分钟计一次）。预留只在结算应用、或 SQL 终局是作废 / 没有可裁决原件时释放；玩家照常能玩，只是押着的那几样转不走、用不掉。前因多是收件箱没投到或 match 不可用，按场景日志「battle items still held」的局号核对。"
+        - alert: SceneJianghuDuelFeeOverdue
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_freeze_events_total{event="duel_fee_overdue"}[10m])) > 0
+            or
+            sum by (namespace) (
+              game_scene_battle_freeze_events_total{event="duel_fee_overdue"}
+              unless game_scene_battle_freeze_events_total{event="duel_fee_overdue"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有普通生死状预扣银两超期没收尾"
+            description: "退还只在 SQL 终局是作废 / 没有可裁决原件时发生，打完的由结算消耗；终局未定、match 不可用时一直留着（钱不丢，只是晚退），这段时间这名玩家开不了新的普通战书，金帖档不受影响。按场景日志「jianghu duel silver fee still pending」的局号核对 match_battle_completion。"
+        # 阈值与主仓相同（20 / 10 分钟），压测出基线后可调
+        - alert: SceneBattleTerminalQueryUnknown
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_terminal_query_unknown_total[10m])) > 20
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "十分钟里有 {{ $value | printf \"%.0f\" }} 次查不到 match 的战斗终局"
+            description: "查不到就按「结果未知」续冻，会一直拖到续冻上限（到期 + 15 分钟）。核对 game-scene 与 game-match 的 MMORPG_INTERNAL_SECRET_SCENE 是否同值、game.dubbo.match-url 是否连得上、match 是否可用；偶发属正常。场景日志「battle terminal query failed」有局号与原因。"
+        - alert: SceneBattleConsumeClampedUnfrozen
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_items_total{kind="consume_clamped_unfrozen"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有战斗消耗晚到，解冻后道具已经不够扣"
+            description: "战斗冻结已经放开，结算才到，消耗按剩余数量扣。物品可能已在解冻后转走，按场景日志的局号对账。"
+        - alert: SceneBattleLedgerEvicted
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_ledger_evictions_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有玩家的结算账本满了，最旧的一局被挤掉"
+            description: "被挤掉的那一局若再投递一次就认不出来，会重复发奖。正常到不了 64 局未销账，查结算为什么一直没有销账。"
+        - alert: SceneBattleRecoveryError
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_recovery_total{result="error"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "进场时恢复战斗状态出了意外错误"
+            description: "正常恒为 0，非 0 就是代码缺陷；玩家会由定时复查重跑。按场景日志的堆栈修。"
+        - alert: SceneBattleDropLost
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_items_total{kind="drop_lost"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有玩家的战斗掉落丢了"
+            description: "主包和临时格都没放进去，也没有改投邮件。先看这样物品是不是在禁止获取名单里（那样是按设计不给）；不是就按场景日志的局号补发，并查为什么没走邮件。"

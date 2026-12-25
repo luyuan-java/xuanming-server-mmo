@@ -56,10 +56,15 @@ public final class SpectateExecutor implements Executor, InflightWatches, AutoCl
         this(maxInflight, Thread.ofVirtual().name(THREAD_PREFIX, 0).factory());
     }
 
+    /** 同款执行器给别的要等 battle 的请求用（补签 179）：只换线程名前缀。 */
+    public SpectateExecutor(int maxInflight, String threadPrefix) {
+        this(maxInflight, Thread.ofVirtual().name(threadPrefix, 0).factory());
+    }
+
     /** 测试用：可以换掉线程工厂（模拟「起不了线程」）。 */
     SpectateExecutor(int maxInflight, ThreadFactory threads) {
         if (maxInflight < 1) {
-            throw new IllegalArgumentException("163 在途上限必须 ≥ 1: " + maxInflight);
+            throw new IllegalArgumentException("在途上限必须 ≥ 1: " + maxInflight);
         }
         this.maxInflight = maxInflight;
         this.threads = Objects.requireNonNull(threads, "threads");
@@ -74,21 +79,21 @@ public final class SpectateExecutor implements Executor, InflightWatches, AutoCl
     public void execute(Runnable task) {
         Objects.requireNonNull(task, "task");
         if (closed) {
-            throw new RejectedExecutionException("163 的执行器已关闭");
+            throw new RejectedExecutionException("执行器已关闭");
         }
         if (!tryAcquire()) {
-            throw new RejectedExecutionException("163 在途已满（上限 " + maxInflight + "）");
+            throw new RejectedExecutionException("在途已满（上限 " + maxInflight + "）");
         }
         if (closed) { // 拿许可期间被关闭：按拒收处理，不留一条关闭之后才开始的请求
             release();
-            throw new RejectedExecutionException("163 的执行器已关闭");
+            throw new RejectedExecutionException("执行器已关闭");
         }
         try {
             threads.newThread(() -> runOne(task)).start();
         } catch (RuntimeException | OutOfMemoryError e) {
             // 起不了线程（实际只可能是内存耗尽）：任务没有执行，许可当场归还，交给派发器按过载应答
             release();
-            throw new RejectedExecutionException("起不了 163 的虚拟线程", e);
+            throw new RejectedExecutionException("起不了虚拟线程", e);
         }
     }
 
@@ -98,7 +103,7 @@ public final class SpectateExecutor implements Executor, InflightWatches, AutoCl
             task.run();
         } catch (RuntimeException e) {
             // 派发器交进来的任务已经兜住处理器的 RuntimeException；到这里说明约定被破坏。应答由任务自己负责，这里只保证许可归还
-            log.error("[spectate] 163 的任务抛出了异常（许可照常归还）", e);
+            log.error("[match] request task threw, its slot is returned", e);
         } finally {
             // Error（StackOverflowError / NoClassDefFoundError 等）同样先还许可，再原样上抛给线程的未捕获处理器
             release();

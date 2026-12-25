@@ -44,6 +44,11 @@ public final class TravelPassTables {
             int sortOrder,
             boolean archived,
             List<ResolvedTier> tiers) {
+
+        /** 启用且在售卖窗口内；归档标记只用于展示，不放宽窗口。 */
+        public boolean isOnSale(long nowMs) {
+            return enabled != 0 && isWindowOpen(startsAtMs, endsAtMs, nowMs);
+        }
     }
 
     public record ResolvedTier(
@@ -76,12 +81,18 @@ public final class TravelPassTables {
     }
 
     private final Map<Integer, ResolvedSeason> seasonsById;
-    private final List<ResolvedSeason> enabledSeasons;
+    private final List<ResolvedSeason> seasons;
     private final Map<Integer, ItemTable> itemsById;
 
     public TravelPassTables(List<TravelPassSeasonTable> seasonRows,
                             List<TravelPassTierTable> tierRows,
                             List<ItemTable> itemRows) {
+        // 玩家每参加一期留一条进度、不回收，满了之后新的一期一律拒收：战斗积点不加也不报错，解锁典藏在扣款前被拒。
+        // 期次表一超过这个行数就会有玩家撞上，所以启动时拦住；停用的期次也算，玩家身上可能已有它的进度。
+        if (seasonRows.size() > PlayerTravelPass.MAX_SEASONS) {
+            throw new IllegalStateException("TravelPassSeason 有 " + seasonRows.size() + " 行，超过单个玩家能记的期数 "
+                    + PlayerTravelPass.MAX_SEASONS + "；先调大 PlayerTravelPass.MAX_SEASONS 再加期次");
+        }
         Map<Integer, ItemTable> items = new LinkedHashMap<>();
         for (ItemTable item : itemRows) {
             items.putIfAbsent(item.getId(), item);
@@ -94,7 +105,6 @@ public final class TravelPassTables {
         }
 
         Map<Integer, ResolvedSeason> validSeasons = new LinkedHashMap<>();
-        List<ResolvedSeason> enabled = new ArrayList<>();
         for (TravelPassSeasonTable row : seasonRows) {
             ResolvedSeason resolved = validateSeason(row, rawTiersByPass.getOrDefault(row.getId(), List.of()), items);
             if (resolved == null) {
@@ -105,9 +115,6 @@ public final class TravelPassTables {
                 continue;
             }
             validSeasons.put(resolved.id(), resolved);
-            if (resolved.enabled() != 0) {
-                enabled.add(resolved);
-            }
         }
 
         // 永不绝版书架制允许多个已启用期次并存，玩家每次仅选定 1 册在研累计游历点，不再拒绝时间窗重叠。
@@ -118,9 +125,10 @@ public final class TravelPassTables {
             }
         }
 
-        enabled.sort(Comparator.comparingInt(ResolvedSeason::sortOrder).thenComparingInt(ResolvedSeason::id));
         this.seasonsById = Collections.unmodifiableMap(validSeasons);
-        this.enabledSeasons = List.copyOf(enabled);
+        this.seasons = validSeasons.values().stream()
+                .sorted(Comparator.comparingInt(ResolvedSeason::sortOrder).thenComparingInt(ResolvedSeason::id))
+                .toList();
     }
 
     public static TravelPassTables from(ConfigTables tables) {
@@ -130,16 +138,17 @@ public final class TravelPassTables {
                 tables.item().all());
     }
 
-    public static TravelPassTables empty() {
-        return new TravelPassTables(List.of(), List.of(), List.of());
-    }
-
     public ResolvedSeason season(int passId) {
         return seasonsById.get(passId);
     }
 
+    /** 全部合法期次（含停用的，参加过的玩家还要补领），按书架次序升序。 */
+    public List<ResolvedSeason> seasons() {
+        return seasons;
+    }
+
     public List<ResolvedSeason> enabledSeasons() {
-        return enabledSeasons;
+        return seasons.stream().filter(season -> season.enabled() != 0).toList();
     }
 
     public ItemTable item(int itemId) {
@@ -154,12 +163,6 @@ public final class TravelPassTables {
             return false;
         }
         return true;
-    }
-
-    public static boolean windowsOverlap(long startA, long endA, long startB, long endB) {
-        long effEndA = endA == 0L ? -1L : endA;
-        long effEndB = endB == 0L ? -1L : endB;
-        return Long.compareUnsigned(startA, effEndB) < 0 && Long.compareUnsigned(startB, effEndA) < 0;
     }
 
     private static ResolvedSeason validateSeason(TravelPassSeasonTable row,
@@ -221,7 +224,7 @@ public final class TravelPassTables {
                 startsAt, endsAt, row.getMaxPoints(), row.getPveWinPoints(),
                 row.getHardOrPvpWinPoints(), row.getPvpQualifiedOtherPoints(),
                 currencyType, price, row.getConfigRevision(),
-                row.getSortOrder(), row.getIsArchived() != 0,
+                row.getSortOrder() != 0 ? row.getSortOrder() : id, row.getIsArchived() != 0,
                 List.copyOf(resolvedTiers));
     }
 
@@ -230,6 +233,13 @@ public final class TravelPassTables {
         int reqPoints = row.getRequiredPoints();
         if (tierIndex <= 0 || tierIndex > PlayerTravelPass.MAX_TIERS_PER_SEASON
                 || reqPoints == 0 || Integer.compareUnsigned(reqPoints, maxPoints) > 0) {
+            return null;
+        }
+        // 存档按档位序号记领取位，已发布档位的期次和序号都不能变。档位 id 固定为「期次 id × 100 + 序号」，两表的 id 又永不删除：
+        // 想改序号只能换 id，旧 id 一消失导表就失败。
+        if (Integer.toUnsignedLong(row.getId()) != Integer.toUnsignedLong(row.getPassId()) * 100L + tierIndex) {
+            log.error("[TravelPass] TravelPassTier id must equal pass_id * 100 + tier_index id={} pass_id={} tier_index={}",
+                    Integer.toUnsignedString(row.getId()), Integer.toUnsignedString(row.getPassId()), tierIndex);
             return null;
         }
         String freeName = "";

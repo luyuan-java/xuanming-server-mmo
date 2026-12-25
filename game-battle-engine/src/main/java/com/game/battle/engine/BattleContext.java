@@ -29,7 +29,7 @@ import java.util.TreeMap;
  *   <li>{@link #units()}：按插入序（玩家 → 宝宝 → 怪物）稳定排列，死亡 / 逃跑的单位不删。目标候选、buff tick、快照、
  *       {@link #findActor} 都按它走，<strong>顺序即语义</strong>；</li>
  *   <li>击杀簿：按实际死亡转移的顺序追加，每条 count = 1；</li>
- *   <li>结算累积：player_id 按<strong>无符号</strong>升序（掉落按它遍历，{@code engine.cpp:1203}）。</li>
+ *   <li>结算累积：player_id 按<strong>无符号</strong>升序（终局发奖按它遍历）。</li>
  * </ul>
  * 非线程安全，归属一个引擎实例。
  */
@@ -57,6 +57,7 @@ final class BattleContext {
     private final ClassSkillCombat classSkills;
     final ConfiguredBattle configured;
     final EncounterMechanics encounter;
+    final WuxingRealmBattle realm;
     private final EventLog events = new EventLog();
     private final List<BattleUnit> units = new ArrayList<>();
     private final List<BattleMonsterDefeat> defeatedMonsters = new ArrayList<>();
@@ -70,6 +71,8 @@ final class BattleContext {
     /** uint32；正在收集 / 结算的回合号，从 1 开始（{@code engine.h:227}）。 */
     private int roundIndex = 1;
     private int maxRounds = BattleConstants.DEFAULT_MAX_ROUNDS;
+    /** 帮战「决胜煞气」起算回合，开战时冻结在请求里（uint32，0 = 本局不启用）。 */
+    private int guildWarFrenzyStartRound;
     private TournamentLeylineElement activeTournamentLeyline = TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED;
     private int activeSeasonWeeklyAffixId = SeasonRules.WEEKLY_AFFIX_NONE;
     /** 赛季玩法 V3：按玩家 actor_id 维护的赛季印共鸣窗口与功劳累计。 */
@@ -91,12 +94,18 @@ final class BattleContext {
     private com.game.proto.CustomDuelRules customDuelRules;
     /** 万法同源 · 技能克隆：本局冻结的子模式规则（默认 NONE）。 */
     private com.game.proto.SkillCloneRuleKind skillCloneRule = com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+    private List<Integer> clonedSkillIds = List.of();
     /** 模块 A/B：双方五行阵法 ID（0..5）、人宠相生合击本回合受益单位集合、五行幻境上下文与符印汇总。 */
     private int teamAFormationId;
     private int teamBFormationId;
     private final java.util.Set<Long> wuxingSynergyActorIds = new java.util.HashSet<>();
     private com.game.proto.WuxingTowerBattleContext towerContext;
     private final WuxingExpansionRules.TowerSigilTotals towerSigilTotals = new WuxingExpansionRules.TowerSigilTotals();
+    /** 控制递减：玩家 / 宝宝 actor_id → 窗口内中控次数与最近一次的回合。 */
+    private final Map<Long, ControlDiminish> controlDiminishByTarget = new HashMap<>();
+
+    private record ControlDiminish(int landedCount, int lastLandedRound) {
+    }
 
     /**
      * @param matchMode 请求里的 match_mode（uint32）；只有 4 / 5 算 PVE，其余一律非 PVE（{@code IsPveMatch}，{@code engine.cpp:1312-1315}）
@@ -115,6 +124,7 @@ final class BattleContext {
         this.classSkills = new ClassSkillCombat(data);
         this.configured = new ConfiguredBattle(this, new BuffEngine(this));
         this.encounter = new EncounterMechanics(this);
+        this.realm = new WuxingRealmBattle(this);
     }
 
     BattleData data() {
@@ -149,15 +159,22 @@ final class BattleContext {
         return skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
     }
 
-    boolean isSingleSkillCloneMode() {
-        return skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL;
+    /** 引擎定稿的克隆技能列表（同一个列表的引用，随定稿变化）。 */
+    void setClonedSkillIds(List<Integer> ids) {
+        this.clonedSkillIds = ids;
     }
 
-    int effectiveCooldownRounds(int rawCooldownRounds) {
-        if (isSingleSkillCloneMode() && rawCooldownRounds > BattleConstants.SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE) {
-            return BattleConstants.SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE;
-        }
-        return rawCooldownRounds;
+    /** 单技能克隆模式里被克隆的那一个：耗蓝减半、冷却压短只给它，附赠的回蓝技能不算（{@code IsEffectiveSingleClonedSkill}）。 */
+    boolean isEffectiveSingleClonedSkill(int skillTableId) {
+        return skillCloneRule == com.game.proto.SkillCloneRuleKind.SKILL_CLONE_SINGLE_SKILL
+                && !clonedSkillIds.isEmpty() && clonedSkillIds.getFirst() == skillTableId;
+    }
+
+    /** 公共技能出手后入库的冷却回合（{@code EffectiveConfiguredCooldownRounds}）。 */
+    int effectiveConfiguredCooldownRounds(SkillTable skill) {
+        int raw = skill.getCooldownRounds();
+        return raw > BattleConstants.SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE && isEffectiveSingleClonedSkill(skill.getId())
+                ? BattleConstants.SKILL_CLONE_SINGLE_MAX_COOLDOWN_STORE : raw;
     }
 
     void clearTeamFormations() {
@@ -182,9 +199,9 @@ final class BattleContext {
     }
 
     void setTeamFormationId(int teamIndex, int formationId) {
-        if (teamIndex == 0 && teamAFormationId == 0) {
+        if (teamIndex == 0) {
             teamAFormationId = formationId;
-        } else if (teamIndex == 1 && teamBFormationId == 0) {
+        } else if (teamIndex == 1) {
             teamBFormationId = formationId;
         }
     }
@@ -271,6 +288,48 @@ final class BattleContext {
                 || (actor != null && actor.teamIndex() == 0 && hasTrialVow(TrialJournalRules.VOW_BAN_CONTROL));
     }
 
+    /** 本技能的对人伤害百分比；打怪、查不到行、没填都是 1（{@code PvpSkillDamageFactor}）。 */
+    double pvpSkillDamageFactor(int skillTableId) {
+        if (pve) return 1.0;
+        int pct = data.skill(skillTableId).map(SkillTable::getPvpDamagePct).orElse(0);
+        return pct > 0 ? pct / 100.0 : 1.0;
+    }
+
+    /** 宝宝放本技能时，对人战里全部按公式算出的效果值的百分比（{@code PetPvpSkillValueFactor}）；人物恒为 1。 */
+    double petPvpSkillValueFactor(BattleUnit caster, int skillTableId) {
+        if (pve || !caster.isPet()) return 1.0;
+        int pct = data.skill(skillTableId).map(SkillTable::getPetPvpValuePct).orElse(0);
+        return pct > 0 ? pct / 100.0 : 1.0;
+    }
+
+    /** 眩晕、冰冻、昏睡、混乱中的单位自己出不了手：提交被拒、不等它、不计空闲（{@code IsActionLocked}）。 */
+    boolean isActionLocked(BattleUnit actor) {
+        return actorHasBuffOfType(actor, BattleConstants.BUFF_TYPE_STUN)
+                || actorHasBuffOfType(actor, BattleConstants.BUFF_TYPE_FREEZE)
+                || configured.hasState(actor, BattleEffect.FREEZE)
+                || configured.hasState(actor, BattleEffect.SLEEP)
+                || configured.hasState(actor, BattleEffect.CONFUSION);
+    }
+
+    /** 目标下一次中敌方行动控制的命中系数（{@code ControlDiminishFactor}）。 */
+    double controlDiminishFactor(BattleUnit target) {
+        ControlDiminish state = controlDiminishByTarget.get(target.actorId());
+        if (state == null || roundIndex - state.lastLandedRound() >= BattleConstants.CONTROL_DIMINISH_RESET_ROUNDS) {
+            return BattleConstants.CONTROL_DIMINISH_FACTORS[0];
+        }
+        return BattleConstants.CONTROL_DIMINISH_FACTORS[
+                Math.min(state.landedCount(), BattleConstants.CONTROL_DIMINISH_FACTORS.length - 1)];
+    }
+
+    /** 敌方行动控制真正落地后记一次；怪物不吃递减（{@code RecordControlLanded}）。 */
+    void recordControlLanded(BattleUnit target) {
+        if (target.isMonster()) return;
+        ControlDiminish state = controlDiminishByTarget.get(target.actorId());
+        boolean fresh = state == null
+                || roundIndex - state.lastLandedRound() >= BattleConstants.CONTROL_DIMINISH_RESET_ROUNDS;
+        controlDiminishByTarget.put(target.actorId(), new ControlDiminish(fresh ? 1 : state.landedCount() + 1, roundIndex));
+    }
+
     boolean isHardControlBuff(int buffTableId) {
         if (buffTableId == 0) {
             return false;
@@ -331,9 +390,13 @@ final class BattleContext {
         this.maxRounds = maxRounds;
     }
 
+    void setGuildWarFrenzyStartRound(int round) {
+        guildWarFrenzyStartRound = round;
+    }
+
     int escalationStartRound() {
         if (BattleConstants.isGuildWarMatchMode(matchMode)) {
-            return BattleConstants.GUILD_WAR_ESCALATION_START_ROUND;
+            return Integer.compareUnsigned(maxRounds, guildWarFrenzyStartRound) >= 0 ? guildWarFrenzyStartRound : 0;
         }
         if (!competitivePvp || Integer.compareUnsigned(maxRounds, BattleConstants.ESCALATION_MIN_ROUND_LIMIT) < 0) {
             return 0;
@@ -349,18 +412,19 @@ final class BattleContext {
         return roundIndex - start + 1;
     }
 
-    long escalationDamagePct() {
-        long step = BattleConstants.isGuildWarMatchMode(matchMode)
+    /** 每层的百分点：增伤与疗盾削减同幅（帮战 15，其余 10）。 */
+    int escalationStepPct() {
+        return BattleConstants.isGuildWarMatchMode(matchMode)
                 ? BattleConstants.GUILD_WAR_ESCALATION_STEP_PCT
                 : BattleConstants.ESCALATION_STEP_PCT;
-        return 100L + Integer.toUnsignedLong(escalationStacks()) * step;
+    }
+
+    long escalationDamagePct() {
+        return 100L + Integer.toUnsignedLong(escalationStacks()) * escalationStepPct();
     }
 
     long escalationSupportPct() {
-        long step = BattleConstants.isGuildWarMatchMode(matchMode)
-                ? BattleConstants.GUILD_WAR_ESCALATION_STEP_PCT
-                : BattleConstants.ESCALATION_STEP_PCT;
-        long penalty = Integer.toUnsignedLong(escalationStacks()) * step;
+        long penalty = Integer.toUnsignedLong(escalationStacks()) * escalationStepPct();
         return penalty >= 100L - BattleConstants.ESCALATION_SUPPORT_FLOOR_PCT
                 ? BattleConstants.ESCALATION_SUPPORT_FLOOR_PCT
                 : 100L - penalty;
@@ -399,26 +463,36 @@ final class BattleContext {
     }
 
     boolean hasAnyActiveShield(BattleUnit target) {
-        if (target == null) {
-            return false;
+        return target != null && shieldTotals(target).remaining() != 0L;
+    }
+
+    /**
+     * 身上还有余量的护盾合计。{@code capacity} 是各面护盾的上限之和，只在某一面被打碎时少掉它那一份，
+     * 所以「打之前减打之后」就是这一下打碎的护盾上限。
+     */
+    record ShieldTotals(long remaining, long capacity) {
+
+        private ShieldTotals plus(long moreRemaining, long moreCapacity) {
+            return moreRemaining == 0L ? this : new ShieldTotals(
+                    EquipmentCombatRules.addSaturated(remaining, moreRemaining),
+                    EquipmentCombatRules.addSaturated(capacity, moreCapacity));
         }
-        if (encounter.bossTrialKind() == BattleConstants.BOSS_TRIAL_KIND_BARRIER
-                && target.isBoss() && Long.compareUnsigned(encounter.bossBarrierShield(), 0L) > 0) {
-            return true;
+    }
+
+    /** 首领灵障、开局护盾与护盾类状态都算；法力护盾没有余量，不算（{@code ShieldTotalsOf}）。 */
+    ShieldTotals shieldTotals(BattleUnit target) {
+        ShieldTotals totals = new ShieldTotals(0L, 0L);
+        if (encounter.bossTrialKind() == BattleConstants.BOSS_TRIAL_KIND_BARRIER && target.isBoss()) {
+            totals = totals.plus(encounter.bossBarrierShield(), encounter.bossBarrierShieldCapacity());
         }
-        if (Long.compareUnsigned(target.tournamentEarthShield(), 0L) > 0) {
-            return true;
-        }
+        totals = totals.plus(target.tournamentEarthShield(), target.tournamentEarthShieldCapacity());
         for (var entry : target.state().getBuffsList()) {
-            if (entry.getRemainingCapacity() == 0L) {
-                continue;
-            }
             var row = data.buff(entry.getBuffTableId());
             if (row.isPresent() && row.get().getBattleOp() == BattleEffect.SHIELD) {
-                return true;
+                totals = totals.plus(entry.getRemainingCapacity(), entry.getSnapshotValue());
             }
         }
-        return false;
+        return totals;
     }
 
     long landedHeal(BattleUnit target, double rawHeal) {
@@ -436,6 +510,7 @@ final class BattleContext {
         long healed = landedHeal(target, rawHeal);
         if (healed != 0L) {
             target.setHealth(target.health() + healed);
+            realm.markEmpowered(target);
         }
         return healed;
     }
@@ -544,6 +619,7 @@ final class BattleContext {
     }
 
     // ---- 战斗原语 ----
+    // 倍率恰为 1 时直接返回 uint64 原值：先换 double 会丢高位整数精度。
 
     long effectivePhysicalAttack(BattleUnit actor) {
         double multiplier = classSkills.statMultiplier(actor, ClassSkillCombat.Stat.PHYSICAL_ATTACK, 0)
@@ -565,12 +641,14 @@ final class BattleContext {
     }
 
     long effectiveSpeed(BattleUnit actor) {
-        long base = effective(actor, actor.speed(), ClassSkillCombat.Stat.SPEED, BattleEffect.SPEED);
+        double multiplier = classSkills.statMultiplier(actor, ClassSkillCombat.Stat.SPEED, 0)
+                * Math.max(0.1, 1 + configured.modifier(actor, BattleEffect.SPEED));
+        // 阵法速度只加人物，宝宝与怪物按自身速度出手（第四轮）。
         int formSpeedPct = WuxingExpansionRules.formationOf(teamFormationId(actor.teamIndex())).speedBonusPct();
-        if (formSpeedPct > 0 && Long.compareUnsigned(base, 0L) > 0) {
-            base = Unsigned.fromDoubleSaturating(Math.floor(Unsigned.toDouble(base) * (100.0 + formSpeedPct) / 100.0));
+        if (formSpeedPct > 0 && actor.isPlayer()) {
+            multiplier *= (100.0 + formSpeedPct) / 100.0;
         }
-        return base;
+        return multiplier == 1 ? actor.speed() : ClassSkillRules.floorRatio(actor.speed(), multiplier);
     }
 
     void snapshotRoundStartSpeeds() {
@@ -607,11 +685,6 @@ final class BattleContext {
         return 1.0 - Math.clamp(received, 0.0, 1.0);
     }
 
-    private long effective(BattleUnit actor, long base, ClassSkillCombat.Stat stat, int modifier) {
-        double multiplier = classSkills.statMultiplier(actor, stat, 0) * Math.max(0.1, 1 + configured.modifier(actor, modifier));
-        return multiplier == 1 ? base : ClassSkillRules.floorRatio(base, multiplier);
-    }
-
     double outgoingHealBonus(BattleUnit actor, com.game.proto.SupportEffectBreakdown.Builder sources) {
         return classSkills.outgoingHealBonus(actor,sources);
     }
@@ -619,7 +692,7 @@ final class BattleContext {
     double outgoingHealBonus(BattleUnit actor) { return classSkills.outgoingHealBonus(actor); }
 
     double classSkillHealAmount(BattleUnit caster, SkillTable skill, int rank, BattleUnit target) {
-        return classSkills.healAmount(caster, skill, rank, target);
+        return classSkills.healAmount(caster, effectiveMagicAttack(caster), skill, rank, target);
     }
 
     /**
@@ -638,7 +711,7 @@ final class BattleContext {
      * <ol>
      *   <li>暴击率 = clamp((基础 + 对应伤害类型装备加成) / 100, 0, 1)，加法按 uint64 饱和；</li>
      *   <li>与实时侧共用的暴击前伤害，目标基础抗性叠加对应装备抗性，护甲 / 职业增减益后的有效防御 / 抗性共用 60% 减伤封顶；</li>
-     *   <li>非 PVE 先乘 0.3；</li>
+     *   <li>非 PVE 先乘 {@link BattleConstants#PVP_DAMAGE_SCALE}；</li>
      *   <li>暴击率 &gt; 0 时掷一次 Rand01（R4），严格小于即暴击 ×2；暴击率为 0 不耗随机数；</li>
      *   <li>{@code std::max(d, 0.0)}，即 {@code d < 0.0 ? 0.0 : d}（NaN 原样）。</li>
      * </ol>
@@ -733,9 +806,11 @@ final class BattleContext {
                 attackerBonusPct += towerSigilTotals.shieldBreakBonusPct;
             }
         }
+        attackerBonusPct += realm.damageBonusPct(caster, target);
         if (attackerBonusPct > 0) {
             damage *= (100.0 + attackerBonusPct) / 100.0;
         }
+        damage += Unsigned.toDouble(realm.shieldStrikeBonus(caster));
         int defenderReducePct = WuxingExpansionRules.formationOf(dstFormId).damageTakenReducePct();
         if (hasTowerContext() && target.teamIndex() == 0) {
             defenderReducePct += towerSigilTotals.damageTakenReducePct;
@@ -760,6 +835,7 @@ final class BattleContext {
         if (hasTowerContext() && caster.teamIndex() == 0 && towerSigilTotals.critPct > 0) {
             critRate = EquipmentCombatRules.addSaturated(critRate, towerSigilTotals.critPct);
         }
+        critRate = EquipmentCombatRules.addSaturated(critRate, realm.critBonusPct(caster));
         double critChance = Unsigned.toDouble(critRate) / 100.0;
         var equipment = caster.state().getEquipmentEffects();
         critChance += (damageType == CombatDamageRules.PHYSICAL_DAMAGE ? equipment.getPhysicalCritBps()

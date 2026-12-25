@@ -29,7 +29,7 @@ import org.springframework.core.io.ClassPathResource;
 @EnabledIfSystemProperty(named = "game.it.mysql", matches = ".+")
 class NamespaceMysqlDatabaseIntegrationTest {
 
-    private static final String YAML_BASE = "jdbc:mysql://127.0.0.1:3306";
+    private static final String YAML_BASE = "jdbc:mysql://127.0.0.1:4000";
     private static final String USER = System.getProperty("game.it.mysql.user", "root");
     private static final String PASSWORD = System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", "");
     private static final String HINT = "--expect-database <库名>";
@@ -60,7 +60,7 @@ class NamespaceMysqlDatabaseIntegrationTest {
         assertThat(namespacedUrl.toLowerCase(Locale.ROOT)).doesNotContain("createdatabaseifnotexist");
 
         String root = System.getProperty("game.it.mysql");
-        var options = AuthoritySqlFixture.Options.fromEnvironment(root, USER, PASSWORD, "namespace", true, List.of(1));
+        var options = AuthoritySqlFixture.Options.fromEnvironment(root, USER, PASSWORD, "namespace", true);
         // 保留 YAML 的库名与全部连接参数；只替换固定的主机端口段，不能由 fixture 重新拼一份被测 URL。
         String url = root.replaceAll("/$", "") + namespacedUrl.substring(YAML_BASE.length());
         // 正式 authority 发布需要 HOME 基表；沿用 fixture 的固定源装配，不复制一份临时 player DDL。

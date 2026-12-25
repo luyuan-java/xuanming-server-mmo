@@ -102,6 +102,32 @@ final class GuildWarMatchStartTest {
         assertThat(plan.aiDefenderSnapshots().get(0).getAiControlled()).isTrue();
     }
 
+    /** 无主灵脉、敌帮没登记守旗阵：守方由副本模板出镇守使怪物，照样开得了；其余不合法的组合照旧拒。 */
+    @Test
+    void 攻旗局没有守旗快照照样开战而混进真人守方要拒() {
+        var siege = StartGuildWarBattleRequest.newBuilder()
+                .setMatchMode(MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE)
+                .setBattleConfigId(2)
+                .addAttackerPlayerIds(ATK)
+                .setActivityContext(warContext())
+                .build();
+        assertThat(service.startGuildWar(siege, Deadline.after(3_000)).getBattleId()).isNotZero();
+        assertThat(gather.plans).singleElement().satisfies(plan -> assertThat(plan.aiDefenderSnapshots()).isEmpty());
+
+        var guard = BattlePlayerSnapshot.newBuilder().setPlayerId(900_001L).build();
+        for (var bad : java.util.List.of(
+                siege.toBuilder().addDefenderPlayerIds(DEF).build(),
+                siege.toBuilder().addAiDefenderSnapshots(guard).addAiDefenderSnapshots(guard).build(),
+                siege.toBuilder().addAiDefenderSnapshots(BattlePlayerSnapshot.getDefaultInstance()).build(),
+                siege.toBuilder().setMatchMode(MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE).addDefenderPlayerIds(DEF).addAiDefenderSnapshots(guard).build(),
+                siege.toBuilder().setActivityContext(warContext().toBuilder().setGuildWar(
+                        warContext().getGuildWar().toBuilder().setAttackerGuildId(0))).build())) {
+            assertThat(service.startGuildWar(bad, Deadline.after(3_000)).getReject())
+                    .isEqualTo(ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT);
+        }
+        assertThat(gather.plans).hasSize(1);
+    }
+
     @Test
     void startGuildWarConflictReturnsOffenderBattleIdForSpectate() {
         players.inBattle(DEF, 777_888L);

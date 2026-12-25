@@ -39,7 +39,7 @@
 com.game.contract.check.persist.PersistentSchemaTool append --message-class com.game.player.store.state.PlayerState --directory game-player-store/src/test/resources/persistent-schema --genesis <固定初代摘要> --head <当前尾代摘要> --allow-additions <与门禁相同的消息全名列表>
 ```
 
-审查新代后更新测试里的尾代摘要和预期世代；首代摘要不变。工具使用 `CREATE_NEW`，不覆盖任何旧代，不在缺失台账时自动初始化。`check` 不写文件；`prefix` 可核对可信 Git 基线与候选的历史前缀。
+审查新代后更新测试里的尾代摘要和预期世代；首代摘要不变。工具使用 `CREATE_NEW`，不覆盖任何旧代，不在缺失台账时自动初始化。`check` 不写文件；`prefix` 核对 Git 基线与候选的历史前缀，2026-12-25 起由 `ci.yml` 的 `compat` job 对合并基点执行（`deploy/ci/compat-check.sh`）。
 
 这些摘要检测误改，不是签名；若代码、锚和全部台账一起被改，仍依赖可信 Git 审查。没有新增运行时 SQL schema 世代围栏，也不据此宣称任意混版本写入或跨存储强一致已经解决。
 

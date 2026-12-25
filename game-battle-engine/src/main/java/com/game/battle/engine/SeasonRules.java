@@ -27,14 +27,6 @@ public final class SeasonRules {
                              int maxHealthBpsCap, int defenseBpsCap, int catchupCurrencyType,
                              long catchupPricePerPoint, int defaultSealId,
                              int cycleOrder, int cycleDurationDays) {
-        public RuleParams(int seasonId, long startsAtMs, long endsAtMs, boolean enabled,
-                          int sealMaxPoints, int pveWinPoints, int pvpWinPoints, int pvpOtherPoints,
-                          int maxHealthBpsCap, int defenseBpsCap, int catchupCurrencyType,
-                          long catchupPricePerPoint, int defaultSealId) {
-            this(seasonId, startsAtMs, endsAtMs, enabled, sealMaxPoints, pveWinPoints, pvpWinPoints,
-                    pvpOtherPoints, maxHealthBpsCap, defenseBpsCap, catchupCurrencyType,
-                    catchupPricePerPoint, defaultSealId, 0, 0);
-        }
     }
 
     public record ResolvedSeason(boolean active, boolean invalidConfig, int seasonId, int seasonTerm,
@@ -150,7 +142,6 @@ public final class SeasonRules {
     public static final int RESONANCE_EVENT_DEFEND_SHIELD_BOOST = 108;
 
     /** V3 兼容别名。 */
-    public static final int SEASON_1_ID = 1;
     public static final int SEAL_POZHEN_RUIYIN = 101;
     public static final int SEAL_POZHEN_XUANYIN = 102;
     public static final int SEAL_GUZHEN_SHOUYIN = 103;
@@ -159,9 +150,6 @@ public final class SeasonRules {
     public static final int SKILL_POZHEN_LINGLEI = 15002;
     public static final int SKILL_GUZHEN_LINGZHANG = 15003;
     public static final int SKILL_POZHEN_XUSHI = 15004;
-    public static final int RESONANCE_SHARP_SHATTER_MANA_REFUND_PCT = 30;
-    public static final int RESONANCE_MYSTIC_DEBUFF_BONUS_ROUNDS = 1;
-    public static final int RESONANCE_GUARD_SHIELD_BONUS_PCT = 10;
 
     /** 向上取整百分比返蓝（溢出安全），与 C++ {@code seasonrules::ComputeManaPctCeil} 逐位一致。 */
     public static long computeManaPctCeil(long paidMana, int pct) {
@@ -184,14 +172,6 @@ public final class SeasonRules {
         long q = Long.divideUnsigned(baseCost, 100L);
         long r = Long.remainderUnsigned(baseCost, 100L);
         return q * keepPct + Long.divideUnsigned(r * keepPct, 100L);
-    }
-
-    public static long resonanceSharpManaRefund(long paidMana) {
-        return computeManaPctCeil(paidMana, RESONANCE_SHARP_SHATTER_MANA_REFUND_PCT);
-    }
-
-    public static long resonanceHalfManaCost(long baseCost) {
-        return computeManaDiscounted(baseCost, 50);
     }
 
     /** 校验表驱动共鸣原语与硬上限；resonanceKind == 0 支持热更一键紧急关闭。 */

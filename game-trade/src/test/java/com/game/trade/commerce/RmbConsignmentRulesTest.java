@@ -36,6 +36,27 @@ class RmbConsignmentRulesTest {
         var character = TradeCommerceWorkflow.newBuilder().setStage("rmb_confirm");
         CommerceRules.plan(row(), character, 1000, policy); assertEquals(0, character.getLegsCount());
     }
+    @Test void 补发没到账与退回没到账都转人工_还能再补发_不直接退款也不吞掉原因() {
+        var w = escrow(); var r = row(); CommerceRules.plan(r, w, 1000, policy);
+        w.getLegsBuilder(0).setOutcome(2); w.setStage("rmb_deliver"); CommerceRules.plan(r, w, 1001, policy);
+        // 买家那份只到了一部分，人工补发缺口
+        var missing = w.getLegs(1).toBuilder().setRole("rmb_credit#2").setOutcome(3).build();
+        w.getLegsBuilder(1).setOutcome(CommerceRules.OUTCOME_PARTIAL).setSupersededBy("rmb_credit#2"); w.addLegs(missing);
+        CommerceRules.plan(r, w, 1002, policy);
+        assertEquals("manual", w.getStage()); assertEquals(CommerceRules.MANUAL, r.getStatus());
+        assertEquals(CommerceRules.MANUAL_REASON_FINAL_CREDIT, w.getQuarantine().getReason());
+        assertTrue(ManualContractPlanner.reissuable(w.getQuarantine()));
+        w.setStage("rmb_deliver"); w.getLegsBuilder(2).setOutcome(2); CommerceRules.plan(r, w, 1003, policy);
+        assertEquals("rmb_receipt", w.getStage());
+
+        var back = escrow().setCancelRequested(true); var backRow = row();
+        CommerceRules.plan(backRow, back, 1000, policy); back.getLegsBuilder(0).setOutcome(2);
+        CommerceRules.plan(backRow, back, 1001, policy); back.getLegsBuilder(1).setOutcome(3);
+        CommerceRules.plan(backRow, back, 1002, policy);
+        assertEquals(CommerceRules.MANUAL, backRow.getStatus());
+        assertEquals(CommerceRules.MANUAL_REASON_RMB_RETURN, back.getQuarantine().getReason());
+        assertTrue(ManualContractPlanner.reissuable(back.getQuarantine()));
+    }
     @Test void 未付款订单和提现DTO可含未设置provider字段_数值冒充字符串拒绝() throws Exception {
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
         var value = RmbConsignmentClient.withdrawal(json.readTree("{\"withdrawalId\":\"a\",\"amountFen\":1,\"state\":\"REQUESTED\",\"channel\":null,\"transactionId\":null}"));

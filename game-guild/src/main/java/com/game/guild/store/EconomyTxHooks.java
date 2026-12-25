@@ -22,6 +22,11 @@ public final class EconomyTxHooks implements GuildTxHooks {
         JdbcEconomyStore.accelerateDonationDeadlines(tx, guildId, playerIds, nowMs);
     }
 
+    @Override
+    public void accelerateDeadlinesOnDisband(GuildJdbc tx, long guildId, List<Long> memberIds, long nowMs) throws SQLException {
+        JdbcEconomyStore.accelerateDeadlinesOnDisband(tx, guildId, memberIds, nowMs);
+    }
+
     /** G锁已由解散持有；候选读关闭后按主键顺序点删，不引入范围删除的锁序不确定性。 */
     @Override
     public void deleteGuildActivityProgress(GuildJdbc tx, long guildId) throws SQLException {

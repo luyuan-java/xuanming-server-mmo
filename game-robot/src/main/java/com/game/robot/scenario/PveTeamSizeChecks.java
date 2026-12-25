@@ -8,7 +8,6 @@ import java.util.UUID;
 
 /** PVE人数档的客户端判据；拒绝、撤销墓碑与实际战场人数分别验证，不以无推送代替SQL撤销证明。 */
 final class PveTeamSizeChecks {
-    static final String OVER_LIMIT_TEXT = "该副本不支持这个队伍人数";
     private PveTeamSizeChecks() {}
 
     static JoinQueueRequest request(long player, int size, String request, String plan) {
@@ -21,8 +20,8 @@ final class PveTeamSizeChecks {
     }
     static String overLimitProblem(JoinQueueResponse response) {
         return response.getErrorCode() == BattleSmokeChecks.TIP_MODE_NOT_OPEN && response.getErrorMessage().getId() == BattleSmokeChecks.TIP_MODE_NOT_OPEN
-                && response.getErrorMessage().getParametersList().equals(List.of(OVER_LIMIT_TEXT)) && response.getQueueTicket().isEmpty()
-                ? "" : "人数超限必须回16002及准确文案且不发票：" + BattleSmokeChecks.describe(response);
+                && response.getErrorMessage().getParametersCount() == 0 && response.getQueueTicket().isEmpty()
+                ? "" : "人数超限必须只回16002且不发票：" + BattleSmokeChecks.describe(response);
     }
     static String cancelledProblem(GetQueueStatusResponse response) {
         return response.getState() == QueueState.QUEUE_STATE_NOT_QUEUED && response.getRequestCancelled()

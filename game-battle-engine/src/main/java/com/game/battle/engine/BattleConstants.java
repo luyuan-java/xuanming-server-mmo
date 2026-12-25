@@ -14,10 +14,19 @@ public final class BattleConstants {
 
     // ---- 时间 → 回合换算 ----
 
-    /** 一回合等效的挂钟毫秒数：rounds = max(1, ceil(ms / 6000))（{@code constants.h:15}）。 */
+    /** 一回合等效的挂钟毫秒数：rounds = max(1, ceil(ms / 6000))（{@code constants.h:17}）；不是手动回合的等待时长。 */
     public static final long ROUND_DURATION_MS = 6000;
+    /** 收集指令阶段的上限（25 秒，对齐 C++ {@code kActionTimeoutMs}），与技能 / buff 的时间换算无关。 */
+    public static final long ACTION_TIMEOUT_MS = 25_000;
     /** 首领试炼手动行动收集窗口（18 秒，对齐 C++ {@code kBossTrialActionTimeoutMs}）。 */
     public static final long BOSS_TRIAL_ACTION_TIMEOUT_MS = 18_000;
+    /**
+     * 「本回合战斗」阶段的长度 = 出手次数（{@link TurnBattleEngine#lastActedCount()}）× 本值；客户端把这段时间平均分给每次出手来播
+     * （对齐 C++ {@code kFightMsPerAct}）。
+     */
+    public static final long FIGHT_MS_PER_ACT = 1500;
+    /** 「回合结束」阶段：看清血量、播中毒流血这类回合末结算，之后才开始收集下一回合的指令（对齐 C++ {@code kRoundEndMs}）。 */
+    public static final long ROUND_END_MS = 3000;
     /** 论剑 V3 战前 15 秒明牌变阵窗口（毫秒与秒，对齐 C++ {@code kTacticalPrepTimeoutMs}）。 */
     public static final long TACTICAL_PREP_TIMEOUT_MS = 15_000;
     public static final int TACTICAL_PREP_DURATION_SECONDS = 15;
@@ -175,6 +184,33 @@ public final class BattleConstants {
     public static final long BOSS_DRUMMER_DEATH_SHOCK_PCT = 4L;
     public static final long BOSS_DUAL_GUARD_HP_KEEP_PCT = 75L;
 
+    /** 困难档首领试炼在入场等级缩放之上再乘的气血 / 力量百分比（{@code kBossTrialHardHealthPct} / {@code kBossTrialHardStrengthPct}）。 */
+    public static final int BOSS_TRIAL_HARD_HEALTH_PCT = 135;
+    public static final int BOSS_TRIAL_HARD_STRENGTH_PCT = 120;
+    /**
+     * 怪物按入场等级缩放的锚点 {等级, 气血 %, 力量 %}（{@code kEntryLevelScales}）：只作用于
+     * {@code Dungeon.scale_by_entry_level = 1} 的副本，Monster 表的数值是 15 级普通档的基准。
+     */
+    private static final int[][] ENTRY_LEVEL_SCALES = {
+            {1, 5, 8}, {5, 30, 30}, {9, 50, 54}, {10, 70, 70}, {15, 100, 100},
+            {20, 143, 130}, {30, 221, 190}, {45, 343, 275}, {60, 473, 370}, {85, 680, 520}};
+
+    /** 锚点间整数线性插值；低于首个锚点按首个算，高于末个锚点按末个算（{@code EntryLevelScalePct}）。 */
+    public static int entryLevelScalePct(int level, boolean health) {
+        int column = health ? 1 : 2;
+        if (Integer.compareUnsigned(level, ENTRY_LEVEL_SCALES[0][0]) <= 0) {
+            return ENTRY_LEVEL_SCALES[0][column];
+        }
+        for (int i = 1; i < ENTRY_LEVEL_SCALES.length; i++) {
+            int[] lo = ENTRY_LEVEL_SCALES[i - 1];
+            int[] hi = ENTRY_LEVEL_SCALES[i];
+            if (Integer.compareUnsigned(level, hi[0]) <= 0) {
+                return lo[column] + (hi[column] - lo[column]) * (level - lo[0]) / (hi[0] - lo[0]);
+            }
+        }
+        return ENTRY_LEVEL_SCALES[ENTRY_LEVEL_SCALES.length - 1][column];
+    }
+
     public static final int BOSS_MECHANIC_CLEAVE_PARRY_EXPOSE = 1;
     public static final int BOSS_MECHANIC_HEAL_BACKLASH = 2;
     public static final int BOSS_MECHANIC_STANCE_BREAK = 3;
@@ -207,10 +243,12 @@ public final class BattleConstants {
 
     /** 正式论剑排位未显式配 round_limit 时的默认逻辑回合上限。 */
     public static final int RANKED_DEFAULT_MAX_ROUNDS = 20;
-    /** 帮会全天帮战 V2 默认逻辑回合上限与第 12 回合「决胜煞气」标尺（镜像 turn_battle_constants.h）。 */
+    /**
+     * 帮会全天帮战 V2：20 回合打满判平；「决胜煞气」每层增伤 +15%、疗盾 -15%，第几回合起由 {@code GuildWarRule.frenzy_start_round} 定，
+     * 开战时冻结进 {@code GuildWarBattleContext}（镜像 turn_battle_constants.h）。
+     */
     public static final int GUILD_WAR_DEFAULT_MAX_ROUNDS = 20;
-    public static final int GUILD_WAR_ESCALATION_START_ROUND = 12;
-    public static final long GUILD_WAR_ESCALATION_STEP_PCT = 15L;
+    public static final int GUILD_WAR_ESCALATION_STEP_PCT = 15;
     /** 物法易势 5V5 默认逻辑回合上限与强势增伤分数（×115/100）。 */
     public static final int POLARITY_DEFAULT_MAX_ROUNDS = 16;
     public static final long POLARITY_DAMAGE_NUM = 115L;
@@ -225,7 +263,7 @@ public final class BattleConstants {
     public static final int ESCALATION_MIN_ROUND_LIMIT = 10;
     public static final int ESCALATION_TAIL_ROUNDS = 7;
     /** 战意渐盛每层伤害 +10%、治疗与新护盾 -10%（最低保留 20%）。 */
-    public static final long ESCALATION_STEP_PCT = 10L;
+    public static final int ESCALATION_STEP_PCT = 10;
     public static final long ESCALATION_SUPPORT_FLOOR_PCT = 20L;
     /** PVP 投降第 5 回合解锁、否决冷却 3 回合、超时冷却 2 回合、连续 2 回合未手动挂机不计入表决门槛。 */
     public static final int PVP_SURRENDER_UNLOCK_ROUND = 5;
@@ -233,21 +271,12 @@ public final class BattleConstants {
     public static final int PVP_SURRENDER_EXPIRE_COOLDOWN_ROUNDS = 2;
     public static final int PVP_SURRENDER_IDLE_EXCLUDE_ROUNDS = 2;
 
-    // ---- 队伍上限与自动战斗 ----
+    // ---- 队伍上限 ----
 
     /** 每队玩家数上限；只统计 {@code team_index <= 1} 的快照，宝宝不计（{@code constants.h:30}）。 */
     public static final int MAX_BATTLE_TEAM_SIZE = 5;
-    /** 全自动房间的回合推进间隔下限；开局或不超过八个出手单位仍是 2 秒。 */
-    public static final long AUTO_ROUND_INTERVAL_MS = 2000;
-    /** 为上一回合每个出手单位预留的客户端演出毫秒数（批次 6.6）。 */
-    public static final long AUTO_ROUND_PER_ACTOR_MS = 250;
     /** PVE 按人数放大后的怪物上限，和客户端每侧十个阵位一致。 */
     public static final int MAX_SCALED_PVE_MONSTERS = 10;
-
-    /** 只按上一回合排定的出手序计数；手动回合仍用 {@link #ROUND_DURATION_MS}。 */
-    public static long autoRoundIntervalMsFor(int actedActorCount) {
-        return Math.max(AUTO_ROUND_INTERVAL_MS, actedActorCount * AUTO_ROUND_PER_ACTOR_MS);
-    }
 
     // ---- 技能类型位号（SkillTable.skill_type 存的是位号，不是掩码；SkillPermission.skill_type 按位号平铺） ----
 
@@ -268,11 +297,13 @@ public final class BattleConstants {
 
     public static final int BUFF_TYPE_STUN = 30;
     public static final int BUFF_TYPE_SILENCE = 31;
-    /** 引擎从不引用（基线无效果，规格 §11.1 第 5 条）。 */
+    /** 无敌：直接伤害、中毒与灼烧都归零。 */
     public static final int BUFF_TYPE_INVINCIBILITY = 32;
     /** 引擎从不引用（基线无效果，规格 §11.1 第 5 条）。 */
     public static final int BUFF_TYPE_IMMUNITY = 34;
     public static final int BUFF_TYPE_DISPEL = 35;
+    /** 下一次普攻：附伤与子效果在下次普攻首段落血前触发，触发后移除。 */
+    public static final int BUFF_TYPE_NEXT_BASIC_ATTACK = 36;
     public static final int BUFF_TYPE_HEALTH_REGENERATION = 40;
     /** 引擎从不引用（基线无效果，规格 §11.1 第 5 条）。 */
     public static final int BUFF_TYPE_MANA_REGENERATION = 41;
@@ -295,16 +326,32 @@ public final class BattleConstants {
     public static final int COMBO_DAMAGE_PERCENT = 50;
     public static final int REFLECT_DAMAGE_PERCENT = 50;
     public static final double CRITICAL_DAMAGE_MULTIPLIER = 2.0;
-    /** 非 PVE 对局里直接伤害（普攻 / 技能）再乘的系数；周期伤害不乘（{@code constants.h:84}）。 */
-    public static final double PVP_DAMAGE_SCALE = 0.3;
+    /**
+     * 非 PVE 对局里直接伤害（普攻 / 技能）再乘的系数（{@code kPvpDamageScale}，第四轮 0.3 → 0.25）。
+     * 持续伤害只有按攻击等属性折算的（{@code Buff.value_basis} 非 0）乘它，表里写死的固定值不乘。
+     */
+    public static final double PVP_DAMAGE_SCALE = 0.25;
+    /**
+     * 对人战行动控制（状态 1..6）的目标上限：缺省 1 个，每侧都有 3 名及以上玩家时 2 个；打怪不限
+     * （{@code kPvpActionControlTargetCap} / {@code kPvpTeamActionControlTargetCap} / {@code kPvpTeamActionControlMinPlayersPerSide}）。
+     */
+    public static final int PVP_ACTION_CONTROL_TARGET_CAP = 1;
+    public static final int PVP_TEAM_ACTION_CONTROL_TARGET_CAP = 2;
+    public static final int PVP_TEAM_ACTION_CONTROL_MIN_PLAYERS_PER_SIDE = 3;
+    /** 对人战行动控制的命中系数，乘在 5%~85% 夹取之后（{@code kPvpActionControlChanceFactor}）；打怪不乘。 */
+    public static final double PVP_ACTION_CONTROL_CHANCE_FACTOR = 0.8;
+    /**
+     * 控制递减：同一玩家 / 宝宝再中敌方行动控制（六种算一类）时的命中系数，第 4 次起免疫；距上次中控满 3 回合清零。
+     * 怪物不吃递减，中毒不算（{@code kControlDiminishFactors} / {@code kControlDiminishResetRounds}）。
+     */
+    static final double[] CONTROL_DIMINISH_FACTORS = {1.0, 0.5, 0.25, 0.0};
+    public static final int CONTROL_DIMINISH_RESET_ROUNDS = 3;
     /** 逃跑基础成功率（{@code constants.h:89}）。 */
     public static final double FLEE_BASE_CHANCE = 0.5;
     /** 逃跑速度差系数；照 C++ 原式书写，值为 {@code 8.333333333333334E-4}（{@code constants.h:90}）。 */
     public static final double FLEE_SPEED_FACTOR = 0.01 / 12.0;
     public static final double FLEE_MIN_CHANCE = 0.05;
     public static final double FLEE_MAX_CHANCE = 0.95;
-    /** 掉落概率分母：drop_rate 是万分比整数（{@code constants.h:99}）。 */
-    public static final int DROP_RATE_DENOMINATOR = 10000;
     /** PVP 每人每场道具使用上限；PVE 不限（{@code constants.h:104}）。 */
     public static final int MAX_ITEM_USES_PER_BATTLE_PVP = 5;
     /** 子 buff 递归深度上限：判定是 {@code depth > 8}，深度 0..8 共 9 层都生效（{@code constants.h:107}）。 */

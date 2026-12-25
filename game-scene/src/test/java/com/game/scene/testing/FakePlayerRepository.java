@@ -3,6 +3,7 @@ package com.game.scene.testing;
 import com.game.player.store.PlayerStore.HandOffMode;
 import com.game.proto.common.base.RoleAdmissionIdentity;
 import com.game.common.player.SceneAdmissionAuthority;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.world.PlayerData;
 import com.game.scene.world.PlayerRepository;
 import com.game.scene.world.PlayerSave;
@@ -98,6 +99,12 @@ public final class FakePlayerRepository implements PlayerRepository {
             return;
         }
         String newKey = com.game.player.store.PlayerStore.nameKey(newName);
+        if (!existing.name().isEmpty() && com.game.player.store.PlayerStore.nameKey(existing.name()).equals(newKey)) {
+            onDone.accept(new com.game.player.store.PlayerStore.RenameOutcome(
+                    com.game.player.store.PlayerStore.RenameStatus.SAME_NAME, existing.name(), existing.renamedMs(),
+                    cooldownMs > 0 && existing.renamedMs() > 0 ? existing.renamedMs() + cooldownMs : 0L));
+            return;
+        }
         for (PlayerData other : rows.values()) {
             if (other.playerId() != playerId && !other.name().isEmpty()
                     && com.game.player.store.PlayerStore.nameKey(other.name()).equals(newKey)) {
@@ -115,6 +122,7 @@ public final class FakePlayerRepository implements PlayerRepository {
                 cooldownMs > 0 ? now + cooldownMs : 0L));
     }
     private final List<PlayerSave> saves = new ArrayList<>();
+    private final List<SaveAudit> audits = new ArrayList<>();
     private final List<Release> releases = new ArrayList<>();
     private record FinalKey(long player,long epoch) { }
     public record OriginalLoad(RoleAdmissionIdentity admission, String account) { }
@@ -151,10 +159,11 @@ public final class FakePlayerRepository implements PlayerRepository {
     public void load(long playerId,long expectedEpoch,Consumer<LoadResult> onLoaded) {
         if(closedEpochs.contains(new FinalKey(playerId,expectedEpoch))) {
             loads.add(new PendingLoad(playerId,ignored->onLoaded.accept(new LoadResult.NotFound())));
-        } else load(playerId,onLoaded);
+        } else loads.add(new PendingLoad(playerId,onLoaded));
     }
     @Override
-    public void saveFinal(PlayerSave save,Consumer<FinalSaveRegistration> onRegistration) {
+    public void saveFinal(PlayerSave save,SaveAudit audit,Consumer<FinalSaveRegistration> onRegistration) {
+        audits.add(audit);
         saves.add(save);closedEpochs.add(new FinalKey(save.playerId(),save.ownerEpoch()));
         com.game.player.store.PlayerRow row=new com.game.player.store.PlayerRow();
         row.setPlayerId(save.playerId());row.setOwnerEpoch(save.ownerEpoch());row.setLevel(save.level());
@@ -163,17 +172,6 @@ public final class FakePlayerRepository implements PlayerRepository {
         var receipt=new FinalSaveReceipt(save.playerId(),save.ownerEpoch(),1,"fake-sql",digest);
         if(autoFinalRegistration)onRegistration.accept(new FinalSaveRegistration.Durable(receipt,true));
         else finalRegistrations.add(new PendingFinal(save,receipt,onRegistration));
-    }
-
-
-    @Override
-    public void load(long playerId, Consumer<LoadResult> onLoaded) {
-        loads.add(new PendingLoad(playerId, onLoaded));
-    }
-
-    @Override
-    public void save(PlayerSave save) {
-        saves.add(save);
     }
 
     @Override
@@ -206,7 +204,8 @@ public final class FakePlayerRepository implements PlayerRepository {
     }
 
     @Override
-    public void saveProgress(PlayerSave save, Consumer<ProgressResult> onDone) {
+    public void saveProgress(PlayerSave save, SaveAudit audit, Consumer<ProgressResult> onDone) {
+        audits.add(audit);
         progress.add(new PendingProgress(save, onDone));
     }
 
@@ -246,7 +245,8 @@ public final class FakePlayerRepository implements PlayerRepository {
     private final Deque<PendingProbe> probes = new ArrayDeque<>();
 
     @Override
-    public void handOff(PlayerSave frozen, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
+    public void handOff(PlayerSave frozen, SaveAudit audit, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
+        audits.add(audit);
         handOffs.add(new PendingHandOff(frozen, Objects.requireNonNull(mode, "mode"), onDone));
     }
 
@@ -290,6 +290,20 @@ public final class FakePlayerRepository implements PlayerRepository {
         rows.put(data.playerId(), data);
     }
 
+    /** login 夺到新的一代：库里就是上一代最后写回的样子，只换代号。 */
+    public void claim(long playerId, long newEpoch) {
+        PlayerSave last = saves.stream().filter(save -> save.playerId() == playerId).reduce((earlier, later) -> later).orElseThrow();
+        PlayerData row = rows.get(playerId);
+        put(new PlayerData(playerId, newEpoch, row.classId(), row.gender(),
+                last.appearanceId().isEmpty() ? row.appearanceId() : last.appearanceId(), last.level(), last.sceneConfigId(),
+                last.position(), last.state(), row.name(), row.renamedMs(), last.afkPassExpiresAt(), last.afkPassLastReqId()));
+    }
+
+    /** 库里此刻的那一行（改名直接改它；存盘只进 {@link #saves()}，不回写）。 */
+    public PlayerData row(long playerId) {
+        return rows.get(playerId);
+    }
+
     /** 新号：从未进过场景、坐标 (0,0,0)、等级 1，职业 3 / 性别 1 / 外观 look-{id}。 */
     public PlayerData putNewPlayer(long playerId, long ownerEpoch) {
         PlayerData data = new PlayerData(playerId, ownerEpoch, 3, 1, "look-" + playerId, 1, 0, Vec3.ORIGIN);
@@ -324,6 +338,11 @@ public final class FakePlayerRepository implements PlayerRepository {
 
     public int pendingLoads() {
         return loads.size();
+    }
+
+    /** 在线存盘、最终存档、交出各带走的审计记录，按提交先后。 */
+    public List<SaveAudit> audits() {
+        return audits;
     }
 
     public List<PlayerSave> saves() {

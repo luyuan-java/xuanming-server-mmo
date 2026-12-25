@@ -18,17 +18,22 @@ spring:
     timeout-per-shutdown-phase: 20s
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: "${GAME_MYSQL_URL:jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED'}"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',innodb_lock_wait_timeout=1"
     username: ${GAME_MYSQL_USER:${MMORPG_SQL_USERNAME:root}}
     password: ${GAME_MYSQL_PASSWORD:${MMORPG_SQL_PASSWORD:}}
+    druid:
+      # 池满时最多等这么久；Druid 缺省是一直等
+      max-wait: 3000
 
 game:
   redis:
     address: redis://127.0.0.1:6379
     database: 12
   dubbo:
+    login-url: tri://127.0.0.1:20881
     mail-url: tri://127.0.0.1:20916
     match-url: tri://127.0.0.1:20888
+    rank-url: tri://127.0.0.1:20917
   gm:
     gateway-url: http://127.0.0.1:18106
     gateway-admin-key: ${GAME_ADMIN_TOKEN:}
@@ -37,7 +42,23 @@ game:
     match-ops-enabled: false
     player-commands-enabled: false
     call-budget-ms: 5000
-    auto-init-schema: true
+    # 运维命令的下游：地址留空、开关不开或密钥没配，那条通道就是关的。密钥走 GAME_MALL_ADMIN_SECRET、GAME_INBOX_ADMIN_TOKEN、
+    # GAME_TRADE_MANUAL_SECRET、RANK_PRODUCER_SECRET_ADMIN；运营数据（回收、回档）用上面的 gateway-url 与口令；
+    # 处置滞留成局用上面的 match-ops-enabled，密钥是 MMORPG_MATCH_MANUAL_RESOLUTION_SECRET
+    ops:
+      mall-url: ""
+      mall-subject: ${GAME_MALL_ADMIN_SUBJECT:mall-admin}
+      inbox-url: ""
+      trade-url: ""
+      account-enabled: false
+      rank-enabled: false
+    # 管理员身份提供方。生产必须配齐，否则拒绝启动；开发环境留空，用本地令牌登录
+    oidc:
+      issuer: ""
+      audience: ""
+      jwks-url: ""
+      # 分组到标准角色（gm_operator / gm_approver / gm_auditor）的映射，JSON，例如 {"ops-team":"gm_operator"}
+      role-mapping: ""
 
 dubbo:
   application:

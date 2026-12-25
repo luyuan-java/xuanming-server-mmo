@@ -26,7 +26,6 @@ import com.game.friend.store.pb.FriendRequestRow;
 import com.game.pbmysql.PbMysql;
 import java.math.BigInteger;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -34,7 +33,6 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
@@ -82,7 +80,7 @@ class JdbcFriendStoreMysqlTest {
         db.register(FriendCapacityRow.getDefaultInstance());
         db.register(FriendBlockRow.getDefaultInstance());
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
-                BASE_URL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_friend", true, List.of(1)), (c, principal) -> {
+                BASE_URL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_friend", true), (c, principal) -> {
             db.initializeFresh(c, principal);
             try (Statement st = c.createStatement()) {
                 st.execute("CREATE TABLE player (player_id BIGINT UNSIGNED PRIMARY KEY, account VARBINARY(191) NOT NULL,"
@@ -252,7 +250,7 @@ class JdbcFriendStoreMysqlTest {
         assertThat(s.addRequest(10, 12, d()).result()).isEqualTo(AddResult.OK);
         assertThat(s.addRequest(12, 10, d()).result()).isEqualTo(AddResult.OK);
 
-        assertThat(s.block(10, 11, d())).isEqualTo(BlockResult.OK);
+        assertThat(s.block(10, 11, d())).as("真的删了好友边").isEqualTo(new FriendStore.BlockOutcome(BlockResult.OK, true, false));
         assertThat(s.friends(10, 10, d())).isEmpty();
         assertThat(capacity(10)).isZero();
         assertThat(capacity(11)).isZero();
@@ -260,13 +258,13 @@ class JdbcFriendStoreMysqlTest {
         assertThat(s.addRequest(10, 11, d()).result()).isEqualTo(AddResult.BLOCKED);
         assertThat(s.addRequest(11, 10, d()).result()).isEqualTo(AddResult.BLOCKED);
 
-        assertThat(s.block(12, 10, d())).isEqualTo(BlockResult.OK);
+        assertThat(s.block(12, 10, d())).as("我发给对方的申请真的被拒").isEqualTo(new FriendStore.BlockOutcome(BlockResult.OK, false, true));
         // 拉黑把两个方向的 pending 都置成终态：之后去同意拿到的是 NO_PENDING（不是 BLOCKED）
         assertThat(accept(s, 12, 10, d())).isEqualTo(AcceptResult.NO_PENDING);
         assertThat(accept(s, 10, 12, d())).isEqualTo(AcceptResult.NO_PENDING);
         // 重复拉黑幂等；单向：A 拉黑了 B 不影响 B 拉黑 A
-        assertThat(s.block(12, 10, d())).isEqualTo(BlockResult.OK);
-        assertThat(s.block(10, 12, d())).isEqualTo(BlockResult.OK);
+        assertThat(s.block(12, 10, d())).as("没有残留可收敛").isEqualTo(new FriendStore.BlockOutcome(BlockResult.OK, false, false));
+        assertThat(s.block(10, 12, d()).result()).isEqualTo(BlockResult.OK);
         assertThat(s.blocks(10, 10, d())).extracting(FriendStore.BlockEdge::blockedPlayerId).containsExactly(11L, 12L);
 
         s.unblock(10, 11, d());
@@ -280,10 +278,10 @@ class JdbcFriendStoreMysqlTest {
     @Test
     void 黑名单满_已拉黑过的目标照样成功() {
         JdbcFriendStore s = store(new FriendLimits(200, 50, 200, 2));
-        assertThat(s.block(20, 21, d())).isEqualTo(BlockResult.OK);
-        assertThat(s.block(20, 22, d())).isEqualTo(BlockResult.OK);
-        assertThat(s.block(20, 23, d())).isEqualTo(BlockResult.BLOCK_LIST_FULL);
-        assertThat(s.block(20, 21, d())).isEqualTo(BlockResult.OK);
+        assertThat(s.block(20, 21, d()).result()).isEqualTo(BlockResult.OK);
+        assertThat(s.block(20, 22, d()).result()).isEqualTo(BlockResult.OK);
+        assertThat(s.block(20, 23, d()).result()).isEqualTo(BlockResult.BLOCK_LIST_FULL);
+        assertThat(s.block(20, 21, d()).result()).isEqualTo(BlockResult.OK);
     }
 
     @Test
@@ -642,7 +640,7 @@ class JdbcFriendStoreMysqlTest {
         List<Callable<Object>> tasks = new ArrayList<>();
         for (int i = 0; i < 16; i++) {
             long target = 3100 + i;
-            tasks.add(() -> s.block(3000, target, d()));
+            tasks.add(() -> s.block(3000, target, d()).result());
         }
         assertThat(runConcurrently(tasks)).containsOnly(BlockResult.OK);
         assertThat(s.friends(3000, 100, d())).isEmpty();
@@ -723,7 +721,7 @@ class JdbcFriendStoreMysqlTest {
     @Test
     void 并发_Unblock压着X锁时Block与另一个Unblock排队_不出1213() throws Exception {
         JdbcFriendStore s = store(LIMITS);
-        assertThat(s.block(8100, 8101, d())).isEqualTo(BlockResult.OK);
+        assertThat(s.block(8100, 8101, d()).result()).isEqualTo(BlockResult.OK);
         try (Connection unblocking = dataSource.getConnection()) {
             unblocking.setAutoCommit(false);
             try (Statement st = unblocking.createStatement()) {
@@ -731,7 +729,7 @@ class JdbcFriendStoreMysqlTest {
             }
             ExecutorService pool = Executors.newFixedThreadPool(2);
             try {
-                Future<BlockResult> block = pool.submit(() -> s.block(8100, 8101, d()));
+                Future<BlockResult> block = pool.submit(() -> s.block(8100, 8101, d()).result());
                 Future<?> unblock = pool.submit(() -> s.unblock(8100, 8101, d()));
                 Thread.sleep(300);
                 unblocking.commit();
@@ -823,7 +821,7 @@ class JdbcFriendStoreMysqlTest {
                     age(a, b);
                     assertThat(s.remove(a, b, d())).isEqualTo(RemoveResult.REMOVED);
                     age(a, b);
-                    assertThat(s.block(a, b, d())).isEqualTo(BlockResult.OK);
+                    assertThat(s.block(a, b, d()).result()).isEqualTo(BlockResult.OK);
                     s.unblock(a, b, d());
                 }
                 return null;
@@ -895,6 +893,9 @@ class JdbcFriendStoreMysqlTest {
         assertPointLookup(JdbcFriendStore.BACKFILL_REQUEST_ID, 16, 1L, 1L, 4L, 1);
         assertPointLookup(JdbcFriendStore.DELETE_EDGE, 16, 1L, 2L);
         assertPointLookup(JdbcFriendStore.DECREMENT_COUNT, 8, 1L, 1L);
+        assertPointLookup(JdbcFriendStore.DELETE_REQUEST, 16, 1L, 4L);
+        assertPointLookup(JdbcFriendStore.DELETE_BLOCK, 16, 1L, 3L);
+        assertPointLookup(JdbcFriendStore.DELETE_CAPACITY, 8, 1L);
         // 清理的逐行删也是按完整主键（提交点复核条件只是附加过滤）
         assertPointLookup(SweepStore.DELETE_TERMINAL, 16, 1L, 4L, 2, 3, Long.MAX_VALUE);
         assertPointLookup(SweepStore.DELETE_IDLE_CAPACITY, 8, 1L, Long.MAX_VALUE);
@@ -1091,7 +1092,7 @@ class JdbcFriendStoreMysqlTest {
         long id = peer.addRequest(11, 22, d()).requestId();
         assertThat(original.accept(id, 22, 0, d()).result()).isEqualTo(AcceptResult.OK);
         assertThat(original.friends(22, 100, d())).extracting(FriendEdge::friendPlayerId).containsExactly(11L);
-        assertThat(original.block(22, 11, d())).isEqualTo(BlockResult.OK);
+        assertThat(original.block(22, 11, d()).result()).isEqualTo(BlockResult.OK);
         assertThat(original.blocks(22, 100, d())).hasSize(1);
         exec("UPDATE player SET account='new-owner',owner_revision=8 WHERE player_id=22");
         assertThatThrownBy(() -> original.unblock(22, 11, d())).isInstanceOf(SecurityException.class);
@@ -1130,6 +1131,80 @@ class JdbcFriendStoreMysqlTest {
         assertThat(countRows("friend")).isZero();
         assertThat(countRows("friend_block")).isZero();
         assertThat(store(LIMITS).forActor(22, "next", 8).pendingRequests(22, 100, d())).isEmpty();
+    }
+
+    @Test
+    void 目标角色不存在时不能申请或拉黑_不留容量与关系行_删非好友仍成功() throws SQLException {
+        exec("INSERT INTO player(player_id,account,owner_revision) VALUES (22,'original',7)");
+        FriendStore actor = store(LIMITS).forActor(22, "original", 7);
+        assertThatThrownBy(() -> actor.addRequest(22, 11, d())).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> actor.block(22, 11, d())).isInstanceOf(SecurityException.class);
+        assertThat(actor.remove(22, 11, d())).isEqualTo(RemoveResult.NOT_FRIENDS);
+        for (String table : List.of("friend", "friend_request", "friend_capacity", "friend_block")) {
+            assertThat(countRows(table)).as(table).isZero();
+        }
+    }
+
+    // ================================================================ 删角清理与服务间关系校验
+
+    @Test
+    void 删角清理_分批清净四张表_对方好友数同事务减一_别人的关系不动_角色还在就拒绝() throws SQLException {
+        JdbcFriendStore s = store(LIMITS);
+        int friends = JdbcFriendStore.PURGE_FRIENDS_PER_BATCH + 5;
+        exec("INSERT INTO player(player_id,account,owner_revision) VALUES (22,'original',7)");
+        exec("INSERT INTO friend_capacity(player_id,friend_count,created_ms) VALUES (22," + friends + ",1)");
+        for (int i = 0; i < friends; i++) {
+            long peer = 100 + i;
+            exec("INSERT INTO friend(player_id,friend_player_id,since_ms) VALUES (22," + peer + ",1),(" + peer + ",22,1)");
+            exec("INSERT INTO friend_capacity(player_id,friend_count,created_ms) VALUES (" + peer + ",1,1)");
+        }
+        befriend(s, 100, 101);
+        s.addRequest(22, 300, d());
+        s.addRequest(301, 22, d());
+        s.addRequest(300, 301, d());
+        s.block(22, 302, d());
+        s.block(303, 22, d());
+        s.block(302, 303, d());
+
+        assertThatThrownBy(() -> s.purgeRemovedRole(22, d())).as("角色行还在").isInstanceOf(FriendStoreException.class);
+        assertThat(countRows("friend")).isEqualTo(friends * 2L + 2);
+
+        exec("DELETE FROM player WHERE player_id=22");
+        int calls = 1;
+        while (!s.purgeRemovedRole(22, d())) {
+            calls++;
+        }
+        assertThat(calls).as("好友两批、申请一批、拉黑一批、最后删容量行").isEqualTo(5);
+        assertThat(query("SELECT player_id FROM friend WHERE player_id=22 OR friend_player_id=22")).isEmpty();
+        assertThat(query("SELECT from_player_id FROM friend_request WHERE from_player_id=22 OR to_player_id=22")).isEmpty();
+        assertThat(query("SELECT player_id FROM friend_block WHERE player_id=22 OR blocked_player_id=22")).isEmpty();
+        assertThat(capacity(22)).as("容量行也删了").isEqualTo(-1);
+        assertThat(capacity(100)).as("还有别的好友").isEqualTo(1);
+        assertThat(capacity(100 + friends - 1)).isZero();
+        assertThat(query("SELECT from_player_id FROM friend_request WHERE from_player_id=300 AND to_player_id=301")).hasSize(1);
+        assertThat(query("SELECT player_id FROM friend_block WHERE player_id=302 AND blocked_player_id=303")).hasSize(1);
+        assertThat(underflows).hasValue(0);
+        assertInvariants();
+        assertThat(s.purgeRemovedRole(22, d())).as("重跑无事可做").isTrue();
+    }
+
+    @Test
+    void 批量关系校验_双向都是好友且满时长才算_任一方向拉黑即命中_重复编号不影响() throws SQLException {
+        long now = 1_800_000_000_000L;
+        long week = 604_800_000L;
+        JdbcFriendStore s = new JdbcFriendStore(dataSource, LIMITS, () -> now, 10, JdbcFriendStore.Events.NONE,
+                REQUEST_IDS::incrementAndGet);
+        exec("INSERT INTO friend(player_id,friend_player_id,since_ms) VALUES (1,2," + (now - week) + "),(2,1," + (now - week)
+                + "),(1,3," + (now - week + 1) + "),(3,1," + (now - week + 1) + "),(1,4,1)");
+        var friends = new FriendStore.SocialRelationSummary(false, true);
+        var strangers = new FriendStore.SocialRelationSummary(false, false);
+        assertThat(s.batchCheckSocialRelations(List.of(1L, 1L), List.of(2L, 2L), week, d())).isEqualTo(friends);
+        assertThat(s.batchCheckSocialRelations(List.of(1L), List.of(3L), week, d())).as("差 1 毫秒满七天").isEqualTo(strangers);
+        assertThat(s.batchCheckSocialRelations(List.of(1L), List.of(2L, 3L), 0, d())).isEqualTo(friends);
+        assertThat(s.batchCheckSocialRelations(List.of(1L), List.of(4L), 0, d())).as("只有单向边").isEqualTo(strangers);
+        exec("INSERT INTO friend_block(player_id,blocked_player_id,since_ms) VALUES (3,1,1)");
+        assertThat(s.batchCheckSocialRelations(List.of(1L), List.of(2L, 3L), 0, d()))
+                .isEqualTo(new FriendStore.SocialRelationSummary(true, false));
     }
 
     private static void befriend(JdbcFriendStore s, long a, long b) {

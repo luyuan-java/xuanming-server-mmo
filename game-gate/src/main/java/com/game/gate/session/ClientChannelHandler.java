@@ -5,7 +5,7 @@ import com.game.common.net.ConnectionAdmissionController.AdmitOutcome;
 import com.game.common.net.ConnectionAdmissionController.PreAuthEntry;
 import com.game.common.net.ConnectionAdmissionController.RejectReason;
 import com.game.common.net.ConnectionAdmissionPolicy;
-import com.game.common.net.SourcePrefixRateLimiter;
+
 import com.game.gate.metrics.GateMetrics;
 import com.game.gate.metrics.GateMetrics.DisconnectReason;
 import com.game.proto.ClientHeartbeatRequest;
@@ -48,14 +48,11 @@ public final class ClientChannelHandler extends ChannelInboundHandlerAdapter {
     private String remoteIp = "";
     private ClientSession session;
 
-    public ClientChannelHandler(SessionRegistry registry, ClientDispatcher dispatcher) {
+    /** 不限连接数、不限来源（单测用）。 */
+    ClientChannelHandler(SessionRegistry registry, ClientDispatcher dispatcher) {
         this(registry, dispatcher, unlimitedAdmission(registry, dispatcher), false, false);
     }
 
-    public ClientChannelHandler(SessionRegistry registry, ClientDispatcher dispatcher,
-                                int maxConnections, SourcePrefixRateLimiter sourceRateLimiter) {
-        this(registry, dispatcher, legacyAdmission(registry, dispatcher, maxConnections, sourceRateLimiter), false, false);
-    }
 
     public ClientChannelHandler(SessionRegistry registry, ClientDispatcher dispatcher,
                                 ConnectionAdmissionController<Channel> admission,
@@ -74,19 +71,6 @@ public final class ClientChannelHandler extends ChannelInboundHandlerAdapter {
                 registry::size, dispatcher.nanoClock(), () -> 0.5, new com.game.common.net.LoopStallDetector());
     }
 
-    private static ConnectionAdmissionController<Channel> legacyAdmission(SessionRegistry registry,
-                                                                          ClientDispatcher dispatcher,
-                                                                          int maxConnections,
-                                                                          SourcePrefixRateLimiter sourceRateLimiter) {
-        double srcRate = sourceRateLimiter != null && sourceRateLimiter.enabled() ? 20.0 : 0.0;
-        double srcBurst = srcRate > 0 ? srcRate * 10.0 : 0.0;
-        var policy = ConnectionAdmissionPolicy.of(Math.max(0, maxConnections),
-                dispatcher.limits().handshakeTimeout().toMillis(),
-                null, null, null, null, null, srcRate, srcBurst);
-        return new ConnectionAdmissionController<>(policy, registry::size, dispatcher.nanoClock(),
-                () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble(),
-                new com.game.common.net.LoopStallDetector());
-    }
 
     @Override
     public void channelActive(ChannelHandlerContext ctx) {

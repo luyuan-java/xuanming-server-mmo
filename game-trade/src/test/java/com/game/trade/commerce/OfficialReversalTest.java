@@ -97,6 +97,86 @@ class OfficialReversalTest {
     }
 
     @Test
+    void 发放被拒_订单不交付由商城退原款_之后付款再被撤销只等零资产收敛() {
+        var r = TradeCommerceRow.newBuilder().setKind(1).setStatus(CommerceRules.DELIVERING).setBuyerPlayerId(42L);
+        var w = TradeCommerceWorkflow.newBuilder().setStage(CommerceRules.STAGE_OFFICIAL_DELIVER).setOfficialBundle(bundle());
+        CommerceRules.plan(r, w, 1000L, POLICY);
+        w.getLegsBuilder(0).setOutcome(3);
+        CommerceRules.plan(r, w, 1001L, POLICY);
+
+        assertThat(w.getStage()).isEqualTo(CommerceRules.STAGE_OFFICIAL_REFUND);
+        assertThat(r.getStatus()).isEqualTo(CommerceRules.CANCELLED);
+        assertThat(CommerceRules.officialDeliveryState(r.build(), w)).isEqualTo("REFUND_PENDING");
+        assertThat(CommerceRules.officialReversalState(r.build(), w)).isEqualTo("REFUND_PENDING");
+
+        w.setPaymentRevision(1).setPaymentRevoked(true).setStage(CommerceRules.STAGE_OFFICIAL_DELIVER);
+        r.setStatus(CommerceRules.DELIVERING);
+        CommerceRules.plan(r, w, 2000L, POLICY);
+        assertThat(w.getStage()).isEqualTo(CommerceRules.STAGE_OFFICIAL_REVERSED);
+        assertThat(w.getLegsCount()).as("没发到过，就没有东西可扣").isEqualTo(1);
+        assertThat(CommerceRules.officialReversalState(r.build(), w)).isEqualTo("REVERSED");
+        assertThat(CommerceRules.officialDeliveryState(r.build(), w)).isEqualTo("VOIDED");
+    }
+
+    @Test
+    void 交付待办只问原发放到没到() {
+        assertThat(deliveryState(CommerceRules.DELIVERING, CommerceRules.STAGE_OFFICIAL_DELIVER, 0)).as("还没有结论").isEmpty();
+        assertThat(deliveryState(CommerceRules.SETTLED, "done", 2)).isEqualTo("DELIVERED");
+        assertThat(deliveryState(CommerceRules.CANCELLED, CommerceRules.STAGE_OFFICIAL_REVERSED, 2)).as("发到过又扣回，归扣回待办").isEqualTo("DELIVERED");
+        assertThat(deliveryState(CommerceRules.CANCELLED, CommerceRules.STAGE_OFFICIAL_REVERSED, 3)).isEqualTo("VOIDED");
+        assertThat(deliveryState(CommerceRules.CANCELLED, CommerceRules.STAGE_OFFICIAL_REFUND, 3)).isEqualTo("REFUND_PENDING");
+        assertThat(deliveryState(CommerceRules.CANCELLED, CommerceRules.STAGE_OFFICIAL_WRITTEN_OFF, 2)).isEqualTo("MANUAL");
+        assertThat(deliveryState(CommerceRules.MANUAL, "manual", 2)).isEqualTo("MANUAL");
+    }
+
+    private static String deliveryState(int status, String stage, int creditOutcome) {
+        var w = TradeCommerceWorkflow.newBuilder().setStage(stage);
+        w.addLegsBuilder().setRole(CommerceRules.OFFICIAL_CREDIT_ROLE).setPlayerId(42L).setStream(4).setOutcome(creditOutcome);
+        return CommerceRules.officialDeliveryState(TradeCommerceRow.newBuilder().setKind(1).setStatus(status).build(), w);
+    }
+
+    /** 对拍 Go TestOfficialBundleIsItemsOrCurrency。 */
+    @Test
+    void 官方发放物是物品或货币二选一_银两种类0也算货币_其余组合一律拒绝() {
+        var item = OfficialMallClient.officialBundle(grant(10, 2, 0, 0));
+        assertThat(item.getItemsList()).singleElement().satisfies(i -> {
+            assertThat(i.getConfigId()).isEqualTo(10);
+            assertThat(i.getCount()).isEqualTo(2);
+        });
+        assertThat(item.getCurrenciesCount()).isZero();
+        var diamonds = OfficialMallClient.officialBundle(grant(0, 0, 1, 60));
+        assertThat(diamonds.getCurrenciesList()).singleElement().satisfies(c -> {
+            assertThat(c.getCurrencyType()).isEqualTo(1);
+            assertThat(c.getAmount()).isEqualTo(60);
+        });
+        assertThat(diamonds.getItemsCount()).isZero();
+        assertThat(OfficialMallClient.officialBundle(grant(0, 0, 0, 5)).getCurrencies(0).getCurrencyType()).isZero();
+        for (var bad : java.util.List.of(grant(0, 0, 0, 0), grant(10, 0, 0, 0), grant(10, 4097, 0, 0), grant(10, 1, 0, 1),
+                grant(0, 0, 999, 1), grant(0, 0, 1, 0))) {
+            assertThatThrownBy(() -> OfficialMallClient.officialBundle(bad)).as("%s", bad)
+                    .isInstanceOfSatisfying(CommerceRules.Refusal.class, r -> assertThat(r.tip()).isEqualTo(CommerceRules.INVALID));
+        }
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode grant(int itemConfigId, int itemCount, int currencyType, long currencyAmount) {
+        return new ObjectMapper().valueToTree(java.util.Map.of("itemConfigId", itemConfigId, "itemCount", itemCount,
+                "currencyType", currencyType, "currencyAmount", currencyAmount));
+    }
+
+    /** 对拍 Go TestMallAnswerVersionIsStrictlyMonotonicAcrossReversals。 */
+    @Test
+    void 商城订单版本号随付款修订来回翻转只增不减() {
+        record Step(String state, int revision) {}
+        long previous = 0;
+        for (var step : java.util.List.of(new Step("AWAITING_PAYMENT", 0), new Step("DELIVERY_PENDING", 0), new Step("DELIVERED", 0),
+                new Step("REVERSING", 1), new Step("REVERSED", 1), new Step("REVERSING", 2), new Step("DELIVERED", 2), new Step("MANUAL", 2))) {
+            long version = OfficialMallClient.orderVersion(step.revision(), OfficialMallClient.orderState(step.state()));
+            assertThat(version).as("%s", step).isGreaterThan(previous);
+            previous = version;
+        }
+    }
+
+    @Test
     void 扣回页校验拒绝修订号与entitled奇偶冲突() throws Exception {
         ObjectMapper json = new ObjectMapper();
         var bad = json.readTree("""
@@ -113,5 +193,29 @@ class OfficialReversalTest {
         assertThat(entries).hasSize(1);
         assertThat(entries.getFirst().revision()).isEqualTo(1);
         assertThat(entries.getFirst().entitled()).isFalse();
+    }
+
+    @Test
+    void 待办页须按订单号升序_游标是本项订单号_只有末项能是空串() throws Exception {
+        String a = "11111111-1111-1111-1111-111111111111", b = "22222222-2222-2222-2222-222222222222";
+        assertThat(OfficialMallClient.deliveryPage(page(a, a, b, ""), ""))
+                .extracting(OfficialMallClient.DeliveryEntry::cursor).containsExactly(a, "");
+        assertThat(OfficialMallClient.deliveryPage(page(b, b), a)).hasSize(1);
+        for (var bad : java.util.List.of(page(b, b, a, ""), page(a, a, a, ""), page(a, "", b, ""), page(a, b, b, ""))) {
+            assertThatThrownBy(() -> OfficialMallClient.deliveryPage(bad, "")).isInstanceOf(IllegalStateException.class);
+        }
+        // 商城没有接着上一页往后给
+        assertThatThrownBy(() -> OfficialMallClient.deliveryPage(page(a, a), a)).isInstanceOf(IllegalStateException.class);
+    }
+
+    /** 依次给出每一项的订单号与游标。 */
+    private static com.fasterxml.jackson.databind.JsonNode page(String... orderThenCursor) {
+        var page = new ObjectMapper().createObjectNode();
+        var entries = page.putArray("entries");
+        for (int i = 0; i < orderThenCursor.length; i += 2) {
+            var entry = entries.addObject().put("cursor", orderThenCursor[i + 1]);
+            entry.putObject("intent").put("orderId", orderThenCursor[i]);
+        }
+        return page;
     }
 }

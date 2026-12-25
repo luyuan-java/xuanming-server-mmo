@@ -62,7 +62,7 @@ class MatchSupportTest {
         assertThat(standard.retryInterval()).as("过渡态每 1 s 重试").isEqualTo(Duration.ofSeconds(1));
         assertThat(standard.settleTimeout()).as("过渡态上限 20 s").isEqualTo(Duration.ofSeconds(20)).isEqualTo(MatchSupport.SETTLE_TIMEOUT);
         assertThat(standard.battleStartTimeout()).as("等开战 30 s").isEqualTo(Duration.ofSeconds(30)).isEqualTo(MatchSupport.BATTLE_START_TIMEOUT);
-        assertThat(MatchSupport.BATTLE_END_TIMEOUT).as("等终局 120 s").isEqualTo(Duration.ofSeconds(120));
+        assertThat(MatchSupport.BATTLE_END_TIMEOUT).as("等终局：一局的最长时长").isEqualTo(Duration.ofSeconds(300));
         assertThat(standard.silence()).as("148 发出后 1 s 内无回包").isEqualTo(Duration.ofSeconds(1));
         assertThat(MatchSupport.RATING_WAIT).as("收到 150 后最多等 10 s 查评分").isEqualTo(Duration.ofSeconds(10));
         assertThat(standard.ratingPoll()).isLessThan(MatchSupport.RATING_WAIT);
@@ -106,7 +106,7 @@ class MatchSupportTest {
         assertThat(retried.describe()).contains("error_code=0", "此前按过渡态重试 [16000, 16000]");
 
         JoinQueueResponse stale = JoinQueueResponse.newBuilder().setErrorCode(16001).setQueueTicket("old")
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16001).addParameters("已在匹配队列中")).build();
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(16001)).build();
         JoinAttempts rejected = new JoinAttempts(7, stale, List.of(16000));
         assertThat(rejected.accepted()).isFalse();
         assertThat(rejected.saw(16001)).as("最后一次的码也算").isTrue();

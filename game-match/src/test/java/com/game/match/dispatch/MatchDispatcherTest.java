@@ -296,7 +296,7 @@ class MatchDispatcherTest {
         assertThat(future).isDone();
         JoinQueueResponse response = JoinQueueResponse.parseFrom(reply(future).getBody());
         assertThat(response.getErrorCode()).isEqualTo(16004);
-        assertThat(response.getErrorMessage().getParametersList()).containsExactly("服务器繁忙,请稍后再试");
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(reply(future).getTipId()).as("in-band：信封不带 tip").isZero();
         assertThat(join.handled).hasValue(0);
         assertThat(join.overloads).hasValue(1);
@@ -380,7 +380,7 @@ class MatchDispatcherTest {
         assertThat(reply.getTipId()).as("163 有 in-band 错误字段：信封不带 tip").isZero();
         WatchBattleResponse response = WatchBattleResponse.parseFrom(reply.getBody());
         assertThat(response.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(response.getErrorMessage().getParametersList()).containsExactly("服务器繁忙,请稍后再试");
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(response.getBattleId()).isZero();
         assertThat(watch.handled).hasValue(0);
         assertThat(watch.overloads).hasValue(1);

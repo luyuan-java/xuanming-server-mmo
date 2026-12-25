@@ -1,13 +1,22 @@
 package com.game.match.ranked;
 
+import com.game.common.deadline.Deadline;
+import com.game.common.player.PlayerRouteAuthority;
 import com.game.common.token.NetworkProbes;
+import com.game.discovery.sql.AuthorityJdbc;
+import com.game.match.feature.MatchFeatureTables;
+import com.game.match.feature.pb.MatchRankedAdmissionGateRow;
 import com.game.match.feature.pb.MatchRankedBattleRow;
+import com.game.match.feature.pb.MatchRankedFeaturedBuildList;
 import com.game.match.feature.pb.MatchRankedFeaturedBuildRow;
 import com.game.match.feature.pb.MatchRankedPlayerPrefsRow;
 import com.game.match.feature.pb.MatchRankedPlayerSeasonRow;
 import com.game.match.feature.pb.MatchRankedRewardRow;
 import com.game.match.feature.pb.MatchRankedRivalryRow;
 import com.game.match.feature.pb.MatchRankedSeasonRow;
+import com.game.match.feature.pb.MatchRankedUnsettledRow;
+import com.game.match.support.MatchTx;
+import com.game.match.support.PurgeBatch;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.BattleParticipationFact;
 import com.game.proto.BattleSettlementData;
@@ -15,6 +24,7 @@ import com.game.proto.RankedMatchContext;
 import com.game.proto.RankedMemberLoadout;
 import com.game.proto.RankedPresetSelection;
 import com.game.proto.RankedRivalryEncounter;
+import com.game.proto.SkillCloneRuleKind;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.contracts.kafka.BattleResultTeam;
 import com.game.proto.eBattleOutcome;
@@ -37,6 +47,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +61,8 @@ public final class RankedStore {
 
     private static final long MILLIS_PER_DAY = 86_400_000L;
     private static final long FEATURED_CACHE_TTL_MS = 5_000L;
+    /** 本人战果留多久。 */
+    private static final long BATTLE_RETENTION_MS = 30 * MILLIS_PER_DAY;
 
     private record FeaturedCacheKey(int seasonId, int limit) {
     }
@@ -77,24 +90,20 @@ public final class RankedStore {
                               List<RankedRivalrySummary> topRivals) {
     }
 
-    public record SettlementInput(long playerId, long battleId, int seasonId, int teamSize,
-                                  RankedMatchRatingStatus status, eBattleOutcome outcome,
-                                  int playerTeamIndex, int totalRounds, boolean participated, boolean fled,
-                                  long ratingDeltaCenti, int characterPresetId, int petPresetId) {
+    /**
+     * 一名玩家在一局之后的成绩，进榜用。
+     *
+     * @param achievedMs 这个分数是什么时候达到的：分数没变就还是原来那一刻，同分先到的在前
+     * @param games      本模式已入账的局数，榜按它认新旧
+     */
+    public record Score(long ratingCenti, long achievedMs, long games) {
     }
 
-    /** 与评分事务同提交的排位落账摘要（只把本季已亮段玩家交给排行榜 outbox）。 */
-    public record SeasonCommitResult(int seasonId, String seasonKey, long rankGeneration,
-                                     Map<Long, Long> qualifiedScores,
-                                     Map<Long, RankedBattleSettlementView> views) {
+    /** 与评分同事务提交的论剑落账：只把本季已亮段的人交给赛季榜。 */
+    public record SeasonCommitResult(int seasonId, long rankGeneration, Map<Long, Score> qualified) {
     }
 
-    /** 封榜钩子（对接 RankAdmin.FreezeRankGeneration；测试可注入替身或 null）。 */
-    @FunctionalInterface
-    public interface RankFreezeHook {
-        void freeze(MatchRankedSeasonRow season) throws Exception;
-    }
-
+    private final PbMysql db = MatchFeatureTables.registry();
     private final DataSource dataSource;
     private final RankedTables tables;
     private final LongSupplier clockMs;
@@ -110,12 +119,6 @@ public final class RankedStore {
         try (Connection c = dataSource.getConnection()) {
             return ensureSeason(c);
         }
-    }
-
-    /** 在调用方已持有的 SQL 连接/事务内读取或初始化当前赛季，避免组队排位入队在事务内嵌套建连。 */
-    public MatchRankedSeasonRow ensureActiveSeasonInTx(Connection c) throws SQLException {
-        Objects.requireNonNull(c, "connection");
-        return ensureSeason(c);
     }
 
     public ProfileData loadProfile(long playerId, boolean includeHistory) throws SQLException {
@@ -138,124 +141,110 @@ public final class RankedStore {
         }
     }
 
-    /** 读取单人已保存预设（未保存时返回官方默认破阵/护主）。 */
-    public RankedPresetSelection loadPlayerPresets(long playerId) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            MatchRankedPlayerPrefsRow prefs = readPrefs(c, playerId).orElseGet(() -> defaultPrefs(playerId));
-            return toPresetSelection(prefs);
-        }
-    }
-
     public RankedTables tables() {
         return tables;
     }
 
-    /** 组装本局正式人宠会武(PVP_TEAM)权威上下文：使用本人真实养成(use_free_preset=false)；若当前赛季正在结算中返回空。 */
-    public Optional<RankedMatchContext> buildRankedContext(int teamSize, List<Long> roster,
-                                                           Map<Long, RankedPresetSelection> overrides) throws SQLException {
-        return buildRankedContext(teamSize, roster, null, overrides);
-    }
-
-    /** 同 {@link #buildRankedContext(int, List, Map)}，显式接收分队结果 {@code teams} 避免蛇形分队将队友误配成宿敌。 */
-    public Optional<RankedMatchContext> buildRankedContext(int teamSize, List<Long> roster, int[] teams,
-                                                           Map<Long, RankedPresetSelection> overrides) throws SQLException {
+    /** 本机撮合用：没有成局事务，赛季与评分都现读。 */
+    public Optional<RankedMatchContext> buildRankedContext(List<Long> roster, int[] teams) throws SQLException {
         try (Connection c = dataSource.getConnection()) {
-            MatchRankedSeasonRow current = ensureSeason(c);
-            long nowMs = clockMs.getAsLong();
-            if (current.getState() != RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE
-                    || (current.getEndMs() > 0L && Long.compareUnsigned(nowMs, current.getEndMs()) >= 0)) {
-                return Optional.empty();
-            }
-            RankedMatchContext.Builder ctx = RankedMatchContext.newBuilder()
-                    .setSeasonId(current.getSeasonId())
-                    .setSeasonKey(current.getSeasonKey())
-                    .setRankGeneration(current.getRankGeneration() != 0L
-                            ? current.getRankGeneration()
-                            : Integer.toUnsignedLong(current.getSeasonId()))
-                    .setRuleVersion(current.getRuleVersion())
-                    .setConfigFingerprint(tables.configFingerprint())
-                    .setTeamSize(teamSize)
-                    .setUseFreePreset(false);
-            long minRatingCenti = 0L;
-            long maxRatingCenti = 0L;
-            boolean hasMemberRating = false;
-            if (roster != null) {
-                for (long pid : roster) {
-                    Optional<MatchRankedPlayerSeasonRow> row = readPlayerSeason(c, current.getSeasonId(), pid);
-                    long ratingCenti = RankedTables.INITIAL_RATING_CENTI;
-                    if (row.isPresent()) {
-                        ratingCenti = row.get().getRatingCenti();
-                        if (row.get().getCurrentWinStreak() >= 3) {
-                            ctx.putMemberWinStreaks(pid, row.get().getCurrentWinStreak());
-                        }
-                    }
-                    if (!hasMemberRating) {
-                        minRatingCenti = ratingCenti;
-                        maxRatingCenti = ratingCenti;
-                        hasMemberRating = true;
-                    } else {
-                        if (ratingCenti < minRatingCenti) minRatingCenti = ratingCenti;
-                        if (ratingCenti > maxRatingCenti) maxRatingCenti = ratingCenti;
-                    }
-                }
-            }
-            int ruleBanSlots = tables.rule().getSkillBanSlotsPerTeam();
-            if (ruleBanSlots > 0 && hasMemberRating
-                    && minRatingCenti >= Integer.toUnsignedLong(tables.rule().getSkillBanMinRatingCenti())) {
-                ctx.setSkillBanSlotsPerTeam(ruleBanSlots);
-            }
-            long spectateMinCenti = Integer.toUnsignedLong(tables.rule().getTierQingfengCenti());
-            if (spectateMinCenti <= 0L) spectateMinCenti = 152_000L;
-            ctx.setPeakRatingCenti(maxRatingCenti)
-                    .setAllowPublicSpectate(hasMemberRating && maxRatingCenti >= spectateMinCenti);
-            if (roster != null && roster.size() >= 2) {
-                List<Long> sideA;
-                List<Long> sideB;
-                if (teams != null && teams.length == roster.size()) {
-                    sideA = new ArrayList<>();
-                    sideB = new ArrayList<>();
-                    for (int i = 0; i < roster.size(); i++) {
-                        if (teams[i] == 0) sideA.add(roster.get(i));
-                        else if (teams[i] == 1) sideB.add(roster.get(i));
-                    }
-                } else {
-                    int split = Math.min(Math.max(1, teamSize), roster.size() / 2);
-                    sideA = roster.subList(0, split);
-                    sideB = roster.subList(split, roster.size());
-                }
-                if (!sideA.isEmpty() && !sideB.isEmpty()) {
-                    ctx.addAllRivalryEncounters(loadRivalryEncountersForRoster(c, current.getSeasonId(), sideA, sideB));
-                }
-            }
-            return Optional.of(ctx.build());
+            return buildRankedContext(c, roster, teams, Map.of(), clockMs.getAsLong());
         }
     }
 
-    /** 组装娱乐轮换免费 3×3 预设上下文（护卫救援 109 / 物法易势 5V5 110）：season_id=0 且 use_free_preset=true。 */
-    public RankedMatchContext buildFreePresetContext(int teamSize, List<Long> roster,
-                                                     Map<Long, RankedPresetSelection> overrides) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            RankedMatchContext.Builder ctx = RankedMatchContext.newBuilder()
-                    .setSeasonId(0)
-                    .setRuleVersion(tables.ruleVersion())
-                    .setConfigFingerprint(tables.configFingerprint())
-                    .setTeamSize(teamSize)
-                    .setUseFreePreset(true);
-            List<Long> sortedRoster = new ArrayList<>(roster);
-            sortedRoster.sort(Long::compareUnsigned);
-            for (long playerId : sortedRoster) {
-                RankedPresetSelection sel = overrides == null ? null : overrides.get(playerId);
-                if (sel == null || !tables.isValidPair(sel.getCharacterPresetId(), sel.getPetPresetId())) {
-                    MatchRankedPlayerPrefsRow prefs = readPrefs(c, playerId).orElseGet(() -> defaultPrefs(playerId));
-                    sel = toPresetSelection(prefs);
-                }
-                ctx.addMembers(RankedMemberLoadout.newBuilder()
-                        .setPlayerId(playerId)
-                        .setPresets(sel)
-                        .build());
+    /**
+     * 论剑一局的上下文，用本人真实养成。由成局事务调，和成局一起提交。
+     *
+     * <p>禁招位、公开观摩与最高分都按撮合用的那份评分快照算，本季战绩行只用来读连胜：新赛季头一局谁都还没有战绩行，照它算人人都是 1500，
+     * 高分段的头一局就没有禁招、也不能观摩。
+     *
+     * @param teams   与 {@code roster} 一一对应的队伍号（0 / 1）
+     * @param ratings 各人入队时的评分快照；没有带的读当前评分
+     * @return 空 = 本季不再开新局（结算中，或已经到了截止时刻）
+     */
+    public Optional<RankedMatchContext> buildRankedContext(Connection c, List<Long> roster, int[] teams, Map<Long, Long> ratings,
+                                                           long nowMs) throws SQLException {
+        MatchRankedSeasonRow current = ensureSeason(c);
+        if (!open(current, nowMs)) {
+            return Optional.empty();
+        }
+        RankedMatchContext.Builder ctx = RankedMatchContext.newBuilder()
+                .setSeasonId(current.getSeasonId())
+                .setSeasonKey(current.getSeasonKey())
+                .setRankGeneration(current.getRankGeneration() != 0L
+                        ? current.getRankGeneration()
+                        : Integer.toUnsignedLong(current.getSeasonId()))
+                .setRuleVersion(tables.ruleVersion())
+                .setConfigFingerprint(tables.configFingerprint())
+                .setTeamSize(roster.size() / 2)
+                .setUseFreePreset(false);
+        long minRatingCenti = Long.MAX_VALUE;
+        long maxRatingCenti = 0L;
+        List<Long> sideA = new ArrayList<>();
+        List<Long> sideB = new ArrayList<>();
+        for (int i = 0; i < roster.size(); i++) {
+            long playerId = roster.get(i);
+            (teams[i] == 0 ? sideA : sideB).add(playerId);
+            Long snapshot = ratings.get(playerId);
+            long ratingCenti = snapshot != null ? snapshot : readCarryOverRating(c, playerId);
+            minRatingCenti = Math.min(minRatingCenti, ratingCenti);
+            maxRatingCenti = Math.max(maxRatingCenti, ratingCenti);
+            int streak = readPlayerSeason(c, current.getSeasonId(), playerId).map(MatchRankedPlayerSeasonRow::getCurrentWinStreak).orElse(0);
+            if (streak >= 3) {
+                ctx.putMemberWinStreaks(playerId, streak);
             }
+        }
+        RankedRuleTable rule = tables.rule();
+        if (minRatingCenti >= Integer.toUnsignedLong(rule.getSkillBanMinRatingCenti())) {
+            ctx.setSkillBanSlotsPerTeam(rule.getSkillBanSlotsPerTeam());
+        }
+        long spectateMinCenti = Integer.toUnsignedLong(rule.getTierQingfengCenti());
+        return Optional.of(ctx.setPeakRatingCenti(maxRatingCenti)
+                .setAllowPublicSpectate(maxRatingCenti >= (spectateMinCenti == 0L ? 152_000L : spectateMinCenti))
+                .addAllRivalryEncounters(loadRivalryEncountersForRoster(c, current.getSeasonId(), sideA, sideB))
+                .build());
+    }
+
+    /** 本季还开新局。截止时刻一到就不开，不等换季把状态改成结算中。 */
+    static boolean open(MatchRankedSeasonRow season, long nowMs) {
+        return season.getState() == RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE
+                && (season.getEndMs() == 0L || Long.compareUnsigned(nowMs, season.getEndMs()) < 0);
+    }
+
+    /**
+     * 娱乐场的公平模板（不计正式排位）：各人用自己存的预设，没存过用缺省。技能克隆全员同一套缺省角色、不带宠物，只比技能与走位；
+     * 模板没配克隆规则的技能克隆局开不了。
+     */
+    public RankedMatchContext buildFreePresetContext(int mode, int battleConfigId, int teamSize, List<Long> roster) throws SQLException {
+        boolean clone = mode == com.game.match.support.MatchModes.SKILL_CLONE;
+        SkillCloneRuleKind cloneRule = clone ? tables.skillCloneRule(battleConfigId) : SkillCloneRuleKind.SKILL_CLONE_NONE;
+        if (clone && cloneRule == SkillCloneRuleKind.SKILL_CLONE_NONE) {
+            throw new IllegalStateException("skill clone template has no clone rule: " + Integer.toUnsignedString(battleConfigId));
+        }
+        RankedMatchContext.Builder ctx = RankedMatchContext.newBuilder()
+                .setSeasonId(0)
+                .setRuleVersion(tables.ruleVersion())
+                .setConfigFingerprint(tables.configFingerprint())
+                .setTeamSize(teamSize)
+                .setUseFreePreset(true)
+                .setSkillCloneRule(cloneRule);
+        List<Long> sortedRoster = new ArrayList<>(roster);
+        sortedRoster.sort(Long::compareUnsigned);
+        if (clone) {
+            var shared = RankedPresetSelection.newBuilder().setCharacterPresetId(tables.rule().getDefaultCharacterPresetId()).build();
+            sortedRoster.forEach(playerId -> ctx.addMembers(RankedMemberLoadout.newBuilder().setPlayerId(playerId).setPresets(shared)));
             return ctx.build();
         }
+        try (Connection c = dataSource.getConnection()) {
+            for (long playerId : sortedRoster) {
+                // 存的那一对如今不再开放，也用缺省，不能让一个人的旧存档拖得全场开不了局
+                ctx.addMembers(RankedMemberLoadout.newBuilder().setPlayerId(playerId)
+                        .setPresets(toPresetSelection(readPrefs(c, playerId)
+                                .filter(saved -> tables.isValidPair(saved.getCharacterPresetId(), saved.getPetPresetId()))
+                                .orElseGet(() -> defaultPrefs(playerId)))));
+            }
+        }
+        return ctx.build();
     }
 
     public PrefsWriteResult savePreset(long playerId, int characterPresetId, int petPresetId, int ruleVersion) throws SQLException {
@@ -266,234 +255,126 @@ public final class RankedStore {
         if (!tables.isValidPair(characterPresetId, petPresetId)) {
             return new PrefsWriteResult(WriteStatus.PRESET_INVALID, null, currentRuleVer);
         }
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                MatchRankedSeasonRow season = ensureSeason(c);
-                if (season.getState() == RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE) {
-                    c.rollback();
-                    return new PrefsWriteResult(WriteStatus.SEASON_SETTLING, null, currentRuleVer);
-                }
-                MatchRankedPlayerPrefsRow existing = readPrefsForUpdate(c, playerId).orElseGet(() -> defaultPrefs(playerId));
-                long now = clockMs.getAsLong();
-                MatchRankedPlayerPrefsRow updated = existing.toBuilder()
-                        .setPlayerId(playerId)
-                        .setCharacterPresetId(characterPresetId)
-                        .setPetPresetId(petPresetId)
-                        .setRuleVersion(currentRuleVer)
-                        .setUpdatedMs(now)
-                        .build();
-                upsertPrefs(c, updated);
-                c.commit();
-                return new PrefsWriteResult(WriteStatus.OK, updated, currentRuleVer);
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
+        return MatchTx.run(dataSource, c -> {
+            // 预设与饰品同在一行，读整行再写回：先锁本人角色行排队，不然两笔都赶在第一次时，后写的会盖掉先写的
+            PlayerRouteAuthority.lock(c, List.of(playerId), 3);
+            MatchRankedSeasonRow season = ensureSeason(c);
+            if (season.getState() == RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE) {
+                return new PrefsWriteResult(WriteStatus.SEASON_SETTLING, null, currentRuleVer);
             }
-        }
+            MatchRankedPlayerPrefsRow existing = readPrefs(c, playerId).orElseGet(() -> defaultPrefs(playerId));
+            long now = clockMs.getAsLong();
+            MatchRankedPlayerPrefsRow updated = existing.toBuilder()
+                    .setPlayerId(playerId)
+                    .setCharacterPresetId(characterPresetId)
+                    .setPetPresetId(petPresetId)
+                    .setRuleVersion(currentRuleVer)
+                    .setUpdatedMs(now)
+                    .build();
+            upsertPrefs(c, updated);
+            return new PrefsWriteResult(WriteStatus.OK, updated, currentRuleVer);
+        });
     }
 
     public PrefsWriteResult updateCosmetic(long playerId, RankedCosmeticLoadout loadout) throws SQLException {
         if (loadout == null) {
             return new PrefsWriteResult(WriteStatus.PRESET_INVALID, null, tables.ruleVersion());
         }
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                List<MatchRankedRewardRow> owned = readRewards(c, playerId);
-                if (!ownsCode(owned, RankedRewardKind.RANKED_REWARD_TALISMAN, loadout.getEquippedTalismanCode())
-                        || !ownsCode(owned, RankedRewardKind.RANKED_REWARD_AVATAR_PATTERN, loadout.getEquippedAvatarPatternCode())
-                        || !ownsCode(owned, RankedRewardKind.RANKED_REWARD_CARD_BACKGROUND, loadout.getEquippedCardBgCode())
-                        || !ownsTitleCode(owned, loadout.getEquippedTitleCode())) {
-                    c.rollback();
-                    return new PrefsWriteResult(WriteStatus.PRESET_INVALID, null, tables.ruleVersion());
-                }
-                MatchRankedPlayerPrefsRow existing = readPrefsForUpdate(c, playerId).orElseGet(() -> defaultPrefs(playerId));
-                long now = clockMs.getAsLong();
-                MatchRankedPlayerPrefsRow updated = existing.toBuilder()
-                        .setPlayerId(playerId)
-                        .setEquippedTalismanCode(loadout.getEquippedTalismanCode())
-                        .setEquippedAvatarPatternCode(loadout.getEquippedAvatarPatternCode())
-                        .setEquippedCardBgCode(loadout.getEquippedCardBgCode())
-                        .setEquippedTitleCode(loadout.getEquippedTitleCode())
-                        .setHideTalisman(loadout.getHideTalisman())
-                        .setUpdatedMs(now)
-                        .build();
-                upsertPrefs(c, updated);
-                c.commit();
-                return new PrefsWriteResult(WriteStatus.OK, updated, tables.ruleVersion());
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
+        return MatchTx.run(dataSource, c -> {
+            PlayerRouteAuthority.lock(c, List.of(playerId), 3); // 同 savePreset：两处写同一行
+            List<MatchRankedRewardRow> owned = readRewards(c, playerId);
+            if (!ownsCode(owned, RankedRewardKind.RANKED_REWARD_TALISMAN, loadout.getEquippedTalismanCode())
+                    || !ownsCode(owned, RankedRewardKind.RANKED_REWARD_AVATAR_PATTERN, loadout.getEquippedAvatarPatternCode())
+                    || !ownsCode(owned, RankedRewardKind.RANKED_REWARD_CARD_BACKGROUND, loadout.getEquippedCardBgCode())
+                    || !ownsTitleCode(owned, loadout.getEquippedTitleCode())) {
+                return new PrefsWriteResult(WriteStatus.PRESET_INVALID, null, tables.ruleVersion());
             }
+            MatchRankedPlayerPrefsRow existing = readPrefs(c, playerId).orElseGet(() -> defaultPrefs(playerId));
+            long now = clockMs.getAsLong();
+            MatchRankedPlayerPrefsRow updated = existing.toBuilder()
+                    .setPlayerId(playerId)
+                    .setEquippedTalismanCode(loadout.getEquippedTalismanCode())
+                    .setEquippedAvatarPatternCode(loadout.getEquippedAvatarPatternCode())
+                    .setEquippedCardBgCode(loadout.getEquippedCardBgCode())
+                    .setEquippedTitleCode(loadout.getEquippedTitleCode())
+                    .setHideTalisman(loadout.getHideTalisman())
+                    .setUpdatedMs(now)
+                    .build();
+            upsertPrefs(c, updated);
+            return new PrefsWriteResult(WriteStatus.OK, updated, tables.ruleVersion());
+        });
+    }
+
+    /**
+     * 成局事务的最后登记这一局：换季要等它了结。本季已经停招就不收，回 false，调用方整笔撤销。
+     *
+     * <p>先锁自己那一条闸再读：停招要改全部闸条，等得到所有还没提交的成局，所以停招提交以后不会再有旧季的局冒出来。
+     */
+    public boolean track(Connection c, long battleId, int seasonId) throws SQLException {
+        MatchRankedAdmissionGateRow stripe = MatchRankedAdmissionGateRow.newBuilder()
+                .setStripeId((int) Long.remainderUnsigned(battleId, MatchFeatureTables.RANKED_ADMISSION_STRIPES))
+                .build();
+        Optional<MatchRankedAdmissionGateRow> gate = db.findOneByPkForUpdate(c, stripe);
+        if (gate.isEmpty()) {
+            // 锁不住不存在的行：先补上再锁
+            db.insertIgnore(c, stripe);
+            gate = db.findOneByPkForUpdate(c, stripe);
+        }
+        if (seasonId <= gate.orElseThrow(() -> new SQLException("ranked admission gate row is missing")).getClosedSeasonId()) {
+            return false;
+        }
+        db.insert(c, MatchRankedUnsettledRow.newBuilder().setBattleId(battleId).setSeasonId(seasonId).build());
+        return true;
+    }
+
+    /** 这一局不会有流派增量要并了：没开成、作废、不计分，或者没人带得出流派。 */
+    public void forget(Connection c, long battleId) throws SQLException {
+        db.deleteByPk(c, MatchRankedUnsettledRow.newBuilder().setBattleId(battleId).build());
+    }
+
+    /** 同 {@link #forget(Connection, long)}，自己一笔事务。 */
+    public void forget(long battleId) throws SQLException {
+        new AuthorityJdbc(dataSource).tx(Deadline.after(3_000), s -> {
+            forget(s.connection(), battleId);
+            return null;
+        });
+    }
+
+    /** 作废的一局（节点丢失、到期强制中止）：不改分、不记场次，给每个人留一行「已作废」的战果，客户端查得到这一局的下文。 */
+    public void recordVoid(Connection c, long battleId, RankedMatchContext ctx, Map<Long, Integer> teamByPlayer, long nowMs) throws SQLException {
+        for (Map.Entry<Long, Integer> member : teamByPlayer.entrySet()) {
+            long playerId = member.getKey();
+            MatchRankedPlayerSeasonRow progress = readPlayerSeason(c, ctx.getSeasonId(), playerId)
+                    .orElse(MatchRankedPlayerSeasonRow.getDefaultInstance());
+            long rating = readCarryOverRating(c, playerId);
+            int tier = tables.tierFor(rating, progress.getQualified()).getNumber();
+            insertBattleRow(c, MatchRankedBattleRow.newBuilder()
+                    .setPlayerId(playerId)
+                    .setBattleId(battleId)
+                    .setSeasonId(ctx.getSeasonId())
+                    .setTeamSize(ctx.getTeamSize())
+                    .setStatus(RankedMatchRatingStatus.RANKED_MATCH_RATING_VOID_VALUE)
+                    .setOutcome(eBattleOutcome.BATTLE_OUTCOME_ONGOING_VALUE)
+                    .setPlayerTeamIndex(member.getValue())
+                    .setRatingBeforeCenti(rating)
+                    .setRatingAfterCenti(rating)
+                    .setTierBefore(tier)
+                    .setTierAfter(tier)
+                    .setSeasonValidMatchesAfter(progress.getValidMatches())
+                    .setSettledAtMs(nowMs)
+                    .build());
         }
     }
 
-    /** 幂等记录一局排位结算，同步更新本季进度、首次亮段、4/8/12 里程碑权益与排位战果明细。 */
-    public RankedBattleSettlementView recordBattleSettlement(SettlementInput in) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                Optional<MatchRankedBattleRow> existing = readBattleRow(c, in.playerId(), in.battleId());
-                if (existing.isPresent()) {
-                    c.rollback();
-                    return toBattleView(existing.get());
-                }
-                MatchRankedSeasonRow season = in.seasonId() != 0 ? readSeasonById(c, in.seasonId()).orElseGet(() -> {
-                    try { return ensureSeason(c); } catch (SQLException e) { throw new IllegalStateException(e); }
-                }) : ensureSeason(c);
-                int seasonId = season.getSeasonId();
-                long now = clockMs.getAsLong();
-                long carryRating = readCarryOverRating(c, in.playerId());
-                MatchRankedPlayerSeasonRow prev = readPlayerSeasonForUpdate(c, seasonId, in.playerId())
-                        .orElseGet(() -> defaultProgress(seasonId, in.playerId(), carryRating));
-
-                long beforeRating = prev.getRatingCenti();
-                RankedTier tierBefore = tables.tierFor(beforeRating, prev.getQualified());
-                boolean confirmed = in.status() == RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED;
-                long afterRating = confirmed ? Math.max(0L, beforeRating + in.ratingDeltaCenti()) : beforeRating;
-                long delta = afterRating - beforeRating;
-                boolean qualifiedAfter = prev.getQualified() || (confirmed && in.participated());
-                boolean newlyQualified = !prev.getQualified() && qualifiedAfter;
-                long qualifiedAt = prev.getQualified() ? prev.getQualifiedAtMs() : (newlyQualified ? now : 0L);
-                int validAfter = prev.getValidMatches() + (confirmed && in.participated() ? 1 : 0);
-                int wins = prev.getWins();
-                int losses = prev.getLosses();
-                int draws = prev.getDraws();
-                int curStreak = prev.getCurrentWinStreak();
-                int bestStreak = prev.getBestWinStreak();
-                if (confirmed) {
-                    if (in.outcome() == eBattleOutcome.BATTLE_OUTCOME_DRAW) {
-                        draws++;
-                    } else if ((in.playerTeamIndex() == 0 && in.outcome() == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN)
-                            || (in.playerTeamIndex() == 1 && in.outcome() == eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN)) {
-                        wins++;
-                        curStreak++;
-                        if (curStreak > bestStreak) {
-                            bestStreak = curStreak;
-                        }
-                    } else {
-                        losses++;
-                        curStreak = 0;
-                    }
-                }
-                long peak = qualifiedAfter ? Math.max(prev.getPeakRatingCenti(), afterRating) : prev.getPeakRatingCenti();
-                int bits = prev.getMilestoneBits();
-                List<RankedRewardEntitlement> unlocked = new ArrayList<>();
-                RankedRuleTable rule = tables.rule();
-                if (confirmed && in.participated()) {
-                    if ((bits & 1) == 0 && validAfter >= rule.getMilestoneAvatarMatches()) {
-                        bits |= 1;
-                        unlocked.add(grantReward(c, in.playerId(), seasonId, RankedRewardKind.RANKED_REWARD_AVATAR_PATTERN,
-                                rule.getMilestoneAvatarMatches(), season.getSeasonKey() + "_avatar_pattern", now));
-                    }
-                    if ((bits & 2) == 0 && validAfter >= rule.getMilestoneCardMatches()) {
-                        bits |= 2;
-                        unlocked.add(grantReward(c, in.playerId(), seasonId, RankedRewardKind.RANKED_REWARD_CARD_BACKGROUND,
-                                rule.getMilestoneCardMatches(), season.getSeasonKey() + "_card_bg", now));
-                    }
-                    if ((bits & 4) == 0 && validAfter >= rule.getMilestoneTalismanMatches()) {
-                        bits |= 4;
-                        unlocked.add(grantReward(c, in.playerId(), seasonId, RankedRewardKind.RANKED_REWARD_TALISMAN,
-                                rule.getMilestoneTalismanMatches(), season.getSeasonKey() + "_qingyun_talisman", now));
-                    }
-                    int winTarget = tables.winMilestoneMatches();
-                    if ((bits & 8) == 0 && winTarget > 0 && wins >= winTarget) {
-                        bits |= 8;
-                        unlocked.add(grantReward(c, in.playerId(), seasonId, RankedRewardKind.RANKED_REWARD_WIN_MILESTONE,
-                                winTarget, season.getSeasonKey() + "_win_milestone_" + winTarget, now));
-                    }
-                }
-                MatchRankedPlayerSeasonRow nextProgress = prev.toBuilder()
-                        .setSeasonId(seasonId)
-                        .setPlayerId(in.playerId())
-                        .setQualified(qualifiedAfter)
-                        .setRatingCenti(afterRating)
-                        .setPeakRatingCenti(peak)
-                        .setValidMatches(validAfter)
-                        .setWins(wins)
-                        .setLosses(losses)
-                        .setDraws(draws)
-                        .setQualifiedAtMs(qualifiedAt)
-                        .setMilestoneBits(bits)
-                        .setUpdatedMs(now)
-                        .setCurrentWinStreak(curStreak)
-                        .setBestWinStreak(bestStreak)
-                        .build();
-                upsertPlayerSeason(c, nextProgress);
-
-                RankedTier tierAfter = tables.tierFor(afterRating, qualifiedAfter);
-                RankedBattleSettlementView.Builder viewBuilder = RankedBattleSettlementView.newBuilder()
-                        .setBattleId(in.battleId())
-                        .setSeasonId(seasonId)
-                        .setTeamSize(in.teamSize())
-                        .setStatus(in.status())
-                        .setOutcome(in.outcome())
-                        .setPlayerTeamIndex(in.playerTeamIndex())
-                        .setTotalRounds(in.totalRounds())
-                        .setParticipated(in.participated())
-                        .setFled(in.fled())
-                        .setRatingBeforeCenti(beforeRating)
-                        .setRatingAfterCenti(afterRating)
-                        .setRatingDeltaCenti(delta)
-                        .setTierBefore(tierBefore)
-                        .setTierAfter(tierAfter)
-                        .setNewlyQualified(newlyQualified)
-                        .setSeasonValidMatchesAfter(validAfter)
-                        .addAllNewlyUnlockedRewards(unlocked)
-                        .setSettledAtMs(now)
-                        .setCharacterPresetId(in.characterPresetId())
-                        .setPetPresetId(in.petPresetId())
-                        .setWinStreakAfter(curStreak);
-                byte[] rewardBlob = NetworkProbes.bytes(RankedBattleSettlementView.newBuilder()
-                        .addAllNewlyUnlockedRewards(unlocked).build());
-                insertBattleRow(c, MatchRankedBattleRow.newBuilder()
-                        .setPlayerId(in.playerId())
-                        .setBattleId(in.battleId())
-                        .setSeasonId(seasonId)
-                        .setTeamSize(in.teamSize())
-                        .setStatus(in.status().getNumber())
-                        .setOutcome(in.outcome().getNumber())
-                        .setPlayerTeamIndex(in.playerTeamIndex())
-                        .setTotalRounds(in.totalRounds())
-                        .setParticipated(in.participated())
-                        .setFled(in.fled())
-                        .setRatingBeforeCenti(beforeRating)
-                        .setRatingAfterCenti(afterRating)
-                        .setRatingDeltaCenti(delta)
-                        .setTierBefore(tierBefore.getNumber())
-                        .setTierAfter(tierAfter.getNumber())
-                        .setNewlyQualified(newlyQualified)
-                        .setSeasonValidMatchesAfter(validAfter)
-                        .setNewlyUnlockedRewardsProto(ByteString.copyFrom(rewardBlob))
-                        .setSettledAtMs(now)
-                        .setCharacterPresetId(in.characterPresetId())
-                        .setPetPresetId(in.petPresetId())
-                        .setWinStreakAfter(curStreak)
-                        .build());
-                c.commit();
-                return viewBuilder.build();
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
-            }
-        }
-    }
-
-    /** 与 {@code RatingStore.applyOnce} 同事务落账整场排位结算，并返回本季已亮段玩家分值供排行榜投递。 */
-    public SeasonCommitResult recordBattleResultInTx(Connection c, BattleResultEvent event,
-                                                     Map<Long, Long> preCenti, Map<Long, Long> nextCenti,
-                                                     long nowMs) throws SQLException {
-        return recordBattleResultInTx(c, event, preCenti, nextCenti, false, nowMs);
-    }
-
-    /** 同 {@link #recordBattleResultInTx(Connection, BattleResultEvent, Map, Map, long)}，显式区分 0 回合局与回合打满平局。 */
-    public SeasonCommitResult recordBattleResultInTx(Connection c, BattleResultEvent event,
-                                                     Map<Long, Long> preCenti, Map<Long, Long> nextCenti,
-                                                     boolean roundCapDraw, long nowMs) throws SQLException {
+    /**
+     * 与评分同事务落账一局论剑：本季进度、首次亮段、里程碑权益、宿敌账本、各人战果，流派增量留在这一局的待了结行上。
+     *
+     * @param preCenti 全部参战者入账前的评分，角色已经注销删掉的也在里面（按默认分给对手算分）
+     * @param after    还在的人入账后的成绩。只给他们写行：删掉的人不再留下新的一行，别人的账本上也不再写他的名字
+     * @return 本季已亮段的人交给赛季榜的成绩
+     */
+    public SeasonCommitResult recordBattleResultInTx(Connection c, BattleResultEvent event, Map<Long, Long> preCenti,
+                                                     Map<Long, Score> after, boolean roundCapDraw, long nowMs) throws SQLException {
         RankedMatchContext ctx = event.getRankedContext();
         int requestedSeasonId = ctx.getSeasonId();
         MatchRankedSeasonRow season = requestedSeasonId != 0
@@ -523,15 +404,14 @@ public final class RankedStore {
                 teamByPlayer.putIfAbsent(pid, team.getTeamIndex());
             }
         }
-        Map<Long, Long> qualifiedScores = new java.util.LinkedHashMap<>();
-        Map<Long, RankedBattleSettlementView> views = new java.util.LinkedHashMap<>();
-        List<Long> sortedPlayers = new ArrayList<>(nextCenti.keySet());
+        Map<Long, Score> qualified = new java.util.LinkedHashMap<>();
+        List<Long> sortedPlayers = new ArrayList<>(preCenti.keySet());
         sortedPlayers.sort(Long::compareUnsigned);
         RankedRuleTable rule = tables.rule();
         Map<Long, MatchRankedPlayerSeasonRow> preSeasonRows = new HashMap<>();
         for (long pid : sortedPlayers) {
             preSeasonRows.put(pid, readPlayerSeasonForUpdate(c, seasonId, pid)
-                    .orElseGet(() -> defaultProgress(seasonId, pid, preCenti.getOrDefault(pid, RankedTables.INITIAL_RATING_CENTI))));
+                    .orElseGet(() -> defaultProgress(seasonId, pid, preCenti.get(pid))));
         }
         boolean zeroRound = event.getTotalRounds() == 0;
         eBattleOutcome effectiveOutcome = roundCapDraw ? eBattleOutcome.BATTLE_OUTCOME_DRAW : event.getOutcome();
@@ -557,85 +437,51 @@ public final class RankedStore {
                         .ifPresent(row -> priorRivalries.put(pair, row));
             }
         }
-        Map<String, FeaturedBuildMatchDelta> buildDeltas = new java.util.TreeMap<>();
+        long highTierMin = rule.getTierQingfengCenti() == 0 ? 152_000L : Integer.toUnsignedLong(rule.getTierQingfengCenti());
+        Map<String, MatchRankedFeaturedBuildRow.Builder> builds = new java.util.TreeMap<>();
         for (long playerId : sortedPlayers) {
-            Optional<MatchRankedBattleRow> existing = readBattleRow(c, playerId, event.getBattleId());
-            if (existing.isPresent()) {
-                RankedBattleSettlementView view = toBattleView(existing.get());
-                views.put(playerId, view);
-                Optional<MatchRankedPlayerSeasonRow> curRow = readPlayerSeason(c, seasonId, playerId);
-                if (curRow.isPresent() && curRow.get().getQualified()) {
-                    qualifiedScores.put(playerId, curRow.get().getRatingCenti());
-                }
+            Score score = after.get(playerId);
+            if (score == null) {
                 continue;
             }
-            long beforeRating = preCenti.getOrDefault(playerId, RankedTables.INITIAL_RATING_CENTI);
-            long afterRating = zeroRound ? beforeRating : nextCenti.getOrDefault(playerId, beforeRating);
-            long delta = afterRating - beforeRating;
+            long beforeRating = preCenti.get(playerId);
+            long afterRating = score.ratingCenti();
             boolean fled = fledSet.contains(playerId);
             int teamIndex = teamByPlayer.getOrDefault(playerId, 0);
             boolean playerWon = !zeroRound && (
                     (teamIndex == 0 && effectiveOutcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN)
                             || (teamIndex == 1 && effectiveOutcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN));
-            boolean participated = !zeroRound && ((factsByPlayer.containsKey(playerId) || settlementsByPlayer.containsKey(playerId))
-                    ? RankedTables.evaluateParticipation(factsByPlayer.get(playerId),
-                            settlementsByPlayer.get(playerId), event.getTotalRounds(), playerWon, fled)
-                    : !fled);
-            RankedPresetSelection presets = loadoutByPlayer.get(playerId);
-            int charPresetId = presets != null ? presets.getCharacterPresetId() : rule.getDefaultCharacterPresetId();
-            int petPresetId = presets != null ? presets.getPetPresetId() : rule.getDefaultPetPresetId();
-
+            boolean participated = RankedTables.evaluateParticipation(factsByPlayer.get(playerId),
+                    settlementsByPlayer.get(playerId), event.getTotalRounds(), playerWon, fled);
+            // 用本人真实养成的局没有预设，留 0
+            RankedPresetSelection presets = loadoutByPlayer.getOrDefault(playerId, RankedPresetSelection.getDefaultInstance());
             MatchRankedPlayerSeasonRow prev = preSeasonRows.get(playerId);
             RankedTier tierBefore = tables.tierFor(beforeRating, prev.getQualified());
+            MatchRankedBattleRow.Builder battle = MatchRankedBattleRow.newBuilder()
+                    .setPlayerId(playerId)
+                    .setBattleId(event.getBattleId())
+                    .setSeasonId(seasonId)
+                    .setTeamSize(teamSize)
+                    .setOutcome(effectiveOutcome.getNumber())
+                    .setPlayerTeamIndex(teamIndex)
+                    .setTotalRounds(event.getTotalRounds())
+                    .setParticipated(participated)
+                    .setFled(fled)
+                    .setRatingBeforeCenti(beforeRating)
+                    .setRatingAfterCenti(afterRating)
+                    .setRatingDeltaCenti(afterRating - beforeRating)
+                    .setTierBefore(tierBefore.getNumber())
+                    .setSettledAtMs(nowMs)
+                    .setCharacterPresetId(presets.getCharacterPresetId())
+                    .setPetPresetId(presets.getPetPresetId());
             if (zeroRound) {
-                // 0 回合不计分、不改胜负/连胜/宿敌与段位里程碑，仅落盘 ZERO_ROUND 战报视图。
-                RankedBattleSettlementView view = RankedBattleSettlementView.newBuilder()
-                        .setBattleId(event.getBattleId())
-                        .setSeasonId(seasonId)
-                        .setTeamSize(teamSize)
-                        .setStatus(RankedMatchRatingStatus.RANKED_MATCH_RATING_ZERO_ROUND)
-                        .setOutcome(effectiveOutcome)
-                        .setPlayerTeamIndex(teamIndex)
-                        .setTotalRounds(0)
-                        .setParticipated(false)
-                        .setFled(fled)
-                        .setRatingBeforeCenti(beforeRating)
-                        .setRatingAfterCenti(beforeRating)
-                        .setRatingDeltaCenti(0L)
-                        .setTierBefore(tierBefore)
-                        .setTierAfter(tierBefore)
-                        .setNewlyQualified(false)
-                        .setSeasonValidMatchesAfter(prev.getValidMatches())
-                        .setSettledAtMs(nowMs)
-                        .setCharacterPresetId(charPresetId)
-                        .setPetPresetId(petPresetId)
-                        .setWinStreakAfter(prev.getCurrentWinStreak())
-                        .build();
-                insertBattleRow(c, MatchRankedBattleRow.newBuilder()
-                        .setPlayerId(playerId)
-                        .setBattleId(event.getBattleId())
-                        .setSeasonId(seasonId)
-                        .setTeamSize(teamSize)
+                // 0 回合不计分，胜负、连胜、宿敌与里程碑都不动，只留一行战果
+                insertBattleRow(c, battle
                         .setStatus(RankedMatchRatingStatus.RANKED_MATCH_RATING_ZERO_ROUND_VALUE)
-                        .setOutcome(effectiveOutcome.getNumber())
-                        .setPlayerTeamIndex(teamIndex)
-                        .setTotalRounds(0)
-                        .setParticipated(false)
-                        .setFled(fled)
-                        .setRatingBeforeCenti(beforeRating)
-                        .setRatingAfterCenti(beforeRating)
-                        .setRatingDeltaCenti(0L)
-                        .setTierBefore(tierBefore.getNumber())
                         .setTierAfter(tierBefore.getNumber())
-                        .setNewlyQualified(false)
                         .setSeasonValidMatchesAfter(prev.getValidMatches())
-                        .setNewlyUnlockedRewardsProto(ByteString.EMPTY)
-                        .setSettledAtMs(nowMs)
-                        .setCharacterPresetId(charPresetId)
-                        .setPetPresetId(petPresetId)
                         .setWinStreakAfter(prev.getCurrentWinStreak())
                         .build());
-                views.put(playerId, view);
                 continue;
             }
             boolean qualifiedAfter = prev.getQualified() || participated;
@@ -721,115 +567,80 @@ public final class RankedStore {
                     .setUpdatedMs(nowMs)
                     .setCurrentWinStreak(curStreak)
                     .setBestWinStreak(bestStreak)
+                    // 刚亮段的人从这一刻起才在榜上
+                    .setRankAchievedMs(newlyQualified ? nowMs : score.achievedMs())
                     .build();
-            upsertPlayerSeason(c, nextProgress);
+            db.save(c, nextProgress);
             if (qualifiedAfter) {
-                qualifiedScores.put(playerId, afterRating);
+                qualified.put(playerId, new Score(afterRating, nextProgress.getRankAchievedMs(), score.games()));
             }
             boolean revengedRival = false;
             String revengedOpponentName = "";
             int revengedWinsAfter = 0;
             int revengedLossesAfter = 0;
-            if (!zeroRound) {
-                boolean isDraw = effectiveOutcome == eBattleOutcome.BATTLE_OUTCOME_DRAW;
-                long bestRevengeOpp = 0L;
-                MatchRankedRivalryRow bestRevengePrior = null;
-                for (long oppId : sortedPlayers) {
-                    if (teamByPlayer.getOrDefault(oppId, 0) == teamIndex) {
-                        continue;
-                    }
-                    MatchRankedRivalryRow prior = priorRivalries.get(new RivalryPair(playerId, oppId));
-                    BattleSettlementData oppSt = settlementsByPlayer.get(oppId);
-                    String oppName = (oppSt != null && !oppSt.getPlayerDisplayName().isEmpty())
-                            ? oppSt.getPlayerDisplayName()
-                            : (prior != null ? prior.getOpponentName() : "");
-                    if (playerWon && isRivalryRevengeTarget(prior)) {
-                        boolean better = bestRevengePrior == null
-                                || Integer.compareUnsigned(prior.getLosses(), bestRevengePrior.getLosses()) > 0
-                                || (prior.getLosses() == bestRevengePrior.getLosses()
-                                        && Integer.compareUnsigned(prior.getWins(), bestRevengePrior.getWins()) > 0)
-                                || (prior.getLosses() == bestRevengePrior.getLosses()
-                                        && prior.getWins() == bestRevengePrior.getWins()
-                                        && Long.compareUnsigned(oppId, bestRevengeOpp) < 0);
-                        if (better) {
-                            bestRevengeOpp = oppId;
-                            bestRevengePrior = prior;
-                            revengedOpponentName = oppName;
-                        }
-                    }
-                    MatchRankedRivalryRow nextRivalry = buildNextRivalryRow(seasonId, playerId, oppId, oppName,
-                            prior, isDraw, playerWon, event.getBattleId(), nowMs);
-                    upsertRivalryRow(c, nextRivalry);
+            boolean isDraw = effectiveOutcome == eBattleOutcome.BATTLE_OUTCOME_DRAW;
+            boolean opponentRemoved = false;
+            long bestRevengeOpp = 0L;
+            MatchRankedRivalryRow bestRevengePrior = null;
+            for (long oppId : sortedPlayers) {
+                if (teamByPlayer.getOrDefault(oppId, 0) == teamIndex) {
+                    continue;
                 }
-                BattleSettlementData selfSt = settlementsByPlayer.get(playerId);
-                if (bestRevengePrior != null) {
-                    revengedRival = true;
-                    revengedWinsAfter = bestRevengePrior.getWins() + 1;
-                    revengedLossesAfter = bestRevengePrior.getLosses();
-                } else if (playerWon && selfSt != null && selfSt.getRevengedRival()) {
-                    revengedRival = true;
-                    revengedOpponentName = selfSt.getRevengedOpponentName();
-                    revengedWinsAfter = selfSt.getRevengedWinsAfter();
-                    revengedLossesAfter = selfSt.getRevengedLossesAfter();
+                MatchRankedRivalryRow prior = priorRivalries.get(new RivalryPair(playerId, oppId));
+                BattleSettlementData oppSt = settlementsByPlayer.get(oppId);
+                String oppName;
+                if (!after.containsKey(oppId)) {
+                    opponentRemoved = true;
+                    oppName = "";
+                } else if (oppSt != null && !oppSt.getPlayerDisplayName().isEmpty()) {
+                    oppName = oppSt.getPlayerDisplayName();
+                } else {
+                    oppName = prior != null ? prior.getOpponentName() : "";
                 }
-                if (!ctx.getUseFreePreset() && participated && selfSt != null) {
-                    collectFeaturedBuildDelta(buildDeltas, rule.getTierQingfengCenti(),
-                            playerId, selfSt, afterRating, playerWon);
+                if (playerWon && isRivalryRevengeTarget(prior)) {
+                    boolean better = bestRevengePrior == null
+                            || Integer.compareUnsigned(prior.getLosses(), bestRevengePrior.getLosses()) > 0
+                            || (prior.getLosses() == bestRevengePrior.getLosses()
+                                    && Integer.compareUnsigned(prior.getWins(), bestRevengePrior.getWins()) > 0)
+                            || (prior.getLosses() == bestRevengePrior.getLosses()
+                                    && prior.getWins() == bestRevengePrior.getWins()
+                                    && Long.compareUnsigned(oppId, bestRevengeOpp) < 0);
+                    if (better) {
+                        bestRevengeOpp = oppId;
+                        bestRevengePrior = prior;
+                        revengedOpponentName = oppName;
+                    }
+                }
+                MatchRankedRivalryRow rivalry = nextRivalryRow(seasonId, playerId, oppId, oppName, prior, isDraw, playerWon,
+                        event.getBattleId(), nowMs);
+                if (prior == null) {
+                    db.insert(c, rivalry);
+                } else {
+                    db.updateByPk(c, rivalry);
                 }
             }
-            RankedTier tierAfter = tables.tierFor(afterRating, qualifiedAfter);
-            RankedBattleSettlementView view = RankedBattleSettlementView.newBuilder()
-                    .setBattleId(event.getBattleId())
-                    .setSeasonId(seasonId)
-                    .setTeamSize(teamSize)
-                    .setStatus(RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED)
-                    .setOutcome(effectiveOutcome)
-                    .setPlayerTeamIndex(teamIndex)
-                    .setTotalRounds(event.getTotalRounds())
-                    .setParticipated(participated)
-                    .setFled(fled)
-                    .setRatingBeforeCenti(beforeRating)
-                    .setRatingAfterCenti(afterRating)
-                    .setRatingDeltaCenti(delta)
-                    .setTierBefore(tierBefore)
-                    .setTierAfter(tierAfter)
-                    .setNewlyQualified(newlyQualified)
-                    .setSeasonValidMatchesAfter(validAfter)
-                    .addAllNewlyUnlockedRewards(unlocked)
-                    .setSettledAtMs(nowMs)
-                    .setCharacterPresetId(charPresetId)
-                    .setPetPresetId(petPresetId)
-                    .setWinStreakAfter(curStreak)
-                    .setEndedOpponentStreak(endedOpponentStreak)
-                    .setRevengedRival(revengedRival)
-                    .setRevengedOpponentName(revengedOpponentName)
-                    .setRevengedWinsAfter(revengedWinsAfter)
-                    .setRevengedLossesAfter(revengedLossesAfter)
-                    .build();
-            byte[] rewardBlob = NetworkProbes.bytes(RankedBattleSettlementView.newBuilder()
-                    .addAllNewlyUnlockedRewards(unlocked).build());
-            insertBattleRow(c, MatchRankedBattleRow.newBuilder()
-                    .setPlayerId(playerId)
-                    .setBattleId(event.getBattleId())
-                    .setSeasonId(seasonId)
-                    .setTeamSize(teamSize)
+            BattleSettlementData selfSt = settlementsByPlayer.get(playerId);
+            if (bestRevengePrior != null) {
+                revengedRival = true;
+                revengedWinsAfter = bestRevengePrior.getWins() + 1;
+                revengedLossesAfter = bestRevengePrior.getLosses();
+            } else if (playerWon && selfSt != null && selfSt.getRevengedRival()) {
+                revengedRival = true;
+                // 战斗服只给名字、不说是哪一个对手：有对手已经删角就不写，免得把他的名字又留下来
+                revengedOpponentName = opponentRemoved ? "" : selfSt.getRevengedOpponentName();
+                revengedWinsAfter = selfSt.getRevengedWinsAfter();
+                revengedLossesAfter = selfSt.getRevengedLossesAfter();
+            }
+            if (!ctx.getUseFreePreset() && participated && selfSt != null) {
+                collectFeaturedBuild(builds, highTierMin, playerId, selfSt, afterRating, playerWon);
+            }
+            insertBattleRow(c, battle
                     .setStatus(RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED_VALUE)
-                    .setOutcome(effectiveOutcome.getNumber())
-                    .setPlayerTeamIndex(teamIndex)
-                    .setTotalRounds(event.getTotalRounds())
-                    .setParticipated(participated)
-                    .setFled(fled)
-                    .setRatingBeforeCenti(beforeRating)
-                    .setRatingAfterCenti(afterRating)
-                    .setRatingDeltaCenti(delta)
-                    .setTierBefore(tierBefore.getNumber())
-                    .setTierAfter(tierAfter.getNumber())
+                    .setTierAfter(tables.tierFor(afterRating, qualifiedAfter).getNumber())
                     .setNewlyQualified(newlyQualified)
                     .setSeasonValidMatchesAfter(validAfter)
-                    .setNewlyUnlockedRewardsProto(ByteString.copyFrom(rewardBlob))
-                    .setSettledAtMs(nowMs)
-                    .setCharacterPresetId(charPresetId)
-                    .setPetPresetId(petPresetId)
+                    .setNewlyUnlockedRewardsProto(ByteString.copyFrom(NetworkProbes.bytes(
+                            RankedBattleSettlementView.newBuilder().addAllNewlyUnlockedRewards(unlocked).build())))
                     .setWinStreakAfter(curStreak)
                     .setEndedOpponentStreak(endedOpponentStreak)
                     .setRevengedRival(revengedRival)
@@ -837,271 +648,26 @@ public final class RankedStore {
                     .setRevengedWinsAfter(revengedWinsAfter)
                     .setRevengedLossesAfter(revengedLossesAfter)
                     .build());
-            views.put(playerId, view);
         }
-        if (!buildDeltas.isEmpty()) {
-            applyFeaturedBuildDeltasTx(c, seasonId, event.getBattleId(), teamSize, event.getTotalRounds(), nowMs, buildDeltas);
+        if (builds.isEmpty()) {
+            forget(c, event.getBattleId());
+        } else {
+            MatchRankedFeaturedBuildList.Builder list = MatchRankedFeaturedBuildList.newBuilder();
+            for (MatchRankedFeaturedBuildRow.Builder build : builds.values()) {
+                list.addBuilds(build.setSeasonId(seasonId)
+                        .setFeaturedBattleId(event.getBattleId())
+                        .setFeaturedTeamSize(teamSize)
+                        .setFeaturedTotalRounds(event.getTotalRounds())
+                        .setUpdatedMs(nowMs));
+            }
+            db.save(c, MatchRankedUnsettledRow.newBuilder()
+                    .setBattleId(event.getBattleId())
+                    .setSeasonId(seasonId)
+                    .setFeaturedBuilds(ByteString.copyFrom(NetworkProbes.bytes(list.build())))
+                    .build());
         }
         long rankGen = season.getRankGeneration() != 0L ? season.getRankGeneration() : Integer.toUnsignedLong(seasonId);
-        return new SeasonCommitResult(seasonId, season.getSeasonKey(), rankGen,
-                Map.copyOf(qualifiedScores), Map.copyOf(views));
-    }
-
-    /** 记录作废对局（节点丢失/强制中止）：不改分、不记有效场次、不发里程碑权益，幂等落明细供客户端查询。 */
-    public void recordVoidBattle(long battleId, RankedMatchContext ctx, List<Long> playerIds) throws SQLException {
-        if (battleId == 0L || playerIds == null || playerIds.isEmpty()) {
-            return;
-        }
-        Map<Long, RankedPresetSelection> loadoutByPlayer = new HashMap<>();
-        if (ctx != null) {
-            for (RankedMemberLoadout m : ctx.getMembersList()) {
-                loadoutByPlayer.put(m.getPlayerId(), m.getPresets());
-            }
-        }
-        int seasonId = ctx != null ? ctx.getSeasonId() : 0;
-        int teamSize = ctx != null ? ctx.getTeamSize() : 0;
-        for (long playerId : playerIds) {
-            RankedPresetSelection p = loadoutByPlayer.get(playerId);
-            recordBattleSettlement(new SettlementInput(
-                    playerId, battleId, seasonId, teamSize,
-                    RankedMatchRatingStatus.RANKED_MATCH_RATING_VOID,
-                    eBattleOutcome.BATTLE_OUTCOME_ONGOING,
-                    0, 0, false, false, 0L,
-                    p != null ? p.getCharacterPresetId() : tables.rule().getDefaultCharacterPresetId(),
-                    p != null ? p.getPetPresetId() : tables.rule().getDefaultPetPresetId()));
-        }
-    }
-
-    /** 换季第 1 步（幂等）：将当前 ACTIVE 赛季置为 SETTLING，阻断旧季新局准入；已成局仍回流旧季结算。 */
-    public MatchRankedSeasonRow beginSeasonRollover(int seasonId) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                MatchRankedSeasonRow cur = readSeasonById(c, seasonId)
-                        .orElseThrow(() -> new SQLException("赛季不存在 season=" + seasonId));
-                if (cur.getState() == RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE) {
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "UPDATE match_ranked_season SET state=? WHERE season_id=?")) {
-                        ps.setInt(1, RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE);
-                        ps.setInt(2, seasonId);
-                        ps.executeUpdate();
-                    }
-                    cur = cur.toBuilder().setState(RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE).build();
-                }
-                c.commit();
-                return cur;
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
-            }
-        }
-    }
-
-    /** 换季批处理单事务玩家上限，避免大赛季单事务撞 TiDB 事务体积/锁超时上限。 */
-    public static final int SEAL_BATCH_SIZE = 200;
-
-    /**
-     * 换季第 2 步（幂等可恢复、分批短事务）：对 SETTLING 赛季执行封榜钩子、按 (rating DESC, qualified_at_ms ASC, player_id ASC)
-     * 分批落定最终名次与荣誉（榜首须 >= 无双线 185000，否则榜首空缺）、旧季置 CLOSED 并开启 S+1（Elo 由 match_rating 继承，不预写新季榜）。
-     */
-    public MatchRankedSeasonRow sealSeasonAndOpenNext(int seasonId, Map<Long, String> playerNames,
-                                                      RankFreezeHook freezeHook) throws Exception {
-        java.util.function.LongFunction<String> nameLookup = id -> playerNames == null ? "" : playerNames.getOrDefault(id, "");
-        return sealSeasonAndOpenNext(seasonId, nameLookup, freezeHook, SEAL_BATCH_SIZE);
-    }
-
-    /** 同 {@link #sealSeasonAndOpenNext(int, Map, RankFreezeHook)}，按需懒查榜首昵称并支持自定义每批人数（单测可调小验证多批次提交）。 */
-    public MatchRankedSeasonRow sealSeasonAndOpenNext(int seasonId, java.util.function.LongFunction<String> championNameLookup,
-                                                      RankFreezeHook freezeHook, int batchSize) throws Exception {
-        int effectiveBatch = Math.max(1, batchSize);
-        MatchRankedSeasonRow cur;
-        try (Connection c = dataSource.getConnection()) {
-            cur = readSeasonById(c, seasonId)
-                    .orElseThrow(() -> new SQLException("赛季不存在 season=" + seasonId));
-        }
-        int nextId = seasonId + 1;
-        if (cur.getState() == RankedSeasonState.RANKED_SEASON_STATE_CLOSED_VALUE) {
-            try (Connection c = dataSource.getConnection()) {
-                Optional<MatchRankedSeasonRow> existingNext = readSeasonById(c, nextId);
-                if (existingNext.isPresent()) {
-                    return existingNext.get();
-                }
-            }
-        }
-        if (cur.getState() == RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE) {
-            cur = beginSeasonRollover(seasonId);
-        }
-        if (freezeHook != null && !cur.getRankBoardSealed()) {
-            freezeHook.freeze(cur);
-        }
-
-        // SETTLING 态已冻结该赛季所有新战果，可安全在事务外读取全量达标名单并排序，随后按固定批次短事务幂等落奖。
-        List<MatchRankedPlayerSeasonRow> qualified = new ArrayList<>();
-        try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "SELECT season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,wins,losses,draws,qualified_at_ms,milestone_bits,final_rank,champion_awarded,updated_ms,current_win_streak,best_win_streak "
-                             + "FROM match_ranked_player_season WHERE season_id=? AND qualified=1")) {
-            ps.setInt(1, seasonId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    qualified.add(scanPlayerSeason(rs));
-                }
-            }
-        }
-        qualified.sort((a, b) -> {
-            int scoreCmp = Long.compare(b.getRatingCenti(), a.getRatingCenti());
-            if (scoreCmp != 0) return scoreCmp;
-            int timeCmp = Long.compareUnsigned(a.getQualifiedAtMs(), b.getQualifiedAtMs());
-            if (timeCmp != 0) return timeCmp;
-            return Long.compareUnsigned(a.getPlayerId(), b.getPlayerId());
-        });
-        long wushuangMin = Integer.toUnsignedLong(tables.rule().getTierWushuangCenti());
-        long champId = 0L;
-        String champName = "";
-        long champScore = 0L;
-        if (!qualified.isEmpty() && qualified.getFirst().getRatingCenti() >= wushuangMin) {
-            champId = qualified.getFirst().getPlayerId();
-            champScore = qualified.getFirst().getRatingCenti();
-            if (championNameLookup != null) {
-                String resolved = championNameLookup.apply(champId);
-                champName = resolved == null ? "" : resolved;
-            }
-        }
-
-        long now = clockMs.getAsLong();
-        String seasonKey = cur.getSeasonKey();
-        for (int start = 0; start < qualified.size(); start += effectiveBatch) {
-            int end = Math.min(qualified.size(), start + effectiveBatch);
-            sealQualifiedBatch(seasonId, seasonKey, qualified, start, end, champId, now);
-        }
-
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                MatchRankedSeasonRow locked = readSeasonByIdForUpdate(c, seasonId)
-                        .orElseThrow(() -> new SQLException("赛季不存在 season=" + seasonId));
-                Optional<MatchRankedSeasonRow> alreadyNext = readSeasonById(c, nextId);
-                if (locked.getState() == RankedSeasonState.RANKED_SEASON_STATE_CLOSED_VALUE && alreadyNext.isPresent()) {
-                    c.commit();
-                    return alreadyNext.get();
-                }
-                releaseSeasonFeaturedReplaysTx(c, seasonId);
-                try (PreparedStatement upd = c.prepareStatement(
-                        "UPDATE match_ranked_season SET state=?,champion_player_id=?,champion_name=?,champion_rating_centi=?,rank_board_sealed=1 WHERE season_id=?")) {
-                    upd.setInt(1, RankedSeasonState.RANKED_SEASON_STATE_CLOSED_VALUE);
-                    upd.setObject(2, PbMysql.uint64(champId));
-                    upd.setString(3, champName);
-                    upd.setLong(4, champScore);
-                    upd.setInt(5, seasonId);
-                    upd.executeUpdate();
-                }
-                if (alreadyNext.isPresent()) {
-                    c.commit();
-                    invalidateFeaturedCache(seasonId);
-                    return alreadyNext.get();
-                }
-                RankedRuleTable rule = tables.rule();
-                long start = now;
-                long end = start + Integer.toUnsignedLong(rule.getSeasonDurationDays()) * MILLIS_PER_DAY;
-                MatchRankedSeasonRow nextSeason = MatchRankedSeasonRow.newBuilder()
-                        .setSeasonId(nextId)
-                        .setSeasonKey("s" + nextId)
-                        .setSeasonName("第" + nextId + "赛季")
-                        .setRankGeneration(Integer.toUnsignedLong(nextId))
-                        .setRuleVersion(rule.getRuleVersion())
-                        .setState(RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE)
-                        .setStartMs(start)
-                        .setEndMs(end)
-                        .setBattleConfigId(rule.getBattleConfigId())
-                        .build();
-                try (PreparedStatement ins = c.prepareStatement(
-                        "INSERT INTO match_ranked_season(season_id,season_key,season_name,rank_generation,rule_version,state,start_ms,end_ms,battle_config_id,champion_player_id,champion_name,champion_rating_centi,rank_board_sealed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
-                    ins.setInt(1, nextSeason.getSeasonId());
-                    ins.setString(2, nextSeason.getSeasonKey());
-                    ins.setString(3, nextSeason.getSeasonName());
-                    ins.setObject(4, PbMysql.uint64(nextSeason.getRankGeneration()));
-                    ins.setInt(5, nextSeason.getRuleVersion());
-                    ins.setInt(6, nextSeason.getState());
-                    ins.setObject(7, PbMysql.uint64(nextSeason.getStartMs()));
-                    ins.setObject(8, PbMysql.uint64(nextSeason.getEndMs()));
-                    ins.setInt(9, nextSeason.getBattleConfigId());
-                    ins.setObject(10, PbMysql.uint64(0L));
-                    ins.setString(11, "");
-                    ins.setLong(12, 0L);
-                    ins.setBoolean(13, false);
-                    ins.executeUpdate();
-                }
-                c.commit();
-                invalidateFeaturedCache(seasonId);
-                return nextSeason;
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
-            }
-        }
-    }
-
-    private void sealQualifiedBatch(int seasonId, String seasonKey, List<MatchRankedPlayerSeasonRow> qualified,
-                                    int start, int end, long champId, long now) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                for (int i = start; i < end; i++) {
-                    MatchRankedPlayerSeasonRow row = qualified.get(i);
-                    long rankPos = i + 1L;
-                    boolean isChamp = champId != 0L && row.getPlayerId() == champId;
-                    RankedTier peakTier = tables.tierFor(row.getPeakRatingCenti(), true);
-                    if (peakTier == RankedTier.RANKED_TIER_YUNZHANG
-                            || peakTier == RankedTier.RANKED_TIER_TIANSHU
-                            || peakTier == RankedTier.RANKED_TIER_WUSHUANG) {
-                        String tierCode = switch (peakTier) {
-                            case RANKED_TIER_WUSHUANG -> "wushuang";
-                            case RANKED_TIER_TIANSHU -> "tianshu";
-                            default -> "yunzhang";
-                        };
-                        grantReward(c, row.getPlayerId(), seasonId, RankedRewardKind.RANKED_REWARD_TIER_BADGE,
-                                peakTier.getNumber(), seasonKey + "_tier_badge_" + tierCode, now);
-                        grantReward(c, row.getPlayerId(), seasonId, RankedRewardKind.RANKED_REWARD_TIER_TITLE,
-                                peakTier.getNumber(), seasonKey + "_tier_title_" + tierCode, now);
-                    }
-                    if (isChamp) {
-                        grantReward(c, row.getPlayerId(), seasonId, RankedRewardKind.RANKED_REWARD_CHAMPION_INSCRIPTION,
-                                RankedTier.RANKED_TIER_WUSHUANG_VALUE, seasonKey + "_champion_inscription", now);
-                    }
-                    upsertPlayerSeason(c, row.toBuilder()
-                            .setFinalRank(rankPos)
-                            .setChampionAwarded(isChamp)
-                            .setUpdatedMs(now)
-                            .build());
-                }
-                c.commit();
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
-            }
-        }
-    }
-
-    /** 崩溃恢复入口：若当前最新赛季处于 SETTLING（或已过 end_ms），自动完成封榜并开启下一季。 */
-    public MatchRankedSeasonRow recoverSeasonRollover(Map<Long, String> playerNames,
-                                                      RankFreezeHook freezeHook) throws Exception {
-        return recoverSeasonRollover(id -> playerNames == null ? "" : playerNames.getOrDefault(id, ""), freezeHook);
-    }
-
-    /** 同 {@link #recoverSeasonRollover(Map, RankFreezeHook)}，仅在产生榜首时懒查榜首昵称。 */
-    public MatchRankedSeasonRow recoverSeasonRollover(java.util.function.LongFunction<String> championNameLookup,
-                                                      RankFreezeHook freezeHook) throws Exception {
-        MatchRankedSeasonRow cur = ensureActiveSeason();
-        long now = clockMs.getAsLong();
-        if (cur.getState() == RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE
-                || (cur.getState() == RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE
-                && cur.getEndMs() != 0L && Long.compareUnsigned(now, cur.getEndMs()) >= 0)) {
-            return sealSeasonAndOpenNext(cur.getSeasonId(), championNameLookup, freezeHook, SEAL_BATCH_SIZE);
-        }
-        return cur;
+        return new SeasonCommitResult(seasonId, rankGen, qualified);
     }
 
     public Optional<RankedBattleSettlementView> getBattleResult(long playerId, long battleId) throws SQLException {
@@ -1119,7 +685,7 @@ public final class RankedStore {
     public RankedSeasonInfo toSeasonInfo(MatchRankedSeasonRow row) {
         RankedRuleTable rule = tables.rule();
         RankedSeasonState state = RankedSeasonState.forNumber(row.getState());
-        List<Integer> allowedSizes = tables.allowedTeamSizes(
+        List<Integer> allowedSizes = tables.playModes().allowedTeamSizes(
                 com.game.match.support.MatchModes.PVP_TEAM, rule.getBattleConfigId());
         if (allowedSizes.isEmpty()) {
             allowedSizes = List.of(1, 3);
@@ -1132,7 +698,7 @@ public final class RankedStore {
                 .setState(state == null ? RankedSeasonState.RANKED_SEASON_STATE_UNSPECIFIED : state)
                 .setStartMs(row.getStartMs())
                 .setEndMs(row.getEndMs())
-                .setBattleConfigId(row.getBattleConfigId())
+                .setBattleConfigId(rule.getBattleConfigId())
                 .setWaitPromptSeconds(rule.getWaitPromptSeconds())
                 .setSpreadTier1Seconds(rule.getSpreadTier1Seconds())
                 .setSpreadTier1Points(rule.getSpreadTier1Points())
@@ -1142,7 +708,7 @@ public final class RankedStore {
                 .setChampionPlayerId(row.getChampionPlayerId())
                 .setChampionName(row.getChampionName())
                 .setChampionRatingCenti(row.getChampionRatingCenti())
-                .setRankBoardSealed(row.getRankBoardSealed())
+                .setRankBoardSealed(row.getRolloverStage() >= RankedRollover.BOARD_SEALED)
                 .addAllAllowedTeamSizes(allowedSizes)
                 .setUsesOwnProgression(true)
                 .addAllPrimaryTeamSizes(RankedTables.PRIMARY_TEAM_SIZES)
@@ -1217,75 +783,57 @@ public final class RankedStore {
     }
 
     private MatchRankedSeasonRow ensureSeason(Connection c) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,season_key,season_name,rank_generation,rule_version,state,start_ms,end_ms,battle_config_id,champion_player_id,champion_name,champion_rating_centi,rank_board_sealed "
-                        + "FROM match_ranked_season ORDER BY season_id DESC LIMIT 1");
-             ResultSet rs = ps.executeQuery()) {
-            if (rs.next()) {
-                return scanSeason(rs);
-            }
+        Optional<MatchRankedSeasonRow> latest = latestSeason(c);
+        if (latest.isPresent()) {
+            return latest.get();
         }
-        RankedRuleTable rule = tables.rule();
-        long start = clockMs.getAsLong();
-        long end = start + Integer.toUnsignedLong(rule.getSeasonDurationDays()) * MILLIS_PER_DAY;
-        MatchRankedSeasonRow s1 = MatchRankedSeasonRow.newBuilder()
-                .setSeasonId(1)
-                .setSeasonKey("s1")
-                .setSeasonName("第一赛季")
-                .setRankGeneration(1L)
-                .setRuleVersion(rule.getRuleVersion())
-                .setState(RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE)
-                .setStartMs(start)
-                .setEndMs(end)
-                .setBattleConfigId(rule.getBattleConfigId())
-                .build();
-        try (PreparedStatement ins = c.prepareStatement(
-                "INSERT INTO match_ranked_season(season_id,season_key,season_name,rank_generation,rule_version,state,start_ms,end_ms,battle_config_id,champion_player_id,champion_name,champion_rating_centi,rank_board_sealed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
-            ins.setInt(1, s1.getSeasonId());
-            ins.setString(2, s1.getSeasonKey());
-            ins.setString(3, s1.getSeasonName());
-            ins.setObject(4, PbMysql.uint64(s1.getRankGeneration()));
-            ins.setInt(5, s1.getRuleVersion());
-            ins.setInt(6, s1.getState());
-            ins.setObject(7, PbMysql.uint64(s1.getStartMs()));
-            ins.setObject(8, PbMysql.uint64(s1.getEndMs()));
-            ins.setInt(9, s1.getBattleConfigId());
-            ins.setObject(10, PbMysql.uint64(0L));
-            ins.setString(11, "");
-            ins.setLong(12, 0L);
-            ins.setBoolean(13, false);
-            ins.executeUpdate();
+        MatchRankedSeasonRow first = newSeason(1, clockMs.getAsLong());
+        try {
+            db.insert(c, first);
         } catch (SQLException dup) {
             return readSeasonById(c, 1).orElseThrow(() -> dup);
         }
-        return s1;
+        return first;
     }
 
-    private Optional<MatchRankedSeasonRow> readSeasonByIdForUpdate(Connection c, int seasonId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,season_key,season_name,rank_generation,rule_version,state,start_ms,end_ms,battle_config_id,champion_player_id,champion_name,champion_rating_centi,rank_board_sealed "
-                        + "FROM match_ranked_season WHERE season_id=? FOR UPDATE")) {
-            ps.setInt(1, seasonId);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanSeason(rs)) : Optional.empty();
-            }
+    private Optional<MatchRankedSeasonRow> latestSeason(Connection c) throws SQLException {
+        return db.findOne(c, MatchRankedSeasonRow.class, "1=1 ORDER BY season_id DESC LIMIT 1");
+    }
+
+    /** 新开的一季。榜的代次跟着赛季号走：每季一张新榜。 */
+    MatchRankedSeasonRow newSeason(int seasonId, long startMs) {
+        RankedRuleTable rule = tables.rule();
+        return MatchRankedSeasonRow.newBuilder()
+                .setSeasonId(seasonId)
+                .setSeasonKey("s" + seasonId)
+                .setRankGeneration(seasonId)
+                .setRuleVersion(rule.getRuleVersion())
+                .setState(RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE)
+                .setStartMs(startMs)
+                .setEndMs(startMs + Integer.toUnsignedLong(rule.getSeasonDurationDays()) * MILLIS_PER_DAY)
+                .build();
+    }
+
+    /**
+     * 锁住最新的赛季行，还没开过赛季回 false。写问道名局汇总表靠它排队：后台合并每一批先锁它，删角收尾清名字之前也先锁它。
+     * 成局、入账和玩家的查询只普通读这一行，不会被挡住。
+     */
+    public static boolean lockLatestSeason(Connection c) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT season_id FROM match_ranked_season ORDER BY season_id DESC LIMIT 1 FOR UPDATE");
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next();
         }
     }
 
-    /** 跨季沿用 match_rating(PVP_TEAM) 权威 Elo；无记录或表未建时回落 150000（1500 分）。 */
-    private long readCarryOverRating(Connection c, long playerId) {
+    /** 跨季沿用 match_rating(PVP_TEAM) 的权威评分；还没有行的是 1500 分。 */
+    private static long readCarryOverRating(Connection c, long playerId) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement("SELECT rating_centi FROM match_rating WHERE player_id=? AND match_mode=?")) {
             ps.setObject(1, PbMysql.uint64(playerId));
             ps.setInt(2, com.game.match.support.MatchModes.PVP_TEAM);
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    return rs.getLong(1);
-                }
+                return rs.next() ? rs.getLong(1) : RankedTables.INITIAL_RATING_CENTI;
             }
-        } catch (SQLException ignored) {
-            // 仅隔离单测环境未建 match_rating 表时回落默认分
         }
-        return RankedTables.INITIAL_RATING_CENTI;
     }
 
     /** 按 season_id 查询排位赛季元数据（供排位榜 outbox 后台投递解析 seasonKey 与代次）。 */
@@ -1299,61 +847,17 @@ public final class RankedStore {
     }
 
     private Optional<MatchRankedSeasonRow> readSeasonById(Connection c, int seasonId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,season_key,season_name,rank_generation,rule_version,state,start_ms,end_ms,battle_config_id,champion_player_id,champion_name,champion_rating_centi,rank_board_sealed "
-                        + "FROM match_ranked_season WHERE season_id=?")) {
-            ps.setInt(1, seasonId);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanSeason(rs)) : Optional.empty();
-            }
-        }
+        return db.findOneByPk(c, MatchRankedSeasonRow.newBuilder().setSeasonId(seasonId).build());
     }
 
     private List<MatchRankedSeasonRow> readPastSeasons(Connection c, int currentSeasonId) throws SQLException {
-        List<MatchRankedSeasonRow> out = new ArrayList<>();
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,season_key,season_name,rank_generation,rule_version,state,start_ms,end_ms,battle_config_id,champion_player_id,champion_name,champion_rating_centi,rank_board_sealed "
-                        + "FROM match_ranked_season WHERE season_id<? ORDER BY season_id DESC")) {
-            ps.setInt(1, currentSeasonId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    out.add(scanSeason(rs));
-                }
-            }
-        }
-        return out;
-    }
-
-    private static MatchRankedSeasonRow scanSeason(ResultSet rs) throws SQLException {
-        return MatchRankedSeasonRow.newBuilder()
-                .setSeasonId(rs.getInt(1))
-                .setSeasonKey(rs.getString(2))
-                .setSeasonName(rs.getString(3))
-                .setRankGeneration(Long.parseUnsignedLong(rs.getString(4)))
-                .setRuleVersion(rs.getInt(5))
-                .setState(rs.getInt(6))
-                .setStartMs(Long.parseUnsignedLong(rs.getString(7)))
-                .setEndMs(Long.parseUnsignedLong(rs.getString(8)))
-                .setBattleConfigId(rs.getInt(9))
-                .setChampionPlayerId(Long.parseUnsignedLong(rs.getString(10)))
-                .setChampionName(rs.getString(11))
-                .setChampionRatingCenti(rs.getLong(12))
-                .setRankBoardSealed(rs.getBoolean(13))
-                .build();
+        return db.findAll(c, MatchRankedSeasonRow.class, "season_id<? ORDER BY season_id DESC", currentSeasonId);
     }
 
     private Optional<MatchRankedPlayerPrefsRow> readPrefs(Connection c, long playerId) throws SQLException {
-        return readPrefsInternal(c, playerId, false);
-    }
-
-    private Optional<MatchRankedPlayerPrefsRow> readPrefsForUpdate(Connection c, long playerId) throws SQLException {
-        return readPrefsInternal(c, playerId, true);
-    }
-
-    private Optional<MatchRankedPlayerPrefsRow> readPrefsInternal(Connection c, long playerId, boolean forUpdate) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement(
                 "SELECT player_id,character_preset_id,pet_preset_id,rule_version,equipped_talisman_code,equipped_avatar_pattern_code,equipped_card_bg_code,equipped_title_code,hide_talisman,updated_ms "
-                        + "FROM match_ranked_player_prefs WHERE player_id=?" + (forUpdate ? " FOR UPDATE" : ""))) {
+                        + "FROM match_ranked_player_prefs WHERE player_id=?")) {
             ps.setObject(1, PbMysql.uint64(playerId));
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
@@ -1398,92 +902,16 @@ public final class RankedStore {
     }
 
     private Optional<MatchRankedPlayerSeasonRow> readPlayerSeasonForUpdate(Connection c, int seasonId, long playerId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,wins,losses,draws,qualified_at_ms,milestone_bits,final_rank,champion_awarded,updated_ms,current_win_streak,best_win_streak "
-                        + "FROM match_ranked_player_season WHERE season_id=? AND player_id=? FOR UPDATE")) {
-            ps.setInt(1, seasonId);
-            ps.setObject(2, PbMysql.uint64(playerId));
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanPlayerSeason(rs)) : Optional.empty();
-            }
-        }
+        return db.findOneByPkForUpdate(c, MatchRankedPlayerSeasonRow.newBuilder().setSeasonId(seasonId).setPlayerId(playerId).build());
     }
 
     private Optional<MatchRankedPlayerSeasonRow> readPlayerSeason(Connection c, int seasonId, long playerId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,wins,losses,draws,qualified_at_ms,milestone_bits,final_rank,champion_awarded,updated_ms,current_win_streak,best_win_streak "
-                        + "FROM match_ranked_player_season WHERE season_id=? AND player_id=?")) {
-            ps.setInt(1, seasonId);
-            ps.setObject(2, PbMysql.uint64(playerId));
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanPlayerSeason(rs)) : Optional.empty();
-            }
-        }
+        return db.findOneByPk(c, MatchRankedPlayerSeasonRow.newBuilder().setSeasonId(seasonId).setPlayerId(playerId).build());
     }
 
     private List<MatchRankedPlayerSeasonRow> readPlayerHistory(Connection c, long playerId, int currentSeasonId) throws SQLException {
-        List<MatchRankedPlayerSeasonRow> out = new ArrayList<>();
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,wins,losses,draws,qualified_at_ms,milestone_bits,final_rank,champion_awarded,updated_ms,current_win_streak,best_win_streak "
-                        + "FROM match_ranked_player_season WHERE player_id=? AND season_id<? ORDER BY season_id DESC")) {
-            ps.setObject(1, PbMysql.uint64(playerId));
-            ps.setInt(2, currentSeasonId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    out.add(scanPlayerSeason(rs));
-                }
-            }
-        }
-        return out;
-    }
-
-    private static MatchRankedPlayerSeasonRow scanPlayerSeason(ResultSet rs) throws SQLException {
-        return MatchRankedPlayerSeasonRow.newBuilder()
-                .setSeasonId(rs.getInt(1))
-                .setPlayerId(Long.parseUnsignedLong(rs.getString(2)))
-                .setQualified(rs.getBoolean(3))
-                .setRatingCenti(rs.getLong(4))
-                .setPeakRatingCenti(rs.getLong(5))
-                .setValidMatches(rs.getInt(6))
-                .setWins(rs.getInt(7))
-                .setLosses(rs.getInt(8))
-                .setDraws(rs.getInt(9))
-                .setQualifiedAtMs(Long.parseUnsignedLong(rs.getString(10)))
-                .setMilestoneBits(rs.getInt(11))
-                .setFinalRank(Long.parseUnsignedLong(rs.getString(12)))
-                .setChampionAwarded(rs.getBoolean(13))
-                .setUpdatedMs(Long.parseUnsignedLong(rs.getString(14)))
-                .setCurrentWinStreak(rs.getInt(15))
-                .setBestWinStreak(rs.getInt(16))
-                .build();
-    }
-
-    private void upsertPlayerSeason(Connection c, MatchRankedPlayerSeasonRow row) throws SQLException {
-        try (PreparedStatement ins = c.prepareStatement(
-                "INSERT INTO match_ranked_player_season(season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,wins,losses,draws,qualified_at_ms,milestone_bits,final_rank,champion_awarded,updated_ms,current_win_streak,best_win_streak) "
-                        + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                        + "ON DUPLICATE KEY UPDATE qualified=VALUES(qualified),rating_centi=VALUES(rating_centi),peak_rating_centi=VALUES(peak_rating_centi),"
-                        + "valid_matches=VALUES(valid_matches),wins=VALUES(wins),losses=VALUES(losses),draws=VALUES(draws),"
-                        + "qualified_at_ms=VALUES(qualified_at_ms),milestone_bits=VALUES(milestone_bits),final_rank=VALUES(final_rank),"
-                        + "champion_awarded=VALUES(champion_awarded),updated_ms=VALUES(updated_ms),current_win_streak=VALUES(current_win_streak),best_win_streak=VALUES(best_win_streak)")) {
-            ins.setInt(1, row.getSeasonId());
-            ins.setObject(2, PbMysql.uint64(row.getPlayerId()));
-            ins.setBoolean(3, row.getQualified());
-            ins.setLong(4, row.getRatingCenti());
-            ins.setLong(5, row.getPeakRatingCenti());
-            ins.setInt(6, row.getValidMatches());
-            ins.setInt(7, row.getWins());
-            ins.setInt(8, row.getLosses());
-            ins.setInt(9, row.getDraws());
-            ins.setObject(10, PbMysql.uint64(row.getQualifiedAtMs()));
-            ins.setInt(11, row.getMilestoneBits());
-            ins.setObject(12, PbMysql.uint64(row.getFinalRank()));
-            ins.setBoolean(13, row.getChampionAwarded());
-            ins.setObject(14, PbMysql.uint64(row.getUpdatedMs()));
-            ins.setInt(15, row.getCurrentWinStreak());
-            ins.setInt(16, row.getBestWinStreak());
-            ins.executeUpdate();
-        }
+        return db.findAll(c, MatchRankedPlayerSeasonRow.class, "player_id=? AND season_id<? ORDER BY season_id DESC",
+                PbMysql.uint64(playerId), currentSeasonId);
     }
 
     private List<MatchRankedRewardRow> readRewards(Connection c, long playerId) throws SQLException {
@@ -1575,41 +1003,13 @@ public final class RankedStore {
         }
     }
 
+    /** 写一行本人战果，顺手删掉他自己留够 30 天的；刚写的这一行总在，所以最近一局一直查得到。 */
     private void insertBattleRow(Connection c, MatchRankedBattleRow row) throws SQLException {
-        try (PreparedStatement ins = c.prepareStatement(
-                "INSERT INTO match_ranked_battle(player_id,battle_id,season_id,team_size,status,outcome,player_team_index,total_rounds,participated,fled,"
-                        + "rating_before_centi,rating_after_centi,rating_delta_centi,tier_before,tier_after,newly_qualified,"
-                        + "season_valid_matches_after,newly_unlocked_rewards_proto,settled_at_ms,character_preset_id,pet_preset_id,"
-                        + "win_streak_after,ended_opponent_streak,revenged_rival,revenged_opponent_name,revenged_wins_after,revenged_losses_after) "
-                        + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
-            ins.setObject(1, PbMysql.uint64(row.getPlayerId()));
-            ins.setObject(2, PbMysql.uint64(row.getBattleId()));
-            ins.setInt(3, row.getSeasonId());
-            ins.setInt(4, row.getTeamSize());
-            ins.setInt(5, row.getStatus());
-            ins.setInt(6, row.getOutcome());
-            ins.setInt(7, row.getPlayerTeamIndex());
-            ins.setInt(8, row.getTotalRounds());
-            ins.setBoolean(9, row.getParticipated());
-            ins.setBoolean(10, row.getFled());
-            ins.setLong(11, row.getRatingBeforeCenti());
-            ins.setLong(12, row.getRatingAfterCenti());
-            ins.setLong(13, row.getRatingDeltaCenti());
-            ins.setInt(14, row.getTierBefore());
-            ins.setInt(15, row.getTierAfter());
-            ins.setBoolean(16, row.getNewlyQualified());
-            ins.setInt(17, row.getSeasonValidMatchesAfter());
-            ins.setBytes(18, row.getNewlyUnlockedRewardsProto().toByteArray());
-            ins.setObject(19, PbMysql.uint64(row.getSettledAtMs()));
-            ins.setInt(20, row.getCharacterPresetId());
-            ins.setInt(21, row.getPetPresetId());
-            ins.setInt(22, row.getWinStreakAfter());
-            ins.setInt(23, row.getEndedOpponentStreak());
-            ins.setBoolean(24, row.getRevengedRival());
-            ins.setString(25, row.getRevengedOpponentName());
-            ins.setInt(26, row.getRevengedWinsAfter());
-            ins.setInt(27, row.getRevengedLossesAfter());
-            ins.executeUpdate();
+        db.insert(c, row);
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_ranked_battle WHERE player_id=? AND settled_at_ms<? LIMIT 20")) {
+            ps.setObject(1, PbMysql.uint64(row.getPlayerId()));
+            ps.setLong(2, Math.max(0L, row.getSettledAtMs() - BATTLE_RETENTION_MS));
+            ps.executeUpdate();
         }
     }
 
@@ -1724,18 +1124,10 @@ public final class RankedStore {
         return false;
     }
 
-    private static void rollbackQuietly(Connection c, Exception primary) {
-        try {
-            c.rollback();
-        } catch (SQLException rollback) {
-            primary.addSuppressed(rollback);
-        }
-    }
-
     // ---- 论剑 V6：宿敌恩怨账本与问道名局热门流派（对齐 Go ranked.go） ----
 
-    /** 允许全服玩家观摩「问道名局」高段热门流派代表战报（fail-closed：查 featured_battle_id 索引）。 */
-    public boolean isFeaturedRankedReplayAllowed(long battleId) {
+    /** 允许全服玩家观摩「问道名局」高段热门流派代表战报（查 featured_battle_id 索引）。 */
+    public boolean isFeaturedRankedReplayAllowed(long battleId) throws SQLException {
         if (battleId == 0L) {
             return false;
         }
@@ -1746,8 +1138,6 @@ public final class RankedStore {
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next();
             }
-        } catch (SQLException e) {
-            return false;
         }
     }
 
@@ -1758,16 +1148,14 @@ public final class RankedStore {
         return row.getLastOutcome() == 2 || Integer.compareUnsigned(row.getLosses(), row.getWins()) > 0;
     }
 
-    private static MatchRankedRivalryRow buildNextRivalryRow(int seasonId, long playerId, long opponentId,
-                                                             String opponentName, MatchRankedRivalryRow prior,
-                                                             boolean isDraw, boolean playerWon,
-                                                             long battleId, long nowMs) {
+    /** 他与一名对手的账本在这一局之后的样子；{@code opponentName} 为空就是不留名字。 */
+    private static MatchRankedRivalryRow nextRivalryRow(int seasonId, long playerId, long opponentId,
+                                                        String opponentName, MatchRankedRivalryRow prior,
+                                                        boolean isDraw, boolean playerWon,
+                                                        long battleId, long nowMs) {
         int wins = prior != null ? prior.getWins() : 0;
         int losses = prior != null ? prior.getLosses() : 0;
         int draws = prior != null ? prior.getDraws() : 0;
-        String name = (opponentName != null && !opponentName.isEmpty())
-                ? opponentName
-                : (prior != null ? prior.getOpponentName() : "");
         int lastOutcome;
         if (isDraw) {
             draws++;
@@ -1783,60 +1171,27 @@ public final class RankedStore {
                 .setSeasonId(seasonId)
                 .setPlayerId(playerId)
                 .setOpponentId(opponentId)
-                .setOpponentName(name)
+                .setOpponentName(opponentName)
                 .setWins(wins)
                 .setLosses(losses)
                 .setDraws(draws)
                 .setLastOutcome(lastOutcome)
                 .setLastBattleId(battleId)
                 .setUpdatedMs(nowMs)
+                .setDecidedBattles(wins + losses)
                 .build();
     }
 
     private Optional<MatchRankedRivalryRow> readRivalryRowForUpdate(Connection c, int seasonId, long playerId, long opponentId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,player_id,opponent_id,opponent_name,wins,losses,draws,last_outcome,last_battle_id,updated_ms "
-                        + "FROM match_ranked_rivalry WHERE season_id=? AND player_id=? AND opponent_id=? FOR UPDATE")) {
-            ps.setInt(1, seasonId);
-            ps.setObject(2, PbMysql.uint64(playerId));
-            ps.setObject(3, PbMysql.uint64(opponentId));
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanRivalryRow(rs)) : Optional.empty();
-            }
-        }
+        return db.findOneByPkForUpdate(c, rivalryKey(seasonId, playerId, opponentId));
     }
 
     private Optional<MatchRankedRivalryRow> readRivalryRow(Connection c, int seasonId, long playerId, long opponentId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,player_id,opponent_id,opponent_name,wins,losses,draws,last_outcome,last_battle_id,updated_ms "
-                        + "FROM match_ranked_rivalry WHERE season_id=? AND player_id=? AND opponent_id=?")) {
-            ps.setInt(1, seasonId);
-            ps.setObject(2, PbMysql.uint64(playerId));
-            ps.setObject(3, PbMysql.uint64(opponentId));
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanRivalryRow(rs)) : Optional.empty();
-            }
-        }
+        return db.findOneByPk(c, rivalryKey(seasonId, playerId, opponentId));
     }
 
-    private void upsertRivalryRow(Connection c, MatchRankedRivalryRow row) throws SQLException {
-        try (PreparedStatement ins = c.prepareStatement(
-                "INSERT INTO match_ranked_rivalry(season_id,player_id,opponent_id,opponent_name,wins,losses,draws,last_outcome,last_battle_id,updated_ms) "
-                        + "VALUES(?,?,?,?,?,?,?,?,?,?) "
-                        + "ON DUPLICATE KEY UPDATE opponent_name=VALUES(opponent_name),wins=VALUES(wins),losses=VALUES(losses),"
-                        + "draws=VALUES(draws),last_outcome=VALUES(last_outcome),last_battle_id=VALUES(last_battle_id),updated_ms=VALUES(updated_ms)")) {
-            ins.setInt(1, row.getSeasonId());
-            ins.setObject(2, PbMysql.uint64(row.getPlayerId()));
-            ins.setObject(3, PbMysql.uint64(row.getOpponentId()));
-            ins.setString(4, row.getOpponentName());
-            ins.setInt(5, row.getWins());
-            ins.setInt(6, row.getLosses());
-            ins.setInt(7, row.getDraws());
-            ins.setInt(8, row.getLastOutcome());
-            ins.setObject(9, PbMysql.uint64(row.getLastBattleId()));
-            ins.setObject(10, PbMysql.uint64(row.getUpdatedMs()));
-            ins.executeUpdate();
-        }
+    private static MatchRankedRivalryRow rivalryKey(int seasonId, long playerId, long opponentId) {
+        return MatchRankedRivalryRow.newBuilder().setSeasonId(seasonId).setPlayerId(playerId).setOpponentId(opponentId).build();
     }
 
     private List<RankedRivalryEncounter> loadRivalryEncountersForRoster(Connection c, int seasonId,
@@ -1877,49 +1232,20 @@ public final class RankedStore {
 
     private List<RankedRivalrySummary> readTopRivals(Connection c, int seasonId, long playerId, int limit) throws SQLException {
         List<RankedRivalrySummary> out = new ArrayList<>();
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,player_id,opponent_id,opponent_name,wins,losses,draws,last_outcome,last_battle_id,updated_ms "
-                        + "FROM match_ranked_rivalry WHERE season_id=? AND player_id=? "
-                        + "ORDER BY (wins+losses) DESC,updated_ms DESC LIMIT ?")) {
-            ps.setInt(1, seasonId);
-            ps.setObject(2, PbMysql.uint64(playerId));
-            ps.setInt(3, limit);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    MatchRankedRivalryRow r = scanRivalryRow(rs);
-                    if (r.getWins() + r.getLosses() + r.getDraws() == 0) {
-                        continue;
-                    }
-                    out.add(RankedRivalrySummary.newBuilder()
-                            .setOpponentId(r.getOpponentId())
-                            .setOpponentName(r.getOpponentName())
-                            .setWins(r.getWins())
-                            .setLosses(r.getLosses())
-                            .setDraws(r.getDraws())
-                            .setLastOutcome(r.getLastOutcome())
-                            .setLastBattleId(r.getLastBattleId())
-                            .setUpdatedMs(r.getUpdatedMs())
-                            .build());
-                }
-            }
+        for (MatchRankedRivalryRow r : db.findAll(c, MatchRankedRivalryRow.class,
+                "season_id=? AND player_id=? ORDER BY decided_battles DESC,updated_ms DESC LIMIT ?", seasonId, PbMysql.uint64(playerId), limit)) {
+            out.add(RankedRivalrySummary.newBuilder()
+                    .setOpponentId(r.getOpponentId())
+                    .setOpponentName(r.getOpponentName())
+                    .setWins(r.getWins())
+                    .setLosses(r.getLosses())
+                    .setDraws(r.getDraws())
+                    .setLastOutcome(r.getLastOutcome())
+                    .setLastBattleId(r.getLastBattleId())
+                    .setUpdatedMs(r.getUpdatedMs())
+                    .build());
         }
         return out;
-    }
-
-    private static MatchRankedRivalryRow scanRivalryRow(ResultSet rs) throws SQLException {
-        String name = rs.getString(4);
-        return MatchRankedRivalryRow.newBuilder()
-                .setSeasonId(rs.getInt(1))
-                .setPlayerId(Long.parseUnsignedLong(rs.getString(2)))
-                .setOpponentId(Long.parseUnsignedLong(rs.getString(3)))
-                .setOpponentName(name == null ? "" : name)
-                .setWins(rs.getInt(5))
-                .setLosses(rs.getInt(6))
-                .setDraws(rs.getInt(7))
-                .setLastOutcome(rs.getInt(8))
-                .setLastBattleId(Long.parseUnsignedLong(rs.getString(9)))
-                .setUpdatedMs(Long.parseUnsignedLong(rs.getString(10)))
-                .build();
     }
 
     private record CanonicalBuild(String buildKey, String skillCsv, List<Integer> skills) {}
@@ -1970,159 +1296,32 @@ public final class RankedStore {
         return out;
     }
 
-    private static final class FeaturedBuildMatchDelta {
-        final String buildKey;
-        final int seasonSealId;
-        final int starterPetTableId;
-        final String coreSkillCsv;
-        int appearances;
-        int wins;
-        int highTierWins;
-        boolean hasWinner;
-        long bestWinnerPlayerId;
-        String bestWinnerName = "";
-        long bestWinnerRating;
-
-        FeaturedBuildMatchDelta(String buildKey, int seasonSealId, int starterPetTableId, String coreSkillCsv) {
-            this.buildKey = buildKey;
-            this.seasonSealId = seasonSealId;
-            this.starterPetTableId = starterPetTableId;
-            this.coreSkillCsv = coreSkillCsv;
-        }
-    }
-
-    private static void collectFeaturedBuildDelta(Map<String, FeaturedBuildMatchDelta> deltas,
-                                                  int tierQingfengCenti, long playerId,
-                                                  BattleSettlementData st, long afterRating, boolean playerWon) {
+    /** 把一名玩家这一局用的流派记进本局的增量：每个流派一条，代表玩家取本局最高分的赢家，同分取玩家号小的。 */
+    private static void collectFeaturedBuild(Map<String, MatchRankedFeaturedBuildRow.Builder> builds, long highTierMin,
+                                             long playerId, BattleSettlementData st, long afterRating, boolean playerWon) {
         CanonicalBuild cb = canonicalBuild(st.getFinalSeasonSealId(), st.getStarterPetTableId(), st.getCoreSkillIdsList());
         if (cb.buildKey().isEmpty()) {
             return;
         }
-        long highTierMin = tierQingfengCenti > 0 ? Integer.toUnsignedLong(tierQingfengCenti) : 152_000L;
-        FeaturedBuildMatchDelta d = deltas.computeIfAbsent(cb.buildKey(),
-                k -> new FeaturedBuildMatchDelta(k, st.getFinalSeasonSealId(), st.getStarterPetTableId(), cb.skillCsv()));
-        d.appearances++;
-        if (playerWon) {
-            d.wins++;
-            if (afterRating >= highTierMin) {
-                d.highTierWins++;
-            }
-            if (!d.hasWinner
-                    || afterRating > d.bestWinnerRating
-                    || (afterRating == d.bestWinnerRating && Long.compareUnsigned(playerId, d.bestWinnerPlayerId) < 0)) {
-                d.hasWinner = true;
-                d.bestWinnerPlayerId = playerId;
-                d.bestWinnerName = st.getPlayerDisplayName();
-                d.bestWinnerRating = afterRating;
-            }
-        }
-    }
-
-    /**
-     * 按 build_key 升序原子落库本局聚合流派计数（杜绝按 playerId 乱序加锁引发 AB-BA 死锁），
-     * 仅在本局确有战报正文时更新 featured_battle_id，并在事务末尾按 battle_id 升序统一增减
-     * {@code match_battle_report.ref_count}（对齐 Go {@code applyFeaturedBuildDeltasTx}）。
-     */
-    private void applyFeaturedBuildDeltasTx(Connection c, int seasonId, long battleId,
-                                            int teamSize, int totalRounds, long nowMs,
-                                            Map<String, FeaturedBuildMatchDelta> deltas) throws SQLException {
-        if (deltas.isEmpty()) {
+        MatchRankedFeaturedBuildRow.Builder build = builds.computeIfAbsent(cb.buildKey(), key -> MatchRankedFeaturedBuildRow.newBuilder()
+                .setBuildKey(key)
+                .setSeasonSealId(st.getFinalSeasonSealId())
+                .setStarterPetTableId(st.getStarterPetTableId())
+                .setCoreSkillIds(cb.skillCsv()));
+        build.setAppearances(build.getAppearances() + 1);
+        if (!playerWon) {
             return;
         }
-        boolean battleHasReplay = false;
-        try (PreparedStatement ps = c.prepareStatement("SELECT 1 FROM match_battle_report WHERE battle_id=?")) {
-            ps.setObject(1, PbMysql.uint64(battleId));
-            try (ResultSet rs = ps.executeQuery()) {
-                battleHasReplay = rs.next();
-            }
+        build.setWins(build.getWins() + 1);
+        if (afterRating >= highTierMin) {
+            build.setHighTierWins(build.getHighTierWins() + 1);
         }
-        List<String> sortedKeys = new ArrayList<>(deltas.keySet());
-        java.util.Collections.sort(sortedKeys);
-        Map<Long, Long> reportRefDelta = new java.util.TreeMap<>(Long::compareUnsigned);
-        for (String key : sortedKeys) {
-            FeaturedBuildMatchDelta d = deltas.get(key);
-            MatchRankedFeaturedBuildRow existing = readFeaturedBuildRow(c, seasonId, key).orElse(null);
-            MatchRankedFeaturedBuildRow.Builder b = existing != null
-                    ? existing.toBuilder()
-                    : MatchRankedFeaturedBuildRow.newBuilder()
-                            .setSeasonId(seasonId)
-                            .setBuildKey(d.buildKey)
-                            .setSeasonSealId(d.seasonSealId)
-                            .setStarterPetTableId(d.starterPetTableId)
-                            .setCoreSkillIds(d.coreSkillCsv);
-            b.setAppearances(b.getAppearances() + d.appearances)
-                    .setWins(b.getWins() + d.wins)
-                    .setHighTierWins(b.getHighTierWins() + d.highTierWins);
-            if (battleHasReplay && d.hasWinner
-                    && (b.getFeaturedBattleId() == 0L || d.bestWinnerRating >= b.getFeaturedRatingCenti())) {
-                long oldBattleId = b.getFeaturedBattleId();
-                b.setFeaturedBattleId(battleId)
-                        .setFeaturedPlayerId(d.bestWinnerPlayerId)
-                        .setFeaturedPlayerName(d.bestWinnerName)
-                        .setFeaturedRatingCenti(d.bestWinnerRating)
-                        .setFeaturedTeamSize(teamSize)
-                        .setFeaturedTotalRounds(totalRounds);
-                if (oldBattleId != battleId) {
-                    reportRefDelta.merge(battleId, 1L, Long::sum);
-                    if (oldBattleId != 0L) {
-                        reportRefDelta.merge(oldBattleId, -1L, Long::sum);
-                    }
-                }
-            }
-            b.setUpdatedMs(nowMs);
-            MatchRankedFeaturedBuildRow next = b.build();
-            try (PreparedStatement ins = c.prepareStatement(
-                    "INSERT INTO match_ranked_featured_build(season_id,build_key,season_seal_id,starter_pet_table_id,core_skill_ids,appearances,wins,high_tier_wins,featured_battle_id,featured_player_id,featured_player_name,featured_rating_centi,featured_team_size,featured_total_rounds,updated_ms) "
-                            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                            + "ON DUPLICATE KEY UPDATE appearances=VALUES(appearances),wins=VALUES(wins),high_tier_wins=VALUES(high_tier_wins),"
-                            + "featured_battle_id=VALUES(featured_battle_id),featured_player_id=VALUES(featured_player_id),featured_player_name=VALUES(featured_player_name),"
-                            + "featured_rating_centi=VALUES(featured_rating_centi),featured_team_size=VALUES(featured_team_size),featured_total_rounds=VALUES(featured_total_rounds),updated_ms=VALUES(updated_ms)")) {
-                ins.setInt(1, next.getSeasonId());
-                ins.setString(2, next.getBuildKey());
-                ins.setInt(3, next.getSeasonSealId());
-                ins.setInt(4, next.getStarterPetTableId());
-                ins.setString(5, next.getCoreSkillIds());
-                ins.setInt(6, next.getAppearances());
-                ins.setInt(7, next.getWins());
-                ins.setInt(8, next.getHighTierWins());
-                ins.setObject(9, PbMysql.uint64(next.getFeaturedBattleId()));
-                ins.setObject(10, PbMysql.uint64(next.getFeaturedPlayerId()));
-                ins.setString(11, next.getFeaturedPlayerName());
-                ins.setLong(12, next.getFeaturedRatingCenti());
-                ins.setInt(13, next.getFeaturedTeamSize());
-                ins.setInt(14, next.getFeaturedTotalRounds());
-                ins.setObject(15, PbMysql.uint64(next.getUpdatedMs()));
-                ins.executeUpdate();
-            }
+        if (build.getFeaturedPlayerId() == 0L || afterRating > build.getFeaturedRatingCenti()
+                || (afterRating == build.getFeaturedRatingCenti() && Long.compareUnsigned(playerId, build.getFeaturedPlayerId()) < 0)) {
+            build.setFeaturedPlayerId(playerId)
+                    .setFeaturedPlayerName(st.getPlayerDisplayName())
+                    .setFeaturedRatingCenti(afterRating);
         }
-        com.game.match.report.BattleReportStore.adjustRefCounts(c, reportRefDelta);
-        invalidateFeaturedCache(seasonId);
-    }
-
-    /** 换季封榜释放旧季全部热门流派代表战报的 ref_count 护航引用，避免旧赛季永久钉死录像正文（对齐 Go ranked_rollover.go）。 */
-    private static void releaseSeasonFeaturedReplaysTx(Connection c, int seasonId) throws SQLException {
-        Map<Long, Integer> released = new java.util.TreeMap<>(Long::compareUnsigned);
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT featured_battle_id FROM match_ranked_featured_build WHERE season_id=? AND featured_battle_id>0")) {
-            ps.setInt(1, seasonId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    long bid = Long.parseUnsignedLong(rs.getString(1));
-                    if (bid != 0L) {
-                        released.merge(bid, 1, Integer::sum);
-                    }
-                }
-            }
-        }
-        if (released.isEmpty()) {
-            return;
-        }
-        try (PreparedStatement upd = c.prepareStatement(
-                "UPDATE match_ranked_featured_build SET featured_battle_id=0 WHERE season_id=? AND featured_battle_id>0")) {
-            upd.setInt(1, seasonId);
-            upd.executeUpdate();
-        }
-        com.game.match.report.BattleReportStore.releaseBodies(c, released);
     }
 
     private List<RankedFeaturedBuildView> readTopFeaturedBuildsCached(Connection c, int seasonId, int limit) throws SQLException {
@@ -2135,10 +1334,6 @@ public final class RankedStore {
         List<RankedFeaturedBuildView> fresh = List.copyOf(readTopFeaturedBuilds(c, seasonId, limit));
         featuredCache.put(key, new FeaturedCacheEntry(now, fresh));
         return fresh;
-    }
-
-    private void invalidateFeaturedCache(int seasonId) {
-        featuredCache.keySet().removeIf(k -> k.seasonId() == seasonId);
     }
 
     /**
@@ -2180,153 +1375,83 @@ public final class RankedStore {
     }
 
     /**
-     * 删角收尾清理（对齐 Go {@code role_fence_purge.go:11-26, 186-258}）：
-     * 清空该角色在 {@code match_ranked_featured_build} 的展示名、清空对手宿敌行里的对方名并删除本人宿敌账本行，
-     * 随后整删该玩家在论剑四张个人表（{@code match_ranked_player_prefs / player_season / reward / battle}）中的全部行。
+     * 删角收尾：清一批他的宿敌账本，清过就回 true。宿敌关系是对称的，有（赛季, 他, 对手）就有（赛季, 对手, 他）：先读出他的一批，
+     * 清掉对手那一行上他的名字（对手自己的胜负不动），再删他自己的这一批。两步同一个事务，「他自己的行还在」就等于「对手那一行还没清」。
+     * 按他的赛季行找打过哪几季，要排在删赛季行之前；赛季只增不删，全部赛季放进一条语句，不逐季各发一条。
      */
-    public static void purgePlayerRankedData(Connection c, long playerId) throws SQLException {
-        java.util.TreeSet<Integer> seasons = new java.util.TreeSet<>();
-        String[] seasonQueries = {
-                "SELECT DISTINCT season_id FROM match_ranked_player_season WHERE player_id=?",
-                "SELECT DISTINCT season_id FROM match_ranked_rivalry WHERE player_id=?",
-                "SELECT DISTINCT season_id FROM match_ranked_featured_build WHERE featured_player_id=?"
-        };
-        for (String sql : seasonQueries) {
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                ps.setObject(1, PbMysql.uint64(playerId));
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        int sid = rs.getInt(1);
-                        if (sid != 0) {
-                            seasons.add(sid);
-                        }
-                    }
-                }
-            }
-        }
-        try (PreparedStatement ps = c.prepareStatement("SELECT season_id FROM match_ranked_season");
-             ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-                int sid = rs.getInt(1);
-                if (sid != 0) {
-                    seasons.add(sid);
-                }
-            }
-        }
-        for (int seasonId : seasons) {
-            try (PreparedStatement upd = c.prepareStatement(
-                    "UPDATE match_ranked_featured_build SET featured_player_name='' WHERE season_id=? AND featured_player_id=?")) {
-                upd.setInt(1, seasonId);
-                upd.setObject(2, PbMysql.uint64(playerId));
-                upd.executeUpdate();
-            }
-            List<Long> opponents = new ArrayList<>();
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT opponent_id FROM match_ranked_rivalry WHERE season_id=? AND player_id=? ORDER BY opponent_id")) {
-                ps.setInt(1, seasonId);
-                ps.setObject(2, PbMysql.uint64(playerId));
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        opponents.add(Long.parseUnsignedLong(rs.getString(1)));
-                    }
-                }
-            }
-            for (long oppId : opponents) {
-                try (PreparedStatement upd = c.prepareStatement(
-                        "UPDATE match_ranked_rivalry SET opponent_name='' WHERE season_id=? AND player_id=? AND opponent_id=?")) {
-                    upd.setInt(1, seasonId);
-                    upd.setObject(2, PbMysql.uint64(oppId));
-                    upd.setObject(3, PbMysql.uint64(playerId));
-                    upd.executeUpdate();
-                }
-            }
-            if (!opponents.isEmpty()) {
-                try (PreparedStatement del = c.prepareStatement(
-                        "DELETE FROM match_ranked_rivalry WHERE season_id=? AND player_id=?")) {
-                    del.setInt(1, seasonId);
-                    del.setObject(2, PbMysql.uint64(playerId));
-                    del.executeUpdate();
-                }
-            }
-        }
-        String[] personalDeletes = {
-                "DELETE FROM match_ranked_player_prefs WHERE player_id=?",
-                "DELETE FROM match_ranked_player_season WHERE player_id=?",
-                "DELETE FROM match_ranked_reward WHERE player_id=?",
-                "DELETE FROM match_ranked_battle WHERE player_id=?"
-        };
-        for (String delSql : personalDeletes) {
-            try (PreparedStatement del = c.prepareStatement(delSql)) {
-                del.setObject(1, PbMysql.uint64(playerId));
-                del.executeUpdate();
-            }
-        }
-    }
-
-    private Optional<MatchRankedFeaturedBuildRow> readFeaturedBuildRow(Connection c, int seasonId, String buildKey) throws SQLException {
+    public static boolean purgeRivalry(Connection c, long playerId) throws SQLException {
+        List<Integer> seasons = new ArrayList<>();
         try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,build_key,season_seal_id,starter_pet_table_id,core_skill_ids,appearances,wins,high_tier_wins,featured_battle_id,featured_player_id,featured_player_name,featured_rating_centi,featured_team_size,featured_total_rounds,updated_ms "
-                        + "FROM match_ranked_featured_build WHERE season_id=? AND build_key=? FOR UPDATE")) {
-            ps.setInt(1, seasonId);
-            ps.setString(2, buildKey);
+                "SELECT season_id FROM match_ranked_player_season WHERE player_id=? UNION SELECT season_id FROM match_ranked_season")) {
+            ps.setObject(1, PbMysql.uint64(playerId));
             try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(scanFeaturedBuildRow(rs)) : Optional.empty();
+                while (rs.next()) {
+                    seasons.add(rs.getInt(1));
+                }
             }
         }
+        if (seasons.isEmpty()) {
+            return false;
+        }
+        List<long[]> rivals = new ArrayList<>();
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT season_id,opponent_id FROM match_ranked_rivalry WHERE player_id=? AND season_id IN("
+                        + String.join(",", Collections.nCopies(seasons.size(), "?")) + ") ORDER BY season_id,opponent_id LIMIT ?")) {
+            int i = 1;
+            ps.setObject(i++, PbMysql.uint64(playerId));
+            for (int seasonId : seasons) {
+                ps.setInt(i++, seasonId);
+            }
+            ps.setInt(i, PurgeBatch.ROWS);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rivals.add(new long[]{rs.getInt(1), Long.parseUnsignedLong(rs.getString(2))});
+                }
+            }
+        }
+        if (rivals.isEmpty()) {
+            return false;
+        }
+        String keys = "(season_id,player_id,opponent_id) IN(" + String.join(",", Collections.nCopies(rivals.size(), "(?,?,?)")) + ")";
+        try (PreparedStatement mirrors = c.prepareStatement("UPDATE match_ranked_rivalry SET opponent_name='' WHERE " + keys);
+             PreparedStatement own = c.prepareStatement("DELETE FROM match_ranked_rivalry WHERE " + keys)) {
+            int i = 1;
+            for (long[] rival : rivals) {
+                mirrors.setInt(i, (int) rival[0]);
+                mirrors.setObject(i + 1, PbMysql.uint64(rival[1]));
+                mirrors.setObject(i + 2, PbMysql.uint64(playerId));
+                own.setInt(i, (int) rival[0]);
+                own.setObject(i + 1, PbMysql.uint64(playerId));
+                own.setObject(i + 2, PbMysql.uint64(rival[1]));
+                i += 3;
+            }
+            mirrors.executeUpdate();
+            own.executeUpdate();
+        }
+        return true;
     }
 
     private List<RankedFeaturedBuildView> readTopFeaturedBuilds(Connection c, int seasonId, int limit) throws SQLException {
         List<RankedFeaturedBuildView> out = new ArrayList<>();
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT season_id,build_key,season_seal_id,starter_pet_table_id,core_skill_ids,appearances,wins,high_tier_wins,featured_battle_id,featured_player_id,featured_player_name,featured_rating_centi,featured_team_size,featured_total_rounds,updated_ms "
-                        + "FROM match_ranked_featured_build WHERE season_id=? AND wins>0 "
-                        + "ORDER BY high_tier_wins DESC,wins DESC,featured_rating_centi DESC,updated_ms DESC LIMIT ?")) {
-            ps.setInt(1, seasonId);
-            ps.setInt(2, limit);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    MatchRankedFeaturedBuildRow r = scanFeaturedBuildRow(rs);
-                    out.add(RankedFeaturedBuildView.newBuilder()
-                            .setBuildKey(r.getBuildKey())
-                            .setSeasonSealId(r.getSeasonSealId())
-                            .setStarterPetTableId(r.getStarterPetTableId())
-                            .addAllCoreSkillIds(parseSkillCsv(r.getCoreSkillIds()))
-                            .setAppearances(r.getAppearances())
-                            .setWins(r.getWins())
-                            .setHighTierWins(r.getHighTierWins())
-                            .setFeaturedBattleId(r.getFeaturedBattleId())
-                            .setFeaturedPlayerId(r.getFeaturedPlayerId())
-                            .setFeaturedPlayerName(r.getFeaturedPlayerName())
-                            .setFeaturedRatingCenti(r.getFeaturedRatingCenti())
-                            .setFeaturedTeamSize(r.getFeaturedTeamSize())
-                            .setFeaturedTotalRounds(r.getFeaturedTotalRounds())
-                            .setUpdatedMs(r.getUpdatedMs())
-                            .build());
-                }
-            }
+        for (MatchRankedFeaturedBuildRow r : db.findAll(c, MatchRankedFeaturedBuildRow.class,
+                "season_id=? AND wins>0 ORDER BY high_tier_wins DESC,wins DESC,featured_rating_centi DESC,updated_ms DESC LIMIT ?", seasonId, limit)) {
+            out.add(RankedFeaturedBuildView.newBuilder()
+                    .setBuildKey(r.getBuildKey())
+                    .setSeasonSealId(r.getSeasonSealId())
+                    .setStarterPetTableId(r.getStarterPetTableId())
+                    .addAllCoreSkillIds(parseSkillCsv(r.getCoreSkillIds()))
+                    .setAppearances(r.getAppearances())
+                    .setWins(r.getWins())
+                    .setHighTierWins(r.getHighTierWins())
+                    .setFeaturedBattleId(r.getFeaturedBattleId())
+                    .setFeaturedPlayerId(r.getFeaturedPlayerId())
+                    .setFeaturedPlayerName(r.getFeaturedPlayerName())
+                    .setFeaturedRatingCenti(r.getFeaturedRatingCenti())
+                    .setFeaturedTeamSize(r.getFeaturedTeamSize())
+                    .setFeaturedTotalRounds(r.getFeaturedTotalRounds())
+                    .setUpdatedMs(r.getUpdatedMs())
+                    .build());
         }
         return out;
-    }
-
-    private static MatchRankedFeaturedBuildRow scanFeaturedBuildRow(ResultSet rs) throws SQLException {
-        String csv = rs.getString(5);
-        String name = rs.getString(11);
-        return MatchRankedFeaturedBuildRow.newBuilder()
-                .setSeasonId(rs.getInt(1))
-                .setBuildKey(rs.getString(2))
-                .setSeasonSealId(rs.getInt(3))
-                .setStarterPetTableId(rs.getInt(4))
-                .setCoreSkillIds(csv == null ? "" : csv)
-                .setAppearances(rs.getInt(6))
-                .setWins(rs.getInt(7))
-                .setHighTierWins(rs.getInt(8))
-                .setFeaturedBattleId(Long.parseUnsignedLong(rs.getString(9)))
-                .setFeaturedPlayerId(Long.parseUnsignedLong(rs.getString(10)))
-                .setFeaturedPlayerName(name == null ? "" : name)
-                .setFeaturedRatingCenti(rs.getLong(12))
-                .setFeaturedTeamSize(rs.getInt(13))
-                .setFeaturedTotalRounds(rs.getInt(14))
-                .setUpdatedMs(Long.parseUnsignedLong(rs.getString(15)))
-                .build();
     }
 }

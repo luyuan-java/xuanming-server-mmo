@@ -110,12 +110,15 @@ class TurnBattleTraceTest {
                 "g1 DEATH M0->M0");
         assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
         assertThat(engine.rngDrawsForTest()).isEqualTo(11);
-        // 兜底怪不记击杀、不掷掉落，经验金币为 0
+        // 兜底怪不记击杀；奖励按档照发，不耗战斗随机数
         assertThat(engine.buildSettlement(PLAYER_A)).isEqualTo(BattleSettlementData.newBuilder()
                 .setBattleId(9001)
                 .setPlayerId(PLAYER_A)
                 .setOutcome(BATTLE_OUTCOME_SIDE_A_WIN)
+                .setExpGain(TestTables.REWARD_EXP)
+                .addAllCurrencyGains(TestTables.REWARD_CURRENCIES)
                 .setHealth(940)
+                .setMaxHealth(1000)
                 .setTotalRounds(5)
                 .setManualActionRounds(3)
                 .setEffectiveCombatContribution(true)
@@ -251,7 +254,7 @@ class TurnBattleTraceTest {
     @Test
     void 轨迹_胜方阵亡玩家_种子33() {
         MemoryBattleData data = standard();
-        data.addMonster(7007).setHealth(400).setStrength(20).setSpeed(12).setExpReward(60).setGoldReward(30);
+        data.addMonster(7007).setHealth(400).setStrength(20).setSpeed(12);
         data.setDungeonMonsters(DUNGEON_CONFIG, 7007);
         CreateBattleRequest.Builder request = request(9044, PVE_TEAM, 33);
         addPlayer(request, PLAYER_A, 0, 1000, 1000, 20, 10, 0, 360);
@@ -291,7 +294,7 @@ class TurnBattleTraceTest {
     @Test
     void 轨迹_胜方逃跑玩家_种子21() {
         MemoryBattleData data = standard();
-        data.addMonster(7006).setHealth(150).setStrength(1).setSpeed(12).setExpReward(40).setGoldReward(20);
+        data.addMonster(7006).setHealth(150).setStrength(1).setSpeed(12);
         data.setDungeonMonsters(DUNGEON_CONFIG, 7006);
         CreateBattleRequest.Builder request = request(9043, PVE_TEAM, 21);
         addPlayer(request, PLAYER_A, 0, 1000, 1000, 20, 10, 0, 360);
@@ -495,10 +498,9 @@ class TurnBattleTraceTest {
         assertThat(EngineTestSupport.health(result.getState(), PLAYER_A)).isEqualTo(117);
     }
 
-    // G-DROP（VictoryRollsDrops，test.cpp:1884-1904，种子 42）【复核】：第 1 抽 RandIndex(1) 选普攻目标；
-    // 判出 SIDE_A_WIN 后 RollDrops 用第 2 抽 0.6390 × 10000 = 6390.3 < 10000，掉落
+    // G-DROP（VictoryRollsConfiguredItemsIntoSettlement，种子 42）：唯一一抽是 RandIndex(1) 选普攻目标；发奖用独立随机源，不占战斗抽数
     @Test
-    void 轨迹_胜利掉落() {
+    void 轨迹_胜利发奖() {
         CreateBattleRequest.Builder request = request(9301, PVE_SOLO, 42).setBattleConfigId(DUNGEON_WITH_DROP);
         addPlayer(request, PLAYER_A, 0, 1000, 1000, 500, 0, 0, 500);
         TurnBattleEngine engine = TestBattles.start(request, withDrops());
@@ -508,14 +510,15 @@ class TurnBattleTraceTest {
                 "g1 ATTACK 5001->M0",
                 "g1 DAMAGE 5001->M0 v1",
                 "g1 DEATH M0->M0");
-        assertThat(engine.rngDrawsForTest()).isEqualTo(2);
+        assertThat(engine.rngDrawsForTest()).isEqualTo(1);
         assertThat(engine.buildSettlement(PLAYER_A)).isEqualTo(BattleSettlementData.newBuilder()
                 .setBattleId(9301)
                 .setPlayerId(PLAYER_A)
                 .setOutcome(BATTLE_OUTCOME_SIDE_A_WIN)
                 .setHealth(1000)
-                .setExpGain(7)
-                .setGoldGain(3)
+                .setMaxHealth(1000)
+                .setExpGain(TestTables.REWARD_EXP)
+                .addAllCurrencyGains(TestTables.REWARD_CURRENCIES)
                 .addItemsGained(BattleItemEntry.newBuilder().setItemTableId(ITEM_POTION).setCount(2))
                 .setTotalRounds(1)
                 .addDefeatedMonsters(BattleMonsterDefeat.newBuilder().setMonsterConfigId(TestTables.MONSTER_WITH_DROP).setCount(1))
@@ -554,7 +557,7 @@ class TurnBattleTraceTest {
         assertThat(engine.rngDrawsForTest()).isZero();
     }
 
-    // G-PRES（PresentationGroupId，test.cpp:1412-1446）【派生】：30 × 1560/1570 × 0.3 = 8.94 → 9；组号正好是 1 和 2
+    // G-PRES（PresentationGroupId，test.cpp:1412-1446）【派生】：30 × 1560/1570 × 0.25 = 7.45 → 8；组号正好是 1 和 2
     @Test
     void 轨迹_表现分组() {
         CreateBattleRequest.Builder request = request(9101, PVP_1V1, 1);
@@ -565,9 +568,9 @@ class TurnBattleTraceTest {
         engine.submitAction(PLAYER_B, action(BATTLE_ACTION_ATTACK, PLAYER_A));
         assertThat(describeAll(engine.resolveCurrentRound())).containsExactly(
                 "g1 ATTACK 5002->5001",
-                "g1 DAMAGE 5002->5001 v9 hp991",
+                "g1 DAMAGE 5002->5001 v8 hp992",
                 "g2 ATTACK 5001->5002",
-                "g2 DAMAGE 5001->5002 v9 hp991");
+                "g2 DAMAGE 5001->5002 v8 hp992");
         assertThat(engine.rngDrawsForTest()).isZero();
     }
 
@@ -620,7 +623,7 @@ class TurnBattleTraceTest {
     @Test
     void 轨迹_怪物属性读表正好7回合() {
         MemoryBattleData data = standard();
-        data.addMonster(7000).setHealth(200).setStrength(10).setArmor(60).setSpeed(96).setExpReward(50).setGoldReward(25);
+        data.addMonster(7000).setHealth(200).setStrength(10).setArmor(60).setSpeed(96);
         data.setDungeonMonsters(DUNGEON_CONFIG, 7000);
         CreateBattleRequest.Builder request = request(9030, PVE_SOLO, 7);
         addPlayer(request, PLAYER_A, 0, 1000, 1000, 20, 10, 0, 240);

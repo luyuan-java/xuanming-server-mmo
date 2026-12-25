@@ -1,5 +1,6 @@
 package com.game.discovery;
 
+import com.game.common.killswitch.KillSwitch;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -92,15 +93,19 @@ public final class NodeIdLease implements AutoCloseable {
         this.renewTask = scheduler.scheduleAtFixedRate(this::renew, periodMs, periodMs, TimeUnit.MILLISECONDS);
     }
 
-    /** 可恢复身份的生命周期。回调在续期线程执行，不得阻塞等待自身调度器。 */
+    /** 可恢复身份的生命周期。回调在续期线程执行，不得阻塞等待自身调度器。只拿号当雪花 worker 的进程只需要 {@link #onTaken}。 */
+    @FunctionalInterface
     public interface RecoveryListener {
-        void onSuspended();
-        void onResumed();
-        void onRegained(long leaseEpoch);
+        default void onSuspended() { }
+        default void onResumed() { }
+        default void onRegained(long leaseEpoch) { }
         void onTaken();
     }
 
-    /** 仅需要保留原节点身份的进程使用；键空闲时复占，网络未知时挂起，发现其他持有者才永久退出。 */
+    /**
+     * Redis 中断之后要接着用原号的进程使用（要保留节点身份的 scene，以及只拿它当雪花 worker 的各服务）：键空闲时复占，网络未知时挂起，
+     * 发现其他持有者才永久失效。
+     */
     public static NodeIdLease acquireRecoverable(RedissonClient redis, RedisKeys keys, ScheduledExecutorService scheduler,
             String nodeType, int zoneId, int minId, int maxId, String instanceId, Duration ttl, RecoveryListener listener) {
         Objects.requireNonNull(listener, "listener");
@@ -154,6 +159,8 @@ public final class NodeIdLease implements AutoCloseable {
                 long epoch = nextLeaseEpoch(redis, key, instanceId, keys.nodeIdEpoch(nodeType, zoneId, id));
                 log.info("节点号租约已获取 type={} zone={} nodeId={} leaseEpoch={} instance={}",
                         nodeType, zoneId, id, epoch, instanceId);
+                // 运维按租约 / 目录里的这个 UUID 写单实例热关停规则
+                KillSwitch.registerProcessInstance(instanceId);
                 return new NodeIdLease(redis, key, keys.nodeIdEpoch(nodeType, zoneId, id), id, epoch, instanceId, ttl,
                         onLost, recovery, scheduler, nanoClock, wallClockMs, sentAt, sentWall);
             }
@@ -217,8 +224,7 @@ public final class NodeIdLease implements AutoCloseable {
         long sentAt = nanoClock.getAsLong();
         long sentWall = wallClockMs.getAsLong();
         try {
-            Long renewed = redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_WRITE, RENEW_LUA,
-                    RScript.ReturnType.INTEGER, List.of(key), instanceId, Long.toString(ttl.toMillis()));
+            Long renewed = renewOwned();
             if (renewed != null && renewed == 1L) {
                 if (epochRequired) {
                     confirmNewEpoch(sentAt, sentWall);
@@ -255,17 +261,24 @@ public final class NodeIdLease implements AutoCloseable {
         epochRequired = true;
         boolean acquired = redis.<String>getBucket(key, StringCodec.INSTANCE).setIfAbsent(instanceId, ttl);
         if (!acquired) {
-            markLost("复占原号时发现其他持有者");
-            return;
+            // SET NX 的应答丢了时 Redisson 会重发，第二次回「已存在」而键里正是本实例的值：核对属主，别人持有才算被占
+            Long owned = renewOwned();
+            if (owned != null && owned == -1L) markLost("复占原号时发现其他持有者");
+            if (owned == null || owned != 1L) return;
         }
         confirmNewEpoch(sentAt, sentWall);
+    }
+
+    /** 1 = 仍归本实例并已续期；0 = 键不在；-1 = 别的实例持有。 */
+    private Long renewOwned() {
+        return redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_WRITE, RENEW_LUA,
+                RScript.ReturnType.INTEGER, List.of(key), instanceId, Long.toString(ttl.toMillis()));
     }
 
     private void confirmNewEpoch(long sentAt, long sentWall) {
         long nextEpoch = nextLeaseEpoch(redis, key, instanceId, epochKey);
         // INCR 是另一个 Redis 键；其往返可能跨过 TTL，必须再次确认本实例仍持有原号。
-        Long held = redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_WRITE, RENEW_LUA,
-                RScript.ReturnType.INTEGER, List.of(key), instanceId, Long.toString(ttl.toMillis()));
+        Long held = renewOwned();
         if (held == null || held != 1L) {
             if (held != null && held == -1L) markLost("领取新代次期间原号被占用");
             return;

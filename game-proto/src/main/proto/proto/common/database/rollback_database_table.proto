@@ -550,7 +550,7 @@ message account_role {
   uint64 prepare_token = 9;
 }
 
-// 删角两阶段的进行中记录。第 1 步写入,墓碑或放弃时删除;data_service 后台接着做超时的行。
+// 删角两阶段的进行中记录。第 1 步写入;放弃时删除,写了墓碑的要等名字释放、个人数据全部清完才删除。data_service 后台接着做没做完的行。
 message account_role_removal {
   option(OptionTableName) = "account_role_removal";
   option(OptionPrimaryKey) = "player_id";

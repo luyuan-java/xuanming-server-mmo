@@ -22,6 +22,7 @@ import com.game.scene.currency.CurrencyService;
 import com.game.scene.player.Bag;
 import com.game.scene.player.BagType;
 import com.game.scene.player.PlayerBags;
+import com.game.scene.player.PlayerTravelPass;
 import com.game.scene.player.Wallet;
 import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
@@ -181,6 +182,16 @@ public final class AfkPassService {
         if (afterOpt.isEmpty()) {
             return buyError(STACK_LIMIT);
         }
+        if (player.wallet().balance(rule.priceCurrencyType()) < rule.price()) {
+            return buyError(CURRENCY_NOT_ENOUGH);
+        }
+        // 直赠的纪念头像框先在副本上记一遍，记得进去再收钱；记不进去就是游历手记存档坏了
+        PlayerTravelPass candidatePass = player.travelPass().copy();
+        if (!candidatePass.grantBonusFrame(rule.planId(), rule.bonusFrameKey())) {
+            log.error("[AfkPass] purchase refused: bonus frame cannot be recorded in the travel pass player_id={} plan_id={} bonus_frame_key={}",
+                    Long.toUnsignedString(player.playerId()), rule.planId(), rule.bonusFrameKey());
+            return buyError(UNAVAILABLE);
+        }
 
         // 先规划开卡一次性绑定直赠道具，满包直接拒回（零扣费、零副作用）。
         PlayerBags candidateBags = null;
@@ -199,9 +210,6 @@ public final class AfkPassService {
             }
             written = addRes.written();
         }
-        if (!rule.bonusFrameKey().isEmpty() && !player.travelPass().isValid()) {
-            return buyError(UNAVAILABLE);
-        }
 
         Wallet.Change deducted = currency.deduct(player, rule.priceCurrencyType(), rule.price(),
                 AssetAudit.Reason.AFK_PASS_BUY, reqId);
@@ -215,10 +223,7 @@ public final class AfkPassService {
             String extra = "{\"source\":\"afk_pass_bonus\",\"plan_id\":" + rule.planId() + "}";
             bagSvc.auditEquipment(player, List.of(), written, AssetAudit.Reason.AFK_PASS_BONUS_GRANT, reqId, extra);
         }
-        if (!rule.bonusFrameKey().isEmpty()) {
-            player.travelPass().addBonusCosmeticKey(rule.bonusFrameKey());
-            player.travelPass().bumpRevision();
-        }
+        player.travelPass().replaceFrom(candidatePass);
 
         long after = afterOpt.getAsLong();
         player.setAfkPassExpiresAt(after);

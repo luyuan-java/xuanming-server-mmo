@@ -20,6 +20,7 @@ import com.game.proto.EnterSceneS2C;
 import com.game.proto.Rotation;
 import com.game.proto.SceneInfoComp;
 import com.game.scene.metrics.SceneMetrics;
+import com.game.scene.player.PlayerLevels;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakePlayerRepository;
 import com.game.scene.testing.FakePlayerRepository.Release;
@@ -31,17 +32,18 @@ import com.game.scene.testing.RecordingSink.Kicked;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class SceneWorldTest {
 
-    /** FakeSceneTables 的三个通用种子会随新技能聚合持久化；通用技能没有职业重数。 */
+    /** FakeSceneTables 给它那个职业的三个种子随技能聚合持久化，一律一重。 */
     static final PlayerState INITIAL_STATE = PlayerState.newBuilder().setSkills(PlayerSkillBookState.newBuilder()
-            .addEntries(PlayerSkillEntry.newBuilder().setSkillId(1))
-            .addEntries(PlayerSkillEntry.newBuilder().setSkillId(2))
-            .addEntries(PlayerSkillEntry.newBuilder().setSkillId(13))).build();
+            .addEntries(PlayerSkillEntry.newBuilder().setSkillId(1).setRank(1))
+            .addEntries(PlayerSkillEntry.newBuilder().setSkillId(2).setRank(1))
+            .addEntries(PlayerSkillEntry.newBuilder().setSkillId(13).setRank(1))).build();
 
     private static final long LINK = 1;
     private static final long OTHER_LINK = 2;
@@ -531,7 +533,7 @@ class SceneWorldTest {
     // ------------------------------------------------------------------ 归属：接管与失去
 
     @Test
-    void 接管请求_持有该epoch的实例写回释放_旁观者收到51_通知gate踢掉旧会话() throws Exception {
+    void 接管请求_持有该epoch的实例写回释放_通知gate踢掉旧会话_没回来旁观者才收到51() throws Exception {
         repo.putNewPlayer(1001, 3);
         repo.putNewPlayer(1002, 1);
         enter(LINK, 11, 1001, scene.sceneId(), 3);
@@ -543,13 +545,17 @@ class SceneWorldTest {
 
         assertThat(repo.saves()).containsExactly(new PlayerSave(1001, 3, 1, 1, new Vec3(180, 200, 0), INITIAL_STATE));
         assertThat(sink.kicks()).containsExactly(new Kicked(LINK, 11, 1001, 3, KICKED));
-        assertThat(ActorDestroyS2C.parseFrom(sink.to(LINK, 12).get(0).getSerializedMessage()).getEntity())
-                .isEqualTo(entity);
         assertThat(world.playerBySession(new SessionKey(LINK, 11))).isNull();
 
         world.onTakeoverRequested(1001, 3);
         assertThat(repo.saves()).as("幂等").hasSize(1);
         assertThat(sink.kicks()).hasSize(1);
+
+        assertThat(sink.to(LINK, 12)).as("来接管的多半是他本人，旁人的画面先留着").isEmpty();
+        clock.advanceMillis(TimeUnit.NANOSECONDS.toMillis(SceneWorld.DEPARTED_PICTURE_NANOS));
+        world.sweepConnectionLostHolds();
+        assertThat(ActorDestroyS2C.parseFrom(sink.to(LINK, 12).get(0).getSerializedMessage()).getEntity())
+                .isEqualTo(entity);
     }
 
     @Test
@@ -846,15 +852,20 @@ class SceneWorldTest {
     }
 
     @Test
-    void 存档等级超上限_进场压回85() {
+    void 存档等级超上限_原样带着并原样存回_玩法按85生效() {
         repo.put(new PlayerData(1001, 1, 3, 1, "", 200, 0, Vec3.ORIGIN));
         repo.put(new PlayerData(1002, 1, 3, 1, "", Integer.MAX_VALUE, 0, Vec3.ORIGIN));
         world.onPlayerEnter(LINK, enterFrame(11, 1001, scene.sceneId(), 1));
         world.onPlayerEnter(LINK, enterFrame(12, 1002, scene.sceneId(), 1));
         repo.completeAll();
 
-        assertThat(world.playerBySession(new SessionKey(LINK, 11)).level()).isEqualTo(85);
-        assertThat(world.playerBySession(new SessionKey(LINK, 12)).level()).isEqualTo(85);
+        ScenePlayer player = world.playerBySession(new SessionKey(LINK, 11));
+        assertThat(player.level()).isEqualTo(200);
+        assertThat(PlayerLevels.effective(player.level())).isEqualTo(85);
+        assertThat(world.playerBySession(new SessionKey(LINK, 12)).level()).isEqualTo(Integer.MAX_VALUE);
+
+        world.onPlayerLeave(LINK, leave(11, 1001));
+        assertThat(repo.saves().getLast().level()).as("回滚期间存的档不能把等级压低").isEqualTo(200);
     }
 
     private long entityOf(long linkId, int sessionId) {

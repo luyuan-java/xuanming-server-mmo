@@ -5,6 +5,8 @@ import com.game.api.auth.PlayerTradeSignatures;
 import com.game.api.proto.PlayerTradeAuth;
 import com.game.api.proto.PlayerTradeCommand;
 import com.game.api.proto.PlayerTradeReply;
+import com.game.common.zone.MergedZoneResolver;
+import com.game.discovery.zone.MergedZoneCache;
 import com.game.login.dispatch.LoginWorkerPool;
 import com.game.player.store.PlayerStore;
 import com.game.player.store.PlayerTradeStore;
@@ -12,6 +14,7 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 
@@ -24,14 +27,16 @@ public final class PlayerTradeProvider implements PlayerTradeService {
     private final PlayerTradeSignatures signatures;
     private final Executor worker;
     private final LongSupplier clock;
+    private final Supplier<MergedZoneResolver> mergedZones;
     @org.springframework.beans.factory.annotation.Autowired
-    public PlayerTradeProvider(PlayerStore players, PlayerTradeStore trades, LoginWorkerPool worker) {
+    public PlayerTradeProvider(PlayerStore players, PlayerTradeStore trades, LoginWorkerPool worker, MergedZoneCache mergedZones) {
         this(players, trades, new PlayerTradeSignatures(System.getenv("GAME_PLAYER_TRADE_SECRET")), worker,
-            System::currentTimeMillis);
+            System::currentTimeMillis, mergedZones::current);
     }
     PlayerTradeProvider(PlayerStore players, PlayerTradeStore trades, PlayerTradeSignatures signatures,
-                        Executor worker, LongSupplier clock) {
+                        Executor worker, LongSupplier clock, Supplier<MergedZoneResolver> mergedZones) {
         this.players = players; this.trades = trades; this.signatures = signatures; this.worker = worker; this.clock = clock;
+        this.mergedZones = mergedZones;
     }
     @Override public CompletableFuture<PlayerTradeReply> execute(PlayerTradeCommand command, PlayerTradeAuth auth) {
         if (!signatures.verify(command, auth, clock.getAsLong()))
@@ -52,8 +57,10 @@ public final class PlayerTradeProvider implements PlayerTradeService {
                     if (!player.getAccount().equals(command.getSellerAccount()) || player.getOwnerRevision() <= 0)
                         throw new PlayerTradeStore.Failure(PlayerTradeStore.Code.CONFLICT, "角色账号归属不符");
                     out.setOwnerRevision(player.getOwnerRevision()).setOwnerEpoch(player.getOwnerEpoch())
-                        .setHomeZone(player.getZoneId()).setTitle(player.getName())
+                        .setHomeZone(mergedZones.get().resolveFinalZone(player.getZoneId())).setTitle(player.getName())
                         .setState(player.getTradeListingId() == 0 ? "AVAILABLE" : "LOCKED");
+                } else if (command.getOperation() == PlayerTradeCommand.Operation.ROLE_SLOT) {
+                    out.setState(trades.roleSlotFull(command.getBuyerAccount()) ? "FULL" : "FREE");
                 } else {
                     var freeze = new PlayerTradeStore.FreezeRequest(command.getListingId(), command.getPlayerId(),
                         command.getSellerAccount(), command.getOwnerRevision());

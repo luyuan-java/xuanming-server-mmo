@@ -17,6 +17,7 @@ import com.game.guild.store.EconomyStore.Reserved;
 import com.game.guild.store.GuildData;
 import com.game.guild.store.TxOutcome;
 import com.game.guild.store.pb.GuildAssetOpStatus;
+import com.game.proto.SyncDomain;
 import com.game.proto.TransactionType;
 import com.game.proto.common.base.CurrencyType;
 import com.game.proto.guild.EquipGuildEmblemRequest;
@@ -81,6 +82,10 @@ class GuildEmblemServiceTest {
                 UnlockGuildEmblemRequest.newBuilder().setClientRequestId(102).setEmblemId(4)
                         .setExpectedPriceDiamond(180).build(), d()).join();
         assertThat(priceMismatch.getErrorMessage().getId()).isEqualTo(GuildTips.EMBLEM_PRICE_CHANGED);
+        assertThat(priceMismatch.getCostDiamond()).as("回现价，客户端据此重新确认").isEqualTo(300L);
+        UnlockGuildEmblemResponse noPrice = economy.unlockGuildEmblem(LEADER,
+                UnlockGuildEmblemRequest.newBuilder().setClientRequestId(105).setEmblemId(4).build(), d()).join();
+        assertThat(noPrice.getErrorMessage().getId()).as("没带报价也不放行").isEqualTo(GuildTips.EMBLEM_PRICE_CHANGED);
 
         // 3. 普通成员发起 -> NOT_LEADER (14005)
         UnlockGuildEmblemResponse nonLeader = economy.unlockGuildEmblem(MEMBER,
@@ -115,12 +120,70 @@ class GuildEmblemServiceTest {
                 EquipGuildEmblemRequest.newBuilder().setEmblemId(2).build(), d());
         assertThat(notOwned.getErrorMessage().getId()).isEqualTo(GuildTips.EMBLEM_NOT_UNLOCKED);
 
-        f.store.put(guildWith(4, 1L << 4, 9999L));
+        f.store.put(guildWith(4, 1L << 3, 9999L));
         EquipGuildEmblemResponse equipped = economy.equipGuildEmblem(LEADER,
                 EquipGuildEmblemRequest.newBuilder().setEmblemId(4).build(), d());
         assertThat(equipped.hasErrorMessage()).isFalse();
         assertThat(equipped.getGuild().getEmblemSkinId()).isEqualTo(4);
-        assertThat(equipped.getGuild().getUnlockedEmblemBits()).isEqualTo(1L << 4);
+        assertThat(equipped.getGuild().getUnlockedEmblemBits()).isEqualTo(1L << 3);
         assertThat(equipped.getGuild().getFunds()).isEqualTo(9999L);
+        assertThat(f.onlyPush().recipients()).as("切换推全帮，除操作者").containsExactly(MEMBER);
+        assertThat(f.digests).as("摘要含操作者").containsExactly(new GuildServiceFixture.Digest(List.of(LEADER, MEMBER),
+                List.of(SyncDomain.SYNC_DOMAIN_GUILD)));
+    }
+
+    private UnlockGuildEmblemResponse unlock(long requestId, int emblemId, long price) {
+        return economy.unlockGuildEmblem(LEADER, UnlockGuildEmblemRequest.newBuilder().setClientRequestId(requestId)
+                .setEmblemId(emblemId).setExpectedPriceDiamond(price).build(), d()).join();
+    }
+
+    /** 解锁位从 0 起：徽记 k 占第 k-1 位（与客户端、基线同一口径），差一位就会把别的徽记当成已解锁。 */
+    @Test
+    void 解锁位按徽记编号减一判() {
+        f.store.put(guildWith(1, 1L, 0L)); // 只解锁了 1 号
+        f.economyStore.emblemUnlock = in -> TxOutcome.ok(new Reserved(1L, 100L));
+        UnlockGuildEmblemResponse owned = unlock(201, 1, 180);
+        assertThat(owned.getErrorMessage().getId()).isEqualTo(GuildTips.EMBLEM_ALREADY_UNLOCKED);
+        assertThat(owned.getGuild().getUnlockedEmblemBits()).isEqualTo(1L);
+        assertThat(delivered).isEmpty();
+
+        assertThat(unlock(202, 2, 180).hasErrorMessage()).isFalse();
+        assertThat(delivered).hasSize(1);
+    }
+
+    @Test
+    void 同一枚徽记已有一笔在途_不扣第二笔() {
+        f.economyStore.emblemUnlock = in -> TxOutcome.reject(GuildReject.EMBLEM_UNLOCK_PENDING);
+        UnlockGuildEmblemResponse pending = unlock(301, 4, 300);
+        assertThat(pending.getErrorMessage().getId()).isEqualTo(GuildTips.ASSET_PENDING);
+        assertThat(pending.getEmblemId()).isEqualTo(4);
+        assertThat(pending.getCostDiamond()).isEqualTo(300L);
+        assertThat(pending.getOpId()).isZero();
+        assertThat(delivered).isEmpty();
+    }
+
+    @Test
+    void 预留时才发现已不是帮主_回只有帮主可管理() {
+        f.economyStore.emblemUnlock = in -> TxOutcome.reject(GuildReject.RANK_TOO_LOW);
+        assertThat(unlock(401, 1, 180).getErrorMessage().getId()).isEqualTo(GuildTips.NOT_LEADER);
+        f.economyStore.emblemEquip = (gid, eid) -> TxOutcome.reject(GuildReject.RANK_TOO_LOW);
+        assertThat(economy.equipGuildEmblem(MEMBER, EquipGuildEmblemRequest.newBuilder().setEmblemId(0).build(), d())
+                .getErrorMessage().getId()).isEqualTo(GuildTips.NOT_LEADER);
+    }
+
+    /** 扣到账但帮会已不在：回包照实说扣到了，并带上没解锁的原因。 */
+    @Test
+    void 扣到账却没解锁_首次回包带原因() {
+        f.economyStore.emblemUnlock = in -> TxOutcome.ok(new Reserved(1L, 100L));
+        AssetOpProcessor channel = (op, origin, budget) -> {
+            f.economyStore.opStates.put(op.opId(), new OpState(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED, 0,
+                    GuildTips.GUILD_NOT_FOUND));
+            return CompletableFuture.completedFuture(new AssetOpProcessor.Processed(null, false, AssetOpStatus.APPLIED));
+        };
+        economy = f.economy(channel, Runnable::run);
+        UnlockGuildEmblemResponse resp = unlock(501, 1, 180);
+        assertThat(resp.getStatus()).isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED);
+        assertThat(resp.getReasonTipId()).isEqualTo(GuildTips.GUILD_NOT_FOUND);
+        assertThat(resp.hasErrorMessage()).isFalse();
     }
 }

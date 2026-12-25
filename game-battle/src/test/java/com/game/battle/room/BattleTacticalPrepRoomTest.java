@@ -6,6 +6,7 @@ import com.game.battle.engine.BattleConstants;
 import com.game.battle.protocol.BattleMessageIds.Notify;
 import com.game.proto.AddObserverRequest;
 import com.game.proto.BaseAttributesComp;
+import com.game.proto.BattleActorBuildSummary;
 import com.game.proto.BattlePetSnapshot;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattlePrepUpdateS2C;
@@ -106,6 +107,7 @@ class BattleTacticalPrepRoomTest {
 
         BattleRoom room = h.service().room(battleId);
         assertThat(room.engine.isInPrepPhase()).isTrue();
+        assertThat(room.actionWindowStartMs).isZero();
         assertThat(room.actionDeadlineMs).isZero();
         assertThat(room.prepDeadlineMs).isEqualTo(RoomHarness.T0 + BattleConstants.TACTICAL_PREP_TIMEOUT_MS);
         // 变阵期间绝不提前创建回放录制器，避免录下未换阵前的初始阵容
@@ -171,12 +173,14 @@ class BattleTacticalPrepRoomTest {
 
         assertThat(room.engine.isInPrepPhase()).isFalse();
         assertThat(room.prepDeadlineMs).isZero();
-        assertThat(room.actionDeadlineMs).isEqualTo(RoomHarness.T0 + BattleConstants.ROUND_DURATION_MS);
+        assertThat(room.actionWindowStartMs).isEqualTo(RoomHarness.T0);
+        assertThat(room.actionDeadlineMs).isEqualTo(RoomHarness.T0 + BattleConstants.ACTION_TIMEOUT_MS);
 
         // 全员收到亮牌后的 143 BattleStartS2C（prep_state 已清，A 的灵宠已是 70002 备选白虎）
         int startId = h.ids.id(Notify.BATTLE_START);
         BattleStartS2C revealedA = linkA.parsed(startId, BattleStartS2C.parser()).getLast();
         assertThat(revealedA.getState().hasPrepState()).isFalse();
+        assertThat(revealedA.getState().getActionWindowStartMs()).isEqualTo(room.actionWindowStartMs);
         assertThat(revealedA.getState().getActionDeadlineMs()).isEqualTo(room.actionDeadlineMs);
         assertThat(revealedA.getState().getActorsList())
                 .anyMatch(a -> a.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PET
@@ -192,11 +196,17 @@ class BattleTacticalPrepRoomTest {
         // 延迟创建的回放录制器记录的起点正是亮牌后的 70002 白虎，不含变阵期隐私态
         assertThat(room.replay).isNotNull();
         var envelope = room.replay.freeze(com.game.proto.eBattleOutcome.BATTLE_OUTCOME_DRAW, 0, h.now()).orElseThrow();
-        BattleReplay replay = BattleReplayRecorder.decode(envelope);
+        BattleReplay replay = RoomHarness.decodeReplay(envelope);
         assertThat(replay.getStartState().hasPrepState()).isFalse();
         assertThat(replay.getStartState().getActorsList())
                 .anyMatch(a -> a.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PET
                         && a.getOwnerPlayerId() == RoomHarness.A && a.getPetId() == 70002L);
+        // 「看配装」也跟着亮牌后的阵容走：换上的 102 号印与备选白虎，不停在入场快照
+        assertThat(replay.getActorBuildsList()).extracting(BattleActorBuildSummary::getPlayerId)
+                .containsExactly(RoomHarness.A, RoomHarness.C, RoomHarness.B);
+        assertThat(replay.getActorBuilds(0).getSeasonSealId()).isEqualTo(102);
+        assertThat(replay.getActorBuilds(0).getActivePetTableId()).isEqualTo(2);
+        assertThat(replay.getActorBuilds(0).getActivePetName()).isEqualTo("备选白虎");
     }
 
     @Test
@@ -218,7 +228,8 @@ class BattleTacticalPrepRoomTest {
         h.scheduler.advance(1);
         assertThat(room.engine.isInPrepPhase()).isFalse();
         assertThat(room.replay).isNotNull();
-        assertThat(room.actionDeadlineMs).isEqualTo(RoomHarness.T0 + BattleConstants.TACTICAL_PREP_TIMEOUT_MS + BattleConstants.ROUND_DURATION_MS);
+        assertThat(room.actionWindowStartMs).isEqualTo(RoomHarness.T0 + BattleConstants.TACTICAL_PREP_TIMEOUT_MS);
+        assertThat(room.actionDeadlineMs).isEqualTo(RoomHarness.T0 + BattleConstants.TACTICAL_PREP_TIMEOUT_MS + BattleConstants.ACTION_TIMEOUT_MS);
 
         BattleStartS2C revealed = linkA.parsed(h.ids.id(Notify.BATTLE_START), BattleStartS2C.parser()).getLast();
         assertThat(revealed.getState().getActorsList())

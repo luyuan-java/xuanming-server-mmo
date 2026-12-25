@@ -8,6 +8,7 @@ import com.game.discovery.location.*;
 import com.game.discovery.serviceauth.*;
 import com.game.discovery.sql.*;
 import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.TidbLayout;
 import com.game.proto.rank.*;
 import com.game.table.ConfigTables;
 import java.nio.file.Path;
@@ -34,12 +35,8 @@ public class MailConfiguration {
         return DubboCallAuth.requireFromEnvValue(System.getenv(DubboCallAuth.SECRET_ENV));
     }
     @Bean
-    PbMysql domainTables(DataSource dataSource, DubboCallAuth auth, @Value("${game.mail.require-tidb:true}") boolean require)
-            throws Exception {
-        try (var connection = dataSource.getConnection()) {
-            StrongTiDbConnectionPolicy.verify(connection, require);
-        }
-        return MailTables.sync(dataSource);
+    PbMysql domainTables(DataSource dataSource, DubboCallAuth auth, @Value("${game.mail.require-tidb:true}") boolean require) {
+        return MailTables.sync(dataSource, connection -> StrongTiDbConnectionPolicy.verify(connection, require));
     }
     @Bean
     ConfigTables configTables(@Value("${game.table-dir:config-data/tables}") String path) {
@@ -50,28 +47,12 @@ public class MailConfiguration {
         return new AuthorityJdbc(source);
     }
     @Bean
-    MailStore store(AuthorityJdbc jdbc, ConfigTables tables,
+    MailStore store(DataSource source, AuthorityJdbc jdbc, ConfigTables tables,
                     @Value("${game.mail.max-active-system-mails:100}") int maxActiveSystemMails,
-                    @Value("${game.mail.max-active-guild-mails:20}") int maxActiveGuildMails) {
+                    @Value("${game.mail.max-active-guild-mails:20}") int maxActiveGuildMails) throws java.sql.SQLException {
         return new MailStore(jdbc, new AuthorityIds(jdbc, "mail_id_sequence"), tables.item()::contains,
-                System::currentTimeMillis, playerMissingOrDeleted(jdbc))
+                System::currentTimeMillis, TidbLayout.onTiDb(source))
                 .withBroadcastLimits(maxActiveSystemMails, maxActiveGuildMails);
-    }
-
-    /**
-     * 权威删角核查：共享库 {@code player} 表无该角色行即视为已删角/不存在（回 17011，不建空邮箱行）；
-     * 查询遇到 SQL 故障时 fail-closed 抛 {@link com.game.common.deadline.Deadline.DependencyException}，绝不误判为已删角。
-     */
-    static java.util.function.LongPredicate playerMissingOrDeleted(AuthorityJdbc jdbc) {
-        return playerId -> {
-            try {
-                return jdbc.read(com.game.common.deadline.Deadline.after(1500),
-                        s -> s.one("SELECT 1 FROM player WHERE player_id=?", r -> r.getInt(1),
-                                AuthorityJdbc.u64(playerId))) == null;
-            } catch (java.sql.SQLException e) {
-                throw new com.game.common.deadline.Deadline.DependencyException("查询收件人角色状态失败", e);
-            }
-        };
     }
     @Bean
     ServiceCallSignatures signatures() {
@@ -109,12 +90,11 @@ public class MailConfiguration {
     com.game.discovery.workshard.RedisWorkShardMembership mailWorkShardMembership(
             org.redisson.api.RedissonClient redis, RedisKeys keys,
             @Value("${game.zone-id:0}") int zoneId,
-            @Value("${game.instance-id:}") String configuredInstanceId,
-            @Value("${game.track:stable}") String track) {
+            @Value("${game.instance-id:}") String configuredInstanceId) {
         String instanceId = configuredInstanceId == null || configuredInstanceId.isBlank()
                 ? "mail-" + UUID.randomUUID()
                 : configuredInstanceId.strip();
-        return new com.game.discovery.workshard.RedisWorkShardMembership(redis, keys, "mail", zoneId, instanceId, track);
+        return new com.game.discovery.workshard.RedisWorkShardMembership(redis, keys, "mail", zoneId, instanceId);
     }
     @Bean(destroyMethod = "close")
     MailDeliveryWorker deliveryWorker(MailStore store, DataSource source, org.redisson.api.RedissonClient redis, RedisKeys keys,
@@ -133,6 +113,7 @@ public class MailConfiguration {
                 registry, new com.game.common.workshard.LoopLiveness("mail", "expiry_cleanup"));
         return new MailDeliveryWorker(store, delivery, new com.game.player.store.asset.PersistedAssetLedgerReader(source))
                 .withWorkShard(shards.membership())
+                .withMetrics(registry)
                 .withLiveness(deliveryLive, cleanupLive);
     }
 }

@@ -19,6 +19,11 @@ public final class WorldTestAccess {
         player.setSwitching(new PlayerSwitch(1, 0, 0, Long.MAX_VALUE));
     }
 
+    /** 让玩家处于节点排空的改派在途（选目标中，不经 scene-manager；槽永不过期）。 */
+    public static void startEvacuating(ScenePlayer player) {
+        player.setSwitching(PlayerSwitch.evacuate(1, 0, Long.MAX_VALUE));
+    }
+
     /** 让玩家处于 63 镜像分支的取号中（同样占 RESOLVING 槽、永不冻结；不经 scene-manager，槽永不过期）。 */
     public static void startMirrorResolving(ScenePlayer player) {
         player.setSwitching(PlayerSwitch.mirrorCreate(1, player.scene() == null ? 0 : player.scene().sceneId(), 1, Long.MAX_VALUE));
@@ -88,9 +93,28 @@ public final class WorldTestAccess {
         world.beginRemoteSwitch(player, wantSceneId, wantConfigId);
     }
 
+    /** 登记一次两人的伤害交手（实时伤害还没有产生方，直接写场景的交手登记；视野关系不建）。 */
+    public static void engage(ScenePlayer attacker, ScenePlayer victim, com.game.scene.testing.ManualClock clock) {
+        attacker.scene().engagements().onDamage(attacker, victim, false, clock.nanoTime() / 1_000_000L,
+                new ViewIndex(), new ViewChanges());
+    }
+
+    /** 把每轮排空搬走的人数上限调小，几个人就能测到限速。 */
+    public static void setMaxDrainResidentsPerRound(SceneWorld world, int maxResidents) {
+        world.setMaxDrainResidentsPerRound(maxResidents);
+    }
+
     /** 摘掉换图状态（回到 NONE）。 */
     public static void clearSwitch(ScenePlayer player) {
         player.setSwitching(null);
+    }
+
+    /** 给一个没接准入的世界里的玩家绑上角色归属修订号（一个实例只能绑一次）。 */
+    public static void bindOwnerRevision(ScenePlayer player, long ownerRevision) {
+        player.bindAdmission(new SceneAdmissionSource("3", "scene-instance-test", 1).original(
+                com.game.api.proto.PlayerEnter.newBuilder().setPlayerId(player.playerId()).setAccount("account")
+                        .setSessionId(player.session().sessionId()).setSceneId(player.scene().sceneId())
+                        .setOwnerEpoch(player.ownerEpoch()).setLoginGeneration(1).setOwnerRevision(ownerRevision).build()), "account");
     }
 
     /** 一个不在任何场景里的新玩家实例（全新钱包 / 窗口）。 */
@@ -107,7 +131,7 @@ public final class WorldTestAccess {
 
     /**
      * 身份字段（职业 / 性别 / 外观 / 等级 / 角色名）与技能表都由调用方给的玩家实例（不在任何场景里；进场规整由调用方自己跑）。
-     * 组战斗快照这类纯函数测试用：经世界进场的玩家技能恒为配表的初始技能、等级被压回合法范围，造不出边界输入。
+     * 组战斗快照这类纯函数测试用：经世界进场的玩家技能恒为配表的初始技能，造不出边界输入。
      */
     public static ScenePlayer player(long playerId, int classId, int gender, String appearanceId, int level,
                                      java.util.List<Integer> skills, String name,

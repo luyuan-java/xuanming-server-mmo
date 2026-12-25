@@ -3,6 +3,7 @@ package com.game.payment.channel;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -61,20 +62,20 @@ public final class DevPayChannel implements PaymentChannel {
     @Override public boolean needsProduct() { return false; }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) {
         return new Prepared(ClientParams.ofDevPay(DevPayParams.newBuilder().setOutTradeNo(order.outTradeNo()).build()));
     }
 
     @Override
-    public QueryResult query(QueryRequest req) {
+    public QueryResult query(QueryRequest req, Deadline deadline) {
         return QueryResult.notPaid();
     }
 
     @Override
-    public void close(String outTradeNo) {}
+    public void close(String outTradeNo, Deadline deadline) {}
 
     @Override
-    public RefundResult refund(RefundRequest req) {
+    public RefundResult refund(RefundRequest req, Deadline deadline) {
         return new RefundResult(RefundState.SUCCEEDED, "devpay-" + req.outRefundNo(), clock.instant(), "");
     }
 

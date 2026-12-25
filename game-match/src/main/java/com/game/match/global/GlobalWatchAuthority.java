@@ -3,6 +3,7 @@ package com.game.match.global;
 import com.game.api.match.MatchBudgets;
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
 import com.game.discovery.sql.AuthorityJdbc;
 import com.game.match.global.pb.*;
 import com.game.match.proto.BattlePlacement;
@@ -34,6 +35,16 @@ public final class GlobalWatchAuthority {
     /** 可观战的成局：已建房、公开、没过期且终局尚未落定（参数是过期分界）。 */
     private static final String WATCHABLE = "state=4 AND spectate_public=1 AND created_ms>=?"
             + " AND NOT EXISTS(SELECT 1 FROM match_battle_completion t WHERE t.battle_id=match_global_formation.battle_id AND t.terminal_decision<>0)";
+    /** 稳定轨道的观众多带这一条：不看落在金丝雀战斗服上的对局。 */
+    private static final String STABLE_ONLY = " AND canary=0";
+    /** 随机选场在最近开打的这么多场里挑；规模采样在最近开打的这么多场里数。更早开打的几乎都已散场。 */
+    private static final int PICK_ROWS = 1_000, SAMPLE_ROWS = 10_000;
+    /** 最近开打的 {@code rows} 场公开局里还没落定的（参数是过期分界）。先截断再剔散场的：在线对局再多、散场的再多，读的行数都封顶。 */
+    private static String recentlyWatchable(String tracks, int rows) {
+        return " FROM (SELECT battle_id,created_ms FROM match_global_formation WHERE state=4 AND spectate_public=1 AND created_ms>=?" + tracks
+                + " ORDER BY created_ms DESC,battle_id DESC LIMIT " + rows + ") f"
+                + " WHERE NOT EXISTS(SELECT 1 FROM match_battle_completion t WHERE t.battle_id=f.battle_id AND t.terminal_decision<>0)";
+    }
     private final AuthorityJdbc sql;
     private final GlobalMatchStore publication;
     private final PbMysql db=new PbMysql();
@@ -245,7 +256,7 @@ public final class GlobalWatchAuthority {
     public static BattlePlacement placement(GlobalFormationRow f)throws SQLException {
         try {
             var p=BattlePlacement.newBuilder().setBattleId(f.getBattleId()).setMode(f.getMode()).setBattleConfigId(f.getConfigId()).setCreatedAtMs(f.getCreatedMs())
-                .setDeadlineMs(f.getDeadlineMs()).setBattleNodeId(f.getNodeId()).setBattleInstanceId(f.getInstanceId()).setRpcHost(f.getHost()).setRpcPort(f.getPort()).setAttempt(1);
+                .setCanary(f.getCanary()).setDeadlineMs(f.getDeadlineMs()).setBattleNodeId(f.getNodeId()).setBattleInstanceId(f.getInstanceId()).setRpcHost(f.getHost()).setRpcPort(f.getPort()).setAttempt(1);
             var create=com.game.proto.CreateBattleRequest.parseFrom(f.getCreateRequest());
             create.getPlayersList().forEach(v->{p.addPlayerNames(v.getPlayerName());p.addPlayerIds(v.getPlayerId());});
             if (create.hasRankedContext() && !create.getRankedContext().getUseFreePreset()
@@ -258,26 +269,25 @@ public final class GlobalWatchAuthority {
                     .setSpectateChatEnabled(create.getSpectateChatEnabled()).build();
         }catch(com.google.protobuf.InvalidProtocolBufferException bad){throw new SQLException("SQL固定建房原件损坏",bad);}
     }
-    public SpectateStore.Listed list(int limit,Deadline deadline) {
+    public SpectateStore.Listed list(int limit,ReleaseTrack viewer,Deadline deadline) {
         if(limit<1||limit>LIST_MAX_ROWS)throw new IllegalArgumentException("观战列表超出上限");
+        String tracks=viewer.isCanary()?"":STABLE_ONLY;
         // 私密局不进列表：SQL 直接按冻结的可见性列过滤，私密局再多也不占位
-        return tx(null,deadline,c->{long stamp=now(c);var rows=db.findAll(c.connection(),GlobalFormationRow.class,WATCHABLE+" ORDER BY created_ms DESC,battle_id DESC LIMIT "+limit,SpectateRules.staleCutoff(stamp));
+        return tx(null,deadline,c->{long stamp=now(c);var rows=db.findAll(c.connection(),GlobalFormationRow.class,WATCHABLE+tracks+" ORDER BY created_ms DESC,battle_id DESC LIMIT "+limit,SpectateRules.staleCutoff(stamp));
             return new SpectateStore.Listed(rows.stream().map(f->new SpectateStore.Scored(Long.toUnsignedString(f.getBattleId()),f.getCreatedMs())).toList(),stamp);});
     }
-    public SpectateStore.Pick pick(double random,Deadline deadline) {
+    public SpectateStore.Pick pick(double random,ReleaseTrack viewer,Deadline deadline) {
         if(!(random>=0&&random<1))throw new IllegalArgumentException("观战随机数范围无效");
-        return tx(null,deadline,c->{long stamp=now(c),cutoff=SpectateRules.staleCutoff(stamp);
-            long count=c.count("SELECT COUNT(*) FROM match_global_formation WHERE "+WATCHABLE,cutoff);
-            if(count==0)return new SpectateStore.Pick.None(stamp);
-            long offset=Math.min((long)(random*count),count-1);
-            var rows=db.findAll(c.connection(),GlobalFormationRow.class,WATCHABLE+" ORDER BY created_ms,battle_id LIMIT 1 OFFSET "+offset,cutoff);
-            // 两条语句之间这一行可能刚好过了分界：按挑不到收场，客户端重试
-            if(rows.isEmpty())return new SpectateStore.Pick.None(stamp);
-            var f=rows.get(0);
-            return new SpectateStore.Pick.Member(Long.toUnsignedString(f.getBattleId()),f.getCreatedMs(),stamp);});
+        String tracks=viewer.isCanary()?"":STABLE_ONLY;
+        return tx(null,deadline,c->{long stamp=now(c);
+            var battles=c.list("SELECT f.battle_id,f.created_ms"+recentlyWatchable(tracks,PICK_ROWS)+" ORDER BY f.created_ms,f.battle_id",
+                    row->new SpectateStore.Scored(row.getString(1),row.getLong(2)),SpectateRules.staleCutoff(stamp));
+            if(battles.isEmpty())return new SpectateStore.Pick.None(stamp);
+            var picked=battles.get((int)(random*battles.size()));
+            return new SpectateStore.Pick.Member(picked.member(),picked.score(),stamp);});
     }
     /** 规模采样（{@code game_match_watchable_battles}）：只数公开局，与列表同口径。 */
-    public long watchableCount(Deadline deadline) {return tx(null,deadline,c->c.count("SELECT COUNT(*) FROM match_global_formation WHERE "+WATCHABLE,SpectateRules.staleCutoff(now(c))));}
+    public long watchableCount(Deadline deadline) {return tx(null,deadline,c->c.count("SELECT COUNT(*)"+recentlyWatchable("",SAMPLE_ROWS),SpectateRules.staleCutoff(now(c))));}
     public Map<Long,String> marks(List<Long> players,Deadline deadline) {
         if(players.size()>10)throw new IllegalArgumentException("观战原名单超过10人");
         try{return sql.read(deadline,c->{Map<Long,String> result=new LinkedHashMap<>();for(long player:new LinkedHashSet<>(players)){var row=row(c,player,false);if(row!=null&&row.getState()!=5)result.put(player,row.getMark());}return result;});}

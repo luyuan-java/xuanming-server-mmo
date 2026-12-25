@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.game.common.zone.MergedZoneResolver;
 import com.game.login.account.AccountLogin;
 import com.game.login.auth.DevPasswordRule;
 import com.game.login.auth.LoginAuthenticator;
@@ -16,6 +17,7 @@ import com.game.proto.login.LoginRequest;
 import com.game.proto.login.LoginResponse;
 import com.game.proto.login.RefreshTokenRequest;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 import org.junit.jupiter.api.Test;
@@ -29,7 +31,7 @@ class LoginAccountServiceTest {
     private final InMemoryLoginTokens tokens = new InMemoryLoginTokens();
     private final InMemoryLoginDevices devices = new InMemoryLoginDevices(3);
     private final AccountLogin accountLogin = new AccountLogin(
-            LoginAuthenticator.withDevPassword(new DevPasswordRule(SECRET, List.of("robot_")), tokens), store, tokens,
+            new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("robot_")), tokens, Map.of()), store, tokens,
             devices);
     private final LoginAccountService service =
             new LoginAccountService(accountLogin, new RefreshTokenHandler(tokens), Runnable::run);
@@ -59,12 +61,46 @@ class LoginAccountServiceTest {
     }
 
     @Test
+    void 退出登录_这次登录的两种令牌一起失效_幂等_同账号其他登录不受影响() {
+        LoginAccountService wired = new LoginAccountService(accountLogin, new RefreshTokenHandler(tokens), tokens, store,
+                null, null, Runnable::run);
+        var leaving = tokens.issue("robot_0001", "password", "");
+        var staying = tokens.issue("robot_0001", "password", "");
+
+        assertThat(wired.logout(leaving.refreshToken()).join()).isTrue();
+        assertThat(wired.logout(leaving.refreshToken()).join()).as("再退一次").isFalse();
+        assertThat(wired.logout("garbage").join()).isFalse();
+
+        assertThat(wired.resolveAccessTokenAccount(leaving.accessToken()).join()).isEmpty();
+        assertThat(wired.refreshToken(RefreshTokenRequest.newBuilder().setRefreshToken(leaving.refreshToken()).build())
+                .join().getErrorMessage().getId()).isEqualTo(2000);
+        assertThat(wired.resolveAccessTokenAccount(staying.accessToken()).join()).isEqualTo("robot_0001");
+
+        tokens.broken = true;
+        assertThatThrownBy(() -> wired.logout(staying.refreshToken()).join())
+                .as("存储故障不能说成已退出").isInstanceOf(CompletionException.class);
+    }
+
+    @Test
     void 工作队列满时future异常完成() {
         LoginAccountService full = new LoginAccountService(accountLogin, new RefreshTokenHandler(tokens), task -> {
             throw new RejectedExecutionException("满");
         });
         assertThatThrownBy(() -> full.login(LoginRequest.getDefaultInstance()).join())
                 .isInstanceOf(CompletionException.class).hasCauseInstanceOf(RejectedExecutionException.class);
+    }
+
+    @Test
+    void 按区数角色_合过服的区数全部原始区_zone为0和读库失败都报错不回0() {
+        when(store.countByZones(java.util.Set.of(5, 6, 7))).thenReturn(42L);
+        when(store.countByZones(java.util.Set.of(9))).thenThrow(new IllegalStateException("db down"));
+        LoginAccountService merged = new LoginAccountService(accountLogin, new RefreshTokenHandler(tokens), tokens, store,
+                null, null, null, null, null, () -> MergedZoneResolver.of(Map.of(5, 6, 6, 7)), Runnable::run);
+        for (int zone : new int[]{5, 6, 7}) {
+            assertThat(merged.countZoneRoles(zone).join()).isEqualTo(42L);
+        }
+        assertThatThrownBy(() -> merged.countZoneRoles(9).join()).hasCauseInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> merged.countZoneRoles(0).join()).hasCauseInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

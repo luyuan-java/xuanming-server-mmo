@@ -6,7 +6,6 @@ import com.game.common.combatai.Fsm;
 import com.game.common.combatai.StateMutexMatrix.ExitHook;
 import com.game.common.combatai.StateMutexMatrix.StateExitHookRegistry;
 import com.game.proto.ReleaseSkillRequest;
-import com.game.proto.SelfActorStateFlagsS2C;
 import com.game.proto.SkillInterruptedS2C;
 import com.game.proto.SkillUsedS2C;
 import com.game.scene.metrics.SceneMetrics;
@@ -30,13 +29,17 @@ import org.slf4j.LoggerFactory;
  *
  * <p>校验顺序严格两阶段：
  * <ol>
- *   <li><b>阶段一（纯只读预检，零副作用）</b>：技能存在且已拥有（1001）→ 施法者在回合制战斗中（7004）→ 目标（7001/7002）
- *       → 冷却（7003）→ 结算过期施法阶段并校验进行中的施法是否可打断（7000，不发 33）→ 技能许可（SkillPermission）
+ *   <li><b>阶段一（纯只读预检，零副作用）</b>：技能存在且能用（1001）→ 被动与回合制技能没有实时施放动作（7004）
+ *       → 目标是别的玩家（7002：实时施法只能对自己，否则改过的客户端能在主城把人打死）→ 施法者在回合制战斗中（7004）
+ *       → 指定目标的技能没有目标（7001）→ 冷却（7003）→ 结算过期施法阶段并校验进行中的施法是否可打断（7000，不发 33）→ 技能许可（SkillPermission）
  *       → 行为互斥（ActorActionState 64 位位图）→ 战斗状态互斥（ActorActionCombatState 64 位位图）。任意一环拒绝零副作用。</li>
  *   <li><b>阶段二（原子提交）</b>：若存在进行中的旧施法，推 33 并取消 → 执行行为打断与退出钩子并进入「战斗」状态
  *       → 若主角状态位图发生变化，立即单播一次合并后的 {@code SelfActorStateFlagsS2C} 给主角本人
  *       → 广播 70 → 记冷却开始 → 经施法相位 {@link Fsm} 进入前摇。</li>
  * </ol>
+ *
+ * <p>前摇到点只推进相位，不扣血、不挂 buff：合法目标只剩自己，接上去只会把自己打死而没有复活
+ * （有意与 C++ 不同；什么时候接、要一起做哪些，见 {@code docs/design/architecture.md} §4.9）。
  */
 public final class SkillService {
 
@@ -45,8 +48,9 @@ public final class SkillService {
     static final int OK = SkillRules.OK;
     static final int UNINTERRUPTIBLE = SkillErrorTip.skill_error.kSkillUnInterruptible_VALUE;
     static final int COOLDOWN_NOT_READY = SkillErrorTip.skill_error.kSkillCooldownNotReady_VALUE;
-    /** 行为：放技能（ActorActionState / ActorActionCombatState 的行号）。 */
+    /** 行为：放技能、加入跟随（ActorActionState / ActorActionCombatState 的行号）。 */
     public static final int ACTION_USE_SKILL = 0;
+    public static final int ACTION_JOIN_FOLLOW = 1;
     /** 行为状态（eActorState）：0 战斗、1 跟随、2 骑乘。 */
     public static final int STATE_COMBAT = 0;
     public static final int STATE_TEAM_FOLLOW = 1;
@@ -67,7 +71,6 @@ public final class SkillService {
     private final SceneMetrics metrics;
     private final int notifySkillUsed;
     private final int notifySkillInterrupted;
-    private final int notifySelfActorStateFlags;
     private final StateExitHookRegistry<ScenePlayer> actionExitHooks = new StateExitHookRegistry<>();
 
     public SkillService(SkillTables tables, SceneClock clock, SceneMetrics metrics, SceneMessageIds ids) {
@@ -76,20 +79,11 @@ public final class SkillService {
         this.metrics = metrics;
         this.notifySkillUsed = ids.notifySkillUsed();
         this.notifySkillInterrupted = ids.notifySkillInterrupted();
-        this.notifySelfActorStateFlags = ids.notifySelfActorStateFlags();
     }
 
     /** 注册行为状态退出 / 打断钩子（例如打断战斗时取消在途施法、打断跟随退出跟随）。 */
     public void registerActionStateExitHook(int actorState, ExitHook<ScenePlayer> hook) {
         actionExitHooks.register(actorState, hook);
-    }
-
-    public void clearActionStateExitHook(int actorState) {
-        actionExitHooks.unregister(actorState);
-    }
-
-    public void clearAllActionStateExitHooks() {
-        actionExitHooks.clear();
     }
 
     /**
@@ -106,7 +100,7 @@ public final class SkillService {
         player.realtimeBuffs().restorePending(tables::buff, nowMs);
     }
 
-    /** 施加或刷新一条实时场景 Buff（再施加同源有限时长 Buff 自动重挂满时）。 */
+    /** 施加或刷新一条实时场景 Buff（再施加同源有限时长 Buff 自动重挂满时）。生产还没有调用方，原因见类说明。 */
     public com.game.scene.player.PlayerRealtimeBuffs.ActiveBuff applyRealtimeBuff(
             ScenePlayer target, int buffTableId, long casterEntityId) {
         if (target == null) {
@@ -133,29 +127,26 @@ public final class SkillService {
             log.debug("放技能被拒：技能不存在或未拥有 player={} skill_table_id={}", caster.playerId(), skillTableId);
             return reject(SkillResult.UNKNOWN_SKILL, SkillRules.INVALID_TABLE_ID);
         }
+        var row = caster.skillCatalog().row(skillTableId);
+        if (row.getBattleModel() == 1 || ClassSkillCatalog.passive(row)) {
+            return reject(SkillResult.STATE_REJECTED, SkillRules.CANNOT_CAST_NOW);
+        }
+        ScenePlayer target = world.playerByEntity(request.getTargetId());
+        if (target != null && target != caster) {
+            log.warn("Release skill rejected, target is another player: player={} skill_table_id={}",
+                    caster.playerId(), skillTableId);
+            return reject(SkillResult.INVALID_TARGET, SkillRules.INVALID_TARGET);
+        }
         if (caster.frozen()) {
-            return reject(SkillResult.STATE_REJECTED, SkillRules.CASTER_IN_BATTLE);
+            return reject(SkillResult.STATE_REJECTED, SkillRules.CANNOT_CAST_NOW);
         }
         if (caster.inBattle()) {
             metrics.battleGateReject(BattleGate.SKILL);
-            return reject(SkillResult.CASTER_IN_BATTLE, SkillRules.CASTER_IN_BATTLE);
+            return reject(SkillResult.CASTER_IN_BATTLE, SkillRules.CANNOT_CAST_NOW);
         }
-        int target = SkillRules.checkTarget(def, request.getTargetId(),
-                entity -> {
-                    ScenePlayer targetPlayer = world.playerByEntity(entity);
-                    return targetPlayer != null && targetPlayer.scene() != null
-                            && targetPlayer.scene() == caster.scene() && !targetPlayer.frozen();
-                },
-                entity -> {
-                    ScenePlayer targetPlayer = world.playerByEntity(entity);
-                    return targetPlayer != null && targetPlayer.inBattle();
-                });
-        if (target == SkillRules.TARGET_IN_BATTLE) {
-            metrics.battleGateReject(BattleGate.SKILL);
-            return reject(SkillResult.TARGET_IN_BATTLE, target);
-        }
-        if (target != OK) {
-            return reject(SkillResult.INVALID_TARGET, target);
+        int targetTip = SkillRules.checkTarget(def, target != null);
+        if (targetTip != OK) {
+            return reject(SkillResult.INVALID_TARGET, targetTip);
         }
 
         PlayerSkillState state = caster.skillState();
@@ -195,32 +186,16 @@ public final class SkillService {
             return reject(SkillResult.STATE_REJECTED, commitTip);
         }
         syncSelfStateFlagsIfChanged(world, caster);
-        long broadcastTargetId = 0L;
-        if (request.getTargetId() != 0) {
-            ScenePlayer targetPlayer = world.playerByEntity(request.getTargetId());
-            if (targetPlayer != null && targetPlayer.scene() != null
-                    && targetPlayer.scene() == caster.scene() && !targetPlayer.frozen()) {
-                broadcastTargetId = request.getTargetId();
-                if (targetPlayer != caster) {
-                    com.game.proto.Rotation facing = lookAtYawDegrees(caster.position(), targetPlayer.position());
-                    if (facing != null) {
-                        caster.setRotation(facing);
-                        caster.markTransformDirty();
-                    }
-                }
-            }
-        }
-
         world.broadcastToSelfAndWatchers(caster, push(notifySkillUsed, SkillUsedS2C.newBuilder()
                 .setEntity(caster.entity())
-                .addTargetEntity(broadcastTargetId)
+                .addTargetEntity(target == null ? 0L : target.entity())   // 查无此人的号不广播出去
                 .setSkillTableId(skillTableId)
                 .setPosition(request.getPosition())
                 .build()));
         state.startCooldown(def.cooldownId(), nowMs);
         if (def.general() || def.channel()) {
-            Fsm<CastFsmState, CastFsmEvent, Void> fsm = newCastFsm(CastFsmState.IDLE);
-            if (fsm.trigger(CastFsmEvent.START_CAST, null) && fsm.current() == CastFsmState.CASTING) {
+            Fsm<CastFsmState, CastFsmEvent> fsm = newCastFsm(CastFsmState.IDLE);
+            if (fsm.trigger(CastFsmEvent.START_CAST) && fsm.current() == CastFsmState.CASTING) {
                 state.cast(new Cast(skillTableId, Phase.CASTING, now + def.castPointNanos(),
                         def.channel() ? def.channelFinishNanos() : -1, def.recoveryNanos()));
             }
@@ -239,13 +214,25 @@ public final class SkillService {
         return tip;
     }
 
-    /** 显式添加行为状态并在位图变化时立即同步给主角。 */
-    public boolean addActionState(SceneWorld world, ScenePlayer player, int actorState) {
-        boolean added = player.skillState().addActionState(actorState);
-        if (added) {
-            syncSelfStateFlagsIfChanged(world, player);
+    /** 此刻能不能加入跟随（只读；主仓 TeamFollowSystem::TryAttach 的互斥门禁，例如「战斗」中不能）。 */
+    public boolean canJoinFollow(ScenePlayer player) {
+        return SkillRules.canPerformAction(tables.actionStateMatrix(), player.skillState().actionStateMask(),
+                ACTION_JOIN_FOLLOW, STATE_TEAM_FOLLOW) == OK;
+    }
+
+    /**
+     * 没有施法在途就离开「战斗」（主仓 SkillSystem::LeaveFinishedCombat；每个场景步调用，调用方已确认不在交手）。
+     * 冻结中的不动：那时不推送，解冻后的下一步再判。
+     */
+    public void leaveFinishedCombat(SceneWorld world, ScenePlayer player) {
+        if (player.frozen()) {
+            return;
         }
-        return added;
+        PlayerSkillState state = player.skillState();
+        state.cast(settle(state.cast(), clock.nanoTime()));
+        if (state.cast() == null) {
+            removeActionState(world, player, STATE_COMBAT);
+        }
     }
 
     /** 显式移除行为状态（先摘态、再触发退出钩子、再即时单播给主角）。 */
@@ -257,7 +244,7 @@ public final class SkillService {
         return removed;
     }
 
-    /** 挂上来源 buff 的战斗异常状态（仅首次 0 → 1 激活时即时单播给主角）。 */
+    /** 挂上来源 buff 的战斗异常状态（仅首次 0 → 1 激活时即时单播给主角）；生产调用方随实时 buff 一起接，见类说明。 */
     public boolean addCombatState(SceneWorld world, ScenePlayer player, int combatState, long sourceBuffId) {
         boolean becameActive = player.skillState().addCombatState(combatState, sourceBuffId);
         if (becameActive) {
@@ -282,8 +269,8 @@ public final class SkillService {
         if (current == null) {
             return false;
         }
-        Fsm<CastFsmState, CastFsmEvent, Void> fsm = newCastFsm(toFsmState(current.phase()));
-        if (!fsm.trigger(CastFsmEvent.INTERRUPT, null)) {
+        Fsm<CastFsmState, CastFsmEvent> fsm = newCastFsm(toFsmState(current.phase()));
+        if (!fsm.trigger(CastFsmEvent.INTERRUPT)) {
             return false;
         }
         if (world != null) {
@@ -297,33 +284,11 @@ public final class SkillService {
         return true;
     }
 
-    /**
-     * 当主角行为状态位图或战斗异常状态位图较上次推送发生变化时，立即单播 {@code SelfActorStateFlagsS2C} 给主角本人。
-     * 跨节点交接冻结期间不推网络包，待解冻或重进场落地再补推。
-     */
+    /** 见 {@link SceneWorld#syncSelfStateFlagsIfChanged}。 */
     public void syncSelfStateFlagsIfChanged(SceneWorld world, ScenePlayer player) {
-        if (world == null || player == null || player.frozen()) {
-            return;
+        if (world != null && player != null) {
+            world.syncSelfStateFlagsIfChanged(player);
         }
-        PlayerSkillState state = player.skillState();
-        long seq = state.nextStateSyncSeqIfChanged();
-        if (seq == 0L) {
-            return;
-        }
-        world.sendTo(player, push(notifySelfActorStateFlags, SelfActorStateFlagsS2C.newBuilder()
-                .setActionStateMask(state.actionStateMask())
-                .setCombatStateMask(state.combatStateMask())
-                .setStateSeq(seq)
-                .build()));
-    }
-
-    /** 进场 / 重连落地后补推：重置基准为 0（对齐客户端入场清零），非零状态立即推一次。 */
-    public void resendStateFlagsAfterEntry(SceneWorld world, ScenePlayer player) {
-        if (player == null) {
-            return;
-        }
-        player.skillState().resetSyncedStateBaseline();
-        syncSelfStateFlagsIfChanged(world, player);
     }
 
     private int reject(SkillResult result, int tip) {
@@ -348,7 +313,7 @@ public final class SkillService {
         if (cast == null) {
             return null;
         }
-        Fsm<CastFsmState, CastFsmEvent, Void> fsm = newCastFsm(toFsmState(cast.phase()));
+        Fsm<CastFsmState, CastFsmEvent> fsm = newCastFsm(toFsmState(cast.phase()));
         while (cast != null && nowNanos - cast.phaseEndsAtNanos() >= 0) {
             CastFsmEvent event = switch (cast.phase()) {
                 case CASTING -> cast.channelNanos() >= 0
@@ -357,7 +322,7 @@ public final class SkillService {
                 case CHANNELING -> CastFsmEvent.ADVANCE_TO_RECOVERY;
                 case RECOVERY -> CastFsmEvent.FINISH;
             };
-            if (!fsm.trigger(event, null)) {
+            if (!fsm.trigger(event)) {
                 return null;
             }
             cast = switch (fsm.current()) {
@@ -369,18 +334,6 @@ public final class SkillService {
         return cast;
     }
 
-    /**
-     * 计算地面偏航角（度）：{@code Rotation.z = deg(atan2(dy, dx))}，x/y 恒 0；目标在正上/正下方（无水平分量）返回 null 保留原朝向。
-     */
-    public static com.game.proto.Rotation lookAtYawDegrees(com.game.scene.world.Vec3 from, com.game.scene.world.Vec3 to) {
-        double dx = to.x() - from.x();
-        double dy = to.y() - from.y();
-        if (Math.hypot(dx, dy) <= 1e-6) {
-            return null;
-        }
-        return com.game.proto.Rotation.newBuilder().setZ((float) Math.toDegrees(Math.atan2(dy, dx))).build();
-    }
-
     private static CastFsmState toFsmState(Phase phase) {
         return switch (phase) {
             case CASTING -> CastFsmState.CASTING;
@@ -389,16 +342,15 @@ public final class SkillService {
         };
     }
 
-    private static Fsm<CastFsmState, CastFsmEvent, Void> newCastFsm(CastFsmState initial) {
-        Fsm<CastFsmState, CastFsmEvent, Void> fsm = new Fsm<>(initial);
-        fsm.addEvent(Fsm.EventDesc.of(CastFsmEvent.START_CAST, List.of(CastFsmState.IDLE), CastFsmState.CASTING));
-        fsm.addEvent(Fsm.EventDesc.of(CastFsmEvent.ADVANCE_TO_CHANNEL, List.of(CastFsmState.CASTING),
-                CastFsmState.CHANNELING));
-        fsm.addEvent(Fsm.EventDesc.of(CastFsmEvent.ADVANCE_TO_RECOVERY,
-                List.of(CastFsmState.CASTING, CastFsmState.CHANNELING), CastFsmState.RECOVERY));
-        fsm.addEvent(Fsm.EventDesc.of(CastFsmEvent.FINISH, List.of(CastFsmState.RECOVERY), CastFsmState.IDLE));
-        fsm.addEvent(Fsm.EventDesc.of(CastFsmEvent.INTERRUPT,
-                List.of(CastFsmState.CASTING, CastFsmState.CHANNELING, CastFsmState.RECOVERY), CastFsmState.IDLE));
+    private static Fsm<CastFsmState, CastFsmEvent> newCastFsm(CastFsmState initial) {
+        Fsm<CastFsmState, CastFsmEvent> fsm = new Fsm<>(initial);
+        fsm.addEvent(CastFsmEvent.START_CAST, List.of(CastFsmState.IDLE), CastFsmState.CASTING);
+        fsm.addEvent(CastFsmEvent.ADVANCE_TO_CHANNEL, List.of(CastFsmState.CASTING), CastFsmState.CHANNELING);
+        fsm.addEvent(CastFsmEvent.ADVANCE_TO_RECOVERY, List.of(CastFsmState.CASTING, CastFsmState.CHANNELING),
+                CastFsmState.RECOVERY);
+        fsm.addEvent(CastFsmEvent.FINISH, List.of(CastFsmState.RECOVERY), CastFsmState.IDLE);
+        fsm.addEvent(CastFsmEvent.INTERRUPT,
+                List.of(CastFsmState.CASTING, CastFsmState.CHANNELING, CastFsmState.RECOVERY), CastFsmState.IDLE);
         return fsm;
     }
 }

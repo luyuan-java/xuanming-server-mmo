@@ -26,11 +26,13 @@ import com.game.scene.audit.AssetAudit.Reason;
 import com.game.scene.battle.BattleFixture;
 import com.game.scene.merchant.MysteryMerchantTables;
 import com.game.scene.player.BagType;
+import com.game.scene.player.PlayerBags;
 import com.game.scene.testing.Contracts;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.Vec3;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
+import com.google.protobuf.UnknownFieldSet;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -241,6 +243,29 @@ class MysteryMerchantAndEquipmentCraftTest {
                 CommitEquipmentCraftResponse.parser());
         assertThat(overwrite.getOutcome()).isEqualTo(CommitEquipmentCraftResponse.Outcome.REJECTED);
         assertThat(overwrite.getErrorMessage().getId()).isEqualTo(1005);
+
+        // 物品本层带着更新版本才有的字段：先于「槽位已占」回 1006，这件一点不动
+        var newerField = UnknownFieldSet.newBuilder()
+                .addField(99, UnknownFieldSet.Field.newBuilder().addVarint(9).build()).build();
+        var raw = player.bags().toState().toBuilder();
+        for (int i = 0; i < raw.getItemsCount(); i++) {
+            if (raw.getItems(i).getItemUuid() == crafted.getItemId()) {
+                raw.setItems(i, raw.getItems(i).toBuilder().setUnknownFields(newerField));
+            }
+        }
+        PlayerBags fromNewerNode = PlayerBags.restore(raw.build());
+        fromNewerNode.normalize(f.bags.tables());
+        player.bags().commitPrepared(fromNewerNode);
+        var untouched = player.bags().toState();
+        CommitEquipmentCraftResponse newerItem = call(f, player, BAG_SERVICE, "CommitEquipmentCraft",
+                CommitEquipmentCraftRequest.newBuilder()
+                        .setClientRequestId(7005L)
+                        .setRulesFingerprint(rules.getRulesFingerprint())
+                        .setExpectedForgeRevision(2L)
+                        .setChoice(installChoice).build(),
+                CommitEquipmentCraftResponse.parser());
+        assertThat(newerItem.getErrorMessage().getId()).isEqualTo(1006);
+        assertThat(player.bags().toState()).isEqualTo(untouched);
     }
 
     @Test
@@ -427,19 +452,24 @@ class MysteryMerchantAndEquipmentCraftTest {
                         .setItemId(weaponId).setConfigId(3132).build()).build(),
                 PreviewEquipmentCraftResponse.parser()).getErrorMessage().getId()).isEqualTo(1005);
 
-        // 5. 绑定装升档严禁扣绑银（防升档后再解封洗白绑银），且 equip_profile == 3 法宝禁止解封为可交易。
+        // 5. 解不开的绑定装升档先扣绑银、不足补流通银两；奖励来的绑定法宝一出生就绑定，不能解封为可交易。
         after.setBound(true);
-        f.currency.add(player, com.game.scene.player.Wallet.BOUND_GOLD, 10_000L, Reason.GM_GRANT, 3L);
+        f.currency.add(player, com.game.scene.player.Wallet.BOUND_GOLD, 280L, Reason.GM_GRANT, 3L);
         EquipmentCraftChoice upgradeBoundTo60 = EquipmentCraftChoice.newBuilder()
                 .setOperation(EquipmentCraftChoice.Operation.UPGRADE_TIER)
                 .setItemId(weaponId).setConfigId(3161).build();
         player.setLevel(60);
-        PreviewEquipmentCraftResponse boundPreview = call(f, player, BAG_SERVICE, "PreviewEquipmentCraft",
-                PreviewEquipmentCraftRequest.newBuilder().setChoice(upgradeBoundTo60).build(),
-                PreviewEquipmentCraftResponse.parser());
-        assertThat(boundPreview.getPreview().getAvailable()).isFalse();
-        assertThat(boundPreview.getPreview().getUnavailableTip())
-                .isEqualTo(com.game.table.EquipErrorTip.equip_error.kEquipCraftGoldNotEnough_VALUE);
+        CommitEquipmentCraftResponse boundUpgraded = call(f, player, BAG_SERVICE, "CommitEquipmentCraft",
+                CommitEquipmentCraftRequest.newBuilder()
+                        .setClientRequestId(9103L)
+                        .setRulesFingerprint(rules.getRulesFingerprint())
+                        .setExpectedForgeRevision(upgraded.getResultForgeRevision())
+                        .setChoice(upgradeBoundTo60).build(),
+                CommitEquipmentCraftResponse.parser());
+        assertThat(boundUpgraded.getErrorMessage().getId()).isZero();
+        assertThat(boundUpgraded.getActualGoldSpent()).isEqualTo(300L);
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.BOUND_GOLD)).isZero();
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.GOLD)).isEqualTo(30L);
 
         var artifactRecipe = rules.getRecipesList().stream()
                 .filter(r -> r.getProduct().getEquipProfile() == 3).findFirst().orElseThrow();

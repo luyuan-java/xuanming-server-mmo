@@ -71,6 +71,15 @@ class ExternalAuthProvidersTest {
         }
     }
 
+    /** 客户端按这些名字选登录方式，已发布的包里写死：只能加新名字，已有的不能改（docs/design/launch-irreversible-parameters.md 3.3）。 */
+    @Test
+    void 登录方式名的字面金样() {
+        assertThat(List.of(IdTokenProvider.APPLE_AUTH_TYPE, IdTokenProvider.GOOGLE_AUTH_TYPE, PassportProvider.AUTH_TYPE,
+                WeChatMinigameProvider.AUTH_TYPE, DouyinMinigameProvider.AUTH_TYPE,
+                LoginAuthenticator.AUTH_TYPE_PASSWORD, LoginAuthenticator.AUTH_TYPE_ACCESS_TOKEN))
+                .containsExactly("apple", "google", "passport", "wechat_minigame", "douyin_minigame", "password", "access_token");
+    }
+
     @Test
     void 微信_用code换unionid_请求参数同基线() {
         WeChatProvider wechat = new WeChatProvider("wx_app", "app-secret", endpoint, LOCAL);

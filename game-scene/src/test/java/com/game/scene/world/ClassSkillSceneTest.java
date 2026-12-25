@@ -74,6 +74,20 @@ class ClassSkillSceneTest {
         assertThat(restored.learnedSkills().entries()).hasSize(2);
     }
 
+    /** 1～14 号（class_id = 0、battle_model = 0）是没配完的占位行，对谁都不生效，没有这个职业的号同样（主仓 docs/design/class-skills.md §3.3）。 */
+    @Test void 旧占位技能对任何职业都不发不生效不进技能书_存着的条目原样保留() {
+        var stored = PlayerState.newBuilder().setSkills(PlayerSkillBookState.newBuilder()
+                .addEntries(PlayerSkillEntry.newBuilder().setSkillId(2).setRank(5))).build();
+        for (int classId : new int[] {0, 1, 987654}) {
+            var fresh = player(classId, 85, PlayerState.getDefaultInstance(), catalog, List.of(1, 2, 13));
+            assertThat(fresh.learnedSkills().entries()).as("职业 %s 配了旧占位种子也不发", classId).isEmpty();
+            var old = player(classId, 85, stored);
+            assertThat(old.hasSkill(2)).as("职业 %s 存着的旧占位技能", classId).isFalse();
+            assertThat(ClassSkillService.book(old).getSkillList().getSkillListCount()).isZero();
+            assertThat(old.persistentState().getSkills()).isEqualTo(stored.getSkills());
+        }
+    }
+
     @Test void 未达解锁等级不发种子_零重原条目达标后保留未知字段补一重() {
         var row = SkillTable.newBuilder().setId(9).setClassId(1).setUnlockLevel(10).setMaxRank(10).build();
         var rows = new ClassSkillCatalog(List.of(row), List.of());

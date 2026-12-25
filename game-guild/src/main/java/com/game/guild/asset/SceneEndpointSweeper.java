@@ -66,7 +66,7 @@ public final class SceneEndpointSweeper {
                 tracked.remove(endpoint.address(), endpoint);
                 clients.evict(endpoint);
                 evicted++;
-                log.info("[AssetOp] scene 节点已不在目录（或换了实例 / 不再提供资产通道），销毁客户端 zone={} node={} address={}",
+                log.info("[AssetOp] scene left the directory, was replaced or no longer serves assets, closing its client zone={} node={} address={}",
                         endpoint.zoneId(), endpoint.nodeId(), endpoint.address());
             }
         }
@@ -87,7 +87,7 @@ public final class SceneEndpointSweeper {
             }
             return live;
         } catch (RuntimeException e) {
-            log.warn("[AssetOp] 读 scene 节点目录失败，本轮不清扫 zone={}: {}", Integer.toUnsignedString(zoneId), e.toString());
+            log.warn("[AssetOp] reading the scene directory failed, nothing swept this round zone={}: {}", Integer.toUnsignedString(zoneId), e.toString());
             return null;
         }
     }

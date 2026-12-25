@@ -21,6 +21,8 @@ import java.util.Map;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.test.util.ReflectionTestUtils;
 
 /** 受控在途发布：停服必须在其后写删除意图，不能cancel(false)后抢先摘除。 */
@@ -55,5 +57,26 @@ class GateDirectoryStopTest {
             verify(directory,times(1)).publish(eq(2),eq(7),any(),eq(Duration.ofSeconds(15)));
             verify(directory,times(1)).remove(2,7);
         }finally{allowCompletion.countDown();workers.shutdownNow();assertThat(workers.awaitTermination(2,TimeUnit.SECONDS)).isTrue();}
+    }
+
+    /** 会话号带着节点号，号没了就只能换进程：关掉全部会话、存活探针失败，目录条目留给它自己过期（这个号可能已归别的实例）。 */
+    @Test void 节点号租约丢失_关闭全部会话_存活探针失败_不摘目录条目(){
+        var node=new GateNode(mock(RedissonClient.class),new RedisKeys(GameNamespace.of("gatelost")),
+                MessageIdRegistry.loadFromClasspath(),GateTokens.ofUtf8("gate-directory-stop-test"),null,
+                mock(ClientMessageService.class),Map.of(),new GateProperties(null,null,null,null,null,null,null,null,null,null,null,null),
+                2,"127.0.0.1",Path.of("config-data/tables"),GateMetrics.noop(),RunMode.PROD);
+        var events=new CopyOnWriteArrayList<Object>();
+        node.setApplicationEventPublisher(events::add);
+        var sessions=mock(SessionRegistry.class);
+        @SuppressWarnings("unchecked") NodeDirectory<GateNodeInfo> directory=mock(NodeDirectory.class);
+        ReflectionTestUtils.setField(node,"lease",mock(NodeIdLease.class));ReflectionTestUtils.setField(node,"registry",sessions);
+        ReflectionTestUtils.setField(node,"gateDirectory",directory);
+
+        ReflectionTestUtils.invokeMethod(node,"onLeaseLost");
+
+        assertThat(events).singleElement()
+                .satisfies(event->assertThat((Object)((AvailabilityChangeEvent<?>)event).getState()).isEqualTo(LivenessState.BROKEN));
+        verify(sessions).closeAll();
+        verify(directory,never()).remove(anyInt(),anyInt());
     }
 }

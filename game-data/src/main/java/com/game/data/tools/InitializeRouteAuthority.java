@@ -2,13 +2,13 @@ package com.game.data.tools;
 
 import com.game.common.player.RouteAuthorityInitializer;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
+import com.game.pbmysql.TidbLayout;
 import com.game.player.store.state.*;
 import com.google.protobuf.*;
 import com.google.protobuf.util.JsonFormat;
 import java.io.*;
 import java.math.BigInteger;
 import java.nio.*;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.*;
@@ -54,14 +54,15 @@ public final class InitializeRouteAuthority {
     }
     private static Map<String,String> options(String[] args){
         if(args.length%2!=0)throw new IllegalArgumentException("每个双横参数必须有值");
-        Set<String> allowed=Set.of("--command","--authority-schema","--request","--output","--input","--roster","--input-root","--runtime-config","--runtime-config-output","--boot-output","--deployment-id","--lock-qualification","--schema-file","--generation","--zones","--expect-database","--freeze-request","--authorization-kind","--not-before-ms","--expires-ms","--recovery-audit");
+        Set<String> allowed=Set.of("--command","--authority-schema","--request","--output","--input","--roster","--input-root","--runtime-config","--runtime-config-output","--boot-output","--deployment-id","--lock-qualification","--schema-file","--generation","--expect-database","--freeze-request","--authorization-kind","--not-before-ms","--expires-ms","--recovery-audit");
         Map<String,String> parsed=new LinkedHashMap<>();
         for(int i=0;i<args.length;i+=2)if(!allowed.contains(args[i])||parsed.putIfAbsent(args[i],args[i+1])!=null)throw new IllegalArgumentException("参数重复或形状非法");
         return parsed;
     }
     private static String need(Map<String,String> values,String name){String value=values.get(name);if(value==null||value.isBlank())throw new IllegalArgumentException("缺少必要参数/环境："+name);return value;}
-    private static Connection open(Map<String,String> env,boolean schema)throws Exception{
-        String prefix=schema?"MMORPG_SQL_SCHEMA_":"MMORPG_SQL_OPERATOR_";
+    private static Connection open(Map<String,String> env,boolean schema)throws Exception{return open(env,schema?"MMORPG_SQL_SCHEMA_":"MMORPG_SQL_OPERATOR_");}
+    /** 离线控制连接：地址、账号、口令、主体各取 {@code <prefix>JDBC_URL / USER / PASSWORD / PRINCIPAL}；只连 TiDB，并核对实际登录的主体。 */
+    static Connection open(Map<String,String> env,String prefix)throws Exception{
         String url=need(env,prefix+"JDBC_URL");
         if(!url.startsWith("jdbc:mysql:")||url.matches("(?is).*[?&](user|password|token)=.*"))throw new IllegalArgumentException("JDBC地址不得夹带秘密");
         com.game.common.sql.AuthorityDataSource.validateUrl(url);
@@ -102,20 +103,26 @@ public final class InitializeRouteAuthority {
         com.game.common.sql.WriterAuthority.createPrivateControlFile(path,bytes);
     }
     private static void fresh(Map<String,String> args,Map<String,String> env)throws Exception{
-        String expected=need(args,"--expect-database"),generation=need(args,"--generation");uuid(generation);
-        if(!expected.matches("[A-Za-z0-9_]{1,64}"))throw new IllegalArgumentException("数据库名非法");
+        String expected=need(args,"--expect-database"),generation=need(args,"--generation");
         String ddl=new String(file(Path.of(need(args,"--schema-file"))),StandardCharsets.UTF_8);
-        try(Connection connection=open(env,true)){
-            if(!expected.equals(connection.getCatalog()))throw new SQLException("fresh目标数据库不符");
-            try(var query=connection.prepareStatement("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=?")){
-                query.setString(1,expected);try(var rows=query.executeQuery()){if(!rows.next()||rows.getLong(1)!=0)throw new SQLException("fresh-schema只接空库；存量迁移缺证据保持HOLD");}
-            }
-            for(String statement:ddlStatements(ddl))try(var sql=connection.createStatement()){sql.setQueryTimeout(30);sql.execute(statement);}
-            List<Integer> zones=Arrays.stream(need(args,"--zones").split(",")).map(Integer::parseUnsignedInt).toList();
-            RouteAuthorityInitializer.initialize(connection,generation,zones);
-        }
+        try(Connection connection=open(env,true)){freshSchema(connection,expected,generation,ddl,need(env,"MMORPG_SQL_SCHEMA_PRINCIPAL"));}
     }
-    private static List<String> ddlStatements(String script)throws SQLException{
+    /** 给空库建表并播种路由权威；库里已有任何表就拒绝。 */
+    static void freshSchema(Connection connection,String expected,String generation,String ddl,String schemaPrincipal)throws SQLException{
+        uuid(generation);if(!expected.matches("[A-Za-z0-9_]{1,64}"))throw new IllegalArgumentException("数据库名非法");
+        if(!expected.equals(connection.getCatalog()))throw new SQLException("fresh目标数据库不符");
+        try(var query=connection.prepareStatement("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=?")){
+            query.setString(1,expected);try(var rows=query.executeQuery()){if(!rows.next()||rows.getLong(1)!=0)throw new SQLException("fresh-schema只接空库；存量迁移缺证据保持HOLD");}
+        }
+        TidbLayout.requireClusterSettings(connection);
+        // 玩家表等手写 DDL 没写关键字的主键，靠会话钉成聚簇；闸门表的合并属性由随后每个服务的 --migrate 设置并在恢复备份后补回。
+        try(var sql=connection.createStatement()){sql.execute(TidbLayout.CLUSTERED_SESSION_SQL);}
+        for(String statement:ddlStatements(ddl))try(var sql=connection.createStatement()){sql.setQueryTimeout(30);sql.execute(statement);}
+        RouteAuthorityInitializer.initialize(connection,generation,schemaPrincipal);
+    }
+    /** 建表后改不了的 TiDB 布局写在注释里：只认这两条，原样交给库；当普通注释剥掉会悄悄建出没分区的表。 */
+    private static final Set<String> TIDB_LAYOUT=Set.of("/*T![clustered_index] CLUSTERED */","/*T! PARTITION BY HASH(slot) PARTITIONS 64 */");
+    static List<String> ddlStatements(String script)throws SQLException{
         List<String> result=new ArrayList<>();StringBuilder one=new StringBuilder();char quote=0;boolean line=false,block=false;
         for(int i=0;i<script.length();i++){
             char c=script.charAt(i),next=i+1<script.length()?script.charAt(i+1):0;
@@ -123,6 +130,11 @@ public final class InitializeRouteAuthority {
             if(block){if(c=='*'&&next=='/'){block=false;i++;one.append(' ');}continue;}
             if(quote!=0){one.append(c);if(c=='\\'&&i+1<script.length()){one.append(script.charAt(++i));continue;}if(c==quote){if(next==quote){one.append(next);i++;}else quote=0;}continue;}
             if(c=='#'||c=='-'&&next=='-'){line=true;if(c=='-')i++;continue;}
+            if(script.startsWith("/*T!",i)){
+                int end=script.indexOf("*/",i);String layout=end<0?"unterminated":script.substring(i,end+2);
+                if(!TIDB_LAYOUT.contains(layout))throw new SQLException("fresh-schema does not accept this TiDB comment: "+layout);
+                one.append(layout);i=end+1;continue;
+            }
             if(c=='/'&&next=='*'){if(i+2<script.length()&&(script.charAt(i+2)=='!'||script.charAt(i+2)=='+'))throw new SQLException("fresh不接受可执行注释");block=true;i++;continue;}
             if(c=='\''||c=='"'||c==96){quote=c;one.append(c);continue;}
             if(c==';'){addDdl(result,one);one.setLength(0);}else one.append(c);
@@ -131,7 +143,8 @@ public final class InitializeRouteAuthority {
     }
     private static void addDdl(List<String> statements,StringBuilder sql)throws SQLException{
         String text=sql.toString().strip();if(text.isEmpty())return;
-        if(!text.matches("(?is)CREATE\\s+TABLE\\s+.*")||text.contains("."))throw new SQLException("fresh仅允许当前空库CREATE TABLE，不能借此执行迁移/控制SQL");statements.add(text);
+        // 点号只在引号外才可能是「库名.表名」；列注释里的不算。
+        if(!text.matches("(?is)CREATE\\s+TABLE\\s+.*")||text.replaceAll("'[^']*'","").contains("."))throw new SQLException("fresh仅允许当前空库CREATE TABLE，不能借此执行迁移/控制SQL");statements.add(text);
     }
     private static void register(Authority authority,Map<String,String> args,Map<String,String> env)throws Exception{
         String deployment=need(args,"--deployment-id");if(deployment.length()>256||deployment.codePoints().anyMatch(Character::isISOControl))throw new IllegalArgumentException("部署身份非法");
@@ -165,15 +178,21 @@ public final class InitializeRouteAuthority {
         if(registered==null)throw new SQLException("有限roster已用尽；必须补充新的perboot主体，不复用旧key","45000");
         var request=SqlWriterLifecycleReceipt.Request.parseFrom(registered.getRequestProto());
         ByteString physical=ByteString.copyFrom(HexFormat.of().parseHex(need(env,"MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256")));size(physical,32);
+        byte[] encoded=bootGrant(registered,authority.registeredMs(request.getWriter().getWriterKey()),physical);Path bootOutput=Path.of(need(args,"--boot-output"));
+        write(bootOutput,encoded);write(Path.of(bootOutput+".sha256"),HexFormat.of().formatHex(sha(encoded).toByteArray()).getBytes(StandardCharsets.US_ASCII));
+        write(Path.of(need(args,"--runtime-config-output")),configurations.get(selected));
+    }
+
+    /** 一次登记对应的启动授权原文；只由登记收据与登记时刻决定，重放同一次登记得到相同字节。 */
+    static byte[] bootGrant(SqlWriterLifecycleReceipt registered,long registeredMs,ByteString physical)throws IOException{
+        var request=SqlWriterLifecycleReceipt.Request.parseFrom(registered.getRequestProto());
         ByteString grantId=sha(canonical(request)).substring(0,16);
         var grant=SqlWriterBootGrant.newBuilder().setFormat("SQL_WRITER_BOOT_V1").setWriterKey(request.getWriter().getWriterKey()).setInstanceId(request.getWriter().getInstanceId())
                 .setGeneration(request.getWriter().getGeneration()).setAuthoritySchema(request.getAuthoritySchema()).addAllProtectedSchemas(request.getProtectedSchemasList())
                 .setSqlPrincipal(request.getWriter().getSqlPrincipal()).setRegistrationDigest(registered.getRequestDigest()).setDeploymentId(request.getDeploymentId())
-                .setGrantId(grantId).setGrantedMs(authority.registeredMs(request.getWriter().getWriterKey())).setPermission("NORMAL").setPhysicalAuthoritySha256(physical)
+                .setGrantId(grantId).setGrantedMs(registeredMs).setPermission("NORMAL").setPhysicalAuthoritySha256(physical)
                 .setMaintenanceRunId(request.getMaintenanceRunId()).setLockPrimitive(request.getLockPrimitive()).setLockQualificationSha256(request.getLockQualificationSha256()).build();
-        byte[] encoded=JsonFormat.printer().print(grant).getBytes(StandardCharsets.UTF_8);Path bootOutput=Path.of(need(args,"--boot-output"));
-        write(bootOutput,encoded);write(Path.of(bootOutput+".sha256"),HexFormat.of().formatHex(sha(encoded).toByteArray()).getBytes(StandardCharsets.US_ASCII));
-        write(Path.of(need(args,"--runtime-config-output")),configurations.get(selected));
+        return JsonFormat.printer().print(grant).getBytes(StandardCharsets.UTF_8);
     }
 
     /** 只验证新boot可按prepare-only启动，不消费grant，也不冒充应用consumer就绪或source开放。 */
@@ -346,52 +365,6 @@ public final class InitializeRouteAuthority {
         List<SqlWriterMaintenanceReceipt.ManualConsumerEvidence> result=new ArrayList<>();for(var node:json.get("consumers")){var item=read(node.toString().getBytes(StandardCharsets.UTF_8),SqlWriterMaintenanceReceipt.ManualConsumerEvidence.newBuilder()).build();noUnknown(item);checkPrepare(item.getAssignmentsCount()>0&&item.getSourcePinsCount()==1,"leader每boot必须唯一P3原件");String key=Base64.getEncoder().encodeToString(item.getAssignments(0).getIssuerId().toByteArray())+"/"+Base64.getEncoder().encodeToString(item.getAssignments(0).getInstanceId().toByteArray());var actual=expected.remove(key);checkPrepare(actual!=null,"leader遗漏或重复发布boot");var comparison=actual.toBuilder().clearSourcePins();int removed=0;for(var pin:actual.getSourcePinsList())if(pin.equals(leaderPin))removed++;else comparison.addSourcePins(pin);checkPrepare(removed==1&&comparison.build().equals(item),"manual最终正文不是实际leader原件");for(var assignment:item.getAssignmentsList())checkPrepare(Long.compareUnsigned(assignment.getObservedMs(),start)>=0&&Long.compareUnsigned(assignment.getObservedMs(),end)<=0,"manual实际采样不在leader窗口");result.add(item);}
         checkPrepare(expected.isEmpty(),"leader遗漏发布boot");return List.copyOf(result);
     }
-    /** P6单次同步命令owner。只有业务调用和全部资源关闭都成功后，调用方才可显式complete。 */
-    public static final class MaintenanceSession {
-        private final SqlWriterMaintenanceReceipt request,frozen;
-        private final SqlWriterMaintenanceReceipt.Plan plan;
-        private final SqlWriterMaintenanceReceipt.IssuerClosure seed;
-        private final Map<String,String> env;private final Path directory;private final ByteString ticketId,runtimeDigest;private final long closedMs;private boolean terminal;
-        private MaintenanceSession(SqlWriterMaintenanceReceipt request,SqlWriterMaintenanceReceipt.Plan plan,SqlWriterMaintenanceReceipt.IssuerClosure seed,Map<String,String> env,Path directory,ByteString ticketId,ByteString runtimeDigest,SqlWriterMaintenanceReceipt frozen){this.request=request;this.plan=plan;this.seed=seed;this.env=Map.copyOf(env);this.directory=directory;this.ticketId=ticketId;this.runtimeDigest=runtimeDigest;this.frozen=frozen;this.closedMs=System.currentTimeMillis();}
-        public String authoritySchema(){return plan.getAuthoritySchema();}
-        public String runId(){var bytes=ByteBuffer.wrap(request.getRunId().toByteArray());return new UUID(bytes.getLong(),bytes.getLong()).toString();}
-        public synchronized void fail(){terminal=true;}
-        public synchronized void complete(Message domainReceipt)throws Exception{
-            checkPrepare(!terminal,"维护boot已结束，不能重放");terminal=true;
-            var current=checkMaintenance(request,plan,ticketId,env);checkPrepare(current.equals(frozen),"维护完成时原freeze已改变");
-            byte[] domain=canonical(domainReceipt);checkPrepare(domain.length>0&&domain.length<=16*1024*1024,"实际业务原件为空或超过界限");
-            com.game.common.sql.WriterAuthority.createPrivateControlFile(directory.resolve("maintenance.domain.pb"),domain);
-            var digest=MessageDigest.getInstance("SHA-256");digest.update(runtimeDigest.toByteArray());digest.update(frozen.getReceiptDigest().toByteArray());digest.update(sha(domain).toByteArray());digest.update(ByteBuffer.allocate(24).putLong(1).putLong(1).putLong(0).array());
-            long settled=System.currentTimeMillis();checkPrepare(closedMs>0&&settled>=closedMs&&Long.compareUnsigned(closedMs,frozen.getCommittedMs())>=0,"维护实际关闭时刻早于freeze或时钟倒退");
-            var closure=seed.toBuilder().setAcceptingClosedMs(closedMs).setAcceptedSettledMs(settled).setAcceptedFrontierDigest(ByteString.copyFrom(digest.digest())).setUnresolvedPublications(0).build();
-            com.game.common.sql.WriterAuthority.createPrivateControlFile(directory.resolve("maintenance.issuer.json"),JsonFormat.printer().includingDefaultValueFields().print(closure).getBytes(StandardCharsets.UTF_8));
-        }
-    }
-    public static MaintenanceSession startMaintenance(Map<String,String> values,Map<String,String> env)throws Exception{
-        Path runtime=Path.of(need(values,"--maintenance-runtime")),directory=Path.of(need(values,"--maintenance-dir"));
-        checkPrepare(runtime.isAbsolute()&&directory.isAbsolute()&&runtime.normalize().getParent().equals(directory.normalize()),"维护runtime与固定私有目录必须同目录绝对路径");
-        String expected=need(values,"--maintenance-sha256"),ticket=need(values,"--ticket-id");checkPrepare(expected.matches("[0-9a-fA-F]{64}")&&ticket.matches("[0-9a-fA-F]{32}"),"维护runtime摘要或ticket格式非法");
-        byte[] raw=com.game.common.sql.WriterAuthority.readPrivateControlFile(runtime,16*1024*1024);ByteString digest=sha(raw);checkPrepare(digest.equals(ByteString.copyFrom(HexFormat.of().parseHex(expected))),"维护runtime固定SHA不同");
-        var request=read(raw,SqlWriterMaintenanceReceipt.newBuilder()).build();noUnknown(request);var plan=SqlWriterMaintenanceReceipt.Plan.parseFrom(request.getPlanProto());noUnknown(plan);validateMaintenancePlan(plan);
-        checkPrepare(request.getRunPhase()==SqlWriterDrainRun.Phase.SQL_FROZEN&&request.getRunId().equals(plan.getRunId())&&request.getEvidence().getOperationId().equals(plan.getRunId())&&request.getEvidence().getManifestDigest().equals(sha(request.getPlanProto().toByteArray()))&&request.getEvidence().hasPublication()&&request.getEvidence().getPublication().getLogicalRolesCount()==1,"维护runtime缺同P0/run唯一正式seed");
-        checkPrepare(plan.getPhysicalClusterIdentity().equals(ByteString.copyFrom(HexFormat.of().parseHex(need(env,"MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256")))),"维护runtime与固定物理authority身份不同");
-        var seed=request.getEvidence().getPublication().getLogicalRoles(0);checkPrepare(plan.getMaintenanceIssuersList().contains(seed)&&seed.getLogicalRole().equals("MAINTENANCE")&&seed.getPhysicalWriterKey().isEmpty(),"维护seed不属于不可变P0目录");
-        checkPrepare(seed.getSourceEvidenceList().stream().anyMatch(pin->Path.of(pin.getAbsolutePath()).isAbsolute()&&directory.normalize().equals(Path.of(pin.getAbsolutePath()).normalize().getParent())),"维护consume目录没有绑定P0固定source路径");
-        try(var connection=open(env,false)){var authority=new Authority(connection,plan.getAuthoritySchema(),env);authority.intent(request);authority.preloadPins(plan);}
-        var ticketId=ByteString.copyFrom(HexFormat.of().parseHex(ticket));size(ticketId,16);var frozen=checkMaintenance(request,plan,ticketId,env);
-        com.game.common.sql.WriterAuthority.createPrivateControlFile(directory.resolve("boot-"+HexFormat.of().formatHex(seed.getInstanceId().toByteArray())+".consumed"),request.getEvidence().getManifestDigest().toByteArray());
-        return new MaintenanceSession(request,plan,seed,env,directory,ticketId,digest,frozen);
-    }
-    private static SqlWriterMaintenanceReceipt checkMaintenance(SqlWriterMaintenanceReceipt request,SqlWriterMaintenanceReceipt.Plan plan,ByteString ticketId,Map<String,String> env)throws Exception{
-        try(var connection=open(env,false)){var authority=new Authority(connection,plan.getAuthoritySchema(),env);return authority.tx(sql->{
-            var meta=authority.meta(sql);var run=authority.run(sql,request.getRunId(),true);var ticket=authority.ticket(sql,ticketId);
-            checkPrepare(run!=null&&run.getPhase()==SqlWriterDrainRun.Phase.SQL_FROZEN&&run.getManifestProto().equals(request.getPlanProto())&&run.getManifestDigest().equals(request.getEvidence().getManifestDigest())&&run.getAttemptRevision()==request.getAttemptRevision(),"维护原run/attempt/manifest不是当前FROZEN");
-            checkPrepare(ticket!=null&&ticket.getState()==SqlWriterFreezeTicket.State.CONSUMED&&ticket.getAuthorizationKind()==SqlWriterFreezeTicket.AuthorizationKind.NORMAL_DRAIN_FREEZE&&ticket.getOperationId().equals(run.getOperationId())&&ticket.getAttemptRevision()==run.getAttemptRevision()&&ticket.getGeneration().equals(run.getGeneration())&&ticket.getManifestDigest().equals(run.getManifestDigest()),"维护必须同run已消费NORMAL ticket");
-            var frozen=authority.receipt(sql,ticket.getFreezeRequestId());checkPrepare(frozen!=null&&frozen.getKind()==SqlWriterMaintenanceReceipt.Kind.FREEZE&&frozen.getPhase()==SqlWriterMaintenanceReceipt.Phase.FROZEN&&frozen.getRunPhase()==SqlWriterDrainRun.Phase.SQL_FROZEN&&frozen.getRunId().equals(run.getOperationId())&&frozen.getGeneration().equals(request.getGeneration())&&frozen.getPlanProto().equals(request.getPlanProto())&&frozen.getAttemptRevision()==run.getAttemptRevision()&&frozen.getRequestDigest().equals(ticket.getFreezeRequestDigest())&&frozen.getReceiptDigest().equals(ticket.getConsumedReceiptDigest())&&frozen.getRequestId().equals(run.getFrozenRequestId())&&frozen.getRequestId().equals(run.getLatestReceiptId())&&frozen.getReceiptDigest().equals(run.getLatestReceiptDigest()),"维护缺同run完整永久NORMAL freeze原件");
-            checkPrepare(meta.writable()==0&&meta.run().equals(run.getOperationId())&&meta.generation().equals(frozen.getGeneration())&&meta.epoch()==frozen.getAfterEpoch()&&meta.catalog()==frozen.getCatalogRevision()&&request.getBeforeEpoch()==meta.epoch()&&request.getCatalogRevision()==meta.catalog(),"维护meta/E/catalog不同");
-            checkPrepare(authority.foldedWriters(sql,plan,run,meta).isEmpty(),"NORMAL维护目录仍有旧ACTIVE writer");return frozen;
-        });}
-    }
     private static final class Authority {
         private final Connection connection;private final String schema;private final Map<String,String> env;
         Authority(Connection connection,String schema,Map<String,String> env){if(!schema.matches("[A-Za-z0-9_]{1,64}"))throw new IllegalArgumentException("authority schema非法");this.connection=connection;this.schema=schema;this.env=env;}
@@ -502,7 +475,9 @@ public final class InitializeRouteAuthority {
         boolean foreignConsumed(SqlWriterLifecycleReceipt.Request wanted)throws Exception{
             request(wanted,SqlWriterLifecycleReceipt.Kind.REGISTER);
             return tx(sql->{
-                var rows=sql.list("SELECT writer_key,instance_id,sql_principal,registration_digest FROM "+table("writer_registry")+" WHERE writer_key=? OR instance_id=? OR sql_principal=?",
+                // 三个身份各有唯一键：各查一次再去重；写成一条 OR 落不到一段连续的范围上，登记表越长读得越多
+                String by="SELECT writer_key,instance_id,sql_principal,registration_digest FROM "+table("writer_registry")+" WHERE ";
+                var rows=sql.list(by+"writer_key=? UNION "+by+"instance_id=? UNION "+by+"sql_principal=?",
                         r->List.of(ByteString.copyFrom(r.getBytes(1)),ByteString.copyFrom(r.getBytes(2)),ByteString.copyFrom(r.getBytes(3)),ByteString.copyFrom(r.getBytes(4))),wanted.getWriter().getWriterKey(),wanted.getWriter().getInstanceId(),wanted.getWriter().getSqlPrincipal());
                 if(rows.isEmpty())return false;check(rows.size()==1,"roster身份存在非foreign冲突");var row=rows.getFirst();
                 check(row.get(0).equals(wanted.getWriter().getWriterKey())&&row.get(1).equals(wanted.getWriter().getInstanceId())&&row.get(2).equals(wanted.getWriter().getSqlPrincipal()),"roster key/instance/principal发生不同原件冲突");
@@ -617,7 +592,6 @@ public final class InitializeRouteAuthority {
             if(input.getEvidence().hasPublication())for(var pin:input.getEvidence().getPublication().getSourceEvidenceList())captureReport(pin);
             if(input.getEvidence().hasReleaseReadiness()){
                 var ready=input.getEvidence().getReleaseReadiness();if(ready.hasMaintenancePublication())for(var pin:ready.getMaintenancePublication().getSourceEvidenceList())captureReport(pin);
-                for(var pin:ready.getRecoveryAuditList())if(Path.of(pin.getAbsolutePath()).getFileName().toString().equals("maintenance.domain.pb"))captureReport(pin);
             }
             if(input.getEvidence().hasPublicationReadiness()){
                 var publication=input.getEvidence().getPublicationReadiness();
@@ -798,14 +772,6 @@ public final class InitializeRouteAuthority {
             ByteString id=sql.one("SELECT ticket_id FROM "+table("sql_writer_freeze_ticket")+" WHERE freeze_request_id=?",r->ByteString.copyFrom(r.getBytes(1)),frozen.getRequestId());check(id!=null,"缺原正常冻结ticket");
             var ticket=ticket(sql,id);check(ticket.getState()==SqlWriterFreezeTicket.State.CONSUMED&&ticket.getAuthorizationKind()==SqlWriterFreezeTicket.AuthorizationKind.NORMAL_DRAIN_FREEZE&&ticket.getConsumedReceiptDigest().equals(frozen.getReceiptDigest())&&ticket.getNonSqlReceiptDigest().equals(closed.getReceiptDigest()),"紧急HOLD或不同闭合收据不能release");
             pins(ready.getRecoveryAuditList());
-            if(plan.getMaintenanceIssuersCount()>0){
-                var audits=ready.getRecoveryAuditList().stream().filter(pin->Path.of(pin.getAbsolutePath()).getFileName().toString().equals("maintenance.domain.pb")).toList();check(audits.size()==1,"当前J维护发行者须有唯一最终MergeZone域审核原件");
-                var expected=read(pinnedReport(audits.get(0)),com.game.data.merge.pb.ZoneMergeRunRow.newBuilder()).build();noUnknown(expected);
-                ByteBuffer operationBytes=ByteBuffer.wrap(run.getOperationId().toByteArray());String operation=new UUID(operationBytes.getLong(),operationBytes.getLong()).toString();
-                check(expected.getRunId().equals(operation)&&expected.getGeneration().equals(run.getGeneration()),"域审核原件串run/generation");
-                var actual=com.game.data.merge.ZoneMergeStore.auditReleased(connection,operation);check(actual.equals(expected),"pinned域终局与当前SQL实际业务审核不同");
-            }
-
         }
         SqlWriterMaintenanceReceipt phase(SqlWriterMaintenanceReceipt input,Map<String,String> args)throws Exception{
             intent(input);if(input.getKind()==SqlWriterMaintenanceReceipt.Kind.TICKET_REVOKED)revokeTicket(new Sql(),input);var recorded=known(new Sql(),input);if(recorded!=null)return recorded;preloadEvidence(input);var expected=previewWriters(input);return tx(sql->{

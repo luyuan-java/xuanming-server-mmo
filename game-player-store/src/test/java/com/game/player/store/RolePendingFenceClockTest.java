@@ -45,11 +45,11 @@ class RolePendingFenceClockTest {
         var fixture=fixture(true,new BigDecimal("1000.000"));
         assertFalse(RolePendingFence.blocked(fixture.connection(),7,Deadline.after(3000)));
         var expiry=fixture.statements().entrySet().stream().filter(entry->entry.getKey().contains("expires_ms>?")).toList();
-        assertEquals(3,expiry.size());
+        assertEquals(6,expiry.size(),"入队邀请、入队申请、约战各按两列各查一次");
         for(var entry:expiry) {
+            assertFalse(entry.getKey().contains(" OR initiator_player_id=")||entry.getKey().contains(" OR recipient_player_id=")||entry.getKey().contains(" OR target_id="));
             verify(entry.getValue()).setObject(1,7L);
-            verify(entry.getValue()).setObject(2,7L);
-            verify(entry.getValue()).setObject(3,1000L);
+            verify(entry.getValue()).setObject(2,1000L);
             verify(entry.getValue()).setQueryTimeout(intThat(seconds->seconds>0&&seconds<=3));
         }
         assertEquals(1,fixture.statements().keySet().stream().filter(query->query.startsWith("SELECT UNIX_TIMESTAMP")).count());

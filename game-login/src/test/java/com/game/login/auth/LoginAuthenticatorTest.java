@@ -24,7 +24,7 @@ class LoginAuthenticatorTest {
     private static final String SECRET = "unit-test-shared-secret";
     private final InMemoryLoginTokens tokens = new InMemoryLoginTokens();
     private final LoginAuthenticator dev =
-            LoginAuthenticator.withDevPassword(new DevPasswordRule(SECRET, List.of("robot_", "dev_")), tokens);
+            new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("robot_", "dev_")), tokens, Map.of());
 
     private static LoginRequest request(String authType, String account, String password) {
         return LoginRequest.newBuilder().setAuthType(authType).setAccount(account).setPassword(password).build();

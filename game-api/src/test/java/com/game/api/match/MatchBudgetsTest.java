@@ -115,8 +115,8 @@ class MatchBudgetsTest {
                 .as("最长开战锁不超过契约上限（101 ≤ 110）：game-team 才会接受")
                 .isLessThanOrEqualTo(MatchBudgets.MAX_TEAM_LOCK_SECONDS);
         assertThat(MatchBudgets.BATTLE_MAX_DURATION_SECONDS).isEqualTo(300);
-        assertThat(MatchBudgets.PLACEMENT_TTL_SECONDS).as("落点记录 TTL ≥ 战斗最长时限（360 ≥ 300）").isEqualTo(360)
-                .isGreaterThanOrEqualTo(MatchBudgets.BATTLE_MAX_DURATION_SECONDS);
+        assertThat(MatchBudgets.MAX_BATTLE_SECONDS).isEqualTo(3_600);
+        assertThat(MatchBudgets.PLACEMENT_TTL_SECONDS).as("落点记录 TTL = 单局时长上限 + 备战租约 120 + 终局宽限 60").isEqualTo(3_780);
     }
 
     // ---------------------------------------------------------------- 观战（spectate-spec §5.1 的常量、§5.3 的六条不等式）
@@ -128,8 +128,8 @@ class MatchBudgetsTest {
 
     @Test
     void 观战常量_数值与基线相同() {
-        assertThat(MatchBudgets.WATCHING_TTL_SECONDS).isEqualTo(360);
-        assertThat(MatchBudgets.SPECTATE_STALE_MS).isEqualTo(360_000);
+        assertThat(MatchBudgets.WATCHING_TTL_SECONDS).isEqualTo(3_780);
+        assertThat(MatchBudgets.SPECTATE_STALE_MS).isEqualTo(3_780_000);
         assertThat(MatchBudgets.WATCHABLE_LIST_DEFAULT).isEqualTo(20);
         assertThat(MatchBudgets.WATCHABLE_LIST_MAX).isEqualTo(50);
         assertThat(MatchBudgets.RANDOM_WATCH_ROUNDS).isEqualTo(2);
@@ -143,7 +143,7 @@ class MatchBudgetsTest {
     @Test
     void 观战不等式一_标记TTL不短于战斗最长时限_标记到期时那一场必已收尾() {
         assertThat(MatchBudgets.WATCHING_TTL_SECONDS).isEqualTo(MatchBudgets.PLACEMENT_TTL_SECONDS)
-                .isGreaterThanOrEqualTo(MatchBudgets.BATTLE_MAX_DURATION_SECONDS);
+                .isGreaterThanOrEqualTo(MatchBudgets.MAX_BATTLE_SECONDS);
     }
 
     @Test

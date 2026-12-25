@@ -2,6 +2,7 @@ package com.game.guild.asset;
 
 import com.game.api.proto.AssetBundle;
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
@@ -13,13 +14,13 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 /**
  * 单测用的资产账本 Store：内存里一张 {@code guild_asset_op}，语义照 {@link JdbcGuildAssetStore} 的接口契约（领取 CAS、令牌重排、
- * {@code status = PENDING} 的终结 CAS、E12 的不覆盖答复列、终结同写 next_attempt_ms = now）。不做对侧账，只把终结回调与失效交给 Listener。
+ * {@code status = PENDING} 的终结 CAS、终结同写 next_attempt_ms = now）。不做对侧账，只把终结回调与失效交给 Listener。
  * 每次调用写进 journal；{@link #failure} 非 null 时下一次写抛它（依赖故障）。线程安全（每行按对象锁）。
  */
 public class InMemoryAssetStore implements GuildAssetStore {
@@ -29,6 +30,8 @@ public class InMemoryAssetStore implements GuildAssetStore {
     public final List<FinalizedOp> finalized = Collections.synchronizedList(new ArrayList<>());
     /** 非 null 时下一次 reschedule / finalize 抛它（只抛一次）。 */
     public volatile RuntimeException failure;
+    /** {@link #pendingByClass} 的答复；分类口径在真 SQL 里，见 {@code JdbcGuildAssetStoreUnitTest}。null = 读不出来。 */
+    public volatile List<PendingGroup> pendingGroups = List.of();
     /** 领取之后、回读之前插一脚（模拟人工终结抢先 / 换令牌）。 */
     public volatile Consumer<Long> afterClaimCas;
     private final Listener listener;
@@ -66,7 +69,7 @@ public class InMemoryAssetStore implements GuildAssetStore {
     }
 
     @Override
-    public List<Long> listDue(long nowMs, int limit, Deadline deadline) {
+    public List<OpKey> listDue(long nowMs, int limit, Deadline deadline) {
         journal.add("listDue");
         List<GuildAssetOpRow> due = new ArrayList<>();
         for (GuildAssetOpRow r : rows.values()) {
@@ -77,15 +80,16 @@ public class InMemoryAssetStore implements GuildAssetStore {
             }
         }
         due.sort(Comparator.comparingLong(GuildAssetOpRow::getNextAttemptMs).thenComparingLong(GuildAssetOpRow::getOpId));
-        return due.stream().limit(Math.max(0, limit)).map(GuildAssetOpRow::getOpId).toList();
+        return due.stream().limit(Math.max(0, limit)).map(r -> new OpKey(r.getOpId(), r.getPlayerId())).toList();
     }
 
     @Override
-    public ClaimResult claim(long opId, long nowMs, long leaseUntilMs, long poisonUntilMs, long token, Deadline deadline) {
+    public ClaimResult claim(OpKey key, long nowMs, long leaseUntilMs, long poisonUntilMs, long token, Deadline deadline) {
+        long opId = key.opId();
         journal.add("claim " + opId);
         GuildAssetOpRow r = rows.get(opId);
         synchronized (this) {
-            if (r == null || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING
+            if (r == null || r.getPlayerId() != key.playerId() || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING
                     || Long.compareUnsigned(r.getLeaseUntilMs(), nowMs) >= 0) {
                 return Lost.INSTANCE;
             }
@@ -107,19 +111,13 @@ public class InMemoryAssetStore implements GuildAssetStore {
         if (r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING || r.getLeaseToken() != token) {
             return Lost.INSTANCE;
         }
-        AssetBundle bundle;
         try {
-            bundle = r.getPayload().isEmpty() ? null : AssetBundle.parseFrom(r.getPayload());
+            return new Claimed(AssetOp.of(r));
         } catch (InvalidProtocolBufferException e) {
-            bundle = null;
-        }
-        if (bundle == null) {
             rows.put(opId, r.toBuilder().setLastOutcome(0).setNextAttemptMs(poisonUntilMs).setLeaseUntilMs(0).setUpdatedMs(nowMs)
                     .build());
-            return new Poisoned("op_id=" + opId + ": undecodable");
+            return new Poisoned("op_id=" + opId + ": " + e.getMessage());
         }
-        return new Claimed(new AssetOp(r.getOpId(), r.getPlayerId(), r.getStream(), r.getSeq(), r.getStreamEpoch(), r.getOpId(),
-                r.getTxType(), bundle, r.getAttempts(), r.getDeadlineMs(), token, r.getLastReason()));
     }
 
     @Override
@@ -145,25 +143,9 @@ public class InMemoryAssetStore implements GuildAssetStore {
     }
 
     @Override
-    public synchronized RescheduleResult rescheduleWithoutAnswer(AssetOp op, long nextAttemptMs, long nowMs, Deadline settle) {
-        journal.add("rescheduleWithoutAnswer " + op.opId() + " next=" + nextAttemptMs);
-        RuntimeException e = takeFailure();
-        if (e != null) {
-            throw e;
-        }
-        GuildAssetOpRow r = rows.get(op.opId());
-        if (r == null || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING || r.getLeaseToken() != op.leaseToken()) {
-            return RescheduleResult.LEASE_LOST;
-        }
-        long nextLastSend = Long.compareUnsigned(r.getLastSendMs(), nowMs) >= 0 ? r.getLastSendMs() : nowMs;
-        rows.put(op.opId(), r.toBuilder().setAttempts(r.getAttempts() + 1).setNextAttemptMs(nextAttemptMs).setLeaseUntilMs(0)
-                .setLastSendMs(nextLastSend).setUpdatedMs(nowMs).build());
-        return RescheduleResult.RESCHEDULED;
-    }
-
-    @Override
-    public FinalizeResult finalizeOp(long opId, AssetOpStatus status, AssetOpResult result, long nowMs, DeliveryOrigin origin,
+    public FinalizeResult finalizeOp(OpKey key, AssetOpStatus status, AssetOpResult result, long nowMs, DeliveryOrigin origin,
                                      Deadline settle) {
+        long opId = key.opId();
         journal.add("finalize " + opId + " " + status.label() + " " + origin);
         RuntimeException e = takeFailure();
         if (e != null) {
@@ -172,7 +154,7 @@ public class InMemoryAssetStore implements GuildAssetStore {
         GuildAssetOpRow r;
         synchronized (this) {
             r = rows.get(opId);
-            if (r == null || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING) {
+            if (r == null || r.getPlayerId() != key.playerId() || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING) {
                 return FinalizeResult.NOT_FINALIZED;
             }
             rows.put(opId, r.toBuilder().setStatus(AssetOpStatus.toRecord(status)).setDurable(1)
@@ -180,25 +162,15 @@ public class InMemoryAssetStore implements GuildAssetStore {
                     .setReasonTipId(status == AssetOpStatus.REJECTED ? result.reason() : 0).setLeaseUntilMs(0)
                     .setNextAttemptMs(nowMs).setUpdatedMs(nowMs).build());
         }
-        FinalizedOp op = new FinalizedOp(opId, r.getPlayerId(), r.getGuildId(), r.getKind(), status, origin);
+        FinalizedOp op = new FinalizedOp(opId, r.getPlayerId(), r.getGuildId(), r.getKind(), status, origin, false);
         finalized.add(op);
         listener.finalized(op);
         return new FinalizeResult(true, op, Counterparty.NONE);
     }
 
     @Override
-    public FinalizeResult resolveManually(ManualResolution resolution, long nowMs, Deadline deadline) {
-        return doResolveManually(resolution, null, nowMs);
-    }
-
-    @Override
     public FinalizeResult resolveManuallyIfQuiet(ManualResolution resolution, QuietWitness witness, long nowMs,
                                                  Deadline deadline) {
-        java.util.Objects.requireNonNull(witness, "witness");
-        return doResolveManually(resolution, witness, nowMs);
-    }
-
-    private FinalizeResult doResolveManually(ManualResolution resolution, QuietWitness witness, long nowMs) {
         String invalid = resolution.validate();
         if (invalid != null) {
             throw new IllegalArgumentException(invalid);
@@ -207,10 +179,7 @@ public class InMemoryAssetStore implements GuildAssetStore {
         GuildAssetOpRow r;
         synchronized (this) {
             r = rows.get(resolution.opId());
-            if (r == null || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING) {
-                return FinalizeResult.NOT_FINALIZED;
-            }
-            if (witness != null && !witness.matches(r)) {
+            if (r == null || r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING || !witness.equals(QuietWitness.of(r))) {
                 return FinalizeResult.NOT_FINALIZED;
             }
             rows.put(resolution.opId(), r.toBuilder().setStatus(AssetOpStatus.toRecord(resolution.status()))
@@ -218,17 +187,78 @@ public class InMemoryAssetStore implements GuildAssetStore {
                     .setNextAttemptMs(nowMs).setUpdatedMs(nowMs).build());
         }
         FinalizedOp op = new FinalizedOp(resolution.opId(), r.getPlayerId(), r.getGuildId(), r.getKind(), resolution.status(),
-                DeliveryOrigin.MANUAL);
+                DeliveryOrigin.MANUAL, false);
         finalized.add(op);
         listener.finalized(op);
         return new FinalizeResult(true, op, Counterparty.NONE);
     }
 
     @Override
-    public OptionalLong oldestPendingCreatedMs(int stream, Deadline deadline) {
-        return rows.values().stream()
-                .filter(r -> r.getStream() == stream && r.getStatus() == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING)
-                .mapToLong(GuildAssetOpRow::getCreatedMs).min();
+    public List<OpKey> listPendingByPlayer(long playerId, Deadline deadline) {
+        journal.add("listPendingByPlayer " + playerId);
+        RuntimeException e = takeFailure();
+        if (e != null) {
+            throw e;
+        }
+        return pendingRows().filter(r -> r.getPlayerId() == playerId)
+                .sorted(Comparator.comparingLong(GuildAssetOpRow::getCreatedMs).thenComparingLong(GuildAssetOpRow::getOpId))
+                .map(r -> new OpKey(r.getOpId(), r.getPlayerId())).toList();
+    }
+
+    @Override
+    public List<OpKey> listAbandonCandidates(long createdBeforeMs, long afterOpId, int limit, Deadline deadline,
+                                             WorkShard.SqlFilter owned) {
+        return pendingRows().filter(r -> r.getCreatedMs() < createdBeforeMs && r.getOpId() > afterOpId)
+                .sorted(Comparator.comparingLong(GuildAssetOpRow::getOpId)).limit(limit)
+                .map(r -> new OpKey(r.getOpId(), r.getPlayerId())).toList();
+    }
+
+    private Stream<GuildAssetOpRow> pendingRows() {
+        return rows.values().stream().filter(r -> r.getStatus() == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING);
+    }
+
+    /** 这一行还由本次领取持有。 */
+    private boolean held(AssetOp op) {
+        GuildAssetOpRow r = rows.get(op.opId());
+        return r != null && r.getStatus() == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING && r.getLeaseToken() == op.leaseToken();
+    }
+
+    @Override
+    public synchronized FinalizeResult abandon(AssetOp op, long nowMs, Deadline deadline) {
+        journal.add("abandon " + op.opId());
+        RuntimeException e = takeFailure();
+        if (e != null) {
+            throw e;
+        }
+        if (!held(op)) {
+            return FinalizeResult.NOT_FINALIZED;
+        }
+        GuildAssetOpRow r = rows.get(op.opId());
+        rows.put(op.opId(), r.toBuilder().setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED).setLeaseUntilMs(0)
+                .setNextAttemptMs(nowMs).setUpdatedMs(nowMs).build());
+        FinalizedOp done = new FinalizedOp(op.opId(), r.getPlayerId(), r.getGuildId(), r.getKind(), AssetOpStatus.ABANDONED,
+                DeliveryOrigin.LOOP, false);
+        finalized.add(done);
+        listener.finalized(done);
+        return new FinalizeResult(true, done, Counterparty.NONE);
+    }
+
+    @Override
+    public synchronized boolean releaseLease(AssetOp op, long nowMs, Deadline deadline) {
+        journal.add("release " + op.opId());
+        if (!held(op)) {
+            return false;
+        }
+        rows.put(op.opId(), rows.get(op.opId()).toBuilder().setLeaseUntilMs(0).setUpdatedMs(nowMs).build());
+        return true;
+    }
+
+    @Override
+    public List<PendingGroup> pendingByClass(Deadline deadline) {
+        if (pendingGroups == null) {
+            throw new IllegalStateException("database is overloaded");
+        }
+        return pendingGroups;
     }
 
     @Override

@@ -121,17 +121,26 @@ class EquipmentAilmentTest {
     }
 
     @Test
-    void 回挂施法者的子buff使用原目标的忽视抗性() {
-        var f = new Fixture(42, CombatAttributes.newBuilder().setResistSleep(100).build(),
-                CombatAttributes.newBuilder().setIgnoreAilmentResist(100).build());
-        f.data.addBuff(800).setDuration(12).addTargetSubBuff(801);
-        f.data.addBuff(801).setBuffType(30).setDuration(12);
-        f.add(800);
-        assertThat(f.caster.state().getBuffsList()).singleElement().satisfies(buff -> {
-            assertThat(buff.getBuffTableId()).isEqualTo(801);
-            assertThat(buff.getCasterId()).isEqualTo(PLAYER_B);
-        });
-        assertThat(f.events.getEventsList()).noneMatch(e -> e.getEventType() == BATTLE_EVENT_RESIST);
+    void 普攻触发给受击者的子buff按原施法者的忽视抗性判抵抗() {
+        for (long ignored : new long[] {0, 100}) {
+            var f = new Fixture(42, CombatAttributes.newBuilder().setIgnoreAilmentResist(ignored).build(),
+                    CombatAttributes.newBuilder().setResistSleep(100).build());
+            var holder = Fixture.unit(PLAYER_C, 0, ZERO); // 出手人自己没有忽视抗性
+            f.context.units().add(holder);
+            f.data.addBuff(800).setBuffType(BattleConstants.BUFF_TYPE_NEXT_BASIC_ATTACK).setDuration(12).addTargetSubBuff(801);
+            f.data.addBuff(801).setBuffType(30).setDuration(12);
+            f.buffs.addBuffToActor(holder, 800, f.caster.actorId(), 0);
+            f.buffs.triggerBeforeBasicAttack(holder, f.target, 10);
+            assertThat(holder.state().getBuffsList()).as("触发后条目消费掉").isEmpty();
+            if (ignored == 0) {
+                assertThat(f.target.state().getBuffsList()).isEmpty();
+                assertThat(f.events.getEventsList()).filteredOn(e -> e.getEventType() == BATTLE_EVENT_RESIST).singleElement()
+                        .satisfies(e -> assertThat(e.getSourceId()).isEqualTo(PLAYER_A));
+            } else {
+                assertThat(f.target.state().getBuffsList()).singleElement()
+                        .satisfies(buff -> assertThat(buff.getCasterId()).isEqualTo(PLAYER_A));
+            }
+        }
     }
 
     @Test

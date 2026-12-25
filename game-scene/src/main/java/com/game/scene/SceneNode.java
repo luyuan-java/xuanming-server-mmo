@@ -7,13 +7,11 @@ import com.game.api.proto.SceneEntry;
 import com.game.api.proto.SceneNodeInfo;
 import com.game.proto.BattleRouting;
 import com.game.audit.AuditProperties;
-import com.game.audit.AuditTopics;
-import com.game.audit.KafkaTopicAdmin;
-import com.game.common.KafkaNames;
 import com.game.common.RunMode;
 import com.game.common.id.LeaseGatedSnowflake;
 import com.game.common.id.Snowflake;
 import com.game.common.token.NodeLinkAuth;
+import com.game.common.workshard.LoopLiveness;
 import com.game.contract.MessageIdRegistry;
 import com.game.discovery.NodeDirectory;
 import com.game.discovery.NodeIdLease;
@@ -22,12 +20,14 @@ import com.game.discovery.RedisKeys;
 import com.game.discovery.battle.BattleLockReader;
 import com.game.discovery.battle.BattleRedis;
 import com.game.discovery.location.PlayerLocationDirectory;
+import com.game.discovery.presence.HostedRoles;
 import com.game.discovery.team.TeamMembershipReader;
 import com.game.discovery.world.RedissonWorldChannelStore;
 import com.game.player.store.PlayerStore;
 import com.game.scene.asset.AssetOpAuth;
 import com.game.scene.asset.AssetOpEndpoint;
 import com.game.scene.asset.AssetOpService;
+import com.game.scene.asset.AssetWakePublisher;
 import com.game.scene.asset.SceneAssetOpProvider;
 import com.game.scene.attribute.AttributeFeature;
 import com.game.scene.attribute.AttributeService;
@@ -36,10 +36,10 @@ import com.game.scene.bag.BagFeature;
 import com.game.scene.bag.BagService;
 import com.game.scene.bag.BagTables;
 import com.game.scene.audit.AssetAudit;
-import com.game.scene.audit.AuditPipeline;
 import com.game.scene.audit.GainAnomalyDetector;
-import com.game.scene.audit.KafkaAssetAudit;
-import com.game.scene.audit.KafkaPlayerSnapshots;
+import com.game.scene.audit.OutboxAssetAudit;
+import com.game.scene.audit.OutboxPlayerSnapshots;
+import com.game.scene.audit.PlayerAuditOutboxBuffer;
 import com.game.scene.battle.BattleLocks;
 import com.game.scene.battle.BattleSettlementService;
 import com.game.scene.battle.PlayerBattleService;
@@ -86,6 +86,8 @@ import com.game.scene.storage.TradeFreezeRecovery;
 import com.game.player.store.PlayerTradeStore;
 import com.game.scene.team.TeamFollowService;
 import com.game.scene.team.TravelTeamChecks;
+import com.game.scene.transfer.RemoteHostedPlacements;
+import com.game.scene.transfer.SceneHostedPlacementProvider;
 import com.game.scene.transfer.SceneManagerSwitchTargets;
 import com.game.scene.world.ClientRequestHandler;
 import com.game.scene.world.CrossNodeSwitch;
@@ -165,8 +167,6 @@ public class SceneNode implements SmartLifecycle {
     static final Duration LEASE_TTL = Duration.ofSeconds(15);
     /** 全服发号租约的作用域：0 = 全服（不按 zone 分，见 NodeTypes.SCENE_GUID）。 */
     static final int GUID_LEASE_SCOPE = 0;
-    /** Kafka 不可达时重试核对审计 topic 的间隔。 */
-    static final long AUDIT_REVERIFY_SECONDS = 30;
     /** 其他线程同步等待逻辑线程执行一个任务的上限（目录快照、归属快照、应用频道计划）。停服写回不用它，用整个停服预算。 */
     private static final long LOGIC_CALL_TIMEOUT_MS = 5_000;
     /** 资产通道回写线程数（只做 future 完成与 Dubbo 回写，不做业务）。 */
@@ -201,14 +201,16 @@ public class SceneNode implements SmartLifecycle {
     private com.game.scene.travelpass.TravelPassTables travelPassTables;
     private com.game.scene.rewardedad.RewardedAdTables rewardedAdTables;
     private com.game.scene.progression.BattleProgressionTables battleProgressionTables;
+    private java.util.function.Supplier<com.game.table.JianghuRuleTable> jianghuRule;
+    private PlayerBattleService.BattleTerminalReviewer battleTerminalReviewer;
     private java.util.function.Function<com.game.proto.match.StartActivityBattleRequest,
             java.util.concurrent.CompletableFuture<com.game.proto.match.StartActivityBattleResponse>> matchActivityStarter;
     private com.game.scene.mail.PlayerMailOutboxService.MailSender mailOutboxSender;
+    private com.game.scene.appearance.DubboCosmeticGiftRemote.FriendRelations friendRelations;
     private com.game.scene.player.SceneTextGuard textGuard;
     private final NodeLinkAuth linkAuth;
     private final SceneMetrics metrics;
     private final AuditProperties audit;
-    private final KafkaNames kafkaNames;
     private final SceneBattleTables battleTables;
     private final SceneBattleMetrics battleMetrics;
     private String instanceId = UUID.randomUUID().toString();
@@ -267,6 +269,20 @@ public class SceneNode implements SmartLifecycle {
         return this;
     }
 
+    /** 江湖战书与败印的规则行；取不到行时玩法按未开放处理（{@link com.game.scene.jianghu.JianghuService}）。 */
+    public synchronized SceneNode withJianghuRule(java.util.function.Supplier<com.game.table.JianghuRuleTable> jianghuRule) {
+        if (running) throw new IllegalStateException("节点已启动");
+        this.jianghuRule = java.util.Objects.requireNonNull(jianghuRule);
+        return this;
+    }
+
+    /** 冻结到期、道具预留与战书银两复核时查 match 的 SQL 终局；null = 只看 Redis 待结算记录的旧规则（仅开发）。 */
+    public synchronized SceneNode withBattleTerminalReviewer(PlayerBattleService.BattleTerminalReviewer battleTerminalReviewer) {
+        if (running) throw new IllegalStateException("节点已启动");
+        this.battleTerminalReviewer = battleTerminalReviewer;
+        return this;
+    }
+
     public synchronized SceneNode withSeasonTables(com.game.scene.season.SeasonTables seasonTables) {
         if (running) throw new IllegalStateException("节点已启动");
         this.seasonTables = java.util.Objects.requireNonNull(seasonTables);
@@ -306,6 +322,14 @@ public class SceneNode implements SmartLifecycle {
         return this;
     }
 
+    /** @param friendRelations null = 没配好友服务地址：好友赠礼一律送不出去、也不扣钱 */
+    public synchronized SceneNode withFriendRelations(
+            com.game.scene.appearance.DubboCosmeticGiftRemote.FriendRelations friendRelations) {
+        if (running) throw new IllegalStateException("节点已启动");
+        this.friendRelations = friendRelations;
+        return this;
+    }
+
     public synchronized SceneNode withTextGuard(com.game.scene.player.SceneTextGuard textGuard) {
         if (running) throw new IllegalStateException("节点已启动");
         this.textGuard = textGuard;
@@ -335,9 +359,8 @@ public class SceneNode implements SmartLifecycle {
     /** 只在逻辑线程上创建 / 完成；停止线程只等待 future。 */
     private CompletableFuture<String> evacuationDone;
     private ScheduledFuture<?> evacuationCheck;
-    private volatile AuditPipeline auditPipeline;
-    private volatile com.game.scene.audit.PlayerAuditOutboxBuffer auditOutboxBuffer;
     private volatile DefaultEventLoop logicLoop;
+    private volatile LoopLiveness logicLiveness;
     private volatile ThreadPoolExecutor storageExecutor;
     private volatile ThreadPoolExecutor contentGuardExecutor;
     /** 玩家存储（停服时关存储线程池之前，等在途交出 / 探测的结局处理完）。 */
@@ -371,6 +394,8 @@ public class SceneNode implements SmartLifecycle {
     private volatile OwnerLeaseRenewer leaseRenewer;
     /** 跨节点换图选目标的 scene-manager 客户端（逻辑线程停了之后才关）。 */
     private volatile SceneManagerSwitchTargets switchTargets;
+    /** 离线托管角色的落点客户端（同上，逻辑线程停了之后才关）。 */
+    private volatile RemoteHostedPlacements hostedPlacements;
     private volatile OwnerTakeoverSubscriber takeoverSubscriber;
     private volatile GainBlockSync gainBlockSync;
     private volatile int gainBlockListener = -1;
@@ -383,8 +408,7 @@ public class SceneNode implements SmartLifecycle {
      * @param skillTables     技能配表视图（同上）
      * @param petTables       宝宝配表视图（同上）
      * @param redisKeys 本部署命名空间的 Redis 键（节点号租约、目录、位置、战斗锁、频道计划、接管与掉落阻断频道）
-     * @param audit    资产审计管线配置（Kafka）
-     * @param kafkaNames 本部署命名空间的 Kafka 名字（审计 topic 与 client.id）
+     * @param audit    审计配置，本节点只看开没开：记录随存档进发件箱，转发到 Kafka 是 game-data 的事
      * @param linkAuth gate 链路握手鉴权（密钥来自环境变量 {@code GAME_NODE_LINK_SECRET}，须与 gate 一致）
      * @param metrics  scene 指标（各组件共用一份）
      * @param battleTables  回合制战斗的配表视图（指纹、技能可施放、道具 battle_usable、职业初值）
@@ -393,7 +417,7 @@ public class SceneNode implements SmartLifecycle {
     public SceneNode(SceneNodeProperties props, RedissonClient redis, RedisKeys redisKeys, PlayerStore playerStore, PlayerTradeStore playerTrades,
                      MessageIdRegistry registry, SceneTables tables, AttributeTables attributeTables, BagTables bagTables,
                      MissionTables missionTables, SkillTables skillTables, PetTables petTables, NodeLinkAuth linkAuth,
-                     SceneMetrics metrics, AuditProperties audit, KafkaNames kafkaNames, SceneBattleTables battleTables,
+                     SceneMetrics metrics, AuditProperties audit, SceneBattleTables battleTables,
                      SceneBattleMetrics battleMetrics) {
         this.props = props;
         this.redis = redis;
@@ -410,7 +434,6 @@ public class SceneNode implements SmartLifecycle {
         this.linkAuth = linkAuth;
         this.metrics = metrics;
         this.audit = audit;
-        this.kafkaNames = Objects.requireNonNull(kafkaNames, "kafkaNames");
         this.battleTables = battleTables;
         this.battleMetrics = battleMetrics;
     }
@@ -418,20 +441,20 @@ public class SceneNode implements SmartLifecycle {
     /** 生产构造显式注入同一TiDB事务域；旧签名仅兼容独立场景夹具。 */
     public SceneNode(SceneNodeProperties props,RedissonClient redis,RedisKeys redisKeys,PlayerStore playerStore,PlayerTradeStore playerTrades,
                      MessageIdRegistry registry,SceneTables tables,AttributeTables attributeTables,BagTables bagTables,MissionTables missionTables,
-                     SkillTables skillTables,PetTables petTables,NodeLinkAuth linkAuth,SceneMetrics metrics,AuditProperties audit,KafkaNames kafkaNames,
+                     SkillTables skillTables,PetTables petTables,NodeLinkAuth linkAuth,SceneMetrics metrics,AuditProperties audit,
                      SceneBattleTables battleTables,SceneBattleMetrics battleMetrics,javax.sql.DataSource teamAuthoritySource) {
-        this(props,redis,redisKeys,playerStore,playerTrades,registry,tables,attributeTables,bagTables,missionTables,skillTables,petTables,linkAuth,metrics,audit,kafkaNames,battleTables,battleMetrics);
+        this(props,redis,redisKeys,playerStore,playerTrades,registry,tables,attributeTables,bagTables,missionTables,skillTables,petTables,linkAuth,metrics,audit,battleTables,battleMetrics);
         this.teamAuthoritySource=Objects.requireNonNull(teamAuthoritySource);
     }
 
     public SceneNode(SceneNodeProperties props, RedissonClient redis, RedisKeys redisKeys, PlayerStore playerStore,
                      PlayerTradeStore playerTrades, MessageIdRegistry registry, SceneTables tables, AttributeTables attributeTables,
                      BagTables bagTables, MissionTables missionTables, SkillTables skillTables, PetTables petTables,
-                     NodeLinkAuth linkAuth, SceneMetrics metrics, AuditProperties audit, KafkaNames kafkaNames,
+                     NodeLinkAuth linkAuth, SceneMetrics metrics, AuditProperties audit,
                      SceneBattleTables battleTables, SceneBattleMetrics battleMetrics, javax.sql.DataSource source,
                      EvacuationProperties evacuation, Runnable conflictExit) {
         this(props, redis, redisKeys, playerStore, playerTrades, registry, tables, attributeTables, bagTables, missionTables,
-                skillTables, petTables, linkAuth, metrics, audit, kafkaNames, battleTables, battleMetrics, source);
+                skillTables, petTables, linkAuth, metrics, audit, battleTables, battleMetrics, source);
         this.evacuation = Objects.requireNonNull(evacuation);
         this.conflictExit = Objects.requireNonNull(conflictExit);
     }
@@ -441,6 +464,9 @@ public class SceneNode implements SmartLifecycle {
         if (running) {
             return;
         }
+        com.game.common.startup.OpenFileLimit.mustPass("game-scene", 0);
+        com.game.common.startup.AdvertiseHost.mustPass("game-scene", "game.advertise-host", props.advertiseHost(),
+                RunMode.parse(props.runMode()));
         try {
             doStart();
             running = true;
@@ -473,6 +499,7 @@ public class SceneNode implements SmartLifecycle {
         Snowflake snowflake = new Snowflake(nodeId);
 
         logicLoop = new DefaultEventLoop(new DefaultThreadFactory("scene-logic"));
+        logicLiveness = metrics.watchLogicLoop(logicLoop);
         metrics.bindNodeIdentity(() -> lease == null || !lease.isValid() ? lease != null && lease.isLost() ? 2 : 1 : 0,
                 () -> evacuating ? 1 : 0);
         // 状态量回调读 volatile 字段（抓取线程上调用，线程安全、不阻塞），组件还没建出来或已释放时报 0。
@@ -493,8 +520,15 @@ public class SceneNode implements SmartLifecycle {
         GainAnomalyDetector anomalies = new GainAnomalyDetector(settings.anomaly().defaults(),
                 settings.anomaly().currencyThresholds(), settings.anomaly().itemThresholds(), SceneClock.SYSTEM, metrics);
         LeaseGatedSnowflake guids = acquireSceneGuids();
+        // 审计记录与它描述的改动同一事务落库：先排进队列，由 SceneWorld 随存档交给存储层
+        PlayerAuditOutboxBuffer auditOutbox = audit.enabled()
+                ? new PlayerAuditOutboxBuffer(guids, SceneClock.SYSTEM, metrics) : null;
+        if (auditOutbox == null) {
+            log.warn("Audit is disabled (game.audit.enabled=false): asset transactions only go to the local log {}, no snapshots",
+                    AssetAudit.LOGGER);
+        }
         AssetAudit assetAudit = AssetAudit.withAssetSaveTrigger(
-                startAudit(zoneId, nodeId, settings, guids),
+                auditOutbox == null ? AssetAudit.log() : new OutboxAssetAudit(auditOutbox, SceneClock.SYSTEM, zoneId),
                 playerId -> {
                     SceneWorld w = this.world;
                     if (w != null) {
@@ -521,23 +555,18 @@ public class SceneNode implements SmartLifecycle {
                     public java.util.concurrent.CompletionStage<Void> putAsync(long masterPlayerId, byte[] payload) {
                         byte[] field = Long.toUnsignedString(masterPlayerId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
                         return redis.<byte[], byte[]>getMap(proxyStallKey, ByteArrayCodec.INSTANCE)
-                                .fastPutAsync(field, payload).thenAccept(ignored -> { })
-                                .exceptionally(err -> {
-                                    log.warn("craft_proxy_stall_put_failed zone={} master_id={}", zoneId,
-                                            Long.toUnsignedString(masterPlayerId), err);
-                                    return null;
-                                });
+                                .fastPutAsync(field, payload).thenAccept(ignored -> { });
                     }
                     @Override
                     public java.util.concurrent.CompletionStage<Void> removeAsync(long masterPlayerId) {
                         byte[] field = Long.toUnsignedString(masterPlayerId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
                         return redis.<byte[], byte[]>getMap(proxyStallKey, ByteArrayCodec.INSTANCE)
-                                .fastRemoveAsync(field).thenAccept(ignored -> { })
-                                .exceptionally(err -> {
-                                    log.warn("craft_proxy_stall_del_failed zone={} master_id={}", zoneId,
-                                            Long.toUnsignedString(masterPlayerId), err);
-                                    return null;
-                                });
+                                .fastRemoveAsync(field).thenAccept(ignored -> { });
+                    }
+                    @Override
+                    public java.util.concurrent.CompletionStage<byte[]> readAsync(long masterPlayerId) {
+                        byte[] field = Long.toUnsignedString(masterPlayerId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        return redis.<byte[], byte[]>getMap(proxyStallKey, ByteArrayCodec.INSTANCE).getAsync(field);
                     }
                     @Override
                     public java.util.concurrent.CompletionStage<Void> incrReputationAsync(long masterPlayerId,
@@ -608,8 +637,9 @@ public class SceneNode implements SmartLifecycle {
                                 });
                     }
                 }, logic);
+        // 请求号是邮件库里的全服唯一键，必须用全服发号；本节点自己的雪花按区占号，两个区的同号节点会发出相同的号，后到的那封就寄不出去
         com.game.scene.mail.PlayerMailOutboxService mailOutboxService = new com.game.scene.mail.PlayerMailOutboxService(
-                mailOutboxSender, snowflake::nextId, SceneClock.SYSTEM, logic);
+                mailOutboxSender, () -> guids.tryNext().orElse(0L), SceneClock.SYSTEM, logic, metrics);
         com.game.scene.equip.EquipmentCraftService equipmentCraft = new com.game.scene.equip.EquipmentCraftService(
                 equipmentRules, bags, currency, attributes, metrics, SceneClock.SYSTEM)
                 .withProxyInfrastructure(craftProxyDirectory, mailOutboxService);
@@ -622,7 +652,9 @@ public class SceneNode implements SmartLifecycle {
         com.game.scene.rewardedad.RewardedAdService rewardedAdService = rewardedAdTables == null ? null
                 : new com.game.scene.rewardedad.RewardedAdService(rewardedAdTables, currency, SceneClock.SYSTEM, metrics);
         com.game.scene.season.SeasonService seasonService = seasonTables == null ? null
-                : new com.game.scene.season.SeasonService(seasonTables, currency, attributes, SceneClock.SYSTEM, metrics);
+                : new com.game.scene.season.SeasonService(seasonTables, currency, attributes, SceneClock.SYSTEM, metrics)
+                        .withRealmLeaderboard(new com.game.scene.season.WuxingRealmLeaderboard(
+                                new com.game.scene.season.RedisWuxingRealmLeaderboardStore(redis, redisKeys), logic));
         if (seasonService != null) {
             attributes.withSeason((p, out) -> seasonService.collectEffects(p, SceneClock.SYSTEM.epochMillis(), out),
                     seasonService::activeSeasonId);
@@ -643,7 +675,12 @@ public class SceneNode implements SmartLifecycle {
         PetFeature pets = new PetFeature(petService, registry, textGuard, guardPool, logic);
         com.game.scene.appearance.AppearanceService appearanceService = appearanceTables == null ? null
                 : new com.game.scene.appearance.AppearanceService(appearanceTables, bags, SceneClock.SYSTEM, registry)
-                        .withCurrency(currency);
+                        .withCurrency(currency)
+                        .withCosmeticGiftSendEnabled(settings.gift().sendEnabled());
+        com.game.scene.appearance.CosmeticGiftService giftService = appearanceService == null || travelPassService == null ? null
+                : new com.game.scene.appearance.CosmeticGiftService(appearanceService, appearanceTables, travelPassService, currency,
+                        mailOutboxService, new com.game.scene.appearance.DubboCosmeticGiftRemote(friendRelations,
+                                inboxClient::enqueueCosmeticGiftCredit), () -> guids.tryNext().orElse(0L), SceneClock.SYSTEM, logic, registry);
         if (rewardedAdService != null) {
             rewardedAdService.withServices(seasonService, appearanceService, mysteryMerchantService);
         }
@@ -670,14 +707,22 @@ public class SceneNode implements SmartLifecycle {
                                         .exceptionally(err -> false);
                             }
                         }, logic);
-        AuditPipeline pipeline = auditPipeline;
-        PlayerSnapshots snapshots = pipeline == null ? PlayerSnapshots.NONE
-                : new KafkaPlayerSnapshots(pipeline, SceneClock.SYSTEM, zoneId);
-        // 组队跟随：进场 / 换场景后异步读成员关系（Redis I/O 不在逻辑线程上等），结果投递回逻辑线程（team-spec §6.10）
-        TeamMembershipReader teamMemberships = teamAuthoritySource==null?new TeamMembershipReader(redis,redisKeys):new TeamMembershipReader(teamAuthoritySource,storageExecutor);
+        PlayerSnapshots snapshots = auditOutbox == null ? PlayerSnapshots.NONE
+                : new OutboxPlayerSnapshots(auditOutbox, zoneId, settings.auditSnapshot());
+        // 组队跟随：进场 / 换场景后异步读成员关系（数据库读不在逻辑线程上等），结果投递回逻辑线程（team-spec §6.10）
+        TeamMembershipReader teamMemberships = new TeamMembershipReader(teamAuthoritySource,
+                TeamFollowService.yieldingReads(storageExecutor, settings.storageQueueCapacity() / 2));
         // 6.3：与成员关系那次读并行发战斗锁 EXISTS（存在或读失败都按在途、不跟随，scene-battle-spec §7.13）
         BattleLockReader battleLocks = new BattleLockReader(redis, redisKeys);
-        TeamFollowService teamFollow = new TeamFollowService(teamMemberships::readAsync, battleLocks::exists, logic, metrics);
+        // 队长不在本节点时按他的位置记录找他（断线保留与离线托管中的人也有这条记录）
+        PlayerLocationDirectory playerLocations = new PlayerLocationDirectory(redis, redisKeys);
+        TeamFollowService teamFollow = new TeamFollowService(teamMemberships::readAsync, battleLocks::exists, logic, metrics)
+                .withCrossNodeFollow(zoneId, leaderId -> playerLocations.readHolderAsync(leaderId)
+                        .thenApply(read -> java.util.Optional.ofNullable(read.location())
+                                .map(at -> new TeamFollowService.LeaderLocation(at.getZoneId(), at.getSceneId(), at.getSceneConfigId()))));
+        // 找宗师代工：下单、预览、看摊位列表派发之前现读买家的队伍名单与宗师的摊位（mmorpg craft-proxy 设计 §8）
+        com.game.scene.craft.ProxyOrderReader proxyOrderReads = new com.game.scene.craft.ProxyOrderReader(
+                teamMemberships::readAsync, craftProxyDirectory, logic);
         // 跨节点换图（批次 5.2，scene-handoff-spec §5.4–§5.8）：选目标经 Dubbo 直连 scene-manager（引用在第一次调用时才建，不阻塞启动）；
         // 交出进场成功后的立即续约经 leaseRenewer（它在下面才建，所以经 volatile 字段转一手，还没建出来 / 已停时跳过，周期续约兜底）
         switchTargets = SceneManagerSwitchTargets.dubbo(settings.sceneManagerUrl(), zoneId, nodeId, instanceId,
@@ -692,6 +737,15 @@ public class SceneNode implements SmartLifecycle {
                         new com.game.discovery.world.RedissonWorldChannelDirectoryStore(redis, redisKeys),
                         new com.game.discovery.world.RedissonChannelSwitchCooldown(redis, redisKeys), storageExecutor, logic),
                 evacuation.policy());
+        // 离线托管角色搬去别的节点（跟随、排空、回主城）没有 gate 可以改绑，直连目标节点的落点入口；没成的由 login 的归位对账接着管
+        NodeDirectory<SceneNodeInfo> sceneNodes = new NodeDirectory<>(redis, redisKeys, NodeTypes.SCENE, SceneNodeInfo.parser());
+        RemoteHostedPlacements hosted = new RemoteHostedPlacements(new HostedRoles(redis, redisKeys), instanceId,
+                targetNodeId -> sceneNodes.findAsync(zoneId, targetNodeId),
+                new com.game.api.rpc.NodeRpcClients<>("game-scene-hosted", com.game.api.SceneHostedPlacementService.class,
+                        com.game.api.DubboGroups.SCENE_HOSTED, RemoteHostedPlacements.CALL_TIMEOUT, "scene-hosted-connect"),
+                logic, SceneClock.SYSTEM);
+        hostedPlacements = hosted;
+        scheduler.scheduleWithFixedDelay(hosted::evictIdleClients, 1, 1, TimeUnit.MINUTES);
         // 跨 zone 传送（批次 5.4，zone-travel-spec §5.5）：选目标复用同一个 scene-manager 客户端；受理前的在队检查与组队跟随共用成员关系的读口。
         // 两个时限与 63 共用配置键，但装配记录各带各的——226 不依赖跨节点换图是否启用
         ZoneTravel zoneTravel = new ZoneTravel(zoneId, switchTargets, new TravelTeamChecks(teamMemberships::readAsync, logic),
@@ -708,6 +762,11 @@ public class SceneNode implements SmartLifecycle {
                 battleMetrics, SceneClock.SYSTEM, registry.requireId("ScenePetClientPlayer", "NotifyPetListChanged"))
                 .withProgression(attributes, battleProgressionTables)
                 .withMailOutboxService(mailOutboxService);
+        com.game.scene.jianghu.JianghuService jianghuService = jianghuRule == null ? null
+                : new com.game.scene.jianghu.JianghuService(currency, bags, jianghuRule, SceneClock.SYSTEM::epochMillis, metrics);
+        if (jianghuService != null) {
+            settlements.withJianghuService(jianghuService);
+        }
         if (seasonService != null) {
             settlements.withSeasonService(seasonService);
         }
@@ -746,7 +805,9 @@ public class SceneNode implements SmartLifecycle {
                 registry.requireId("BattleClientPlayer", "NotifyBattleEnd"))
                 .withProgressionPush(attributes,
                         registry.requireId("SceneAttributeClientPlayer", "NotifyAttributePanelChanged"),
-                        registry.requireId("ScenePetClientPlayer", "NotifyPetListChanged"));
+                        registry.requireId("ScenePetClientPlayer", "NotifyPetListChanged"))
+                .withJianghuService(jianghuService)
+                .withBattleTerminalReviewer(battleTerminalReviewer);
         if (trialJournalService != null) {
             battle.withTrialJournalService(trialJournalService);
         }
@@ -756,8 +817,8 @@ public class SceneNode implements SmartLifecycle {
         if (seasonService != null) {
             battle.withSeasonService(seasonService);
         }
-        InboxService inbox = new InboxService(InboxConsumers.withBattle(currency, bags, battle), inboxClient, SceneClock.SYSTEM,
-                new InboxService.Settings(settings.inbox().consumerEnabled(), settings.inbox().periodicFetchMinutes()),
+        InboxService inbox = new InboxService(InboxConsumers.production(currency, bags, battle, giftService), inboxClient, SceneClock.SYSTEM,
+                metrics, new InboxService.Settings(settings.inbox().consumerEnabled(), settings.inbox().periodicFetchMinutes()),
                 () -> nodeId, () -> ThreadLocalRandom.current().nextInt(1001));
         // 进场景前的规整：先背包（坏档拒绝进场），再属性、宝宝（同基线加载顺序），最后重建任务索引
         SceneWorld sceneWorld = new SceneWorld(tables, ids, gateLinks, repository, snowflake::nextId,
@@ -777,12 +838,16 @@ public class SceneNode implements SmartLifecycle {
                     InboxService.checkLedgerOnLoad(player);
                     // 战斗结算账本损坏时大声报一次（结算一律延后、备战一律 1006，原样保留；scene-battle-spec §7.12，D24）
                     PlayerBattleService.checkLedgerOnLoad(player);
-                }, snapshots, new RedisPlayerLocations(new PlayerLocationDirectory(redis, redisKeys), zoneId, nodeId, logic), teamFollow,
+                }, snapshots, new RedisPlayerLocations(playerLocations, zoneId, nodeId, logic), teamFollow,
                 crossNode, instances, battle, zoneTravel, inbox,
                 new com.game.scene.world.SceneAdmissionSource(Integer.toUnsignedString(nodeId), instanceId, zoneId));
         inbox.attach(sceneWorld);
-        if (auditOutboxBuffer != null) {
-            sceneWorld.withAuditOutboxBuffer(auditOutboxBuffer);
+        bags.withOnInventorySpaceFreed(inbox::onBagSpaceFreed);
+        if (giftService != null) {
+            giftService.attach(sceneWorld);
+        }
+        if (auditOutbox != null) {
+            sceneWorld.withAuditOutboxBuffer(auditOutbox);
         }
         inboxService = inbox;
         battle.attach(sceneWorld);
@@ -794,7 +859,7 @@ public class SceneNode implements SmartLifecycle {
                 skills.interruptActiveCast(sceneWorld, player, 0);
             }
         });
-        sceneWorld.teamFollowCoordinator().attachSkills(skills);
+        sceneWorld.attachSkills(skills);
         skills.registerActionStateExitHook(SkillService.STATE_TEAM_FOLLOW, (player, reason) -> {
             if (reason == com.game.common.combatai.StateMutexMatrix.StateExitReason.INTERRUPTED) {
                 sceneWorld.teamFollowCoordinator().detach(sceneWorld, player,
@@ -807,7 +872,10 @@ public class SceneNode implements SmartLifecycle {
                 })
                 .withAfkPassService(afkPassService)
                 .withConnectionLostHold(true)
+                .withHostedPlacements(hosted)
                 .withSyncDigests(new com.game.scene.storage.RedisPlayerSyncDigests(redis, redisKeys, logic));
+        AssetWakePublisher assetWakes = new AssetWakePublisher(redis, redisKeys);
+        sceneWorld.withAssetWakes(assetWakes::onEntered, assetWakes::onBattleFreezeCleared);
         if (seasonService != null) {
             sceneWorld.withActiveSeason(seasonService::activeSeasonId);
         }
@@ -833,9 +901,15 @@ public class SceneNode implements SmartLifecycle {
                 (request, drained) -> sceneWorld.drainForTrade(request.request().playerId(), request.ownerEpoch(), drained));
         tradeFreezeRecovery = tradeFreezes;
         tradeFreezes.start(scheduler);
+        int attributePanelPushId = registry.requireId("SceneAttributeClientPlayer", "NotifyAttributePanelChanged");
         assetOps = new AssetOpEndpoint(logic, new AssetOpService(sceneWorld, currency, bags,
                 AssetOpAuth.fromEnvironment(), SceneClock.SYSTEM, metrics, petService::transferCapacity)
-                .withPetRules(petService::isTransferableSpecies, petService::hasNormalPetSlot));
+                .withPetRules(petService::isKnownSpecies, petService::isTransferableSpecies, petService::hasNormalPetSlot)
+                .withOnWornRemoved(player -> {
+                    attributes.equipmentChanged(player);
+                    sceneWorld.sendTo(player, SceneMessageIds.push(attributePanelPushId,
+                            com.game.proto.AttributePanelChangedS2C.newBuilder().setPanel(attributes.buildPanel(player)).build()));
+                }));
         // 资产通道的跨进程提供方：先建好（导出在接受链路之后、发布目录之前）。回写池队列无界，但同时排队的至多是在途上限条
         assetReplyExecutor = new ThreadPoolExecutor(ASSET_REPLY_THREADS, ASSET_REPLY_THREADS, 0L, TimeUnit.MILLISECONDS,
                 new LinkedBlockingQueue<>(), new DefaultThreadFactory("scene-asset-reply", true));
@@ -875,11 +949,19 @@ public class SceneNode implements SmartLifecycle {
         if (travelPassService != null) {
             activityFeature.withTravelPassCatalog(travelPassService, appearanceService, spiritShopService);
         }
+        AttributeFeature attributeFeature = new AttributeFeature(attributes, registry, (owner, player) -> {
+            pets.onOwnerLevelChanged(owner, player);
+            missions.onLevelChanged(player);
+        });
+        var gmCommands = new com.game.scene.admin.SceneGmCommandProvider(() -> sceneWorld,
+                new com.game.common.token.GmPlayerCommandAuth(System.getenv(com.game.common.token.GmPlayerCommandAuth.SECRET_ENV), nodeId,
+                        () -> System.currentTimeMillis() / 1000),
+                runMode.allowsGmCommands(), logic, maintenance, currency, equipment, pets, attributeFeature);
         java.util.List<com.game.scene.world.SceneFeature> features = new java.util.ArrayList<>(List.of(
-                new CurrencyFeature(currency), new AttributeFeature(attributes, registry, call -> {
-                    pets.onOwnerLevelChanged(call);
-                    missions.onLevelChanged(call.player());
-                }), bagFeature, new EquipmentFeature(equipment, equipmentCraft, bagFeature, attributes, registry),
+                new CurrencyFeature(currency), attributeFeature,
+                bagFeature, new EquipmentFeature(equipment, equipmentCraft, bagFeature, attributes, proxyOrderReads, registry),
+                new com.game.scene.equip.EquipLoadoutFeature(new com.game.scene.equip.EquipLoadoutService(equipment, bags, bagFeature,
+                        attributes, petService, seasonService, SceneClock.SYSTEM), attributes, petService, registry),
                 new com.game.scene.battle.BattleResultFeature(),
                 new MissionFeature(missions), activityFeature,
                 new SkillFeature(skills), new com.game.scene.skill.ClassSkillFeature(
@@ -887,8 +969,11 @@ public class SceneNode implements SmartLifecycle {
         if (festivalBeastService != null) {
             features.add(new com.game.scene.festivalbeast.FestivalBeastFeature(festivalBeastService));
         }
+        if (jianghuService != null) {
+            features.add(new com.game.scene.jianghu.JianghuFeature(jianghuService, bagFeature));
+        }
         if (appearanceService != null) {
-            features.add(new com.game.scene.appearance.AppearanceFeature(appearanceService));
+            features.add(new com.game.scene.appearance.AppearanceFeature(appearanceService, giftService));
         }
         if (renameService != null) {
             features.add(new com.game.scene.rename.PlayerRenameFeature(renameService));
@@ -916,7 +1001,7 @@ public class SceneNode implements SmartLifecycle {
             features.add(new com.game.scene.trial.TrialJournalFeature(trialJournalService));
         }
         if (skillCraftService != null) {
-            features.add(new com.game.scene.craft.SkillCraftFeature(skillCraftService, attributes, petService, registry));
+            features.add(new com.game.scene.craft.SkillCraftFeature(skillCraftService, attributes, petService, proxyOrderReads, registry));
         }
         ClientRequestHandler requests = new ClientRequestHandler(sceneWorld, registry, ids, runMode, features)
                 .withHandoffRetryLater(true);
@@ -943,6 +1028,12 @@ public class SceneNode implements SmartLifecycle {
                 sceneWorld.maintainScenes();
                 if (appearanceService != null) {
                     appearanceService.tickExpiries(sceneWorld);
+                }
+                if (giftService != null) {
+                    giftService.tick();
+                }
+                if (renameService != null) {
+                    renameService.tick(sceneWorld);
                 }
                 sceneWorld.sweepConnectionLostHolds();
                 updateChannelReadiness(sceneWorld);
@@ -1020,6 +1111,7 @@ public class SceneNode implements SmartLifecycle {
         }
         craftProxyStallTask = scheduler.scheduleWithFixedDelay(() -> {
             try {
+                postToLogic(craftProxyDirectory::resendUnconfirmedPublishes);
                 java.util.Map<byte[], byte[]> raw = redis.<byte[], byte[]>getMap(proxyStallKey, ByteArrayCodec.INSTANCE).readAllMap();
                 java.util.Map<String, byte[]> snapshot = new java.util.HashMap<>(raw.size());
                 for (var entry : raw.entrySet()) {
@@ -1040,7 +1132,7 @@ public class SceneNode implements SmartLifecycle {
                         hotBucketKeys);
                 java.util.Map<String, String> hotSnapshot = com.game.scene.craft.CraftProxyStallDirectory.parseHot24hLuaReply(hotRaw);
                 postToLogic(() -> {
-                    craftProxyDirectory.applyRemoteSnapshot(snapshot);
+                    craftProxyDirectory.applyRemoteSnapshot(snapshot, sceneWorld.playersSnapshot());
                     craftProxyDirectory.applyRemoteReputationSnapshot(repSnapshot);
                     craftProxyDirectory.applyRemoteHot24hSnapshot(hotSnapshot);
                     for (var online : sceneWorld.playersSnapshot()) {
@@ -1057,7 +1149,7 @@ public class SceneNode implements SmartLifecycle {
         // 归属：接管请求（login → 全部 scene）与续约。都要在接受链路之前就绪：进场的玩家一上来就需要续约、可被接管。
         takeoverSubscriber = new OwnerTakeoverSubscriber(
                 redis.getTopic(redisKeys.ownerTakeoverTopic(), ByteArrayCodec.INSTANCE),
-                (playerId, epoch, keepHeld) -> postToLogic(() -> sceneWorld.onTakeoverRequested(playerId, epoch, keepHeld)));
+                (playerId, epoch) -> postToLogic(() -> sceneWorld.onTakeoverRequested(playerId, epoch)));
         takeoverSubscriber.start();
         leaseRenewer = new OwnerLeaseRenewer(() -> callOnLogic(sceneWorld::ownedPlayers), playerStore, storageExecutor,
                 lost -> postToLogic(() -> sceneWorld.onOwnershipLost(lost)));
@@ -1081,6 +1173,7 @@ public class SceneNode implements SmartLifecycle {
         // 资产通道导出：成功之后才把 rpc 地址写进目录（调用方只从目录找它，guild-economy-spec §4.6 第 6 条）；端口被占 / 缺 GAME_DUBBO_SECRET 拒绝启动
         SceneRpcServer rpc = SceneRpcServer.export(assetProvider, battleProvider, new SceneInboxProvider(() -> inboxService, instanceId, logic).withMaintenance(maintenance),
                 new com.game.scene.team.SceneTeamProvider(() -> sceneWorld, instanceId, logic),
+                new SceneHostedPlacementProvider(() -> sceneWorld, instanceId, logic), gmCommands,
                 props.advertiseHost(), settings.assetRpcPort());
         assetRpc = rpc;
 
@@ -1097,7 +1190,7 @@ public class SceneNode implements SmartLifecycle {
                 .setInboxConsumerEnabled(inbox.consumerEnabled())
                 .setDeploymentBuildId(deploymentBuildId)
                 .build();
-        publisher = new SceneDirectoryPublisher(new NodeDirectory<>(redis, redisKeys, NodeTypes.SCENE, SceneNodeInfo.parser()), info,
+        publisher = new SceneDirectoryPublisher(sceneNodes, info,
                 () -> callOnLogic(() -> {
                     List<SceneEntry> entries = sceneWorld.sceneEntries();
                     approxPlayers.set(entries.stream().mapToInt(SceneEntry::getPlayerCount).sum());
@@ -1241,6 +1334,12 @@ public class SceneNode implements SmartLifecycle {
                 && held != null && held.isValid();
     }
 
+    /** 逻辑线程卡死（30 秒没跑完一拍）：存活探针据此失败，只有换进程能救。 */
+    public boolean logicStalled() {
+        LoopLiveness liveness = logicLiveness;
+        return liveness != null && liveness.stalled();
+    }
+
     /** 逻辑线程快照；镜像、副本与排空中的世界频道不能证明可承接普通登录。 */
     private void updateChannelReadiness(SceneWorld current) {
         hasActiveWorldChannel = current.sceneEntries().stream()
@@ -1363,6 +1462,19 @@ public class SceneNode implements SmartLifecycle {
             }
             return -1;
         }
+    }
+
+    /**
+     * GM 查实体：到逻辑线程上描述一名玩家（任意线程可调，阻塞至多一个逻辑调用超时）；他不在本节点为 null。
+     *
+     * @throws Exception 节点没在运行、逻辑线程没及时应答或描述时出错
+     */
+    public String describePlayer(long playerId, boolean includeValues) throws Exception {
+        SceneWorld w = world;
+        if (!running || w == null) {
+            throw new IllegalStateException("scene node is not running");
+        }
+        return callOnLogic(() -> w.describePlayer(playerId, includeValues));
     }
 
     /** 资产通道的进程内入口（任意线程可调）；节点没启动过为 null。 */
@@ -1553,6 +1665,9 @@ public class SceneNode implements SmartLifecycle {
             guardPool.shutdownNow();
             contentGuardExecutor = null;
         }
+        if (logicLiveness != null) {
+            logicLiveness.close();
+        }
         if (loop != null) {
             loop.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
         }
@@ -1569,6 +1684,11 @@ public class SceneNode implements SmartLifecycle {
             targets.close();
             switchTargets = null;
         }
+        RemoteHostedPlacements hosted = hostedPlacements;
+        if (hosted != null) {
+            hosted.close();
+            hostedPlacements = null;
+        }
         // 回写池在逻辑线程停之后才关：之后不会再有逻辑线程上完成的结局（关闭后迟到的完成由提供方退回到完成线程上直接回写）
         ThreadPoolExecutor replies = assetReplyExecutor;
         if (replies != null) {
@@ -1582,11 +1702,7 @@ public class SceneNode implements SmartLifecycle {
                 Thread.currentThread().interrupt();
             }
         }
-        // 写回之后（逻辑线程已停、不再产生审计记录）才发完审计队列，最后交还发号租约：反过来别的实例可能拿到同一个 worker、发重号
-        AuditPipeline pipeline = auditPipeline;
-        if (pipeline != null) {
-            pipeline.close(props.scene().auditFlushTimeout());
-        }
+        // 逻辑线程已停、不再发号，才交还发号租约：反过来别的实例可能拿到同一个 worker、发重号
         synchronized (guidLock) {
             NodeIdLease guids = guidLease;
             if (guids != null) guids.close();
@@ -1601,7 +1717,7 @@ public class SceneNode implements SmartLifecycle {
     }
 
     /**
-     * 全服发号：占全服范围的号段租约（{@code NodeTypes.SCENE_GUID}），只建一个 {@link LeaseGatedSnowflake}，物品 uuid、资产流水号、快照号
+     * 全服发号：占全服范围的号段租约（{@code NodeTypes.SCENE_GUID}），只建一个 {@link LeaseGatedSnowflake}，物品 uuid、资产流水号、快照号、邮件请求号
      * 共用（两个同 worker 的雪花实例会发出相同的号）。不论审计开不开都要：物品入包离不开它。
      */
     private LeaseGatedSnowflake acquireSceneGuids() {
@@ -1642,21 +1758,26 @@ public class SceneNode implements SmartLifecycle {
     }
 
     /**
-     * 回合制战斗快照的路由（scene-battle-spec §7.11 快照表）：会话号；gate 节点号与实例 id 取链路登记表（恒有值）；scene 节点号 / 实例 / zone 取本节点。
-     * 会话所在链路不在登记表里（不该发生）为 null。逻辑线程上调用。
+     * 回合制战斗快照的路由（scene-battle-spec §7.11 快照表）：会话号；gate 节点号与实例 id 取链路登记表；scene 节点号 / 实例 / zone 取本节点。
+     * 断线托管的玩家没有会话，会话与 gate 三项留空：不拿断开的旧会话顶替，battle 会把推送发给一条不存在的连接；battle 只对
+     * {@code offline_hosted} 的成员接受空 gate 路由。会话所在链路不在登记表里（不该发生）为 null。逻辑线程上调用。
      */
     private BattleRouting battleRouting(GateLinks gateLinks, com.game.scene.world.ScenePlayer player, int zoneId, int nodeId) {
-        GateLinks.Link link = gateLinks.link(player.session().linkId());
+        BattleRouting.Builder route = BattleRouting.newBuilder()
+                .setSceneNodeId(nodeId)
+                .setSceneInstanceId(instanceId)
+                .setZoneId(zoneId);
+        com.game.scene.world.SessionKey session = player.session();
+        if (session == null) {
+            return route.build();
+        }
+        GateLinks.Link link = gateLinks.link(session.linkId());
         if (link == null) {
             return null;
         }
-        return BattleRouting.newBuilder()
-                .setSessionId(player.session().sessionId())
+        return route.setSessionId(session.sessionId())
                 .setGateNodeId(link.gateNodeId())
                 .setGateInstanceId(link.gateInstanceId())
-                .setSceneNodeId(nodeId)
-                .setSceneInstanceId(instanceId)
-                .setZoneId(zoneId)
                 .build();
     }
 
@@ -1673,40 +1794,6 @@ public class SceneNode implements SmartLifecycle {
             }
             return out;
         };
-    }
-
-    /**
-     * 资产审计：建审计管线并核对 topic（号用全服发号）。分区契约不符抛出（拒绝启动）；Kafka 不可达（含地址解析不了）
-     * 时启动线程最多等 {@code game.audit.init-timeout} 后告警并照常启动，后台每 30 秒重试，期间流水完整写兜底日志。关闭审计（{@code game.audit.enabled=false}）时只写本地审计日志。
-     */
-    private AssetAudit startAudit(int zoneId, int nodeId, SceneNodeProperties.SceneSettings settings,
-                                  LeaseGatedSnowflake guids) {
-        if (!audit.enabled()) {
-            log.warn("资产流水未接 Kafka（game.audit.enabled=false），只写本地日志 {}", AssetAudit.LOGGER);
-            return AssetAudit.log();
-        }
-        // client.id = <ns>-scene-audit-z<zone>-n<node>（缺省命名空间下即 game-scene-audit-z<zone>-n<node>）；核对 topic 的 admin 客户端再加 -admin
-        String clientId = kafkaNames.sceneAuditClientId(zoneId, nodeId);
-        int generation = audit.topicGeneration();
-        AuditTopics topics = new AuditTopics(kafkaNames);
-        AuditPipeline pipeline = new AuditPipeline(
-                () -> AuditPipeline.kafkaProducer(audit.bootstrapServers(), clientId, settings.auditMaxBlock()),
-                () -> new KafkaTopicAdmin(audit.bootstrapServers(), clientId + "-admin"),
-                topics.all(generation, audit.minInSyncReplicas()), topics.transactionLog(generation).name(),
-                topics.playerSnapshot(generation).name(), settings.snapshotMaxBytes(), audit.replicationFactor(),
-                audit.initTimeout(), guids,
-                settings.auditQueueCapacity(), metrics);
-        auditPipeline = pipeline;
-        // 第一次核对在启动线程上同步做（分区契约不符才能拒绝启动）；Kafka 不可达时最多等 init-timeout 后照常启动。
-        // 之后每 30 秒一次：没核对通过（或生产者进入致命状态被丢弃）就在审计线程上重试，已通过时立即返回
-        pipeline.verifyNow();
-        scheduler.scheduleWithFixedDelay(pipeline::requestVerify, AUDIT_REVERIFY_SECONDS, AUDIT_REVERIFY_SECONDS,
-                TimeUnit.SECONDS);
-        log.info("资产审计就绪 kafka={} topic 代次={} topic 已核对={}", audit.bootstrapServers(), generation,
-                pipeline.verified());
-        com.game.scene.audit.PlayerAuditOutboxBuffer outbox = new com.game.scene.audit.PlayerAuditOutboxBuffer(pipeline::submitTransaction);
-        auditOutboxBuffer = outbox;
-        return new KafkaAssetAudit(pipeline, SceneClock.SYSTEM, zoneId).withOutboxBuffer(outbox);
     }
 
     private void onIdentitySuspended() {

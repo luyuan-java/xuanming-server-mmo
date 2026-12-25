@@ -32,11 +32,12 @@ class DataPropertiesTest {
         assertThat(DataKafkaNamesGoldenTest.node(KAFKA_NAMES, Map.of()).playerSnapshotGroup()).isEqualTo("game-data-player-snapshot");
         assertThat(p.playerSnapshot().maxPollRecords()).isEqualTo(50);
         assertThat(p.playerSnapshot().insertChunk()).isEqualTo(10);
-        assertThat(p.retention().transactionLog()).isZero();
-        assertThat(p.retention().playerSnapshot()).isZero();
+        assertThat(p.retention().transactionLog()).as("同主仓 defaultAuditTransactionLogDays").isEqualTo(Duration.ofDays(180));
+        assertThat(p.retention().playerSnapshot()).as("同主仓 defaultAuditSnapshotDays").isEqualTo(Duration.ofDays(14));
         assertThat(p.retention().gmSnapshot()).as("Q11：代码缺省永久").isZero();
         assertThat(p.ops().maxWindow()).isEqualTo(Duration.ofDays(7));
         assertThat(p.recall().maxRows()).isEqualTo(10_000);
+        assertThat(p.recall().ingestSlack()).as("长于 scene 缺省存盘周期 300 s").isEqualTo(Duration.ofMinutes(6));
     }
 
     @Test
@@ -56,23 +57,23 @@ class DataPropertiesTest {
                 .as("显式空串也算空白：不当成没配").isInstanceOf(BindException.class);
         assertThatThrownBy(() -> bind(Map.of("game.data.ops.max-window", "0s"))).isInstanceOf(BindException.class);
         assertThatThrownBy(() -> bind(Map.of("game.data.recall.max-rows", "0"))).isInstanceOf(BindException.class);
+        assertThatThrownBy(() -> bind(Map.of("game.data.recall.ingest-slack", "-1s"))).isInstanceOf(BindException.class);
     }
 
     @Test
     void 保留期约束_流水为0或不短于快照且快照非0_GM快照不受约束() {
-        // Q11 推荐的生产值：流水 180 天、上下线快照 90 天、GM / 安全快照永久
         DataProperties p = bind(Map.of("game.data.retention.transaction-log", "180d",
                 "game.data.retention.player-snapshot", "90d"));
         assertThat(p.retention().gmSnapshot()).isZero();
         assertThat(bind(Map.of("game.data.retention.transaction-log", "90d", "game.data.retention.player-snapshot", "90d",
                 "game.data.retention.gm-snapshot", "30d")).retention().gmSnapshot()).isEqualTo(Duration.ofDays(30));
-        assertThat(bind(Map.of("game.data.retention.player-snapshot", "90d")).retention().transactionLog())
-                .as("流水永久保留时快照随便设").isZero();
+        assertThat(bind(Map.of("game.data.retention.transaction-log", "0s", "game.data.retention.player-snapshot", "0s"))
+                .retention().playerSnapshot()).as("流水永久保留时快照随便设").isZero();
 
         assertThatThrownBy(() -> bind(Map.of("game.data.retention.transaction-log", "30d",
                 "game.data.retention.player-snapshot", "90d"))).as("流水比快照短：回档窗口内解释不了差异")
                 .isInstanceOf(BindException.class);
-        assertThatThrownBy(() -> bind(Map.of("game.data.retention.transaction-log", "30d")))
+        assertThatThrownBy(() -> bind(Map.of("game.data.retention.player-snapshot", "0s")))
                 .as("流水有限而快照永久").isInstanceOf(BindException.class);
         assertThatThrownBy(() -> bind(Map.of("game.data.retention.gm-snapshot", "-1s"))).isInstanceOf(BindException.class);
     }

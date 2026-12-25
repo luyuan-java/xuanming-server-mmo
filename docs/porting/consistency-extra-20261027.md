@@ -12,9 +12,9 @@
 | guild.member | 成员和申请的帮会、玩家两端引用 | 缺帮 BLOCK、缺玩家 WARN；不扫永久锁守卫 `guild_player_state` |
 | guild.leader | 名义帮主是本帮 role=3 成员，且本帮恰有一个 role=3 | BLOCK；角色编码取 Java 正式表定义，不把空号 2 当帮主 |
 | guild.capacity | 实际成员数超过该帮 `max_members` | WARN；不硬编码配置上限 |
-| zone.guild_member_home | 正式成员的玩家归属与帮会归属不同 | BLOCK；不将待审批的异区申请当成员 |
-| zone.trade_listing | 活跃挂单 market_zone 为零、缺区或退休区 | BLOCK |
-| zone.trade_listing_home | 活跃挂单 market_zone 与卖家当前归属不同 | WARN；比较当前市场，不比较审计字段 seller_zone_at_listing |
+| zone.guild_member_home | 正式成员的玩家归属与帮会归属不同（都按合服后的最终区比） | WARN：撤销合服会合法地留下这种成员；不将待审批的异区申请当成员 |
+| zone.trade_listing | 活跃挂单 market_zone 为零或缺区（已合走的区是正常状态，2026-12-25） | BLOCK |
+| zone.trade_listing_home | 活跃挂单 market_zone 与卖家当前归属不同（都按合服后的最终区比） | WARN；比较当前市场，不比较审计字段 seller_zone_at_listing |
 | trade.seller | 活跃挂单卖家、收藏记录收藏者缺玩家原件 | WARN；不因历史挂单不存在而把收藏者误判为孤儿 |
 | ops.job_residue | 逐玩家明细缺作业原件；或 SUCCEEDED 作业仍有 PLANNED 明细 | WARN；**只覆盖部分子规则，整项永远保留 UNKNOWN 覆盖缺口** |
 

@@ -23,9 +23,9 @@ import org.apache.dubbo.rpc.RpcException;
  * {@code AccountLoginService/*}、{@code *}……，见 {@link KillSwitch#matchKeys}；方法名区分大小写）。
  *
  * <p>本进程没装开关（{@code game.killswitch.enabled} 没打开）时永远放行。位于调用方鉴权之前（同基线：拦截器在验签之前）。
- * <b>不看 {@code ClientMessageService.handle}</b>：那是 gate 转发客户端消息的通道，客户端方法已在 gate 上按客户端方法全名
- * （{@code /chatpb.ClientPlayerChat/PullChatHistory}）查过一遍；这里再按 {@code ClientMessageService/handle} 查一次，
- * 全局 {@code *} 会把 gate 已按精确规则豁免的客户端方法再拦下来（基线里客户端方法本身就是 gRPC 方法，只查一次）。
+ * gate 转发客户端消息的 {@code ClientMessageService.handle} <b>不按它自己的名字查</b>（全局 {@code *} 会把已按精确规则豁免的客户端方法
+ * 再拦下来），按里面那条客户端方法的全名（{@code /chatpb.ClientPlayerChat/PullChatHistory}）以本进程的身份查：gate 只按 gate 的身份判过，
+ * 点名某类服务或某个实例的规则在这里生效。
  */
 @Activate(group = CommonConstants.PROVIDER, order = -9500)
 public final class KillSwitchProviderFilter implements Filter {
@@ -79,7 +79,7 @@ public final class KillSwitchProviderFilter implements Filter {
         return invoker.invoke(invocation);
     }
 
-    /** gate 转发客户端消息的那一个方法（按客户端方法的关停已在 gate 上做过）。 */
+    /** gate 转发客户端消息的那一个方法。 */
     static boolean isClientForwarding(Invoker<?> invoker, Invocation invocation) {
         return invoker.getInterface() == ClientMessageService.class && "handle".equals(invocation.getMethodName());
     }

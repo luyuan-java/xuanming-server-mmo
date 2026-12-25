@@ -179,7 +179,7 @@ class KafkaBattleResultSinkIntegrationTest {
         try (KafkaTopicAdmin admin = new KafkaTopicAdmin(BOOTSTRAP, "game-it-battle-result-admin")) {
             // 模拟 broker 自动建 topic 建出了别的分区数：先按 2 分区建好（幂等，反复运行不变）
             AuditTopicInitializer.ensure(admin, List.of(new TopicSpec(topic, 2, Map.of())), AuditTopicInitializer.Mode.CREATE_AND_VERIFY,
-                    (short) 1, Duration.ofSeconds(20), BattleResultTopics.GENERATION_ENV);
+                    (short) 1, Duration.ofSeconds(20));
             assertThat(admin.partitionCounts(List.of(topic), Duration.ofSeconds(10))).containsEntry(topic, 2);
         }
         KafkaBattleResultSink mismatched = sink(BOOTSTRAP, MISMATCH_GENERATION, Duration.ofSeconds(20));

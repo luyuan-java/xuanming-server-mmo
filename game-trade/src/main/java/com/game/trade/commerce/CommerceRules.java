@@ -182,6 +182,13 @@ public final class CommerceRules {
     }
     static final String STAGE_OFFICIAL_DELIVER = "official_deliver";
     static final String STAGE_OFFICIAL_REVERSED = "official_reversed";
+    /**
+     * 这张官方订单不交付，由商城退回仍然有效的原款（状态列记 CANCELLED）。和 done / official_reversed 一样是终局：不在到期集合里，
+     * 不算角色的挂起合同，只有付款修订能把它拉回收敛阶段（docs/design/jubaozhai-market.md §15.7.4）。
+     */
+    static final String STAGE_OFFICIAL_REFUND = "official_refund";
+    /** 人工就地结案得出的核销终局（CANCELLED）：付款已被撤销而发放扣不回来。交易不再给结论，回给商城一律 MANUAL，由商城的扣回人工单结。 */
+    static final String STAGE_OFFICIAL_WRITTEN_OFF = "official_written_off";
     static final String OFFICIAL_CREDIT_ROLE = "official_credit";
     static final String OFFICIAL_REVERSE_PREFIX = "official_reverse_";
     static final String OFFICIAL_REGRANT_PREFIX = "official_regrant_";
@@ -265,16 +272,6 @@ public final class CommerceRules {
             && seller.getOpId() == 0;
     }
 
-    /** 人工处置辅助：转人工合同里尚未发出的卖家所得可按被闸压住放过，整单退回时应一并标取代且禁止部分到账合同整单退回。 */
-    static boolean canManualFullRefund(TradeCommerceWorkflowOrBuilder w) {
-        for (var l : w.getLegsList()) {
-            if (l.getStream() == 4 && l.getOutcome() == OUTCOME_PARTIAL) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     static boolean isHeldUnissuedSellerProceeds(TradeCommerceLegOrBuilder l) {
         return l != null && l.getStream() == 4 && l.getOpId() == 0 && l.getSupersededBy().isEmpty()
             && isSellerProceeds(l);
@@ -346,10 +343,18 @@ public final class CommerceRules {
         return w.getWinningBidId();
     }
 
-    /** 按官方合同各腿结局计算买家当前是否持有发放：发放腿(stream=4)到账后持有，扣回腿(stream=3)到账后不持有。 */
-    private static Boolean officialHeldIfSettled(TradeCommerceWorkflow.Builder w) {
+    /** 合同存成这个阶段时，名下的资产指令行就算业务已消费：引擎不会再为它发新腿，每条腿的结局也都记进了 workflow。 */
+    static boolean opsConsumedStage(String stage) {
+        return switch (stage) {
+            case "done", STAGE_OFFICIAL_REVERSED, STAGE_OFFICIAL_REFUND, STAGE_OFFICIAL_WRITTEN_OFF -> true;
+            default -> false;
+        };
+    }
+
+    /** 按官方合同各腿结局计算买家当前是否持有发放：发放腿(stream=4)到账后持有，扣回腿(stream=3)到账后不持有。还有腿没结局回 null。 */
+    static Boolean officialHeld(Iterable<? extends TradeCommerceLegOrBuilder> legs) {
         boolean held = false;
-        for (var l : w.getLegsBuilderList()) {
+        for (var l : legs) {
             if (!l.getSupersededBy().isEmpty()) {
                 continue;
             }
@@ -364,8 +369,8 @@ public final class CommerceRules {
     }
 
     /** 将官方商城合同的发放收敛到最新付款修订号（对齐 Go official_reversal.go planOfficial）。 */
-    static void planOfficial(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w) {
-        Boolean held = officialHeldIfSettled(w);
+    private static void planOfficial(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w, long now) {
+        Boolean held = officialHeld(w.getLegsBuilderList());
         if (held == null) {
             return;
         }
@@ -393,18 +398,43 @@ public final class CommerceRules {
             add(w, role, r.getBuyerPlayerId(), stream, w.getOfficialBundle());
             return;
         }
-        if (OFFICIAL_CREDIT_ROLE.equals(role) && w.getPaymentRevision() == 0) {
-            w.setStage("official_refund");
-            r.setStatus(8);
+        if (entitled) {
+            // 发放或补发被拒：这张订单不交付，由商城退回仍然有效的原款。
+            w.setStage(STAGE_OFFICIAL_REFUND);
+            r.setStatus(CANCELLED);
             return;
         }
-        markManual(r, w, MANUAL_REASON_PAYMENT_REVERSAL, "官方订单付款修订扣回或补发未到账", 0L);
+        // 扣回被拒（已经用掉）：不透支，由人决定再扣一次（reissue）还是就地结案（close-as-is）。
+        markManual(r, w, MANUAL_REASON_PAYMENT_REVERSAL, "扣回腿 " + role + " 没有到账", now);
     }
 
-    /** 官方订单回报商城扣回待办的结论；空串表示合同尚未收敛到当前修订号。 */
-    static String officialReversalState(TradeCommerceRow r, TradeCommerceWorkflow w) {
-        if (r.getStatus() == MANUAL) {
+    /**
+     * 官方订单回报商城交付待办的结论；空串表示还没有结论。交付待办只问「原发放到没到」：发到过的一律 DELIVERED（之后的撤销、补发、退款
+     * 归扣回待办的回执），从没发到的按终局报 REFUND_PENDING 或 VOIDED（付款在交付之前已被撤销）。
+     */
+    static String officialDeliveryState(TradeCommerceRow r, TradeCommerceWorkflow.Builder w) {
+        if (w.getStage().equals(STAGE_OFFICIAL_WRITTEN_OFF) || r.getStatus() == MANUAL) {
             return "MANUAL";
+        }
+        if (r.getStatus() == SETTLED) {
+            return "DELIVERED";
+        }
+        if (r.getStatus() != CANCELLED) {
+            return "";
+        }
+        if (applied(currentLeg(w, OFFICIAL_CREDIT_ROLE))) {
+            return "DELIVERED";
+        }
+        return w.getStage().equals(STAGE_OFFICIAL_REFUND) ? "REFUND_PENDING" : "VOIDED";
+    }
+
+    /** 官方订单回报商城扣回待办的结论；空串表示合同尚未收敛到当前修订号。official_refund 只出现在付款有效（偶数修订号）时。 */
+    static String officialReversalState(TradeCommerceRow r, TradeCommerceWorkflowOrBuilder w) {
+        if (r.getStatus() == MANUAL || w.getStage().equals(STAGE_OFFICIAL_WRITTEN_OFF)) {
+            return "MANUAL";
+        }
+        if (w.getStage().equals(STAGE_OFFICIAL_REFUND) && !w.getPaymentRevoked()) {
+            return "REFUND_PENDING";
         }
         if (r.getStatus() == SETTLED && !w.getPaymentRevoked()) {
             return "DELIVERED";
@@ -452,28 +482,35 @@ public final class CommerceRules {
             }
             if (w.getStage().equals("rmb_deliver")) {
                 transferred(w, "rmb_credit", r.getBuyerPlayerId(), leg(w, "seller_debit"));
-                var credit = leg(w, "rmb_credit");
-                if (done(credit)) {
-                    w.setStage(applied(credit) ? "rmb_receipt" : "rmb_refund");
-                    r.setStatus(applied(credit) ? DELIVERING : 8);
+                var credit = currentLeg(w, "rmb_credit"); // 部分到账由人工补发缺口，看最新的补发腿
+                if (applied(credit)) {
+                    w.setStage("rmb_receipt");
+                    r.setStatus(DELIVERING);
+                } else if (done(credit) && credit.getRole().equals("rmb_credit")) {
+                    w.setStage("rmb_refund");
+                    r.setStatus(8);
+                } else if (done(credit)) { // 买家手里已经有一部分，不能退款
+                    markManual(r, w, MANUAL_REASON_FINAL_CREDIT, "RMB consignment delivery reissue did not arrive", now);
                 }
             }
             if (w.getStage().equals("rmb_return")) {
                 transferred(w, "rmb_return_credit", r.getSellerPlayerId(), leg(w, "seller_debit"));
-                var credit = leg(w, "rmb_return_credit");
-                if (done(credit)) {
-                    w.setStage(applied(credit) ? "rmb_return_receipt" : "manual");
-                    r.setStatus(applied(credit) ? CANCEL_PENDING : MANUAL);
+                var credit = currentLeg(w, "rmb_return_credit");
+                if (applied(credit)) {
+                    w.setStage("rmb_return_receipt");
+                    r.setStatus(CANCEL_PENDING);
+                } else if (done(credit)) {
+                    markManual(r, w, MANUAL_REASON_RMB_RETURN, "RMB consignment return did not arrive", now);
                 }
             }
             return;
         }
         if (w.getStage().equals(STAGE_OFFICIAL_DELIVER)) {
-            planOfficial(r, w);
+            planOfficial(r, w, now);
             return;
         }
         if (r.getKind() == WantedSkillBook.KIND) {
-            WantedSkillBook.plan(r, w);
+            WantedSkillBook.plan(r, w, now);
         }
         if (w.getStage().equals("offer_escrow")) {
             add(w, "seller_debit", r.getSellerPlayerId(), 3, bundle(w.getSellerAssets()));

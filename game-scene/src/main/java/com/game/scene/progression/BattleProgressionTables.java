@@ -64,12 +64,32 @@ public final class BattleProgressionTables {
             throw new IllegalStateException("BattleProgressionReward 表为空");
         }
         for (BattleProgressionRules.ModeRewardRow row : rewardRows) {
+            if (row.outcomeTier() != BattleProgressionRules.OUTCOME_TIER_WIN
+                    && row.outcomeTier() != BattleProgressionRules.OUTCOME_TIER_QUALIFIED_NON_WIN) {
+                throw new IllegalStateException("BattleProgressionReward has an invalid outcome_tier: match_mode="
+                        + row.matchMode() + " outcome_tier=" + row.outcomeTier());
+            }
             if (BattleProgressionRules.isGuildWarMode(row.matchMode()) && row.silverGain() != 0L) {
                 throw new IllegalStateException("BattleProgressionReward 帮战模式银两必须为 0: mode=" + row.matchMode());
             }
         }
+        // 查不到奖励行时结算不报错，只是这一局经验、银两都是 0，玩家白打一场也没人知道，所以缺行在这里就拒绝。
+        for (int mode : BattleProgressionRules.PVP_PROGRESSION_MODES) {
+            requireReward(mode, BattleProgressionRules.OUTCOME_TIER_WIN);
+            requireReward(mode, BattleProgressionRules.OUTCOME_TIER_QUALIFIED_NON_WIN);
+        }
+        for (int mode : BattleProgressionRules.WIN_ONLY_PROGRESSION_MODES) {
+            requireReward(mode, BattleProgressionRules.OUTCOME_TIER_WIN);
+        }
         if (!BattleProgressionRules.validateWeeklySilverRule(weeklySilverRule)) {
             throw new IllegalStateException("BattleProgressionRule(id=1) 无效");
+        }
+    }
+
+    private void requireReward(int matchMode, int outcomeTier) {
+        if (BattleProgressionRules.findModeReward(rewardRows, matchMode, 0, outcomeTier) == null) {
+            throw new IllegalStateException("BattleProgressionReward row missing: match_mode=" + matchMode
+                    + " difficulty=0 outcome_tier=" + outcomeTier);
         }
     }
 

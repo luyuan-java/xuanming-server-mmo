@@ -114,13 +114,7 @@ public final class PlayerPresenceDirectory {
 
     // ------------------------------------------------------------------ 读（任何服务，阻塞）
 
-    /** 玩家此刻是否在游戏里、在哪个 gate；不在线为空。条目损坏按不在线处理（记告警）。 */
-    public Optional<PlayerPresence> find(long playerId) {
-        byte[] raw = redis.<byte[]>getBucket(redisKeys.presence(playerId), ByteArrayCodec.INSTANCE).get();
-        return decode(playerId, raw);
-    }
-
-    /** 批量查（一次往返）；只含在线的玩家。 */
+    /** 批量查玩家此刻在哪个 gate（一次往返）；只含在线的玩家，条目损坏按不在线处理（记告警）。 */
     public Map<Long, PlayerPresence> findAll(Collection<Long> playerIds) {
         if (playerIds.isEmpty()) {
             return Map.of();

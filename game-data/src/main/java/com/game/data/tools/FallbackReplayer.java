@@ -1,5 +1,7 @@
 package com.game.data.tools;
 
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import com.game.data.ops.pb.AuditReplayLineRow;
 import com.game.data.tools.FallbackLines.Malformed;
 import com.game.data.tools.FallbackLines.Parsed;
@@ -22,10 +24,10 @@ import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 
 /**
- * 兜底日志回灌的核心（data-ops-spec §2.4，G9；CLI 外壳是 {@link AuditFallbackReplay}）。逐行、每行一个事务：
+ * 兜底日志回灌的核心（data-ops-spec §2.4，G9；入口是运维接口 {@code POST /admin/audit/replay}）。逐行、每行一个事务：
  *
  * <ol>
- *   <li>{@code audit_replay_line} 里已登记 (文件 SHA-256, 行号) → 跳过（同一文件重复回灌不重复入库）；</li>
+ *   <li>{@code audit_replay_line} 里已登记 → 跳过（重复回灌不重复入库）。文本行的键是 (文件 SHA-256, 行号)，JSON 行的键是 (这条日志自己的摘要, 0)；</li>
  *   <li>定流水号：行里带号（{@code tx_id ≠ 0}）就用原号——与 Kafka 落库路径按主键天然幂等；{@code tx_id = 0}（未核对 / 发不出号 /
  *       队列满）发新号，号取自 {@code NodeTypes.SCENE_GUID} 全服池（与 scene 同池，不会撞号，§2.3）；</li>
  *   <li>库里还没有这个号就插 {@code transaction_log}；</li>
@@ -33,12 +35,14 @@ import java.util.function.LongSupplier;
  * </ol>
  * 登记与入库同一事务：中途崩溃要么都在、要么都不在，重跑从断点继续。发不出新号时立即停（之前的行已各自提交），返回失败。
  *
- * <p>文件按<b>整份内容</b>的 SHA-256 识别：只回灌已轮转、不再写入的文件（还在追加的文件内容变了就是另一个文件，tx_id = 0 的行会被当新行再入一次）。
+ * <p>JSON 行（容器日志）按内容识别，几份导出的时间窗重叠、同一段既有 {@code kubectl logs} 又有 Loki 导出都不会重复入库。文本行没有 Pod 名，
+ * 只能按<b>整份内容</b>的 SHA-256 识别文件：只回灌已轮转、不再写入的文件（还在追加的文件内容变了就是另一个文件，tx_id = 0 的行会被当新行再入一次）。
  * 不是线程安全的（一个实例回灌一个文件）。
  */
 public final class FallbackReplayer {
 
-    /** 回灌结果计数。 */
+    /** 回灌结果计数，也是接口的应答体。 */
+    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     public record Stats(int lines, int transactions, int snapshotsSkipped, int malformed, int inserted, int duplicate,
                         int alreadyReplayed, int newIds, List<String> problems, boolean aborted) {
 
@@ -84,7 +88,7 @@ public final class FallbackReplayer {
         }
     }
 
-    /** 只解析不写库（{@code --dry-run}）。 */
+    /** 只解析不写库。 */
     public static Stats parseOnly(byte[] content) {
         Counter c = new Counter();
         int lineNo = 0;
@@ -113,8 +117,14 @@ public final class FallbackReplayer {
                     continue;
                 }
                 c.transactions++;
-                if (!replayLine(sha, lineNo, tx.row(), c)) {
-                    c.problem("第 " + lineNo + " 行：全服发号租约无效，发不出新流水号，回灌中止（已完成的行不受影响，修复后重跑即可续上）");
+                AuditReplayLineRow.Builder key = AuditReplayLineRow.newBuilder();
+                if (tx.identity() != null) {
+                    key.setFileSha256(tx.identity());
+                } else {
+                    key.setFileSha256(sha).setLineNo(lineNo);
+                }
+                if (!replayLine(key.build(), tx.row(), c)) {
+                    c.problem("line " + lineNo + ": the id lease is not valid, so no new tx id; earlier lines are stored, submit the same log again to continue");
                     return c.stats(true);
                 }
             }
@@ -125,8 +135,7 @@ public final class FallbackReplayer {
     }
 
     /** 回灌一行；发不出新号时返回 false（什么也没写）。 */
-    private boolean replayLine(String sha, int lineNo, TransactionLogRow row, Counter c) throws SQLException {
-        AuditReplayLineRow key = AuditReplayLineRow.newBuilder().setFileSha256(sha).setLineNo(lineNo).build();
+    private boolean replayLine(AuditReplayLineRow key, TransactionLogRow row, Counter c) throws SQLException {
         try {
             if (db.findOneByPk(conn, key).isPresent()) {
                 conn.rollback();
@@ -237,7 +246,7 @@ public final class FallbackReplayer {
             case Snapshot s -> c.snapshotsSkipped++;
             case Malformed m -> {
                 c.malformed++;
-                c.problem("第 " + lineNo + " 行：" + m.why());
+                c.problem("line " + lineNo + ": " + m.why());
             }
             default -> {
             }

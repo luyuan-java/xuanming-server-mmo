@@ -3,8 +3,11 @@ package com.game.match.spectate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import com.game.api.match.MatchBudgets;
+import com.game.common.deadline.Deadline;
 import com.game.match.gather.GatherHooks;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MetricLabels;
@@ -15,10 +18,12 @@ import com.game.match.testing.FakeObserverDialer.Call;
 import com.game.match.testing.FakeObserverDialer.Kind;
 import com.game.match.testing.InMemoryPlacementStore;
 import com.game.match.testing.InMemorySpectateStore;
+import com.game.match.testing.InMemorySpectateTierStore;
 import com.game.match.testing.InMemoryTicketStore;
 import com.game.match.testing.ManualRedisClock;
 import com.game.proto.BattleRouting;
 import com.game.proto.eSpectateVisibility;
+import com.game.proto.match.BattleSpectateChatRole;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -43,7 +48,6 @@ import org.junit.jupiter.api.Test;
 class SpectateGatherHooksTest {
 
     private static final long T0 = ManualRedisClock.DEFAULT_START_MS;
-    private static final String NONCE = "0123456789abcdef";
     private static final long SHORT_BUDGET_MS = 200;
     /** 「没有卡死」的上界：远大于收短后的时限，远小于生产的 3 s × 人数。 */
     private static final long NOT_STUCK_MS = 2_500;
@@ -84,7 +88,7 @@ class SpectateGatherHooksTest {
     private static LocalObserverOperation original(long playerId, long battleId) {
         return LocalObserverOperation.create(placement(battleId, 1), playerId,
                 BattleRouting.newBuilder().setGateNodeId(1).setGateInstanceId("gate-test").setSessionId(7).build(),
-                "观众", java.util.UUID.randomUUID().toString(), T0);
+                "观众", java.util.UUID.randomUUID().toString(), T0, 0L);
     }
 
     private double evictions(String result) {
@@ -173,7 +177,7 @@ class SpectateGatherHooksTest {
     @Test
     void 没在观战的成员_只有开头那一次读标记_没有任何副作用() {
         placements.put(placement(880113, 1));
-        store.putMark(9999, SpectateRules.encodeMark(880113, NONCE)); // 名单之外的人在看：与本次开局无关
+        store.putMark(9999, original(9999, 880113).mark()); // 名单之外的人在看：与本次开局无关
 
         hooks.beforePrepare(List.of(7305L, 7306L));
 
@@ -616,6 +620,54 @@ class SpectateGatherHooksTest {
         assertThatCode(() -> hooks.onStarted(null)).doesNotThrowAnyException();
 
         assertThat(anomalies("publish_failed")).isEqualTo(2.0);
+    }
+
+    // ================================================================ 观战大厅：赛事局标记与散场
+
+    @Test
+    void 赛事正赛一开局就标成赛事局_普通局不标_标不上这一场照样可看() {
+        InMemorySpectateTierStore tiers = new InMemorySpectateTierStore();
+        hooks.withLobby(null, tiers, null);
+        BattlePlacement official = placement(880300, 1).toBuilder().setSpectateFeatured(true).build();
+        BattlePlacement ordinary = placement(880301, 1);
+        BattlePlacement unmarked = placement(880302, 1).toBuilder().setSpectateFeatured(true).build();
+        placements.put(official).put(ordinary).put(unmarked);
+
+        hooks.onStarted(official);
+        hooks.onStarted(ordinary);
+        assertThat(tiers.featured(880300)).isTrue();
+        assertThat(tiers.featured(880301)).isFalse();
+
+        tiers.failing = true;
+        assertThatCode(() -> hooks.onStarted(unmarked)).doesNotThrowAnyException();
+        assertThat(store.isWatchable(880302)).isTrue();
+        assertThat(anomalies("publish_failed")).isZero();
+    }
+
+    @Test
+    void 散场_摘高段排位索引与赛事局标记_交流室封房_摘不掉也不抛() {
+        RankedSpectateIndex ranked = mock(RankedSpectateIndex.class);
+        InMemorySpectateTierStore tiers = new InMemorySpectateTierStore();
+        SpectateChatHub chat = new SpectateChatHub(SpectateChatHub.Config.DEFAULT);
+        hooks.withLobby(ranked, tiers, chat);
+        tiers.setFeatured(880310, true, Deadline.after(1_000));
+        chat.send(880310, 7305, "", BattleSpectateChatRole.BATTLE_SPECTATE_CHAT_ROLE_SPECTATOR, "好局", 60, T0);
+        BattlePlacement live = placement(880311, 1);
+        for (BattlePlacement started : List.of(placement(880310, 1), live)) {
+            placements.put(started);
+            hooks.onStarted(started);
+        }
+
+        hooks.onEnded(880310);
+        assertThat(store.isWatchable(880310)).as("打完的局当场离开列表与随机选场，不等 3780 s").isFalse();
+        assertThat(placements.stored(880310)).isEmpty();
+        assertThat(store.isWatchable(880311)).isTrue();
+        verify(ranked).remove(880310);
+        assertThat(tiers.featured(880310)).isFalse();
+        assertThat(chat.room(880310).closed()).isTrue();
+
+        tiers.failing = true;
+        assertThatCode(() -> hooks.onEnded(880310)).doesNotThrowAnyException();
     }
 
     // ================================================================ 形状

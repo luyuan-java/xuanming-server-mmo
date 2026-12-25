@@ -4,6 +4,7 @@ import com.game.api.proto.SceneEntry;
 import com.game.api.proto.SceneNodeInfo;
 import com.game.api.proto.SelectSwitchTargetRequest;
 import com.game.api.proto.SelectSwitchTargetResponse;
+import com.game.table.SceneErrorTip;
 import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -34,7 +35,8 @@ import org.slf4j.LoggerFactory;
  * <p>契约（同 {@link SceneAssigner}）：
  * <ul>
  *   <li>只做选择：不铸 epoch、不写位置记录、不碰归属；唯一的副作用是软预占（带 TTL、以 player_id 为成员）。</li>
- *   <li>业务拒绝放在 {@code tip_id}（scene 对客户端一律推 3023，这里的码只进日志与指标）；{@link SceneNodeSource} 与预占存储抛出的基础设施异常
+ *   <li>业务拒绝放在 {@code tip_id}（主动选线的三种拒绝见 {@link #channelTip}，scene 原样推给客户端；其余 scene 一律推 3023，
+ *       这里的码只进日志与指标）；{@link SceneNodeSource} 与预占存储抛出的基础设施异常
  *       原样上抛，由 Dubbo 提供方转成调用失败（scene 推 3028）；主动切线的纯读预检失败单独归 CHANNEL_READ_ERROR，
  *       正常业务拒绝（scene 推 3023），所有预检拒绝都发生在预占之前。</li>
  *   <li>无可变状态，线程安全（Dubbo 业务线程并发调用）。</li>
@@ -113,7 +115,7 @@ public final class SwitchTargetSelector {
                 if (channelPick == null) throw new IllegalStateException("主动切线预检未装配");
                 nodes = source.list(zoneId).stream().filter(n -> SceneAssigner.isUsable(n, zoneId)).toList();
                 ClientChannelPick.Verdict verdict = channelPick.check(request, nodes);
-                if (verdict.rejection() != null) return reject(verdict.rejection(), SceneAssigner.TIP_NO_SCENE);
+                if (verdict.rejection() != null) return reject(verdict.rejection(), channelTip(verdict.rejection()));
                 cooldownSeconds = verdict.cooldownSeconds();
             } catch (RuntimeException failure) {
                 log.warn("主动切线预检读取失败，未预占也未写冷却 zone={} player={}: {}", zoneId, playerId, failure.toString());
@@ -204,6 +206,15 @@ public final class SwitchTargetSelector {
                 .setSceneId(choice.scene().getSceneId())
                 .setSceneConfigId(choice.scene().getSceneConfigId())
                 .build());
+    }
+
+    /** 主动选线被拒的原因给玩家看（主仓 world-channel-switch.md §3.3：scene_manager 的 22 / 23 / 24 → 3029 / 3006 / 3030）。 */
+    private static int channelTip(Result rejection) {
+        return switch (rejection) {
+            case CHANNEL_FULL -> SceneErrorTip.scene_error.kEnterSceneSceneFull_VALUE;
+            case CHANNEL_COOLDOWN -> SceneErrorTip.scene_error.kSceneChannelSwitchCooldown_VALUE;
+            default -> SceneErrorTip.scene_error.kSceneChannelUnavailable_VALUE;
+        };
     }
 
     private static Selection reject(Result result, int tipId) {

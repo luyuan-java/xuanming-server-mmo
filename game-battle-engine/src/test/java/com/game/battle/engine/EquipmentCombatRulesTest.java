@@ -56,15 +56,16 @@ class EquipmentCombatRulesTest {
         var defense = CombatAttributes.newBuilder().setResistPoison(10).setResistFreeze(20).setResistSleep(30)
                 .setResistForget(40).setResistConfusion(99).setResistAllAilment(80).build();
         var attack = CombatAttributes.newBuilder().setIgnoreAilmentResist(100).build();
-        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 50)).hasValue(0);
-        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 52)).hasValue(0);
-        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 30)).hasValue(10);
-        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 31)).hasValue(20);
-        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 51)).isEmpty();
-        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 99)).isEmpty();
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 50, 0)).hasValue(0);
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 52, 0)).hasValue(0);
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 30, 0)).hasValue(10);
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 31, 0)).hasValue(20);
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 31, 8)).as("阵法控制抗性与装备抗性相加后一起受忽视抵扣").hasValue(28);
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 51, 8)).isEmpty();
+        assertThat(EquipmentCombatRules.ailmentResistance(defense, attack, 99, 8)).isEmpty();
         var huge = defense.toBuilder().setResistPoison(-1L).setResistAllAilment(100).build();
-        assertThat(EquipmentCombatRules.ailmentResistance(huge, attack, 50)).hasValue(-101L);
-        assertThat(EquipmentCombatRules.ailmentResistance(huge, attack.toBuilder().setIgnoreAilmentResist(-1L).build(), 50)).hasValue(0);
+        assertThat(EquipmentCombatRules.ailmentResistance(huge, attack, 50, 0)).hasValue(-101L);
+        assertThat(EquipmentCombatRules.ailmentResistance(huge, attack.toBuilder().setIgnoreAilmentResist(-1L).build(), 50, 0)).hasValue(0);
     }
 
     @Test

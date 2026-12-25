@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.discovery.battle.BattleRedis;
+import com.game.scene.audit.AuditSnapshotPolicy;
 import com.game.scene.audit.GainAnomalyDetector.Threshold;
 import com.game.scene.storage.HandOffSettings;
 import java.time.Duration;
@@ -29,6 +30,16 @@ class SceneNodePropertiesTest {
         assertThat(s.anomaly().defaults()).isEqualTo(Threshold.DEFAULT);
         assertThat(s.anomaly().currencyThresholds()).isEmpty();
         assertThat(s.anomaly().itemThresholds()).isEmpty();
+    }
+
+    @Test
+    void 进退场审计快照_缺省全开全量_可逐项关与调抽样_超过千分之1000拒启() {
+        assertThat(bind(Map.of()).scene().auditSnapshot()).isEqualTo(AuditSnapshotPolicy.DEFAULT);
+        assertThat(bind(Map.of("game.scene.audit-snapshot.login-enabled", "false",
+                "game.scene.audit-snapshot.sample-rate-permille", "250")).scene().auditSnapshot())
+                .isEqualTo(new AuditSnapshotPolicy(false, true, 250));
+        assertThatThrownBy(() -> bind(Map.of("game.scene.audit-snapshot.sample-rate-permille", "1001")))
+                .isInstanceOf(BindException.class);
     }
 
     @Test
@@ -287,6 +298,15 @@ class SceneNodePropertiesTest {
         assertThat(configured.consumerEnabled()).isTrue();
         assertThat(configured.periodicFetchMinutes()).isEqualTo(30);
         assertThat(configured.url()).isEqualTo("tri://127.0.0.1:20918");
+    }
+
+    @Test
+    void 好友赠礼缺省关_正式配置里也是关的_只能按区显式打开() throws Exception {
+        assertThat(bind(Map.of()).scene().gift().sendEnabled()).isFalse();
+        assertThat(bind(Map.of("game.scene.gift.send-enabled", "true")).scene().gift().sendEnabled()).isTrue();
+        var sources = new org.springframework.boot.env.YamlPropertySourceLoader().load("scene",
+                new org.springframework.core.io.ClassPathResource("application.yaml"));
+        assertThat(sources.getFirst().getProperty("game.scene.gift.send-enabled")).isEqualTo("${GAME_SCENE_GIFT_SEND_ENABLED:false}");
     }
 
 }

@@ -3,14 +3,15 @@ package com.game.api.rpc;
 import com.game.api.asset.IsolatedDubboModule;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collection;
+
 import java.util.HashMap;
-import java.util.HashSet;
+
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -21,18 +22,22 @@ import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.rpc.RpcContext;
+import org.apache.dubbo.rpc.StatusRpcException;
+import org.apache.dubbo.rpc.TriRpcStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 按节点直连的 Dubbo 客户端缓存（{@code SceneAssetOpClients} 的泛化；scene-battle-spec Q20、match-spec §… 的形状）：按目标节点的
+ * 按节点直连的 Dubbo 客户端缓存（基线 {@code scenenode/conn.go} 的 {@code ConnCache}；scene-battle-spec Q20）：按目标节点的
  * (host, port) 缓存编程式 {@link ReferenceConfig}{@code <S>}——直连 {@code tri://host:port}、指定 group、<b>{@code retries = 0}</b>
- * （Dubbo 缺省 failover 会重发；重投由调用方负责）、{@code check = false}。同一地址上换了实例（节点号被新进程接手）就销毁旧引用再建；
- * 节点从目录消失时调用方用 {@link #retainOnly} / {@link #evict} 清掉。
+ * （Dubbo 缺省 failover 会重发；重投由调用方负责）、{@code check = false}。同一地址上换了实例（节点号被新进程接手）就销毁旧引用再建。
+ *
+ * <p><b>没人用的引用</b>：节点滚动一轮就换一批地址，旧引用留着会对没人监听的地址每秒重连一次、只增不减。所以每建一个新地址的引用，
+ * 就顺手回收 {@link #DEFAULT_IDLE_TIMEOUT} 没被取用过的；想更早清掉的调用方用 {@link #evict} / {@link #evictIdle}。
  *
  * <p><b>不阻塞调用线程</b>：建引用时 Dubbo 会同步建连（对端不可达时可达数秒），所以建引用放在本类自己的两条守护线程上做，
  * {@link #call} 只挂回调。Dubbo 模型在第一次建引用时才创建（见 {@link IsolatedDubboModule} 关于缺省框架模型的说明），{@link #close} 时整体销毁。
- * 重连 / 心跳参数同资产通道（{@link #RECONNECT_INTERVAL}）：对端重启后 1 s 级重连，而不是 Dubbo 缺省的 60 s。
+ * 建好之后连接断了 Dubbo 会在后台按 {@link #RECONNECT_INTERVAL} 周期重连，期间的调用立即异常完成（实测不阻塞）。
  * 调用方鉴权（{@code GAME_DUBBO_SECRET} 的调用方 MAC）由 game-api 的 SPI 过滤器自动加上，缺密钥时引用建不起来（那次调用异常完成）。
  *
  * <p>线程安全；{@link #call} 可在任意线程上调（不阻塞）。
@@ -43,7 +48,19 @@ public final class NodeRpcClients<S> implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(NodeRpcClients.class);
 
-    /** 重连间隔与空闲心跳（理由见 {@code SceneAssetOpClients#RECONNECT_INTERVAL}）。 */
+    /**
+     * 连接断了 / 没连上时，Dubbo 在后台重连的间隔，同时也是空闲连接的心跳（HTTP/2 PING）间隔。
+     *
+     * <p>Dubbo 3.3 的 Triple 客户端连接（{@code AbstractNettyConnectionClient}）只在断连（channelInactive / 收到 GOAWAY）<b>1 s 后重连一次</b>；
+     * 这一次（或建引用时的首次建连）没连上，下一次由 {@code ConnectionListener} 排在 {@code reconnectDuration} 之后，而它 =
+     * {@code max(dubbo.application.least-reconnect-duration（缺省 60 s）, heartbeat.timeout / 3（缺省 = heartbeat = 60 s））}。
+     * 引用上的 {@code reconnect} 参数只作用于 dubbo 协议的 {@code HeaderExchangeClient}，对 Triple 无效。于是对端停机超过约 1 s（节点重启、
+     * 网络抖动总是如此）就要整整 60 s 后才连回，这期间对该节点的调用全部传输失败。Linux 上连接被拒立即失败，那一刻对端还没重新监听
+     * 这一次就落空；Windows 上连接被拒要重试 SYN 约 2–3 s，常常拖到对端重新监听而碰巧连上——所以只在 Linux CI 上暴露。
+     *
+     * <p>两个参数都压到 1 s：重连间隔 = 1 s；心跳 1 s → 空闲 1 s 发一个 PING，{@code close.timeout}（缺省 3 × 心跳 = 3 s）内没回 ACK 就断开重连，
+     * 半开连接（对端主机掉线没发 FIN）约 4 s 内发现，而不是缺省的 60 s + 180 s。代价是每条空闲连接每秒一来一回两个 17 字节的帧。
+     */
     public static final Duration RECONNECT_INTERVAL = Duration.ofSeconds(1);
     /** 缺省空闲连接回收阈值（对齐主仓 {@code connection-fanout-subsetting-20261106.md} §3.3：10 分钟）。 */
     public static final Duration DEFAULT_IDLE_TIMEOUT = Duration.ofMinutes(10);
@@ -182,6 +199,16 @@ public final class NodeRpcClients<S> implements AutoCloseable {
                 .orTimeout(timeoutMs + LOCAL_TIMEOUT_GRACE_MS, TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * {@link #call} 的失败是不是对端不认这个调用方（鉴权过滤器或请求签名核不过）。请求没有执行；两边密钥不同或时钟差太大，重试不会自己好。
+     * 提供方要按 {@code RpcException(AUTHORIZATION_EXCEPTION)} 结束，线上才带得了 {@code UNAUTHENTICATED}；
+     * 裸的 {@link SecurityException} 过了线只剩 {@code UNKNOWN}，和对端故障分不开。
+     */
+    public static boolean isUnauthenticated(Throwable failure) {
+        Throwable cause = failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
+        return cause instanceof StatusRpcException refused && refused.getStatus().code == TriRpcStatus.Code.UNAUTHENTICATED;
+    }
+
     private static <S, R> CompletableFuture<R> invoke(S service, Function<S, CompletableFuture<R>> invocation, long timeoutMs) {
         CompletableFuture<R> future;
         // 单次超时走 Dubbo 的调用级附件（只作用于下面这一次调用，调完即清），比引用上的缺省值优先
@@ -202,6 +229,7 @@ public final class NodeRpcClients<S> implements AutoCloseable {
         String address = target.address();
         Entry<S> stale = null;
         Entry<S> entry;
+        List<Entry<S>> idle;
         synchronized (lock) {
             if (closed) {
                 return CompletableFuture.failedFuture(new IllegalStateException(name + " 客户端缓存已关闭"));
@@ -220,8 +248,10 @@ public final class NodeRpcClients<S> implements AutoCloseable {
             }
             entry = new Entry<>(target, new CompletableFuture<>(), now);
             entries.put(address, entry);
+            idle = removeIdle(now, DEFAULT_IDLE_TIMEOUT);
         }
         destroyWhenBuilt(stale);
+        idle.forEach(NodeRpcClients::destroyWhenBuilt);
         Entry<S> created = entry;
         try {
             connector.execute(() -> build(created));
@@ -255,7 +285,11 @@ public final class NodeRpcClients<S> implements AutoCloseable {
         }
     }
 
-    /** 进直连 URL 的重连 / 心跳参数（同 {@code SceneAssetOpClients}）。可变 Map：Dubbo 刷新配置时可能往里写。 */
+    /**
+     * 进直连 URL 的重连 / 心跳参数（见 {@link #RECONNECT_INTERVAL}）。同一地址的连接由 Dubbo 按地址共享、参数取自第一个建它的引用，
+     * 本类所有引用都带同样的参数。{@code heartbeat.timeout} 与 {@code close.timeout} 不设：缺省都是 3 × 心跳，满足 Dubbo「≥ 2 × 心跳」的校验。
+     * 可变 Map：Dubbo 刷新配置时可能往里写。
+     */
     static Map<String, String> reconnectParameters() {
         String millis = Long.toString(RECONNECT_INTERVAL.toMillis());
         Map<String, String> parameters = new HashMap<>();
@@ -294,24 +328,6 @@ public final class NodeRpcClients<S> implements AutoCloseable {
         destroyWhenBuilt(removed);
     }
 
-    /** 只保留这些节点（按地址 + 实例），其余销毁（节点从目录消失 / 换了实例）。 */
-    public void retainOnly(Collection<Target> live) {
-        Set<String> keep = new HashSet<>();
-        for (Target target : live) {
-            keep.add(target.address() + "#" + target.instanceId());
-        }
-        List<Entry<S>> removed = new ArrayList<>();
-        synchronized (lock) {
-            entries.values().removeIf(entry -> {
-                if (keep.contains(entry.target().address() + "#" + entry.target().instanceId())) {
-                    return false;
-                }
-                removed.add(entry);
-                return true;
-            });
-        }
-        removed.forEach(NodeRpcClients::destroyWhenBuilt);
-    }
 
     /**
      * 回收超过 {@code maxIdle} 未被取用的空闲连接（与 {@link #clientAsync} 共用同一把锁，刚取到的连接不会被误回收）。
@@ -323,20 +339,26 @@ public final class NodeRpcClients<S> implements AutoCloseable {
         if (maxIdle.compareTo(referenceTimeout) <= 0) {
             throw new IllegalArgumentException("空闲回收阈值必须大于单次调用超时 maxIdle=" + maxIdle + " timeout=" + referenceTimeout);
         }
-        long thresholdNanos = maxIdle.toNanos();
-        long now = nanoClock.getAsLong();
-        List<Entry<S>> removed = new ArrayList<>();
+        List<Entry<S>> removed;
         synchronized (lock) {
-            entries.values().removeIf(entry -> {
-                if (now - entry.lastUsedNanos() >= thresholdNanos) {
-                    removed.add(entry);
-                    return true;
-                }
-                return false;
-            });
+            removed = removeIdle(nanoClock.getAsLong(), maxIdle);
         }
         removed.forEach(NodeRpcClients::destroyWhenBuilt);
         return removed.size();
+    }
+
+    /** 持 {@link #lock}：摘掉空闲够久的条目，由调用方在锁外销毁。 */
+    private List<Entry<S>> removeIdle(long now, Duration maxIdle) {
+        long thresholdNanos = maxIdle.toNanos();
+        List<Entry<S>> removed = new ArrayList<>();
+        entries.values().removeIf(entry -> {
+            if (now - entry.lastUsedNanos() >= thresholdNanos) {
+                removed.add(entry);
+                return true;
+            }
+            return false;
+        });
+        return removed;
     }
 
     /** 当前缓存的客户端数（含正在建的；指标 / 测试用）。 */

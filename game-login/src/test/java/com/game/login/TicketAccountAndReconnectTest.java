@@ -27,7 +27,7 @@ import org.junit.jupiter.api.Test;
 /**
  * 登录排队收口（2026-11-20 / 2026-11-26）：
  * <ul>
- *   <li>gate 票据账号绑定校验：摘要相符或未绑放行，换账号盗用票据拒绝 {@code kLoginUnknownError}；</li>
+ *   <li>gate 票据账号绑定校验：摘要相符或未绑放行，换账号盗用票据拒绝 {@code kLoginGateTicketAccountMismatch}；</li>
  *   <li>重连 / 顶号免排队跨全角色判定：在线目录 {@code zone_id}（gate_zone_id）权威优先于建角区号，
  *       闭环合服并入角色与本区角色跨区在线，且原 gate 掉线后按 {@link PlayerLocation} 重连租约兜底。</li>
  * </ul>
@@ -52,24 +52,24 @@ class TicketAccountAndReconnectTest {
         AccountLogin login = new AccountLogin(auth, store, tokens, devices);
         ByteString aliceDigest = GateTokenIssuer.ticketAccountDigest("alice");
 
-        // 1. 持 alice 的票登 bob -> 在抢锁之前直接拒绝 kLoginUnknownError
+        // 1. 持 alice 的票登 bob -> 在抢锁之前直接拒绝 kLoginGateTicketAccountMismatch
         SessionContext aliceTicketSession = SessionContext.newBuilder()
                 .setSessionId(101).setGateInstanceId("g-1").setZoneId(1)
                 .setTicketAccountDigest(aliceDigest).build();
         AccountLogin.Outcome rejected = login.loginOnSession(aliceTicketSession,
-                LoginRequest.newBuilder().setAccount("bob").build());
+                LoginRequest.newBuilder().setAccount("bob").build(), () -> false);
         assertThat(rejected.succeeded()).isFalse();
         assertThat(rejected.response().getErrorMessage().getId())
-                .isEqualTo(LoginErrorTip.login_error.kLoginUnknownError_VALUE);
+                .isEqualTo(LoginErrorTip.login_error.kLoginGateTicketAccountMismatch_VALUE);
 
         // 2. 持 alice 的票登 alice -> 放行
         AccountLogin.Outcome ok = login.loginOnSession(aliceTicketSession,
-                LoginRequest.newBuilder().setAccount("alice").build());
+                LoginRequest.newBuilder().setAccount("alice").build(), () -> false);
         assertThat(ok.succeeded()).isTrue();
 
         // 3. 空摘要（匿名/开发免验签）-> 放行
         SessionContext unbound = SessionContext.newBuilder().setSessionId(102).setGateInstanceId("g-1").setZoneId(1).build();
-        assertThat(login.loginOnSession(unbound, LoginRequest.newBuilder().setAccount("bob").build()).succeeded()).isTrue();
+        assertThat(login.loginOnSession(unbound, LoginRequest.newBuilder().setAccount("bob").build(), () -> false).succeeded()).isTrue();
     }
 
     @Test
@@ -88,7 +88,7 @@ class TicketAccountAndReconnectTest {
 
         LoginAccountService svc = new LoginAccountService(
                 mock(AccountLogin.class), mock(RefreshTokenHandler.class), null, store, null, null,
-                ids -> presences, pid -> Optional.ofNullable(locations.get(pid)), Runnable::run);
+                ids -> presences, pid -> Optional.ofNullable(locations.get(pid)), null, null, Runnable::run);
 
         // 1. zone 1：跳过跨区在 zone 2 的 r1，命中第 2 个合服并入角色 r2
         assertThat(svc.findReconnectingPlayer("multi", 1).join()).isEqualTo(1002L);

@@ -1,190 +1,184 @@
 package com.game.scene.audit;
 
+import com.game.audit.proto.PlayerSnapshotRecord;
 import com.game.audit.proto.TransactionLogRecord;
+import com.game.common.id.LeaseGatedSnowflake;
 import com.game.player.store.audit.AuditOutboxEntry;
+import com.game.scene.metrics.SceneMetrics;
+import com.game.scene.metrics.SceneMetrics.AuditDrop;
+import com.game.scene.world.PlayerSave;
+import com.game.scene.world.SceneClock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
+import java.util.OptionalLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 场景服提交绑定审计发件箱暂存器（PARITY 2026-11-06 + 2026-11-12 R13）：
+ * 审计发件箱的场景一侧：资产流水与快照请求先按玩家排队，随这名玩家的下一笔存档交给存储层，在同一个事务里写进
+ * {@code player_audit_outbox}（game-data 再转发到 Kafka）。发件箱里有这条，就等于它描述的改动已经提交。
  * <ul>
- *   <li><b>单一玩家不变量</b>：每条资产流水必须且仅指名一名玩家（{@code from_player} XOR {@code to_player}）；
- *       双玩家或无玩家流水直接拒收并按原因计数（双玩家转移拆成转出/转入两条各自随本方存档提交）；</li>
- *   <li><b>按玩家 8 MiB 暂存上限</b>：单条超过 2 MiB 拒收；超过每人 8 MiB 上限时丢弃最旧记录并计数告警（宁可缺一条，绝不发一条没落库的）；</li>
- *   <li><b>一笔存档带完、不分笔</b>：{@link #captureBatchForSave} 抓取该玩家当前全部到期审计条目（总字节 ≤ 8 MiB，保证含行数据 ≤ 16 MiB），
- *       仅在包含本次改动的存档提交确认（{@link #onSaveCommitted}）后才放行释放；</li>
- *   <li><b>围栏拒绝/夺权/移除丢弃</b>：存盘被围栏拒绝、结果未知、实体移除或失去归属时 {@link #discardPlayer} 丢弃未提交暂存，绝不外发未落库流水。</li>
+ *   <li>{@link #capture} 拷走此刻排着的全部记录，队列不动；那笔存档确认提交后由 {@link #committed} 删掉，失败或结局不明就随下一笔再交，
+ *       重复的由消费端按流水号 / 快照号去重；</li>
+ *   <li>最终存档用 {@link #take}：拷走并清空，此后由最终接管任务持有；</li>
+ *   <li>{@link #discard} 丢掉改动没有落库就作废的记录（失去归属、以库为准接管）。</li>
  * </ul>
+ * 审计不挡玩法：收不下的记录计数并写兜底日志，资产照改。只在场景逻辑线程上用。
  */
 public final class PlayerAuditOutboxBuffer {
 
     private static final Logger log = LoggerFactory.getLogger(PlayerAuditOutboxBuffer.class);
 
-    public static final int MAX_SINGLE_ENTRY_BYTES = AuditOutboxEntry.MAX_SINGLE_ENTRY_BYTES;
-    public static final int MAX_PLAYER_BUFFER_BYTES = AuditOutboxEntry.MAX_BATCH_BYTES;
+    /**
+     * 一名玩家最多排这么多，也是一笔存档最多带走的流水量。一笔带完、不分笔：分开提交的话，前一笔已落库的改动会有一段时间没有流水。
+     * 平时只有一两秒的量，排到上限说明这名玩家的存档很久没有提交，丢最旧的。
+     */
+    static final int MAX_PLAYER_BYTES = 8 * 1024 * 1024;
+    static final int MAX_PLAYER_RECORDS = 65_536;
 
-    public enum DropReason {
-        NO_SINGLE_PLAYER,
-        ENTRY_TOO_LARGE,
-        PLAYER_BUFFER_CAP,
-        OUTBOX_DISABLED
-    }
+    /** 快照里玩法数据之外的字段远小于 1 KiB。 */
+    private static final int MAX_SNAPSHOT_STATE_BYTES = AuditOutboxEntry.MAX_SNAPSHOT_BYTES - 1024;
 
-    private record StagedRecord(long seq, TransactionLogRecord record, int serializedSize) {
+    /** 排着的一条：流水或快照请求，另一个为 null。 */
+    private record Pending(long seq, TransactionLogRecord transaction, PlayerSnapshotRecord snapshotRequest) {
+        int bytes() {
+            return transaction != null ? transaction.getSerializedSize() : snapshotRequest.getSerializedSize();
+        }
     }
 
     private static final class PlayerQueue {
-        final Deque<StagedRecord> entries = new ArrayDeque<>();
-        int totalBytes;
-    }
+        final ArrayDeque<Pending> entries = new ArrayDeque<>();
+        int bytes;
 
-    /** 一笔存档请求随附的不可变审计快照（不分笔，含至多 {@code upToSeq} 的全部待提交流水）。 */
-    public record SaveAuditBatch(long playerId, long upToSeq, List<TransactionLogRecord> records, int totalBytes) {
-        public static final SaveAuditBatch EMPTY = new SaveAuditBatch(0L, 0L, List.of(), 0);
-
-        public boolean isEmpty() {
-            return records.isEmpty();
+        Pending removeFirst() {
+            Pending first = entries.removeFirst();
+            bytes -= first.bytes();
+            return first;
         }
     }
 
-    private final Consumer<TransactionLogRecord> committedSink;
-    private final int maxPlayerBytes;
+    private final LeaseGatedSnowflake ids;
+    private final SceneClock clock;
+    private final SceneMetrics metrics;
+    private final AuditFallbackLog fallback = new AuditFallbackLog();
+    /** 只留非空的队列。 */
     private final Map<Long, PlayerQueue> queues = new HashMap<>();
-    private final Map<DropReason, AtomicLong> drops = new HashMap<>();
-    private long nextSeq;
-    private boolean enabled = true;
+    /** 全节点一条数轴：实例换代之后也不回头，旧存档迟到的确认删不到新记录。 */
+    private long lastSeq;
 
-    public PlayerAuditOutboxBuffer(Consumer<TransactionLogRecord> committedSink) {
-        this(committedSink, MAX_PLAYER_BUFFER_BYTES);
+    public PlayerAuditOutboxBuffer(LeaseGatedSnowflake ids, SceneClock clock, SceneMetrics metrics) {
+        this.ids = ids;
+        this.clock = clock;
+        this.metrics = metrics;
     }
 
-    public PlayerAuditOutboxBuffer(Consumer<TransactionLogRecord> committedSink, int maxPlayerBytes) {
-        this.committedSink = Objects.requireNonNull(committedSink, "committedSink");
-        if (maxPlayerBytes <= 0 || maxPlayerBytes > MAX_PLAYER_BUFFER_BYTES) {
-            throw new IllegalArgumentException("maxPlayerBytes out of range: " + maxPlayerBytes);
-        }
-        this.maxPlayerBytes = maxPlayerBytes;
-        for (DropReason r : DropReason.values()) {
-            drops.put(r, new AtomicLong());
-        }
-    }
-
-    public void setEnabled(boolean enabled) {
-        this.enabled = enabled;
-    }
-
-    public long dropCount(DropReason reason) {
-        return drops.get(reason).get();
-    }
-
-    /** 校验并暂存一条流水；返回 true 表示进入该玩家暂存队列，false 表示被拒收并已计数。 */
-    public boolean stage(TransactionLogRecord record) {
-        if (!enabled) {
-            drops.get(DropReason.OUTBOX_DISABLED).incrementAndGet();
-            return false;
-        }
-        if (record == null) {
-            drops.get(DropReason.NO_SINGLE_PLAYER).incrementAndGet();
-            return false;
-        }
-        long from = record.getFromPlayer();
-        long to = record.getToPlayer();
-        // 单一玩家不变量：恰好只有一侧非 0
+    /** 收一条流水：发号，排进它唯一指名的那名玩家的队列。 */
+    public void stage(TransactionLogRecord.Builder draft) {
+        long from = draft.getFromPlayer();
+        long to = draft.getToPlayer();
+        // 一条流水只能随一名玩家的存档提交；两名玩家之间的转移要记成转出、转入两条
         if ((from == 0L) == (to == 0L)) {
-            drops.get(DropReason.NO_SINGLE_PLAYER).incrementAndGet();
-            log.warn("audit_outbox_rejected reason=no_single_player from={} to={}",
-                    Long.toUnsignedString(from), Long.toUnsignedString(to));
-            return false;
+            drop(new Pending(0L, draft.build(), null), AuditDrop.NO_SINGLE_PLAYER);
+            return;
         }
-        long playerId = from != 0L ? from : to;
-        int size = record.getSerializedSize();
-        if (size <= 0 || size > MAX_SINGLE_ENTRY_BYTES || size > maxPlayerBytes) {
-            drops.get(DropReason.ENTRY_TOO_LARGE).incrementAndGet();
-            log.error("audit_outbox_rejected reason=entry_too_large player={} size={}",
-                    Long.toUnsignedString(playerId), size);
-            return false;
+        OptionalLong txId = ids.tryNext();
+        if (txId.isEmpty()) {
+            drop(new Pending(0L, draft.build(), null), AuditDrop.NO_ID);
+            return;
         }
-        PlayerQueue q = queues.computeIfAbsent(playerId, k -> new PlayerQueue());
-        while (q.totalBytes + size > maxPlayerBytes && !q.entries.isEmpty()) {
-            StagedRecord evicted = q.entries.removeFirst();
-            q.totalBytes -= evicted.serializedSize();
-            drops.get(DropReason.PLAYER_BUFFER_CAP).incrementAndGet();
-            log.error("audit_outbox_evicted_oldest reason=player_buffer_cap player={} evicted_seq={} remaining_bytes={}",
-                    Long.toUnsignedString(playerId), evicted.seq(), q.totalBytes);
+        Pending pending = new Pending(++lastSeq, draft.setTxId(txId.getAsLong()).build(), null);
+        if (pending.bytes() > AuditOutboxEntry.MAX_TRANSACTION_BYTES) {
+            drop(pending, AuditDrop.ENTRY_TOO_LARGE);
+            return;
         }
-        q.entries.addLast(new StagedRecord(++nextSeq, record, size));
-        q.totalBytes += size;
-        return true;
+        push(from != 0L ? from : to, pending);
     }
 
-    /** 抓取该玩家当前全部未提交审计记录随同一笔存档请求发送（不分笔）。 */
-    public SaveAuditBatch captureBatchForSave(long playerId) {
-        PlayerQueue q = queues.get(playerId);
-        if (q == null || q.entries.isEmpty()) {
-            return SaveAuditBatch.EMPTY;
+    /** 请求一份快照（只带玩家、原因、zone）：内容取自带走它的那份存档。 */
+    public void requestSnapshot(PlayerSnapshotRecord.Builder request) {
+        OptionalLong snapshotId = ids.tryNext();
+        if (snapshotId.isEmpty()) {
+            drop(new Pending(0L, null, request.build()), AuditDrop.NO_ID);
+            return;
         }
-        List<TransactionLogRecord> copy = new ArrayList<>(q.entries.size());
-        long lastSeq = 0L;
-        for (StagedRecord s : q.entries) {
-            copy.add(s.record());
-            lastSeq = s.seq();
-        }
-        return new SaveAuditBatch(playerId, lastSeq, List.copyOf(copy), q.totalBytes);
+        push(request.getPlayerId(), new Pending(++lastSeq, null, request.setSnapshotId(snapshotId.getAsLong()).build()));
     }
 
-    /**
-     * 存档已确认提交（或确认快照等价无需再写）时放行并移除至 {@code upToSeq} 的全部暂存流水。
-     * 返回本次放行条数。
-     */
-    public int onSaveCommitted(long playerId, long upToSeq) {
-        PlayerQueue q = queues.get(playerId);
-        if (q == null || q.entries.isEmpty() || upToSeq <= 0L) {
-            return 0;
+    private void push(long playerId, Pending pending) {
+        PlayerQueue queue = queues.computeIfAbsent(playerId, ignored -> new PlayerQueue());
+        while (!queue.entries.isEmpty() && (queue.entries.size() >= MAX_PLAYER_RECORDS
+                || queue.bytes + pending.bytes() > MAX_PLAYER_BYTES)) {
+            drop(queue.removeFirst(), AuditDrop.PLAYER_BUFFER_CAP);
         }
-        int released = 0;
-        while (!q.entries.isEmpty() && q.entries.peekFirst().seq() <= upToSeq) {
-            StagedRecord s = q.entries.removeFirst();
-            q.totalBytes -= s.serializedSize();
-            committedSink.accept(s.record());
-            released++;
+        queue.entries.addLast(pending);
+        queue.bytes += pending.bytes();
+    }
+
+    private void drop(Pending pending, AuditDrop reason) {
+        metrics.auditDropped(reason);
+        if (pending.transaction() != null) {
+            fallback.transaction(pending.transaction(), reason);
+        } else {
+            fallback.snapshot(pending.snapshotRequest(), reason);
         }
-        if (q.entries.isEmpty()) {
+    }
+
+    /** 还有没有没落库的记录。有的话，玩法数据没变也要写一笔。 */
+    public boolean hasPending(long playerId) {
+        return queues.containsKey(playerId);
+    }
+
+    /** 拷出这名玩家排着的全部记录，随 {@code save} 这笔存档交给存储层。 */
+    public SaveAudit capture(PlayerSave save) {
+        PlayerQueue queue = queues.get(save.playerId());
+        if (queue == null) {
+            return SaveAudit.NONE;
+        }
+        List<TransactionLogRecord> transactions = new ArrayList<>(queue.entries.size());
+        List<PlayerSnapshotRecord> snapshotRequests = new ArrayList<>();
+        for (Pending pending : queue.entries) {
+            if (pending.transaction() != null) {
+                transactions.add(pending.transaction());
+            } else if (save.state().getSerializedSize() <= MAX_SNAPSHOT_STATE_BYTES) {
+                snapshotRequests.add(pending.snapshotRequest());
+            } else {
+                // 发件箱一行放不下这份整档：带进去的话这笔存档永远写不成
+                drop(pending, AuditDrop.ENTRY_TOO_LARGE);
+            }
+        }
+        return new SaveAudit(queue.entries.getLast().seq(), clock.epochMillis(), transactions, snapshotRequests);
+    }
+
+    /** 最终存档：拷出并清空。 */
+    public SaveAudit take(PlayerSave save) {
+        SaveAudit audit = capture(save);
+        queues.remove(save.playerId());
+        return audit;
+    }
+
+    /** 带到第 {@code upToSeq} 条的那笔存档已提交：删掉这些记录。 */
+    public void committed(long playerId, long upToSeq) {
+        PlayerQueue queue = queues.get(playerId);
+        if (queue == null) {
+            return;
+        }
+        while (!queue.entries.isEmpty() && queue.entries.getFirst().seq() <= upToSeq) {
+            queue.removeFirst();
+        }
+        if (queue.entries.isEmpty()) {
             queues.remove(playerId);
         }
-        return released;
     }
 
-    /** 当前全部已暂存条目（含无待写快照等价放行用）。 */
-    public int flushAllCommitted(long playerId) {
-        PlayerQueue q = queues.get(playerId);
-        if (q == null || q.entries.isEmpty()) {
-            return 0;
+    /** 这名玩家还没落库的改动作废了：对应的记录一起丢掉。 */
+    public void discard(long playerId) {
+        PlayerQueue queue = queues.remove(playerId);
+        if (queue != null) {
+            log.warn("Discarding audit records whose changes were never committed: player={} records={}",
+                    Long.toUnsignedString(playerId), queue.entries.size());
         }
-        return onSaveCommitted(playerId, q.entries.peekLast().seq());
-    }
-
-    /** 存档被围栏拒绝、实体移除或被夺权时丢弃全部未提交暂存（绝不外发未落库流水）。 */
-    public int discardPlayer(long playerId) {
-        PlayerQueue removed = queues.remove(playerId);
-        return removed == null ? 0 : removed.entries.size();
-    }
-
-    public int pendingCount(long playerId) {
-        PlayerQueue q = queues.get(playerId);
-        return q == null ? 0 : q.entries.size();
-    }
-
-    public int pendingBytes(long playerId) {
-        PlayerQueue q = queues.get(playerId);
-        return q == null ? 0 : q.totalBytes;
     }
 }

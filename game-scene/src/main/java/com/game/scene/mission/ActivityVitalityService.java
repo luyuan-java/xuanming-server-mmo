@@ -166,7 +166,7 @@ public final class ActivityVitalityService {
                     .setThresholdId(threshold.getId())
                     .setRequiredPoints(threshold.getRequiredPoints())
                     .setRewardId(threshold.getRewardId());
-            fillRewardItems(threshold.getRewardId(), shown);
+            shown.addAllItems(rewardItems(tables.reward(threshold.getRewardId())));
             ActivityClaimRecordState claim = findClaim(ledger, rule.getId(), period.startsAtMs(), threshold.getId());
             boolean claimed = claim != null;
             boolean durable = claimed && isDurable(player, claim);
@@ -330,11 +330,9 @@ public final class ActivityVitalityService {
         return true;
     }
 
-    private void fillRewardItems(int rewardId, PlayerActivityVitalityReward.Builder out) {
-        RewardDef reward = tables.reward(rewardId);
-        if (reward.tip() != OK) {
-            return;
-        }
+    /** 奖励的展示行（活跃度档位与活动目录共用），按物品号升序；奖励配置不可用时没有物品。 */
+    List<PlayerActivityRewardItem> rewardItems(RewardDef reward) {
+        List<PlayerActivityRewardItem> out = new ArrayList<>(reward.items().size());
         for (Map.Entry<Integer, Long> entry : reward.items().entrySet()) {
             ItemDisplay display = tables.itemDisplay(entry.getKey());
             PlayerActivityRewardItem.Builder item = PlayerActivityRewardItem.newBuilder()
@@ -343,8 +341,9 @@ public final class ActivityVitalityService {
             if (display != null) {
                 item.setIconKey(display.iconKey());
             }
-            out.addItems(item);
+            out.add(item.build());
         }
+        return out;
     }
 
     private static boolean validLedger(PlayerActivityVitality ledger) {

@@ -112,10 +112,6 @@ public final class SceneManagerSwitchTargets implements RemoteSwitchTargets, Ins
     }
 
     /** 生产装配：直连 {@code url}（如 {@code tri://127.0.0.1:20882}）的 Dubbo 引用，第一次调用时才建。 */
-    public static SceneManagerSwitchTargets dubbo(String url, int zoneId, int nodeId, Executor logic, Duration timeout) {
-        return dubbo(url, zoneId, nodeId, "", () -> 0, logic, timeout);
-    }
-
     public static SceneManagerSwitchTargets dubbo(String url, int zoneId, int nodeId, String instanceId,
             LongSupplier leaseEpoch, Executor logic, Duration timeout) {
         if (url == null || url.isBlank()) {
@@ -390,6 +386,7 @@ public final class SceneManagerSwitchTargets implements RemoteSwitchTargets, Ins
             ref.setUrl(url);
             ref.setRetries(0);
             ref.setCheck(false);
+            ref.setParameters(com.game.api.rpc.DubboReconnectParameters.asMap());
             ref.setTimeout((int) DUBBO_TIMEOUT.toMillis());
             reference = ref;
             SceneDirectoryService service = ref.get();

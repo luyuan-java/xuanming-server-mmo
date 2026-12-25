@@ -56,7 +56,6 @@ public final class PlayerPets {
         public void setCultivationTier(int value) { cultivationTier = value; }
         public int activeEntryPresetSlot() { return activeEntryPresetSlot; }
         public PetEntryPresetState entryPreset(int slotId) { return entryPresets.get(slotId); }
-        public Map<Integer, PetEntryPresetState> entryPresets() { return Collections.unmodifiableMap(entryPresets); }
         public long tierLastRequestId() { return tierLastRequestId; }
         public int tierLastExpectedTier() { return tierLastExpectedTier; }
         public int tierLastResultTier() { return tierLastResultTier; }
@@ -184,10 +183,6 @@ public final class PlayerPets {
 
         public Map<Integer, Long> allocatedView() {
             return Collections.unmodifiableMap(allocated);
-        }
-
-        public void clearAllocated() {
-            allocated.clear();
         }
 
         /** 资质（万分比）；缺键为 0，由调用方按基准 10000 处理。 */
@@ -395,13 +390,9 @@ public final class PlayerPets {
     }
 
     public void putSquadPreset(int slotId, int tag, List<Long> petIds) {
-        PetSquadPresetState.Builder b = PetSquadPresetState.newBuilder()
-                .setSlotId(slotId)
-                .setTag(tag);
-        for (long id : petIds) {
-            b.addPetIds(id);
-        }
-        squadPresets.put(slotId, b.build());
+        // 在原有这一套上改，保留更新版本写的字段
+        squadPresets.put(slotId, squadPresets.getOrDefault(slotId, PetSquadPresetState.getDefaultInstance()).toBuilder()
+                .setSlotId(slotId).setTag(tag).clearPetIds().addAllPetIds(petIds).build());
     }
 
     public void pruneSquadPresets() {
@@ -417,7 +408,7 @@ public final class PlayerPets {
             List<Long> kept = new ArrayList<>();
             java.util.Set<Long> seen = new java.util.HashSet<>();
             for (long pid : src.getPetIdsList()) {
-                if (alive.contains(pid) && seen.add(pid) && kept.size() < 3) {
+                if (alive.contains(pid) && seen.add(pid)) {
                     kept.add(pid);
                 }
             }

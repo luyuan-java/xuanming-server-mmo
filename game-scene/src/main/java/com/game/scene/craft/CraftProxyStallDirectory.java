@@ -3,11 +3,11 @@ package com.game.scene.craft;
 import com.game.player.store.state.PlayerCraftState;
 import com.game.proto.CraftProxyStallInfo;
 import com.game.scene.equip.EquipCraftQualityRules;
-import com.game.scene.equip.EquipmentCraftService;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SwitchPhase;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -28,6 +28,9 @@ import org.slf4j.LoggerFactory;
  * 跨节点/离线名匠代打共享摊位目录与口碑/24h 极品热榜原子账本（场景逻辑线程持有本地镜像，Redis Hash 异步读写）：
  * 宗师开启营业摊位或登录后即同步入共享目录；下线后摊位继续保留，买家可在任意场景节点 24 小时查看并下单，
  * 离线成交的口碑、极品/稀世统计、净银两与新解锁雅号通过原子 Lua HMGET+HDEL 在宗师登录/刷新时单次安全回账（对齐 C++ r2-craft#4）。
+ *
+ * <p>摊位目录是宗师存档的投影（mmorpg {@code docs/design/craft-proxy-offline-and-support-enhance.md} §7、§8）：每次发布都等 Redis 确认，
+ * 没确认的每个刷新周期重发，整表读回后再按本节点在线的宗师实体对账；本地镜像只用来出摊位列表，成交只认 {@link #resolve}。
  */
 public final class CraftProxyStallDirectory {
 
@@ -147,23 +150,17 @@ public final class CraftProxyStallDirectory {
         }
     }
 
-    /** 异步底层存储接口（生产接 Redisson Hash + Lua，单测默认无外部 I/O）。 */
+    /** 异步底层存储接口（生产接 Redisson Hash + Lua）。 */
     public interface BackingStore {
-        BackingStore NOOP = new BackingStore() {
-            @Override
-            public CompletionStage<Void> putAsync(long masterPlayerId, byte[] payload) {
-                return CompletableFuture.completedFuture(null);
-            }
 
-            @Override
-            public CompletionStage<Void> removeAsync(long masterPlayerId) {
-                return CompletableFuture.completedFuture(null);
-            }
-        };
-
+        /** 写下一名宗师的摊位。正常完成 = 存储确认写下；没发出去、结果未知、被拒绝一律异常完成，不许吞掉（没确认的要重发）。 */
         CompletionStage<Void> putAsync(long masterPlayerId, byte[] payload);
 
+        /** 删掉一名宗师的摊位；完成的含义同 {@link #putAsync}。 */
         CompletionStage<Void> removeAsync(long masterPlayerId);
+
+        /** 现读一名宗师的条目；目录里没有他为 null，没读到结论异常完成。 */
+        CompletionStage<byte[]> readAsync(long masterPlayerId);
 
         default CompletionStage<Void> incrReputationAsync(long masterPlayerId, String fieldSuffix, long delta) {
             return CompletableFuture.completedFuture(null);
@@ -178,7 +175,7 @@ public final class CraftProxyStallDirectory {
             return CompletableFuture.completedFuture(null);
         }
 
-        /** 是否挂载远端共享口碑账本（生产 Redis 为 true，本地内存单测 NOOP 为 false）。 */
+        /** 是否挂载远端共享口碑账本（生产 Redis 为 true，本地内存单测为 false）。 */
         default boolean hasRemoteReputationLedger() {
             return false;
         }
@@ -206,11 +203,22 @@ public final class CraftProxyStallDirectory {
         int supreme24h;
     }
 
+    /**
+     * 还没被 Redis 确认的一次目录发布。
+     *
+     * @param token 发布序号：确认只认最新那次，旧发布迟到的确认不摘掉后来的
+     * @param stall 目录里这名宗师该是什么；null = 该删掉
+     */
+    private record UnconfirmedPublish(long token, CraftProxyStallInfo stall) {
+    }
+
     private final BackingStore store;
     private final Executor logic;
     private com.game.scene.world.SceneClock clock = com.game.scene.world.SceneClock.SYSTEM;
     private final Map<Long, CraftProxyStallInfo> stalls = new HashMap<>();
-    private final Map<Long, Long> localMutationSeq = new HashMap<>();
+    private final Map<Long, UnconfirmedPublish> unconfirmedPublishes = new HashMap<>();
+    /** 连续几个刷新周期开头都还有没确认的发布；只用来给日志限频。 */
+    private int unconfirmedRounds;
     private final Map<Long, PendingReputation> pendingReputation = new HashMap<>();
     /** 远端 24h 小时分桶聚合快照（由同槽只读 Lua 汇总当前小时 + 前 23 小时填入）。 */
     private final Map<Long, HotCounters> remoteHot24h = new HashMap<>();
@@ -221,10 +229,6 @@ public final class CraftProxyStallDirectory {
     private LongFunction<ScenePlayer> playerLookup;
     private Consumer<ScenePlayer> onReputationDrained;
     private long nextSeq;
-
-    public CraftProxyStallDirectory() {
-        this(BackingStore.NOOP, Runnable::run);
-    }
 
     public CraftProxyStallDirectory(BackingStore store, Executor logic) {
         this.store = Objects.requireNonNull(store, "store");
@@ -265,7 +269,7 @@ public final class CraftProxyStallDirectory {
         }
         return CraftProxyStallInfo.newBuilder()
                 .setMasterPlayerId(master.playerId())
-                .setMasterName(EquipmentCraftService.playerDisplayName(master))
+                .setMasterName(master.name())
                 .setForgeMasteryTier(forgeTier)
                 .setScrollMasteryTier(scrollTier)
                 .setTopQualityRateBps(EquipCraftQualityRules.forgeTopQualityRateBps(forgeTier))
@@ -275,9 +279,16 @@ public final class CraftProxyStallDirectory {
                 .setProxyOrdersCompleted(craft.getProxyOrdersCompleted())
                 .setSupremeForgedCount(craft.getSupremeForgedCount())
                 .setRareBooksCraftedCount(craft.getRareBooksCraftedCount())
-                .setMasterShowcaseTag(craft.getMasterShowcaseTag())
-                .setEquippedCraftTitleId(craft.getEquippedCraftTitleId())
+                .setMasterShowcaseTag(Integer.compareUnsigned(craft.getMasterShowcaseTag(),
+                        EquipCraftQualityRules.MAX_MASTER_SHOWCASE_TAG) <= 0 ? craft.getMasterShowcaseTag() : 0)
+                .setEquippedCraftTitleId(EquipCraftQualityRules.activeCraftTitleId(craft))
+                .setTeamFreeProxy(craft.getTeamFreeProxy())
                 .build();
+    }
+
+    /** 实体上的摊位此刻算不算数：冻结、交出途中的不算，归属可能已经到了别的节点。 */
+    private static boolean mutable(ScenePlayer player) {
+        return !player.frozen() && player.switchPhase() == SwitchPhase.NONE;
     }
 
     public static boolean isValidStall(CraftProxyStallInfo info) {
@@ -298,15 +309,60 @@ public final class CraftProxyStallDirectory {
         }
         long masterId = player.playerId();
         CraftProxyStallInfo info = buildStallInfo(player);
-        long seq = ++nextSeq;
-        localMutationSeq.put(masterId, seq);
         if (info != null) {
             stalls.put(masterId, info);
-            store.putAsync(masterId, info.toByteArray()).whenComplete((v, err) -> finishLocalMutation(masterId, seq));
         } else {
             stalls.remove(masterId);
-            store.removeAsync(masterId).whenComplete((v, err) -> finishLocalMutation(masterId, seq));
         }
+        publishUntilConfirmed(masterId, info);
+    }
+
+    /**
+     * 记下「目录里这名宗师该是什么」（null = 该删掉）并发出去，Redis 确认写下才摘掉；同一名宗师只留最新的一次。
+     * 丢一次不补，别的节点就一直看不到这次改价、关「同队免费」、收摊。
+     */
+    private void publishUntilConfirmed(long masterId, CraftProxyStallInfo stall) {
+        unconfirmedPublishes.put(masterId, new UnconfirmedPublish(++nextSeq, stall));
+        sendUnconfirmedPublish(masterId);
+    }
+
+    /** 把这名宗师眼下没确认的那次发布发出去；没发出去就留着，等下一个刷新周期。 */
+    private void sendUnconfirmedPublish(long masterId) {
+        UnconfirmedPublish publish = unconfirmedPublishes.get(masterId);
+        CompletionStage<Void> written;
+        try {
+            written = publish.stall() != null
+                    ? store.putAsync(masterId, publish.stall().toByteArray()) : store.removeAsync(masterId);
+        } catch (RuntimeException e) {
+            log.debug("craft_proxy_stall_publish_not_sent master_id={}", Long.toUnsignedString(masterId), e);
+            return;
+        }
+        written.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                log.debug("craft_proxy_stall_publish_failed master_id={}", Long.toUnsignedString(masterId), failure);
+                return;
+            }
+            try {
+                logic.execute(() -> unconfirmedPublishes.remove(masterId, publish));
+            } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                // 节点停服后丢弃迟到回调
+            }
+        });
+    }
+
+    /** 每个刷新周期、读整表之前调：把还没确认的发布重发一遍，宗师已经离开本节点也照发。 */
+    public void resendUnconfirmedPublishes() {
+        if (unconfirmedPublishes.isEmpty()) {
+            unconfirmedRounds = 0;
+            return;
+        }
+        // 连续第二个周期还没确认才记（刚发出、确认还在路上的不算），之后每 12 个周期（一分钟）一行
+        if (++unconfirmedRounds % 12 == 2) {
+            log.warn("metric=craft_proxy_stall_publish_unconfirmed count={}; resending (other nodes keep the old stall terms until it lands)",
+                    unconfirmedPublishes.size());
+        }
+        // 先抄下宗师号：存储可能当场确认并摘掉记录
+        List.copyOf(unconfirmedPublishes.keySet()).forEach(this::sendUnconfirmedPublish);
     }
 
     /**
@@ -335,10 +391,7 @@ public final class CraftProxyStallDirectory {
         // 近 24 小时热榜改走独立 UTC 小时桶（25 小时 TTL），待回账表停写 :24o / :24s。
         stages.add(store.incrHotBucketAsync(utcHour, masterPlayerId, 1, Math.max(0, supremeDelta)));
 
-        if (onlineMaster != null
-                && onlineMaster.playerId() == masterPlayerId
-                && !onlineMaster.frozen()
-                && onlineMaster.switchPhase() == SwitchPhase.NONE) {
+        if (onlineMaster != null && onlineMaster.playerId() == masterPlayerId && mutable(onlineMaster)) {
             applyReputationToPlayer(onlineMaster, 1, supremeDelta, rareDelta, netGold, safeBuyer);
             if (onlineMaster.craft().state().getProxyStallOpen()) {
                 syncPlayer(onlineMaster);
@@ -377,12 +430,11 @@ public final class CraftProxyStallDirectory {
      * <ul>
      *   <li>生产远端 Redis 模式：本地镜像仅作「可能有待回账」提示，发单飞原子 Lua {@link #TAKE_REPUTATION_LUA} 取走并删除；
      *       只按实际取走数额入账并触发 {@code onReputationDrained} 落盘；若宗师离场/冻结或落盘排队异常则原样还回 Redis（对齐 C++ r2-craft#4）。</li>
-     *   <li>本地内存单测（{@code BackingStore.NOOP}）：直接原子摘除本地待回账并同步入账返回 true。</li>
+     *   <li>本地内存单测：直接原子摘除本地待回账并同步入账返回 true。</li>
      * </ul>
      */
     public boolean drainPendingReputation(ScenePlayer player) {
-        if (player == null || player.playerId() == 0L
-                || player.frozen() || player.switchPhase() != SwitchPhase.NONE) {
+        if (player == null || player.playerId() == 0L || !mutable(player)) {
             return false;
         }
         long masterId = player.playerId();
@@ -445,7 +497,7 @@ public final class CraftProxyStallDirectory {
             return;
         }
         ScenePlayer current = playerLookup != null ? playerLookup.apply(masterId) : null;
-        if (current == null || current.frozen() || current.switchPhase() != SwitchPhase.NONE) {
+        if (current == null || !mutable(current)) {
             giveBackReputation(masterId, taken);
             return;
         }
@@ -523,36 +575,67 @@ public final class CraftProxyStallDirectory {
         }
     }
 
-    /** 仅测试：从共享目录直接摘除指定摊位。 */
-    public void removeForTest(long masterPlayerId) {
-        stalls.remove(masterPlayerId);
-        localMutationSeq.remove(masterPlayerId);
+    /** 目录里的一条；没有、解析不了、不合法都是 null（目录确实答了，只是答的不是一份能成交的摊位）。 */
+    private static CraftProxyStallInfo parseStall(byte[] payload) {
+        if (payload == null) {
+            return null;
+        }
+        try {
+            CraftProxyStallInfo stall = CraftProxyStallInfo.parseFrom(payload);
+            return isValidStall(stall) ? stall : null;
+        } catch (InvalidProtocolBufferException damaged) {
+            return null;
+        }
     }
 
-    /** 逻辑线程合并远端 Redis Hash 全量摊位快照，保留尚在途的本节点本地写避免回退。 */
-    public void applyRemoteSnapshot(Map<String, byte[]> rawEntries) {
-        Set<Long> remoteIds = new HashSet<>();
-        if (rawEntries != null) {
-            for (byte[] payload : rawEntries.values()) {
-                if (payload == null || payload.length == 0) {
-                    continue;
-                }
-                try {
-                    CraftProxyStallInfo info = CraftProxyStallInfo.parseFrom(payload);
-                    if (!isValidStall(info)) {
-                        continue;
-                    }
-                    long id = info.getMasterPlayerId();
-                    remoteIds.add(id);
-                    if (!localMutationSeq.containsKey(id)) {
-                        stalls.put(id, info);
-                    }
-                } catch (InvalidProtocolBufferException ignored) {
-                    // 忽略损坏单条，不阻断同区其他宗师摊位刷新
-                }
+    /**
+     * 一次整表读回的落地（逻辑线程）：本节点在线、可写的宗师以实体为准，目录里他的条目和实体此刻的摊位对不上就照实体再发布一次，
+     * 然后整表换掉本地镜像。确认过的写入也会对不上：宗师换节点前后两边的写入到达顺序反了、Redis 主从切换丢了已确认的写入、
+     * 离开的宗师那次迟到的重发盖掉了他在新节点的发布；实体变了却没有发布的字段（改名、自己打出极品）也在这里补上。
+     */
+    public void applyRemoteSnapshot(Map<String, byte[]> rawEntries, Collection<ScenePlayer> onlinePlayers) {
+        Map<Long, CraftProxyStallInfo> directory = new HashMap<>();
+        for (byte[] payload : rawEntries.values()) {
+            CraftProxyStallInfo stall = parseStall(payload);
+            if (stall != null) {
+                directory.put(stall.getMasterPlayerId(), stall);
             }
         }
-        stalls.keySet().removeIf(id -> !remoteIds.contains(id) && !localMutationSeq.containsKey(id));
+        // 还没确认的发布盖在读回来的上面：写与整表读走连接池里不同的连接，先发的写不保证已经在这次读里
+        unconfirmedPublishes.forEach((masterId, publish) -> {
+            if (publish.stall() != null) {
+                directory.put(masterId, publish.stall());
+            } else {
+                directory.remove(masterId);
+            }
+        });
+        int republished = 0;
+        int removed = 0;
+        for (ScenePlayer player : onlinePlayers) {
+            long masterId = player.playerId();
+            CraftProxyStallInfo published = directory.get(masterId);
+            // 绝大多数玩家：没开摊，目录里也没有他
+            if ((published == null && !player.craft().state().getProxyStallOpen()) || !mutable(player)) {
+                continue;
+            }
+            CraftProxyStallInfo live = buildStallInfo(player);
+            if (live != null) {
+                if (!live.equals(published)) {
+                    directory.put(masterId, live);
+                    publishUntilConfirmed(masterId, live);
+                    republished++;
+                }
+            } else if (published != null) {
+                directory.remove(masterId);
+                publishUntilConfirmed(masterId, null);
+                removed++;
+            }
+        }
+        if (republished != 0 || removed != 0) {
+            log.info("metric=craft_proxy_stall_reconciled republished={} removed={}", republished, removed);
+        }
+        stalls.clear();
+        stalls.putAll(directory);
     }
 
     /** 逻辑线程合并远端待回账口碑 Redis Hash（字段格式 {@code <mid>:o/:s/:r/:g/:b}；热榜已独立按小时分桶）。 */
@@ -696,24 +779,65 @@ public final class CraftProxyStallDirectory {
         return merged;
     }
 
-    public CraftProxyStallInfo find(long masterPlayerId) {
-        if (masterPlayerId == 0L) {
-            return null;
-        }
-        CraftProxyStallInfo info = stalls.get(masterPlayerId);
-        return isValidStall(info) ? info : null;
+    /** 现读目录里一名宗师的摊位（可在任意线程完成）；他没有摊位为 null，没读到结论异常完成。挂在别人名下的条目按没有摊位算。 */
+    CompletionStage<CraftProxyStallInfo> readStall(long masterPlayerId) {
+        return store.readAsync(masterPlayerId).thenApply(payload -> {
+            CraftProxyStallInfo stall = parseStall(payload);
+            return stall != null && stall.getMasterPlayerId() == masterPlayerId ? stall : null;
+        });
     }
 
-    public List<CraftProxyStallInfo> listStalls() {
+    /**
+     * 这一单按哪份摊位条款成交（C++ {@code ResolveSharedProxyStall}）。宗师就在本节点时认实体此刻的摊位；不在时只认为这条请求现读的
+     * 目录条目，不认刷新周期一次的本地镜像：镜像里的条款可能是宗师几秒前已经改掉的，按它成交就是替他按旧价、旧的免费开关、已经收掉的
+     * 摊位接单。结果顺带写回镜像：买家被拒之后刷新列表，看到的就是刚认定的那一份。
+     *
+     * @param localMaster 本节点上的宗师，没有为 null
+     * @return null = 摊位此刻不可用；调用方还要核自己那一项（铸器 / 制卷）的档位与手工费
+     */
+    public CraftProxyStallInfo resolve(long buyerId, long masterId, ScenePlayer localMaster, ProxyOrderReads reads) {
+        if (masterId == 0L || masterId == buyerId) {
+            return null;
+        }
+        CraftProxyStallInfo stall;
+        if (localMaster != null) {
+            if (!mutable(localMaster)) {
+                return null;
+            }
+            stall = buildStallInfo(localMaster);
+        } else {
+            ProxyOrderReads.StallAnswer answer = reads.stallAnswer();
+            if (answer == null || answer.masterId() != masterId) {
+                return null;
+            }
+            stall = answer.stall();
+        }
+        if (stall != null) {
+            stalls.put(masterId, stall);
+        } else {
+            stalls.remove(masterId);
+        }
+        return stall;
+    }
+
+    /** 摊位列表：本地镜像并上本节点在线宗师此刻的摊位；「你可以免费」只认为这条请求现读的名单，与下单时的定价一致。 */
+    public List<CraftProxyStallInfo> listStalls(Collection<ScenePlayer> onlinePlayers, ProxyOrderReads reads) {
         long currentUtcHour = utcHourOfMillis(clock.epochMillis());
         pruneExpiredLocalHotBuckets(currentUtcHour);
-        List<CraftProxyStallInfo.Builder> builders = new ArrayList<>();
-        for (CraftProxyStallInfo info : stalls.values()) {
-            if (!isValidStall(info)) {
-                continue;
+        Map<Long, CraftProxyStallInfo> merged = new HashMap<>(stalls);
+        for (ScenePlayer player : onlinePlayers) {
+            CraftProxyStallInfo live = mutable(player) ? buildStallInfo(player) : null;
+            if (live != null) {
+                merged.put(player.playerId(), live);
+            } else {
+                merged.remove(player.playerId());
             }
+        }
+        List<CraftProxyStallInfo.Builder> builders = new ArrayList<>();
+        for (CraftProxyStallInfo info : merged.values()) {
             CraftProxyStallInfo.Builder b = info.toBuilder();
             long masterId = info.getMasterPlayerId();
+            b.setViewerGetsFreeProxy(info.getTeamFreeProxy() && reads.isTeammate(masterId));
             PendingReputation pending = pendingReputation.get(masterId);
             if (pending != null && !pending.isEmpty()) {
                 b.setProxyOrdersCompleted(satAddU32(b.getProxyOrdersCompleted(), pending.orders));
@@ -811,19 +935,6 @@ public final class CraftProxyStallDirectory {
 
     private static int clampU32(long v) {
         return v >= 0xFFFF_FFFFL ? -1 : (int) v;
-    }
-
-    private void finishLocalMutation(long masterId, long seq) {
-        try {
-            logic.execute(() -> {
-                Long current = localMutationSeq.get(masterId);
-                if (current != null && current == seq) {
-                    localMutationSeq.remove(masterId);
-                }
-            });
-        } catch (java.util.concurrent.RejectedExecutionException ignored) {
-            // 节点停服后丢弃迟到回调
-        }
     }
 
     private void finishLocalReputationStages(long masterId, long seq, List<CompletionStage<Void>> stages) {

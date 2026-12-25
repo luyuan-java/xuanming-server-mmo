@@ -18,6 +18,9 @@ import java.util.Map;
  *   <li>和同一 NPC 敌对交手的非 NPC 实体按先后进入最多 {@value #MAX_NPC_HATE_ROSTER} 人的仇恨名单，名单成员两两互相建立交手关注；
  *       给正在打该 NPC 的人回血时治疗者一并加入名单；只对 NPC 推，玩家混战不推。</li>
  * </ul>
+ *
+ * <p>三个登记入口眼下只有用例在调：大世界实时技能（84）只放得到自己身上，场景里又没有 NPC，两版都没有伤害与治疗要登记
+ * （接入条件见 {@code docs/design/architecture.md} §4.9）。每帧的过期检查与离场清理已经接好。
  */
 final class CombatEngagementTracker {
 
@@ -116,6 +119,15 @@ final class CombatEngagementTracker {
                 it.remove();
             }
         }
+    }
+
+    /**
+     * 这名玩家此刻还在不在交手（和别的玩家，或还在某个 NPC 的仇恨名单上）。
+     * shortcut: 逐对查找，实时伤害接上、同时交手的对数多起来以后再按人建索引。
+     */
+    boolean isEngaged(ScenePlayer player) {
+        return engagements.keySet().stream().anyMatch(pair -> pair.first() == player || pair.second() == player)
+                || npcHateRosters.values().stream().anyMatch(roster -> roster.containsKey(player));
     }
 
     int activeEngagementCount() {

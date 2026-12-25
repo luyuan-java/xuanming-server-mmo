@@ -1,4 +1,7 @@
-# 灰度与金丝雀判定 Prometheus 告警规则（对齐主仓 docs/design/release-track-gray-canary.md §2.8）
+# 灰度与金丝雀判定 Prometheus 告警规则（对齐主仓 docs/design/release-track-gray-canary.md §2.8、deploy/k8s/release-track-alerts.yaml）。
+# 一个 gate 进程只属于一条轨道、会话继承它，所以轨道是进程的公共标签 release_track（game-gate / game-scene 的 application.yaml），
+# 指标用 gate 对后端调用的计时器 game.gate.backend.calls（主仓是路由服的转发指标，Java 没有路由服）。
+# namespace / zone / instance 是抓取目标标签（docs/porting/ops-release-spec.md §5.13），进程里不打。
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -10,43 +13,54 @@ spec:
     - name: release-track-canary.rules
       interval: 30s
       rules:
+        - alert: ReleaseTrackZoneMixedTooLong
+          expr: |
+            count by (namespace, zone) (
+              count by (namespace, zone, release_track) (process_uptime_seconds{application=~"game-gate|game-scene"})
+            ) > 1
+          for: 3h
+          labels:
+            severity: warning
+          annotations:
+            summary: "zone {{ $labels.zone }} 的 gate / scene 同时跑着 stable 和 canary 超过 3 小时"
+            description: "一个 zone 只该有一条轨道。换轨时 gate 逐台排空，新旧短时并存是正常的；一直不收敛通常是排空中途停了，或换了轨道却没有排空旧 gate（gate 是 OnDelete，不删 Pod 不会换模板）。"
         - alert: ReleaseTrackCanaryForwardErrorsHigh
           expr: |
             (
-              sum(rate(game_gate_backend_calls_total{release_track="canary",result="error"}[5m]))
-              / clamp_min(sum(rate(game_gate_backend_calls_total{release_track="canary"}[5m])), 1e-9)
+              sum by (namespace) (rate(game_gate_backend_calls_seconds_count{release_track="canary",result="error"}[10m]))
+              / clamp_min(sum by (namespace) (rate(game_gate_backend_calls_seconds_count{release_track="canary"}[10m])), 1e-9)
             )
             >
             (
               2 * (
-                sum(rate(game_gate_backend_calls_total{release_track="stable",result="error"}[5m]))
-                / clamp_min(sum(rate(game_gate_backend_calls_total{release_track="stable"}[5m])), 1e-9)
+                sum by (namespace) (rate(game_gate_backend_calls_seconds_count{release_track="stable",result="error"}[10m]))
+                / clamp_min(sum by (namespace) (rate(game_gate_backend_calls_seconds_count{release_track="stable"}[10m])), 1e-9)
               ) + 0.01
             )
-            and sum(rate(game_gate_backend_calls_total{release_track="canary"}[5m])) > 0.1
+            and sum by (namespace) (rate(game_gate_backend_calls_seconds_count{release_track="canary"}[10m])) > 0.1
           for: 10m
           labels:
             severity: critical
           annotations:
             summary: "金丝雀轨道全局服务请求失败率超标（> 2×stable + 1%）"
-            description: "金丝雀会话连续 10 分钟错误率高于同时段 stable 的 2 倍加 1 个百分点（最低流量 0.1 req/s），立即按 release-track 手册中止金丝雀。"
+            description: "金丝雀会话连续 10 分钟错误率高于同时段 stable 的 2 倍加 1 个百分点（最低流量 0.1 req/s），立即按 docs/ops/kubernetes.md「先拿一个区试新版本」回退这个区。"
         - alert: ReleaseTrackCanaryForwardLatencyHigh
           expr: |
-            histogram_quantile(0.99, sum(rate(game_gate_backend_call_duration_seconds_bucket{release_track="canary"}[5m])) by (le))
+            histogram_quantile(0.99, sum by (namespace, le) (rate(game_gate_backend_calls_seconds_bucket{release_track="canary"}[10m])))
             >
             (
-              histogram_quantile(0.99, sum(rate(game_gate_backend_call_duration_seconds_bucket{release_track="stable"}[5m])) by (le)) * 1.5
+              histogram_quantile(0.99, sum by (namespace, le) (rate(game_gate_backend_calls_seconds_bucket{release_track="stable"}[10m]))) * 1.5
             )
             and
-            histogram_quantile(0.99, sum(rate(game_gate_backend_call_duration_seconds_bucket{release_track="canary"}[5m])) by (le))
+            histogram_quantile(0.99, sum by (namespace, le) (rate(game_gate_backend_calls_seconds_bucket{release_track="canary"}[10m])))
             >
             (
-              histogram_quantile(0.99, sum(rate(game_gate_backend_call_duration_seconds_bucket{release_track="stable"}[5m])) by (le)) + 0.05
+              histogram_quantile(0.99, sum by (namespace, le) (rate(game_gate_backend_calls_seconds_bucket{release_track="stable"}[10m]))) + 0.05
             )
-            and sum(rate(game_gate_backend_call_duration_seconds_count{release_track="canary"}[5m])) > 1.0
+            and sum by (namespace) (rate(game_gate_backend_calls_seconds_count{release_track="canary"}[10m])) > 1
           for: 10m
           labels:
-            severity: warning
+            severity: critical
           annotations:
             summary: "金丝雀轨道全局服务 p99 耗时超标（> max(1.5×stable, stable+50ms)）"
             description: "金丝雀会话连续 10 分钟 p99 延迟高于同时段 stable 的 1.5 倍且至少高 50ms（最低流量 1 req/s），中止扩量并排查退化。"

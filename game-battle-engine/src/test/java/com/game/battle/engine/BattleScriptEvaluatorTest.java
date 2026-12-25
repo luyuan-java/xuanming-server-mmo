@@ -23,6 +23,7 @@ import com.game.proto.eBattleScriptTargetFilter;
 import com.game.proto.eBattleScriptTargetOrder;
 import com.game.proto.eBattleScriptTargetSide;
 import com.game.table.Skillcost_resource;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** 战斗剧本开局复核、怪物技能派生、角色位认领（含手动行动认领）、筛选排序与确定性求值测试（对齐 C++ battle_script_test）。 */
@@ -248,10 +249,9 @@ class BattleScriptEvaluatorTest {
         assertThat(cast.getTargetId()).isEqualTo(secondMonsterId);
     }
 
-    @Test
-    void 剧本不消耗随机数_与无剧本相同行动结果逐字节一致() {
-        MemoryBattleData data = makeData();
-        BattleScript attackFirst = BattleScript.newBuilder()
+    /** 唯一的角色位每回合普攻阵位第一的敌人。 */
+    private static BattleScript attackFirstScript() {
+        return BattleScript.newBuilder()
                 .setScriptId(30)
                 .setSchemaVersion(1)
                 .addRoles(BattleScriptRole.newBuilder()
@@ -264,7 +264,43 @@ class BattleScriptEvaluatorTest {
                                         .setSide(eBattleScriptTargetSide.BATTLE_SCRIPT_TARGET_ENEMY)
                                         .setOrder(eBattleScriptTargetOrder.BATTLE_SCRIPT_ORDER_FORMATION))))
                 .build();
+    }
 
+    // C++ SavedAutoCommandIsNeverOverridden
+    @Test
+    void 存了自动指令的角色每回合照自己的指令出手_剧本不改() {
+        long secondMonsterId = BattleConstants.MONSTER_ACTOR_ID_BASE + 1;
+        CreateBattleRequest req = CreateBattleRequest.newBuilder()
+                .setBattleId(90005L)
+                .setBattleConfigId(DUNGEON_ID)
+                .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
+                .setSeed(999L)
+                .addPlayers(player(4001L, 0, 1, 1000, 1000, 120))
+                .addTeamScripts(BattleTeamScript.newBuilder().setTeamIndex(0).setScript(attackFirstScript()))
+                .build();
+        TurnBattleEngine engine = ((BattleStart.Started) TurnBattleEngine.start(req, makeData())).engine();
+        assertThat(engine.scriptRejections()).isEmpty();
+        assertThat(engine.submitAction(4001L, BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SKILL)
+                .setSkillTableId(FREE_SKILL_ID)
+                .setTargetId(secondMonsterId)
+                .build())).isTrue();
+        assertThat(engine.setActorAuto(4001L, true)).isEqualTo(ActionChecks.SUCCESS);
+        engine.saveAutoCommands(4001L, List.of());
+        engine.resolveCurrentRound();
+
+        assertThat(engine.resolveCurrentRound().getEventsList())
+                .filteredOn(e -> e.getEventType() == eBattleEventType.BATTLE_EVENT_SKILL && e.getSourceId() == 4001L)
+                .singleElement()
+                .satisfies(cast -> {
+                    assertThat(cast.getSkillTableId()).isEqualTo(FREE_SKILL_ID);
+                    assertThat(cast.getTargetId()).isEqualTo(secondMonsterId);
+                });
+    }
+
+    @Test
+    void 剧本不消耗随机数_与无剧本相同行动结果逐字节一致() {
+        MemoryBattleData data = makeData();
         CreateBattleRequest base = CreateBattleRequest.newBuilder()
                 .setBattleId(90004L)
                 .setBattleConfigId(DUNGEON_ID)
@@ -273,7 +309,7 @@ class BattleScriptEvaluatorTest {
                 .addPlayers(player(3001L, 0, 1, 1000, 1000, 100))
                 .build();
         CreateBattleRequest withScript = base.toBuilder()
-                .addTeamScripts(BattleTeamScript.newBuilder().setTeamIndex(0).setScript(attackFirst))
+                .addTeamScripts(BattleTeamScript.newBuilder().setTeamIndex(0).setScript(attackFirstScript()))
                 .build();
 
         TurnBattleEngine plain = ((BattleStart.Started) TurnBattleEngine.start(base, data)).engine();

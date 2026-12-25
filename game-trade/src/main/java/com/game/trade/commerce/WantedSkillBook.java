@@ -2,11 +2,11 @@ package com.game.trade.commerce;
 
 import static com.game.trade.commerce.CommerceRules.*;
 
+import com.game.player.store.state.BagItemState;
+import com.game.player.store.state.SealedSkillBookState;
 import com.game.proto.AssetBundle;
 import com.game.proto.AssetItemInstance;
 import com.game.proto.CurrencyAmount;
-import com.game.proto.ItemComp;
-import com.game.proto.SealedSkillBookData;
 import com.game.proto.common.base.CurrencyType;
 import com.game.proto.trade.CommerceOrderKind;
 import com.game.proto.trade.TradeCommerceLeg;
@@ -22,6 +22,7 @@ import com.game.trade.store.pb.TradeCommerceRow;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 /**
  * 悬赏求书求购单（kind 7，对齐主仓 {@code go/trade/internal/commerce/wanted_skill_book.go}）。
@@ -58,51 +59,28 @@ public final class WantedSkillBook {
     private WantedSkillBook() {
     }
 
-    /** 技能在配表里的展示信息。 */
-    public record SkillInfo(int scrollId, String skillName, String scrollName) {
-    }
-
-    /** 查询一门技能的展示信息及当前是否允许悬赏求书（生产读 ConfigTables，单测可注入内存实现）。 */
+    /**
+     * 查一门技能此刻能不能悬赏求书，能的话回它所属的卷宗，不能回空（对齐 Go {@code WantedSkillCatalog}）。
+     * 生产读 Skill 与 SkillScrollCraft 两张表，单测注入假表；名字不在这里，客户端按编号查自己的表。
+     */
+    @FunctionalInterface
     public interface SkillCatalog {
-        Optional<SkillInfo> lookup(int skillTableId);
-
-        boolean isEligible(int skillTableId);
+        OptionalInt wantedScroll(int skillTableId);
 
         static SkillCatalog fromTables(ConfigTables tables) {
             Objects.requireNonNull(tables, "tables");
-            return new SkillCatalog() {
-                @Override
-                public Optional<SkillInfo> lookup(int skillTableId) {
-                    Optional<SkillTable> skillOpt = tables.skill().find(skillTableId);
-                    if (skillOpt.isEmpty()) {
-                        return Optional.empty();
-                    }
-                    SkillTable skill = skillOpt.get();
-                    String scrollName = tables.skillScrollCraft().find(skill.getScrollId())
-                            .map(SkillScrollCraftTable::getName)
-                            .orElse("");
-                    return Optional.of(new SkillInfo(skill.getScrollId(), skill.getName(), scrollName));
-                }
-
-                @Override
-                public boolean isEligible(int skillTableId) {
-                    Optional<SkillTable> skillOpt = tables.skill().find(skillTableId);
-                    if (skillOpt.isEmpty()) {
-                        return false;
-                    }
-                    SkillTable skill = skillOpt.get();
-                    Optional<SkillScrollCraftTable> scrollOpt = tables.skillScrollCraft().find(skill.getScrollId());
-                    if (scrollOpt.isEmpty()) {
-                        return false;
-                    }
-                    SkillScrollCraftTable scroll = scrollOpt.get();
-                    return skill.getSeasonId() == 0
-                            && skill.getBattleModel() == 1
-                            && skill.getRarityTier() == 0
-                            && scroll.getEnabled() != 0
-                            && scroll.getRarityTier() == 0;
-                }
+            return skillTableId -> {
+                Optional<SkillTable> skill = tables.skill().find(skillTableId);
+                Optional<SkillScrollCraftTable> scroll = skill.flatMap(s -> tables.skillScrollCraft().find(s.getScrollId()));
+                return scroll.isPresent() && eligible(skill.get(), scroll.get())
+                        ? OptionalInt.of(skill.get().getScrollId()) : OptionalInt.empty();
             };
+        }
+
+        /** 与 C++ {@code PlayerCraftSystem::PostWantedOrder} 逐条一致：常规永久技能（非赛季、永久战斗模式、非稀世），所属卷宗开放且不是稀世卷宗。 */
+        private static boolean eligible(SkillTable skill, SkillScrollCraftTable scroll) {
+            return skill.getSeasonId() == 0 && skill.getBattleModel() == 1 && skill.getRarityTier() == 0
+                    && scroll.getEnabled() != 0 && scroll.getRarityTier() == 0;
         }
     }
 
@@ -181,31 +159,31 @@ public final class WantedSkillBook {
         if (instance.getConfigId() != SEALED_SKILL_BOOK_CONFIG_ID || instance.getStackSize() != 1) {
             return false;
         }
-        ItemComp item;
+        // 场景扣出时交回的是存档里那一格（BagItemState），不是客户端契约里的物品消息。
+        BagItemState item;
         try {
-            item = ItemComp.parseFrom(instance.getInstanceProto());
+            item = BagItemState.parseFrom(instance.getInstanceProto());
         } catch (InvalidProtocolBufferException invalid) {
             return false;
         }
-        if (item.getItemId() != instance.getItemUuid()
+        if (item.getItemUuid() != instance.getItemUuid()
                 || item.getConfigId() != SEALED_SKILL_BOOK_CONFIG_ID
-                || item.getSize() != 1
+                || item.getStackSize() != 1
                 || item.getBound()
                 || !item.hasSealedSkillBook()) {
             return false;
         }
-        SealedSkillBookData sealed = item.getSealedSkillBook();
+        SealedSkillBookState sealed = item.getSealedSkillBook();
         if (sealed.getRarityTier() != 0 || sealed.getSkillTableId() != terms.getSkillTableId()) {
             return false;
         }
-        return !terms.getRequireMasterSignature()
-                || (!sealed.getCrafterName().isEmpty() && sealed.getCrafterPlayerId() != 0L);
+        return !terms.getRequireMasterSignature() || sealed.getCrafterPlayerId() != 0L;
     }
 
     /** 推进求购单专属三个阶段（wanted_escrow / wanted_open / wanted_fill）；deliver/return 收尾走通用逻辑。 */
-    static void plan(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w) {
+    static void plan(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w, long now) {
         if (!w.hasWantedSkillBook()) {
-            throw new IllegalStateException("求购单缺少条款");
+            throw new IllegalStateException("wanted order is missing its terms");
         }
         TradeWantedSkillBookTerms terms = w.getWantedSkillBook();
         if (STAGE_ESCROW.equals(w.getStage())) {
@@ -229,16 +207,17 @@ public final class WantedSkillBook {
             return;
         }
         if (STAGE_FILL.equals(w.getStage())) {
-            planFill(r, w, terms);
+            planFill(r, w, terms, now);
         }
     }
 
     private static void planFill(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w,
-                                 TradeWantedSkillBookTerms terms) {
+                                 TradeWantedSkillBookTerms terms, long now) {
         long attempt = w.getQuantityReserved();
         var debit = attemptDebit(w, attempt);
         if (debit == null) {
-            throw new IllegalStateException("求购单第 " + Long.toUnsignedString(attempt) + " 次揭榜缺托管腿");
+            throw new IllegalStateException("wanted order fulfillment attempt " + Long.toUnsignedString(attempt)
+                    + " is missing the escrow leg");
         }
         if (!done(debit)) {
             return;
@@ -256,8 +235,9 @@ public final class WantedSkillBook {
                 return;
             }
             if (!applied(returned)) {
-                w.setStage("manual");
-                r.setStatus(MANUAL);
+                markManual(r, w, MANUAL_REASON_FINAL_CREDIT, "wanted order fulfillment attempt "
+                        + Long.toUnsignedString(attempt) + " delivered a book that does not match the terms, and book return leg "
+                        + returned.getRole() + " did not arrive", now);
                 return;
             }
             reopen(r, w);
@@ -265,7 +245,7 @@ public final class WantedSkillBook {
         }
         var escrow = leg(w, "buyer_debit");
         if (!applied(escrow)) {
-            throw new IllegalStateException("求购单进入揭榜时悬赏银两没有托管");
+            throw new IllegalStateException("wanted order entered fulfillment but the reward gold was not escrowed");
         }
         w.setStage("deliver");
         r.setStatus(DELIVERING);
@@ -309,8 +289,8 @@ public final class WantedSkillBook {
         };
     }
 
-    public static WantedSkillBookOrderView view(TradeCommerceRow r, TradeCommerceWorkflow w,
-                                                long viewerPlayerId, SkillCatalog catalog) {
+    /** 给客户端的视图；技能与卷宗只发编号，名字由客户端查自己的表。 */
+    public static WantedSkillBookOrderView view(TradeCommerceRow r, TradeCommerceWorkflow w, long viewerPlayerId) {
         TradeWantedSkillBookTerms t = w.getWantedSkillBook();
         return WantedSkillBookOrderView.newBuilder()
                 .setOrderId(Long.toUnsignedString(r.getCommerceId()))

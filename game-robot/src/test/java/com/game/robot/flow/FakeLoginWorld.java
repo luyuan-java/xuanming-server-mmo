@@ -15,6 +15,7 @@ import com.game.proto.login.LoginResponse;
 import com.game.robot.client.FakeGate;
 import com.game.robot.client.MessageIds;
 import com.game.table.LoginErrorTip;
+import com.game.table.SceneErrorTip;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,6 +41,8 @@ final class FakeLoginWorld implements FakeGate.Script {
         SCENE_BEFORE_REPLY,
         /** 应答成功，随后推 124（登录期重定向）。 */
         REDIRECT,
+        /** 应答成功，随后推 23 {3023}（受理之后没进成）。 */
+        SCENE_FAILED,
         /** 应答成功，之后什么都不推。 */
         SILENT,
         /** 应答带业务拒绝码 {@link #rejectCode}。 */
@@ -54,7 +57,7 @@ final class FakeLoginWorld implements FakeGate.Script {
 
     volatile OnEnter onEnter = OnEnter.SCENE;
     volatile int rejectCode;
-    /** 前几次 26 回 2005（归属还没让出）。 */
+    /** 前几次 26 回 2005（同一角色的另一次进游戏在途）。 */
     volatile int inProgressFirst;
     /** {@link OnEnter#REDIRECT} 推的 124。 */
     volatile RedirectToGateNotify redirect = RedirectToGateNotify.getDefaultInstance();
@@ -118,6 +121,11 @@ final class FakeLoginWorld implements FakeGate.Script {
                 case REDIRECT -> {
                     session.reply(request, ok);
                     session.push(redirectId, redirect);
+                }
+                case SCENE_FAILED -> {
+                    session.reply(request, ok);
+                    session.push(ids.sendTip(), TipInfoMessage.newBuilder()
+                            .setId(SceneErrorTip.scene_error.kEnterSceneFailed_VALUE).build());
                 }
                 case SILENT -> session.reply(request, ok);
                 case REJECT -> session.reply(request,

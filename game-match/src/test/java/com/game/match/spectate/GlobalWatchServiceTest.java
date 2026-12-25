@@ -99,7 +99,7 @@ class GlobalWatchServiceTest {
         GlobalWatchService.Verdict verdict = service.watch(session(0), request(), budget());
 
         assertThat(verdict.response()).isEqualTo(MatchTips.watchRejected(MatchTip.NO_IDENTITY));
-        assertThat(verdict.response().getErrorMessage().getParameters(0)).as("不是「服务器繁忙」").isEqualTo("缺少玩家身份");
+        assertThat(verdict.response().getErrorMessage().getParametersList()).isEmpty();
         assertThat(verdict.outcome()).isEqualTo(WatchOutcome.INTERNAL);
         verifyNoInteractions(authority);
         verify(store).authority();
@@ -278,7 +278,7 @@ class GlobalWatchServiceTest {
         admissible();
         GlobalWatchRequestRow unselected = GlobalWatchRequestRow.newBuilder().setPlayerId(PLAYER).setRequestId(requestId).build();
         when(authority.begin(any(), any(), any())).thenReturn(new GlobalWatchAuthority.Request(unselected, true));
-        when(store.pickRandom(anyDouble(), any())).thenReturn(new SpectateStore.Pick.Member(Long.toUnsignedString(X), 0L, 0L));
+        when(store.pickRandom(anyDouble(), any(), any())).thenReturn(new SpectateStore.Pick.Member(Long.toUnsignedString(X), 0L, 0L));
         when(authority.select(any(), anyString(), anyLong(), any())).thenReturn(X);
         when(store.read(eq(X), any())).thenReturn(formation(eSpectateVisibility.SPECTATE_VISIBILITY_PRIVATE));
         WatchBattleRequest random = WatchBattleRequest.newBuilder().setRequestId(requestId).build();
@@ -289,6 +289,20 @@ class GlobalWatchServiceTest {
         verify(authority).select(any(), eq(requestId), eq(X), any());
         verify(authority, never()).reserve(any(), anyLong(), anyString(), any());
         assertThat(observers.calls).isEmpty();
+    }
+
+    @Test
+    void 发布轨道_金丝雀战斗服上的对局_稳定会话按不存在拒绝_金丝雀会话照常观战() {
+        admissible();
+        when(authority.active(any(), anyLong(), anyString(), any())).thenReturn(true);
+        SpectateStore.Snapshot open = formation(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC);
+        BattlePlacement canary = ((SpectateStore.Record.Found) open.record()).placement().toBuilder().setCanary(true).build();
+        when(store.read(eq(X), any())).thenReturn(new SpectateStore.Snapshot(true, new SpectateStore.Record.Found(canary), open.redisNowMs()));
+
+        assertThat(service.watch(session(PLAYER), request(), budget()).outcome()).isEqualTo(WatchOutcome.NOT_FOUND);
+        verify(authority, never()).reserve(any(), anyLong(), anyString(), any());
+
+        assertThat(service.watch(session(PLAYER).toBuilder().setReleaseTrack("canary").build(), request(), budget()).outcome()).isEqualTo(WatchOutcome.OK);
     }
 
     @Test

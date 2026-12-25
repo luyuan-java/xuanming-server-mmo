@@ -66,6 +66,18 @@ class FinishAndVoidTest {
     }
 
     @Test
+    void 带原建房操作的活房间_销毁不生效_不论原因() {
+        h.create(h.pve(5010, A).setPlacementOperationId("902df74e-3843-48e0-bd72-05ed824a4f12"));
+        h.clearLog();
+
+        destroy(5010);
+
+        assertThat(h.service().room(5010)).as("只由 match 的持久决定收尾").isNotNull();
+        assertThat(h.trace()).isEmpty();
+        assertThat(h.counter("game.battle.room.ends", "reason", "destroyed")).isZero();
+    }
+
+    @Test
     void 停机作废全部房间_每间一次onRemoved_直连按停机原因关闭() {
         h.create(h.pve(5002, A));
         h.create(h.pve(5003, B));
@@ -103,9 +115,10 @@ class FinishAndVoidTest {
         h.create(h.pve(5005, A).setBattleConfigId(RoomHarness.DUNGEON_TANK));
         FakeLink a = h.connect(5005, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
 
-        h.scheduler.advanceTo(RoomHarness.T0 + 6000);
+        long windowMs = com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS;
+        h.scheduler.advanceTo(RoomHarness.T0 + windowMs);
         assertThat(a.messageIds()).as("旧房间的回合窗口不结算新房间").isEmpty();
-        h.scheduler.advanceTo(RoomHarness.T0 + 9000);
+        h.scheduler.advanceTo(RoomHarness.T0 + 3000 + windowMs);
         assertThat(a.messageIds()).containsExactly(139);
     }
 }

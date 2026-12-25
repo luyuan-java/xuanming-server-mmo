@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.game.audit.PaidTo;
 import com.game.data.admin.AuditQueryController;
+import com.game.data.consume.AuditTopicScalingPolicy;
 import com.game.data.query.TransactionLogQueryService;
 import com.game.data.snapshot.PlayerSnapshotRow;
 import com.game.data.snapshot.PlayerSnapshotSink;
@@ -16,8 +18,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.LongStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -115,14 +119,18 @@ class AuditStoreSqlTest {
     }
 
     @Test
-    void 保留期清理分批删掉更早的行() {
-        sink.insert(List.of(row(1, 100, 0, 1, 1), row(2, 200, 0, 1, 1), row(3, 300, 0, 1, 1), row(4, 400, 0, 1, 1)));
+    void 保留期清理按桶分批删掉更早的行_别的桶不动() {
+        // 1、17、33、49 同在 1 号桶，2 在 2 号桶
+        sink.insert(List.of(row(1, 100, 0, 1, 1), row(17, 200, 0, 1, 1), row(33, 300, 0, 1, 1), row(49, 400, 0, 1, 1),
+                row(2, 100, 0, 1, 1)));
 
-        assertThat(mapper.deleteOlderThan(350, 2)).isEqualTo(2);
-        assertThat(mapper.deleteOlderThan(350, 2)).isEqualTo(1);
-        assertThat(mapper.deleteOlderThan(350, 2)).isZero();
+        assertThat(mapper.oldestExpiredInShard(1, 350)).isEqualTo(100L);
+        assertThat(mapper.deleteOlderThanInShard(1, 350, 2)).isEqualTo(2);
+        assertThat(mapper.deleteOlderThanInShard(1, 350, 2)).isEqualTo(1);
+        assertThat(mapper.deleteOlderThanInShard(1, 350, 2)).isZero();
+        assertThat(mapper.oldestExpiredInShard(1, 350)).as("只剩 400 那行，还没过期").isNull();
         assertThat(mapper.query(TransactionLogQuery.builder().toPlayer(1L).build()))
-                .extracting(TransactionLogEntry::getTxId).containsExactly(4L);
+                .extracting(TransactionLogEntry::getTxId).containsExactly(2L, 49L);
     }
 
     // ------------------------------------------------------------------ 流水筛选（T-Q1 的 SQL 面）
@@ -164,6 +172,22 @@ class AuditStoreSqlTest {
                 .as("半开窗口 [100, 150)").containsExactly(1L, 3L);
     }
 
+    private static TransactionLogRow deduct(long txId, long timeMs, long from, String extra) {
+        return new TransactionLogRow(txId, timeMs, 56, 1, from, 0, 2, -30, 100, 70, 0, 0, 0, 5, extra, 1);
+    }
+
+    @Test
+    void 付给别人的_只挑附加信息带收款玩家的_与玩家和时间窗一起用() {
+        String gift = PaidTo.extra("cosmetic_gift", 8, 30);
+        sink.insert(List.of(deduct(1, 100, 7, gift), deduct(2, 200, 7, "{\"operation\":\"equipment_craft\"}"),
+                deduct(3, 300, 7, gift), deduct(4, 300, 9, gift), deduct(5, 400, 7, "")));
+
+        assertThat(ids(TransactionLogQuery.builder().fromPlayer(7L).window(150, 1000).paidToOthers(true).build()))
+                .containsExactly(3L);
+        assertThat(ids(TransactionLogQuery.builder().fromPlayer(7L).build())).as("不要求时照旧全列")
+                .containsExactly(1L, 2L, 3L, 5L);
+    }
+
     @Test
     void 游标续翻按时间与流水号升序_同毫秒按号_limit加1判截断() {
         sink.insert(List.of(currency(30, 100, 0, 7, 1, 1, 9), currency(10, 100, 0, 7, 1, 1, 9),
@@ -183,6 +207,15 @@ class AuditStoreSqlTest {
         assertThat(third.next()).as("取尽了就没有下一页").isNull();
         assertThat(service.scan(TransactionLogQuery.builder().toPlayer(7L).build(), 2))
                 .as("scan 取满 maxRows + 1 行即停").extracting(TransactionLogEntry::getTxId).containsExactly(10L, 30L, 5L);
+    }
+
+    @Test
+    void 十六个桶都查到_归并后仍按时间升序_取满即止() {
+        sink.insert(LongStream.rangeClosed(1, 16).mapToObj(id -> currency(id, 1000 - id, 0, 7, 1, 1, 9)).toList());
+
+        assertThat(ids(TransactionLogQuery.builder().toPlayer(7L).build()))
+                .containsExactly(LongStream.rangeClosed(1, 16).map(i -> 17 - i).boxed().toArray(Long[]::new));
+        assertThat(ids(TransactionLogQuery.builder().kind(1).currencyType(1).fetch(3).build())).containsExactly(16L, 15L, 14L);
     }
 
     // ------------------------------------------------------------------ 快照
@@ -276,14 +309,30 @@ class AuditStoreSqlTest {
         snapshotMapper.insertDirect(snapshot(6, 1, 100, SnapshotCauses.GM_MANUAL, 1), 100, "ops", "");
         snapshotMapper.insertDirect(snapshot(7, 1, 100, SnapshotCauses.PRE_ROLLBACK, 1), 2_000_000_000_000L, "ops", "");
 
-        assertThat(snapshotMapper.deleteOlderThan(350, SnapshotCauses.ROUTINE_RETENTION, 1))
+        assertThat(purgeSnapshots(350, SnapshotCauses.ROUTINE_RETENTION))
                 .as("CLOCK 落库时刻远晚于 350：上下线快照按 ingested_at 还没过期，一行都不删").isZero();
+        assertThat(purgedUntil(350, SnapshotCauses.ROUTINE_RETENTION)).as("不能删的不算欠着").isEqualTo(350);
         db.jdbc().update("UPDATE player_snapshot SET ingested_at = time_ms WHERE operator = ''");
-        assertThat(snapshotMapper.deleteOlderThan(350, SnapshotCauses.ROUTINE_RETENTION, 1)).isEqualTo(1);
-        assertThat(snapshotMapper.deleteOlderThan(350, SnapshotCauses.ROUTINE_RETENTION, 5)).isEqualTo(1);
-        assertThat(snapshotMapper.deleteOlderThan(350, SnapshotCauses.GM_RETENTION, 5))
+        assertThat(purgedUntil(350, SnapshotCauses.ROUTINE_RETENTION)).isEqualTo(100);
+        assertThat(purgeSnapshots(350, SnapshotCauses.ROUTINE_RETENTION)).isEqualTo(2);
+        assertThat(purgedUntil(350, SnapshotCauses.ROUTINE_RETENTION)).isEqualTo(350);
+        assertThat(purgeSnapshots(350, SnapshotCauses.GM_RETENTION))
                 .as("GM_MANUAL 拍于 100 删；PRE_ROLLBACK 内容早但刚拍，不删").isEqualTo(1);
         assertThat(query.playerSnapshots("1", 0, Long.MAX_VALUE, 10, null, "asc")).extracting(m -> m.get("snapshotId"))
                 .as("PRE_TRADE 与不认识的原因从不清理").containsExactlyInAnyOrder("3", "4", "5", "7");
+    }
+
+    private long purgedUntil(long before, Collection<Integer> causes) {
+        return BucketedRetentionPurger.purgedUntil(before,
+                (shard, cutoff) -> snapshotMapper.oldestExpiredInShard(shard, cutoff, causes));
+    }
+
+    /** 依次清 16 个桶，各一批。 */
+    private int purgeSnapshots(long before, Collection<Integer> causes) {
+        int deleted = 0;
+        for (int shard = 0; shard < AuditTopicScalingPolicy.SHARD_COUNT; shard++) {
+            deleted += snapshotMapper.deleteOlderThanInShard(shard, before, causes, 5);
+        }
+        return deleted;
     }
 }

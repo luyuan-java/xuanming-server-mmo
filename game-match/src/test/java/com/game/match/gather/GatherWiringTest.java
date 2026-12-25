@@ -62,7 +62,7 @@ class GatherWiringTest {
 
         @Bean
         MatchProperties matchProperties() {
-            return new MatchProperties(null, null, null, null, null, null, null, null, FingerprintMode.ENFORCE, 3, null, null, null);
+            return new MatchProperties(null, null, null, null, null, null, null, FingerprintMode.ENFORCE, 3, null, null, null);
         }
 
         @Bean
@@ -169,7 +169,7 @@ class GatherWiringTest {
 
             RequestBattleTicketResponse response = RequestBattleTicketResponse.parseFrom(((MatchMethodHandler.Reply.Body) reply).bytes());
             assertThat(response.getErrorMessage().getId()).isEqualTo(16004);
-            assertThat(response.getErrorMessage().getParameters(0)).isEqualTo("服务器繁忙,请稍后再试");
+            assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         });
     }
 
@@ -189,7 +189,7 @@ class GatherWiringTest {
 
         @Bean
         MatchProperties matchProperties() {
-            return new MatchProperties(null, null, null, TICKET_TTL, READY_TICKET_TTL, null, null, null, FingerprintMode.ENFORCE, 3,
+            return new MatchProperties(null, null, null, TICKET_TTL, READY_TICKET_TTL, null, null, FingerprintMode.ENFORCE, 3,
                     REQUEUE_BACKOFF, null, null);
         }
 

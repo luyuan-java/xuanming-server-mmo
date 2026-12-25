@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.player.store.PlayerStore;
 import com.game.player.store.state.CurrencyState;
+import com.game.player.store.state.InboxDomainCursorState;
+import com.game.player.store.state.InboxLedgerState;
 import com.game.player.store.state.PlayerState;
 import com.game.proto.player_inbox.*;
 import com.game.scene.audit.AssetAudit;
@@ -13,8 +15,10 @@ import com.game.scene.inbox.InboxConsumers;
 import com.game.scene.inbox.InboxService;
 import com.game.scene.inbox.InboxTransport;
 import com.game.scene.metrics.SceneMetrics;
+import com.game.scene.player.Bag;
 import com.game.scene.team.TeamFollow;
 import com.game.scene.testing.*;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,13 +35,17 @@ class InboxServiceLifecycleTest {
     private final FakePlayerRepository repository = new FakePlayerRepository();
     private final Transport transport = new Transport();
     private final AtomicInteger executions = new AtomicInteger();
+    /** 非空 = 执行器什么都不改，直接回它。 */
+    private InboxConsumers.ExecResult forcedResult;
     private final InboxConsumers production = InboxConsumers.gmSanction(new CurrencyService(AssetAudit.log(),
             GainAnomalyDetector.off(), SceneMetrics.noop(), clock));
     private final InboxConsumers counted = InboxConsumers.of(Map.of(BLOCK, (player, payload) -> {
         executions.incrementAndGet();
-        return production.executor(BLOCK.getNumber(), DOMAIN).execute(player, payload);
+        return forcedResult != null ? forcedResult : production.executor(BLOCK.getNumber(), DOMAIN).execute(player, payload);
     }));
-    private final InboxService inbox = new InboxService(counted, transport, clock, new InboxService.Settings(true, 30), () -> 9, () -> 500);
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    private final InboxService inbox = new InboxService(counted, transport, clock, new SceneMetrics(meters),
+            new InboxService.Settings(true, 30), () -> 9, () -> 500);
     private final SceneWorld world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, new RecordingSink(), repository,
             new AtomicLong(9000)::incrementAndGet, clock, SceneMetrics.noop(), InboxService::checkLedgerOnLoad,
             PlayerSnapshots.NONE, PlayerLocations.NONE, TeamFollow.NONE, CrossNodeSwitch.DISABLED, SceneInstances.DISABLED,
@@ -59,6 +67,18 @@ class InboxServiceLifecycleTest {
     }
 
     private Fetch fetch() { inbox.tick(); return transport.fetches.getLast(); }
+
+    private double events(String event) {
+        return meters.get("game.scene.inbox.events").tag("event", event).counter().count();
+    }
+
+    private double haltedDomains(String reason) {
+        return meters.get("game.scene.inbox.halted.player.domains").tag("reason", reason).gauge().value();
+    }
+
+    private static double gauge(SimpleMeterRegistry registry, String name) {
+        return registry.get(name).gauge().value();
+    }
 
     @Test
     void 实际执行后必须等SAVED_失败和纯时间流逝都不能确认() {
@@ -86,6 +106,7 @@ class InboxServiceLifecycleTest {
         fetch().reply(item());
         var pendingProgress = repository.takeProgress();
         world.onPlayerLeave(1, SceneWorldTest.leave(11, 7));
+        assertThat(meters.get("game.scene.inbox.leave.ack").tag("result", "not_durable").counter().count()).isEqualTo(1);
         var finalSave = repository.takeFinalRegistration();
         finalSave.complete(new PlayerRepository.FinalSaveRegistration.Durable(finalSave.receipt(), false));
         var receipt = finalSave.receipt();
@@ -171,21 +192,113 @@ class InboxServiceLifecycleTest {
 
     @Test
     void 显式关闭保留真实服务但不消费_注册表坏也不宣告消费能力() {
-        var disabled = new InboxService(production, transport, clock, new InboxService.Settings(false, 30), () -> 9, () -> 500);
+        var off = new SimpleMeterRegistry();
+        var disabled = new InboxService(production, transport, clock, new SceneMetrics(off), new InboxService.Settings(false, 30),
+                () -> 9, () -> 500);
         disabled.attach(world);
         disabled.onEntered(world, enter(), null);
         disabled.tick();
         assertThat(disabled.consumerEnabled()).isFalse();
         assertThat(transport.fetches).isEmpty();
+        assertThat(gauge(off, "game.scene.inbox.consumer.enabled")).isZero();
+        assertThat(gauge(off, "game.scene.inbox.registry.broken")).isZero();
+        var bad = new SimpleMeterRegistry();
         var broken = new InboxService(InboxConsumers.of(Map.of(PlayerInboxMessageType.PLAYER_INBOX_MSG_UNSPECIFIED,
-                (player, payload) -> new InboxConsumers.Applied())), transport, clock,
+                (player, payload) -> new InboxConsumers.Applied())), transport, clock, new SceneMetrics(bad),
                 new InboxService.Settings(true, 30), () -> 9, () -> 500);
         assertThat(broken.consumerEnabled()).isFalse();
+        assertThat(gauge(bad, "game.scene.inbox.consumer.enabled")).as("开关是开的，停在自检上").isEqualTo(1);
+        assertThat(gauge(bad, "game.scene.inbox.registry.broken")).isEqualTo(1);
     }
 
     @Test
+    void 停用后每五分钟补打一行_现存数按原因归类_离开本节点后归零() {
+        try (CapturedLogs logs = new CapturedLogs(InboxService.class)) {
+            enter();
+            fetch().reply(item().toBuilder().setMsgType(PlayerInboxMessageType.PLAYER_INBOX_MSG_GM_UNBLOCK_CURRENCY_GAIN).build());
+            inbox.tick();
+            assertThat(haltedDomains("unknown_type")).isEqualTo(1);
+            assertThat(haltedDomains("ack_anomaly")).isZero();
+            clock.advanceMillis(5 * 60_000 - 1);
+            inbox.tick();
+            assertThat(logs.count("relog=1")).isZero();
+            clock.advanceMillis(1);
+            inbox.tick();
+            inbox.tick();
+            assertThat(logs.count("metric=inbox_halted reason=unknown_type player_id=7 domain=1 relog=1")).isEqualTo(1);
+            assertThat(events("unknown_type")).as("补打只为看得见，不重复计数").isEqualTo(1);
+            world.onPlayerLeave(1, SceneWorldTest.leave(11, 7));
+            inbox.tick();
+            assertThat(haltedDomains("unknown_type")).isZero();
+        }
+    }
+
+    @Test
+    void 异常事件逐类计数() {
+        ScenePlayer first = enter();
+        fetch().reply(item());
+        repository.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
+        Ack ack = transport.acks.getLast();
+        ack.callback().accept(AckPlayerInboxResponse.newBuilder().setPlayerId(7).setDomainValue(DOMAIN)
+                .setCorrelationId(ack.request().getCorrelationId()).setFence(PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_MATCH)
+                .addResults(PlayerInboxAckItem.newBuilder().setSeq(1).setResult(PlayerInboxAckResult.PLAYER_INBOX_ACK_CONFLICT)).build(), null);
+        assertThat(events("ack_anomaly")).isEqualTo(1);
+
+        enter(2, 22, first.persistedState());
+        fetch().reply(item().toBuilder().setRequestId(102).build());
+        assertThat(events("replay_mismatch")).as("同一 seq 换了 request_id").isEqualTo(1);
+
+        enter(3, 33, first.persistedState());
+        Fetch stale = fetch();
+        stale.callback().accept(FetchPlayerInboxResponse.newBuilder().setPlayerId(7).setDomainValue(DOMAIN)
+                .setCorrelationId(stale.request().getCorrelationId()).setFence(PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_STALE).build(), null);
+        assertThat(events("stale_owner")).isEqualTo(1);
+        assertThat(meters.get("game.scene.inbox.deferral.starts").tag("reason", "stale_owner").counter().count()).isEqualTo(1);
+        assertThat(events("unknown_type")).isZero();
+    }
+
+    @Test
+    void 账本坏了的在线玩家数_消费开关关着也数() {
+        var registry = new SimpleMeterRegistry();
+        var disabled = new InboxService(production, transport, clock, new SceneMetrics(registry), new InboxService.Settings(false, 30),
+                () -> 9, () -> 500);
+        disabled.attach(world);
+        var cursor = InboxDomainCursorState.newBuilder().setDomain(DOMAIN).build();
+        enter(1, 11, PlayerState.newBuilder().setInboxLedger(InboxLedgerState.newBuilder().addCursors(cursor).addCursors(cursor)).build());
+        disabled.tick();
+        assertThat(gauge(registry, "game.scene.inbox.ledger.invalid.players")).isEqualTo(1);
+        world.onPlayerLeave(1, SceneWorldTest.leave(11, 7));
+        disabled.tick();
+        assertThat(gauge(registry, "game.scene.inbox.ledger.invalid.players")).isZero();
+    }
+
+    @Test
+    void 腾出格子只叫醒因背包放不下而延后的域_不在回调里续做_不清连续失败次数() {
+        forcedResult = new InboxConsumers.Deferred(Bag.NO_SPACE, "deferred_bag_full");
+        ScenePlayer player = enter();
+        var state = player.inboxRuntime().domain(DOMAIN);
+        fetch().reply(item());
+        assertThat(state.nextCheckMs()).isEqualTo(nowMs() + 1_000);
+        inbox.onBagSpaceFreed(player);
+        assertThat(executions).hasValue(1);
+        inbox.tick();
+        assertThat(executions).hasValue(2);
+        assertThat(state.nextCheckMs()).as("腾出的还不够：接着上一次的退避翻倍").isEqualTo(nowMs() + 2_000);
+
+        forcedResult = new InboxConsumers.Deferred(0, "deferred_currency");
+        clock.advanceMillis(2_000);
+        inbox.tick();
+        assertThat(executions).hasValue(3);
+        long retryAt = state.nextCheckMs();
+        inbox.onBagSpaceFreed(player);
+        assertThat(state.nextCheckMs()).as("别的原因照原来的退避").isEqualTo(retryAt).isGreaterThan(nowMs());
+    }
+
+    private long nowMs() { return clock.nanoTime() / 1_000_000; }
+
+    @Test
     void 只有旧加载结果没有完整准入时不发Fetch或Ack() {
-        var legacyInbox = new InboxService(counted, transport, clock,
+        var legacyInbox = new InboxService(counted, transport, clock, SceneMetrics.noop(),
                 new InboxService.Settings(true, 30), () -> 9, () -> 500);
         var legacy = new SceneWorld(new FakeSceneTables(), Contracts.IDS, new RecordingSink(), repository,
                 new AtomicLong(9500)::incrementAndGet, clock, SceneMetrics.noop(), PlayerInitializer.NONE,

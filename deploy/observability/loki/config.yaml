@@ -1,0 +1,68 @@
+# Loki 单体模式 3 副本：日志块与索引放共享对象存储，每个副本的预写日志放自己的盘；写入要两份确认，停一个副本照常收、照常查。
+# 地址、桶名与密钥来自 Secret observability-s3（-config.expand-env）。
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9095
+  log_level: warn
+
+memberlist:
+  join_members: ["loki-memberlist:7946"]
+
+common:
+  path_prefix: /loki
+  replication_factor: 3
+  ring:
+    kvstore: {store: memberlist}
+  storage:
+    s3:
+      endpoint: ${S3_ENDPOINT}
+      region: ${S3_REGION}
+      bucketnames: ${LOKI_S3_BUCKET}
+      access_key_id: ${S3_ACCESS_KEY_ID}
+      secret_access_key: ${S3_SECRET_ACCESS_KEY}
+      s3forcepathstyle: true
+      insecure: ${S3_INSECURE}
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: s3
+      schema: v13
+      index: {prefix: index_, period: 24h}
+
+storage_config:
+  tsdb_shipper:
+    active_index_directory: /loki/tsdb-index
+    cache_location: /loki/tsdb-cache
+
+ingester:
+  wal: {dir: /loki/wal}
+
+limits_config:
+  # 一般日志 7 天；审计日志 30 天，与审计 topic 的保留期相同：兜底流水在这之前都能回灌
+  retention_period: 168h
+  retention_stream:
+    - {selector: '{stream_class="audit"}', priority: 1, period: 720h}
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+  allow_structured_metadata: true
+  volume_enabled: true
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  per_stream_rate_limit: 8MB
+  per_stream_rate_limit_burst: 32MB
+  max_query_series: 2000
+
+# 不配它的话保留期不生效，日志只增不减
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: s3
+  compaction_interval: 10m
+  retention_delete_delay: 2h
+
+analytics:
+  reporting_enabled: false

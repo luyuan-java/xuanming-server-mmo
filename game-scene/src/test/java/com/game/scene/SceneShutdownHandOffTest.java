@@ -94,7 +94,7 @@ class SceneShutdownHandOffTest {
         when(store.loadForScene(eq(PLAYER),eq(E),any(),any())).thenReturn(Optional.of(
                 new PlayerStore.SceneLoad(row,PlayerState.getDefaultInstance())));
         // 交出先提交：停服写回 E 被围栏拒
-        when(store.registerFinalSave(any(),any(),any(),any())).thenReturn(
+        when(store.registerFinalSave(any(), any(), any(), any(), any())).thenReturn(
                 new PlayerStore.FinalSaveReceipt(PlayerStore.FinalSaveStatus.FENCED,PLAYER,E,1,"test-repository",""));
         when(store.releaseOwnership(anyLong(), anyLong())).thenReturn(true);
         repository = new StoragePlayerRepository(store, storage, logic, SceneMetrics.noop());
@@ -115,9 +115,9 @@ class SceneShutdownHandOffTest {
 
     @Test
     void 停服时冻结中_交出在写回之后才提交_结局回到逻辑线程释放E加1_赶在关池之前_不计写丢失() throws Exception {
-        when(store.handOffOwnership(any(), any(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+        when(store.handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), any())).thenAnswer(inv -> {
             commitGate.await(10, TimeUnit.SECONDS);
-            attemptedLeases.add(inv.<Long>getArgument(2));
+            attemptedLeases.add(inv.<Long>getArgument(3));
             Thread.sleep(COMMIT_DELAY_MS);
             return new HandOffResult.HandedOff(E + 1);
         });
@@ -134,9 +134,9 @@ class SceneShutdownHandOffTest {
 
     @Test
     void 停服时冻结中_交出结局不明_探测仍能提交_认出已提交后释放E加1() throws Exception {
-        when(store.handOffOwnership(any(), any(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+        when(store.handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), any())).thenAnswer(inv -> {
             commitGate.await(10, TimeUnit.SECONDS);
-            attemptedLeases.add(inv.<Long>getArgument(2));
+            attemptedLeases.add(inv.<Long>getArgument(3));
             // 其实第一次已提交、应答丢了；之后的重试都超时：重试用尽 → 结局不明 → 探测
             throw new QueryTimeoutException("应答丢失");
         });
@@ -155,7 +155,7 @@ class SceneShutdownHandOffTest {
 
     @Test
     void 停服时冻结中_写回先提交_交出被围栏拒_不释放任何东西() throws Exception {
-        when(store.handOffOwnership(any(), any(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+        when(store.handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), any())).thenAnswer(inv -> {
             commitGate.await(10, TimeUnit.SECONDS);
             Thread.sleep(COMMIT_DELAY_MS);
             return new HandOffResult.Fenced(new OwnerState(E, true, 0));

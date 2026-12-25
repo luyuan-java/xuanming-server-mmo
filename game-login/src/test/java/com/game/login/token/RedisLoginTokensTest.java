@@ -88,6 +88,7 @@ class RedisLoginTokensTest {
                 access + "\n", access.substring(0, 20) + "\n" + access.substring(21)}) {
             assertThat(tokens.validateAccess(bad)).isEmpty();
             assertThat(tokens.refresh(bad)).isEmpty();
+            assertThat(tokens.revokeFamilyOf(bad)).isFalse();
         }
         verifyNoInteractions(redis);
         assertThat(RedisLoginTokens.wellFormed("Ab-_" + "0".repeat(39))).isTrue();
@@ -99,6 +100,7 @@ class RedisLoginTokensTest {
         RedisLoginTokens tokens = tokens(redis);
         byte[] family = randomFamily();
         assertThat(tokens.refresh(tokenOf(family, Kind.ACCESS))).as("access 当 refresh 发来：普通无效，不当成重用").isEmpty();
+        assertThat(tokens.revokeFamilyOf(tokenOf(family, Kind.ACCESS))).as("退出登录只认 refresh").isFalse();
         assertThat(tokens.validateAccess(tokenOf(family, Kind.REFRESH))).as("refresh 当 access 用").isEmpty();
         verifyNoInteractions(redis);
     }

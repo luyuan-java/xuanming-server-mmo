@@ -1,5 +1,7 @@
 package com.game.battle.engine;
 
+import com.game.proto.BattleRewardConfig;
+import com.game.proto.BattleRewardProfile;
 import com.game.table.BuffTable;
 import com.game.table.ConfigTables;
 import com.game.table.DungeonTable;
@@ -16,16 +18,16 @@ import java.util.random.RandomGenerator;
 import java.util.regex.Pattern;
 
 /**
- * {@link BattleData} 的生产实现：绑定<strong>一份</strong> {@link ConfigTables} 快照（基线 {@code table_battle_data_provider.cpp}，
- * 规格 §9.1、§9.4）。
+ * {@link BattleData} 的生产实现：绑定<strong>一份</strong> {@link ConfigTables} 快照与一份 PVE 奖励档配置
+ * （基线 {@code table_battle_data_provider.cpp}，规格 §9.1、§9.4、§6.5）。
  *
  * <p>与基线的差别：
  * <ul>
  *   <li>基线每次调用都读全局表管理器，热重载会让进行中的战斗中途读到新表；这里整局绑定开局时的快照，热更只影响之后新开的局（D3）。</li>
  *   <li>构造时就算好这份快照的战斗配表指纹（{@link #fingerprint()}），表有问题提前暴露。</li>
- *   <li>战斗公式里的 {@code random()} 在基线走 C 的 {@code rand()}，破坏确定性；这里构造时发现 {@code Skill.damage} 或
- *       {@code Buff.health_regeneration} 调用了 {@code random()} 就抛 {@link TableLoadException}，求值时传入的随机源一被调用就抛
- *       {@link IllegalStateException}（D4）。{@code Buff.bonus_damage} 引擎不读，不检查。</li>
+ *   <li>战斗公式里的 {@code random()} 在基线走 C 的 {@code rand()}，破坏确定性；这里构造时发现 {@code Skill.damage}、
+ *       {@code Buff.health_regeneration} 或 {@code Buff.bonus_damage} 调用了 {@code random()} 就抛 {@link TableLoadException}，
+ *       求值时传入的随机源一被调用就抛 {@link IllegalStateException}（D4）。</li>
  * </ul>
  *
  * <p>表达式求值按公式原文从左到右（{@code TableExpression} 的左结合语法树），例如 {@code 0.013*level*health} 是
@@ -63,13 +65,17 @@ public final class TableBattleData implements BattleData {
 
     private final ConfigTables tables;
     private final String fingerprint;
+    private final BattleRewards rewards;
 
     /**
-     * @throws TableLoadException 战斗公式（{@code Skill.damage}、{@code Buff.health_regeneration}）里调用了 {@code random()}
+     * @param rewards PVE 奖励档；不属于配置表包，也不进战斗配表指纹
+     * @throws TableLoadException 战斗公式（类注释列的三列）里调用了 {@code random()}，
+     *                            或奖励档不合法（含引用了道具表里没有的道具、缺默认档）
      */
-    public TableBattleData(ConfigTables tables) {
+    public TableBattleData(ConfigTables tables, BattleRewardConfig rewards) {
         this.tables = Objects.requireNonNull(tables, "tables");
         rejectRandomFormulas(tables);
+        this.rewards = new BattleRewards(rewards, this::item);
         this.fingerprint = BattleTableFingerprint.compute(tables);
     }
 
@@ -118,13 +124,18 @@ public final class TableBattleData implements BattleData {
         return tables.pet().find(petTableId);
     }
 
+    @Override
+    public Optional<BattleRewardProfile> battleReward(int battleConfigId) {
+        return Optional.of(rewards.find(battleConfigId));
+    }
+
     /** {@code CooldownTable.duration} 是 uint32 毫秒，按无符号扩成 uint64；缺行返回 0。 */
     @Override
     public long cooldownDurationMs(int cooldownTableId) {
         return tables.cooldown().find(cooldownTableId).map(row -> Integer.toUnsignedLong(row.getDuration())).orElse(0L);
     }
 
-    /** 每人面对完整一组，保留单人可遇到的任务怪和掉落来源；缺行/空组由引擎兜底。 */
+    /** 每人面对完整一组，单人也能遇到全部任务怪；缺行 / 空组由引擎兜底。 */
     @Override
     public int dungeonMonstersPerPlayer(int dungeonTableId) {
         return dungeonMonsterIds(dungeonTableId).size();
@@ -162,6 +173,14 @@ public final class TableBattleData implements BattleData {
                 .orElse(0.0);
     }
 
+    /** 缺行返回 0.0。 */
+    @Override
+    public double buffBonusDamage(int buffTableId) {
+        return tables.buff().find(buffTableId)
+                .map(row -> tables.buff().evalBonusDamage(row, FORBID_RANDOM))
+                .orElse(0.0);
+    }
+
     @Override
     public List<Integer> banEligibleSkillIds(int activeSeasonId) {
         List<Integer> ids = new ArrayList<>();
@@ -193,7 +212,9 @@ public final class TableBattleData implements BattleData {
             if (row.getBattleModel() != 1 || row.getAbilityKind() != 1) {
                 continue;
             }
-            if ((row.getClonePoolMask() & requiredPoolMask) != requiredPoolMask) {
+            // 克隆给所有人物放，所以只收人物能放、不限次、不耗血的
+            if ((row.getCasterMask() & 1) == 0 || row.getMaxBattleUses() != 0 || row.getHealthCostMode() != 0
+                    || (row.getClonePoolMask() & requiredPoolMask) != requiredPoolMask) {
                 continue;
             }
             int season = row.getSeasonId();
@@ -220,6 +241,9 @@ public final class TableBattleData implements BattleData {
         for (BuffTable row : tables.buff().all()) {
             if (callsRandom(row.getHealthRegeneration())) {
                 throw randomRejected("Buff", "health_regeneration", row.getId(), row.getHealthRegeneration());
+            }
+            if (callsRandom(row.getBonusDamage())) {
+                throw randomRejected("Buff", "bonus_damage", row.getId(), row.getBonusDamage());
             }
         }
     }

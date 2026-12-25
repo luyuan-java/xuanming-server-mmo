@@ -19,7 +19,7 @@ import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 
 /**
- * 不起 Spring 上下文的命令行工具（AuditFallbackReplay、PasswordAdmin、assetopfix）取部署命名空间：与服务进程<b>同一个绑定类型</b>
+ * 不起 Spring 上下文的命令行工具（PasswordAdmin、assetopfix 等）取部署命名空间：与服务进程<b>同一个绑定类型</b>
  * {@link GameNamespaceProperties}、同一套宽松绑定，再按 {@link GameNamespace} 的规则校验（不 trim、显式空串照样拒绝，没配才取 {@code game}）。
  * 服务进程认的 {@code -Dgame.namespace} 与环境变量 {@code GAME_NAMESPACE} 工具都认、优先级相同（系统属性在前），所以运维约定只有一条：工具与服务进程
  * 拿到同一个 {@code GAME_NAMESPACE}（或 {@code -Dgame.namespace}）。assetopfix 另把它 {@code -f} 读的 yaml 放在最后（{@link #bind(ConfigurableEnvironment)}）。

@@ -1,4 +1,5 @@
-# 消费组 lag、保留期越界（auto.offset.reset=none）与玩家存档超预算拒存告警（对齐 r2-kc#1、第一轮 §4 第 2 条与 2026-11-12/26 审计收口）
+# 消费组积压、审计保留期缺口与玩家存档写丢失告警（对齐主仓 data-service-audit-alerts、audit-outbox-alerts、player-store-alerts）。
+# 消费组名是 <部署命名空间>-<用途>（KafkaNames），所以正则只钉用途；namespace / instance 是抓取目标标签。
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -10,45 +11,150 @@ spec:
     - name: consumer-group-lag-and-save-refusal.rules
       interval: 30s
       rules:
-        - alert: KafkaConsumerGroupLagStalled
+        # 组级指标 game_kafka_group_* 由消费它的进程里的探针读 broker 得到（game-audit 的 ConsumerGroupProbe），与消费线程无关：消费停了、卡在一条上照样报。
+        # 多副本报同一个数，一律取 max；探针失明时它们是 NaN，不会误报也不会报，由 KafkaConsumerGroupProbeBlind 点名。
+        # 停滞按分区算：一个分区卡住、其余照常前进时合计积压看不出来。它已经是持续时长，所以 for 0m。两条审计消费组另有自己的说明，见下面的 DataAudit*。
+        - alert: KafkaConsumerGroupStalled
           expr: |
-            kafka_consumergroup_lag{consumergroup=~"game-(match-rating|guild-trial|data-txlog|data-snapshot).*"} > 0
-            and delta(kafka_consumergroup_current_offset{consumergroup=~"game-(match-rating|guild-trial|data-txlog|data-snapshot).*"}[5m]) == 0
-          for: 5m
-          labels:
-            severity: critical
-          annotations:
-            summary: "关键消费组（评分 / 帮会历练 / 审计）存在积压且位点 5 分钟未前进"
-            description: "消费组 {{ $labels.consumergroup }} 分区 {{ $labels.partition }} 位点低于 high watermark 且未前进，请立即检查毒丸消息、DLQ 写入或数据库健康。"
-        - alert: KafkaConsumerOffsetOutOfRetention
-          expr: increase(game_kafka_consumer_offset_out_of_retention_total[5m]) > 0
-          for: 0m
-          labels:
-            severity: critical
-          annotations:
-            summary: "消费组位点越过 Kafka 保留期（auto.offset.reset=none 已停拉）"
-            description: "检测到提交位点早于日志起点，消费端按 auto.offset.reset=none 停止拉取并告警，禁止静默跳过。"
-        - alert: ScenePlayerStoreSaveRefused
-          expr: increase(game_scene_player_store_save_refused_total{kind=~"too_large|invalid|other"}[5m]) > 0
-          for: 0m
-          labels:
-            severity: critical
-          annotations:
-            summary: "玩家存档遭到确定性拒存（{{ $labels.kind }}）"
-            description: "玩家存档被底层库确定性拒绝（如超 TiDB 单条上限/max_allowed_packet），请立即排查该类写入防止退出回档。"
-        - alert: RankRewardAbandonedHigh
-          expr: increase(game_rank_reward_abandoned_total[15m]) > 0
+            max by (namespace, consumer) (game_kafka_group_commit_stall_seconds{consumer!~"transaction_log|player_snapshot"}) >= 900
           for: 0m
           labels:
             severity: warning
           annotations:
-            summary: "排行榜结算奖励进入永久放弃终态"
-            description: "存在排行奖励因窗口不足、永久拒收或达兜底尝试上限被转入放弃终态，请按运维手册核对并决定是否人工重投。"
+            summary: "消费组 {{ $labels.consumer }} 有积压的分区上已提交位点 {{ $value | humanizeDuration }} 没有前进"
+            description: "评分或帮会战报结算跟着停。看对应服务的日志：数据库一直报错、同一条反复失败，或消费线程没起来；修好后自动追上。对局结果 topic 只留 7 天，到那之前必须处置，否则 KafkaConsumerGroupRetentionGap 会响（结果已丢）。"
+        - alert: KafkaConsumerGroupRetentionGap
+          expr: |
+            max by (namespace, consumer) (max_over_time(game_kafka_group_retention_gap_lowerbound{consumer!~"transaction_log|player_snapshot"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "消费组 {{ $labels.consumer }} 还没消费的约 {{ $value | printf \"%.0f\" }} 条对局结果被保留期删掉了"
+            description: "采样值，是下界。消费组停在缺口处等人工重置位点，不自己跳过，处置见 docs/ops/kafka-dead-letter-runbook.md。评分组（match_rating）看第 8 节：这些局没有计分，让 match 从终局原件重投；帮会战报组（guild_trial）看第 7 节：历练由巡检从 match 权威库的终局补结算，帮战与江湖战书要人工补。本告警在缺口消失后还会保持约 15 分钟，解除不代表结果找回。根因通常是消费者长时间停摆，先看 KafkaConsumerGroupStalled。"
+        - alert: DataAuditRetentionGap
+          expr: |
+            max by (namespace, consumer) (max_over_time(game_kafka_group_retention_gap_lowerbound{consumer=~"transaction_log|player_snapshot"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "审计 topic 的保留期删掉了 {{ $labels.consumer }} 还没消费的消息（审计数据已丢）"
+            description: "过去 15 分钟探针采到的缺口下界约 {{ $value | printf \"%.0f\" }} 条：已提交位点早于日志起点。消费端 auto.offset.reset=none，会停拉而不是静默跳过。记录条数与时间段，按审计 topic 换代手册恢复位点；本告警在缺口消失后还会保持约 15 分钟，解除不代表数据找回。"
+        # 主仓的快照 topic 每分区限 4 GiB，4000 条是删除线的三成，所以是 critical；Java 的审计 topic 只按 30 天删（AuditTopics.RETENTION 不限字节），同一阈值只作落后告警
+        - alert: DataAuditSnapshotLagHigh
+          expr: |
+            max by (namespace, consumer) (game_kafka_group_max_partition_lag{consumer="player_snapshot"}) > 4000
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "player_snapshot 单分区最大积压 {{ $value | printf \"%.0f\" }} 条且持续 15 分钟"
+            description: "对照合计积压 game_kafka_group_lag：接近 = 积压集中在一个分区（持有它的实例卡住或毒丸行），相差约分区数倍 = 各分区均匀落后，先查库慢（game_data_db_insert_seconds）。积压超过 30 天保留期才会真丢。"
+        - alert: DataAuditTransactionLogLagHigh
+          expr: |
+            max by (namespace, consumer) (game_kafka_group_lag{consumer="transaction_log"}) > 100000
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "transaction_log 积压 {{ $value | printf \"%.0f\" }} 条且持续 15 分钟"
+            description: "流水消费者落后。看 game-data 日志与 game_data_db_insert_errors_total{consumer=\"transaction_log\"}。"
+        - alert: DataAuditConsumerStopped
+          expr: |
+            avg_over_time(game_data_kafka_consumer_up[10m]) < 0.5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "game-data 审计消费者 {{ $labels.consumer }} 大部分时间没在跑"
+            description: "{{ $labels.instance }} 上 {{ $labels.consumer }} 过去 10 分钟 up 均值 {{ $value | printf \"%.2f\" }}。查 topic 契约核对失败、消费循环异常重启的日志；修好后从断点自动续，积压期间盯住 DataAuditRetentionGap。"
+        - alert: DataAuditPartitionHeld
+          expr: |
+            max by (namespace, consumer) (game_data_kafka_consumer_held_partitions) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "审计消费者 {{ $labels.consumer }} 有分区停拉：提交过的位点已不在日志里"
+            description: "保留期删掉了还没消费的记录，或 topic 被删了重建。不会自动跳过，也不会自动恢复：先用 DataAuditRetentionGap 确认缺了多少，停掉 game-data 重置该消费组这几个分区的位点，再启动。"
+        - alert: KafkaConsumerGroupProbeBlind
+          expr: |
+            sum by (namespace, consumer, instance) (increase(game_kafka_group_probe_attempts_total{outcome="ok"}[15m])) == 0
+            and
+            sum by (namespace, consumer, instance) (increase(game_kafka_group_probe_attempts_total{outcome="error"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 上 {{ $labels.consumer }} 的消费组位点探针 15 分钟没有成功过"
+            description: "这个实例的积压与缺口指标此刻是 NaN。所有实例都在报本告警时，这个消费组的积压、停滞与保留期缺口告警都不可信。查 broker 可达性、topic 是否被删了重建（TOPIC_CHANGED 不会自动接受）。"
+        # 专抓「活着但不前进」；消费循环没起来的由上面的 DataAuditConsumerStopped 报
+        - alert: DataAuditConsumerStalled
+          expr: |
+            max by (namespace, consumer) (game_kafka_group_commit_stall_seconds) >= 900
+            and on (namespace, consumer)
+            max by (namespace, consumer) (game_data_kafka_consumer_up) == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.consumer }} 有积压的分区上已提交位点 {{ $value | humanizeDuration }} 没有前进，消费循环却在跑"
+            description: "查 game-data 日志：死信写不进、数据库一直报错或 broker 不可读。修好后自动追上，不用重启；积压期间盯住 DataAuditRetentionGap。"
+        - alert: DataAuditDeadLetterWriteFailing
+          expr: |
+            sum by (namespace, consumer) (increase(game_data_kafka_dead_letter_errors_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.consumer }} 的死信写不进去，消费停在那一条上"
+            description: "不会丢，但积压在涨。查死信 topic（消费组名加 -dlq）是否存在、同步副本是否够、max.message.bytes 是否被改小，见 docs/ops/kafka-dead-letter-runbook.md 第 4 节。"
+        # 单次落库尝试，不含名额排队与重试退避，所以它慢 = 库慢
+        - alert: DataAuditInsertSlow
+          expr: |
+            histogram_quantile(0.99, sum by (namespace, le, consumer) (rate(game_data_db_insert_seconds_bucket[5m]))) > 2
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.consumer }} 单次落库 p99 {{ $value | printf \"%.2f\" }} 秒"
+            description: "权威库开始排队。审计是唯一能慢下来而不伤玩家的一方，先看库的 Threads_running 与刷盘耗时；积压逼近保留期时再调批量或并发。"
+        - alert: DataAuditRetentionFailing
+          expr: |
+            sum by (namespace, table) (increase(game_data_retention_failures_total[2h])) > 0
+          for: 2h
+          labels:
+            severity: warning
+          annotations:
+            summary: "审计表 {{ $labels.table }} 的过期清理持续失败"
+            description: "看 game-data 日志「audit purge of」。过期行下一轮还在，数据不会错，只是表和磁盘在涨。"
+        # 清理每小时一轮，报的是「清到了哪一刻」，年龄在这里用 time() 减：循环停住时它照样变大
+        - alert: DataAuditRetentionBehind
+          expr: |
+            time() - max by (namespace, table) (game_data_retention_purged_until_unixtime)
+              > on (namespace, table) max by (namespace, table) (game_data_retention_keep_seconds) + 86400
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "审计表 {{ $labels.table }} 的过期清理落后超过一天"
+            description: "删除赶不上写入，或清理循环停了。先加 game-data 副本（按 16 个桶分工，吞吐随副本线性涨），再调 game.data.retention 的 batch / interval。"
+        - alert: ScenePlayerWriteLost
+          expr: |
+            sum by (namespace, instance, op, result) (increase(game_scene_storage_writes_seconds_count{op=~"save|release|progress",result=~"failed|rejected"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "玩家存档写入丢失（{{ $labels.op }} / {{ $labels.result }}）"
+            description: "failed = 数据库确定性拒绝或重试用尽（如超单条上限），rejected = 写队列已满没有收下；两种都已打 ERROR 日志、等人工修复。立即按日志里的玩家核对，避免他们下线后回档。"
+    # 分片覆盖率（game_workshard_owned_shards{kind="audit_outbox"}）由 game-service-alerts 的 GameWorkShardUnowned 统一看
     - name: player-audit-outbox.rules
       interval: 30s
       rules:
         - alert: AuditOutboxBacklogAgeWarning
-          expr: max(game_player_store_audit_outbox_oldest_age_seconds) > 60
+          expr: max by (namespace) (game_player_store_audit_outbox_oldest_age_seconds) > 60
           for: 2m
           labels:
             severity: warning
@@ -56,7 +162,7 @@ spec:
             summary: "审计发件箱积压年龄超过 60 秒"
             description: "player_audit_outbox 存在超过 60 秒未转发至 Kafka 的记录，请检查转发器吞吐与 Kafka 集群健康。"
         - alert: AuditOutboxBacklogAgeCritical
-          expr: max(game_player_store_audit_outbox_oldest_age_seconds) > 300
+          expr: max by (namespace) (game_player_store_audit_outbox_oldest_age_seconds) > 300
           for: 2m
           labels:
             severity: critical
@@ -64,28 +170,29 @@ spec:
             summary: "审计发件箱积压年龄超过 300 秒"
             description: "player_audit_outbox 转发持续积压超 5 分钟，可能触发转发停滞或数据库空间膨胀，请立即处置。"
         - alert: AuditOutboxForwarderPaused
-          expr: max(game_player_store_audit_outbox_paused) > 0
+          expr: max by (namespace) (game_player_store_audit_outbox_paused) > 0
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: "审计发件箱转发器处于部署暂停状态"
             description: "审计 topic 换代暂停开关已打开超过 5 分钟，切换完成后请及时恢复转发。"
-        - alert: AuditOutboxUnownedShards
-          expr: sum(game_workshard_owned_shards{kind="audit_outbox"}) < 64
-          for: 2m
-          labels:
-            severity: critical
-          annotations:
-            summary: "审计发件箱存在无人负责的分片"
-            description: "当前全部稳定副本合计负责分片数小于 64，请检查成员表注册与副本健康状态。"
         - alert: AuditOutboxBadRowOrSceneDrop
           expr: |
             increase(game_player_store_audit_outbox_bad_rows_total[5m]) > 0
-            or increase(game_scene_audit_outbox_dropped_total{reason=~"player_buffer_cap|entry_too_large|no_single_player|outbox_disabled"}[5m]) > 0
+            or increase(game_scene_audit_outbox_dropped_total{reason=~"player_buffer_cap|entry_too_large|no_single_player|no_id"}[5m]) > 0
           for: 0m
           labels:
             severity: critical
           annotations:
-            summary: "审计发件箱出现坏行跳过或场景侧审计丢弃"
-            description: "检测到发件箱损坏载荷跳过或场景侧暂存丢弃（{{ $labels.reason }}），请立即核查生产者版本与大包异常。"
+            summary: "审计发件箱有行被 Kafka 逐条拒收，或场景侧丢弃了审计记录"
+            description: "被拒收的行留在表里、每轮重试，不会自己消失：核对审计 topic 的 max.message.bytes 与那一行的大小。场景侧丢弃（{{ $labels.reason }}）的流水完整写在日志 game.audit.fallback，要按手册回灌；no_id 是发号租约失效，player_buffer_cap 是这名玩家的存档很久没有提交。"
+        - alert: SceneJianghuDuelFeeConsumedAfterAppliedSettlement
+          expr: |
+            sum by (namespace) (increase(game_scene_battle_duel_fee_consumed_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "scene 把普通生死状待退银两按已消耗清掉了"
+            description: "结算应用时本该同时消耗待退标记，标记还在只可能是缺陷。按场景日志「clearing without refund」核对对局，确属误判就给玩家补发 500 银两。"

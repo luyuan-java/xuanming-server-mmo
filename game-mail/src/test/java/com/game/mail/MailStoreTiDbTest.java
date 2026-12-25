@@ -12,6 +12,7 @@ import com.game.api.proto.AssetOpResponse;
 import com.game.api.proto.AssetOutcome;
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
 import com.game.discovery.asset.ReliableAssetDelivery;
 import com.game.discovery.sql.*;
 import com.game.player.store.asset.PersistedAssetLedgerReader;
@@ -43,7 +44,7 @@ class MailStoreTiDbTest {
         Class.forName("com.mysql.cj.jdbc.Driver");
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(base,
                 System.getProperty("game.it.mysql.user", "root"), System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""),
-                "mail", false, List.of(1)), (connection, principal) -> {
+                "mail", false), (connection, principal) -> {
             MailTables.registry().initializeFresh(connection, principal);
             try (var sql = connection.createStatement()) {
                 sql.execute("CREATE TABLE guild_member (player_id BIGINT UNSIGNED PRIMARY KEY,guild_id BIGINT UNSIGNED NOT NULL)");
@@ -64,7 +65,13 @@ class MailStoreTiDbTest {
         }
         MailTables.sync(pool);
         jdbc = new AuthorityJdbc(pool);
-        store = new MailStore(jdbc, new AuthorityIds(jdbc, "mail_id_sequence"), id -> id == 1, System::currentTimeMillis);
+        store = new MailStore(jdbc, new AuthorityIds(jdbc, "mail_id_sequence"), id -> id == 1, System::currentTimeMillis, true);
+        roleOwner("原卖家", 1, 0); // 个人邮件只发给在册角色
+    }
+    /** 只读 7 号玩家所在那一片：在真 TiDB 上带着 PARTITION 子句跑一遍。 */
+    private static final WorkShard.SqlFilter SHARD_OF_7 = new WorkShard.SqlFilter("MOD(player_id,64) IN(?)", List.of(7));
+    private static MailStore.OpKey key(long op) {
+        return new MailStore.OpKey(op, 7);
     }
     @AfterEach
     void cleanup() throws Exception {
@@ -148,8 +155,8 @@ class MailStoreTiDbTest {
             threads.shutdownNow();
         }
         assertEquals(1L, (long) jdbc.read(budget(), s -> s.count("SELECT COUNT(*) FROM mail_asset_op")));
-        var operation = store.lease(budget(), store.due(budget(), System.currentTimeMillis()).getFirst(), System.currentTimeMillis(), 91);
-        store.settle(budget(), operation, null);
+        var operation = store.lease(budget(), store.due(budget(), System.currentTimeMillis(), SHARD_OF_7).getFirst(), System.currentTimeMillis(), 91);
+        store.settle(budget(), operation, null, null);
         assertEquals(2, store.read(7, ReadMailRequest.newBuilder().setMailId(id).build(), budget()).getMail().getClaimStateValue());
         assertEquals(1L, (long) jdbc.read(budget(), s -> s.count("SELECT COUNT(*) FROM mail_asset_op WHERE status=1 AND durable=0")));
     }
@@ -196,11 +203,11 @@ class MailStoreTiDbTest {
         when(delivery.deliver(any(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(ReliableAssetDelivery.Delivery.answered(
                         AssetOpResponse.newBuilder().setOutcome(AssetOutcome.ASSET_OUTCOME_APPLIED).setDurable(true).build())));
-        new MailDeliveryWorker(store, delivery, new PersistedAssetLedgerReader(pool)).process(op);
+        new MailDeliveryWorker(store, delivery, new PersistedAssetLedgerReader(pool)).process(key(op));
         assertEquals(2, store.read(7, ReadMailRequest.newBuilder().setMailId(id).build(), budget()).getMail().getClaimStateValue());
-        var operation = store.lease(budget(), op, System.currentTimeMillis() + 60_000, 92);
+        var operation = store.lease(budget(), key(op), System.currentTimeMillis() + 60_000, 92);
         var stream = AssetOpStreamLedgerState.newBuilder().setStream(5).setStreamEpoch(operation.epoch()).setMaxSeq(operation.seq());
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS; i++) {
             long bit = i == (operation.seq() - 1) / 64 ? 1L << ((operation.seq() - 1) % 64) : 0;
             stream.addSeenBits(bit).addAppliedBits(bit);
         }
@@ -212,11 +219,11 @@ class MailStoreTiDbTest {
             s.update("INSERT INTO player_state (player_id,data) VALUES (?,?)", 7, state.toByteArray());
             return null;
         });
-        var restarted = new MailStore(jdbc, new AuthorityIds(jdbc, "mail_id_sequence"), value -> true, System::currentTimeMillis);
+        var restarted = new MailStore(jdbc, new AuthorityIds(jdbc, "mail_id_sequence"), value -> true, System::currentTimeMillis, true);
         // 释放测试领取的令牌，仍用真实 settle 路径安排下一轮，不写业务成功终态。
-        store.settle(budget(), operation, null);
+        store.settle(budget(), operation, null, null);
         org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).untilAsserted(() -> {
-            new MailDeliveryWorker(restarted, delivery, new PersistedAssetLedgerReader(pool)).process(op);
+            new MailDeliveryWorker(restarted, delivery, new PersistedAssetLedgerReader(pool)).process(key(op));
             assertEquals(3, restarted.read(7, ReadMailRequest.newBuilder().setMailId(id).build(), budget()).getMail().getClaimStateValue());
         });
         assertEquals(3, restarted.read(7, ReadMailRequest.newBuilder().setMailId(id).build(), budget()).getMail().getClaimStateValue());
@@ -243,10 +250,10 @@ class MailStoreTiDbTest {
     void committedPartialDeliveryRemainsManualAndProtectedAfterExpiry() throws Exception {
         long id = store.send("admin", 1, personal(55, 7), budget()).getMailId();
         var action = store.claim(7, id, budget());
-        var op = store.lease(budget(), action.getAssetOpId(), System.currentTimeMillis(), 71);
+        var op = store.lease(budget(), key(action.getAssetOpId()), System.currentTimeMillis(), 71);
         var stream =
                 AssetOpStreamLedgerState.newBuilder().setStream(5).setStreamEpoch(op.epoch()).setMaxSeq(op.seq()).addPartialSeqs(op.seq());
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS; i++) {
             long bit = i == (op.seq() - 1) / 64 ? 1L << ((op.seq() - 1) % 64) : 0;
             stream.addSeenBits(bit).addAppliedBits(bit);
         }
@@ -259,7 +266,7 @@ class MailStoreTiDbTest {
         });
         var read = new PersistedAssetLedgerReader(pool).read(7);
         assertInstanceOf(PersistedAssetLedgerReader.Read.Loaded.class, read);
-        store.settle(budget(), op, ((PersistedAssetLedgerReader.Read.Loaded) read).ledger());
+        store.settle(budget(), op, ((PersistedAssetLedgerReader.Read.Loaded) read).ledger(), null);
         new AuthorityJdbc(fixture.schemaDataSource()).tx(budget(), s -> {
             s.update("UPDATE mail_message SET expire_ms=1 WHERE mail_id=?", id);
             return null;
@@ -342,7 +349,7 @@ class MailStoreTiDbTest {
         String secret = "mail-notice-unit-test-only-01234567890123456789";
         try (var provider = new MailProvider(store,
                      new com.game.discovery.serviceauth.ServiceCallSignatures(Map.of("admin", secret), System::currentTimeMillis),
-                     notices)) {
+                     notices, registry, true, "test")) {
             directory.putAsync(presence).toCompletableFuture().get(2, TimeUnit.SECONDS);
             var signed = com.game.discovery.serviceauth.ServiceCallSignatures.sign(
                     com.game.api.MailAdminService.PERSONAL_METHOD, personal(99, 7), "admin", secret, System.currentTimeMillis());

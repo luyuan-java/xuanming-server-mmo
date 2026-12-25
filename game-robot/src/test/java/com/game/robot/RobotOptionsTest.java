@@ -145,6 +145,33 @@ class RobotOptionsTest {
     }
 
     @Test
+    void craft_proxy_smoke_两个账号带cp标签() throws Exception {
+        RobotOptions o = RobotOptions.parse(List.of("craft-proxy-smoke", "--run-tag", "x1"), ENV, NOW);
+        assertThat(o.scenario()).isEqualTo(RobotOptions.Scenario.CRAFT_PROXY_SMOKE);
+        assertThat(com.game.robot.scenario.CraftProxyScenario.accountName(o.accountPrefix(), o.runTag(), "m"))
+                .isEqualTo("robot_java_cpx1_m");
+        assertThat(RobotOptions.usage()).contains("craft-proxy-smoke ", "CRAFT_PROXY_SMOKE_FAIL step=");
+    }
+
+    @Test
+    void tournament_三个子命令_账号超长按人数最多的对阵树场景算() throws Exception {
+        for (RobotOptions.Scenario scenario : List.of(RobotOptions.Scenario.TOURNAMENT_REGISTRATION_SMOKE,
+                RobotOptions.Scenario.TOURNAMENT_SEASON_SMOKE, RobotOptions.Scenario.TOURNAMENT_BRACKET_SMOKE)) {
+            String subcommand = RobotOptions.subcommand(scenario);
+            RobotOptions o = RobotOptions.parse(List.of(subcommand, "--run-tag", "x1"), ENV, NOW);
+            assertThat(o.scenario()).isEqualTo(scenario);
+            assertThat(RobotOptions.isTournament(scenario)).isTrue();
+            assertThat(RobotOptions.usage()).contains(subcommand + " ", scenario.name() + "_OK", scenario.name() + "_FAIL step=");
+        }
+        assertThat(RobotOptions.isTournament(RobotOptions.Scenario.MATCH_5V5)).isFalse();
+        assertThat(com.game.robot.scenario.TournamentBracketScenario.longestAccount("robot_java_", "x1")).isEqualTo("robot_java_tbx1_25");
+        // 前缀 57 + tb + 标签 2 + _25 = 64 正好放得下，再长一个字就拒绝
+        RobotOptions.parse(List.of("tournament-season-smoke", "--run-tag", "x1", "--prefix", "p".repeat(57)), ENV, NOW);
+        assertThatThrownBy(() -> RobotOptions.parse(List.of("tournament-season-smoke", "--run-tag", "x1", "--prefix", "p".repeat(58)), ENV, NOW))
+                .hasMessageContaining("超过 64");
+    }
+
+    @Test
     void toString_不带口令() throws Exception {
         assertThat(RobotOptions.parse(List.of("smoke"), ENV, NOW).toString()).doesNotContain("dev-secret").contains("***");
     }

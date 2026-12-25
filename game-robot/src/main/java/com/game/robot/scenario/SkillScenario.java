@@ -4,7 +4,7 @@ import com.game.contract.MessageIdRegistry;
 import com.game.proto.ActorCreateS2C;
 import com.game.proto.ReleaseSkillRequest;
 import com.game.proto.ReleaseSkillResponse;
-import com.game.proto.SkillInterruptedS2C;
+import com.game.proto.SelfActorStateFlagsS2C;
 import com.game.proto.SkillUsedS2C;
 import com.game.proto.Vector3;
 import com.game.robot.client.GameConnection;
@@ -19,24 +19,30 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * 放技能端到端（84 ReleaseSkill、70 SkillUsed、33 SkillInterrupted）。两个新号 A、B 落在同一出生点（互相看得见），A 放技能：
+ * 放技能端到端（84 ReleaseSkill、70 SkillUsed、440 自身状态位）。两个新号 A、B 落在同一出生点（互相看得见），都是缺省的 1 号职业，
+ * 种子技能是主动 1101 与被动 1106。A 放技能：
  * <ul>
- *   <li>拒绝码：不存在的技能 1001；目标号 0 一律 7001；指定目标技能 1 打不存在的实体 7001；</li>
- *   <li>技能 2（范围）打任意非 0 目标成功，B 收到 70；</li>
- *   <li>技能 1 打 B 成功 → 400ms 后技能 2（不可打断）7000 → ≥800ms 时技能 1 打自己（冷却 500ms 已过、通常仍在前摇 1s 内，
- *       落进后摇同样可打断）打断：
- *       B 先收到 33 {entity=A, skill_table_id=1} 再收到 70；</li>
- *   <li>打断后的新施法：前摇里技能 13 7000、后摇里（1.5s）技能 2 7000、2.3s 后技能 13 成功，再放一次是冷却 7003。</li>
+ *   <li>拒绝码：不存在的技能与旧占位技能 1 都是 1001；被动 1106 是 7004；1101 对 B 是 7002（实时施法只能对自己）；
+ *       1101 没有目标或查无此人是 7001；</li>
+ *   <li>1101 对自己成功：B 收到 70；A 进「战斗」状态，之后要离开——只进不出的话，这次在线期间就再也不能跟随。</li>
  * </ul>
- * 冷却、后摇是 Java 按设计意图生效的部分（基线线上只有前摇，PARITY「施法阶段与冷却」行）。时刻按发送时刻排：
- * 打断那一步离前摇结束不足 200ms（受发送间隔约束），但落进后摇结果一样；其余各步离阶段边界都留了 ≥ 300ms。
+ * 前摇、后摇、冷却与打断由 game-scene 的 SkillFeatureTest 覆盖：现表的职业技能全是零前摇、零后摇、零冷却，线上走不到。
  */
 public final class SkillScenario {
 
     private static final String SERVICE = "SceneSkillClientPlayer";
-    private static final String REF = "PARITY「放技能」「施法阶段与冷却」行";
+    private static final String REF = "PARITY「放技能」行；mmorpg docs/design/class-skills.md §3.3、§3.4";
+    /** 1 号职业的两个种子：主动、单体、无冷却；被动。 */
+    private static final int ACTIVE_SKILL = 1101;
+    private static final int PASSIVE_SKILL = 1106;
+    /** 1～14 号旧占位技能，谁都没有。 */
+    private static final int RETIRED_SKILL = 1;
     /** gate 对 84 取缺省限频（每秒 3 条），相邻两次至少隔这么久，且任何 1 秒内不超过 3 条。 */
     private static final Duration MIN_SPACING = Duration.ofMillis(400);
+    /** 等「战斗」状态离开：脱战计时 10s，加施法过程与推送的余量（同 Go robot 的 combatExitTimeout）。 */
+    private static final Duration COMBAT_EXIT_TIMEOUT = Duration.ofSeconds(20);
+    /** action_state_mask 的「战斗」位（eActorState 0）。 */
+    private static final long COMBAT_BIT = 1L;
     /** 不存在的实体号（场景实体号是雪花，不会是 1）。 */
     private static final long BOGUS_ENTITY = 1;
 
@@ -47,10 +53,8 @@ public final class SkillScenario {
     private final Duration observeTimeout;
     private final int releaseSkill;
     private final int notifySkillUsed;
-    private final int notifySkillInterrupted;
+    private final int notifySelfStateFlags;
     private long lastSendNanos;
-    /** 上一次发送的时刻（单调时钟毫秒）。 */
-    private long lastSentMillis;
 
     public SkillScenario(PlayerFlow flow, MessageIdRegistry registry, String accountPrefix, String runTag,
                          Duration requestTimeout, Duration observeTimeout) {
@@ -61,7 +65,7 @@ public final class SkillScenario {
         this.observeTimeout = observeTimeout;
         this.releaseSkill = registry.requireId(SERVICE, "ReleaseSkill");
         this.notifySkillUsed = registry.requireId(SERVICE, "NotifySkillUsed");
-        this.notifySkillInterrupted = registry.requireId(SERVICE, "NotifySkillInterrupted");
+        this.notifySelfStateFlags = registry.requireId("SceneClientPlayerCommon", "NotifySelfActorStateFlags");
     }
 
     public static String accountName(String prefix, String runTag, String role) {
@@ -90,31 +94,26 @@ public final class SkillScenario {
             GameConnection c = a.connection();
             GameConnection watcher = b.connection();
 
-            expect(report, release(c, 99, entityB), 1001, "不存在的技能 99");
-            for (int skill : new int[] {1, 2, 13}) {
-                expect(report, release(c, skill, 0), 7001, "技能 " + skill + " 目标号 0");
-            }
-            expect(report, release(c, 1, BOGUS_ENTITY), 7001, "指定目标技能 1 打不存在的实体");
+            int watcherMark = watcher.inbox().size();
+            expect(report, release(c, 99, entityA), 1001, "不存在的技能 99");
+            expect(report, release(c, RETIRED_SKILL, entityA), 1001, "旧占位技能 1");
+            expect(report, release(c, PASSIVE_SKILL, entityA), 7004, "被动 1106");
+            expect(report, release(c, ACTIVE_SKILL, entityB), 7002, "1101 对别的玩家");
+            expect(report, release(c, ACTIVE_SKILL, 0), 7001, "1101 没有目标");
+            expect(report, release(c, ACTIVE_SKILL, BOGUS_ENTITY), 7001, "1101 对不存在的实体");
 
-            int mark = watcher.inbox().size();
-            expect(report, release(c, 2, BOGUS_ENTITY), 0, "范围技能 2 打任意非 0 目标");
-            Optional<Received> used = watcher.await(mark, r -> r.messageId() == notifySkillUsed, observeTimeout);
+            int selfMark = c.inbox().size();
+            expect(report, release(c, ACTIVE_SKILL, entityA), 0, "1101 对自己");
+            Optional<Received> used = watcher.await(watcherMark, r -> r.messageId() == notifySkillUsed, observeTimeout);
             SkillUsedS2C usedBody = used.isPresent() ? used.get().parseOrNull(SkillUsedS2C.parser()) : null;
-            report.check(usedBody != null && usedBody.getEntity() == entityA && usedBody.getSkillTableId() == 2,
-                    "B 收到 A 的 70（技能 2）", usedBody == null ? "没收到" : usedBody.toString().replace('\n', ' '), REF);
-
-            expect(report, release(c, 1, entityB), 0, "技能 1 打 B（前摇 1s、后摇 1s、冷却 500ms）");
-            long t0 = lastSentMillis;
-            expect(report, release(c, 2, entityB, t0 + 400), 7000, "400ms：前摇中技能 2（不可打断）");
-            mark = watcher.inbox().size();
-            expect(report, release(c, 1, entityA, t0 + 800), 0,
-                    "≥800ms（受 400ms 发送间隔约束）：技能 1 打自己打断（冷却已过；通常仍在前摇，落进后摇同样可打断）");
-            long t1 = lastSentMillis;
-            checkInterruptPushes(report, watcher, mark, entityA);
-            expect(report, release(c, 13, BOGUS_ENTITY, t1 + 400), 7000, "打断后的新前摇里技能 13");
-            expect(report, release(c, 2, BOGUS_ENTITY, t1 + 1_500), 7000, "1.5s：后摇里技能 2");
-            expect(report, release(c, 13, BOGUS_ENTITY, t1 + 2_300), 0, "2.3s：前摇 + 后摇结束后技能 13");
-            expect(report, release(c, 13, BOGUS_ENTITY), 7003, "技能 13 冷却 2s 内再放");
+            report.check(usedBody != null && usedBody.getEntity() == entityA && usedBody.getSkillTableId() == ACTIVE_SKILL
+                            && usedBody.getTargetEntityList().equals(List.of(entityA)),
+                    "被拒的都不广播：B 收到的第一条 70 就是 {entity=A, target=A, skill=1101}",
+                    usedBody == null ? "没收到" : usedBody.toString().replace('\n', ' '), REF);
+            Optional<Received> entered = c.await(selfMark, r -> inCombat(r, true), observeTimeout);
+            Optional<Received> left = c.await(selfMark, r -> inCombat(r, false), COMBAT_EXIT_TIMEOUT);
+            report.check(entered.isPresent() && left.isPresent() && entered.get().index() < left.get().index(),
+                    "A 先进「战斗」状态，之后离开", "进=" + entered.isPresent() + " 出=" + left.isPresent(), REF);
         } catch (RobotException e) {
             report.fail("流程", e.getMessage(), REF);
         } finally {
@@ -125,40 +124,23 @@ public final class SkillScenario {
         return report;
     }
 
-    private void checkInterruptPushes(CheckReport report, GameConnection watcher, int mark, long entityA)
-            throws RobotException {
-        Optional<Received> interrupted = watcher.await(mark, r -> r.messageId() == notifySkillInterrupted,
-                observeTimeout);
-        Optional<Received> used = watcher.await(mark, r -> r.messageId() == notifySkillUsed, observeTimeout);
-        SkillInterruptedS2C body = interrupted.isPresent()
-                ? interrupted.get().parseOrNull(SkillInterruptedS2C.parser()) : null;
-        boolean ordered = interrupted.isPresent() && used.isPresent()
-                && interrupted.get().index() < used.get().index();
-        report.check(body != null && ordered && body.getEntity() == entityA && body.getSkillTableId() == 1
-                        && body.getTargetEntity() == 0 && body.getReasonCode() == 0 && body.getSkillId() == 0,
-                "B 先收到 33 {entity=A, skill_table_id=1（打断者）} 再收到 70",
-                body == null ? "没收到 33" : body.toString().replace('\n', ' ') + " 先于 70=" + ordered, REF);
+    /** 是不是一条「战斗」位为 {@code expected} 的 440。 */
+    private boolean inCombat(Received received, boolean expected) {
+        if (received.messageId() != notifySelfStateFlags) {
+            return false;
+        }
+        SelfActorStateFlagsS2C flags = received.parseOrNull(SelfActorStateFlagsS2C.parser());
+        return flags != null && ((flags.getActionStateMask() & COMBAT_BIT) != 0) == expected;
     }
 
     private static void expect(CheckReport report, int actual, int expected, String name) {
         report.check(actual == expected, name + " 回 " + expected, "tip=" + actual, REF);
     }
 
+    /** A 放一次技能（与上一次至少隔 {@link #MIN_SPACING}），返回应答的提示码。 */
     private int release(GameConnection c, int skill, long target) throws RobotException {
-        return release(c, skill, target, 0);
-    }
-
-    /**
-     * A 放一次技能：不早于 {@code notBeforeMillis}（单调时钟毫秒），且与上一次至少隔 {@link #MIN_SPACING}。
-     * 发送时刻记在 {@link #lastSentMillis}。
-     *
-     * @return 应答的提示码
-     */
-    private int release(GameConnection c, int skill, long target, long notBeforeMillis) throws RobotException {
-        long earliest = Math.max(lastSendNanos + MIN_SPACING.toNanos(), notBeforeMillis * 1_000_000L);
-        sleepUntil(earliest);
+        sleepUntil(lastSendNanos + MIN_SPACING.toNanos());
         lastSendNanos = System.nanoTime();
-        lastSentMillis = lastSendNanos / 1_000_000L;
         ReleaseSkillResponse response = c.call(releaseSkill, ReleaseSkillRequest.newBuilder()
                 .setSkillTableId(skill)
                 .setTargetId(target)

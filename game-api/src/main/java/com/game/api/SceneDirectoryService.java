@@ -47,7 +47,7 @@ public interface SceneDirectoryService {
 
     /**
      * 跨 zone 传送选目标（scene 调用，批次 5.4，zone-travel-spec §5.4）：玩家发 226 并被受理后，源 scene 请 scene-manager 一次做完
-     * 「目标 zone 开没开这张地图（只读预检，不解析实例、不预占）→ 合服围栏检查点 → 在目标 zone 选一台 gate → 为这名玩家签重定向票据」。
+     * 「目标 zone 开没开这张地图（只读预检，不解析实例、不预占）→ 在目标 zone 选一台 gate → 为这名玩家签重定向票据」。
      *
      * <p>契约（同 {@link #selectSwitchTarget}）：
      * <ul>
@@ -68,7 +68,7 @@ public interface SceneDirectoryService {
      * 登录期重定向选目标（login 调用，批次 5.4 的 GO-5，zone-travel-spec §5.4、§5.8）：请求进游戏的角色此刻正在别的 zone
      * （位置记录在线或断线重连租约内），在那个 zone 选一台 gate 并签重定向票据，login 据此把这条连接送过去。
      *
-     * <p>契约：只送连接——不查地图、不查合服围栏、不夺权、不分配场景；目标 zone 的节点目录里没有任何可用的 scene 节点时拒绝
+     * <p>契约：只送连接——不查地图、不夺权、不分配场景；目标 zone 的节点目录里没有任何可用的 scene 节点时拒绝
      * （{@code tip_id} = 3000，否则会把人送到一个落不了地的 zone）。业务拒绝走 {@code tip_id}，{@code tip_id = 0} 时 {@code redirect} 必填；
      * 节点目录读不到等基础设施异常以 future 异常完成。调用失败、超时或 {@code tip_id != 0} 时 login 回落为「在入口 zone 按首登进游戏」。
      * {@code redirect.token_payload} 同样原样拷贝；调用方 {@code retries = 0}。

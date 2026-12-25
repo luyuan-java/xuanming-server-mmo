@@ -1,8 +1,10 @@
 package com.game.match.spectate;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.LoopLiveness;
 import com.game.match.lifecycle.SweeperControl;
 import com.game.match.metrics.MatchMetrics;
+import com.game.match.support.FleetLoops;
 import com.game.match.metrics.MatchMetrics.IndexEviction;
 import java.time.Duration;
 import java.util.Objects;
@@ -15,7 +17,7 @@ import org.slf4j.LoggerFactory;
 /**
  * 可观战索引的兜底清扫（spectate-spec §4.7；基线 {@code matcher.go:201-204} → {@code spectate.go:395-408}，挂在凑单循环上每 500 ms 一次）。
  * 索引的成员没有 TTL：battle 正常打完不通知 match，成员靠三条路离开——163 登记时 battle 回「房间不存在」的懒剔除、164 读到过期 / 缺记录时的懒剔除、
- * 以及这里：<b>定时摘掉分数早于「Redis 时间 − 360 s」的成员</b>（那一场必已按 300 s 的期限收尾）。读路径（随机选场、列表）自己按分数挡住过期成员，
+ * 以及这里：<b>定时摘掉分数早于「Redis 时间 − 3780 s」的成员</b>（那一场必已按期限收尾）。读路径（随机选场、列表）自己按分数挡住过期成员，
  * 所以清扫间隔只影响残留成员的数量，缺省 10 s 一轮（{@code game.match.spectate.sweep-interval}，W9）。
  *
  * <p>一轮两条 Redis 命令，各自最多等 {@link #OP_BUDGET_MS}：
@@ -23,7 +25,7 @@ import org.slf4j.LoggerFactory;
  *   <li>{@link SpectateStore#sweep}（只摘成员，落点记录靠自己的 TTL 过期）→ 摘掉的条数计进 {@code game_match_watchable_index_evictions_total{reason="sweep"}}；</li>
  *   <li>{@link SpectateStore#watchableCount} → 采样 {@code game_match_watchable_battles}（读失败时不动它，停在上一次的读数）。</li>
  * </ol>
- * 两条互不依赖：摘失败了照样采样。<b>每一轮都包在 {@code try/catch Throwable} 里</b>——JDK 的调度器遇到一次未捕获的异常就永久停掉后续执行，
+ * 两条互不依赖：摘失败了照样采样。<b>每一轮都由 {@link LoopLiveness#runGuarded} 兜住</b>——JDK 的调度器遇到一次未捕获的异常就永久停掉后续执行，
  * 清扫停了残留成员就只能等读路径碰到它们。多实例各跑各的：两条命令都幂等，不抢锁（看板上这个 gauge 取 max，不能 sum）。
  *
  * <p><b>启停</b>：它就是进程的 {@link SweeperControl}，<b>自己不带任何生命周期</b>（构造时不起线程、不碰 Redis，不实现 {@code Lifecycle}）——
@@ -56,6 +58,8 @@ public final class SpectateSweeper implements SweeperControl {
     private final MatchMetrics metrics;
     private final long intervalMs;
     private final long stopTimeoutMs;
+    /** 停机时不关：停了还可以再起，而且进程随即退出。 */
+    private final LoopLiveness liveness;
     private final Object lifecycle = new Object();
     private ScheduledExecutorService executor;
     private volatile boolean stopRequested;
@@ -84,12 +88,18 @@ public final class SpectateSweeper implements SweeperControl {
         if (intervalMs < 1 || stopTimeoutMs < 1) {
             throw new IllegalArgumentException("清扫间隔与停机等待都必须 ≥ 1 ms: interval=" + interval + " stopTimeout=" + stopTimeout);
         }
+        this.liveness = new LoopLiveness("match", "spectate_sweep", interval);
+    }
+
+    /** 这个循环的活性，由装配绑到指标上。 */
+    public LoopLiveness liveness() {
+        return liveness;
     }
 
     @Override
     public void start() {
         synchronized (lifecycle) {
-            if (executor != null) {
+            if (executor != null || !FleetLoops.runHere(liveness)) {
                 return;
             }
             stopRequested = false;
@@ -138,11 +148,7 @@ public final class SpectateSweeper implements SweeperControl {
 
     /** 一轮：任何异常都不许逃出去（逃出去调度器就永久停转）。 */
     void runRoundSafely() {
-        try {
-            sweepOnce();
-        } catch (Throwable t) {
-            log.error("观战清扫这一轮抛了意料之外的异常，下一轮照常", t);
-        }
+        liveness.runGuarded(this::sweepOnce);
     }
 
     private void sweepOnce() {

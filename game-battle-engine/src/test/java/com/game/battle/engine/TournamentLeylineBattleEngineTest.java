@@ -10,6 +10,7 @@ import static com.game.battle.engine.TestTables.standard;
 import static com.game.proto.eBattleActionType.BATTLE_ACTION_ATTACK;
 import static com.game.proto.eBattleActionType.BATTLE_ACTION_DEFEND;
 import static com.game.proto.eBattleActionType.BATTLE_ACTION_SKILL;
+import static com.game.proto.eBattleEventType.BATTLE_EVENT_DAMAGE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.proto.TournamentBattleContext;
@@ -161,18 +162,18 @@ class TournamentLeylineBattleEngineTest {
 
     @Test
     void 土灵脉护盾必须先按原始伤害抵扣再按当前气血封顶_高伤不能留盾保命() {
-        var state = com.game.proto.BattleActorState.newBuilder()
-                .setActorId(101L)
-                .setTeamIndex(0)
-                .setMaxHealth(1_000L)
-                .setAttributes(com.game.proto.BaseAttributesComp.newBuilder().setHealth(100L))
-                .build();
-        BattleUnit unit = new BattleUnit(state.toBuilder());
-        unit.setTournamentEarthShield(500L);
-        long dealt = unit.applyDamage(1_000.0);
-        assertThat(unit.tournamentEarthShield()).as("1000 伤应先打空 500 盾").isZero();
-        assertThat(dealt).as("溢出 500 伤再按 100 当前气血封顶").isEqualTo(100L);
-        assertThat(unit.health()).isZero();
+        var req = request(3, 77);
+        addPlayer(req, PLAYER_A, 0, 10_000, 10_000, 10_000, 0, 0, 100);
+        addPlayer(req, PLAYER_B, 1, 100, 1_000, 0, 0, 0, 10);
+        var eng = TestBattles.start(req, standard());
+        BattleUnit target = eng.findUnitForTest(PLAYER_B);
+        target.setTournamentEarthShield(500L);
+        eng.submitAction(PLAYER_A, action(BATTLE_ACTION_ATTACK, PLAYER_B));
+        var hit = TestBattles.firstEvent(eng.resolveCurrentRound(), BATTLE_EVENT_DAMAGE);
+        assertThat(target.tournamentEarthShield()).as("高伤应先打空 500 盾").isZero();
+        assertThat(hit.getAbsorbed()).as("护盾挡下的量写进伤害事件").isEqualTo(500L);
+        assertThat(hit.getValue()).as("溢出部分再按 100 当前气血封顶").isEqualTo(100L);
+        assertThat(target.isDead()).isTrue();
     }
 
     @Test
@@ -189,7 +190,7 @@ class TournamentLeylineBattleEngineTest {
             eng.resolveCurrentRound();
         }
         int voteRound = eng.buildStateSnapshot().getRoundIndex();
-        assertThat(eng.submitSurrenderVote(PLAYER_A, true).errorTip()).isZero();
+        assertThat(eng.submitSurrenderVote(PLAYER_A, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
         // 另一活跃队友未表态，本回合结束投票自然过期：冷却应为 voteRound + PVP_SURRENDER_EXPIRE_COOLDOWN_ROUNDS。
         eng.submitAction(PLAYER_A + 10, action(BATTLE_ACTION_DEFEND));
         eng.resolveCurrentRound();

@@ -9,6 +9,9 @@ import com.game.common.RunMode;
 import com.game.common.combatai.StateMutexMatrix;
 import com.game.common.combatai.StateMutexMatrix.StateExitReason;
 import com.game.common.combatai.StateMutexMatrix.StateMode;
+import com.game.player.store.state.PlayerSkillBookState;
+import com.game.player.store.state.PlayerSkillEntry;
+import com.game.player.store.state.PlayerState;
 import com.game.proto.MessageContent;
 import com.game.proto.ReleaseSkillRequest;
 import com.game.proto.ReleaseSkillResponse;
@@ -42,9 +45,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 /**
- * 84 ReleaseSkill 走真实分发，配表用正式表（玩家技能 1 / 2 / 13：1 指定目标、前摇 1s 后摇 1s、可打断、冷却 500ms；
- * 2 范围、无前摇无冷却；13 认不出的目标方式、前摇 0.3s、冷却 2s）。时间用手动时钟推进。
- * A（1001）与 B（1002）在场景 1 出生点（互相看得见），C（1003）在场景 2。
+ * 84 ReleaseSkill 走真实分发，前摇 / 后摇 / 冷却用正式技能表的（1 指定目标、前摇 1s 后摇 1s、可打断、冷却 500ms；
+ * 2 范围、无前摇无冷却；13 认不出的目标方式、前摇 0.3s、冷却 2s）；归属由 {@link FakeSceneTables} 给成本职业技能——
+ * 正式表里 1 / 2 / 13 是旧占位行，谁都放不了，真职业技能又都没有前摇和冷却。时间用手动时钟推进。
+ * A（1001）与 B（1002）在场景 1 出生点（互相看得见），C（1003）在场景 2；实时施法只能对自己，所以都是 A 对 A 放。
  */
 class SkillFeatureTest {
 
@@ -57,6 +61,7 @@ class SkillFeatureTest {
     private static final int NOTIFY_SELF_STATE_FLAGS = Contracts.IDS.notifySelfActorStateFlags();
     private static final int RELEASE = Contracts.IDS.releaseSkill();
     private static SkillTables shipped;
+    private static ClassSkillCatalog shippedCatalog;
 
     private final RecordingSink sink = new RecordingSink();
     private final FakePlayerRepository repo = new FakePlayerRepository();
@@ -73,7 +78,9 @@ class SkillFeatureTest {
         Path dir = Files.isDirectory(Path.of("../config-data/tables"))
                 ? Path.of("../config-data/tables")
                 : Path.of("config-data/tables");
-        shipped = SkillTables.from(ConfigTables.load(dir));
+        ConfigTables config = ConfigTables.load(dir);
+        shipped = SkillTables.from(config);
+        shippedCatalog = ClassSkillCatalog.from(config);
     }
 
     private void start(SkillTables tables) {
@@ -142,7 +149,7 @@ class SkillFeatureTest {
     @Test
     void 技能不存在或未拥有回1001_不广播() throws Exception {
         start();
-        assertThat(release(5, entity(B))).isEqualTo(1001);
+        assertThat(release(5, entity(B))).as("先于目标判").isEqualTo(1001);
         assertThat(release(99, entity(B))).isEqualTo(1001);
         assertThat(release(0, entity(B))).isEqualTo(1001);
         assertThat(sink.messageIdsTo(LINK, A)).containsExactly(RELEASE, RELEASE, RELEASE);
@@ -151,26 +158,57 @@ class SkillFeatureTest {
     }
 
     @Test
-    void 指定目标须同场景未冻结且非零_范围与无目标放行零目标号() throws Exception {
+    void 指定目标的技能没有目标回7001_范围与无目标放行_查无此人的号不广播出去() throws Exception {
         start();
         assertThat(release(1, 0)).as("指定目标 targetId=0 回 7001").isEqualTo(7001);
         assertThat(release(1, 424242)).as("指定目标不存在").isEqualTo(7001);
-        assertThat(release(1, entity(C))).as("跨场景玩家不可作为指定目标").isEqualTo(7001);
         assertThat(sink.messageIdsTo(LINK, B)).as("被拒不广播").isEmpty();
         assertThat(player(A).skillState().actionStates()).as("早于状态检查被拒不加战斗状态").isEmpty();
-        assertThat(counter("invalid_target")).isEqualTo(3);
+        assertThat(counter("invalid_target")).isEqualTo(2);
 
-        assertThat(release(2, 0)).as("范围技能放行 targetId=0").isZero();
+        assertThat(release(2, 424242)).as("范围技能不看目标号").isZero();
+        assertThat(SkillUsedS2C.parseFrom(sink.to(LINK, B).getLast().getSerializedMessage()).getTargetEntityList())
+                .containsExactly(0L);
         assertThat(release(13, 0)).as("无指定目标方式放行 targetId=0").isZero();
         clock.advanceMillis(2_100);
-        assertThat(release(1, entity(A))).as("自己也是合法目标").isZero();
+        assertThat(release(1, entity(A))).as("自己是合法目标").isZero();
+    }
+
+    /** 主仓 2026-12-24：选得到别的玩家的话，改过的客户端能在主城把人打死（docs/design/class-skills.md §3.4）。 */
+    @Test
+    void 目标是别的玩家一律7002_不分目标方式与场景_不广播不记冷却不进战斗() throws Exception {
+        start();
+        for (int skill : new int[] {1, 2, 13}) {
+            assertThat(release(skill, entity(B))).as("技能 %s 对同场景的 B", skill).isEqualTo(7002);
+            assertThat(release(skill, entity(C))).as("技能 %s 对别的场景的 C", skill).isEqualTo(7002);
+        }
+        assertThat(counter("invalid_target")).isEqualTo(6);
+        assertThat(sink.messageIdsTo(LINK, A)).containsOnly(RELEASE);
+        assertThat(sink.messageIdsTo(LINK, B)).isEmpty();
+        assertThat(player(A).skillState().actionStates()).isEmpty();
+        assertThat(release(1, entity(A))).as("没记冷却，也没占着施法阶段").isZero();
+    }
+
+    @Test
+    void 被动与回合制技能没有实时施放动作_学会了也回7004() {
+        start();
+        ScenePlayer caster = WorldTestAccess.playerWithCatalog(1009, 1, 85, PlayerState.newBuilder()
+                .setSkills(PlayerSkillBookState.newBuilder()
+                        .addEntries(PlayerSkillEntry.newBuilder().setSkillId(1106).setRank(1))
+                        .addEntries(PlayerSkillEntry.newBuilder().setSkillId(10010).setRank(1))).build(), shippedCatalog);
+        for (int skill : new int[] {1106, 10010}) {
+            assertThat(caster.hasSkill(skill)).isTrue();
+            assertThat(service.release(world, caster, ReleaseSkillRequest.newBuilder().setSkillTableId(skill).build()))
+                    .as("技能 %s", skill).isEqualTo(7004);
+        }
+        assertThat(counter("state_rejected")).isEqualTo(2);
     }
 
     @Test
     void 成功先向主角单播状态位图再广播70与应答_旁观者只收70() throws Exception {
         start();
 
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
 
         assertThat(sink.messageIdsTo(LINK, A)).containsExactly(NOTIFY_SELF_STATE_FLAGS, NOTIFY_USED, RELEASE);
         assertThat(sink.messageIdsTo(LINK, B)).containsExactly(NOTIFY_USED);
@@ -184,11 +222,28 @@ class SkillFeatureTest {
 
         SkillUsedS2C used = SkillUsedS2C.parseFrom(sink.to(LINK, B).getFirst().getSerializedMessage());
         assertThat(used.getEntity()).isEqualTo(entity(A));
-        assertThat(used.getTargetEntityList()).containsExactly(entity(B));
+        assertThat(used.getTargetEntityList()).containsExactly(entity(A));
         assertThat(used.getSkillTableId()).isEqualTo(1);
         assertThat(used.getPosition()).isEqualTo(Vector3.newBuilder().setX(1).setY(2).setZ(3).build());
         assertThat(player(A).skillState().actionStates()).containsExactly(SkillService.STATE_COMBAT);
         assertThat(counter("ok")).isEqualTo(1);
+    }
+
+    /** 有意与 C++ 不同：合法目标只剩自己，命中效果接上去只会把自己打死而没有复活（docs/design/architecture.md §4.9）。 */
+    @Test
+    void 对自己放攻击技能_前摇走完也不扣血不挂buff() throws Exception {
+        start();
+        world.attachSkills(service);
+        ScenePlayer caster = player(A);
+        caster.attributes().setHealth(500);
+
+        assertThat(release(1, entity(A))).isZero();
+        clock.advanceMillis(2_000);
+        world.step();
+
+        assertThat(caster.skillState().cast()).as("前摇与后摇都走完了").isNull();
+        assertThat(caster.attributes().health()).isEqualTo(500);
+        assertThat(caster.realtimeBuffs().activeBuffs()).isEmpty();
     }
 
     // ------------------------------------------------------------------ 施法阶段与冷却
@@ -196,14 +251,14 @@ class SkillFeatureTest {
     @Test
     void 前摇中_不可打断的回7000_可打断的推33再成功_新施法从头计() throws Exception {
         start();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         clock.advanceMillis(400);
-        assertThat(release(2, entity(B))).as("技能 2 不可打断").isEqualTo(7000);
-        assertThat(release(13, entity(B))).isEqualTo(7000);
+        assertThat(release(2, entity(A))).as("技能 2 不可打断").isEqualTo(7000);
+        assertThat(release(13, entity(A))).isEqualTo(7000);
         clock.advanceMillis(300);
         sink.clear();
 
-        assertThat(release(1, entity(B))).as("700ms：冷却 500ms 已过，前摇 1s 还没完，技能 1 可打断").isZero();
+        assertThat(release(1, entity(A))).as("700ms：冷却 500ms 已过，前摇 1s 还没完，技能 1 可打断").isZero();
 
         // 已处于 STATE_COMBAT，不再重复推状态位图
         assertThat(sink.messageIdsTo(LINK, A)).containsExactly(NOTIFY_INTERRUPTED, NOTIFY_USED, RELEASE);
@@ -216,10 +271,10 @@ class SkillFeatureTest {
         assertThat(counter("uninterruptible")).isEqualTo(2);
 
         clock.advanceMillis(1_400);
-        assertThat(release(13, entity(B))).as("2100ms：旧施法（0 起，前摇 + 后摇 2s）早已结束；新施法从 700ms 起算，后摇到 2700ms")
+        assertThat(release(13, entity(A))).as("2100ms：旧施法（0 起，前摇 + 后摇 2s）早已结束；新施法从 700ms 起算，后摇到 2700ms")
                 .isEqualTo(7000);
         clock.advanceMillis(600);
-        assertThat(release(13, entity(B))).as("700 + 1s 前摇 + 1s 后摇 = 2700ms 空闲").isZero();
+        assertThat(release(13, entity(A))).as("700 + 1s 前摇 + 1s 后摇 = 2700ms 空闲").isZero();
     }
 
     @Test
@@ -228,60 +283,60 @@ class SkillFeatureTest {
         SkillTables.compileMatrixRow("test", action, null, SkillService.ACTION_USE_SKILL,
                 SkillService.STATE_COMBAT, StateMode.BLOCK.code(), 7777);
         start(withActionMatrix(action));
-        assertThat(release(1, entity(B))).as("没有任何状态：加上战斗状态，进入前摇").isZero();
+        assertThat(release(1, entity(A))).as("没有任何状态：加上战斗状态，进入前摇").isZero();
         clock.advanceMillis(700);
         sink.clear();
 
-        assertThat(release(1, entity(B))).as("阶段一状态表拒绝：零副作用，不得提前推 33 取消旧施法").isEqualTo(7777);
+        assertThat(release(1, entity(A))).as("阶段一状态表拒绝：零副作用，不得提前推 33 取消旧施法").isEqualTo(7777);
 
         assertThat(sink.messageIdsTo(LINK, A)).containsExactly(RELEASE);
         assertThat(sink.messageIdsTo(LINK, B)).isEmpty();
         assertThat(player(A).skillState().cast()).as("旧施法保持完整").isNotNull();
         assertThat(meters.find("game.scene.skill.interrupts").counter().count()).isZero();
-        assertThat(release(2, entity(B))).as("旧施法仍在，技能 2 先被不可打断挡住").isEqualTo(7000);
+        assertThat(release(2, entity(A))).as("旧施法仍在，技能 2 先被不可打断挡住").isEqualTo(7000);
     }
 
     @Test
     void 前摇结束进入后摇_后摇里同样不可打断7000_到点结束() throws Exception {
         start();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         clock.advanceMillis(1_000);
-        assertThat(release(2, entity(B))).as("前摇刚结束、后摇 1s 开始").isEqualTo(7000);
+        assertThat(release(2, entity(A))).as("前摇刚结束、后摇 1s 开始").isEqualTo(7000);
         clock.advanceMillis(999);
-        assertThat(release(13, entity(B))).as("后摇最后 1ms").isEqualTo(7000);
+        assertThat(release(13, entity(A))).as("后摇最后 1ms").isEqualTo(7000);
         clock.advanceMillis(1);
         sink.clear();
-        assertThat(release(13, entity(B))).as("前摇 + 后摇 = 2s 后空闲").isZero();
+        assertThat(release(13, entity(A))).as("前摇 + 后摇 = 2s 后空闲").isZero();
         assertThat(sink.messageIdsTo(LINK, A)).doesNotContain(NOTIFY_INTERRUPTED);
     }
 
     @Test
     void 后摇中技能1可打断_推33() throws Exception {
         start();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         clock.advanceMillis(1_500);
         sink.clear();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         assertThat(sink.messageIdsTo(LINK, A)).containsExactly(NOTIFY_INTERRUPTED, NOTIFY_USED, RELEASE);
     }
 
     @Test
     void 冷却先于施法阶段判_冷却组按表时长() throws Exception {
         start();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         clock.advanceMillis(300);
         sink.clear();
-        assertThat(release(1, entity(B))).as("冷却 500ms 内：7003，不推 33").isEqualTo(7003);
+        assertThat(release(1, entity(A))).as("冷却 500ms 内：7003，不推 33").isEqualTo(7003);
         assertThat(sink.messageIdsTo(LINK, A)).containsExactly(RELEASE);
 
         clock.advanceMillis(2_000);
-        assertThat(release(13, entity(B))).isZero();
+        assertThat(release(13, entity(A))).isZero();
         clock.advanceMillis(400);
-        assertThat(release(13, entity(B))).as("技能 13 冷却 2s：前摇 0.3s 已过，仍在冷却").isEqualTo(7003);
+        assertThat(release(13, entity(A))).as("技能 13 冷却 2s：前摇 0.3s 已过，仍在冷却").isEqualTo(7003);
         clock.advanceMillis(1_599);
-        assertThat(release(13, entity(B))).isEqualTo(7003);
+        assertThat(release(13, entity(A))).isEqualTo(7003);
         clock.advanceMillis(1);
-        assertThat(release(13, entity(B))).isZero();
+        assertThat(release(13, entity(A))).isZero();
         assertThat(counter("cooldown")).isEqualTo(3);
     }
 
@@ -291,7 +346,7 @@ class SkillFeatureTest {
         assertThat(shipped.skill(2).cooldownId()).isZero();
         assertThat(player(A).skillState().cooldownStart(0)).isNull();
 
-        assertThat(release(2, entity(B))).isZero();
+        assertThat(release(2, entity(A))).isZero();
 
         assertThat(player(A).skillState().cooldownStart(0)).isNull();
     }
@@ -303,12 +358,12 @@ class SkillFeatureTest {
         assertThat(group).isNotZero();
         assertThat(shipped.skill(2).cooldownId()).isZero();
         assertThat(player(A).skillState().cooldownStart(0)).isNull();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         Long started = player(A).skillState().cooldownStart(group);
         assertThat(started).isNotNull();
 
         clock.advanceMillis(2_000);
-        assertThat(release(2, entity(B))).isZero();
+        assertThat(release(2, entity(A))).isZero();
 
         assertThat(player(A).skillState().cooldownStart(group)).isEqualTo(started);
         assertThat(player(A).skillState().cooldownStart(0)).isNull();
@@ -317,28 +372,28 @@ class SkillFeatureTest {
     @Test
     void 技能2没有前摇没有冷却_连放都成功() throws Exception {
         start();
-        assertThat(release(2, entity(B))).isZero();
-        assertThat(release(2, entity(B))).isZero();
-        assertThat(release(13, entity(B))).isZero();
+        assertThat(release(2, entity(A))).isZero();
+        assertThat(release(2, entity(A))).isZero();
+        assertThat(release(13, entity(A))).isZero();
     }
 
     @Test
     void 被拒的施法不记冷却不改阶段() throws Exception {
         start();
         assertThat(release(1, 0)).isEqualTo(7001);
-        assertThat(release(1, entity(B))).as("7001 没记冷却").isZero();
+        assertThat(release(1, entity(A))).as("7001 没记冷却").isZero();
     }
 
     @Test
     void 运行态不持久化_重新进场是新的() throws Exception {
         start();
-        assertThat(release(1, entity(B))).isZero();
+        assertThat(release(1, entity(A))).isZero();
         world.onPlayerLeave(LINK, PlayerLeave.newBuilder().setSessionId(A).setPlayerId(1001).setVoluntary(true)
                 .build());
         enter(A, 1001, scene1, 2);
         sink.clear();
-        assertThat(release(2, entity(B))).isZero();
-        assertThat(release(1, entity(B))).as("冷却也清空了").isZero();
+        assertThat(release(2, entity(A))).isZero();
+        assertThat(release(1, entity(A))).as("冷却也清空了").isZero();
     }
 
     // ------------------------------------------------------------------ 状态表与即时同步
@@ -350,17 +405,17 @@ class SkillFeatureTest {
                 SkillService.STATE_COMBAT, StateMode.BLOCK.code(), 7777);
         start(withActionMatrix(blocked));
 
-        assertThat(release(2, entity(B))).as("没有任何状态时直接加上战斗状态").isZero();
-        assertThat(release(2, entity(B))).as("战斗状态与放技能互斥").isEqualTo(7777);
+        assertThat(release(2, entity(A))).as("没有任何状态时直接加上战斗状态").isZero();
+        assertThat(release(2, entity(A))).as("战斗状态与放技能互斥").isEqualTo(7777);
         assertThat(counter("state_rejected")).isEqualTo(1);
 
         StateMutexMatrix zeroTip = new StateMutexMatrix();
         SkillTables.compileMatrixRow("test", zeroTip, null, SkillService.ACTION_USE_SKILL,
                 SkillService.STATE_COMBAT, StateMode.BLOCK.code(), 0);
         start(withActionMatrix(zeroTip));
-        assertThat(release(2, entity(B))).isZero();
+        assertThat(release(2, entity(A))).isZero();
         sink.clear();
-        assertThat(release(2, entity(B))).isEqualTo(1002);
+        assertThat(release(2, entity(A))).isEqualTo(1002);
         assertThat(sink.messageIdsTo(LINK, B)).isEmpty();
     }
 
@@ -368,15 +423,17 @@ class SkillFeatureTest {
     void 放技能自动打断跟随与骑乘_按序触发退出钩子并合并单播一次状态位图() throws Exception {
         start();
         ScenePlayer caster = player(A);
-        service.addActionState(world, caster, SkillService.STATE_TEAM_FOLLOW);
-        service.addActionState(world, caster, SkillService.STATE_MOUNTED);
+        for (int state : new int[] {SkillService.STATE_TEAM_FOLLOW, SkillService.STATE_MOUNTED}) {
+            caster.skillState().addActionState(state);
+            world.syncSelfStateFlagsIfChanged(caster);
+        }
         sink.clear();
 
         List<String> exited = new ArrayList<>();
         service.registerActionStateExitHook(SkillService.STATE_TEAM_FOLLOW, (p, reason) -> exited.add("follow:" + reason));
         service.registerActionStateExitHook(SkillService.STATE_MOUNTED, (p, reason) -> exited.add("mounted:" + reason));
 
-        assertThat(release(2, entity(B))).isZero();
+        assertThat(release(2, entity(A))).isZero();
 
         assertThat(exited).containsExactly(
                 "follow:" + StateExitReason.INTERRUPTED,
@@ -393,8 +450,45 @@ class SkillFeatureTest {
         assertThat(flags.getStateSeq()).isEqualTo(3L);
     }
 
+    /** 主仓 SkillPrecheckPolicyTest.CombatStateEndsOnlyAfterCastAndEngagementEnd；以前只进不出，放过一次技能就再也不能跟随。 */
     @Test
-    void 战斗异常状态引用计数与入场重推_只在位实变时单播主角() throws Exception {
+    void 战斗状态在施法与交手都结束的下一步离开_冻结中不动_原因是移除_只推主角一次() throws Exception {
+        start();
+        world.attachSkills(service);
+        List<StateExitReason> exits = new ArrayList<>();
+        service.registerActionStateExitHook(SkillService.STATE_COMBAT, (p, reason) -> exits.add(reason));
+        ScenePlayer caster = player(A);
+        assertThat(release(1, entity(A))).isZero();
+        sink.clear();
+
+        world.step();
+        assertThat(caster.skillState().hasActionState(SkillService.STATE_COMBAT)).as("前摇加后摇 2 秒没走完").isTrue();
+
+        clock.advanceMillis(2_000);
+        WorldTestAccess.engage(caster, player(B), clock);
+        world.step();
+        assertThat(caster.skillState().hasActionState(SkillService.STATE_COMBAT)).as("施法完了，还在交手").isTrue();
+
+        clock.advanceMillis(10_000);
+        WorldTestAccess.startFreezing(caster);
+        world.step();
+        assertThat(caster.skillState().hasActionState(SkillService.STATE_COMBAT)).as("脱战了，但冻结中不动").isTrue();
+        assertThat(sink.messageIdsTo(LINK, A)).doesNotContain(NOTIFY_SELF_STATE_FLAGS);
+
+        WorldTestAccess.clearSwitch(caster);
+        world.step();
+        world.step();
+        assertThat(caster.skillState().actionStates()).isEmpty();
+        assertThat(exits).containsExactly(StateExitReason.REMOVED);
+        List<MessageContent> pushes = sink.to(LINK, A).stream()
+                .filter(m -> m.getMessageId() == NOTIFY_SELF_STATE_FLAGS).toList();
+        assertThat(pushes).hasSize(1);
+        assertThat(SelfActorStateFlagsS2C.parseFrom(pushes.getFirst().getSerializedMessage()).getActionStateMask()).isZero();
+        assertThat(sink.messageIdsTo(LINK, B)).doesNotContain(NOTIFY_SELF_STATE_FLAGS);
+    }
+
+    @Test
+    void 战斗异常状态引用计数_只在位实变时单播主角() throws Exception {
         start();
         ScenePlayer caster = player(A);
 
@@ -419,71 +513,6 @@ class SkillFeatureTest {
                 sink.to(LINK, A).getFirst().getSerializedMessage());
         assertThat(cleared.getCombatStateMask()).isZero();
         assertThat(cleared.getStateSeq()).isEqualTo(2L);
-
-        // 入场补推：全 0 态不发多余包；挂上非零态后重推递增序号
-        sink.clear();
-        service.resendStateFlagsAfterEntry(world, caster);
-        assertThat(sink.messageIdsTo(LINK, A)).isEmpty();
-
-        service.addActionState(world, caster, SkillService.STATE_MOUNTED);
-        sink.clear();
-        service.resendStateFlagsAfterEntry(world, caster);
-        assertThat(sink.messageIdsTo(LINK, A)).containsExactly(NOTIFY_SELF_STATE_FLAGS);
-        SelfActorStateFlagsS2C resent = SelfActorStateFlagsS2C.parseFrom(
-                sink.to(LINK, A).getFirst().getSerializedMessage());
-        assertThat(resent.getActionStateMask()).isEqualTo(1L << SkillService.STATE_MOUNTED);
-        assertThat(resent.getStateSeq()).isEqualTo(4L);
-    }
-
-    @Test
-    void 指定目标施法实时转向目标偏航角并保留垂直同点旧朝向() throws Exception {
-        start();
-        ScenePlayer caster = player(A);
-        ScenePlayer target = player(B);
-        world.relocateTeamFollower(caster, new com.game.scene.world.Vec3(10, 10, 0));
-        world.relocateTeamFollower(target, new com.game.scene.world.Vec3(10, 20, 0));
-        caster.setRotation(com.game.proto.Rotation.newBuilder().setZ(15).build());
-
-        assertThat(release(1, entity(B))).isZero();
-        assertThat(caster.rotation().getX()).isZero();
-        assertThat(caster.rotation().getY()).isZero();
-        assertThat(caster.rotation().getZ()).isEqualTo(90.0);
-
-        // 目标与施法者仅垂直偏差 -> 不更新朝向
-        clock.advanceMillis(2_100);
-        world.relocateTeamFollower(target, new com.game.scene.world.Vec3(10, 10, 5));
-        assertThat(release(1, entity(B))).isZero();
-        assertThat(caster.rotation().getZ()).isEqualTo(90.0);
-        assertThat(SkillService.lookAtYawDegrees(new com.game.scene.world.Vec3(0, 0, 0),
-                new com.game.scene.world.Vec3(0, 0, 3))).isNull();
-    }
-
-    @Test
-    void 范围技能携带跨场景或冻结目标号时不转向也不广播伪造目标号() throws Exception {
-        start();
-        ScenePlayer caster = player(A);
-        ScenePlayer sameSceneTarget = player(B);
-        ScenePlayer otherSceneTarget = player(C);
-        world.relocateTeamFollower(caster, new com.game.scene.world.Vec3(0, 0, 0));
-        world.relocateTeamFollower(sameSceneTarget, new com.game.scene.world.Vec3(0, 10, 0));
-        world.relocateTeamFollower(otherSceneTarget, new com.game.scene.world.Vec3(10, 0, 0));
-        caster.setRotation(com.game.proto.Rotation.newBuilder().setZ(33).build());
-
-        // 1. 跨场景目标 C：放技能成功但不旋转朝向，且广播 target_entity 清零不泄露实体号
-        sink.clear();
-        assertThat(release(2, entity(C))).isZero();
-        assertThat(caster.rotation().getZ()).isEqualTo(33.0);
-        SkillUsedS2C usedCross = SkillUsedS2C.parseFrom(sink.to(LINK, B).getFirst().getSerializedMessage());
-        assertThat(usedCross.getTargetEntityList()).containsExactly(0L);
-
-        // 2. 同场景但已冻结的目标 B：同样不旋转朝向也不广播其目标号
-        WorldTestAccess.startFreezing(sameSceneTarget);
-        sink.clear();
-        assertThat(release(2, entity(B))).isZero();
-        assertThat(caster.rotation().getZ()).isEqualTo(33.0);
-        SkillUsedS2C usedFrozen = SkillUsedS2C.parseFrom(sink.to(LINK, A).stream()
-                .filter(m -> m.getMessageId() == NOTIFY_USED).findFirst().orElseThrow().getSerializedMessage());
-        assertThat(usedFrozen.getTargetEntityList()).containsExactly(0L);
     }
 
     private static SkillTables withActionMatrix(StateMutexMatrix action) {

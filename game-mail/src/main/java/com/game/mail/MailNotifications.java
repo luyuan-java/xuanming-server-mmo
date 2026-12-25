@@ -37,11 +37,11 @@ public final class MailNotifications {
                                                                          : "error";
                         metrics.counter("game_mail_notifications_total", "outcome", label).increment();
                         if (error != null)
-                            LOG.warn("邮件提醒未确认，权威邮件已保留 failure={}", error.getClass().getSimpleName());
+                            LOG.warn("mail notification not confirmed, the mail itself is saved failure={}", error.getClass().getSimpleName());
                     });
         } catch (RuntimeException failure) {
             metrics.counter("game_mail_notifications_total", "outcome", "error").increment();
-            LOG.warn("邮件提醒未发布，权威邮件已保留 failure={}", failure.getClass().getSimpleName());
+            LOG.warn("mail notification not published, the mail itself is saved failure={}", failure.getClass().getSimpleName());
         }
     }
 }

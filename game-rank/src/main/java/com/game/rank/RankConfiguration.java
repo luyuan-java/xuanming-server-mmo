@@ -1,6 +1,8 @@
 package com.game.rank;
+import com.alibaba.druid.pool.DruidDataSource;
 import com.game.api.asset.*;
 import com.game.api.proto.SceneNodeInfo;
+import com.game.common.player.PlayerProfiles;
 import com.game.common.token.DubboCallAuth;
 import com.game.contract.MessageIdRegistry;
 import com.game.discovery.*;
@@ -34,12 +36,8 @@ public class RankConfiguration {
         return DubboCallAuth.requireFromEnvValue(System.getenv(DubboCallAuth.SECRET_ENV));
     }
     @Bean
-    PbMysql domainTables(DataSource dataSource, DubboCallAuth auth, @Value("${game.rank.require-tidb:true}") boolean require)
-            throws Exception {
-        try (var connection = dataSource.getConnection()) {
-            StrongTiDbConnectionPolicy.verify(connection, require);
-        }
-        return RankTables.sync(dataSource);
+    PbMysql domainTables(DataSource dataSource, DubboCallAuth auth, @Value("${game.rank.require-tidb:true}") boolean require) {
+        return RankTables.sync(dataSource, connection -> StrongTiDbConnectionPolicy.verify(connection, require));
     }
     @Bean
     ConfigTables configTables(@Value("${game.table-dir:config-data/tables}") String path) {
@@ -64,16 +62,20 @@ public class RankConfiguration {
         return new ServiceCallSignatures(secrets, System::currentTimeMillis);
     }
     @Bean(destroyMethod = "close")
-    DomainClientDispatch clientDispatch(RankStore store) {
+    DomainClientDispatch clientDispatch(RankStore store, DataSource source) {
+        // 取连接也不能超过补名字的时限，所以用 Druid 按次限等的那个方法（见 PlayerProfiles.ConnectionSource）
+        PlayerProfiles.ConnectionSource connections = source instanceof DruidDataSource druid
+                ? druid::getConnection : maxWait -> source.getConnection();
+        var reads = new RankClientReads(store, new PlayerProfiles(connections, 1));
         return new DomainClientDispatch(MessageIdRegistry.loadFromClasspath(), "ClientPlayerRank",
                 Set.of("GetRankPage", "GetRankAround"), (method, player, request, budget) -> switch (method) {
-                    case "GetRankPage" -> store.page(player, (GetRankPageRequest) request, budget);
-                    case "GetRankAround" -> store.around(player, (GetRankAroundRequest) request, budget);
+                    case "GetRankPage" -> reads.page(player, (GetRankPageRequest) request, budget);
+                    case "GetRankAround" -> reads.around(player, (GetRankAroundRequest) request, budget);
                     default -> throw new IllegalArgumentException();
                 }, RankProvider::error);
     }
     @Bean(destroyMethod = "close")
-    RankRewardWorker rewardWorker(RankStore store) {
-        return new RankRewardWorker(store, System.getenv("MAIL_PRODUCER_SECRET_RANK"));
+    RankRewardWorker rewardWorker(RankStore store, io.micrometer.core.instrument.MeterRegistry meters) {
+        return new RankRewardWorker(store, System.getenv("MAIL_PRODUCER_SECRET_RANK"), meters);
     }
 }

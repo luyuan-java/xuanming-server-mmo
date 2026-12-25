@@ -1,5 +1,5 @@
 # game-data 本地配置。环境变量（秘密只从这里注入，不进仓库）：
-#   GAME_MYSQL_USER / GAME_MYSQL_PASSWORD  MySQL 账号（与 game-login / game-scene 同口径；空口令时可不设）
+#   MMORPG_SQL_USERNAME / MMORPG_SQL_PASSWORD  库账号，两个都必填（口令可以是空串）
 #   GAME_KAFKA_BOOTSTRAP_SERVERS        Kafka 地址（缺省 127.0.0.1:9092）
 #   GAME_AUDIT_TOPIC_GENERATION         审计 topic 代次（必须与 game-scene 一致，缺省 1）
 #   GAME_ADMIN_TOKEN                    运维接口令牌；不设则 /admin/** 一律 503
@@ -9,26 +9,31 @@
 spring:
   application:
     name: game-data
+  mvc:
+    problemdetails:
+      # 拒绝原因（last_gate、existing_mark_invalid 等）写进应答体；不开时只有状态码，game-ops 分不清该怎么办
+      enabled: true
   lifecycle:
     # 停止消费者（唤醒轮询、等线程退出）在这个上限内完成；SmartLifecycle 停在数据源销毁之前
     timeout-per-shutdown-phase: 20s
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    # useAffectedRows=true：ON DUPLICATE KEY UPDATE 的受影响行数 = 新插入的行数（重放的重复行计 0）
-    url: "jdbc:mysql://127.0.0.1:3306/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000&useAffectedRows=true"
+    # useAffectedRows=true：ON DUPLICATE KEY UPDATE 的受影响行数 = 新插入的行数（重放的重复行计 0）；
+    # innodb_lock_wait_timeout=5：合服按批锁行，比在线服务多等一会，仍远小于 socketTimeout（zone-merge-spec §7.5）
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000&useAffectedRows=true&sessionVariables=innodb_lock_wait_timeout=5"
     username: ${MMORPG_SQL_USERNAME}
     password: ${MMORPG_SQL_PASSWORD}
     druid:
       initial-size: 1
       min-idle: 1
-      # 两条消费线程 + 保留期清理 + 运维查询 / 快照 / 差异 / 回收 dry-run 的事务（data-ops-spec §7.5）
-      max-active: 8
+      # 流水与快照消费各至多 4 条并行落库，其余 8 条留给保留期清理（持锁 + 删行）、审计发件箱转发、运维查询与作业
+      # （AuditTopicScalingPolicy 按这个值算并行度，8 及以下时消费退回串行）
+      max-active: 16
       max-wait: 3000
   sql:
     init:
-      # 只建本服务自己的表（CREATE TABLE IF NOT EXISTS）
+      # 表由发布步骤先建好（docs/design/db-migrations.md），常驻进程不建表，所以不给脚本位置
       mode: never
-      schema-locations: classpath:db/game-data-schema.sql
 
 # 管理端口：actuator（health / prometheus）+ 运维接口 /admin/**。默认只绑本机，不要暴露到公网。
 server:
@@ -46,6 +51,8 @@ management:
       application: ${spring.application.name}
 
 game:
+  # 批量回收按物品表判断能否叠加
+  table-dir: config-data/tables
   audit:
     bootstrap-servers: ${GAME_KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:9092}
     topic-generation: ${GAME_AUDIT_TOPIC_GENERATION:1}
@@ -75,18 +82,13 @@ game:
         interval: 60s
         budget: 3s
         stale-after: 150s
-    # 仅固定商城目录命令与只读订单；签名密钥留在服务端，未配置地址不影响其他运维接口。
-    mall-admin:
-      base-url: ${GAME_DATA_MALL_ADMIN_URL:}
-      secret: ${GAME_MALL_ADMIN_SECRET:}
-      subject: ${GAME_MALL_ADMIN_SUBJECT:mall-admin}
     retention:
-      # 资产流水保留期；0 = 永久保留（同 mmorpg）
-      transaction-log: ${GAME_DATA_TXLOG_RETENTION:0s}
-      # 上下线 / 周期快照（LOGIN / LOGOUT / PERIODIC）保留期；0 = 永久保留（同 mmorpg）
-      player-snapshot: ${GAME_DATA_SNAPSHOT_RETENTION:0s}
+      # 资产流水保留期（同主仓 180 天）；0 = 永久保留
+      transaction-log: ${GAME_DATA_TXLOG_RETENTION:180d}
+      # 上下线 / 周期快照（LOGIN / LOGOUT / PERIODIC）保留期（同主仓 14 天）；0 = 永久保留
+      player-snapshot: ${GAME_DATA_SNAPSHOT_RETENTION:14d}
       # 运维 / 安全快照（GM_MANUAL / PRE_MAINTENANCE / PRE_ROLLBACK / PRE_GM_EDIT）保留期；0 = 永久保留（撤销依据，缺省永久）。
-      # 启动约束：流水保留期为 0，或不短于上下线快照保留期且后者非 0（data-ops-spec §3.7）；生产值随部署批次给出（Q11）
+      # 启动约束：流水保留期为 0，或不短于上下线快照保留期且后者非 0（data-ops-spec §3.7）
       gm-snapshot: ${GAME_DATA_GM_SNAPSHOT_RETENTION:0s}
     ops:
       # 改玩家数据的运维写操作总开关（回档执行、取消作业；批次 7.2b）。关闭时这些接口回 503 ops_disabled，只读与 dry-run 照常。
@@ -112,6 +114,8 @@ game:
     recall:
       # 一次回收（含 dry-run）至多匹配多少行源流水；超出 422 result_truncated、零变更
       max-rows: 10000
+      # 窗口结束后至少再过多久才能执行：流水随存档落库，要长于 scene 的存盘周期（game.scene.save-interval，缺省 300s）
+      ingest-slack: ${GAME_DATA_RECALL_INGEST_SLACK:6m}
     rollback:
       guild:
         # 帮会检查前的沉降等待与写后复查前的等待（同基线 30 s / 10 s，Q6）；本机切片脚本调小

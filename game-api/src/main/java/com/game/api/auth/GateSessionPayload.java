@@ -75,6 +75,7 @@ final class GateSessionPayload {
         out.writeInt(digest.length);
         out.write(digest);
         writeString(out, s.getReleaseTrack());
+        writeString(out, s.getClientDeviceDigest());
     }
 
     private static void writeString(DataOutputStream out, String value) throws IOException {

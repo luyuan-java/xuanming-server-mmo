@@ -16,7 +16,13 @@ import java.util.*;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 
-/** 生产者游标、分数、封榜快照、发信意图同一TiDB权威；不从Redis排序推导资产奖励。 */
+/**
+ * 生产者游标、分数、封榜快照、发信意图同一TiDB权威；不从Redis排序推导资产奖励。
+ *
+ * <p>锁序只有一条：榜行 → 片行（按片号升序）→ 分数行（docs/design/leaderboard.md）。写分先锁自己那一片的行、不碰榜行，
+ * 本片还没有行时才锁榜行、在榜行锁里建。封榜、摘榜、隐藏整代先锁榜行，再按片号升序锁本代全部片行：建片行要先拿榜行锁，
+ * 所以它们锁住的就是本代此刻全部的片行，之后不会冒出新的。
+ */
 public final class RankStore {
     public static final class Reject extends RuntimeException {
         final int tip;
@@ -29,6 +35,12 @@ public final class RankStore {
     static final int CLOSED = RankErrorTip.rank_error.kRankGenerationClosed_VALUE;
     static final int CONFLICT = RankErrorTip.rank_error.kRankRequestConflict_VALUE;
     static final int CURSOR = RankErrorTip.rank_error.kRankSettlementPending_VALUE;
+    private static final int OPEN = RankGenerationState.RANK_GENERATION_OPEN_VALUE;
+    private static final int SEALED = RankGenerationState.RANK_GENERATION_SEALED_VALUE;
+    /** 来源片号的上限（不含）。封榜、摘榜、隐藏整代要锁住本代全部片行，片数必须有界；现有生产者 match 用 64 片。 */
+    static final int MAX_SOURCE_SHARDS = 1024;
+    /** 别的片抢先插入了同一个新实体时，整笔最多跑几遍。 */
+    private static final int MAX_SUBMIT_ATTEMPTS = 3;
     /** 精确名次上限：翻页与范围计数只数到第 N 名，之后显示「N+」（rank=0, beyond_rank_limit=true）。 */
     public static final long RANK_EXACT_LIMIT = 10_000L;
     private static final String RANK_INDEX_ORDER = "order_key,achieved_ms,entity_id";
@@ -47,7 +59,7 @@ public final class RankStore {
     }
     RankStore(AuthorityJdbc sql, AuthorityIds ids, IntPredicate items, LongSupplier clock, long rankLimit) {
         if (rankLimit <= 0)
-            throw new IllegalArgumentException("rankLimit 必须为正数");
+            throw new IllegalArgumentException("rankLimit must be positive");
         this.sql = sql;
         this.ids = ids;
         this.items = items;
@@ -65,10 +77,10 @@ public final class RankStore {
         if (!condition)
             throw new Reject(tip);
     }
-    private static final String BC = "board_id,board_type,scope,scope_id,period,generation,producer,source_epoch,committed_cursor,"
-                                     + "ascending,state,settlement_id,open_request_hash,deleted_ms,entries";
+    private static final String BC = "board_id,board_type,scope,scope_id,period,generation,producer,source_epoch,"
+                                     + "ascending,state,settlement_id,open_request_hash,deleted_ms";
     private record Board(long id, int type, int scope, long scopeId, String period, long generation, String producer, long epoch,
-            long cursor, boolean ascending, int state, long settlement, String openHash, long deleted, long entries) {
+            boolean ascending, int state, long settlement, String openHash, long deleted) {
         RankBoardKey key() {
             return RankBoardKey.newBuilder()
                     .setBoardType(type)
@@ -80,18 +92,46 @@ public final class RankStore {
         }
     }
     private static Board board(ResultSet r) throws SQLException {
-        return new Board(u64(r, 1), r.getInt(2), r.getInt(3), u64(r, 4), r.getString(5), u64(r, 6), r.getString(7), u64(r, 8), u64(r, 9),
-                r.getBoolean(10), r.getInt(11), u64(r, 12), r.getString(13), u64(r, 14), u64(r, 15));
+        return new Board(u64(r, 1), r.getInt(2), r.getInt(3), u64(r, 4), r.getString(5), u64(r, 6), r.getString(7), u64(r, 8),
+                r.getBoolean(9), r.getInt(10), u64(r, 11), r.getString(12), u64(r, 13));
     }
     private static boolean valid(RankBoardKey key, boolean open) {
-        return key.getBoardType() != 0 && key.getScopeValue() >= 1 && key.getScopeValue() <= 4 && key.getPeriod().length() <= 64
+        return key.getBoardType() != 0 && key.getScopeValue() >= 1 && key.getScopeValue() <= 4 && key.getPeriodBytes().size() <= 64
                 && (!open || (!key.getPeriod().isEmpty() && key.getGeneration() != 0));
     }
-    private static Board owned(AuthorityJdbc.Session s, long id, String caller, long generation, long epoch) throws SQLException {
-        var b = s.one("SELECT " + BC + " FROM rank_board WHERE board_id=? FOR UPDATE", RankStore::board, U(id));
+    private static Board lockBoard(AuthorityJdbc.Session s, long id) throws SQLException {
+        return s.one("SELECT " + BC + " FROM rank_board WHERE board_id=? FOR UPDATE", RankStore::board, U(id));
+    }
+    /** 写分与封榜共用的前提：榜在、调用方是开榜方、代次与来源纪元对得上、没有被隐藏。 */
+    private static void requireCurrent(Board b, String caller, long generation, long epoch) {
         require(b != null, NOT_FOUND);
-        require(b.producer.equals(caller) && b.generation == generation && (epoch == 0 || b.epoch == epoch), CONFLICT);
-        return b;
+        require(b.producer.equals(caller), INVALID);
+        require(b.generation == generation && b.epoch == epoch && b.deleted == 0, CONFLICT);
+    }
+    /** 一片的行：{@code committed} 是本片已落账到的游标，{@code entries} 是记在本片名下的实体数。 */
+    private record Shard(int number, long committed, long entries) {}
+    private static final String SHARD = "SELECT source_shard,committed_cursor,entries FROM rank_board_shard WHERE board_id=? AND generation=?";
+    private static Shard shard(ResultSet r) throws SQLException {
+        return new Shard(r.getInt(1), u64(r, 2), u64(r, 3));
+    }
+    /** @return 锁住的本片行；本片还没有行时为 null */
+    private static Shard lockShard(AuthorityJdbc.Session s, long board, long generation, int number) throws SQLException {
+        return s.one(SHARD + " AND source_shard=? FOR UPDATE", RankStore::shard, U(board), U(generation), number);
+    }
+    /** 按片号升序锁住本代全部片行。调用方必须已持榜行锁。 */
+    private static List<Shard> lockAllShards(AuthorityJdbc.Session s, Board b) throws SQLException {
+        return s.list(SHARD + " ORDER BY source_shard FOR UPDATE", RankStore::shard, U(b.id), U(b.generation));
+    }
+    /** 一条多行 INSERT；{@code args} 按列序逐行排好，没有行就什么都不做。 */
+    private static void insertRows(AuthorityJdbc.Session s, String table, String columns, List<Object> args, String onDuplicate)
+            throws SQLException {
+        if (args.isEmpty())
+            return;
+        int width = columns.split(",").length;
+        String row = "(" + String.join(",", Collections.nCopies(width, "?")) + ")";
+        s.update("INSERT INTO " + table + " (" + columns + ") VALUES "
+                         + String.join(",", Collections.nCopies(args.size() / width, row)) + onDuplicate,
+                args.toArray());
     }
     public OpenRankGenerationResponse open(String caller, OpenRankGenerationRequest in, Deadline d) throws SQLException {
         require(valid(in.getBoard(), true) && caller.equals(in.getProducer()) && in.getSourceEpoch() != 0 && in.getRequestId() != 0,
@@ -101,9 +141,9 @@ public final class RankStore {
         var k = in.getBoard();
         return sql.tx(d, s -> {
             s.update("INSERT IGNORE INTO rank_board "
-                     + "(board_id,board_type,scope,scope_id,period,generation,producer,source_epoch,committed_cursor,ascending,state,"
-                     + "settlement_id,open_request_id,open_request_hash,created_ms,sealed_ms,deleted_ms,entries) VALUES "
-                     + "(?,?,?,?,?,?,?,?,0,?,1,0,?,?,?,0,0,0)",
+                     + "(board_id,board_type,scope,scope_id,period,generation,producer,source_epoch,ascending,state,"
+                     + "settlement_id,open_request_id,open_request_hash,created_ms,sealed_ms,deleted_ms) VALUES "
+                     + "(?,?,?,?,?,?,?,?,?,1,0,?,?,?,0,0)",
                     U(id), k.getBoardType(), k.getScopeValue(), U(k.getScopeId()), k.getPeriod(), U(k.getGeneration()), caller,
                     U(in.getSourceEpoch()), in.getAscending() ? 1 : 0, U(in.getRequestId()), hash, clock.getAsLong());
             var b = s.one("SELECT " + BC
@@ -113,49 +153,28 @@ public final class RankStore {
             return OpenRankGenerationResponse.newBuilder().setBoardId(b.id).setDuplicated(b.id != id).build();
         });
     }
-    private static final int MAX_NEW_ENTITY_RACE_RETRIES = 3;
 
-    private static Board ownedReadOnly(AuthorityJdbc.Session s, long id, String caller, long generation, long epoch) throws SQLException {
-        var b = s.one("SELECT " + BC + " FROM rank_board WHERE board_id=?", RankStore::board, U(id));
-        require(b != null, NOT_FOUND);
-        require(b.producer.equals(caller) && b.generation == generation && (epoch == 0 || b.epoch == epoch), CONFLICT);
-        return b;
-    }
+    /** 一个实体在本代的分数行里合并时要用的列。 */
+    private record Score(long entity, long score, long achieved, long version) {}
+    private static final String SCORE_COLUMNS = "board_id,generation,entity_id,score,order_key,achieved_ms,source_cursor,score_version";
 
-    private static boolean isDuplicateKey(SQLException e) {
-        for (Throwable t = e; t != null; t = t.getCause()) {
-            if (t instanceof SQLException sqlEx) {
-                if (sqlEx.getErrorCode() == 1062 || "23505".equals(sqlEx.getSQLState())
-                        || "23000".equals(sqlEx.getSQLState())) {
-                    return true;
-                }
-            }
+    /** 这一批要新插入的实体刚被别的片的批次抢先插入。整笔回滚重跑即可：重跑时那一行已经在，会被锁住再按现值合并。 */
+    private static final class ScoreInsertRace extends SQLException {
+        ScoreInsertRace(SQLException duplicate) {
+            super("rank entity was inserted concurrently", duplicate);
         }
-        return false;
-    }
-
-    private static long sumShardEntries(AuthorityJdbc.Session s, long boardId, long generation, long fallbackBoardEntries) throws SQLException {
-        Long sum = s.one("SELECT SUM(entries) FROM rank_board_shard WHERE board_id=? AND generation=?",
-                r -> r.getObject(1) == null ? null : u64(r, 1), U(boardId), U(generation));
-        return sum != null ? sum : fallbackBoardEntries;
-    }
-
-    public SubmitRankScoresResponse submit(String caller, SubmitRankScoresRequest in, Deadline d) throws SQLException {
-        return submitShard(caller, in, 0, d);
     }
 
     /**
-     * 同榜写入按来源片并行（主仓缺口清单第 17 条）：
-     * <ul>
-     *   <li>只读校验 {@code rank_board} 元数据，不再锁榜行；</li>
-     *   <li>仅锁本片 {@code rank_board_shard (board_id, generation, source_shard)} 推进片内游标与条目计数；</li>
-     *   <li>同实体跨片写入靠 {@code rank_score ... FOR UPDATE} 行锁串行，新实体并发撞唯一键整笔重试。</li>
-     * </ul>
+     * 写一批分数。游标与幂等按来源片各自连续：同片的批次由本片的行串行，不同片互不等待；
+     * 同一实体被两片同时改，靠分数行的行锁串行，两边都把它当新实体插入时后到的一笔重跑。
      */
-    public SubmitRankScoresResponse submitShard(String caller, SubmitRankScoresRequest in, int sourceShard, Deadline d) throws SQLException {
-        require(sourceShard >= 0 && in.getBoardId() != 0 && in.getGeneration() != 0 && in.getSourceEpoch() != 0 && in.getSourceCursor() != 0
-                        && in.getRequestId() != 0 && in.getEntriesCount() > 0 && in.getEntriesCount() <= 128 && in.getModeValue() >= 1
-                        && in.getModeValue() <= 3,
+    public SubmitRankScoresResponse submit(String caller, SubmitRankScoresRequest in, Deadline d) throws SQLException {
+        require(in.getBoardId() != 0 && in.getGeneration() != 0 && in.getSourceEpoch() != 0 && in.getSourceCursor() != 0
+                        && in.getRequestId() != 0 && in.getSourceShard() >= 0 && in.getSourceShard() < MAX_SOURCE_SHARDS
+                        && in.getEntriesCount() > 0 && in.getEntriesCount() <= 128
+                        && in.getModeValue() >= RankSubmitMode.RANK_SUBMIT_SET_IF_HIGHER_VALUE
+                        && in.getModeValue() <= RankSubmitMode.RANK_SUBMIT_INCREMENT_VALUE,
                 INVALID);
         var sorted = new ArrayList<>(in.getEntriesList());
         sorted.sort((a, b) -> Long.compareUnsigned(a.getEntityId(), b.getEntityId()));
@@ -165,100 +184,107 @@ public final class RankStore {
             prior = e.getEntityId();
         }
         String hash = ServiceCallSignatures.digest(in);
-        for (int attempt = 0; ; attempt++) {
+        for (int attempt = 1;; attempt++) {
             try {
-                return submitShardOnce(caller, in, sourceShard, sorted, hash, d);
-            } catch (SQLException e) {
-                if (attempt + 1 < MAX_NEW_ENTITY_RACE_RETRIES && isDuplicateKey(e)) {
-                    continue;
-                }
-                throw e;
+                return sql.tx(d, s -> submitOnce(s, caller, in, sorted, hash));
+            } catch (ScoreInsertRace race) {
+                if (attempt == MAX_SUBMIT_ATTEMPTS)
+                    throw race;
             }
         }
     }
 
-    private SubmitRankScoresResponse submitShardOnce(String caller, SubmitRankScoresRequest in, int sourceShard,
-                                                     List<RankScoreInput> sorted, String hash, Deadline d) throws SQLException {
-        return sql.tx(d, s -> {
-            // 读榜行元信息，不加 FOR UPDATE，避免跨来源片争抢同一榜行
-            var b = ownedReadOnly(s, in.getBoardId(), caller, in.getGeneration(), in.getSourceEpoch());
-            require(b.deleted == 0, CONFLICT);
-            // 确保并仅锁本来源片行
-            s.update("INSERT INTO rank_board_shard (board_id,generation,source_shard,committed_cursor,entries) VALUES (?,?,?,0,0) "
-                     + "ON DUPLICATE KEY UPDATE board_id=board_id",
-                    U(b.id), U(b.generation), sourceShard);
-            long shardCursor = s.one("SELECT committed_cursor FROM rank_board_shard WHERE board_id=? AND generation=? AND source_shard=? FOR UPDATE",
-                    r -> u64(r, 1), U(b.id), U(b.generation), sourceShard);
-            if (Long.compareUnsigned(in.getSourceCursor(), shardCursor) <= 0) {
-                var old = s.one("SELECT request_hash FROM rank_input_receipt WHERE board_id=? AND generation=? AND source_shard=? AND source_cursor=?",
-                        r -> r.getString(1), U(b.id), U(b.generation), sourceShard, U(in.getSourceCursor()));
-                require(hash.equals(old), CONFLICT);
-                return SubmitRankScoresResponse.newBuilder().setCommittedCursor(shardCursor).setDuplicated(true).build();
+    private SubmitRankScoresResponse submitOnce(AuthorityJdbc.Session s, String caller, SubmitRankScoresRequest in,
+            List<RankScoreInput> sorted, String hash) throws SQLException {
+        long id = in.getBoardId(), generation = in.getGeneration(), cursor = in.getSourceCursor();
+        int number = in.getSourceShard();
+        // 已有片行时榜行只普通读：事务是读已提交，封榜、摘榜要先拿到全部片行锁才能提交，持着片锁读到的就是提交点的榜行。
+        // 还没有片行就要在榜行锁里建，才和它们互斥；拿到榜行锁再看一次，同一片的另一笔可能刚建好。
+        Shard shard = lockShard(s, id, generation, number);
+        boolean locked = shard == null;
+        var b = locked ? lockBoard(s, id) : s.one("SELECT " + BC + " FROM rank_board WHERE board_id=?", RankStore::board, U(id));
+        if (locked)
+            shard = lockShard(s, id, generation, number);
+        requireCurrent(b, caller, generation, in.getSourceEpoch());
+        long committed = shard == null ? 0 : shard.committed;
+        if (Long.compareUnsigned(cursor, committed) <= 0) {
+            String accepted = s.one("SELECT request_hash FROM rank_input_receipt WHERE board_id=? AND generation=? AND source_shard=? AND source_cursor=?",
+                    r -> r.getString(1), U(id), U(generation), number, U(cursor));
+            if (accepted == null)
+                throw new SQLException("rank input receipt is missing below the committed cursor");
+            require(accepted.equals(hash), CONFLICT);
+            return SubmitRankScoresResponse.newBuilder().setCommittedCursor(committed).setDuplicated(true).build();
+        }
+        require(b.state == OPEN, CLOSED);
+        require(committed != -1L && cursor == committed + 1, CURSOR);
+
+        // 摘榜在这一代内是终局：被摘的实体跳过，这一批照样推进游标，其他实体照常写
+        var batch = new ArrayList<Object>(List.of(U(id), U(generation)));
+        for (var e : sorted) batch.add(U(e.getEntityId()));
+        String marks = String.join(",", Collections.nCopies(sorted.size(), "?"));
+        var removed = new HashSet<>(s.list("SELECT entity_id FROM rank_removed_entry WHERE board_id=? AND generation=? AND entity_id IN (" + marks + ")",
+                r -> u64(r, 1), batch.toArray()));
+        // 锁住已有的行：读到的就是提交点的值，合并不会拿旧值盖掉别的片刚写的分数
+        var existing = new HashMap<Long, Score>();
+        for (var row : s.list("SELECT entity_id,score,achieved_ms,score_version FROM rank_score WHERE board_id=? AND generation=? AND entity_id IN (" + marks
+                                + ") ORDER BY entity_id FOR UPDATE",
+                     r -> new Score(u64(r, 1), r.getLong(2), u64(r, 3), u64(r, 4)), batch.toArray()))
+            existing.put(row.entity, row);
+        var merged = new ArrayList<Object>();
+        var fresh = new ArrayList<Object>();
+        long added = 0;
+        for (var e : sorted) {
+            if (removed.contains(e.getEntityId()))
+                continue;
+            Score old = existing.get(e.getEntityId());
+            // 不同片的批次到达顺序不代表发生顺序：带版本时旧版本迟到直接跳过，否则榜分会退回旧值
+            if (old != null && e.getScoreVersion() != 0 && Long.compareUnsigned(e.getScoreVersion(), old.version) <= 0)
+                continue;
+            long score = e.getScore();
+            if (in.getMode() == RankSubmitMode.RANK_SUBMIT_INCREMENT) {
+                try {
+                    score = Math.addExact(old == null ? 0 : old.score, score);
+                } catch (ArithmeticException overflow) {
+                    throw new Reject(INVALID);
+                }
             }
-            require(b.state == 1, CLOSED);
-            require(shardCursor != -1L && in.getSourceCursor() == shardCursor + 1, CURSOR);
-            // 整批一次锁读（按 entity_id 升序防死锁）、一次多行写；新增实体同步累加本片 entries
-            var readArgs = new ArrayList<Object>(sorted.size() + 2);
-            readArgs.add(U(b.id));
-            readArgs.add(U(b.generation));
-            for (var e : sorted) readArgs.add(U(e.getEntityId()));
-            String inMarks = String.join(",", Collections.nCopies(sorted.size(), "?"));
-            Set<Long> removed = new HashSet<>();
-            for (Long entityId : s.list("SELECT entity_id FROM rank_removed_entry WHERE board_id=? AND generation=? AND entity_id IN ("
-                            + inMarks + ")",
-                    r -> u64(r, 1), readArgs.toArray())) {
-                removed.add(entityId);
-            }
-            Map<Long, long[]> existing = new HashMap<>(sorted.size() * 2);
-            for (var row : s.list("SELECT entity_id,score,achieved_ms FROM rank_score WHERE board_id=? AND generation=? AND entity_id IN ("
-                            + inMarks + ") ORDER BY entity_id FOR UPDATE",
-                    r -> new long[] {u64(r, 1), r.getLong(2), u64(r, 3)}, readArgs.toArray())) {
-                existing.put(row[0], new long[] {row[1], row[2]});
-            }
-            var writeRows = new ArrayList<String>(sorted.size());
-            var writeArgs = new ArrayList<Object>(sorted.size() * 7);
-            long added = 0;
-            for (var e : sorted) {
-                if (removed.contains(e.getEntityId()))
-                    continue;
-                var old = existing.get(e.getEntityId());
-                long value = e.getScore(), achieved = e.getAchievedMs();
-                if (in.getModeValue() == 3)
-                    try {
-                        value = Math.addExact(old == null ? 0 : old[0], value);
-                    } catch (ArithmeticException overflow) {
-                        throw new Reject(INVALID);
-                    }
-                if (in.getModeValue() == 1 && old != null && (b.ascending ? value >= old[0] : value <= old[0]))
-                    continue;
-                if (old != null && value == old[0])
-                    achieved = old[1];
-                if (old == null)
-                    added++;
-                writeRows.add("(?,?,?,?,?,?,?)");
-                writeArgs.add(U(b.id));
-                writeArgs.add(U(b.generation));
-                writeArgs.add(U(e.getEntityId()));
-                writeArgs.add(value);
-                writeArgs.add(orderKey(b.ascending, value));
-                writeArgs.add(U(achieved));
-                writeArgs.add(U(in.getSourceCursor()));
-            }
-            if (!writeRows.isEmpty()) {
-                s.update("INSERT INTO rank_score (board_id,generation,entity_id,score,order_key,achieved_ms,source_cursor) VALUES "
-                         + String.join(",", writeRows)
-                         + " ON DUPLICATE KEY UPDATE score=VALUES(score),order_key=VALUES(order_key),"
-                         + "achieved_ms=VALUES(achieved_ms),source_cursor=VALUES(source_cursor)",
-                        writeArgs.toArray());
-            }
-            s.update("INSERT INTO rank_input_receipt (board_id,generation,source_shard,source_cursor,request_id,request_hash,committed_ms) VALUES "
-                     + "(?,?,?,?,?,?,?)",
-                    U(b.id), U(b.generation), sourceShard, U(in.getSourceCursor()), U(in.getRequestId()), hash, clock.getAsLong());
+            if (in.getMode() == RankSubmitMode.RANK_SUBMIT_SET_IF_HIGHER && old != null
+                    && (b.ascending ? score >= old.score : score <= old.score))
+                continue;
+            // 带版本的生产者自己定达成时刻，与到达顺序无关；不带版本的分数变了才更新
+            long achieved = old == null || score != old.score || e.getScoreVersion() != 0 ? e.getAchievedMs() : old.achieved;
+            Collections.addAll(old == null ? fresh : merged, U(id), U(generation), U(e.getEntityId()), score, orderKey(b.ascending, score),
+                    U(achieved), U(cursor), U(e.getScoreVersion()));
+            if (old == null)
+                added++;
+        }
+        insertRows(s, "rank_score", SCORE_COLUMNS, merged,
+                " ON DUPLICATE KEY UPDATE score=VALUES(score),order_key=VALUES(order_key),achieved_ms=VALUES(achieved_ms),"
+                        + "source_cursor=VALUES(source_cursor),score_version=VALUES(score_version)");
+        try {
+            // 新实体不带 ON DUPLICATE KEY：别的片可能刚插入同一个实体，这里没锁住过它，盖上去就丢了对方的分数
+            insertRows(s, "rank_score", SCORE_COLUMNS, fresh, "");
+        } catch (SQLException e) {
+            throw duplicateKey(e) ? new ScoreInsertRace(e) : e;
+        }
+        s.update("INSERT INTO rank_input_receipt (board_id,generation,source_shard,source_cursor,request_id,request_hash,committed_ms) VALUES "
+                 + "(?,?,?,?,?,?,?)",
+                U(id), U(generation), number, U(cursor), U(in.getRequestId()), hash, clock.getAsLong());
+        if (shard == null)
+            s.update("INSERT INTO rank_board_shard (board_id,generation,source_shard,committed_cursor,entries) VALUES (?,?,?,?,?)",
+                    U(id), U(generation), number, U(cursor), added);
+        else
             s.update("UPDATE rank_board_shard SET committed_cursor=?,entries=entries+? WHERE board_id=? AND generation=? AND source_shard=?",
-                    U(in.getSourceCursor()), U(added), U(b.id), U(b.generation), sourceShard);
-            return SubmitRankScoresResponse.newBuilder().setCommittedCursor(in.getSourceCursor()).build();
-        });
+                    U(cursor), added, U(id), U(generation), number);
+        return SubmitRankScoresResponse.newBuilder().setCommittedCursor(cursor).build();
     }
+
+    /** 1062 是 MySQL / TiDB 的错误号，23505 是 H2 的 SQLState（单测）。 */
+    private static boolean duplicateKey(SQLException e) {
+        return e.getErrorCode() == 1062 || "23505".equals(e.getSQLState());
+    }
+
+    /** 一笔事务内留下完整快照与全部发信意图，不靠事后补扫生成缺的奖励。 */
     public FreezeRankGenerationResponse freeze(String caller, FreezeRankGenerationRequest in, Deadline d) throws SQLException {
         int top = in.getTopN() == 0 ? 100 : in.getTopN();
         require(in.getBoardId() != 0 && in.getGeneration() != 0 && in.getSourceEpoch() != 0 && in.getRequestId() != 0 && top > 0
@@ -277,14 +303,14 @@ public final class RankStore {
             }
         }
         String hash = ServiceCallSignatures.digest(in);
-        long settlement = ids.reserve(d, top + 1);
+        long settlement = ids.next(d);
         long[] rewardIds = new long[top];
         for (int i = 0; i < top; i++)
             if (rewarded.get(i + 1))
-                rewardIds[i] = settlement + i + 1;
+                rewardIds[i] = ids.next(d);
         return sql.tx(d, s -> {
-            var b = owned(s, in.getBoardId(), caller, in.getGeneration(), in.getSourceEpoch());
-            require(b.deleted == 0, CONFLICT);
+            var b = lockBoard(s, in.getBoardId());
+            requireCurrent(b, caller, in.getGeneration(), in.getSourceEpoch());
             if (b.settlement != 0) {
                 var old = s.one("SELECT request_hash,winner_count FROM rank_settlement WHERE settlement_id=?",
                         r -> new Object[] {r.getString(1), u64(r, 2)}, U(b.settlement));
@@ -295,23 +321,12 @@ public final class RankStore {
                         .setDuplicated(true)
                         .build();
             }
-            require(b.state == 1, CLOSED);
-            // 封榜先锁榜行（上文 owned），再按片号升序锁全部来源片行，汇总最终游标与总条目数
-            var shards = s.list("SELECT source_shard,committed_cursor,entries FROM rank_board_shard WHERE board_id=? AND generation=? ORDER BY source_shard FOR UPDATE",
-                    r -> new long[] {r.getInt(1), u64(r, 2), u64(r, 3)}, U(b.id), U(b.generation));
-            long finalCursor = b.cursor;
-            long totalEntries = b.entries;
-            if (!shards.isEmpty()) {
-                long shard0Cursor = 0L;
-                long sumEntries = 0L;
-                for (var sh : shards) {
-                    if (sh[0] == 0) shard0Cursor = sh[1];
-                    sumEntries += sh[2];
-                }
-                finalCursor = shards.size() == 1 ? shards.getFirst()[1] : Math.max(shard0Cursor, b.cursor);
-                totalEntries = sumEntries;
-            }
-            require(shards.size() > 1 || finalCursor == in.getExpectedSourceCursor(), CURSOR);
+            require(b.state == OPEN, CLOSED);
+            // 锁住全部片行：在途的批次都已提交或还没开始，之后的批次读到封榜状态被拒。
+            // 生产者报的是各片最终游标之和，少一批都不能封：那一批的分数会永远丢在榜外
+            long finalCursor = 0;
+            for (var shard : lockAllShards(s, b)) finalCursor += shard.committed;
+            require(finalCursor == in.getExpectedSourceCursor(), CURSOR);
             var winners = s.list("SELECT entity_id,score,achieved_ms FROM rank_score WHERE board_id=? AND generation=? ORDER BY "
                             + RANK_INDEX_ORDER + " LIMIT ?",
                     r -> new long[] {u64(r, 1), r.getLong(2), u64(r, 3)}, U(b.id), U(b.generation), top);
@@ -320,72 +335,80 @@ public final class RankStore {
                      + "(settlement_id,board_id,generation,source_epoch,final_cursor,request_id,request_hash,winner_count,sealed_ms) "
                      + "VALUES (?,?,?,?,?,?,?,?,?)",
                     U(settlement), U(b.id), U(b.generation), U(b.epoch), U(finalCursor), U(in.getRequestId()), hash, winners.size(), now);
-            for (int i = 0; i < winners.size(); i++) {
-                var w = winners.get(i);
-                int place = i + 1;
-                s.update("INSERT INTO rank_snapshot (settlement_id,`rank`,entity_id,score,achieved_ms) VALUES (?,?,?,?,?)", U(settlement),
-                        place, U(w[0]), w[1], U(w[2]));
+            var snapshots = new ArrayList<Object>();
+            var rewards = new ArrayList<Object>();
+            for (int place = 1; place <= winners.size(); place++) {
+                var w = winners.get(place - 1);
+                Collections.addAll(snapshots, U(settlement), place, U(w[0]), w[1], U(w[2]));
                 for (var tier : in.getRewardsList())
                     if (place >= tier.getFirstRank() && place <= tier.getLastRank())
-                        s.update("INSERT INTO rank_mail_reward "
-                                 + "(reward_id,settlement_id,player_id,`rank`,attachments,status,mail_id,next_attempt_ms,lease_until_ms,"
-                                 + "lease_token,attempts,created_ms,updated_ms) VALUES (?,?,?,?,?,1,0,?,0,0,0,?,?)",
-                                U(rewardIds[i]), U(settlement), U(w[0]), place, tier.getAttachments().toByteArray(), now, now, now);
+                        // 过期时刻在这里写定，之后每次重投原样带上：重启、换副本都不改变载荷摘要
+                        Collections.addAll(rewards, U(rewardIds[place - 1]), U(settlement), U(w[0]), place, tier.getAttachments().toByteArray(),
+                                REWARD_PENDING, 0L, now, 0L, 0L, 0, now, now, now + RankRewardPolicy.MAIL_WINDOW_MS);
             }
-            s.update("UPDATE rank_board SET state=2,committed_cursor=?,entries=?,settlement_id=?,sealed_ms=? WHERE board_id=?",
-                    U(finalCursor), U(totalEntries), U(settlement), now, U(b.id));
+            // 前 N 名最多 1000 个：各一条多行语句写完，逐行写会在持着榜行与全部片行锁时跑上千次往返
+            insertRows(s, "rank_snapshot", "settlement_id,`rank`,entity_id,score,achieved_ms", snapshots, "");
+            insertRows(s, "rank_mail_reward", "reward_id,settlement_id,player_id,`rank`,attachments,status,mail_id,next_attempt_ms,"
+                    + "lease_until_ms,lease_token,attempts,created_ms,updated_ms,expire_ms", rewards, "");
+            s.update("UPDATE rank_board SET state=?,settlement_id=?,sealed_ms=? WHERE board_id=?", SEALED, U(settlement), now, U(b.id));
             return FreezeRankGenerationResponse.newBuilder().setSettlementId(settlement).setWinnerCount(winners.size()).build();
         });
     }
-    /** 后台管理（经双人复核）可按单条摘除任意榜上作弊条目；整代隐藏仍严格仅允许开榜方。 */
+    /** 后台管理（经双人复核）的调用方名。 */
     public static final String ADMIN_CALLER = "admin";
-    public void remove(String caller, RemoveRankEntryRequest in, boolean hide, Deadline d) throws SQLException {
+    /**
+     * 摘掉一个实体，或隐藏整代（{@code hide}）。开榜方可以摘自己榜上的、隐藏自己的整代；后台可以摘任意榜上的单个实体。
+     * 整代隐藏只许开榜方：系统开的榜被隐藏之后，开榜方的提交会一直失败，这一步要它自己做。
+     *
+     * @return 同一请求的重放，这次什么都没做
+     */
+    public boolean remove(String caller, RemoveRankEntryRequest in, boolean hide, Deadline d) throws SQLException {
         require(in.getBoardId() != 0 && in.getGeneration() != 0 && in.getRequestId() != 0
                         && (hide ? in.getEntityId() == 0 : in.getEntityId() != 0),
                 INVALID);
         String hash = (hide ? "hide:" : "remove:") + ServiceCallSignatures.digest(in);
-        sql.tx(d, s -> {
-            var b = s.one("SELECT " + BC + " FROM rank_board WHERE board_id=? FOR UPDATE", RankStore::board, U(in.getBoardId()));
+        return sql.tx(d, s -> {
+            var b = lockBoard(s, in.getBoardId());
             require(b != null, NOT_FOUND);
-            require((b.producer.equals(caller) || (!hide && ADMIN_CALLER.equals(caller))) && b.generation == in.getGeneration(), CONFLICT);
+            require(b.producer.equals(caller) || (!hide && ADMIN_CALLER.equals(caller)), INVALID);
+            require(b.generation == in.getGeneration(), CONFLICT);
             var old = s.one("SELECT request_hash FROM rank_mutation WHERE board_id=? AND generation=? AND request_id=?",
                     r -> r.getString(1), U(b.id), U(b.generation), U(in.getRequestId()));
             if (old != null) {
                 require(old.equals(hash), CONFLICT);
-                return null;
+                return true;
             }
-            if (hide)
-                s.update("UPDATE rank_board SET deleted_ms=? WHERE board_id=?", clock.getAsLong(), U(b.id));
-            else {
-                require(b.state == 1 && b.deleted == 0, CLOSED);
-                // 移除同样先锁榜行、再按片号升序锁全部来源片行，防并发写片复活或计数漂移
-                var shards = s.list("SELECT source_shard,entries FROM rank_board_shard WHERE board_id=? AND generation=? ORDER BY source_shard FOR UPDATE",
-                        r -> new long[] {r.getInt(1), u64(r, 2)}, U(b.id), U(b.generation));
-                // 墓碑与删分同事务写入，防止迟到或后续分数批次将已摘除作弊实体重新带回榜上。
+            require(hide || (b.state == OPEN && b.deleted == 0), CLOSED);
+            // 写分只锁自己那一片：不锁全部片行的话，在途的批次会把人写回榜上，或写进已隐藏的一代
+            var shards = lockAllShards(s, b);
+            long now = clock.getAsLong();
+            if (hide) {
+                s.update("UPDATE rank_board SET deleted_ms=? WHERE board_id=?", now, U(b.id));
+            } else {
+                // 墓碑与删分同一事务：批次的到达顺序不代表发生顺序，没有墓碑时迟到的旧批次会把人带回榜上
                 s.update("INSERT INTO rank_removed_entry (board_id,generation,entity_id,removed_ms) VALUES (?,?,?,?) "
-                         + "ON DUPLICATE KEY UPDATE removed_ms=VALUES(removed_ms)",
-                        U(b.id), U(b.generation), U(in.getEntityId()), clock.getAsLong());
-                int deleted = s.update("DELETE FROM rank_score WHERE board_id=? AND generation=? AND entity_id=?", U(b.id), U(b.generation),
-                        U(in.getEntityId()));
-                if (deleted > 0) {
-                    boolean decrementedShard = false;
-                    for (var sh : shards) {
-                        if (sh[1] > 0) {
-                            s.update("UPDATE rank_board_shard SET entries=entries-1 WHERE board_id=? AND generation=? AND source_shard=? AND entries>0",
-                                    U(b.id), U(b.generation), (int) sh[0]);
-                            decrementedShard = true;
-                            break;
-                        }
-                    }
-                    if (!decrementedShard) {
-                        s.update("UPDATE rank_board SET entries=entries-1 WHERE board_id=? AND entries>0", U(b.id));
-                    }
-                }
+                         + "ON DUPLICATE KEY UPDATE removed_ms=removed_ms",
+                        U(b.id), U(b.generation), U(in.getEntityId()), now);
+                deleteScore(s, b, shards, in.getEntityId());
             }
             s.update("INSERT INTO rank_mutation (request_hash,board_id,generation,request_id,created_ms) VALUES (?,?,?,?,?)", hash, U(b.id),
-                    U(b.generation), U(in.getRequestId()), clock.getAsLong());
-            return null;
+                    U(b.generation), U(in.getRequestId()), now);
+            return false;
         });
+    }
+    /** 删掉实体的分数行；真的删到时从片号最小、计数不为 0 的片行减一：只有各片之和有意义，全部片行都锁着，减哪一行都对。 */
+    private static void deleteScore(AuthorityJdbc.Session s, Board b, List<Shard> shards, long entity) throws SQLException {
+        if (s.update("DELETE FROM rank_score WHERE board_id=? AND generation=? AND entity_id=?", U(b.id), U(b.generation), U(entity)) == 0)
+            return;
+        for (var shard : shards)
+            if (shard.entries != 0) {
+                if (s.update("UPDATE rank_board_shard SET entries=entries-1 WHERE board_id=? AND generation=? AND source_shard=? AND entries>0",
+                            U(b.id), U(b.generation), shard.number) == 1)
+                    return;
+                break;
+            }
+        // 计数与分数行对不上，只可能是数据被绕过本服务改过：整笔回滚，不把计数夹到 0 了事
+        throw new SQLException("rank entry count does not match the scores");
     }
     private Board lookup(AuthorityJdbc.Session s, RankBoardKey key) throws SQLException {
         require(valid(key, false), INVALID);
@@ -451,7 +474,8 @@ public final class RankStore {
         require(size > 0, INVALID);
         return sql.snapshot(d, s -> {
             var b = lookup(s, in.getBoard());
-            long total = sumShardEntries(s, b.id, b.generation, b.entries);
+            long total = s.count("SELECT COALESCE(SUM(entries),0) FROM rank_board_shard WHERE board_id=? AND generation=?", U(b.id),
+                    U(b.generation));
             PageWindow win = pageWindowFor(total, requested, size, rankLimit);
             var out = GetRankPageResponse.newBuilder()
                               .setBoard(b.key())
@@ -509,51 +533,41 @@ public final class RankStore {
             return out.build();
         });
     }
-    public record Reward(long id, long player, long settlement, long rank, byte[] attachments, long token, long created) {}
-    public List<Long> due(Deadline d, long now) throws SQLException {
+    /** 榜奖行的状态。放弃是终态：过期后的核对仍被邮件明确拒收，或尝试次数到顶；行原样保留，人工核对后处理。 */
+    static final int REWARD_PENDING = 1, REWARD_DELIVERED = 2, REWARD_ABANDONED = 3;
+    public record Due(long id, long nextAttemptMs) {}
+    /** 领到租约的一条榜奖；{@code attempts} 是此前发过几次，{@code expireMs} 是封榜时写定的邮件过期时刻。 */
+    public record Reward(long id, long player, long settlement, byte[] attachments, long token, int attempts, long expireMs) {}
+    /** 到期待投的榜奖，最早到期的在前。 */
+    public List<Due> due(Deadline d, long now) throws SQLException {
         return sql.read(d,
-                s
-                -> s.list("SELECT reward_id FROM rank_mail_reward WHERE status=1 AND next_attempt_ms<=? AND lease_until_ms<? ORDER BY "
-                          + "next_attempt_ms,reward_id LIMIT 32",
-                        r -> u64(r, 1), now, now));
+                s -> s.list("SELECT reward_id,next_attempt_ms FROM rank_mail_reward WHERE status=? AND next_attempt_ms<=? AND lease_until_ms<? "
+                            + "ORDER BY next_attempt_ms,reward_id LIMIT 100",
+                        r -> new Due(u64(r, 1), u64(r, 2)), REWARD_PENDING, now, now));
     }
     public Reward lease(Deadline d, long id, long now, long token) throws SQLException {
         return sql.tx(d, s -> {
-            if (s.update("UPDATE rank_mail_reward SET lease_until_ms=?,lease_token=? WHERE reward_id=? AND status=1 AND lease_until_ms<?",
-                        now + 10000, U(token), U(id), now)
+            if (s.update("UPDATE rank_mail_reward SET lease_until_ms=?,lease_token=? WHERE reward_id=? AND status=? AND lease_until_ms<?",
+                        now + 10000, U(token), U(id), REWARD_PENDING, now)
                     != 1)
                 return null;
-            return s.one("SELECT reward_id,player_id,settlement_id,`rank`,attachments,lease_token,created_ms FROM rank_mail_reward WHERE "
-                         + "reward_id=?",
-                    r -> new Reward(u64(r, 1), u64(r, 2), u64(r, 3), u64(r, 4), r.getBytes(5), u64(r, 6), u64(r, 7)), U(id));
+            return s.one("SELECT player_id,settlement_id,attachments,attempts,expire_ms FROM rank_mail_reward WHERE reward_id=?",
+                    r -> new Reward(id, u64(r, 1), u64(r, 2), r.getBytes(3), token, r.getInt(4), u64(r, 5)), U(id));
         });
     }
-    public void settle(Deadline d, Reward reward, long mail) throws SQLException {
-        long now = clock.getAsLong();
+    /**
+     * 记一次投递的结果。只有仍待投、且持着这次租约的行可以落；租约过期之后的迟到写抛 {@link Reject}。
+     *
+     * @param countedAttempts 发过件记 1，只是推迟记 0
+     */
+    public void settle(Deadline d, Reward reward, RankRewardPolicy.Step step, long mail, long now, int countedAttempts) throws SQLException {
         sql.tx(d, s -> {
-            var lease = s.one("SELECT status,lease_token,attempts FROM rank_mail_reward WHERE reward_id=? FOR UPDATE",
-                    r -> new long[] {r.getLong(1), u64(r, 2), r.getLong(3)}, U(reward.id));
-            if (lease == null || lease[0] != 1 || lease[1] != reward.token)
-                return null;
-            // 暂态失败采用封顶指数退避（2s..300s），避免坏行每 2s 抢占全部 32 条扫描配额饿死正常新榜奖。
-            long backoffMs = mail == 0 ? Math.min(300_000L, 2_000L << Math.min(8, (int) Math.max(0L, lease[2]))) : 0L;
-            s.update("UPDATE rank_mail_reward SET status=?,mail_id=?,next_attempt_ms=?,lease_until_ms=0,attempts=attempts+1,updated_ms=? "
-                     + "WHERE reward_id=?",
-                    mail == 0 ? 1 : 2, U(mail), mail == 0 ? now + backoffMs : 0L, now, U(reward.id));
-            return null;
-        });
-    }
-    /** 终态放弃榜奖（如收件角色已删除 17011），不再继续重投。 */
-    public void abandon(Deadline d, Reward reward) throws SQLException {
-        long now = clock.getAsLong();
-        sql.tx(d, s -> {
-            var lease = s.one("SELECT status,lease_token FROM rank_mail_reward WHERE reward_id=? FOR UPDATE",
+            var row = s.one("SELECT status,lease_token FROM rank_mail_reward WHERE reward_id=? FOR UPDATE",
                     r -> new long[] {r.getLong(1), u64(r, 2)}, U(reward.id));
-            if (lease == null || lease[0] != 1 || lease[1] != reward.token)
-                return null;
-            s.update("UPDATE rank_mail_reward SET status=3,mail_id=0,next_attempt_ms=0,lease_until_ms=0,attempts=attempts+1,updated_ms=? "
+            require(row != null && row[0] == REWARD_PENDING && row[1] == reward.token, CONFLICT);
+            s.update("UPDATE rank_mail_reward SET status=?,mail_id=?,next_attempt_ms=?,lease_until_ms=0,attempts=attempts+?,updated_ms=? "
                      + "WHERE reward_id=?",
-                    now, U(reward.id));
+                    step.status(), U(mail), step.nextMs(), countedAttempts, now, U(reward.id));
             return null;
         });
     }

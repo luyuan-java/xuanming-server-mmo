@@ -169,14 +169,14 @@ public final class GuildCache {
         if (authoritativeReads) {
             for (long guildId : ids) {
                 if (deadline.expired()) {
-                    log.error("[guild] 展示批量权威读预算用完，已读 {}/{}", found.size(), ids.size());
+                    log.error("[guild] ran out of budget reading guilds for display: read {} of {}", found.size(), ids.size());
                     break;
                 }
                 try {
                     guild(guildId, deadline).ifPresent(value -> found.put(guildId, value));
                 } catch (DependencyException e) {
                     metrics.cache(CacheKind.SNAPSHOT, CacheResult.ERROR);
-                    log.error("[guild] 展示权威读失败 guild={}，该条只带 id / 分数 / 名次: {}",
+                    log.error("[guild] reading a guild for display failed guild={}, the row shows only id, score and rank: {}",
                             Long.toUnsignedString(guildId), rootMessage(e));
                 }
             }
@@ -188,7 +188,7 @@ public final class GuildCache {
             raw = deadline.await(redis.getAll(keys), "批量读帮会快照");
         } catch (DependencyException e) {
             metrics.cache(CacheKind.SNAPSHOT, CacheResult.ERROR);
-            log.error("[guild] 批量读帮会快照失败，本页 {} 条只带 id / 分数 / 名次: {}", ids.size(), rootMessage(e));
+            log.error("[guild] reading guild snapshots failed, {} rows of this page show only id, score and rank: {}", ids.size(), rootMessage(e));
             return found;
         }
         for (int i = 0; i < ids.size(); i++) {
@@ -209,7 +209,7 @@ public final class GuildCache {
                     guild(guildId, deadline).ifPresent(snapshot -> found.put(guildId, snapshot));
                 }
             } catch (RuntimeException e) {
-                log.error("[guild] 读帮会快照失败，该条只带 id / 分数 / 名次 guild={}: {}", Long.toUnsignedString(guildId),
+                log.error("[guild] reading a guild snapshot failed, the row shows only id, score and rank guild={}: {}", Long.toUnsignedString(guildId),
                         rootMessage(e));
             }
         }
@@ -377,7 +377,7 @@ public final class GuildCache {
             }
         } catch (DependencyException e) {
             metrics.cache(kind, CacheResult.FILL_FAILED);
-            log.error("[guild] 回填缓存失败，本次直接返回 MySQL 权威结果 key={}: {}", dataKey, rootMessage(e));
+            log.error("[guild] filling the cache failed, answering from MySQL key={}: {}", dataKey, rootMessage(e));
         }
         return Optional.of(value);
     }

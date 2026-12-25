@@ -1,7 +1,6 @@
 package com.game.match.team;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.match.MatchRpcAttachments;
 import com.game.api.proto.TeamGatherReply;
@@ -9,7 +8,6 @@ import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
@@ -28,19 +26,19 @@ import com.game.match.metrics.MetricLabels;
 import com.game.match.precheck.DefaultMemberPrecheck;
 import com.game.match.precheck.MemberPrecheck;
 import com.game.match.precheck.MemberPrecheck.Reason;
+import com.game.match.ranked.PlayModeCatalog;
 import com.game.match.rating.RatingReader;
+import com.game.match.support.MatchModes;
 import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakeMemberPrecheck;
 import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.FakeTicketHealing;
 import com.game.match.testing.InMemoryTicketStore;
 import com.game.match.testing.ManualRedisClock;
-import com.game.match.ticket.ForwardingTicketStore;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.Ticket;
-import com.game.match.ticket.TicketRef;
 import com.game.match.ticket.TicketState;
 import com.game.match.ticket.TicketStore;
-import com.game.proto.Empty;
 import com.game.proto.match.MatchMode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.lang.reflect.InvocationTargetException;
@@ -54,7 +52,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -84,8 +81,10 @@ class MatchTeamServiceImplTest {
     private final MatchIds ids = new MatchIds(new Snowflake(5), leaseValid::get, leaseLost::get);
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
-    /** 副本 1 配 5 人、副本 2 配 9 人（按 5 收口）、副本 3 配 2 人；其余未开放。 */
-    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, Map.of(1, 5, 2, 9, 3, 2), null, null, null,
+    /** 组队副本 1、2 开放 5 人、副本 3 开放 2 人；论剑 5 号模板每侧上限 5、只开放 1 与 3 两档；其余未开放。 */
+    private final PlayModeCatalog playModes = new PlayModes().pveTeam(1, 5).pveTeam(2, 5).pveTeam(3, 2)
+            .sided(MatchModes.PVP_TEAM, 5, 5, 1, 3).catalog();
+    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null,
             null, null);
     private final AtomicInteger submitted = new AtomicInteger();
     private final MatchWorkers inline = task -> {
@@ -95,7 +94,7 @@ class MatchTeamServiceImplTest {
     private final MatchTeamServiceImpl service = service(inline, precheck, tickets);
 
     private MatchTeamServiceImpl service(MatchWorkers workers, MemberPrecheck check, TicketStore store) {
-        return new MatchTeamServiceImpl(workers, props, check, store, gather, ids, metrics);
+        return new MatchTeamServiceImpl(workers, props, playModes, check, store, gather, ids, metrics);
     }
 
     @AfterEach
@@ -134,6 +133,28 @@ class MatchTeamServiceImplTest {
     // ================================================================ checkTeamMatch
 
     @Test
+    @SuppressWarnings("unchecked")
+    void 检查_对战按每侧人数与开放档位判_只有全服匹配能开_托管参战跟着模式走() {
+        var sided = TeamMatchCheckRequest.newBuilder().setMatchMode(MatchModes.PVP_TEAM).setBattleConfigId(5);
+        assertThat(service.check(sided.clone().addRoster(A).build(), d()).getResult()).as("本地匹配没有对手池")
+                .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_DUNGEON_NOT_OPEN);
+        var global = org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+        org.mockito.Mockito.when(global.getIfAvailable()).thenReturn(org.mockito.Mockito.mock(com.game.match.global.GlobalMatchService.class));
+        service.configureGlobal(global);
+        assertThat(service.check(sided.clone().addAllRoster(List.of(A, B, C)).build(), d()).getResult()).as("不填目标 = 按队伍人数打 3V3")
+                .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_OK);
+        assertThat(service.check(sided.clone().addAllRoster(List.of(A, B)).setTargetTeamSize(3).build(), d()).getResult()).isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_OK);
+        assertThat(service.check(sided.clone().addAllRoster(List.of(A, B)).build(), d()).getResult()).as("2V2 这一档没开放")
+                .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_DUNGEON_NOT_OPEN);
+        assertThat(service.check(sided.clone().addAllRoster(List.of(A, B, C)).setTargetTeamSize(6).build(), d()).getResult()).as("超过每侧上限")
+                .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_SIZE_EXCEEDED);
+        assertThat(service.check(sided.clone().setBattleConfigId(1).addRoster(A).build(), d()).getResult()).as("组队副本的模板不能拿来打论剑")
+                .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_DUNGEON_NOT_OPEN);
+        assertThat(service.check(sided.clone().setMatchMode(MatchModes.ONE_V_ONE).setBattleConfigId(1).addRoster(A).build(), d()).getResult()).as("人数由模式固定的入口不收整队")
+                .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_DUNGEON_NOT_OPEN);
+    }
+
+    @Test
     void 检查_未配置组队人数的副本_DUNGEON_NOT_OPEN_不做预检() {
         TeamMatchCheckReply reply = service.check(checkRequest(9, A, B), d());
 
@@ -163,7 +184,7 @@ class MatchTeamServiceImplTest {
     void 检查_人数上限是配置值按5收口_超员_SIZE_EXCEEDED_不做预检() {
         assertThat(service.check(checkRequest(3, A, B, C), d()).getResult()).as("副本 3 配 2 人，来了 3 人")
                 .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_SIZE_EXCEEDED);
-        assertThat(service.check(checkRequest(2, 1L, 2L, 3L, 4L, 5L, 6L), d()).getResult()).as("副本 2 配 9 人但按 5 收口，来了 6 人")
+        assertThat(service.check(checkRequest(2, 1L, 2L, 3L, 4L, 5L, 6L), d()).getResult()).as("副本 2 开放 5 人，来了 6 人")
                 .isEqualTo(TeamMatchCheckResult.TEAM_MATCH_CHECK_SIZE_EXCEEDED);
         assertThat(precheck.rosters).isEmpty();
 
@@ -491,111 +512,6 @@ class MatchTeamServiceImplTest {
         assertThat(service.create(ticketsRequest(1L, 2L, 3L, 4L, 5L, 6L).build(), d()).getStatus()).isEqualTo(TeamTicketsStatus.TEAM_TICKETS_EXPIRED);
         assertThat(tickets.calls).isEmpty();
         assertThat(count("createTeamTickets", "error")).isEqualTo(5);
-    }
-
-    // ================================================================ releaseTeamTickets
-
-    @Test
-    void 释放_只删票号一致的票_幂等_一次原子调用() throws Exception {
-        service.create(ticketsRequest(A, B, C).build(), d());
-        tickets.putTicket(B, otherTicket("requeued-b"), 60_000);
-        clock.advanceSeconds(1);
-        tickets.calls.clear();
-        TeamTicketsRelease release = TeamTicketsRelease.newBuilder().putTicketIds(A, "t-1001").putTicketIds(B, "t-1002").putTicketIds(1009L, "t-1009")
-                .build();
-
-        assertThat(get(service.releaseTeamTickets(release))).isEqualTo(Empty.getDefaultInstance());
-        assertThat(get(service.releaseTeamTickets(release))).as("再来一次不算错").isEqualTo(Empty.getDefaultInstance());
-
-        assertThat(tickets.ticketOf(A)).isEmpty();
-        assertThat(tickets.ticketOf(B).orElseThrow().ticketId()).as("B 已经换了新票：不删").isEqualTo("requeued-b");
-        assertThat(tickets.ticketOf(C)).as("没点名的人不动").isPresent();
-        assertThat(tickets.calls).hasSize(2).allMatch(call -> call.startsWith("deleteGroup("));
-        assertThat(count("releaseTeamTickets", "ok")).isEqualTo(2);
-    }
-
-    @Test
-    void 释放_空请求与非法项直接跳过_不碰存储() throws Exception {
-        TeamTicketsRelease release = TeamTicketsRelease.newBuilder().putTicketIds(0L, "t-0").putTicketIds(A, "").build();
-
-        assertThat(get(service.releaseTeamTickets(release))).isEqualTo(Empty.getDefaultInstance());
-        assertThat(get(service.releaseTeamTickets(TeamTicketsRelease.getDefaultInstance()))).isEqualTo(Empty.getDefaultInstance());
-
-        assertThat(tickets.calls).isEmpty();
-    }
-
-    @Test
-    void 释放_存储出错或工作池满_future异常完成_调用方据此记日志() {
-        service.create(ticketsRequest(A).build(), d());
-        TeamTicketsRelease release = TeamTicketsRelease.newBuilder().putTicketIds(A, "t-1001").build();
-        tickets.faults.failNext("deleteGroup");
-
-        assertThatThrownBy(() -> get(service.releaseTeamTickets(release))).isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(Deadline.DependencyException.class);
-        assertThat(tickets.ticketOf(A)).as("没删成：票留到 matched TTL").isPresent();
-
-        MatchTeamServiceImpl full = service(task -> {
-            throw new RejectedExecutionException("满了");
-        }, precheck, tickets);
-        assertThatThrownBy(() -> get(full.releaseTeamTickets(release))).isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(RejectedExecutionException.class);
-        assertThat(count("releaseTeamTickets", "error")).isEqualTo(1);
-        assertThat(count("releaseTeamTickets", "overloaded")).isEqualTo(1);
-    }
-
-    /**
-     * 退票是 game-team 在建票结果不明之后发来的补偿，它那一跳的预算（至多 3 s）可能正好在本进程的工作队列里耗尽。沿用那份预算的话，
-     * 真的存储会当场拒发（{@code RedissonTicketStore}：截止已过不发命令），票要留到 matched TTL 才自灭。这里的存储替身照真存储那样拒收过期的截止。
-     */
-    @Test
-    void 释放_在工作队列里等过了调用方给的预算_出队后照样删_用的是独立的3秒预算() throws Exception {
-        service.create(ticketsRequest(A, B).build(), d());
-        tickets.calls.clear();
-        List<Long> remainingAtDelete = new CopyOnWriteArrayList<>();
-        Deque<Runnable> queued = new ArrayDeque<>();
-        MatchTeamServiceImpl slow = service(queued::add, precheck, refusingExpiredDeletes(remainingAtDelete));
-        RpcContext.getServerAttachment().setAttachment(MatchRpcAttachments.BUDGET_MS, "60");
-
-        CompletableFuture<Empty> waiting = slow.releaseTeamTickets(
-                TeamTicketsRelease.newBuilder().putTicketIds(A, "t-1001").putTicketIds(B, "t-1002").build());
-        assertThat(waiting).as("还在队列里").isNotDone();
-        TimeUnit.MILLISECONDS.sleep(120); // 调用方给的 60 ms 在队列里耗尽了
-        queued.remove().run();
-
-        assertThat(get(waiting)).isEqualTo(Empty.getDefaultInstance());
-        assertThat(tickets.ticketCount()).as("两张票都删掉了，不用等 matched TTL").isZero();
-        assertThat(tickets.calls).containsExactly("deleteGroup([1001, 1002])");
-        assertThat(remainingAtDelete).singleElement().satisfies(remaining ->
-                assertThat(remaining).as("独立的 3 s 预算，从出队那一刻起算（不是调用方那份已经耗尽的 60 ms）").isBetween(2_000L, 3_000L));
-        assertThat(count("releaseTeamTickets", "ok")).isEqualTo(1);
-        assertThat(count("releaseTeamTickets", "error")).isZero();
-    }
-
-    @Test
-    void 释放_调用方带来的预算是0也照删_不看附件() throws Exception {
-        service.create(ticketsRequest(A).build(), d());
-        List<Long> remainingAtDelete = new CopyOnWriteArrayList<>();
-        MatchTeamServiceImpl strict = service(inline, precheck, refusingExpiredDeletes(remainingAtDelete));
-        RpcContext.getServerAttachment().setAttachment(MatchRpcAttachments.BUDGET_MS, "0");
-
-        assertThat(get(strict.releaseTeamTickets(TeamTicketsRelease.newBuilder().putTicketIds(A, "t-1001").build()))).isEqualTo(Empty.getDefaultInstance());
-
-        assertThat(tickets.ticketOf(A)).isEmpty();
-        assertThat(remainingAtDelete).singleElement().satisfies(remaining -> assertThat(remaining).isBetween(2_000L, 3_000L));
-    }
-
-    /** 像真的存储那样对待截止的票据存储：删一组票时截止已过就不发、直接抛依赖异常；顺带记下每次删票那一刻截止还剩多少毫秒。 */
-    private TicketStore refusingExpiredDeletes(List<Long> remainingAtDelete) {
-        return new ForwardingTicketStore(tickets) {
-            @Override
-            public int deleteGroup(List<TicketRef> refs, Deadline deadline) {
-                remainingAtDelete.add(deadline.remainingMillis());
-                if (deadline.expired()) {
-                    throw new Deadline.DependencyException("删票 之前请求预算已用完（没有发出）");
-                }
-                return super.deleteGroup(refs, deadline);
-            }
-        };
     }
 
     // ================================================================ runTeamGather

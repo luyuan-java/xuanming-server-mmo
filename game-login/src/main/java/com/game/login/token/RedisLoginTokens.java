@@ -271,15 +271,15 @@ public final class RedisLoginTokens implements LoginTokens {
                             Duration refreshReuseGrace, boolean revokeOnReuse, SecureRandom random) {
         Objects.requireNonNull(refreshReuseGrace, "refreshReuseGrace");
         if (refreshReuseGrace.isNegative() || refreshReuseGrace.compareTo(MAX_REFRESH_REUSE_GRACE) > 0) {
-            throw new IllegalArgumentException("refresh 重放宽限窗口必须在 [0, " + MAX_REFRESH_REUSE_GRACE + "] 内: "
+            throw new IllegalArgumentException("refresh reuse grace must be within [0, " + MAX_REFRESH_REUSE_GRACE + "]: "
                     + refreshReuseGrace);
         }
         // 脚本按毫秒算：亚毫秒的余数会让这里以为窗口开着，而脚本按截断后的值写记录（不足 1ms 时不写），实际变成窗口 0 加吊销
         if (refreshReuseGrace.toNanos() % 1_000_000L != 0) {
-            throw new IllegalArgumentException("refresh 重放宽限窗口必须是整毫秒: " + refreshReuseGrace);
+            throw new IllegalArgumentException("refresh reuse grace must be whole milliseconds: " + refreshReuseGrace);
         }
         if (accessTtl == null || refreshTtl == null || accessTtl.toMillis() <= 0 || refreshTtl.toMillis() <= 0) {
-            throw new IllegalArgumentException("令牌TTL必须为正毫秒");
+            throw new IllegalArgumentException("token TTLs must be at least one millisecond");
         }
         this.redis = redis;
         this.redisKeys = Objects.requireNonNull(keys, "keys");
@@ -297,20 +297,15 @@ public final class RedisLoginTokens implements LoginTokens {
      * 没有交给任何人，到 TTL 自然消失。
      */
     @Override
-    public TokenPair issue(String account, String authType, String deviceId) {
-        return issue(account, authType, deviceId, 0L);
-    }
-
-    @Override
     public TokenPair issue(String account, String authType, String deviceId, long idTokenIat) {
         if (account == null || account.isEmpty() || authType == null || authType.isEmpty()) {
-            throw new IllegalArgumentException("签发令牌的账号与认证方式不能为空");
+            throw new IllegalArgumentException("account and auth type are required to issue tokens");
         }
         String setKey = redisKeys.loginAccountRefresh(account);
         // 索引类型不对时整个签发都写不进索引：先查，不留下要撤回的家族。
-        RType indexType = store("签发", () -> redis.getKeys().getType(setKey));
+        RType indexType = store("issue", () -> redis.getKeys().getType(setKey));
         if (indexType != null && indexType != RType.ZSET) {
-            throw new TokenStoreException("签发", new IllegalStateException("账号家族索引类型损坏"));
+            throw new TokenStoreException("issue", new IllegalStateException("the token family index of the account is damaged"));
         }
 
         long nowSeconds = clock.instant().getEpochSecond();
@@ -331,7 +326,7 @@ public final class RedisLoginTokens implements LoginTokens {
                 // 结果未知：首发可能已经写入。按值撤回，撞键之外的情况都不会误删别人的键。
                 withdrawIssue(account, familyId, keys, payload, refresh);
             }
-            throw new TokenStoreException("签发", e);
+            throw new TokenStoreException("issue", e);
         }
 
         boolean alive;
@@ -339,11 +334,11 @@ public final class RedisLoginTokens implements LoginTokens {
             alive = indexFamily(setKey, familyId, refreshExpire, nowSeconds);
         } catch (RuntimeException e) {
             withdrawIssue(account, familyId, keys, payload, refresh);
-            throw new TokenStoreException("签发", e);
+            throw new TokenStoreException("issue", e);
         }
         if (!alive) {
             withdrawIssue(account, familyId, keys, payload, refresh);
-            throw new TokenStoreException("签发", new IllegalStateException("签出的令牌家族被并发吊销"));
+            throw new TokenStoreException("issue", new IllegalStateException("the new token family was revoked concurrently"));
         }
         // 封顶（尽力而为，失败不阻断签发）：超出即吊销最久没轮换的那几个家族，本次签发的家族不在候选里。
         trim(account, setKey, familyId);
@@ -356,7 +351,7 @@ public final class RedisLoginTokens implements LoginTokens {
             redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_WRITE, WITHDRAW_SCRIPT, RScript.ReturnType.INTEGER,
                     keys, payload, refresh);
         } catch (RuntimeException e) {
-            log.error("撤回没交出去的令牌家族失败 account={} family={}: {}", account, familyLogTag(familyId),
+            log.error("failed to withdraw a token family nobody received account={} family={}: {}", account, familyLogTag(familyId),
                     e.getClass().getSimpleName());
         }
     }
@@ -368,7 +363,7 @@ public final class RedisLoginTokens implements LoginTokens {
             return Optional.empty();
         }
         String familyId = parsed.get().familyId();
-        List<Object> reply = store("校验", () -> redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_ONLY,
+        List<Object> reply = store("validate", () -> redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_ONLY,
                 VALIDATE_ACCESS_SCRIPT, RScript.ReturnType.MULTI,
                 List.of(redisKeys.loginAccessToken(familyId, accessToken), redisKeys.loginRefreshFamily(familyId))));
         String status = reply == null || reply.isEmpty() ? "-1" : String.valueOf(reply.get(0));
@@ -379,7 +374,7 @@ public final class RedisLoginTokens implements LoginTokens {
             case "2":
                 break;
             default:
-                log.warn("access 令牌或其家族记录损坏，按无效处理 family={}", familyLogTag(familyId));
+                log.warn("an access token or its family record is damaged, treated as invalid family={}", familyLogTag(familyId));
                 return Optional.empty();
         }
         Optional<TokenData> data = decode(String.valueOf(reply.get(1)), familyId);
@@ -387,11 +382,13 @@ public final class RedisLoginTokens implements LoginTokens {
             return data;
         }
         if (status.equals("2")) {
-            log.info("access 所属家族已吊销或已结束，按无效处理 account={} family={}", data.get().account(), familyLogTag(familyId));
+            log.info("access token rejected, its family is revoked or over account={} family={}", data.get().account(),
+                    familyLogTag(familyId));
             return Optional.empty();
         }
         if (!data.get().account().equals(String.valueOf(reply.get(2)))) {
-            log.warn("access 的家族记录属于别的账号，按无效处理 account={} family={}", data.get().account(), familyLogTag(familyId));
+            log.warn("access token rejected, its family belongs to another account account={} family={}", data.get().account(),
+                    familyLogTag(familyId));
             return Optional.empty();
         }
         return data;
@@ -405,7 +402,7 @@ public final class RedisLoginTokens implements LoginTokens {
             return Optional.empty();
         }
         String familyId = parsed.get().familyId();
-        String value = store("轮换", () -> redis.<String>getBucket(redisKeys.loginRefreshToken(familyId, refreshToken),
+        String value = store("rotate", () -> redis.<String>getBucket(redisKeys.loginRefreshToken(familyId, refreshToken),
                 StringCodec.INSTANCE).get());
         if (value == null) {
             // 旧 refresh 不在：从未存在、过期，或已被轮换走（可能就是本请求丢了回包的那一次）
@@ -428,9 +425,9 @@ public final class RedisLoginTokens implements LoginTokens {
                 : "";
         if (pastDeadline.getAsBoolean()) {
             // 提交点（作废 + 签发的原子脚本）之前最后看一次截止；之前的读、造令牌都没有副作用。不带令牌、不带账号：消息可能进日志。
-            throw new RotationAbandoned("请求截止已过，没有发出轮换脚本");
+            throw new RotationAbandoned("the request deadline passed before the rotation was sent");
         }
-        Long rotated = store("轮换", () -> redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_WRITE, ROTATE_SCRIPT,
+        Long rotated = store("rotate", () -> redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_WRITE, ROTATE_SCRIPT,
                 RScript.ReturnType.INTEGER,
                 List.of(redisKeys.loginRefreshToken(familyId, refreshToken), redisKeys.loginAccessToken(familyId, access),
                         redisKeys.loginRefreshToken(familyId, refresh), redisKeys.loginRefreshFamily(familyId),
@@ -444,25 +441,28 @@ public final class RedisLoginTokens implements LoginTokens {
             return replay(familyId, refreshToken);
         }
         if (result == FAMILY_GONE) {
-            log.info("refresh 所属家族已吊销或已结束，按无效处理 account={} family={}", old.account(), familyLogTag(familyId));
+            log.info("refresh token rejected, its family is revoked or over account={} family={}", old.account(), familyLogTag(familyId));
             return Optional.empty();
         }
         if (result == NOT_HEAD) {
-            log.warn("活着的 refresh 不是家族的 head（数据损坏），按无效处理 account={} family={}", old.account(), familyLogTag(familyId));
+            log.warn("a live refresh token is not the head of its family (damaged data), treated as invalid account={} family={}",
+                    old.account(), familyLogTag(familyId));
             return Optional.empty();
         }
         if (result != ROTATED) {
-            throw new TokenStoreException("轮换", new IllegalStateException("轮换脚本返回值异常"));
+            throw new TokenStoreException("rotate", new IllegalStateException("unexpected reply of the rotation script"));
         }
         // 提交之后续账号索引的 score（家族的新过期时刻），尽力而为：失败不影响这次轮换，下一次轮换会再续。
         // 续完发现家族已被并发吊销：这对令牌已经无效，不交出去。
         try {
             if (!indexFamily(redisKeys.loginAccountRefresh(old.account()), familyId, pair.refreshExpireSeconds(), nowSeconds)) {
-                log.info("refresh 刚轮换完家族就被并发吊销，按无效处理 account={} family={}", old.account(), familyLogTag(familyId));
+                log.info("the token family was revoked right after its rotation, the new pair is withheld account={} family={}",
+                        old.account(), familyLogTag(familyId));
                 return Optional.empty();
             }
         } catch (RuntimeException e) {
-            log.error("轮换后续账号家族索引失败（不影响这次轮换） account={} family={}: {}", old.account(), familyLogTag(familyId),
+            log.error("failed to extend the account index after a rotation, the rotation still succeeds account={} family={}: {}",
+                    old.account(), familyLogTag(familyId),
                     e.getClass().getSimpleName());
         }
         return Optional.of(pair);
@@ -474,7 +474,7 @@ public final class RedisLoginTokens implements LoginTokens {
      */
     private Optional<TokenPair> replay(String familyId, String oldToken) {
         String rotatedKey = redisKeys.loginRefreshRotated(familyId, oldToken);
-        String raw = store("重放判定", () -> redis.<String>getBucket(rotatedKey, StringCodec.INSTANCE).get());
+        String raw = store("replay check", () -> redis.<String>getBucket(rotatedKey, StringCodec.INSTANCE).get());
         if (raw == null) {
             return detectReuse(familyId, oldToken);
         }
@@ -483,23 +483,24 @@ public final class RedisLoginTokens implements LoginTokens {
             return Optional.empty();
         }
         RotationRecord rec = record.get();
-        Long status = store("重放判定", () -> redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_ONLY,
+        Long status = store("replay check", () -> redis.getScript(StringCodec.INSTANCE).eval(RScript.Mode.READ_ONLY,
                 REPLAY_CHECK_SCRIPT, RScript.ReturnType.INTEGER,
                 List.of(rotatedKey, redisKeys.loginRefreshToken(familyId, rec.refreshToken()), redisKeys.loginRefreshFamily(familyId)),
                 rec.account(), String.valueOf(reuseGraceMillis), String.valueOf(MAX_REFRESH_REUSE_GRACE.toMillis()),
                 rec.refreshToken()));
         long result = status == null ? -1L : status;
         if (result == 1L) {
-            log.info("宽限窗口内重放旧 refresh，原样返回上次轮换的一对 account={} rotated_at={}", rec.account(), rec.rotatedAt());
+            log.info("refresh token replayed within the grace window, returning the same pair account={} rotated_at={}", rec.account(),
+                    rec.rotatedAt());
             return Optional.of(new TokenPair(rec.accessToken(), rec.refreshToken(), rec.accessExpire(), rec.refreshExpire()));
         }
         if (result == 0L) {
-            log.info("宽限窗口内重放旧 refresh，但新 refresh 已过期或被外部删除，按无效处理 account={} rotated_at={}",
+            log.info("refresh token replayed within the grace window but its successor is gone, treated as invalid account={} rotated_at={}",
                     rec.account(), rec.rotatedAt());
             return Optional.empty();
         }
         if (result == 2L) {
-            log.info("宽限窗口内重放旧 refresh，但家族已吊销或已结束，按无效处理 account={} family={}", rec.account(),
+            log.info("refresh token replayed within the grace window but its family is revoked or over account={} family={}", rec.account(),
                     familyLogTag(familyId));
             return Optional.empty();
         }
@@ -508,10 +509,10 @@ public final class RedisLoginTokens implements LoginTokens {
             return detectReuse(familyId, oldToken);
         }
         if (result == 5L) {
-            log.info("重放旧 refresh，但轮换记录比当前宽限窗口长（窗口刚调小），按无效处理 account={}", rec.account());
+            log.info("refresh token replayed past the shortened grace window, treated as invalid account={}", rec.account());
             return Optional.empty();
         }
-        log.warn("宽限窗口内重放旧 refresh，但轮换记录、新 refresh 或家族记录损坏，按无效处理 account={} family={}",
+        log.warn("refresh token replayed but its rotation record, successor or family is damaged, treated as invalid account={} family={}",
                 rec.account(), familyLogTag(familyId));
         return Optional.empty();
     }
@@ -523,7 +524,7 @@ public final class RedisLoginTokens implements LoginTokens {
      * 是要人处理的安全事件。
      */
     private Optional<TokenPair> detectReuse(String familyId, String oldToken) {
-        Map<String, String> fields = store("重用检测", () -> redis.<String, String>getMap(
+        Map<String, String> fields = store("reuse check", () -> redis.<String, String>getMap(
                 redisKeys.loginRefreshFamily(familyId), StringCodec.INSTANCE).readAllMap());
         String head = fields.get("head");
         if (fields.isEmpty() || oldToken.equals(head)) {
@@ -535,28 +536,27 @@ public final class RedisLoginTokens implements LoginTokens {
         long delay = Math.max(now - parseLong(fields.get("rotated_at")), 0);
         long familyAge = Math.max(now - parseLong(fields.get("created_at")), 0);
         if (!revokeOnReuse) {
-            log.warn("SECURITY 检测到 refresh 重用（只观测，未吊销） account={} family={} replayed={} delay={}s family_age={}s revoked=false",
+            log.warn("SECURITY refresh token reuse detected, observe only account={} family={} replayed={} delay={}s family_age={}s revoked=false",
                     account, familyLogTag(familyId), replayed, delay, familyAge);
             return Optional.empty();
         }
         try {
             revokeFamilyWithRetry(account, familyId, head == null ? "" : head);
         } catch (RuntimeException e) {
-            log.error("SECURITY 检测到 refresh 重用，吊销失败 account={} family={} replayed={} delay={}s family_age={}s revoked=false: {}",
+            log.error("SECURITY refresh token reuse detected, revocation failed account={} family={} replayed={} delay={}s family_age={}s revoked=false: {}",
                     account, familyLogTag(familyId), replayed, delay, familyAge, e.getClass().getSimpleName());
-            throw new TokenStoreException("吊销", e);
+            throw new TokenStoreException("revoke", e);
         }
-        log.warn("SECURITY 检测到 refresh 重用，已吊销令牌家族 account={} family={} replayed={} delay={}s family_age={}s revoked=true",
+        log.warn("SECURITY refresh token reuse detected, token family revoked account={} family={} replayed={} delay={}s family_age={}s revoked=true",
                 account, familyLogTag(familyId), replayed, delay, familyAge);
         return Optional.empty();
     }
 
     /** 吊销脚本幂等，有界重试；家族记录损坏或属于别的账号（脚本的明确拒绝）不重试。 */
-    private void revokeFamilyWithRetry(String account, String familyId, String head) {
+    private boolean revokeFamilyWithRetry(String account, String familyId, String head) {
         for (int attempt = 1; ; attempt++) {
             try {
-                revokeFamily(account, familyId, head);
-                return;
+                return revokeFamily(account, familyId, head);
             } catch (RuntimeException e) {
                 if (attempt >= REVOKE_ATTEMPTS || isScriptReply(e, "token family")) {
                     throw e;
@@ -566,7 +566,7 @@ public final class RedisLoginTokens implements LoginTokens {
                 Thread.sleep(REVOKE_BACKOFF_MILLIS << (attempt - 1));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new IllegalStateException("吊销令牌家族的重试被中断");
+                throw new IllegalStateException("interrupted while retrying a token family revocation");
             }
         }
     }
@@ -582,7 +582,7 @@ public final class RedisLoginTokens implements LoginTokens {
         try {
             redis.<String>getScoredSortedSet(redisKeys.loginAccountRefresh(account), StringCodec.INSTANCE).remove(familyId);
         } catch (RuntimeException e) {
-            log.error("从账号索引摘掉已吊销的家族失败 account={} family={}: {}", account, familyLogTag(familyId),
+            log.error("failed to drop a revoked token family from the account index account={} family={}: {}", account, familyLogTag(familyId),
                     e.getClass().getSimpleName());
         }
         return revoked != null && revoked == 1L;
@@ -601,7 +601,7 @@ public final class RedisLoginTokens implements LoginTokens {
             return Optional.empty();
         }
         String familyId = parsed.get().familyId();
-        String value = store("预检refresh", () -> redis.<String>getBucket(redisKeys.loginRefreshToken(familyId, refreshToken),
+        String value = store("inspect refresh", () -> redis.<String>getBucket(redisKeys.loginRefreshToken(familyId, refreshToken),
                 StringCodec.INSTANCE).get());
         if (value == null) {
             return Optional.empty();
@@ -610,53 +610,57 @@ public final class RedisLoginTokens implements LoginTokens {
     }
 
     @Override
-    public void revokeAll(String account) {
-        if (account == null || account.isEmpty()) {
-            return;
+    public boolean revokeFamilyOf(String refreshToken) {
+        Optional<Parsed> parsed = parse(refreshToken).filter(p -> p.kind() == Kind.REFRESH);
+        if (parsed.isEmpty()) {
+            return false;
         }
-        String setKey = redisKeys.loginAccountRefresh(account);
-        RScoredSortedSet<String> set = redis.getScoredSortedSet(setKey, StringCodec.INSTANCE);
-        List<String> families = store("读取账号令牌家族列表", () -> new ArrayList<>(set.valueRange(0, -1)));
-        for (String familyId : families) {
-            try {
-                revokeFamilyById(account, familyId);
-            } catch (RuntimeException e) {
-                log.error("全量吊销令牌家族失败 account={} family={}: {}", account, familyLogTag(familyId),
-                        e.getClass().getSimpleName());
-            }
-        }
-        try {
-            set.delete();
-        } catch (RuntimeException e) {
-            log.warn("清理账号令牌家族索引失败 account={}: {}", account, e.getClass().getSimpleName());
-        }
+        String familyId = parsed.get().familyId();
+        return store("logout", () -> {
+            Map<String, String> fields = redis.<String, String>getMap(redisKeys.loginRefreshFamily(familyId),
+                    StringCodec.INSTANCE).readAllMap();
+            return !fields.isEmpty() && revokeFamilyWithRetry(fields.getOrDefault("account", ""), familyId,
+                    fields.getOrDefault("head", ""));
+        });
     }
 
+    @Override
+    public void revokeAll(String account) {
+        revokeIssuedBefore(account, Long.MAX_VALUE);
+    }
+
+    /**
+     * 逐个家族吊销，每个家族一段自己 slot 的脚本。索引只摘掉已经处理完的成员、从不整个删掉：索引是找回这些家族的唯一途径，
+     * 没吊销成的（以及读完列表之后才登记进来的）必须还留在里面，下一次调用才找得到。
+     */
     @Override
     public int revokeIssuedBefore(String account, long cutoffSeconds) {
         if (account == null || account.isEmpty()) {
             return 0;
         }
-        String setKey = redisKeys.loginAccountRefresh(account);
-        RScoredSortedSet<String> set = redis.getScoredSortedSet(setKey, StringCodec.INSTANCE);
-        List<String> families = store("读取账号令牌家族列表", () -> new ArrayList<>(set.valueRange(0, -1)));
+        RScoredSortedSet<String> index = redis.getScoredSortedSet(redisKeys.loginAccountRefresh(account), StringCodec.INSTANCE);
+        List<String> families = store("list families", () -> new ArrayList<>(index.valueRange(0, -1)));
         int revoked = 0;
+        RuntimeException failure = null;
         for (String familyId : families) {
-            Map<String, String> fields = store("读取家族签发时刻", () -> redis.<String, String>getMap(
-                    redisKeys.loginRefreshFamily(familyId), StringCodec.INSTANCE).readAllMap());
-            if (fields.isEmpty()) {
-                continue;
-            }
-            if (!account.equals(fields.get("account"))) {
-                continue;
-            }
-            long iat = parseLong(fields.get("id_token_iat"));
-            if (iat <= cutoffSeconds) {
-                String head = fields.getOrDefault("head", "");
-                if (store("按时刻吊销家族", () -> revokeFamily(account, familyId, head))) {
+            try {
+                Map<String, String> fields = redis.<String, String>getMap(redisKeys.loginRefreshFamily(familyId),
+                        StringCodec.INSTANCE).readAllMap();
+                if (!account.equals(fields.get("account"))) {
+                    // 家族已不在，或是混进来的别人的家族：都不归这个账号，只从它的索引里摘掉
+                    index.remove(familyId);
+                } else if (parseLong(fields.get("id_token_iat")) <= cutoffSeconds
+                        && revokeFamily(account, familyId, fields.getOrDefault("head", ""))) {
                     revoked++;
                 }
+            } catch (RuntimeException e) {
+                log.error("failed to revoke a token family, it stays indexed for the next attempt account={} family={}: {}",
+                        account, familyLogTag(familyId), e.getClass().getSimpleName());
+                failure = e;
             }
+        }
+        if (failure != null) {
+            throw new TokenStoreException("revoke families", failure);
         }
         return revoked;
     }
@@ -675,7 +679,8 @@ public final class RedisLoginTokens implements LoginTokens {
         try {
             redis.<String>getScoredSortedSet(setKey, StringCodec.INSTANCE).remove(familyId);
         } catch (RuntimeException e) {
-            log.error("从账号索引摘掉已吊销的家族失败 family={}: {}", familyLogTag(familyId), e.getClass().getSimpleName());
+            log.error("failed to drop a revoked token family from the account index family={}: {}", familyLogTag(familyId),
+                    e.getClass().getSimpleName());
         }
         return false;
     }
@@ -718,13 +723,15 @@ public final class RedisLoginTokens implements LoginTokens {
                     revokeFamilyById(account, familyId);
                     excess--;
                 } catch (RuntimeException e) {
-                    log.error("封顶吊销令牌家族失败（不影响这次签发） account={} family={}: {}", account, familyLogTag(familyId),
+                    log.error("failed to revoke a token family over the cap, this issue still succeeds account={} family={}: {}", account,
+                            familyLogTag(familyId),
                             e.getClass().getSimpleName());
                 }
             }
         } catch (RuntimeException e) {
             // 不记原异常：它的消息里可能有家族号
-            log.error("封顶账号令牌家族失败（不影响这次签发） account={}: {}", account, e.getClass().getSimpleName());
+            log.error("failed to cap the token families of an account, this issue still succeeds account={}: {}", account,
+                    e.getClass().getSimpleName());
         }
     }
 
@@ -788,7 +795,7 @@ public final class RedisLoginTokens implements LoginTokens {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(familyId.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest, 0, 4);
         } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("JDK 缺 SHA-256", e);
+            throw new IllegalStateException("SHA-256 is missing from this JDK", e);
         }
     }
 
@@ -828,7 +835,7 @@ public final class RedisLoginTokens implements LoginTokens {
         try {
             return JSON.writeValueAsString(data);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("令牌数据序列化失败", e);
+            throw new IllegalStateException("cannot serialize token data", e);
         }
     }
 
@@ -843,18 +850,18 @@ public final class RedisLoginTokens implements LoginTokens {
         try {
             TokenData data = JSON.readValue(value, TokenData.class);
             if (data == null || isEmpty(data.account()) || isEmpty(data.authType()) || data.createdAt() <= 0) {
-                log.warn("令牌数据身份字段不全，按无效处理");
+                log.warn("token data lacks identity fields, treated as invalid");
                 return Optional.empty();
             }
             if (!familyId.equals(data.familyId())) {
-                log.warn("令牌数据的家族号与令牌不一致，按无效处理 account={}", data.account());
+                log.warn("token data carries another family id than its token, treated as invalid account={}", data.account());
                 return Optional.empty();
             }
             return Optional.of(new TokenData(data.account(), data.authType(), data.deviceId() == null ? "" : data.deviceId(),
-                    data.createdAt(), data.familyId()));
+                    data.createdAt(), data.familyId(), data.idTokenIat()));
         } catch (JsonProcessingException e) {
             // 不记原消息：它可能带上值的片段
-            log.warn("令牌数据解不开，按无效处理: {}", e.getClass().getSimpleName());
+            log.warn("cannot decode token data, treated as invalid: {}", e.getClass().getSimpleName());
             return Optional.empty();
         }
     }
@@ -869,13 +876,13 @@ public final class RedisLoginTokens implements LoginTokens {
             if (rec == null || isEmpty(rec.account()) || !familyId.equals(rec.familyId())
                     || !tokenOfFamily(rec.accessToken(), familyId, Kind.ACCESS)
                     || !tokenOfFamily(rec.refreshToken(), familyId, Kind.REFRESH)) {
-                log.warn("refresh 轮换记录损坏，按无效处理");
+                log.warn("refresh rotation record is damaged, treated as invalid");
                 return Optional.empty();
             }
             return Optional.of(rec);
         } catch (JsonProcessingException e) {
             // 不记原消息：它可能带上记录片段，即新令牌
-            log.warn("refresh 轮换记录解不开，按无效处理: {}", e.getClass().getSimpleName());
+            log.warn("cannot decode a refresh rotation record, treated as invalid: {}", e.getClass().getSimpleName());
             return Optional.empty();
         }
     }

@@ -11,6 +11,8 @@
 > 检查整段线段并禁止斜角穿墙，遇阻退 0.05 m 并清速度；水平纠偏超过 0.5 m 仍发 137。导航夹持后更新
 > MoveGuard 锚点，不补回位移额度。平面地图高度和垂直速度归零；无本批导航的旧地图继续原规则。
 > 这批图像仍是已确认布局预览，世界边长 300 m 为本次接入参数，不代表原生 4K 整图或 5000 人容量验收。
+> **2026-12-25：** 副本与镜像场景也有导航了（Detour 网格，落点取网格真实高度）。三个入口各自在起点不可走时怎么办，
+> 见 [接入方案的实现记录](../porting/navigation-scene-integration-plan-20261106.md)。
 
 > 源码一律按 commit 读：`git -C <mmorpg> show 9c9c012b7:<路径>`，下文路径都相对 mmorpg 根目录。
 > 移动相关的契约面（`player_movement.proto`、`player_state_attribute_sync.proto`、移动 handler、`spatial/`、属性同步、

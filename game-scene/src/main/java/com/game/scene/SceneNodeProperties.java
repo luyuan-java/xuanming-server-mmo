@@ -1,5 +1,6 @@
 package com.game.scene;
 
+import com.game.scene.audit.AuditSnapshotPolicy;
 import com.game.scene.audit.GainAnomalyDetector;
 import com.game.scene.storage.HandOffSettings;
 import com.game.scene.transfer.SceneManagerSwitchTargets;
@@ -51,12 +52,9 @@ public record SceneNodeProperties(
      * @param shutdownSaveTimeout   停服时等待写回完成的上限（写回任务在逻辑线程上排队 + 落库，共用这一个预算）
      * @param linkMaxPendingFrames  每条 gate 链路已投递给逻辑线程、还没执行完的帧数上限；达到即暂停读这条链路，
      *                              降到一半以下恢复（背压，逻辑线程的任务队列因此有界）
-     * @param auditQueueCapacity    审计线程（资产流水发往 Kafka）的队列上限；满了新记录只写兜底日志
-     * @param auditMaxBlock         审计线程上 Kafka 发送的最长阻塞（元数据 / 缓冲；只阻塞审计线程）
-     * @param auditFlushTimeout     停服时等审计记录发完的上限
-     * @param snapshotMaxBytes      一份玩家快照序列化后的上限（超了丢弃并记 ERROR；须小于 Kafka 生产者 / broker 的单条消息上限 1MB）
      * @param saveInterval          在线周期存盘的周期（整秒；同基线 SCENE_PLAYER_SAVE_INTERVAL_SECONDS，缺省 300s）：
      *                              每人每周期至多写一次、没变化不写；0 = 关闭（只在离场时写回）。不带单位的数字按秒
+     * @param auditSnapshot         进场、离场审计快照的开关与抽样（{@code game.scene.audit-snapshot.*}，缺省全开全量；同基线 game_config.yaml 的 audit_snapshot）
      * @param gainBlockRefresh      全服产出封禁名单的兜底重读周期（变更通知走 Redis pub/sub，可能丢）
      * @param anomaly               获取异常检测的阈值
      * @param assetRpcPort          通用资产通道 Dubbo Triple 提供方的端口（缺省 21100，link 21000 旁边；同机起多个 scene 实例时必须各不相同，
@@ -81,6 +79,7 @@ public record SceneNodeProperties(
      * @param battle                回合制战斗（{@code game.scene.battle.*}，scene-battle-spec §8）
      * @param travel                跨 zone 传送（批次 5.4，{@code game.scene.travel.*}，zone-travel-spec §6.2）
      * @param inbox                 玩家持久收件箱消费端（{@code game.scene.inbox.*}，mmorpg player-inbox-service.md §3.3、§7.3、§12）
+     * @param gift                  好友赠礼的本区开关（{@code game.scene.gift.*}，docs/design/friend-gift.md）
      */
     public record SceneSettings(
             @DefaultValue("127.0.0.1") String linkBindHost,
@@ -92,10 +91,7 @@ public record SceneNodeProperties(
             @DefaultValue("15s") Duration shutdownSaveTimeout,
             @DefaultValue("10000") int linkMaxPendingFrames,
             @DefaultValue("300s") @DurationUnit(ChronoUnit.SECONDS) Duration saveInterval,
-            @DefaultValue("10000") int auditQueueCapacity,
-            @DefaultValue("2s") Duration auditMaxBlock,
-            @DefaultValue("5s") Duration auditFlushTimeout,
-            @DefaultValue("1000000") int snapshotMaxBytes,
+            @DefaultValue AuditSnapshotPolicy auditSnapshot,
             @DefaultValue("10s") Duration gainBlockRefresh,
             @DefaultValue AnomalySettings anomaly,
             @DefaultValue("21100") int assetRpcPort,
@@ -110,7 +106,8 @@ public record SceneNodeProperties(
             @DefaultValue("256") int battleRpcMaxInflight,
             @DefaultValue BattleSettings battle,
             @DefaultValue TravelSettings travel,
-            @DefaultValue InboxSettings inbox) {
+            @DefaultValue InboxSettings inbox,
+            @DefaultValue GiftSettings gift) {
 
         public SceneSettings {
             // 启动期校验（不满足即拒启）：续约周期 < M < 租约 − 续约周期，语句时限 < M
@@ -150,10 +147,6 @@ public record SceneNodeProperties(
             }
             if (linkIoThreads < 1 || storageThreads < 1 || storageQueueCapacity < 1) {
                 throw new IllegalArgumentException("game.scene 的线程数与队列上限必须为正数");
-            }
-            if (auditQueueCapacity < 1 || auditMaxBlock.isNegative() || auditFlushTimeout.isNegative()
-                    || snapshotMaxBytes < 1) {
-                throw new IllegalArgumentException("game.scene.audit-* 配置非法");
             }
             if (linkMaxPendingFrames < 2) {
                 throw new IllegalArgumentException("game.scene.link-max-pending-frames 至少为 2: " + linkMaxPendingFrames);
@@ -237,6 +230,14 @@ public record SceneNodeProperties(
                 throw new IllegalArgumentException("game.scene.inbox.url 必须是 tri://host:port: " + url);
             }
         }
+    }
+
+    /**
+     * 好友赠礼（{@code game.scene.gift}）。
+     *
+     * @param sendEnabled 本区是否收新的赠礼单（缺省 false）。只管新单：已经扣过灵石的单照常投递、到账、退款、撤回
+     */
+    public record GiftSettings(@DefaultValue("false") boolean sendEnabled) {
     }
 
     /**

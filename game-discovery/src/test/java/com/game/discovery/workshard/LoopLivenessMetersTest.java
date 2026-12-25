@@ -21,6 +21,8 @@ class LoopLivenessMetersTest {
         assertThat(registry.get(LoopLivenessMeters.METRIC_LAST_COMPLETED)
                 .tag("service", "mail").tag("loop", "expiry_cleanup").gauge().value())
                 .isEqualTo(1_700_000_000.0);
+        assertThat(registry.get(LoopLivenessMeters.METRIC_STALL_THRESHOLD)
+                .tag("service", "mail").tag("loop", "expiry_cleanup").gauge().value()).isEqualTo(300.0);
 
         clock.addAndGet(10_000L);
         liveness.runGuarded(() -> {
@@ -35,6 +37,8 @@ class LoopLivenessMetersTest {
 
         liveness.close();
         assertThat(registry.find(LoopLivenessMeters.METRIC_LAST_COMPLETED)
+                .tag("service", "mail").tag("loop", "expiry_cleanup").gauge()).isNull();
+        assertThat(registry.find(LoopLivenessMeters.METRIC_STALL_THRESHOLD)
                 .tag("service", "mail").tag("loop", "expiry_cleanup").gauge()).isNull();
 
         // 双副本分工片数求和恒等于 64

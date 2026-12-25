@@ -906,7 +906,7 @@ star 为 2026-10-05 GitHub API 实测（编辑复核）。
 | NQ4 | 金样从哪来 | **请 mmorpg 加一个 gtest（或 `navmesh_baker --dump-queries`）产出 `data/scene_nav_bin/query_golden.json`**（向量集 §9.2.4）；Java 用 ContractSync 的「测试夹具」类别同步，与 battle-engine-spec Q2 方案 A 一致（`battle-engine-spec.md:1567-1568`）。之前 PARITY 注明「跨语言金样待 mmorpg」 | 唯一能钉死 UE5 私有语义的办法 |
 | NQ5 | 导航数据坏了怎么办 | **启动失败**，有整体开关 | N-D3 |
 | NQ6 | MoveGuard 与导航的顺序和记账 | **先额度、再射线；射线起点用服务器当前位置；propose / commit，guided / respawned 重置额度** | §4.4.3–§4.4.4 |
-| NQ7 | 现在做 FindPath 吗 | **不做**。等第一个服务端寻路调用方（实时怪物要先在 mmorpg 设计）；到时移植上游 findPath + findStraightPath | YAGNI |
+| NQ7 | 现在做 FindPath 吗 | **不做**。等第一个服务端寻路调用方（实时怪物要先在 mmorpg 设计）；到时移植上游 findPath + findStraightPath。**2026-12-25 已有第一个调用方**：组队跟随的队员走到队尾（[流程 §8.3](../design/afk-follow-ws-and-clockcheck.md)） | YAGNI |
 | NQ8 | 垂直方向、BV 夹取、`findNearestPoly` 度量与 128 候选上限、候选与 link 的顺序、portal 字节量化、缓冲溢出这些边界 | **照搬上游逐位实现，由金样钉死**，不另加规则。度量取老写法（纯三维、≤128 候选，评审改，§4.3） | §3.2、§4.3 |
 | NQ9 | 旧存档一次性改落点 | **接受** | 与基线「由进场逻辑自然修复」一致；robot 用新账号 |
 | NQ10 | 要不要热更导航 | **不做**，只在启动时加载 | 基线同；`.bin` 只随契约同步和重启变化 |

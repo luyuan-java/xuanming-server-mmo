@@ -1,5 +1,7 @@
 # 审计组位点探针（2026-10-27）
 
+> 12-25 改：探针挪到 `game-audit` 的 `com.game.audit.lag`（`ConsumerGroupProbe`、`GroupOffsetSnapshot`、`GroupProbeState`、`GroupProbeMetrics`、`KafkaGroupOffsetReader`），审计两组、评分组与帮会历练组共用；指标从 `game.data.audit.*` 改成全部消费组同一套 `game.kafka.group.*`，只用 `consumer` 标签区分，下表已是新名。game-data 只留装配、配置项与查询页；下文的旧类名按此对应。
+
 实现已于 2026-10-27 从仓外审查候选接入独立工作树 `D:\luyuan\wt-port-next`。新增源码与测试尚未编译执行，也未运行真实 Kafka、容器或服务；C++ 与 Java main 未改动。此报告不是测试通过报告。
 
 ## 已实现的候选范围
@@ -23,16 +25,16 @@
 
 | Micrometer 名 | 含义 |
 |---|---|
-| `game.data.audit.group.lag` | 组总 offset 积压差，非精确消息条数；失效 NaN |
-| `game.data.audit.group.max.partition.lag` | 最大分区 offset 积压差；失效 NaN |
-| `game.data.audit.retention.gap` | 所有分区都有提交历史时的缺口和；无历史或失效 NaN |
-| `game.data.audit.retention.gap.lowerbound` | 已有历史分区上确认的缺口下界；无历史分区不掩盖其正值；失效 NaN |
-| `game.data.audit.uncommitted.partitions` | 无提交历史的分区数；失效 NaN |
-| `game.data.audit.probe.age.seconds` | 最近成功读取开始距今时间；从未成功 NaN |
-| `game.data.audit.probe.status` | OK / NO_COMMIT_HISTORY / RETENTION_GAP / UNKNOWN / STALE / STOPPED 的小写 one-hot |
-| `game.data.audit.probe.attempts` | ok/error 计数，导出名补 `_total` |
-| `game.data.audit.retention.gap.observed` | 本进程曾见缺口，追平后保持 1 |
-| `game.data.audit.retention.gap.highwater` | 本进程采样缺口下界的最大值，不重复累计 |
+| `game.kafka.group.lag` | 组总 offset 积压差，非精确消息条数；失效 NaN |
+| `game.kafka.group.max.partition.lag` | 最大分区 offset 积压差；失效 NaN |
+| `game.kafka.group.retention.gap` | 所有分区都有提交历史时的缺口和；无历史或失效 NaN |
+| `game.kafka.group.retention.gap.lowerbound` | 已有历史分区上确认的缺口下界；无历史分区不掩盖其正值；失效 NaN |
+| `game.kafka.group.uncommitted.partitions` | 无提交历史的分区数；失效 NaN |
+| `game.kafka.group.probe.age.seconds` | 最近成功读取开始距今时间；从未成功 NaN |
+| `game.kafka.group.probe.status` | OK / NO_COMMIT_HISTORY / RETENTION_GAP / UNKNOWN / STALE / STOPPED 的小写 one-hot |
+| `game.kafka.group.probe.attempts` | ok/error 计数，导出名补 `_total` |
+| `game.kafka.group.retention.gap.observed` | 本进程曾见缺口，追平后保持 1 |
+| `game.kafka.group.retention.gap.highwater` | 本进程采样缺口下界的最大值，不重复累计 |
 
 配置前缀 `game.data.audit-probe`：`interval` ∈ [5s,10m]，`timeout` ∈ [100ms,30s]，`stale-after` ∈ [interval + 2 × timeout,1h]。默认 30s/10s/90s，不需改现有 yaml。新鲜度用单调时钟，不靠系统 UTC 时钟跳变。
 
@@ -58,7 +60,7 @@ API 口径核对了 Apache Kafka 3.9.2 的公开源码：[组查询规格](https
 此候选只完成观察面，不等于批次 7.6 或全量移植完成。
 
 - broker 多次读取不是事务快照；beginning > committed 表示该已提交恢复位点不能从 Kafka 完整重放。批次可能已读入并正在 SQL 落库，因此不能把 offset 差直接宣称精确丢失消息条数，更不能直接暂停/补偿玩家资产。
-- 轮询会漏掉两轮之间出现又消失的缺口。消费者的 `auto.offset.reset=earliest` 仍未修改，完整的丢失证据/拒绝回档策略及持久裁决尚待另一个安全闭环；仅靠本探针不能声称回档审计完整。
+- 轮询会漏掉两轮之间出现又消失的缺口。消费者的 `auto.offset.reset=earliest` 仍未修改（2026-12-25 修订：审计两组与帮会战报组已改成 `none`，位点越界就停住那个分区等人工，缺口不会再自己消失），完整的丢失证据/拒绝回档策略及持久裁决尚待另一个安全闭环；仅靠本探针不能声称回档审计完整。
 - topic ID 钉定和曾见缺口只存在本进程内，重启后没有历史原件；应另补持久审计记录/发布原件。重启不是“风险已修复”，历史可能已丢的组无提交位点也不能自动判定合法新组。
 - Admin 构造里的 DNS 解析不一定可被 Java 中断；预算从构造前开始，返回后必复核，但无法为驱动构造本身提供操作系统级硬截止。该线程为 daemon，停止等待有界、状态 STOPPED，未退线程不能被重启覆盖。
 - 尚无 PrometheusRule、PodMonitor/ServiceMonitor、absent 告警、规则测试/安装证据和外部日志持久化；本候选提供真实信号，不宣称告警已经送达。

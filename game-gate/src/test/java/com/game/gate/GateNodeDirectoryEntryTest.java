@@ -10,6 +10,7 @@ import com.game.api.ClientMessageService;
 import com.game.api.proto.GateNodeInfo;
 import com.game.common.GameNamespace;
 import com.game.common.RunMode;
+import com.game.common.release.ReleaseTrack;
 import com.game.common.token.GateTokens;
 import com.game.contract.MessageIdRegistry;
 import com.game.discovery.RedisKeys;
@@ -32,9 +33,15 @@ class GateNodeDirectoryEntryTest {
 
     private static final RedisKeys REDIS_KEYS = new RedisKeys(GameNamespace.of("game"));
 
+    private static GateNodeInfo entry(int zoneId, int nodeId, String instanceId, String host, int port, int players,
+                                      long startedAtMs, long leaseEpoch) {
+        return GateNode.directoryEntry(zoneId, nodeId, instanceId, host, port, players, startedAtMs, leaseEpoch, "", 0,
+                ReleaseTrack.STABLE);
+    }
+
     @Test
     void 目录条目_逐字段_带进程启动时刻_不标排空() throws Exception {
-        GateNodeInfo info = GateNode.directoryEntry(2, 7, "instance-a", "10.0.0.7", 11010, 42, 1_800_000_000_123L);
+        GateNodeInfo info = entry(2, 7, "instance-a", "10.0.0.7", 11010, 42, 1_800_000_000_123L, 0);
 
         assertThat(info).isEqualTo(GateNodeInfo.newBuilder().setZoneId(2).setNodeId(7).setInstanceId("instance-a")
                 .setClientHost("10.0.0.7").setClientPort(11010).setPlayerCount(42).setStartedAtMs(1_800_000_000_123L)
@@ -51,8 +58,8 @@ class GateNodeDirectoryEntryTest {
 
     @Test
     void 同一个进程每次刷新写的是同一个启动时刻_人数照常变化() {
-        GateNodeInfo first = GateNode.directoryEntry(1, 1, "i", "127.0.0.1", 11000, 0, 1_800_000_000_000L);
-        GateNodeInfo later = GateNode.directoryEntry(1, 1, "i", "127.0.0.1", 11000, 9, 1_800_000_000_000L);
+        GateNodeInfo first = entry(1, 1, "i", "127.0.0.1", 11000, 0, 1_800_000_000_000L, 0);
+        GateNodeInfo later = entry(1, 1, "i", "127.0.0.1", 11000, 9, 1_800_000_000_000L, 0);
 
         assertThat(later.getStartedAtMs()).isEqualTo(first.getStartedAtMs());
         assertThat(later.getPlayerCount()).isEqualTo(9);
@@ -60,7 +67,7 @@ class GateNodeDirectoryEntryTest {
 
     @Test
     void 发布生产原件携带当次租约代次_字段追加兼容旧条目() throws Exception {
-        GateNodeInfo info = GateNode.directoryEntry(2, 7, "instance-a", "10.0.0.7", 11010, 42, 123, 99);
+        GateNodeInfo info = entry(2, 7, "instance-a", "10.0.0.7", 11010, 42, 123, 99);
         assertThat(info.getLeaseEpoch()).isEqualTo(99);
         assertThat(GateNodeInfo.parseFrom(info.toByteArray())).isEqualTo(info);
         assertThat(GateNodeInfo.getDescriptor().findFieldByName("lease_epoch").getNumber()).isEqualTo(9);
@@ -79,6 +86,7 @@ class GateNodeDirectoryEntryTest {
         ReflectionTestUtils.setField(node, "lease", lease);
         ReflectionTestUtils.setField(node, "registry", sessions);
         ReflectionTestUtils.setField(node, "gateDirectory", directory);
+        ReflectionTestUtils.setField(node, "deploymentBuildId", "v1.2.0@rev-abc");
         ReflectionTestUtils.invokeMethod(node, "publish");
         ReflectionTestUtils.invokeMethod(node, "publish");
         ArgumentCaptor<GateNodeInfo> captured = ArgumentCaptor.forClass(GateNodeInfo.class);
@@ -91,6 +99,7 @@ class GateNodeDirectoryEntryTest {
         assertThat(GateNodeInfo.getDescriptor().findFieldByName("max_connections").getNumber()).isEqualTo(11);
         assertThat(published.getFirst().getStartedAtMs()).isEqualTo(node.startedAtMs());
         assertThat(published.getFirst().getInstanceId()).isNotBlank();
+        assertThat(published.getFirst().getDeploymentBuildId()).as("别的 gate 排空时靠它避开换下来的构建").isEqualTo("v1.2.0@rev-abc");
     }
 
     /** 启动时刻在构造时取定一次（墙钟），之后不变：落在构造前后两次读钟之间，且重复读取得到同一个值。 */

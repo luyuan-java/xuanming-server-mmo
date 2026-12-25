@@ -14,3 +14,8 @@ game:
     content-guard-url: ""
     guild-url: ""
     match-url: ""
+    trade-url: ""
+    inbox-url: ""
+    friend-url: ""
+    mail-url: ""
+    team-url: ""

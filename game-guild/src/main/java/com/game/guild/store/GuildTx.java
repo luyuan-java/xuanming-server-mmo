@@ -134,7 +134,7 @@ public final class GuildTx {
                 return result.outcome();
             }
             if (attempt >= GuildLimits.MAX_TX_ATTEMPTS) {
-                log.error("帮会写事务 {} 重跑 {} 次仍死锁，回 WRITE_CONFLICT: {}", op.label(), attempt, result.cause().toString());
+                log.error("[guild] write {} was a deadlock victim {} times, answering WRITE_CONFLICT: {}", op.label(), attempt, result.cause().toString());
                 return TxOutcome.reject(GuildReject.WRITE_CONFLICT);
             }
             backoff(op, request);
@@ -253,7 +253,7 @@ public final class GuildTx {
                 throw new DependencyException("帮会写事务 " + op.label() + " 跑满请求预算", e);
             }
             listener.budgetExceeded(op);
-            log.error("帮会写事务 {} 跑满子预算 {} ms，回 WRITE_CONFLICT: {}", op.label(), budgets.applyAsLong(op), e.toString());
+            log.error("[guild] write {} used up its {} ms budget, answering WRITE_CONFLICT: {}", op.label(), budgets.applyAsLong(op), e.toString());
             return Attempt.done(TxOutcome.reject(GuildReject.WRITE_CONFLICT));
         }
         if (GuildSqlErrors.isRetryable(e)) {
@@ -277,7 +277,7 @@ public final class GuildTx {
             listener.lockWaitTimeout(op);
             return Attempt.done(TxOutcome.reject(GuildReject.WRITE_CONFLICT));
         }
-        log.error("帮会写事务 {} 提交结果不明（可能已生效），回 WRITE_CONFLICT: {}", op.label(), e.toString());
+        log.error("[guild] commit result of write {} is unknown and may have taken effect, answering WRITE_CONFLICT: {}", op.label(), e.toString());
         return Attempt.done(TxOutcome.reject(GuildReject.WRITE_CONFLICT));
     }
 
@@ -323,7 +323,7 @@ public final class GuildTx {
                 c.setTransactionIsolation(isolation);
             }
         } catch (SQLException e) {
-            log.warn("还原连接状态失败: {}", e.toString());
+            log.warn("[guild] restoring the connection state failed: {}", e.toString());
         }
     }
 
@@ -331,7 +331,7 @@ public final class GuildTx {
         try {
             c.close();
         } catch (SQLException e) {
-            log.warn("归还连接失败: {}", e.toString());
+            log.warn("[guild] returning the connection failed: {}", e.toString());
         }
     }
 
@@ -339,7 +339,7 @@ public final class GuildTx {
         try {
             c.rollback();
         } catch (SQLException e) {
-            log.warn("回滚失败（连接断开时服务端会自动回滚）: {}", e.toString());
+            log.warn("[guild] rollback failed, the server rolls back when the connection drops: {}", e.toString());
         }
     }
 }

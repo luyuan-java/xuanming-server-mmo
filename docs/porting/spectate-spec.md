@@ -155,7 +155,7 @@
    - **成功 → 复查**：再读票与锁。命中 → `RemoveObserver(reason = concurrent_queue)` + DEL 标记 → 16014。读票出错只记日志、按无票；读锁出错 → `IsBattleLocked` 回 true → 自我清退并回 16014（`wb.go:206-231`；B-s3）。
    - 否则回 `{battle_id}`（`wb.go:232-235`）。
    - **失败**：先 DEL 标记（`wb.go:237`）。回 1004：若 `roomMayBeCreating`（未公开，且 `checkedAtMs − created_at_ms ≤ 22.2 s`；`created_at_ms = 0` 按窗口外）→ 不剔除，回 16018 `该战斗不存在或已结束`；
-     窗口外 → DEL 记录 + ZREM，随机 → 下一轮，指定 → 同一 16018（`wb.go:238-254`、`:306-318`）。其它失败（找不到节点、RPC 失败或超时、1005 / 1008 / 1003）→ 16018 `该战斗当前无法观战`，
+     窗口外 → DEL 记录 + ZREM，随机 → 下一轮，指定 → 同一 16018（`wb.go:238-254`、`:306-318`）。满员（16021）见 §3.1 第 17a 行；其它失败（找不到节点、RPC 失败或超时、1005 / 1003）→ 16018 `该战斗当前无法观战`，
      **随机模式也不换场**，索引不动（`wb.go:255-260`；B-s8）。
 
 **建房窗口的由来**：活动开局（帮会历练）的 battle_id 在 gather 之前就已发给 guild、在历练大厅公开（`sp.go:149-153`）；D82 改写记录时，读到的可能是首选节点的旧记录（`wb.go:283-305`）。
@@ -201,8 +201,8 @@ RemoveObserver 按 battle_id 定位房间，不会误伤玩家在别处的参战
 |---|---|---|---|
 | 1004 | 房间不在（懒剔除信号，不能换码） | `room.cpp:780-788`；`BRS.java:325-330` | 「房间不存在」分支（`sp.go:368-370`） |
 | 1005 | observer 为 0、`gate_instance_id` 为空，或观众是参战者 | `room.cpp:793-810` | 16018 `该战斗当前无法观战` |
-| 1008 | 观众已满 20 人（排在幂等判定之后） | `room.cpp:865-871`；`room.cpp:64` | 同上 |
-| 1003 | 签不出票（新观众不登记；幂等分支摘除 + 关直连） | `room.cpp:812-838`、`:875-883` | 同上 |
+| 16021 `kMatchSpectateFull` | 观众已满 20 人，或本节点的观众席配额用完（排在幂等判定之后；2026-12 以前是 1008） | `room.cpp:865-871`；`room.cpp:64` | 中继关着：回滚标记，回 16021 `观战人数已满`；中继开着（`relay-enabled`）：转中继席 |
+| 1003 | 签不出票（新观众不登记；幂等分支摘除 + 关直连） | `room.cpp:812-838`、`:875-883` | 16018 `该战斗当前无法观战` |
 | 传输失败 / 超时 / 找不到节点 | — | `sp.go:355-367` | 同上 |
 
 ### 1.7 时限
@@ -243,7 +243,7 @@ RemoveObserver 按 battle_id 定位房间，不会误伤玩家在别处的参战
 | B-s5 | 163 同步链最坏 3 + 3 + 3 + 3 = 12 s，超过 5 s 客户端收到信封 1003；RPC 用 `context.Background()`，请求超时不取消它，之后仍可能观战成功、推来 177 | `sp.go:331-334`、`:342-345`；`yaml:3`；`SC.cs:192-198` | 只在 battle 慢时 | 预算夹紧（W10） |
 | B-s6 | 指标 `already_watching` 在懒清退路径上也计数，换场成功会同时计 already_watching 与 ok | `wb.go:99`、`:234`；`metrics.go:86-90` | 否 | 拆开（W14） |
 | B-s7 | 损坏的记录：163 回 16004 且不剔除，随机模式反复挑中就反复 16004；列表跳过也不剔除 | `wb.go:167-170`；`lw.go:68-73` | 只在数据损坏时 | 照搬 BW9，计数告警 |
-| B-s8 | 随机模式里，1004 以外的拒绝（满员等）不换场，直接 16018 | `wb.go:255-260` | 是 | 照搬 BW6 |
+| B-s8 | 随机模式里，1004 以外的拒绝不换场：满员回 16021（或转中继席），其余直接 16018 | `wb.go:255-260` | 是 | 照搬 BW6 |
 | B-s9 | 身份回落到请求体 | `queue.go:199-208` | 只影响伪造请求 | W12（同 M3） |
 | B-s10 | 换场时先摘旧场；新场失败时玩家什么都不在看 | `wb.go:107-111` | 是 | 照搬 BW10 |
 | B-s11 | 「换场」与「重看同一场」只按请求里的 battle_id 区分；随机模式即使又挑中旧场也已经发过 Remove（再推一次 166 REMOVED + 177） | `wb.go:103-111` | 是 | 照搬 |
@@ -340,7 +340,7 @@ match logic 里没有任何归属区引用（只有 team 模块读，`go/match/i
 
 ### 2.8 Java 特有的坑：同号节点跨 zone 碰撞
 
-1. **scene / gate 的节点号按 zone 租约**：键 `game:node-id:{type}:{zone}:{id}`（`RedisKeys.java:16-31`；`NodeTypes.java:11`、`:13`），zone 1 与 zone 2 的第一台 scene、第一台 gate 都会是 1 号
+1. **scene / gate 的节点号按 zone 租约**：键 `game:node-id:<type>:{z:<zone>}:<id>`（`RedisKeys.java:16-31`；`NodeTypes.java:11`、`:13`），zone 1 与 zone 2 的第一台 scene、第一台 gate 都会是 1 号
    （`zt-spec` §5.13 :831 明写 game-gate-z2 节点号也是 1）。任何只按 `scene_node_id` / `gate_node_id` 查目录、拼频道、拼缓存键的代码，都会把 zone 2 玩家的确认、结算、公告送到 zone 1 的同号节点。
    实例过滤会把它**丢掉而不是送错**，结局是「锁停到 TTL」或「公告丢失」，症状不显眼；本机 `GAME_ZONES=2` 天然制造这种碰撞，robot 能暴露它。
 2. **`BattleRouting.gate_node_id` 在 Java 不能用来寻址**（跨 zone 有歧义）。6.2 已改走在线目录（N2）；6.5 的观众路由同样取在线目录（W11），不得用它或 `SessionContext` 拼推送目标。
@@ -377,7 +377,8 @@ match logic 里没有任何归属区引用（只有 team 模块读，`go/match/i
 | 14 | AddObserver 成功后复查命中票据或锁（含读锁出错） | 16014 `匹配中无法观战` | queued | `:206-231` | 同（BW2）；RemoveObserver 异步发出（W10） |
 | 15 | 成功 | `{battle_id}`，无 `error_message` | ok | `:232-235` | 同 |
 | 16 | AddObserver 回 1004：在建房窗口内 → 不剔除；窗口外 → 剔除，随机 → 下一轮；指定（或窗口内） → 回包 | 16018 `该战斗不存在或已结束` | not_found | `:237-254`、`:306-318` | 窗口输入取原子快照（W6）；剔除按 attempt 守护（W7）；「节点已死」视同 1004（W5） |
-| 17 | 其它拒绝（1005 / 1008 / 1003）或传输失败 | 16018 `该战斗当前无法观战`（随机也不换场） | rejected | `:255-260` | 明确拒绝与「确定没送达」删标记；结局不明保留标记（W4） |
+| 17a | AddObserver 回 16021（观众席满） | 中继关着：16021 `观战人数已满`（随机也不换场）；开着：转中继席，按中继的结论回 | full | — | 2026-12 起；先回滚标记，battle 留了墓碑，同一次登记不会迟到翻成准入 |
+| 17 | 其它拒绝（1005 / 1003）或传输失败 | 16018 `该战斗当前无法观战`（随机也不换场） | rejected | `:255-260` | 明确拒绝与「确定没送达」删标记；结局不明保留标记（W4） |
 | 18 | 随机两轮都没成 | 16017 `当前没有可观战的战斗` | no_battle | `:263-266` | 同 |
 | J | Java 独有，三种：① 在途已满，或轮到执行时预算已用完（没进处理流程）；② 换场要发 Remove 时剩余预算不足 2.2 s；③ 登记前剩余预算不足 1 s | 16004 `服务器繁忙,请稍后再试` | ① overloaded；②③ internal | — | W10。① 标记从未写入（`WatchBattleHandler.onOverload()`）；② 旧标记原样保留、不发 Remove；③ 回滚刚抢到的标记——重看同一场时**保留**它（W17） |
 | J2 | 处理器内未预期异常（bug） | 信封 1003（无 in-band 应答） | internal | 基线 panic → gRPC 错误 → 信封 1003（`fwd.go:170-184`） | `m-spec` §9.9 第 5 条。落地：按值尽力释放的是「已抢到、Add 的结局还没出来」的标记；Add 已成功或结局不明之后再出异常，标记保留（同 W4） |
@@ -561,14 +562,17 @@ KEYS 的次序：**票据在标记之前；索引在落点之前**（落点键�
 
 ### 4.5 164 的 Java 流程（`WatchableListService`，`match-worker`）
 
-S_W_LIST → 第一遍只凭成员与分数判「非法成员 / 过期」→ 其余一次批读落点（S_W_RECORDS，一段只读脚本；原稿写的是 `RBatch`）→ 逐条按 §3.3 判定 → 按索引次序组摘要 → 应答组好之后一批异步剔除。
-读索引失败 → `tip_id = 1003`。预算同 `match-worker` 的 4500 ms。一次请求至多三次 Redis 往返（第三次不等结果）；过期成员不读落点，没有候选时不发批读。
+组好的一页按条数在本副本留 1 秒（2026-12-25，同 Go `svc.SpectateLobbyCache`）：过期后同一时刻只有一个请求回源，读索引失败不缓存。以下说的都是一次回源：
+
+S_W_LIST → 三段依次填：赛事局 → 正式高段排位（按巅峰分降序，至多半页且不少于 10 席，同 Go 的 `rankedBudget`）→ 普通局（第一遍只凭成员与分数判「非法成员 / 过期」，按索引次序）；
+每段的候选一次批读落点（S_W_RECORDS，一段只读脚本；原稿写的是 `RBatch`），逐条按 §3.3 判定、组摘要，同一场只读一次 → 应答组好之后一批异步剔除。
+读索引失败 → `tip_id = 1003`。回源自带 3 秒预算，不跟着某一个请求的剩余预算走。过期成员不读落点，没有候选时不发批读。
 
 - **批读整批失败或超时**：每一条都按「读记录出错」处理（跳过、不剔除，同基线逐条 GET 出错，`lw.go:68-73`），回已组好的列表（通常为空），**不回 1003**；`game_match_list_watchable_total` 仍计 `ok`，另计 `game_match_watchable_anomalies_total{reason="record_read_failed"}`。
   基线没有「整批」概念，逐条失败时同样回一个变短的列表，所以这样对齐的是客户端结果而不是调用次数。批读结果里缺某一条同样按读失败跳过。
 - **剔除不阻塞应答**：需要剔除的成员收集起来，在应答组好之后异步发出（`evictAsync`：一个管道里的一批 S_W_EVICT，不等结果）。基线是同步逐条执行，剔除结果不影响本次列表内容（`lw.go:55-77` 剔除后都是 `continue`），所以不可见。
   三种模式：非法成员 → `invalid`（按原串）；分数过期 → `stale`（连同落点一起删）；落点不在 → `missing`（只摘成员、永不删落点）。`game_match_watchable_index_evictions_total{invalid_member / stale / missing_record}` 按**发出**的条数计（异步，等不到结果）。
-- **出口计数** `game_match_list_watchable_total{result}`：`ok` = 回了列表（含空列表、含批读失败后变短的列表）；`error` = 读索引失败，以及流程里未预期的异常（后者原样抛给派发器、同样回信封 1003）；`overloaded` 在 `ListWatchableHandler.onOverload()` 里记。请求体解析失败不计。
+- **出口计数** `game_match_list_watchable_total{result}`：`ok` = 回了列表（含空列表、含批读失败后变短的列表）；`error` = 读索引失败，以及流程里未预期的异常（后者抛给派发器、同样回信封 1003）；`overloaded` 在 `ListWatchableHandler.onOverload()` 里记。请求体解析失败不计。
 
 ### 4.6 gather 钩子（6.4 的 `GatherHooks`，跑在 gather 的虚拟线程上）
 
@@ -647,7 +651,7 @@ S_W_LIST → 第一遍只凭成员与分数判「非法成员 / 过期」→ 其
 - **停机序列**（lead 裁决 4；`MatchLifecycle`，日志编号「停机 n/6」）：停凑单 → 撤 Dubbo 导出 → **[排空 `match-worker`（≤ 10 s）∥ 等在途 163（≤ 5 s，辅助线程；实现不守约时再多等 1 s 后放弃）]** → 停观战清扫（当场中断，§4.7）→ 等在途 gather（≤ 10 s）→ 停评分消费 → 还租约。
   原稿要把「等在途 163」串在排空之后，那样 `SmartLifecycle.stop()` 里这几步最坏是 10 + 5 + 10 = 25 s；并行之后仍是 10 + 10 = 20 s，与 6.4 相同。
   **这 20 s 是设计预算**，取值与 `spring.lifecycle.timeout-per-shutdown-phase` 相同，但 Spring 不会拿它截断同步的 `stop()`（评审 LC-01；同 scene-drain-spec G16）；硬期限在进程外、从 SIGTERM 起算、还包含前两步：
-  本机切片是 `stop-slice.sh` 的 20 s，容器部署是按这个值推出来的宽限期（ops-release-spec §0.6 #30：5 + 20 + 10 = 35 s）——这几步守住 20 s，那条公式才继续成立。等不完的 163：已抢到的标记留到 TTL，客户端按 gate 的超时收到信封 1003。
+  本机切片是 `stop-slice.sh` 的 20 s，K8s 上是 75 s，compose 整栈是 60 s（2026-12-25 按落地的值改，原稿写 35 s）。等不完的 163：已抢到的标记留到 TTL，客户端按 gate 的超时收到信封 1003。
 - 钉住检查：163 / 164 / 钩子在虚拟线程上等 Redis 的路径由一条常设的集成用例用 JFR 的 `jdk.VirtualThreadPinned` 事件核对（带对照）；`-Djdk.tracePinnedThreads` 在 surefire 下收不到输出（Temurin 21 只往普通的 `PrintStream` 打），没有加进 pom。
   真 Triple 直拨那一段只有手工验证；Dubbo 3.3.6 一个模型上的第一次调用会在调用线程上的 `synchronized` 里等扩展加载，生产路径的首调落在 `NodeRpcClients` 自己的建连线程上。
 
@@ -907,7 +911,7 @@ M22（6.4 期间 163 回 1006、164 回空列表）随 6.5 关闭，不是差异
 | BW3 | 观战中可以排队、被挑战、整队开战，开局时才清退；排队期间照样在观战 | `gather.go:228-234` |
 | BW4 | 164 不校验身份，不做互斥 | `lw.go:34-37` |
 | BW5 | 剔除后不补齐条数；列表里可能有满员的房间、本人参战的局 | `lw.go:34-36` |
-| BW6 | 随机模式遇到满员 / 是参战者 / 签不出票 / 传输失败当场回 16018，不换场 | `wb.go:255-260` |
+| BW6 | 随机模式遇到是参战者 / 签不出票 / 传输失败当场回 16018、遇到满员回 16021（第 17a 行），都不换场 | `wb.go:255-260` |
 | BW7 | 已结束的战斗留在列表里，直到被点中或 `created_at + 360 s` | `sp.go:28-29`；`room.cpp:1176-1210` |
 | BW8 | 165 不清 match 的标记、不推 166 | `wb.go:95-98`；`room.cpp:931-967` |
 | BW9 | 损坏的记录：163 回 16004 不剔除；列表跳过不剔除（Java 另计 anomalies） | `wb.go:167-170`；`lw.go:68-73` |
@@ -970,7 +974,7 @@ robot 的实测补充 E3：Java 切片上新号单人 PVE（Dungeon 1）是 7–
 | Q19 跨区用哪个 config | 采纳：`battle_config_id = 1`（`battle-smoke` 的 1V1 用 0） |
 | Q20 同 zone 优先 | 采纳：不做 |
 | Q21 两台 game-match | 采纳：不做，随 7.6 |
-| Q22 CI 加双 zone | **本批不做**：7.1b（整栈 compose）没有落地，`deploy/compose/` 里还没有 `stack.yaml`。前置清单①–⑤原样留给 7.1b；`ci-spec` 的端口表与 `zt-spec` §11.9 各登记了一句 |
+| Q22 CI 加双 zone | **本批不做**：当时整栈 compose 没有落地，前置清单①–⑤留给 7.1b（2026-12-25 已落地，见文末「给 7.1b」）；`ci-spec` 的端口表与 `zt-spec` §11.9 各登记了一句 |
 | Q23 Go robot 跨版本 | **没有跑**：本机没有 Go 工具链（§10.9）。验收证据是 Java robot 的 OK 行 |
 | Q24 Z7 依赖 6.3 | 6.3 已落地 → Z7 必选、没有降级 |
 | Q25 1V1 读归属区 | 采纳：不读。game-match 主代码里用到 zone 的地方——`QueueService`、`DefaultMemberPrecheck`、`ScenePreparer` 的端点、`GatherPipeline` 的 zone 组成（都取位置记录或快照），票据的编解码，163 的观众路由（取在线目录）——没有一处是归属区 |
@@ -1657,7 +1661,7 @@ S12 后半的 163 是否在切磋局第一回合的 6 s 内发出、game-battle 
 
 **给 7.1b（整栈 compose 与 CI）**
 
-- Q22 的前置清单①–⑤原样成立、一条都没有做：compose 里给 game-battle 配 `GAME_BATTLE_CLIENT_ADVERTISE_HOST`；game-gate-z2 的 `game.dubbo.match-url` 指向 `tri://game-match:20888`；两 zone 用覆盖文件 `deploy/compose/two-zones.yaml`（gateway 两个区一起播种，不在单 zone 的 stack 里常驻一个 OPEN 的 2 区）；
+- **2026-12-25：①–⑤都已落地**（`deploy/compose/two-zones.yaml`，`deploy-ci-spec` §2.1 末），CI 每次合成一遍核对，还没有真起两个区跑 `battle-cross-zone`。原清单：compose 里给 game-battle 配 `GAME_BATTLE_CLIENT_ADVERTISE_HOST`；game-gate-z2 的 `game.dubbo.match-url` 指向 `tri://game-match:20888`；两 zone 用覆盖文件 `deploy/compose/two-zones.yaml`（gateway 两个区一起播种，不在单 zone 的 stack 里常驻一个 OPEN 的 2 区）；
   z2 服务放在覆盖文件里以免模块清单漂移守卫判红；`ci-spec` 与 `zt-spec` §11.9 对「多 zone 进不进 CI」各登记一句（本批已各补一句现状）。本机切片上区 2 的端口见 `ci-spec` §2.1。
 - 可选 job：Go robot 的 `battle-smoke` 与 `battle_smoke_cross_zone` 跨版本验收（§10.9）；整栈上跑 Java 的 `battle-smoke`（观战段让它多出约 2–4 分钟）与 `battle-cross-zone`。
 - 新增的四个 `game.it.redis` 集成测试类已在 `TestReport --require-it-executed` 的计数里；JFR 那一条要求 CI 的 JDK 带 JFR。

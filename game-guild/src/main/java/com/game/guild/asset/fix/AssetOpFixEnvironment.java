@@ -1,9 +1,9 @@
 package com.game.guild.asset.fix;
 
-import com.alibaba.druid.pool.DruidDataSource;
 import com.game.common.GameNamespace;
 import com.game.common.NamespaceDatabaseCheck;
 import com.game.common.deadline.Deadline;
+import com.game.common.sql.AuthorityDataSource;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.RedisProperties;
 import com.game.discovery.namespace.GameNamespaceBinder;
@@ -16,6 +16,7 @@ import com.game.guild.cache.RedissonGuildCacheRedis;
 import com.game.guild.metrics.GuildMetrics;
 import com.game.guild.store.BackgroundTx;
 import com.game.guild.store.Invalidation;
+import com.game.player.store.asset.PersistedAssetLedgerReader;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -42,8 +43,9 @@ import org.springframework.core.io.Resource;
 
 /**
  * assetopfix 的连接装配（基线 assetopfix/main.go:148-221 withStore / openStore）：读与服务进程<b>同一份</b>配置（缺省 jar 里的 {@code application.yaml}，
- * 环境变量 / {@code -D} 按 Spring Boot 的规则覆盖，口令同样只从环境变量来），只建 MySQL 连接池（同一条带 RC、{@code innodb_lock_wait_timeout=1}、
+ * 环境变量 / {@code -D} 按 Spring Boot 的规则覆盖），只连 MySQL（同一条带 RC、{@code innodb_lock_wait_timeout=1}、
  * {@code useAffectedRows=true} 的 URL）与缓存 Redis（终结会改帮会资金 / 成员帮贡，必须失效缓存；连不上就<b>拒绝执行</b>，list 也一样，只为少一条分支）。
+ * 库账号不看配置文件，与别的人工修复工具同一个入口 {@link AuthorityDataSource#fromEnvironment}，以什么身份连由它定。
  * 不起 Spring 上下文、不起 Dubbo、不连 scene / Kafka，不推送。
  *
  * <p>已知限制（同基线）：缓存失效的<b>后台重试</b>（100 / 400 / 1600 ms）在进程退出时最多再等 4 s；首次失效是同步的，Redis 健康时它就足够。
@@ -56,28 +58,12 @@ final class AssetOpFixEnvironment {
     static final long PING_TIMEOUT_MS = 5_000L;
     /** 提交后同步失效的预算（没有请求预算可继承）。 */
     static final long INVALIDATE_BUDGET_MS = 2_000L;
+    /** 读一次玩家已提交账本的上限。 */
+    static final Duration LEDGER_READ_TIMEOUT = Duration.ofSeconds(2);
     /** 库名核对报错里给出的应急开关写法。 */
-    static final String EXPECT_DATABASE_HINT = "-expect-database <库名>";
+    static final String EXPECT_DATABASE_HINT = "-expect-database <database>";
 
     private AssetOpFixEnvironment() {
-    }
-
-    /** 生产用的打开方式（带 {@code -expect-database}）。 */
-    static final AssetOpFixMain.StoreOpener OPENER = new AssetOpFixMain.StoreOpener() {
-        @Override
-        public AssetOpFixMain.OpenedStore open(String configPath) throws Exception {
-            return AssetOpFixEnvironment.open(configPath, null);
-        }
-
-        @Override
-        public AssetOpFixMain.OpenedStore open(String configPath, String expectDatabase) throws Exception {
-            return AssetOpFixEnvironment.open(configPath, expectDatabase);
-        }
-    };
-
-    /** 按配置连库与 Redis，给出 Store（期望库名 = 部署命名空间）。 */
-    static AssetOpFixMain.OpenedStore open(String configPath) throws Exception {
-        return open(configPath, null);
     }
 
     /**
@@ -93,43 +79,28 @@ final class AssetOpFixEnvironment {
         Binder binder = Binder.get(env);
         String url = env.getProperty("spring.datasource.url");
         if (url == null || url.isBlank()) {
-            throw new IllegalStateException("配置里没有 spring.datasource.url");
+            throw new IllegalStateException("spring.datasource.url is missing from the configuration");
         }
         GuildProperties props = binder.bind("game.guild", GuildProperties.class)
                 .orElseGet(() -> new GuildProperties(null, null, null, null, null, null, null, null));
         RedisProperties redisProps = binder.bind("game.redis", RedisProperties.class)
                 .orElseGet(() -> new RedisProperties(null, null, null, null, null, null, null));
 
-        DruidDataSource dataSource = new DruidDataSource();
-        dataSource.setUrl(url);
-        dataSource.setUsername(env.getRequiredProperty("spring.datasource.username"));
-        dataSource.setPassword(env.getRequiredProperty("spring.datasource.password"));
-        dataSource.setInitialSize(0);
-        dataSource.setMinIdle(0);
-        dataSource.setMaxActive(2);
-        dataSource.setMaxWait(PING_TIMEOUT_MS);
-        dataSource.setDefaultTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         String databaseLabel = expectDatabase == null ? namespace.value() : expectDatabase;
+        AuthorityDataSource dataSource; // 不建池：一次运行只有几笔短事务，每笔现连现关
         String mismatch;
-        try{
-            com.game.discovery.sql.StrongTiDbConnectionPolicy.forGuild("guild-assetopfix",true).postProcessBeforeInitialization(dataSource,"guild-assetopfix");
-            com.game.discovery.sql.AuthorityDataSourcePolicy.protectDruid(dataSource,com.game.common.sql.WriterAuthority.consumeEnvironment(),true);
-        }
-        catch(java.io.IOException invalid){dataSource.close();throw new IllegalStateException("NORMAL CLI启动grant缺失",invalid);}
-        catch(java.sql.SQLException|RuntimeException invalid){dataSource.close();throw invalid;}
-        try (Connection conn = dataSource.getConnection(PING_TIMEOUT_MS)) {
-            if (!conn.isValid((int) (PING_TIMEOUT_MS / 1000))) {
-                throw new IllegalStateException("连接无效");
+        try {
+            dataSource = AuthorityDataSource.fromEnvironment(url, System.getenv());
+            try (Connection conn = dataSource.getConnection()) {
+                mismatch = NamespaceDatabaseCheck.verify(conn, expectDatabase, namespace, EXPECT_DATABASE_HINT);
             }
-            mismatch = NamespaceDatabaseCheck.verify(conn, expectDatabase, namespace, EXPECT_DATABASE_HINT);
         } catch (Exception e) {
-            dataSource.close();
-            // 连接串带口令：只报库名与原因类别
-            throw new IllegalStateException("连接 MySQL（库 " + databaseLabel + "）失败: " + e.getClass().getSimpleName(), e);
+            // 驱动的报错里可能有连接串：只报库名与原因类别
+            throw new IllegalStateException("Cannot connect to MySQL (database " + databaseLabel + "): " + e.getClass().getSimpleName()
+                    + "; check the jdbc url, MMORPG_SQL_REPAIR_USER, MMORPG_SQL_REPAIR_PASSWORD and MMORPG_SQL_REPAIR_PRINCIPAL", e);
         }
         if (mismatch != null) {
-            dataSource.close();
-            throw new AssetOpFixMain.PreconditionException(mismatch + "；拒绝执行（没有连 Redis，没有改任何数据）");
+            throw new AssetOpFixMain.PreconditionException(mismatch + "; refused, no data was changed");
         }
 
         RedissonClient redis;
@@ -140,15 +111,13 @@ final class AssetOpFixEnvironment {
                     .setTimeout(redisProps.timeoutMs()).setRetryAttempts(redisProps.retryAttempts());
             redis = Redisson.create(config);
         } catch (RuntimeException e) {
-            dataSource.close();
-            throw new IllegalStateException("连接缓存 Redis " + redisProps.address() + "（DB " + redisProps.database()
-                    + "）失败，拒绝执行（终结后无法失效帮会 / 成员缓存）: " + e.getClass().getSimpleName(), e);
+            throw new IllegalStateException("Cannot connect to cache Redis " + redisProps.address() + " (DB " + redisProps.database()
+                    + "), refused because guild and member caches could not be invalidated: " + e.getClass().getSimpleName(), e);
         }
         if (!pingQuietly(redis)) {
             redis.shutdown();
-            dataSource.close();
-            throw new IllegalStateException("缓存 Redis " + redisProps.address() + "（DB " + redisProps.database()
-                    + "）不可用，拒绝执行（终结后无法失效帮会 / 成员缓存）");
+            throw new IllegalStateException("Cache Redis " + redisProps.address() + " (DB " + redisProps.database()
+                    + ") is unavailable, refused because guild and member caches could not be invalidated");
         }
 
         ScheduledExecutorService background = Executors.newSingleThreadScheduledExecutor(
@@ -158,10 +127,10 @@ final class AssetOpFixEnvironment {
         RedisKeys redisKeys = new RedisKeys(namespace);
         GuildCacheInvalidator invalidator = new GuildCacheInvalidator(new RedissonGuildCacheRedis(redis), redisKeys, props.cacheTtl(),
                 background, metrics);
-        BackgroundTx tx = new BackgroundTx(dataSource::getConnection, props.queryTimeoutCapSeconds(), BackgroundTx.Listener.NONE);
+        BackgroundTx tx = new BackgroundTx(maxWaitMillis -> dataSource.getConnection(), props.queryTimeoutCapSeconds(), BackgroundTx.Listener.NONE);
         GuildAssetStore store = new JdbcGuildAssetStore(tx, new ManualListener(invalidator),
                 new com.game.guild.asset.RedissonTerminalCleanupWatermark(redis, redisKeys));
-        return new AssetOpFixMain.OpenedStore(store, () -> {
+        return new AssetOpFixMain.OpenedStore(store, new PersistedAssetLedgerReader(dataSource, LEDGER_READ_TIMEOUT)::readWithOwner, () -> {
             // 让后台失效重试有机会跑完（一次性延迟任务在 shutdown 之后照常执行）
             background.shutdown();
             try {
@@ -171,7 +140,6 @@ final class AssetOpFixEnvironment {
             }
             background.shutdownNow();
             redis.shutdown();
-            dataSource.close();
         }, props.assetOp().lease().toMillis());
     }
 
@@ -188,7 +156,7 @@ final class AssetOpFixEnvironment {
         } catch (IllegalArgumentException e) {
             throw new AssetOpFixMain.PreconditionException(e.getMessage());
         }
-        log.info("部署命名空间 {}={}（来源 {}）", GameNamespace.PROPERTY, bound.namespace(), bound.origin());
+        log.info("Deployment namespace {}={} (from {})", GameNamespace.PROPERTY, bound.namespace(), bound.origin());
         return bound.namespace();
     }
 
@@ -200,7 +168,7 @@ final class AssetOpFixEnvironment {
         } else {
             Path path = Path.of(configPath);
             if (!Files.isRegularFile(path)) {
-                throw new IOException("配置文件不存在: " + path.toAbsolutePath());
+                throw new IOException("Configuration file does not exist: " + path.toAbsolutePath());
             }
             resource = new FileSystemResource(path);
         }
@@ -214,7 +182,7 @@ final class AssetOpFixEnvironment {
         try {
             return redis.getRedisNodes(RedisNodes.SINGLE).pingAll(PING_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (RuntimeException e) {
-            log.warn("ping 缓存 Redis 失败: {}", e.toString());
+            log.warn("Cache Redis ping failed: {}", e.toString());
             return false;
         }
     }
@@ -238,7 +206,7 @@ final class AssetOpFixEnvironment {
 
         @Override
         public void orphan(GuildAssetStore.Orphan orphan) {
-            log.info("[AssetOpManual] 对侧账无处可记 kind={} what={}", orphan.kind(), orphan.what());
+            log.info("[AssetOpManual] No counterparty to book kind={} what={}", orphan.kind(), orphan.what());
         }
 
         @Override

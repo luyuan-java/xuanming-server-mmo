@@ -19,8 +19,8 @@ import org.slf4j.LoggerFactory;
 /**
  * 按区注册角色软上限自动暂停创角守卫（对齐权威主仓 {@code RoleCapacityGuard}）。
  *
- * <p>每 10 秒轮询一次区服目录，仅对「{@code role_capacity > 0 && !create_role_closed}」的区统计历史已建角色数
- * （删角不减）；达到或超过上限时通过 {@link GatewayStore#closeCreateRoleIfCapacityReached} 比较并写原子关上创角开关
+ * <p>每 10 秒轮询一次区服目录，仅对「{@code role_capacity > 0 && !create_role_closed}」的区统计现有角色数
+ * （合过服的区连同并进来的区一起数；注销删掉的不计）；达到或超过上限时通过 {@link GatewayStore#closeCreateRoleIfCapacityReached} 比较并写原子关上创角开关
  * （运维中途调高上限或置 0 时本次关闭不生效）。只关不开，查询异常 fail-open 不关，并导出低基数观测指标。
  */
 public final class RoleCapacityGuard {
@@ -112,7 +112,7 @@ public final class RoleCapacityGuard {
             AtomicLong holder = new AtomicLong(value);
             Gauge.builder("game.gateway.zone.role.count", holder, AtomicLong::get)
                     .tag("zone", Long.toUnsignedString(Integer.toUnsignedLong(id)))
-                    .description("本区历史已建角色总数")
+                    .description("Roles that belong to the zone, including zones merged into it")
                     .register(meters);
             return holder;
         }).set(value);

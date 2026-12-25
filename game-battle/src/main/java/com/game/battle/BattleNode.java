@@ -15,7 +15,9 @@ import com.game.battle.room.EventLoopBattleScheduler;
 import com.game.battle.room.RoomDependencies;
 import com.game.battle.rpc.BattleNodeServiceImpl;
 import com.game.common.RunMode;
+import com.game.common.release.ReleaseTrack;
 import com.game.common.token.BattleTickets;
+import com.game.common.workshard.LoopLiveness;
 import com.game.net.client.NettyServerTransports;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -37,6 +39,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.ApplicationEventPublisherAware;
 import org.springframework.context.SmartLifecycle;
 
 /**
@@ -64,9 +70,10 @@ import org.springframework.context.SmartLifecycle;
  *
  * <p><b>租约丢失</b>（§7.10、§11 N17、Q4）：在逻辑线程上关准入闸；停发布并尽力删除（仍属于本实例的）目录条目；打 ERROR、计
  * {@code game_battle_lease_lost_total}；<b>不作废</b>在打的房间（battle 不持有权威数据，票据带实例 id，同号新进程不收旧票；结算与确认按玩家与
- * battle_id 寻址，与节点号无关），房间按期限或胜负自然结束，房间数归零时打一行「可安全重启」；进程保持存活但不可分配。
+ * battle_id 寻址，与节点号无关），房间按期限或胜负自然结束，这期间进程保持存活但不可分配；房间数归零时打一行「可安全重启」并让存活探针失败，
+ * 由 K8s 换一个进程重新占号。
  */
-public final class BattleNode implements SmartLifecycle {
+public final class BattleNode implements SmartLifecycle, ApplicationEventPublisherAware {
 
     private static final Logger log = LoggerFactory.getLogger(BattleNode.class);
 
@@ -98,12 +105,19 @@ public final class BattleNode implements SmartLifecycle {
     private final String instanceId = UUID.randomUUID().toString();
     private GlobalBattleProperties global=GlobalBattleProperties.DISABLED;
     public BattleNode withGlobal(GlobalBattleProperties global){this.global=Objects.requireNonNull(global);return this;}
+    private BattleFaultPoint faultPoint = BattleFaultPoint.NONE;
+    /** 故障演练点名的故障点（已按运行模式判过，{@link BattleFaultPoint#resolve}）；start() 之前设。 */
+    public BattleNode withFaultPoint(BattleFaultPoint faultPoint) {
+        this.faultPoint = Objects.requireNonNull(faultPoint, "faultPoint");
+        return this;
+    }
 
     // 以下在 start() 里依序创建、release() 里逆序释放；租约丢失回调与目录快照在调度线程上读取，所以都是 volatile。
     private volatile ScheduledExecutorService sched;
     private volatile Lease lease;
     private volatile BattleIdentity identity;
     private volatile EventLoopGroup logicGroup;
+    private volatile LoopLiveness logicLiveness;
     private volatile BattleScheduler scheduler;
     private volatile BattleRoomService rooms;
     private volatile ThreadPoolExecutor replyExecutor;
@@ -113,6 +127,13 @@ public final class BattleNode implements SmartLifecycle {
     private volatile BattleDirectoryPublisher publisher;
     private volatile ScheduledFuture<?> drainWatch;
     private volatile boolean running;
+    /** 容器注入；单独构造（测试）时不发。 */
+    private ApplicationEventPublisher events = event -> { };
+
+    @Override
+    public void setApplicationEventPublisher(ApplicationEventPublisher events) {
+        this.events = events;
+    }
 
     /**
      * @param props         {@code game.battle.*}（已校验）
@@ -152,6 +173,9 @@ public final class BattleNode implements SmartLifecycle {
         if (running) {
             return;
         }
+        com.game.common.startup.OpenFileLimit.mustPass("game-battle", props.maxConnections());
+        com.game.common.startup.AdvertiseHost.mustPass("game-battle", "game.advertise-host", advertiseHost, runMode);
+        com.game.common.startup.AdvertiseHost.mustPass("game-battle", "game.battle.client-advertise-host", clientAdvertiseHost, runMode);
         try {
             doStart();
             running = true;
@@ -183,6 +207,7 @@ public final class BattleNode implements SmartLifecycle {
         // 组件还没建出来或已释放时报 0。
         EventLoopGroup group = NettyServerTransports.newEventLoopGroup(1, "battle-logic", NettyServerTransports.epollAvailable());
         logicGroup = group;
+        logicLiveness = metrics.watchLogicLoop(group.next());
         EventLoopBattleScheduler logic = new EventLoopBattleScheduler(group.next());
         scheduler = logic;
         metrics.bindAdmissionPhase(admission::phase);
@@ -202,6 +227,10 @@ public final class BattleNode implements SmartLifecycle {
         var llmConfig = com.game.battle.ai.PveLlmDirector.Config.fromEnv(System::getenv);
         if (llmConfig.enabled()) {
             roomService.setPveLlmDirector(new com.game.battle.ai.PveLlmDirector(logic, llmConfig, null, null));
+        }
+        if (faultPoint == BattleFaultPoint.CRASH_BEFORE_CREATE_BATTLE_REPLY) {
+            faultPoint.announceArmed();
+            roomService.setBeforeCreateBattleReply(faultPoint::exitProcessNow);
         }
         rooms = roomService;
         metrics.bindRooms(() -> {
@@ -244,7 +273,8 @@ public final class BattleNode implements SmartLifecycle {
                 .setClientHost(clientAdvertiseHost)
                 .setClientPort(props.effectiveAdvertisePort())
                 .setTableFingerprint(tables.fingerprint())
-                .setPhysicalRegion(global.physicalRegion());
+                .setPhysicalRegion(global.physicalRegion())
+                .setReleaseTrack(ReleaseTrack.fromEnv().value());
         if (!clientWsUrl.isEmpty()) {
             infoBuilder.setClientWsUrl(clientWsUrl);
         }
@@ -276,6 +306,12 @@ public final class BattleNode implements SmartLifecycle {
     @Override
     public boolean isRunning() {
         return running;
+    }
+
+    /** 逻辑线程卡死（30 秒没跑完一拍）：存活探针据此失败，只有换进程能救。 */
+    public boolean logicStalled() {
+        LoopLiveness liveness = logicLiveness;
+        return liveness != null && liveness.stalled();
     }
 
     // ---------------------------------------------------------------- 查询（任意线程）
@@ -335,13 +371,14 @@ public final class BattleNode implements SmartLifecycle {
         }
     }
 
-    /** 租约丢失之后房间数归零时打一行「可安全重启」，然后不再检查。 */
+    /** 租约丢失之后房间数归零：打一行「可安全重启」，把存活状态置坏让 K8s 换一个进程，然后不再检查。 */
     private void reportDrainedAfterLeaseLoss() {
         BattleRoomService r = rooms;
         if (r != null && r.roomCount() > 0) {
             return;
         }
         log.warn("battle 节点号租约已丢失且房间已全部结束：可安全重启本节点 instance={}", instanceId);
+        AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);
         ScheduledFuture<?> watch = drainWatch;
         if (watch != null) {
             watch.cancel(false);
@@ -356,7 +393,7 @@ public final class BattleNode implements SmartLifecycle {
         BattleRoomService r = rooms;
         DirectEdge e = edge;
         return new BattleDirectoryPublisher.Snapshot(admission.isOpen(), l != null && l.isValid(), l == null || l.isLost(),
-                r == null ? 0 : r.roomCount(), e == null ? 0 : e.connectionCount());
+                r == null ? 0 : r.roomCount(), e == null ? 0 : e.connectionCount(), props.effectiveMaxConnections());
     }
 
     /**
@@ -400,6 +437,9 @@ public final class BattleNode implements SmartLifecycle {
         }
         provider = null;
         // 第 5 步：停逻辑线程，之后才停回复执行器（之后不会再有逻辑线程上完成的结局）
+        if (logicLiveness != null) {
+            logicLiveness.close();
+        }
         EventLoopGroup group = logicGroup;
         if (group != null) {
             group.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);

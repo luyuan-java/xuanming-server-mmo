@@ -55,10 +55,6 @@ public final class LoginAuthenticator {
             this(account, authType, channelAuthType, "", 0L);
         }
 
-        public Authenticated(String account, String authType, String channelAuthType, String openId) {
-            this(account, authType, channelAuthType, openId, 0L);
-        }
-
         /** access token 登录不再签新令牌（基线：避免令牌搅动）。 */
         public boolean issuesTokens() {
             return !AUTH_TYPE_ACCESS_TOKEN.equals(authType);
@@ -83,13 +79,6 @@ public final class LoginAuthenticator {
         this.password = password;
         this.tokens = tokens;
         this.external = Map.copyOf(external);
-    }
-
-    public static LoginAuthenticator withDevPassword(DevPasswordRule rule, LoginTokens tokens) {
-        if (rule == null) {
-            throw new IllegalArgumentException("rule 不能为空；关闭口令认证请用 passwordDisabled()");
-        }
-        return new LoginAuthenticator(rule, tokens, Map.of());
     }
 
     public static LoginAuthenticator passwordDisabled(LoginTokens tokens) {

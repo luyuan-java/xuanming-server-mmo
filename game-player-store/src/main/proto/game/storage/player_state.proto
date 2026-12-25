@@ -79,6 +79,82 @@ message PlayerState {
   BattleReservationBookState battle_reservations = 29;
   // 离线托管偏好与最近一次托管收获简报（仅汇总实际结算入账，零额外免费产出；与资产同事务围栏提交）。
   HostedRecapState hosted_recap = 30;
+  // 江湖恩怨：闭关免战开关、战败印记、洒脱徽记与普通战书的待退银两标记（字段同契约 PlayerJianghuComp）。
+  // 待退标记与货币必须同一次提交：扣了 500 两却没记下标记，这笔钱就再也退不回来。
+  PlayerJianghuState jianghu = 31;
+  // 装备流派方案（字段号同契约 PlayerEquipLoadoutComp）：只记每个正式槽位指向哪件装备，不复制装备；席位到期只锁不删。
+  PlayerEquipLoadoutState equip_loadout = 32;
+  // 角色改名的流水号与在途的那一次。它占住的改名卡与它同一次提交；落库之后才发改名，所以任何一步断掉都能从这里接着做。
+  PlayerRenameState rename = 33;
+}
+
+message PlayerEquipLoadoutState {
+  // 契约的 1 号是早先单独买断的套数；席位现在与战法、加点共用 7 套，由等级、轻享卡与买断数推导，这里不存。
+  reserved 1;
+  // 当前方案号；0 按 1 处理。
+  uint32 active_scheme_id = 2;
+  repeated EquipLoadoutSchemeState schemes = 3;
+  // 乐观锁版本；0 按 1 计。
+  uint64 state_version = 4;
+  // 最近一次保存或切换的幂等键与它当时的版本、方案号。
+  string last_request_id = 5;
+  uint64 last_base_version = 6;
+  uint32 last_scheme_id = 7;
+}
+
+message EquipLoadoutSchemeState {
+  uint32 scheme_id = 1;
+  string name = 2;
+  uint32 role_tag = 3;
+  // 按 slot 升序。
+  repeated EquipLoadoutSlotState slots = 4;
+  // 联动的战法方案、加点方案、首发灵宠、免费阵法；0 = 不联动。
+  uint32 linked_skill_scheme_id = 5;
+  uint32 linked_attribute_scheme_id = 6;
+  uint64 linked_pet_id = 7;
+  uint32 linked_formation_id = 8;
+}
+
+message EquipLoadoutSlotState {
+  uint32 slot = 1;
+  uint64 item_guid = 2;
+}
+
+// 角色改名（契约 PlayerProfileComp 的 rename_seq 与 rename_op）；改名成功的时刻在 player.renamed_ms 列。
+message PlayerRenameState {
+  // 最近一次改名的流水号，每次记下在途改名时加 1；扣改名卡的流水用它作关联号。
+  uint64 seq = 1;
+  // 在途的改名；没有时不写。
+  PlayerRenameOpState op = 2;
+}
+
+// 一次在途的改名。改名卡还在人物背包里，只是被它占住、别的入口拿不走；有了明确结局才扣掉或放开。
+message PlayerRenameOpState {
+  string name = 1;
+  uint32 card_item_id = 2;
+  uint64 card_count = 3;
+  // 发起时的角色归属修订号；角色过户后对不上就作废，不拿原号主定的名字去改新号主的角色。
+  uint64 owner_revision = 4;
+}
+
+// 江湖恩怨与天墉生死状（字段号与契约 PlayerJianghuComp 一一对应）。
+message PlayerJianghuState {
+  bool duel_refuse_strangers = 1;
+  // 印记与徽记属于哪一任号主；角色过户后对不上就清掉印记与徽记（待退银两随角色走，不清）。
+  uint64 owner_revision = 2;
+  uint64 defeat_mark_expires_at_ms = 3;
+  uint64 defeat_mark_winner_id = 4;
+  string defeat_mark_winner_name = 5;
+  uint32 defeat_mark_style_id = 6;
+  bool defeat_mark_is_guild_name = 7;
+  uint64 defeat_mark_battle_id = 8;
+  uint64 clear_badge_expires_at_ms = 9;
+  uint32 clear_badge_style_id = 10;
+  // 普通战书备战时已扣、还没结清的那一局与金额；同一时刻至多一笔。
+  uint64 pending_silver_fee_battle_id = 11;
+  uint64 pending_silver_fee_amount = 12;
+  // 这一局的冻结已经不在、又过了这个时刻，才向 match 查终局决定退不退（与本局道具预留的复核时刻同值）。
+  uint64 pending_silver_fee_review_after_ms = 13;
 }
 
 message HostedRecapState {
@@ -129,8 +205,10 @@ message TravelPassSeasonProgressState {
   uint64 premium_unlocked_at_ms = 4;
   uint64 free_claimed_mask = 5;
   uint64 premium_claimed_mask = 6;
+  // 本期随领奖得到的纪念键：每个「档位 × 轨道」领取位最多带一个，至多 64 个（PlayerTravelPass.MAX_COSMETICS_PER_SEASON）。
   repeated string unlocked_cosmetic_keys = 7;
-  uint64 last_updated_at_ms = 8;
+  reserved 8;
+  reserved "last_updated_at_ms";
 }
 
 message PlayerTravelPassState {
@@ -139,7 +217,10 @@ message PlayerTravelPassState {
   string equipped_title_key = 3;
   uint64 pass_revision = 4;
   uint32 active_pass_id = 5;
+  // 开卡附赠的纪念头像框键；个数不超过下面位图的置位数（多出来就是坏存档）。
   repeated string bonus_cosmetic_keys = 6;
+  // 每个挂机卡套餐对一个玩家只结算一次附赠框：第 AfkPassRule.id − 1 位置位 = 这个套餐的框已送，或玩家本来就有这个键。
+  uint64 bonus_frame_granted_plan_mask = 7;
 }
 
 message PlayerProgressionState {
@@ -170,7 +251,8 @@ message FestivalBeastPeriodProgressState {
   uint32 activity_instance_id = 1;
   uint32 wins = 2;
   uint32 required_wins = 3;
-  uint64 last_win_at_ms = 4;
+  reserved 4;
+  reserved "last_win_at_ms";
   string reward_identity = 5;
 }
 
@@ -180,7 +262,8 @@ message FestivalBeastPermanentEligibilityState {
   uint32 reward_pet_table_id = 3;
   uint32 source_activity_instance_id = 4;
   uint64 earned_at_ms = 5;
-  uint64 earned_battle_id = 6;
+  reserved 6;
+  reserved "earned_battle_id";
 }
 
 message FestivalBeastClaimReceiptState {
@@ -234,7 +317,8 @@ message TrialJournalLoadoutSnapshotState {
 
 message TrialJournalSoloRecordState {
   uint32 best_rounds = 1;
-  uint64 achieved_at_ms = 2;
+  reserved 2;
+  reserved "achieved_at_ms";
   TrialJournalLoadoutSnapshotState loadout = 3;
   uint64 battle_id = 4;
 }
@@ -242,7 +326,8 @@ message TrialJournalSoloRecordState {
 message TrialJournalCoopRecordState {
   uint32 best_rounds = 1;
   uint32 party_size = 2;
-  uint64 achieved_at_ms = 3;
+  reserved 3;
+  reserved "achieved_at_ms";
   uint32 pet_table_id = 4;
   repeated string teammate_names = 5;
   uint64 battle_id = 6;
@@ -271,8 +356,10 @@ message CraftedSkillBookEntryState {
   uint32 scroll_id = 3;
   uint32 rarity_tier = 4;
   bool bound = 5;
+  // 署名只存玩家名（取不到存空串）；有没有署名看 crafter_player_id，雅号另存 ID，由客户端拼「雅号·名字」。
   string crafter_name = 6;
   uint64 crafter_player_id = 7;
+  uint32 crafter_title_id = 8;
 }
 
 message PlayerCraftState {
@@ -296,6 +383,10 @@ message PlayerCraftState {
   uint64 unread_proxy_digest_net_gold = 18;
   string unread_proxy_digest_last_buyer = 19;
   uint32 unread_proxy_digest_new_titles_mask = 20;
+  // 摊位条款：同队玩家找他代工免手工费。
+  bool team_free_proxy = 21;
+  // 卷宗收集里程碑已领位图：位号 = (scroll_id - 1) * 2 + (档位 - 1)，档位 1 小成、2 圆满；字节内低位在前。
+  bytes claimed_scroll_milestone_bits = 22;
 }
 
 message BattleResultHistoryState {
@@ -347,8 +438,9 @@ message BattleResultEntryState {
   uint32 level_after = 41;
   uint64 total_exp_after = 42;
   uint64 next_level_total_exp = 43;
-  uint64 battle_silver_weekly_used = 44;
-  uint64 battle_silver_weekly_soft_cap = 45;
+  // 本周战斗银两的权威值在 ClientRequestLedgerState.battle_economy，战果里不再抄一份。
+  reserved 44, 45;
+  reserved "battle_silver_weekly_used", "battle_silver_weekly_soft_cap";
   bool battle_silver_diminished = 46;
   uint32 retro_honor_season_id = 47;
   uint32 retro_honor_points_added = 48;
@@ -449,6 +541,9 @@ message ClientRequestRecordState {
   uint32 build_bookmark_new_capacity = 46;
   uint64 build_bookmark_spent_diamond = 47;
   uint32 refine_talisman_count = 48;
+  uint64 sealed_book_item_id = 49;
+  uint32 equipment_polish_attempts_used = 50;
+  uint64 equipment_actual_gold_spent = 51;
 }
 
 message EquipmentMaterialRewardLedgerState {
@@ -501,6 +596,20 @@ message WuxingTowerState {
   uint32 weekly_best_rounds = 10;
   uint64 revision = 11;
   uint64 ad_reroll_used_run_id = 12;
+  // 幻境 V2（6 关分岔 + 五行奇策），含义同契约 WuxingTowerCompState#12..24。
+  uint32 run_week_key = 13; // 本轮开局周键：换周不清在途局，只用来判断这轮算哪一周的榜
+  uint32 realm_version = 14; // 2 = V2；0/1 = 旧版在途局
+  bool use_free_preset = 15; // true = 公平 3x3 试炼
+  uint32 character_preset_id = 16;
+  uint32 pet_preset_id = 17;
+  uint32 current_node_kind = 18; // 0 = 待选分岔，1 = 普通，2 = 精英，3 = 首领，4 = 奇遇，5 = 休整
+  uint32 pending_event_kind = 19; // 0 = 无，1 = 第 2 关奇遇，2 = 第 4 关休整
+  uint32 event_reroll_count = 20; // 参与确定性抽策种子，防读档重抽
+  uint32 best_rounds_self = 21; // 历史最快通关回合（本人流派），换周保留
+  uint32 best_rounds_preset = 22; // 历史最快通关回合（公平试炼），换周保留
+  uint32 weekly_best_floor_preset = 23;
+  uint32 weekly_best_rounds_preset = 24;
+  uint32 route_choice_mask = 25; // bit0 = 第 2 关走右路，bit1 = 第 4 关走右路
 }
 
 message SavedBattleBuildBookmarkState {
@@ -581,15 +690,34 @@ message AppearanceState {
   // B2：排面三件套永久位图与当前穿戴槽位映射（slot_kind 1..4 -> CosmeticShowcase.id）。
   bytes showcase_cosmetic_owned_bits = 12;
   map<uint32, uint32> equipped_showcase_cosmetics = 13;
-  // B2：全城同乐绑银周上限账本（UTC+8 周一 05:00 毫秒，硬封顶 3000 绑定银两）。
-  uint64 celebration_week_start_ms = 14;
-  uint32 celebration_bind_gold_claimed = 15;
+  // 14、15 是全城同乐绑银周账本：庆典不再发银两，没有写入方也没有读者，已删除。
+  reserved 14, 15;
+  reserved "celebration_week_start_ms", "celebration_bind_gold_claimed";
   // B2：好友纯外观/手记赠礼周频控账本（每周至多 5 笔）。
   uint64 cosmetic_gift_week_start_ms = 16;
   uint32 cosmetic_gift_sent_count = 17;
   // 主城庆典 V2（烟花与醒狮）：永久累计福气值（只增不减）与累计收获全城抱拳贺岁次数。
   uint64 celebration_fortune_points = 18;
   uint32 celebration_cheer_received = 19;
+  // 好友赠礼发件箱：灵石已扣、受赠方收件箱还没确认收下的赠礼。与扣款同一帧改、同一次存档提交，提交之后才投递。
+  repeated CosmeticGiftPendingDeliveryState cosmetic_gift_pending_deliveries = 20;
+}
+
+// 送礼方发件箱里的一笔赠礼。入账消息由这些字段逐字段重建，所以每次重投的内容相同（收件箱把签发时刻与载荷一起算进摘要）。
+message CosmeticGiftPendingDeliveryState {
+  // 礼单号：永久 ID，收件箱、退款、撤回与扣款流水都按它认单。
+  uint64 gift_order_id = 1;
+  uint64 target_player_id = 2;
+  // CosmeticGiftTargetKind 的数值。
+  uint32 target_kind = 3;
+  uint32 target_id_u32 = 4;
+  string target_id_str = 5;
+  // 已扣掉的真实灵石；对方确定收不到时原数退回。
+  uint64 paid_diamond = 6;
+  // 送礼那一刻的名字；之后改了名，重投仍用这一份。
+  string sender_name = 7;
+  // 签发时刻，只在送礼那一刻生成一次。
+  uint64 issued_at_ms = 8;
 }
 
 message AppearanceRequestReceipt {
@@ -668,12 +796,12 @@ message AssetOpLedgerState {
   repeated AssetOpStreamLedgerState streams = 1;
 }
 
-// 一条流的账本：1024 位窗口覆盖 (watermark, watermark + 1024]，位 i ↔ seq = watermark + 1 + i（第 i / 64 个字的第 i % 64 位）。
+// 一条流的账本：W = 256 位窗口（AssetLedgerRules.WINDOW_BITS）覆盖 (watermark, watermark + W]，位 i ↔ seq = watermark + 1 + i（第 i / 64 个字的第 i % 64 位）。
 message AssetOpStreamLedgerState {
   // 流号（1 帮会扣、2 帮会发、3 交易扣、4 交易发、5 系统发）。
   uint32 stream = 1;
   uint64 watermark = 2;
-  // 已见 / 已应用位图，各恰好 16 个字；applied ⊆ seen，已见未应用 = 已拒。
+  // 已见 / 已应用位图，各恰好 W / 64 = 4 个字；applied ⊆ seen，已见未应用 = 已拒。
   repeated fixed64 seen_bits = 3;
   repeated fixed64 applied_bits = 4;
   // 窗口内被拒 seq 的原因（只收非 0 原因，按 seq 升序，至多 64 条）。
@@ -682,8 +810,9 @@ message AssetOpStreamLedgerState {
   uint64 max_seq = 6;
   // 流纪元（调用方建这本 seq 时的毫秒）；更大的纪元整条流重置。
   uint64 stream_epoch = 7;
-  // 窗口内部分发放的 seq（按升序，保留完整1024窗口，不按结果条数提前丢弃）。
+  // 窗口内部分发放的 seq（按升序，保留完整窗口，不按结果条数提前丢弃）。
   repeated uint64 partial_seqs = 8;
+  // 窗口内每个已记账 seq 一条（请求摘要 + 关联号，有托管实例时另带快照），滑出窗口即删。
   repeated AssetOpReceiptState receipts = 9;
 }
 
@@ -804,6 +933,18 @@ message BagItemState {
   EquipmentState equipment = 7;
   // 仅自用绑定标记：true = 不可交易、不可寄售、不可赠送；与可交易分堆隔离。
   bool bound = 8;
+  // 封卷道籍里封着的技能书；有这段的实例不与别的堆合并、不当普通材料扣。
+  SealedSkillBookState sealed_skill_book = 9;
+}
+
+message SealedSkillBookState {
+  uint32 skill_table_id = 1;
+  uint32 scroll_id = 2;
+  uint32 rarity_tier = 3;
+  // 署名：同 CraftedSkillBookEntryState。
+  string crafter_name = 4;
+  uint64 crafter_player_id = 5;
+  uint32 crafter_title_id = 6;
 }
 
 // Java 自有装备存档；显示名、上限与现算加成不落库，未知字段沿实例完整保留。
@@ -813,8 +954,12 @@ message EquipmentState {
   repeated EquipmentGemState gems = 3;
   repeated EquipmentFixedAffixState fixed_affixes = 4;
   uint32 enhance_pity_count = 5;
+  // 署名：同 CraftedSkillBookEntryState。
   string crafter_name = 6;
   uint64 crafter_player_id = 7;
+  uint32 crafter_title_id = 8;
+  // 原本可交易、后来才转绑（同契约 EquipInstanceData.bound_from_tradable）。解封只认它，解开后清掉；一出生就绑定的恒为 false。
+  bool bound_from_tradable = 9;
 }
 message EquipmentFixedAffixState {
   uint32 slot = 1;
@@ -831,6 +976,8 @@ message EquipmentAffixState {
 message EquipmentGemState {
   uint32 socket = 1;
   uint32 gem_config_id = 2;
+  // 镶嵌时扣的是不是绑定宝石（同契约 EquipGem.bound）；取下时按它退回，绑定宝石过一道装备不会变成可交易。
+  bool bound = 3;
 }
 
 message CurrencyState {
@@ -839,7 +986,7 @@ message CurrencyState {
   // GM 封禁获取的币种（按封禁先后）。
   repeated uint32 blocked_types = 2;
   // 补缴欠款（mmorpg CurrencyComp.debts 的 Java 自有对应），按币种升序：之后到账的该币种收入先抵欠款。
-  // 目前没有任何写入入口（同基线：GM 挂欠款随路线图 7.2），只会来自存档。
+  // 写入入口只有批量回收（game-data 的 shortfall=debt，离线写档）；scene 只抵扣、不新增。
   repeated CurrencyDebtState debts = 3;
 }
 
@@ -917,7 +1064,7 @@ message MailOutboxItemState {
 // 玩家持久待寄个人邮件条目（与资产扣款/战斗结算同事务落盘；按 request_id 幂等交给 game-mail）。
 message MailOutboxEntryState {
   uint64 request_id = 1;
-  // 1 = battle_overflow, 2 = craft_proxy_fee
+  // 1 = battle_overflow, 2 = craft_proxy_fee, 3 / 4 / 5 = 好友赠礼的收回 / 收到 / 退款通知信（没有附件）
   uint32 source = 2;
   uint64 source_id = 3;
   uint64 created_ms = 4;

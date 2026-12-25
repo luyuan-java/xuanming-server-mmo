@@ -175,7 +175,7 @@ public class AdminKillSwitchController {
         }
         Set<String> registered = call(() -> store.registeredNodeUuids(type));
         if (!hasInstance) {
-            if (registered.isEmpty()) {
+            if (registered.isEmpty() && !KillSwitchRuleStore.TYPES_WITHOUT_NODE_ID.contains(type)) {
                 throw badRequest("no node is registered under " + type + "; check node_type");
             }
             return KillSwitch.typeScopePrefix(type);

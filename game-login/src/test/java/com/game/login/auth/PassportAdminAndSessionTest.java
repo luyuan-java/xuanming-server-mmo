@@ -180,7 +180,7 @@ class PassportAdminAndSessionTest {
 
         // 3. 通行证故障 -> fail-open 放行并计数
         assertThat(enforcer.checkLogin("passport_u_down", changedAt)).isZero();
-        assertThat(meters.counter("login.passport.session.check", "phase", "login", "result", "error").count())
+        assertThat(meters.counter("game.login.passport.session.check", "phase", "login", "result", "error").count())
                 .isEqualTo(1.0);
 
         // 4. RefreshTokenHandler 轮换前核对：改密早于 changedAt 拒绝续期且绝不调 tokens.refresh
@@ -197,7 +197,7 @@ class PassportAdminAndSessionTest {
         when(accountLogin.authenticate(any(LoginRequest.class))).thenReturn(Optional.of(
                 new LoginAuthenticator.Authenticated("passport_u_ban", "passport", "passport", "", changedAt)));
         LoginAccountService rpc = new LoginAccountService(accountLogin, refreshHandler, tokens, mock(PlayerStore.class),
-                null, deletion, Runnable::run).withPassportEnforcer(enforcer);
+                null, deletion, null, null, enforcer, null, Runnable::run);
         var delResp = rpc.requestAccountDeletion(AccountDeletionRequest.newBuilder()
                 .setAuthType("passport").setAuthToken("tok").build()).join();
         assertThat(delResp.getErrorMessage().getId()).isEqualTo(LoginErrorTip.login_error.kLoginPassportCredentialChanged_VALUE);
@@ -234,7 +234,12 @@ class PassportAdminAndSessionTest {
         AccountDeletionService svc = new AccountDeletionService(
                 store, tokens, takeovers, RoleDeletionPrecheck.NONE, Duration.ofDays(7), null, false, new SimpleMeterRegistry())
                 .withPlayerPushes(pushes)
-                .withRolePurgeCleanups(List.of(pid -> guildReady.get()))
+                .withRolePurgeCleanups(List.of(pid -> {
+                    if (!guildReady.get()) {
+                        throw new IllegalStateException("guild unavailable");
+                    }
+                    return true;
+                }))
                 .withPassportUserDeleter(sub -> {
                     if (!passportReady.get()) {
                         throw new AuthProviderUnavailableException("casdoor busy");
@@ -247,13 +252,15 @@ class PassportAdminAndSessionTest {
         verify(pushes).kick(501L, LoginErrorTip.login_error.kLoginAccountDeletionPending_VALUE);
         verify(takeovers).request(501L, 9L);
 
-        // 2. 执行第 1 轮：角色删完但帮会参与者清理返回 false -> WAITING，不调 finishAccountDeletion
+        // 2. 执行第 1 轮：角色删完但帮会参与者清理失败 -> WAITING，不调 finishAccountDeletion，名单留着
         when(store.claimDueAccountDeletions(anyInt(), any())).thenReturn(List.of("passport_u1"));
         when(store.readAccountLifecycle("passport_u1", false)).thenReturn(Optional.of(
                 new AccountLifecycle("passport_u1", "", AccountLifecycle.DELETION_DELETING, 1000L, 2000L, 9000L, 1, 0L)));
         when(store.removeRoleForDeletion(eq("passport_u1"), eq(501L), any())).thenReturn(PlayerStore.RoleRemovalStatus.REMOVED);
+        when(store.listUnsettledRemovals("passport_u1")).thenReturn(List.of(501L));
         var r1 = svc.runExecutorOnce();
         assertThat(r1.waiting()).isEqualTo(1);
+        verify(store, never()).settleRemoval(501L);
         verify(pushes).kick(501L, LoginErrorTip.login_error.kLoginAccountDeletionInProgress_VALUE);
         verify(store, never()).finishAccountDeletion("passport_u1");
 
@@ -262,9 +269,11 @@ class PassportAdminAndSessionTest {
         guildReady.set(true);
         var r2 = svc.runExecutorOnce();
         assertThat(r2.failed()).isEqualTo(1);
+        verify(store).settleRemoval(501L);
         verify(store, never()).finishAccountDeletion("passport_u1");
 
         // 4. 执行第 3 轮：通行证删用户成功 -> finishAccountDeletion 成功收尾
+        when(store.listUnsettledRemovals("passport_u1")).thenReturn(List.of());
         passportReady.set(true);
         when(store.finishAccountDeletion("passport_u1")).thenReturn(new PlayerStore.FinishDeletionOutcome(true, 0));
         var r3 = svc.runExecutorOnce();

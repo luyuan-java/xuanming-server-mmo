@@ -17,6 +17,7 @@ import com.game.discovery.battle.BattleRoutings;
 import com.game.discovery.location.PlayerLocationDirectory.LocationStatus;
 import com.game.discovery.proto.PlayerPresence;
 import com.game.match.proto.BattlePlacement;
+import com.game.match.spectate.LocalObserverOperation;
 import com.game.match.spectate.SpectateGatherHooks;
 import com.game.match.spectate.SpectateRules;
 import com.game.match.spectate.SpectateStore;
@@ -565,7 +566,7 @@ class CrossZoneGatherTest {
 
         assertThat(response.hasErrorMessage()).as("另一个 zone 的观众照常看得了: %s", response).isFalse();
         assertThat(response.getBattleId()).isEqualTo(battleId);
-        assertThat(spectate.markOf(C).flatMap(SpectateRules::decodeMark).map(SpectateRules.Mark::battleId)).as("观战标记按玩家记，不分 zone").contains(battleId);
+        assertThat(spectate.markOf(C).flatMap(LocalObserverOperation::decode).map(LocalObserverOperation::battleId)).as("观战标记按玩家记，不分 zone").contains(battleId);
         // 观众路由：四个 gate 字段取在线目录，zone 是 gate 所在的 2，不是位置记录的 1，也不是参战者的 1
         assertThat(dialer.calls).singleElement().satisfies(call -> assertThat(call.kind()).isEqualTo(FakeObserverDialer.Kind.ADD));
         FakeObserverDialer.Call add = dialer.adds().get(0);

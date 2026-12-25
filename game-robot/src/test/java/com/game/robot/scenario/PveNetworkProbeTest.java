@@ -165,6 +165,12 @@ class PveNetworkProbeTest {
         }
     }
 
+    @Test void 服务端不要求探测时probe回null且什么都不提交() throws Exception {
+        var local = new ProbeCaller(GetNetworkProbePlanResponse.getDefaultInstance(), CommitNetworkProbeResponse.getDefaultInstance());
+        assertThat(PveNetworkProbe.probe(local, REGISTRY, Duration.ofSeconds(3))).isNull();
+        assertThat(local.committed).isNull();
+    }
+
     @Test void 缺计划或提交业务失败均明确失败_不回退无网络原件模式() throws Exception {
         var absent = new ProbeCaller(GetNetworkProbePlanResponse.getDefaultInstance(), CommitNetworkProbeResponse.getDefaultInstance());
         assertThatThrownBy(() -> PveNetworkProbe.prepare(absent, REGISTRY, Duration.ofSeconds(3)))

@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -104,7 +105,7 @@ public final class WechatPayChannel implements PaymentChannel {
     @Override public boolean needsProduct() { return false; }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) throws ChannelException {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException {
         if (!supports(order.currency())) {
             throw new ChannelException(ChannelException.Kind.OTHER, "wechat_pay only takes CNY");
         }
@@ -113,7 +114,7 @@ public final class WechatPayChannel implements PaymentChannel {
         Ref fresh = Ref.EMPTY;
         if (prepayId == null || prepayId.isEmpty() || cached.at() == null
                 || now.isBefore(cached.at()) || Duration.between(cached.at(), now).compareTo(PREPAY_REUSE) >= 0) {
-            prepayId = prepay(order);
+            prepayId = prepay(order, deadline);
             fresh = new Ref(prepayId, now);
         }
         String nonce = ChannelCrypto.randomNonce32();
@@ -132,7 +133,7 @@ public final class WechatPayChannel implements PaymentChannel {
         return new Prepared(fresh, "", ClientParams.ofWechat(params));
     }
 
-    private String prepay(Order order) throws ChannelException {
+    private String prepay(Order order, Deadline deadline) throws ChannelException {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("appid", cfg.appId());
         body.put("mchid", cfg.mchId());
@@ -142,7 +143,7 @@ public final class WechatPayChannel implements PaymentChannel {
         body.put("notify_url", cfg.notifyUrl());
         body.put("amount", Map.of("total", order.amountMinor(), "currency", "CNY"));
         byte[] rawReq = writeJson(body);
-        ChannelCrypto.HttpResult res = doRequest("POST", "/v3/pay/transactions/app", rawReq);
+        ChannelCrypto.HttpResult res = doRequest("POST", "/v3/pay/transactions/app", rawReq, deadline);
         if (res.status() == 200) {
             JsonNode out = readJson(res.body(), "wechat_pay prepay answer unreadable");
             String id = out.path("prepay_id").asText("");
@@ -159,9 +160,9 @@ public final class WechatPayChannel implements PaymentChannel {
     }
 
     @Override
-    public QueryResult query(QueryRequest req) throws ChannelException {
+    public QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException {
         String path = "/v3/pay/transactions/out-trade-no/" + urlPart(req.outTradeNo()) + "?mchid=" + urlPart(cfg.mchId());
-        ChannelCrypto.HttpResult res = doRequest("GET", path, null);
+        ChannelCrypto.HttpResult res = doRequest("GET", path, null, deadline);
         if (res.status() == 404 && "ORDER_NOT_EXIST".equals(errorCode(res.body()))) {
             return QueryResult.notPaid();
         }
@@ -185,9 +186,10 @@ public final class WechatPayChannel implements PaymentChannel {
     }
 
     @Override
-    public void close(String outTradeNo) throws ChannelException {
+    public void close(String outTradeNo, Deadline deadline) throws ChannelException {
         byte[] body = writeJson(Map.of("mchid", cfg.mchId()));
-        ChannelCrypto.HttpResult res = doRequest("POST", "/v3/pay/transactions/out-trade-no/" + urlPart(outTradeNo) + "/close", body);
+        ChannelCrypto.HttpResult res = doRequest("POST",
+                "/v3/pay/transactions/out-trade-no/" + urlPart(outTradeNo) + "/close", body, deadline);
         String code = errorCode(res.body());
         if (res.status() == 204 || res.status() == 200
                 || "ORDER_NOT_EXIST".equals(code) || "ORDER_CLOSED".equals(code) || "ORDERPAID".equals(code)) {
@@ -197,8 +199,9 @@ public final class WechatPayChannel implements PaymentChannel {
     }
 
     @Override
-    public RefundResult refund(RefundRequest req) throws ChannelException {
-        ChannelCrypto.HttpResult q = doRequest("GET", "/v3/refund/domestic/refunds/" + urlPart(req.outRefundNo()), null);
+    public RefundResult refund(RefundRequest req, Deadline deadline) throws ChannelException {
+        ChannelCrypto.HttpResult q = doRequest("GET",
+                "/v3/refund/domestic/refunds/" + urlPart(req.outRefundNo()), null, deadline);
         if (q.status() == 200) {
             return parseRefundResult(q.body(), req);
         }
@@ -215,7 +218,7 @@ public final class WechatPayChannel implements PaymentChannel {
             body.put("reason", req.reason());
         }
         body.put("amount", Map.of("refund", req.amountMinor(), "total", req.amountMinor(), "currency", "CNY"));
-        ChannelCrypto.HttpResult r = doRequest("POST", "/v3/refund/domestic/refunds", writeJson(body));
+        ChannelCrypto.HttpResult r = doRequest("POST", "/v3/refund/domestic/refunds", writeJson(body), deadline);
         if (r.status() == 200) {
             return parseRefundResult(r.body(), req);
         }
@@ -333,7 +336,8 @@ public final class WechatPayChannel implements PaymentChannel {
         return new AckResponse(status, "application/json", "{\"code\":\"FAIL\",\"message\":\"failed\"}");
     }
 
-    private ChannelCrypto.HttpResult doRequest(String method, String pathAndQuery, byte[] body) throws ChannelException {
+    private ChannelCrypto.HttpResult doRequest(String method, String pathAndQuery, byte[] body, Deadline deadline)
+            throws ChannelException {
         String nonce = ChannelCrypto.randomNonce32();
         String ts = Long.toString(clock.instant().getEpochSecond());
         String bodyStr = body == null ? "" : new String(body, StandardCharsets.UTF_8);
@@ -343,7 +347,6 @@ public final class WechatPayChannel implements PaymentChannel {
                 cfg.mchId(), nonce, sig, ts, cfg.merchantSerialNo());
 
         HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(endpoint + pathAndQuery))
-                .timeout(Duration.ofSeconds(6))
                 .header("Authorization", auth)
                 .header("Accept", "application/json")
                 .header("User-Agent", "mmorpg-payment/1")
@@ -354,7 +357,7 @@ public final class WechatPayChannel implements PaymentChannel {
         } else {
             rb.method(method, HttpRequest.BodyPublishers.noBody());
         }
-        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, rb.build());
+        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, rb.build(), deadline);
         if (res.status() / 100 == 2 && res.body().length > 0) {
             verifyHeaders(res.header("Wechatpay-Serial"), res.header("Wechatpay-Signature-Type"),
                     res.header("Wechatpay-Timestamp"), res.header("Wechatpay-Nonce"),

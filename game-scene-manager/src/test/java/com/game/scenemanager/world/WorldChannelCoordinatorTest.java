@@ -360,6 +360,20 @@ class WorldChannelCoordinatorTest {
     }
 
     @Test
+    void 区移出zone集合后放掉它的领导锁_不再计入领导的区数() {
+        host(10, 0);
+        WorldChannelCoordinator c = coordinator();
+        c.tick();
+        assertThat(gauge(WorldChannelMetrics.LEADER_ZONES)).isEqualTo(1);
+
+        store.registered.remove(ZONE);
+        c.tick();
+
+        assertThat(store.zone(ZONE).leader).isNull();
+        assertThat(gauge(WorldChannelMetrics.LEADER_ZONES)).isZero();
+    }
+
+    @Test
     void 停服放锁只删自己的() {
         host(10, 0);
         WorldChannelCoordinator a = coordinator();

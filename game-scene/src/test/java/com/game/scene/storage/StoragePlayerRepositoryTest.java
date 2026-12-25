@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doReturn;
@@ -13,6 +14,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.game.audit.proto.TransactionLogRecord;
 import com.game.player.store.OwnerState;
 import com.game.player.store.PlayerRow;
 import com.game.player.store.PlayerStore;
@@ -20,9 +22,11 @@ import com.game.player.store.PlayerStore.HandOffMode;
 import com.game.player.store.PlayerStore.HandOffResult;
 import com.game.player.store.PlayerStore.FinalSaveReceipt;
 import com.game.player.store.PlayerStore.FinalSaveStatus;
+import com.game.player.store.audit.AuditOutboxEntry;
 import com.game.player.store.state.Facing;
 import com.game.player.store.state.PlayerState;
 import com.game.proto.common.base.RoleAdmissionIdentity;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.world.PlayerData;
 import com.game.scene.world.PlayerRepository.HandOffAttempts;
@@ -125,7 +129,7 @@ class StoragePlayerRepositoryTest {
     }
 
     @Test
-    void 等级列超出int的无符号值饱和到int上限_进场再压回等级上限() {
+    void 等级列超出int的无符号值饱和到int上限() {
         PlayerRow row = new PlayerRow();
         row.setPlayerId(1001);
         row.setLevel(4_294_967_295L);
@@ -161,20 +165,6 @@ class StoragePlayerRepositoryTest {
         assertThat(results).containsExactly(new LoadResult.Found(
                 new PlayerData(1001, 6, 3, 1, "look", 4, 1, new Vec3(1.5, 2.5, 3.5))));
         verify(store).loadForScene(eq(1001L), eq(6L), anyString(), any());
-        verify(store, never()).findPlayer(anyLong());
-        verify(store, never()).loadState(anyLong());
-    }
-
-    @Test
-    void 缺少预期epoch的旧加载入口明确失败_不能先读当前代再猜准入() {
-        StoragePlayerRepository repository =
-                new StoragePlayerRepository(store, new DirectExecutorService(), logic, metrics);
-        List<LoadResult> results = new ArrayList<>();
-        repository.load(1001, results::add);
-        assertThat(results).isEmpty();
-        logicTasks.forEach(Runnable::run);
-        assertThat(results).singleElement().isInstanceOf(LoadResult.Failed.class);
-        verify(store, never()).loadForScene(anyLong(), anyLong(), anyString(), any());
         verify(store, never()).findPlayer(anyLong());
         verify(store, never()).loadState(anyLong());
     }
@@ -249,21 +239,45 @@ class StoragePlayerRepositoryTest {
     @Test
     void 在线存盘_不释放_结局投递回逻辑线程() {
         PlayerState state = PlayerState.newBuilder().setFacing(Facing.newBuilder().setX(1)).build();
-        when(store.saveStateHeld(any(), any())).thenReturn(true, false);
+        when(store.saveStateHeld(any(), any(), any())).thenReturn(true, false);
         StoragePlayerRepository repository =
                 new StoragePlayerRepository(store, new DirectExecutorService(), logic, metrics);
         List<ProgressResult> results = new ArrayList<>();
 
-        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), results::add);
-        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), results::add);
+        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), SaveAudit.NONE, results::add);
+        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), SaveAudit.NONE, results::add);
 
         assertThat(results).as("回调不在调用栈内").isEmpty();
         logicTasks.forEach(Runnable::run);
         assertThat(results).containsExactly(ProgressResult.SAVED, ProgressResult.FENCED);
-        verify(store, times(2)).saveStateHeld(any(), org.mockito.ArgumentMatchers.eq(state));
+        verify(store, times(2)).saveStateHeld(any(), eq(state), eq(List.of()));
         verify(store, org.mockito.Mockito.never()).saveStateAndRelease(any(), any());
         assertThat(writes("progress", "saved").count()).isEqualTo(1);
         assertThat(writes("progress", "fenced").count()).isEqualTo(1);
+    }
+
+    @Test
+    void 审计记录与存档交给同一次存储调用_在线存盘_最终登记_交出都带() {
+        when(store.saveStateHeld(any(), any(), any())).thenReturn(true);
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any())).thenReturn(finalReceipt(FinalSaveStatus.APPLIED));
+        when(attemptHandOff()).thenReturn(new HandOffResult.HandedOff(10));
+        StoragePlayerRepository repository =
+                new StoragePlayerRepository(store, new DirectExecutorService(), logic, metrics);
+        SaveAudit audit = new SaveAudit(1, 0,
+                List.of(TransactionLogRecord.newBuilder().setTxId(77).setToPlayer(1001).build()), List.of());
+
+        repository.saveProgress(FROZEN, audit, result -> { });
+        repository.saveFinal(FROZEN, audit, result -> { });
+        repository.handOff(FROZEN, audit, HandOffMode.HOLD, outcome -> { });
+
+        verify(store).saveStateHeld(any(), any(), argThat(StoragePlayerRepositoryTest::carriesRecord77));
+        verify(store).registerFinalSave(any(), any(), argThat(StoragePlayerRepositoryTest::carriesRecord77), anyString(), any());
+        verify(store).handOffOwnership(any(), any(), argThat(StoragePlayerRepositoryTest::carriesRecord77), anyLong(), anyLong(),
+                any(), any());
+    }
+
+    private static boolean carriesRecord77(List<AuditOutboxEntry> entries) {
+        return entries.size() == 1 && entries.get(0).recordId() == 77 && entries.get(0).playerId() == 1001;
     }
 
     @Test
@@ -272,7 +286,7 @@ class StoragePlayerRepositoryTest {
                 new StoragePlayerRepository(store, new RejectingExecutorService(), logic, metrics);
         List<ProgressResult> results = new ArrayList<>();
 
-        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, Vec3.ORIGIN), results::add);
+        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, Vec3.ORIGIN), SaveAudit.NONE, results::add);
         logicTasks.forEach(Runnable::run);
 
         assertThat(results).containsExactly(ProgressResult.FAILED);
@@ -311,17 +325,17 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 最终登记带上原epoch完整标量与冻结bytes_回执在逻辑线程明确区分持久接管和已应用() {
-        when(store.registerFinalSave(any(), any(), anyString(), any())).thenReturn(finalReceipt(FinalSaveStatus.APPLIED));
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any())).thenReturn(finalReceipt(FinalSaveStatus.APPLIED));
         StoragePlayerRepository repository =
                 new StoragePlayerRepository(store, new DirectExecutorService(), logic, metrics);
         List<FinalSaveRegistration> results = new ArrayList<>();
         PlayerState state = PlayerState.newBuilder().setFacing(Facing.newBuilder().setX(0.5)).build();
 
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), SaveAudit.NONE, results::add);
 
         ArgumentCaptor<PlayerRow> row = ArgumentCaptor.forClass(PlayerRow.class);
         ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
-        verify(store).registerFinalSave(row.capture(), bytes.capture(), eq("test-repository"), any());
+        verify(store).registerFinalSave(row.capture(), bytes.capture(), any(), eq("test-repository"), any());
         assertThat(row.getValue().getPlayerId()).isEqualTo(1001L);
         assertThat(row.getValue().getOwnerEpoch()).isEqualTo(9L);
         assertThat(row.getValue().getLevel()).isEqualTo(4);
@@ -345,13 +359,13 @@ class StoragePlayerRepositoryTest {
                 new StoragePlayerRepository(store, new DirectExecutorService(), logic, metrics);
         List<FinalSaveRegistration> results = new ArrayList<>();
 
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, Double.NaN, Double.NEGATIVE_INFINITY)), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, Double.NaN, Double.NEGATIVE_INFINITY)), SaveAudit.NONE, results::add);
 
         assertThat(results).isEmpty();
         logicTasks.forEach(Runnable::run);
         assertThat(results).containsExactly(new FinalSaveRegistration.Conflict());
         assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
-        verify(store, never()).registerFinalSave(any(), any(), anyString(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), anyString(), any());
         verify(store, never()).releaseOwnership(anyLong(), anyLong());
         assertThat(repository.writeFailures()).isEqualTo(1);
     }
@@ -401,7 +415,7 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 最终登记开事务取不到连接保留冻结_下一轮以相同bytes和原epoch重新认重() {
-        when(store.registerFinalSave(any(), any(), anyString(), any()))
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any()))
                 .thenThrow(new CannotCreateTransactionException("开事务失败", new IllegalStateException("连接池等待超时")))
                 .thenReturn(finalReceipt(FinalSaveStatus.APPLIED));
         StoragePlayerRepository repository = finalRepository(new DirectExecutorService());
@@ -409,17 +423,17 @@ class StoragePlayerRepositoryTest {
         List<FinalSaveRegistration> results = new ArrayList<>();
         PlayerSave frozen = new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9));
 
-        repository.saveFinal(frozen, results::add);
+        repository.saveFinal(frozen, SaveAudit.NONE, results::add);
         assertThat(results).isEmpty();
         assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
-        verify(store, times(1)).registerFinalSave(any(), any(), anyString(), any());
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), anyString(), any());
         finalClock.addAndGet(60_000);
         tick.run();
         logicTasks.forEach(Runnable::run);
 
         ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
         ArgumentCaptor<PlayerRow> rows = ArgumentCaptor.forClass(PlayerRow.class);
-        verify(store, times(2)).registerFinalSave(rows.capture(), bytes.capture(), eq("test-repository"), any());
+        verify(store, times(2)).registerFinalSave(rows.capture(), bytes.capture(), any(), eq("test-repository"), any());
         assertThat(bytes.getAllValues()).allSatisfy(raw -> assertThat(raw).containsExactly(frozen.state().toByteArray()));
         assertThat(rows.getAllValues()).allSatisfy(row -> assertThat(row.getOwnerEpoch()).isEqualTo(9));
         assertThat(results).singleElement().isInstanceOf(FinalSaveRegistration.Durable.class);
@@ -430,14 +444,14 @@ class StoragePlayerRepositoryTest {
     @Test
     void 最终登记应答不明不换请求_仍以原字节和来源认回同一个持久凭据() {
         // 此处仅模拟适配器收到异常，不把mock当成真实SQL提交/网络故障证明。
-        when(store.registerFinalSave(any(), any(), anyString(), any()))
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any()))
                 .thenThrow(new IllegalStateException("模拟SQL已经提交但应答未知"))
                 .thenReturn(finalReceipt(FinalSaveStatus.APPLIED));
         StoragePlayerRepository repository = finalRepository(new DirectExecutorService());
         Runnable tick = finalRecoveryTick(repository);
         List<FinalSaveRegistration> results = new ArrayList<>();
         PlayerState state = PlayerState.newBuilder().setFacing(Facing.newBuilder().setY(0.75)).build();
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), state), SaveAudit.NONE, results::add);
         assertThat(results).isEmpty();
         assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
         finalClock.addAndGet(60_000);
@@ -446,7 +460,7 @@ class StoragePlayerRepositoryTest {
 
         ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
         ArgumentCaptor<PlayerRow> rows = ArgumentCaptor.forClass(PlayerRow.class);
-        verify(store, times(2)).registerFinalSave(rows.capture(), bytes.capture(), eq("test-repository"), any());
+        verify(store, times(2)).registerFinalSave(rows.capture(), bytes.capture(), any(), eq("test-repository"), any());
         assertThat(bytes.getAllValues()).allSatisfy(raw -> assertThat(raw).containsExactly(state.toByteArray()));
         assertThat(rows.getAllValues()).allSatisfy(row -> {
             assertThat(row.getPlayerId()).isEqualTo(1001);
@@ -459,11 +473,11 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 在线存盘失败只告警_不计入写丢失() {
-        when(store.saveStateHeld(any(), any())).thenThrow(new BadSqlGrammarException("save", "UPDATE", new SQLException("列不存在")));
+        when(store.saveStateHeld(any(), any(), any())).thenThrow(new BadSqlGrammarException("save", "UPDATE", new SQLException("列不存在")));
         StoragePlayerRepository repository = retrying(new DirectExecutorService());
         List<ProgressResult> results = new ArrayList<>();
 
-        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, Vec3.ORIGIN), results::add);
+        repository.saveProgress(new PlayerSave(1001, 9, 4, 2, Vec3.ORIGIN), SaveAudit.NONE, results::add);
         logicTasks.forEach(Runnable::run);
 
         assertThat(results).containsExactly(ProgressResult.FAILED);
@@ -499,7 +513,7 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 最终登记多次瞬时失败分轮保留_确认原凭据后才报告成功() {
-        when(store.registerFinalSave(any(), any(), anyString(), any()))
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any()))
                 .thenThrow(new CannotGetJdbcConnectionException("池满"))
                 .thenThrow(new QueryTimeoutException("超时"))
                 .thenReturn(finalReceipt(FinalSaveStatus.APPLIED));
@@ -507,17 +521,17 @@ class StoragePlayerRepositoryTest {
         Runnable tick = finalRecoveryTick(repository);
         List<FinalSaveRegistration> results = new ArrayList<>();
 
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), SaveAudit.NONE, results::add);
         for (int attempt = 1; attempt <= 2; attempt++) {
             assertThat(results).isEmpty();
             assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
-            verify(store, times(attempt)).registerFinalSave(any(), any(), anyString(), any());
+            verify(store, times(attempt)).registerFinalSave(any(), any(), any(), anyString(), any());
             finalClock.addAndGet(60_000);
             tick.run();
         }
         logicTasks.forEach(Runnable::run);
 
-        verify(store, times(3)).registerFinalSave(any(), any(), eq("test-repository"), any());
+        verify(store, times(3)).registerFinalSave(any(), any(), any(), eq("test-repository"), any());
         assertThat(sleeps).as("最终接管按调度轮次退避，不占住线程sleep").isEmpty();
         assertThat(results).singleElement().isInstanceOf(FinalSaveRegistration.Durable.class);
         assertThat(repository.unregisteredFinalCount()).isZero();
@@ -526,18 +540,18 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 最终登记超过原三次仍保留冻结_停机明确回Unconfirmed不冒已落库() {
-        when(store.registerFinalSave(any(), any(), anyString(), any())).thenThrow(new CannotGetJdbcConnectionException("库挂了"));
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any())).thenThrow(new CannotGetJdbcConnectionException("库挂了"));
         StoragePlayerRepository repository = finalRepository(new DirectExecutorService());
         Runnable tick = finalRecoveryTick(repository);
         List<FinalSaveRegistration> results = new ArrayList<>();
 
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), SaveAudit.NONE, results::add);
         for (int next = 0; next < 3; next++) {
             finalClock.addAndGet(60_000);
             tick.run();
         }
 
-        verify(store, times(4)).registerFinalSave(any(), any(), anyString(), any());
+        verify(store, times(4)).registerFinalSave(any(), any(), any(), anyString(), any());
         assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
         assertThat(results).isEmpty();
         assertThat(repository.writeFailures()).as("尝试耗尽不能伪称丢弃或干净退出").isZero();
@@ -551,14 +565,14 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 最终登记非瞬时失败停放而不丢弃_修复前仅停机给未确认结果() {
-        when(store.registerFinalSave(any(), any(), anyString(), any()))
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any()))
                 .thenThrow(new BadSqlGrammarException("save", "UPDATE", new SQLException("列不存在")));
         StoragePlayerRepository repository = finalRepository(new DirectExecutorService());
         List<FinalSaveRegistration> results = new ArrayList<>();
 
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), SaveAudit.NONE, results::add);
 
-        verify(store, times(1)).registerFinalSave(any(), any(), anyString(), any());
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), anyString(), any());
         assertThat(sleeps).isEmpty();
         assertThat(results).isEmpty();
         assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
@@ -571,13 +585,13 @@ class StoragePlayerRepositoryTest {
 
     @Test
     void 最终登记SQL预算耗尽没有提交证明_保留原冻结且不能裸释放() {
-        when(store.registerFinalSave(any(), any(), anyString(), any())).thenReturn(finalReceipt(FinalSaveStatus.TIMED_OUT));
+        when(store.registerFinalSave(any(), any(), any(), anyString(), any())).thenReturn(finalReceipt(FinalSaveStatus.TIMED_OUT));
         StoragePlayerRepository repository = finalRepository(new DirectExecutorService());
         List<FinalSaveRegistration> results = new ArrayList<>();
 
-        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), results::add);
+        repository.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), SaveAudit.NONE, results::add);
 
-        verify(store, times(1)).registerFinalSave(any(), any(), eq("test-repository"), eq(Duration.ofSeconds(2)));
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), eq("test-repository"), eq(Duration.ofSeconds(2)));
         assertThat(repository.unregisteredFinalCount()).isEqualTo(1);
         assertThat(results).isEmpty();
         verify(store, never()).releaseOwnership(anyLong(), anyLong());
@@ -603,7 +617,7 @@ class StoragePlayerRepositoryTest {
     void 线程池拒绝最终登记_冻结仍被持有_关闭明确回未确认() {
         StoragePlayerRepository rejecting = finalRepository(new RejectingExecutorService());
         List<FinalSaveRegistration> results = new ArrayList<>();
-        rejecting.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), results::add);
+        rejecting.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), SaveAudit.NONE, results::add);
         assertThat(rejecting.unregisteredFinalCount()).isEqualTo(1);
         assertThat(rejecting.writeFailures()).isZero();
         assertThat(results).isEmpty();
@@ -611,7 +625,7 @@ class StoragePlayerRepositoryTest {
         logicTasks.forEach(Runnable::run);
         assertThat(results).containsExactly(new FinalSaveRegistration.Unconfirmed());
         assertThat(rejecting.writeFailures()).isEqualTo(1);
-        verify(store, never()).registerFinalSave(any(), any(), anyString(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), anyString(), any());
     }
 
     @Test
@@ -624,7 +638,7 @@ class StoragePlayerRepositoryTest {
             }
         });
         List<FinalSaveRegistration> results = new ArrayList<>();
-        queuing.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), results::add);
+        queuing.saveFinal(new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9)), SaveAudit.NONE, results::add);
         queuing.release(1002, 3);
 
         assertThat(queued).hasSize(2);
@@ -634,19 +648,10 @@ class StoragePlayerRepositoryTest {
         logicTasks.forEach(Runnable::run);
         assertThat(results).containsExactly(new FinalSaveRegistration.Unconfirmed());
         assertThat(queuing.unregisteredFinalCount()).isEqualTo(1);
-        verify(store, never()).registerFinalSave(any(), any(), anyString(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), anyString(), any());
         assertThat(StoragePlayerRepository.describeDropped(queued.get(1))).hasValueSatisfying(text -> assertThat(text)
                 .contains("释放").contains("1002").contains("epoch=3"));
         assertThat(StoragePlayerRepository.describeDropped(() -> { })).isEmpty();
-    }
-
-    @Test
-    void 旧void最终写入口明确拒绝_不能静默吞掉未确认结果() {
-        StoragePlayerRepository repository = finalRepository(new DirectExecutorService());
-        assertThatThrownBy(() -> repository.save(new PlayerSave(1001, 9, 4, 2, Vec3.ORIGIN)))
-                .isInstanceOf(IllegalStateException.class);
-        verify(store, never()).saveStateAndRelease(any(), any());
-        verify(store, never()).registerFinalSave(any(), any(), anyString(), any());
     }
 
     // ------------------------------------------------------------------ 交出与探测（scene-handoff-spec §5.2）
@@ -672,7 +677,12 @@ class StoragePlayerRepositoryTest {
     }
 
     private HandOffResult attemptHandOff() {
-        return store.handOffOwnership(any(), any(), anyLong(), anyLong(), any());
+        return attemptHandOff(HandOffMode.HOLD);
+    }
+
+    /** 按模式取一次交出尝试的桩。 */
+    private HandOffResult attemptHandOff(HandOffMode mode) {
+        return store.handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), eq(mode));
     }
 
     private <T> List<T> runLogic(List<T> results) {
@@ -690,14 +700,13 @@ class StoragePlayerRepositoryTest {
         when(attemptHandOff()).thenReturn(new HandOffResult.HandedOff(10));
         List<HandOffOutcome> results = new ArrayList<>();
 
-        handing().handOff(FROZEN, results::add);
+        handing().handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
 
         assertThat(results).as("回调不在调用栈内").isEmpty();
         assertThat(runLogic(results)).containsExactly(new HandOffOutcome.HandedOff(10));
         ArgumentCaptor<PlayerRow> row = ArgumentCaptor.forClass(PlayerRow.class);
-        verify(store).handOffOwnership(row.capture(), org.mockito.ArgumentMatchers.eq(FROZEN.state()),
-                org.mockito.ArgumentMatchers.eq(1_030_000L), org.mockito.ArgumentMatchers.eq(1_015_000L),
-                org.mockito.ArgumentMatchers.eq(Duration.ofSeconds(3)));
+        verify(store).handOffOwnership(row.capture(), eq(FROZEN.state()), eq(List.of()), eq(1_030_000L), eq(1_015_000L),
+                eq(Duration.ofSeconds(3)), eq(HandOffMode.HOLD));
         assertThat(row.getValue().getPlayerId()).isEqualTo(1001L);
         assertThat(row.getValue().getOwnerEpoch()).isEqualTo(9L);
         assertThat(row.getValue().getSceneConfigId()).isEqualTo(2);
@@ -714,9 +723,9 @@ class StoragePlayerRepositoryTest {
         StoragePlayerRepository repository = handing();
         List<HandOffOutcome> results = new ArrayList<>();
 
-        repository.handOff(FROZEN, results::add);
-        repository.handOff(FROZEN, results::add);
-        repository.handOff(FROZEN, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
 
         assertThat(runLogic(results)).containsExactly(new HandOffOutcome.LeaseTooShort(), new HandOffOutcome.Fenced(),
                 new HandOffOutcome.Fenced());
@@ -732,12 +741,11 @@ class StoragePlayerRepositoryTest {
                 .thenReturn(new HandOffResult.Fenced(new OwnerState(10, false, 1_030_000)));
         List<HandOffOutcome> results = new ArrayList<>();
 
-        handing().handOff(FROZEN, results::add);
+        handing().handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
 
         assertThat(runLogic(results)).containsExactly(new HandOffOutcome.HandedOff(10));
-        verify(store).handOffOwnership(any(), any(), org.mockito.ArgumentMatchers.eq(1_030_000L), anyLong(), any());
-        verify(store).handOffOwnership(any(), any(), org.mockito.ArgumentMatchers.eq(1_030_200L),
-                org.mockito.ArgumentMatchers.eq(1_015_200L), any());
+        verify(store).handOffOwnership(any(), any(), any(), eq(1_030_000L), anyLong(), any(), any());
+        verify(store).handOffOwnership(any(), any(), any(), eq(1_030_200L), eq(1_015_200L), any(), any());
         assertThat(writes("handoff", "handed_off").count()).isEqualTo(1);
         assertThat(writes("handoff", "fenced").count()).isZero();
     }
@@ -752,12 +760,12 @@ class StoragePlayerRepositoryTest {
             wall[0] = 1_000_000;
             when(attemptHandOff()).thenThrow(new QueryTimeoutException("应答丢失"))
                     .thenReturn(new HandOffResult.Fenced(other));
-            repository.handOff(FROZEN, results::add);
+            repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
         }
         org.mockito.Mockito.reset(store);
         wall[0] = 1_000_000;
         when(attemptHandOff()).thenReturn(new HandOffResult.Fenced(new OwnerState(10, false, 1_030_000)));
-        repository.handOff(FROZEN, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
 
         assertThat(runLogic(results)).as("第一次尝试影响 0 行时库里的租约值不可能是它写的").containsOnly(new HandOffOutcome.Fenced())
                 .hasSize(4);
@@ -770,7 +778,7 @@ class StoragePlayerRepositoryTest {
         List<HandOffOutcome> results = new ArrayList<>();
 
         StoragePlayerRepository repository = handing();
-        repository.handOff(FROZEN, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
 
         assertThat(runLogic(results)).containsExactly(failed(7_000, 1_030_000L, 1_030_200L, 1_030_600L));
         assertThat(sleeps).containsExactly(200L, 400L);
@@ -783,7 +791,7 @@ class StoragePlayerRepositoryTest {
         StoragePlayerRepository repository = handing(new RejectingExecutorService(), logic);
         List<HandOffOutcome> handOffs = new ArrayList<>();
 
-        repository.handOff(FROZEN, handOffs::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, handOffs::add);
         assertThat(handOffs).as("仍异步回调").isEmpty();
         HandOffOutcome outcome = runLogic(handOffs).get(0);
         assertThat(outcome).isEqualTo(new HandOffOutcome.Failed(1001, 9, new HandOffAttempts(0, List.of())));
@@ -803,12 +811,6 @@ class StoragePlayerRepositoryTest {
     private static final HandOffOutcome FENCED = new HandOffOutcome.Fenced();
     private static final HandOffOutcome SUPERSEDED = new HandOffOutcome.Superseded();
 
-    /** 按模式取一次交出尝试的桩：HOLD 走五个参数的形式（5.2 的调用原样不动），RELEASE 走六个参数的形式。 */
-    private HandOffResult attemptHandOff(HandOffMode mode) {
-        return mode == HandOffMode.HOLD ? attemptHandOff()
-                : store.handOffOwnership(any(), any(), anyLong(), anyLong(), any(), eq(HandOffMode.RELEASE));
-    }
-
     private static HandOffOutcome.Failed failed(HandOffMode mode, long firstAttemptNanos, Long... leases) {
         return new HandOffOutcome.Failed(1001, 9, new HandOffAttempts(firstAttemptNanos, List.of(leases)), mode);
     }
@@ -818,19 +820,19 @@ class StoragePlayerRepositoryTest {
     }
 
     @Test
-    void 交出并释放_发RELEASE事务_租约与安全边际同HOLD_不走五参数形式_不释放_结局投递回逻辑线程() throws Exception {
+    void 交出并释放_发RELEASE事务_租约与安全边际同HOLD_不发HOLD事务_不释放_结局投递回逻辑线程() throws Exception {
         when(attemptHandOff(HandOffMode.RELEASE)).thenReturn(new HandOffResult.HandedOff(10));
         StoragePlayerRepository repository = handing();
         List<HandOffOutcome> results = new ArrayList<>();
 
-        repository.handOff(FROZEN, HandOffMode.RELEASE, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, results::add);
 
         assertThat(results).as("回调不在调用栈内").isEmpty();
         assertThat(runLogic(results)).containsExactly(HANDED_OFF);
         ArgumentCaptor<PlayerRow> row = ArgumentCaptor.forClass(PlayerRow.class);
-        verify(store).handOffOwnership(row.capture(), eq(FROZEN.state()), eq(1_030_000L), eq(1_015_000L),
+        verify(store).handOffOwnership(row.capture(), eq(FROZEN.state()), eq(List.of()), eq(1_030_000L), eq(1_015_000L),
                 eq(Duration.ofSeconds(3)), eq(HandOffMode.RELEASE));
-        verify(store, never()).handOffOwnership(any(), any(), anyLong(), anyLong(), any());
+        verify(store, never()).handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), eq(HandOffMode.HOLD));
         verify(store, never()).releaseOwnership(anyLong(), anyLong());
         assertThat(row.getValue().getPlayerId()).isEqualTo(1001L);
         assertThat(row.getValue().getOwnerEpoch()).as("围栏是交出方持有的 E").isEqualTo(9L);
@@ -870,7 +872,7 @@ class StoragePlayerRepositoryTest {
                         .thenReturn(new HandOffResult.Fenced(cell.read()));
                 List<HandOffOutcome> results = new ArrayList<>();
 
-                repository.handOff(FROZEN, mode, results::add);
+                repository.handOff(FROZEN, SaveAudit.NONE, mode, results::add);
 
                 assertThat(runLogic(results)).as("%s / %s", cell.what(), mode)
                         .containsExactly(mode == HandOffMode.HOLD ? cell.hold() : cell.release());
@@ -892,9 +894,9 @@ class StoragePlayerRepositoryTest {
         StoragePlayerRepository repository = handing();
         List<HandOffOutcome> results = new ArrayList<>();
 
-        repository.handOff(FROZEN, HandOffMode.RELEASE, results::add);
-        repository.handOff(FROZEN, HandOffMode.RELEASE, results::add);
-        repository.handOff(FROZEN, HandOffMode.RELEASE, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, results::add);
 
         assertThat(runLogic(results)).as("第二次：本次尝试影响 0 行，库里的租约值不可能是它写的")
                 .containsExactly(FENCED, FENCED, new HandOffOutcome.LeaseTooShort());
@@ -912,7 +914,7 @@ class StoragePlayerRepositoryTest {
         StoragePlayerRepository repository = handing();
         List<HandOffOutcome> handOffs = new ArrayList<>();
 
-        repository.handOff(FROZEN, HandOffMode.RELEASE, handOffs::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, handOffs::add);
 
         HandOffOutcome outcome = runLogic(handOffs).get(0);
         assertThat(outcome).isEqualTo(failed(HandOffMode.RELEASE, 7_000, 1_030_000L, 1_030_200L, 1_030_600L));
@@ -933,7 +935,7 @@ class StoragePlayerRepositoryTest {
         StoragePlayerRepository repository = handing(new RejectingExecutorService(), logic);
         List<HandOffOutcome> handOffs = new ArrayList<>();
 
-        repository.handOff(FROZEN, HandOffMode.RELEASE, handOffs::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, handOffs::add);
 
         assertThat(handOffs).as("仍异步回调").isEmpty();
         HandOffOutcome outcome = runLogic(handOffs).get(0);
@@ -1022,10 +1024,10 @@ class StoragePlayerRepositoryTest {
                 .thenReturn(Optional.of(new OwnerState(9, false, 1_029_000)));
         StoragePlayerRepository repository = handing(new DirectExecutorService(), stopped);
 
-        repository.handOff(FROZEN, HandOffMode.RELEASE, outcome -> {
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, outcome -> {
             throw new AssertionError("不该执行");
         });
-        repository.handOff(FROZEN, HandOffMode.RELEASE, outcome -> {
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, outcome -> {
             throw new AssertionError("不该执行");
         });
         for (int i = 0; i < 3; i++) {
@@ -1053,7 +1055,7 @@ class StoragePlayerRepositoryTest {
             }
         }, logic);
 
-        queuing.handOff(FROZEN, HandOffMode.RELEASE, outcome -> { });
+        queuing.handOff(FROZEN, SaveAudit.NONE, HandOffMode.RELEASE, outcome -> { });
         queuing.probe(failed(HandOffMode.RELEASE, 0, 1_030_000L), outcome -> { });
 
         assertThat(StoragePlayerRepository.describeDropped(queued.get(0))).hasValueSatisfying(text -> assertThat(text)
@@ -1062,22 +1064,21 @@ class StoragePlayerRepositoryTest {
                 .contains("探测").contains("RELEASE").contains("1030000"));
     }
 
-    /** 模式不给是编程错误：当场抛，不提交任务、不留在途计数。两参数形式（5.2 的调用点）等于 HOLD，照常发库事务。 */
+    /** 模式不给是编程错误：当场抛，不提交任务、不留在途计数。 */
     @Test
-    void 交出的模式为null当场抛_两参数形式等于HOLD() throws Exception {
+    void 交出的模式为null当场抛_不影响之后的交出() throws Exception {
         when(attemptHandOff()).thenReturn(new HandOffResult.HandedOff(10));
         StoragePlayerRepository repository = handing();
         List<HandOffOutcome> results = new ArrayList<>();
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> repository.handOff(FROZEN, null, results::add))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> repository.handOff(FROZEN, SaveAudit.NONE, null, results::add))
                 .isInstanceOf(NullPointerException.class);
         assertThat(repository.awaitTransfersSettled(TimeUnit.SECONDS.toNanos(5))).as("抛出的那次没有留下在途计数").isZero();
 
-        repository.handOff(FROZEN, HandOffMode.HOLD, results::add);
-        repository.handOff(FROZEN, results::add);
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, results::add);
 
-        assertThat(runLogic(results)).containsExactly(new HandOffOutcome.HandedOff(10), new HandOffOutcome.HandedOff(10));
-        verify(store, times(2)).handOffOwnership(any(), any(), anyLong(), anyLong(), any());
+        assertThat(runLogic(results)).containsExactly(new HandOffOutcome.HandedOff(10));
+        verify(store).handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), any());
     }
 
     @Test
@@ -1185,8 +1186,8 @@ class StoragePlayerRepositoryTest {
         when(store.releaseOwnership(1001, 10)).thenReturn(true);
         StoragePlayerRepository repository = handing(new DirectExecutorService(), stopped);
 
-        repository.handOff(FROZEN, outcome -> { });
-        repository.handOff(FROZEN, outcome -> { });
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, outcome -> { });
+        repository.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, outcome -> { });
         repository.probe(failed(0, 1_030_000L), outcome -> { });
         repository.probe(failed(0, 1_030_000L), outcome -> { });
 
@@ -1205,7 +1206,7 @@ class StoragePlayerRepositoryTest {
             }
         }, logic);
 
-        queuing.handOff(FROZEN, outcome -> { });
+        queuing.handOff(FROZEN, SaveAudit.NONE, HandOffMode.HOLD, outcome -> { });
         queuing.probe(failed(0, 1_030_000L), outcome -> { });
 
         assertThat(StoragePlayerRepository.describeDropped(queued.get(0))).hasValueSatisfying(text -> assertThat(text)

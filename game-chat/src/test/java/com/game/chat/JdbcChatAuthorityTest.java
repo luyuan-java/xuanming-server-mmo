@@ -7,10 +7,8 @@ import com.game.api.proto.SessionContext;
 import com.game.chat.metrics.ChatMetrics;
 import com.game.chat.service.ChatService;
 import com.game.chat.store.JdbcChatStore;
-import com.game.common.GameNamespace;
 import com.game.common.deadline.Deadline;
 import com.game.contract.MessageIdRegistry;
-import com.game.discovery.RedisKeys;
 import com.game.proto.chat.ChatChannelType;
 import com.game.proto.chat.ChatMessage;
 import com.game.proto.chat.PullChatHistoryRequest;
@@ -30,8 +28,7 @@ import org.junit.jupiter.api.Test;
 /** 正式SQL/原Session接口回归。H2时钟为固定DB标量接缝，不以它声称TiDB物理锁已验。 */
 class JdbcChatAuthorityTest {
     static ChatProperties rules(int rate, int max, long ttl) {
-        return new ChatProperties(512, rate, max, Duration.ofSeconds(ttl), 20, 50,
-                Duration.ofSeconds(60), Duration.ofMillis(3500), List.of("坏词"));
+        return new ChatProperties(512, rate, max, Duration.ofSeconds(ttl), 20, 50, Duration.ofMillis(3500), List.of("坏词"));
     }
     static ChatProperties rules() { return rules(5, 200, 604800); }
     static SessionContext actor(String account, long revision) {
@@ -43,13 +40,16 @@ class JdbcChatAuthorityTest {
                 .setChannel(peer == 0 ? ChatChannelType.CHAT_CHANNEL_TYPE_WORLD : ChatChannelType.CHAT_CHANNEL_TYPE_PRIVATE)).build();
     }
     static <T> T result(CompletableFuture<T> future) throws Exception { return future.get(8, TimeUnit.SECONDS); }
+    /** 不经过服务层直接发：正文不打码、不补审、没有档案。 */
+    static CompletableFuture<JdbcChatStore.SendOutcome> submit(JdbcChatStore store, SessionContext original, SendChatRequest request, long budgetMs) {
+        return store.send(original, request, request.getMessage().getContent(), 0, false, null, Deadline.after(budgetMs));
+    }
     static JdbcChatStore.Sent send(ChatSqlFixture f, SessionContext original, SendChatRequest request) throws Exception {
-        return result(f.store.send(original, request, Deadline.after(3500)));
+        return result(submit(f.store, original, request, 3500)).sent();
     }
     static long count(ChatSqlFixture f) { return f.sql.queryForObject("SELECT COUNT(*) FROM chat_send_authority", Long.class); }
     static ChatService service(ChatSqlFixture f, ChatProperties rules) {
-        return new ChatService(f.store, new ChatMetrics(new SimpleMeterRegistry()), rules,
-                new RedisKeys(GameNamespace.of("game")));
+        return new ChatService(f.store, new ChatMetrics(new SimpleMeterRegistry()), rules, null, ChatService.WorldPublisher.NOOP);
     }
 
     @Test void 原账号精确值缺失修订与冻结在任何聊天写前拒绝() throws Exception {
@@ -90,15 +90,17 @@ class JdbcChatAuthorityTest {
         }
     }
 
-    @Test void 成功UUID永久原件重放不重复_改正文目标或账号均拒绝() throws Exception {
+    @Test void 成功UUID在保留期内重放不重复_改正文目标或账号均拒绝() throws Exception {
         try (var f = new ChatSqlFixture(rules())) {
             f.player(7, "A", 7);
             var original = actor("A", 7); var request = request("id", "hello", 99);
             assertFalse(send(f, original, request).duplicate());
-            f.clock.addAndGet(120_000); // 超过v1幂等60s，SQL成功原件仍永久
+            f.clock.addAndGet(Duration.ofDays(20).toMillis());
             assertTrue(send(f, original, request).duplicate());
-            assertThrows(Exception.class, () -> send(f, original, request("id", "changed", 99)));
-            assertThrows(Exception.class, () -> send(f, original, request("id", "hello", 100)));
+            for (var different : List.of(request("id", "changed", 99), request("id", "hello", 100))) {
+                var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> send(f, original, different));
+                assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+            }
             assertEquals(1, count(f));
             assertEquals(0, f.sql.queryForObject("SELECT result_tip FROM chat_send_authority", Integer.class));
         }
@@ -121,9 +123,9 @@ class JdbcChatAuthorityTest {
     @Test void 双副本同UUID并发只提交一次_无请求号仍是两次独立发言() throws Exception {
         try (var f = new ChatSqlFixture(rules())) {
             f.player(7, "A", 7); var original = actor("A", 7); var request = request("id", "hello", 0);
-            var first = f.store.send(original, request, Deadline.after(3500));
-            var second = new JdbcChatStore(f.source, f.authority, rules()).send(original, request, Deadline.after(3500));
-            assertNotEquals(result(first).duplicate(), result(second).duplicate());
+            var first = submit(f.store, original, request, 3500);
+            var second = submit(new JdbcChatStore(f.source, f.authority, rules()), original, request, 3500);
+            assertNotEquals(result(first).sent().duplicate(), result(second).sent().duplicate());
             assertEquals(1, count(f));
             assertEquals(0, send(f, original, request("", "hello", 0)).tip());
             assertEquals(0, send(f, original, request("", "hello", 0)).tip());
@@ -143,7 +145,7 @@ class JdbcChatAuthorityTest {
             send(f, original, request("new", "new", 0));
             assertEquals(List.of("new"), result(f.store.pull(original, 0, 50, Deadline.after(3500)))
                     .stream().map(ChatMessage::getContent).toList());
-            assertEquals(5, count(f)); // 只裁显示窗口，永久成功原件不删除
+            assertEquals(5, count(f)); // 只裁显示窗口，原件由库到期删除
         }
     }
 
@@ -163,21 +165,12 @@ class JdbcChatAuthorityTest {
     @Test void 单轮Pull硬界200_历史容量可更大_配置201拒绝且200合法() throws Exception {
         var base = rules();
         assertThrows(IllegalArgumentException.class, () -> new ChatProperties(512, 1000, 1000, base.historyTtl(),
-                20, 201, base.requestIdTtl(), base.requestBudget(), List.of()));
-        var rules = new ChatProperties(512, 1000, 1000, base.historyTtl(), 20, 200,
-                base.requestIdTtl(), base.requestBudget(), List.of());
+                20, 201, base.requestBudget(), List.of()));
+        var rules = new ChatProperties(512, 1000, 1000, base.historyTtl(), 20, 200, base.requestBudget(), List.of());
         assertEquals(1000, rules.historyMaxEntries()); assertEquals(200, rules.historyMaxLimit());
         try (var f = new ChatSqlFixture(rules)) {
             f.player(7, "A", 7);
-            for (int i = 0; i < 201; i++) {
-                var request = request("row" + i, "message" + i, 0);
-                long time = f.clock.get() - i;
-                f.sql.update("INSERT INTO chat_send_authority VALUES(?,?,?,?,?,?,?,?,1,?,0)", 7,
-                        request.getRequestId().getBytes(StandardCharsets.UTF_8), "A".getBytes(StandardCharsets.UTF_8), 7,
-                        java.security.MessageDigest.getInstance("SHA-256").digest(request.toByteArray()), request.toByteArray(),
-                        request.getMessage().toBuilder().setSendTimeMs(time).build().toByteArray(),
-                        "world:v2".getBytes(StandardCharsets.UTF_8), time);
-            }
+            for (int i = 0; i < 201; i++) f.worldRow(7, "A", "row" + i, "message" + i, f.clock.get() - i);
             assertEquals(201, count(f));
             var direct = result(f.store.pull(actor("A", 7), 0, Integer.MAX_VALUE, Deadline.after(3500)));
             assertEquals(200, direct.size()); assertEquals("message0", direct.getFirst().getContent());
@@ -195,7 +188,7 @@ class JdbcChatAuthorityTest {
             try (var statement = connection.prepareStatement("SELECT player_id FROM player WHERE player_id=7 FOR UPDATE")) {
                 try (var rows = statement.executeQuery()) { assertTrue(rows.next()); }
             }
-            var pending = f.store.send(actor("A", 7), request("id", "old", 0), Deadline.after(3500));
+            var pending = submit(f.store, actor("A", 7), request("id", "old", 0), 3500);
             var pulling = f.store.pull(actor("A", 7), 0, 20, Deadline.after(3500));
             try (var statement = connection.prepareStatement("UPDATE player SET account='B',owner_revision=8 WHERE player_id=7")) {
                 assertEquals(1, statement.executeUpdate());
@@ -213,7 +206,7 @@ class JdbcChatAuthorityTest {
             f.player(7, "A", 7);
             var different = new JdbcChatStore(f.source, f.authority, rules(6, 200, 604800));
             assertThrows(SQLException.class, different::initializePolicy);
-            assertThrows(Exception.class, () -> result(different.send(actor("A", 7), request("id", "bad", 0), Deadline.after(3500))));
+            assertThrows(Exception.class, () -> result(submit(different, actor("A", 7), request("id", "bad", 0), 3500)));
             f.sql.update("UPDATE route_meta SET writable=0 WHERE id=1");
             assertThrows(Exception.class, () -> send(f, actor("A", 7), request("id", "bad", 0)));
             assertEquals(0, count(f));
@@ -241,10 +234,6 @@ class JdbcChatAuthorityTest {
             var message = PullChatHistoryResponse.parseFrom(reply.getBody()).getMessages(0);
             assertEquals(7, message.getSenderPlayerId()); assertEquals(f.clock.get(), message.getSendTimeMs());
             assertEquals("** hello", message.getContent());
-            assertEquals(CommonErrorTip.common_error.kInvalidParameter_VALUE,
-                    service.send(7, raw, 3500).toCompletableFuture().get().getErrorMessage().getId());
-            assertEquals(CommonErrorTip.common_error.kInvalidParameter_VALUE,
-                    service.pull(7, pull, 3500).toCompletableFuture().get().getErrorMessage().getId());
             assertEquals(CommonErrorTip.common_error.kInvalidParameter_VALUE, SendChatResponse.parseFrom(result(dispatcher.dispatch(
                     call.toBuilder().setSession(original.toBuilder().clearOwnerRevision()).build())).getBody()).getErrorMessage().getId());
             assertEquals(1, count(f));
@@ -286,7 +275,7 @@ class JdbcChatAuthorityTest {
     @Test void 过期预算和服务关闭不提交聊天_无后台双写() throws Exception {
         try (var f = new ChatSqlFixture(rules())) {
             f.player(7, "A", 7);
-            assertThrows(Exception.class, () -> result(f.store.send(actor("A", 7), request("id", "hello", 0), Deadline.after(-1))));
+            assertThrows(Exception.class, () -> result(submit(f.store, actor("A", 7), request("id", "hello", 0), -1)));
             f.authority.close();
             assertThrows(Exception.class, () -> send(f, actor("A", 7), request("id", "hello", 0)));
             assertEquals(0, count(f));

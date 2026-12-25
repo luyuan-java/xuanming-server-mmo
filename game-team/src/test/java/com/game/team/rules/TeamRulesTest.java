@@ -11,9 +11,9 @@ import static com.game.team.rules.RuleFixtures.withInvite;
 import static com.game.team.rules.RuleFixtures.withLock;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.team.TeamChangeReason;
 import com.game.team.proto.TeamRecord;
-import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Nested;
@@ -174,6 +174,22 @@ class TeamRulesTest {
     }
 
     // ================================================================ #2 跨区开关（rules_test.go:192-219）
+
+    @Test
+    void 合过服的两个原始区算同区_撤销后合服期间留下的申请与邀请重新被拒() {
+        RuleConfig merged = CFG.withZones(MergedZoneResolver.of(Map.of(2, ZONE)));
+        TeamRecord pending = TeamRules.apply(Op.apply(3, 2), newRecord(1), NOW, null, merged).record();
+        assertThat(pending.getApplications(0).getZoneId()).as("记录里写原始区").isEqualTo(2);
+        assertThat(TeamRules.findMember(TeamRules.apply(Op.handleApplication(1, 3, true), pending, NOW, null, merged).record(), 3)
+                .getZoneId()).isEqualTo(2);
+        TeamRecord invited = TeamRules.apply(Op.invite(1, 4, 2), newRecord(1), NOW, null, merged).record();
+        assertThat(TeamRules.apply(Op.respondInvite(4, true), invited, NOW, null, merged).code()).isZero();
+
+        assertThat(TeamRules.apply(Op.handleApplication(1, 3, true), pending, NOW, null, CFG).code())
+                .isEqualTo(TeamTips.CROSS_ZONE_DENIED);
+        assertThat(TeamRules.apply(Op.respondInvite(4, true), invited, NOW, null, CFG).code())
+                .isEqualTo(TeamTips.CROSS_ZONE_DENIED);
+    }
 
     @Test
     void 跨区开关_中途改false时审批与接受被拦_已有跨区成员保留() {
@@ -506,7 +522,7 @@ class TeamRulesTest {
         }
     }
 
-    // ================================================================ 加入、修复、PruneExpired（rules_test.go:472-521）
+    // ================================================================ 加入、PruneExpired（rules_test.go:472-521）
 
     @Test
     void 加入者同时有申请与邀请_两条都删_邀请反查项进入ID() {
@@ -516,38 +532,6 @@ class TeamRulesTest {
         assertThat(d.record().getApplicationsList()).isEmpty();
         assertThat(d.record().getInvitesList()).isEmpty();
         assertThat(d.invitesRemoved()).containsExactly(3L);
-    }
-
-    @Test
-    void 修复移出成员() {
-        Decision d = TeamRules.repairRemoveMember(newRecord(1, 2, 3), 1, NOW, allOnline(3));
-        assertThat(d.changed()).isTrue();
-        assertThat(d.reason()).isEqualTo(TeamChangeReason.TEAM_CHANGE_REASON_HEALED);
-        assertThat(d.actor()).isEqualTo(1L);
-        assertThat(d.left()).containsExactly(1L);
-        assertThat(d.kept()).containsExactly(2L, 3L);
-        assertThat(d.record().getLeaderId()).as("被修复移出的是队长时照离队规则转让").isEqualTo(3L);
-
-        d = TeamRules.repairRemoveMember(newRecord(1), 1, NOW, null);
-        assertThat(d.disbanded()).isTrue();
-        assertThat(d.record()).isNull();
-
-        assertThat(TeamRules.repairRemoveMember(newRecord(1, 2), 9, NOW, null).changed()).isFalse();
-
-        // 一次移出多人：left 相对原记录；不在记录里的 id 跳过；actor 为第一个实际移出的人
-        d = TeamRules.repairRemoveMembers(newRecord(1, 2, 3, 4), List.of(9L, 3L, 1L), NOW, allOnline(2, 4));
-        assertThat(d.changed()).isTrue();
-        assertThat(d.reason()).isEqualTo(TeamChangeReason.TEAM_CHANGE_REASON_HEALED);
-        assertThat(d.actor()).isEqualTo(3L);
-        assertThat(d.left()).containsExactly(1L, 3L);
-        assertThat(d.kept()).containsExactly(2L, 4L);
-        assertThat(d.record().getLeaderId()).isEqualTo(2L);
-
-        d = TeamRules.repairRemoveMembers(newRecord(1, 2), List.of(2L, 1L), NOW, null);
-        assertThat(d.disbanded()).as("全员移出即解散").isTrue();
-        assertThat(d.record()).isNull();
-        assertThat(d.left()).containsExactly(1L, 2L);
-        assertThat(TeamRules.repairRemoveMembers(newRecord(1, 2), List.of(8L, 9L), NOW, null).changed()).isFalse();
     }
 
     @Test

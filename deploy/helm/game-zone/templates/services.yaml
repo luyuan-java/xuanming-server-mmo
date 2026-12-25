@@ -1,0 +1,2 @@
+{{- if not .Values.zoneId }}{{- fail "zoneId is required" }}{{- end }}
+{{- include "game-lib.releaseObjects" . }}

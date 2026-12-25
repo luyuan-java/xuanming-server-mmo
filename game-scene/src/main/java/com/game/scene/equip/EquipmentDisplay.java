@@ -19,6 +19,7 @@ public final class EquipmentDisplay {
         var row = rules.tables().item(item.configId());
         if (row == null) return;
         info.setIconKey(row.getIconKey());
+        if (item.bound() && item.equipment() != null) info.setBoundFromTradable(item.equipment().getBoundFromTradable());
         var gem = rules.tables().gem(item.configId());
         if (row.getEquipKind() == 0) {
             if (gem != null) {
@@ -26,9 +27,28 @@ public final class EquipmentDisplay {
                 if (EquipmentRules.accepted(rules.tables().attribute(gem.getAttrId())))
                     info.setGemAttr(line(new EquipmentRules.AttributeValue(gem.getAttrId(), Integer.toUnsignedLong(gem.getValue()), 0, 0, 0)));
             }
+            var sealed = item.sealedSkillBook();
+            if (sealed != null) {
+                // 署名在封卷信息与物品本层各写一份（同基线）。
+                info.setSealedSkillBook(SealedSkillBookInfo.newBuilder()
+                                .setSkillTableId(sealed.getSkillTableId())
+                                .setScrollId(sealed.getScrollId())
+                                .setRarityTier(sealed.getRarityTier())
+                                .setCrafterName(sealed.getCrafterName())
+                                .setCrafterPlayerId(sealed.getCrafterPlayerId())
+                                .setCrafterTitleId(sealed.getCrafterTitleId()))
+                        .setCrafterName(sealed.getCrafterName())
+                        .setCrafterPlayerId(sealed.getCrafterPlayerId())
+                        .setCrafterTitleId(sealed.getCrafterTitleId());
+            }
             return;
         }
         int profile = row.getEquipProfile();
+        if (!EquipmentRules.knownProfile(profile)) {
+            info.setEquipLevel(row.getEquipLevel()).setEquipClass(row.getEquipClass());
+            fillFixedDisplay(item, row, info);
+            return;
+        }
         int maxEnhance = rules.tables().maxEnhance(profile);
         int level = rules.level(item);
         long currentBonus = rules.bonus(profile, level);
@@ -44,6 +64,9 @@ public final class EquipmentDisplay {
             }
             if (item.equipment().getCrafterPlayerId() != 0) {
                 info.setCrafterPlayerId(item.equipment().getCrafterPlayerId());
+            }
+            if (item.equipment().getCrafterTitleId() != 0) {
+                info.setCrafterTitleId(item.equipment().getCrafterTitleId());
             }
         }
         var next = item.equipment() == null || level >= maxEnhance ? null : rules.tables().enhance(profile, level + 1);
@@ -92,9 +115,14 @@ public final class EquipmentDisplay {
         fillFixedDisplay(item, row, info);
         var values = rules.gemValues(item); var seen = new HashSet<Integer>();
         for (var socket : rules.tables().sockets(row.getEquipKind())) {
+            var occupant = item.equipment().getGemsList().stream()
+                    .filter(g -> g.getSocket() == socket.getSocket() && g.getGemConfigId() != 0).findFirst();
+            // V1 装备不再镶嵌：只显示已经占着的孔，留给玩家取下旧宝石。
+            if (profile != 0 && occupant.isEmpty()) continue;
             if (!seen.add(socket.getSocket())) continue;
-            var display = EquipGemSocketInfo.newBuilder().setSocket(socket.getSocket()).setGemType(socket.getGemType());
-            item.equipment().getGemsList().stream().filter(g -> g.getSocket() == socket.getSocket() && g.getGemConfigId() != 0).findFirst().ifPresent(g -> {
+            var display = EquipGemSocketInfo.newBuilder().setSocket(socket.getSocket()).setGemType(socket.getGemType())
+                    .setSocketConfigId(socket.getId());
+            occupant.ifPresent(g -> {
                 display.setGemConfigId(g.getGemConfigId());
                 var gemItem = rules.tables().item(g.getGemConfigId());
                 if (gemItem != null) display.setGemIconKey(gemItem.getIconKey());
@@ -162,11 +190,6 @@ public final class EquipmentDisplay {
                 .setReforgeMaterialCount(EquipCraftQualityRules.REFORGE_SAND_COUNT)
                 .setReforgeGoldCost(EquipCraftQualityRules.REFORGE_GOLD_COST)
                 .build();
-    }
-
-    public static EquipFixedAffixInfo affixInstanceInfo(com.game.table.EquipV1AffixTable row,
-            com.game.player.store.state.EquipmentFixedAffixState selected, EquipmentTables tables) {
-        return affixInstanceInfo(row, selected, 0, 0L, tables);
     }
 
     public static EquipFixedAffixInfo affixInstanceInfo(com.game.table.EquipV1AffixTable row,

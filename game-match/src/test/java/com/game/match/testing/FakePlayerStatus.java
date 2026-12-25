@@ -35,6 +35,7 @@ public final class FakePlayerStatus implements PlayerStatusReader {
     private final Map<Long, Long> lockBattleIds = new ConcurrentHashMap<>();
     private final Map<Long, PlayerPresence> presences = new ConcurrentHashMap<>();
     private final Map<Long, HolderRead> locations = new ConcurrentHashMap<>();
+    private final Map<Long, Long> afkPassExpiryMs = new ConcurrentHashMap<>();
     private final Map<String, Boolean> failing = new ConcurrentHashMap<>();
 
     // ---------------------------------------------------------------- 预置
@@ -75,7 +76,7 @@ public final class FakePlayerStatus implements PlayerStatusReader {
         return this;
     }
 
-    /** 下线：摘掉在线目录条目，位置改成重连租约（Java 断线即移除实体）。 */
+    /** 掉线并且保留到点：摘掉在线目录条目，位置改成重连租约（实体已移除）。 */
     public FakePlayerStatus disconnected(long playerId) {
         presences.remove(playerId);
         return location(playerId, LocationStatus.RECONNECT_LEASE);
@@ -125,11 +126,22 @@ public final class FakePlayerStatus implements PlayerStatusReader {
         return this;
     }
 
+    public FakePlayerStatus afkPassExpiryMs(long playerId, long expiryMs) {
+        afkPassExpiryMs.put(playerId, expiryMs);
+        return this;
+    }
+
+    public FakePlayerStatus failAfkPass(long playerId) {
+        failing.put("afkpass:" + playerId, true);
+        return this;
+    }
+
     /** 清掉这名玩家的全部故障注入。 */
     public FakePlayerStatus heal(long playerId) {
         failing.remove("lock:" + playerId);
         failing.remove("presence:" + playerId);
         failing.remove("location:" + playerId);
+        failing.remove("afkpass:" + playerId);
         return this;
     }
 
@@ -160,6 +172,12 @@ public final class FakePlayerStatus implements PlayerStatusReader {
     public HolderRead location(long playerId, Deadline d) {
         enter("location", playerId, "读位置记录");
         return locations.getOrDefault(playerId, new HolderRead(LocationStatus.MISSING, null, null));
+    }
+
+    @Override
+    public long afkPassExpiryMs(long playerId, Deadline d) {
+        enter("afkpass", playerId, "读挂机月卡");
+        return afkPassExpiryMs.getOrDefault(playerId, 0L);
     }
 
     /**

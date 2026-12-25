@@ -104,13 +104,12 @@ public final class FriendSweep implements AutoCloseable {
         }
         long now = clockMs.getAsLong();
         var membership = this.workShard;
-        var reqFilter = membership == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
-                : membership.sqlFilter("friend_sweep_request", "to_player_id");
+        var reqFilter = membership == null ? SweepStore.EVERY_REQUEST_SHARD
+                : membership.shardColumnFilter("friend_sweep_request", SweepStore.REQUEST_SHARD_COLUMN);
         var capFilter = membership == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
                 : membership.sqlFilter("friend_sweep_capacity", "player_id");
-        Result terminal = reqFilter.isAll()
-                ? store.sweepTerminalRequests(mode, retentionDays, batchLimit, now, () -> System.nanoTime() - deadline < 0)
-                : store.sweepTerminalRequests(mode, retentionDays, batchLimit, now, () -> System.nanoTime() - deadline < 0, reqFilter);
+        Result terminal = store.sweepTerminalRequests(mode, retentionDays, batchLimit, now,
+                () -> System.nanoTime() - deadline < 0, reqFilter);
         reportTerminal(terminal, known);
         Result idle = capFilter.isAll()
                 ? store.sweepIdleCapacityRows(mode, retentionDays, batchLimit, now, () -> System.nanoTime() - deadline < 0)

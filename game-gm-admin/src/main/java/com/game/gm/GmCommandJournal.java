@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.game.proto.common.base.AdminApproval;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.sql.ResultSet;
@@ -14,6 +15,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -37,7 +39,7 @@ public final class GmCommandJournal {
     private static final int MAX_PAGE = 10_000;
     private static final int MAX_PAGE_SIZE = 100;
     private static final int CAMPAIGN_SAMPLE_LIMIT = 20;
-    private static final long MAIL_LEASE_MS = 60_000L;
+    private static final long SENDING_LEASE_MS = 60_000L;
     private static final long CAMPAIGN_LEASE_MS = 120_000L;
     private static final List<String> FROZEN_MAIL_FIELDS = List.of(
             "requestId", "request_id", "expireMs", "expire_ms",
@@ -56,6 +58,10 @@ public final class GmCommandJournal {
     public GmCommandJournal withDualControlRequired(boolean required) {
         this.dualControlRequired = required;
         return this;
+    }
+
+    public boolean dualControlRequired() {
+        return dualControlRequired;
     }
 
     public GmCommandJournal(JdbcTemplate jdbc, ObjectMapper mapper, PlatformTransactionManager manager) {
@@ -88,12 +94,17 @@ public final class GmCommandJournal {
         return prepareInternal(operator, clientRequestId, playerId, reason, input, "PLAYER");
     }
 
+    /** 运维命令。{@code input} 恰好四项：target、command、retryable（结果未知后能不能重试）、body；参数由入口按目录核对。 */
+    public ObjectNode prepareOps(String operator, String clientRequestId, String reason, ObjectNode input) {
+        return prepareInternal(operator, clientRequestId, "0", reason, input, "OPS");
+    }
+
     private ObjectNode prepareInternal(String operator, String clientRequestId, String playerId,
                                        String reason, ObjectNode input, String kind) {
         check(operator != null && !operator.isBlank() && bytes(operator).length <= 512, "操作者非法");
         check(clientRequestId != null && clientRequestId.matches("[A-Za-z0-9._:-]{1,128}"), "客户端幂等号非法");
-        if (kind.equals("SYSTEM_MAIL") || kind.equals("MAIL_CAMPAIGN")) {
-            check("0".equals(playerId), "系统邮件不绑定单个玩家");
+        if (kind.equals("SYSTEM_MAIL") || kind.equals("MAIL_CAMPAIGN") || kind.equals("OPS")) {
+            check("0".equals(playerId), "这类命令不绑定单个玩家");
         } else {
             check(playerId != null && playerId.matches("[1-9][0-9]{0,19}"), "玩家 ID 非法");
         }
@@ -117,6 +128,10 @@ public final class GmCommandJournal {
             if (kind.equals("MAIL")) {
                 check(!input.has("recipientPlayerId") || playerId.equals(input.path("recipientPlayerId").asText()), "玩家不一致");
             }
+        } else if (kind.equals("OPS")) {
+            check(input.size() == 4 && input.path("target").isTextual() && input.path("command").isTextual()
+                    && input.path("retryable").isBoolean() && input.path("body").isObject(), "运维命令格式非法");
+            check(!input.path("body").has("approval") && !input.path("body").has("auth"), "不得覆盖服务端冻结字段");
         } else {
             check(input.path("operation").isTextual() && input.path("arguments").isObject(), "玩家命令格式非法");
             check(!input.has("operator") && !input.has("reason") && !input.has("issuedAtMs") && !input.has("playerId"), "不得覆盖服务端冻结字段");
@@ -150,10 +165,12 @@ public final class GmCommandJournal {
                         .put("expireMs", Long.toString(Math.addExact(now, days * 86_400_000L)));
             } else {
                 request.put("requestId", id)
-                        .put("playerId", playerId)
                         .put("operator", operator)
                         .put("reason", reason)
                         .put("issuedAtMs", Long.toString(now));
+                if (kind.equals("PLAYER")) {
+                    request.put("playerId", playerId);
+                }
             }
             try {
                 return tx.execute(status -> {
@@ -204,6 +221,10 @@ public final class GmCommandJournal {
         return list("PLAYER", page, pageSize, playerId, status);
     }
 
+    public ObjectNode listOps(int page, int pageSize, String status) {
+        return list("OPS", page, pageSize, null, status);
+    }
+
     private ObjectNode list(String kind, int page, int pageSize, String playerId, String status) {
         check(page >= 1 && page <= MAX_PAGE, "页码须为 1 至 " + MAX_PAGE);
         check(pageSize >= 1 && pageSize <= MAX_PAGE_SIZE, "每页条数须为 1 至 " + MAX_PAGE_SIZE);
@@ -230,7 +251,9 @@ public final class GmCommandJournal {
         var records = result.putArray("records");
         jdbc.query("SELECT id,command_type,operator_name,approver_name,approved_at_ms,expires_at_ms,player_id,reason,request_json,status,result_json,created_ms,updated_ms FROM gm_command "
                 + where + " ORDER BY created_ms DESC,id DESC LIMIT ? OFFSET ?", this::mapView, pageArgs.toArray()).forEach(records::add);
-        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM gm_command " + where, Long.class, filterArgs.toArray());
+        // 总数只数到翻得到的最后一条，不为了一个页脚读完全部历史
+        filterArgs.add((long) MAX_PAGE * pageSize);
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM (SELECT 1 FROM gm_command " + where + " LIMIT ?) reachable", Long.class, filterArgs.toArray());
         result.put("total", total == null ? 0L : total);
         result.put("page", page);
         result.put("pageSize", pageSize);
@@ -363,6 +386,21 @@ public final class GmCommandJournal {
         return sendInternal(id, operator, sender, "PLAYER");
     }
 
+    public ObjectNode sendOps(String id, String operator, Function<ObjectNode, ObjectNode> sender) {
+        return sendInternal(id, operator, sender, "OPS");
+    }
+
+    /** 发送内容里带的批准记录；开发环境免批准时没有。 */
+    static Optional<AdminApproval> approvalOf(JsonNode request) {
+        JsonNode approval = request.path("approval");
+        return approval.isObject() ? Optional.of(AdminApproval.newBuilder()
+                .setApprovalId(approval.path("approvalId").asText())
+                .setProposer(approval.path("proposer").asText())
+                .setApprover(approval.path("approver").asText())
+                .setApprovedAtMs(approval.path("approvedAtMs").asLong())
+                .build()) : Optional.empty();
+    }
+
     private ObjectNode sendInternal(String id, String operator, Function<ObjectNode, ObjectNode> sender, String kind) {
         Objects.requireNonNull(sender, "sender");
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -370,7 +408,7 @@ public final class GmCommandJournal {
         }
         boolean mailKind = isMailKind(kind);
         String complete = mailKind ? "DELIVERED" : "EXECUTED";
-        long leaseMs = kind.equals("MAIL_CAMPAIGN") ? CAMPAIGN_LEASE_MS : MAIL_LEASE_MS;
+        long leaseMs = kind.equals("MAIL_CAMPAIGN") ? CAMPAIGN_LEASE_MS : SENDING_LEASE_MS;
         Row claimed = tx.execute(status -> {
             Row current = row(id, true);
             if (!kind.equals(current.view.path("commandType").asText())) {
@@ -394,6 +432,10 @@ public final class GmCommandJournal {
             }
             long now = clock.millis();
             boolean initialReady = "DRAFT".equals(st) || "APPROVED".equals(st);
+            // 已经发出过一次的命令（结果未知）不再看有效期，要能一直重试到有定论
+            if (dualControlRequired && initialReady && current.expiresAtMs > 0L && now > current.expiresAtMs) {
+                throw conflict("申请已超过 24 小时有效期，请重新发起");
+            }
             if (mailKind && initialReady) {
                 JsonNode mailNode = kind.equals("MAIL_CAMPAIGN") ? current.fullRequest.path("mail") : current.fullRequest;
                 long expireMs = parsePositiveLong(mailNode.path("expireMs").asText(""));
@@ -404,14 +446,13 @@ public final class GmCommandJournal {
             if (kind.equals("PLAYER") && initialReady) {
                 long issuedAtMs = parsePositiveLong(current.fullRequest.path("issuedAtMs").asText(""));
                 long age = now - issuedAtMs;
-                long ttlLimit = "APPROVED".equals(st) ? APPROVAL_EXPIRY_MS : PLAYER_DRAFT_TTL_MS;
-                if (issuedAtMs <= 0 || age < 0 || age > ttlLimit) {
+                if (issuedAtMs <= 0 || age < 0 || age > PLAYER_DRAFT_TTL_MS) {
                     throw conflict("草稿已过期，请重新创建并核对");
                 }
             }
             int changed;
             String allowedInitial = dualControlRequired ? "'APPROVED'" : "'DRAFT','APPROVED'";
-            if (mailKind) {
+            if (mailKind || current.fullRequest.path("retryable").asBoolean(false)) {
                 changed = jdbc.update("UPDATE gm_command SET status='SENDING',attempt=attempt+1,updated_ms=? "
                                 + "WHERE id=? AND attempt=? AND (status IN (" + allowedInitial + ",'UNKNOWN') OR (status='SENDING' AND updated_ms<?))",
                         now, id, current.attempt, now - leaseMs);
@@ -431,8 +472,10 @@ public final class GmCommandJournal {
         ObjectNode outcome;
         String state;
         ObjectNode payload = claimed.fullRequest.deepCopy();
-        if (claimed.approver != null && !claimed.approver.isEmpty() && claimed.approvedAtMs > 0L) {
-            payload.putObject("approval")
+        // 场景的玩家命令没有批准记录这一项；活动邮件的批准记录跟着建活动那一次请求走
+        if (!kind.equals("PLAYER") && claimed.approver != null && !claimed.approver.isEmpty() && claimed.approvedAtMs > 0L) {
+            ObjectNode approved = kind.equals("MAIL_CAMPAIGN") ? (ObjectNode) payload.get("mail") : payload;
+            approved.putObject("approval")
                     .put("approvalId", id)
                     .put("proposer", operator)
                     .put("approver", claimed.approver)
@@ -442,10 +485,13 @@ public final class GmCommandJournal {
             outcome = Objects.requireNonNull(sender.apply(payload));
             state = complete;
         } catch (GmGamePort.CallFailure error) {
-            outcome = mapper.createObjectNode().put("code", error.getCode()).put("tipId", error.getTipId())
-                    .put("outcomeUnknown", error.isOutcomeUnknown());
-            state = error.isOutcomeUnknown() ? "UNKNOWN" : "REJECTED";
+            // 重试被拒绝只说明这一次没执行：前一次的结果还是未知，不能改记成从没执行过
+            boolean unknown = error.isOutcomeUnknown() || claimed.attempt > 1;
+            outcome = mapper.createObjectNode().put("code", error.getCode()).put("message", error.getMessage())
+                    .put("tipId", error.getTipId()).put("outcomeUnknown", unknown);
+            state = unknown ? "UNKNOWN" : "REJECTED";
         } catch (RuntimeException error) {
+            auditLog.error("[GmCommand] send failed unexpectedly, outcome unknown command_id={} kind={}", id, kind, error);
             outcome = mapper.createObjectNode().put("code", "UNEXPECTED_FAILURE").put("outcomeUnknown", true);
             state = "UNKNOWN";
         }
@@ -563,6 +609,8 @@ public final class GmCommandJournal {
         view.set("request", commandType.equals("MAIL_CAMPAIGN") ? compactCampaignRequest(fullRequest) : fullRequest.deepCopy());
         if (commandType.equals("PLAYER")) {
             view.put("operation", fullRequest.path("operation").asText());
+        } else if (commandType.equals("OPS")) {
+            view.put("target", fullRequest.path("target").asText()).put("command", fullRequest.path("command").asText());
         }
         String result = rs.getString("result_json");
         view.set("result", result == null ? mapper.nullNode() : parse(result));

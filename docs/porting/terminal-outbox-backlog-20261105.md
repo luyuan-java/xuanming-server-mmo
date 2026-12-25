@@ -28,7 +28,7 @@ Java 没有参考的 `archived_ms` 字段。`GlobalMatchStore` 的 COMPLETE 事�
 
 依赖现有 `JdbcConsistencyReader` 的专用只读连接、namespace/强读证明、网络和资源关闭预算；没有普通 DataSource 回退、DDL、后台遗留查询或业务写入口。此 reader 的 maxActive=1 与人工一致性检查、异常成局巡检共享，竞争耗尽预算即 UNKNOWN，不扩大池逃避限制。
 
-COUNT/MIN 返回三行仅限制响应体，不意味着数据库扫描成本恒定；真实数据规模下仍须验证执行计划与预算。当前表没有专门覆盖全部分类和 MIN 时间的索引，本补丁不修改 schema。
+2026-12-25 修订：每类最多数 1 万行（`TerminalOutboxBacklogQueries.BACKLOG_ROWS`，与 match 自己的积压读数同值）。积压越重越要靠这份读数，不能让它越重越慢，更不能因此超出 2 秒上限变成 UNKNOWN。数到顶说明不止这么多，此时条数与年龄都是下界。三类都走按投递状态打头的索引（`result_published` 与 `inbox_seq` 都在索引前几列里）。
 
 ## 指标与失效语义
 

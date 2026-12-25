@@ -51,9 +51,9 @@ import org.slf4j.LoggerFactory;
  * 全部直连注册在它唯一的 EventLoop 上——同一条线程独占直连会话与全部房间，handler 里直接调 {@code BattleRoomService}。
  * boss（accept）线程由本类自己建、自己关；逻辑线程组归 {@code BattleNode}，本类不关它。
  *
- * <p><b>pipeline</b>（每连接）：{@link EdgeInboundGuard}（关闭中丢弃入站字节）→ game-net {@link ClientFrameDecoder}（上行只收
- * {@code BattleTokenVerifyRequest} / {@code ClientRequest}，帧长 ≤ 64 KiB，逐帧分发，非法帧计数 + 采样日志后立即关、不回包）→
- * {@link ClientFrameEncoder} → {@link BattleEdgeHandler}（持有 {@link DirectSession}）。子连接 {@code TCP_NODELAY}、写水位 1 / 2 MiB。
+ * <p><b>pipeline</b>（每连接）：{@link EdgeInboundGuard}（关闭中丢弃入站字节）→ 同端口 WebSocket 分流 → game-net {@link ClientFrameDecoder}
+ * （上行只收 {@link #ACCEPTED} 里的类型，帧长验签前 ≤ 4 KiB、之后 ≤ 64 KiB，逐帧分发，非法帧计数 + 采样日志后立即关、不回包）→
+ * {@link ClientFrameEncoder} → {@link BattleEdgeHandler}（验签后持有 {@link DirectSession}）。子连接 {@code TCP_NODELAY}、写水位 1 / 2 MiB。
  *
  * <p>连接数（含未握手）是原子量，任何线程可读；会话集合是并发集合，停机排空从别的线程遍历。
  */
@@ -64,7 +64,7 @@ public final class BattleEdgeServer implements DirectEdge {
     /** 直连写水位（基线 {@code kDirectConnHighWaterMark} 2 MiB，{@code edge.cpp:23}）：越过高水位即强关（客户端收不动时不能让广播把内存吃光）。 */
     static final WriteBufferWaterMark WATER_MARK = new WriteBufferWaterMark(1 << 20, 2 << 20);
 
-    /** 上行只认两种类型（{@code edge.cpp:58-65}）：全名 → 默认实例。这批 proto 没有 package，全名就是裸名。 */
+    /** 上行只认这五种类型（握手、业务请求、心跳、测速两种）：全名 → 默认实例。这批 proto 没有 package，全名就是裸名。 */
     static final Map<String, Message> ACCEPTED = Map.of(
             BattleTokenVerifyRequest.getDescriptor().getFullName(), BattleTokenVerifyRequest.getDefaultInstance(),
             ClientRequest.getDescriptor().getFullName(), ClientRequest.getDefaultInstance(),

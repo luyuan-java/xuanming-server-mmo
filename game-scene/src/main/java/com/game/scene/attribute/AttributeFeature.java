@@ -25,6 +25,9 @@ import com.game.scene.world.BattlePolicy;
 import com.game.scene.world.FreezePolicy;
 import com.game.scene.world.PlayerCall;
 import com.game.scene.world.SceneFeature;
+import com.game.scene.world.SceneMessageIds;
+import com.game.scene.world.ScenePlayer;
+import com.game.scene.world.SceneWorld;
 
 /**
  * 属性加点的客户端方法（{@code SceneAttributeClientPlayer}，167–175）。规则在 {@link AttributeService}，这里只翻译协议：
@@ -46,7 +49,7 @@ public final class AttributeFeature implements SceneFeature {
     /** 等级设定成功后的连带（宝宝跟着重算并推 184、任务的等级条件事实），在推 170 之后、回应答之前按基线顺序调。 */
     @FunctionalInterface
     public interface LevelListener {
-        void levelChanged(PlayerCall call);
+        void levelChanged(SceneWorld world, ScenePlayer player);
     }
 
     public AttributeFeature(AttributeService service, MessageIdRegistry registry, LevelListener levelListener) {
@@ -132,19 +135,29 @@ public final class AttributeFeature implements SceneFeature {
         call.reply(response.build());
     }
 
-    /**
-     * 175：设等级成功后按基线升级事件的顺序做连带——（已重算）→ 推 170 → 宝宝重算并推 184 → 任务等级条件事实
-     * （等级没变也发，同基线）→ 回应答（应答里的面板在推送之后构建）。
-     */
+    /** 175：应答里的面板在连带的推送之后构建。 */
     private void gmSetLevel(PlayerCall call, GmSetPlayerLevelRequest request) {
-        int tipId = service.gmSetLevel(call.player(), request.getLevel());
+        int tipId = setLevel(call.world(), call.player(), request.getLevel());
         GmSetPlayerLevelResponse.Builder response = GmSetPlayerLevelResponse.newBuilder().setErrorMessage(tip(tipId));
         if (tipId == 0) {
-            call.push(notifyPanelChanged, AttributePanelChangedS2C.newBuilder().setPanel(panel(call)).build());
-            levelListener.levelChanged(call);
             response.setPanel(panel(call));
         }
         call.reply(response.build());
+    }
+
+    /**
+     * GM 设等级（175 与后台的在线玩家命令共用），回 tip。成功后按基线升级事件的顺序做连带——（已重算）→ 推 170 → 宝宝重算并推 184 →
+     * 任务等级条件事实（等级没变也发，同基线）→ 存盘。
+     */
+    public int setLevel(SceneWorld world, ScenePlayer player, int level) {
+        int tipId = service.gmSetLevel(player, level);
+        if (tipId == 0) {
+            world.sendTo(player, SceneMessageIds.push(notifyPanelChanged,
+                    AttributePanelChangedS2C.newBuilder().setPanel(service.buildPanel(player)).build()));
+            levelListener.levelChanged(world, player);
+            world.requestKeyProgressSave(player); // 聊天等服务读的是存盘后的等级
+        }
+        return tipId;
     }
 
     private AttributePanelInfo panel(PlayerCall call) {

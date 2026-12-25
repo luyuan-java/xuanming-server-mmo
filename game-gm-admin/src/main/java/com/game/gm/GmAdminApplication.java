@@ -1,7 +1,10 @@
 package com.game.gm;
 
 import com.game.common.startup.ClockCheck;
-import org.springframework.boot.SpringApplication;
+import com.game.discovery.namespace.GameNamespaceBinder;
+import com.game.discovery.startup.ServiceLauncher;
+import com.game.pbmysql.SchemaMigration;
+import java.util.List;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
@@ -10,7 +13,9 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 public class GmAdminApplication {
 
     public static void main(String[] args) {
+        SchemaMigration.exitIfRequested("game-gm-admin", args, () -> GameNamespaceBinder.bind(System.getProperties(), System.getenv()).namespace(),
+                List::of, GmAdminConfiguration.TABLES);
         ClockCheck.mustPass("game-gm-admin");
-        SpringApplication.run(GmAdminApplication.class, args);
+        ServiceLauncher.run(GmAdminApplication.class, args);
     }
 }

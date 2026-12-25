@@ -16,7 +16,7 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: 20s
   datasource:
-    url: "${GAME_MYSQL_URL:jdbc:mysql://127.0.0.1:4000/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000}"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&sessionVariables=innodb_lock_wait_timeout=1"
     username: ${GAME_MYSQL_USER:root}
     password: ${GAME_MYSQL_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -58,7 +58,7 @@ game:
     address: redis://127.0.0.1:6379
     database: 12
   dubbo:
-    # 整队开战调 game-match（Dubbo group match：预检 / 建票 / 退票 / gather）。nacos profile 置空走注册中心。
+    # 整队开战调 game-match（Dubbo group match：预检 / 建票 / 查意图 / gather）。nacos profile 置空走注册中心。
     match-url: tri://127.0.0.1:20888
   team:
     require-tidb: true
@@ -71,14 +71,14 @@ game:
     worker-queue-capacity: 1024
     push-threads: 4
     push-queue-capacity: 1024
-    # 整队开战加锁之后的收尾池（清开战锁、退票；一次收尾最坏阻塞 110 s，不占请求工作线程）
+    # 整队开战的收尾池（清开战锁；一次收尾最坏阻塞锁时长 + 3.2 s，不占请求工作线程）
     match-end-threads: 4
     match-end-queue-capacity: 1024
     # 组队实时语音分端签发（默认关闭 fail-closed；密钥只从环境变量 TEAM_VOICE_* 注入，不写进本文件）
     voice:
-      enabled: false
-      token-ttl-seconds: 600
-      room-prefix: tv
+      enabled: ${TEAM_VOICE_ENABLED:false}
+      token-ttl-seconds: ${TEAM_VOICE_TOKEN_TTL_SECONDS:600}
+      room-prefix: ${TEAM_VOICE_ROOM_PREFIX:tv}
 
 dubbo:
   application:

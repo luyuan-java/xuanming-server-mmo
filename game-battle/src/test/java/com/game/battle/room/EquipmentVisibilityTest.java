@@ -33,6 +33,7 @@ class EquipmentVisibilityTest {
                 .setAction(action(eBattleActionType.BATTLE_ACTION_ATTACK, B)).build()).hasErrorMessage()).isFalse();
         assertThat(h.service().submit(B, SubmitBattleActionRequest.newBuilder().setBattleId(battleId)
                 .setAction(action(eBattleActionType.BATTLE_ACTION_DEFEND, A)).build()).hasErrorMessage()).isFalse();
+        h.startReadyRound(battleId);
         assertThat(a.parsed(139, TurnResultS2C.parser())).singleElement().satisfies(frame -> {
             clean(frame.getState());
             assertThat(frame.getEventsList()).anyMatch(e -> e.getHitKind() == eBattleHitKind.BATTLE_HIT_COMBO);

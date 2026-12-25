@@ -181,5 +181,8 @@ class LoginComplianceHttpTest {
         HttpRefreshTokenResponse limited = service.refresh(new HttpRefreshTokenRequest("r1"), "9.9.9.9").join();
         assertThat(limited.code()).isEqualTo(HttpLoginResponse.CODE_RATE_LIMITED);
         assertThat(limited.message()).isEqualTo(RateLimitDecision.IP_RATE_LIMIT);
+        assertThat(service.logout(new HttpLogoutRequest("r1"), "9.9.9.9").join()).as("退出登录过同一个桶")
+                .isEqualTo(new HttpLogoutResponse(HttpLoginResponse.CODE_RATE_LIMITED, RateLimitDecision.IP_RATE_LIMIT));
+        org.mockito.Mockito.verify(login, org.mockito.Mockito.never()).logout(any());
     }
 }

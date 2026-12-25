@@ -23,11 +23,9 @@ import com.game.friend.store.pb.FriendRequestRow;
 import com.game.pbmysql.PbMysql;
 import java.net.URI;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -78,7 +76,7 @@ class FriendReplicasTiDBTest {
         schema.register(FriendCapacityRow.getDefaultInstance());
         schema.register(FriendBlockRow.getDefaultInstance());
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
-                server + "/", user(), password(), "game_friend_replica", false, List.of(1)), (connection, principal) -> {
+                server + "/", user(), password(), "game_friend_replica", false), (connection, principal) -> {
             schema.initializeFresh(connection, principal);
             try (var statement = connection.createStatement()) {
                 statement.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY, account VARBINARY(191) NOT NULL,"
@@ -208,7 +206,7 @@ class FriendReplicasTiDBTest {
                 assertThat(first.accept(request, 2302, 2301, deadline()).result())
                         .isIn(AcceptResult.OK, AcceptResult.NO_PENDING, AcceptResult.BLOCKED);
             } else {
-                assertThat(second.block(2302, 2301, deadline())).isEqualTo(BlockResult.OK);
+                assertThat(second.block(2302, 2301, deadline()).result()).isEqualTo(BlockResult.OK);
             }
             return null;
         });

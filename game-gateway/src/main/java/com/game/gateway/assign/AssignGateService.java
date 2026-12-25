@@ -52,8 +52,25 @@ public final class AssignGateService {
 
     private static final Logger log = LoggerFactory.getLogger(AssignGateService.class);
 
-    /** 排队打开时的依赖。 */
+    /** 排队打开时的依赖。{@code retryAfterMs} 是排在前面的人的轮询间隔，后面的见 {@link #retryAfterMs(long)}。 */
     public record Queueing(LoginQueue queue, QueueCapacity capacity, QueueTokens tokens, long retryAfterMs) {
+
+        /** 0 基名次小于它的按配置的间隔轮询。 */
+        private static final long FULL_RATE_RANKS = 2000;
+        private static final long MAX_RETRY_AFTER_MS = 30_000;
+
+        /**
+         * 按名次拉长的轮询间隔（对照 Go RetryAfterForRank）：排得越后名次变化越慢，没必要 2 秒问一次，十万人排队时 Redis 的压力全来自
+         * 轮询次数。{@link #FULL_RATE_RANKS} 名之后与名次成正比，上限 30 s、也不超过放行有效期的一半（轮到之后还剩一半时间来取），
+         * 任何时候不短于配置值。
+         */
+        long retryAfterMs(long rank) {
+            if (rank < FULL_RATE_RANKS) {
+                return retryAfterMs;
+            }
+            long limit = Math.min(MAX_RETRY_AFTER_MS, queue.admitTtl().toMillis() / 2);
+            return Math.max(retryAfterMs, Math.min(limit, retryAfterMs * (rank + 1) / FULL_RATE_RANKS));
+        }
     }
 
     /** access_token 校验口：有效返回账号名；无效/过期/吊销返回空；后端存储或 RPC 故障抛 RuntimeException。 */
@@ -254,9 +271,10 @@ public final class AssignGateService {
                 log.error("登录排队已满，拒绝入队 zone={} total={}", zoneId, enqueued.total());
                 return AssignGateResponse.rateLimitQueueing(fullRetryAfterMs.getAsLong(), -1L);
             }
-            long expire = clock.millis() / 1000 + queueing.queue().entryTtl().toSeconds();
-            String token = queueing.tokens().sign(enqueued.queueId(), zoneId, expire);
-            return AssignGateResponse.loginQueueing(token, enqueued.rank(), enqueued.total(), queueing.retryAfterMs());
+            String token = queueing.tokens().sign(enqueued.queueId(), zoneId,
+                    clock.millis() / 1000 + QueueTokens.MAX_AGE.toSeconds());
+            return AssignGateResponse.loginQueueing(token, enqueued.rank(), enqueued.total(),
+                    queueing.retryAfterMs(enqueued.rank()));
         } catch (RuntimeException e) {
             log.error("登录排队存储出错，拒绝分配 zone={}", zoneId, e);
             return AssignGateResponse.rejected(AssignGateResponse.CODE_INTERNAL, AssignGateResponse.ERR_QUEUE_UNAVAILABLE);
@@ -319,7 +337,7 @@ public final class AssignGateService {
                 yield signWithDigest(zoneId, recheckAdmittedGate(zoneId, admitted.gate()), admitted.accountDigest());
             }
             case LoginQueue.Waiting waiting -> AssignGateResponse.loginQueueing(queueToken, waiting.rank(), waiting.total(),
-                    queueing.retryAfterMs());
+                    queueing.retryAfterMs(waiting.rank()));
             case LoginQueue.Expired ignored -> expired();
         };
     }

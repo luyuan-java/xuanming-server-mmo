@@ -6,9 +6,10 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.game.audit.AuditProperties;
@@ -16,6 +17,7 @@ import com.game.common.GameNamespace;
 import com.game.common.KafkaNames;
 import com.game.data.metrics.DataMetrics;
 import com.game.data.snapshot.SnapshotCauses;
+import com.game.data.store.BucketedRetentionPurger;
 import com.game.data.store.PlayerSnapshotMapper;
 import com.game.data.store.TransactionLogMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -50,9 +52,18 @@ class DataNodeTest {
                 "game.data.retention.gm-snapshot", gmRetention,
                 "game.data.retention.batch", "2"))).bindOrCreate("game.data", DataProperties.class);
         AuditProperties audit = new AuditProperties(true, "127.0.0.1:1", 1, (short) 1, Duration.ofMillis(10));
+        // 只有 3 号桶拿得到锁，其余当作被别的副本占着
+        BucketedRetentionPurger purger = new BucketedRetentionPurger((lockName, body) -> {
+            if (!lockName.endsWith(":3")) {
+                return false;
+            }
+            body.run();
+            return true;
+        }, 0);
         node = new DataNode(audit, props, KAFKA_NAMES, transactionLog, playerSnapshot, null, new DataMetrics(meters), () -> {
             throw new IllegalStateException("Kafka 不可达");
-        }, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+        }, null, purger, 1, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+        node.start();
         return node;
     }
 
@@ -67,15 +78,18 @@ class DataNodeTest {
     void 保留期为0的不清理_快照按原因分两类各按自己的保留期() {
         node("0s", "30d", "0s").purgeExpired();
 
-        verify(transactionLog, never()).deleteOlderThan(anyLong(), anyInt());
-        verify(playerSnapshot).deleteOlderThan(NOW - Duration.ofDays(30).toMillis(), SnapshotCauses.ROUTINE_RETENTION, 2);
-        verify(playerSnapshot, never()).deleteOlderThan(anyLong(), eq(SnapshotCauses.GM_RETENTION), anyInt());
+        verifyNoInteractions(transactionLog);
+        verify(playerSnapshot).deleteOlderThanInShard(3, NOW - Duration.ofDays(30).toMillis(), SnapshotCauses.ROUTINE_RETENTION, 2);
+        verify(playerSnapshot, times(16)).oldestExpiredInShard(anyInt(), eq(NOW - Duration.ofDays(30).toMillis()),
+                eq(SnapshotCauses.ROUTINE_RETENTION));
+        verifyNoMoreInteractions(playerSnapshot);
+        node.stop();
 
         node("90d", "60d", "400d").purgeExpired();
 
-        verify(transactionLog).deleteOlderThan(NOW - Duration.ofDays(90).toMillis(), 2);
-        verify(playerSnapshot).deleteOlderThan(NOW - Duration.ofDays(60).toMillis(), SnapshotCauses.ROUTINE_RETENTION, 2);
-        verify(playerSnapshot).deleteOlderThan(NOW - Duration.ofDays(400).toMillis(), SnapshotCauses.GM_RETENTION, 2);
+        verify(transactionLog).deleteOlderThanInShard(3, NOW - Duration.ofDays(90).toMillis(), 2);
+        verify(playerSnapshot).deleteOlderThanInShard(3, NOW - Duration.ofDays(60).toMillis(), SnapshotCauses.ROUTINE_RETENTION, 2);
+        verify(playerSnapshot).deleteOlderThanInShard(3, NOW - Duration.ofDays(400).toMillis(), SnapshotCauses.GM_RETENTION, 2);
     }
 
     @Test
@@ -90,27 +104,34 @@ class DataNodeTest {
 
     @Test
     void 运行中删满一批就继续删_一张表失败不影响另一张_计数按表() {
-        when(transactionLog.deleteOlderThan(anyLong(), anyInt())).thenThrow(new IllegalStateException("库不可达"));
-        when(playerSnapshot.deleteOlderThan(anyLong(), eq(SnapshotCauses.ROUTINE_RETENTION), anyInt()))
+        when(transactionLog.deleteOlderThanInShard(anyInt(), anyLong(), anyInt())).thenThrow(new IllegalStateException("库不可达"));
+        when(playerSnapshot.deleteOlderThanInShard(anyInt(), anyLong(), eq(SnapshotCauses.ROUTINE_RETENTION), anyInt()))
                 .thenReturn(2, 2, 1);
-        when(playerSnapshot.deleteOlderThan(anyLong(), eq(SnapshotCauses.GM_RETENTION), anyInt())).thenReturn(1);
-        DataNode n = node("90d", "30d", "400d");
-        n.start();
+        when(playerSnapshot.deleteOlderThanInShard(anyInt(), anyLong(), eq(SnapshotCauses.GM_RETENTION), anyInt())).thenReturn(1);
+        when(transactionLog.oldestExpiredInShard(anyInt(), anyLong()))
+                .thenAnswer(call -> call.getArgument(0, Integer.class) == 5 ? NOW - Duration.ofDays(100).toMillis() : null);
+        when(playerSnapshot.oldestExpiredInShard(anyInt(), anyLong(), any())).thenReturn(null);
 
-        n.purgeExpired();
+        node("90d", "30d", "400d").purgeExpired();
 
-        verify(playerSnapshot, times(4)).deleteOlderThan(anyLong(), any(), anyInt());
+        verify(playerSnapshot, times(4)).deleteOlderThanInShard(anyInt(), anyLong(), any(), anyInt());
         assertThat(meters.get("game.data.retention.deleted").tag("table", "player_snapshot").counter().count())
                 .isEqualTo(5);
         assertThat(meters.get("game.data.retention.deleted").tag("table", "player_snapshot_gm").counter().count())
                 .isEqualTo(1);
+        assertThat(meters.get("game.data.retention.failures").tag("table", "transaction_log").counter().count()).isEqualTo(1);
+        assertThat(meters.get("game.data.retention.failures").tag("table", "player_snapshot").counter().count()).isZero();
+        assertThat(meters.get("game.data.retention.purged.until.unixtime").tag("table", "transaction_log").gauge().value())
+                .as("没删掉的最老一行").isEqualTo((NOW - Duration.ofDays(100).toMillis()) / 1000.0);
+        assertThat(meters.get("game.data.retention.purged.until.unixtime").tag("table", "player_snapshot").gauge().value())
+                .as("过期的都清完了，停在保留期边界").isEqualTo((NOW - Duration.ofDays(30).toMillis()) / 1000.0);
     }
 
     @Test
     void Kafka不可达也能启动_停止及时返回() {
         DataNode n = node("0s", "0s", "0s");
-        n.start();
         assertThat(n.isRunning()).isTrue();
+        assertThat(n.topicsVerified()).as("没核对过，发件箱转发器不许发").isFalse();
 
         long started = System.nanoTime();
         n.stop();

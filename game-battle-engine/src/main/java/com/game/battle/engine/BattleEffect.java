@@ -67,6 +67,8 @@ final class BattleEffect {
             next.shieldOrdinal = shieldOrdinal;
             next.isMultiTargetSkill = isMultiTargetSkill;
             next.isPreparedCast = isPreparedCast;
+            next.primaryFocusBonus = primaryFocusBonus;
+            next.isPrimaryFocus = isPrimaryFocus;
             return next;
         }
     }

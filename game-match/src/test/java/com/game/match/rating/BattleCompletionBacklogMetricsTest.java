@@ -101,5 +101,8 @@ class BattleCompletionBacklogMetricsTest {
         assertThat(yaml).contains("for: 1m");
         assertThat(yaml).contains(promRowsMetric);
         assertThat(yaml).contains("game_match_rating_unpublished_total");
+        for (String gauge : new String[]{MatchMetrics.EXPIRED_STRANDED, MatchMetrics.DEADLINE_ABORT_OVERDUE}) {
+            assertThat(yaml).contains("max(" + gauge.replace('.', '_') + ") > 0");
+        }
     }
 }

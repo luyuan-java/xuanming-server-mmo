@@ -68,14 +68,14 @@ class JdbcListingStoreUnitTest {
 
     @Test
     void 浏览计数与分页() {
-        ListingQuery q = ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZone(1).withSort(ListingSort.LISTING_SORT_LEVEL_DESC_VALUE);
+        ListingQuery q = ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZones(List.of(1)).withSort(ListingSort.LISTING_SORT_LEVEL_DESC_VALUE);
         jdbc.rows(new Object[] {45L}).rows();
         JdbcListingStore s = store();
-        assertThat(s.countListings(q, d())).isEqualTo(45);
+        assertThat(s.countListings(q, 2000, d())).isEqualTo(45);
         assertThat(s.queryListings(q, 40, 20, d())).isEmpty();
 
         assertThat(jdbc.calls).hasSize(2);
-        long hint = assertHinted(jdbc.calls.get(0), ListingSql.countListings(q));
+        long hint = assertHinted(jdbc.calls.get(0), ListingSql.countListings(q, 2000));
         assertThat(hint).isBetween(1L, 2_000L);
         assertHinted(jdbc.calls.get(1), ListingSql.queryListings(q, 40, 20));
         assertAllReturned();
@@ -131,7 +131,7 @@ class JdbcListingStoreUnitTest {
     /** 查询描述非法（服务层已校验，走到就是程序错误）：不取连接，抛 IllegalArgumentException（调用方同样定性 1003）。 */
     @Test
     void 非法查询不碰库() {
-        assertThatThrownBy(() -> store().countListings(ListingQuery.of(0, WEAPON, NOW), d())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store().countListings(ListingQuery.of(0, WEAPON, NOW), 2000, d())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> store().queryListings(ListingQuery.of(ON_SALE, WEAPON, NOW).withSort(9), 0, 20, d()))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(jdbc.maxWaits).isEmpty();
@@ -144,6 +144,13 @@ class JdbcListingStoreUnitTest {
     private static Listing listing(long id) {
         return new Listing(id, BIG, "acct", 0xFFFF_FFFF, 7, WEAPON, 0x8000_0000, "青锋剑", 1000, -2L, ListingStatuses.LOCKED,
                 "摘要", "描述", "icon_a", 1_000, -1L, 900, 950, 3);
+    }
+
+    /** 浏览 / 货架查出来的样子：那两条查询不取 description。 */
+    static Listing withoutDescription(Listing l) {
+        return new Listing(l.listingId(), l.sellerPlayerId(), l.sellerAccount(), l.marketZone(), l.sellerZoneAtListing(), l.category(),
+                l.subcategory(), l.title(), l.level(), l.priceFen(), l.status(), l.summary(), "", l.iconKey(), l.noticeEndMs(),
+                l.saleEndMs(), l.createdMs(), l.updatedMs(), l.version());
     }
 
     /** 按 SUMMARY_COLUMNS 的列序造一行（驱动对 bigint unsigned 给 BigInteger、int unsigned 给 Long、int 给 Integer）。 */
@@ -181,7 +188,7 @@ class JdbcListingStoreUnitTest {
         Listing l = listing(BIG + 1);
         jdbc.rows(row(l, false, false), row(listing(2), false, false));
         List<Listing> got = store().querySellerListings(BIG, 0, 20, d());
-        assertThat(got).containsExactly(l.withoutDescription(), listing(2).withoutDescription());
+        assertThat(got).containsExactly(withoutDescription(l), withoutDescription(listing(2)));
         assertHinted(jdbc.calls.get(0), ListingSql.querySellerListings(BIG, 0, 20));
     }
 

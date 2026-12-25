@@ -17,7 +17,7 @@ import javax.crypto.spec.SecretKeySpec;
  * <b>收到的原始 payload 字节</b>重算（不能「解析后重新序列化」：未知字段、字段顺序都会让重算的字节不同），通过之后才解析。
  *
  * <p>与基线的差异（§11 N5）：密钥任何运行模式都必填，构造时空密钥直接抛异常，没有「dev 空密钥跳过验签」的分支；
- * 密钥强度与「不得与 gate 密钥相同」见 {@link BattleSecretPolicy}。
+ * 密钥强度与「不得与别的信任域相同」见 {@link com.game.common.startup.ProductionGate}。
  *
  * <p>无状态，线程安全（每次调用新建 {@link javax.crypto.Mac}）。
  */

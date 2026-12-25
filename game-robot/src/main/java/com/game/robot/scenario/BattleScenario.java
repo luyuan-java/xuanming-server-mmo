@@ -55,11 +55,11 @@ import java.util.SplittableRandom;
  * <ol>
  *   <li>第 2 步 大厅上发战斗上行（149）→ gate 回带请求 id 的信封 1003（2026-10-15 起，原为推 23 {1003}）、不断连；</li>
  *   <li>第 3–10 步 PVE：建房受理 → 大厅先 177 后 143（O1 / R5）→ 凭票直连、握手应答是首帧（R1）、补拉 140 → 非法行动 1005 →
- *       合法行动当场结算、139 先于应答（R2）→ 同票重连顶替旧连接、旧连接不收帧（O7）→ 挂机翻转结算、2 s 节奏打到 150、FIN（O3 / O4 / R3），
+ *       合法行动先应答、随后 139（带三段计时）→ 同票重连顶替旧连接、旧连接不收帧（O7）→ 开挂机后每回合演完再停 3 s 就续打，直到 150、FIN（O3 / O4 / R3），
  *       大厅上没有 150（6.3 才有）→ 终局后旧票被名单拒绝；</li>
- *   <li>第 11、13–15 步 PVP：两人都交才结算、只一人交时 6 s 超时结算、视角裁剪（对手冷却清空、self_items 只给本人）→ 补签与开局票逐字节相同、
+ *   <li>第 11、13–15 步 PVP：两人都交才结算、只一人交时等收集阶段超时结算、视角裁剪（对手冷却清空、self_items 只给本人）→ 补签与开局票逐字节相同、
  *       非成员 1005 → 幂等建房不重推 → 销毁后参战者只见 FIN（O6）；</li>
- *   <li>第 12 步 强制平局：期限 8 s，6 s 一条 139，到期 150 DRAW（无奖励）后 FIN，之后再没有 139（O5）；</li>
+ *   <li>第 12 步 强制平局：期限 27 s，25 s 时一条 139，到期 150 DRAW（无奖励）后 FIN，之后再没有 139（O5）；</li>
  *   <li>第 16 步 观战：大厅 177（role = 2）→ 握手应答之后 161（O2）→ 每回合 158、收尾 166 FINISHED 后 FIN → 165 应答后 FIN 且没有 166（O8）
  *       → dev 清退推 166 REMOVED 后 FIN；</li>
  *   <li>第 17 步 game-battle 指标增长（建房 ok、握手 ok、直连推送）。</li>
@@ -77,11 +77,11 @@ public final class BattleScenario {
     private static final String NOT_IN_ROSTER = "battle not found or player not in this battle";
     /** 开局整场期限（远长于场景用时；房间收尾后由 dev 销毁或自然结束）。 */
     static final Duration LONG_DEADLINE = Duration.ofMinutes(5);
-    /** 强制平局用的短期限（§13.8 第 12 步）。 */
-    static final Duration SHORT_DEADLINE = Duration.ofSeconds(8);
-    /** 第一回合与手动回合的窗口（§4.4.1）。 */
-    static final long ROUND_MS = 6000;
-    /** 挂机打完一局的上限（两只怪、2 s 节奏，留足余量）。 */
+    /** 强制平局用的短期限（§13.8 第 12 步）：晚于第一回合到期。 */
+    static final Duration SHORT_DEADLINE = Duration.ofSeconds(27);
+    /** 收集指令阶段的上限（§4.4.1）；第 1 回合建房就开始，之后每回合前面另有上一回合的战斗与 3 s 停顿。 */
+    static final long ROUND_MS = SpectateSteps.ROUND_TIMEOUT_MS;
+    /** 挂机打完一局的上限（两只怪、每回合「出手次数 × 1.5 s + 3 s」，留足余量）。 */
     static final Duration AUTO_FINISH_TIMEOUT = Duration.ofSeconds(60);
     /** 等「不该有的帧」的静默窗口。 */
     static final Duration SILENCE = Duration.ofMillis(300);
@@ -220,7 +220,7 @@ public final class BattleScenario {
         report.check(start.getBattleId() == battleId && startState.getRoundIndex() == 1
                         && startState.getOutcome() == eBattleOutcome.BATTLE_OUTCOME_ONGOING
                         && startDeadline >= beforeCreate + ROUND_MS - 500 && startDeadline <= afterCreate + ROUND_MS + 500,
-                "第 4 步 143：round_index = 1、ONGOING、action_deadline_ms ≈ 建房时刻 + 6 s",
+                "第 4 步 143：round_index = 1、ONGOING、action_deadline_ms ≈ 建房时刻 + 25 s",
                 "round=" + startState.getRoundIndex() + " outcome=" + startState.getOutcome() + " deadline-建房=" + (startDeadline - beforeCreate)
                         + " ms", "battle-node-spec §4.4");
         report.check(monsters(startState).size() == 2 && startState.getPendingActorIdsList().equals(List.of(a.id()))
@@ -255,23 +255,22 @@ public final class BattleScenario {
         report.check(rejected.getErrorMessage().getId() == TIP_INVALID_PARAMETER, "第 6 步 Submit action_type = NONE → 应答体带 1005",
                 "tip=" + rejected.getErrorMessage().getId(), "battle-engine-spec §2.5");
 
-        // ---- 第 7 步：合法行动，当场结算 ----
+        // ---- 第 7 步：合法行动，指令齐了就开打 ----
         int beforeSubmit = first.mark();
-        long submitAt = System.currentTimeMillis();
         BattleFrame submitReply = first.call(ids.submitAction(), submit(battleId, attack(monsters.get(0))), requestTimeout);
-        Optional<BattleFrame> turn = first.await(beforeSubmit, f -> f.isPush(ids.turnResult()), Duration.ZERO);
+        Optional<BattleFrame> turn = first.await(beforeSubmit, f -> f.isPush(ids.turnResult()), requestTimeout);
         report.check(submitReply.isReply() && submitReply.content().getSerializedMessage().isEmpty() && turn.isPresent()
-                        && turn.get().index() < submitReply.index(),
-                "第 7 步 Submit ATTACK：单人房全员就绪当场结算，139 先于这条应答（R2），应答体 0 字节",
+                        && turn.get().index() > submitReply.index(),
+                "第 7 步 Submit ATTACK：单人房指令齐了就开打，应答先到、139 随后，应答体 0 字节",
                 first.labelsSince(beforeSubmit), "battle-node-spec §5.8 O3");
         if (turn.isPresent()) {
             TurnResultS2C t = turn.get().parse(TurnResultS2C.parser());
-            long next = t.getState().getActionDeadlineMs();
+            String times = BattleOrder.roundTimesProblem(t.getState());
             report.check(t.getBattleId() == battleId && t.getRoundIndex() == 1 && t.getState().getRoundIndex() == 2
-                            && t.getActionOrderCount() > 0 && next >= submitAt + ROUND_MS - 500 && next <= System.currentTimeMillis() + ROUND_MS + 500,
-                    "第 7 步 139：第 1 回合、action_order 非空、state 带新截止（≈ 结算时刻 + 6 s）",
+                            && t.getActionOrderCount() > 0 && times == null,
+                    "第 7 步 139：第 1 回合、action_order 非空、state 带三段计时（战斗 → 停 3 s → 收集 25 s）",
                     "round=" + t.getRoundIndex() + "→" + t.getState().getRoundIndex() + " action_order=" + t.getActionOrderCount()
-                            + " deadline-提交=" + (next - submitAt) + " ms", "battle-node-spec §4.4");
+                            + " 计时=" + (times == null ? "对" : times), "battle-node-spec §4.4");
         }
 
         // ---- 第 8 步：同票重连顶替 ----
@@ -289,7 +288,7 @@ public final class BattleScenario {
         second.request(ids.setAutoBattle(), SetAutoBattleRequest.newBuilder().setBattleId(battleId).setEnabled(true).build());
         List<BattleFrame> tail = second.untilClosed(autoMark, AUTO_FINISH_TIMEOUT);
         String problem = BattleOrder.autoTailProblem(tail, ids.turnResult(), ids.battleEnd(), ids.setAutoBattle());
-        report.check(problem == null, "第 9 步 挂机：翻转当场结算（139 先于 162 应答），之后约 2 s 一回合直到 150，1.5 s 内 FIN",
+        report.check(problem == null, "第 9 步 挂机：先到 162 的应答，之后每回合演完再停 3 s 就续打，直到 150，1.5 s 内 FIN",
                 problem == null ? BattleSupport.labels(tail).toString() : problem, "battle-node-spec §5.8 O3 / O4");
         Optional<BattleFrame> endFrame = tail.stream().filter(f -> f.isPush(ids.battleEnd())).findFirst();
         if (endFrame.isPresent()) {
@@ -331,7 +330,7 @@ public final class BattleScenario {
         b.awaitStart(markB, battleId);
         checkAssigned("第 11 步 B 的 177", ticketB, battleId, b.id(), deadline, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
 
-        // 第 14 / 15 步（补签、幂等建房）放到第 11 步的回合断言之后：第 1 回合的 6 s 计时从建房开始，
+        // 第 14 / 15 步（补签、幂等建房）放到第 11 步的回合断言之后：第 1 回合的计时从建房开始，
         // 把它们（含 2 s 的不重推观察窗）塞在前面会让「A 先交、B 再交都落在第 1 回合」的断言在慢机器上偶发失败（评审意见）
 
         // ---- 第 11 步：两人都交才结算 ----
@@ -354,25 +353,27 @@ public final class BattleScenario {
                 "battle-node-spec §4.4.2");
         int bSubmit = db.mark();
         BattleFrame bReply = db.call(ids.submitAction(), submit(battleId, attack(a.id())), requestTimeout);
-        Optional<BattleFrame> bTurn = db.await(bSubmit, f -> f.isPush(ids.turnResult()), Duration.ZERO);
+        Optional<BattleFrame> bTurn = db.await(bSubmit, f -> f.isPush(ids.turnResult()), requestTimeout);
         BattleFrame aTurn = da.awaitPush(aBefore, ids.turnResult(), requestTimeout);
-        report.check(bReply.isReply() && bTurn.isPresent() && bTurn.get().index() < bReply.index(),
-                "第 11 步 B 再交 → 全员就绪当场结算：两边各一条 139，B 的 139 先于 B 的应答（R2）",
+        report.check(bReply.isReply() && bTurn.isPresent() && bTurn.get().index() > bReply.index(),
+                "第 11 步 B 再交 → 指令齐了就开打：两边各一条 139，B 的应答先于 B 的 139",
                 "B " + db.labelsSince(bSubmit) + " / A " + da.labelsSince(aBefore), "battle-node-spec §5.8 O3");
         TurnResultS2C turn1 = aTurn.parse(TurnResultS2C.parser());
         report.check(turn1.getRoundIndex() == 1 && turn1.getState().getRoundIndex() == 2, "第 11 步 139 是第 1 回合，之后进第 2 回合",
                 "round=" + turn1.getRoundIndex() + "→" + turn1.getState().getRoundIndex(), "battle-node-spec §4.4.3");
 
-        // 只有 A 出手 → 约 6 s 后超时结算
+        // 只有 A 出手 → 演完、停 3 s，再等满 25 s 收集阶段才结算
         int aRound2 = da.mark();
         int bRound2 = db.mark();
         BattleFrame aReply2 = da.call(ids.submitAction(), submit(battleId, attack(b.id())), requestTimeout);
-        BattleFrame aTurn2 = da.awaitPush(aRound2, ids.turnResult(), Duration.ofMillis(ROUND_MS + 3000));
+        BattleFrame aTurn2 = da.awaitPush(aRound2, ids.turnResult(),
+                Duration.ofMillis(turn1.getState().getActionDeadlineMs() - System.currentTimeMillis() + 3000));
         BattleFrame bTurn2 = db.awaitPush(bRound2, ids.turnResult(), Duration.ofSeconds(2));
         long gap = BattleSupport.millisBetween(aTurn, aTurn2);
-        report.check(aReply2.isReply() && aTurn2.index() > aReply2.index() && gap >= ROUND_MS - 500 && bTurn2 != null,
-                "第 11 步 下一回合只有 A 出手：不当场结算，约 6 s 后超时结算（两边都收到 139，间隔 ≥ 5.5 s）",
-                "间隔 " + gap + " ms，A " + da.labelsSince(aRound2), "battle-node-spec §4.4.2");
+        long promisedGap = turn1.getState().getActionDeadlineMs() - turn1.getState().getServerTimeMs();
+        report.check(aReply2.isReply() && aTurn2.index() > aReply2.index() && gap >= promisedGap - BattleOrder.EARLY_SLACK_MS && bTurn2 != null,
+                "第 11 步 下一回合只有 A 出手：等到上一条 139 写明的截止才结算（两边都收到 139）",
+                "间隔 " + gap + " ms，写明的 " + promisedGap + " ms，A " + da.labelsSince(aRound2), "battle-node-spec §4.4.2");
 
         // 视角裁剪：A 的 140
         BattleStateS2C stateA = da.callParsed(ids.getBattleState(), GetBattleStateRequest.newBuilder().setBattleId(battleId).build(),
@@ -432,7 +433,7 @@ public final class BattleScenario {
         long deadline = t0 + SHORT_DEADLINE.toMillis();
         BattleAdminClient.CreateOutcome created = admin.create(BattleFixtures.pvp(battleId, deadline, BattleFixtures.tank(a.id(), "A", 0, 0),
                 BattleFixtures.tank(b.id(), "B", 1, 0)));
-        report.check(created.ok(), "第 12 步 dev 建 1V1 房，deadline_ms = now + 8 s", created.describe(), "battle-node-spec §4.5");
+        report.check(created.ok(), "第 12 步 dev 建 1V1 房，deadline_ms = now + 27 s", created.describe(), "battle-node-spec §4.5");
         report.note("强制平局 battle_id=" + BattleSupport.uid(battleId));
         BattleAssignedS2C ticketA = a.awaitAssigned(markA, battleId).parse(BattleAssignedS2C.parser());
         BattleAssignedS2C ticketB = b.awaitAssigned(markB, battleId).parse(BattleAssignedS2C.parser());
@@ -447,11 +448,11 @@ public final class BattleScenario {
 
         int aMark = da.mark();
         int bMark = db.mark();
-        BattleFrame turnA = da.awaitPush(aMark, ids.turnResult(), Duration.ofSeconds(9));
+        BattleFrame turnA = da.awaitPush(aMark, ids.turnResult(), Duration.ofMillis(ROUND_MS + 3000));
         long turnAt = System.currentTimeMillis();
         BattleFrame turnB = db.awaitPush(bMark, ids.turnResult(), Duration.ofSeconds(2));
         report.check(turnAt - t0 >= ROUND_MS - 500 && turnAt - t0 <= SHORT_DEADLINE.toMillis() - 100,
-                "第 12 步 没人出手：约 6 s 时窗口到期结算一条 139", "建房后 " + (turnAt - t0) + " ms", "battle-node-spec §5.8 O4");
+                "第 12 步 没人出手：约 25 s 时窗口到期结算一条 139", "建房后 " + (turnAt - t0) + " ms", "battle-node-spec §5.8 O4");
         List<BattleFrame> tailA = da.untilClosed(turnA.index() + 1, Duration.ofSeconds(5));
         List<BattleFrame> tailB = db.untilClosed(turnB.index() + 1, Duration.ofSeconds(3));
         long closedAt = System.currentTimeMillis();
@@ -468,9 +469,11 @@ public final class BattleScenario {
             }
             BattleEndS2C end = endFrame.get().parse(BattleEndS2C.parser());
             report.check(end.getOutcome() == eBattleOutcome.BATTLE_OUTCOME_DRAW && end.getSettlement().getOutcome() == eBattleOutcome.BATTLE_OUTCOME_DRAW
-                            && end.getSettlement().getExpGain() == 0 && end.getSettlement().getGoldGain() == 0,
+                            && end.getSettlement().getExpGain() == 0 && end.getSettlement().getGoldGain() == 0
+                            && end.getSettlement().getCurrencyGainsCount() == 0,
                     "第 12 步 150 DRAW，经验、金币为 0（player " + BattleSupport.uid(end.getSettlement().getPlayerId()) + "）",
-                    "outcome=" + end.getOutcome() + " exp=" + end.getSettlement().getExpGain() + " gold=" + end.getSettlement().getGoldGain(),
+                    "outcome=" + end.getOutcome() + " exp=" + end.getSettlement().getExpGain() + " gold=" + end.getSettlement().getGoldGain()
+                            + " 币种条目=" + end.getSettlement().getCurrencyGainsCount(),
                     "battle-node-spec §4.5");
         }
     }

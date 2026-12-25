@@ -1,6 +1,7 @@
 package com.game.scene.battle;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.player.store.state.BattleEconomyLedgerState;
 import com.game.player.store.state.ClientRequestLedgerState;
@@ -19,6 +20,7 @@ import com.game.scene.progression.BattleProgressionTables;
 import com.game.scene.testing.Contracts;
 import com.game.scene.world.ScenePlayer;
 import com.google.protobuf.UnknownFieldSet;
+import java.util.ArrayList;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -69,6 +71,44 @@ class BattleProgressionParityTest {
         assertThat(tables.weeklySilverRule().softCap()).isEqualTo(30000L);
         assertThat(tables.weeklySilverRule().diminishedRatePermyriad()).isEqualTo(2000);
         assertThat(tables.weeklySilverRule().hardCap()).isEqualTo(45000L);
+    }
+
+    /** 少一行奖励，结算不会报错，只是那种局白打；启动校验必须拦下来。 */
+    @Test
+    void validationRejectsAModeWithoutItsRewardRowAndAnUnknownOutcomeTier() {
+        BattleProgressionTables exported = BattleProgressionTables.from(BattleFixture.CONFIG);
+        var withoutSkillCloneLoss = new ArrayList<>(exported.rewardRows());
+        withoutSkillCloneLoss.removeIf(row -> row.matchMode() == MatchMode.MATCH_MODE_SKILL_CLONE_VALUE
+                && row.outcomeTier() == BattleProgressionRules.OUTCOME_TIER_QUALIFIED_NON_WIN);
+        assertThatThrownBy(() -> new BattleProgressionTables(exported.levelExpRows(), withoutSkillCloneLoss,
+                exported.weeklySilverRule()).validate())
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("match_mode=13 difficulty=0 outcome_tier=2");
+
+        var unknownTier = new ArrayList<>(exported.rewardRows());
+        unknownTier.add(new BattleProgressionRules.ModeRewardRow(MatchMode.MATCH_MODE_PVE_SOLO_VALUE, 0, 3, 1L, 0L));
+        assertThatThrownBy(() -> new BattleProgressionTables(exported.levelExpRows(), unknownTier,
+                exported.weeklySilverRule()).validate())
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("outcome_tier=3");
+    }
+
+    /** 万法同源（技能克隆）公共场与物法易势同一口径：胜局和达标负局都有经验、银两。 */
+    @Test
+    void skillCloneGrantsExpAndSilverLikePolarity() {
+        BattleFixture f = newProgressionFixture();
+        ScenePlayer player = enterAtLevel(f, 9, 1009L, 1);
+        BattleSettlementData win = baseSettlement(player, 7251L)
+                .setMatchMode(MatchMode.MATCH_MODE_SKILL_CLONE_VALUE)
+                .setUseFreePreset(true)
+                .build();
+        assertThat(f.settlements.apply(f.world, player, win).outcome()).isEqualTo(BattleSettlementService.Outcome.APPLIED);
+        assertThat(player.progression().totalExp()).isEqualTo(1300L);
+        assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(1000L);
+
+        BattleSettlementData loss = win.toBuilder().setBattleId(7252L)
+                .setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN).build();
+        assertThat(f.settlements.apply(f.world, player, loss).outcome()).isEqualTo(BattleSettlementService.Outcome.APPLIED);
+        assertThat(player.progression().totalExp()).isEqualTo(1300L + 800L);
+        assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(1000L + 500L);
     }
 
     private static ScenePlayer enterAtLevel(BattleFixture f, int sessionId, long playerId, int level) {

@@ -247,8 +247,6 @@ class GuildTipsTest {
         want.put(GuildTip.NAME_TAKEN, new Object[] {14010, "guild name taken"});
         want.put(GuildTip.ANNOUNCEMENT_TOO_LONG, new Object[] {14011, "announcement too long"});
         want.put(GuildTip.HOME_ZONE_UNKNOWN, new Object[] {14012, "home zone unknown"});
-        want.put(GuildTip.MERGE_FENCE_UNREADABLE, new Object[] {14013, "merge fence unreadable"});
-        want.put(GuildTip.ZONE_MERGING, new Object[] {14013, "zone merging"});
         want.put(GuildTip.TARGET_ID_ZERO, new Object[] {14014, "target player id is zero"});
         want.put(GuildTip.TARGET_NOT_MEMBER, new Object[] {14014, "target is not a member"});
         want.put(GuildTip.CANNOT_TARGET_SELF, new Object[] {14015, "cannot target self"});
@@ -289,7 +287,7 @@ class GuildTipsTest {
         want.put(GuildTip.EMBLEM_NOT_UNLOCKED, new Object[] {14078, "guild emblem not unlocked"});
         want.put(GuildTip.EMBLEM_PRICE_CHANGED, new Object[] {14079, "guild emblem price mismatch"});
         want.put(GuildTip.NOT_LEADER_EMBLEM, new Object[] {14005, "only leader can manage guild emblem"});
-        want.put(GuildTip.FEATURE_UNAVAILABLE, new Object[] {1006, "guild feature unavailable"});
+        want.put(GuildTip.EMBLEM_UNLOCK_PENDING, new Object[] {14026, "guild emblem unlock already pending"});
         // 客户端幂等键（mmorpg 05-economy.md 顶部「客户端幂等键」覆盖块；基线 economy_logic.go clientRequestMismatch 的原因串）
         want.put(GuildTip.CLIENT_REQUEST_CONFLICT, new Object[] {1005, "client_request_id reused with different parameters"});
         want.put(GuildTip.CLIENT_REQUEST_ORPHANED, new Object[] {1005, "client request record outlived its op"});
@@ -327,7 +325,6 @@ class GuildTipsTest {
         want.put(GuildReject.APPLICATION_NOT_FOUND, tip(GuildTip.APPLICATION_NOT_FOUND, MappingRepair.NONE));
         want.put(GuildReject.APPLICATION_LIMIT, tip(GuildTip.APPLICATION_LIMIT, MappingRepair.NONE));
         want.put(GuildReject.QUEUE_FULL, tip(GuildTip.APPLICATION_QUEUE_FULL, MappingRepair.NONE));
-        want.put(GuildReject.ZONE_MERGING, tip(GuildTip.ZONE_MERGING, MappingRepair.NONE));
         want.put(GuildReject.WRITE_CONFLICT, tip(GuildTip.WRITE_CONFLICT, MappingRepair.NONE));
         // 双存储互相矛盾 / 配表缺行：故障（信封 1003）
         want.put(GuildReject.LEADER_MISMATCH, new RejectReply.Fault("guild data or configuration is inconsistent"));
@@ -346,6 +343,7 @@ class GuildTipsTest {
         want.put(GuildReject.RENAME_SAME_NAME, tip(GuildTip.RENAME_SAME_NAME, MappingRepair.NONE));
         want.put(GuildReject.EMBLEM_ALREADY_UNLOCKED, tip(GuildTip.EMBLEM_ALREADY_UNLOCKED, MappingRepair.NONE));
         want.put(GuildReject.EMBLEM_NOT_UNLOCKED, tip(GuildTip.EMBLEM_NOT_UNLOCKED, MappingRepair.NONE));
+        want.put(GuildReject.EMBLEM_UNLOCK_PENDING, tip(GuildTip.EMBLEM_UNLOCK_PENDING, MappingRepair.NONE));
 
         assertThat(want.keySet()).as("每个 GuildReject 都要登记").isEqualTo(EnumSet.allOf(GuildReject.class));
         want.forEach((reject, reply) ->
@@ -365,7 +363,6 @@ class GuildTipsTest {
         assertThat(code(GuildReject.APPLICATION_LIMIT)).isEqualTo(GuildTips.APPLICATION_LIMIT);
         assertThat(code(GuildReject.QUEUE_FULL)).isEqualTo(GuildTips.APPLICATION_QUEUE_FULL);
         assertThat(code(GuildReject.WRITE_CONFLICT)).isEqualTo(GuildTips.BUSY_RETRY);
-        assertThat(code(GuildReject.ZONE_MERGING)).isEqualTo(GuildTips.ZONE_MERGING);
         assertThat(GuildTips.INCONSISTENT_REASON).isEqualTo("guild data or configuration is inconsistent");
         // 经济段码值（guild-economy-spec §3.0 的表）
         assertThat(code(GuildReject.LEVEL_TOO_LOW)).isEqualTo(GuildTips.SHOP_LEVEL_TOO_LOW).isEqualTo(14029);

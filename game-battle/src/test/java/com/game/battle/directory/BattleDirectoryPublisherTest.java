@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
- * battle 节点目录发布（battle-node-spec §7.10、§7.11）：条目字段与 {@code accepting = 准入闸 OPEN 且租约有效}、TTL 15 s、
+ * battle 节点目录发布（battle-node-spec §7.10、§7.11）：条目字段与 {@code accepting = 准入闸 OPEN、租约有效、直连没到九成}、TTL 15 s、
  * 停止后不再发布并删条目、租约丢失后不发布且只删仍属于本实例的条目、发布失败不抛。
  */
 class BattleDirectoryPublisherTest {
@@ -58,15 +58,15 @@ class BattleDirectoryPublisherTest {
             .build();
 
     private final RecordingDirectory directory = new RecordingDirectory();
-    private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(new Snapshot(true, true, false, 2, 5));
+    private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(new Snapshot(true, true, false, 2, 5, 100));
     private final BattleDirectoryPublisher publisher = new BattleDirectoryPublisher(directory, IDENTITY, snapshot::get);
 
     @Test
     void 条目带身份与可变部分_accepting是开闸且租约有效_TTL15秒() {
         assertThat(publisher.publishNow()).isTrue();
-        snapshot.set(new Snapshot(false, true, false, 1, 0));
+        snapshot.set(new Snapshot(false, true, false, 1, 0, 100));
         publisher.publishNow();
-        snapshot.set(new Snapshot(true, false, false, 0, 0));
+        snapshot.set(new Snapshot(true, false, false, 0, 0, 100));
         publisher.publishNow();
 
         BattleNodeInfo first = directory.published.get(0);
@@ -87,6 +87,15 @@ class BattleDirectoryPublisherTest {
     }
 
     @Test
+    void 直连数到上限的九成就不再接新对局_落回来又接() {
+        for (int connections : new int[] {89, 90, 100, 89}) {
+            snapshot.set(new Snapshot(true, true, false, 10, connections, 100));
+            assertThat(publisher.publishNow()).as("满员也照常进目录，只是标成不接").isTrue();
+        }
+        assertThat(directory.published).extracting(BattleNodeInfo::getAccepting).containsExactly(true, false, false, true);
+    }
+
+    @Test
     void 正常停止_删条目_之后不再发布() {
         publisher.publishNow();
         publisher.stop(true);
@@ -100,7 +109,7 @@ class BattleDirectoryPublisherTest {
 
     @Test
     void 租约已丢失_快照里看到就不发布() {
-        snapshot.set(new Snapshot(true, false, true, 1, 1));
+        snapshot.set(new Snapshot(true, false, true, 1, 1, 100));
         assertThat(publisher.publishNow()).isFalse();
         assertThat(directory.published).isEmpty();
     }

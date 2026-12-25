@@ -19,7 +19,6 @@ import com.game.api.proto.SelectTravelTargetResponse;
 import com.game.api.proto.ZoneRedirect;
 import com.game.common.token.GateTokenIssuer;
 import com.game.common.token.GateTokens;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.scenemanager.travel.TravelRouter;
 import com.game.scenemanager.travel.TravelRouting;
 import com.game.scenemanager.world.FakeWorldChannelStore;
@@ -397,7 +396,7 @@ class SceneDirectoryProviderTest {
     @Test
     void 真实现经提供方_业务拒绝走tip_计时记在选路的指标上() throws Exception {
         travel = new TravelRouter(new FakeWorldChannelStore(), zone -> List.of(), zone -> List.of(), WORLD,
-                ZoneMergeFence.OPEN, new GateTokenIssuer(GateTokens.ofUtf8("s"), Clock.systemUTC(), new SecureRandom()),
+                new GateTokenIssuer(GateTokens.ofUtf8("s"), Clock.systemUTC(), new SecureRandom()),
                 meters);
         SceneDirectoryProvider provider = provider(zone -> List.of());
 

@@ -66,6 +66,8 @@ class EquipQualityAndSkillCraftTest {
                                               Message req, Parser<T> parser) throws Exception {
         int messageId = Contracts.REGISTRY.requireId(service, method);
         long reqId = f.request(player, messageId, req);
+        // 点名宗师的请求与摊位列表先现读再派发，应答在读回之后
+        f.drain();
         MessageContent reply = f.pushes(player, messageId).stream()
                 .filter(m -> m.getId() == reqId)
                 .findFirst()
@@ -383,7 +385,7 @@ class EquipQualityAndSkillCraftTest {
                 GetSkillCraftingStateRequest.getDefaultInstance(), GetSkillCraftingStateResponse.parser());
         assertThat(st0.getErrorMessage().getId()).isZero();
         assertThat(st0.getState().getScrollsList()).hasSizeGreaterThanOrEqualTo(2);
-        assertThat(st0.getState().getCraftUnlockGateEnabled()).isFalse();
+        assertThat(st0.getState().getCraftUnlockGateEnabled()).isTrue();
 
         int regularSkill = f.skillCraftTables.scrollSkillIds(regularScroll.getId()).stream()
                 .filter(id -> (f.skillCraftTables.skill(id).getCasterMask() & 1) != 0)
@@ -439,8 +441,8 @@ class EquipQualityAndSkillCraftTest {
                         .build(), DismantleSkillBookResponse.parser());
         assertThat(dismantleRare.getErrorMessage().getId()).isEqualTo(skill_error.kSkillBookNotDismantlable_VALUE);
 
-        // 开启制书门槛：未研习书直接修习 regularSkill 回 kSkillCraftBookRequired (7019)
-        f.skillCraft.setCraftUnlockGateForTest(true);
+        // 默认已开启制书门槛：未研习书直接修习 regularSkill 回 kSkillCraftBookRequired (7019)
+        assertThat(f.skillCraft.isCraftUnlockGateEnabled()).isTrue();
         ScenePlayer realBefore = com.game.scene.world.WorldTestAccess.playerWithCatalog(
                 player.playerId(), player.classId(), 60,
                 BattleFixture.persistentState(player),
@@ -587,6 +589,7 @@ class EquipQualityAndSkillCraftTest {
         CommitEquipmentCraftResponse proxyInstall = call(f, buyer, BAG_SERVICE, "CommitEquipmentCraft",
                 CommitEquipmentCraftRequest.newBuilder()
                         .setClientRequestId(4002L)
+                        .setMaxProxyFeeGold(100L)
                         .setRulesFingerprint(rules.getRulesFingerprint())
                         .setExpectedForgeRevision(1L)
                         .setChoice(EquipmentCraftChoice.newBuilder()
@@ -604,7 +607,8 @@ class EquipQualityAndSkillCraftTest {
         assertThat(buyer.craft().forgeMasteryExp()).isEqualTo(buyerForgeExpBeforeProxy); // 代打不涨买家熟练度
         BagItem signedEquip = buyer.bags().bag(BagType.INVENTORY).item(baseEquip.getItemId());
         assertThat(signedEquip.equipment().getCrafterPlayerId()).isEqualTo(master.playerId());
-        assertThat(signedEquip.equipment().getCrafterName()).isNotEmpty();
+        assertThat(signedEquip.equipment().getCrafterName()).as("只存玩家名，雅号另存 ID").isEqualTo("玩家3001");
+        assertThat(signedEquip.equipment().getCrafterTitleId()).isZero();
 
         // 买家使用宗师代制常规技能书（触发宗师 10% 额外返 2 张绑定残页 + 宗师署名 + 80g 扣款 / 76g 净银两入出箱）
         SkillScrollCraftTable regularScroll = f.skillCraftTables.enabledScrolls().stream()
@@ -622,11 +626,13 @@ class EquipQualityAndSkillCraftTest {
                         .setTargetSkillTableId(targetSkill)
                         .setExpectedRevision(0L)
                         .setClientRequestId(4003L)
+                        .setMaxProxyFeeGold(80L)
                         .setProxyMasterPlayerId(master.playerId())
                         .build(), CraftSkillBookResponse.parser());
         assertThat(proxyBook.getErrorMessage().getId()).isZero();
         assertThat(proxyBook.getBonusFragmentsGranted()).isEqualTo(EquipCraftQualityRules.SCROLL_BONUS_FRAGMENTS_COUNT);
         assertThat(proxyBook.getCraftedBook().getCrafterPlayerId()).isEqualTo(master.playerId());
+        assertThat(proxyBook.getCraftedBook().getCrafterName()).isEqualTo("玩家3001");
         assertThat(buyer.craft().scrollMasteryExp()).isZero(); // 代制不涨买家制卷熟练度
         assertThat(buyer.wallet().balance(Wallet.GOLD))
                 .isEqualTo(buyerGold2 - regularScroll.getTargetedGoldCost() - 80L);
@@ -646,6 +652,8 @@ class EquipQualityAndSkillCraftTest {
         assertThat(f.sentOutboxMails).hasSize(2);
         assertThat(f.sentOutboxMails.get(0).getRecipientPlayerId()).isEqualTo(master.playerId());
         assertThat(f.sentOutboxMails.get(0).getAttachments().getCurrencies(0).getAmount()).isEqualTo(95L);
+        assertThat(f.sentOutboxMails.get(0).getTitle()).isEqualTo("@@i18n:201005");
+        assertThat(f.sentOutboxMails.get(0).getBody()).isEqualTo("@@i18n:201006|玩家3002");
         assertThat(f.sentOutboxMails.get(1).getRecipientPlayerId()).isEqualTo(master.playerId());
         assertThat(f.sentOutboxMails.get(1).getAttachments().getCurrencies(0).getAmount()).isEqualTo(76L);
         // 返还的 2 张悟道残页必须为绑定堆
@@ -664,6 +672,7 @@ class EquipQualityAndSkillCraftTest {
                         .setTargetSkillTableId(targetSkill)
                         .setExpectedRevision(1L)
                         .setClientRequestId(4004L)
+                        .setMaxProxyFeeGold(80L)
                         .setProxyMasterPlayerId(master.playerId())
                         .build(), CraftSkillBookResponse.parser());
         assertThat(afterClose.getErrorMessage().getId()).isEqualTo(equip_error.kEquipProxyMasterUnavailable_VALUE);
@@ -760,7 +769,7 @@ class EquipQualityAndSkillCraftTest {
                         EquipCraftQualityRules.INHERIT_TALISMAN_CONFIG_ID, 1L),
                 true, Reason.GM_GRANT, 0, "").tip()).isZero();
 
-        // 打造两件同部位同等级段武器：源武器(设为绑定 +5 / pity=3 / 含词条与宗师署名) 与 副套武器(纯可交易 +0)
+        // 打造两件同部位同等级段武器：源武器(可交易胚后来转绑，+5 / pity=3 / 含词条与宗师署名) 与 副套武器(纯可交易 +0)
         CommitEquipmentCraftResponse craftSrc = call(f, player, BAG_SERVICE, "CommitEquipmentCraft",
                 CommitEquipmentCraftRequest.newBuilder()
                         .setClientRequestId(6001L)
@@ -786,7 +795,7 @@ class EquipQualityAndSkillCraftTest {
         long altId = craftAlt.getItemId();
 
         BagItem srcItem = player.bags().bag(BagType.INVENTORY).item(srcId);
-        srcItem.setBound(true);
+        srcItem.bindExisting();
         srcItem.equipment(srcItem.equipment().toBuilder()
                 .setEnhanceLevel(5)
                 .setEnhancePityCount(3)
@@ -811,6 +820,7 @@ class EquipQualityAndSkillCraftTest {
         assertThat(inheritPreview.getPreview().getAvailable()).isTrue();
         assertThat(inheritPreview.getPreview().getWillBindItem()).isTrue();
         assertThat(inheritPreview.getPreview().getResult().getBound()).isTrue();
+        assertThat(inheritPreview.getPreview().getResult().getBoundFromTradable()).isTrue();
         assertThat(inheritPreview.getPreview().getResult().getEnhanceLevel()).isEqualTo(5);
 
         CommitEquipmentCraftResponse inheritResp = call(f, player, BAG_SERVICE, "CommitEquipmentCraft",
@@ -823,6 +833,7 @@ class EquipQualityAndSkillCraftTest {
         assertThat(inheritResp.getOutcome()).isEqualTo(CommitEquipmentCraftResponse.Outcome.APPLIED);
         BagItem altAfter = player.bags().bag(BagType.INVENTORY).item(altId);
         assertThat(altAfter.bound()).isTrue();
+        assertThat(altAfter.equipment().getBoundFromTradable()).isTrue();
         assertThat(altAfter.equipment().getEnhanceLevel()).isEqualTo(5);
         assertThat(altAfter.equipment().getEnhancePityCount()).isEqualTo(3);
         assertThat(player.craft().forgeMasteryExp()).isEqualTo(masteryBefore); // 继承不涨铸器熟练度
@@ -863,6 +874,7 @@ class EquipQualityAndSkillCraftTest {
         assertThat(unsealResp.getOutcome()).isEqualTo(CommitEquipmentCraftResponse.Outcome.APPLIED);
         BagItem srcAfter = player.bags().bag(BagType.INVENTORY).item(srcId);
         assertThat(srcAfter.bound()).isFalse();
+        assertThat(srcAfter.equipment().getBoundFromTradable()).isFalse();
         assertThat(srcAfter.equipment().getEnhanceLevel()).isZero();
         assertThat(srcAfter.equipment().getEnhancePityCount()).isZero();
         assertThat(srcAfter.equipment().getFixedAffixesCount()).isZero();
@@ -871,6 +883,60 @@ class EquipQualityAndSkillCraftTest {
         assertThat(player.craft().forgeMasteryExp()).isEqualTo(masteryBefore); // 解封不涨铸器熟练度
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipCraftQualityRules.UNSEAL_TALISMAN_CONFIG_ID)).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipCraftQualityRules.INHERIT_TALISMAN_CONFIG_ID)).isZero();
+    }
+
+    @Test
+    void 一出生就绑定的装备解不开_解得开的绑定装备升档只收流通银两() throws Exception {
+        BattleFixture f = new BattleFixture();
+        ScenePlayer player = f.enter(11, 2106L);
+        assertThat(f.attributes.gmSetLevel(player, 60)).isZero();
+        GetEquipmentCraftRulesResponse rules = call(f, player, BAG_SERVICE, "GetEquipmentCraftRules",
+                GetEquipmentCraftRulesRequest.getDefaultInstance(), GetEquipmentCraftRulesResponse.parser());
+        assertThat(f.bags.addItems(player, BagType.INVENTORY,
+                Map.of(EquipCraftQualityRules.UNSEAL_TALISMAN_CONFIG_ID, 1L), true, Reason.GM_GRANT, 0, "").tip()).isZero();
+        long bornBoundId = f.bags.addItems(player, BagType.INVENTORY, Map.of(3101, 1L), true, Reason.GM_GRANT, 0, "")
+                .written().getFirst().guids().getFirst();
+        long unsealableId = f.bags.addItems(player, BagType.INVENTORY, Map.of(3101, 1L), false, Reason.GM_GRANT, 0, "")
+                .written().getFirst().guids().getFirst();
+        player.bags().bag(BagType.INVENTORY).item(unsealableId).bindExisting();
+        assertThat(f.currency.add(player, Wallet.BOUND_GOLD, 1000L, Reason.GM_GRANT).ok()).isTrue();
+
+        for (long id : new long[] {bornBoundId, unsealableId}) {
+            PreviewEquipmentCraftResponse unseal = call(f, player, BAG_SERVICE, "PreviewEquipmentCraft",
+                    PreviewEquipmentCraftRequest.newBuilder().setChoice(EquipmentCraftChoice.newBuilder()
+                            .setOperation(EquipmentCraftChoice.Operation.UNSEAL_TO_TRADABLE).setItemId(id)).build(),
+                    PreviewEquipmentCraftResponse.parser());
+            assertThat(unseal.getErrorMessage().getId()).isEqualTo(id == bornBoundId ? 1005 : 0);
+        }
+
+        // 解封会清掉养成却留下档位，所以解得开的这件升档不收绑银：只有绑银时付不起。
+        EquipmentCraftChoice upgradeUnsealable = EquipmentCraftChoice.newBuilder()
+                .setOperation(EquipmentCraftChoice.Operation.UPGRADE_TIER).setItemId(unsealableId).setConfigId(3131).build();
+        PreviewEquipmentCraftResponse poor = call(f, player, BAG_SERVICE, "PreviewEquipmentCraft",
+                PreviewEquipmentCraftRequest.newBuilder().setChoice(upgradeUnsealable).build(),
+                PreviewEquipmentCraftResponse.parser());
+        assertThat(poor.getPreview().getAvailable()).isFalse();
+        assertThat(poor.getPreview().getUnavailableTip()).isEqualTo(equip_error.kEquipCraftGoldNotEnough_VALUE);
+        long fee = poor.getPreview().getGoldCost();
+
+        assertThat(f.currency.add(player, Wallet.GOLD, fee, Reason.GM_GRANT).ok()).isTrue();
+        CommitEquipmentCraftResponse paid = call(f, player, BAG_SERVICE, "CommitEquipmentCraft",
+                CommitEquipmentCraftRequest.newBuilder().setClientRequestId(6101L)
+                        .setRulesFingerprint(rules.getRulesFingerprint()).setExpectedForgeRevision(0L)
+                        .setChoice(upgradeUnsealable).build(), CommitEquipmentCraftResponse.parser());
+        assertThat(paid.getOutcome()).isEqualTo(CommitEquipmentCraftResponse.Outcome.APPLIED);
+        assertThat(player.wallet().balance(Wallet.GOLD)).isZero();
+        assertThat(player.wallet().balance(Wallet.BOUND_GOLD)).isEqualTo(1000L);
+        assertThat(player.bags().bag(BagType.INVENTORY).item(unsealableId).equipment().getBoundFromTradable()).isTrue();
+
+        // 一出生就绑定的那件永远变不回可交易，绑银照收。
+        CommitEquipmentCraftResponse bornBound = call(f, player, BAG_SERVICE, "CommitEquipmentCraft",
+                CommitEquipmentCraftRequest.newBuilder().setClientRequestId(6102L)
+                        .setRulesFingerprint(rules.getRulesFingerprint()).setExpectedForgeRevision(1L)
+                        .setChoice(upgradeUnsealable.toBuilder().setItemId(bornBoundId)).build(),
+                CommitEquipmentCraftResponse.parser());
+        assertThat(bornBound.getOutcome()).isEqualTo(CommitEquipmentCraftResponse.Outcome.APPLIED);
+        assertThat(player.wallet().balance(Wallet.BOUND_GOLD)).isEqualTo(1000L - fee);
     }
 
     @Test
@@ -931,6 +997,7 @@ class EquipQualityAndSkillCraftTest {
         CommitEquipmentCraftResponse proxyInstall = call(f, buyer, BAG_SERVICE, "CommitEquipmentCraft",
                 CommitEquipmentCraftRequest.newBuilder()
                         .setClientRequestId(7002L)
+                        .setMaxProxyFeeGold(100L)
                         .setRulesFingerprint(rules.getRulesFingerprint())
                         .setExpectedForgeRevision(1L)
                         .setChoice(EquipmentCraftChoice.newBuilder()
@@ -1129,6 +1196,7 @@ class EquipQualityAndSkillCraftTest {
         CommitEquipmentCraftResponse r1 = call(f, buyer, BAG_SERVICE, "CommitEquipmentCraft",
                 CommitEquipmentCraftRequest.newBuilder()
                         .setClientRequestId(8011L)
+                        .setMaxProxyFeeGold(100L)
                         .setRulesFingerprint(rules.getRulesFingerprint())
                         .setExpectedForgeRevision(forgeRev++)
                         .setChoice(EquipmentCraftChoice.newBuilder()
@@ -1147,6 +1215,7 @@ class EquipQualityAndSkillCraftTest {
                         .setTargetSkillTableId(rareSkillId)
                         .setExpectedRevision(0L)
                         .setClientRequestId(8012L)
+                        .setMaxProxyFeeGold(80L)
                         .setProxyMasterPlayerId(4101L)
                         .build(), CraftSkillBookResponse.parser());
         assertThat(rRare.getErrorMessage().getId()).isZero();
@@ -1156,6 +1225,7 @@ class EquipQualityAndSkillCraftTest {
         CommitEquipmentCraftResponse r2 = call(f, buyer, BAG_SERVICE, "CommitEquipmentCraft",
                 CommitEquipmentCraftRequest.newBuilder()
                         .setClientRequestId(8013L)
+                        .setMaxProxyFeeGold(100L)
                         .setRulesFingerprint(rules.getRulesFingerprint())
                         .setExpectedForgeRevision(forgeRev++)
                         .setChoice(EquipmentCraftChoice.newBuilder()
@@ -1170,6 +1240,7 @@ class EquipQualityAndSkillCraftTest {
         CommitEquipmentCraftResponse r3 = call(f, buyer, BAG_SERVICE, "CommitEquipmentCraft",
                 CommitEquipmentCraftRequest.newBuilder()
                         .setClientRequestId(8014L)
+                        .setMaxProxyFeeGold(100L)
                         .setRulesFingerprint(rules.getRulesFingerprint())
                         .setExpectedForgeRevision(forgeRev++)
                         .setChoice(EquipmentCraftChoice.newBuilder()
@@ -1268,6 +1339,11 @@ class EquipQualityAndSkillCraftTest {
 
             @Override
             public java.util.concurrent.CompletionStage<Void> removeAsync(long masterPlayerId) {
+                return java.util.concurrent.CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public java.util.concurrent.CompletionStage<byte[]> readAsync(long masterPlayerId) {
                 return java.util.concurrent.CompletableFuture.completedFuture(null);
             }
 

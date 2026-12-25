@@ -19,7 +19,7 @@ import java.util.concurrent.TimeoutException;
  * 回档前的战斗锁闸（data-ops-spec §4.2、§4.12、§13.3；批次 6.3 追加，对应基线回档对战斗中玩家回 1005，
  * {@code player_rollback_handler.cpp:68-80}）。
  *
- * <p><b>为什么夺权挡不住</b>：Java 断线即写回并释放归属，战斗在 game-battle 继续、结算可以在玩家离线时到达，所以 {@code ifOnline=reject}
+ * <p><b>为什么夺权挡不住</b>：断线保留（25 秒）到点就写回并释放归属，战斗在 game-battle 继续、结算可以在玩家离线时到达，所以 {@code ifOnline=reject}
  * 也能夺到「战斗锁仍在」的离线玩家；{@code kick} 走的顶号通路不看是否在战斗，在线战斗中的玩家同样被踢下线后夺到。战斗开局时已经拍下
  * 背包与属性，这时换掉存档，结算按账本扣药会「不足按 0」、属性被结算的终值整体覆盖——所以锁在就不写。
  *

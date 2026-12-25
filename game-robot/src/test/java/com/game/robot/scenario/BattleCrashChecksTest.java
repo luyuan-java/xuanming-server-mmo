@@ -3,6 +3,8 @@ package com.game.robot.scenario;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.proto.eBattleOutcome;
 import com.game.robot.CrashWindowOptions.Phase;
 import com.game.robot.CrashWindowOptions.Variant;
@@ -19,6 +21,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -42,14 +45,14 @@ class BattleCrashChecksTest {
         String text = armed(Variant.BATTLE_AFTER_STORE).encode();
 
         assertThat(text.lines().filter(line -> !line.startsWith("#"))).containsExactly(
-                "version=2",
+                "version=3",
                 "variant=battle-after-store",
                 "stage=armed",
                 "account=robot_java_bct1_a",
                 "player_id=9223372036854775809",
                 "battle_id=1760000000000007",
                 "gold_before=500",
-                "gold_gain=30",
+                "silver_gain=30",
                 "deadline_ms=1760000100000",
                 "breakpoint_at_ms=1760000050000",
                 "lobby_end_at_ms=0",
@@ -63,12 +66,13 @@ class BattleCrashChecksTest {
         State armed = armed(Variant.SCENE_AFTER_150);
         assertThat(State.decode(armed.encode())).isEqualTo(armed);
 
-        State observed = armed(Variant.BATTLE_AFTER_STORE).observed(DEADLINE + GRACE + 1_500, Landing.RESCUED.wire());
+        State observed = armed(Variant.BATTLE_AFTER_STORE).observed(DEADLINE + GRACE + 1_500, Landing.RESCUED.wire(), 600);
         State back = State.decode(observed.encode());
         assertThat(back).isEqualTo(observed);
         assertThat(back.stage()).isEqualTo(Stage.OBSERVED);
         assertThat(back.outcome()).isEqualTo("rescued");
         assertThat(back.lobbyEndAtMs()).isEqualTo(DEADLINE + GRACE + 1_500);
+        assertThat(back.silverGain()).as("断点处记的是结算里明写的银两，看完 rescue 换成大厅 150 实际入账的数").isEqualTo(600);
         assertThat(back.playerId()).as("uint64 不丢高位").isEqualTo(BIG);
         assertThat(back.breakpointAtMs()).as("断点时刻不随观察改写").isEqualTo(armed.breakpointAtMs());
     }
@@ -82,22 +86,22 @@ class BattleCrashChecksTest {
 
         assertThat(state.account()).isEqualTo("dev=x_a");
         assertThat(state.variant()).isEqualTo(Variant.SCENE_AFTER_150);
-        assertThat(state.goldGain()).isEqualTo(30);
+        assertThat(state.silverGain()).isEqualTo(30);
     }
 
     @Test
     void 状态文件_缺键_坏数字_不认识的版本与枚举都拒读_消息指明是哪一项() {
         String good = armed(Variant.SCENE_AFTER_150).encode();
 
-        assertThatThrownBy(() -> State.decode(good.replace("gold_gain=30\n", ""))).isInstanceOf(RobotException.class).hasMessageContaining("gold_gain");
-        assertThatThrownBy(() -> State.decode(good.replace("gold_gain=30", "gold_gain=x"))).hasMessageContaining("gold_gain");
+        assertThatThrownBy(() -> State.decode(good.replace("silver_gain=30\n", ""))).isInstanceOf(RobotException.class).hasMessageContaining("silver_gain");
+        assertThatThrownBy(() -> State.decode(good.replace("silver_gain=30", "silver_gain=x"))).hasMessageContaining("silver_gain");
         assertThatThrownBy(() -> State.decode(good.replace("gold_before=500", "gold_before=-1"))).hasMessageContaining("gold_before");
         assertThatThrownBy(() -> State.decode(good.replace("player_id=9223372036854775809", "player_id=-5"))).hasMessageContaining("player_id");
         assertThatThrownBy(() -> State.decode(good.replace("battle_id=1760000000000007", "battle_id=0"))).hasMessageContaining("battle_id");
-        assertThatThrownBy(() -> State.decode(good.replace("version=2", "version=3"))).hasMessageContaining("version=3");
-        // 判定版本 1 的 robot（写断点不看胜负与 gold_gain）留下的文件：本版拒读，arm 与 verify 混用新旧两个包时停在 state 步
-        assertThatThrownBy(() -> State.decode(good.replace("version=2", "version=1"))).isInstanceOf(RobotException.class)
-                .hasMessageContaining("version=1").hasMessageContaining("只认 2");
+        assertThatThrownBy(() -> State.decode(good.replace("version=3", "version=4"))).hasMessageContaining("version=4");
+        // 旧判定版本的 robot 留下的文件：本版拒读，arm 与 verify 混用新旧两个包时停在 state 步
+        assertThatThrownBy(() -> State.decode(good.replace("version=3", "version=2"))).isInstanceOf(RobotException.class)
+                .hasMessageContaining("version=2").hasMessageContaining("只认 3");
         assertThatThrownBy(() -> State.decode(good.replace("variant=scene-after-150", "variant=none"))).hasMessageContaining("variant");
         assertThatThrownBy(() -> State.decode(good.replace("variant=scene-after-150", "variant=gate-after-x"))).hasMessageContaining("gate-after-x");
         assertThatThrownBy(() -> State.decode(good.replace("stage=armed", "stage=ARMED"))).hasMessageContaining("stage");
@@ -130,7 +134,7 @@ class BattleCrashChecksTest {
         }
         assertThat(BattleCrashChecks.read(file)).isEqualTo(armed);
 
-        State observed = armed.observed(DEADLINE + GRACE + 2_000, "rescued");
+        State observed = armed.observed(DEADLINE + GRACE + 2_000, "rescued", 600);
         BattleCrashChecks.write(file, observed);
         assertThat(BattleCrashChecks.read(file)).isEqualTo(observed);
     }
@@ -147,33 +151,33 @@ class BattleCrashChecksTest {
         BattleCrashChecks.delete(file);
     }
 
-    // ------------------------------------------------------------------ 见证量：打赢且 gold_gain > 0 才能写断点
+    // ------------------------------------------------------------------ 见证量：打赢且 silver_gain > 0 才能写断点
 
     @Test
-    void 见证量_只有打赢且gold_gain大于0的一局才见证得了恰好一次() {
+    void 见证量_只有打赢且silver_gain大于0的一局才见证得了恰好一次() {
         assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 30)).isNull();
         assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1)).isNull();
-        // 打赢但本人阵亡 / 怪没有金币奖励：引擎不结金币
-        assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0)).contains("gold_gain=0").contains("见证不了")
+        // 打赢但本人阵亡 / 奖励档里没有银两：引擎不结金币
+        assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0)).contains("silver_gain=0").contains("见证不了")
                 .doesNotContain("没有打赢");
         assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, 0)).contains("没有打赢")
-                .contains("outcome=BATTLE_OUTCOME_SIDE_B_WIN").contains("gold_gain=0");
+                .contains("outcome=BATTLE_OUTCOME_SIDE_B_WIN").contains("silver_gain=0");
         assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_DRAW, 0)).contains("没有打赢").contains("outcome=BATTLE_OUTCOME_DRAW");
         assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_ONGOING, 0)).contains("没有打赢");
         assertThat(BattleCrashChecks.witnessProblem(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, 30)).as("没打赢却带金币：不当成合格的一局").contains("没有打赢");
 
         assertThat(BattleCrashChecks.goldWitnessProblem(1)).isNull();
-        assertThat(BattleCrashChecks.goldWitnessProblem(0)).startsWith("gold_gain=0：").contains("整笔丢失");
-        assertThat(BattleCrashChecks.goldWitnessProblem(-1)).startsWith("gold_gain=-1：");
+        assertThat(BattleCrashChecks.goldWitnessProblem(0)).startsWith("silver_gain=0：").contains("整笔丢失");
+        assertThat(BattleCrashChecks.goldWitnessProblem(-1)).startsWith("silver_gain=-1：");
     }
 
     @Test
-    void 见证量_gold_gain为0时整笔丢失与已落盘的现象相同_大于0才分得开() {
-        // scene 重启后重登：0 条 150、金币没变。gold_gain = 0 → 两条判据都「通过」，结论却可能是整笔丢失
+    void 见证量_silver_gain为0时整笔丢失与已落盘的现象相同_大于0才分得开() {
+        // scene 重启后重登：0 条 150、金币没变。silver_gain = 0 → 两条判据都「通过」，结论却可能是整笔丢失
         assertThat(BattleCrashChecks.replayOf(0)).isEqualTo(Replay.DURABLE);
         assertThat(BattleCrashChecks.goldProblem(500, 0, 500)).isNull();
         assertThat(BattleCrashChecks.goldWitnessProblem(0)).as("所以这样的一局在写断点之前、读状态文件时都被拒绝").isNotNull();
-        // gold_gain > 0：同样的现象被金币判据报成「没有到账」
+        // silver_gain > 0：同样的现象被金币判据报成「没有到账」
         assertThat(BattleCrashChecks.goldProblem(500, 30, 500)).contains("没有到账");
     }
 
@@ -191,7 +195,7 @@ class BattleCrashChecksTest {
         for (Variant variant : new Variant[] {Variant.SCENE_AFTER_150, Variant.BATTLE_AFTER_STORE}) {
             assertThatThrownBy(() -> BattleCrashChecks.write(file, BattleCrashChecks.armedAt(variant, "robot_java_bct1_a", BIG,
                     1_760_000_000_000_007L, 500, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0, DEADLINE, 1_760_000_050_000L, 0)))
-                    .isInstanceOf(RobotException.class).hasMessageContaining("不写断点").hasMessageContaining("gold_gain=0");
+                    .isInstanceOf(RobotException.class).hasMessageContaining("不写断点").hasMessageContaining("silver_gain=0");
             assertThatThrownBy(() -> BattleCrashChecks.write(file, BattleCrashChecks.armedAt(variant, "robot_java_bct1_a", BIG,
                     1_760_000_000_000_007L, 500, eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, 0, DEADLINE, 1_760_000_050_000L, 0)))
                     .isInstanceOf(RobotException.class).hasMessageContaining("不写断点").hasMessageContaining("没有打赢");
@@ -219,8 +223,8 @@ class BattleCrashChecksTest {
         assertThat(BattleCrashChecks.goldProblem(500, 30, 500)).contains("没有到账").contains("500 → 500");
         assertThat(BattleCrashChecks.goldProblem(500, 30, 560)).contains("到账两次");
         assertThat(BattleCrashChecks.goldProblem(500, 30, 545)).contains("期望 530").doesNotContain("到账两次");
-        assertThat(BattleCrashChecks.goldProblem(500, 0, 500)).as("gold_gain = 0：不变就是符合").isNull();
-        assertThat(BattleCrashChecks.goldProblem(500, 0, 501)).as("gold_gain = 0 时不能报成没到账 / 到账两次").contains("期望 500")
+        assertThat(BattleCrashChecks.goldProblem(500, 0, 500)).as("silver_gain = 0：不变就是符合").isNull();
+        assertThat(BattleCrashChecks.goldProblem(500, 0, 501)).as("silver_gain = 0 时不能报成没到账 / 到账两次").contains("期望 500")
                 .doesNotContain("没有到账").doesNotContain("到账两次");
     }
 
@@ -275,10 +279,10 @@ class BattleCrashChecksTest {
     }
 
     @Test
-    void 窗口是否撑开_三样证据缺一不可_gold_gain为0撑不开() {
+    void 窗口是否撑开_三样证据缺一不可_silver_gain为0撑不开() {
         assertThat(BattleCrashChecks.holdProblem(1, 1, false, 30)).isNull();
         assertThat(BattleCrashChecks.holdProblem(3, 2, false, 30)).as("别的局也在落库、被延后：≥ 1 即可").isNull();
-        assertThat(BattleCrashChecks.holdProblem(1, 1, false, 0)).contains("gold_gain=0");
+        assertThat(BattleCrashChecks.holdProblem(1, 1, false, 0)).contains("silver_gain=0");
         assertThat(BattleCrashChecks.holdProblem(1, 1, true, 30)).contains("大厅已经收到 150");
         assertThat(BattleCrashChecks.holdProblem(0, 1, false, 30)).contains("stored").contains("没有落库");
         assertThat(BattleCrashChecks.holdProblem(1, 0, false, 30)).contains("deferred");
@@ -310,23 +314,27 @@ class BattleCrashChecksTest {
         assertThat(BattleCrashChecks.summaryLine(false, Variant.BATTLE_AFTER_STORE, Phase.VERIFY, 7, "", List.of())).endsWith("step=?");
     }
 
-    // ------------------------------------------------------------------ 前提：同步来的配置表
+    // ------------------------------------------------------------------ 前提：同步来的配置表与随包的奖励档
 
     @Test
-    void 同步来的表里Dungeon1的怪有金币奖励_封金币才撑得开battle_after_store的窗口() {
+    void 缺省奖励档里有银两_封金币才撑得开battle_after_store的窗口() throws Exception {
         Path dir = Files.isDirectory(Path.of("../config-data/tables")) ? Path.of("../config-data/tables") : Path.of("config-data/tables");
-        ConfigTables tables = ConfigTables.load(dir);
-        DungeonTable dungeon = tables.dungeon().find(BattleSettleScenario.DUNGEON_1).orElseThrow();
+        DungeonTable dungeon = ConfigTables.load(dir).dungeon().find(BattleSettleScenario.DUNGEON_1).orElseThrow();
+        assertThat(dungeon.getMonsterList()).contains(BattleSettleScenario.MONSTER_1);
 
-        long gold = 0;
-        for (int monsterId : dungeon.getMonsterList()) {
-            if (monsterId != 0) {
-                gold += tables.monster().find(monsterId).orElseThrow().getGoldReward();
+        String rewards = "game-battle/src/main/resources/battle_rewards.json";
+        Path file = Files.isRegularFile(Path.of("..", rewards)) ? Path.of("..", rewards) : Path.of(rewards);
+        Assumptions.assumeTrue(Files.isRegularFile(file), "找不到 " + rewards + "（单独构建 game-robot）");
+        // Dungeon 1 没有自己的档，用缺省档（battle_config_id = 0）。没有银两时 scene 的金币先行那一步不会失败，结算不会被延后
+        long silver = 0;
+        for (JsonNode profile : new ObjectMapper().readTree(Files.readString(file, StandardCharsets.UTF_8)).path("profiles")) {
+            assertThat(profile.path("battle_config_id").asInt()).as("Dungeon 1 单独配了奖励档就改读那一档").isNotEqualTo(BattleSettleScenario.DUNGEON_1);
+            if (profile.path("battle_config_id").asInt() == 0 && profile.path("strategy_key").asText().isEmpty()) {
+                for (JsonNode currency : profile.path("currencies")) {
+                    silver += currency.path("currency_type").asInt() == BattleSettleScenario.GOLD ? currency.path("amount").asLong() : 0;
+                }
             }
         }
-
-        // gold_gain = 击败的怪的 gold_reward 之和（TurnBattleEngine）；为 0 时 scene 的金币先行那一步不会失败，结算不会被延后
-        assertThat(dungeon.getMonsterList()).contains(BattleSettleScenario.MONSTER_1);
-        assertThat(gold).isPositive();
+        assertThat(silver).isPositive();
     }
 }

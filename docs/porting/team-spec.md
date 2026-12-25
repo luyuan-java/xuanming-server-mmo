@@ -2,17 +2,28 @@
 
 ## 2026-10-21 全球 SQL 权威增补（覆盖下文旧 Redis 事实源与自然过期语义）
 
-本轮用户已授权两版服务器、客户端及全部必要范围。生产 `TeamStore(DataSource)` 以同一 TiDB 事务域的记录为唯一真相，现有 `mutate/readFree/readMembers/commitMatchLock/endMatch` 接口隐藏 SQL 锁序、原身份验证、版本 CAS、限额与重放。旧 Redis 构造只用于原脚本契约夹具，生产配置不装配它，也不在 SQL 故障时回退。Redis presence 仍供在线显示与惰性规则使用，读取失败为 UNKNOWN；它不授予成员关系或账号权限。
+本轮用户已授权两版服务器、客户端及全部必要范围。生产 `TeamStore(DataSource)` 以同一 TiDB 事务域的记录为唯一真相，现有 `mutate/readFree/readMembers/commitMatchLock/endMatch` 接口隐藏 SQL 锁序、原身份验证、版本 CAS、限额与重放。**旧 Redis 实现（四类键、七段 Lua、索引自愈）连同它的用例夹具 2026-12-25 已删，`TeamStore` 只有 SQL 这一种构造**；下文凡是讲 Redis 键、脚本、自愈、锁自然过期、退票、停机标志的段落，写的是主仓与 Java 早先的做法，留作对照，Java 现状以本节、§5.5 与 `docs/design/architecture.md` §4.16 为准。Redis presence 仍供在线显示与惰性规则使用，读取失败为 UNKNOWN；它不授予成员关系或账号权限。
 
 `TeamTables` 经既有 pbmysql 登记七表，定义来自自有 `team_record.proto`：`team_authority` 保存完整 PB、严格递增版本、SQL 投影和解散墓碑；`team_member_authority` 保存每角色唯一归属及永不删除的 epoch 墓碑；`team_invite_authority` 和 `team_application_authority` 是同事务的私有同意索引；`team_action` 保存原角色、方法、请求 UUID、摘要和冻结结果；`team_launch` 保存不可变开局；`team_launch_role` 记录每个原角色的在途开局。完整名单最多 5、每队申请/邀请各 10、每目标未过期邀请最多 10。版本与 epoch 耗尽拒绝，解散不删除版本行。
 
 所有客户端 CRUD 保留 `SessionContext` 的原账号和 owner revision。写请求使用主契约稳定 `request_id`；同 UUID 换方法、原文或账号修订均拒绝，连接序号不充当业务意图。预读有界参与者后，先按 uint64 升序锁全部 player(P)，核发起原会话及旧成员原件，再锁 Team、成员/同意索引、请求或 launch。版本或参与者变化退回事务外重读，拿到 Team 锁后不得补 P。加入者的申请/邀请保存正规 TeamConsentOriginal（发起人与接收人原账号修订），在同 P 下核验双方，不能用当前目录给旧邀请补权。包括已离队的原发起人/接收人也纳入有界锁集合；最多 46 个不同角色。角色冻结、删除和导入在同 P 下拒绝非零成员关系、未终结 launch role、双方有效申请/邀请；缺表、NULL、未知状态拒绝。
+
+**保留期（2026-12-25）**：每次提交把队伍的到期时刻续到 24 小时后，读队伍时剩不到 12 小时也续；到期由 `TeamMaintenance` 解散（见下一节）。`team_action`（写入即终态）与已结束 / 作废的 `team_launch` 满 30 天删，后者连同它的 `team_launch_role` 与 `match_global_direct_intent` 里的点名意图在一个事务里删。成员索引（epoch 只增）与解散墓碑仍永久保留。
 
 开局在锁名单的同一事务保存主契约 `TeamLaunchOriginal` 的确定字节：原 actor、锁提交版本、token、完整 Start 请求、显式 roster_order、各成员原账号修订和固定 ticket、原预检 zones、预算及 SQL 时刻。固定 ticket 由原 UUID 与角色号确定；重启恢复必须复用这些原件。`launch_request_id` 非空时不会因 TTL 或读取旧快照换队长/名单；TTL 只约束传输和工作预算。恢复器每轮读取最多 32 项，按 updated_ms/request_id 公平轮转，单项失败保留原件。
 
 `MatchTeamBattle` 把正规原件带入 `TeamTicketsRequest.launch_original`，Match 必须在同 P → Team → launch → direct → tickets → formation 顺序核原字节与当前名单。全球补位以不可拆分队伍为一个有界 unit，按人数桶选择并精确装箱；不能把队员逐个送入单排队列。此接缝由 Match 域实现，不能用直接开关代替其完整实现。Team 清锁还会直接核同 SQL 域的原 UUID、原 actor、原 Start payload 与真实 formation 4/5；负答、未知、TTL、进程退出均没有释放权限。
 
 场景跟随与跨区在队判定经 `TeamMembershipReader(DataSource, executor)` 从 SQL 同快照读永久索引与投影，并交给有界存储线程；旧 Redis 投影、缓存丢失或历史导入不能改变成员关系。SQL 索引与原件不一致时拒绝，不按孤儿缓存自愈删除永久关系。生产 Druid 每个物理连接复用 `StrongTiDbConnectionPolicy`，启动核同域 player 和 Match 所需列，未满足即拒启。
+
+### 闲置解散与回执清理（2026-12-25，同 mmorpg `internal/team/sql_recovery.go`、`logic/request_receipt_purge.go`）
+
+- **到期判据**：`team_authority.idle_expires_ms`（SQL 时钟毫秒）。索引 `(tombstone, idle_expires_ms, team_id)` 让后台只读到期的那几行。到期列是 0 的行写在加列之前，年龄未知，先补成「现在 + 24 小时」，不当成已到期。
+- **解散**：每秒一页 16 支、一轮预算 3 秒，游标跨轮保留，一支锁不上不挡后面的。锁序同业务写（先全员、再队伍），锁内重新核版本、到期与开战锁；刚续过期、正在开战、名册刚变过的都放过，下一轮再看。
+- **通知**：和队长亲手解散走同一条路：全员收到 DISBANDED 快照、场景刷新跟随关系、语音权限收回、落地摘要递增；操作者是 0（系统）。
+- **回执清理**：每分钟一轮，每类最多 20 批，每批自己 3 秒预算。没到终态的、时间列是 0 的多久都不删。30 天远长于客户端重放同一个请求号的 7 天（本机时钟被拨回时最多 14 天）；要改短先核对那一头。
+- **多副本**：两件事都按 64 片分工（分工成员表在 Redis，拿不到时各副本都做全量）。分工只省重复劳动，不承担正确性：同一行被两个副本撞上也只生效一次。
+- **观测**：`game_team_maintenance_failures_total{task}` 是失败次数；循环多久没跑完一轮看 `game_loop_last_completed_epoch_seconds{service="team"}`。
 
 新增 `TeamSqlAuthorityTiDbTest` 源码覆盖永久墓碑、原身份/ABA/冻结、UUID 重放、私有邀请、上限、开局未知与终局证明、全员反向并发及场景 SQL 读取；这些是未执行的测试源码。按本批限制未生成、未构建、未运行测试或进程，静态检查不等于运行证据。
 
@@ -38,7 +49,7 @@
 >
 > **与 pbmysql 的关系**：
 > - 用户要的「pbmysql 的 Java 版」已经由 game-pbmysql 在批次 4.0 完成（`docs/porting/roadmap.md:57`）。
-> - 组队的权威数据全部在 Redis，没有 MySQL 表，所以不适用阶段 4「proto 形状的 MySQL 表接 pbmysql」的约定（`docs/porting/roadmap.md:50-53`）。
+> - （写作时）组队的权威数据全部在 Redis，没有 MySQL 表。2026-10-21 起改为全局库的七张表，经 pbmysql 登记（`TeamTables`），见文首。
 > - game-team 只读 `game.player`（展示资料与 home zone）。这张表不归 game-team 所有，仍由 MyBatis 侧维护（`docs/design/architecture.md:161`）。
 
 ---
@@ -308,6 +319,7 @@
      - 修复移出成员时同步从 roster 去掉（`rules.go:286-288`）。
    - **锁期间仍然允许**：申请、邀请、拒绝申请、拒绝邀请、惰性转让队长（这几处都没有 `locked()` 检查，`rules.go:458-485`、`:494-501`、`:526-565`、`:570-576`；`team-system.md:1622`）。
    - **锁自然过期后三个字段不会自动清空**，等下一次加锁覆盖或 Release 清空（`rules.go:382-384`）。过期锁不挡名单变更（`rules_test.go:171` `TestExpiredLockAllowsRosterChange`）。
+   - （现状，两版相同）带开战原件的锁没有自然过期：只有匹配落库的终局能清它，见 §5.5。
 9. **zone**。
    - 队伍 zone 等于建队者的 zone。
    - 成员 zone 在入队时取申请记录或邀请记录里存的 zone（`rules.go:522`、`:600`）。
@@ -548,7 +560,7 @@ Store 本身无可变状态，可以并发共享；正确性全靠 ver CAS 与 L
 | ReadFree | 3 次 | `ErrUnstableRead`，服务层回 4029 |
 | ReadMembers | 3 次 | `ErrMembersChanged`，放弃这次推送 |
 | StartTeamMatch 整轮 | 3 轮，且受请求 ctx 约束（`service.go:350`） | 4029 |
-| EndMatch | 单调时钟截止 = 锁时长 + 3.2 s（2026-10-12 前为固定 110 s）；每轮 2 s；退避 50 ms → 1 s，±20% | `EndMatchDeadline`，锁靠自然过期 |
+| EndMatch | 单调时钟截止 = 锁时长 + 3.2 s（2026-10-12 前为固定 110 s）；每轮 2 s；退避 50 ms → 1 s，±20% | `EndMatchDeadline`（Java：锁与原件留给后台恢复，§5.5） |
 | 推送 + scene 信号 | 每批 3 s，独立 ctx（`notify.go:76`） | 剩余收件人记 error |
 | home zone | 1500 ms，嵌在请求 ctx 内（`homezone.go:31-33`、`:60-61`） | 4030 |
 
@@ -563,7 +575,9 @@ Store 本身无可变状态，可以并发共享；正确性全靠 ver CAS 与 L
 | 索引指向本队、记录里却没有我 | LeaveTeam 提交 L=[caller]，把索引置 0 | `rules.go:607-613` |
 | 整队空闲 24 h 过期 | 不做提交。读路径回报 epoch=nowMs，客户端会接受这份空视图 | `scripts.go:134-139` |
 
-离线队员不会被自动移出，一直留在队里，直到被踢或者队伍空闲 24 h 过期；也没有后台扫描器（`team-system.md:811-816`）。
+离线队员不会被自动移出，一直留在队里，直到被踢或者队伍空闲 24 h 过期（`team-system.md:811-816`）。
+
+> 上面两处「过期」说的是旧 Redis 实现：键自己消失、没有提交也没有后台扫描。现在的 SQL 权威两版都由后台按到期时刻解散，见文首「闲置解散与回执清理」。
 
 ### 1.10 时钟规则
 
@@ -642,7 +656,7 @@ Store 本身无可变状态，可以并发共享；正确性全靠 ver CAS 与 L
 
 **判定顺序**
 1. caller 已是本队成员，或 `CallerTeamId≠0` → 4003
-2. `zoneCheck(CallerZone)`：zone=0 → 4019；`!AllowCrossZone && zone≠rec.zone_id` → 4020（:446-456）
+2. `zoneCheck(CallerZone)`：zone=0 → 4019；`!AllowCrossZone` 且两边合服之后的最终区不同 → 4020（:457-470，见 §6.7「home zone」）
 3. 满员 → 4002
 
 **写入**
@@ -821,7 +835,7 @@ Store 本身无可变状态，可以并发共享；正确性全靠 ver CAS 与 L
   1. rec 为 nil → 4013
   2. `caller==0` 或 caller 不是队长 → 4018
   3. 锁有效 → 4023
-- **`CheckMatchTeamSize`**（`rules.go:317-325`）：`required==0` → 4027；`|members| > required` → 4028。人数少于 required 允许开战。
+- **`CheckMatchTeamSize`**（`rules.go:317-325`）：`required==0` → 4027；`|members| > required` → 4028。人数少于 required 允许开战。Java 由 game-match 预检回这两个码（`MatchTeamServiceImpl`），game-team 只核 `target_team_size` 与 PVP 组队人数。
 - **`MatchRoster`**（`rules.go:329-342`）：队长在前（前提是队长在成员里），其余按 join_seq 升序。
 - **`LockMatch`**（`rules.go:350-368`）：
   1. 先跑 `CheckMatchStart`；
@@ -1458,23 +1472,23 @@ Java 现状：
 
 开战锁三字段在 Java 记录里照常保留，名单规则里的 `locked()` 判断照写。6.4 只需补端口、`CommitMatchLock`、EndMatch 和补偿。
 
-### 5.5 6.4 要补齐的清单（已补齐，2026-10-08）
+### 5.5 6.4 要补齐的清单（已补齐，2026-10-08；2026-12-25 按「开战原件落库」改写）
 
 原清单五条都已落地；设计与跨进程契约的正文在 `docs/porting/match-spec.md` §7.3–§7.6，这里只记 game-team 一侧的现状（以代码为准）。
 
 **1. 开战端口：`BattleStarter` 的五个方法 → game-match 的四方法 Dubbo 接口**
 
 - 跨进程接口 `com.game.api.MatchTeamService`（game-api，group `match`，game-match 提供），消息在 `game/api/match_control.proto`。基线的 `TeamSizeFor` + `MatchLockTTLSeconds` + `TicketBlocked` 合成一次 `checkTeamMatch`
-  （人数检查 + 逐成员预检 + 回开战锁时长），`CreateMatchedTickets` → `createTeamTickets`，`RunGather` → `runTeamGather`，另加一个基线没有的 `releaseTeamTickets`（跨进程后建票的回包可能丢失，要能按票号回滚）。
-- game-team 一侧的端口 `match.TeamBattlePort`（四个方法，与上面一一对应）：
-  - `checkTeamMatch(configId, roster, deadline) → Check(code, param, zones, lockTtlSeconds)`：`code` 已翻译成 team 段 tip（0 / 4027 / 4028 / 4024 / 4025 / 4026 / 4030）；
-  - `createTeamTickets(configId, teamId, roster, zones, ticketIds, deadline) → Created | Failed(playerId) | Unknown(why)`：票号由 game-team 每人生成一个 UUID；
-  - `releaseTeamTickets(ticketIds, deadline) → boolean`：只用于建票结果不明、且还没发出 gather 的情形；
+  （人数检查 + 逐成员预检 + 回开战锁时长），`CreateMatchedTickets` → `createTeamTickets`，`RunGather` → `runTeamGather`，另有 `queryTeamMatchIntent` 按请求号查匹配落库的意图。
+- game-team 一侧的端口 `match.TeamBattlePort`：
+  - `checkTeamMatch(matchMode, configId, roster, targetTeamSize, deadline) → Check(code, param, zones, lockTtlSeconds)`：`code` 已翻译成 team 段 tip（0 / 4027 / 4028 / 4024 / 4025 / 4026 / 4030）；
+  - `createDurableTickets(configId, teamId, roster, zones, ticketIds, 会话, 原请求, 开战原件, deadline) → Queued | Created | Unknown(why)`：票号由请求号与角色号推出，重放不变；
+  - `queryIntent(会话, 请求号, 原请求, deadline) → TeamMatchIntent`：匹配此刻办到哪一步；
   - `runTeamGather(configId, teamId, roster, ticketIds, lockTtlSeconds) → CompletionStage<Gather(ok, outcome, battleId)>`：长挂调用，不阻塞 worker。
-  前三个阻塞且从不抛（调不通、超出预算、应答缺字段都折成返回值里的「故障 / 结果不明」）。
+  预检与建票阻塞且从不抛（调不通、超出预算、应答缺字段都折成返回值里的「故障 / 没得到确认」）；查意图失败抛异常，调用方回 4030。
 - 生产实现 `match.MatchTeamBattle`（Dubbo 客户端）；占位实现 `NoTeamBattle` 已删。引用的装配在 `TeamDubboConfiguration`：`group = match`、`retries = 0`（Dubbo 缺省的 failover 会重发建票与 gather）、`check = false`
   （game-match 不在时本进程照常启动，211 回 4030）、直连 `game.dubbo.match-url`（缺省 `tri://127.0.0.1:20888`，nacos profile 置空走注册中心）。
-- **调用纪律**：前三个方法每跳的调用级超时 = min(3000 ms, 剩余请求预算)，**同一个值**经附件 `game-budget-ms` 带给 game-match 作它的本地截止（带整请求的剩余预算时，迟到的建票会在本端已判「结果不明」并回滚之后照常写票）；
+- **调用纪律**：前三个方法每跳的调用级超时 = min(3000 ms, 剩余请求预算)，**同一个值**经附件 `game-budget-ms` 带给 game-match 作它的本地截止；
   剩余预算 ≤ 0 时不发。`runTeamGather` 的调用级超时 = `lock_ttl_seconds × 1000`，不带预算附件，另加晚 2 s 的本地兜底。应答枚举的 `UNSPECIFIED`、不认识的值、空应答、future 异常完成一律按传输失败；
   `checkTeamMatch` 回 OK 时还要校验 zones 覆盖名单、锁时长在 [1, 110] 秒（契约上限 `MatchBudgets.MAX_TEAM_LOCK_SECONDS`）。
 
@@ -1486,32 +1500,29 @@ Java 现状：
 - 映射：`DUNGEON_NOT_OPEN → 4027`、`SIZE_EXCEEDED → 4028`、`MEMBER_OFFLINE → 4024[pid]`、`MEMBER_IN_BATTLE → 4025[pid]`、`MEMBER_NOT_READY → 4026[pid]`；`INTERNAL`、调不通、超出请求预算、应答不可信 → 4030。
   一律带本轮 S_READ 的同源视图。组队人数的配置（`pve-team-size-by-config-id`）在 game-match，game-team 不配。
 
-**3. 开战锁：钉版本提交与「提交结果未知」的补偿**
+**3. 开战锁与开战原件**
 
-- `TeamStore.commitMatchLock`（钉本轮 S_READ 的版本，`expire = snap.nowMs + lock_ttl_seconds × 1000`）。提交报错 → 后台按 token 清锁（`releaseLockInBackground`）、回 4030；
-  未提交 → 重来之前按 token 同步确认一轮（`settleUnconfirmedLock`，Redisson 会重发同一段 EVAL，「未提交」也可能已经落锁）再整轮重来；最多 3 轮（`MATCH_START_ROUNDS`），耗尽回 4029 + 自由读。
-- 建票（加锁之后）：`Failed(pid)` → 回 4026[pid]（自由读），后台清锁，全员 MATCH_FAILED 带同一 tip（计 `ticket_failed`）；`Unknown` → 回 4030，后台先退票（独立 3 s 预算）再清锁，全员 MATCH_FAILED 不带 tip（计 `internal`）。
-- 加锁之前的拒绝用本轮 S_READ 的同源视图；加锁之后的失败用自由读，请求预算已用完时不带视图。
+- `TeamStore.commitMatchLock` 在一个事务里写三样：队伍记录里的锁（token、名单、`launch_request_id`）、开战原件 `team_launch`（原请求、发起人账号与归属版本、名单顺序、固定票号、各人原始区、锁时长）、每人的占用 `team_launch_role`。
+  版本钉在本轮读到的那一版：变了就不写，整轮重来（重新读、重排名单、重新预检），最多 3 轮（`MATCH_START_ROUNDS`），耗尽回 4029 + 自由读。提交报错时结果未知 → 回 4030，**不去清锁**：真提交了的话原件在库里，同号重试或后台恢复会接着办。
+- 建票（加锁之后）只有两种结局：得到确认（已建成 / 已进排队池）→ 回加锁那次提交的视图；没得到确认（调不通、`EXPIRED`、`UNSPECIFIED`、不认识的值）→ 回 4030，锁与原件留着，**不退票、不推失败**。
+- 同一请求号再来一次（客户端重试，或 `TeamLaunchRecovery` 每秒一轮的重放）沿原件接着办：匹配还没认下的再建一次票；已成局或在排队的只回现状并带意图；有终局的清锁、回结果；没成局就关掉的回 4029 带意图；
+  原件属于角色过户前主人的回参数无效带意图（`state = 6`）；请求内容与原件不同的回参数无效。
 
-**4. EndMatch 与收尾**
+**4. 清锁与收尾**
 
-- `TeamStore.endMatch`：单调截止由锁时长推出（`TeamStore.endMatchDeadlineMs` = 锁时长 + 2 s + 1.2 s；2026-10-12 前为固定 110 s 的 `MatchBudgets.TEAM_END_MATCH_DEADLINE_SECONDS`，已改名 `MAX_TEAM_LOCK_SECONDS`、只作锁时长的契约上限）、每轮 2 s 的独立预算、50 ms 起翻倍到 1 s 的退避加 ±20% 抖动；终止原因 `EndMatchStop`（`RELEASED / RECORD_MISSING / TOKEN_MISMATCH / LOCK_EXPIRED / DEADLINE`，
-  另有 Java 独有的 `INTERRUPTED`：停机时等不完的清锁被中断即停，锁靠自然过期）。
-- `TeamService.finishMatch`：清锁提交成功 → 按提交推全员（含发起人）MATCH_ENDED / MATCH_FAILED；没有提交（锁已被清 / 重新加锁 / 自然过期 / 截止）→ 仍尽力给当前队员推一次当前视图与结果原因（`TeamPushes.publishMatchView` → `pushMatchView`），保证客户端不停在 STARTING。
-- 收尾都在新增的有界线程池 `team-match-end` 上跑（`game.team.match-end-threads = 4`、`game.team.match-end-queue-capacity = 1024`，启动校验必须为正）；一次收尾最坏阻塞锁时长 + 3.2 s（5 人 104.2 s，契约上限的锁 113.2 s；2026-10-12 前为 110 s）；队列满时放弃这次收尾并记 ERROR，锁靠自然过期。
-  关闭次序：请求池 → 收尾池 → 推送池，各等 10 s。gather 的回调在 Dubbo 的线程上只做定性、计数与投递。
-- **gather 结果不明**（game-match 中途退出、网络分区、调用超时）：计 `gather_unknown`，按失败收尾（推 MATCH_FAILED），**不退票**——gather 可能仍在跑，票据由它收尾或按 matched TTL 自愈。
-- **本进程优雅停机时**（`TeamShutdown`：`ContextClosedEvent` 监听器，次序排在 Dubbo 的监听器之前，置一个停机标志）：之后才异常完成的 gather 结果只计 `gather_unknown`、记 WARN，不清锁、不推 MATCH_FAILED，
-  锁靠自然过期（最长 101 s）——与进程崩溃一致（§5.2）。正常到达的结果在停机中照常收尾。
+- **清锁只认匹配落库的终局**：`TeamStore.releaseMatchLockOnce` 在锁住队伍的事务里核对匹配的意图与成局记录，已建房 → MATCH_ENDED，已中止 → MATCH_FAILED，排队时被撤 → MATCH_QUEUE_CANCELED（带是谁、为什么）；没有终局就一个字不写。锁不会自然过期。
+- `TeamStore.endMatch` 是它的退避循环：截止 = 锁时长 + 3.2 s，每轮 2 s 的独立预算，50 ms 起翻倍到 1 s、±20% 抖动；停止原因 `EndMatchStop` 为 `RELEASED / RECORD_MISSING / TOKEN_MISMATCH / DEADLINE / INTERRUPTED`（没有终局与到点都是 `DEADLINE`，停机打断退避是 `INTERRUPTED`）。
+- gather 结束（不管它回什么、有没有异常）就在有界线程池 `team-match-end` 上跑一次 `endMatch`（`game.team.match-end-threads = 4`、`match-end-queue-capacity = 1024`，启动校验必须为正）：gather 的回话只进日志，成没成看库。
+  没清成的（没有终局、数据库故障、停机、队列满）都留给 `TeamLaunchRecovery`，不另推一次「当前视图」，也不需要停机标志。关闭次序：请求池 → 收尾池 → 推送池，各等 10 s。
 
 **5. `in_battle` 与跟随的战斗守卫**：批次 6.3 已做（视图的 `in_battle` 与 scene 组队跟随的战斗守卫，见 §6.7、§6.10 第 5 条与 D10）；整队开战预检的 4025 随 6.4 由 game-match 给出（上面第 2 点）。
 
-**客户端可见的推送**（§2.5 的 Reason / Actor 与 §4.4 的收件人表不变）：除发起人外的成员收 MATCH_STARTED；gather 成功后全员（含发起人）收 MATCH_ENDED；失败收 MATCH_FAILED——建票失败带 tip 4026[pid]，gather 失败与结果不明不带 tip。
+**客户端可见的推送**（§2.5 的 Reason / Actor 与 §4.4 的收件人表不变）：除发起人外的成员收 MATCH_STARTED；清锁提交之后全员（含发起人）收 MATCH_ENDED / MATCH_FAILED；进排队池时全员收 MATCH_QUEUED，被撤出队列收 MATCH_QUEUE_CANCELED（因为某个成员不满足的带那个人的 tip）。
 
-**指标**：`game_team_matches_total{outcome}` 在原有的 rejected / internal / unknown_code 之外新增 `success / gather_failed / ticket_failed / gather_unknown`，一次 211 恰好计一次；线程池标准指标 `executor_*` 新增 `name=team-match-end`。
+**指标**：`game_team_matches_total{outcome}`：同步拒绝按 tip 计 `rejected / internal / unknown_code`；已受理的在清锁那次提交时按结局计 `success / gather_failed / queue_canceled`，一局恰好一次，不管是谁清的；建票没得到确认的不计；线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 
-**测试与 robot**：`TeamServiceTest`（用例在 `TeamMatchScenarios`，内存后端）与 `TeamMatchRedisIntegrationTest`（同一批用例跑真 Redis）、`MatchTeamBattleTest`、`MatchTeamBattleLoopbackTest`（真 Triple 回环）、`TeamDubboConfigurationTest`、
-`TeamBudgetConstraintTest`、`TeamConfigurationTest`、`TeamStoreTest` / `TeamStoreIntegrationTest` 里开战锁与 EndMatch 的用例。robot `team` 场景的开战段（拒绝码 4018 / 4027 / 4026[B]、S7、S8）见 match-spec §15.5。
+**测试与 robot**：`TeamMatchTest`（预检到清锁）、`TeamDurableIntentTest`（重放、排队、过户）、`TeamServiceTest`、`TeamPushesTest`、`TeamDispatcherTest` 都跑在 H2 内存数据库上，走的就是生产那套 SQL；真库行为由 `TeamSqlAuthorityTiDbTest` 覆盖（要连 TiDB）。
+跨进程一段是 `MatchTeamBattleTest`、`MatchTeamBattleLoopbackTest`（真 Triple 回环），装配与预算是 `TeamDubboConfigurationTest`、`TeamConfigurationTest`、`TeamBudgetConstraintTest`。robot `team` 场景的开战段（拒绝码 4018 / 4027 / 4026[B]、S7、S8）见 match-spec §15.5。
 残余风险与遗留登记在 match-spec 文末的实现记录里（game-team 一段）。
 
 ---
@@ -1529,13 +1540,13 @@ Java 现状：
 | 派发 | `dispatch/TeamDispatcher` + `TeamWorkerPool`（固定线程 + 有界队列 + AbortPolicy） | `FriendDispatcher.java:93-126`、`:138-194`；`FriendWorkerPool.java:23-38` |
 | 预算 | `Deadline`（受理时刻 + 3500 ms）。建议把 `com.game.friend.support.Deadline` 抽到 game-common，team 是第二个用户 | `game-friend/.../support/Deadline.java:12-58` |
 | 规则 | `rules/TeamRules`：纯函数，输入 `(Op, TeamRecord, nowMs, Map<Long,SessionState>, RuleConfig)`，输出 `Decision`。不读墙钟。用领域对象 + `XxxService` 命名，不用 ECS 风格 | `rules.go`；`architecture.md:436-437` |
-| 存储 | `store/TeamStore` 接口 + `RedissonTeamStore`（七段 Lua，`evalAsync`）；Mutate 循环、修复、自由读照 §1.7 | `store.go`；`scripts.go` |
+| 存储 | `store/TeamStore` + `store/SqlTeamAuthority`（全局库七张表，见文首）；提交循环与自由读的语义照 §1.7，没有自愈 | 主仓 `store.go`、`sql_store.go` |
 | 视图 | `view/TeamViews`：纯函数，三个同源入口 | `view.go` |
 | 在线 / 资料 | `presence/TeamSessions`（规则用的四态，§6.6）、`presence/TeamDisplay`（展示缓存，§6.7） | `presence.go` |
 | 推送 | `push/TeamPushes`：包一层 `PlayerPushes`，按批串行 | `game-discovery/.../presence/PlayerPushes.java:56-108` |
 | 发号 | `id/TeamIds`：`Snowflake` + `NodeIdLease`，新增 `NodeTypes.TEAM="team"`，作用域 0（全服） | `NodeTypes.java:8-24`；`PlayerIdGenerator.java:14-32`；`SceneNode.java:480-491` |
 | 指标 | `metrics/TeamMetrics`（§7） | `FriendMetrics` |
-| 开战端口 | `match/TeamBattlePort`；4.3 实现为 `NoTeamBattle`，`teamSizeFor → 0`。**6.4 起**是四个方法的端口，生产实现 `match/MatchTeamBattle`（调 game-match 的 `MatchTeamService`），装配在 `TeamDubboConfiguration`；另有停机标志 `TeamShutdown` 与收尾池 `team-match-end` | §5.4、§5.5 |
+| 开战端口 | `match/TeamBattlePort`；4.3 实现为 `NoTeamBattle`，`teamSizeFor → 0`。**6.4 起**是四个方法的端口，生产实现 `match/MatchTeamBattle`（调 game-match 的 `MatchTeamService`），装配在 `TeamDubboConfiguration`；另有收尾池 `team-match-end` 与后台恢复 `TeamLaunchRecovery` | §5.4、§5.5 |
 | scene 侧 | game-discovery 新增 `team/TeamMembershipReader`（只读）；game-scene 新增 `team/TeamFollow` | §6.10 |
 
 ### 6.2 gate 接入（照 friend / chat）
@@ -1595,7 +1606,7 @@ Java 现状：
   - 执行器拒绝时整批放弃，按 `kind` 记 error 并打日志。
   - **不能用 `pushToPlayers` 批量推**：每个收件人的视图不同（epoch 不同、只给队长的列表不同）。
 
-### 6.5 Redis 键与 Lua 的落地
+### 6.5 Redis 键与 Lua 的落地（2026-10-21 起生产不用，2026-12-25 连同夹具删除；以下是当时的设计）
 
 - **键**：在 `RedisKeys` 新增 `teamRecord(tid)` / `teamInfo(tid)` / `teamPlayer(pid)` / `teamInvite(pid)`，形如 `game:{team}:rec:<tid>`（§1.3，D2）。
   - hash 字段名 `ver / pb / tid / epoch` 不变。
@@ -1678,6 +1689,11 @@ Java 的 `game:presence:{id}` 只表示「此刻在游戏里」，TTL 60 s，gat
 - 取 `player.zone_id`，即建角时 login 所在的 zone（`game-player-store/src/main/resources/db/game-player-schema.sql:14`；`game-login/.../CreatePlayerHandler.java:262`）。
 - 查不到行或 `zone_id=0` → 4019；SQL 出错或预算用完 → 4030。
 - 查询超时取 `min(1500 ms, 剩余预算)`。每次最多查 2 个 id。
+- **不停服合服**（2026-12-25，对齐 `go/match/internal/team` 与 `authority/team_home.go`）：队伍、成员、申请、邀请和开战原件里记的一律是**原始区**，合服不改写它们。
+  - 事务外的预读（`PlayerHomeZones`）给的是最终区，只用来早点回 4019 / 4030；提交事务把操作里的区换成锁住的 `player.zone_id`（`Op.withHomeZones`）再交给规则。
+  - 同区判定两边都解析到最终区，映射是 `MergedZoneCache` 的一份快照（`RuleConfig.zones`，一次提交只取一次）。撤销合服后，合服期间留下的申请与邀请按各自的原始区重新算，不会再造出跨区成员。
+  - 整队开战那一刻再复核一次全员同区（4020）：撤销合服会留下跨区的队伍，按业务拒绝，名册和开战锁都不动；进了队列或成了局的不重判。
+  - 给客户端的 `zone_id`（队伍、成员、申请人、被邀请人、收到的邀请）都是最终区。
 
 ### 6.8 推送（替代 Kafka gate-cmd，D6）
 
@@ -1704,16 +1720,13 @@ Java 的 `game:presence:{id}` 只表示「此刻在游戏里」，TTL 60 s，gat
 **Java 现状**
 - 场景节点都是主世界，没有战斗。
 - 同节点换场景是**同步**的：`ClientRequestHandler.java:233` 调 `SceneWorld.switchScene`，后者在 `SceneWorld.java:445-461`；目标与当前相同时直接返回（:447-449）。
-- 断线即移出内存，不复用实例（`roadmap.md:44`）。
+- 断线即移出内存，不复用实例（`roadmap.md:44`；2026-11-27 起先保留 25 秒，月卡有效的转离线托管，重连仍不复用实例）。
 - 场景状态只在逻辑线程读写，Redis 的结果投递回逻辑线程（`AGENTS.md` §3）。
 
 **设计（D7、D8、D9）**
-1. **读者**：game-discovery 的 `TeamMembershipReader.readAsync(pid)`。用一段只读 Lua，一次往返原子读出：
-   - `HMGET game:{team}:player:<pid> tid epoch`；
-   - tid≠0 时再 `GET game:{team}:info:<tid>`；
-   - 返回 `{tid, info 字节或 nil}`。
-   - 这比基线的两跳少一跳，而且同源。两个键同在 `{team}` 槽。
-   - 不需要 `EXISTS rec`：Java 不缓存 TeamId，「投影缺失」和「无队」的处理一样，都是不跟随。
+1. **读者**：game-discovery 的 `TeamMembershipReader.readAsync(pid)`，在有界的存储线程上用一次 SQL 快照读成员行与队伍投影，不查 Redis：
+   - 没有成员行 = 从没进过队；`team_id = 0` = 已离队、保留 epoch；在队时带投影 `TeamInfo`；
+   - 成员行指向已解散或不存在的队伍、投影解不开、投影里没有这个人 → 异常完成，调用方按读失败处理，不当成无队。
 2. **钩子**：`SceneWorld` 注入 `TeamFollow`，缺省 `NONE`（照 `PlayerLocations.NONE` 的写法，`SceneWorld.java:140-150`）。在两处 `enterScene` 之后调用 `onEnteredScene(player)`：
    - 进场：`SceneWorld.java:366-368`；
    - 换场景：`SceneWorld.java:458-459`。
@@ -1738,7 +1751,7 @@ Java 的 `game:presence:{id}` 只表示「此刻在游戏里」，TTL 60 s，gat
    - 归属交接在途：5.2 前不存在。
    - 换图在途：同步换图，不存在。（批次 5.2 起这两条对应 Java 的跨节点换图在途：`SceneWorld.switchInFlight` 为真不跟随，计 `team_follow{switching}`，见 scene-handoff-spec §5.5；
      6.3 起判定经这个入口而不是直接看 `switchPhase`，过了期限的 RESOLVING 槽在这次判定里就地作废、不再挡。）
-   - 会话不活：断线即移出，不存在。
+   - 会话不活：断线保留里的人换不了场景，离线托管的可以（`TeamFollowService`，规则见 `docs/design/afk-follow-ws-and-clockcheck.md` §7）。
 6. **不做的部分**：
    - 不发、不收 `PlayerTeamRefreshEvent`（事件号 48 在 Java 不用）。
    - 不做 kTeammate AOI 优先级：Java 的 `ViewIndex` 表满时不挤人（`game-scene/.../world/ViewIndex.java:15-25`）。
@@ -1747,6 +1760,12 @@ Java 的 `game:presence:{id}` 只表示「此刻在游戏里」，TTL 60 s，gat
      每次 226 现读，不缓存队伍号。代码已集成、全量单测通过，切片未验证，见 zone-travel-spec §5.5 与 PARITY「跨 zone 传送（226）与重定向（124）」行。）
 7. **涌现行为**：§4.8 的第 1–4 条自然成立。被跟随者换图也会触发钩子，但它已经和队长同场景，所以什么都不做，不会循环。
 8. **指标**：`game_scene_team_follow_total{result=followed / same_scene / not_in_team / projection_missing / not_member / leader_not_on_node / stale / read_error}`，启动即注册。
+
+> **2026-12-25 更新**（上面第 4、5、8 条已经扩充，现行规则以此为准）：
+> - 到了同一场景由服务器带着走，整套流程、数值和指标见 [afk-follow-ws-and-clockcheck.md §8](../design/afk-follow-ws-and-clockcheck.md)；
+> - 队长在同 zone 的别的节点上时会跟过去：读他的位置记录，请 scene-manager 选那个场景；
+> - 换图在途只有冻结之后才算「正在离开」，队长还在选目标时队形不散；
+> - 指标除 `game_scene_team_follow_total` 外，还有 `game_scene_team_follow_attached_total{placement}` 与 `game_scene_team_follow_events_total{event,reason}`。
 
 ### 6.11 配置项（`game.team.*`）
 
@@ -1792,14 +1811,16 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 |---|---|---|---|
 | `game_team_requests_seconds` | Timer | method = `ClientPlayerTeam.<方法>` / unrouted；result = ok / business_error / internal_error（tip==4030）/ overloaded / bad_request / unauthenticated / forbidden / unsupported | `team_rpc_total` |
 | `game_team_commit_retries_total` | Counter | op | `team_commit_retry_total` |
-| `game_team_heals_total` | Counter | kind = orphan_index / index_mismatch | `team_heal_total` |
-| `game_team_pushes_total` | Counter | kind = snapshot / invite / event / members_changed；outcome = ok / offline / error / skipped | `team_push_total` |
-| `game_team_matches_total` | Counter | outcome（4.3 只会出现 rejected） | `team_match_total` |
+| `game_team_pushes_total` | Counter | kind = snapshot / invite / event；outcome = ok / offline / error | `team_push_total` |
+| `game_team_matches_total` | Counter | outcome = rejected / internal / unknown_code / success / gather_failed / queue_canceled（§5.5） | `team_match_total` |
+| `game_team_scene_refreshes_total` | Counter | outcome = ok / no_location / error（基线的 no_node、empty_uuid 归 error） | `team_scene_refresh_total` |
 | `game_team_cross_zone_allowed` | Gauge | — | `team_cross_zone_allowed` |
 | `game_scene_team_follow_total` | Counter | result（§6.10） | 基线只有 `metric=team_follow_skipped` 日志行 |
+| `game_scene_team_follow_attached_total` | Counter | placement = snap / walk / teleport | `scene_team_follow_attached_total` |
+| `game_scene_team_follow_events_total` | Counter | event、reason（取值见 [跟随流程 §8.6](../design/afk-follow-ws-and-clockcheck.md)） | `scene_team_follow_events_total` |
 | `executor_*{name="team-worker"}`、`{name="team-push"}` | 线程池 | — | — |
 
-- `team_scene_refresh_total` **不移植**，因为没有 scene 信号（D7）。
+- 自愈随 Redis 实现删除，`team_heal_total` 没有对应（主仓也已去掉）。
 - Java 拿不到 Tip 表的 fault 列，所以 internal_error 的判据写死为 tip==4030，并用测试钉住。
 
 ---
@@ -1836,7 +1857,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 18. **StartTeamMatch 里 Committed 也占用一轮**：惰性转让加两次过期清理，最坏会耗尽 3 轮，回 4029（`service.go:350-359`）。
 19. **建票失败的回包视图可能仍是 STARTING**（`service.go:476-480`），客户端靠随后到达的 MATCH_FAILED 收敛。
 20. **锁期间惰性转让照常发生**：Refresh / Release 会做，LockMatch 不做。队长可能在 STARTING 期间变更，但 roster 不变。
-21. **离线队员不会被自动移出**；队伍只在空闲 24 h 后过期，没有后台扫描器（`team-system.md:811-816`）。
+21. **离线队员不会被自动移出**；队伍只在空闲 24 h 后散掉：旧 Redis 实现靠键过期，现在的 SQL 权威由后台解散（文首「闲置解散与回执清理」）。
 22. **多实例 AllowCrossZone 取值不一致**时，结果依实例而定（`team-system.md:1434` 的 J-13a），用 gauge 观察。
 
 ### 8.2 Java 移植时会踩的
@@ -1869,7 +1890,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 | RespondInvite `team_id=0` | 4013 + [自由读] |
 | LeaveTeam `expected=0` | 成功 + 当前视图 |
 | 其他写操作 `expected=0` | 4013 + 当前视图 |
-| 队伍空闲 24 h | 记录、投影、索引都过期；读路径回 epoch=nowMs 的空视图 |
+| 队伍空闲 24 h | 后台解散：全员索引置 0、epoch 加 1，收到 DISBANDED 快照（旧 Redis 实现是键过期，读路径回 epoch=nowMs 的空视图） |
 | 邀请人已离队后看到的邀请 | inviter 的 zone / join_seq 为 0 |
 | StartTeamMatch 在 Java 4.3 | 非队长 4018；其余 4027 + IDLE 视图（6.4 起走真实开战，只有未配置组队人数的副本仍是 4027 + IDLE，§5.5） |
 
@@ -1920,12 +1941,12 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 | 编号 | 差异 | 理由 | 客户端可见？ | 两版同改？ |
 |---|---|---|---|---|
 | D1 | 独立进程 game-team（Dubbo group `team`，端口 20885，管理端口 18109），不与 match 同进程 | Java 还没有 match；路线图要求每个服务一个进程。整队开战在 6.4 经 Dubbo 接入（已接：`MatchTeamService`，match-spec M1 / M20） | 否 | 否 |
-| D2 | 键空间 `game:{team}:rec / info / player / invite:<id>`，统一 hash tag `{team}`；投影键改名为 info | `AGENTS.md` §3 要求经 `RedisKeys` 生成、带 `game:` 前缀；多玩家 Lua 将来在 Cluster 下仍同槽 | 否 | 否 |
+| D2 | （2026-12-25 随 Redis 实现删除）键空间 `game:{team}:rec / info / player / invite:<id>`，统一 hash tag `{team}`；投影键改名为 info | `AGENTS.md` §3 要求经 `RedisKeys` 生成、带 `game:` 前缀；多玩家 Lua 将来在 Cluster 下仍同槽 | 否 | 否 |
 | D3 | 会话四态由 `game:presence` 加 `game:location.s` 组合得出，代替 `player:session` | Java 没有 player_locator；用 location 的 l / o 保住「断线宽限内不惰性转让」 | 轻微：崩溃后的残留窗口 ≤ 60 s（§6.6） | 否 |
 | D4 | 展示资料读 `game.player`，代替 PlayerAllData 缓存 | Java 没有这份缓存；同 friend D4 | 是：name 恒非空；level 到存盘才更新；新角色 level 为 1 | 否，登记即可 |
-| D5 | home zone = `player.zone_id`，代替 data_service 的 `player:zone` 映射 | Java 没有 data_service；合服重映射等 7.3 | 否 | 否 |
+| D5 | home zone = `player.zone_id`，代替 data_service 的 `player:zone` 映射 | Java 没有 data_service；合服按映射在读的时候解析（§6.7） | 否 | 否 |
 | D6 | 推送走 `PlayerPushes`（Redis pub/sub + 玩家栅栏），代替 Kafka gate-cmd；GATE_UNREACHABLE 记 error | `architecture.md` §4.3；排序契约 `(epoch, version)` 不变 | 否 | 否 |
-| D7 | 不发 `PlayerTeamRefreshEvent`，scene 不缓存 TeamId，进场时现读；不移植 `team_scene_refresh_total` | Java scene 里 TeamId 的消费方只有跟随；少一个 Kafka 依赖 | 否 | 否 |
+| D7 | 不发 `PlayerTeamRefreshEvent`；提交后直接调玩家所在的 scene，让它重读归属（4.3b 补，`SceneTeamSignals`，指标 `game_team_scene_refreshes_total`），scene 不缓存权威 TeamId | Java scene 里 TeamId 的消费方只有跟随；少一个 Kafka 依赖 | 否 | 否 |
 | D8 | 2026-10-26 由 4.3b 重开并关闭：近距队友可逐出最早入视野的普通目标，不能逐出队友 | 客户端已会对不可见队长请求归队；表满不挤出会导致反复 130 仍不可见。队伍 hint 来自强读，保持 100 上限与正反向索引，逐出发 64；详见 [续移植记录](cpp-continuation-20261026.md) §2 | 是 | 本批代码与测试，运行结果见续移植记录 |
 | D9 | 跟随用内存里同节点队长的场景，同步 `switchScene`；不读 location，不经 scene-manager | 基线也只做同节点跟随；Java 同节点换图是同步的，没有在途槽，也没有 60 s 去重 | 否（行为等价） | 否 |
 | D10 | `in_battle` 恒为 false；跟随与开战预检没有战斗锁（6.3 前）。**已收口（批次 6.3，2026-10-06）**：`in_battle` 由 `BattleLockReader.existsAll` 批量 EXISTS 算出（全体 rosterIds，任何失败整批按 false，§6.7）；scene 组队跟随读锁并有内存冻结守卫（§6.10 第 5 条）。只剩整队开战预检的 4025 随 6.4（现在恒回 4027，D11）。**6.4 已接（2026-10-08）**：4025 由 game-match 的成员预检读战斗锁给出（§5.5 第 2 点） | Java 还没有战斗（6.3 起有了） | 收口后与基线相同 | 否 |
@@ -1980,7 +2001,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
   - `Left ⊇ 旧 \ 新`（若采纳 D25）；
   - tip 段与 fault 集合 = {4030} 的钉子（对应 `errors_test.go`）。
 
-### 10.2 存储（真 Redis，`-Dgame.it.redis=redis://127.0.0.1:6379`，缺省跳过）
+### 10.2 存储（写作时的计划：真 Redis 跑脚本。2026-12-25 起没有脚本可测，现在是 H2 上的服务层用例加真 TiDB 的 `TeamSqlAuthorityTiDbTest`）
 
 逐个对应 `store_test.go`：
 - 拒绝分支零写入（:90，Dump 前后相等）。
@@ -1998,7 +2019,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
   - ByteArrayCodec 往返任意字节的 pb（含 0x00、非法 UTF-8）；
   - 重放同一段 S_COMMIT（模拟 Redisson 重发）回 `{0}`，不重复写；
   - S_INVITE_LIST 以 READ_WRITE 执行；
-  - `TeamMembershipReader` 的三种情形：tid=0、键缺失、投影缺失。
+  - `TeamMembershipReader`：没有成员行、已离队、在队、成员行与队伍对不上（game-team 的 `TeamMembershipReaderTest`）。
 
 ### 10.3 服务与派发（单测，假 Redis 或嵌入式 Redis，假时钟）
 
@@ -2018,9 +2039,8 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
   - 队长 → 4027 + IDLE 视图；
   - Refresh 有提交时整轮重来，最多 3 轮；
   - 不加锁、不推 MATCH_*。
-- **StartTeamMatch（6.4，取代上一条里「队长 → 4027」「不加锁」两项）**：用例在 `TeamMatchScenarios`，由 `TeamServiceTest`（内存后端）与 `TeamMatchRedisIntegrationTest`（真 Redis）共跑——加锁之前就拒绝（带同源视图）、
-  建票失败释放锁并带 tip 4026[pid]、roster 顺序、锁过期后可重开、并发只锁一次、整轮重来、提交结果未知时的补偿、EndMatch 冲突、game-match 调不通 / 应答不可信 → 4030、建票结果不明 → 退票 + MATCH_FAILED（无 tip）+ 4030、
-  gather 传输失败 → MATCH_FAILED 且不退票、停机中的 gather 结果不明不清锁（清单见 §5.5 末）。
+- **StartTeamMatch（6.4，取代上一条里「队长 → 4027」「不加锁」两项）**：`TeamMatchTest` 与 `TeamDurableIntentTest`——加锁之前就拒绝（带同源视图）、名单顺序、并发只锁一次、整轮重来、建票没得到确认时锁与原件留着、同号重放、
+  清锁只认落库终局、清锁碰上冲突与断库后重来、停机打断（清单见 §5.5 末）。
 - **TeamDispatcher**：
   - 12 个 C2S 都有路由；203 / 213 / 215 回 `tip=0`、空 body；
   - `player_id=0` → 两种应答类型都回 in-band 4001，不带视图；
@@ -2064,6 +2084,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 | S3 | 邀请 D；D 列表里有；D 拒绝，A 收 INVITE_CHANGED 且其中没有 D；再邀请；D 接受（:319-358） | 跑 |
 | S4 | 踢 D：D 收空视图且 epoch 变大；A → B → A 转让（:362-396） | 跑 |
 | S5 | D 申请、A 拒绝 → D 收 203 APPLICATION_REJECTED（:401-418） | 跑 |
+| S5b | 队员 B 在队里点跨区传送 226 → 3026，留在原地（:427-436） | 跑 |
 | S6 | A 换图 → B 在 10 s 内收到 79，且 scene_id 等于 A 的新 scene_id（:421-437） | 跑（单 scene 节点天然满足同节点前提） |
 | S7 / S8 / X2 开战部分 | 整队开战、战斗中拒绝 | **6.4 再跑**。4.3 改为断言：A StartTeamMatch(1) → **4027**，带视图，`match_state=IDLE`。**6.4 已打开**：S7（STARTING、发起人不收 MATCH_STARTED、同一局的 177 / 143、150、两人 MATCH_ENDED）与 S8（4025[B]），外加拒绝码 4018 / 211(2) → 4027 / 4026[B]；原「211(1) 回 4027」的断言已删。X2 的跨区部分仍只在配了第二个 zone 时跑 |
 | X1 / X2 跨区 | 需要第二个 zone 的 gateway；只在配置了第二个 zone 时跑 | 本机单 zone 时跳过并在报告里注明；4020 由 §10.3 用不同 zone_id 的预置玩家覆盖 |

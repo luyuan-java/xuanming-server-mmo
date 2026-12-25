@@ -73,7 +73,7 @@ class GuildSqlShapeTest {
                 Map.entry("M6", JdbcGuildStore.SELECT_REVIEWERS),
                 Map.entry("G8", JdbcGuildStore.SELECT_GUILD_ZONE),
                 Map.entry("G9", JdbcGuildStore.SELECT_GUILD),
-                Map.entry("G10", JdbcGuildStore.SELECT_ALL_SCORES),
+                Map.entry("G10", JdbcGuildStore.SELECT_ALL_VERSIONED_SCORES),
                 Map.entry("M11", JdbcGuildStore.SELECT_MEMBERS),
                 Map.entry("A14", JdbcGuildStore.LIST_MY_APPLICATIONS),
                 Map.entry("A15", JdbcGuildStore.LIST_APPLICANTS));

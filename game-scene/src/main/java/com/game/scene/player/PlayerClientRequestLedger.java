@@ -56,6 +56,11 @@ public final class PlayerClientRequestLedger {
     public static final int KIND_UNLOCK_TRAVEL_PASS_PREMIUM = 16;
     public static final int KIND_CLAIM_TRAVEL_PASS_REWARD = 17;
     public static final int KIND_CLAIM_REWARDED_AD = 21;
+    public static final int KIND_SEAL_SKILL_BOOK = 22;
+    public static final int KIND_UNSEAL_SKILL_BOOK = 23;
+    public static final int KIND_CLAIM_SCROLL_MILESTONE = 24;
+    public static final int KIND_BATCH_DISMANTLE_SKILL_BOOKS = 25;
+    public static final int KIND_CLEAR_JIANGHU_DEFEAT_MARK = 29;
     public static final int KIND_RENT_SKILL_LOADOUT_SLOTS = 30;
     public static final int KIND_BUY_APPEARANCE_SERIES_BUNDLE = 31;
     public static final int KIND_EQUIP_SHOWCASE_COSMETIC = 32;

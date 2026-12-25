@@ -11,6 +11,7 @@ import com.game.common.RunMode;
 import com.game.discovery.proto.TeamInfo;
 import com.game.discovery.team.TeamMembership;
 import com.game.player.store.state.HostedRecapState;
+import com.game.player.store.state.PlayerState;
 import com.game.proto.AckHostedRecapRequest;
 import com.game.proto.AckHostedRecapResponse;
 import com.game.proto.AfkPassInfo;
@@ -38,6 +39,7 @@ import com.game.scene.world.SceneWorld;
 import com.game.scene.world.Vec3;
 import com.google.protobuf.ByteString;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
@@ -95,7 +97,6 @@ class TeamFollowFormationAndHostedRecapTest {
                 .withAfkPassService(afkPass);
         Scene city = world.createScene(1);
         Scene wild = world.createScene(2);
-        world.withDefaultMainCityConfigId(1);
         ClientRequestHandler handler = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS, RunMode.DEV,
                 List.of(new AfkPassFeature(afkPass)));
 
@@ -157,10 +158,14 @@ class TeamFollowFormationAndHostedRecapTest {
         assertThat(player.scene()).isSameAs(city);
         assertThat(player.pendingAutoReturnCity()).isFalse();
 
-        // 玩家重连接回 -> 简报封账并置 pending_ack=true
+        // 玩家重连（旧实例让出，带着下一代重新进场）-> 简报封账并置 pending_ack=true
         clock.advanceMillis(60_000L);
+        world.onTakeoverRequested(5001L, 1L);
+        repo.claim(5001L, 2L);
         world.onPlayerEnter(1L, PlayerEnter.newBuilder()
-                .setPlayerId(5001L).setSessionId(12).setSceneId(city.sceneId()).setOwnerEpoch(1L).build());
+                .setPlayerId(5001L).setSessionId(12).setSceneId(city.sceneId()).setOwnerEpoch(2L).build());
+        repo.completeAll();
+        player = world.playerById(5001L);
         AfkPassInfo info = afkPass.getInfo(player).getInfo();
         assertThat(info.hasHostedRecap()).isTrue();
         assertThat(info.getHostedRecap().getBattleCount()).isEqualTo(2);
@@ -192,6 +197,42 @@ class TeamFollowFormationAndHostedRecapTest {
         HostedRecapState saved = player.hostedRecap();
         assertThat(saved.getAutoReturnCityOnTeamEnd()).isTrue();
         assertThat(saved.getPendingAck()).isFalse();
+    }
+
+    /**
+     * 简报还开着的角色从库里载入（托管中节点停了、归属被别处的登录接管）：有客户端登录就封口并存盘，不要求本节点有保留可接；
+     * 托管落点没有客户端，托管没结束，不封（主仓 player-connection-lost-hold.md §4.1）。
+     */
+    @Test
+    void 登录时没有保留可接也封收获简报_托管落点不封() {
+        ManualClock clock = new ManualClock();
+        clock.advanceMillis(1_800_000_000_000L);
+        long nowSec = clock.epochMillis() / 1000L;
+        FakePlayerRepository repo = new FakePlayerRepository();
+        List<HostedRecapState> loginSnapshots = new ArrayList<>();
+        SceneWorld world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, new RecordingSink(), repo,
+                new AtomicLong(100)::incrementAndGet, clock, new SceneMetrics(new SimpleMeterRegistry()), p -> {},
+                (save, cause) -> loginSnapshots.add(save.state().getHostedRecap()))
+                .withConnectionLostHold(true);
+        Scene city = world.createScene(1);
+        HostedRecapState open = HostedRecapState.newBuilder().setStartedAt(nowSec - 600L).setBattleCount(3).build();
+        PlayerState state = PlayerState.newBuilder().setHostedRecap(open).build();
+
+        repo.put(new PlayerData(6001L, 1L, 1, 1, "00_default", 10, 1, new Vec3(1, 1, 0), state));
+        world.onPlayerEnter(1L, PlayerEnter.newBuilder()
+                .setPlayerId(6001L).setSessionId(21).setSceneId(city.sceneId()).setOwnerEpoch(1L).build());
+        repo.completeAll();
+
+        HostedRecapState sealed = open.toBuilder().setEndedAt(nowSec).setPendingAck(true).build();
+        assertThat(world.playerById(6001L).hostedRecap()).isEqualTo(sealed);
+        assertThat(repo.takeProgress().save().state().getHostedRecap()).as("封口当场存一次盘").isEqualTo(sealed);
+        assertThat(loginSnapshots).containsExactly(sealed);
+
+        repo.put(new PlayerData(6002L, 1L, 1, 1, "00_default", 10, 1, new Vec3(1, 1, 0), state, "托管", 0L, nowSec + 600L, 0L));
+        world.onPlayerEnter(0L, PlayerEnter.newBuilder().setPlayerId(6002L).setSessionId(22).setSceneId(city.sceneId())
+                .setOwnerEpoch(1L).setHostedPlacement(true).build());
+        repo.completeAll();
+        assertThat(world.playerById(6002L).hostedRecap()).as("托管没结束").isEqualTo(open);
     }
 
     private static void forward(ClientRequestHandler handler, long linkId, int sessionId, long playerId,

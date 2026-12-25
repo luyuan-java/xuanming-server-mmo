@@ -2,11 +2,15 @@ package com.game.scene.player;
 
 import com.game.player.store.state.AppearanceRequestReceipt;
 import com.game.player.store.state.AppearanceState;
+import com.game.player.store.state.CosmeticGiftPendingDeliveryState;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -40,12 +44,12 @@ public final class PlayerAppearance {
     private long switchSeq;
     private long lightCardTrialWeekStartMs;
     private int lightCardTrialUsed;
-    private long celebrationWeekStartMs;
-    private int celebrationBindGoldClaimed;
     private long celebrationFortunePoints;
     private int celebrationCheerReceived;
     private long cosmeticGiftWeekStartMs;
     private int cosmeticGiftSentCount;
+    /** 送礼方发件箱：灵石已扣、受赠方收件箱还没确认收下的赠礼。条目不可变，只整条增删。 */
+    private final List<CosmeticGiftPendingDeliveryState> pendingGiftDeliveries;
     private long nextReceiptSeq;
     private final Map<Long, Receipt> receipts;
     private final UnknownFieldSet unknownFields;
@@ -56,9 +60,9 @@ public final class PlayerAppearance {
                              java.util.TreeMap<Integer, Integer> equippedShowcaseCosmetics,
                              String trialAppearanceId, long trialExpiresAt,
                              long switchSeq, long lightCardTrialWeekStartMs, int lightCardTrialUsed,
-                             long celebrationWeekStartMs, int celebrationBindGoldClaimed,
                              long celebrationFortunePoints, int celebrationCheerReceived,
                              long cosmeticGiftWeekStartMs, int cosmeticGiftSentCount,
+                             List<CosmeticGiftPendingDeliveryState> pendingGiftDeliveries,
                              Map<Long, Receipt> receipts, long nextReceiptSeq,
                              UnknownFieldSet unknownFields) {
         this.ownedBits = ownedBits;
@@ -73,12 +77,11 @@ public final class PlayerAppearance {
         this.switchSeq = switchSeq;
         this.lightCardTrialWeekStartMs = lightCardTrialWeekStartMs;
         this.lightCardTrialUsed = lightCardTrialUsed;
-        this.celebrationWeekStartMs = celebrationWeekStartMs;
-        this.celebrationBindGoldClaimed = celebrationBindGoldClaimed;
         this.celebrationFortunePoints = celebrationFortunePoints;
         this.celebrationCheerReceived = celebrationCheerReceived;
         this.cosmeticGiftWeekStartMs = cosmeticGiftWeekStartMs;
         this.cosmeticGiftSentCount = cosmeticGiftSentCount;
+        this.pendingGiftDeliveries = pendingGiftDeliveries;
         this.receipts = receipts;
         this.nextReceiptSeq = nextReceiptSeq;
         this.unknownFields = unknownFields == null ? UnknownFieldSet.getDefaultInstance() : unknownFields;
@@ -88,7 +91,8 @@ public final class PlayerAppearance {
         return new PlayerAppearance(new byte[0], new byte[0], new byte[0], new byte[0],
                 new java.util.TreeMap<>(Integer::compareUnsigned),
                 new byte[0], new java.util.TreeMap<>(Integer::compareUnsigned),
-                "", 0, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, new LinkedHashMap<>(), 1, UnknownFieldSet.getDefaultInstance());
+                "", 0, 0, 0L, 0, 0L, 0, 0L, 0, new ArrayList<>(), new LinkedHashMap<>(), 1,
+                UnknownFieldSet.getDefaultInstance());
     }
 
     public static PlayerAppearance restore(AppearanceState state) {
@@ -134,12 +138,11 @@ public final class PlayerAppearance {
                 state.getSwitchSeq(),
                 state.getLightCardTrialWeekStartMs(),
                 state.getLightCardTrialUsed(),
-                state.getCelebrationWeekStartMs(),
-                state.getCelebrationBindGoldClaimed(),
                 state.getCelebrationFortunePoints(),
                 state.getCelebrationCheerReceived(),
                 state.getCosmeticGiftWeekStartMs(),
                 state.getCosmeticGiftSentCount(),
+                new ArrayList<>(state.getCosmeticGiftPendingDeliveriesList()),
                 map,
                 maxSeq + 1,
                 state.getUnknownFields());
@@ -158,12 +161,11 @@ public final class PlayerAppearance {
                 && switchSeq == 0
                 && lightCardTrialWeekStartMs == 0
                 && lightCardTrialUsed == 0
-                && celebrationWeekStartMs == 0
-                && celebrationBindGoldClaimed == 0
                 && celebrationFortunePoints == 0
                 && celebrationCheerReceived == 0
                 && cosmeticGiftWeekStartMs == 0
                 && cosmeticGiftSentCount == 0
+                && pendingGiftDeliveries.isEmpty()
                 && receipts.isEmpty()
                 && unknownFields.asMap().isEmpty();
     }
@@ -327,22 +329,6 @@ public final class PlayerAppearance {
         equippedSkillVfx.values().removeIf(v -> v == cosmeticId);
     }
 
-    public int celebrationBindGoldClaimedForWeek(long weekStartMs) {
-        if (Long.compareUnsigned(celebrationWeekStartMs, weekStartMs) < 0) {
-            return 0;
-        }
-        return celebrationBindGoldClaimed;
-    }
-
-    public int addCelebrationBindGoldClaimed(int amount, long weekStartMs) {
-        if (Long.compareUnsigned(weekStartMs, celebrationWeekStartMs) > 0) {
-            celebrationWeekStartMs = weekStartMs;
-            celebrationBindGoldClaimed = 0;
-        }
-        celebrationBindGoldClaimed += amount;
-        return celebrationBindGoldClaimed;
-    }
-
     public long celebrationFortunePoints() {
         return celebrationFortunePoints;
     }
@@ -375,6 +361,28 @@ public final class PlayerAppearance {
             cosmeticGiftSentCount = 0;
         }
         return ++cosmeticGiftSentCount;
+    }
+
+    public List<CosmeticGiftPendingDeliveryState> pendingGiftDeliveriesView() {
+        return Collections.unmodifiableList(pendingGiftDeliveries);
+    }
+
+    /** 没有这张礼单返回 {@code null}（结局已经落过）。 */
+    public CosmeticGiftPendingDeliveryState pendingGiftDelivery(long giftOrderId) {
+        for (CosmeticGiftPendingDeliveryState delivery : pendingGiftDeliveries) {
+            if (delivery.getGiftOrderId() == giftOrderId) {
+                return delivery;
+            }
+        }
+        return null;
+    }
+
+    public void addPendingGiftDelivery(CosmeticGiftPendingDeliveryState delivery) {
+        pendingGiftDeliveries.add(delivery);
+    }
+
+    public void removePendingGiftDelivery(long giftOrderId) {
+        pendingGiftDeliveries.removeIf(delivery -> delivery.getGiftOrderId() == giftOrderId);
     }
 
     public boolean isOwned(int bitIndex) {
@@ -494,12 +502,6 @@ public final class PlayerAppearance {
         if (!equippedShowcaseCosmetics.isEmpty()) {
             builder.putAllEquippedShowcaseCosmetics(equippedShowcaseCosmetics);
         }
-        if (celebrationWeekStartMs != 0) {
-            builder.setCelebrationWeekStartMs(celebrationWeekStartMs);
-        }
-        if (celebrationBindGoldClaimed != 0) {
-            builder.setCelebrationBindGoldClaimed(celebrationBindGoldClaimed);
-        }
         if (celebrationFortunePoints != 0L) {
             builder.setCelebrationFortunePoints(celebrationFortunePoints);
         }
@@ -512,6 +514,7 @@ public final class PlayerAppearance {
         if (cosmeticGiftSentCount != 0) {
             builder.setCosmeticGiftSentCount(cosmeticGiftSentCount);
         }
+        builder.addAllCosmeticGiftPendingDeliveries(pendingGiftDeliveries);
         for (Receipt r : receipts.values()) {
             builder.addRecentRequests(AppearanceRequestReceipt.newBuilder()
                     .setClientRequestId(r.clientRequestId())

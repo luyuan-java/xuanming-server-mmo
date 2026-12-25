@@ -10,10 +10,6 @@ import com.game.battle.admission.AdmissionGate;
 import com.game.battle.admission.AdmissionPhase;
 import com.game.battle.engine.BattleData;
 import com.game.battle.metrics.BattleMetrics;
-import com.game.battle.port.LoggingActivityResultSink;
-import com.game.battle.port.LoggingBattleResultSink;
-import com.game.battle.port.LoggingSceneBattleEvents;
-import com.game.battle.port.LoggingSettlementSink;
 import com.game.battle.protocol.BattleMessageIds;
 import com.game.battle.room.BattleClock;
 import com.game.battle.room.EventLoopBattleScheduler;
@@ -29,10 +25,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
@@ -51,19 +50,25 @@ class BattleNodeTest {
     private final FakeBattleInfrastructure infra = new FakeBattleInfrastructure();
     private final BattleProperties props = new BattleProperties(12001, null, 12345, 21201, null, null, null,
             FingerprintMode.ENFORCE, null, Duration.ofMillis(300), null);
+    /** 节点发出的存活状态变化（生产由 Spring 接收，存活探针随之失败）。 */
+    private final List<Object> availability = new CopyOnWriteArrayList<>();
     private BattleNode node;
 
     static BattleTables tables() {
         return new BattleTables(mock(BattleData.class), "fp-test", MessageLimits.UNLIMITED, IDS);
     }
 
+    /** 出站一律丢弃：这里只看节点的启停与接线。 */
+    static OutboundPorts discardingPorts() {
+        return new OutboundPorts((pid, contents) -> { }, (routing, pid, battleId, deadlineMs) -> { },
+                (routing, pid, settlement) -> { }, event -> { }, (event, channel) -> { });
+    }
+
     private BattleNode node() {
         infra.phase = () -> admission.phase().wireName();
-        BattleMetrics m = metrics;
         node = new BattleNode(props, RunMode.DEV, "10.1.2.3", tables(), BattleTickets.ofUtf8("x".repeat(40)),
-                new OutboundPorts((pid, contents) -> { }, new LoggingSceneBattleEvents(m), new LoggingSettlementSink(m),
-                        new LoggingActivityResultSink(m), new LoggingBattleResultSink(m)),
-                admission, metrics, BattleClock.SYSTEM, infra);
+                discardingPorts(), admission, metrics, BattleClock.SYSTEM, infra);
+        node.setApplicationEventPublisher(availability::add);
         return node;
     }
 
@@ -119,6 +124,38 @@ class BattleNodeTest {
         assertThat(info.getClientPort()).isEqualTo(12345);
         assertThat(info.getTableFingerprint()).isEqualTo("fp-test");
         assertThat(infra.events).contains("directory:7");
+        assertThat(infra.rooms.beforeCreateBattleReply).as("没点名故障点就不装退出动作").isNull();
+    }
+
+    /** 只影响匹配选不选它：准入闸不关，已经分过来的对局照建。 */
+    @Test
+    void 直连数到了配置上限的九成_目录里标成不接新对局() {
+        infra.connections = BattleProperties.DEFAULT_MAX_CONNECTIONS * 9 / 10 + 1;
+        node().start();
+
+        assertThat(infra.published.get(0).getAccepting()).isFalse();
+        assertThat(admission.phase()).isEqualTo(AdmissionPhase.OPEN);
+    }
+
+    /** 存活探针与停摆告警都靠它认出卡死的逻辑线程；停机摘掉，正常下线不报停摆。 */
+    @Test
+    void 逻辑线程有心跳_停机后摘除() {
+        node().start();
+        assertThat(registry.get("game.loop.last_completed.epoch_seconds").tags("service", "battle", "loop", "logic").gauge().value())
+                .isPositive();
+        assertThat(node.logicStalled()).isFalse();
+
+        node.stop();
+
+        assertThat(registry.find("game.loop.last_completed.epoch_seconds").gauge()).isNull();
+        assertThat(node.logicStalled()).isFalse();
+    }
+
+    @Test
+    void 点名故障点_打出armed行并把退出动作交给房间服务(CapturedOutput output) {
+        node().withFaultPoint(BattleFaultPoint.CRASH_BEFORE_CREATE_BATTLE_REPLY).start();
+        assertThat(infra.rooms.beforeCreateBattleReply).isNotNull();
+        assertThat(output.getErr()).contains("[FaultPoint] armed: crash_before_create_battle_reply ");
     }
 
     @Test
@@ -234,6 +271,7 @@ class BattleNodeTest {
         assertThat(registry.get("game.battle.lease.lost").counter().count()).isEqualTo(1);
         assertThat(node.isRunning()).isTrue();
         assertThat(output.getOut()).doesNotContain("房间已全部结束：可安全重启");
+        assertThat(availability).as("还有房间在打，存活探针不能失败").isEmpty();
 
         CreateBattleResult after = node.controlPlane().orElseThrow()
                 .createBattle(CreateBattleRequest.newBuilder().setBattleId(5).build()).get(5, TimeUnit.SECONDS);
@@ -261,12 +299,14 @@ class BattleNodeTest {
     }
 
     @Test
-    void 租约丢失时已没有房间_立即打可安全重启(CapturedOutput output) throws Exception {
+    void 租约丢失时已没有房间_立即打可安全重启_存活探针失败(CapturedOutput output) throws Exception {
         node().start();
 
         infra.loseLease();
 
         eventually(() -> assertThat(output.getOut()).contains("房间已全部结束：可安全重启"));
+        eventually(() -> assertThat(availability).as("由 K8s 换一个进程重新占号").isNotEmpty()
+                .allSatisfy(event -> assertThat((Object) ((AvailabilityChangeEvent<?>) event).getState()).isEqualTo(LivenessState.BROKEN)));
     }
 
     @Test
@@ -302,9 +342,7 @@ class BattleNodeTest {
         BattleProperties split = new BattleProperties(12001, null, 32001, 21201, null, null, null, null, null, null,
                 " battle.example.com ");
         BattleNode n = new BattleNode(split, RunMode.PROD, "game-battle", tables(), BattleTickets.ofUtf8("x".repeat(40)),
-                new OutboundPorts((pid, contents) -> { }, new LoggingSceneBattleEvents(metrics), new LoggingSettlementSink(metrics),
-                        new LoggingActivityResultSink(metrics), new LoggingBattleResultSink(metrics)),
-                admission, metrics, BattleClock.SYSTEM, infra);
+                discardingPorts(), admission, metrics, BattleClock.SYSTEM, infra);
         node = n;
         n.start();
 
@@ -332,16 +370,27 @@ class BattleNodeTest {
     void 通告端口为0时用直连端口_通告地址不能为空() {
         BattleProperties defaults = BattleProperties.defaults();
         BattleNode n = new BattleNode(defaults, RunMode.PROD, "h", tables(), BattleTickets.ofUtf8("x".repeat(40)),
-                new OutboundPorts((pid, contents) -> { }, new LoggingSceneBattleEvents(metrics), new LoggingSettlementSink(metrics),
-                        new LoggingActivityResultSink(metrics), new LoggingBattleResultSink(metrics)),
-                admission, metrics, BattleClock.SYSTEM, infra);
+                discardingPorts(), admission, metrics, BattleClock.SYSTEM, infra);
         node = n;
         n.start();
         assertThat(n.identity().orElseThrow().advertisePort()).isEqualTo(12000);
 
         assertThatThrownBy(() -> new BattleNode(defaults, RunMode.PROD, " ", tables(), BattleTickets.ofUtf8("x".repeat(40)),
-                new OutboundPorts((pid, contents) -> { }, new LoggingSceneBattleEvents(metrics), new LoggingSettlementSink(metrics),
-                        new LoggingActivityResultSink(metrics), new LoggingBattleResultSink(metrics)),
-                new AdmissionGate(), metrics, BattleClock.SYSTEM, infra)).isInstanceOf(IllegalArgumentException.class);
+                discardingPorts(), new AdmissionGate(), metrics, BattleClock.SYSTEM, infra))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void 生产模式下控制面或客户端通告地址是回环_不启动_不进目录() {
+        BattleProperties loopbackClient = new BattleProperties(12001, null, 32001, 21201, null, null, null, null, null, null, "127.0.0.1");
+        for (BattleNode n : List.of(
+                new BattleNode(BattleProperties.defaults(), RunMode.PROD, "127.0.0.1", tables(), BattleTickets.ofUtf8("x".repeat(40)),
+                        discardingPorts(), new AdmissionGate(), metrics, BattleClock.SYSTEM, infra),
+                new BattleNode(loopbackClient, RunMode.PROD, "10.1.2.3", tables(), BattleTickets.ofUtf8("x".repeat(40)),
+                        discardingPorts(), new AdmissionGate(), metrics, BattleClock.SYSTEM, infra))) {
+            assertThatThrownBy(n::start).isInstanceOf(IllegalStateException.class).hasMessageContaining("advertise-host");
+        }
+        assertThat(infra.events).isEmpty();
+        assertThat(infra.published).isEmpty();
     }
 }

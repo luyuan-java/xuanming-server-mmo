@@ -59,7 +59,7 @@ public final class TrialChallengeCardHandlers {
                             .setErrorMessage(tip(ERR_NOT_FOUND)).build());
                 }
                 try {
-                    Optional<TrialChallengeCardView> card = store.createCard(playerId, req.getBattleId(), nextCardId);
+                    Optional<TrialChallengeCardView> card = store.createCard(playerId, req.getBattleId(), nextCardId.getAsLong());
                     if (card.isEmpty()) {
                         return Reply.body(CreateTrialChallengeCardResponse.newBuilder()
                                 .setErrorMessage(tip(ERR_NOT_FOUND)).build());

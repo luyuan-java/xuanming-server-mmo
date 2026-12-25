@@ -5,6 +5,7 @@ import com.game.data.metrics.DataMetrics.Outcome;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -16,6 +17,7 @@ import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.WakeupException;
 import org.slf4j.Logger;
@@ -24,11 +26,12 @@ import org.slf4j.LoggerFactory;
 /**
  * 一个审计 topic 的消费循环（一条专用线程、一个 KafkaConsumer）：
  * <ol>
- *   <li>一次拉取的记录逐条解码（解不出 / 字段非法的跳过并计数，位点照常推进）；</li>
+ *   <li>一次拉取的记录逐条解码；解不出 / 字段非法的先把原件写进死信（{@link #withDlqSink}），写不进就不提交、退避重写；</li>
  *   <li>剩下的行在<b>一个</b>库事务里按位点顺序落库（主键幂等，重放无害）；</li>
  *   <li>落库成功才 {@code commitSync} 位点——崩在两者之间只会重放；</li>
  *   <li>可恢复的库故障：暂停全部分区（继续 poll 保住组成员身份）、退避后原批次重试，不提交、不跳过——宁可积压不丢；</li>
- *   <li>数据错误：逐行重试，仍失败的行连同 topic / 分区 / 位点写进毒丸日志 {@value #POISON_LOGGER} 后跳过（行按其 toString；大字段只给字节数，本体按位点从 Kafka 重读），其余照常落库；</li>
+ *   <li>数据错误：逐行重试，仍失败的行写进死信与毒丸日志 {@value #POISON_LOGGER}（行按其 toString；大字段只给字节数）后跳过，其余照常落库；</li>
+ *   <li>消费组从没提交过的分区从日志起点读；提交过、但位点已不在日志里的分区停拉并报出来，不跳过、不重启，别的分区照常；</li>
  *   <li>重平衡收走了待落库批次里的分区：整批作废（位点没提交，新主人会重新拿到）。</li>
  * </ol>
  * 停止：{@link #stop()} 唤醒轮询，未提交的批次留给下次启动重放。
@@ -38,18 +41,16 @@ import org.slf4j.LoggerFactory;
 public final class ConsumerLoop<R> implements Runnable {
 
     static final String POISON_LOGGER = "game.audit.poison";
-    /** 死信单条载荷上限（2 MiB，大于原 topic 上限，容纳原件 + 封装头）。 */
-    public static final int MAX_DLQ_RECORD_BYTES = 2 * 1024 * 1024;
     static final long COMMIT_BACKOFF_INITIAL_MS = 1_000L;
     static final long COMMIT_BACKOFF_MAX_MS = 30_000L;
 
     private static final Logger log = LoggerFactory.getLogger(ConsumerLoop.class);
     private static final Logger poison = LoggerFactory.getLogger(POISON_LOGGER);
 
-    /** 死信写出端（写不进抛异常；调用方据此整批不提交位点、退避重试）。 */
+    /** 死信写出端：返回 = broker 已确认；写不进抛异常，本循环据此整批不提交、退避重试。分区并行落库时会被多条线程调用。 */
     @FunctionalInterface
     public interface DlqSink {
-        void publish(String dlqTopic, ConsumerRecord<String, byte[]> record, String reason);
+        void publish(ConsumerRecord<String, byte[]> record, String reason);
     }
 
     /** 一条记录的解码结果：成功给出行，否则给出跳过的结局。 */
@@ -76,6 +77,14 @@ public final class ConsumerLoop<R> implements Runnable {
         int insert(List<R> rows);
     }
 
+    /** 一次拉取里一个分区的部分。 */
+    private record Slice<R>(TopicPartition tp, List<R> rows, List<ConsumerRecord<String, byte[]>> sources,
+                            long startOffset, OffsetAndMetadata nextOffset, Map<Outcome, Long> skipped) {
+    }
+
+    private record BadRecord(ConsumerRecord<String, byte[]> record, String reason) {
+    }
+
     /** 退避等待（测试可替换）。等待期间要继续 poll，所以由循环传入 poll 动作。 */
     @FunctionalInterface
     interface Backoff {
@@ -92,16 +101,17 @@ public final class ConsumerLoop<R> implements Runnable {
     private final Duration retryInitial;
     private final Duration retryMax;
     private final Backoff backoff;
-    private final String dlqTopic;
     private volatile DlqSink dlqSink;
     /** 连续位点提交失败计数（只在本线程读写）：第 1 次 0ms 立即重投，之后 1s 翻倍、30s 封顶，成功清零。 */
     private int consecutiveCommitFailures;
-    /** 按分区并行落库并发上限（= 连接池连接数 - 1；1 时退化为单线程整批串行落库）。 */
+    /** 按分区并行落库并发上限（见 {@link AuditTopicScalingPolicy#maxDbConcurrency}；1 时退化为单线程整批串行落库）。 */
     private final int dbConcurrency;
     private final java.util.concurrent.Semaphore dbPermits;
     private final java.util.concurrent.ExecutorService partitionPool;
     /** 待落库批次里的分区被收走（重平衡回调里置位，只在本线程读写）。 */
     private final Set<TopicPartition> revokedDuringBatch = new HashSet<>();
+    /** 提交过的位点已不在日志里、停拉等人工处理的分区。只在本线程读写。 */
+    private final Set<TopicPartition> held = new HashSet<>();
     /** 正在为落库重试而暂停消费（重平衡新分到的分区也要跟着暂停）。只在本线程读写。 */
     private boolean pausedForRetry;
     private volatile boolean running = true;
@@ -150,10 +160,9 @@ public final class ConsumerLoop<R> implements Runnable {
                 })
                 : null;
         this.backoff = backoff;
-        this.dlqTopic = name + "-dlq";
     }
 
-    /** 装配死信写出端与死信 topic（默认 {@code <name>-dlq}，生产可配 {@code <group>-dlq}）；失败必须抛异常。 */
+    /** 装配死信写出端；没装配时坏消息只计数、写日志后跳过（只有测试这样用）。 */
     public ConsumerLoop<R> withDlqSink(DlqSink dlqSink) {
         this.dlqSink = dlqSink;
         return this;
@@ -166,18 +175,6 @@ public final class ConsumerLoop<R> implements Runnable {
         }
         int shift = Math.min(consecutiveFailures - 2, 10);
         return Math.min(COMMIT_BACKOFF_INITIAL_MS << shift, COMMIT_BACKOFF_MAX_MS);
-    }
-
-    private void routeBadRecordToDlq(ConsumerRecord<String, byte[]> record, String reason) {
-        DlqSink sink = this.dlqSink;
-        if (sink == null) {
-            return;
-        }
-        byte[] payload = record.value();
-        if (payload != null && payload.length > MAX_DLQ_RECORD_BYTES) {
-            throw new IllegalStateException("dlq record exceeds " + MAX_DLQ_RECORD_BYTES + " bytes: " + payload.length);
-        }
-        sink.publish(dlqTopic, record, reason);
     }
 
     private void commitWithBackoff(Map<TopicPartition, OffsetAndMetadata> offsets, String context) {
@@ -212,11 +209,14 @@ public final class ConsumerLoop<R> implements Runnable {
             @Override
             public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
                 revokedDuringBatch.addAll(partitions);
+                partitions.forEach(held::remove);
+                metrics.heldPartitions(name, held.size());
             }
 
             @Override
             public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
                 log.info("{} 分到分区 {}", name, partitions);
+                startNeverCommitted(partitions);
                 if (pausedForRetry) {
                     consumer.pause(partitions);
                 }
@@ -225,7 +225,7 @@ public final class ConsumerLoop<R> implements Runnable {
         metrics.up(name, true);
         try {
             while (running) {
-                ConsumerRecords<String, byte[]> records = consumer.poll(pollTimeout);
+                ConsumerRecords<String, byte[]> records = poll();
                 updateLag();
                 if (!records.isEmpty()) {
                     revokedDuringBatch.clear();
@@ -241,10 +241,45 @@ public final class ConsumerLoop<R> implements Runnable {
             throw e;
         } finally {
             metrics.up(name, false);
+            metrics.heldPartitions(name, 0);
             if (partitionPool != null) {
                 partitionPool.shutdownNow();
             }
             consumer.close(Duration.ofSeconds(5));
+        }
+    }
+
+    /**
+     * 消费组从没提交过的分区从日志起点读，并先把起点提交下去（同 Go {@code group_lag.go} 的 commitStartOffset）。
+     * {@code auto.offset.reset=none} 只为「提交过、又越界」停下来等人，全新部署不该停在那里。
+     */
+    private void startNeverCommitted(Collection<TopicPartition> partitions) {
+        Map<TopicPartition, OffsetAndMetadata> committed = consumer.committed(Set.copyOf(partitions));
+        List<TopicPartition> fresh = partitions.stream().filter(tp -> committed.get(tp) == null).toList();
+        if (fresh.isEmpty()) {
+            return; // seekToBeginning 收到空集合会重置全部分区
+        }
+        consumer.seekToBeginning(fresh);
+        Map<TopicPartition, OffsetAndMetadata> start = new HashMap<>();
+        for (TopicPartition tp : fresh) {
+            start.put(tp, new OffsetAndMetadata(consumer.position(tp)));
+        }
+        consumer.commitSync(start);
+        log.info("{} group never committed these partitions, starting at the beginning of the log: {}", name, start);
+    }
+
+    /** 拉一批。已提交的位点不在日志里（保留期删掉了还没消费的记录，或 topic 被重建）的分区停拉，等人工重置位点后重启本服务。 */
+    private ConsumerRecords<String, byte[]> poll() {
+        try {
+            return consumer.poll(pollTimeout);
+        } catch (OffsetOutOfRangeException e) {
+            consumer.pause(e.partitions());
+            if (held.addAll(e.partitions())) {
+                metrics.heldPartitions(name, held.size());
+                log.error("{} committed offsets are outside the log, these partitions stay stopped until an operator resets the group: {}",
+                        name, e.offsetOutOfRangePartitions());
+            }
+            return ConsumerRecords.empty();
         }
     }
 
@@ -255,15 +290,43 @@ public final class ConsumerLoop<R> implements Runnable {
     }
 
     private void process(ConsumerRecords<String, byte[]> records) {
-        if (partitionPool != null && records.partitions().size() > 1) {
-            processPartitionsInParallel(records);
+        List<Slice<R>> slices = new ArrayList<>(records.partitions().size());
+        List<BadRecord> bad = new ArrayList<>();
+        Map<TopicPartition, Long> batchStart = new HashMap<>();
+        for (TopicPartition tp : records.partitions()) {
+            Slice<R> slice = decode(tp, records.records(tp), bad);
+            slices.add(slice);
+            batchStart.put(tp, slice.startOffset());
+        }
+        // 先写死信、再落库、再提交：位点越过一条坏消息时，它的原件一定已经在死信里
+        if (!deadLetter(bad, batchStart)) {
+            return;
+        }
+        if (partitionPool != null && slices.size() > 1) {
+            persistInParallel(slices);
             return;
         }
         List<R> rows = new ArrayList<>(records.count());
         List<ConsumerRecord<String, byte[]>> sources = new ArrayList<>(records.count());
-        List<Map.Entry<ConsumerRecord<String, byte[]>, String>> badRecords = new ArrayList<>();
         Map<TopicPartition, OffsetAndMetadata> next = new HashMap<>();
-        Map<Outcome, Long> skipped = new HashMap<>();
+        for (Slice<R> slice : slices) {
+            rows.addAll(slice.rows());
+            sources.addAll(slice.sources());
+            next.put(slice.tp(), slice.nextOffset());
+        }
+        if (!rows.isEmpty() && !persist(rows, sources, batchStart)) {
+            return;
+        }
+        for (Slice<R> slice : slices) {
+            slice.skipped().forEach((outcome, count) -> metrics.record(name, outcome, count));
+        }
+        commitWithBackoff(next, "位点");
+    }
+
+    private Slice<R> decode(TopicPartition tp, List<ConsumerRecord<String, byte[]>> records, List<BadRecord> bad) {
+        List<R> rows = new ArrayList<>(records.size());
+        List<ConsumerRecord<String, byte[]>> sources = new ArrayList<>(records.size());
+        Map<Outcome, Long> skipped = new EnumMap<>(Outcome.class);
         for (ConsumerRecord<String, byte[]> record : records) {
             Decoded<R> decoded = decoder.decode(record);
             if (decoded.row() != null) {
@@ -271,100 +334,97 @@ public final class ConsumerLoop<R> implements Runnable {
                 sources.add(record);
             } else {
                 skipped.merge(decoded.skipped(), 1L, Long::sum);
-                badRecords.add(Map.entry(record, decoded.skipped() == null ? "invalid" : decoded.skipped().name()));
+                bad.add(new BadRecord(record, decoded.skipped().name()));
                 log.warn("{} 跳过记录 topic={} partition={} offset={} 原因={}", name, record.topic(), record.partition(),
                         record.offset(), decoded.skipped());
             }
-            next.put(new TopicPartition(record.topic(), record.partition()), new OffsetAndMetadata(record.offset() + 1));
         }
-        Map<TopicPartition, Long> batchStart = new HashMap<>();
-        for (TopicPartition tp : records.partitions()) {
-            batchStart.put(tp, records.records(tp).get(0).offset());
-        }
-        if (!badRecords.isEmpty() && !flushDlqOrRetry(badRecords, next.keySet(), batchStart)) {
-            return;
-        }
-        if (!rows.isEmpty() && !persist(rows, sources, next.keySet(), batchStart)) {
-            return;
-        }
-        skipped.forEach((outcome, count) -> metrics.record(name, outcome, count));
-        commitWithBackoff(next, "位点");
+        return new Slice<>(tp, rows, sources, records.getFirst().offset(),
+                new OffsetAndMetadata(records.getLast().offset() + 1), skipped);
     }
 
-    private boolean flushDlqOrRetry(List<Map.Entry<ConsumerRecord<String, byte[]>, String>> badRecords,
-                                    Set<TopicPartition> partitions, Map<TopicPartition, Long> batchStart) {
-        if (dlqSink == null) {
+    /** @return true = 坏消息都已写进死信（或没有）；false = 批次作废（停止或分区被收走），不提交 */
+    private boolean deadLetter(List<BadRecord> bad, Map<TopicPartition, Long> batchStart) {
+        DlqSink dlq = dlqSink;
+        if (dlq == null || bad.isEmpty()) {
             return true;
         }
         Duration delay = retryInitial;
         boolean paused = false;
         try {
-            while (running) {
+            while (true) {
                 try {
-                    for (var entry : badRecords) {
-                        routeBadRecordToDlq(entry.getKey(), entry.getValue());
+                    for (BadRecord b : bad) {
+                        publishDeadLetter(dlq, b.record(), b.reason());
                     }
                     return true;
                 } catch (RuntimeException e) {
-                    log.error("{} 写入死信 {} 失败，拒绝提交位点，{} 后重试：{}", name, dlqTopic, delay, e.toString());
+                    log.error("{} dead letter write failed, offsets stay uncommitted, retry in {}", name, delay, e);
                 }
                 if (!running) {
                     return false;
                 }
                 if (!paused) {
-                    consumer.pause(consumer.assignment());
+                    pauseForRetry();
                     paused = true;
-                    pausedForRetry = true;
                 }
-                backoff.await(delay, this::pollWhilePaused);
-                updateLagWhilePaused(batchStart);
-                if (!running || revokedDuringBatch.stream().anyMatch(partitions::contains)) {
+                if (!awaitRetry(delay, batchStart)) {
                     return false;
                 }
-                delay = delay.multipliedBy(2).compareTo(retryMax) > 0 ? retryMax : delay.multipliedBy(2);
+                delay = nextDelay(delay);
             }
-            return false;
         } finally {
             if (paused) {
-                pausedForRetry = false;
-                Set<TopicPartition> resume = new HashSet<>(consumer.paused());
-                resume.retainAll(consumer.assignment());
-                consumer.resume(resume);
+                resumeAfterRetry();
             }
         }
     }
 
+    /** 写不进就计一次失败再抛出：两处调用方都不提交位点、退避重来。 */
+    private void publishDeadLetter(DlqSink dlq, ConsumerRecord<String, byte[]> record, String reason) {
+        try {
+            dlq.publish(record, reason);
+        } catch (RuntimeException e) {
+            metrics.deadLetterError(name);
+            throw e;
+        }
+    }
+
+    private void pauseForRetry() {
+        consumer.pause(consumer.assignment());
+        pausedForRetry = true;
+    }
+
+    /** 恢复仍分给自己的分区（收走的再 resume 会抛 IllegalStateException）；停拉等人工的不恢复。 */
+    private void resumeAfterRetry() {
+        pausedForRetry = false;
+        Set<TopicPartition> resume = new HashSet<>(consumer.paused());
+        resume.retainAll(consumer.assignment());
+        resume.removeAll(held);
+        consumer.resume(resume);
+    }
+
+    /** 暂停着退避一次；返回 false = 正在停止或这一批的分区被收走，整批作废（位点没提交，会被重新消费）。 */
+    private boolean awaitRetry(Duration delay, Map<TopicPartition, Long> batchStart) {
+        backoff.await(delay, this::pollWhilePaused);
+        updateLagWhilePaused(batchStart);
+        if (!running || revokedDuringBatch.stream().anyMatch(batchStart::containsKey)) {
+            log.warn("{} 待处理批次的分区被收走或正在停止，整批作废（位点未提交，会被重新消费）", name);
+            return false;
+        }
+        return true;
+    }
+
+    private Duration nextDelay(Duration delay) {
+        Duration doubled = delay.multipliedBy(2);
+        return doubled.compareTo(retryMax) > 0 ? retryMax : doubled;
+    }
+
     /**
-     * 每分区独立攒批并行落库（实例级落库并发受 {@code dbPermits} = {@code poolSize - 1} 约束）：
+     * 每分区独立攒批并行落库（本循环的并发受 {@code dbPermits} 约束）：
      * 落库成功的分区各自提交位点；失败或重平衡收走的分区按旧重试/重放语义回退，绝不丢数据、绝不跨分区相互阻塞。
      */
-    private void processPartitionsInParallel(ConsumerRecords<String, byte[]> records) {
-        record PartitionSlice<R>(TopicPartition tp, List<R> rows, List<ConsumerRecord<String, byte[]>> sources,
-                                 OffsetAndMetadata nextOffset, long startOffset, Map<Outcome, Long> skipped) {}
-        List<PartitionSlice<R>> slices = new ArrayList<>(records.partitions().size());
-        for (TopicPartition tp : records.partitions()) {
-            List<ConsumerRecord<String, byte[]>> partRecs = records.records(tp);
-            if (partRecs.isEmpty()) continue;
-            List<R> rows = new ArrayList<>(partRecs.size());
-            List<ConsumerRecord<String, byte[]>> sources = new ArrayList<>(partRecs.size());
-            Map<Outcome, Long> skipped = new HashMap<>();
-            long lastOffset = partRecs.get(0).offset();
-            for (ConsumerRecord<String, byte[]> rec : partRecs) {
-                Decoded<R> decoded = decoder.decode(rec);
-                if (decoded.row() != null) {
-                    rows.add(decoded.row());
-                    sources.add(rec);
-                } else {
-                    skipped.merge(decoded.skipped(), 1L, Long::sum);
-                    log.warn("{} 跳过记录 topic={} partition={} offset={} 原因={}", name, rec.topic(), rec.partition(),
-                            rec.offset(), decoded.skipped());
-                }
-                lastOffset = rec.offset();
-            }
-            slices.add(new PartitionSlice<>(tp, rows, sources, new OffsetAndMetadata(lastOffset + 1),
-                    partRecs.get(0).offset(), skipped));
-        }
-
+    private void persistInParallel(List<Slice<R>> slices) {
         Map<TopicPartition, java.util.concurrent.Future<Boolean>> futures = new HashMap<>(slices.size());
         for (var slice : slices) {
             if (slice.rows().isEmpty()) {
@@ -397,7 +457,7 @@ public final class ConsumerLoop<R> implements Runnable {
         }
 
         Map<TopicPartition, OffsetAndMetadata> committed = new HashMap<>();
-        List<PartitionSlice<R>> failedSlices = new ArrayList<>();
+        List<Slice<R>> failedSlices = new ArrayList<>();
         for (var slice : slices) {
             boolean ok = false;
             try {
@@ -420,7 +480,7 @@ public final class ConsumerLoop<R> implements Runnable {
         // 遇到可恢复故障的分区回落原单分区暂停退避重试，保住组成员身份与不丢语义
         for (var slice : failedSlices) {
             if (!running || revokedDuringBatch.contains(slice.tp())) continue;
-            if (persist(slice.rows(), slice.sources(), Set.of(slice.tp()), Map.of(slice.tp(), slice.startOffset()))) {
+            if (persist(slice.rows(), slice.sources(), Map.of(slice.tp(), slice.startOffset()))) {
                 slice.skipped().forEach((outcome, count) -> metrics.record(name, outcome, count));
                 commitWithBackoff(Map.of(slice.tp(), slice.nextOffset()), "分区 " + slice.tp() + " 重试位点");
             }
@@ -428,8 +488,7 @@ public final class ConsumerLoop<R> implements Runnable {
     }
 
     /** @return true = 已落库（可以提交）；false = 批次作废（停止或分区被收走），不提交 */
-    private boolean persist(List<R> rows, List<ConsumerRecord<String, byte[]>> sources, Set<TopicPartition> partitions,
-                            Map<TopicPartition, Long> batchStart) {
+    private boolean persist(List<R> rows, List<ConsumerRecord<String, byte[]>> sources, Map<TopicPartition, Long> batchStart) {
         Duration delay = retryInitial;
         boolean paused = false;
         try {
@@ -459,32 +518,24 @@ public final class ConsumerLoop<R> implements Runnable {
                     return false;
                 }
                 if (!paused) {
-                    consumer.pause(consumer.assignment());
+                    pauseForRetry();
                     paused = true;
-                    pausedForRetry = true;
                 }
-                backoff.await(delay, this::pollWhilePaused);
-                updateLagWhilePaused(batchStart);
-                if (!running || revokedDuringBatch.stream().anyMatch(partitions::contains)) {
-                    log.warn("{} 待落库批次的分区被收走或正在停止，整批作废（位点未提交，会被重新消费）", name);
+                if (!awaitRetry(delay, batchStart)) {
                     return false;
                 }
-                delay = delay.multipliedBy(2).compareTo(retryMax) > 0 ? retryMax : delay.multipliedBy(2);
+                delay = nextDelay(delay);
             }
         } finally {
             if (paused) {
-                pausedForRetry = false;
-                // 只恢复仍分配给自己的分区（重平衡收走的分区再 resume 会抛 IllegalStateException）
-                Set<TopicPartition> resume = new HashSet<>(consumer.paused());
-                resume.retainAll(consumer.assignment());
-                consumer.resume(resume);
+                resumeAfterRetry();
             }
         }
     }
 
     /** 暂停期间 poll（保住组成员身份、触发重平衡回调）；万一拉到记录（不该发生）就退回去，留待恢复后重新消费。 */
     private void pollWhilePaused() {
-        ConsumerRecords<String, byte[]> unexpected = consumer.poll(pollTimeout);
+        ConsumerRecords<String, byte[]> unexpected = poll();
         for (TopicPartition tp : unexpected.partitions()) {
             consumer.seek(tp, unexpected.records(tp).get(0).offset());
         }
@@ -506,7 +557,10 @@ public final class ConsumerLoop<R> implements Runnable {
                 }
                 rejected++;
                 ConsumerRecord<String, byte[]> source = sources.get(i);
-                routeBadRecordToDlq(source, e.getClass().getSimpleName());
+                DlqSink dlq = dlqSink;
+                if (dlq != null) {
+                    publishDeadLetter(dlq, source, e.getClass().getSimpleName());
+                }
                 poison.error("{} 数据库拒绝的行 topic={} partition={} offset={} row={} 错误={}", name, source.topic(),
                         source.partition(), source.offset(), rows.get(i), e.toString());
             }

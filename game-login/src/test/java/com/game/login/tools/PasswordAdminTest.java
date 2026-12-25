@@ -21,7 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * 存量口令迁移工具：只给已存在、还没有哈希的账号写一次；口令从标准输入读两行；不改密、不注册。内存 H2（MySQL 模式，库名转小写）。
+ * 口令账号写入工具：给已存在、还没有哈希的账号写一次，或开通新账号；口令从标准输入读两行；不改密。内存 H2（MySQL 模式，库名转小写）。
  * 内存库名本身就是合法的部署命名空间，常规用例经环境变量 {@code GAME_NAMESPACE} 给它（规格：库名 = 命名空间），库名核对见最后几个用例。
  */
 class PasswordAdminTest {
@@ -60,12 +60,22 @@ class PasswordAdminTest {
     }
 
     private int runIn(Map<String, String> env, ByteArrayInputStream stdin, String... args) {
-        return PasswordAdmin.run(List.of(args), env, null, stdin, DriverManager::getConnection,
+        return PasswordAdmin.run(List.of(args), env, Map.of(), null, stdin, DriverManager::getConnection,
                 new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8));
     }
 
     private String err() {
         return err.toString(StandardCharsets.UTF_8);
+    }
+
+    private boolean exists(String account) throws SQLException {
+        try (Connection c = DriverManager.getConnection(url);
+             PreparedStatement s = c.prepareStatement("SELECT 1 FROM account WHERE account = ?")) {
+            s.setString(1, account);
+            try (ResultSet rs = s.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     private String hashOf(String account) throws SQLException {
@@ -88,12 +98,25 @@ class PasswordAdminTest {
     }
 
     @Test
-    void 已有哈希的账号不改密_不存在的账号不注册() throws SQLException {
+    void 已有哈希的账号不改密_不存在的账号没说开通就不建() throws SQLException {
         assertThat(run("p\np\n", "--account", "robot_0002", "--password-stdin")).isEqualTo(1);
         assertThat(hashOf("robot_0002")).isEqualTo("$argon2id$v=19$x");
         assertThat(err.toString(StandardCharsets.UTF_8)).contains("不支持改密");
         assertThat(run("p\np\n", "--account", "robot_9999", "--password-stdin")).isEqualTo(1);
-        assertThat(err.toString(StandardCharsets.UTF_8)).contains("不注册新账号");
+        assertThat(err()).contains("pass --create");
+        assertThat(exists("robot_9999")).isFalse();
+    }
+
+    @Test
+    void 开通新的口令账号_已存在的拒绝且不动它() throws SQLException {
+        assertThat(run("s3cret\ns3cret\n", "--account", "robot_9999", "--create", "--password-stdin")).isZero();
+        assertThat(Argon2id.verify("s3cret", hashOf("robot_9999"))).isTrue();
+        for (String existing : List.of("robot_0001", "robot_0002", "robot_9999")) {
+            String before = hashOf(existing);
+            assertThat(run("other\nother\n", "--account", existing, "--create", "--password-stdin")).as(existing).isEqualTo(1);
+            assertThat(hashOf(existing)).as(existing).isEqualTo(before);
+        }
+        assertThat(err()).contains("account already exists");
     }
 
     @Test
@@ -111,9 +134,7 @@ class PasswordAdminTest {
         assertThat(run("", "--password-stdin", "--account")).as("缺值").isEqualTo(2);
         assertThat(run("", "--account", " bad", "--password-stdin")).as("账号不合法同基线回 1").isEqualTo(1);
         assertThat(run("", "--account", "robot_0001", "--jdbc-url-env", " ", "--password-stdin")).isEqualTo(1);
-        int missingUrl = PasswordAdmin.run(List.of("--account", "robot_0001", "--password-stdin"), Map.of(), null,
-                new ByteArrayInputStream(new byte[0]), DriverManager::getConnection,
-                new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8));
+        int missingUrl = runIn(Map.of(), stdin(""), "--account", "robot_0001", "--password-stdin");
         assertThat(missingUrl).isEqualTo(1);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains(PasswordAdmin.DEFAULT_URL_ENV);
     }
@@ -121,18 +142,25 @@ class PasswordAdminTest {
     @Test
     void 连接串与数据库错误都不回显库口令() {
         String goDsn = "root:TOPSECRET@tcp(127.0.0.1:3306)/game";
-        int notJdbc = PasswordAdmin.run(List.of("--account", "robot_0001", "--password-stdin"),
-                Map.of(PasswordAdmin.DEFAULT_URL_ENV, goDsn), null,
-                new ByteArrayInputStream("p\np\n".getBytes(StandardCharsets.UTF_8)), DriverManager::getConnection,
-                new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8));
+        int notJdbc = runIn(Map.of(PasswordAdmin.DEFAULT_URL_ENV, goDsn), stdin("p\np\n"),
+                "--account", "robot_0001", "--password-stdin");
         assertThat(notJdbc).isEqualTo(1);
         String badUrl = "jdbc:mysq://127.0.0.1:3306/game?user=root&password=TOPSECRET";
-        int driverError = PasswordAdmin.run(List.of("--account", "robot_0001", "--password-stdin"),
-                Map.of(PasswordAdmin.DEFAULT_URL_ENV, badUrl), null,
-                new ByteArrayInputStream("p\np\n".getBytes(StandardCharsets.UTF_8)), DriverManager::getConnection,
-                new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8));
+        int driverError = runIn(Map.of(PasswordAdmin.DEFAULT_URL_ENV, badUrl), stdin("p\np\n"),
+                "--account", "robot_0001", "--password-stdin");
         assertThat(driverError).isEqualTo(1);
         assertThat(err.toString(StandardCharsets.UTF_8)).contains("08001").doesNotContain("TOPSECRET");
+    }
+
+    @Test
+    void 连接入口自己拒绝时_原因看得见() {
+        int code = PasswordAdmin.run(List.of("--account", "robot_0001", "--password-stdin"),
+                Map.of(PasswordAdmin.DEFAULT_URL_ENV, url, "GAME_NAMESPACE", database), Map.of(), null, stdin("p\np\n"),
+                u -> {
+                    throw new SQLException("missing writer grant");
+                }, new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8));
+        assertThat(code).isEqualTo(1);
+        assertThat(err()).contains("missing writer grant");
     }
 
     @Test

@@ -72,6 +72,20 @@ class EquipmentFeatureTest {
         removed = RemoveGemResponse.parseFrom(frames.getLast().getSerializedMessage());
         assertThat(removed.getErrorMessage().getId()).isEqualTo(28019); assertThat(removed.hasBag()).isFalse(); assertThat(removed.hasEquipment()).isFalse();
     }
+    @Test void 穿装备认请求里点名的槽_编号为0的请求先按非法参数拒() throws Exception {
+        var f = new EquipmentFixture(); long id = f.grant(1, 1); var handler = handler(f, RunMode.DEV);
+        var frames = call(f, handler, "EquipItem", EquipItemRequest.newBuilder().setItemId(id).setTargetSlot(1).build());
+        assertThat(EquipItemResponse.parseFrom(frames.getLast().getSerializedMessage()).getErrorMessage().getId()).isZero();
+        assertThat(f.item(id).slot()).isEqualTo(1);
+        frames = call(f, handler, "EquipItem", EquipItemRequest.getDefaultInstance());
+        assertThat(EquipItemResponse.parseFrom(frames.getLast().getSerializedMessage()).getErrorMessage().getId()).isEqualTo(1005);
+        frames = call(f, handler, "UnequipItem", UnequipItemRequest.getDefaultInstance());
+        assertThat(UnequipItemResponse.parseFrom(frames.getLast().getSerializedMessage()).getErrorMessage().getId()).isEqualTo(1005);
+        frames = call(f, handler, "InlayGem", InlayGemRequest.newBuilder().setItemId(id).build());
+        assertThat(InlayGemResponse.parseFrom(frames.getLast().getSerializedMessage()).getErrorMessage().getId()).isEqualTo(1005);
+        frames = call(f, handler, "RemoveGem", RemoveGemRequest.getDefaultInstance());
+        assertThat(RemoveGemResponse.parseFrom(frames.getLast().getSerializedMessage()).getErrorMessage().getId()).isEqualTo(1005);
+    }
     @Test void GM生产拒绝_开发发放上限99_冻结用装备业务码() throws Exception {
         var f = new EquipmentFixture();
         var request = GmGrantItemRequest.newBuilder().setConfigId(1).setCount(1).build();

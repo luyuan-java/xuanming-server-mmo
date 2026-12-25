@@ -172,14 +172,14 @@ public final class SpectateRedisFixture {
 
     // ---------------------------------------------------------------- 观战标记
 
-    /** 直接放一个标记（覆盖已有的），TTL 360 s。值按 UTF-8 写入。 */
+    /** 直接放一个标记（覆盖已有的），TTL 3780 s。值按 UTF-8 写入。 */
     public void putMark(long playerId, String value) {
-        redis.getBucket(markKey(playerId), StringCodec.INSTANCE).set(value, Duration.ofSeconds(360));
+        redis.getBucket(markKey(playerId), StringCodec.INSTANCE).set(value, Duration.ofSeconds(3_780));
     }
 
     /** 直接放一个标记，值是任意字节（可以不是合法的 UTF-8）。 */
     public void putMarkBytes(long playerId, byte[] value) {
-        redis.getBucket(markKey(playerId), ByteArrayCodec.INSTANCE).set(value, Duration.ofSeconds(360));
+        redis.getBucket(markKey(playerId), ByteArrayCodec.INSTANCE).set(value, Duration.ofSeconds(3_780));
     }
 
     public Optional<String> markOf(long playerId) {
@@ -200,7 +200,7 @@ public final class SpectateRedisFixture {
 
     // ---------------------------------------------------------------- 落点记录
 
-    /** 经真写者写一条落点（HASH 两个字段 + TTL 360 s）。 */
+    /** 经真写者写一条落点（HASH 两个字段 + TTL 3780 s）。 */
     public void putPlacement(BattlePlacement placement) {
         if (!placements.write(placement)) {
             throw new AssertionError("落点写入失败 battle_id=" + Long.toUnsignedString(placement.getBattleId()));
@@ -225,7 +225,7 @@ public final class SpectateRedisFixture {
         if (a == null && pb == null) {
             hash.put("other", new byte[] {1});
         }
-        hash.expire(Duration.ofSeconds(360));
+        hash.expire(Duration.ofSeconds(3_780));
     }
 
     public boolean placementExists(long battleId) {

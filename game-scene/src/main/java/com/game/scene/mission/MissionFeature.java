@@ -2,6 +2,7 @@ package com.game.scene.mission;
 
 import static com.game.scene.world.SceneMessageIds.tip;
 
+import com.game.localization.ServerTextIds;
 import com.game.proto.GetMissionListRequest;
 import com.game.proto.GetMissionListResponse;
 import com.game.proto.MissionActionRequest;
@@ -30,13 +31,13 @@ import java.util.TreeSet;
 public final class MissionFeature implements SceneFeature {
 
     private static final String SERVICE = "SceneMissionClientPlayer";
-    static final String REASON_UNCONFIGURED = "任务配置暂不可用";
-    static final String REASON_ACTIVE = "完成任务目标后领取奖励";
-    static final String REASON_COMPLETED = "任务已完成";
-    static final String REASON_CLAIM_RETRY = "当前状态暂不可领奖，请稍后重试";
-    static final String REASON_TYPE_OCCUPIED = "请先完成同类型任务";
-    static final String REASON_NOT_OPEN = "任务所需玩法暂未开放";
-    static final String REASON_NOT_ACCEPTABLE = "当前条件下暂不可接取";
+    static final String REASON_UNCONFIGURED = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_CONFIG_UNAVAILABLE);
+    static final String REASON_ACTIVE = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_COMPLETE_TO_CLAIM);
+    static final String REASON_COMPLETED = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_COMPLETED);
+    static final String REASON_CLAIM_RETRY = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_CANNOT_CLAIM_NOW);
+    static final String REASON_TYPE_OCCUPIED = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_SAME_TYPE_ACTIVE);
+    static final String REASON_NOT_OPEN = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_FEATURE_NOT_OPEN);
+    static final String REASON_NOT_ACCEPTABLE = ServerTextIds.encode(ServerTextIds.SERVER_MISSION_CANNOT_ACCEPT);
 
     private final MissionService missions;
 

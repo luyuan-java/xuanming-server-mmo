@@ -50,7 +50,7 @@ final class TradeMysqlFixture implements AutoCloseable {
 
     static TradeMysqlFixture create() throws SQLException {
         try{
-            var options=AuthoritySqlFixture.Options.fromEnvironment(BASE_URL,USER,PASSWORD,"game_trade",!Boolean.getBoolean("game.it.require-tidb"),List.of(1));
+            var options=AuthoritySqlFixture.Options.fromEnvironment(BASE_URL,USER,PASSWORD,"game_trade",!Boolean.getBoolean("game.it.require-tidb"));
             var authority=AuthoritySqlFixture.prepare(options,(connection,principal)->{
                 TradeTables.registry().initializeFresh(connection,principal);
                 try(var sql=connection.createStatement()){sql.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,zone_id INT UNSIGNED NOT NULL DEFAULT 1)");}
@@ -58,7 +58,7 @@ final class TradeMysqlFixture implements AutoCloseable {
             DruidDataSource ds=new DruidDataSource();
             try{ds.setUrl(authority.jdbcUrl(PARAMS));ds.setUsername(authority.normalUser());ds.setPassword(authority.normalPassword());ds.setMaxActive(64);ds.setMaxWait(10_000);ds.setDefaultTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
                 AuthorityDataSourcePolicy.protectDruid(ds,authority.writerBoot(),!options.allowMySql());
-                TradeTables.sync(ds,java.time.Duration.ofMinutes(1));return new TradeMysqlFixture(authority.database(),ds,authority);
+                TradeTables.sync(ds);return new TradeMysqlFixture(authority.database(),ds,authority);
             }catch(Exception failure){ds.close();try{authority.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
         }catch(SQLException failure){throw failure;}catch(Exception failure){throw new SQLException("隔离交易SQL夹具初始化失败",failure);}
     }

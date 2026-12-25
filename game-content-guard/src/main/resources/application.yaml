@@ -11,19 +11,30 @@ server:
   address: ${GAME_MANAGEMENT_ADDRESS:127.0.0.1}
 
 management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        # 要求词库时，没有加载到词库的副本不就绪、不接流量（contentGuardHealthIndicator）
+        readiness:
+          include: readinessState,contentGuard
   endpoints:
     web:
       exposure:
         include: health,prometheus
 
 game:
+  # 按方法热关停（运维止血阀）：每秒全量读 Redis 哈希 game:killswitch；失联超过 60 s 整体放行（fail-open）
+  killswitch:
+    enabled: true
   advertise-host: ${GAME_ADVERTISE_HOST:127.0.0.1}
   dubbo:
     login-url: ${GAME_LOGIN_URL:tri://127.0.0.1:20881}
   content-guard:
-    require-lexicon: false
+    # 没有加载到词库就不接请求。生产必须 true，否则拒绝启动（ProductionGate；同 mmorpg：只凭内置的几个词等于没有屏蔽字）。
+    require-lexicon: ${GAME_CONTENT_GUARD_REQUIRE_LEXICON:false}
     max-text-bytes: 4096
-    lexicon-file: ""
     platform:
       sync-timeout-ms: 1500
       world-timeout-ms: 250

@@ -1,5 +1,8 @@
 # 跨节点换图与归属交接（批次 5.2）移植统一规格：从 mmorpg 基线到 Java 版
 
+> **2026-12-24 订正（归属还被持有时进游戏）**：正文里「夺权撞 Held、等不到回 2005、客户端稍后重试」的说法都已作废：login 现在先受理，由 gate 隔 1–2 s 重发接着等，
+> 至多 35 s，进去就是 79 晚到，等不到推 23 {3023}；2005 只剩「同一角色的另一次进游戏在途」与「没问到归属在谁手里预算就用完」。以 `docs/design/architecture.md` §4.1「等归属的进游戏」、§7 第 2 步为准。
+>
 > **基线**：mmorpg `26ceb70ca`，与 `contract/SOURCE.properties:4` 的 `mmorpg.commit` 相同。Java 侧以 `58afbba` 为准（HEAD）。
 > 写作时工作区里有批次 5.1（主世界多频道）正在实现的未提交改动，**正好落在本批要动的文件上**：
 > `game-scene` 的 `SceneWorld.java`、`ClientRequestHandler.java`、`SceneNode.java`、`Scene.java`、`TeamFollowService.java`、`SceneMetrics.java`、
@@ -102,7 +105,7 @@ gate 改绑；目标节点的「交出进场」；scene → scene-manager 的选
 | 镜像自动进场（CreateScene 应答驱动，落到别的节点时同样走 18 交接，`sm_reply.cpp:136-176`）；副本 | **5.3** | 复用同一原语：`SceneTransfers.begin(player, Target(node, scene), Reason.MIRROR / DUNGEON, playerRequested = true)`；63 的镜像分支（`ClientRequestHandler.java:216-217`）届时改为「请求建场景，再 begin」 |
 | 跨 zone 传送（同一个 `StartTravelHandoff`，targetZone ≠ 本 zone，`player_lifecycle.cpp:2745-2816`；SM 第 2 步 `enterscenelogic.go:366-431`、`:1006-1088`） | **5.4** | 交出事务相同（Java 单库 `game`，`player.zone_id` 列已在，`schema.sql:14`）；`PlayerTransfer` 预留字段 7 承载 `redirect{gate 地址, 令牌}`，gate 推 124 而不是改绑；失败码 3027 / 13000 按跨 zone 分支（`player_lifecycle.cpp:2826-2829`、`:2856-2860`）；冻结闸共用。**落地（2026-10-11，批次 5.4）**：交出用同一个原语，但多一个 `HandOffMode.RELEASE`（E+1 同时 `owner_released = 1`，第二条腿由目标 zone 的登录夺权得 E+2；「交出事务相同」的说法以此为准，`zone-travel-spec.md` X1、§8.4 勘误 3）；字段 7 = `ZoneRedirect redirect`，gate 推 124 而不是改绑 |
 | 疏散 / 排空改派（也写标记并发不带等待者的 `EnterScene(0,0)`，`player_lifecycle.cpp:2249-2363`）、死节点接管（`enterscenelogic.go:300-331`、`:840-940`）、再入屏障 | **5.5** | 疏散 = 服务器发起的批量 `begin(…, Reason.EVACUATE, playerRequested = false)`，失败不推 tip，并发受存储线程池约束（`StoragePlayerRepository.java:170-176`）。死节点无法交出，只能等租约过期（30 s）；5.5 若要提前释放必须先确认旧进程已不能写库 |
-| A1′ 断线释放标记（`exit_release_mark.h:16-19`；交接在途压制 A1′，`player_lifecycle.cpp:2064`、`:2129-2131`） | 基线横跨 reconnect 与 5.2 | Java 不需要：断线即写回并释放（`SceneWorld.java:637-667`），重连按新 epoch 从库重载（`architecture.md:637`） |
+| A1′ 断线释放标记（`exit_release_mark.h:16-19`；交接在途压制 A1′，`player_lifecycle.cpp:2064`、`:2129-2131`） | 基线横跨 reconnect 与 5.2 | Java 不需要：离场就写回并释放，断线保留期间的重连由 login 请旧实例让出，再按新 epoch 从库重载（`architecture.md` §7） |
 | 回合制战斗在途闸（63 的 3023、资产通道 27002） | **6.3** | 交出与战斗冻结互斥：`begin` 拒绝战斗中的玩家，`PrepareBattle` 拒绝 `switchState ≠ NONE` 的玩家（批次 6.3 已落地，两条都兑现，见 §11.7） |
 
 ### 0.5 与已有冻结闸桩的关系
@@ -524,7 +527,7 @@ Client   Gate                Scene A(源)                         SM            
 | 成功 | 63 应答 → 79 / 21 / 47；旁人 51 | — | 63 应答 → 旁人 51 → 79（新 scene_id）/ 21（新实体号）/ 47（非空才发）；目标旁人 21 | 一次 Dubbo + 一笔事务 + 加载 |
 | 重选挑回本节点（V1） | 实例变了 79 / 21（+51）；同一实例什么都不发 | — | 结果在本节点：本地 `switchScene`（51 / 79 / 21 / 47）；就是当前场景：什么都不发 | Dubbo 往返 |
 | 准入拒绝 | 63 应答 3004 / 3023 / 3014 / 3005 / 3008 / 1003 | 立即 | 63 应答 3014 / 3005 / 3023（镜像）/ 3008；3004、缺会话快照不会出现 | 立即 |
-| 第一跳非 18 / 传输失败 | 23 `{3023}` / 23 `{1003}` | ≤ 10 s | 选目标拒绝 23 `{3023}`；调用失败 / 超时 23 `{1003}` | ≤ 4 s |
+| 第一跳非 18 / 传输失败 | 23 `{3023}` / 23 `{1003}` | ≤ 10 s | 选目标拒绝 23 `{3023}`（选线的三种原因见 §5.10 F1）；调用失败 / 超时 23 `{3028}` | ≤ 4 s |
 | 交接起不来 | 23 `{3014}` 或 `{3023}` | 一次往返 | 选目标回来时实例已不在 / 令牌不符：丢弃（无可见） | — |
 | 标记没发出就失败 / B4 | 23 `{3023}`，解冻留在 A | ≤ 30–35 s | 交出未提交（LeaseTooShort / 探测 NotCommitted）：23 `{3023}`，原地解冻 | ≤ 约 15 s |
 | B5（路由失败、单调回滚） | 23 `{3023}`，留在 A（采纳 E+2） | 约 5 s + 往返 | 不存在（没有回滚） | — |
@@ -547,7 +550,7 @@ Client   Gate                Scene A(源)                         SM            
 | 移动上报 134 / 132 / 131 | 静默丢 | `player_movement_handler.cpp:167-205` | DROP |
 | 服务器外推 / 加速 | 冻结实体被 exclude | `movement.cpp:44-52`；`movement_acceleration.cpp:10-13` | 冻结时 `stopMotion()`（`ScenePlayer.java:234-236`），速度为 0 不外推 |
 | RoutePlayerStringMsg | 静默丢（IMPORTANT 级打 ERROR） | `scene_handler.cpp:733-754` | Java 无此通道 |
-| 放技能 84 | **请求不拒**；到施法点时冻结施法者 no-op（`HandleGeneralSkillSpell` / `HandleChannelSkillSpell`）；冻结目标的伤害丢弃 | `skill.cpp:47-56`、`:264`、`:323`、`:611` | ALLOW（Java 的伤害 / buff 两版都未生效，`PARITY.md:77`、`:80`；施法运行态不持久化） |
+| 放技能 84 | **请求不拒**；到施法点时冻结施法者 no-op（`HandleGeneralSkillSpell` / `HandleChannelSkillSpell`）；冻结目标的伤害丢弃 | `skill.cpp:47-56`、`:264`、`:323`、`:611` | ALLOW（Java 有意不接伤害 / buff，见 `docs/design/architecture.md` §4.9；施法运行态不持久化） |
 | 货币加 / 扣 | `kAssetFrozen` 27003 | `currency_system.cpp:105-114`、`:228-235` | 入口 GATED + 服务闸 27003 |
 | GM 封禁 / 解封货币 | 1005 | `player_currency_handler.cpp:102-108`、`:129-135` | REJECT 1005 |
 | 背包加 / 删 | 1005 | `bag_service.cpp:76-90`、`:158`、`:239`、`:313`、`:353` | GATED 1005 |
@@ -930,7 +933,7 @@ client     gate G                     源 scene S                     scene-mana
 | READ_ONLY | 43、77（`:104`、`:107`）；54（`CurrencyFeature.java:37`）；167（`AttributeFeature.java:58`）；191（`BagFeature.java:48`）；193（`MissionFeature.java:47`）；190（`ActivityFeature.java:36`）；181（`PetFeature.java:47`） | 照常（只读冻结内存） |
 | GATED | 168 / 172 / 174 / 171 / 169 / 175（`AttributeFeature.java:60-98`）；192（`BagFeature.java:49`）；194 / 195（`MissionFeature.java:49-53`）；182–189（`PetFeature.java:49-92`）；37 / 49（`CurrencyFeature.java:39-40`） | 进处理器，由服务闸回基线码：1005，货币加 / 扣 27003 |
 | REJECT（缺省） | 173（`AttributeFeature.java:70`）；94 / 95（`CurrencyFeature.java:41-44`）；以后新加且没声明的方法 | 回应答内 `error_message{1005}`（与 `replyUnavailable` 同形，`ClientRequestHandler.java:241-258`） |
-| ALLOW | 84（`SkillFeature.java:28`） | 照常：基线 84 请求不拒、只在施法点 no-op（`skill.cpp:264`、`:323`）；Java 的施法运行态不持久化，伤害 / buff 两版都未生效 |
+| ALLOW | 84（`SkillFeature.java:28`） | 照常：基线 84 请求不拒、只在施法点 no-op（`skill.cpp:264`、`:323`）；Java 的施法运行态不持久化，伤害 / buff 有意不接（`docs/design/architecture.md` §4.9） |
 
 2. **资产通道**（`AssetOpService.java:196-202`）：FREEZING 回 RETRY 27003；RESOLVING 放行。已见的 seq 照常只读答复（durable 看 `persistedState`，交出提交后由目标节点据实回报）。
 3. **世界内部**：在线存盘、`requestSave`、组队跟随、5.1 改派、续约失去、围栏拒踢人，按 §5.5 跳过。
@@ -941,8 +944,8 @@ client     gate G                     源 scene S                     scene-mana
 
 | # | 失败点 | 归属与数据 | 客户端 | 指标 |
 |---|---|---|---|---|
-| F1 | `selectSwitchTarget` 业务拒绝 | 不变 | 23 `{3023}` | `switch_resolves{rejected}` |
-| F2 | `selectSwitchTarget` 调用失败或超时 | 不变；软预占按 TTL 过期 | 23 `{1003}` | `switch_resolves{error}` |
+| F1 | `selectSwitchTarget` 业务拒绝 | 不变 | 23 `{3023}`；玩家自己选线的三种原因原样给：3029 / 3006 / 3030（2026-12-11 起） | `switch_resolves{rejected}` |
+| F2 | `selectSwitchTarget` 调用失败或超时 | 不变；软预占按 TTL 过期 | 23 `{3028}`（批次 5.6 起，原为 1003） | `switch_resolves{error}` |
 | F3 | 交出 LeaseTooShort | 仍是 E，未改 | 23 `{3023}`，留原地 | `transfers{lease_too_short}` |
 | F4 | 交出被围栏拒（Fenced） | 别人持有，不写回（反正会被拒） | 23 `{2017}` 后断开 | `transfers{fenced}` |
 | F5 | 结局不明，探测 NotCommitted | 仍是 E；原地解冻；冻结期间没有新改动 | 23 `{3023}`，留原地 | `transfers{aborted_in_place}` |
@@ -1111,7 +1114,7 @@ Java 从受理到出结论的最坏情形 ≈ 4（选目标）+ 15（交出 + �
 | B-6 | R7 应答丢失时冻结分身在 AOI 里留 30 s | `scene_node_service.cpp:150-155` | 分身至多留交出事务 + 探测的时长 |
 | B-7 | 跨节点换不同地图可能保留旧坐标（`mapChanged` 恒 false） | `player_scene.cpp:60-66`、`:98-104`（推导） | D10 落出生点 |
 | B-8 | 173 自动加点不过写前置，冻结中照改然后被丢 | `scene-core.md:333` | D9 回 1005 |
-| B-9 | 冻结目标的伤害只让伤害留 0，`DealDamage` 照跑，下次普攻加成仍可能落血 | `skill.cpp:703-705` 注释 | 不适用（伤害两版都未生效） |
+| B-9 | 冻结目标的伤害只让伤害留 0，`DealDamage` 照跑，下次普攻加成仍可能落血 | `skill.cpp:703-705` 注释 | 不适用（Java 有意不接实时伤害） |
 | B-10 | R11 撤回失败时不经本节点的落点拦不住，只靠 300 s TTL | `handoff_mark_withdraw.h:24-29` | 不适用 |
 
 ### 8.2 Java 移植时会踩的 / 残余风险
@@ -1230,7 +1233,7 @@ Java 从受理到出结论的最坏情形 ≈ 4（选目标）+ 15（交出 + �
 
 ### 10.3 scene 单测（`SceneWorldTest` / `ClientRequestHandlerTest` 风格，假仓库可控回调、假 sink 记录帧）
 
-- **63 分支**：Local 照旧（51 → 79 → 21 → 47）；Remote 先回 `{0}`；RESOLVING / FREEZING 期间再发 63 回 3014；选目标拒绝推 23 `{3023}`、失败推 23 `{1003}`；结果在本节点就本地换；
+- **63 分支**：Local 照旧（51 → 79 → 21 → 47）；Remote 先回 `{0}`；RESOLVING / FREEZING 期间再发 63 回 3014；选目标拒绝推 23 `{3023}`（选线的三种原因见 §5.10 F1）、失败推 23 `{3028}`；结果在本节点就本地换；
   结果就是当前场景什么都不发；token 过期丢弃；RESOLVING 期间离场 → 结果被丢弃。
 - **交出成功**：冻结前停下；快照与写入内容一致；旁人收到 51；本人在源节点收不到 79；`playerTransfer` 帧带 (E, E+1, T, t)；不拍 LOGOUT、不写位置；`ownedPlayers` 不再含该玩家；留下墓碑。
 - **交出失败**：LeaseTooShort → 解冻、23 `{3023}`、之后可写；Fenced → 踢 2017；Failed → 探测 NotCommitted 解冻 / HandedOff 照成功处理 / Lost 踢 3023；探测截止前读失败重试。
@@ -1358,7 +1361,7 @@ Q7 scene → scene-manager Dubbo `selectSwitchTarget`；Q8 PARITY「mmorpg 待�
 | K17 | §5.5「`onWriteFailed` 回调同样处理」并计 `link_gone` | 异步写失败照样释放 E+1、写重连租约，但计 `game_scene_link_dropped_total{reason="write_failed"}`（新 `LinkDrop.WRITE_FAILED`），**不**再计 `transfers{link_gone}` | `handed_off` 已在交给链路时计过，§7.2「每次交出恰好终结一次」优先；勾稽改为 `transfers{handed_off}` − `link_dropped{write_failed}` ≈ gate `rebound + stale + orphan + invalid` |
 | K18 | §7.2 冻结时长桶「沿用逻辑线程那组」 | 5 ms～20 s 共 13 个 | 逻辑线程那组止于 1 s，装不下带重试的库事务 |
 | K19 | §7.2 `transfer_enters{ok/failed}` | 只计明确的 ok / failed，被离开 / 断链 / 接管 / 停服取消的不计 | 取消不是目标节点的失败 |
-| K20 | §5.5 组队跟随与 5.1 改派跳过 | 跟随在 `switchPhase ≠ NONE` 时跳过（`team_follow{switching}`）；排空改派只跳过 FREEZING（`channel_relocations{switching}`）；`switchScene` 拒绝冻结中的玩家并记 ERROR（兜底） | 同规格，补上指标值与兜底 |
+| K20 | §5.5 组队跟随与 5.1 改派跳过 | 跟随在 `switchPhase ≠ NONE` 时跳过（`team_follow{switching}`）；排空改派只跳过 FREEZING（`channel_relocations{switching}`）；`switchScene` 拒绝冻结中的玩家并记 ERROR（兜底）。已经在队形里的不因选目标散队，冻结了才散（2026-12-25，[跟随流程 §8.5](../design/afk-follow-ws-and-clockcheck.md)） | 同规格，补上指标值与兜底 |
 | K21 | §5.5 墓碑 | 按会话记，每秒清过期，所在链路关闭时整批丢弃 | 链路没了就不会再有交叉的 leave |
 
 **冻结闸**
@@ -1371,7 +1374,7 @@ Q7 scene → scene-manager Dubbo `selectSwitchTarget`；Q8 PARITY「mmorpg 待�
 | K25 | §5.9 GATED 含 182–189 | 188 宝宝自动加点按表是 GATED，但它的服务没有写闸（只计算，同基线），冻结中照常应答 | 不改状态 |
 | K26 | §5.9 资产通道 | FREEZING 时未见 seq（含中止占位）回 RETRY 27003、什么都不记；已见 seq 照常只读答复，但冻结中**不触发补存**（补存限频不被占用，原地解冻后第一次重查立即补存）；另加两条目前不可达的防御分支（`checkAdd` 回 FROZEN、背包拒绝冻结玩家）也回 RETRY 27003，不记成永久拒绝 | 冻结中写不了库；防御分支不能把可重试的情形变成终态 |
 | K27 | §0.5 `CurrencyService` 加闸 | 加 / 扣 / `checkAdd` 在参数校验之后、封禁检查之前回 27003（基线顺序）；新增 `block` / `unblock` 冻结时回 1005，94 / 95 经它们；`Wallet` 加 `FROZEN` 与静态参数校验 | 同基线 |
-| K28 | §5.9 84 ALLOW | `SkillService.settle` 里「随 5.2」的 TODO 改写为：Java 刻意不照搬基线对冻结施法者的早退 | 施法运行态不持久化，伤害两版都未生效 |
+| K28 | §5.9 84 ALLOW | `SkillService.settle` 里「随 5.2」的 TODO 改写为：Java 刻意不照搬基线对冻结施法者的早退 | 施法运行态不持久化，实时伤害有意不接 |
 
 **gate**
 
@@ -1389,7 +1392,7 @@ Q7 scene → scene-manager Dubbo `selectSwitchTarget`；Q8 PARITY「mmorpg 待�
 
 | # | 规格 | 实现 | 原因 |
 |---|---|---|---|
-| K36 | §10.7 `GAME_SCENE_NODES=2` | 缺省 1（行为不变），只接受 1 / 2；第二个实例 `game-scene-2` 链路 21001、资产 21101、管理 18114，经命令行参数传；每个实例都带 `--game.scene.scene-manager-url=$GAME_SCENE_MANAGER_URL`；两个实例依次起，各等链路端口、资产端口与自己管理端口上的 ACTIVE 频道；日志 / pid 为 `game-scene-2.*`，`stop-slice.sh` 先停 `game-scene-2` | 节点号由 Redis 租约自动分 |
+| K36 | §10.7 `GAME_SCENE_NODES=2` | 缺省 1（行为不变），只接受 1 / 2（2026-12-25 起也接受 3：`game-scene-3`，链路 21002、资产 21102、管理 18124）；第二个实例 `game-scene-2` 链路 21001、资产 21101、管理 18114，经命令行参数传；每个实例都带 `--game.scene.scene-manager-url=$GAME_SCENE_MANAGER_URL`；两个实例依次起，各等链路端口、资产端口与自己管理端口上的 ACTIVE 频道；日志 / pid 为 `game-scene-2.*`，`stop-slice.sh` 先停 `game-scene-2` | 节点号由 Redis 租约自动分 |
 | K37 | §10.8 robot 步骤 | 用三个新账号（`<prefix>xn<tag>_1/_2/_3`）：前两个同场景就让 2 号 LeaveGame、等 6 s 重登（至多 4 次），3 号决定谁是 A、自己当留在 S_A 的观察者 C；63 在 MessageLimiter 表里没有行（缺省每秒 3 条），连发步骤前等 1.2 s，单测对着同步来的配表核对 | 不让限频在 scene 之前挡掉第二条 63 |
 | K38 | §10.7 M1–M11 | robot 覆盖 M1–M3、M8 与目标不存在、顶号；M4–M7、M9–M11（持行锁、kill -9、停 scene-manager、资产通道、停服交错、停续约）没有自动化（停服交错由 `SceneShutdownHandOffTest` 单测覆盖） | 需要人工注入故障 |
 | K39 | §10.8「改造」 | ReconnectScenario / TeamScenario 不用改（per-node 保持）；但 movement robot 假定 A、B 在同一场景实例，双节点切片上登录按人数把两人分到不同节点，起步条件不成立（「A、B 没有分到同一场景实例」），team robot 在双节点切片上只是碰巧同节点才过——两者照旧在单节点切片上跑；要在双节点上跑需让 B 先 63 到 A 的场景（未做） | 登录分配按人数挑频道 |

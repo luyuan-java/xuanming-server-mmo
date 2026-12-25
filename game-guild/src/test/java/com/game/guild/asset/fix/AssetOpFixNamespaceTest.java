@@ -26,7 +26,7 @@ class AssetOpFixNamespaceTest {
 
     private int run(AssetOpFixMain.StoreOpener opener, String... args) {
         return AssetOpFixMain.run(args, new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8),
-                opener, () -> 0L);
+                opener, () -> 0L, millis -> { });
     }
 
     private String err() {
@@ -81,8 +81,8 @@ class AssetOpFixNamespaceTest {
     @Test
     void 用法文案写的取值来源与实现一致() {
         // 实现：GameNamespaceBinder 按 StandardEnvironment 的次序绑定（-D、环境变量），-f 的 yaml 排在最后（load）
-        assertThat(AssetOpFixMain.USAGE).contains("-Dgame.namespace").contains("环境变量 GAME_NAMESPACE").contains("-f 的 yaml")
-                .doesNotContain("取环境变量 GAME_NAMESPACE（");
+        assertThat(AssetOpFixMain.USAGE.replaceAll("\\s+", " "))
+                .contains("-Dgame.namespace, then the environment variable GAME_NAMESPACE, then the -f yaml (default game)");
     }
 
     @Test
@@ -100,48 +100,41 @@ class AssetOpFixNamespaceTest {
 
     @Test
     void 命名空间非法时打开即退出2_不连库(@TempDir Path dir) throws Exception {
-        // 生产 OPENER 读 -f 给的 yaml：命名空间非法时在读 JDBC URL 之前就拒绝（URL 是假的，真去连会退出 1）
+        // 生产的打开方式读 -f 给的 yaml：命名空间非法时在读 JDBC URL 之前就拒绝（URL 是假的，真去连会退出 1）
         Path yaml = dir.resolve("assetopfix.yaml");
         Files.writeString(yaml, "game:\n  namespace: Bad\nspring:\n  datasource:\n    url: jdbc:unknown-driver://secret-host/x\n");
-        assertThat(run(AssetOpFixEnvironment.OPENER, "-f", yaml.toString(), "list")).isEqualTo(AssetOpFixMain.EXIT_REJECTED);
+        assertThat(run(AssetOpFixEnvironment::open, "-f", yaml.toString(), "list")).isEqualTo(AssetOpFixMain.EXIT_REJECTED);
         assertThat(err()).contains("\"Bad\"").doesNotContain("secret-host");
     }
 
     @Test
     void 前置条件不满足退出2_其余打开失败退出1() {
-        assertThat(run(path -> {
-            throw new AssetOpFixMain.PreconditionException("库名核对失败：……");
+        assertThat(run((path, database) -> {
+            throw new AssetOpFixMain.PreconditionException("database name mismatch");
         }, "list")).isEqualTo(AssetOpFixMain.EXIT_REJECTED);
-        assertThat(err()).contains("库名核对失败");
-        assertThat(run(path -> {
-            throw new IllegalStateException("连接缓存 Redis 失败，拒绝执行");
+        assertThat(err()).contains("database name mismatch");
+        assertThat(run((path, database) -> {
+            throw new IllegalStateException("cache Redis is unavailable");
         }, "list")).isEqualTo(AssetOpFixMain.EXIT_ERROR);
     }
 
     @Test
     void 期望库名不许为空() {
-        assertThat(run(AssetOpFixEnvironment.OPENER, "-expect-database", " ", "list")).isEqualTo(AssetOpFixMain.EXIT_REJECTED);
+        assertThat(run(AssetOpFixEnvironment::open, "-expect-database", " ", "list")).isEqualTo(AssetOpFixMain.EXIT_REJECTED);
         assertThat(err()).contains("-expect-database");
     }
 
     @Test
     void 连库失败的报错只带库名不带连接串(@TempDir Path dir) throws Exception {
         Path yaml = dir.resolve("assetopfix.yaml");
-        Files.writeString(yaml, "spring:\n  datasource:\n    url: jdbc:unknown-driver://secret-host/x?password=TOPSECRET\n    username: assetopfix_test_user\n    password: not-a-real-password\n");
-        // 此例只核无效driver的库名报错与秘密不外泄，不证明NORMAL启动资格。
-        // 仅替身外部boot消费；真实Druid、保护策略、Driver与SQL路径不作替身。
-        var authority = org.mockito.Mockito.mock(com.game.common.sql.WriterAuthority.class);
-        try (var externalBoot = org.mockito.Mockito.mockStatic(com.game.common.sql.WriterAuthority.class)) {
-            externalBoot.when(com.game.common.sql.WriterAuthority::consumeEnvironment).thenReturn(authority);
-            assertThat(run(AssetOpFixEnvironment.OPENER, "-f", yaml.toString(), "list")).isEqualTo(AssetOpFixMain.EXIT_ERROR);
-            assertThat(err()).contains("库 game").doesNotContain("TOPSECRET").doesNotContain("secret-host");
-            out.reset();
-            err.reset();
-            assertThat(run(AssetOpFixEnvironment.OPENER, "-f", yaml.toString(), "-expect-database", "legacy_db", "list"))
-                    .isEqualTo(AssetOpFixMain.EXIT_ERROR);
-            assertThat(err()).contains("库 legacy_db");
-            externalBoot.verify(com.game.common.sql.WriterAuthority::consumeEnvironment, org.mockito.Mockito.times(2));
-            org.mockito.Mockito.verifyNoInteractions(authority);
-        }
+        // 环境里没有修复账号、连接串又带着口令：在共用入口就被拒，一条连接也不会建
+        Files.writeString(yaml, "spring:\n  datasource:\n    url: jdbc:unknown-driver://secret-host/x?password=TOPSECRET\n");
+        assertThat(run(AssetOpFixEnvironment::open, "-f", yaml.toString(), "list")).isEqualTo(AssetOpFixMain.EXIT_ERROR);
+        assertThat(err()).contains("database game").doesNotContain("TOPSECRET").doesNotContain("secret-host");
+        out.reset();
+        err.reset();
+        assertThat(run(AssetOpFixEnvironment::open, "-f", yaml.toString(), "-expect-database", "legacy_db", "list"))
+                .isEqualTo(AssetOpFixMain.EXIT_ERROR);
+        assertThat(err()).contains("database legacy_db").doesNotContain("TOPSECRET").doesNotContain("secret-host");
     }
 }

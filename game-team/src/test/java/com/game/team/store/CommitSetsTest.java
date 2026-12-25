@@ -4,8 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import com.game.common.GameNamespace;
-import com.game.discovery.RedisKeys;
 import com.game.discovery.proto.TeamInfo;
 import com.game.proto.team.TeamChangeReason;
 import com.game.team.proto.TeamApplicationRecord;
@@ -17,19 +15,14 @@ import com.game.team.rules.Op;
 import com.game.team.rules.RuleConfig;
 import com.game.team.rules.SessionState;
 import com.game.team.rules.TeamRules;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * 提交集合校验（基线 store.go:851-902 validateCommitSets，加 D25 的 {@code Left ⊇ 旧 \ 新}）与 S_COMMIT 的 KEYS / ARGV 组装
- * （store.go:815-849）。纯函数，不起 Redis。
+ * 提交前的集合校验（基线 store.go:851-902 validateCommitSets，加 D25 的 {@code Left ⊇ 旧 \ 新}）与给场景读的投影。纯函数。
  */
 class CommitSetsTest {
-
-    private static final RedisKeys REDIS_KEYS = new RedisKeys(GameNamespace.of("game"));
 
     private static final long NOW = 1_900_000_000_000L;
     private static final long TID = Long.MIN_VALUE + 7; // ≥ 2^63
@@ -48,7 +41,7 @@ class CommitSetsTest {
     private static Decision decision(TeamRecord rec, List<Long> joined, List<Long> kept, List<Long> left,
                                      List<InviteAdd> added, List<Long> removed) {
         return new Decision(0, 0, true, rec, joined, kept, left, added, removed,
-                TeamChangeReason.TEAM_CHANGE_REASON_HEALED, 0, false, rec == null, List.of(), 0, 0);
+                TeamChangeReason.TEAM_CHANGE_REASON_UNSPECIFIED, 0, false, rec == null, List.of(), 0, 0);
     }
 
     private static void rejects(Decision d, TeamRecord before, String messagePart) {
@@ -69,9 +62,7 @@ class CommitSetsTest {
                 TeamRules.apply(Op.invite(A, C, 1), rec, NOW, online, RuleConfig.DEFAULT),
                 TeamRules.apply(Op.kick(A, B), rec, NOW, online, RuleConfig.DEFAULT),
                 TeamRules.apply(Op.leave(B), rec, NOW, online, RuleConfig.DEFAULT),
-                TeamRules.apply(Op.disband(A), rec, NOW, online, RuleConfig.DEFAULT),
-                TeamRules.repairRemoveMembers(rec, List.of(B), NOW, online),
-                TeamRules.repairRemoveMembers(rec, List.of(A, B), NOW, online));
+                TeamRules.apply(Op.disband(A), rec, NOW, online, RuleConfig.DEFAULT));
         for (Decision d : decisions) {
             assertThat(d.changed()).isTrue();
             TeamRecord before = d.reason() == TeamChangeReason.TEAM_CHANGE_REASON_CREATED ? null
@@ -123,65 +114,6 @@ class CommitSetsTest {
                 List.of(), List.of()), rec)).doesNotThrowAnyException();
         assertThatCode(() -> CommitSets.validate(TID, decision(withoutC, List.of(), List.of(A, B), List.of(), List.of(),
                 List.of()), null)).doesNotThrowAnyException();
-    }
-
-    private static String s(byte[] bytes) {
-        return new String(bytes, StandardCharsets.US_ASCII);
-    }
-
-    @Test
-    void 参数布局_键按JKL_IA_ID_数字一律无符号十进制() {
-        TeamRecord rec = team(A, B);
-        Decision d = decision(rec, List.of(B), List.of(A), List.of(C),
-                List.of(new InviteAdd(Long.MIN_VALUE + 301, -2L), new InviteAdd(Long.MIN_VALUE + 302, 5)),
-                List.of(Long.MIN_VALUE + 303));
-        CommitSets.Call call = CommitSets.build(REDIS_KEYS, TID, "41", d);
-        assertThat(call.keys()).containsExactly(
-                REDIS_KEYS.teamRecord(TID), REDIS_KEYS.teamInfo(TID),
-                REDIS_KEYS.teamPlayer(B), REDIS_KEYS.teamPlayer(A), REDIS_KEYS.teamPlayer(C),
-                REDIS_KEYS.teamInvite(Long.MIN_VALUE + 301), REDIS_KEYS.teamInvite(Long.MIN_VALUE + 302),
-                REDIS_KEYS.teamInvite(Long.MIN_VALUE + 303));
-        assertThat(call.keys().get(0)).isEqualTo("game:{team}:rec:" + Long.toUnsignedString(TID));
-        List<byte[]> a = call.args();
-        assertThat(a).hasSize(13);
-        assertThat(s(a.get(0))).isEqualTo("41");
-        assertThat(a.get(1)).isEqualTo(rec.toByteArray());
-        assertThat(a.get(2)).isEqualTo(TeamStore.projectionOf(rec).toByteArray());
-        assertThat(s(a.get(3))).isEqualTo("86400");
-        assertThat(s(a.get(4))).isEqualTo(Long.toUnsignedString(TID));
-        assertThat(List.of(s(a.get(5)), s(a.get(6)), s(a.get(7)), s(a.get(8)), s(a.get(9))))
-                .containsExactly("1", "1", "1", "2", "1");
-        assertThat(s(a.get(10))).isEqualTo("18446744073709551614");
-        assertThat(s(a.get(11))).isEqualTo("5");
-        assertThat(s(a.get(12))).as("被邀请人待处理邀请上限").isEqualTo("10");
-    }
-
-    /** 键名只跟传入的 RedisKeys 走：同一个 JVM 里两个命名空间互不影响，hash tag {team} 不带命名空间（同槽）。 */
-    @Test
-    void 键名跟传入的命名空间走_ARGV不变() {
-        RedisKeys nstest = new RedisKeys(GameNamespace.of("nstest"));
-        Decision d = decision(team(A, B), List.of(B), List.of(A), List.of(C),
-                List.of(new InviteAdd(Long.MIN_VALUE + 301, 5)), List.of(Long.MIN_VALUE + 303));
-        CommitSets.Call ns = CommitSets.build(nstest, TID, "41", d);
-        CommitSets.Call game = CommitSets.build(REDIS_KEYS, TID, "41", d);
-
-        assertThat(ns.keys()).containsExactly(
-                "nstest:{team}:rec:" + Long.toUnsignedString(TID), "nstest:{team}:info:" + Long.toUnsignedString(TID),
-                nstest.teamPlayer(B), nstest.teamPlayer(A), nstest.teamPlayer(C),
-                nstest.teamInvite(Long.MIN_VALUE + 301), nstest.teamInvite(Long.MIN_VALUE + 303));
-        assertThat(ns.keys()).allSatisfy(k -> assertThat((String) k).startsWith("nstest:{team}:"));
-        assertThat(game.keys()).allSatisfy(k -> assertThat((String) k).startsWith("game:{team}:"));
-        assertThat(ns.args()).usingElementComparator(Arrays::compare).containsExactlyElementsOf(game.args());
-    }
-
-    @Test
-    void 参数布局_解散时记录与投影为空串_建队用new哨兵() {
-        Decision disband = decision(null, List.of(), List.of(), List.of(A), List.of(), List.of());
-        CommitSets.Call call = CommitSets.build(REDIS_KEYS, TID, "3", disband);
-        assertThat(call.args().get(1)).isEmpty();
-        assertThat(call.args().get(2)).isEmpty();
-        Decision create = TeamRules.apply(Op.create(A, TID, 1), null, NOW, null, RuleConfig.DEFAULT);
-        assertThat(s(CommitSets.build(REDIS_KEYS, TID, TeamStore.NEW_TEAM_VERSION, create).args().get(0))).isEqualTo("new");
     }
 
     @Test

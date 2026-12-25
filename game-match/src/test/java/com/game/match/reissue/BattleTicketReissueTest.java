@@ -24,7 +24,6 @@ import com.game.proto.TipInfoMessage;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -66,11 +65,9 @@ class BattleTicketReissueTest {
         return meters.get("game.match.battle.ticket.reissues").tag("result", result).counter().count();
     }
 
-    private static void assertTip(RequestBattleTicketResponse response, int code, String text) {
+    private static void assertTip(RequestBattleTicketResponse response, int code) {
         assertThat(response.getErrorMessage().getId()).isEqualTo(code);
-        assertThat(response.getErrorMessage().getParametersList()).hasSize(1);
-        assertThat(response.getErrorMessage().getParameters(0).getBytes(StandardCharsets.UTF_8)).as("parameters[0] 逐字节")
-                .isEqualTo(text.getBytes(StandardCharsets.UTF_8));
+        assertThat(response.getErrorMessage().getParametersList()).as("只发码").isEmpty();
         assertThat(response.hasAssignment()).isFalse();
     }
 
@@ -80,7 +77,7 @@ class BattleTicketReissueTest {
     void 第1行_会话没有绑定玩家_16004缺少玩家身份_不读记录不拨号() {
         RequestBattleTicketResponse response = reissue.reissue(0, BATTLE, d());
 
-        assertTip(response, 16004, "缺少玩家身份");
+        assertTip(response, 16004);
         assertThat(dialer.dials).isEmpty();
         assertThat(count("no_session")).isEqualTo(1.0);
     }
@@ -93,8 +90,8 @@ class BattleTicketReissueTest {
         placements.corrupt(BATTLE);
         RequestBattleTicketResponse corrupt = reissue.reissue(MEMBER, BATTLE, d());
 
-        assertTip(readFailed, 16004, "服务器繁忙,请稍后再试");
-        assertTip(corrupt, 16004, "服务器繁忙,请稍后再试");
+        assertTip(readFailed, 16004);
+        assertTip(corrupt, 16004);
         assertThat(dialer.dials).as("读不出记录不能当作不存在，也不拨号").isEmpty();
         assertThat(count("internal")).isEqualTo(2.0);
         assertThat(count("not_found")).isZero();
@@ -105,8 +102,8 @@ class BattleTicketReissueTest {
         RequestBattleTicketResponse response = reissue.reissue(MEMBER, 424_242, d());
         RequestBattleTicketResponse zero = reissue.reissue(MEMBER, 0, d());
 
-        assertTip(response, 1005, "该战斗不存在或已结束");
-        assertTip(zero, 1005, "该战斗不存在或已结束");
+        assertTip(response, 1005);
+        assertTip(zero, 1005);
         assertThat(dialer.dials).isEmpty();
         assertThat(count("not_found")).isEqualTo(2.0);
     }
@@ -165,7 +162,7 @@ class BattleTicketReissueTest {
 
         RequestBattleTicketResponse response = reissue.reissue(MEMBER, BATTLE, d());
 
-        assertTip(response, 1005, "该战斗不存在或已结束");
+        assertTip(response, 1005);
         assertThat(count("instance_changed")).isEqualTo(1.0);
         assertThat(count("not_found")).as("与「没有记录」分开计").isZero();
     }
@@ -176,7 +173,7 @@ class BattleTicketReissueTest {
 
         RequestBattleTicketResponse response = reissue.reissue(MEMBER, BATTLE, d());
 
-        assertTip(response, 1003, "战斗服务暂不可用");
+        assertTip(response, 1003);
         assertThat(count("rpc_timeout")).isEqualTo(1.0);
         assertThat(count("rpc_error")).isZero();
         assertThat(count("instance_changed")).isZero();
@@ -189,8 +186,8 @@ class BattleTicketReissueTest {
         dialer.unavailable(PlacementDialer.Kind.OTHER);
         RequestBattleTicketResponse other = reissue.reissue(MEMBER, BATTLE, d());
 
-        assertTip(notDelivered, 1003, "战斗服务暂不可用");
-        assertTip(other, 1003, "战斗服务暂不可用");
+        assertTip(notDelivered, 1003);
+        assertTip(other, 1003);
         assertThat(count("rpc_error")).isEqualTo(2.0);
         assertThat(count("rpc_timeout")).isZero();
     }
@@ -198,7 +195,7 @@ class BattleTicketReissueTest {
     @Test
     void 请求预算所剩无几时_直拨超时按剩余预算收短_用完了就不拨直接1003() {
         RequestBattleTicketResponse spent = reissue.reissue(MEMBER, BATTLE, Deadline.after(0));
-        assertTip(spent, 1003, "战斗服务暂不可用");
+        assertTip(spent, 1003);
         assertThat(dialer.dials).isEmpty();
         assertThat(count("rpc_timeout")).isEqualTo(1.0);
 
@@ -230,7 +227,7 @@ class BattleTicketReissueTest {
         assertThat(handler.inline()).as("要读 Redis、要直拨 battle：不能在 Dubbo 线程上当场回").isFalse();
         assertThat(member.getAssignment().getBattleId()).isEqualTo(BATTLE);
         assertThat(battle.issues).singleElement().satisfies(issue -> assertThat(issue.getPlayerId()).isEqualTo(MEMBER));
-        assertTip(anonymous, 16004, "缺少玩家身份");
+        assertTip(anonymous, 16004);
     }
 
     @Test
@@ -238,7 +235,7 @@ class BattleTicketReissueTest {
         ByteString garbage = ByteString.copyFrom(new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF});
 
         assertThatThrownBy(() -> handler.handle(session(MEMBER), garbage, d())).isInstanceOf(InvalidProtocolBufferException.class);
-        assertTip(parse(handler.onOverload()), 16004, "服务器繁忙,请稍后再试");
+        assertTip(parse(handler.onOverload()), 16004);
         assertThat(dialer.dials).isEmpty();
     }
 
@@ -246,6 +243,6 @@ class BattleTicketReissueTest {
     void 处理器_空请求体是battle_id为0_按记录不存在回1005() throws Exception {
         RequestBattleTicketResponse response = parse(handler.handle(session(MEMBER), ByteString.EMPTY, d()));
 
-        assertTip(response, 1005, "该战斗不存在或已结束");
+        assertTip(response, 1005);
     }
 }

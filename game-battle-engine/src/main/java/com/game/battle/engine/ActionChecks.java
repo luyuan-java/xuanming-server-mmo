@@ -1,8 +1,11 @@
 package com.game.battle.engine;
 
+import com.game.common.combat.CombatDamageRules;
 import com.game.proto.BattleAction;
 import com.game.proto.eBattleActionType;
+import com.game.proto.eBattleSkillBlockReason;
 import com.game.table.BagErrorTip;
+import com.game.table.BuffTable;
 import com.game.table.CommonErrorTip;
 import com.game.table.ItemTable;
 import com.game.table.SkillErrorTip;
@@ -18,6 +21,9 @@ import java.util.Optional;
  * <p>提交期（{@code submitAction} / {@code validateAction}）与出手期（技能重验、道具重验）共用这一份代码：
  * 两处判据一旦分叉，就会出现「客户端收到成功、实际没落账」或「提交时说行、出手时落空」（{@code engine.h:43-46}）。
  * 全部零副作用、不耗随机数。返回 1000 或 tip 码（与节点 error_message.id 同域）。
+ *
+ * <p>技能「此刻能不能放」只有 {@link #checkSkillCastable} 一条判定链：提交校验、出手重验、混乱选技、挂机选技与逐技能禁用原因的
+ * 回填都走它（C++ 仓 {@code docs/design/battle-skill-cast-verdict.md}），原因与 tip 同一次判定得出，不会互相矛盾。
  *
  * <p>不复用 game-scene 的 {@code SkillRules}：缺许可行时的回码（这里 1002，实时侧 1001）、状态集合、目标语义都不同，
  * 而且引擎是纯库（规格 §11.3 第 11 条）。
@@ -39,6 +45,10 @@ final class ActionChecks {
     static final int SKILL_CANNOT_CAST_IN_STATE = SkillErrorTip.skill_error.kSkillCannotBeCastInCurrentState_VALUE;
     static final int SKILL_STUN_RESTRICTION = SkillErrorTip.skill_error.kSkillCannotBeCastStunRestriction_VALUE;
     static final int SKILL_BANNED_IN_BATTLE = SkillErrorTip.skill_error.kSkillBannedInBattle_VALUE;
+
+    /** {@code Skill.action_tags} 的物攻 / 法攻位。 */
+    private static final int ACTION_TAG_PHYSICAL = 1;
+    private static final int ACTION_TAG_MAGIC = 2;
 
     private final BattleContext ctx;
     private final ItemLedger ledger;
@@ -70,9 +80,7 @@ final class ActionChecks {
                 action.getActionType() != eBattleActionType.BATTLE_ACTION_SKILL && action.getActionType() != eBattleActionType.BATTLE_ACTION_DEFEND) return INVALID_PARAMETER;
         switch (action.getActionTypeValue()) {
             case eBattleActionType.BATTLE_ACTION_ATTACK_VALUE -> {
-                return (ctx.configured.hasState(actor, BattleEffect.SEAL_PHYSICAL)
-                        || ctx.configured.isPhysicalForbidden(actor))
-                        ? SKILL_CANNOT_CAST_IN_STATE : SUCCESS;
+                return ctx.configured.isPhysicalSealed(actor) ? SKILL_CANNOT_CAST_IN_STATE : SUCCESS;
             }
             case eBattleActionType.BATTLE_ACTION_RECALL_PET_VALUE -> {
                 BattleUnit pet = ctx.findActor(action.getTargetId());
@@ -98,7 +106,16 @@ final class ActionChecks {
                 return checkItemUse(actor, action);
             }
             case eBattleActionType.BATTLE_ACTION_SKILL_VALUE -> {
-                return checkSkill(actor, action);
+                SkillTable row = ctx.data().skill(action.getSkillTableId()).orElse(null);
+                if (row == null) {
+                    return INVALID_TABLE_ID;
+                }
+                // 快照携带的技能列表即战斗内可用技能全集（线性查找）
+                if (!actor.state().getSkillTableIdsList().contains(action.getSkillTableId())) {
+                    return INVALID_PARAMETER;
+                }
+                SkillVerdict verdict = checkSkillCastable(actor, row);
+                return verdict.castable() ? validateSkillCastTarget(actor, row, action.getTargetId()) : verdict.tip();
             }
             default -> {
                 return INVALID_PARAMETER;
@@ -106,12 +123,6 @@ final class ActionChecks {
         }
     }
 
-    /**
-     * SKILL 校验链（{@code engine.cpp:403-436}；规格 §4.2），顺序固定、命中第一条即返回：
-     * 表行缺失（含 id 0）1001 → 不在本人技能列表里 1005 → 黑名单类型 7004 → 职业技能无有效重数 1005 →
-     * 目标校验（职业技能区分敌方/友方/自身）→ 冷却 7003 → 等级（职业上限已在开局折算）→
-     * 沉默许可 1002 或格值 → 法力 7004。
-     */
     int checkCapture(BattleUnit actor, long targetId) {
         if (ctx.encounter.isFestivalBeast()) return INVALID_PARAMETER;
         BattleUnit target = ctx.findActor(targetId);
@@ -129,52 +140,102 @@ final class ActionChecks {
         return INVALID_PARAMETER;
     }
 
-    private int checkSkill(BattleUnit actor, BattleAction action) {
-        Optional<SkillTable> skillRow = ctx.data().skill(action.getSkillTableId());
-        if (skillRow.isEmpty()) {
-            return INVALID_TABLE_ID;
+    /** 一个技能此刻能不能放：reason 给客户端展示，tip 给提交应答。 */
+    record SkillVerdict(eBattleSkillBlockReason reason, int tip) {
+        private static final SkillVerdict CASTABLE = new SkillVerdict(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_NONE, SUCCESS);
+
+        boolean castable() {
+            return reason == eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_NONE;
         }
-        SkillTable row = skillRow.get();
-        // 快照携带的技能列表即战斗内可用技能全集（线性查找）
-        if (!actor.state().getSkillTableIdsList().contains(action.getSkillTableId())) {
-            return INVALID_PARAMETER;
+    }
+
+    private static SkillVerdict blocked(eBattleSkillBlockReason reason) {
+        return new SkillVerdict(reason, SKILL_CANNOT_CAST_IN_STATE);
+    }
+
+    /**
+     * 技能判定链（C++ {@code CheckSkillCastable}），不看目标，顺序固定、命中第一条即返回：
+     * 不能主动施放的类型 → 切磋 / 誓约禁控 → 战前禁招 7028 → 生效等级为 0（职业技能 1005）→ 沉默（1002 或格值）→ 封灵 → 封物 / 封法 →
+     * 蓄力中再起蓄力 → 冷却 7003 → 等级 → 本场次数用完 → 付气血不够 → 法力不够；没写码的一律 7004。
+     */
+    SkillVerdict checkSkillCastable(BattleUnit actor, SkillTable row) {
+        boolean configured = row.getBattleModel() == 1;
+        boolean classSkill = !configured && BattleRules.isClassSkill(row);
+        // 第二道闸：开局已剔除不可施放的类型，这里防有人绕过 skill_table_ids
+        if (!BattleRules.isTurnBattleCastableSkill(row)) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_UNAVAILABLE);
         }
         if (ctx.isControlBannedForActor(actor) && ctx.isControlSkill(row)) {
-            return SKILL_CANNOT_CAST_IN_STATE;
+            return blocked(ctx.isControlBannedByCustomDuel() ? eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_DUEL_RULE_NO_CONTROL
+                    : eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_TRIAL_VOW_NO_CONTROL);
         }
-        if (ctx.isSkillBanned(action.getSkillTableId())) {
-            return SKILL_BANNED_IN_BATTLE;
+        if (ctx.isSkillBanned(row.getId())) {
+            return new SkillVerdict(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_BANNED, SKILL_BANNED_IN_BATTLE);
         }
-        // 第二道闸：开局已剔除不可施放的类型，这里防有人绕过 skill_table_ids
+        if (configured && ConfiguredBattle.configuredRank(actor, row) == 0) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_UNAVAILABLE);
+        }
+        if (classSkill && ClassSkillExecution.rank(actor, row) == 0) {
+            return new SkillVerdict(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_UNAVAILABLE, INVALID_PARAMETER);
+        }
+        int silenced = checkBuff(actor, row);
+        if (silenced != SUCCESS) {
+            return new SkillVerdict(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_SILENCED, silenced);
+        }
+        // 封印对三种技能模型一视同仁：公共技能看 action_tags；职业技能与旧技能没有标签，按伤害类型折算成物攻 / 法攻，
+        // 职业的治疗与增益不受封物、封法影响（只受封灵）
+        if (ctx.configured.hasState(actor, BattleEffect.SEAL_ACTIVE)) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_SEALED_ACTIVE);
+        }
+        int attackTags = row.getActionTags() & (ACTION_TAG_PHYSICAL | ACTION_TAG_MAGIC);
+        if (!configured && (!classSkill || row.getTargetTeam() == ClassSkillExecution.ENEMY)) {
+            attackTags = row.getDamageType() == CombatDamageRules.PHYSICAL_DAMAGE ? ACTION_TAG_PHYSICAL : ACTION_TAG_MAGIC;
+        }
+        if ((attackTags & ACTION_TAG_PHYSICAL) != 0 && ctx.configured.isPhysicalSealed(actor)) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_SEALED_PHYSICAL);
+        }
+        if ((attackTags & ACTION_TAG_MAGIC) != 0 && ctx.configured.isMagicSealed(actor)) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_SEALED_MAGIC);
+        }
+        if (configured && actor.state().getChargingSkillId() != 0) {
+            for (int effectId : row.getEffectList()) {
+                BuffTable effect = ctx.configured.row(effectId);
+                if (effect != null && effect.getBattleOp() == BattleEffect.PREPARE_CAST) {
+                    return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_CHARGING);
+                }
+            }
+        }
+        if (configured ? actor.state().getSkillCooldownRoundsOrDefault(row.getId(), 0) != 0 : checkCooldown(actor, row) != SUCCESS) {
+            return new SkillVerdict(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_COOLDOWN, SKILL_COOLDOWN_NOT_READY);
+        }
+        int level = checkPlayerLevel(actor, row);
+        if (level != SUCCESS) {
+            return new SkillVerdict(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_UNAVAILABLE, level);
+        }
+        if (configured && row.getMaxBattleUses() != 0 && Integer.compareUnsigned(
+                actor.state().getAbilityUseCountsOrDefault(row.getId(), 0), row.getMaxBattleUses()) >= 0) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_USES_EXHAUSTED);
+        }
+        if (configured && row.getHealthCostMode() == 1 && Long.compareUnsigned(actor.health(), 1) <= 0) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_HEALTH);
+        }
+        // 法力不足没有专用 tip，借用「当前状态不可施放」
+        if (Long.compareUnsigned(ctx.configured.equipment.manaCost(actor, row), actor.mana()) > 0) {
+            return blocked(eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_MANA);
+        }
+        return SkillVerdict.CASTABLE;
+    }
+
+    /** 目标校验（C++ {@code ValidateSkillCastTarget}）：公共技能按配表阵营与状态，职业技能按阵营，旧技能按 targeting_mode；目标 0 = 由引擎选。 */
+    int validateSkillCastTarget(BattleUnit actor, SkillTable row, long targetId) {
         if (row.getBattleModel() == 1) {
-            int permission = checkBuff(actor,row);
-            return permission == SUCCESS ? ctx.configured.check(actor,action,row) : permission;
+            BattleUnit target = targetId == 0 ? null : ctx.findActor(targetId);
+            boolean valid = targetId == 0 ? ctx.configured.hasValidTarget(actor, row)
+                    : target != null && ctx.configured.targetAllowed(actor, target, row);
+            return valid ? SUCCESS : SKILL_INVALID_TARGET;
         }
-        if (!BattleRules.isTurnBattleCastableSkill(row)) {
-            return SKILL_CANNOT_CAST_IN_STATE;
-        }
-        if (BattleRules.isClassSkill(row) && ClassSkillExecution.rank(actor, row) == 0) {
-            return INVALID_PARAMETER;
-        }
-        int result = BattleRules.isClassSkill(row)
-                ? ClassSkillExecution.validateTarget(ctx, actor, row, action.getTargetId())
-                : validateSkillTarget(row, action.getTargetId());
-        if (result != SUCCESS) {
-            return result;
-        }
-        result = checkCooldown(actor, row);
-        if (result != SUCCESS) {
-            return result;
-        }
-        result = checkPlayerLevel(actor, row);
-        if (result != SUCCESS) {
-            return result;
-        }
-        result = checkBuff(actor, row);
-        if (result != SUCCESS) {
-            return result;
-        }
-        return checkSkillCost(actor, row);
+        return BattleRules.isClassSkill(row) ? ClassSkillExecution.validateTarget(ctx, actor, row, targetId)
+                : validateSkillTarget(row, targetId);
     }
 
     /**
@@ -322,15 +383,6 @@ final class ActionChecks {
             if (cell != SUCCESS) {
                 return cell;
             }
-        }
-        return SUCCESS;
-    }
-
-    /** 法力：技能耗蓝（uint64）&gt; 当前法力（无符号比较）→ 7004（{@code CheckSkillCost}，{@code engine.cpp:495-503}）。 */
-    private int checkSkillCost(BattleUnit actor, SkillTable row) {
-        long cost = ctx.encounter.adjustWeeklySkillManaCost(actor, row, BattleRules.skillManaCost(row, actor.maxMana()));
-        if (Long.compareUnsigned(cost, actor.mana()) > 0) {
-            return SKILL_CANNOT_CAST_IN_STATE;
         }
         return SUCCESS;
     }

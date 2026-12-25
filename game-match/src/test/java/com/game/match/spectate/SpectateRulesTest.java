@@ -6,18 +6,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.game.api.match.MatchBudgets;
 import com.game.common.deadline.Deadline;
 import com.game.match.proto.BattlePlacement;
-import com.game.match.spectate.SpectateRules.Mark;
 import com.game.proto.match.BattleWatchSummary;
 import com.game.proto.match.MatchMode;
 import java.time.Duration;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 /**
  * 观战的纯函数（spectate-spec §10.2）：建房窗口的五个分支（对照基线 {@code watchbattle_create_window_test.go:55-174}）、列表条数收口、
- * 过期分界、落点 → 摘要（对照 {@code spectate_test.go:582}、{@code :809}）、标记值的编解码与索引成员的规范写法。
+ * 过期分界、落点 → 摘要（对照 {@code spectate_test.go:582}、{@code :809}）、索引成员的规范写法。
  */
 class SpectateRulesTest {
 
@@ -85,10 +82,10 @@ class SpectateRulesTest {
     }
 
     @Test
-    void 过期分界是存储时间减360秒_分数严格小于分界才算过期() {
-        assertThat(SpectateRules.staleCutoff(NOW)).isEqualTo(NOW - 360_000);
-        assertThat(SpectateRules.stale(NOW - 360_001, NOW)).isTrue();
-        assertThat(SpectateRules.stale(NOW - 360_000, NOW)).as("恰在分界上：还算活着").isFalse();
+    void 过期分界是存储时间减3780秒_分数严格小于分界才算过期() {
+        assertThat(SpectateRules.staleCutoff(NOW)).isEqualTo(NOW - 3_780_000);
+        assertThat(SpectateRules.stale(NOW - 3_780_001, NOW)).isTrue();
+        assertThat(SpectateRules.stale(NOW - 3_780_000, NOW)).as("恰在分界上：还算活着").isFalse();
         assertThat(SpectateRules.stale(NOW, NOW)).isFalse();
         assertThat(SpectateRules.stale(NOW + 5_000, NOW)).as("分数比现在还新（时钟偏差）").isFalse();
     }
@@ -147,49 +144,6 @@ class SpectateRulesTest {
             assertThat(SpectateRules.parseMember(bad)).as("'%s'", bad).isEmpty();
         }
         assertThat(SpectateRules.parseMember(null)).isEmpty();
-    }
-
-    // ================================================================ 观战标记
-
-    @Test
-    void 标记值是战斗号冒号nonce_编解码往返_大号按无符号十进制() {
-        String value = SpectateRules.encodeMark(BIG, "0123456789abcdef");
-
-        assertThat(value).isEqualTo(BIG_TEXT + ":0123456789abcdef");
-        assertThat(SpectateRules.decodeMark(value)).contains(new Mark(BIG, "0123456789abcdef"));
-        assertThat(SpectateRules.decodeMark("77:ffffffffffffffff")).contains(new Mark(77, "ffffffffffffffff"));
-        assertThat(SpectateRules.decodeMark(SpectateRules.encodeMark(-1L, "0000000000000000")).orElseThrow().battleId()).isEqualTo(-1L);
-    }
-
-    @Test
-    void 标记值_解析不了的都是脏值_基线那种只有战斗号的旧值也算() {
-        for (String bad : List.of("", "77", "77:", ":0123456789abcdef", "0:0123456789abcdef", "077:0123456789abcdef", "77:0123456789abcde",
-                "77:0123456789abcdef0", "77:0123456789ABCDEF", "77:0123456789abcdeg", "77:0123:456789abcdef", "abc:0123456789abcdef",
-                "-1:0123456789abcdef", "18446744073709551616:0123456789abcdef", " 77:0123456789abcdef", "77 :0123456789abcdef")) {
-            assertThat(SpectateRules.decodeMark(bad)).as("'%s'", bad).isEmpty();
-        }
-        assertThat(SpectateRules.decodeMark(null)).isEmpty();
-    }
-
-    @Test
-    void 编码时战斗号为0或nonce形状不对是调用方的错() {
-        assertThatThrownBy(() -> SpectateRules.encodeMark(0, "0123456789abcdef")).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> SpectateRules.encodeMark(77, "abc")).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> SpectateRules.encodeMark(77, "0123456789ABCDEF")).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> SpectateRules.encodeMark(77, null)).isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void nonce是16位小写十六进制_每次不同_能直接用来编码() {
-        Set<String> seen = new HashSet<>();
-        for (int i = 0; i < 2_000; i++) {
-            String nonce = SpectateRules.newNonce();
-            assertThat(nonce).hasSize(SpectateRules.NONCE_LENGTH).matches("[0-9a-f]{16}");
-            seen.add(nonce);
-            assertThat(SpectateRules.decodeMark(SpectateRules.encodeMark(77, nonce))).contains(new Mark(77, nonce));
-        }
-        assertThat(seen).as("64 位随机数：2000 次不该撞").hasSize(2_000);
-        assertThat(SpectateRules.NONCE_LENGTH).isEqualTo(16);
     }
 
     // ================================================================ 清退原因与预算

@@ -45,7 +45,11 @@ public final class GateMetrics {
     static final String LINK_EVENTS = "game.gate.link.events";
     static final String PUSHES = "game.gate.pushes";
     static final String SCENE_TRANSFERS = "game.gate.scene.transfers";
+    static final String SCENE_LANE_EVENTS = "game.gate.scene.lane.events";
     static final String REDIRECTS = "game.gate.redirects";
+    static final String DRAIN_MIGRATIONS = "game.gate.drain.migrations";
+    static final String DRAIN_MIGRATION_ACTIVE = "game.gate.drain.migration.active";
+    static final String DRAIN_MIGRATION_IN_FLIGHT = "game.gate.drain.migration.in.flight";
     static final String SPECTATE_SUBSCRIBERS = "game.gate.spectate.subscribers";
     static final String SPECTATE_ENTRIES = "game.gate.spectate.entries";
     static final String SPECTATE_FRAMES = "game.gate.spectate.frames";
@@ -133,11 +137,13 @@ public final class GateMetrics {
         /**
          * 会话后端 lane 满（排队 + 在途达到 {@code ClientDispatcher.MAX_BACKEND_LANE_DEPTH}）：回带请求 id 的信封 1008，
          * 不断连、不计非法包（与 C++ 版 gate 路由 lane 同形，mmorpg client-request-ordering.md O6）。
+         * 场景请求车道满（{@code SceneRequestLane.MAX_DEPTH}）同此；单向消息只丢弃、不回。
          */
         LANE_FULL,
         /**
          * 在会话后端 lane 里排队超过 {@code ClientDispatcher.MAX_BACKEND_LANE_WAIT_NANOS}：不再发出，回带请求 id 的信封 1003，
          * 明确「没有执行」，客户端重试安全（mmorpg client-request-ordering.md O6 / §5.2 不变式 I4）。
+         * 场景请求车道里等满 {@code SceneRequestLane.MAX_WAIT_MS} 同此。
          */
         QUEUE_EXPIRED,
         /** 会话已在关闭，排队中或迟到的请求被丢弃。 */
@@ -200,7 +206,27 @@ public final class GateMetrics {
         /** 226 跨 zone 传送：源 scene 发来带 {@code redirect} 的 {@code PlayerTransfer}。 */
         TRAVEL,
         /** 登录期重定向（GO-5）：login 在 EnterGame 的应答里带 {@code RedirectToGate} 会话指令。 */
-        LOGIN
+        LOGIN,
+        /** 排空迁移：本 gate 正在排空，把在线连接迁到同区别的 gate（{@code GateDrainMigrator}）。只会出现 sent 与 invalid。 */
+        DRAIN
+    }
+
+    /**
+     * 排空迁移里一次要票的进展（{@code game.gate.drain.migrations{result}}）：每次要票先计 {@code REQUESTED}，
+     * 应答回来再计其余之一（{@code OFFERED} = 已推 124）。
+     */
+    public enum DrainMigration {
+        REQUESTED,
+        OFFERED,
+        /** login 说本 gate 没在排空 / 迁移开关关着：本轮停。 */
+        NOT_DRAINING,
+        DISABLED,
+        /** 同区没有合格的目标 gate：这个会话过一会儿再试。 */
+        NO_TARGET,
+        /** 调用失败、login 签不出票，或票据内容不完整：过一会儿再试。 */
+        FAILED,
+        /** 票回来时会话已断、换了角色或又有请求在跑：票作废，过一会儿再试。 */
+        STALE_REPLY
     }
 
     /**
@@ -248,6 +274,20 @@ public final class GateMetrics {
         ENTERED,
         /** 目标节点拒绝交出进场（已由目标节点释放新 epoch）：推 23 {tip} 后断开。 */
         ENTER_FAILED
+    }
+
+    /** 场景请求车道里 {@code client.requests{result}} 看不出来的几件事（{@code game.gate.scene.lane.events{event}}）。 */
+    public enum SceneLaneEvent {
+        /** scene 说这条没执行、稍后再投：放回队头。 */
+        HELD,
+        /** 等重投的请求最后回了 1003：等满 2 秒、会话已重定向，或到点时已经没有可用的场景。 */
+        HOLD_FAILED,
+        /** 在途请求等不到应答（12 秒没回，或那条链路没了）：回 1003，不重投。 */
+        IN_FLIGHT_LOST,
+        /** 已经回过 1003 之后才到的 scene 应答：丢弃，保证每个请求只有一个结果。 */
+        LATE_DROPPED,
+        /** 发出时会话已不在收包时的那个场景：带旧路由标记发出，由 scene 决定执行还是拒绝。 */
+        SENT_ON_PREVIOUS_ROUTE
     }
 
     /** gate 对 login 的 Dubbo 调用（{@code ClientMessageService} 的方法）。 */
@@ -326,7 +366,9 @@ public final class GateMetrics {
     private final Map<LinkDrop, Counter> linkDrops;
     private final Map<PushKind, Map<PushResult, Counter>> pushes;
     private final Map<SceneTransferResult, Counter> sceneTransfers;
+    private final Map<SceneLaneEvent, Counter> sceneLaneEvents;
     private final Map<RedirectSource, Map<RedirectResult, Counter>> redirects;
+    private final Map<DrainMigration, Counter> drainMigrations;
     private final Map<SpectateFrameResult, Counter> spectateFrames;
     private final Map<SpectateTickets.Failure, Counter> spectateTicketRejects;
     private final Counter spectateDelivered;
@@ -371,19 +413,24 @@ public final class GateMetrics {
         }
         this.sceneTransfers = counters(SceneTransferResult.class, SCENE_TRANSFERS, "result",
                 "跨节点换图改绑指令（scene 的 PlayerTransfer）在 gate 的结局");
-        // 重定向（批次 5.4）：source × result 全量预建（2 × 4 条），平时恒为 0 的组合也在
+        this.sceneLaneEvents = counters(SceneLaneEvent.class, SCENE_LANE_EVENTS, "event",
+                "Retries, losses and late replies in the per-session queue of requests to scene");
+        // 重定向（批次 5.4）：source × result 全量预建（3 × 4 条），平时恒为 0 的组合也在
         this.redirects = new EnumMap<>(RedirectSource.class);
         for (RedirectSource source : RedirectSource.values()) {
             EnumMap<RedirectResult, Counter> byResult = new EnumMap<>(RedirectResult.class);
             for (RedirectResult result : RedirectResult.values()) {
                 byResult.put(result, Counter.builder(REDIRECTS)
-                        .description("重定向（给客户端推 124 RedirectToGateNotify）在 gate 的结局：travel = 226 跨 zone 传送，login = 登录期重定向")
+                        .description("Redirect notices (message 124) by origin and outcome: travel = cross-zone travel, "
+                                + "login = role is in another zone, drain = this gate is draining")
                         .tag("source", tagValue(source))
                         .tag("result", tagValue(result))
                         .register(registry));
             }
             redirects.put(source, byResult);
         }
+        this.drainMigrations = counters(DrainMigration.class, DRAIN_MIGRATIONS, "result",
+                "Migration tickets a draining gate requested from login, by outcome");
         this.spectateFrames = counters(SpectateFrameResult.class, SPECTATE_FRAMES, "result", "从观战频道收到的帧在 hub 里的去向");
         this.spectateTicketRejects = counters(SpectateTickets.Failure.class, SPECTATE_TICKET_REJECTS, "reason", "观战订阅凭证被拒");
         this.spectateDelivered = Counter.builder(SPECTATE_FANOUT).description("观战帧扇出，按会话计").tag("result", "delivered").register(registry);
@@ -487,6 +534,16 @@ public final class GateMetrics {
                 .register(registry);
     }
 
+    /** 排空迁移的两个状态量：是否正在迁（0/1）、发出还没回的要票数。同上，必须线程安全、不阻塞。 */
+    public void bindDrainMigration(IntSupplier active, IntSupplier inFlight) {
+        Gauge.builder(DRAIN_MIGRATION_ACTIVE, () -> active.getAsInt())
+                .description("1 while this gate is moving its players to other gates")
+                .register(registry);
+        Gauge.builder(DRAIN_MIGRATION_IN_FLIGHT, () -> inFlight.getAsInt())
+                .description("Migration tickets requested from login and not answered yet")
+                .register(registry);
+    }
+
     // ================================================================ 客户端连接
 
     public void handshake(HandshakeResult result) {
@@ -587,6 +644,10 @@ public final class GateMetrics {
         sceneTransfers.get(result).increment();
     }
 
+    public void sceneLane(SceneLaneEvent event) {
+        sceneLaneEvents.get(event).increment();
+    }
+
     public enum EntryRetryOutcome { DEFERRED, RECOVERED, EXHAUSTED, CANCELLED }
 
     /** 每个结果仅一个低基数标签，不带玩家、会话、节点身份。 */
@@ -597,6 +658,10 @@ public final class GateMetrics {
     /** 一次重定向的结局（{@code game.gate.redirects{source, result}}，见 {@link RedirectResult} 的计数口径）。 */
     public void redirect(RedirectSource source, RedirectResult result) {
         redirects.get(source).get(result).increment();
+    }
+
+    public void drainMigration(DrainMigration outcome) {
+        drainMigrations.get(outcome).increment();
     }
 
     public void push(PushKind kind, PushResult result, int targets) {

@@ -1,100 +1,58 @@
 package com.game.inbox.store;
 
 import com.game.common.inbox.InboxShards;
+import com.game.common.player.PlayerRouteAuthority;
 import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.SchemaMigration;
+import com.game.pbmysql.TableOption;
+import com.game.pbmysql.TidbLayout;
 import com.game.proto.player_inbox.player_inbox_audit;
+import com.game.proto.player_inbox.player_inbox_gift_ledger_row;
+import com.game.proto.player_inbox.player_inbox_gift_refund_row;
 import com.game.proto.player_inbox.player_inbox_item_row;
 import com.game.proto.player_inbox.player_inbox_stream;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.util.List;
 import javax.sql.DataSource;
 
 /**
- * 收件箱三张表的唯一登记：表结构直接取同步来的契约 {@code proto/player_inbox/player_inbox_table.proto}（mmorpg 的唯一事实源，设计 §4.1；
- * PARITY 第 ③ 条的审计列 10–15 随它而来），经 game-pbmysql 建表、只扩不缩地同步（选项按扩展字段号读，mmorpg 的 {@code OptionTableName} 等同样生效）。
+ * 收件箱五张表的唯一登记：表结构直接取同步来的契约 {@code proto/player_inbox/player_inbox_table.proto}（mmorpg 的唯一事实源，设计 §4.1；
+ * PARITY 第 ③ 条的审计列 10–15 随它而来），经 game-pbmysql 建表（选项按扩展字段号读，mmorpg 的 {@code OptionTableName} 等同样生效）。
  * 部署命名空间库（{@code <ns>}）里与玩家表同库。
+ *
+ * <p>TiDB 上流、条目、审计三张按片号切成 16 段、不许合并（同 mmorpg {@code go/player_inbox/internal/inbox/presplit.go}）：每场战斗结算都写，
+ * 主键与索引都以片号打头，行又从不成片删除。赠礼两张不切：退款表先插后删，台账只在付费赠礼到账时写。
  */
 public final class InboxTables {
-
-    /** shard 列由 rowShard(player_id) 决定的全部表。 */
-    static final List<String> ROW_SHARD_TABLES = List.of(InboxSql.STREAM_TABLE, InboxSql.ITEM_TABLE, InboxSql.AUDIT_TABLE);
 
     private InboxTables() {
     }
 
     public static PbMysql registry() {
         PbMysql db = new PbMysql();
-        db.register(player_inbox_stream.getDefaultInstance());
-        db.register(player_inbox_item_row.getDefaultInstance());
-        db.register(player_inbox_audit.getDefaultInstance());
-        return db;
-    }
-
-    /** 建表 / 只扩不缩地同步结构，再整库核对 shard（{@link #checkRowShards}）。失败抛出：启动致命。 */
-    public static PbMysql sync(DataSource dataSource) throws SQLException {
-        PbMysql db = registry();
-        try (Connection connection = dataSource.getConnection()) {
-            int timeout = connection.getNetworkTimeout();
-            try {
-                connection.setNetworkTimeout(Runnable::run, 120_000);
-                connection.setAutoCommit(true);
-                db.syncAll(connection);
-                com.game.common.player.PlayerRouteAuthority.verifySchema(connection);
-                try (var required=connection.prepareStatement("SELECT admission_proto,source_instance,protocol_version,save_seq,status FROM player_final_save WHERE 1=0");
-                     var ignored=required.executeQuery()) { }
-                checkRowShards(connection);
-                checkOwnerOriginals(connection);
-            } finally {
-                connection.setNetworkTimeout(Runnable::run, timeout);
-            }
-        }
+        TableOption presplit = TableOption.withTiDBPresplit(TidbLayout.shardCuts(InboxShards.SHARD_COUNT));
+        db.register(player_inbox_stream.getDefaultInstance(), presplit);
+        db.register(player_inbox_item_row.getDefaultInstance(), presplit);
+        db.register(player_inbox_audit.getDefaultInstance(), presplit);
+        db.register(player_inbox_gift_refund_row.getDefaultInstance());
+        db.register(player_inbox_gift_ledger_row.getDefaultInstance());
         return db;
     }
 
     /**
-     * 逐表核对 (shard, player_id)：只要有一行 shard ≠ rowShard(player_id) 就抛 {@link IllegalStateException}（拒启）。
-     * 为什么要整库核对：shard 写错的行（例如按别的公式写出的开发库存量）对按玩家的读写<b>静默不可见</b>——锁内判重读不到它，同一 request_id
-     * 重试会再入箱一次（IB-2 失效）；旧的 PENDING 行再也拉不到；按分片扫描的补发每轮都在读出断言上整片报错。只读、不加锁；三张表是 GM 域的小表。
+     * 启动核对：只读、限时、不建表（见 {@link SchemaMigration}），连同它依赖的别家的表。不核对内容：收据永久保留，行数只增不减，
+     * 整表核对迟早会超时。
      */
-    static void checkRowShards(Connection connection) throws SQLException {
-        for (String table : ROW_SHARD_TABLES) {
-            long bad = 0;
-            long firstPlayer = 0;
-            int firstShard = 0;
-            try (PreparedStatement statement = connection.prepareStatement("SELECT DISTINCT `shard`, `player_id` FROM " + table);
-                 ResultSet rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    int shard = InboxSql.u32(rows, "shard");
-                    long playerId = InboxSql.u64(rows, "player_id");
-                    if (shard == InboxShards.rowShard(playerId)) {
-                        continue;
-                    }
-                    if (bad == 0) {
-                        firstShard = shard;
-                        firstPlayer = playerId;
-                    }
-                    bad++;
-                }
+    public static PbMysql sync(DataSource dataSource, SchemaMigration.ReadOnlyCheck... more) {
+        PbMysql db = registry();
+        SchemaMigration.verify("game-inbox", dataSource, List.of(db), connection -> {
+            PlayerRouteAuthority.verifySchema(connection);
+            try (var required = connection.prepareStatement(
+                    "SELECT admission_proto,source_instance,protocol_version,save_seq,status FROM player_final_save WHERE 1=0");
+                 var ignored = required.executeQuery()) { }
+            for (SchemaMigration.ReadOnlyCheck check : more) {
+                check.run(connection);
             }
-            if (bad > 0) {
-                throw new IllegalStateException(table + " 有 " + bad + " 组 (shard, player_id) 的 shard 不等于 mix64(player_id) % 64（第一组 shard="
-                        + firstShard + " player_id=" + Long.toUnsignedString(firstPlayer) + "，应为 " + InboxShards.rowShard(firstPlayer)
-                        + "）：这些行对按玩家的读写全部不可见、会破坏幂等。一次性的开发 / 测试库清空收件箱三张表后重来；别处停下上报，不要删行（mmorpg 设计 §4.2，评审 L5）");
-            }
-        }
-    }
-
-    /** 旧开发行必须经审核迁移或终结；启动不从当前player回填尚未完成的历史命令。 */
-    static void checkOwnerOriginals(Connection connection) throws SQLException {
-        try (var statement=connection.prepareStatement("SELECT 1 FROM "+InboxSql.ITEM_TABLE
-                +" WHERE state IS NULL OR state NOT IN(1,2,3,4,5) OR (state=1 AND (owner_revision IS NULL OR owner_revision=0 OR owner_account IS NULL OR OCTET_LENGTH(owner_account)=0)) LIMIT 1")) {
-            statement.setQueryTimeout(3);
-            try(var rows=statement.executeQuery()) {
-                if(rows.next()) throw new SQLException("收件箱存在无原owner的待办或未知状态；拒绝启动，禁止自动补当前归属");
-            }
-        }
+        });
+        return db;
     }
 }

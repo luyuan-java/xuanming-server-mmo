@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.gateway.ratelimit.RateLimitStore.Admission;
 import com.game.gateway.ratelimit.RateLimitStore.Bucket;
 import java.time.Duration;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -13,10 +14,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 import org.redisson.config.Config;
 
 /**
- * 令牌桶 Lua（容量 = burst、每秒补 rps、IP 桶先判、区桶空时退回 IP 令牌、等待毫秒向下取整、取 Redis 服务器时间、键闲置过期）
+ * 令牌桶 Lua（容量 = burst、每秒补 rps、IP 桶先判、区桶空时退回 IP 令牌、等待毫秒向下取整、取 Redis 服务器时间、键在补满那一刻过期）
  * 与冷却（SET NX PX）的真 Redis 集成测试。默认跳过；显式开启：{@code -Dgame.it.redis=redis://127.0.0.1:6379}。用 DB 13 与随机键隔离。
  */
 @EnabledIfSystemProperty(named = "game.it.redis", matches = ".+")
@@ -46,19 +48,34 @@ class RedisRateLimitStoreIntegrationTest {
         redis.getKeys().delete(ipKey, zoneKey);
     }
 
+    /** 区桶空时 IP 令牌全额退回。 */
+    private static Admission admitAt(long nowMs, Bucket ip, Bucket zone) {
+        return store.admitAt(nowMs, ip, zone, 0);
+    }
+
     @Test
     void 只判IP桶_满桶起步_取空后按rps补() {
         long t = 1_000_000;
         Bucket ip = new Bucket(ipKey, 2, 3);
-        assertThat(store.admitAt(t, ip, null)).isEqualTo(new Admission(Admission.Kind.OK, 0, 2));
-        assertThat(store.admitAt(t, ip, null).remaining()).isEqualTo(1);
-        assertThat(store.admitAt(t, ip, null).remaining()).isZero();
-        assertThat(store.admitAt(t, ip, null).kind()).isEqualTo(Admission.Kind.IP_EMPTY);
-        assertThat(store.admitAt(t + 499, ip, null).kind()).isEqualTo(Admission.Kind.IP_EMPTY);
-        assertThat(store.admitAt(t + 500, ip, null).kind()).isEqualTo(Admission.Kind.OK);
-        assertThat(store.admitAt(t + 100_000, ip, null).remaining()).as("补满封顶 burst").isEqualTo(2);
-        assertThat(redis.getKeys().remainTimeToLive(ipKey)).isBetween(1L, RedisRateLimitStore.IDLE_TTL.toMillis());
+        assertThat(admitAt(t, ip, null)).isEqualTo(new Admission(Admission.Kind.OK, 0, 2));
+        assertThat(admitAt(t, ip, null).remaining()).isEqualTo(1);
+        assertThat(admitAt(t, ip, null).remaining()).isZero();
+        assertThat(admitAt(t, ip, null).kind()).isEqualTo(Admission.Kind.IP_EMPTY);
+        assertThat(admitAt(t + 499, ip, null).kind()).isEqualTo(Admission.Kind.IP_EMPTY);
+        assertThat(admitAt(t + 500, ip, null).kind()).isEqualTo(Admission.Kind.OK);
+        assertThat(admitAt(t + 100_000, ip, null).remaining()).as("补满封顶 burst").isEqualTo(2);
         assertThat(redis.getKeys().countExists(zoneKey)).isZero();
+    }
+
+    @Test
+    void 键在补满那一刻过期_被拒的请求不写() {
+        Bucket ip = new Bucket(ipKey, 1, 30);
+        for (int i = 0; i < 30; i++) {
+            assertThat(admitAt(1_000_000, ip, null).kind()).isEqualTo(Admission.Kind.OK);
+        }
+        assertThat(redis.getKeys().remainTimeToLive(ipKey)).as("欠 30 个、每秒补 1 个").isBetween(1L, 30_000L);
+        assertThat(admitAt(1_000_900, ip, null).kind()).isEqualTo(Admission.Kind.IP_EMPTY);
+        assertThat(redis.<String, String>getMap(ipKey, StringCodec.INSTANCE).get("ms")).as("拒绝路径只读").isEqualTo("1000000");
     }
 
     @Test
@@ -66,14 +83,14 @@ class RedisRateLimitStoreIntegrationTest {
         long t = 2_000_000;
         Bucket ip = new Bucket(ipKey, 1, 2);
         Bucket zone = new Bucket(zoneKey, 2, 1);
-        assertThat(store.admitAt(t, ip, zone)).isEqualTo(new Admission(Admission.Kind.OK, 0, 0));
-        Admission queued = store.admitAt(t, ip, zone);
+        assertThat(admitAt(t, ip, zone)).isEqualTo(new Admission(Admission.Kind.OK, 0, 0));
+        Admission queued = admitAt(t, ip, zone);
         assertThat(queued).isEqualTo(new Admission(Admission.Kind.ZONE_EMPTY, 500, 0));
-        assertThat(store.admitAt(t, ip, zone).kind()).isEqualTo(Admission.Kind.ZONE_EMPTY);
-        assertThat(store.admitAt(t, ip, null).kind()).as("排队的两次没扣 IP 令牌，还剩 1 个").isEqualTo(Admission.Kind.OK);
-        assertThat(store.admitAt(t + 500, ip, zone).kind()).as("IP 桶空先回 IP_EMPTY，区桶补上的令牌不动")
+        assertThat(admitAt(t, ip, zone).kind()).isEqualTo(Admission.Kind.ZONE_EMPTY);
+        assertThat(admitAt(t, ip, null).kind()).as("排队的两次没扣 IP 令牌，还剩 1 个").isEqualTo(Admission.Kind.OK);
+        assertThat(admitAt(t + 500, ip, zone).kind()).as("IP 桶空先回 IP_EMPTY，区桶补上的令牌不动")
                 .isEqualTo(Admission.Kind.IP_EMPTY);
-        assertThat(store.admitAt(t + 1000, ip, zone).kind()).isEqualTo(Admission.Kind.OK);
+        assertThat(admitAt(t + 1000, ip, zone).kind()).isEqualTo(Admission.Kind.OK);
     }
 
     @Test
@@ -91,11 +108,12 @@ class RedisRateLimitStoreIntegrationTest {
     void 等待毫秒向下取整_每秒补充超过1000时为0() {
         Bucket ip = new Bucket(ipKey, 100, 100);
         Bucket zone = new Bucket(zoneKey, 2000, 1);
-        assertThat(store.admitAt(5_000, ip, zone).kind()).isEqualTo(Admission.Kind.OK);
-        Admission empty = store.admitAt(5_000, ip, zone);
+        // 这个桶 0.5 ms 就补满、键随即过期，取空了再判会撞上真时间，所以直接摆一个空桶
+        redis.<String, String>getMap(zoneKey, StringCodec.INSTANCE).putAll(Map.of("t", "0", "ms", "5000"));
+        Admission empty = admitAt(5_000, ip, zone);
         assertThat(empty.kind()).isEqualTo(Admission.Kind.ZONE_EMPTY);
         assertThat(empty.waitMs()).as("同 Bucket4j 纳秒 / 10^6：不足 1 ms 回 0，客户端按 2 s 退避").isZero();
-        assertThat(store.admitAt(5_001, ip, zone).kind()).isEqualTo(Admission.Kind.OK);
+        assertThat(admitAt(5_001, ip, zone).kind()).isEqualTo(Admission.Kind.OK);
     }
 
     @Test

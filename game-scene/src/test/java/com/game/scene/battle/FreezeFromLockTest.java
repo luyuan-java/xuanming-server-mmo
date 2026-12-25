@@ -96,6 +96,27 @@ class FreezeFromLockTest {
         assertThat(BattleFreeze.fromLock(BATTLE, lock("s", "F"), 0, NOW).deadlineMs()).isEqualTo(NOW);
     }
 
+    /**
+     * 剩余 TTL 长过「续冻上限 + 锁余量」的只能是 FIGHTING 锁（基线 {@code LockTtlDeadlineInferenceLandsOnTheOriginalExpiry}）：扣掉锁比战斗期限
+     * 多活的那几项，期限落回原处，写锁与读数的取整只让它偏晚、不超过两秒；不长过它就分不清是不是备战锁，照旧取「现在 + TTL」。
+     */
+    @Test
+    void d缺失而剩余TTL长过备战锁_扣掉锁多活的部分_期限落回原处() {
+        for (long remainingMs : new long[] {200_000, 200_400, 200_999}) {
+            long deadline = NOW + remainingMs;
+            long writtenTtl = BattleRedis.lockTtlSec(BattleFreeze.fightingHoldDeadlineMs(deadline), NOW);
+            for (long laterMs : new long[] {0, 100_000, 210_499}) {
+                long ttl = (writtenTtl * 1000 - laterMs + 500) / 1000;
+                assertThat(BattleFreeze.fromLock(BATTLE, lock("s", "F"), ttl, NOW + laterMs).deadlineMs())
+                        .as("剩 %s ms 时写锁，%s ms 后重建", remainingMs, laterMs).isBetween(deadline, deadline + 2_000);
+            }
+        }
+        long ambiguousTtl = BattleFreeze.MAX_FIGHTING_EXTEND_MS / 1000 + BattleRedis.LOCK_EXTRA_TTL_SEC;
+        assertThat(BattleFreeze.fromLock(BATTLE, lock(), ambiguousTtl, NOW).deadlineMs()).isEqualTo(NOW + ambiguousTtl * 1000);
+        assertThat(BattleFreeze.fromLock(BATTLE, lock(), ambiguousTtl + 1, NOW).deadlineMs()).as("多一秒就看得出是 FIGHTING 锁")
+                .isLessThan(NOW);
+    }
+
     @Test
     void 备战锁缺p_取d_d也缺时取反推出来的那个() {
         BattleFreeze withDeadline = BattleFreeze.fromLock(BATTLE, lock("s", "P", "d", String.valueOf(NOW + 300_000)), 120, NOW);

@@ -6,20 +6,14 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.game.proto.GmSetPlayerLevelRequest;
-import com.game.proto.scene_node.GmExecutePlayerCommandRequest;
-import com.sun.net.httpserver.HttpServer;
-import java.io.InputStream;
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
+import com.game.gm.LoopbackServer.Answer;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import org.h2.jdbcx.JdbcDataSource;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,6 +21,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 class GmAdminHttpTest {
@@ -36,61 +31,34 @@ class GmAdminHttpTest {
     private static final String BAD_NAME_TOKEN = "gm-bad-name-token-0123456789";
 
     private final ObjectMapper mapper = new ObjectMapper();
-    private HttpServer gatewayServer;
+    private LoopbackServer gateway;
+    private GmHttp http;
     private MockMvc mvc;
     private FakeGmGamePort port;
 
     @BeforeEach
     void setUp() throws Exception {
-        gatewayServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        gatewayServer.createContext("/admin/zones", exchange -> {
-            if (!"gw-secret-key".equals(exchange.getRequestHeaders().getFirst("X-Game-Admin-Token"))
-                    || !"ops.admin".equals(exchange.getRequestHeaders().getFirst("X-Game-Operator"))
-                    || !"gw-secret-key".equals(exchange.getRequestHeaders().getFirst("X-Admin-Key"))) {
-                exchange.sendResponseHeaders(403, -1);
-                exchange.close();
-                return;
-            }
-            byte[] body = "[{\"zoneId\":1,\"name\":\"S1\"}]".getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, body.length);
-            exchange.getResponseBody().write(body);
-            exchange.close();
-        });
-        gatewayServer.start();
-
-        JdbcDataSource ds = new JdbcDataSource();
-        ds.setURL("jdbc:h2:mem:gm_http_" + UUID.randomUUID().toString().replace("-", "") + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
-        JdbcTemplate jdbc = new JdbcTemplate(ds);
-        DataSourceTransactionManager tx = new DataSourceTransactionManager(ds);
-        try (InputStream in = getClass().getResourceAsStream("/db/gm-schema.sql")) {
-            String sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            for (String stmt : sql.split(";")) {
-                if (!stmt.isBlank()) {
-                    jdbc.execute(stmt.strip());
-                }
-            }
-        }
-        GmCommandJournal journal = new GmCommandJournal(jdbc, mapper, tx);
-        GmAdminProperties props = new GmAdminProperties(
-                "http://127.0.0.1:" + gatewayServer.getAddress().getPort(),
-                "gw-secret-key", true, true, true, 5000L, false,
+        gateway = new LoopbackServer();
+        gateway.answers = call -> Answer.json(200, "[{\"zoneId\":1,\"name\":\"S1\"}]");
+        DataSource source = GmTestDatabase.open();
+        GmCommandJournal journal = new GmCommandJournal(new JdbcTemplate(source), mapper, new DataSourceTransactionManager(source));
+        GmAdminProperties props = new GmAdminProperties(gateway.url(), "gw-secret-key", true, true, true, 5000L,
                 Map.of(
                         ADMIN_TOKEN, new GmAdminProperties.OperatorEntry("ops.admin", List.copyOf(GmAdminAuth.ALL_PERMISSIONS)),
                         AUDIT_ONLY_TOKEN, new GmAdminProperties.OperatorEntry("ops.auditor", List.of("gm:audit:read")),
-                        BAD_NAME_TOKEN, new GmAdminProperties.OperatorEntry("bad|name", List.of("gm:audit:read"))));
-        GmAdminAuth auth = new GmAdminAuth(props.operators());
+                        BAD_NAME_TOKEN, new GmAdminProperties.OperatorEntry("bad|name", List.of("gm:audit:read"))), false, null, null);
+        http = new GmHttp(props);
+        GmAdminAuth auth = new GmAdminAuth(props.operators(), null, true);
         port = new FakeGmGamePort(mapper);
-        GmController controller = new GmController(mapper, auth, port, journal, props);
+        GmController controller = new GmController(mapper, auth, port, journal, http);
         GmPlayerCommandController playerController = new GmPlayerCommandController(mapper, auth, port, journal);
         mvc = MockMvcBuilders.standaloneSetup(controller, playerController).build();
     }
 
     @AfterEach
     void tearDown() {
-        if (gatewayServer != null) {
-            gatewayServer.stop(0);
-        }
+        http.close();
+        gateway.close();
     }
 
     @Test
@@ -100,13 +68,16 @@ class GmAdminHttpTest {
                 .withPropertyValues(
                         "game.gm.gateway-url=http://game-data:18106",
                         "game.gm.allow-insecure-internal-gateway=true",
-                        "game.gm.auto-init-schema=false")
+                        "game.gm.ops.mall-url=http://game-mall:18120",
+                        "game.gm.oidc.issuer= https://idp.example ")
                 .run(ctx -> {
                     org.assertj.core.api.Assertions.assertThat(ctx).hasSingleBean(GmAdminProperties.class);
                     GmAdminProperties bound = ctx.getBean(GmAdminProperties.class);
                     org.assertj.core.api.Assertions.assertThat(bound.gatewayUrl()).isEqualTo("http://game-data:18106");
                     org.assertj.core.api.Assertions.assertThat(bound.allowInsecureInternalGateway()).isTrue();
-                    org.assertj.core.api.Assertions.assertThat(bound.autoInitSchema()).isFalse();
+                    org.assertj.core.api.Assertions.assertThat(bound.ops()).isEqualTo(
+                            new GmAdminProperties.Ops("http://game-mall:18120", "mall-admin", "", ""));
+                    org.assertj.core.api.Assertions.assertThat(bound.oidc().issuer()).isEqualTo("https://idp.example");
                 });
     }
 
@@ -129,12 +100,48 @@ class GmAdminHttpTest {
                 .andExpect(jsonPath("$.result.zonesAvailable").value(true))
                 .andExpect(jsonPath("$.result.zones[0].zoneId").value(1))
                 .andExpect(jsonPath("$.result.currencies.length()").value(4));
+        assertThat(gateway.lastCall().uri()).isEqualTo("/admin/zones");
+        assertThat(gateway.lastCall().header("X-Game-Admin-Token")).isEqualTo("gw-secret-key");
+        assertThat(gateway.lastCall().header("X-Game-Operator")).isEqualTo("ops.admin");
 
         // 拒绝 JSON 重复键与未知字段
         String dupJson = "{\"clientRequestId\":\"" + UUID.randomUUID() + "\",\"clientRequestId\":\"" + UUID.randomUUID() + "\"}";
         mvc.perform(post("/gm/system-mail/drafts").header("X-Gm-Token", ADMIN_TOKEN)
                         .contentType(MediaType.APPLICATION_JSON).content(dupJson))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void 网关管理写操作只转发名单里的方法与路径_下游的状态与正文原样带回() throws Exception {
+        for (String[] refused : new String[][] {
+                {"GET", "/admin/zones"}, {"POST", "/admin/rollbacks"}, {"POST", "/admin/zones/3/open?force=1"}, {"DELETE", "/admin/zones/0"},
+                {"DELETE", "/admin/whitelist/3/.."}, {"DELETE", "/admin/whitelist/3/a%2Fb"}, {"DELETE", "/admin/whitelist/3/a%"},
+                {"DELETE", "/admin/killswitch"}, {"PUT", "/admin/zones/3/../../recalls"}}) {
+            forward(ADMIN_TOKEN, "{\"method\":\"" + refused[0] + "\",\"path\":\"" + refused[1] + "\"}").andExpect(status().isBadRequest());
+        }
+        forward(ADMIN_TOKEN, "{\"method\":\"POST\",\"path\":\"/admin/zones\",\"operator\":\"someone.else\"}").andExpect(status().isBadRequest());
+        forward(AUDIT_ONLY_TOKEN, "{\"method\":\"POST\",\"path\":\"/admin/zones/3/open\"}").andExpect(status().isForbidden());
+        assertThat(gateway.calls).isEmpty();
+
+        gateway.answers = call -> Answer.json(412, "{\"error\":\"stale\"}");
+        forward(ADMIN_TOKEN, "{\"method\":\"PUT\",\"path\":\"/admin/zones/3\",\"body\":{\"name\":\"S3\"},\"ifMatch\":\"\\\"7\\\"\"}")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.status").value(412))
+                .andExpect(jsonPath("$.result.body.error").value("stale"));
+        LoopbackServer.Call call = gateway.lastCall();
+        assertThat(call.method()).isEqualTo("PUT");
+        assertThat(call.uri()).isEqualTo("/admin/zones/3");
+        assertThat(call.header("If-Match")).isEqualTo("\"7\"");
+        assertThat(call.header("X-Game-Operator")).isEqualTo("ops.admin");
+        assertThat(mapper.readTree(call.body()).path("name").asText()).isEqualTo("S3");
+
+        gateway.close();
+        forward(ADMIN_TOKEN, "{\"method\":\"POST\",\"path\":\"/admin/zones/3/open\"}")
+                .andExpect(status().isBadGateway());
+    }
+
+    private ResultActions forward(String token, String body) throws Exception {
+        return mvc.perform(post("/gm/gateway/admin").header("X-Gm-Token", token).contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     @Test
@@ -196,21 +203,6 @@ class GmAdminHttpTest {
                         .content("{\"expectedRevision\":1,\"approve\":true,\"reason\":\"ok\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.result.reviewState").value("BATTLE_SCRIPT_REVIEW_APPROVED"));
-
-        // 4. gm-player-command-v1 签名格式验证（4 段管道符 + 64 位小写十六进制 HMAC）
-        GmExecutePlayerCommandRequest raw = GmExecutePlayerCommandRequest.newBuilder()
-                .setCommandId(9001L).setPlayerId(1001L).setOperator("ops.admin").setReason("test")
-                .setTargetNodeId(3).setExpectedSessionId(7).setExpectedLoginGeneration(11).setIssuedAtMs(1_760_000_000_000L)
-                .setSetLevel(GmSetPlayerLevelRequest.newBuilder().setLevel(50))
-                .build();
-        GmExecutePlayerCommandRequest signed = DubboGmGamePort.signPlayerCommand(
-                raw, "0123456789abcdef0123456789abcdef", 1_760_000_000L, "9001");
-        String[] parts = signed.getAuth().split("\\|");
-        assertThat(parts).hasSize(4);
-        assertThat(parts[0]).isEqualTo("ops.admin");
-        assertThat(parts[1]).isEqualTo("1760000000");
-        assertThat(parts[2]).isEqualTo("9001");
-        assertThat(parts[3]).matches("[0-9a-f]{64}");
     }
 
     private static final class FakeGmGamePort implements GmGamePort {

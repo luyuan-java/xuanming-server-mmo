@@ -43,6 +43,11 @@
             <artifactId>game-player-store</artifactId>
         </dependency>
         <dependency>
+            <!-- 批量回收按物品表判断能不能叠加：可叠加的按数量收，不可叠加的只收流水点名的实例 -->
+            <groupId>com.game</groupId>
+            <artifactId>game-table</artifactId>
+        </dependency>
+        <dependency>
             <!-- 回档的帮会资产闸：GuildInternalService 的 Dubbo 调用方（编程式引用 + game-api 的 IsolatedDubboModule，同 game-scene；
                  不引入 dubbo-spring-boot-starter，只读与 dry-run 的进程不起 Dubbo）。game-api 对 dubbo 是 optional，这里显式依赖 -->
             <groupId>org.apache.dubbo</groupId>

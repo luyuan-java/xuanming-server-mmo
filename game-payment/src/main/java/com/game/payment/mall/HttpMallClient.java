@@ -2,9 +2,10 @@ package com.game.payment.mall;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
+import com.game.payment.channel.BoundedHttp;
 import com.game.payment.store.PaymentKeys;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -35,7 +36,7 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
     private final String baseUrl;
     private final String subject;
     private final byte[] secretBytes;
-    private final Duration timeout;
+    private final long timeoutMillis;
     private final HttpClient http;
     private final ObjectMapper json;
     private final Clock clock;
@@ -51,7 +52,7 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
         this.baseUrl = uri.toString().replaceAll("/+$", "");
         this.subject = subject;
         this.secretBytes = secret.getBytes(StandardCharsets.UTF_8);
-        this.timeout = timeout == null || timeout.isZero() || timeout.isNegative() ? Duration.ofMillis(2500) : timeout;
+        this.timeoutMillis = timeout == null || timeout.isZero() || timeout.isNegative() ? 2500L : timeout.toMillis();
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(3))
                 .followRedirects(HttpClient.Redirect.NEVER)
@@ -91,8 +92,8 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
     }
 
     @Override
-    public OrderView orderView(String orderId) throws MallClientException {
-        JsonNode root = post("/internal/payments/order-view", Map.of("orderId", orderId), true);
+    public OrderView orderView(String orderId, Deadline deadline) throws MallClientException {
+        JsonNode root = post("/internal/payments/order-view", Map.of("orderId", orderId), true, deadline);
         String id = root.path("orderId").asText("");
         if (!Objects.equals(id, orderId)) {
             throw new MallClientException(MallClientException.Kind.TRANSPORT, 200, "mall: order view answers another order", null);
@@ -197,6 +198,10 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
     }
 
     private JsonNode post(String path, Object input, boolean parseJson) throws MallClientException {
+        return post(path, input, parseJson, Deadline.after(timeoutMillis));
+    }
+
+    private JsonNode post(String path, Object input, boolean parseJson, Deadline deadline) throws MallClientException {
         byte[] body;
         try {
             body = input == null ? new byte[0] : json.writeValueAsBytes(input);
@@ -210,7 +215,6 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
         String sig = sign(secretBytes, "payment", subject, stamp, nonce, "POST", path, body);
 
         HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + path))
-                .timeout(timeout)
                 .header("Content-Type", "application/json")
                 .header("X-Commerce-Subject", subject)
                 .header("X-Commerce-Timestamp", stamp)
@@ -218,23 +222,12 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
                 .header("X-Commerce-Signature", sig)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build();
-        HttpResponse<InputStream> resp;
+        HttpResponse<byte[]> resp;
         try {
-            resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new MallClientException(MallClientException.Kind.TRANSPORT, 0, "mall: interrupted", e);
+            resp = BoundedHttp.exchange(http, req, MAX_BODY_BYTES, deadline);
         } catch (IOException e) {
-            throw new MallClientException(MallClientException.Kind.TRANSPORT, 0, "mall: request failed", e);
-        }
-        byte[] raw;
-        try (InputStream in = resp.body()) {
-            raw = in.readNBytes(MAX_BODY_BYTES + 1);
-        } catch (IOException e) {
-            throw new MallClientException(MallClientException.Kind.TRANSPORT, resp.statusCode(), "mall: read body failed", e);
-        }
-        if (raw.length > MAX_BODY_BYTES) {
-            throw new MallClientException(MallClientException.Kind.TRANSPORT, resp.statusCode(), "mall: answer is too large", null);
+            throw new MallClientException(MallClientException.Kind.TRANSPORT, 0,
+                    "mall: request failed: " + e.getClass().getSimpleName(), e);
         }
         int code = resp.statusCode();
         switch (code) {
@@ -243,7 +236,7 @@ public final class HttpMallClient implements MallClient, AutoCloseable {
                     return null;
                 }
                 try {
-                    return json.readTree(raw);
+                    return json.readTree(resp.body());
                 } catch (IOException e) {
                     throw new MallClientException(MallClientException.Kind.TRANSPORT, 200, "mall: answer is not readable", e);
                 }

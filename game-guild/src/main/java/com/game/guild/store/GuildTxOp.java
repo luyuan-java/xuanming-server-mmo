@@ -32,6 +32,8 @@ public enum GuildTxOp {
     DONATE("donate"),
     SHOP("shop"),
     EMBLEM("emblem"),
+    /** 注销删角后的收尾（role_fence_purge.go）。 */
+    ROLE_PURGE("role_purge"),
     // ---- 启动期（guild_manage_repo.go:423-425）----
     INSERT_GUARD("insert_guard");
 
@@ -47,10 +49,10 @@ public enum GuildTxOp {
     }
 
     /**
-     * 单次事务尝试的子预算（毫秒，基线 txBudgetFor，guild_manage_repo.go:125-131）：解散 2500，其余 1500。<b>固定映射</b>，
+     * 单次事务尝试的子预算（毫秒，基线 txBudgetFor，guild_manage_repo.go:125-131）：解散与可能连带解散的注销收尾 2500，其余 1500。<b>固定映射</b>，
      * 新批次要改就改这里，不许在调用点传数字；实际取 {@code min(请求剩余, 它)}，每次重跑各给一份完整子预算。
      */
     public long budgetMillis() {
-        return this == DISBAND ? GuildLimits.TX_BUDGET_DISBAND_MS : GuildLimits.TX_BUDGET_MS;
+        return this == DISBAND || this == ROLE_PURGE ? GuildLimits.TX_BUDGET_DISBAND_MS : GuildLimits.TX_BUDGET_MS;
     }
 }

@@ -2,9 +2,11 @@ package com.game.scene.equip;
 
 import static org.assertj.core.api.Assertions.*;
 
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.*;
 import com.game.proto.BagItemInfo;
 import com.game.proto.CombatAttributes;
+import com.game.proto.EquipmentEffects;
 import com.game.scene.bag.TestBagTables;
 import com.game.scene.player.*;
 import com.game.table.*;
@@ -42,6 +44,9 @@ class EquipmentRulesTest {
         assertThat(effects.getOutgoingHealBps()).isEqualTo(800);
         assertThat(effects.getShieldCapacityBps()).isEqualTo(800);
         assertThat(effects.getSupportSourcesList()).extracting(s -> s.getItemId()).containsExactly(41L, 42L);
+        assertThat(effects.getSupportSources(0).getName()).as("来源名是拼接令牌，不发中文").isEqualTo(ServerTextIds.encode(
+                ServerTextIds.SERVER_SUPPORT_SOURCE_EQUIP_AFFIX_FMT, ServerTextIds.encodeTable("Item", 3101, "name"),
+                ServerTextIds.encodeTable("EquipV1Affix", 103, "name")));
         var summary = com.game.battle.engine.SupportEffectRules.begin(effects).build();
         assertThat(summary.getHealing().getSourcesList()).hasSize(2);
         assertThat(summary.getHealing().getSources(1).getConditional()).isTrue();
@@ -50,6 +55,15 @@ class EquipmentRulesTest {
         var restored = PlayerBags.restore(bags.toState());
         restored.normalize(slots);
         assertThat(EquipmentBonuses.collect(restored, rules).effects()).isEqualTo(effects);
+    }
+
+    /** 主仓 player_equipment_v1.cpp 的编译期断言：放大后的上限要等于战斗引擎收快照时的硬顶，多一点整份快照都会被拒。 */
+    @Test void 满强化后的固定词条上限等于战斗引擎的硬顶_速度不放大() {
+        int top = EquipmentRules.v1ExpectedEnhanceBonusPermyriad(EquipmentRules.V1_MAX_ENHANCE_LEVEL);
+        assertThat(EquipmentRules.scaleV1FixedAffixByEnhance(1, 5, 3200, top)).as("治疗").isEqualTo(3600);
+        assertThat(EquipmentRules.scaleV1FixedAffixByEnhance(1, 6, 3200, top)).as("护盾").isEqualTo(3600);
+        assertThat(EquipmentRules.scaleV1FixedAffixByEnhance(1, 11, 1600, top)).as("控场命中").isEqualTo(1700);
+        assertThat(EquipmentRules.scaleV1FixedAffixByEnhance(1, 4, 200, top)).as("速度").isEqualTo(200);
     }
 
     private static ItemTable weapon() {
@@ -140,6 +154,22 @@ class EquipmentRulesTest {
         raw.addGems(EquipmentGemState.newBuilder().setSocket(0).setGemConfigId(11));
         assertThat(rules.gemValues(bag(raw.build()).bag(BagType.EQUIPMENT).item(7))).isEmpty();
     }
+    @Test void 孔位带配置行号_V1装备的空孔不下发_占着的孔仍可见() {
+        for (int profile : new int[] {0, 1}) {
+            var table = new EquipmentTables(List.of(weapon().toBuilder().setEquipProfile(profile).build(),
+                            ItemTable.newBuilder().setId(11).setMaxStackSize(99).build()),
+                    List.of(attr(1)), List.of(), List.of(), List.of(), List.of(),
+                    List.of(EquipGemTable.newBuilder().setId(11).setAttrId(1).setValue(7).build()),
+                    List.of(EquipGemSocketTable.newBuilder().setId(201).setEquipKind(1).setSocket(0).build(),
+                            EquipGemSocketTable.newBuilder().setId(202).setEquipKind(1).setSocket(1).build()), List.of());
+            var item = bag(EquipmentState.newBuilder().addGems(EquipmentGemState.newBuilder().setSocket(1).setGemConfigId(11)).build())
+                    .bag(BagType.EQUIPMENT).item(7);
+            var info = BagItemInfo.newBuilder();
+            new EquipmentDisplay(new EquipmentRules(table, bound -> 0)).item(item, info);
+            assertThat(info.getGemSocketsList()).as("profile %d", profile).extracting(s -> s.getSocketConfigId())
+                    .isEqualTo(profile == 0 ? List.of(201, 202) : List.of(202));
+        }
+    }
     @Test void 强化只扩大基础并显示下级成本_缺段不显示下级() {
         var f = new EquipmentFixture(); long id = f.grant(1, 1); f.item(id).equipment(f.item(id).equipment().toBuilder().setEnhanceLevel(1).build());
         var info = BagItemInfo.newBuilder(); new EquipmentDisplay(f.rules).item(f.item(id), info);
@@ -170,5 +200,18 @@ class EquipmentRulesTest {
                 CombatAttributes.newBuilder().setPhysicalCritRate(150).build()));
         assertThat(f.attributes.buildPanel(f.player).getCombatList()).singleElement().satisfies(row -> assertThat(row.getValue()).isEqualTo(100));
         assertThat(f.player.attributes().combat().getPhysicalCritRate()).isEqualTo(150);
+    }
+    @Test void 面板战斗行带属性行号_固定词条折成整百分点_细数随装备效果下发() {
+        var f = new EquipmentFixture(); long id = f.grant(1, 1); f.equipment.equip(f.player, id);
+        var effects = EquipmentEffects.newBuilder().setPhysicalCritBps(250).build();
+        long before = f.attributes.buildPanel(f.player).getCombat(0).getValue();
+        f.player.attributes().setEquipment(new EquipmentBonuses(Map.of(), 0, PlayerAttributes.Derived.ZERO,
+                CombatAttributes.getDefaultInstance(), effects));
+        var panel = f.attributes.buildPanel(f.player);
+        assertThat(panel.getCombatList()).singleElement().satisfies(row -> {
+            assertThat(row.getAttributeId()).as("属性名由客户端按行号查 EquipAttribute").isEqualTo(3);
+            assertThat(row.getValue()).isEqualTo(before + 2);
+        });
+        assertThat(panel.getEquipmentEffects()).isEqualTo(effects);
     }
 }

@@ -52,7 +52,13 @@
             <groupId>com.game</groupId>
             <artifactId>game-player-store</artifactId>
         </dependency>
-        <!-- 资产审计：流水格式与 topic 规格；Kafka 生产者在审计线程上 -->
+        <!-- 副本与镜像场景的 Detour 网格：读取与落位 / 移动 / 寻路查询 -->
+        <dependency>
+            <groupId>com.game</groupId>
+            <artifactId>game-navigation</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- 资产审计：流水与快照的消息格式（scene 只把记录写进审计发件箱，不连 Kafka） -->
         <dependency>
             <groupId>com.game</groupId>
             <artifactId>game-audit</artifactId>

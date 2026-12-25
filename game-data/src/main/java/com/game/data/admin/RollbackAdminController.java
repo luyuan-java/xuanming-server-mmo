@@ -15,7 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * 运维：回档（data-ops-spec §4；对应 99 / 100 / 101 / 112）与整区维护前快照（§3.4）。都是作业：受理后回 202 {@code {jobId}}，
- * 进度与结果经 {@link OpsJobAdminController} 查；回档 {@code dryRun=true} 同步回 200（只读，不需要幂等键与写开关）。
+ * 进度与结果经 {@link OpsJobAdminController} 查；回档 {@code dryRun=true} 同步回 200（只读，不需要幂等键、写开关与双人复核）。
  * 鉴权见 {@link AdminAuthFilter}；操作人一律取请求头，不在请求体里自报；{@code reason} 一律必填。
  */
 @RestController
@@ -38,6 +38,9 @@ public class RollbackAdminController {
                                                                 required = false) String key,
                                                         HttpServletRequest request) {
         String operator = AdminAuthFilter.operator(request.getHeader(AdminAuthFilter.OPERATOR_HEADER));
+        if (body != null) {
+            DualControl.requireUnlessPreview("rollback", body.preview(), body.approval(), operator, key);
+        }
         Map<String, Object> out = rollbacks.handle(body, operator, key);
         boolean dryRun = Boolean.TRUE.equals(out.get("dryRun"));
         return ResponseEntity.status(dryRun ? HttpStatus.OK : HttpStatus.ACCEPTED).body(out);

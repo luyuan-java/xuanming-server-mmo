@@ -43,6 +43,11 @@ class RoleCapacityGuardAndCapacityCapTest {
         assertThat(cap.effectiveCapacity(z, twoGates)).isEqualTo(36_000L);
         assertThat(cap.budget(z, twoGates)).as("在线数含排空 gate 上的 500 人").isEqualTo(33_500L);
 
+        // 2 号 gate 崩溃重启，旧条目（原节点号 9，同一地址）还没过期：不能把它的人再数一遍
+        List<GateNodeInfo> withStale = List.of(twoGates.get(0), twoGates.get(1).toBuilder().setStartedAtMs(2_000).build(),
+                twoGates.get(2), twoGates.get(1).toBuilder().setNodeId(9).setStartedAtMs(1_000).build());
+        assertThat(cap.budget(z, withStale)).isEqualTo(33_500L);
+
         // 任一在接客 gate 未声明上限（0）-> 不封顶，取目录 45000
         List<GateNodeInfo> unbounded = List.of(
                 gate(1, 1, 1000, 20_000, false),

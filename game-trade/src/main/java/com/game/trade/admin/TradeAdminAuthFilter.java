@@ -91,12 +91,6 @@ public final class TradeAdminAuthFilter extends OncePerRequestFilter {
         if (SeedListingController.PATH.equals(path)) {
             return TradeMetrics.ADMIN_OP_SEED_LISTING;
         }
-        if (SellerCreditAdminController.ENVIRONMENT_PATH.equals(path)) {
-            return TradeMetrics.ADMIN_OP_SELLER_ENVIRONMENT;
-        }
-        if (SellerCreditAdminController.VIOLATION_PATH.equals(path)) {
-            return TradeMetrics.ADMIN_OP_SELLER_VIOLATION;
-        }
         return TradeMetrics.ADMIN_OP_OTHER;
     }
 

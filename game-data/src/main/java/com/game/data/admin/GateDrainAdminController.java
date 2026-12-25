@@ -11,6 +11,7 @@ import com.game.discovery.NodeDirectory;
 import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.drain.GateDrainMarks;
+import com.game.discovery.gate.GatePicker;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Duration;
 import java.util.Comparator;
@@ -90,8 +91,9 @@ public class GateDrainAdminController {
                            Long drainingSince, String drained, boolean staleMark) {
     }
 
+    /** @param peerHeadroom 其余在接客的 gate 到水位为止还能接多少人；-1 = 不封顶 */
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
-    public record DrainResult(long zoneId, int nodeId, String instanceId, boolean marked, Long drainingSince) {
+    public record DrainResult(long zoneId, int nodeId, String instanceId, boolean marked, Long drainingSince, long peerHeadroom) {
     }
 
     @GetMapping(PATH + "/{zoneId}")
@@ -155,8 +157,13 @@ public class GateDrainAdminController {
                         + "（不会过期），先 DELETE 再打");
             }
             GateDrainMarks.Mark mark = drainMarks.get().draining(zoneId, List.of(nodeId)).get(nodeId);
+            Map<Integer, GateDrainMarks.Mark> draining = drainMarks.get().draining(zoneId, List.copyOf(others.keySet()));
+            List<GateNodeInfo> accepting = list.stream().filter(g -> {
+                GateDrainMarks.Mark other = draining.get(g.getNodeId());
+                return other == null || !other.appliesTo(g.getInstanceId());
+            }).toList();
             return new DrainResult(Integer.toUnsignedLong(zoneId), nodeId, target.getInstanceId(), result == GateDrainMarks.MarkResult.MARKED,
-                    mark == null ? null : mark.markedAtSec());
+                    mark == null ? null : mark.markedAtSec(), GatePicker.remainingMigrationHeadroom(zoneId, nodeId, accepting));
         });
     }
 

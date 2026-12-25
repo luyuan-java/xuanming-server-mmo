@@ -232,16 +232,25 @@ public final class CurrencyService {
         return deduct(player, type, amount, reason, 0);
     }
 
-    /** 扣币：参数 → 冻结（27003）→ 余额；成功记一条流水（增减额为负）。返回值同 {@link Wallet#deduct}。 */
     public Wallet.Change deduct(ScenePlayer player, int type, long amount, AssetAudit.Reason reason,
                                 long correlationId) {
+        return deduct(player, type, amount, reason, correlationId, "");
+    }
+
+    /**
+     * 扣币：参数 → 冻结（27003）→ 余额；成功记一条流水（增减额为负）。返回值同 {@link Wallet#deduct}。
+     *
+     * @param extra 流水的附加信息（JSON；空 = 无）；钱付给另一名玩家时必须带 {@link com.game.audit.PaidTo}
+     */
+    public Wallet.Change deduct(ScenePlayer player, int type, long amount, AssetAudit.Reason reason,
+                                long correlationId, String extra) {
         if (frozenRefusal(player, type, amount)) {
             return player.wallet().rejected(Wallet.FROZEN, type);
         }
         Wallet.Change change = player.wallet().deduct(type, amount);
         if (change.ok()) {
             audit.currencyChanged(player.playerId(), change.type(), -amount, change.before(), change.after(), reason,
-                    correlationId);
+                    correlationId, extra);
         }
         return change;
     }

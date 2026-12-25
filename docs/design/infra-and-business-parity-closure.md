@@ -14,10 +14,10 @@
 - **`com.game.common.net.SourcePrefixRateLimiter`**：先由 `isPublicAddress(InetAddress)` 零分配判公网，再由 `prefixKey(InetAddress)` 提取 IPv4 `/24` 或 IPv6 `/64` 固定键；`tryAdmit(address, underPressure)` 在未承压或非公网直接放行，承压时查令牌桶（`65536` 上限满表 fail-open 并递增 `untrackedCount`）。
 - **`game-gate` `ClientDispatcher`**：在 `callBackend` 入口调用 `backendBreaker.tryAcquire(domain)`，未获准立即回带请求 ID 的信封 `1003`；在 `future.whenComplete` 中统一执行 `recordSuccess` / `recordFailure`（先于会话关闭短路，保证 `HalfOpen` 探测锁在客户端中途断连时也必定释放）。
 - **`game-battle` `BattleEdgeServer` / `BattleEdgeHandler`**：`DirectSession` 持有 `AtomicBoolean authCounted`，注册时 `unauthenticatedConnections` +1，验票成功 / 探测开始 / 连接断开时幂等仅减一次，维护精确 O(1) 未认证池大小。
-- **`game-gateway` `RateLimitSettings` / `RateLimiter` / `RedisRateLimitStore`**：保持旧 9 参构造器与 2 参 `RateLimitStore.admit` 默认委托兼容现有测试；Lua `ADMIT` 脚本支持第 7 参数 `zoneEmptyIpCostMilli`，在区桶空时扣 `math.min(ipT, cost)`。
+- **`game-gateway` `RateLimitSettings` / `RateLimiter` / `RedisRateLimitStore`**：保持旧 9 参构造器与 2 参 `RateLimitStore.admit` 默认委托兼容现有测试；Lua `ADMIT` 脚本支持第 7 参数 `zoneEmptyIpCostMilli`，在区桶空时扣 `math.min(ipT, cost)`。（2026-12-24 起改成一个桶一段脚本：先扣 IP 桶、再扣区桶，区桶空时把 IP 令牌还回去、只留这一小份，键因此不必同槽。）
 - **`game-match` `GlobalMatchService`**：`selectProbeNode(playerId, candidates)` 使用 SHA-256 `(playerId, instanceId)` 64 位无符号打分选最高分节点；`plan` 目录读取成功且无目标时返回带 `kMatchNoRegionWithinLatency` 的 `GetNetworkProbePlanResponse`。
 - **`game-trade` `RmbConsignmentService`**：通过函数式接口 `TextGuard` 解耦，事务外调用，未开启配置时默认放行。
-- **`game-mail` `MailStore`**：新增 `RECIPIENT_DELETED = kMailRecipientDeleted_VALUE` 与可选 `LongPredicate recipientDeleted`，在个人邮件落库前拦截已删角。
+- **`game-mail` `MailStore`**：`RECIPIENT_DELETED = kMailRecipientDeleted_VALUE`。（2026-12-24 起判定只有一处：发件事务里先锁收件人的角色行，行不在就回 17011；原来事务外的 `LongPredicate recipientDeleted` 与删角并发时会漏，已删。见 [mail.md](mail.md)。）
 
 ## 思想分析
 - **基础设施下沉复用**：将三态熔断器与公网前缀限速器沉淀在零业务依赖的 `game-common`，同时服务 `game-gate`、`game-battle` 及未来节点，不重复造轮子。

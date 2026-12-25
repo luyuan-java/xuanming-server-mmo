@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -40,6 +41,7 @@ class BattleResultConsumerTest {
     private static final String TOPIC = "game-battle-result-g1";
     private static final TopicPartition TP0 = new TopicPartition(TOPIC, 0);
     private static final TopicPartition TP1 = new TopicPartition(TOPIC, 1);
+    private static final TopicPartition TP2 = new TopicPartition(TOPIC, 2);
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
@@ -56,7 +58,7 @@ class BattleResultConsumerTest {
         @Override public org.apache.kafka.clients.consumer.ConsumerGroupMetadata groupMetadata(){metadataReads.incrementAndGet();return metadata;}
 
         RecordingConsumer() {
-            super(OffsetResetStrategy.EARLIEST);
+            super(OffsetResetStrategy.NONE); // 同生产的 auto.offset.reset=none
         }
 
         @Override
@@ -73,11 +75,11 @@ class BattleResultConsumerTest {
 
     private BattleResultConsumer loop(BattleResultConsumer.Handler handler) {return loop(handler,BattleResultConsumer.FailurePolicy.LEGACY_REJECT_POISON);}
     private BattleResultConsumer loop(BattleResultConsumer.Handler handler,BattleResultConsumer.FailurePolicy policy) {
-        // 退避：记下时长，只做一次暂停中的 poll（推进脚本），不真的睡
+        // 退避：记下时长，不真的等——下一次 poll（推进脚本）之后就到点
         return new BattleResultConsumer(consumer, TOPIC, handler, metrics, Duration.ZERO, Duration.ofMillis(1), Duration.ofMillis(4),
-                (delay, pollWhilePaused) -> {
+                delay -> {
                     delays.add(delay);
-                    pollWhilePaused.run();
+                    return () -> true;
                 },policy);
     }
 
@@ -97,20 +99,22 @@ class BattleResultConsumerTest {
         return record(0, offset, Long.toUnsignedString(battleId), result(battleId));
     }
 
+    /** 分到的分区都已提交过位点 0（这一次不记进 {@link RecordingConsumer#commits}）。 */
     @SafeVarargs
     private void assign(List<TopicPartition> partitions, ConsumerRecord<String, byte[]>... records) {
         consumer.schedulePollTask(() -> {
+            for (TopicPartition tp : partitions) {
+                consumer.commitAsync(Map.of(tp, new OffsetAndMetadata(0)), null);
+                consumer.updateBeginningOffsets(Map.of(tp, 0L));
+            }
             consumer.rebalance(partitions);
-            Map<TopicPartition, Long> beginning = new java.util.HashMap<>();
-            partitions.forEach(tp -> beginning.put(tp, 0L));
-            consumer.updateBeginningOffsets(beginning);
             for (ConsumerRecord<String, byte[]> r : records) {
                 consumer.addRecord(r);
             }
         });
     }
 
-    /** 排 n 次什么都不做的 poll（退避期间每次重试之前循环会 poll 一次，脚本要给它留出位置）。 */
+    /** 排 n 次什么都不做的 poll（每次重试之前循环会 poll 一次，脚本要给它留出位置）。 */
     private void idlePolls(int n) {
         for (int i = 0; i < n; i++) {
             consumer.schedulePollTask(() -> { });
@@ -331,11 +335,58 @@ class BattleResultConsumerTest {
         assertThat(rejected("MATCH_MODE_1V1")).isZero();
     }
     @Test
-    void 生产默认策略遇到损坏消息关闭本轮但不提交_监督器会从原位点重启(){
-        BattleResultConsumer loop=new BattleResultConsumer(consumer,TOPIC,event->{throw new AssertionError("损坏消息不能入账");},
-                metrics,Duration.ZERO,Duration.ofMillis(1),Duration.ofMillis(4));
-        assign(List.of(TP0),record(0,0,"bad",new byte[]{(byte)255}));
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,loop::run);assertThat(consumer.commits).isEmpty();
+    void 一个分区的坏消息只停它自己_别的分区照常入账提交_处置之后从原位点继续() {
+        AtomicInteger conflicts = new AtomicInteger();
+        List<Long> handled = new ArrayList<>();
+        List<Set<TopicPartition>> paused = new ArrayList<>();
+        BattleResultConsumer loop = loop(event -> {
+            if (event.getBattleId() == 9101 && conflicts.incrementAndGet() < 3) {
+                throw new BattleCompletionStore.OriginalConflictException("同局原字节不同");
+            }
+            handled.add(event.getBattleId());
+        }, BattleResultConsumer.FailurePolicy.SQL_CONFIRMED);
+        assign(List.of(TP0, TP1, TP2), record(0, 0, "9001", new byte[] {(byte) 0xFF}), record(1, 9002),
+                record(1, 0, "9101", result(9101)), record(1, 1, "9102", result(9102)), record(2, 0, "9201", result(9201)));
+        // 0 区一直解不出、1 区还在冲突：2 区后来的记录照常消费
+        consumer.schedulePollTask(() -> {
+            paused.add(Set.copyOf(consumer.paused()));
+            assertThat(pausedGauge()).isEqualTo(1);
+            consumer.addRecord(record(2, 1, "9202", result(9202)));
+        });
+        idlePolls(1);
+        consumer.schedulePollTask(() -> paused.add(Set.copyOf(consumer.paused())));
+        consumer.schedulePollTask(loop::stop);
+
+        loop.run();
+
+        assertThat(paused).containsExactly(Set.of(TP0, TP1), Set.of(TP0));
+        assertThat(handled).as("9002 排在坏消息后面，不越过它").containsExactly(9201L, 9202L, 9101L, 9102L);
+        assertThat(consumer.commits).as("0 区的位点一步都没动").containsExactly(committed(TP2, 1), committed(TP2, 2), committed(TP1, 1), committed(TP1, 2));
+        assertThat(decodeErrors()).as("每次重试都计，告警不会自己消失").isEqualTo(4);
+        assertThat(meters.get("game.match.rating.updates").tag("mode", "MATCH_MODE_1V1").tag("outcome", "original_conflict").counter().count()).isEqualTo(2);
+    }
+
+    @Test
+    void 没到点不重试_期间照常poll() {
+        AtomicInteger attempts = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean due = new java.util.concurrent.atomic.AtomicBoolean();
+        BattleResultConsumer loop = new BattleResultConsumer(consumer, TOPIC, event -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw unreachable();
+            }
+        }, metrics, Duration.ZERO, Duration.ofMillis(1), Duration.ofMillis(4), delay -> due::get, BattleResultConsumer.FailurePolicy.SQL_CONFIRMED);
+        assign(List.of(TP0), record(0, 9001));
+        idlePolls(3);
+        consumer.schedulePollTask(() -> {
+            assertThat(attempts.get()).isEqualTo(1);
+            due.set(true);
+        });
+        consumer.schedulePollTask(loop::stop);
+
+        loop.run();
+
+        assertThat(attempts.get()).isEqualTo(2);
+        assertThat(consumer.commits).containsExactly(committed(TP0, 1));
     }
 
     @Test
@@ -430,7 +481,7 @@ class BattleResultConsumerTest {
     }
 
     @Test
-    void 重试期间分区被收走又分回来_放弃手上这条_新分到的分区先暂停_恢复后从已提交位点重新拿到() {
+    void 重试期间分区被收走又分回来_放弃手上这条_从已提交位点重新拿到() {
         AtomicInteger attempts = new AtomicInteger();
         List<Long> handled = new ArrayList<>();
         List<Boolean> reassignedPaused = new ArrayList<>();
@@ -449,17 +500,15 @@ class BattleResultConsumerTest {
             consumer.updateBeginningOffsets(Map.of(TP0, 0L));
             consumer.addRecord(record(0, 9001));
         });
-        // 恢复之后的第一次正常 poll 拿到重新投递的那条
-        idlePolls(1);
         consumer.schedulePollTask(loop::stop);
 
         loop.run();
 
-        assertThat(reassignedPaused).as("重试暂停期间新分到的分区也跟着暂停").containsExactly(true);
+        assertThat(reassignedPaused).as("手上没有它的记录了，分回来就能消费").containsExactly(false);
         assertThat(handled).as("手上那条被放弃（没有在旧的归属下重试），重新投递后入账").containsExactly(9001L, 9001L);
         assertThat(delays).hasSize(1);
         assertThat(consumer.commits).containsExactly(committed(TP0, 1));
-        assertThat(consumer.paused()).as("放弃之后恢复消费").isEmpty();
+        assertThat(consumer.paused()).isEmpty();
     }
 
     @Test
@@ -504,6 +553,48 @@ class BattleResultConsumerTest {
 
         assertThat(handled).containsExactly(9001L, 9002L);
         assertThat(consumer.commits).as("第一条的提交失败了；第二条的提交覆盖它").containsExactly(committed(TP0, 2));
+    }
+
+    @Test
+    void 从没提交过的分区从日志起点读_先把起点提交下去() {
+        List<Long> handled = new ArrayList<>();
+        BattleResultConsumer loop = loop(event -> handled.add(event.getBattleId()));
+        consumer.schedulePollTask(() -> {
+            consumer.updateBeginningOffsets(Map.of(TP0, 40L));
+            consumer.rebalance(List.of(TP0));
+            consumer.addRecord(record(40, 9001));
+        });
+        consumer.schedulePollTask(loop::stop);
+
+        loop.run();
+
+        assertThat(handled).containsExactly(9001L);
+        assertThat(consumer.commits).containsExactly(committed(TP0, 40), committed(TP0, 41));
+    }
+
+    @Test
+    void 提交过的位点已不在日志里_只停那个分区等人_不自己跳过_别的分区照常() {
+        List<Long> handled = new ArrayList<>();
+        List<Double> paused = new ArrayList<>();
+        BattleResultConsumer loop = loop(event -> handled.add(event.getBattleId()));
+        consumer.schedulePollTask(() -> {
+            consumer.commitAsync(Map.of(TP0, new OffsetAndMetadata(5), TP1, new OffsetAndMetadata(0)), null);
+            consumer.updateBeginningOffsets(Map.of(TP0, 8L, TP1, 0L));
+            consumer.rebalance(List.of(TP0, TP1));
+            consumer.addRecord(record(8, 9001));
+        });
+        consumer.schedulePollTask(() -> {
+            paused.add(pausedGauge());
+            consumer.addRecord(record(1, 0, "9101", result(9101)));
+        });
+        consumer.schedulePollTask(loop::stop);
+
+        loop.run();
+
+        assertThat(paused).as("停着的分区要看得见").containsExactly(1.0);
+        assertThat(handled).containsExactly(9101L);
+        assertThat(consumer.commits).as("停着的分区一个位点都不提交").containsExactly(committed(TP1, 1));
+        assertThat(consumer.paused()).containsExactly(TP0);
     }
 
     @Test
@@ -552,44 +643,7 @@ class BattleResultConsumerTest {
     }
 
     @Test
-    void 全球模式损坏消息与同局原字节冲突均不评分不推进位点且不单轮无效重试_恢复后重放只入账一次() {
-        // 1. 解码失败：不评分、不提交位点、立即退出单轮、记 DECODE_ERROR
-        AtomicInteger rated = new AtomicInteger();
-        BattleResultConsumer decodeLoop = loop(event -> rated.incrementAndGet(), BattleResultConsumer.FailurePolicy.SQL_CONFIRMED);
-        assign(List.of(TP0), record(0, 0L, "bad", new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF}));
-        org.assertj.core.api.Assertions.assertThatThrownBy(decodeLoop::run)
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(rated.get()).isZero();
-        assertThat(consumer.commits).isEmpty();
-        assertThat(delays).isEmpty();
-        assertThat(meters.get("game.match.rating.updates").tag("mode", "unknown").tag("outcome", "decode_error")
-                .counter().count()).isEqualTo(1.0);
-
-        // 2. 同局原字节冲突：不评分、不提交位点、不进单轮退避重试、记 ORIGINAL_CONFLICT
-        RecordingConsumer c2 = new RecordingConsumer();
-        List<Duration> delays2 = new ArrayList<>();
-        BattleResultConsumer conflictLoop = new BattleResultConsumer(
-                c2, TOPIC,
-                (BattleResultConsumer.SourceHandler) received -> {
-                    throw new BattleCompletionStore.OriginalConflictException("同局原字节不同");
-                },
-                metrics, Duration.ZERO, Duration.ofMillis(1), Duration.ofMillis(4),
-                (d, p) -> { delays2.add(d); p.run(); },
-                BattleResultConsumer.FailurePolicy.SQL_CONFIRMED);
-        c2.schedulePollTask(() -> {
-            c2.rebalance(List.of(TP0));
-            c2.updateBeginningOffsets(Map.of(TP0, 0L));
-            c2.addRecord(record(0L, 9001L));
-        });
-        org.assertj.core.api.Assertions.assertThatThrownBy(conflictLoop::run)
-                .isInstanceOf(BattleCompletionStore.OriginalConflictException.class);
-        assertThat(rated.get()).isZero();
-        assertThat(c2.commits).isEmpty();
-        assertThat(delays2).as("永久原字节冲突不在单轮内无效重试").isEmpty();
-        assertThat(meters.get("game.match.rating.updates").tag("mode", "MATCH_MODE_1V1").tag("outcome", "original_conflict")
-                .counter().count()).isEqualTo(1.0);
-
-        // 3. 人工恢复后按原位点重放合法原件：入账一次并推进位点，二次重放按 battle_id 幂等
+    void 人工恢复后按原位点重放_同一局只入账一次() {
         RecordingConsumer c3 = new RecordingConsumer();
         java.util.Set<Long> applied = new java.util.HashSet<>();
         AtomicInteger creditCount = new AtomicInteger();
@@ -601,11 +655,12 @@ class BattleResultConsumerTest {
                     }
                 },
                 metrics, Duration.ZERO, Duration.ofMillis(1), Duration.ofMillis(4),
-                (d, p) -> p.run(),
+                delay -> () -> true,
                 BattleResultConsumer.FailurePolicy.SQL_CONFIRMED);
         c3.schedulePollTask(() -> {
-            c3.rebalance(List.of(TP0));
+            c3.commitAsync(Map.of(TP0, new OffsetAndMetadata(0)), null);
             c3.updateBeginningOffsets(Map.of(TP0, 0L));
+            c3.rebalance(List.of(TP0));
             c3.addRecord(record(0L, 9001L));
             c3.addRecord(record(1L, 9001L));
         });

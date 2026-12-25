@@ -22,6 +22,7 @@ import org.w3c.dom.NodeList;
  * <p>用法：
  * <pre>
  *   docker compose --profile tools config --format json | java tools/StackCheck.java [--root .]
+ *   docker compose -f …/stack.yaml -f …/two-zones.yaml config --format json | java tools/StackCheck.java --two-zones
  *   java tools/StackCheck.java --status ci-logs/stack-status.jsonl [--expected 20] [--root .]
  * </pre>
  * 不打印任何环境变量或密钥值。
@@ -36,15 +37,17 @@ public final class StackCheck {
     public static void main(String[] args) {
         Path root = Path.of(".").toAbsolutePath().normalize();
         Path statusFile = null;
+        boolean twoZones = false;
         int expectedRunning = -1;
         try {
             for (int i = 0; i < args.length; i++) {
                 switch (args[i]) {
                     case "--root" -> root = Path.of(requireArg(args, ++i, "--root")).toAbsolutePath().normalize();
                     case "--status" -> statusFile = Path.of(requireArg(args, ++i, "--status"));
+                    case "--two-zones" -> twoZones = true;
                     case "--expected" -> expectedRunning = Integer.parseInt(requireArg(args, ++i, "--expected"));
                     case "--help", "-h" -> {
-                        System.out.println("用法: java tools/StackCheck.java [--root <dir>] | --status <jsonl> [--expected <n>]");
+                        System.out.println("usage: java tools/StackCheck.java [--root <dir>] | --two-zones | --status <jsonl> [--expected <n>]");
                         return;
                     }
                     default -> throw new IllegalArgumentException("未知参数: " + args[i]);
@@ -54,9 +57,13 @@ public final class StackCheck {
                 int count = checkStatus(statusFile, expectedRunning);
                 System.out.println("整栈运行态守卫通过: " + count + " 个健康服务");
             } else {
-                String json = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
-                int count = checkComposeConfig(root, asObject(Json.parse(json), "root"));
-                System.out.println("整栈配置守卫通过: " + count + " 个 Boot 模块，含 robot");
+                Map<String, Object> config = asObject(Json.parse(new String(System.in.readAllBytes(), StandardCharsets.UTF_8)), "root");
+                if (twoZones) {
+                    checkTwoZones(config);
+                    System.out.println("two-zone overlay check passed");
+                } else {
+                    System.out.println("整栈配置守卫通过: " + checkComposeConfig(root, config) + " 个 Boot 模块，含 robot");
+                }
             }
         } catch (Exception e) {
             System.err.println("整栈配置守卫失败: " + e.getMessage());
@@ -119,8 +126,14 @@ public final class StackCheck {
                 throw new IllegalArgumentException(name + " 缺少探针");
             }
             if (env.containsKey("SPRING_DATASOURCE_URL")) {
-                String url = asStringOrEmpty(env.get("SPRING_DATASOURCE_URL"));
-                if (!url.startsWith("jdbc:mysql://tidb:4000/" + namespace + "?")) {
+                throw new IllegalArgumentException(name + " overrides the whole JDBC URL and loses its own lock wait and isolation settings;"
+                        + " set GAME_MYSQL_HOST and GAME_MYSQL_PORT only");
+            }
+            if (env.keySet().stream().anyMatch(key -> key.startsWith("MMORPG_SQL_SCHEMA_"))) {
+                throw new IllegalArgumentException(name + " is a running service and must not hold the schema principal");
+            }
+            if (env.containsKey("GAME_MYSQL_HOST")) {
+                if (!"tidb".equals(env.get("GAME_MYSQL_HOST")) || !"4000".equals(env.get("GAME_MYSQL_PORT"))) {
                     throw new IllegalArgumentException(name + " 未使用同一 TiDB 权威域");
                 }
                 if (!(namespace + "_app").equals(env.get("SPRING_DATASOURCE_USERNAME"))) {
@@ -144,6 +157,40 @@ public final class StackCheck {
             }
         }
         return apps.size();
+    }
+
+    /**
+     * 双区覆盖合成之后：区 2 的两个进程沿用区 1 同类的镜像、环境与启动依赖，只换区号、主机名与客户端端口；宿主端口互不相撞。
+     */
+    static void checkTwoZones(Map<String, Object> config) {
+        Map<String, Object> services = asObject(config.get("services"), "services");
+        for (String base : List.of("game-scene", "game-gate")) {
+            String name = base + "-z2";
+            Map<String, Object> zoneOne = asObject(services.get(base), base);
+            Map<String, Object> zoneTwo = asObject(services.get(name), name);
+            Map<String, Object> expected = new LinkedHashMap<>(asObject(zoneOne.get("environment"), base + ".environment"));
+            Map<String, Object> actual = new LinkedHashMap<>(asObject(zoneTwo.get("environment"), name + ".environment"));
+            if (!"2".equals(actual.get("GAME_ZONEID")) || expected.get("GAME_ADVERTISE_HOST").equals(actual.get("GAME_ADVERTISE_HOST"))) {
+                throw new IllegalArgumentException(name + " must run zone 2 under its own host name");
+            }
+            for (String own : List.of("GAME_ZONEID", "GAME_ADVERTISE_HOST", "GAME_GATE_CLIENTPORT")) {
+                expected.remove(own);
+                actual.remove(own);
+            }
+            if (!expected.equals(actual) || !zoneOne.get("image").equals(zoneTwo.get("image"))
+                    || !asObjectOrEmpty(zoneTwo.get("depends_on")).keySet().containsAll(asObjectOrEmpty(zoneOne.get("depends_on")).keySet())) {
+                throw new IllegalArgumentException(name + " does not inherit the image, environment and dependencies of " + base);
+            }
+        }
+        Set<String> published = new TreeSet<>();
+        for (Map.Entry<String, Object> service : services.entrySet()) {
+            for (Object port : asListOrEmpty(asObject(service.getValue(), service.getKey()).get("ports"))) {
+                String hostPort = String.valueOf(asObjectOrEmpty(port).get("published"));
+                if (!published.add(hostPort)) {
+                    throw new IllegalArgumentException(service.getKey() + " publishes host port " + hostPort + ", which another service already uses");
+                }
+            }
+        }
     }
 
     static int checkStatus(Path statusFile, int expectedRunning) throws IOException {
@@ -186,7 +233,7 @@ public final class StackCheck {
         try (DirectoryStream<Path> dirs = Files.newDirectoryStream(root, "game-*")) {
             for (Path dir : dirs) {
                 Path pom = dir.resolve("pom.xml");
-                if (!Files.isRegularFile(pom)) {
+                if (!Files.isRegularFile(pom) || dir.getFileName().toString().equals("game-ops")) { // 运维命令行，不出镜像、不进编排
                     continue;
                 }
                 Document doc = factory.newDocumentBuilder().parse(pom.toFile());

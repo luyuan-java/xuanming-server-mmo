@@ -37,7 +37,7 @@ import java.util.Set;
  *   <li><b>镜像里再建镜像</b> → 3005，没有 79。</li>
  *   <li><b>按号加入</b>：B 发 63 {scene_id = 镜像, mirror_config_id = M} → {0}、79（creators 仍是 {A: true}）、含 A 的 47；A 收到 B 的 21；
  *       A 走动，B 收到 66。</li>
- *   <li><b>断线重连</b>：A 断开（B 收到 51）后立即重连 → 回到镜像（Q9）。</li>
+ *   <li><b>断线重连</b>：A 断开后立即重连 → 回到镜像（Q9），实体号不变；B 没收到 A 的 51 和 21。</li>
  *   <li><b>离开</b>：A、B 先后发 63 {scene_config_id = 源地图} → 主世界频道（mirror 0、号不是镜像）、坐标保留；后走的 B 收到 A 的 51。</li>
  *   <li><b>连发</b>：A 连发两条 63 镜像 → {0}、3014，恰好一条 79（第二个镜像）；A 再回主世界。</li>
  *   <li><b>空置回收</b>：轮询 scene 指标直到两个镜像都 {@code destroyed_idle}（上限 {@code --instance-wait-ms}）→ B 按号进第一个镜像被拒
@@ -336,13 +336,7 @@ public final class MirrorScenario {
 
     private ProbeBot reconnect(ProbeBot a, ProbeBot b, SceneInfoComp source, SceneInfoComp mirror) throws RobotException {
         int markB = b.connection().inbox().size();
-        long oldEntity = a.entity();
         a.connection().close();
-        Optional<Received> gone = moves.awaitDestroy(b.connection(), markB, oldEntity, moves.requestTimeout());
-        report.check(gone.isPresent(), "断线重连：A 断开后镜像里的 B 收到 A 的 51",
-                gone.isPresent() ? "entity=" + oldEntity : moves.requestTimeout().toMillis() + " ms 内没收到 entity=" + oldEntity + " 的 51",
-                REF_RECONNECT);
-        int markB2 = b.connection().inbox().size();
         ProbeBot back = moves.login(a.account(), "A");
         boolean same = back.scene().getSceneId() == mirror.getSceneId();
         List<String> problems = InstanceChecks.mirrorInfoProblems(back.scene(), source.getSceneConfigId(), source.getSceneId(),
@@ -353,9 +347,10 @@ public final class MirrorScenario {
         double off = back.at().horizontalDistance(a.at());
         report.check(off <= SceneMoves.POSITION_TOLERANCE, "断线重连：回到断开前的位置",
                 "自己的 21 位置 " + back.at() + "，断开前 " + a.at() + meters(off), REF_RECONNECT);
-        Optional<ActorCreateS2C> seen = moves.awaitActor(b.connection(), markB2, a.playerId(), moves.observeTimeout());
-        report.check(seen.isPresent(), "断线重连：镜像里的 B 收到 A 的 21",
-                seen.map(x -> "entity=" + x.getEntity()).orElse(moves.observeTimeout().toMillis() + " ms 内没收到"), REF_RECONNECT);
+        SceneMoves.sleep(SceneMoves.QUIET_WINDOW);
+        boolean flickered = moves.sawDestroy(b.connection(), markB, a.entity()) || moves.sawActor(b.connection(), markB, a.playerId());
+        report.check(back.entity() == a.entity() && !flickered, "断线重连：实体号不变，镜像里的 B 没收到 A 的 51 和 21",
+                "实体号 " + a.entity() + " → " + back.entity() + "，B " + (flickered ? "收到了" : "没收到"), REF_RECONNECT);
         if (!same) {
             throw new RobotException("A 重连没回到镜像（" + CrossNodeScenario.describe(back.scene()) + "），后续步骤无从验证");
         }

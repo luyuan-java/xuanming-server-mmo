@@ -8,15 +8,13 @@ import java.util.Set;
  * 帮会的 tip 码（基线 go/guild/internal/constants/constants.go:62-136，guild-spec §0.4）与仓储拒绝 → 答复的映射（§2.7 mapWriteErr）。
  *
  * <p>码值只能取自导表生成的 {@code GuildErrorTip.guild_error} / {@code CommonErrorTip.common_error}，不许手写数字（同基线
- * constants_test.go TestNoHandWrittenTipCodes；Java 侧由 {@code GuildTipsTest} 扫描本文件钉住）。帮会段 14000–14041 全部列出：
- * 4.4 发 14000–14021，14022–14031 是 4.5 的经济段（guild-economy-spec §0.4），14032–14041 是 4.6 的活动段（批次 0.3 契约同步到
- * mmorpg 73b852f3 才进 Java 契约；4.6 落地前只有常量，没有发生点）。
+ * constants_test.go TestNoHandWrittenTipCodes；Java 侧由 {@code GuildTipsTest} 扫描本文件钉住）。帮会段 14000–14079 全部列出；
+ * 没有发生点的只有两个：{@link #ZONE_MERGING}（停服合服已删）与 {@link #WAR_NOT_OPEN}（Go 在帮战没装配时才回，Java 一律装配）。
  * 经济事务的哨兵经 {@link #forReject} 映射（基线 economyTip 先认经济哨兵、余下交 mapWriteErr，economy_logic.go:313-344）；
  * 通道关闭（14026）、配表缺行（故障）、op_id 发号失败（14008）是服务层的答复，不经 {@link GuildReject}（§7.9）。
  *
- * <p>故障分类：基线由 Tip.xlsx 的 fault 列生成（go/shared/generated/tip/faults.go:61-62），帮会段是 14008（发号器坏了）与 4.6 的
- * 14041（历练调 match 失败）两个故障（指标计 {@code fault}，仍以 in-band 回客户端）。Java 的配置表没有 fault 列，所以这里写死
- * {@link #FAULTS} = {14008, 14041}，并用测试钉住。
+ * <p>故障分类：基线由 Tip.xlsx 的 fault 列生成（go/shared/generated/tip/faults.go），指标计 {@code fault}，仍以 in-band 回客户端。
+ * Java 的配置表没有 fault 列，所以这里写死 {@link #FAULTS}，并用测试钉住。
  *
  * <p>每个 tip 的英文原因串在 {@link GuildTip}（按发生点列出）。
  */
@@ -36,12 +34,13 @@ public final class GuildTips {
     public static final int NOT_LEADER = GuildErrorTip.guild_error.kGuildNotLeader_VALUE;
     public static final int NO_PERMISSION = GuildErrorTip.guild_error.kGuildNoPermission_VALUE;
     public static final int NOT_RANKED = GuildErrorTip.guild_error.kGuildNotRanked_VALUE;
-    /** 发号器不可用：帮会段唯一的 in-band 故障码。 */
+    /** 发号器不可用（fault = 1）。 */
     public static final int ID_GEN_UNAVAILABLE = GuildErrorTip.guild_error.kGuildIdGenUnavailable_VALUE;
     public static final int NAME_INVALID = GuildErrorTip.guild_error.kGuildNameInvalid_VALUE;
     public static final int NAME_TAKEN = GuildErrorTip.guild_error.kGuildNameTaken_VALUE;
     public static final int ANNOUNCEMENT_TOO_LONG = GuildErrorTip.guild_error.kGuildAnnouncementTooLong_VALUE;
     public static final int HOME_ZONE_UNKNOWN = GuildErrorTip.guild_error.kGuildHomeZoneUnknown_VALUE;
+    /** 按区停写的合服已经没有了：码留在码表里，不再发。 */
     public static final int ZONE_MERGING = GuildErrorTip.guild_error.kGuildZoneMerging_VALUE;
     public static final int TARGET_NOT_MEMBER = GuildErrorTip.guild_error.kGuildTargetNotMember_VALUE;
     public static final int CANNOT_TARGET_SELF = GuildErrorTip.guild_error.kGuildCannotTargetSelf_VALUE;
@@ -53,7 +52,7 @@ public final class GuildTips {
     /** 写冲突 / 过载：玩家原地重试一次即可。 */
     public static final int BUSY_RETRY = GuildErrorTip.guild_error.kGuildBusyRetry_VALUE;
 
-    // ---- 帮会段：4.5 经济段（guild_error_tip.proto:55-74；4.4 不发） ----
+    // ---- 帮会段：经济（14022–14031） ----
 
     public static final int FUNDS_INSUFFICIENT = GuildErrorTip.guild_error.kGuildFundsInsufficient_VALUE;
     public static final int MAX_LEVEL = GuildErrorTip.guild_error.kGuildMaxLevel_VALUE;
@@ -66,7 +65,7 @@ public final class GuildTips {
     public static final int SHOP_LIMIT = GuildErrorTip.guild_error.kGuildShopLimit_VALUE;
     public static final int CONTRIBUTION_INSUFFICIENT = GuildErrorTip.guild_error.kGuildContributionInsufficient_VALUE;
 
-    // ---- 帮会段：4.6 活动段（guild_error_tip.proto:76-94；批次 0.3 随契约同步进来，Java 的 4.6 还没落地，暂无发生点） ----
+    // ---- 帮会段：活动（14032–14042） ----
 
     /** 活动行不存在 / 未启用 / 不在档期 / 不是该类型当前选中的行（基线 ErrActivityNotOpen）。 */
     public static final int ACTIVITY_NOT_OPEN = GuildErrorTip.guild_error.kGuildActivityNotOpen_VALUE;
@@ -86,12 +85,9 @@ public final class GuildTips {
     public static final int TRIAL_INVITE_DECLINED = GuildErrorTip.guild_error.kGuildTrialInviteDeclined_VALUE;
     /** 同一发起人两次建房间隔不足 GuildRule.trial_invite_cooldown_seconds。 */
     public static final int TRIAL_INVITE_COOLDOWN = GuildErrorTip.guild_error.kGuildTrialInviteCooldown_VALUE;
-    /** match 不可用 / 超时 / 出错，或剩余预算不够调它：活动段唯一的 in-band 故障码。 */
+    /** match 不可用 / 超时 / 出错，或剩余预算不够调它（fault = 1）。 */
     public static final int TRIAL_SERVICE_BUSY = GuildErrorTip.guild_error.kGuildTrialServiceBusy_VALUE;
-    /**
-     * 历练已登记对局、之后被 match 作废（开局后 SQL ABORT 或发房前中止）：业务拒绝（基线 constants.go:180 ErrTrialBattleAborted，
-     * 2026-11-11）。Java 历练链路尚未改用它（仍按旧口径处理），PARITY 登记 Java 待做。
-     */
+    /** 历练已登记对局、之后被 match 作废（开局后 SQL ABORT 或发房前中止）：业务拒绝。 */
     public static final int TRIAL_BATTLE_ABORTED = GuildErrorTip.guild_error.kGuildTrialBattleAborted_VALUE;
 
     // ---- 内容安全与帮会改名（14043–14047） ----
@@ -150,7 +146,7 @@ public final class GuildTips {
 
     /** 信封故障：依赖故障、处理器异常、无会话、请求体非法、上行 8 / 220（§7.3）。 */
     public static final int SERVICE_UNAVAILABLE = CommonErrorTip.common_error.kServiceUnavailable_VALUE;
-    /** D13：4.5 / 4.6 的号在 4.4 期间回 in-band；契约里有但不归 guild 的号回信封（§7.3）。 */
+    /** 契约里有但不归 guild 的号（信封；§7.3）。 */
     public static final int FEATURE_UNAVAILABLE = CommonErrorTip.common_error.kFeatureUnavailable_VALUE;
     /** 契约里没有的消息号（信封；§7.3）。 */
     public static final int MESSAGE_ID_NOT_FOUND = CommonErrorTip.common_error.kMessageIdNotFound_VALUE;
@@ -212,7 +208,6 @@ public final class GuildTips {
             case APPLICATION_NOT_FOUND -> tip(GuildTip.APPLICATION_NOT_FOUND);
             case APPLICATION_LIMIT -> tip(GuildTip.APPLICATION_LIMIT);
             case QUEUE_FULL -> tip(GuildTip.APPLICATION_QUEUE_FULL);
-            case ZONE_MERGING -> tip(GuildTip.ZONE_MERGING);
             // 记 INFO 不记 ERROR；绝不能回信封（会让客户端进重连隔离）。
             case WRITE_CONFLICT -> tip(GuildTip.WRITE_CONFLICT);
             // 双存储互相矛盾 / 配表缺行：不是玩家能修的，必须以故障形式暴露出来让人看见。
@@ -234,6 +229,7 @@ public final class GuildTips {
             case RENAME_SAME_NAME -> tip(GuildTip.RENAME_SAME_NAME);
             case EMBLEM_ALREADY_UNLOCKED -> tip(GuildTip.EMBLEM_ALREADY_UNLOCKED);
             case EMBLEM_NOT_UNLOCKED -> tip(GuildTip.EMBLEM_NOT_UNLOCKED);
+            case EMBLEM_UNLOCK_PENDING -> tip(GuildTip.EMBLEM_UNLOCK_PENDING);
         };
     }
 

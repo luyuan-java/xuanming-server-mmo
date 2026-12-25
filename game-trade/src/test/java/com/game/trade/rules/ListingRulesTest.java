@@ -2,6 +2,7 @@ package com.game.trade.rules;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.trade.ListingCategory;
 import com.game.proto.trade.ListingPhase;
 import com.game.proto.trade.ListingSort;
@@ -27,6 +28,7 @@ class ListingRulesTest {
     private static final int LOCKED = ListingStatuses.LOCKED;
     private static final MarketScope ZONE = MarketScope.MARKET_SCOPE_ZONE;
     private static final MarketScope GLOBAL = MarketScope.MARKET_SCOPE_GLOBAL;
+    private static final MergedZoneResolver NOT_MERGED = MergedZoneResolver.of(Map.of());
 
     /** 基线 listingRec（phase_test.go:13-15）。 */
     private static Listing rec(int status, long noticeEnd, long saleEnd, int zone) {
@@ -91,7 +93,24 @@ class ListingRulesTest {
                 new Case("zone 分区 ≥ 2^31 按位相等", rec(LISTED, 0, 3000, 0x8000_0001), ZONE, 0x8000_0001, true),
         };
         for (Case c : cases) {
-            assertThat(ListingRules.visibleToBuyer(c.rec(), NOW, c.scope(), c.caller())).as(c.name()).isEqualTo(c.want());
+            assertThat(ListingRules.visibleToBuyer(c.rec(), NOW, c.scope(), c.caller(), NOT_MERGED)).as(c.name()).isEqualTo(c.want());
+        }
+    }
+
+    /** 合服不改写 market_zone：商品还记着 5，5 区合进 6 区之后两边都解析到 6（phase_test.go TestVisibleToBuyer_MergedZones）。 */
+    @Test
+    void 买家可见性按合服后的最终区判() {
+        record Case(String name, int market, int caller, boolean want) {
+        }
+        MergedZoneResolver zones = MergedZoneResolver.of(Map.of(4, 5, 5, 6));
+        for (Case c : new Case[] {
+                new Case("源区商品，目标区买家", 5, 6, true),
+                new Case("目标区商品，源区买家（归属读滞后）", 6, 5, true),
+                new Case("链上第一跳的商品", 4, 6, true),
+                new Case("没合服的别区", 5, 7, false),
+                new Case("调用者 home_zone=0 一律不可见", 5, 0, false)}) {
+            assertThat(ListingRules.visibleToBuyer(rec(LISTED, 0, 3000, c.market()), NOW, ZONE, c.caller(), zones)).as(c.name())
+                    .isEqualTo(c.want());
         }
     }
 

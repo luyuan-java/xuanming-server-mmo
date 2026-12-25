@@ -22,12 +22,12 @@ import org.junit.jupiter.api.Test;
 class GateMetricsTest {
 
     @Test
-    void 重定向指标_两个来源乘四种结局启动即注册_导出名与标签_发射不新增序列() {
+    void 重定向指标_三个来源乘四种结局启动即注册_导出名与标签_发射不新增序列() {
         PrometheusMeterRegistry prometheus = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
         try {
             GateMetrics metrics = new GateMetrics(prometheus);
             String before = prometheus.scrape();
-            String[] sources = {"travel", "login"};
+            String[] sources = {"travel", "login", "drain"};
             String[] results = {"sent", "invalid", "stale", "orphan"};
             for (String source : sources) {
                 for (String result : results) {
@@ -35,7 +35,7 @@ class GateMetricsTest {
                             "game_gate_redirects_total{result=\"" + result + "\",source=\"" + source + "\"} 0");
                 }
             }
-            assertThat(redirectSeries(before)).as("2 × 4，不多不少").isEqualTo(8);
+            assertThat(redirectSeries(before)).as("3 × 4，不多不少").isEqualTo(12);
             assertThat(RedirectSource.values()).hasSize(sources.length);
             assertThat(RedirectResult.values()).hasSize(results.length);
 
@@ -51,7 +51,7 @@ class GateMetricsTest {
                     "game_gate_redirects_total{result=\"invalid\",source=\"login\"} 1",
                     "game_gate_redirects_total{result=\"sent\",source=\"login\"} 0",
                     "game_gate_redirects_total{result=\"stale\",source=\"travel\"} 0");
-            assertThat(redirectSeries(after)).as("发射不新增时间序列").isEqualTo(8);
+            assertThat(redirectSeries(after)).as("发射不新增时间序列").isEqualTo(12);
             assertThat(labelNames(after, "game_gate_redirects")).as("不带 player / session / zone / 节点号")
                     .containsExactly("result", "source");
         } finally {

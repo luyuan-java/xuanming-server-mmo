@@ -36,7 +36,7 @@ import java.util.function.LongConsumer;
  * InMemorySpectateStore spectate = new InMemorySpectateStore(clock, tickets, placements, events);   // events：与别的替身共用的事件序列（可省）
  * placements.put(placement);                              // 摆一条落点
  * spectate.putWatchable(77, clock.peekMs());              // 摆进可观战索引（成员 "77"）；putWatchable("abc", 1) 摆非法成员
- * spectate.putMark(1001, SpectateRules.encodeMark(77, SpectateRules.newNonce()));   // 摆一个旧标记；putMark(1001, "脏值") 摆脏标记
+ * spectate.putMark(1001, original.mark());                // 摆一个旧标记（LocalObserverOperation）；putMark(1001, "脏值") 摆脏标记
  * spectate.beforeAcquire = pid -> tickets.putTicket(pid, ticket, 60_000);            // 测试缝：入口检查之后、抢标记之前（基线 beforeAcquireWatchingHook）
  * spectate.faults.failNext("read");                       // 下一次 read 失败；"acquire:after" = 已写入但调用方看到异常（结局不明）
  * spectate.hang("evictAsync"); ... spectate.resume("evictAsync");                    // 挂起：见 {@link #hang}
@@ -51,7 +51,7 @@ import java.util.function.LongConsumer;
  * <p><b>与 Redis 实现的已知差别</b>（都只在脏数据或真并发下可见，163 / 164 / 钩子的正常路径走不到；Redis 一侧由
  * {@code RedissonSpectateStoreIntegrationTest} 钉住）：
  * <ul>
- *   <li>不模拟落点记录的 TTL（360 s 的到期由落点存储的集成测试钉）。</li>
+ *   <li>不模拟落点记录的 TTL（3780 s 的到期由落点存储的集成测试钉）。</li>
  *   <li>损坏的落点在这里没有「attempt 字段」可言：{@code Dead} 剔除与 {@link #publish} 遇到 {@code corrupt(id)} 标过的记录一律不动 / 不登记。
  *       Redis 上这两段脚本只比 HASH 的 {@code a} 字段——{@code a} 缺失时与这里相同；{@code a} 还对得上、只是 {@code pb} 坏了的记录，
  *       Redis 上照删 / 照登记。</li>
@@ -61,7 +61,7 @@ import java.util.function.LongConsumer;
  */
 public final class InMemorySpectateStore implements SpectateStore {
 
-    /** 标记的寿命（同真实现的 PX 360 s）。 */
+    /** 标记的寿命（同真实现的 PX 3780 s）。 */
     public static final long MARK_TTL_MS = MatchBudgets.WATCHING_TTL_SECONDS * 1_000L;
 
     /** 故障注入。 */
@@ -129,7 +129,7 @@ public final class InMemorySpectateStore implements SpectateStore {
 
     // ================================================================ 测试侧：摆状态、看状态
 
-    /** 直接放一个标记（覆盖已有的），寿命 360 s。值可以是任意串（脏标记）。 */
+    /** 直接放一个标记（覆盖已有的），寿命 3780 s。值可以是任意串（脏标记）。 */
     public InMemorySpectateStore putMark(long playerId, String value) {
         return putMark(playerId, value, MARK_TTL_MS);
     }

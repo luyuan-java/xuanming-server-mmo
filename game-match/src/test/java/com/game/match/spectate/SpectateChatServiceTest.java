@@ -1,151 +1,159 @@
 package com.game.match.spectate;
 
+import static com.game.proto.match.BattleSpectateChatRole.BATTLE_SPECTATE_CHAT_ROLE_PARTICIPANT;
+import static com.game.proto.match.BattleSpectateChatRole.BATTLE_SPECTATE_CHAT_ROLE_SPECTATOR;
+import static com.game.table.MatchErrorTip.match_error.kMatchBattleNotWatchable_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchInternal_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchSpectateChatCheckUnavailable_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchSpectateChatContentRejected_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchSpectateChatCooldown_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchSpectateChatDisabled_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchSpectateChatEnded_VALUE;
+import static com.game.table.MatchErrorTip.match_error.kMatchSpectateChatRoomBusy_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import com.game.common.deadline.Deadline;
-import com.game.match.placement.PlacementStore;
 import com.game.match.proto.BattlePlacement;
+import com.game.match.testing.InMemoryPlacementStore;
 import com.game.proto.content_guard.CheckTextResponse;
 import com.game.proto.content_guard.TextVerdict;
 import com.game.proto.eSpectateVisibility;
-import com.game.proto.match.BattleSpectateChatRole;
+import com.game.proto.match.BattleSpectateChatMessage;
 import com.game.proto.match.PullBattleSpectateChatRequest;
+import com.game.proto.match.PullBattleSpectateChatResponse;
 import com.game.proto.match.SendBattleSpectateChatRequest;
-import com.game.table.MatchErrorTip;
-import java.util.HashMap;
-import java.util.Map;
+import com.game.proto.match.SendBattleSpectateChatResponse;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
+/** 观战交流的执法与下发；场景与 Go 版 {@code spectate_chat_logic_test.go} 相同。 */
 class SpectateChatServiceTest {
 
-    private static final class MapPlacements implements PlacementStore {
-        final Map<Long, BattlePlacement> map = new HashMap<>();
+    private static final long BATTLE = 8_002;
+    /** 场上两人是 101、102，别的都是观众。 */
+    private static final long PARTICIPANT = 101;
+    private static final long VIEWER = 901;
 
-        @Override
-        public boolean write(BattlePlacement placement) {
-            map.put(placement.getBattleId(), placement);
-            return true;
-        }
+    private final AtomicLong now = new AtomicLong(100_000);
+    private final InMemoryPlacementStore placements = new InMemoryPlacementStore();
+    /** 一秒至多三条。 */
+    private final SpectateChatHub hub = spy(new SpectateChatHub(new SpectateChatHub.Config(180, 2_000, 4_000, 3)));
+    private final SpectateChatService service = new SpectateChatService(new SpectateRooms(SpectateRooms.local(placements), now::get), hub,
+            SpectateChatServiceTest::moderate, (playerId, deadline) -> playerId == PARTICIPANT ? " 青冥剑客 " : "", now::get);
 
-        @Override
-        public void delete(long battleId) {
-            map.remove(battleId);
+    private static CheckTextResponse moderate(Object scene, long playerId, String text) {
+        if (text.contains("故障")) {
+            throw new IllegalStateException("content guard is down");
         }
-
-        @Override
-        public Read read(long battleId, Deadline deadline) {
-            BattlePlacement p = map.get(battleId);
-            return p == null ? new Read.Absent() : new Read.Found(p);
-        }
+        TextVerdict verdict = text.contains("违禁") ? TextVerdict.TEXT_VERDICT_REJECT
+                : text.contains("坏词") ? TextVerdict.TEXT_VERDICT_MASKED : TextVerdict.TEXT_VERDICT_PASS;
+        return CheckTextResponse.newBuilder().setVerdict(verdict).setMaskedText(text.replace("坏词", "**")).build();
     }
 
-    private static BattlePlacement publicBattle(long battleId, boolean chatEnabled) {
-        return BattlePlacement.newBuilder()
-                .setBattleId(battleId)
-                .setSpectateVisibility(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC_VALUE)
-                .setSpectateChatEnabled(chatEnabled)
-                .addPlayerIds(101L).addPlayerNames("青冥剑客")
-                .addPlayerIds(102L).addPlayerNames("玄水真人")
-                .build();
+    private void battle(eSpectateVisibility visibility, boolean chatEnabled) {
+        placements.put(BattlePlacement.newBuilder().setBattleId(BATTLE).setSpectateVisibility(visibility.getNumber())
+                .setSpectateChatEnabled(chatEnabled).addPlayerIds(PARTICIPANT).addPlayerIds(102).build());
     }
 
-    @Test
-    void 禁交流公开局允许观战但拒绝发言且拉取返回enabledFalse() {
-        var placements = new MapPlacements();
-        placements.write(publicBattle(8001L, false));
-        var hub = new SpectateChatHub(SpectateChatHub.Config.DEFAULT);
-        var service = new SpectateChatService(placements, hub, null, (id, d) -> "观战路人", () -> 10_000L);
+    private SendBattleSpectateChatResponse send(long playerId, String content) {
+        return service.send(playerId, SendBattleSpectateChatRequest.newBuilder().setBattleId(BATTLE).setContent(content).build(), Deadline.after(2_000));
+    }
 
-        var sendResp = service.send(901L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8001L).setContent("加油").build(), Deadline.after(2000));
-        assertThat(sendResp.getErrorMessage().getId())
-                .isEqualTo(MatchErrorTip.match_error.kMatchSpectateChatDisabled_VALUE);
-        assertThat(sendResp.getEnabled()).isFalse();
-
-        var pullResp = service.pull(901L, PullBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8001L).build(), Deadline.after(2000));
-        assertThat(pullResp.getErrorMessage().getId()).isZero();
-        assertThat(pullResp.getEnabled()).isFalse();
-        assertThat(pullResp.getMessagesList()).isEmpty();
+    private PullBattleSpectateChatResponse pull(long playerId, long afterSeq) {
+        return service.pull(playerId, PullBattleSpectateChatRequest.newBuilder().setBattleId(BATTLE).setAfterSeq(afterSeq).build());
     }
 
     @Test
-    void 开放局按权威名单标参战与观战_审核脱敏冷却与终局封口完整生效() {
-        var placements = new MapPlacements();
-        placements.write(publicBattle(8002L, true));
-        var hub = new SpectateChatHub(new SpectateChatHub.Config(180, 2_000L, 4_000L, 8));
-        AtomicLong now = new AtomicLong(100_000L);
-        SpectateChatService.TextGuard guard = (scene, pid, text) -> {
-            if (text.contains("违禁")) {
-                return CheckTextResponse.newBuilder().setVerdict(TextVerdict.TEXT_VERDICT_REJECT).build();
-            }
-            if (text.contains("坏词")) {
-                return CheckTextResponse.newBuilder().setVerdict(TextVerdict.TEXT_VERDICT_MASKED)
-                        .setMaskedText(text.replace("坏词", "**")).build();
-            }
-            if (text.contains("故障")) {
-                throw new IllegalStateException("guard down");
-            }
-            return CheckTextResponse.newBuilder().setVerdict(TextVerdict.TEXT_VERDICT_PASS).build();
-        };
-        var service = new SpectateChatService(placements, hub, guard, (id, d) -> "看客甲", now::get);
+    void 关掉交流或不公开的局_发言被拒_拉取只说没开() {
+        for (eSpectateVisibility visibility : new eSpectateVisibility[] {
+                eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC, eSpectateVisibility.SPECTATE_VISIBILITY_PRIVATE}) {
+            battle(visibility, visibility == eSpectateVisibility.SPECTATE_VISIBILITY_PRIVATE);
+            now.addAndGet(2_000); // 上一种房间的缓存过期
+            assertThat(send(VIEWER, "加油").getErrorMessage().getId()).isEqualTo(kMatchSpectateChatDisabled_VALUE);
+            assertThat(send(VIEWER, "加油").getEnabled()).isFalse();
+            assertThat(pull(VIEWER, 0).getErrorMessage().getId()).isZero();
+            assertThat(pull(VIEWER, 0).getEnabled()).isFalse();
+        }
+    }
 
-        // 参战者发言（Pass）
-        var pSend = service.send(101L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setContent("这回合拼一手").build(), Deadline.after(2000));
-        assertThat(pSend.getErrorMessage().getId()).isZero();
-        assertThat(pSend.getMessage().getRole()).isEqualTo(BattleSpectateChatRole.BATTLE_SPECTATE_CHAT_ROLE_PARTICIPANT);
-        assertThat(pSend.getMessage().getSenderName()).isEqualTo("青冥剑客");
+    @Test
+    void 按参战名单标身份_先审核再占冷却_没名字的下发空串_一秒一场至多三条() {
+        battle(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC, true);
+        SendBattleSpectateChatResponse first = send(PARTICIPANT, "这回合拼一手");
+        assertThat(first.getErrorMessage().getId()).isZero();
+        assertThat(first.getMessage()).isEqualTo(BattleSpectateChatMessage.newBuilder().setSeq(1).setSenderPlayerId(PARTICIPANT).setSenderName("青冥剑客")
+                .setRole(BATTLE_SPECTATE_CHAT_ROLE_PARTICIPANT).setContent("这回合拼一手").setCreatedMs(100_000).build());
+        assertThat(first.getCooldownUntilMs()).isEqualTo(102_000);
+        SendBattleSpectateChatResponse again = send(PARTICIPANT, "连发");
+        assertThat(again.getErrorMessage().getId()).isEqualTo(kMatchSpectateChatCooldown_VALUE);
+        assertThat(again.getCooldownUntilMs()).isEqualTo(102_000);
 
-        // 冷却期内二次发言拒绝
-        var cdSend = service.send(101L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setContent("连发").build(), Deadline.after(2000));
-        assertThat(cdSend.getErrorMessage().getId())
-                .isEqualTo(MatchErrorTip.match_error.kMatchSpectateChatCooldown_VALUE);
+        assertThat(send(VIEWER, "违禁词").getErrorMessage().getId()).isEqualTo(kMatchSpectateChatContentRejected_VALUE);
+        assertThat(send(VIEWER, "触发故障").getErrorMessage().getId()).isEqualTo(kMatchSpectateChatCheckUnavailable_VALUE);
+        SendBattleSpectateChatResponse masked = send(VIEWER, "有个坏词提醒");
+        assertThat(masked.getErrorMessage().getId()).as("没发出去的两条不占冷却").isZero();
+        assertThat(masked.getMessage().getContent()).isEqualTo("有个**提醒");
+        assertThat(masked.getMessage().getRole()).isEqualTo(BATTLE_SPECTATE_CHAT_ROLE_SPECTATOR);
+        assertThat(masked.getMessage().getSenderName()).isEmpty();
+        assertThat(masked.getCooldownUntilMs()).isEqualTo(104_000);
 
-        // 观众脱敏放行 + 违禁拒收 + 审核故障 fail-closed
-        var rejectSend = service.send(901L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setContent("违禁词").build(), Deadline.after(2000));
-        assertThat(rejectSend.getErrorMessage().getId())
-                .isEqualTo(MatchErrorTip.match_error.kMatchSpectateChatContentRejected_VALUE);
+        assertThat(send(902, "第三条").getErrorMessage().getId()).isZero();
+        assertThat(send(903, "第四条").getErrorMessage().getId()).isEqualTo(kMatchSpectateChatRoomBusy_VALUE);
+        assertThat(pull(102, 1).getMessagesList()).extracting(BattleSpectateChatMessage::getSeq).containsExactly(2L, 3L);
+        assertThat(pull(102, 1).getLatestSeq()).isEqualTo(3);
+    }
 
-        var unavailableSend = service.send(901L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setContent("触发故障").build(), Deadline.after(2000));
-        assertThat(unavailableSend.getErrorMessage().getId())
-                .isEqualTo(MatchErrorTip.match_error.kMatchSpectateChatCheckUnavailable_VALUE);
+    @Test
+    void 打完以后不收发言_历史还能看_落点没了就是没有这一场() {
+        battle(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC, true);
+        send(PARTICIPANT, "最后一回合");
+        hub.markEnded(BATTLE);
+        now.addAndGet(5_000);
+        SendBattleSpectateChatResponse late = send(PARTICIPANT, "打完了");
+        assertThat(late.getErrorMessage().getId()).isEqualTo(kMatchSpectateChatEnded_VALUE);
+        assertThat(late.getBattleEnded()).isTrue();
+        PullBattleSpectateChatResponse history = pull(VIEWER, 0);
+        assertThat(history.getErrorMessage().getId()).isZero();
+        assertThat(history.getBattleEnded()).isTrue();
+        assertThat(history.getMessagesList()).hasSize(1);
 
-        var maskedSend = service.send(901L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setContent("有个坏词提醒").build(), Deadline.after(2000));
-        assertThat(maskedSend.getErrorMessage().getId()).isZero();
-        assertThat(maskedSend.getMessage().getRole()).isEqualTo(BattleSpectateChatRole.BATTLE_SPECTATE_CHAT_ROLE_SPECTATOR);
-        assertThat(maskedSend.getMessage().getSenderName()).isEqualTo("看客甲");
-        assertThat(maskedSend.getMessage().getContent()).isEqualTo("有个**提醒");
+        placements.delete(BATTLE);
+        now.addAndGet(2_000);
+        assertThat(send(PARTICIPANT, "还在吗").getErrorMessage().getId()).isEqualTo(kMatchBattleNotWatchable_VALUE);
+        assertThat(pull(VIEWER, 0).getErrorMessage().getId()).isEqualTo(kMatchBattleNotWatchable_VALUE);
+        assertThat(pull(VIEWER, 0).getBattleEnded()).isTrue();
+    }
 
-        // 增量拉取
-        var pullAll = service.pull(102L, PullBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setAfterSeq(0L).build(), Deadline.after(2000));
-        assertThat(pullAll.getMessagesList()).hasSize(2);
-        assertThat(pullAll.getLatestSeq()).isEqualTo(2L);
+    @Test
+    void 一秒内多少人看都只读一次存储_刚进场才读自己的冷却() {
+        battle(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC, true);
+        send(VIEWER, "来了");
+        for (long viewer = 1; viewer <= 50; viewer++) {
+            assertThat(pull(viewer, 1).getMessagesList()).isEmpty();
+        }
+        verify(hub, times(1)).room(BATTLE);
+        verify(hub, never()).cooldown(anyLong(), anyLong(), anyLong());
+        assertThat(pull(VIEWER, 0).getCooldownUntilMs()).isEqualTo(104_000);
+        verify(hub, times(1)).room(BATTLE);
+        now.addAndGet(SpectateRooms.FEED_TTL_MS);
+        pull(VIEWER, 1);
+        verify(hub, times(2)).room(BATTLE);
+    }
 
-        var pullInc = service.pull(102L, PullBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setAfterSeq(1L).build(), Deadline.after(2000));
-        assertThat(pullInc.getMessagesList()).hasSize(1);
-        assertThat(pullInc.getMessages(0).getSeq()).isEqualTo(2L);
-
-        // 战斗结束：禁止再发言，但可拉取历史并带 battle_ended=true
-        hub.markEnded(8002L, now.addAndGet(5_000L));
-        placements.delete(8002L);
-        var afterEndSend = service.send(101L, SendBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).setContent("打完了").build(), Deadline.after(2000));
-        assertThat(afterEndSend.getErrorMessage().getId())
-                .isEqualTo(MatchErrorTip.match_error.kMatchSpectateChatEnded_VALUE);
-        assertThat(afterEndSend.getBattleEnded()).isTrue();
-
-        var afterEndPull = service.pull(102L, PullBattleSpectateChatRequest.newBuilder()
-                .setBattleId(8002L).build(), Deadline.after(2000));
-        assertThat(afterEndPull.getErrorMessage().getId()).isZero();
-        assertThat(afterEndPull.getBattleEnded()).isTrue();
-        assertThat(afterEndPull.getMessagesList()).hasSize(2);
+    @Test
+    void 房间或消息读不到_回服务器繁忙_不回一份空的() {
+        battle(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC, true);
+        placements.readFailed = true;
+        assertThat(send(VIEWER, "来了").getErrorMessage().getId()).isEqualTo(kMatchInternal_VALUE);
+        assertThat(pull(VIEWER, 0).getErrorMessage().getId()).isEqualTo(kMatchInternal_VALUE);
+        placements.readFailed = false;
+        doThrow(new IllegalStateException("redis is down")).when(hub).room(BATTLE);
+        assertThat(pull(VIEWER, 0).getErrorMessage().getId()).isEqualTo(kMatchInternal_VALUE);
     }
 }

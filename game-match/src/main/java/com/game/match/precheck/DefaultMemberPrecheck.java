@@ -33,14 +33,25 @@ public final class DefaultMemberPrecheck implements MemberPrecheck {
 
     private final PlayerStatusReader players;
     private final TicketHealing healing;
+    private final java.util.function.LongSupplier clockMs;
 
     public DefaultMemberPrecheck(PlayerStatusReader players, TicketHealing healing) {
+        this(players, healing, System::currentTimeMillis);
+    }
+
+    DefaultMemberPrecheck(PlayerStatusReader players, TicketHealing healing, java.util.function.LongSupplier clockMs) {
         this.players = Objects.requireNonNull(players, "players");
         this.healing = Objects.requireNonNull(healing, "healing");
+        this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
     }
 
     @Override
     public Result check(List<Long> roster, Deadline d) {
+        return check(roster, d, 0L, false);
+    }
+
+    @Override
+    public Result check(List<Long> roster, Deadline d, long initiatorPlayerId, boolean allowHosted) {
         Map<Long, Integer> zones = new LinkedHashMap<>();
         for (long playerId : roster) {
             if (d.expired()) {
@@ -48,15 +59,36 @@ public final class DefaultMemberPrecheck implements MemberPrecheck {
                 return Result.failed(Reason.DEADLINE_EXPIRED, playerId);
             }
 
-            // 1. 在线
+            // 1. 在线（允许离线托管时，非发起人需挂机月卡未到期且场景仍持有 ONLINE 位置记录）
+            HolderRead cachedLocation = null;
+            boolean checkHosted = false;
             try {
                 if (players.presence(playerId, d).isEmpty()) {
-                    log.info("[precheck] 成员不在线 player={}", id(playerId));
-                    return Result.failed(Reason.OFFLINE, playerId);
+                    if (allowHosted && playerId != initiatorPlayerId
+                            && Long.compareUnsigned(players.afkPassExpiryMs(playerId, d), clockMs.getAsLong()) > 0) {
+                        checkHosted = true;
+                    } else {
+                        log.info("[precheck] 成员不在线 player={}", id(playerId));
+                        return Result.failed(Reason.OFFLINE, playerId);
+                    }
                 }
             } catch (Deadline.DependencyException e) {
-                log.error("[precheck] 读在线目录失败 player={}", id(playerId), e);
+                log.error("[precheck] 读在线目录或挂机月卡失败 player={}", id(playerId), e);
                 return Result.failed(Reason.PRESENCE_READ_FAILED, playerId);
+            }
+            if (checkHosted) {
+                try {
+                    HolderRead loc = players.location(playerId, d);
+                    if (loc.status() != LocationStatus.ONLINE || loc.location() == null
+                            || loc.location().getSceneNodeId() == 0) {
+                        log.info("[precheck] 成员不在线（无托管场景持有） player={} status={}", id(playerId), loc.status());
+                        return Result.failed(Reason.OFFLINE, playerId);
+                    }
+                    cachedLocation = loc;
+                } catch (Deadline.DependencyException e) {
+                    log.error("[precheck] 读位置记录失败 player={}", id(playerId), e);
+                    return Result.failed(Reason.LOCATION_READ_FAILED, playerId);
+                }
             }
 
             // 2. 战斗锁
@@ -74,7 +106,7 @@ public final class DefaultMemberPrecheck implements MemberPrecheck {
             // 3. 位置
             int zoneId;
             try {
-                HolderRead read = players.location(playerId, d);
+                HolderRead read = cachedLocation != null ? cachedLocation : players.location(playerId, d);
                 if (read.status() != LocationStatus.ONLINE || read.location() == null || read.location().getSceneNodeId() == 0) {
                     log.info("[precheck] 成员没有可用的位置 player={} status={}", id(playerId), read.status());
                     return Result.failed(Reason.NO_LOCATION, playerId);

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.proto.BaseAttributesComp;
 import com.game.proto.BattleAction;
+import com.game.proto.BattleActorBuildSummary;
 import com.game.proto.BattleActorState;
 import com.game.proto.BattleEventItem;
 import com.game.proto.BattleHighlightKind;
@@ -37,6 +38,8 @@ import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /** 论剑排位首发 V1 战斗引擎契约测试（零宠物临时宝宝、SplitMix64 同速破平、参与事实、回合上限判平、9 组合与回放一致）。 */
 class RankedBattleEngineTest {
@@ -47,7 +50,7 @@ class RankedBattleEngineTest {
     @BeforeAll
     static void loadTables() {
         tables = ConfigTables.load(Path.of("../config-data/tables"));
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
     }
 
     private static RankedMatchContext rankedCtx(int teamSize) {
@@ -187,6 +190,17 @@ class RankedBattleEngineTest {
         assertThat(s1.getUseFreePreset()).isTrue();
         assertThat(s1.getSeasonId()).isZero();
         assertThat(s1.getPetsList()).isEmpty();
+
+        // 娱乐场真打过也不填有效参与与规则版本（只有正式排位填）；对人局的防挂机两项照填
+        engine.markPlayerEntered(5001L);
+        engine.submitAction(5001L, BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build());
+        engine.resolveCurrentRound();
+        assertThat(engine.didPlayerParticipate(5001L)).isTrue();
+        BattleSettlementData played = engine.buildSettlement(5001L);
+        assertThat(played.getParticipated()).isFalse();
+        assertThat(played.getRankedRuleVersion()).isZero();
+        assertThat(played.getManualActionRounds()).isEqualTo(1);
     }
 
     @Test
@@ -253,6 +267,7 @@ class RankedBattleEngineTest {
         TurnBattleEngine autoEngine = ((BattleStart.Started) TurnBattleEngine.start(req, data)).engine();
         autoEngine.markPlayerEntered(5002L);
         assertThat(autoEngine.setActorAuto(5002L, true)).isEqualTo(ActionChecks.SUCCESS);
+        assertThat(autoEngine.didPlayerParticipate(5002L)).as("一回合都没打完不算参赛").isFalse();
         autoEngine.resolveCurrentRound();
         assertThat(autoEngine.didPlayerParticipate(5002L)).isTrue();
     }
@@ -408,6 +423,7 @@ class RankedBattleEngineTest {
         BattleStateS2C s13 = engine.buildStateSnapshot();
         assertThat(s13.getRoundIndex()).isEqualTo(13);
         assertThat(s13.getEscalationStacks()).isEqualTo(1);
+        assertThat(s13.getEscalationStepPct()).as("每层幅度").isEqualTo(10);
         engine.submitAction(5001L, healAct);
         engine.submitAction(5002L, atkAct);
         TurnResultS2C r13 = engine.resolveCurrentRound();
@@ -446,7 +462,7 @@ class RankedBattleEngineTest {
             engine.resolveCurrentRound();
         }
         var initVote = engine.submitSurrenderVote(101L, true);
-        assertThat(initVote.errorTip()).isZero();
+        assertThat(initVote.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(initVote.voteState().getActive()).isTrue();
         assertThat(initVote.voteState().getRequiredAgrees()).isEqualTo(3);
         assertThat(engine.submitSurrenderVote(101L, true).errorTip())
@@ -459,7 +475,7 @@ class RankedBattleEngineTest {
 
         // 102 否决 -> 冷却 3 回合至 R8
         var rejected = engine.submitSurrenderVote(102L, false);
-        assertThat(rejected.errorTip()).isZero();
+        assertThat(rejected.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(rejected.voteState().getRejected()).isTrue();
         assertThat(rejected.voteState().getNextAllowedRound()).isEqualTo(8);
         assertThat(engine.submitSurrenderVote(101L, true).errorTip())
@@ -473,10 +489,10 @@ class RankedBattleEngineTest {
             engine.resolveCurrentRound();
         }
         var secondVote = engine.submitSurrenderVote(101L, true);
-        assertThat(secondVote.errorTip()).isZero();
+        assertThat(secondVote.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(secondVote.voteState().getRequiredAgrees()).isEqualTo(2);
         var passed = engine.submitSurrenderVote(102L, true);
-        assertThat(passed.errorTip()).isZero();
+        assertThat(passed.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(passed.voteState().getPassed()).isTrue();
         assertThat(engine.outcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN);
         BattleSettlementData s101 = engine.buildSettlement(101L);
@@ -517,10 +533,11 @@ class RankedBattleEngineTest {
                 .addStandbyPets(p1Standby)
                 .build();
 
-        BattlePlayerSnapshot p2 = playerWithRealPet(5102L, 92001L, 1, 200L, charPreset, petA).toBuilder()
+        BattlePlayerSnapshot.Builder p2 = playerWithRealPet(5102L, 92001L, 1, 200L, charPreset, petA).toBuilder()
                 .setActiveSeasonId(1)
-                .addAvailableSeasonSeals(sealShield)
-                .build();
+                .setEquipmentEffects(EquipmentEffects.newBuilder().setSeasonSeal(sealShield))
+                .addAvailableSeasonSeals(sealShield);
+        p2.getPetsBuilder(0).clearPetName();
 
         CreateBattleRequest req = CreateBattleRequest.newBuilder()
                 .setBattleId(9601L)
@@ -557,7 +574,7 @@ class RankedBattleEngineTest {
 
         // P1 改选回灵印(1001) + 备宠(91002) 并锁定；未锁定前对手和观众不可见 P1 选择
         var p1Res = engine.updateBattlePrep(5101L, 1001, 91002L, true);
-        assertThat(p1Res.errorTip()).isZero();
+        assertThat(p1Res.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(p1Res.prepState().getSelfAvailableSealsList()).hasSize(2);
         assertThat(p1Res.prepState().getSelfAvailablePetsList()).hasSize(2);
         assertThat(p1Res.prepState().getTeamStatesList()).hasSize(1);
@@ -568,7 +585,7 @@ class RankedBattleEngineTest {
         // 锁定后再改动被拒，幂等重发原方案成功
         assertThat(engine.updateBattlePrep(5101L, 1002, 0L, true).errorTip())
                 .isEqualTo(ActionChecks.FEATURE_UNAVAILABLE);
-        assertThat(engine.updateBattlePrep(5101L, 1001, 91002L, true).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(5101L, 1001, 91002L, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
 
         // 对手视角不含 P1 的 team_states，观众视角仅含倒计时
         BattlePrepState p2View = engine.prepStateForViewer(5102L, 12345L);
@@ -582,7 +599,7 @@ class RankedBattleEngineTest {
 
         // P2 锁定 -> 全员锁定 -> 亮牌
         assertThat(engine.allPrepPlayersReady()).isFalse();
-        assertThat(engine.updateBattlePrep(5102L, 0, 0L, true).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(5102L, 0, 0L, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.allPrepPlayersReady()).isTrue();
         assertThat(engine.finalizePrepPhase()).isTrue();
         assertThat(engine.isInPrepPhase()).isFalse();
@@ -598,6 +615,17 @@ class RankedBattleEngineTest {
         assertThat(swappedPet.getFormationSlot()).isEqualTo(petSlotBefore);
         assertThat(swappedPet.getPetId()).isEqualTo(91002L);
         assertThat(swappedPet.getName()).isEqualTo("疾风备宠");
+
+        // 战报「看配装」跟着亮牌后的阵容走；停在入场快照的话，换上的印和灵宠与回放第一帧对不上
+        List<BattleActorBuildSummary> builds = engine.replayActorBuilds();
+        assertThat(builds).extracting(BattleActorBuildSummary::getPlayerId).containsExactly(5101L, 5102L);
+        assertThat(builds.get(0).getSeasonSealId()).isEqualTo(1001);
+        assertThat(builds.get(0).getActivePetTableId()).isEqualTo(petB.getPetTableId());
+        assertThat(builds.get(0).getActivePetName()).isEqualTo("疾风备宠");
+        assertThat(builds.get(0).getActivePetElement()).isEqualTo(WuxingExpansionRules.elementOfPet(petB.getPetTableId()));
+        assertThat(builds.get(1).getSeasonSealId()).isEqualTo(1002);
+        assertThat(builds.get(1).getActivePetTableId()).isEqualTo(petA.getPetTableId());
+        assertThat(builds.get(1).getActivePetName()).as("没起名的灵宠留空，客户端按种类显示").isEmpty();
 
         // 换上的回灵赛季印(1001, effect_id=7)在亮牌后首回合防御可真实触发回蓝事件
         BattleUnit p1Unit = engine.findUnitForTest(5101L);
@@ -696,13 +724,13 @@ class RankedBattleEngineTest {
                 .isEqualTo(ActionChecks.INVALID_PARAMETER);
 
         var p1 = duo.submitBattlePing(6101L, 6201L, BattlePingKind.BATTLE_PING_FOCUS);
-        assertThat(p1.errorTip()).isZero();
+        assertThat(p1.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(p1.ping().getKind()).isEqualTo(BattlePingKind.BATTLE_PING_FOCUS);
         var p2 = duo.submitBattlePing(6101L, 6102L, BattlePingKind.BATTLE_PING_PROTECT);
-        assertThat(p2.errorTip()).isZero();
+        assertThat(p2.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(duo.submitBattlePing(6101L, 6202L, BattlePingKind.BATTLE_PING_DISPEL).errorTip())
                 .isEqualTo(ActionChecks.RATE_LIMIT_EXCEEDED);
-        assertThat(duo.submitBattlePing(6201L, 6202L, BattlePingKind.BATTLE_PING_PROTECT).errorTip()).isZero();
+        assertThat(duo.submitBattlePing(6201L, 6202L, BattlePingKind.BATTLE_PING_PROTECT).errorTip()).isEqualTo(ActionChecks.SUCCESS);
 
         List<BattleTacticalPing> teamAPings = duo.teamPingsForViewer(6102L);
         assertThat(teamAPings).hasSize(1);
@@ -717,18 +745,18 @@ class RankedBattleEngineTest {
         duo.submitAction(6202L, defend);
         duo.resolveCurrentRound();
         assertThat(duo.teamPingsForViewer(6101L)).isEmpty();
-        assertThat(duo.submitBattlePing(6101L, 6201L, BattlePingKind.BATTLE_PING_CONTROL).errorTip()).isZero();
+        assertThat(duo.submitBattlePing(6101L, 6201L, BattlePingKind.BATTLE_PING_CONTROL).errorTip()).isEqualTo(ActionChecks.SUCCESS);
 
         // 3. 连胜旗标透传 + 绝境翻盘徽记 + 破势终结
         BattlePlayerSnapshot strongA = BattlePlayerSnapshot.newBuilder()
                 .setPlayerId(6301L).setTeamIndex(0).setPlayerName("A").setLevel(30)
-                .setMaxHealth(1000L).setMaxMana(1000L).setPhysicalAttack(2000L)
+                .setMaxHealth(1000L).setMaxMana(1000L).setPhysicalAttack(2400L)
                 .setBaseAttributes(BaseAttributesComp.newBuilder()
                         .setHealth(1000L).setMana(1000L).setSpeed(50L).build())
                 .build();
         BattlePlayerSnapshot streakB = BattlePlayerSnapshot.newBuilder()
                 .setPlayerId(6302L).setTeamIndex(1).setPlayerName("B").setLevel(30)
-                .setMaxHealth(500L).setMaxMana(1000L).setPhysicalAttack(2800L)
+                .setMaxHealth(500L).setMaxMana(1000L).setPhysicalAttack(3400L)
                 .setBaseAttributes(BaseAttributesComp.newBuilder()
                         .setHealth(500L).setMana(1000L).setSpeed(150L).build())
                 .build();
@@ -797,8 +825,8 @@ class RankedBattleEngineTest {
         assertThat(engine.standbyPetsForViewer(6401L)).isEmpty();
 
         // 战前换为 94002 首发并锁阵 -> 原首发 94001 与 94003 自动进入中盘备选池
-        assertThat(engine.updateBattlePrep(6401L, 0, 94002L, true).errorTip()).isZero();
-        assertThat(engine.updateBattlePrep(6402L, 0, 0L, true).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(6401L, 0, 94002L, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
+        assertThat(engine.updateBattlePrep(6402L, 0, 0L, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.finalizePrepPhase()).isTrue();
 
         BattleStateS2C r1Snap = engine.buildStateSnapshot();
@@ -873,6 +901,73 @@ class RankedBattleEngineTest {
         assertThat(engine.validateOwnedAction(6401L, newPetActorId, defend)).isEqualTo(ActionChecks.SUCCESS);
     }
 
+    // 基线 MidBattleSummonedPetFollowsOwnerAutoSwitch（ranked_battle_test.cpp）。只看开局快照的话：提交唤灵之后又开了自动，新宠停在等主人
+    // 下令，之后每回合都要等到超时；离线托管的主人回来接手后唤出的新宠仍是自动，指挥不了。
+    @ParameterizedTest(name = "离线托管={0} 主人自动={1}")
+    @CsvSource({"false,true", "false,false", "true,true", "true,false"})
+    void 中途唤出的带技能灵宠跟主人此刻的自动状态走(boolean offlineHosted, boolean ownerIsAuto) {
+        int petSkill = 9301;
+        MemoryBattleData memory = new MemoryBattleData();
+        memory.addDungeon(5).setRoundLimit(20).setTimeLimit(720).setMaxTeamSize(5);
+        memory.addPet(12);
+        memory.addSkill(petSkill).setBattleModel(1).setCasterMask(2).setUnlockLevel(1).setMaxRank(10);
+
+        CreateBattleRequest.Builder req = CreateBattleRequest.newBuilder()
+                .setBattleId(77001L)
+                .setBattleConfigId(5)
+                .setMatchMode(MatchMode.MATCH_MODE_PVP_TEAM_VALUE)
+                .setSeed(99504L)
+                .setRankedContext(rankedCtx(1));
+        for (long playerId : new long[] {101L, 201L}) {
+            req.addPlayersBuilder()
+                    .setPlayerId(playerId)
+                    .setTeamIndex(playerId == 101L ? 0 : 1)
+                    .setPlayerName("P" + playerId)
+                    .setLevel(30)
+                    .setMaxHealth(5000)
+                    .setMaxMana(1000)
+                    .setPhysicalAttack(300)
+                    .setMagicAttack(300)
+                    .setDefense(100)
+                    .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(5000).setMana(1000).setSpeed(200));
+        }
+        BattlePetSnapshot starter = BattlePetSnapshot.newBuilder()
+                .setPetId(7001L)
+                .setOwnerPlayerId(101L)
+                .setPetTableId(12)
+                .setLevel(30)
+                .setMaxHealth(4000)
+                .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(4000).setSpeed(60))
+                .build();
+        req.getPlayersBuilder(0)
+                .setOfflineHosted(offlineHosted)
+                .addPets(starter)
+                .addStandbyPets(starter.toBuilder().setPetId(7002L).putSkillRanks(petSkill, 1));
+
+        TurnBattleEngine engine = TestBattles.start(req, memory);
+        assertThat(engine.finalizePrepPhase()).isTrue();
+        BattleAction defend = TestBattles.action(eBattleActionType.BATTLE_ACTION_DEFEND);
+        engine.submitAction(101L, defend);
+        engine.submitAction(201L, defend);
+        engine.resolveCurrentRound();
+
+        BattleAction summon = BattleAction.newBuilder()
+                .setActionType(eBattleActionType.BATTLE_ACTION_SUMMON_PET)
+                .setSummonPetId(7002L)
+                .build();
+        assertThat(engine.validateAction(101L, summon)).isEqualTo(ActionChecks.SUCCESS);
+        engine.submitAction(101L, summon);
+        assertThat(engine.setActorAuto(101L, ownerIsAuto)).isEqualTo(ActionChecks.SUCCESS);
+        engine.submitAction(201L, defend);
+        TurnResultS2C round2 = engine.resolveCurrentRound();
+
+        assertThat(round2.getState().getActorsList())
+                .filteredOn(a -> a.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PET && a.getPetId() == 7002L)
+                .extracting(BattleActorState::getIsAuto)
+                .containsExactly(ownerIsAuto);
+        assertThat(engine.submitAction(201L, defend)).as("主人自动时只等对手；手动时还要等主人和新宠").isEqualTo(ownerIsAuto);
+    }
+
     @Test
     void 论剑V6宿敌战前脱敏雪耻复仇与问道名局配招快照() {
         SeasonSealEffect seal101 = makeSeal(1, 101, 7, "破阵锐印");
@@ -944,8 +1039,8 @@ class RankedBattleEngineTest {
         BattlePrepState prepObs = engine.prepStateForViewer(0L, 999L);
         assertThat(prepObs.getSelfRivalriesList()).isEmpty();
 
-        assertThat(engine.updateBattlePrep(6601L, 103, 9502L, true).errorTip()).isZero();
-        assertThat(engine.updateBattlePrep(6602L, 0, 0L, true).errorTip()).isZero();
+        assertThat(engine.updateBattlePrep(6601L, 103, 9502L, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
+        assertThat(engine.updateBattlePrep(6602L, 0, 0L, true).errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.finalizePrepPhase()).isTrue();
 
         BattleAction attackB = BattleAction.newBuilder()

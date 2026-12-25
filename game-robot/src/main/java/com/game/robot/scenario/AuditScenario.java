@@ -26,12 +26,11 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * 资产流水与玩家快照端到端：GM 加 / 扣货币（成功的与被拒的都发），再经 game-data 的运维查询（{@code /admin/transaction-log}）核对：
- * 恰好成功的那几笔落了库、顺序与字段都对；被拒的一笔都没有。另抓 scene 指标核对这几条都被 Kafka 确认、没有走兜底。
+ * 恰好成功的那几笔落了库、顺序与字段都对；被拒的一笔都没有。另抓 scene 指标核对期间没有丢弃审计记录。
  * 然后下线、再上线，经 {@code /admin/player-snapshots} 核对快照 LOGIN → LOGOUT → LOGIN 依次落库、前后接得上。
  * 需要服务端放行 GM（dev / test）、Kafka 与 game-data 在跑；运维令牌取环境变量 {@code GAME_ADMIN_TOKEN}，没有就读本机切片脚本生成的
  * {@code run/game-admin-token}。
@@ -50,8 +49,8 @@ public final class AuditScenario {
     private static final String REF_SNAPSHOT = "PARITY「玩家快照」行";
     private static final int CAUSE_LOGIN = 1;
     private static final int CAUSE_LOGOUT = 2;
-    private static final Pattern AUDIT_COUNTER = Pattern.compile(
-            "game_scene_audit_records_total\\{[^}]*kind=\"transaction\"[^}]*result=\"([a-z_]+)\"[^}]*} ([0-9.E+]+)");
+    private static final Pattern AUDIT_DROPPED = Pattern.compile(
+            "game_scene_audit_outbox_dropped_total\\{[^}]*} ([0-9.E+]+)");
 
     private final PlayerFlow flow;
     private final String account;
@@ -102,7 +101,7 @@ public final class AuditScenario {
         EnteredPlayer player = null;
         String phaseRef = REF;
         try {
-            double[] countersBefore = auditCounters();
+            double droppedBefore = auditDropped();
             long t0 = System.currentTimeMillis() - 1_000;
             player = flow.enter(account, new Timings());
             GameConnection c = player.connection();
@@ -138,11 +137,8 @@ public final class AuditScenario {
             report.check(exact && ordered, "恰好 3 笔成功的变动落库（被拒的 3 笔没有）、顺序与字段都对",
                     "共 " + rows.size() + " 行：" + summarize(rows), REF);
 
-            double[] countersAfter = auditCounters();
-            double acked = countersAfter[0] - countersBefore[0];
-            double lost = countersAfter[1] - countersBefore[1];
-            report.check(acked >= 3 && lost == 0, "scene 侧 3 条都被 Kafka 确认、没有走兜底日志",
-                    "acked +" + acked + "，非 acked +" + lost, REF);
+            double dropped = auditDropped() - droppedBefore;
+            report.check(dropped == 0, "scene 侧没有丢弃审计记录", "丢弃 +" + dropped, REF);
 
             // 玩家快照：进场时拍过 LOGIN；下线拍 LOGOUT（与写回同一份）；再上线又拍 LOGIN，玩法数据与位置接得上
             phaseRef = REF_SNAPSHOT;
@@ -265,24 +261,13 @@ public final class AuditScenario {
         }
     }
 
-    /** scene 指标里资产流水的 [acked, 非 acked 合计]。 */
-    private double[] auditCounters() throws RobotException {
+    /** scene 指标里没能随存档提交的审计记录数，各原因合计。 */
+    private double auditDropped() throws RobotException {
         HttpRequest request = HttpRequest.newBuilder(URI.create(sceneMetricsUrl + "/actuator/prometheus"))
                 .timeout(requestTimeout).GET().build();
         try {
             String text = http.send(request, HttpResponse.BodyHandlers.ofString()).body();
-            double acked = 0;
-            double lost = 0;
-            Matcher m = AUDIT_COUNTER.matcher(text);
-            while (m.find()) {
-                double value = Double.parseDouble(m.group(2));
-                if (m.group(1).equals("acked")) {
-                    acked += value;
-                } else {
-                    lost += value;
-                }
-            }
-            return new double[] {acked, lost};
+            return AUDIT_DROPPED.matcher(text).results().mapToDouble(m -> Double.parseDouble(m.group(1))).sum();
         } catch (IOException e) {
             throw new RobotException("抓 scene 指标失败：" + e, e);
         } catch (InterruptedException e) {

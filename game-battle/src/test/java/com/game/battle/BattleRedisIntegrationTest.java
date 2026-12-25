@@ -12,10 +12,6 @@ import com.game.battle.directory.BattleDirectoryPublisher;
 import com.game.battle.edge.DirectEdge;
 import com.game.battle.edge.EdgeDependencies;
 import com.game.battle.metrics.BattleMetrics;
-import com.game.battle.port.LoggingActivityResultSink;
-import com.game.battle.port.LoggingBattleResultSink;
-import com.game.battle.port.LoggingSceneBattleEvents;
-import com.game.battle.port.LoggingSettlementSink;
 import com.game.battle.room.BattleClock;
 import com.game.battle.room.BattleRoomService;
 import com.game.battle.room.RoomDependencies;
@@ -80,7 +76,7 @@ class BattleRedisIntegrationTest {
     }
 
     private void cleanUp() {
-        redis.getKeys().deleteByPattern("game:node-id:battle:0:*");
+        redis.getKeys().deleteByPattern("game:node-id:battle:{z:0}:*");
         redis.getKeys().deleteByPattern("game:node-id-epoch:battle:0:*");
         redis.getKeys().delete(REDIS_KEYS.nodeDirectory(NodeTypes.BATTLE, 0), REDIS_KEYS.nodeDirectory(NodeTypes.SCENE, 1),
                 REDIS_KEYS.presence(PLAYER), REDIS_KEYS.playerLocation(PLAYER));
@@ -124,9 +120,7 @@ class BattleRedisIntegrationTest {
     private BattleNode start(HybridInfrastructure infra, AdmissionGate admission, BattleMetrics metrics) {
         node = new BattleNode(BattleProperties.defaults(), RunMode.DEV, "127.0.0.1", BattleNodeTest.tables(),
                 BattleTickets.ofUtf8("x".repeat(40)),
-                new OutboundPorts((pid, contents) -> { }, new LoggingSceneBattleEvents(metrics), new LoggingSettlementSink(metrics),
-                        new LoggingActivityResultSink(metrics), new LoggingBattleResultSink(metrics)),
-                admission, metrics, BattleClock.SYSTEM, infra);
+                BattleNodeTest.discardingPorts(), admission, metrics, BattleClock.SYSTEM, infra);
         node.start();
         return node;
     }
@@ -157,7 +151,7 @@ class BattleRedisIntegrationTest {
         int nodeId = n.identity().orElseThrow().nodeId();
 
         String leaseKey = REDIS_KEYS.nodeId(NodeTypes.BATTLE, 0, nodeId);
-        assertThat(leaseKey).isEqualTo("game:node-id:battle:0:" + nodeId);
+        assertThat(leaseKey).isEqualTo("game:node-id:battle:{z:0}:" + nodeId);
         assertThat(redis.<String>getBucket(leaseKey, StringCodec.INSTANCE).get()).isEqualTo(n.instanceId());
         assertThat(redis.getBucket(leaseKey).remainTimeToLive()).isBetween(1L, 15_000L);
         assertThat(redis.getAtomicLong(REDIS_KEYS.nodeIdEpoch(NodeTypes.BATTLE, 0, nodeId)).get()).isPositive();

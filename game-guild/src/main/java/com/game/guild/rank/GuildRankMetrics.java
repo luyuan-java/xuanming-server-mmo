@@ -35,9 +35,9 @@ public interface GuildRankMetrics {
     /** 结局（标签 {@code outcome}）。 */
     enum RankOutcome {
         OK("ok"),
-        /** 在等锁上限内没拿到维护锁（请求路径放弃、只记日志；重建则拒启）。 */
+        /** 在等锁上限内没拿到维护锁：只有启动期重建会等锁，等不到就拒启。 */
         LOCK_TIMEOUT("lock_timeout"),
-        /** Redis 故障、锁中途失效、临时键不完整、回源失败。 */
+        /** Redis 故障、回库复核失败。 */
         ERROR("error");
 
         private final String label;

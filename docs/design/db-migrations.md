@@ -1,7 +1,8 @@
 # 库表迁移记录（Java 版，库 `<ns>` = 部署命名空间，缺省 `game`，见 M13）
 
-建表脚本 `game-player-store/src/main/resources/db/game-player-schema.sql` 由 game-login 启动时执行，只用
-`CREATE TABLE IF NOT EXISTS`：**新库**直接得到最新结构，**已存在的表不会被改动**。所以每次结构变更都要在这里登记一条
+建表脚本 `game-player-store/src/main/resources/db/game-player-schema.sql` 由部署步骤 `fresh-schema` 建进空库
+（`InitializeRouteAuthority`、`DatabaseDeployCommand`；2026-12-24 前由 game-login 启动时执行），只用 `CREATE TABLE IF NOT EXISTS`：
+**新库**直接得到最新结构，**已存在的表不会被改动**。所以每次结构变更都要在这里登记一条
 「存量库手工迁移」，按顺序执行。只追加，不删旧条目。
 
 执行前先停掉 game-login / game-scene（它们会写 `player` 表），迁移完再起。
@@ -72,7 +73,7 @@ LeaveGame 后立即 EnterGame、断线快速重连、存储线程池积压时竞
 
 **行为变化**：
 - 归属仍被持有时 EnterGame 会先请持有者让出（旧连接收到 23 {2017} 后被关闭）并等待最多 `game.login.owner-claim-wait`（3s），
-  等不到回 2005；
+  等不到先受理、由 gate 接着等（2026-12-24 起，原为回 2005；architecture.md §7 第 2 步）；
 - scene 进程被 kill（没释放）后，该节点上的玩家要等租约过期（最多 30s）才能再进游戏。
 
 **新库**：无需操作。
@@ -156,7 +157,7 @@ SHOW CREATE TABLE player_snapshot;
 ## M6：账号口令哈希列 `account.password_hash`（2026-10-04）
 
 **原因**：生产口令认证（批次 3.2，PARITY「生产口令认证」行）读账号的 Argon2id 哈希。哈希放在 `account` 表新加的一列，
-登录只读不写；哈希由离线工具 `com.game.login.tools.PasswordAdmin` 给既有账号写入一次（不注册、不改密）。
+登录只读不写；哈希由离线工具 `com.game.login.tools.PasswordAdmin` 写：给既有账号写入一次，或带 `--create` 开通新账号（不改密）。
 
 **新库**：无需操作（建表脚本已带这一列）。
 
@@ -356,7 +357,7 @@ infra.yaml 头部明令禁止的「节点号 epoch 回退」与 Redis / MySQL �
 
 1. 停掉全部 Java 进程（用改名**之前**版本的 `tools/local/stop-slice.sh`，它认 `run/pids/xm-*.pid`；或 `for p in run/pids/xm-*.pid; do kill "$(cat "$p")"; done`），删掉 `run/xm-*` 与 `run/pids/xm-*.pid`；
 2. MySQL：`CREATE DATABASE game CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;`，按 `information_schema.tables` 生成并执行 `RENAME TABLE xm_java.<t> TO game.<t>;`（同实例可跨库改名），
-   `game_app` 按 ops-release-spec §7.5 授权；旧库 `xm_java` 留着或删掉都可以；
+   `game_app` 按 `deploy/compose/tidb/init.sh` 里的语句授权；旧库 `xm_java` 留着或删掉都可以；
 3. Redis：把全部 `xm:*` 键按新前缀改名（`RENAME xm:<rest> game:<rest>`，带 hash tag 的 `xm:{match}:…` / `xm:{team}:…` 同样只换前缀，tag 不变）；
    （2026-10-12 补记）**节点目录 `xm:nodes:*` 不要搬**：它是 Redisson RMapCache，条目的过期分数在派生键 `redisson__timeout__set:{xm:nodes:…}`（及
    `redisson__idle__set:{…}`、`redisson__map_cache__last_access__set:{…}`）里，这些键不以 `xm:` 开头、不会被按前缀改名，只搬主键的话条目被当成永不过期，
@@ -393,6 +394,7 @@ Kafka topic / 消费组 / client.id 前缀 `<ns>-`、帮会建哨兵行的命名
 - **缺省命名空间下也新增的拒绝条件——库名核对**（规格：库名 = 命名空间）：
   - 9 个连库的服务进程（data、friend、gateway、guild、login、match、scene、team、trade）启动期、建表之前核对 `SELECT DATABASE()` 等于命名空间，不一致或连不上库即拒启；
   - 命令行工具 AuditFallbackReplay、assetopfix、PasswordAdmin 连上库后、建表 / 写库 / 读口令之前做同一个核对，不一致退出 2。
+    （2026-12-25：AuditFallbackReplay 已换成 game-data 的运维接口 `POST /admin/audit/replay`，不再自己连库。）
 
   按规格部署（URL 的库名段就是 `game`）的环境照常通过，什么都不用做。**库名不叫 `game` 的存量部署**（整串覆盖了 `spring.datasource.url`，或回灌 URL /
   `-f` yaml / `GAME_PASSWORD_ADMIN_JDBC_URL` 指向别的库）升级后会拒启 / 退出 2：要么把库迁成命名空间同名（推荐，下面「给一个已有部署改命名空间」的第 1 步），
@@ -436,11 +438,11 @@ Redisson 客户端创建时的日志带 `key_prefix=<ns>:`。
 
 唯一 schema 入口是 `game-player-store/src/main/resources/db/game-player-schema.sql` 中的 `player_final_save` CREATE。新库随 game-login 的既有初始化建立；存量库在排空窗口按同一 CREATE 扩表，不维护第二份手写 DDL，也不在请求路径临时建表。新启动的玩家权威进程通过独立 PlayerSqlAuthorityAutoConfiguration 验证表、18列类型/宽度/OPEN可空列、`(player_id, owner_epoch)` 主键、due 与 retired 两索引；缺表/旧结构拒启，game-data 自建 PlayerStore 也不豁免。
 
-表的 OPEN 只绑定一次加载的原 scene instance，允许 payload/digest/标量为空；PENDING 与 APPLIED 必须有版本1、序号1、原 protobuf bytes（MEDIUMBLOB，上限16,777,215字节）及 BINARY(32) SHA。应用代码校验完整数据与来源，不通过就保留原行。next_attempt_at/attempt_count/低基数错误分类仅决定重试，绝不改变数据义务。APPLIED 在 player_state 及释放同一事务提交；PENDING 不设清理过期值。
+表的 OPEN 只绑定一次加载的原 scene instance，允许 payload/digest/标量为空；PENDING 必须有版本1、序号1、原 protobuf bytes（MEDIUMBLOB，上限16,777,215字节）及 BINARY(32) SHA；APPLIED 留版本、序号、标量与 SHA，`data` 在应用的同一事务里清空（2026-12-25 起，内容只在 player_state）。应用代码校验完整数据与来源，不通过就保留原行。next_attempt_at/attempt_count/低基数错误分类仅决定重试，绝不改变数据义务。APPLIED 在 player_state 及释放同一事务提交；PENDING 不设清理过期值。
 
 升级前：停止接新登录/迁移/回档，排空当前 scene 并保存未完成最终写证据；停止全部旧 scene、login、data 和任何其他 PlayerStore writer/claim 入口，确认旧进程不会复活；备份玩家表、player_state、player_final_save 与原 epoch 上界；执行唯一正式 schema 扩表并核对元数据；统一启新版本后先补偿待办再开放玩家准入。不支持忽略新门禁的旧进程滚动混跑。该步骤需要运维窗口，本候选没有操作生产或本地持久库。
 
-恢复：PENDING 存在时所有新 claim/历史恢复不能从旧 player_state 继续；同锁帮助完成或等待，损坏数据先隔离人工处理。PITR 必须同点恢复 player/player_state/player_final_save，随后按既有已审计旧 epoch 上界恢复流程前进新 E；不能单删待办或只回一张表。未登记 RAM 不在 SQL 可恢复承诺内。回滚二进制前必须停止新入口、完成所有 PENDING、排空新 writer并保留现 E 的终态凭据；不能让旧二进制越过残留 PENDING。清理每轮有总上限，只删除已有更大 SQL E 且超过七天的旧 OPEN/APPLIED；当前 E 和全部 PENDING 保留。
+恢复：PENDING 存在时所有新 claim 不能从旧 player_state 继续；同锁帮助完成或等待，损坏数据先隔离人工处理。整库退回某一刻按[数据库整体恢复手册](../ops/database-restore-runbook.md)做，所有表一起回到同一刻；不能单删待办或只回一张表。未登记 RAM 不在 SQL 可恢复承诺内。回滚二进制前必须停止新入口、完成所有 PENDING、排空新 writer并保留现 E 的终态凭据；不能让旧二进制越过残留 PENDING。清理每轮有总上限，只删除已有更大 SQL E 且超过七天的旧 OPEN/APPLIED；当前 E 和全部 PENDING 保留。
 
 
 ### 本批实现与验收边界（准备于 2026-10-19T09:04:38.793141+00:00）
@@ -461,15 +463,20 @@ Redisson 客户端创建时的日志带 `key_prefix=<ns>:`。
 
 ### M16：唯一player归属与SQL路由围栏（2026-10-21，源码批）
 
+> 2026-12-25 修订：下文按区的 64 片围栏 `zone_merge_fence` 已整个删除，初始化不再按区号建围栏，提交顺序变成「核 `route_meta` 写闸 → 按无符号升序锁玩家行」；见 M21 与 `live-zone-merge.md` §2。
+
 `player.zone_id` 仍是Java唯一home/route事实，账号、账号修订与写者E仍在同一player行；不新增player_route副本。正式私有消息为 `game-player-store/src/main/proto/game/storage/route_authority.proto`，唯一DDL为 `game-common/src/main/resources/db/game-route-authority-schema.sql`。login SQL init先执行该DDL再执行玩家DDL；建结构不播种可写meta。存量库须先显式执行同一DDL，再在停写维护窗口运行 `com.game.data.tools.InitializeRouteAuthority --initialize-from-sql-player --generation <独立记录的非零规范UUID> --zones <显式配置区号列表> --expect-database <业务库名>`；JDBC取GAME_ROUTE_INIT_JDBC，账号/密码只取GAME_MYSQL_USER/GAME_MYSQL_PASSWORD环境，不输出连接信息。此命令要求TiDB强读并核实际DATABASE，不是生产合区或全库恢复工具。
 
 初始化仅从真实SQL player.zone_id与操作者显式区号生成64片空run原件，不读Redis。已有可写世代只允许相同原件重查，缺片、换世代、非空run或已有被冻结meta均拒绝，不能借重跑初始化解除维护围栏。新库没有角色时也须显式指定可建角区号。生产启动只读核meta/列/主键，缺失拒启或拒流，不再默认OPEN。
 
-提交顺序为meta共享锁、相关zone全部64片共享锁、完整角色集合按uint64升序P锁；P后重核预读home，发生变化须回滚重开。创建和导入同时锁显式目标home；普通存盘、归属交出/恢复、Native交易、Team/Trial及原会话服务共用前缀。维护写者须独占同meta/围栏后按同序P；run未明确终结就一直封锁，没有TTL自动放行。H2夹具用更强FOR UPDATE替代共享锁语法，仅真TiDB运行才证明TiDB并发行为。
+提交顺序为meta共享锁、相关zone全部64片共享锁、完整角色集合按uint64升序P锁；P后重核预读home，发生变化须回滚重开。创建和导入同时锁显式目标home；普通存盘、归属交出、Native交易、Team/Trial及原会话服务共用前缀。维护写者须独占同meta/围栏后按同序P；run未明确终结就一直封锁，没有TTL自动放行。H2夹具用更强FOR UPDATE替代共享锁语法，仅真TiDB运行才证明TiDB并发行为。
 
-历史权威恢复必须同时提供独立E上界和账号修订上界，在同一P事务推进两者。全权威库整体PITR还需独立不可回退审计/恢复门禁；当前SQL或旧备份都不能充当独立上界。仅本地开发player-bundle导入仍受原工具本机/命名空间限制，不是生产权威域恢复流程。
+整库恢复按[数据库整体恢复手册](../ops/database-restore-runbook.md)：停掉全部进程、恢复到新实例、照常夺权；逐个玩家按独立上界抬 E 的入口 2026-12-25 已删除。仅本地开发player-bundle导入仍受原工具本机/命名空间限制，不是生产权威域恢复流程。
 
 ### M17：单库合区原件与永久退役标记（2026-10-21，未运行源码批）
+
+> 2026-12-25 修订：`zone_merged_into` 现在只表示「读时解析到哪个区」，不再是退役标记；`zone_merge_run`、`zone_merge_item` 已删除，只留 `zone_merge_history`（运行编号 + 动作为主键，只增不改）。
+> 现行做法见 [live-zone-merge.md](live-zone-merge.md)，下面两段是历史。
 
 同一正式route DDL追加zone_merged_into(zone_id,target_zone,run_id,revision)，只表示源区退役，不复制player home。game-data的zone_merge.proto经ZoneMergeTables登记run/item；game-team的正规TeamPolicyRow追加typed allow_cross_zone与contract_digest，旧试验策略没有digest必须停写审核迁移，不自动补权。所有改变玩家/玩法原件的事务，包括无actor后台写和原Guild单语句claim，都在领域锁之前持meta共享锁。
 
@@ -496,7 +503,7 @@ SQL行证明的编码域现为`player-trade-recovery-sql/v2`：列名、JDBC类�
 
 ### M20：旧OPEN正式维护目标（2026-10-24，已授权，待构建与真实验收）
 
-RecoverTradeAdmission 的维护权限来自有权运维者显式执行及只覆盖审定范围的受限凭据。SHA固定计划完整性，不认证操作人。此入口独立于开发导入：不再把loopback视为维护资格，也不改变LocalTargets、InstanceIdentity或其他debug_import工具的限制。原命名空间与 --expect-database 检查、--expect-instance 真实MySQL/TiDB身份、强会话、默认只计划和显式 --apply --plan --plan-sha256 保留。URL只接受单主机、显式规范端口及单一库名的纯 jdbc:mysql://host:port/schema，拒user-info、query、fragment、多目标及凭据；账号密码仍只取环境，诊断不输出连接串或异常正文。
+RecoverTradeAdmission 的维护权限来自有权运维者显式执行及只覆盖审定范围的受限凭据。SHA固定计划完整性，不认证操作人。此入口独立于开发导入：不再把loopback视为维护资格，也不改变LocalTargets、InstanceIdentity或其他debug_import工具的限制。原命名空间与 --expect-database 检查、--expect-instance 真实MySQL/TiDB身份、强会话、默认只计划和显式 --apply --plan --plan-sha256 保留。URL只接受单主机、显式规范端口及单一库名的纯 jdbc:mysql://host:port/schema，拒user-info、query、fragment、多目标及凭据；账号密码仍只取环境（2026-12-25起是人工修复账号，变量为`MMORPG_SQL_REPAIR_USER`、`MMORPG_SQL_REPAIR_PASSWORD`、`MMORPG_SQL_REPAIR_PRINCIPAL`），诊断不输出连接串或异常正文。
 
 本工具只验证运维预置的永久表，不建表、不插入、不覆盖、不续期。Java同一权威库保存路由、角色和最终存盘，只核这一实际库；与Go正式维护合同使用相同DDL，部署时由权限独立的运维账号预置：
 
@@ -509,10 +516,31 @@ RecoverTradeAdmission 的维护权限来自有权运维者显式执行及只覆�
       PRIMARY KEY (purpose, zone_id, schema_name)
     );
 
-表必须是无TTL的永久目标表；维护账号只读并持行锁，不拥有其DDL或写权限。purpose本入口固定为admission，zone_id必须等于计划时真实角色的home区号（player.zone_id）；原完整入场身份的区号与home不同（跨zone传送后在别区Scene入场）时，另需该入场区一条同nonce/同物理地址/同库的标记（2026-10-30补，见本节末），schema_name逐字等实际DATABASE。--maintenance-target-nonce 为独立非全零32位小写hex，--zone-id 显式固定角色home区号；physical_addr逐字等本次纯JDBC配置的无凭据host:port，不解析DNS、不据端口/名字/debug标记推导资格。nonce无TTL，时间推移不撤销或放宽维护目标；撤销须由运维改变或移除原标记。此合同不新造TiDB跨版本TTL元数据探针，也不涉及Redis/PTTL。
+表必须是无TTL的永久目标表；修复账号只读并持行锁，不拥有其DDL或写权限，各服务的运行账号对它同样只读。部署的库步骤只给已经存在的表授权，所以建好这张表之后要由授权账号补一句 `GRANT SELECT ON <库>.maintenance_recovery_target TO '<前缀>_repair'@'%'`。purpose本入口固定为admission，zone_id必须等于计划时真实角色的home区号（player.zone_id）；原完整入场身份的区号与home不同（跨zone传送后在别区Scene入场）时，另需该入场区一条同nonce/同物理地址/同库的标记（2026-10-30补，见本节末），schema_name逐字等实际DATABASE。--maintenance-target-nonce 为独立非全零32位小写hex，--zone-id 显式固定角色home区号；physical_addr逐字等本次纯JDBC配置的无凭据host:port，不解析DNS、不据端口/名字/debug标记推导资格。nonce无TTL，时间推移不撤销或放宽维护目标；撤销须由运维改变或移除原标记。此合同不新造TiDB跨版本TTL元数据探针，也不涉及Redis/PTTL。
 
 外层计划升为 player-trade-open-recovery-plan-v3，固定命名空间、实例、库、nonce、zone和物理地址；旧外层v2计划须重新生成。领域RecoveryPlan、player-trade-open-retirement/v2编码、原请求摘要、永久恢复表和原plan_bytes不变。每次plan、apply及永久收据重放，都先在实际SQL事务的同一连接重核强会话/库/实例，按purpose,zone_id,schema_name用FOR UPDATE锁住专用标记，随后保持原route→P→账号→listing/最终写锁序；提交或回滚前不能替换目标。只有debug标记、缺行、错scope/nonce/地址/实例均在领域副作用前拒绝。普通游戏Store构造和交易API不新增维护前提，只有恢复方法默认拒未配置独立目标；永久收据重放仍不查新玩家身份来改绑原请求。
 
 本次不自动建库/迁移、不授予任意PITR能力、不制造SCENE_ACK/APPLIED、不删除pending或交易终局。H2/真实TiDB、正式main身份与A/B流程分别记实际证据；源码与夹具修改不是运行通过。
 
 2026-10-30补（源码候选，未编译、未运行）：Java已做跨zone传送，旧OPEN的持有者可能在别区Scene上。维护目标仍是角色home区；原入场区不同时，plan/apply/永久收据只读重放都在同一事务内对{home区, 原入场区}去重后按区号升序逐条FOR UPDATE核验标记（仍先于route→P→账号），两区相同只核一次，缺任一条即CONFLICT且零副作用；计划锁前只做一次普通读取原入场区号以决定锁哪几条，锁内重核原件，区号不在已锁集合同样拒绝。已提交的同一旧OPEN（同UUID原请求，或同角色同旧代的另一UUID）再plan不再报NOT_READY：CLI退出码3、不写新计划、提示用那次原计划按原请求--apply只读重放；同UUID换了原请求字段仍是CONFLICT。CLI对Store的业务拒绝只输出分类与固定说明（退出码1），不输出异常正文。
+
+### M21：审计发件箱换主键、回档明细加列、合服只留一张历史表（2026-12-25，源码批，未编译、未运行）
+
+项目没有上线，开发库清掉重建最省事（步骤同 M12）。要留数据的库先停掉全部写玩家表的进程，再逐张处理：
+
+| 表 | 变了什么 | 已有的库怎么办 |
+|---|---|---|
+| `player_audit_outbox` | 主键从自增的 `outbox_id` 换成 `(shard, kind, created_ms, player_id, record_id)`；片号先打散再取模；两条二级索引去掉 | **必须做，否则每一笔带流水的存盘都失败**：发件箱与存档同一个事务，旧表没有 `record_id` 列。旧版本没有代码往里写，表是空的：删表，按 `game-player-schema.sql` 的同一句 CREATE 重建 |
+| `player_final_save` | 应用之后 `data` 清空，只留标量与摘要；同一天还加了 `work_shard`、换了索引 | 列与索引按同一句 CREATE 对齐。已应用的旧行带着 `data` 不影响读写，只是多占空间 |
+| `ops_job_player` | 加列 `restores_assets` 与索引 `(player_id)` | 不用管，game-data 的 `--migrate` 会补 |
+| `account_role_removal` | 加索引 `(started_ms, player_id)`：按最老的取一批、看最老的等了多久，都只读索引头 | 按 `game-player-schema.sql` 的同一句 CREATE 补上 |
+| `gm_command` | 加三条列表用的索引：`(command_type, created_ms, id)`、`(command_type, status, created_ms, id)`、`(player_id, command_type, created_ms, id)`。以前翻一页要扫完全部历史再排序 | 按 `gm-schema.sql` 的同一句 CREATE 补上，缺了 gm-admin 拒绝启动 |
+| `zone_merge_history` | 去掉 `original_run_id` 与两条索引 | 旧流程没有在正式环境跑过，没有要留的行：删表，由 `--migrate` 重建 |
+| `guild_asset_op`、`guild_client_request`、`guild_daily_counter` | 三张在 TiDB 上按 `player_id` 哈希分 64 区；`guild_asset_op` 的主键从 `op_id` 换成 `(op_id, player_id)` | **必须做，否则 game-guild 拒绝启动**：主键与分区只能在建表时定，`--migrate` 以退出码 4 列出来。先等未决指令投完（`guild_asset_op.status = 1` 的行清零），再删表，由 `--migrate` 重建 |
+| `guild_trial_lobby`、`guild_trial_battle`、`guild_trial_launch`、`guild_trial_launch_role`、`guild_activity_reward_owed` | 除 `guild_trial_launch_role` 外都加片号列 `work_shard`，同名索引改成片号打头；大厅、开战原件、角色占位三张在 TiDB 上的主键从非聚簇改成聚簇 | **必须做**，原因同上（同名索引的定义、主键布局不同）。旧行没有片号，只补列的话后台也扫不到：等历练打完、奖励发完，五张都删表重建 |
+| `guild_war_*` 九张、`guild_jianghu_*` 三张 | 以前由服务启动时自己建，整数列都有符号；现在由 `war_tables.proto` 登记，改成无符号，另加片号与索引，几列换了名字或去掉 | **必须做**，原因同上（有无符号不同）。没有要留的数据：十二张都删掉，由 `--migrate` 重建，灵脉归属、追杀令、约战、恩怨墙从空的开始 |
+| `guild_activity_progress`、`guild_activity_result_poison`、`guild_emblem_refund_owed` | 前两张各加一列（`updated_ms`、`replay_requested_ms`），第三张是新表 | 不用管，game-guild 的 `--migrate` 会补 |
+| `guild_application` | 不再声明 `(expire_ms)` 索引，没有语句用它 | 多出来的索引不影响读写，想去掉就手工删 `idx_guild_application_1` |
+| `zone_merge_run`、`zone_merge_item`、`zone_merge_fence` | 不再使用（为什么见 `live-zone-merge.md` §2） | 没有代码读写，手工删表 |
+
+**回滚**：回退代码的同时要把 `player_audit_outbox` 换回旧结构；先让 game-data 把发件箱转发干净（积压为 0），不然没转发的流水会丢。

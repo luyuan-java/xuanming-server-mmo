@@ -36,7 +36,8 @@ public final class GuildTableRules {
     /** 也是 ListMyGuildApplications 的单次上限（{@link GuildLimits#MY_APPLICATIONS_LIMIT}）。 */
     public static final int MAX_PENDING_PER_PLAYER = 10;
     public static final int MIN_PENDING_PER_GUILD = 1;
-    public static final int MAX_PENDING_PER_GUILD = 500;
+    /** 解散在一个事务里逐行删完本帮的待审申请，所以上限不超过删角收尾的一批（{@link GuildLimits#ROLE_PURGE_BATCH_STATEMENTS}）。 */
+    public static final int MAX_PENDING_PER_GUILD = GuildLimits.ROLE_PURGE_BATCH_STATEMENTS;
     /** 至少容得下帮主 + 一个成员。 */
     public static final int MIN_GUILD_MAX_MEMBERS = 2;
     /** 改名冷却与旧名保护期上限：365 天（基线 guild_rename_logic.go:17）。 */
@@ -95,7 +96,7 @@ public final class GuildTableRules {
      * 纯校验（基线 validateGuildTables，guild_manage_logic.go:128-196；单测 guild_manage_logic_test.go:677）。
      *
      * <ul>
-     *   <li>GuildRule[1] 必须存在；application_expire_hours ∈ [1, 720]；每人上限 ∈ [1, 10]；每帮上限 ∈ [1, 500]；</li>
+     *   <li>GuildRule[1] 必须存在；application_expire_hours ∈ [1, 720]；每人上限 ∈ [1, 10]；每帮上限 ∈ [1, 200]；</li>
      *   <li>GuildLevel 非空、没有 null 行；按 id 排序后从 1 连续（重复 id 同样被抓到）；max_members ∈ [2, 100]；
      *       max_officers &lt; max_members；两个上限都不随等级递减；<b>只有最后一行</b> upgrade_cost_funds == 0。</li>
      * </ul>

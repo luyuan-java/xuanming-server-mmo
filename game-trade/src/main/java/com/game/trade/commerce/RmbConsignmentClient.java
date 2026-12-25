@@ -88,16 +88,11 @@ public final class RmbConsignmentClient {
             .setDesignatedOnly(!optionalNullableText(v, "designatedBuyerAccount").isEmpty()).build();
     }
     static CommerceOrderView order(JsonNode v) {
-        int state = switch (text(v,"state")) {
-            case "AWAITING_PAYMENT" -> 2; case "DELIVERY_PENDING" -> 4; case "DELIVERED" -> 5;
-            case "CANCELLED" -> 7; case "REFUND_PENDING" -> 8; case "REFUNDED" -> 9; case "MANUAL" -> 10;
-            case "REVERSAL_PENDING" -> 12; case "REVERSED" -> 13;
-            default -> throw new IllegalStateException("商城订单状态未知");
-        };
+        int state = OfficialMallClient.orderState(text(v,"state"));
         if (!"CNY".equals(text(v,"currency"))) throw new IllegalStateException("寄售币种不符");
         return CommerceOrderView.newBuilder().setOrderId(text(v,"orderId")).setKindValue(6).setStateValue(state)
             .setBuyerPlayerId(CommerceClientService.id(text(v,"buyerId"))).setAmount(number(v,"amountMinor"))
-            .setCurrency("CNY").setVersion(state).build();
+            .setCurrency("CNY").setVersion(OfficialMallClient.orderVersion(v.path("paymentRevision").asInt(), state)).build();
     }
     static RmbWithdrawalView withdrawal(JsonNode v) {
         return RmbWithdrawalView.newBuilder().setWithdrawalId(text(v,"withdrawalId"))

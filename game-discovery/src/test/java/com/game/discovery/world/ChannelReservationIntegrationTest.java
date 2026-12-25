@@ -155,15 +155,13 @@ class ChannelReservationIntegrationTest {
     }
 
     @Test
-    void 指定场景预占_撤销_计数() {
+    void 指定场景预占_计数() {
         int zone = newZone();
         store.reserveScene(zone, 1_000, 5, TTL);
         store.reserveScene(zone, 1_000, 5, TTL);       // 同一玩家只刷新到期时间
         store.reserveScene(zone, 1_000, 6, TTL);
         assertThat(counts(zone, 1)).containsExactly(2L);
-        assertThat(store.releaseReservation(zone, 1_000, 5)).isTrue();
-        assertThat(store.releaseReservation(zone, 1_000, 5)).isFalse();
-        assertThat(counts(zone, 1)).containsExactly(1L);
+
         assertThat(store.countReservations(zone, List.of())).isEmpty();
         // 计数里有并发分配看得见的那条：(0, 0) 时选第二个
         assertThat(store.reserve(zone, candidates(0, 0), 7, TTL).index()).isEqualTo(1);

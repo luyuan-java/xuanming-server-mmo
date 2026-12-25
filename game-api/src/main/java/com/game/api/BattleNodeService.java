@@ -32,7 +32,7 @@ import java.util.concurrent.CompletableFuture;
  *     </ul></li>
  *   <li>future <b>异常完成</b> = 传输失败（超时、断连、调用方鉴权失败、节点逻辑线程拒绝投递），结局未知：createBattle 时调用方按「可能已建」处理
  *       （发一次幂等的 destroyBattle 再补偿，基线 {@code gather.go:357-377}）。</li>
- *   <li>其余四个方法：业务错误都在应答的 {@code error_message} 里，Dubbo 层恒成功（同基线 {@code node.cpp:127-209}）。
+ *   <li>其余方法：业务错误都在应答的 {@code error_message} 里，Dubbo 层恒成功（同基线 {@code node.cpp:127-209}）。
  *       destroyBattle 对不存在的房间幂等；removeObserver 必须返回原UUID与固定实例的取消证明。</li>
  *   <li>{@code issueBattleTicket} 信任调用方填的 player_id（同基线 {@code pb_node:70-76}）；安全性来自调用方 MAC（{@code GAME_DUBBO_SECRET}）+ 内网隔离。
  *       1005 只表示「这局确实没了 / 不是成员」，调用方不得在别的失败上回 1005（客户端只把 1005 判为 BattleGone，§2.7）。</li>
@@ -65,13 +65,16 @@ public interface BattleNodeService {
     /** 建房（含节点级准入判定）。 */
     CompletableFuture<CreateBattleResult> createBattle(CreateBattleRequest request);
 
-    /** 作废一间房（match 补偿路径）：观众收 166 ABORTED，参战者不收任何帧，不结算、不发结果事件；房间不存在时幂等成功。 */
+    /**
+     * match 补偿路径。房间不存在时幂等成功，带原建房操作的另立墓碑、迟到的建房不能复活它。带原建房操作的房间还在 → 不做任何事，它只由 match 的
+     * 终局决定收尾；没有原操作的（本地匹配、dev）当场作废：观众收 166 ABORTED，参战者不收任何帧，不结算、不发结果事件。
+     */
     CompletableFuture<Empty> destroyBattle(DestroyBattleRequest request);
 
     /** 补签票据（179 的 battle 侧）：参战者优先，其次观众；都不是或房间不在 → 1005；签不出 → 1003。 */
     CompletableFuture<IssueBattleTicketResponse> issueBattleTicket(IssueBattleTicketRequest request);
 
-    /** 登记观众（房间不存在 → 1004；满 20 人 → 1008；参战者 → 1005；签不出 → 1003 且保证不在名单上）。 */
+    /** 登记观众（房间不存在 → 1004；满 20 人或本节点观众席配额用完 → 16021；参战者、非公开局 → 1005；签不出 → 1003 且保证不在名单上）。 */
     CompletableFuture<AddObserverResponse> addObserver(AddObserverRequest request);
 
     /** 固定原操作清退；只有cancelled+原UUID+固定实例证明才可让SQL释放watching，Empty或未知不得当成功。 */

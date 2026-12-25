@@ -21,10 +21,8 @@ message MailRow {
   option (proto2mysql.table_name) = "mail_message";
   option (proto2mysql.primary_key) = "mail_id";
   option (proto2mysql.unique_key) = "sender_kind,request_id";
-  option (proto2mysql.index) = "owner_player_id,mail_id;kind,expire_ms;guild_id,mail_id";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
+  // 开信箱按「收件人 + 范围 + 到期」只读自己该看的行；过期清理按片号列加到期时间，写入末尾从一个变成 64 个。
+  option (proto2mysql.index) = "owner_player_id,guild_id,expire_ms;work_shard,expire_ms";
   uint64 mail_id = 1;
   uint64 owner_player_id = 2;
   uint64 guild_id = 3;
@@ -39,6 +37,12 @@ message MailRow {
   uint64 expire_ms = 12;
   uint64 campaign_id = 13;
   uint64 manifest_generation = 14;
+  // 双人复核依据（后台发信必带）；已核验后才写，三处（邮件、收据、活动）同事务。
+  string approval_id = 15;
+  string proposer = 16;
+  string approver = 17;
+  // 过期清理的片号 = mail_id % 64，建行时写定。
+  uint32 work_shard = 18;
 }
 // 发件判重收据：非活动邮件首次建信同事务落盘，过期清理不删，避免清行后上游重试重复发物。
 message MailRequestReceiptRow {
@@ -50,6 +54,9 @@ message MailRequestReceiptRow {
   string request_hash = 4;
   uint32 kind = 5;
   uint64 created_ms = 6;
+  string approval_id = 7;
+  string proposer = 8;
+  string approver = 9;
 }
 // 有附件的系统邮件只在名单完整seal的同事务插入mail_message；导入中的活动不可见。
 message MailCampaignRow {
@@ -76,6 +83,9 @@ message MailCampaignRow {
   uint64 sealed_ms = 17;
   uint32 kind = 18;
   uint64 guild_id = 19;
+  string approval_id = 20;
+  string proposer = 21;
+  string approver = 22;
 }
 message MailCampaignShardRow {
   option (proto2mysql.table_name) = "mail_campaign_shard";
@@ -87,14 +97,19 @@ message MailCampaignShardRow {
   string shard_hash = 5;
   uint32 recipient_count = 6;
 }
+// 收件名单也是信箱的候选来源：按「玩家 + 到期」就能列出发给他的活动邮件，不必逐封反查名单。
 message MailCampaignRecipientRow {
   option (proto2mysql.table_name) = "mail_campaign_recipient";
   option (proto2mysql.primary_key) = "sender_kind,campaign_id,manifest_generation,player_id";
+  option (proto2mysql.index) = "player_id,expire_ms";
   uint32 sender_kind = 1;
   uint64 campaign_id = 2;
   uint64 manifest_generation = 3;
   uint64 player_id = 4;
   uint32 shard_index = 5;
+  // 导入时从活动行抄来；活动行的这两列定下就不改。
+  uint64 mail_id = 6;
+  uint64 expire_ms = 7;
 }
 message MailBoxRow {
   option (proto2mysql.table_name) = "mail_box";
@@ -106,7 +121,7 @@ message MailBoxRow {
 message MailStateRow {
   option (proto2mysql.table_name) = "mail_state";
   option (proto2mysql.primary_key) = "player_id,mail_id";
-  option (proto2mysql.index) = "mail_id,claim_state;claim_state,updated_ms";
+  option (proto2mysql.index) = "mail_id,claim_state";
   uint64 player_id = 1;
   uint64 mail_id = 2;
   uint64 read_ms = 3;
@@ -136,12 +151,10 @@ enum MailAssetOpStatus {
 }
 message MailAssetOpRow {
   option (proto2mysql.table_name) = "mail_asset_op";
-  option (proto2mysql.primary_key) = "op_id";
+  // 主键带玩家号：TiDB 上按玩家分 64 区（MailTables），分区列必须在主键与唯一键里。
+  option (proto2mysql.primary_key) = "op_id,player_id";
   option (proto2mysql.unique_key) = "player_id,stream,stream_epoch,seq";
   option (proto2mysql.index) = "status,next_attempt_ms,op_id,player_id;player_id,stream,stream_epoch,status,seq;player_id,mail_id,claim_version;mail_id,status";
-  option (proto2mysql.tidb_nonclustered_pk) = true;
-  option (proto2mysql.tidb_shard_row_id_bits) = 4;
-  option (proto2mysql.tidb_pre_split_regions) = 4;
   uint64 op_id = 1;
   uint64 player_id = 2;
   uint32 stream = 3;

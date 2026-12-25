@@ -27,6 +27,7 @@ import com.game.common.GameNamespace;
 import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildReject;
 import com.game.guild.rules.GuildRoles;
+import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.store.EconomyStore.DonationReserve;
 import com.game.guild.store.EconomyStore.OpState;
 import com.game.guild.store.EconomyStore.Reserved;
@@ -149,25 +150,16 @@ class JdbcEconomyStoreMysqlTest {
 
     // ================================================================ T-D 捐献预留
 
-    /** 成功路径写满 28 列、占一次今日次数，可空的三列写成空值而不是 NULL，闸门拿到的是事务内读到的 zone。 */
+    /** 成功路径写满 28 列、占一次今日次数，可空的三列写成空值而不是 NULL。 */
     @Test
     void 捐献预留写未决行并占次数() throws SQLException {
         long guildId = 7501, leader = 8501, donor = 8502;
-        int zone = 3;
-        seedGuild(guildId, zone, leader, Map.of(donor, GuildRoles.MEMBER));
+        seedGuild(guildId, 3, leader, Map.of(donor, GuildRoles.MEMBER));
 
-        AtomicReference<Integer> fenced = new AtomicReference<>();
-        DonationReserve base = donation(9_500_001, donor, guildId, NOW);
-        DonationReserve in = new DonationReserve(base.opId(), base.playerId(), base.guildId(), base.donateId(),
-                base.minGuildLevel(), base.contributionGain(), base.fundsGain(), base.dailyLimit(), base.periodKey(),
-                base.deadlineMs(), base.leaseUntilMs(), base.leaseToken(), base.nowMs(), base.payload(), z -> {
-                    fenced.set(z);
-                    return false;
-                });
+        DonationReserve in = donation(9_500_001, donor, guildId, NOW);
         Reserved res = econ.reserveDonation(in, roomy()).orThrow();
         assertThat(res.seq()).as("首笔 seq 从 1 起").isEqualTo(1);
         assertThat(res.streamEpoch()).as("纪元 = 事务内建 seq 行的时刻").isEqualTo(NOW);
-        assertThat(fenced.get()).as("闸门必须拿事务内读到的 guild.zone_id").isEqualTo(zone);
 
         GuildAssetOpRow rec = record(db, in.opId());
         assertThat(rec.getStatus()).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING);
@@ -195,9 +187,9 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(econ.donateUsage(donor, DAY_KEY, roomy())).isEqualTo(Map.of(1, 1));
         List<GuildAssetOpRow> pending = econ.pendingOps(donor, DEBIT, 16, roomy());
         assertThat(pending).extracting(GuildAssetOpRow::getOpId).containsExactly(in.opId());
-        assertThat(econ.opState(in.opId(), roomy()))
+        assertThat(econ.opState(new OpKey(in.opId(), donor), roomy()))
                 .contains(new OpState(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING, 0, 0));
-        assertThat(econ.opState(1, roomy())).isEmpty();
+        assertThat(econ.opState(new OpKey(1, donor), roomy())).isEmpty();
         assertThat(econ.memberContribution(guildId, donor, roomy())).contains(new EconomyStore.Contribution(0, 0));
         assertThat(econ.memberContribution(guildId, 1, roomy())).isEmpty();
         // T-D 不失效缓存、不发 1213
@@ -217,7 +209,7 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(counterUsed(db, donor, COUNTER_DONATE, 1, DAY_KEY)).isEqualTo(1);
     }
 
-    /** 帮会不在 / 不是成员 / 等级不够 / 合服闸门（含闸门读失败）各自回对应拒绝，且拒绝之后库里什么都没留下。 */
+    /** 帮会不在 / 不是成员 / 等级不够各自回对应拒绝，且拒绝之后库里什么都没留下。 */
     @Test
     void 捐献的各种拒绝不留痕() throws SQLException {
         long guildId = 7521, missing = 7529, leader = 8521, donor = 8522, outsider = 8523;
@@ -228,23 +220,18 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(econ.reserveDonation(donation(9_520_002, outsider, guildId, NOW), roomy()).rejection())
                 .isEqualTo(GuildReject.NOT_MEMBER);
         DonationReserve d = donation(9_520_003, donor, guildId, NOW);
-        assertThat(econ.reserveDonation(withLevelAndFence(d, 2, null), roomy()).rejection())
+        assertThat(econ.reserveDonation(withLevel(d, 2), roomy()).rejection())
                 .isEqualTo(GuildReject.LEVEL_TOO_LOW);
-        assertThat(econ.reserveDonation(withLevelAndFence(donation(9_520_004, donor, guildId, NOW), 1, z -> true), roomy())
-                .rejection()).isEqualTo(GuildReject.ZONE_MERGING);
-        assertThat(econ.reserveDonation(withLevelAndFence(donation(9_520_005, donor, guildId, NOW), 1, z -> {
-            throw new IllegalStateException("redis down");
-        }), roomy()).rejection()).as("闸门读不出来也按拒绝处理（fail-closed）").isEqualTo(GuildReject.ZONE_MERGING);
 
         assertThat(db.count("SELECT COUNT(*) FROM guild_asset_op")).as("被拒的预留不能留下指令行").isZero();
         assertThat(counterUsed(db, donor, COUNTER_DONATE, 1, DAY_KEY)).as("被拒的预留不能占次数").isNull();
         assertThat(db.count("SELECT COUNT(*) FROM guild_player_op_seq")).as("首次建出的 seq 行也随之回滚").isZero();
     }
 
-    private static DonationReserve withLevelAndFence(DonationReserve d, int minLevel, GuildStore.ZoneFence fence) {
+    private static DonationReserve withLevel(DonationReserve d, int minLevel) {
         return new DonationReserve(d.opId(), d.playerId(), d.guildId(), d.donateId(), minLevel, d.contributionGain(),
                 d.fundsGain(), d.dailyLimit(), d.periodKey(), d.deadlineMs(), d.leaseUntilMs(), d.leaseToken(), d.nowMs(),
-                d.payload(), fence);
+                d.payload());
     }
 
     /** 未决行达到 16 之后守卫拒绝下一笔（TOO_MANY_PENDING），被拒那笔不占次数（TestReserveDonation_TooManyPending）。 */
@@ -268,21 +255,22 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(econ.reserveDonation(donation(9_539_998, donor, guildId, NOW + 2000, 100), roomy()).isOk()).isTrue();
     }
 
-    /** 跨度守卫：{@code next_seq − 最小未决 seq ≥ 512} → TOO_MANY_PENDING；只数<b>本纪元</b>的未决行（seq.go:192-220）。 */
+    /** 跨度守卫：{@code next_seq − 最小未决 seq ≥ ASSET_OP_MAX_SPAN} → TOO_MANY_PENDING；只数<b>本纪元</b>的未决行（seq.go:192-220）。 */
     @Test
-    void 未决守卫_跨度512_只数本纪元() throws SQLException {
+    void 未决守卫_跨度上限_只数本纪元() throws SQLException {
+        long span = GuildLimits.ASSET_OP_MAX_SPAN;
         long guildId = 7533, leader = 8533, donor = 8534;
         seedGuild(guildId, 2, leader, Map.of(donor, GuildRoles.MEMBER));
         long epoch = NOW - 100_000;
         EconomyFixtures.ensureSeqRow(db, donor, DEBIT, epoch);
-        // 本纪元一行未决 seq = 1；next_seq 推到 512 → 跨度 511，仍可分配（分到 512）
+        // 本纪元一行未决 seq = 1；next_seq 推到上限值 → 跨度差 1，仍可分配（分到上限值本身）
         EconomyFixtures.insertOp(db, EconomyFixtures.donateRecord(9_533_001, donor, guildId, epoch, 1,
                 EconomyFixtures.donatePayload(1)).build());
-        db.exec("UPDATE guild_player_op_seq SET next_seq = ? WHERE player_id = ? AND stream = ?", 512L, donor, DEBIT);
+        db.exec("UPDATE guild_player_op_seq SET next_seq = ? WHERE player_id = ? AND stream = ?", span, donor, DEBIT);
         Reserved ok = econ.reserveDonation(donation(9_533_002, donor, guildId, NOW, 100), roomy()).orThrow();
-        assertThat(ok.seq()).isEqualTo(512);
+        assertThat(ok.seq()).isEqualTo(span);
         assertThat(ok.streamEpoch()).isEqualTo(epoch);
-        // 现在 next_seq = 513，最小未决仍是 1：跨度 512 → 拒绝
+        // 现在 next_seq = 上限 + 1，最小未决仍是 1：跨度到顶 → 拒绝
         assertThat(econ.reserveDonation(donation(9_533_003, donor, guildId, NOW + 1, 100), roomy()).rejection())
                 .isEqualTo(GuildReject.TOO_MANY_PENDING);
 
@@ -408,7 +396,7 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(counterUsed(db, buyer, COUNTER_SHOP, 101, DAY_KEY)).as("帮贡不足时不能占限购").isNull();
         ShopReserve s = shopOrder(9_550_002, buyer, guildId, 1, 30, 5, NOW);
         ShopReserve tooHigh = new ShopReserve(s.opId(), s.playerId(), s.guildId(), s.goodsId(), s.count(), 6, s.cost(),
-                s.limitCount(), s.periodKey(), s.leaseUntilMs(), s.leaseToken(), s.nowMs(), s.payload(), null);
+                s.limitCount(), s.periodKey(), s.leaseUntilMs(), s.leaseToken(), s.nowMs(), s.payload());
         assertThat(econ.reserveShopOrder(tooHigh, roomy()).rejection()).isEqualTo(GuildReject.LEVEL_TOO_LOW);
         assertThat(econ.reserveShopOrder(shopOrder(9_550_004, 8559, guildId, 1, 30, 5, NOW), roomy()).rejection())
                 .isEqualTo(GuildReject.NOT_MEMBER);
@@ -461,13 +449,12 @@ class JdbcEconomyStoreMysqlTest {
 
     private static DonationReserve withKey(DonationReserve d, long key) {
         return new DonationReserve(d.opId(), d.playerId(), d.guildId(), d.donateId(), d.minGuildLevel(), d.contributionGain(),
-                d.fundsGain(), d.dailyLimit(), d.periodKey(), d.deadlineMs(), d.leaseUntilMs(), d.leaseToken(), d.nowMs(), d.payload(),
-                d.fence(), key);
+                d.fundsGain(), d.dailyLimit(), d.periodKey(), d.deadlineMs(), d.leaseUntilMs(), d.leaseToken(), d.nowMs(), d.payload(), key);
     }
 
     private static ShopReserve withKey(ShopReserve s, long key) {
         return new ShopReserve(s.opId(), s.playerId(), s.guildId(), s.goodsId(), s.count(), s.requiredGuildLevel(), s.cost(),
-                s.limitCount(), s.periodKey(), s.leaseUntilMs(), s.leaseToken(), s.nowMs(), s.payload(), s.fence(), key);
+                s.limitCount(), s.periodKey(), s.leaseUntilMs(), s.leaseToken(), s.nowMs(), s.payload(), key);
     }
 
     /** (player, key) 去重记录指向的 op_id；没有记录回 null。 */
@@ -584,7 +571,7 @@ class JdbcEconomyStoreMysqlTest {
     // ================================================================ T-U 升级
 
     /**
-     * 1→2 级扣 GuildLevel[1].upgrade_cost_funds（20000），上限取 GuildLevel[2].max_members（35）；职位、闸门、expected_level、资金、满级、
+     * 1→2 级扣 GuildLevel[1].upgrade_cost_funds（20000），上限取 GuildLevel[2].max_members（35）；职位、expected_level、资金、满级、
      * 配表缺行各自拒绝；视图过期分支不扣钱但要求失效（TestUpgradeGuild_ChargesCurrentLevelCostAndRaisesCap）。
      */
     @Test
@@ -593,23 +580,21 @@ class JdbcEconomyStoreMysqlTest {
         db.seedGuild(guildId, 2, 1, 30, leader, Map.of(officer, GuildRoles.OFFICER, member, GuildRoles.MEMBER));
         setFunds(db, guildId, 25_000);
 
-        assertThat(econ.upgradeGuild(guildId, member, 1, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, member, 1, LEVEL_LOOKUP, roomy()).rejection())
                 .as("普通成员不能升级").isEqualTo(GuildReject.RANK_TOO_LOW);
-        assertThat(econ.upgradeGuild(guildId, 8569, 1, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, 8569, 1, LEVEL_LOOKUP, roomy()).rejection())
                 .isEqualTo(GuildReject.NOT_MEMBER);
-        assertThat(econ.upgradeGuild(7569, leader, 1, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(7569, leader, 1, LEVEL_LOOKUP, roomy()).rejection())
                 .isEqualTo(GuildReject.GUILD_GONE);
-        assertThat(econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, zone -> true, roomy()).rejection())
-                .isEqualTo(GuildReject.ZONE_MERGING);
 
-        Upgraded stale = econ.upgradeGuild(guildId, officer, 2, LEVEL_LOOKUP, null, roomy()).orThrow();
+        Upgraded stale = econ.upgradeGuild(guildId, officer, 2, LEVEL_LOOKUP, roomy()).orThrow();
         assertThat(stale.changed()).as("expected_level 对不上 = 无改动").isFalse();
         assertThat(stale.staleView()).isTrue();
         assertThat(stale.newLevel()).isEqualTo(1);
         assertThat(stale.invalidation()).as("视图过期也失效缓存").isEqualTo(Invalidation.of(GuildTxOp.UPGRADE, guildId));
         assertThat(funds(db, guildId)).isEqualTo(25_000);
 
-        Upgraded res = econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, null, roomy()).orThrow();
+        Upgraded res = econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, roomy()).orThrow();
         assertThat(res.changed()).isTrue();
         assertThat(res.newLevel()).isEqualTo(2);
         assertThat(res.memberIds()).as("收件人 player_id 升序").containsExactly(leader, officer, member);
@@ -617,24 +602,24 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(funds(db, guildId)).as("扣当前等级行的 20000").isEqualTo(5_000);
         assertThat(db.queryU64("SELECT max_members FROM guild WHERE guild_id = ?", guildId)).as("新上限取下一级行").isEqualTo(35);
 
-        Upgraded again = econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, null, roomy()).orThrow();
+        Upgraded again = econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, roomy()).orThrow();
         assertThat(again.changed()).as("重复点击不能连升两级").isFalse();
         assertThat(funds(db, guildId)).isEqualTo(5_000);
-        assertThat(econ.upgradeGuild(guildId, leader, 2, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, leader, 2, LEVEL_LOOKUP, roomy()).rejection())
                 .isEqualTo(GuildReject.FUNDS_INSUFFICIENT);
         // expected_level = 0 不比对（proto 缺省，§9.1 第 13 条）
-        assertThat(econ.upgradeGuild(guildId, leader, 0, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, leader, 0, LEVEL_LOOKUP, roomy()).rejection())
                 .isEqualTo(GuildReject.FUNDS_INSUFFICIENT);
 
         db.exec("UPDATE guild SET level = ?, funds = ? WHERE guild_id = ?", 10, 9_000_000L, guildId);
-        assertThat(econ.upgradeGuild(guildId, leader, 0, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, leader, 0, LEVEL_LOOKUP, roomy()).rejection())
                 .isEqualTo(GuildReject.MAX_LEVEL);
         db.exec("UPDATE guild SET level = ? WHERE guild_id = ?", 9, guildId);
         EconomyStore.UpgradeLevels missingNext = level -> level == 10 ? null : LEVEL_LOOKUP.find(level);
-        assertThat(econ.upgradeGuild(guildId, leader, 0, missingNext, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, leader, 0, missingNext, roomy()).rejection())
                 .as("配表缺下一级行按故障处理，不默认放行").isEqualTo(GuildReject.LEVEL_CONFIG_MISSING);
         db.exec("UPDATE guild SET level = ? WHERE guild_id = ?", 11, guildId);
-        assertThat(econ.upgradeGuild(guildId, leader, 0, LEVEL_LOOKUP, null, roomy()).rejection())
+        assertThat(econ.upgradeGuild(guildId, leader, 0, LEVEL_LOOKUP, roomy()).rejection())
                 .as("当前等级行缺").isEqualTo(GuildReject.LEVEL_CONFIG_MISSING);
     }
 
@@ -648,8 +633,8 @@ class JdbcEconomyStoreMysqlTest {
             setFunds(db, guildId, 25_000);
             List<AtomicReference<Upgraded>> slots = List.of(new AtomicReference<>(), new AtomicReference<>());
             List<GuildMysqlFixture.Result> r = GuildMysqlFixture.concurrently(
-                    () -> capture(econ.upgradeGuild(guildId, leader, 1, LEVEL_LOOKUP, null, roomy()), slots.get(0)),
-                    () -> capture(econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, null, roomy()), slots.get(1)));
+                    () -> capture(econ.upgradeGuild(guildId, leader, 1, LEVEL_LOOKUP, roomy()), slots.get(0)),
+                    () -> capture(econ.upgradeGuild(guildId, officer, 1, LEVEL_LOOKUP, roomy()), slots.get(1)));
             assertThat(r).allMatch(GuildMysqlFixture.Result::ok);
             assertThat(slots.stream().filter(s -> s.get().changed()).count()).as("round %d：只有一方真的升级", round).isEqualTo(1);
             assertThat(slots).allSatisfy(s -> assertThat(s.get().newLevel()).isEqualTo(2));
@@ -812,7 +797,7 @@ class JdbcEconomyStoreMysqlTest {
         assertThat(guilds.kickMember(guildId, leader, kicked, kickAt, roomy()).isOk()).isTrue();
         assertThat(record(db, kickedDonation.opId()).getDeadlineMs()).as("被踢：截止提前到 now").isEqualTo(kickAt);
 
-        assertThat(guilds.disbandGuild(guildId, leader, disbandAt, null, roomy()).isOk()).isTrue();
+        assertThat(guilds.disbandGuild(guildId, leader, disbandAt, roomy()).isOk()).isTrue();
         assertThat(record(db, stayerDonation.opId()).getDeadlineMs()).as("解散：全体成员的捐献截止提前到 now").isEqualTo(disbandAt);
         assertThat(record(db, leaverDonation.opId()).getDeadlineMs()).as("已到期的行不会被再改").isEqualTo(leaveAt);
         assertThat(record(db, kickedDonation.opId()).getDeadlineMs()).isEqualTo(kickAt);
@@ -829,7 +814,7 @@ class JdbcEconomyStoreMysqlTest {
                 for (int period : new int[] {20261025, -2})
                     db.exec("INSERT INTO guild_activity_progress(guild_id,activity_id,period_key,progress) VALUES(?,?,?,1)",
                             guild, activity, period);
-        assertThat(guilds.disbandGuild(guildId, leader, NOW + 1, null, roomy()).isOk()).isTrue();
+        assertThat(guilds.disbandGuild(guildId, leader, NOW + 1, roomy()).isOk()).isTrue();
         assertThat(db.count("SELECT COUNT(*) FROM guild_activity_progress WHERE guild_id=?", guildId)).isZero();
         assertThat(db.count("SELECT COUNT(*) FROM guild_activity_progress WHERE guild_id=?", other)).isEqualTo(4);
         assertThat(db.count("SELECT COUNT(*) FROM guild WHERE guild_id=?", guildId)).isZero();
@@ -852,7 +837,7 @@ class JdbcEconomyStoreMysqlTest {
                 throw new SQLException("夹具在实际点删后中断解散");
             }
         });
-        assertThatThrownBy(() -> failing.disbandGuild(guildId, leader, NOW + 1, null, roomy()))
+        assertThatThrownBy(() -> failing.disbandGuild(guildId, leader, NOW + 1, roomy()))
                 .isInstanceOf(com.game.common.deadline.Deadline.DependencyException.class);
         assertThat(db.count("SELECT COUNT(*) FROM guild WHERE guild_id=?", guildId)).isEqualTo(1);
         assertThat(db.count("SELECT COUNT(*) FROM guild_member WHERE guild_id=?", guildId)).isEqualTo(2);
@@ -954,7 +939,7 @@ class JdbcEconomyStoreMysqlTest {
                 .isEqualTo(high.leaseToken());
         assertThat(econ.pendingOps(donor, DEBIT, 16, roomy())).extracting(GuildAssetOpRow::getOpId)
                 .containsExactly(opHigh, opLow);
-        assertThat(econ.opState(opHigh, roomy())).isPresent();
+        assertThat(econ.opState(new OpKey(opHigh, donor), roomy())).isPresent();
         assertThat(econ.memberContribution(guildId, donor, roomy())).contains(new EconomyStore.Contribution(1000, 970));
 
         // 退帮：候选按无符号升序逐行点改（低 id 在前）

@@ -37,7 +37,6 @@ import com.game.scene.audit.AssetAudit;
 import com.game.scene.audit.AssetAudit.Reason;
 import com.game.scene.currency.CurrencyService;
 import com.game.scene.metrics.SceneMetrics;
-import com.game.scene.player.PlayerAttributes;
 import com.game.scene.player.Wallet;
 import com.game.scene.testing.CurrencyAudit;
 import com.game.scene.testing.Contracts;
@@ -116,7 +115,7 @@ class AttributeFeatureTest {
                 service::initializeOnLoad, com.game.scene.world.PlayerSnapshots.NONE);
         handler = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS, mode,
                 List.of(new AttributeFeature(service, Contracts.REGISTRY,
-                        call -> levelEvents.add(sink.to(LINK, SESSION).size() + ":" + call.player().level()))));
+                        (w, player) -> levelEvents.add(sink.to(LINK, SESSION).size() + ":" + player.level()))));
         Scene scene = world.createScene(1);
         repo.put(new PlayerData(PLAYER, ownerEpoch, classId, 1, "", level, 0, Vec3.ORIGIN, state));
         world.onPlayerEnter(LINK, PlayerEnter.newBuilder()
@@ -192,6 +191,7 @@ class AttributeFeatureTest {
         assertThat(pushed.getDerived().getHealth()).isEqualTo(2000);
         assertThat(pushed.getDerived().getMana()).isEqualTo(2000);
         assertThat(player().level()).isEqualTo(30);
+        assertThat(repo.takeProgress().save().level()).as("立刻存一笔，不等周期存盘").isEqualTo(30);
     }
 
     @Test
@@ -222,22 +222,34 @@ class AttributeFeatureTest {
     }
 
     @Test
-    void 降级_超量分配整池清零返还_所有方案都收敛_气血只夹不补() throws Exception {
+    void 降级_超量的加点留着但整池不生效_等级回来原样恢复_各方案分别判_气血只夹不补() throws Exception {
         start();
         setLevel(30);
-        allocate(Map.of(103, 150));
+        AttributePanelInfo at30 = allocate(Map.of(103, 150));
         player().wallet().add(Wallet.GOLD, 1000);
         create("");
         switchTo(2);
         allocate(Map.of(101, 40));
 
-        AttributePanelInfo panel = setLevel(10);
+        AttributePanelInfo second = setLevel(10);
 
-        assertThat(panel.getPools(0).getTotal()).isEqualTo(50);
-        assertThat(panel.getPools(0).getRemaining()).as("方案 2 的 40 点没超 50，保留").isEqualTo(10);
-        assertThat(player().attributes().scheme(1).allocated(103)).as("方案 1 的 150 点超了，整池清零").isZero();
-        assertThat(panel.getDerived().getHealth()).isEqualTo(panel.getDerived().getMaxHealth());
-        assertThat(panel.getDerived().getMaxHealth()).isLessThan(2000);
+        assertThat(second.getPools(0).getTotal()).isEqualTo(50);
+        assertThat(second.getPools(0).getRemaining()).as("方案 2 的 40 点没超 50，照常生效").isEqualTo(10);
+        assertThat(second.getDerived().getHealth()).isEqualTo(second.getDerived().getMaxHealth());
+        assertThat(second.getDerived().getMaxHealth()).isLessThan(2000);
+
+        clock.advanceMillis(60_000);
+        AttributePanelInfo first = switchTo(1);
+        assertThat(first.getPools(0).getRemaining()).as("方案 1 的 150 点超过 50：整池不生效，也没有剩余可分").isZero();
+        assertThat(first.getDimensions(2).getAllocated()).as("面板照发存储的加点").isEqualTo(150);
+        assertThat(first.getDimensions(2).getValue()).as("只剩 10 点自然成长").isEqualTo(10);
+        assertDerived(first, 1000, 1200, 500, 400, 600, 600);
+        assertThat(allocateTip(1, Map.of(101, 1))).isEqualTo(25003);
+
+        AttributePanelInfo restored = setLevel(30);
+        assertThat(restored.getPoolsList()).isEqualTo(at30.getPoolsList());
+        assertThat(restored.getDimensionsList()).isEqualTo(at30.getDimensionsList());
+        assertDerived(restored, 2000, 2000, 3375, 1200, 1320, 1800);
     }
 
     // ------------------------------------------------------------------ 自动加点 / 加点
@@ -358,6 +370,45 @@ class AttributeFeatureTest {
         assertThat(resetTip(4)).as("宝宝池").isEqualTo(25000);
     }
 
+    @Test
+    void 不生效的池洗点免费_二级属性与当前气血不变() throws Exception {
+        start(RunMode.DEV, 1, 30, allocated(Map.of(103, 151)));
+        player().attributes().setHealth(1234);
+        AttributePanelInfo before = panel();
+        assertThat(before.getPools(0).getResetCostGold()).isZero();
+
+        ResetAttributePointsResponse response = reset(1);
+
+        assertThat(response.getErrorMessage().getId()).as("没有银两也能洗").isZero();
+        assertThat(response.getPanel().getDerived()).isEqualTo(before.getDerived());
+        assertThat(response.getPanel().getPools(0).getRemaining()).isEqualTo(150);
+        assertThat(response.getPanel().getPools(0).getResetCostGold()).isEqualTo(500);
+        assertThat(audits).isEmpty();
+    }
+
+    /** 999 是更新版本加的维度：不计入已用的话，玩家会在旧版本把这些点挪到别处，升回去就超额。 */
+    @Test
+    void 不认识的维度不生效但计入已用_不能挪到别处_洗点只清认识的_只剩它时回25014不扣费() throws Exception {
+        start(RunMode.DEV, 1, 30, allocated(Map.of(103, 50)));
+        DerivedAttributeInfo knownOnly = panel().getDerived();
+        start(RunMode.DEV, 1, 30, allocated(Map.of(103, 50, 999, 30)));
+        player().wallet().add(Wallet.GOLD, 1000);
+
+        assertThat(panel().getDerived()).isEqualTo(knownOnly);
+        assertThat(panel().getPools(0).getRemaining()).isEqualTo(70);
+        assertThat(allocateTip(1, Map.of(101, 71))).isEqualTo(25003);
+        AutoAllocateAttributePointsResponse auto = AutoAllocateAttributePointsResponse.parseFrom(call(
+                "AutoAllocateAttributePoints", AutoAllocateAttributePointsRequest.newBuilder().setPoolId(1).build())
+                .getSerializedMessage());
+        assertThat(auto.getSuggestedMap().values().stream().mapToInt(Integer::intValue).sum()).as("50 + 剩下的 70").isEqualTo(120);
+        assertThat(allocate(Map.of(101, 70)).getPools(0).getRemaining()).isZero();
+
+        assertThat(reset(1).getPanel().getPools(0).getRemaining()).as("洗完仍扣着那 30 点").isEqualTo(120);
+        assertThat(player().attributes().scheme(1).allocatedView()).containsExactly(Map.entry(999, 30L));
+        assertThat(resetTip(1)).isEqualTo(25014);
+        assertThat(player().wallet().balance(Wallet.GOLD)).as("只收了第一次的 500").isEqualTo(500);
+    }
+
     // ------------------------------------------------------------------ 方案
 
     @Test
@@ -395,6 +446,10 @@ class AttributeFeatureTest {
         assertThat(create("　​").getErrorMessage().getId()).isEqualTo(25009);
         assertThat(create("a\u0001").getErrorMessage().getId()).isEqualTo(25009);
         assertThat(create("一二三四五六七八九十一二三").getErrorMessage().getId()).isEqualTo(25009);
+        assertThat(create("官方最强套").getErrorMessage().getId()).as("底线词表").isEqualTo(25009);
+        assertThat(create("找Gm领取").getErrorMessage().getId()).as("底线词表不分大小写").isEqualTo(25009);
+        assertThat(create("<b>加粗</b>").getErrorMessage().getId()).as("富文本尖括号").isEqualTo(25009);
+        assertThat(create(" @@i18n:1").getErrorMessage().getId()).as("冒充系统文字").isEqualTo(25009);
         CreateAttributeSchemeResponse emoji = create("😀😀😀😀😀😀😀😀😀😀😀😀");
         assertThat(emoji.getErrorMessage().getId()).as("12 个码点（24 个 UTF-16 单元）").isZero();
     }
@@ -404,6 +459,7 @@ class AttributeFeatureTest {
         start();
 
         assertThat(rename(99, "　").getErrorMessage().getId()).as("名字非法先于方案不存在").isEqualTo(25009);
+        assertThat(rename(1, "官方最强套").getErrorMessage().getId()).as("改名也过底线词表").isEqualTo(25009);
         assertThat(rename(99, "攻击流").getErrorMessage().getId()).isEqualTo(25006);
         RenameAttributeSchemeResponse renamed = rename(1, "攻击流");
         assertThat(renamed.getErrorMessage().getId()).isZero();
@@ -516,7 +572,7 @@ class AttributeFeatureTest {
     }
 
     @Test
-    void 加载规整_表里删掉的维度清掉_超限存档等级压回85_超量分配收敛_不认识的字段原样带回() throws Exception {
+    void 加载与存盘都不改写加点和等级_面板按85级算_不认识的维度与宝宝维度计入已用() throws Exception {
         UnknownFieldSet future = UnknownFieldSet.newBuilder()
                 .addField(99, UnknownFieldSet.Field.newBuilder().addVarint(7).build()).build();
         AttributeState stored = AttributeState.newBuilder()
@@ -528,15 +584,17 @@ class AttributeFeatureTest {
 
         start(RunMode.DEV, 1, 200, PlayerState.newBuilder().setAttribute(stored).build());
 
-        ScenePlayer player = player();
-        assertThat(player.level()).isEqualTo(85);
-        PlayerAttributes attributes = player.attributes();
-        assertThat(attributes.scheme(1).allocatedView()).as("999 不在表里被清掉；401 在表里（宝宝维度）保留但不计入角色")
-                .containsOnlyKeys(103, 401);
-        assertThat(attributes.scheme(5).allocated(103)).as("500 > 85 级总量 425，整池清零").isZero();
         AttributePanelInfo panel = panel();
-        assertThat(panel.getPools(0).getRemaining()).isEqualTo(325);
-        assertThat(WorldTestAccess.persistentState(player).getAttribute().getUnknownFields()).isEqualTo(future);
+        assertThat(panel.getLevel()).isEqualTo(85);
+        assertThat(panel.getPools(0).getTotal()).isEqualTo(425);
+        assertThat(panel.getPools(0).getRemaining()).as("425 − 100 − 5 − 3").isEqualTo(317);
+        assertThat(panel.getDimensionsList()).extracting(AttributeDimensionInfo::getDimensionId)
+                .as("面板只列这个版本认识的角色维度").containsExactly(101, 102, 103, 104);
+
+        world.onPlayerLeave(LINK, PlayerLeave.newBuilder().setSessionId(SESSION).setPlayerId(PLAYER).setVoluntary(true).build());
+        PlayerSave save = repo.saves().getLast();
+        assertThat(save.level()).isEqualTo(200);
+        assertThat(save.state().getAttribute()).as("含超量的方案 5（500 > 425）和不认识的字段").isEqualTo(stored);
     }
 
     @Test
@@ -653,6 +711,13 @@ class AttributeFeatureTest {
     }
 
     // ------------------------------------------------------------------ 工具
+
+    /** 只有一套方案、已分配为 {@code points} 的存档。 */
+    private static PlayerState allocated(Map<Integer, Integer> points) {
+        return PlayerState.newBuilder().setAttribute(AttributeState.newBuilder()
+                .addSchemes(AttributeScheme.newBuilder().setSchemeId(1).setName("方案一").putAllAllocated(points))
+                .setActiveSchemeId(1).setNextSchemeId(2)).build();
+    }
 
     private ScenePlayer player() {
         return WorldTestAccess.player(world, LINK, SESSION);

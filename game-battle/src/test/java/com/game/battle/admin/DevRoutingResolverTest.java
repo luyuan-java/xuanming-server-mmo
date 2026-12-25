@@ -52,6 +52,18 @@ class DevRoutingResolverTest {
     }
 
     @Test
+    void 离线托管的人没有gate路由_原样保留_哪怕本人此刻在线() throws Exception {
+        BattlePlayerSnapshot hosted = player(101).toBuilder().setOfflineHosted(true)
+                .setRouting(BattleRouting.newBuilder().setSceneNodeId(4).setSceneInstanceId("scene-inst")).build();
+        Resolution<CreateBattleRequest> r = resolver.fillCreate(CreateBattleRequest.newBuilder()
+                .addPlayers(hosted).addPlayers(player(102)).build());
+
+        assertThat(r.ok()).isTrue();
+        assertThat(r.request().getPlayers(0)).isEqualTo(hosted);
+        assertThat(r.request().getPlayers(1).getRouting().getGateInstanceId()).as("同局在线的人照常补").isEqualTo("gate-inst");
+    }
+
+    @Test
     void 补不全逐人给原因_不在线_位置不是在线_scene目录没有_player为0() throws Exception {
         lookups.online(103, 1, 2, "gate-inst", 35, 6, "x");
         lookups.locations.put(103L, new HolderRead(LocationStatus.RECONNECT_LEASE, null, null));

@@ -128,6 +128,24 @@ class SceneLinkServiceTest {
         assertThat(newLink.isOpen()).isTrue();
     }
 
+    /** 同一个 gate 进程重连（基线 muduo-rpc-channel.md §22）：旧链路上已经投递、还没轮到的帧不再派发。 */
+    @Test
+    void 同一gate进程重连后_旧链路上晚到的帧不再派发() {
+        EmbeddedChannel oldLink = connect(5, "gate-a");
+        long oldLinkId = linkIds.get();
+        EmbeddedChannel newLink = connect(5, "gate-a");
+        assertThat(oldLink.isOpen()).isFalse();
+        repo.putNewPlayer(1001, 1);
+
+        service.frameReceived(oldLinkId, NodeLinkFrame.newBuilder().setPlayerEnter(PlayerEnter.newBuilder()
+                .setSessionId(11).setPlayerId(1001).setSceneId(scene.sceneId()).setOwnerEpoch(1)).build());
+        repo.completeAll();
+
+        assertThat(world.playerCount()).isZero();
+        assertThat(drain(newLink)).isEmpty();
+        assertThat(newLink.isOpen()).isTrue();
+    }
+
     @Test
     void 租约代次更低的旧gate进程_顶不掉新持有者的链路() {
         EmbeddedChannel current = connect(5, "gate-new", 8);

@@ -11,8 +11,8 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * HTTP 登录两步走的第一步（客户端契约，同 mmorpg Java Gateway）：{@code POST /api/login} 完成认证、拿 access / refresh 令牌与
  * 角色列表，然后 {@code POST /api/assign-gate} 拿 gate，连上 gate 后用 {@code Login{auth_type:"access_token"}} 完成会话绑定。
- * {@code POST /api/refresh-token} 轮换令牌（不限流：本身很轻，限流会挡掉游戏内正常续期）。异步应答，不占 Servlet 线程等 Dubbo。
- * 登录过开服限流（100 / 429，见 {@link LoginHttpService}）。
+ * {@code POST /api/refresh-token} 轮换令牌，{@code POST /api/logout} 作废这次登录的令牌。异步应答，不占 Servlet 线程等 Dubbo。
+ * 各端点过哪几道限流见 {@link LoginHttpService}。
  */
 @RestController
 @RequestMapping("/api")
@@ -35,6 +35,11 @@ public class LoginController {
     public CompletableFuture<HttpRefreshTokenResponse> refresh(@RequestBody HttpRefreshTokenRequest request,
                                                                HttpServletRequest http) {
         return service.refresh(request, ipResolver.resolve(http));
+    }
+
+    @PostMapping("/logout")
+    public CompletableFuture<HttpLogoutResponse> logout(@RequestBody HttpLogoutRequest request, HttpServletRequest http) {
+        return service.logout(request, ipResolver.resolve(http));
     }
 
     @PostMapping("/real-name")

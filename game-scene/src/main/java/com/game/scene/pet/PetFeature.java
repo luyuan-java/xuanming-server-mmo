@@ -38,6 +38,7 @@ import com.game.scene.world.DeferredReply;
 import com.game.scene.world.FreezePolicy;
 import com.game.scene.world.PlayerCall;
 import com.game.scene.world.SceneFeature;
+import com.game.scene.world.SceneMessageIds;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
 import java.util.HashSet;
@@ -219,11 +220,9 @@ public final class PetFeature implements SceneFeature {
                     logicExecutor.execute(() -> {
                         try {
                             ScenePlayer current = world.playerById(playerId);
-                            if (current == null || current.instanceId() != playerInstanceId || current.ownerEpoch() != ownerEpoch) {
-                                deferred.cancel();
-                                return;
-                            }
-                            if (finalResp == null || finalResp.getVerdict() == TextVerdict.TEXT_VERDICT_UNSPECIFIED) {
+                            // 实例已离开也要回一条：gate 每个会话一次只放一条请求，换节点时不回，后面的就全堵在它后面
+                            if (current == null || current.instanceId() != playerInstanceId || current.ownerEpoch() != ownerEpoch
+                                    || finalResp == null || finalResp.getVerdict() == TextVerdict.TEXT_VERDICT_UNSPECIFIED) {
                                 deferred.reply(RenamePetResponse.newBuilder().setErrorMessage(tip(PetService.SERVICE_UNAVAILABLE)).build());
                                 return;
                             }
@@ -273,8 +272,21 @@ public final class PetFeature implements SceneFeature {
     /**
      * 主人等级变化后的连带（GM 175 成功、推 170 之后）：全部宝宝按「升级」重算并推 184（没有宝宝也推空列表，同基线）。
      */
-    public void onOwnerLevelChanged(PlayerCall call) {
-        pets.onOwnerLevelChanged(call.player());
-        call.push(notifyPetListChanged, PetListChangedS2C.newBuilder().setPets(pets.buildList(call.player())).build());
+    public void onOwnerLevelChanged(SceneWorld world, ScenePlayer player) {
+        pets.onOwnerLevelChanged(player);
+        pushList(world, player);
+    }
+
+    /** 后台的在线玩家命令发宝宝：没有客户端请求可回列表，成功后推 184。 */
+    public PetService.Grant grantAndPush(SceneWorld world, ScenePlayer player, int petTableId) {
+        PetService.Grant grant = pets.grant(player, petTableId);
+        if (grant.tip() == 0) {
+            pushList(world, player);
+        }
+        return grant;
+    }
+
+    private void pushList(SceneWorld world, ScenePlayer player) {
+        world.sendTo(player, SceneMessageIds.push(notifyPetListChanged, PetListChangedS2C.newBuilder().setPets(pets.buildList(player)).build()));
     }
 }

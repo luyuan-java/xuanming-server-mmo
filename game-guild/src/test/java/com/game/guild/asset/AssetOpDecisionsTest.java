@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.api.asset.AssetRpc;
 import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetCurrency;
-import com.game.api.proto.AssetOpResponse;
 import com.game.api.proto.AssetOutcome;
 import com.game.api.proto.AssetStream;
 import com.game.guild.asset.AssetOpDecisions.CounterRefund;
@@ -88,11 +87,7 @@ class AssetOpDecisionsTest {
 
     @Test
     void 结果的构造与诊断数值() {
-        AssetOpResult fromScene = AssetOpResult.of(AssetOpResponse.newBuilder()
-                .setOutcome(AssetOutcome.ASSET_OUTCOME_APPLIED).setReason(27007).setDurable(true).setPartial(true).build());
-        assertThat(fromScene).isEqualTo(new AssetOpResult(AssetOutcome.ASSET_OUTCOME_APPLIED, 27007, true, true, false));
-        AssetOpResult unknownValue = AssetOpResult.of(AssetOpResponse.newBuilder().setOutcomeValue(9).build());
-        assertThat(unknownValue.outcome()).isEqualTo(AssetOutcome.UNRECOGNIZED);
+        AssetOpResult unknownValue = res(AssetOutcome.UNRECOGNIZED, 0, false);
         assertThat(unknownValue.outcomeNumber()).as("不认识的结局写 -1（列里 4294967295）").isEqualTo(-1);
         assertThat(AssetOpDecisions.decide(unknownValue, null)).isEqualTo(AssetOpAction.ALERT);
         assertThat(AssetOpResult.localNotHere()).isEqualTo(new AssetOpResult(AssetOutcome.ASSET_OUTCOME_NOT_HERE, 0, false, false, true));
@@ -236,7 +231,9 @@ class AssetOpDecisionsTest {
     @Test
     void 退款判定只此一处() {
         int period = 20_260_921;
-        for (AssetOpStatus status : List.of(AssetOpStatus.REJECTED, AssetOpStatus.ABORTED)) {
+        // 放弃与被拒、中止同口径：scene 从没动过资产，占用的都要退
+        for (AssetOpStatus status : List.of(AssetOpStatus.REJECTED, AssetOpStatus.ABORTED, AssetOpStatus.ABANDONED)) {
+            assertThat(status.refundsCounterparty()).as("%s", status).isTrue();
             assertThat(AssetOpDecisions.counterRefund(GuildAssetOpKind.GUILD_ASSET_OP_KIND_DONATE, 1, period, status))
                     .as("捐献 %s 要退次数", status)
                     .contains(new CounterRefund(GuildDailyCounterKind.GUILD_DAILY_COUNTER_KIND_DONATE, 1));
@@ -271,34 +268,32 @@ class AssetOpDecisionsTest {
         want.put(AssetOpStatus.REJECTED, GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_REJECTED);
         want.put(AssetOpStatus.ABORTED, GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED);
         want.put(AssetOpStatus.APPLIED_PARTIAL, GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL);
+        want.put(AssetOpStatus.ABANDONED, GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED);
         assertThat(want.keySet()).isEqualTo(EnumSet.allOf(AssetOpStatus.class));
         want.forEach((s, r) -> assertThat(AssetOpStatus.toRecord(s)).as("%s", s).isEqualTo(r));
         assertThat(AssetOpStatus.toRecord(null)).as("未知语义值落 UNSPECIFIED，既不能当未决也不能伪装成功")
                 .isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_UNSPECIFIED);
         // PENDING 的库值不能是 0：零值行（写坏 / 半截插入）绝不能被当成待办领走（TestPendingStatusIsNotZero）
         assertThat(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING_VALUE).isNotZero();
-        // 与客户端镜像 GuildAssetOrderStatus 逐项同值（guild.proto:229-236）
+        // 与客户端镜像 GuildAssetOrderStatus 逐项同值（guild.proto:229-236）；放弃只在库里有，客户端看到的是中止
         for (GuildAssetOpStatus s : GuildAssetOpStatus.values()) {
-            if (s != GuildAssetOpStatus.UNRECOGNIZED) {
+            if (s != GuildAssetOpStatus.UNRECOGNIZED && s != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED) {
                 assertThat(com.game.proto.guild.GuildAssetOrderStatus.forNumber(s.getNumber())).as("%s", s).isNotNull();
             }
         }
 
         for (AssetOpStatus s : AssetOpStatus.values()) {
             assertThat(s.terminal()).as("%s", s).isEqualTo(s != AssetOpStatus.PENDING);
-            assertThat(AssetOpStatus.isTerminalRecord(AssetOpStatus.toRecord(s))).as("%s", s).isEqualTo(s.terminal());
         }
-        assertThat(AssetOpStatus.isTerminalRecord(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_UNSPECIFIED)).isFalse();
-        assertThat(AssetOpStatus.isTerminalRecord(GuildAssetOpStatus.UNRECOGNIZED)).isFalse();
     }
 
     /** 名字会进指标 label 与签名规范串，写飘了告警规则就全废、验签就全失败（TestStatusAndActionNames）。 */
     @Test
     void 标签与规范串名字() {
         assertThat(List.of(AssetOpStatus.values()).stream().map(AssetOpStatus::label))
-                .containsExactly("pending", "applied", "rejected", "aborted", "applied_partial");
+                .containsExactly("pending", "applied", "rejected", "aborted", "applied_partial", "abandoned");
         assertThat(List.of(AssetOpAction.values()).stream().map(AssetOpAction::label))
-                .containsExactly("finalize", "await_durable", "retry", "alert");
+                .containsExactly("finalize", "await_durable", "retry", "offline", "alert");
         assertThat(List.of(AssetRpc.values()).stream().map(AssetRpc::wireName))
                 .containsExactly("debit", "abort_debit", "credit", "ack_receipt");
         assertThat(List.of(DeliveryOrigin.values())).containsExactly(DeliveryOrigin.SYNC, DeliveryOrigin.LOOP,
@@ -357,27 +352,12 @@ class AssetOpDecisionsTest {
         assertThat(new ManualResolution(1, AssetOpStatus.ABORTED, "ops", "").validate()).as("依据可以为空（CLI 另判非空）").isNull();
         assertThat(new ManualResolution(1, AssetOpStatus.PENDING, "ops", "r").validate()).contains("terminal");
         assertThat(new ManualResolution(1, null, "ops", "r").validate()).contains("terminal");
+        assertThat(new ManualResolution(1, AssetOpStatus.ABANDONED, "ops", "r").validate()).as("放弃只由放弃轮写").isNotNull();
         assertThat(new ManualResolution(1, AssetOpStatus.APPLIED, "", "r").validate()).contains("required");
         assertThat(new ManualResolution(1, AssetOpStatus.APPLIED, op64 + "x", "r").validate()).contains("limit 64");
         assertThat(new ManualResolution(1, AssetOpStatus.APPLIED, "ops", reason191 + "x").validate()).contains("limit 191");
         // 按码点数计：64 个表情（各占两个 UTF-16 单元）仍合法
         String emoji64 = "😀".repeat(GuildLimits.RESOLVED_BY_MAX_CHARS);
         assertThat(new ManualResolution(1, AssetOpStatus.APPLIED, emoji64, "r").validate()).isNull();
-    }
-
-    @Test
-    void 超180天待办判放弃并退还帮会计数_唤醒频道命名稳定() {
-        long created = 1_700_000_000_000L;
-        long window = AssetOpDecisions.ABANDON_PENDING_AFTER_MS;
-        assertThat(window).isEqualTo(180L * 86_400_000L);
-        assertThat(AssetOpDecisions.isAbandonedByAge(0L, created + window)).isFalse();
-        assertThat(AssetOpDecisions.isAbandonedByAge(created, created + window - 1L)).isFalse();
-        assertThat(AssetOpDecisions.isAbandonedByAge(created, created + window)).isTrue();
-        assertThat(AssetOpDecisions.abandonedStatus()).isEqualTo(AssetOpStatus.ABORTED);
-        assertThat(AssetOpDecisions.counterRefund(GuildAssetOpKind.GUILD_ASSET_OP_KIND_SHOP, 2, 20261127,
-                AssetOpDecisions.abandonedStatus()))
-                .contains(new CounterRefund(GuildDailyCounterKind.GUILD_DAILY_COUNTER_KIND_SHOP, 2));
-        assertThat(new com.game.discovery.RedisKeys(new com.game.common.GameNamespace("game")).assetOpWakeChannel())
-                .isEqualTo("game:assetop:wake");
     }
 }

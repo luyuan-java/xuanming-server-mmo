@@ -3,51 +3,56 @@ package com.game.data.recall;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.audit.proto.AssetKind;
+import com.game.audit.proto.TransactionReason;
 import com.game.data.ops.OpsException;
 import com.game.data.ops.OpsIds;
 import com.game.data.ops.OpsJobStore;
+import com.game.data.ops.OpsRequests;
 import com.game.data.ops.pb.OpsJobEventRow;
 import com.game.data.ops.pb.OpsJobEventType;
 import com.game.data.ops.pb.OpsJobKind;
+import com.game.data.ops.pb.OpsJobPlayerRow;
 import com.game.data.ops.pb.OpsJobRow;
 import com.game.data.ops.pb.OpsJobStatus;
 import com.game.data.query.TransactionLogQueryService;
+import com.game.data.rollback.RollbackWriter;
 import com.game.data.store.PersistedPlayer;
 import com.game.data.store.PersistedPlayerMapper;
 import com.game.data.store.TransactionLogEntry;
 import com.game.data.store.TransactionLogQuery;
-import com.game.player.store.state.BagItemState;
 import com.game.player.store.state.PlayerState;
-import com.google.protobuf.InvalidProtocolBufferException;
+import com.game.proto.common.base.CurrencyType;
 import java.math.BigInteger;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * 批量回收的计划与 dry-run（data-ops-spec §5.2–§5.4；对应 108 的基线可用面）。真正执行随批次 7.2c（离线编辑、去重、落库完整性闸）。
+ * 批量回收的计划（data-ops-spec §5.2–§5.4）：按条件匹配源流水，冻结成逐人的应收量与计划摘要。预览和执行走同一次匹配；
+ * 摘要覆盖筛选条件和命中的每一行，执行时对不上就说明预览之后又有变化，要重新看过。
  *
  * <ul>
- *   <li><b>只匹配获得行</b>：{@code to_player <> 0}，物品行，或货币行且 {@code currency_delta > 0}——基线把扣减行也选进来、数量记 0（H12）；</li>
- *   <li>金币（币种 0）可以作目标（基线 B2：入参校验与 QueryLog 都把 0 当「没给」）；</li>
- *   <li>指定玩家时逐人走 {@code idx_txlog_to}；全服走 {@code idx_txlog_item} / {@code idx_txlog_currency}；原因在已缩小的范围里过滤；</li>
- *   <li>同一 tx_id 只计一次；{@code recall_source} 里已有的源流水标 {@code alreadyRecalled}、不计入应回收量（7.2c 起才会有行）；</li>
- *   <li><b>截断</b>：游标扫到 {@code max-rows + 1} 行即判截断 → 422 {@code result_truncated}、零变更，作业审计照写
- *       （dry-run 也写，同基线 recall_logic.go:137-160）；不做热表 {@code COUNT(*)}；</li>
- *   <li>按玩家汇总应回收量，并按已落盘状态估算可回收量与缺口（只是估算：计划与执行之间余额会变，9.2 第 11 条）。</li>
+ *   <li><b>只匹配获得行</b>：{@code to_player <> 0} 的物品行，或 {@code currency_delta > 0} 的货币行；指定玩家时只认他收到的；</li>
+ *   <li>指定玩家时逐人走 {@code idx_txlog_to}，全服走 {@code idx_txlog_item} / {@code idx_txlog_currency}；</li>
+ *   <li>同一 tx_id 只计一次；{@code recall_source} 里已有的不再收；</li>
+ *   <li>被回档撤销的不收：东西已经不在玩家手里，再收就是扣两次。回档还原出来的数量（TX_ROLLBACK_RESTORE）也不是新获得；</li>
+ *   <li>来自兜底日志回灌的行只列出来要人工核对，不自动收：那笔存档可能从没提交过；</li>
+ *   <li>扫到 {@code max-rows + 1} 行即判截断 → 422 {@code result_truncated}、零变更，照写一条审计作业。</li>
  * </ul>
- * 只读（除截断时的一条审计作业行），线程安全。
  */
 public final class RecallPlanner {
 
@@ -57,25 +62,55 @@ public final class RecallPlanner {
     /** 估算现有量的玩家数上限（全服查询可能命中很多人）。 */
     static final int MAX_ESTIMATES = 1000;
 
-    /** 已校验的回收计划参数。 */
-    public record Plan(List<Long> players, int kind, Integer currencyType, Integer itemConfigId, long sinceMs, long untilMs,
-                       List<Integer> reasons, String reason) {
+    /** 已校验的筛选条件；玩家与原因去重并升序，同一组条件换个写法摘要不变。 */
+    public record Filter(List<Long> players, int kind, Integer currencyType, Integer itemConfigId, long sinceMs, long untilMs,
+                         List<Integer> reasons) {
 
-        public String canonical() {
+        public boolean currency() {
+            return kind == AssetKind.ASSET_CURRENCY_VALUE;
+        }
+
+        /** 币种或物品配置号。 */
+        public int assetId() {
+            return currency() ? currencyType : itemConfigId;
+        }
+
+        String canonical() {
             return "players=" + players + "\nkind=" + kind + "\ncurrencyType=" + currencyType + "\nitemConfigId="
                     + itemConfigId + "\nsinceMs=" + sinceMs + "\nuntilMs=" + untilMs + "\nreasons=" + reasons;
         }
+
+        Map<String, Object> view() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("kind", currency() ? "currency" : "item");
+            out.put("currencyType", currencyType == null ? null : Integer.toUnsignedLong(currencyType));
+            out.put("itemConfigId", itemConfigId == null ? null : Integer.toUnsignedLong(itemConfigId));
+            out.put("sinceMs", sinceMs);
+            out.put("untilMs", untilMs);
+            out.put("reasons", reasons);
+            return out;
+        }
     }
 
-    /** 计划的确定性 SHA-256 摘要（先预览后执行时校验，防执行偏离预览范围）。 */
-    public static String planDigest(Plan plan) {
-        try {
-            byte[] hash = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(plan.canonical().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            return java.util.HexFormat.of().formatHex(hash);
-        } catch (java.security.NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException(impossible);
-        }
+    /** 一行要收回的源流水。 */
+    public record Source(long txId, long timeMs, long itemUuid, long quantity) {
+    }
+
+    /** 一名玩家的应收量，以及它来自哪几行流水（时间升序）。 */
+    public record PlayerDue(long playerId, long amount, List<Source> sources) {
+    }
+
+    /**
+     * 冻结的计划。
+     *
+     * @param matched         命中的全部源流水（时间、流水号升序）
+     * @param alreadyRecalled 其中已经收过的 tx_id
+     * @param undone          其中被回档撤销了的 tx_id
+     * @param needsReview     其中要人工核对、不自动收的 tx_id
+     * @param dues            要收的，按玩家号升序
+     */
+    public record Plan(Filter filter, List<TransactionLogEntry> matched, Set<Long> alreadyRecalled, Set<Long> undone,
+                       Set<Long> needsReview, List<PlayerDue> dues, String digest) {
     }
 
     private final TransactionLogQueryService txlog;
@@ -102,14 +137,13 @@ public final class RecallPlanner {
     }
 
     /**
-     * 校验请求、组成计划（§5.2 的筛选规则）。
+     * 校验筛选条件（§5.2）。
      *
      * @param txlogRetention 流水保留期（0 = 永久）：{@code sinceMs} 不得早于「现在 − 保留期」，已清掉的流水会让集合不完整
      * @param maxWindow      不指定玩家（全服）时的时间窗上限
      */
-    public static Plan plan(List<Long> playerIds, String kind, Long currencyType, Long itemConfigId, Long sinceMs,
-                            Long untilMs, List<Integer> reasons, String reason, long nowMs, Duration txlogRetention,
-                            Duration maxWindow) {
+    public static Filter filter(List<Long> playerIds, String kind, Long currencyType, Long itemConfigId, Long sinceMs,
+                                Long untilMs, List<Integer> reasons, long nowMs, Duration txlogRetention, Duration maxWindow) {
         int k = switch (kind == null ? "" : kind) {
             case "currency" -> AssetKind.ASSET_CURRENCY_VALUE;
             case "item" -> AssetKind.ASSET_ITEM_VALUE;
@@ -122,6 +156,9 @@ public final class RecallPlanner {
                 throw OpsException.badRequest("kind=currency 时 currencyType 必填（0 = 金币，有效）、不能给 itemConfigId");
             }
             ct = u32("currencyType", currencyType);
+            if (CurrencyType.forNumber(ct) == null) {
+                throw OpsException.badRequest("unknown currencyType: " + currencyType);
+            }
         } else {
             if (itemConfigId == null || itemConfigId == 0 || currencyType != null) {
                 throw OpsException.badRequest("kind=item 时 itemConfigId 必填且非 0、不能给 currencyType");
@@ -134,7 +171,8 @@ public final class RecallPlanner {
         if (!txlogRetention.isZero() && sinceMs < nowMs - txlogRetention.toMillis()) {
             throw OpsException.badRequest("sinceMs 早于流水保留期（" + txlogRetention + "）：已清掉的流水会让回收集合不完整");
         }
-        List<Long> distinct = new ArrayList<>(new LinkedHashSet<>(playerIds == null ? List.of() : playerIds));
+        List<Long> distinct = (playerIds == null ? List.<Long>of() : playerIds).stream().distinct()
+                .sorted(Long::compareUnsigned).toList();
         if (distinct.size() > MAX_PLAYERS) {
             throw OpsException.badRequest("players 至多 " + MAX_PLAYERS + " 个");
         }
@@ -145,11 +183,11 @@ public final class RecallPlanner {
         if (distinct.isEmpty() && TransactionLogQueryService.windowExceeds(sinceMs, untilMs, maxWindow)) {
             throw OpsException.badRequest("不指定玩家（全服）时时间窗不超过 " + maxWindow.toHours() + " 小时");
         }
-        List<Integer> rs = new ArrayList<>(new LinkedHashSet<>(reasons == null ? List.of() : reasons));
+        List<Integer> rs = reasons == null ? List.of() : reasons;
         if (rs.stream().anyMatch(r -> r == null || r <= 0)) {
             throw OpsException.badRequest("reasons 里的原因必须是正整数");
         }
-        return new Plan(List.copyOf(distinct), k, ct, ic, sinceMs, untilMs, List.copyOf(rs), reason);
+        return new Filter(distinct, k, ct, ic, sinceMs, untilMs, rs.stream().distinct().sorted().toList());
     }
 
     private static int u32(String name, long value) {
@@ -159,59 +197,136 @@ public final class RecallPlanner {
         return (int) value;
     }
 
-    /** dry-run：逐行列出匹配的源流水、按玩家汇总应回收 / 可回收 / 缺口。截断时 422（并写一条审计作业）。 */
-    public Map<String, Object> dryRun(Plan plan, String operator) {
-        TransactionLogQuery base = TransactionLogQuery.builder()
-                .kind(plan.kind())
-                .currencyType(plan.currencyType())
-                .itemConfigId(plan.itemConfigId())
-                .acquisitionsOnly(true)
-                .reasons(plan.reasons())
-                .window(plan.sinceMs(), plan.untilMs())
-                .build();
-        Map<Long, TransactionLogEntry> matched = new LinkedHashMap<>();
-        if (plan.players().isEmpty()) {
-            txlog.scan(base, maxRows).forEach(e -> matched.putIfAbsent(e.getTxId(), e));
-        } else {
-            for (long player : plan.players()) {
-                int budget = maxRows - matched.size();
-                for (TransactionLogEntry e : txlog.scan(base.toBuilder().toPlayer(player).build(), budget)) {
-                    matched.putIfAbsent(e.getTxId(), e);
-                }
-                if (matched.size() > maxRows) {
-                    break;
-                }
-            }
-        }
+    /** 匹配源流水并冻结成计划。命中太多时 422（并写一条审计作业）。 */
+    public Plan match(Filter filter, String operator, String reason) {
+        List<TransactionLogEntry> matched = scan(filter);
         if (matched.size() > maxRows) {
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("truncated", true);
             details.put("maxRows", maxRows);
-            OptionalLong jobId = auditTruncated(plan, operator);
+            OptionalLong jobId = auditTruncated(filter, operator, reason);
             details.put("audited", jobId.isPresent());
             jobId.ifPresent(id -> details.put("jobId", Long.toUnsignedString(id)));
             throw new OpsException(HttpStatus.UNPROCESSABLE_ENTITY, OpsException.RESULT_TRUNCATED,
                     "匹配的源流水超过 " + maxRows + " 行：缩小时间窗或指定玩家后重试（零变更）", details, null);
         }
+        // 截断按扫到的行数判，所以还原行在判过之后才去掉；它们不是新获得，当初的获得行还在
+        matched.removeIf(e -> e.getReason() == TransactionReason.TX_ROLLBACK_RESTORE_VALUE);
+        List<Long> txIds = matched.stream().map(TransactionLogEntry::getTxId).toList();
+        Set<Long> recalled = jobs.recalledAmong(txIds);
+        Set<Long> undone = undoneAmong(matched);
+        Set<Long> review = jobs.replayedAmong(txIds);
+
+        Map<Long, List<Source>> byPlayer = new TreeMap<>(Long::compareUnsigned);
+        StringBuilder text = new StringBuilder(filter.canonical());
+        for (TransactionLogEntry e : matched) {
+            long quantity = quantity(filter, e);
+            if (recalled.contains(e.getTxId()) || undone.contains(e.getTxId()) || quantity == 0) {
+                continue;
+            }
+            boolean reviewed = review.contains(e.getTxId());
+            text.append(reviewed ? "\nreview=" : "\nrow=").append(Long.toUnsignedString(e.getTxId())).append(',')
+                    .append(Long.toUnsignedString(e.getToPlayer())).append(',').append(Long.toUnsignedString(e.getItemUuid()))
+                    .append(',').append(quantity);
+            if (!reviewed) {
+                byPlayer.computeIfAbsent(e.getToPlayer(), player -> new ArrayList<>())
+                        .add(new Source(e.getTxId(), e.getTimeMs(), e.getItemUuid(), quantity));
+            }
+        }
+        List<PlayerDue> dues = new ArrayList<>();
+        byPlayer.forEach((player, sources) -> dues.add(new PlayerDue(player, total(player, sources), List.copyOf(sources))));
+        return new Plan(filter, matched, recalled, undone, review, List.copyOf(dues),
+                OpsRequests.requestHash("POST", RecallService.PATH, text.toString()));
+    }
+
+    private Set<Long> undoneAmong(List<TransactionLogEntry> matched) {
+        Map<Long, List<OpsJobPlayerRow>> restores = assetRestores(jobs,
+                matched.stream().map(TransactionLogEntry::getToPlayer).distinct().toList());
+        Set<Long> out = new HashSet<>();
+        for (TransactionLogEntry e : matched) {
+            if (undone(restores.getOrDefault(e.getToPlayer(), List.of()), e.getTimeMs())) {
+                out.add(e.getTxId());
+            }
+        }
+        return out;
+    }
+
+    /** 这些玩家连资产一起还原过的回档：玩家号 → 明细，写回时刻从新到旧。 */
+    static Map<Long, List<OpsJobPlayerRow>> assetRestores(OpsJobStore jobs, Collection<Long> players) {
+        return jobs.playerHistory(players).stream()
+                .filter(row -> row.getRestoresAssets() && RollbackWriter.RESTORED.equals(row.getOutcome()))
+                .sorted(Comparator.comparingLong(OpsJobPlayerRow::getWrittenMs).reversed())
+                .collect(Collectors.groupingBy(OpsJobPlayerRow::getPlayerId));
+    }
+
+    /**
+     * {@code timeMs} 的获得是不是被回档撤销了。从现在往回走，遇到一次回档就跳到它所用快照的时刻，被跳过的那段获得都不在手里；
+     * 写回时刻落在被跳过那段里的回档自己也作废（拿 PRE_ROLLBACK 快照撤销一次回档就是这样），那时的获得又回来了。
+     *
+     * @param restores {@link #assetRestores} 里这名玩家的那一份
+     */
+    static boolean undone(List<OpsJobPlayerRow> restores, long timeMs) {
+        long reached = Long.MAX_VALUE;
+        for (OpsJobPlayerRow restore : restores) {
+            if (restore.getWrittenMs() > reached) {
+                continue;
+            }
+            if (timeMs > restore.getWrittenMs()) {
+                return false;
+            }
+            if (timeMs > restore.getPlannedSnapshotMs()) {
+                return true;
+            }
+            reached = restore.getPlannedSnapshotMs();
+        }
+        return false;
+    }
+
+    /** 命中的获得行，按 tx_id 去重、时间升序；多于 {@code maxRows} 行 = 截断。 */
+    private List<TransactionLogEntry> scan(Filter filter) {
+        TransactionLogQuery base = TransactionLogQuery.builder()
+                .kind(filter.kind())
+                .currencyType(filter.currencyType())
+                .itemConfigId(filter.itemConfigId())
+                .acquisitionsOnly(true)
+                .reasons(filter.reasons())
+                .window(filter.sinceMs(), filter.untilMs())
+                .build();
+        Map<Long, TransactionLogEntry> matched = new LinkedHashMap<>();
+        if (filter.players().isEmpty()) {
+            txlog.scan(base, maxRows).forEach(e -> matched.putIfAbsent(e.getTxId(), e));
+        }
+        for (long player : filter.players()) {
+            for (TransactionLogEntry e : txlog.scan(base.toBuilder().toPlayer(player).build(), maxRows - matched.size())) {
+                matched.putIfAbsent(e.getTxId(), e);
+            }
+            if (matched.size() > maxRows) {
+                break;
+            }
+        }
         List<TransactionLogEntry> rows = new ArrayList<>(matched.values());
         rows.sort(TransactionLogQueryService.ORDER);
-        Set<Long> recalled = rows.isEmpty() ? Set.of() : jobs.recalledAmong(matched.keySet());
+        return rows;
+    }
 
-        Map<Long, BigInteger> owed = new TreeMap<>(Long::compareUnsigned);
-        Set<String> seenCorrelations = new java.util.HashSet<>();
-        int deduplicatedCorrelations = 0;
-        List<Map<String, Object>> rowViews = new ArrayList<>();
-        for (TransactionLogEntry e : rows) {
-            BigInteger qty = quantity(plan, e);
-            boolean already = recalled.contains(e.getTxId());
-            boolean duplicateCorrelation = false;
-            if (e.getCorrelationId() != 0L) {
-                String corrKey = Long.toUnsignedString(e.getToPlayer()) + ":" + Long.toUnsignedString(e.getCorrelationId());
-                if (!seenCorrelations.add(corrKey)) {
-                    duplicateCorrelation = true;
-                    deduplicatedCorrelations++;
-                }
-            }
+    private static long total(long player, List<Source> sources) {
+        try {
+            return sources.stream().mapToLong(Source::quantity).reduce(0, Math::addExact);
+        } catch (ArithmeticException e) {
+            throw new OpsException(HttpStatus.UNPROCESSABLE_ENTITY, OpsException.PLAN_TOO_LARGE,
+                    "owed amount exceeds int64 for player " + Long.toUnsignedString(player));
+        }
+    }
+
+    /** 一行源流水的应收量：物品 = 数量，货币 = 正的 delta（扣减行不会被选中）。 */
+    private static long quantity(Filter filter, TransactionLogEntry e) {
+        return filter.currency() ? Math.max(0, e.getCurrencyDelta()) : Integer.toUnsignedLong(e.getItemQuantity());
+    }
+
+    /** 预览：逐行列出命中的源流水，按玩家列应收量，并按已落盘的存档试算能收回多少。 */
+    public Map<String, Object> preview(Plan plan, boolean stackable) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (TransactionLogEntry e : plan.matched()) {
             Map<String, Object> v = new LinkedHashMap<>();
             v.put("txId", Long.toUnsignedString(e.getTxId()));
             v.put("player", Long.toUnsignedString(e.getToPlayer()));
@@ -221,139 +336,82 @@ public final class RecallPlanner {
             v.put("itemUuid", Long.toUnsignedString(e.getItemUuid()));
             v.put("itemConfigId", Integer.toUnsignedLong(e.getItemConfigId()));
             v.put("currencyType", Integer.toUnsignedLong(e.getCurrencyType()));
-            v.put("quantity", qty.toString());
-            v.put("alreadyRecalled", already);
-            v.put("duplicateCorrelation", duplicateCorrelation);
-            rowViews.add(v);
-            if (!already && !duplicateCorrelation) {
-                owed.merge(e.getToPlayer(), qty, BigInteger::add);
-            }
+            v.put("quantity", Long.toString(quantity(plan.filter(), e)));
+            v.put("alreadyRecalled", plan.alreadyRecalled().contains(e.getTxId()));
+            v.put("undoneByRollback", plan.undone().contains(e.getTxId()));
+            v.put("needsReview", plan.needsReview().contains(e.getTxId()));
+            rows.add(v);
         }
         List<Map<String, Object>> perPlayer = new ArrayList<>();
-        BigInteger totalOwed = BigInteger.ZERO;
-        BigInteger totalShortfall = BigInteger.ZERO;
-        int estimated = 0;
-        for (Map.Entry<Long, BigInteger> o : owed.entrySet()) {
+        BigInteger owed = BigInteger.ZERO;
+        BigInteger shortfall = BigInteger.ZERO;
+        for (PlayerDue due : plan.dues()) {
+            owed = owed.add(BigInteger.valueOf(due.amount()));
             Map<String, Object> v = new LinkedHashMap<>();
-            v.put("player", Long.toUnsignedString(o.getKey()));
-            v.put("owed", o.getValue().toString());
-            totalOwed = totalOwed.add(o.getValue());
-            if (estimated < MAX_ESTIMATES) {
-                estimated++;
-                Holding held = holding(plan, o.getKey());
-                v.put("held", held.amount() == null ? null : held.amount().toString());
-                if (held.note() != null) {
-                    v.put("heldNote", held.note());
-                }
-                if (held.amount() != null) {
-                    BigInteger recoverable = o.getValue().min(held.amount());
-                    BigInteger shortfall = o.getValue().subtract(recoverable);
-                    v.put("recoverable", recoverable.toString());
-                    v.put("shortfall", shortfall.toString());
-                    totalShortfall = totalShortfall.add(shortfall);
-                }
+            v.put("player", Long.toUnsignedString(due.playerId()));
+            v.put("owed", Long.toString(due.amount()));
+            if (perPlayer.size() < MAX_ESTIMATES) {
+                shortfall = shortfall.add(BigInteger.valueOf(estimate(plan.filter(), stackable, due, v)));
             }
             perPlayer.add(v);
         }
+        Map<String, Object> totals = new LinkedHashMap<>();
+        totals.put("rows", rows.size());
+        totals.put("alreadyRecalled", plan.alreadyRecalled().size());
+        totals.put("undoneByRollback", plan.undone().size());
+        totals.put("needsReview", plan.needsReview().size());
+        totals.put("players", perPlayer.size());
+        totals.put("owed", owed.toString());
+        totals.put("estimatedShortfall", shortfall.toString());
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("dryRun", true);
-        out.put("planDigest", planDigest(plan));
-        out.put("kind", plan.kind() == AssetKind.ASSET_CURRENCY_VALUE ? "currency" : "item");
-        out.put("currencyType", plan.currencyType() == null ? null : Integer.toUnsignedLong(plan.currencyType()));
-        out.put("itemConfigId", plan.itemConfigId() == null ? null : Integer.toUnsignedLong(plan.itemConfigId()));
-        out.put("sinceMs", plan.sinceMs());
-        out.put("untilMs", plan.untilMs());
-        out.put("reasons", plan.reasons());
-        out.put("rows", rowViews);
+        out.put("planDigest", plan.digest());
+        out.putAll(plan.filter().view());
+        out.put("rows", rows);
         out.put("players", perPlayer);
-        Map<String, Object> totals = new LinkedHashMap<>();
-        totals.put("rows", rowViews.size());
-        totals.put("alreadyRecalled", recalled.size());
-        totals.put("deduplicatedCorrelations", deduplicatedCorrelations);
-        totals.put("players", owed.size());
-        totals.put("owed", totalOwed.toString());
-        totals.put("estimatedShortfall", totalShortfall.toString());
         out.put("totals", totals);
-        out.put("estimateTruncated", owed.size() > MAX_ESTIMATES);
+        out.put("estimateTruncated", perPlayer.size() > MAX_ESTIMATES);
         out.put("truncated", false);
-        // 落库完整性闸（Kafka 消费组位点 vs untilMs）随执行一起在 7.2c 做；dry-run 现在不检查，照实声明
-        out.put("ingestComplete", null);
-        out.put("ingestCheck", "not_checked");
-        out.put("fallbackCaveat", "流水在生产端是尽力而为的：没被 Kafka 确认的行在 scene 的兜底日志 game.audit.fallback 里，"
-                + "没回灌（AuditFallbackReplay）之前不在库里，这里也就匹配不到");
-        out.put("estimateCaveat", "可回收量按已落盘状态估算；计划与执行之间余额会变，执行以作业内的实时读为准");
+        out.put("fallbackCaveat", "没能随存档落库的流水只在 scene 的兜底日志 game.audit.fallback 里；回灌之后会列在这里并标 needsReview，不自动收");
+        out.put("estimateCaveat", "可收回量按已落盘的存档试算；执行时以夺到归属之后读到的为准");
         return out;
     }
 
-    /** 一行源流水的应回收量：物品 = 数量，货币 = 正的 delta（扣减行不会被选中）。 */
-    private static BigInteger quantity(Plan plan, TransactionLogEntry e) {
-        if (plan.kind() == AssetKind.ASSET_ITEM_VALUE) {
-            return BigInteger.valueOf(Integer.toUnsignedLong(e.getItemQuantity()));
-        }
-        return BigInteger.valueOf(Math.max(0, e.getCurrencyDelta()));
-    }
-
-    /**
-     * 同指令自动回收四条件判定（第一轮审计 §4 第 7 条下游）：
-     * 只有同时满足「发放流收据唯一、已应用、非部分发放、几条流水能还原为同一次发放」才允许自动扣减，其余一律转人工复核。
-     */
-    public record AutoRecallEvidence(boolean uniqueStreamReceipt, boolean applied, boolean partial, boolean reconstructsSingleGrant) {
-    }
-
-    public static boolean autoRecallEligible(AutoRecallEvidence evidence) {
-        return evidence != null
-                && evidence.uniqueStreamReceipt()
-                && evidence.applied()
-                && !evidence.partial()
-                && evidence.reconstructsSingleGrant();
-    }
-
-    record Holding(BigInteger amount, String note) {
-    }
-
-    /** 已落盘状态里的现有量：货币余额，或该配置所有实例的堆叠数之和（四个包都算）。 */
-    private Holding holding(Plan plan, long playerId) {
-        PersistedPlayer p = players.find(playerId);
-        if (p == null) {
-            return new Holding(BigInteger.ZERO, "player_not_found");
-        }
-        PlayerState state;
-        try {
-            state = PlayerState.parseFrom(p.stateBytes());
-        } catch (InvalidProtocolBufferException e) {
-            return new Holding(null, "state_invalid");
-        }
-        if (plan.kind() == AssetKind.ASSET_CURRENCY_VALUE) {
-            // 币种是 uint32：≥ 2^31 的值放进 int 是负数，按无符号与下标上界比较（否则负下标越界、整个 dry-run 500）
-            int type = plan.currencyType();
-            long balance = Integer.compareUnsigned(type, state.getCurrency().getBalancesCount()) < 0
-                    ? state.getCurrency().getBalances(type) : 0;
-            return new Holding(new BigInteger(Long.toUnsignedString(balance)), null);
-        }
-        long sum = 0;
-        for (BagItemState item : state.getBag().getItemsList()) {
-            if (item.getConfigId() == plan.itemConfigId()) {
-                sum += Integer.toUnsignedLong(item.getStackSize());
+    /** 把试算结果写进 {@code view}，返回缺口；算不出来的写明原因、缺口按 0 计。 */
+    private long estimate(Filter filter, boolean stackable, PlayerDue due, Map<String, Object> view) {
+        PersistedPlayer player = players.find(due.playerId());
+        PlayerState state = player == null ? null : RecallWriter.stateOf(player);
+        String note = player == null ? RecallJob.PLAYER_NOT_FOUND : RecallWriter.STATE_INVALID;
+        if (state != null) {
+            RecallDeduction.Result r = RecallDeduction.of(filter, stackable, due, state, null, clock.millis() / 1000);
+            if (r.refusal() == null) {
+                long shortfall = due.amount() - r.taken();
+                view.put("recoverable", Long.toString(r.taken()));
+                view.put("shortfall", Long.toString(shortfall));
+                return shortfall;
             }
+            note = r.refusal();
         }
-        return new Holding(BigInteger.valueOf(sum), null);
+        view.put("note", note);
+        return 0;
     }
 
     /**
      * 截断的审计：一条 REJECTED 作业（result_truncated）+ RESULT 事件，同一事务。号源无效或写失败只记日志、返回空——
      * 截断本身照样 422 零变更，审计行是附带的。
      */
-    private OptionalLong auditTruncated(Plan plan, String operator) {
+    private OptionalLong auditTruncated(Filter filter, String operator, String reason) {
         OptionalLong jobId = ids.tryNext();
         long now = clock.millis();
         if (jobId.isEmpty()) {
-            audit.error("[Recall] dry-run 截断，但号源无效、没写审计作业 operator={} kind={} window=[{},{})", operator,
-                    plan.kind(), plan.sinceMs(), plan.untilMs());
+            audit.error("recall match truncated, audit job not written because no id is available operator={} kind={} window=[{},{})",
+                    operator, filter.kind(), filter.sinceMs(), filter.untilMs());
             return OptionalLong.empty();
         }
         long id = jobId.getAsLong();
         try {
-            String request = json.writeValueAsString(Map.of("dryRun", true, "plan", plan.canonical()));
+            String request = json.writeValueAsString(Map.of("filter", filter.canonical()));
             String payload = json.writeValueAsString(Map.of("truncated", true, "maxRows", maxRows));
             tx.executeWithoutResult(status -> {
                 jobs.insertJob(OpsJobRow.newBuilder()
@@ -362,11 +420,11 @@ public final class RecallPlanner {
                         .setKind(OpsJobKind.OPS_JOB_RECALL)
                         .setStatus(OpsJobStatus.OPS_JOB_REJECTED)
                         .setRequestJson(request)
-                        .setRequestHash(com.game.data.ops.OpsRequests.requestHash("POST", "/admin/recalls", plan.canonical()))
+                        .setRequestHash(OpsRequests.requestHash("POST", RecallService.PATH, filter.canonical()))
                         .setOperator(operator)
-                        .setReason(plan.reason() == null ? "" : plan.reason())
+                        .setReason(reason)
                         .setResultCode(OpsException.RESULT_TRUNCATED)
-                        .setPlayersPlanned(plan.players().size())
+                        .setPlayersPlanned(filter.players().size())
                         .setRunner(runner)
                         .setCreatedMs(now)
                         .setStartedMs(now)
@@ -382,11 +440,11 @@ public final class RecallPlanner {
                         .build());
             });
         } catch (JsonProcessingException | RuntimeException e) {
-            audit.error("[Recall] dry-run 截断的审计作业写入失败 job={}：{}", Long.toUnsignedString(id), e.toString());
+            audit.error("recall match truncated, audit job write failed job={} cause={}", Long.toUnsignedString(id), e.toString());
             return OptionalLong.empty();
         }
-        audit.warn("[Recall] dry-run 截断 job={} operator={} kind={} window=[{},{}) maxRows={}", Long.toUnsignedString(id),
-                operator, plan.kind(), plan.sinceMs(), plan.untilMs(), maxRows);
+        audit.warn("recall match truncated job={} operator={} kind={} window=[{},{}) max_rows={}", Long.toUnsignedString(id),
+                operator, filter.kind(), filter.sinceMs(), filter.untilMs(), maxRows);
         return jobId;
     }
 }

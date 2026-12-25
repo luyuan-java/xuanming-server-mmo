@@ -83,7 +83,7 @@ public interface PlayerSnapshotMapper {
     PlayerSnapshotEntry findById(@Param("id") long snapshotId);
 
     /**
-     * 某玩家在 {@code atMs}（含）之前、原因在白名单里的最近一份快照的元数据；同毫秒并列取号大的（雪花时间序）。没有为 null。
+     * 某玩家在 {@code atMs}（含）之前、原因在白名单里的最近一份快照的元数据；同毫秒并列取号大的（只为结果确定，号的大小不代表先后）。没有为 null。
      * 白名单由调用方给（按时刻选源的缺省白名单不含安全快照，见 SnapshotCauses.POINT_IN_TIME_SOURCES）。
      */
     @ResultMap("playerSnapshot")
@@ -123,21 +123,10 @@ public interface PlayerSnapshotMapper {
                                            @Param("desc") boolean desc, @Param("limit") int limit);
 
     /**
-     * 保留期清理：删一批「内容时刻与拍摄时刻都早于 {@code before}」、原因在 {@code causes} 里的快照。
+     * 保留期清理：删一个桶里「内容时刻与拍摄时刻都早于 {@code before}」、原因在 {@code causes} 里的一批快照（多副本分桶互斥清理）。
      * 多判一个 {@code ingested_at}：game-data 直写的快照内容时刻可能远早于拍摄时刻（玩家很久没上线），只看 time_ms 会把刚拍的删掉；
-     * 而拍摄时刻总不早于内容时刻，所以 time_ms 上的范围条件照样能走 {@code idx_snapshot_time} 缩小扫描。
+     * 而拍摄时刻总不早于内容时刻，所以 time_ms 上的范围条件照样能走 {@code idx_snapshot_time(shard, time_ms)} 缩小扫描。
      */
-    @Delete("""
-            <script>
-            DELETE FROM player_snapshot
-             WHERE time_ms &lt; #{before} AND ingested_at &lt; #{before} AND cause IN
-             <foreach collection="causes" item="c" open="(" separator="," close=")">#{c}</foreach>
-             LIMIT #{limit}
-            </script>""")
-    int deleteOlderThan(@Param("before") long before, @Param("causes") Collection<Integer> causes,
-                        @Param("limit") int limit);
-
-    /** 按分桶删一批过期快照（走 idx_snapshot_time(shard, time_ms)，多副本分桶互斥清理）。 */
     @Delete("""
             <script>
             DELETE FROM player_snapshot
@@ -147,4 +136,15 @@ public interface PlayerSnapshotMapper {
             </script>""")
     int deleteOlderThanInShard(@Param("shard") int shard, @Param("before") long before,
                                @Param("causes") Collection<Integer> causes, @Param("limit") int limit);
+
+    /** 一个桶里还留着的最老一条过期快照的内容时刻（条件与上面的删除相同）；没有为 null。 */
+    @Select("""
+            <script>
+            SELECT time_ms FROM player_snapshot
+             WHERE shard = #{shard} AND time_ms &lt; #{before} AND ingested_at &lt; #{before} AND cause IN
+             <foreach collection="causes" item="c" open="(" separator="," close=")">#{c}</foreach>
+             ORDER BY time_ms LIMIT 1
+            </script>""")
+    Long oldestExpiredInShard(@Param("shard") int shard, @Param("before") long before,
+                              @Param("causes") Collection<Integer> causes);
 }

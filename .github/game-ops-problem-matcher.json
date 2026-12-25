@@ -1,0 +1,14 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "game-ops",
+      "severity": "error",
+      "pattern": [
+        {
+          "regexp": "^ERROR (.+)$",
+          "message": 1
+        }
+      ]
+    }
+  ]
+}

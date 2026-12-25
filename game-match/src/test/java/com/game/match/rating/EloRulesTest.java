@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
-import com.game.match.MatchProperties;
 import com.game.match.rating.EloRules.Ignore;
 import com.game.match.rating.EloRules.Settlement;
 import com.game.match.rating.EloRules.Verdict;
@@ -128,23 +127,14 @@ class EloRulesTest {
     }
 
     @Test
-    void 阈值按副本覆盖_覆盖值为0视为没配_总阈值为0关闭判定() {
-        MatchProperties.Rating configured = new MatchProperties.Rating(null, null, 30, Map.of(7, 300, 8, 0), null);
-        MatchProperties.Rating disabled = new MatchProperties.Rating(null, null, 0, Map.of(), null);
+    void 回合上限按副本取() {
+        IntUnaryOperator limits = configId -> configId == 7 ? 300 : 30;
         BattleResultEvent.Builder thirtyRounds = event(MatchModes.ONE_V_ONE, B_WIN, List.of(1L), List.of(2L)).setTotalRounds(30);
 
-        assertThat(scored(thirtyRounds.clone().setBattleConfigId(0), configured::drawRoundCapFor).roundCapDraw()).isTrue();
-        assertThat(scored(thirtyRounds.clone().setBattleConfigId(7), configured::drawRoundCapFor).roundCapDraw())
-                .as("副本 7 的阈值是 300：30 回合不算打满").isFalse();
-        assertThat(scored(thirtyRounds.clone().setBattleConfigId(7).setTotalRounds(300), configured::drawRoundCapFor).roundCapDraw()).isTrue();
-        assertThat(scored(thirtyRounds.clone().setBattleConfigId(8), configured::drawRoundCapFor).roundCapDraw())
-                .as("覆盖值 0 = 没配，回到总阈值 30").isTrue();
-        assertThat(scored(thirtyRounds.clone().setBattleConfigId(-1), configured::drawRoundCapFor).roundCapDraw())
-                .as("≥ 2^31 的副本号没有覆盖，按总阈值").isTrue();
-
-        Verdict.Scored off = scored(thirtyRounds.clone(), disabled::drawRoundCapFor);
-        assertThat(off.roundCapDraw()).as("阈值 0 = 关闭这条判定").isFalse();
-        assertThat(off.scoreA()).isEqualTo(0.0);
+        assertThat(scored(thirtyRounds.clone().setBattleConfigId(0), limits).roundCapDraw()).isTrue();
+        assertThat(scored(thirtyRounds.clone().setBattleConfigId(7), limits).roundCapDraw())
+                .as("副本 7 的上限是 300：30 回合不算打满").isFalse();
+        assertThat(scored(thirtyRounds.clone().setBattleConfigId(7).setTotalRounds(300), limits).roundCapDraw()).isTrue();
     }
 
     @Test

@@ -7,23 +7,20 @@ import com.game.data.ops.OpsJobRunner.JobBody;
 import com.game.data.ops.OpsJobRunner.JobResult;
 import com.game.data.ops.OpsJobService;
 import com.game.data.ops.OpsRequests;
+import com.game.data.ops.ZoneScope;
 import com.game.data.ops.pb.OpsJobKind;
 import com.game.data.ops.pb.OpsJobStatus;
 import com.game.data.store.PersistedPlayer;
 import com.game.data.store.PersistedPlayerMapper;
 import com.game.data.store.PlayerBrief;
 import com.game.data.store.PlayerSnapshotMapper;
-import com.game.gateway.store.GatewayStore;
-import com.game.gateway.store.ZoneRow;
 import java.time.Clock;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
-import org.springframework.http.HttpStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -69,12 +66,12 @@ public final class ZoneSnapshotService {
     private final PlayerSnapshotMapper snapshots;
     private final OpsIds ids;
     private final OpsJobService jobs;
-    private final GatewayStore zones;
+    private final ZoneScope zones;
     private final TransactionTemplate tx;
     private final Clock clock;
 
     public ZoneSnapshotService(PersistedPlayerMapper players, PlayerSnapshotMapper snapshots, OpsIds ids,
-                               OpsJobService jobs, GatewayStore zones, TransactionTemplate tx, Clock clock) {
+                               OpsJobService jobs, ZoneScope zones, TransactionTemplate tx, Clock clock) {
         this.players = players;
         this.snapshots = snapshots;
         this.ids = ids;
@@ -109,22 +106,15 @@ public final class ZoneSnapshotService {
         if (replay.isPresent()) {
             return replay.get();
         }
-        List<Integer> target = new ArrayList<>(requested);
-        if (all) {
-            target = zones.zones().stream().map(ZoneRow::zoneId).sorted(Integer::compareUnsigned).toList();
-            if (target.isEmpty()) {
-                throw new OpsException(HttpStatus.NOT_FOUND, OpsException.ZONE_NOT_FOUND, "区服目录是空的");
-            }
-        }
+        List<Integer> target = all ? zones.all() : List.copyOf(requested);
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("zones", target.stream().map(Integer::toUnsignedLong).toList());
         request.put("allZones", all);
         request.put("note", note);
         request.put("reason", reason);
         long planned = players.countInZones(target);
-        List<Integer> zoneList = List.copyOf(target);
         return jobs.submit(new OpsJobService.Submission(OpsJobKind.OPS_JOB_ZONE_SNAPSHOT, PATH, canonical, request,
-                operator, reason, key, (int) Math.min(Integer.MAX_VALUE, planned), new Job(zoneList, note)));
+                operator, reason, key, (int) Math.min(Integer.MAX_VALUE, planned), new Job(target, note)));
     }
 
     /** 作业体。 */

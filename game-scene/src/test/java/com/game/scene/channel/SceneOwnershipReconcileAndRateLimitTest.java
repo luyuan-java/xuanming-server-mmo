@@ -10,6 +10,7 @@ import com.game.discovery.world.WorldPlan;
 import com.game.scene.battle.BattleFixture;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.world.Scene;
+import com.game.scene.world.WorldTestAccess;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,38 +21,28 @@ import org.mockito.Mockito;
 class SceneOwnershipReconcileAndRateLimitTest {
 
     @Test
-    void reconcilesAndDrainsEvenWhenLeaseLostOrNodeIdTakenOverAndTracksOwnHolderKnown() {
+    void drainsLocalChannelsWhileLeaseIsNotValid() {
         WorldChannelStore store = Mockito.mock(WorldChannelStore.class);
         WorldChannel mine = WorldChannel.newBuilder()
                 .setSceneId(9001L).setSceneConfigId(1).setNodeId(7).setState(ChannelState.CHANNEL_ACTIVE).build();
-        Mockito.when(store.planVersion(1)).thenReturn(1L, 2L, 3L);
+        Mockito.when(store.planVersion(1)).thenReturn(1L, 2L);
         Mockito.when(store.readPlan(1)).thenReturn(
                 new WorldPlan(1L, List.of(mine)),
-                new WorldPlan(2L, List.of(mine)),
-                new WorldPlan(3L, List.of(mine)));
+                new WorldPlan(2L, List.of(mine)));
 
         AtomicBoolean leaseValid = new AtomicBoolean(true);
-        AtomicBoolean holderMine = new AtomicBoolean(true);
         List<List<WorldChannel>> applied = new ArrayList<>();
 
         var follower = new ChannelPlanFollower(store, 1, 7, leaseValid::get, () -> 1L,
                 (ver, channels, epoch) -> applied.add(channels),
-                () -> { }, new SceneMetrics(new SimpleMeterRegistry()), epoch -> { })
-                .withOwnHolderCheck(holderMine::get);
+                () -> { }, new SceneMetrics(new SimpleMeterRegistry()), epoch -> { });
 
-        // 1. 正常持有租约且为自身持有者 -> 拥有场景 9001，ownHolderKnown=true
+        // 1. 正常持有租约 -> 拥有场景 9001
         assertThat(follower.syncOnce()).isTrue();
-        assertThat(follower.isOwnHolderKnown()).isTrue();
         assertThat(applied.getLast()).hasSize(1);
 
         // 2. 失联/租约失效期间 -> 照常读控制面并将本地频道列表收空（排空不归本进程的场景，绝不新建）
         leaseValid.set(false);
-        follower.pollOnce();
-        assertThat(applied.getLast()).isEmpty();
-
-        // 3. 节点号被新进程接走 -> 即便本地租约尚在也强制全量排空
-        leaseValid.set(true);
-        holderMine.set(false);
         follower.pollOnce();
         assertThat(applied.getLast()).isEmpty();
     }
@@ -67,7 +58,7 @@ class SceneOwnershipReconcileAndRateLimitTest {
         for (int i = 0; i < 5; i++) {
             f.enter(10 + i, 1001L + i);
         }
-        f.world.setMaxDrainResidentsPerRound(2);
+        WorldTestAccess.setMaxDrainResidentsPerRound(f.world, 2);
 
         // 应用计划只保留 targetActive，将 5001 与 emptyDraining 置为排空
         WorldChannel keep = WorldChannel.newBuilder()

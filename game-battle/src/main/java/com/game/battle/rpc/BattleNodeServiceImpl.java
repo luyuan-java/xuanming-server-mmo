@@ -55,7 +55,7 @@ import org.slf4j.LoggerFactory;
  * </ol>
  * 提供方从不产出 {@code UNSPECIFIED}。
  *
- * <p><b>其余四个方法</b>：业务错误都在应答的 error_message 里，Dubbo 层恒成功（同基线 {@code node.cpp:127-209}）；在途超限、投递被拒、处理中抛异常时
+ * <p><b>其余方法</b>：业务错误都在应答的 error_message 里，Dubbo 层恒成功（同基线 {@code node.cpp:127-209}）；在途超限、投递被拒、处理中抛异常时
  * future 异常完成（调用方按传输失败处理）。它们不看准入闸：停机作废之后房间表为空，补签自然回 1005、观众登记回 1004（§7.11 第 4 步）。
  *
  * <p><b>指标</b>：每次调用恰好计一次 {@code game_battle_rpc_seconds{method, result}}（含逻辑线程排队）；createBattle 的 {@code NOT_ALLOCATABLE}
@@ -143,7 +143,6 @@ public final class BattleNodeServiceImpl implements BattleNodeService {
     @Override
     public CompletableFuture<Empty> destroyBattle(DestroyBattleRequest request) {
         return submit(RpcMethod.DESTROY_BATTLE, request, req -> {
-            if(rooms.resultCommitPending(req.getBattleId()))return Empty.getDefaultInstance();
             if(creationLedger!=null&&!creationLedger.destroy(req,creationClock.getAsLong(),rooms.containsBattle(req.getBattleId())))return Empty.getDefaultInstance();
             rooms.destroyBattle(req);
             return Empty.getDefaultInstance();
@@ -303,7 +302,7 @@ public final class BattleNodeServiceImpl implements BattleNodeService {
         return hasError && error.getId() != 0 ? RpcResult.BUSINESS_ERROR : RpcResult.OK;
     }
 
-    /** 其余四个方法的公共路径：占名额 → 投递 → 逻辑线程上处理 → 回复执行器上完成。 */
+    /** 其余方法的公共路径：占名额 → 投递 → 逻辑线程上处理 → 回复执行器上完成。 */
     private <Q, R> CompletableFuture<R> submit(RpcMethod method, Q request, Function<Q, R> handler,
                                                Function<R, RpcResult> classify) {
         long startedAt = nanoClock.getAsLong();

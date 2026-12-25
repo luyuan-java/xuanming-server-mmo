@@ -108,8 +108,9 @@ class ZoneTravelContractTest {
         assertThat(old.getTicketPlayerId()).isZero();
         assertThat(old.getTicketTargetZoneId()).isZero();
         assertThat(old.getOwnerRevision()).isZero();
-        // 11 ticket_account_digest / 12 release_track 由后续批次追加，见 game-api 的 client_call.proto。
-        assertThat(SessionContext.getDescriptor().getFields()).hasSize(12);
+        // 11 ticket_account_digest / 12 release_track / 13 client_device_digest / 14 waited_owner_epoch 由后续批次追加，见 client_call.proto。
+        assertThat(SessionContext.getDescriptor().getFields()).hasSize(14);
+        assertThat(old.getWaitedOwnerEpoch()).as("客户端自己发来的进游戏").isZero();
         FieldDescriptor revision = SessionContext.getDescriptor().findFieldByNumber(10);
         assertThat(revision.getName()).isEqualTo("owner_revision");
         assertThat(revision.getType()).isEqualTo(FieldDescriptor.Type.UINT64);
@@ -119,12 +120,13 @@ class ZoneTravelContractTest {
     }
 
     @Test
-    void 会话指令的5号分支是RedirectToGate_原有四个分支的号不变() throws IOException {
+    void 会话指令的5号分支是RedirectToGate_其余分支的号不变() throws IOException {
         assertThat(SessionDirective.KindCase.BIND_ACCOUNT.getNumber()).isEqualTo(1);
         assertThat(SessionDirective.KindCase.ENTER_SCENE.getNumber()).isEqualTo(2);
         assertThat(SessionDirective.KindCase.CLOSE_SESSION.getNumber()).isEqualTo(3);
         assertThat(SessionDirective.KindCase.UNBIND_PLAYER.getNumber()).isEqualTo(4);
         assertThat(SessionDirective.KindCase.REDIRECT_TO_GATE.getNumber()).isEqualTo(5);
+        assertThat(SessionDirective.KindCase.ENTER_GAME_WAITING.getNumber()).isEqualTo(6);
 
         RedirectToGate body = RedirectToGate.newBuilder().setRedirect(redirect()).build();
         SessionDirective directive = SessionDirective.newBuilder().setRedirectToGate(body).build();

@@ -9,10 +9,17 @@ import com.game.robot.scenario.BattleCrashChecks.Stage;
 import com.game.robot.scenario.BattleCrashChecks.State;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -20,31 +27,46 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import javax.tools.ToolProvider;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
+import org.springframework.core.io.FileSystemResource;
 
 /**
  * {@code tools/local/battle-crash-window.sh}（故障变体的编排脚本）不走样：它「按 start-slice.sh 的方式」单独重启一个进程，所以重启用的函数、
- * 端口表、命令行、环境变量必须与 {@code start-slice.sh} 逐字相同——以后有人改了 start-slice.sh 而没有同步这里，本测试就会失败。
+ * 端口表、命令行、环境变量（与 {@code fault-drill.sh} 共用的 {@code lib/slice-restart.sh}）必须与 {@code start-slice.sh} 逐字相同
+ * ——以后有人改了 start-slice.sh 而没有同步这里，本测试就会失败。
  * 另外钉住它与 robot 之间的约定（状态文件的断点信号、缺省路径、两次调用的命令行、判定版本标记、双 scene 切片的指标地址），以及脚本自己
  * 容易写错的两处：放后台的必须是 JVM 本身（否则杀不到它）、旧的 robot 包在前置里被拒绝。脚本本身要活的切片才跑得起来，这里只做文本层面的核对。
  */
 class SliceScriptsTest {
 
     private static String startSlice;
+    /** battle-crash-window.sh，其中 source 的 lib/slice-restart.sh 已经就地展开。 */
     private static String crashWindow;
     private static String stopSlice;
+    private static Path root;
 
     @BeforeAll
-    static void 读两份脚本() throws IOException {
-        Path dir = Files.isDirectory(Path.of("../tools/local")) ? Path.of("../tools/local") : Path.of("tools/local");
+    static void 读脚本() throws IOException {
+        root = Files.isDirectory(Path.of("../tools/local")) ? Path.of("..") : Path.of(".");
+        Path dir = root.resolve("tools/local");
         Assumptions.assumeTrue(Files.isRegularFile(dir.resolve("start-slice.sh")), "找不到 tools/local（单独构建 game-robot）");
         startSlice = Files.readString(dir.resolve("start-slice.sh"), StandardCharsets.UTF_8);
+        String source = "source tools/local/lib/slice-restart.sh\n";
         crashWindow = Files.readString(dir.resolve("battle-crash-window.sh"), StandardCharsets.UTF_8);
+        assertThat(crashWindow).containsOnlyOnce(source);
+        crashWindow = crashWindow.replace(source, Files.readString(dir.resolve("lib/slice-restart.sh"), StandardCharsets.UTF_8));
         stopSlice = Files.readString(dir.resolve("stop-slice.sh"), StandardCharsets.UTF_8);
     }
 
@@ -64,11 +86,11 @@ class SliceScriptsTest {
     }
 
     @Test
-    void 重启用的四个函数与start_slice逐字相同() {
-        for (String name : List.of("launch", "wait_port", "wait_world_channels", "wait_battle_ready")) {
+    void 重启用的函数与start_slice逐字相同() {
+        for (String name : List.of("launch", "wait_port", "wait_world_channels", "wait_battle_ready", "wait_match_ready")) {
             String original = function(startSlice, name);
             assertThat(original).as("start-slice.sh 里有 %s()", name).isNotNull();
-            assertThat(function(crashWindow, name)).as("battle-crash-window.sh 的 %s() 与 start-slice.sh 逐字相同", name).isEqualTo(original);
+            assertThat(function(crashWindow, name)).as("lib/slice-restart.sh 的 %s() 与 start-slice.sh 逐字相同", name).isEqualTo(original);
         }
         assertThat(crashWindow).containsOnlyOnce("\nGAME_SQL_BOOT_LIBRARY_ONLY=1 source tools/local/start-slice.sh\n");
         assertThat(crashWindow.indexOf("\nGAME_SQL_BOOT_LIBRARY_ONLY=1 source tools/local/start-slice.sh\n"))
@@ -78,9 +100,10 @@ class SliceScriptsTest {
 
     @Test
     void 端口表与场景节点表与start_slice相同() {
-        List<String> ports = matches(startSlice, "^(BATTLE_[A-Z]+_PORT=\\d+)$");
-        assertThat(ports).containsExactly("BATTLE_RPC_PORT=21200", "BATTLE_CLIENT_PORT=12000", "BATTLE_MGMT_PORT=18112");
-        assertThat(matches(crashWindow, "^(BATTLE_[A-Z]+_PORT=\\d+)$")).isEqualTo(ports);
+        for (String line : List.of("BATTLE_RPC_PORT=21200", "BATTLE_CLIENT_PORT=12000", "BATTLE_MGMT_PORT=18112", "MATCH_RPC_PORT=20888")) {
+            assertThat(startSlice).contains("\n" + line + "\n");
+            assertThat(crashWindow).contains("\n" + line + "\n");
+        }
 
         Pattern nodes = Pattern.compile("(?ms)^SCENE_NODES=\\(\\n(.*?)^\\)\\n");
         Matcher original = nodes.matcher(startSlice);
@@ -148,7 +171,8 @@ class SliceScriptsTest {
         String recovery = recovered.group(1);
         String names = source.substring(0, source.indexOf("; do"));
         assertThat(names.replace("\\\n", " ").trim().split("\\s+")).containsExactly(
-                "GAME_ASSET_OP_SECRET_MAIL", "GAME_ASSET_OP_SECRET_TRADE", "MAIL_PRODUCER_SECRET_ADMIN", "MAIL_PRODUCER_SECRET_RANK",
+                "GAME_ASSET_OP_SECRET_MAIL", "GAME_ASSET_OP_SECRET_TRADE", "MAIL_PRODUCER_SECRET_ADMIN", "MAIL_PRODUCER_SECRET_BATTLE",
+                "MAIL_PRODUCER_SECRET_RANK",
                 "RANK_PRODUCER_SECRET_MATCH", "MMORPG_INTERNAL_SECRET_SCENE", "GAME_MALL_GATEWAY_SECRET",
                 "GAME_MALL_PAYMENT_SECRET", "GAME_MALL_DELIVERY_SECRET", "GAME_MALL_ADMIN_SECRET");
         assertThat(recovery.substring(0, recovery.indexOf("; do"))).as("两端名单与顺序逐字相同").isEqualTo(names);
@@ -274,7 +298,7 @@ class SliceScriptsTest {
         // 断点 = 状态文件里有整行 stage=armed（arm 看完结局后改成 observed）
         State armed = new State(Variant.BATTLE_AFTER_STORE, Stage.ARMED, "robot_java_bct1_a", 7, 8, 0, 30, 1, 1, 0, "");
         assertThat("\n" + armed.encode()).contains("\nstage=armed\n");
-        assertThat("\n" + armed.observed(5, "rescued").encode()).contains("\nstage=observed\n");
+        assertThat("\n" + armed.observed(5, "rescued", 30).encode()).contains("\nstage=observed\n");
         assertThat(crashWindow).contains("*$'\\nstage=armed\\n'*").contains("*$'\\nstage=observed\\n'*");
         // 脚本报告里读的两个键
         assertThat(armed.encode()).contains("\nbattle_id=8\n").contains("\naccount=robot_java_bct1_a\n");
@@ -300,9 +324,11 @@ class SliceScriptsTest {
     @Test
     void 脚本只对PID文件里的目标进程发kill_9_不按名字杀_不动数据() {
         List<String> kills = matches(crashWindow, "^\\s*(kill -9 [^\\n]*)$");
-        assertThat(kills).as("只有断点处的两处 kill -9，对象都是预先从 run/pids/ 读出的目标进程号")
-                .containsOnly("kill -9 \"$target_pid\" 2>/dev/null || true").hasSize(2);
-        assertThat(crashWindow).contains("TARGET_PID=$(cat \"run/pids/$TARGET.pid\")").contains("kill_at_breakpoint \"$ROBOT_PID\" \"$TARGET_PID\"");
+        assertThat(kills).as("断点处的两处 kill -9，加 --with-scene-manager 的一处，对象都是预先从 run/pids/ 读出的进程号")
+                .containsExactly("kill -9 \"$target_pid\" 2>/dev/null || true", "kill -9 \"$target_pid\" 2>/dev/null || true",
+                        "kill -9 \"$SCENE_MANAGER_PID\" 2>/dev/null || true");
+        assertThat(crashWindow).contains("TARGET_PID=$(cat \"run/pids/$TARGET.pid\")").contains("kill_at_breakpoint \"$ROBOT_PID\" \"$TARGET_PID\"")
+                .contains("SCENE_MANAGER_PID=$(cat run/pids/game-scene-manager.pid)");
         assertThat(crashWindow).doesNotContain("pkill").doesNotContain("killall").doesNotContain("//IM").doesNotContain("rm -rf")
                 .doesNotContain("FLUSH").doesNotContain("DROP ").doesNotContain("redis-cli").doesNotContain("mysql ");
         // 秘密只进环境，不打印
@@ -323,6 +349,139 @@ class SliceScriptsTest {
         assertThat(firstRobot).isGreaterThan(dryRunExit);
         assertThat(firstKillCall).isGreaterThan(firstRobot);
         assertThat(restart).isGreaterThan(firstKillCall);
+        // --with-scene-manager：先杀 scene（断点那一刻）再杀 scene-manager；重启反过来，它就绪之后才起 scene（频道由它的领导者铺）
+        int managerKill = crashWindow.indexOf("  kill -9 \"$SCENE_MANAGER_PID\"");
+        int managerRestart = crashWindow.indexOf("\n  launch game-scene-manager game-scene-manager\n  wait_port 20882 game-scene-manager\n");
+        assertThat(managerKill).isGreaterThan(firstKillCall);
+        assertThat(managerRestart).isGreaterThan(managerKill).isLessThan(restart);
+        assertThat(startSlice).as("与切片启动时同一个就绪端口").contains("\"game-scene-manager 20882\"");
+    }
+
+    @Test
+    void with_scene_manager只配scene_after_150_动手之前就拒绝(@TempDir Path dir) throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        copyScripts(dir);
+        Files.writeString(dir.resolve("tools/local/battle-crash-window.sh"), crashWindow, StandardCharsets.UTF_8);
+        assertThat(bashIn(bash, dir, "bash tools/local/battle-crash-window.sh battle-after-store --with-scene-manager 2>&1 || echo \"rc=$?\"\n"))
+                .contains("--with-scene-manager 只配 scene-after-150").contains("rc=2");
+        // 与对的变体一起给：过了这道检查，停在下一道（缺环境变量）
+        assertThat(bashIn(bash, dir, "unset GAME_GATE_TOKEN_SECRET\nbash tools/local/battle-crash-window.sh scene-after-150 --with-scene-manager 2>&1 || echo \"rc=$?\"\n"))
+                .contains("需要环境变量 GAME_GATE_TOKEN_SECRET").contains("rc=2");
+    }
+
+    // ------------------------------------------------------------------ 故障演练 fault-drill.sh
+
+    @Test
+    void 演练的判定_喂样例日志与阶段文件() throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        assertThat(bashIn(bash, root, "bash tools/local/tests/fault-drill-verdicts.sh 2>&1\n")).isEqualTo("0|fault drill verdicts OK");
+    }
+
+    @Test
+    void 演练认的日志原文_仍在写它的模块的源码里() throws IOException {
+        String verdicts = Files.readString(root.resolve("tools/local/lib/fault-drill-verdicts.sh"), StandardCharsets.UTF_8);
+        Matcher constant = Pattern.compile("(?m)^([A-Z]+)_LOG_[A-Z_]+='([^']+)'$").matcher(verdicts);
+        Map<String, String> sources = AlertRuleMetricsTest.mainSources(root);
+        int checked = 0;
+        while (constant.find()) {
+            String module = "game-" + constant.group(1).toLowerCase(java.util.Locale.ROOT) + "/";
+            String text = constant.group(2);
+            assertThat(sources.entrySet()).as("%s 写的日志：%s", module, text)
+                    .anyMatch(file -> file.getKey().startsWith(module) && file.getValue().contains(text));
+            checked++;
+        }
+        assertThat(checked).isEqualTo(8);
+        // 故障点的名字与环境变量、场景节点表里的端口也都来自源码与 start-slice.sh
+        String drill = Files.readString(root.resolve("tools/local/fault-drill.sh"), StandardCharsets.UTF_8);
+        assertThat(sources.get("game-battle/src/main/java/com/game/battle/BattleFaultPoint.java"))
+                .contains("\"crash_before_create_battle_reply\"").contains("GAME_BATTLE_FAULT_POINT");
+        assertThat(drill).contains("GAME_BATTLE_FAULT_POINT=crash_before_create_battle_reply revive game-battle\n");
+        assertThat(startSlice).as("补起 gate 的命令行与就绪端口").contains("\"game-gate 11000\"");
+    }
+
+    @Test
+    void 演练只对PID文件里的进程发kill_9_不动数据_不打印秘密() throws IOException {
+        String drill = Files.readString(root.resolve("tools/local/fault-drill.sh"), StandardCharsets.UTF_8);
+        assertThat(matches(drill, "^\\s*(kill -9 [^\\n]*)$")).containsExactly("kill -9 \"$pid\" 2>/dev/null || true");
+        assertThat(function(drill, "kill_service")).contains("pid=$(cat \"run/pids/$name.pid\")").contains("slice_process_alive \"$name\" || die");
+        assertThat(drill).doesNotContain("pkill").doesNotContain("killall").doesNotContain("rm -rf").doesNotContain("redis-cli").doesNotContain("mysql ");
+        assertThat(matches(drill, "^\\s*(?:say|echo) [^\\n]*(PASSWORD|SECRET|TOKEN)")).isEmpty();
+    }
+
+    @Test
+    void 节点丢失与停机疏散两项_跑Java机器人的同名子命令_看完了才补起() throws Exception {
+        String drill = Files.readString(root.resolve("tools/local/fault-drill.sh"), StandardCharsets.UTF_8);
+        assertThat(function(drill, "place_players")).contains("\"$SCENARIO\" --crash-state \"$OUT/placed.json\"")
+                .contains("NODE_ID=$(phase_field \"$OUT/placed.json\" node_id)").contains("ensure_unused_boot \"$TARGET\"");
+        for (String name : List.of("node-loss", "evacuate-shutdown")) {
+            assertThat(RobotOptions.parse(List.of(name), Map.of(RobotOptions.PASSWORD_ENV, "p"), 1L).scenario()).isNotNull();
+            assertThat(matches(drill, "^    [a-z|-]*\\b" + name + "\\b[a-z|-]*\\) SCENARIO=\\$1 ;;$")).as("参数里认 %s", name).hasSize(1);
+            assertThat(function(drill, name.replace('-', '_'))).contains("place_players").containsSubsequence("judge_java_robot", "revive \"$TARGET\"");
+        }
+    }
+
+    @Test
+    void 启动授权用没用过_看消费目录里的标记(@TempDir Path dir) throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        String used = "a".repeat(64);
+        Files.writeString(dir.resolve("game-scene.env"), "MMORPG_SQL_WRITER_GRANT_SHA256=" + used + "\nMMORPG_SQL_WRITER_CONSUME_DIR=consume\n");
+        Files.writeString(dir.resolve("game-match.env"), "MMORPG_SQL_WRITER_GRANT_SHA256=" + "b".repeat(64) + "\nMMORPG_SQL_WRITER_CONSUME_DIR=consume\n");
+        Files.writeString(dir.resolve("game-battle.env"), "MMORPG_SQL_RUNTIME_CONFIG_FILE=x\n");
+        // 标记文件的写法同 WriterAuthority.consume：第一行是授权原件的 SHA-256，第二行是部署号
+        Files.writeString(Files.createDirectories(dir.resolve("consume")).resolve("grant-0011.consumed"), used + "\ndev-game\n");
+        String script = "set -euo pipefail\nMMORPG_SQL_BOOT_CATALOG_DIR=.\nboot_grant_used() {\n" + function(crashWindow, "boot_grant_used") + "}\n"
+                + "for name in game-scene game-match game-battle game-none; do boot_grant_used $name && echo \"$name used\" || echo \"$name unused\"; done\n";
+        assertThat(bashIn(bash, dir, script)).isEqualTo("0|game-scene used\ngame-match unused\ngame-battle unused\ngame-none unused");
+    }
+
+    // ------------------------------------------------------------------ 压测对比 stress-report.sh
+
+    @Test
+    void 压测对比的算法_喂样例快照() throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        assertThat(bashIn(bash, root, "bash tools/local/tests/stress-report.sh 2>&1\n")).isEqualTo("0|stress report OK");
+    }
+
+    @Test
+    void 压测对比引用的指标_名字_类型_标签都对得上注册处() throws IOException {
+        String script = Files.readString(root.resolve("tools/local/stress-report.sh"), StandardCharsets.UTF_8);
+        Matcher row = Pattern.compile("(?m)^[^|\\n]+\\|(rate|avg|p99|max)(?:/[0-9.e]+)?\\|([a-z_]+)(\\{[^}\\n]*})?$").matcher(script);
+        List<AlertRuleMetricsTest.Expression> selectors = new ArrayList<>();
+        while (row.find()) {
+            String suffix = row.group(1).equals("avg") ? "_sum" : row.group(1).equals("p99") ? "_bucket" : "";
+            selectors.add(new AlertRuleMetricsTest.Expression("stress-report.sh", row.group(1),
+                    row.group(2) + suffix + (row.group(3) == null ? "" : row.group(3))));
+        }
+        assertThat(selectors).hasSizeGreaterThan(30);
+        assertThat(AlertRuleMetricsTest.problems(AlertRuleMetricsTest.mainSources(root), selectors)).isEmpty();
+    }
+
+    @Test
+    void 压测抓取的端口_是切片里每个进程的管理端口() throws IOException {
+        Map<String, String> expected = new TreeMap<>();
+        for (String module : matches(startSlice, "^  \"(game-[a-z-]+)(?: +\\d+)?\"")) {
+            YamlPropertiesFactoryBean yaml = new YamlPropertiesFactoryBean();
+            yaml.setResources(new FileSystemResource(root.resolve(module + "/src/main/resources/application.yaml")));
+            Map<Object, Object> properties = yaml.getObject();
+            String port = String.valueOf(properties.getOrDefault("management.server.port", properties.get("server.port")));
+            expected.put(module, port.replaceAll("^\\$\\{[A-Z_]+:(\\d+)}$", "$1"));
+        }
+        // 同一模块的其余实例：管理端口是命令行参数，在启动脚本的表里排最后
+        for (String instance : matches(startSlice, "^(?:  |ZONE2_[A-Z_]+=)\"(game-(?:scene|gate)[a-z0-9-]*(?: +\\d+){2,3})\"")) {
+            String[] columns = instance.split(" +");
+            expected.put(columns[0], columns[columns.length - 1]);
+        }
+        Map<String, String> scraped = new TreeMap<>();
+        String script = Files.readString(root.resolve("tools/local/stress-report.sh"), StandardCharsets.UTF_8);
+        Matcher target = Pattern.compile("(game-[a-z0-9-]+):(\\d+)[ \"\\n]").matcher(script);
+        while (target.find()) {
+            scraped.put(target.group(1), target.group(2));
+        }
+        assertThat(scraped).isEqualTo(expected);
     }
 
     // ------------------------------------------------------------------ 旧的 robot 包（评审 R-1）
@@ -430,21 +589,27 @@ class SliceScriptsTest {
     // ------------------------------------------------------------------ 双 scene 切片的指标地址（评审 R-2 的脚本一侧）
 
     @Test
-    void 第二个scene节点在跑时_两个管理端口都传给robot_排在调用者的参数之前() {
-        // 两个节点的管理端口取自与 start-slice.sh 相同的节点表（第 4 列）
-        assertThat(crashWindow).contains("read -r SCENE_INSTANCE SCENE_LINK_PORT SCENE_RPC_PORT SCENE_MGMT_PORT <<<\"${SCENE_NODES[0]}\"\n"
-                + "read -r SECOND_SCENE_INSTANCE _ _ SECOND_SCENE_MGMT_PORT <<<\"${SCENE_NODES[1]}\"\n");
-        Matcher nodes = Pattern.compile("(?ms)^SCENE_NODES=\\(\\n\\s*\"(\\S+)\\s+\\d+\\s+\\d+\\s+(\\d+)\"\\n\\s*\"(\\S+)\\s+\\d+\\s+\\d+\\s+(\\d+)\"\\n\\)\\n")
-                .matcher(crashWindow);
-        assertThat(nodes.find()).isTrue();
-        String both = "http://127.0.0.1:" + nodes.group(2) + ",http://127.0.0.1:" + nodes.group(4);
-        assertThat(both).isEqualTo("http://127.0.0.1:18104,http://127.0.0.1:18114");
-        assertThat(BattleSettleChecks.metricsUrls(both)).as("robot 把它拆成两个地址，按节点之和判定").hasSize(2);
+    void 不止一个scene节点在跑时_它们的管理端口都传给robot_排在调用者的参数之前() throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        // 原样跑脚本里收集端口的那一段：哪些节点在跑由假的 slice_process_alive 说了算
+        int from = crashWindow.indexOf("SCENE_METRICS_URLS=\"\"\n");
+        String collect = crashWindow.substring(from, crashWindow.indexOf("\ndone\n", from) + "\ndone\n".length());
+        String table = "SCENE_NODES=(\n" + block(crashWindow, "SCENE_NODES") + ")\n";
+        String script = "set -euo pipefail\nproblems=0\nSCENE_INSTANCE=game-scene\n" + table
+                + "slice_process_alive() { [[ \" $ALIVE \" == *\" $1 \"* ]]; }\n" + collect + "echo \"$SCENE_METRICS_URLS $problems\"\n";
+        String all = "http://127.0.0.1:18104,http://127.0.0.1:18114,http://127.0.0.1:18124";
+        assertThat(bashIn(bash, Path.of("."), "VARIANT=battle-after-store\nALIVE='game-scene game-scene-2 game-scene-3'\n" + script)).isEqualTo("0|" + all + " 0");
+        assertThat(bashIn(bash, Path.of("."), "VARIANT=battle-after-store\nALIVE=game-scene\n" + script)).isEqualTo("0|http://127.0.0.1:18104 0");
+        assertThat(BattleSettleChecks.metricsUrls(all)).as("robot 把它拆成三个地址，按节点之和判定").hasSize(3);
+        // scene-after-150 要单节点：第二个或第三个在跑都拒绝
+        assertThat(bashIn(bash, Path.of("."), "VARIANT=scene-after-150\nALIVE='game-scene game-scene-3'\n" + script)).startsWith("0|[game-scene-3] 在运行").endsWith(" 1");
+        assertThat(bashIn(bash, Path.of("."), "VARIANT=scene-after-150\nALIVE=game-scene\n" + script)).isEqualTo("0|http://127.0.0.1:18104 0");
 
-        // 只在第二个节点活着、调用者又没有用环境变量指定时才给
+        // 只在不止一个节点活着、调用者又没有用环境变量指定时才给
         assertThat(crashWindow).contains("SCENE_METRICS_ARGS=()\n"
-                + "if [[ -z \"${GAME_ROBOT_SCENE_METRICS_URL:-}\" ]] && alive \"$SECOND_SCENE_INSTANCE\"; then\n"
-                + "  SCENE_METRICS_ARGS=(--scene-metrics-url \"http://127.0.0.1:$SCENE_MGMT_PORT,http://127.0.0.1:$SECOND_SCENE_MGMT_PORT\")\n"
+                + "if [[ -z \"${GAME_ROBOT_SCENE_METRICS_URL:-}\" && \"$SCENE_METRICS_URLS\" == *,* ]]; then\n"
+                + "  SCENE_METRICS_ARGS=(--scene-metrics-url \"$SCENE_METRICS_URLS\")\n"
                 + "fi\n");
         assertThat(RobotOptions.usage()).as("选项名与环境变量名和 robot 的一致").contains("--scene-metrics-url <值>").contains("GAME_ROBOT_SCENE_METRICS_URL");
         // 排在「--」之后的参数之前：robot 对同一个选项取最后一次（RobotOptionsTest 钉住），调用者显式给的仍然算数
@@ -468,11 +633,13 @@ class SliceScriptsTest {
     void 区2的实例表_端口与别的实例都不相同_不并进区1的节点表与启动清单() throws IOException {
         assertThat(startSlice).contains("\nZONE2_ID=2\nZONE2_SCENE_NODE=\"game-scene-z2 21010 21110 18115\"\nZONE2_GATE=\"game-gate-z2 11010 18123\"\n");
 
-        // 区 1 的节点表仍然只有两行（故障变体脚本按「第 1 / 2 行 = 区 1 的两个节点」取用）；含全量 20 服务的启动清单，没有区 2 的实例
+        // 区 1 的节点表只有区 1 的三个节点（故障变体脚本把它当作区 1 的全部节点）；含全量 20 服务的启动清单，没有区 2 的实例
         String nodes = block(startSlice, "SCENE_NODES");
         String services = block(startSlice, "SERVICES");
         assertThat(nodes).isNotNull().doesNotContain("z2");
-        assertThat(nodes.lines().count()).isEqualTo(2);
+        assertThat(matches(nodes, "\"(game-scene\\S*)")).containsExactly("game-scene", "game-scene-2", "game-scene-3");
+        assertThat(startSlice).as("能起几个由表定").contains("if [[ ! \"$GAME_SCENE_NODES\" =~ ^[123]$ ]]; then\n");
+        assertThat(matches(nodes, "\\b(\\d{5})\\b")).as("九个端口互不相同").hasSize(9).doesNotHaveDuplicates();
         assertThat(services).isNotNull();
         assertThat(matches(services, "^\\s*\"(game-[a-z0-9-]+)")).hasSize(20).containsExactly(
                 "game-scene-manager", "game-content-guard", "game-login", "game-friend", "game-chat",
@@ -674,12 +841,12 @@ class SliceScriptsTest {
     @Test
     void 停止脚本_区2的实例紧挨着区1的同类先停_Inbox在全部scene之后停止() {
         // game-gate 的 LocalSliceOrderTest 逐项钉着清单：battle 先向仍在线的 match 补交终局，其余按启动逆序；区 2 在循环体带上
-        // scene-z2 在 game-scene-2 分支先停，两个区 1 scene 随后停，Inbox 最后停且早于 game-data。
+        // scene-z2 与第三个节点在 game-scene-2 分支先停，区 1 的另外两个 scene 随后停，Inbox 最后停且早于 game-data。
         assertThat(stopSlice).contains("\nfor name in game-battle game-match game-gateway game-gate game-scene-2 game-scene game-inbox game-gm-admin game-data game-trade game-payment game-mall game-guild game-team game-rank game-mail game-chat "
                 + "game-friend game-login game-content-guard game-scene-manager; do\n"
                 + "  case \"$name\" in\n"
                 + "    game-gate) stop_one game-gate-z2 ;;\n"
-                + "    game-scene-2) stop_one game-scene-z2 ;;\n"
+                + "    game-scene-2) stop_one game-scene-z2; stop_one game-scene-3 ;;\n"
                 + "  esac\n"
                 + "  stop_one \"$name\"\n"
                 + "done\n");
@@ -705,7 +872,10 @@ class SliceScriptsTest {
         return p.exitValue() + "|" + out;
     }
 
-    /** 跑 start-slice.sh 的 {@code refuse_if_slice_running}；{@code live} 为真时先起一个活进程写进 run/pids/game-scene.pid，结束时结束它。 */
+    /**
+     * 跑 start-slice.sh 的 {@code refuse_if_slice_running}；{@code live} 为真时先起一个（假的）game-scene 模块 jar 写进 run/pids/game-scene.pid，
+     * 结束时结束它。
+     */
     private static String refuseIn(String bash, Path dir, String recorded, boolean live, boolean dead) throws Exception {
         Path pids = dir.resolve("run/pids");
         Files.createDirectories(pids);
@@ -722,12 +892,15 @@ class SliceScriptsTest {
             // 停掉的切片留下的 PID 文件（进程早已退出）不算在跑
             Files.writeString(pids.resolve("game-login.pid"), "999999", StandardCharsets.UTF_8);
         }
+        fakeModuleJar(dir, "game-scene");
         String script = "set -euo pipefail\nGAME_NAMESPACE=game\n"
+                + "slice_process_alive() {\n" + function(startSlice, "slice_process_alive") + "}\n"
                 + "refuse_if_slice_running() {\n" + function(startSlice, "refuse_if_slice_running") + "}\n"
                 // 后台进程不占着本 shell 的输出管道（否则读输出要等它退出）
-                + (live ? "sleep 60 > /dev/null 2>&1 &\nLIVE=$!\necho $LIVE > run/pids/game-scene.pid\n" : "")
+                + (live ? "'" + java() + "' -jar game-scene/target/game-scene-1.0.jar > /dev/null 2>&1 &\nLIVE=$!\necho $LIVE > run/pids/game-scene.pid\n" : "")
                 + "code=0\nrefuse_if_slice_running || code=$?\n"
-                + (live ? "kill $LIVE 2>/dev/null || true\n" : "")
+                // 等它真的退出：Windows 上进程还开着 jar 时临时目录删不掉
+                + (live ? "kill $LIVE\nwait $LIVE 2>/dev/null || true\n" : "")
                 + "exit $code\n";
         return bashIn(bash, dir, script);
     }
@@ -758,9 +931,7 @@ class SliceScriptsTest {
         assertThat(stopSlice.indexOf("rm -f run/game-namespace")).isGreaterThan(stopSlice.indexOf("  stop_one \"$name\"\ndone\n"));
 
         // 原样跑 stop-slice.sh：它 cd 到脚本所在目录的上两级，所以放进 <dir>/tools/local/ 下，run/ 就是 <dir>/run
-        Path script = dir.resolve("tools/local/stop-slice.sh");
-        Files.createDirectories(script.getParent());
-        Files.writeString(script, stopSlice, StandardCharsets.UTF_8);
+        copyScripts(dir);
         Path pids = Files.createDirectories(dir.resolve("run/pids"));
 
         Files.writeString(dir.resolve("run/game-namespace"), "t1", StandardCharsets.UTF_8);
@@ -773,6 +944,182 @@ class SliceScriptsTest {
         Files.writeString(pids.resolve("game-other.pid"), "999999", StandardCharsets.UTF_8);
         assertThat(bashIn(bash, dir, "bash tools/local/stop-slice.sh\n")).startsWith("0|");
         assertThat(dir.resolve("run/game-namespace")).as("还有不在名单上的 PID 文件：记录留着").exists();
+    }
+
+    // ------------------------------------------------------------------ 认 PID 之前核对进程身份、起进程前归档上一轮日志（2026-12-11）
+
+    /** 假的模块 jar 的主类：睡到被结束为止。 */
+    static final class SleepMain {
+        public static void main(String[] args) throws InterruptedException {
+            Thread.sleep(60_000);
+        }
+    }
+
+    /** 跑本测试的那个 JDK 的 java（正斜杠，Git Bash 里直接当命令用）。 */
+    private static String java() {
+        return Path.of(System.getProperty("java.home"), "bin", "java").toString().replace('\\', '/');
+    }
+
+    /** {@code <dir>/<module>/target/<module>-1.0.jar}：命令行与 launch 起的服务进程同形的假模块。 */
+    private static Path fakeModuleJar(Path dir, String module) throws IOException {
+        Path jar = dir.resolve(module + "/target/" + module + "-1.0.jar");
+        Files.createDirectories(jar.getParent());
+        Manifest manifest = new Manifest();
+        manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, SleepMain.class.getName());
+        String entry = SleepMain.class.getName().replace('.', '/') + ".class";
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar), manifest);
+             InputStream in = SleepMain.class.getClassLoader().getResourceAsStream(entry)) {
+            out.putNextEntry(new JarEntry(entry));
+            in.transferTo(out);
+        }
+        return jar;
+    }
+
+    /** 把两份脚本放进 {@code <dir>/tools/local/}：它们 cd 到自己所在目录的上两级，run/ 就是 {@code <dir>/run}。 */
+    private static void copyScripts(Path dir) throws IOException {
+        Path local = Files.createDirectories(dir.resolve("tools/local"));
+        Files.writeString(local.resolve("start-slice.sh"), startSlice, StandardCharsets.UTF_8);
+        Files.writeString(local.resolve("stop-slice.sh"), stopSlice, StandardCharsets.UTF_8);
+    }
+
+    /** 现编 tools/LocalSlice.java（它不属于任何模块），取它的一个私有静态方法。 */
+    private static Method localSlice(Path out, String name, Class<?>... parameters) throws Exception {
+        Path source = Files.isDirectory(Path.of("../tools/local")) ? Path.of("../tools/LocalSlice.java") : Path.of("tools/LocalSlice.java");
+        assertThat(ToolProvider.getSystemJavaCompiler().run(null, null, null, "-encoding", "UTF-8", "-d", out.toString(), source.toString())).isZero();
+        Method method = new URLClassLoader(new URL[] {out.toUri().toURL()}).loadClass("LocalSlice").getDeclaredMethod(name, parameters);
+        method.setAccessible(true);
+        return method;
+    }
+
+    @Test
+    void 认PID之前先核对进程身份_号已经是别的进程的_不算在跑也不杀(@TempDir Path dir) throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        copyScripts(dir);
+        fakeModuleJar(dir, "game-scene");
+        // game-scene-2 / -3 是真的模块 jar；game-login 的号现在是别的程序；game-chat 的号是另一个模块的 jar；game-friend 早已退出
+        String out = bashIn(bash, dir, "mkdir -p run/pids other/run/pids\n"
+                + "'" + java() + "' -jar game-scene/target/game-scene-1.0.jar --server.port=1 > /dev/null 2>&1 &\nOURS=$!\n"
+                + "sleep 60 > /dev/null 2>&1 &\nFOREIGN=$!\nsleep 1\n"
+                + "echo $OURS > run/pids/game-scene-2.pid\necho $OURS > run/pids/game-scene-3.pid\necho $FOREIGN > run/pids/game-login.pid\n"
+                + "echo $OURS > run/pids/game-chat.pid\necho 999999 > run/pids/game-friend.pid\n"
+                + "cp run/pids/game-scene-2.pid other/run/pids/\n"
+                + "GAME_SQL_BOOT_LIBRARY_ONLY=1 source tools/local/start-slice.sh\nset +e\n"
+                + "for name in game-scene-2 game-scene-3 game-login game-chat game-friend; do slice_process_alive $name && echo \"$name yes\" || echo \"$name no\"; done\n"
+                + "(cd other && slice_process_alive game-scene-2 && echo 'other yes' || echo 'other no')\n"
+                + "rm run/pids/game-chat.pid\nbash tools/local/stop-slice.sh\n"
+                + "kill -0 $OURS 2>/dev/null && echo 'ours running' || echo 'ours stopped'\n"
+                + "kill -0 $FOREIGN 2>/dev/null && echo 'foreign running' || echo 'foreign killed'\n"
+                + "kill $FOREIGN\n");
+        assertThat(out.lines().filter(line -> line.matches("(\\d\\|)?[a-z0-9-]+ [a-z]+"))).as(out).containsExactly("0|game-scene-2 yes", "game-scene-3 yes", "game-login no",
+                "game-chat no", "game-friend no", "other no", "ours stopped", "foreign running");
+        assertThat(out).contains("game-login 早已退出").contains("没有动它").contains("已停止 game-scene-3");
+        try (Stream<Path> left = Files.list(dir.resolve("run/pids"))) {
+            assertThat(left).as("对不上的记录照样清掉").isEmpty();
+        }
+    }
+
+    @Test
+    void LocalSlice认PID与脚本同判据(@TempDir Path dir) throws Exception {
+        Method isSliceProcess = localSlice(dir, "isSliceProcess", String.class, long.class);
+        Path jar = fakeModuleJar(dir, "game-scene");
+        Process ours = new ProcessBuilder(java(), "-jar", jar.toString()).start();
+        try {
+            // JVM 要起来一会儿才登记进 attach 的列表
+            for (int i = 0; i < 100 && !(boolean) isSliceProcess.invoke(null, "game-scene-z2", ours.pid()); i++) {
+                Thread.sleep(100);
+            }
+            assertThat(isSliceProcess.invoke(null, "game-scene-z2", ours.pid())).as("本模块的 jar").isEqualTo(true);
+            assertThat(isSliceProcess.invoke(null, "game-login", ours.pid())).as("别的模块").isEqualTo(false);
+            assertThat(isSliceProcess.invoke(null, "game-scene", ProcessHandle.current().pid())).as("活着、但不是切片的进程").isEqualTo(false);
+            assertThat(isSliceProcess.invoke(null, "game-scene", -1L)).as("PID 文件读不出").isEqualTo(false);
+        } finally {
+            ours.destroyForcibly().waitFor(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /** 20 代旧归档 {@code run/logs/archive/old-01 … old-20/game-chat.log}（号越大越新），最旧的那个目录里另有一份别的实例的日志。 */
+    private static Path oldGenerations(Path dir) throws IOException {
+        Path logs = dir.resolve("run/logs");
+        for (int i = 1; i <= 20; i++) {
+            Path old = Files.createDirectories(logs.resolve("archive/old-%02d".formatted(i))).resolve("game-chat.log");
+            Files.writeString(old, "old-" + i);
+            Files.setLastModifiedTime(old, FileTime.from(Instant.parse("2026-01-01T00:00:00Z").plusSeconds(i)));
+        }
+        Files.writeString(logs.resolve("archive/old-01/game-login.log"), "login");
+        return logs;
+    }
+
+    /** 归档里某个实例的日志所在的目录名，按名字排。 */
+    private static List<String> generations(Path logs, String name) throws IOException {
+        try (Stream<Path> dirs = Files.list(logs.resolve("archive"))) {
+            return dirs.filter(d -> Files.exists(d.resolve(name))).map(d -> d.getFileName().toString()).sorted().toList();
+        }
+    }
+
+    /** 两种实现共用的断言：{@code archive} = 对给定的日志以启动标识 {@code now} 归档一次。 */
+    private static void archiveContract(Path dir, ThrowingArchive archive) throws Exception {
+        Path logs = oldGenerations(dir);
+        Path live = logs.resolve("game-chat.log");
+        archive.run(live);
+        assertThat(generations(logs, "game-chat.log")).as("没有上一轮的日志：什么都不做").hasSize(20).contains("old-01");
+
+        Files.writeString(live, "round-1");
+        archive.run(live);
+        assertThat(live).as("挪走了").doesNotExist();
+        assertThat(logs.resolve("archive/now/game-chat.log")).hasContent("round-1");
+        assertThat(generations(logs, "game-chat.log")).as("第 21 代挤掉最旧的一代").hasSize(20).doesNotContain("old-01");
+        assertThat(logs.resolve("archive/old-01/game-login.log")).as("别的实例的日志不受影响").exists();
+
+        Files.writeString(live, "round-2");
+        archive.run(live);
+        assertThat(logs.resolve("archive/now/game-chat.log")).as("从不覆盖已有归档").hasContent("round-1");
+        assertThat(logs.resolve("archive/now-2/game-chat.log")).hasContent("round-2");
+        assertThat(logs.resolve("archive/old-02")).as("删空的目录一并删").doesNotExist();
+
+        // 合计至多 32 MiB：两份 20 MiB 只留新的那份；最新的一代无论多大都留
+        Path big = logs.resolve("game-scene.log");
+        for (int i = 1; i <= 2; i++) {
+            try (RandomAccessFile file = new RandomAccessFile(big.toFile(), "rw")) {
+                file.setLength((i == 1 ? 20L : 40L) << 20);
+            }
+            archive.run(big);
+        }
+        assertThat(generations(logs, "game-scene.log")).containsExactly("now-2");
+    }
+
+    private interface ThrowingArchive {
+        void run(Path log) throws Exception;
+    }
+
+    @Test
+    void 起进程前归档上一轮日志_每个文件各留最近20代且合计不超32MiB_从不覆盖(@TempDir Path dir) throws Exception {
+        String bash = bash();
+        Assumptions.assumeTrue(bash != null, "PATH 上没有可用的 bash");
+        copyScripts(dir);
+        archiveContract(dir, log -> assertThat(bashIn(bash, dir, "GAME_SQL_BOOT_LIBRARY_ONLY=1 source tools/local/start-slice.sh\nLOG_ARCHIVE_STAMP=now\n"
+                + "archive_previous_log run/logs/" + log.getFileName() + "\n")).isEqualTo("0|"));
+    }
+
+    @Test
+    void LocalSlice归档上一轮日志与脚本同规则(@TempDir Path dir) throws Exception {
+        Method archive = localSlice(dir, "archivePreviousLog", Path.class, String.class);
+        archiveContract(dir, log -> archive.invoke(null, log, "now"));
+    }
+
+    @Test
+    void 每一处把输出写进日志文件的重定向_都先归档了同一个文件() {
+        for (String script : List.of(startSlice, crashWindow, stopSlice)) {
+            Matcher redirect = Pattern.compile("(?m)^[^#\\n]*> (\"[^\"]+\") 2>&1").matcher(script);
+            while (redirect.find()) {
+                String before = script.substring(Math.max(0, redirect.start() - 120), redirect.start());
+                assertThat(before).as("重定向之前没有归档：%s", redirect.group()).contains("archive_previous_log " + redirect.group(1) + "\n");
+            }
+        }
+        assertThat(matches(startSlice, "(archive_previous_log \"[^\"]+\")")).containsExactly("archive_previous_log \"run/logs/$instance.log\"");
+        assertThat(matches(crashWindow, "(archive_previous_log \"[^\"]+\")")).containsExactly("archive_previous_log \"run/logs/$instance.log\"",
+                "archive_previous_log \"$ARM_LOG\"", "archive_previous_log \"$VERIFY_LOG\"");
     }
 
     @Test

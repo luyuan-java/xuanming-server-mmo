@@ -3,6 +3,8 @@ package com.game.contentguard.platform;
 import com.game.contentguard.platform.PlatformAdapter.Outcome;
 import com.game.contentguard.platform.PlatformAdapter.ReviewResult;
 import com.game.proto.content_guard.TextScene;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -10,6 +12,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,6 +66,7 @@ public final class PlatformReviewer {
     private final Duration worldTimeout;
     private final Duration asyncTimeout;
     private final Clock clock;
+    private final MeterRegistry meters;
 
     public PlatformReviewer(
             Collection<PlatformAdapter> adapters,
@@ -70,7 +74,8 @@ public final class PlatformReviewer {
             Duration syncTimeout,
             Duration worldTimeout,
             Duration asyncTimeout,
-            Clock clock) {
+            Clock clock,
+            MeterRegistry meters) {
         Map<String, PlatformAdapter> byProvider = new HashMap<>();
         if (adapters != null) {
             for (PlatformAdapter a : adapters) {
@@ -88,21 +93,11 @@ public final class PlatformReviewer {
         this.asyncTimeout = asyncTimeout != null && !asyncTimeout.isNegative() && !asyncTimeout.isZero()
                 ? asyncTimeout : Duration.ofMillis(2500);
         this.clock = clock != null ? clock : Clock.systemUTC();
+        this.meters = Objects.requireNonNull(meters, "meters");
     }
 
     public boolean hasAdapters() {
         return !adapters.isEmpty();
-    }
-
-    /** 检查渠道账号前缀：{@code wx_<openid>} / {@code dy_<openid>}。 */
-    public static String[] parseChannelAccount(String account) {
-        if (account != null && account.startsWith("wx_") && account.length() > 3) {
-            return new String[] {PlatformAdapter.PROVIDER_WECHAT, account.substring(3)};
-        }
-        if (account != null && account.startsWith("dy_") && account.length() > 3) {
-            return new String[] {PlatformAdapter.PROVIDER_DOUYIN, account.substring(3)};
-        }
-        return new String[] {"", ""};
     }
 
     public ReviewResult review(TextScene scene, long playerId, String account, String text, boolean asyncWorld) {
@@ -129,12 +124,15 @@ public final class PlatformReviewer {
         }
         if (scene == TextScene.TEXT_SCENE_CHAT_WORLD) {
             ReviewResult res = resolved.adapter().check(scene, resolved.openId(), text, worldTimeout);
-            if (res.outcome() == Outcome.UNAVAILABLE) {
-                return asyncWorld ? ReviewResult.pending(res.provider()) : ReviewResult.skip(res.provider());
+            if (res.outcome() == Outcome.UNAVAILABLE && asyncWorld) {
+                // 先行的短预算没等到不算平台故障：chat 用完整预算补审（reviewSync），那一次再记结局
+                count(resolved.adapter(), "deferred");
+                return ReviewResult.pending(res.provider());
             }
-            return res;
+            counted(resolved.adapter(), res);
+            return res.outcome() == Outcome.UNAVAILABLE ? ReviewResult.skip(res.provider()) : res;
         }
-        return resolved.adapter().check(scene, resolved.openId(), text, syncTimeout);
+        return counted(resolved.adapter(), resolved.adapter().check(scene, resolved.openId(), text, syncTimeout));
     }
 
     /** 完整预算的同步复检（{@code CheckPlatformText} RPC 使用）。 */
@@ -157,7 +155,20 @@ public final class PlatformReviewer {
             return ReviewResult.skip(PlatformAdapter.PROVIDER_WECHAT);
         }
         Duration budget = scene == TextScene.TEXT_SCENE_CHAT_WORLD ? asyncTimeout : syncTimeout;
-        return resolved.adapter().check(scene, resolved.openId(), text, budget);
+        return counted(resolved.adapter(), resolved.adapter().check(scene, resolved.openId(), text, budget));
+    }
+
+    /** 记一次平台调用的结局：世界频道的平台不可用会被改成先放行、后台补审，不在这里记的话平台挂了没有任何指标看得见。 */
+    private ReviewResult counted(PlatformAdapter adapter, ReviewResult result) {
+        count(adapter, result.outcome().name().toLowerCase(Locale.ROOT));
+        return result;
+    }
+
+    private void count(PlatformAdapter adapter, String outcome) {
+        Counter.builder("game.content.guard.platform.reviews")
+                .description("Calls to an external platform reviewer, by provider and outcome; deferred = the short world-chat budget ran out"
+                        + " and a full review follows")
+                .tag("provider", adapter.provider()).tag("outcome", outcome).register(meters).increment();
     }
 
     private Resolved resolveAdapter(long playerId, String account) throws Exception {

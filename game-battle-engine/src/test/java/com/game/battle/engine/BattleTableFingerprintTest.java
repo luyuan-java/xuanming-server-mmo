@@ -191,7 +191,7 @@ class BattleTableFingerprintTest {
         // 同步表之后这里会跳过，确认上一个用例仍绿后把新值抄过来（可与 mmorpg scene 启动日志里的指纹对照）
         assumeTrue(BASELINE_MMORPG_COMMIT.equals(contractSource().getProperty("mmorpg.commit")),
                 "config-data 已不是本稿基线 mmorpg 26ceb70ca 的数据，跳过固定指纹值");
-        assertThat(new TableBattleData(ConfigTables.load(TABLES)).fingerprint()).isEqualTo("9382fd045e8ceacd121d06e514bf3b13");
+        assertThat(new TableBattleData(ConfigTables.load(TABLES), TestTables.rewardConfig()).fingerprint()).isEqualTo("9382fd045e8ceacd121d06e514bf3b13");
     }
 
     // ---- 工具 ----

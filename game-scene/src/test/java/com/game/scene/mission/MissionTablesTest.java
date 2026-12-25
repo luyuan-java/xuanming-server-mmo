@@ -4,6 +4,7 @@ import static com.game.scene.mission.MissionFixtures.condition;
 import static com.game.scene.mission.MissionFixtures.edit;
 import static com.game.scene.mission.MissionFixtures.mission;
 import static com.game.scene.mission.MissionFixtures.newCondition;
+import static com.game.scene.mission.MissionFixtures.newMission;
 import static com.game.scene.mission.MissionFixtures.reward;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -70,6 +71,22 @@ class MissionTablesTest {
         assertThat(staticTip(edit().condition(condition(1).clearCondition1()).build().mission(4))).isZero();
         assertThat(staticTip(edit().condition(condition(1).clearCondition1().addCondition2(1)).build().mission(4)))
                 .isEqualTo(1003);
+    }
+
+    @Test
+    void 活跃度去重位是固定的_删掉前面的任务不挪位_没登记的排在后面() {
+        assertThat(MissionFixtures.shippedTables().missions()).extracting(MissionDef::id)
+                .as("新任务要补进 CREDITED_MISSION_BITS 的末尾").isSubsetOf(MissionTables.CREDITED_MISSION_BITS);
+
+        MissionTables tables = new MissionTables(List.of(newMission(30, 2, 1, 0).build(), newMission(2, 2, 1, 0).build(),
+                newMission(17, 2, 1, 0).build(), newMission(20, 2, 1, 0).build()),
+                List.of(), List.of(), List.of(), Set.of(), false, id -> true);
+
+        assertThat(tables.missionBitIndex(2)).isEqualTo(1);
+        assertThat(tables.missionBitIndex(17)).isEqualTo(16);
+        assertThat(tables.missionBitIndex(20)).isEqualTo(17);
+        assertThat(tables.missionBitIndex(30)).isEqualTo(18);
+        assertThat(tables.missionBitIndex(31)).isEqualTo(-1);
     }
 
     @Test

@@ -1,8 +1,10 @@
-# nacos profile：清空直连 URL，通过 Nacos 发现 game-mail / game-match。
+# nacos profile：清空直连 URL，通过 Nacos 发现 game-login / game-mail / game-match / game-rank。
 game:
   dubbo:
+    login-url: ""
     mail-url: ""
     match-url: ""
+    rank-url: ""
 
 dubbo:
   registry:

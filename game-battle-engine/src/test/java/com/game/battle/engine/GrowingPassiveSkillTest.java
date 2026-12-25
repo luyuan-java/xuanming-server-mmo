@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
 class GrowingPassiveSkillTest {
 
     private static final ConfigTables CONFIG = ConfigTables.load(Path.of("../config-data/tables"));
-    private static final TableBattleData TABLE_DATA = new TableBattleData(CONFIG);
+    private static final TableBattleData TABLE_DATA = new TableBattleData(CONFIG, TestTables.rewardConfig());
 
     private static final long HERO = 101L;
     private static final long ALLY = 102L;
@@ -254,7 +254,8 @@ class GrowingPassiveSkillTest {
         req.getPlayersBuilder(1).putSkillRanks(SKILL_GROWING_MAGIC, 1);
         TurnBattleEngine engine = start(req.build());
 
-        long[] expectedScaled = {630L, 660L, 690L, 720L, 750L, 750L};
+        // 对人战基础伤害 (1000 底伤 + 1000 攻击) × 0.25 = 500，每回合 +5%，5 层封顶
+        long[] expectedScaled = {525L, 550L, 575L, 600L, 625L, 625L};
         for (int round = 0; round < 6; round++) {
             engine.submitAction(HERO, cast(TEST_PHYS_STRIKE, ENEMY));
             engine.submitAction(ALLY, cast(TEST_MAGIC_STRIKE, ENEMY));
@@ -267,13 +268,13 @@ class GrowingPassiveSkillTest {
             assertThat(firstDamageTo(res, ALLY, ENEMY)).as("round=%d magic", round + 1).isEqualTo(expectedScaled[round]);
         }
 
-        // 第 7 回合互换伤害类型：愈战愈勇不加成法术，深谋远虑不加成物理（维持基础 600）。
+        // 第 7 回合互换伤害类型：愈战愈勇不加成法术，深谋远虑不加成物理（维持基础 500）。
         engine.submitAction(HERO, cast(TEST_MAGIC_STRIKE, ENEMY));
         engine.submitAction(ALLY, cast(TEST_PHYS_STRIKE, ENEMY));
         engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
         TurnResultS2C crossRes = engine.resolveCurrentRound();
-        assertThat(firstDamageTo(crossRes, HERO, ENEMY)).isEqualTo(600L);
-        assertThat(firstDamageTo(crossRes, ALLY, ENEMY)).isEqualTo(600L);
+        assertThat(firstDamageTo(crossRes, HERO, ENEMY)).isEqualTo(500L);
+        assertThat(firstDamageTo(crossRes, ALLY, ENEMY)).isEqualTo(500L);
     }
 
     @Test
@@ -288,7 +289,7 @@ class GrowingPassiveSkillTest {
             engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
             TurnResultS2C res = engine.resolveCurrentRound();
             if (round == 5) {
-                assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(840L);
+                assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(700L);
             }
         }
     }
@@ -321,7 +322,7 @@ class GrowingPassiveSkillTest {
             capEngine.submitAction(ALLY, cast(TEST_IDLE_SKILL, ALLY));
             capEngine.submitAction(ENEMY, cast(TEST_PHYS_STRIKE, HERO));
             TurnResultS2C res = capEngine.resolveCurrentRound();
-            assertThat(firstDamageTo(res, ENEMY, HERO)).isGreaterThanOrEqualTo(240L);
+            assertThat(firstDamageTo(res, ENEMY, HERO)).isGreaterThanOrEqualTo(200L);
         }
     }
 
@@ -356,13 +357,13 @@ class GrowingPassiveSkillTest {
         assertThat(findActor(res.getState(), HERO).getIsDead()).isFalse();
         assertThat(buffStacks(findActor(res.getState(), HERO), BUFF_GROWING_PHYS)).isEqualTo(2);
 
-        // 第 4 回合：复活存活后恢复叠层（2 -> 3 层 = 600*1.15=690 物理伤害）。
+        // 第 4 回合：复活存活后恢复叠层（2 -> 3 层 = 500*1.15=575 物理伤害）。
         engine.submitAction(HERO, cast(TEST_PHYS_STRIKE, ENEMY));
         engine.submitAction(ALLY, cast(TEST_IDLE_SKILL, ALLY));
         engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
         res = engine.resolveCurrentRound();
         assertThat(buffStacks(findActor(res.getState(), HERO), BUFF_GROWING_PHYS)).isEqualTo(3);
-        assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(690L);
+        assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(575L);
     }
 
     @Test
@@ -373,14 +374,14 @@ class GrowingPassiveSkillTest {
         addPlayer(req, 202L, 1, 90, 0);
         TurnBattleEngine engine = start(req.build());
 
-        // 第 1 回合未受击不叠层（0 层 -> 600）。
+        // 第 1 回合未受击不叠层（0 层 -> 500）。
         engine.submitAction(HERO, cast(TEST_PHYS_STRIKE, ENEMY));
         engine.submitAction(ALLY, cast(TEST_IDLE_SKILL, ALLY));
         engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
         engine.submitAction(202L, cast(TEST_IDLE_SKILL, 202L));
         TurnResultS2C res = engine.resolveCurrentRound();
         assertThat(buffStacks(findActor(res.getState(), HERO), BUFF_TAKE_MOMENTUM)).isZero();
-        assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(600L);
+        assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(500L);
 
         // 第 2 回合同轮被两名敌人击中仍仅叠 1 层。
         engine.submitAction(HERO, cast(TEST_IDLE_SKILL, HERO));
@@ -405,11 +406,11 @@ class GrowingPassiveSkillTest {
             engine.submitAction(202L, cast(TEST_IDLE_SKILL, 202L));
             res = engine.resolveCurrentRound();
             if (r == 7) {
-                assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(630L);
+                assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(525L);
                 assertThat(buffStacks(findActor(res.getState(), HERO), BUFF_TAKE_MOMENTUM)).isEqualTo(6);
             }
             if (r == 8) {
-                assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(636L);
+                assertThat(firstDamageTo(res, HERO, ENEMY)).isEqualTo(530L);
                 assertThat(buffStacks(findActor(res.getState(), HERO), BUFF_TAKE_MOMENTUM)).isEqualTo(7);
             }
         }
@@ -513,7 +514,8 @@ class GrowingPassiveSkillTest {
 
     private int countSealLanded(boolean withCtrlResist) {
         int landed = 0;
-        for (int seed = 1; seed <= 40; seed++) {
+        // 80 个种子：控制递减让两组的落地率一起下降，40 个拉不开足够的差距
+        for (int seed = 1; seed <= 80; seed++) {
             CreateBattleRequest.Builder req = baseRequest(0).setSeed(9000L + seed);
             req.getPlayersBuilder(2).setMaxHealth(200000L).getBaseAttributesBuilder().setHealth(200000L);
             if (withCtrlResist) req.getPlayersBuilder(0).putSkillRanks(SKILL_CTRL_RESIST, 1);
@@ -565,7 +567,7 @@ class GrowingPassiveSkillTest {
             engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
             TurnResultS2C res = engine.resolveCurrentRound();
             assertThat(buffStacks(findActor(res.getState(), petActorId), BUFF_PET_GROWTH)).isEqualTo(r);
-            if (r == 2) assertThat(firstDamageTo(res, petActorId, ENEMY)).isEqualTo(606L);
+            if (r == 2) assertThat(firstDamageTo(res, petActorId, ENEMY)).isEqualTo(505L);
         }
 
         // 阵亡清零但保留被动本体。
@@ -578,7 +580,7 @@ class GrowingPassiveSkillTest {
         assertThat(hasBuff(findActor(res.getState(), petActorId), BUFF_PET_GROWTH)).isTrue();
         assertThat(buffStacks(findActor(res.getState(), petActorId), BUFF_PET_GROWTH)).isZero();
 
-        // 复活后回到 0 层（600 伤），再次攻击重新叠至 1 层。
+        // 复活后回到 0 层（500 伤），再次攻击重新叠至 1 层。
         engine.submitAction(HERO, cast(TEST_IDLE_SKILL, HERO));
         engine.submitAction(ALLY, cast(TEST_REVIVE_SKILL, petActorId));
         engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
@@ -590,7 +592,7 @@ class GrowingPassiveSkillTest {
         engine.submitAction(ALLY, cast(TEST_IDLE_SKILL, ALLY));
         engine.submitAction(ENEMY, cast(TEST_IDLE_SKILL, ENEMY));
         res = engine.resolveCurrentRound();
-        assertThat(firstDamageTo(res, petActorId, ENEMY)).isEqualTo(600L);
+        assertThat(firstDamageTo(res, petActorId, ENEMY)).isEqualTo(500L);
         assertThat(buffStacks(findActor(res.getState(), petActorId), BUFF_PET_GROWTH)).isEqualTo(1);
 
         // 劝退同样清零层数。

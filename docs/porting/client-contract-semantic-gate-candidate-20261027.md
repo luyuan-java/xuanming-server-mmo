@@ -41,7 +41,7 @@
 - 来源：原 `SOURCE.properties`，包含两个完整小写 SHA：`mmorpg.commit`、`maps.source.commit`，拒绝重复键。
 - 可选外部清单：每行三个 TAB 分隔列 `id<TAB>key<TAB>证据及排除理由`，必须逐行精确匹配缺描述符的活方法；已存在描述符、墓碑、无关行全部拒绝。默认没有排除。
 
-当前 Java 同步器明确排除 `proto/etcd/`。固定源的 11 个 etcd 方法与当前 Java 消息号表逐号对上；证据样例在 `examples/contract-external-methods-92952c84.tsv`。它没有自动加载，也不证明旧来源 `f83da2e1…` 的 etcd 消息内容等同固定源；采用者须按两个实际输入版本各自评审证据。完全不同的外部方法不能因名称前缀碰巧像 etcd 自动排除。
+当前 Java 同步器明确排除 `proto/etcd/`。固定源的 11 个 etcd 方法与当前 Java 消息号表逐号对上；这 11 行现在是 `contract/external-methods.tsv`（2026-12-25 起由 `deploy/ci/compat-check.sh` 使用）。它不证明旧来源 `f83da2e1…` 的 etcd 消息内容等同固定源；采用者须按两个实际输入版本各自评审证据。完全不同的外部方法不能因名称前缀碰巧像 etcd 自动排除。
 
 输出可选 `--json`、`--text`、`--old-surface`、`--new-surface`。所有文本固定 UTF-8/LF、排序和转义稳定；JSON 含 format、exitCode、两份 surface SHA、范围、未覆盖清单、coverage、findings。finding 含 SHA ID、severity、code、path、before、after、accepted、reason。CLI 标准输出始终给可读报告；失败没有伪装成通过。每份输入上限 64 MiB。输出父目录须已经存在；拒绝输出覆盖输入、输出重复、输入/输出硬链接或两个输出之间的硬链接。报告按普通文件写入，本地可信输入路径仍由调用方保证执行中不被并发替换。
 
@@ -82,7 +82,7 @@ java -cp $contractClasspath com.game.contract.check.ContractCheck `
 exit $LASTEXITCODE
 ```
 
-Linux 用冒号连接 classpath，其余参数相同。旧基线必须来自可信旧发布构建/锁定提交的完整描述符及原目录；不能拿新 HEAD 同时充当 old/new。首次基线尚无真实发布清单时，不创造“上一版本”，不把自比较称为历史兼容通过。CI 真门禁还需补齐可信 baseline 的固定取得流程、其内容校验与审查清单授权；因此本批没有加入会假绿的 workflow 步骤。未来逐个尚支持的发布基线比较，可以防止仅相邻版本检查漏掉更早客户；长期已退役类型的累积台账仍需独立实现。
+Linux 用冒号连接 classpath，其余参数相同。旧基线必须来自可信旧发布构建/锁定提交的完整描述符及原目录；不能拿新 HEAD 同时充当 old/new。首次基线尚无真实发布清单时，不创造“上一版本”，不把自比较称为历史兼容通过。这一批当时没有接进 workflow；2026-12-25 起由 `ci.yml` 的 `compat` job 执行（`deploy/ci/compat-check.sh`，基点取自推送前的提交或合并请求的目标分支，放行清单是 `contract/accepted-breaks.tsv`，见 deploy-ci-spec §4.3）。未来逐个尚支持的发布基线比较，可以防止仅相邻版本检查漏掉更早客户；长期已退役类型的累积台账仍需独立实现。
 
 ## 测试与剩余工作
 

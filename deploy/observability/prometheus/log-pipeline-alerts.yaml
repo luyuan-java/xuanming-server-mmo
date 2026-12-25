@@ -1,0 +1,29 @@
+# 日志采集自己的告警：它坏了的话，别的服务出事时没有日志可看，审计兜底流水也回灌不了。
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: log-pipeline-alerts
+  labels: {release: kube-prometheus-stack}
+spec:
+  groups:
+    - name: log-pipeline.rules
+      interval: 30s
+      rules:
+        - alert: GameLogsNotDelivered
+          expr: |
+            sum by (namespace) (rate(loki_write_batch_retries_total[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "日志连续 10 分钟推不进 Loki"
+            description: "日志先留在各节点上，Loki 恢复后自动补推。但节点只留每个容器最近几份日志文件（kubelet 的 containerLogMaxSize 与 containerLogMaxFiles），拖得越久丢得越多。查 loki 的 Pod 与对象存储。"
+        - alert: GameLogsDropped
+          expr: |
+            sum by (namespace, reason) (increase(loki_write_dropped_entries_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有 {{ $value | printf \"%.0f\" }} 条日志被丢弃（{{ $labels.reason }}）"
+            description: "断线会一直重试，不计在这里；走到这里是 Loki 明确拒收：时间早于 7 天、单行过长或标签不合法，看 log-collector 的日志。刚装好时各节点上的旧日志会触发一次。"

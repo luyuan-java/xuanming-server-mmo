@@ -186,13 +186,13 @@ class EnhancePityAndMaterialLedgerTest {
         // 阶段一禁止领取天工淬灵符（3421），仅在阶段二解锁
         var stage1TalismanReject = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9100L).setExpectedRevision(0L)
-                .setCraftingMaterialCount(0).setEnhancementStoneCount(1).setRefineTalismanCount(19).build(), bagView, monWeek1);
+                .setCraftingMaterialCount(0).setEnhancementStoneCount(1).setRefineTalismanCount(19).build(), bagView, monWeek1, null);
         assertThat(stage1TalismanReject.getErrorMessage().getId())
                 .isEqualTo(com.game.table.CommonErrorTip.common_error.kInvalidParameter_VALUE);
 
         var claimRes = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9101L).setExpectedRevision(0L)
-                .setCraftingMaterialCount(1).setEnhancementStoneCount(19).build(), bagView, monWeek1);
+                .setCraftingMaterialCount(1).setEnhancementStoneCount(19).build(), bagView, monWeek1, null);
         assertThat(claimRes.getErrorMessage().getId()).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.CRAFTING_MATERIAL_ID)).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isZero();
@@ -271,7 +271,7 @@ class EnhancePityAndMaterialLedgerTest {
         long revBeforeStage2Claim = player.clientRequestLedger().materialReward().getRevision();
         var stage2TalismanClaim = f.craft.claimMaterialReward(player, ClaimEquipmentMaterialRewardRequest.newBuilder()
                 .setClientRequestId(9155L).setExpectedRevision(revBeforeStage2Claim)
-                .setCraftingMaterialCount(0).setEnhancementStoneCount(1).setRefineTalismanCount(19).build(), bagView, week14Ms);
+                .setCraftingMaterialCount(0).setEnhancementStoneCount(1).setRefineTalismanCount(19).build(), bagView, week14Ms, null);
         assertThat(stage2TalismanClaim.getErrorMessage().getId()).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.REFINE_TALISMAN_ID)).isZero();
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isEqualTo(19L);
@@ -332,7 +332,7 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(blocked.tip()).isEqualTo(equip_error.kEquipBindConfirmRequired_VALUE);
         assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).bound()).isFalse();
 
-        // 确认 allow_bound_materials=true：主材仍严扣可交易 3002（18->17，绑定 3002 不误耗），副材扣绑定 3421（29->0），即使 +11 失败也立刻传染变绑
+        // 确认 allow_bound_materials=true：装备反正要转绑，两种材料都先扣绑定堆（绑定 3002 10->9、可交易的 18 颗不动，3421 29->0），即使 +11 失败也立刻传染变绑
         var confirmedFail = service.enhance(player, EnhanceEquipRequest.newBuilder()
                 .setItemId(weapon.guid()).setExpectedLevel(10).setExpectedPityCount(0)
                 .setAllowBoundMaterials(true).setClientRequestId(5103L).build());
@@ -340,7 +340,8 @@ class EnhancePityAndMaterialLedgerTest {
         assertThat(confirmedFail.success()).isFalse();
         assertThat(confirmedFail.enhancePityCount()).isEqualTo(1);
         assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).bound()).isTrue();
-        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(17L);
+        assertThat(player.bags().bag(BagType.INVENTORY).item(weapon.guid()).equipment().getBoundFromTradable()).isTrue();
+        assertThat(player.bags().bag(BagType.INVENTORY).plainTradableQuantity(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(18L);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.ENHANCEMENT_STONE_ID)).isEqualTo(27L);
         assertThat(player.bags().bag(BagType.INVENTORY).total(EquipmentCraftService.REFINE_TALISMAN_ID)).isZero();
     }

@@ -204,13 +204,6 @@ class TradeDispatcherTest {
 
         assertThat(reply).isEqualTo(ENVELOPE_1003);
         assertThat(requests(TradeMethods.SEED_LISTING, "forbidden")).isEqualTo(1);
-
-        int envId = REGISTRY.requireId(TradeMethods.ADMIN_SERVICE, TradeMethods.RECORD_SELLER_ENVIRONMENT);
-        int vioId = REGISTRY.requireId(TradeMethods.ADMIN_SERVICE, TradeMethods.RECORD_SELLER_VIOLATION);
-        assertThat(done(d.dispatch(call(envId, PLAYER_B, ByteString.EMPTY)))).isEqualTo(ENVELOPE_1003);
-        assertThat(done(d.dispatch(call(vioId, PLAYER_B, ByteString.EMPTY)))).isEqualTo(ENVELOPE_1003);
-        assertThat(requests(TradeMethods.RECORD_SELLER_ENVIRONMENT, "forbidden")).isEqualTo(1);
-        assertThat(requests(TradeMethods.RECORD_SELLER_VIOLATION, "forbidden")).isEqualTo(1);
         assertThat(f.store.calls).isEmpty();
     }
 
@@ -331,7 +324,7 @@ class TradeDispatcherTest {
     @Test
     void 处理器抛RuntimeException回in_band1003_计internal_error() throws Exception {
         TradeServiceFixture broken = new TradeServiceFixture();
-        JubaozhaiService service = new JubaozhaiService(broken.store, broken.homes, broken.metrics,
+        JubaozhaiService service = new JubaozhaiService(broken.store, broken.homes, () -> broken.mergedZones, broken.metrics,
                 TradeServiceFixture.market(MarketScope.MARKET_SCOPE_GLOBAL), () -> {
                     throw new IllegalStateException("时钟坏了");
                 });
@@ -351,7 +344,7 @@ class TradeDispatcherTest {
     @Test
     void 处理器抛Error时future照样完成() throws Exception {
         TradeServiceFixture broken = new TradeServiceFixture();
-        JubaozhaiService service = new JubaozhaiService(broken.store, broken.homes, broken.metrics,
+        JubaozhaiService service = new JubaozhaiService(broken.store, broken.homes, () -> broken.mergedZones, broken.metrics,
                 TradeServiceFixture.market(MarketScope.MARKET_SCOPE_GLOBAL), () -> {
                     throw new AssertionError("模拟 Error");
                 });

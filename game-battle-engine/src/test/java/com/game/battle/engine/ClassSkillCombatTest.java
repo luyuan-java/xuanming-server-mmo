@@ -41,11 +41,12 @@ class ClassSkillCombatTest {
         add(actor, 11, -.95); add(actor, 13, .5);
         add(actor, 99, 100); add(actor, 404, 100);
         actor.state().getBuffsBuilder(0).setLayer(100);
-        var combat = new ClassSkillCombat(data);
-        assertThat(combat.effectivePhysicalAttack(actor)).isEqualTo(1150);
-        assertThat(combat.effectiveDefense(actor)).isEqualTo(80);
-        assertThat(combat.effectiveSpeed(actor)).isEqualTo(150);
-        assertThat(combat.statMultiplier(actor, ClassSkillCombat.Stat.PHYSICAL_ATTACK, .6)).isCloseTo(1.35, within(1e-15));
+        var ctx = new BattleContext(data, 4, 1);
+        assertThat(ctx.effectivePhysicalAttack(actor)).isEqualTo(1150);
+        assertThat(ctx.effectiveDefense(actor)).isEqualTo(80);
+        assertThat(ctx.effectiveSpeed(actor)).isEqualTo(150);
+        assertThat(new ClassSkillCombat(data).statMultiplier(actor, ClassSkillCombat.Stat.PHYSICAL_ATTACK, .6))
+                .isCloseTo(1.35, within(1e-15));
         assertThat(actor.physicalAttack()).isEqualTo(1000);
         assertThat(actor.defense()).isEqualTo(800);
         assertThat(actor.speed()).isEqualTo(100);
@@ -56,13 +57,13 @@ class ClassSkillCombatTest {
         var data = new MemoryBattleData();
         data.addBuff(10).setBuffType(10);
         var actor = unit(1, 0, 101, 0, 0);
-        var combat = new ClassSkillCombat(data);
+        var ctx = new BattleContext(data, 4, 1);
         add(actor, 10, 0); add(actor, 10, Double.NaN);
-        assertThat(combat.effectivePhysicalAttack(actor)).isEqualTo(101);
+        assertThat(ctx.effectivePhysicalAttack(actor)).isEqualTo(101);
         add(actor, 10, .25);
-        assertThat(combat.effectivePhysicalAttack(actor)).isEqualTo(126);
+        assertThat(ctx.effectivePhysicalAttack(actor)).isEqualTo(126);
         add(actor, 10, Double.POSITIVE_INFINITY); add(actor, 10, Double.NEGATIVE_INFINITY);
-        assertThat(combat.effectivePhysicalAttack(actor)).isEqualTo(10);
+        assertThat(ctx.effectivePhysicalAttack(actor)).isEqualTo(10);
     }
 
     @Test
@@ -129,7 +130,7 @@ class ClassSkillCombatTest {
         add(target, 11, 1);
         for (int type : new int[]{0, 1, 99}) {
             assertThat(ctx.damageBeforeCriticalRoll(caster, target, 100, 0, 1, type)).isEqualTo(40);
-            assertThat(new BattleContext(data, 3, 1).damageBeforeCriticalRoll(caster, target, 100, 0, 1, type)).isEqualTo(12);
+            assertThat(new BattleContext(data, 3, 1).damageBeforeCriticalRoll(caster, target, 100, 0, 1, type)).isEqualTo(10);
         }
         assertThat(target.defense()).isEqualTo(480);
         assertThat(target.health()).isEqualTo(1000);
@@ -167,7 +168,7 @@ class ClassSkillCombatTest {
                 double chance = Math.min(1.0, Unsigned.toDouble(crit) / 100.0);
                 double expected = CombatDamageRules.damageBeforeCritical(17.25, 7, 123, 1.2, 19, 37,
                         EquipmentCombatRules.resistance(5, target.combat(), type), 13);
-                if (mode != 4) expected *= .3;
+                if (mode != 4) expected *= .25;
                 boolean critical = chance > 0 && oracle.rand01() < chance;
                 if (critical) expected *= 2;
                 var actual = ctx.calculateFinalDamage(caster, target, 17.25, 123, 1.2, type);
@@ -239,7 +240,7 @@ class ClassSkillCombatTest {
     }
 
     @Test
-    void 职业幅度不沿子buff传播_瞬时父条目仍当场移除() {
+    void 职业幅度不沿子buff传播_挂载时不反挂施法者_瞬时父条目仍当场移除() {
         var data = new MemoryBattleData();
         data.addBuff(10).setBuffType(10).addSubBuff(11).addTargetSubBuff(13);
         data.addBuff(11).setBuffType(11).setDuration(12);
@@ -250,15 +251,13 @@ class ClassSkillCombatTest {
         var events = TurnResultS2C.newBuilder(); ctx.events().startRound(events);
         new BuffEngine(ctx).addBuffToActor(target, 10, 2, 0, .5);
         assertThat(target.state().getBuffsList()).extracting(BattleBuffEntry::getBuffTableId).containsExactly(11);
-        assertThat(caster.state().getBuffsList()).extracting(BattleBuffEntry::getBuffTableId).containsExactly(13);
+        assertThat(caster.state().getBuffsList()).as("target_sub_buff 要有受击目标才挂，挂载时不反挂施法者").isEmpty();
         assertThat(target.state().getBuffs(0).getStatPercent()).isZero();
         assertThat(target.state().getBuffs(0).getAppliedRound()).isZero();
-        assertThat(caster.state().getBuffs(0).getStatPercent()).isZero();
-        assertThat(caster.state().getBuffs(0).getAppliedRound()).isZero();
         assertThat(ctx.effectiveDefense(target)).isEqualTo(100);
         assertThat(ctx.effectiveSpeed(caster)).isEqualTo(100);
-        assertThat(events.getEventsList()).extracting(event -> event.getBuffTableId()).containsExactly(10, 11, 13, 10);
-        assertThat(events.getEvents(3).getEventType()).isEqualTo(eBattleEventType.BATTLE_EVENT_BUFF_REMOVE);
+        assertThat(events.getEventsList()).extracting(event -> event.getBuffTableId()).containsExactly(10, 11, 10);
+        assertThat(events.getEvents(2).getEventType()).isEqualTo(eBattleEventType.BATTLE_EVENT_BUFF_REMOVE);
     }
 
     @Test

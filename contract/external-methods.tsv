@@ -1,0 +1,13 @@
+# 协议描述里没有、但消息号表里仍是活号的内部方法（deploy/ci/compat-check.sh 用）。列：消息号 TAB 方法 TAB 依据与理由。
+# 工具逐行核对：多一行、少一行、号与名对不上都拒绝。主仓把方法改成墓碑或补上描述时，同一个提交删掉这里对应的行。
+0	KVCompact	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.KV.Compact；内部 etcd，ContractSync 排除 proto/etcd/
+4	LeaseLeaseLeases	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.Lease.LeaseLeases；内部 etcd，ContractSync 排除 proto/etcd/
+5	LeaseLeaseGrant	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.Lease.LeaseGrant；内部 etcd，ContractSync 排除 proto/etcd/
+6	WatchWatch	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.Watch.Watch；内部 etcd，ContractSync 排除 proto/etcd/
+13	LeaseLeaseKeepAlive	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.Lease.LeaseKeepAlive；内部 etcd，ContractSync 排除 proto/etcd/
+20	KVPut	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.KV.Put；内部 etcd，ContractSync 排除 proto/etcd/
+22	KVDeleteRange	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.KV.DeleteRange；内部 etcd，ContractSync 排除 proto/etcd/
+25	KVTxn	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.KV.Txn；内部 etcd，ContractSync 排除 proto/etcd/
+59	KVRange	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.KV.Range；内部 etcd，ContractSync 排除 proto/etcd/
+73	LeaseLeaseRevoke	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.Lease.LeaseRevoke；内部 etcd，ContractSync 排除 proto/etcd/
+80	LeaseLeaseTimeToLive	92952c84b00f5dd45bf3b05ed4d08b9d7b5bd1b5:proto/etcd/etcd.proto etcdserverpb.Lease.LeaseTimeToLive；内部 etcd，ContractSync 排除 proto/etcd/

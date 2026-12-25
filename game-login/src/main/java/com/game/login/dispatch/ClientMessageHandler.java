@@ -40,7 +40,7 @@ public interface ClientMessageHandler<Req extends Message> {
      * {@link #handle(SessionContext, Message, long, long) handle(session, request, queuedNanos, NO_CALLER_DEADLINE)}。
      *
      * <p>gate 调 login 的 Dubbo 超时从 gate 发出请求就开始计，排队同样耗掉这段等待；超时一到 gate 就放行同一会话的下一条请求。
-     * 所以有请求预算的处理器（建角、进游戏、轮换 refresh）的截止取「受理时刻 + 预算」（含排队），
+     * 所以有请求预算的处理器（登录、建角、进游戏、轮换 refresh）的截止取「受理时刻 + 预算」（含排队），
      * 不按开始处理的时刻算——积压时按后者算的截止本身就晚于 gate 放行。其余处理器走缺省实现，忽略排队时长。
      * 传时长而不传受理时刻的绝对读数：处理器的单调时钟可以注入（测试用），不必与分发器的时钟是同一个。
      */

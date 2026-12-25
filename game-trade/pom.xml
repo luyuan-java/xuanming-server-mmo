@@ -12,7 +12,7 @@
 
     <artifactId>game-trade</artifactId>
     <name>game-trade</name>
-    <description>聚宝斋服（Spring Boot + Dubbo 提供方，group trade）：只读面——浏览 196 / 详情 197 / 收藏 198 / 货架 200，外加 dev 播种管理接口；两张表（trade_listing、trade_favorite）经 game-pbmysql 建表（批次 4.7，docs/porting/trade-spec.md）</description>
+    <description>交易服（Spring Boot + Dubbo 提供方，group trade）：聚宝斋、官方商城发货、当面交易、寄售、集市、竞拍、悬赏求书、人民币寄售与卖家信用（docs/porting/trade-spec.md §12）</description>
 
     <dependencies>
         <dependency>
@@ -84,6 +84,11 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

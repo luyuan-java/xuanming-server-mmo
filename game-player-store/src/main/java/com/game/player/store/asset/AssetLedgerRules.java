@@ -10,10 +10,10 @@ import java.util.Set;
  * 共用这一份代码——同基线「C++ 与 Go 两份实现跑同一张用例表」（{@code go/shared/assetop/classify.go:10-14}）的目的，
  * Java 直接做成同一份实现，分叉无从发生。规则同 mmorpg {@code asset_op_ledger.cpp}：
  * <ul>
- *   <li>每条流一个 1024 位窗口，覆盖 (watermark, watermark + 1024]；位 i 对应 seq = watermark + 1 + i，存在第 i/64 个字的第 i%64 位
+ *   <li>每条流一个 W = {@link #WINDOW_BITS} 位窗口，覆盖 (watermark, watermark + W]；位 i 对应 seq = watermark + 1 + i，存在第 i/64 个字的第 i%64 位
  *       （与基线的逐位契约，{@code classify.go:131-140}）；</li>
  *   <li>两组位：seen（见过）与 applied（已应用，⊆ seen）；见过未应用 = 拒绝；</li>
- *   <li>同纪元跳号上限 seq ≤ max_seq + 1024（max_seq 接近 uint64 上限时上限不可表示，任何 seq 都不算超，{@code classify.go:105-113}）；</li>
+ *   <li>同纪元跳号上限 seq ≤ max_seq + W（max_seq 接近 uint64 上限时上限不可表示，任何 seq 都不算超，{@code classify.go:105-113}）；</li>
  *   <li>请求纪元更大时按空账本看（真正的整条流重置只在 scene 确定要记账时做）。</li>
  * </ul>
  * 所有 seq / 纪元 / watermark 都是 uint64，放在 long 里按无符号比较。
@@ -23,14 +23,30 @@ import java.util.Set;
  */
 public final class AssetLedgerRules {
 
-    public static final int WINDOW_BITS = 1024;
+    /**
+     * 窗口位数 W。窗口内每个已记账 seq 留一条约 45 字节的回执，所以 W 直接决定账本在玩家存档里的体积上限；取值的证明与容量换算见主仓
+     * {@code player-data-capacity-and-slimming-audit.md} §7.1，与 C++ {@code kAssetOpWindowBits} / Go {@code assetop.WindowBits} 相等。
+     */
+    public static final int WINDOW_BITS = 256;
     public static final int WINDOW_WORDS = WINDOW_BITS / 64;
     public static final int MAX_REJECTIONS = 64;
     public static final int MAX_PARTIAL_SEQS = WINDOW_BITS;
-    public static final long MAX_SEQ_JUMP = 1024;
-    /** UINT64_MAX − 1024：watermark 超过它时 watermark + 1024 会回绕。 */
+    /** 跳号上限与窗口同宽，是证明取的值，不单独调。 */
+    public static final long MAX_SEQ_JUMP = WINDOW_BITS;
+
+    // 以下两个是调用方（帮会 / 交易 / 邮件）分配 seq 之前的守卫，与窗口同属一条正确性证明，不是可调业务数值（go/shared/assetop DefaultLimits）。
+
+    /** 本纪元未决行数上限：未决行数 ≥ 它就不再发新操作。 */
+    public static final int MAX_PENDING = 16;
+    /**
+     * 跨度上限：{@code next_seq − 最小未决 seq ≥ 它} 就不再发新操作。未决 seq 留在窗内只要求它 ≤ W；另一半留给「scene 从未见过就被终结」的号
+     * （人工终结、自动放弃），它们会拉开 next_seq 与 scene max_seq 的距离，累计不超过 W − MAX_SPAN 时新号仍不撞跳号上限。
+     */
+    public static final long MAX_SPAN = WINDOW_BITS / 2;
+
+    /** UINT64_MAX − W：watermark 超过它时 watermark + W 会回绕。 */
     public static final long WATERMARK_LIMIT = -1L - WINDOW_BITS;
-    /** UINT64_MAX − 1024：max_seq 超过它时跳号上限不可表示，任何 seq 都不算跳号（同基线）。 */
+    /** UINT64_MAX − W：max_seq 超过它时跳号上限不可表示，任何 seq 都不算跳号（同基线）。 */
     static final long JUMP_CAP_LIMIT = -1L - MAX_SEQ_JUMP;
 
     /**
@@ -48,10 +64,10 @@ public final class AssetLedgerRules {
 
         long maxSeq();
 
-        /** seen 位图第 word 个字（0 ≤ word < 16）。 */
+        /** seen 位图第 word 个字（0 ≤ word < {@link #WINDOW_WORDS}）。 */
         long seenWord(int word);
 
-        /** applied 位图第 word 个字（0 ≤ word < 16）。 */
+        /** applied 位图第 word 个字（0 ≤ word < {@link #WINDOW_WORDS}）。 */
         long appliedWord(int word);
     }
 
@@ -150,10 +166,10 @@ public final class AssetLedgerRules {
             return prefix + "stream_epoch = 0";
         }
         if (ledger.getSeenBitsCount() != WINDOW_WORDS) {
-            return prefix + "seen_bits 数量=" + ledger.getSeenBitsCount() + " 应为 16";
+            return prefix + "seen_bits 数量=" + ledger.getSeenBitsCount() + " 应为 " + WINDOW_WORDS;
         }
         if (ledger.getAppliedBitsCount() != WINDOW_WORDS) {
-            return prefix + "applied_bits 数量=" + ledger.getAppliedBitsCount() + " 应为 16";
+            return prefix + "applied_bits 数量=" + ledger.getAppliedBitsCount() + " 应为 " + WINDOW_WORDS;
         }
         long[] seen = new long[WINDOW_WORDS];
         long[] applied = new long[WINDOW_WORDS];
@@ -191,7 +207,7 @@ public final class AssetLedgerRules {
             }
         }
         if (ledger.getPartialSeqsCount() > MAX_PARTIAL_SEQS) {
-            return prefix + "partial_seqs 数量=" + ledger.getPartialSeqsCount() + " 超过 64";
+            return prefix + "partial_seqs 数量=" + ledger.getPartialSeqsCount() + " 超过 " + MAX_PARTIAL_SEQS;
         }
         previous = 0;
         for (int i = 0; i < ledger.getPartialSeqsCount(); i++) {
@@ -224,7 +240,7 @@ public final class AssetLedgerRules {
         return null;
     }
 
-    /** seq ∈ (watermark, watermark + 1024]（调用前已确认 watermark 不会溢出）。 */
+    /** seq ∈ (watermark, watermark + W]（调用前已确认 watermark 不会溢出）。 */
     private static boolean insideWindow(long watermark, long seq) {
         return Long.compareUnsigned(seq, watermark) > 0 && Long.compareUnsigned(seq, watermark + WINDOW_BITS) <= 0;
     }

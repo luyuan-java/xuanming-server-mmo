@@ -39,6 +39,22 @@ class DataMetricsPrometheusTest {
     }
 
     @Test
+    void 落库耗时带直方图桶_死信与清理的失败计数先报0_清理进度按Unix秒() {
+        metrics.registerConsumer("transaction_log");
+        metrics.registerRetention("transaction_log", Duration.ofDays(180));
+        metrics.insertTime("transaction_log", Duration.ofMillis(1200).toNanos());
+        metrics.retentionPurgedUntil("transaction_log", 1_800_000_000_999L);
+
+        assertThat(samples())
+                .containsEntry("game_data_db_insert_seconds_bucket{consumer=\"transaction_log\",le=\"1.0\"}", 0.0)
+                .containsEntry("game_data_db_insert_seconds_bucket{consumer=\"transaction_log\",le=\"2.5\"}", 1.0)
+                .containsEntry("game_data_kafka_dead_letter_errors_total{consumer=\"transaction_log\"}", 0.0)
+                .containsEntry("game_data_retention_failures_total{table=\"transaction_log\"}", 0.0)
+                .containsEntry("game_data_retention_keep_seconds{table=\"transaction_log\"}", 180 * 86_400.0)
+                .containsEntry("game_data_retention_purged_until_unixtime{table=\"transaction_log\"}", 1_800_000_000.0);
+    }
+
+    @Test
     void 作业耗时与帮会检查耗时_导出名是game_data_ops_job_seconds与game_data_rollback_guild_check_seconds_不多一截seconds() {
         metrics.opsJob("rollback", "succeeded", Duration.ofMillis(1500).toNanos());
         metrics.opsJob("rollback", "failed", Duration.ofMillis(500).toNanos());

@@ -180,7 +180,7 @@ class BattleResultIngestTest {
     }
 
     @Test
-    void 全球模式损坏消息不提交原位点_监督重启仍不处理后续消息() {
+    void 全球模式损坏消息不提交原位点_同分区后续消息不越过它_消费循环不退出() {
         verifyDamagedPayloadPolicy(true);
     }
 
@@ -204,8 +204,9 @@ class BattleResultIngestTest {
                 }
             };
             consumer.schedulePollTask(() -> {
-                consumer.rebalance(List.of(tp));
+                consumer.commitAsync(Map.of(tp, new org.apache.kafka.clients.consumer.OffsetAndMetadata(0)), null);
                 consumer.updateBeginningOffsets(Map.of(tp, 0L));
+                consumer.rebalance(List.of(tp));
                 consumer.addRecord(new ConsumerRecord<>(TOPIC, 0, 0, "bad", new byte[] {(byte) 0xFF}));
                 consumer.addRecord(new ConsumerRecord<>(TOPIC, 0, 1, "9001", result(9001)));
             });
@@ -218,8 +219,9 @@ class BattleResultIngestTest {
         ingest.start();
         try {
             if (global) {
-                await().atMost(WAIT).until(() -> consumers.size() >= 2);
-                assertThat(consumers.get(0).closed()).isTrue();
+                await().atMost(WAIT).until(() -> !consumers.isEmpty() && consumers.get(0).paused().contains(tp));
+                assertThat(consumers).as("坏消息只停它的分区，不重建消费者").hasSize(1);
+                assertThat(ingest.consuming()).isTrue();
                 assertThat(committed).as("全球损坏原件未经 SQL 确认不能提交").isEmpty();
                 assertThat(handled).as("坏原件之后的消息也不能越过未提交位点").isEmpty();
             } else {
@@ -361,8 +363,8 @@ class BattleResultIngestTest {
         BattleResultIngest started = ingest(true, () -> {
             MockConsumer<String, byte[]> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
             consumer.schedulePollTask(() -> {
-                consumer.rebalance(List.of(tp));
                 consumer.updateBeginningOffsets(Map.of(tp, 0L));
+                consumer.rebalance(List.of(tp));
                 consumer.addRecord(new ConsumerRecord<>(TOPIC, 0, 0, "9001", result(9001)));
                 consumer.addRecord(new ConsumerRecord<>(TOPIC, 0, 1, "9002", result(9002)));
             });

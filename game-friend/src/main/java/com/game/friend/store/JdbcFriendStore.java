@@ -1,6 +1,8 @@
 package com.game.friend.store;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
+import com.game.discovery.sql.AuthorityJdbc;
 import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -8,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.LongSupplier;
@@ -18,7 +21,7 @@ import org.slf4j.LoggerFactory;
 /**
  * {@link FriendStore} 的 MySQL 实现（语句与锁序逐条对齐 mmorpg friend_repo.go / block_repo.go，编号见 friend-spec.md §1.5）。
  *
- * <p><b>守卫事务骨架</b>（Add / Accept / Remove / Block 共用，{@link #guarded}）：
+ * <p><b>守卫事务骨架</b>（Add / Accept / Remove / Block 共用，{@link #guardedWrite}）：
  * <ol>
  *   <li>守卫事务外、独立 RC 事务：按玩家号无符号升序给双方补容量行（{@link #ensureCapacityRows}：权威边数 COUNT + INSERT，绝不猜 0；已有行只持锁，不再执行无效更新；
  *       缺行并发创建的 1062 回滚后重读；系统补行 1213 按原预算重跑，至多 3 遍）——并入守卫事务会与别的事务互持新插行、抢同一接收者的行，形成插入意向锁死锁；</li>
@@ -33,7 +36,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p><b>请求预算</b>（spec §7.3）：每条语句的查询超时 = min(配置上限, 剩余预算向上取整到秒)；预算用完不再取连接、不再发语句、
  * 不再重试，守卫事务在提交前再查一次（过了就回滚）——gate 已经判超时、客户端看到失败的请求，不会在之后落库（否则重试撞「已申请」）。
- * Reject / Unblock 的单条写同样放进显式事务、提交前查预算（{@link #singleStatementWrite}）：查询超时只能按秒向上取整，自动提交的语句
+ * Reject / Unblock 的单条写与删角清理同样放进显式事务、提交前查预算（{@link #writeTransaction}）：查询超时只能按秒向上取整，自动提交的语句
  * 在锁等待里可以越过截止近 1 s 才自行提交，那时 gate 可能已放行同一会话的下一条（mmorpg client-request-ordering.md §6.1）。
  * 事务外补容量行（INSERT，从不覆盖已有行，之后的每个写者都先核容量行）独立提交；客户端视图先在独立事务验证 P，系统入口仍按玩家独立提交。
  *
@@ -66,8 +69,8 @@ public final class JdbcFriendStore implements FriendStore {
     static final String COUNT_OUTGOING = "SELECT COUNT(*) FROM friend_request WHERE from_player_id = ? AND status = ?";
     static final String COUNT_INCOMING = "SELECT COUNT(*) FROM friend_request WHERE to_player_id = ? AND status = ?";
     // S9：申请 upsert（VALUES() 为 TiDB 可移植）
-    static final String UPSERT_REQUEST = "INSERT INTO friend_request (from_player_id, to_player_id, request_time_ms, status, updated_ms, request_id)"
-            + " VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE request_id = VALUES(request_id), status = VALUES(status),"
+    static final String UPSERT_REQUEST = "INSERT INTO friend_request (from_player_id, to_player_id, request_time_ms, status, updated_ms, request_id, work_shard)"
+            + " VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE request_id = VALUES(request_id), status = VALUES(status),"
             + " request_time_ms = VALUES(request_time_ms), updated_ms = VALUES(updated_ms)";
     // 非锁定定位只用于取得守卫的玩家对；请求身份必须在守卫内再按完整主键复核。非唯一索引读两条，碰撞即拒绝。
     static final String FIND_REQUEST = "SELECT from_player_id, to_player_id, status, request_id, request_time_ms"
@@ -103,6 +106,23 @@ public final class JdbcFriendStore implements FriendStore {
             + " WHERE to_player_id = ? AND status = ? ORDER BY from_player_id LIMIT ?";
     static final String LIST_BLOCKS = "SELECT blocked_player_id, since_ms FROM friend_block WHERE player_id = ?"
             + " ORDER BY blocked_player_id LIMIT ?";
+    // 服务间关系校验：按完整主键点查，不经有上限的列表读
+    static final String BLOCK_EXISTS = "SELECT 1 FROM friend_block WHERE player_id = ? AND blocked_player_id = ?";
+    static final String EDGE_SINCE = "SELECT since_ms FROM friend WHERE player_id = ? AND friend_player_id = ?";
+    // 删角清理：清单是普通读（角色行已删，涉及他的写事务都先锁他的角色行，此后没有人能给他新增关系），删一律完整主键点操作
+    static final String COUNT_ROLE = "SELECT COUNT(*) FROM player WHERE player_id = ?";
+    static final String PURGE_FRIENDS = "SELECT friend_player_id AS peer FROM friend WHERE player_id = ?"
+            + " UNION SELECT player_id AS peer FROM friend WHERE friend_player_id = ? ORDER BY peer LIMIT ?";
+    static final String PURGE_REQUESTS = "SELECT from_player_id, to_player_id FROM friend_request WHERE from_player_id = ?"
+            + " UNION ALL SELECT from_player_id, to_player_id FROM friend_request WHERE to_player_id = ? LIMIT ?";
+    static final String DELETE_REQUEST = "DELETE FROM friend_request WHERE from_player_id = ? AND to_player_id = ?";
+    static final String PURGE_BLOCKS = "SELECT player_id, blocked_player_id FROM friend_block WHERE player_id = ?"
+            + " UNION ALL SELECT player_id, blocked_player_id FROM friend_block WHERE blocked_player_id = ? LIMIT ?";
+    static final String DELETE_CAPACITY = "DELETE FROM friend_capacity WHERE player_id = ?";
+    /** 删角清理一个事务至多几条写语句。 */
+    static final int PURGE_BATCH_STATEMENTS = 200;
+    /** 一名好友 5 条语句：点锁容量行、删两个方向的边、双方各减一次好友数。 */
+    static final int PURGE_FRIENDS_PER_BATCH = PURGE_BATCH_STATEMENTS / 5;
 
     /** 事件回调（指标）：守卫缺行、补行死锁/并发创建重试、计数下溢被拦。 */
     public interface Events {
@@ -219,7 +239,7 @@ public final class JdbcFriendStore implements FriendStore {
                 if (allocated == 0) {
                     return rollback(new AddAttempt(null, true));
                 }
-                update(db, UPSERT_REQUEST, uid(from), uid(to), now, STATUS_PENDING, now, uid(allocated));
+                update(db, UPSERT_REQUEST, uid(from), uid(to), now, STATUS_PENDING, now, uid(allocated), WorkShard.shardOf(from));
                 return commit(new AddAttempt(new AddOutcome(AddResult.OK, allocated, true), false));
             });
             if (!attempt.needsId()) {
@@ -329,42 +349,39 @@ public final class JdbcFriendStore implements FriendStore {
         if (!autocommitExists(deadline, EDGE_EXISTS_EITHER, uid(me), uid(target), uid(target), uid(me))) {
             return RemoveResult.NOT_FRIENDS;
         }
-        guarded(me, target, deadline, (db, counts, now) -> {
-            deleteFriendEdges(db, me, target, now);
-            return null;
-        });
-        return RemoveResult.REMOVED;
+        return guardedWrite(me, target, deadline, (db, counts, now) -> commit(deleteFriendEdges(db, me, target, now)
+                ? RemoveResult.REMOVED : RemoveResult.NOT_FRIENDS));
     }
 
     @Override
-    public BlockResult block(long me, long target, Deadline deadline) {
+    public BlockOutcome block(long me, long target, Deadline deadline) {
         requireActor(me);
         checkPair(me, target);
         if (limits.maxBlocks() > 0) {
             // 事务外快速判满（不补容量行）；已拉黑过的目标不按名额拒：重复拉黑幂等成功，还要靠下面收敛残留
             long[] quota = autocommitBlockQuota(deadline, target, me);
             if (quota[1] == 0 && quota[0] >= limits.maxBlocks()) {
-                return BlockResult.BLOCK_LIST_FULL;
+                return new BlockOutcome(BlockResult.BLOCK_LIST_FULL, false, false);
             }
         }
-        BlockResult rejected = guarded(me, target, deadline, (db, counts, now) -> {
+        return guardedWrite(me, target, deadline, (db, counts, now) -> {
             // 单向判定：「A 拉黑了 B」不能让「B 拉黑 A」被当成重复而不写
             boolean already = exists(db, LOCK_BLOCK, me, target);
             if (!already) {
                 if (limits.maxBlocks() > 0 && count(db, COUNT_BLOCKS, uid(me)) >= limits.maxBlocks()) {
-                    return BlockResult.BLOCK_LIST_FULL;
+                    return rollback(new BlockOutcome(BlockResult.BLOCK_LIST_FULL, false, false));
                 }
                 // ODKU 而非 INSERT IGNORE：这一行可能是 Unblock 刚删、未 purge 的记录，S→X 升级会与排队的 Unblock 互等成 1213
                 update(db, INSERT_BLOCK, uid(me), uid(target), now);
             }
             // 已拉黑也照样执行：收敛历史残留
-            deleteFriendEdges(db, me, target, now);
+            boolean edgeRemoved = deleteFriendEdges(db, me, target, now);
             // 两个方向各一条，不许合成 OR（会走 status 前缀扫全服待处理行）
-            update(db, UPDATE_REQUEST_STATUS, STATUS_REJECTED, now, uid(me), uid(target), STATUS_PENDING);
+            boolean sentRequestRejected =
+                    update(db, UPDATE_REQUEST_STATUS, STATUS_REJECTED, now, uid(me), uid(target), STATUS_PENDING) > 0;
             update(db, UPDATE_REQUEST_STATUS, STATUS_REJECTED, now, uid(target), uid(me), STATUS_PENDING);
-            return null;
+            return commit(new BlockOutcome(BlockResult.OK, edgeRemoved, sentRequestRejected));
         });
-        return rejected == null ? BlockResult.OK : rejected;
     }
 
     @Override
@@ -372,6 +389,59 @@ public final class JdbcFriendStore implements FriendStore {
         requireActor(me);
         checkPair(me, target);
         singleStatementWrite(me, target, deadline, "解除拉黑", DELETE_BLOCK, uid(me), uid(target));
+    }
+
+    /**
+     * 一个事务清一张表的一批，顺序是好友边 → 申请 → 拉黑 → 他的容量行（与 mmorpg role_fence_purge.go 同序）。
+     * 锁序照写路径：先按玩家号升序点锁他与这批好友的容量行（缺行不管），再动边——不先锁的话，带 {@code friend_count > 0} 条件的减计数
+     * 会在 TiDB 上与别人的守卫点锁各持一半。申请与拉黑没有计数要改，不锁对端的容量行；对端也正好在删角时两边按同一主键序删，不会互等。
+     */
+    @Override
+    public boolean purgeRemovedRole(long playerId, Deadline deadline) {
+        if (actor != null || playerId == 0) {
+            throw new IllegalArgumentException("Role purge needs the system store and a non-zero player id");
+        }
+        return writeTransaction(deadline, "role purge ", db -> {
+            if (count(db, COUNT_ROLE, uid(playerId)) != 0) {
+                throw new FriendStoreException("Role row still exists, refusing to purge its friend data");
+            }
+            List<Long> friends = new ArrayList<>();
+            try (PreparedStatement ps = prepare(db, PURGE_FRIENDS, uid(playerId), uid(playerId), PURGE_FRIENDS_PER_BATCH);
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) friends.add(readUid(rs, 1));
+            }
+            if (!friends.isEmpty()) {
+                List<Long> guards = new ArrayList<>(friends);
+                guards.add(playerId);
+                guards.sort(Long::compareUnsigned);
+                for (long id : guards) {
+                    try (PreparedStatement ps = prepare(db, LOCK_CAPACITY, uid(id)); ResultSet rs = ps.executeQuery()) {
+                        rs.next();
+                    }
+                }
+                long now = nowMs.getAsLong();
+                for (long friend : friends) deleteFriendEdges(db, playerId, friend, now);
+                return false;
+            }
+            if (purgeRelations(db, PURGE_REQUESTS, DELETE_REQUEST, playerId)
+                    || purgeRelations(db, PURGE_BLOCKS, DELETE_BLOCK, playerId)) {
+                return false;
+            }
+            update(db, DELETE_CAPACITY, uid(playerId));
+            return true;
+        });
+    }
+
+    /** 读出他在任一侧的一批关系行，按完整主键升序逐行点删；回这一批有没有删。 */
+    private boolean purgeRelations(Db db, String list, String delete, long playerId) throws SQLException {
+        List<long[]> keys = new ArrayList<>();
+        try (PreparedStatement ps = prepare(db, list, uid(playerId), uid(playerId), PURGE_BATCH_STATEMENTS);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) keys.add(new long[] {readUid(rs, 1), readUid(rs, 2)});
+        }
+        keys.sort((a, b) -> a[0] == b[0] ? Long.compareUnsigned(a[1], b[1]) : Long.compareUnsigned(a[0], b[0]));
+        for (long[] key : keys) update(db, delete, uid(key[0]), uid(key[1]));
+        return !keys.isEmpty();
     }
 
     // ================================================================ 读
@@ -441,13 +511,35 @@ public final class JdbcFriendStore implements FriendStore {
         return query(deadline, LIST_BLOCKS, rs -> new BlockEdge(readUid(rs, 1), rs.getLong(2)), uid(me), limit);
     }
 
-    // ================================================================ 守卫事务骨架
-
-    @FunctionalInterface
-    private interface GuardedBody<R> {
-        /** @return 业务拒绝（回滚）；null = 成功（提交） */
-        R run(Db db, Map<Long, Long> counts, long nowMs) throws SQLException;
+    @Override
+    public SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, long minFriendDurationMs,
+                                                           Deadline deadline) {
+        return read(deadline, new long[0], db -> {
+            long now = nowMs.getAsLong();
+            boolean allFriends = true;
+            for (long a : new LinkedHashSet<>(sideA)) {
+                for (long b : new LinkedHashSet<>(sideB)) {
+                    if (exists(db, BLOCK_EXISTS, a, b) || exists(db, BLOCK_EXISTS, b, a)) {
+                        return new SocialRelationSummary(true, false);
+                    }
+                    allFriends = allFriends && friendsLongEnough(db, a, b, minFriendDurationMs, now)
+                            && friendsLongEnough(db, b, a, minFriendDurationMs, now);
+                }
+            }
+            return new SocialRelationSummary(false, allFriends);
+        });
     }
+
+    /** 单向这条好友边存在，且要求了时长时已经满时长（时刻缺失算不满）。 */
+    private boolean friendsLongEnough(Db db, long me, long peer, long minDurationMs, long now) throws SQLException {
+        try (PreparedStatement ps = prepare(db, EDGE_SINCE, uid(me), uid(peer)); ResultSet rs = ps.executeQuery()) {
+            if (!rs.next()) return false;
+            long since = rs.getLong(1);
+            return minDurationMs == 0 || (since > 0 && now - since >= minDurationMs);
+        }
+    }
+
+    // ================================================================ 守卫事务骨架
 
     /** 守卫缺行（多半是回收竞态）：回滚、回到事务外重补再跑。 */
     private static final class CapacityRowMissing extends Exception {
@@ -459,7 +551,7 @@ public final class JdbcFriendStore implements FriendStore {
     private record GuardedResult<R>(R value, boolean commit) { }
 
     @FunctionalInterface
-    private interface ReturningGuardedBody<R> {
+    private interface GuardedBody<R> {
         GuardedResult<R> run(Db db, Map<Long, Long> counts, long nowMs) throws SQLException;
     }
 
@@ -467,14 +559,7 @@ public final class JdbcFriendStore implements FriendStore {
 
     private static <R> GuardedResult<R> rollback(R value) { return new GuardedResult<>(value, false); }
 
-    private <R> R guarded(long a, long b, Deadline deadline, GuardedBody<R> body) {
-        return guardedWrite(a, b, deadline, (db, counts, now) -> {
-            R rejected = body.run(db, counts, now);
-            return rejected == null ? commit(null) : rollback(rejected);
-        });
-    }
-
-    private <R> R guardedWrite(long a, long b, Deadline deadline, ReturningGuardedBody<R> body) {
+    private <R> R guardedWrite(long a, long b, Deadline deadline, GuardedBody<R> body) {
         checkPair(a, b);
         long[] ids = ascending(a, b);
         for (int attempt = 1; ; attempt++) {
@@ -519,7 +604,7 @@ public final class JdbcFriendStore implements FriendStore {
                     restore(c, autoCommit, isolation);
                 }
             } catch (SQLException e) {
-                throw new FriendStoreException("好友写事务失败", e);
+                throw failed("好友写事务失败", e);
             }
         }
     }
@@ -590,8 +675,7 @@ public final class JdbcFriendStore implements FriendStore {
                                 log.debug("Friend capacity creation raced; retrying attempt={} player={}",
                                         attempt, Long.toUnsignedString(id));
                             } else {
-                                log.warn("Friend capacity deadlock; retrying attempt={} player={}",
-                                        attempt, Long.toUnsignedString(id));
+                                AuthorityJdbc.countRolledBack(Integer.toString(MYSQL_DEADLOCK), attempt, e);
                             }
                         }
                     }
@@ -601,7 +685,7 @@ public final class JdbcFriendStore implements FriendStore {
                 restore(c, autoCommit, isolation);
             }
         } catch (SQLException e) {
-            throw new FriendStoreException("补容量行失败", e);
+            throw failed("补容量行失败", e);
         }
     }
 
@@ -647,15 +731,22 @@ public final class JdbcFriendStore implements FriendStore {
         }
     }
 
-    /** 双向删边，真删到才减计数；减计数 0 行（下溢）只记 ERROR 不回滚：边已经删了，回滚会把一次正确的删好友变成失败。 */
-    private void deleteFriendEdges(Db db, long a, long b, long now) throws SQLException {
+    /**
+     * 双向删边，真删到才减计数；减计数 0 行（下溢）只记 ERROR 不回滚：边已经删了，回滚会把一次正确的删好友变成失败。
+     *
+     * @return 有没有真的删掉边
+     */
+    private boolean deleteFriendEdges(Db db, long a, long b, long now) throws SQLException {
+        boolean removed = false;
         for (long[] pair : new long[][] {{a, b}, {b, a}}) {
-            if (update(db, DELETE_EDGE, uid(pair[0]), uid(pair[1])) == 1
-                    && update(db, DECREMENT_COUNT, now, uid(pair[0])) == 0) {
+            if (update(db, DELETE_EDGE, uid(pair[0]), uid(pair[1])) != 1) continue;
+            removed = true;
+            if (update(db, DECREMENT_COUNT, now, uid(pair[0])) == 0) {
                 events.countUnderflow();
-                log.error("friend_count 下溢被拦截（计数与边数不一致） player={}", Long.toUnsignedString(pair[0]));
+                log.error("Friend count underflow prevented, count differs from edges player={}", Long.toUnsignedString(pair[0]));
             }
         }
+        return removed;
     }
 
     // ================================================================ JDBC 小工具
@@ -687,12 +778,20 @@ public final class JdbcFriendStore implements FriendStore {
         });
     }
 
+    /** 一条写语句单独一个写事务；客户端视图先锁双方角色行。 */
+    private int singleStatementWrite(long me, long target, Deadline deadline, String what, String sql, Object... args) {
+        return writeTransaction(deadline, what, db -> {
+            if (actor != null) actor.lock(db.c(), deadline, queryTimeoutCapSeconds, me, target);
+            return update(db, sql, args);
+        });
+    }
+
     /**
-     * 一条写语句在显式 READ COMMITTED 事务里执行，提交前再查一次预算（与守卫事务同一条提交点规则），过了就回滚、抛 {@link FriendStoreException}。
+     * 不拿容量守卫的显式 READ COMMITTED 写事务，提交前再查一次预算（与守卫事务同一条提交点规则），过了就回滚、抛 {@link FriendStoreException}。
      * 不用自动提交：查询超时 = 剩余预算向上取整到秒，截止前一刻发出的语句在锁等待里还能再跑近 1 s，被驱动取消之前拿到锁就自行提交了；
      * 取消本身要另开连接发 KILL QUERY，连接慢时更晚。放进事务后语句跑过截止只会回滚，COMMIT 只在截止之前发出。
      */
-    private int singleStatementWrite(long me, long target, Deadline deadline, String what, String sql, Object... args) {
+    private <T> T writeTransaction(Deadline deadline, String what, SqlBody<T> body) {
         requireBudget(deadline, what);
         try (Connection c = dataSource.getConnection()) {
             boolean autoCommit = c.getAutoCommit();
@@ -702,15 +801,11 @@ public final class JdbcFriendStore implements FriendStore {
             c.setAutoCommit(false);
             try {
                 com.game.common.player.PlayerRouteAuthority.requireMeta(c,FriendActor.timeout(deadline,queryTimeoutCapSeconds),true);
-                if (actor != null) actor.lock(c, deadline, queryTimeoutCapSeconds, me, target);
-                int rows;
-                try (PreparedStatement ps = prepare(new Db(c, deadline), sql, args)) {
-                    rows = ps.executeUpdate();
-                }
+                T value = body.run(new Db(c, deadline));
                 requireBudget(deadline, what + "提交");
                 c.commit();
                 finished = true;
-                return rows;
+                return value;
             } finally {
                 // 同守卫事务：没走到提交（超预算、语句失败）先回滚再还原自动提交——切回 true 会隐式提交半截的事务
                 if (!finished) {
@@ -719,7 +814,7 @@ public final class JdbcFriendStore implements FriendStore {
                 restore(c, autoCommit, isolation);
             }
         } catch (SQLException e) {
-            throw new FriendStoreException("好友写失败", e);
+            throw failed("好友写失败", e);
         }
     }
 
@@ -749,12 +844,12 @@ public final class JdbcFriendStore implements FriendStore {
     }
 
     @FunctionalInterface
-    private interface ReadBody<T> {
+    private interface SqlBody<T> {
         T run(Db db) throws SQLException;
     }
 
     /** 会话读取与补容量在同一事务持有 P；系统读取保留原自动提交语义。 */
-    private <T> T read(Deadline deadline, long[] players, ReadBody<T> body) {
+    private <T> T read(Deadline deadline, long[] players, SqlBody<T> body) {
         requireBudget(deadline, "读");
         try (Connection c = dataSource.getConnection()) {
             if (actor == null) return body.run(new Db(c, deadline));
@@ -775,7 +870,7 @@ public final class JdbcFriendStore implements FriendStore {
                 restore(c, autoCommit, isolation);
             }
         } catch (SQLException e) {
-            throw new FriendStoreException("好友读事务失败", e);
+            throw failed("好友读事务失败", e);
         }
     }
 
@@ -826,6 +921,22 @@ public final class JdbcFriendStore implements FriendStore {
             c.rollback();
         } catch (SQLException e) {
             log.warn("回滚失败: {}", e.toString());
+        }
+    }
+
+    private static FriendStoreException failed(String message, SQLException e) {
+        countRolledBack(e);
+        return new FriendStoreException(message, e);
+    }
+
+    /**
+     * 整笔没写进库的（死锁、等锁超时、写冲突、提交前断开）按原因计数。好友服不重做：玩家看到一次 1003，清理留给下一轮；不计数，死锁告警就看不见它们。
+     * 提交结局未知的，受管连接已换成不带错误号的异常，不会算进来。
+     */
+    static void countRolledBack(SQLException e) {
+        String cause = AuthorityJdbc.rolledBackCause(e, false);
+        if (cause != null) {
+            AuthorityJdbc.countRolledBack(cause, 1, e);
         }
     }
 

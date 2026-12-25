@@ -66,7 +66,7 @@ class MatchMetricsTest {
         metrics.terminalDelivery(MatchMetrics.TerminalDeliveryKind.WAITING, MatchMetrics.TerminalDeliveryOutcome.APPLIED);
         assertThat(count(name, "kind", "first", "outcome", "pending")).isEqualTo(100);
         assertThat(count(name, "kind", "waiting", "outcome", "applied")).isEqualTo(1);
-        assertThat(meters.get(name).counters()).hasSize(24).allSatisfy(counter ->
+        assertThat(meters.get(name).counters()).hasSize(27).allSatisfy(counter ->
                 assertThat(counter.getId().getTags()).extracting(tag -> tag.getKey()).containsExactlyInAnyOrder("kind", "outcome"));
     }
 
@@ -78,6 +78,8 @@ class MatchMetricsTest {
         metrics.matchWait(3, 1);
         metrics.groupRatingSpread(3, 100);
         metrics.gatherCompleted(3, GatherOutcome.SUCCESS, Duration.ofMillis(5));
+        assertThat(meters.find("game.match.pool.segments.owned").gauges()).as("没在分段撮合就没有这个数，不能摆 0").isEmpty();
+        metrics.poolSegmentsOwned("pool", 1);
         for (Meter meter : meters.getMeters()) {
             String name = meter.getId().getName();
             // SimpleMeterRegistry 把带 SLO 桶的计时 / 分布另暴露成 <名字>.histogram 的计量，不是独立的指标
@@ -92,6 +94,13 @@ class MatchMetricsTest {
                 "game.match.wait",
                 "game.match.group.rating.spread",
                 "game.match.matcher.rounds",
+                // 全服撮合（mmorpg go/match/internal/metrics/pool.go）
+                "game.match.pool.round",
+                "game.match.pool.segments.owned",
+                "game.match.pool.claims",
+                "game.match.pool.segment.claims",
+                "game.match.immediate.claims",
+                "game.match.pool.expired",
                 "game.match.requeued",
                 "game.match.queue.dropped",
                 "game.match.queue.anomalies",
@@ -112,7 +121,15 @@ class MatchMetricsTest {
                 "game.match.outcome.outbox.delivery",
                 "game.match.outcome.outbox.backlog.rows",
                 "game.match.outcome.outbox.oldest.pending.age",
+                "game.match.terminal.aborts",
+                "game.match.terminal.abort.waits",
+                "game.match.terminal.original.mismatch",
+                "game.match.expired.stranded.formations",
+                "game.match.deadline.abort.overdue.formations",
+                "game.match.deadline.abort.overdue.oldest",
                 "game.match.battle.nodes",
+                "game.gauge.refresh.last.success.epoch_seconds",
+                "game.gauge.refresh.max.age.seconds",
                 "game.match.lease.lost",
                 "game.match.admin.requests",
                 // 批次 6.5 观战（spectate-spec §6）
@@ -159,10 +176,12 @@ class MatchMetricsTest {
         for (String result : List.of("ok", "rejected", "not_found", "no_session", "internal", "rpc_error", "rpc_timeout", "instance_changed")) {
             assertThat(count("game.match.battle.ticket.reissues", "result", result)).isZero();
         }
-        for (String result : List.of("ok", "internal", "self", "self_busy", "target_busy", "target_offline", "pending", "push_failed", "overloaded")) {
+        for (String result : List.of("ok", "internal", "self", "self_busy", "target_busy", "target_offline", "pending", "push_failed", "expired",
+                "template_not_open", "invalid_rules", "overloaded")) {
             assertThat(count("game.match.challenges", "stage", "invite", "result", result)).isZero();
         }
-        for (String result : List.of("internal", "expired", "not_target", "declined", "challenger_busy", "responder_busy", "accepted", "overloaded")) {
+        for (String result : List.of("internal", "expired", "not_target", "declined", "challenger_busy", "responder_busy", "preset_invalid",
+                "accepted", "overloaded")) {
             assertThat(count("game.match.challenges", "stage", "respond", "result", result)).isZero();
         }
         for (String kind : List.of("156", "154")) {
@@ -493,6 +512,6 @@ class MatchMetricsTest {
         tagKeys.remove("le"); // SLO 桶的边界（SimpleMeterRegistry 把直方图桶暴露成带 le 的计量），取值固定
 
         assertThat(tagKeys).containsExactlyInAnyOrder("method", "result", "mode", "outcome", "config", "reason", "mix", "fp_mode", "stage", "kind",
-                "state", "op", "status");
+                "state", "op", "status", "reading");
     }
 }

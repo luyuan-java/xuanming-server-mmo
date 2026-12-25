@@ -8,6 +8,7 @@ import com.game.audit.AuditBrokerUnavailableException;
 import com.game.audit.BattleResultTopics;
 import com.game.audit.TopicAdmin;
 import com.game.audit.TopicSpec;
+import com.game.audit.lag.ConsumerGroupProbe;
 import com.game.common.GameNamespace;
 import com.game.common.KafkaNames;
 import com.game.common.sql.AuthorityDataSource;
@@ -15,6 +16,8 @@ import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 import com.game.guild.store.GuildActivityStore;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.Map;
@@ -89,6 +92,21 @@ class ActivityStartupGateTest {
         });
     }
 
+    @Test
+    void 战报消费组探针盯的是实际的组和主题_活动关掉就不起() {
+        var probe = configuration(Set.of("guildTrialGroupProbe")).withBean(KafkaNames.class, () -> NAMES)
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+                .withPropertyValues("game.guild.activity.kafka-brokers=not-a-reachable-host.invalid:9092",
+                                    "GAME_BATTLE_RESULT_TOPIC_GENERATION=4");
+        probe.run(context -> assertThat(context.getBean(ConsumerGroupProbe.class).views()).singleElement().satisfies(view -> {
+            assertThat(view.target().consumer()).isEqualTo("guild_trial");
+            assertThat(view.target().group()).isEqualTo("guildgate-guild-trial");
+            assertThat(view.target().topic()).isEqualTo("guildgate-battle-result-g4");
+        }));
+        probe.withPropertyValues("game.guild.activity.enabled=false")
+                .run(context -> assertThat(context).doesNotHaveBean(ConsumerGroupProbe.class));
+    }
+
     private static final class FakeAdmin implements TopicAdmin {
         boolean exists = true, unavailable;
         int replicas = 3, partitions = 3;
@@ -129,7 +147,7 @@ class ActivityStartupGateTest {
                 .withBean("fixtureGuildStore", GuildActivityStore.class, () -> mock(GuildActivityStore.class))
                 .withBean(PlayerPresenceDirectory.class, () -> mock(PlayerPresenceDirectory.class))
                 .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
-                .withBean(GuildActivityService.Effects.class, () -> (guild, actor, players) -> {});
+                .withBean(ActivityEffects.class, () -> mock(ActivityEffects.class));
     }
 
     @ParameterizedTest

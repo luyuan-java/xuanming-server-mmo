@@ -2,6 +2,7 @@ package com.game.login.account;
 
 import com.game.api.proto.SessionContext;
 import com.game.common.token.GateTokenIssuer;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.login.auth.AuthProviderUnavailableException;
 import com.game.login.auth.LoginAuthenticator;
 import com.game.login.auth.LoginAuthenticator.Authenticated;
@@ -20,9 +21,13 @@ import com.game.player.store.PlayerStore;
 import com.game.proto.login.AntiAddictionStatus;
 import com.game.proto.login.LoginRequest;
 import com.game.proto.login.LoginResponse;
+import com.game.table.CommonErrorTip;
 import com.game.table.LoginErrorTip;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,8 +40,9 @@ import org.slf4j.LoggerFactory;
  *       不查设备数、不绑会话（之后客户端在 gate 上用 access token 再登录一次完成绑定）。</li>
  * </ul>
  * 失败码：认证失败 2000（不区分原因）、三方渠道或本服务渠道配置故障 kLoginAuthProviderUnavailable（故障码）、
- * 同一账号登录在途 2005、设备数超限 2024、设备登记出错 2023、会话已结束 2018
- * （gate 注销会话之后才落到的迟到登录，回包送不到）；取 / 建账号失败抛异常（调用方按调用失败处理）。
+ * gate 票据发给了别的账号 2063、同一账号登录在途 2005、设备数超限 2024、设备登记出错 2023、会话已结束 2018
+ * （gate 注销会话之后才落到的迟到登录，回包送不到）、读 / 建账号失败 2029（故障码，登录、建角、进游戏三处同码）。
+ * TCP 路径过了请求截止不再往下写，回 1003（见 {@link #loginOnSession}）。
  * 签令牌失败：HTTP 路径回故障码 kLoginTokenIssueFailed（令牌就是这条路径的全部产出，三方 code 也已被消费，同 mmorpg）；
  * gate 路径不致命（会话随后绑定，令牌只用于之后的静默重连）。access token 登录不签新令牌。
  * 阻塞（MySQL / Redis），只在 login 工作线程上调用；线程安全。
@@ -52,6 +58,7 @@ public final class AccountLogin {
     private final InFlightKeys<String> accountsInFlight;
     private final AntiAddictionGate antiAddiction;
     private final boolean strictAccessTokenAccount;
+    private final Supplier<MergedZoneResolver> mergedZones;
     /** 登录服务本地记录的会话归属账号副本（绑定时写，进游戏离窗/断线清；故障恢复续租优先认本服务记录）。 */
     private final java.util.concurrent.ConcurrentHashMap<String, String> recordedSessionAccounts =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -68,12 +75,12 @@ public final class AccountLogin {
 
     public AccountLogin(LoginAuthenticator authenticator, PlayerStore store, LoginTokens tokens, LoginDevices devices,
                         InFlightKeys<String> accountsInFlight) {
-        this(authenticator, store, tokens, devices, accountsInFlight, null, false);
+        this(authenticator, store, tokens, devices, accountsInFlight, null, false, () -> MergedZoneResolver.of(Map.of()));
     }
 
     public AccountLogin(LoginAuthenticator authenticator, PlayerStore store, LoginTokens tokens, LoginDevices devices,
                         InFlightKeys<String> accountsInFlight, AntiAddictionGate antiAddiction,
-                        boolean strictAccessTokenAccount) {
+                        boolean strictAccessTokenAccount, Supplier<MergedZoneResolver> mergedZones) {
         this.authenticator = authenticator;
         this.store = store;
         this.tokens = tokens;
@@ -81,6 +88,7 @@ public final class AccountLogin {
         this.accountsInFlight = java.util.Objects.requireNonNull(accountsInFlight, "accountsInFlight");
         this.antiAddiction = antiAddiction;
         this.strictAccessTokenAccount = strictAccessTokenAccount;
+        this.mergedZones = java.util.Objects.requireNonNull(mergedZones, "mergedZones");
     }
 
     /**
@@ -91,10 +99,6 @@ public final class AccountLogin {
      * @param playDeadlineMs 未成年人防沉迷截止时刻（Unix 毫秒，0 = 不限）
      */
     public record Outcome(LoginResponse response, String account, long playDeadlineMs) {
-
-        public Outcome(LoginResponse response, String account) {
-            this(response, account, 0L);
-        }
 
         public boolean succeeded() {
             return account != null;
@@ -118,17 +122,24 @@ public final class AccountLogin {
         return authenticator.authenticate(request);
     }
 
-    /** TCP 48：带会话（查设备数）。 */
-    public Outcome loginOnSession(SessionContext session, LoginRequest request) {
-        return login(request, session);
+    /**
+     * TCP 48：带会话（查设备数）。过了 {@code pastDeadline} gate 就放行同一会话的下一条请求，这一条此后的写会晚于它落地，
+     * 所以认证之前、登记设备之前、签令牌与绑定之前各看一次：已过就放弃，刚登记的设备撤销，回 1003。
+     */
+    public Outcome loginOnSession(SessionContext session, LoginRequest request, BooleanSupplier pastDeadline) {
+        return login(request, session, pastDeadline);
     }
 
-    /** HTTP：无会话（不查设备数）。 */
+    /** HTTP：无会话（不查设备数）；不经 gate 的会话 lane，没有要保序的下一条请求，不设截止。 */
     public Outcome loginWithoutSession(LoginRequest request) {
-        return login(request, null);
+        return login(request, null, () -> false);
     }
 
-    private Outcome login(LoginRequest request, SessionContext session) {
+    private Outcome login(LoginRequest request, SessionContext session, BooleanSupplier pastDeadline) {
+        if (pastDeadline.getAsBoolean()) {
+            // 三方的授权 code 只能用一次，结果送不到就别消费它
+            return abandoned("authentication", session);
+        }
         Optional<Authenticated> authenticated;
         try {
             authenticated = authenticator.authenticate(request);
@@ -155,7 +166,8 @@ public final class AccountLogin {
         if (session != null && !GateTokenIssuer.ticketIssuedTo(session.getTicketAccountDigest(), account)) {
             log.warn("gate 票据绑定账号不符，拒绝登录 account={} session={}",
                     account, Integer.toUnsignedString(session.getSessionId()));
-            return Outcome.failed(LoginErrorTip.login_error.kLoginUnknownError_VALUE);
+            // 只有改过的客户端会走到，不标 fault：不能让它把服务端故障告警刷起来。
+            return Outcome.failed(LoginErrorTip.login_error.kLoginGateTicketAccountMismatch_VALUE);
         }
         if (!accountsInFlight.tryAcquire(account)) {
             log.info("同一账号登录在途，拒绝 account={} path={}", account, path(session));
@@ -170,7 +182,12 @@ public final class AccountLogin {
                     : null;
 
             // 先读账号生命周期（access_token 路径在严格模式下不自动建行，防止已注销账号被旧令牌复活）
-            Optional<AccountLifecycle> before = readLifecycleQuietly(account, false);
+            Optional<AccountLifecycle> before;
+            try {
+                before = readLifecycle(account);
+            } catch (RuntimeException e) {
+                return directoryFailed(account, session, e);
+            }
             if (strictAccessTokenAccount && isAccessToken && before.isEmpty()) {
                 return Outcome.failed(LoginErrorTip.login_error.kLoginAccountNotFound_VALUE);
             }
@@ -188,6 +205,9 @@ public final class AccountLogin {
             }
 
             if (deviceKey != null) {
+                if (pastDeadline.getAsBoolean()) {
+                    return abandoned("device registration", session);
+                }
                 Integer refused = admitDevice(account, deviceKey);
                 if (refused != null) {
                     return Outcome.failed(refused);
@@ -199,7 +219,7 @@ public final class AccountLogin {
                     if (before.isEmpty()) {
                         // 首次出现该账号：走 ensureAccount 兼容既有单测，再补查生命周期与历史注销回执
                         store.ensureAccount(account);
-                        lifecycle = readLifecycleQuietly(account, false).orElse(null);
+                        lifecycle = readLifecycle(account).orElse(null);
                         if (lifecycle != null) {
                             long prevDeletedMs = store.findDeletionReceiptMs(account);
                             if (prevDeletedMs > 0) {
@@ -216,7 +236,13 @@ public final class AccountLogin {
                 if (deviceKey != null && !account.equals(session.getAccount())) {
                     revokeQuietly(account, deviceKey);
                 }
-                throw e;
+                return directoryFailed(account, session, e);
+            }
+            if (pastDeadline.getAsBoolean()) {
+                if (deviceKey != null && !account.equals(session.getAccount())) {
+                    revokeQuietly(account, deviceKey);
+                }
+                return abandoned("token issue and session binding", session);
             }
             recordChannelIdentityQuietly(account, channelAuthType, authenticated.get().openId());
 
@@ -232,7 +258,8 @@ public final class AccountLogin {
                 }
             }
 
-            LoginResponse.Builder response = LoginResponse.newBuilder().addAllPlayers(PlayerViews.wrapAll(players));
+            LoginResponse.Builder response = LoginResponse.newBuilder()
+                    .addAllPlayers(PlayerViews.wrapAll(players, mergedZones.get()));
             if (lifecycle != null) {
                 response.setAccountDeletionState(lifecycle.deletionState())
                         .setAccountDeletionExecuteAfter(lifecycle.deletionExecuteAfterMs() / 1000L)
@@ -387,9 +414,21 @@ public final class AccountLogin {
         }
     }
 
-    private Optional<AccountLifecycle> readLifecycleQuietly(String account, boolean createIfAbsent) {
-        Optional<AccountLifecycle> res = store.readAccountLifecycle(account, createIfAbsent);
+    /** 账号不存在回空；读失败抛出，由调用方回 2029。 */
+    private Optional<AccountLifecycle> readLifecycle(String account) {
+        Optional<AccountLifecycle> res = store.readAccountLifecycle(account, false);
         return res == null ? Optional.empty() : res;
+    }
+
+    /** 读 / 建账号失败回带内故障码，不往外抛：抛出去客户端只看到笼统的 1003。 */
+    private static Outcome directoryFailed(String account, SessionContext session, RuntimeException cause) {
+        log.error("login failed: account directory unavailable account={} path={}", account, path(session), cause);
+        return Outcome.failed(LoginErrorTip.login_error.kLoginAccountDataLoadFailed_VALUE);
+    }
+
+    private static Outcome abandoned(String nextStep, SessionContext session) {
+        log.warn("login abandoned: request deadline passed before {} path={}", nextStep, path(session));
+        return Outcome.failed(CommonErrorTip.common_error.kServiceUnavailable_VALUE);
     }
 
     private void recordChannelIdentityQuietly(String account, String channel, String openId) {

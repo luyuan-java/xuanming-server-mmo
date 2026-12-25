@@ -41,7 +41,7 @@ public final class TravelPassFeature implements SceneFeature {
                 FreezePolicy.GATED, BattlePolicy.ALLOW,
                 (call, request) -> call.reply(service.equipCosmetic(call.world(), call.player(), request, service.nowMillis())));
         r.on(SERVICE, "SelectActiveTravelPass", SelectActiveTravelPassRequest.class,
-                FreezePolicy.GATED, BattlePolicy.GATED,
+                FreezePolicy.GATED, BattlePolicy.ALLOW,
                 (call, request) -> call.reply(service.selectActivePass(call.world(), call.player(), request, service.nowMillis())));
     }
 }

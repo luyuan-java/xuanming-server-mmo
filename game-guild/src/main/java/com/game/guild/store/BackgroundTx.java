@@ -13,7 +13,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 资产指令后台写的事务基座（基线 assetop.WithTxRetry + isRetryableBackground，seq.go:387-425、asset_store.go:324-329；
- * guild-economy-spec §1.5「后台写」、§7.3）。重排、毒行推迟、终结、人工终结、清理都走它；请求路径的预留 / 升级照旧走 {@link GuildTx}。
+ * guild-economy-spec §1.5「后台写」、§7.3）。重排、毒行推迟、终结、人工终结、清理都走它，恩怨墙入账也走它；请求路径的预留 / 升级照旧走 {@link GuildTx}。
  *
  * <p>与 {@link GuildTx} 的区别（基线 asset_store.go:16-19：这里全是后台写，没有玩家在等「稍后重试」）：
  * <ul>
@@ -40,6 +40,9 @@ public final class BackgroundTx {
         POISON("poison"),
         FINALIZE("finalize"),
         MANUAL_RESOLVE("manual_resolve"),
+        ABANDON("abandon"),
+        EMBLEM_REFUND("emblem_refund"),
+        JIANGHU_GRUDGE("jianghu_grudge"),
         CLEANUP("cleanup");
 
         private final String label;
@@ -144,7 +147,7 @@ public final class BackgroundTx {
             }
             backoff(op, deadline, i, last);
         }
-        log.warn("后台写 {} 重跑 {} 次仍被回滚: {}", op.label(), attempts, last.toString());
+        log.warn("[guild] background write {} was rolled back {} times, giving up: {}", op.label(), attempts, last.toString());
         throw new DependencyException("后台写 " + op.label() + " 重跑 " + attempts + " 次仍失败", last);
     }
 
@@ -258,7 +261,7 @@ public final class BackgroundTx {
                 c.setTransactionIsolation(isolation);
             }
         } catch (SQLException e) {
-            log.warn("还原连接状态失败: {}", e.toString());
+            log.warn("[guild] restoring the connection state failed: {}", e.toString());
         }
     }
 
@@ -266,7 +269,7 @@ public final class BackgroundTx {
         try {
             c.close();
         } catch (SQLException e) {
-            log.warn("归还连接失败: {}", e.toString());
+            log.warn("[guild] returning the connection failed: {}", e.toString());
         }
     }
 
@@ -274,7 +277,7 @@ public final class BackgroundTx {
         try {
             c.rollback();
         } catch (SQLException e) {
-            log.warn("回滚失败（连接断开时服务端会自动回滚）: {}", e.toString());
+            log.warn("[guild] rollback failed, the server rolls back when the connection drops: {}", e.toString());
         }
     }
 }

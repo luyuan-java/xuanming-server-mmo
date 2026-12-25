@@ -14,6 +14,7 @@ import com.game.discovery.serviceauth.ServiceCallSignatures;
 import com.game.discovery.sql.*;
 import com.game.proto.mail.*;
 import com.game.proto.rank.*;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -38,7 +39,7 @@ class RankStoreTiDbTest {
         }
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(base,
                 System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                "rank",false,List.of(1)),(connection,principal)->{
+                "rank",false),(connection,principal)->{
             RankTables.registry().initializeFresh(connection,principal);
             try(var statement=connection.createStatement()){statement.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,zone_id INT UNSIGNED NOT NULL)");}
         });
@@ -138,15 +139,17 @@ class RankStoreTiDbTest {
     void rewardInsertFailureRollsBackBoardSnapshotAndAllIntents() throws Exception {
         long id = store.open("match", opening(), budget()).getBoardId();
         store.submit("match", input(id, 1), budget());
-        long next = jdbc.read(budget(), s -> s.one("SELECT next_value FROM rank_id_sequence WHERE sequence_key=1", r -> r.getLong(1)));
+        var ids = mock(AuthorityIds.class);
+        when(ids.next(any())).thenReturn(900L, 901L, 902L);
+        var clashing = new RankStore(jdbc, ids, value -> true, System::currentTimeMillis);
         new AuthorityJdbc(fixture.schemaDataSource()).tx(budget(), s -> {
             s.update("INSERT INTO rank_mail_reward "
                      + "(reward_id,settlement_id,player_id,`rank`,attachments,status,mail_id,next_attempt_ms,lease_until_ms,lease_token,"
                      + "attempts,created_ms,updated_ms) VALUES (?,800,7,1,?,2,1,0,0,0,0,0,0)",
-                    next + 1, new byte[0]);
+                    901, new byte[0]);
             return null;
         });
-        assertThrows(SQLException.class, () -> store.freeze("match", freeze(id), budget()));
+        assertThrows(SQLException.class, () -> clashing.freeze("match", freeze(id), budget()));
         assertEquals(0L, (long) jdbc.read(budget(), s -> s.count("SELECT COUNT(*) FROM rank_snapshot")));
         assertEquals(0L, (long) jdbc.read(budget(), s -> s.count("SELECT COUNT(*) FROM rank_settlement")));
         assertEquals(1L, (long) jdbc.read(budget(), s -> s.count("SELECT COUNT(*) FROM rank_board WHERE state=1 AND settlement_id=0")));
@@ -161,7 +164,7 @@ class RankStoreTiDbTest {
         long id = store.open("match", opening(), budget()).getBoardId();
         store.submit("match", input(id, 1), budget());
         store.freeze("match", freeze(id), budget());
-        long reward = store.due(budget(), System.currentTimeMillis()).getFirst();
+        long reward = store.due(budget(), System.currentTimeMillis()).getFirst().id();
         String secret = "rank-mail-local-test-only-01234567890123456789";
         var remote = mock(MailAdminService.class);
         var hashes = new ArrayList<String>();
@@ -175,11 +178,11 @@ class RankStoreTiDbTest {
                     ? CompletableFuture.failedFuture(new TimeoutException("仅测试，远端已提交回包未知"))
                     : CompletableFuture.completedFuture(SendMailResponse.newBuilder().setMailId(600).setDuplicated(true).build());
         });
-        new RankRewardWorker(store, secret, remote).process(reward);
+        new RankRewardWorker(store, secret, new SimpleMeterRegistry(), remote, System::currentTimeMillis).process(reward);
         assertEquals(1L,
                 (long) jdbc.read(budget(), s -> s.count("SELECT COUNT(*) FROM rank_mail_reward WHERE reward_id=? AND status=1", reward)));
         var peer = new RankStore(jdbc, new AuthorityIds(jdbc, "rank_id_sequence"), value -> true, System::currentTimeMillis);
-        new RankRewardWorker(peer, secret, remote).process(reward);
+        new RankRewardWorker(peer, secret, new SimpleMeterRegistry(), remote, System::currentTimeMillis).process(reward);
         assertEquals(hashes.get(0), hashes.get(1));
         assertEquals(1L,
                 (long) jdbc.read(budget(),

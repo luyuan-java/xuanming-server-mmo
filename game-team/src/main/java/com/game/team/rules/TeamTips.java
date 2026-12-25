@@ -1,7 +1,7 @@
 package com.game.team.rules;
 
 import com.game.table.TeamErrorTip;
-import java.util.Set;
+import com.game.table.tip.TipFaults;
 
 /**
  * 组队业务错误码（基线 go/match/internal/team/errors.go，team-spec §0.3），经 {@code TeamResponse.error_message.id} 返回客户端。
@@ -9,8 +9,7 @@ import java.util.Set;
  * <p>码值只能取自导表生成的 {@code TeamErrorTip.team_error}，不许手写数字（同基线 errors_test.go:92 TestNoHandWrittenTipCodes，
  * Java 侧由 {@code TeamTipsTest} 扫描本文件钉住）。保留不用的码：4000、4009、4010、4012、4015、4016。
  *
- * <p>故障分类：基线由 Tip.xlsx 的 fault 列生成（go/shared/generated/tip/faults.go:56），team 段只有 4030 是故障。
- * Java 的配置表没有 fault 列，所以这里写死 {@link #FAULTS} = {{@link #INTERNAL}}，并用测试钉住。
+ * <p>故障分类只认导表生成的 {@link TipFaults}（Tip.xlsx 的 fault 列），这里不另列故障码；team 段只有 4030 是故障。
  */
 public final class TeamTips {
 
@@ -54,7 +53,7 @@ public final class TeamTips {
     public static final int CROSS_ZONE_DENIED = TeamErrorTip.team_error.kTeamCrossZoneDenied_VALUE;
     /** 邀请不存在或已过期。 */
     public static final int INVITE_NOT_FOUND = TeamErrorTip.team_error.kTeamInviteNotFound_VALUE;
-    /** 被邀请人待处理的邀请已达上限（提交脚本返回 {@code {-3,i}}；parameters[0] = 被邀请人）。 */
+    /** 被邀请人待处理的邀请已达上限（parameters[0] = 被邀请人）。 */
     public static final int INVITE_LIMIT = TeamErrorTip.team_error.kTeamInviteLimit_VALUE;
     /** 开战锁有效期间变更名单 / 重复开战。 */
     public static final int IN_MATCH = TeamErrorTip.team_error.kTeamInMatch_VALUE;
@@ -70,7 +69,7 @@ public final class TeamTips {
     public static final int SIZE_EXCEEDED = TeamErrorTip.team_error.kTeamSizeExceeded_VALUE;
     /** 提交重试耗尽 / 请求预算已过期放弃提交 / 锁内名单与成员集合不等。 */
     public static final int STATE_CHANGED = TeamErrorTip.team_error.kTeamStateChanged_VALUE;
-    /** Redis、home zone、发号等依赖故障（team 段唯一的 fault）。 */
+    /** 数据库、home zone、发号、game-match 等依赖故障（team 段唯一的 fault）。 */
     public static final int INTERNAL = TeamErrorTip.team_error.kTeamInternal_VALUE;
     /** 队伍 PVP 排位人数档位不被允许。 */
     public static final int PVP_PARTY_SIZE_NOT_ALLOWED = TeamErrorTip.team_error.kTeamPvpPartySizeNotAllowed_VALUE;
@@ -80,9 +79,6 @@ public final class TeamTips {
     public static final int RANKED_PRESET_UNCONFIRMED = TeamErrorTip.team_error.kTeamRankedPresetUnconfirmed_VALUE;
     /** 排位预设组合或规则版本非法。 */
     public static final int RANKED_PRESET_INVALID = TeamErrorTip.team_error.kTeamRankedPresetInvalid_VALUE;
-
-    /** team 段内的故障码集合（基线 faults.go:56 只有 TeamInternal）。 */
-    public static final Set<Integer> FAULTS = Set.of(INTERNAL);
 
     /**
      * team 段的声明（基线 go/shared/generated/tip/segments.go:33，源头是 Tip.xlsx 组头 {@code //team_error base=4000 width=1000}）。
@@ -94,9 +90,23 @@ public final class TeamTips {
     private TeamTips() {
     }
 
+    /**
+     * 组装 error_message / 推送的原因（service.go:816-826）：成功为 null；param ≠ 0 时放进 parameters[0]，只放十进制 player_id（无符号），绝不放文字。
+     */
+    public static com.game.proto.TipInfoMessage message(int code, long param) {
+        if (code == OK) {
+            return null;
+        }
+        var tip = com.game.proto.TipInfoMessage.newBuilder().setId(code);
+        if (param != 0) {
+            tip.addParameters(Long.toUnsignedString(param));
+        }
+        return tip.build();
+    }
+
     /** 是否是故障（打 ERROR / 计故障指标）；其余非 0 码都是业务拒绝。 */
     public static boolean isFault(int code) {
-        return FAULTS.contains(code);
+        return TipFaults.isFault(code);
     }
 
     /** 码是否落在 team 段 {@code [4000, 5000)} 内（基线判属看 [Base, Base+Width)，不看已分配上界）。 */

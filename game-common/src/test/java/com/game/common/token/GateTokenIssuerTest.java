@@ -171,4 +171,12 @@ class GateTokenIssuerTest {
         assertThatThrownBy(() -> ISSUER.issueRedirect(9, 2, HOLDER, 0)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("target_zone_id=0");
     }
+
+    @Test
+    void 迁移票据_没有gate_没有区_或没有持票者都拒签() {
+        assertThatThrownBy(() -> ISSUER.issueMigration(0, 2, HOLDER, "acc")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ISSUER.issueMigration(9, 0, HOLDER, "acc")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ISSUER.issueMigration(9, 2, 0, "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ISSUER.issueMigration(9, 2, 0, null)).isInstanceOf(IllegalArgumentException.class);
+    }
 }

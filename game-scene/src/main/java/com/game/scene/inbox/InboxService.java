@@ -29,12 +29,17 @@ import com.game.scene.inbox.PlayerInboxRuntime.DeferReason;
 import com.game.scene.inbox.PlayerInboxRuntime.DomainState;
 import com.game.scene.inbox.PlayerInboxRuntime.HaltReason;
 import com.game.scene.inbox.PlayerInboxRuntime.Phase;
+import com.game.scene.metrics.SceneMetrics;
+import com.game.scene.metrics.SceneMetrics.InboxEvent;
+import com.game.scene.metrics.SceneMetrics.InboxLeaveAck;
+import com.game.scene.player.Bag;
 import com.game.scene.world.InboxHooks;
 import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
 import com.game.table.CommonErrorTip;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -90,6 +95,7 @@ public final class InboxService implements InboxHooks {
     private final InboxConsumers consumers;
     private final InboxTransport transport;
     private final SceneClock clock;
+    private final SceneMetrics metrics;
     private final Settings settings;
     private final IntSupplier sceneNodeId;
     private final IntSupplier jitterPermille;
@@ -106,24 +112,26 @@ public final class InboxService implements InboxHooks {
      * @param sceneNodeId    本节点号（只用于对端日志：Fetch / Ack 的 scene_node_id）
      * @param jitterPermille [0, 1000] 的抖动（生产随机，单测注入定值）
      */
-    public InboxService(InboxConsumers consumers, InboxTransport transport, SceneClock clock, Settings settings, IntSupplier sceneNodeId,
-                        IntSupplier jitterPermille) {
+    public InboxService(InboxConsumers consumers, InboxTransport transport, SceneClock clock, SceneMetrics metrics, Settings settings,
+                        IntSupplier sceneNodeId, IntSupplier jitterPermille) {
         this.consumers = Objects.requireNonNull(consumers, "consumers");
         this.transport = Objects.requireNonNull(transport, "transport");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.sceneNodeId = Objects.requireNonNull(sceneNodeId, "sceneNodeId");
         this.jitterPermille = Objects.requireNonNull(jitterPermille, "jitterPermille");
         this.registryBroken = consumers.selfCheck();
+        metrics.bindInboxConsumer(settings.consumerEnabled(), registryBroken != null);
         long now = nowMs();
         if (registryBroken != null) {
             // 不阻断启动（IB-7）：收件箱停用只是延迟处置，条目留在服务端 PENDING。之后 tick 周期性补打同一行
             logRegistryBroken();
-            nextRegistryBrokenLogMs = now + InboxRules.NODE_STUCK_RELOG_INTERVAL_MS;
+            nextRegistryBrokenLogMs = now + InboxRules.HALT_RELOG_INTERVAL_MS;
         }
         if (!settings.consumerEnabled()) {
             logConsumerDisabled();
-            nextConsumerDisabledLogMs = now + InboxRules.NODE_STUCK_RELOG_INTERVAL_MS;
+            nextConsumerDisabledLogMs = now + InboxRules.HALT_RELOG_INTERVAL_MS;
         } else {
             log.info("[PlayerInbox] consumer_enabled={} periodic_fetch_minutes={} consumer_domains={}", consumerEnabled(),
                     settings.periodicFetchMinutes(), consumers.consumerDomains());
@@ -259,6 +267,23 @@ public final class InboxService implements InboxHooks {
         }
     }
 
+    /**
+     * 背包腾出了格子（{@code BagService} 的回调，逻辑线程上）：把「执行器因背包放不下而延后」的域的下一次检查提到现在，不用等最长 60 秒的退避。
+     * 别的延后原因不动；不清连续失败次数——腾出的可能还不够，放不下时照原来的节奏继续退避。
+     */
+    public void onBagSpaceFreed(ScenePlayer player) {
+        PlayerInboxRuntime runtime = player.inboxRuntime();
+        if (runtime == null) {
+            return;
+        }
+        for (DomainState state : runtime.domains()) {
+            if (!state.halted && state.deferReason == DeferReason.EXECUTOR_DEFER && state.executorDeferTip == Bag.NO_SPACE
+                    && (state.phase == Phase.IDLE || state.phase == Phase.APPLYING)) {
+                state.nextCheckMs = nowMs();
+            }
+        }
+    }
+
     @Override
     public void onPersisted(SceneWorld world, ScenePlayer player) {
         PlayerInboxRuntime runtime = player.inboxRuntime();
@@ -290,6 +315,7 @@ public final class InboxService implements InboxHooks {
         long now = nowMs();
         for (DomainState state : runtime.domains()) {
             if (state.phase == Phase.FETCHING) {
+                metrics.inboxLeaveAck(InboxLeaveAck.FETCH_INFLIGHT);
                 log.info("[PlayerInbox] metric=inbox_leave_ack result=fetch_inflight player_id={} domain={} corr={}; the reply will be discarded, "
                                 + "entries it delivered stay delivered-but-unacknowledged until the player next lands", Long.toUnsignedString(playerId),
                         state.domain, state.correlationId);
@@ -302,6 +328,7 @@ public final class InboxService implements InboxHooks {
                 continue;
             }
             if (state.phase == Phase.ACKING) {
+                metrics.inboxLeaveAck(InboxLeaveAck.ACK_INFLIGHT);
                 log.info("[PlayerInbox] metric=inbox_leave_ack result=ack_inflight player_id={} domain={} corr={} decisions={}; if this Ack fails "
                                 + "after the instance is gone, these entries stay delivered-but-unacknowledged until the player next lands",
                         Long.toUnsignedString(playerId), state.domain, state.correlationId, state.ackQueue.size());
@@ -314,6 +341,7 @@ public final class InboxService implements InboxHooks {
                 continue;
             }
             if (!allDecisionsDurable(player, state)) {
+                metrics.inboxLeaveAck(InboxLeaveAck.NOT_DURABLE);
                 log.info("[PlayerInbox] metric=inbox_leave_ack result=not_durable player_id={} domain={} decisions={}; the entries stay "
                         + "delivered-but-unacknowledged until the player next lands", Long.toUnsignedString(playerId), state.domain,
                         state.ackQueue.size());
@@ -321,6 +349,7 @@ public final class InboxService implements InboxHooks {
             }
             sendAck(player, state, now);
             boolean sent = state.phase == Phase.ACKING;
+            metrics.inboxLeaveAck(sent ? InboxLeaveAck.SENT : InboxLeaveAck.NOT_SENT);
             log.info("[PlayerInbox] metric=inbox_leave_ack result={} player_id={} domain={} decisions={} corr={}; best effort, the reply is not awaited",
                     sent ? "sent" : "not_sent", Long.toUnsignedString(playerId), state.domain, state.ackQueue.size(), state.correlationId);
         }
@@ -331,12 +360,14 @@ public final class InboxService implements InboxHooks {
         long now = nowMs();
         if (registryBroken != null && now >= nextRegistryBrokenLogMs) {
             logRegistryBroken();
-            nextRegistryBrokenLogMs = now + InboxRules.NODE_STUCK_RELOG_INTERVAL_MS;
+            nextRegistryBrokenLogMs = now + InboxRules.HALT_RELOG_INTERVAL_MS;
         }
         if (!settings.consumerEnabled() && now >= nextConsumerDisabledLogMs) {
             logConsumerDisabled();
-            nextConsumerDisabledLogMs = now + InboxRules.NODE_STUCK_RELOG_INTERVAL_MS;
+            nextConsumerDisabledLogMs = now + InboxRules.HALT_RELOG_INTERVAL_MS;
         }
+        countInvalidLedgers();
+        Map<HaltReason, Integer> haltedDomains = new EnumMap<>(HaltReason.class);
         // 先收集再处理：处理里会调执行器、请求存盘、发请求，不在遍历中改集合
         List<Work> timeouts = new ArrayList<>();
         List<Work> acks = new ArrayList<>();
@@ -350,6 +381,10 @@ public final class InboxService implements InboxHooks {
                 continue;
             }
             for (DomainState state : player.inboxRuntime().domains()) {
+                if (state.halted) {
+                    haltedDomains.merge(state.haltReason, 1, Integer::sum);
+                    relogHalted(state, entry.getKey(), now);
+                }
                 int periodic = settings.periodicFetchMinutes();
                 if (periodic > 0 && !state.halted && state.nextPeriodicMs != 0 && now >= state.nextPeriodicMs) {
                     state.nextPeriodicMs = now + InboxRules.periodicDelayMs(periodic, jitter());
@@ -376,6 +411,7 @@ public final class InboxService implements InboxHooks {
                 }
             }
         }
+        metrics.inboxHaltedPlayerDomains(haltedDomains);
         for (Work work : timeouts) {
             if (work.state.phase == Phase.FETCHING || work.state.phase == Phase.ACKING) {
                 handleInflightTimeout(work.player, work.state, now);
@@ -410,9 +446,27 @@ public final class InboxService implements InboxHooks {
     private record Work(ScenePlayer player, DomainState state) {
     }
 
-    /** 本节点有运行时状态的实例数（测试 / 排障用）。 */
-    public int trackedPlayers() {
-        return tracked.size();
+    /** 账本校验不过的在线玩家数：不看消费开关，开关关着时也要知道有几本坏账。 */
+    private void countInvalidLedgers() {
+        int invalid = 0;
+        if (world != null) {
+            for (ScenePlayer player : world.playersSnapshot()) {
+                if (player.inboxLedger().invalidReason() != null) {
+                    invalid++;
+                }
+            }
+        }
+        metrics.inboxLedgerInvalidPlayers(invalid);
+    }
+
+    /** 停用的那一刻已经打过一行；之后每 5 分钟补一行，否则过了那一刻日志里就看不出他还停着。 */
+    private static void relogHalted(DomainState state, long playerId, long now) {
+        if (now < state.nextHaltRelogMs) {
+            return;
+        }
+        state.nextHaltRelogMs = now + InboxRules.HALT_RELOG_INTERVAL_MS;
+        log.warn("[PlayerInbox] metric=inbox_halted reason={} player_id={} domain={} relog=1; this domain is still disabled for the player "
+                + "until the instance is recreated on this node", state.haltReason.label(), Long.toUnsignedString(playerId), state.domain);
     }
 
     // ================================================================ 退避与停用
@@ -427,6 +481,7 @@ public final class InboxService implements InboxHooks {
         state.nextCheckMs = now + delayMs;
         boolean changed = state.deferReason != reason;
         if (changed) {
+            metrics.inboxDeferralStarted(reason);
             log.info("[PlayerInbox] metric=inbox_deferred reason={} player_id={} domain={} phase={} retry_in_ms={}", reason.label(),
                     Long.toUnsignedString(playerId), state.domain, state.phase.label(), delayMs);
         } else {
@@ -454,9 +509,10 @@ public final class InboxService implements InboxHooks {
     }
 
     /** 停用这名玩家的这个域：本实例不再拉取、不再应用，直到实例下次在本节点新建。ackQueue 与阶段由调用方决定。 */
-    private static void halt(DomainState state, long playerId, HaltReason reason, String detail) {
+    private void halt(DomainState state, long playerId, HaltReason reason, String detail) {
         state.halted = true;
         state.haltReason = reason;
+        state.nextHaltRelogMs = nowMs() + InboxRules.HALT_RELOG_INTERVAL_MS;
         state.pendingItems.clear();
         state.nextCheckMs = 0;
         state.recheckRequested = false;
@@ -629,10 +685,11 @@ public final class InboxService implements InboxHooks {
     }
 
     /** 即将丢掉本地缓存里已投递、还没定结局的条目时打一行可检索的 INFO（只记日志，不改状态）。 */
-    private static void logDeliveredUndecided(long playerId, DomainState state, String source) {
+    private void logDeliveredUndecided(long playerId, DomainState state, String source) {
         if (state.pendingItems.isEmpty()) {
             return;
         }
+        metrics.inboxLeaveAck(InboxLeaveAck.DELIVERED_UNDECIDED);
         log.info("[PlayerInbox] metric=inbox_leave_ack result=delivered_undecided source={} player_id={} domain={} items={} first_seq={} last_seq={}; "
                         + "delivered entries without a decision are dropped and stay delivered-but-unacknowledged until they are fetched again", source,
                 Long.toUnsignedString(playerId), state.domain, state.pendingItems.size(), Long.toUnsignedString(state.pendingItems.get(0).getSeq()),
@@ -763,6 +820,7 @@ public final class InboxService implements InboxHooks {
             }
             if (action == ItemAction.HALT_MISMATCH) {
                 InboxDecisionState ledgerEntry = classified.recorded();
+                metrics.inboxEvent(InboxEvent.REPLAY_MISMATCH);
                 log.error("[PlayerInbox] metric=inbox_replay_mismatch player_id={} domain={} seq={} delivered_request_id={} delivered_msg_type={} "
                                 + "ledger_request_id={} ledger_msg_type={}", Long.toUnsignedString(playerId), state.domain, Long.toUnsignedString(seq),
                         Long.toUnsignedString(requestId), msgType, ledgerEntry == null ? 0 : Long.toUnsignedString(ledgerEntry.getRequestId()),
@@ -784,6 +842,7 @@ public final class InboxService implements InboxHooks {
                 // 作废：不查执行器、不解码载荷；本二进制不认识这个类型也照样跳过——这正是运维用 VoidItem 解开「未知类型停用」的路径
                 decision.setOutcome(PlayerInboxOutcome.PLAYER_INBOX_OUTCOME_SKIPPED_VALUE).setReason(item.getVoidReasonValue());
             } else if (action != ItemAction.EXECUTE) {
+                metrics.inboxEvent(InboxEvent.UNKNOWN_TYPE);
                 log.error("[PlayerInbox] metric=inbox_unknown_type player_id={} domain={} seq={} directive={} request_id={} action={}",
                         Long.toUnsignedString(playerId), state.domain, Long.toUnsignedString(seq), item.getDirectiveValue(),
                         Long.toUnsignedString(requestId), action);
@@ -794,6 +853,7 @@ public final class InboxService implements InboxHooks {
                 InboxConsumers.Executor executor = consumers.executor(msgType, state.domain);
                 if (executor == null) {
                     // 本二进制不认识的类型，或类型不属于本域：版本错位。在这一条停下、不记账、不确认这一条，停用该域——绝不能当成终态的 REJECTED
+                    metrics.inboxEvent(InboxEvent.UNKNOWN_TYPE);
                     log.error("[PlayerInbox] metric=inbox_unknown_type player_id={} domain={} seq={} msg_type={} request_id={}",
                             Long.toUnsignedString(playerId), state.domain, Long.toUnsignedString(seq), msgType, Long.toUnsignedString(requestId));
                     halt(state, playerId, HaltReason.UNKNOWN_TYPE, "msg_type=" + msgType);
@@ -806,6 +866,7 @@ public final class InboxService implements InboxHooks {
                     // 同一局（request_id = battle_id）换了新 seq 再投：收件箱库回档后 Match 首投回包丢失、重投拿到新 seq。本域最近结局环里已有
                     // 这一局的 APPLIED，奖励已随那一次落盘，不再执行，只为新 seq 记 APPLIED 并照常确认。这是有界缓解：只能看见环里（至多
                     // InboxLedgerRules.RECENT_CAPACITY 条）的结局，原结局已被挤出环时识别不了，仍会重复应用——根治要靠收件箱不回档或跨库对账。
+                    metrics.inboxEvent(InboxEvent.BATTLE_DUPLICATE_REQUEST);
                     log.warn("[PlayerInbox] metric=inbox_battle_duplicate_request player_id={} domain={} seq={} request_id={} original_seq={}; "
                                     + "the battle was already applied under an earlier seq, recording APPLIED without executing it again",
                             Long.toUnsignedString(playerId), state.domain, Long.toUnsignedString(seq), Long.toUnsignedString(requestId),
@@ -831,6 +892,7 @@ public final class InboxService implements InboxHooks {
                     log.warn("[PlayerInbox] Executor deferred player_id={} domain={} seq={} type={} reason={} cause={}", Long.toUnsignedString(playerId),
                             state.domain, Long.toUnsignedString(seq), InboxConsumers.typeName(msgType), deferred.reason(), deferred.cause());
                     state.pendingItems.subList(0, consumed).clear();
+                    state.executorDeferTip = deferred.reason();
                     if (recorded) {
                         requestPersist(player, state, now);
                     }
@@ -969,6 +1031,7 @@ public final class InboxService implements InboxHooks {
 
         PlayerInboxFenceVerdict fence = response.getFence();
         if (fence == PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_STALE) {
+            metrics.inboxEvent(InboxEvent.STALE_OWNER);
             log.error("[PlayerInbox] metric=inbox_stale_owner op=fetch player_id={} domain={} sent_epoch={}", Long.toUnsignedString(playerId), domain,
                     state.sentEpoch);
             scheduleRetry(state, playerId, DeferReason.STALE_OWNER, InboxRules.STALE_OWNER_BACKOFF_MS, now);
@@ -1082,6 +1145,7 @@ public final class InboxService implements InboxHooks {
             if (tip == INVALID_PARAMETER) {
                 // 确定性协议错误（评审 L2）：同一份 ackQueue 重发只会得到同一个答复。按协议异常停用、不重试；这些结局都已落盘，
                 // 实例下次在本节点新建时会按账本回放、重新确认
+                metrics.inboxEvent(InboxEvent.ACK_ANOMALY);
                 log.error("[PlayerInbox] metric=inbox_ack_anomaly player_id={} domain={} detail=tip={} decisions={}", Long.toUnsignedString(playerId),
                         domain, tip, state.ackQueue.size());
                 state.ackQueue.clear();
@@ -1116,6 +1180,7 @@ public final class InboxService implements InboxHooks {
             }
         }
         if (anomaly != null) {
+            metrics.inboxEvent(InboxEvent.ACK_ANOMALY);
             log.error("[PlayerInbox] metric=inbox_ack_anomaly player_id={} domain={} detail={}", Long.toUnsignedString(playerId), domain, anomaly);
             state.ackQueue.clear();
             halt(state, playerId, HaltReason.ACK_ANOMALY, anomaly);

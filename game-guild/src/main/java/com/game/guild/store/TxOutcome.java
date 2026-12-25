@@ -65,20 +65,11 @@ public sealed interface TxOutcome<T> permits TxOutcome.Ok, TxOutcome.Reject, TxO
         };
     }
 
-    /** 成功时的结果；不是 {@link Ok} 时抛 {@link IllegalStateException}（调用方应先判 {@link #isOk}）。 */
+    /** 成功时的结果；不是 {@link Ok} 时抛 {@link IllegalStateException}。现在只有用例在用：正式代码逐种结局分开处理。 */
     default T orThrow() {
         if (this instanceof Ok<T> ok) {
             return ok.value();
         }
-        throw new IllegalStateException("事务没有成功: " + rejection());
-    }
-
-    /** 把拒绝原样转成另一结果类型的拒绝（保留 Reject / CommitThenReject 的区别）；对 {@link Ok} 调用抛 {@link IllegalStateException}。 */
-    default <U> TxOutcome<U> rejectAs() {
-        return switch (this) {
-            case Ok<T> ok -> throw new IllegalStateException("成功的结局不能转成拒绝");
-            case Reject<T> r -> new Reject<>(r.reason());
-            case CommitThenReject<T> r -> new CommitThenReject<>(r.reason());
-        };
+        throw new IllegalStateException("transaction did not succeed: " + rejection());
     }
 }

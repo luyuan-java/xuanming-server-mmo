@@ -47,6 +47,7 @@ import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.FixedRatingReader;
 import com.game.match.testing.InMemoryTicketStore;
+import com.game.match.testing.PlayModes;
 import com.game.match.testing.LeaseOnlyRedis;
 import com.game.match.ticket.DefaultTicketHealing;
 import com.game.match.ticket.QueueRef;
@@ -69,6 +70,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -89,12 +91,15 @@ import org.springframework.boot.actuate.health.HealthEndpoint;
 import org.springframework.boot.actuate.health.HealthEndpointWebExtension;
 import org.springframework.boot.actuate.health.Status;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
 /**
- * 发号租约丢失（lead 裁决 2；match-spec §9.8、M28）。「续期滞后」会自己恢复：不拒排队、健康检查仍 UP；「真正丢失」不会自愈，补三件事——
+ * 发号租约丢失（lead 裁决 2；match-spec §9.8、M28）。「续期滞后」与 Redis 中断会自己恢复：不拒排队、健康检查仍 UP；「真正丢失」（号被别的实例占走）
+ * 不会自愈，存活探针失败、由 K8s 换进程，在那之前补三件事——
  * 健康检查 DOWN（{@code /actuator/health} 503）、ERROR 日志 + {@code game_match_lease_lost = 1}、拒收新的排队 157 与发起切磋 152
  * （in-band 16004「服务器繁忙,请稍后再试」，不让票据入队后永不成局）；取消排队、查状态、补签、应答切磋与当场回的四个号不受影响。
  *
@@ -110,7 +115,6 @@ class LeaseLostTest {
     private static final RedisKeys REDIS_KEYS = new RedisKeys(GameNamespace.of("game"));
 
     private static final MessageIdRegistry REGISTRY = MessageIdRegistry.loadFromClasspath();
-    private static final String BUSY_TEXT = "服务器繁忙,请稍后再试";
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
@@ -189,7 +193,7 @@ class LeaseLostTest {
         JoinQueueResponse response = JoinQueueResponse.parseFrom(reply.getBody());
         assertThat(response.getErrorCode()).isEqualTo(16004);
         assertThat(response.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(response.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(response.getQueueTicket()).as("没有建票").isEmpty();
         assertThat(handlers.get(MatchMethods.JOIN_QUEUE).handled).as("排队的处理器没有被调到：票据不会入队").hasValue(0);
         assertThat(joinInternal("MATCH_MODE_1V1")).isEqualTo(1);
@@ -205,7 +209,7 @@ class LeaseLostTest {
             ByteString body = JoinQueueRequest.newBuilder().setModeValue(mode).setBattleConfigId(1).build().toByteString();
             JoinQueueResponse response = JoinQueueResponse.parseFrom(reply(dispatcher.dispatch(call(MatchMethods.JOIN_QUEUE, body, 1001))).getBody());
             assertThat(response.getErrorCode()).as("mode=%d", mode).isEqualTo(16004);
-            assertThat(response.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+            assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         }
         assertThat(handlers.get(MatchMethods.JOIN_QUEUE).handled).hasValue(0);
         assertThat(joinInternal("MATCH_MODE_5V5")).isEqualTo(1);
@@ -226,7 +230,7 @@ class LeaseLostTest {
         ChallengePlayerResponse response = ChallengePlayerResponse.parseFrom(reply.getBody());
         assertThat(response.getChallengeId()).isZero();
         assertThat(response.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(response.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(handlers.get(MatchMethods.CHALLENGE_PLAYER).handled).hasValue(0);
         assertThat(meters.get("game.match.challenges").tag("stage", "invite").tag("result", "internal").counter().count()).isEqualTo(1);
     }
@@ -244,9 +248,9 @@ class LeaseLostTest {
         ClientReply badChallenge = reply(dispatcher.dispatch(call(MatchMethods.CHALLENGE_PLAYER, truncated, 1001)));
 
         assertThat(join.getErrorCode()).isEqualTo(16004);
-        assertThat(join.getErrorMessage().getParametersList()).containsExactly("缺少玩家身份");
+        assertThat(join.getErrorMessage().getParametersList()).isEmpty();
         assertThat(challenge.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(challenge.getErrorMessage().getParametersList()).containsExactly("缺少玩家身份");
+        assertThat(challenge.getErrorMessage().getParametersList()).isEmpty();
         assertThat(badJoin.getTipId()).isEqualTo(1003);
         assertThat(badJoin.getBody().isEmpty()).isTrue();
         assertThat(badChallenge.getTipId()).isEqualTo(1003);
@@ -443,8 +447,9 @@ class LeaseLostTest {
 
     @Test
     @SuppressWarnings({"unchecked", "rawtypes"})
-    void 真实接线_续期发现号已易主_回调置gauge并记ERROR_发号停止_健康DOWN_派发器拒收_关闭时不再交还(CapturedOutput output) throws Exception {
+    void 真实接线_续期发现号已易主_回调置gauge并记ERROR_存活探针失败_发号停止_健康DOWN_派发器拒收_关闭时不再交还(CapturedOutput output) throws Exception {
         LeaseOnlyRedis redis = new LeaseOnlyRedis();
+        List<Object> events = new CopyOnWriteArrayList<>();
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         ScheduledFuture renewTask = mock(ScheduledFuture.class);
         ArgumentCaptor<Runnable> renewal = ArgumentCaptor.forClass(Runnable.class);
@@ -452,7 +457,7 @@ class LeaseLostTest {
         MatchConfiguration configuration = new MatchConfiguration();
 
         NodeIdLease lease = configuration.matchIdLease(redis.client, REDIS_KEYS, scheduler, new MatchInstance("instance-under-test"), metrics,
-                new MatchStartupChecks.Passed(4200, 1));
+                new MatchStartupChecks.Passed(4200), events::add);
         MatchIds realIds = configuration.matchIds(lease);
         MatchLeaseHealthIndicator indicator = configuration.matchLeaseHealthIndicator(realIds);
         MatchDispatcher dispatcher = dispatcher(realIds);
@@ -465,6 +470,7 @@ class LeaseLostTest {
         assertThat(realIds.nextBattleId()).isPresent();
         assertThat(meters.get("game.match.lease.lost").gauge().value()).isZero();
         assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
+        assertThat(events).isEmpty();
         reply(dispatcher.dispatch(call(MatchMethods.JOIN_QUEUE, ByteString.EMPTY, 1001)));
         assertThat(handlers.get(MatchMethods.JOIN_QUEUE).handled).hasValue(1);
 
@@ -477,7 +483,9 @@ class LeaseLostTest {
         assertThat(realIds.nextBattleId()).as("停止发号").isEmpty();
         assertThat(realIds.nextChallengeId()).isEmpty();
         assertThat(meters.get("game.match.lease.lost").gauge().value()).isEqualTo(1.0);
-        assertThat(output.getOut()).contains("ERROR").contains("match 发号租约丢失").contains("不会自愈，需要重启本进程");
+        assertThat(output.getOut()).contains("ERROR").contains("match id worker taken by another instance");
+        assertThat(events).as("存活状态置坏，由 K8s 换一个进程").singleElement()
+                .satisfies(event -> assertThat((Object) ((AvailabilityChangeEvent<?>) event).getState()).isEqualTo(LivenessState.BROKEN));
         assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);
         ClientReply refused = reply(dispatcher.dispatch(call(MatchMethods.JOIN_QUEUE, ByteString.EMPTY, 1001)));
         assertThat(JoinQueueResponse.parseFrom(refused.getBody()).getErrorCode()).isEqualTo(16004);
@@ -501,15 +509,15 @@ class LeaseLostTest {
     private final InMemoryTicketStore tickets = new InMemoryTicketStore();
     private final FakePlayerStatus players = new FakePlayerStatus();
     private final FakeGatherLauncher gather = new FakeGatherLauncher();
-    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
+    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null);
     private final DefaultTicketHealing healing = new DefaultTicketHealing(tickets);
 
     private QueueService queueService() {
-        return new QueueService(props, players, tickets, healing, new FixedRatingReader(), gather, ids, metrics, REDIS_KEYS);
+        return new QueueService(props, PlayModes.defaults(), players, tickets, healing, new FixedRatingReader(), gather, ids, metrics, REDIS_KEYS);
     }
 
     private MatchTeamServiceImpl teamService() {
-        return new MatchTeamServiceImpl(Runnable::run, props, new DefaultMemberPrecheck(players, healing), tickets, gather, ids, metrics);
+        return new MatchTeamServiceImpl(Runnable::run, props, PlayModes.defaults(), new DefaultMemberPrecheck(players, healing), tickets, gather, ids, metrics);
     }
 
     private static JoinQueueRequest joinRequest(int mode, int configId) {
@@ -527,7 +535,7 @@ class LeaseLostTest {
 
         assertThat(refused.getErrorCode()).isEqualTo(16004);
         assertThat(refused.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(refused.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(refused.getErrorMessage().getParametersList()).isEmpty();
         assertThat(refused.getQueueTicket()).isEmpty();
         assertThat(tickets.ticketOf(1001)).as("必败的开局不先建票").isEmpty();
         assertThat(gather.plans).as("没有开局").isEmpty();
@@ -561,7 +569,7 @@ class LeaseLostTest {
             ClientReply reply = reply(dispatcher.dispatch(call(MatchMethods.JOIN_QUEUE, joinRequest(mode, 1).toByteString(), 1002)));
             JoinQueueResponse response = JoinQueueResponse.parseFrom(reply.getBody());
             assertThat(response.getErrorCode()).as("mode=%d", mode).isEqualTo(16004);
-            assertThat(response.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+            assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         }
         assertThat(tickets.calls).as("拒收在派发层：真的排队逻辑一步都没走，没读没写").hasSize(storeCallsBefore);
         assertThat(tickets.ticketOf(1002)).isEmpty();
@@ -647,7 +655,7 @@ class LeaseLostTest {
         tickets.enqueue(1002, "t-1002", Q1V1, 1, 150_000, 21_600_000, Deadline.after(1000));
         FakeBattleNodes nodes = new FakeBattleNodes().add(FakeBattleNodes.node(1, "battle-inst-1", 21200));
         QueueMatcher matcher = new QueueMatcher(tickets, players, gather, nodes, ids, metrics, new MetricLabels(id -> false), props,
-                new MatchInstance("instance-lease-lost-test"), REDIS_KEYS);
+                PlayModes.defaults(), new MatchInstance("instance-lease-lost-test"), REDIS_KEYS);
         List<String> queueBefore = tickets.queueMembers(Q1V1);
         int storeCallsBefore = tickets.calls.size();
 

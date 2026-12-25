@@ -47,10 +47,8 @@ final class ConsistencyExtraSqlPlans {
                     false));
             case "zone.trade_listing" -> List.of(new Plan(id, "trade_listing", "listing_id", null,
                     "listing_id,status,version,market_zone",
-                    "LEFT JOIN zone_config z ON z.zone_id=d.market_zone "
-                            + "LEFT JOIN zone_merged_into m ON m.zone_id=d.market_zone" + ROUTE_JOIN,
-                    "d.status,d.version,d.market_zone,z.zone_id IS NULL AS zone_missing,"
-                            + "m.zone_id IS NOT NULL AS zone_retired" + ROUTE_PROJECTION,
+                    "LEFT JOIN zone_config z ON z.zone_id=d.market_zone" + ROUTE_JOIN,
+                    "d.status,d.version,d.market_zone,z.zone_id IS NULL AS zone_missing" + ROUTE_PROJECTION,
                     false));
             case "zone.trade_listing_home" -> List.of(new Plan(id, "trade_listing", "listing_id", null,
                     "listing_id,status,version,market_zone,seller_player_id",
@@ -148,8 +146,9 @@ final class ConsistencyExtraSqlPlans {
         if (flag(row, "guild_missing") || flag(row, "player_missing")) {
             return unknown("home_reference_unavailable");
         }
+        // 只告警：撤销合服不踢人，合服期间跨原始区入帮的人还是成员，要人工处理
         return decimal(row, "guild_zone").compareTo(decimal(row, "player_zone")) != 0
-                ? block("guild_member_home_mismatch") : null;
+                ? warn("guild_member_home_mismatch") : null;
     }
 
     private static Finding listingZone(Map<String, Object> row) {
@@ -162,9 +161,6 @@ final class ConsistencyExtraSqlPlans {
         }
         if (number(row, "market_zone") == 0) {
             return block("listing_zone_zero");
-        }
-        if (flag(row, "zone_retired")) {
-            return block("listing_zone_retired");
         }
         return flag(row, "zone_missing") ? block("listing_zone_missing") : null;
     }
@@ -185,8 +181,8 @@ final class ConsistencyExtraSqlPlans {
     }
 
     /**
-     * 合服先关闭全局写闸，再分批搬玩家、帮会和挂单；中间归属不一致是合法状态。
-     * 在同一句强读里观察写闸与实体，避免预检后合服开始的竞态；代次也参与核心的二读比较。
+     * 全局写闸关着时在做冻结维护（恢复备份、改表），维护者可能正在改这些表，读到的不一致不下结论。
+     * 在同一句强读里观察写闸与实体，避免预检后维护才开始的竞态；代次也参与核心的二读比较。
      */
     private static Finding routeMaintenance(Map<String, Object> row) {
         String generation = string(row, "route_generation");

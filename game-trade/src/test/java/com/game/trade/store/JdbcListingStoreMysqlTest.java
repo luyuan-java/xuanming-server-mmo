@@ -1,10 +1,12 @@
 package com.game.trade.store;
 
+import static com.game.trade.store.JdbcListingStoreUnitTest.withoutDescription;
 import static com.game.trade.store.TradeMysqlFixture.d;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.common.deadline.Deadline.DependencyException;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.trade.ListingCategory;
 import com.game.proto.trade.ListingPhase;
 import com.game.proto.trade.ListingSort;
@@ -16,6 +18,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -44,6 +47,9 @@ class JdbcListingStoreMysqlTest {
     private static final int LISTED = ListingStatuses.LISTED;
     private static final int LOCKED = ListingStatuses.LOCKED;
     private static final int SOLD = ListingStatuses.SOLD;
+    /** 翻得到的条数：页码上限 100 × 页长 20。 */
+    private static final long REACHABLE = 2_000;
+    private static final MergedZoneResolver NOT_MERGED = MergedZoneResolver.of(Map.of());
 
     private static TradeMysqlFixture db;
     private JdbcListingStore store;
@@ -87,6 +93,10 @@ class JdbcListingStoreMysqlTest {
         return ListingQuery.of(ON_SALE, WEAPON, NOW);
     }
 
+    private static ListingQuery onNotice() {
+        return ListingQuery.of(NOTICE, WEAPON, NOW);
+    }
+
     /** 基线 TestListingRepoIntegration 的夹具（listing_repo_integration_test.go:126-133）。 */
     private void seedBaseline() {
         insert(listing(101, 1, 1, "青锋剑", 500, 10, LISTED, NOW - HOUR, NOW + HOUR),          // 寄售中 zone1
@@ -112,26 +122,26 @@ class JdbcListingStoreMysqlTest {
     @Test
     void 寄售列表含LOCKED不含公示过期已售_默认新上架在前() {
         seedBaseline();
-        assertThat(store.countListings(onSale(), d())).isEqualTo(3);
+        assertThat(store.countListings(onSale(), REACHABLE, d())).isEqualTo(3);
         List<Listing> got = store.queryListings(onSale(), 0, 20, d());
         assertThat(ids(got)).containsExactly(103L, 102L, 101L);
         assertThat(got.get(0).description()).as("列表查询不取 description").isEmpty();
         assertThat(got.get(0).status()).isEqualTo(LOCKED);
         // 摘要列逐字段与插入的一致（除了 description）
-        assertThat(got.get(2)).isEqualTo(listing(101, 1, 1, "青锋剑", 500, 10, LISTED, NOW - HOUR, NOW + HOUR).withoutDescription());
+        assertThat(got.get(2)).isEqualTo(withoutDescription(listing(101, 1, 1, "青锋剑", 500, 10, LISTED, NOW - HOUR, NOW + HOUR)));
     }
 
     @Test
     void 公示列表() {
         seedBaseline();
-        assertThat(ids(store.queryListings(onSale().withTab(NOTICE), 0, 20, d()))).containsExactly(104L);
-        assertThat(store.countListings(onSale().withTab(NOTICE), d())).isEqualTo(1);
+        assertThat(ids(store.queryListings(onNotice(), 0, 20, d()))).containsExactly(104L);
+        assertThat(store.countListings(onNotice(), REACHABLE, d())).isEqualTo(1);
     }
 
     @Test
     void 分区过滤加排序加分页() {
         seedBaseline();
-        ListingQuery q = onSale().withMarketZone(1).withSort(ListingSort.LISTING_SORT_PRICE_ASC_VALUE);
+        ListingQuery q = onSale().withMarketZones(List.of(1)).withSort(ListingSort.LISTING_SORT_PRICE_ASC_VALUE);
         assertThat(ids(store.queryListings(q, 0, 1, d()))).containsExactly(102L);
         assertThat(ids(store.queryListings(q, 1, 1, d()))).containsExactly(101L);
         assertThat(ids(store.queryListings(q.withSort(ListingSort.LISTING_SORT_REMAINING_ASC_VALUE), 0, 20, d())))
@@ -140,9 +150,12 @@ class JdbcListingStoreMysqlTest {
         assertThat(ids(store.queryListings(q.withSort(ListingSort.LISTING_SORT_PRICE_DESC_VALUE), 0, 20, d()))).containsExactly(101L, 102L);
         assertThat(ids(store.queryListings(q.withSort(ListingSort.LISTING_SORT_LEVEL_DESC_VALUE), 0, 20, d()))).containsExactly(102L, 101L);
         // 分区 2 只有锁定的 103；分区 0 = 全部区
-        assertThat(ids(store.queryListings(onSale().withMarketZone(2), 0, 20, d()))).containsExactly(103L);
-        assertThat(ids(store.queryListings(onSale().withMarketZone(0), 0, 20, d()))).containsExactly(103L, 102L, 101L);
-        assertThat(store.countListings(onSale().withMarketZone(3), d())).isZero();
+        assertThat(ids(store.queryListings(onSale().withMarketZones(List.of(2)), 0, 20, d()))).containsExactly(103L);
+        assertThat(ids(store.queryListings(onSale().withMarketZones(List.of()), 0, 20, d()))).containsExactly(103L, 102L, 101L);
+        assertThat(store.countListings(onSale().withMarketZones(List.of(3)), REACHABLE, d())).isZero();
+        // 合过服的分区：合进来的原始区一起查
+        assertThat(ids(store.queryListings(onSale().withMarketZones(List.of(1, 2)), 0, 20, d()))).containsExactly(103L, 102L, 101L);
+        assertThat(store.countListings(onSale().withMarketZones(List.of(1, 2)), 2, d())).as("只数到上限").isEqualTo(2);
     }
 
     @Test
@@ -156,7 +169,7 @@ class JdbcListingStoreMysqlTest {
         // 只搜 "_"：没有转义时会匹配任意一个字符
         assertThat(ids(store.queryListings(onSale().withSearch(ListingRules.likePattern("_"), 0), 0, 20, d()))).containsExactly(102L);
         // 搜 "!"（转义符本身）
-        assertThat(store.countListings(onSale().withSearch(ListingRules.likePattern("!"), 0), d())).isZero();
+        assertThat(store.countListings(onSale().withSearch(ListingRules.likePattern("!"), 0), REACHABLE, d())).isZero();
     }
 
     @Test
@@ -164,8 +177,8 @@ class JdbcListingStoreMysqlTest {
         seedBaseline();
         assertThat(ids(store.queryListings(onSale().withSearch("%101%", 101), 0, 20, d()))).containsExactly(101L);
         // 搜索与其他条件是 AND：按编号也找不到当前页签 / 类目以外的商品（§2.7）
-        assertThat(store.countListings(onSale().withSearch("%104%", 104), d())).as("104 在公示页签").isZero();
-        assertThat(store.countListings(ListingQuery.of(ON_SALE, ARMOR, NOW).withSearch("%101%", 101), d())).as("101 是武器").isZero();
+        assertThat(store.countListings(onSale().withSearch("%104%", 104), REACHABLE, d())).as("104 在公示页签").isZero();
+        assertThat(store.countListings(ListingQuery.of(ON_SALE, ARMOR, NOW).withSearch("%101%", 101), REACHABLE, d())).as("101 是武器").isZero();
         // 编号与标题取并集
         insert(listing(201, 1, 1, "剑 101 号", 1, 1, LISTED, 0, NOW + HOUR));
         assertThat(ids(store.queryListings(onSale().withSearch("%101%", 101), 0, 20, d()))).containsExactly(201L, 101L);
@@ -182,7 +195,7 @@ class JdbcListingStoreMysqlTest {
         assertThat(store.favoriteExists(10, 101, d())).isFalse();
         assertThat(store.favoriteIds(9, List.of(101L, 102L), d())).containsExactly(101L);
         assertThat(ids(store.queryListings(onSale().withFavoritesOf(9), 0, 20, d()))).containsExactly(101L);
-        assertThat(store.countListings(onSale().withFavoritesOf(10), d())).isZero();
+        assertThat(store.countListings(onSale().withFavoritesOf(10), REACHABLE, d())).isZero();
 
         store.deleteFavorite(9, 101, d());
         store.deleteFavorite(9, 101, d()); // 取消收藏必须幂等
@@ -198,6 +211,17 @@ class JdbcListingStoreMysqlTest {
         store.insertFavorite(9, 101, 222, d());
         assertThat(db.queryU64("SELECT `created_ms` FROM trade_favorite WHERE `player_id` = ? AND `listing_id` = ?", 9L, 101L))
                 .isEqualTo(111L);
+    }
+
+    /** 编号是打散过的：先上架的编号反而更大时，列表与货架仍按上架时刻排。 */
+    @Test
+    void 新上架在前看的是上架时刻不是编号() {
+        Listing older = listing(900, 1, 1, "先上架", 100, 1, LISTED, 0, NOW + HOUR);
+        Listing newer = new Listing(5, 1, "", 1, 1, WEAPON, 1, "后上架", 1, 100, LISTED, "summary", "", "icon_a", 0, NOW + HOUR,
+                older.createdMs() + 1, older.createdMs() + 1, 0);
+        insert(older, newer);
+        assertThat(ids(store.queryListings(onSale(), 0, 20, d()))).containsExactly(5L, 900L);
+        assertThat(ids(store.querySellerListings(1, 0, 20, d()))).containsExactly(5L, 900L);
     }
 
     @Test
@@ -236,7 +260,7 @@ class JdbcListingStoreMysqlTest {
         insert(big, small);
 
         assertThat(store.getListing(id, d())).contains(big);
-        ListingQuery zone = onSale().withMarketZone(0xFFFF_FFFF);
+        ListingQuery zone = onSale().withMarketZones(List.of(0xFFFF_FFFF));
         // 无符号排序：大号排在前（BIGINT UNSIGNED 按无符号比较）
         assertThat(ids(store.queryListings(zone, 0, 20, d()))).containsExactly(id, 7L);
         assertThat(ids(store.queryListings(zone.withSort(ListingSort.LISTING_SORT_PRICE_DESC_VALUE), 0, 20, d()))).containsExactly(id, 7L);
@@ -254,7 +278,7 @@ class JdbcListingStoreMysqlTest {
         assertThat(ids(store.queryListings(zone.withFavoritesOf(player), 0, 20, d()))).containsExactly(id);
         // 货架
         assertThat(store.countSellerListings(seller, d())).isEqualTo(2);
-        assertThat(store.querySellerListings(seller, 0, 20, d())).containsExactly(big.withoutDescription(), small.withoutDescription());
+        assertThat(store.querySellerListings(seller, 0, 20, d())).containsExactly(withoutDescription(big), withoutDescription(small));
         store.deleteFavorite(player, id, d());
         assertThat(store.favoriteExists(player, id, d())).isFalse();
     }
@@ -282,7 +306,7 @@ class JdbcListingStoreMysqlTest {
     private List<Long> pageThrough(int sort, int pageSize) {
         ListingQuery q = onSale().withSort(sort);
         List<Long> out = new ArrayList<>();
-        long total = store.countListings(q, d());
+        long total = store.countListings(q, REACHABLE, d());
         PageWindow first = ListingRules.pageWindow(total, 1, pageSize, 100);
         for (int page = 1; page <= first.pageCount(); page++) {
             PageWindow w = ListingRules.pageWindow(total, page, pageSize, 100);
@@ -301,7 +325,7 @@ class JdbcListingStoreMysqlTest {
         }
         insert(rows.toArray(Listing[]::new));
         ListingQuery q = onSale().withSort(ListingSort.LISTING_SORT_PRICE_ASC_VALUE);
-        long total = store.countListings(q, d());
+        long total = store.countListings(q, REACHABLE, d());
         assertThat(total).isEqualTo(45);
 
         PageWindow p1 = ListingRules.pageWindow(total, 0, 20, 100);
@@ -318,8 +342,8 @@ class JdbcListingStoreMysqlTest {
         assertThat(single).isEqualTo(new PageWindow(45, 45, 44));
         assertThat(ids(store.queryListings(q, single.offset(), 1, d()))).containsExactly(45L);
         // 空结果照样能跑分页查询
-        ListingQuery none = onSale().withMarketZone(77);
-        PageWindow empty = ListingRules.pageWindow(store.countListings(none, d()), 5, 10, 100);
+        ListingQuery none = onSale().withMarketZones(List.of(77));
+        PageWindow empty = ListingRules.pageWindow(store.countListings(none, REACHABLE, d()), 5, 10, 100);
         assertThat(empty).isEqualTo(new PageWindow(1, 1, 0));
         assertThat(store.queryListings(none, empty.offset(), 10, d())).isEmpty();
     }
@@ -373,7 +397,7 @@ class JdbcListingStoreMysqlTest {
         for (Row r : matrix) {
             insert(listing(r.id(), seller, 1, "矩阵剑" + r.id(), 100, 1, r.status(), r.noticeEnd(), r.saleEnd()));
         }
-        Set<Long> noticeList = new HashSet<>(ids(store.queryListings(onSale().withTab(NOTICE), 0, 20, d())));
+        Set<Long> noticeList = new HashSet<>(ids(store.queryListings(onNotice(), 0, 20, d())));
         Set<Long> saleList = new HashSet<>(ids(store.queryListings(onSale(), 0, 20, d())));
         Set<Long> shelf = new HashSet<>(ids(store.querySellerListings(seller, 0, 20, d())));
         for (Row r : matrix) {
@@ -381,11 +405,11 @@ class JdbcListingStoreMysqlTest {
             assertThat(noticeList.contains(r.id())).as("行 %d 公示列表", r.id()).isEqualTo(r.notice());
             assertThat(saleList.contains(r.id())).as("行 %d 寄售列表", r.id()).isEqualTo(r.onSale());
             assertThat(shelf).as("行 %d 货架（卖家本人看任意状态）", r.id()).contains(r.id());
-            assertThat(ListingRules.visibleToBuyer(got, NOW, MarketScope.MARKET_SCOPE_GLOBAL, 0)).as("行 %d 详情 / 加收藏（非卖家）", r.id())
+            assertThat(ListingRules.visibleToBuyer(got, NOW, MarketScope.MARKET_SCOPE_GLOBAL, 0, NOT_MERGED)).as("行 %d 详情 / 加收藏（非卖家）", r.id())
                     .isEqualTo(r.buyer());
-            assertThat(ListingRules.visibleToBuyer(got, NOW, MarketScope.MARKET_SCOPE_ZONE, 1)).as("行 %d zone 同区", r.id())
+            assertThat(ListingRules.visibleToBuyer(got, NOW, MarketScope.MARKET_SCOPE_ZONE, 1, NOT_MERGED)).as("行 %d zone 同区", r.id())
                     .isEqualTo(r.buyer());
-            assertThat(ListingRules.visibleToBuyer(got, NOW, MarketScope.MARKET_SCOPE_ZONE, 2)).as("行 %d zone 别区", r.id()).isFalse();
+            assertThat(ListingRules.visibleToBuyer(got, NOW, MarketScope.MARKET_SCOPE_ZONE, 2, NOT_MERGED)).as("行 %d zone 别区", r.id()).isFalse();
             assertThat(ListingRules.phase(got, NOW)).as("行 %d phase", r.id()).isEqualTo(r.phase());
         }
         assertThat(store.countSellerListings(seller, d())).isEqualTo(matrix.length);
@@ -405,7 +429,7 @@ class JdbcListingStoreMysqlTest {
         assertThat(ListingRules.favoriteLimitReached(count, 3)).as("上限 3：三条都看不见也照样卡住").isTrue();
         assertThat(ListingRules.favoriteLimitReached(count, 4)).isFalse();
         // 「只看收藏」只列时间窗内的商品：一条都列不出来
-        assertThat(store.countListings(onSale().withFavoritesOf(9), d())).isZero();
+        assertThat(store.countListings(onSale().withFavoritesOf(9), REACHABLE, d())).isZero();
         // 取消不查商品：能把它们逐个删掉，计数随之下降
         store.deleteFavorite(9, 404, d());
         assertThat(store.countFavorites(9, d())).isEqualTo(2);
@@ -417,7 +441,7 @@ class JdbcListingStoreMysqlTest {
         insert(listing(1, 1, 1, "公示剑", 1, 1, LISTED, NOW + HOUR, NOW + 2 * HOUR), listing(2, 1, 1, "寄售剑", 1, 1, LISTED, 0, NOW + HOUR));
         store.insertFavorite(9, 1, NOW, d());
         store.insertFavorite(9, 2, NOW, d());
-        assertThat(ids(store.queryListings(onSale().withTab(NOTICE).withFavoritesOf(9), 0, 20, d()))).containsExactly(1L);
+        assertThat(ids(store.queryListings(onNotice().withFavoritesOf(9), 0, 20, d()))).containsExactly(1L);
         assertThat(ids(store.queryListings(onSale().withFavoritesOf(9), 0, 20, d()))).containsExactly(2L);
     }
 
@@ -425,15 +449,16 @@ class JdbcListingStoreMysqlTest {
     @Test
     void 每条语句在真库上可执行() throws SQLException {
         seedBaseline();
-        ListingQuery all = onSale().withMarketZone(1).withSubcategory(1).withSearch("%1%", 1).withFavoritesOf(9)
-                .withSort(ListingSort.LISTING_SORT_REMAINING_ASC_VALUE);
-        assertThat(store.countListings(all, d())).isZero();
-        assertThat(store.queryListings(all, 0, 20, d())).isEmpty();
-        assertThat(store.countListings(all.withTab(NOTICE), d())).isZero();
+        for (ListingQuery tab : List.of(onSale(), onNotice())) {
+            ListingQuery all = tab.withMarketZones(List.of(1)).withSubcategory(1).withSearch("%1%", 1).withFavoritesOf(9)
+                    .withSort(ListingSort.LISTING_SORT_REMAINING_ASC_VALUE);
+            assertThat(store.countListings(all, REACHABLE, d())).isZero();
+            assertThat(store.queryListings(all, 0, 20, d())).isEmpty();
+        }
         assertThat(store.favoriteIds(9, List.of(1L, 2L, 3L), d())).isEmpty();
         // 提示语法本身：直接在一条连接上执行带提示的语句，SHOW WARNINGS 必须为空
         try (var c = db.schemaConnection(); var st = c.createStatement()) {
-            st.executeQuery(ListingSql.withExecutionTimeHint(ListingSql.COUNT_LISTINGS, 1500)).close();
+            st.executeQuery(ListingSql.withExecutionTimeHint("SELECT COUNT(*) FROM trade_listing", 1500)).close();
             try (var rs = st.executeQuery("SHOW WARNINGS")) {
                 assertThat(rs.next()).as("MAX_EXECUTION_TIME 提示被 MySQL 认出（没有 1064 / 3126 之类的告警）").isFalse();
             }
@@ -443,7 +468,7 @@ class JdbcListingStoreMysqlTest {
     /** 建表幂等：再同步一次不报错、不改表；真库上的三条普通索引与主键都在（pbmysql 只扩不缩）。 */
     @Test
     void 建表幂等且索引齐全() throws SQLException {
-        TradeTables.sync(db.dataSource, java.time.Duration.ofMinutes(1));
+        TradeTables.sync(db.dataSource);
         List<String> listingIndexes = db.queryStrings("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS"
                 + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'trade_listing' ORDER BY INDEX_NAME");
         assertThat(listingIndexes).containsExactlyInAnyOrder("idx_trade_listing_0", "idx_trade_listing_1", "idx_trade_listing_2", "PRIMARY");

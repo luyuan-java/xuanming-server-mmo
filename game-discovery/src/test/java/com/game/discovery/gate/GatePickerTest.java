@@ -296,10 +296,10 @@ class GatePickerTest {
         // 给 g1 记 5 张在途票后有效负载 15 > g2(12) -> 选 g2
         inflight.record(1, 5);
         assertThat(GatePicker.pick(ZONE, List.of(g1, g2), inflight, draws(0, 0)).orElseThrow().getNodeId()).isEqualTo(2);
-        assertThat(inflight.count(1)).isEqualTo(5);
+        assertThat(inflight.snapshot()).isEqualTo(java.util.Map.of(1, 5));
         // 超过 20s 窗口自动过期 -> 恢复选 g1
         clock[0] += java.time.Duration.ofSeconds(20).toNanos();
-        assertThat(inflight.count(1)).isZero();
+        assertThat(inflight.snapshot()).isEmpty();
         assertThat(GatePicker.pick(ZONE, List.of(g1, g2), inflight, draws(0, 0)).orElseThrow().getNodeId()).isEqualTo(1);
     }
 }

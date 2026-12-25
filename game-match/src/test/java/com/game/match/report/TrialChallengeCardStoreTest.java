@@ -259,10 +259,9 @@ class TrialChallengeCardStoreTest {
             assertThat(cardStore.getCard(cardIds.getLast())).isPresent();
 
             // 4. 删角收尾：清除 1001 全部战报与约战帖后，最新对局 7111 的 ref_count 归零且正文已删
-            try (Connection c = db.dataSource.getConnection()) {
-                c.setAutoCommit(false);
-                BattleReportStore.purgePlayerReports(c, 1001L);
-                c.commit();
+            db.update("DELETE FROM player WHERE player_id=?", 1001L);
+            while (!com.game.match.activity.RemovedRolePurge.batch(db.dataSource, 1001L, nowMs.get())) {
+                // 一批一批清到没有剩
             }
             assertThat(refCountOf(db, 7111L)).isEqualTo(-1);
             assertThat(cardStore.getCard(cardIds.getLast())).isEmpty();
@@ -272,7 +271,7 @@ class TrialChallengeCardStoreTest {
             nowMs.addAndGet(1000L);
             seedTrialBattle(db, expBid, 2002L, "月汐行者", MatchMode.MATCH_MODE_PVE_SOLO_VALUE, 115, 403,
                     8, 4, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, false, nowMs.get(), replay("exp"));
-            long expCardId = cardStore.createCard(2002L, expBid, cardSeq::incrementAndGet).orElseThrow().getCardId();
+            long expCardId = cardStore.createCard(2002L, expBid, cardSeq.incrementAndGet()).orElseThrow().getCardId();
             assertThat(cardStore.getCard(expCardId)).isPresent();
             nowMs.addAndGet(TrialChallengeCardStore.CARD_TTL_MS + 1L);
             assertThat(cardStore.getCard(expCardId)).isEmpty();

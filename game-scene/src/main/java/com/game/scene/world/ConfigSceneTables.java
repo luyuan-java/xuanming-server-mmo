@@ -1,11 +1,15 @@
 package com.game.scene.world;
 
+import com.game.navigation.MsetReader;
+import com.game.navigation.ServerNavMeshQuery;
 import com.game.table.BaseSceneTable;
 import com.game.table.ClassTable;
 import com.game.table.ConfigTables;
 import com.game.table.DungeonTable;
 import com.game.table.SkillRows;
 import com.game.table.WorldTable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -24,16 +28,17 @@ public final class ConfigSceneTables implements SceneTables {
 
     /** 基线常量 {@code kTianyongSpawn}（mmorpg {@code spatial/constants/nav.h}）：BaseScene 没有有效出生点时的兜底。 */
     public static final Vec3 DEFAULT_SPAWN = new Vec3(180.0, 200.0, 0.0);
-    private static final String CURRENT_NAV_PREFIX = "data/scene_nav_bin/current_maps/";
+    private static final String NAV_PREFIX = "data/scene_nav_bin/";
+    private static final String CURRENT_NAV_PREFIX = NAV_PREFIX + "current_maps/";
 
     private final ConfigTables tables;
     private final com.game.scene.skill.ClassSkillCatalog classSkills;
     private final List<Integer> worldSceneConfigIds;
     private final List<Integer> initialSkills;
-    private final Map<Integer, CurrentMapNavigation> navigation;
+    private final Map<Integer, SceneNavigation> navigation;
 
     private ConfigSceneTables(ConfigTables tables, List<Integer> worldSceneConfigIds, List<Integer> initialSkills,
-                              Map<Integer, CurrentMapNavigation> navigation) {
+                              Map<Integer, SceneNavigation> navigation) {
         this.tables = tables;
         this.classSkills = com.game.scene.skill.ClassSkillCatalog.from(tables);
         this.worldSceneConfigIds = worldSceneConfigIds;
@@ -41,7 +46,11 @@ public final class ConfigSceneTables implements SceneTables {
         this.navigation = Map.copyOf(navigation);
     }
 
-    /** World 表为空时直接失败（没有可创建的主世界）。 */
+    /**
+     * World 表为空时直接失败（没有可创建的主世界）。BaseScene 写了导航路径的地图必须真能加载：主世界栅格在
+     * {@code navigationRoot}（{@code navmesh/current_maps}），副本与镜像的网格在它旁边的 {@code mset}；
+     * 缺文件、内容损坏、出生点对不上或路径不认识都拒绝启动，不退成「没有导航」。
+     */
     public static ConfigSceneTables from(ConfigTables tables, Path navigationRoot) {
         Set<Integer> world = new LinkedHashSet<>();
         for (WorldTable row : tables.world().all()) {
@@ -63,9 +72,13 @@ public final class ConfigSceneTables implements SceneTables {
             }
         }
         Map<String, CurrentMapNavigation> loaded = new HashMap<>();
-        Map<Integer, CurrentMapNavigation> navigation = new HashMap<>();
+        Map<String, ServerNavMeshQuery> meshes = new HashMap<>();
+        Map<Integer, SceneNavigation> navigation = new HashMap<>();
         for (BaseSceneTable row : tables.baseScene().all()) {
             String nav = row.getNavBinFile().replace('\\', '/');
+            if (nav.isEmpty()) {
+                continue;
+            }
             Vec3 spawn = new Vec3(row.getSpawnX(), row.getSpawnY(), row.getSpawnZ());
             if (nav.startsWith(CURRENT_NAV_PREFIX)) {
                 if (!nav.endsWith("/scene.bin")) {
@@ -80,9 +93,25 @@ public final class ConfigSceneTables implements SceneTables {
                     throw new IllegalStateException("BaseScene 出生点与新版主世界导航不一致: " + row.getId());
                 }
                 navigation.put(row.getId(), grid);
+            } else if (nav.startsWith(NAV_PREFIX) && nav.endsWith(".bin") && nav.indexOf('/', NAV_PREFIX.length()) < 0) {
+                ServerNavMeshQuery mesh = meshes.computeIfAbsent(nav.substring(NAV_PREFIX.length()),
+                        file -> loadMesh(navigationRoot.resolveSibling("mset").resolve(file)));
+                navigation.put(row.getId(), new MeshSceneNavigation(mesh, spawn));
+            } else {
+                throw new IllegalStateException("Unsupported BaseScene navigation path, scene_config_id=" + row.getId()
+                        + " nav_bin_file=" + nav);
             }
         }
         return new ConfigSceneTables(tables, List.copyOf(world), List.copyOf(skills), navigation);
+    }
+
+    /** 文件缺失或损坏都让节点起不来：没有网格的副本等于没有墙。 */
+    static ServerNavMeshQuery loadMesh(Path file) {
+        try {
+            return new ServerNavMeshQuery(new MsetReader().read(file));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to load scene navigation mesh: " + file, e);
+        }
     }
 
     @Override
@@ -92,6 +121,9 @@ public final class ConfigSceneTables implements SceneTables {
 
     @Override
     public Vec3 spawnPoint(int sceneConfigId) {
+        if (navigation.get(sceneConfigId) instanceof MeshSceneNavigation mesh) {
+            return mesh.spawn();
+        }
         Optional<BaseSceneTable> row = tables.baseScene().find(sceneConfigId);
         if (row.isEmpty()) {
             return DEFAULT_SPAWN;
@@ -102,8 +134,7 @@ public final class ConfigSceneTables implements SceneTables {
 
     @Override
     public SceneNavigation navigation(int sceneConfigId) {
-        CurrentMapNavigation grid = navigation.get(sceneConfigId);
-        return grid == null ? SceneNavigation.NONE : grid;
+        return navigation.getOrDefault(sceneConfigId, SceneNavigation.NONE);
     }
 
     @Override
@@ -118,11 +149,6 @@ public final class ConfigSceneTables implements SceneTables {
 
     @Override
     public com.game.scene.skill.ClassSkillCatalog classSkills() { return classSkills; }
-
-    @Override
-    public boolean skillExists(int skillTableId) {
-        return skillTableId != 0 && tables.skill().contains(skillTableId);
-    }
 
     @Override
     public boolean mirrorExists(int mirrorConfigId) {

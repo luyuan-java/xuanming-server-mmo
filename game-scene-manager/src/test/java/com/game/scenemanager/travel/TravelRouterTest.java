@@ -17,7 +17,6 @@ import com.game.api.proto.ZoneRedirect;
 import com.game.common.token.GateTokenIssuer;
 import com.game.common.token.GateTokens;
 import com.game.discovery.gate.GateSource;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.proto.GateTokenPayload;
 import com.game.scenemanager.SceneAssigner;
 import com.game.scenemanager.SceneNodeSource;
@@ -31,20 +30,18 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /**
- * 跨 zone 的两种选路（批次 5.4，zone-travel-spec §11.4，{@code SceneAssignerTest} 风格）：频道计划、scene 节点目录、gate 目录、
- * 合服围栏都是内存替身，票据用真的签发器（固定时钟、固定密钥）签、用 {@link GateTokens#verify} 验。不连 Redis。
+ * 跨 zone 的两种选路（批次 5.4，zone-travel-spec §11.4，{@code SceneAssignerTest} 风格）：频道计划、scene 节点目录、gate 目录
+ * 都是内存替身，票据用真的签发器（固定时钟、固定密钥）签、用 {@link GateTokens#verify} 验。不连 Redis。
  */
 class TravelRouterTest {
 
@@ -63,14 +60,7 @@ class TravelRouterTest {
     private RuntimeException gateFailure;
     private int sceneReads;
     private int gateReads;
-    private final List<Integer> fenceChecks = new ArrayList<>();
-    /** null = 放行；否则按它的结果走（true = 封锁；抛出 = 读不到）。 */
-    private FenceAnswer fenceAnswer;
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
-
-    private interface FenceAnswer {
-        boolean inProgress(int zoneId) throws Exception;
-    }
 
     private final SceneNodeSource scenes = zone -> {
         sceneReads++;
@@ -88,22 +78,9 @@ class TravelRouterTest {
         return gateDirectory.getOrDefault(zone, List.of());
     };
 
-    private final ZoneMergeFence fence = new ZoneMergeFence() {
-        @Override
-        public boolean inProgress(int zoneId) throws Exception {
-            fenceChecks.add(zoneId);
-            return fenceAnswer != null && fenceAnswer.inProgress(zoneId);
-        }
-
-        @Override
-        public CompletionStage<Boolean> inProgressAsync(int zoneId) {
-            throw new AssertionError("scene-manager 在 Dubbo 业务线程上用同步版");
-        }
-    };
-
     private final GateTokenIssuer issuer = new GateTokenIssuer(GateTokens.ofUtf8(SECRET),
             Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC), new SecureRandom());
-    private final TravelRouter router = new TravelRouter(plans, scenes, gates, WORLD, fence, issuer, meters);
+    private final TravelRouter router = new TravelRouter(plans, scenes, gates, WORLD, issuer, meters);
 
     // ---------------------------------------------------------------- 夹具
 
@@ -226,7 +203,6 @@ class TravelRouterTest {
         }
         assertThat(plans.snapshots).isZero();
         assertThat(gateReads).isZero();
-        assertThat(fenceChecks).isEmpty();
         assertThat(travels("bad_request")).isEqualTo(4);
     }
 
@@ -242,7 +218,7 @@ class TravelRouterTest {
     }
 
     @Test
-    void 传送_目标zone的计划里没有这张图_回无场景_不查围栏不读gate目录() throws Exception {
+    void 传送_目标zone的计划里没有这张图_回无场景_不读gate目录() throws Exception {
         readyTargetZone();
         channel(FROM, 601, 2, ChannelState.CHANNEL_ACTIVE); // 别的 zone 开着这张图不算
 
@@ -251,7 +227,6 @@ class TravelRouterTest {
         assertThat(response.getTipId()).isEqualTo(SceneAssigner.TIP_NO_SCENE);
         assertThat(response.hasRedirect()).isFalse();
         assertThat(plans.snapshots).isEqualTo(1);
-        assertThat(fenceChecks).isEmpty();
         assertThat(gateReads).isZero();
         assertThat(travels("no_map")).isEqualTo(1);
     }
@@ -305,48 +280,7 @@ class TravelRouterTest {
         assertThat(travels("no_map")).as("读不到不伪装成没有这张图").isZero();
     }
 
-    // ================================================================ selectTravelTarget：围栏与选 gate
-
-    @Test
-    void 传送_合服围栏检查点在地图预检之后_选gate之前_7_3之前判zone0放行() throws Exception {
-        readyTargetZone();
-
-        assertThat(travel(0).getTipId()).isZero();
-        assertThat(fenceChecks).as("请求里还没有归属区（7.3 加 home_zone_id），按围栏契约判 0").containsExactly(0);
-    }
-
-    @Test
-    void 传送_围栏命中或读不到_都按封锁拒绝_不读gate目录() throws Exception {
-        readyTargetZone();
-        fenceAnswer = zone -> true;
-
-        SelectTravelTargetResponse fenced = travel(0);
-        assertThat(fenced.getTipId()).isEqualTo(TravelRouter.TIP_ZONE_FENCED);
-        assertThat(fenced.hasRedirect()).isFalse();
-
-        fenceAnswer = zone -> {
-            throw new IllegalStateException("围栏读不到");
-        };
-        assertThat(travel(0).getTipId()).as("读不到 fail-closed").isEqualTo(TravelRouter.TIP_ZONE_FENCED);
-        assertThat(gateReads).isZero();
-        assertThat(travels("fenced")).isEqualTo(2);
-        assertThat(travels("error")).isZero();
-    }
-
-    @Test
-    void 传送_围栏读时线程被中断_按封锁拒绝并保留中断标记() throws Exception {
-        readyTargetZone();
-        fenceAnswer = zone -> {
-            throw new InterruptedException("关停");
-        };
-        try {
-            assertThat(router.selectTravelTarget(travelRequest(FROM, TO, PLAYER, 0)).get().getTipId())
-                    .isEqualTo(TravelRouter.TIP_ZONE_FENCED);
-            assertThat(Thread.currentThread().isInterrupted()).isTrue();
-        } finally {
-            Thread.interrupted();
-        }
-    }
+    // ================================================================ selectTravelTarget：选 gate
 
     @Test
     void 传送_目标zone没有gate_或都没有客户端地址_回没有gate() throws Exception {
@@ -455,18 +389,16 @@ class TravelRouterTest {
     }
 
     @Test
-    void 重定向_不查地图不查围栏_计划空着或读不到都照样选中() throws Exception {
+    void 重定向_不查地图_计划空着或读不到都照样选中() throws Exception {
         gates(gate(7, 3));
         sceneDirectory.put(TO, List.of(sceneNode(TO, 1)));
         plans.snapshotFailure = new IllegalStateException("计划读不到也与重定向无关");
-        fenceAnswer = zone -> true;
 
         RedirectToZoneResponse response = redirect();
 
         assertThat(response.getTipId()).isZero();
         assertTicket(response.getRedirect(), gate(7, 3));
         assertThat(plans.snapshots).isZero();
-        assertThat(fenceChecks).as("只送连接，同基线 F3 不查").isEmpty();
         assertThat(redirects("ok")).isEqualTo(1);
     }
 
@@ -527,12 +459,12 @@ class TravelRouterTest {
     // ================================================================ 指标
 
     @Test
-    void 指标_全部序列预注册_只有result标签_传送6种重定向5种() {
+    void 指标_全部序列预注册_只有result标签_传送与重定向各5种() {
         assertThat(meters.find(TravelRouter.TRAVEL_METRIC).timers())
                 .allSatisfy(t -> assertThat(t.getId().getTags()).extracting(io.micrometer.core.instrument.Tag::getKey)
                         .containsExactly("result"))
                 .extracting(t -> t.getId().getTag("result"))
-                .containsExactlyInAnyOrder("ok", "no_gate", "no_map", "fenced", "bad_request", "error");
+                .containsExactlyInAnyOrder("ok", "no_gate", "no_map", "bad_request", "error");
         assertThat(meters.find(TravelRouter.REDIRECT_METRIC).timers())
                 .allSatisfy(t -> assertThat(t.getId().getTags()).extracting(io.micrometer.core.instrument.Tag::getKey)
                         .containsExactly("result"))
@@ -548,9 +480,9 @@ class TravelRouterTest {
     void 指标_Prometheus名与规格一致_启动即导出() throws Exception {
         PrometheusMeterRegistry prometheus = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
         try {
-            TravelRouter exported = new TravelRouter(plans, scenes, gates, WORLD, fence, issuer, prometheus);
+            TravelRouter exported = new TravelRouter(plans, scenes, gates, WORLD, issuer, prometheus);
             String before = prometheus.scrape();
-            for (String result : List.of("ok", "no_gate", "no_map", "fenced", "bad_request", "error")) {
+            for (String result : List.of("ok", "no_gate", "no_map", "bad_request", "error")) {
                 assertThat(before).contains("game_scene_manager_travel_seconds_count{result=\"" + result + "\"} 0");
             }
             for (String result : List.of("ok", "no_gate", "no_scene", "bad_request", "error")) {
@@ -571,23 +503,20 @@ class TravelRouterTest {
 
     @Test
     void 指标_每次调用按结果恰好计一次() throws Exception {
-        // 传送：bad_request、no_map、fenced、no_gate、ok、error 各一次
+        // 传送：bad_request、no_map、no_gate、ok、error 各一次
         travel(travelRequest(FROM, FROM, PLAYER, 0));
         travel(0);
         channel(TO, 501, 1, ChannelState.CHANNEL_ACTIVE);
-        fenceAnswer = zone -> true;
-        travel(0);
-        fenceAnswer = null;
         travel(0);
         gates(gate(7, 0));
         travel(0);
         plans.snapshotFailure = new IllegalStateException("down");
         router.selectTravelTarget(travelRequest(FROM, TO, PLAYER, 0));
 
-        for (String result : List.of("ok", "no_gate", "no_map", "fenced", "bad_request", "error")) {
+        for (String result : List.of("ok", "no_gate", "no_map", "bad_request", "error")) {
             assertThat(travels(result)).as(result).isEqualTo(1);
         }
-        assertThat(totalCount(TravelRouter.TRAVEL_METRIC)).isEqualTo(6);
+        assertThat(totalCount(TravelRouter.TRAVEL_METRIC)).isEqualTo(5);
         assertThat(totalCount(TravelRouter.REDIRECT_METRIC)).as("两组互不串").isZero();
 
         // 重定向：bad_request、no_scene、no_gate、ok、error 各一次
@@ -605,7 +534,7 @@ class TravelRouterTest {
             assertThat(redirects(result)).as(result).isEqualTo(1);
         }
         assertThat(totalCount(TravelRouter.REDIRECT_METRIC)).isEqualTo(5);
-        assertThat(totalCount(TravelRouter.TRAVEL_METRIC)).isEqualTo(6);
+        assertThat(totalCount(TravelRouter.TRAVEL_METRIC)).isEqualTo(5);
     }
 
     @Test

@@ -1,5 +1,7 @@
 # 帮会经济（guild，批次 4.5）移植统一规格：资产指令账本、跨进程投递、捐献 / 升级 / 商店
 
+> **2026-12-25 订正（合服闸门）**：正文里事务内的合服闸门与提示码 14013 已经整个删除（见 [guild-spec.md](guild-spec.md) 文件头）：捐献、升级、商店的事务直接从锁业务行开始。
+>
 > **基线**：mmorpg `26ceb70ca`（`git log -1` = `26ceb70 保存发布窗口结束前的进度记录补充`），与 `contract/SOURCE.properties:4` 的 `mmorpg.commit` 相同。
 > Java 侧以 `3b071ce` 加当前工作区为准：工作区里 `game-guild/`（4.4 进行中，未提交）、`pom.xml`、`DubboGroups.java`、`NodeTypes.java`、`RedisKeys.java`、
 > `tools/local/start-slice.sh` 等有未提交改动，这些文件的行号按当前工作区给出，提交后可能小幅漂移，引用时同时写出方法名。
@@ -186,7 +188,7 @@
 | 插行租约缺省 `defaultInsertLease` | 10 s（取 `LeaseMs`） | `:67`；`guild.go:288` |
 | 最近结果：时间窗 / 扫描行数 / 返回条数 | 600000 ms / 20 / 5 | `economy_logic.go:76-80` |
 | 待结算列表上限 = `assetop.DefaultLimits.MaxPending` | 16 | `:661-663` |
-| 未决守卫 `MaxPending` / `MaxSpan` | 16 / 512 | `assetop/types.go:240-246` |
+| 未决守卫 `MaxPending` / `MaxSpan` | 16 / 128（窗口 1024 → 256 之后是它的一半，`AssetLedgerRules.MAX_SPAN`；原稿 512） | `assetop/types.go:240-246` |
 | 经济读子预算 `economyReadBudget` | 1000 ms | `economy_repo.go:81` |
 | Store 子预算：读 / 领取 / 终结（含人工） | 1000 / 1000 / 2000 ms；循环传来的 settle ctx 只有 700 ms，取较小 | `asset_store.go:98-107` |
 | 后台写事务尝试次数 `backgroundTxAttempts` | 3（清理每行 1 次） | `:109-112` |
@@ -211,12 +213,13 @@
 
 每张表都带 `TiDBNonclusteredPK = true`、`ShardRowIDBits = 4`、`PreSplitRegions = 4`（`guild_db.proto:126-128`、`:147-149`、`:186-188`）。
 
-这里记录的是 Java 已移植的 28 列基线。mmorpg 后续追加的 `last_send_ms = 29` 是长期离线自动放弃的安全证据；对应功能仍登记在 `PARITY.md`「落地恢复：场景侧待办唤醒与超窗处置」为 Java 待做。迁移时须一起实现插行、领取、重排与租约恢复对该字段的维护，不能只补空列。两版使用独立库表；`GuildTablesTest` 仅精确排除这一项已登记的待做字段，其余列、字段号、键与索引仍与同步来的定义逐字节比较。
+本节的列清单写于 28 列时。之后追加的 `last_send_ms = 29` 是「没有在途请求」的证据：插行写创建时刻，领取时折入上一个租约，重排时只有可能真发过请求才推进；离线停放、落地唤醒与自动放弃怎么用它，见 [guild-settlement-and-recovery.md](../design/guild-settlement-and-recovery.md)。两版使用独立库表，`GuildTablesTest` 逐字节比较两边的建表语句。
 
 **枚举**（`guild_db.proto:96-121`）。SQL 一律绑定生成常量，不写数字字面量（`:94`；`economy_repo.go:35`）。
-- `GuildAssetOpStatus`：UNSPECIFIED 0（留给「漏写状态列」的行，不会被当成未决领走）、PENDING 1、APPLIED 2、REJECTED 3、ABORTED 4、APPLIED_PARTIAL 5（只终结、不做对侧账、不自动清理）。
-- `GuildAssetOpKind`：UNSPECIFIED 0、DONATE 1（GUILD_DEBIT）、SHOP 2（GUILD_CREDIT）、ACTIVITY_REWARD 3（GUILD_CREDIT，4.6）。**没有退款类 kind**（用户决策 D2：离帮 / 被踢 / 解散后已扣款的捐献照记给帮会、不退款），4 号空着（`:112-113`）。
-- `GuildDailyCounterKind`：UNSPECIFIED 0、DONATE 1、SHOP 2、ACTIVITY 3（4.6）。
+- `GuildAssetOpStatus`：UNSPECIFIED 0（留给「漏写状态列」的行，不会被当成未决领走）、PENDING 1、APPLIED 2、REJECTED 3、ABORTED 4、APPLIED_PARTIAL 5（只终结、不做对侧账、不自动清理）、ABANDONED 6（2026-12-25：确认 scene 从没见过这个序号才写，对侧账同 REJECTED；客户端看到的是 ABORTED）。
+- `GuildAssetOpKind`：UNSPECIFIED 0、DONATE 1（GUILD_DEBIT）、SHOP 2（GUILD_CREDIT）、ACTIVITY_REWARD 3（GUILD_CREDIT，4.6）。**捐献没有退款类 kind**（用户决策 D2：离帮 / 被踢 / 解散后已扣款的捐献照记给帮会、不退款），4 号空着（`:112-113`）。
+  帮战与帮徽后来补的（2026-12-25 订正）：WAR_REWARD 5、BOUNTY_PAYOUT 7、EMBLEM_REFUND 9 走 GUILD_CREDIT，BOUNTY_ESCROW 6、EMBLEM_UNLOCK 8 走 GUILD_DEBIT；追杀令托管与帮徽买断会退款，各记什么对侧账见 [guild-settlement-and-recovery.md](../design/guild-settlement-and-recovery.md)。
+- `GuildDailyCounterKind`：UNSPECIFIED 0、DONATE 1、SHOP 2、ACTIVITY 3（4.6）；帮战后来补了 WAR_BOUNTY_PUBLIC 4（帮会每天公费发几张追杀令）、WAR_BOUNTY_PAYOUT 5（一个人每天领几次赏金）。
 
 **`guild_player_op_seq`（Q，锁序 5，`:123-136`）**：主键 (player_id, stream)，无二级索引（`asset_tables_shape_test.go:21`）。
 列 `player_id uint64=1, stream uint32=2（AssetOpStream 数值）, next_seq uint64=3, updated_ms uint64=4, epoch uint64=5（建行毫秒，> 0）`。行建出后**永不删除**（`economy_repo.go:145`、`:772`）。
@@ -339,7 +342,7 @@
 | G14 | `SELECT funds FROM guild WHERE guild_id = ? FOR UPDATE` | 终结 DONATE APPLIED | `:241` |
 | Q5 | `SELECT next_seq FROM guild_player_op_seq WHERE player_id = ? AND stream = ? FOR UPDATE`（缺行不算错） | 退计数分支的守卫 | `:226-231`、`:813-817` |
 | O16 | `UPDATE … SET status = ?, durable = 1, last_outcome = ?, last_reason = ?, reason_tip_id = ?, lease_until_ms = 0, next_attempt_ms = ?(now), updated_ms = ?(now) WHERE op_id = ? AND status = ?(PENDING)` | Finalize 的 CAS | `:210-213`、`:589-590` |
-| O17 | `UPDATE … SET status = ?, resolved_by = ?, resolve_reason = ?, lease_until_ms = 0, next_attempt_ms = ?(now), updated_ms = ?(now) WHERE op_id = ? AND status = ?`（**不置 durable、不改 last_outcome**） | ResolveManually 的 CAS | `:214-219`、`:605-606` |
+| O17 | `UPDATE … SET status = ?, resolved_by = ?, resolve_reason = ?, lease_until_ms = 0, next_attempt_ms = ?(now), updated_ms = ?(now) WHERE op_id = ? AND status = ?`（**不置 durable、不改 last_outcome**；2026-12-25 起条件另带读证据时见到的 `lease_until_ms`、`last_send_ms`、`attempts`，§2.12） | ResolveManually 的 CAS | `:214-219`、`:605-606` |
 | G15 | `UPDATE guild SET funds = funds + ? WHERE guild_id = ?`（恰好一行） | 记资金 | `:242` |
 | M15 | `UPDATE guild_member FORCE INDEX (PRIMARY) SET contribution_total = contribution_total + ?, contribution_balance = contribution_balance + ? WHERE guild_id = ? AND player_id = ?`（恰好一行） | 记帮贡 | `:243-245` |
 | M16 | `UPDATE guild_member FORCE INDEX (PRIMARY) SET contribution_balance = contribution_balance + ? WHERE guild_id = ? AND player_id = ?`（恰好一行） | 兑换退帮贡 | `:246-248` |
@@ -577,7 +580,14 @@ PENDING ──Debit/Credit 回 APPLIED+durable───────────�
 - 执行：包级 `assetop.ResolveManually` 校验（`reconcile.go:711-733`）→ `Store.ResolveManually`（`validateManualAudit` 再校一次，`asset_store.go:593-634`）→ 与自动终结共用 terminate。
 - 审计行 `[AssetOpManual] operator=… op_id=… player_id=… stream=… seq=… kind=… as=… reason=%q finalized=… force=…` 无论成败都以 ERROR 级打出并写 stdout（`main.go:408-413`）。
 - 退出码：0 成功；1 执行出错；2 参数 / 前置不满足；3 行已不是 PENDING（`:46-51`）。
-- **已知盲区**：传输失败 / 超时也记 `last_outcome = 0`（Caller 出错回 `Result{}`，Reschedule 原样落库），列上与真 UNKNOWN 分不开（`:62-67`）。Java 修法见 E12。
+- **已知盲区**：传输失败 / 超时也记 `last_outcome = 0`（Caller 出错回 `Result{}`，Reschedule 原样落库），列上与真 UNKNOWN 分不开（`:62-67`）。两版都已消除，见下。
+- **2026-12-25 起的现状**（Go 工作区先改，Java 跟进；与上面不同的以这里为准）：
+  - 没拿到答复的投递记 `last_outcome = RETRY(3)`、原因 0；`0` 只剩 scene 真答 UNKNOWN、流号非法与毒行。
+  - 终结要有证据，证据只认玩家已提交的资产账本，不认流水（流水会积压，也会丢个别记录）：应用过、收据就是这条请求 → 只许 `-as applied`；被拒过，或者「从没见过、没有节点持有这名玩家、最后一次可能的发送已过 30 分钟」→ 只许 `-as aborted`；其余（滑出窗口、纪元对不上、部分发放、玩家还在场景里）两种都不许，`-force` 也不行。
+  - 凭「从没见过」终结之前，先等满 `max(1 分钟, 两个租约)`，把行和账本各重读一遍，变了就不写（退出 3）。
+  - 条件写带上读证据时见到的租约到期、最后发送时刻、投递次数：读完之后有人领走就落空（退出 3）。
+  - 账本读不到时，`list` 把那一行标 `error`，`resolve` 不动手，都以 1 退出。
+  - 审计行多了 `evidence=… evidence_source=player_state`；提交的应答丢了记 `finalized=unknown`（Go 记 false），重跑一次看它停在哪。
 
 ### 2.13 回档分歧检查的数据面
 
@@ -896,7 +906,7 @@ public interface SceneAssetOpService {
 | 步 | 情形 | 结果 |
 |---|---|---|
 | 1 | 读 `game:location:{pid}` 出错 | **故障**（Retry 并告警），不算「没人持有」 |
-| 2 | 键不存在 / `s = x`（登出墓碑）/ `s = l`（重连租约） | 没人持有：本地合成 NOT_HERE。Java 断线即最终写回并释放归属，**租约期间没有任何节点持有该玩家**（`PlayerLocationDirectory.java:24-33`；`PARITY.md:87` 有意差异 ①） |
+| 2 | 键不存在 / `s = x`（登出墓碑）/ `s = l`（重连租约） | 没人持有：本地合成 NOT_HERE。断线保留（2026-11-27 起，25 秒）里记录仍是 `o`、照常投递，到点写回并释放归属才变成 `l`，**租约期间没有任何节点持有该玩家**（`PlayerLocationDirectory.java:24-33`；`PARITY.md:87` 有意差异 ①） |
 | 3 | 值解析失败 / `player_id` 与键不符 / 状态值不认识 | **故障**（照 `locator.go:145-146`；现有 `find` 会吞掉，所以要新增读法） |
 | 4 | `SceneNodeInfo`（zone = 记录里的 zone_id）里没有 `scene_node_id`，或该条目 `rpc_port = 0` | 没人持有（node_unknown / no_rpc_port） |
 | 5 | 目录读失败 | 故障 |
@@ -1091,8 +1101,8 @@ public interface SceneAssetOpService {
 
 ### 7.10 人工终结 CLI
 
-- 必须复用 game-guild 的 `JdbcGuildAssetStore.resolveManually`（与自动终结同一 terminate，DRY）与缓存失效器，所以放在 game-guild 内作为第二个主类（`java -cp` 或 Spring Boot `PropertiesLauncher -Dloader.main=…`，非 web、不暴露 Dubbo、不启动循环）。
-- 只连 MySQL 与 Redis；不推送；子命令、前置条件、`-txlog-checked` 核对清单、审计行格式、退出码 0/1/2/3 全部照搬 §2.12。若采纳 E12，核对清单第 0 步可简化为「last_outcome = 0 即 scene 真回了 UNKNOWN」。
+- 必须复用 game-guild 的 `JdbcGuildAssetStore.resolveManuallyIfQuiet`（与自动终结同一 terminate，DRY）与缓存失效器，所以放在 game-guild 内作为第二个主类（`java -cp` 或 Spring Boot `PropertiesLauncher -Dloader.main=…`，非 web、不暴露 Dubbo、不启动循环）。
+- 只连 MySQL 与 Redis；不推送；子命令、前置条件、`-txlog-checked` 核对清单、审计行格式、退出码 0/1/2/3 全部照搬 §2.12。库账号不用服务进程的写者账号：走人工修复工具共用的入口 `AuthorityDataSource.fromEnvironment`（12-25 改；原来要消费一份只发给登记过的 Pod 的写者启动授权，K8s 上拿不到第二份）。证据判定用 game-player-store 的 `ManualOpEvidence`，与交易的 `TradeAssetOpFixMain` 共用一份规则；修复账号因此还要能读 `player`、`player_state`。
 
 ### 7.11 内部查询
 
@@ -1127,12 +1137,13 @@ public interface SceneAssetOpService {
 | `game_guild_asset_orphans_total` | `kind`、`what` | `guild_asset_orphan_total` |
 | `game_guild_asset_cleanup_deleted_total` | `table` | 同名 |
 | `game_guild_internal_list_applied_total`、`game_guild_internal_list_applied_rows` | `result` | 同名 |
-| `game_guild_assetop_*` | 与基线 `assetop_*` 全集相同的名字与 label（`rpc_seconds` 用 Timer） | `assetop_*` |
+| `game_guild_assetop_*` | 与基线 `assetop_*` 同名同 label（`rpc_seconds` 用 Timer）；只少 `manual_resolve_total`：人工终结只在一次性命令行里跑，没有进程可抓 | `assetop_*` |
+| `game_guild_trial_result_overdue`、`game_guild_trial_owed_rows`、`game_guild_war_credit_owed_rows`、`game_guild_asset_emblem_refund_owed_rows` | 无；每个副本报同一个全表数，聚合取 max | 去掉 `game_` 前缀即基线同名 |
 | `game_guild_scene_resolve_total` | `result` = found / not_online / lease / logged_out / node_unknown / no_rpc_port / error | `scenenode_resolve_total` |
 | `game_scene_asset_ops_total`、`game_scene_asset_ops_inflight`（game-scene） | `rpc`、`outcome`（含 overloaded / error） | Java 增项（E13） |
 | `executor_*{name="guild-asset-settle" \| "guild-asset-worker"}` | Micrometer 标准 | 同 friend |
 
-- `architecture.md` §11 的指标总表补 guild 经济与 scene 资产两组；告警建议：`game_guild_assetop_pending_oldest_age_seconds > 600`、`unknown_total` / `outcome_flip_total` / `partial_total` 出现即告警、`orphans_total` 持续上升。
+- `architecture.md` §11 的指标总表补 guild 经济与 scene 资产两组；告警建议：`game_guild_assetop_pending_oldest_age_seconds{class="online_retry"} > 3600`（2026-12-25 起按 `online_retry / offline / alert` 分类，只看在线重试：离线玩家的行本来就会挂很多天）、`game_guild_assetop_pending_rows{class="alert"} > 0`、`unknown_total` / `outcome_flip_total` / `partial_total` 出现即告警、`orphans_total` 持续上升。
 
 ---
 
@@ -1149,7 +1160,7 @@ public interface SceneAssetOpService {
 7. **回读失败一律显示 PENDING**，哪怕行已终结（`economy_logic.go:525-545`）；客户端随后的拉取自愈。照搬。
 8. **DONATE APPLIED 但帮会已解散**：钱扣了，资金帮贡都不记，次数也不退，只计 orphan（D2，接受，`asset_store.go:856-860`）。
 9. **拒绝原因环满了以后，Abort 重投时真业务拒绝显示成 ABORTED**（账务相同，接受，`decide.go:82-92`）。
-10. **assetopfix 分不清 UNKNOWN 与传输失败**（都记 `last_outcome = 0`，`assetopfix/main.go:62-67`）。Java 建议修（E12）。
+10. **assetopfix 分不清 UNKNOWN 与传输失败**（都记 `last_outcome = 0`，`assetopfix/main.go:62-67`）。两版都已修，见 §2.12 末条。
 11. **内部 RPC 无凭据**，只靠网络隔离（`guild_internal_server.go:11-13`）。Java 的 Dubbo 调用方 MAC 覆盖了这一点。
 12. **ListDue 老行无保底**：新行持续占满时故障期积压的老行排很久，靠最老未决年龄告警（`reconcile.go:114-118`）。照搬（改要先改 X-03）。
 13. **`expected_level = 0` 表示不比对**（proto 缺省），可能连升；客户端总会带值（`economy_repo.go:856`；`GuildClient.cs:529-536`）。照搬。
@@ -1203,7 +1214,7 @@ public interface SceneAssetOpService {
 ### 9.4 对分区规格的勘误
 
 1. 分区一写 `deliverNow` 在 `economy_logic.go:419-456`：`:419-436` 是 `syncBudgetFor / clampSyncBudget`，`deliverNow` 本身在 `:438-456`。
-2. 分区一 E2 写「位置记录状态为 o 或 l 时有 scene_node_id」并按此定位：Java 断线即写回并释放归属（`PARITY.md:87` 有意差异 ①），`l` 状态下没有任何节点持有该玩家，应本地 NOT_HERE。采用分区二的处理。
+2. 分区一 E2 写「位置记录状态为 o 或 l 时有 scene_node_id」并按此定位：Java 写回并释放归属之后才写 `l`（`PARITY.md:87` 有意差异 ①；2026-11-27 起断线先保留 25 秒，其间仍是 `o`），`l` 状态下没有任何节点持有该玩家，应本地 NOT_HERE。采用分区二的处理。
 3. 分区一 E4 建议把规范串挪到 game-common：game-common 不依赖 game-api（`game-common/pom.xml` 只依赖 game-proto），而 `AssetOpRequest` 在 game-api。改为 game-api（同分区二）。
 4. 分区一说「锁序回归六组」：实际 `TestEconomyLockOrder_*` 有 7 个（`economy_repo_test.go:2023`、`:2110`、`:2307`、`:2383`、`:2425`、`:2498`、`:2596`），另有 `TestReserveDonation_FirstSeqRowCreatorsSerializeOnMember`（`:2206`）。
 5. 分区一说内部查询「不占消息号」与 `guild_internal.proto:20` 注释「占消息号」矛盾：以生成物为准（基线 `message_id.go`、Java `message_id.txt` 都没有它的号）；注释陈旧，列入 §9.1 第 16 条。
@@ -1232,9 +1243,9 @@ public interface SceneAssetOpService {
 | E9 | 同步投递标记用显式参数 `DeliveryOrigin`，代替 ctx 值 | Java 没有 ctx | 否 | 否 |
 | E10 | **重投退避启用 ±20% 抖动**（基线 `Loop.Rand` 未设 → 不抖动） | 配表与代码注释的设计意图；scene 恢复后同一批行不在同一毫秒一起重投 | 否 | 否（mmorpg 可选：给 Loop.Rand 赋值） |
 | E11 | **`ListAppliedAssetOpsSince`**：game-api 类型化 Dubbo 接口，错误语义改为应答内结果码 + `cutoff_ms` 字段，不解析 message 前缀；4.5 只交付提供方与测试，消费方随 7.2 | Dubbo 异常类型不够细，解析字符串是脆弱的跨服务契约（`guild_divergence.go:43-46`、`:222-241`） | 否 | 否 |
-| E12 | **传输失败时 Reschedule 不覆盖 `last_outcome / last_reason / durable`**（只推进 attempts、next_attempt_ms、清租约）；本地 NOT_HERE 与 scene 真实答复照常覆盖 | 让 assetopfix 的「last_outcome = UNKNOWN」前置可信（基线作者在 `assetopfix/main.go:62-67` 明确想要这一修法）；27007 粘性自然保留 | 否（PENDING 视图在断连期间保留上一个真实原因，而不是清成 0） | 否（mmorpg 可选） |
+| E12 | **已撤销（2026-12-25）**：原来是传输失败时不覆盖 `last_outcome / last_reason / durable` | Go 改成把没拿到答复的投递记成 RETRY，同样能让人工终结认出真 UNKNOWN，还不用第二条重排语句；Java 跟进，两版一致。27007 的粘性由 `carryPartialReason` 保住 | 否（断连期间 PENDING 视图的原因是 0） | 已关闭 |
 | E13 | scene 侧新增资产通道指标 `game_scene_asset_ops_*` | 可观测性（基线 scene 侧只有日志） | 否 | 否 |
-| E14 | **重连租约期间**（`l`）资产操作一律本地 NOT_HERE，玩家上线后再投 | 3.3 已登记的差异（Java 断线即写回释放、不复用内存实例）的推论；基线租约内实体还在、可以应用 | 否（到账时机） | 否 |
+| E14 | **重连租约期间**（`l`）资产操作一律本地 NOT_HERE，玩家上线后再投 | 3.3 已登记的差异（写回释放之后才写 `l`、不复用内存实例）的推论；2026-11-27 起断线先保留 25 秒，其间仍是 `o`、可以应用，同基线 | 否（到账时机） | 否 |
 
 ### 10.2 列出但不建议首批采纳（或需要两版同改）
 
@@ -1255,7 +1266,7 @@ public interface SceneAssetOpService {
 5. **Q5 同步投递线程模型**：异步链（推荐，§7.4），还是保持阻塞、把 guild-worker 扩到能承受「并发捐献 × 2.5 s」？
 6. **Q6（E6）op_id 发号源**：复用 `NodeTypes.GUILD` 雪花（推荐），还是为 op_id 另起一个 `NodeTypes`？（guild-spec §6.6 留到 4.5 定。）
 7. **Q7（E11）内部查询**：4.5 交付类型化接口 + 仓储（推荐，接口小、不变量可测），还是只交付仓储与测试、接口随 7.2？
-8. **Q8（E12）**是否采纳、是否同步建议给 mmorpg？
+8. **Q8（E12）**已关闭：两版都把没拿到答复的投递记成 RETRY。
 9. **Q9 scene 在途上限缺省值**：256 是否合适（需 ≥ 副本数 × Workers + 同步投递并发）；超限回「过载」还是排队等待？推荐直接失败（调用方会重投）。
 10. **Q10 Workers 缺省 8 的理由**在 Java 不再成立（scene 没有 poller 限制，限流改由 scene 在途上限承担）：保持 8（推荐，与基线对拍），还是放宽？
 11. **Q11 assetopfix 的形态**：game-guild 内第二个主类（推荐），还是放到 game-data 运维面做成带令牌的 HTTP 接口（偏离基线裁决 D4）？
@@ -1284,7 +1295,7 @@ public interface SceneAssetOpService {
 - **`AssetOpCallerTest`**（照 `caller_test.go`）：重查到 durable；预算到期停重查返回最后一次；NOT_HERE 换节点重调、同节点不重调；重定位 no-holder 时返回 scene 的 NOT_HERE；结局翻转；
   没人持有时本地 NOT_HERE；定位故障透传；传输错误透传；不改调用方请求；每次重签。
 - **`AssetOpLoopTest`**（照 `reconcile_test.go`、`reconcile_budget_test.go`、`reconcile_manual_test.go`）：过截止改发 Abort；settle 在父预算耗尽 / 取消后仍可用；租约丢失只计数；
-  离线读只在 attempts ≥ 3 且 Local 时发生、读到未见不终结、读到 APPLIED 直接终结；27007 粘性；流号非法按 Alert；Tick 并发不超过 Workers；毒行跳过；E12 的「传输失败不覆盖 last_outcome」。
+  离线读只在 attempts ≥ 3 且 Local 时发生、读到未见不终结、读到 APPLIED 直接终结；27007 粘性；流号非法按 Alert；Tick 并发不超过 Workers；毒行跳过；传输失败记 RETRY、不冒充 scene 答的 UNKNOWN。
 - **`SceneAssetLocatorTest`**（照 `locator_test.go` 改成 Java 状态）：`o` / `l` / `x` / 缺失 / 损坏 / 键不符 / Redis 错 / 目录缺节点 / `rpc_port = 0` / 同号新实例。
 - **scene 提供方**：未就绪回失败 future；超过在途上限回过载并计数；逻辑线程关闭后失败；回调不在逻辑线程上；`register = false`；缺 `GAME_DUBBO_SECRET` 时暴露失败。
 
@@ -1299,7 +1310,7 @@ public interface SceneAssetOpService {
 - **锁序并发**（判据：死锁钩子零记录、不变量成立）：7 个 `TestEconomyLockOrder_*`（预留 ‖ 终结拒绝；退帮 ‖ 清理 ‖ 终结；同流预留 ‖ 清理；成员锁挡住预留；退帮 ‖ 预留候选完整；
   后台 CAS 排在悲观写者之后；兑换 orphan 退款 ‖ 别处预留）。
 - **内部查询**：G1–G6、G5b（只返回 APPLIED / PARTIAL、since 严格、按 op_id 翻页、zone 过滤保留已解散帮、看得到人工终结与 Store 终结的行，`asset_op_divergence_repo_test.go:167-371`）。
-- **Java 增项**：`lease_token ≥ 2^63` 与 `op_id` 大值全流程；`useAffectedRows` 缺失时 C1 自检报错（防回归）；E12 的 Reschedule 变体；离线读账本（造 `player_state` 行：absent / 坏 blob / 无 asset_ledger / 已应用 / 已拒绝 / 部分发放 / 旧纪元）。
+- **Java 增项**：`lease_token ≥ 2^63` 与 `op_id` 大值全流程；`useAffectedRows` 缺失时 C1 自检报错（防回归）；离线读账本（造 `player_state` 行：absent / 坏 blob / 无 asset_ledger / 已应用 / 已拒绝 / 部分发放 / 旧纪元）。
 
 ### 11.4 真 Redis（`-Dgame.it.redis=redis://127.0.0.1:6379`）
 
@@ -1328,13 +1339,13 @@ public interface SceneAssetOpService {
 ---
 
 **PARITY 登记**：新增「帮会经济（捐献 / 升级 / 商店 / 资产指令账本与投递）」行与「通用资产通道调用方与跨进程传输」更新（`PARITY.md:79` 的 Java 待做中「跨进程传输与调用方」「已落盘账本只读查询」划掉），
-有意差异按 §10.1 的 E1–E14 写；撤销 4.4 行里的 D13 临时差异；交付说明写明 mmorpg 侧状态（基线已全部实现，E8 / E10 / E12 为 mmorpg 可选跟进）。
+有意差异按 §10.1 的 E1–E14 写；撤销 4.4 行里的 D13 临时差异；交付说明写明 mmorpg 侧状态（基线已全部实现，E10 为 mmorpg 可选跟进；E8、E12 已关闭）。
 
 ## 2026-10-16 在线结局的 SQL 证明与部分到账恢复
 
 本节取代旧基线中“在线答复 durable 即可终结”的规则。`AssetOpLoop` 对在线 APPLIED 和 REJECTED 候选都独立读取玩家 SQL 账本，核对原 stream、stream_epoch、seq；不受在线答复的 durable、尝试次数或玩家是否在线影响。SQL 未见、不可读、缺少读端或与远端结局冲突时保留原 outbox 操作，禁止提前记对侧账；离线恢复仍复用同一读端。
 
-SQL 已确认的 partial、当前答复的 partial 字段、旧服务只回的部分发放原因码，以及 outbox 既有部分发放标记都按保守规则保留。首次收到 partial 但 SQL 尚未提交时，重排先把部分发放原因写入原行；进程重启后即使旧服务不再返回 partial，仍终结为 APPLIED_PARTIAL，不按全量到账记账。传输失败沿用原有不覆盖答复列的行为。
+SQL 已确认的 partial、当前答复的 partial 字段、旧服务只回的部分发放原因码，以及 outbox 既有部分发放标记都按保守规则保留。首次收到 partial 但 SQL 尚未提交时，重排先把部分发放原因写入原行；进程重启后即使旧服务不再返回 partial，仍终结为 APPLIED_PARTIAL，不按全量到账记账。传输失败当时沿用不覆盖答复列的做法；2026-12-25 起改记 RETRY（§2.12 末条），部分发放原因仍然保留。
 
 捐献与兑换复用客户端稳定请求号，重放只能读取原操作；非零 expected_guild_id 把首次执行绑定到原帮会，在锁内复核成员。变更请求参数或帮会的同号重放拒绝，换帮后不能把旧请求变成新帮会的一次扣款。
 

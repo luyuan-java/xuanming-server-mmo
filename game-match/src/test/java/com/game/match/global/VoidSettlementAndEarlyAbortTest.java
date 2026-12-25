@@ -11,6 +11,7 @@ import com.game.match.global.pb.GlobalFormationRow;
 import com.game.match.global.pb.GlobalProbeProfile;
 import com.game.match.global.pb.GlobalTicketRow;
 import com.game.match.rating.BattleCompletionStore;
+import com.game.match.rating.RatingTestDatabase;
 import com.game.proto.BattleCreationState;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleSettlementData;
@@ -39,7 +40,7 @@ class VoidSettlementAndEarlyAbortTest {
 
     private static final String SECRET = "test-global-probe-secret-0123456789";
 
-    private record TestDb(JdbcDataSource raw, DataSource normal) {}
+    record TestDb(JdbcDataSource raw, DataSource normal) {}
 
     private static String h2Ddl(String ddl) {
         return ddl.replace(" bigint unsigned ", " NUMERIC(20) ").replace(" int unsigned ", " BIGINT ")
@@ -47,7 +48,7 @@ class VoidSettlementAndEarlyAbortTest {
                 .replaceAll("\\) ENGINE=InnoDB[^\\n]*;\\s*$", ");");
     }
 
-    private static TestDb createDb() throws Exception {
+    static TestDb createDb() throws Exception {
         String url = "jdbc:h2:mem:void_abort_" + UUID.randomUUID().toString().replace("-", "")
                 + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
         JdbcDataSource ds = new JdbcDataSource();
@@ -56,17 +57,15 @@ class VoidSettlementAndEarlyAbortTest {
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
             s.execute("CREATE TABLE player(player_id BIGINT PRIMARY KEY,account VARCHAR(255) NOT NULL,owner_revision BIGINT NOT NULL,trade_listing_id BIGINT NOT NULL DEFAULT 0,zone_id INT NOT NULL DEFAULT 1)");
             s.execute("CREATE TABLE team_policy(id INT PRIMARY KEY,contract BLOB,allow_cross_zone TINYINT NOT NULL DEFAULT 0,contract_digest BLOB)");
-            s.execute("CREATE TABLE match_rating(player_id BIGINT NOT NULL,rating_centi BIGINT NOT NULL,games BIGINT NOT NULL DEFAULT 0,updated_at_ms BIGINT NOT NULL DEFAULT 0,match_mode INT NOT NULL DEFAULT 3,PRIMARY KEY(player_id,match_mode))");
             String principal;
             try (var rs = s.executeQuery("SELECT CURRENT_USER()")) {
                 rs.next();
                 principal = rs.getString(1);
             }
-            var matchSchema = GlobalMatchStore.registry();
-            matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRow.getDefaultInstance());
-            matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRegionRow.getDefaultInstance());
-            for (var table : matchSchema.tables()) {
-                s.execute(h2Ddl(table.createTableSql()));
+            for (var registry : com.game.match.MatchTables.registries()) {
+                for (var table : registry.tables()) {
+                    s.execute(h2Ddl(table.createTableSql()));
+                }
             }
             var resource = new org.springframework.core.io.ClassPathResource("db/game-route-authority-schema.sql");
             String sql;
@@ -77,7 +76,7 @@ class VoidSettlementAndEarlyAbortTest {
             org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(c,
                     new org.springframework.core.io.support.EncodedResource(
                             new org.springframework.core.io.ByteArrayResource(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
-            RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), List.of(1), principal);
+            RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), principal);
             c.setAutoCommit(false);
             TeamPolicyAuthority.ensure(c, false, 3);
             c.commit();
@@ -128,16 +127,25 @@ class VoidSettlementAndEarlyAbortTest {
                     .addMembers(com.game.match.global.pb.GlobalMember.newBuilder().setPlayerId(p2).setTicket(t2Id).setTeamIndex(1))
                     .build());
         }
-        var f = store.acquireWork(battleId);
+        return saveIntent(store, battleId);
+    }
+
+    /** 领下这一局并落好建房原件：从这里起它可能已经开打。 */
+    static GlobalFormationRow saveIntent(GlobalMatchStore store, long battleId) throws Exception {
+        return saveIntent(store, store.acquireWork(battleId));
+    }
+
+    /** @param f 领到的这一局（带工作租约） */
+    static GlobalFormationRow saveIntent(GlobalMatchStore store, GlobalFormationRow f) {
         var create = CreateBattleRequest.newBuilder()
-                .setBattleId(battleId).setPlacementOperationId(f.getOperationId()).setTargetInstanceId(f.getInstanceId())
+                .setBattleId(f.getBattleId()).setPlacementOperationId(f.getOperationId()).setTargetInstanceId(f.getInstanceId())
                 .setBattleConfigId(f.getConfigId()).setMatchMode(f.getMode())
                 .setCreatedAtMs(f.getCreatedMs()).setRequiredPhysicalRegion(f.getRegion())
-                .setDeadlineMs(f.getDeadlineMs()).setOutcomeProtocolVersion(1)
-                .addPlayers(BattlePlayerSnapshot.newBuilder().setPlayerId(p1).setTeamIndex(0))
-                .addPlayers(BattlePlayerSnapshot.newBuilder().setPlayerId(p2).setTeamIndex(1))
-                .build();
-        return store.saveIntent(f, create.toByteArray(),
+                .setDeadlineMs(f.getDeadlineMs()).setOutcomeProtocolVersion(1);
+        for (var member : f.getMembersList()) {
+            create.addPlayers(BattlePlayerSnapshot.newBuilder().setPlayerId(member.getPlayerId()).setTeamIndex(member.getTeamIndex()));
+        }
+        return store.saveIntent(f, create.build().toByteArray(),
                 QueryBattleCreationResponse.newBuilder()
                         .setState(BattleCreationState.BATTLE_CREATION_ABSENT)
                         .setTargetInstanceId(f.getInstanceId())
@@ -145,12 +153,8 @@ class VoidSettlementAndEarlyAbortTest {
     }
 
     @Test
-    void matchRejectsVoidFromBattleEngineAndEnforcesWhitelist() {
+    void 战斗节点报作废不收() {
         var voidSettlement = VoidSettlements.build(701L, 1L, 0, 10_000L, 3, 1001);
-        assertThat(VoidSettlements.isValid(voidSettlement)).isTrue();
-        assertThat(VoidSettlements.isValid(voidSettlement.toBuilder().setHealth(1).build())).isFalse();
-        assertThat(VoidSettlements.isValid(voidSettlement.toBuilder().setGoldGain(1).build())).isFalse();
-
         BattleResultEvent forgedVoid = BattleResultEvent.newBuilder()
                 .setBattleId(701L).setMatchMode(3).setBattleConfigId(1001)
                 .setOutcome(eBattleOutcome.BATTLE_OUTCOME_VOID)
@@ -198,9 +202,7 @@ class VoidSettlementAndEarlyAbortTest {
         TestDb db = createDb();
         GlobalMatchStore store = new GlobalMatchStore(db.normal(),
                 new GlobalMatchProperties(true, false, 30, 180, 120, SECRET),
-                new com.game.match.MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null),
-                true);
-        BattleCompletionStore completions = new BattleCompletionStore(db.normal());
+                new com.game.match.MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null));
 
         // 1. 提前作废在截止前写入全员 7 字段 VOID 个人来源并释放原票
         GlobalFormationRow f1 = prepare(db, store, 9101L, 1L, 2L);
@@ -209,15 +211,13 @@ class VoidSettlementAndEarlyAbortTest {
         assertThat(store.ticket(1L).getState()).isEqualTo(4);
         assertThat(store.ticket(2L).getState()).isEqualTo(4);
 
-        var voidRows = completions.pendingPlayers(0, 0);
+        var voidRows = RatingTestDatabase.pendingPlayers(db.normal());
         assertThat(voidRows).hasSize(2);
         for (var row : voidRows) {
             BattleSettlementData parsed = BattleSettlementData.parseFrom(row.getOriginal());
-            assertThat(VoidSettlements.isValid(parsed)).isTrue();
-            assertThat(parsed.getBattleId()).isEqualTo(9101L);
-            assertThat(parsed.getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_VOID);
-            assertThat(parsed.getMatchMode()).isEqualTo(3);
-            assertThat(parsed.getBattleConfigId()).isEqualTo(1001);
+            assertThat(parsed).as("只有这七个字段").isEqualTo(VoidSettlements.build(9101L, row.getPlayerId(),
+                    parsed.getPlayerTeamIndex(), parsed.getFinishedAtMs(), 3, 1001));
+            assertThat(parsed.getFinishedAtMs()).isPositive();
         }
 
         // 2. 提前作废与正常 COMPLETE 并发竞争：全员必唯一落同一结果，不可半提交
@@ -244,14 +244,15 @@ class VoidSettlementAndEarlyAbortTest {
             int cRes = cFuture.get(10, TimeUnit.SECONDS);
             int aRes = aFuture.get(10, TimeUnit.SECONDS);
             assertThat(cRes).isEqualTo(aRes).isIn(1, 2);
-            var f2Rows = completions.pendingPlayers(0, 0).stream().filter(r -> r.getBattleId() == 9102L).toList();
+            var f2Rows = RatingTestDatabase.pendingPlayers(db.normal()).stream().filter(r -> r.getBattleId() == 9102L).toList();
             assertThat(f2Rows).hasSize(2);
             eBattleOutcome expected = cRes == 1 ? eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN : eBattleOutcome.BATTLE_OUTCOME_VOID;
             for (var row : f2Rows) {
                 BattleSettlementData parsed = BattleSettlementData.parseFrom(row.getOriginal());
                 assertThat(parsed.getOutcome()).isEqualTo(expected);
                 if (cRes == 2) {
-                    assertThat(VoidSettlements.isValid(parsed)).isTrue();
+                    assertThat(parsed).isEqualTo(VoidSettlements.build(9102L, row.getPlayerId(),
+                            parsed.getPlayerTeamIndex(), parsed.getFinishedAtMs(), 3, 1001));
                 }
             }
         }

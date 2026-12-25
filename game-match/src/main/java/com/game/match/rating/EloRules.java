@@ -116,9 +116,9 @@ public final class EloRules {
     /**
      * 判定一条结果计不计分、A 队得几分。
      *
-     * @param drawRoundCapFor 副本号（{@code battle_config_id} 的位模式）→「回合打满按平局」的阈值；0 = 不做这条判定
+     * @param roundLimitFor 副本号（{@code battle_config_id} 的位模式）→ 引擎给它定的回合上限
      */
-    public static Verdict judge(BattleResultEvent event, IntUnaryOperator drawRoundCapFor) {
+    public static Verdict judge(BattleResultEvent event, IntUnaryOperator roundLimitFor) {
         if (!MatchModes.rated(event.getMatchMode())) {
             return new Verdict.Ignored(Ignore.MODE_NOT_RATED);
         }
@@ -157,10 +157,8 @@ public final class EloRules {
                 roundCapDraw = true;
             }
         } else if (scoreA != SCORE_DRAW) {
-            // 无个人原件的历史结果兼容：按配置阈值（或默认 ceil(time_limit * 1000 / 6000)）判平
-            int cap = drawRoundCapFor.applyAsInt(event.getBattleConfigId());
-            // total_rounds 是 uint32：按无符号比
-            if (cap > 0 && Integer.compareUnsigned(event.getTotalRounds(), cap) >= 0) {
+            // 没有个人原件的旧结果看不出 0 队还有没有人站着，打满回合上限就按平局；total_rounds 是 uint32
+            if (Integer.compareUnsigned(event.getTotalRounds(), roundLimitFor.applyAsInt(event.getBattleConfigId())) >= 0) {
                 scoreA = SCORE_DRAW;
                 roundCapDraw = true;
             }
@@ -184,12 +182,6 @@ public final class EloRules {
             }
         }
         return false;
-    }
-
-    /** 无个人原件的旧版结果默认打满回合阈值：ceil(time_limit * 1000 / 6000)，time_limit 为 0 时按 300 秒（50 回合）。 */
-    public static int defaultRoundCapForTimeLimitSeconds(int timeLimitSeconds) {
-        long seconds = timeLimitSeconds <= 0 ? 300L : Integer.toUnsignedLong(timeLimitSeconds);
-        return (int) ((seconds * 1000L + 5999L) / 6000L);
     }
 
     /** A 对 B 的期望得分：{@code 1 / (1 + 10^((B − A) / 400))}（评分点）。 */

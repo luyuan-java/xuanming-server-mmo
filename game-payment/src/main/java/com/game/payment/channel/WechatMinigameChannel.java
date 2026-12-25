@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -29,22 +30,16 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 微信小游戏虚拟支付 2.0 道具直购（{@code mode=goods}，对齐 Go {@code wechatminigame.go}）。
- * 会话密钥经 AES-256-GCM 加密后暂存意图行并在意图终结时清空；{@code stable_token} 锁外拉取并单飞合并。
+ * 会话密钥经 AES-256-GCM 加密后暂存意图行并在意图终结时清空；{@code stable_token} 的缓存与换新见 {@link AccessTokenCache}。
  */
 public final class WechatMinigameChannel implements PaymentChannel, PaymentChannel.Handshaker {
 
@@ -71,13 +66,7 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
     private final byte[] aesKey;
     private final HttpClient http;
     private final Clock clock;
-
-    private final ReentrantLock tokenLock = new ReentrantLock();
-    private String accessToken = "";
-    private Instant tokenExpiry = Instant.EPOCH;
-    private CompletableFuture<TokenResult> tokenInflight;
-
-    private record TokenResult(String token, Instant expiry, ChannelException error) {}
+    private final AccessTokenCache tokens;
 
     public WechatMinigameChannel(Config cfg) {
         if (isBlank(cfg.appId()) || isBlank(cfg.appSecret()) || isBlank(cfg.offerId()) || isBlank(cfg.appKey())) {
@@ -111,24 +100,25 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
         }
         this.http = cfg.http() == null ? ChannelCrypto.newHttpClient() : cfg.http();
         this.clock = cfg.clock() == null ? Clock.systemUTC() : cfg.clock();
+        this.tokens = new AccessTokenCache(this::fetchStableToken, clock);
     }
 
     @Override public PayChannel id() { return PayChannel.PAY_CHANNEL_WECHAT_MINIGAME; }
     @Override public String name() { return ChannelTypes.NAME_WECHAT_MINIGAME; }
     @Override public boolean supports(String currency) { return "CNY".equals(currency); }
     @Override public boolean needsProduct() { return true; }
-    @Override public void close(String outTradeNo) {}
-    @Override public RefundResult refund(RefundRequest req) { return RefundResult.UNSUPPORTED; }
+    @Override public void close(String outTradeNo, Deadline deadline) {}
+    @Override public RefundResult refund(RefundRequest req, Deadline deadline) { return RefundResult.UNSUPPORTED; }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) throws ChannelException {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException {
         if (isBlank(order.loginCode())) {
             throw new ChannelException(ChannelException.Kind.LOGIN_REQUIRED, "missing mini-game login code");
         }
         if (isBlank(order.productId()) || !"CNY".equals(order.currency())) {
             throw new ChannelException(ChannelException.Kind.OTHER, "wechat_minigame needs productId and CNY");
         }
-        SessionPair session = code2Session(order.loginCode());
+        SessionPair session = code2Session(order.loginCode(), deadline);
         String platform = "ios".equals(order.deviceOs()) ? "ios" : "android";
         Map<String, Object> signObj = new LinkedHashMap<>();
         signObj.put("mode", "goods");
@@ -155,13 +145,13 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
 
     private record SessionPair(String openId, String sessionKey) {}
 
-    private SessionPair code2Session(String code) throws ChannelException {
+    private SessionPair code2Session(String code, Deadline deadline) throws ChannelException {
         String url = apiBase + "/sns/jscode2session?appid=" + enc(cfg.appId())
                 + "&secret=" + enc(cfg.appSecret())
                 + "&js_code=" + enc(code)
                 + "&grant_type=authorization_code";
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(6)).GET().build();
-        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req);
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url)).GET().build();
+        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req, deadline);
         JsonNode out = readJson(res.body(), "wechat_minigame code2session unreadable");
         int errCode = out.path("errcode").asInt(0);
         if (errCode == 40029 || errCode == 40226 || errCode == 40163) {
@@ -176,7 +166,7 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
     }
 
     @Override
-    public QueryResult query(QueryRequest req) throws ChannelException {
+    public QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException {
         if (isBlank(req.payerId()) || req.ref() == null || !req.ref().isPresent()) {
             throw new ChannelException(ChannelException.Kind.QUERY_UNSUPPORTED, "missing openid or session_key");
         }
@@ -198,21 +188,20 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
         byte[] bodyBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
         String uriPath = "/wxa/game/queryorderinfo";
         for (int attempt = 0; attempt < 2; attempt++) {
-            String tok = accessToken();
+            String tok = tokens.get(deadline);
             String sig = ChannelCrypto.hmacSha256Hex(sessionKey.getBytes(StandardCharsets.UTF_8), bodyStr);
             String paySig = ChannelCrypto.hmacSha256Hex(cfg.appKey().getBytes(StandardCharsets.UTF_8), uriPath + "&" + bodyStr);
             String url = apiBase + uriPath + "?access_token=" + enc(tok)
                     + "&signature=" + enc(sig) + "&sig_method=hmac_sha256&pay_sig=" + enc(paySig);
             HttpRequest httpReq = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(6))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
                     .build();
-            ChannelCrypto.HttpResult res = ChannelCrypto.send(http, httpReq);
+            ChannelCrypto.HttpResult res = ChannelCrypto.send(http, httpReq, deadline);
             JsonNode out = readJson(res.body(), "wechat_minigame query unreadable");
             int errCode = out.path("errcode").asInt(0);
             if ((errCode == 40001 || errCode == 42001) && attempt == 0) {
-                invalidateToken(tok);
+                tokens.invalidate(tok);
                 continue;
             }
             if (errCode == 90016) {
@@ -407,66 +396,16 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
         return Arrays.copyOfRange(plain, 20, 20 + msgLen);
     }
 
-    private String accessToken() throws ChannelException {
-        Instant now = clock.instant();
-        CompletableFuture<TokenResult> waitOn = null;
-        CompletableFuture<TokenResult> leader = null;
-        tokenLock.lock();
-        try {
-            if (!accessToken.isEmpty() && now.isBefore(tokenExpiry.minus(Duration.ofMinutes(5)))) {
-                return accessToken;
-            }
-            if (tokenInflight != null) {
-                waitOn = tokenInflight;
-            } else {
-                leader = new CompletableFuture<>();
-                tokenInflight = leader;
-            }
-        } finally {
-            tokenLock.unlock();
-        }
-        if (waitOn != null) {
-            return awaitToken(waitOn);
-        }
-        TokenResult res = null;
-        try {
-            res = fetchStableToken();
-        } catch (ChannelException e) {
-            res = new TokenResult("", Instant.EPOCH, e);
-        } catch (RuntimeException e) {
-            res = new TokenResult("", Instant.EPOCH, new ChannelException(ChannelException.Kind.OTHER, e.getMessage(), e));
-        } finally {
-            TokenResult completed = res != null ? res
-                    : new TokenResult("", Instant.EPOCH, new ChannelException(ChannelException.Kind.OTHER, "stable_token aborted"));
-            tokenLock.lock();
-            try {
-                tokenInflight = null;
-                if (completed.error() == null) {
-                    accessToken = completed.token();
-                    tokenExpiry = completed.expiry();
-                }
-                leader.complete(completed);
-            } finally {
-                tokenLock.unlock();
-            }
-        }
-        if (res.error() != null) {
-            throw res.error();
-        }
-        return res.token();
-    }
-
-    private TokenResult fetchStableToken() throws ChannelException {
+    private AccessTokenCache.Token fetchStableToken(Deadline deadline) throws ChannelException {
         Instant now = clock.instant();
         byte[] body = writeJsonString(Map.of(
                 "grant_type", "client_credential", "appid", cfg.appId(), "secret", cfg.appSecret()))
                 .getBytes(StandardCharsets.UTF_8);
         HttpRequest req = HttpRequest.newBuilder(URI.create(apiBase + "/cgi-bin/stable_token"))
-                .timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build();
-        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req);
+        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req, deadline);
         JsonNode out = readJson(res.body(), "stable_token unreadable");
         int errCode = out.path("errcode").asInt(0);
         String tok = out.path("access_token").asText("");
@@ -474,32 +413,7 @@ public final class WechatMinigameChannel implements PaymentChannel, PaymentChann
         if (errCode != 0 || tok.isEmpty() || expiresIn <= 0) {
             throw new ChannelException(name(), "stable_token", res.status(), Integer.toString(errCode));
         }
-        return new TokenResult(tok, now.plusSeconds(expiresIn), null);
-    }
-
-    private void invalidateToken(String bad) {
-        tokenLock.lock();
-        try {
-            if (accessToken.equals(bad)) {
-                accessToken = "";
-                tokenExpiry = Instant.EPOCH;
-            }
-        } finally {
-            tokenLock.unlock();
-        }
-    }
-
-    private static String awaitToken(CompletableFuture<TokenResult> f) throws ChannelException {
-        try {
-            TokenResult r = f.get(10, TimeUnit.SECONDS);
-            if (r.error() != null) throw r.error();
-            return r.token();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ChannelException(ChannelException.Kind.OTHER, "stable_token interrupted", e);
-        } catch (ExecutionException | TimeoutException e) {
-            throw new ChannelException(ChannelException.Kind.OTHER, "stable_token wait failed", e);
-        }
+        return new AccessTokenCache.Token(tok, now.plusSeconds(expiresIn));
     }
 
     private static String writeJsonString(Object o) throws ChannelException {

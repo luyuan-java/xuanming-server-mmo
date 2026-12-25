@@ -1,8 +1,12 @@
 package com.game.scene.player;
 
 /**
- * 角色等级的合法范围（同 mmorpg {@code player_level_rules.h}）。上限是策划定的硬约束；没有经验系统前只有 GM 能改等级。
- * 「写等级」（GM 设等级）与「读存档等级」两个入口都经这里：只在写入口卡上限拦不住老存档 / 回档，读入口必须同样收口。
+ * 角色等级的合法范围与生效口径（同 mmorpg {@code player_level_rules.h}）。上限是策划定的硬约束，存储等级与生效等级分开：
+ * <ul>
+ *   <li>存储等级（{@code ScenePlayer.level()}）加载时原样带着、存盘时原样写回，不按本版本的上限改写：
+ *       调高上限后回滚时，压回的等级会随下一次存盘落库，升回去也恢复不了；</li>
+ *   <li>玩法一律读 {@link #effective}；直读存储等级的只有存盘、经验升级判断（已到上限就不再升）与 GM 设等级。</li>
+ * </ul>
  */
 public final class PlayerLevels {
 
@@ -17,16 +21,11 @@ public final class PlayerLevels {
         return level >= 1 && level <= MAX_LEVEL;
     }
 
-    /**
-     * 存档等级压回上限；0 原样返回（读取方按 1 处理，见 {@link #effective}）。存档列是 INT UNSIGNED，存储层按 long 读、
-     * 超出 int 的值饱和到 {@code Integer.MAX_VALUE} 后交到这里，同样压回上限（同基线 uint32 口径）；负数分支只是防御。
-     */
-    public static int clampStored(int level) {
-        return level < 0 || level > MAX_LEVEL ? MAX_LEVEL : level;
-    }
-
-    /** 参与计算的等级：0 按 1（基线 PlayerLevel()）。 */
-    public static int effective(int level) {
-        return level == 0 ? 1 : level;
+    /** 存储等级 → 玩法生效等级（基线 CappedLevel）：0 按 1，超过上限按上限（uint32 高位读成负数的同样是超大值）。 */
+    public static int effective(int storedLevel) {
+        if (storedLevel == 0) {
+            return 1;
+        }
+        return isValid(storedLevel) ? storedLevel : MAX_LEVEL;
     }
 }

@@ -5,7 +5,6 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.game.common.GameNamespace;
-import com.game.common.KafkaNames;
 import com.game.discovery.NodeIdLease;
 import com.game.discovery.RedisKeys;
 import com.game.scene.discovery.SceneDirectoryPublisher;
@@ -34,8 +33,7 @@ class SceneEvacuationLifecycleTest {
     private final List<Runnable> checks = new ArrayList<>();
     private final ScheduledFuture<?> scheduled = mock(ScheduledFuture.class);
     private final SceneNode node = new SceneNode(null, null, new RedisKeys(GameNamespace.of("game")), null, null,
-            null, null, null, null, null, null, null, null, SceneMetrics.noop(), null,
-            new KafkaNames(GameNamespace.of("game")), null, null);
+            null, null, null, null, null, null, null, null, SceneMetrics.noop(), null, null, null);
 
     @BeforeEach void prepare() {
         ReflectionTestUtils.setField(node, "world", world);

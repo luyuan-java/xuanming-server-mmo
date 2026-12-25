@@ -89,11 +89,26 @@ class DungeonMonsterAiTest {
         return ((BattleStart.Started) started).engine();
     }
 
+    private static Profile withSkills(Profile base, List<Integer> skillIds) {
+        return copy(base, skillIds, base.humanImperfectionPermyriad());
+    }
+
+    private static Profile withImperfection(Profile base, int marginPermyriad) {
+        return copy(base, base.monsterSkillIds(), marginPermyriad);
+    }
+
+    private static Profile copy(Profile base, List<Integer> skillIds, int marginPermyriad) {
+        return new Profile(base.enrageHpPermyriad(), base.desperateHpPermyriad(), base.emergencyDefendHpPermyriad(),
+                base.defendCooldownRounds(), skillIds, base.utilityModel(), base.archetype(), marginPermyriad,
+                base.healerHateWeight(), base.damageThreatWeight(), base.defendCounterPenalty(), base.focusStickinessBonus(),
+                base.squadAssistBonus(), base.repeatSkillPenalty(), base.lethalBonus());
+    }
+
     @Test
     void 训练后Boss优先用零耗蓝技能集火残血高速目标并过滤耗蓝技能() {
         MemoryBattleData data = makeDungeonData();
-        Profile profile = DungeonMonsterAi.buildTrainedDefaultProfile()
-                .withMonsterSkillIds(List.of(BOSS_SLAM_SKILL_ID, COSTLY_SKILL_ID));
+        Profile profile = withSkills(DungeonMonsterAi.buildTrainedDefaultProfile(),
+                List.of(BOSS_SLAM_SKILL_ID, COSTLY_SKILL_ID));
 
         TurnBattleEngine engine = startEngine(makeDungeonRequest(1000, 250, 50), data, Map.of(BOSS_TABLE_ID, profile));
         assertThat(engine.monsterAiPhaseOf(BOSS_ACTOR_ID)).contains(BossPhaseId.OPENING);
@@ -120,8 +135,7 @@ class DungeonMonsterAiTest {
 
     @Test
     void Boss分层阶段切换保留Combat父态且绝境触发带冷却的防御自保() {
-        Profile profile = DungeonMonsterAi.buildTrainedDefaultProfile()
-                .withThresholds(6000, 3000, 2500, 3);
+        Profile profile = DungeonMonsterAi.buildTrainedDefaultProfile(); // 60% 狂暴、30% 绝境、25% 以下自保、防御隔 3 回合
         Controller controller = new Controller(profile);
         assertThat(controller.currentPhase()).isEqualTo(BossPhaseId.OPENING);
         assertThat(controller.combatEnterCount()).isEqualTo(1);
@@ -165,8 +179,7 @@ class DungeonMonsterAiTest {
     @Test
     void 相同种子与AI配置产出逐字节一致的多回合结果() {
         MemoryBattleData data = makeDungeonData();
-        Profile profile = DungeonMonsterAi.buildTrainedDefaultProfile()
-                .withMonsterSkillIds(List.of(BOSS_SLAM_SKILL_ID));
+        Profile profile = withSkills(DungeonMonsterAi.buildTrainedDefaultProfile(), List.of(BOSS_SLAM_SKILL_ID));
 
         List<String> first = runThreeRounds(data, profile);
         List<String> second = runThreeRounds(data, profile);
@@ -208,8 +221,7 @@ class DungeonMonsterAiTest {
 
     @Test
     void 拟人记忆反制连防坦克并优先转火后台持续奶妈() {
-        Profile profile = DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.TACTICIAN)
-                .withHumanImperfectionPermyriad(0);
+        Profile profile = withImperfection(DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.TACTICIAN), 0);
         Controller controller = new Controller(profile);
 
         BattleAction tankSkill = BattleAction.newBuilder()
@@ -235,8 +247,7 @@ class DungeonMonsterAiTest {
 
     @Test
     void 小队协同响应首领焦点并避免同回合重叠交控() {
-        Profile profile = DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.TACTICIAN)
-                .withHumanImperfectionPermyriad(0);
+        Profile profile = withImperfection(DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.TACTICIAN), 0);
         Controller minion = new Controller(profile);
 
         BattleAction overlapCtrl = BattleAction.newBuilder()
@@ -270,8 +281,7 @@ class DungeonMonsterAiTest {
 
     @Test
     void 拟人不完美容差确定性可复现且绝不漏杀斩杀线目标() {
-        Profile profile = DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.BERSERKER)
-                .withHumanImperfectionPermyriad(3500);
+        Profile profile = withImperfection(DungeonMonsterAi.buildArchetypeProfile(DungeonMonsterAi.Archetype.BERSERKER), 3500);
         BattleAction a1 = BattleAction.newBuilder()
                 .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(LOW_HP_PLAYER_ID).build();
         BattleAction a2 = BattleAction.newBuilder()

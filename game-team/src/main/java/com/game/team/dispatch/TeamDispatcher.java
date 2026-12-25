@@ -64,8 +64,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>每个请求以 min(受理时刻 + 预算（缺省 3500 ms）, 调用方截止) 为截止时刻（含排队；调用方截止见 {@link #dispatch(ClientCall, Optional)}）；
  * Dubbo 线程只做解析、身份检查与投递，处理全在工作线程上执行。
- * 返回的 future 永不异常完成。启动时校验 15 个方法都在 {@code message_id.txt} 里、请求类型与契约一致、12 个 C2S 应答都有
- * {@code error_message} 字段、3 个推送占位的应答是 Empty；缺号或不符即启动失败（同步产物与代码脱节）。
+ * 返回的 future 永不异常完成。启动时校验每个方法都在 {@code message_id.txt} 里、请求类型与契约一致、C2S 应答都有
+ * {@code error_message} 字段、推送占位的应答是 Empty；缺号或不符即启动失败（同步产物与代码脱节）。
  */
 public final class TeamDispatcher {
 
@@ -74,20 +74,15 @@ public final class TeamDispatcher {
     static final String ERROR_MESSAGE_FIELD = "error_message";
 
     @FunctionalInterface
-    interface Handler<Q extends Message> {
-        Message handle(long me, Q request, Deadline deadline);
-    }
-    @FunctionalInterface
     interface SessionHandler<Q extends Message> {
         Message handle(SessionContext original,Q request,Deadline deadline);
     }
 
     private record Route<Q extends Message>(String method, Message requestPrototype, Message responsePrototype,
-                                            Class<Q> requestType, Handler<Q> handler,SessionHandler<Q> sessionHandler) {
+                                            Class<Q> requestType, SessionHandler<Q> handler) {
 
         Message invoke(SessionContext original, Message request, Deadline deadline) {
-            return sessionHandler==null?handler.handle(original.getPlayerId(), requestType.cast(request), deadline)
-                    :sessionHandler.handle(original,requestType.cast(request),deadline);
+            return handler.handle(original, requestType.cast(request), deadline);
         }
 
         /** in-band 应答体：只设置 error_message{id}（不带视图、不带 parameters）。 */
@@ -149,18 +144,11 @@ public final class TeamDispatcher {
         this.pushRoutes = Collections.unmodifiableMap(pushes);
     }
 
-    private <Q extends Message> void add(Map<Integer, Route<?>> byId, String method, Class<Q> requestType, Handler<Q> handler) {
-        MessageMethod contract = contractOf(method, requestType);
-        Message response = contract.responsePrototype();
-        if (response.getDescriptorForType().findFieldByName(ERROR_MESSAGE_FIELD) == null) {
-            throw new IllegalStateException("应答类型没有 error_message 字段: " + contract.key());
-        }
-        byId.put(contract.messageId(), new Route<>(method, contract.requestPrototype(), response, requestType, handler,null));
-    }
+
     private <Q extends Message> void addSession(Map<Integer,Route<?>> byId,String method,Class<Q> requestType,SessionHandler<Q> handler) {
         MessageMethod contract=contractOf(method,requestType);Message response=contract.responsePrototype();
         if(response.getDescriptorForType().findFieldByName(ERROR_MESSAGE_FIELD)==null)throw new IllegalStateException("应答类型没有error_message字段: "+contract.key());
-        byId.put(contract.messageId(),new Route<>(method,contract.requestPrototype(),response,requestType,null,handler));
+        byId.put(contract.messageId(),new Route<>(method,contract.requestPrototype(),response,requestType,handler));
     }
 
     private void addPush(Map<Integer, PushRoute> byId, String method, Class<? extends Message> requestType) {
@@ -181,7 +169,7 @@ public final class TeamDispatcher {
         return contract;
     }
 
-    /** 已接管的 12 个 C2S 消息号（测试与启动日志用）。 */
+    /** 已接管的 C2S 消息号（测试与启动日志用）。 */
     public Set<Integer> routedMessageIds() {
         return routes.keySet();
     }
@@ -209,7 +197,7 @@ public final class TeamDispatcher {
                 metrics.requestCompleted(sample, push.method(), RequestResult.BAD_REQUEST);
                 return CompletableFuture.completedFuture(envelope(CommonErrorTip.common_error.kServiceUnavailable_VALUE));
             }
-            log.warn("[team] 客户端上行了服务端推送的消息号 {}（空操作）{}", messageId, describe(call.getSession()));
+            log.warn("[team] client sent a push-only message id {}, ignored {}", messageId, describe(call.getSession()));
             metrics.requestCompleted(sample, push.method(), RequestResult.FORBIDDEN);
             return CompletableFuture.completedFuture(ClientReply.getDefaultInstance());
         }
@@ -225,7 +213,7 @@ public final class TeamDispatcher {
         }
         long me = call.hasSession() ? call.getSession().getPlayerId() : 0;
         if (me == 0) {
-            log.warn("[team] 会话没有绑定玩家（未进游戏）method={} {}", route.method(), describe(call.getSession()));
+            log.warn("[team] session has no player bound method={} {}", route.method(), describe(call.getSession()));
             metrics.requestCompleted(sample, route.method(), RequestResult.UNAUTHENTICATED);
             return CompletableFuture.completedFuture(route.inBand(TeamTips.PLAYER_ID));
         }
@@ -241,7 +229,7 @@ public final class TeamDispatcher {
                 }
             });
         } catch (RejectedExecutionException e) {
-            log.warn("[team] 工作队列已满，拒绝请求 method={} {}", route.method(), describe(call.getSession()));
+            log.warn("[team] work queue is full, request refused method={} {}", route.method(), describe(call.getSession()));
             metrics.requestCompleted(sample, route.method(), RequestResult.OVERLOADED);
             reply.complete(route.inBand(TeamTips.INTERNAL));
         }
@@ -251,7 +239,7 @@ public final class TeamDispatcher {
     private ClientReply handle(Route<?> route, long me, Message request, Deadline deadline, Timer.Sample sample,
                                SessionContext session) {
         if (deadline.expired()) {
-            log.warn("[team] 请求在工作队列里等过了预算 method={} {}", route.method(), describe(session));
+            log.warn("[team] request waited past its budget in the work queue method={} {}", route.method(), describe(session));
             metrics.requestCompleted(sample, route.method(), RequestResult.OVERLOADED);
             return route.inBand(TeamTips.INTERNAL);
         }
@@ -259,7 +247,7 @@ public final class TeamDispatcher {
         try {
             response = route.invoke(session, request, deadline);
         } catch (RuntimeException e) {
-            log.error("[team] {} 处理失败 {}", route.method(), describe(session), e);
+            log.error("[team] {} failed {}", route.method(), describe(session), e);
             metrics.requestCompleted(sample, route.method(), RequestResult.INTERNAL_ERROR);
             return route.inBand(TeamTips.INTERNAL);
         }
@@ -267,7 +255,7 @@ public final class TeamDispatcher {
         return ClientReply.newBuilder().setBody(response.toByteString()).build();
     }
 
-    /** 应答体的结果分类：没有 error_message → ok；4030（team 段唯一的故障码）→ internal_error；其余 → business_error。 */
+    /** 应答体的结果分类：没有 error_message → ok；故障码（Tip 表的 fault 列，team 段只有 4030）→ internal_error；其余 → business_error。 */
     static RequestResult resultOf(Message response) {
         FieldDescriptor field = response.getDescriptorForType().findFieldByName(ERROR_MESSAGE_FIELD);
         if (field == null || !response.hasField(field)) {
@@ -284,7 +272,7 @@ public final class TeamDispatcher {
         try {
             return prototype.getParserForType().parseFrom(call.getBody());
         } catch (InvalidProtocolBufferException e) {
-            log.warn("[team] 请求体解析失败 message_id={} {}: {}", call.getMessageId(), describe(call.getSession()),
+            log.warn("[team] request body cannot be parsed message_id={} {}: {}", call.getMessageId(), describe(call.getSession()),
                     e.getMessage());
             return null;
         }
@@ -295,8 +283,8 @@ public final class TeamDispatcher {
         int tip = known.isPresent()
                 ? CommonErrorTip.common_error.kFeatureUnavailable_VALUE
                 : CommonErrorTip.common_error.kMessageIdNotFound_VALUE;
-        log.warn("[team] 不处理的消息号 message_id={} 方法={} {}", call.getMessageId(),
-                known.map(MessageMethod::key).orElse("<未知>"), describe(call.getSession()));
+        log.warn("[team] message id not handled here message_id={} method={} {}", call.getMessageId(),
+                known.map(MessageMethod::key).orElse("<unknown>"), describe(call.getSession()));
         return envelope(tip);
     }
 

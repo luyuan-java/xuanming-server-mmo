@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 停止本地竖切进程，给每个进程 50s 优雅退出。先停 game-battle、game-match，其他按启动逆序。
-# 场景节点按实例名停：game-scene-2（GAME_SCENE_NODES=2 时才有）先于 game-scene；没有 PID 文件的实例跳过。
-# 区 2 的两个实例（GAME_ZONES=2 时才有，批次 6.5）紧挨着区 1 的同类先停：game-gate-z2 在 game-gate 之前，game-scene-z2 在 game-scene-2 之前
+# 场景节点按实例名停：game-scene-3、game-scene-2（GAME_SCENE_NODES=3 / 2 时才有）先于 game-scene；没有 PID 文件的实例跳过。
+# 区 2 的两个实例（GAME_ZONES=2 时才有，批次 6.5）紧挨着区 1 的同类先停：game-gate-z2 在 game-gate 之前，game-scene-z2 在区 1 的场景节点之前
 # ——仍是启动的逆序（启动时它们各排在区 1 的同类之后）。本脚本不读 GAME_ZONES / GAME_SCENE_NODES：只看 PID 文件，哪种切片都用同一条命令停。
 # 全部停完之后删掉 start-slice.sh 记下的切片命名空间 run/game-namespace（见文件末尾）。
 #
@@ -27,7 +27,8 @@ strict_stop_and_report() {
   if [[ ! -e "$fence/$operation.closed.json" ]]; then
     (umask 077; set -o noclobber; printf '{"operationId":"%s","closed":true}\n' "$operation" > "$fence/$operation.closed.json") || return 1
   fi
-  mkdir -m 700 -- "$output" || return 1
+  # 不用 mkdir -m 700：Git Bash 的 noacl 挂载上它建完目录却报权限错误，这条路径在 Windows 上就永远走不过去
+  (umask 077; mkdir -- "$output") || return 1
   deadline=$((SECONDS + 60))
   local count=0
   for issuer in "$plan_dir"/*.env; do
@@ -90,29 +91,36 @@ if [[ "${1:-}" == '--stop-and-report' ]]; then
   exit $?
 fi
 
+# 只取 start-slice.sh 的 slice_process_alive（认 PID 之前先核对进程身份）；它顺带打开的 set -e 在这里关掉：停一个实例出错不能拦住后面的
+GAME_SQL_BOOT_LIBRARY_ONLY=1 source tools/local/start-slice.sh
+set +e
+
 # 停一个实例（$1 实例名 = PID 文件名）：没有 PID 文件的跳过；发 SIGTERM 后给50s，包含scene先疏散再写回。
+# PID 文件里的号已经是别的进程（重启之后号被重用）时不碰它，只删掉这条过期的记录。
 stop_one() {
   local name=$1 pidfile pid
   pidfile="run/pids/$name.pid"
   [[ -f "$pidfile" ]] || return 0
   pid=$(cat "$pidfile")
-  if kill -0 "$pid" 2>/dev/null; then
+  if slice_process_alive "$name"; then
     kill "$pid" 2>/dev/null
     for _ in $(seq 1 50); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 1
     done
     kill -0 "$pid" 2>/dev/null && { echo "$name 未在 50s 内退出，强制结束"; kill -9 "$pid" 2>/dev/null; }
+  elif kill -0 "$pid" 2>/dev/null; then
+    echo "$name 早已退出：PID 文件里的号 $pid 现在是别的进程，没有动它"
   fi
   rm -f "$pidfile"
   echo "已停止 $name"
 }
 
-# 下面这一行的名单与次序由 game-gate 的 LocalSliceOrderTest 逐项钉着（= start-slice.sh 的 SERVICES），区 2 的实例不写进去，在循环体里带上
+# 下面这一行的名单与次序由 game-gate 的 LocalSliceOrderTest 逐项钉着（= start-slice.sh 的 SERVICES），区 2 的实例与第三个场景节点不写进去，在循环体里带上
 for name in game-battle game-match game-gateway game-gate game-scene-2 game-scene game-inbox game-gm-admin game-data game-trade game-payment game-mall game-guild game-team game-rank game-mail game-chat game-friend game-login game-content-guard game-scene-manager; do
   case "$name" in
     game-gate) stop_one game-gate-z2 ;;
-    game-scene-2) stop_one game-scene-z2 ;;
+    game-scene-2) stop_one game-scene-z2; stop_one game-scene-3 ;;
   esac
   stop_one "$name"
 done

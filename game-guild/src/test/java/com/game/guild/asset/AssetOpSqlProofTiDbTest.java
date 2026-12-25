@@ -10,7 +10,6 @@ import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.player.store.state.*;
 import java.time.Duration;
-import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
@@ -28,7 +27,7 @@ class AssetOpSqlProofTiDbTest {
         }
         var options = AuthoritySqlFixture.Options.fromEnvironment(base,
                 System.getProperty("game.it.mysql.user", "root"),
-                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""), "guild_proof", false, List.of(17));
+                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""), "guild_proof", false);
         try (var fixture = AuthoritySqlFixture.prepareWithPlayerSchema(options, (connection, principal) -> {}); var pool = new DruidDataSource()) {
             pool.setUrl(fixture.jdbcUrl("?useSSL=false&allowPublicKeyRetrieval=true&useAffectedRows=true"));
             pool.setUsername(fixture.normalUser());
@@ -49,7 +48,7 @@ class AssetOpSqlProofTiDbTest {
             var stream = AssetOpStreamLedgerState.newBuilder().setStream(2).setStreamEpoch(epoch).setMaxSeq(1).addPartialSeqs(1);
             stream.addReceipts(AssetOpReceiptState.newBuilder().setSeq(1).setCorrelationId(1)
                     .setRequestDigest(com.game.api.asset.AssetOpSignatures.requestDigest(proofRequest)));
-            for (int i = 0; i < 16; i++) {
+            for (int i = 0; i < com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS; i++) {
                 stream.addSeenBits(i == 0 ? 1 : 0);
                 stream.addAppliedBits(i == 0 ? 1 : 0);
             }
@@ -63,7 +62,7 @@ class AssetOpSqlProofTiDbTest {
                             .setTxType(26)
                             .build());
             var config = new AssetOpLoop.Config(Duration.ofSeconds(2), 100, 1, Duration.ofSeconds(10), Duration.ofMillis(2500), 1000,
-                    Duration.ofSeconds(60), Duration.ofHours(1), 3);
+                    Duration.ofSeconds(60), Duration.ofHours(1), 3, 5, Duration.ofMinutes(30));
             var loop = new AssetOpLoop(config, backing,
                     (rpc, request, budget)
                             -> CompletableFuture.completedFuture(AssetOpCaller.Delivery.answered(
@@ -76,11 +75,11 @@ class AssetOpSqlProofTiDbTest {
                 insert.setBytes(1, snapshot);
                 insert.setLong(2, clock.get());
                 insert.executeUpdate();
-                var first = loop.claim(1).orElseThrow();
+                var first = loop.claim(new GuildAssetStore.OpKey(1, 7)).orElseThrow();
                 assertFalse(loop.processClaimed(first).finalized(), "RPC durable不能替代未提交的玩家SQL");
                 transaction.commit();
                 clock.addAndGet(60_000);
-                var retried = loop.claim(1).orElseThrow();
+                var retried = loop.claim(new GuildAssetStore.OpKey(1, 7)).orElseThrow();
                 assertEquals(first.seq(), retried.seq());
                 assertEquals(first.streamEpoch(), retried.streamEpoch());
                 var result = loop.processClaimed(retried);

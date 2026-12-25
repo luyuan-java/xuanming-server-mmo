@@ -114,9 +114,10 @@ public final class AttributeTables {
         return tables.attributeDimension().findAllByPoolId(poolId);
     }
 
-    /** 维度在表里（不分角色 / 宝宝；改表删掉的维度加载时从方案里清掉）。 */
-    boolean dimensionExists(int dimensionId) {
-        return tables.attributeDimension().contains(dimensionId);
+    /** 维度所属的角色池号；表里没有、或不属于角色池（宝宝维度）时为 0，即角色加点里「不认识的键」。 */
+    int playerPoolIdOf(int dimensionId) {
+        return tables.attributeDimension().find(dimensionId).map(AttributeDimensionTable::getPoolId)
+                .filter(poolId -> playerPool(poolId) != null).orElse(0);
     }
 
     /** 维度所属池（表里有就返回，不分角色 / 宝宝）。 */

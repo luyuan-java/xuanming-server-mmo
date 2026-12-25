@@ -32,9 +32,9 @@ public final class SceneLinkManager implements SceneLinks, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(SceneLinkManager.class);
 
-    /** J3：建链/握手失败冷却起跳 0.5s，每次翻倍，封顶 8s，叠加 ±25% 抖动。 */
+    /** J3：建链/握手失败冷却起跳 0.5s，每次翻倍，封顶 5s（全部连接同一个封顶，architecture.md「断开之后多久重连」），叠加 ±25% 抖动。 */
     public static final long INITIAL_CONNECT_BACKOFF_MS = 500L;
-    public static final long MAX_CONNECT_BACKOFF_MS = 8_000L;
+    public static final long MAX_CONNECT_BACKOFF_MS = 5_000L;
 
     private final Supplier<LinkHello> hellos;
     private final LinkConnector connector;
@@ -252,9 +252,6 @@ public final class SceneLinkManager implements SceneLinks, AutoCloseable {
         cooldowns.remove(sceneNodeId);
     }
 
-    void onLinkDead(SceneLink link) {
-        onLinkDead(link, true);
-    }
 
     void onLinkDead(SceneLink link, boolean wasReady) {
         links.remove(link.nodeId(), link);
@@ -269,7 +266,7 @@ public final class SceneLinkManager implements SceneLinks, AutoCloseable {
         }
     }
 
-    /** 计算建链/握手连续失败第 failures 次（1 起）的退避毫秒：0.5s 翻倍、8s 封顶，叠加 ±25% 抖动。 */
+    /** 计算建链/握手连续失败第 failures 次（1 起）的退避毫秒：0.5s 翻倍、5s 封顶，叠加 ±25% 抖动。 */
     public static long connectBackoffMs(int failures, double randomUnit) {
         int shift = Math.min(4, Math.max(0, failures - 1));
         long base = Math.min(MAX_CONNECT_BACKOFF_MS, INITIAL_CONNECT_BACKOFF_MS << shift);

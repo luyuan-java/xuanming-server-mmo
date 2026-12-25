@@ -53,7 +53,7 @@
 
 | 问题 | 结论 |
 |---|---|
-| compose 只起依赖，还是连 Java 进程一起起 | **两个文件**。`deploy/compose/infra.yaml` 只有 MySQL、Redis、Kafka 三个依赖；`deploy/compose/stack.yaml` 用 `include` 引入 infra，再加全部 Java 进程（第二个 scene 用 profile 控制，可选）。本机没有 Docker，所以这两个文件**唯一的执行者是 CI**：集成测试 job 用 infra，整栈冒烟 job 用 stack。有 Docker 的机器上可以「infra + start-slice.sh」，也可以直接起整栈 |
+| compose 只起依赖，还是连 Java 进程一起起 | **两个文件**。`deploy/compose/infra.yaml` 只有 MySQL、Redis、Kafka 三个依赖；`deploy/compose/stack.yaml` 用 `include` 引入 infra，再加全部 Java 进程（双区另有覆盖文件 `deploy/compose/two-zones.yaml`，平时不起）。本机没有 Docker，所以这两个文件**唯一的执行者是 CI**：集成测试 job 用 infra，整栈冒烟 job 用 stack。有 Docker 的机器上可以「infra + start-slice.sh」，也可以直接起整栈 |
 | 镜像怎么构建 | **所有进程模块共用一个参数化 Dockerfile**（`--build-arg MODULE=game-gate`）。jar 由 CI 宿主上的 Maven 一次打齐；Dockerfile 只用 Spring Boot 自带的 `-Djarmode=tools extract --layers` 解包，再组装运行层。不用 Jib（14.4K star）。不用 Buildpacks：虽然 goal 是 Spring Boot 自带的，但实际干活的是 Paketo（buildpacks/pack 3.0K、paketo-buildpacks/java 151） |
 | 基础镜像 | `eclipse-temurin:21.0.12.1_1-jre-noble`，钉 digest。与本机 JDK 21.0.12.1+1 是同一个构建；glibc，自带 curl 和 bash |
 | JVM 参数 | 镜像缺省 `JDK_JAVA_OPTIONS="-XX:MaxRAMPercentage=60 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"`，不写死 Xmx |
@@ -79,7 +79,7 @@
 |---|---|---|
 | compose | 依赖与整栈，供开发和 CI 使用，`GAME_RUN_MODE` 缺省 dev | 是否另出生产形态的 compose 或 K8s，由 7.6 定 |
 | 镜像 | 构建；本机 / CI 冒烟；快照 tag `<sha12>` | 推送 registry（GHCR）、发布轨 tag `vX.Y.Z-<sha12>`、多架构、签名与扫描、只读根文件系统 |
-| 版本 | `build.version` = `project.version`（0.1.0-SNAPSHOT），另带 commit 和契约 commit | 版本号方案、CHANGELOG、`tools/Release.java` 的 preflight、制品目录与离线包 |
+| 版本 | `build.version` = `project.version`（0.1.0-SNAPSHOT），另带 commit 和契约 commit | 版本号方案、CHANGELOG、`tools/Release.java` 的 preflight、制品目录与离线包（2026-12-25：做成了 `game-ops` 模块，见 `docs/ops/release-and-deploy.md`；下文提到 `tools/Release.java` 处同此） |
 | 秘密 | 环境变量名矩阵（§6.1）；compose 写 `:?`；CI 随机生成 | prod 档位启动自检（缺失、过短、命中占位串时拒启）、K8s Secret、轮换 |
 | 健康 | readiness / liveness 探针、`info`；scene「频道已铺好」暂由 compose healthcheck 判 | 把 scene 的频道判据改成正式的 readiness `HealthIndicator`；`terminationGracePeriodSeconds`；管理端口绑 Pod IP |
 | 网络 | compose 网络内服务名互访；宿主侧只发布到 127.0.0.1 | `DUBBO_IP_TO_BIND`、NetworkPolicy、gate / battle 对外入口 |
@@ -268,25 +268,26 @@
 | game-gate | 客户端 11000 | 18103 | 11000 | `game-gate:11000` 能连上 |
 | game-gateway | HTTP 18081（`/api`） | 18105 | 18081 | `game-gateway:18081` 能连上 |
 | game-battle（6.2，未入库） | 直连 12000、控制面 Dubbo 21200 | 18112 | 12000、18112 | 以 6.2 落地时的版本为准 |
-| game-scene-z2（区 2；**只在本机切片 `GAME_ZONES=2`**，批次 6.5） | 链路 21010、资产通道 21110 | 18115 | —（整栈里还没有这个服务，见表下） | 同 game-scene：两个端口能连上，且 `game_scene_channels{state="active"} ≥ 1`（`start-slice.sh` 的 `start_zone2_scene`） |
-| game-gate-z2（区 2；**只在本机切片 `GAME_ZONES=2`**，批次 6.5） | 客户端 11010 | 18123 | —（同上） | 11010 能连上；随后 `GET /api/server-list` 里区 2 是 OPEN 且带 `load_level`（`sync_zone2_status`） |
+| game-scene-z2（区 2；**只在本机切片 `GAME_ZONES=2`**，批次 6.5） | 链路 21010、资产通道 21110 | 18115 | —（整栈的双区形态见表下） | 同 game-scene：两个端口能连上，且 `game_scene_channels{state="active"} ≥ 1`（`start-slice.sh` 的 `start_zone2_scene`） |
+| game-gate-z2（区 2；**只在本机切片 `GAME_ZONES=2`**，批次 6.5） | 客户端 11010 | 18123 | 整栈双区时 11010 | 11010 能连上；随后 `GET /api/server-list` 里区 2 是 OPEN 且带 `load_level`（`sync_zone2_status`） |
 
 - **区 2 的五个端口**（21010 / 21110 / 18115 / 11010 / 18123）现在只被本机切片占用：`tools/local/start-slice.sh` 在 `GAME_ZONES=2` 时用命令行参数把它们传给 `--game.zone-id=2` 的 game-scene 与 game-gate（脚本里的 `ZONE2_SCENE_NODE` / `ZONE2_GATE`），
   各模块的 `application*.yaml` 缺省端口不得与它们相撞——game-robot 的 `SliceScriptsTest` 会扫描全部模块的 yaml 并在相撞时失败。区 2 的进程与区 1 的同类用同一份 jar、同一份 yaml，没有新的模块。
-- **整栈（compose）里的两 zone 形态没有做，留给 7.1b**：spectate-spec Q22 列了前置清单（compose 里给 game-battle 配 `GAME_BATTLE_CLIENT_ADVERTISE_HOST`；game-gate-z2 的 `game.dubbo.match-url` 指向 `tri://game-match:20888`；
-  gateway 两个区一起播种、用覆盖文件 `deploy/compose/two-zones.yaml` 而不是 profile；z2 服务放在覆盖文件里以免模块清单漂移守卫判红；与 zone-travel-spec §11.9「多 zone 用例不进 CI」的口径对齐——只有 robot 的 `battle-cross-zone` / `travel` 进 CI）。
-  容器里两个区的 scene / gate 各有各的容器 IP，不需要像本机切片这样错开容器内端口（同 §2.6 对 `two-scenes` 的说明），只有发布到宿主的端口要错开；届时本表补上发布端口一列。
+- **整栈（compose）里的两 zone 形态**（2026-12-25 落地）：覆盖文件 `deploy/compose/two-zones.yaml`，用法见它的文件头；单区起过的栈直接叠上它就行，gateway 启动时补上缺的那个区。
+  区 2 的 `game-scene-z2` / `game-gate-z2` 用 `extends` 沿用区 1 同类服务的镜像、环境与启动依赖，只换区号、主机名与客户端端口；gateway 两个区一起播种。
+  做成覆盖文件而不是 profile：没有 gate 的 OPEN 区会让按区选 gate 的场景失败，gateway 的播种参数也不能按 profile 换。
+  容器里两个区各有各的容器 IP，链路与资产通道的端口不用错开；客户端端口用 11010 且容器内外相同，因为目录里给客户端的就是这个端口。
+  CI 每次把它合成一遍并核对（§4.5 第 3 步），**还没有真起两个区**：robot 的 `battle-cross-zone` / `travel` 先在有 Docker 的机器上连续跑绿再进 CI（spectate-spec Q22）；故障注入类多 zone 用例仍不进 CI（zone-travel-spec §11.9）。
 
 ### 2.2 进容器之前必须能覆盖的地址
 
-- **JDBC host 写死在 URL 串里，共 8 处**：game-login `:21`、game-friend `:19`、game-team `:19`、game-guild `:31`、game-trade `:23`、game-gateway `:22`、game-data `:15`、game-scene `:27`。
-  各进程的 URL 参数各不相同：guild / trade / friend 带 `sessionVariables`，data 带 `socketTimeout=30000` 和 `useAffectedRows`，team 没有 `createDatabaseIfNotExist`。
-  所以**不能**照基线那样用 `SPRING_DATASOURCE_URL` 整串覆盖（`docker-compose.login-stack.yml:124`），那样每个容器的参数会各自分叉。只把 host 和 port 换成占位符。
-  （2026-10-12 补记）URL 的**库名段**已经改成占位符 `${game.namespace:game}`（部署命名空间，architecture.md §6.2、db-migrations M13）：缺省解析后与原串逐字节相同，
-  game-match 的 URL（批次 6.4 新增，本节盘点之后）同样如此，共 9 处。规格因此是**库名恒等于部署命名空间、部署只覆盖 host / port**：服务进程启动期核对
+- **JDBC 地址**（2026-12-25 落地）：17 个连库的服务都写成 `jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&<该服务自己的参数>`，
+  部署只给这三个变量。**任何部署都不许用 `SPRING_DATASOURCE_URL` 整串覆盖**（基线 `docker-compose.login-stack.yml:124` 的写法）：锁等待时限、隔离级别、网络超时、`useAffectedRows` 都写在各服务自己的参数里，
+  整串覆盖会把它们一起冲掉。compose 与本机切片此前就是这样：行锁等待回到数据库缺省的 50 秒，比网络超时还长，等锁的语句会以断连告终、结局不明；同时给不该带 `useAffectedRows` 的 login / scene / gateway / scene-manager / team 强加了它。
+  守卫：`NamespaceLiteralGuardTest` 钉住每个服务的参数、锁等待短于网络超时、部署清单与脚本里没有整串覆盖；`tools/StackCheck.java` 对合成后的整栈再核一遍。
+  库名段是部署命名空间（architecture.md §6.2）。规格是**库名恒等于部署命名空间、部署只覆盖地址**：服务进程启动期核对
   `DATABASE()` 等于命名空间（game-discovery 的 `NamespaceDatabaseVerifier`），不一致拒启。库名偏离规格（整串覆盖了 URL、库名另取）的存量部署只能经应急开关
   `GAME_MYSQL_EXPECT_DATABASE`（`game.mysql.expect-database`；命令行工具 `--expect-database` / `-expect-database`）放行，那是偏离规格的标志，不是受支持的配置路径。
-  host / port 占位符（§6.4 #1）落地之前，非本机 MySQL 只能整串覆盖 URL——那时库名段照样写成命名空间。
 - **Redis 地址**：11 个 yaml 都写死 `redis://127.0.0.1:6379`（如 game-scene `:76`、game-gate `:48`），没有占位符；game-battle 同样如此。
 - **Dubbo 直连 URL**：
   - game-gate 有 6 个（`:51-60`）；
@@ -304,170 +305,52 @@
 ### 2.3 决策
 
 1. **两个文件**：
-   - `infra.yaml` 只放依赖，缺省端口等于各进程 `application.yaml` 里的缺省值，都发布到 127.0.0.1。起好以后 `start-slice.sh` 一行都不用改；CI 的集成测试 job 也用它。
-   - `stack.yaml` 先 `include: [infra.yaml]`，再加全部 Java 进程；profile `two-scenes` 下另有 `game-scene-2`，给 5.2 的跨节点换图用。这是让镜像真正跑起来的唯一途径，也是「单机演示」这种部署形态。
+   - `infra.yaml` 只放依赖，都发布到 127.0.0.1，CI 的集成测试 job 用它。Redis、Kafka 的缺省端口与各进程相同，`start-slice.sh` 可以直接用；各服务缺省连的是 TiDB 4000，这里的 MySQL 只给集成测试用。
+   - `stack.yaml` 先 `include` `infra.yaml` 与 `tidb.yaml`，再加建表步骤与全部 Java 进程（§2.5）。这是让镜像真正跑起来的唯一途径，也是「单机演示」这种部署形态。
 2. **不移植的**：
    - etcd：Java 不用。ContractSync 自己都排除了 `proto/etcd`（`tools/ContractSync.java:59-60`）。
    - Nacos：compose 走 local profile 的 Dubbo 直连。scene 的 `scene-manager-url` 本来就只支持直连（game-scene `:107-109`），所以 nacos profile 在整栈里跑不通。注册中心随 7.6 一起定。
    - Redis Cluster：随 6.4 匹配。
-   - kafka-ui、TiDB（roadmap「不移植」）、观测栈（7.6）。
-   - **topic-init**：审计 topic 由生产方和消费方在启动时按规格自己建，并核对分区数。scene 用 `CREATE_AND_VERIFY`（`game-scene/.../AuditPipeline.java:126`），data 用 `OWN`（`game-data/.../DataNode.java:119`）。
+   - kafka-ui（roadmap「不移植」）、观测栈（7.6）。TiDB 当时也列在这里，现在是必需的：整栈用 `tidb.yaml`。
+   - **topic-init**：审计 topic 由 game-data 在启动时按规格自己建，并核对分区数（`OWN`，`game-data/.../DataNode.java`）。2026-12-25 起 scene 不再直接写 Kafka，发件箱也由 game-data 转发，所以只有它一个主人。
      `game-audit/.../AuditTopicInitializer.java:15` 写明：broker 开着自动建 topic 时，生产方在核对通过前不能发送。所以 broker **关掉自动建 topic** 就够了。
      Java 只用审计这两个 topic；`__consumer_offsets` 是内部 topic，不受这个开关影响。
 3. **项目名固定为 `name: game-java`，不写 `container_name`**。基线的项目名缺省取目录名，并且写死了 `kafka` / `redis` / `mysql` 这些容器名。两版不得共享存储（architecture.md:27），只能靠项目名把卷隔开。
 4. **宿主端口可以改**：用 `GAME_MYSQL_HOST_PORT`、`GAME_REDIS_HOST_PORT`、`GAME_KAFKA_HOST_PORT`，避免与开发机上已经在跑的本地进程或基线的 compose 冲突。
 5. **多个游戏 / 多套部署共用一套 infra**（2026-10-12 补记）：各部署的进程各设不同的部署命名空间 `GAME_NAMESPACE`（缺省 `game`；architecture.md §6.2）。Redis 键前缀 `<ns>:`、
    Kafka topic / 消费组 `<ns>-`、MySQL 库 `<ns>` 随之分开。共用的 infra 不属于任何部署，**不读 `GAME_NAMESPACE`**：`infra.yaml` 的 `MYSQL_DATABASE` 写
-   `${GAME_MYSQL_INIT_DATABASE-game}`，只决定第一次初始化时预建哪个库（没设时预建缺省部署的 game，#16 的 game-team 冷启动照旧兜住；只给某个部署用时设成它的 `<ns>`；
-   设空值什么都不预建，各部署的库靠 `createDatabaseIfNotExist`——game-login 先于 game-team 起——或 DBA）。以前复用 `GAME_NAMESPACE` 并拿空值当「不预建」的哨兵：
+   `${GAME_MYSQL_INIT_DATABASE-game}`，只决定第一次初始化时预建哪个库（没设时预建缺省部署的 game；只给某个部署用时设成它的 `<ns>`；
+   设空值什么都不预建，库由 DBA 建）。没有进程会自己建库。以前复用 `GAME_NAMESPACE` 并拿空值当「不预建」的哨兵：
    同一份 `.env` 里同一个变量在 infra 一节与整栈一节语义不同，而且开发者为跑 t1 切片在 shell 里导出的 `GAME_NAMESPACE` 会优先于 `.env`、决定 infra 首次初始化预建
    哪个库（2026-10-12 评审），所以拆开。这只是命名隔离，Redis / Kafka 没有按租户的账号；要强隔离就各用一套 infra。
    - **缺省值的写法**：单租户模板（`start-slice.sh`）写不带冒号的 `${GAME_NAMESPACE-game}`——只在没设时取 game，设了空串照原样交给进程拒启
      （`start-slice.sh` 起进程之前就按同一套规则校验，本检出已有切片在跑就拒绝启动、不碰记录与 PID 文件，再把生效的值记进 `run/game-namespace` 供
      `battle-crash-window.sh` 读回核对，`stop-slice.sh` 全部停完后删掉这条记录）；
      **共用 infra 的整栈模板**给每个 Java 服务写 `GAME_NAMESPACE: ${GAME_NAMESPACE:?需要 GAME_NAMESPACE}`，不给缺省值，缺省部署也显式写 game，漏设时 compose
-     启动前就失败（§2.5 的 `x-java-env`）。**不要写 `${GAME_NAMESPACE:-game}`**：它把空串也换成 game，`GAME_NAMESPACE=$TENANT` 而 `TENANT` 恰好没设时，进程会以 game
+     启动前就失败（`stack.yaml` 的 `x-common-env`）。**不要写 `${GAME_NAMESPACE:-game}`**：它把空串也换成 game，`GAME_NAMESPACE=$TENANT` 而 `TENANT` 恰好没设时，进程会以 game
      加入同一套 infra 上缺省部署的键空间、节点号租约池与库——进程侧对空串的拒启就此失效。
-   - **同一主机两套整栈**：§2.5 的草图写死 `name: game-java` 并 `include: [infra.yaml]`，第二套要用 `docker compose -p <项目名>` 换项目名，得到的是另一套 infra
-     （物理隔离）；两套整栈要共用一套 infra，整栈文件得拆成不 include infra、连外部依赖的形态（7.1b 落地时定）。
+   - **同一主机两套整栈**：`stack.yaml` 经 `infra.yaml` 写死了项目名 `game-java`，第二套要用 `docker compose -p <项目名>` 换项目名，得到的是另一套 infra
+     （物理隔离）；两套整栈要共用一套 infra，得另写一份不 include infra、连外部依赖的整栈文件（没有做，没有人要用）。
    - **Nacos**（只在用 nacos profile 时）：namespace 不随 `GAME_NAMESPACE` 自动变，共用一个 Nacos 的各部署在 `GAME_NACOS_ADDR` 里带 `?namespace=<ID>`（环境变量 `DUBBO_REGISTRY_PARAMETERS_NAMESPACE` Dubbo 不认），
      并先在 Nacos 建好 ID 等于该值的命名空间（architecture.md §6.2）。
 
-### 2.4 `deploy/compose/infra.yaml`（草图）
+### 2.4 `deploy/compose/infra.yaml`
 
-```yaml
-# Java 版依赖：MySQL / Redis / Kafka（KRaft 单节点）。端口只发布到宿主 127.0.0.1，缺省端口 = 各进程 application.yaml 的缺省，
-# 起好后 tools/local/start-slice.sh 不用改任何配置。秘密只从环境变量读（${VAR:?} 缺失即拒绝启动）。
-# 镜像钉 tag + index digest（2026-10-05 Docker Hub API 查得）。更新：docker buildx imagetools inspect <image:tag> 取 Digest 行，
-# 改这里后推送，看 integration.yml 的 it / stack 两个 job 是否绿。
-name: game-java
-services:
-  mysql:
-    image: mysql:8.4.11@sha256:80f4933e3835f9dc4d35a28ec500d7986cb4414e6c6821c5461239cb7beb8995
-    environment:
-      MYSQL_ROOT_PASSWORD: ${GAME_MYSQL_PASSWORD:?需要环境变量 GAME_MYSQL_PASSWORD}
-      # 预建库：game-team 的 URL 不带 createDatabaseIfNotExist（game-team application.yaml:19），冷库上先起它会失败
-      MYSQL_DATABASE: ${GAME_MYSQL_INIT_DATABASE-game}   # 2026-10-12：预建哪个库是独立变量，不读部署命名空间（§2.3 第 5 条）
-    ports: ["127.0.0.1:${GAME_MYSQL_HOST_PORT:-3306}:3306"]
-    volumes: [mysql-data:/var/lib/mysql]
-    healthcheck:
-      # 走 TCP：初始化阶段的临时 mysqld 关着网络（skip-networking），走 socket 的 ping 会提前报健康（基线 :405 走 socket）
-      test: ["CMD-SHELL", "mysqladmin ping --protocol=tcp -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
-      interval: 3s
-      timeout: 3s
-      retries: 60
-  redis:
-    image: redis:8.10.2@sha256:7ef5b5cec96495a04ca7feff88a9492efeab8053fb284d24bdd73344c9245a48
-    command: ["redis-server", "--appendonly", "yes"]   # 持久化：game:node-id-epoch:* 不得回退（architecture.md:585）
-    ports: ["127.0.0.1:${GAME_REDIS_HOST_PORT:-6379}:6379"]
-    volumes: [redis-data:/data]
-    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 3s, timeout: 3s, retries: 30}
-  kafka:
-    image: apache/kafka:4.3.1@sha256:ccd1314e47ec76909e01f86308b4dcf2064f19f7c89759234322314b0e319e26
-    environment:                       # 设了任一 KAFKA_* 就要给全单节点 KRaft 的必需项（写法同基线 :11-24）
-      CLUSTER_ID: <用 kafka-storage.sh random-uuid 生成一次后写死>
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENERS: INTERNAL://:19092,HOST://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,HOST://127.0.0.1:${GAME_KAFKA_HOST_PORT:-9092}
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # 审计 topic 由进程按规格建（AuditTopicInitializer），不要 topic-init
-      KAFKA_HEAP_OPTS: "-Xms256m -Xmx256m"
-    ports: ["127.0.0.1:${GAME_KAFKA_HOST_PORT:-9092}:9092"]
-    # 不挂卷：镜像以非 root 运行，命名卷挂到镜像里不存在的目录时属主是 root（基线为此改成 root 运行，:54）；
-    # topic 由进程启动时重建，开发与 CI 可以接受
-    healthcheck:
-      # 走 INTERNAL 监听：HOST 监听通告的是宿主端口，改了 GAME_KAFKA_HOST_PORT 后在容器里连不上
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
-      interval: 5s
-      timeout: 10s
-      retries: 30
-volumes: {mysql-data: {}, redis-data: {}}
-```
+以文件为准，取舍理由写在文件注释里（原草图 2026-12-25 删除）。只有三个依赖：MySQL（只给集成测试用；各服务缺省连 TiDB 4000）、Redis、单节点 Kafka。
 
 宿主上的进程（`start-slice.sh` 和集成测试）连 `127.0.0.1:9092`，容器里的进程连 `kafka:19092`，所以必须配双监听，做法与基线 `:16-18` 相同。
 
-### 2.5 `deploy/compose/stack.yaml`（草图）
+### 2.5 `deploy/compose/stack.yaml`
 
-```yaml
-name: game-java
-include: [infra.yaml]
+以文件为准（原草图与逐服务表 2026-12-25 删除）。改它之前要知道的几条：
 
-x-java: &java
-  restart: "no"                       # 不掩盖崩溃循环：fail-closed 的进程退出就应该看得见
-  stop_grace_period: 30s              # ≥ 各进程的 spring.lifecycle.timeout-per-shutdown-phase（login / team / data 20s）
-  deploy: {resources: {limits: {memory: 768m}}}   # 设了上限，MaxRAMPercentage 才有意义
-x-java-env: &java-env
-  GAME_RUN_MODE: ${GAME_RUN_MODE:-dev}    # 同 start-slice.sh:30；进程自身缺省 prod
-  GAME_NAMESPACE: ${GAME_NAMESPACE:?需要 GAME_NAMESPACE}   # 部署命名空间（2026-10-12 补记，§2.3 第 5 条）：必填、不给缺省值
-  GAME_MANAGEMENT_ADDRESS: 0.0.0.0      # 只在容器网卡上；宿主侧只发布到 127.0.0.1
-  GAME_REDIS_ADDRESS: redis://redis:6379
-  GAME_MYSQL_HOST: mysql
-  GAME_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
-x-ready: &ready {interval: 3s, timeout: 5s, retries: 60, start_period: 120s}
-
-services:
-  game-login:
-    <<: *java
-    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-login:${GAME_IMAGE_TAG:-local}
-    build: {context: ../.., dockerfile: deploy/docker/Dockerfile, args: {MODULE: game-login}}
-    environment:
-      <<: *java-env
-      GAME_SCENE_MANAGER_URL: tri://game-scene-manager:20882
-      GAME_MYSQL_PASSWORD: ${GAME_MYSQL_PASSWORD:?需要 GAME_MYSQL_PASSWORD}
-      GAME_DUBBO_SECRET: ${GAME_DUBBO_SECRET:?需要 GAME_DUBBO_SECRET}
-      GAME_LOGIN_DEV_PASSWORD: ${GAME_LOGIN_DEV_PASSWORD:?需要 GAME_LOGIN_DEV_PASSWORD}
-    healthcheck:
-      <<: *ready
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18101/actuator/health/readiness >/dev/null && bash -c '</dev/tcp/game-login/20881'"]
-    depends_on: {mysql: {condition: service_healthy}, redis: {condition: service_healthy}}
-
-  game-scene:
-    <<: *java
-    stop_grace_period: 45s            # timeout-per-shutdown-phase 30s（game-scene application.yaml:22）+ 余量；缺省 10s 会在停服写回中途 SIGKILL
-    deploy: {resources: {limits: {memory: 1g}}}
-    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-scene:${GAME_IMAGE_TAG:-local}
-    build: {context: ../.., dockerfile: deploy/docker/Dockerfile, args: {MODULE: game-scene}}
-    environment:
-      <<: *java-env
-      GAME_ADVERTISE_HOST: game-scene               # 节点目录里的链路 / 资产通道地址，gate / guild 按它连
-      GAME_SCENE_LINK_BIND_HOST: 0.0.0.0          # 链路不加密：只在 compose 网络内可达，不发布到宿主
-      GAME_SCENE_MANAGER_URL: tri://game-scene-manager:20882
-      GAME_MYSQL_PASSWORD: ${GAME_MYSQL_PASSWORD:?}
-      GAME_DUBBO_SECRET: ${GAME_DUBBO_SECRET:?}
-      GAME_NODE_LINK_SECRET: ${GAME_NODE_LINK_SECRET:?}
-      GAME_ASSET_OP_SECRET_GUILD: ${GAME_ASSET_OP_SECRET_GUILD:?}
-      GAME_GM_ADMIN_SECRET: ${GAME_GM_ADMIN_SECRET:-}
-    ports: ["127.0.0.1:18104:18104"]
-    healthcheck:
-      <<: *ready
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18104/actuator/health/readiness >/dev/null && bash -c '</dev/tcp/game-scene/21000 && </dev/tcp/game-scene/21100' && curl -fsS http://127.0.0.1:18104/actuator/prometheus | awk '/^game_scene_channels\\{.*state=\"active\"/ {if ($$NF+0 >= 1) ok=1} END {exit !ok}'"]
-    depends_on:
-      game-login: {condition: service_healthy}          # player 表由 login 建（scene 的 sql.init 是 never，:36-39）
-      game-scene-manager: {condition: service_healthy}  # 主世界频道计划由 scene-manager 领导者铺
-      kafka: {condition: service_healthy}
-```
-
-其余服务按同一个模板写。发布的端口一律绑 127.0.0.1，healthcheck 一律是「readiness + 按服务名连业务端口」：
-
-| 服务 | 额外的非秘密环境变量 | 秘密（§6.1） | 发布端口 | depends_on（都是 healthy） |
-|---|---|---|---|---|
-| game-scene-manager | — | DUBBO | — | redis |
-| game-friend / guild / trade | — | MYSQL、DUBBO；guild 加 ASSET_OP_SECRET_GUILD；trade 加 ADMIN_TOKEN（可选） | trade 18111 | mysql、redis |
-| game-team | — | MYSQL、DUBBO | — | mysql（缺省部署的 `game` 库由 `MYSQL_DATABASE` 预建，即 `GAME_MYSQL_INIT_DATABASE` 没设时；别的部署见 §8 #16）、redis |
-| game-chat | — | DUBBO | — | redis |
-| game-data | — | MYSQL、ADMIN_TOKEN（可选） | 18106 | mysql、redis、kafka |
-| game-gate | `GAME_ADVERTISE_HOST=${GAME_GATE_PUBLIC_HOST:-127.0.0.1}`；`GAME_LOGIN_URL` / `GAME_FRIEND_URL` / `GAME_CHAT_URL` / `GAME_TEAM_URL` / `GAME_GUILD_URL` / `GAME_TRADE_URL`（`tri://<服务名>:<端口>`） | DUBBO、GATE_TOKEN、NODE_LINK、GM（可选） | `${GAME_GATE_PUBLISH_IP:-127.0.0.1}:11000:11000` | game-scene、game-login、五个社交服务 |
-| game-gateway | `GAME_LOGIN_URL`、`GAME_GATEWAY_QUEUE_ENABLED=true`、`GAME_GATEWAY_RATE_LIMIT_ENABLED=true`（同 `start-slice.sh:68-70`） | MYSQL、DUBBO、GATE_TOKEN | `${GAME_GATE_PUBLISH_IP:-127.0.0.1}:18081:18081` | game-gate、game-login、mysql |
-| game-scene-2（profile `two-scenes`） | 与 game-scene 相同，只是 `GAME_ADVERTISE_HOST=game-scene-2`，并复用 game-scene 的镜像（不写 `build`） | 同 game-scene | `127.0.0.1:18114:18104` | 同 game-scene |
-| game-battle（6.2 落地后） | 通告地址见 §10 Q9 | DUBBO、BATTLE_TOKEN、GATE_TOKEN（可选，用于「两把密钥不能相同」的检查）、ADMIN_TOKEN（可选） | 12000、18112 | redis |
+1. **先建表、后常驻**。次序是：`tidb-init`（建库与三个 SQL 主体）→ `route-init`（路由权威表、玩家表、写者授权）→ `migrate-chat` … `migrate-trade`（14 个有表的服务各跑一次
+   `--migrate`）→ 常驻服务。迁移步骤前后相接、一次只跑一个：整个库只有一把建表锁。连库的常驻服务都等最后一个迁移步骤成功退出，中间任何一步失败，后面的都不会起来。
+2. **口令分开**。schema 主体 `<ns>_sc` 的口令只给 `route-init` 与 `migrate-*`；常驻服务用 `<ns>_app`，只有增删改查权限，表结构不对就拒启并打印补救命令（`docs/design/db-migrations.md`）。
+3. **只给数据库地址，不给整串**（§2.2）。
+4. healthcheck 一律是「readiness + 按服务名连业务端口」；发布的端口一律绑 127.0.0.1；秘密按进程最小授权（§6.1）。
+5. **新增一个有表的服务要改四处**：`main` 第一行接 `SchemaMigration.exitIfRequested`、`stack.yaml` 的迁移链加一环、`tools/local/start-slice.sh` 与 `tools/LocalSlice.java` 的 `MIGRATED_MODULES`。
+   漏了哪一处 `SchemaMigrationOrderTest` 都会红；服务清单与 pom 对不上则由 `tools/StackCheck.java` 报错。
 
 ### 2.6 通告地址与 Dubbo 的绑定规则
 
@@ -478,21 +361,21 @@ services:
 - **game-scene**：通告地址写进节点目录，作为链路地址和资产通道地址（`SceneNode.java:393` 把它交给 `SceneAssetRpcServer`），gate 和 guild 按它去连。所以必须设成服务名。资产通道因此只绑容器 IP，链路由 `GAME_SCENE_LINK_BIND_HOST=0.0.0.0` 控制。
 - **game-gate**：通告地址只作为下发给客户端的地址（`GateNode.java:254`）；Netty 绑全部网卡（`GateNode.java:214`）。缺省 `127.0.0.1:11000`，宿主上的 robot 经发布端口连进来。
   做远程演示时，改 `GAME_GATE_PUBLIC_HOST` 和 `GAME_GATE_PUBLISH_IP`，这正是 PARITY 第 50 行「通告地址 ≠ 监听地址」要解决的场景。
-- **两个 scene 不需要错开容器内的端口**：它们各有各的容器 IP，节点目录里写的是 `game-scene-2:21000`。只有发布到宿主的端口要错开。`start-slice.sh:97-103` 那套错端口的约定在容器里用不上。
+- **两个 scene 不需要错开容器内的端口**：它们各有各的容器 IP，节点目录里写的是各自的服务名，例如双区覆盖文件里的 `game-scene-z2:21000`。只有发布到宿主的端口要错开。`start-slice.sh:97-103` 那套错端口的约定在容器里用不上。
 - **game-battle（6.2）**：通告地址同时用于票据里给客户端的主机和目录里的 `rpc_host`（game-battle `application.yaml` 的 `advertise-host` 注释）。
   在端口映射的部署形态下，这两者需要不同的值：客户端要能从宿主访问的地址，`rpc_host` 要容器网络内的服务名。这是 6.2 的接口问题，见 §10 Q9。
 
 ### 2.7 用法
 
 ```bash
-# 有 Docker 的机器，只起依赖（之后照常 tools/local/start-slice.sh）：
+# 有 Docker 的机器，只起依赖（集成测试用；本机切片另要一个 TiDB，见 tools/local/start-slice.sh 文件头）：
 cp deploy/compose/env.example deploy/compose/.env   # 填值；.env 不入库
 docker compose -f deploy/compose/infra.yaml up -d --wait
 # 整栈（镜像要先由 Maven 打出 jar）：
 ./mvnw -B -DskipTests package
-docker compose -f deploy/compose/stack.yaml up -d --build --wait            # 加 --profile two-scenes 起第二个 scene
+docker compose -f deploy/compose/stack.yaml up -d --build --wait --wait-timeout 720   # 先建表再起常驻服务；双区见 two-zones.yaml 文件头
 docker compose -f deploy/compose/stack.yaml down                            # 保留卷
-docker compose -f deploy/compose/stack.yaml down -v                         # 连 MySQL / Redis 卷一起清（见 §2.8）
+docker compose -f deploy/compose/stack.yaml down -v                         # 连数据卷一起清（见 §2.8）
 ```
 
 ### 2.8 卷与重置
@@ -673,7 +556,16 @@ ENTRYPOINT ["java", "-jar", "/app/app.jar"]
 
   这样编译失败时，匿名也能读到原因。
 
-### 4.3 `ci.yml`（草图）
+### 4.3 `ci.yml`
+
+> **2026-12-25 修订**：以文件为准，下面的草图只剩「构建」与「契约」两个 job 的取舍理由还有用。之后加了三样：
+>
+> - **不再按路径跳过纯文档提交**：有几条单测拿 `docs/` 里的清单与代码核对（注销清单、匹配规格、上线后改不了的参数总表），只改文档也会让它们变红。
+> - **`compat` job（对合并基点的兼容性）**：`deploy/ci/compat-check.sh <基点>` 把基点与当前提交各编一份协议描述，查两件事——角色存档的字段台账只许往后追加；客户端协议面没有未放行的破坏性改动。
+>   推送比 `github.event.before`，合并请求比目标分支，手动触发比上一个提交；**基点取不到就报错，不当通过**。上线前要放行破坏性改动，把失败时打印的那一行连同理由写进 `contract/accepted-breaks.tsv`：
+>   每行绑定新旧两个契约面的摘要与具体变更编号，契约一变就失效，没有「全部放行」的写法；消息号换名、复用这类错误不能放行。`contract/external-methods.tsv` 列出没有描述的内部方法（现在是 11 个 etcd 方法），
+>   工具逐行核对，多一行少一行都拒绝——消息号表里留着活号、协议里却删了方法，也由这一条抓出来。
+> - **切片启动脚本的数据库主体隔离**：`tools/local/tests/principal-boot-contract.sh`，只跑 shell 函数，不起进程、不连库。以前没有任何流程调用它。
 
 ```yaml
 name: CI
@@ -763,31 +655,26 @@ jobs:
 - 依赖版本、关闭自动建 topic、Kafka 双监听这些配置只写一处；
 - 服务容器的定义会是第二份，基线 compose 与 K8s 版本漂移（§1.9 #1）就是这样产生的。
 
-### 4.5 `integration.yml` / stack（7.1b）
+### 4.5 `integration.yml` / stack（7.1b；2026-12-25 按实际脚本重写）
 
-1. **环境自检；生成秘密**：§6.1 里的全部变量都随机生成并 mask，`GAME_BATTLE_TOKEN_SECRET` 和 `GAME_GATE_TOKEN_SECRET` 各自独立生成。
-2. **生成构建戳**：
-   - `GAME_IMAGE_TAG=${GITHUB_SHA::12}`
-   - `GAME_BUILD_COMMIT=$GITHUB_SHA`
-   - `GAME_BUILD_CONTRACT` 取自 `SOURCE.properties`
-   - `GAME_BUILD_CREATED=$(git log -1 --format=%cI)`：用提交时间而不是墙钟时间，同一个提交两次构建得到相同的 label
-   - `GAME_BUILD_VERSION=0.1.0-SNAPSHOT`：取 `project.version`
-3. **打包**：`./mvnw -B -ntp -DskipTests package -Dgame.build.commit=$GITHUB_SHA -Dgame.build.contract=$GAME_BUILD_CONTRACT`。
-4. **模块清单漂移守卫**：把 pom 里声明了 `<goal>repackage</goal>` 的模块去掉 game-robot，得到集合 A；把 `docker compose -f deploy/compose/stack.yaml config --services` 的结果去掉 mysql / redis / kafka，得到集合 B（未激活 profile 的服务本来就不会列出）。A 必须等于 B。
-   6.2 新增 game-battle 时，如果漏写 compose，这一步就判红。这类漂移基线也出过，见 `cpp-build-ci.yml:18-21`。
-5. **构建镜像**：`docker compose -f deploy/compose/stack.yaml build --build-arg GAME_BUILD_VERSION=… --build-arg GAME_BUILD_COMMIT=… --build-arg GAME_BUILD_CONTRACT=… --build-arg GAME_BUILD_CREATED=…`。
-6. **镜像断言**，每个镜像都要满足：
-   - `docker image inspect` 读出的 `org.opencontainers.image.revision` 等于 `$GITHUB_SHA`；
-   - `.Config.User` 等于 `10001:10001`；
-   - `docker run --rm --entrypoint cat <img> /app/BUILD_INFO` 输出的 `commit=` 正确。
-7. **启动**：`docker compose -f deploy/compose/stack.yaml up -d --wait --wait-timeout 300`。失败时的处理同 it 第 4 步。
-8. **info 断言**：对每个服务执行 `docker compose exec -T <svc> curl -fsS http://127.0.0.1:<管理端口>/actuator/info`，返回里的 `build.commit` 必须等于 `$GITHUB_SHA`，`build.contract` 必须等于 SOURCE 里记录的值。
-9. **在 runner 宿主上跑 robot**：`java -jar game-robot/target/game-robot-*.jar <场景>`，环境变量里带上 `GAME_LOGIN_DEV_PASSWORD`、`GAME_ADMIN_TOKEN`、`GAME_ASSET_OP_SECRET_GUILD`；robot 缺省的地址正好对上发布出来的端口（`RobotOptions.java:82`、`:98-103`）。每个场景失败时，都把最后 20 行输出编码进 `::error title=robot <场景>`。场景**分三期**加入，前一期连续绿了才加下一期，口径同 `cpp-build-ci.yml:27-34`：
-   - **第一期**：smoke、token、movement、audit、trade。覆盖 gateway HTTP → gate TCP → login → scene → Kafka → game-data 的全部跳点。
-   - **第二期**：reconnect、currency、bag、features、skill、pet、friend、chat、team、guild、guild-economy、guard、attribute（约 70 s）。
-   - **第三期**：zones、queue、drain、killswitch，最后跑 ratelimit（它会消耗 IP 令牌桶，经端口映射进来的请求都来自同一个 bridge 网关 IP）。5.2 落地后，在 `--profile two-scenes` 下加跑 cross-node。
-10. **停机断言**：执行 `docker compose stop game-scene`，然后用 `docker inspect -f '{{.State.ExitCode}}'` 检查退出码。退出码**不得是 137**（被 SIGKILL）；正常优雅退出应当是 143。这一步证明 45 s 的宽限期够 scene 完成停服写回。
-11. **收尾**：失败时上传 compose 日志、robot 输出和 `images.json`（每个镜像的模块 / ref / id / 大小 / revision，几 KB，保留 30 天）；无论成败都执行 `down -v`。
+`deploy/ci/stack-secrets.sh` 做第 1 步，`deploy/ci/stack-smoke.sh` 做第 3–10 步。每一种失败都打成 `::error`，正文带上原因或日志最后 20 行。
+
+1. **秘密与构建戳**：§6.1 的变量逐个随机生成并 mask；`GAME_BUILD_COMMIT` 是本次提交，`GAME_BUILD_CONTRACT` 取自 `SOURCE.properties`，`GAME_IMAGE_TAG` 是提交的前 12 位。
+2. **打包**：`./mvnw -DskipTests package`，把提交与契约传给 build-info。
+3. **配置核对**（起任何容器之前）：
+   - `docker compose config` 的结果交给 `tools/StackCheck.java`：服务清单等于声明了 `repackage` 的模块、构建参数与镜像标签对应本次提交、数据库只给了地址、常驻服务手里没有建表口令；
+   - `two-zones.yaml` 叠上去再合成一遍，交给 `tools/StackCheck.java --two-zones`：平时没有人起双区，写错的字段名与合并规则在这里当场报出来；
+   - 反例：缺 `GAME_NAMESPACE`、缺 `GAME_NODE_LINK_SECRET` 时 `config` 必须失败。
+4. **构建镜像**：21 个（20 个服务加 robot）。
+5. **镜像断言**，逐个镜像：label `org.opencontainers.image.revision` 与镜像里 `/app/BUILD_INFO` 的 `commit=` 都等于本次提交，`.Config.User` 等于 `10001:10001`。
+6. **启动**：`up -d --wait --wait-timeout 720`。先跑完建表步骤再起常驻服务（§2.5）。
+7. **版本断言**：对每个服务的 `/actuator/info`，`build.commit` 与 `build.contract` 必须是本次构建的。管理端口从各服务自己的 healthcheck 里取，不另写一份清单。
+8. **robot**：在 compose 网络里跑 smoke、token、movement、audit、trade、reconnect、bag、currency、attribute 九个场景。没有区 2 时 trade 自己跳过跨区那几步。
+   其余场景（features、skill、pet、friend、chat、team、guild、guild-economy、guard；zones、queue、drain、killswitch，最后 ratelimit）等前一批连续绿了再加：
+   ratelimit 会耗光 IP 令牌桶，同一个网络出来的请求都算同一个 IP，所以必须排最后。
+9. **存活**：robot 跑完之后 20 个服务仍然全部健康。
+10. **停机断言**：`docker compose stop game-scene` 之后退出码**不得是 137**（宽限期内没退完、被 SIGKILL）；正常收到 SIGTERM 退出是 143。它证明 60 s 的宽限期够 scene 写完最后一次存盘。
+11. **收尾**：日志与逐场景输出作为制品保留 14 天；无论成败都执行 `down -v`。
 
 ### 4.6 `contract-drift.yml`（只报告）
 
@@ -899,15 +786,15 @@ exit 0
 |---|---|---|---|
 | `GAME_MYSQL_PASSWORD` | mysql 容器（root 口令）、login、friend、team、guild、trade、gateway、data、scene；集成测试 | 连接被拒，启动失败 | `:?` |
 | `GAME_DUBBO_SECRET` | scene-manager、login、friend、chat、team、guild、trade、scene、gate、gateway、battle | 拒启 | `:?` |
-| `GAME_GATE_TOKEN_SECRET` | gate、gateway、scene-manager（批次 5.4：给跨 zone 传送与登录期重定向签票据，缺失拒启——`assign` 也在它上面，漏给它连普通进游戏都会失败）；三个进程原值逐字节相同；battle 可选（用来检查两把密钥不相同） | 拒启 | `:?` |
+| `GAME_GATE_TOKEN_SECRET` | gate、gateway、scene-manager（批次 5.4：给跨 zone 传送与登录期重定向签票据，缺失拒启——`assign` 也在它上面，漏给它连普通进游戏都会失败）；三个进程原值逐字节相同；login 也要给（替排空中的 gate 签迁移票，缺失照常启动、只是不签）；battle 可选（用来检查两把密钥不相同） | 拒启 | `:?` |
 | `GAME_NODE_LINK_SECRET` | gate、scene | 拒启 | `:?` |
 | `GAME_LOGIN_DEV_PASSWORD` | login（`game.login.mode` 缺省 dev，见 game-login `:84`）、robot | 拒启 | `:?` |
 | `GAME_ASSET_OP_SECRET_GUILD` | guild、scene、robot guild-economy；去掉首尾空白后至少 32 字节 | guild 拒启，scene 验签全部失败 | `:?` |
 | `GAME_BATTLE_TOKEN_SECRET`（6.2） | battle；至少 32 字节，且不得与 gate 的密钥相同 | 拒启 | `:?` |
 | `GAME_ADMIN_TOKEN` | data、trade、battle（dev 接口）、robot | `/admin/**` 一律回 503 | `:-`（可选） |
 | `GAME_GM_ADMIN_SECRET` | gate、scene | GM 停机接口一律拒绝 | `:-`（可选） |
-| `GAME_NAMESPACE`（不是秘密，2026-10-12 补记；部署命名空间，与镜像命名空间 `GAME_IMAGE_NAMESPACE` 无关） | 全部 13 个进程，以及命令行工具 AuditFallbackReplay、assetopfix、PasswordAdmin；**一个部署内必须同值**（不一致不串数据，但彼此看不见；连库的进程与工具还会因库名核对拒启） | 单租户缺省 `game`；非法值（大写、空串、首尾空白、超过 28 个字符、mysql / sys / public……）拒启。Nacos namespace 不由它派生（另在 `GAME_NACOS_ADDR` 里带 `?namespace=`） | 整栈 `:?`（必填，§2.3 第 5 条）；单租户模板（`start-slice.sh`）`-game`（不带冒号）；不写 `:-game`；infra 不读它 |
-| `GAME_MYSQL_INIT_DATABASE`（不是秘密，2026-10-12 补记） | 只有 infra.yaml 的 mysql 容器（`MYSQL_DATABASE`，第一次初始化数据目录时预建的库）；共用的 infra 不属于任何部署，所以与 `GAME_NAMESPACE` 分开 | 没设 = 预建缺省部署的 `game`（#16 的 game-team 冷启动靠它）；设成某个部署的 `<ns>` 就预建它；空值 = 什么都不预建 | `-game`（不带冒号：空值就是「不预建」） |
+| `GAME_NAMESPACE`（不是秘密，2026-10-12 补记；部署命名空间，与镜像命名空间 `GAME_IMAGE_NAMESPACE` 无关） | 全部 13 个进程，以及命令行工具 assetopfix、PasswordAdmin；**一个部署内必须同值**（不一致不串数据，但彼此看不见；连库的进程与工具还会因库名核对拒启） | 单租户缺省 `game`；非法值（大写、空串、首尾空白、超过 28 个字符、mysql / sys / public……）拒启。Nacos namespace 不由它派生（另在 `GAME_NACOS_ADDR` 里带 `?namespace=`） | 整栈 `:?`（必填，§2.3 第 5 条）；单租户模板（`start-slice.sh`）`-game`（不带冒号）；不写 `:-game`；infra 不读它 |
+| `GAME_MYSQL_INIT_DATABASE`（不是秘密，2026-10-12 补记） | 只有 infra.yaml 的 mysql 容器（`MYSQL_DATABASE`，第一次初始化数据目录时预建的库）；共用的 infra 不属于任何部署，所以与 `GAME_NAMESPACE` 分开 | 没设 = 预建缺省部署的 `game`；设成某个部署的 `<ns>` 就预建它；空值 = 什么都不预建 | `-game`（不带冒号：空值就是「不预建」） |
 | `GAME_NACOS_ADDR`（不是秘密，2026-10-12 补记） | 只在 nacos profile 下：10 个用注册中心的进程（`application-nacos.yaml` 拼成 `nacos://${GAME_NACOS_ADDR}`）；compose 整栈与本机切片走 local profile，不读 | 缺省 `127.0.0.1:8848`，落在 Nacos 的 public。多个部署共用一个 Nacos 时**推荐在这里带 `?namespace=<ID>`**（如 `127.0.0.1:8848?namespace=t1`），并先建好 ID 恰好等于该值的命名空间；环境变量 `DUBBO_REGISTRY_PARAMETERS_NAMESPACE` Dubbo 3.3.6 不认（architecture.md §6.2） | 7.6 定注册中心时再进模板；compose 不用 |
 
 ### 6.2 注入方式
@@ -916,7 +803,7 @@ exit 0
 - `.gitignore` 加上 `deploy/compose/.env`。仓库里只放 `deploy/compose/env.example`，只列变量名和用途，不写值。
 - 生成值的方法写在 README 里：`openssl rand -hex 32`，得到 64 个十六进制字符，满足 32 字节的下限。
 - 与基线明文写死（§1.8）不同，这是有意差异，对应 AGENTS §3「秘密只从环境变量注入」。
-- compose 里的 MySQL 用 root。各进程要用 root 是因为它们需要 CREATE 权限：`createDatabaseIfNotExist`、schema init、pbmysql 建表；集成测试还要建临时库。生产用的最小权限账号由 7.6 定。
+- infra 里的 MySQL 用 root，只给集成测试用（要建临时库）。整栈的 TiDB 有三个主体：建表用的 `<ns>_sc`、运维用的 `<ns>_op`、常驻服务用的 `<ns>_app`（只有增删改查）；各步骤只拿自己那一份口令（§2.5）。
 
 ### 6.3 CI
 
@@ -926,7 +813,7 @@ exit 0
 
 | # | 改什么 | 新值 | 涉及 |
 |---|---|---|---|
-| 1 | JDBC URL 的 host 和 port | `jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:3306}/${game.namespace:game}?<原参数原样保留>`（库名段已于 2026-10-12 随部署命名空间改成占位符；规格是库名 = 命名空间、只覆盖 host / port，服务进程启动期核对 `DATABASE()`，§2.2） | §2.2 列出的 8 处（加 game-match 共 9 处） |
+| 1 | JDBC URL 的地址与 TLS 模式 | 2026-12-25 落地，写法与守卫见 §2.2 | 17 个连库的服务 |
 | 2 | Redis 地址 | `${GAME_REDIS_ADDRESS:redis://127.0.0.1:6379}` | 11 个 yaml，加上 game-battle |
 | 3 | 通告地址 | `${GAME_ADVERTISE_HOST:127.0.0.1}` | 9 个 yaml，加上 game-battle（compose 只给 scene / gate / battle 设值，§2.6） |
 | 4 | scene 链路绑定 | `link-bind-host: ${GAME_SCENE_LINK_BIND_HOST:127.0.0.1}` | game-scene `:81` |
@@ -1023,10 +910,9 @@ mmorpg 侧早就有这些东西，交付说明里写「mmorpg 已有，本批 Ja
     Docker Hub 对匿名拉取有频率限制，遇到 `toomanyrequests` 时先重跑。如果频繁出现，再考虑镜像代理，归 7.6。
 14. **失败只能通过 annotation 看到**：job 日志匿名读不到；制品要登录才能下载，只有用户看得到；Step Summary 只能在网页上看。所以每一种失败路径都必须变成 `::error`，并且总数不超过上限（§4.2、§4.8）。
 15. **game-battle 的通告地址一址两用**（§2.6）。不解决的话，6.2 在 compose 里只能二选一：要么客户端连不上，要么控制面连不上。
-16. **game-team 冷启动**：game-team 的 URL 不带 `createDatabaseIfNotExist`，靠 infra 里的 `MYSQL_DATABASE` 兜住（2026-10-12 起取 `${GAME_MYSQL_INIT_DATABASE-game}`：
-    没设时预建缺省部署的 `game`；共用 infra 的非缺省部署要么在 infra 首次初始化时让 `GAME_MYSQL_INIT_DATABASE` 等于它的 `<ns>`，要么保证 login 先于 team 起来——
-    `start-slice.sh` 就是这个次序）。在不带 initdb 的环境（比如 7.6 的托管数据库）里，还得另外保证 login 先起来。
+16. **库要先建好**（2026-12-25 改写；原来讲的是 game-team 冷启动要等别的进程建库）：没有进程会自己建库，连接串都不带 `createDatabaseIfNotExist`。整栈由 `tidb-init` 建，别的环境由 DBA 建；库不存在时第一个迁移步骤就失败，常驻服务不会起来。
 17. **`GAME_RUN_MODE=dev`**：stack 缺省用 dev，GM 指令和 trade 播种都是开着的。stack 是开发 / CI 用的东西，端口只发布到 127.0.0.1。要对外演示，必须改用 `GAME_RUN_MODE=prod`，并重新评估要发布哪些端口。
+    （2026-12-25：stack 只能用 dev，生产自检会拒绝这套随机秘密加共享账号的配置；对外的环境用 `deploy/helm`。）
 18. **通过端口映射进来的客户端 IP 都是 bridge 网关**：gateway 的 IP 限流和排队会把所有宿主请求看成同一个 IP。冒烟时的 ratelimit 场景依赖这一点，所以放在最后跑（§4.5 第 9 步）。生产入口的真实 IP 由 7.6 处理（`game.gateway.rate-limit.trusted-proxies`）。
 19. **并行批次**：5.2 和 6.2 会改变 stack 的形状。漂移守卫只管模块清单；端口、秘密、依赖关系仍然要由新增模块的那一批自己登记（§0.4 的规则）。
 
@@ -1071,7 +957,7 @@ mmorpg 侧早就有这些东西，交付说明里写「mmorpg 已有，本批 Ja
 | Q8 | 要不要写 `tools/Images.java` 来编排构建和打 tag | **7.1 不写** | 快照 tag 三行 shell 就够了；发布轨规则（拒绝脏树、可变 tag 黑名单、digest 清单）由 7.6 的 `tools/Release.java` 统一实现（YAGNI） |
 | Q9 | game-battle 的通告地址同时给客户端和 `rpc_host` 用，怎么拆 | **在 6.2 加 `game.battle.client-advertise-host`（缺省等于 `game.advertise-host`）**，票据用它，目录里的 `rpc_host` 继续用 `game.advertise-host` | 端口映射或 NodePort 部署时这两个地址必然不同。gate 已经有同类的拆分（`advertise-port` 与 `client-port`）。这是 6.2 的接口，要转告 6.2 的负责人 |
 | Q10 | Java 版最终上不上 K8s（盘点开放问题 7） | **7.1 不决定** | compose 整栈先作为单机演示形态；7.6 再在 K8s 与「compose + 单机」之间定。7.1 交付的探针、宽限期、环境变量矩阵在两种形态下都能用 |
-| Q11 | stack 的 `GAME_RUN_MODE` 缺省用 dev 还是 prod | **dev**（与 `start-slice.sh:30` 一致） | robot 的 GM 类场景和 trade 播种都需要 dev；`GAME_RUN_MODE=prod docker compose … up` 可以验证生产口径 |
+| Q11 | stack 的 `GAME_RUN_MODE` 缺省用 dev 还是 prod | **dev**（与 `start-slice.sh:30` 一致） | robot 的 GM 类场景和 trade 播种都需要 dev；~~`GAME_RUN_MODE=prod docker compose … up` 可以验证生产口径~~（2026-12-25：起不来，生产自检要整套生产配置；用 `deploy/helm` 与 `game-ops deploy preflight`） |
 | Q12 | AGENTS.md §4 要不要增加 CI 相关的口径 | **要加**，交付说明里单独列出，请用户过目 | 「推送后读 CI 结论」「compose / 镜像结论以 CI 为准」「新增进程模块要登记 stack.yaml」，都是以后每一批都要遵守的协作规则 |
 
 ---

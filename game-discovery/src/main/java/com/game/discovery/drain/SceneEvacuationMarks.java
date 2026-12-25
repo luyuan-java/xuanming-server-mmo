@@ -15,7 +15,7 @@ import org.redisson.client.codec.StringCodec;
 
 /**
  * 运维场景疏散标记：Redis TIME 秒:实例，必须带 TTL。最后节点检查与打标记在同一 Lua 中完成，
- * 两个管理端副本同时操作不同节点也不能把同一目录快照里的节点全部标满。仅支持单节点 Redis。
+ * 两个管理端副本同时操作不同节点也不能把同一目录快照里的节点全部标满。标记、节点号租约与退役原件按 zone 共用一个 hash tag，上 Cluster 也同槽。
  * 阻塞调用，只能在允许 I/O 的线程上执行；读异常由 scene 保持当前疏散状态。
  */
 public final class SceneEvacuationMarks {

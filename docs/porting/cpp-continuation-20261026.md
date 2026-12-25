@@ -73,6 +73,7 @@
 - 普通 PVE 按队伍 0 的玩家数乘以有效 `Dungeon.monstergroup` 长度，循环原怪组，最多 10 只。
   宠物、另一队玩家不计；活动 kind 非 0 不缩放；空怪组保留原兜底；不增加随机数消费。
 - 自动回合间隔为 `max(2000ms, 上一回合行动序列长度 × 250ms)`。手动窗口仍为 6000ms，尚无行动序列的首回合为 2000ms。
+  （2026-12 起作废：改成「演出时长 + 指令窗口」两段，全自动 3 s、手动 25 s，见 battle-node-spec §4.4。）
 - robot `pve-team-size`：五个新号，真实网络探测与同一请求 UUID 的加入 / 查询 / 取消，覆盖 0 默认满员、超限、不同档隔离、取消重排、两人四怪与单人两怪。
   既有 `team`、`guild` 同步补齐全球匹配要求的网络 profile；组队写操作采用请求 UUID，未知结果重试复用原件，取消确认后才创建新请求。
   帮会普通写协议没有 string request_id，继续沿用其已同步契约与试炼持久 launch 原件。
@@ -122,7 +123,7 @@
 | 5.5 | `SceneWorld` 排空只选本节点目标，`SceneNode.stop` 尚无整节点有预算疏散；失联宽限与频道清理、SQL epoch 交接已存在。下一批应复用原 SQL 交接，补跨节点排空、退避和生命周期收敛；自动疏散不套手动切线冷却。 |
 | 5.4 | 226 状态机、交出与 travel robot 已有，当前主要剩双 zone 真服务验收，不从零重写；本次只读盘点未代替完整审计。 |
 | 7.1b | `deploy/compose` 只有基础设施，`.github/workflows/integration.yml` 明记整栈 job 待补；整栈编排仍缺。 |
-| 7.2c | Java `RecallAdminController` 执行回 501，`RecallPlanner` 只有计划；Go 同样没有回收执行能力，不能当作已有成熟代码直接移植。 |
+| 7.2c | Java `RecallAdminController` 执行回 501，`RecallPlanner` 只有计划；Go 同样没有回收执行能力，不能当作已有成熟代码直接移植。（2026-12-25 起已写完执行面，见 `data-ops-spec.md` §13.5） |
 | 7.3 | `ZoneMergeStore`、`SqlZoneMergeFence` 和真实 home/from/to 围栏已接，旧「恒放行」描述过时。退役区 Redis 热状态维护仍缺：清频道、desired、cooldown、预占、leader 与 zones 成员，但保留 plan version 水位；新线号随频道记录删除，目录可自然过期。 |
 | 7.4 | `PlayerBundleExport/Import` 已实现，`docs/design/player-bundle-debug.md` 已记录真实库、Redis、整包迁移与重登 SHA 验收，不能列为待首次外测。本轮未重跑该证据。全域一致性巡检与持续存盘压测仍未找到 Java 对等入口；Go 的 DBTask Kafka 注入器不适用于 Java 直接 SQL 架构。 |
 | 7.5 | `CurrentMapNavigation` 已支持当前三图保守栅格；`ContractSync` 与漂移 CI 已有。跨版本 BREAK 审批闸仍缺，通用 Detour 范围应按最新地图需求重定。 |

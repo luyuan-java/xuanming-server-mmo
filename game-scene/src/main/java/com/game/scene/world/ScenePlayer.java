@@ -37,7 +37,8 @@ import java.util.List;
 /**
  * 场景里的一个玩家（一次进场一个实例）。只在场景逻辑线程上读写。
  *
- * <p>{@code entity} 是场景内实体号（雪花号，恒非 0，一次进场内稳定），用于技能目标与 21 / 47 / 133 / 135 / 130；
+ * <p>{@code entity} 是场景内实体号（雪花号，恒非 0，一次进场内稳定；重连、顶号几秒内回到本节点的沿用原号），
+ * 用于技能目标与 21 / 47 / 133 / 135 / 130；
  * 它与 {@code playerId}（ActorCreateS2C.guid、66 的 entity_id）不是一回事。
  *
  * <p>位置只能经所在 {@link Scene} 改（{@link Scene#relocate} / {@link Scene#teleport}），这样格子索引与视野刷新不会漏；
@@ -56,17 +57,18 @@ public final class ScenePlayer {
     private final long instanceId = INSTANCE_SEQ.getAndIncrement();
     private final long playerId;
     private final long entity;
-    /** 当前绑定的 gate 会话；进入断线保留 / 离线托管后置 null，重连接回时重新绑定。 */
+    /** 当前绑定的 gate 会话；进入断线保留 / 离线托管后置 null，重连由新的一代另建实例。 */
     private SessionKey session;
     private final long ownerEpoch;
     /** 本次SQL OPEN已登记的完整原件；跨本节点换图保持，绝不按当前归属重建。 */
     private RoleAdmissionIdentity admission;
+    private String account = "";
     private final int classId;
     private final int gender;
     /** 角色唯一永久形象（存档列 player.appearance_id；切形象扣卡覆盖）。 */
     private String appearanceId;
     private boolean appearanceIdDirty;
-    /** 等级（存档列 player.level；加载时已压回上限）。只经属性系统改（GM 设等级），规则见 PlayerLevels。 */
+    /** 存储等级（存档列 player.level，原样带着，可能超过本版本上限）。只经属性系统改；玩法读 PlayerLevels.effective。 */
     private int level;
     /** 持久技能与不可变的本版本配置；瞬时施法状态另存 skillState。 */
     private final com.game.scene.player.PlayerSkills learnedSkills;
@@ -142,6 +144,10 @@ public final class ScenePlayer {
     private final com.game.scene.player.PlayerMailOutbox mailOutbox;
     private final com.game.scene.player.BattleReservationBook battleReservations;
     private com.game.player.store.state.HostedRecapState hostedRecap;
+    /** 江湖恩怨：免战开关、战败印记、徽记与普通战书的待退银两标记（只经 {@code JianghuService} 改）。 */
+    private com.game.player.store.state.PlayerJianghuState jianghu;
+    /** 装备流派方案（只经 {@code EquipLoadoutService} 改）。 */
+    private com.game.player.store.state.PlayerEquipLoadoutState equipLoadout;
     private boolean pendingAutoReturnCity;
     /** 收件箱运行时状态（不持久化；null = 还没在本节点落地过 / 消费关闭；只经 {@code InboxService} 读写）。 */
     private PlayerInboxRuntime inboxRuntime;
@@ -153,8 +159,8 @@ public final class ScenePlayer {
     private int spectateChatPref;
     /** 上次角色改名成功时刻（Unix 毫秒，存档列 player.renamed_ms；0 = 从未改名）。 */
     private long renamedMs;
-    /** 角色改名在途标记（逻辑线程内存态，不持久化）。 */
-    private boolean renameInFlight;
+    /** 改名流水号与在途的改名（只经 {@code PlayerRenameService} 改）。 */
+    private com.game.player.store.state.PlayerRenameState rename;
     /** 挂机月卡到期时刻（Unix 秒，存档列 player.afk_pass_expires_at；0 = 未开通或已清除）。 */
     private long afkPassExpiresAt;
     /** 最近一次挂机月卡开通幂等请求号（存档列 player.afk_pass_last_req_id）。 */
@@ -171,8 +177,7 @@ public final class ScenePlayer {
     private long minorPlayDeadlineMs;
     /** 本次登录的登录代次（跨场景交接与断线保留期间保持，用于区分同 sessionId 的新旧登录）。 */
     private long loginGeneration;
-    /** true = 以服务端托管落点无会话进场。 */
-    private boolean hostedPlacement;
+
     /** 账号级阶段一可交易 60 份配额异步同步运行态（逻辑线程内存态，不持久化）。 */
     private boolean accountStage1TradableLoaded;
     private boolean accountStage1TradableSyncInFlight;
@@ -282,6 +287,9 @@ public final class ScenePlayer {
         this.hostedRecap = state.hasHostedRecap()
                 ? state.getHostedRecap()
                 : com.game.player.store.state.HostedRecapState.getDefaultInstance();
+        this.jianghu = state.getJianghu();
+        this.equipLoadout = state.getEquipLoadout();
+        setRename(state.getRename());
         if (state.hasSkillCooldowns()) {
             this.skillState.restoreCooldowns(state.getSkillCooldowns());
         }
@@ -335,13 +343,17 @@ public final class ScenePlayer {
 
     public RoleAdmissionIdentity admission() { return admission; }
 
-    /** 仅World在加载成功、创建实体时绑定一次；其后任何替换都拒绝。 */
-    void bindAdmission(RoleAdmissionIdentity original) {
+    /** 仅World在加载成功、创建实体时绑定一次；其后任何替换都拒绝。托管落点没有会话，原件里是断开的那次登录的会话号，不比。 */
+    void bindAdmission(RoleAdmissionIdentity original, String account) {
         SceneAdmissionAuthority.original(original);
         if (admission != null || original.getPlayerId() != playerId || original.getOwnerEpoch() != ownerEpoch
-                || original.getSessionId() != session.sessionId()) throw new SecurityException("场景实例原准入不匹配");
+                || session != null && original.getSessionId() != session.sessionId()) throw new SecurityException("场景实例原准入不匹配");
         admission = original;
+        this.account = account;
     }
+
+    /** 所属账号；只在内存，搬走离线托管角色时交给目标节点按它载入，不写日志。 */
+    String account() { return account; }
 
     public int classId() {
         return classId;
@@ -509,10 +521,6 @@ public final class ScenePlayer {
 
     public void markTransformAndVelocityDirty() {
         syncDirty |= DIRTY_TRANSFORM | DIRTY_VELOCITY;
-    }
-
-    public void markTransformDirty() {
-        syncDirty |= DIRTY_TRANSFORM;
     }
 
     public void markVelocityDirty() {
@@ -695,12 +703,21 @@ public final class ScenePlayer {
         if (spectateChatPref != 0) {
             state.setSpectateChatPref(spectateChatPref);
         }
-        // 战斗道具预留非空时落盘；空预留保活现有空态快照脏比较不变，存盘组件存在性门禁由 SaveRowGuard 提供。
+        // 战斗道具预留非空时落盘；空预留不写，空态快照的脏比较不变。
         if (!battleReservations.isEmpty()) {
             state.setBattleReservations(battleReservations.toState());
         }
         if (hostedRecap != null && !hostedRecap.equals(com.game.player.store.state.HostedRecapState.getDefaultInstance())) {
             state.setHostedRecap(hostedRecap);
+        }
+        if (!jianghu.equals(com.game.player.store.state.PlayerJianghuState.getDefaultInstance())) {
+            state.setJianghu(jianghu);
+        }
+        if (!equipLoadout.equals(com.game.player.store.state.PlayerEquipLoadoutState.getDefaultInstance())) {
+            state.setEquipLoadout(equipLoadout);
+        }
+        if (!rename.equals(com.game.player.store.state.PlayerRenameState.getDefaultInstance())) {
+            state.setRename(rename);
         }
         return state.build();
     }
@@ -841,12 +858,14 @@ public final class ScenePlayer {
         this.renamedMs = renamedMs;
     }
 
-    public boolean renameInFlight() {
-        return renameInFlight;
+    public com.game.player.store.state.PlayerRenameState rename() {
+        return rename;
     }
 
-    public void setRenameInFlight(boolean inFlight) {
-        this.renameInFlight = inFlight;
+    /** 记下、换掉或清掉在途改名；它占住的改名卡随之占住或放开。 */
+    public void setRename(com.game.player.store.state.PlayerRenameState rename) {
+        this.rename = java.util.Objects.requireNonNull(rename, "rename");
+        battleReservations.holdForRename(rename.getOp().getCardItemId(), rename.getOp().getCardCount());
     }
 
     public long afkPassExpiresAt() {
@@ -918,6 +937,15 @@ public final class ScenePlayer {
         return connectionLostHold;
     }
 
+    /**
+     * 离线托管中，月卡还撑得起（主仓 {@code connection_lost_hold::IsHosting}）：没有客户端，服务器可以替他换场景、开战、排空时搬走。
+     * 普通 25 秒保留和马上到期的托管都不算。
+     */
+    public boolean offlineHosted(long nowUnixMs) {
+        return connectionLostHold != null && connectionLostHold.hostingStarted()
+                && ConnectionLostHold.passCoversHosting(afkPassExpiresAt, minorPlayDeadlineMs, nowUnixMs);
+    }
+
     /** 本场景已知的所属账号阶段一累计可交易已用份数（>= 本角色 tradable_earned_total，封顶 60）。 */
     public int knownAccountStage1TradableUsed() {
         var state = clientRequestLedger.materialReward();
@@ -975,11 +1003,6 @@ public final class ScenePlayer {
         this.connectionLostHold = hold;
     }
 
-    void resumeConnectionLostHold(SessionKey newSession) {
-        this.session = java.util.Objects.requireNonNull(newSession, "newSession");
-        this.connectionLostHold = null;
-    }
-
     public long minorPlayDeadlineMs() {
         return minorPlayDeadlineMs;
     }
@@ -994,14 +1017,6 @@ public final class ScenePlayer {
 
     void setLoginGeneration(long loginGeneration) {
         this.loginGeneration = loginGeneration;
-    }
-
-    public boolean hostedPlacement() {
-        return hostedPlacement;
-    }
-
-    void setHostedPlacement(boolean hostedPlacement) {
-        this.hostedPlacement = hostedPlacement;
     }
 
     /**
@@ -1063,6 +1078,22 @@ public final class ScenePlayer {
     public void setHostedRecap(com.game.player.store.state.HostedRecapState hostedRecap) {
         this.hostedRecap = hostedRecap == null
                 ? com.game.player.store.state.HostedRecapState.getDefaultInstance() : hostedRecap;
+    }
+
+    public com.game.player.store.state.PlayerJianghuState jianghu() {
+        return jianghu;
+    }
+
+    public void setJianghu(com.game.player.store.state.PlayerJianghuState jianghu) {
+        this.jianghu = java.util.Objects.requireNonNull(jianghu, "jianghu");
+    }
+
+    public com.game.player.store.state.PlayerEquipLoadoutState equipLoadout() {
+        return equipLoadout;
+    }
+
+    public void setEquipLoadout(com.game.player.store.state.PlayerEquipLoadoutState equipLoadout) {
+        this.equipLoadout = java.util.Objects.requireNonNull(equipLoadout, "equipLoadout");
     }
 
     public boolean pendingAutoReturnCity() {

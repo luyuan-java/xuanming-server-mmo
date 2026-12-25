@@ -325,27 +325,37 @@ public final class PlayerLocationDirectory {
      * 位置键写坏是数据面事故，折成不在线会让资产操作静悄悄地永远不落地）：
      * <ul>
      *   <li>{@code s=o} 且值解析成功、player_id 与键相符 → ONLINE（只认这一种）；</li>
-     *   <li>{@code s=l}（重连租约）→ RECONNECT_LEASE：Java 断线即最终写回并释放归属，租约期间<b>没有任何节点持有</b>该玩家（E14）；</li>
+     *   <li>{@code s=l}（重连租约）→ RECONNECT_LEASE：断线保留（25 秒，记录仍是 {@code o}）到点、写回并释放归属之后才写成它，那时<b>没有任何节点持有</b>该玩家（E14）；</li>
      *   <li>{@code s=x}（登出墓碑）→ LOGGED_OUT；键不存在 → MISSING；</li>
      *   <li>读失败、状态值不认识、在线记录缺值 / 解析失败 / player_id 与键不符、有值无状态 → ERROR。</li>
      * </ul>
      * 返回的 future 从不异常完成。
      */
     public CompletableFuture<HolderRead> findHolderAsync(long playerId) {
-        CompletableFuture<List<Object>> read;
-        try {
-            read = redis.getScript(ByteArrayCodec.INSTANCE).<List<Object>>evalAsync(RScript.Mode.READ_ONLY,
-                    READ_STATE_AND_VALUE, RScript.ReturnType.MULTI, List.of(redisKeys.playerLocation(playerId)))
-                    .toCompletableFuture();
-        } catch (RuntimeException e) {
-            read = CompletableFuture.failedFuture(e);
-        }
-        return read.handle((fields, error) -> {
+        return readStateAndValue(playerId).handle((fields, error) -> {
             if (error != null) {
                 return HolderRead.error("读位置记录失败: " + error);
             }
             return holderOf(playerId, fields);
         });
+    }
+
+    /**
+     * 同 {@link #findHolderAsync}，只是把两种故障分开：读 Redis 失败时 future 以异常完成，ERROR 只剩「这一条记录损坏」。
+     * 给一次看很多人的读者用：一条坏记录只影响那一个人，Redis 故障则整批作废。
+     */
+    public CompletableFuture<HolderRead> readHolderAsync(long playerId) {
+        return readStateAndValue(playerId).thenApply(fields -> holderOf(playerId, fields));
+    }
+
+    private CompletableFuture<List<Object>> readStateAndValue(long playerId) {
+        try {
+            return redis.getScript(ByteArrayCodec.INSTANCE).<List<Object>>evalAsync(RScript.Mode.READ_ONLY,
+                    READ_STATE_AND_VALUE, RScript.ReturnType.MULTI, List.of(redisKeys.playerLocation(playerId)))
+                    .toCompletableFuture();
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     static HolderRead holderOf(long playerId, List<Object> fields) {

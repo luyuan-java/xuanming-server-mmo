@@ -58,6 +58,20 @@ Java 采样端沿用现有 Kafka `AdminClient`、Micrometer 与 JDK 定时执行
 
 官方 `promtool` 3.13.5、`amtool` 0.34.2 已在仓外安装并校验发布摘要；候选的配置、8 条规则、15 组语义样例和 Compose 展开均实际通过。监控服务尚未启动，未发送通知，也尚未完成实际指标抓取验收；离线校验不能代表告警闭环已上线。
 
+## 2026-12-25 集群部署与观测（批次 7.6）
+
+star 为 2026-12-25 GitHub API 实测。都不是 Java 依赖，只在集群里或流水线上用；镜像钉 digest，写在 `deploy/observability/**` 与 chart 里。
+
+| 用途 | 选用 | star | 落选（star） | 说明 |
+|---|---|---|---|---|
+| 清单与发布记录 | Helm 3（≥ 3.12） | 30.8K | Kustomize（12.2K） | 取值校验、发布历史与回滚现成。先后次序、等待、排空这些命令式步骤在自写的 `game-ops`，它只调 `helm`、`kubectl`、`docker`、`git`，不引入 Kubernetes Java 客户端（4.0K / 3.7K） |
+| 指标、告警规则、看板 | [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts)：Prometheus、Prometheus Operator、Alertmanager、Grafana 一次装齐 | Prometheus 68.4K、Grafana 78.6K | 自己写抓取与重标规则 | 主体都过门槛；Operator（10.0K）是 Prometheus 在 K8s 上的标准装法，C++/Go 版的告警也是它的 `PrometheusRule` |
+| 日志存储 | Loki 3.5.8 | 29.7K | Elasticsearch（79.6K） | **偏离说明**：同类 star 最高的是 Elasticsearch。选 Loki：与 C++/Go 版同一套，值班查询写法通用；只给标签建索引、正文放对象存储，不用为几十个进程的日志养一个 ES 集群。服务只往标准输出写，以后换存储只动采集配置 |
+| 日志与链路采集 | Grafana Alloy v1.10.0 | 3.8K | Vector（23.2K） | **偏离说明**：C++/Go 版在 K8s 上就用它，配置跑过；一个采集器同时管日志和链路，并能等整条链路结束再决定留不留（出错的、超过 1 秒的全留），Vector 只能按比例抽。日志格式是标准 JSON，换采集器不动服务 |
+| 链路存储 | Tempo 2.6.1 | 5.6K | SkyWalking（25.1K）、Jaeger（23.6K） | **偏离说明**：C++/Go 版同款；只要对象存储，另两个都要再养一个数据库；日志里的 `trace_id` 点一下就跳到链路 |
+| 镜像仓库 | GHCR（`ghcr.io/luyuan-java`） | — | Docker Hub | 仓库托管平台自带，流水线用自己的 `GITHUB_TOKEN` 推，不用另存口令 |
+| CI 里的一次性集群 | kind | 15.7K | k3s（34.1K） | **偏离说明**：GitHub 的 runner 自带，不用另下载；C++/Go 版也用它。只在 `k8s.yml` 手动触发时起，用完即删 |
+
 ## 传递依赖说明
 
 - Dubbo 3.3.6 会传递引入 fastjson2（alibaba/fastjson2，约 4K star），用于其内部元数据 / 配置序列化。本仓库代码不直接使用它，

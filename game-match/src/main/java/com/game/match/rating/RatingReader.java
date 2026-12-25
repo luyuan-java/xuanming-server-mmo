@@ -37,6 +37,12 @@ public interface RatingReader {
      */
     Map<Long, Long> loadAllCentiOrDefault(Collection<Long> playerIds);
 
+    /**
+     * 严格读法：没有行是缺省分，读失败抛 {@link com.game.common.deadline.Deadline.DependencyException}。拿评分决定跟谁打的入口（全服匹配的单人与整队入队）用它——
+     * 拿缺省分顶替会把高分玩家放进低分池。不计分的模式一律缺省分。
+     */
+    Map<Long, Long> loadAllCenti(int mode, Collection<Long> playerIds);
+
     /** R5 按计分模式读一组玩家的评分（centi）。 */
     default Map<Long, Long> loadAllCentiOrDefault(int mode, Collection<Long> playerIds) {
         return loadAllCentiOrDefault(playerIds);

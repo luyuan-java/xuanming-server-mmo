@@ -1,8 +1,9 @@
 package com.game.player.store;
 
+import com.game.player.store.audit.AuditOutboxEntry;
 import com.game.player.store.state.PlayerState;
 import com.game.common.player.SceneAdmissionAuthority;
-import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
 import com.game.proto.common.base.RoleAdmissionIdentity;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.SQLException;
@@ -19,6 +20,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -44,7 +47,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * <ol>
  *   <li>进游戏时 login 调 {@link #claimOwnership}：只有上一个写者<b>已释放</b>（最终写回落库）或它的<b>租约已过期</b>
  *       （写者进程死了 / 与库失联超过 {@link #OWNER_LEASE}）时，epoch 才加一并由新写者持有；否则返回
- *       {@link ClaimResult.Held}，调用方稍后重试（2005）。这样上一个写者的最终写回一定先于新写者的加载落库，
+ *       {@link ClaimResult.Held}，调用方稍后重试。这样上一个写者的最终写回一定先于新写者的加载落库，
  *       不会被新 epoch 的围栏拒掉；</li>
  *   <li>持有期间写者（scene）每 {@link #OWNER_LEASE} 的 1/3 调一次 {@link #renewOwnerLeases} 续约；续不上的归属已被别人夺走，
  *       写者必须立刻丢弃内存实例（它的写回只会被围栏拒绝）；</li>
@@ -64,10 +67,16 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 public class PlayerStore {
 
+    private static final Logger log = LoggerFactory.getLogger(PlayerStore.class);
+
     /** 写者归属租约的时长；写者每 1/3 续约一次。夺权时间窗与写者失联判定都以它为准，只有这一个出处。 */
     public static final Duration OWNER_LEASE = Duration.ofSeconds(30);
-    /** 一条批量续约 SQL 最多带多少个 (player_id, epoch)。 */
-    static final int RENEW_BATCH = 500;
+    /** 最终存档的收据（OPEN / APPLIED）保留多久；到点仍是当前归属代的再留一个周期。 */
+    static final Duration FINAL_RECEIPT_RETENTION = Duration.ofDays(7);
+    /** 一笔续约事务最多带多少人：要先一行一行锁住他们的玩家行，人越多，先锁住的那几行让别人等得越久。 */
+    static final int RENEW_BATCH = 50;
+    /** 一条 SQL 最多写多少行审计。 */
+    private static final int AUDIT_INSERT_BATCH = 500;
 
     /** 名字唯一索引名（schema 里的 {@code uk_player_name_key}）；靠它从重键异常里认出「重名」。 */
     static final String NAME_KEY_INDEX = "uk_player_name_key";
@@ -142,9 +151,12 @@ public class PlayerStore {
         return mapper.countByAccount(account);
     }
 
-    /** 统计该区历史上已建角色总数（含已删除角色，删角不减）。 */
-    public long countByZone(int zoneId) {
-        return mapper.countByZone(zoneId);
+    /**
+     * 归属区在这几个区里的现有角色总数；一个合过服的区要传它的全部原始区（{@code MergedZoneResolver#memberZonesOf}）。
+     * 注销删掉的角色不再计入（行已物理删除；mmorpg 数的是 {@code player_route}，删角不减）。
+     */
+    public long countByZones(Collection<Integer> zoneIds) {
+        return mapper.countByZones(zoneIds.stream().map(Integer::toUnsignedLong).toList());
     }
 
     public Optional<PlayerRow> findPlayer(long playerId) {
@@ -181,7 +193,7 @@ public class PlayerStore {
         }
     }
 
-    /** 收尾注销的结果。 */
+    /** 收尾注销的结果；{@code remainingRoles} 含角色已删、各服务的数据还没清完的。 */
     public record FinishDeletionOutcome(boolean done, int remainingRoles) {
     }
 
@@ -269,13 +281,28 @@ public class PlayerStore {
         return pi == null ? "" : pi;
     }
 
-    /** 记录账号的渠道身份档案（幂等 upsert）。 */
+    /**
+     * 记录账号的渠道身份档案；没变化时只有一次无锁读，登录路径不碰行锁。
+     *
+     * <p>要写时先锁账号行，账号已不在就不写：注销收尾（{@link #finishAccountDeletion}）在同一把锁里把账号行和这一行一起删，
+     * 读过账号、还没写身份的登录落在收尾之后，不会给已注销的人留下一行没有主人的 open_id。
+     */
     public void upsertAccountChannelIdentity(String account, String channel, String openId) {
         if (account == null || account.isBlank()) {
             return;
         }
-        mapper.upsertAccountChannelIdentity(account, channel == null ? "" : channel,
-                openId == null ? "" : openId, clockMs.getAsLong());
+        String loginChannel = channel == null ? "" : channel;
+        String loginOpenId = openId == null ? "" : openId;
+        AccountChannelIdentity stored = mapper.selectChannelIdentityByAccount(account);
+        if (stored != null && stored.channel().equals(loginChannel)
+                && (loginOpenId.isEmpty() || stored.openId().equals(loginOpenId))) {
+            return;
+        }
+        transaction(Duration.ofSeconds(3)).executeWithoutResult(status -> {
+            if (mapper.selectAccountLifecycleForUpdate(account) != null) {
+                mapper.upsertAccountChannelIdentity(account, loginChannel, loginOpenId, clockMs.getAsLong());
+            }
+        });
     }
 
     /** 按角色号查询其所属账号最近一次登录的渠道身份。 */
@@ -383,7 +410,8 @@ public class PlayerStore {
 
     /**
      * 注销执行器逐角清理：在角色行锁事务内确认归属仍为该账号、无活跃写者（已释放或租约过期）、无交易冻结、
-     * 无未决最终存档且通过跨域角色栅栏，然后删除角色及其存档与旧名保护记录。
+     * 无未决最终存档且通过跨域角色栅栏，然后写下待清名单（{@code account_role_removal}），
+     * 再删除角色及其存档、最终存档快照与旧名保护记录。名单与删角色同一个事务：角色没了，名单就一定在。
      */
     @Transactional
     public RoleRemovalStatus removeRoleForDeletion(String account, long playerId, RoleDeletionPrecheck precheck) {
@@ -408,17 +436,59 @@ public class PlayerStore {
         }
         List<String> extra = runPrecheck(check, playerId, false);
         if (extra == null || !extra.isEmpty()) {
+            // 逾期没删掉时运维照这一行去对应的服务处理；null 是预检没查成
+            log.info("role removal blocked player={} blockers={}", Long.toUnsignedString(playerId), extra);
             return RoleRemovalStatus.BLOCKED;
         }
+        mapper.insertRoleRemoval(playerId, account, row.getOwnerRevision(), now);
         mapper.deletePlayerState(playerId);
+        mapper.deletePlayerFinalSaves(playerId);
         mapper.deleteNameHoldsByOwner(playerId);
-        int deleted = mapper.deletePlayerForAccount(playerId, account);
-        return deleted == 1 ? RoleRemovalStatus.REMOVED : RoleRemovalStatus.BLOCKED;
+        if (mapper.deletePlayerForAccount(playerId, account) != 1) {
+            throw new IllegalStateException("持角色行锁删角却没有删到，整笔回滚 player=" + Long.toUnsignedString(playerId));
+        }
+        return RoleRemovalStatus.REMOVED;
+    }
+
+    /** 账号名下已删、但各服务的数据还没清完的角色号（待清名单，见 {@link #removeRoleForDeletion}）。 */
+    public List<Long> listUnsettledRemovals(String account) {
+        return mapper.selectRoleRemovals(account);
     }
 
     /**
-     * 收尾注销：锁账号行，确认处于 {@code DELETING(2)} 且名下已无任何角色，写入只含账号 SHA-256 摘要的回执，
-     * 并删除 {@code account} 与 {@code account_channel_identity} 行。账号已不在则幂等返回 {@code done=true}。
+     * 待清名单里账号没在注销的角色号，最老的在前。运维摘孤儿角色也走 {@link #removeRoleForDeletion}，账号却照旧在用，
+     * 注销执行器按账号认领轮不到它们，要单独取。
+     */
+    public List<Long> listRemovalsOutsideDeletion(int limit) {
+        return mapper.selectRoleRemovalsOutsideDeletion(limit);
+    }
+
+    /** 这名已删角色在各服务的数据都清完了：从待清名单里去掉。重复调用无害。 */
+    public void settleRemoval(long playerId) {
+        mapper.deleteRoleRemoval(playerId);
+    }
+
+    /**
+     * 注销积压的读数。
+     *
+     * @param overdueAccounts    冷静期满了很久还没删完的账号数，数到 1 万为止
+     * @param oldestRemovalAgeMs 待清名单里最老一条等了多久（毫秒）；名单是空的为 0
+     */
+    public record DeletionBacklog(long overdueAccounts, long oldestRemovalAgeMs) {
+    }
+
+    /** 数一次注销积压；{@code overdueAfter} = 冷静期满多久还没删完才算逾期。 */
+    public DeletionBacklog readDeletionBacklog(Duration overdueAfter) {
+        long now = clockMs.getAsLong();
+        Long oldestStart = mapper.selectOldestRoleRemovalStart();
+        return new DeletionBacklog(mapper.countDeletionsDueBefore(now - overdueAfter.toMillis()),
+                oldestStart == null ? 0L : Math.max(0L, now - oldestStart));
+    }
+
+    /**
+     * 收尾注销：锁账号行，确认处于 {@code DELETING(2)}、名下已无任何角色且待清名单为空，写入只含账号 SHA-256 摘要的回执，
+     * 并删除 {@code account}、{@code account_channel_identity}（open_id）与 {@code account_role_tradable_quota} 行。
+     * 账号已不在则幂等返回 {@code done=true}。
      */
     @Transactional
     public FinishDeletionOutcome finishAccountDeletion(String account) {
@@ -429,7 +499,9 @@ public class PlayerStore {
         if (locked.deletionState() != AccountLifecycle.DELETION_DELETING) {
             throw new IllegalStateException("账号不在 DELETING 状态，拒绝收尾: state=" + locked.deletionState());
         }
+        // 先数角色、后数名单：删角在同一次提交里「角色少一名、名单多一行」，这个次序夹在中间也至少数到一边；反过来会两边都数不到。
         int remaining = mapper.countByAccount(account);
+        remaining += mapper.selectRoleRemovals(account).size();
         if (remaining > 0) {
             return new FinishDeletionOutcome(false, remaining);
         }
@@ -526,19 +598,19 @@ public class PlayerStore {
     }
 
     /** 外层运维事务也必须在自身首个P锁之前调用；只使用与Mapper同一Spring绑定连接。 */
-    public void lockRoutes(Collection<Long> players,List<Integer> extraZones){
+    public void lockRoutes(Collection<Long> players){
         if(transactions==null)return; // 明确无数据库的Mapper单测构造器，不是生产失败回退。
         if(routeSource==null||!TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("玩家写入缺少同库路由事务");
         var connection=org.springframework.jdbc.datasource.DataSourceUtils.getConnection(routeSource);
         try{
             int timeout=3;Object resource=TransactionSynchronizationManager.getResource(routeSource);
             if(resource instanceof org.springframework.jdbc.datasource.ConnectionHolder holder&&holder.hasTimeout())timeout=Math.max(1,Math.min(timeout,holder.getTimeToLiveInSeconds()));
-            com.game.common.player.PlayerRouteAuthority.lock(connection,players,extraZones,timeout);
+            com.game.common.player.PlayerRouteAuthority.lock(connection,players,timeout);
         }
-        catch(java.sql.SQLException failure){if(failure instanceof java.sql.SQLTimeoutException||failure.getErrorCode()==1205)throw new QueryTimeoutException("玩家SQL路由围栏预算耗尽",failure);throw new IllegalStateException("玩家SQL路由围栏拒绝提交",failure);}
+        catch(java.sql.SQLException failure){if(failure instanceof java.sql.SQLTimeoutException||failure.getErrorCode()==1205)throw new QueryTimeoutException("锁玩家行的预算耗尽",failure);throw new IllegalStateException("玩家写事务被拒绝：全局写闸已关或归属区损坏",failure);}
         finally{org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(connection,routeSource);}
     }
-    private OwnerState lockedOwner(long player){lockRoutes(List.of(player),List.of());return mapper.selectOwnerForUpdate(player);}
+    private OwnerState lockedOwner(long player){lockRoutes(List.of(player));return mapper.selectOwnerForUpdate(player);}
 
     public enum CreateResult {
         CREATED,
@@ -553,7 +625,7 @@ public class PlayerStore {
      */
     @Transactional
     public CreateResult createPlayer(PlayerRow row) {
-        lockRoutes(List.of(row.getPlayerId()), List.of(row.getZoneId()));
+        lockRoutes(List.of(row.getPlayerId()));
         long now = clockMs.getAsLong();
         row.setCreatedAt(now);
         row.setUpdatedAt(now);
@@ -598,7 +670,10 @@ public class PlayerStore {
         TIMED_OUT
     }
 
-    /** {@link #renamePlayer} 的权威结果（仅 OK 带最终展示名与时间戳；COOLDOWN 带 nextAllowedMs）。 */
+    /**
+     * {@link #renamePlayer} 的权威结果。OK 与 SAME_NAME 带库里的展示名、改名时刻与下次可改时刻；COOLDOWN 带 nextAllowedMs。
+     * 调用方重发一次没收到结局的改名时，SAME_NAME 就是「上一次其实已经提交」，按它带回的值收尾。
+     */
     public record RenameOutcome(RenameStatus status, String name, long renamedMs, long nextAllowedMs) {
     }
 
@@ -641,16 +716,15 @@ public class PlayerStore {
         }
         String newKey = nameKey(newName);
         String oldKey = row.getName() == null ? "" : nameKey(row.getName());
+        // 从上一次改名算起的下次可改时刻；没改过名或没有冷却为 0
+        long cooldownEndsMs = cooldownMs == 0 || row.getRenamedMs() <= 0 ? 0L
+                : row.getRenamedMs() > Long.MAX_VALUE - cooldownMs ? Long.MAX_VALUE : row.getRenamedMs() + cooldownMs;
         if (newKey.equals(oldKey)) {
-            return new RenameOutcome(RenameStatus.SAME_NAME, "", 0, 0);
+            return new RenameOutcome(RenameStatus.SAME_NAME, row.getName(), row.getRenamedMs(), cooldownEndsMs);
         }
         long now = clockMs.getAsLong();
-        if (cooldownMs > 0 && row.getRenamedMs() > 0) {
-            long nextAllowed = row.getRenamedMs() > Long.MAX_VALUE - cooldownMs
-                    ? Long.MAX_VALUE : row.getRenamedMs() + cooldownMs;
-            if (now < nextAllowed) {
-                return new RenameOutcome(RenameStatus.COOLDOWN, "", row.getRenamedMs(), nextAllowed);
-            }
+        if (now < cooldownEndsMs) {
+            return new RenameOutcome(RenameStatus.COOLDOWN, "", row.getRenamedMs(), cooldownEndsMs);
         }
         NameHoldRow hold = mapper.selectNameHoldForUpdate(newKey);
         if (hold != null) {
@@ -757,7 +831,7 @@ public class PlayerStore {
         if (nameCandidates.isEmpty()) {
             throw new IllegalArgumentException("至少要有一个候选名");
         }
-        lockRoutes(List.of(row.getPlayerId()), List.of(row.getZoneId()));
+        lockRoutes(List.of(row.getPlayerId()));
         if (mapper.lockAccount(row.getAccount()) == null) {
             return new CreateOutcome(CreateStatus.ACCOUNT_MISSING, List.of());
         }
@@ -856,16 +930,18 @@ public class PlayerStore {
     private static boolean validFinal(FinalSaveRow row) {
         try {
             requireSource(row.sourceInstance());
+            PlayerRow snapshot=snapshotOf(row);
+            if(row.payloadDigest()==null) return false;
+            // 应用过的行不再带存档字节，认重只凭摘要
+            if("APPLIED".equals(row.status())) return true;
             byte[] bytes=row.data();
-            if(bytes==null || row.payloadDigest()==null || !java.security.MessageDigest.isEqual(
-                    row.payloadDigest(),finalSaveDigest(snapshotOf(row),bytes))) return false;
+            if(bytes==null || !java.security.MessageDigest.isEqual(row.payloadDigest(),finalSaveDigest(snapshot,bytes))) return false;
             PlayerState.parseFrom(bytes);return true;
         } catch(IllegalArgumentException|InvalidProtocolBufferException error){return false;}
     }
-    private static boolean sameFinal(FinalSaveRow old,PlayerRow row,byte[] bytes,byte[] digest,String source) {
+    private static boolean sameFinal(FinalSaveRow old,PlayerRow row,byte[] digest,String source) {
         return validFinal(old) && old.sourceInstance().equals(source)
                 && java.security.MessageDigest.isEqual(old.payloadDigest(),digest)
-                && java.util.Arrays.equals(old.data(),bytes)
                 && old.level()==row.getLevel() && old.sceneConfigId()==Integer.toUnsignedLong(row.getSceneConfigId())
                 && Double.doubleToRawLongBits(old.posX())==Double.doubleToRawLongBits(row.getPosX())
                 && Double.doubleToRawLongBits(old.posY())==Double.doubleToRawLongBits(row.getPosY())
@@ -897,7 +973,9 @@ public class PlayerStore {
                     || !expectedAccount.equals(row.getAccount())) return Optional.empty();
             FinalSaveRow admission = mapper.selectFinalSave(playerId, expectedEpoch);
             if (admission == null) {
-                if (mapper.insertFinalAdmissionOriginal(playerId, expectedEpoch, source, originalBytes, clockMs.getAsLong()) != 1)
+                long now = clockMs.getAsLong();
+                if (mapper.insertFinalAdmissionOriginal(playerId, expectedEpoch, WorkShard.shardOf(playerId), source, originalBytes,
+                        now, receiptReviewAt(now)) != 1)
                     throw new IllegalStateException("完整场景准入未写入唯一行");
             } else if (!"OPEN".equals(admission.status()) || admission.protocolVersion() != 1 || admission.saveSeq() != 1
                     || !source.equals(admission.sourceInstance())
@@ -917,7 +995,8 @@ public class PlayerStore {
                     || mapper.selectBlockingFinalEpoch(playerId)!=null) return Optional.empty();
             FinalSaveRow admission=mapper.selectFinalSave(playerId,expectedEpoch);
             if(admission==null) {
-                if(mapper.insertFinalAdmission(playerId,expectedEpoch,source,clockMs.getAsLong())!=1)
+                long now=clockMs.getAsLong();
+                if(mapper.insertFinalAdmission(playerId,expectedEpoch,WorkShard.shardOf(playerId),source,now,receiptReviewAt(now))!=1)
                     throw new IllegalStateException("加载准入没有写入唯一行");
             } else if(!"OPEN".equals(admission.status()) || admission.protocolVersion()!=1
                     || !admission.sourceInstance().equals(source)) return Optional.empty();
@@ -928,6 +1007,10 @@ public class PlayerStore {
 
     /** TX1：只写完整意图，不碰 player_state。应答不明时必须以原key/digest/source重查或重投。 */
     public FinalSaveReceipt registerFinalSave(PlayerRow row,byte[] stateBytes,String source,Duration timeout) {
+        return registerFinalSave(row,stateBytes,List.of(),source,timeout);
+    }
+    /** 同上，并把 {@code audit} 写进审计发件箱：只在首次登记的那一笔事务里写，重放认回原登记时不再写。 */
+    public FinalSaveReceipt registerFinalSave(PlayerRow row,byte[] stateBytes,List<AuditOutboxEntry> audit,String source,Duration timeout) {
         independentFinalTransaction();requireSource(source);PlayerRow frozen=finalScalars(row);
         byte[] bytes=Objects.requireNonNull(stateBytes,"stateBytes").clone();byte[] digest=finalSaveDigest(frozen,bytes);
         try{PlayerState.parseFrom(bytes);}catch(InvalidProtocolBufferException error){throw new IllegalArgumentException("最终玩法快照损坏",error);}
@@ -940,7 +1023,7 @@ public class PlayerStore {
             if(old!=null && !"OPEN".equals(old.status())) {
                 if(!"PENDING".equals(old.status()) && !"APPLIED".equals(old.status()))
                     return receipt(FinalSaveStatus.CONFLICT,old);
-                if(!sameFinal(old,frozen,bytes,digest,source)) return receipt(FinalSaveStatus.CONFLICT,old);
+                if(!sameFinal(old,frozen,digest,source)) return receipt(FinalSaveStatus.CONFLICT,old);
                 if("PENDING".equals(old.status()) && (owner.ownerEpoch()!=frozen.getOwnerEpoch() || owner.released()))
                     return receipt(FinalSaveStatus.CONFLICT,old);
                 return receipt("APPLIED".equals(old.status())?FinalSaveStatus.APPLIED:FinalSaveStatus.ACCEPTED,old);
@@ -951,9 +1034,10 @@ public class PlayerStore {
                     (old.protocolVersion()!=1 || old.saveSeq()!=1 || !old.sourceInstance().equals(source)))
                 return receipt(FinalSaveStatus.CONFLICT,frozen.getPlayerId(),frozen.getOwnerEpoch(),source,digest);
             long now=clockMs.getAsLong();
-            int changed=old==null?mapper.insertFinalSave(frozen,bytes,digest,source,now)
+            int changed=old==null?mapper.insertFinalSave(frozen,WorkShard.shardOf(frozen.getPlayerId()),bytes,digest,source,now)
                     :mapper.registerOpenFinalSave(frozen,bytes,digest,source,now);
             if(changed!=1) throw new IllegalStateException("最终意图未写入唯一行");
+            insertAudit(audit,now);
             return receipt(FinalSaveStatus.ACCEPTED,frozen.getPlayerId(),frozen.getOwnerEpoch(),source,digest);
         },receipt(FinalSaveStatus.TIMED_OUT,frozen.getPlayerId(),frozen.getOwnerEpoch(),source,digest));
     }
@@ -969,7 +1053,7 @@ public class PlayerStore {
         PlayerRow frozen=snapshotOf(row);long now=clockMs.getAsLong();frozen.setUpdatedAt(now);
         if(mapper.updateStateAndRelease(frozen)!=1) throw new IllegalStateException("最终应用围栏未改到唯一行");
         mapper.upsertState(playerId,row.data(),epoch,now);
-        if(mapper.markFinalApplied(playerId,epoch,row.payloadDigest(),now)!=1)
+        if(mapper.markFinalApplied(playerId,epoch,row.payloadDigest(),now,receiptReviewAt(now))!=1)
             throw new IllegalStateException("最终应用收据未改到唯一行");
         return receipt(FinalSaveStatus.APPLIED,row);
     }
@@ -987,32 +1071,40 @@ public class PlayerStore {
                     "PENDING".equals(row.status())?FinalSaveStatus.ACCEPTED:FinalSaveStatus.CONFLICT):FinalSaveStatus.CONFLICT,row);
         },receipt(FinalSaveStatus.TIMED_OUT,playerId,epoch,"",null));
     }
-    public List<FinalSaveKey> dueFinalSaves(long now,int limit) {
+    /** 一片（{@link WorkShard#shardOf}）里到点的待办。各场景分片看，不会都去抢全服最早的那几行。 */
+    public List<FinalSaveKey> dueFinalSaves(int shard,long now,int limit) {
         if(limit<1 || limit>32) throw new IllegalArgumentException("最终补偿批次必须在1..32");
-        return withinDeadline(Duration.ofSeconds(2),()->List.copyOf(mapper.selectDueFinalSaves(now,limit)),List.of());
+        return withinDeadline(Duration.ofSeconds(2),()->List.copyOf(mapper.selectDueFinalSaves(shard,now,limit)),List.of());
     }
     public void postponeFinalSave(long playerId,long epoch,long next,String code,Duration timeout) {
         if(code==null || !code.matches("[a-z_]{1,32}")) throw new IllegalArgumentException("非法最终补偿结果分类");
         withinDeadline(timeout,()->{lockedOwner(playerId);mapper.selectFinalSave(playerId,epoch);
             mapper.postponeFinalSave(playerId,epoch,next,code);return true;},false);
     }
-    /** 只回收保留期外且已有新E的OPEN/APPLIED；当前E认重收据、所有PENDING永不删除。 */
-    public int cleanRetiredFinalSaves(long cutoff,int limit,Duration timeout) {
+    private static long receiptReviewAt(long now) {
+        return now+FINAL_RECEIPT_RETENTION.toMillis();
+    }
+    /**
+     * 回收一片里保留期满的 OPEN / APPLIED：已有新 E（或角色已删）才删；仍是当前 E 的认重收据再留一个周期；PENDING 永不删除。
+     * 一行一笔事务，不同时锁住多名玩家；哪一行超时就停在哪，下轮接着看。
+     */
+    public int cleanRetiredFinalSaves(int shard,long now,int limit,Duration timeout) {
         if(limit<1 || limit>32)throw new IllegalArgumentException("最终收据清理批次必须在1..32");
         independentFinalTransaction();
-        return withinDeadline(timeout,()->{
-            var candidates=new ArrayList<FinalSaveKey>();
-            for(String state:List.of("OPEN","APPLIED"))candidates.addAll(mapper.selectRetiredFinalKeys(state,cutoff,limit));
-            if(!candidates.isEmpty())lockRoutes(candidates.stream().map(FinalSaveKey::playerId).distinct().toList(),List.of());
-            int removed=0;
-                for(var key:candidates) {
-                    if(removed>=limit)break;
-                    OwnerState owner=lockedOwner(key.playerId());
-                    if(owner!=null && owner.ownerEpoch()>key.ownerEpoch())
-                        removed+=mapper.deleteRetiredFinal(key.playerId(),key.ownerEpoch(),cutoff);
-                }
-            return removed;
-        },0);
+        List<FinalSaveKey> expired=withinDeadline(timeout,()->mapper.selectExpiredFinalReceipts(shard,now,limit),List.of());
+        int removed=0;
+        for(var key:expired) {
+            int deleted=withinDeadline(timeout,()->{
+                OwnerState owner=lockedOwner(key.playerId());
+                if(owner==null || owner.ownerEpoch()>key.ownerEpoch())
+                    return mapper.deleteRetiredFinal(key.playerId(),key.ownerEpoch(),now);
+                mapper.keepFinalReceipt(key.playerId(),key.ownerEpoch(),now,receiptReviewAt(now));
+                return 0;
+            },-1);
+            if(deleted<0)break;
+            removed+=deleted;
+        }
+        return removed;
     }
     private boolean completePendingForOwner(long playerId,OwnerState owner) {
         // 这里只读取epoch键；损坏/未知状态同PENDING一起隔离，不能按TTL越过。
@@ -1038,7 +1130,7 @@ public class PlayerStore {
         }
 
         /**
-         * 带时限的夺权与历史恢复会返回：事务没赶在调用方截止之前完成，已回滚、什么也没改——没有夺权。
+         * 带时限的夺权会返回：事务没赶在调用方截止之前完成，已回滚、什么也没改——没有夺权。
          * 不带时限的重载永远不会得到它。
          */
         record TimedOut() implements ClaimResult {
@@ -1074,58 +1166,6 @@ public class PlayerStore {
         return withinDeadline(timeout, () -> claimInTransaction(playerId, expectedAccount, expectedRevision), new ClaimResult.TimedOut());
     }
 
-    /**
-     * 历史 SQL 恢复后的维护夺权；日常登录仍使用 {@link #claimOwnership}。旧仅E签名已关闭，必须使用双独立上界重载。
-     *
-     * <p>调用前必须关闭受影响玩家入口、停止旧写者与旧发号者，且审核上界须独立于被恢复的 SQL/备份保留，覆盖所有曾发出的
-     * 纪元（含交出生成的 E+1）。本方法不能证明上界来源，也不能撤销新围栏安装之前的僵尸写。缺少可靠上界时不得调用或猜 0。
-     *
-     * <p>自有事务锁住玩家后，只有已释放或租约严格过期才把纪元设为 {@code max(SQL 当前纪元, 审核上界)+1} 并持有。
-     * 双上界重载同时推进账号owner_revision；{@code player_state.data} 原字节与 {@code saved_epoch} 完全不变。
-     * 时限与提交结局不明语义沿用 {@link #withinDeadline}：异常不代表未提交，重投见 Held 不得认作自己的提交。
-     *
-     * @param auditedOldEpochUpperBound 独立审核的旧纪元上界，0 到 Long.MAX_VALUE-1；已知 0 与缺少上界不同
-     * @param timeout 正的 SQL 事务预算
-     * @throws IllegalArgumentException 上界超出可安全递增的 Java long 范围
-     * @throws IllegalStateException 外层事务存在、SQL 当前纪元无法安全递增或锁定后的 CAS 未改到唯一行
-     */
-    public ClaimResult recoverOwnershipAfterRestore(long playerId, long auditedOldEpochUpperBound, Duration timeout) {
-        throw new IllegalArgumentException("历史恢复必须同时提供独立审核的账号归属修订上界；仅E入口已封闭");
-    }
-    public ClaimResult recoverOwnershipAfterRestore(long playerId,long auditedOldEpochUpperBound,long auditedOwnerRevisionUpperBound,Duration timeout){
-        if (auditedOldEpochUpperBound < 0 || auditedOldEpochUpperBound == Long.MAX_VALUE) {
-            throw new IllegalArgumentException("审核旧纪元上界无法安全递增");
-        }
-        if(auditedOwnerRevisionUpperBound<0||auditedOwnerRevisionUpperBound==Long.MAX_VALUE)throw new IllegalArgumentException("独立审核账号修订上界无法安全递增");
-        if (TransactionSynchronizationManager.isActualTransactionActive()) {
-            throw new IllegalStateException("历史归属恢复不得加入外层事务");
-        }
-        timeoutSeconds(timeout);
-        Deadline pendingBudget = Deadline.after(Math.max(1, timeout.toMillis()));
-        return withinDeadline(timeout, () -> {
-            OwnerState owner = lockedOwner(playerId);
-            if (owner == null) return new ClaimResult.NotFound();
-            if (tradeLocked(playerId)) return new ClaimResult.Held(owner.ownerEpoch());
-            if (mapper.selectBlockingFinalEpoch(playerId) != null) return new ClaimResult.Held(owner.ownerEpoch());
-            long current = owner.ownerEpoch();
-            if (current < 0 || current == Long.MAX_VALUE) {
-                throw new IllegalStateException("SQL 当前归属纪元无法安全递增");
-            }
-            // 取锁可能等待；租约判断使用拿到锁之后的时刻，等于 now 保守地仍算持有。
-            long now = clockMs.getAsLong();
-            if (!owner.released() && owner.leaseUntil() >= now) return new ClaimResult.Held(current);
-            if (restoreHasPendingOriginals(playerId, pendingBudget)) return new ClaimResult.Held(current);
-            long next = Math.max(current, auditedOldEpochUpperBound) + 1;
-            PlayerRow original=mapper.selectById(playerId);
-            if(original==null||original.getOwnerRevision()<=0||original.getOwnerRevision()==Long.MAX_VALUE)throw new IllegalStateException("SQL账号修订无法安全恢复");
-            long nextRevision=Math.max(original.getOwnerRevision(),auditedOwnerRevisionUpperBound)+1;
-            if (mapper.recoverOwnerEpoch(playerId, current, original.getOwnerRevision(),nextRevision,next, now, now + OWNER_LEASE.toMillis()) != 1) {
-                throw new IllegalStateException("锁定后的历史归属恢复未改到唯一玩家行");
-            }
-            return new ClaimResult.Claimed(next);
-        }, new ClaimResult.TimedOut());
-    }
-
     /** 夺权事务的主体，必须在事务里调用。 */
     private ClaimResult claimInTransaction(long playerId) {
         return claimInTransaction(playerId, null, 0);
@@ -1135,22 +1175,6 @@ public class PlayerStore {
         Long listing = mapper.selectTradeListingId(playerId);
         if (listing == null || listing < 0) throw new IllegalStateException("玩家交易锁原件缺失或损坏");
         return listing != 0;
-    }
-
-    // 调用者已持路由/P；升账号修订前须保留并清结所有原合同，不能使旧同意/托管静默失权。
-    private boolean restoreHasPendingOriginals(long playerId, Deadline budget) {
-        if (routeSource == null || !TransactionSynchronizationManager.isActualTransactionActive())
-            throw new IllegalStateException("历史恢复缺少同库挂起域事务");
-        var connection=org.springframework.jdbc.datasource.DataSourceUtils.getConnection(routeSource);
-        try {
-            return RolePendingFence.blocked(connection,playerId,budget) || RolePendingFence.economicBlocked(connection,playerId,budget);
-        } catch(java.sql.SQLException failure) {
-            if(failure instanceof java.sql.SQLTimeoutException || failure.getErrorCode()==1205)
-                throw new QueryTimeoutException("历史恢复挂起域校验超时",failure);
-            throw new IllegalStateException("历史恢复无法确认旧合同已安全结清",failure);
-        } finally {
-            org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(connection,routeSource);
-        }
     }
 
     private ClaimResult claimInTransaction(long playerId, String expectedAccount, long expectedRevision) {
@@ -1209,6 +1233,12 @@ public class PlayerStore {
      */
     @Transactional
     public boolean saveStateHeld(PlayerRow row, PlayerState state) {
+        return saveStateHeld(row, state, List.of());
+    }
+
+    /** 同上，并把 {@code audit} 写进审计发件箱：与存档同一事务，被围栏拒绝就一行都不写。 */
+    @Transactional
+    public boolean saveStateHeld(PlayerRow row, PlayerState state, List<AuditOutboxEntry> audit) {
         OwnerState owner=lockedOwner(row.getPlayerId());
         if(owner==null || owner.ownerEpoch()!=row.getOwnerEpoch() || owner.released()
                 || mapper.selectBlockingFinalEpoch(row.getPlayerId())!=null) return false;
@@ -1217,7 +1247,15 @@ public class PlayerStore {
             return false;
         }
         mapper.upsertState(row.getPlayerId(), state.toByteArray(), row.getOwnerEpoch(), row.getUpdatedAt());
+        insertAudit(audit, row.getUpdatedAt());
         return true;
+    }
+
+    /** 在当前存档事务里写审计行；写不进去整笔回滚，由调用方重试整笔存档。 */
+    private void insertAudit(List<AuditOutboxEntry> audit, long now) {
+        for (int from = 0; from < audit.size(); from += AUDIT_INSERT_BATCH) {
+            mapper.insertAuditOutbox(audit.subList(from, Math.min(from + AUDIT_INSERT_BATCH, audit.size())), now);
+        }
     }
 
     /**
@@ -1274,8 +1312,10 @@ public class PlayerStore {
     /**
      * 写者续约：把仍由对应 epoch 持有的归属的租约延到现在 + {@link #OWNER_LEASE}。
      *
+     * <p>每 {@link #RENEW_BATCH} 人一笔事务。库慢、断线而没续成的那一批不算失去：记日志，下一轮再续，别的批照常续。
+     *
      * @param leases 同一玩家至多一项（一个写者对一个玩家只持有一个 epoch）
-     * @return 续不上的归属（epoch 已被夺走、已释放或玩家已不存在）：持有它们的内存实例必须丢弃
+     * @return 读到行、确认续不上的归属（epoch 已被夺走、已释放或玩家已不存在）：持有它们的内存实例必须丢弃
      * @throws IllegalArgumentException 同一玩家出现多次
      */
     public List<OwnerLease> renewOwnerLeases(Collection<OwnerLease> leases) {
@@ -1288,21 +1328,21 @@ public class PlayerStore {
         }
         List<OwnerLease> lost = new ArrayList<>();
         long until = clockMs.getAsLong() + OWNER_LEASE.toMillis();
-        if(transactions!=null&&TransactionSynchronizationManager.isActualTransactionActive()){
-            if(all.size()>com.game.common.player.PlayerRouteAuthority.MAX_PLAYERS)throw new IllegalArgumentException("外层事务续约必须在完整P集合上限内一次提交");
-            return all.isEmpty()?List.of():renewBatch(all,until);
-        }
         for (int from = 0; from < all.size(); from += RENEW_BATCH) {
             List<OwnerLease> batch = all.subList(from, Math.min(all.size(), from + RENEW_BATCH));
-            if(transactions==null)lost.addAll(renewBatch(batch,until));
-            else {
-                lost.addAll(withinDeadline(Duration.ofSeconds(3),()->renewBatch(batch,until),batch));
+            try {
+                List<OwnerLease> gone = transactions == null ? renewBatch(batch, until)
+                        : withinDeadline(Duration.ofSeconds(3), () -> renewBatch(batch, until), null);
+                if (gone == null) throw new QueryTimeoutException("owner lease renewal ran out of time");
+                lost.addAll(gone);
+            } catch (RuntimeException failure) {
+                log.warn("owner lease renewal failed, the next round retries: players={}", batch.size(), failure);
             }
         }
         return lost;
     }
     private List<OwnerLease> renewBatch(List<OwnerLease> batch,long until){
-        lockRoutes(batch.stream().map(OwnerLease::playerId).toList(),List.of());
+        lockRoutes(batch.stream().map(OwnerLease::playerId).toList());
         if(mapper.renewOwnerLeases(batch,until)>=batch.size())return List.of();
         Set<Long> held=new HashSet<>(mapper.selectStillHeld(batch));return batch.stream().filter(lease->!held.contains(lease.playerId())).toList();
     }
@@ -1403,6 +1443,12 @@ public class PlayerStore {
      */
     public HandOffResult handOffOwnership(PlayerRow frozen, PlayerState state, long leaseUntil, long requireLeaseAtLeast,
                                           Duration timeout, HandOffMode mode) {
+        return handOffOwnership(frozen, state, List.of(), leaseUntil, requireLeaseAtLeast, timeout, mode);
+    }
+
+    /** 同上，并把 {@code audit} 写进审计发件箱：交出提交才有，没提交的两种结果一行都不写。 */
+    public HandOffResult handOffOwnership(PlayerRow frozen, PlayerState state, List<AuditOutboxEntry> audit, long leaseUntil,
+                                          long requireLeaseAtLeast, Duration timeout, HandOffMode mode) {
         Objects.requireNonNull(mode, "mode");
         return transaction(timeout).execute(status -> {
             long playerId = frozen.getPlayerId();
@@ -1415,6 +1461,7 @@ public class PlayerStore {
             frozen.setUpdatedAt(now);
             if (mapper.updateStateAndHandOff(frozen, leaseUntil, requireLeaseAtLeast, mode.released) == 1) {
                 mapper.upsertState(playerId, state.toByteArray(), epoch, now);
+                insertAudit(audit, now);
                 Long next = mapper.selectOwnerEpoch(playerId);
                 if (next == null || next != epoch + 1) {
                     // 行锁保证同一事务里读到的是本次自增的值；读不到 / 对不上说明表被外部改坏，回滚、不当成交出

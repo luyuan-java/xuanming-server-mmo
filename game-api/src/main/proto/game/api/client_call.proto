@@ -19,6 +19,9 @@ message SessionContext {
   string account = 5;
   // 已绑定玩家；未进游戏（含进场失败、LeaveGame 之后）为 0。login 据此拒绝已在游戏里的会话再次 EnterGame / CreatePlayer。
   uint64 player_id = 6;
+  // 这条连接的来源环境：gate 验票通过时各算一次，会话存续期内不变，gate 自己不据此判断。只给服务端做风控比对（现在是 trade 的卖家信用，
+  // C++ jubaozhai-market.md §15.13），不下发给别的玩家，不进指标标签。
+  // client_ip：公网来源地址。IPv4 是完整地址；IPv6 只留前 64 位、后 64 位清零。隔着边缘代理时取代理看到的地址；看不到公网地址（本机联调）时为空。
   string client_ip = 7;
   // 这条连接握手时出示的 gate 票据里的持票者与目标 zone（批次 5.4，docs/porting/zone-travel-spec.md §5.7、§5.8）：gate 在验票通过时从
   // GateTokenPayload.player_id / target_zone_id 原样抄下、此后每次调用都带上；gate 只存不判。
@@ -35,6 +38,11 @@ message SessionContext {
   bytes ticket_account_digest = 11;
   // 会话发布轨道（等于所在 gate 的轨道，stable / canary；空串按 stable 算）。
   string release_track = 12;
+  // 客户端验票时自报的设备标识的摘要（SHA-256 前 16 字节的十六进制）；空 = 没报。改过的客户端能伪造它，只作风控信号，不作身份依据。
+  string client_device_digest = 13;
+  // 只在 gate 替客户端重发 EnterGame 时非 0：上一轮应答里 EnterGameWaiting.held_owner_epoch 的原值。客户端自己发来的请求恒为 0。
+  // login 据此知道客户端已经收到受理应答、正在等，这一轮只等这一个持有者：归属换过手（更新的一次进场先进去了）就不再等。
+  uint64 waited_owner_epoch = 14;
 }
 
 message ClientCall {
@@ -67,6 +75,7 @@ message SessionDirective {
     CloseSession close_session = 3;
     UnbindPlayer unbind_player = 4;
     RedirectToGate redirect_to_gate = 5;
+    EnterGameWaiting enter_game_waiting = 6;
   }
 }
 
@@ -107,6 +116,22 @@ message UnbindPlayer {
 message RedirectToGate {
   // 必填：scene-manager 的 RedirectToZoneResponse.redirect 原样带来（token_payload 不得解析后重新序列化）。
   ZoneRedirect redirect = 1;
+}
+
+// 进游戏已受理、还进不去：角色的数据归属仍在上一个写者手里（所在的 scene 刚死，要等它的租约到期；或它还没写回完），
+// 或者 scene-manager 正在重启、此刻连不上。
+// login 在 EnterGame 的成功应答（EnterGameResponse{player_id}，不设 error_message）里带上本指令：gate 照常把应答发给客户端，
+// 然后隔 retry_after_ms 把同一个 EnterGame 原样重发给 login（SessionContext.waited_owner_epoch = held_owner_epoch），直到
+// 等来 EnterScene / RedirectToGate，或失败、或超过 give_up_after_ms——后两种推 23 {3023}，与进场异步失败同形。
+// 重发的应答体不发给客户端；其间会话没有绑定玩家，断线或客户端再发登录域请求（离开、重进、换角）即不再等。
+// 不认识 6 号分支的旧 gate 读到 KIND_NOT_SET，不会重发、客户端要等满 60 s——与 RedirectToGate 一样，滚动升级先 gate、后 login。
+message EnterGameWaiting {
+  // 此刻的归属 epoch；0 = 角色还没进过游戏。
+  uint64 held_owner_epoch = 1;
+  // 隔多久重发（毫秒）；login 每次随机取，同一台 scene 上掉下来的人不会踩着同一个节拍。
+  uint32 retry_after_ms = 2;
+  // 从第一次收到本指令起最多等多久（毫秒），重发又收到本指令时不重新计。
+  uint32 give_up_after_ms = 3;
 }
 
 // gate 通知后端会话结束（断线或主动离开）。

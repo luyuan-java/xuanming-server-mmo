@@ -1,14 +1,19 @@
 package com.game.guild.asset;
 
 import com.game.api.asset.AssetRpc;
+import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
+import com.game.discovery.workshard.GaugeFreshness;
 import com.game.guild.asset.AssetOpCaller.Delivery;
 import com.game.guild.asset.AssetOpMetrics.ClaimResult;
 import com.game.guild.asset.AssetOpMetrics.LedgerReadResult;
+import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.asset.AssetOpMetrics.StoreOp;
 import com.game.guild.asset.GuildAssetStore.Claimed;
 import com.game.guild.asset.GuildAssetStore.FinalizeResult;
 import com.game.guild.asset.GuildAssetStore.Lost;
+import com.game.guild.asset.GuildAssetStore.OpKey;
+import com.game.guild.asset.GuildAssetStore.PendingGroup;
 import com.game.guild.asset.GuildAssetStore.Poisoned;
 import com.game.guild.asset.GuildAssetStore.RescheduleResult;
 import com.game.guild.asset.PersistedLedgerReader.Absent;
@@ -20,7 +25,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -30,6 +34,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,7 +50,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p><b>每个副本一个</b>：每 {@code reconcile-interval} 一次 Tick——ListDue（新行优先、老行补缺口）→ 主键 CAS 领取 → 处理 → 落库；
  * {@code min(workers, n)} 条专用 worker（{@code guild-asset-worker}）并发，<b>Tick 等本批全部结束才返回</b>，所以每副本同时在途的资产 RPC
- * ≤ workers；另每 30 s 刷新最老未决行年龄（{@code pending_oldest_age_seconds{stream}}）。
+ * ≤ workers；另每 30 s 刷新未决行的行数与最老年龄（按流、按 {@link AssetOpMetrics.PendingClass}）。
  *
  * <p><b>单行</b>（ProcessOne，reconcile.go:478-633）：截止已过 → 改发 Abort，否则按流的方向；流号非法 → 坏行，ALERT 重排、<b>绝不猜方向</b>。
  * 投递只拿 {@code op-budget − 700 ms}；没发出去（本地 NOT_HERE）且已试过 {@code ledger-read-min-attempts} 次 → 离线读已落盘账本（E8）。
@@ -54,10 +59,11 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>FINALIZE：{@link AssetOpDecisions#finalStatus}；算出 PENDING = bug，按 ALERT 重排、不写状态列；APPLIED_PARTIAL 打 ERROR 要求人工补偿；</li>
  *   <li>AWAIT_DURABLE：500 ms 后用同一请求再查；</li>
- *   <li>RETRY：指数退避 + <b>±20% 抖动</b>（E10：基线 {@code Loop.Rand} 从未赋值、生产不抖动；Java 按配表与代码注释的设计意图启用）；</li>
+ *   <li>RETRY：指数退避 + <b>±20% 抖动</b>（E10：基线 {@code Loop.Rand} 从未赋值、生产不抖动；Java 按配表与代码注释的设计意图启用）；
+ *       玩家确实离线、已试过几次的改走停放档（{@link AssetOpDecisions#shouldPark}），上线时由 {@link #wakePlayer} 立刻处理；</li>
  *   <li>ALERT（UNKNOWN / 结局翻转 / 坏流号）：{@code max-backoff} 后再来，永不终结，转人工 assetopfix；</li>
- *   <li>重排前 {@link AssetOpDecisions#carryPartialReason}：行上的 27007 是粘性的；没拿到 scene 答复（传输 / 定位故障、坏流号）的重排
- *       <b>不覆盖</b> last_outcome / last_reason / durable（E12，{@link GuildAssetStore#rescheduleWithoutAnswer}）；租约丢失只计数。</li>
+ *   <li>重排前 {@link AssetOpDecisions#carryPartialReason}：行上的 27007 是粘性的；没拿到 scene 答复（传输 / 定位故障）的落库记 RETRY，
+ *       last_outcome = UNKNOWN 只留给要人看的行（scene 答不知道、坏流号、毒行）；租约丢失只计数。</li>
  * </ul>
  *
  * <p><b>线程</b>：Tick 在单条调度线程 {@code guild-asset-reconcile} 上跑，worker 在专用池上阻塞等 Dubbo future 与 JDBC（上限即并发上限，与基线
@@ -70,7 +76,8 @@ public final class AssetOpLoop implements AssetOpProcessor {
 
     /** 循环节律与预算（基线 LoopConfig，reconcile.go:223-282；缺省与区间由 {@code GuildProperties.AssetOp} 校验）。 */
     public record Config(Duration interval, int batch, int workers, Duration lease, Duration opBudget, long baseBackoffMs,
-                         Duration maxBackoff, Duration poisonDelay, int ledgerReadMinAttempts) {
+                         Duration maxBackoff, Duration poisonDelay, int ledgerReadMinAttempts, int offlineAfterAttempts,
+                         Duration offlineBackoff) {
 
         public Config {
             Objects.requireNonNull(interval, "interval");
@@ -78,6 +85,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
             Objects.requireNonNull(opBudget, "opBudget");
             Objects.requireNonNull(maxBackoff, "maxBackoff");
             Objects.requireNonNull(poisonDelay, "poisonDelay");
+            Objects.requireNonNull(offlineBackoff, "offlineBackoff");
             // 同 LoopConfig.validate（reconcile.go:284-320）：一眼能看出的配置错，留到运行时才炸没有任何好处
             if (interval.isNegative() || interval.isZero()) {
                 throw new IllegalArgumentException("asset-op interval 必须为正: " + interval);
@@ -107,6 +115,11 @@ public final class AssetOpLoop implements AssetOpProcessor {
             if (ledgerReadMinAttempts < 1) {
                 throw new IllegalArgumentException("asset-op ledger-read-min-attempts 至少为 1: " + ledgerReadMinAttempts);
             }
+            // 比普通退避还勤就不叫停放
+            if (offlineAfterAttempts < 0 || offlineAfterAttempts > 0 && offlineBackoff.compareTo(maxBackoff) < 0) {
+                throw new IllegalArgumentException("asset-op offline parking is invalid (after_attempts=" + offlineAfterAttempts
+                        + " backoff=" + offlineBackoff + " max_backoff=" + maxBackoff + ")");
+            }
         }
 
         /** 投递分到的预算（op-budget − 700 ms）。 */
@@ -125,11 +138,14 @@ public final class AssetOpLoop implements AssetOpProcessor {
     private final Executor settle;
     private final RandomGenerator tokens;
     private final DoubleSupplier jitter;
+    /** 同时在处理的行数上限（= workers）：Tick 与落地唤醒共用，一波登录不会挤占 scene 的逻辑线程。 */
+    private final Semaphore inFlight;
 
     private final Object lifecycle = new Object();
     private volatile boolean running;
     private volatile com.game.common.workshard.WorkShard.Membership workShard;
     private volatile com.game.common.workshard.LoopLiveness liveness;
+    private volatile GaugeFreshness pendingAgeFreshness;
     /** 持 {@link #lifecycle}。 */
     private ScheduledExecutorService scheduler;
 
@@ -153,6 +169,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
         this.settle = Objects.requireNonNull(settle, "settle");
         this.tokens = Objects.requireNonNull(tokens, "tokens");
         this.jitter = Objects.requireNonNull(jitter, "jitter");
+        this.inFlight = new Semaphore(config.workers());
     }
 
     public Config config() {
@@ -173,6 +190,12 @@ public final class AssetOpLoop implements AssetOpProcessor {
     /** 挂载循环活性跟踪器（每轮兜底 + 停摆告警）。 */
     public AssetOpLoop withLiveness(com.game.common.workshard.LoopLiveness liveness) {
         this.liveness = liveness;
+        return this;
+    }
+
+    /** 挂载「最老未决年龄」的停更登记：读一直失败时，直接读它的告警要有人知道。 */
+    public AssetOpLoop withPendingAgeFreshness(GaugeFreshness freshness) {
+        this.pendingAgeFreshness = freshness;
         return this;
     }
 
@@ -201,10 +224,11 @@ public final class AssetOpLoop implements AssetOpProcessor {
                     GuildLimits.ASSET_PENDING_AGE_INTERVAL_MS, GuildLimits.ASSET_PENDING_AGE_INTERVAL_MS,
                     TimeUnit.MILLISECONDS);
         }
-        log.info("[AssetOp] 重投循环已启动 interval={} batch={} workers={} lease={} op_budget={} base_backoff={}ms max_backoff={} "
-                        + "poison_delay={} ledger_read={}（min_attempts={}）", config.interval(), config.batch(), config.workers(),
-                config.lease(), config.opBudget(), config.baseBackoffMs(), config.maxBackoff(), config.poisonDelay(),
-                ledger != null, config.ledgerReadMinAttempts());
+        log.info("[AssetOp] redelivery loop started interval={} batch={} workers={} lease={} op_budget={} base_backoff={}ms max_backoff={} "
+                        + "poison_delay={} ledger_read={} (min_attempts={}) offline_parking={} (after_attempts={})", config.interval(),
+                config.batch(), config.workers(), config.lease(), config.opBudget(), config.baseBackoffMs(), config.maxBackoff(),
+                config.poisonDelay(), ledger != null, config.ledgerReadMinAttempts(), config.offlineBackoff(),
+                config.offlineAfterAttempts());
     }
 
     /**
@@ -228,26 +252,61 @@ public final class AssetOpLoop implements AssetOpProcessor {
         s.shutdown();
         try {
             if (!s.awaitTermination(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                log.warn("[AssetOp] 重投循环 {} 内没有停完，中断调度线程", timeout);
+                log.warn("[AssetOp] redelivery loop did not stop within {}, interrupting its scheduler thread", timeout);
                 s.shutdownNow();
             }
         } catch (InterruptedException e) {
             s.shutdownNow();
             Thread.currentThread().interrupt();
         }
-        log.info("[AssetOp] 重投循环已停止");
+        log.info("[AssetOp] redelivery loop stopped");
     }
 
     public boolean isRunning() {
         return running;
     }
 
-    /** L746：收到 scene 进场 {@code assetop:wake} 广播后立即触发一次到期重投扫描，缩短离线恢复首跳延迟。 */
-    public int wakePlayer(long playerId) {
-        if (!running || playerId == 0L) {
-            return 0;
+    /**
+     * 立刻重投一名玩家的全部未决行，返回处理了几行（Loop.WakePlayer）。他刚进场完成（{@code AssetOpWakeSubscriber}），停放中的行不必再等。
+     * 每行走与 Tick 相同的领取与处理，不改 next_attempt_ms，也没有新的状态迁移；逐行串行，本来就都落在同一个 scene 节点上。
+     *
+     * @param budget 总预算，只决定要不要开始下一行：剩余不够一整行就停，已开始的行不会被截断；没轮到的行照常等自己的退避
+     * @throws RuntimeException 列行失败
+     */
+    public int wakePlayer(long playerId, Deadline budget) {
+        long rowBudgetMs = config.opBudget().toMillis();
+        if (budget.remainingMillis() < rowBudgetMs) {
+            // 那样的唤醒永远领不到行，不报出来就会悄悄退化成「从不唤醒」
+            throw new IllegalArgumentException("wake budget is less than one op-budget " + config.opBudget());
         }
-        return tick();
+        List<OpKey> keys;
+        try {
+            keys = store.listPendingByPlayer(playerId, budget);
+        } catch (RuntimeException e) {
+            metrics.storeError(StoreOp.WAKE_LIST);
+            throw e;
+        }
+        int processed = 0;
+        for (OpKey key : keys) {
+            long spareMs = budget.remainingMillis() - rowBudgetMs;
+            if (!running || spareMs < 0) {
+                break;
+            }
+            try {
+                if (!inFlight.tryAcquire(spareMs, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            try {
+                processed += claimAndProcess(key) ? 1 : 0;
+            } finally {
+                inFlight.release();
+            }
+        }
+        return processed;
     }
 
     /** 每一轮各自兜底：某一轮炸掉只丢那一轮，循环继续（一个补偿循环静默停摆比单轮出错危险得多，reconcile.go:364-384）。 */
@@ -255,7 +314,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
         try {
             task.run();
         } catch (Throwable t) {
-            log.error("[AssetOp] {} 出错（本轮作废，循环继续）", what, t);
+            log.error("[AssetOp] {} failed, this round is dropped and the loop goes on", what, t);
         }
     }
 
@@ -268,25 +327,25 @@ public final class AssetOpLoop implements AssetOpProcessor {
         if (!running) {
             return 0;
         }
-        List<Long> ids;
+        List<OpKey> keys;
         try {
             var membership = this.workShard;
             var filter = membership == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
                     : membership.sqlFilter("guild_asset_op", "player_id");
             Deadline readDeadline = Deadline.after(GuildLimits.ASSET_STORE_READ_BUDGET_MS);
-            ids = filter.isAll()
+            keys = filter.isAll()
                     ? store.listDue(clockMs.getAsLong(), config.batch(), readDeadline)
                     : store.listDue(clockMs.getAsLong(), config.batch(), readDeadline, filter);
         } catch (RuntimeException e) {
             metrics.storeError(StoreOp.LIST);
-            log.error("[AssetOp] 列出到期行失败: {}", e.toString());
+            log.error("[AssetOp] listing due rows failed: {}", e.toString());
             return 0;
         }
-        if (ids.isEmpty()) {
+        if (keys.isEmpty()) {
             return 0;
         }
-        Queue<Long> queue = new ConcurrentLinkedQueue<>(ids);
-        int n = Math.min(config.workers(), ids.size());
+        Queue<OpKey> queue = new ConcurrentLinkedQueue<>(keys);
+        int n = Math.min(config.workers(), keys.size());
         CountDownLatch done = new CountDownLatch(n);
         AtomicInteger processed = new AtomicInteger();
         for (int i = 0; i < n; i++) {
@@ -312,25 +371,37 @@ public final class AssetOpLoop implements AssetOpProcessor {
     }
 
     /** 一条 worker 的主体：逐个领取并处理，直到队列空或循环停止。单行失败只记不抛（这一行靠 next_attempt_ms 再来）。 */
-    private void drain(Queue<Long> queue, AtomicInteger processed) {
-        Long opId;
-        while (running && (opId = queue.poll()) != null) {
-            Optional<AssetOp> op = claim(opId);
-            if (op.isEmpty()) {
-                continue;
-            }
+    private void drain(Queue<OpKey> queue, AtomicInteger processed) {
+        OpKey key;
+        while (running && (key = queue.poll()) != null) {
+            inFlight.acquireUninterruptibly();
             try {
-                processClaimed(op.get());
-            } catch (RuntimeException e) {
-                log.error("[AssetOp] 处理待办行失败 op_id={} stream={} seq={}", Long.toUnsignedString(opId), op.get().stream(),
-                        Long.toUnsignedString(op.get().seq()), e);
+                if (claimAndProcess(key)) {
+                    processed.incrementAndGet();
+                }
+            } finally {
+                inFlight.release();
             }
-            processed.incrementAndGet();
         }
     }
 
+    /** 领取并处理一行，返回是否领到。单行失败只记不抛。 */
+    private boolean claimAndProcess(OpKey key) {
+        Optional<AssetOp> op = claim(key);
+        if (op.isEmpty()) {
+            return false;
+        }
+        try {
+            processClaimed(op.get());
+        } catch (RuntimeException e) {
+            log.error("[AssetOp] failed to process pending row op_id={} stream={} seq={}", Long.toUnsignedString(key.opId()),
+                    op.get().stream(), Long.toUnsignedString(op.get().seq()), e);
+        }
+        return true;
+    }
+
     /** 领一行（claim，reconcile.go:445-476）。空 = 本轮不处理（被别人领走、已终结、毒行或出错）。 */
-    Optional<AssetOp> claim(long opId) {
+    Optional<AssetOp> claim(OpKey key) {
         long token = AssetOpDecisions.leaseToken(tokens);
         long nowMs = clockMs.getAsLong();
         long leaseUntilMs = nowMs + config.lease().toMillis();
@@ -338,11 +409,11 @@ public final class AssetOpLoop implements AssetOpProcessor {
         long poisonUntilMs = nowMs + config.poisonDelay().toMillis();
         GuildAssetStore.ClaimResult result;
         try {
-            result = store.claim(opId, nowMs, leaseUntilMs, poisonUntilMs, token,
+            result = store.claim(key, nowMs, leaseUntilMs, poisonUntilMs, token,
                     Deadline.after(GuildLimits.ASSET_STORE_CLAIM_BUDGET_MS));
         } catch (RuntimeException e) {
             metrics.storeError(StoreOp.CLAIM);
-            log.error("[AssetOp] 领取待办行失败 op_id={}: {}", Long.toUnsignedString(opId), e.toString());
+            log.error("[AssetOp] claiming a pending row failed op_id={}: {}", Long.toUnsignedString(key.opId()), e.toString());
             return Optional.empty();
         }
         return switch (result) {
@@ -358,7 +429,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
                 // 毒行：Store 已经把它推远了。这里只计数 + 报位置，人工去看
                 metrics.claim(ClaimResult.POISON);
                 metrics.storeError(StoreOp.DECODE);
-                log.error("[AssetOp] 待办行 payload 解不开，已推迟待人工处理 {}", poisoned.cause());
+                log.error("[AssetOp] pending row has an unreadable payload, postponed for manual handling: {}", poisoned.cause());
                 yield Optional.empty();
             }
         };
@@ -424,8 +495,8 @@ public final class AssetOpLoop implements AssetOpProcessor {
                 .thenCompose(d -> onSettle(op, () -> {
                     if (settleStartBy != Long.MAX_VALUE && System.nanoTime() - settleStartBy > 0) {
                         metrics.storeError(StoreOp.SETTLE_LATE);
-                        log.warn("[AssetOp] 同步落库排队太久、已来不及在请求截止前回包，本次不落库（行留在 PENDING，租约到期后由循环用同一 seq"
-                                + " 重投并推送） op_id={} stream={} seq={}", Long.toUnsignedString(op.opId()), op.stream(),
+                        log.warn("[AssetOp] settling waited too long to answer before the request deadline, nothing settled; the row stays PENDING and the loop"
+                                + " redelivers it with the same seq once the lease expires op_id={} stream={} seq={}", Long.toUnsignedString(op.opId()), op.stream(),
                                 Long.toUnsignedString(op.seq()));
                         return Processed.pending(null);
                     }
@@ -444,25 +515,26 @@ public final class AssetOpLoop implements AssetOpProcessor {
                 try {
                     out.complete(step.get());
                 } catch (Throwable t) {
-                    log.error("[AssetOp] 落库步骤出错 op_id={}", Long.toUnsignedString(op.opId()), t);
+                    log.error("[AssetOp] settling failed op_id={}", Long.toUnsignedString(op.opId()), t);
                     out.complete(Processed.pending(null));
                 }
             });
         } catch (RejectedExecutionException e) {
             metrics.storeError(StoreOp.SETTLE_REJECTED);
-            log.warn("[AssetOp] 落库执行器已满，本次不落库（行留在 PENDING，租约到期后由循环用同一 seq 重投） op_id={} stream={} seq={}",
+            log.warn("[AssetOp] settle executor is full, nothing settled; the row stays PENDING and the loop redelivers it with the same seq once"
+                            + " the lease expires op_id={} stream={} seq={}",
                     Long.toUnsignedString(op.opId()), op.stream(), Long.toUnsignedString(op.seq()));
             out.complete(Processed.pending(null));
         }
         return out;
     }
 
-    /** 流号非法 = 坏行：绝不猜方向（猜错就是把扣钱发成发钱），ALERT 重排；这一行从未到达 scene，不覆盖答复列（E12）。 */
+    /** 流号非法 = 坏行：绝不猜方向（猜错就是把扣钱发成发钱），记 UNKNOWN、ALERT 重排，等人处理。 */
     private Processed badStream(AssetOp op, long nowMs) {
         metrics.unknown(op.stream());
-        log.error("[AssetOp] 待办行的流号非法，无法决定投递方向 op_id={} stream={} seq={}", Long.toUnsignedString(op.opId()),
+        log.error("[AssetOp] pending row has an invalid stream, cannot tell debit from credit op_id={} stream={} seq={}", Long.toUnsignedString(op.opId()),
                 op.stream(), Long.toUnsignedString(op.seq()));
-        return rescheduleWithoutAnswer(op, alertNextMs(nowMs), nowMs, AssetOpAction.ALERT, null);
+        return rescheduleUnanswered(op, alertNextMs(nowMs), AssetOutcome.ASSET_OUTCOME_UNKNOWN, nowMs, AssetOpAction.ALERT);
     }
 
     /** 投递之后的全部收尾（阻塞：离线读账本、终结或重排）。 */
@@ -470,34 +542,42 @@ public final class AssetOpLoop implements AssetOpProcessor {
         Delivery d = tryPersistedLedger(op, delivery);
         // 离线分支若已替换为SQL结局无需再读；在线答复不论尝试次数、durable真假，都须独立核验同流/纪元/序号。
         if (d == delivery && d.answered()
-                && (d.result().outcome() == com.game.api.proto.AssetOutcome.ASSET_OUTCOME_APPLIED
-                        || d.result().outcome() == com.game.api.proto.AssetOutcome.ASSET_OUTCOME_REJECTED)) {
+                && (d.result().outcome() == AssetOutcome.ASSET_OUTCOME_APPLIED
+                        || d.result().outcome() == AssetOutcome.ASSET_OUTCOME_REJECTED)) {
             d = verifyPersistedCandidate(op, d.result());
         }
         if (d.noAnswer()) {
-            // 传输 / 定位故障：结局未知，按退避重投；不覆盖行上的答复列（E12）
+            // 传输 / 定位故障：结局未知，按退避重投。记成 UNKNOWN 的话，assetopfix 会把 scene 可能已应用、只是回包丢了的行当成反复答不知道
             long next = AssetOpDecisions.nextAttemptMs(nowMs, op.attempts(), config.baseBackoffMs(),
                     config.maxBackoff().toMillis(), jitter);
-            log.info("[AssetOp] 投递没拿到答复，退避重投 op_id={} stream={} seq={} attempts={}: {}",
+            log.info("[AssetOp] delivery got no answer, retrying with back-off op_id={} stream={} seq={} attempts={}: {}",
                     Long.toUnsignedString(op.opId()), op.stream(), Long.toUnsignedString(op.seq()),
                     Integer.toUnsignedString(op.attempts()), d.error().toString());
-            return rescheduleWithoutAnswer(op, next, nowMs, AssetOpAction.RETRY, null);
+            return rescheduleUnanswered(op, next, AssetOutcome.ASSET_OUTCOME_RETRY, nowMs, AssetOpAction.RETRY);
         }
         AssetOpResult res = d.result();
-        return switch (AssetOpDecisions.decide(res, d.error())) {
+        AssetOpAction action = AssetOpDecisions.decide(res, d.error());
+        if (action == AssetOpAction.RETRY && AssetOpDecisions.shouldPark(res, op.attempts(), config.offlineAfterAttempts())) {
+            action = AssetOpAction.OFFLINE;
+        }
+        return switch (action) {
             case FINALIZE -> finalizeOp(op, origin, rpc, res, nowMs);
             case AWAIT_DURABLE -> reschedule(op, nowMs + GuildLimits.ASSET_AWAIT_DURABLE_DELAY_MS, res, nowMs,
                     AssetOpAction.AWAIT_DURABLE);
             case RETRY -> reschedule(op, AssetOpDecisions.nextAttemptMs(nowMs, op.attempts(), config.baseBackoffMs(),
                     config.maxBackoff().toMillis(), jitter), res, nowMs, AssetOpAction.RETRY);
+            // 不指数增长：每次都是停放间隔 ±20%
+            case OFFLINE -> reschedule(op, AssetOpDecisions.nextAttemptMs(nowMs, 0, config.offlineBackoff().toMillis(),
+                    config.offlineBackoff().toMillis(), jitter), res, nowMs, AssetOpAction.OFFLINE);
             case ALERT -> {
                 if (d.error() != null && AssetOpDecisions.isOutcomeFlip(d.error())) {
                     // 翻转已由调用方计过 outcome_flip_total，这里只留日志证据
-                    log.error("[AssetOp] 结局翻转，不终结 op_id={} stream={} seq={}: {}", Long.toUnsignedString(op.opId()),
+                    log.error("[AssetOp] outcome flipped, not finalizing op_id={} stream={} seq={}: {}", Long.toUnsignedString(op.opId()),
                             op.stream(), Long.toUnsignedString(op.seq()), d.error().getMessage());
                 } else {
                     metrics.unknown(op.stream());
-                    log.error("[AssetOp] scene 回 UNKNOWN，不终结 op_id={} stream={} seq={} epoch={} reason={}",
+                    // assetopfix 的核对清单引用这一句，改字要一起改
+                    log.error("[AssetOp] Scene returned UNKNOWN; not finalizing op_id={} stream={} seq={} epoch={} reason={}",
                             Long.toUnsignedString(op.opId()), op.stream(), Long.toUnsignedString(op.seq()),
                             Long.toUnsignedString(op.streamEpoch()), Integer.toUnsignedString(res.reason()));
                 }
@@ -524,7 +604,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
             case Unreadable unreadable -> {
                 metrics.ledgerRead(LedgerReadResult.ERROR);
                 metrics.storeError(StoreOp.LEDGER_READ);
-                log.error("[AssetOp] 在线结局尚无可读SQL证明，保留原操作 op_id={} reason={}",
+                log.error("[AssetOp] outcome from the scene has no committed proof in SQL yet, the op stays op_id={} reason={}",
                         Long.toUnsignedString(op.opId()), unreadable.reason());
                 yield Delivery.answered(waiting);
             }
@@ -565,12 +645,12 @@ public final class AssetOpLoop implements AssetOpProcessor {
             case Unreadable unreadable -> {
                 metrics.ledgerRead(LedgerReadResult.ERROR);
                 metrics.storeError(StoreOp.LEDGER_READ);
-                log.error("[AssetOp] 读已落盘账本失败 op_id={}: {}", Long.toUnsignedString(op.opId()), unreadable.reason());
+                log.error("[AssetOp] reading the committed ledger failed op_id={}: {}", Long.toUnsignedString(op.opId()), unreadable.reason());
                 yield delivery;
             }
             case Finalized finalized -> {
                 metrics.ledgerRead(LedgerReadResult.FINALIZED);
-                log.info("[AssetOp] 离线读到已落盘结局，可终结 op_id={} stream={} seq={} outcome={} partial={}",
+                log.info("[AssetOp] committed ledger of an offline player holds the outcome, finalizing op_id={} stream={} seq={} outcome={} partial={}",
                         Long.toUnsignedString(op.opId()), op.stream(), Long.toUnsignedString(op.seq()),
                         finalized.result().outcome(), finalized.result().partial());
                 yield Delivery.answered(finalized.result());
@@ -586,16 +666,16 @@ public final class AssetOpLoop implements AssetOpProcessor {
         AssetOpStatus status = AssetOpDecisions.finalStatus(rpc, res, op);
         if (status == AssetOpStatus.PENDING) {
             metrics.unknown(op.stream());
-            log.error("[AssetOp] 终结分支算不出最终状态（bug）op_id={} stream={} seq={} outcome={}",
+            log.error("[AssetOp] no final status for this outcome (bug) op_id={} stream={} seq={} outcome={}",
                     Long.toUnsignedString(op.opId()), op.stream(), Long.toUnsignedString(op.seq()), res.outcome());
             return reschedule(op, alertNextMs(nowMs), res, nowMs, AssetOpAction.ALERT);
         }
         FinalizeResult result;
         try {
-            result = store.finalizeOp(op.opId(), status, res, clockMs.getAsLong(), origin, settleDeadline());
+            result = store.finalizeOp(new OpKey(op.opId(), op.playerId()), status, res, clockMs.getAsLong(), origin, settleDeadline());
         } catch (RuntimeException e) {
             metrics.storeError(StoreOp.FINALIZE);
-            log.error("[AssetOp] 终结失败 op_id={}（行仍 PENDING，下一轮用同一 seq 再投，scene 只读答复）: {}",
+            log.error("[AssetOp] finalizing failed op_id={}, the row stays PENDING and is sent again with the same seq: {}",
                     Long.toUnsignedString(op.opId()), e.toString());
             return Processed.pending(res);
         }
@@ -603,7 +683,7 @@ public final class AssetOpLoop implements AssetOpProcessor {
             metrics.finalized(op.stream(), status);
             if (status == AssetOpStatus.APPLIED_PARTIAL) {
                 // 部分发放不做对侧账，必须留下人工补偿线索
-                log.error("[AssetOp] 部分发放，已终结但不入对侧账，需人工补偿 op_id={} stream={} seq={} corr={}",
+                log.error("[AssetOp] partly granted: finalized without booking the other side, needs manual compensation op_id={} stream={} seq={} corr={}",
                         Long.toUnsignedString(op.opId()), op.stream(), Long.toUnsignedString(op.seq()),
                         Long.toUnsignedString(op.correlationId()));
             }
@@ -612,43 +692,31 @@ public final class AssetOpLoop implements AssetOpProcessor {
         return Processed.pending(res);
     }
 
-    /** 重排（带 scene 答复；reschedule，reconcile.go:594-611）。写库前过一道 27007 粘性；返回给调用方的仍是本次真实答复。 */
+    /** 重排（reschedule，reconcile.go:594-611）。写库前过一道 27007 粘性；返回给调用方的仍是本次真实答复。 */
     private Processed reschedule(AssetOp op, long nextAttemptMs, AssetOpResult res, long nowMs, AssetOpAction reason) {
         RescheduleResult result;
         try {
             result = store.reschedule(op, nextAttemptMs, AssetOpDecisions.carryPartialReason(op, res), nowMs, settleDeadline());
         } catch (RuntimeException e) {
             metrics.storeError(StoreOp.RESCHEDULE);
-            log.error("[AssetOp] 重排失败 op_id={}: {}", Long.toUnsignedString(op.opId()), e.toString());
+            log.error("[AssetOp] rescheduling failed op_id={}: {}", Long.toUnsignedString(op.opId()), e.toString());
             return Processed.pending(res);
         }
-        return afterReschedule(op, result, reason, res);
-    }
-
-    /** 重排（没有 scene 答复，E12）：只推进 attempts / next_attempt_ms、清租约。 */
-    private Processed rescheduleWithoutAnswer(AssetOp op, long nextAttemptMs, long nowMs, AssetOpAction reason,
-                                              AssetOpResult res) {
-        RescheduleResult result;
-        try {
-            result = store.rescheduleWithoutAnswer(op, nextAttemptMs, nowMs, settleDeadline());
-        } catch (RuntimeException e) {
-            metrics.storeError(StoreOp.RESCHEDULE);
-            log.error("[AssetOp] 重排失败 op_id={}: {}", Long.toUnsignedString(op.opId()), e.toString());
-            return Processed.pending(res);
-        }
-        return afterReschedule(op, result, reason, res);
-    }
-
-    private Processed afterReschedule(AssetOp op, RescheduleResult result, AssetOpAction reason, AssetOpResult res) {
         if (result == RescheduleResult.LEASE_LOST) {
             // 租约被别的副本接管：本次结果没写进去，但那一行已经有人管，既不是故障也无需重试；只有计数看得见它，所以一定要计
             metrics.rescheduleLost(op.stream());
-            log.info("[AssetOp] 租约已被接管，本次重排落空 op_id={} stream={} seq={}", Long.toUnsignedString(op.opId()),
+            log.info("[AssetOp] lease was taken over, nothing rescheduled op_id={} stream={} seq={}", Long.toUnsignedString(op.opId()),
                     op.stream(), Long.toUnsignedString(op.seq()));
         } else {
             metrics.rescheduled(op.stream(), reason);
         }
         return Processed.pending(res);
+    }
+
+    /** 没有答复的重排：stored 只是落库时记的结局，返回给调用方的仍是「没拿到答复」。 */
+    private Processed rescheduleUnanswered(AssetOp op, long nextAttemptMs, AssetOutcome stored, long nowMs, AssetOpAction reason) {
+        reschedule(op, nextAttemptMs, new AssetOpResult(stored, 0, false, false, false), nowMs, reason);
+        return Processed.pending(null);
     }
 
     private long alertNextMs(long nowMs) {
@@ -660,25 +728,29 @@ public final class AssetOpLoop implements AssetOpProcessor {
         return Deadline.after(GuildLimits.ASSET_SETTLE_BUDGET_MS);
     }
 
-    // ================================================================ 最老未决年龄
+    // ================================================================ 未决行按类
 
-    /** 刷新「最老未决行年龄」（refreshPendingAge，reconcile.go:669-694）：可观测性，不是正确性路径。 */
+    /** 刷新未决行按类的行数与最老年龄（refreshPendingAge + AuditOnce）：可观测性，不是正确性路径。读失败时读数留着上次的值。 */
     void refreshPendingAge() {
+        List<PendingGroup> groups;
+        try {
+            groups = store.pendingByClass(Deadline.after(GuildLimits.ASSET_STORE_READ_BUDGET_MS));
+        } catch (RuntimeException e) {
+            metrics.storeError(StoreOp.PENDING_AGE);
+            log.error("[AssetOp] counting pending rows by class failed: {}", e.toString());
+            return;
+        }
         long nowMs = clockMs.getAsLong();
         for (int stream : AssetOpMetrics.GUILD_STREAMS) {
-            OptionalLong created;
-            try {
-                created = store.oldestPendingCreatedMs(stream, Deadline.after(GuildLimits.ASSET_STORE_READ_BUDGET_MS));
-            } catch (RuntimeException e) {
-                metrics.storeError(StoreOp.PENDING_AGE);
-                log.error("[AssetOp] 读最老未决行失败 stream={}: {}", stream, e.toString());
-                continue;
+            for (PendingClass pendingClass : PendingClass.values()) {
+                // 没回的组合是 0 行：清空了的那一类不能停在旧值上
+                PendingGroup group = groups.stream().filter(g -> g.stream() == stream && g.pendingClass() == pendingClass)
+                        .findFirst().orElse(new PendingGroup(stream, pendingClass, 0, nowMs));
+                metrics.pending(stream, pendingClass, group.rows(), Math.max(0, nowMs - group.oldestCreatedMs()) / 1000.0);
             }
-            double age = 0;
-            if (created.isPresent() && Long.compareUnsigned(nowMs, created.getAsLong()) > 0) {
-                age = (nowMs - created.getAsLong()) / 1000.0;
-            }
-            metrics.pendingOldestAge(stream, age);
+        }
+        if (pendingAgeFreshness != null) {
+            pendingAgeFreshness.refreshed();
         }
     }
 }

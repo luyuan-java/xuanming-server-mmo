@@ -1,187 +1,123 @@
 package com.game.match.global;
 
-import com.game.common.workshard.WorkShard;
-import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
+import com.game.match.ranked.PlayModeCatalog;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.ToIntFunction;
 
 /**
- * 全服匹配热池拆分（对齐主仓 2026-11-12「全服匹配热池拆分」：{@code poolowner/segments} 与 {@code poolgroup/passes}）：
- * <ul>
- *   <li>按模板配置子池数 {@code 1..64}（默认 1 不拆）与子池合并时长（须严格小于跨机房等待阈值），越界启动期即拒绝；不进全局策略指纹。</li>
- *   <li>每个热池模板拆成三类职责段：{@link Role#LOCAL_PREFERRED}（按首选机房 × 子池）、{@link Role#CROSS_REGION}（按跨机房）、
- *       {@link Role#FALLBACK}（未拆/全池兜底），由 {@link WorkShard.Membership} 统一做 HRW 归属分配。</li>
- *   <li>提交点票行已被其他副本认领归类为正常竞争 {@link ClaimStaleException}，不计为结局未知。</li>
- * </ul>
+ * 一条撮合队列拆成哪几段、每段读哪些票、一轮从哪一段读起，规则同 Go {@code match/internal/poolowner}。段按编号分给各副本
+ * （{@link com.game.common.workshard.WorkShard.Membership#owns}），成员表为空时每个副本都做全部，互斥只靠提交点。
  */
-public final class PoolSegmentPlanner {
+final class PoolSegmentPlanner {
 
-    public static final int MIN_SUBPOOLS = 1;
-    public static final int MAX_SUBPOOLS = 64;
+    /** 段的角色，也是指标标签。 */
+    enum Role {
+        /** 整条队列：人数档为 1，没有陌生人要等。 */
+        POOL,
+        /** 首选机房是它的人；拆了子池时只管等满合并时长的。 */
+        REGION,
+        /** 同一机房里再按入队时刻分出来的一份，只管还没等满合并时长的。 */
+        SUB,
+        /** 等满跨机房阈值的人，不分机房。 */
+        CROSS;
 
-    /** 撮合段角色（用于低基数指标 role 标签，绝不放模板号或机房号）。 */
-    public enum Role {
-        LOCAL_PREFERRED,
-        CROSS_REGION,
-        FALLBACK;
-
-        public String label() {
+        String label() {
             return name().toLowerCase(Locale.ROOT);
         }
     }
 
-    /** 撮合轮三阶段选择：本区子池 -> 超合并阈值跨子池本区 -> 超跨区阈值全区。 */
-    public enum PassPhase {
-        LOCAL_SUBPOOL,
-        LOCAL_MERGED,
-        CROSS_REGION
+    /** 入队时刻的范围（不含 afterMs、含 untilMs）；0 = 这一头不限。 */
+    record Window(long afterMs, long untilMs) {
     }
 
-    /** 提交点票行复核失败哨兵：归类为多副本正常竞争（对齐主仓 {@code ErrClaimStale}），不当成结局未知。 */
-    public static final class ClaimStaleException extends RuntimeException {
-        public ClaimStaleException(String message) {
-            super(message);
+    /**
+     * @param region   只有 REGION / SUB 非 0
+     * @param subPools 这条队列每个机房拆成几份（1 = 不拆）
+     * @param sub      SUB 是第几份
+     */
+    record Segment(PlayModeCatalog.Pool pool, Role role, int region, int subPools, int sub) {
+
+        /** 归属按它算，所有副本必须一致。 */
+        String key() {
+            String key = "pool:" + pool.mode() + ":" + Integer.toUnsignedString(pool.configId()) + ":" + pool.players();
+            return switch (role) {
+                case POOL -> key;
+                case REGION -> key + ":region:" + Integer.toUnsignedString(region);
+                case SUB -> key + ":region:" + Integer.toUnsignedString(region) + ":sub:" + sub;
+                case CROSS -> key + ":cross";
+            };
+        }
+
+        /** 这一段此刻读哪段入队时刻；时钟还没走过阈值时是 null，这一轮跳过。 */
+        Window window(long now, long mergeMs, long crossMs) {
+            return switch (role) {
+                case POOL -> new Window(0, 0);
+                case REGION -> subPools <= 1 ? new Window(0, 0) : now <= mergeMs ? null : new Window(0, now - mergeMs);
+                case SUB -> new Window(Math.max(0, now - mergeMs), 0);
+                case CROSS -> now <= crossMs ? null : new Window(0, now - crossMs);
+            };
+        }
+
+        PoolGrouping.Passes passes() {
+            return switch (role) {
+                case POOL -> PoolGrouping.Passes.BOTH;
+                case REGION, SUB -> PoolGrouping.Passes.LOCAL;
+                case CROSS -> PoolGrouping.Passes.CROSS;
+            };
         }
     }
 
-    /** 单个热池模板的拆分配置（越界拒启，不进全局策略指纹）。 */
-    public record TemplateSplitConfig(int mode, int configId, int teamSize, int subpoolCount, int mergeWaitSeconds) {
-        public TemplateSplitConfig {
-            if (subpoolCount < MIN_SUBPOOLS || subpoolCount > MAX_SUBPOOLS) {
-                throw new IllegalArgumentException("热池子池数越界(须 1..64): " + subpoolCount);
+    private PoolSegmentPlanner() {
+    }
+
+    /** @param regions 有战斗节点的机房；次序与重复都不影响结果 */
+    static List<Segment> segments(List<PlayModeCatalog.Pool> pools, Collection<Integer> regions, ToIntFunction<PlayModeCatalog.Pool> subPools) {
+        List<Integer> sorted = regions.stream().filter(region -> region != 0).distinct().sorted(Integer::compareUnsigned).toList();
+        List<Segment> segments = new ArrayList<>();
+        for (PlayModeCatalog.Pool pool : pools) {
+            if (pool.players() == 1) {
+                segments.add(new Segment(pool, Role.POOL, 0, 1, 0));
+                continue;
             }
-            if (mergeWaitSeconds < 0) {
-                throw new IllegalArgumentException("子池合并时长不能为负: " + mergeWaitSeconds);
-            }
-        }
-
-        /** 启动期校验：合并时长必须严格小于跨机房等待阈值（crossRegionWaitSeconds）。 */
-        public void validateAgainstCrossRegionWait(int crossRegionWaitSeconds) {
-            if (subpoolCount > 1 && mergeWaitSeconds >= crossRegionWaitSeconds) {
-                throw new IllegalArgumentException("热池合并时长(" + mergeWaitSeconds
-                        + "s)必须严格小于跨机房等待阈值(" + crossRegionWaitSeconds + "s)");
-            }
-        }
-    }
-
-    /** 一个可被 HRW 分配给某个副本负责的撮合段。 */
-    public record Segment(int mode, int configId, int teamSize, int region,
-                          int subpoolCount, int subpoolIndex, Role role) {
-        /** 稳定 HRW 归属键。 */
-        public String ownershipKey() {
-            return "poolseg:" + role.label() + ":" + mode + ":" + configId + ":" + teamSize
-                    + ":r" + region + ":s" + subpoolIndex + "/" + subpoolCount;
-        }
-
-        /** 返回读页区间 SQL 片段（置于 LIMIT 之前）；未拆（subpoolCount <= 1 或非子池段）返回空串。 */
-        public String sqlSubpoolPredicate(String entityIdColumn) {
-            if (subpoolCount <= 1 || role != Role.LOCAL_PREFERRED) {
-                return "";
-            }
-            return "MOD(" + entityIdColumn + "," + subpoolCount + ")=" + subpoolIndex;
-        }
-    }
-
-    /** 为业务实体（玩家或整队）计算确定性子池号（0..subpoolCount-1）。 */
-    public static int subpoolOf(long entityId, int subpoolCount) {
-        if (subpoolCount < MIN_SUBPOOLS || subpoolCount > MAX_SUBPOOLS) {
-            throw new IllegalArgumentException("子池数越界: " + subpoolCount);
-        }
-        return subpoolCount == 1 ? 0 : (int) Long.remainderUnsigned(entityId, subpoolCount);
-    }
-
-    /** 枚举某模板在给定活跃机房列表上的全部撮合段（本区子池段 + 跨机房段 + 兜底段）。 */
-    public static List<Segment> enumerateSegments(TemplateSplitConfig cfg, List<Integer> activeRegions) {
-        Objects.requireNonNull(cfg, "cfg");
-        List<Segment> out = new ArrayList<>();
-        if (activeRegions != null) {
-            for (int region : activeRegions) {
-                if (cfg.subpoolCount() > 1) {
-                    for (int s = 0; s < cfg.subpoolCount(); s++) {
-                        out.add(new Segment(cfg.mode(), cfg.configId(), cfg.teamSize(), region,
-                                cfg.subpoolCount(), s, Role.LOCAL_PREFERRED));
-                    }
-                } else {
-                    out.add(new Segment(cfg.mode(), cfg.configId(), cfg.teamSize(), region,
-                            1, 0, Role.LOCAL_PREFERRED));
+            int count = subPools.applyAsInt(pool);
+            for (int region : sorted) {
+                segments.add(new Segment(pool, Role.REGION, region, count, 0));
+                for (int sub = 0; count > 1 && sub < count; sub++) {
+                    segments.add(new Segment(pool, Role.SUB, region, count, sub));
                 }
             }
+            segments.add(new Segment(pool, Role.CROSS, 0, count, 0));
         }
-        out.add(new Segment(cfg.mode(), cfg.configId(), cfg.teamSize(), 0, cfg.subpoolCount(), 0, Role.CROSS_REGION));
-        if (cfg.subpoolCount() > 1) {
-            out.add(new Segment(cfg.mode(), cfg.configId(), cfg.teamSize(), 0, 1, 0, Role.FALLBACK));
-        }
-        return List.copyOf(out);
+        return segments;
     }
 
-    /** 仅保留归属于本副本负责的段（空成员表保活全做，非成员如 canary 返回空）。 */
-    public static List<Segment> ownedSegments(List<Segment> all, WorkShard.Membership membership) {
-        if (membership == null) {
-            return all;
-        }
-        List<Segment> owned = new ArrayList<>();
-        for (Segment seg : all) {
-            if (membership.owns(seg.ownershipKey())) {
-                owned.add(seg);
+    /** 读预算不够走完全部段时，下一轮从没读到的那一段接着走，排在后面的队列不会一直挨饿。只在撮合线程上用。 */
+    static final class Rotation {
+        private Segment resumeAt;
+
+        /** @return 这一轮读完了几段 */
+        int each(List<Segment> segments, BooleanSupplier exhausted, Consumer<Segment> read) {
+            int from = resumeAt == null ? 0 : Math.max(0, segments.indexOf(resumeAt));
+            resumeAt = null;
+            for (int i = 0; i < segments.size(); i++) {
+                Segment segment = segments.get((from + i) % segments.size());
+                boolean cut = exhausted.getAsBoolean();
+                if (!cut) {
+                    read.accept(segment);
+                    // 预算在读这一段的途中用完，下一轮从它重读；一轮的头一段除外，否则一段总读不完会把后面的全卡住
+                    cut = i > 0 && exhausted.getAsBoolean();
+                }
+                if (cut) {
+                    resumeAt = segment;
+                    return i;
+                }
             }
-        }
-        return List.copyOf(owned);
-    }
-
-    /** 根据等待时长与配置决定当前锚点可参与的撮合阶段（三阶段选择：本区子池 -> 本区合并 -> 跨机房）。 */
-    public static PassPhase selectPass(long anchorWaitMs, TemplateSplitConfig cfg, int crossRegionWaitSeconds) {
-        long crossMs = Math.max(1L, crossRegionWaitSeconds) * 1000L;
-        if (anchorWaitMs >= crossMs) {
-            return PassPhase.CROSS_REGION;
-        }
-        if (cfg.subpoolCount() > 1 && anchorWaitMs >= cfg.mergeWaitSeconds() * 1000L) {
-            return PassPhase.LOCAL_MERGED;
-        }
-        return cfg.subpoolCount() > 1 ? PassPhase.LOCAL_SUBPOOL : PassPhase.LOCAL_MERGED;
-    }
-
-    /** 低基数指标（仅按段角色 role 与提交结果 result 打标签，绝不放模板/机房/玩家号）。 */
-    public static final class Metrics {
-        private final Map<Role, AtomicInteger> ownedCounts = new LinkedHashMap<>();
-        private final Map<String, Counter> commits = new ConcurrentHashMap<>();
-        private final MeterRegistry registry;
-
-        public Metrics(MeterRegistry registry) {
-            this.registry = Objects.requireNonNull(registry, "registry");
-            for (Role role : Role.values()) {
-                AtomicInteger holder = new AtomicInteger();
-                ownedCounts.put(role, holder);
-                Gauge.builder("game.match.pool.segments.owned", holder, AtomicInteger::get)
-                        .description("当前副本按段角色负责的热池撮合段数量")
-                        .tag("role", role.label())
-                        .register(registry);
-            }
-        }
-
-        public void recordOwnedSegments(List<Segment> owned) {
-            Map<Role, Integer> counts = new LinkedHashMap<>();
-            for (Role r : Role.values()) counts.put(r, 0);
-            for (Segment seg : owned) {
-                counts.merge(seg.role(), 1, Integer::sum);
-            }
-            counts.forEach((role, c) -> ownedCounts.get(role).set(c));
-        }
-
-        public void recordCommit(Role role, String result) {
-            String key = role.label() + ":" + result;
-            commits.computeIfAbsent(key, k -> Counter.builder("game.match.pool.segment.commits")
-                    .description("热池撮合段提交结果（committed / claim_stale / error）")
-                    .tag("role", role.label())
-                    .tag("result", result)
-                    .register(registry)).increment();
+            return segments.size();
         }
     }
 }

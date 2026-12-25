@@ -31,7 +31,7 @@ class SchemaPlannerTest {
     private static final TableSchema GOLANG = TableSchema.of(GolangTest.getDefaultInstance(), withPrimaryKey("id"));
 
     /** information_schema 对一张由本库建出的表回读出的列快照。 */
-    private static Map<String, ColumnMeta> aligned(TableSchema t) {
+    static Map<String, ColumnMeta> aligned(TableSchema t) {
         Map<String, ColumnMeta> out = new LinkedHashMap<>();
         for (FieldDescriptor fd : t.fields()) {
             out.put(fd.getName(), meta(t, fd, fd.getNumber()));
@@ -59,7 +59,7 @@ class SchemaPlannerTest {
                 collation);
     }
 
-    private static Map<String, IndexMeta> declaredIndexes(TableSchema t) {
+    static Map<String, IndexMeta> declaredIndexes(TableSchema t) {
         Map<String, IndexMeta> out = new LinkedHashMap<>();
         for (int i = 0; i < t.indexes().size(); i++) {
             out.put(t.indexName(i), SchemaPlanner.expectedIndexMeta(t, t.indexes().get(i), false));
@@ -70,7 +70,7 @@ class SchemaPlannerTest {
         return out;
     }
 
-    private static IndexMeta pk(TableSchema t) {
+    static IndexMeta pk(TableSchema t) {
         return SchemaPlanner.expectedIndexMeta(t, String.join(",", t.primaryKey()), true);
     }
 
@@ -196,7 +196,8 @@ class SchemaPlannerTest {
         assertThat(e.differences()).containsExactly(
                 "index idx_pbm_sync_item_1 definition mismatch (online=INDEX(1:name(191)), proto=INDEX(1:level))");
         assertThat(e.suggestedStatements()).containsExactly(
-                "ALTER TABLE `pbm_sync_item` DROP INDEX `idx_pbm_sync_item_1`, ADD INDEX `idx_pbm_sync_item_1` (`level`)");
+                "ALTER TABLE `pbm_sync_item` DROP INDEX `idx_pbm_sync_item_1`",
+                "ALTER TABLE `pbm_sync_item` ADD INDEX `idx_pbm_sync_item_1` (`level`)");
     }
 
     @Test

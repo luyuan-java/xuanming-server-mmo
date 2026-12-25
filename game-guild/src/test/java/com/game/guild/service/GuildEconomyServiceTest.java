@@ -29,6 +29,7 @@ import com.game.guild.store.TxOutcome;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
+import com.game.proto.SyncDomain;
 import com.game.proto.guild.BuyGuildShopGoodsRequest;
 import com.game.proto.guild.BuyGuildShopGoodsResponse;
 import com.game.proto.guild.DonateToGuildRequest;
@@ -254,8 +255,10 @@ class GuildEconomyServiceTest {
                 .isEqualTo(in.payload());
         assertThat(channel.budgets.getFirst()).isBetween(300L, 2_500L);
         assertThat(economyCount("donate", "applied")).isEqualTo(1);
-        // 同步终结不推送：推送由后台终结回调决定（服务自己不推）
+        // 同步终结不推送：推送由后台终结回调决定（服务自己不推）；预留已改了捐献页，摘要在这里就要递增
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).containsExactly(
+                new GuildServiceFixture.Digest(List.of(ME), List.of(SyncDomain.SYNC_DOMAIN_GUILD_ECONOMY)));
     }
 
     @Test
@@ -409,6 +412,8 @@ class GuildEconomyServiceTest {
         assertThat(resp.getContributionBalance()).isEqualTo(380);
         assertThat(resp.getOrder().getCostContribution()).isEqualTo(60);
         assertThat(economyCount("buy_shop_goods", "applied")).isEqualTo(1);
+        assertThat(f.digests).as("扣了帮贡，帮会页也变").containsExactly(new GuildServiceFixture.Digest(List.of(ME),
+                List.of(SyncDomain.SYNC_DOMAIN_GUILD_ECONOMY, SyncDomain.SYNC_DOMAIN_GUILD)));
     }
 
     @Test
@@ -434,6 +439,9 @@ class GuildEconomyServiceTest {
         assertThat(push.change().getKind()).isEqualTo(GuildChangeKind.GUILD_CHANGE_KIND_LEVEL_UP);
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.recipients()).containsExactly(OTHER);
+        assertThat(f.digests).containsExactly(new GuildServiceFixture.Digest(List.of(ME, OTHER),
+                List.of(SyncDomain.SYNC_DOMAIN_GUILD, SyncDomain.SYNC_DOMAIN_GUILD_ECONOMY,
+                        SyncDomain.SYNC_DOMAIN_GUILD_ACTIVITY)));
         assertThat(economyCount("upgrade", "ok")).isEqualTo(1);
     }
 
@@ -444,6 +452,7 @@ class GuildEconomyServiceTest {
         assertThat(resp.hasErrorMessage()).isFalse();
         assertThat(resp.hasGuild()).isTrue();
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).isEmpty();
         assertThat(economyCount("upgrade", "unchanged")).isEqualTo(1);
     }
 

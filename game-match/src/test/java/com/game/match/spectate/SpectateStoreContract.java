@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -27,11 +28,11 @@ import org.junit.jupiter.api.Test;
  * （W1 的 {@code RedissonSpectateStoreIntegrationTest}）各继承一份、跑同一套断言——163 / 164 / 开局钩子的组件测试都建在内存替身上，
  * 替身与真实现不许漂移。
  *
- * <p>用例不依赖「拨时钟」（真 Redis 的 {@code TIME} 拨不动）：「过期的成员」靠写入一个旧分数（{@code nowMs() − 360 s − 余量}）摆出来；
+ * <p>用例不依赖「拨时钟」（真 Redis 的 {@code TIME} 拨不动）：「过期的成员」靠写入一个旧分数（{@code nowMs() − 3780 s − 余量}）摆出来；
  * 时刻断言夹在调用前后各读一次存储时间之间；TTL 断言留 {@link #TTL_SLACK} 的余量。玩家号、战斗号经钩子分配（{@link #pid} / {@link #battle}）：
  * Redis 版每个用例用随机的一段，用完只删自己的键。<b>可观战索引是全局的一把键</b>：这些用例假定每个用例开始时索引是空的、期间没有别人写它
  * （内存版每个用例一个新存储；Redis 版每个用例给存储一把自己的索引键——同槽、以生产键为前缀——不去清、也不受别人影响那把全局的键）。
- * 恰好卡在「存储时间」上的边界（分数恰在过期分界、TTL 恰好 360 s、重放不刷新 TTL）：内存版用手拨时钟钉，Redis 版用钉住时钟的脚本副本与改短 TTL 钉。
+ * 恰好卡在「存储时间」上的边界（分数恰在过期分界、TTL 恰好 3780 s、重放不刷新 TTL）：内存版用手拨时钟钉，Redis 版用钉住时钟的脚本副本与改短 TTL 钉。
  */
 public abstract class SpectateStoreContract {
 
@@ -57,7 +58,7 @@ public abstract class SpectateStoreContract {
     /** 让这名玩家的票据键存在（任意状态的一张票）。 */
     protected abstract void givenTicket(long playerId);
 
-    /** 直接放一个观战标记（任意值，含脏值），TTL 360 s。 */
+    /** 直接放一个观战标记（任意值，含脏值），TTL 3780 s。 */
     protected abstract void givenMark(long playerId, String value);
 
     /** 直接看存储里的标记。 */
@@ -99,8 +100,9 @@ public abstract class SpectateStoreContract {
                 .addPlayerNames("甲").addPlayerNames("乙").setCreatedAtMs(createdAtMs).setDeadlineMs(createdAtMs + 300_000).build();
     }
 
+    /** 每次不同的一个标记值：存储把它当不透明的整串，内容由 {@link LocalObserverOperation} 管。 */
     protected static String mark(long battleId) {
-        return SpectateRules.encodeMark(battleId, SpectateRules.newNonce());
+        return SpectateRules.member(battleId) + ":" + UUID.randomUUID();
     }
 
     private static String member(long battleId) {
@@ -149,7 +151,7 @@ public abstract class SpectateStoreContract {
     // ================================================================ S_W_ACQUIRE
 
     @Test
-    void acquire_没有票也没有标记_写入_TTL是360秒() {
+    void acquire_没有票也没有标记_写入_TTL是3780秒() {
         String value = mark(battle(1));
 
         assertThat(store().acquire(pid(1), value, d())).isEqualTo(Acquire.OK);

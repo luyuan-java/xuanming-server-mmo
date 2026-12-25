@@ -2,10 +2,10 @@ package com.game.scene;
 
 import com.game.api.ContentGuardService;
 import com.game.api.DubboGroups;
+import com.game.api.inbox.InboxCallContract;
 import com.game.api.proto.CreateDungeonInstanceResponse;
 import com.game.api.proto.DestroyInstanceResponse;
 import com.game.audit.AuditProperties;
-import com.game.common.KafkaNames;
 import com.game.common.RunMode;
 import com.game.common.token.DubboCallAuth;
 import com.game.common.token.GmRequestAuth;
@@ -15,6 +15,7 @@ import com.game.contract.MessageIdRegistry;
 import com.game.discovery.RedisKeys;
 import com.game.player.store.PlayerStore;
 import com.game.player.store.PlayerTradeStore;
+import com.game.scene.admin.GmDescribeEntityController;
 import com.game.scene.admin.GmShutdownController;
 import com.game.scene.admin.SceneAdminAuthFilter;
 import com.game.scene.admin.SceneAdminController;
@@ -26,6 +27,9 @@ import com.game.scene.pet.PetTables;
 import com.game.scene.player.SceneTextGuard;
 import com.game.scene.rename.PlayerRenameTables;
 import com.game.scene.skill.SkillTables;
+import com.game.scene.battle.MatchTerminalReviewer;
+import com.game.scene.battle.PlayerBattleService;
+import com.game.scene.battle.PlayerBattleService.BattleTerminalReviewer;
 import com.game.scene.battle.SceneBattleTables;
 import com.game.scene.metrics.SceneBattleMetrics;
 import com.game.scene.metrics.SceneMetrics;
@@ -209,10 +213,36 @@ public class SceneNodeConfiguration {
         }
     }
 
-    /** 可选直连 MatchInternalService（配置 {@code game.dubbo.match-url} 时启用瑞兽迎春活动开局调用）。 */
+    /** 直连好友服务（{@code game.dubbo.friend-url}）：好友赠礼扣款前核「满 7 天好友、互不拉黑」。没配地址时礼一律送不出去、也不扣钱。 */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(name = "game.dubbo.friend-url")
+    static class FriendRelationsClientConfiguration {
+
+        private static final Duration CALL_TIMEOUT = Duration.ofMillis(1500);
+
+        @Bean(destroyMethod = "close")
+        com.game.api.rpc.NodeRpcClients<com.game.api.FriendInternalService> sceneFriendInternalClients() {
+            return new com.game.api.rpc.NodeRpcClients<>("scene-friend-internal", com.game.api.FriendInternalService.class,
+                    DubboGroups.FRIEND, CALL_TIMEOUT, "scene-friend-internal-connect");
+        }
+
+        @Bean
+        com.game.scene.appearance.DubboCosmeticGiftRemote.FriendRelations sceneFriendRelations(
+                com.game.api.rpc.NodeRpcClients<com.game.api.FriendInternalService> clients,
+                @Value("${game.dubbo.friend-url}") String url) {
+            java.net.URI uri = java.net.URI.create(url.trim());
+            if (!"tri".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() < 1) {
+                throw new IllegalArgumentException("game.dubbo.friend-url must be tri://host:port: " + url);
+            }
+            var target = new com.game.api.rpc.NodeRpcClients.Target(uri.getHost(), uri.getPort(), "");
+            return request -> clients.call(target, CALL_TIMEOUT, svc -> svc.batchCheckSocialRelations(request));
+        }
+    }
+
+    /** 直连 MatchInternalService（{@code game.dubbo.match-url}）：瑞兽迎春活动开局，以及战斗冻结到期时查 SQL 终局。 */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(name = "game.dubbo.match-url")
-    static class MatchActivityClientConfiguration {
+    static class MatchInternalClientConfiguration {
 
         private static final Duration CALL_TIMEOUT = Duration.ofMillis(4000);
 
@@ -229,12 +259,31 @@ public class SceneNodeConfiguration {
         sceneMatchActivityStarter(
                 com.game.api.rpc.NodeRpcClients<com.game.api.MatchInternalService> clients,
                 @Value("${game.dubbo.match-url}") String url) {
+            var target = matchTarget(url);
+            return request -> clients.call(target, CALL_TIMEOUT, svc -> svc.startActivityBattle(request));
+        }
+
+        /**
+         * 与 game-match / game-battle 同一个开关（{@code GLOBAL_MATCH_ENABLED}）：开着时局由全球 SQL 权威裁决，终局只有 match 答得准；
+         * 关着时没有 SQL 终局可查，冻结到期只看 Redis 待结算记录。
+         */
+        @Bean
+        @ConditionalOnProperty(name = "game.scene.global-match.enabled", havingValue = "true")
+        BattleTerminalReviewer battleTerminalReviewer(
+                com.game.api.rpc.NodeRpcClients<com.game.api.MatchInternalService> clients,
+                @Value("${game.dubbo.match-url}") String url, Environment environment) {
+            var target = matchTarget(url);
+            return new MatchTerminalReviewer(
+                    request -> clients.call(target, PlayerBattleService.TERMINAL_QUERY_TIMEOUT, svc -> svc.getBattleTerminalDecision(request)),
+                    environment.getProperty(InboxCallContract.SECRET_ENV), System::currentTimeMillis);
+        }
+
+        private static com.game.api.rpc.NodeRpcClients.Target matchTarget(String url) {
             java.net.URI uri = java.net.URI.create(url == null ? "" : url.trim());
             if (!"tri".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() < 1) {
                 throw new IllegalArgumentException("game.dubbo.match-url 必须是 tri://host:port: " + url);
             }
-            var target = new com.game.api.rpc.NodeRpcClients.Target(uri.getHost(), uri.getPort(), "");
-            return request -> clients.call(target, CALL_TIMEOUT, svc -> svc.startActivityBattle(request));
+            return new com.game.api.rpc.NodeRpcClients.Target(uri.getHost(), uri.getPort(), "");
         }
     }
 
@@ -333,9 +382,17 @@ public class SceneNodeConfiguration {
         };
     }
 
+    /** 生产的局都由全球 SQL 权威裁决：没接终局查询就会在结算还可能到达时放人、放掉道具预留，拒启。 */
+    static BattleTerminalReviewer requireTerminalReviewer(BattleTerminalReviewer configured, RunMode runMode) {
+        if (configured == null && runMode == RunMode.PROD) {
+            throw new IllegalStateException("GLOBAL_MATCH_ENABLED must be true on game-scene in prod: battle freezes need the match terminal query");
+        }
+        return configured;
+    }
+
     @Bean
     public SceneNode sceneNode(SceneNodeProperties props, RedissonClient redis, RedisKeys redisKeys, PlayerStore playerStore, PlayerTradeStore playerTrades,
-                               MessageIdRegistry registry, SceneTables tables, AttributeTables attributeTables,
+                               MessageIdRegistry registry, ConfigTables configTables, SceneTables tables, AttributeTables attributeTables,
                                BagTables bagTables, MissionTables missionTables, SkillTables skillTables,
                                PetTables petTables, AppearanceTables appearanceTables,
                                PlayerRenameTables playerRenameTables,
@@ -351,16 +408,17 @@ public class SceneNodeConfiguration {
                                com.game.scene.progression.BattleProgressionTables battleProgressionTables,
                                ObjectProvider<java.util.function.Function<com.game.proto.match.StartActivityBattleRequest,
                                        java.util.concurrent.CompletableFuture<com.game.proto.match.StartActivityBattleResponse>>> matchActivityStarter,
+                               ObjectProvider<BattleTerminalReviewer> battleTerminalReviewer,
                                ObjectProvider<com.game.scene.mail.PlayerMailOutboxService.MailSender> mailOutboxSender,
+                               ObjectProvider<com.game.scene.appearance.DubboCosmeticGiftRemote.FriendRelations> friendRelations,
                                ObjectProvider<SceneTextGuard> textGuard, NodeLinkAuth nodeLinkAuth,
-                               SceneMetrics sceneMetrics, AuditProperties audit, KafkaNames kafkaNames,
+                               SceneMetrics sceneMetrics, AuditProperties audit,
                                SceneBattleTables sceneBattleTables, SceneBattleMetrics sceneBattleMetrics,javax.sql.DataSource source,
                                com.game.common.sql.WriterAuthority boot,
                                EvacuationProperties evacuation, GmShutdownController.ProcessExit processExit) {
         RunMode runMode = RunMode.parse(props.runMode());
-        if (audit.enabled()) audit.validateFor(runMode);
         return new SceneNode(props, redis, redisKeys, playerStore, playerTrades, registry, tables, attributeTables, bagTables, missionTables,
-                skillTables, petTables, nodeLinkAuth, sceneMetrics, audit, kafkaNames, sceneBattleTables, sceneBattleMetrics,
+                skillTables, petTables, nodeLinkAuth, sceneMetrics, audit, sceneBattleTables, sceneBattleMetrics,
                 source, evacuation, processExit::exitSoon)
                 .withAppearanceTables(appearanceTables)
                 .withRenameTables(playerRenameTables)
@@ -374,8 +432,11 @@ public class SceneNodeConfiguration {
                 .withTravelPassTables(travelPassTables)
                 .withRewardedAdTables(rewardedAdTables)
                 .withBattleProgressionTables(battleProgressionTables)
+                .withJianghuRule(() -> configTables.jianghuRule().find(1).orElse(null))
+                .withBattleTerminalReviewer(requireTerminalReviewer(battleTerminalReviewer.getIfAvailable(), runMode))
                 .withMatchActivityStarter(matchActivityStarter.getIfAvailable())
                 .withMailOutboxSender(mailOutboxSender.getIfAvailable())
+                .withFriendRelations(friendRelations.getIfAvailable())
                 .withTextGuard(resolveTextGuard(textGuard.getIfAvailable(), runMode))
                 .withMaintenanceBoot(boot);
     }
@@ -386,13 +447,20 @@ public class SceneNodeConfiguration {
                 : org.springframework.boot.actuate.health.Health.down().withDetail("identity", node.identityState()).build();
     }
 
-    /** GM 签名停机的校验（密钥只从环境变量 GAME_GM_ADMIN_SECRET 读，没配一律拒）。 */
+    /** 存活探针的一项（{@code management.endpoint.health.group.liveness}）。 */
+    @Bean
+    public org.springframework.boot.actuate.health.HealthIndicator logicLoopHealthIndicator(SceneNode node) {
+        return () -> (node.logicStalled() ? org.springframework.boot.actuate.health.Health.down()
+                : org.springframework.boot.actuate.health.Health.up()).build();
+    }
+
+    /** GM 签名接口（停机、查实体）的校验（密钥只从环境变量 GAME_GM_ADMIN_SECRET 读，没配一律拒）。 */
     @Bean
     public GmRequestAuth gmRequestAuth(Environment environment) {
         GmRequestAuth auth = GmRequestAuth.fromEnvValues(environment.getProperty(GmRequestAuth.SECRET_ENV),
                 environment.getProperty(GmRequestAuth.SKEW_ENV), () -> System.currentTimeMillis() / 1000);
         if (!auth.configured()) {
-            log.info("没配 {}：GM 签名停机一律拒绝", GmRequestAuth.SECRET_ENV);
+            log.info("{} is not set: signed GM requests (shutdown, describe entity) are all refused", GmRequestAuth.SECRET_ENV);
         }
         return auth;
     }
@@ -407,6 +475,12 @@ public class SceneNodeConfiguration {
         return new GmShutdownHandler(GmShutdownController.METHOD, gmRequestAuth,
                 () -> new GmShutdownHandler.Identity(sceneNode.zoneId(), sceneNode.nodeId(), sceneNode.instanceId()),
                 sceneNode::onlinePlayerCount, allowRemote);
+    }
+
+    /** GM 查实体（与签名停机同一道鉴权）的业务入口：到场景逻辑线程上读。 */
+    @Bean
+    public GmDescribeEntityController.EntityDescriber gmEntityDescriber(SceneNode sceneNode) {
+        return sceneNode::describePlayer;
     }
 
     /** dev 实例管理口（批次 5.3 §6.13）的业务入口：投到场景逻辑线程执行（{@link SceneNode#createDungeonInstance} / {@link SceneNode#destroyInstance}）。 */

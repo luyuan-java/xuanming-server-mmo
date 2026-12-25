@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -107,12 +108,12 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
     @Override public String name() { return ChannelTypes.NAME_APPLE; }
     @Override public boolean supports(String currency) { return currency != null && !currency.isEmpty(); }
     @Override public boolean needsProduct() { return true; }
-    @Override public void close(String outTradeNo) {}
-    @Override public RefundResult refund(RefundRequest req) { return RefundResult.UNSUPPORTED; }
+    @Override public void close(String outTradeNo, Deadline deadline) {}
+    @Override public RefundResult refund(RefundRequest req, Deadline deadline) { return RefundResult.UNSUPPORTED; }
     @Override public String accountRef(long playerId) { return ""; }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) throws ChannelException {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException {
         if (isBlank(order.productId())) {
             throw new ChannelException(ChannelException.Kind.OTHER, "apple needs productId");
         }
@@ -123,13 +124,13 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
     }
 
     @Override
-    public QueryResult query(QueryRequest req) throws ChannelException {
+    public QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException {
         throw new ChannelException(ChannelException.Kind.QUERY_UNSUPPORTED, "apple cannot be queried by out_trade_no");
     }
 
     @Override
-    public QueryResult verify(Receipt receipt) throws ChannelException {
-        JsonNode txn = fetchTransaction(receipt.transactionId());
+    public QueryResult verify(Receipt receipt, Deadline deadline) throws ChannelException {
+        JsonNode txn = fetchTransaction(receipt.transactionId(), deadline);
         if (txn == null) {
             return QueryResult.closed();
         }
@@ -154,7 +155,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
         return priceMilliunits / 10L;
     }
 
-    private JsonNode fetchTransaction(String transactionId) throws ChannelException {
+    private JsonNode fetchTransaction(String transactionId, Deadline deadline) throws ChannelException {
         if (transactionId == null || transactionId.isEmpty() || transactionId.length() > 64
                 || !ChannelCrypto.allDigits(transactionId)) {
             throw new ChannelException(ChannelException.Kind.OTHER, "apple transactionId must be numeric");
@@ -162,7 +163,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
         String path = "/inApps/v1/transactions/" + URLEncoder.encode(transactionId, StandardCharsets.UTF_8);
         List<String> bases = cfg.allowSandbox() ? List.of(productionApi, sandboxApi) : List.of(productionApi);
         for (String base : bases) {
-            ChannelCrypto.HttpResult res = apiCall(base, "GET", path, null);
+            ChannelCrypto.HttpResult res = apiCall(base, "GET", path, null, deadline);
             if (res.status() == 404 && errorCode(res.body()) == NOT_FOUND_CODE) {
                 continue;
             }
@@ -372,7 +373,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
     }
 
     @Override
-    public HistoryPollResult pollHistory(Instant since) throws ChannelException {
+    public HistoryPollResult pollHistory(Instant since, Deadline deadline) throws ChannelException {
         Instant now = clock.instant();
         Instant floor = now.minus(HISTORY_KEPT);
         Instant start = since.isBefore(floor) ? floor : since;
@@ -381,7 +382,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
             return new HistoryPollResult(List.of(), start);
         }
         while (true) {
-            WindowResult wr = historyWindow(start, until);
+            WindowResult wr = historyWindow(start, until, deadline);
             if (wr.complete()) {
                 return new HistoryPollResult(wr.notes(), until);
             }
@@ -395,7 +396,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
 
     private record WindowResult(List<Notification> notes, boolean complete) {}
 
-    private WindowResult historyWindow(Instant since, Instant until) throws ChannelException {
+    private WindowResult historyWindow(Instant since, Instant until, Deadline deadline) throws ChannelException {
         byte[] body;
         try {
             body = JSON.writeValueAsBytes(Map.of("startDate", since.toEpochMilli(), "endDate", until.toEpochMilli()));
@@ -407,7 +408,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
         for (int page = 0; page < HISTORY_MAX_PAGES; page++) {
             String path = "/inApps/v1/notifications/history"
                     + (pagination.isEmpty() ? "" : "?paginationToken=" + URLEncoder.encode(pagination, StandardCharsets.UTF_8));
-            ChannelCrypto.HttpResult res = apiCall(productionApi, "POST", path, body);
+            ChannelCrypto.HttpResult res = apiCall(productionApi, "POST", path, body, deadline);
             if (res.status() != 200) {
                 throw new ChannelException(name(), "notification_history", res.status(), Long.toString(errorCode(res.body())));
             }
@@ -438,7 +439,8 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
         return new AckResponse(kind == AckKind.OK ? 200 : 500, "text/plain", "");
     }
 
-    private ChannelCrypto.HttpResult apiCall(String base, String method, String path, byte[] body) throws ChannelException {
+    private ChannelCrypto.HttpResult apiCall(String base, String method, String path, byte[] body, Deadline deadline)
+            throws ChannelException {
         long nowSec = clock.instant().getEpochSecond();
         String jwt = ChannelCrypto.signJwtEs256(
                 Map.of("alg", "ES256", "kid", cfg.keyId(), "typ", "JWT"),
@@ -446,7 +448,6 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
                         "aud", "appstoreconnect-v1", "bid", cfg.bundleId()),
                 cfg.privateKey());
         HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(base + path))
-                .timeout(Duration.ofSeconds(6))
                 .header("Authorization", "Bearer " + jwt)
                 .header("Accept", "application/json");
         if (body != null) {
@@ -455,7 +456,7 @@ public final class AppleChannel implements PaymentChannel, PaymentChannel.Receip
         } else {
             rb.method(method, HttpRequest.BodyPublishers.noBody());
         }
-        return ChannelCrypto.send(http, rb.build());
+        return ChannelCrypto.send(http, rb.build(), deadline);
     }
 
     private static long errorCode(byte[] raw) {

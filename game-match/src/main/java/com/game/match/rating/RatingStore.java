@@ -1,9 +1,13 @@
 package com.game.match.rating;
 
 import com.alibaba.druid.pool.DruidDataSource;
+import com.game.common.player.PlayerRouteAuthority;
+import com.game.discovery.sql.AuthorityJdbc;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MatchMetrics.RatingOutcome;
 import com.game.match.metrics.MetricLabels;
+import com.game.match.ranked.RankedStore.Score;
+import com.game.match.support.MatchModes;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import java.sql.Connection;
@@ -13,11 +17,13 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongSupplier;
@@ -31,20 +37,23 @@ import org.slf4j.LoggerFactory;
  *
  * <p><b>入账 {@link #apply}：一局一笔事务</b>（READ COMMITTED，连接串 {@code innodb_lock_wait_timeout=1}）：
  * <ol>
- *   <li>不计分的（{@link EloRules#judge}：模式、结局、队伍形态）直接返回 {@link Outcome#IGNORED}，<b>不碰库</b>——活动局的结果会被 battle
- *       每 10 s 原字节重发、最多 30 次，每条都必须走这里；</li>
+ *   <li>不计分的（{@link EloRules#judge}：模式、结局、队伍形态）直接返回 {@link Outcome#IGNORED}——活动局的结果会被 battle 每 10 s
+ *       原字节重发、最多 30 次，每条都走这里，所以不开事务；只有论剑的局还要销掉它的待了结行；</li>
+ *   <li>按<b>无符号 player_id 升序</b>锁参战者的角色行（{@link RoleLock}）。已经注销的不建评分行、不上榜，对手照常加减分，
+ *       给对手算分时他按缺省分；</li>
  *   <li>{@code INSERT match_rating_applied}：撞主键 = 这一局已入账 → {@link Outcome#DUPLICATE}，回滚，什么都不写；</li>
- *   <li>按<b>无符号 player_id 升序</b>逐人 {@code INSERT … ON DUPLICATE KEY UPDATE player_id = player_id} 补出缺的行（150000）。
- *       不用 {@code INSERT IGNORE}（MySQL 8.4 上会与并发删除死锁，且会把真错误降级成 warning）；</li>
- *   <li>同样升序逐人 {@code SELECT … FOR UPDATE} 读赛前评分（完整主键点查）；</li>
+ *   <li>同样升序逐人 {@code INSERT … ON DUPLICATE KEY UPDATE player_id = player_id} 补出缺的行（150000），再
+ *       {@code SELECT … FOR UPDATE} 读赛前评分（完整主键点查）。不用 {@code INSERT IGNORE}：MySQL 8.4 上会与并发删除死锁，
+ *       且会把真错误降级成 warning；</li>
  *   <li>{@link EloRules#settle} 算每人的赛后评分；同一玩家在事件里出现多次只入账一次、取首次出现的队别；</li>
- *   <li>逐人 {@code UPDATE rating_centi, games = games + 1, updated_at_ms}，把 Δ_A 回填到第 2 步自己插入的那行标记，提交；</li>
- *   <li>死锁（1213）或锁等待超时（1205）→ 整笔重跑，至多 {@value #MAX_ATTEMPTS} 次；仍失败、或别的 SQL 错误 → 抛 {@link StoreException}，
- *       由消费者按「数据错误跳过 / 可恢复故障暂停重试」处置。</li>
+ *   <li>逐人 {@code UPDATE rating_centi, games = games + 1, updated_at_ms, score_changed_ms}（分数没变就不动达成时刻，榜上同分先到的在前），
+ *       把 Δ_A 回填到自己插入的那行标记；论剑战绩与投榜批次也在这一笔里，提交；</li>
+ *   <li>整笔回滚的（死锁 1213、锁等待超时 1205、TiDB 写冲突 9007……）→ 重跑，至多 {@value #MAX_ATTEMPTS} 次；仍失败、或别的 SQL 错误 →
+ *       抛 {@link StoreException}，由消费者按「数据错误跳过 / 可恢复故障暂停重试」处置。</li>
  * </ol>
  * 效果：一局要么全员落账、要么一个都不落账；同一玩家的两局被并发入账时由行锁串行化，第二局按更新后的分算。
  *
- * <p><b>锁序</b>：先入账标记、再按升序锁评分行。第 6 步回填的是本事务自己插入、已经持有排他锁的那一行标记，不取新锁，不破坏这个次序。
+ * <p><b>锁序</b>：角色行 → 入账标记 → 评分行。回填的是本事务自己插入、已经持有排他锁的那一行标记，不取新锁，不破坏这个次序。
  *
  * <p><b>读</b>（{@link #find}）：主键 / IN 查询，语句超时 {@value #READ_TIMEOUT_SECONDS} s，取连接至多等 {@value #READ_CONNECTION_WAIT_MS} ms；
  * 失败抛 {@link StoreException}（回落缺省分是 {@link JdbcRatingReader} 的事，dev 管理口则如实报错）。
@@ -72,11 +81,12 @@ public final class RatingStore {
     static final String SQL_INSERT_APPLIED =
             "INSERT INTO match_rating_applied (battle_id, match_mode, delta_a_centi, applied_at_ms) VALUES (?, ?, 0, ?)";
     static final String SQL_ENSURE_ROW =
-            "INSERT INTO match_rating (player_id, rating_centi, games, updated_at_ms, match_mode) VALUES (?, ?, 0, ?, ?)"
+            "INSERT INTO match_rating (player_id, rating_centi, games, updated_at_ms, match_mode, score_changed_ms) VALUES (?, ?, 0, ?, ?, ?)"
                     + " ON DUPLICATE KEY UPDATE player_id = player_id";
-    static final String SQL_LOCK_ROW = "SELECT rating_centi, games FROM match_rating WHERE player_id = ? AND match_mode = ? FOR UPDATE";
+    static final String SQL_LOCK_ROW =
+            "SELECT rating_centi, score_changed_ms, games FROM match_rating WHERE player_id = ? AND match_mode = ? FOR UPDATE";
     static final String SQL_UPDATE_ROW =
-            "UPDATE match_rating SET rating_centi = ?, games = games + 1, updated_at_ms = ? WHERE player_id = ? AND match_mode = ?";
+            "UPDATE match_rating SET rating_centi = ?, games = games + 1, updated_at_ms = ?, score_changed_ms = ? WHERE player_id = ? AND match_mode = ?";
     static final String SQL_SET_DELTA = "UPDATE match_rating_applied SET delta_a_centi = ? WHERE battle_id = ?";
     static final String SQL_FIND_PREFIX = "SELECT player_id, rating_centi, games FROM match_rating WHERE match_mode = ? AND player_id IN (";
     static final String SQL_DELETE_APPLIED = "DELETE FROM match_rating_applied WHERE applied_at_ms < ? LIMIT ?";
@@ -145,83 +155,61 @@ public final class RatingStore {
     }
 
     private final Connections connections;
-    private final IntUnaryOperator drawRoundCapFor;
+    private final IntUnaryOperator roundLimitFor;
     private final MatchMetrics metrics;
     private final LongSupplier clockMs;
     private final Sleeper sleeper;
-    /** 与评分共用 Connection 的可靠事件接缝；只在装配时设置，不能另开事务。 */
+    /** 投榜接缝：与评分共用 Connection、同一次提交，不能另开事务。 */
     public interface CommitHook {
         boolean alreadyApplied(Connection c,BattleResultEvent event)throws SQLException;
-        void append(Connection c,BattleResultEvent event,Map<Long,Long> next,long stamp)throws SQLException;
-        /** R5 按模式投榜入口：携带各玩家在本模式的累计局数（score_version）。 */
-        default void append(Connection c,BattleResultEvent event,Map<Long,Long> next,Map<Long,Long> scoreVersions,long stamp)throws SQLException {
-            append(c, event, next, stamp);
-        }
-        default void appendRanked(Connection c,BattleResultEvent event,
-                                  com.game.match.ranked.RankedStore.SeasonCommitResult commit,long stamp)throws SQLException {
-            if (!commit.qualifiedScores().isEmpty()) {
-                append(c, event, commit.qualifiedScores(), stamp);
-            }
-        }
+        /** @param next 这一局入账的各人的新成绩；已经注销的不在里面 */
+        void append(Connection c,BattleResultEvent event,Map<Long,Score> next)throws SQLException;
+        void appendRanked(Connection c,BattleResultEvent event,com.game.match.ranked.RankedStore.SeasonCommitResult commit)throws SQLException;
     }
+
+    /**
+     * 锁住参战者的角色行，回其中已经注销的。与注销排出先后：注销先提交，这里就不再给他建任何行；入账先提交，注销的收尾会清掉这些行。
+     */
+    @FunctionalInterface
+    public interface RoleLock {
+        Set<Long> removed(Connection c, Collection<Long> players) throws SQLException;
+    }
+
+    /** 生产用的 {@link RoleLock}：注销就是删掉角色行，行不在就是已经注销。 */
+    static Set<Long> lockRoles(Connection c, Collection<Long> players) throws SQLException {
+        PlayerRouteAuthority.lock(c, players, APPLY_STATEMENT_TIMEOUT_SECONDS);
+        Set<Long> removed = new HashSet<>(players);
+        removed.removeAll(PlayerRouteAuthority.readCurrentHomes(c, players, APPLY_STATEMENT_TIMEOUT_SECONDS).keySet());
+        return removed;
+    }
+
+    private RoleLock roles = (c, players) -> Set.of();
     private CommitHook commitHook;
     private com.game.match.ranked.RankedStore rankedStore;
     private com.game.match.tournament.TournamentStore tournamentStore;
     private com.game.match.jianghu.JianghuDuelService jianghuDuelService;
     public RatingStore withCommitHook(CommitHook hook){this.commitHook=hook;return this;}
+    /** 不装就当谁都没有注销；生产必装（{@link RatingConfiguration}），评分库里没有角色表的单测不装。 */
+    public RatingStore withRoleLock(RoleLock lock){this.roles=lock;return this;}
     public RatingStore withRankedStore(com.game.match.ranked.RankedStore store){this.rankedStore=store;return this;}
     public RatingStore withTournamentStore(com.game.match.tournament.TournamentStore store){this.tournamentStore=store;return this;}
     public RatingStore withJianghuDuelService(com.game.match.jianghu.JianghuDuelService service){this.jianghuDuelService=service;return this;}
 
     /**
-     * @param connections     取连接
-     * @param drawRoundCapFor 副本号 →「回合打满按平局」的阈值（0 = 不做这条判定；生产为 {@code props.rating()::drawRoundCapFor}）
-     * @param clockMs         服务进程时钟（Unix 毫秒）：只写进 {@code updated_at_ms} / {@code applied_at_ms}
+     * @param connections   取连接
+     * @param roundLimitFor 副本号 → 引擎给它定的回合上限（生产查 Dungeon 表，{@link com.game.match.ranked.PlayModeCatalog#roundLimit}）
+     * @param clockMs       服务进程时钟（Unix 毫秒）：只写进 {@code updated_at_ms} / {@code applied_at_ms}
      */
-    public RatingStore(Connections connections, IntUnaryOperator drawRoundCapFor, MatchMetrics metrics, LongSupplier clockMs) {
-        this(connections, drawRoundCapFor, metrics, clockMs, Thread::sleep);
+    public RatingStore(Connections connections, IntUnaryOperator roundLimitFor, MatchMetrics metrics, LongSupplier clockMs) {
+        this(connections, roundLimitFor, metrics, clockMs, Thread::sleep);
     }
 
-    RatingStore(Connections connections, IntUnaryOperator drawRoundCapFor, MatchMetrics metrics, LongSupplier clockMs, Sleeper sleeper) {
+    RatingStore(Connections connections, IntUnaryOperator roundLimitFor, MatchMetrics metrics, LongSupplier clockMs, Sleeper sleeper) {
         this.connections = Objects.requireNonNull(connections, "connections");
-        this.drawRoundCapFor = Objects.requireNonNull(drawRoundCapFor, "drawRoundCapFor");
+        this.roundLimitFor = Objects.requireNonNull(roundLimitFor, "roundLimitFor");
         this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
-    }
-
-    /** 江湖生死状结算按当前 player.owner_revision 隔离个人恩怨录；测试库无 player 表时回退 1L。 */
-    private Map<Long, Long> loadOwnerRevisionsBestEffort(BattleResultEvent event) {
-        Map<Long, Long> revs = new java.util.HashMap<>();
-        for (com.game.proto.contracts.kafka.BattleResultTeam team : event.getTeamsList()) {
-            for (long pid : team.getPlayerIdsList()) {
-                if (pid != 0L) {
-                    revs.put(pid, 1L);
-                }
-            }
-        }
-        if (revs.isEmpty()) {
-            return revs;
-        }
-        try (Connection c = connections.get(1_000)) {
-            try (PreparedStatement ps = c.prepareStatement("SELECT owner_revision FROM player WHERE player_id=?")) {
-                ps.setQueryTimeout(1);
-                for (Long pid : List.copyOf(revs.keySet())) {
-                    ps.setObject(1, com.game.pbmysql.PbMysql.uint64(pid));
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) {
-                            long rev = rs.getLong(1);
-                            if (rev > 0L) {
-                                revs.put(pid, rev);
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (SQLException ignored) {
-            // 无 player 表的独立夹具沿用默认 owner_revision=1L
-        }
-        return revs;
     }
 
     /** 数据源 → {@link Connections}：Druid 支持「本次最多等 N 毫秒」，其余数据源直接取。 */
@@ -237,29 +225,52 @@ public final class RatingStore {
      */
     public Result apply(BattleResultEvent event) {
         int mode = event.getMatchMode();
-        if (mode == com.game.match.support.MatchModes.SEASON_TOURNAMENT && tournamentStore != null) {
+        if (mode == MatchModes.SEASON_TOURNAMENT && tournamentStore != null) {
             try {
-                boolean applied = tournamentStore.applyBattleResult(event, drawRoundCapFor.applyAsInt(event.getBattleConfigId()));
+                boolean applied = tournamentStore.applyBattleResult(event, roundLimitFor.applyAsInt(event.getBattleConfigId()));
                 metrics.ratingUpdate(mode, applied ? RatingOutcome.APPLIED : RatingOutcome.DUPLICATE);
                 return applied ? new Result(Outcome.APPLIED, null, 0, false) : Result.duplicate();
             } catch (SQLException e) {
                 metrics.ratingUpdate(mode, RatingOutcome.ERROR);
-                throw new StoreException("锦标赛战果入账失败 battle=" + battle(event), e);
+                throw new StoreException("tournament result commit failed battle=" + battle(event), e);
             }
         }
         if (mode == com.game.proto.match.MatchMode.MATCH_MODE_JIANGHU_DUEL_VALUE && jianghuDuelService != null) {
-            Map<Long, Long> ownerRevs = loadOwnerRevisionsBestEffort(event);
-            boolean applied = jianghuDuelService.applyBattleResult(event, ownerRevs);
-            metrics.ratingUpdate(mode, applied ? RatingOutcome.APPLIED : RatingOutcome.DUPLICATE);
-            return applied ? new Result(Outcome.APPLIED, null, 0, false) : Result.duplicate();
+            try {
+                return switch (jianghuDuelService.applyBattleResult(event)) {
+                    case APPLIED -> {
+                        metrics.ratingUpdate(mode, RatingOutcome.APPLIED);
+                        yield new Result(Outcome.APPLIED, null, 0, false);
+                    }
+                    case DUPLICATE -> {
+                        metrics.ratingUpdate(mode, RatingOutcome.DUPLICATE);
+                        yield Result.duplicate();
+                    }
+                    case IGNORED -> {
+                        metrics.ratingUpdate(mode, RatingOutcome.IGNORED);
+                        yield Result.ignored(EloRules.Ignore.MODE_NOT_RATED);
+                    }
+                };
+            } catch (SQLException e) {
+                metrics.ratingUpdate(mode, RatingOutcome.ERROR);
+                throw new StoreException("duel result commit failed battle=" + battle(event), e);
+            }
         }
-        EloRules.Verdict verdict = EloRules.judge(event, drawRoundCapFor);
+        EloRules.Verdict verdict = EloRules.judge(event, roundLimitFor);
         if (verdict instanceof EloRules.Verdict.Ignored ignored) {
             metrics.ratingUpdate(mode, RatingOutcome.IGNORED);
             if (ignored.reason() != EloRules.Ignore.MODE_NOT_RATED) {
                 // 计分模式里出现不认识的结局 / 队伍形态值得看一眼；PVE、切磋、活动局是常态（活动局还会重发几十次），不打日志
                 log.warn("[rating] 对局结果不计分 battle={} mode={} outcome={} teams={} 原因={}", battle(event), MetricLabels.mode(mode),
                         event.getOutcomeValue(), event.getTeamsCount(), ignored.reason());
+            }
+            if (mode == MatchModes.PVP_TEAM && rankedStore != null) {
+                try {
+                    rankedStore.forget(event.getBattleId()); // 不计分也是了结：不销掉，换季会一直等这一局
+                } catch (SQLException e) {
+                    metrics.ratingUpdate(mode, RatingOutcome.ERROR);
+                    throw new StoreException("closing an unrated ranked battle failed battle=" + battle(event), e);
+                }
             }
             return Result.ignored(ignored.reason());
         }
@@ -280,10 +291,14 @@ public final class RatingStore {
                 return result;
             } catch (SQLException e) {
                 last = e;
+                // 提交的回包丢了也可以重跑：已经提交的那一次留下了入账标记，会判成重复
                 if (!RatingSqlErrors.isRetryable(e)) {
                     break;
                 }
-                log.warn("[rating] 入账事务被回滚（死锁 / 锁等待超时），第 {}/{} 次 battle={}: {}", attempt, MAX_ATTEMPTS, battle(event), e.toString());
+                String cause = AuthorityJdbc.rolledBackCause(e, false);
+                if (cause != null) {
+                    AuthorityJdbc.countRolledBack(cause, attempt, e);
+                }
                 if (attempt < MAX_ATTEMPTS && !backoff(attempt)) {
                     break;
                 }
@@ -311,7 +326,11 @@ public final class RatingStore {
                     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
                 }
                 c.setAutoCommit(false);
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c,APPLY_STATEMENT_TIMEOUT_SECONDS,true);
+                PlayerRouteAuthority.requireMeta(c,APPLY_STATEMENT_TIMEOUT_SECONDS,true);
+                // 锁序：角色行 → 入账标记 → 评分行（都按玩家号升序）→ 论剑与投榜来源
+                List<Long> ascending = new ArrayList<>(scored.sides().keySet());
+                ascending.sort(Long::compareUnsigned);
+                Set<Long> removed = roles.removed(c, ascending);
                 if(commitHook!=null&&commitHook.alreadyApplied(c,event)){c.rollback();finished=true;return Result.duplicate();}
                 if (!insertApplied(c, battleId, event.getMatchMode(), now)) {
                     if(commitHook!=null)commitHook.alreadyApplied(c,event);
@@ -320,41 +339,43 @@ public final class RatingStore {
                     return Result.duplicate();
                 }
                 int mode = event.getMatchMode();
-                Map<Long, Boolean> sides = scored.sides();
-                List<Long> ascending = new ArrayList<>(sides.keySet());
-                ascending.sort(Long::compareUnsigned);
-                for (Long pid : ascending) {
-                    ensureRow(c, pid, mode, now);
-                }
                 Map<Long, Long> pre = new LinkedHashMap<>();
-                Map<Long, Long> nextGames = new LinkedHashMap<>();
+                Map<Long, Score> scores = new LinkedHashMap<>();
                 for (Long pid : ascending) {
-                    long[] locked = lockRow(c, pid, mode);
-                    pre.put(pid, locked[0]);
-                    nextGames.put(pid, locked[1] + 1L);
+                    if (removed.contains(pid)) {
+                        pre.put(pid, RatingReader.DEFAULT_CENTI); // 他的评分行已随角色删掉：给对手算分按缺省分，自己不入账
+                        continue;
+                    }
+                    ensureRow(c, pid, mode, now);
+                    Score locked = lockRow(c, pid, mode);
+                    pre.put(pid, locked.ratingCenti());
+                    scores.put(pid, locked);
                 }
                 boolean rankedMode = rankedStore != null
-                        && mode == com.game.match.support.MatchModes.PVP_TEAM
+                        && mode == MatchModes.PVP_TEAM
                         && event.hasRankedContext() && event.getRankedContext().getSeasonId() != 0;
                 boolean zeroRoundRanked = rankedMode && event.getTotalRounds() == 0;
                 EloRules.Settlement settlement = zeroRoundRanked
                         ? new EloRules.Settlement(0.0, 0.0, 0.0, pre)
                         : EloRules.settle(scored, pre);
                 if (!zeroRoundRanked) {
-                    for (Long pid : ascending) {
-                        updateRow(c, pid, mode, settlement.nextCenti().get(pid), now);
+                    for (Map.Entry<Long, Score> member : scores.entrySet()) {
+                        Score old = member.getValue();
+                        long next = settlement.nextCenti().get(member.getKey());
+                        Score updated = new Score(next, next == old.ratingCenti() ? old.achievedMs() : now, old.games() + 1);
+                        updateRow(c, member.getKey(), mode, updated, now);
+                        member.setValue(updated);
                     }
                 }
                 long deltaACenti = settlement.deltaACenti();
                 setDelta(c, battleId, deltaACenti);
                 if (rankedMode) {
-                    var rankedCommit = rankedStore.recordBattleResultInTx(
-                            c, event, pre, settlement.nextCenti(), scored.roundCapDraw(), now);
+                    var rankedCommit = rankedStore.recordBattleResultInTx(c, event, pre, scores, scored.roundCapDraw(), now);
                     if (commitHook != null) {
-                        commitHook.appendRanked(c, event, rankedCommit, now);
+                        commitHook.appendRanked(c, event, rankedCommit);
                     }
                 } else if (commitHook != null) {
-                    commitHook.append(c, event, settlement.nextCenti(), nextGames, now);
+                    commitHook.append(c, event, scores);
                 }
                 c.commit();
                 finished = true;
@@ -396,11 +417,12 @@ public final class RatingStore {
             ps.setLong(2, RatingReader.DEFAULT_CENTI);
             ps.setLong(3, now);
             ps.setInt(4, mode);
+            ps.setLong(5, now);
             ps.executeUpdate();
         }
     }
 
-    private static long[] lockRow(Connection c, long playerId, int mode) throws SQLException {
+    private static Score lockRow(Connection c, long playerId, int mode) throws SQLException {
         try (PreparedStatement ps = prepare(c, SQL_LOCK_ROW, APPLY_STATEMENT_TIMEOUT_SECONDS)) {
             ps.setObject(1, PbMysql.uint64(playerId));
             ps.setInt(2, mode);
@@ -409,17 +431,18 @@ public final class RatingStore {
                     // 刚补过行、又在同一笔事务里：读不到只可能是有人在事务外删了它
                     throw new SQLException("评分行在补行之后不见了 player=" + Long.toUnsignedString(playerId) + " mode=" + mode);
                 }
-                return new long[] {rs.getLong(1), rs.getLong(2)};
+                return new Score(rs.getLong(1), rs.getLong(2), rs.getLong(3));
             }
         }
     }
 
-    private static void updateRow(Connection c, long playerId, int mode, long ratingCenti, long now) throws SQLException {
+    private static void updateRow(Connection c, long playerId, int mode, Score next, long now) throws SQLException {
         try (PreparedStatement ps = prepare(c, SQL_UPDATE_ROW, APPLY_STATEMENT_TIMEOUT_SECONDS)) {
-            ps.setLong(1, ratingCenti);
+            ps.setLong(1, next.ratingCenti());
             ps.setLong(2, now);
-            ps.setObject(3, PbMysql.uint64(playerId));
-            ps.setInt(4, mode);
+            ps.setLong(3, next.achievedMs());
+            ps.setObject(4, PbMysql.uint64(playerId));
+            ps.setInt(5, mode);
             ps.executeUpdate();
         }
     }
@@ -447,7 +470,7 @@ public final class RatingStore {
 
     /** 读一组玩家的 1V1 评分行（向后兼容旧入口）；R5 请显式传模式 {@link #find(int, Collection)}。 */
     public Map<Long, Rating> find(Collection<Long> playerIds) {
-        return find(com.game.match.support.MatchModes.ONE_V_ONE, playerIds);
+        return find(MatchModes.ONE_V_ONE, playerIds);
     }
 
     /**
@@ -457,7 +480,7 @@ public final class RatingStore {
      * @throws StoreException 读失败（库不可达、取连接或语句超时）
      */
     public Map<Long, Rating> find(int mode, Collection<Long> playerIds) {
-        if (!com.game.match.support.MatchModes.rated(mode)) {
+        if (!MatchModes.rated(mode)) {
             throw new IllegalArgumentException("不计分模式没有评分行: mode=" + mode);
         }
         List<Long> distinct = new ArrayList<>(new LinkedHashSet<>(playerIds));
@@ -491,7 +514,7 @@ public final class RatingStore {
 
     /** 读一名玩家的 1V1 评分行；没有行为 {@link Rating#fresh}。 */
     public Rating findOrFresh(long playerId) {
-        return findOrFresh(com.game.match.support.MatchModes.ONE_V_ONE, playerId);
+        return findOrFresh(MatchModes.ONE_V_ONE, playerId);
     }
 
     /** R5 按计分模式读一名玩家的评分行；不计分模式直接拒绝，没有行为 {@link Rating#fresh}。 */

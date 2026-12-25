@@ -38,6 +38,7 @@ import com.game.proto.guild.SetGuildMemberRoleRequest;
 import com.game.proto.guild.SetGuildMemberRoleResponse;
 import com.game.proto.guild.TransferGuildLeaderRequest;
 import com.game.proto.guild.TransferGuildLeaderResponse;
+import com.game.proto.SyncDomain;
 import com.game.proto.TipInfoMessage;
 import com.game.table.CommonErrorTip;
 import java.util.ArrayList;
@@ -53,8 +54,8 @@ import org.slf4j.LoggerFactory;
  * 成员管理与入帮申请（基线 guild_manage_logic.go:369-762；guild-spec §3.8–§3.15）：任免 / 踢人 / 转让 / 申请 / 撤回 / 本人申请列表 /
  * 待审名单 / 审批。这些请求体里<b>没有</b> player_id（协议刻意不放），操作者一律取会话。
  *
- * <p>前置顺序即错误优先级，各方法逐条照基线（§3）；检查归属区与闸门的范围<b>不对称</b>，必须照抄（§9.2 第 9 条）：
- * ListGuildApplications 两者都不查；ListMyGuildApplications 查归属区不查闸门；审批拒绝也查审批人的区与闸门。
+ * <p>前置顺序即错误优先级，各方法逐条照基线（§3）；检查归属区的范围<b>不对称</b>，必须照抄（§9.2 第 9 条）：
+ * ListGuildApplications 不查；审批拒绝只查审批人的区。
  * 写回包一律用事务内快照（含操作者本人，客户端 {@code Apply(GuildInfo)} 没有本人就判无效）。
  *
  * <p>全部方法阻塞，只在 guild-worker 线程上调用。线程安全。
@@ -113,12 +114,12 @@ public final class GuildManageService {
     }
 
     /**
-     * 任免（guild_manage_logic.go:369-401；§3.8）：clientWrite → 目标校验（14014 / 14015）→ role 只许 0 / 1（否则 14006「role not assignable」，
+     * 任免（guild_manage_logic.go:369-401；§3.8）：归属区 → 目标校验（14014 / 14015）→ role 只许 0 / 1（否则 14006「role not assignable」，
      * 设 3 与 2 都拒）→ operatorGuild → 事务。目标已是该角色 → 成功、不写库、不失效、不推送；确有变化才推 ROLE_CHANGED 给快照除帮主。
      * expected_guild_id 非 0：只在该帮任免，不在该帮 → 14002 + 操作者当前帮会快照（{@link #refuseExpectedGuild}）。
      */
     public SetGuildMemberRoleResponse setGuildMemberRole(long me, SetGuildMemberRoleRequest request, Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return roleTip(zone.tip());
         }
@@ -151,6 +152,7 @@ public final class GuildManageService {
         RoleChanged changed = ok.value();
         access.invalidate(changed.invalidation(), deadline);
         if (changed.changed()) {
+            pushes.bumpDigest(changed.guild().memberIds(), SyncDomain.SYNC_DOMAIN_GUILD);
             pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_ROLE_CHANGED, guildId, me, target, changed.pushRecipients());
         }
         return SetGuildMemberRoleResponse.newBuilder().setGuild(views.guildInfo(changed.guild(), me, deadline)).build();
@@ -171,13 +173,13 @@ public final class GuildManageService {
     // ================================================================ KickGuildMember（217）
 
     /**
-     * 踢人（guild_manage_logic.go:403-431；§3.9）：clientWrite → 目标校验 → operatorGuild → 事务。推 MEMBER_KICKED 给快照除操作者，
+     * 踢人（guild_manage_logic.go:403-431；§3.9）：归属区 → 目标校验 → operatorGuild → 事务。推 MEMBER_KICKED 给快照除操作者，
      * <b>再加被踢者本人</b>（否则他的界面会一直停在「我还在帮里」）。重踢已离开的人 → 14014。
      * expected_guild_id 非 0：只在该帮踢人，不在该帮 → 14002 + 操作者当前帮会快照；预检在存储的 G4 预读与事务外建行之前，
      * 不在预期帮的人碰不到那个帮的任何行。
      */
     public KickGuildMemberResponse kickGuildMember(long me, KickGuildMemberRequest request, Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return kickTip(zone.tip());
         }
@@ -204,6 +206,7 @@ public final class GuildManageService {
         }
         Kicked kicked = ok.value();
         access.invalidate(kicked.invalidation(), deadline);
+        pushes.bumpDigest(kicked.guild().memberIdsPlus(target), SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_MEMBER_KICKED, guildId, me, target, kicked.pushRecipients());
         return KickGuildMemberResponse.newBuilder().setGuild(views.guildInfo(kicked.guild(), me, deadline)).build();
     }
@@ -223,12 +226,12 @@ public final class GuildManageService {
     // ================================================================ TransferGuildLeader（216）
 
     /**
-     * 转让帮主（guild_manage_logic.go:433-457；§3.10）：clientWrite → 目标校验 → operatorGuild → 事务（原帮主按长老位余量降为长老或成员）。
+     * 转让帮主（guild_manage_logic.go:433-457；§3.10）：归属区 → 目标校验 → operatorGuild → 事务（原帮主按长老位余量降为长老或成员）。
      * 推 LEADER_TRANSFERRED 给快照除原帮主；回包里 actor 已是长老或成员（是长老才看得到待审数）。重放 → 14016。
      * expected_guild_id 非 0：只转让该帮，不在该帮 → 14002 + 操作者当前帮会快照。
      */
     public TransferGuildLeaderResponse transferGuildLeader(long me, TransferGuildLeaderRequest request, Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return transferTip(zone.tip());
         }
@@ -255,6 +258,7 @@ public final class GuildManageService {
         }
         Transferred transferred = ok.value();
         access.invalidate(transferred.invalidation(), deadline);
+        pushes.bumpDigest(transferred.guild().memberIds(), SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_LEADER_TRANSFERRED, guildId, me, target,
                 transferred.pushRecipients());
         return TransferGuildLeaderResponse.newBuilder().setGuild(views.guildInfo(transferred.guild(), me, deadline))
@@ -306,13 +310,13 @@ public final class GuildManageService {
     // ================================================================ ApplyJoinGuild（218）
 
     /**
-     * 申请入帮（guild_manage_logic.go:459-505；§3.11）：clientWrite（拿到归属区）→ guild_id = 0 → 14001「guild id is zero」→
+     * 申请入帮（guild_manage_logic.go:459-505；§3.11）：归属区 → guild_id = 0 → 14001「guild id is zero」→
      * 申请尝试配额（超额 → 公共限流码）→ 已在帮预检（14000）→ GuildRule[1]（缺行 → 故障）→ 事务（同帮重复申请 = 刷新有效期并成功）。
      * 映射自愈的比对基准是 0（申请人按定义不在目标帮）。
      * <b>只有新建行</b>、且冷却键拿到时才推 APPLICATION_RECEIVED（actor = target = 申请人）给事务内读到的长老与帮主。
      */
     public ApplyJoinGuildResponse applyJoinGuild(long me, ApplyJoinGuildRequest request, Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return applyTip(zone.tip());
         }
@@ -334,7 +338,10 @@ public final class GuildManageService {
             return applyTip(access.replyFor(me, guildId, 0, outcome.rejection(), deadline));
         }
         Applied applied = ok.value();
-        // 申请不失效任何缓存（pending_application_count 不进缓存）；刷新有效期对审批人来说什么都没变，不推
+        // 申请不失效任何缓存（pending_application_count 不进缓存）。摘要不受推送冷却限制：被冷却挡掉的那次，审批人落地后的待审数也变了；
+        // 刷新有效期只有申请人自己的列表变（那时 reviewerIds 为空），也不推
+        pushes.bumpDigest(List.of(me), SyncDomain.SYNC_DOMAIN_GUILD_APPLICATION);
+        pushes.bumpDigest(applied.reviewerIds(), SyncDomain.SYNC_DOMAIN_GUILD);
         if (applied.inserted() && applyPushGate.tryMark(guildId, me, deadline)) {
             pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_APPLICATION_RECEIVED, guildId, me, me, applied.reviewerIds());
         }
@@ -348,11 +355,11 @@ public final class GuildManageService {
     // ================================================================ CancelGuildApplication（219）
 
     /**
-     * 撤回申请（guild_manage_logic.go:507-530；§3.12）：clientWrite → guild_id = 0 → 14018「guild id is zero」→ 事务。从不推送；重复撤回 → 14018。
+     * 撤回申请（guild_manage_logic.go:507-530；§3.12）：归属区 → guild_id = 0 → 14018「guild id is zero」→ 事务。从不推送；重复撤回 → 14018。
      */
     public CancelGuildApplicationResponse cancelGuildApplication(long me, CancelGuildApplicationRequest request,
                                                                  Deadline deadline) {
-        ZoneCheck zone = access.clientWrite(me, deadline);
+        ZoneCheck zone = access.clientZone(me, deadline);
         if (zone.rejected()) {
             return cancelTip(zone.tip());
         }
@@ -364,7 +371,23 @@ public final class GuildManageService {
         if (!outcome.isOk()) {
             return cancelTip(access.replyFor(me, guildId, 0, outcome.rejection(), deadline));
         }
+        pushes.bumpDigest(List.of(me), SyncDomain.SYNC_DOMAIN_GUILD_APPLICATION);
+        bumpReviewersAfterCancel(guildId, me, deadline);
         return CancelGuildApplicationResponse.getDefaultInstance();
+    }
+
+    /**
+     * 撤回之后目标帮审批人的待审数少了一条。撤回事务不回这组人，提交后读一次帮会；读不到只记日志：撤回已经成功，
+     * 审批人打开帮会界面时的拉取兜底。
+     */
+    private void bumpReviewersAfterCancel(long guildId, long applicant, Deadline deadline) {
+        try {
+            cache.guild(guildId, deadline).ifPresent(guild ->
+                    pushes.bumpDigest(GuildSnapshots.toData(guild).reviewerIds(), SyncDomain.SYNC_DOMAIN_GUILD));
+        } catch (RuntimeException e) {
+            log.warn("[guild] load guild {} after player {} withdrew an application failed, reviewers not bumped: {}",
+                    Long.toUnsignedString(guildId), Long.toUnsignedString(applicant), e.toString());
+        }
     }
 
     private static CancelGuildApplicationResponse cancelTip(GuildTip tip) {
@@ -374,7 +397,7 @@ public final class GuildManageService {
     // ================================================================ ListMyGuildApplications（222）
 
     /**
-     * 本人的申请列表（guild_manage_logic.go:534-614；§3.13）：查归属区<b>不查闸门</b>（合服窗口里看一眼自己的申请是安全的）→ 已在帮
+     * 本人的申请列表（guild_manage_logic.go:534-614；§3.13）：查归属区 → 已在帮
      * （缓存 &gt; 0 且复核 &gt; 0）→ 成功并回空列表 → 未过期申请至多 10 条 → 每行读一次帮会（<b>任一行出错 → 整体故障</b>；不存在或不在本区 → 跳过）
      * → 帮主名一次批量回填。
      */
@@ -393,8 +416,8 @@ public final class GuildManageService {
         for (ApplicationRow row : rows) {
             // 读不出来就整体失败：静默跳过会让玩家看到一份「少了几行」的列表
             Optional<GuildSnapshot> guild = cache.guild(row.guildId(), deadline);
-            if (guild.isEmpty() || guild.get().getZoneId() != zone.zoneId()) {
-                continue; // 已解散，或回滚合服留下的跨区残留行（最多存在一个有效期）
+            if (guild.isEmpty() || !access.sameZone(guild.get().getZoneId(), zone.zoneId())) {
+                continue; // 已解散，或撤销合服留下的跨区残留行（最多存在一个有效期）
             }
             visible.add(new MyApplication(row, GuildSnapshots.toData(guild.get())));
         }
@@ -405,7 +428,7 @@ public final class GuildManageService {
     // ================================================================ ListGuildApplications（221）
 
     /**
-     * 待审名单（guild_manage_logic.go:620-656；§3.14）：<b>不查归属区、不查闸门</b> → operatorGuild（14002）→ 非锁定读 MySQL 权威 role：
+     * 待审名单（guild_manage_logic.go:620-656；§3.14）：<b>不查归属区</b> → operatorGuild（14002）→ 非锁定读 MySQL 权威 role：
      * 不是成员 → 自愈映射后 14002「not a member of the guild」；不到长老 → 14016「officer rank required」→ GuildRule[1]（缺行 → 故障）→
      * 有效申请（I1 过滤）至多 max_pending_applications_per_guild 条 → 在线一次 + 名字一次。
      */
@@ -436,7 +459,7 @@ public final class GuildManageService {
 
     /**
      * 审批（guild_manage_logic.go:689-762；§3.15、§7.10）：申请人 = 0 → 14018 → 审批自己 → 14015 → 归属区：通过时审批人与申请人<b>一条 IN 查询</b>，
-     * 拒绝只查审批人（查询出错 → 故障）→ 审批人归属区未知 → 14012 → 闸门（审批人的区）→ 通过时申请人归属区未知 → 14018
+     * 拒绝只查审批人（查询出错 → 故障）→ 审批人归属区未知 → 14012 → 通过时申请人归属区未知 → 14018
      * 「applicant home zone unknown」→ operatorGuild → 事务。通过 → MEMBER_JOINED 给快照（含新成员）除审批人；拒绝 → APPLICATION_REJECTED
      * 只推申请人。通过与拒绝都回快照。
      */
@@ -455,10 +478,6 @@ public final class GuildManageService {
         ZoneCheck mine = access.zoneOf(zones, me);
         if (mine.rejected()) {
             return reviewTip(mine.tip());
-        }
-        GuildTip fenced = access.mergeFenceTip(mine.zoneId());
-        if (fenced != null) {
-            return reviewTip(fenced);
         }
         int applicantZone = 0;
         if (approve) {
@@ -481,6 +500,10 @@ public final class GuildManageService {
         }
         Reviewed reviewed = ok.value();
         access.invalidate(reviewed.invalidation(), deadline);
+        // 通过：全体（已含申请人）的帮会页都变了；拒绝：只有审批人的待审数变了
+        pushes.bumpDigest(List.of(applicant), SyncDomain.SYNC_DOMAIN_GUILD_APPLICATION);
+        pushes.bumpDigest(reviewed.approved() ? reviewed.guild().memberIds() : reviewed.guild().reviewerIds(),
+                SyncDomain.SYNC_DOMAIN_GUILD);
         pushes.notify(reviewed.approved() ? GuildChangeKind.GUILD_CHANGE_KIND_MEMBER_JOINED
                         : GuildChangeKind.GUILD_CHANGE_KIND_APPLICATION_REJECTED,
                 guildId, me, applicant, reviewed.pushRecipients());

@@ -1,0 +1,98 @@
+# 采集栈的配置（deploy/observability）、告警规则与看板里的表达式，让它们自己的程序各读一遍；组合型告警再用假数据跑一遍，看该响的时候响不响
+# （用例在 deploy/observability/prometheus/tests/）。指标名对不对由单测 AlertRuleMetricsTest 与 DashboardMetricsTest 核对。
+#
+# 红了由改坏它的那次提交来修，修好之前别往集群里装：Alloy 或 Loki 读不懂配置就起不来，日志会断。
+# 共同约定（runner、action 钉 SHA、失败转 annotation）见 ci.yml 文件头。
+name: Observability
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/observability/**', 'deploy/k8s/*-alerts.yaml', '.github/workflows/observability.yml']
+  pull_request:
+    branches: [main]
+    paths: ['deploy/observability/**', 'deploy/k8s/*-alerts.yaml', '.github/workflows/observability.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROMETHEUS_IMAGE: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+
+jobs:
+  check:
+    name: 配置、表达式与告警行为
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 逐项核对
+        working-directory: deploy/observability
+        run: |
+          failed=0
+          # check <名字> <命令…>：失败转成 annotation，全部跑完再一起报
+          check() {
+            local name=$1 out
+            shift
+            if out=$("$@" 2>&1); then
+              echo "ok $name"
+              return
+            fi
+            failed=1
+            echo "$out"
+            echo "::error title=$name::$(tail -n 5 <<< "$out" | tr '\n' ' ')"
+          }
+          # 用的就是清单里那个镜像
+          image() { sed -nE 's|^ *image: ([^ ]+)$|\1|p' "$1" | head -n 1; }
+          mount=(-v "$PWD:/c:ro")
+          s3=(-e S3_ENDPOINT=s3.example.com -e S3_REGION=us-east-1 -e S3_INSECURE=false -e S3_ACCESS_KEY_ID=check
+              -e S3_SECRET_ACCESS_KEY=check -e LOKI_S3_BUCKET=loki -e TEMPO_S3_BUCKET=tempo)
+
+          check "kustomization.yaml" kubectl kustomize .
+          for config in node trace-gateway; do
+            check "alloy/$config.alloy" docker run --rm "${mount[@]}" "$(image alloy/alloy.yaml)" validate "/c/alloy/$config.alloy"
+          done
+          check "loki/config.yaml" docker run --rm "${mount[@]}" "${s3[@]}" "$(image loki/loki.yaml)" \
+            -config.file=/c/loki/config.yaml -config.expand-env=true -verify-config
+          check "tempo/config.yaml" docker run --rm "${mount[@]}" "${s3[@]}" "$(image tempo/tempo.yaml)" \
+            -config.file=/c/tempo/config.yaml -config.expand-env=true -config.verify=true
+
+          # promtool 只认规则文件：PrometheusRule 取 spec；看板的每个表达式包成一条记录规则，变量换成具体值
+          rules="$RUNNER_TEMP/rules"
+          mkdir "$rules"
+          for file in prometheus/*-alerts.yaml ../k8s/*-alerts.yaml; do
+            yq 'select(.kind == "PrometheusRule") | .spec' "$file" > "$rules/$(basename "$file")"
+          done
+          for file in grafana/dashboards/*.json; do
+            jq '{groups: [{name: .uid, rules: [.panels[].targets[]? | select(.datasource.type == "prometheus")
+                  | {record: "dashboard", expr: (.expr | gsub("\\$__rate_interval"; "5m") | gsub("\\$(namespace|zone|instance)"; "x"))}]}]}' \
+              "$file" > "$rules/$(basename "$file")"
+          done
+          for file in "$rules"/*; do
+            check "promql $(basename "$file")" docker run --rm -i --entrypoint promtool "$PROMETHEUS_IMAGE" check rules --lint=none < "$file"
+          done
+
+          # 组合型规则（and / or / unless / on / offset）写错一个标签就永远不响，每条都要有一个会响的用例
+          uncovered() {
+            local missing
+            missing=$(comm -23 \
+              <(for file in "$rules"/*-alerts.yaml; do yq -o=json '.groups' "$file"; done \
+                | jq -r '.[].rules[] | select(.expr | gsub("\"[^\"]*\""; "") | test("\\b(and|or|unless|on|offset)\\b")) | .alert' | sort -u) \
+              <(yq -o=json '.tests' prometheus/tests/combined-alerts.test.yaml \
+                | jq -r '.[].alert_rule_test[] | select(.exp_alerts | length > 0) | .alertname' | sort -u))
+            [ -z "$missing" ] || { echo "no firing case in prometheus/tests/combined-alerts.test.yaml for:" $missing; return 1; }
+          }
+          check "alert cases" uncovered
+          # promtool 会逐字比说明文字，这里只看什么时候响，所以去掉 annotations
+          cases="$RUNNER_TEMP/alert-cases"
+          mkdir "$cases"
+          cp prometheus/tests/combined-alerts.test.yaml "$cases"
+          for file in "$rules"/*-alerts.yaml; do
+            yq 'del(.groups[].rules[].annotations)' "$file" > "$cases/$(basename "$file")"
+          done
+          check "alert behaviour" docker run --rm -v "$cases:/cases:ro" --entrypoint promtool "$PROMETHEUS_IMAGE" \
+            test rules /cases/combined-alerts.test.yaml
+          exit $failed

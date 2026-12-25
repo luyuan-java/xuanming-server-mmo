@@ -143,8 +143,8 @@ final class FakeMatchWorld implements AutoCloseable {
         REPLY_TO_CANCEL,
         /** 不清上一局的 ready 票：打完再排回 16001。 */
         KEEP_READY_TICKET,
-        /** 16000 的文案用了全角逗号。 */
-        FULL_WIDTH_COMMA,
+        /** 16000 又带上了服务端写死的中文。 */
+        CHINESE_TEXT,
         /** 大厅上先 143 后 177。 */
         START_BEFORE_ASSIGNED,
         /** 拒绝切磋时 154 也推给了应答者。 */
@@ -204,7 +204,7 @@ final class FakeMatchWorld implements AutoCloseable {
         BARRIER_BATTLE_ENDS_EARLY,
         /**
          * 切磋局只有一个回合：参战者在局里发第一条 163 之后，这一局随即自己打完（模拟真服务端上「切磋双方带着上一局的残血进场，
-         * 不开自动的切磋局 6 s 就结束」——S12 在局里只来得及发一条 163，等不了 ready 残留）。
+         * 不开自动的切磋局一个回合就结束」——S12 在局里只来得及发一条 163，等不了 ready 残留）。
          */
         CHALLENGE_ENDS_AFTER_FIRST_WATCH,
         /** 163 成功的应答带了一个 id = 0 的空 error_message。 */
@@ -727,16 +727,17 @@ final class FakeMatchWorld implements AutoCloseable {
         int mode = join.getModeValue();
         int config = join.getBattleConfigId();
         if (mode == MODE_PVE_TEAM && config != 1) {
-            reply(ch, request, rejected(BattleSmokeChecks.TIP_TEAM_SIZE_NOT_CONFIGURED, BattleSmokeChecks.TEXT_TEAM_SIZE_NOT_CONFIGURED, ""));
+            reply(ch, request, rejected(BattleSmokeChecks.TIP_TEAM_SIZE_NOT_CONFIGURED, ""));
             return;
         }
         if (mode != MODE_5V5 && mode != MODE_1V1 && mode != MODE_PVE_SOLO && mode != MODE_PVE_TEAM) {
-            reply(ch, request, rejected(BattleSmokeChecks.TIP_MODE_NOT_OPEN, BattleSmokeChecks.TEXT_MODE_NOT_OPEN, ""));
+            reply(ch, request, rejected(BattleSmokeChecks.TIP_MODE_NOT_OPEN, ""));
             return;
         }
         if (player.lock != 0) {
-            String text = faults.contains(Fault.FULL_WIDTH_COMMA) ? BattleSmokeChecks.TEXT_IN_BATTLE.replace(',', '，') : BattleSmokeChecks.TEXT_IN_BATTLE;
-            reply(ch, request, rejected(BattleSmokeChecks.TIP_IN_BATTLE, text, ""));
+            JoinQueueResponse refused = rejected(BattleSmokeChecks.TIP_IN_BATTLE, "");
+            reply(ch, request, faults.contains(Fault.CHINESE_TEXT)
+                    ? refused.toBuilder().setErrorMessage(refused.getErrorMessage().toBuilder().addParameters("战斗尚未结束")).build() : refused);
             return;
         }
         if (player.ticket != null) {
@@ -744,7 +745,7 @@ final class FakeMatchWorld implements AutoCloseable {
             if (player.ticket.state == QueueState.QUEUE_STATE_READY && !faults.contains(Fault.KEEP_READY_TICKET)) {
                 player.ticket = null;
             } else {
-                reply(ch, request, rejected(BattleSmokeChecks.TIP_ALREADY_QUEUED, BattleSmokeChecks.TEXT_ALREADY_QUEUED, player.ticket.id));
+                reply(ch, request, rejected(BattleSmokeChecks.TIP_ALREADY_QUEUED, player.ticket.id));
                 return;
             }
         }
@@ -784,8 +785,7 @@ final class FakeMatchWorld implements AutoCloseable {
         Battle battle = battles.get(battleId);
         RequestBattleTicketResponse.Builder response = RequestBattleTicketResponse.newBuilder();
         if (battle == null) {
-            response.setErrorMessage(TipInfoMessage.newBuilder().setId(BattleSmokeChecks.TIP_INVALID_PARAMETER)
-                    .addParameters(BattleSmokeChecks.TEXT_BATTLE_GONE));
+            response.setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER));
         } else if (!battle.finished && battle.observers.contains(player.id)) {
             // 观众也能补签：按观众角色签，与 163 之后推的那张 177 逐字节相同
             BattleAssignedS2C ticket = observerTicket(battle, player.id);
@@ -810,22 +810,22 @@ final class FakeMatchWorld implements AutoCloseable {
         TipInfoMessage reject = null;
         String exit = "ok";
         if (targetId == 0 || targetId == player.id) {
-            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_SELF, BattleSmokeChecks.TEXT_CHALLENGE_SELF);
+            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_SELF);
             exit = "self";
         } else if (faults.contains(Fault.CHALLENGE_TARGET_ALWAYS_OFFLINE)) {
-            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE, BattleSmokeChecks.TEXT_CHALLENGE_TARGET_OFFLINE);
+            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE);
             exit = "target_offline";
         } else if (player.lock != 0) {
-            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_SELF_BUSY, BattleSmokeChecks.TEXT_CHALLENGE_SELF_BUSY);
+            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_SELF_BUSY);
             exit = "self_busy";
         } else if (target != null && target.lock != 0) {
-            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_TARGET_BUSY, BattleSmokeChecks.TEXT_CHALLENGE_TARGET_BUSY);
+            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_TARGET_BUSY);
             exit = "target_busy";
         } else if (target == null || !target.online) {
-            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE, BattleSmokeChecks.TEXT_CHALLENGE_TARGET_OFFLINE);
+            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE);
             exit = "target_offline";
         } else if (target.pendingChallenge != 0) {
-            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_PENDING, BattleSmokeChecks.TEXT_CHALLENGE_PENDING);
+            reject = tip(BattleSmokeChecks.TIP_CHALLENGE_PENDING);
             exit = "pending";
         }
         // 同真服务端：每个出口都计数（挑战自己被拒也算一次 invite）
@@ -849,13 +849,13 @@ final class FakeMatchWorld implements AutoCloseable {
         if (pending == null) {
             challengeExits.merge("respond|expired", 1, Integer::sum);
             reply(ch, request, RespondChallengeResponse.newBuilder()
-                    .setErrorMessage(tip(BattleSmokeChecks.TIP_CHALLENGE_EXPIRED, BattleSmokeChecks.TEXT_CHALLENGE_EXPIRED)).build());
+                    .setErrorMessage(tip(BattleSmokeChecks.TIP_CHALLENGE_EXPIRED)).build());
             return;
         }
         if (pending.target() != player.id) {
             challengeExits.merge("respond|not_target", 1, Integer::sum);
             reply(ch, request, RespondChallengeResponse.newBuilder()
-                    .setErrorMessage(tip(BattleSmokeChecks.TIP_CHALLENGE_NOT_TARGET, BattleSmokeChecks.TEXT_CHALLENGE_NOT_TARGET)).build());
+                    .setErrorMessage(tip(BattleSmokeChecks.TIP_CHALLENGE_NOT_TARGET)).build());
             return;
         }
         challenges.remove(pending.id());
@@ -893,24 +893,24 @@ final class FakeMatchWorld implements AutoCloseable {
      */
     private void watchBattle(Channel ch, ClientRequest request, Player player, long requested) {
         if (player == null) {
-            watchRejected(ch, request, "internal", MatchErrorTip.match_error.kMatchInternal_VALUE, "缺少玩家身份");
+            watchRejected(ch, request, "internal", MatchErrorTip.match_error.kMatchInternal_VALUE);
             return;
         }
         if (player.ticket != null) {
             // 任意状态的票都挡：ready 残留也一样，163 不让它过期（BW1；它只按 153 被查到的次数过期，见 queueState）
-            watchRejected(ch, request, "queued", SpectateSteps.TIP_QUEUED, SpectateSteps.TEXT_QUEUED);
+            watchRejected(ch, request, "queued", SpectateSteps.TIP_QUEUED);
             endChallengeAfterFirstWatch(player);
             return;
         }
         if (player.lock != 0) {
-            watchRejected(ch, request, "in_battle", SpectateSteps.TIP_IN_BATTLE, SpectateSteps.TEXT_IN_BATTLE);
+            watchRejected(ch, request, "in_battle", SpectateSteps.TIP_IN_BATTLE);
             endChallengeAfterFirstWatch(player);
             return;
         }
         // 可见性闸：计分局 / 切磋不可观战，回的与「不存在」逐字节相同，且不清退旧观战（mmorpg battle-spectate-tiered-fanout.md §10 第 6 条）
         Battle specified = requested == 0 ? null : battles.get(requested);
         if (specified != null && specified.mode != MODE_PVE_SOLO && specified.mode != MODE_PVE_TEAM && !faults.contains(Fault.WATCH_DUEL_ALLOWED)) {
-            watchRejected(ch, request, "not_found", SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND);
+            watchRejected(ch, request, "not_found", SpectateSteps.TIP_NOT_WATCHABLE);
             return;
         }
         if (player.watching != 0) {
@@ -935,7 +935,7 @@ final class FakeMatchWorld implements AutoCloseable {
             } else {
                 target = battles.get(requested);
                 if (target == null) {
-                    watchRejected(ch, request, "not_found", SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND);
+                    watchRejected(ch, request, "not_found", SpectateSteps.TIP_NOT_WATCHABLE);
                     return;
                 }
             }
@@ -945,13 +945,13 @@ final class FakeMatchWorld implements AutoCloseable {
                     watchable.remove(target.id);
                 }
                 if (requested != 0) {
-                    watchRejected(ch, request, "not_found", SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND);
+                    watchRejected(ch, request, "not_found", SpectateSteps.TIP_NOT_WATCHABLE);
                     return;
                 }
                 continue;
             }
             if (target.members.contains(player.id)) {
-                watchRejected(ch, request, "rejected", SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_WATCHABLE);
+                watchRejected(ch, request, "rejected", SpectateSteps.TIP_NOT_WATCHABLE);
                 return;
             }
             player.watching = target.id;
@@ -964,12 +964,12 @@ final class FakeMatchWorld implements AutoCloseable {
             reply(ch, request, accepted.build());
             return;
         }
-        watchRejected(ch, request, "no_battle", SpectateSteps.TIP_NO_BATTLE, SpectateSteps.TEXT_NO_BATTLE);
+        watchRejected(ch, request, "no_battle", SpectateSteps.TIP_NO_BATTLE);
     }
 
-    private void watchRejected(Channel ch, ClientRequest request, String outcome, int code, String text) {
+    private void watchRejected(Channel ch, ClientRequest request, String outcome, int code) {
         watchOutcomes.merge(outcome, 1, Integer::sum);
-        reply(ch, request, WatchBattleResponse.newBuilder().setErrorMessage(tip(code, text)).build());
+        reply(ch, request, WatchBattleResponse.newBuilder().setErrorMessage(tip(code)).build());
     }
 
     /**
@@ -1280,7 +1280,7 @@ final class FakeMatchWorld implements AutoCloseable {
                 fin(ch);
             } else {
                 // 观众不能发别的战斗上行
-                reply(ch, request, SetAutoBattleResponse.newBuilder().setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER, "观众")).build());
+                reply(ch, request, SetAutoBattleResponse.newBuilder().setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER)).build());
             }
             return;
         }
@@ -1297,14 +1297,14 @@ final class FakeMatchWorld implements AutoCloseable {
             if (battle.finished && battle.lingering) {
                 // 这一局已经自己打完：房间没了之后才读到的 162 回拒绝（排在这条直连的 150 之后），然后 FIN
                 reply(ch, request, SetAutoBattleResponse.newBuilder()
-                        .setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER, "战斗不存在")).build());
+                        .setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER)).build());
                 fin(ch);
                 return;
             }
             if (faults.contains(Fault.FIRST_AUTO_REJECTED) && autoRequests == rejectAutoAt) {
                 // 拒绝在前；这一局随后照样「打完」（当作回合超时的默认行动），没有人再收到 162 的应答
                 reply(ch, request, SetAutoBattleResponse.newBuilder()
-                        .setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER, "战斗不存在")).build());
+                        .setErrorMessage(tip(BattleSmokeChecks.TIP_INVALID_PARAMETER)).build());
                 battle.autos.add(session.playerId());
                 if (!battle.finished && battle.autos.containsAll(battle.members)) {
                     finish(battle, null, null);
@@ -1551,12 +1551,12 @@ final class FakeMatchWorld implements AutoCloseable {
         return AccountSimplePlayerWrapper.newBuilder().setPlayer(AccountSimplePlayer.newBuilder().setPlayerId(playerId)).build();
     }
 
-    private static JoinQueueResponse rejected(int code, String text, String ticket) {
-        return JoinQueueResponse.newBuilder().setErrorCode(code).setErrorMessage(tip(code, text)).setQueueTicket(ticket).build();
+    private static JoinQueueResponse rejected(int code, String ticket) {
+        return JoinQueueResponse.newBuilder().setErrorCode(code).setErrorMessage(tip(code)).setQueueTicket(ticket).build();
     }
 
-    private static TipInfoMessage tip(int code, String text) {
-        return TipInfoMessage.newBuilder().setId(code).addParameters(text).build();
+    private static TipInfoMessage tip(int code) {
+        return TipInfoMessage.newBuilder().setId(code).build();
     }
 
     /** 应答：回显请求的消息号与 id。 */

@@ -16,11 +16,19 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.LongStream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 
 /** 覆盖 2026-11-10/12 匹配投榜/摘榜发件箱按 64 片 HRW 分工与循环活性。 */
 class MatchOutboxShardingAndLivenessTest {
+
+    /** 片号写进榜侧的主键，换个算法就接到别的游标上去了：docs/design/launch-irreversible-parameters.md 1.9。 */
+    @Test
+    void 投榜来源片号的字面金样() {
+        assertThat(LongStream.of(0L, 5004L, 2_558_316_640_067_307_269L, Long.MIN_VALUE, -1L).mapToObj(RatingRankOutbox::sourceShard))
+                .containsExactly(0, 12, 5, 0, 63);
+    }
 
     @Test
     void 摘榜发件箱按playerId分64片且LIMIT前置_canary不读库_关闭时摘除活性序列() throws Exception {

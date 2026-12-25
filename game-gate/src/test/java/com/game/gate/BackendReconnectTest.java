@@ -42,22 +42,20 @@ import org.junit.jupiter.api.Test;
  * <p>结论（Dubbo 3.3.6 的 Triple 客户端）：
  * <ol>
  *   <li>后端不在时引用照样建得出来（{@code check = false}），调用<b>立刻</b>失败（不挂满 5 s 超时），dispatcher 把它翻成带请求号的信封 1003；</li>
- *   <li>建引用时的首次建连没连上，下一次重连排在 60 s 之后（{@code max(dubbo.application.least-reconnect-duration = 60 s, 心跳超时 / 3)}；
- *       机制见 game-api {@code SceneAssetOpClients#RECONNECT_INTERVAL} 的说明），所以后端起来之后引用<b>不会马上</b>恢复——晚于 gate 启动的后端
- *       要等到 gate 的下一次重连（本机实测 57–60 s）才通；</li>
+ *   <li>建引用时的首次建连没连上，下一次重连排在 {@code max(least-reconnect-duration, 心跳超时 / 3)} 之后（机制见 game-api
+ *       {@code NodeRpcClients#RECONNECT_INTERVAL} 的说明）。Dubbo 缺省是 60 s（本机实测 57–60 s 才通），本仓的静态直连引用统一改成
+ *       5 s（{@link com.game.api.rpc.DubboReconnectParameters}）；</li>
  *   <li>重连是自动的：到点之后同一个引用自己连上，不用重启 gate。</li>
  * </ol>
  *
- * <p>由此定下两件事。其一，本机切片（{@code tools/local/start-slice.sh}）里<b>后端必须先于 gate 启动</b>：game-match 排在 game-team 与 game-gate 之前，
- * 而不是规格草案写的「game-battle 之后」（那样它晚于 gate，切片报「全部就绪」后的头一分钟里 MatchService 的 10 个号一律 1003）。
- * 其二，运行中重启任何一个后端（例如 game-match 的发号租约丢失后必须重启它，match-spec §9.8）都不用重启 gate，但后端回来之后最长还要等约一个
- * 重连周期，这段时间它的消息仍是信封 1003。按节点直连的编程式客户端（{@code NodeRpcClients}）早已把这个间隔压到 1 s；gate 这几个静态直连的
- * 引用（{@link GateConfiguration}）用的还是 Dubbo 缺省的 60 s——要不要一并压小是运维取舍，本类只钉现状。
+ * <p>所以运行中重启任何一个后端（例如 game-match 的发号租约丢失后必须重启它，match-spec §9.8）都不用重启 gate：后端回来之后最长再等约一个
+ * 重连周期，这段时间它的消息仍是信封 1003。本机切片（{@code tools/local/start-slice.sh}）仍让后端先于 gate 启动，免得刚报「全部就绪」的头几秒里
+ * MatchService 的 10 个号回 1003。按节点直连的编程式客户端（{@code NodeRpcClients}）用的是 1 s。
  *
  * <p>测法：调用方与提供方各在自己的 Dubbo 框架模型里（等价于两个进程），调用方 / 提供方鉴权过滤器照常生效（测试密钥由 surefire 注入
  * {@code GAME_DUBBO_SECRET}）。引用按 {@link GateConfiguration#matchClientMessageService()} 上的注解建——group、{@code check}、方法级重试都取自
- * 那个注解，直连地址换成本测试的随机端口，超时取 gate 的 {@code dubbo.consumer.timeout}（5 s）。第 3 条要等到重连那一刻：生产参数下是 60 s，
- * 用例里只把重连间隔调到 1 s（见 {@link #FAST_RECONNECT}，与 {@code NodeRpcClients} 用的是同两个 URL 参数），走的仍是同一段重连代码。
+ * 那个注解，直连地址换成本测试的随机端口，超时取 gate 的 {@code dubbo.consumer.timeout}（5 s）。第 3 条要连着等两次重连，用例里把重连间隔
+ * 调到 1 s（见 {@link #FAST_RECONNECT}，与 {@code NodeRpcClients} 用的是同两个 URL 参数），走的仍是同一段重连代码。
  */
 class BackendReconnectTest {
 
@@ -67,13 +65,11 @@ class BackendReconnectTest {
     private static final long VERDICT_WAIT_MS = CALL_TIMEOUT_MS + 5_000L;
     /** 「不在的后端要立刻失败」的上限：实测 1–40 ms，放宽到 2 s 仍远小于调用超时。 */
     private static final long FAIL_FAST_MS = 2_000;
-    /** 后端起来之后观察多久「仍然连不上」：生产参数下重连间隔是 60 s，这里看 5 s（1 s 一次的重连早就该连上了）。 */
-    private static final Duration STILL_DOWN_WINDOW = Duration.ofSeconds(5);
-    /** 重连间隔调到 1 s 之后等引用恢复的上限（实测 2–4 s；Windows 上连一个关着的本机端口自己就要约 2 s 才报拒绝）。 */
+    /** 等引用恢复的上限（重连间隔 1 s 时实测 2–4 s；Windows 上连一个关着的本机端口自己就要约 2 s 才报拒绝），比 Dubbo 缺省的 60 s 小得多。 */
     private static final Duration RECOVERY_LIMIT = Duration.ofSeconds(30);
     /**
-     * 把重连间隔从 60 s 调到 1 s 的两个 URL 参数：间隔 = max(least-reconnect-duration, 心跳超时 / 3)，心跳超时缺省 = 3 × 心跳，
-     * 所以两个一起给（同 {@code NodeRpcClients} / {@code SceneAssetOpClients} 的做法）。只用于等「自己连上」那一刻，gate 的生产引用不设它们。
+     * 把重连间隔调到 1 s 的两个 URL 参数：间隔 = max(least-reconnect-duration, 心跳超时 / 3)，心跳超时缺省 = 3 × 心跳，
+     * 所以两个一起给（同 {@code NodeRpcClients} 的做法）。
      */
     private static final Map<String, String> FAST_RECONNECT = Map.of(
             Constants.LEAST_RECONNECT_DURATION_KEY, "1000",
@@ -138,7 +134,7 @@ class BackendReconnectTest {
     }
 
     @Test
-    void 后端不在时引用照样建得出来_调用立刻失败_后端起来之后也不会马上恢复_所以切片里后端必须先于gate启动() throws Exception {
+    void 后端不在时引用照样建得出来_调用立刻失败_后端起来之后按生产的5秒间隔自己连上_不等Dubbo缺省的60秒() throws Exception {
         int port = freePort();
 
         // gate 先起、后端端口上没有人：check = false 的引用照样建得出来（referTo 里断言）
@@ -199,7 +195,7 @@ class BackendReconnectTest {
     /**
      * 按 GateConfiguration 里 match 引用的注解建一个直连引用（地址换成本测试的端口）。
      *
-     * @param urlParameters 附加的 URL 参数；生产没有（空表），只有等「自己连上」的用例给 {@link #FAST_RECONNECT}
+     * @param urlParameters 盖在注解参数之上的 URL 参数；空表 = 与生产相同
      */
     private ClientMessageService referTo(int port, Map<String, String> urlParameters) throws NoSuchMethodException {
         DubboReference annotation = GateConfiguration.class.getDeclaredMethod("matchClientMessageService")

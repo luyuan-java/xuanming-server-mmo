@@ -41,14 +41,24 @@ public final class ManualContractPlanner {
     private ManualContractPlanner() {
     }
 
-    /** 6 种人工处置动作。 */
+    /** 人工处置动作；{@code show} 按这个次序列每种动作能否处理。 */
     public enum Action {
         RESUME("resume"),
         REISSUE("reissue"),
+        /** 把已扣进托管的资产原样退回。官方订单（kind 1）没有托管：它的 refund 是判定不交付，由商城退回原款。 */
         REFUND("refund"),
         PARTIAL("partial"),
         REDIRECT("redirect"),
-        VOID_AUCTION("void-auction");
+        VOID_AUCTION("void-auction"),
+        /** 不再发任何腿，按腿的结局把官方订单就地结案。 */
+        CLOSE_AS_IS("close-as-is"),
+        // 下面三种改合同卖家的店铺信用，不改合同，也不要求合同转了人工（ManualContractService.resolveSellerCredit）。
+        /** 登记一次核实过的违约、欺诈或恶意拒付：扣信用分、凭证留底。 */
+        SELLER_VIOLATION("seller-violation"),
+        /** 撤销登记错的那一次违约：分还回去，凭证留着、标成已撤销。 */
+        SELLER_VIOLATION_REVOKE("seller-violation-revoke"),
+        /** 把异地换机误清的信用补回去。 */
+        SELLER_CREDIT_RESTORE("seller-credit-restore");
 
         private final String wire;
 
@@ -58,6 +68,10 @@ public final class ManualContractPlanner {
 
         public String wire() {
             return wire;
+        }
+
+        boolean changesSellerCredit() {
+            return this == SELLER_VIOLATION || this == SELLER_VIOLATION_REVOKE || this == SELLER_CREDIT_RESTORE;
         }
 
         public static Optional<Action> parse(String raw) {
@@ -103,20 +117,6 @@ public final class ManualContractPlanner {
 
         public boolean isEmpty() {
             return instances.isEmpty() && !pet && currencies.isEmpty();
-        }
-
-        public String format() {
-            List<String> parts = new ArrayList<>(instances.size() + currencies.size() + 1);
-            for (long id : instances) {
-                parts.add("instance:" + Long.toUnsignedString(id));
-            }
-            if (pet) {
-                parts.add("pet");
-            }
-            for (int c : currencies) {
-                parts.add("currency:" + Integer.toUnsignedString(c));
-            }
-            return String.join(",", parts);
         }
     }
 
@@ -247,8 +247,12 @@ public final class ManualContractPlanner {
                 if (linkedId == 0L || linkedVersion == 0L || linkedId == commerceId) {
                     throw new NotAllowedException("void-auction 要给拍品引用的出价号和出价版本");
                 }
+            } else if (action == Action.SELLER_CREDIT_RESTORE) {
+                if (linkedId != 0L || linkedVersion == 0L) {
+                    throw new NotAllowedException("seller-credit-restore 要用 linked_version 带回 show 给出的 env_reset_count，且不带联动的出价");
+                }
             } else if (linkedId != 0L || linkedVersion != 0L) {
-                throw new NotAllowedException("联动的出价只用于 void-auction");
+                throw new NotAllowedException("联动的出价与版本只用于 void-auction 和 seller-credit-restore");
             }
         }
 
@@ -384,18 +388,24 @@ public final class ManualContractPlanner {
             throw new NotAllowedException("合同没有转人工记录，只能取证后手工处理");
         }
         TradeCommerceQuarantine q = w.getQuarantine();
-        if (c.req.action() != Action.REDIRECT && !c.changes.isEmpty()) {
-            throw new NotAllowedException("参与方已不归原身份(" + describeChanges(c.changes) + ")，请先用 redirect 改绑");
-        }
+        checkRoleChanges(r, c);
         PlanResult result = new PlanResult();
         result.quarantine = q;
         switch (c.req.action()) {
             case RESUME -> planResume(r, w, q);
             case REISSUE -> planReissue(r, w, q, result);
-            case REFUND -> planRefund(r, w, c, null, result);
+            case REFUND -> {
+                if (r.getKind() == 1) {
+                    planOfficialRefund(r, w);
+                } else {
+                    planRefund(r, w, c, null, result);
+                }
+            }
             case PARTIAL -> planPartial(r, w, q, c, result);
             case REDIRECT -> planRedirect(r, w, q, c, result);
             case VOID_AUCTION -> planVoidAuction(r, w, c, result);
+            case CLOSE_AS_IS -> planOfficialCloseAsIs(r, w, result);
+            default -> throw new NotAllowedException(c.req.action().wire() + " 不改合同");
         }
         if (result.newLegs.size() > MAX_NEW_LEGS_PER_STEP) {
             throw new NotAllowedException("要新建 " + result.newLegs.size() + " 条腿，超过引擎单步上限 " + MAX_NEW_LEGS_PER_STEP);
@@ -403,6 +413,91 @@ public final class ManualContractPlanner {
         result.stage = w.getStage();
         result.status = r.getStatus();
         return result;
+    }
+
+    /**
+     * 合同有一方已不可逆地不归原身份（换主、删角）时，回到原阶段、加腿的动作都要先改绑（redirect）：引擎每一步都先核对原归属身份，
+     * 对不上就一条腿都不发。官方合同不改绑，但它有两个不加腿、不向任何角色发东西或扣东西的动作（refund、close-as-is），不受此限。
+     */
+    private static void checkRoleChanges(TradeCommerceRow.Builder r, Context c) {
+        if (c.changes.isEmpty() || c.req.action() == Action.REDIRECT) {
+            return;
+        }
+        if (r.getKind() != 1) {
+            throw new NotAllowedException("参与方已不归原身份(" + describeChanges(c.changes) + ")，请先用 redirect 改绑");
+        }
+        if (c.req.action() != Action.REFUND && c.req.action() != Action.CLOSE_AS_IS) {
+            throw new NotAllowedException("买家角色已不归原身份(" + describeChanges(c.changes)
+                    + ")，官方合同不改绑：付款有效而发放没到账用 refund，其余用 close-as-is 就地结案");
+        }
+    }
+
+    /**
+     * 官方合同的 refund：判定这张订单不交付，合同进 {@code official_refund}，由商城把原款退回（jubaozhai-market.md §15.7.4）。
+     * 只改阶段，不加腿。放行的条件是「付款仍然有效，而买家确实没有持有这份发放，以后也不会持有」。
+     */
+    private static void planOfficialRefund(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w) {
+        if (w.getPaymentRevoked()) {
+            throw new NotAllowedException("付款已被渠道撤销(修订号 " + Integer.toUnsignedString(w.getPaymentRevision())
+                    + ")，钱已回到买家手里，没有可退的款；扣回没到账用 reissue 或 close-as-is");
+        }
+        checkNoPartialLeg(w);
+        Boolean held = officialHeld(w.getLegsBuilderList());
+        if (held == null) {
+            throw new NotAllowedException("还有腿没有结局，等它们有结局再定");
+        }
+        if (held) {
+            throw new NotAllowedException("发放已经到账，不能退款；用 resume 按已交付结案");
+        }
+        w.setStage(STAGE_OFFICIAL_REFUND);
+        r.setStatus(CANCELLED);
+    }
+
+    /**
+     * 官方合同的 close-as-is：不再发任何腿，按腿的结局就地结案（jubaozhai-market.md §15.7.3、§15.7.4）。用在引擎收敛不下去、别的动作也走不通的
+     * 官方合同上：买家角色已换主或已删，或付款被渠道撤销而发放已经用掉、扣不回。结成哪个终局只看事实，不由操作人选：
+     * <ul>
+     *   <li>持有且付款有效：{@code done}；不持有且付款已撤销：{@code official_reversed}；</li>
+     *   <li>不持有而付款有效：{@code official_refund}，由商城退回原款；</li>
+     *   <li>持有而付款已撤销：核销终局 {@code official_written_off}，由商城的扣回人工单结。</li>
+     * </ul>
+     * 加了却从没发出的腿没有动过任何资产，以后也不发了，标成被本动作取代。
+     */
+    private static void planOfficialCloseAsIs(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w, PlanResult result) {
+        if (r.getKind() != 1) {
+            throw new NotAllowedException("close-as-is 只用于官方订单(当前 kind=" + r.getKind()
+                    + ")：别的合同有托管，就地结案会把托管的资产留在合同里");
+        }
+        checkNoPartialLeg(w);
+        List<TradeCommerceLeg.Builder> issued = new ArrayList<>();
+        List<TradeCommerceLeg.Builder> unissued = new ArrayList<>();
+        for (var l : w.getLegsBuilderList()) {
+            (l.getOpId() == 0L && l.getSupersededBy().isEmpty() ? unissued : issued).add(l);
+        }
+        Boolean held = officialHeld(issued);
+        if (held == null) {
+            throw new NotAllowedException("还有腿没有结局，等它们有结局再定");
+        }
+        for (var l : unissued) {
+            l.setSupersededBy(Action.CLOSE_AS_IS.wire());
+            result.supersededLegs.add(l.getRole());
+        }
+        boolean entitled = !w.getPaymentRevoked();
+        if (held) {
+            w.setStage(entitled ? "done" : STAGE_OFFICIAL_WRITTEN_OFF);
+        } else {
+            w.setStage(entitled ? STAGE_OFFICIAL_REFUND : STAGE_OFFICIAL_REVERSED);
+        }
+        r.setStatus(held && entitled ? SETTLED : CANCELLED);
+    }
+
+    /** 官方发放包是单条，正常不会部分到账；真出现了就是有东西已经交出，交易下不了结论。 */
+    private static void checkNoPartialLeg(TradeCommerceWorkflow.Builder w) {
+        for (var l : w.getLegsList()) {
+            if (l.getOutcome() == OUTCOME_PARTIAL) {
+                throw new NotAllowedException("腿 " + l.getRole() + " 部分到账，交易下不了结论，取证后和商城订单一起处理");
+            }
+        }
     }
 
     private static void planResume(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w, TradeCommerceQuarantine q) {
@@ -451,7 +546,9 @@ public final class ManualContractPlanner {
             return false;
         }
         return switch (q.getReason()) {
-            case MANUAL_REASON_FINAL_CREDIT -> "deliver".equals(q.getStage()) || "return".equals(q.getStage());
+            case MANUAL_REASON_FINAL_CREDIT -> "deliver".equals(q.getStage()) || "return".equals(q.getStage())
+                    || "rmb_deliver".equals(q.getStage())
+                    || WantedSkillBook.STAGE_FILL.equals(q.getStage()); // 不符的书没退回去：补发退书腿，到账后单子回到挂榜
             case MANUAL_REASON_RMB_RETURN -> true;
             case MANUAL_REASON_PAYMENT_REVERSAL -> STAGE_OFFICIAL_DELIVER.equals(q.getStage());
             default -> false;
@@ -540,7 +637,7 @@ public final class ManualContractPlanner {
 
     private static void checkRefundBlockers(TradeCommerceRow.Builder r, TradeCommerceWorkflow.Builder w, Context c) {
         switch (r.getKind()) {
-            case 1 -> throw new NotAllowedException("官方商城交付的退款走人民币订单，不在这里处理");
+            case 1 -> throw new NotAllowedException("官方合同没有托管可退，退款走商城订单");
             case 6 -> throw new NotAllowedException("人民币寄售有独立退回流程，不在这里处理");
             case BID_KIND -> {
                 if (c.lot != null) {

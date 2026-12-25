@@ -109,8 +109,8 @@ class DeliveryOrderAndTxTypeTest {
     }
 
     @Test
-    void 买家到账后放行卖家所得_补发链与部分到账转人工并压住卖家所得() {
-        // 1. 买家腿经人工补发 #1 到账后，自动放行被压住的卖家所得
+    void 买家到账后放行卖家所得_补发链失败转人工并压住卖家所得() {
+        // 买家腿经人工补发 #1 到账后，自动放行被压住的卖家所得
         var w = TradeCommerceWorkflow.newBuilder().setStage("deliver");
         addEscrowLeg(w, "buyer_receive", 2L, 1L, itemBundle(10, 1));
         leg(w, "buyer_receive").setOpId(2001L).setOutcome(3).setSupersededBy("buyer_receive#1");
@@ -133,12 +133,6 @@ class DeliveryOrderAndTxTypeTest {
         // 补发腿 #1 成功到账 -> 卖家所得自动解锁可发
         leg(w, "buyer_receive#1").setOpId(2002L).setOutcome(2);
         assertThat(legReadyToSend(w, leg(w, "seller_receive"))).isTrue();
-
-        // 2. 部分到账合同不允许人工整单退回
-        var wPartial = TradeCommerceWorkflow.newBuilder().setStage("manual");
-        addEscrowLeg(wPartial, "buyer_receive", 2L, 1L, itemBundle(10, 1));
-        leg(wPartial, "buyer_receive").setOpId(2003L).setOutcome(OUTCOME_PARTIAL);
-        assertThat(canManualFullRefund(wPartial)).isFalse();
     }
 
     @Test
@@ -172,9 +166,7 @@ class DeliveryOrderAndTxTypeTest {
                 .setParentId(500L).setSellerPlayerId(2L).setVersion(1)
                 .setWorkflowProto(TradeCommerceWorkflow.newBuilder().setStage("bid_held").build().toByteString()).build();
         TradeCommerceRow cancelledLot = r.setWorkflowProto(w.build().toByteString()).build();
-        when(store.due(1_000_000L, 100)).thenReturn(List.of(bidRow));
-        when(store.ops(anyString(), any(), any())).thenReturn(List.of());
-        when(store.ackDue(anyLong(), anyInt())).thenReturn(List.of());
+        when(store.due(eq(1_000_000L), eq(100), any())).thenReturn(List.of(bidRow));
         when(store.get(500L)).thenReturn(cancelledLot);
         when(store.transaction(any(), any())).thenAnswer(inv -> {
             CommerceStore.Transaction<?> tx = inv.getArgument(1);
@@ -294,12 +286,6 @@ class DeliveryOrderAndTxTypeTest {
                     when(rs.getInt(3)).thenReturn(64);
                 } else if (sql.contains("FROM zone_merged_into")) {
                     when(rs.next()).thenReturn(false);
-                } else if (sql.contains("FROM zone_merge_fence")) {
-                    int[] shard = {-1};
-                    when(rs.next()).thenAnswer(n -> ++shard[0] < 64);
-                    when(rs.getInt(1)).thenAnswer(n -> shard[0]);
-                    when(rs.getString(2)).thenReturn("");
-                    when(rs.getLong(3)).thenReturn(1L);
                 } else if (sql.contains("SELECT zone_id FROM player")) {
                     boolean present = players.containsKey(arg1[0]);
                     when(rs.next()).thenReturn(present, false);

@@ -49,6 +49,12 @@ public final class MissionTables {
     /** 任务类型：活动任务（受排期窗口约束）。 */
     static final int TYPE_ACTIVITY = 2;
 
+    /**
+     * 活跃度去重位（落盘在 {@code ActivityVitalityState.credited_missions}）：第 i 个任务号占第 i 位，与 C++ {@code mission_mapping.json} 逐项一致。
+     * 只许在末尾追加，删掉的任务留着占位：重排或复用会把老玩家的完成记录算到别的任务上。
+     */
+    static final List<Integer> CREDITED_MISSION_BITS = List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+
     /** Condition 行。 */
     public record ConditionDef(int id, int category, List<Integer> condition1, List<Integer> condition2,
                                List<Integer> condition3, List<Integer> condition4, long validDuration, int quantityType,
@@ -169,13 +175,11 @@ public final class MissionTables {
         this.vitalityRules = List.copyOf(vitalityRules);
         this.vitalityRewards = List.copyOf(vitalityRewards);
         this.itemDisplays = Map.copyOf(itemDisplays);
-        // 确定性稠密位序（按无符号任务号升序分配 0..N-1，供活动活跃度去重位图落盘）
-        List<Integer> sortedIds = new ArrayList<>(index.keySet());
-        sortedIds.sort(Integer::compareUnsigned);
-        Map<Integer, Integer> bitIndices = new HashMap<>(sortedIds.size() * 2);
-        for (int i = 0; i < sortedIds.size(); i++) {
-            bitIndices.put(sortedIds.get(i), i);
-        }
+        Map<Integer, Integer> bitIndices = new HashMap<>();
+        CREDITED_MISSION_BITS.forEach(id -> bitIndices.put(id, bitIndices.size()));
+        // 还没登记进固定表的排在后面（正式表不许有这种，MissionTablesTest 守着）
+        index.keySet().stream().sorted(Integer::compareUnsigned)
+                .forEach(id -> bitIndices.putIfAbsent(id, bitIndices.size()));
         this.missionBitIndices = Map.copyOf(bitIndices);
         warnUnusable(scheduleRows, itemExists);
     }
@@ -239,7 +243,7 @@ public final class MissionTables {
         return itemDisplays.get(itemConfigId);
     }
 
-    /** 任务对应的紧凑位序；不存在返回 -1。 */
+    /** 任务的活跃度去重位，见 {@link #CREDITED_MISSION_BITS}；表里没有这个任务返回 -1。 */
     public int missionBitIndex(int missionId) {
         Integer idx = missionBitIndices.get(missionId);
         return idx != null ? idx : -1;
@@ -342,11 +346,13 @@ public final class MissionTables {
             MissionDef def = byId.get(schedule.getId());
             if (def != null && !def.activity()) {
                 log.warn("活动排期挂在非活动任务上，不生效 mission={}", Integer.toUnsignedString(schedule.getId()));
-            } else if (ActivitySchedules.windowInvalid(schedule)) {
-                log.warn("活动排期窗口非法，活动列表里显示配置异常 mission={} enabled={} start={} end={}",
+            } else if (ActivitySchedules.scheduleInvalid(schedule)) {
+                log.warn("Activity schedule row is invalid; the activity list shows it as misconfigured: mission={} enabled={} start={} end={} category={} vitality_points={} definition_key={}",
                         Integer.toUnsignedString(schedule.getId()), schedule.getEnabled(),
                         Long.toUnsignedString(schedule.getBaselineStartAtMs()),
-                        Long.toUnsignedString(schedule.getBaselineEndAtMs()));
+                        Long.toUnsignedString(schedule.getBaselineEndAtMs()),
+                        Integer.toUnsignedString(schedule.getCategory()),
+                        Integer.toUnsignedString(schedule.getVitalityPoints()), schedule.getDefinitionKey());
             }
         }
     }

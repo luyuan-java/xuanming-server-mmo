@@ -35,7 +35,8 @@ final class ConfiguredEffects {
             case 7 -> toDouble(hit.actualDamage);
             default -> 0;
         };
-        return SupportEffectRules.baseValue(row.getFlatValue(),row.getPerLevel(),source.level(),basis,row.getRatio(),hit.rank);
+        return SupportEffectRules.baseValue(row.getFlatValue(),row.getPerLevel(),source.level(),basis,row.getRatio(),hit.rank)
+                * ctx.petPvpSkillValueFactor(source,hit.skill);
     }
 
     boolean apply(BattleUnit source, BattleUnit target, int id, Hit hit, int depth) {
@@ -52,6 +53,9 @@ final class ConfiguredEffects {
         if (receiver.fled() || (receiver.isDead() && op != REVIVE) || (hostile && battle.hasState(receiver,FREEZE))) return false;
         double value = value(source,receiver,row,hit);
         if (hit.scale != 1.0) value *= hit.scale;
+        // 按攻击等属性折算的持续伤害与直接伤害同量级，对人战同样打折；表里写死的固定值不乘。
+        if (op == PERIODIC && row.getValueBasis() != 0 && !ctx.isPve())
+            value *= BattleConstants.PVP_DAMAGE_SCALE * ctx.pvpSkillDamageFactor(hit.skill);
         if (op == PERIODIC && row.getStateKind() == POISON && source.isPet())
             value = SupportEffectRules.applyBonus(value,PetCultivationRules.rate(source.state().getPetCultivation().getPoisonDamageBps()));
         if (op == REVIVE) value = SupportEffectRules.applyBonus(value,battle.equipment.healingBonus(source));
@@ -92,10 +96,11 @@ final class ConfiguredEffects {
                     var skill = battle.skill(hit.skill);
                     if (skill == null) return false;
                     long attack = skill.getDamageType() == CombatDamageRules.PHYSICAL_DAMAGE ? ctx.effectivePhysicalAttack(source)
-                            : fromDoubleSaturating(toDouble(source.magicAttack()) * Math.max(0.1,1+battle.modifier(source,MAGIC_ATTACK)));
+                            : ctx.effectiveMagicAttack(source);
                     var damage = ctx.calculateFinalDamage(source,receiver,ctx.data().skillDamage(hit.skill,Integer.toUnsignedLong(source.level())),
                             attack,skill.getAttackMultiplier(),skill.getDamageType());
-                    double amount = damage.value() * ClassSkillRules.damageRankFactor(hit.rank) * hit.scale;
+                    double amount = damage.value() * ClassSkillRules.damageRankFactor(hit.rank) * hit.scale
+                            * ctx.pvpSkillDamageFactor(skill.getId());
                     if (!row.getRequiredTag().isEmpty() && battle.tagged(receiver,row.getRequiredTag())) amount *= 1 + row.getConditionalBonus();
                     Hit direct = hit.derived(hit.origin);
                     direct.critical = damage.critical();
@@ -161,7 +166,12 @@ final class ConfiguredEffects {
             }
             return false;
         }
-        if (battle.legacy.isImmuneToBuff(receiver,row)) return false;
+        boolean hostileActionControl = hostile && op == CONTROL && row.getStateKind() >= 1 && row.getStateKind() <= 6;
+        boolean extendControl = hostileActionControl && ctx.realm.extendsControl(source, receiver);
+        if (battle.legacy.isImmuneToBuff(receiver,row)) {
+            if (extendControl) ctx.realm.markVulnerable(receiver);
+            return false;
+        }
         int key = stackKey(row);
         long strength = fromDoubleSaturating(op == MODIFIER || op == AURA ? Math.abs(row.getRatio()) * 1000000 : value);
         BattleBuffEntry previous = null;
@@ -173,22 +183,25 @@ final class ConfiguredEffects {
             previous = entry;
             break;
         }
-        boolean hostileActionControl = hostile && op == CONTROL && row.getStateKind() >= 1 && row.getStateKind() <= 6;
         if (hostileActionControl) {
             if (ctx.isControlBannedForActor(source)) {
                 ctx.events().append(BATTLE_EVENT_RESIST, source.actorId(), receiver.actorId()).setBuffTableId(id);
                 return false;
             }
+            // 控制递减到免疫（窗口内第 4 次起）：不掷骰、不消耗清心与抗控法宝、不生成回响，仍算一次控制尝试。
+            if (ctx.controlDiminishFactor(receiver) <= 0.0) {
+                ctx.events().append(BATTLE_EVENT_RESIST, source.actorId(), receiver.actorId()).setBuffTableId(id);
+                finishFailedControl(source, receiver, hit, extendControl);
+                return false;
+            }
             if (battle.tryConsumeControlImmunity(source, receiver, row)) {
-                battle.trigger(receiver, source, AFTER_CONTROL_ATTEMPT, 0, hit);
+                finishFailedControl(source, receiver, hit, extendControl);
                 return false;
             }
         }
         if (hostile && row.getStateKind() >= 1 && row.getStateKind() <= 7 && (op == CONTROL || op == PERIODIC)) {
             if (!battle.equipment.controlRoll(source,receiver,row,hit)) {
-                if (hostileActionControl) {
-                    battle.trigger(receiver, source, AFTER_CONTROL_ATTEMPT, 0, hit);
-                }
+                if (hostileActionControl) finishFailedControl(source, receiver, hit, extendControl);
                 return false;
             }
         } else if (hostile && row.getApplicationChance() > 0 && row.getApplicationChance() < 1 && ctx.rng().rand01() >= row.getApplicationChance()) {
@@ -196,11 +209,14 @@ final class ConfiguredEffects {
             return false;
         }
         if (hostileActionControl) {
+            ctx.recordControlLanded(receiver);
+            ctx.encounter.recordEffectiveContribution(source);
             battle.trigger(receiver, source, AFTER_CONTROL_ATTEMPT, 0, hit);
         }
         if (previous != null) battle.remove(receiver,previous.getBuffId());
         long instance = battle.legacy.nextInstance();
         int appliedRemainRounds = row.getDurationRounds();
+        if (extendControl && appliedRemainRounds > 0) appliedRemainRounds++;
         boolean mysticResonanceExtended = false;
         int mysticBonusRounds = 0;
         if (hostile && op == MODIFIER && appliedRemainRounds > 0
@@ -238,7 +254,6 @@ final class ConfiguredEffects {
             ctx.events().append(BATTLE_EVENT_MAX_HEALTH,source.actorId(),receiver.actorId()).setTargetMaxHealthAfter(receiver.maxHealth()).setTargetHealthAfter(receiver.health());
         }
         var event = ctx.events().append(BATTLE_EVENT_BUFF_ADD,source.actorId(),receiver.actorId()).setBuffTableId(id).setBuffInstanceId(instance).setValue(1);
-        if (hostile && (op == CONTROL || op == PERIODIC)) ctx.encounter.recordEffectiveContribution(source);
         if (op == SHIELD) {
             event.setShieldAfter(fromDoubleSaturating(value));
             if (nextRoundShieldGain != 0L) {
@@ -249,6 +264,7 @@ final class ConfiguredEffects {
             if (seasonSealShieldGain[0] != 0L) {
                 battle.equipment.commitSeasonSealShield(source, receiver, seasonSealShieldGain[0], hit.skill);
             }
+            ctx.realm.markEmpowered(receiver);
         }
         if (mysticResonanceExtended) {
             battle.equipment.emitSeasonResonance(source, receiver.actorId(),
@@ -264,11 +280,17 @@ final class ConfiguredEffects {
         return false;
     }
 
+    /** 控制没挂上（递减到免疫、被清心挡下、掷骰失败）都算一次控制尝试，收尾相同。 */
+    private void finishFailedControl(BattleUnit source, BattleUnit receiver, Hit hit, boolean extendControl) {
+        if (extendControl) ctx.realm.markVulnerable(receiver);
+        battle.trigger(receiver, source, AFTER_CONTROL_ATTEMPT, 0, hit);
+    }
+
     private static int stackKey(BuffTable row) { return row.getStackKey() == 0 ? row.getId() : row.getStackKey(); }
 
     void mana(BattleUnit source, BattleUnit target, double value, boolean drain) {
         long amount = fromDoubleSaturating(value);
-        long delta = drain ? minUnsigned(target.mana(),amount) : target.restoreMana(amount);
+        long delta = drain ? minUnsigned(target.mana(),amount) : target.restoreMana(ctx.realm.manaRegen(target,amount));
         if (drain) target.setMana(target.mana()-delta);
         ctx.events().append(BATTLE_EVENT_MANA,source.actorId(),target.actorId()).setValue(delta)
                 .setTargetManaAfter(target.mana()).setManaDelta(EventLog.signedManaDelta(delta,!drain));
@@ -296,8 +318,8 @@ final class ConfiguredEffects {
         }
         if (count > 0) {
             ctx.encounter.recordEffectiveContribution(source);
-            if (row.getBattleOp() == DISPEL_DEBUFF && source.teamIndex() == target.teamIndex()) {
-                ctx.encounter.markAntiControlOrSeasonSkill(EncounterMechanics.ownerPlayerIdOf(source));
+            if (row.getBattleOp() == DISPEL_DEBUFF && source.isPlayer() && source.teamIndex() == target.teamIndex()) {
+                ctx.encounter.markAntiControlOrSeasonSkill(source.actorId());
             }
         }
         if (count > 0 || clearedSunder) {

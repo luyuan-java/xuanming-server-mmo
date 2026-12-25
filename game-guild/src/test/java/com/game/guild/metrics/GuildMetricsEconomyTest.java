@@ -3,11 +3,14 @@ package com.game.guild.metrics;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.api.asset.AssetRpc;
+import com.game.discovery.asset.AssetOpWakeSubscriber;
 import com.game.discovery.location.SceneAssetLocator.ResolveResult;
 import com.game.guild.asset.AssetOpAction;
+import com.game.guild.asset.AssetOpMetrics.AbandonSkip;
 import com.game.guild.asset.AssetOpMetrics.RpcOutcome;
 import com.game.guild.asset.AssetOpMetrics.StoreOp;
 import com.game.guild.asset.AssetOpStatus;
+import com.game.guild.asset.GuildAssetStore.Orphan;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -25,7 +28,7 @@ class GuildMetricsEconomyTest {
     void 经济与资产通道的标签组合启动即预建() {
         assertThat(meters.find("game.guild.economy.requests").counters()).hasSize(7 * GuildMetrics.EconomyResult.values().length);
         assertThat(meters.find("game.guild.asset.sync.skipped").counters()).hasSize(3);
-        assertThat(meters.find("game.guild.asset.orphans").counters()).hasSize(4);
+        assertThat(meters.find("game.guild.asset.orphans").counters()).hasSize(Orphan.values().length);
         assertThat(meters.find("game.guild.asset.cleanup.deleted").counters()).hasSize(3);
         assertThat(meters.find("game.guild.internal.list.applied").counters()).hasSize(6);
         assertThat(meters.find("game.guild.assetop.rpc").counters()).hasSize(96);
@@ -47,15 +50,18 @@ class GuildMetricsEconomyTest {
             }
         }
         assertThat(meters.find("game.guild.assetop.finalize").counters()).hasSize(3 * 4);
-        assertThat(meters.find("game.guild.assetop.reschedule").counters()).hasSize(3 * 3);
+        assertThat(meters.find("game.guild.assetop.reschedule").counters()).hasSize(3 * 4);
         assertThat(meters.find("game.guild.assetop.claim").counters()).hasSize(3);
         assertThat(meters.find("game.guild.assetop.ledger.read").counters()).hasSize(4);
-        assertThat(meters.find("game.guild.assetop.manual.resolve").counters()).hasSize(4);
+        assertThat(meters.find("game.guild.assetop.abandon.skipped").counters()).hasSize(AbandonSkip.values().length);
+        assertThat(meters.find("game.guild.assetop.wake").counters()).hasSize(AssetOpWakeSubscriber.Result.values().length);
+        assertThat(meters.find("game.guild.assetop.wake.subscribed.shards").gauges()).hasSize(1);
         assertThat(meters.find("game.guild.assetop.store.errors").counters()).hasSize(StoreOp.values().length);
-        assertThat(meters.find("game.guild.assetop.pending.oldest.age.seconds").gauges()).hasSize(2);
+        assertThat(meters.find("game.guild.assetop.pending.oldest.age.seconds").gauges()).hasSize(2 * 3);
+        assertThat(meters.find("game.guild.assetop.pending.rows").gauges()).hasSize(2 * 3);
         assertThat(meters.find("game.guild.scene.resolve").counters()).hasSize(ResolveResult.values().length);
         for (String name : List.of("game.guild.assetop.unknown", "game.guild.assetop.outcome.flip", "game.guild.assetop.partial",
-                "game.guild.assetop.reschedule.lost")) {
+                "game.guild.assetop.reschedule.lost", "game.guild.assetop.abandoned")) {
             assertThat(meters.find(name).counters()).as(name).hasSize(3);
         }
         assertThat(meters.getMeters()).allSatisfy(m -> assertThat(m.getId().getTags())
@@ -68,6 +74,11 @@ class GuildMetricsEconomyTest {
         metrics.rpc(1, AssetRpc.DEBIT, RpcOutcome.APPLIED, 1_000_000);
         metrics.finalized(2, AssetOpStatus.APPLIED_PARTIAL);
         metrics.rescheduled(0, AssetOpAction.ALERT);
+        metrics.rescheduled(2, AssetOpAction.OFFLINE);
+        metrics.abandoned(1);
+        metrics.abandonSkipped(AbandonSkip.LOCATED);
+        metrics.wake(AssetOpWakeSubscriber.Result.WOKE);
+        metrics.subscribedShards(32);
         metrics.resolved(ResolveResult.LEASE);
         assertThat(meters.get("game.guild.assetop.rpc").tags("stream", "other", "rpc", "credit", "outcome", "error").counter()
                 .count()).isEqualTo(1);
@@ -78,6 +89,12 @@ class GuildMetricsEconomyTest {
                 .count()).isEqualTo(1);
         assertThat(meters.get("game.guild.assetop.reschedule").tags("stream", "other", "reason", "alert").counter().count())
                 .isEqualTo(1);
+        assertThat(meters.get("game.guild.assetop.reschedule").tags("stream", "guild_credit", "reason", "offline").counter().count())
+                .isEqualTo(1);
+        assertThat(meters.get("game.guild.assetop.abandoned").tag("stream", "guild_debit").counter().count()).isEqualTo(1);
+        assertThat(meters.get("game.guild.assetop.abandon.skipped").tag("reason", "located").counter().count()).isEqualTo(1);
+        assertThat(meters.get("game.guild.assetop.wake").tag("result", "woke").counter().count()).isEqualTo(1);
+        assertThat(meters.get("game.guild.assetop.wake.subscribed.shards").gauge().value()).isEqualTo(32);
         assertThat(meters.get("game.guild.scene.resolve").tag("result", "lease").counter().count()).isEqualTo(1);
     }
 }

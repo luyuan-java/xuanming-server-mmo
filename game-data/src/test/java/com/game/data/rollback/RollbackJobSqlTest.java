@@ -21,12 +21,15 @@ import com.game.data.store.PlayerSnapshotEntry;
 import com.game.data.store.TransactionLogEntry;
 import com.game.data.store.TransactionLogQuery;
 import com.game.player.store.OwnerState;
+import com.game.player.store.asset.AssetLedgerRules;
 import com.game.player.store.state.AssetOpLedgerState;
 import com.game.player.store.state.AssetOpStreamLedgerState;
 import com.game.player.store.state.BagItemState;
 import com.game.player.store.state.BagState;
 import com.game.player.store.state.CurrencyState;
 import com.game.player.store.state.Facing;
+import com.game.player.store.state.InboxDomainCursorState;
+import com.game.player.store.state.InboxLedgerState;
 import com.game.player.store.state.MissionState;
 import com.game.player.store.state.PetEntry;
 import com.game.player.store.state.PetState;
@@ -100,7 +103,7 @@ class RollbackJobSqlTest {
         AssetOpStreamLedgerState.Builder s = AssetOpStreamLedgerState.newBuilder().setStream(stream).setWatermark(0)
                 .setStreamEpoch(epoch).setMaxSeq(applied);
         long word = applied == 0 ? 0 : (applied >= 64 ? -1L : (1L << applied) - 1);
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < AssetLedgerRules.WINDOW_WORDS; i++) {
             s.addSeenBits(i == 0 ? word : 0).addAppliedBits(i == 0 ? word : 0);
         }
         return AssetOpLedgerState.newBuilder().addStreams(s).build();
@@ -196,6 +199,7 @@ class RollbackJobSqlTest {
         assertThat(detail.getOutcome()).isEqualTo("RESTORED");
         assertThat(detail.getPreSnapshotId()).isEqualTo(pre.get(0).getSnapshotId());
         assertThat(detail.getPlannedSnapshotId()).isEqualTo(SNAP);
+        assertThat(detail.getRestoresAssets()).isTrue();
         assertThat(detail.getClaimedEpoch()).isEqualTo(4L);
         // 归属：epoch 加一（夺权）后已释放；释放前写了墓碑
         OwnerState owner = owner(P);
@@ -328,7 +332,7 @@ class RollbackJobSqlTest {
         assertThat(h.ownership.heldCount()).isZero();
 
         RollbackRequest.Body dry = new RollbackRequest.Body("players", List.of("1001"), null, null, "5001", null,
-                List.of("assets"), null, false, false, "预演", true);
+                List.of("assets"), null, false, false, "预演", true, null);
         JsonNode view = h.json.valueToTree(h.rollbacks.handle(dry, "ops", null));
         assertThat(view.at("/players/0/outcome").asText()).isEqualTo("unknown_sections");
         assertThat(view.at("/players/0/unknownFields/0").asInt()).isEqualTo(99);
@@ -430,6 +434,58 @@ class RollbackJobSqlTest {
         assertThat(persisted(P)).isEqualTo(current);
     }
 
+    /** 收件箱账本：战斗结算域（2）与赠礼域（3）的水位；0 = 没消费过。 */
+    private static InboxLedgerState inbox(long battle, long gift) {
+        InboxLedgerState.Builder ledger = InboxLedgerState.newBuilder();
+        if (battle != 0) {
+            ledger.addCursors(InboxDomainCursorState.newBuilder().setDomain(2).setDecidedThroughSeq(battle));
+        }
+        if (gift != 0) {
+            ledger.addCursors(InboxDomainCursorState.newBuilder().setDomain(3).setDecidedThroughSeq(gift));
+        }
+        return ledger.build();
+    }
+
+    @Test
+    void 快照之后收过的赠礼会随资产退掉_缺省拒绝_放行后水位也回到快照_没确认的才会重投() throws Exception {
+        h = new RollbackHarness(Map.of());
+        PlayerState current = currentState().toBuilder().setInboxLedger(inbox(7, 8)).build();
+        h.player(P, 1, current.toByteArray(), System.currentTimeMillis() - 5000, 3, false);
+        h.logoutSnapshot(SNAP, P, System.currentTimeMillis() - 60_000,
+                snapshotState().toBuilder().setInboxLedger(inbox(4, 5)).build().toByteArray());
+
+        OpsJobRow rejected = h.await(h.submit(RollbackHarness.players(List.of("1001"), "5001", null, null, null, false), "k1"));
+
+        assertThat(rejected.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_REJECTED);
+        assertThat(rejected.getResultCode()).isEqualTo("ledger_divergence");
+        assertThat(rejected.getDivergenceRows()).as("战斗域只列出，不算分歧").isEqualTo(1);
+        JsonNode inbox = h.summary(rejected).at("/ledger/inbox");
+        assertThat(inbox).hasSize(2);
+        assertThat(inbox.at("/0/domain").asInt()).isEqualTo(2);
+        assertThat(inbox.at("/0/divergence").asBoolean()).isFalse();
+        assertThat(inbox.at("/1/playerId").asText()).isEqualTo("1001");
+        assertThat(inbox.at("/1/after").asText()).isEqualTo("5");
+        assertThat(inbox.at("/1/through").asText()).isEqualTo("8");
+        assertThat(persisted(P)).isEqualTo(current);
+
+        OpsJobRow accepted = h.await(h.submit(RollbackHarness.players(List.of("1001"), "5001", null, null, null, true), "k2"));
+
+        assertThat(accepted.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+        assertThat(persisted(P).getInboxLedger()).isEqualTo(inbox(4, 5));
+    }
+
+    @Test
+    void 快照之后只有战斗结算_与别的收益一样随资产退掉_不用放行() throws Exception {
+        h = new RollbackHarness(Map.of());
+        offlinePlayer(currentState().toBuilder().setInboxLedger(inbox(7, 0)).build());
+
+        OpsJobRow job = h.await(h.submit(RollbackHarness.players(List.of("1001"), "5001", null, null, null, false), "k1"));
+
+        assertThat(job.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+        assertThat(job.getAcceptedDivergence()).isFalse();
+        assertThat(persisted(P).hasInboxLedger()).isFalse();
+    }
+
     @Test
     void 部分回档_只换选中段_资产组四段一起_其余段与未选的行列保留现档() throws Exception {
         h = new RollbackHarness(Map.of());
@@ -528,7 +584,7 @@ class RollbackJobSqlTest {
                     assertThat(e.code()).isEqualTo("ops_disabled");
                 });
         RollbackRequest.Body dry = new RollbackRequest.Body("players", List.of("1001"), null, null, "5001", null, null,
-                null, false, false, "预演", true);
+                null, false, false, "预演", true, null);
         Map<String, Object> plan = h.rollbacks.handle(dry, "ops", null);
         assertThat(plan.get("dryRun")).isEqualTo(true);
         JsonNode view = h.json.valueToTree(plan);

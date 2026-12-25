@@ -5,6 +5,7 @@ import static com.game.table.SeasonErrorTip.season_error.*;
 
 import com.game.battle.engine.SeasonRules;
 import com.game.battle.engine.WuxingExpansionRules;
+import com.game.battle.engine.WuxingRealmRules;
 import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.PlayerSeasonSealRecordState;
@@ -15,6 +16,8 @@ import com.game.proto.AbandonWuxingTowerRunResponse;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.CatchupSeasonSealRequest;
 import com.game.proto.CatchupSeasonSealResponse;
+import com.game.proto.ChooseWuxingRealmBranchRequest;
+import com.game.proto.ChooseWuxingRealmBranchResponse;
 import com.game.proto.DeleteBattleBuildBookmarkRequest;
 import com.game.proto.DeleteBattleBuildBookmarkResponse;
 import com.game.proto.EquipSeasonSealRequest;
@@ -26,6 +29,9 @@ import com.game.proto.GetSeasonStateResponse;
 import com.game.proto.GetWuxingTowerStateResponse;
 import com.game.proto.PickWuxingTowerSigilRequest;
 import com.game.proto.PickWuxingTowerSigilResponse;
+import com.game.proto.RankedPresetSelection;
+import com.game.proto.ResolveWuxingRealmEventRequest;
+import com.game.proto.ResolveWuxingRealmEventResponse;
 import com.game.proto.SaveBattleBuildBookmarkRequest;
 import com.game.proto.SaveBattleBuildBookmarkResponse;
 import com.game.proto.SavedBattleBuildBookmarkView;
@@ -63,11 +69,9 @@ import com.game.table.SkillTable;
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -103,6 +107,12 @@ public final class SeasonService {
     public record AbandonTowerOutcome(AbandonWuxingTowerRunResponse response, boolean changed) {
     }
 
+    public record ChooseRealmBranchOutcome(ChooseWuxingRealmBranchResponse response, boolean changed) {
+    }
+
+    public record ResolveRealmEventOutcome(ResolveWuxingRealmEventResponse response, boolean changed) {
+    }
+
     public record SaveBookmarkOutcome(SaveBattleBuildBookmarkResponse response, boolean changed) {
     }
 
@@ -112,7 +122,6 @@ public final class SeasonService {
     private static final int MAX_BOOKMARK_TEXT_BYTES = 48;
     private static final int MAX_BOOKMARK_SKILLS = 12;
     private static final int MAX_BOOKMARK_SIGILS = 10;
-    private static final int TOWER_LEADERBOARD_TOP_N = 20;
 
     public record BattleCreditOutcome(int seasonId, boolean pointsIncreased,
                                       int pointsAdded, int progressAfter, int maxPoints,
@@ -133,8 +142,7 @@ public final class SeasonService {
     private final AttributeService attributes;
     private final SceneClock clock;
     private final SceneMetrics metrics;
-    private int towerLeaderboardWeekKey;
-    private final Map<Long, WuxingTowerLeaderboardEntry> towerLeaderboardByPlayer = new HashMap<>();
+    private WuxingRealmLeaderboard realmLeaderboard = new WuxingRealmLeaderboard();
 
     public SeasonService(SeasonTables tables, CurrencyService currency, AttributeService attributes,
                          SceneClock clock, SceneMetrics metrics) {
@@ -143,6 +151,12 @@ public final class SeasonService {
         this.attributes = Objects.requireNonNull(attributes);
         this.clock = Objects.requireNonNull(clock);
         this.metrics = Objects.requireNonNull(metrics);
+    }
+
+    /** 五行幻境周榜换成全服共享的那份（装配时一次）；不换就只有本进程的榜。 */
+    public SeasonService withRealmLeaderboard(WuxingRealmLeaderboard leaderboard) {
+        this.realmLeaderboard = Objects.requireNonNull(leaderboard);
+        return this;
     }
 
     public long nowMillis() {
@@ -383,7 +397,7 @@ public final class SeasonService {
         return new RetroHonorTargetOutcome(retroTargetReply(player, nowMs, OK), true);
     }
 
-    // ---- 五行玩法三大扩展 V1（515–521：五行阵法、五行幻境 10 层轻肉鸽周常爬塔与 Top-20 周榜、战报配装收藏夹） ----
+    // ---- 五行阵法（515）、五行幻境（516–519、585、586，规则在 WuxingRealmRuns）、战报配装收藏夹（520、521、603） ----
 
     /** 当前角色佩戴的合法五行阵法（0=无，1..5）。 */
     public int equippedFormationId(ScenePlayer player) {
@@ -394,37 +408,14 @@ public final class SeasonService {
         return WuxingExpansionRules.isValidFormationId(id) ? id : 0;
     }
 
-    /** 备战侧权威校验并填充五行幻境上下文（仅 PVE_SOLO 有效，校验进行中轮次、无待选符印及层数副本一致）。 */
-    public int prepareWuxingTowerContext(ScenePlayer player, long nowMs, int battleConfigId,
-                                         WuxingTowerBattleContext.Builder out) {
-        if (player == null || out == null) {
-            return INVALID_PARAMETER;
-        }
-        WuxingTowerState tower = player.season().wuxingTower();
-        if (!tower.getRunActive() || tower.getRunId() == 0L) {
-            return INVALID_PARAMETER;
-        }
-        int floor = tower.getCurrentFloor();
-        if (floor < 1 || floor > WuxingExpansionRules.TOWER_MAX_FLOORS) {
-            return INVALID_PARAMETER;
-        }
-        if (tower.getPendingOfferSigilIdsCount() > 0) {
-            return INVALID_PARAMETER;
-        }
-        if (battleConfigId != WuxingExpansionRules.towerFloorDungeonId(floor)) {
-            return INVALID_PARAMETER;
-        }
-        int weekKey = tower.getWeekKey() != 0
-                ? tower.getWeekKey()
-                : WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
-        int leyline = WuxingExpansionRules.towerFloorLeylineElement(weekKey, floor);
-        out.clear()
-                .setWeekKey(weekKey)
-                .setRunId(tower.getRunId())
-                .setFloor(floor)
-                .setLeylineElement(WuxingExpansionRules.toLeylineEnum(leyline))
-                .addAllActiveSigilIds(tower.getActiveSigilIdsList());
-        return OK;
+    /** 备战时核对在途的幻境并填好战斗上下文；返回 0 时 {@code out} 才有效。 */
+    public int prepareWuxingTowerContext(ScenePlayer player, int battleConfigId, WuxingTowerBattleContext.Builder out) {
+        return WuxingRealmRuns.prepareContext(player.season().wuxingTower(), battleConfigId, out);
+    }
+
+    /** 公平试炼这一轮用的角色 / 灵宠预设（上下文里 {@code use_free_preset} 为真时用）。 */
+    public RankedPresetSelection wuxingRealmFairPresets(ScenePlayer player) {
+        return WuxingRealmRuns.fairPresets(player.season().wuxingTower());
     }
 
     /** 515 战外免费切换五行阵法（0..5，全员免费无付费解锁）。 */
@@ -446,7 +437,7 @@ public final class SeasonService {
         return new EquipFormationOutcome(equipFormationReply(player, nowMs, OK), changed);
     }
 
-    /** 516 纯只读查询五行幻境当前轮次与本周 Top-20 榜单。 */
+    /** 516 只读查询幻境当前轮次与两张双周榜（本人流派、公平配装，各前 20 名）。 */
     public GetWuxingTowerStateResponse getWuxingTowerState(ScenePlayer player, long nowMs) {
         return GetWuxingTowerStateResponse.newBuilder()
                 .setErrorMessage(tip(OK))
@@ -454,103 +445,91 @@ public final class SeasonService {
                 .build();
     }
 
-    /** 517 开启新一轮五行幻境 10 层挑战（按周一 05:00 周键自动轮换周统计）。 */
+    /** 517 开新一轮幻境（6 关分岔；{@code use_free_preset} 为公平 3×3 试炼）；已有在途局时直接作废重开。 */
     public StartTowerOutcome startWuxingTowerRun(ScenePlayer player, StartWuxingTowerRunRequest request, long nowMs) {
-        int writableErr = checkWritable(player, true);
-        if (writableErr != OK) {
-            return new StartTowerOutcome(StartWuxingTowerRunResponse.newBuilder()
-                    .setErrorMessage(tip(writableErr))
-                    .setState(buildTowerSnapshot(player, nowMs))
-                    .build(), false);
-        }
         int weekKey = WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
-        WuxingTowerState.Builder next = player.season().wuxingTower().toBuilder();
-        rotateTowerWeeklyStatsIfNeeded(next, weekKey);
-        next.setRunActive(true)
-                .setRunId(next.getRunId() + 1L)
-                .setCurrentFloor(1)
-                .setRunTotalRounds(0)
-                .clearActiveSigilIds()
-                .clearPendingOfferSigilIds()
-                .setRevision(bumpRevision(next.getRevision()));
-        player.season().setWuxingTower(next.build());
-        log.info("wuxing_tower_run_started player={} week_key={} run_id={}",
-                Long.toUnsignedString(player.playerId()), weekKey, next.getRunId());
+        WuxingRealmRuns.Step step = applyRealmStep(player, tower -> WuxingRealmRuns.start(tower, request, weekKey));
+        if (step.tip() == OK) {
+            log.info("wuxing_tower_run_started player={} week_key={} run_id={} free_preset={}",
+                    Long.toUnsignedString(player.playerId()), weekKey, step.state().getRunId(), request.getUseFreePreset());
+        }
         return new StartTowerOutcome(StartWuxingTowerRunResponse.newBuilder()
-                .setErrorMessage(tip(OK))
+                .setErrorMessage(tip(step.tip()))
                 .setState(buildTowerSnapshot(player, nowMs))
-                .build(), true);
+                .build(), step.tip() == OK);
     }
 
-    /** 518 从本层结算生成的 3 选 1 符印中选取一枚并推进至下一层。 */
+    /** 518 从待选的三枚里取一枚，进下一关。 */
     public PickSigilOutcome pickWuxingTowerSigil(ScenePlayer player, PickWuxingTowerSigilRequest request, long nowMs) {
-        int writableErr = checkWritable(player, true);
-        if (writableErr != OK) {
-            return new PickSigilOutcome(PickWuxingTowerSigilResponse.newBuilder()
-                    .setErrorMessage(tip(writableErr))
-                    .setState(buildTowerSnapshot(player, nowMs))
-                    .build(), false);
+        WuxingRealmRuns.Step step = applyRealmStep(player, tower -> WuxingRealmRuns.pick(tower, request));
+        if (step.tip() == OK) {
+            log.info("wuxing_tower_sigil_picked player={} run_id={} sigil_id={} next_floor={}",
+                    Long.toUnsignedString(player.playerId()), step.state().getRunId(), request.getSigilId(),
+                    step.state().getCurrentFloor());
         }
-        WuxingTowerState current = player.season().wuxingTower();
-        int sigilId = request.getSigilId();
-        if (!current.getRunActive()
-                || current.getRunId() == 0L
-                || request.getExpectedRunId() != current.getRunId()
-                || !WuxingExpansionRules.isValidTowerSigilId(sigilId)
-                || !current.getPendingOfferSigilIdsList().contains(sigilId)) {
-            return new PickSigilOutcome(PickWuxingTowerSigilResponse.newBuilder()
-                    .setErrorMessage(tip(INVALID_PARAMETER))
-                    .setState(buildTowerSnapshot(player, nowMs))
-                    .build(), false);
-        }
-        WuxingTowerState.Builder next = current.toBuilder();
-        if (!next.getActiveSigilIdsList().contains(sigilId)) {
-            next.addActiveSigilIds(sigilId);
-        }
-        next.clearPendingOfferSigilIds();
-        int nextFloor = Math.min(WuxingExpansionRules.TOWER_MAX_FLOORS, current.getCurrentFloor() + 1);
-        next.setCurrentFloor(nextFloor)
-                .setRevision(bumpRevision(current.getRevision()));
-        player.season().setWuxingTower(next.build());
-        log.info("wuxing_tower_sigil_picked player={} run_id={} sigil_id={} next_floor={}",
-                Long.toUnsignedString(player.playerId()), current.getRunId(), sigilId, nextFloor);
         return new PickSigilOutcome(PickWuxingTowerSigilResponse.newBuilder()
-                .setErrorMessage(tip(OK))
+                .setErrorMessage(tip(step.tip()))
                 .setState(buildTowerSnapshot(player, nowMs))
-                .build(), true);
+                .build(), step.tip() == OK);
     }
 
-    /** 519 主动放弃当前五行幻境轮次（保留本周已达成首通与最佳成绩）。 */
+    /** 519 放弃当前这一轮（本周通关记录与最好成绩保留）。 */
     public AbandonTowerOutcome abandonWuxingTowerRun(ScenePlayer player, AbandonWuxingTowerRunRequest request, long nowMs) {
+        WuxingRealmRuns.Step step = applyRealmStep(player, tower -> WuxingRealmRuns.abandon(tower, request));
+        if (step.tip() == OK) {
+            log.info("wuxing_tower_run_abandoned player={} run_id={}",
+                    Long.toUnsignedString(player.playerId()), step.state().getRunId());
+        }
+        return new AbandonTowerOutcome(AbandonWuxingTowerRunResponse.newBuilder()
+                .setErrorMessage(tip(step.tip()))
+                .setState(buildTowerSnapshot(player, nowMs))
+                .build(), step.tip() == OK);
+    }
+
+    /** 585 第 2 / 4 关选路：1 = 精英，2 = 第 2 关奇遇 / 第 4 关休整。 */
+    public ChooseRealmBranchOutcome chooseWuxingRealmBranch(ScenePlayer player, ChooseWuxingRealmBranchRequest request,
+                                                            long nowMs) {
+        WuxingRealmRuns.Step step = applyRealmStep(player, tower -> WuxingRealmRuns.chooseBranch(tower, request));
+        if (step.tip() == OK) {
+            log.info("wuxing_realm_branch_chosen player={} run_id={} floor={} branch={}",
+                    Long.toUnsignedString(player.playerId()), step.state().getRunId(), step.state().getCurrentFloor(),
+                    request.getBranch());
+        }
+        return new ChooseRealmBranchOutcome(ChooseWuxingRealmBranchResponse.newBuilder()
+                .setErrorMessage(tip(step.tip()))
+                .setState(buildTowerSnapshot(player, nowMs))
+                .build(), step.tip() == OK);
+    }
+
+    /** 586 奇遇 / 休整二选一；直接得到或淬炼成的奇策在 {@code granted_boon_id}。 */
+    public ResolveRealmEventOutcome resolveWuxingRealmEvent(ScenePlayer player, ResolveWuxingRealmEventRequest request,
+                                                            long nowMs) {
+        int weekKey = WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
+        WuxingRealmRuns.Step step = applyRealmStep(player, tower -> WuxingRealmRuns.resolveEvent(tower, request, weekKey));
+        if (step.tip() == OK) {
+            log.info("wuxing_realm_event_resolved player={} run_id={} option={} granted_boon_id={}",
+                    Long.toUnsignedString(player.playerId()), step.state().getRunId(), request.getOptionIndex(),
+                    step.grantedBoonId());
+        }
+        return new ResolveRealmEventOutcome(ResolveWuxingRealmEventResponse.newBuilder()
+                .setErrorMessage(tip(step.tip()))
+                .setState(buildTowerSnapshot(player, nowMs))
+                .setGrantedBoonId(step.grantedBoonId())
+                .build(), step.tip() == OK);
+    }
+
+    /** 幻境写操作：先过可写闸，成功才写回。 */
+    private WuxingRealmRuns.Step applyRealmStep(ScenePlayer player, Function<WuxingTowerState, WuxingRealmRuns.Step> action) {
+        WuxingTowerState current = player.season().wuxingTower();
         int writableErr = checkWritable(player, true);
         if (writableErr != OK) {
-            return new AbandonTowerOutcome(AbandonWuxingTowerRunResponse.newBuilder()
-                    .setErrorMessage(tip(writableErr))
-                    .setState(buildTowerSnapshot(player, nowMs))
-                    .build(), false);
+            return new WuxingRealmRuns.Step(writableErr, current, 0);
         }
-        WuxingTowerState current = player.season().wuxingTower();
-        if (!current.getRunActive()
-                || (request.getExpectedRunId() != 0L && request.getExpectedRunId() != current.getRunId())) {
-            return new AbandonTowerOutcome(AbandonWuxingTowerRunResponse.newBuilder()
-                    .setErrorMessage(tip(INVALID_PARAMETER))
-                    .setState(buildTowerSnapshot(player, nowMs))
-                    .build(), false);
+        WuxingRealmRuns.Step step = action.apply(current);
+        if (step.tip() == OK) {
+            player.season().setWuxingTower(step.state());
         }
-        WuxingTowerState.Builder next = current.toBuilder()
-                .setRunActive(false)
-                .setCurrentFloor(0)
-                .setRunTotalRounds(0)
-                .clearActiveSigilIds()
-                .clearPendingOfferSigilIds()
-                .setRevision(bumpRevision(current.getRevision()));
-        player.season().setWuxingTower(next.build());
-        log.info("wuxing_tower_run_abandoned player={} run_id={}",
-                Long.toUnsignedString(player.playerId()), current.getRunId());
-        return new AbandonTowerOutcome(AbandonWuxingTowerRunResponse.newBuilder()
-                .setErrorMessage(tip(OK))
-                .setState(buildTowerSnapshot(player, nowMs))
-                .build(), true);
+        return step;
     }
 
     /** 520 保存或覆盖战报配装书签（上限 12 条，UTF-8 48 字节截断，技能上限 12、符印上限 10）。 */
@@ -593,7 +572,7 @@ public final class SeasonService {
             title = ServerTextIds.encode(ServerTextIds.SERVER_BOOKMARK_DEFAULT_TITLE);
         } else {
             title = clampUtf8Bytes(src.getTitle(), MAX_BOOKMARK_TEXT_BYTES);
-            if (com.game.scene.skill.SkillLoadoutRules.hasReservedTokenPrefix(title)) {
+            if (!com.game.scene.skill.SkillLoadoutRules.validateSchemeName(title, MAX_BOOKMARK_TEXT_BYTES)) {
                 return new SaveBookmarkOutcome(SaveBattleBuildBookmarkResponse.newBuilder()
                         .setErrorMessage(tip(INVALID_PARAMETER))
                         .addAllAllBookmarks(buildBookmarkViews(player.season()))
@@ -612,17 +591,15 @@ public final class SeasonService {
                 .setActivePetTableId(src.getActivePetTableId())
                 .setActivePetName(clampUtf8Bytes(src.getActivePetName(), MAX_BOOKMARK_TEXT_BYTES))
                 .setSavedAtMs(nowMs)
-                .setPinReplay(src.getPinReplay());
+                .setPinReplay(src.getPinReplay() && src.getSourceBattleId() != 0L);
         int skillCount = Math.min(MAX_BOOKMARK_SKILLS, src.getSkillTableIdsCount());
         for (int i = 0; i < skillCount; i++) {
             item.addSkillTableIds(src.getSkillTableIds(i));
         }
-        int sigilAdded = 0;
-        for (int i = 0; i < src.getWuxingSigilIdsCount() && sigilAdded < MAX_BOOKMARK_SIGILS; i++) {
-            int sid = src.getWuxingSigilIds(i);
-            if (WuxingExpansionRules.isValidTowerSigilId(sid)) {
-                item.addWuxingSigilIds(sid);
-                sigilAdded++;
+        int sigilCount = Math.min(MAX_BOOKMARK_SIGILS, src.getWuxingSigilIdsCount());
+        for (int i = 0; i < sigilCount; i++) {
+            if (WuxingRealmRules.isValidTowerOrBoonId(src.getWuxingSigilIds(i))) {
+                item.addWuxingSigilIds(src.getWuxingSigilIds(i));
             }
         }
         SavedBattleBuildBookmarkState built = item.build();
@@ -671,59 +648,25 @@ public final class SeasonService {
     }
 
     private void applyWuxingTowerSettlement(ScenePlayer player, BattleSettlementData settlement, long nowMs) {
-        var ts = settlement.getTowerSettlement();
-        boolean won = settlement.getOutcome() == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN
-                && settlement.getPlayerTeamIndex() == 0
-                && !settlement.getFled();
-        if (!won) {
+        if (settlement.getOutcome() != eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN
+                || settlement.getPlayerTeamIndex() != 0 || settlement.getFled()) {
             return;
         }
         WuxingTowerState current = player.season().wuxingTower();
-        int floor = ts.getFloor();
-        if (!current.getRunActive()
-                || current.getWeekKey() != ts.getWeekKey()
-                || current.getRunId() != ts.getRunId()
-                || current.getCurrentFloor() != floor
-                || current.getPendingOfferSigilIdsCount() != 0
-                || floor < 1
-                || floor > WuxingExpansionRules.TOWER_MAX_FLOORS) {
+        int weekKey = WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
+        WuxingTowerState updated = WuxingRealmRuns.settle(current, settlement.getTowerSettlement(), weekKey);
+        if (updated == current) {
             return;
         }
-        int currentWeekKey = WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
-        boolean sameWeekRun = current.getWeekKey() == currentWeekKey;
-        WuxingTowerState.Builder next = current.toBuilder();
-        int addedRounds = Math.max(1, ts.getTotalRounds());
-        int totalRounds = current.getRunTotalRounds() + addedRounds;
-        next.setRunTotalRounds(totalRounds);
-        if (sameWeekRun) {
-            rotateTowerWeeklyStatsIfNeeded(next, currentWeekKey);
-            next.setWeeklyClearedMask(next.getWeeklyClearedMask() | (1 << (floor - 1)));
-            if (floor > next.getWeeklyBestFloor()) {
-                next.setWeeklyBestFloor(floor);
-                if (floor == WuxingExpansionRules.TOWER_MAX_FLOORS) {
-                    next.setWeeklyBestRounds(totalRounds);
-                }
-            } else if (floor == WuxingExpansionRules.TOWER_MAX_FLOORS
-                    && (next.getWeeklyBestRounds() == 0 || totalRounds < next.getWeeklyBestRounds())) {
-                next.setWeeklyBestRounds(totalRounds);
-            }
-        }
-        if (floor >= WuxingExpansionRules.TOWER_MAX_FLOORS) {
-            next.setRunActive(false).clearPendingOfferSigilIds();
-        } else {
-            List<Integer> offers = WuxingExpansionRules.rollTowerSigilOffer(
-                    current.getWeekKey(), ts.getRunId(), floor, current.getActiveSigilIdsList());
-            next.clearPendingOfferSigilIds().addAllPendingOfferSigilIds(offers);
-        }
-        next.setRevision(bumpRevision(current.getRevision()));
-        WuxingTowerState updated = next.build();
         player.season().setWuxingTower(updated);
-        if (sameWeekRun) {
-            recordTowerLeaderboard(player, updated, currentWeekKey);
+        WuxingTowerLeaderboardEntry entry = WuxingRealmRuns.leaderboardEntry(updated, weekKey, player.playerId(),
+                player.name() == null ? "" : player.name(), equippedFormationId(player));
+        if (entry != null) {
+            realmLeaderboard.record(weekKey, entry);
         }
         log.info("wuxing_tower_floor_cleared player={} week_key={} run_id={} floor={} total_rounds={} finished={}",
-                Long.toUnsignedString(player.playerId()), current.getWeekKey(), ts.getRunId(),
-                floor, totalRounds, floor >= WuxingExpansionRules.TOWER_MAX_FLOORS);
+                Long.toUnsignedString(player.playerId()), settlement.getTowerSettlement().getWeekKey(), updated.getRunId(),
+                updated.getCurrentFloor(), updated.getRunTotalRounds(), !updated.getRunActive());
     }
 
     /**
@@ -733,103 +676,23 @@ public final class SeasonService {
     public int rerollWuxingTowerOffersByAd(ScenePlayer player, int expectedRunIdLow32, long nowMs,
                                            List<Integer> outOffers, boolean dryRun) {
         outOffers.clear();
-        WuxingTowerState current = player.season().wuxingTower();
-        if (!current.getRunActive() || current.getRunId() == 0L || current.getPendingOfferSigilIdsCount() == 0) {
-            return CommonErrorTip.common_error.kInvalidParameter_VALUE;
+        WuxingRealmRuns.Step step = WuxingRealmRuns.rerollByAd(player.season().wuxingTower(), expectedRunIdLow32,
+                WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs));
+        if (step.tip() == OK) {
+            outOffers.addAll(step.state().getPendingOfferSigilIdsList());
+            if (!dryRun) {
+                player.season().setWuxingTower(step.state());
+            }
         }
-        if (expectedRunIdLow32 != 0 && (int) current.getRunId() != expectedRunIdLow32) {
-            return CommonErrorTip.common_error.kInvalidParameter_VALUE;
-        }
-        if (current.getAdRerollUsedRunId() == current.getRunId()) {
-            return com.game.scene.rewardedad.RewardedAdService.DAILY_LIMIT_REACHED;
-        }
-        int weekKey = current.getWeekKey() != 0
-                ? current.getWeekKey()
-                : WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
-        int floor = current.getCurrentFloor() > 0 ? current.getCurrentFloor() : 1;
-        long saltedRunId = current.getRunId() ^ 0x9E3779B97F4A7C15L;
-        List<Integer> offers = WuxingExpansionRules.rollTowerSigilOffer(
-                weekKey, saltedRunId, floor + 100, current.getActiveSigilIdsList());
-        if (offers.isEmpty()) {
-            return com.game.scene.rewardedad.RewardedAdService.UNAVAILABLE;
-        }
-        outOffers.addAll(offers);
-        if (dryRun) {
-            return 0;
-        }
-        WuxingTowerState updated = current.toBuilder()
-                .setAdRerollUsedRunId(current.getRunId())
-                .clearPendingOfferSigilIds()
-                .addAllPendingOfferSigilIds(offers)
-                .setRevision(bumpRevision(current.getRevision()))
-                .build();
-        player.season().setWuxingTower(updated);
-        return 0;
-    }
-
-    private void recordTowerLeaderboard(ScenePlayer player, WuxingTowerState tower, int weekKey) {
-        if (tower.getWeekKey() != weekKey || tower.getWeeklyBestFloor() <= 0) {
-            return;
-        }
-        if (towerLeaderboardWeekKey != weekKey) {
-            towerLeaderboardWeekKey = weekKey;
-            towerLeaderboardByPlayer.clear();
-        }
-        towerLeaderboardByPlayer.put(player.playerId(), WuxingTowerLeaderboardEntry.newBuilder()
-                .setPlayerId(player.playerId())
-                .setPlayerName(player.name() == null ? "" : player.name())
-                .setBestFloor(tower.getWeeklyBestFloor())
-                .setBestRounds(tower.getWeeklyBestRounds())
-                .setFormationId(equippedFormationId(player))
-                .addAllSigilIds(tower.getActiveSigilIdsList())
-                .build());
-    }
-
-    private List<WuxingTowerLeaderboardEntry> buildTop20TowerLeaderboard(int weekKey) {
-        if (towerLeaderboardWeekKey != weekKey || towerLeaderboardByPlayer.isEmpty()) {
-            return List.of();
-        }
-        List<WuxingTowerLeaderboardEntry> sorted = new ArrayList<>(towerLeaderboardByPlayer.values());
-        sorted.sort(Comparator
-                .comparingInt(WuxingTowerLeaderboardEntry::getBestFloor).reversed()
-                .thenComparingInt(e -> e.getBestRounds() == 0 ? Integer.MAX_VALUE : e.getBestRounds())
-                .thenComparing(WuxingTowerLeaderboardEntry::getPlayerId, Long::compareUnsigned));
-        int limit = Math.min(TOWER_LEADERBOARD_TOP_N, sorted.size());
-        List<WuxingTowerLeaderboardEntry> ranked = new ArrayList<>(limit);
-        for (int i = 0; i < limit; i++) {
-            ranked.add(sorted.get(i).toBuilder().setRank(i + 1).build());
-        }
-        return ranked;
+        return step.tip();
     }
 
     private WuxingTowerStateSnapshot buildTowerSnapshot(ScenePlayer player, long nowMs) {
         int weekKey = WuxingExpansionRules.computeWuxingTowerWeekKey(nowMs);
-        WuxingTowerState tower = player.season().wuxingTower();
-        int floor = (tower.getRunActive() && tower.getCurrentFloor() >= 1
-                && tower.getCurrentFloor() <= WuxingExpansionRules.TOWER_MAX_FLOORS)
-                ? tower.getCurrentFloor() : 1;
-        int effectiveRunWeek = tower.getWeekKey() != 0 ? tower.getWeekKey() : weekKey;
-        WuxingTowerStateSnapshot.Builder out = WuxingTowerStateSnapshot.newBuilder()
-                .setWeekKey(weekKey)
-                .setRunWeekKey(effectiveRunWeek)
-                .setRealmVersion(1)
-                .setRunActive(tower.getRunActive())
-                .setRunId(tower.getRunId())
-                .setCurrentFloor(floor)
-                .setMaxFloors(WuxingExpansionRules.TOWER_MAX_FLOORS)
-                .setCurrentFloorDungeonId(WuxingExpansionRules.towerFloorDungeonId(floor))
-                .setCurrentFloorLeylineElement(WuxingExpansionRules.towerFloorLeylineElement(effectiveRunWeek, floor))
-                .setRunTotalRounds(tower.getRunTotalRounds())
-                .addAllActiveSigilIds(tower.getActiveSigilIdsList())
-                .addAllPendingOfferSigilIds(tower.getPendingOfferSigilIdsList())
-                .setRevision(tower.getRevision())
-                .addAllWeeklyLeaderboard(buildTop20TowerLeaderboard(weekKey));
-        if (tower.getWeekKey() == weekKey) {
-            out.setWeeklyClearedMask(tower.getWeeklyClearedMask())
-                    .setWeeklyBestFloor(tower.getWeeklyBestFloor())
-                    .setWeeklyBestRounds(tower.getWeeklyBestRounds());
-        }
-        return out.build();
+        return WuxingRealmRuns.snapshot(player.season().wuxingTower(), weekKey)
+                .addAllWeeklyLeaderboard(realmLeaderboard.top(weekKey, false, nowMs))
+                .addAllWeeklyLeaderboardPreset(realmLeaderboard.top(weekKey, true, nowMs))
+                .build();
     }
 
     private EquipWuxingFormationResponse equipFormationReply(ScenePlayer player, long nowMs, int tipId) {
@@ -838,19 +701,6 @@ public final class SeasonService {
                 .setEquippedFormationId(equippedFormationId(player))
                 .setState(buildSnapshot(player, nowMs))
                 .build();
-    }
-
-    private static void rotateTowerWeeklyStatsIfNeeded(WuxingTowerState.Builder tower, int weekKey) {
-        if (tower.getWeekKey() != weekKey) {
-            tower.setWeekKey(weekKey)
-                    .setWeeklyClearedMask(0)
-                    .setWeeklyBestFloor(0)
-                    .setWeeklyBestRounds(0);
-        }
-    }
-
-    private static long bumpRevision(long current) {
-        return current == -1L ? current : current + 1L;
     }
 
     private static List<SavedBattleBuildBookmarkView> buildBookmarkViews(PlayerSeason ps) {
@@ -960,7 +810,9 @@ public final class SeasonService {
                 .setErrorMessage(tip(tipId))
                 .setReplayed(replayed)
                 .setNewCapacity(newCap)
+                .setMaxCapacity(SAVED_BUILD_MAX_CAPACITY)
                 .setSpentDiamond(spent)
+                .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
                 .setState(buildSnapshot(player, nowMs))
                 .build();
     }

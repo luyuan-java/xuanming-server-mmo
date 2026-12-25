@@ -34,7 +34,7 @@ import java.util.function.Function;
  * 里都有校验函数，且校验函数认的消息名与规格一致（新增类型漏写校验函数 = 拒启，而不是「不校验就入箱」）。
  *
  * <p>入箱开关不在注册表里：只由配置 {@code game.inbox.enqueue-types} 决定（设计 §3.3），经 {@link #parseEnqueueTypes} 解析——v1 不开放的类型
- * （{@link #V1_DISABLED}：挂欠款）列进去即拒启（PARITY 第 ⑪ 条）。构造后只读，线程安全。
+ * （{@link #V1_DISABLED}：挂欠款）列进去即拒启（PARITY 第 ⑪ 条），放了赠礼到账就必须同时放退款与撤回。构造后只读，线程安全。
  */
 public final class InboxRegistry {
 
@@ -136,7 +136,7 @@ public final class InboxRegistry {
      * GmSanctionPlayer 对它照常回 kPlayerInboxDisabled（不在白名单里）；类型注册不动，解禁时删掉这一项。
      */
     public static final Map<PlayerInboxMessageType, String> V1_DISABLED = Map.of(
-            PlayerInboxMessageType.PLAYER_INBOX_MSG_GM_ATTACH_CURRENCY_DEBT, "欠款合并语义与撤销路径未就绪（mmorpg 交接 §6 M2 / M3）");
+            PlayerInboxMessageType.PLAYER_INBOX_MSG_GM_ATTACH_CURRENCY_DEBT, "debt merging and revocation are not ready");
 
     private final Map<PlayerInboxDomain, PlayerInboxDomainSpec> domains;
     private final Map<PlayerInboxMessageType, TypeEntry> types;
@@ -210,7 +210,8 @@ public final class InboxRegistry {
 
     /**
      * 把白名单里的枚举名解析成类型集合。未知名、UNSPECIFIED、重复、v1 未开放的类型都抛 {@link IllegalArgumentException}：写错的名字若被静默忽略，
-     * 运维会以为打开了某个类型，实际一直回 Disabled。配置校验与装配层都经它解析，任何启动路径都拒绝 v1 未开放的类型。
+     * 运维会以为打开了某个类型，实际一直回 Disabled。只放赠礼到账、不放退款或撤回也拒绝：被拒收的礼退不出去，付款被撤销的礼收不回来。
+     * 配置校验与装配层都经它解析，任何启动路径都拒绝。
      */
     public static Set<PlayerInboxMessageType> parseEnqueueTypes(List<String> names) {
         EnumSet<PlayerInboxMessageType> out = EnumSet.noneOf(PlayerInboxMessageType.class);
@@ -229,11 +230,16 @@ public final class InboxRegistry {
             }
             String why = V1_DISABLED.get(type);
             if (why != null) {
-                throw new IllegalArgumentException("game.inbox.enqueue-types 不能含 " + name + "：v1 不开放，" + why + "；v1 只放封锁 / 解封两种");
+                throw new IllegalArgumentException("game.inbox.enqueue-types must not contain " + name + ": not open in v1, " + why);
             }
             if (!out.add(type)) {
                 throw new IllegalArgumentException("game.inbox.enqueue-types 重复列出 " + name);
             }
+        }
+        if (out.contains(PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT) && !out.containsAll(Set.of(
+                PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_REFUND, PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_REVOKE))) {
+            throw new IllegalArgumentException("game.inbox.enqueue-types with PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT must also list"
+                    + " PLAYER_INBOX_MSG_COSMETIC_GIFT_REFUND and PLAYER_INBOX_MSG_COSMETIC_GIFT_REVOKE");
         }
         return out;
     }
@@ -245,10 +251,6 @@ public final class InboxRegistry {
                 throw new IllegalStateException("game.inbox.enqueue-types 列了 " + type + "，它没有已登记的规格");
             }
         }
-    }
-
-    public Optional<TypeEntry> type(PlayerInboxMessageType type) {
-        return Optional.ofNullable(type == null ? null : types.get(type));
     }
 
     public Optional<PlayerInboxDomainSpec> domain(PlayerInboxDomain domain) {

@@ -81,11 +81,28 @@ public final class KafkaNames {
         return client("guild-trial-" + instanceId);
     }
 
+    /**
+     * 一个消费组的死信 topic {@code <group>-dlq}（同 Go {@code kafkautil.DeadLetterTopic}，重放工具按组名找它）。group 是实际生效的消费组，
+     * 可能是显式配置的值，所以不要求带命名空间前缀，只要求拼出来是合法的 topic 名。
+     */
+    public String deadLetterTopic(String group) {
+        String topic = Objects.requireNonNull(group, "group") + "-dlq";
+        if (!topic.matches("[A-Za-z0-9._-]{1," + MAX_NAME_LENGTH + "}")) {
+            throw new IllegalArgumentException("consumer group cannot name a dead letter topic: \"" + group + "\"");
+        }
+        return topic;
+    }
+
     // ------------------------------------------------------------------ client.id
 
     /** game-data 的 topic 管理客户端 {@code <ns>-data-admin}。 */
     public String dataAdminClientId() {
         return name("data-admin");
+    }
+
+    /** game-data 转发审计发件箱的生产者 {@code <ns>-data-audit-relay}。 */
+    public String dataAuditRelayClientId() {
+        return name("data-audit-relay");
     }
 
     /** game-data 的独立只读组位点探针，不能复用消费线程或 topic 管理客户端。 */
@@ -106,11 +123,6 @@ public final class KafkaNames {
     /** game-match 评分消费者 {@code <ns>-match-rating-<instanceId>}。 */
     public String matchRatingClientId(String instanceId) {
         return client("match-rating-" + instanceId);
-    }
-
-    /** scene 审计生产者 {@code <ns>-scene-audit-z<zone>-n<node>}（topic 管理客户端由调用方再拼 {@code -admin}）。 */
-    public String sceneAuditClientId(int zoneId, int nodeId) {
-        return client("scene-audit-z" + zoneId + "-n" + nodeId);
     }
 
     /** battle 对局结果生产者 {@code <ns>-battle-result-<通告地址>-<RPC 端口>}（topic 管理客户端由调用方再拼 {@code -admin}）。 */

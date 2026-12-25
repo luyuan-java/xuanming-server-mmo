@@ -6,6 +6,10 @@ import java.util.Set;
 /** 热关停规则存储与在线节点核对边界（生产经 Redis 哈希 {@code <ns>:killswitch} 与节点目录实现）。 */
 public interface KillSwitchRuleStore {
 
+    /** 装了热关停、但不占节点号的进程类型：查不到在线节点。类型规则照收，单实例规则不收（它们不认）。 */
+    Set<String> TYPES_WITHOUT_NODE_ID = Set.of("ChatNodeService", "MailNodeService", "PlayerInboxNodeService",
+            "ContentGuardNodeService");
+
     /** 列出全部规则（相对键 → 原始值）。 */
     Map<String, String> list();
 

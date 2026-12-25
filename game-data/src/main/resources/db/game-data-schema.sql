@@ -1,9 +1,11 @@
--- game-data 的表（库 game，启动时 CREATE TABLE IF NOT EXISTS；结构变更按 docs/design/db-migrations.md 手工迁移）。
+-- game-data 的表：由发布步骤 --migrate 执行（只建缺的表），启动时只读核对；已有的表改结构按 docs/design/db-migrations.md 手工迁移。
 -- 流水 / 快照由 game-data 写：scene 经 Kafka 生产、game-data 消费落库；运维面（批次 7.2）直写自己的快照 / 流水行（号取自同一个全服租约池）。
 -- 运维作业表（ops_job 等）不在这里，由 game-pbmysql 按 game/data/ops_tables.proto 建。
 
 -- 资产流水（game.audit.TransactionLogRecord）。主键 tx_id 让重放幂等（INSERT ... ON DUPLICATE KEY UPDATE 不改已有行）。
--- idx_txlog_item / idx_txlog_currency / idx_txlog_uuid：全服按物品 / 按币种查询与回收、物品追溯（批次 7.2a，存量库见 db-migrations.md M8）。
+-- 按时间排的索引，时间前一列都是 shard：流水按时间追加，而系统一方的玩家号、货币行的 item_uuid 恒为 0，不分桶时这些行全写在索引里同一段的末尾，
+-- TiDB 上就是全服挤一个 Region。查询因此按 16 个桶各取一段再归并（TransactionLogMapper.query）。
+-- idx_txlog_item / idx_txlog_currency / idx_txlog_uuid：全服按物品 / 按币种查询与回收、物品追溯。
 -- 不合成一条 (kind, item_config_id, currency_type, time_ms)：那要依赖「物品行币种恒 0、货币行配置号恒 0」这条生产方不变量，被打破时会静默漏行。
 CREATE TABLE IF NOT EXISTS transaction_log (
     tx_id          BIGINT UNSIGNED NOT NULL COMMENT '全服唯一流水号（场景节点的雪花号）',
@@ -25,12 +27,12 @@ CREATE TABLE IF NOT EXISTS transaction_log (
     ingested_at    BIGINT          NOT NULL COMMENT 'game-data 落库的 Unix 毫秒',
     shard          TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '时间索引分桶列（tx_id % 16），消除 TiDB 单调时间索引尾部热点',
     PRIMARY KEY (tx_id),
-    KEY idx_txlog_from (from_player, time_ms),
-    KEY idx_txlog_to (to_player, time_ms),
+    KEY idx_txlog_from (from_player, shard, time_ms),
+    KEY idx_txlog_to (to_player, shard, time_ms),
     KEY idx_txlog_time (shard, time_ms),
-    KEY idx_txlog_item (kind, item_config_id, time_ms),
-    KEY idx_txlog_currency (kind, currency_type, time_ms),
-    KEY idx_txlog_uuid (item_uuid, time_ms)
+    KEY idx_txlog_item (kind, item_config_id, shard, time_ms),
+    KEY idx_txlog_currency (kind, currency_type, shard, time_ms),
+    KEY idx_txlog_uuid (item_uuid, shard, time_ms)
 );
 
 -- 玩家快照（game.audit.PlayerSnapshotRecord）：player 行可变列 + 原样的 player_state 字节，回档与客服排查的素材。

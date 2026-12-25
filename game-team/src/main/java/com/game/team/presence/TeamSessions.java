@@ -129,7 +129,7 @@ public final class TeamSessions implements SessionReads {
         try {
             return deadline.await(future, what);
         } catch (RuntimeException e) { // DependencyException（失败 / 超出预算）或被取消
-            log.warn("[team] {} 失败，{} 名成员按会话未知处理（fail-closed）: {}", what, ids.size(), e.toString());
+            log.warn("[team] {} failed, sessions of {} members treated as unknown (fail-closed): {}", what, ids.size(), e.toString());
             return null;
         }
     }

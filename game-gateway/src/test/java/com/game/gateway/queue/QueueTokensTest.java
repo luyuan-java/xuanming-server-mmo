@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test;
 class QueueTokensTest {
 
     private final QueueTokens tokens = new QueueTokens("gate-secret".getBytes(StandardCharsets.UTF_8));
-    private final String queueId = QueueTokens.newQueueId();
+    private final String queueId = "a-0123456789abcdef0123456789abcdef";
 
     @Test
     void 往返_到期那一秒仍有效_之后无效() {
@@ -33,7 +33,6 @@ class QueueTokensTest {
         assertThat(tokens.verify(null, 0)).isEmpty();
         assertThat(tokens.verify("!!!.???", 0)).isEmpty();
         assertThat(tokens.verify("a".repeat(300), 0)).isEmpty();
-        assertThat(tokens.verify(tokens.sign("not-a-uuid", 3, 1_000), 0)).isEmpty();
         assertThat(tokens.verify(tokens.sign(queueId, 0, 1_000), 0)).as("区号 0").isEmpty();
     }
 

@@ -42,8 +42,8 @@ import org.slf4j.LoggerFactory;
  * <p>标记按原字符串 compare-delete：并发或迟到取消不能删除后来操作。取消必须验证 cancelled、原 UUID、固定实例；
  * 超时、空回包、无证明拒绝、目录判死均不冒充取消成功。Add 未知以独立 3 秒预算补发原件 Remove：
  * 墓碑能封闭仍在途的同 UUID Add；取消未知继续保留标记，重看与开局清退可以重放同一原件恢复。
- * 不存在“同场只改 nonce 不清退”的分支。旧 battle:nonce 无法通过当前 battle 账本，可作为旧格式按值清理；
- * 新格式损坏或玩家身份错配则保留并失败。
+ * 不存在“同场只换操作号不清退”的分支。不带版本前缀的标记是脏值，按读到的原串清理；
+ * 带版本前缀的损坏或玩家身份错配则保留并失败。
  *
  * <p>既有判定顺序、随机两次上限、建房窗口/attempt 守护、复查票据和锁的方向、4.5 秒请求预算保持。
  * 同场重看先推旧观战结束，再新操作分配；成功应答返回新 spectator_operation_id。全球 SQL 观战仍走 GlobalWatchService。
@@ -518,8 +518,7 @@ public final class WatchBattleService {
     private Verdict clearPreviousMark(long playerId, String player, String oldValue, long requestedBattleId, Deadline d, Pending pending) {
         Optional<LocalObserverOperation> decoded = LocalObserverOperation.decode(oldValue);
         if (decoded.isEmpty()) {
-            // 旧 battle:nonce 不能通过现行 battle 准入；仅这种旧格式与普通脏值允许按值清除。
-            // 新格式损坏不能被解释为已经取消，否则会丢失恢复入口。
+            // 不带版本前缀的是脏值，按值清除。带前缀的损坏原件不能被解释为已经取消，否则会丢失恢复入口。
             if (LocalObserverOperation.isVersionedMark(oldValue)) return rejected(WatchOutcome.INTERNAL, MatchTip.BUSY);
             metrics.spectateEviction(EvictReason.REWATCH, EvictResult.INVALID_MARK);
             return releasePrevious(playerId, player, oldValue, d, true);
@@ -545,7 +544,7 @@ public final class WatchBattleService {
      * 按读到的原串删旧标记。删不掉（Redis 故障 / 预算已尽）→ 16004：带着一个没删掉的旧标记往下走，抢占只会得到一条误导的 16016。
      *
      * @param retryAsync 删失败之后要不要再尽力异步删一次。换场 / 脏标记：要（旧场已清退或本来就指不到哪一场，标记只是残留）。
-     *                   只有取消已确认或明确旧格式无有效准入时调用；任何未知取消均不进入此方法。
+     *                   只有取消已确认或标记本来就是脏值时调用；任何未知取消均不进入此方法。
      */
     private Verdict releasePrevious(long playerId, String player, String oldValue, Deadline d, boolean retryAsync) {
         try {

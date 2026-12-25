@@ -4,6 +4,7 @@ import static com.game.scene.attribute.AttributeRules.UINT32_MAX;
 import static com.game.scene.attribute.AttributeRules.allocatedIncrement;
 import static com.game.scene.attribute.AttributeRules.distributePoints;
 import static com.game.scene.attribute.AttributeRules.effectivePoints;
+import static com.game.scene.attribute.AttributeRules.evaluatePool;
 import static com.game.scene.attribute.AttributeRules.fullInvestmentEffectivePoints;
 import static com.game.scene.attribute.AttributeRules.fullInvestmentPoints;
 import static com.game.scene.attribute.AttributeRules.makeFormulaRule;
@@ -16,6 +17,7 @@ import static org.assertj.core.api.Assertions.within;
 import com.game.scene.attribute.AttributeRules.AllocError;
 import com.game.scene.attribute.AttributeRules.FormulaRule;
 import com.game.scene.attribute.AttributeRules.PoolRule;
+import com.game.scene.attribute.AttributeRules.PoolState;
 import com.game.scene.attribute.AttributeRules.Validation;
 import com.game.scene.player.PlayerLevels;
 import java.util.LinkedHashMap;
@@ -79,6 +81,55 @@ class AttributeRulesTest {
             target.put((Integer) pairs[i], ((Number) pairs[i + 1]).longValue());
         }
         return target;
+    }
+
+    // ------------------------------------------------------------------ 存储加点在池上生不生效（基线 StoredAllocationRulesTest）
+
+    /** 101～104 归 {@code rule} 这个池，105 归同一方的另一个池，其余不认识。 */
+    private static void assertStored(PoolRule rule, long level, Map<Integer, Long> allocated, boolean effective, long remaining) {
+        PoolState state = evaluatePool(rule, level, allocated,
+                id -> id >= CONSTITUTION && id <= AGILITY ? rule.poolId() : id == 105 ? 2 : 0);
+        assertThat(state.effective()).as("%s effective", allocated).isEqualTo(effective);
+        assertThat(state.remaining()).as("%s remaining", allocated).isEqualTo(remaining);
+    }
+
+    @Test
+    void 不限单项的池_已分配不超过总量才生效_不生效时没有剩余() {
+        assertStored(attributePool(), 85, Map.of(), true, 425);
+        assertStored(attributePool(), 85, Map.of(STRENGTH, 100L), true, 325);
+        assertStored(attributePool(), 85, Map.of(STRENGTH, 425L), true, 0);
+        assertStored(attributePool(), 85, Map.of(STRENGTH, 426L), false, 0);
+        assertStored(attributePool(), 85, Map.of(CONSTITUTION, 300L, STRENGTH, 126L), false, 0);
+    }
+
+    @Test
+    void 有单项上限的池_任何一项超上限整池不生效() {
+        assertStored(cappedPool(), 85, Map.of(CONSTITUTION, 50L), true, 35);
+        assertStored(cappedPool(), 85, Map.of(CONSTITUTION, 51L), false, 0);
+        assertStored(cappedPool(), 85, Map.of(CONSTITUTION, 50L, SPIRIT, 35L), true, 0);
+        assertStored(cappedPool(), 85, Map.of(CONSTITUTION, 50L, SPIRIT, 50L), false, 0);
+    }
+
+    @Test
+    void 没解锁的池存着点数_不生效() {
+        assertStored(lockedPool(), 59, Map.of(), true, 0);
+        assertStored(lockedPool(), 59, Map.of(STRENGTH, 1L), false, 0);
+    }
+
+    @Test
+    void 不认识的键只扣剩余_不让整池失效_同一方另一个池的维度不计() {
+        assertStored(attributePool(), 85, Map.of(999, 30L), true, 395);
+        assertStored(attributePool(), 85, Map.of(999, 1000L), true, 0);
+        assertStored(attributePool(), 85, Map.of(STRENGTH, 300L, 999, 30L), true, 95);
+        assertStored(attributePool(), 85, Map.of(STRENGTH, 400L, 999, 30L), true, 0);
+        assertStored(attributePool(), 85, Map.of(STRENGTH, 300L, 105, 400L), true, 125);
+    }
+
+    @Test
+    void 极大的存储值不会绕成合法的剩余() {
+        assertStored(attributePool(), 85, Map.of(CONSTITUTION, UINT32_MAX, SPIRIT, UINT32_MAX, STRENGTH, UINT32_MAX,
+                AGILITY, UINT32_MAX), false, 0);
+        assertStored(attributePool(), 85, Map.of(998, UINT32_MAX, 999, UINT32_MAX), true, 0);
     }
 
     // ------------------------------------------------------------------ 客户端坏数据

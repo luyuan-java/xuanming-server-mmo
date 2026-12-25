@@ -117,7 +117,7 @@ public final class RedissonSpectateTierStore implements SpectateTierStore {
             if (battleId.isPresent()) {
                 featured.add(battleId.getAsLong());
             } else {
-                // 索引只有运营入口写：非法成员只记日志，随到期清理
+                // 索引只有开局钩子与运营入口写：非法成员只记日志，随到期清理
                 log.warn("[spectate] 赛事局索引里有非法成员 '{}'，跳过", member);
             }
         }

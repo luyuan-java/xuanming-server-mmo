@@ -16,7 +16,7 @@ import org.slf4j.LoggerFactory;
 /**
  * 放行循环的线程与选主锁：单个调度线程每 {@code interval} 调一次 {@link QueueDispatcher#tick()}。选主锁是 Redisson 的
  * {@link RLock}（看门狗续期，进程死掉后约 30 s 过期，别的副本接手）；RLock 归属于拿锁的线程，所以拿锁 / 查锁 / 放锁全在这个线程上。
- * 关闭时先在这个线程上放锁，再停线程。
+ * 关闭时先让在途的一轮收手，再在这个线程上放锁，最后停线程。
  */
 public final class QueueDispatcherRunner implements AutoCloseable {
 
@@ -60,15 +60,21 @@ public final class QueueDispatcherRunner implements AutoCloseable {
         scheduler.scheduleWithFixedDelay(dispatcher::tick, interval.toMillis(), interval.toMillis(), TimeUnit.MILLISECONDS);
     }
 
+    /** 本副本现在是不是放行者。 */
+    public boolean isLeader() {
+        return dispatcher != null && dispatcher.isLeader();
+    }
+
     @Override
     public void close() {
         if (scheduler == null) {
             return;
         }
+        dispatcher.quiesce();
         try {
             scheduler.submit(dispatcher::stop).get(3, TimeUnit.SECONDS);
         } catch (ExecutionException | TimeoutException e) {
-            log.warn("停服时释放排队放行选主锁失败（约 30 s 后自然过期）: {}", e.toString());
+            log.warn("queue dispatcher lock was not released on shutdown, it expires in about 30 s: {}", e.toString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {

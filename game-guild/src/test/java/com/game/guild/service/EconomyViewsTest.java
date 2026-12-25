@@ -41,6 +41,8 @@ class EconomyViewsTest {
                 .isEqualTo(new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_REJECTED, 27000));
         assertThat(EconomyViews.orderViewOf(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED, 1, 0).status())
                 .isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_ABORTED);
+        assertThat(EconomyViews.orderViewOf(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED, 1, 0).status())
+                .as("自动放弃只在库里有，客户端看到的是中止").isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_ABORTED);
         assertThat(EconomyViews.orderViewOf(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL, 27007, 0).status())
                 .isEqualTo(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED_PARTIAL);
         assertThat(EconomyViews.orderViewOf(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_UNSPECIFIED, 5, 6))

@@ -24,11 +24,13 @@ import com.game.robot.scenario.BattleSmokeScenario;
 import com.game.robot.scenario.ChatScenario;
 import com.game.robot.scenario.ChannelScenario;
 import com.game.robot.scenario.CheckReport;
+import com.game.robot.scenario.CraftProxyScenario;
 import com.game.robot.scenario.CrossNodeScenario;
 import com.game.robot.scenario.CrossZoneGate;
 import com.game.robot.scenario.CurrencyScenario;
 import com.game.robot.scenario.DrainScenario;
 import com.game.robot.scenario.DungeonScenario;
+import com.game.robot.scenario.EvacuationScenario;
 import com.game.robot.scenario.FeaturesScenario;
 import com.game.robot.scenario.FriendScenario;
 import com.game.robot.scenario.GuardScenario;
@@ -50,6 +52,10 @@ import com.game.robot.scenario.SkillScenario;
 import com.game.robot.scenario.SmokeScenario;
 import com.game.robot.scenario.TeamScenario;
 import com.game.robot.scenario.TokenScenario;
+import com.game.robot.scenario.TournamentBracketScenario;
+import com.game.robot.scenario.TournamentRegistrationScenario;
+import com.game.robot.scenario.TournamentScenario;
+import com.game.robot.scenario.TournamentSeasonScenario;
 import com.game.robot.scenario.TradeScenario;
 import com.game.robot.scenario.TravelScenario;
 import com.game.robot.scenario.ZonesScenario;
@@ -79,13 +85,14 @@ public final class RobotMain {
 
     static int run(List<String> args, Map<String, String> env, PrintStream out, PrintStream err) {
         RobotOptions options;
-        // battle-settle 的故障变体选项：与主选项一起先解析，写错了在建任何连接之前就按参数错误退出
+        // battle-settle 的故障变体选项（疏散类子命令只用其中的状态文件）：与主选项一起先解析，写错了在建任何连接之前就按参数错误退出
         CrashWindowOptions crash;
         // travel 三个子命令的附加选项（停留、去程地图）：同样先解析，写错了按参数错误退出
         TravelOptions travel;
         try {
             options = RobotOptions.parse(args, env, System.currentTimeMillis());
-            crash = options.scenario() == RobotOptions.Scenario.BATTLE_SETTLE ? CrashWindowOptions.parse(args, env) : null;
+            crash = options.scenario() == RobotOptions.Scenario.BATTLE_SETTLE || RobotOptions.isEvacuation(options.scenario())
+                    ? CrashWindowOptions.parse(args, env) : null;
             travel = RobotOptions.isTravel(options.scenario()) ? TravelOptions.parse(args, env) : null;
         } catch (UsageException e) {
             if (e.isHelp()) {
@@ -108,7 +115,7 @@ public final class RobotMain {
                 CheckReport report;
                 String title;
                 // 给外层脚本按子串消费的一行结论（XXX_OK … / XXX_FAIL step=… reason=…）：只有匹配类场景（批次 6.4、6.5）、team、travel（批次 5.4）
-                // 与 ordering-smoke 有
+                // 与 ordering-smoke、craft-proxy-smoke、三个 tournament-*-smoke 有
                 String resultLine = null;
                 if (options.scenario() == RobotOptions.Scenario.SMOKE) {
                     title = "game-robot smoke：" + options.count() + " 个账号（前缀 " + options.accountPrefix() + "），" + target;
@@ -124,7 +131,8 @@ public final class RobotMain {
                 } else if (options.scenario() == RobotOptions.Scenario.ROLLBACK) {
                     RollbackScenario scenario = new RollbackScenario(flow, registry, ids.sendTip(), options.accountPrefix(),
                             options.runTag(), options.requestTimeout(), options.dataUrl(),
-                            AdminClient.resolveToken(env.get("GAME_ADMIN_TOKEN")));
+                            AdminClient.resolveToken(env.get("GAME_ADMIN_TOKEN")), options.zoneId(),
+                            new GatewayHttp(options.gatewayUrl(), options.requestTimeout()), options.slow());
                     title = "game-robot rollback：" + scenario.account() + "，" + target + " data=" + options.dataUrl();
                     out.println("== " + title + " 开始 ==");
                     report = scenario.run();
@@ -312,6 +320,15 @@ public final class RobotMain {
                     title = "game-robot cross-node：" + scenario.firstAccount() + " 等（需要两个 scene 节点），" + target;
                     out.println("== " + title + " 开始 ==");
                     report = scenario.run();
+                } else if (RobotOptions.isEvacuation(options.scenario())) {
+                    EvacuationScenario scenario = new EvacuationScenario(
+                            flowWaitingAtLeast(client, options, EvacuationScenario.REENTER_TIMEOUT), ids, registry,
+                            new AdminClient(options.dataUrl(), AdminClient.resolveToken(env.get("GAME_ADMIN_TOKEN")), options.requestTimeout()),
+                            options, crash.stateFile());
+                    title = "game-robot " + RobotOptions.subcommand(options.scenario()) + "：" + scenario.firstAccount()
+                            + " 等（需要两个 scene 节点），" + target + " data=" + options.dataUrl();
+                    out.println("== " + title + " 开始 ==");
+                    report = scenario.run();
                 } else if (options.scenario() == RobotOptions.Scenario.MIRROR || options.scenario() == RobotOptions.Scenario.DUNGEON) {
                     InstanceOptions instance;
                     try {
@@ -392,6 +409,26 @@ public final class RobotMain {
                     title = "game-robot pet：" + scenario.account() + "，" + target;
                     out.println("== " + title + " 开始 ==");
                     report = scenario.run();
+                } else if (options.scenario() == RobotOptions.Scenario.CRAFT_PROXY_SMOKE) {
+                    CraftProxyScenario scenario = new CraftProxyScenario(flow, registry, options.accountPrefix(), options.runTag(),
+                            options.requestTimeout());
+                    title = "game-robot craft-proxy-smoke：" + scenario.masterAccount() + " 等，" + target;
+                    out.println("== " + title + " 开始 ==");
+                    report = scenario.run();
+                    resultLine = scenario.resultLine();
+                } else if (RobotOptions.isTournament(options.scenario())) {
+                    String prefix = options.accountPrefix();
+                    TournamentScenario scenario = switch (options.scenario()) {
+                        case TOURNAMENT_REGISTRATION_SMOKE ->
+                                new TournamentRegistrationScenario(client, flow, registry, prefix, options.runTag(), options.requestTimeout());
+                        case TOURNAMENT_SEASON_SMOKE ->
+                                new TournamentSeasonScenario(client, flow, registry, prefix, options.runTag(), options.requestTimeout());
+                        default -> new TournamentBracketScenario(client, flow, registry, prefix, options.runTag(), options.requestTimeout());
+                    };
+                    title = "game-robot " + RobotOptions.subcommand(options.scenario()) + "：" + scenario.firstAccount() + " 等，" + target;
+                    out.println("== " + title + " 开始 ==");
+                    report = scenario.run();
+                    resultLine = scenario.resultLine();
                 } else if (options.scenario() == RobotOptions.Scenario.SKILL) {
                     SkillScenario scenario = new SkillScenario(flow, registry, options.accountPrefix(), options.runTag(),
                             options.requestTimeout(), options.observeTimeout());
@@ -472,11 +509,15 @@ public final class RobotMain {
                 travelFlowFor(visitClient, options), options.zoneId(), options.visitZoneId());
     }
 
-    /** travel 三个子命令的登录流程：等 79 的上限取 {@code --enter-scene-timeout-ms} 与一跳的上限（60 s）中较大的那个。 */
+    /** travel 三个子命令的登录流程：等 79 按一跳的上限（60 s）算。 */
     private static PlayerFlow travelFlowFor(RobotClient client, RobotOptions options) {
-        Duration enterScene = options.enterSceneTimeout().compareTo(TravelScenario.HOP_TIMEOUT) > 0
-                ? options.enterSceneTimeout() : TravelScenario.HOP_TIMEOUT;
-        return new PlayerFlow(client, options.password(), options.requestTimeout(), enterScene);
+        return flowWaitingAtLeast(client, options, TravelScenario.HOP_TIMEOUT);
+    }
+
+    /** 等 79 的上限取 {@code --enter-scene-timeout-ms} 与 {@code atLeast} 中较大的那个。 */
+    private static PlayerFlow flowWaitingAtLeast(RobotClient client, RobotOptions options, Duration atLeast) {
+        return new PlayerFlow(client, options.password(), options.requestTimeout(),
+                options.enterSceneTimeout().compareTo(atLeast) > 0 ? options.enterSceneTimeout() : atLeast);
     }
 
     /** game-battle dev 接口客户端（运维令牌同 audit：GAME_ADMIN_TOKEN 或 run/game-admin-token）。 */

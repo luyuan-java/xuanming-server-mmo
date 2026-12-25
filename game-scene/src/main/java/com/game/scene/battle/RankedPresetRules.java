@@ -7,7 +7,7 @@ import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleRouting;
 import com.game.proto.PetCultivationEffects;
 import com.game.proto.RankedMatchContext;
-import com.game.proto.RankedPresetSelection;
+import com.game.proto.RankedMemberLoadout;
 import com.game.scene.attribute.AttributeRules;
 import com.game.scene.player.PlayerPets.Pet;
 import com.game.scene.player.PlayerLevels;
@@ -17,6 +17,7 @@ import com.game.table.AttributeDimensionTable;
 import com.game.table.AttributePoolTable;
 import com.game.table.AttributeRuleTable;
 import com.game.table.ClassTable;
+import com.game.table.CommonErrorTip.common_error;
 import com.game.table.ConfigTables;
 import com.game.table.DungeonTable;
 import com.game.table.PetEntryTable;
@@ -35,13 +36,16 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 论剑首发 V1 竞技预设、规范配表指纹与零资产侵入快照纯规则（对齐 C++ {@code ranked_preset_rules.h} 与 Go {@code ranked/catalog.go}）。
  * 严禁读写玩家真实装备、技能、货币、背包、永久宠物属性；零宠物账号仅使用局内临时宝宝（{@code pet_id=0, competitive_temporary=true}）。
  */
 public final class RankedPresetRules {
+
+    private static final Logger log = LoggerFactory.getLogger(RankedPresetRules.class);
 
     public static final int RULE_ROW_ID = 1;
     public static final int ROLE_KIND_CHARACTER = 1;
@@ -53,6 +57,24 @@ public final class RankedPresetRules {
     private static final long APTITUDE_BASE = 10_000L;
 
     private RankedPresetRules() {
+    }
+
+    /**
+     * 竞技快照的结果：成功时 {@code tip} 为 0；失败时 {@code snapshot} 为 null，错误码与 C++ {@code BuildCompetitiveBattleSnapshot} 一致——
+     * 配表不合法 {@code kInvalidTableData}，规则版本、预设或人数档不符 {@code kInvalidParameter}，配表指纹不一致 {@code kFeatureUnavailable}。
+     */
+    public record CompetitiveSnapshot(int tip, BattlePlayerSnapshot snapshot) {
+        private static CompetitiveSnapshot rejected(int tip) {
+            return new CompetitiveSnapshot(tip, null);
+        }
+    }
+
+    /**
+     * 预设能否用在每侧 {@code pvpTeamSize} 人的对人局（{@code RankedPreset.min_pvp_team_size}：守心、护主只在 3 人及以上提供）；
+     * 0 表示打怪，不受限。
+     */
+    public static boolean isAvailableForPvpTeamSize(RankedPresetTable preset, int pvpTeamSize) {
+        return pvpTeamSize == 0 || Integer.compareUnsigned(preset.getMinPvpTeamSize(), pvpTeamSize) <= 0;
     }
 
     /** 场景侧不可变排位预设配表视图（由 {@link ConfigTables} 一次性构建）。 */
@@ -214,12 +236,12 @@ public final class RankedPresetRules {
                 if (preset.getRoleKind() == ROLE_KIND_CHARACTER) {
                     charCount++;
                     if (preset.getId() == rule.getDefaultCharacterPresetId()) {
-                        hasDefChar = true;
+                        hasDefChar = isAvailableForPvpTeamSize(preset, 1);
                     }
                 } else {
                     petCount++;
                     if (preset.getId() == rule.getDefaultPetPresetId()) {
-                        hasDefPet = true;
+                        hasDefPet = isAvailableForPvpTeamSize(preset, 1);
                     }
                     if (!petsById.containsKey(preset.getPetTableId())) {
                         return false;
@@ -355,7 +377,7 @@ public final class RankedPresetRules {
                         .append(':')
                         .append(Integer.toUnsignedString(p.getPetEntryPoints(i)));
             }
-            sb.append('\n');
+            sb.append(",team=").append(Integer.toUnsignedString(p.getMinPvpTeamSize())).append('\n');
         }
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(sb.toString().getBytes(StandardCharsets.UTF_8));
@@ -367,56 +389,67 @@ public final class RankedPresetRules {
 
     /**
      * 构筑论剑竞技隔离快照：只读预设与参考职业表，绝不读取玩家真实装备/技能/血蓝/真实宝宝数值/背包道具。
-     * 校验失败（配表非法、rule_version 或 config_fingerprint 不匹配、预设非法）返回 {@link Optional#empty()}（fail-closed）。
+     * 预设取 {@code rankedCtx.members} 里本人那一条，没有就按预设非法拒绝（不替他挑默认）。
+     *
+     * @param pvpTeamSize   本局每侧人数，打怪传 0；按它拦本局不提供的预设（match 入口已拦，场景是权威、再拦一次）
+     * @param allowEmptyPet 允许不带宝宝（残局坊与技能克隆局的宝宝预设填 0）
      */
-    public static Optional<BattlePlayerSnapshot> buildCompetitiveSnapshot(ScenePlayer player,
-                                                                          SceneBattleTables battleTables,
-                                                                          RankedMatchContext rankedCtx,
-                                                                          RankedPresetSelection selection,
-                                                                          BattleRouting routing,
-                                                                          long nowEpochSec) {
-        return buildCompetitiveSnapshot(player, battleTables, rankedCtx, selection, routing, nowEpochSec, false);
-    }
-
-    /** 同 {@link #buildCompetitiveSnapshot}，可选允许万象残局坊无宠单挑（pet_preset_id=0）。 */
-    public static Optional<BattlePlayerSnapshot> buildCompetitiveSnapshot(ScenePlayer player,
-                                                                          SceneBattleTables battleTables,
-                                                                          RankedMatchContext rankedCtx,
-                                                                          RankedPresetSelection selection,
-                                                                          BattleRouting routing,
-                                                                          long nowEpochSec,
-                                                                          boolean allowEmptyPet) {
+    public static CompetitiveSnapshot buildCompetitiveSnapshot(ScenePlayer player,
+                                                               SceneBattleTables battleTables,
+                                                               RankedMatchContext rankedCtx,
+                                                               int pvpTeamSize,
+                                                               BattleRouting routing,
+                                                               long nowEpochSec,
+                                                               boolean allowEmptyPet) {
+        String playerId = Long.toUnsignedString(player.playerId());
         Tables tables = battleTables.ranked();
-        if (tables == null || !tables.isValid() || rankedCtx == null || !rankedCtx.getUseFreePreset()) {
-            return Optional.empty();
+        if (tables == null || !tables.isValid()) {
+            log.error("[RankedPreset] Competitive snapshot rejected: ranked tables invalid player={}", playerId);
+            return CompetitiveSnapshot.rejected(common_error.kInvalidTableData_VALUE);
         }
         RankedRuleTable rule = tables.rule();
-        if (rankedCtx.getRuleVersion() != 0 && rankedCtx.getRuleVersion() != rule.getRuleVersion()) {
-            return Optional.empty();
+        if (rankedCtx.getRuleVersion() != rule.getRuleVersion()) {
+            log.warn("[RankedPreset] Competitive snapshot rejected: rule_version mismatch player={} request_version={} local_version={}",
+                    playerId, Integer.toUnsignedString(rankedCtx.getRuleVersion()), Integer.toUnsignedString(rule.getRuleVersion()));
+            return CompetitiveSnapshot.rejected(common_error.kInvalidParameter_VALUE);
         }
         if (!rankedCtx.getConfigFingerprint().isEmpty()
                 && !rankedCtx.getConfigFingerprint().equals(tables.configFingerprint())) {
-            return Optional.empty();
+            log.error("[RankedPreset] Competitive snapshot rejected: config_fingerprint mismatch player={} request_fp={} local_fp={}",
+                    playerId, rankedCtx.getConfigFingerprint(), tables.configFingerprint());
+            return CompetitiveSnapshot.rejected(common_error.kFeatureUnavailable_VALUE);
         }
-        int charPresetId = (selection != null && selection.getCharacterPresetId() != 0)
-                ? selection.getCharacterPresetId() : rule.getDefaultCharacterPresetId();
-        boolean skipPet = allowEmptyPet && selection != null && selection.getPetPresetId() == 0;
-        int petPresetId = skipPet
-                ? 0
-                : ((selection != null && selection.getPetPresetId() != 0)
-                        ? selection.getPetPresetId() : rule.getDefaultPetPresetId());
+        int charPresetId = 0;
+        int petPresetId = 0;
+        for (RankedMemberLoadout member : rankedCtx.getMembersList()) {
+            if (member.getPlayerId() == player.playerId()) {
+                charPresetId = member.getPresets().getCharacterPresetId();
+                petPresetId = member.getPresets().getPetPresetId();
+                break;
+            }
+        }
+        boolean skipPet = allowEmptyPet && petPresetId == 0;
         RankedPresetTable charPreset = tables.preset(charPresetId);
         RankedPresetTable petPreset = skipPet ? null : tables.preset(petPresetId);
         if (charPreset == null || charPreset.getRoleKind() != ROLE_KIND_CHARACTER
                 || (!skipPet && (petPreset == null || petPreset.getRoleKind() != ROLE_KIND_PET))) {
-            return Optional.empty();
+            log.warn("[RankedPreset] Competitive snapshot rejected: invalid preset selection player={} char_preset={} pet_preset={}",
+                    playerId, Integer.toUnsignedString(charPresetId), Integer.toUnsignedString(petPresetId));
+            return CompetitiveSnapshot.rejected(common_error.kInvalidParameter_VALUE);
+        }
+        if (!isAvailableForPvpTeamSize(charPreset, pvpTeamSize)
+                || (petPreset != null && !isAvailableForPvpTeamSize(petPreset, pvpTeamSize))) {
+            log.warn("[RankedPreset] Competitive snapshot rejected: preset not offered at this team size player={} char_preset={} pet_preset={} pvp_team_size={}",
+                    playerId, Integer.toUnsignedString(charPresetId), Integer.toUnsignedString(petPresetId),
+                    Integer.toUnsignedString(pvpTeamSize));
+            return CompetitiveSnapshot.rejected(common_error.kInvalidParameter_VALUE);
         }
 
         ClassTable classRow = tables.classesById.get(rule.getReferenceClassId());
         if (classRow == null) {
-            return Optional.empty();
+            return CompetitiveSnapshot.rejected(common_error.kInvalidTableData_VALUE);
         }
-        int level = PlayerLevels.clampStored(rule.getCompetitiveLevel());
+        int level = PlayerLevels.effective(rule.getCompetitiveLevel());
         AttributeRules.PoolRule playerPoolRule = toPoolRule(tables.playerPool);
         int totalPoints = (int) AttributeRules.totalPoints(playerPoolRule, level, 0L);
         int[] charDimIds = {
@@ -524,7 +557,7 @@ public final class RankedPresetRules {
             petSnapshot = buildCompetitivePetSnapshot(
                     tables, rule, petPreset, player.playerId(), cosmeticPetTableId, cosmeticPetName);
             if (petSnapshot == null) {
-                return Optional.empty();
+                return CompetitiveSnapshot.rejected(common_error.kInvalidTableData_VALUE);
             }
         }
 
@@ -546,20 +579,21 @@ public final class RankedPresetRules {
                 .setTableFingerprint(battleTables.fingerprint())
                 .setPetCaptureSlots(0)
                 .setSpectateChatPrefValue(player.spectateChatPref());
+        BattleSnapshots.fillCosmetics(player, battleTables, snap);
         if (petSnapshot != null) {
             snap.addPets(petSnapshot);
         }
         for (int skillId : charPreset.getSkillIdsList()) {
             SkillTable skill = tables.skillsById.get(skillId);
             if (skill == null) {
-                return Optional.empty();
+                return CompetitiveSnapshot.rejected(common_error.kInvalidTableData_VALUE);
             }
             snap.putSkillRanks(skillId, 1);
             if (BattleRules.isTurnBattleCastableSkill(skill)) {
                 snap.addSkillTableIds(skillId);
             }
         }
-        return Optional.of(snap.build());
+        return new CompetitiveSnapshot(0, snap.build());
     }
 
     private static BattlePetSnapshot buildCompetitivePetSnapshot(Tables tables,
@@ -642,13 +676,11 @@ public final class RankedPresetRules {
                         .setHealth(derivedHp)
                         .setMana(derivedMp)
                         .setSpeed(derivedSpd > 0L ? derivedSpd : FALLBACK_SPEED));
-        PetTable cosmeticRow = cosmeticPetTableId != 0 ? tables.petsById.get(cosmeticPetTableId) : null;
-        if (cosmeticRow != null) {
+        if (cosmeticPetTableId != 0 && tables.petsById.containsKey(cosmeticPetTableId)) {
             out.setPetTableId(cosmeticPetTableId);
-            out.setPetName(cosmeticPetName != null && !cosmeticPetName.isEmpty() ? cosmeticPetName : cosmeticRow.getName());
+            out.setPetName(cosmeticPetName); // 只带玩家起的名；为空时引擎按 pet_table_id 发种类名令牌
         } else {
             out.setPetTableId(petPreset.getPetTableId());
-            out.setPetName(species.getName());
         }
 
         PetCultivationEffects.Builder cult = out.getPetCultivationBuilder();

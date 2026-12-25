@@ -44,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 /**
- * 切磋 152 / 151（match-spec §6.1 两张表的每一行、§6.3、§15.2）：判定顺序、tip 码与 {@code parameters[0]} 的中文串、156 / 154 的字段与先后、
+ * 切磋 152 / 151（match-spec §6.1 两张表的每一行、§6.3、§15.2）：判定顺序、tip 码（不带文字）、156 / 154 的字段与先后、
  * 记录的一次性消费、gather 的名单与失败通知、各出口的指标。依赖全是替身：玩家状态、切磋存储（内存，带手拨的「Redis 时间」）、发号、推送、开局管线。
  * 推送回调的执行器用同步的（{@code Runnable::run}），断言不必等线程。
  */
@@ -54,6 +54,8 @@ class ChallengeServiceTest {
     private static final long B = 1002;
     private static final long C = 1003;
     private static final long TTL_MS = 60_000;
+    private static final com.game.match.ranked.PlayModeCatalog PLAY_MODES = new com.game.match.testing.PlayModes()
+            .open(com.game.match.support.MatchModes.PVP_CHALLENGE, 0, 1, 5, 0xFFFF_FFF0).catalog();
     private static final MessageIdRegistry REGISTRY = MessageIdRegistry.loadFromClasspath();
     private static final int INVITE_ID = REGISTRY.requireId("MatchService", "NotifyChallengeInvite");
     private static final int RESULT_ID = REGISTRY.requireId("MatchService", "NotifyChallengeResult");
@@ -101,7 +103,7 @@ class ChallengeServiceTest {
                 return gather.awaitIdle(timeout);
             }
         };
-        return new ChallengeService(players, backing, ids, pusher, launcher, metrics, pushExecutor, TTL_MS, INVITE_ID, RESULT_ID,
+        return new ChallengeService(PLAY_MODES, players, backing, ids, pusher, launcher, metrics, pushExecutor, TTL_MS, INVITE_ID, RESULT_ID,
                 () -> "nonce-" + nonceSeq.incrementAndGet());
     }
 
@@ -143,9 +145,9 @@ class ChallengeServiceTest {
         return meters.get("game.match.pushes").tags("kind", kind, "outcome", outcome).counter().count();
     }
 
-    private static void assertTip(TipInfoMessage tip, int code, String text) {
+    private static void assertTip(TipInfoMessage tip, int code) {
         assertThat(tip.getId()).isEqualTo(code);
-        assertThat(tip.getParametersList()).containsExactly(text);
+        assertThat(tip.getParametersList()).as("只发码，文字由客户端按码查").isEmpty();
     }
 
     private static ChallengeResultS2C result(RecordingPushes.Pushed pushed) throws Exception {
@@ -165,7 +167,7 @@ class ChallengeServiceTest {
     void 发起_会话没有玩家_16004缺少玩家身份_不读任何依赖() {
         ChallengePlayerResponse response = challenge(0, B, 0);
 
-        assertTip(response.getErrorMessage(), 16004, "缺少玩家身份");
+        assertTip(response.getErrorMessage(), 16004);
         assertThat(response.getChallengeId()).isZero();
         assertThat(players.reads).isEmpty();
         assertThat(store.calls).isEmpty();
@@ -174,8 +176,8 @@ class ChallengeServiceTest {
 
     @Test
     void 发起_目标为0或是自己_16007不能挑战自己() {
-        assertTip(challenge(A, 0, 0).getErrorMessage(), 16007, "不能挑战自己");
-        assertTip(challenge(A, A, 0).getErrorMessage(), 16007, "不能挑战自己");
+        assertTip(challenge(A, 0, 0).getErrorMessage(), 16007);
+        assertTip(challenge(A, A, 0).getErrorMessage(), 16007);
 
         assertThat(players.reads).as("先于任何读").isEmpty();
         assertThat(count("invite", "self")).isEqualTo(2);
@@ -184,10 +186,10 @@ class ChallengeServiceTest {
     @Test
     void 发起_发起者有战斗锁_16010_读锁失败也算有() {
         players.inBattle(A, true);
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16010, "战斗尚未结束,无法发起切磋");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16010);
 
         players.inBattle(A, false).failLock(A);
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16010, "战斗尚未结束,无法发起切磋");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16010);
 
         assertThat(players.reads).as("发起者的锁没过，不再读目标").containsExactly("lock:1001", "lock:1001");
         assertThat(store.calls).isEmpty();
@@ -198,10 +200,10 @@ class ChallengeServiceTest {
     @Test
     void 发起_目标有战斗锁_16009_读锁失败也算有() {
         players.inBattle(B, true);
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16009, "对方正在战斗中");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16009);
 
         players.inBattle(B, false).failLock(B);
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16009, "对方正在战斗中");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16009);
 
         assertThat(store.calls).isEmpty();
         assertThat(count("invite", "target_busy")).isEqualTo(2);
@@ -211,7 +213,7 @@ class ChallengeServiceTest {
     void 发起_读目标在线目录失败_16004服务器繁忙() {
         players.failPresence(B);
 
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16004, "服务器繁忙,请稍后再试");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16004);
 
         assertThat(store.calls).isEmpty();
         assertThat(count("invite", "internal")).isEqualTo(1);
@@ -221,7 +223,7 @@ class ChallengeServiceTest {
     void 发起_目标不在线_16008_断线重连租约中的人也算不在线() {
         players.disconnected(B);
 
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16008, "对方不在线");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16008);
 
         assertThat(store.calls).isEmpty();
         assertThat(count("invite", "target_offline")).isEqualTo(1);
@@ -244,7 +246,7 @@ class ChallengeServiceTest {
     void 发起_发号失败_16004服务器繁忙_不写记录不推送() {
         leaseValid.set(false);
 
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16004, "服务器繁忙,请稍后再试");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16004);
 
         assertThat(players.reads).as("发号在三项检查之后").containsExactly("lock:1001", "lock:1002", "presence:1002");
         assertThat(store.calls).isEmpty();
@@ -258,7 +260,7 @@ class ChallengeServiceTest {
 
         ChallengePlayerResponse response = challenge(C, B, 0);
 
-        assertTip(response.getErrorMessage(), 16011, "对方已有待处理的切磋邀请");
+        assertTip(response.getErrorMessage(), 16011);
         assertThat(response.getChallengeId()).isZero();
         assertThat(store.pendingOn(B)).hasValue(first);
         assertThat(pushes.sent).as("后来者不给目标推任何东西").isEmpty();
@@ -269,7 +271,7 @@ class ChallengeServiceTest {
     void 发起_写记录出错_16004服务器繁忙_执行前失败没有残留() {
         store.faults.failNext("invite");
 
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16004, "服务器繁忙,请稍后再试");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16004);
 
         assertThat(store.pendingOn(B)).isEmpty();
         assertThat(pushes.sent).isEmpty();
@@ -280,7 +282,7 @@ class ChallengeServiceTest {
     void 发起_写记录结局不明_其实已占坑_清理后目标可以再被邀请() {
         store.faults.failNext("invite:after");
 
-        assertTip(challenge(A, B, 0).getErrorMessage(), 16004, "服务器繁忙,请稍后再试");
+        assertTip(challenge(A, B, 0).getErrorMessage(), 16004);
 
         assertThat(store.pendingOn(B)).as("脚本已执行、应答丢了：占坑被清掉").isEmpty();
         assertThat(store.calls).hasSize(2).last().asString().startsWith("delete(");
@@ -299,7 +301,7 @@ class ChallengeServiceTest {
 
             ChallengePlayerResponse response = challenge(A, B, 0);
 
-            assertTip(response.getErrorMessage(), 16004, "邀请发送失败,请稍后再试");
+            assertTip(response.getErrorMessage(), 16004);
             assertThat(response.getChallengeId()).isZero();
             assertThat(store.pendingOn(B)).as("占坑已清：不挡 60 s 内的下一次发起").isEmpty();
             long attempted = pushes.sent.get(pushes.sent.size() - 1).playerId();
@@ -320,7 +322,7 @@ class ChallengeServiceTest {
         ChallengePlayerResponse response = service.challenge(session(A), ChallengePlayerRequest.newBuilder().setTargetPlayerId(B).build(),
                 Deadline.after(150));
 
-        assertTip(response.getErrorMessage(), 16004, "邀请发送失败,请稍后再试");
+        assertTip(response.getErrorMessage(), 16004);
         assertThat(pushes.sent).hasSize(1);
         assertThat(count("invite", "push_failed")).isEqualTo(1);
     }
@@ -344,7 +346,7 @@ class ChallengeServiceTest {
         assertThat(invite.getChallengeId()).isEqualTo(challengeId);
         assertThat(invite.getChallengerId()).isEqualTo(A);
         assertThat(invite.getChallengerName()).as("公开资料缺失时留空，禁止泄露私有登录账号").isEmpty();
-        assertThat(invite.getBattleConfigId()).as("不校验，原样带上").isEqualTo(0xFFFF_FFF0);
+        assertThat(invite.getBattleConfigId()).as("uint32 原样带上").isEqualTo(0xFFFF_FFF0);
         assertThat(invite.getExpiresAtMs()).isEqualTo(clock.peekMs() + TTL_MS);
         assertThat(Math.abs(invite.getExpiresAtMs() - System.currentTimeMillis())).as("替身时钟离本机时钟很远：证明没用本机时钟")
                 .isGreaterThan(Duration.ofDays(1).toMillis());
@@ -395,7 +397,7 @@ class ChallengeServiceTest {
     void 应答_会话没有玩家_16004缺少玩家身份() {
         long id = invited(0);
 
-        assertTip(respond(0, id, true).getErrorMessage(), 16004, "缺少玩家身份");
+        assertTip(respond(0, id, true).getErrorMessage(), 16004);
 
         assertThat(store.calls).isEmpty();
         assertThat(count("respond", "internal")).isEqualTo(1);
@@ -406,7 +408,7 @@ class ChallengeServiceTest {
         long id = invited(0);
         store.faults.failNext("read");
 
-        assertTip(respond(B, id, true).getErrorMessage(), 16004, "服务器繁忙,请稍后再试");
+        assertTip(respond(B, id, true).getErrorMessage(), 16004);
 
         assertThat(store.recordOf(id)).isPresent();
         assertThat(pushes.sent).isEmpty();
@@ -416,8 +418,8 @@ class ChallengeServiceTest {
 
     @Test
     void 应答_记录不存在_16012切磋邀请已过期() {
-        assertTip(respond(B, 424242, true).getErrorMessage(), 16012, "切磋邀请已过期");
-        assertTip(respond(B, 0, false).getErrorMessage(), 16012, "切磋邀请已过期");
+        assertTip(respond(B, 424242, true).getErrorMessage(), 16012);
+        assertTip(respond(B, 0, false).getErrorMessage(), 16012);
 
         assertThat(store.calls).as("只读了一下，没有去消费").containsExactly("read(424242)", "read(0)");
         assertThat(count("respond", "expired")).isEqualTo(2);
@@ -428,7 +430,7 @@ class ChallengeServiceTest {
         long id = invited(0);
         clock.advanceMs(TTL_MS);
 
-        assertTip(respond(B, id, true).getErrorMessage(), 16012, "切磋邀请已过期");
+        assertTip(respond(B, id, true).getErrorMessage(), 16012);
 
         assertThat(pushes.sent).isEmpty();
         assertThat(gather.plans).isEmpty();
@@ -438,7 +440,7 @@ class ChallengeServiceTest {
     void 应答_应答者不是目标_16013_记录不被消费_真正的目标之后照常应答() {
         long id = invited(0);
 
-        assertTip(respond(C, id, true).getErrorMessage(), 16013, "该邀请不是发给你的");
+        assertTip(respond(C, id, true).getErrorMessage(), 16013);
 
         assertThat(store.recordOf(id)).as("不消费").isPresent();
         assertThat(store.calls).containsExactly("read(" + id + ")");
@@ -454,7 +456,7 @@ class ChallengeServiceTest {
         // 记录还在、但写在里面的过期时刻已到（多实例时钟不一致时的情形）：照基线先消费再判
         store.putRecord(8001, new ChallengeRecord(A, B, 0, clock.peekMs()), 30_000);
 
-        assertTip(respond(B, 8001, true).getErrorMessage(), 16012, "切磋邀请已过期");
+        assertTip(respond(B, 8001, true).getErrorMessage(), 16012);
 
         assertThat(store.recordOf(8001)).as("一次性消费：过期也作废").isEmpty();
         assertThat(pushes.sent).isEmpty();
@@ -495,7 +497,7 @@ class ChallengeServiceTest {
         assertThat(count("respond", "declined")).isEqualTo(1);
         assertThat(pushed("154", "sent")).isEqualTo(1);
 
-        assertTip(respond(B, id, false).getErrorMessage(), 16012, "切磋邀请已过期");
+        assertTip(respond(B, id, false).getErrorMessage(), 16012);
     }
 
     @Test
@@ -503,7 +505,7 @@ class ChallengeServiceTest {
         long first = invited(0);
         players.inBattle(A, true);
 
-        assertTip(respond(B, first, true).getErrorMessage(), 16012, "发起者已进入其它战斗");
+        assertTip(respond(B, first, true).getErrorMessage(), 16012);
 
         assertThat(pushes.sent).hasSize(1);
         assertThat(pushes.sent.get(0).playerId()).isEqualTo(A);
@@ -515,7 +517,7 @@ class ChallengeServiceTest {
         players.inBattle(A, false);
         long second = invited(0);
         players.failLock(A);
-        assertTip(respond(B, second, true).getErrorMessage(), 16012, "发起者已进入其它战斗");
+        assertTip(respond(B, second, true).getErrorMessage(), 16012);
         assertThat(players.reads).as("发起者没过就不再查应答者").containsExactly("lock:1001");
         assertThat(gather.plans).isEmpty();
         assertThat(count("respond", "challenger_busy")).isEqualTo(2);
@@ -526,7 +528,7 @@ class ChallengeServiceTest {
         long first = invited(0);
         players.inBattle(B, true);
 
-        assertTip(respond(B, first, true).getErrorMessage(), 16010, "战斗尚未结束,无法应战");
+        assertTip(respond(B, first, true).getErrorMessage(), 16010);
 
         assertThat(pushes.sent).hasSize(1);
         assertThat(pushes.sent.get(0).playerId()).as("只通知发起者").isEqualTo(A);
@@ -537,7 +539,7 @@ class ChallengeServiceTest {
         players.inBattle(B, false);
         long second = invited(0);
         players.failLock(B);
-        assertTip(respond(B, second, true).getErrorMessage(), 16010, "战斗尚未结束,无法应战");
+        assertTip(respond(B, second, true).getErrorMessage(), 16010);
         assertThat(gather.plans).isEmpty();
         assertThat(count("respond", "responder_busy")).isEqualTo(2);
     }
@@ -737,7 +739,7 @@ class ChallengeServiceTest {
         RespondChallengeResponse second = racing.respond(session(B), accept, d());
 
         assertThat(first.hasErrorMessage()).isFalse();
-        assertTip(second.getErrorMessage(), 16012, "切磋邀请已过期");
+        assertTip(second.getErrorMessage(), 16012);
         assertThat(stale.reads.get()).as("第二条确实读到了（过时的）记录，是消费那一步挡住的").isEqualTo(2);
         assertThat(gather.plans).as("不会开两次 gather").hasSize(1);
         assertThat(pushes.sent).as("第二条不推任何东西：不会出现多余的 154").hasSize(2);
@@ -750,7 +752,7 @@ class ChallengeServiceTest {
         long id = invited(0);
         store.faults.failNext("consume:after");
 
-        assertTip(respond(B, id, true).getErrorMessage(), 16004, "服务器繁忙,请稍后再试");
+        assertTip(respond(B, id, true).getErrorMessage(), 16004);
 
         assertThat(pushes.sent).isEmpty();
         assertThat(gather.plans).isEmpty();
@@ -783,6 +785,33 @@ class ChallengeServiceTest {
     }
 
     @Test
+    void 玩法表里没开放的模板_先于规则校验拒绝_不留邀请() {
+        ChallengePlayerResponse closed = service.challenge(session(A), ChallengePlayerRequest.newBuilder().setTargetPlayerId(B).setBattleConfigId(9)
+                .setCustomRules(com.game.proto.CustomDuelRules.newBuilder().setRoundLimitOverride(15)).build(), d());
+        assertTip(closed.getErrorMessage(), 16002);
+        assertThat(closed.getChallengeId()).isZero();
+        assertThat(pushes.sent).isEmpty();
+        assertThat(meters.get("game.match.challenges").tag("stage", "invite").tag("result", "template_not_open").counter().count()).isEqualTo(1);
+        assertThat(challenge(A, B, 0).hasErrorMessage()).as("没有占住目标").isFalse();
+    }
+
+    @Test
+    void 技能克隆切磋双方同一套缺省角色不带宠物_三人档支援预设不进1V1() throws Exception {
+        var tables = com.game.match.ranked.RankedTables.from(com.game.table.ConfigTables.load(java.nio.file.Path.of("../config-data/tables")));
+        var clone = ChallengeService.buildCustomDuelFreePresetContext(tables, A, B, com.game.proto.CustomDuelRules.newBuilder().setUseFreePreset(true)
+                .setSkillCloneRule(com.game.proto.SkillCloneRuleKind.SKILL_CLONE_GLOBAL_SET).setChallengerCharacterPresetId(103).build(), 103, 203);
+        assertThat(clone.getSkillCloneRule()).isEqualTo(com.game.proto.SkillCloneRuleKind.SKILL_CLONE_GLOBAL_SET);
+        assertThat(clone.getMembersList()).extracting(member -> member.getPresets().getCharacterPresetId()).containsExactly(101, 101);
+        assertThat(clone.getMembersList()).extracting(member -> member.getPresets().getPetPresetId()).containsExactly(0, 0);
+
+        var fair = com.game.proto.CustomDuelRules.newBuilder().setUseFreePreset(true).build();
+        var defaults = ChallengeService.buildCustomDuelFreePresetContext(tables, A, B, fair, 0, 0);
+        assertThat(defaults.getMembersList()).extracting(member -> member.getPresets().getPetPresetId()).containsExactly(201, 201);
+        assertThat(ChallengeService.buildCustomDuelFreePresetContext(tables, A, B, fair, 101, 203)).as("护主要三人成队才开放").isNull();
+        assertThat(ChallengeService.buildCustomDuelFreePresetContext(tables, A, B, fair, 103, 201)).as("守心要三人成队才开放").isNull();
+    }
+
+    @Test
     void 自定义切磋规则校验_透传至开局计划及公平预设与再战防伪() throws Exception {
         // 1. 非法回合上限 / 非法 ban 槽 / 免费预设混用 ban / 再战混用免费预设均直接拒绝
         for (com.game.proto.CustomDuelRules bad : List.of(
@@ -800,7 +829,7 @@ class ChallengeServiceTest {
         ChallengePlayerResponse fakeRematch = service.challenge(session(A),
                 ChallengePlayerRequest.newBuilder().setTargetPlayerId(B).setBattleConfigId(5)
                         .setCustomRules(com.game.proto.CustomDuelRules.newBuilder().setRematchSourceBattleId(8888L)).build(), d());
-        assertTip(fakeRematch.getErrorMessage(), 16012, "切磋邀请已过期");
+        assertTip(fakeRematch.getErrorMessage(), 16012);
 
         // 3. 合法自定义规则（公平 3×3 免费模板 + 12 回合 + 禁控 + 公开观战）经存储透传至 GatherPlan
         com.game.match.ranked.RankedTables tables = com.game.match.ranked.RankedTables.from(
@@ -812,7 +841,7 @@ class ChallengeServiceTest {
                 .setAllowPublicSpectate(true)
                 .setUseFreePreset(true)
                 .setChallengerCharacterPresetId(101)
-                .setChallengerPetPresetId(203)
+                .setChallengerPetPresetId(201)
                 .build();
         ChallengePlayerResponse sent = withRanked.challenge(session(A),
                 ChallengePlayerRequest.newBuilder().setTargetPlayerId(B).setBattleConfigId(5).setCustomRules(fairRules).build(), d());
@@ -834,7 +863,7 @@ class ChallengeServiceTest {
                 .getChallengeId();
         RespondChallengeResponse okResp = withRanked.respond(session(B),
                 RespondChallengeRequest.newBuilder().setChallengeId(cid2).setAccept(true)
-                        .setResponderCharacterPresetId(101).setResponderPetPresetId(203).build(), d());
+                        .setResponderCharacterPresetId(101).setResponderPetPresetId(201).build(), d());
         assertThat(okResp.hasErrorMessage()).isFalse();
         assertThat(gather.plans).hasSize(1);
         GatherPlan plan = gather.plans.getFirst();

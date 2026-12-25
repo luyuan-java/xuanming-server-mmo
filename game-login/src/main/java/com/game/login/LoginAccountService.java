@@ -2,10 +2,12 @@ package com.game.login;
 
 import com.game.api.AccountLoginService;
 import com.game.api.DubboGroups;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.discovery.location.PlayerLocationDirectory;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.proto.PlayerLocation;
 import com.game.discovery.proto.PlayerPresence;
+import com.game.discovery.zone.MergedZoneCache;
 import com.game.login.account.AccountLogin;
 import com.game.login.auth.AuthProviderUnavailableException;
 import com.game.login.auth.PassportProvider;
@@ -49,7 +51,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 
 /**
- * {@link AccountLoginService} 的 Dubbo 提供方（group {@code login}，Triple）：HTTP 登录、刷新令牌、实名认证与账号注销申请/撤销。
+ * {@link AccountLoginService} 的 Dubbo 提供方（group {@code login}，Triple）：HTTP 登录、刷新令牌、退出登录、实名认证与账号注销申请/撤销。
  * 全部在 login 工作线程池上执行（不占 Dubbo 线程）；工作队列满时 future 异常完成（gateway 回 500）。
  */
 @DubboService(group = DubboGroups.LOGIN)
@@ -65,8 +67,10 @@ public class LoginAccountService implements AccountLoginService {
     private final AccountDeletionService accountDeletion;
     private final Function<Collection<Long>, Map<Long, PlayerPresence>> presenceLookup;
     private final PlayerLocationLookup locationLookup;
+    private final Supplier<MergedZoneResolver> mergedZones;
     private final Executor executor;
-    private volatile PassportSessionEnforcer passportEnforcer;
+    /** null = 没接通行证。 */
+    private final PassportSessionEnforcer passportEnforcer;
 
     @Autowired
     public LoginAccountService(AccountLogin accountLogin, RefreshTokenHandler refreshTokens, LoginTokens tokens,
@@ -75,34 +79,30 @@ public class LoginAccountService implements AccountLoginService {
                                @Autowired(required = false) PlayerPresenceDirectory presenceDirectory,
                                @Autowired(required = false) PlayerLocationDirectory locationDirectory,
                                @Autowired(required = false) PassportSessionEnforcer passportEnforcer,
-                               LoginWorkerPool workers) {
+                               MergedZoneCache mergedZones, LoginWorkerPool workers) {
         this(accountLogin, refreshTokens, tokens, store, antiAddiction, accountDeletion,
                 presenceDirectory == null ? null : presenceDirectory::findAll,
                 locationDirectory == null ? null : locationDirectory::find,
-                (Executor) workers);
-        this.passportEnforcer = passportEnforcer;
-    }
-
-    public LoginAccountService withPassportEnforcer(PassportSessionEnforcer enforcer) {
-        this.passportEnforcer = enforcer;
-        return this;
+                passportEnforcer, mergedZones::current, (Executor) workers);
     }
 
     /** 兼容既有 3 参测试构造器。 */
     LoginAccountService(AccountLogin accountLogin, RefreshTokenHandler refreshTokens, Executor executor) {
-        this(accountLogin, refreshTokens, null, null, null, null, null, null, executor);
+        this(accountLogin, refreshTokens, null, null, null, null, executor);
     }
 
     public LoginAccountService(AccountLogin accountLogin, RefreshTokenHandler refreshTokens, LoginTokens tokens,
                                PlayerStore store, AntiAddictionGate antiAddiction, AccountDeletionService accountDeletion,
                                Executor executor) {
-        this(accountLogin, refreshTokens, tokens, store, antiAddiction, accountDeletion, null, null, executor);
+        this(accountLogin, refreshTokens, tokens, store, antiAddiction, accountDeletion, null, null, null,
+                () -> MergedZoneResolver.of(Map.of()), executor);
     }
 
     public LoginAccountService(AccountLogin accountLogin, RefreshTokenHandler refreshTokens, LoginTokens tokens,
                                PlayerStore store, AntiAddictionGate antiAddiction, AccountDeletionService accountDeletion,
                                Function<Collection<Long>, Map<Long, PlayerPresence>> presenceLookup,
-                               PlayerLocationLookup locationLookup, Executor executor) {
+                               PlayerLocationLookup locationLookup, PassportSessionEnforcer passportEnforcer,
+                               Supplier<MergedZoneResolver> mergedZones, Executor executor) {
         this.accountLogin = accountLogin;
         this.refreshTokens = refreshTokens;
         this.tokens = tokens;
@@ -111,6 +111,8 @@ public class LoginAccountService implements AccountLoginService {
         this.accountDeletion = accountDeletion;
         this.presenceLookup = presenceLookup;
         this.locationLookup = locationLookup;
+        this.passportEnforcer = passportEnforcer;
+        this.mergedZones = mergedZones;
         this.executor = executor;
     }
 
@@ -122,6 +124,11 @@ public class LoginAccountService implements AccountLoginService {
     @Override
     public CompletableFuture<RefreshTokenResponse> refreshToken(RefreshTokenRequest request) {
         return onWorkers(() -> refreshTokens.refresh(request));
+    }
+
+    @Override
+    public CompletableFuture<Boolean> logout(String refreshToken) {
+        return onWorkers(() -> tokens.revokeFamilyOf(refreshToken));
     }
 
     @Override
@@ -144,7 +151,10 @@ public class LoginAccountService implements AccountLoginService {
         if (store == null) {
             return CompletableFuture.failedFuture(new IllegalStateException("player store not wired"));
         }
-        return onWorkers(() -> store.countByZone(zoneId));
+        if (zoneId == 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("zone_id must not be zero"));
+        }
+        return onWorkers(() -> store.countByZones(mergedZones.get().memberZonesOf(zoneId)));
     }
 
     @Override

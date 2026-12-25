@@ -16,6 +16,7 @@ import com.game.proto.content_guard.CheckTextResponse;
 import com.game.proto.content_guard.TextScene;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.apache.dubbo.config.annotation.Method;
 import org.redisson.api.RTopic;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.ByteArrayCodec;
@@ -97,11 +98,11 @@ public class ChatConfiguration {
 
     @Bean(destroyMethod = "close")
     @org.springframework.context.annotation.DependsOn("chatSqlReady")
-    public ChatService chatService(JdbcChatStore store, RedisKeys keys, ChatMetrics metrics, ChatProperties props,
+    public ChatService chatService(JdbcChatStore store, ChatMetrics metrics, ChatProperties props,
                                    ObjectProvider<ChatService.TextGuard> textGuard,
                                    ObjectProvider<ChatService.WorldPublisher> worldPublisher,
                                    @org.springframework.beans.factory.annotation.Value("${game.run-mode:prod}") String runMode) {
-        return new ChatService(store, metrics, props, keys,
+        return new ChatService(store, metrics, props,
                 resolveTextGuard(textGuard.getIfAvailable(), com.game.common.RunMode.parse(runMode)),
                 worldPublisher.getIfAvailable(() -> ChatService.WorldPublisher.NOOP));
     }
@@ -110,7 +111,7 @@ public class ChatConfiguration {
         if (configured != null || runMode != com.game.common.RunMode.PROD) {
             return configured;
         }
-        log.warn("[chat] prod 模式下未启用 game.chat.content-guard-enabled，聊天内容审核将 fail-closed 拒收");
+        log.warn("[chat] game.chat.content-guard-enabled is off in prod mode, every chat message will be rejected");
         return (scene, playerId, text, allowAsyncPlatform) -> {
             throw new IllegalStateException("content guard disabled in prod");
         };
@@ -121,7 +122,9 @@ public class ChatConfiguration {
     @ConditionalOnProperty(name = "game.chat.content-guard-enabled", havingValue = "true")
     static class ContentGuardClientConfiguration {
 
+        // 补审单独给 4 秒：审核服务自己给外部平台留 2.5 秒，这边要等得比它久
         @DubboReference(group = DubboGroups.CONTENT_GUARD, url = "${game.dubbo.content-guard-url:}", check = false, timeout = 1500, retries = 0,
+                methods = @Method(name = "checkPlatformText", timeout = 4000, retries = 0),
                 parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
                         org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
         private ContentGuardService contentGuardService;
@@ -155,7 +158,7 @@ public class ChatConfiguration {
     public ChatDispatcher chatDispatcher(MessageIdRegistry registry, ChatService service, ChatMetrics metrics,
                                          ChatProperties props) {
         ChatDispatcher dispatcher = new ChatDispatcher(registry, service, metrics, props.requestBudget().toMillis());
-        log.info("chat 接管的消息号={} 内容上限={} 字节 每秒={} 条 历史={} 条 / {}", dispatcher.routedMessageIds(),
+        log.info("[chat] Client messages routed={} max_content_bytes={} rate_per_second={} history={} rows / {}", dispatcher.routedMessageIds(),
                 props.maxContentBytes(), props.rateLimitPerSecond(), props.historyMaxEntries(), props.historyTtl());
         return dispatcher;
     }

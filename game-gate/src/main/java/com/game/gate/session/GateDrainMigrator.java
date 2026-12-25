@@ -1,219 +1,190 @@
 package com.game.gate.session;
 
-import com.game.proto.login.GateMigrationResult;
-import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import com.game.api.proto.ClientReply;
+import com.game.api.proto.ZoneRedirect;
+import com.game.gate.metrics.GateMetrics;
+import com.game.gate.metrics.GateMetrics.DrainMigration;
+import com.game.proto.login.GateMigrationResponse;
+import com.google.protobuf.InvalidProtocolBufferException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * gate 排空在线连接迁移控制器（对齐 {@code docs/design/gate-drain-session-migration.md} §7/§12/§17–§20 与无感重启收尾批）：
- * <ul>
- *   <li><b>默认开启</b>，保留应急关闭开关；缺省速率每台每秒 {@value #DEFAULT_RATE_PER_SECOND} 人，在途上限 {@code 2 × rate}；</li>
- *   <li><b>许可租期</b>：收到许可开启/续期；速率或租期为 0 立即停；过期未续自动停；login 回 {@code NOT_DRAINING}/{@code DISABLED} 立即停；</li>
- *   <li><b>合格条件</b>：已验票、已登录、未推过 124、场景 lane 为空；游戏中须有场景路由且不在进场/交出途中；
- *       选角界面须最近 5 分钟内未发过 EnterGame；</li>
- *   <li><b>失败退避</b>：没要到票、调用失败、未发出均按会话退避 {@value #SESSION_BACKOFF_MS} ms；</li>
- *   <li><b>复核与身份栅栏</b>：票据到达时复核会话仍合格、角色未变（票据 player_id 非 0 时必须等于当前 player_id）方推 124；</li>
- *   <li><b>低基数指标</b>：结果、许可事件、许可在效、在途要票数、124 后收尾关闭数。</li>
- * </ul>
+ * 本 gate 排空时把在线连接迁到同区别的 gate：每秒挑一批闲着的会话，替每个会话向 login 要一张迁移票据，拿到就推 124 请客户端改连过去
+ * （C++ 版 {@code cpp/nodes/gate/handler/rpc/drain_migration.cpp}；取舍见 {@code docs/design/architecture.md} §6「gate 排空」）。
+ *
+ * <p><b>许可</b>就是 Redis 里打给本 gate 当前实例的排空标记。{@link #onDrainMark} 每 5 秒收到一次读数，读到标记就续
+ * {@value #PERMIT_LEASE_MS} 毫秒；Redis 读不到时没有读数，撑到许可到期为止。该不该迁最终由 login 在签票时现判：它回「没在排空」或
+ * 「开关关着」本轮就停，下一次读到标记再问。
+ *
+ * <p><b>线程</b>：{@link #onDrainMark} 与 {@link #tick} 在 gate 的后台线程上调；会话状态只在会话自己的线程上读写
+ * （{@link ClientSession#execute}）；许可、名额、在途数是 volatile / 原子量。
  */
 public final class GateDrainMigrator {
 
-    public static final int DEFAULT_RATE_PER_SECOND = 20;
-    public static final long SESSION_BACKOFF_MS = 10_000L;
-    public static final long LOBBY_ENTER_QUIET_MS = 5L * 60_000L;
+    private static final Logger log = LoggerFactory.getLogger(GateDrainMigrator.class);
 
-    /** 迁移候选会话只读快照（便于在 EventLoop 派发与单元测试）。 */
-    public record SessionCandidate(int sessionId,
-                                   boolean verified,
-                                   boolean loggedIn,
-                                   boolean redirected,
-                                   boolean closingOrClosed,
-                                   long playerId,
-                                   int sceneNodeId,
-                                   boolean enteringOrTransferring,
-                                   boolean sceneLaneNonEmpty,
-                                   long lastEnterGameAtMs) {
+    /** 每秒最多替多少个会话要票。迁一个人等于一次短重连；4500 人的 gate 约 4 分钟迁完，排空期限是 25 分钟。 */
+    static final int RATE_PER_SECOND = 20;
+    static final int MAX_IN_FLIGHT = 2 * RATE_PER_SECOND;
+    static final long PERMIT_LEASE_MS = 15_000L;
+    /** 没迁成的会话隔多久再试。 */
+    static final long RETRY_AFTER_MS = 10_000L;
+
+    private final SessionRegistry sessions;
+    private final ClientDispatcher dispatcher;
+    private final int requestMessageId;
+    private final GateMetrics metrics;
+    private final AtomicInteger quota = new AtomicInteger();
+    private final AtomicInteger inFlight = new AtomicInteger();
+    /** 许可到什么时候（单调时钟毫秒）；0 = 没有许可。 */
+    private volatile long permitUntilMs;
+
+    /** @param requestMessageId {@code ClientPlayerLogin.RequestGateMigration} 的消息号 */
+    public GateDrainMigrator(SessionRegistry sessions, ClientDispatcher dispatcher, int requestMessageId) {
+        this.sessions = sessions;
+        this.dispatcher = dispatcher;
+        this.requestMessageId = requestMessageId;
+        this.metrics = dispatcher.metrics();
+        metrics.bindDrainMigration(() -> permitted(nowMs()) ? 1 : 0, inFlight::get);
     }
 
-    /** 发起一次要票调用的动作（生产经 Dubbo 调 login.RequestGateMigration）。 */
-    @FunctionalInterface
-    public interface TicketRequester {
-        void requestTicket(SessionCandidate candidate);
+    /** 一次排空标记读数。{@code draining} = 标记在，而且是打给本实例的。 */
+    public void onDrainMark(boolean draining) {
+        if (!draining) {
+            stop("the drain mark is gone");
+            return;
+        }
+        if (permitUntilMs == 0) {
+            log.info("gate is draining, moving its players to other gates rate_per_second={}", RATE_PER_SECOND);
+        }
+        permitUntilMs = nowMs() + PERMIT_LEASE_MS;
     }
 
-    private final boolean enabledByConfig;
-    private final MeterRegistry meters;
-    private final Map<Integer, Long> sessionBackoffUntilMs = new HashMap<>();
-    private final AtomicInteger permitActiveGauge = new AtomicInteger();
-    private final AtomicInteger inFlightGauge = new AtomicInteger();
-    private final Counter lingerClosedCounter;
-
-    private int ratePerSecond;
-    private long permitExpiresAtMs;
-
-    public GateDrainMigrator(MeterRegistry meters) {
-        this(true, meters);
+    /** 每秒一拍：放出这一秒的名额，让每个会话在自己的线程上判断要不要领。 */
+    public void tick() {
+        if (!permitted(nowMs())) {
+            return;
+        }
+        quota.set(RATE_PER_SECOND);
+        for (ClientSession s : sessions.all()) {
+            if (quota.get() <= 0 || inFlight.get() >= MAX_IN_FLIGHT) {
+                return;
+            }
+            s.execute(() -> tryMigrate(s));
+        }
     }
 
-    public GateDrainMigrator(boolean enabledByConfig, MeterRegistry meters) {
-        this.enabledByConfig = enabledByConfig;
-        this.meters = Objects.requireNonNull(meters, "meters");
-        Gauge.builder("gate_drain_migration_permit_active", permitActiveGauge, AtomicInteger::get).register(meters);
-        Gauge.builder("gate_drain_migration_inflight", inFlightGauge, AtomicInteger::get).register(meters);
-        this.lingerClosedCounter = Counter.builder("gate_drain_migration_linger_closed_total").register(meters);
+    private void tryMigrate(ClientSession s) {
+        long now = nowMs();
+        if (!permitted(now) || s.migrationInFlight || (s.migrationRetryAtMs != 0 && now < s.migrationRetryAtMs)
+                || !movable(s) || !takeQuota()) {
+            return;
+        }
+        s.migrationInFlight = true;
+        long playerId = s.playerId;
+        metrics.drainMigration(DrainMigration.REQUESTED);
+        dispatcher.callLoginForGate(s, requestMessageId).whenComplete((reply, error) -> {
+            // 在途数在这里减，不等会话线程：连接已关、会话线程不再收任务时也不漏
+            inFlight.decrementAndGet();
+            s.execute(() -> onTicket(s, playerId, reply, error));
+        });
     }
 
-    public boolean enabledByConfig() {
-        return enabledByConfig;
-    }
-
-    public boolean isPermitActive(long nowMs) {
-        if (!enabledByConfig || ratePerSecond <= 0 || nowMs >= permitExpiresAtMs) {
-            permitActiveGauge.set(0);
+    private boolean takeQuota() {
+        if (quota.getAndDecrement() <= 0) {
             return false;
         }
-        permitActiveGauge.set(1);
+        if (inFlight.incrementAndGet() > MAX_IN_FLIGHT) {
+            inFlight.decrementAndGet();
+            return false;
+        }
         return true;
     }
 
-    public int ratePerSecond() {
-        return ratePerSecond;
-    }
-
-    public int inFlightCount() {
-        return inFlightGauge.get();
-    }
-
-    /** 收到排空许可（rate <= 0 或 leaseMs <= 0 立即停）。 */
-    public void applyPermit(int ratePerSec, long leaseMs, long nowMs) {
-        if (!enabledByConfig) {
-            stop("config_disabled");
-            return;
-        }
-        if (ratePerSec <= 0 || leaseMs <= 0) {
-            stop("zero_permit");
-            return;
-        }
-        this.ratePerSecond = ratePerSec;
-        this.permitExpiresAtMs = nowMs + leaseMs;
-        permitActiveGauge.set(1);
-        permitEvent("granted");
-    }
-
-    public void stop(String reason) {
-        this.ratePerSecond = 0;
-        this.permitExpiresAtMs = 0L;
-        permitActiveGauge.set(0);
-        permitEvent(reason);
-    }
-
-    /** 判定一条会话当前是否合格参与排空迁移（发前与回包后共用同一判据）。 */
-    public static boolean isEligible(SessionCandidate s, long nowMs) {
-        if (s == null || !s.verified() || !s.loggedIn() || s.redirected() || s.closingOrClosed()) {
+    /**
+     * 这个会话现在能不能迁：已登录，没有任何请求排着或在途，不在进场、换节点途中。要票前与票回来后用同一份判断。
+     *
+     * <p>C++ 版对选角界面的连接多一条「最近 5 分钟没进过游戏」，因为进场的后台链 gate 看不见；这里进场的每一步都在会话状态里
+     * （调用在途、替客户端等归属、等 scene 确认），不用靠时间避让。
+     */
+    private static boolean movable(ClientSession s) {
+        if (!s.verified || s.account.isEmpty() || s.redirected || s.closing || s.closed) {
             return false;
         }
-        if (s.sceneLaneNonEmpty()) {
+        if (s.inFlight || s.enterWait != null || !s.pending.isEmpty() || s.backendInFlight || !s.backendQueue.isEmpty()
+                || s.sceneLane.hasPendingWork()) {
             return false;
         }
-        if (s.playerId() != 0L) {
-            return s.sceneNodeId() != 0 && !s.enteringOrTransferring();
-        }
-        return s.lastEnterGameAtMs() <= 0L || nowMs - s.lastEnterGameAtMs() >= LOBBY_ENTER_QUIET_MS;
+        return s.playerId == 0 || (s.presenceOnline && !s.transferEntering && s.pendingSceneEntry == null);
     }
 
-    /** 身份栅栏复核：票据回包到达时检查会话仍合格且未换角。 */
-    public static boolean canDeliverTicket(SessionCandidate current, long ticketPlayerId, long nowMs) {
-        if (!isEligible(current, nowMs)) {
-            return false;
-        }
-        return ticketPlayerId == 0L ? current.playerId() == 0L : current.playerId() == ticketPlayerId;
-    }
-
-    /** 每秒节拍：按速率挑选合格且未退避的会话发起要票（在途不超过 2 × rate）。 */
-    public int tickOneSecond(List<SessionCandidate> candidates, long nowMs, TicketRequester requester) {
-        if (!isPermitActive(nowMs)) {
-            return 0;
-        }
-        int maxInFlight = ratePerSecond * 2;
-        int dispatched = 0;
-        for (SessionCandidate c : candidates) {
-            if (dispatched >= ratePerSecond || inFlightGauge.get() >= maxInFlight) {
-                break;
+    private void onTicket(ClientSession s, long askedPlayerId, ClientReply reply, Throwable error) {
+        s.migrationInFlight = false;
+        GateMigrationResponse ticket = GateMigrationResponse.getDefaultInstance();
+        if (error == null && reply != null) {
+            try {
+                ticket = GateMigrationResponse.parseFrom(reply.getBody());
+            } catch (InvalidProtocolBufferException e) {
+                log.warn("cannot parse the gate migration ticket from login session={}", Integer.toUnsignedString(s.sessionId()), e);
             }
-            if (!isEligible(c, nowMs)) {
-                continue;
+        } else {
+            log.debug("gate migration ticket request failed session={}", Integer.toUnsignedString(s.sessionId()), error);
+        }
+        switch (ticket.getResult()) {
+            case GATE_MIGRATION_RESULT_OK -> {
+                if (!movable(s) || s.playerId != askedPlayerId) {
+                    retryLater(s, DrainMigration.STALE_REPLY);
+                } else if (dispatcher.redirectForDrain(s, redirect(ticket))) {
+                    metrics.drainMigration(DrainMigration.OFFERED);
+                } else {
+                    retryLater(s, DrainMigration.FAILED);
+                }
             }
-            Long backoffUntil = sessionBackoffUntilMs.get(c.sessionId());
-            if (backoffUntil != null && nowMs < backoffUntil) {
-                continue;
+            case GATE_MIGRATION_RESULT_NOT_DRAINING -> {
+                metrics.drainMigration(DrainMigration.NOT_DRAINING);
+                stop("login does not see this gate draining");
             }
-            inFlightGauge.incrementAndGet();
-            dispatched++;
-            requester.requestTicket(c);
+            case GATE_MIGRATION_RESULT_DISABLED -> {
+                metrics.drainMigration(DrainMigration.DISABLED);
+                stop("migration is switched off in login");
+            }
+            case GATE_MIGRATION_RESULT_NO_TARGET -> retryLater(s, DrainMigration.NO_TARGET);
+            default -> retryLater(s, DrainMigration.FAILED);
         }
-        return dispatched;
     }
 
-    /** 要票回包收口：根据登录服结果决定推 124、退避 10s 或立即停本轮迁移。 */
-    public boolean onTicketReply(int sessionId, GateMigrationResult result, SessionCandidate current,
-                                 long ticketPlayerId, long nowMs) {
-        inFlightGauge.updateAndGet(v -> Math.max(0, v - 1));
-        if (result == GateMigrationResult.GATE_MIGRATION_RESULT_NOT_DRAINING) {
-            stop("login_not_draining");
-            recordResult("not_draining");
-            return false;
+    private static ZoneRedirect redirect(GateMigrationResponse ticket) {
+        return ZoneRedirect.newBuilder()
+                .setGateHost(ticket.getTargetGateIp())
+                .setGatePort(ticket.getTargetGatePort())
+                .setGateWsUrl(ticket.getTargetGateWsUrl())
+                .setTokenPayload(ticket.getTokenPayload())
+                .setTokenSignature(ticket.getTokenSignature())
+                .setTokenDeadline(ticket.getTokenDeadline())
+                .build();
+    }
+
+    private void retryLater(ClientSession s, DrainMigration outcome) {
+        metrics.drainMigration(outcome);
+        s.migrationRetryAtMs = nowMs() + RETRY_AFTER_MS;
+    }
+
+    private void stop(String reason) {
+        if (permitUntilMs != 0) {
+            permitUntilMs = 0;
+            log.info("gate drain migration stopped: {}", reason);
         }
-        if (result == GateMigrationResult.GATE_MIGRATION_RESULT_DISABLED) {
-            stop("login_disabled");
-            recordResult("disabled");
-            return false;
-        }
-        if (result != GateMigrationResult.GATE_MIGRATION_RESULT_OK) {
-            backoff(sessionId, nowMs);
-            recordResult("no_ticket");
-            return false;
-        }
-        if (!canDeliverTicket(current, ticketPlayerId, nowMs)) {
-            backoff(sessionId, nowMs);
-            recordResult("stale_session");
-            return false;
-        }
-        sessionBackoffUntilMs.remove(sessionId);
-        recordResult("redirected");
-        return true;
     }
 
-    /** 传输失败或本地写出 124 失败时记录退避。 */
-    public void onTicketFailure(int sessionId, long nowMs) {
-        inFlightGauge.updateAndGet(v -> Math.max(0, v - 1));
-        backoff(sessionId, nowMs);
-        recordResult("error");
+    private boolean permitted(long nowMs) {
+        long until = permitUntilMs;
+        return until != 0 && nowMs < until;
     }
 
-    /** 推过 124 后因收口时限或顶号静默关闭时计指标。 */
-    public void recordLingerClosed() {
-        lingerClosedCounter.increment();
-    }
-
-    public void forgetSession(int sessionId) {
-        sessionBackoffUntilMs.remove(sessionId);
-    }
-
-    private void backoff(int sessionId, long nowMs) {
-        sessionBackoffUntilMs.put(sessionId, nowMs + SESSION_BACKOFF_MS);
-    }
-
-    private void recordResult(String result) {
-        Counter.builder("gate_drain_migration_results_total").tag("result", result).register(meters).increment();
-    }
-
-    private void permitEvent(String event) {
-        Counter.builder("gate_drain_migration_permit_events_total").tag("event", event).register(meters).increment();
+    private long nowMs() {
+        return TimeUnit.NANOSECONDS.toMillis(dispatcher.nanoClock().getAsLong());
     }
 }

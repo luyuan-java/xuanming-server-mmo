@@ -17,6 +17,10 @@ public final class OpsRequests {
     /** 原因 / 备注的上限（字符，按码点）。 */
     public static final int MAX_TEXT = 256;
 
+    /** 请求体里的双人复核批准记录（核对见 {@code com.game.data.admin.DualControl}）；批准单号是后台流水号，十进制。 */
+    public record Approval(String approvalId, String proposer, String approver, long approvedAtMs) {
+    }
+
     private OpsRequests() {
     }
 

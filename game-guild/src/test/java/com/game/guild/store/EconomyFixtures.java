@@ -15,6 +15,7 @@ import com.game.guild.store.EconomyStore.UpgradeLevel;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
+import com.game.pbmysql.TidbLayout;
 import com.game.proto.TransactionType;
 import com.google.protobuf.ByteString;
 import java.sql.Connection;
@@ -75,8 +76,12 @@ public final class EconomyFixtures {
     /** 资产 Store（后台写走 BackgroundTx）。 */
     public static JdbcGuildAssetStore assets(GuildMysqlFixture db, BackgroundTx.Listener background,
                                              GuildAssetStore.Listener listener) {
-        return new JdbcGuildAssetStore(backgroundTx(db, background), listener,
-                new com.game.guild.asset.InMemoryTerminalCleanupWatermark());
+        try {
+            return new JdbcGuildAssetStore(backgroundTx(db, background), listener,
+                    new com.game.guild.asset.InMemoryTerminalCleanupWatermark(), TidbLayout.onTiDb(db.dataSource));
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** 每次调用一个宽裕的截止（关心的是 SQL 行为，不是超时）。 */
@@ -103,13 +108,13 @@ public final class EconomyFixtures {
 
     public static DonationReserve donation(long opId, long playerId, long guildId, long now, int dailyLimit) {
         return new DonationReserve(opId, playerId, guildId, 1, 1, 10, 1000, dailyLimit, DAY_KEY, now + DEADLINE_MS,
-                now + LEASE_MS, opId | (1L << 62), now, donatePayload(10_000), null);
+                now + LEASE_MS, opId | (1L << 62), now, donatePayload(10_000));
     }
 
     /** 一笔商品 101 的兑换；limit &gt; 0 时按日限购。 */
     public static ShopReserve shopOrder(long opId, long playerId, long guildId, int count, long cost, int limit, long now) {
         return new ShopReserve(opId, playerId, guildId, 101, count, 1, cost, limit, limit > 0 ? DAY_KEY : 0, now + LEASE_MS,
-                opId | (1L << 62), now, shopPayload(15, 5 * count), null);
+                opId | (1L << 62), now, shopPayload(15, 5 * count));
     }
 
     /** 一行商店指令的骨架（未决、已到期、guild 7700）；调用方再改。 */
@@ -197,6 +202,12 @@ public final class EconomyFixtures {
                 return rs.next() ? AssetOpColumns.scan(rs) : null;
             }
         }
+    }
+
+    /** 按 op_id 从库里找回完整主键；没有这一行时玩家号填 0（照样定位不到任何行）。 */
+    public static GuildAssetStore.OpKey opKey(GuildMysqlFixture db, long opId) throws SQLException {
+        GuildAssetOpRow row = record(db, opId);
+        return new GuildAssetStore.OpKey(opId, row == null ? 0 : row.getPlayerId());
     }
 
     public static boolean opExists(GuildMysqlFixture db, long opId) throws SQLException {

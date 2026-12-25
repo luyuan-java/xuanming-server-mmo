@@ -297,6 +297,18 @@ class PlayerFlowRedirectTest {
         }
     }
 
+    @Test
+    void 受理之后推3023_当场失败并写明_不干等到超时() throws Exception {
+        long role = world.seed(ACCOUNT, HOME_ZONE);
+        world.onEnter = OnEnter.SCENE_FAILED;
+
+        try (GameConnection connection = connect()) {
+            assertThatThrownBy(() -> flow.reenter(connection, ACCOUNT, role, new Timings()))
+                    .isInstanceOf(RobotException.class)
+                    .hasMessageContaining("受理之后没进成").hasMessageContaining("期间收到 23 tip [3023]");
+        }
+    }
+
     // ---------------------------------------------------------------- 不因业务码抛异常的单步
 
     @Test

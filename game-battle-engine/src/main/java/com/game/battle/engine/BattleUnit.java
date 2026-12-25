@@ -1,6 +1,5 @@
 package com.game.battle.engine;
 
-import com.game.common.combat.CombatDamageRules;
 import com.game.common.math.Unsigned;
 import com.game.proto.BaseAttributesComp;
 import com.game.proto.BattleActorState;
@@ -207,20 +206,27 @@ final class BattleUnit {
     // ---- 伤害 / 治疗原语 ----
 
     private long tournamentEarthShield;
+    /** 这面开局护盾的上限：每次加厚后等于当时的余量，挨打只掉余量不掉上限。 */
+    private long tournamentEarthShieldCapacity;
 
     long tournamentEarthShield() {
         return tournamentEarthShield;
     }
 
+    long tournamentEarthShieldCapacity() {
+        return tournamentEarthShieldCapacity;
+    }
+
     void setTournamentEarthShield(long shield) {
-        this.tournamentEarthShield = Long.compareUnsigned(shield, 0L) > 0 ? shield : 0L;
+        this.tournamentEarthShield = shield;
+        this.tournamentEarthShieldCapacity = shield;
     }
 
     long addTournamentEarthShield(long gain) {
         if (gain == 0L) {
             return tournamentEarthShield;
         }
-        this.tournamentEarthShield = EquipmentCombatRules.addSaturated(this.tournamentEarthShield, gain);
+        setTournamentEarthShield(EquipmentCombatRules.addSaturated(this.tournamentEarthShield, gain));
         return this.tournamentEarthShield;
     }
 
@@ -234,31 +240,6 @@ final class BattleUnit {
     }
 
     /**
-     * 落伤害（{@code ApplyDamage}，{@code engine.cpp:1345-1359}）：raw ≤ 0 不扣；防御中减半；之后与实时侧共用落血规则
-     * （向上取整、封顶到当前气血、非有限数不扣）。返回实扣（uint64）。
-     *
-     * <p>NaN 不进 {@code raw <= 0} 分支，由 {@link CombatDamageRules#damageToHealth} 对非有限值返回 0，与基线相同。
-     */
-    long applyDamage(double rawDamage) {
-        if (rawDamage <= 0) {
-            return 0;
-        }
-        if (state.getIsDefending()) {
-            rawDamage *= 0.5;
-        }
-        long healthBefore = attributes.getHealth();
-        if (!Double.isFinite(rawDamage) || healthBefore == 0L) {
-            return 0L;
-        }
-        // 先按完整向上取整伤害抵扣锦标赛土灵脉护盾，再以当前气血封顶，避免高伤先被低血封顶导致护盾余量异常保命
-        long incoming = Unsigned.fromDoubleSaturating(Math.ceil(rawDamage));
-        long remaining = incoming - absorbTournamentEarthShield(incoming);
-        long damage = Unsigned.minUnsigned(remaining, healthBefore);
-        attributes.setHealth(healthBefore - damage);
-        return damage;
-    }
-
-    /**
      * 预测实际回血量（固定源 993b6da9 的 {@code LandedHeal}），不改单位状态。
      * 只截断本次正的有限治疗量，再与精确的 uint64 缺口取小；已有气血不转 double。
      * 满血、超上限或已死亡时为零，不能因治疗把气血拉低或把负差回绕成巨大收益。
@@ -267,13 +248,6 @@ final class BattleUnit {
         if (!(rawHeal > 0) || !Double.isFinite(rawHeal) || isDead()) return 0;
         long missing = Long.compareUnsigned(maxHealth(), health()) > 0 ? maxHealth() - health() : 0;
         return Unsigned.minUnsigned(missing, Unsigned.fromDoubleSaturating(rawHeal));
-    }
-
-    /** 职业技能、药品和周期治疗共用实际落血，预测与执行使用同一缺口口径。 */
-    long applyHeal(double rawHeal) {
-        long healed = landedHeal(rawHeal);
-        if (healed != 0) attributes.setHealth(health() + healed);
-        return healed;
     }
 
     /** 回蓝只补精确的 uint64 缺口；先封顶再相加，超上限保持原值，不复活死亡单位。 */

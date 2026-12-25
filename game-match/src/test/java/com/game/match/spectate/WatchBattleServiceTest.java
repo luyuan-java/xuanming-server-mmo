@@ -73,16 +73,6 @@ class WatchBattleServiceTest {
     private static final long HUGE = 0xF000_0000_0000_0001L;
     private static final long BUDGET_MS = MatchBudgets.DEFAULT_REQUEST_BUDGET_MS;
 
-    private static final String NO_IDENTITY = "缺少玩家身份";
-    private static final String BUSY = "服务器繁忙,请稍后再试";
-    private static final String QUEUED = "匹配中无法观战";
-    private static final String IN_BATTLE = "战斗尚未结束,无法观战";
-    private static final String OFFLINE = "会话不在线,无法观战";
-    private static final String ALREADY = "已在观战另一场战斗";
-    private static final String NO_BATTLE = "当前没有可观战的战斗";
-    private static final String NOT_FOUND = "该战斗不存在或已结束";
-    private static final String NOT_WATCHABLE = "该战斗当前无法观战";
-    private static final String FULL = "观战人数已满";
 
     private final List<String> events = new CopyOnWriteArrayList<>();
     private final ManualRedisClock clock = new ManualRedisClock();
@@ -127,7 +117,7 @@ class WatchBattleServiceTest {
         BattlePlacement target = placements.stored(battleId).orElseGet(() -> placement(battleId, clock.peekMs()));
         BattleRouting route = BattleRouting.newBuilder().setGateNodeId(1).setGateInstanceId("gate-inst-1")
                 .setSessionId((int) PLAYER).setZoneId(1).build();
-        return LocalObserverOperation.create(target, PLAYER, route, "", operation, clock.peekMs());
+        return LocalObserverOperation.create(target, PLAYER, route, "", operation, clock.peekMs(), 0L);
     }
     private static SessionContext session(long playerId) {
         return SessionContext.newBuilder().setGateNodeId(1).setGateInstanceId(FakePlayerStatus.GATE_INSTANCE)
@@ -185,13 +175,11 @@ class WatchBattleServiceTest {
 
     // ================================================================ 断言
 
-    private static void assertRejected(WatchBattleResponse response, int code, String text) {
+    private static void assertRejected(WatchBattleResponse response, int code) {
         assertThat(response.getBattleId()).as("失败时 battle_id = 0").isZero();
         assertThat(response.hasErrorMessage()).isTrue();
         assertThat(response.getErrorMessage().getId()).isEqualTo(code);
-        assertThat(response.getErrorMessage().getParametersList()).as("parameters 恰好一条").hasSize(1);
-        assertThat(response.getErrorMessage().getParameters(0).getBytes(StandardCharsets.UTF_8)).as("parameters[0] 逐字节（半角逗号）")
-                .isEqualTo(text.getBytes(StandardCharsets.UTF_8));
+        assertThat(response.getErrorMessage().getParametersList()).as("只发码").isEmpty();
     }
 
     private static void assertAccepted(WatchBattleResponse response, long battleId) {
@@ -235,7 +223,7 @@ class WatchBattleServiceTest {
     }
 
     private Optional<Long> markedBattle() {
-        return spectate.markOf(PLAYER).flatMap(SpectateRules::decodeMark).map(SpectateRules.Mark::battleId);
+        return spectate.markOf(PLAYER).flatMap(LocalObserverOperation::decode).map(LocalObserverOperation::battleId);
     }
 
     private List<Kind> callKinds() {
@@ -254,7 +242,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = service.watch(session(0), X, Deadline.after(BUDGET_MS));
 
-        assertRejected(response, 16004, NO_IDENTITY);
+        assertRejected(response, 16004);
         assertThat(spectate.calls).as("没有身份就不碰存储（:512）").isEmpty();
         assertThat(players.reads).isEmpty();
         assertThat(observers.calls).isEmpty();
@@ -269,7 +257,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(players.reads).as("入口脚本失败就此回包").isEmpty();
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -285,7 +273,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(players.reads).as("判定顺序：票据先于战斗锁——有票又有锁回的是 16014 不是 16015（:236）").isEmpty();
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -301,8 +289,8 @@ class WatchBattleServiceTest {
         tickets.putTicket(PLAYER, new Ticket("t-ready", 1, 0, TicketState.READY, clock.peekMs(), 1, "", 150_000, 0, 555, 0), 60_000);
         WatchBattleResponse ready = watch(0);
 
-        assertRejected(matched, 16014, QUEUED);
-        assertRejected(ready, 16014, QUEUED);
+        assertRejected(matched, 16014);
+        assertRejected(ready, 16014);
         assertThat(tickets.ticketOf(PLAYER)).as("163 不删票（不像 157 那样自愈 ready 残留）").isPresent();
         assertThat(observers.calls).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("queued", 2.0));
@@ -320,7 +308,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(players.reads).as("读锁失败就此回包，不去读在线目录").containsExactly("lock:1001");
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -335,7 +323,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16015, IN_BATTLE);
+        assertRejected(response, 16015);
         assertThat(observers.calls).as(":253").isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("in_battle", 1.0));
@@ -382,7 +370,7 @@ class WatchBattleServiceTest {
         open(X);
         for (String value : List.of("observer-v2:future:payload", "observer-v1:broken")) {
             spectate.putMark(PLAYER, value);
-            assertRejected(watch(X), 16004, BUSY);
+            assertRejected(watch(X), 16004);
             assertThat(spectate.markOf(PLAYER)).contains(value);
         }
         assertThat(observers.calls).isEmpty();
@@ -529,9 +517,9 @@ class WatchBattleServiceTest {
         spectate.putMark(PLAYER, oldMark(X, "aaaaaaaaaaaaaaaa"));
         observers.nextRemove(new Outcome.Unknown("超时"), new Outcome.NotDelivered("连不上"), new Outcome.Dead());
 
-        assertRejected(watch(Y), 16004, BUSY);
-        assertRejected(watch(Z), 16004, BUSY);
-        assertRejected(watch(X), 16004, BUSY);
+        assertRejected(watch(Y), 16004);
+        assertRejected(watch(Z), 16004);
+        assertRejected(watch(X), 16004);
 
         assertThat(callKinds()).containsExactly(Kind.REMOVE, Kind.REMOVE, Kind.REMOVE);
         assertThat(evictions("rewatch", "rpc_failed")).as("超时、没送达、目录判死均不是正证明").isEqualTo(3.0);
@@ -551,7 +539,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(Y, 1_500);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).as("不发 Remove，更不发 Add").isEmpty();
         assertThat(spectate.markOf(PLAYER)).as("旧标记原样").contains(oldMark);
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("release"));
@@ -568,7 +556,7 @@ class WatchBattleServiceTest {
         // 2.1 s < 2.2 s：后续落点缺失不能绕过旧操作取消预算。
         WatchBattleResponse response = watch(Y, 2_100);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(callKinds()).isEmpty();
         assertThat(evictions("rewatch", "no_record")).isZero();
     }
@@ -584,7 +572,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(Y);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(callKinds()).as("旧场已同步清退；往下走的话抢占会被自己没删掉的旧标记挡成一条误导的 16016").containsExactly(Kind.REMOVE);
         assertThat(spectate.calls).as("旧场的名单里已经没有他：标记只是残留，再尽力删一次").contains("releaseAsync(1001," + oldMark + ")");
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("acquire"));
@@ -601,7 +589,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).as("旧操作已确认取消，没有走到 Add").hasSize(1);
         assertThat(spectate.calls).as("取消已确认，按原值异步补删无害")
                 .contains("releaseAsync(1001," + oldMark + ")");
@@ -618,7 +606,7 @@ class WatchBattleServiceTest {
         spectate.putMark(PLAYER, activeMark);
         // 不在线：不拆旧标记，直接回 16019
         WatchBattleResponse offline = watch(Y);
-        assertRejected(offline, 16019, OFFLINE);
+        assertRejected(offline, 16019);
         assertThat(callKinds()).as("在线检查先于第 7 行：不发 Remove").isEmpty();
         assertThat(spectate.markOf(PLAYER)).contains(activeMark);
 
@@ -626,8 +614,8 @@ class WatchBattleServiceTest {
         online();
         SessionContext staleSession = session(PLAYER).toBuilder().setSessionId(FakePlayerStatus.sessionIdOf(PLAYER) + 1).build();
         SessionContext staleGate = session(PLAYER).toBuilder().setGateInstanceId("gate-inst-old").build();
-        assertRejected(service.watch(staleSession, Y, Deadline.after(BUDGET_MS)), 16019, OFFLINE);
-        assertRejected(service.watch(staleGate, Y, Deadline.after(BUDGET_MS)), 16019, OFFLINE);
+        assertRejected(service.watch(staleSession, Y, Deadline.after(BUDGET_MS)), 16019);
+        assertRejected(service.watch(staleGate, Y, Deadline.after(BUDGET_MS)), 16019);
         assertThat(callKinds()).as("旧会话不能清退新会话的观战").isEmpty();
         assertThat(spectate.markOf(PLAYER)).contains(activeMark);
         assertThat(outcomes()).isEqualTo(Map.of("offline", 3.0));
@@ -643,7 +631,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("internal", 1.0));
@@ -658,8 +646,8 @@ class WatchBattleServiceTest {
         players.disconnected(PLAYER);
         WatchBattleResponse disconnected = watch(0);
 
-        assertRejected(neverOnline, 16019, OFFLINE);
-        assertRejected(disconnected, 16019, OFFLINE);
+        assertRejected(neverOnline, 16019);
+        assertRejected(disconnected, 16019);
         assertThat(observers.calls).as(":268、:716").isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         // 指定场的可见性闸排在一切副作用之前、在线检查之前：只读一次落点；随机模式不在线就不选场；两种都不写任何东西
@@ -675,7 +663,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).as("没有 gate 实例的路由 battle 会回 1005；这里先拦住（:543）").isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("internal", 1.0));
@@ -717,7 +705,7 @@ class WatchBattleServiceTest {
 
         assertThat(markAtAdd.get()).as("标记先于 AddObserver 写入：之后才开始的 gather 一定读得到").contains(markValue(X, 1));
         assertThat(spectate.markOf(PLAYER)).contains(markValue(X, 1));
-        assertThat(spectate.markTtlMs(PLAYER)).as("标记 TTL 360 s").isEqualTo(360_000);
+        assertThat(spectate.markTtlMs(PLAYER)).as("标记 TTL 3780 s").isEqualTo(3_780_000);
         assertThat(events).containsSubsequence("spectate.entry:1001", "spectate.read:" + X, "spectate.acquire:1001", "observer.add:" + X + ":1001");
         assertThat(players.reads).as("入口读锁 → 读在线目录 → 登记后复查读锁（只此一次）").containsExactly("lock:1001", "presence:1001", "lock:1001");
         assertThat(tickets.calls).as("复查读一次票据").containsExactly("read(1001)");
@@ -778,7 +766,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("internal", 1.0));
@@ -792,7 +780,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).as("基线这时按「未公开」继续（:112）；Java 的读是一段脚本，失败整体回 16004").isEmpty();
         assertThat(placements.stored(X)).contains(placement);
         assertThat(spectate.isWatchable(X)).isTrue();
@@ -810,8 +798,8 @@ class WatchBattleServiceTest {
         WatchBattleResponse explicit = watch(X);
         WatchBattleResponse random = watch(0);
 
-        assertRejected(explicit, 16004, BUSY);
-        assertRejected(random, 16004, BUSY);
+        assertRejected(explicit, 16004);
+        assertRejected(random, 16004);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.isWatchable(X)).as("损坏的记录不剔除：删掉它会毁掉补签的定位").isTrue();
         assertThat(placements.corrupted(X)).isTrue();
@@ -829,7 +817,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(spectate.calls).as("结局不明：按本次的值尽力异步释放").contains("releaseAsync(1001," + markValue(X, 1) + ")");
@@ -844,7 +832,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(events).as("标记写下了，随后被按值删掉").containsSubsequence("spectate.acquire:1001", "spectate.release:1001");
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(observers.calls).isEmpty();
@@ -860,7 +848,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(observers.calls).as("记录都没有就不该打 battle（:565、:175）").isEmpty();
         assertThat(spectate.calls).as("用的是「落点仍不存在才摘成员」的模式").contains("evict(Missing[battleId=" + X + "])");
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("evict(Dead") || call.startsWith("evict(Stale"));
@@ -877,7 +865,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.calls).as("未公开：不发任何剔除，免得误摘随后才公开的成员").noneMatch(call -> call.startsWith("evict"));
         assertThat(indexEvictions()).isEmpty();
@@ -896,7 +884,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = racing.watch(session(PLAYER), X, Deadline.after(BUDGET_MS));
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(spectate.calls).as("剔除用的是「落点仍不存在才摘成员」的模式，条件在存储里原子判定").contains("evict(Missing[battleId=" + X + "])");
         assertThat(placements.stored(X)).as("读之后才预写的记录不能删").contains(prewritten);
         assertThat(spectate.isWatchable(X)).as("落点已经在了：成员也留着").isTrue();
@@ -918,7 +906,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(observers.calls).as("不清退正在看的那场，也不打 battle").isEmpty();
         assertThat(spectate.markOf(PLAYER)).as("正在看 Y 的标记原样").contains(oldMark);
         assertThat(spectate.calls).as("只读了一次落点").noneMatch(call -> call.startsWith("acquire") || call.startsWith("release")
@@ -942,7 +930,7 @@ class WatchBattleServiceTest {
         WatchBattleResponse hidden = watch(Z);
 
         assertThat(absent.toByteString()).as("记录不在与私密局对客户端逐字节相同").isEqualTo(hidden.toByteString());
-        assertRejected(absent, 16018, NOT_FOUND);
+        assertRejected(absent, 16018);
         assertThat(observers.calls).as("两种都不清退旧观战：旧观战有没有被拆不能成为探测私密局是否存在的旁路").isEmpty();
         assertThat(spectate.markOf(PLAYER)).contains(oldMark);
         assertThat(outcomes()).isEqualTo(Map.of("not_found", 1.0, "private", 1.0));
@@ -955,7 +943,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(spectate.isWatchable(X)).as("开局钩子不公开私密局：在索引里就是残留，摘掉").isFalse();
         assertThat(spectate.calls).as("无条件只摘成员的原语，不是删落点的 Dead / Stale").contains("evict(Invalid[member=" + X + "])")
                 .noneMatch(call -> call.startsWith("evict(Dead") || call.startsWith("evict(Stale") || call.startsWith("evict(Missing"));
@@ -990,7 +978,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(observers.calls).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("private", 1.0));
     }
@@ -1091,7 +1079,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16016, ALREADY);
+        assertRejected(response, 16016);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.markOf(PLAYER)).as("按值删：对方刚抢到的标记不归本次请求删（W3）").contains(theirs);
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("release"));
@@ -1106,7 +1094,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(observers.calls).as("基线这里会先登记观众、推一条 177，再靠复查清退").isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(spectate.calls).as("先按本次的值释放一次，再回 16014").contains("release(1001," + markValue(X, 1) + ")");
@@ -1125,7 +1113,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(spectate.markOf(PLAYER)).as("首轮写下的标记不能残留").isEmpty();
         assertThat(events).contains("spectate.release:1001");
         assertThat(observers.calls).isEmpty();
@@ -1144,7 +1132,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).as("旧操作已取消；新操作未 Add，不补无意义的第二次取消")
                 .containsExactly(Kind.REMOVE);
         Call evict = observers.calls.get(0);
@@ -1171,7 +1159,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(callKinds()).containsExactly(Kind.REMOVE);
         assertThat(evictions("rewatch", "rpc_failed")).isEqualTo(1.0);
         assertThat(spectate.markOf(PLAYER)).contains(oldMark(X, "aaaaaaaaaaaaaaaa"));
@@ -1188,7 +1176,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(Y);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).as("旧场 X 在入口已同步 Remove；新场 Y 从没登记过，没有什么可清退的").containsExactly(Kind.REMOVE);
         assertThat(observers.calls.get(0).placement()).isEqualTo(old);
         assertThat(observers.calls.get(0).reason()).isEqualTo("rewatch");
@@ -1223,7 +1211,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
         Call evict = observers.calls.get(1);
         assertThat(evict.placement()).isEqualTo(placement);
@@ -1245,7 +1233,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).as(":763").containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(evictions("concurrent_queue", "removed")).isEqualTo(1.0);
@@ -1260,7 +1248,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).as("读锁失败的方向是「有锁」：宁可多清退一个观众").containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("queued", 1.0));
@@ -1290,7 +1278,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
     }
 
@@ -1303,7 +1291,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(callKinds()).containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
         assertThat(spectate.markOf(PLAYER)).as("未获取消证明之前保留原件").contains(markValue(X, 1));
         assertThat(evictionsTotal()).as("Remove 还没有结局").isZero();
@@ -1324,7 +1312,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(evictions("concurrent_queue", "rpc_failed")).isEqualTo(1.0);
         assertThat(spectate.markOf(PLAYER)).contains(markValue(X, 1));
     }
@@ -1341,7 +1329,7 @@ class WatchBattleServiceTest {
             WatchBattleResponse response = parallel.watch(session(PLAYER), X, Deadline.after(2_500));
             long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
 
-            assertRejected(response, 16014, QUEUED);
+            assertRejected(response, 16014);
             assertThat(elapsedMillis).as("等到请求截止（2.5 s）才放弃，不会更早；上界只防无限等").isBetween(2_000L, 30_000L);
             assertThat(callKinds()).containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
             assertThat(spectate.calls).as("截止已过：不再同步等 Redis，尽力异步释放").contains("releaseAsync(1001," + markValue(X, 1) + ")");
@@ -1420,7 +1408,7 @@ class WatchBattleServiceTest {
         WatchBattleResponse hit = parallel.watch(session(PLAYER), X, Deadline.after(BUDGET_MS));
 
         assertAccepted(ok, X);
-        assertRejected(hit, 16014, QUEUED);
+        assertRejected(hit, 16014);
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("ok", 1.0, "queued", 1.0));
     }
@@ -1514,7 +1502,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(callKinds()).as(":326").containsExactly(Kind.ADD);
         assertThat(spectate.calls).as("按读到的 attempt 守护").contains("evict(Dead[battleId=" + X + ", attempt=1])");
         assertThat(placements.stored(X)).isEmpty();
@@ -1533,7 +1521,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16017, NO_BATTLE);
+        assertRejected(response, 16017);
         assertThat(observers.adds()).as("剔除之后第二轮挑不到任何场（:347）").hasSize(1);
         assertThat(placements.stored(X)).isEmpty();
         assertThat(spectate.watchable()).isEmpty();
@@ -1572,7 +1560,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16017, NO_BATTLE);
+        assertRejected(response, 16017);
         assertThat(observers.adds()).extracting(Call::battleId).containsExactly(X, Y);
         assertThat(spectate.watchable()).as("第三场没有轮到").containsExactly(Long.toUnsignedString(Z));
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -1622,7 +1610,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(observers.adds()).as("两种情况对客户端都是「不存在」（:55）").hasSize(1);
         assertThat(spectate.markOf(PLAYER)).as("AddObserver 失败必须回滚标记").isEmpty();
         assertThat(placements.stored(X).isPresent()).as("落点是否保留").isEqualTo(keep);
@@ -1642,7 +1630,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(placements.stored(X)).as("开局补写的记录必须保留（丢票补签靠它定位节点）").contains(placement);
         assertThat(spectate.isWatchable(X)).as("回包之后再查索引会看到「已公开」并把它删掉——判定输入必须取在读落点那一刻（W6）").isTrue();
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("evict"));
@@ -1664,7 +1652,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(observers.adds()).singleElement().satisfies(add -> assertThat(add.placement().getBattleNodeId())
                 .as("按读到的旧记录打到首选节点").isEqualTo(7));
         assertThat(placements.stored(X)).as("重试节点上进行中战斗的记录必须保留").contains(rewritten);
@@ -1686,7 +1674,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(spectate.calls).as("窗口判定说可以剔除，剔除带着读到的 attempt = 1").contains("evict(Dead[battleId=" + X + ", attempt=1])");
         assertThat(placements.stored(X)).as("落点的 attempt 已是 2：被改写过就不动（纵深防御）").contains(rewritten);
         assertThat(spectate.isWatchable(X)).isTrue();
@@ -1725,7 +1713,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.adds()).as("下一轮的抢占会被自己没删掉的标记挡成一条误导的 16016：不进下一轮").extracting(Call::battleId).containsExactly(X);
         assertThat(spectate.calls).as("同步释放失败之后尽力异步再发一次").contains("releaseAsync(1001," + markValue(X, 1) + ")");
         assertThat(outcomes()).isEqualTo(Map.of("internal", 1.0));
@@ -1741,7 +1729,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(placements.stored(X)).isEmpty();
         assertThat(spectate.isWatchable(X)).isFalse();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -1774,7 +1762,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_FOUND);
+        assertRejected(response, 16018);
         assertThat(placements.stored(X)).as("首选节点刚死、gather 可能正在改写到重试节点：记录不能删").contains(placement);
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("evict"));
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -1791,7 +1779,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16018, NOT_WATCHABLE);
+        assertRejected(response, 16018);
         assertThat(observers.adds()).as("号没被接手的死节点与基线相同：当前无法观战、不剔除、不换场（:367）").extracting(Call::battleId).containsExactly(X);
         assertThat(spectate.markOf(PLAYER)).as("battle 一定没有登记：回滚").isEmpty();
         assertThat(placements.stored(X)).contains(first);
@@ -1809,7 +1797,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16018, NOT_WATCHABLE);
+        assertRejected(response, 16018);
         assertThat(spectate.markOf(PLAYER)).as("battle 可能已登记这名观众：标记留着，开局清退才摘得到他").contains(markValue(X, 1));
         assertThat(spectate.calls).noneMatch(call -> call.startsWith("release"));
         assertThat(callKinds()).as("先到的 Remove 墓碑封闭同 UUID 的迟到 Add").containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
@@ -1824,7 +1812,7 @@ class WatchBattleServiceTest {
         open(X);
         observers.nextAdd(new Outcome.Unknown("回包丢失"));
 
-        assertRejected(watch(X), 16018, NOT_WATCHABLE);
+        assertRejected(watch(X), 16018);
 
         assertThat(callKinds()).containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
         assertThat(observers.removes().get(0).request()).isEqualTo(observers.adds().get(0).request());
@@ -1842,7 +1830,7 @@ class WatchBattleServiceTest {
         observers.nextAdd(new Outcome.Unknown("回包丢失"));
         observers.hangRemoveAsync();
 
-        assertRejected(watch(X), 16018, NOT_WATCHABLE);
+        assertRejected(watch(X), 16018);
         String original = markValue(X, 1);
         assertThat(spectate.markOf(PLAYER)).contains(original);
         String fresh = oldMark(Y, "后来操作");
@@ -1861,7 +1849,7 @@ class WatchBattleServiceTest {
         open(X);
         observers.nextAdd(new Outcome.Unknown("超时"));
         observers.nextRemove(new Outcome.Unknown("取消超时"));
-        assertRejected(watch(X), 16018, NOT_WATCHABLE);
+        assertRejected(watch(X), 16018);
 
         WatchBattleResponse again = watch(X);
 
@@ -1884,7 +1872,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16018, NOT_WATCHABLE);
+        assertRejected(response, 16018);
         assertThat(observers.adds()).as("不重试、不换场（:661、:898）").extracting(Call::battleId).containsExactly(X);
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(spectate.watchable()).hasSize(2);
@@ -1908,7 +1896,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, MatchTips.SPECTATE_FULL, FULL);
+        assertRejected(response, MatchTips.SPECTATE_FULL);
         assertThat(observers.adds()).as("满员不换场：换一场只会把同一批观众挤向别的房间").extracting(Call::battleId).containsExactly(X);
         assertThat(spectate.calls).as("回滚带的是本次的值").contains("release(1001," + markValue(X, 1) + ")");
         assertThat(spectate.markOf(PLAYER)).as("battle 明确没有登记：标记回滚").isEmpty();
@@ -1926,7 +1914,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, MatchTips.SPECTATE_FULL, FULL);
+        assertRejected(response, MatchTips.SPECTATE_FULL);
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("full", 1.0));
     }
@@ -1939,7 +1927,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16017, NO_BATTLE);
+        assertRejected(response, 16017);
         assertThat(observers.calls).as(":280").isEmpty();
         assertThat(spectate.markOf(PLAYER)).isEmpty();
         assertThat(spectate.calls).filteredOn(call -> call.startsWith("pickRandom")).as("挑不到就跳出循环，不进第二轮").hasSize(1);
@@ -1953,7 +1941,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16017, NO_BATTLE);
+        assertRejected(response, 16017);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.isWatchable(X)).as("过期成员留给清扫；读路径只是挑不中它").isTrue();
         assertThat(placements.stored(X)).contains(stale);
@@ -1987,7 +1975,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(0);
 
-        assertRejected(response, 16017, NO_BATTLE);
+        assertRejected(response, 16017);
         assertThat(spectate.calls).filteredOn(call -> call.startsWith("pickRandom")).as(":839").hasSize(3);
         assertThat(observers.calls).isEmpty();
         assertThat(spectate.watchable()).as("三个非法成员都摘了，合法的那一场还在").containsExactly(Long.toUnsignedString(X));
@@ -2018,7 +2006,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X, 600);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).as("不去发一个注定超时的调用").isEmpty();
         assertThat(events).as("标记抢到了，随即按值回滚").containsSubsequence("spectate.acquire:1001", "spectate.release:1001");
         assertThat(spectate.markOf(PLAYER)).isEmpty();
@@ -2036,7 +2024,7 @@ class WatchBattleServiceTest {
         // 900 ms 不足旧取消与新 Add 预算，入口即返回。
         WatchBattleResponse response = watch(X, 900);
 
-        assertRejected(response, 16004, BUSY);
+        assertRejected(response, 16004);
         assertThat(observers.calls).as("不发任何可能半途超时的旧取消或新 Add").isEmpty();
         assertThat(spectate.markOf(PLAYER)).as("保留旧原件供后续恢复").contains(oldMark);
         assertThat(spectate.calls).filteredOn(call -> call.startsWith("release")).as("没有取消证明，不做删除")
@@ -2113,7 +2101,7 @@ class WatchBattleServiceTest {
 
         WatchBattleResponse response = watch(X);
 
-        assertRejected(response, 16014, QUEUED);
+        assertRejected(response, 16014);
         assertThat(spectate.markOf(PLAYER)).contains(theirs);
     }
 

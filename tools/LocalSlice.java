@@ -1,3 +1,4 @@
+import com.sun.tools.attach.VirtualMachine;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -6,13 +7,17 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * 跨平台本地竖切启停与巡检工具（零依赖 JDK 21 单文件工具，与 {@code tools/local/{start,stop}-slice.sh} 保持同一拓扑与次序）。
@@ -24,6 +29,7 @@ import java.util.regex.Pattern;
  *   java tools/LocalSlice.java stop     # 按逆序优雅停机（每进程最多等 50s 后兜底强停）
  *   java tools/LocalSlice.java start    # 按依赖次序拉起本地 dev 切片（需已设置密钥环境变量与 mvn install）
  * </pre>
+ * Windows 上 start-slice.sh 记的是 Git Bash 的进程号，不是 Windows 的：那样起的切片本工具认不出，用 stop-slice.sh 停。
  */
 public final class LocalSlice {
 
@@ -31,6 +37,9 @@ public final class LocalSlice {
     private static final Set<String> RESERVED_NS = Set.of("mysql", "sys", "public");
     private static final Duration STOP_TIMEOUT = Duration.ofSeconds(50);
     private static final Duration START_PORT_TIMEOUT = Duration.ofSeconds(90);
+    /** 每个日志文件的归档至多留这么多代、合计至多这么多字节（与 start-slice.sh 的 archive_previous_log 同值）。 */
+    private static final int LOG_GENERATIONS_TO_KEEP = 20;
+    private static final long LOG_BYTES_TO_KEEP = 32L * 1024 * 1024;
 
     private record ServiceSpec(String name, String module, List<Integer> ports, List<String> extraArgs) {
     }
@@ -59,9 +68,14 @@ public final class LocalSlice {
             new ServiceSpec("game-battle", "game-battle", List.of(21200, 12000), List.of())
     );
 
+    /** 有自己的表的模块，与 start-slice.sh 的 MIGRATED_MODULES 相同：起任何常驻进程之前逐个跑 {@code --migrate}。 */
+    private static final List<String> MIGRATED_MODULES = List.of(
+            "game-chat", "game-data", "game-friend", "game-gateway", "game-gm-admin", "game-guild", "game-inbox",
+            "game-mail", "game-mall", "game-match", "game-payment", "game-rank", "game-team", "game-trade");
+
     private static final List<String> STOP_ORDER = List.of(
             "game-battle", "game-match", "game-gateway", "game-gate-z2", "game-gate",
-            "game-scene-z2", "game-scene-2", "game-scene", "game-inbox", "game-gm-admin", "game-data",
+            "game-scene-z2", "game-scene-3", "game-scene-2", "game-scene", "game-inbox", "game-gm-admin", "game-data",
             "game-trade", "game-payment", "game-mall", "game-guild", "game-team",
             "game-rank", "game-mail", "game-chat", "game-friend", "game-login",
             "game-content-guard", "game-scene-manager"
@@ -125,7 +139,7 @@ public final class LocalSlice {
                 continue;
             }
             long pid = parsePid(pidFile);
-            boolean running = pid > 0 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+            boolean running = isSliceProcess(name, pid);
             if (running) alive++; else stale++;
             System.out.printf("  %-20s pid=%-8d %s%n", name, pid, running ? "RUNNING" : "STALE");
         }
@@ -140,7 +154,7 @@ public final class LocalSlice {
                 continue;
             }
             long pid = parsePid(pidFile);
-            Optional<ProcessHandle> handleOpt = pid > 0 ? ProcessHandle.of(pid) : Optional.empty();
+            Optional<ProcessHandle> handleOpt = isSliceProcess(name, pid) ? ProcessHandle.of(pid) : Optional.empty();
             if (handleOpt.isPresent() && handleOpt.get().isAlive()) {
                 ProcessHandle handle = handleOpt.get();
                 handle.destroy();
@@ -196,8 +210,7 @@ public final class LocalSlice {
         if (Files.isDirectory(pidDir)) {
             try (DirectoryStream<Path> pids = Files.newDirectoryStream(pidDir, "*.pid")) {
                 for (Path p : pids) {
-                    long pid = parsePid(p);
-                    if (pid > 0 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) {
+                    if (isSliceProcess(p.getFileName().toString().replaceFirst("\\.pid$", ""), parsePid(p))) {
                         throw new IllegalStateException("已有切片进程在运行（" + p.getFileName() + "），请先执行 stop");
                     }
                 }
@@ -210,13 +223,21 @@ public final class LocalSlice {
         Map<String, String> baseEnv = new LinkedHashMap<>(System.getenv());
         baseEnv.putIfAbsent("GAME_RUN_MODE", "dev");
         baseEnv.put("GAME_NAMESPACE", ns);
-        baseEnv.putIfAbsent("SPRING_DATASOURCE_URL",
-                "jdbc:mysql://127.0.0.1:4000/" + ns
-                        + "?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8"
-                        + "&connectTimeout=3000&socketTimeout=10000&useAffectedRows=true");
         String javaBin = Path.of(System.getProperty("java.home"), "bin",
                 System.getProperty("os.name").toLowerCase().contains("win") ? "java.exe" : "java").toString();
 
+        for (String module : MIGRATED_MODULES) {
+            ProcessBuilder migrate = new ProcessBuilder(javaBin, "-jar",
+                    findRunnableJar(root.resolve(module).resolve("target"), module).toString(), "--migrate")
+                    .directory(root.toFile()).inheritIO();
+            migrate.environment().putAll(baseEnv);
+            int exit = migrate.start().waitFor();
+            if (exit != 0) {
+                throw new IllegalStateException(module + " --migrate exited with " + exit + ", no process was started");
+            }
+        }
+
+        String archiveStamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
         for (ServiceSpec spec : START_ORDER) {
             Path jar = findRunnableJar(root.resolve(spec.module()).resolve("target"), spec.module());
             List<String> cmd = new ArrayList<>();
@@ -228,10 +249,13 @@ public final class LocalSlice {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(root.toFile());
             pb.environment().putAll(baseEnv);
+            // 建表口令只给上面的迁移，常驻进程拿不到
+            pb.environment().keySet().removeIf(name -> name.startsWith("MMORPG_SQL_SCHEMA_"));
             Path logFile = logDir.resolve(spec.name() + ".log");
             pb.redirectErrorStream(true);
             pb.redirectOutput(ProcessBuilder.Redirect.to(logFile.toFile()));
             System.out.println("启动 " + spec.name() + " (" + jar.getFileName() + ")");
+            archivePreviousLog(logFile, archiveStamp);
             Process proc = pb.start();
             Files.writeString(pidDir.resolve(spec.name() + ".pid"), proc.pid() + "\n", StandardCharsets.UTF_8);
             for (int port : spec.ports()) {
@@ -269,6 +293,54 @@ public final class LocalSlice {
             }
         }
         throw new IllegalStateException(name + " 端口 " + port + " 在 " + START_PORT_TIMEOUT.toSeconds() + "s 内未就绪");
+    }
+
+    /**
+     * 这个号的进程还活着，而且就是这个实例的模块 jar（与 start-slice.sh 的 slice_process_alive 同判据，但不区分检出）。重启机器或进程退出之后，
+     * 同一个号可能已经发给别的程序：只看「活着」会误报切片在跑，停止时会把别人的进程杀掉。用 attach API 列 JVM：Windows 上 ProcessHandle 取不到命令行参数。
+     */
+    private static boolean isSliceProcess(String instance, long pid) {
+        String module = instance.replaceFirst("-(z2|[23])$", "");
+        return VirtualMachine.list().stream().anyMatch(vm -> vm.id().equals(Long.toString(pid))
+                && vm.displayName().replace('\\', '/').contains(module + "/target/" + module + "-"));
+    }
+
+    /**
+     * 起进程前把上一轮的日志挪进 {@code run/logs/archive/<启动标识>/}，否则重定向会把它清空。规则与 start-slice.sh 的 archive_previous_log 相同：
+     * 每个日志文件各留最新的一段（最新一代无论多大都留），已有同名归档时换带序号的目录，从不覆盖。
+     */
+    private static void archivePreviousLog(Path log, String stamp) throws IOException {
+        if (!Files.isRegularFile(log)) {
+            return;
+        }
+        Path root = log.resolveSibling("archive");
+        String name = log.getFileName().toString();
+        Path dir = root.resolve(stamp);
+        for (int sequence = 2; Files.exists(dir.resolve(name)); sequence++) {
+            dir = root.resolve(stamp + "-" + sequence);
+        }
+        Files.createDirectories(dir);
+        Files.move(log, dir.resolve(name));
+        List<Path> generations;
+        try (Stream<Path> dirs = Files.list(root)) {
+            generations = dirs.map(d -> d.resolve(name)).filter(Files::isRegularFile)
+                    .sorted(Comparator.comparingLong((Path p) -> p.toFile().lastModified()).reversed()).toList();
+        }
+        int kept = 0;
+        long keptBytes = 0;
+        for (Path generation : generations) {
+            keptBytes += Files.size(generation);
+            if (kept > 0 && (kept >= LOG_GENERATIONS_TO_KEEP || keptBytes > LOG_BYTES_TO_KEEP)) {
+                break;
+            }
+            kept++;
+        }
+        for (Path expired : generations.subList(kept, generations.size())) {
+            // 清旧归档删不掉不拦启动，下次再试；目录里还有别的日志时删目录本来就会失败
+            if (expired.toFile().delete()) {
+                expired.getParent().toFile().delete();
+            }
+        }
     }
 
     private static long parsePid(Path pidFile) {

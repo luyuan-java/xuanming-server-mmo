@@ -19,7 +19,7 @@ import java.util.Set;
 /**
  * 组队规则（状态机；基线 go/match/internal/team/rules.go，team-spec §2）。
  *
- * <p>全是纯函数：输入「记录快照 + nowMs（Redis TIME，唯一时钟源）+ 成员会话状态 + 配置」，输出 {@link Decision}。
+ * <p>全是纯函数：输入「记录快照 + nowMs（SQL 时钟，唯一时钟源）+ 成员会话状态 + 配置」，输出 {@link Decision}。
  * 不做 I/O、不读墙钟；版本冲突后存储层会重读记录再调用这里，所以必须幂等、可以重算。入参记录永不修改
  * （protobuf 消息本身不可变，工作副本一律经 {@code toBuilder()}）。可在任意线程调用。
  *
@@ -39,8 +39,8 @@ public final class TeamRules {
     // ================================================================ 只读辅助（视图与存储层也用）
 
     /**
-     * SQL原launch关联非空时始终有效，由持久Match终局证明释放；TTL只限制单跳预算。
-     * 旧Redis夹具没有launch关联，保留原token+TTL契约供旧脚本测试。
+     * 开战锁是否有效。存储层加锁时总会写上开局关联（{@code launch_request_id}），有它就一直有效：锁不会自己到期，只由匹配落库的终局证明清掉。
+     * 没有关联的记录按 token 与截止判（只有单独跑规则时才有，基线同样留着这一支）。
      */
     public static boolean matchLockActive(TeamRecordOrBuilder rec, long nowMs) {
         if(rec!=null&&!rec.getLaunchRequestId().isEmpty())return true;
@@ -130,7 +130,7 @@ public final class TeamRules {
     }
 
     /**
-     * 返回去掉已过期申请与邀请（{@code expire_at_ms <= nowMs}）的副本，不改入参、不转让队长，供视图层按 Redis 时钟过滤
+     * 返回去掉已过期申请与邀请（{@code expire_at_ms <= nowMs}）的副本，不改入参、不转让队长，供视图层按 SQL 时钟过滤
      * （rules.go:210-219）。rec 为 null 返回 null。
      */
     public static TeamRecord pruneExpired(TeamRecord rec, long nowMs) {
@@ -151,8 +151,8 @@ public final class TeamRules {
      * 分派 → {@code finish}。业务拒绝会丢掉这一轮的清理和惰性转让（{@code finish} 先判码，team-spec §8.1 第 3 条）。
      * 队长判定基于惰性转让之后的记录，新队长在同一次请求里就能执行队长操作。
      *
-     * @param rec      本轮 S_READ 读到的记录（CREATE 时必须为 null）；不会被修改
-     * @param nowMs    本轮 S_READ 的 Redis TIME（毫秒）
+     * @param rec      本轮事务锁住的记录（CREATE 时必须为 null）；不会被修改
+     * @param nowMs    本轮事务的 SQL 时钟（毫秒）
      * @param sessions 成员会话状态；null 或缺项 = {@link SessionState#UNKNOWN}
      * @param cfg      规则配置；null = {@link RuleConfig#DEFAULT}
      */
@@ -188,46 +188,6 @@ public final class TeamRules {
         return c.finish(rec);
     }
 
-    /** 等价于 {@code repairRemoveMembers(rec, [playerId], nowMs, sessions)}（rules.go:261-265）。 */
-    public static Decision repairRemoveMember(TeamRecord rec, long playerId, long nowMs,
-                                              Map<Long, SessionState> sessions) {
-        return repairRemoveMembers(rec, List.of(playerId), nowMs, sessions);
-    }
-
-    /**
-     * 生成「把 playerIds 一次性从本队移除」的修复决策（rules.go:267-297）：提交脚本回报保留成员的索引已指向别的队（{@code {-2,i}}）时使用。
-     *
-     * <p>克隆 → 清理过期项 → 惰性转让 → 逐个移出（跳过 0 和不在记录里的；开战锁内名单同步去掉此人）。
-     * 至少移出一人时 Reason = HEALED、Actor = 第一个实际被移出者。{@code left} 始终相对原记录计算，全员移出即解散。
-     * 注意：都不在记录里、但同时有过期项或惰性转让时，会以清理类 reason 返回 changed（基线注释说 !changed，不完全对，team-spec §2.7）。
-     */
-    public static Decision repairRemoveMembers(TeamRecord rec, List<Long> playerIds, long nowMs,
-                                               Map<Long, SessionState> sessions) {
-        if (rec == null) {
-            return Decision.reject(TeamTips.NO_TEAM, 0);
-        }
-        RuleContext c = new RuleContext(null, rec.toBuilder(), nowMs, sessions, null);
-        c.pruneAndRecord();
-        c.transferred = lazyTransferLeader(c.rec, sessions);
-        long actor = 0;
-        for (long pid : playerIds == null ? List.<Long>of() : playerIds) {
-            if (pid == 0 || findMember(c.rec, pid) == null) {
-                continue;
-            }
-            c.removeMember(pid);
-            // 锁有效期间也可能走到这里：锁内名单同步去掉他，保持「锁期间 match_lock_roster == members」（rules.go:286-288）
-            List<Long> roster = removeId(c.rec.getMatchLockRosterList(), pid);
-            c.rec.clearMatchLockRoster().addAllMatchLockRoster(roster);
-            if (actor == 0) {
-                actor = pid;
-            }
-        }
-        if (actor != 0) {
-            c.markOp(TeamChangeReason.TEAM_CHANGE_REASON_HEALED, actor);
-        }
-        return c.finish(rec);
-    }
-
     // ================================================================ 开战锁（team-spec §2.6）
 
     /**
@@ -246,20 +206,6 @@ public final class TeamRules {
         return TeamTips.OK;
     }
 
-    /**
-     * 副本人数规则（rules.go:315-325）。{@code required} 是副本组队人数上限（无符号；已按 {@link TeamLimits#CAPACITY} 收口，
-     * 0 = 未开放组队）：0 → 4027；成员数 &gt; required → 4028；人数少于 required 允许开战。返回 0 表示通过。
-     */
-    public static int checkMatchTeamSize(TeamRecordOrBuilder rec, int required) {
-        if (required == 0) {
-            return TeamTips.DUNGEON_NOT_OPEN;
-        }
-        int members = rec == null ? 0 : rec.getMembersCount();
-        if (Integer.compareUnsigned(members, required) > 0) {
-            return TeamTips.SIZE_EXCEEDED;
-        }
-        return TeamTips.OK;
-    }
 
     /** 是否全部成员均已按 {@code ruleVersion} 完成排位预设确认（成员为空返回 false）。 */
     public static boolean allRankedPresetsConfirmed(TeamRecordOrBuilder rec, int ruleVersion) {
@@ -304,7 +250,7 @@ public final class TeamRules {
     }
 
     /**
-     * 开战锁决策（rules.go:344-368）。rec 是开战这一轮 S_READ 读到的记录，存储层按它的 ver 钉死提交、不重算。
+     * 开战锁决策（rules.go:344-368）。rec 是开战这一轮读到的记录，存储层按它的版本钉死提交、不重算。
      *
      * <p>依次：{@link #checkMatchStart} → token 为空或 {@code expireAtMs <= nowMs} → 4030 → roster 与成员集合不等 → 4029
      * → 克隆、清理过期项（<b>不做</b>惰性转让）→ 写 token / expire / roster；Reason = MATCH_STARTED，Actor = caller，kept = 全员。
@@ -383,7 +329,7 @@ public final class TeamRules {
     }
 
     /**
-     * 按 Redis 时钟删掉 {@code expire_at_ms <= nowMs} 的申请与邀请（rules.go:852-874；与邀请反查清理 ZREMRANGEBYSCORE -inf now 同口径）。
+     * 按 SQL 时钟删掉 {@code expire_at_ms <= nowMs} 的申请与邀请（rules.go:852-874）。
      */
     private static Pruned prune(TeamRecord.Builder rec, long nowMs) {
         List<TeamApplicationRecord> apps = new ArrayList<>(rec.getApplicationsCount());
@@ -460,17 +406,6 @@ public final class TeamRules {
         List<TeamMemberRecord> sorted = new ArrayList<>(rec.getMembersList());
         sorted.sort(MEMBER_ORDER);
         rec.clearMembers().addAllMembers(sorted);
-    }
-
-    /** 返回去掉 id 的副本（rules.go:921-930）。 */
-    private static List<Long> removeId(List<Long> ids, long id) {
-        List<Long> out = new ArrayList<>(ids.size());
-        for (long v : ids) {
-            if (v != id) {
-                out.add(v);
-            }
-        }
-        return out;
     }
 
     private static Set<Long> memberSet(TeamRecordOrBuilder rec) {
@@ -643,13 +578,16 @@ public final class TeamRules {
             return matchLockActive(rec, now);
         }
 
-        /** 跨区校验（rules.go:445-456）：zone 为 0 视为查不到 home zone → 4019；不允许跨区且 zone 不等 → 4020。 */
+        /**
+         * 跨区校验（rules.go:457-470）：zone 为 0 视为查不到 home zone → 4019；不允许跨区且两边的最终区不同 → 4020。
+         * 撤销合服之后，合服期间留下的申请与邀请按各自的原始区重新算，不会再造出跨区成员。
+         */
         boolean zoneCheck(int zone) {
             if (zone == 0) {
                 fail(TeamTips.HOME_ZONE_UNKNOWN, 0);
                 return false;
             }
-            if (!cfg.allowCrossZone() && zone != rec.getZoneId()) {
+            if (!cfg.allowCrossZone() && !cfg.zones().sameFinalZone(zone, rec.getZoneId())) {
                 fail(TeamTips.CROSS_ZONE_DENIED, 0);
                 return false;
             }
@@ -1117,8 +1055,16 @@ public final class TeamRules {
             for (TeamInviteRecord inv : rec.getInvitesList()) {
                 newInvitees.add(inv.getInviteeId());
             }
+            // 原记录里还有未过期邀请的人；被移除的邀请不在其中的，就是纯按时过期的（与 prune 同口径：expire <= now 即过期）
+            Set<Long> liveBefore = new HashSet<>();
+            for (TeamInviteRecord inv : orig.getInvitesList()) {
+                if (Long.compareUnsigned(inv.getExpireAtMs(), now) > 0) {
+                    liveBefore.add(inv.getInviteeId());
+                }
+            }
             Set<Long> seen = new HashSet<>();
             List<Long> invitesRemoved = new ArrayList<>();
+            List<Long> expired = new ArrayList<>();
             for (TeamInviteRecord inv : orig.getInvitesList()) {
                 long id = inv.getInviteeId();
                 if (newInvitees.contains(id) || addedSet.contains(id) || seen.contains(id)) { // ID := ID \ IA
@@ -1126,10 +1072,13 @@ public final class TeamRules {
                 }
                 seen.add(id);
                 invitesRemoved.add(id);
+                if (!liveBefore.contains(id)) {
+                    expired.add(id);
+                }
             }
             return new Decision(TeamTips.OK, 0, true, record, joined, kept, left, added, invitesRemoved, outReason,
                     outActor, transferred, disbanded, disbanded ? revoked : List.of(), rejected, invited,
-                    recallRecipients);
+                    recallRecipients, expired, !opChanged && !transferred);
         }
     }
 

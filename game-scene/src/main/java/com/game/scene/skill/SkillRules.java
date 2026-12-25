@@ -9,7 +9,6 @@ import com.game.table.CommonErrorTip;
 import com.game.table.SkillErrorTip;
 import java.util.List;
 import java.util.Set;
-import java.util.function.LongPredicate;
 
 /**
  * 放技能的纯规则（基线 SkillSystem::ValidateTarget、ActorActionStateSystem::TryPerformAction、
@@ -26,10 +25,10 @@ final class SkillRules {
     static final int INVALID_TABLE_DATA = CommonErrorTip.common_error.kInvalidTableData_VALUE;
     static final int INVALID_PARAMETER = CommonErrorTip.common_error.kInvalidParameter_VALUE;
     static final int INVALID_TARGET_ID = SkillErrorTip.skill_error.kSkillInvalidTargetId_VALUE;
-    /** 目标在回合制战斗中（基线 kSkillInvalidTarget，skill.cpp:410-414）。 */
-    static final int TARGET_IN_BATTLE = SkillErrorTip.skill_error.kSkillInvalidTarget_VALUE;
-    /** 施法者在回合制战斗中（基线 kSkillCannotBeCastInCurrentState，skill.cpp:219-229）。 */
-    static final int CASTER_IN_BATTLE = SkillErrorTip.skill_error.kSkillCannotBeCastInCurrentState_VALUE;
+    /** 目标是别的玩家（C++ player_skill_handler.cpp 的 IsSceneCastTargetAllowed）。 */
+    static final int INVALID_TARGET = SkillErrorTip.skill_error.kSkillInvalidTarget_VALUE;
+    /** 施法者在回合制战斗中（基线 skill.cpp:219-229）；被动与回合制技能没有实时施放动作也回它（player_skill_handler.cpp）。 */
+    static final int CANNOT_CAST_NOW = SkillErrorTip.skill_error.kSkillCannotBeCastInCurrentState_VALUE;
 
     /** 目标方式的位序号（基线 kNoTargetSkill / kTargetedSkill / kAreaOfEffectSkill = 1 &lt;&lt; 位序号）。 */
     static final int TARGET_NONE = 0;
@@ -50,23 +49,12 @@ final class SkillRules {
     }
 
     /**
-     * 目标闸（基线 ValidateTarget）：目标方式非空而目标号为 0 → 7001（范围技能、认不出的方式也一样）；
-     * 然后按目标方式的顺序，无目标 / 范围 → 通过，指定目标 → 目标实体要在本节点上（任意场景，自己也行），
-     * 其余方式跳过；都跳过也通过。不查距离、可见性、存活。
+     * 目标闸（基线 ValidateTarget，skill.cpp:655-689）：按目标方式的顺序，无目标 / 范围 → 通过（目标号可以为 0），
+     * 指定目标 → 要有目标，否则 7001，其余方式跳过；都跳过也通过。不查距离、可见性、存活。
      *
-     * @param targetExists 实体号是否是本节点上的玩家
+     * @param hasTarget 目标号对应的实体在不在（别的玩家在这之前就拒了，剩下的只会是施法者自己）
      */
-    static int checkTarget(SkillDef def, long targetId, LongPredicate targetExists) {
-        return checkTarget(def, targetId, targetExists, entity -> false);
-    }
-
-    /**
-     * 同上，另判目标在回合制战斗中 → 7002（与「不是玩家」的 7001 分开；排在目标类型之后，基线 skill.cpp:655-689，scene-battle-spec §7.13）。
-     * 无目标 / 范围技能放行 {@code targetId == 0}，仅指定目标方式（{@link #TARGET_SINGLE}）校验 {@code targetId > 0} 与目标存在。
-     *
-     * @param targetInBattle 实体号对应的本节点玩家是否有在途的回合制战斗
-     */
-    static int checkTarget(SkillDef def, long targetId, LongPredicate targetExists, LongPredicate targetInBattle) {
+    static int checkTarget(SkillDef def, boolean hasTarget) {
         for (int mode : def.targetingModes()) {
             if (mode == TARGET_NONE || mode == TARGET_AREA) {
                 return OK;
@@ -74,10 +62,7 @@ final class SkillRules {
             if (mode != TARGET_SINGLE) {
                 continue;
             }
-            if (targetId <= 0 || !targetExists.test(targetId)) {
-                return INVALID_TARGET_ID;
-            }
-            return targetInBattle.test(targetId) ? TARGET_IN_BATTLE : OK;
+            return hasTarget ? OK : INVALID_TARGET_ID;
         }
         return OK;
     }

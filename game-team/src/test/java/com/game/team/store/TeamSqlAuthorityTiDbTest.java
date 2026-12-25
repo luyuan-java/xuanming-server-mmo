@@ -33,7 +33,7 @@ class TeamSqlAuthorityTiDbTest {
         }
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(base,
                 System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                "team_authority",false,List.of(1)),(c,principal)->{
+                "team_authority",false),(c,principal)->{
             TeamTables.registry().initializeFresh(c,principal);
             try(var s=c.createStatement()){
             s.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,account VARBINARY(191) NOT NULL,owner_revision BIGINT UNSIGNED NOT NULL,trade_listing_id BIGINT UNSIGNED NOT NULL DEFAULT 0,zone_id INT UNSIGNED NOT NULL DEFAULT 1)");
@@ -41,10 +41,8 @@ class TeamSqlAuthorityTiDbTest {
             s.execute("CREATE TABLE match_global_direct_intent(kind INT,owner_id BIGINT UNSIGNED,request_high BIGINT UNSIGNED,request_low BIGINT UNSIGNED,battle_id BIGINT UNSIGNED,owner_account VARCHAR(191),owner_revision BIGINT UNSIGNED,payload BLOB,cancelled INT NOT NULL DEFAULT 0,PRIMARY KEY(kind,owner_id,request_high,request_low))");
             s.execute("CREATE TABLE match_global_formation(battle_id BIGINT UNSIGNED PRIMARY KEY,state INT,host VARCHAR(191),port INT,node_id INT,instance_id VARCHAR(36))");
             // 仅声明common取消协议实际访问的跨域列；完整Match生产建表/准入仍由Match自己的集成测试负责。
-            s.execute("CREATE TABLE match_global_queue_unit(unit_id VARCHAR(191) PRIMARY KEY,state INT,mode INT,config_id INT,target_size INT,member_count INT,enqueued_ms BIGINT,not_before_ms BIGINT,expires_ms BIGINT,preferred_region INT,original_tickets BLOB,launch_original BLOB,team_id BIGINT UNSIGNED,battle_id BIGINT UNSIGNED,profile_digest BLOB)");
+            s.execute("CREATE TABLE match_global_queue_unit(unit_id VARCHAR(191) PRIMARY KEY,state INT,mode INT,config_id INT,target_size INT,member_count INT,enqueued_ms BIGINT,not_before_ms BIGINT,expires_ms BIGINT,preferred_region INT,original_tickets BLOB,launch_original BLOB,team_id BIGINT UNSIGNED,battle_id BIGINT UNSIGNED,profile_digest BLOB,end_reason INT NOT NULL DEFAULT 0,ended_by BIGINT UNSIGNED NOT NULL DEFAULT 0)");
             s.execute("CREATE TABLE match_global_ticket(player_id BIGINT UNSIGNED PRIMARY KEY,ticket VARCHAR(191),queue_unit_id VARCHAR(191),state INT,owner_account VARCHAR(191),owner_revision BIGINT,formation_id BIGINT UNSIGNED,selected_region INT)");
-            s.execute("CREATE TABLE match_global_ticket_region(player_id BIGINT UNSIGNED,region INT,PRIMARY KEY(player_id,region))");
-            s.execute("CREATE TABLE match_global_queue_unit_region(unit_id VARCHAR(191),region INT,PRIMARY KEY(unit_id,region))");
             s.execute("CREATE TABLE match_global_join_intent(player_id BIGINT UNSIGNED,request_id VARCHAR(36),ticket_record BLOB,cancelled INT,request_high BIGINT UNSIGNED,request_low BIGINT UNSIGNED,owner_account VARCHAR(191),owner_revision BIGINT,PRIMARY KEY(player_id,request_high,request_low))");
             s.execute("CREATE TABLE match_global_watching(player_id BIGINT UNSIGNED PRIMARY KEY,operation_id VARCHAR(36),owner_account VARCHAR(191),owner_revision BIGINT,state INT,add_request BLOB)");
             s.execute("CREATE TABLE match_global_watch_head(player_id BIGINT UNSIGNED PRIMARY KEY,request_id VARCHAR(36))");
@@ -58,7 +56,7 @@ class TeamSqlAuthorityTiDbTest {
         pool=new DruidDataSource();pool.setUrl(fixture.jdbcUrl("?useSSL=false&allowPublicKeyRetrieval=true&useAffectedRows=true"));
         pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());pool.setMaxActive(16);pool.setMaxWait(5000);
         AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),true);
-        TeamTables.sync(pool);TeamTables.ensurePolicy(pool,false);store=new TeamStore(pool);sql=new AuthorityJdbc(pool);
+        TeamTables.sync(pool);TeamTables.ensurePolicy(pool,false);store=new TeamStore(pool, RuleConfig.DEFAULT::zones);sql=new AuthorityJdbc(pool);
     }
     @AfterEach void cleanup()throws Exception{if(pool!=null)pool.close();if(fixture!=null)fixture.close();}
     private SessionContext actor(long p){return SessionContext.newBuilder().setPlayerId(p).setAccount("原账号 "+Long.toUnsignedString(p)).setOwnerRevision(7).build();}
@@ -74,28 +72,28 @@ class TeamSqlAuthorityTiDbTest {
     @Test void Join票或Trial原launch先赢时新TeamStart不得提交任何半原件()throws Exception{
         player(1);create(1,10);var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());
         sqlRun("INSERT INTO match_global_ticket(player_id,state) VALUES(1,1)");
-        assertThrows(RuntimeException.class,()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30));assertEquals(0,count("team_launch"));assertEquals(0,count("team_launch_role"));
+        assertThrows(RuntimeException.class,()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT));assertEquals(0,count("team_launch"));assertEquals(0,count("team_launch_role"));
         sqlRun("UPDATE match_global_ticket SET state=4 WHERE player_id=1");sqlRun("INSERT INTO guild_trial_launch VALUES(91,1)");sqlRun("INSERT INTO guild_trial_launch_role VALUES(1,91,1)");
-        assertThrows(RuntimeException.class,()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30));assertEquals(0,count("team_launch"));assertTrue(store.read(1,10,budget()).record().getMatchLockToken().isEmpty());
+        assertThrows(RuntimeException.class,()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT));assertEquals(0,count("team_launch"));assertTrue(store.read(1,10,budget()).record().getMatchLockToken().isEmpty());
     }
 
     @Test void 永久记录和epoch墓碑_进程重建与旧请求重放不能换名单或复活已解散队()throws Exception{
         player(1);var request=id(CreateTeamRequest.getDefaultInstance());var first=bound(1,"CreateTeam",request);
         var created=first.mutate(Bind.create(1,10),Op.create(1,10,1),SessionLoader.NONE,RuleConfig.DEFAULT,budget());assertEquals(Outcome.COMMITTED,created.outcome());assertEquals(1,created.commit().indexes().get(1L).epoch());
-        var replay=new TeamStore(pool).forActor(actor(1),"CreateTeam",request).mutate(Bind.create(1,99),Op.create(1,99,1),SessionLoader.NONE,RuleConfig.DEFAULT,budget());assertEquals(10,replay.commit().teamId());assertEquals(1,count("team_authority"));
+        var replay=new TeamStore(pool, RuleConfig.DEFAULT::zones).forActor(actor(1),"CreateTeam",request).mutate(Bind.create(1,99),Op.create(1,99,1),SessionLoader.NONE,RuleConfig.DEFAULT,budget());assertEquals(10,replay.commit().teamId());assertEquals(1,count("team_authority"));
         var leave=id(LeaveTeamRequest.newBuilder().setExpectedTeamId(10).build());var result=bound(1,"LeaveTeam",leave).mutate(Bind.caller(1,10),Op.leave(1),SessionLoader.NONE,RuleConfig.DEFAULT,budget());assertEquals(Outcome.COMMITTED,result.outcome());
-        var free=store.readFree(1,budget()).snapshot();assertEquals(0,free.playerTeamId());assertEquals(2,free.playerEpoch());assertNull(store.read(1,10,budget()).record());assertEquals(1,count("team_authority"));
-        assertEquals(10,first.replay(budget()).commit().teamId());assertEquals(0,store.readFree(1,budget()).snapshot().playerTeamId());
+        var free=store.readFree(1,budget());assertEquals(0,free.playerTeamId());assertEquals(2,free.playerEpoch());assertNull(store.read(1,10,budget()).record());assertEquals(1,count("team_authority"));
+        assertEquals(10,first.replay(budget()).commit().teamId());assertEquals(0,store.readFree(1,budget()).playerTeamId());
     }
     @Test void 私有Trial大厅即使TTL已过也阻首次Team开局_终局后才可提交原launch(){
         player(1);bound(1,"CreateTeam",id(CreateTeamRequest.getDefaultInstance())).mutate(Bind.create(1,10),Op.create(1,10,1),SessionLoader.NONE,RuleConfig.DEFAULT,budget());
         var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(5).build());
         var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());
         sqlRun("INSERT INTO guild_activity_slot VALUES(1,91,1)");sqlRun("INSERT INTO guild_trial_lobby(lobby_id,state,guild_id,activity_id) VALUES(91,1,11,3)");
-        assertThrows(RuntimeException.class,()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30));
+        assertThrows(RuntimeException.class,()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT));
         assertEquals(0,count("team_launch"));assertEquals(0,count("team_launch_role"));assertTrue(store.read(1,10,budget()).record().getMatchLockToken().isEmpty());
         sqlRun("UPDATE guild_trial_lobby SET state=4 WHERE lobby_id=91");
-        assertDoesNotThrow(()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30));
+        assertDoesNotThrow(()->start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT));
         assertEquals(1,count("team_launch"));
     }
     @Test void 原账号转让_ABA_冻结在任何队伍副作用前拒绝_旧UUID不能跨归属返回(){
@@ -113,7 +111,7 @@ class TeamSqlAuthorityTiDbTest {
         try{var consent=com.game.proto.team.TeamConsentOriginal.parseFrom(before.getInvites(0).getConsentOriginal());assertEquals(actor(1).getAccount(),consent.getInitiator().getOwnerAccount());assertEquals(actor(2).getAccount(),consent.getRecipient().getOwnerAccount());}catch(com.google.protobuf.InvalidProtocolBufferException e){fail(e);}
         sqlRun("UPDATE player SET account='新主',owner_revision=8 WHERE player_id=2");
         var request=id(RespondInviteRequest.newBuilder().setTeamId(10).setAccept(true).build());var next=store.forActor(actor(2).toBuilder().setAccount("新主").setOwnerRevision(8).build(),"RespondInvite",request);
-        assertThrows(RuntimeException.class,()->next.mutate(Bind.target(2,10),Op.respondInvite(2,true),SessionLoader.NONE,RuleConfig.DEFAULT,budget()));assertEquals(before,store.read(1,10,budget()).record());assertEquals(0,store.readFree(2,budget()).snapshot().playerTeamId());
+        assertThrows(RuntimeException.class,()->next.mutate(Bind.target(2,10),Op.respondInvite(2,true),SessionLoader.NONE,RuleConfig.DEFAULT,budget()));assertEquals(before,store.read(1,10,budget()).record());assertEquals(0,store.readFree(2,budget()).playerTeamId());
     }
     @Test void 申请同意_应邀加入_转让踢人解散都维护唯一成员与墓碑(){
         player(1);player(2);player(3);create(1,10);
@@ -122,8 +120,8 @@ class TeamSqlAuthorityTiDbTest {
         invite(1,10,3);var accept=id(RespondInviteRequest.newBuilder().setTeamId(10).setAccept(true).build());assertEquals(Outcome.COMMITTED,bound(3,"RespondInvite",accept).mutate(Bind.target(3,10),Op.respondInvite(3,true),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).outcome());assertEquals(0,count("team_invite_authority"));
         var transfer=id(TransferLeaderRequest.newBuilder().setExpectedTeamId(10).setTargetPlayerId(2).build());SessionLoader online=(ids,d)->Map.of(1L,SessionState.ONLINE,2L,SessionState.ONLINE,3L,SessionState.ONLINE);
         assertEquals(Outcome.COMMITTED,bound(1,"TransferLeader",transfer).mutate(Bind.caller(1,10),Op.transferLeader(1,2),online,RuleConfig.DEFAULT,budget()).outcome());assertEquals(2,store.read(1,10,budget()).record().getLeaderId());
-        var kick=id(KickMemberRequest.newBuilder().setExpectedTeamId(10).setTargetPlayerId(3).build());assertEquals(Outcome.COMMITTED,bound(2,"KickMember",kick).mutate(Bind.caller(2,10),Op.kick(2,3),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).outcome());assertEquals(0,store.readFree(3,budget()).snapshot().playerTeamId());assertEquals(2,store.readFree(3,budget()).snapshot().playerEpoch());
-        var disband=id(DisbandTeamRequest.newBuilder().setExpectedTeamId(10).build());assertEquals(Outcome.COMMITTED,bound(2,"DisbandTeam",disband).mutate(Bind.caller(2,10),Op.disband(2),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).outcome());assertNull(store.read(1,10,budget()).record());for(long p:List.of(1L,2L,3L))assertEquals(2,store.readFree(p,budget()).snapshot().playerEpoch());
+        var kick=id(KickMemberRequest.newBuilder().setExpectedTeamId(10).setTargetPlayerId(3).build());assertEquals(Outcome.COMMITTED,bound(2,"KickMember",kick).mutate(Bind.caller(2,10),Op.kick(2,3),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).outcome());assertEquals(0,store.readFree(3,budget()).playerTeamId());assertEquals(2,store.readFree(3,budget()).playerEpoch());
+        var disband=id(DisbandTeamRequest.newBuilder().setExpectedTeamId(10).build());assertEquals(Outcome.COMMITTED,bound(2,"DisbandTeam",disband).mutate(Bind.caller(2,10),Op.disband(2),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).outcome());assertNull(store.read(1,10,budget()).record());for(long p:List.of(1L,2L,3L))assertEquals(2,store.readFree(p,budget()).playerEpoch());
     }
     @Test void 每目标最多十邀请_并发重放不越界且不能邀请已在队角色(){
         player(100);for(int p=1;p<=11;p++){player(p);create(p,10+p);var r=invite(p,10+p,100);assertEquals(p<=10?Outcome.COMMITTED:Outcome.REJECTED,r.outcome());if(p==11)assertEquals(TeamTips.INVITE_LIMIT,r.code());}
@@ -131,15 +129,15 @@ class TeamSqlAuthorityTiDbTest {
     }
     @Test void 开局未知和TTL超时不解冻_原名单位置epoch可恢复_仅真实Match终局清锁()throws Exception{
         player(1);create(1,10);var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        var locked=start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+1000,SessionLoader.NONE,budget(),Map.of(1L,9),1);assertNotNull(locked.commit());
+        var locked=start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+1000,budget(),Map.of(1L,9),1,RuleConfig.DEFAULT);assertNotNull(locked.commit());
         // expiry只是预算；不等待墙钟，以纯规则显式使用远未来时间。
         assertTrue(TeamRules.matchLockActive(locked.commit().decision().record(),Long.MAX_VALUE));
-        assertEquals(EndMatchStop.DEADLINE,start.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()).stop());assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
-        assertEquals(locked.commit().version(),new TeamStore(pool).forActor(actor(1),"StartTeamMatch",request).resumeLaunch(budget()).version());assertEquals(1,start.launchSubmission(budget()).getZonesOrThrow(1));assertEquals(1,start.launchSubmission(budget()).getIndexes(0).getEpoch());
+        assertEquals(EndMatchStop.DEADLINE,start.releaseMatchLockOnce(10,token,budget()).stop());assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
+        assertEquals(locked.commit().version(),new TeamStore(pool, RuleConfig.DEFAULT::zones).forActor(actor(1),"StartTeamMatch",request).resumeLaunch(budget()).version());assertEquals(1,start.launchSubmission(budget()).getZonesOrThrow(1));assertEquals(1,start.launchSubmission(budget()).getIndexes(0).getEpoch());
         var original=com.game.proto.team.TeamLaunchOriginal.parseFrom(start.launchOriginal(budget()));assertEquals(1,original.getZonesOrThrow(1));assertEquals(actor(1).getAccount(),original.getActor().getOwnerAccount());assertEquals(1,original.getMembers(0).getRosterOrder());assertEquals(TeamStore.ticketId(request.getRequestId(),1),original.getMembers(0).getTicket());
         var uuid=UUID.fromString(request.getRequestId());sqlRun("INSERT INTO match_global_direct_intent(kind,owner_id,request_high,request_low,battle_id,owner_account,owner_revision,payload) VALUES(1,1,?,?,99,?,7,?)",AuthorityJdbc.u64(uuid.getMostSignificantBits()),AuthorityJdbc.u64(uuid.getLeastSignificantBits()),actor(1).getAccount(),request.toByteArray());
-        for(int state:List.of(1,2,3,99)){sqlRun("DELETE FROM match_global_formation");sqlRun("INSERT INTO match_global_formation(battle_id,state) VALUES(99,?)",state);assertEquals(EndMatchStop.DEADLINE,start.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()).stop());}
-        sqlRun("UPDATE match_global_formation SET state=5 WHERE battle_id=99");assertNotNull(start.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()).pinned().commit());assertTrue(store.read(1,10,budget()).record().getMatchLockToken().isEmpty());
+        for(int state:List.of(1,2,3,99)){sqlRun("DELETE FROM match_global_formation");sqlRun("INSERT INTO match_global_formation(battle_id,state) VALUES(99,?)",state);assertEquals(EndMatchStop.DEADLINE,start.releaseMatchLockOnce(10,token,budget()).stop());}
+        sqlRun("UPDATE match_global_formation SET state=5 WHERE battle_id=99");assertNotNull(start.releaseMatchLockOnce(10,token,budget()).pinned().commit());assertTrue(store.read(1,10,budget()).record().getMatchLockToken().isEmpty());
     }
     @Test void 相反参与顺序含uint64高半区_全员P升序并发不死锁()throws Exception{
         long high=Long.MIN_VALUE+7;player(1);player(high);create(1,10);create(high,20);var barrier=new CyclicBarrier(2);
@@ -151,15 +149,15 @@ class TeamSqlAuthorityTiDbTest {
     }
     @Test void 名册变化先取消原完整单位_早于迟到Start也留下永久墓碑()throws Exception{
         player(1);create(1,10);var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(3).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        assertNotNull(start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30).commit());
+        assertNotNull(start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT).commit());
         var leave=id(LeaveTeamRequest.newBuilder().setExpectedTeamId(10).build());assertEquals(Outcome.COMMITTED,bound(1,"LeaveTeam",leave).mutate(Bind.caller(1,10),Op.leave(1),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).outcome());
-        assertEquals(0,store.readFree(1,budget()).snapshot().playerTeamId());assertEquals(1,count("match_global_queue_unit"));assertEquals(1,count("match_global_join_intent"));
+        assertEquals(0,store.readFree(1,budget()).playerTeamId());assertEquals(1,count("match_global_queue_unit"));assertEquals(1,count("match_global_join_intent"));
         sql.read(budget(),c->{assertEquals(4,c.<Integer>one("SELECT state FROM match_global_queue_unit",r->r.getInt(1)).intValue());assertEquals(1,c.<Integer>one("SELECT cancelled FROM match_global_direct_intent",r->r.getInt(1)).intValue());assertEquals(5,c.<Integer>one("SELECT state FROM team_launch",r->r.getInt(1)).intValue());assertEquals(2,c.<Integer>one("SELECT state FROM team_launch_role",r->r.getInt(1)).intValue());return null;});
         assertEquals(Outcome.COMMITTED,bound(1,"LeaveTeam",leave).replay(budget()).outcome());assertEquals(1,count("match_global_queue_unit"));
     }
     @Test void 队伍已被装箱则名册变化不能拆队_原SQL策略不允许后启动者覆盖()throws Exception{
         player(1);create(1,10);var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(3).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30);byte[] original=start.launchOriginal(budget()).toByteArray();
+        start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT);byte[] original=start.launchOriginal(budget()).toByteArray();
         sqlRun("INSERT INTO match_global_queue_unit(unit_id,state,team_id,battle_id,launch_original) VALUES(?,2,10,99,?)","t:10:"+request.getRequestId(),original);
         var leave=id(LeaveTeamRequest.newBuilder().setExpectedTeamId(10).build());assertEquals(TeamTips.IN_MATCH,bound(1,"LeaveTeam",leave).mutate(Bind.caller(1,10),Op.leave(1),SessionLoader.NONE,RuleConfig.DEFAULT,budget()).code());assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
         assertThrows(java.sql.SQLException.class,()->TeamTables.ensurePolicy(pool,true));assertEquals(1,count("team_policy"));
@@ -170,25 +168,25 @@ class TeamSqlAuthorityTiDbTest {
     }
     @Test void 不以旧作废formation清除重新排队的当前单位锁()throws Exception{
         player(1);create(1,10);var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(3).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30);var uuid=UUID.fromString(request.getRequestId());
+        start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT);var uuid=UUID.fromString(request.getRequestId());
         sqlRun("INSERT INTO match_global_direct_intent(kind,owner_id,request_high,request_low,battle_id,owner_account,owner_revision,payload) VALUES(1,1,?,?,99,?,7,?)",AuthorityJdbc.u64(uuid.getMostSignificantBits()),AuthorityJdbc.u64(uuid.getLeastSignificantBits()),actor(1).getAccount(),request.toByteArray());sqlRun("INSERT INTO match_global_formation(battle_id,state) VALUES(99,5)");
         sqlRun("INSERT INTO match_global_queue_unit(unit_id,state,team_id,battle_id,launch_original) VALUES(?,1,10,0,?)","t:10:"+request.getRequestId(),start.launchOriginal(budget()).toByteArray());
-        assertEquals(EndMatchStop.DEADLINE,start.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()).stop());assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
+        assertEquals(EndMatchStop.DEADLINE,start.releaseMatchLockOnce(10,token,budget()).stop());assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
     }
     @Test void 首次原Start固定捕获观战退出并封head_重放不抓后来原件()throws Exception{
         player(1);create(1,10);String operation=UUID.randomUUID().toString();
         sqlRun("INSERT INTO match_global_watching VALUES(1,?,?,7,1,?)",operation,actor(1).getAccount(),new byte[0]);sqlRun("INSERT INTO match_global_watch_head VALUES(1,?)",operation);sqlRun("INSERT INTO match_global_watch_request VALUES(1,?,?,7,0,?)",operation,actor(1).getAccount(),new byte[0]);
         var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(3).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        var committed=start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30);assertNotNull(committed.commit());var bytes=start.launchOriginal(budget());var original=com.game.proto.team.TeamLaunchOriginal.parseFrom(bytes);assertEquals(1,original.getObserverExitsCount());assertEquals(operation,original.getObserverExits(0).getHeadRequestId());assertFalse(original.getObserverExits(0).hasAdd());
+        var committed=start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT);assertNotNull(committed.commit());var bytes=start.launchOriginal(budget());var original=com.game.proto.team.TeamLaunchOriginal.parseFrom(bytes);assertEquals(1,original.getObserverExitsCount());assertEquals(operation,original.getObserverExits(0).getHeadRequestId());assertFalse(original.getObserverExits(0).hasAdd());
         sql.read(budget(),c->{assertEquals(1,c.<Integer>one("SELECT cancelled FROM match_global_watch_request WHERE player_id=1",r->r.getInt(1)).intValue());assertEquals(5,c.<Integer>one("SELECT state FROM match_global_watching WHERE player_id=1",r->r.getInt(1)).intValue());return null;});
         sqlRun("UPDATE match_global_watch_head SET request_id=? WHERE player_id=1",UUID.randomUUID().toString());
-        assertNotNull(start.resumeLaunch(budget()));assertEquals(bytes,start.launchOriginal(budget()));assertNotNull(start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30).commit());assertEquals(bytes,start.launchOriginal(budget()));
+        assertNotNull(start.resumeLaunch(budget()));assertEquals(bytes,start.launchOriginal(budget()));assertNotNull(start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT).commit());assertEquals(bytes,start.launchOriginal(budget()));
     }
     @Test void 已活动观众原Add与固定实例RPC目标随首次launch原子保存()throws Exception{
         player(1);create(1,10);String operation=UUID.randomUUID().toString(),instance=UUID.randomUUID().toString();
         var add=com.game.proto.AddObserverRequest.newBuilder().setBattleId(77).setObserverPlayerId(1).setSpectatorOperationId(operation).setTargetInstanceId(instance).setAdmitBeforeMs(1).build();
         sqlRun("INSERT INTO match_global_formation VALUES(77,4,'127.0.0.1',20889,9,?)",instance);sqlRun("INSERT INTO match_global_watching VALUES(1,?,?,7,3,?)",operation,actor(1).getAccount(),add.toByteArray());sqlRun("INSERT INTO match_global_watch_head VALUES(1,?)",operation);sqlRun("INSERT INTO match_global_watch_request VALUES(1,?,?,7,0,?)",operation,actor(1).getAccount(),add.toByteArray());
-        var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30);
+        var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).build());var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());start.commitMatchLock(snap,1,UUID.randomUUID().toString(),List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT);
         var exit=com.game.proto.team.TeamLaunchOriginal.parseFrom(start.launchOriginal(budget())).getObserverExits(0);assertEquals(add,exit.getAdd());assertEquals(instance,exit.getInstanceId());assertEquals("127.0.0.1",exit.getRpcHost());assertEquals(20889,exit.getRpcPort());assertEquals(9,exit.getNodeId());assertEquals(actor(1).getAccount(),exit.getOwnerAccount());assertEquals(7,exit.getOwnerRevision());
     }
     @Test void 场景权威读取不依赖Redis旧投影_SQL原件缺失必须失败而非放行为无队()throws Exception{
@@ -206,7 +204,7 @@ class TeamSqlAuthorityTiDbTest {
         player(1);create(1,10);
         var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(3).build());
         var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        var locked=start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30);
+        var locked=start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT);
         assertNotNull(locked.commit());var bytes=start.launchOriginal(budget());var original=TeamLaunchOriginal.parseFrom(bytes);
         sqlRun("INSERT INTO match_global_queue_unit(unit_id,state,target_size,enqueued_ms,config_id,launch_original,team_id,battle_id) VALUES(?,1,?,?,?,?,10,0)",
                 "t:10:"+request.getRequestId(),3,original.getEnqueuedMs(),7,bytes.toByteArray());
@@ -239,11 +237,11 @@ class TeamSqlAuthorityTiDbTest {
         player(1);create(1,10);
         var request=id(StartTeamMatchRequest.newBuilder().setExpectedTeamId(10).setBattleConfigId(7).setTargetTeamSize(3).build());
         var start=bound(1,"StartTeamMatch",request);var snap=start.read(1,10,budget());String token=UUID.randomUUID().toString();
-        assertNotNull(start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,SessionLoader.NONE,budget(),Map.of(1L,1),30).commit());
+        assertNotNull(start.commitMatchLock(snap,1,token,List.of(1L),snap.nowMs()+30_000,budget(),Map.of(1L,1),30,RuleConfig.DEFAULT).commit());
         var bytes=start.launchOriginal(budget());var original=TeamLaunchOriginal.parseFrom(bytes);
         var requestNow=id(LeaveTeamRequest.newBuilder().setExpectedTeamId(10).build());assertNotEquals(request.getRequestId(),requestNow.getRequestId());
         var internal=bound(1,"LeaveTeam",requestNow);
-        assertEquals(EndMatchStop.DEADLINE,internal.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()).stop(),"没有SQL终局证明不能因不同当前请求解除原锁");
+        assertEquals(EndMatchStop.DEADLINE,internal.releaseMatchLockOnce(10,token,budget()).stop(),"没有SQL终局证明不能因不同当前请求解除原锁");
         assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
         sql.tx(budget(),c->{
             com.game.common.player.PlayerSessionAuthority.lock(c.connection(),1,actor(1).getAccount(),actor(1).getOwnerRevision(),3);
@@ -256,13 +254,17 @@ class TeamSqlAuthorityTiDbTest {
         sqlRun("UPDATE team_launch SET original_proto=? WHERE request_id=?",wrongActor.toByteArray(),request.getRequestId());
         sqlRun("UPDATE match_global_queue_unit SET launch_original=? WHERE unit_id=?",wrongActor.toByteArray(),"t:10:"+request.getRequestId());
         try{
-            assertThrows(RuntimeException.class,()->internal.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()));
+            assertThrows(RuntimeException.class,()->internal.releaseMatchLockOnce(10,token,budget()));
             assertEquals(token,store.read(1,10,budget()).record().getMatchLockToken());
         }finally{
             sqlRun("UPDATE team_launch SET original_proto=? WHERE request_id=?",bytes.toByteArray(),request.getRequestId());
             sqlRun("UPDATE match_global_queue_unit SET launch_original=? WHERE unit_id=?",bytes.toByteArray(),"t:10:"+request.getRequestId());
         }
-        assertNotNull(internal.releaseMatchLockOnce(10,token,SessionLoader.NONE,budget()).pinned().commit());
+        // 主动撤队：全队收到的是「退出匹配」并点名撤队的人，不是「开局失败」
+        sqlRun("UPDATE match_global_queue_unit SET end_reason=1,ended_by=1 WHERE unit_id=?","t:10:"+request.getRequestId());
+        var released=internal.releaseMatchLockOnce(10,token,budget()).pinned().commit();
+        assertEquals(TeamChangeReason.TEAM_CHANGE_REASON_MATCH_QUEUE_CANCELED,released.decision().reason());
+        assertEquals(1,released.decision().actor());assertNull(released.pushTip());
         assertTrue(store.read(1,10,budget()).record().getMatchLockToken().isEmpty());assertEquals(bytes,start.launchOriginal(budget()));
         sql.read(budget(),c->{
             assertEquals(1,c.<Integer>one("SELECT COUNT(*) FROM match_global_direct_intent WHERE cancelled=1 AND battle_id=0",r->r.getInt(1)).intValue());

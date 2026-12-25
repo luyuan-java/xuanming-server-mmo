@@ -128,6 +128,7 @@ public final class SceneLink {
      * 受理一帧；链路已死返回 0（调用方换新代次重试）。
      * 就绪链路的出站缓冲越过高水位（scene 长时间读不动）时判死这条链路（其上会话由 onLinkDown 关闭、scene 侧按断线写回），
      * 返回 0：宁可断链，也不让出站缓冲无限增长。
+     * 往已绑定的代次发、而链路未就绪又排不下时也返回 0（进场帧除外，它另有「没送到」的回报）：确定没有发出，调用方好当场回执。
      */
     long offer(NodeLinkFrame frame) {
         return offer(frame, true);
@@ -137,6 +138,7 @@ public final class SceneLink {
         boolean startConnect = false;
         boolean overWaterMark = false;
         boolean written = false;
+        boolean rejected = false;
         PlayerEnter overflowed = null;
         try { synchronized (this) {
             if (state == State.DEAD || newBinding && superseded) {
@@ -159,6 +161,7 @@ public final class SceneLink {
                     log.warn("scene 链路未就绪且排队已满，丢弃一帧 node={} gen={} type={}", nodeId, generation, frame.getBodyCase());
                     manager.metrics().linkDropped(LinkDrop.QUEUE_FULL, 1);
                     overflowed = frame.hasPlayerEnter() ? frame.getPlayerEnter() : null;
+                    rejected = !newBinding && overflowed == null;
                 }
             }
         } } catch (RuntimeException failure) {
@@ -180,7 +183,7 @@ public final class SceneLink {
         if (overflowed != null) {
             manager.listener().onEnterUndeliverable(nodeId, generation, overflowed);
         }
-        return generation;
+        return rejected ? 0 : generation;
     }
 
     /**

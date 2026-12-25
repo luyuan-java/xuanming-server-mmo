@@ -20,7 +20,7 @@ import org.slf4j.LoggerFactory;
 /**
  * 本地开局前按观战标记里的完整原 Add、固定端点与实例清退；每人最多 3 秒，取消正证明才按原串删槽。
  * 无证明、超时、未送达、原目录缺失不能冒充取消成功，标记保留供下次恢复；迟到取消不能摘新操作。
- * 新格式损坏/玩家身份错配保留并记 invalid_mark；无法通过当前 battle 账本的旧格式可按值清除。
+ * 带版本前缀的损坏原件/玩家身份错配保留并记 invalid_mark；不带版本前缀的脏值按值清除。
  *
  * <p>本地兼容链仍为尽力清退，不用异常阻断既有 gather；日志和指标明确未确认，不能据此声称观战/参战强事务互斥。
  * SQL 全球分支维持已有许可事务。开局成功后的公开逻辑保持 attempt 守护，失败只影响随机/列表可见性；
@@ -43,10 +43,15 @@ public final class SpectateGatherHooks implements GatherHooks {
     private final MatchMetrics metrics;
     private final long perMemberBudgetMs;
     private final long smallOpBudgetMs;
-    private volatile RankedSpectateIndex rankedIndex;
+    private RankedSpectateIndex rankedIndex;
+    private SpectateTierStore tiers;
+    private SpectateChatHub chat;
 
-    public SpectateGatherHooks withRankedIndex(RankedSpectateIndex rankedIndex) {
+    /** 接上观战大厅的展示数据（装配时调用一次；哪一样是 null 就不碰它）：高段排位索引、赛事局标记、观战交流室。 */
+    public SpectateGatherHooks withLobby(RankedSpectateIndex rankedIndex, SpectateTierStore tiers, SpectateChatHub chat) {
         this.rankedIndex = rankedIndex;
+        this.tiers = tiers;
+        this.chat = chat;
         return this;
     }
 
@@ -190,12 +195,41 @@ public final class SpectateGatherHooks implements GatherHooks {
                     Integer.toUnsignedString(placement.getAttempt()), battle);
             return;
         }
-        var idx = this.rankedIndex;
-        if (idx != null && placement.getRankedPeakRatingCenti() > 0L) {
-            idx.record(placement.getBattleId(), placement.getCreatedAtMs());
+        if (rankedIndex != null && placement.getRankedPeakRatingCenti() > 0L) {
+            rankedIndex.record(placement.getBattleId(), placement.getCreatedAtMs());
+        }
+        if (placement.getSpectateFeatured()) {
+            setFeatured(placement.getBattleId(), true);
         }
         log.info("[spectate] 战斗已登记可观战 battle_id={} node={} mode={} players={}", battle, Integer.toUnsignedString(placement.getBattleNodeId()),
                 Integer.toUnsignedString(placement.getMode()), placement.getPlayerNamesCount());
+    }
+
+    // ================================================================ 散场
+
+    @Override
+    public void onEnded(long battleId) {
+        // 分界取最大值 = 不论何时开的局都摘：打完的局当场离开列表与随机选场，落点一并删掉
+        store.evictAsync(List.of(new SpectateStore.Eviction.Stale(battleId, Long.MAX_VALUE)));
+        if (rankedIndex != null) {
+            rankedIndex.remove(battleId);
+        }
+        if (chat != null) {
+            chat.markEnded(battleId);
+        }
+        setFeatured(battleId, false);
+    }
+
+    /** 赛事局标记只影响列表里的次序：写不成只记日志。 */
+    private void setFeatured(long battleId, boolean featured) {
+        if (tiers == null) {
+            return;
+        }
+        try {
+            tiers.setFeatured(battleId, featured, Deadline.after(smallOpBudgetMs));
+        } catch (Deadline.DependencyException e) {
+            log.warn("[spectate] set featured={} failed battle_id={}: {}", featured, Long.toUnsignedString(battleId), e.toString());
+        }
     }
 
     /** 名单的日志写法（无符号十进制）。在 catch 里也会调：对空名单、空元素都不抛。 */

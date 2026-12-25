@@ -1,5 +1,6 @@
 package com.game.battle.engine;
 
+import com.game.proto.BattleRewardProfile;
 import com.game.table.BuffTable;
 import com.game.table.DungeonTable;
 import com.game.table.ItemTable;
@@ -19,9 +20,8 @@ import java.util.Optional;
  * <ul>
  *   <li>行查询查不到返回 {@link Optional#empty()}，引擎视为配置缺失；</li>
  *   <li>同一实例整局内返回的数据不变（快照语义），实现必须可从引擎所在线程安全调用；</li>
- *   <li>两个表达式方法必须确定：同参同值，不得使用任何随机源（规格 D4）。</li>
+ *   <li>三个表达式方法必须确定：同参同值，不得使用任何随机源（规格 D4）。</li>
  * </ul>
- * 基线的 {@code GetBuffBonusDamage} 没有调用方，不移植（规格 D8）。
  */
 public interface BattleData {
 
@@ -44,6 +44,9 @@ public interface BattleData {
     Optional<ItemTable> item(int itemTableId);
 
     default Optional<com.game.table.PetTable> pet(int petTableId) { return Optional.empty(); }
+
+    /** PVE 通用奖励档（{@code FindBattleReward(id, "")}）：先找本副本的，没有就用默认档；都没有返回空，PVE 局据此拒绝开局。 */
+    Optional<BattleRewardProfile> battleReward(int battleConfigId);
 
     /** 冷却时长毫秒（uint64，按无符号解释）；查不到返回 0（{@code GetCooldownDurationMs}）。 */
     long cooldownDurationMs(int cooldownTableId);
@@ -70,6 +73,9 @@ public interface BattleData {
      * schema 里第二个参数名叫 {@code health}，但引擎传的是已损失气血（基线 {@code engine.cpp:1125-1128}）。
      */
     double buffHealthRegeneration(int buffTableId, double level, double lostHealth);
+
+    /** buff 附加伤害公式 {@code Buff.bonus_damage}（{@code GetBuffBonusDamage}），只有「下一次普攻」类型读它。 */
+    double buffBonusDamage(int buffTableId);
 
     /** 返回当前赛季可被战前 3 Ban 选中的技能 ID 升序列表（{@code ban_pool_category ∈ [1..4]}，常驻 + 活跃赛季）。 */
     default List<Integer> banEligibleSkillIds(int activeSeasonId) {

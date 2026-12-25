@@ -3,13 +3,19 @@ package com.game.match.global;
 import com.game.api.DubboGroups;
 import com.game.api.RankAdminService;
 import com.game.api.rpc.NodeRpcClients;
+import com.game.common.deadline.Deadline;
 import com.game.common.token.NetworkProbes;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
+import com.game.discovery.sql.AuthorityJdbc;
+import com.game.match.feature.pb.MatchRankedSeasonRow;
 import com.game.match.global.pb.*;
+import com.game.match.ranked.RankedRollover;
+import com.game.match.ranked.RankedStore;
 import com.game.match.rating.RatingStore;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.rank.*;
+import com.game.table.RankErrorTip.rank_error;
 import com.google.protobuf.ByteString;
 import java.security.MessageDigest;
 import java.sql.*;
@@ -21,29 +27,43 @@ import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** 评级源的可靠投榜：业务事务保留完整批次，发送只从已提交游标顺发。 */
-public final class RatingRankOutbox implements RatingStore.CommitHook,AutoCloseable {
+/**
+ * 评分投榜：批次与评分同一个事务写下，后台按片从已确认的游标顺着往 game-rank 送。
+ *
+ * <p>一张榜是一个来源（{@code source_epoch}），来源按对局分 {@value #SOURCE_SHARDS} 片，入账只锁自己那一片，不同片的局互不等。
+ * 跨片的批次到榜先后不定，所以批次里是绝对分，每人带 {@code score_version}（本模式第几局），迟到的旧分盖不掉新分；
+ * 同分按 {@code achieved_ms} 排，它是分数最后一次变化的时刻，也与到达先后无关。
+ */
+public final class RatingRankOutbox implements RatingStore.CommitHook,RankedRollover.RankBoard,AutoCloseable {
     private static final Logger log=LoggerFactory.getLogger(RatingRankOutbox.class);
     private final java.util.concurrent.locks.ReentrantLock publication=new java.util.concurrent.locks.ReentrantLock();
     private volatile boolean quiesced;
-    private final DataSource source;
+    /** 片号在来源与批次的主键里，榜也按片记连续游标：上线以后不能改（同 mmorpg {@code rankSourceShards}）。 */
+    static final int SOURCE_SHARDS=64;
+    /** 一片一轮最多投几批。 */
+    private static final int SHARD_BATCHES=4;
+    /** 一轮的预算；剩不到 {@link #ROUND_RESERVE_MS} 就收手，下一轮接着投。 */
+    private static final long ROUND_BUDGET_MS=5_000;
+    private static final long ROUND_RESERVE_MS=1_000;
+    private static final int SEALED_TOP=100;
+    private final AuthorityJdbc jdbc;
     private final PbMysql db=new PbMysql();
     private final GlobalRankProperties config;
     private final NodeRpcClients<RankAdminService> calls;
     private final NodeRpcClients.Target target;
     private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("match-rank-outbox").daemon(true).factory());
-    private volatile com.game.match.ranked.RankedStore rankedStore;
+    private volatile RankedStore rankedStore;
     private volatile com.game.common.workshard.WorkShard.Membership workShard;
     private volatile com.game.common.workshard.LoopLiveness liveness;
     private volatile com.game.match.metrics.MatchMetrics metrics;
     public RatingRankOutbox(DataSource source,GlobalRankProperties config){
         if(config.secret().getBytes(java.nio.charset.StandardCharsets.UTF_8).length<32)throw new IllegalArgumentException("评级投榜必须注入 RANK_PRODUCER_SECRET_MATCH");
-        this.source=source;this.config=config;db.register(GlobalRankSourceRow.getDefaultInstance());db.register(GlobalRankOutboxRow.getDefaultInstance());
+        this.jdbc=new AuthorityJdbc(source);this.config=config;db.register(GlobalRankSourceRow.getDefaultInstance());db.register(GlobalRankOutboxRow.getDefaultInstance());
         target=new NodeRpcClients.Target(config.host(),config.port(),"");
         calls=new NodeRpcClients<>("game-match-rank-outbox",RankAdminService.class,DubboGroups.RANK,Duration.ofSeconds(3),"match-rank-connect");
     }
-    public RatingRankOutbox withRankedStore(com.game.match.ranked.RankedStore rankedStore){this.rankedStore=rankedStore;return this;}
-    /** 挂载全服 64 片 HRW 分工成员表（评级源按 source_epoch 分工、待摘榜发件箱按 player_id % 64 分片）。 */
+    public RatingRankOutbox withRankedStore(RankedStore rankedStore){this.rankedStore=rankedStore;return this;}
+    /** 挂载全服 64 片 HRW 分工成员表（来源逐片分工、待摘榜发件箱按 player_id % 64 分片）。 */
     public RatingRankOutbox withWorkShard(com.game.common.workshard.WorkShard.Membership membership){this.workShard=membership;return this;}
     /** 挂载循环活性跟踪器（每轮兜底 Throwable 防静默停摆，有意关闭时摘除序列）。 */
     public RatingRankOutbox withLiveness(com.game.common.workshard.LoopLiveness liveness){this.liveness=liveness;return this;}
@@ -57,11 +77,6 @@ public final class RatingRankOutbox implements RatingStore.CommitHook,AutoClosea
         if(!MessageDigest.isEqual(old.get().getPayloadDigest().toByteArray(),digest(event)))throw new SQLException("同对局重复评分内容不同");
         return true;
     }
-    /** R5 三个计分模式各有一条独立评分榜与来源代次（客户端契约 RankBoardType 1 / 2 / 3）。 */
-    public static final List<Integer> RATED_MODES = List.of(
-            com.game.match.support.MatchModes.ONE_V_ONE,
-            com.game.match.support.MatchModes.FIVE_V_FIVE,
-            com.game.match.support.MatchModes.PVP_TEAM);
 
     /** 计分模式 → 共享协议 RankBoardType 常量（不写裸数字；非计分模式直接拒绝）。 */
     public static int boardTypeForMode(int mode) {
@@ -73,27 +88,13 @@ public final class RatingRankOutbox implements RatingStore.CommitHook,AutoClosea
         };
     }
 
-    /** 计分模式 → 永久评级榜 source_epoch（1V1 沿用 1、5V5 为 2、PVP_TEAM 为 3；与赛季榜 >= 10000 隔离）。 */
+    /** 计分模式 → 永久评级榜 source_epoch，就是榜型号（1V1 为 1、5V5 为 2、PVP_TEAM 为 3；与赛季榜 >= 10000 隔离）。 */
     public static long modeSourceEpoch(int mode) {
         return Integer.toUnsignedLong(boardTypeForMode(mode));
     }
 
     /** 论剑排位赛季榜使用的独立 source_epoch 基址（与存量永久榜 1/2/3 隔离）。 */
     public static final long RANKED_SOURCE_EPOCH_BASE = 10_000L;
-
-    /** 账号注销待摘评级榜事务发件箱表（与评分/排位行同事务写入，投榜循环异步调 RemoveRankEntry 摘除并立墓碑）。 */
-    public static final String CREATE_RANK_REMOVAL_SQL =
-            "CREATE TABLE IF NOT EXISTS match_rank_removal ("
-                    + "source_epoch BIGINT UNSIGNED NOT NULL, "
-                    + "player_id BIGINT UNSIGNED NOT NULL, "
-                    + "created_ms BIGINT UNSIGNED NOT NULL, "
-                    + "PRIMARY KEY (source_epoch, player_id))";
-
-    public static void ensureRankRemovalTable(Connection c) throws SQLException {
-        try (Statement st = c.createStatement()) {
-            st.execute(CREATE_RANK_REMOVAL_SQL);
-        }
-    }
 
     /**
      * 在删角事务内（删除 match_rating 与 match_ranked_player_season 之前）登记待摘评级榜记录：
@@ -114,10 +115,6 @@ public final class RatingRankOutbox implements RatingStore.CommitHook,AutoClosea
                     }
                 }
             }
-        } catch (SQLException e) {
-            if (!isMissingTable(e)) {
-                throw e;
-            }
         }
         try (PreparedStatement ps = c.prepareStatement(
                 "SELECT season_id FROM match_ranked_player_season WHERE player_id=? ORDER BY season_id")) {
@@ -130,192 +127,216 @@ public final class RatingRankOutbox implements RatingStore.CommitHook,AutoClosea
                     }
                 }
             }
-        } catch (SQLException e) {
-            if (!isMissingTable(e)) {
-                throw e;
-            }
         }
         if (epochs.isEmpty()) {
             return 0;
         }
-        int queued = 0;
         try (PreparedStatement ps = c.prepareStatement(
-                "INSERT INTO match_rank_removal (source_epoch, player_id, created_ms) VALUES (?, ?, ?) "
-                        + "ON DUPLICATE KEY UPDATE created_ms = created_ms")) {
+                "INSERT INTO match_rank_removal (source_epoch, player_id, created_ms) VALUES "
+                        + String.join(",", Collections.nCopies(epochs.size(), "(?,?,?)"))
+                        + " ON DUPLICATE KEY UPDATE created_ms = created_ms")) {
+            int at = 0;
             for (long epoch : epochs) {
-                ps.setObject(1, PbMysql.uint64(epoch));
-                ps.setObject(2, PbMysql.uint64(playerId));
-                ps.setObject(3, PbMysql.uint64(nowMs));
-                ps.executeUpdate();
-                queued++;
+                ps.setObject(++at, PbMysql.uint64(epoch));
+                ps.setObject(++at, PbMysql.uint64(playerId));
+                ps.setObject(++at, PbMysql.uint64(nowMs));
             }
-        } catch (SQLException e) {
-            if (isMissingTable(e)) {
-                return 0;
-            }
-            throw e;
+            ps.executeUpdate();
         }
-        return queued;
-    }
-
-    private static boolean isMissingTable(SQLException e) {
-        String state = e.getSQLState();
-        return "42S02".equals(state) || "42102".equals(state);
+        return epochs.size();
     }
 
     public static long rankedSourceEpoch(int seasonId) {
         return RANKED_SOURCE_EPOCH_BASE + Integer.toUnsignedLong(seasonId);
     }
 
-    /** 用 ON DUPLICATE KEY UPDATE 无副作用补齐来源行，替代 INSERT IGNORE（MySQL 8.4/TiDB 更安全且兼容 H2）。 */
-    private static void ensureSourceRow(Connection c, long epoch) throws SQLException {
+    static int sourceShard(long battleId) {
+        return (int) Long.remainderUnsigned(battleId, SOURCE_SHARDS);
+    }
+
+    @Override public void append(Connection c,BattleResultEvent event,Map<Long,RankedStore.Score> next)throws SQLException{
+        enqueue(c, event, modeSourceEpoch(event.getMatchMode()), 1L, next);
+    }
+
+    /** 论剑投本季的榜，只投亮过段的：还没亮段的不上榜。 */
+    @Override public void appendRanked(Connection c,BattleResultEvent event,RankedStore.SeasonCommitResult commit)throws SQLException {
+        enqueue(c, event, rankedSourceEpoch(commit.seasonId()), commit.rankGeneration(), commit.qualified());
+    }
+
+    /** 给这一局所在的那一片接上一批，与评分同一个事务。没有人要上榜就不占游标。 */
+    private void enqueue(Connection c, BattleResultEvent event, long epoch, long generation, Map<Long, RankedStore.Score> scores) throws SQLException {
+        if (scores.isEmpty()) {
+            return;
+        }
+        GlobalRankSourceRow key = GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).setShard(sourceShard(event.getBattleId())).build();
+        // 锁不住不存在的行：先补上再锁
         try (PreparedStatement ps = c.prepareStatement(
-                "INSERT INTO match_global_rank_source (source_epoch, produced_cursor, committed_cursor, board_id, stopped) "
-                        + "VALUES (?, 0, 0, 0, 0) ON DUPLICATE KEY UPDATE source_epoch = source_epoch")) {
+                "INSERT INTO match_global_rank_source (source_epoch, shard, produced_cursor, committed_cursor, board_id, stopped) "
+                        + "VALUES (?, ?, 0, 0, 0, 0) ON DUPLICATE KEY UPDATE source_epoch = source_epoch")) {
             ps.setQueryTimeout(3);
             ps.setObject(1, PbMysql.uint64(epoch));
+            ps.setInt(2, key.getShard());
             ps.executeUpdate();
         }
-    }
-
-    @Override public void append(Connection c,BattleResultEvent event,Map<Long,Long> next,long stamp)throws SQLException{
-        append(c, event, next, Map.of(), stamp);
-    }
-
-    @Override public void append(Connection c,BattleResultEvent event,Map<Long,Long> next,Map<Long,Long> scoreVersions,long stamp)throws SQLException{
-        int mode = event.getMatchMode();
-        long epoch = modeSourceEpoch(mode);
-        var key=GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build();ensureSourceRow(c,epoch);
-        var guard=db.findOneByPkForUpdate(c,key).orElseThrow();
-        if(guard.getStopped()){
-            // 评级来源停写后：评分与入账标记照常提交，不写 outbox、不推进游标、不阻塞 Kafka 消费。
-            var m = this.metrics;
-            if (m != null) {
-                m.ratingUnpublished(mode);
-            }
-            log.info("[rating-outbox] rank source stopped; rating committed without rank outbox battle={} mode={} epoch={}",
-                    Long.toUnsignedString(event.getBattleId()), mode, epoch);
-            return;
-        }
-        long cursor=guard.getProducedCursor()+1;
-        var request=SubmitRankScoresRequest.newBuilder().setGeneration(1).setSourceEpoch(epoch).setSourceCursor(cursor)
-                .setRequestId(event.getBattleId()).setMode(RankSubmitMode.RANK_SUBMIT_SET);
-        next.keySet().stream().sorted(Long::compareUnsigned).forEach(player->{
-            RankScoreInput.Builder entry = RankScoreInput.newBuilder()
-                    .setEntityId(player).setScore(next.get(player)).setAchievedMs(stamp);
-            long version = scoreVersions == null ? 0L : scoreVersions.getOrDefault(player, 0L);
-            if (version > 0L) {
-                entry.setScoreVersion(version);
-            }
-            request.addEntries(entry);
-        });
-        db.insert(c,GlobalRankOutboxRow.newBuilder().setSourceEpoch(epoch).setSourceCursor(cursor).setRequestId(event.getBattleId())
-                .setEntries(ByteString.copyFrom(NetworkProbes.bytes(request.build()))).setPayloadDigest(ByteString.copyFrom(digest(event))).build());
-        db.updateByPk(c,guard.toBuilder().setProducedCursor(cursor).build());
-    }
-
-    /** 论剑排位赛季投榜：仅写入本季已亮段（qualified=true）玩家，未参赛回归号绝不上新季榜。 */
-    @Override public void appendRanked(Connection c,BattleResultEvent event,
-                                       com.game.match.ranked.RankedStore.SeasonCommitResult commit,long stamp)throws SQLException {
-        if (commit == null || commit.qualifiedScores().isEmpty()) {
-            return;
-        }
-        long epoch = rankedSourceEpoch(commit.seasonId());
-        var key = GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build();
-        ensureSourceRow(c, epoch);
-        var guard = db.findOneByPkForUpdate(c, key).orElseThrow();
-        if (guard.getStopped()) {
-            // 排位赛季榜来源停写后同样只记分不卡消费。
+        GlobalRankSourceRow shard = db.findOneByPkForUpdate(c, key).orElseThrow(() -> new SQLException("rank source row is missing"));
+        if (shard.getStopped()) {
+            // 封榜以后的局：评分与入账标记照常提交，只是不上榜；报错会让消费反复重试，把别的局一起卡住
             var m = this.metrics;
             if (m != null) {
                 m.ratingUnpublished(event.getMatchMode());
             }
-            log.info("[rating-outbox] ranked season source stopped; rating committed without outbox battle={} season={}",
-                    Long.toUnsignedString(event.getBattleId()), commit.seasonId());
+            log.info("[rank-outbox] the source is stopped, the rating is committed without a board entry battle={} epoch={}",
+                    Long.toUnsignedString(event.getBattleId()), epoch);
             return;
         }
-        long cursor = guard.getProducedCursor() + 1;
-        var request = SubmitRankScoresRequest.newBuilder()
-                .setGeneration(commit.rankGeneration())
-                .setSourceEpoch(epoch)
-                .setSourceCursor(cursor)
-                .setRequestId(event.getBattleId())
-                .setMode(RankSubmitMode.RANK_SUBMIT_SET);
-        commit.qualifiedScores().keySet().stream().sorted(Long::compareUnsigned).forEach(player ->
-                request.addEntries(RankScoreInput.newBuilder()
-                        .setEntityId(player)
-                        .setScore(commit.qualifiedScores().get(player))
-                        .setAchievedMs(stamp)));
-        db.insert(c, GlobalRankOutboxRow.newBuilder()
-                .setSourceEpoch(epoch)
-                .setSourceCursor(cursor)
-                .setRequestId(event.getBattleId())
-                .setEntries(ByteString.copyFrom(NetworkProbes.bytes(request.build())))
-                .setPayloadDigest(ByteString.copyFrom(digest(event)))
-                .build());
-        db.updateByPk(c, guard.toBuilder().setProducedCursor(cursor).build());
+        long cursor = shard.getProducedCursor() + 1;
+        var request = SubmitRankScoresRequest.newBuilder().setGeneration(generation).setSourceEpoch(epoch).setSourceShard(shard.getShard())
+                .setSourceCursor(cursor).setRequestId(event.getBattleId()).setMode(RankSubmitMode.RANK_SUBMIT_SET);
+        scores.entrySet().stream().sorted(Map.Entry.comparingByKey(Long::compareUnsigned)).forEach(entry -> request.addEntries(
+                RankScoreInput.newBuilder()
+                        .setEntityId(entry.getKey())
+                        .setScore(entry.getValue().ratingCenti())
+                        .setAchievedMs(entry.getValue().achievedMs())
+                        .setScoreVersion(entry.getValue().games())));
+        db.insert(c, GlobalRankOutboxRow.newBuilder().setSourceEpoch(epoch).setShard(shard.getShard()).setSourceCursor(cursor)
+                .setRequestId(event.getBattleId()).setEntries(ByteString.copyFrom(NetworkProbes.bytes(request.build())))
+                .setPayloadDigest(ByteString.copyFrom(digest(event))).build());
+        db.updateByPk(c, shard.toBuilder().setProducedCursor(cursor).build());
     }
-    public void start(){timer.scheduleWithFixedDelay(()->{
-        Runnable round = () -> {try{publish();}catch(Exception e){log.warn("评级投榜等待恢复，未推进源游标: {}",e.getClass().getSimpleName());}};
+
+    public void start(){if(!com.game.match.support.FleetLoops.runHere(liveness))return;timer.scheduleWithFixedDelay(()->{
+        Runnable round = () -> {try{publish();}catch(Exception e){log.warn("[rank-outbox] this round did not finish, undelivered batches keep their place: {}",e.toString());}};
         var live = this.liveness;
         if (live != null) { live.runGuarded(round); }
-        else { try { round.run(); } catch (Throwable panic) { log.error("评级投榜循环单轮异常（循环继续）", panic); } }
+        else { try { round.run(); } catch (Throwable panic) { log.error("[rank-outbox] a round panicked, the loop goes on", panic); } }
     },0,2,TimeUnit.SECONDS);}
     public void publish()throws Exception{if(quiesced||!publication.tryLock())return;try{publishOwned();}finally{publication.unlock();}}
-    private boolean ownsRankSource(long epoch) {
-        var m = this.workShard;
-        return m == null || m.owns("rank-source:" + Long.toUnsignedString(epoch));
-    }
-    private void publishOwned()throws Exception{
-        for (int mode : RATED_MODES) {
-            publishModeSource(mode);
-        }
-        publishPendingRankedSeasons();
-        publishPendingRankRemovals();
-    }
 
-    /** 按 R5 计分模式独立打开对应 RankBoardType（1/2/3）并顺序投递该模式 outbox 游标。 */
-    void publishModeSource(int mode) throws Exception {
-        long epoch = modeSourceEpoch(mode);
-        int boardType = boardTypeForMode(mode);
-        if (!ownsRankSource(epoch)) {
-            return;
-        }
-        GlobalRankSourceRow guard;
-        try(var c=source.getConnection()){guard=db.findOneByPk(c,GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build()).orElse(null);}
-        if(guard==null){return;}
-        long board=guard.getBoardId(),committed=guard.getCommittedCursor();
-        if(board==0){
-            var request=OpenRankGenerationRequest.newBuilder().setBoard(RankBoardKey.newBuilder().setBoardType(boardType).setScope(RankScope.RANK_SCOPE_GLOBAL)
-                    .setPeriod("all").setGeneration(1)).setProducer("match").setSourceEpoch(epoch).setRequestId(epoch).build();
-            var response=call(s->s.openRankGeneration(sign(RankAdminService.OPEN_METHOD,request)));
-            if(response.getErrorMessage().getId()!=0||response.getBoardId()==0)throw new IllegalStateException("评级榜代次打开被拒 mode=" + mode);
-            board=response.getBoardId();
-            mutate("UPDATE match_global_rank_source SET board_id=? WHERE source_epoch=? AND board_id=0",board,epoch);
-        }
-        for(int sent=0;sent<16&&committed<guard.getProducedCursor();sent++){
-            GlobalRankOutboxRow out;
-            try(var c=source.getConnection()){out=db.findOneByPk(c,GlobalRankOutboxRow.newBuilder().setSourceEpoch(epoch).setSourceCursor(committed+1).build()).orElseThrow();}
-            var request=SubmitRankScoresRequest.parseFrom(out.getEntries()).toBuilder().setBoardId(board).build();
-            var response=call(s->s.submitRankScores(sign(RankAdminService.SUBMIT_METHOD,request)));
-            if(response.getErrorMessage().getId()!=0||response.getCommittedCursor()!=request.getSourceCursor())throw new IllegalStateException("评级榜尚未确认连续游标 mode=" + mode);
-            mutate("UPDATE match_global_rank_source SET committed_cursor=? WHERE source_epoch=? AND committed_cursor=?",request.getSourceCursor(),epoch,committed);
-            committed=request.getSourceCursor();
-        }
-    }
-
-    /** 扫描 match_rank_removal 待摘榜行并向 game-rank 投递 RemoveRankEntry（摘除并立墓碑），成功后删发件箱行。 */
-    void publishPendingRankRemovals() throws Exception {
-        publishPendingRankRemovals(req -> {
-            try {
-                return call(s -> s.removeRankEntry(sign(RankAdminService.REMOVE_METHOD, req)));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+    /**
+     * 投一轮。积压多的片先投：预算不够时没轮到的片积压继续涨，下一轮就排到前面，不会有哪一片一直轮不到。
+     * 一片出错不挡别的片，投完再把头一个错误抛出去。
+     */
+    private void publishOwned() throws Exception {
+        Deadline budget = Deadline.after(ROUND_BUDGET_MS);
+        List<GlobalRankSourceRow> behind = jdbc.read(budget, s ->
+                db.findAll(s.connection(), GlobalRankSourceRow.class, "committed_cursor<produced_cursor"));
+        List<GlobalRankSourceRow> mine = behind.stream().filter(this::owns)
+                .sorted(Comparator.comparingLong(shard -> shard.getCommittedCursor() - shard.getProducedCursor())).toList();
+        Map<Long, Long> boards = new HashMap<>();
+        Exception failure = null;
+        for (GlobalRankSourceRow shard : mine) {
+            if (!left(budget)) {
+                break;
             }
-        });
+            long epoch = shard.getSourceEpoch();
+            try {
+                if (!boards.containsKey(epoch)) {
+                    boards.put(epoch, 0L); // 开不成的，这一轮不再问
+                    boards.put(epoch, bindBoard(epoch, budget));
+                }
+                if (boards.get(epoch) != 0L) {
+                    publishShard(boards.get(epoch), shard, budget);
+                }
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                failure = failure == null ? e : failure;
+            }
+        }
+        try {
+            if (left(budget)) {
+                publishPendingRankRemovals(this::sendRemoval);
+            }
+        } catch (Exception e) {
+            failure = failure == null ? e : failure;
+        }
+        if (failure != null) {
+            throw failure;
+        }
     }
 
-    /** 同上，允许测试注入 RemoveRankEntry 发送器而不依赖 Dubbo。按 player_id % 64 分片，分片条件置于 LIMIT 之前。 */
+    private boolean owns(GlobalRankSourceRow shard) {
+        var m = this.workShard;
+        return m == null || m.owns("rank-source:" + shard.getSourceEpoch() + ":" + shard.getShard());
+    }
+
+    private static boolean left(Deadline budget) {
+        return budget.remainingMillis() > ROUND_RESERVE_MS;
+    }
+
+    private static boolean isRankedSeason(long epoch) {
+        return epoch > RANKED_SOURCE_EPOCH_BASE;
+    }
+
+    /** 赛季来源对应的赛季行。读不到就是错误，不能当成永久榜去投。 */
+    private MatchRankedSeasonRow season(long epoch) throws SQLException {
+        var store = this.rankedStore;
+        if (store == null) {
+            throw new IllegalStateException("no ranked store is wired for rank source epoch " + epoch);
+        }
+        return store.findSeason((int) (epoch - RANKED_SOURCE_EPOCH_BASE))
+                .orElseThrow(() -> new IllegalStateException("ranked season row is missing for rank source epoch " + epoch));
+    }
+
+    /** 这个来源的榜。各片共用一张：别的片绑过就用它，都没有才向 game-rank 开；重复开回的是同一张。 */
+    private long bindBoard(long epoch, Deadline budget) throws Exception {
+        Long bound = jdbc.read(budget, s -> s.one("SELECT board_id FROM match_global_rank_source WHERE source_epoch=? AND board_id<>0 LIMIT 1",
+                row -> AuthorityJdbc.u64(row, 1), PbMysql.uint64(epoch)));
+        if (bound != null) {
+            return bound;
+        }
+        var key = RankBoardKey.newBuilder().setScope(RankScope.RANK_SCOPE_GLOBAL);
+        if (isRankedSeason(epoch)) {
+            MatchRankedSeasonRow season = season(epoch);
+            key.setBoardType(RankBoardType.RANK_BOARD_TYPE_MATCH_PVP_TEAM_VALUE).setPeriod(season.getSeasonKey()).setGeneration(season.getRankGeneration());
+        } else {
+            key.setBoardType((int) epoch).setPeriod("all").setGeneration(1);
+        }
+        var request = OpenRankGenerationRequest.newBuilder().setBoard(key).setProducer("match").setSourceEpoch(epoch).setRequestId(epoch).build();
+        var response = call(s -> s.openRankGeneration(sign(RankAdminService.OPEN_METHOD, request)));
+        if (response.getErrorMessage().getId() != 0 || response.getBoardId() == 0L) {
+            throw new IllegalStateException("rank refused to open the board of source epoch " + epoch + ": tip=" + response.getErrorMessage().getId());
+        }
+        jdbc.tx(budget, s -> s.update("UPDATE match_global_rank_source SET board_id=? WHERE source_epoch=? AND board_id=0",
+                PbMysql.uint64(response.getBoardId()), PbMysql.uint64(epoch)));
+        return response.getBoardId();
+    }
+
+    private void publishShard(long board, GlobalRankSourceRow shard, Deadline budget) throws Exception {
+        long committed = shard.getCommittedCursor();
+        for (int sent = 0; sent < SHARD_BATCHES && committed < shard.getProducedCursor() && left(budget); sent++) {
+            GlobalRankOutboxRow key = GlobalRankOutboxRow.newBuilder()
+                    .setSourceEpoch(shard.getSourceEpoch()).setShard(shard.getShard()).setSourceCursor(committed + 1).build();
+            GlobalRankOutboxRow batch = jdbc.read(budget, s -> db.findOneByPk(s.connection(), key)).orElseThrow(() -> new IllegalStateException(
+                    "rank outbox batch is missing: epoch=" + key.getSourceEpoch() + " shard=" + key.getShard() + " cursor=" + key.getSourceCursor()));
+            var request = SubmitRankScoresRequest.parseFrom(batch.getEntries()).toBuilder().setBoardId(board).build();
+            var response = call(s -> s.submitRankScores(sign(RankAdminService.SUBMIT_METHOD, request)));
+            long reached = response.getCommittedCursor();
+            // 上次投到了、没记下来的那几批，重投会被认出来，回的是榜上已经走到的游标
+            if (response.getErrorMessage().getId() != 0 || (reached != key.getSourceCursor() && !(response.getDuplicated() && reached > key.getSourceCursor()))) {
+                throw new IllegalStateException("rank did not confirm the batch: epoch=" + key.getSourceEpoch() + " shard=" + key.getShard()
+                        + " cursor=" + key.getSourceCursor() + " reached=" + reached + " tip=" + response.getErrorMessage().getId());
+            }
+            jdbc.tx(budget, s -> s.update("UPDATE match_global_rank_source SET committed_cursor=? WHERE source_epoch=? AND shard=? AND committed_cursor<?",
+                    reached, PbMysql.uint64(key.getSourceEpoch()), key.getShard(), reached));
+            committed = reached;
+        }
+    }
+
+    private RankAdminResponse sendRemoval(RemoveRankEntryRequest request) {
+        try {
+            return call(s -> s.removeRankEntry(sign(RankAdminService.REMOVE_METHOD, request)));
+        } catch (Exception e) {
+            throw new IllegalStateException("removing a deleted role from rank got no answer", e);
+        }
+    }
+
+    /**
+     * 把注销的人从榜上摘掉（game-rank 摘除并立墓碑），摘成才删待摘行。按 player_id % 64 分片，分片条件置于 LIMIT 之前；
+     * 一行出错不挡别的行。{@code sender} 可由测试注入，不依赖 Dubbo。
+     *
+     * @return 这一次办完了几行
+     */
     public int publishPendingRankRemovals(Function<RemoveRankEntryRequest, RankAdminResponse> sender) throws SQLException {
         var m = this.workShard;
         var filter = m == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
@@ -323,243 +344,107 @@ public final class RatingRankOutbox implements RatingStore.CommitHook,AutoClosea
         if (filter.isNone()) {
             return 0;
         }
-        String querySql = filter.isAll()
-                ? "SELECT source_epoch, player_id FROM match_rank_removal ORDER BY created_ms ASC, source_epoch ASC, player_id ASC LIMIT 16"
-                : "SELECT source_epoch, player_id FROM match_rank_removal WHERE " + filter.sql()
-                        + " ORDER BY created_ms ASC, source_epoch ASC, player_id ASC LIMIT 16";
-        List<long[]> rows = new ArrayList<>();
-        try (var c = source.getConnection();
-             var ps = c.prepareStatement(querySql)) {
-            ps.setQueryTimeout(3);
-            if (!filter.isAll()) {
-                for (int i = 0; i < filter.args().size(); i++) {
-                    ps.setObject(i + 1, filter.args().get(i));
-                }
-            }
-            try (var rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    rows.add(new long[]{
-                            Long.parseUnsignedLong(rs.getString(1)),
-                            Long.parseUnsignedLong(rs.getString(2))
-                    });
-                }
-            }
-        } catch (SQLException e) {
-            if (isMissingTable(e)) {
-                return 0;
-            }
-            throw e;
-        }
+        Deadline budget = Deadline.after(ROUND_BUDGET_MS);
+        List<long[]> rows = jdbc.read(budget, s -> s.list("SELECT source_epoch, player_id FROM match_rank_removal WHERE " + filter.sql()
+                        + " ORDER BY created_ms, source_epoch, player_id LIMIT 16",
+                row -> new long[]{AuthorityJdbc.u64(row, 1), AuthorityJdbc.u64(row, 2)}, filter.args().toArray()));
         int processed = 0;
+        RuntimeException failure = null;
         for (long[] row : rows) {
+            if (!left(budget)) {
+                break;
+            }
             long epoch = row[0];
             long playerId = row[1];
-            GlobalRankSourceRow guard;
-            try (var c = source.getConnection()) {
-                guard = db.findOneByPk(c, GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build()).orElse(null);
+            List<Long> boards = jdbc.read(budget, s -> s.list("SELECT board_id FROM match_global_rank_source WHERE source_epoch=?",
+                    source -> AuthorityJdbc.u64(source, 1), PbMysql.uint64(epoch)));
+            long board = boards.stream().filter(id -> id != 0L).findFirst().orElse(0L);
+            if (board == 0L && !boards.isEmpty()) {
+                continue; // 有批次还没投、榜也还没开：先等榜开出来，现在就算办完，迟到的批次会把他再投上去
             }
-            if (guard != null && guard.getBoardId() != 0L) {
-                long generation = 1L;
-                if (Long.compareUnsigned(epoch, RANKED_SOURCE_EPOCH_BASE) > 0 && rankedStore != null) {
-                    int seasonId = (int) (epoch - RANKED_SOURCE_EPOCH_BASE);
-                    var season = rankedStore.findSeason(seasonId).orElse(null);
-                    if (season != null && season.getRankGeneration() > 0L) {
-                        generation = season.getRankGeneration();
-                    }
+            try {
+                if (board != 0L) {
+                    remove(epoch, board, playerId, sender);
                 }
-                long reqId = deterministicRemovalRequestId(epoch, playerId);
-                RemoveRankEntryRequest req = RemoveRankEntryRequest.newBuilder()
-                        .setBoardId(guard.getBoardId())
-                        .setGeneration(generation)
-                        .setEntityId(playerId)
-                        .setRequestId(reqId)
-                        .build();
-                RankAdminResponse resp = sender.apply(req);
-                if (resp == null || resp.getErrorMessage().getId() != 0) {
-                    throw new IllegalStateException("评级榜摘除被拒 epoch=" + Long.toUnsignedString(epoch));
-                }
+                jdbc.tx(budget, s -> s.update("DELETE FROM match_rank_removal WHERE source_epoch=? AND player_id=?",
+                        PbMysql.uint64(epoch), PbMysql.uint64(playerId)));
+                processed++;
+            } catch (RuntimeException e) {
+                failure = failure == null ? e : failure;
             }
-            mutate("DELETE FROM match_rank_removal WHERE source_epoch=? AND player_id=?", epoch, playerId);
-            processed++;
+        }
+        if (failure != null) {
+            throw failure;
         }
         return processed;
+    }
+
+    private void remove(long epoch, long board, long playerId, Function<RemoveRankEntryRequest, RankAdminResponse> sender) throws SQLException {
+        RankAdminResponse response = sender.apply(RemoveRankEntryRequest.newBuilder()
+                .setBoardId(board)
+                .setGeneration(isRankedSeason(epoch) ? season(epoch).getRankGeneration() : 1L)
+                .setEntityId(playerId)
+                .setRequestId(deterministicRemovalRequestId(epoch, playerId))
+                .build());
+        int tip = response.getErrorMessage().getId();
+        // 封了的榜不再改动，没有的榜上也没有他：都不用再摘
+        if (tip != 0 && tip != rank_error.kRankGenerationClosed_VALUE && tip != rank_error.kRankBoardNotFound_VALUE) {
+            throw new IllegalStateException("rank refused to remove a deleted role: epoch=" + epoch + " tip=" + tip);
+        }
     }
 
     private static long deterministicRemovalRequestId(long epoch, long playerId) {
         long mixed = (epoch * 0x9E3779B97F4A7C15L) ^ Long.rotateLeft(playerId, 17) ^ 0x52454D4F5645L;
         return mixed == 0L ? 1L : mixed;
     }
-    /** 扫描所有未追平游标的排位赛季来源代次（source_epoch >= 10000）并按赛季投递至 game-rank。 */
-    private void publishPendingRankedSeasons()throws Exception{
-        var rs=rankedStore;
-        if(rs==null)return;
-        List<Long> epochs=new ArrayList<>();
-        try(var c=source.getConnection();
-            var ps=c.prepareStatement("SELECT source_epoch FROM match_global_rank_source WHERE source_epoch>=? AND committed_cursor<produced_cursor ORDER BY source_epoch LIMIT 16")){
-            ps.setQueryTimeout(3);
-            ps.setObject(1,PbMysql.uint64(RANKED_SOURCE_EPOCH_BASE));
-            try(var rows=ps.executeQuery()){
-                while(rows.next())epochs.add(Long.parseUnsignedLong(rows.getString(1)));
+
+    /** 还没有局的片也建出来再标停：不建，以后头一局会在那一片建出一条没停的来源行。各片游标之和从此不再变。 */
+    @Override public long stopRankedSeasonSource(int seasonId) throws SQLException {
+        Object epoch = PbMysql.uint64(rankedSourceEpoch(seasonId));
+        return jdbc.tx(Deadline.after(ROUND_BUDGET_MS), s -> {
+            List<Object> shards = new ArrayList<>(2 * SOURCE_SHARDS);
+            for (int shard = 0; shard < SOURCE_SHARDS; shard++) {
+                Collections.addAll(shards, epoch, shard);
             }
-        }
-        for(long epoch:epochs){
-            if(Long.compareUnsigned(epoch,RANKED_SOURCE_EPOCH_BASE)<=0)continue;
-            if(!ownsRankSource(epoch))continue;
-            int seasonId=(int)(epoch-RANKED_SOURCE_EPOCH_BASE);
-            var season=rs.findSeason(seasonId).orElse(null);
-            if(season==null)continue;
-            publishRankedSeason(seasonId,season.getSeasonKey(),season.getRankGeneration());
-        }
-    }
-    private void mutate(String sql,long...values)throws SQLException {
-        try(var c=source.getConnection()){
-            c.setAutoCommit(false);try{
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c,3,true);
-                try(var p=c.prepareStatement(sql)){p.setQueryTimeout(3);for(int i=0;i<values.length;i++)p.setObject(i+1,PbMysql.uint64(values[i]));p.executeUpdate();}c.commit();
-            }catch(SQLException|RuntimeException failure){try{c.rollback();}catch(SQLException rollback){failure.addSuppressed(rollback);}throw failure;}
-        }
-    }
-    /** 停止指定排位赛季的排行榜源写屏障并返回最终 produced_cursor。 */
-    public long stopRankedSeasonSource(int seasonId) throws SQLException {
-        long epoch = rankedSourceEpoch(seasonId);
-        try (var c = source.getConnection()) {
-            c.setAutoCommit(false);
-            try {
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c, 3, true);
-                var key = GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build();
-                ensureSourceRow(c, epoch);
-                var row = db.findOneByPkForUpdate(c, key).orElseThrow();
-                db.updateByPk(c, row.toBuilder().setStopped(true).build());
-                c.commit();
-                return row.getProducedCursor();
-            } catch (Exception e) {
-                c.rollback();
-                throw e;
-            }
-        }
+            s.update("INSERT INTO match_global_rank_source (source_epoch, shard, produced_cursor, committed_cursor, board_id, stopped) VALUES "
+                    + String.join(",", Collections.nCopies(SOURCE_SHARDS, "(?,?,0,0,0,1)")) + " ON DUPLICATE KEY UPDATE stopped=1", shards.toArray());
+            return s.one("SELECT SUM(produced_cursor) FROM match_global_rank_source WHERE source_epoch=?", row -> AuthorityJdbc.u64(row, 1), epoch);
+        });
     }
 
-    /** 推送指定论剑赛季的全部待发排位榜 outbox 批次（含首开赛季榜代次）。 */
-    public void publishRankedSeason(int seasonId, String seasonKey, long rankGeneration) throws Exception {
-        long epoch = rankedSourceEpoch(seasonId);
-        GlobalRankSourceRow guard;
-        try (var c = source.getConnection()) {
-            guard = db.findOneByPk(c, GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build()).orElse(null);
-        }
-        if (guard == null) {
-            return;
-        }
-        long board = guard.getBoardId(), committed = guard.getCommittedCursor();
-        if (board == 0) {
-            var request = OpenRankGenerationRequest.newBuilder()
-                    .setBoard(RankBoardKey.newBuilder()
-                            .setBoardType(RankBoardType.RANK_BOARD_TYPE_MATCH_PVP_TEAM_VALUE)
-                            .setScope(RankScope.RANK_SCOPE_GLOBAL)
-                            .setPeriod(seasonKey)
-                            .setGeneration(rankGeneration))
-                    .setProducer("match")
-                    .setSourceEpoch(epoch)
-                    .setRequestId(epoch)
-                    .build();
-            var response = call(s -> s.openRankGeneration(sign(RankAdminService.OPEN_METHOD, request)));
-            if (response.getErrorMessage().getId() != 0 || response.getBoardId() == 0) {
-                throw new IllegalStateException("排位赛季榜代次打开被拒 season=" + seasonId);
-            }
-            board = response.getBoardId();
-            mutate("UPDATE match_global_rank_source SET board_id=? WHERE source_epoch=? AND board_id=0", board, epoch);
-        }
-        for (int sent = 0; sent < 64 && committed < guard.getProducedCursor(); sent++) {
-            GlobalRankOutboxRow out;
-            try (var c = source.getConnection()) {
-                out = db.findOneByPk(c, GlobalRankOutboxRow.newBuilder()
-                        .setSourceEpoch(epoch).setSourceCursor(committed + 1).build()).orElseThrow();
-            }
-            var request = SubmitRankScoresRequest.parseFrom(out.getEntries()).toBuilder().setBoardId(board).build();
-            var response = call(s -> s.submitRankScores(sign(RankAdminService.SUBMIT_METHOD, request)));
-            if (response.getErrorMessage().getId() != 0 || response.getCommittedCursor() != request.getSourceCursor()) {
-                throw new IllegalStateException("排位赛季榜尚未确认连续游标 season=" + seasonId);
-            }
-            mutate("UPDATE match_global_rank_source SET committed_cursor=? WHERE source_epoch=? AND committed_cursor=?",
-                    request.getSourceCursor(), epoch, committed);
-            committed = request.getSourceCursor();
-        }
+    @Override public boolean rankedSeasonDrained(int seasonId) throws SQLException {
+        return jdbc.read(Deadline.after(ROUND_BUDGET_MS), s ->
+                s.count("SELECT COUNT(*) FROM match_global_rank_source WHERE source_epoch=? AND committed_cursor<produced_cursor",
+                        PbMysql.uint64(rankedSourceEpoch(seasonId)))) == 0L;
     }
 
-    /** 显式封榜指定排位赛季（先确保停源与全部 outbox 已确认）。 */
-    public FreezeRankGenerationResponse freezeRankedSeason(int seasonId, String seasonKey, long rankGeneration,
-                                                           FreezeRankGenerationRequest template) throws Exception {
-        long epoch = rankedSourceEpoch(seasonId);
-        publishRankedSeason(seasonId, seasonKey, rankGeneration);
-        GlobalRankSourceRow guard;
-        try (var c = source.getConnection()) {
-            guard = db.findOneByPk(c, GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build()).orElseThrow();
-        }
-        if (!guard.getStopped() || guard.getCommittedCursor() != guard.getProducedCursor() || template.getRequestId() == 0) {
-            throw new IllegalStateException("排位赛季榜源尚未停写或 outbox 未齐 season=" + seasonId);
-        }
-        var request = template.toBuilder()
-                .setBoardId(guard.getBoardId())
-                .setGeneration(rankGeneration)
+    @Override public void sealRankedSeason(MatchRankedSeasonRow season) throws Exception {
+        long epoch = rankedSourceEpoch(season.getSeasonId());
+        var request = FreezeRankGenerationRequest.newBuilder()
+                .setBoardId(bindBoard(epoch, Deadline.after(ROUND_BUDGET_MS)))
+                .setGeneration(season.getRankGeneration())
                 .setSourceEpoch(epoch)
-                .setExpectedSourceCursor(guard.getProducedCursor())
+                .setExpectedSourceCursor(season.getExpectedRankCursor())
+                .setTopN(SEALED_TOP)
+                .setRequestId(season.getSeasonId() * 1_000L + 1L)
                 .build();
-        return call(s -> s.freezeRankGeneration(sign(RankAdminService.FREEZE_METHOD, request)));
-    }
-
-    /** 停止默认 1V1 评级源（向后兼容）；按模式封榜请调 {@link #stopSource(int)} 或 {@link #stopAllSources()}。 */
-    public long stopSource()throws SQLException{
-        return stopSource(com.game.match.support.MatchModes.ONE_V_ONE);
-    }
-
-    /** R5 按计分模式停写该模式评级源，返回该模式最终游标（不计分模式直接拒绝）。 */
-    public long stopSource(int mode)throws SQLException{
-        long epoch = modeSourceEpoch(mode);
-        try(var c=source.getConnection()){
-            c.setAutoCommit(false);
-            try{com.game.common.player.PlayerRouteAuthority.requireMeta(c,3,true);var key=GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build();ensureSourceRow(c,epoch);
-                var row=db.findOneByPkForUpdate(c,key).orElseThrow();db.updateByPk(c,row.toBuilder().setStopped(true).build());c.commit();return row.getProducedCursor();}
-            catch(Exception e){c.rollback();throw e;}
+        int tip = call(s -> s.freezeRankGeneration(sign(RankAdminService.FREEZE_METHOD, request))).getErrorMessage().getId();
+        if (tip != 0 && tip != rank_error.kRankGenerationClosed_VALUE) {
+            throw new IllegalStateException("rank refused to seal the board of season " + season.getSeasonId() + ": tip=" + tip);
         }
     }
 
-    /** 逐个计分模式（1V1 / 5V5 / PVP_TEAM）全部停写，返回各模式最终游标。 */
-    public Map<Integer, Long> stopAllSources() throws SQLException {
-        Map<Integer, Long> cursors = new LinkedHashMap<>();
-        for (int mode : RATED_MODES) {
-            cursors.put(mode, stopSource(mode));
-        }
-        return cursors;
-    }
-
-    /** 显式封榜入口（默认 1V1）；按模式封榜请调 {@link #freeze(int, FreezeRankGenerationRequest)}。 */
-    public FreezeRankGenerationResponse freeze(FreezeRankGenerationRequest template)throws Exception{
-        return freeze(com.game.match.support.MatchModes.ONE_V_ONE, template);
-    }
-
-    /** R5 按计分模式显式封榜：只能提交 SQL 已停写且全部投递确认的代次。 */
-    public FreezeRankGenerationResponse freeze(int mode, FreezeRankGenerationRequest template)throws Exception{
-        long epoch = modeSourceEpoch(mode);
-        GlobalRankSourceRow guard;try(var c=source.getConnection()){guard=db.findOneByPk(c,GlobalRankSourceRow.newBuilder().setSourceEpoch(epoch).build()).orElseThrow();}
-        if(!guard.getStopped()||guard.getCommittedCursor()!=guard.getProducedCursor()||template.getRequestId()==0)
-            throw new IllegalStateException("评级源尚未完成停写屏障或 outbox 未齐 mode=" + mode);
-        var request=template.toBuilder().setBoardId(guard.getBoardId()).setGeneration(1).setSourceEpoch(epoch).setExpectedSourceCursor(guard.getProducedCursor()).build();
-        return call(s->s.freezeRankGeneration(sign(RankAdminService.FREEZE_METHOD,request)));
-    }
     private <T extends com.google.protobuf.Message>T sign(String method,T request){return ServiceCallSignatures.sign(method,request,"match",config.secret(),System.currentTimeMillis());}
     private <R>R call(Function<RankAdminService,CompletableFuture<R>> action)throws Exception{return calls.call(target,Duration.ofSeconds(3),action).get(3250,TimeUnit.MILLISECONDS);}
-    /** 必须先停源，再等完整连续ACK游标；未知发布不推进committed，也不关闭relay。 */
+
+    /**
+     * 维护停机：停掉循环、等在途的一轮回来。没投完的批次都在库里，下次开机接着投——等它们投完，排行榜服务一停这边就永远停不下来。
+     * 来源不标停：标了就是封榜，重新开机以后打的局再也上不了榜。
+     */
     public boolean stopAndReport(long timeoutNanos)throws Exception {
         long until=System.nanoTime()+Math.max(0,timeoutNanos);
         if(!publication.tryLock(Math.max(0,until-System.nanoTime()),TimeUnit.NANOSECONDS))return false;
-        try{
-            try(var c=source.getConnection()){
-                for (int mode : RATED_MODES) {
-                    var sourceRow=db.findOneByPk(c,GlobalRankSourceRow.newBuilder().setSourceEpoch(modeSourceEpoch(mode)).build()).orElse(null);
-                    if(sourceRow!=null&&(!sourceRow.getStopped()||sourceRow.getCommittedCursor()!=sourceRow.getProducedCursor()))return false;
-                }
-            }
-            quiesced=true;timer.shutdown();
-        }finally{publication.unlock();}
+        try{quiesced=true;timer.shutdown();}finally{publication.unlock();}
         if(!timer.awaitTermination(Math.max(0,until-System.nanoTime()),TimeUnit.NANOSECONDS))return false;
         calls.close();return true;
     }

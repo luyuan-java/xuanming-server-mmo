@@ -1,0 +1,180 @@
+# gate 与 battle 的客户端接入告警。指标与主仓同名（主仓 deploy/k8s/gate-connection-alerts.yaml、battle-connection-alerts.yaml），阈值相同，只有两条
+# *ConnectionsNearCapacity 主仓是 90%：那正是登录改分别的 gate、battle 不再接新对局的线，人数会停在线上，告警反而不响，所以提前到 80%。
+# Java 侧注册处：GateMetrics / BattleMetrics。上限与预算的配置键：game.gate.* / game.battle.*（见各自 application.yaml）。
+# 安装：kubectl apply -n observability -f deploy/k8s/connection-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: connection-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: gate.connections
+      interval: 30s
+      rules:
+        - alert: GateConnectionsNearCapacity
+          expr: |
+            max by (namespace, instance) (gate_connections_current / gate_connections_max) > 0.8
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的客户端连接数已超过上限的 80%"
+            description: "到 90% 时新登录的人会改分到别的 gate。其余 gate 也高就加台数或调大上限（同时核对文件描述符与内存限额）；只有这一台高，对照 gate_unauthenticated_connections 看是不是被不认证的连接占住。"
+        - alert: GateRejectingAtCapacity
+          expr: |
+            sum by (namespace, instance) (increase(gate_rejected_total{reason="capacity"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 因满员拒绝了 {{ $value | printf \"%.0f\" }} 条新连接（5 分钟）"
+            description: "未认证连接最多占预算那一份，所以满员多半是真实玩家满了，加台数。"
+        - alert: GateAcceptRateLimited
+          expr: |
+            sum by (namespace, instance) (increase(gate_rejected_total{reason="accept_rate"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 新建连接超过速率上限，拒绝了 {{ $value | printf \"%.0f\" }} 条（5 分钟）"
+            description: "gate_unauthenticated_connections 低、gate_handshake_duration_ms 正常 = 真实洪峰，调高速率上限；未认证连接多、gate_preauth_reaped_total 上涨 = 只建连不认证的流量，去上游处置来源。"
+        - alert: GateUnauthenticatedConnectionsHigh
+          expr: |
+            max by (namespace, instance) (gate_unauthenticated_connections / gate_preauth_early_drop_start) > 0.8
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的未认证连接接近早拒起点"
+            description: "有连接建连后不发验签请求、占着未认证名额。最老的会先让位（gate_preauth_evicted_total），已认证的不受影响；按日志里采样的来源地址去上游处置。"
+        - alert: GatePreauthBudgetRejecting
+          expr: |
+            sum by (namespace, instance) (increase(gate_rejected_total{reason=~"preauth_budget|preauth_early_drop"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 因未认证预算拒绝了 {{ $value | printf \"%.0f\" }} 条新连接（5 分钟）"
+            description: "gate_handshake_duration_ms 的 p99 正常 = 突发攻击，预算在按设计挡；p99 也变慢 = 进程自己卡顿或网络变差，被拒的多半是真实玩家，先处理卡顿。"
+        - alert: GateSourceRateLimited
+          expr: |
+            sum by (namespace, instance) (increase(gate_rejected_total{reason="source_rate"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 承压期间按来源前缀拒绝了 {{ $value | printf \"%.0f\" }} 条新连接（5 分钟）"
+            description: "某个来源前缀建连太快。运营商共享出口或网吧后面的大批真玩家同时重连也会碰到：握手耗时正常、前缀是已知出口时调高来源速率。"
+        - alert: GateSourceTableFull
+          expr: |
+            sum by (namespace, instance) (increase(gate_source_untracked_total[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的来源前缀表已满，{{ $value | printf \"%.0f\" }} 条连接没按来源限速就放行了"
+            description: "来源极分散，是分布式连接洪水的形状，去上游处置；全局速率闸与未认证预算照常生效。"
+        - alert: GatePreauthConnectionsReaped
+          expr: |
+            sum by (namespace, instance) (rate(gate_preauth_reaped_total[5m])) > 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 持续关闭超时未认证的连接"
+            description: "gate_handshake_duration_ms 的 p99 也在变慢 = 网络或进程卡顿让正常客户端来不及认证；正常 = 这些连接本来就不打算认证。"
+        - alert: GateHandshakeSlow
+          expr: |
+            histogram_quantile(0.99, sum by (namespace, instance, le) (rate(gate_handshake_duration_ms_bucket[5m]))) > 3000
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的握手 p99 为 {{ $value | printf \"%.0f\" }} 毫秒"
+            description: "验签是本地计算，耗时主要在客户端网络与进程排队。看处理器占用与垃圾回收停顿；多台同时变慢多半是入口的问题。"
+    - name: battle.connections
+      interval: 30s
+      rules:
+        - alert: BattleConnectionsNearCapacity
+          expr: |
+            max by (namespace, instance) (battle_connections_current / battle_connections_max) > 0.8
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的战斗直连数已超过上限的 80%"
+            description: "到 90% 时这一台不再接新对局，全部到线就谁也开不了局。其余 battle 也高就加台数或调大上限（同时核对文件描述符与内存限额）；只有这一台高，对照 battle_unauthenticated_connections 看是不是被不认证的连接占住。"
+        - alert: BattleRejectingAtCapacity
+          expr: |
+            sum by (namespace, instance) (increase(battle_rejected_total{reason="capacity"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 因满员拒绝了 {{ $value | printf \"%.0f\" }} 条新连接（5 分钟）"
+            description: "未认证连接最多占预算那一份，所以满员多半是真实玩家满了，加台数。"
+        - alert: BattleAcceptRateLimited
+          expr: |
+            sum by (namespace, instance) (increase(battle_rejected_total{reason="accept_rate"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 新建连接超过速率上限，拒绝了 {{ $value | printf \"%.0f\" }} 条（5 分钟）"
+            description: "battle_unauthenticated_connections 低、battle_handshake_duration_ms 正常 = 真实洪峰，调高速率上限；未认证连接多、battle_preauth_reaped_total 上涨 = 只建连不认证的流量，去上游处置来源。"
+        - alert: BattleUnauthenticatedConnectionsHigh
+          expr: |
+            max by (namespace, instance) (battle_unauthenticated_connections / battle_preauth_early_drop_start) > 0.8
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的未认证连接接近早拒起点"
+            description: "有连接建连后不发票据握手、占着未认证名额。最老的会先让位（battle_preauth_evicted_total），已认证的不受影响；按日志里采样的来源地址去上游处置。"
+        - alert: BattlePreauthBudgetRejecting
+          expr: |
+            sum by (namespace, instance) (increase(battle_rejected_total{reason=~"preauth_budget|preauth_early_drop"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 因未认证预算拒绝了 {{ $value | printf \"%.0f\" }} 条新连接（5 分钟）"
+            description: "battle_handshake_duration_ms 的 p99 正常 = 突发攻击，预算在按设计挡；p99 也变慢 = 进程自己卡顿或网络变差，被拒的多半是真实玩家，先处理卡顿。"
+        - alert: BattleSourceRateLimited
+          expr: |
+            sum by (namespace, instance) (increase(battle_rejected_total{reason="source_rate"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 承压期间按来源前缀拒绝了 {{ $value | printf \"%.0f\" }} 条新连接（5 分钟）"
+            description: "某个来源前缀建连太快。运营商共享出口或网吧后面的大批真玩家同时重连也会碰到：握手耗时正常、前缀是已知出口时调高来源速率。"
+        - alert: BattleSourceTableFull
+          expr: |
+            sum by (namespace, instance) (increase(battle_source_untracked_total[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的来源前缀表已满，{{ $value | printf \"%.0f\" }} 条连接没按来源限速就放行了"
+            description: "来源极分散，是分布式连接洪水的形状，去上游处置；全局速率闸与未认证预算照常生效。"
+        - alert: BattlePreauthConnectionsReaped
+          expr: |
+            sum by (namespace, instance) (rate(battle_preauth_reaped_total[5m])) > 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 持续关闭超时未认证的连接"
+            description: "battle_handshake_duration_ms 的 p99 也在变慢 = 网络或进程卡顿让正常客户端来不及认证；正常 = 这些连接本来就不打算认证。"
+        - alert: BattleHandshakeSlow
+          expr: |
+            histogram_quantile(0.99, sum by (namespace, instance, le) (rate(battle_handshake_duration_ms_bucket[5m]))) > 3000
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 的握手 p99 为 {{ $value | printf \"%.0f\" }} 毫秒"
+            description: "验签是本地计算，耗时主要在客户端网络与进程排队。看处理器占用与垃圾回收停顿；多台同时变慢多半是入口的问题。"

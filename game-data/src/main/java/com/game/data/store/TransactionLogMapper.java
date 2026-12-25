@@ -1,5 +1,6 @@
 package com.game.data.store;
 
+import com.game.audit.PaidTo;
 import com.game.data.txlog.TransactionLogRow;
 import java.util.List;
 import org.apache.ibatis.annotations.Delete;
@@ -69,12 +70,17 @@ public interface TransactionLogMapper {
      * 筛选查询（data-ops-spec §6.5 / §5.2 / §6.4）：给了的等值条件全部 AND；时间窗半开；游标之后；按（时间、流水号）升序取
      * {@code fetch} 行（调用方取 limit+1 判截断，不做 COUNT(*)）。走哪条索引由等值条件决定：玩家 → idx_txlog_from / idx_txlog_to；
      * uuid → idx_txlog_uuid；kind + 配置号 → idx_txlog_item；kind + 币种 → idx_txlog_currency；都没有 → idx_txlog_time。
+     * 每条索引在时间前都有分桶号，所以每个桶按序各取 {@code fetch} 行再归并；写成一条 {@code shard IN (…)} 就没有现成的顺序可用，
+     * 每翻一页都要把整个时间窗读完再排。
      * 游标条件写成 {@code time_ms >= t AND (time_ms > t OR tx_id > x)}：前半是可走索引的范围条件。
      */
     @Select("""
             <script>
-            SELECT * FROM transaction_log
+            SELECT * FROM (
+            <foreach collection="q.shards" item="shard" separator=" UNION ALL ">
+            (SELECT * FROM transaction_log
             <where>
+              shard = #{shard}
               <if test="q.fromPlayer != null">AND from_player = #{q.fromPlayer,""" + U64 + """
             }</if>
               <if test="q.toPlayer != null">AND to_player = #{q.toPlayer,""" + U64 + """
@@ -88,6 +94,8 @@ public interface TransactionLogMapper {
               <if test="q.currencyType != null">AND currency_type = #{q.currencyType,""" + U32 + """
             }</if>
               <if test="q.acquisitionsOnly">AND to_player &lt;&gt; 0 AND (kind &lt;&gt; 1 OR currency_delta &gt; 0)</if>
+              <if test="q.paidToOthers">AND extra LIKE '%""" + PaidTo.MARKER + """
+            %'</if>
               <if test="q.reasons != null and !q.reasons.isEmpty()">
                 AND reason IN <foreach collection="q.reasons" item="r" open="(" separator="," close=")">#{r}</foreach>
               </if>
@@ -97,7 +105,9 @@ public interface TransactionLogMapper {
             })
               </if>
             </where>
-            ORDER BY time_ms, tx_id LIMIT #{q.fetch}
+            ORDER BY time_ms, tx_id LIMIT #{q.fetch})
+            </foreach>
+            ) picked ORDER BY time_ms, tx_id LIMIT #{q.fetch}
             </script>""")
     @Results(id = "transactionLog", value = {
             @Result(column = "tx_id", property = "txId", typeHandler = UnsignedLongTypeHandler.class),
@@ -119,11 +129,11 @@ public interface TransactionLogMapper {
     @Select("SELECT COUNT(*) FROM transaction_log WHERE tx_id = #{txId," + U64 + "}")
     int countById(@Param("txId") long txId);
 
-    /** 删一批早于 {@code before} 的流水（保留期清理）。 */
-    @Delete("DELETE FROM transaction_log WHERE time_ms < #{before} LIMIT #{limit}")
-    int deleteOlderThan(@Param("before") long before, @Param("limit") int limit);
-
-    /** 按分桶删一批早于 {@code before} 的流水（走 idx_txlog_time(shard, time_ms)，多副本分桶互斥清理）。 */
+    /** 保留期清理：删一个桶里早于 {@code before} 的一批流水（走 idx_txlog_time(shard, time_ms)，多副本分桶互斥清理）。 */
     @Delete("DELETE FROM transaction_log WHERE shard = #{shard} AND time_ms < #{before} LIMIT #{limit}")
     int deleteOlderThanInShard(@Param("shard") int shard, @Param("before") long before, @Param("limit") int limit);
+
+    /** 一个桶里还留着的最老一条过期流水的时刻（条件与上面的删除相同，一次索引定位）；没有为 null。 */
+    @Select("SELECT time_ms FROM transaction_log WHERE shard = #{shard} AND time_ms < #{before} ORDER BY time_ms LIMIT 1")
+    Long oldestExpiredInShard(@Param("shard") int shard, @Param("before") long before);
 }

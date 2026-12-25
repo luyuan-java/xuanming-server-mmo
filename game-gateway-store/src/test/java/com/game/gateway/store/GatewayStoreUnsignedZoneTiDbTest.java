@@ -22,7 +22,7 @@ class GatewayStoreUnsignedZoneTiDbTest {
         org.junit.jupiter.api.Assumptions.assumeTrue(root != null && !root.isBlank(), "未配置真实fixture：game.it.authority.jdbc");
         List<Integer> ids = List.of(Integer.MAX_VALUE, Integer.MIN_VALUE, -1);
         var options = AuthoritySqlFixture.Options.fromEnvironment(root, System.getProperty("game.it.mysql.user", "root"),
-                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""), "jgw_u32", false, ids);
+                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""), "jgw_u32", false);
         try (var lease = AuthoritySqlFixture.beginUnpublishedWithPlayerBaseSchema(options)) {
             lease.withSchema((schema, principal, database) -> {
                 new ResourceDatabasePopulator(new ClassPathResource("db/game-gateway-schema.sql")).populate(schema);
@@ -39,7 +39,7 @@ class GatewayStoreUnsignedZoneTiDbTest {
                 var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
                 tx.setTimeout(3);
                 AtomicLong clock = new AtomicLong(1_800_000_000_000L);
-                var store = new GatewayStore(mapper, tx, clock::get, source);
+                var store = new GatewayStore(mapper, tx, clock::get);
                 var jdbc = new JdbcTemplate(source);
                 jdbc.setQueryTimeout(3);
                 for (int bits : ids) {

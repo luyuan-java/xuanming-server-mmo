@@ -7,7 +7,7 @@ package com.game.team.rules;
  *
  * @param kind         操作种类
  * @param caller       调用者（只取自会话）
- * @param callerTeamId 调用者索引当前指向的队伍（S_READ 的 tidNow；0 = 无队）。由存储层从同一次读填入（{@link #withCallerTeamId}），
+ * @param callerTeamId 调用者当前所在的队伍（0 = 无队）。由存储层从同一次读填入（{@link #withCallerTeamId}），
  *                     调用方不填（基线 store.go:217）
  * @param callerZone   CREATE：建队者 home zone（即队伍 zone）；APPLY：申请人 home zone
  * @param target       HANDLE_APPLICATION：申请人；INVITE / KICK / TRANSFER_LEADER：目标玩家
@@ -97,7 +97,13 @@ public record Op(OpKind kind, long caller, long callerTeamId, int callerZone, lo
         return new Op(OpKind.RECALL_MEMBERS, caller, 0, 0, 0, 0, 0, false, 0, 0, 0, 0);
     }
 
-    /** 返回填好 {@code callerTeamId} 的副本（存储层在每轮 S_READ 之后调用）。 */
+    /** 返回换成库里原始归属区的副本：记录只写原始区，合服不改写它（SQL 存储锁住角色行之后调用；服务层预读给的是最终区）。 */
+    public Op withHomeZones(int callerZone, int targetZone) {
+        return new Op(kind, caller, callerTeamId, callerZone, target, targetZone, newTeamId, accept,
+                rankedCharacterPresetId, rankedPetPresetId, rankedRuleVersion, followFormation);
+    }
+
+    /** 返回填好 {@code callerTeamId} 的副本（存储层在每轮读之后调用）。 */
     public Op withCallerTeamId(long callerTeamId) {
         return new Op(kind, caller, callerTeamId, callerZone, target, targetZone, newTeamId, accept,
                 rankedCharacterPresetId, rankedPetPresetId, rankedRuleVersion, followFormation);

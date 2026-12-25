@@ -22,10 +22,6 @@ class TeamMatchLockRulesTest {
         TeamRecord rec = newRecord(1, 2, 3).toBuilder().setLeaderId(2).build();
         assertThat(TeamRules.matchRoster(rec)).as("队长在前，其余按 join_seq").containsExactly(2L, 1L, 3L);
 
-        assertThat(TeamRules.checkMatchTeamSize(rec, 0)).isEqualTo(TeamTips.DUNGEON_NOT_OPEN);
-        assertThat(TeamRules.checkMatchTeamSize(rec, 2)).isEqualTo(TeamTips.SIZE_EXCEEDED);
-        assertThat(TeamRules.checkMatchTeamSize(rec, 3)).isZero();
-        assertThat(TeamRules.checkMatchTeamSize(rec, 5)).as("人数少于上限允许开战（J-5）").isZero();
         assertThat(TeamRules.checkMatchStart(rec, 1, NOW)).isEqualTo(TeamTips.NOT_LEADER);
         assertThat(TeamRules.checkMatchStart(rec, 2, NOW)).isZero();
 
@@ -58,13 +54,6 @@ class TeamMatchLockRulesTest {
         assertThat(failed.kept()).containsExactlyInAnyOrder(1L, 2L, 3L);
         assertThat(TeamRules.releaseMatchLock(locked, "tok", true, NOW + 1, null).reason())
                 .isEqualTo(TeamChangeReason.TEAM_CHANGE_REASON_MATCH_ENDED);
-
-        // 锁期间 {-2} 修复移出成员：锁内名单同步去掉他，保持 roster == members
-        Decision fix = TeamRules.repairRemoveMember(locked, 3, NOW + 1, null);
-        assertThat(fix.changed()).isTrue();
-        assertThat(fix.record().getMatchLockRosterList()).containsExactly(2L, 1L);
-        assertThat(fix.record().getMatchLockRosterList())
-                .containsExactlyInAnyOrderElementsOf(TeamRules.memberIds(fix.record()));
     }
 
     // ---- Java 增项：§2.6 列出、基线测试没覆盖的分支 ----

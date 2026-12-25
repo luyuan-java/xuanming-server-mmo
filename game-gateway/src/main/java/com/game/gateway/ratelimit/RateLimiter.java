@@ -21,7 +21,7 @@ import org.slf4j.LoggerFactory;
  *   <li>区令牌桶（全部 gateway 共享）空 → 排队（retry_after = 补到一个令牌要等的毫秒）；这时 IP 令牌退回；</li>
  *   <li>同一身份（账号 / 三方令牌）同一 IP 的冷却（按端点分开：login / assign）→ 429 {@code ACCOUNT_COOLDOWN}。</li>
  * </ol>
- * 两个桶在存储里一次原子地判（{@link RateLimitStore#admit}）。Redis 出错放行（fail-open，同基线：限流是保护手段，不能因为它不可用
+ * 两个桶在存储里依次判（{@link RateLimitStore#admit}）。Redis 出错放行（fail-open，同基线：限流是保护手段，不能因为它不可用
  * 把全服挡在门外），之后 {@link #FAIL_OPEN_HOLD} 内直接放行、不再碰 Redis，到期只放一个请求去探（半开）。
  *
  * <p>与基线不同：① 冷却放在 Redis（SET NX PX），多副本下仍是一个窗口——基线是进程内的，N 个副本等于 N 倍窗口；
@@ -71,10 +71,6 @@ public final class RateLimiter {
         this.wave = new WaveSchedule(settings.wave());
         this.nowMs = nowMs;
         this.randomBelow = randomBelow;
-    }
-
-    public boolean enabled() {
-        return settings.enabled();
     }
 
     /**

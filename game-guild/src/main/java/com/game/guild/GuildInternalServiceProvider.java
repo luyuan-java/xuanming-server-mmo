@@ -1,5 +1,6 @@
 package com.game.guild;
 
+import com.game.api.CallerDeadline;
 import com.game.api.DubboGroups;
 import com.game.api.GuildInternalService;
 import com.game.api.proto.ListAppliedAssetOpsSinceRequest;
@@ -12,12 +13,13 @@ import com.game.guild.push.GuildPushes;
 import com.game.guild.rank.GuildRanks;
 import com.game.guild.service.GuildInternalQueries;
 import com.game.guild.store.GuildStore;
+import com.game.guild.store.GuildStore.DeletionOutcome;
+import com.game.proto.SyncDomain;
 import com.game.proto.guild.GuildChangeKind;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.dubbo.config.annotation.DubboService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 
@@ -28,7 +30,8 @@ import org.springframework.beans.factory.annotation.Qualifier;
 @DubboService(group = DubboGroups.GUILD)
 public class GuildInternalServiceProvider implements GuildInternalService {
 
-    private static final Logger log = LoggerFactory.getLogger(GuildInternalServiceProvider.class);
+    /** 注销收尾一批的预算：调用方 3 秒超时，要先于它给出结论。 */
+    private static final long PURGE_BUDGET_MS = 2_500;
 
     private final GuildInternalQueries queries;
     private final GuildStore store;
@@ -37,10 +40,6 @@ public class GuildInternalServiceProvider implements GuildInternalService {
     private final GuildPushes pushes;
     private final Executor executor;
     private final long budgetMs;
-
-    public GuildInternalServiceProvider(GuildInternalQueries queries) {
-        this(queries, null, null, null, null, null, 5_000L);
-    }
 
     @Autowired
     public GuildInternalServiceProvider(GuildInternalQueries queries, GuildStore store,
@@ -58,7 +57,7 @@ public class GuildInternalServiceProvider implements GuildInternalService {
         this.ranks = ranks;
         this.pushes = pushes;
         this.executor = executor;
-        this.budgetMs = budgetMs;
+        this.budgetMs = Math.min(budgetMs, PURGE_BUDGET_MS);
     }
 
     @Override
@@ -66,67 +65,37 @@ public class GuildInternalServiceProvider implements GuildInternalService {
         return queries.listAppliedAssetOpsSince(request);
     }
 
+    /** 清不下去（角色还在、SQL 出错、超时、池满）一律以异常完成：回 false 会被调用方当成「有进展」一直重调。 */
     @Override
     public CompletableFuture<Boolean> purgeRemovedRole(long playerId) {
-        if (playerId == 0L) {
-            return CompletableFuture.completedFuture(true);
-        }
-        if (store == null) {
-            return CompletableFuture.completedFuture(false);
-        }
-        CompletableFuture<Boolean> future = new CompletableFuture<>();
-        Executor exec = executor != null ? executor : Runnable::run;
+        Deadline deadline = Deadline.within(budgetMs, CallerDeadline.fromRpcContext());
         try {
-            exec.execute(() -> {
-                try {
-                    Deadline deadline = Deadline.after(Math.max(budgetMs, 5_000L));
-                    GuildStore.DeletionOutcome res = store.purgeDeletedPlayer(playerId, System.currentTimeMillis(), deadline);
-                    finishAfterCommit(playerId, res, deadline);
-                    future.complete(true);
-                } catch (RuntimeException e) {
-                    log.error("[guild] purgeRemovedRole failed player={} err={}",
-                            Long.toUnsignedString(playerId), e.toString());
-                    future.complete(false);
+            return CompletableFuture.supplyAsync(() -> {
+                DeletionOutcome batch = store.purgeDeletedPlayer(playerId, System.currentTimeMillis(), deadline);
+                if (batch.guildId() != 0L) {
+                    finishLeaving(playerId, batch, deadline);
                 }
-            });
-        } catch (RuntimeException e) {
-            log.error("[guild] purgeRemovedRole dispatch rejected player={}", Long.toUnsignedString(playerId));
-            future.complete(false);
+                return !batch.more();
+            }, executor);
+        } catch (RejectedExecutionException full) {
+            return CompletableFuture.failedFuture(full);
         }
-        return future;
     }
 
-    private void finishAfterCommit(long playerId, GuildStore.DeletionOutcome res, Deadline deadline) {
-        if (res.guildId() == 0L) {
+    /** 离帮那一批提交之后的动作，都不抛；丢了缓存等 TTL、榜等重建、留下的人等下一次变更。被删的人不会再登录，不在收件人里。 */
+    private void finishLeaving(long playerId, DeletionOutcome left, Deadline deadline) {
+        invalidator.afterCommit(InvalidationOp.ROLE_PURGE, left.guildId(), deadline, playerId);
+        if (left.kind() == DeletionOutcome.Kind.DISBANDED) {
+            ranks.disbandTombstone(left.guildId(), left.zoneId(), System.currentTimeMillis(), deadline);
             return;
         }
-        if (invalidator != null) {
-            InvalidationOp op = switch (res.kind()) {
-                case DISBANDED -> InvalidationOp.DISBAND;
-                case LEADER_TRANSFERRED -> InvalidationOp.TRANSFER;
-                default -> InvalidationOp.LEAVE;
-            };
-            invalidator.afterCommit(op, res.guildId(), deadline, playerId);
-        }
-        if (res.kind() == GuildStore.DeletionOutcome.Kind.DISBANDED) {
-            if (ranks != null) {
-                try {
-                    ranks.disbandTombstone(res.guildId(), res.zoneId(), System.currentTimeMillis(), deadline);
-                } catch (RuntimeException e) {
-                    log.error("[guild] role purge remove disbanded guild from rank failed guild={} zone={}: {}",
-                            Long.toUnsignedString(res.guildId()), Integer.toUnsignedString(res.zoneId()), e.toString());
-                }
-            }
-            return;
-        }
-        if (pushes != null && !res.remainingMembers().isEmpty()) {
-            if (res.kind() == GuildStore.DeletionOutcome.Kind.LEADER_TRANSFERRED && res.newLeaderId() != 0L) {
-                pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_LEADER_TRANSFERRED,
-                        res.guildId(), playerId, res.newLeaderId(), res.remainingMembers());
-            } else if (res.kind() == GuildStore.DeletionOutcome.Kind.REMOVED) {
-                pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_MEMBER_LEFT,
-                        res.guildId(), playerId, playerId, res.remainingMembers());
-            }
+        pushes.bumpDigest(left.remainingMembers(), SyncDomain.SYNC_DOMAIN_GUILD);
+        if (left.kind() == DeletionOutcome.Kind.LEADER_TRANSFERRED) {
+            pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_LEADER_TRANSFERRED,
+                    left.guildId(), playerId, left.newLeaderId(), left.remainingMembers());
+        } else {
+            pushes.notify(GuildChangeKind.GUILD_CHANGE_KIND_MEMBER_LEFT,
+                    left.guildId(), playerId, playerId, left.remainingMembers());
         }
     }
 }

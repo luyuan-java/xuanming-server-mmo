@@ -64,6 +64,8 @@ public final class PlayerInboxRuntime {
         long nextCheckMs;
         int failStreak;
         DeferReason deferReason = DeferReason.NONE;
+        /** 执行器上次延后带的提示码，只在 deferReason = EXECUTOR_DEFER 时有意义：腾出格子只唤醒「背包放不下」的域。 */
+        int executorDeferTip;
         long lastFetchMs;
         long nextAckMs;
         int ackFailStreak;
@@ -71,6 +73,8 @@ public final class PlayerInboxRuntime {
         boolean durableMismatchReported;
         boolean halted;
         HaltReason haltReason = HaltReason.NONE;
+        /** 停用期间下一次补打日志的时刻（单调毫秒）。 */
+        long nextHaltRelogMs;
         /** 下一次在线有界兜底的时刻（单调毫秒；0 = 关闭）。 */
         long nextPeriodicMs;
 
@@ -96,14 +100,6 @@ public final class PlayerInboxRuntime {
 
         public DeferReason deferReason() {
             return deferReason;
-        }
-
-        public List<InboxDecisionState> ackQueue() {
-            return List.copyOf(ackQueue);
-        }
-
-        public int pendingCount() {
-            return pendingItems.size();
         }
 
         public long nextCheckMs() {

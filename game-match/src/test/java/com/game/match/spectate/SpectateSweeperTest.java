@@ -41,7 +41,7 @@ import org.springframework.context.Lifecycle;
 class SpectateSweeperTest {
 
     private static final long T0 = ManualRedisClock.DEFAULT_START_MS;
-    private static final long STALE_MS = 360_000;
+    private static final long STALE_MS = 3_780_000;
     private static final Duration INTERVAL = Duration.ofMillis(5);
     private static final Duration STOP_TIMEOUT = Duration.ofSeconds(5);
 
@@ -197,6 +197,7 @@ class SpectateSweeperTest {
 
         assertThatCode(() -> sweeper.runRoundSafely()).as("RuntimeException").doesNotThrowAnyException();
         assertThatCode(() -> sweeper.runRoundSafely()).as("Error").doesNotThrowAnyException();
+        assertThat(sweeper.liveness().panicCount()).as("两轮都不算跑完").isEqualTo(2);
         sweeper.runRoundSafely();
 
         assertThat(store.watchable()).as("第三轮照常").isEmpty();

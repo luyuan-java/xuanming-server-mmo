@@ -53,7 +53,8 @@ final class GuildRenameTest {
                     @Override public java.util.OptionalInt officerCap(int level) { return java.util.OptionalInt.of(GuildServiceFixture.MAX_OFFICERS); }
                     @Override public java.util.OptionalInt initialMaxMembers() { return f.initialMaxMembers; }
                     @Override public com.game.guild.rules.GuildTableRules.LevelDisplay levelDisplay(int level) { return f.levelDisplay; }
-                }, () -> GuildServiceFixture.NOW, guard);
+                }, () -> GuildServiceFixture.NOW, guard, feudId -> {
+                });
     }
 
     @Test

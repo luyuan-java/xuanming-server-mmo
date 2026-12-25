@@ -114,19 +114,19 @@ class InMemorySpectateStoreTest extends SpectateStoreContract {
     // ================================================================ 只有替身才有的：手拨时钟
 
     @Test
-    void 标记的TTL恰好360秒_到点读不到_重放不刷新TTL() {
+    void 标记的TTL恰好3780秒_到点读不到_重放不刷新TTL() {
         String value = mark(77);
         store.acquire(1001, value, d());
-        assertThat(store.markTtlMs(1001)).isEqualTo(360_000);
+        assertThat(store.markTtlMs(1001)).isEqualTo(3_780_000);
 
         clock.advanceSeconds(100);
         assertThat(store.acquire(1001, value, d())).isEqualTo(Acquire.OK);
-        assertThat(store.markTtlMs(1001)).as("同值重放不是续期：还剩 260 s").isEqualTo(260_000);
+        assertThat(store.markTtlMs(1001)).as("同值重放不是续期：还剩 3680 s").isEqualTo(3_680_000);
 
-        clock.advanceMs(259_999);
+        clock.advanceMs(3_679_999);
         assertThat(store.markOf(1001)).contains(value);
         clock.advanceMs(1);
-        assertThat(store.markOf(1001)).as("360 s 整：过期").isEmpty();
+        assertThat(store.markOf(1001)).as("3780 s 整：过期").isEmpty();
         assertThat(store.entry(1001, d()).mark()).isEmpty();
         assertThat(store.acquire(1001, mark(78), d())).as("过期之后别的请求可以抢").isEqualTo(Acquire.OK);
         assertThat(store.markCount()).isEqualTo(1);

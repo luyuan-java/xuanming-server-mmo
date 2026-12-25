@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.player.store.state.BagItemState;
 import com.game.player.store.state.BagState;
+import com.game.player.store.state.SealedSkillBookState;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.List;
 import java.util.Map;
@@ -176,6 +177,24 @@ class PlayerBagsTest {
         BagState once = restored(messy).toState();
         assertThat(once).isNotEqualTo(messy);
         assertThat(restored(once).toState()).isEqualTo(once);
+    }
+
+    @Test
+    void 封着书的道籍从临时格取回与托管放回都带着封存内容_不算普通堆() {
+        SealedSkillBookState book = SealedSkillBookState.newBuilder().setSkillTableId(12020).setCrafterPlayerId(7).build();
+        long inTemporary = 1L << 60 | 1;
+        long inEscrow = 1L << 60 | 2;
+        PlayerBags bags = restored(BagState.newBuilder().addItems(
+                item(inTemporary, 3, 1, 0, BagType.TEMPORARY.code(), 1).toBuilder().setSealedSkillBook(book)).build());
+        Bag inventory = bags.bag(BagType.INVENTORY);
+
+        assertThat(inventory.moveInFromTemporary(bags.bag(BagType.TEMPORARY).item(inTemporary), catalog)).isZero();
+        assertThat(inventory.putInstance(item(inEscrow, 3, 1, 0, BagType.INVENTORY.code(), 1).toBuilder()
+                .setSealedSkillBook(book).build(), catalog)).isZero();
+        assertThat(inventory.item(inTemporary).sealedSkillBook()).isEqualTo(book);
+        assertThat(inventory.item(inEscrow).sealedSkillBook()).isEqualTo(book);
+        assertThat(inventory.total(3)).isEqualTo(2);
+        assertThat(inventory.plainQuantity(3)).isZero();
     }
 
     @Test

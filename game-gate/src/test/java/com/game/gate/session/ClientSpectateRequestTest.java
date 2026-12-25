@@ -196,7 +196,7 @@ class ClientSpectateRequestTest {
         s.sceneNodeId = 5;
         s.scenePlayerId = PLAYER;
 
-        dispatcher.onSceneLinkDown(s, 5, 0);
+        dispatcher.onSceneLinkDown(s, 5, 0, false);
 
         assertThat(hub.calls).contains("drop");
     }

@@ -2,6 +2,8 @@ package com.game.guild.asset;
 
 import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetOpRequest;
+import com.game.guild.store.pb.GuildAssetOpRow;
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.util.Objects;
 
 /**
@@ -20,12 +22,36 @@ import java.util.Objects;
  * @param deadlineMs    到期改发 Abort；0 = 永不中止。循环路径取库里的值（看得到离帮提前截止），同步路径取内存值（§2.3）
  * @param leaseToken    本次领取的令牌（同步路径是插行令牌）；重排按它 CAS
  * @param lastReason    上一次答复留下的原因码；唯一用途是部分发放（27007）的粘性证据
+ * @param createdMs     建行时刻；0 = 同步首投（只有自动放弃的判定要看）
+ * @param lastSendMs    最近一次可能已把请求发出去的时刻；0 = 同步首投，或老行没有记录
  */
 public record AssetOp(long opId, long playerId, int stream, long seq, long streamEpoch, long correlationId, int txType,
-                      AssetBundle bundle, int attempts, long deadlineMs, long leaseToken, int lastReason) {
+                      AssetBundle bundle, int attempts, long deadlineMs, long leaseToken, int lastReason, long createdMs,
+                      long lastSendMs) {
 
     public AssetOp {
         Objects.requireNonNull(bundle, "bundle");
+    }
+
+    /** 同步首投：刚提交的预留，没有投递历史。 */
+    public AssetOp(long opId, long playerId, int stream, long seq, long streamEpoch, long correlationId, int txType,
+                   AssetBundle bundle, int attempts, long deadlineMs, long leaseToken, int lastReason) {
+        this(opId, playerId, stream, seq, streamEpoch, correlationId, txType, bundle, attempts, deadlineMs, leaseToken,
+                lastReason, 0, 0);
+    }
+
+    /**
+     * 库里的行还原成指令：领取下发与人工终结核收据是同一份。
+     *
+     * @throws InvalidProtocolBufferException payload 为空或解不开。空包也不下发：scene 会回包非法，行被当成拒绝终结并退款，那不是真实的业务结局
+     */
+    public static AssetOp of(GuildAssetOpRow row) throws InvalidProtocolBufferException {
+        if (row.getPayload().isEmpty()) {
+            throw new InvalidProtocolBufferException("empty payload");
+        }
+        return new AssetOp(row.getOpId(), row.getPlayerId(), row.getStream(), row.getSeq(), row.getStreamEpoch(), row.getOpId(),
+                row.getTxType(), AssetBundle.parseFrom(row.getPayload()), row.getAttempts(), row.getDeadlineMs(), row.getLeaseToken(),
+                row.getLastReason(), row.getCreatedMs(), row.getLastSendMs());
     }
 
     /**

@@ -12,7 +12,7 @@ import com.game.data.ops.pb.OpsActiveRow;
 import com.game.data.ops.pb.OpsJobPlayerRow;
 import com.game.data.snapshot.PlayerSnapshotRow;
 import com.game.data.testing.DataSqlFixture;
-import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.SchemaMigration;
 import com.game.player.store.OwnerState;
 import com.game.player.store.PlayerStore;
 import com.game.player.store.PlayerStore.ClaimResult;
@@ -81,9 +81,10 @@ class DataMysqlIntegrationTest {
             new ResourceDatabasePopulator(new ClassPathResource("db/game-data-schema.sql")).execute(now);
             // 本例只验M8；后续新增的shard时间分桶列及分桶索引由独立分桶清理测试验收，不把旧M8迁移冒称最新迁移。
             JdbcTemplate nowJdbc = new JdbcTemplate(now);
-            nowJdbc.execute("ALTER TABLE transaction_log DROP KEY idx_txlog_time,"
+            nowJdbc.execute("ALTER TABLE transaction_log DROP KEY idx_txlog_from, DROP KEY idx_txlog_to, DROP KEY idx_txlog_time,"
                     + " DROP KEY idx_txlog_item, DROP KEY idx_txlog_currency, DROP KEY idx_txlog_uuid,"
                     + " DROP COLUMN shard,"
+                    + " ADD KEY idx_txlog_from (from_player, time_ms), ADD KEY idx_txlog_to (to_player, time_ms),"
                     + " ADD KEY idx_txlog_time (time_ms), ADD KEY idx_txlog_item (kind, item_config_id, time_ms),"
                     + " ADD KEY idx_txlog_currency (kind, currency_type, time_ms), ADD KEY idx_txlog_uuid (item_uuid, time_ms)");
             nowJdbc.execute("ALTER TABLE player_snapshot DROP KEY idx_snapshot_time, DROP COLUMN shard,"
@@ -190,13 +191,13 @@ class DataMysqlIntegrationTest {
                     + "VALUES (?, ?, ?, ?, 1, 1, 1, 1, 0, 0, 0, '', 1)", snaps);
             jdbc.execute("ANALYZE TABLE transaction_log, player_snapshot");
 
-            assertThat(key(jdbc, "SELECT * FROM transaction_log WHERE kind = 2 AND item_config_id = 511 AND to_player <> 0 "
+            assertThat(key(jdbc, "SELECT * FROM transaction_log WHERE shard = 0 AND kind = 2 AND item_config_id = 511 AND to_player <> 0 "
                     + "AND (kind <> 1 OR currency_delta > 0) AND time_ms >= 1000000 AND time_ms < 1003000 "
                     + "ORDER BY time_ms, tx_id LIMIT 1001")).isEqualTo("idx_txlog_item");
-            assertThat(key(jdbc, "SELECT * FROM transaction_log WHERE kind = 1 AND currency_type = 0 AND to_player <> 0 "
+            assertThat(key(jdbc, "SELECT * FROM transaction_log WHERE shard = 0 AND kind = 1 AND currency_type = 0 AND to_player <> 0 "
                     + "AND (kind <> 1 OR currency_delta > 0) AND time_ms >= 1000000 AND time_ms < 1003000 "
                     + "ORDER BY time_ms, tx_id LIMIT 1001")).isEqualTo("idx_txlog_currency");
-            assertThat(key(jdbc, "SELECT * FROM transaction_log WHERE item_uuid = 50001 AND time_ms >= 0 "
+            assertThat(key(jdbc, "SELECT * FROM transaction_log WHERE shard = 0 AND item_uuid = 50001 AND time_ms >= 0 "
                     + "AND time_ms < 9223372036854775807 ORDER BY time_ms, tx_id LIMIT 1001")).isEqualTo("idx_txlog_uuid");
             assertThat(key(jdbc, "SELECT snapshot_id FROM player_snapshot WHERE player_id = 150 AND time_ms <= 2500 "
                     + "AND cause IN (1, 2, 3, 5, 6) ORDER BY time_ms DESC, snapshot_id DESC LIMIT 1"))
@@ -240,10 +241,9 @@ class DataMysqlIntegrationTest {
     }
 
     @Test
-    void 运维表syncAll幂等_单飞槽重键是1062() throws Exception {
+    void 运维表启动核对通过_单飞槽重键是1062() throws Exception {
         try (DataSqlFixture db = DataSqlFixture.create(); Connection c = db.dataSource.getConnection()) {
-            PbMysql again = OpsTables.sync(db.dataSource, Duration.ofMinutes(1));
-            assertThat(again.tables()).hasSize(OpsTables.NAMES.size());
+            SchemaMigration.verify("game-data", db.dataSource, List.of(OpsTables.registry()));
             for (String table : OpsTables.NAMES) {
                 assertThat(db.jdbc().queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? "
                         + "AND TABLE_NAME = ?", Integer.class, db.database, table)).as(table).isEqualTo(1);

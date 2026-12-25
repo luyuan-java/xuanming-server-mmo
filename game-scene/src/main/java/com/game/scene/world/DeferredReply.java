@@ -35,6 +35,9 @@ public final class DeferredReply {
      */
     public boolean reply(Message response) {
         PlayerCall.checkResponseType(method, response);
+        if (!done) {
+            world.observeTip(method.serviceName(), method.methodName(), SceneMessageIds.replyTipId(response));
+        }
         return send(SceneMessageIds.reply(method.messageId(), requestId, response));
     }
 

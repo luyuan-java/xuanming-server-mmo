@@ -70,11 +70,6 @@ public record AssignGateResponse(
     public static final String QUEUE_SOURCE_LOGIN = "login";
     public static final String QUEUE_SOURCE_RATELIMIT = "ratelimit";
 
-    public static AssignGateResponse admitted(String gateIp, int gatePort, byte[] tokenPayload, byte[] tokenSignature,
-                                              long tokenDeadline) {
-        return admitted(gateIp, gatePort, null, tokenPayload, tokenSignature, tokenDeadline);
-    }
-
     public static AssignGateResponse admitted(String gateIp, int gatePort, String gateWsUrl, byte[] tokenPayload,
                                               byte[] tokenSignature, long tokenDeadline) {
         String normalizedWs = gateWsUrl == null || gateWsUrl.isEmpty() ? null : gateWsUrl;

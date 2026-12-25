@@ -3,8 +3,9 @@ package com.game.battle.room;
 import com.game.battle.engine.BattleConstants;
 
 /**
- * 房间的代码常量（不开放配置；battle-node-spec §8.3，注释写清与谁联动）。回合窗口直接用引擎的
- * {@link BattleConstants#ROUND_DURATION_MS} / {@link BattleConstants#AUTO_ROUND_INTERVAL_MS}。
+ * 房间的代码常量（不开放配置；battle-node-spec §8.3，注释写清与谁联动）。一回合三段的时长直接用引擎的
+ * {@link BattleConstants#FIGHT_MS_PER_ACT} / {@link BattleConstants#ROUND_END_MS} / {@link BattleConstants#ACTION_TIMEOUT_MS} /
+ * {@link BattleConstants#BOSS_TRIAL_ACTION_TIMEOUT_MS}。
  */
 final class RoomConstants {
 
@@ -51,6 +52,22 @@ final class RoomConstants {
 
     /** 观战心跳在整场期限之后的宽限（与 gate {@code SpectateHub.DEADLINE_GRACE} 同值：过期限 + 60 s 停发心跳）。 */
     static final long SPECTATE_KEEPALIVE_DEADLINE_GRACE_MS = 60_000;
+
+    /**
+     * 终局提交的重投节奏（同 C++ {@code result_commit.h} 的三段）：冻结起 {@link #OUTCOME_FAST_REPLAY_SPAN_MS} 内，失败后每
+     * {@link #OUTCOME_RETRY_MS} 重投同一原件；跨度用尽算滞留，改每 {@link #OUTCOME_SLOW_RETRY_MS} 一次；再过
+     * {@link #OUTCOME_SLOW_REPLAY_SPAN_MS} 仍没有决定就本地删房、不发布任何终局，由 match 凭持久原件裁决。
+     * 停机排空期间按 {@link #OUTCOME_SHUTDOWN_RETRY_MS}，不等上面的节奏。
+     */
+    static final long OUTCOME_FAST_REPLAY_SPAN_MS = 6 * 3_600_000L;
+    static final long OUTCOME_RETRY_MS = 5_000;
+    static final long OUTCOME_SLOW_REPLAY_SPAN_MS = 24 * 3_600_000L;
+    static final long OUTCOME_SLOW_RETRY_MS = 60_000;
+    static final long OUTCOME_SHUTDOWN_RETRY_MS = 1_000;
+
+    /** 有滞留房间时每隔这么久列一次局号（C++ {@code kStuckRoomReportIntervalSec}），一行最多 {@link #STUCK_OUTCOME_REPORT_MAX_IDS} 个。 */
+    static final long STUCK_OUTCOME_REPORT_INTERVAL_MS = 60_000;
+    static final int STUCK_OUTCOME_REPORT_MAX_IDS = 50;
 
     private RoomConstants() {
     }

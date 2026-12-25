@@ -19,7 +19,7 @@ class TeamBudgetConstraintTest {
     @Test
     void EndMatch的单调截止对每一把可接受的锁都盖得住_还留得出一轮清锁加最长退避() {
         assertThat(MatchBudgets.teamMatchLockSeconds(TeamLimits.CAPACITY)).as("5 人的开战锁").isEqualTo(101);
-        // EndMatch 在锁提交之后才启动：Redis 持续故障时循环必须比锁活得久，否则全队停在 STARTING 直到锁自然过期。
+        // EndMatch 在锁提交之后才启动：连不上库时要坚持过整段锁时长；到截止还清不掉就留给后台恢复（TeamLaunchRecovery），锁不会自己过期。
         // 余量至少容得下再跑一轮（2 s）加一次最长退避（1 s + 20%）
         double oneMoreRound = TeamStore.END_MATCH_ROUND_TIMEOUT_MS
                 + TeamStore.END_MATCH_BACKOFF_MAX_MS * (1 + TeamStore.END_MATCH_BACKOFF_JITTER);

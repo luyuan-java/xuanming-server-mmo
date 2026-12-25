@@ -125,7 +125,6 @@ class InBattleGateMatrixTest {
     private static final int FEATURE_UNAVAILABLE = 1006;
     private static final int ENTER_FAILED = 3023;
     private static final int CHANGING_SCENE = 3014;
-    private static final int SKILL_INVALID_TARGET_ID = 7001;
     private static final int SKILL_INVALID_TARGET = 7002;
     private static final int SKILL_CANNOT_CAST = 7004;
     private static final int SKILL_UPGRADE_BUSY = 7013;
@@ -143,7 +142,8 @@ class InBattleGateMatrixTest {
     private static final int REWARDED_AD_DISABLED = 39001;
     private static final java.util.Set<String> EQUIPMENT_METHODS = java.util.Set.of(
             "EquipItem", "UnequipItem", "GmGrantItem", "EnhanceEquip", "InlayGem", "RemoveGem",
-            "CommitEquipmentCraft", "ClaimEquipmentMaterialReward");
+            "CommitEquipmentCraft", "ClaimEquipmentMaterialReward",
+            "SaveEquipLoadout", "SwitchEquipLoadout", "UnlockEquipLoadout");
     /** 226 的目标：别的 zone（夹具的本 zone 是 {@link BattleFixture#ZONE}）。 */
     private static final int OTHER_ZONE = BattleFixture.ZONE + 1;
 
@@ -174,6 +174,7 @@ class InBattleGateMatrixTest {
     private static final String REWARDED_AD = "SceneRewardedAdClientPlayer";
     private static final String SEASON = "SceneSeasonClientPlayer";
     private static final String TRIAL_JOURNAL = "SceneTrialJournalClientPlayer";
+    private static final String JIANGHU = "SceneJianghuClientPlayer";
 
     /** 战斗中的预期（除了正数 = 应答里的拒绝码之外的三种）。 */
     private static final int SAME_AS_NOT_IN_BATTLE = -1;
@@ -196,7 +197,7 @@ class InBattleGateMatrixTest {
             new Row(131, MOVE, "MoveStop", BattlePolicy.STOP_ONLY, STOPPED_ONLY),
             new Row(63, SCENE, "EnterScene", BattlePolicy.GATED, ENTER_FAILED),
             new Row(84, SKILL, "ReleaseSkill", BattlePolicy.GATED, SKILL_CANNOT_CAST),
-            // 旧通用技能夹具的非法次数在忙碌闸之前拒绝；真实职业的忙碌/冻结矩阵见 ClassSkillSceneTest。
+            // 次数不合法在忙碌闸之前拒绝；忙碌 / 冻结矩阵见 ClassSkillSceneTest。
             new Row(317, SKILL, "UpgradeSkill", BattlePolicy.GATED, INVALID_UPGRADE_COUNT),
             new Row(168, ATTRIBUTE, "AllocateAttributePoints", BattlePolicy.GATED, ATTRIBUTE_IN_BATTLE),
             new Row(172, ATTRIBUTE, "ResetAttributePoints", BattlePolicy.GATED, ATTRIBUTE_IN_BATTLE),
@@ -215,10 +216,11 @@ class InBattleGateMatrixTest {
             new Row(412, PET, "SavePetEntries", BattlePolicy.GATED, PET_IN_BATTLE),
             new Row(500, PET, "SwitchPetEntryPreset", BattlePolicy.GATED, PET_IN_BATTLE),
             new Row(501, PET, "AscendPetTier", BattlePolicy.GATED, PET_IN_BATTLE),
-            new Row(601, PET, "SavePetSquadPreset", BattlePolicy.GATED, PET_IN_BATTLE),
-            new Row(602, PET, "UnlockPetSquadPresetSlot", BattlePolicy.GATED, PET_IN_BATTLE),
+            new Row(601, PET, "SavePetSquadPreset", BattlePolicy.GATED, INVALID_PARAMETER),
+            new Row(602, PET, "UnlockPetSquadPresetSlot", BattlePolicy.GATED, INVALID_PARAMETER),
             new Row(192, BAG, "SortBag", BattlePolicy.GATED, INVALID_PARAMETER),
-            new Row(600, BAG, "ExpandBagCapacity", BattlePolicy.GATED, INVALID_PARAMETER),
+            new Row(600, BAG, "ExpandBagCapacity", BattlePolicy.GATED,
+                    com.game.table.BagErrorTip.bag_error.kBagTemporaryRetrieveBusy_VALUE),
             // 装备 2.11：六个入口均由装备业务闸拒绝，每次计 equipment 一次。
             new Row(246, BAG, "UnequipItem", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
             new Row(247, BAG, "GmGrantItem", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
@@ -228,11 +230,14 @@ class InBattleGateMatrixTest {
             new Row(252, BAG, "RemoveGem", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
             new Row(406, BAG, "CommitEquipmentCraft", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
             new Row(408, BAG, "ClaimEquipmentMaterialReward", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
+            new Row(537, BAG, "SaveEquipLoadout", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
+            new Row(538, BAG, "SwitchEquipLoadout", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
+            // 单独解锁的入口已退役：战斗外也恒回 1006，战斗中先回战斗码
+            new Row(539, BAG, "UnlockEquipLoadout", BattlePolicy.GATED, EQUIPMENT_IN_BATTLE),
             new Row(315, MYSTERY_MERCHANT, "BuyMysteryMerchantGoods", BattlePolicy.GATED, MYSTERY_MERCHANT_IN_BATTLE),
             new Row(510, SPIRIT_SHOP, "BuySpiritShopGoods", BattlePolicy.GATED, SPIRIT_SHOP_IN_BATTLE),
             new Row(527, ACTIVITY, "UnlockTravelPassPremium", BattlePolicy.GATED, TRAVEL_PASS_IN_BATTLE),
             new Row(528, ACTIVITY, "ClaimTravelPassReward", BattlePolicy.GATED, TRAVEL_PASS_IN_BATTLE),
-            new Row(591, ACTIVITY, "SelectActiveTravelPass", BattlePolicy.GATED, TRAVEL_PASS_IN_BATTLE),
             new Row(541, REWARDED_AD, "BeginRewardedAdSession", BattlePolicy.GATED, REWARDED_AD_IN_BATTLE),
             new Row(542, REWARDED_AD, "ClaimRewardedAd", BattlePolicy.GATED, REWARDED_AD_IN_BATTLE),
             new Row(454, SEASON, "EquipSeasonSeal", BattlePolicy.GATED, SEASON_IN_BATTLE),
@@ -244,13 +249,21 @@ class InBattleGateMatrixTest {
             new Row(520, SEASON, "SaveBattleBuildBookmark", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(521, SEASON, "DeleteBattleBuildBookmark", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(569, SEASON, "SetRetroHonorTarget", BattlePolicy.GATED, SEASON_IN_BATTLE),
+            new Row(585, SEASON, "ChooseWuxingRealmBranch", BattlePolicy.GATED, SEASON_IN_BATTLE),
+            new Row(586, SEASON, "ResolveWuxingRealmEvent", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(603, SEASON, "ExpandSavedBuildSlots", BattlePolicy.GATED, SEASON_IN_BATTLE),
             new Row(457, TRIAL_JOURNAL, "ClaimTrialJournalMilestone", BattlePolicy.GATED, TRIAL_JOURNAL_IN_BATTLE),
             new Row(458, TRIAL_JOURNAL, "RedeemBoundArtifactVoucher", BattlePolicy.GATED, TRIAL_JOURNAL_IN_BATTLE),
+            new Row(556, JIANGHU, "SetJianghuRefuseStrangers", BattlePolicy.GATED, FEATURE_UNAVAILABLE),
+            new Row(557, JIANGHU, "ClearJianghuDefeatMark", BattlePolicy.GATED, FEATURE_UNAVAILABLE),
             new Row(460, SKILL, "CraftSkillBook", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
             new Row(461, SKILL, "LearnSkillBook", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
             new Row(462, SKILL, "DismantleSkillBook", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
             new Row(463, SKILL, "SetCraftProxyStall", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
+            new Row(543, SKILL, "SealSkillBook", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
+            new Row(544, SKILL, "UnsealSkillBook", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
+            new Row(558, SKILL, "ClaimScrollCollectionMilestone", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
+            new Row(559, SKILL, "BatchDismantleSkillBooks", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
             new Row(502, SKILL, "SaveSkillLoadout", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
             new Row(503, SKILL, "SwitchSkillLoadout", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
             new Row(565, SKILL, "RentSkillLoadoutSlots", BattlePolicy.GATED, SKILL_UPGRADE_BUSY),
@@ -268,6 +281,7 @@ class InBattleGateMatrixTest {
             new Row(453, SEASON, "GetSeasonState", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(516, SEASON, "GetWuxingTowerState", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(456, TRIAL_JOURNAL, "GetTrialJournal", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(555, JIANGHU, "GetJianghuProfile", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(459, SKILL, "GetSkillCraftingState", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(464, SKILL, "ListCraftProxyStalls", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(77, SKILL, "ListSkills", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
@@ -284,11 +298,13 @@ class InBattleGateMatrixTest {
             new Row(478, ACTIVITY, "ClaimFestivalBeastReward", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(526, ACTIVITY, "GetTravelPassState", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(529, ACTIVITY, "EquipTravelPassCosmetic", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(591, ACTIVITY, "SelectActiveTravelPass", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(191, BAG, "GetBag", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(374, BAG, "RetrieveTemporaryItems", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(404, BAG, "GetEquipmentCraftRules", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(405, BAG, "PreviewEquipmentCraft", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(407, BAG, "GetEquipmentMaterialReward", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
+            new Row(536, BAG, "GetEquipLoadouts", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(371, BATTLE_RESULT, "GetRecentBattleResults", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(372, BATTLE_RESULT, "AckBattleResults", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
             new Row(442, APPEARANCE, "GetAppearanceInfo", BattlePolicy.ALLOW, SAME_AS_NOT_IN_BATTLE),
@@ -398,9 +414,9 @@ class InBattleGateMatrixTest {
         assertThat(f.handler.battlePolicy(131)).isEqualTo(BattlePolicy.STOP_ONLY);
         assertThat(List.of(63, 84, 168, 172, 174, 171, 169, 175, 183, 185, 186, 182, 189, 187, 192, 226,
                 246, 247, 249, 250, 251, 252, 315, 317, 403, 406, 408, 412, 454, 455, 457, 458, 460, 461, 462, 463,
-                500, 501, 502, 503))
+                500, 501, 502, 503, 537, 538, 539, 543, 544, 556, 557, 558, 559))
                 .allSatisfy(id -> assertThat(f.handler.battlePolicy(id)).as("%s", id).isEqualTo(BattlePolicy.GATED));
-        assertThat(List.of(43, 253, 314, 453, 456, 459, 464, 77, 54, 167, 181, 190, 348, 476, 477, 478, 191, 374, 404, 405, 407, 371, 372, 193, 173, 188, 37, 49, 94, 95, 194, 195))
+        assertThat(List.of(43, 253, 314, 453, 456, 459, 464, 536, 77, 54, 167, 181, 190, 348, 476, 477, 478, 191, 374, 404, 405, 407, 371, 372, 193, 173, 188, 37, 49, 94, 95, 194, 195, 555))
                 .allSatisfy(id -> assertThat(f.handler.battlePolicy(id)).as("%s", id).isEqualTo(BattlePolicy.ALLOW));
         assertThat(f.handler.battlePolicy(136)).as("没有处理器的方法没有策略（战斗与否都回 1006）").isNull();
         Map<String, BattlePolicy> nonCelebration = new TreeMap<>(registered);
@@ -601,6 +617,8 @@ class InBattleGateMatrixTest {
                 if (row.inBattle() == REWARDED_AD_IN_BATTLE) {
                     assertThat(normal.tip()).as("对照：%s 首审默认关闭返回 DISABLED，战斗中须先于关闭闸拒", key)
                             .isEqualTo(REWARDED_AD_DISABLED);
+                } else if (row.method().equals("UnlockEquipLoadout")) {
+                    assertThat(normal.tip()).as("对照：%s 的入口已退役，不在战斗时恒回功能未开放", key).isEqualTo(FEATURE_UNAVAILABLE);
                 } else {
                     assertThat(normal.tip()).as("对照：%s 这条请求不在战斗时是成功的（战斗中的拒绝码才说明是闸拒的）", key).isZero();
                 }
@@ -658,13 +676,13 @@ class InBattleGateMatrixTest {
         out.put(APPEARANCE + "SendCosmeticGift", s -> {
             var entry = s.world().appearanceTables.enabledEntries().stream()
                     .filter(com.game.scene.appearance.AppearanceTables.Entry::cardUnlockable).findFirst().orElseThrow();
-            long price = Math.max(100L, s.world().appearanceTables.spiritShopPriceDiamond(301));
             return com.game.proto.SendCosmeticGiftRequest.newBuilder()
                     .setClientRequestId(5971L)
                     .setTargetPlayerId(TWIN)
                     .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_CHARACTER)
                     .setTargetIdStr(entry.appearanceId())
-                    .setExpectedPriceDiamond(price)
+                    .setExpectedPriceDiamond(characterGiftPrice(s.world()))
+                    .setClientChannel(com.game.proto.CosmeticGiftClientChannel.COSMETIC_GIFT_CLIENT_CHANNEL_STEAM_PC)
                     .build();
         });
         out.put(MOVE + "MoveStart", s -> MoveStartC2S.newBuilder().setStartLocation(new Vec3(6, 5, 0).toLocation())
@@ -805,6 +823,10 @@ class InBattleGateMatrixTest {
                 .setExpectedRunId(1L).setSigilId(101).build());
         out.put(SEASON + "AbandonWuxingTowerRun", s -> com.game.proto.AbandonWuxingTowerRunRequest.newBuilder()
                 .setExpectedRunId(1L).build());
+        out.put(SEASON + "ChooseWuxingRealmBranch", s -> com.game.proto.ChooseWuxingRealmBranchRequest.newBuilder()
+                .setExpectedRunId(1L).setBranch(com.game.battle.engine.WuxingRealmRules.BRANCH_ELITE).build());
+        out.put(SEASON + "ResolveWuxingRealmEvent", s -> com.game.proto.ResolveWuxingRealmEventRequest.newBuilder()
+                .setExpectedRunId(1L).setOptionIndex(1).build());
         out.put(SEASON + "SaveBattleBuildBookmark", s -> com.game.proto.SaveBattleBuildBookmarkRequest.newBuilder()
                 .setBookmark(com.game.proto.SavedBattleBuildBookmarkView.newBuilder().setTitle("测试").setFormationId(1)).build());
         out.put(SEASON + "DeleteBattleBuildBookmark", s -> com.game.proto.DeleteBattleBuildBookmarkRequest.newBuilder()
@@ -831,6 +853,14 @@ class InBattleGateMatrixTest {
                 .setSocket(s.equipment().socket()).setGemConfigId(s.equipment().gemConfigId()).build());
         out.put(BAG + "RemoveGem", s -> com.game.proto.RemoveGemRequest.newBuilder().setItemId(s.equipment().itemId())
                 .setSocket(s.equipment().socket()).build());
+
+        out.put(BAG + "GetEquipLoadouts", s -> com.game.proto.GetEquipLoadoutsRequest.getDefaultInstance());
+        out.put(BAG + "SaveEquipLoadout", s -> com.game.proto.SaveEquipLoadoutRequest.newBuilder()
+                .setSchemeId(2).setCaptureCurrentEquipped(true).setStateVersion(1L).setRequestId("battle-equip-set-0001").build());
+        out.put(BAG + "SwitchEquipLoadout", s -> com.game.proto.SwitchEquipLoadoutRequest.newBuilder()
+                .setSchemeId(2).setStateVersion(1L).setRequestId("battle-equip-set-0002").build());
+        out.put(BAG + "UnlockEquipLoadout", s -> com.game.proto.UnlockEquipLoadoutRequest.newBuilder()
+                .setClientRequestId(6002L).setExpectedUnlockedCount(2).build());
 
         out.put(MISSION + "GetMissionList", s -> GetMissionListRequest.getDefaultInstance());
         // 接一条还没接过的任务；领的是已经做完、待领的那条（见 subject）
@@ -877,11 +907,15 @@ class InBattleGateMatrixTest {
                 .setClientRequestId(9101L).setMilestoneId(101).build());
         out.put(TRIAL_JOURNAL + "RedeemBoundArtifactVoucher", s -> com.game.proto.RedeemBoundArtifactVoucherRequest.newBuilder()
                 .setClientRequestId(9102L).setArtifactItemConfigId(3301).build());
+        out.put(JIANGHU + "GetJianghuProfile", s -> com.game.proto.GetJianghuProfileRequest.getDefaultInstance());
+        out.put(JIANGHU + "SetJianghuRefuseStrangers", s -> com.game.proto.SetJianghuRefuseStrangersRequest.newBuilder()
+                .setRefuseStrangers(true).build());
+        out.put(JIANGHU + "ClearJianghuDefeatMark", s -> com.game.proto.ClearJianghuDefeatMarkRequest.newBuilder()
+                .setClientRequestId(5571L).setMode(com.game.proto.JianghuClearMarkMode.JIANGHU_CLEAR_MARK_MODE_SILVER).build());
         out.put(SKILL + "GetSkillCraftingState", s -> com.game.proto.GetSkillCraftingStateRequest.getDefaultInstance());
         out.put(SKILL + "ListCraftProxyStalls", s -> com.game.proto.ListCraftProxyStallsRequest.getDefaultInstance());
         out.put(SKILL + "CraftSkillBook", s -> {
-            var scroll = s.world().skillCraftTables.enabledScrolls().stream()
-                    .filter(r -> r.getRarityTier() == 0).findFirst().orElseThrow();
+            var scroll = regularScroll(s.world());
             int targetSkill = s.world().skillCraftTables.scrollSkillIds(scroll.getId()).getFirst();
             return com.game.proto.CraftSkillBookRequest.newBuilder()
                     .setMode(com.game.proto.CraftSkillBookRequest.CraftMode.TARGETED_REGULAR)
@@ -895,6 +929,17 @@ class InBattleGateMatrixTest {
                 .setBookId(1L).setPetId(0L).setExpectedRevision(0L).setClientRequestId(9202L).build());
         out.put(SKILL + "DismantleSkillBook", s -> com.game.proto.DismantleSkillBookRequest.newBuilder()
                 .setBookId(1L).setExpectedRevision(0L).setClientRequestId(9203L).build());
+        out.put(SKILL + "SealSkillBook", s -> com.game.proto.SealSkillBookRequest.newBuilder()
+                .setBookId(1L).setExpectedRevision(0L).setClientRequestId(9205L).build());
+        out.put(SKILL + "UnsealSkillBook", s -> com.game.proto.UnsealSkillBookRequest.newBuilder()
+                .setItemId(s.player().bags().bag(BagType.INVENTORY).items().stream()
+                        .filter(i -> i.sealedSkillBook() != null).findFirst().orElseThrow().guid())
+                .setExpectedRevision(0L).setClientRequestId(9206L).build());
+        out.put(SKILL + "ClaimScrollCollectionMilestone", s -> com.game.proto.ClaimScrollCollectionMilestoneRequest.newBuilder()
+                .setScrollId(regularScroll(s.world()).getId()).setMilestoneTier(1)
+                .setExpectedRevision(0L).setClientRequestId(9207L).build());
+        out.put(SKILL + "BatchDismantleSkillBooks", s -> com.game.proto.BatchDismantleSkillBooksRequest.newBuilder()
+                .addBookIds(1L).setExpectedRevision(0L).setClientRequestId(9208L).build());
         out.put(SKILL + "SetCraftProxyStall", s -> com.game.proto.SetCraftProxyStallRequest.newBuilder()
                 .setOpen(true).setProxyForgeFeeGold(60L).setProxyScrollFeeGold(0L).build());
         out.put(SKILL + "SaveSkillLoadout", s -> com.game.proto.SaveSkillLoadoutRequest.newBuilder()
@@ -1090,44 +1135,27 @@ class InBattleGateMatrixTest {
         assertThat(player.position()).as("解冻后照常外推").isEqualTo(before.plusScaled(residual, 0.05));
     }
 
-    /**
-     * 84：施法者在途 → 7004，排在「技能不存在 / 未拥有」1001 之后、目标之前；别人打在途的目标 → 7002，与「目标不是本节点玩家」的 7001 分开。
-     * 目标解冻后照常命中。
-     */
+    /** 84：施法者在途 → 7004，排在没有这个技能的 1001 与目标是别的玩家的 7002 之后、指定目标的技能没有目标的 7001 之前；解冻后照常。 */
     @Test
-    void 放技能84_施法者在途回7004且在1001之后_打在途目标回7002与7001分开_目标解冻后照常() throws Exception {
+    void 放技能84_施法者在途回7004_在1001与7002之后且在7001之前_解冻后照常() throws Exception {
         ScenePlayer inBattle = f.enter(SESSION, PLAYER);
         ScenePlayer other = f.enter(TWIN_SESSION, TWIN);
         f.prepared(PLAYER, BATTLE);
 
         assertThat(releaseTip(inBattle, 99, other.entity())).as("技能不存在先回 1001").isEqualTo(INVALID_TABLE_ID);
-        assertThat(releaseTip(inBattle, 1, other.entity())).as("施法者在途").isEqualTo(SKILL_CANNOT_CAST);
-        assertThat(releaseTip(inBattle, 1, 0)).as("7004 判在目标之前（目标号为 0 本该是 7001）").isEqualTo(SKILL_CANNOT_CAST);
-        assertThat(f.count("game.scene.skill.releases", "result", "caster_in_battle")).isEqualTo(2);
-        assertThat(f.count("game.scene.skill.releases", "result", "unknown_skill")).isEqualTo(1);
-        assertThat(gateRejects("skill")).as("1001 不算闸拒").isEqualTo(2);
+        assertThat(releaseTip(inBattle, 1, other.entity())).as("目标是别的玩家").isEqualTo(SKILL_INVALID_TARGET);
+        assertThat(releaseTip(other, 1, inBattle.entity())).as("别人打在途的玩家同样是 7002").isEqualTo(SKILL_INVALID_TARGET);
+        assertThat(gateRejects("skill")).as("1001 与 7002 不算闸拒").isZero();
 
-        // 技能 1 指定目标：打在途的玩家 → 7002；打不存在的实体 → 7001
-        assertThat(releaseTip(other, 1, inBattle.entity())).as("目标在途").isEqualTo(SKILL_INVALID_TARGET);
-        assertThat(releaseTip(other, 1, 0x7FFF_FFFFL)).as("目标不是本节点玩家").isEqualTo(SKILL_INVALID_TARGET_ID);
-        assertThat(f.count("game.scene.skill.releases", "result", "target_in_battle")).isEqualTo(1);
-        assertThat(f.count("game.scene.skill.releases", "result", "invalid_target")).isEqualTo(1);
-        assertThat(gateRejects("skill")).isEqualTo(3);
+        assertThat(releaseTip(inBattle, 1, inBattle.entity())).as("施法者在途").isEqualTo(SKILL_CANNOT_CAST);
+        assertThat(releaseTip(inBattle, 1, 0)).as("7004 判在 7001 之前").isEqualTo(SKILL_CANNOT_CAST);
+        assertThat(f.count("game.scene.skill.releases", "result", "caster_in_battle")).isEqualTo(2);
+        assertThat(gateRejects("skill")).isEqualTo(2);
         assertThat(f.pushes(inBattle, Contracts.IDS.notifySkillUsed())).as("被挡的技能没有广播 70").isEmpty();
 
         f.cancel(PLAYER, BATTLE);
         f.drain();
-        assertThat(releaseTip(other, 1, inBattle.entity())).as("目标解冻后照常命中").isZero();
-        assertThat(releaseTip(inBattle, 2, inBattle.entity())).as("施法者解冻后照常放").isZero();
-
-        // 目标闸只管「指定目标」的技能：范围技能（技能 2）在目标方式处就放行了，目标号指向在途的玩家也照常放（基线 ValidateTarget
-        // 对 AOE 先返回，skill.cpp:386-389；在途玩家不受实时技能影响由施法点 / buff 那一层保证，两版都未生效，PARITY）
-        f.prepared(TWIN, BATTLE + 1);
-        f.advance(10_000);
-        double rejects = gateRejects("skill");
-        assertThat(releaseTip(inBattle, 2, other.entity())).as("范围技能不看目标是否在途").isZero();
-        assertThat(releaseTip(inBattle, 1, other.entity())).as("对照：同一个目标，指定目标的技能被拒").isEqualTo(SKILL_INVALID_TARGET);
-        assertThat(gateRejects("skill") - rejects).isEqualTo(1);
+        assertThat(releaseTip(inBattle, 1, inBattle.entity())).as("解冻后照常放").isZero();
     }
 
     /**
@@ -1323,8 +1351,7 @@ class InBattleGateMatrixTest {
                 assertThat(cast.getErrorMessage().getId()).isZero();
                 w.sink.clear();
             } else if (row.method().equals("SendCosmeticGift")) {
-                long price = Math.max(100L, w.appearanceTables.spiritShopPriceDiamond(301));
-                assertThat(w.currency.add(subject.player(), Wallet.DIAMOND, price * 2, Reason.GM_GRANT).ok()).isTrue();
+                assertThat(w.currency.add(subject.player(), Wallet.DIAMOND, characterGiftPrice(w), Reason.GM_GRANT).ok()).isTrue();
                 w.sink.clear();
             }
         }
@@ -1443,6 +1470,17 @@ class InBattleGateMatrixTest {
                         .setRunActive(true).setRunId(1L).setCurrentFloor(1)
                         .addPendingOfferSigilIds(101).addPendingOfferSigilIds(201).addPendingOfferSigilIds(301)
                         .build());
+            } else if (row.method().equals("ChooseWuxingRealmBranch") || row.method().equals("ResolveWuxingRealmEvent")) {
+                // 第 2 关：选路要停在待选分岔，奇遇要停在待处理事件
+                boolean event = row.method().equals("ResolveWuxingRealmEvent");
+                subject.player().season().setWuxingTower(com.game.player.store.state.WuxingTowerState.newBuilder()
+                        .setRealmVersion(com.game.battle.engine.WuxingRealmRules.VERSION)
+                        .setRunActive(true).setRunId(1L).setCurrentFloor(2)
+                        .setCurrentNodeKind(event ? com.game.battle.engine.WuxingRealmRules.NODE_EVENT
+                                : com.game.battle.engine.WuxingRealmRules.NODE_NEED_BRANCH)
+                        .setPendingEventKind(event ? com.game.battle.engine.WuxingRealmRules.EVENT_ENCOUNTER
+                                : com.game.battle.engine.WuxingRealmRules.EVENT_NONE)
+                        .build());
             } else if (row.method().equals("DeleteBattleBuildBookmark")) {
                 subject.player().season().setSavedBuilds(List.of(
                         com.game.player.store.state.SavedBattleBuildBookmarkState.newBuilder()
@@ -1460,6 +1498,14 @@ class InBattleGateMatrixTest {
             }
             w.sink.clear();
         }
+        if (row.service().equals(JIANGHU) && row.method().equals("ClearJianghuDefeatMark")) {
+            // 身上有一枚没到期的战败印记、银两够洗一次
+            subject.player().setJianghu(com.game.player.store.state.PlayerJianghuState.newBuilder()
+                    .setDefeatMarkExpiresAtMs(w.clock.epochMillis() + 1_800_000L)
+                    .setDefeatMarkWinnerId(2002L).setDefeatMarkWinnerName("旧敌").setDefeatMarkStyleId(1).build());
+            assertThat(w.currency.add(subject.player(), Wallet.GOLD, w.jianghuRule.getSilverClearCost(), Reason.GM_GRANT).ok()).isTrue();
+            w.sink.clear();
+        }
         if (row.service().equals(PET) && row.method().equals("AscendPetTier")) {
             var tier1 = BattleFixture.CONFIG.petTier().all().stream()
                     .filter(t -> t.getId() == 1).findFirst().orElseThrow();
@@ -1473,11 +1519,9 @@ class InBattleGateMatrixTest {
             }
             w.sink.clear();
         }
-        if (row.service().equals(SKILL) && (row.method().equals("CraftSkillBook")
-                || row.method().equals("LearnSkillBook") || row.method().equals("DismantleSkillBook")
-                || row.method().equals("SetCraftProxyStall"))) {
-            var scroll = w.skillCraftTables.enabledScrolls().stream()
-                    .filter(r -> r.getRarityTier() == 0).findFirst().orElseThrow();
+        if (row.service().equals(SKILL) && List.of("CraftSkillBook", "LearnSkillBook", "DismantleSkillBook", "SetCraftProxyStall",
+                "SealSkillBook", "UnsealSkillBook", "ClaimScrollCollectionMilestone", "BatchDismantleSkillBooks").contains(row.method())) {
+            var scroll = regularScroll(w);
             int playerSkillId = w.skillCraftTables.scrollSkillIds(scroll.getId()).stream()
                     .filter(sid -> {
                         var sk = w.skillCraftTables.skill(sid);
@@ -1489,7 +1533,16 @@ class InBattleGateMatrixTest {
                 if (scroll.getTargetedGoldCost() > 0) {
                     assertThat(w.currency.add(subject.player(), Wallet.GOLD, scroll.getTargetedGoldCost(), Reason.GM_GRANT).ok()).isTrue();
                 }
-            } else if (row.method().equals("LearnSkillBook") || row.method().equals("DismantleSkillBook")) {
+            } else if (row.method().equals("UnsealSkillBook")) {
+                long sealedItemId = grantProbeItem(w, subject.player(),
+                        com.game.scene.equip.EquipCraftQualityRules.SEALED_SKILL_BOOK_CONFIG_ID, 1);
+                subject.player().bags().bag(BagType.INVENTORY).item(sealedItemId)
+                        .sealedSkillBook(com.game.player.store.state.SealedSkillBookState.newBuilder()
+                                .setSkillTableId(playerSkillId).setScrollId(scroll.getId()).build());
+            } else if (row.method().equals("ClaimScrollCollectionMilestone")) {
+                subject.player().craft().replace(com.game.player.store.state.PlayerCraftState.newBuilder()
+                        .addAllBookUnlockedSkillIds(w.skillCraftTables.scrollSkillIds(scroll.getId())).build());
+            } else if (!row.method().equals("SetCraftProxyStall")) {
                 subject.player().craft().replace(com.game.player.store.state.PlayerCraftState.newBuilder()
                         .setNextBookSeq(2L)
                         .addSkillBooks(com.game.player.store.state.CraftedSkillBookEntryState.newBuilder()
@@ -1498,7 +1551,7 @@ class InBattleGateMatrixTest {
                                 .setScrollId(scroll.getId())
                                 .setRarityTier(0))
                         .build());
-            } else if (row.method().equals("SetCraftProxyStall")) {
+            } else {
                 subject.player().craft().replace(com.game.player.store.state.PlayerCraftState.newBuilder()
                         .setForgeMasteryExp(com.game.scene.equip.EquipCraftQualityRules.MASTER_EXP_THRESHOLD)
                         .build());
@@ -1558,6 +1611,17 @@ class InBattleGateMatrixTest {
                 new EquipmentProbe(itemId, weapon.getId(), gem.getId(), socket.getSocket()));
     }
 
+    private static long characterGiftPrice(BattleFixture w) {
+        var rule = w.appearanceTables.rule();
+        long price = w.appearanceTables.giftPriceDiamond(rule.cardItemId(), rule.cardItemCount(), w.clock.epochMillis());
+        assertThat(price).as("正式表里角色形象现在能送人").isPositive();
+        return price;
+    }
+
+    private static com.game.table.SkillScrollCraftTable regularScroll(BattleFixture w) {
+        return w.skillCraftTables.enabledScrolls().stream().filter(r -> r.getRarityTier() == 0).findFirst().orElseThrow();
+    }
+
     private static long grantProbeItem(BattleFixture w, ScenePlayer player, int config, long count) {
         var result = w.bags.addItems(player, BagType.INVENTORY, Map.of(config, count), Reason.GM_GRANT, 0, "");
         assertThat(result.tip()).as("装备探测资产入包 config=%s", config).isZero();
@@ -1590,8 +1654,9 @@ class InBattleGateMatrixTest {
         int messageId = Contracts.REGISTRY.requireId(row.service(), row.method());
         int before = w.sink.to(player.session().linkId(), player.session().sessionId()).size();
         long requestId = w.request(player, messageId, request.apply(who));
-        if (messageId == Contracts.IDS.travelToZone()) {
-            // 226 不在战斗时是延迟应答：在队检查的结果经逻辑线程回来才回（战斗中是同步 3025，排空也不会多出任何下行）
+        if (messageId == Contracts.IDS.travelToZone() || row.method().equals("ListCraftProxyStalls")) {
+            // 226 不在战斗时是延迟应答：在队检查的结果经逻辑线程回来才回（战斗中是同步 3025，排空也不会多出任何下行）；
+            // 464 战斗与否都先现读队伍名单再派发（ReadFirst），名单经逻辑线程回来才有应答
             w.drain();
         }
         List<MessageContent> all = w.sink.to(player.session().linkId(), player.session().sessionId());
@@ -1647,7 +1712,8 @@ class InBattleGateMatrixTest {
 
     /** 包含跨区、装备、神秘商人与赛季的全部闸（{@code game_scene_battle_gate_rejects_total{gate}}）。 */
     private static final List<String> GATES = List.of("enter_scene", "skill", "attribute", "pet", "bag_sort", "asset", "move", "default",
-            "zone_travel", "equipment", "mystery_merchant", "season", "trial_journal", "spirit_shop", "rewarded_ad", "travel_pass");
+            "zone_travel", "equipment", "mystery_merchant", "season", "trial_journal", "spirit_shop", "rewarded_ad", "travel_pass",
+            "jianghu");
 
     private Map<String, Double> gateRejectsByGate() {
         Map<String, Double> out = new TreeMap<>();
@@ -1681,6 +1747,7 @@ class InBattleGateMatrixTest {
             case REWARDED_AD -> "rewarded_ad";
             case SEASON -> "season";
             case TRIAL_JOURNAL -> "trial_journal";
+            case JIANGHU -> "jianghu";
             case APPEARANCE -> "default";
             default -> throw new AssertionError(row.key() + " 是 GATED，但没有登记它计在哪个闸上（规格 §9 的 gate 取值）");
         };

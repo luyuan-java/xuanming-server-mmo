@@ -431,7 +431,7 @@ class SettlementApplyValuesTest {
         assertThat(f.locks.calls()).isEmpty();
         assertThat(f.messageIds(player)).isEmpty();
         assertThat(f.repo.pendingProgress()).isZero();
-        assertThat(logged(Level.ERROR)).anyMatch(m -> m.contains("金币超出 int64") && m.contains("gold=18446744073709551615"));
+        assertThat(logged(Level.ERROR)).anyMatch(m -> m.contains("currencies rejected") && m.contains("gold_gain=18446744073709551615"));
     }
 
     @Test
@@ -666,6 +666,23 @@ class SettlementApplyValuesTest {
         assertThat(f.count("game.scene.battle.items", "kind", "drop_lost")).isEqualTo(1);
         assertThat(f.gold(player)).isEqualTo(12);
         assertThat(player.battleLedger().has(X)).isTrue();
+    }
+
+    /** 查不到配置行 = 还没热更到本节点，不是「没有这件东西」：整笔延后、什么都不动，按那一头计一次。 */
+    @Test
+    void 掉落或消耗里有本节点还不认识的物品_整笔延后_金币与账本都不动() {
+        ScenePlayer player = f.enter(SESSION, PLAYER);
+
+        Result gained = apply(player, plain(X).setGoldGain(12).addItemsGained(item(DROP, 3)).addItemsGained(item(999_999, 1)).build());
+        Result consumed = apply(player, plain(X).setGoldGain(12).addItemsConsumed(item(999_999, 1)).build());
+
+        assertThat(gained.outcome()).isEqualTo(Outcome.DEFERRED);
+        assertThat(consumed.outcome()).isEqualTo(Outcome.DEFERRED);
+        assertThat(f.gold(player)).isZero();
+        assertThat(inventory(player).total(DROP)).isZero();
+        assertThat(player.battleLedger().has(X)).isFalse();
+        assertThat(f.count("game.scene.battle.items", "kind", "drop_config_missing")).isEqualTo(1);
+        assertThat(f.count("game.scene.battle.items", "kind", "consume_config_missing")).isEqualTo(1);
     }
 
     /**

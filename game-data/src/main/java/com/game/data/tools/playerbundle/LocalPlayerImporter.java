@@ -12,7 +12,7 @@ import java.sql.SQLException;
  * 把导入计划写进本地库：第一段「占位并写入」、第三段「发布」（第二段是 Redis 清理，在调用方）。
  *
  * <p><b>为什么分段、为什么中途失败是 fail-closed</b>：第一段在一个事务里把玩家行写成 (新 epoch E, 未释放, 租约 = {@link #IMPORT_HOLD_LEASE})
- * 并写好玩法数据。这个租约永不过期，所以从这一刻起 login 的夺权（「已释放或租约过期」才成功）一律拿不到归属、回 2005，玩家进不来；
+ * 并写好玩法数据。这个租约永不过期，所以从这一刻起 login 的夺权（「已释放或租约过期」才成功）一律拿不到归属，玩家进不来；
  * 本地残留的旧写者（epoch &lt; E）的写回、续约、释放全被围栏挡掉。第三段确认占位还是自己的（epoch = E、未释放、租约 = 哨兵值）才置为已释放，
  * 玩家才能登录。任一段之后中断，玩家都停在「进不来」，不会以半成品被加载；带 {@code --replace} 重跑即可（重跑认得这个占位）。
  *
@@ -111,7 +111,7 @@ final class LocalPlayerImporter {
         boolean autoCommit = connection.getAutoCommit();
         connection.setAutoCommit(false);
         try {
-            com.game.common.player.PlayerRouteAuthority.lock(connection,java.util.List.of(plan.playerId()),java.util.List.of((int)plan.zoneId()),5);
+            com.game.common.player.PlayerRouteAuthority.lock(connection,java.util.List.of(plan.playerId()),5);
             LocalState local = readOwner(plan.playerId(), true);
             if (local.exists() && !tradeAdmission(plan.playerId(), true)) {
                 throw new Refused("本地角色存在交易锁、账号归属修订损坏或修订耗尽，禁止覆盖");
@@ -286,14 +286,6 @@ final class LocalPlayerImporter {
             bindU64(ps, 3, epoch);
             ps.setLong(4, nowMs);
             ps.executeUpdate();
-        }
-    }
-
-    private void rollbackQuietly() {
-        try {
-            connection.rollback();
-        } catch (SQLException ignored) {
-            // 回滚失败时连接已坏，事务随连接关闭由库回滚；保留原始失败
         }
     }
 }

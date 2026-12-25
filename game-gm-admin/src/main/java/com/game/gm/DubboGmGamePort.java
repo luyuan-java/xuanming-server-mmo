@@ -6,10 +6,14 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.game.api.MailAdminService;
 import com.game.api.MatchInternalService;
+import com.game.api.proto.SceneNodeInfo;
+import com.game.api.rpc.NodeRpcClients;
 import com.game.common.deadline.Deadline;
 import com.game.common.player.PlayerHomeZones;
 import com.game.common.player.PlayerProfiles;
 import com.game.common.player.PlayerProfiles.Profile;
+import com.game.common.token.GmPlayerCommandAuth;
+import com.game.discovery.NodeDirectory;
 import com.game.discovery.location.PlayerLocationDirectory;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.proto.PlayerLocation;
@@ -38,14 +42,10 @@ import com.game.proto.match.ReviewBattleScriptRequest;
 import com.game.proto.match.ReviewBattleScriptResponse;
 import com.game.proto.scene_node.GmExecutePlayerCommandRequest;
 import com.game.proto.scene_node.GmExecutePlayerCommandResponse;
-import com.google.protobuf.CodedOutputStream;
-import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -53,24 +53,22 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 原生 Java 服务适配器：玩家只读查 {@link PlayerProfiles}/{@link PlayerHomeZones} 与 Redis 目录，
  * 发件经 {@link MailAdminService}，战斗剧本审核经 {@link MatchInternalService}，
- * 在线玩家 GM 命令按 {@code gm-player-command-v1} 签名后交给场景执行器。
+ * 在线玩家命令按 {@link GmPlayerCommandAuth} 签名，按节点目录直连玩家所在的场景节点。
  */
 public final class DubboGmGamePort implements GmGamePort {
 
-    public static final String PLAYER_COMMAND_METHOD = "/scene_node.SceneNodeGrpc/GmExecutePlayerCommand";
     private static final BigInteger MAX_UINT64 = new BigInteger("18446744073709551615");
     private static final Set<String> PLAYER_CMD_FIELDS = Set.of(
             "operation", "arguments", "requestId", "playerId", "operator", "reason", "issuedAtMs");
 
+    /** 把签好的命令直连发给一个场景节点；不重试。 */
     @FunctionalInterface
-    public interface PlayerCommandExecutor {
-        CompletableFuture<GmExecutePlayerCommandResponse> execute(int targetNodeId, GmExecutePlayerCommandRequest signedRequest);
+    public interface SceneCommandCall {
+        CompletableFuture<GmExecutePlayerCommandResponse> execute(NodeRpcClients.Target scene, Duration timeout, GmExecutePlayerCommandRequest signed);
     }
 
     private final ObjectMapper mapper;
@@ -82,7 +80,8 @@ public final class DubboGmGamePort implements GmGamePort {
     private final String mailAdminSecret;
     private final MatchInternalService matchInternal;
     private final String matchOpsSecret;
-    private final PlayerCommandExecutor playerExecutor;
+    private final NodeDirectory<SceneNodeInfo> scenes;
+    private final SceneCommandCall sceneCommands;
     private final String playerCommandSecret;
     private final long budgetMillis;
 
@@ -95,7 +94,8 @@ public final class DubboGmGamePort implements GmGamePort {
                            String mailAdminSecret,
                            MatchInternalService matchInternal,
                            String matchOpsSecret,
-                           PlayerCommandExecutor playerExecutor,
+                           NodeDirectory<SceneNodeInfo> scenes,
+                           SceneCommandCall sceneCommands,
                            String playerCommandSecret,
                            long budgetMillis) {
         this.mapper = Objects.requireNonNull(mapper, "mapper");
@@ -107,7 +107,8 @@ public final class DubboGmGamePort implements GmGamePort {
         this.mailAdminSecret = mailAdminSecret == null ? "" : mailAdminSecret.strip();
         this.matchInternal = matchInternal;
         this.matchOpsSecret = matchOpsSecret == null ? "" : matchOpsSecret.strip();
-        this.playerExecutor = playerExecutor;
+        this.scenes = scenes;
+        this.sceneCommands = sceneCommands;
         this.playerCommandSecret = playerCommandSecret == null ? "" : playerCommandSecret.strip();
         this.budgetMillis = Math.max(500L, Math.min(10_000L, budgetMillis));
     }
@@ -119,8 +120,8 @@ public final class DubboGmGamePort implements GmGamePort {
 
     @Override
     public boolean playerCommandsEnabled() {
-        return playerExecutor != null && presence != null && locations != null
-                && playerCommandSecret.getBytes(StandardCharsets.UTF_8).length >= 32;
+        return scenes != null && sceneCommands != null && presence != null && locations != null
+                && GmPlayerCommandAuth.configured(playerCommandSecret);
     }
 
     @Override
@@ -362,6 +363,7 @@ public final class DubboGmGamePort implements GmGamePort {
         Deadline deadline = Deadline.after(budgetMillis);
         PlayerPresence sess;
         PlayerLocation loc;
+        SceneNodeInfo scene;
         try {
             sess = presence.findStrictAsync(playerId).toCompletableFuture()
                     .get(deadline.remainingMillis(), TimeUnit.MILLISECONDS).orElse(null);
@@ -376,6 +378,11 @@ public final class DubboGmGamePort implements GmGamePort {
             loc = holder.status() == PlayerLocationDirectory.LocationStatus.ONLINE ? holder.location() : null;
             if (loc == null || loc.getSceneNodeId() == 0) {
                 throw new CallFailure("PLAYER_NOT_IN_SCENE", "玩家尚未进入场景，不能执行在线命令", false, 0);
+            }
+            scene = scenes.findAsync(loc.getZoneId(), loc.getSceneNodeId())
+                    .get(deadline.remainingMillis(), TimeUnit.MILLISECONDS).orElse(null);
+            if (scene == null || scene.getRpcPort() == 0 || scene.getRpcHost().isBlank()) {
+                throw new CallFailure("SCENE_NOT_FOUND", "玩家所在的场景节点不在节点目录里，请稍后重试", false, 0);
             }
         } catch (CallFailure e) {
             throw e;
@@ -396,8 +403,10 @@ public final class DubboGmGamePort implements GmGamePort {
                 .setExpectedLoginGeneration(loc.getOwnerEpoch())
                 .setIssuedAtMs(issued);
         applyPlayerCommand(builder, operation, args);
-        GmExecutePlayerCommandRequest signed = signPlayerCommand(builder.build(), playerCommandSecret, issued / 1000L, Long.toUnsignedString(requestId));
-        GmExecutePlayerCommandResponse resp = awaitRpc(playerExecutor.execute(loc.getSceneNodeId(), signed), true);
+        GmExecutePlayerCommandRequest signed = GmPlayerCommandAuth.sign(builder.build(), playerCommandSecret);
+        GmExecutePlayerCommandResponse resp = awaitRpc(sceneCommands.execute(
+                new NodeRpcClients.Target(scene.getRpcHost(), scene.getRpcPort(), scene.getInstanceId()),
+                Duration.ofMillis(deadline.remainingMillis()), signed), true);
         int tip = resp.hasErrorMessage() ? resp.getErrorMessage().getId() : 0;
         if (tip != 0) {
             throw new CallFailure("SERVER_TIP", "服务器未确认命令完成，请保留原工单核对", true, tip);
@@ -468,33 +477,6 @@ public final class DubboGmGamePort implements GmGamePort {
                 .put("reject", resp.getReject().name());
     }
 
-    /** 按 {@code gm-player-command-v1} 规范签发 {@code GmExecutePlayerCommandRequest.auth}。 */
-    public static GmExecutePlayerCommandRequest signPlayerCommand(GmExecutePlayerCommandRequest request,
-                                                                  String secret, long epochSec, String nonce) {
-        GmExecutePlayerCommandRequest clean = request.toBuilder().clearAuth().build();
-        byte[] wire = new byte[clean.getSerializedSize()];
-        CodedOutputStream out = CodedOutputStream.newInstance(wire);
-        out.useDeterministicSerialization();
-        try {
-            clean.writeTo(out);
-            out.checkNoSpaceLeft();
-            String bodyHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(wire));
-            String canonical = String.join("\n",
-                    clean.getOperator(),
-                    Long.toString(epochSec),
-                    nonce,
-                    PLAYER_COMMAND_METHOD,
-                    Integer.toUnsignedString(clean.getTargetNodeId()),
-                    "gm-player-command-v1\n" + bodyHash);
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(secret.strip().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            String sig = HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
-            return clean.toBuilder().setAuth(clean.getOperator() + "|" + epochSec + "|" + nonce + "|" + sig).build();
-        } catch (IOException | GeneralSecurityException e) {
-            throw new IllegalStateException("gm-player-command-v1 签名失败", e);
-        }
-    }
-
     private void applyPlayerCommand(GmExecutePlayerCommandRequest.Builder builder, String op, ObjectNode args) {
         switch (op) {
             case "currency.add" -> {
@@ -549,6 +531,7 @@ public final class DubboGmGamePort implements GmGamePort {
                 .setTitle(node.path("title").asText(""))
                 .setBody(node.path("body").asText(""))
                 .setExpireMs(parsePositiveUint64(node.path("expireMs").asText(""), "expireMs"));
+        GmCommandJournal.approvalOf(node).ifPresent(b::setApproval);
         if (personal) {
             b.setRecipientPlayerId(parsePositiveUint64(node.path("recipientPlayerId").asText(""), "recipientPlayerId"));
         }
@@ -599,6 +582,11 @@ public final class DubboGmGamePort implements GmGamePort {
     }
 
     private <T> T awaitRpc(CompletableFuture<T> future, boolean writing) {
+        return awaitRpc(future, budgetMillis, writing);
+    }
+
+    /** 等一次内部调用。对端不认身份或参数时没有执行；其余失败在写操作里一律算结果未知。 */
+    static <T> T awaitRpc(CompletableFuture<T> future, long budgetMillis, boolean writing) {
         try {
             return future.get(budgetMillis, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
@@ -606,7 +594,7 @@ public final class DubboGmGamePort implements GmGamePort {
             throw new CallFailure("CANCELLED", "游戏服务调用被中断", writing, 0);
         } catch (Exception e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
-            if (cause instanceof SecurityException) {
+            if (cause instanceof SecurityException || NodeRpcClients.isUnauthenticated(cause)) {
                 throw new CallFailure("UNAUTHENTICATED", "内部签名认证被拒绝", false, 0);
             }
             if (cause instanceof IllegalArgumentException) {

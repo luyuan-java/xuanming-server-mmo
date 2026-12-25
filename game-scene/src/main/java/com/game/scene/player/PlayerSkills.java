@@ -4,7 +4,6 @@ import com.game.player.store.state.PlayerSkillBookState;
 import com.game.player.store.state.PlayerSkillEntry;
 import com.game.player.store.state.SkillLoadoutSchemeState;
 import com.google.protobuf.UnknownFieldSet;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,14 +42,12 @@ public final class PlayerSkills {
     }
 
     public static PlayerSkills restore(PlayerSkillBookState state) { return new PlayerSkills(state); }
-    public static PlayerSkills empty() { return restore(PlayerSkillBookState.getDefaultInstance()); }
     public List<PlayerSkillEntry> entries() { return List.copyOf(entries.values()); }
     public boolean contains(int id) { return entries.containsKey(id); }
     public int rank(int id) { return entries.containsKey(id) ? entries.get(id).getRank() : 0; }
 
     public int activeLoadoutSchemeId() { return activeLoadoutSchemeId; }
     public SkillLoadoutSchemeState loadoutScheme(int schemeId) { return loadoutSchemes.get(schemeId); }
-    public Map<Integer, SkillLoadoutSchemeState> loadoutSchemes() { return Collections.unmodifiableMap(loadoutSchemes); }
     public long loadoutStateVersion() { return loadoutStateVersion; }
     public String loadoutLastRequestId() { return loadoutLastRequestId; }
     public long loadoutLastBaseVersion() { return loadoutLastBaseVersion; }

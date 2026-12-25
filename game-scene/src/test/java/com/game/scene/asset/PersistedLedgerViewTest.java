@@ -46,7 +46,7 @@ class PersistedLedgerViewTest {
                 int stream = STREAMS[s];
                 assertThat(persisted.epochOf(stream)).isEqualTo(live.epochOf(stream));
                 for (long epoch = epochs[s] - 1; epoch <= epochs[s] + 1; epoch++) {
-                    for (long seq = 0; seq <= next[s] + 1_100; seq++) {
+                    for (long seq = 0; seq <= next[s] + AssetOpLedger.WINDOW_BITS + 76; seq++) {
                         AssetSeqState state = live.classify(stream, epoch, seq);
                         seen.add(state);
                         assertThat(persisted.classify(stream, epoch, seq)).as("stream=%d epoch=%d seq=%d", stream, epoch, seq)

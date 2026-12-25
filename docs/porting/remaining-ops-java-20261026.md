@@ -13,7 +13,7 @@ Java 基线 `03a0708d35b1e938d59f51c4e868b45f88ed9da5`；C++ / Go 固定基线 `
 | 7.5 契约 BREAK | `tools/proto_generator/protogen/internal/persistschema/ledger.go` 已做持久字段冻结/退役台账；`docs/design/published-contract-compatibility-20261017.md` 是双发布契约兼容方案，不能把方案当已完成运行时版本入口 | `tools/ContractSync.java` 做受管输入重建/漂移检测，`.github/workflows/contract-drift.yml` 提示变化；当前没有通用客户端 BREAK 审批闸 | 缺消息号、tip、字段 wire/presence、enum 的语义差异闸与明确审批原件。Java 工具在同步前读描述与权威输入，不手改受管产物；不能用持久字段台账代替客户端兼容判据，也不能猜旧客户端的业务 UUID。需先确定发行契约版本及审批格式。 |
 | 7.5 导航 | C++ 当前地图导航由原生导航系统提供；以固定源码和受管地图输入为准 | `CurrentMapNavigation` / `SceneNavigation` 已支持当前三图保守栅格导航；SceneWorld 移动裁决、撞墙清速与 133 通知已接通 | “Java 尚无导航”已过时。更广地图/原生多边形寻路与动态网格能力需要另作可达性、碰撞与路径质量对照，不能凭三图移动用例宣称全部导航等价。 |
 | 7.6 发布/告警 | `tools/scripts/release_preflight.ps1`、`make_release.ps1`、`lib/release_common.ps1`、`.github/workflows/release.yml` 有秘密/配置静态预检、版本/提交/镜像/制品清单；K8s 中有资产通道、路由、DB 重试、epoch、持久化、玩家收件箱、placement、rank、Redis 告警 | Java 已有 Dockerfile、build-info、指标与 readiness 组件；未发现 Java K8s/Helm、发行工作流或对应告警规则 | 缺 Java 运维 CLI、制品清单、部署与 HA 演练。工具使用 Java 显式配置并调用标准部署接口，不移植 PowerShell/Go 服务架构。先按真实服务矩阵形成整栈，再生成发布门禁、PDB/反亲和/滚动策略及告警，失败演练须核经济和归属不变量。 |
-| 审计 Kafka 持久性 | `deploy/k8s/manifests/infra/kafka-topic-init.yaml` 有 topic/分区/保留期与按部署选择 RF1/RF3；不能据此推断所有生产路径已强制 minISR | `AuditPipeline` 已启用 `acks=all` 与幂等 producer；`DataNode` 关闭自动提交；原 audit topic 初始化只核分区和主人配置 | 本轮补显式副本/minISR 生产门禁与真实 metadata 检验，见 §3。既有对局结果 `BattleResultTopics` 已有独立 RF/minISR 门禁，未改其路径。 |
+| 审计 Kafka 持久性 | `deploy/k8s/manifests/infra/kafka-topic-init.yaml` 有 topic/分区/保留期与按部署选择 RF1/RF3；不能据此推断所有生产路径已强制 minISR | `AuditPipeline`（2026-12-25 起是 game-data 的 `KafkaAuditPublisher`）已启用 `acks=all` 与幂等 producer；`DataNode` 关闭自动提交；原 audit topic 初始化只核分区和主人配置 | 本轮补显式副本/minISR 生产门禁与真实 metadata 检验，见 §3。既有对局结果 `BattleResultTopics` 已有独立 RF/minISR 门禁，未改其路径。 |
 
 ## 2. 分布式与强一致不能仅以类名验收
 
@@ -22,7 +22,7 @@ Java 基线 `03a0708d35b1e938d59f51c4e868b45f88ed9da5`；C++ / Go 固定基线 `
 | 多实例调度与领导者围栏 | `WorldChannelControlPlane.start` 创建 coordinator、按 zone 的 `WorldLeaderLock`、独立续租 runner 和目录 publisher；`WorldChannelStore.write` 的 Lua 同时比 leader token 与 planVersion；目录发布也比两者。SceneIdAllocator 失租回调连接 coordinator | `WorldLeaderLockTest`、`WorldPlanRedisIntegrationTest`、planner/rebalance 测试。仍需多副本实环境失租/响应延迟/旧 leader 恢复验证；不能把 Redis HA 切换后的持久水位当作已由这些单测证明。 |
 | 节点与玩家持有者 | `SceneNode.start` 领取 NodeIdLease；玩家权威存储写入携 owner_epoch，final-save 使用原准入和终态记录；不同于只靠节点目录 TTL | `NodeIdLeaseTest`、玩家存储/终态恢复测试及本轮排空工作。节点目录空本身不是节点确实停机的证明；退休热清理依赖 §4。 |
 | TiDB 强读 | `StrongTiDbConnectionPolicy` 在 Druid 初始化前安装 snapshot 空/staleness=0/lowres=OFF/strict/leader/pessimistic/RC，建表/提供服务前在同一连接核验。`PlayerSqlAuthorityAutoConfiguration`、`GlobalMatchConfiguration`、`ActivityConfiguration` 的生产门禁已接；好友本轮另有专属门禁修正 | `GlobalMatchStoreIntegrationTest`、`BattleCompletionStoreTiDbTest`、`GuildActivityStoreTiDbTest`、`AssetOpSqlProofTiDbTest`、`ZoneMergeSqlAuthorityTiDbTest` 等是实库入口，默认跳过不等于通过。邮件/排行榜本轮发现并补上 prod 禁止 require-tidb=false，见 §3。 |
-| Kafka 持久确认和位点 | `AuditPipeline` producer 配置；`DataNode.consumerProperties` 的 `enable.auto.commit=false`；`ConsumerLoop` 先 sink.insert 成功再 commitSync，重试暂停期间仍轮询，被收回分区即废弃批次不提交 | `ConsumerLoopTest` 覆盖落库后提交、暂态失败、毒丸隔离、rebalance 与停止；`KafkaAuditPipelineTest` 覆盖真 broker 生产→消费→落库、重复/坏记录、换消费者与大快照。新门禁测试不替代 RF3 下 broker 故障实测。 |
+| Kafka 持久确认和位点 | `KafkaAuditPublisher`（原 `AuditPipeline`）producer 配置；`DataNode.consumerProperties` 的 `enable.auto.commit=false`；`ConsumerLoop` 先 sink.insert 成功再 commitSync，重试暂停期间仍轮询，被收回分区即废弃批次不提交 | `ConsumerLoopTest` 覆盖落库后提交、暂态失败、毒丸隔离、rebalance 与停止；`KafkaAuditPipelineTest` 覆盖真 broker 生产→消费→落库、重复/坏记录、换消费者与大快照。新门禁测试不替代 RF3 下 broker 故障实测。 |
 | 跨区与滚动恢复 | Java 已有 TravelRouter 的 SqlZoneMergeFence 接线、跨区重定向、待落点/新 epoch 接管、主动切线与终态补偿；本轮继续 5.5 排空疏散 | 现有 robot channel/travel 与 SQL 恢复测试应纳入部署验收。C++ `rolling-update-restart-resilience-tests.md` 明注历史实验边界，曾出现 gate 滚动后会话丢失；“连接仍在”不是资产/世界/对局连续性的证明。不能照历史标题宣称 HA 验收已完成。 |
 
 实环境还应逐项注入：停一个调度副本、旧租约恢复、延迟回包、TiDB leader 切换/超时、Kafka ISR 不足/消费者 rebalance、Redis 重启或主从切换、跨区源节点释放前后退出、排空时长耗尽。每项留原请求、SQL 原件、epoch/version、位点、客户端终局与最终状态摘要；同一未知操作必须重试原 ID。
@@ -41,7 +41,9 @@ MailConfiguration / RankConfiguration 的连接策略工厂经 Spring Environmen
 
 内部资产审计枚举增加 `TX_EQUIP_ENHANCE=27`、`TX_EQUIP_INLAY=28`、`TX_EQUIP_GEM_REMOVE=29`，与固定 C++ 的 `proto/common/rollback/transaction_log.proto` 对应；scene 资产流水映射由装备批次提供。这是 Java 自有内部协议，不是手改客户端受管契约。
 
-## 4. 7.3 永久退休与热状态工具（已落盘，待构建/实库验证）
+## 4. 7.3 永久退休与热状态工具（已作废）
+
+> 2026-12-25：合服改成只写映射（`docs/design/live-zone-merge.md`），源区不再需要永久退役，本节的工具与证明流程已删除，只作历史保留。`NodeDirectory` 的 v2 目录格式仍在用。
 
 `ZoneMergeStore.withRetirementProof` 持有同一 SQL 事务的 route_meta 与源/目标 128 个分片锁，限时 30 秒：只接受正向合服 state=5（finish 完成、尚未 release），核 run/hash/generation、zone_merged_into 精确原件、源区 manual_status=2、迁后条目、全服 owner_released 与 final-save。回调失败保留原冻结；已有 release、反向撤销、marker 或世代改变均拒绝。Redis 成功但 SQL 提交结果未知时仍保留永久屏障，续跑原 run，绝不自动解冻。
 

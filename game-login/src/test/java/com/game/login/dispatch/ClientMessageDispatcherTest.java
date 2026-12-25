@@ -32,6 +32,7 @@ import com.game.proto.login.LoginNodeDisconnectRequest;
 import com.game.proto.login.LoginRequest;
 import com.game.proto.login.LoginResponse;
 import com.game.table.CommonErrorTip;
+import com.game.table.LoginErrorTip;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import io.micrometer.core.instrument.Timer;
@@ -39,6 +40,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -328,16 +330,20 @@ class ClientMessageDispatcherTest {
     }
 
     @Test
-    void 指标_业务拒绝与成功按应答体的error_message区分() {
+    void 指标_按应答体的error_message区分_标了fault的码算内部故障() {
         login.behavior = r -> CompletableFuture.completedFuture(HandlerReply.of(LoginResponse.getDefaultInstance()));
         enter.behavior = r -> CompletableFuture.completedFuture(HandlerReply.of(EnterGameResponse.newBuilder()
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(2028)).build()));
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(LoginErrorTip.login_error.kLoginInProgress_VALUE)).build()));
+        create.behavior = r -> CompletableFuture.completedFuture(HandlerReply.of(CreatePlayerResponse.newBuilder()
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(LoginErrorTip.login_error.kLoginAccountDataLoadFailed_VALUE)).build()));
         ClientMessageDispatcher dispatcher = dispatcher(DIRECT);
 
         dispatcher.dispatch(call(48, LoginRequest.getDefaultInstance())).join();
         dispatcher.dispatch(call(26, EnterGameRequest.getDefaultInstance())).join();
         dispatcher.dispatch(call(17, LeaveGameRequest.getDefaultInstance())).join();
+        dispatcher.dispatch(call(14, CreatePlayerRequest.getDefaultInstance())).join();
 
+        assertThat(requests("CreatePlayer", "internal_error")).as("读库失败 2029 是故障码，告警要看得见").isEqualTo(1);
         assertThat(requests("Login", "ok")).as("全默认值的成功应答（0 字节）也是成功").isEqualTo(1);
         assertThat(requests("EnterGame", "business_error")).isEqualTo(1);
         assertThat(requests("LeaveGame", "ok")).as("空应答类型不回包，按成功计").isEqualTo(1);
@@ -371,8 +377,8 @@ class ClientMessageDispatcherTest {
         PlayerStore store = mock(PlayerStore.class);
         when(store.listPlayers("robot_0001")).thenReturn(List.of());
         InMemoryLoginTokens tokens = new InMemoryLoginTokens();
-        LoginHandler realLogin = new LoginHandler(new AccountLogin(LoginAuthenticator.withDevPassword(
-                new DevPasswordRule("secret", List.of("robot_")), tokens), store, tokens, new InMemoryLoginDevices(3)));
+        LoginHandler realLogin = new LoginHandler(new AccountLogin(new LoginAuthenticator(
+                new DevPasswordRule("secret", List.of("robot_")), tokens, Map.of()), store, tokens, new InMemoryLoginDevices(3)));
         ClientMessageDispatcher dispatcher = new ClientMessageDispatcher(registry, List.of(realLogin), DIRECT, metrics);
 
         ClientReply reply = dispatcher.dispatch(call(48,

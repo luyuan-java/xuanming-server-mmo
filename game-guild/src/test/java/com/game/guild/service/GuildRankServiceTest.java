@@ -112,7 +112,6 @@ class GuildRankServiceTest {
         assertThatThrownBy(() -> page(1, 20, 0)).isInstanceOf(DependencyException.class);
         f.zones.clear();
         assertThat(page(1, 20, 0).getErrorMessage()).isEqualTo(GuildTip.HOME_ZONE_UNKNOWN.proto());
-        assertThat(f.fenceZones).isEmpty();
     }
 
     @Test

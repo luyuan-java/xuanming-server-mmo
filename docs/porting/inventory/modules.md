@@ -150,7 +150,7 @@ mmorpg 的玩法模块是 scene 进程内、单线程 ECS 上的一组无状态 
 - depends on: id-segment-client（tx_id 走 `txlog` 号段）、Kafka
 - behavior: 每次货币增减、补缴抵扣、物品创建 / 销毁 / 淘汰 / 整理退役 / 转移都发一条 `TransactionLogEntry{tx_id, timestamp(秒), tx_type(27 种), from/to_player, item_uuid, item_config_id, item_quantity, currency_type, currency_delta, balance_before/after, correlation_id, extra, zone_id}`；topic 有效名 = `transaction_log_topic_g<N>`（N 来自部署配置 `AuditTopicGeneration`，0 当 1，与 Go 消费端同一规则）；分区键 = from_player 否则 to_player（按玩家有序）；生产者盖 zone_id。fire-and-forget：拿不到 tx_id 时**整条丢弃**（fail-closed，记 ERROR），Kafka 发送失败只记日志。
 - internal: Java 版有自己的存储且不与 Go data_service 混部，所以 Java 需要：自己的流水 topic（或直接异步批量写 MySQL `game` 的流水表）、全局唯一 tx_id（Java 现成 `com.game.common.id.Snowflake` + 节点号租约即可，不必照抄号段）、按玩家分区有序。只是审计，不影响玩法结果。
-- java: done（2026-10-03，批次 2.3a）— 货币变动经 `CurrencyService` → `KafkaAssetAudit` → `AuditPipeline` 发 `game-transaction-log-g<N>`，game-data 落 `transaction_log`；号用全服号段租约上的雪花（不照抄号段）；没被确认的完整写兜底日志。物品类流水随背包批次
+- java: done（2026-10-03，批次 2.3a；2026-12-25 起改为 `OutboxAssetAudit` 随存档写发件箱、game-data 转发）— 货币变动经 `CurrencyService` → `KafkaAssetAudit` → `AuditPipeline` 发 `game-transaction-log-g<N>`，game-data 落 `transaction_log`；号用全服号段租约上的雪花（不照抄号段）；没被确认的完整写兜底日志。物品类流水随背包批次
 - size: M
 - robot: none（Go 侧只有单测）
 - hazards: ① 流水是「尽力而为」：Kafka 不可用或号段耗尽时资产照改、流水丢失，回滚 / 追溯链会断；② `timestamp` 只到秒，同一秒多条要靠 tx_id 排序，而号段 tx_id 不保证时间序；③ 裸 topic 名会被 broker 自动建成 1 分区，消费端分区契约永久失配——世代后缀是硬约束。
@@ -174,7 +174,7 @@ mmorpg 的玩法模块是 scene 进程内、单线程 ECS 上的一组无状态 
 - depends on: id-segment-client（`snapshot` 号段）、Kafka、完整玩家 marshal（含 bag / mission / currency）
 - behavior: 登录完成与登出时把 `player_database` 与 `player_database_1` 两个 blob 整份序列化，包成 `PlayerSnapshotEntry{snapshot_id, player_id, snapshot_time, trigger, 两个 blob, schema_version="v1", zone_id, total_bytes}` 发 `player_snapshot_topic_g<N>`（键 = player_id）。号段没号或 Kafka 失败就跳过（fail-closed，记 ERROR），不影响正常存盘。
 - internal: Java 若要回滚能力：在写回同一时刻把玩家记录整份拷到 `game.player_snapshot`（异步、可丢），ID 用 Java Snowflake。回滚执行本身属于 data_service / GM 运维面（另一区域），基线 scene 侧也还没实现。
-- java: done（2026-10-03，批次 2.3b）— `SceneWorld` 进场成功拍 LOGIN、离场 / 停服写回拍 LOGOUT（与写回同一份 `PlayerSave`），经 `AuditPipeline` 发 `game-player-snapshot-g<N>`；号用全服雪花；序列化后超 `game.scene.snapshot-max-bytes` 丢弃并计数（对应 hazard ③）；不记 total_bytes（hazard ①）
+- java: done（2026-10-03，批次 2.3b）— `SceneWorld` 进场成功拍 LOGIN、离场 / 停服写回拍 LOGOUT（与写回同一份 `PlayerSave`），经 `AuditPipeline`（2026-12-25 起是发件箱）发 `game-player-snapshot-g<N>`；号用全服雪花；序列化后超 `game.scene.snapshot-max-bytes` 丢弃并计数（对应 hazard ③）；不记 total_bytes（hazard ①）
 - size: S
 - robot: none
 - hazards: ① `total_bytes` 是第一次序列化时的长度，写进字段后再序列化长度会变（varint 位数），记录值比实际小几个字节；② 快照只在登录 / 登出两个时刻，长在线玩家没有中间点；③ 无压缩，整份玩家记录进 Kafka，玩家记录变大时单条消息可能超 broker 上限。
@@ -258,9 +258,9 @@ mmorpg 的玩法模块是 scene 进程内、单线程 ECS 上的一组无状态 
 - client messages: 195（与自动发奖）
 - tables: Reward（`reward[2]{reward_item, reward_count}`）、Item、Mission.reward_id / auto_reward
 - depends on: bag-orchestration-service, mission-core
-- behavior: 奖励只解释为**物品**（不发货币）：每条 item / count 必须非 0 且物品存在、同物品累加不溢出，否则 1002；奖励为空 1002。领奖资格：不在待领 → 已完成回 12000 `kRewardAlreadyClaimed`，否则 5002 `kMissionIdNotInRewardList`；待领但完成位缺失（存档不一致）→ 1002；`reward_id=0` → 1002；无背包组件 → 1003。发放进人物背包（kInventory，不淘汰），流水 TX_QUEST_REWARD；整批预检失败（批量满包 6006 `kBagItemNotStacked`、发不出号 6004、被封禁 1005）不改包、不消耗领取权；**发放成功后才清待领位**（同一事件循环内同步，无竞态窗口）。
+- behavior: 奖励只解释为**物品**（不发货币）：每条 item / count 必须非 0 且物品存在、同物品累加不溢出，否则 1002；奖励为空 1002。领奖资格：不在待领 → 已完成回 12000 `kRewardAlreadyClaimed`，否则 5002 `kMissionIdNotInRewardList`；待领但完成位缺失（存档不一致）→ 1002；`reward_id=0` → 1002；无背包组件 → 1003。发放进人物背包（kInventory，不淘汰），流水 TX_QUEST_REWARD；整批预检失败（批量满包 6014 `kBagInsufficientBagSpace`、发不出号 6004、被封禁 1005）不改包、不消耗领取权；**发放成功后才清待领位**（同一事件循环内同步，无竞态窗口）。
 - internal: Java 同样「先入包、后清领取位」，两者随同一次写回落盘。
-- java: done（2026-10-03，批次 2.5）— `MissionTables` 加载时按基线规则合并奖励；`MissionService.claim` 经 `BagService` 整批进人物背包（满包 6006、发不出号 6004、全服禁发 1005，失败保留领奖资格），流水 TX_QUEST_REWARD = 7、extra 带任务号；每玩家物品禁发基线无生产写入方，不做
+- java: done（2026-10-03，批次 2.5）— `MissionTables` 加载时按基线规则合并奖励；`MissionService.claim` 经 `BagService` 整批进人物背包（满包 6014、发不出号 6004、全服禁发 1005，失败保留领奖资格），流水 TX_QUEST_REWARD = 7、extra 带任务号；每玩家物品禁发基线无生产写入方，不做
 - size: S
 - robot: Go `features_smoke_scenario.go`（claim 选项）
 - hazards: ① （已澄清）基线整批入包前在 `Bag::ReserveForBatchAdd` 按整批实例数预检铸号（`bag_system.cpp:250-257`），Java `Bag.add` 规划后一次铸齐整批 guid 再改状态，两边都不会半批写入，领奖失败重试不会重复发放；② reward 模块的 bitset 工具是死代码，不需要移植。

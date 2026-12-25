@@ -1,6 +1,7 @@
 package com.game.audit;
 
 import com.game.common.KafkaNames;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -12,7 +13,7 @@ import java.util.Objects;
  * 本机 broker 还不能删 topic，换分区数只能升代次。
  *
  * <p>基名随部署命名空间：{@code <ns>-transaction-log}、{@code <ns>-player-snapshot}（缺省 {@code game-…}），由注入的 {@link KafkaNames} 给出；
- * 生产方（scene）与消费方（data）各用自己进程的 {@code KafkaNames} bean 构造本类，两端必须是同一个命名空间。
+ * 生产（审计发件箱转发器）与消费都在 game-data，用进程的 {@code KafkaNames} bean 构造本类。
  */
 public final class AuditTopics {
 
@@ -25,6 +26,12 @@ public final class AuditTopics {
             "retention.ms", "2592000000",
             "retention.bytes", "-1",
             "cleanup.policy", "delete");
+    private static final String MAX_MESSAGE_BYTES = "max.message.bytes";
+    /** 单条快照消息的上限 16 MiB（同 Go data_service）：一份快照可达 4 MiB，broker 缺省的约 1 MiB 装不下。流水沿用缺省。 */
+    public static final int PLAYER_SNAPSHOT_MAX_MESSAGE_BYTES = 16 << 20;
+    /** 死信比原件多出的消息头留的余量（同 Go {@code deadLetterHeaderHeadroom}）。 */
+    private static final int DEAD_LETTER_HEADROOM_BYTES = 64 << 10;
+    private static final int DEAD_LETTER_MIN_MESSAGE_BYTES = 2 << 20;
 
     private final String transactionLogBase;
     private final String playerSnapshotBase;
@@ -58,21 +65,41 @@ public final class AuditTopics {
     }
 
     public TopicSpec playerSnapshot(int generation) {
-        return new TopicSpec(name(playerSnapshotBase, generation), PLAYER_SNAPSHOT_PARTITIONS, RETENTION);
+        Map<String, String> configs = new HashMap<>(RETENTION);
+        configs.put(MAX_MESSAGE_BYTES, Integer.toString(PLAYER_SNAPSHOT_MAX_MESSAGE_BYTES));
+        return new TopicSpec(name(playerSnapshotBase, generation), PLAYER_SNAPSHOT_PARTITIONS, configs);
     }
 
-    /** 当前代次的全部审计 topic（生产方与消费方都核对这一组）。 */
+    /**
+     * 一个消费组的死信 topic（同 Go {@code kafkautil.DeadLetterTopicSpecFor}）：单分区、保留 90 天，单条上限盖得住原件加死信头——
+     * 放不下原件的话，那一条就永远越不过去。
+     *
+     * @param topic                   {@link KafkaNames#deadLetterTopic}
+     * @param originalMaxMessageBytes 原 topic 的单条上限；0 = 沿用 broker 缺省
+     */
+    public static TopicSpec deadLetter(String topic, int originalMaxMessageBytes) {
+        return new TopicSpec(topic, 1, Map.of(
+                "retention.ms", "7776000000",
+                "retention.bytes", "-1",
+                "cleanup.policy", "delete",
+                MAX_MESSAGE_BYTES, Integer.toString(
+                        Math.max(DEAD_LETTER_MIN_MESSAGE_BYTES, originalMaxMessageBytes + DEAD_LETTER_HEADROOM_BYTES))));
+    }
+
+    /** 当前代次的全部审计 topic。 */
     public List<TopicSpec> all(int generation) {
         return List.of(transactionLog(generation), playerSnapshot(generation));
     }
 
     /** 单 broker 保留原规格；多同步副本显式声明持久性，不能依赖 broker 的缺省值。 */
-    public List<TopicSpec> all(int generation, int minInSyncReplicas) {
+    public static List<TopicSpec> durable(List<TopicSpec> specs, int minInSyncReplicas) {
         if (minInSyncReplicas < 1) throw new IllegalArgumentException("minInSyncReplicas 必须至少为 1");
-        if (minInSyncReplicas == 1) return all(generation);
-        Map<String, String> configs = new java.util.HashMap<>(RETENTION);
-        configs.put(AuditTopicDurability.MIN_ISR, Integer.toString(minInSyncReplicas));
-        configs.put(AuditTopicDurability.UNCLEAN_ELECTION, "false");
-        return all(generation).stream().map(spec -> new TopicSpec(spec.name(), spec.partitions(), configs)).toList();
+        if (minInSyncReplicas == 1) return specs;
+        return specs.stream().map(spec -> {
+            Map<String, String> configs = new HashMap<>(spec.configs());
+            configs.put(AuditTopicDurability.MIN_ISR, Integer.toString(minInSyncReplicas));
+            configs.put(AuditTopicDurability.UNCLEAN_ELECTION, "false");
+            return new TopicSpec(spec.name(), spec.partitions(), configs);
+        }).toList();
     }
 }

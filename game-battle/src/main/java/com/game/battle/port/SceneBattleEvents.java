@@ -4,8 +4,7 @@ import com.game.proto.BattleRouting;
 
 /**
  * battle → scene 的确认事件出站端口（基线 Kafka scene-cmd 上的 {@code BattleConfirmedEvent}，{@code room.cpp:150-197}、{@code :270-281}；
- * battle-node-spec §4.8、§7.9；scene-battle-spec §7.16）。生产实现是 6.3 的 {@code DubboSceneBattleEvents}；{@link LoggingSceneBattleEvents}
- * 只记日志，留给不接传输的测试装配。
+ * battle-node-spec §4.8、§7.9；scene-battle-spec §7.16）。生产实现是 6.3 的 {@code DubboSceneBattleEvents}。
  *
  * <p>契约：
  * <ul>

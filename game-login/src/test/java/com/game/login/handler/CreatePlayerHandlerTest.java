@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -16,7 +17,6 @@ import static org.mockito.Mockito.when;
 
 import com.game.api.proto.SessionContext;
 import com.game.common.id.Snowflake;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.login.character.CharacterRules;
 import com.game.login.character.PlayerIdGenerator;
 import com.game.login.character.RoleNameRules;
@@ -29,13 +29,13 @@ import com.game.player.store.PlayerStore.CreateResult;
 import com.game.player.store.PlayerStore.CreateStatus;
 import com.game.proto.login.CreatePlayerRequest;
 import com.game.proto.login.CreatePlayerResponse;
+import com.game.table.CommonErrorTip;
 import com.game.table.LoginErrorTip;
+import com.game.table.tip.TipFaults;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -58,8 +58,8 @@ class CreatePlayerHandlerTest {
     private final AtomicBoolean leaseLost = new AtomicBoolean(false);
     private final long[] clock = {Snowflake.DEFAULT_EPOCH_MS + 5_000};
     /**
-     * 按发生次序记下「围栏被问」与「发号器被调用」：围栏每被问一次记 {@code fence:<zone>}，发号器每被调用一次记 {@code mint}
-     * （{@link PlayerIdGenerator#nextId} 每次发号前必查租约，租约无效时也查）。用它断言「拒绝时零发号」与「围栏在发号之前」。
+     * 发号器每被调用一次记 {@code mint}（{@link PlayerIdGenerator#nextId} 每次发号前必查租约，租约无效时也查）。
+     * 用它断言「拒绝时零发号」。
      */
     private final List<String> events = new ArrayList<>();
     private final PlayerIdGenerator ids = new PlayerIdGenerator(
@@ -67,7 +67,6 @@ class CreatePlayerHandlerTest {
                 events.add("mint");
                 return !leaseLost.get();
             });
-    private final FakeFence fence = new FakeFence();
     /** 每次生成名消耗 6 个字节；按调用次数轮换出不同的名字（第 n 次全是字母表第 n 个字符）。 */
     private final int[] generated = {0};
     private final IntSupplier randomByte = () -> generated[0]++ / 6;
@@ -109,31 +108,8 @@ class CreatePlayerHandlerTest {
             }
             return new CreateOutcome(CreateStatus.NAME_TAKEN, existing);
         });
-        handler = new CreatePlayerHandler(store, rules, ids, randomByte, fence, 5, new LoginMetrics(meters),
+        handler = new CreatePlayerHandler(store, rules, ids, randomByte, 5, new LoginMetrics(meters),
                 session -> null, () -> nanos[0], BUDGET);
-    }
-
-    /**
-     * 假围栏：记下被问到的 zone，可脚本化「合服中」与「读不到」。建角在 login 工作线程上同步判围栏，异步版调到即失败。
-     */
-    private final class FakeFence implements ZoneMergeFence {
-
-        private boolean merging;
-        private Exception unreadable;
-
-        @Override
-        public boolean inProgress(int zoneId) throws Exception {
-            events.add("fence:" + Integer.toUnsignedString(zoneId));
-            if (unreadable != null) {
-                throw unreadable;
-            }
-            return merging;
-        }
-
-        @Override
-        public CompletionStage<Boolean> inProgressAsync(int zoneId) {
-            throw new AssertionError("建角应同步判围栏，不该调异步版 zone=" + Integer.toUnsignedString(zoneId));
-        }
     }
 
     /** 同一个账号、会话落在指定 zone 的 gate 上（gate 把自己的 zone 填进 SessionContext.zone_id）。 */
@@ -242,18 +218,19 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 职业性别外观非法回2015() throws Exception {
-        int unknown = LoginErrorTip.login_error.kLoginUnknownError_VALUE;
-        assertError(create(CreatePlayerRequest.newBuilder().setClassId(10).build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setGender(3).build()), unknown);
+    void 职业性别外观非法回1005_不算服务端故障() throws Exception {
+        int invalid = CommonErrorTip.common_error.kInvalidParameter_VALUE;
+        assertThat(TipFaults.isFault(invalid)).isFalse();
+        assertError(create(CreatePlayerRequest.newBuilder().setClassId(10).build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setGender(3).build()), invalid);
         // uint32 超大值在 Java 里是负数。
-        assertError(create(CreatePlayerRequest.newBuilder().setGender(-1).build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setClassId(-1).build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("99_unknown").build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("04_mountain_guardian_boy").build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("06_thunder_caster_boy").build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("08_alchemy_prodigy_boy").build()), unknown);
-        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("17_ghost_script_calligrapher_boy").build()), unknown);
+        assertError(create(CreatePlayerRequest.newBuilder().setGender(-1).build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setClassId(-1).build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("99_unknown").build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("04_mountain_guardian_boy").build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("06_thunder_caster_boy").build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("08_alchemy_prodigy_boy").build()), invalid);
+        assertError(create(CreatePlayerRequest.newBuilder().setAppearanceId("17_ghost_script_calligrapher_boy").build()), invalid);
         verify(store, never()).createPlayer(any());
     }
 
@@ -273,13 +250,13 @@ class CreatePlayerHandlerTest {
 
     @Test
     void 退役及非初始外观拒绝新建_满额时仍可读回参数完全匹配的已建角色() throws Exception {
-        int unknown = LoginErrorTip.login_error.kLoginUnknownError_VALUE;
+        int invalid = CommonErrorTip.common_error.kInvalidParameter_VALUE;
         for (String appearance : List.of("02_fire_talisman_boy", "05_celestial_musician_girl",
                 "07_moon_shadow_assassin_girl",
                 "14_short_hair_snow_summoner_girl", "20_star_formation_master_girl")) {
             when(store.listPlayers(ACCOUNT)).thenReturn(List.of());
             var request = CreatePlayerRequest.newBuilder().setName("OldHero").setGender(2).setAppearanceId(appearance);
-            assertError(create(request.build()), unknown);
+            assertError(create(request.build()), invalid);
 
             PlayerRow old = LoginHandlerTest.row(100, ACCOUNT, "OldHero");
             old.setGender(2);
@@ -289,10 +266,10 @@ class CreatePlayerHandlerTest {
                 five.add(LoginHandlerTest.row(100 + i, ACCOUNT, "角色" + i));
             }
             when(store.listPlayers(ACCOUNT)).thenReturn(five);
-            assertError(create(request.clone().setName("oldhero").build()), unknown);
-            assertError(create(request.clone().setName("NewHero").build()), unknown);
-            assertError(create(request.clone().setGender(1).build()), unknown);
-            assertError(create(request.clone().clearName().build()), unknown);
+            assertError(create(request.clone().setName("oldhero").build()), invalid);
+            assertError(create(request.clone().setName("NewHero").build()), invalid);
+            assertError(create(request.clone().setGender(1).build()), invalid);
+            assertError(create(request.clone().clearName().build()), invalid);
 
             var response = create(sessionIn(2), request.setName(" ＯｌｄＨｅｒｏ ").build());
             assertThat(response.hasErrorMessage()).isFalse();
@@ -449,15 +426,15 @@ class CreatePlayerHandlerTest {
 
     @Test
     void 设备数续期被拒_回拒绝码_不碰存储() throws Exception {
-        CreatePlayerHandler limited = new CreatePlayerHandler(store, rules, ids, randomByte, fence, 5,
-                new LoginMetrics(meters), session -> LoginErrorTip.login_error.kTooManyDevices_VALUE);
+        CreatePlayerHandler limited = new CreatePlayerHandler(store, rules, ids, randomByte, 5,
+                new LoginMetrics(meters), session -> LoginErrorTip.login_error.kTooManyDevices_VALUE, () -> nanos[0], BUDGET);
         assertError(response(limited.handle(SESSION, CreatePlayerRequest.getDefaultInstance()).join()),
                 LoginErrorTip.login_error.kTooManyDevices_VALUE);
         verify(store, never()).listPlayers(org.mockito.ArgumentMatchers.anyString());
         assertThat(events).isEmpty();
     }
 
-    // ---- 归属区取会话所在的 zone（X16）与合服围栏检查点 F1 ----
+    // ---- 归属区取会话所在的 zone（X16）----
 
     @Test
     void 归属区取会话所在的zone_同一个处理器上区2与区1的会话各记各的() throws Exception {
@@ -479,92 +456,35 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
-    void 合服围栏在发号之前被问一次_判的是会话zone() throws Exception {
-        assertThat(create(sessionIn(2), CreatePlayerRequest.getDefaultInstance()).hasErrorMessage()).isFalse();
-
-        assertThat(events).containsExactly("fence:2", "mint");
-    }
-
-    @Test
-    void 会话zone为0回2060_不回落进程zone_不问围栏_不发号_不插行() throws Exception {
+    void 会话zone为0回2060_不回落进程zone_不发号_不插行() throws Exception {
         assertThat(TIP_2060).isEqualTo(2060);
 
         assertError(create(sessionIn(0), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
         assertError(create(sessionIn(0), CreatePlayerRequest.getDefaultInstance()), TIP_2060);
 
-        // 围栏对 zone 0 一律放行，问了也没有意义；发号器一次都没被调用。
-        assertThat(events).isEmpty();
         assertNothingMintedOrInserted();
     }
 
     @Test
-    void 合服围栏命中回2060_不发号_不插行() throws Exception {
-        fence.merging = true;
-
-        assertError(create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
-
-        assertThat(events).containsExactly("fence:2");
-        assertNothingMintedOrInserted();
-
-        // 围栏撤掉之后同一个处理器照常建角（拒绝没有留下在途闸门之类的残留）。
-        fence.merging = false;
-        CreatePlayerResponse after = create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build());
-        assertThat(after.hasErrorMessage()).isFalse();
-        assertThat(after.getPlayers(0).getPlayer().getZoneId()).isEqualTo(2);
-        assertThat(events).containsExactly("fence:2", "fence:2", "mint");
-    }
-
-    @Test
-    void 合服围栏读不到按封锁处理回2060_不发号_不插行() throws Exception {
-        fence.unreadable = new IOException("redis 超时");
-
-        assertError(create(sessionIn(2), CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
-
-        assertThat(events).containsExactly("fence:2");
-        assertNothingMintedOrInserted();
-    }
-
-    @Test
-    void 合服围栏被中断按封锁处理回2060_保留线程的中断标记() throws Exception {
-        fence.unreadable = new InterruptedException("工作线程池正在关停");
-        try {
-            assertError(create(sessionIn(2), CreatePlayerRequest.getDefaultInstance()), TIP_2060);
-
-            assertThat(Thread.currentThread().isInterrupted()).isTrue();
-            assertThat(events).containsExactly("fence:2");
-        } finally {
-            // 清掉本线程的中断标记，不带进后面的用例。
-            Thread.interrupted();
-        }
-        assertNothingMintedOrInserted();
-    }
-
-    @Test
-    void 归属区检查点排在纯校验之后_校验的拒绝码在前且不问围栏() throws Exception {
+    void 归属区检查点排在纯校验之后_校验的拒绝码在前() throws Exception {
         // 同基线：职业 / 性别 / 外观 / 名字的拒绝先于归属登记（createplayerlogic.go 6a、6a' 在 6d 之前）。
-        // 两种「归属区不能用」的会话都一样：会话 zone 为 0；围栏封锁着的 zone 2。
-        fence.merging = true;
-        for (SessionContext session : List.of(sessionIn(0), sessionIn(2))) {
-            assertError(create(session, CreatePlayerRequest.newBuilder().setClassId(10).build()),
-                    LoginErrorTip.login_error.kLoginUnknownError_VALUE);
-            assertError(create(session, CreatePlayerRequest.newBuilder().setAppearanceId("99_unknown").build()),
-                    LoginErrorTip.login_error.kLoginUnknownError_VALUE);
-            assertError(create(session, CreatePlayerRequest.newBuilder().setName("官方客服").build()),
-                    LoginErrorTip.login_error.kRoleNameSensitive_VALUE);
-            assertError(create(session, CreatePlayerRequest.newBuilder().setName("a").build()),
-                    LoginErrorTip.login_error.kRoleNameInvalid_VALUE);
-        }
+        SessionContext noZone = sessionIn(0);
+        assertError(create(noZone, CreatePlayerRequest.newBuilder().setClassId(10).build()),
+                CommonErrorTip.common_error.kInvalidParameter_VALUE);
+        assertError(create(noZone, CreatePlayerRequest.newBuilder().setAppearanceId("99_unknown").build()),
+                CommonErrorTip.common_error.kInvalidParameter_VALUE);
+        assertError(create(noZone, CreatePlayerRequest.newBuilder().setName("官方客服").build()),
+                LoginErrorTip.login_error.kRoleNameSensitive_VALUE);
+        assertError(create(noZone, CreatePlayerRequest.newBuilder().setName("a").build()),
+                LoginErrorTip.login_error.kRoleNameInvalid_VALUE);
         List<PlayerRow> five = new ArrayList<>();
         for (int i = 0; i < 5; i++) {
             five.add(LoginHandlerTest.row(i + 1, ACCOUNT, "角色" + i));
         }
         when(store.listPlayers(ACCOUNT)).thenReturn(five);
-        for (SessionContext session : List.of(sessionIn(0), sessionIn(2))) {
-            assertError(create(session, CreatePlayerRequest.getDefaultInstance()),
-                    LoginErrorTip.login_error.kLoginAccountPlayerFull_VALUE);
-        }
+        assertError(create(noZone, CreatePlayerRequest.getDefaultInstance()),
+                LoginErrorTip.login_error.kLoginAccountPlayerFull_VALUE);
 
-        assertThat(events).isEmpty();
         assertNothingMintedOrInserted();
     }
 
@@ -607,7 +527,6 @@ class CreatePlayerHandlerTest {
 
         assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
 
-        assertThat(events).containsExactly("fence:" + ZONE);
         assertNothingMintedOrInserted();
 
         // 放弃没有留下在途闸门：截止按每次 handle 重新算，预算充足的下一次照常建角。
@@ -670,7 +589,7 @@ class CreatePlayerHandlerTest {
         CreatePlayerResponse response = create(CreatePlayerRequest.newBuilder().setName("张三").build());
 
         assertThat(response.hasErrorMessage()).isFalse();
-        assertThat(events).containsExactly("fence:" + ZONE, "mint");
+        assertThat(events).containsExactly("mint");
         verify(store).createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
         assertThat(playersCreated()).isEqualTo(1);
     }
@@ -700,7 +619,7 @@ class CreatePlayerHandlerTest {
 
         assertError(create(CreatePlayerRequest.newBuilder().setName("张三").build()), TIP_2060);
 
-        assertThat(events).as("号已发出（雪花号不复用，无害）").containsExactly("fence:" + ZONE, "mint");
+        assertThat(events).as("号已发出（雪花号不复用，无害）").containsExactly("mint");
         assertThat(playersCreated()).isZero();
         // 没有留下在途闸门：下一次照常进事务。
         doReturn(new CreateOutcome(CreateStatus.CREATED, List.of()))
@@ -709,10 +628,29 @@ class CreatePlayerHandlerTest {
     }
 
     @Test
+    void 读角色列表失败回2029_不发号_事务失败回2060_都不留在途闸门() throws Exception {
+        CreatePlayerRequest request = CreatePlayerRequest.newBuilder().setName("张三").build();
+        when(store.listPlayers(ACCOUNT)).thenThrow(new IllegalStateException("db down")).thenReturn(List.of());
+        assertError(create(request), LoginErrorTip.login_error.kLoginAccountDataLoadFailed_VALUE);
+        assertThat(events).isEmpty();
+        verify(store, never()).createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
+
+        // 新 id 撞上已有角色（主键冲突）与库故障都从事务里抛出来：已回滚，一律按「此刻建不了角」回。
+        doThrow(new IllegalStateException("duplicate player_id")).when(store)
+                .createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
+        assertError(create(request), TIP_2060);
+        assertThat(playersCreated()).isZero();
+
+        doReturn(new CreateOutcome(CreateStatus.CREATED, List.of()))
+                .when(store).createPlayerWithinCap(any(), anyInt(), anyList(), any(Duration.class));
+        assertThat(create(request).hasErrorMessage()).isFalse();
+    }
+
+    @Test
     void 区服暂停创角在锁前直接回2037且不碰存储() throws Exception {
-        CreatePlayerHandler closedZoneHandler = new CreatePlayerHandler(store, rules, ids, randomByte, fence, 5,
+        CreatePlayerHandler closedZoneHandler = new CreatePlayerHandler(store, rules, ids, randomByte, 5,
                 new LoginMetrics(meters), session -> null, () -> nanos[0], BUDGET, new com.game.login.dispatch.InFlightKeys<>(),
-                null, zoneId -> zoneId == ZONE);
+                null, zoneId -> zoneId == ZONE, () -> null);
 
         CreatePlayerResponse resp = response(closedZoneHandler.handle(SESSION,
                 CreatePlayerRequest.newBuilder().setName("新角色").build()).get(5, TimeUnit.SECONDS));

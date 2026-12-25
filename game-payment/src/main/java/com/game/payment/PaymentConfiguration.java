@@ -3,6 +3,7 @@ package com.game.payment;
 import com.game.api.DubboGroups;
 import com.game.api.LoginAdminService;
 import com.game.common.RunMode;
+import com.game.common.release.ReleaseTrack;
 import com.game.common.token.DubboCallAuth;
 import com.game.contract.MessageIdRegistry;
 import com.game.payment.channel.AlipayChannel;
@@ -25,6 +26,8 @@ import com.game.payment.mall.HttpMallClient;
 import com.game.payment.mall.MallClient;
 import com.game.payment.store.JdbcPaymentStore;
 import com.game.payment.store.PaymentStore;
+import com.game.pbmysql.SchemaMigration;
+import com.game.pbmysql.SchemaScript;
 import com.game.proto.payment.PayChannel;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
@@ -54,6 +57,9 @@ import org.springframework.context.annotation.Configuration;
 @EnableConfigurationProperties(PaymentProperties.class)
 public class PaymentConfiguration {
 
+    /** 本服务拥有的全部表：发布步骤 {@code --migrate} 与启动核对用同一份。 */
+    static final SchemaScript TABLES = new SchemaScript("/db/payment-authority.sql");
+
     @Bean
     public MessageIdRegistry messageIdRegistry() {
         return MessageIdRegistry.loadFromClasspath();
@@ -70,12 +76,9 @@ public class PaymentConfiguration {
     }
 
     @Bean
-    public PaymentStore paymentStore(DataSource dataSource, PaymentProperties props) {
-        JdbcPaymentStore store = new JdbcPaymentStore(dataSource);
-        if (props.isVerifySchema()) {
-            store.verifySchema();
-        }
-        return store;
+    public PaymentStore paymentStore(DataSource dataSource) {
+        SchemaMigration.verify("game-payment", dataSource, List.of(), TABLES);
+        return new JdbcPaymentStore(dataSource);
     }
 
     @Bean
@@ -199,9 +202,14 @@ public class PaymentConfiguration {
     }
 
     @Bean
-    public PaymentWorkers paymentWorkers(PaymentService service, PaymentProperties props) {
-        return new PaymentWorkers(service, Duration.ofSeconds(2), Duration.ofSeconds(5),
-                Duration.ofMinutes(5), props.isWorkersEnabled());
+    public PaymentWorkers paymentWorkers(PaymentService service, PaymentProperties props, PaymentMetrics metrics, MeterRegistry registry) {
+        // 金丝雀副本只接客户端请求与渠道回调，不做全服的后台推进
+        boolean enabled = props.isWorkersEnabled() && ReleaseTrack.fromEnv().runsGlobalBackgroundWork();
+        if (enabled) {
+            metrics.expectOldestPending();
+        }
+        return new PaymentWorkers(service, Duration.ofSeconds(2), Duration.ofSeconds(10),
+                Duration.ofMinutes(10), enabled, registry);
     }
 
     /** 显式开启 minor-spending-gate=realname 时，经 Dubbo 接入 game-login 实时查询账号实名 pi。 */
@@ -211,7 +219,9 @@ public class PaymentConfiguration {
     static class RealNameReaderConfiguration {
 
         @org.apache.dubbo.config.annotation.DubboReference(
-                group = DubboGroups.LOGIN, check = false, url = "${game.dubbo.login-url:}", timeout = 2000, retries = 0)
+                group = DubboGroups.LOGIN, check = false, url = "${game.dubbo.login-url:}", timeout = 2000, retries = 0,
+                parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                        org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
         private LoginAdminService loginAdminService;
 
         @Bean

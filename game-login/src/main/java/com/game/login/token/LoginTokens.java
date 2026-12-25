@@ -19,18 +19,20 @@ import java.util.function.BooleanSupplier;
  */
 public interface LoginTokens {
 
-    /** 签一对新令牌。 */
-    TokenPair issue(String account, String authType, String deviceId);
+    /**
+     * 签一对新令牌。
+     *
+     * @param idTokenIat 原始身份令牌的签发秒（官方通行证改密后据此吊销旧登录）；这次登录没有身份令牌时为 0
+     */
+    TokenPair issue(String account, String authType, String deviceId, long idTokenIat);
 
-    /** 签一对新令牌并记录原始身份令牌签发秒（官方通行证用；默认委托 3 参版本以兼容测试替身）。 */
-    default TokenPair issue(String account, String authType, String deviceId, long idTokenIat) {
-        return issue(account, authType, deviceId);
+    /** 同上，这次登录没有身份令牌。 */
+    default TokenPair issue(String account, String authType, String deviceId) {
+        return issue(account, authType, deviceId, 0L);
     }
 
     /** 只读查看 refresh token 当前载荷（用于轮换前核对通行证改密/封禁状态，不消费令牌）；无效或已消耗返回空。 */
-    default Optional<TokenData> inspectRefresh(String refreshToken) {
-        return Optional.empty();
-    }
+    Optional<TokenData> inspectRefresh(String refreshToken);
 
     /** access token 有效时给出它的数据；无效 / 过期 / 空串为空。 */
     Optional<TokenData> validateAccess(String accessToken);
@@ -55,17 +57,23 @@ public interface LoginTokens {
      */
     Optional<TokenPair> refresh(String refreshToken, BooleanSupplier pastDeadline);
 
-    /** 吊销该账号的全部令牌家族（账号注销申请与执行时调用）；默认空实现以兼容测试替身。 */
-    default void revokeAll(String account) {
-    }
+    /**
+     * 退出登录：吊销这枚 refresh token 所在的家族，它的 refresh 与 access 即刻全部失效。已轮换掉的旧 refresh 也认：
+     * 客户端可能没收到最后一次轮换的应答，手里只有旧的。不是 refresh、家族已不在时什么都不写，返回 false。
+     */
+    boolean revokeFamilyOf(String refreshToken);
+
+    /**
+     * 吊销该账号的全部令牌家族（账号注销申请与执行、通行证被删或被封时调用）。单个家族失败不拦其余家族，全部试完再抛
+     * {@link TokenStoreException}；没吊销成的仍登记在账号名下，再调一次就能接着吊销。正常返回 = 一个不剩。
+     */
+    void revokeAll(String account);
 
     /**
      * 吊销该账号下所有原始身份令牌签发时刻 {@code idTokenIat <= cutoffSeconds} 的令牌家族（改密后保留新登录会话）；
-     * 返回实际吊销的家族数。默认返回 0 以兼容测试替身。
+     * 返回实际吊销的家族数。部分失败的口径同 {@link #revokeAll}。
      */
-    default int revokeIssuedBefore(String account, long cutoffSeconds) {
-        return 0;
-    }
+    int revokeIssuedBefore(String account, long cutoffSeconds);
 
     /** 轮换在写之前因请求截止放弃：什么都没写，旧 refresh 仍然有效，调用方应回可重试的错误（不是「令牌无效」）。 */
     final class RotationAbandoned extends RuntimeException {

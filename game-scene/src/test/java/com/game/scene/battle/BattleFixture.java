@@ -47,8 +47,10 @@ import com.game.scene.skill.SkillTables;
 import com.game.scene.team.TeamFollow;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakeBattleLocks;
+import com.game.scene.testing.FakeCosmeticGiftRemote;
 import com.game.scene.testing.FakePlayerRepository;
 import com.game.scene.testing.FakePlayerRepository.PendingHandOff;
+import com.game.scene.testing.FakeProxyStallStore;
 import com.game.scene.testing.FakeSceneTables;
 import com.game.scene.testing.FakeSwitchTargets;
 import com.game.scene.testing.FakeTeamChecks;
@@ -140,12 +142,15 @@ public final class BattleFixture {
     public static final long PREPARE_MILLIS = 60_000;
     /**
      * FIGHTING 冻结在战斗期限之后还要保持的窗口 = Match 终局宽限 + 收件箱投递余量（{@link BattleFreeze#fightingReleaseAtMs}）：
-     * 有效期限 = 期限 + 它，reaper 的宽限 / 判废与 FIGHTING 锁 TTL 都按有效期限算。
+     * 有效期限 = 期限 + 它，reaper 到了有效期限才复核；FIGHTING 锁还要再多活一个续冻上限。
      */
     public static final long OUTCOME_WINDOW_MILLIS = com.game.api.match.MatchBudgets.TERMINAL_OUTCOME_GRACE_MS
             + BattleFreeze.INBOX_DELIVERY_MARGIN_MS;
-    /** 进战斗那一刻（期限 = 现在 + {@link #BATTLE_MILLIS}）确认续出的 FIGHTING 锁 TTL（秒）= 有效期限的剩余 + 60 s。 */
-    public static final long FIGHTING_LOCK_TTL_SEC = (BATTLE_MILLIS + OUTCOME_WINDOW_MILLIS) / 1000
+    /**
+     * 进战斗那一刻（期限 = 现在 + {@link #BATTLE_MILLIS}）确认续出的 FIGHTING 锁 TTL（秒）= 续冻上限
+     * （{@link BattleFreeze#fightingHoldDeadlineMs}）的剩余 + 60 s。
+     */
+    public static final long FIGHTING_LOCK_TTL_SEC = (BATTLE_MILLIS + OUTCOME_WINDOW_MILLIS + BattleFreeze.MAX_FIGHTING_EXTEND_MS) / 1000
             + com.game.discovery.battle.BattleRedis.LOCK_EXTRA_TTL_SEC;
     public static final int TIP = 23;
 
@@ -176,6 +181,12 @@ public final class BattleFixture {
     public final BagService bags;
     public final com.game.scene.appearance.AppearanceTables appearanceTables = com.game.scene.appearance.AppearanceTables.from(CONFIG);
     public final com.game.scene.appearance.AppearanceService appearance;
+    /** 赠礼的好友核对与投递，每次都挂起，由用例决定结局。 */
+    public final FakeCosmeticGiftRemote giftRemote = new FakeCosmeticGiftRemote();
+    /** 礼单号序列；置为 -1 = 下一次取号取不到（回 0）。 */
+    public final AtomicLong giftOrderIdSeq = new AtomicLong(3_000_000);
+    /** 好友赠礼；本夹具里区服开关是开的（生产缺省关），要测关闸自己关 {@link #appearance} 的。 */
+    public final com.game.scene.appearance.CosmeticGiftService gifts;
     final com.game.scene.rename.PlayerRenameTables renameTables = com.game.scene.rename.PlayerRenameTables.from(CONFIG);
     final com.game.scene.rename.PlayerRenameService renameService;
     final com.game.scene.afkpass.AfkPassTables afkPassTables = com.game.scene.afkpass.AfkPassTables.from(CONFIG);
@@ -193,20 +204,32 @@ public final class BattleFixture {
     public final com.game.scene.trial.TrialJournalTables trialJournalTables = com.game.scene.trial.TrialJournalTables.from(CONFIG);
     public final com.game.scene.trial.TrialJournalService trialJournal;
     public final com.game.scene.craft.SkillCraftTables skillCraftTables = com.game.scene.craft.SkillCraftTables.from(CONFIG);
-    public final com.game.scene.craft.CraftProxyStallDirectory proxyDirectory = new com.game.scene.craft.CraftProxyStallDirectory();
+    /** 代打摊位目录（假 Redis Hash）；点名宗师的请求与摊位列表先现读再派发，应答在 {@link #drain()} 之后。 */
+    public final FakeProxyStallStore stallStore = new FakeProxyStallStore();
+    public final com.game.scene.craft.CraftProxyStallDirectory proxyDirectory =
+            new com.game.scene.craft.CraftProxyStallDirectory(stallStore, Runnable::run);
+    /** 代工请求派发前读买家队伍名单的口；缺省人人不在队伍里。 */
+    public com.game.scene.team.TravelTeamChecks.MembershipReads proxyTeams =
+            playerId -> CompletableFuture.completedFuture(com.game.discovery.team.TeamMembership.KEY_MISSING);
     public final java.util.List<com.game.proto.mail.SendMailRequest> sentOutboxMails = new java.util.ArrayList<>();
     public int nextOutboxReplyTip;
     private final AtomicLong outboxMailIdSeq = new AtomicLong(7000);
-    private final AtomicLong outboxReqIdSeq = new AtomicLong(900_000);
+    /** 待寄邮件的请求号序列；置为 -1 = 下一次取号取不到（回 0）。 */
+    public final AtomicLong outboxReqIdSeq = new AtomicLong(900_000);
     public final com.game.scene.mail.PlayerMailOutboxService mailOutbox;
     public final com.game.scene.craft.SkillCraftService skillCraft;
     public final com.game.scene.festivalbeast.FestivalBeastTables festivalBeastTables = com.game.scene.festivalbeast.FestivalBeastTables.from(CONFIG);
     public final com.game.scene.festivalbeast.FestivalBeastService festivalBeast;
+    /** 江湖规则行（缺省 = 正式表第 1 行）；要测关闭 / 缺行时直接换掉。 */
+    public com.game.table.JianghuRuleTable jianghuRule = CONFIG.jianghuRule().find(1).orElseThrow();
+    public final com.game.scene.jianghu.JianghuService jianghu;
     public final com.game.scene.skill.ClassSkillService classSkill;
     public final com.game.scene.equip.EquipmentService equipment;
     public final com.game.scene.equip.EquipmentCraftService craft;
     public final AttributeService attributes;
     public final PetService pets;
+    public final PetFeature petFeature;
+    public final AttributeFeature attributeFeature;
     public final MissionService missions;
     public final SkillService skills;
     public final SceneBattleTables tables = SceneBattleTables.from(CONFIG);
@@ -222,7 +245,7 @@ public final class BattleFixture {
     public final int reconnectHintId = Contracts.REGISTRY.requireId("BattleClientPlayer", "NotifyBattleReconnect");
     public final int battleEndId = Contracts.REGISTRY.requireId("BattleClientPlayer", "NotifyBattleEnd");
     public final int petListChangedId = Contracts.REGISTRY.requireId("ScenePetClientPlayer", "NotifyPetListChanged");
-    /** false = 快照路由取不到（会话链路不在登记表里，备战回 1011）。 */
+    /** false = 快照路由取不到（会话链路不在登记表里，备战回 1003）。 */
     public boolean routingAvailable = true;
     /**
      * 每次铸物品 / 宝宝 guid 之前跑一遍（null = 不跑）。背包入包在「规划完成、还没改状态」的那一刻铸号，所以它是结算应用 i 步（掉落）中途的一个注入点：
@@ -277,7 +300,7 @@ public final class BattleFixture {
                             .setMailId(tip == 0 ? outboxMailIdSeq.incrementAndGet() : 0L)
                             .build();
                     return CompletableFuture.completedFuture(resp);
-                }, outboxReqIdSeq::incrementAndGet, clock, logic);
+                }, outboxReqIdSeq::incrementAndGet, clock, logic, sceneMetrics);
         craft = new com.game.scene.equip.EquipmentCraftService(equipmentRules, bags, currency, attributes, sceneMetrics, clock)
                 .withProxyInfrastructure(proxyDirectory, mailOutbox);
         merchant = new com.game.scene.merchant.MysteryMerchantService(merchantTables, bags, currency, clock, sceneMetrics);
@@ -290,15 +313,23 @@ public final class BattleFixture {
         skills = new SkillService(SkillTables.from(CONFIG), clock, sceneMetrics, Contracts.IDS);
         pets = new PetService(PetTables.from(CONFIG), currency, guids, clock, new SplittableRandom(7), sceneMetrics)
                 .withBags(bags);
-        PetFeature petFeature = new PetFeature(pets, Contracts.REGISTRY);
+        petFeature = new PetFeature(pets, Contracts.REGISTRY);
+        attributeFeature = new AttributeFeature(attributes, Contracts.REGISTRY, (w, player) -> {
+            petFeature.onOwnerLevelChanged(w, player);
+            missions.onLevelChanged(player);
+        });
         appearance = new com.game.scene.appearance.AppearanceService(appearanceTables, bags, clock, Contracts.REGISTRY)
-                .withCurrency(currency);
+                .withCurrency(currency)
+                .withCosmeticGiftSendEnabled(true);
+        gifts = new com.game.scene.appearance.CosmeticGiftService(appearance, appearanceTables, travelPass, currency, mailOutbox,
+                giftRemote, giftOrderIdSeq::incrementAndGet, clock, logic, Contracts.REGISTRY);
         rewardedAd.withServices(season, appearance, merchant);
         trialJournal = new com.game.scene.trial.TrialJournalService(trialJournalTables, bags, appearance, clock, sceneMetrics,
                 season::activeSeasonId);
         skillCraft = new com.game.scene.craft.SkillCraftService(skillCraftTables, bags, currency, attributes, pets, clock, sceneMetrics)
                 .withProxyInfrastructure(proxyDirectory, mailOutbox);
         festivalBeast = new com.game.scene.festivalbeast.FestivalBeastService(festivalBeastTables, pets, clock, petListChangedId);
+        jianghu = new com.game.scene.jianghu.JianghuService(currency, bags, () -> jianghuRule, clock::epochMillis, sceneMetrics);
         classSkill = new com.game.scene.skill.ClassSkillService(currency, attributes, pets)
                 .withMetrics(sceneMetrics)
                 .withActiveSeason(season::activeSeasonId)
@@ -307,12 +338,14 @@ public final class BattleFixture {
                 .withSeasonService(season)
                 .withTrialJournalService(trialJournal)
                 .withFestivalBeastService(festivalBeast)
-                .withTravelPassService(travelPass);
+                .withTravelPassService(travelPass)
+                .withJianghuService(jianghu);
         battle = new PlayerBattleService(locks, settlements, tables, pets, this::routing, teamFollow, battleMetrics, clock, logic,
                 reconnectHintId, battleEndId)
                 .withTrialJournalService(trialJournal)
                 .withFestivalBeastService(festivalBeast)
-                .withSeasonService(season);
+                .withSeasonService(season)
+                .withJianghuService(jianghu);
         // 进场规整同 SceneNode：背包 → 属性 → 宝宝 → 任务 → 两本账本的加载检查
         world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo, new AtomicLong(5000)::incrementAndGet, clock,
                 sceneMetrics, player -> {
@@ -336,6 +369,7 @@ public final class BattleFixture {
         // 226 的在队检查缺省经逻辑线程回「不在队」（drain 之后才回，同真实现的投递）；选目标缺省挂起
         teamChecks.replyWith(logic, call -> TeamCheck.NOT_IN_TEAM);
         battle.attach(world);
+        gifts.attach(world);
         BagFeature bagFeature = new BagFeature(bags, currency);
         repo.setRenameClock(clock::epochMillis);
         renameService = new com.game.scene.rename.PlayerRenameService(renameTables, bags, clock, Contracts.REGISTRY);
@@ -345,16 +379,16 @@ public final class BattleFixture {
         world.withAfkPassService(afkPassService);
         world.withActiveSeason(season::activeSeasonId)
                 .withCraftUnlockGate(skillCraft::isCraftUnlockGateEnabled);
+        var proxyReads = new com.game.scene.craft.ProxyOrderReader(playerId -> proxyTeams.readAsync(playerId), proxyDirectory, logic);
         features = List.of(
-                new com.game.scene.appearance.AppearanceFeature(appearance),
+                new com.game.scene.appearance.AppearanceFeature(appearance, gifts),
                 new com.game.scene.rename.PlayerRenameFeature(renameService),
                 new com.game.scene.afkpass.AfkPassFeature(afkPassService, attributes, Contracts.REGISTRY, bagFeature),
                 new CurrencyFeature(currency),
-                new AttributeFeature(attributes, Contracts.REGISTRY, call -> {
-                    petFeature.onOwnerLevelChanged(call);
-                    missions.onLevelChanged(call.player());
-                }),
-                bagFeature, new com.game.scene.equip.EquipmentFeature(equipment, craft, bagFeature, attributes, Contracts.REGISTRY),
+                attributeFeature,
+                bagFeature, new com.game.scene.equip.EquipmentFeature(equipment, craft, bagFeature, attributes, proxyReads, Contracts.REGISTRY),
+                new com.game.scene.equip.EquipLoadoutFeature(new com.game.scene.equip.EquipLoadoutService(equipment, bags, bagFeature,
+                        attributes, pets, season, clock), attributes, pets, Contracts.REGISTRY),
                 new com.game.scene.merchant.MysteryMerchantFeature(merchant, bagFeature),
                 new com.game.scene.spiritshop.SpiritShopFeature(spiritShop, bagFeature),
                 new com.game.scene.rewardedad.RewardedAdFeature(rewardedAd),
@@ -366,9 +400,10 @@ public final class BattleFixture {
                         .withTravelPassCatalog(travelPass, appearance, spiritShop),
                 new com.game.scene.festivalbeast.FestivalBeastFeature(festivalBeast),
                 new com.game.scene.travelpass.TravelPassFeature(travelPass, bagFeature),
+                new com.game.scene.jianghu.JianghuFeature(jianghu, bagFeature),
                 new SkillFeature(skills),
                 new com.game.scene.skill.ClassSkillFeature(classSkill, attributes, Contracts.REGISTRY, pets),
-                new com.game.scene.craft.SkillCraftFeature(skillCraft, attributes, pets, Contracts.REGISTRY),
+                new com.game.scene.craft.SkillCraftFeature(skillCraft, attributes, pets, proxyReads, Contracts.REGISTRY),
                 petFeature);
         handler = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS, RunMode.DEV, features);
         scene1 = world.createScene(1);
@@ -385,14 +420,14 @@ public final class BattleFixture {
         if (!routingAvailable) {
             return null;
         }
-        return BattleRouting.newBuilder()
-                .setSessionId(player.session().sessionId())
-                .setGateNodeId(GATE_NODE)
-                .setGateInstanceId(GATE_INSTANCE)
+        BattleRouting.Builder route = BattleRouting.newBuilder()
                 .setSceneNodeId(LOCAL_NODE)
                 .setSceneInstanceId(SCENE_INSTANCE)
-                .setZoneId(ZONE)
-                .build();
+                .setZoneId(ZONE);
+        var session = player.session();
+        // 同 SceneNode：托管中没有会话，会话与网关三个字段留空
+        return session == null ? route.build()
+                : route.setSessionId(session.sessionId()).setGateNodeId(GATE_NODE).setGateInstanceId(GATE_INSTANCE).build();
     }
 
     // ================================================================== 驱动：逻辑线程、时间

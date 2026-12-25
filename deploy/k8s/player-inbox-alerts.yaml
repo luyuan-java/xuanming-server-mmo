@@ -1,0 +1,341 @@
+# 玩家持久收件箱（game-inbox 与场景消费端）、场景待寄邮件的告警（对齐主仓 deploy/k8s/player-inbox-alerts.yaml，以及
+# battle-settlement-alerts.yaml 的 SceneMailOutboxStuck）。每条的处置写在 docs/design/reliable-player-inbox-20261014.md「告警处置」。
+# 聚合口径：
+#   - 收件箱的计数每个副本各报一份，跨副本求和；扫描型读数只有领导者在写，取最大值，不要改成求和；场景每台报自己那台，按 namespace 汇总。
+#   - 收件箱的 enqueue、fetch、ack、void、table_over_budget 用到才注册，第一次出现时 increase 看不到，所以各补一段「窗口之前还没有这条序列」；
+#     其余计数启动时就预建成 0。场景的计数虽然预建，刚起来的进程可能在第一次被抓取之前就计了数，同样要补。
+#   - 标签没有玩家号，要定位到人看同一时刻的英文日志。
+# 不在这里重复：后台循环停住（GameLoopStalled，含提醒补发、赠礼退款与撤回、清空载荷、容量巡检）；扫描型读数停更，没有领导者或一直扫不成时
+#   直接读它们的告警不会响（GameGaugeReadingStale，reading="inbox.scan_gauges"）；连接池用满与等待（按 job、pool 写的通用规则）。
+# 未决条目数只进看板、不告警：流失玩家的条目永远没人消费，按它告警会一直亮着，盖住真正卡住的（已投递未确认）。
+# 看板另有两个趋势可看，没有阈值：延后原因 game_scene_inbox_deferral_starts_total、离开时没确认成的条目 game_scene_inbox_leave_ack_total。
+# 安装：kubectl apply -n observability -f deploy/k8s/player-inbox-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: player-inbox-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: player-inbox-correctness.rules
+      interval: 30s
+      rules:
+        - alert: PlayerInboxCursorBehind
+          expr: |
+            sum by (namespace) (increase(game_inbox_cursor_behind_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "玩家加载的存档比收件箱旧：有他早就确认过的条目不在存档里"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次。这些条目的效果（战斗结算、处置、赠礼）存档里没有，收件箱也不会再投。只在玩家换归属后头一次拉取时查，一直没上线的人要等他下次落地。按收件箱日志「CursorBehind」的玩家号、水位与条目号逐个对账补发；短时间内很多人报，就是整库回档，先查存档库。"
+        - alert: PlayerInboxCursorAhead
+          expr: |
+            sum by (namespace) (increase(game_inbox_cursor_ahead_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "收件箱库比玩家存档旧：存档里的水位越过了收件箱发出的条目号"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次。收件箱库按备份恢复过，或流行被误删。新条目号已自动抬到水位之上，不会撞号；恢复点之后入箱、随库丢掉的条目要人工核对重下（收件箱日志「CursorAhead」）。"
+        - alert: PlayerInboxFenceRegressed
+          expr: |
+            sum by (namespace) (increase(game_inbox_fence_regressed_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "玩家表里的 owner_epoch 倒退了，比收件箱见过的还小"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次拉取或确认因此被拒（收件箱日志「STALE classified fence_regressed」）。玩家库回档或有人手工改过库；这个玩家的收件箱拉不动，存盘围栏同样靠这个号，先停下写库的人工操作再查玩家库。收件箱不提供归零，把玩家表的号抬到高于收件箱记录的那个值才会恢复。"
+        - alert: PlayerInboxAckAnomaly
+          expr: |
+            sum by (namespace, result) (
+              increase(game_inbox_ack_total{result=~"mismatch|conflict|.*not_delivered|.*skip_not_requested|.*unknown_seq"}[10m])
+            ) > 0
+            or
+            sum by (namespace, result) (
+              game_inbox_ack_total{result=~"mismatch|conflict|.*not_delivered|.*skip_not_requested|.*unknown_seq"}
+              unless game_inbox_ack_total{result=~"mismatch|conflict|.*not_delivered|.*skip_not_requested|.*unknown_seq"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "收件箱收到对不上的确认（{{ $labels.result }}）"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 条。条目没有改动，场景会停用这名玩家的这个域。conflict：结局和已终结的不同，终局不翻转，保留现场；mismatch：同一条目号是另一笔请求，多见于收件箱库恢复过；其余三种只会来自场景缺陷或伪造。收件箱日志「ack protocol anomaly」带玩家号、域与条目号。"
+        - alert: PlayerInboxGiftRefundConflict
+          expr: |
+            sum by (namespace) (increase(game_inbox_gift_refund_relay_total{result="conflict"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "好友赠礼退款撞上同一礼单号、内容不同的另一笔退款"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 笔。发件行已删，不会再投。一张礼单只该有一次到账、终结一次，出现就是缺陷：按收件箱日志「gift refund needs attention」的送礼人与礼单号核对两边的退款，再查礼单号是哪里来的。"
+        - alert: PlayerInboxGiftRevokeManual
+          expr: |
+            sum by (namespace, result) (increase(game_inbox_gift_revoke_relay_total{result=~"credit_missing|credit_unknown|conflict"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "好友赠礼撤回转人工（{{ $labels.result }}）"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 张礼单，程序不会再动它们。credit_missing：台账有这张礼单、受赠方却没有到账条目；credit_unknown：到账结局未知；conflict：受赠方已有同一礼单号的另一份撤回。按收件箱日志「gift revoke needs attention」核对受赠方的条目与存档。"
+        - alert: PlayerInboxGiftItemRejectedByScene
+          expr: |
+            sum by (namespace, type) (increase(game_inbox_gift_item_rejected_by_scene_total[10m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "好友赠礼的退款或撤回被场景拒收（{{ $labels.type }}）"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 条。拒收就是终局，不会重投：退款被拒，灵石没回到送礼人手里；撤回被拒，外观还在受赠方身上。按条目的拒收原因与场景日志查根因，修好之后人工补发或补撤。到账被拒收是正常业务，不算在内。"
+
+    - name: player-inbox-stuck.rules
+      interval: 1m
+      rules:
+        # 收件箱只在全部在线场景都开着消费时才收单，所以这条亮多半不是开关的事
+        - alert: PlayerInboxEnqueuedButNeverFetched
+          expr: |
+            (
+              sum by (namespace) (increase(game_inbox_enqueue_total{result="created"}[6h])) > 0
+              or
+              sum by (namespace) (
+                game_inbox_enqueue_total{result="created"}
+                unless game_inbox_enqueue_total{result="created"} offset 6h
+              ) > 0
+            )
+            unless on (namespace)
+            (
+              sum by (namespace) (increase(game_inbox_fetch_total{fence=~"first|match|advance"}[6h])) > 0
+              or
+              sum by (namespace) (
+                game_inbox_fetch_total{fence=~"first|match|advance"}
+                unless game_inbox_fetch_total{fence=~"first|match|advance"} offset 6h
+              ) > 0
+            )
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱 6 小时内有新条目入箱，却一次都没被取走"
+            description: "过去 6 小时新入箱约 {{ $value | printf \"%.0f\" }} 条。先看同一指标 fence=\"no_stream\" 还涨不涨：在涨说明场景拉得到，只是这几个人一直没上线，有人登录就会自己好；不涨说明场景根本拉不到，查场景的 game.scene.inbox.url、两边的 MMORPG_INTERNAL_SECRET_SCENE 是不是同一个，以及 ScenePlayerInboxRegistryBroken 有没有亮。"
+        # 只算最近 24 小时内投递过的：处置之后紧接着被踢下线的玩家，条目会一直停在已投递未确认，放进来会把告警顶住
+        - alert: PlayerInboxDeliveredUnackedTooOld
+          expr: |
+            max by (namespace) (game_inbox_delivered_unacked_oldest_seconds) > 3600
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱有条目投给场景 {{ $value | humanizeDuration }} 仍没确认"
+            description: "场景拉到了却迟迟不确认：存盘一直失败、这个域停用，或进程反复重启。用 GET /admin/inbox/players/{id}/items 看投递次数高的条目，对照场景日志「[PlayerInbox]」。"
+        - alert: PlayerInboxPoisonSuspect
+          expr: |
+            max by (namespace) (game_inbox_max_delivery_count) >= 5
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱有条目投递了 {{ $value | printf \"%.0f\" }} 次仍未终结"
+            description: "疑似让场景崩溃或永远执行不完的条目。先排除版本错位：这名玩家的场景日志里有「metric=inbox_halted reason=version_skew」时是正常处置，不要作废。收件箱日志「delivered N times without an ack」带域：处置域（domain=1）核对后可以按 QUARANTINED 作废；战斗结算与赠礼不许作废，只能修场景。"
+        - alert: PlayerInboxNotifyBacklog
+          expr: |
+            max by (namespace) (game_inbox_notify_backlog) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱约 {{ $value | printf \"%.0f\" }} 条在线提醒悬了 5 分钟以上没落定"
+            description: "提醒只是加速，落地拉取与 30 分钟一次的在线拉取照常生效，不丢条目。按 game_inbox_notify_total 的 result 看是哪一类：error 是直连场景失败，node_missing 是位置记录里的节点查不到（悬满 1 小时自行落定），node_ambiguous 与 empty_uuid 是节点登记不对。"
+        # 取最大值：没当选的副本一直报 0，有一个副本扫得成就算新鲜；没有领导者时也会响
+        - alert: PlayerInboxSettledUnknown
+          expr: |
+            sum by (namespace) (increase(game_inbox_ack_total{result="finalized_settled_unknown"}[1h])) > 0
+            or
+            sum by (namespace) (
+              game_inbox_ack_total{result="finalized_settled_unknown"}
+              unless game_inbox_ack_total{result="finalized_settled_unknown"} offset 1h
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱有条目以「结局未知」收尾"
+            description: "过去 1 小时约 {{ $value | printf \"%.0f\" }} 条。存档的水位已经越过它，原结局又被挤出最近 32 条，账本说不清有没有生效。按收件箱日志「item settled as SETTLED_UNKNOWN」的玩家号对账，确实没生效的用新请求号重下。"
+        - alert: PlayerInboxGiftRefundRejected
+          expr: |
+            sum by (namespace) (increase(game_inbox_gift_refund_relay_total{result="rejected"}[15m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "好友赠礼退款一直进不了送礼人的收件箱"
+            description: "过去 15 分钟约 {{ $value | printf \"%.0f\" }} 次。发件行留着按退避重投，灵石不丢，只是没到账。先查 game.inbox.enqueue-types 有没有 COSMETIC_GIFT_REFUND，再查场景与收件箱的时钟；修好之后自己投出，不要改表。"
+        - alert: PlayerInboxGiftRevokeRejected
+          expr: |
+            sum by (namespace) (increase(game_inbox_gift_revoke_relay_total{result="rejected"}[15m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "好友赠礼撤回一直进不了受赠方的收件箱"
+            description: "过去 15 分钟约 {{ $value | printf \"%.0f\" }} 次。台账行留着按退避重投，外观还在受赠方身上。先查 game.inbox.enqueue-types 有没有 COSMETIC_GIFT_REVOKE，再查收件箱各副本的时钟；修好之后自己投出，不要改表。"
+        - alert: PlayerInboxPayloadClearShardsUnowned
+          expr: |
+            sum by (namespace) (game_workshard_owned_shards{kind="inbox_payload_clear"}) < 64
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱清空到期载荷只有 {{ $value | printf \"%.0f\" }} / 64 片有人负责"
+            description: "没人负责的那几片，过期载荷一直留着，库只涨不降，不影响玩家。查成员表登记与副本健康，恢复后自己补清。"
+        - alert: PlayerInboxTableOverBudget
+          expr: |
+            sum by (namespace, table, kind) (increase(game_inbox_table_over_budget_total[2h])) > 0
+            or
+            sum by (namespace, table, kind) (
+              game_inbox_table_over_budget_total
+              unless game_inbox_table_over_budget_total offset 2h
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "收件箱的表 {{ $labels.table }} 超出容量预算（{{ $labels.kind }}）"
+            description: "只报告，不会自动删任何数据：条目与收据是永久保留的，要不要归档由人定。实际值与预算在收件箱日志「db_capacity_budget_exceeded」；当前行数与字节看 game_inbox_table_rows、game_inbox_table_bytes。退款发件表超行数，说明退款循环卡住了。"
+
+    - name: player-inbox-info.rules
+      interval: 5m
+      rules:
+        - alert: PlayerInboxOpenItemsTrend
+          expr: |
+            max by (namespace) (game_inbox_oldest_open_age_seconds) > 30 * 86400
+          for: 0m
+          labels:
+            severity: info
+          annotations:
+            summary: "收件箱最老的未决条目已 {{ $value | humanizeDuration }}（多为流失玩家）"
+            description: "不会被消费，也不会自动删，只用来看趋势与容量。"
+        - alert: PlayerInboxDeliveredUnackedStale
+          expr: |
+            max by (namespace) (game_inbox_delivered_unacked_stale) > 0
+          for: 0m
+          labels:
+            severity: info
+          annotations:
+            summary: "收件箱约 {{ $value | printf \"%.0f\" }} 条投递超过 24 小时仍没确认"
+            description: "多为处置之后紧接着被踢下线、再没上来的玩家，下次落地会重拉并补确认。数量一直涨，或对应玩家其实在线时，按「已投递未确认」那条查。"
+        - alert: PlayerInboxForceVoided
+          expr: |
+            sum by (namespace) (increase(game_inbox_void_total{path="force"}[1h])) > 0
+            or
+            sum by (namespace) (
+              game_inbox_void_total{path="force"}
+              unless game_inbox_void_total{path="force"} offset 1h
+            ) > 0
+          for: 0m
+          labels:
+            severity: info
+          annotations:
+            summary: "有已投递的条目被运维强制作废"
+            description: "过去 1 小时约 {{ $value | printf \"%.0f\" }} 条。罕见的高风险人工操作，逐条对审计表里 FORCE_VOID 的操作人、批准人与备注里的工单。"
+
+    - name: scene-player-inbox.rules
+      interval: 30s
+      rules:
+        - alert: ScenePlayerInboxReplayMismatch
+          expr: |
+            sum by (namespace) (increase(game_scene_inbox_events_total{event="replay_mismatch"}[10m])) > 0
+            or
+            sum by (namespace) (
+              game_scene_inbox_events_total{event="replay_mismatch"}
+              unless game_scene_inbox_events_total{event="replay_mismatch"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $labels.namespace }} 的场景收到重复投递，和存档账本里同一条目号的记录对不上"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次。什么都不确认，这名玩家的这个域停用，每次落地都会再停一次。场景日志「metric=inbox_replay_mismatch」带两边的请求号：条目号被另一笔请求占用的走强制作废，账本本身有问题的按账本损坏处理。"
+        - alert: ScenePlayerInboxUnknownType
+          expr: |
+            sum by (namespace) (increase(game_scene_inbox_events_total{event="unknown_type"}[10m])) > 0
+            or
+            sum by (namespace) (
+              game_scene_inbox_events_total{event="unknown_type"}
+              unless game_scene_inbox_events_total{event="unknown_type"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 的场景收到不认识的条目类型或指令"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次。场景停在这一条、不拒收，这名玩家的这个域停用。先把该类型移出 game.inbox.enqueue-types（只拦新入箱），或把场景升到支持它的版本；场景日志「metric=inbox_unknown_type」带类型与条目号。"
+        - alert: ScenePlayerInboxAckAnomaly
+          expr: |
+            sum by (namespace) (increase(game_scene_inbox_events_total{event="ack_anomaly"}[10m])) > 0
+            or
+            sum by (namespace) (
+              game_scene_inbox_events_total{event="ack_anomaly"}
+              unless game_scene_inbox_events_total{event="ack_anomaly"} offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 的场景收到异常的确认回包"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次，每次都停用这名玩家的这个域。逐条结果异常的会同时亮 PlayerInboxAckAnomaly；整次回参数错（场景发出的确认列表不合法）只有这一条看得到。场景日志「metric=inbox_ack_anomaly」的 detail= 写明是哪一种。"
+        # 取 10 分钟内的最大值：玩家离开之后读数立刻归零，留 10 分钟免得一闪而过
+        - alert: ScenePlayerInboxDomainHalted
+          expr: |
+            sum by (namespace, reason) (max_over_time(game_scene_inbox_halted_player_domains[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 有玩家的收件箱停用（{{ $labels.reason }}）"
+            description: "过去 10 分钟最多约 {{ $value | printf \"%.0f\" }} 个（玩家 × 域）。待办一直不执行，到他重新登录或换到别的节点才会重拉。场景日志「metric=inbox_halted」带玩家号、域与 detail=，停用期间每 5 分钟补打一行。version_skew 是场景版本不够新，升级后自愈，不要作废；其余按 detail= 查。"
+        - alert: ScenePlayerInboxLedgerInvalid
+          expr: |
+            sum by (namespace) (max_over_time(game_scene_inbox_ledger_invalid_players[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 有玩家的收件箱账本校验不过，全部待办停住"
+            description: "过去 10 分钟最多约 {{ $value | printf \"%.0f\" }} 名玩家，不会自己好，表面上和离线一样。场景日志「metric=inbox_ledger_invalid」带玩家号与坏在哪一项。按存档修复流程处理，不要清空账本：清了会让执行过的待办再执行一次。"
+        - alert: ScenePlayerInboxRegistryBroken
+          expr: |
+            sum by (namespace) (game_scene_inbox_registry_broken) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 有 {{ $value | printf \"%.0f\" }} 台场景的收件箱执行器自检失败，整台不消费"
+            description: "这几台上所有玩家的待办都不执行，条目留在收件箱里，数据没有问题。是构建或发版缺陷，进程活着就一直是 1；场景日志「metric=inbox_registry_broken」的 detail= 写明哪一项。回滚或修好场景再发，不要动玩家账本。"
+        - alert: ScenePlayerInboxConsumerDisabled
+          expr: |
+            count by (namespace) (game_scene_inbox_consumer_enabled == 0) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 有 {{ $value | printf \"%.0f\" }} 台场景的收件箱消费关着，全区入箱都被拒"
+            description: "只要有一台在线场景没开 game.scene.inbox.consumer-enabled，收件箱就一条都不收：处置回「未开放」，战斗结算停在匹配服的发件箱里，赠礼停在送礼人的待投里。都不丢，打开开关、滚动场景之后自己续上。"
+        # 只计重试也不会自己好的失败；邮箱满、邮件服务不可达、结果未知只打「metric=mail_outbox_send_failed」，不计在这里
+        - alert: SceneMailOutboxStuck
+          expr: |
+            sum by (namespace, reason) (increase(game_scene_mail_outbox_stuck_total[10m])) > 0
+            or
+            sum by (namespace, reason) (
+              game_scene_mail_outbox_stuck_total
+              unless game_scene_mail_outbox_stuck_total offset 10m
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 有待寄邮件寄不出去（{{ $labels.reason }}）"
+            description: "过去 10 分钟约 {{ $value | printf \"%.0f\" }} 次失败的尝试。物品没丢，留在玩家存档的待寄队列里按退避重试（最长 5 分钟一次），但不会自己好。no_sender：场景没配 game.dubbo.mail-url 或 MAIL_PRODUCER_SECRET_BATTLE；sign_failed：本地签名失败；signature_rejected：场景与邮件的密钥不同，或时钟差超过 5 分钟；mail_rejected：邮件判附件无效、请求冲突或参数错。场景日志「metric=mail_outbox_stuck」带玩家号与请求号。"

@@ -112,9 +112,9 @@ final class ConsistencySqlPlans {
                 + " AND battle_id<=? ORDER BY battle_id LIMIT " + size), List.copyOf(args));
     }
     private static Plan zone(String id, String table, String pk) {
-        return new Plan(id, table, pk, null, pk + ",zone_id", "LEFT JOIN zone_config z ON z.zone_id=d.zone_id "
-                + "LEFT JOIN zone_merged_into m ON m.zone_id=d.zone_id",
-                "d.zone_id,z.zone_id IS NULL AS missing,m.zone_id IS NOT NULL AS retired", false);
+        // 合服不改写记录，角色和帮会留在被合走的原始区是正常状态
+        return new Plan(id, table, pk, null, pk + ",zone_id", "LEFT JOIN zone_config z ON z.zone_id=d.zone_id",
+                "d.zone_id,z.zone_id IS NULL AS missing", false);
     }
     private static Plan friend(String table, String left, String right) {
         return new Plan("friend.orphan", table, left, right, left + "," + right,
@@ -148,7 +148,7 @@ final class ConsistencySqlPlans {
     static Finding finding(Plan plan, Map<String,Object> row) {
         return switch (plan.id) {
             case "zone.player", "zone.guild" -> number(row,"zone_id") == 0 ? block("zone_zero")
-                    : flag(row,"retired") ? block("retired_zone_reference") : flag(row,"missing") ? block("zone_missing") : null;
+                    : flag(row,"missing") ? block("zone_missing") : null;
             case "account.player_account" -> number(row,"revision") <= 0 ? block("owner_revision_invalid")
                     : flag(row,"missing") ? warn("account_missing") : null;
             case "friend.orphan", "mail.state_orphan" -> flag(row,"missing") ? warn("reference_missing") : null;

@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.util.HashSet;
 import java.util.List;
@@ -151,7 +152,10 @@ public final class SqlWriterSlotRegistrar {
             if (bootRecordPath.getParent() != null) {
                 Files.createDirectories(bootRecordPath.getParent());
             }
-            Files.write(bootRecordPath, SqlWriterSlotCatalog.canonical(request));
+            // 先写临时文件再改名：写到一半被杀，留下的半份记录会让这个 Pod 的初始化容器永远解析失败。
+            Path partial = bootRecordPath.resolveSibling(bootRecordPath.getFileName() + ".partial");
+            Files.write(partial, SqlWriterSlotCatalog.canonical(request));
+            Files.move(partial, bootRecordPath, StandardCopyOption.ATOMIC_MOVE);
         }
         return catalog.registerSlotGeneration(c, request, nowMs);
     }

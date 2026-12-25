@@ -1,5 +1,6 @@
 package com.game.match.rating;
 
+import com.game.discovery.sql.AuthorityJdbc;
 import java.sql.SQLException;
 
 /**
@@ -9,17 +10,13 @@ import java.sql.SQLException;
  * <table>
  *   <caption>三类</caption>
  *   <tr><td>{@link #isDuplicateKey}</td><td>入账标记撞主键 = 这一局已经入过账（重复投递），不是故障</td></tr>
- *   <tr><td>{@link #isRetryable}</td><td>死锁 / 锁等待超时：事务已整体回滚，整笔重跑是安全的</td></tr>
+ *   <tr><td>{@link #isRetryable}</td><td>死锁 / 锁等待超时 / 写冲突：事务已整体回滚，整笔重跑是安全的</td></tr>
  *   <tr><td>{@link #isDataError}</td><td>这一条数据本身写不进去（越界、约束）：重试多少次都一样，写毒丸日志后跳过</td></tr>
  * </table>
  * 三类都不是的（库不可达、超时、表还没建……）一律当可恢复故障：消费者暂停、退避、原记录重试，不提交位点、不跳过。
  */
 public final class RatingSqlErrors {
 
-    /** InnoDB 死锁：事务已被整体回滚。 */
-    static final int ER_LOCK_DEADLOCK = 1213;
-    /** 锁等待超时（连接串里 {@code innodb_lock_wait_timeout=1} 封顶）。 */
-    static final int ER_LOCK_WAIT_TIMEOUT = 1205;
     /** 主键 / 唯一键冲突。 */
     static final int ER_DUP_ENTRY = 1062;
     /** 标准 SQLState：唯一约束冲突（MySQL 对 1062 给的是 23000；H2 等给这个）。 */
@@ -49,11 +46,10 @@ public final class RatingSqlErrors {
         return sql != null && (sql.getErrorCode() == ER_DUP_ENTRY || STATE_UNIQUE_VIOLATION.equals(sql.getSQLState()));
     }
 
-    /** 死锁（1213 / SQLState 40001）或锁等待超时（1205）：整笔重跑。 */
+    /** 整笔重跑：死锁、锁等待超时、TiDB 写冲突、提交之前连接就断了（{@link AuthorityJdbc#rolledBackCause}），或 SQLState 40001。 */
     public static boolean isRetryable(Throwable error) {
         SQLException sql = sqlCause(error);
-        return sql != null && (sql.getErrorCode() == ER_LOCK_DEADLOCK || sql.getErrorCode() == ER_LOCK_WAIT_TIMEOUT
-                || STATE_SERIALIZATION_FAILURE.equals(sql.getSQLState()));
+        return sql != null && (AuthorityJdbc.rolledBackCause(sql, false) != null || STATE_SERIALIZATION_FAILURE.equals(sql.getSQLState()));
     }
 
     /**

@@ -33,18 +33,18 @@ public final class SceneDirectoryConsumerGate implements ConsumerGate {
                 for (SceneNodeInfo node : scenes.apply(zone)) {
                     online++;
                     if (!node.getInboxConsumerEnabled()) {
-                        return new Result(Verdict.CLOSED, "scene 节点没开收件箱消费 zone=" + Integer.toUnsignedString(node.getZoneId())
+                        return new Result(Verdict.CLOSED, "a scene node has inbox consumption off zone=" + Integer.toUnsignedString(node.getZoneId())
                                 + " node=" + Integer.toUnsignedString(node.getNodeId()) + " instance=" + node.getInstanceId()
-                                + "（game.scene.inbox.consumer-enabled=false，或是不认识这个开关的旧版本节点）");
+                                + " (game.scene.inbox.consumer-enabled=false, or an older node that does not know the switch)");
                     }
                 }
             }
             if (online == 0) {
-                return new Result(Verdict.CLOSED, "没有在线的 scene 节点，无从确认消费端已开");
+                return new Result(Verdict.CLOSED, "no scene node is online, cannot confirm that consumption is on");
             }
             return Result.OPEN;
         } catch (RuntimeException e) {
-            return new Result(Verdict.ERROR, "读 scene 节点目录失败: " + e);
+            return new Result(Verdict.ERROR, "reading the scene directory failed: " + e);
         }
     }
 }

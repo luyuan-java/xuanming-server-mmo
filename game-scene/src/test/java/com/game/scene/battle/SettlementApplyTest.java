@@ -2,24 +2,32 @@ package com.game.scene.battle;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.api.proto.PlayerLeave;
 import com.game.api.proto.SceneBattleReply;
 import com.game.api.proto.SceneBattleStatus;
 import com.game.api.proto.SettlementDisposition;
+import com.game.battle.engine.BattleConstants;
 import com.game.discovery.battle.BattleRedis;
 import com.game.player.store.state.BagItemState;
 import com.game.player.store.state.BagState;
 import com.game.player.store.state.BattleLedgerEntry;
 import com.game.player.store.state.BattleLedgerState;
+import com.game.player.store.state.ClientRequestLedgerState;
+import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.CurrencyState;
 import com.game.player.store.state.PetEntry;
 import com.game.player.store.state.PetState;
 import com.game.player.store.state.PlayerState;
+import com.game.player.store.state.PlayerTravelPassState;
+import com.game.player.store.state.TravelPassSeasonProgressState;
 import com.game.proto.BattleEndS2C;
 import com.game.proto.BattleItemEntry;
 import com.game.proto.BattleMonsterDefeat;
 import com.game.proto.BattlePetSettlementData;
 import com.game.proto.BattleSettlementData;
+import com.game.proto.FestivalBeastBattleContext;
 import com.game.proto.eBattleOutcome;
+import com.game.proto.match.MatchMode;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.battle.BattleFreeze.Phase;
 import com.game.scene.battle.BattleSettlementService.Outcome;
@@ -40,7 +48,10 @@ import com.game.scene.world.ScenePlayer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * 结算应用的「恰好一次」（scene-battle-spec §7.11、§7.12；§13.2 {@code SettlementApplyTest} 一行）：<b>逐条对照</b>基线
@@ -579,6 +590,109 @@ class SettlementApplyTest {
         assertThat(f.locks.hasSettlement(PLAYER, X)).as("记录留着，等重投或目标节点补应用").isTrue();
     }
 
+    // ------------------------------------------------------------------ 满血入场的局不动场外血蓝
+
+    /**
+     * 基线 {@code BossTrialAndChallengeLeaveFieldVitalsAlone}：首领试炼、护卫救援与切磋满血满蓝入场，战后也不动场外血蓝与宝宝；金币与击杀照常。
+     * 否则残血的人打一场就满血出来，阵亡还白送一次回满。对照：普通对局照旧写回，阵亡按基础复活回满。
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void 首领试炼护卫救援与切磋_不动场外血蓝与宝宝_收益照常_普通对局照旧写回(boolean viaInbox) {
+        ScenePlayer player = f.enter(SESSION, PLAYER, PlayerState.newBuilder().setPets(PetState.newBuilder().setActivePetId(PET)
+                .addPets(PetEntry.newBuilder().setPetId(PET).setPetTableId(6).setLevel(1).setHealth(17).setMana(5))).build());
+        watchKills(player);
+        player.attributes().setHealth(37);
+        player.attributes().setMana(9);
+        BattleSettlementData dead = base(X).setHealth(0).setMana(0).setIsDead(true)
+                .clearDefeatedMonsters().addDefeatedMonsters(BattleMonsterDefeat.newBuilder().setMonsterConfigId(1).setCount(1))
+                .addPets(BattlePetSettlementData.newBuilder().setPetId(PET)).build();
+        Function<BattleSettlementData, Result> settle = viaInbox
+                ? settlement -> f.settlements.applyInbox(f.world, player, settlement) : settlement -> apply(player, settlement);
+        Pet pet = player.pets().find(PET);
+        long battleId = X;
+        long applied = 0;
+        for (int kind : new int[] {BattleConstants.BOSS_TRIAL_KIND_BREAK_REJUV, BattleConstants.BOSS_TRIAL_KIND_BREAK_DUAL_GUARD,
+                BattleConstants.BOSS_TRIAL_KIND_GUARDIAN_RESCUE, BattleConstants.BOSS_TRIAL_KIND_NONE}) {
+            BattleSettlementData.Builder settlement = dead.toBuilder().setBattleId(battleId++).setBossTrialKind(kind);
+            if (kind == BattleConstants.BOSS_TRIAL_KIND_NONE) {
+                settlement.setMatchMode(MatchMode.MATCH_MODE_PVP_CHALLENGE_VALUE);
+            }
+            assertThat(settle.apply(settlement.build())).isEqualTo(Result.APPLIED);
+            applied++;
+            assertThat(player.attributes().health()).as("kind=%s", kind).isEqualTo(37);
+            assertThat(player.attributes().mana()).as("kind=%s", kind).isEqualTo(9);
+            assertThat(pet.health()).as("kind=%s", kind).isEqualTo(17);
+            assertThat(pet.mana()).as("kind=%s", kind).isEqualTo(5);
+            assertThat(f.gold(player)).as("收益照常入账").isEqualTo(GOLD * applied);
+            assertThat(kills(player)).as("击杀任务照常推进").isEqualTo(applied);
+        }
+
+        assertThat(settle.apply(dead.toBuilder().setBattleId(battleId).build())).isEqualTo(Result.APPLIED);
+        assertThat(player.attributes().health()).isEqualTo(FULL_HEALTH);
+        assertThat(pet.health()).isNotEqualTo(17);
+    }
+
+    /**
+     * 本局要往请求台账（材料额度）或游历手记里记进度、那份存档却是坏的，或瑞兽上下文残缺：整笔延后、一个字节都不动，修好之后重投才入账。
+     * 照常应用就是把这一局的奖励静默丢掉（同 C++ {@code ApplySettlementToEntity} 的拒绝）。不往坏档里记东西的对局不受牵连。
+     */
+    @Test
+    void 本局进度记不进去_整笔延后零副作用_不往坏档里记的对局照常应用() {
+        BattleSettlementData won = base(X).setMatchMode(MatchMode.MATCH_MODE_PVE_SOLO_VALUE).setTotalRounds(3).build();
+        BattleSettlementData lost = won.toBuilder().setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN).build();
+        PlayerState brokenLedger = PlayerState.newBuilder().setClientRequestLedger(ClientRequestLedgerState.newBuilder()
+                .addRecords(ClientRequestRecordState.getDefaultInstance())).build();
+        PlayerState brokenTravelPass = PlayerState.newBuilder().setTravelPass(PlayerTravelPassState.newBuilder()
+                .addSeasons(TravelPassSeasonProgressState.getDefaultInstance())).build();
+
+        for (PlayerState broken : List.of(brokenLedger, brokenTravelPass)) {
+            BattleFixture fixture = new BattleFixture();
+            ScenePlayer player = fixture.enter(SESSION, PLAYER, broken);
+            assertThat(player.clientRequestLedger().isValid() && player.travelPass().isValid()).as("造出来的确实是坏档").isFalse();
+            assertDeferredUntouched(fixture, player, won);
+
+            assertThat(fixture.settlements.applyInbox(fixture.world, player, lost)).as("PVE 败局两样都不记").isEqualTo(Result.APPLIED);
+            assertThat(fixture.gold(player)).isEqualTo(GOLD);
+        }
+
+        ScenePlayer healthy = f.enter(SESSION, PLAYER);
+        FestivalBeastBattleContext.Builder festival = FestivalBeastBattleContext.newBuilder().setActivityInstanceId(1);
+        assertDeferredUntouched(f, healthy, won.toBuilder().setFestivalBeast(festival.setRequiredWins(3)).build());
+        assertDeferredUntouched(f, healthy, won.toBuilder().setFestivalBeast(festival.setRewardIdentity("r").setRequiredWins(0)).build());
+        assertThat(f.settlements.applyInbox(f.world, healthy, won)).as("同一局，存档是好的").isEqualTo(Result.APPLIED);
+    }
+
+    private static void assertDeferredUntouched(BattleFixture fixture, ScenePlayer player, BattleSettlementData settlement) {
+        PlayerState before = BattleFixture.persistentState(player);
+        assertThat(fixture.settlements.applyInbox(fixture.world, player, settlement))
+                .isEqualTo(new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER));
+        assertThat(BattleFixture.persistentState(player)).as("存档一个字节都不动").isEqualTo(before);
+        assertThat(player.battle().applying()).isFalse();
+    }
+
+    /** 收获简报只记常规对局；娱乐预设、正式排位、帮战这些隔离局照常结算，但不进简报（同 C++ 只在常规分支汇总）。 */
+    @Test
+    void 离线托管中_常规对局进收获简报_隔离局不进() {
+        ScenePlayer player = f.enter(SESSION, PLAYER);
+        player.setAfkPassExpiresAt(Math.floorDiv(f.clock.epochMillis(), 1000L) + 3600L);
+        f.world.withConnectionLostHold(true);
+        f.world.onPlayerLeave(BattleFixture.LINK, PlayerLeave.newBuilder().setSessionId(SESSION).setPlayerId(PLAYER).build());
+        f.completeSaves(ProgressResult.SAVED);
+        assertThat(player.connectionLostHold().hostingStarted()).isTrue();
+
+        BattleSettlementData freePreset = base(X).setUseFreePreset(true).build();
+        assertThat(f.settlements.applyInbox(f.world, player, freePreset)).isEqualTo(Result.APPLIED);
+        assertThat(player.hostedRecap().getBattleCount()).isZero();
+
+        BattleSettlementData normal = base(X + 1).addItemsGained(item(DROP, 2)).build();
+        assertThat(f.settlements.applyInbox(f.world, player, normal)).isEqualTo(Result.APPLIED);
+        assertThat(player.hostedRecap().getBattleCount()).isEqualTo(1);
+        assertThat(player.hostedRecap().getWinCount()).isEqualTo(1);
+        assertThat(player.hostedRecap().getSilverGained()).isEqualTo(GOLD);
+        assertThat(player.hostedRecap().getItemCount()).isEqualTo(2);
+    }
+
     // ------------------------------------------------------------------ :295 / :308
 
     /**
@@ -591,8 +705,8 @@ class SettlementApplyTest {
         f.fighting(PLAYER, X);
         BattleSettlementData settlement = base(X).build();
         f.store(settlement);
-        // 推进到终局与投递窗口结束前 5 s，剩余 TTL 为 65 s，严格证明 HOLD 续到 180 s
-        f.advance(BattleFixture.BATTLE_MILLIS + BattleFixture.OUTCOME_WINDOW_MILLIS - 5_000);
+        // 推进到续冻上限前 5 s，剩余 TTL 为 65 s，严格证明 HOLD 续到 180 s
+        f.advance(BattleFixture.BATTLE_MILLIS + BattleFixture.OUTCOME_WINDOW_MILLIS + BattleFreeze.MAX_FIGHTING_EXTEND_MS - 5_000);
         assertThat(f.locks.lockTtlSec(PLAYER)).isEqualTo(65);
         f.locks.clearCalls();
 

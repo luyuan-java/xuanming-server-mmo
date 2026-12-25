@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>对应基线 go/friend internal/metrics：{@code friend_push_total}、{@code friend_rate_quota_total}、
  * {@code friend_online_lookup_total} 的全部标签组合启动时预建为 0——不预建的话「从未发生」的序列不存在，
- * {@code rate(...{outcome="error"}) > 0} 这类告警既不报警也不报错。Java 增项：缓存、失效失败、守卫重试、计数下溢。
+ * {@code rate(...{outcome="error"}) > 0} 这类告警既不报警也不报错。Java 增项：守卫重试、计数下溢。
  *
  * <p><b>标签基数</b>（AGENTS.md §5）：不以 player_id / zone 作标签；{@code method} 只取 {@code ClientPlayerFriend} 的方法名或
  * {@link #UNROUTED}。线程安全。
@@ -29,8 +29,6 @@ public final class FriendMetrics implements JdbcFriendStore.Events {
     static final String PUSHES = "game.friend.pushes";
     static final String REQUEST_QUOTA = "game.friend.request.quota";
     static final String ONLINE_LOOKUPS = "game.friend.online.lookups";
-    static final String CACHE = "game.friend.cache";
-    static final String CACHE_INVALIDATION_FAILURES = "game.friend.cache.invalidation.failures";
     static final String GUARD_RETRIES = "game.friend.guard.retries";
     static final String COUNT_UNDERFLOWS = "game.friend.count.underflows";
     static final String DIRECTORY_QUOTA = "game.friend.directory.quota";
@@ -73,17 +71,11 @@ public final class FriendMetrics implements JdbcFriendStore.Events {
 
     public enum LookupOutcome { OK, OFFLINE, ERROR }
 
-    public enum CacheKind { LIST, PENDING }
-
-    public enum CacheResult { HIT, MISS, FILL_SKIPPED, FILL_FAILED, ERROR }
-
     private final MeterRegistry registry;
     private final ConcurrentHashMap<String, Timer> requests = new ConcurrentHashMap<>();
     private final Map<PushReason, Map<PushOutcome, Counter>> pushes = new EnumMap<>(PushReason.class);
     private final Map<QuotaOutcome, Counter> quota = new EnumMap<>(QuotaOutcome.class);
     private final Map<LookupOutcome, Counter> lookups = new EnumMap<>(LookupOutcome.class);
-    private final Map<CacheKind, Map<CacheResult, Counter>> cache = new EnumMap<>(CacheKind.class);
-    private final Counter invalidationFailures;
     private final Counter guardMissingRow;
     private final Counter guardEnsureDeadlock;
     private final Counter guardEnsureDuplicate;
@@ -115,17 +107,6 @@ public final class FriendMetrics implements JdbcFriendStore.Events {
                     .description("好友列表的在线状态读，每个去重后的玩家计一次")
                     .tag("outcome", tagValue(outcome)).register(registry));
         }
-        for (CacheKind kind : CacheKind.values()) {
-            Map<CacheResult, Counter> byResult = new EnumMap<>(CacheResult.class);
-            for (CacheResult result : CacheResult.values()) {
-                byResult.put(result, Counter.builder(CACHE)
-                        .description("好友列表 / 入站申请缓存：hit / miss（回源）/ fill_skipped（代次变了放弃回填）/ fill_failed / error（读失败回 1003）")
-                        .tag("cache", tagValue(kind)).tag("result", tagValue(result)).register(registry));
-            }
-            cache.put(kind, byResult);
-        }
-        this.invalidationFailures = Counter.builder(CACHE_INVALIDATION_FAILURES)
-                .description("写已提交但缓存失效失败的键数（该键最多陈旧一个 cache-ttl）").register(registry);
         this.guardMissingRow = Counter.builder(GUARD_RETRIES)
                 .description("容量守卫重试：missing_row = 回收竞态，ensure_deadlock = 补行死锁，ensure_duplicate = 并发创建")
                 .tag("kind", "missing_row").register(registry);
@@ -204,14 +185,6 @@ public final class FriendMetrics implements JdbcFriendStore.Events {
         lookups.get(LookupOutcome.OK).increment(ok);
         lookups.get(LookupOutcome.OFFLINE).increment(offline);
         lookups.get(LookupOutcome.ERROR).increment(error);
-    }
-
-    public void cache(CacheKind kind, CacheResult result) {
-        cache.get(kind).get(result).increment();
-    }
-
-    public void invalidationFailed() {
-        invalidationFailures.increment();
     }
 
     @Override

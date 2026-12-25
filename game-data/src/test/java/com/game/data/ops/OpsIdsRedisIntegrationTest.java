@@ -64,7 +64,7 @@ class OpsIdsRedisIntegrationTest {
             assertThat(redis.<String>getBucket(REDIS_KEYS.nodeId(NodeTypes.SCENE_GUID, OpsIds.SCOPE, worker),
                     StringCodec.INSTANCE).get()).as("占的就是 scene-guid 全服池里的号").isEqualTo(dataInstance);
             long id = ids.tryNext().orElseThrow();
-            assertThat((id >>> Snowflake.SEQUENCE_BITS) & Snowflake.MAX_WORKER).isEqualTo(worker);
+            assertThat(Snowflake.workerOf(id)).isEqualTo(worker);
 
             ids.stop();
             assertThat(redis.getBucket(REDIS_KEYS.nodeId(NodeTypes.SCENE_GUID, OpsIds.SCOPE, worker), StringCodec.INSTANCE)

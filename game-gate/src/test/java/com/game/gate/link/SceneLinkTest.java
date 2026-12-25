@@ -358,6 +358,11 @@ class SceneLinkTest {
         overflowing.send(NODE, enter(9));
         assertThat(dropped("queue_full")).isEqualTo(1);
 
+        SceneLinkManager bound = manager(1, connects::add);
+        long gen = bound.send(NODE, enter(5));
+        assertThat(bound.send(NODE, gen, forward(1))).as("排不下的请求帧：告诉会话层没有发出").isZero();
+        assertThat(dropped("queue_full")).isEqualTo(2);
+
         SceneLinkManager failing = manager(100, link -> link.fail("连不上"));
         failing.send(NODE + 1, enter(5));
         assertThat(event("connect_failed")).isEqualTo(1);

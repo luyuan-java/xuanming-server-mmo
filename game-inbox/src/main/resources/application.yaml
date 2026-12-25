@@ -1,4 +1,5 @@
-# game-inbox：玩家持久收件箱 v1（GM 处置域）。全服一个无状态提供方（可多副本），收件箱三张表与玩家表 / 玩家状态表在同一个部署命名空间库。
+# game-inbox：玩家持久收件箱（GM 处置、战斗结算、好友赠礼三个域）。全服一个无状态提供方（可多副本），收件箱的表与玩家表 / 玩家状态表在同一个
+# 部署命名空间库。
 #
 # 秘密只从环境变量注入，不写进本文件：
 #   GAME_MYSQL_PASSWORD      权威库密码
@@ -12,7 +13,7 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: 20s
   datasource:
-    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"
     username: ${GAME_MYSQL_USER:root}
     password: ${GAME_MYSQL_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -40,21 +41,31 @@ management:
     tags:
       application: ${spring.application.name}
 game:
+  # 按方法热关停（运维止血阀）：每秒全量读 Redis 哈希 game:killswitch；失联超过 60 s 整体放行（fail-open）
+  killswitch:
+    enabled: true
   inbox:
     require-tidb: true
     # 入箱白名单（PlayerInboxMessageType 的枚举名）。这是入箱开关的唯一来源（mmorpg 设计 §3.3），权威值就是这份 git 跟踪的文件。
-    # 缺省空 = 全部停用。v1 只放封锁 / 解封两种；列进 PLAYER_INBOX_MSG_GM_ATTACH_CURRENCY_DEBT 即拒启（欠款合并语义与撤销路径未就绪）。
-    # 打开前 scene 必须已开消费（game-scene 的 game.scene.inbox.consumer-enabled）：入箱前的写前门禁读线上 scene 节点目录，
-    # 任一节点没开就回 Disabled。上线顺序：scene 先以关消费上线（回滚下限）→ 开消费 → 再开这里（mmorpg 设计 §11.7）。
-    enqueue-types: []
+    # 空 = 全部停用。列进 PLAYER_INBOX_MSG_GM_ATTACH_CURRENCY_DEBT 即拒启（欠款合并语义与撤销路径未就绪）。
+    # 缺省与 mmorpg 的 player_inbox.yaml 相同：战斗结算、好友赠礼三种。GM 处置要用时按需加
+    # PLAYER_INBOX_MSG_GM_{BLOCK,UNBLOCK}_{CURRENCY,ITEM}_GAIN。
+    # 好友赠礼三种要一起放（COSMETIC_GIFT_CREDIT / _REFUND / _REVOKE）：只放到账不放退款与撤回即拒启。能不能送礼不看这里，
+    # 看 scene 的 game.scene.gift.send-enabled（缺省关）；这里一直开着，关掉送礼之后付过灵石的礼才照样送得到、退得回、收得走。
+    # scene 必须已开消费（game-scene 的 game.scene.inbox.consumer-enabled，缺省开）：入箱前的写前门禁读线上 scene 节点目录，
+    # 任一节点没开就回 Disabled。
+    enqueue-types:
+      - PLAYER_INBOX_MSG_BATTLE_SETTLEMENT
+      - PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT
+      - PLAYER_INBOX_MSG_COSMETIC_GIFT_REFUND
+      - PLAYER_INBOX_MSG_COSMETIC_GIFT_REVOKE
     request-budget: 3s
     worker-threads: 8
     worker-queue-capacity: 1024
     notify-resend-interval: 30s
     gauge-interval: 60s
-    # 对账（0 = 不跑）；窗口必须覆盖至少两轮间隔
-    reconcile-interval: 60m
-    reconcile-window: 24h
+    # 终态条目的载荷保留多久后置空（0 = 不置空；否则 1～3650 天）；行与摘要永久留作收据
+    terminal-payload-retention: 14d
     leader-ttl: 30s
   redis:
     address: ${GAME_REDIS_ADDRESS:redis://127.0.0.1:6379}

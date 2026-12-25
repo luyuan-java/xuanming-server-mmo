@@ -17,7 +17,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * {@link PlacementDialer} 的生产实现（match-spec §4.3 第 4–6 行）：按落点记录里的<b>地址</b>直拨 battle，失败时用 {@link RpcFailures} 分类，
+ * {@link PlacementDialer} 的生产实现（match-spec §4.3 第 4–6 行）：按成局时记下的<b>地址</b>直拨 battle，失败时用 {@link RpcFailures} 分类，
  * 只有「请求确定没有送达」（{@link RpcFailures.Kind#NOT_SENT}）才往下判这一局是不是没了。
  *
  * <p>判死需要<b>三条</b>证据同时成立，缺任何一条都只回「暂不可用」：
@@ -39,14 +39,10 @@ import org.slf4j.LoggerFactory;
  * 节点原地重启之后拿它当键会不停地销毁重建引用（见 {@link PlacementClients}）；固定成空串后同一地址永远是同一个引用，
  * 调用落到现在占着这个地址的进程，由它回「房间不存在」。判死时与目录比对的仍是记录里的实例号。
  *
- * <p>线程：阻塞等这一次调用（至多 {@code timeout} 加一点本地余量；建连失败之后另有一次目录读与一次不超出 {@code timeout} 余下部分的探测），
- * 只在 future 与套接字上等、不持锁，可以在工作线程与虚拟线程上调。无状态、线程安全。
- *
- * <p><b>带硬截止的重载</b>（6.5 的观众 RPC；lead 裁决 3）走同一套判定，只是各处等待都夹在硬截止之内：进来时已过点不发调用；
- * 交给出站口的超时与本地等待都不超过它的剩余（不再另加本地余量）；到点之后不读目录、不探测。到点的结局一律是「暂不可用」——
- * 时间不够永远不会被当成「这一局没了」。<b>夹不住的只有「发调用」这一步本身</b>：{@code calls.call(...)} 在调用线程上同步执行、没有截止，
- * 依赖 {@link NodeCalls} 的不阻塞契约（生产的出站口在清扫销毁空闲引用时短暂占着它的锁，毫秒级；见 {@link PlacementDialer} 带截止重载的注释）。
- * 不带硬截止的重载（179）行为不变：本地余量 {@value #LOCAL_WAIT_GRACE_MS} ms、目录读固定等 1 s。
+ * <p>线程：阻塞等这一次调用（建连失败之后另有一次目录读与一次探测），各处等待都夹在硬截止之内；只在 future 与套接字上等、不持锁，
+ * 可以在工作线程与虚拟线程上调。无状态、线程安全。到点的结局一律是「暂不可用」——时间不够永远不会被当成「这一局没了」。
+ * <b>夹不住的只有「发调用」这一步本身</b>：{@code calls.call(...)} 在调用线程上同步执行、没有截止，依赖 {@link NodeCalls} 的不阻塞契约
+ * （生产的出站口在清扫销毁空闲引用时短暂占着它的锁，毫秒级；见 {@link PlacementDialer#dial}）。
  */
 public final class DirectPlacementDialer implements PlacementDialer {
 
@@ -82,23 +78,9 @@ public final class DirectPlacementDialer implements PlacementDialer {
     }
 
     @Override
-    public <R> Dial<R> dial(BattlePlacement placement, Duration timeout, Function<BattleNodeService, CompletableFuture<R>> call) {
-        return dial0(placement, timeout, null, call);
-    }
-
-    @Override
     public <R> Dial<R> dial(BattlePlacement placement, Duration timeout, Deadline hardStop, Function<BattleNodeService, CompletableFuture<R>> call) {
-        return dial0(placement, timeout, Objects.requireNonNull(hardStop, "hardStop"), call);
-    }
-
-    /**
-     * 两个重载共用的实现。
-     *
-     * @param hardStop 整次直拨的硬截止；null = 没有（179 的旧行为：本地另等 {@value #LOCAL_WAIT_GRACE_MS} ms 余量、目录读固定等 1 s）
-     */
-    private <R> Dial<R> dial0(BattlePlacement placement, Duration timeout, Deadline hardStop,
-                              Function<BattleNodeService, CompletableFuture<R>> call) {
         Objects.requireNonNull(placement, "placement");
+        Objects.requireNonNull(hardStop, "hardStop");
         Objects.requireNonNull(call, "call");
         String battle = Long.toUnsignedString(placement.getBattleId());
         NodeRpcClients.Target target;
@@ -112,19 +94,16 @@ public final class DirectPlacementDialer implements PlacementDialer {
             return new Dial.Unavailable<>(Kind.OTHER, "落点记录里的地址不合法: " + e.getMessage());
         }
         long timeoutMs = timeout == null ? 0 : Math.max(0, timeout.toMillis());
-        long localWaitNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs + LOCAL_WAIT_GRACE_MS);
-        if (hardStop != null) {
-            long remainingNanos = hardStop.remainingNanos();
-            if (remainingNanos <= 0) {
-                // 没有时间了：不发调用。请求确定没有发出，所以是「没送达」而不是「超时」
-                return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "硬截止已到，没有发出调用");
-            }
-            if (timeoutMs > 0) {
-                // 交给出站口的超时不超过硬截止的剩余（不足 1 ms 按 1 ms：0 在出站口的含义是「不发包」）
-                timeoutMs = Math.min(timeoutMs, Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
-            }
-            // 本地等待不再另加余量越过硬截止
-            localWaitNanos = Math.min(localWaitNanos, remainingNanos);
+        long remainingNanos = hardStop.remainingNanos();
+        if (remainingNanos <= 0) {
+            // 没有时间了：不发调用。请求确定没有发出，所以是「没送达」而不是「超时」
+            return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "硬截止已到，没有发出调用");
+        }
+        // 本地等待比出站口的超时多一点余量，但不越过硬截止
+        long localWaitNanos = Math.min(TimeUnit.MILLISECONDS.toNanos(timeoutMs + LOCAL_WAIT_GRACE_MS), remainingNanos);
+        if (timeoutMs > 0) {
+            // 交给出站口的超时不超过硬截止的剩余（不足 1 ms 按 1 ms：0 在出站口的含义是「不发包」）
+            timeoutMs = Math.min(timeoutMs, Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
         }
         long startedNanos = System.nanoTime();
         Throwable failure;
@@ -139,7 +118,7 @@ public final class DirectPlacementDialer implements PlacementDialer {
             }
             return new Dial.Replied<>(reply);
         } catch (TimeoutException e) {
-            return new Dial.Unavailable<>(Kind.TIMEOUT, "本地等待超时 " + timeoutMs + " ms" + (hardStop == null ? "" : "（受硬截止约束）"));
+            return new Dial.Unavailable<>(Kind.TIMEOUT, "本地等待超时 " + timeoutMs + " ms");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new Dial.Unavailable<>(Kind.OTHER, "等待应答时被中断");
@@ -160,7 +139,7 @@ public final class DirectPlacementDialer implements PlacementDialer {
      * 直拨的请求没有送达：读一次目录，同号节点已换实例时再探测一次原地址，明确连不上才判这一局没了。
      *
      * @param remainingMs 这次直拨的预算还剩多少（探测不得超出它）
-     * @param hardStop    整次直拨的硬截止（null = 没有）：到点就不再读目录、不再探测，按「没送达、不判死」收场
+     * @param hardStop    整次直拨的硬截止：到点就不再读目录、不再探测，按「没送达、不判死」收场
      */
     private <R> Dial<R> afterConnectFailure(BattlePlacement placement, NodeRpcClients.Target target, Throwable failure, long remainingMs,
                                             Deadline hardStop) {
@@ -170,26 +149,19 @@ public final class DirectPlacementDialer implements PlacementDialer {
             log.warn("直拨 battle 建连失败，但落点记录没有实例号，无从比对目录，不判死 battle_id={} node={} address={}", battle, node, target.address());
             return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "建连失败；落点记录没有实例号: " + failure);
         }
-        BattleNodes.Lookup lookup;
-        if (hardStop == null) {
-            lookup = nodes.lookup(placement.getBattleNodeId(), placement.getBattleInstanceId());
-        } else if (hardStop.expired()) {
+        if (hardStop.expired()) {
             return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "建连失败；硬截止已到，没有读目录: " + failure);
-        } else {
-            lookup = nodes.lookup(placement.getBattleNodeId(), placement.getBattleInstanceId(), hardStop);
         }
+        BattleNodes.Lookup lookup = nodes.lookup(placement.getBattleNodeId(), placement.getBattleInstanceId(), hardStop);
         if (lookup != BattleNodes.Lookup.OTHER_INSTANCE) {
             return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "建连失败；目录=" + lookup + ": " + failure);
         }
-        long probeBudgetMs = Math.min(probeTimeoutMs, remainingMs);
-        if (hardStop != null) {
-            probeBudgetMs = Math.min(probeBudgetMs, hardStop.remainingMillis());
-            if (probeBudgetMs <= 0) {
-                // 第三条证据来不及取：时间不够永远不当成「这一局没了」
-                log.info("直拨 battle 的请求没有送达、同号节点已换实例，但硬截止已到、来不及探测原地址，不判死 battle_id={} node={} address={} "
-                        + "recorded_instance={}", battle, node, target.address(), placement.getBattleInstanceId());
-                return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "请求没有送达；同号节点已换实例，但硬截止已到、没有探测: " + failure);
-            }
+        long probeBudgetMs = Math.min(Math.min(probeTimeoutMs, remainingMs), hardStop.remainingMillis());
+        if (probeBudgetMs <= 0) {
+            // 第三条证据来不及取：时间不够永远不当成「这一局没了」
+            log.info("直拨 battle 的请求没有送达、同号节点已换实例，但预算已用完、来不及探测原地址，不判死 battle_id={} node={} address={} "
+                    + "recorded_instance={}", battle, node, target.address(), placement.getBattleInstanceId());
+            return new Dial.Unavailable<>(Kind.NOT_DELIVERED, "请求没有送达；同号节点已换实例，但预算已用完、没有探测: " + failure);
         }
         ConnectProbe.Result probed;
         try {

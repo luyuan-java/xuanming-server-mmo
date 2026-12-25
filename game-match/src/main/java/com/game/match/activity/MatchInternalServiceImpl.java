@@ -2,6 +2,7 @@ package com.game.match.activity;
 
 import com.game.api.DubboGroups;
 import com.game.api.MatchInternalService;
+import com.game.api.inbox.InboxCallContract;
 import com.game.api.match.MatchRpcAttachments;
 import com.game.common.deadline.Deadline;
 import com.game.match.MatchProperties;
@@ -12,6 +13,8 @@ import com.game.proto.match.StartGuildWarBattleRequest;
 import com.game.proto.match.StartGuildWarBattleResponse;
 import com.game.proto.match.CancelActivityBattleRequest;
 import com.game.proto.match.CancelActivityBattleResponse;
+import com.game.proto.match.GetBattleTerminalDecisionRequest;
+import com.game.proto.match.GetBattleTerminalDecisionResponse;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
 import java.util.Map;
 import java.util.Objects;
@@ -50,39 +53,52 @@ public class MatchInternalServiceImpl implements MatchInternalService {
     private final com.game.match.script.BattleScriptService scripts;
     private final ServiceCallSignatures opsSignatures;
     private final javax.sql.DataSource dataSource;
+    /** 单次终局读的预算（基线 terminalDecisionReadBudget）：场景那边一次调用等 6 秒，读不完按带内 retry 回。 */
+    private static final long TERMINAL_READ_BUDGET_MS = 2000;
+    private final String sceneSecret;
+    private final ServiceCallSignatures sceneSignatures;
+    /** null = 没有装配全局 SQL 匹配，两个人工处置方法一律拒绝。 */
+    private final com.game.match.global.StrandedFormationOps stranded;
 
     public MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props,
             org.springframework.beans.factory.ObjectProvider<com.game.match.global.GlobalMatchStore> outcomes,
             org.springframework.core.env.Environment environment) {
         this(service,workers,props,environment.getProperty("MMORPG_MATCH_INTERNAL_SECRET_GUILD"),outcomes.getIfAvailable(),
                 environment.getProperty(MatchInternalService.OUTCOME_SECRET_ENV),
-                null, environment.getProperty(MatchInternalService.OPS_SECRET_ENV), null);
+                null, environment.getProperty(MatchInternalService.OPS_SECRET_ENV), null,
+                environment.getProperty(InboxCallContract.SECRET_ENV), null);
     }
     @org.springframework.beans.factory.annotation.Autowired
     public MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props,
             org.springframework.beans.factory.ObjectProvider<com.game.match.global.GlobalMatchStore> outcomes,
             org.springframework.beans.factory.ObjectProvider<com.game.match.script.BattleScriptService> scripts,
             org.springframework.beans.factory.ObjectProvider<javax.sql.DataSource> dataSource,
+            org.springframework.beans.factory.ObjectProvider<com.game.match.global.StrandedFormationOps> stranded,
             org.springframework.core.env.Environment environment) {
         this(service,workers,props,environment.getProperty("MMORPG_MATCH_INTERNAL_SECRET_GUILD"),outcomes.getIfAvailable(),
                 environment.getProperty(MatchInternalService.OUTCOME_SECRET_ENV),
                 scripts.getIfAvailable(), environment.getProperty(MatchInternalService.OPS_SECRET_ENV),
-                dataSource.getIfAvailable());
+                dataSource.getIfAvailable(), environment.getProperty(InboxCallContract.SECRET_ENV), stranded.getIfAvailable());
     }
     public MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props) {
         this(service,workers,props,System.getenv("MMORPG_MATCH_INTERNAL_SECRET_GUILD"),null,System.getenv(MatchInternalService.OUTCOME_SECRET_ENV),
-                null, System.getenv(MatchInternalService.OPS_SECRET_ENV), null);
+                null, System.getenv(MatchInternalService.OPS_SECRET_ENV), null, System.getenv(InboxCallContract.SECRET_ENV), null);
     }
     MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props, String cancellationSecret) {
-        this(service,workers,props,cancellationSecret,null,null,null,null,null);
+        this(service,workers,props,cancellationSecret,null,null,null,null,null,null,null);
+    }
+    MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props,
+            com.game.match.global.GlobalMatchStore outcomes, String sceneSecret) {
+        this(service,workers,props,null,outcomes,null,null,null,null,sceneSecret,null);
     }
     public MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props,
             com.game.match.script.BattleScriptService scripts, String opsSecret) {
-        this(service,workers,props,null,null,null,scripts,opsSecret,null);
+        this(service,workers,props,null,null,null,scripts,opsSecret,null,null,null);
     }
     private MatchInternalServiceImpl(ActivityBattleService service, MatchWorkers workers, MatchProperties props, String cancellationSecret,
             com.game.match.global.GlobalMatchStore outcomes,String outcomeSecret,
-            com.game.match.script.BattleScriptService scripts, String opsSecret, javax.sql.DataSource dataSource) {
+            com.game.match.script.BattleScriptService scripts, String opsSecret, javax.sql.DataSource dataSource, String sceneSecret,
+            com.game.match.global.StrandedFormationOps stranded) {
         this.service = Objects.requireNonNull(service, "service");
         this.workers = Objects.requireNonNull(workers, "workers");
         this.budgetMs = props.requestBudget().toMillis();
@@ -97,6 +113,87 @@ public class MatchInternalServiceImpl implements MatchInternalService {
         this.opsSignatures=opsSecret==null||opsSecret.isBlank()?null
                 :new ServiceCallSignatures(Map.of(MatchInternalService.OPS_CALLER,opsSecret),System::currentTimeMillis);
         this.dataSource = dataSource;
+        this.sceneSecret = sceneSecret;
+        this.sceneSignatures = sceneSecret == null || sceneSecret.isBlank() ? null
+                : new ServiceCallSignatures(Map.of(InboxCallContract.CALLER, sceneSecret), System::currentTimeMillis);
+        this.stranded = stranded;
+    }
+
+    @Override
+    public CompletableFuture<com.game.proto.match.ListStrandedFormationsResponse> listStrandedFormations(
+            com.game.proto.match.ListStrandedFormationsRequest request) {
+        return onStranded(com.game.proto.match.ListStrandedFormationsResponse.newBuilder().setRetry(true).build(),
+                deadline -> stranded.list(request, deadline));
+    }
+
+    @Override
+    public CompletableFuture<com.game.proto.match.ResolveStrandedFormationResponse> resolveStrandedFormation(
+            com.game.proto.match.ResolveStrandedFormationRequest request) {
+        return onStranded(com.game.proto.match.ResolveStrandedFormationResponse.newBuilder()
+                        .setVerdict(com.game.proto.match.StrandedFormationVerdict.STRANDED_FORMATION_VERDICT_RETRY).build(),
+                deadline -> stranded.resolve(request, deadline));
+    }
+
+    /** @param overloaded 工作队列满了回这个：一定没执行，不能让作废被当成结果未知 */
+    private <T> CompletableFuture<T> onStranded(T overloaded, java.util.function.Function<Deadline, T> work) {
+        if (stranded == null) {
+            return CompletableFuture.failedFuture(new SecurityException("manual resolution of stranded formations needs the global match store"));
+        }
+        Deadline deadline = MatchRpcAttachments.deadlineFromCall(budgetMs);
+        CompletableFuture<T> reply = new CompletableFuture<>();
+        try {
+            workers.execute(() -> {
+                try {
+                    reply.complete(work.apply(deadline));
+                } catch (RuntimeException failure) {
+                    reply.completeExceptionally(failure);
+                } catch (Error failure) {
+                    reply.completeExceptionally(failure);
+                    throw failure;
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            reply.complete(overloaded);
+        }
+        return reply;
+    }
+
+    /** 只读终局行与成局行（{@link com.game.match.global.GlobalMatchStore#terminalState}），不加锁、不写任何行。 */
+    @Override
+    public CompletableFuture<GetBattleTerminalDecisionResponse> getBattleTerminalDecision(GetBattleTerminalDecisionRequest request) {
+        CompletableFuture<GetBattleTerminalDecisionResponse> reply = new CompletableFuture<>();
+        try {
+            if (outcomes == null || sceneSignatures == null || request == null
+                    || !InboxCallContract.CALLER.equals(sceneSignatures.verify(TERMINAL_DECISION_METHOD, request))) {
+                throw new SecurityException("battle terminal query is not configured or the scene call proof is invalid");
+            }
+            if (request.getBattleId() == 0) {
+                throw new IllegalArgumentException("battle terminal query is missing battle_id");
+            }
+            workers.execute(() -> {
+                try {
+                    var response = GetBattleTerminalDecisionResponse.newBuilder().setRequestDigest(ServiceCallSignatures.digest(request));
+                    try {
+                        var state = outcomes.terminalState(request.getBattleId(), Deadline.after(TERMINAL_READ_BUDGET_MS));
+                        response.setDecisionValue(state.decision()).setTerminalExpected(state.expected());
+                    } catch (RuntimeException unread) {
+                        log.error("[match] battle terminal read for scene failed battle_id={}",
+                                Long.toUnsignedString(request.getBattleId()), unread);
+                        response.setRetry(true);
+                    }
+                    reply.complete(ServiceCallSignatures.sign(TERMINAL_DECISION_METHOD + "/reply", response.build(), "match",
+                            sceneSecret, System.currentTimeMillis()));
+                } catch (RuntimeException failure) {
+                    reply.completeExceptionally(failure);
+                } catch (Error failure) {
+                    reply.completeExceptionally(failure);
+                    throw failure;
+                }
+            });
+        } catch (RuntimeException failure) {
+            reply.completeExceptionally(failure);
+        }
+        return reply;
     }
 
     @Override
@@ -197,8 +294,8 @@ public class MatchInternalServiceImpl implements MatchInternalService {
                     if(decision.getBattleId()!=0&&outcomes!=null) {
                         var formation=outcomes.formation(decision.getBattleId());
                         if(formation==null)throw new IllegalStateException("活动成局原件缺失，不能确认取消");
-                        // 持久Create始终先于实际出站。state5且没有Create是安全的开房前取消，保旧合同。
-                        int terminal=formation.getState()==5&&formation.getCreateRequest().isEmpty()?0
+                        // 持久Create始终先于实际出站。state5且没有Create：没建过房就没有终局（0），是安全的开房前取消；建过、作废满 30 天的原件已清空，仍有终局。
+                        int terminal=formation.getState()==5&&formation.getCreateRequest().isEmpty()?outcomes.terminalState(decision.getBattleId(),deadline).decision()
                                 :outcomes.resolveTerminalAfterDeadline(decision.getBattleId());
                         formation=outcomes.formation(decision.getBattleId());
                         if(formation.getState()==5&&!formation.getCreateRequest().isEmpty()&&terminal!=2)
@@ -275,70 +372,22 @@ public class MatchInternalServiceImpl implements MatchInternalService {
 
     @Override
     public CompletableFuture<Boolean> purgeRemovedRole(long playerId) {
-        if (playerId == 0L) {
-            return CompletableFuture.completedFuture(true);
-        }
         if (dataSource == null) {
-            return CompletableFuture.completedFuture(true);
+            return CompletableFuture.failedFuture(new IllegalStateException("the removed role purge has no database configured"));
         }
         CompletableFuture<Boolean> reply = new CompletableFuture<>();
         try {
             workers.execute(() -> {
                 try {
-                    purgeRemovedRoleInTx(dataSource, playerId, System.currentTimeMillis());
-                    reply.complete(true);
-                } catch (Exception e) {
-                    log.error("[match] purgeRemovedRole failed player={} err={}",
-                            Long.toUnsignedString(playerId), e.toString());
-                    reply.complete(false);
+                    reply.complete(RemovedRolePurge.batch(dataSource, playerId, System.currentTimeMillis()));
+                } catch (java.sql.SQLException | RuntimeException e) {
+                    log.error("[match] purgeRemovedRole failed player={}", Long.toUnsignedString(playerId), e);
+                    reply.completeExceptionally(e);
                 }
             });
         } catch (RejectedExecutionException e) {
-            reply.complete(false);
+            reply.completeExceptionally(e);
         }
         return reply;
-    }
-
-    /** 账号注销删角收尾（单事务）：先记待摘评级榜 → 清战报/试炼卡/论剑个人 → 删评分行 → 删战斗剧本与选用（保留审核流水）。 */
-    public static void purgeRemovedRoleInTx(javax.sql.DataSource ds, long playerId, long nowMs) throws java.sql.SQLException {
-        try (java.sql.Connection c = ds.getConnection()) {
-            boolean prevAuto = c.getAutoCommit();
-            c.setAutoCommit(false);
-            try {
-                com.game.match.global.RatingRankOutbox.queueRankRemovalsInTx(c, playerId, nowMs);
-                try {
-                    com.game.match.report.BattleReportStore.purgePlayerReports(c, playerId);
-                } catch (java.sql.SQLException e) {
-                    String s = e.getSQLState();
-                    if (!"42S02".equals(s) && !"42102".equals(s)) {
-                        throw e;
-                    }
-                }
-                try (java.sql.PreparedStatement ps = c.prepareStatement("DELETE FROM match_rating WHERE player_id=?")) {
-                    ps.setObject(1, com.game.pbmysql.PbMysql.uint64(playerId));
-                    ps.executeUpdate();
-                } catch (java.sql.SQLException e) {
-                    String s = e.getSQLState();
-                    if (!"42S02".equals(s) && !"42102".equals(s)) {
-                        throw e;
-                    }
-                }
-                com.game.match.script.BattleScriptStore.purgePlayerScripts(c, playerId);
-                com.game.match.jianghu.JdbcJianghuDuelStore.purgePlayerData(c, playerId);
-                c.commit();
-            } catch (Exception e) {
-                try {
-                    c.rollback();
-                } catch (java.sql.SQLException rb) {
-                    e.addSuppressed(rb);
-                }
-                throw e;
-            } finally {
-                try {
-                    c.setAutoCommit(prevAuto);
-                } catch (java.sql.SQLException ignored) {
-                }
-            }
-        }
     }
 }

@@ -12,7 +12,7 @@ kind: PrometheusRule
 metadata:
   name: game-match-outcome-outbox-alerts
   labels:
-    app: game-match
+    release: kube-prometheus-stack
 spec:
   groups:
     - name: game-match-outcome-outbox
@@ -35,6 +35,33 @@ spec:
           annotations:
             summary: "Match 个人结算首投积压超过 300 秒（需立即排查避免逼近续冻上限）"
             description: "检查 game-inbox 存活与数据库写入延迟；跟不上时扩副本或调投递节拍，严禁手工改表。"
+        - alert: MatchExpiredFormationStranded
+          expr: max(game_match_expired_stranded_formations) > 0
+          for: 2m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "有成局过了截止却永远进不了到期恢复，成员的票一直占着"
+            description: "原件或终局能力证据不合格，自动作废可能作废已经打完的一局，只能人工处置：在运营后台查出来再作废，步骤见 docs/ops/match-stranded-formation-runbook.md。严禁手改票与成局行。"
+        - alert: MatchDeadlineAbortOverdue
+          expr: max(game_match_deadline_abort_overdue_formations) > 0
+          for: 2m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "有成局过了最晚落定时刻仍没有终局"
+            description: "正常恒为 0。先看 game_match_deadline_abort_overdue_oldest_seconds 是否持续增长：增长 = 到期恢复跟不上（加 game-match 副本，查匹配库延迟）；个别几局不动 = 原件与成局对不上（game_match_terminal_original_mismatch_total 在涨），按 docs/ops/match-stranded-formation-runbook.md 人工处置。"
+        - alert: MatchDeadlineAbortWithoutEvidence
+          expr: increase(game_match_terminal_aborts_total{cause="deadline_cap"}[10m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "有成局越过硬上限、在没有证据的情况下作废"
+            description: "原 battle 节点一直没有确认房间与终局的去向，可能作废了已经打完的一局。查 battle 节点为何既不应答又没有被确认下线。"
         - alert: MatchRatingUnpublishedAfterSourceStop
           expr: increase(game_match_rating_unpublished_total[5m]) > 0
           for: 1m
@@ -44,3 +71,138 @@ spec:
           annotations:
             summary: "Match 评级来源停写后存在未进排行榜的已入账对局"
             description: "评分已正常入账且不阻塞 Kafka 消费，但该代榜源已停止写入；如需继续上榜请协调开启下一代榜源。"
+        - alert: MatchLeaseLost
+          expr: |
+            max by (namespace, instance) (game_match_lease_lost) == 1
+          for: 0m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "match {{ $labels.instance }} 丢了节点号，已停止撮合"
+            description: "不会自己恢复，要重启这个副本。先看是不是 Redis 抖动或进程长时间停顿。"
+        - alert: MatchPaused
+          expr: |
+            sum by (namespace, instance, result) (rate(game_match_matcher_rounds_total{result=~"paused_.*"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "match {{ $labels.instance }} 的撮合一直停着（{{ $labels.result }}）"
+            description: "paused_no_battle：没有肯接新局的 battle；paused_no_lease：节点号没拿到或丢了；paused_saturated：同时备战的局数到顶，查 scene 备战与 battle 建房为什么慢。"
+        - alert: MatchNoBattleNode
+          expr: |
+            max by (namespace) (game_match_battle_nodes{state="accepting"}) == 0
+          for: 2m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "没有一台 battle 肯接新局"
+            description: "排队、切磋、组队开战全都开不了。看 battle 的副本数、是否都满了（直连到上限的 90% 就不再接，battle_connections_current）、是否都在排空、是否都在熔断冷却（game_match_battle_nodes 的 state）。"
+        - alert: MatchTerminalOriginalMismatch
+          expr: |
+            sum by (namespace) (increase(game_match_terminal_original_mismatch_total[10m])) > 0
+            or
+            sum by (namespace) (increase(game_match_terminal_aborts_total{cause="rejected_original"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "有成局的原件与终局对不上，不会自动落定"
+            description: "程序不能猜着作废一局可能已经打完的对局。按 docs/ops/match-stranded-formation-runbook.md 人工处置（同 MatchExpiredFormationStranded）。"
+        - alert: MatchRetentionPurgeFailing
+          expr: |
+            sum by (namespace, instance, kind) (increase(game_match_retention_purge_failures_total[1h])) > 30
+          for: 1h
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "match 的保留期清理持续失败（{{ $labels.kind }}）"
+            description: "到期的行下一轮还在，数据不会错，只是没有按期删：watch_request 是观战历史，request_receipt 是办完的入队与残局意图，completion_payload 是终局与建房原件，后两种一局几十 KB，久了撑库容。battle_script_review、rating_applied 一小时才跑一轮，失败由 GameLoopStalled 报。查匹配库与清理用的索引。"
+        - alert: MatchRetentionBehind
+          expr: |
+            max by (namespace, kind) (game_match_retention_overdue_age_seconds) > 86400
+          for: 1h
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "match 的保留期清理落后一天以上（{{ $labels.kind }}）"
+            description: "battle_script_review 的保留期是写给玩家的承诺；completion_payload 落后是磁盘在涨。先看 MatchRetentionPurgeFailing 是否在响；没响就查清理用的索引还在不在，都在就是每轮删得没有新增快。"
+        - alert: MatchTournamentStageOverdue
+          expr: |
+            time() - max by (namespace) (game_match_tournament_stage_end_epoch_seconds) > 3600
+          for: 10m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "群仙问道赛的当前阶段过点一小时还没切走，全服赛季停住了"
+            description: "阶段要等所有对局落定才切。先看 MatchDeadlineAbortOverdue、MatchExpiredFormationStranded、GameMatchRatingConsumerPaused 有没有响：有一局没有终局，或战果没入账。都没响就查 match 日志里的 [tournament] driver step failed，再看 GameLoopStalled（loop=tournament_driver）。没有报错、match_tournament_season 的 settle_cursor_player_id 还在往前走，是人多没结算完，等它做完。"
+        # 以下四条看全服撮合（对齐 C++/Go deploy/k8s/match-alerts.yaml 的 match.pool 组）。本机撮合没有这些序列，不会误报。
+        - alert: MatchPoolsUnowned
+          expr: |
+            sum by (namespace) (game_match_pool_segments_owned) == 0
+          for: 5m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "没有任何 match 副本在撮合排队池"
+            description: "全部副本名下的撮合段加起来是 0。段按 Redis 里登记的副本名单分：触发说明名单不空、却没有一个副本在里面认出自己，排队的人没人撮合，只剩满员即开的单人档。查 match 里登记副本名单失败的日志与 Redis。"
+        - alert: MatchPoolRoundSlow
+          expr: |
+            histogram_quantile(0.99, sum by (namespace, le) (rate(game_match_pool_round_seconds_bucket[5m]))) > 0.4
+          for: 10m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "撮合一轮的 p99 超过轮间隔（500ms）的 0.8 倍"
+            description: "读页、挑组、提交跟不上节拍，排队会越积越长。先看库的慢查询与连接池，分清慢在读页还是提交，再决定加副本。"
+        - alert: MatchPoolNoBattleNode
+          expr: |
+            sum by (namespace, mode) (rate(game_match_pool_claims_total{outcome="no_node"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "{{ $labels.mode }} 凑齐了人，目标机房却没有可选的 battle 节点"
+            description: "那个机房的 battle 都在本副本熔断中，或自报不接新局；这一组留到下一轮。看该机房 battle 的副本数、连接数、排空与 game_match_battle_nodes 的 state。"
+        - alert: MatchPoolGatherSlotsFull
+          expr: |
+            sum by (namespace, mode) (rate(game_match_pool_claims_total{outcome="no_slot"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "备战并发已满，{{ $labels.mode }} 凑齐的组留到下一轮"
+            description: "本副本同时备战的局数到了 game.match.global.gather-slots。查 scene 备战与 battle 建房为什么慢；容量不够时加副本，不要只调大名额盖住下游变慢。"
+        # 正常只等到期前成局的最后一局打完：战斗时长上限 1 小时 + 备战 2 分钟 + 终局宽限 1 分钟 + 截止作废取证最多 12 分钟 = 75 分钟，门槛取 90 分钟。
+        - alert: MatchRankedSeasonNotOpened
+          expr: |
+            time() - max by (namespace) (game_match_ranked_season_due_epoch_seconds{part="open_next_season"}) > 5400
+          for: 5m
+          labels:
+            severity: critical
+            service: game-match
+          annotations:
+            summary: "论剑赛季到期 90 分钟还没开出新赛季，全服排位关着"
+            description: "看 match_ranked_season 里 season_id 最大一行的 rollover_stage 停在哪一步。1：match_ranked_unsettled 还有这一季的行（按对局号查那一局为什么没有终局、入账为什么失败），或 match_global_queue_unit 还有 state=1、早于赛季结束入队的论剑单位（各副本只关自己那几片）；2、3：投榜来源没停住或 match_global_rank_outbox 没投完（看 rank 服务）；4：rank 不让封榜或连不上；0、5：看日志。负责的副本每次失败都打 [ranked] opening the next season failed。"
+        # 新赛季已经开着，不挡玩家。五千万人参赛约 7 小时发完，超过一天就是卡住了。
+        - alert: MatchRankedSeasonNotFinished
+          expr: |
+            time() - max by (namespace) (game_match_ranked_season_due_epoch_seconds{part="finish_old_season"}) > 86400
+          for: 30m
+          labels:
+            severity: warning
+            service: game-match
+          annotations:
+            summary: "论剑上一赛季结束一天了，名次与荣誉还没发完"
+            description: "玩家看不到上季榜首，也没拿到上季徽章与称号。看那一季的 rollover_stage（6 正在排名次、7 正在发荣誉、8 正在释放名局战报）与同一行的翻页游标：还在走就是人多，等它做完；不走就按日志 [ranked] finishing the previous season failed 查。每一批与游标同事务提交，修好以后从断点接着做，不会重发。"

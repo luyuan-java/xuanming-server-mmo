@@ -18,7 +18,6 @@ import com.game.proto.CityCelebrationNotify;
 import com.game.proto.CityCelebrationView;
 import com.game.proto.ClaimCityCelebrationGiftRequest;
 import com.game.proto.ClaimCityCelebrationGiftResponse;
-import com.game.proto.CosmeticGiftTargetKind;
 import com.game.proto.EquipPetCosmeticRequest;
 import com.game.proto.EquipPetCosmeticResponse;
 import com.game.proto.EquipShowcaseCosmeticRequest;
@@ -28,17 +27,12 @@ import com.game.proto.EquipSkillVfxResponse;
 import com.game.proto.PetCosmeticEntry;
 import com.game.proto.PetEquippedCosmetic;
 import com.game.proto.PlayerAppearanceInfo;
-import com.game.proto.SendCosmeticGiftRequest;
-import com.game.proto.SendCosmeticGiftResponse;
 import com.game.proto.ShowcaseCosmeticEntry;
 import com.game.proto.SkillVfxCosmeticEntry;
 import com.game.proto.StartAppearanceTrialRequest;
 import com.game.proto.StartAppearanceTrialResponse;
 import com.game.proto.SwitchAppearanceRequest;
 import com.game.proto.SwitchAppearanceResponse;
-import com.game.proto.player_inbox.CosmeticGiftCreditPayload;
-import com.game.proto.player_inbox.CosmeticGiftRevokePayload;
-import com.game.scene.travelpass.TravelPassService;
 import com.game.scene.afkpass.AfkPassRules;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.bag.BagService;
@@ -127,16 +121,6 @@ public final class AppearanceService {
             new FortuneMilestone(300L, 16)
     );
 
-    @FunctionalInterface
-    public interface Friend7DayVerifier {
-        boolean isFriend7DaysWithoutBlock(long senderPlayerId, long targetPlayerId);
-    }
-
-    @FunctionalInterface
-    public interface GiftInboxDispatcher {
-        boolean enqueueCredit(long targetPlayerId, CosmeticGiftCreditPayload payload);
-    }
-
     private static final class ActiveCelebration {
         final long celebrationId;
         final long casterPlayerId;
@@ -178,25 +162,23 @@ public final class AppearanceService {
     private final int notifyAppearanceStateId;
     private final int notifyCityCelebrationId;
     private volatile CurrencyService currency;
-    private volatile Friend7DayVerifier friendVerifier;
-    private volatile GiftInboxDispatcher giftDispatcher;
+    private boolean cosmeticGiftSendEnabled;
     private final Map<Long, List<ActiveCelebration>> sceneCelebrations = new java.util.HashMap<>();
     private long nextCelebrationId = 1L;
-    private long nextGiftOrderId = 1L;
 
     public AppearanceService withCurrency(CurrencyService currency) {
         this.currency = currency;
         return this;
     }
 
-    public AppearanceService withFriend7DayVerifier(Friend7DayVerifier verifier) {
-        this.friendVerifier = verifier;
+    /** 本区是否开放好友赠礼（区服发行开关，缺省关）：装配期设一次；快照告诉客户端，{@link CosmeticGiftService} 据此拒收新单。 */
+    public AppearanceService withCosmeticGiftSendEnabled(boolean enabled) {
+        this.cosmeticGiftSendEnabled = enabled;
         return this;
     }
 
-    public AppearanceService withGiftInboxDispatcher(GiftInboxDispatcher dispatcher) {
-        this.giftDispatcher = dispatcher;
-        return this;
+    boolean cosmeticGiftSendEnabled() {
+        return cosmeticGiftSendEnabled;
     }
 
     public static long computeSeriesBundleDiscountDiamond(int missingCount, long unitPriceDiamond, int discountBps) {
@@ -235,7 +217,7 @@ public final class AppearanceService {
         return buildInfo(player, nowSeconds());
     }
 
-    private boolean isOwned(ScenePlayer player, AppearanceTables.Entry entry) {
+    boolean isOwned(ScenePlayer player, AppearanceTables.Entry entry) {
         return player.appearanceId().equals(entry.appearanceId())
                 || player.appearance().isOwned(entry.bitIndex());
     }
@@ -259,6 +241,7 @@ public final class AppearanceService {
         long ownedCards = player.bags().bag(BagType.INVENTORY).total(rule.cardItemId());
         int clampedCards = (int) Math.min(ownedCards, Integer.MAX_VALUE);
         byte[] ownedBits = effectiveOwnedBits(player);
+        long nowMs = nowSec * 1000L;
 
         PlayerAppearanceInfo.Builder info = PlayerAppearanceInfo.newBuilder()
                 .setPermanentAppearanceId(permanent)
@@ -356,6 +339,7 @@ public final class AppearanceService {
                     .setCardItemCount(petCosmetic.cardItemCount())
                     .setOwnedCardCount(voucherOwned)
                     .setSpiritShopGoodsId(petCosmetic.spiritShopGoodsId())
+                    .setGiftPriceDiamond(tables.giftPriceDiamond(petCosmetic.cardItemId(), petCosmetic.cardItemCount(), nowMs))
                     .build());
         }
         for (PlayerPets.Pet pet : player.pets().pets()) {
@@ -386,6 +370,7 @@ public final class AppearanceService {
                     .setCardItemCount(skillVfx.cardItemCount())
                     .setOwnedCardCount(voucherOwned)
                     .setSpiritShopGoodsId(skillVfx.spiritShopGoodsId())
+                    .setGiftPriceDiamond(tables.giftPriceDiamond(skillVfx.cardItemId(), skillVfx.cardItemCount(), nowMs))
                     .build());
         }
         appearance.equippedSkillVfxView().forEach((skillId, cosmeticId) -> {
@@ -412,6 +397,7 @@ public final class AppearanceService {
                     .setCardItemCount(sc.cardItemCount())
                     .setOwnedCardCount(voucherOwned)
                     .setSpiritShopGoodsId(sc.spiritShopGoodsId())
+                    .setGiftPriceDiamond(tables.giftPriceDiamond(sc.cardItemId(), sc.cardItemCount(), nowMs))
                     .build());
         }
         appearance.equippedShowcaseCosmeticsView().forEach((slotKind, cosmeticId) -> {
@@ -421,13 +407,15 @@ public final class AppearanceService {
                 info.putEquippedShowcaseCosmetics(slotKind, cosmeticId);
             }
         });
-        long weekStartMs = AfkPassRules.utc8Monday05WeekStartMs(nowSec * 1000L);
+        long weekStartMs = AfkPassRules.utc8Monday05WeekStartMs(nowMs);
         info.setCelebrationBindGoldClaimed(0)
                 .setCelebrationBindGoldWeeklyCap(0)
                 .setCelebrationFortunePoints(appearance.celebrationFortunePoints())
                 .setCelebrationCheerReceived(appearance.celebrationCheerReceived())
                 .setCosmeticGiftSentThisWeek(appearance.cosmeticGiftSentForWeek(weekStartMs))
-                .setCosmeticGiftWeeklyLimit(COSMETIC_GIFT_WEEKLY_LIMIT);
+                .setCosmeticGiftWeeklyLimit(COSMETIC_GIFT_WEEKLY_LIMIT)
+                .setCosmeticGiftSendEnabled(cosmeticGiftSendEnabled)
+                .setCharacterGiftPriceDiamond(tables.giftPriceDiamond(rule.cardItemId(), rule.cardItemCount(), nowMs));
         var activeScene = player.scene();
         if (activeScene != null && isSafeCitySceneConfig(activeScene.configId())) {
             List<ActiveCelebration> activeList = pruneCelebrations(activeScene.sceneId(), nowSec);
@@ -502,7 +490,7 @@ public final class AppearanceService {
             if (debit.tip() != 0) {
                 return SwitchAppearanceResponse.newBuilder().setErrorMessage(tip(APPEARANCE_NO_CARD)).build();
             }
-            debit.commit(AssetAudit.Reason.ITEM_DESTROY, clientRequestId);
+            debit.commit(AssetAudit.Reason.APPEARANCE_SWITCH, clientRequestId);
             consumeCard = true;
         }
 
@@ -692,7 +680,7 @@ public final class AppearanceService {
                 if (debit.tip() != 0) {
                     return EquipPetCosmeticResponse.newBuilder().setErrorMessage(tip(APPEARANCE_NO_CARD)).build();
                 }
-                debit.commit(AssetAudit.Reason.ITEM_DESTROY, clientRequestId);
+                debit.commit(AssetAudit.Reason.APPEARANCE_SWITCH, clientRequestId);
                 player.appearance().markPetCosmeticOwned(targetEntry.bitIndex());
                 consumeVoucher = true;
             }
@@ -784,7 +772,7 @@ public final class AppearanceService {
                 if (debit.tip() != 0) {
                     return EquipSkillVfxResponse.newBuilder().setErrorMessage(tip(APPEARANCE_NO_CARD)).build();
                 }
-                debit.commit(AssetAudit.Reason.ITEM_DESTROY, clientRequestId);
+                debit.commit(AssetAudit.Reason.APPEARANCE_SWITCH, clientRequestId);
                 player.appearance().markSkillVfxOwned(targetEntry.bitIndex());
                 consumeVoucher = true;
             }
@@ -1084,7 +1072,7 @@ public final class AppearanceService {
                 if (debit.tip() != 0) {
                     return EquipShowcaseCosmeticResponse.newBuilder().setErrorMessage(tip(APPEARANCE_NO_CARD)).build();
                 }
-                debit.commit(AssetAudit.Reason.ITEM_DESTROY, reqId);
+                debit.commit(AssetAudit.Reason.APPEARANCE_SWITCH, reqId);
                 player.appearance().markShowcaseCosmeticOwned(target.bitIndex());
                 consumeVoucher = true;
             }
@@ -1378,214 +1366,6 @@ public final class AppearanceService {
                 .build();
     }
 
-    private long resolveGiftPriceDiamond(CosmeticGiftTargetKind kind, int targetIdU32, String targetIdStr) {
-        return switch (kind) {
-            case COSMETIC_GIFT_TARGET_CHARACTER -> {
-                AppearanceTables.Entry e = tables.findEnabled(targetIdStr);
-                yield (e != null && e.cardUnlockable()) ? Math.max(100L, tables.spiritShopPriceDiamond(301)) : 0L;
-            }
-            case COSMETIC_GIFT_TARGET_PET_COSMETIC -> {
-                AppearanceTables.PetCosmetic p = tables.findEnabledPetCosmetic(targetIdU32);
-                yield (p != null && p.spiritShopGoodsId() > 0)
-                        ? tables.spiritShopPriceDiamond(p.spiritShopGoodsId()) * Math.max(1, p.cardItemCount()) : 0L;
-            }
-            case COSMETIC_GIFT_TARGET_SKILL_VFX -> {
-                AppearanceTables.SkillVfxCosmetic s = tables.findEnabledSkillVfxCosmetic(targetIdU32);
-                yield (s != null && s.spiritShopGoodsId() > 0)
-                        ? tables.spiritShopPriceDiamond(s.spiritShopGoodsId()) * Math.max(1, s.cardItemCount()) : 0L;
-            }
-            case COSMETIC_GIFT_TARGET_TRAVEL_PASS -> tables.travelPassPriceDiamond(targetIdU32);
-            case COSMETIC_GIFT_TARGET_SHOWCASE -> {
-                AppearanceTables.ShowcaseCosmetic sc = tables.findEnabledShowcaseCosmetic(targetIdU32);
-                yield (sc != null && sc.spiritShopGoodsId() > 0)
-                        ? tables.spiritShopPriceDiamond(sc.spiritShopGoodsId()) * Math.max(1, sc.cardItemCount()) : 0L;
-            }
-            default -> 0L;
-        };
-    }
-
-    /** 597 SendCosmeticGift：好友满 7 天无拉黑纯绑定外观/手记赠礼（仅扣真实灵石、周限 5 笔、M-4 防黑卡）。 */
-    public SendCosmeticGiftResponse sendCosmeticGift(SceneWorld world, ScenePlayer player, SendCosmeticGiftRequest req) {
-        long nowSec = nowSeconds();
-        long reqId = req.getClientRequestId();
-        long targetPlayerId = req.getTargetPlayerId();
-        if (reqId == 0L || targetPlayerId == 0L || targetPlayerId == player.playerId()) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_INVALID_TARGET)).build();
-        }
-        PlayerClientRequestLedger ledger = player.clientRequestLedger();
-        if (!ledger.isValid()) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_SERVICE_UNAVAILABLE)).build();
-        }
-        ByteString fingerprint = PlayerClientRequestLedger.fingerprint(req.toBuilder().clearClientRequestId().build());
-        var check = ledger.check(reqId, PlayerClientRequestLedger.KIND_SEND_COSMETIC_GIFT, fingerprint);
-        if (check.verdict() == PlayerClientRequestLedger.Verdict.MISMATCH) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(INVALID_PARAMETER)).build();
-        }
-        long weekStartMs = AfkPassRules.utc8Monday05WeekStartMs(nowSec * 1000L);
-        if (check.verdict() == PlayerClientRequestLedger.Verdict.REPLAY) {
-            return SendCosmeticGiftResponse.newBuilder()
-                    .setErrorMessage(tip(0))
-                    .setGiftOrderId(check.record().getCosmeticGiftOrderId())
-                    .setSpentDiamond(check.record().getCosmeticGiftSpentDiamond())
-                    .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
-                    .setSentThisWeek(player.appearance().cosmeticGiftSentForWeek(weekStartMs))
-                    .setWeeklyLimit(COSMETIC_GIFT_WEEKLY_LIMIT)
-                    .setReplayed(true)
-                    .build();
-        }
-        if (player.frozen()) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(APPEARANCE_FROZEN)).build();
-        }
-        CurrencyService currencySvc = this.currency;
-        if (currencySvc == null) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_SERVICE_UNAVAILABLE)).build();
-        }
-        long price = resolveGiftPriceDiamond(req.getTargetKind(), req.getTargetIdU32(), req.getTargetIdStr());
-        if (price <= 0L) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_INVALID_TARGET)).build();
-        }
-        if (req.getExpectedPriceDiamond() != price) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_PRICE_CHANGED)).build();
-        }
-        Friend7DayVerifier verifier = this.friendVerifier;
-        if (verifier != null && !verifier.isFriend7DaysWithoutBlock(player.playerId(), targetPlayerId)) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_NOT_FRIEND_7_DAYS)).build();
-        }
-        if (player.appearance().cosmeticGiftSentForWeek(weekStartMs) >= COSMETIC_GIFT_WEEKLY_LIMIT) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_WEEKLY_LIMIT_REACHED)).build();
-        }
-        if (Long.compareUnsigned(player.wallet().balance(Wallet.DIAMOND), price) < 0) {
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(GIFT_CURRENCY_NOT_ENOUGH)).build();
-        }
-        Wallet.Change deducted = currencySvc.deduct(player, Wallet.DIAMOND, price,
-                AssetAudit.Reason.COSMETIC_GIFT_SEND, reqId);
-        if (!deducted.ok()) {
-            int tipId = deducted.tipId() == Wallet.FROZEN ? APPEARANCE_FROZEN : GIFT_CURRENCY_NOT_ENOUGH;
-            return SendCosmeticGiftResponse.newBuilder().setErrorMessage(tip(tipId)).build();
-        }
-        int sentCount = player.appearance().incrementCosmeticGiftSent(weekStartMs);
-        long orderId = nextGiftOrderId++;
-        ledger.remember(ClientRequestRecordState.newBuilder()
-                .setKey(reqId)
-                .setKind(PlayerClientRequestLedger.KIND_SEND_COSMETIC_GIFT)
-                .setFingerprint(fingerprint)
-                .setCosmeticGiftOrderId(orderId)
-                .setCosmeticGiftSpentDiamond(price));
-        GiftInboxDispatcher dispatcher = this.giftDispatcher;
-        if (dispatcher != null) {
-            String senderName = player.name() != null && !player.name().isEmpty()
-                    ? player.name() : ("道友 " + Long.toUnsignedString(player.playerId()));
-            dispatcher.enqueueCredit(targetPlayerId, CosmeticGiftCreditPayload.newBuilder()
-                    .setGiftId(orderId)
-                    .setSenderPlayerId(player.playerId())
-                    .setSenderName(senderName)
-                    .setTargetKind(req.getTargetKindValue())
-                    .setTargetIdU32(req.getTargetIdU32())
-                    .setTargetIdStr(req.getTargetIdStr())
-                    .setPaidDiamond(price)
-                    .build());
-        }
-        if (world != null) {
-            world.requestKeyProgressSave(player);
-        }
-        return SendCosmeticGiftResponse.newBuilder()
-                .setErrorMessage(tip(0))
-                .setGiftOrderId(orderId)
-                .setSpentDiamond(price)
-                .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
-                .setSentThisWeek(sentCount)
-                .setWeeklyLimit(COSMETIC_GIFT_WEEKLY_LIMIT)
-                .setReplayed(false)
-                .build();
-    }
-
-    /** 受赠方收件箱入账：返回 true 表示成功入账，false 表示目标已拥有（需触发原路退款给赠礼方）。 */
-    public boolean applyCosmeticGiftCredit(ScenePlayer recipient, CosmeticGiftCreditPayload payload,
-                                           TravelPassService travelPass) {
-        return switch (CosmeticGiftTargetKind.forNumber(payload.getTargetKind())) {
-            case COSMETIC_GIFT_TARGET_CHARACTER -> {
-                AppearanceTables.Entry e = tables.findEnabled(payload.getTargetIdStr());
-                if (e == null || isOwned(recipient, e)) {
-                    yield false;
-                }
-                recipient.appearance().markOwned(e.bitIndex());
-                yield true;
-            }
-            case COSMETIC_GIFT_TARGET_PET_COSMETIC -> {
-                AppearanceTables.PetCosmetic p = tables.findEnabledPetCosmetic(payload.getTargetIdU32());
-                if (p == null || recipient.appearance().isPetCosmeticOwned(p.bitIndex())) {
-                    yield false;
-                }
-                recipient.appearance().markPetCosmeticOwned(p.bitIndex());
-                yield true;
-            }
-            case COSMETIC_GIFT_TARGET_SKILL_VFX -> {
-                AppearanceTables.SkillVfxCosmetic s = tables.findEnabledSkillVfxCosmetic(payload.getTargetIdU32());
-                if (s == null || recipient.appearance().isSkillVfxOwned(s.bitIndex())) {
-                    yield false;
-                }
-                recipient.appearance().markSkillVfxOwned(s.bitIndex());
-                yield true;
-            }
-            case COSMETIC_GIFT_TARGET_TRAVEL_PASS -> travelPass != null
-                    && travelPass.grantPremiumFromGift(recipient, payload.getTargetIdU32(), clock.epochMillis());
-            case COSMETIC_GIFT_TARGET_SHOWCASE -> {
-                AppearanceTables.ShowcaseCosmetic sc = tables.findEnabledShowcaseCosmetic(payload.getTargetIdU32());
-                if (sc == null || recipient.appearance().isShowcaseCosmeticOwned(sc.bitIndex())) {
-                    yield false;
-                }
-                recipient.appearance().markShowcaseCosmeticOwned(sc.bitIndex());
-                yield true;
-            }
-            default -> false;
-        };
-    }
-
-    /** 渠道支付撤单（M-4）精准回收受赠方纯外观位图或手记典藏轨并卸载穿戴槽位。 */
-    public boolean applyCosmeticGiftRevoke(ScenePlayer recipient, CosmeticGiftRevokePayload payload,
-                                           TravelPassService travelPass) {
-        return switch (CosmeticGiftTargetKind.forNumber(payload.getTargetKind())) {
-            case COSMETIC_GIFT_TARGET_CHARACTER -> {
-                AppearanceTables.Entry e = tables.findAny(payload.getTargetIdStr());
-                if (e != null) {
-                    recipient.appearance().clearOwned(e.bitIndex());
-                }
-                yield true;
-            }
-            case COSMETIC_GIFT_TARGET_PET_COSMETIC -> {
-                int id = payload.getTargetIdU32();
-                if (id > 0) {
-                    recipient.appearance().clearPetCosmeticOwned(id - 1);
-                    for (PlayerPets.Pet pet : recipient.pets().pets()) {
-                        if (pet.cosmeticId() == id) {
-                            pet.setCosmeticId(0);
-                        }
-                    }
-                }
-                yield true;
-            }
-            case COSMETIC_GIFT_TARGET_SKILL_VFX -> {
-                int id = payload.getTargetIdU32();
-                if (id > 0) {
-                    recipient.appearance().clearSkillVfxOwned(id - 1);
-                    recipient.appearance().unequipSkillVfxId(id);
-                }
-                yield true;
-            }
-            case COSMETIC_GIFT_TARGET_TRAVEL_PASS -> travelPass != null
-                    && travelPass.revokePremiumFromChargeback(recipient, payload.getTargetIdU32(), clock.epochMillis());
-            case COSMETIC_GIFT_TARGET_SHOWCASE -> {
-                int id = payload.getTargetIdU32();
-                if (id > 0) {
-                    recipient.appearance().clearShowcaseCosmeticOwned(id - 1);
-                    recipient.appearance().unequipShowcaseCosmeticId(id);
-                }
-                yield true;
-            }
-            default -> false;
-        };
-    }
-
     /** 1 秒节拍扫描所有在场玩家，到期即自动还原永久形象、存盘并广播/推送。 */
     public void tickExpiries(SceneWorld world) {
         long nowSec = nowSeconds();
@@ -1608,8 +1388,15 @@ public final class AppearanceService {
         }
     }
 
-    private void broadcastChanged(SceneWorld world, ScenePlayer player, String effectiveAppearanceId,
-                                  boolean isTrial, long trialExpiresAt) {
+    /** 把当前外观快照推给本人（赠礼入账、撤回之后用）。 */
+    void pushState(SceneWorld world, ScenePlayer player) {
+        world.sendTo(player, push(notifyAppearanceStateId, AppearanceStateNotify.newBuilder()
+                .setInfo(buildInfo(player))
+                .build()));
+    }
+
+    void broadcastChanged(SceneWorld world, ScenePlayer player, String effectiveAppearanceId,
+                          boolean isTrial, long trialExpiresAt) {
         ActorAppearanceChangedS2C event = ActorAppearanceChangedS2C.newBuilder()
                 .setEntity(player.entity())
                 .setPlayerId(player.playerId())

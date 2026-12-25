@@ -8,6 +8,6 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public record RmbConsignmentProperties(boolean enabled, Set<Integer> currencies) {
     public RmbConsignmentProperties {
         currencies = currencies == null ? Set.of(0) : Set.copyOf(currencies);
-        if (currencies.stream().anyMatch(c -> c != 0 && c != 1)) throw new IllegalArgumentException("人民币寄售币种非法");
+        if (currencies.stream().anyMatch(c -> c != 0 && c != 1)) throw new IllegalArgumentException("game.trade.rmb.currencies allows only gold 0 and diamond 1");
     }
 }

@@ -1,8 +1,9 @@
 package com.game.guild.store;
 
 import com.game.common.deadline.Deadline;
+import com.game.guild.asset.GuildAssetStore.OpKey;
+import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildReject;
-import com.game.guild.store.GuildStore.ZoneFence;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
 import com.google.protobuf.ByteString;
@@ -22,8 +23,7 @@ import java.util.Optional;
  * 在碰库之前抛 {@link IllegalArgumentException}——后三者上层一律定性为信封 1003。
  *
  * <p><b>纪律</b>：写事务只走 {@link GuildTx}（RC、1213 / 9007 重跑、1205 与子预算 → WRITE_CONFLICT）；锁序 G → M → Q → O → C；捐献与兑换
- * 只普通读 G（锁 G 会让同帮所有捐献在一把锁上排队），升级才 {@code FOR UPDATE} G；合服闸门在事务内、zone 取事务内读到的
- * guild.zone_id。缓存失效在提交之后由服务按结果里的 {@link Invalidation} 去做（T-D 不失效；T-S 失效 G；T-U 在改了或视图过期时失效 G）。
+ * 只普通读 G（锁 G 会让同帮所有捐献在一把锁上排队），升级才 {@code FOR UPDATE} G。缓存失效在提交之后由服务按结果里的 {@link Invalidation} 去做（T-D 不失效；T-S 失效 G；T-U 在改了或视图过期时失效 G）。
  *
  * <p>时刻、令牌、op_id 一律由调用方传入（一个请求只取一次 now，周期键 / 截止 / 租约 / created_ms 都从它算）。线程安全；全部方法阻塞
  * （JDBC），只在 guild-worker 线程上调用。
@@ -43,12 +43,11 @@ public interface EconomyStore {
      * @param leaseUntilMs {@code start + lease}（插行租约，同步投递期间循环看不见这一行）
      * @param leaseToken   本请求的令牌（非 0）
      * @param payload      {@code AssetBundle{currencies:[{currency_type, cost_amount}]}} 的序列化字节（非空）
-     * @param fence        事务内合服闸门；null 按 {@link ZoneFence#OPEN}
      * @param clientRequestId 客户端幂等键；0 = 旧客户端，不查也不写去重记录（{@code guild_client_request}）
      */
     record DonationReserve(long opId, long playerId, long guildId, int donateId, int minGuildLevel, long contributionGain,
                            long fundsGain, int dailyLimit, int periodKey, long deadlineMs, long leaseUntilMs, long leaseToken,
-                           long nowMs, ByteString payload, ZoneFence fence, long clientRequestId) {
+                           long nowMs, ByteString payload, long clientRequestId) {
         public DonationReserve {
             Objects.requireNonNull(payload, "payload");
         }
@@ -56,9 +55,9 @@ public interface EconomyStore {
         /** 不带幂等键（旧客户端口径，clientRequestId = 0）。 */
         public DonationReserve(long opId, long playerId, long guildId, int donateId, int minGuildLevel, long contributionGain,
                                long fundsGain, int dailyLimit, int periodKey, long deadlineMs, long leaseUntilMs, long leaseToken,
-                               long nowMs, ByteString payload, ZoneFence fence) {
+                               long nowMs, ByteString payload) {
             this(opId, playerId, guildId, donateId, minGuildLevel, contributionGain, fundsGain, dailyLimit, periodKey, deadlineMs,
-                    leaseUntilMs, leaseToken, nowMs, payload, fence, 0L);
+                    leaseUntilMs, leaseToken, nowMs, payload, 0L);
         }
 
         /**
@@ -100,17 +99,16 @@ public interface EconomyStore {
      */
     record ShopReserve(long opId, long playerId, long guildId, int goodsId, int count, int requiredGuildLevel, long cost,
                        int limitCount, int periodKey, long leaseUntilMs, long leaseToken, long nowMs, ByteString payload,
-                       ZoneFence fence, long clientRequestId) {
+                       long clientRequestId) {
         public ShopReserve {
             Objects.requireNonNull(payload, "payload");
         }
 
         /** 不带幂等键（旧客户端口径，clientRequestId = 0）。 */
         public ShopReserve(long opId, long playerId, long guildId, int goodsId, int count, int requiredGuildLevel, long cost,
-                           int limitCount, int periodKey, long leaseUntilMs, long leaseToken, long nowMs, ByteString payload,
-                           ZoneFence fence) {
+                           int limitCount, int periodKey, long leaseUntilMs, long leaseToken, long nowMs, ByteString payload) {
             this(opId, playerId, guildId, goodsId, count, requiredGuildLevel, cost, limitCount, periodKey, leaseUntilMs, leaseToken,
-                    nowMs, payload, fence, 0L);
+                    nowMs, payload, 0L);
         }
 
         /** 碰库之前的入参校验（validate，economy_repo.go:629-647）；null = 合法。 */
@@ -137,7 +135,7 @@ public interface EconomyStore {
 
     /** B3 帮会定制帮徽解锁预留输入：仅扣帮主个人真实灵石，绝不动帮会资金。 */
     record EmblemUnlockReserve(long opId, long playerId, long guildId, int emblemId, long costDiamond, long deadlineMs,
-                               long leaseUntilMs, long leaseToken, long nowMs, ByteString payload, ZoneFence fence,
+                               long leaseUntilMs, long leaseToken, long nowMs, ByteString payload,
                                long clientRequestId) {
         public EmblemUnlockReserve {
             Objects.requireNonNull(payload, "payload");
@@ -147,8 +145,11 @@ public interface EconomyStore {
             if (opId == 0 || playerId == 0 || guildId == 0) {
                 return "ids must be non-zero";
             }
-            if (emblemId <= 0 || costDiamond == 0 || nowMs == 0 || leaseToken == 0) {
-                return "emblem / cost / now / lease token must be non-zero";
+            if (emblemId <= 0 || emblemId > GuildLimits.MAX_GUILD_EMBLEM_ID) {
+                return "unknown emblem";
+            }
+            if (costDiamond == 0 || nowMs == 0 || leaseToken == 0) {
+                return "cost / now / lease token must be non-zero";
             }
             if (Long.compareUnsigned(leaseUntilMs, nowMs) <= 0 || Long.compareUnsigned(deadlineMs, nowMs) <= 0) {
                 return "lease and deadline must be after now";
@@ -268,17 +269,17 @@ public interface EconomyStore {
     // ================================================================ 写
 
     /**
-     * 捐献预留 T-D（op = donate；ReserveDonation，economy_repo.go:521-608）：G11 普通读 zone / 等级 → 等级门槛 → 闸门 → M1 锁本人成员行 →
-     * 按需建 seq 行（GUILD_DEBIT）→ 分 seq（守卫 16 / 512）→ 插 PENDING 行（28 列全写）→ 占今日次数（C1，n = 1）。
+     * 捐献预留 T-D（op = donate；ReserveDonation，economy_repo.go:521-608）：G11 普通读等级 → 等级门槛 → M1 锁本人成员行 →
+     * 按需建 seq 行（GUILD_DEBIT）→ 分 seq（守卫 16 / 128）→ 插 PENDING 行（28 列全写）→ 占今日次数（C1，n = 1）。
      * {@code clientRequestId != 0} 时：锁住成员行之后、建 seq 行之前普通读 R1 复核去重记录（读到 → CLIENT_REQUEST_REPLAYED），事务最后 R2 插去重记录。
-     * 拒绝：GUILD_GONE / LEVEL_TOO_LOW / ZONE_MERGING / NOT_MEMBER / CLIENT_REQUEST_REPLAYED / TOO_MANY_PENDING / DONATE_LIMIT / WRITE_CONFLICT。
+     * 拒绝：GUILD_GONE / LEVEL_TOO_LOW / NOT_MEMBER / CLIENT_REQUEST_REPLAYED / TOO_MANY_PENDING / DONATE_LIMIT / WRITE_CONFLICT。
      * 任何拒绝都整体回滚：seq 不前进、行不落、次数不占、去重记录不写（首次建出的 seq 行也随之回滚）。
      */
     TxOutcome<Reserved> reserveDonation(DonationReserve in, Deadline deadline);
 
     /**
      * 兑换预留 T-S（op = shop；ReserveShopOrder，economy_repo.go:649-754）：事务前纯判断 {@code count > limit_count}（SHOP_LIMIT，
-     * 首次插入计数行时 upsert 拦不住）→ G11 → 等级 → 闸门 → M12 锁成员行读余额 → 余额不足 → 建 seq 行（GUILD_CREDIT）→ 分 seq →
+     * 首次插入计数行时 upsert 拦不住）→ G11 → 等级 → M12 锁成员行读余额 → 余额不足 → 建 seq 行（GUILD_CREDIT）→ 分 seq →
      * 插 PENDING 行（deadline 0，永不中止）→ 限购时 C1（n = count）→ M13 扣帮贡（影响 ≠ 1 → CONTRIBUTION_INSUFFICIENT）。
      * {@code clientRequestId != 0} 时：M12 之后、<b>余额判断之前</b>普通读 R1 复核去重记录（首次刚把帮贡扣到不够第二份，放在后面重发会被误拒成
      * 「帮贡不足」），事务最后 R2 插去重记录。
@@ -286,13 +287,12 @@ public interface EconomyStore {
     TxOutcome<ShopReserved> reserveShopOrder(ShopReserve in, Deadline deadline);
 
     /**
-     * 升级 T-U（op = upgrade；UpgradeGuild，economy_repo.go:808-896）：G12 锁帮会 → M1 锁操作者 → Rank &lt; 长老 → RANK_TOO_LOW → 闸门 →
+     * 升级 T-U（op = upgrade；UpgradeGuild，economy_repo.go:808-896）：G12 锁帮会 → M1 锁操作者 → Rank &lt; 长老 → RANK_TOO_LOW →
      * {@code expected != 0 && != level} → 不改任何行、提交（changed = false，staleView）→ 当前等级行缺 → LEVEL_CONFIG_MISSING →
      * cost == 0 → MAX_LEVEL → 下一级行缺 → LEVEL_CONFIG_MISSING → funds &lt; cost → FUNDS_INSUFFICIENT → G13（扣<b>当前等级行</b>的花费、
      * 上限取下一级行）→ M10 读成员。
      */
-    TxOutcome<Upgraded> upgradeGuild(long guildId, long playerId, int expectedLevel, UpgradeLevels levels, ZoneFence fence,
-                                     Deadline deadline);
+    TxOutcome<Upgraded> upgradeGuild(long guildId, long playerId, int expectedLevel, UpgradeLevels levels, Deadline deadline);
 
     /** B3 帮会定制帮徽解锁预留：锁定帮会与帮主成员行 → 幂等复核 → 校验帮主且未解锁 → 写入 GUILD_DEBIT PENDING 行（绝不动帮会资金）。 */
     default TxOutcome<Reserved> reserveEmblemUnlock(EmblemUnlockReserve in, Deadline deadline) {
@@ -300,8 +300,7 @@ public interface EconomyStore {
     }
 
     /** B3 帮会免费切换帮徽（0=默认，1..6 须已在本帮 unlocked_emblem_bits 中解锁）。 */
-    default TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, ZoneFence fence,
-                                                       Deadline deadline) {
+    default TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, Deadline deadline) {
         throw new UnsupportedOperationException("equipGuildEmblem not implemented");
     }
 
@@ -317,7 +316,7 @@ public interface EconomyStore {
     Optional<Contribution> memberContribution(long guildId, long playerId, Deadline deadline);
 
     /** O6：按主键回读一行的状态；空 = 行不存在。 */
-    Optional<OpState> opState(long opId, Deadline deadline);
+    Optional<OpState> opState(OpKey key, Deadline deadline);
 
     /** O7：本人某条流上的未决指令，按 (stream_epoch, seq) 升序，至多 limit 条；limit ≤ 0 返回空。 */
     List<GuildAssetOpRow> pendingOps(long playerId, int stream, int limit, Deadline deadline);

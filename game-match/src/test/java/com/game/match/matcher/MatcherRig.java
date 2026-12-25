@@ -9,15 +9,16 @@ import com.game.match.MatchProperties;
 import com.game.match.id.MatchIds;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MetricLabels;
+import com.game.match.ranked.PlayModeCatalog;
 import com.game.match.port.PlayerStatusReader;
 import com.game.match.testing.FakeBattleNodes;
 import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakePlayerStatus;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.QueueRef;
 import com.game.match.ticket.TicketStore;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
@@ -53,15 +54,15 @@ final class MatcherRig {
         this.metrics = new MatchMetrics(meters, labels);
     }
 
-    /** 全缺省的配置（PVE 组队 {@code {1: 5}}、容差曲线缺省、凑单锁 10 s）。 */
+    /** 全缺省的配置（容差曲线缺省、凑单锁 10 s）。 */
     static MatchProperties defaults() {
-        return props(null, null);
+        return props(null);
     }
 
-    /** @param pveTeamSizes null = 缺省 {@code {1: 5}}；{@code tolerance} null = 缺省曲线 */
-    static MatchProperties props(Map<Integer, Integer> pveTeamSizes, MatchProperties.Tolerance tolerance) {
-        MatchProperties.Rating rating = tolerance == null ? null : new MatchProperties.Rating(null, tolerance, null, null, null);
-        return new MatchProperties(null, null, null, null, null, null, rating, pveTeamSizes, null, null, null, null, null);
+    /** @param tolerance null = 缺省曲线 */
+    static MatchProperties props(MatchProperties.Tolerance tolerance) {
+        MatchProperties.Rating rating = tolerance == null ? null : new MatchProperties.Rating(null, tolerance, null);
+        return new MatchProperties(null, null, null, null, null, null, rating, null, null, null, null, null);
     }
 
     QueueMatcher matcher(TicketStore store, MatchProperties props) {
@@ -69,7 +70,12 @@ final class MatcherRig {
     }
 
     QueueMatcher matcher(TicketStore store, PlayerStatusReader statusReader, MatchProperties props) {
-        return new QueueMatcher(store, statusReader, gather, nodes, ids, metrics, labels, props, new MatchInstance(INSTANCE), REDIS_KEYS, nanos::get);
+        return matcher(store, statusReader, props, PlayModes.defaults());
+    }
+
+    QueueMatcher matcher(TicketStore store, PlayerStatusReader statusReader, MatchProperties props, PlayModeCatalog playModes) {
+        return new QueueMatcher(store, statusReader, gather, nodes, ids, metrics, labels, props, playModes, new MatchInstance(INSTANCE), REDIS_KEYS,
+                nanos::get);
     }
 
     static Deadline d() {

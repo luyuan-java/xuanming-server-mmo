@@ -320,6 +320,7 @@ class ClientRedirectTest {
     @Test
     void 迟到帧_重定向之前源节点的226应答照常先到_之后源节点的下行踢出进场结果重复帧与链路断开都丢弃() {
         Client c = inScene();
+        c.ch().writeInbound(request(9, TRAVEL_MSG, "x"));
         MessageContent travelReply = MessageContent.newBuilder().setMessageId(TRAVEL_MSG).setId(9)
                 .setSerializedMessage(ByteString.copyFrom(new byte[] {0x0A, 0x00})).build();
         MessageContent late = MessageContent.newBuilder().setMessageId(66).build();

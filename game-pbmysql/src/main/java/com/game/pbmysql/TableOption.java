@@ -18,6 +18,10 @@ import java.util.function.Consumer;
  */
 public final class TableOption {
 
+    /** 分区方式，写法同 {@code INFORMATION_SCHEMA.PARTITIONS.PARTITION_METHOD}。 */
+    static final String TIDB_HASH = "HASH";
+    static final String TIDB_KEY = "KEY";
+
     private final Consumer<Spec> apply;
 
     private TableOption(Consumer<Spec> apply) {
@@ -113,6 +117,45 @@ public final class TableOption {
         return new TableOption(s -> s.tidbAutoIdCacheOne = true);
     }
 
+    /**
+     * TiDB 上按 {@code HASH(column)} 分成 {@code partitions} 个分区（分区子句写在 {@code /*T! *}{@code /} 里，MySQL 忽略），建完再设
+     * {@code merge_option=allow}（各分区的 Region 不跨分区合并）。<b>分区列与分区数建表后改不了</b>，只能重建表。
+     *
+     * <p>列必须是整数、在主键里，表有唯一键时也得在唯一键里（TiDB 的限制，注册时校验）。后台按片分工的表取分工的那一列，
+     * 分区数取 {@code WorkShard.SHARDS}，分区号就等于片号。分区不进 proto 选项：同 Go 版，由登记表的代码声明。
+     */
+    public static TableOption withTiDBHashPartitions(String column, int partitions) {
+        return withTiDBPartitions(TIDB_HASH, column, partitions);
+    }
+
+    /**
+     * 同 {@link #withTiDBHashPartitions}，按 {@code KEY(column)} 分：给主键里没有合用的整数列、只有 string / bytes 的表用。
+     * 等值与 IN 一样只读对应的分区；但分区号是 TiDB 自己算的，与片号无关，后台按片扫描的表不能用。
+     */
+    public static TableOption withTiDBKeyPartitions(String column, int partitions) {
+        return withTiDBPartitions(TIDB_KEY, column, partitions);
+    }
+
+    private static TableOption withTiDBPartitions(String method, String column, int partitions) {
+        return new TableOption(s -> {
+            s.tidbPartitionMethod = method;
+            s.tidbPartitionColumn = column;
+            s.tidbPartitions = partitions;
+        });
+    }
+
+    /**
+     * TiDB 上建表后禁止 Region 合并（{@code merge_option=deny}），再把行数据和每一条以整数列打头的索引按首列的值 {@code leadingCuts} 切开；
+     * MySQL 不做。只给数据常驻的表用：先插后删的表删空的 Region 再也合不掉。
+     *
+     * <p>主键与这些索引的首列必须是同一种在切点上均匀的值：片号，或打散过的永久号（{@code Snowflake}，均匀分布在 [0, 2^63)）。
+     * 有以时间打头的索引就别预切，写入总在末尾，切多少段都没用，改分区。
+     */
+    public static TableOption withTiDBPresplit(List<Long> leadingCuts) {
+        List<Long> cuts = List.copyOf(leadingCuts);
+        return new TableOption(s -> s.tidbPresplitCuts = cuts);
+    }
+
     /** 选项应用的目标：注册过程中可变，校验后冻结成 {@link TableSchema}。 */
     static final class Spec {
         String tableName;
@@ -127,6 +170,12 @@ public final class TableOption {
         long tidbShardRowIdBits;
         long tidbPreSplitRegions;
         boolean tidbAutoIdCacheOne;
+        String tidbPartitionMethod = TIDB_HASH;
+        /** TiDB 分区列；空串 = 不分区。 */
+        String tidbPartitionColumn = "";
+        int tidbPartitions;
+        /** TiDB 预切：首列切点；空 = 不预切。 */
+        List<Long> tidbPresplitCuts = List.of();
 
         Spec(String defaultTableName) {
             this.tableName = defaultTableName;

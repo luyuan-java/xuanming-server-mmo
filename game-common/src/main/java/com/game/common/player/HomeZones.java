@@ -9,7 +9,8 @@ import java.util.Map;
  * 批量查玩家归属区（home zone）。组队、帮会、聚宝斋共用（trade-spec Q6）；基线各服务各有一份同形的接口：
  * go/match/internal/team/homezone.go:20-29 {@code HomeZoneLookup}、go/guild 的 home_zone.go:15-24、
  * go/trade/internal/logic/home_zone.go:13-84 {@code DataServiceHomeZone}，都查 data_service 的 {@code player:zone} 映射。
- * Java 没有 data_service，生产实现 {@link PlayerHomeZones} 读 {@code game.player.zone_id}（team D5、guild D3、trade T3）。
+ * Java 没有 data_service，生产实现 {@link PlayerHomeZones} 读 {@code game.player.zone_id}（team D5、guild D3、trade T3），
+ * 答的是合服之后的最终区（同 data_service）；拿它去比别的记录里存的区号，那一边也要先解析（{@link com.game.common.zone.MergedZoneResolver}）。
  *
  * <p>为什么要查：区隔离的功能（队伍 zone、帮会 zone、聚宝斋市场分区）只认服务端记下的归属区，客户端请求体里的 zone 一律不信。契约：
  * <ul>

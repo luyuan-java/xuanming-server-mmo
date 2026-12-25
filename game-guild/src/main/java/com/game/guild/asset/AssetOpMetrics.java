@@ -20,7 +20,7 @@ public interface AssetOpMetrics {
     /** 流号 label 的全集（启动时按它预注册）。 */
     List<String> STREAM_LABELS = List.of("guild_debit", "guild_credit", "other");
 
-    /** {@code game_guild_assetop_pending_oldest_age_seconds{stream}} 刷新的流（基线 GuildAssetStreams，svc/asset_op.go:78-85）。 */
+    /** {@link #pending} 刷新的流（基线 GuildAssetStreams，svc/asset_op.go:78-85）。 */
     List<Integer> GUILD_STREAMS = List.of(AssetStream.ASSET_STREAM_GUILD_DEBIT_VALUE, AssetStream.ASSET_STREAM_GUILD_CREDIT_VALUE);
 
     /** 一次资产 RPC 的结局 label（{@code rpc_total{outcome}}；scene 的五个结局 + 本端的三个）。 */
@@ -92,13 +92,55 @@ public interface AssetOpMetrics {
         }
     }
 
-    /** 存储出错的种类（{@code store_errors_total{op}}；基线八个 + Java 的 settle_rejected）。 */
+    /** 存储出错的种类（{@code store_errors_total{op}}）。人工终结只在一次性的 CLI 里跑，没有进程可抓，不设指标。 */
     enum StoreOp {
-        LIST, CLAIM, DECODE, FINALIZE, RESCHEDULE, LEDGER_READ, PENDING_AGE, MANUAL_RESOLVE,
+        LIST, CLAIM, DECODE, FINALIZE, RESCHEDULE, LEDGER_READ, PENDING_AGE, WAKE_LIST, ABANDON_LIST, ABANDON, ABANDON_RELEASE,
         /** Java 增项：同步投递的落库执行器满了（行仍 PENDING，租约到期后由循环接手，scene 对同一 seq 只读答复）。 */
         SETTLE_REJECTED,
         /** Java 增项：同步投递的落库在执行器里排队太久、开工时已来不及在请求截止前回包（不落库，行留 PENDING 由循环接手并推送）。 */
         SETTLE_LATE;
+
+        public String label() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /**
+     * 一行未决为什么还没终结（{@code pending_rows / pending_oldest_age_seconds{class}}；基线 audit.go ClassifyPending）。
+     * 「卡住了」的告警只看 {@link #ONLINE_RETRY}：发给离线玩家的分红、赏金、退款本来就会放很多天，混在一起那条告警永远在响。
+     * 基线另有「已够自动放弃的年龄」一类，这里不分：放弃与跳过各有计数，在线玩家身上挂了那么久的行更该算卡住。
+     */
+    enum PendingClass {
+        /** 正常重投：还没投过、没拿到答复，或 scene 让再试。 */
+        ONLINE_RETRY,
+        /** 最近一次没发出去：玩家不在线，或一时找不到持有他的节点。 */
+        OFFLINE,
+        /** 投过之后 scene 说不清结局，或流号、载荷解不开：要人看。 */
+        ALERT;
+
+        public String label() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /** 自动放弃跳过一行的原因（{@code abandon_skipped_total{reason}}）。 */
+    enum AbandonSkip {
+        /** 玩家的写权还没释放：有 scene 持有，或持有者死后还没人代为释放。 */
+        LOCATED,
+        /** 距最后一次可能的发送不足安全间隔。 */
+        RECENT,
+        /** 已落盘账本里已有结局：按已见结局正常终结。 */
+        LEDGER_SEEN,
+        /** 读写权与账本失败。 */
+        LEDGER_ERROR,
+        /** 账本给不出「确定未见」：没有玩家行或状态行、纪元过期、滑出窗口、跳号、损坏。 */
+        LEDGER_UNKNOWN,
+        /** 没领到租约，或提交时令牌已对不上。 */
+        LEASE_LOST,
+        /** 提交时存储出错。 */
+        STORE_ERROR,
+        /** 领到之后复核，发现它不是候选：不够老、流号非法，或行上缺建行 / 发送时刻。 */
+        NOT_CANDIDATE;
 
         public String label() {
             return name().toLowerCase(Locale.ROOT);
@@ -149,12 +191,18 @@ public interface AssetOpMetrics {
 
     void ledgerRead(LedgerReadResult result);
 
-    void manualResolve(AssetOpStatus status);
-
     void storeError(StoreOp op);
 
-    /** 某条流最老未决行的年龄（秒；没有未决行为 0）。 */
-    void pendingOldestAge(int stream, double seconds);
+    /** 某条流里某一类未决行的行数与最老一行的年龄（秒）；没有时都是 0。 */
+    void pending(int stream, PendingClass pendingClass, long rows, double oldestAgeSeconds);
+
+    // ---------------------------------------------------------------- 自动放弃（abandon.go）
+
+    default void abandoned(int stream) {
+    }
+
+    default void abandonSkipped(AbandonSkip reason) {
+    }
 
     /** 不接指标（单测、CLI）。 */
     AssetOpMetrics NONE = new AssetOpMetrics() {
@@ -207,15 +255,11 @@ public interface AssetOpMetrics {
         }
 
         @Override
-        public void manualResolve(AssetOpStatus status) {
-        }
-
-        @Override
         public void storeError(StoreOp op) {
         }
 
         @Override
-        public void pendingOldestAge(int stream, double seconds) {
+        public void pending(int stream, PendingClass pendingClass, long rows, double oldestAgeSeconds) {
         }
     };
 }

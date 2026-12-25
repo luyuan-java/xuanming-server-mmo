@@ -75,7 +75,7 @@ public final class PlayerNames {
             return names;
         }
         if (deadline.expired()) {
-            log.info("[guild] 请求预算已用完，跳过取名 n={}", unique.size());
+            log.info("[guild] request budget is used up, names are left empty n={}", unique.size());
             return names;
         }
         List<Long> ids = List.copyOf(unique);
@@ -88,7 +88,7 @@ public final class PlayerNames {
                 profiles = readBatch.apply(batch, lookup);
             } catch (RuntimeException e) {
                 // 只记条数不记 id 列表（同基线 :129-131）
-                log.error("[guild] 取展示名失败（第 {} 批起留空，n={}）: {}", from / PlayerProfiles.BATCH + 1, ids.size(),
+                log.error("[guild] reading names failed, empty from batch {} on, n={}: {}", from / PlayerProfiles.BATCH + 1, ids.size(),
                         e.toString());
                 try {
                     metrics.lookupFailed();

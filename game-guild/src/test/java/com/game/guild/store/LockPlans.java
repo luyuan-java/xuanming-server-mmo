@@ -104,7 +104,8 @@ public final class LockPlans {
             String info = node.get("operator info");
             assertThat(access).as("%s 缺 access object", planCase.name()).isNotNull();
             assertThat(info).as("%s 缺 operator info", planCase.name()).isNotNull();
-            access = access.replace(", ", ",");
+            // 按玩家分区的表多一段「partition:pN」。只认恰好一个分区：读到两个以上（partition:all、p1,p2）删不干净，下面照样红
+            access = access.replace(", ", ",").replaceFirst("(?:^|,)partition:p\\d+(?=,|$)", "");
             switch (operator) {
                 case "Point_Get" -> {
                     keyAccesses++;

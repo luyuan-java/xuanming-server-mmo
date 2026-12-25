@@ -97,7 +97,7 @@ class GuildTableRulesTest {
                 "max_pending_applications_per_player");
         assertRejected(brokenRule(b -> b.setMaxPendingApplicationsPerGuild(0)), legalLevels(),
                 "max_pending_applications_per_guild");
-        assertRejected(brokenRule(b -> b.setMaxPendingApplicationsPerGuild(501)), legalLevels(),
+        assertRejected(brokenRule(b -> b.setMaxPendingApplicationsPerGuild(201)), legalLevels(),
                 "max_pending_applications_per_guild");
     }
 
@@ -106,7 +106,7 @@ class GuildTableRulesTest {
         GuildRuleTable low = brokenRule(b -> b.setApplicationExpireHours(1)
                 .setMaxPendingApplicationsPerPlayer(1).setMaxPendingApplicationsPerGuild(1));
         GuildRuleTable high = brokenRule(b -> b.setApplicationExpireHours(720)
-                .setMaxPendingApplicationsPerPlayer(10).setMaxPendingApplicationsPerGuild(500));
+                .setMaxPendingApplicationsPerPlayer(10).setMaxPendingApplicationsPerGuild(200));
         assertThatCode(() -> GuildTableRules.validate(low, legalLevels())).doesNotThrowAnyException();
         assertThatCode(() -> GuildTableRules.validate(high, legalLevels())).doesNotThrowAnyException();
     }

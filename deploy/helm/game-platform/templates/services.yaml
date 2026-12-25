@@ -1,0 +1,2 @@
+{{- if .Values.zoneId }}{{- fail "zoneId belongs to a game-zone release" }}{{- end }}
+{{- include "game-lib.releaseObjects" . }}

@@ -39,7 +39,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import javax.sql.DataSource;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.h2.jdbcx.JdbcDataSource;
@@ -55,11 +54,6 @@ import org.redisson.client.codec.Codec;
 import org.redisson.misc.CompletableFutureWrapper;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
-import org.springframework.context.ApplicationListener;
-import org.springframework.context.event.ContextClosedEvent;
-import org.springframework.context.support.GenericApplicationContext;
-import org.springframework.core.Ordered;
-import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * 装配（{@code ApplicationContextRunner}，不连 Redis / MySQL、不开端口）：{@link TeamConfiguration} 起得来，并且队伍视图的 in_battle 真的接到了
@@ -90,9 +84,11 @@ class TeamConfigurationTest {
     @org.springframework.context.annotation.Configuration(proxyBeanMethods=false)
     static class FixtureConfiguration extends TeamConfiguration {
         @Override @org.springframework.context.annotation.Bean
-        public com.game.team.store.TeamStore teamStore(DataSource source,org.springframework.core.env.Environment environment,TeamProperties props){return new com.game.team.store.TeamStore(source);}
+        public com.game.team.store.TeamStore teamStore(DataSource source,org.springframework.core.env.Environment environment,TeamProperties props,com.game.discovery.zone.MergedZoneCache mergedZones){return new com.game.team.store.TeamStore(source,mergedZones::current);}
         @Override @org.springframework.context.annotation.Bean
-        public com.game.team.service.TeamLaunchRecovery teamLaunchRecovery(DataSource source,TeamService service){return mock(com.game.team.service.TeamLaunchRecovery.class);}
+        public com.game.team.service.TeamLaunchRecovery teamLaunchRecovery(DataSource source,TeamService service,com.game.discovery.workshard.RedisWorkShardMembership shards,MeterRegistry registry){return mock(com.game.team.service.TeamLaunchRecovery.class);}
+        @Override @org.springframework.context.annotation.Bean
+        public com.game.team.service.TeamMaintenance teamMaintenance(DataSource source,com.game.team.store.TeamStore store,TeamService service,com.game.discovery.workshard.RedisWorkShardMembership shards,com.game.team.metrics.TeamMetrics metrics,MeterRegistry registry){return mock(com.game.team.service.TeamMaintenance.class);}
     }
 
     /** 带上整队开战端口的替身（生产里它来自 {@link TeamDubboConfiguration}，那边要起 Dubbo）。 */
@@ -196,51 +192,6 @@ class TeamConfigurationTest {
         });
     }
 
-    /** 站在 Dubbo 的 {@code DubboDeployApplicationListener} 的位置上（最低优先级：它在那里销毁引用），记下轮到它时停机标志的值。 */
-    static final class LastInLine implements ApplicationListener<ContextClosedEvent>, Ordered {
-
-        static final AtomicReference<Boolean> SEEN = new AtomicReference<>();
-
-        @Override
-        public void onApplicationEvent(ContextClosedEvent event) {
-            SEEN.set(event.getApplicationContext().getBean(TeamShutdown.class).stopping());
-        }
-
-        @Override
-        public int getOrder() {
-            return Ordered.LOWEST_PRECEDENCE;
-        }
-    }
-
-    /**
-     * 评审 T1-02：停机标志必须在 Dubbo 销毁引用<b>之前</b>置位（之后挂着的 gather 才可能异常完成），而且 {@link TeamService} 读的就是这一个标志。
-     */
-    @Test
-    void 停机标志在上下文关闭事件里先于最低优先级的监听器置位_TeamService读的就是它_别的上下文关闭不算() {
-        LastInLine.SEEN.set(null);
-        AtomicReference<TeamShutdown> flag = new AtomicReference<>();
-        AtomicReference<BooleanSupplier> wired = new AtomicReference<>();
-
-        runner.withBean(LastInLine.class, LastInLine::new).run(ctx -> {
-            assertThat(ctx).hasNotFailed().hasSingleBean(TeamShutdown.class);
-            TeamShutdown shutdown = ctx.getBean(TeamShutdown.class);
-            flag.set(shutdown);
-            wired.set((BooleanSupplier) ReflectionTestUtils.getField(ctx.getBean(TeamService.class), "stopping"));
-            assertThat(shutdown.stopping()).as("运行中").isFalse();
-            assertThat(wired.get().getAsBoolean()).isFalse();
-            try (GenericApplicationContext other = new GenericApplicationContext()) {
-                other.refresh();
-                shutdown.onApplicationEvent(new ContextClosedEvent(other));
-            }
-            assertThat(shutdown.stopping()).as("别的上下文（如子上下文）关闭的事件传过来：不算本进程停机").isFalse();
-        });
-
-        assertThat(TeamShutdown.LISTENER_ORDER).as("比 Dubbo 的监听器（LOWEST_PRECEDENCE）靠前").isLessThan(Ordered.LOWEST_PRECEDENCE);
-        assertThat(LastInLine.SEEN.get()).as("轮到最低优先级的监听器时标志已经置位").isTrue();
-        assertThat(flag.get().stopping()).as("置位后不复位").isTrue();
-        assertThat(wired.get().getAsBoolean()).as("TeamService 拿到的就是这个标志").isTrue();
-    }
-
     @Test
     void 没有整队开战端口就起不来_不会悄悄退回一个恒拒绝的占位实现() {
         base.run(ctx -> assertThat(ctx).hasFailed().getFailure().rootCause()
@@ -259,7 +210,7 @@ class TeamConfigurationTest {
         FakeMatchTeamService match = new FakeMatchTeamService();
         TeamBattlePort port = new TeamDubboConfiguration().teamBattlePort(match, "tri://127.0.0.1:20888");
         assertThat(port).isInstanceOf(MatchTeamBattle.class);
-        port.checkTeamMatch(1, List.of(FIGHTER), Deadline.after(3000));
+        port.checkTeamMatch(0, 1, List.of(FIGHTER), 0, Deadline.after(3000));
         assertThat(match.checks).as("端口调的就是注入的那个引用").hasSize(1);
     }
 
@@ -270,6 +221,7 @@ class TeamConfigurationTest {
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
             s.execute("CREATE TABLE player (player_id NUMERIC(20) PRIMARY KEY, name VARCHAR(64), level INT, class_id INT,"
                     + " gender INT, appearance_id VARCHAR(64), zone_id INT)");
+            s.execute("CREATE TABLE zone_merged_into(zone_id BIGINT PRIMARY KEY, target_zone BIGINT NOT NULL)");
             s.execute("INSERT INTO player VALUES (" + Long.toUnsignedString(FIGHTER) + ", '甲', 31, 2, 1, 'ap-1', 3)");
             s.execute("INSERT INTO player VALUES (" + IDLE + ", '乙', 7, 3, 2, '', 3)");
         } catch (java.sql.SQLException e) {

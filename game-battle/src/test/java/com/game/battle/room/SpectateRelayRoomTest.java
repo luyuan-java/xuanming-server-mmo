@@ -8,7 +8,6 @@ import static com.game.battle.room.RoomHarness.INSTANCE;
 import static com.game.battle.room.RoomHarness.observerRouting;
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.game.battle.metrics.BattleMetrics.RoundTrigger;
 import com.game.proto.AddObserverRequest;
 import com.game.proto.AttachRelayGateRequest;
 import com.game.proto.AttachRelayGateResponse;
@@ -49,7 +48,7 @@ class SpectateRelayRoomTest {
     }
 
     private void resolve() {
-        h.service().resolveRound(h.service().room(BATTLE), RoundTrigger.TIMER);
+        h.service().resolveRound(h.service().room(BATTLE));
     }
 
     private static MessageContent content(SpectateFrameEvent frame) {
@@ -327,6 +326,7 @@ class SpectateRelayRoomTest {
         // 让 pendingBattle 算出胜负并进入等待 SQL 决定状态
         h.service().submit(B, com.game.proto.SubmitBattleActionRequest.newBuilder().setBattleId(pendingBattle)
                 .setAction(RoomHarness.skill(com.game.battle.testing.FakeBattleData.SKILL_NUKE, RoomHarness.MONSTER)).build());
+        h.startReadyRound(pendingBattle);
         assertThat(sqlDecisions).hasSize(1);
         h.relayFrames.clear();
 
@@ -390,6 +390,7 @@ class SpectateRelayRoomTest {
         attach(BATTLE, INSTANCE);
         h.service().submit(A, com.game.proto.SubmitBattleActionRequest.newBuilder().setBattleId(BATTLE)
                 .setAction(RoomHarness.skill(com.game.battle.testing.FakeBattleData.SKILL_NUKE, RoomHarness.MONSTER)).build());
+        h.startReadyRound(BATTLE);
         h.relayFrames.clear();
 
         // 期限 5 s + 宽限 60 s = 65 s；每 10 s 一帧共 6 帧（10s..60s），70s 超过 65s 停止

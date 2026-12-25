@@ -11,12 +11,10 @@ import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
 import com.game.common.deadline.Deadline;
-import com.game.proto.Empty;
 import com.game.team.match.MatchTeamBattle;
 import com.game.team.match.TeamBattlePort;
 import com.game.team.match.TeamBattlePort.Check;
@@ -71,11 +69,6 @@ class TeamDubboConfigurationTest {
         public CompletableFuture<TeamTicketsReply> createTeamTickets(TeamTicketsRequest request) {
             return CompletableFuture.completedFuture(TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_CREATED)
                     .build());
-        }
-
-        @Override
-        public CompletableFuture<Empty> releaseTeamTickets(TeamTicketsRelease request) {
-            return CompletableFuture.completedFuture(Empty.getDefaultInstance());
         }
 
         @Override
@@ -134,7 +127,7 @@ class TeamDubboConfigurationTest {
             TeamBattlePort battle = ctx.getBean(TeamBattlePort.class);
             assertThat(battle).isInstanceOf(MatchTeamBattle.class);
 
-            Check check = battle.checkTeamMatch(1, List.of(A, B), Deadline.after(2500));
+            Check check = battle.checkTeamMatch(0, 1, List.of(A, B), 0, Deadline.after(2500));
 
             assertThat(check.ok()).as("code=%d（group 不对 / 鉴权不过 / 地址没解析都会落到 4030）", check.code()).isTrue();
             assertThat(check.zones()).isEqualTo(Map.of(A, 2, B, 2));
@@ -149,7 +142,7 @@ class TeamDubboConfigurationTest {
         runner("tri://127.0.0.1:" + freePort()).run(ctx -> {
             assertThat(ctx).as("check = false：game-match 不在不影响 game-team 启动").hasNotFailed();
 
-            Check check = ctx.getBean(TeamBattlePort.class).checkTeamMatch(1, List.of(A, B), Deadline.after(1500));
+            Check check = ctx.getBean(TeamBattlePort.class).checkTeamMatch(0, 1, List.of(A, B), 0, Deadline.after(1500));
 
             assertThat(check.ok()).isFalse();
             assertThat(check.code()).isEqualTo(TeamTips.INTERNAL);

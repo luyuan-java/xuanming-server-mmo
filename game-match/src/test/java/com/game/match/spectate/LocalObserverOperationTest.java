@@ -151,14 +151,14 @@ class LocalObserverOperationTest {
     void 创建截止拒绝非法时钟与加法溢出() {
         for (long invalid : new long[] {0, -1, Long.MAX_VALUE - 24_999}) {
             assertThatIllegalArgumentException().isThrownBy(() -> LocalObserverOperation.create(
-                    placement(), 701, routing(), "观战玩家", OPERATION, invalid));
+                    placement(), 701, routing(), "观战玩家", OPERATION, invalid, 0L));
         }
         assertThat(LocalObserverOperation.create(placement(), 701, routing(), "观战玩家", OPERATION,
-                Long.MAX_VALUE - 25_000).add().getAdmitBeforeMs()).isEqualTo(Long.MAX_VALUE);
+                Long.MAX_VALUE - 25_000, 0L).add().getAdmitBeforeMs()).isEqualTo(Long.MAX_VALUE);
     }
 
     private static LocalObserverOperation original() {
-        return LocalObserverOperation.create(placement(), 701, routing(), "观战玩家", OPERATION, NOW);
+        return LocalObserverOperation.create(placement(), 701, routing(), "观战玩家", OPERATION, NOW, 0L);
     }
 
     private static BattlePlacement placement() {

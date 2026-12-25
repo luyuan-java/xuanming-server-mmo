@@ -43,6 +43,11 @@ public final class Scene {
     /** 只读视图建一次复用：帧内每帧要遍历两遍（外推、属性同步），不为每次遍历新建包装对象。 */
     private final Collection<ScenePlayer> playersView = Collections.unmodifiableCollection(players.values());
     private final ViewIndex view = new ViewIndex();
+    /**
+     * 本场景里的战斗交手（互相关注与脱战计时）。大世界实时技能眼下只放得到自己身上，扣血与治疗没有产生方，所以还没人登记；
+     * 接上实时命中时经它登记（{@code docs/design/architecture.md} §4.9 的接入条件第 3 条）。
+     */
+    private final CombatEngagementTracker engagements = new CombatEngagementTracker();
     private boolean draining;
     /** 为什么在排空中（不在排空中为 {@link DrainCause#NONE}）。 */
     private DrainCause drainCause = DrainCause.NONE;
@@ -52,8 +57,6 @@ public final class Scene {
      * 实例最近一次变空（或创建）的单调时刻（纳秒）；有人在场或有指向它的在途进场时为 {@link #NOT_EMPTY}。只对实例有意义（频道不回收）。
      */
     private long emptySinceNanos = NOT_EMPTY;
-    /** 排空推进找不到改派目标时只告警一次（恢复改派或改回承载中时清掉）。 */
-    private boolean relocationBlockedWarned;
 
     /** {@link #emptySinceNanos()} 的「不空」取值（单调时钟可以取任意值，所以不用 0 作哨兵）。 */
     static final long NOT_EMPTY = Long.MIN_VALUE;
@@ -153,7 +156,6 @@ public final class Scene {
         this.draining = false;
         this.drainCause = DrainCause.NONE;
         this.drainingSinceNanos = 0;
-        relocationBlockedWarned = false;
     }
 
     /** 实例最近一次变空的单调时刻；不空为 {@link #NOT_EMPTY}。 */
@@ -178,19 +180,6 @@ public final class Scene {
         return info.getCreatorsMap().containsKey(playerId);
     }
 
-    /** 第一次找不到改派目标时为 true（之后同一段阻塞期内为 false），用来只告警一次。 */
-    boolean firstRelocationBlocked() {
-        if (relocationBlockedWarned) {
-            return false;
-        }
-        relocationBlockedWarned = true;
-        return true;
-    }
-
-    void relocationUnblocked() {
-        relocationBlockedWarned = false;
-    }
-
     /** 本场景的玩家（只读、按进场顺序）。遍历期间不得进出场景（外推与同步都不会）。 */
     Collection<ScenePlayer> players() {
         return playersView;
@@ -202,12 +191,20 @@ public final class Scene {
         return view.enter(player);
     }
 
+    /** 刚从这里让出归属的人回到原处；{@code stillShowing} 是客户端还显示着他的人，见 {@link ViewIndex#enter(ScenePlayer, Collection)}。 */
+    ViewIndex.Entered add(ScenePlayer player, Collection<ScenePlayer> stillShowing) {
+        players.put(player.playerId(), player);
+        return view.enter(player, stillShowing);
+    }
+
     /** 玩家离开本场景：从视野里彻底清掉。返回离开前看得见它的玩家（51 的收件人）。不在本场景返回空列表。 */
     List<ScenePlayer> remove(ScenePlayer player) {
         if (!players.remove(player.playerId(), player)) {
             return List.of();
         }
-        return view.leave(player);
+        List<ScenePlayer> watchers = view.leave(player);
+        engagements.onEntityDied(player, view, null); // 离场同死亡：立即结束交手；视野关系上一行已清，这里只剩登记
+        return watchers;
     }
 
     /**
@@ -234,6 +231,20 @@ public final class Scene {
     /** 本帧的视野刷新：重判位置变过的玩家（节奏见 {@link ViewIndex}），变化记进 {@code out}。 */
     void refreshViews(ViewChanges out) {
         view.refresh(out);
+    }
+
+    /** 服务器压力给的每人最多显示人数（{@link AoiLoadMonitor#serverCapacity()}）；没变化什么都不做。返回裁掉的条数。 */
+    int applyServerCapacity(int serverCapacity, ViewChanges out) {
+        return view.setEffectiveCapacity(serverCapacity, out);
+    }
+
+    /** 本帧的脱战计时：到时的交手撤销双方关注，变化记进 {@code out}。 */
+    void tickEngagements(long nowMs, ViewChanges out) {
+        engagements.tickDecay(nowMs, view, out);
+    }
+
+    CombatEngagementTracker engagements() {
+        return engagements;
     }
 
     /** 成员关系刷新后立即补齐双向兴趣，容量与距离仍由同一个索引裁决。 */

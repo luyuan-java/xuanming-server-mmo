@@ -200,7 +200,7 @@ class RedissonSpectateStoreIntegrationTest extends SpectateStoreContract {
     // ================================================================ 键的形状
 
     @Test
-    void 抢到的标记_键是带tag的无符号十进制_类型是STRING_值原样_TTL是360秒() {
+    void 抢到的标记_键是带tag的无符号十进制_类型是STRING_值原样_TTL是3780秒() {
         long playerId = fx.pid(1);
         String value = mark(fx.battle(1));
 
@@ -212,7 +212,7 @@ class RedissonSpectateStoreIntegrationTest extends SpectateStoreContract {
         assertThat(fx.type(key)).isEqualTo("string");
         assertThat(redis.<String>getBucket(key, StringCodec.INSTANCE).get()).isEqualTo(value);
         assertThat(value).startsWith(Long.toUnsignedString(fx.battle(1)) + ":");
-        assertThat(fx.pttl(key)).as("PX 360000：刚写完，剩余不超过它、也不会少掉几秒").isBetween(355_000L, 360_000L);
+        assertThat(fx.pttl(key)).as("PX 3780000：刚写完，剩余不超过它、也不会少掉几秒").isBetween(3_775_000L, 3_780_000L);
     }
 
     @Test
@@ -296,7 +296,7 @@ class RedissonSpectateStoreIntegrationTest extends SpectateStoreContract {
 
     /** 移植 {@code TestSpectateRegisterLoadRemoveRoundTrip}（spectate_test.go:127）：登记 → 字段完整、索引含成员且分数 = created_at、TTL = 时限 + 60 s；剔除后两处皆空。 */
     @Test
-    void 登记_读回_剔除往返_落点的字段完整_索引的分数是created_at_落点的TTL是360秒() {
+    void 登记_读回_剔除往返_落点的字段完整_索引的分数是created_at_落点的TTL是3780秒() {
         long battleId = fx.battle(1);
         long createdAt = fx.nowMs() - 1_500;
         BattlePlacement placement = BattlePlacement.newBuilder().setBattleId(battleId).setBattleNodeId(7).setBattleInstanceId("battle-inst-7")
@@ -319,7 +319,7 @@ class RedissonSpectateStoreIntegrationTest extends SpectateStoreContract {
         assertThat(fx.index()).containsOnly(Map.entry(member(battleId), createdAt));
         assertThat(fx.store.list(20, d()).members()).containsExactly(new Scored(member(battleId), createdAt));
         assertThat(fx.store.readPlacements(List.of(battleId), d())).containsOnly(Map.entry(battleId, new Record.Found(placement)));
-        assertThat(fx.pttl(SpectateRedisFixture.placementKey(battleId))).as("落点的 TTL = 战斗时限 300 s + 60 s 余量").isBetween(350_000L, 360_000L);
+        assertThat(fx.pttl(SpectateRedisFixture.placementKey(battleId))).as("落点的 TTL = 单局时长上限 + 180 s").isBetween(3_770_000L, 3_780_000L);
 
         assertThat(fx.store.evict(new Eviction.Dead(battleId, 1), d())).isTrue();
 
@@ -338,13 +338,13 @@ class RedissonSpectateStoreIntegrationTest extends SpectateStoreContract {
         String value = mark(fx.battle(1));
         String key = SpectateRedisFixture.markKey(playerId);
         assertThat(fx.store.acquire(playerId, value, d())).isEqualTo(Acquire.OK);
-        fx.pexpire(key, 100_000); // 当作首轮写下之后已经过去了 260 s
+        fx.pexpire(key, 100_000); // 当作首轮写下之后已经过去了很久
         Map<String, String> afterFirst = fx.dump();
 
         assertThat(fx.store.acquire(playerId, value, d())).as("重发：认得出自己写的值，不误报 BUSY").isEqualTo(Acquire.OK);
 
         assertThat(fx.dump()).isEqualTo(afterFirst);
-        assertThat(fx.pttl(key)).as("重放不是续期：TTL 没有被刷回 360 s").isBetween(1L, 100_000L);
+        assertThat(fx.pttl(key)).as("重放不是续期：TTL 没有被刷回 3780 s").isBetween(1L, 100_000L);
     }
 
     @Test
@@ -767,10 +767,10 @@ class RedissonSpectateStoreIntegrationTest extends SpectateStoreContract {
         Entry entry = fx.store.entry(playerId, d());
 
         assertThat(entry.mark()).isPresent();
-        assertThat(SpectateRules.decodeMark(entry.mark().get())).as("解析不了：调用方当脏值处理").isEmpty();
+        assertThat(LocalObserverOperation.decode(entry.mark().get())).as("解析不了：调用方当脏值处理").isEmpty();
         assertThat(fx.store.acquire(playerId, mark(fx.battle(1)), d())).isEqualTo(Acquire.BUSY);
         assertThat(fx.store.release(playerId, entry.mark().get(), d())).as("解码失真，按值比不上：没删，也没有删错别的").isFalse();
-        assertThat(fx.markTtlMs(playerId)).isBetween(1L, 360_000L);
+        assertThat(fx.markTtlMs(playerId)).isBetween(1L, 3_780_000L);
     }
 
     @Test

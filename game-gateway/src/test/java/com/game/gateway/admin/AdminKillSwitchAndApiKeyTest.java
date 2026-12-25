@@ -127,6 +127,15 @@ class AdminKillSwitchAndApiKeyTest {
                 .isInstanceOf(ResponseStatusException.class)
                 .hasMessageContaining("instance requires node_type");
 
+        // 不占节点号的服务：类型规则照收，单实例规则拒绝（它们不认，收下了也不生效）
+        assertThat(ctrl.put(new AdminKillSwitchController.RuleRequest("MailAdminService/*", "MailNodeService", null, true, "test", 0), req)
+                .key()).isEqualTo("type/MailNodeService/MailAdminService/*");
+        store.rules.clear();
+        assertThatThrownBy(() -> ctrl.put(
+                new AdminKillSwitchController.RuleRequest("*", "MailNodeService", UUID_1, true, "test", 0), req))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("no MailNodeService node");
+
         // 3. 在线 type 与 instance 写入成功并可列举、删除，写坏的值在 list 里标 valid=false
         var v1 = ctrl.put(new AdminKillSwitchController.RuleRequest("ClientPlayerChat/*", "SceneNodeService", null, true, "降级", 14), req);
         assertThat(v1.key()).isEqualTo("type/SceneNodeService/ClientPlayerChat/*");

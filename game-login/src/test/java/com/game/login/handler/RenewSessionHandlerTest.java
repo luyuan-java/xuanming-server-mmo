@@ -59,7 +59,7 @@ class RenewSessionHandlerTest {
         when(devices.admit("u1", "gate-1/100")).thenReturn(LoginDevices.Admission.ADMITTED);
 
         AccountLogin accountLogin = new AccountLogin(mock(LoginAuthenticator.class), mock(PlayerStore.class),
-                mock(LoginTokens.class), devices, new InFlightKeys<>(), aa, false);
+                mock(LoginTokens.class), devices, new InFlightKeys<>(), aa, false, () -> null);
         RenewSessionHandler handler = new RenewSessionHandler(accountLogin, Duration.ofMinutes(30));
 
         SessionContext session = SessionContext.newBuilder()
@@ -87,7 +87,7 @@ class RenewSessionHandlerTest {
         LoginDevices devices = mock(LoginDevices.class);
 
         AccountLogin accountLogin = new AccountLogin(mock(LoginAuthenticator.class), mock(PlayerStore.class),
-                mock(LoginTokens.class), devices, new InFlightKeys<>(), aa, false);
+                mock(LoginTokens.class), devices, new InFlightKeys<>(), aa, false, () -> null);
         RenewSessionHandler handler = new RenewSessionHandler(accountLogin, Duration.ofMinutes(30));
 
         // 已在游戏内（playerId > 0）不再触碰大厅设备名单，仍续期并复核防沉迷截止
@@ -146,7 +146,7 @@ class RenewSessionHandlerTest {
         when(devices.admit("minor2", "gate-1/102")).thenReturn(LoginDevices.Admission.ADMITTED);
 
         AccountLogin accountLogin = new AccountLogin(mock(LoginAuthenticator.class), mock(PlayerStore.class),
-                mock(LoginTokens.class), devices, new InFlightKeys<>(), aa, false);
+                mock(LoginTokens.class), devices, new InFlightKeys<>(), aa, false, () -> null);
         RenewSessionHandler handler = new RenewSessionHandler(accountLogin, Duration.ofMinutes(30));
 
         SessionContext session = SessionContext.newBuilder()

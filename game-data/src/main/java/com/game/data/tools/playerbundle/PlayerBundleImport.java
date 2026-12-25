@@ -2,6 +2,7 @@ package com.game.data.tools.playerbundle;
 
 import com.game.common.GameNamespace;
 import com.game.common.NamespaceDatabaseCheck;
+import com.game.common.sql.AuthorityDataSource;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.namespace.GameNamespaceBinder;
 import java.io.IOException;
@@ -25,7 +26,8 @@ import java.util.function.LongSupplier;
  * <p>用法（缺省只预览，不连任何外部系统；确认写目标后加 {@code --execute}）：
  * <pre>
  * export GAME_NAMESPACE=game
- * export GAME_BUNDLE_IMPORT_JDBC_URL='jdbc:mysql://127.0.0.1:3306/game?user=root&amp;password='
+ * export GAME_BUNDLE_IMPORT_JDBC_URL='jdbc:mysql://127.0.0.1:4000/game'     # 本机 TiDB，不带账号口令
+ * export MMORPG_SQL_REPAIR_USER=root MMORPG_SQL_REPAIR_PASSWORD= MMORPG_SQL_REPAIR_PRINCIPAL='root@%'   # 本机随便一个能写的账号
  * java -cp game-data/target/game-data-0.1.0-SNAPSHOT.jar -Dloader.main=com.game.data.tools.playerbundle.PlayerBundleImport \
  *      org.springframework.boot.loader.launch.PropertiesLauncher --file &lt;导出包&gt; --local-account dev_tester \
  *      [--zone &lt;归属区&gt;] [--name &lt;新名字&gt;] [--replace] [--execute] [--allow-target-host &lt;本地服务名&gt;] \
@@ -37,7 +39,7 @@ import java.util.function.LongSupplier;
  * 名字不与本地别的玩家冲突（{@link LocalPlayerImporter#admit}）。
  *
  * <p>写入分三段（{@link LocalPlayerImporter}）：① 一个事务占位并写入（新 epoch、未释放、永不过期的占位租约 + 玩法数据）；② 删本地同号玩家残留的
- * 位置记录、战斗锁与待结算奖励；③ 确认占位仍是自己的再置为已释放。①之后任一步中断，玩家停在「登录回 2005」，带 {@code --replace} 重跑即可。
+ * 位置记录、战斗锁与待结算奖励；③ 确认占位仍是自己的再置为已释放。①之后任一步中断，玩家停在「进不了游戏」，带 {@code --replace} 重跑即可。
  * 退出码 0 成功（或预览）、1 执行中失败、2 参数 / 包 / 闸门不通过。
  */
 public final class PlayerBundleImport {
@@ -51,13 +53,26 @@ public final class PlayerBundleImport {
                 String redis, int redisDatabase, String expectDatabase, boolean allowUnverifiedTargetIdentity) {
     }
 
+    /** 要写玩家行：走人工修复的入口，锁玩家行的那段代码也只认受管连接。集群里的修复账号没有往玩家表插行的权限。 */
+    private static final PlayerBundleExport.Connections REAL = new PlayerBundleExport.Connections() {
+        @Override
+        public Connection mysql(String url) throws SQLException {
+            return AuthorityDataSource.fromEnvironment(url, System.getenv()).getConnection();
+        }
+
+        @Override
+        public PlayerRedis redis(String address, int database, String password) {
+            return PlayerBundleExport.REAL.redis(address, database, password);
+        }
+    };
+
     private PlayerBundleImport() {
     }
 
     public static void main(String[] args) {
         DriverManager.setLoginTimeout(TIMEOUT_SECONDS);
-        System.exit(run(Arrays.asList(args), System.getenv(), System.getProperties(), System.out, System.err,
-                PlayerBundleExport.REAL, System::currentTimeMillis));
+        System.exit(run(Arrays.asList(args), System.getenv(), System.getProperties(), System.out, System.err, REAL,
+                System::currentTimeMillis));
     }
 
     static int run(List<String> argv, Map<String, String> env, Map<?, ?> systemProperties, PrintStream out, PrintStream err,
@@ -155,7 +170,7 @@ public final class PlayerBundleImport {
                         + " code=" + e.getErrorCode());
                 return 1;
             }
-            out.println("  [OK] 第 1 步：玩家行与玩法数据已写入，归属占位 epoch " + Long.toUnsignedString(epoch) + "（此刻登录会回 2005）");
+            out.println("  [OK] 第 1 步：玩家行与玩法数据已写入，归属占位 epoch " + Long.toUnsignedString(epoch) + "（此刻还进不了游戏）");
             try {
                 long deleted = redis.delete(cleanup);
                 out.println("  [OK] 第 2 步：本地 Redis 删掉 " + deleted + " 把残留键");

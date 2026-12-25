@@ -182,7 +182,7 @@ public final class GuildStartupChecks {
             throw new GuildStoreException(GuildStoreException.Kind.GLOBAL_INSERT_GUARD_MISSING,
                     "原子 upsert 之后哨兵行仍缺失");
         }
-        log.info("已建全局插入守卫哨兵行 guild_player_state(0)");
+        log.info("[guild] created the insert guard row guild_player_state(0)");
     }
 
 }

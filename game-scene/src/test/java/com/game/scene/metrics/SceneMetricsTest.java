@@ -4,6 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.proto.NodeLinkFrame;
+import com.game.proto.TeamFollowStopReason;
+import com.game.scene.inbox.PlayerInboxRuntime.DeferReason;
+import com.game.scene.inbox.PlayerInboxRuntime.HaltReason;
 import com.game.scene.metrics.SceneMetrics.BroadcastKind;
 import com.game.scene.metrics.SceneMetrics.LinkDrop;
 import com.game.scene.metrics.SceneMetrics.MoveResult;
@@ -16,6 +19,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -283,8 +287,99 @@ class SceneMetricsTest {
                     "not_member", "leader_not_on_node", "leader_scene_draining", "is_leader", "stale", "read_error"}) {
                 assertThat(before).contains("game_scene_team_follow_total{result=\"" + result + "\"} 0");
             }
+            for (String labels : new String[] {"event=\"skipped\",reason=\"formation_full\"",
+                    "event=\"recheck\",reason=\"hosting_heartbeat\"", "event=\"recheck\",reason=\"leader_settled\"",
+                    "event=\"intent\",reason=\"client_follow\"", "event=\"intent\",reason=\"client_leave\"",
+                    "event=\"intent\",reason=\"offline_hosting\"", "event=\"placed\",reason=\"fell_behind\"",
+                    "event=\"restarted\",reason=\"none\"", "event=\"await_leader_expired\",reason=\"none\"",
+                    "event=\"dissolved\",reason=\"leader_gone\"", "event=\"detached\",reason=\"left_follow\""}) {
+                assertThat(before).contains("game_scene_team_follow_events_total{" + labels + "} 0");
+            }
+            for (String placement : new String[] {"snap", "walk", "teleport"}) {
+                assertThat(before).contains("game_scene_team_follow_attached_total{placement=\"" + placement + "\"} 0");
+            }
             exported.teamFollow(SceneMetrics.TeamFollowResult.FOLLOWED);
-            assertThat(prometheus.scrape()).contains("game_scene_team_follow_total{result=\"followed\"} 1");
+            exported.teamFollowEvent(SceneMetrics.TeamFollowEvent.RESTARTED);
+            exported.teamFollowDetached(TeamFollowStopReason.TEAM_FOLLOW_STOP_REASON_LEAVING);
+            exported.teamFollowDissolved(TeamFollowStopReason.TEAM_FOLLOW_STOP_REASON_LEADER_GONE);
+            exported.teamFollowAttached(SceneMetrics.TeamFollowPlacement.WALK);
+            assertThat(prometheus.scrape()).contains("game_scene_team_follow_total{result=\"followed\"} 1",
+                    "game_scene_team_follow_events_total{event=\"restarted\",reason=\"none\"} 1",
+                    "game_scene_team_follow_events_total{event=\"detached\",reason=\"leaving\"} 1",
+                    "game_scene_team_follow_events_total{event=\"dissolved\",reason=\"leader_gone\"} 1",
+                    "game_scene_team_follow_attached_total{placement=\"walk\"} 1");
+        } finally {
+            prometheus.close();
+        }
+    }
+
+    @Test
+    void 离线托管指标_启动即注册_导出名() {
+        PrometheusMeterRegistry prometheus = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        try {
+            SceneMetrics exported = new SceneMetrics(prometheus);
+            String before = prometheus.scrape();
+            for (String event : new String[] {"started", "expired", "moved", "move_refused", "move_unknown"}) {
+                assertThat(before).contains("game_scene_hosted_roles_total{event=\"" + event + "\"} 0");
+            }
+            exported.hostedRole(SceneMetrics.HostedRoleEvent.STARTED);
+            assertThat(prometheus.scrape()).contains("game_scene_hosted_roles_total{event=\"started\"} 1");
+        } finally {
+            prometheus.close();
+        }
+    }
+
+    @Test
+    void 收件箱与待寄邮件指标_启动即注册_导出名与标签() {
+        PrometheusMeterRegistry prometheus = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        try {
+            SceneMetrics exported = new SceneMetrics(prometheus);
+            exported.bindInboxConsumer(true, false);
+            String before = prometheus.scrape();
+            for (String event : new String[] {"unknown_type", "replay_mismatch", "ack_anomaly", "battle_duplicate_request", "stale_owner"}) {
+                assertThat(before).contains("game_scene_inbox_events_total{event=\"" + event + "\"} 0");
+            }
+            for (HaltReason reason : HaltReason.values()) {
+                String series = "game_scene_inbox_halted_player_domains{reason=\"" + reason.label() + "\"} 0";
+                assertThat(before.contains(series)).as(series).isEqualTo(reason != HaltReason.NONE);
+            }
+            for (DeferReason reason : DeferReason.values()) {
+                assertThat(before).as("与日志里的 reason= 同名").contains("game_scene_inbox_deferral_starts_total{reason=\"" + reason.label() + "\"} 0");
+            }
+            for (String result : new String[] {"sent", "not_sent", "not_durable", "fetch_inflight", "ack_inflight", "delivered_undecided"}) {
+                assertThat(before).contains("game_scene_inbox_leave_ack_total{result=\"" + result + "\"} 0");
+            }
+            for (String reason : new String[] {"no_sender", "sign_failed", "signature_rejected", "mail_rejected"}) {
+                assertThat(before).contains("game_scene_mail_outbox_stuck_total{reason=\"" + reason + "\"} 0");
+            }
+            assertThat(before).contains("game_scene_inbox_consumer_enabled 1", "game_scene_inbox_registry_broken 0",
+                    "game_scene_inbox_ledger_invalid_players 0");
+
+            exported.inboxHaltedPlayerDomains(Map.of(HaltReason.VERSION_SKEW, 2));
+            exported.mailOutboxStuck(SceneMetrics.MailOutboxStuck.NO_SENDER);
+            String after = prometheus.scrape();
+            assertThat(after).contains("game_scene_inbox_halted_player_domains{reason=\"version_skew\"} 2",
+                    "game_scene_mail_outbox_stuck_total{reason=\"no_sender\"} 1");
+            exported.inboxHaltedPlayerDomains(Map.of());
+            assertThat(prometheus.scrape()).as("推的是绝对值").contains("game_scene_inbox_halted_player_domains{reason=\"version_skew\"} 0");
+            assertThat(labelNames(after, "game_scene_inbox_")).as("不带玩家号").containsOnly("event", "reason", "result");
+            assertThat(labelNames(after, "game_scene_mail_")).containsOnly("reason");
+        } finally {
+            prometheus.close();
+        }
+    }
+
+    @Test
+    void AOI压力指标_启动即注册_导出名() {
+        PrometheusMeterRegistry prometheus = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        try {
+            SceneMetrics exported = new SceneMetrics(prometheus);
+            assertThat(prometheus.scrape()).contains("game_scene_aoi_load_step_utilization_percent 0",
+                    "game_scene_aoi_load_pressure_percent 0", "game_scene_aoi_load_trimmed_entries_total 0");
+            exported.aoiLoad(87, 90, 12);
+            exported.aoiLoad(60, 30, 0);
+            assertThat(prometheus.scrape()).contains("game_scene_aoi_load_step_utilization_percent 60",
+                    "game_scene_aoi_load_pressure_percent 30", "game_scene_aoi_load_trimmed_entries_total 12");
         } finally {
             prometheus.close();
         }
@@ -332,7 +427,7 @@ class SceneMetricsTest {
             String before = prometheus.scrape();
             assertThat(before).contains("game_scene_channels{state=\"active\"} 0", "game_scene_channels{state=\"draining\"} 0",
                     "game_scene_channel_plan_poll_failures_total 0");
-            for (String result : new String[] {"applied", "rejected", "skipped_lease"}) {
+            for (String result : new String[] {"applied", "rejected", "skipped_lease", "orphan_drained"}) {
                 assertThat(before).contains("game_scene_channel_plan_applies_total{result=\"" + result + "\"} 0");
             }
             for (String result : new String[] {"same_map", "default_world", "blocked", "enter_redirect"}) {
@@ -479,7 +574,7 @@ class SceneMetricsTest {
     /**
      * 回合制战斗在途闸（批次 6.3，scene-battle-spec §9）：{@code game_scene_battle_gate_rejects_total{gate}} 的闸启动即注册（初值 0）、标签只有 gate；
      * 现有指标补的取值也预建：移动 / 组队跟随 / 选目标 / 排空改派的 {@code in_battle}、组队跟随的 {@code battle_lock}。放技能补的是
-     * {@code caster_in_battle} / {@code target_in_battle} 两个取值（按两个不同的回码拆开，没有 {@code in_battle}；审计 OPS-14）。
+     * {@code caster_in_battle}（没有 {@code in_battle}；审计 OPS-14）。
      * 6.3 是八个闸；批次 5.4 加第九个 {@code zone_travel}（226 被战斗在途拒回 3025，码与 63 的 3023 不同，裁决 J4）。
      */
     @Test
@@ -490,7 +585,7 @@ class SceneMetricsTest {
             String before = prometheus.scrape();
             String[] gates = {"enter_scene", "skill", "attribute", "pet", "bag_sort", "asset", "move", "default",
                     "zone_travel", "equipment", "mystery_merchant", "season", "trial_journal", "spirit_shop",
-                    "rewarded_ad", "travel_pass"};
+                    "rewarded_ad", "travel_pass", "jianghu"};
             for (String gate : gates) {
                 assertThat(before).contains("game_scene_battle_gate_rejects_total{gate=\"" + gate + "\"} 0");
             }
@@ -503,8 +598,7 @@ class SceneMetricsTest {
                     "game_scene_team_follow_total{result=\"battle_lock\"} 0",
                     "game_scene_switch_resolves_total{result=\"in_battle\"} 0",
                     "game_scene_channel_relocations_total{result=\"in_battle\"} 0",
-                    "game_scene_skill_releases_total{result=\"caster_in_battle\"} 0",
-                    "game_scene_skill_releases_total{result=\"target_in_battle\"} 0");
+                    "game_scene_skill_releases_total{result=\"caster_in_battle\"} 0");
             assertThat(before).doesNotContain("game_scene_skill_releases_total{result=\"in_battle\"}");
 
             for (SceneMetrics.BattleGate gate : SceneMetrics.BattleGate.values()) {
@@ -517,7 +611,6 @@ class SceneMetricsTest {
             exported.switchResolve(SceneMetrics.SwitchResolve.IN_BATTLE);
             exported.channelRelocation(SceneMetrics.ChannelRelocation.IN_BATTLE);
             exported.skillRelease(SceneMetrics.SkillResult.CASTER_IN_BATTLE);
-            exported.skillRelease(SceneMetrics.SkillResult.TARGET_IN_BATTLE);
 
             String after = prometheus.scrape();
             for (String gate : gates) {
@@ -529,8 +622,7 @@ class SceneMetricsTest {
                     "game_scene_team_follow_total{result=\"battle_lock\"} 1",
                     "game_scene_switch_resolves_total{result=\"in_battle\"} 1",
                     "game_scene_channel_relocations_total{result=\"in_battle\"} 1",
-                    "game_scene_skill_releases_total{result=\"caster_in_battle\"} 1",
-                    "game_scene_skill_releases_total{result=\"target_in_battle\"} 1");
+                    "game_scene_skill_releases_total{result=\"caster_in_battle\"} 1");
             assertThat(labelNames(after, "game_scene_battle_gate")).as("不带 player_id / battle_id / 消息号").containsExactly("gate");
             assertThat(after.lines().filter(line -> line.startsWith("game_scene_battle_gate_rejects_total{")).count())
                     .as("发射不新增时间序列").isEqualTo(gates.length);

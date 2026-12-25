@@ -59,7 +59,7 @@ class LoginNamespaceTest {
             assertThat(ctx.getBean(GameNamespace.class).value()).isEqualTo("game");
             assertThat(ctx.getBean(RedisKeys.class).prefix()).isEqualTo("game:");
             assertThat(String.valueOf(rawYamlUrl(ctx))).contains("/${game.namespace:game}?");
-            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("3306/game?");
+            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("4000/game?");
         }
     }
 
@@ -68,8 +68,8 @@ class LoginNamespaceTest {
         try (ConfigurableApplicationContext ctx = start(Map.of(), "--game.namespace=nstest")) {
             assertThat(ctx.getBean(GameNamespace.class).value()).isEqualTo("nstest");
             assertThat(ctx.getBean(RedisKeys.class).ownerTakeoverTopic()).startsWith("nstest:");
-            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("3306/nstest?").doesNotContain("/game?");
-            assertThat(ctx.getEnvironment().resolvePlaceholders(String.valueOf(rawYamlUrl(ctx)))).contains("3306/nstest?");
+            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("4000/nstest?").doesNotContain("/game?");
+            assertThat(ctx.getEnvironment().resolvePlaceholders(String.valueOf(rawYamlUrl(ctx)))).contains("4000/nstest?");
         }
     }
 
@@ -77,7 +77,7 @@ class LoginNamespaceTest {
     void 环境变量GAME_NAMESPACE_库名与注入的命名空间一致() {
         try (ConfigurableApplicationContext ctx = start(Map.of("GAME_NAMESPACE", "t1"))) {
             assertThat(ctx.getBean(GameNamespace.class).value()).isEqualTo("t1");
-            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("3306/t1?");
+            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("4000/t1?");
         }
     }
 

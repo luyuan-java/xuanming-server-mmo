@@ -4,21 +4,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.common.workshard.WorkShard;
-import com.game.match.global.PoolSegmentPlanner.PassPhase;
 import com.game.match.global.PoolSegmentPlanner.Role;
 import com.game.match.global.PoolSegmentPlanner.Segment;
-import com.game.match.global.PoolSegmentPlanner.TemplateSplitConfig;
+import com.game.match.global.PoolSegmentPlanner.Window;
 import com.game.match.global.PvpTeamMatchPlanner.MatchPlan;
 import com.game.match.global.PvpTeamMatchPlanner.Unit;
+import com.game.match.ranked.PlayModeCatalog.Pool;
 import com.game.match.support.MatchModes;
-import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
-/** 覆盖 2026-11-05 人数档真人 PVP 计分组排（PvpTeamMatchPlanner）与 2026-11-12 全服匹配热池拆分（PoolSegmentPlanner）。 */
+/** 人数档真人对战的计分组排（{@link PvpTeamMatchPlanner}）与全服匹配队列的分段（{@link PoolSegmentPlanner}）。 */
 class PvpTeamAndHotPoolSegmentTest {
 
     @Test
@@ -65,64 +62,73 @@ class PvpTeamAndHotPoolSegmentTest {
         assertThat(PvpTeamMatchPlanner.commitSpreadValid(List.of(high, low), now, bonus, w -> 30_000L)).isTrue();
     }
 
+    private static GlobalMatchProperties split(int crossSeconds, int mergeSeconds, GlobalMatchProperties.SubPool... rows) {
+        return new GlobalMatchProperties(true, false, crossSeconds, 180, 120, "fixture-only-probe-key-00000000000", null, null, null, null,
+                mergeSeconds, List.of(rows));
+    }
+
     @Test
-    void 热池拆分配置越界拒启_段枚举与三阶段选择_多副本HRW分工无重无漏_与角色指标() {
-        // 1. 越界配置拒启
-        assertThatThrownBy(() -> new TemplateSplitConfig(MatchModes.PVP_TEAM, 101, 2, 0, 5))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new TemplateSplitConfig(MatchModes.PVP_TEAM, 101, 2, 65, 5))
-                .isInstanceOf(IllegalArgumentException.class);
-        TemplateSplitConfig badMerge = new TemplateSplitConfig(MatchModes.PVP_TEAM, 101, 2, 4, 30);
-        assertThatThrownBy(() -> badMerge.validateAgainstCrossRegionWait(30))
-                .isInstanceOf(IllegalArgumentException.class);
-
-        // 2. 合法配置：2 个机房 × 4 子池 = 8 LOCAL_PREFERRED + 1 CROSS_REGION + 1 FALLBACK = 10 段
-        TemplateSplitConfig cfg = new TemplateSplitConfig(MatchModes.PVP_TEAM, 101, 2, 4, 10);
-        cfg.validateAgainstCrossRegionWait(30);
-        List<Segment> all = PoolSegmentPlanner.enumerateSegments(cfg, List.of(1, 2));
-        assertThat(all).hasSize(10);
-        assertThat(all.stream().filter(s -> s.role() == Role.LOCAL_PREFERRED)).hasSize(8);
-        assertThat(all.getFirst().sqlSubpoolPredicate("player_id")).isEqualTo("MOD(player_id,4)=0");
-        assertThat(PoolSegmentPlanner.subpoolOf(9L, 4)).isEqualTo(1);
-
-        // 3. 三阶段选择（<10s 本区子池 -> 10..29s 本区合并 -> >=30s 跨机房）
-        assertThat(PoolSegmentPlanner.selectPass(5_000L, cfg, 30)).isEqualTo(PassPhase.LOCAL_SUBPOOL);
-        assertThat(PoolSegmentPlanner.selectPass(10_000L, cfg, 30)).isEqualTo(PassPhase.LOCAL_MERGED);
-        assertThat(PoolSegmentPlanner.selectPass(30_000L, cfg, 30)).isEqualTo(PassPhase.CROSS_REGION);
-
-        // 4. 两副本 HRW 归属无重叠且并集覆齐全部 10 段；canary 不在成员表返回 0 段
-        AtomicLong now = new AtomicLong(1_700_000_000_000L);
-        WorkShard.Membership a = new WorkShard.Membership(30_000L, now::get);
-        a.setSelf("match-1");
-        a.updateMembers(List.of("match-1", "match-2"));
-        WorkShard.Membership b = new WorkShard.Membership(30_000L, now::get);
-        b.setSelf("match-2");
-        b.updateMembers(List.of("match-1", "match-2"));
-        WorkShard.Membership canary = new WorkShard.Membership(30_000L, now::get);
-        canary.setSelf("match-canary");
-        canary.updateMembers(List.of("match-1", "match-2"));
-
-        List<Segment> ownedA = PoolSegmentPlanner.ownedSegments(all, a);
-        List<Segment> ownedB = PoolSegmentPlanner.ownedSegments(all, b);
-        Set<String> keysA = new HashSet<>(ownedA.stream().map(Segment::ownershipKey).toList());
-        Set<String> keysB = new HashSet<>(ownedB.stream().map(Segment::ownershipKey).toList());
-        assertThat(keysA).doesNotContainAnyElementsOf(keysB);
-        Set<String> union = new HashSet<>(keysA);
-        union.addAll(keysB);
-        assertThat(union).hasSize(10);
-        assertThat(PoolSegmentPlanner.ownedSegments(all, canary)).isEmpty();
-
-        // 5. 按角色记负责段数与提交结果（含 claim_stale 正常竞争）
-        SimpleMeterRegistry meters = new SimpleMeterRegistry();
-        try {
-            PoolSegmentPlanner.Metrics segMetrics = new PoolSegmentPlanner.Metrics(meters);
-            segMetrics.recordOwnedSegments(ownedA);
-            segMetrics.recordCommit(Role.LOCAL_PREFERRED, "committed");
-            segMetrics.recordCommit(Role.LOCAL_PREFERRED, "claim_stale");
-            assertThat(meters.get("game.match.pool.segment.commits")
-                    .tag("role", "local_preferred").tag("result", "claim_stale").counter().count()).isEqualTo(1.0);
-        } finally {
-            meters.close();
+    void 子池配置越界拒启_没配的队列不拆() {
+        var parties = new GlobalMatchProperties.SubPool(MatchModes.PVP_TEAM, 5, 4);
+        for (int count : new int[] {0, 65}) {
+            assertThatThrownBy(() -> split(30, 5, new GlobalMatchProperties.SubPool(MatchModes.PVP_TEAM, 5, count))).isInstanceOf(IllegalArgumentException.class);
         }
+        assertThatThrownBy(() -> split(30, 30, parties)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> split(30, 5, parties, parties)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> split(30, 5, new GlobalMatchProperties.SubPool(MatchModes.PVE_SOLO, 1, 2))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(split(30, 5, parties).subPools(new Pool(MatchModes.PVP_TEAM, 5, 6))).isEqualTo(4);
+        assertThat(split(30, 5, parties).subPools(new Pool(MatchModes.ONE_V_ONE, 1, 2))).isEqualTo(1);
+    }
+
+    @Test
+    void 一条队列按机房分段再加跨机房一段_拆了子池的各管还没等满合并时长的() {
+        Pool solo = new Pool(MatchModes.PVE_SOLO, 1, 1);
+        Pool duel = new Pool(MatchModes.ONE_V_ONE, 1, 2);
+        assertThat(PoolSegmentPlanner.segments(List.of(solo, duel), List.of(2, 1, 2, 0), pool -> 1)).extracting(Segment::key)
+                .containsExactly("pool:4:1:1", "pool:3:1:2:region:1", "pool:3:1:2:region:2", "pool:3:1:2:cross");
+
+        List<Segment> split = PoolSegmentPlanner.segments(List.of(duel), List.of(1), pool -> 2);
+        assertThat(split).extracting(Segment::role).containsExactly(Role.REGION, Role.SUB, Role.SUB, Role.CROSS);
+        assertThat(split).extracting(segment -> segment.window(100_000, 5_000, 30_000))
+                .containsExactly(new Window(0, 95_000), new Window(95_000, 0), new Window(95_000, 0), new Window(0, 70_000));
+        assertThat(split.getFirst().window(5_000, 5_000, 30_000)).as("还没有人等满合并时长").isNull();
+        assertThat(split.getLast().window(30_000, 5_000, 30_000)).as("还没有人等满跨机房时长").isNull();
+        assertThat(PoolSegmentPlanner.segments(List.of(duel), List.of(1), pool -> 1).getFirst().window(100_000, 5_000, 30_000)).isEqualTo(new Window(0, 0));
+    }
+
+    @Test
+    void 两个副本分完全部段不重不漏_不在成员表的一段都不做_成员表为空时单副本全做() {
+        List<Segment> segments = PoolSegmentPlanner.segments(List.of(new Pool(MatchModes.PVP_TEAM, 5, 6), new Pool(MatchModes.PVE_TEAM, 1, 5)),
+                List.of(1, 2, 3), pool -> 4);
+        List<String> members = List.of("match-1", "match-2");
+        List<List<Segment>> owned = List.of("match-1", "match-2", "match-canary").stream()
+                .map(self -> segments.stream().filter(segment -> membership(self, members).owns(segment.key())).toList()).toList();
+        assertThat(owned.get(0)).isNotEmpty().doesNotContainAnyElementsOf(owned.get(1));
+        assertThat(owned.get(1)).isNotEmpty();
+        assertThat(owned.get(0).size() + owned.get(1).size()).isEqualTo(segments.size());
+        assertThat(owned.get(2)).isEmpty();
+        assertThat(segments).allMatch(segment -> membership("match-1", List.of()).owns(segment.key()));
+    }
+
+    private static WorkShard.Membership membership(String self, List<String> members) {
+        WorkShard.Membership membership = new WorkShard.Membership(30_000L, () -> 1_700_000_000_000L);
+        membership.setSelf(self);
+        membership.updateMembers(members);
+        return membership;
+    }
+
+    @Test
+    void 读预算用完下一轮从停下的那一段接着读_后面的队列不会一直挨饿() {
+        List<Segment> segments = PoolSegmentPlanner.segments(List.of(new Pool(MatchModes.ONE_V_ONE, 1, 2)), List.of(1, 2, 3, 4), pool -> 1);
+        PoolSegmentPlanner.Rotation rotation = new PoolSegmentPlanner.Rotation();
+        List<Segment> read = new ArrayList<>();
+        assertThat(rotation.each(segments, () -> read.size() >= 2, read::add)).isEqualTo(1);
+        assertThat(read).containsExactly(segments.get(0), segments.get(1));
+        read.clear();
+        rotation.each(segments, () -> read.size() >= 2, read::add);
+        assertThat(read).as("上一轮读到一半的那段重读").containsExactly(segments.get(1), segments.get(2));
+        read.clear();
+        assertThat(rotation.each(segments, () -> false, read::add)).isEqualTo(segments.size());
+        assertThat(read).containsExactly(segments.get(2), segments.get(3), segments.get(4), segments.get(0), segments.get(1));
     }
 }

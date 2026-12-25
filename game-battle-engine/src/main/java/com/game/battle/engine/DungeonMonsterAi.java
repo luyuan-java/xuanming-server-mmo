@@ -28,8 +28,8 @@ import java.util.Set;
  * <ol>
  *   <li>Boss 宏观阶段（{@link Hfsm}）：{@code ROOT -> COMBAT -> { OPENING / ENRAGE / DESPERATE }} 与 {@code DEAD}；
  *       阶段切换走 LCA，共享父态 {@code COMBAT} 不重复退出重入。</li>
- *   <li>战术行为树（{@link BehaviorTree}）：全进程共享一份不可变拓扑 {@link TreeDef}，每只怪仅持轻量 {@link BehaviorTree.State}
- *       （冷却按回合号确定性判定）。</li>
+ *   <li>战术行为树（{@link BehaviorTree}）：全进程共享一份不可变拓扑 {@link TreeDef}，每只怪仅持自己的
+ *       {@link BehaviorTree.Blackboard}（冷却按回合号确定性判定）。</li>
  *   <li>类玩家效用打分（{@link LinearModel} + 拟人修正）：叠加性格画像、短期记忆反套路（后台奶妈/连防龟缩/主核输出）、
  *       小队协同黑板、集火黏性、防技能机械复读、Top-2 确定性微扰动（零消耗战斗主 RNG）与慢脑限幅指令。</li>
  * </ol>
@@ -354,30 +354,9 @@ public final class DungeonMonsterAi {
             return new Profile(6000, 3000, 2500, 3, List.of(), new LinearModel(new int[FEATURE_COUNT], 0));
         }
 
-        public Profile withMonsterSkillIds(List<Integer> skillIds) {
-            return new Profile(enrageHpPermyriad, desperateHpPermyriad, emergencyDefendHpPermyriad,
-                    defendCooldownRounds, skillIds, utilityModel, archetype, humanImperfectionPermyriad,
-                    healerHateWeight, damageThreatWeight, defendCounterPenalty, focusStickinessBonus,
-                    squadAssistBonus, repeatSkillPenalty, lethalBonus);
-        }
-
-        public Profile withThresholds(int enrageHp, int desperateHp, int emergencyDefendHp, int defendCooldownRounds) {
-            return new Profile(enrageHp, desperateHp, emergencyDefendHp, defendCooldownRounds,
-                    monsterSkillIds, utilityModel, archetype, humanImperfectionPermyriad,
-                    healerHateWeight, damageThreatWeight, defendCounterPenalty, focusStickinessBonus,
-                    squadAssistBonus, repeatSkillPenalty, lethalBonus);
-        }
-
         public Profile withUtilityModel(LinearModel model) {
             return new Profile(enrageHpPermyriad, desperateHpPermyriad, emergencyDefendHpPermyriad,
                     defendCooldownRounds, monsterSkillIds, model, archetype, humanImperfectionPermyriad,
-                    healerHateWeight, damageThreatWeight, defendCounterPenalty, focusStickinessBonus,
-                    squadAssistBonus, repeatSkillPenalty, lethalBonus);
-        }
-
-        public Profile withHumanImperfectionPermyriad(int margin) {
-            return new Profile(enrageHpPermyriad, desperateHpPermyriad, emergencyDefendHpPermyriad,
-                    defendCooldownRounds, monsterSkillIds, utilityModel, archetype, margin,
                     healerHateWeight, damageThreatWeight, defendCounterPenalty, focusStickinessBonus,
                     squadAssistBonus, repeatSkillPenalty, lethalBonus);
         }
@@ -766,7 +745,7 @@ public final class DungeonMonsterAi {
         });
 
         int root = b.reactiveSelector(desperateSurvival, utilityDecision);
-        return b.build(root).orElseThrow();
+        return b.build(root);
     }
 
     private static final class PhaseCtx {
@@ -787,7 +766,7 @@ public final class DungeonMonsterAi {
         private final Profile profile;
         private final PhaseCtx phaseCtx;
         private final Hfsm<PhaseCtx, Integer> phaseHfsm = new Hfsm<>();
-        private final BehaviorTree.State btState = SHARED_TREE.createState();
+        private final BehaviorTree.Blackboard blackboard = new BehaviorTree.Blackboard();
         private long lastFocusTargetId;
         private int focusStickyRounds;
         private int lastSkillId;
@@ -850,7 +829,7 @@ public final class DungeonMonsterAi {
 
             BtCtx btCtx = new BtCtx(input, profile, currentPhase(),
                     lastFocusTargetId, focusStickyRounds, lastSkillId, repeatSkillStreak);
-            if (SHARED_TREE.tick(btCtx, btState) != Status.SUCCESS || btCtx.selectedAction == null) {
+            if (SHARED_TREE.tick(btCtx, blackboard) != Status.SUCCESS || btCtx.selectedAction == null) {
                 return Optional.empty();
             }
             BattleAction chosen = btCtx.selectedAction;

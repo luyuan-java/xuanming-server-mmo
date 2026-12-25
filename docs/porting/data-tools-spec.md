@@ -1,5 +1,10 @@
 # 数据工具（批次 7.4）移植统一规格：一致性巡检、存盘压测与收敛校验、玩家数据导出 / 导入、压测机器人 AI
 
+> **2026-12-24 订正（归属还被持有时进游戏）**：正文里「夺权撞 Held、等不到回 2005、客户端稍后重试」的说法都已作废：login 现在先受理，由 gate 隔 1–2 s 重发接着等，
+> 至多 35 s，进去就是 79 晚到，等不到推 23 {3023}；2005 只剩「同一角色的另一次进游戏在途」与「没问到归属在谁手里预算就用完」。以 `docs/design/architecture.md` §4.1「等归属的进游戏」、§7 第 2 步为准。
+>
+> **2026-12-25 订正（合服围栏）**：正文里「合服围栏期间 `zone.*` 报 NOT_CHECKED」、`game:merge-fence:{zone}` 残留检查都已作废：围栏整个删除，合服只写映射 `zone_merged_into`，见 `docs/design/live-zone-merge.md`。
+>
 > **基线**：mmorpg `D:\work\mmorpg` @ `26ceb70ca`（浅克隆、稀疏检出）。引用写作 `路径:行号`，路径相对 mmorpg 根目录；Java 路径相对本仓库根目录。
 > **Java 侧**：HEAD `aa8b5b5` 加工作区。5.1–5.5、6.1–6.4、7.1、7.2 有的已落地、有的正在实现，它们的规格（`docs/porting/*-spec.md`）按权威设计看待。
 > **行号口径**（评审补）：Java 源码的行号按 2026-10-05 的工作区；`docs/design/architecture.md` 的行号按 HEAD `aa8b5b5`——工作区里它正被并行批次改写（第 42 行起陆续插入，2026-10-05 已漂移 16 行以上），落地时以小节标题为准重新核对。
@@ -112,7 +117,7 @@
 | **7.4a** 一致性巡检 | 框架（运行器、单飞、报告、SchemaGuard、zone 集合）、a 组 11 项检查、接口、`tools/ConsistencyCheck.java`、定时、指标 | 无（只读）。可以先于 7.2b |
 | **7.4b** 导出与存盘压测 | b 组 16 项检查；game-scene 新增计数 `game_scene_owner_leases_lost_total`（§2.8 C2 的判据）；`/admin/consistency/players`；导出包与按区列玩家；`tools/PlayerData.java export / zone`；存储层 soak / IT；scene 存储故障注入；`game-robot data-stress`；本机混沌脚本；CI 混沌 job | 7.4a。交出变体依赖 5.2；按区列玩家最好有 7.2b 的 `idx_player_zone`，没有就按主键全扫，并只在 dev 使用 |
 | **7.4c** 导入 | `POST /admin/player-imports`、`insertImportedPlayer`、GM_IMPORT 快照、`TX_GM_IMPORT`、`RestoreComposer`（与回档共用）、robot `player-data` | 7.2b（`AdminOwnership`、作业框架、`RollbackJob` / `RollbackWriter` / `RestoreBuilder`——7.2b 实际交付的类名，data-ops-spec §7.1、§13.1 第 12 条；没有 `RollbackExecutor` 这个类）；`TX_GM_IMPORT` 的取值排在 6.3 的 `TX_BATTLE_REWARD = 1005` 之后（§3.7） |
-| **7.4d** 压测机器人 | `game-robot stress`：档位、动作、`StreamingInbox`、统计行、闸门 | 无，可以最先做 |
+| **7.4d** 压测机器人 | `game-robot stress`：档位、动作、`StreamingInbox`、统计行、闸门。**2026-12-25：先不做**——压力用主仓的 Go 机器人（`robot`，`mode: stress`）打，两次跑的对比用 `tools/local/stress-report.sh`；Go 的 stress 档不走动，压不到视野广播，要压那一段时再做这一批 | 无，可以最先做 |
 | **7.4e** LLM 策略（可选） | `LlmPolicy implements ActionPolicy` | 7.4d |
 
 推荐顺序：7.4d → 7.4a → 7.4b → 7.4e → 7.4c（等 7.2b 落地）。每个子批各自提交、推送、登记 PARITY（AGENTS §5）。
@@ -377,7 +382,7 @@ check id 是固定枚举，同时用作指标标签。「deep」项只在请求�
 | DS6 归属卫生 | settle（calm 缺省 45 s = 30 s 租约 + 15 s；`--chaos tolerate` 时缺省 65 s，大于在线目录 TTL 60 s——gate 被杀后 presence 条目最多再活一个 TTL）内全部登记玩家 `released = 1`，`saved_epoch ≤ owner_epoch`，无 presence，位置记录不存在或是墓碑。Δ`owner_epoch` 落在 `[确认进场数 + 交出数, 确认进场数 + 交出数 + 不确定进场数]` | 严格 | 允许「未释放且租约已过期」（被杀节点的遗留）；**绝不允许**「未释放且租约仍有效」（僵尸） |
 | DS7 崩溃损失有界（I5） | 被杀后重登看到的钻石值 B 满足 `下界 ≤ B ≤ 上界`。下界 = max(最近一次「重登后观测到」的值, 确认时刻早于「断线时刻 − 2 × save-interval − 2 s」的最后一轮)；上界 = 最后一次已发出的加币（含不确定带）。**B > 上界一律失败**（资产多出）。下界取两个周期：周期存盘按槽到期，上一次在途时本周期跳过（`game_scene_periodic_saves_total{result=in_flight}`），最坏晚一个周期落库；若期间 `{result=deferred}`（存储积压推迟）增量 > 0，下界判定记 UNVERIFIED 而不是放宽 | — | 严格；robot 运行时用 `--save-interval` 与服务端对齐，建议 5 s |
 | DS8 不倒退 | 同一玩家后一次登录看到的轮号 ≥ 前一次 | 严格 | 严格（C3 除外，见 §2.8） |
-| DS9 审计一致（基线 I3 的 Java 对应） | 消费积压归零后（抓 game-data 的 `game_data_kafka_consumer_lag` 全部为 0，且两次读数之间 scene 的 `game_scene_audit_records_total{result=acked}` 不再增长；轮询至多 30 s）：TX_GM_GRANT(9) 流水条数落在确认加币次数的不确定带内，最后一行的 after 等于终值；最近一份 LOGOUT 快照的 `owner_epoch == saved_epoch`、内容与已落盘一致（先比 sha256，不等再比两份 `StateJson` 的 JSON 树，见 §8.2 第 10 条）；不存在 PRE_ROLLBACK / PRE_GM_EDIT 快照（排除运维写入的干扰） | `--audit off` 时显式打印「未检查（显式关闭）」；开着却验证不了 → UNVERIFIED，判失败 | **放宽为「不多出」**：条数 ≤ 上界、不存在同一笔加币的重复行；缺行只打印、不判失败。`kill -9` 会丢掉 scene 审计队列与生产者缓冲里还没被确认的记录（停服才会写兜底日志，`architecture.md:199-205`），Redis 停摆时发不出号的记录只进兜底日志（同上），都不在库里 |
+| DS9 审计一致（基线 I3 的 Java 对应） | 消费积压归零后（抓 game-data：先等发件箱最老一行的年龄 `game_player_store_audit_outbox_oldest_age_seconds` 归零，再等 `game_data_kafka_consumer_lag` 全部为 0；轮询至多 30 s）：TX_GM_GRANT(9) 流水条数落在确认加币次数的不确定带内，最后一行的 after 等于终值；最近一份 LOGOUT 快照的 `owner_epoch == saved_epoch`、内容与已落盘一致（先比 sha256，不等再比两份 `StateJson` 的 JSON 树，见 §8.2 第 10 条）；不存在 PRE_ROLLBACK / PRE_GM_EDIT 快照（排除运维写入的干扰） | `--audit off` 时显式打印「未检查（显式关闭）」；开着却验证不了 → UNVERIFIED，判失败 | 最后一行的 after 等于**已落盘**的余额，不存在同一笔加币的重复行；条数只要求 ≤ 上界。2026-12-25 起流水与存档同一事务提交，`kill -9` 丢的改动与丢的流水是同一批，不再出现「改动在、流水不在」；例外是单条超限或发不出号的，只进兜底日志 |
 | DS10 在线存盘生效（可选 `--online-save every:N`） | 第 N 轮在线轮询导出包，截止 `2 × save-interval + 2 s`（理由同 DS7 下界）：`released = 0` 且已落盘钻石等于本轮值。它是 DS7 下界的依据 | 严格 | — |
 
 ### 2.7 分层
@@ -412,7 +417,7 @@ robot 只是客户端，不起停任何进程（`game-robot/README.md:8`）。�
 | C1 | `kill -9` scene，随后重启（两个 scene 节点时幸存节点继续接客） | 本机：`kill -9 $(cat run/pids/game-scene-2.pid)`，与 `stop-slice.sh:8-17` 的强杀同法；CI：`docker compose kill -s KILL game-scene` → `start` | DS3 / DS4 / DS6（无僵尸）/ DS7；最后一次续约后 ≤ 30 s 能重登（先 2005）；与 5.5 `node-loss` 的路由断言互补（`scene-drain-spec.md:1310`） |
 | C2 | `docker compose pause game-scene` 40 s，其间 robot 重登接管，然后 unpause | 仅 CI（Windows 原生进程没有 SIGSTOP）；需要 `--profile two-scenes`，否则接管后无处落地 | fenced ≥ 1，或者 `game_scene_owner_leases_lost_total` ≥ 1（续约发现归属已被夺走而移除实例；现在只有 WARN 日志 `OwnerLeaseRenewer.java:116`，没有指标，本批在 game-scene 加这个无标签计数）；DS2 以新持有者为准；旧进程不能盖掉任何东西 |
 | C3 | MySQL 暂停 10 s（CI：`docker compose pause mysql`；本机变体：停 MySQL 10 s 再起） | CI，`continue-on-error` + annotation | **当前预期失败**：这期间离场的玩家会丢最终写回（PARITY:57 待做）。保留严格判定，标为已知缺口（Q13）；「持续重试直到成功」做完后转为必过 |
-| C4 | Redis 停 20 s | CI；本机可选 | gate 节点号租约续期失败超过 15 s，会关闭全部会话（`scene-drain-spec.md` K9，`GateNode.java:272-283`），各会话经链路让 scene 写回；DS2 严格；scene 恢复后无需重启即可重新接客 |
+| C4 | Redis 停 20 s | CI；本机可选 | gate 节点号租约续期失败超过 15 s，会关闭全部会话（`scene-drain-spec.md` K9，`GateNode.java:272-283`），各会话经链路让 scene 写回；DS2 严格；scene 与各发号服务恢复后无需重启即可继续，只有 gate 要换进程（K8s 按存活探针自动重启，compose 与本机切片手工重启） |
 | C5 | `kill -9` gate | 本机 + CI | 链路断开时 scene 写回；DS2 严格 |
 | C6 | `kill -9` login，时机在 EnterGame 期间 | CI；本机可选 | `abandonEnter` 或租约过期后，30 s 内无僵尸（DS6） |
 
@@ -695,7 +700,7 @@ currency-crash-window（`inventory/tools.md:470-480`，基线 `tools/scripts/cur
 | 形态 | 什么时候用 | 先例 | 本批用在 |
 |---|---|---|---|
 | `tools/*.java`（JDK 21 单文件） | 只用 JDK（HttpClient、MessageDigest），不碰库、Redis 和生成类；作为运维接口的薄客户端，负责退出码、轮询作业、落文件 | `tools/GmShutdown.java`、`tools/TestReport.java` | `ConsistencyCheck.java`、`PlayerData.java` |
-| 模块内 CLI（PropertiesLauncher） | 必须直连库或读本机文件，而且目标服务可能没在跑 | `game-data/.../tools/AuditFallbackReplay.java` | **本批不新增** |
+| 模块内 CLI（PropertiesLauncher） | 必须直连库或读本机文件，而且目标服务可能没在跑 | `game-data/.../tools/playerbundle/PlayerBundleExport.java` | **本批不新增** |
 | game-data `/admin/**` | 读写生产数据：令牌 + 操作人 + `game.audit.admin` + 低基数指标；写操作再加 `ops.enabled`、`Idempotency-Key`、作业框架 | `architecture.md:219-222`；data-ops-spec §7.4、§7.6 | 巡检、导出、按区列玩家、导入 |
 | game-robot 子命令 | 只做客户端协议加读运维接口，不起停进程，退出码即结论 | 现有 24 个场景（工作区 `RobotOptions.java:70-78`；5.5 的 `evacuate` 等还没加） | `stress`、`data-stress`、`player-data` |
 | 模块单测 / IT | 不跑起整套进程就能验证的不变量 | `PlayerStoreSqlTest` | `OwnershipFenceSoakTest` 等 |
@@ -952,7 +957,7 @@ java -jar game-robot.jar stress --count 200 --ramp-interval-ms 50 --duration 10m
 11. **多 scene 节点**：robot 必须抓全部节点的指标，否则 DS5 会漏算。
 12. **6.3 `battle_ledger`**：落地时必须并入回档 / 导入的 `assets` 段组，否则战斗结算可以被重放。
 13. **虚拟线程钉住**：旧 `Inbox` 的 `synchronized` + `wait` 在 JDK 21 上会钉住载体线程。stress / data-stress 一律用 `StreamingInbox`。
-14. **世界聊天**：没有推送，但每条都要写 Redis 的 LPUSH + LTRIM（`ChatStore.java:27`），并按发言人限速。chatter 档在大规模下压的是 Redis，不是 gate 下行。
+14. **世界聊天**：每条在库里走一个事务（`JdbcChatStore.send`），按发言人限速、每人冷却 5 秒，提交后经 Redis 主题发给每台 gate 的在线玩家。chatter 档在大规模下压的是库与 gate 下行；发言人要满 5 级，机器人先升级。
 15. **Go 统计行格式**：`elapsed` 与时延必须按 Go Duration 渲染（`1.234s` 而不是 `1234ms`），否则 `stress_summarize.ps1:161` 的正则会对不上。基线自己在时延 ≥ 1 s 时也匹配不上 `(?<max_login>\d+)ms`，Java 照抄这个行为，不擅自修复。
 16. **导出含个人数据**：账号与角色名属于敏感数据。CLI 写文件用 0600；接口只绑本机（`architecture.md:219`）；每次调用写审计日志。生产导出拿到开发环境使用，要按 runbook 的数据处理规定办（Q23）。
 17. **presence 的 zone 是 gate 所在的区**，不是归属区（`friend-spec.md:988`），不能拿来做区过滤。
@@ -1155,7 +1160,7 @@ java -jar game-robot.jar stress --count 200 --ramp-interval-ms 50 --duration 10m
 8. **`insertImportedPlayer`「新增写 SQL 只有一条 INSERT」不对**：它还要插账号；而这两条语句都已存在（`insertAccountIfAbsent`、`insertPlayer`）。改为纯组合、不新增写 SQL；同号判定改为事务内先 `selectById`——靠撞主键判会被 `createPlayer` 当成发号不变量破坏而抛 `IllegalStateException`（`PlayerStore.java:132-147`）。补 `account_full`、建行与写事务分属两个事务时的空号处理、「game-data 也能建 player 行」这条边界扩张要写进 architecture §7。
 9. **§11.3「4 MiB 状态的导出导入往返」与导入上限 1 000 000 字节矛盾**：改为上限内往返一致、4 MiB 能导出但导入回 `bundle_too_large`。
 10. **DS3 在 chaos 下会误报**：被杀后读到的是最近一次在线存盘，可能落在本轮「已移动、未加币」之间。chaos 下允许位置领先钻石一轮。
-11. **DS9 在 chaos 下不可能严格成立**：`kill -9` 丢掉 scene 审计队列与生产者缓冲，Redis 停摆时记录只进兜底日志（`architecture.md:199-205`）。chaos 下改为「不多出」；calm 下明确用 `game_data_kafka_consumer_lag` 判积压归零。
+11. **DS9 在 chaos 下不可能严格成立**：`kill -9` 丢掉 scene 审计队列与生产者缓冲，Redis 停摆时记录只进兜底日志（`architecture.md:199-205`）。chaos 下改为「不多出」（2026-12-25 审计发件箱落地后，改成按已落盘的余额核对，见 DS9 一行）；calm 下明确用 `game_data_kafka_consumer_lag` 判积压归零。
 12. **DS7 下界、DS10 等待只算了一个存盘周期**：在途跳过（`periodic_saves{result=in_flight}`）会再晚一个周期。改为 `2 × save-interval + 2 s`，存储积压推迟（`deferred`）时判 UNVERIFIED 而不是放宽。
 13. **多副本 gauge 会卡在旧值**：只有执行的副本更新 gauge，别的副本永远停在上一次自己执行的结果，`max` 摘不掉旧的 block 告警。改为每个副本每 60 s 按 Redis 里最近一份报告刷新（§1.8、§6、§7、§8.2 第 6 条、T3）。
 14. **调度线程布局会让锁过期**：「`ThreadPoolTaskScheduler` 2 个线程，一个跑检查一个续锁」——调度池并不按任务分线程。改为单线程调度器只做触发 / 续锁 / 刷新，检查在独立的单线程执行器上跑（§1.8、§5.4、T3）。

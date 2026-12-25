@@ -44,7 +44,7 @@ import org.junit.jupiter.api.Test;
  *   <li>第 3 步按锁重建：PREPARING 不推、FIGHTING 推 144 且在 79 / 21 / 47 之后、无锁不重建、复核没命中撤销、锁指向账本里已有的局销账不重建；
  *       挂冻结即停步；锁缺字段时按 §1.2 反推的值进复核（纯函数本身在 {@code FreezeFromLockTest}）；复核回调的守卫（§7.4）——回来时重建的冻结
  *       已被结算摘掉 / 已换成下一局的、玩家已离场 / 已同 epoch 重进 → 丢弃，不推 144、不撤销别人的冻结、不计重建；</li>
- *   <li>第 2 步待结算记录：坏字段只删该字段（锁指向它时不重建）、按 battle_id <b>无符号</b>升序应用、遇延后即停；延后之后锁步骤照做；</li>
+ *   <li>第 2 步待结算记录：坏字段只删该字段（锁指向它时不重建）、按结束时刻升序应用、遇延后即停；延后之后锁步骤照做；</li>
  *   <li>第 1 步读失败 → RETRY，reaper 重读后 READY；恢复就绪之前备战 1006、结算延后，在途闸不受影响；</li>
  *   <li>第 0 步同 epoch 沿用旧冻结（新对象、运行态复位、续期结论照抄；会话变了推 144；同会话 {@code preparedHere} 照抄旧值——旧值为真不推，
  *       旧值为假的 FIGHTING（按锁重建后复核还在途、144 还欠着）沿用时当场推一次，评审 R2-REV-2）；没落盘的账本条目随旧实例内存沿用；
@@ -61,7 +61,7 @@ class BattleRecoveryTest {
     private static final long PLAYER = 1001;
     private static final long X = 7;
     private static final int NODE = BattleFixture.BATTLE_NODE;
-    /** FIGHTING 锁的 TTL：有效期限（战斗期限 + 终局宽限 + 投递余量）的剩余 + 60 s。 */
+    /** FIGHTING 锁的 TTL：续冻上限（战斗期限 + 终局宽限 + 投递余量 + 15 分钟）的剩余 + 60 s。 */
     private static final int FIGHTING_TTL = (int) BattleFixture.FIGHTING_LOCK_TTL_SEC;
     /** 有效期限就是战斗期限的锁（缺备战期限的 PREPARING）的 TTL：战斗期限的剩余 + 60 s。 */
     private static final int BATTLE_DEADLINE_TTL = (int) (BattleFixture.BATTLE_MILLIS / 1000 + 60);
@@ -85,6 +85,10 @@ class BattleRecoveryTest {
     /** 带气血终值的结算（法力给大值 = 夹到满）。 */
     private static BattleSettlementData settlement(long playerId, long battleId, long gold, long health) {
         return BattleFixture.settlement(playerId, battleId, gold).setHealth(health).build();
+    }
+
+    private static BattleSettlementData finished(BattleSettlementData settlement, long finishedAtMs) {
+        return settlement.toBuilder().setFinishedAtMs(finishedAtMs).build();
     }
 
     private ScenePlayer load(PlayerState state) {
@@ -430,8 +434,8 @@ class BattleRecoveryTest {
 
     /**
      * §1.2 的取值规则接进重建流程：锁上只有 {@code b}（没有 s / d / p / n）→ 按战斗态重建，期限按锁的剩余 TTL 反推（现在 + TTL），节点号 0；
-     * 复核（TOUCH）带的是<b>反推出来的</b>值，命中后把它们写回锁上、TTL 续成「反推的期限 + 终局宽限 + 投递余量 + 60 s」（FIGHTING 的有效期限；
-     * 反推本身已经偏保守，再叠一次窗口只会多冻，不会提前解冻）。
+     * 复核（TOUCH）带的是<b>反推出来的</b>值，命中后把它们写回锁上、TTL 续成「反推的期限 + 终局宽限 + 投递余量 + 续冻上限 + 60 s」（FIGHTING 锁的
+     * 口径；反推本身已经偏保守，再叠一次窗口只会多冻，不会提前解冻）。TTL 长到只能是 FIGHTING 锁时怎么反推见 {@link FreezeFromLockTest}。
      */
     @Test
     void 锁缺字段_按战斗态重建_期限按剩余TTL反推_复核把反推的值写回锁上() {
@@ -449,7 +453,7 @@ class BattleRecoveryTest {
         assertThat(freeze.prepareDeadlineMs()).isZero();
         assertThat(freeze.battleNodeId()).isZero();
         Call touch = f.locks.last(Op.TOUCH);
-        long touchTtl = 100 + BattleFixture.OUTCOME_WINDOW_MILLIS / 1000 + 60;
+        long touchTtl = 100 + (BattleFixture.OUTCOME_WINDOW_MILLIS + BattleFreeze.MAX_FIGHTING_EXTEND_MS) / 1000 + 60;
         assertThat(touch.args()).containsEntry("state", "F").containsEntry("deadline", inferred).containsEntry("prepareDeadline", 0L)
                 .containsEntry("ttl", touchTtl);
         assertThat(touch.lastReply()).isEqualTo(BattleRedis.TOUCH_HIT);
@@ -528,41 +532,41 @@ class BattleRecoveryTest {
     }
 
     /**
-     * 多条记录按 battle_id <b>无符号</b>升序逐个应用（雪花号升序即时间顺序；气血是终值，顺序就是语义）。高位为 1 的 id 有符号看是负数，
-     * 按有符号排会被排到最前、气血终值就错了。
+     * 多条记录按<b>结束时刻</b>升序逐个应用（气血是终值，顺序就是语义）。battle_id 是打散过的号，大小不代表先后，这里最早结束的是 9 号；
+     * 时刻相同才按号的<b>无符号</b>升序定次序（高位为 1 的 id 有符号看是负数，按有符号排会排到前面）。
      */
     @Test
-    void 多条记录按battle_id无符号升序应用_气血取最后一局的终值() {
+    void 多条记录按结束时刻升序应用_气血取最后一局的终值() {
         long huge = 0x8000_0000_0000_0005L;
-        // Redis 里的字段次序与 battle_id 无关
-        f.store(settlement(PLAYER, 9, 100, 300));
-        f.store(settlement(PLAYER, huge, 1_000, 400));
-        f.store(settlement(PLAYER, 7, 1, 100));
-        f.store(settlement(PLAYER, 8, 10, 200));
+        // Redis 里的字段次序与先后无关
+        f.store(finished(settlement(PLAYER, huge, 1_000, 400), 3_000));
+        f.store(finished(settlement(PLAYER, 7, 1, 100), 2_000));
+        f.store(finished(settlement(PLAYER, 8, 10, 200), 3_000));
+        f.store(finished(settlement(PLAYER, 9, 100, 300), 1_000));
 
         ScenePlayer player = load();
         f.drain();
 
-        assertThat(endedBattles(player)).as("150 的次序 = 应用次序").containsExactly(7L, 8L, 9L, huge);
-        assertThat(f.audit.currencies).extracting(c -> c.correlationId()).containsExactly(7L, 8L, 9L, huge);
-        assertThat(player.attributes().health()).as("最后应用的是 id 最大（无符号）的那一局").isEqualTo(400);
+        assertThat(endedBattles(player)).as("150 的次序 = 应用次序").containsExactly(9L, 7L, 8L, huge);
+        assertThat(f.audit.currencies).extracting(c -> c.correlationId()).containsExactly(9L, 7L, 8L, huge);
+        assertThat(player.attributes().health()).as("最后应用的是最晚结束的那一局").isEqualTo(400);
         assertThat(f.gold(player)).isEqualTo(1_111);
-        assertThat(f.locks.calls(Op.HOLD)).extracting(Call::battleId).containsExactly(7L, 8L, 9L, huge);
+        assertThat(f.locks.calls(Op.HOLD)).extracting(Call::battleId).containsExactly(9L, 7L, 8L, huge);
         assertThat(f.settlementsCounted("login", "applied")).isEqualTo(4);
         assertThat(player.battleLedger().battleIds()).containsExactly(7L, 8L, 9L, huge);
         assertThat(f.locks.count(Op.ACK)).as("都还没落盘").isZero();
         assertThat(player.battle().recovery()).isEqualTo(Recovery.READY);
         assertThat(f.messageIds(player)).as("150 都在进场下行之后").startsWith(ENTER_SCENE, ACTOR_CREATE);
 
-        // 第一笔存盘的快照拍在第 7 局应用之后、其余各局之前：落盘后只销第 7 局，并为其余的再压一笔
+        // 第一笔存盘的快照拍在第 9 局应用之后、其余各局之前：落盘后只销第 9 局，并为其余的再压一笔
         assertThat(f.repo.pendingProgress()).isEqualTo(1);
         f.repo.takeProgress().complete(ProgressResult.SAVED);
         f.drain();
-        assertThat(f.locks.calls(Op.ACK)).extracting(Call::battleId).containsExactly(7L);
+        assertThat(f.locks.calls(Op.ACK)).extracting(Call::battleId).containsExactly(9L);
         assertThat(f.repo.pendingProgress()).isEqualTo(1);
         f.repo.takeProgress().complete(ProgressResult.SAVED);
         f.drain();
-        assertThat(f.locks.calls(Op.ACK)).extracting(Call::battleId).containsExactly(7L, 8L, 9L, huge);
+        assertThat(f.locks.calls(Op.ACK)).extracting(Call::battleId).containsExactly(9L, 7L, 8L, huge);
         assertThat(f.locks.settlementCount(PLAYER)).isZero();
         assertThat(player.battleLedger().size()).isZero();
     }

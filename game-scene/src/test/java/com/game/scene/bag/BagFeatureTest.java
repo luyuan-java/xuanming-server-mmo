@@ -14,6 +14,8 @@ import com.game.proto.BagItemInfo;
 import com.game.proto.BagSlotInfo;
 import com.game.proto.EquipItemRequest;
 import com.game.proto.EquipItemResponse;
+import com.game.proto.ExpandBagCapacityRequest;
+import com.game.proto.ExpandBagCapacityResponse;
 import com.game.proto.GetBagRequest;
 import com.game.proto.GetBagResponse;
 import com.game.proto.GmGrantItemRequest;
@@ -25,8 +27,10 @@ import com.game.proto.UnequipItemRequest;
 import com.game.proto.UnequipItemResponse;
 import com.game.scene.audit.AssetAudit.Reason;
 import com.game.scene.audit.GainAnomalyDetector;
+import com.game.scene.currency.CurrencyService;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.player.BagType;
+import com.game.scene.player.Wallet;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakePlayerRepository;
 import com.game.scene.testing.FakeSceneTables;
@@ -42,6 +46,8 @@ import com.game.scene.world.SceneWorld;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.Vec3;
 import com.game.scene.world.WorldTestAccess;
+import com.game.table.AssetErrorTip;
+import com.game.table.BagErrorTip;
 import com.game.table.ConfigTables;
 import com.google.protobuf.Message;
 import java.nio.file.Files;
@@ -63,6 +69,7 @@ class BagFeatureTest {
     private final RecordingSink sink = new RecordingSink();
     private final FakePlayerRepository repo = new FakePlayerRepository();
     private final RecordingAssetAudit audit = new RecordingAssetAudit();
+    private final CurrencyService currency = new CurrencyService(audit);
     private final AtomicLong guidSeq = new AtomicLong(1L << 60);
     private BagService service;
     private SceneWorld world;
@@ -93,7 +100,7 @@ class BagFeatureTest {
         world = new SceneWorld(sceneTables, Contracts.IDS, sink, repo, new AtomicLong(5000)::incrementAndGet,
                 new ManualClock(), SceneMetrics.noop(), service::initializeOnLoad, PlayerSnapshots.NONE);
         handler = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS, RunMode.DEV,
-                List.of(new BagFeature(service)));
+                List.of(new BagFeature(service, currency)));
         Scene scene = world.createScene(1);
         repo.put(new PlayerData(PLAYER, ownerEpoch, 3, 1, "", 1, 0, Vec3.ORIGIN, state));
         world.onPlayerEnter(LINK, PlayerEnter.newBuilder()
@@ -291,6 +298,41 @@ class BagFeatureTest {
         assertThat(granted.hasBag()).isFalse();
         assertThat(getBag(0).getBag()).as("人物背包不动").isEqualTo(before);
         assertThat(getBag(2).getBag().getItemsList()).as("装备栏仍是空的").isEmpty();
+    }
+
+    @Test
+    void 仓库扩容回包_任何结局都带容量上限_走到报价的结局都带灵石余额() throws Exception {
+        start(null);
+        currency.add(player(), Wallet.DIAMOND, 59, Reason.SYSTEM_GRANT);
+        assertExpand(expand(1, 0, 200, 60), 1005, 0, 0); // 只有仓库能扩，没走到报价：客户端别拿 0 刷余额
+        assertExpand(expand(2, 1, 200, 60), AssetErrorTip.asset_error.kAssetCurrencyInsufficient_VALUE, 200, 59);
+        currency.add(player(), Wallet.DIAMOND, 300, Reason.SYSTEM_GRANT);
+        assertExpand(expand(3, 1, 200, 59), BagErrorTip.bag_error.kBagExpandPriceChanged_VALUE, 200, 359);
+
+        ExpandBagCapacityResponse first = expand(4, 1, 200, 60);
+        assertExpand(first, 0, 220, 299);
+        assertThat(first.getSpentDiamond()).isEqualTo(60);
+        assertThat(first.getBag().getLayout().getCapacity()).isEqualTo(220);
+        for (int i = 1; i <= 4; i++) {
+            assertExpand(expand(4 + i, 1, 200 + 20 * i, 60), 0, 220 + 20 * i, 299 - 60 * i);
+        }
+        ExpandBagCapacityResponse replay = expand(4, 1, 200, 60);
+        assertExpand(replay, 0, 220, 59);
+        assertThat(replay.getReplayed()).isTrue();
+        assertExpand(expand(9, 1, 300, 60), BagErrorTip.bag_error.kBagExpandMaxReached_VALUE, 300, 59);
+    }
+
+    private static void assertExpand(ExpandBagCapacityResponse response, int tip, int capacity, long diamond) {
+        assertThat(response.getErrorMessage().getId()).isEqualTo(tip);
+        assertThat(response.getMaxCapacity()).isEqualTo(300);
+        assertThat(response.getNewCapacity()).isEqualTo(capacity);
+        assertThat(response.getDiamondBalance()).isEqualTo(diamond);
+    }
+
+    private ExpandBagCapacityResponse expand(long requestId, int bagType, int capacity, int price) throws Exception {
+        return ExpandBagCapacityResponse.parseFrom(call("ExpandBagCapacity", ExpandBagCapacityRequest.newBuilder()
+                .setClientRequestId(requestId).setBagType(bagType).setExpectedCapacity(capacity)
+                .setExpectedPriceDiamond(price).build()).getSerializedMessage());
     }
 
     @Test

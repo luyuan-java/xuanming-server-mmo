@@ -4,6 +4,7 @@ import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
 import com.game.match.dispatch.MatchMethodHandler;
 import com.game.match.dispatch.MatchMethods;
+import com.game.match.ranked.RankedTables;
 import com.game.proto.BattleReplayEnvelope;
 import com.game.proto.RankedMatchContext;
 import com.game.proto.RankedMemberLoadout;
@@ -31,6 +32,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,23 +61,23 @@ public final class TacticalPuzzleService {
 
     @FunctionalInterface
     public interface BattleLauncher {
-        /** 发起单人残局战斗，返回分配的 battle_id（0 表示开战失败）。 */
-        long launch(long playerId, TacticalPuzzleBattleContext puzzleCtx, RankedMatchContext freePresetCtx, String requestId);
+        /**
+         * 开一场单人残局战斗，回 battle_id；同一个请求号只开一局。
+         *
+         * @throws TacticalPuzzleStore.StoreException 玩家自己能处理的拒绝（已在排队、在战斗里、没有合格机房），带 tip；没开起来抛别的异常
+         */
+        long launch(SessionContext actor, UUID request, TacticalPuzzleBattleContext puzzle, RankedMatchContext presets)
+                throws TacticalPuzzleStore.StoreException;
     }
 
-    @FunctionalInterface
-    public interface RankedPresetMetaProvider {
-        RankedPresetMeta current();
-    }
-
-    public record RankedPresetMeta(int ruleVersion, String configFingerprint) {
-    }
+    /** 删一道残局最多用多久，短于派发期限；没删完的作者再点一次接着删。 */
+    private static final long DELETE_BUDGET_MS = 3_000;
 
     private final TacticalPuzzleStore store;
     private final LongSupplier nextId;
     private final TextGuard textGuard;
     private final BattleLauncher launcher;
-    private final RankedPresetMetaProvider presetMetaProvider;
+    private final RankedTables presets;
     /** 作者公开角色名查询（对齐 Go {@code challengePublicName}）；查不到返回空串，由客户端本地化模板兜底。 */
     private java.util.function.BiFunction<Long, Deadline, String> publicNames = (player, deadline) -> "";
 
@@ -84,12 +86,12 @@ public final class TacticalPuzzleService {
             LongSupplier nextId,
             TextGuard textGuard,
             BattleLauncher launcher,
-            RankedPresetMetaProvider presetMetaProvider) {
+            RankedTables presets) {
         this.store = Objects.requireNonNull(store, "store");
         this.nextId = Objects.requireNonNull(nextId, "nextId");
         this.textGuard = textGuard;
         this.launcher = launcher;
-        this.presetMetaProvider = presetMetaProvider != null ? presetMetaProvider : () -> new RankedPresetMeta(1, "");
+        this.presets = Objects.requireNonNull(presets, "presets");
     }
 
     public TacticalPuzzleService withPublicNames(java.util.function.BiFunction<Long, Deadline, String> names) {
@@ -126,7 +128,6 @@ public final class TacticalPuzzleService {
             TacticalPuzzleStore.ListPage page = store.listPuzzles(
                     playerId, req.getTab(), req.getTagFilterMask(), req.getOffset(), req.getLimit());
             return MatchMethodHandler.Reply.body(ListTacticalPuzzlesResponse.newBuilder()
-                    .setErrorMessage(tip(0))
                     .addAllPuzzles(page.items())
                     .setTotalCount(page.totalCount())
                     .setProfile(page.profile())
@@ -146,7 +147,6 @@ public final class TacticalPuzzleService {
         try {
             TacticalPuzzleSummaryView view = store.getPuzzle(playerId, req.getPuzzleId());
             return MatchMethodHandler.Reply.body(GetTacticalPuzzleResponse.newBuilder()
-                    .setErrorMessage(tip(0))
                     .setPuzzle(view)
                     .build());
         } catch (TacticalPuzzleStore.StoreException e) {
@@ -171,7 +171,7 @@ public final class TacticalPuzzleService {
         }
         if (!TacticalPuzzleSpecValidator.isValidTagMask(req.getTagMask())
                 || !req.hasSpec()
-                || !TacticalPuzzleSpecValidator.isValidSpec(req.getSpec())) {
+                || !TacticalPuzzleSpecValidator.isValidSpec(req.getSpec(), presets)) {
             return MatchMethodHandler.Reply.body(SaveTacticalPuzzleDraftResponse.newBuilder().setErrorMessage(tip(ERR_SPEC_INVALID)).build());
         }
         int titleGuard = checkText(playerId, text.title());
@@ -185,12 +185,16 @@ public final class TacticalPuzzleService {
             }
         }
         String authorName = publicName(playerId);
+        long newPuzzleId = req.getPuzzleId() == 0L ? nextId.getAsLong() : 0L;
+        if (req.getPuzzleId() == 0L && newPuzzleId == 0L) {
+            log.error("[tactical_puzzle] no id is available for a new puzzle player={}", Long.toUnsignedString(playerId));
+            return MatchMethodHandler.Reply.body(SaveTacticalPuzzleDraftResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build());
+        }
         try {
             TacticalPuzzleSummaryView saved = store.saveDraft(
                     playerId, authorName, req.getPuzzleId(), text.title(), text.hint(),
-                    req.getTagMask(), req.getSpec(), nextId);
+                    req.getTagMask(), req.getSpec(), newPuzzleId);
             return MatchMethodHandler.Reply.body(SaveTacticalPuzzleDraftResponse.newBuilder()
-                    .setErrorMessage(tip(0))
                     .setPuzzle(saved)
                     .build());
         } catch (TacticalPuzzleStore.StoreException e) {
@@ -209,8 +213,8 @@ public final class TacticalPuzzleService {
             return MatchMethodHandler.Reply.body(DeleteTacticalPuzzleResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build());
         }
         try {
-            store.deletePuzzle(playerId, req.getPuzzleId());
-            return MatchMethodHandler.Reply.body(DeleteTacticalPuzzleResponse.newBuilder().setErrorMessage(tip(0)).build());
+            store.deletePuzzle(playerId, req.getPuzzleId(), Deadline.after(DELETE_BUDGET_MS));
+            return MatchMethodHandler.Reply.body(DeleteTacticalPuzzleResponse.newBuilder().build());
         } catch (TacticalPuzzleStore.StoreException e) {
             return MatchMethodHandler.Reply.body(DeleteTacticalPuzzleResponse.newBuilder().setErrorMessage(tip(e.errorTip())).build());
         } catch (SQLException e) {
@@ -228,12 +232,11 @@ public final class TacticalPuzzleService {
         }
         try {
             TacticalPuzzleBattleContext pctx = store.prepareLaunch(playerId, req.getPuzzleId(), req.getIsAuthorVerify());
-            RankedPresetMeta meta = presetMetaProvider.current();
             RankedMatchContext rankedCtx = RankedMatchContext.newBuilder()
                     .setSeasonId(0)
-                    .setRuleVersion(meta.ruleVersion())
+                    .setRuleVersion(presets.ruleVersion())
                     .setTeamSize(1)
-                    .setConfigFingerprint(meta.configFingerprint() == null ? "" : meta.configFingerprint())
+                    .setConfigFingerprint(presets.configFingerprint())
                     .addMembers(RankedMemberLoadout.newBuilder()
                             .setPlayerId(playerId)
                             .setPresets(RankedPresetSelection.newBuilder()
@@ -243,12 +246,8 @@ public final class TacticalPuzzleService {
                             .build())
                     .setUseFreePreset(true)
                     .build();
-            long battleId = launcher.launch(playerId, pctx, rankedCtx, req.getRequestId());
-            if (battleId == 0L) {
-                return MatchMethodHandler.Reply.body(StartTacticalPuzzleBattleResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build());
-            }
+            long battleId = launcher.launch(session, requestId(req.getRequestId()), pctx, rankedCtx);
             return MatchMethodHandler.Reply.body(StartTacticalPuzzleBattleResponse.newBuilder()
-                    .setErrorMessage(tip(0))
                     .setBattleId(battleId)
                     .setSpecRevision(pctx.getSpecRevision())
                     .build());
@@ -270,7 +269,6 @@ public final class TacticalPuzzleService {
         try {
             TacticalPuzzleStore.LikeResult res = store.likePuzzle(playerId, req.getPuzzleId());
             return MatchMethodHandler.Reply.body(LikeTacticalPuzzleResponse.newBuilder()
-                    .setErrorMessage(tip(0))
                     .setLikeCount(res.likeCount())
                     .setSelfLiked(res.selfLiked())
                     .build());
@@ -292,7 +290,6 @@ public final class TacticalPuzzleService {
         try {
             BattleReplayEnvelope replay = store.getSolutionReplay(playerId, req.getPuzzleId());
             return MatchMethodHandler.Reply.body(GetTacticalPuzzleSolutionReplayResponse.newBuilder()
-                    .setErrorMessage(tip(0))
                     .setReplay(replay)
                     .build());
         } catch (TacticalPuzzleStore.StoreException e) {
@@ -325,6 +322,15 @@ public final class TacticalPuzzleService {
         } catch (RuntimeException unavailable) {
             log.debug("[tactical_puzzle] 作者公开角色名暂缺 player={}", Long.toUnsignedString(playerId));
             return "";
+        }
+    }
+
+    /** 客户端的请求号；不是 UUID 就当成一次新请求。 */
+    private static UUID requestId(String raw) {
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException notUuid) {
+            return UUID.randomUUID();
         }
     }
 

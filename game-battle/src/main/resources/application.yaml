@@ -40,6 +40,14 @@ server:
       min-spare: 1
 
 management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        # logicLoop：逻辑线程 30 秒没跑完一拍就当卡死，由 K8s 重启
+        liveness:
+          include: livenessState,logicLoop
   endpoints:
     web:
       exposure:
@@ -89,11 +97,19 @@ game:
     rpc-max-inflight: 256
     # 停机时等正在优雅关闭的直连排空的上限（之后强关剩余连接）。
     shutdown-flush-timeout: 1s
+    # 收到停机信号后先等在打的房间打完，最多等这么久；0 = 不等，当场作废。集群里给 300s，宽限期跟着放长（deploy/helm）
+    planned-drain-budget: ${GAME_BATTLE_PLANNED_DRAIN_BUDGET:0s}
     # battle → scene 的 SceneBattleService 调用超时（确认 / 结算投递）。必须大于 scene 侧一条 Redis 脚本的最坏耗时
     # （(retry-attempts + 1) × timeout-ms + retry-attempts × retry-delay-ms，缺省 4.2 s），否则拒启（scene-battle-spec §8、§10.4）。
     scene-rpc-timeout: 5s
     # 停机时等在途的结算落库与首投回来的上限（之后丢弃内存名单，记录留在 Redis 由 scene 兜底）；0 = 不等。
     outbox-drain-timeout: 3s
+    # PVE 奖励档（JSON，契约 BattleRewardConfig；字段与校验见 battle-engine-spec §6.5）。留空用 jar 内的 battle_rewards.json，填路径就读
+    # 那个文件；读不到、JSON 不合法、币种或道具不存在都拒启。只在启动时读一次，改了要重启。
+    reward-config-path: ${BATTLE_REWARD_CONFIG_PATH:}
+    # 故障演练：点名后到那一步让进程立即退出（退出码 86），认的名字只有 crash_before_create_battle_reply。只在 dev / test 生效；
+    # prod 与认不出的名字一律不开、打 ERROR。平时留空，不要写进部署清单。
+    fault-point: ${GAME_BATTLE_FAULT_POINT:}
     # 对局结果 → Kafka（批次 6.4，match-spec §5.4）。topic 名是 game-battle-result-g<topic-generation>，分区数（3）是与 game-match 共同的契约：
     # 启动时核对，不符即拒启（改分区数只能升代次，两个进程一起改）；Kafka 不可达不拒启——启动线程最多等 init-timeout，之后结果事件
     # 写兜底日志 game.battle.result.fallback（一行一条、带完整字节，可回灌），有事件要发时每 30 s 再核对一次。

@@ -5,8 +5,10 @@ import static org.mockito.Mockito.mock;
 
 import com.game.data.DataProperties;
 import com.game.data.metrics.DataMetrics;
+import com.game.data.ops.OrphanPlayerDetacher;
 import com.game.data.query.TransactionLogQueryService;
-import com.game.data.recall.RecallPlanner;
+import com.game.data.recall.RecallJob;
+import com.game.data.recall.RecallService;
 import com.game.data.snapshot.SnapshotAdminService;
 import com.game.data.snapshot.SnapshotDiffService;
 import com.game.data.store.PlayerSnapshotMapper;
@@ -70,8 +72,8 @@ class AdminEndpointSecurityTest {
         }
 
         @Bean
-        RecallPlanner recallPlanner() {
-            return mock(RecallPlanner.class);
+        OrphanPlayerDetacher orphanPlayerDetacher() {
+            return mock(OrphanPlayerDetacher.class);
         }
 
         @Bean
@@ -79,9 +81,11 @@ class AdminEndpointSecurityTest {
             return new Binder(new MapConfigurationPropertySource(Map.of())).bindOrCreate("game.data", DataProperties.class);
         }
 
+        /** 真的受理代码：这里只走到请求体校验，后面的依赖用不到。 */
         @Bean
-        Clock clock() {
-            return Clock.systemUTC();
+        RecallService recallService(DataProperties props) {
+            return new RecallService(null, null, null, new RecallJob.Deps(null, null, null, null,
+                    new DataMetrics(new SimpleMeterRegistry()), null, null), null, props, Clock.systemUTC());
         }
 
         @Bean

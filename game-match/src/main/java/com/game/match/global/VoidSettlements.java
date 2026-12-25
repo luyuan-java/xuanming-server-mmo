@@ -2,22 +2,12 @@ package com.game.match.global;
 
 import com.game.proto.BattleSettlementData;
 import com.game.proto.eBattleOutcome;
-import java.util.Set;
 
 /**
- * 作废战斗结算（{@code BATTLE_OUTCOME_VOID = 4}）的构造方法与七字段白名单校验。
- * 只由 match 的作废决定产出，绝不携带任何奖励、消耗、血蓝终值或活动扩展字段。
+ * 作废战斗结算（{@code BATTLE_OUTCOME_VOID = 4}）只由 match 的作废决定产出，绝不携带任何奖励、消耗、血蓝终值或活动扩展字段；
+ * 「只许出现哪些字段」由收的一方核（game-inbox 登记时、场景入账时）。
  */
 public final class VoidSettlements {
-
-    public static final Set<Integer> ALLOWED_FIELD_NUMBERS = Set.of(
-            BattleSettlementData.BATTLE_ID_FIELD_NUMBER,
-            BattleSettlementData.PLAYER_ID_FIELD_NUMBER,
-            BattleSettlementData.OUTCOME_FIELD_NUMBER,
-            BattleSettlementData.PLAYER_TEAM_INDEX_FIELD_NUMBER,
-            BattleSettlementData.FINISHED_AT_MS_FIELD_NUMBER,
-            BattleSettlementData.MATCH_MODE_FIELD_NUMBER,
-            BattleSettlementData.BATTLE_CONFIG_ID_FIELD_NUMBER);
 
     private VoidSettlements() {
     }
@@ -44,20 +34,5 @@ public final class VoidSettlements {
             builder.setBattleConfigId(battleConfigId);
         }
         return builder.build();
-    }
-
-    /** 按“只许出现哪些字段”判定，严禁逐个列举效果字段。 */
-    public static boolean isValid(BattleSettlementData settlement) {
-        if (settlement == null || settlement.getBattleId() == 0 || settlement.getPlayerId() == 0
-                || settlement.getOutcome() != eBattleOutcome.BATTLE_OUTCOME_VOID
-                || !settlement.getUnknownFields().asMap().isEmpty()) {
-            return false;
-        }
-        for (var fd : settlement.getAllFields().keySet()) {
-            if (!ALLOWED_FIELD_NUMBERS.contains(fd.getNumber())) {
-                return false;
-            }
-        }
-        return true;
     }
 }

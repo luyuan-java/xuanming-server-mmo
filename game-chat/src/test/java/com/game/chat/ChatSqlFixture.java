@@ -108,9 +108,9 @@ final class ChatSqlFixture implements AutoCloseable {
             rootUrl = "jdbc:mysql://" + endpoint + "/";
             user = System.getProperty("game.it.mysql.user", "root");
             password = System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", "");
-            var options=AuthoritySqlFixture.Options.fromEnvironment(rootUrl,user,password,"game_chat",false,List.of(1));
+            var options=AuthoritySqlFixture.Options.fromEnvironment(rootUrl,user,password,"game_chat",false);
             sqlFixture=AuthoritySqlFixture.prepare(options,(connection,principal)->{
-                try(var statement=connection.createStatement()){statement.execute("CREATE TABLE player(player_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,account VARCHAR(191) NOT NULL,owner_revision BIGINT NOT NULL,trade_listing_id BIGINT NOT NULL,zone_id INT NOT NULL)");}
+                try(var statement=connection.createStatement()){for(String ddl:roleTables("BIGINT UNSIGNED"))statement.execute(ddl);}
                 new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(new org.springframework.core.io.ClassPathResource("db/chat-authority.sql")).populate(connection);
             });
             database=sqlFixture.database();var pool=new DruidDataSource();pool.setUrl(sqlFixture.jdbcUrl(parameters()));pool.setUsername(sqlFixture.normalUser());pool.setPassword(sqlFixture.normalPassword());pool.setMaxActive(8);pool.setMaxWait(1000);
@@ -126,9 +126,7 @@ final class ChatSqlFixture implements AutoCloseable {
         ChatRoleAuthority created = null;
         try {
         if(endpoint==null){
-        sql.execute("CREATE TABLE player(player_id " + (endpoint == null ? "DECIMAL(20,0)" : "BIGINT UNSIGNED")
-                + " NOT NULL PRIMARY KEY,account VARCHAR(191) NOT NULL,owner_revision BIGINT NOT NULL,"
-                + "trade_listing_id BIGINT NOT NULL,zone_id INT NOT NULL)");
+        roleTables("DECIMAL(20,0)").forEach(sql::execute);
         install("db/game-route-authority-schema.sql", false);
         install("db/chat-authority.sql", endpoint == null);
         }
@@ -138,7 +136,7 @@ final class ChatSqlFixture implements AutoCloseable {
                 try(var identity=connection.createStatement();var rows=identity.executeQuery("SELECT CURRENT_USER()")){
                     if(!rows.next())throw new java.sql.SQLException("缺H2 schema主体");principal=rows.getString(1);
                 }
-                RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),List.of(1),principal);
+                RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),principal);
             }
         }
         try (var connection = source.getConnection()) {
@@ -158,8 +156,37 @@ final class ChatSqlFixture implements AutoCloseable {
         }
     }
 
+    /** 聊天要读的三张别人的表，只建用得到的列。 */
+    private static List<String> roleTables(String u64) {
+        return List.of("CREATE TABLE player(player_id " + u64 + " NOT NULL PRIMARY KEY,account VARCHAR(191) NOT NULL,owner_revision BIGINT NOT NULL,"
+                        + "trade_listing_id BIGINT NOT NULL,zone_id INT NOT NULL,level INT NOT NULL)",
+                "CREATE TABLE account(account VARCHAR(191) NOT NULL PRIMARY KEY,created_at BIGINT NOT NULL)",
+                "CREATE TABLE player_state(player_id " + u64 + " NOT NULL PRIMARY KEY,data MEDIUMBLOB NOT NULL)");
+    }
+
     void player(long id, String account, long revision) {
-        sql.update("INSERT INTO player VALUES(?,?,?,0,1)", com.game.discovery.sql.AuthorityJdbc.u64(id), account, revision);
+        player(id, account, revision, 1, 1);
+    }
+
+    /** @param createdMs 账号的建号时刻 */
+    void player(long id, String account, long revision, int level, long createdMs) {
+        sql.update("INSERT INTO player(player_id,account,owner_revision,trade_listing_id,zone_id,level) VALUES(?,?,?,0,1,?)",
+                com.game.discovery.sql.AuthorityJdbc.u64(id), account, revision, level);
+        sql.update("INSERT IGNORE INTO account(account,created_at) VALUES(?,?)", account, createdMs);
+    }
+
+    /** 绕过服务直接落一条世界消息，等同于别的副本写的；时刻取 {@code acceptedMs}，不影响时钟。 */
+    void worldRow(long sender, String account, String requestId, String text, long acceptedMs) throws Exception {
+        var said = com.game.proto.chat.ChatMessage.newBuilder().setSenderPlayerId(sender)
+                .setChannel(com.game.proto.chat.ChatChannelType.CHAT_CHANNEL_TYPE_WORLD).setContent(text);
+        byte[] request = com.game.proto.chat.SendChatRequest.newBuilder().setRequestId(requestId).setMessage(said).build().toByteArray();
+        sql.update("INSERT INTO chat_send_authority(player_id,request_id,owner_account,owner_revision,request_digest,request_payload,"
+                        + "message_payload,stream_key,state,accepted_ms,result_tip,accepted_at) VALUES(?,?,?,7,?,?,?,?,1,?,0,?)",
+                com.game.discovery.sql.AuthorityJdbc.u64(sender), requestId.getBytes(StandardCharsets.UTF_8), account.getBytes(StandardCharsets.UTF_8),
+                java.security.MessageDigest.getInstance("SHA-256").digest(request), request,
+                said.setSendTimeMs(acceptedMs).build().toByteArray(),
+                ("world-v3:" + Long.remainderUnsigned(sender, ChatProperties.WORLD_STREAM_SHARDS)).getBytes(StandardCharsets.UTF_8), acceptedMs,
+                java.time.LocalDateTime.ofEpochSecond(acceptedMs / 1000, 0, java.time.ZoneOffset.UTC));
     }
 
     private void install(String resource, boolean h2Unsigned) throws Exception {

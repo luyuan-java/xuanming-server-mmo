@@ -2,6 +2,7 @@ package com.game.scene.audit;
 
 import com.game.scene.world.PlayerSnapshots;
 import java.util.Objects;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
  * 进退场审计快照开关与按 {@code player_id} 稳定抽样策略（L966，对齐 mmorpg {@code audit_snapshot_policy.h}）。
@@ -9,7 +10,8 @@ import java.util.Objects;
  * <p>缺省全开全量（{@link #DEFAULT}：{@code loginEnabled=true, logoutEnabled=true, sampleRatePermille=1000}）。
  * 抽样使用 SplitMix64 终结哈希，同一玩家在同一采样率下稳定命中或不命中，不随重启或时间抖动。
  */
-public record AuditSnapshotPolicy(boolean loginEnabled, boolean logoutEnabled, int sampleRatePermille) {
+public record AuditSnapshotPolicy(@DefaultValue("true") boolean loginEnabled, @DefaultValue("true") boolean logoutEnabled,
+                                  @DefaultValue("1000") int sampleRatePermille) {
 
     public static final int MAX_PERMILLE = 1000;
     public static final AuditSnapshotPolicy DEFAULT = new AuditSnapshotPolicy(true, true, MAX_PERMILLE);

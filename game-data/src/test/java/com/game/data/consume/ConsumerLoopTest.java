@@ -36,7 +36,7 @@ class ConsumerLoopTest {
         final List<Map<TopicPartition, OffsetAndMetadata>> commits = new ArrayList<>();
 
         RecordingConsumer() {
-            super(OffsetResetStrategy.EARLIEST);
+            super(OffsetResetStrategy.NONE); // 同 DataNode 的 auto.offset.reset=none
         }
 
         @Override
@@ -65,10 +65,12 @@ class ConsumerLoopTest {
                 .setToPlayer(1001).setCurrencyDelta(5).setZoneId(1).build().toByteArray();
     }
 
+    /** 分到一个已经提交过位点 0 的分区。 */
     private void assign(ConsumerRecord<String, byte[]>... records) {
         consumer.schedulePollTask(() -> {
-            consumer.rebalance(List.of(TP0));
+            consumer.commitAsync(Map.of(TP0, new OffsetAndMetadata(0)), null);
             consumer.updateBeginningOffsets(Map.of(TP0, 0L));
+            consumer.rebalance(List.of(TP0));
             for (ConsumerRecord<String, byte[]> r : records) {
                 consumer.addRecord(r);
             }
@@ -210,5 +212,53 @@ class ConsumerLoopTest {
         loop.run();
 
         assertThat(lagDuringRetry).containsExactly(6.0);
+    }
+
+    @Test
+    void 从没提交过的组从日志起点读_先把起点提交下去() {
+        ConsumerLoop<TransactionLogRow> loop = loop(List::size);
+        consumer.schedulePollTask(() -> {
+            consumer.updateBeginningOffsets(Map.of(TP0, 40L));
+            consumer.rebalance(List.of(TP0));
+            consumer.addRecord(record(40, tx(11)));
+        });
+        consumer.schedulePollTask(loop::stop);
+
+        loop.run();
+
+        assertThat(consumer.commits).containsExactly(Map.of(TP0, new OffsetAndMetadata(40)), Map.of(TP0, new OffsetAndMetadata(41)));
+        assertThat(outcome("inserted")).isEqualTo(1);
+    }
+
+    @Test
+    void 提交过的位点已不在日志里_只停这个分区_不跳过也不恢复_别的分区照常() {
+        TopicPartition tp1 = new TopicPartition(TOPIC, 1);
+        AtomicInteger attempts = new AtomicInteger();
+        ConsumerLoop<TransactionLogRow> loop = loop(rows -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new RuntimeException("库不可达");
+            }
+            return rows.size();
+        });
+        List<Double> held = new ArrayList<>();
+        consumer.schedulePollTask(() -> {
+            consumer.commitAsync(Map.of(TP0, new OffsetAndMetadata(5), tp1, new OffsetAndMetadata(0)), null);
+            consumer.updateBeginningOffsets(Map.of(TP0, 8L, tp1, 0L));
+            consumer.rebalance(List.of(TP0, tp1));
+            consumer.addRecord(record(8, tx(11)));
+        });
+        consumer.schedulePollTask(() -> {
+            held.add(meters.get("game.data.kafka.consumer.held.partitions").tag("consumer", NAME).gauge().value());
+            consumer.addRecord(new ConsumerRecord<>(TOPIC, 1, 0, "1001", tx(12)));
+        });
+        consumer.schedulePollTask(() -> { });
+        consumer.schedulePollTask(loop::stop);
+
+        loop.run();
+
+        assertThat(held).containsExactly(1.0);
+        assertThat(attempts.get()).as("另一分区退避重试后落库").isEqualTo(2);
+        assertThat(consumer.commits).as("停拉的分区一个位点都不提交").containsExactly(Map.of(tp1, new OffsetAndMetadata(1)));
+        assertThat(consumer.paused()).as("重试结束只恢复没停拉的分区").containsExactly(TP0);
     }
 }

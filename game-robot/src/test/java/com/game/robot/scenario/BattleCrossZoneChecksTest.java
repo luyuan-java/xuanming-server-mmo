@@ -77,8 +77,8 @@ class BattleCrossZoneChecksTest {
     void 排队请求_1V1_配置1_zone_id如实填本侧的区() {
         JoinQueueRequest request = BattleCrossZoneChecks.joinRequest(A, 2);
         assertThat(request.getMode()).isEqualTo(MatchMode.MATCH_MODE_1V1);
-        assertThat(request.getBattleConfigId()).as("同基线 robot 与 Unity 客户端；与 battle-smoke 的 0 分开，两个场景并行也不会互相凑走对手").isEqualTo(1)
-                .isEqualTo(BattleCrossZoneChecks.BATTLE_CONFIG).isNotEqualTo(BattleSmokeScenario.PVP_CONFIG);
+        assertThat(request.getBattleConfigId()).as("同基线 robot 与 Unity 客户端；与 battle-smoke 是同一条队列，两个场景不能并行跑").isEqualTo(1)
+                .isEqualTo(BattleCrossZoneChecks.BATTLE_CONFIG).isEqualTo(BattleSmokeScenario.QUEUE_CONFIG);
         assertThat(request.getZoneId()).isEqualTo(2);
         assertThat(request.getPlayerId()).isEqualTo(A);
         assertThat(request.getMapConfigId()).isZero();

@@ -1,12 +1,15 @@
 package com.game.match.spectate;
 
+import com.game.discovery.workshard.LoopLivenessMeters;
 import com.game.match.MatchProperties;
 import com.game.match.dispatch.MatchMethodHandler;
 import com.game.match.gather.GatherHooks;
 import com.game.match.lifecycle.SweeperControl;
 import com.game.match.metrics.MatchMetrics;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -33,8 +36,8 @@ public class WatchableConfiguration {
     /** V7 擂台直播独立 16 桶高段排位索引（spectate:ranked:active:{srk:0..15}）；Redis 可用时装配。 */
     @Bean
     public RankedSpectateIndex rankedSpectateIndex(
-            org.springframework.beans.factory.ObjectProvider<org.redisson.api.RedissonClient> redis,
-            org.springframework.beans.factory.ObjectProvider<com.game.discovery.RedisKeys> keys) {
+            ObjectProvider<org.redisson.api.RedissonClient> redis,
+            ObjectProvider<com.game.discovery.RedisKeys> keys) {
         var client = redis.getIfAvailable();
         if (client == null) {
             return null;
@@ -46,8 +49,8 @@ public class WatchableConfiguration {
     /** 164 的流程。 */
     @Bean
     public WatchableListService watchableListService(SpectateStore spectateStore, MatchMetrics metrics,
-                                                     org.springframework.beans.factory.ObjectProvider<SpectateTierStore> tiers,
-                                                     org.springframework.beans.factory.ObjectProvider<RankedSpectateIndex> rankedIndex) {
+                                                     ObjectProvider<SpectateTierStore> tiers,
+                                                     ObjectProvider<RankedSpectateIndex> rankedIndex) {
         return new WatchableListService(spectateStore, metrics)
                 .withFeatured(tiers.getIfAvailable())
                 .withRankedIndex(rankedIndex.getIfAvailable());
@@ -59,32 +62,25 @@ public class WatchableConfiguration {
         return new ListWatchableHandler(watchableListService, metrics);
     }
 
-    /** 开局钩子：开局前清退观众、开局后公开。 */
+    /** 开局钩子：开局前清退观众、开局后公开、散场后收掉展示数据。 */
     @Bean
-    public GatherHooks gatherHooks(SpectateStore spectateStore, ObserverDialer observerDialer, MatchMetrics metrics) {
-        return new SpectateGatherHooks(spectateStore, observerDialer, metrics);
+    public GatherHooks gatherHooks(SpectateStore spectateStore, ObserverDialer observerDialer, MatchMetrics metrics,
+                                   ObjectProvider<RankedSpectateIndex> rankedIndex, ObjectProvider<SpectateTierStore> tiers,
+                                   ObjectProvider<SpectateChatHub> chat) {
+        return new SpectateGatherHooks(spectateStore, observerDialer, metrics)
+                .withLobby(rankedIndex.getIfAvailable(), tiers.getIfAvailable(), chat.getIfAvailable());
     }
 
     /** 观战清扫的启停口。只建不起：启停归 {@code MatchLifecycle}。 */
     @Bean(destroyMethod = "stop")
-    public SweeperControl sweeperControl(SpectateStore spectateStore, MatchMetrics metrics, MatchProperties props) {
+    public SweeperControl sweeperControl(SpectateStore spectateStore, MatchMetrics metrics, MatchProperties props,
+                                         ObjectProvider<RankedSpectateIndex> rankedIndex, ObjectProvider<MeterRegistry> meters) {
         log.info("观战清扫间隔={}（由 MatchLifecycle 在 Dubbo 导出之后启动）", props.spectate().sweepInterval());
-        return new SpectateSweeper(spectateStore, metrics, props.spectate().sweepInterval());
-    }
-
-    /** 装配期把可选 16 桶高段排位直播索引挂接到开局钩子与清扫器，保持既有 Bean 签名兼容。 */
-    @Bean
-    public Object wireRankedSpectateIndex(GatherHooks gatherHooks, SweeperControl sweeperControl,
-                                          org.springframework.beans.factory.ObjectProvider<RankedSpectateIndex> rankedIndex) {
-        var idx = rankedIndex.getIfAvailable();
-        if (idx != null) {
-            if (gatherHooks instanceof SpectateGatherHooks hooks) {
-                hooks.withRankedIndex(idx);
-            }
-            if (sweeperControl instanceof SpectateSweeper sweeper) {
-                sweeper.withRankedIndex(idx);
-            }
+        SpectateSweeper sweeper = new SpectateSweeper(spectateStore, metrics, props.spectate().sweepInterval()).withRankedIndex(rankedIndex.getIfAvailable());
+        MeterRegistry registry = meters.getIfAvailable();
+        if (registry != null) {
+            LoopLivenessMeters.bind(registry, sweeper.liveness());
         }
-        return new Object();
+        return sweeper;
     }
 }

@@ -1,6 +1,6 @@
 # Java 版依赖：MySQL / Redis / Kafka（KRaft 单节点）。docs/porting/deploy-ci-spec.md §2.3–§2.4。
 #
-# - 端口只发布到宿主 127.0.0.1，缺省端口 = 各进程 application.yaml 的缺省：起好之后 tools/local/start-slice.sh 一行都不用改。
+# - 端口只发布到宿主 127.0.0.1。Redis、Kafka 的缺省端口与各进程相同，tools/local/start-slice.sh 可以直接用；各服务缺省连 TiDB 4000，这里的 MySQL 只给集成测试用。
 #   开发机上已有本地进程或基线 mmorpg 的 compose 占着 3306 / 6379 / 9092 时，用 GAME_MYSQL_HOST_PORT / GAME_REDIS_HOST_PORT /
 #   GAME_KAFKA_HOST_PORT 改开。
 # - 秘密只从环境变量读（shell 已导出的，或本目录下不入库的 .env，模板见 env.example）；必填写 ${VAR:?}，缺失时 compose
@@ -20,7 +20,7 @@
 # 用法（有 Docker 的机器）：
 #   cp deploy/compose/env.example deploy/compose/.env    # 填值
 #   docker compose -f deploy/compose/infra.yaml up -d --wait
-#   tools/local/start-slice.sh                           # 照常在宿主上起 Java 进程
+#   tools/local/start-slice.sh                           # 在宿主上起 Java 进程（另要一个 TiDB，见它的文件头）
 #   docker compose -f deploy/compose/infra.yaml down     # 保留卷；down -v 连卷一起清
 name: game-java
 
@@ -28,21 +28,19 @@ services:
   mysql:
     image: mysql:8.4.11@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242
     # 服务器缺省字符集 / 排序规则 / 时区与开发机本地 MySQL 的配置相同（集成测试与本机切片都在这套配置上验证过）。
-    # 镜像缺省是 utf8mb4_0900_ai_ci（不区分大小写、NO PAD）。不带 COLLATE 建的库继承服务器缺省：库 <ns>（缺省 game；MYSQL_DATABASE、
-    # 各进程的 createDatabaseIfNotExist）与 game-data / game-player-store 集成测试的临时库都是这样建的，game-data 的建表脚本也不写
+    # 镜像缺省是 utf8mb4_0900_ai_ci（不区分大小写、NO PAD）。不带 COLLATE 建的库继承服务器缺省：MYSQL_DATABASE
+    # 预建的库与 game-data / game-player-store 集成测试的临时库都是这样建的，game-data 的建表脚本也不写
     # COLLATE（带 CHARACTER SET utf8mb4 建库的测试取字符集自己的缺省，不受影响）；db-migrations.md M1 的前提也是「库的排序规则
     # 是 utf8mb4_bin」。以 - 开头的参数由镜像入口接到 mysqld 后面，初始化阶段的临时实例同样生效。
     # lower_case_table_names 保持 Linux 缺省 0（表名区分大小写，与生产 Linux 一致；开发机 Windows 上是 1）
     command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_bin", "--default-time-zone=+00:00"]
     environment:
-      # 各进程与集成测试用 root 连接：createDatabaseIfNotExist、schema init、pbmysql 建表、集成测试建临时库都要 CREATE 权限。
-      # 生产的最小权限账号由批次 7.6 定。
+      # 集成测试用 root 连接：要建临时库与表。整栈连的是 tidb.yaml 的 TiDB，常驻服务只有增删改查权限
       MYSQL_ROOT_PASSWORD: ${GAME_MYSQL_PASSWORD:?需要环境变量 GAME_MYSQL_PASSWORD（见 deploy/compose/env.example）}
-      # 预建库（只在第一次初始化数据目录时生效）：game-team 的 JDBC URL 不带 createDatabaseIfNotExist，冷库上先起它会因库不存在失败。
+      # 预建库（只在第一次初始化数据目录时生效）：没有进程会自己建库。
       # 预建哪个库由独立变量 GAME_MYSQL_INIT_DATABASE 决定，不读部署命名空间 GAME_NAMESPACE：infra 是共用的、不属于任何部署，
-      # 开发者为跑 t1 切片在 shell 里导出的 GAME_NAMESPACE 不该决定 infra 首次初始化建哪个库。没设 = 预建缺省部署的库 game
-      # （缺省部署的 game-team 冷启动不依赖起进程的次序）；只给某个部署用时设成它的 <ns>；写空值（GAME_MYSQL_INIT_DATABASE=）= 什么都不预建
-      #（mysql 镜像自己的语义），各部署的库由各自进程的 createDatabaseIfNotExist（game-login 先于 game-team 起）或 DBA 建。
+      # 开发者为跑 t1 切片在 shell 里导出的 GAME_NAMESPACE 不该决定 infra 首次初始化建哪个库。没设 = 预建缺省部署的库 game；
+      # 只给某个部署用时设成它的 <ns>；写空值（GAME_MYSQL_INIT_DATABASE=）= 什么都不预建（mysql 镜像自己的语义），库由 DBA 建。
       # 写 -game 不写 :-game：只在没设时取 game，设了空值就是「不预建」，不被换成 game
       MYSQL_DATABASE: ${GAME_MYSQL_INIT_DATABASE-game}
     ports:

@@ -16,12 +16,11 @@ import com.game.proto.chat.ChatChannelType;
 import com.game.proto.chat.ChatMessage;
 import com.game.proto.chat.ChatRetractedNotify;
 import com.game.proto.chat.SendChatRequest;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.redisson.api.RFuture;
@@ -31,9 +30,12 @@ import org.redisson.api.RTopic;
 class WorldChatCacheAndPublisherTest {
 
     private static ChatProperties cachedProps(int cacheMs) {
-        return new ChatProperties(512, 20, 200, Duration.ofDays(7), 20, 50,
-                Duration.ofSeconds(60), Duration.ofMillis(3500), List.of(),
+        return new ChatProperties(512, 20, 200, Duration.ofDays(7), 20, 50, Duration.ofMillis(3500), List.of(),
                 0, 0, 0, 0, 0, 0, 0, false, cacheMs);
+    }
+
+    private static JdbcChatStore.SendOutcome send(JdbcChatStore store, SessionContext original, SendChatRequest request) throws Exception {
+        return JdbcChatAuthorityTest.result(JdbcChatAuthorityTest.submit(store, original, request, 3500));
     }
 
     private static SessionContext actor(long playerId, String account) {
@@ -58,25 +60,18 @@ class WorldChatCacheAndPublisherTest {
         try (var f = new ChatSqlFixture(props)) {
             f.player(7, "A", 7);
             f.player(8, "B", 7);
-            JdbcChatStore cachedStore = new JdbcChatStore(f.source, f.authority, props, null, nanos::get);
+            JdbcChatStore cachedStore = new JdbcChatStore(f.source, f.authority, props, nanos::get);
             SessionContext a = actor(7, "A");
 
             // 1. 写入第一条世界消息并首次拉取建立缓存
-            var first = cachedStore.sendDetailed(a, worldReq(7, "w1", "hello-1"), "hello-1", 0, Deadline.after(3500))
-                    .get(5, TimeUnit.SECONDS);
+            var first = send(cachedStore, a, worldReq(7, "w1", "hello-1"));
             assertThat(first.sent().tip()).isZero();
             List<ChatMessage> snap1 = cachedStore.pull(a, 0, 20, Deadline.after(3500)).get(5, TimeUnit.SECONDS);
             assertThat(snap1).extracting(ChatMessage::getContent).containsExactly("hello-1");
 
             // 2. 模拟另一副本直接写库：500ms 内仍命中本副本快照，满 500ms 后重读见新消息
             f.clock.addAndGet(100);
-            SendChatRequest otherReplicaReq = worldReq(8, "w-other", "from-other-replica");
-            byte[] reqBytes = otherReplicaReq.toByteArray();
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(reqBytes);
-            byte[] msgBytes = otherReplicaReq.getMessage().toBuilder().setSendTimeMs(f.clock.get()).build().toByteArray();
-            f.sql.update("INSERT INTO chat_send_authority VALUES(?,?,?,?,?,?,?,?,1,?,0)",
-                    8L, "w-other".getBytes(StandardCharsets.UTF_8), "B".getBytes(StandardCharsets.UTF_8), 7L,
-                    digest, reqBytes, msgBytes, "world:v2".getBytes(StandardCharsets.UTF_8), f.clock.get());
+            f.worldRow(8, "B", "w-other", "from-other-replica", f.clock.get());
 
             nanos.addAndGet(200_000_000L);
             List<ChatMessage> cached = cachedStore.pull(a, 0, 20, Deadline.after(3500)).get(5, TimeUnit.SECONDS);
@@ -90,8 +85,7 @@ class WorldChatCacheAndPublisherTest {
 
             // 3. 本副本发送世界消息：即使未满 500ms 也立刻作废快照
             f.clock.addAndGet(100);
-            var second = cachedStore.sendDetailed(a, worldReq(7, "w2", "local-new"), "local-new", 0, Deadline.after(3500))
-                    .get(5, TimeUnit.SECONDS);
+            var second = send(cachedStore, a, worldReq(7, "w2", "local-new"));
             assertThat(second.sent().tip()).isZero();
             List<ChatMessage> afterLocalSend = cachedStore.pull(a, 0, 20, Deadline.after(3500)).get(5, TimeUnit.SECONDS);
             assertThat(afterLocalSend).extracting(ChatMessage::getContent)
@@ -107,10 +101,36 @@ class WorldChatCacheAndPublisherTest {
 
             // 5. 私聊始终直读，不经过世界快照缓存
             f.clock.addAndGet(100);
-            assertThat(cachedStore.send(a, privateReq(7, 8, "p1", "secret"), Deadline.after(3500))
-                    .get(5, TimeUnit.SECONDS).tip()).isZero();
+            assertThat(send(cachedStore, a, privateReq(7, 8, "p1", "secret")).sent().tip()).isZero();
             List<ChatMessage> priv = cachedStore.pull(a, 8, 20, Deadline.after(3500)).get(5, TimeUnit.SECONDS);
             assertThat(priv).extracting(ChatMessage::getContent).containsExactly("secret");
+        }
+    }
+
+    @Test
+    void 本副本写入之后到来的拉取不并进写入之前就开始的重读() throws Exception {
+        ChatProperties props = cachedProps(500);
+        AtomicReference<Runnable> beforeRead = new AtomicReference<>();
+        AtomicReference<List<ChatMessage>> pulledAfterWrite = new AtomicReference<>();
+        try (var f = new ChatSqlFixture(props)) {
+            f.player(7, "A", 7);
+            SessionContext a = actor(7, "A");
+            // 重读登记成「进行中」之后、真正读库之前，先取一次时钟：在这一刻插进一次发言和另一次拉取
+            JdbcChatStore store = new JdbcChatStore(f.source, f.authority, props, () -> {
+                Runnable hook = beforeRead.getAndSet(null);
+                if (hook != null) {
+                    hook.run();
+                }
+                return 1_000_000_000L;
+            });
+            beforeRead.set(() -> {
+                JdbcChatAuthorityTest.submit(store, a, worldReq(7, "w1", "fresh"), 3500).join();
+                pulledAfterWrite.set(store.pull(a, 0, 20, Deadline.after(2000)).join());
+            });
+
+            store.pull(a, 0, 20, Deadline.after(3500)).get(5, TimeUnit.SECONDS);
+
+            assertThat(pulledAfterWrite.get()).extracting(ChatMessage::getContent).containsExactly("fresh");
         }
     }
 

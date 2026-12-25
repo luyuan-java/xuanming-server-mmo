@@ -250,7 +250,7 @@ public final class PetScenario {
         }
         report.check(fox.getLevel() == 1 && fox.getTotalPoints() == 5 && fox.getRemainingPoints() == 5
                         && dimensionsOk && fox.getGrowth() == aptitudeSum / 4 && fox.getDerived().getMaxHealth() > 0
-                        && fox.getDerived().getHealth() == fox.getDerived().getMaxHealth() && fox.getName().equals("绛铃"),
+                        && fox.getDerived().getHealth() == fox.getDerived().getMaxHealth() && fox.getName().isEmpty(),
                 "绛铃：1 级、总点 5、维度 401–404 属宝宝池、资质在表区间内、成长率 = 资质均值、满血",
                 fox.toString().replace('\n', ' '), REF);
     }

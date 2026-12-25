@@ -29,6 +29,8 @@ public final class LoginMetrics {
     static final String ABANDONED_ENTERS = "game.login.abandoned.enters";
     static final String ENTER_ROUTES = "game.login.enter.routes";
     static final String TICKET_HOLDER_REJECTED = "game.login.ticket.holder.rejected";
+    static final String GATE_MIGRATION_SIGNS = "game.login.gate.migration.signs";
+    static final String HOSTED_HOMINGS = "game.login.hosted.homings";
 
     /** 没有处理器接管的消息号（契约里有但 Java 版未实现、或根本不存在）统一用的方法标签。 */
     public static final String UNROUTED = "unrouted";
@@ -43,9 +45,9 @@ public final class LoginMetrics {
     public enum RequestResult {
         /** 处理器正常应答，应答体里没有 {@code error_message}（含空应答类型的方法）。 */
         OK,
-        /** 业务拒绝：应答体带 {@code error_message}。 */
+        /** 业务拒绝：应答体带 {@code error_message}，码不是 Tip.xlsx 标了 fault 的故障码。 */
         BUSINESS_ERROR,
-        /** 处理器故障（异常 / future 异常完成），转成 1003。 */
+        /** 服务端故障：处理器异常（转成 1003），或应答体带的是故障码（读库失败 2029、建角失败 2060……）。 */
         INTERNAL_ERROR,
         /** 工作队列满，快速回 1003。 */
         OVERLOADED,
@@ -61,7 +63,9 @@ public final class LoginMetrics {
         CLAIMED,
         /** 撞上仍被持有、请持有者让出后在等待窗口内夺到（顶号 / 快速重进）。 */
         WAITED,
-        /** 等待窗口内一直被持有，或分配回来时进游戏的时间预算已用完（没有发起夺权），回 2005。 */
+        /** 还在上一个写者手里：先受理，由 gate 隔一会儿重发；重发的每一轮没夺到也各计一次（scene 死掉后至多持续一份租约）。 */
+        PENDING,
+        /** 没夺到、回 2005：预算用完时还不知道归属在谁手里（分配太慢、夺权事务没赶上截止），或等的时候归属换了手。 */
         TIMEOUT,
         /** 夺权时角色已不存在，回 2011。 */
         NOT_FOUND,
@@ -116,6 +120,38 @@ public final class LoginMetrics {
         INVALID
     }
 
+    /** 替排空中的 gate 签迁移票的结局（{@code game.login.gate.migration.signs{result}}，同 Go {@code login_gate_migration_sign_total}）。 */
+    public enum GateMigrationSign {
+        OK,
+        DISABLED,
+        /** 没配 gate 令牌密钥。 */
+        NO_SECRET,
+        /** 会话上下文缺区、gate 节点号或实例。 */
+        NO_IDENTITY,
+        /** 选角界面的连接还没登录。 */
+        NOT_LOGGED_IN,
+        /** 调用方不是本区一台正在排空的 gate。 */
+        NOT_DRAINING,
+        /** 没有合格的目标 gate（不回落）。 */
+        NO_TARGET,
+        /** 目录或排空标记读不到。 */
+        FAILED
+    }
+
+    /** 一名没有节点负责的离线托管角色，这一轮归位的结局（{@code game.login.hosted.homings{result}}）。 */
+    public enum HostedHoming {
+        /** 目标 scene 受理了落点。 */
+        PLACED,
+        /** 归属还有节点持有，没动他。 */
+        HELD,
+        /** 所在区正在合服、没有可用场景，或目标 scene 没受理；下一轮再试。 */
+        NO_SCENE,
+        /** 归位信息作废（又登录过、过户、注销、月卡或可玩时段快到头），不再归位。 */
+        OUTDATED,
+        /** 依赖故障或落点请求没有回音；下一轮再试。 */
+        ERROR
+    }
+
     private final MeterRegistry registry;
     private final ConcurrentHashMap<RequestKey, Timer> requests = new ConcurrentHashMap<>();
     private final Map<ClaimOutcome, Timer> claims;
@@ -126,6 +162,8 @@ public final class LoginMetrics {
     private final Counter takeoverRequests;
     private final Counter playersCreated;
     private final Counter ticketHolderRejected;
+    private final Map<GateMigrationSign, Counter> gateMigrationSigns;
+    private final Map<HostedHoming, Counter> hostedHomings;
 
     public LoginMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -167,6 +205,20 @@ public final class LoginMetrics {
         this.ticketHolderRejected = Counter.builder(TICKET_HOLDER_REJECTED)
                 .description("EnterGame 因持票者不符回 2011 的次数（连接握手时出示的重定向票据属于别的角色）")
                 .register(registry);
+        this.gateMigrationSigns = new EnumMap<>(GateMigrationSign.class);
+        for (GateMigrationSign result : GateMigrationSign.values()) {
+            gateMigrationSigns.put(result, Counter.builder(GATE_MIGRATION_SIGNS)
+                    .description("Gate drain migration tickets requested by draining gates, by result")
+                    .tag("result", tagValue(result))
+                    .register(registry));
+        }
+        this.hostedHomings = new EnumMap<>(HostedHoming.class);
+        for (HostedHoming result : HostedHoming.values()) {
+            hostedHomings.put(result, Counter.builder(HOSTED_HOMINGS)
+                    .description("Offline hosted roles found without a responsible scene node, by homing result")
+                    .tag("result", tagValue(result))
+                    .register(registry));
+        }
         this.abandoned = new EnumMap<>(AbandonResult.class);
         for (AbandonResult result : AbandonResult.values()) {
             abandoned.put(result, Counter.builder(ABANDONED_ENTERS)
@@ -239,6 +291,14 @@ public final class LoginMetrics {
     /** 持票者不符，回 2011（{@code game.login.ticket.holder.rejected}）。 */
     public void ticketHolderRejected() {
         ticketHolderRejected.increment();
+    }
+
+    public void gateMigrationSigned(GateMigrationSign result) {
+        gateMigrationSigns.get(result).increment();
+    }
+
+    public void hostedHoming(HostedHoming result) {
+        hostedHomings.get(result).increment();
     }
 
     public void playerCreated() {

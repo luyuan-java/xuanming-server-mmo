@@ -2,32 +2,22 @@ package com.game.trade.commerce;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.game.api.asset.AssetOpSignatures;
-import com.game.api.proto.AssetBundle;
-import com.game.api.proto.AssetOpRequest;
-import com.game.api.proto.AssetOpResponse;
-import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
 import com.game.common.workshard.WorkShard;
 import com.game.discovery.asset.ReliableAssetDelivery;
-import com.game.player.store.asset.AssetSeqState;
-import com.game.player.store.asset.PersistedAssetLedger;
 import com.game.player.store.asset.PersistedAssetLedgerReader;
 import com.game.proto.trade.TradeCommerceLeg;
 import com.game.proto.trade.TradeCommerceWorkflow;
 import com.game.proto.trade.TradeRoleIdentity;
-import com.game.trade.store.pb.TradeAssetOpRow;
 import com.game.trade.store.pb.TradeCommerceRow;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -35,7 +25,6 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
@@ -48,17 +37,24 @@ class TradeShardingAndEventWakeTest {
     void nextCheckAtMs对纯等待合同排到截止上限一小时_有在途腿或待子单排三十秒兜底() {
         long now = 1_000_000L;
         // 截止在 20 分钟后 -> 排到截止时刻
-        TradeCommerceRow soon = TradeCommerceRow.newBuilder().setExpiresMs(now + 1_200_000L).build();
+        TradeCommerceRow soon = TradeCommerceRow.newBuilder().setQuantity(5).setExpiresMs(now + 1_200_000L).build();
         assertThat(CommerceEngine.nextCheckAtMs(soon, TradeCommerceWorkflow.newBuilder().setStage("open").build(), now))
                 .isEqualTo(now + 1_200_000L);
         assertThat(CommerceEngine.nextCheckAtMs(soon, TradeCommerceWorkflow.newBuilder().setStage("market_open").build(), now))
                 .isEqualTo(now + 1_200_000L);
+        assertThat(CommerceEngine.nextCheckAtMs(soon.toBuilder().setFilledQuantity(5).build(),
+                TradeCommerceWorkflow.newBuilder().setStage("market_open").build(), now))
+                .as("已全部成交的挂单等的是子单，不是玩家").isEqualTo(now + CommerceEngine.INFLIGHT_FALLBACK_RECHECK_MS);
         assertThat(CommerceEngine.nextCheckAtMs(soon, TradeCommerceWorkflow.newBuilder().setStage("wanted_open").build(), now))
                 .isEqualTo(now + 1_200_000L);
         assertThat(CommerceEngine.nextCheckAtMs(soon, TradeCommerceWorkflow.newBuilder().setStage("lot_open").build(), now))
                 .isEqualTo(now + 1_200_000L);
         assertThat(CommerceEngine.nextCheckAtMs(soon, TradeCommerceWorkflow.newBuilder().setStage("confirm").build(), now))
                 .isEqualTo(now + 1_200_000L);
+
+        assertThat(CommerceEngine.nextCheckAtMs(soon.toBuilder().setExpiresMs(now - 1).build(),
+                TradeCommerceWorkflow.newBuilder().setStage("rmb_open").build(), now))
+                .as("上架中的寄售等的是买家，挂单期限早过了").isEqualTo(now + CommerceEngine.IDLE_RECHECK_MAX_MS);
 
         // 截止在 5 小时后 -> 最远 1 小时复查
         TradeCommerceRow far = TradeCommerceRow.newBuilder().setExpiresMs(now + 18_000_000L).build();
@@ -110,9 +106,21 @@ class TradeShardingAndEventWakeTest {
     }
 
     @Test
-    void 市场成交子单结案后在事务外批量唤醒买卖两张母单() throws Exception {
-        CommerceStore store = mock(CommerceStore.class);
-        long now = 3_000_000L;
+    void 市场成交子单结案后在事务外批量唤醒买卖两张母单_转人工不算收尾() throws Exception {
+        CommerceStore settled = mock(CommerceStore.class);
+        assertThat(advanceFill(settled, CommerceStore.OP_APPLIED).getStatus()).isEqualTo(CommerceRules.SETTLED);
+        verify(settled).wakeMany(argThat(ids -> ids.containsAll(List.of(101L, 102L)) && ids.size() == 2), eq(FILL_NOW), any());
+
+        CommerceStore manual = mock(CommerceStore.class);
+        assertThat(advanceFill(manual, CommerceStore.OP_REJECTED).getStatus()).isEqualTo(CommerceRules.MANUAL);
+        verify(manual, never()).wakeMany(any(), anyLong(), any());
+    }
+
+    private static final long FILL_NOW = 3_000_000L;
+
+    /** 推进一张两条发放腿都有结局的成交子单，回推进后的行。 */
+    private static TradeCommerceRow advanceFill(CommerceStore store, int sellerOutcome) throws Exception {
+        long now = FILL_NOW;
         CommerceEngine engine = new CommerceEngine(store, new AtomicLong(600)::incrementAndGet, POLICY, () -> now);
 
         TradeCommerceWorkflow wf = TradeCommerceWorkflow.newBuilder()
@@ -122,7 +130,7 @@ class TradeShardingAndEventWakeTest {
                 .addLegs(TradeCommerceLeg.newBuilder().setRole("buyer_credit").setPlayerId(2002L).setStream(4)
                         .setOpId(901L).setOutcome(2).build())
                 .addLegs(TradeCommerceLeg.newBuilder().setRole("seller_credit").setPlayerId(2001L).setStream(4)
-                        .setOpId(902L).setOutcome(2).build())
+                        .setOpId(902L).setOutcome(sellerOutcome).build())
                 .build();
         TradeCommerceRow child = TradeCommerceRow.newBuilder()
                 .setCommerceId(888L)
@@ -148,73 +156,31 @@ class TradeShardingAndEventWakeTest {
             return b.setVersion(b.getVersion() + 1).build();
         });
 
-        TradeCommerceRow settled = engine.advance(child, Deadline.after(5000));
-        assertThat(settled.getStatus()).isEqualTo(CommerceRules.SETTLED);
-        verify(store).wakeMany(argThat(ids -> ids.containsAll(List.of(101L, 102L)) && ids.size() == 2), eq(now), any());
+        return engine.advance(child, Deadline.after(5000));
     }
 
     @Test
-    void 多副本分片成员表驱动按片扫描_资产指令终结后在事务提交外唤醒所属合同() throws Exception {
+    void 多副本只扫分给自己的片_合同按片号列_指令与收据按玩家号() throws Exception {
         CommerceStore store = mock(CommerceStore.class);
-        ReliableAssetDelivery delivery = mock(ReliableAssetDelivery.class);
-        PersistedAssetLedgerReader ledger = mock(PersistedAssetLedgerReader.class);
         long now = 4_000_000L;
-        CommerceEngine engine = new CommerceEngine(store, new AtomicLong(700)::incrementAndGet, POLICY, () -> now);
-
-        WorkShard.Membership membership = new WorkShard.Membership(30_000L, () -> now);
+        var membership = new WorkShard.Membership(30_000L, () -> now);
         membership.setSelf("trade-a");
         membership.updateMembers(List.of("trade-a", "trade-b"));
+        CommerceEngine engine = new CommerceEngine(store, new AtomicLong(700)::incrementAndGet, POLICY, () -> now);
 
-        AssetBundle bundle = AssetBundle.newBuilder().build();
-        TradeAssetOpRow op = TradeAssetOpRow.newBuilder()
-                .setOpId(5001L)
-                .setPlayerId(3001L)
-                .setStream(4)
-                .setStreamEpoch(1L)
-                .setSeq(1L)
-                .setStatus(1)
-                .setRefKind(2)
-                .setRefId(9001L)
-                .setPayload(bundle.toByteString())
-                .build();
-
-        when(store.pendingOps(eq(now), eq(50), argThat(f -> !f.isAll() && !f.isNone() && f.sql().startsWith("MOD(player_id,64) IN("))))
-                .thenReturn(List.of(op));
-        when(store.due(eq(now), eq(100), argThat(f -> !f.isAll() && !f.isNone() && f.sql().startsWith("MOD(commerce_id,64) IN("))))
-                .thenReturn(List.of());
-        when(store.ackDue(eq(0L), eq(50), argThat(f -> !f.isAll() && !f.isNone() && f.sql().startsWith("MOD(op_id,64) IN("))))
-                .thenReturn(List.of());
-
-        // 模拟 claim 与 send 两次事务：claim 返回带 leaseToken 的 op，finalize 返回 true
-        Connection txConn = mock(Connection.class);
-        PreparedStatement updateStmt = mock(PreparedStatement.class);
-        when(txConn.prepareStatement(anyString())).thenReturn(updateStmt);
-        when(updateStmt.executeUpdate()).thenReturn(1);
-        when(store.ops(eq(txConn), eq("op_id=? FOR UPDATE"), eq(5001L))).thenReturn(List.of(op));
-        doAnswer(inv -> {
-            CommerceStore.Transaction<?> tx = inv.getArgument(1);
-            return tx.run(txConn);
-        }).when(store).transaction(any(), any());
-
-        when(delivery.deliver(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(
-                ReliableAssetDelivery.Delivery.answered(AssetOpResponse.newBuilder()
-                        .setOutcome(AssetOutcome.ASSET_OUTCOME_APPLIED).build())));
-
-        AssetOpRequest req = CommerceRuntime.request(op);
-        PersistedAssetLedger proof = mock(PersistedAssetLedger.class);
-        when(proof.outcomeOf(4, 1L, 1L)).thenReturn(new PersistedAssetLedger.Outcome(AssetSeqState.APPLIED, false, 0));
-        when(proof.identityMatches(4, 1L, 1L, 5001L, AssetOpSignatures.requestDigest(req))).thenReturn(true);
-        when(proof.receipt(4, 1L, 1L)).thenReturn(null);
-        when(ledger.read(3001L)).thenReturn(new PersistedAssetLedgerReader.Read.Loaded(proof));
-
-        try (var runtime = new CommerceRuntime(engine, delivery, ledger).withShardMembership(membership)) {
+        try (var runtime = new CommerceRuntime(engine, mock(ReliableAssetDelivery.class), mock(PersistedAssetLedgerReader.class))
+                .withShardMembership(membership)) {
             runtime.tick(Deadline.after(10_000));
+            runtime.assetOps().tick();
         }
 
-        verify(store).pendingOps(eq(now), eq(50), argThat(f -> f.sql().startsWith("MOD(player_id,64) IN(")));
-        verify(store).due(eq(now), eq(100), argThat(f -> f.sql().startsWith("MOD(commerce_id,64) IN(")));
-        verify(store).ackDue(eq(0L), eq(50), argThat(f -> f.sql().startsWith("MOD(op_id,64) IN(")));
-        verify(store).wake(eq(9001L), eq(now), any());
+        verify(store).due(eq(now), eq(100), argThat(f -> partOf(f, "work_shard IN(")));
+        verify(store).ackDue(eq(0L), eq(50), argThat(f -> partOf(f, "MOD(player_id,64) IN(")));
+        verify(store).pendingOps(eq(now), eq(TradeAssetOpLoop.BATCH), argThat(f -> partOf(f, "MOD(player_id,64) IN(")));
+    }
+
+    private static boolean partOf(WorkShard.SqlFilter filter, String condition) {
+        return filter.sql().startsWith(condition) && filter.args().size() < WorkShard.SHARDS;
     }
 
     private static Connection mockConnectionForOwners(long sqlNow, List<String> accounts, List<Long> revs) throws Exception {

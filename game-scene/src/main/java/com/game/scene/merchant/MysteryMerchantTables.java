@@ -59,10 +59,6 @@ public final class MysteryMerchantTables {
         return interactRange;
     }
 
-    public MysteryMerchantGoodsTable goods(int goodsId) {
-        return goodsById.get(goodsId);
-    }
-
     public java.util.Collection<MysteryMerchantGoodsTable> allGoods() {
         return goodsById.values();
     }

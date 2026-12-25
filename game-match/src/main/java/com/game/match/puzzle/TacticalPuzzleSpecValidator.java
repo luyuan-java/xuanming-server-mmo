@@ -1,5 +1,6 @@
 package com.game.match.puzzle;
 
+import com.game.match.ranked.RankedTables;
 import com.game.proto.TacticalPuzzleEnemySpec;
 import com.game.proto.TacticalPuzzleSpec;
 
@@ -35,27 +36,6 @@ public final class TacticalPuzzleSpecValidator {
     public static final int MAX_ENEMY_BUFF_KIND = 4;
     public static final int MAX_LEYLINE_ELEMENT = 5;
 
-    public static boolean isAllowedPresetSkill(int charPresetId, int petPresetId, int skillId) {
-        if (skillId == 0) {
-            return true;
-        }
-        boolean inChar = switch (charPresetId) {
-            case 101 -> skillId == 10002 || skillId == 10039 || skillId == 10025 || skillId == 10035;
-            case 102 -> skillId == 10006 || skillId == 10020 || skillId == 10034 || skillId == 10041;
-            case 103 -> skillId == 10010 || skillId == 10033 || skillId == 10040 || skillId == 10026;
-            default -> false;
-        };
-        if (inChar) {
-            return true;
-        }
-        return switch (petPresetId) {
-            case 201 -> skillId == 10002 || skillId == 10018 || skillId == 10016 || skillId == 13005;
-            case 202 -> skillId == 10006 || skillId == 10019 || skillId == 10034 || skillId == 13006;
-            case 203 -> skillId == 10014 || skillId == 10010 || skillId == 11006 || skillId == 11005;
-            default -> false;
-        };
-    }
-
     public static final int MAX_PUZZLES_PER_PLAYER = 10;
     public static final int DEFAULT_LIST_LIMIT = 20;
     public static final int MAX_LIST_LIMIT = 30;
@@ -73,13 +53,11 @@ public final class TacticalPuzzleSpecValidator {
     public record NormalizedText(String title, String hint) {
     }
 
-    public record HonorInfo(int tier, String title) {
-    }
-
     private TacticalPuzzleSpecValidator() {
     }
 
-    public static boolean isValidSpec(TacticalPuzzleSpec spec) {
+    /** 题面的全部白名单。禁招（0 = 不禁）只能选所选人宠预设带着的技能，按论剑预设表查，不另抄名单。 */
+    public static boolean isValidSpec(TacticalPuzzleSpec spec, RankedTables presets) {
         if (spec == null) {
             return false;
         }
@@ -119,7 +97,8 @@ public final class TacticalPuzzleSpecValidator {
         if (leylineVal < 0 || leylineVal > MAX_LEYLINE_ELEMENT) {
             return false;
         }
-        if (!isAllowedPresetSkill(charPreset, petPreset, spec.getBannedSkillId())) {
+        int banned = spec.getBannedSkillId();
+        if (banned != 0 && !presets.presetCarriesSkill(charPreset, banned) && !presets.presetCarriesSkill(petPreset, banned)) {
             return false;
         }
         int enemyCount = spec.getEnemiesCount();
@@ -196,19 +175,17 @@ public final class TacticalPuzzleSpecValidator {
         return false;
     }
 
-    public static HonorInfo deriveHonor(int published, int cleared, int likes) {
+    /** 残局称号档位 0–4；称号的文字由客户端按档位取。 */
+    public static int deriveHonorTier(int published, int cleared, int likes) {
         if (cleared >= 30 || (published >= 3 && likes >= 20)) {
-            return new HonorInfo(4, "奇局宗师");
+            return 4;
         }
         if (cleared >= 15 || (published >= 1 && likes >= 5)) {
-            return new HonorInfo(3, "破局国手");
+            return 3;
         }
         if (cleared >= 5 || published >= 1) {
-            return new HonorInfo(2, "妙手破局");
+            return 2;
         }
-        if (cleared >= 1) {
-            return new HonorInfo(1, "初试棋局");
-        }
-        return new HonorInfo(0, "");
+        return cleared >= 1 ? 1 : 0;
     }
 }

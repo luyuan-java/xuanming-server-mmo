@@ -11,7 +11,12 @@ import com.game.proto.eBattleHitKind;
 import java.util.Comparator;
 import java.util.List;
 
-/** 同一落点的顺序固定为闪避、增减伤、分担、吸收、法宝、扣血、死亡与受击监听。 */
+/**
+ * 全引擎唯一的直接伤害与治疗结算（C++ {@code ResolveConfiguredDamage} / {@code ResolveConfiguredHeal}，设计 §25）：
+ * 普攻、连击、反击、反震、旧技能、职业技能、公共技能与首领重击都从这里过，表里没有护盾、装备时各步自然不生效。
+ * 同一落点的顺序固定为闪避 → 增减伤 → 无敌与防御减半 → 战意渐盛 → 首领与易势规则 → 分担 → 护盾类状态与法力护盾 →
+ * 装备减伤 → 开局护盾 → 按当前气血封顶扣血 → 倒下 → 法宝破盾 → 五行幻境局内效果 → 受击监听。
+ */
 final class ConfiguredImpact {
     private final ConfiguredBattle battle;
     private final BattleContext ctx;
@@ -24,10 +29,11 @@ final class ConfiguredImpact {
     void weaponHit(BattleUnit source, BattleUnit target, int type, double scale, Hit hit, eBattleHitKind kind) {
         var incoming = hit.origin == MIRRORED ? battle.skill(hit.skill) : null;
         double base = incoming == null ? BattleConstants.BASIC_ATTACK_BASE_DAMAGE : ctx.data().skillDamage(hit.skill,Integer.toUnsignedLong(source.level()));
-        long attack = type == CombatDamageRules.PHYSICAL_DAMAGE ? ctx.effectivePhysicalAttack(source) : source.magicAttack();
+        long attack = type == CombatDamageRules.PHYSICAL_DAMAGE ? ctx.effectivePhysicalAttack(source) : ctx.effectiveMagicAttack(source);
         var damage = ctx.calculateFinalDamage(source,target,base,attack,incoming == null ? 1 : incoming.getAttackMultiplier(),type);
         hit.critical = damage.critical();
-        damage(source,target,damage.value()*scale,type,hit,kind);
+        double skillFactor = incoming == null ? 1 : ctx.pvpSkillDamageFactor(incoming.getId());
+        damage(source,target,damage.value()*skillFactor*scale,type,hit,kind);
     }
 
     void heal(BattleUnit source, BattleUnit target, double amount, Hit hit, boolean equipmentHeal, boolean snapshot) {
@@ -53,6 +59,10 @@ final class ConfiguredImpact {
                 }
             }
         }
+        int wuxingHealPct = ctx.wuxingHealShieldBonusPct(source);
+        if (wuxingHealPct > 0) {
+            amount *= (100.0 + wuxingHealPct) / 100.0;
+        }
         long beforeNextRoundHealBoost = 0L;
         boolean applyNextRoundHealBoost = false;
         if (hit.origin == DIRECT
@@ -62,10 +72,6 @@ final class ConfiguredImpact {
             beforeNextRoundHealBoost = ctx.landedHeal(target, SupportEffectRules.applyBonus(amount, bonus) * received);
             amount *= (100.0 + Integer.toUnsignedLong(ctx.activeNextRoundBoostPct)) / 100.0;
             applyNextRoundHealBoost = true;
-        }
-        int wuxingHealPct = ctx.wuxingHealShieldBonusPct(source);
-        if (wuxingHealPct > 0) {
-            amount *= (100.0 + wuxingHealPct) / 100.0;
         }
         long healed = ctx.applyHeal(target, SupportEffectRules.applyBonus(amount,bonus) * received);
         if (applyNextRoundHealBoost && Long.compareUnsigned(healed, beforeNextRoundHealBoost) > 0) {
@@ -123,10 +129,6 @@ final class ConfiguredImpact {
                     : 0.0;
             damage *= Math.max(0, 1 + battle.modifier(source, OUT_DAMAGE) + typedOutgoing + selfGrowingDirect + oneShotOutgoing);
             if (hit.origin == DIRECT && kind != BATTLE_HIT_COUNTER) damage *= 1 + PetCultivationRules.damageBonus(source,type);
-            if (singleTarget(source, hit) && ctx.hasTowerContext() && source.teamIndex() == 0
-                    && ctx.towerSigilTotals().singleTargetDamagePct > 0) {
-                damage *= (100.0 + ctx.towerSigilTotals().singleTargetDamagePct) / 100.0;
-            }
             damage *= Math.max(0,1+battle.modifier(target,IN_DAMAGE)+battle.hitVulnerabilityBonus(target));
             if (type == CombatDamageRules.MAGIC_DAMAGE) damage *= Math.max(0,1-battle.modifier(target,MAGIC_REDUCTION));
             if (kind == BATTLE_HIT_COMBO || hit.damageOrdinal > 0) damage *= Math.max(0,1-battle.modifier(target,LATER_REDUCTION));
@@ -147,6 +149,9 @@ final class ConfiguredImpact {
         if (ctx.escalationStacks() > 0 && hit.origin != REDIRECT && hit.origin != COST) {
             damage *= ctx.escalationDamagePct() / 100.0;
         }
+        if (hit.origin == REFLECTED) damage *= ctx.realm.reflectMultiplier(source, target);
+        long shieldCapacityBefore = ctx.realm.shieldCapacity(target);
+        long barrierBefore = ctx.encounter.bossBarrierShield();
         long remaining = CombatDamageRules.damageToHealth(damage,-1L);
         boolean isPrimaryTarget = hit.primary == 0L || target.actorId() == hit.primary;
         boolean[] splashReduced = new boolean[1];
@@ -155,6 +160,8 @@ final class ConfiguredImpact {
                 hit.isMultiTargetSkill, isPrimaryTarget, splashReduced,
                 hit.isPreparedCast || hit.origin == DOT,
                 hit.origin == PURSUED);
+        // 灵障自带事件与有效贡献，不进 DAMAGE 的 absorbed。
+        long barrierAbsorbed = barrierBefore - ctx.encounter.bossBarrierShield();
         var defenses = direct ? target.state().getBuffsList().stream().filter(e -> {
             var row = battle.row(e);
             return row != null && ConfiguredBattle.matches(row,type);
@@ -188,11 +195,13 @@ final class ConfiguredImpact {
                 target.setMana(target.mana()-cost);
                 remaining -= cover;
                 absorbed += cover;
+                recordShieldContribution(saved.getCasterId(),cover);
                 ctx.events().append(BATTLE_EVENT_MANA,target.actorId(),target.actorId()).setValue(cost).setManaDelta(EventLog.signedManaDelta(cost,false)).setTargetManaAfter(target.mana());
             } else if (row.getBattleOp() == SHIELD) {
                 long cover = minUnsigned(remaining,saved.getRemainingCapacity());
                 remaining -= cover;
                 absorbed += cover;
+                recordShieldContribution(saved.getCasterId(),cover);
                 long capacity = saved.getRemainingCapacity()-cover;
                 var live = target.state().getBuffsBuilder(index).setRemainingCapacity(capacity);
                 if (saved.getRemainingHits() > 0) live.setRemainingHits(saved.getRemainingHits()-1);
@@ -224,6 +233,8 @@ final class ConfiguredImpact {
             var row = battle.row(entry);
             if (row != null && row.getBattleOp() == CONTROL && row.getStateKind() == SLEEP) battle.remove(target,entry.getBuffId());
         }
+        // 倒下会清掉剩下的护盾，那不算被打碎：先按倒下前的样子记，活着的再把法宝破盾算进去。
+        long shieldCapacityAfter = ctx.realm.shieldCapacity(target);
         if (target.health() == 0) ctx.handleDeath(target,source.actorId());
         if (EquipmentCombatRules.addSaturated(dealt, absorbed) != 0L
                 && (hit.origin == DIRECT || hit.origin == PURSUED)
@@ -231,46 +242,26 @@ final class ConfiguredImpact {
             battle.incrementHitVulnerability(target);
         }
         battle.equipment.breakShields(source,target,shieldDamage,type,hit,defenses);
+        if (!target.isDead()) shieldCapacityAfter = ctx.realm.shieldCapacity(target);
+        long brokenCapacity = Long.compareUnsigned(shieldCapacityBefore, shieldCapacityAfter) > 0
+                ? shieldCapacityBefore - shieldCapacityAfter : 0L;
+        ctx.realm.grantClutchShield(target);
+        ctx.realm.blastBrokenShield(source, target, brokenCapacity);
+        if (hit.origin == DIRECT && kind != BATTLE_HIT_COUNTER) {
+            ctx.realm.afterDirectHit(source, target, dealt,
+                    EquipmentCombatRules.addSaturated(absorbed, barrierAbsorbed), brokenCapacity, hit);
+        }
+        if (hit.origin == DOT) ctx.realm.spreadPeriodic(source.actorId(), target, dealt);
         Hit trigger = hit.derived(hit.origin);
         trigger.actualDamage = dealt;
         if (dealt != 0 && (hit.origin == DIRECT || hit.origin == REDIRECT) && target.isActive()) battle.trigger(target,source,AFTER_TAKE,type,trigger);
         if (dealt != 0 && hit.origin == DOT && source.isActive()) battle.trigger(source,target,AFTER_PERIODIC,type,trigger);
-        // 五行幻境 V1 局内符印受击/暴击联动（403 暴击灼伤封顶 1500、302 受击回蓝、502/503 反震）。
-        if (ctx.hasTowerContext() && direct && hit.origin != REFLECTED) {
-            var totals = ctx.towerSigilTotals();
-            if (hit.critical && source.teamIndex() == 0 && totals.critBurnMaxHpPct > 0 && target.isActive()) {
-                long burn = Math.min(WuxingExpansionRules.FIRE_CRIT_BURN_CAP_PER_HIT,
-                        Math.max(1L, Long.divideUnsigned(target.maxHealth() * totals.critBurnMaxHpPct, 100L)));
-                long burnDealt = minUnsigned(target.health(), burn);
-                if (burnDealt > 0L) {
-                    target.setHealth(target.health() - burnDealt);
-                    ctx.events().append(BATTLE_EVENT_DAMAGE, source.actorId(), target.actorId())
-                            .setSkillTableId(hit.skill).setValue(burnDealt)
-                            .setTargetHealthAfter(target.health()).setTargetManaAfter(target.mana())
-                            .setHitKind(BATTLE_HIT_NORMAL).setDamageOrigin(DOT);
-                    if (target.health() == 0L) {
-                        ctx.handleDeath(target, source.actorId());
-                    }
-                }
-            }
-            if (dealt != 0L && target.teamIndex() == 0 && target.isActive()
-                    && totals.onHitManaRegenPct > 0 && Long.compareUnsigned(target.maxMana(), 0L) > 0
-                    && Long.compareUnsigned(target.mana(), target.maxMana()) < 0) {
-                long manaGain = Math.max(1L, Long.divideUnsigned(target.maxMana() * totals.onHitManaRegenPct, 100L));
-                long actual = target.restoreMana(manaGain);
-                if (actual > 0L) {
-                    ctx.events().append(BATTLE_EVENT_MANA, target.actorId(), target.actorId())
-                            .setValue(actual).setManaDelta(EventLog.signedManaDelta(actual, true))
-                            .setTargetManaAfter(target.mana());
-                }
-            }
-            if (dealt != 0L && target.teamIndex() == 0 && totals.reflectPct > 0 && source.isActive() && source != target) {
-                long reflected = Math.max(1L, Long.divideUnsigned(dealt * totals.reflectPct, 100L));
-                damage(target, source, toDouble(reflected), CombatDamageRules.PHYSICAL_DAMAGE,
-                        hit.derived(REFLECTED), BATTLE_HIT_NORMAL);
-            }
-        }
         return dealt;
+    }
+
+    /** 护盾、法力护盾真的挡下伤害时给套盾的人记有效贡献；光挂着没挨打不算。 */
+    private void recordShieldContribution(long casterId, long cover) {
+        if (cover != 0) ctx.encounter.recordEffectiveContribution(ctx.findActor(casterId));
     }
 
     private boolean singleTarget(BattleUnit source, Hit hit) {

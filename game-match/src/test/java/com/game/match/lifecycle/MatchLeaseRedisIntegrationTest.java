@@ -50,10 +50,11 @@ import org.springframework.boot.actuate.health.Status;
 
 /**
  * 发号租约连真 Redis（缺省跳过：{@code -Dgame.it.redis=redis://127.0.0.1:6379}；DB 13）：{@code MatchConfiguration} 的装配 + 真的 {@code NodeIdLease}
- * 与它的续期 / 释放脚本。钉住 lead 裁决 2 的事实基础——号被别的实例占走、或租约键过期之后，下一次续期就判丢失且不再恢复；丢失后健康检查 DOWN、
- * gauge 置 1、派发器拒收排队；丢失的租约在关闭时不去删别人的号。续期由测试手动触发（换掉调度器，脚本仍是真的），不必干等 5 s 的续期周期。
+ * 与它的续期 / 释放脚本。钉住 lead 裁决 2 的事实基础——号被别的实例占走之后，下一次续期就判丢失且不再恢复；丢失后健康检查 DOWN、
+ * gauge 置 1、派发器拒收排队；丢失的租约在关闭时不去删别人的号。租约键只是过期、没人占时，下一次续期续上原号。
+ * 续期由测试手动触发（换掉调度器，脚本仍是真的），不必干等 5 s 的续期周期。
  *
- * <p>只碰自己占到的号的租约键（{@code game:node-id:match:0:<n>}，值是本用例随机生成的实例 id），用完即删；防护代次计数器按设计永不删除。
+ * <p>只碰自己占到的号的租约键（{@code game:node-id:match:{z:0}:<n>}，值是本用例随机生成的实例 id），用完即删；防护代次计数器按设计永不删除。
  */
 @EnabledIfSystemProperty(named = "game.it.redis", matches = ".+")
 class MatchLeaseRedisIntegrationTest {
@@ -80,7 +81,8 @@ class MatchLeaseRedisIntegrationTest {
         Instance() {
             ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
             when(scheduler.scheduleAtFixedRate(renewal.capture(), anyLong(), anyLong(), any(TimeUnit.class))).thenReturn((ScheduledFuture) mock(ScheduledFuture.class));
-            lease = configuration.matchIdLease(redis, REDIS_KEYS, scheduler, new MatchInstance(id), metrics, new MatchStartupChecks.Passed(4200, 1));
+            lease = configuration.matchIdLease(redis, REDIS_KEYS, scheduler, new MatchInstance(id), metrics, new MatchStartupChecks.Passed(4200),
+                    event -> { });
             ids = configuration.matchIds(lease);
             written.add(new String[] {key(), id});
         }
@@ -221,14 +223,16 @@ class MatchLeaseRedisIntegrationTest {
     }
 
     @Test
-    void 租约键过期_下一次续期同样判丢失() {
+    void 租约键过期而没人占_下一次续期续上原号_发号恢复() {
         Instance instance = new Instance();
 
-        bucket(instance.key()).delete(); // 等价于 TTL 到期
+        bucket(instance.key()).delete(); // 等价于 Redis 中断超过 TTL，或主从切换丢了这个键
         instance.renew();
 
-        assertThat(instance.ids.leaseLost()).isTrue();
-        assertThat(meters.get("game.match.lease.lost").gauge().value()).isEqualTo(1.0);
-        assertThat(bucket(instance.key()).isExists()).as("丢失后不会把号重新占回来").isFalse();
+        assertThat(bucket(instance.key()).get()).as("原号还是本实例的").isEqualTo(instance.id);
+        assertThat(instance.ids.leaseLost()).isFalse();
+        assertThat(instance.ids.nextBattleId()).isPresent();
+        assertThat(meters.get("game.match.lease.lost").gauge().value()).isZero();
+        instance.lease.close();
     }
 }

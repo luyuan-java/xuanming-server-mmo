@@ -2,11 +2,13 @@ package com.game.scene.attribute;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntUnaryOperator;
 
 /**
- * 属性加点的纯规则（不碰表、不碰玩家状态，可单测），同 mmorpg {@code attribute_allocation_rules.h}。回答四个问题：
+ * 属性加点的纯规则（不碰表、不碰玩家状态，可单测），同 mmorpg {@code attribute_allocation_rules.h}。回答五个问题：
  * <ol>
  *   <li>某池在某等级一共有多少点；</li>
+ *   <li>存档里的加点在这个版本、这个等级下生不生效，还剩多少点；</li>
  *   <li>一份「目标已分配」是否合法（只增不减 / 单项上限 / 增量总和不超剩余）；</li>
  *   <li>自动加点怎么把剩余点分下去（有上限池按优先序灌满，无上限池按权重比例）；</li>
  *   <li>玩家分配的点换算成多少二级属性（百分比 + 集中投资公式）。</li>
@@ -50,6 +52,51 @@ public final class AttributeRules {
         }
         // 三项各不超过 uint32，和不会溢出 long
         return Math.min(rule.basePoints() + perLevel * levels + bonusPoints, UINT32_MAX);
+    }
+
+    /**
+     * 存储加点在某个池上的判定结果。面板、加点、洗点、自动加点、重算都从这里取，不各抄一份「总量 − 已用」。
+     *
+     * @param knownUsed    本池已知维度的已分配点之和
+     * @param knownLargest 本池已知维度里最大的单项
+     * @param foreignUsed  不认识的键的已分配点之和
+     * @param effective    这个池的加点生不生效；不生效时已知维度一律按 0 参与换算，洗点免费
+     * @param remaining    还能分配多少点；不生效时为 0
+     */
+    public record PoolState(long total, long knownUsed, long knownLargest, long foreignUsed, boolean effective,
+                            long remaining) {
+    }
+
+    /**
+     * 解释一份存储加点（混版本持久字段保护，mmorpg {@code mixed-version-persist-field-protection.md} §12.2；角色与宝宝共用）。
+     * <ul>
+     *   <li>加载与重算从不改写、不返还已分配点，会改的只有玩家加点 / 洗点；改表缩点、降级、版本回滚只影响这里的判定，条件恢复后原样生效。</li>
+     *   <li>生效 ⇔ 已知维度之和不超过总量，且没有单项超过上限。整池一起判，不定义「超额时哪几点算数」，结果只会偏弱。</li>
+     *   <li>归不到这一方任何池的键（更新版本加的维度、另一方的维度、表里查不到的）永不生效，但对这一方的每个池都计入已用：
+     *       不计的话玩家会在旧版本把这些点挪到别处，升回去就超额。</li>
+     * </ul>
+     *
+     * @param ownerPoolOf 维度号 → 它在这一方（角色 / 宝宝）的池号；不认识的键回 0
+     */
+    public static PoolState evaluatePool(PoolRule rule, long level, Map<Integer, Long> allocated,
+                                         IntUnaryOperator ownerPoolOf) {
+        long total = totalPoints(rule, level, 0);
+        // 单项不超过 uint32，累加进 long 不会溢出
+        long knownUsed = 0;
+        long knownLargest = 0;
+        long foreignUsed = 0;
+        for (Map.Entry<Integer, Long> entry : allocated.entrySet()) {
+            int poolId = ownerPoolOf.applyAsInt(entry.getKey());
+            if (poolId == rule.poolId()) {
+                knownUsed += entry.getValue();
+                knownLargest = Math.max(knownLargest, entry.getValue());
+            } else if (poolId == 0) {
+                foreignUsed += entry.getValue();
+            }
+        }
+        boolean effective = knownUsed <= total && (rule.dimensionCap() == 0 || knownLargest <= rule.dimensionCap());
+        long remaining = effective ? Math.max(0, total - knownUsed - foreignUsed) : 0;
+        return new PoolState(total, knownUsed, knownLargest, foreignUsed, effective, remaining);
     }
 
     /**

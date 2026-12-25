@@ -126,6 +126,8 @@ class RemoteSwitchTest {
         select.complete(new Selection.Failed("连不上"));
 
         assertThat(f.pushedTips(11)).containsExactly(3028);
+        assertThat(f.meters.get("rpc.inband.fault").tag("method", "SceneClientPlayerCommon/SendTipToClient")
+                .tag("code", "3028").counter().count()).as("推送的故障码同样定性").isEqualTo(1);
         assertThat(a.switchPhase()).isEqualTo(SwitchPhase.NONE);
         assertThat(f.resolves("error")).isEqualTo(1);
         f.enterScene(11, 1001, REMOTE_SCENE, 0, 5);

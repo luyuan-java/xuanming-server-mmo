@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 import com.game.api.proto.WorldChannel;
+import com.game.common.workshard.LoopLiveness;
 import com.game.discovery.world.WorldChannelDirectoryStore;
 import com.game.discovery.world.WorldChannelStore;
 import com.game.discovery.world.WorldPlan;
@@ -116,8 +117,26 @@ class ChannelDirectoryPublisherTest {
         verify(directory).scheduleWithFixedDelay(task.capture(), eq(2000L), eq(2000L), eq(TimeUnit.MILLISECONDS));
         task.getValue().run();
         verifyNoInteractions(plans, nodes, directories);
+        assertThat(runner.liveness()).extracting(LoopLiveness::loop).containsExactly("world_tick", "world_renew", "channel_directory");
         runner.close();
         verify(directory).shutdownNow();
         verify(coordinator).releaseAll();
+        assertThat(runner.liveness()).as("有意停下的循环不报停摆").allMatch(LoopLiveness::isClosed);
+    }
+
+    @Test
+    void 规划一拍抛异常_不算跑完_下一拍照跑() {
+        var coordinator = mock(WorldChannelCoordinator.class);
+        var tick = mock(ScheduledExecutorService.class);
+        doThrow(new IllegalStateException("bad plan")).doNothing().when(coordinator).tick();
+        var runner = new WorldChannelRunner(coordinator, Duration.ofSeconds(5), Duration.ofSeconds(10), null,
+                tick, mock(ScheduledExecutorService.class), null);
+        var round = ArgumentCaptor.forClass(Runnable.class);
+        verify(tick).scheduleWithFixedDelay(round.capture(), anyLong(), anyLong(), any());
+        round.getValue().run();
+        assertThat(runner.liveness().getFirst().panicCount()).isEqualTo(1);
+        round.getValue().run();
+        verify(coordinator, times(2)).tick();
+        assertThat(runner.liveness().getFirst().panicCount()).isEqualTo(1);
     }
 }

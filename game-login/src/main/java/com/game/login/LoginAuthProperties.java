@@ -132,11 +132,6 @@ public record LoginAuthProperties(PasswordAuth password, SaToken satoken, WeChat
      * Sign in with Apple 登录与可选授权撤销配置（撤销私钥取环境变量 {@value #APPLE_PRIVATE_KEY_ENV}，PKCS#8 EC P-256 PEM）。
      */
     public record Apple(String clientId, String endpoint, String teamId, String keyId, String privateKeyEnv) {
-        public Apple(String clientId, String endpoint) {
-            this(clientId, endpoint, null, null, null);
-        }
-
-        @ConstructorBinding
         public Apple {
             privateKeyEnv = privateKeyEnv == null || privateKeyEnv.isBlank() ? APPLE_PRIVATE_KEY_ENV : privateKeyEnv;
         }
@@ -156,11 +151,6 @@ public record LoginAuthProperties(PasswordAuth password, SaToken satoken, WeChat
      */
     public record Passport(String issuer, String clientId, String endpoint,
                            String adminClientId, String adminClientSecretEnv) {
-        public Passport(String issuer, String clientId, String endpoint) {
-            this(issuer, clientId, endpoint, null, null);
-        }
-
-        @ConstructorBinding
         public Passport {
             adminClientSecretEnv = adminClientSecretEnv == null || adminClientSecretEnv.isBlank()
                     ? PASSPORT_ADMIN_SECRET_ENV : adminClientSecretEnv;

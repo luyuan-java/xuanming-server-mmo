@@ -185,6 +185,15 @@ class TrialJournalFeatureAndServiceTest {
         assertThat(p.trialJournal().state().getSeasonRecords(0).getLitSealIdsList()).containsExactly(3011, 3012);
         // 永久位图保持原字节（只含 1011..1013 + 高位 0x80）
         assertThat(p.trialJournal().state().getLitSealBits().byteAt(3)).isZero();
+
+        // 5. 归元城演武 / 残局 / 奇谈（种类 9..11）照常应用，但带着试炼事实、回合更少也不进试炼志
+        PlayerTrialJournalState before = p.trialJournal().state();
+        f.fighting(p.playerId(), 90005L);
+        f.deliver(rightSeason.toBuilder().setBattleId(90005L).setUseFreePreset(false).setBossTrialKind(9).setTotalRounds(1).build());
+        f.drain();
+        f.completeSaves(ProgressResult.SAVED);
+        assertThat(p.inBattle()).isFalse();
+        assertThat(p.trialJournal().state()).isEqualTo(before);
     }
 
     @Test
@@ -390,10 +399,10 @@ class TrialJournalFeatureAndServiceTest {
                 .addRecords(com.game.player.store.state.TrialJournalEntryRecordState.newBuilder()
                         .setEntryId(401).setRuleVersion(1)
                         .setSoloBest(com.game.player.store.state.TrialJournalSoloRecordState.newBuilder()
-                                .setBestRounds(12).setAchievedAtMs(1L).setBattleId(10L)
+                                .setBestRounds(12).setBattleId(10L)
                                 .setUnknownFields(soloUnknown))
                         .setCoopBest(com.game.player.store.state.TrialJournalCoopRecordState.newBuilder()
-                                .setBestRounds(12).setPartySize(2).setAchievedAtMs(1L).setBattleId(11L)
+                                .setBestRounds(12).setPartySize(2).setBattleId(11L)
                                 .setUnknownFields(coopUnknown))
                         .setUnknownFields(entryUnknown))
                 .build());

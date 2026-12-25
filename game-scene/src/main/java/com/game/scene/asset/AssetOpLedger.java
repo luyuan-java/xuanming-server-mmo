@@ -14,12 +14,12 @@ import java.util.TreeSet;
 /**
  * 一个玩家的通用资产通道幂等账本（只在场景逻辑线程上读写），规则同 mmorpg {@code asset_op_ledger.cpp}：
  * <ul>
- *   <li>每条流一个 1024 位窗口，覆盖 (watermark, watermark + 1024]；位 i 对应 seq = watermark + 1 + i，存在第 i/64 个字的第 i%64 位。
+ *   <li>每条流一个 W = {@link #WINDOW_BITS} 位窗口，覆盖 (watermark, watermark + W]；位 i 对应 seq = watermark + 1 + i，存在第 i/64 个字的第 i%64 位。
  *       窗口只跟着「本纪元见过的最大 seq」上滑，不做连续前缀压缩（压缩会把调用方仍未决、这边已记账的 seq 挤出窗口）；</li>
  *   <li>两组位：seen（见过）与 applied（已应用，⊆ seen）；见过未应用 = 拒绝；</li>
  *   <li>拒绝原因环至多 64 条、只收非 0 原因（中止占位不占名额），挤掉最小的；被挤掉的原因退化成 0，账务不受影响（结局只看位图）；</li>
- *   <li>部分发放标记保留整个 1024 位窗口；首次回包丢失也不能把部分发放重查成成功；</li>
- *   <li>同纪元跳号上限：seq ≤ max_seq + 1024；请求纪元更大时按空账本看，真正的整条流重置只在确定要记账时做；</li>
+ *   <li>部分发放标记保留整个窗口；首次回包丢失也不能把部分发放重查成成功；</li>
+ *   <li>同纪元跳号上限：seq ≤ max_seq + W；请求纪元更大时按空账本看，真正的整条流重置只在确定要记账时做；</li>
  *   <li>加载时校验自洽（{@link #restore}）；损坏不改写、原样带回，调用方据 {@link #invalidReason()} 关闭该玩家的资产通道（fail-closed）。</li>
  * </ul>
  * <b>只读规则（加载校验、分类、合法流号）不在这里写</b>：与调用方读已落盘账本（帮会离线读结局）共用 game-player-store 的
@@ -138,7 +138,7 @@ public final class AssetOpLedger {
         return state == null || state.epoch != epoch ? null : state.receipts.get(seq);
     }
 
-    /** 副作用前按本次滑窗/换纪元后的快照预算预检；身份摘要由每流1024窗口限制，不占托管快照额度。 */
+    /** 副作用前按本次滑窗/换纪元后的快照预算预检；身份摘要由每流 W 位窗口限制，不占托管快照额度。 */
     public boolean canKeepReceipt(int stream, long epoch, AssetOpReceiptState receipt) {
         if (receipt.getSnapshotProto().size() > MAX_SNAPSHOT_BYTES) return false;
         long bytes = receipt.getSnapshotProto().size();
@@ -216,7 +216,7 @@ public final class AssetOpLedger {
         if (Long.compareUnsigned(epoch, s.epoch) > 0) {
             s.reset(epoch);
         }
-        // classify 已排除 watermark 接近溢出的账本，watermark + 1024 不会回绕
+        // classify 已排除 watermark 接近溢出的账本，watermark + W 不会回绕
         long watermark = s.watermark;
         if (Long.compareUnsigned(seq, watermark + WINDOW_BITS) > 0) {
             long shift = seq - (watermark + WINDOW_BITS);
@@ -259,7 +259,7 @@ public final class AssetOpLedger {
         words[index >>> 6] |= 1L << (index & 63);
     }
 
-    /** 1024 位大整数整体右移 shift 位（低位丢弃）：新的位 i = 旧的位 i + shift。前置 0 < shift < 1024。 */
+    /** W 位大整数整体右移 shift 位（低位丢弃）：新的位 i = 旧的位 i + shift。前置 0 < shift < W。 */
     static void shiftRight(long[] words, int shift) {
         int wordShift = shift >>> 6;
         int bitShift = shift & 63;
@@ -276,11 +276,6 @@ public final class AssetOpLedger {
     }
 
     // ------------------------------------------------------------------ 加载校验（共用 AssetLedgerRules）
-
-    /** 合法流 = game-api {@code AssetStream} 当前枚举里除 UNSPECIFIED 之外的取值（常量集合，由 AssetStreamPinTest 与枚举对拍）。 */
-    static boolean isValidStream(int stream) {
-        return AssetLedgerRules.isValidStream(stream);
-    }
 
     /** 同基线 ValidateAssetOpLedger；返回 null = 通过，否则是可进日志的损坏原因。 */
     static String validate(AssetOpLedgerState state) {

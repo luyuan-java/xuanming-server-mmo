@@ -17,7 +17,8 @@ message SceneBattleCall {
   string target_instance_id = 1;
   // 冗余，Dubbo 线程上只用于日志。
   uint64 player_id = 2;
-  // 契约消息字节（按方法：PrepareBattleRequest / CancelBattlePrepareRequest / BattleConfirmedEvent / BattleSettlementEvent）。
+  // 契约消息字节（按方法：PrepareBattleRequest / CancelBattlePrepareRequest / BattleConfirmedEvent / BattleSettlementEvent /
+  // CaptureGarrisonSnapshotRequest / CheckJianghuDuelEligibilityRequest）。
   bytes body = 3;
   // 结算：0 = 首投；只进日志。
   uint32 attempt = 4;
@@ -48,7 +49,8 @@ enum SettlementDisposition {
 
 message SceneBattleReply {
   SceneBattleStatus status = 1;
-  // 备战：契约 PrepareBattleResponse 的字节；其余方法为空。
+  // 备战：契约 PrepareBattleResponse 的字节；守旗阵抓拍：契约 CaptureGarrisonSnapshotResponse 的字节；
+  // 江湖战书资格复核：契约 CheckJianghuDuelEligibilityResponse 的字节；其余方法为空。
   bytes body = 2;
   // 结算：处置结论（只计数，销账仍以落盘为准，D16）；其余方法为 UNSPECIFIED。
   SettlementDisposition settlement = 3;

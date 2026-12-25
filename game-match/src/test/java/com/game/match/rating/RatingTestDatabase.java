@@ -3,7 +3,9 @@ package com.game.match.rating;
 import com.alibaba.druid.pool.DruidDataSource;
 import com.game.common.sql.testing.AuthoritySqlFixture;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
+import com.game.match.completion.pb.BattlePlayerCompletionRow;
 import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.SchemaMigration;
 import com.game.pbmysql.TableSchema;
 import java.math.BigDecimal;
 import java.sql.Connection;
@@ -12,7 +14,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -23,14 +25,14 @@ import org.h2.jdbcx.JdbcDataSource;
 /**
  * 评分两张表的测试库（各包的测试都可以用；不依赖 Spring）。两种后端：
  * <ul>
- *   <li>{@link #h2()}：H2 内存库的 MySQL 兼容模式。H2 不认 {@code GET_LOCK} 与 MySQL 的 information_schema，所以不走 pbmysql 的同步，
+ *   <li>{@link #h2()}：H2 内存库的 MySQL 兼容模式。H2 没有 MySQL 的 information_schema，所以不走启动核对，
  *       改用 pbmysql 生成的<b>同一份 DDL</b>（去掉 H2 不认的表尾选项、无符号列换成放得下的类型）直接建，列名、主键、索引与生产一致。</li>
  *   <li>{@link #mysql()}：真 MySQL（{@code -Dgame.it.mysql=jdbc:mysql://127.0.0.1:3306}，口令取环境变量 GAME_MYSQL_PASSWORD）：建一个一次性库
- *       {@code game_match_it_<随机>}，两张表走生产路径 {@link MatchRatingTables#sync}，{@link #close()} 时删库；绝不碰 {@code game}。
+ *       {@code game_match_it_<随机>}，两张表由 schema 主体建好后经启动核对 {@link SchemaMigration#verify}，{@link #close()} 时删库；绝不碰 {@code game}。
  *       连接串与生产同口径（READ COMMITTED、STRICT_TRANS_TABLES、{@code useAffectedRows=true}）。</li>
  * </ul>
  * 起整个 Spring 上下文的测试（没有 MySQL）：提供一个 H2 的 {@code DataSource} bean，再把 {@link #H2_SCHEMA} 声明成
- * {@link MatchRatingTables.SchemaSync} bean，装配就会用它建表而不是走 pbmysql：
+ * {@link MatchRatingTables.SchemaSync} bean，装配就会用它建表而不是走启动核对：
  *
  * <pre>
  * &#64;Bean DataSource dataSource() { return RatingTestDatabase.h2DataSource("my-test"); }
@@ -43,7 +45,7 @@ public final class RatingTestDatabase implements AutoCloseable {
     public static final String MYSQL_USER = System.getProperty("game.it.mysql.user", "root");
     public static final String MYSQL_PASSWORD = System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", "");
 
-    /** 在 H2 上建两张评分表（幂等：DDL 是 {@code CREATE TABLE IF NOT EXISTS}）。 */
+    /** 在 H2 上建匹配服务的全部表（幂等：DDL 是 {@code CREATE TABLE IF NOT EXISTS}）。 */
     public static final MatchRatingTables.SchemaSync H2_SCHEMA = RatingTestDatabase::createH2Tables;
 
     public final DataSource dataSource;
@@ -104,6 +106,14 @@ public final class RatingTestDatabase implements AutoCloseable {
         return db.dataSource;
     }
 
+    /** 还没办完的个人来源，按 (对局, 玩家) 排。 */
+    public static List<BattlePlayerCompletionRow> pendingPlayers(DataSource source) throws SQLException {
+        try (Connection c = source.getConnection()) {
+            return BattleCompletionStore.registry().findAll(c, BattlePlayerCompletionRow.class,
+                    "applied=0 AND owner_revision>0 ORDER BY battle_id,player_id LIMIT 16");
+        }
+    }
+
     /** H2 normal数据源；表由H2_SCHEMA经显式raw schema连接准备，不能在normal执行DDL。 */
     public static DataSource h2DataSource(String name) {
         JdbcDataSource h2 = new JdbcDataSource();
@@ -120,7 +130,7 @@ public final class RatingTestDatabase implements AutoCloseable {
     }
 
     /**
-     * 真 MySQL 上的一次性库，两张表经生产的同步路径建好。
+     * 真 MySQL 上的一次性库，两张表由 schema 主体建好并过启动核对。
      *
      * @param lockWaitTimeoutSeconds 会话的 {@code innodb_lock_wait_timeout}（生产是 1；要观察死锁而不是锁等待超时的用例给大一点）
      */
@@ -128,11 +138,11 @@ public final class RatingTestDatabase implements AutoCloseable {
         if(!mysqlAvailable())throw new IllegalStateException("没有给-Dgame.it.mysql");
         String parameters="?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=20000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout="+lockWaitTimeoutSeconds;
         try{
-            var options=AuthoritySqlFixture.Options.fromEnvironment(MYSQL_URL,MYSQL_USER,MYSQL_PASSWORD,"game_match",!Boolean.getBoolean("game.it.require-tidb"),java.util.List.of(1));
+            var options=AuthoritySqlFixture.Options.fromEnvironment(MYSQL_URL,MYSQL_USER,MYSQL_PASSWORD,"game_match",!Boolean.getBoolean("game.it.require-tidb"));
             var authority=AuthoritySqlFixture.prepare(options,(connection,principal)->{MatchRatingTables.registry().initializeFresh(connection,principal);createPlayerTable(connection);});
             DruidDataSource ds=new DruidDataSource();
             try{ds.setUrl(authority.jdbcUrl(parameters));ds.setUsername(authority.normalUser());ds.setPassword(authority.normalPassword());ds.setMaxActive(16);ds.setMaxWait(10_000);ds.setDefaultTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-                AuthorityDataSourcePolicy.protectDruid(ds,authority.writerBoot(),!options.allowMySql());MatchRatingTables.sync(ds,Duration.ofMinutes(1));return new RatingTestDatabase(ds,authority.database(),authority);
+                AuthorityDataSourcePolicy.protectDruid(ds,authority.writerBoot(),!options.allowMySql());SchemaMigration.verify("game-match",ds,java.util.List.of(MatchRatingTables.registry()));return new RatingTestDatabase(ds,authority.database(),authority);
             }catch(Exception failure){ds.close();try{authority.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
         }catch(Exception failure){throw new IllegalStateException("评分隔离SQL夹具初始化失败",failure);}
     }
@@ -213,14 +223,11 @@ public final class RatingTestDatabase implements AutoCloseable {
     }
 
     private static void createH2Tables(DataSource ds) throws SQLException {
-        PbMysql registry = MatchRatingTables.registry();
-        PbMysql features = com.game.match.feature.MatchFeatureTables.registry();
         try (Connection c = h2SchemaDataSource(ds).getConnection(); Statement st = c.createStatement()) {
-            for (TableSchema table : registry.tables()) {
-                st.execute(h2Ddl(table.createTableSql()));
-            }
-            for (TableSchema table : features.tables()) {
-                st.execute(h2Ddl(table.createTableSql()));
+            for (PbMysql registry : com.game.match.MatchTables.registries()) {
+                for (TableSchema table : registry.tables()) {
+                    st.execute(h2Ddl(table.createTableSql()));
+                }
             }
         }
         initializeRouteAuthority(ds);
@@ -249,7 +256,7 @@ public final class RatingTestDatabase implements AutoCloseable {
             org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(c,new org.springframework.core.io.support.EncodedResource(new org.springframework.core.io.ByteArrayResource(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
             try(var check=c.createStatement();var rows=check.executeQuery("SELECT COUNT(*) FROM route_meta")){rows.next();if(rows.getInt(1)!=0)throw new SQLException("fresh H2 route_meta必须为空");}
             String principal;try(var identity=c.createStatement();var rows=identity.executeQuery("SELECT CURRENT_USER()")){if(!rows.next())throw new SQLException("缺H2 schema主体");principal=rows.getString(1);}
-            com.game.common.player.RouteAuthorityInitializer.initialize(c,UUID.randomUUID().toString(),java.util.List.of(1),principal);
+            com.game.common.player.RouteAuthorityInitializer.initialize(c,UUID.randomUUID().toString(),principal);
         }catch(java.io.IOException failure){throw new SQLException("正式路由测试DDL不可读",failure);}
             owner.routeReady = true;
         }

@@ -8,21 +8,22 @@ import com.game.api.MatchTeamService;
 import com.game.api.asset.IsolatedDubboModule;
 import com.game.api.match.MatchBudgets;
 import com.game.api.match.MatchRpcAttachments;
+import com.game.api.proto.SessionContext;
 import com.game.api.proto.TeamGatherReply;
 import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
 import com.game.common.deadline.Deadline;
-import com.game.proto.Empty;
+import com.game.proto.team.StartTeamMatchRequest;
 import com.game.team.match.TeamBattlePort.Check;
 import com.game.team.match.TeamBattlePort.Gather;
 import com.game.team.match.TeamBattlePort.Tickets;
 import com.game.team.rules.TeamTips;
+import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.util.List;
@@ -44,7 +45,7 @@ import org.junit.jupiter.api.Test;
  * {@link MatchTeamBattle} 走<b>真 Triple</b>（缺省执行，不需要外部依赖）：假的 game-match 提供方与调用方各在自己的 Dubbo 框架模型里
  * （等价于两个进程），调用方鉴权过滤器照常生效（测试密钥由 surefire 注入 {@code GAME_DUBBO_SECRET}）。引用的参数照
  * {@code TeamDubboConfiguration}：group match、不重试；<b>引用上的缺省超时故意设得很小（300 ms）</b>，这样才能看出每次调用带的
- * 调用级超时确实生效——前三个方法取 min(3 s, 剩余预算)，{@code runTeamGather} 取开战锁时长。
+ * 调用级超时确实生效——预检、建票与查意图取 min(3 s, 剩余预算)，{@code runTeamGather} 取开战锁时长。
  *
  * <p>钉住的是「线上才看得到」的那几件事：剩余预算过线到了提供方、调用级超时压得过引用缺省值、长挂的 gather 不被缺省超时掐断、
  * 超过锁时长才判结果不明、对端不在时四个方法各自落到约定的失败形态。
@@ -54,6 +55,8 @@ class MatchTeamBattleLoopbackTest {
     private static final long A = Long.MIN_VALUE + 201, B = 202;
     private static final List<Long> ROSTER = List.of(A, B);
     private static final Map<Long, String> TICKETS = Map.of(A, "ticket-a", B, "ticket-b");
+    private static final SessionContext CALLER = SessionContext.newBuilder().setPlayerId(A).setAccount("acc-a").setOwnerRevision(1).build();
+    private static final String REQUEST_ID = "6f1c1a52-3f0e-4c53-9a83-2a4bb3a7f0d1";
     /** 引用上的缺省超时：比下面任何一次「慢应答」都短。 */
     private static final int REFERENCE_DEFAULT_TIMEOUT_MS = 300;
 
@@ -119,13 +122,7 @@ class MatchTeamBattleLoopbackTest {
                             : TeamTicketsStatus.TEAM_TICKETS_EXPIRED).build();
                 }, CompletableFuture.delayedExecutor(queueMs, TimeUnit.MILLISECONDS));
             }
-            return later(TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_FAILED)
-                    .setFailedPlayerId(request.getRoster(0)).build());
-        }
-
-        @Override
-        public CompletableFuture<Empty> releaseTeamTickets(TeamTicketsRelease request) {
-            return later(Empty.getDefaultInstance());
+            return later(TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_CREATED).build());
         }
 
         @Override
@@ -188,9 +185,18 @@ class MatchTeamBattleLoopbackTest {
         PROVIDER.reset();
     }
 
+    private static Check check(MatchTeamBattle battle, long budgetMs) {
+        return battle.checkTeamMatch(0, 1, ROSTER, 0, Deadline.after(budgetMs));
+    }
+
+    private static Tickets tickets(MatchTeamBattle battle, long budgetMs) {
+        return battle.createDurableTickets(1, 77, ROSTER, Map.of(A, 3, B, 3), TICKETS, CALLER,
+                StartTeamMatchRequest.newBuilder().setRequestId(REQUEST_ID).build(), ByteString.EMPTY, Deadline.after(budgetMs));
+    }
+
     @Test
     void 预检_剩余预算过线到了提供方_应答翻译成通过并带回zone与锁时长() {
-        Check check = battle.checkTeamMatch(1, ROSTER, Deadline.after(1500));
+        Check check = check(battle, 1500);
 
         assertThat(check.ok()).as("code=%d", check.code()).isTrue();
         assertThat(check.zones()).isEqualTo(Map.of(A, 3, B, 3));
@@ -203,7 +209,7 @@ class MatchTeamBattleLoopbackTest {
 
     @Test
     void 预算充足时带给提供方的是这一跳的超时_不是整请求的剩余预算() {
-        Check check = battle.checkTeamMatch(1, ROSTER, Deadline.after(3500));
+        Check check = check(battle, 3500);
 
         assertThat(check.ok()).as("code=%d", check.code()).isTrue();
         assertThat(PROVIDER.checkBudget).as("每跳超时封顶 3 s：过线的预算附件也是它").isEqualTo("3000");
@@ -212,7 +218,7 @@ class MatchTeamBattleLoopbackTest {
     }
 
     /**
-     * 评审 T1-01：建票在 game-match 的工作队列里等的时间落在 (每跳超时 3 s, 整请求剩余预算 ≈ 3.5 s] 时，本端在 3 s 已经判「结果不明」并回滚，
+     * 评审 T1-01：建票在 game-match 的工作队列里等的时间落在 (每跳超时 3 s, 整请求剩余预算 ≈ 3.5 s] 时，本端在 3 s 已经判「结果不明」，
      * 对端出队时<b>不得</b>再写票。预算附件若带的是整请求的剩余预算（改之前），对端的截止还没到、照常建出全员的 matched 票而没人收。
      */
     @Test
@@ -221,7 +227,7 @@ class MatchTeamBattleLoopbackTest {
         CompletableFuture<Boolean> written = PROVIDER.ticketsWritten;
         long started = System.nanoTime();
 
-        Tickets tickets = battle.createTeamTickets(1, 77, ROSTER, Map.of(A, 3, B, 3), TICKETS, Deadline.after(3500));
+        Tickets tickets = tickets(battle, 3500);
 
         long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         assertThat(tickets).as("本端拿不到可信的应答：结果不明").isInstanceOf(Tickets.Unknown.class);
@@ -233,13 +239,11 @@ class MatchTeamBattleLoopbackTest {
     void 慢于引用缺省超时的应答照样拿得到_每跳用的是调用级超时() {
         PROVIDER.delayMs = 900; // 引用缺省 300 ms；调用级超时 = min(3 s, 剩余预算 ≈ 3.5 s) = 3 s
 
-        Check check = battle.checkTeamMatch(1, ROSTER, Deadline.after(3500));
-        Tickets tickets = battle.createTeamTickets(1, 77, ROSTER, Map.of(A, 3, B, 3), TICKETS, Deadline.after(3500));
-        boolean released = battle.releaseTeamTickets(TICKETS, Deadline.after(3500));
+        Check check = check(battle, 3500);
+        Tickets tickets = tickets(battle, 3500);
 
         assertThat(check.ok()).as("code=%d", check.code()).isTrue();
-        assertThat(tickets).isEqualTo(new Tickets.Failed(A));
-        assertThat(released).isTrue();
+        assertThat(tickets).isEqualTo(new Tickets.Created());
     }
 
     @Test
@@ -247,7 +251,7 @@ class MatchTeamBattleLoopbackTest {
         PROVIDER.delayMs = 2000;
         long started = System.nanoTime();
 
-        Check check = battle.checkTeamMatch(1, ROSTER, Deadline.after(400));
+        Check check = check(battle, 400);
 
         long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         assertThat(check.code()).isEqualTo(TeamTips.INTERNAL);
@@ -258,7 +262,7 @@ class MatchTeamBattleLoopbackTest {
     void 提供方抛异常_预检按4030() {
         PROVIDER.failCheck = true;
 
-        Check check = battle.checkTeamMatch(1, ROSTER, Deadline.after(3000));
+        Check check = check(battle, 3000);
 
         assertThat(check.ok()).isFalse();
         assertThat(check.code()).isEqualTo(TeamTips.INTERNAL);
@@ -290,11 +294,11 @@ class MatchTeamBattleLoopbackTest {
     }
 
     @Test
-    void game_match不在_四个方法各自落到约定的失败形态_都不抛() {
-        assertThat(unreachable.checkTeamMatch(1, ROSTER, Deadline.after(1500)).code()).isEqualTo(TeamTips.INTERNAL);
-        assertThat(unreachable.createTeamTickets(1, 77, ROSTER, Map.of(A, 3, B, 3), TICKETS, Deadline.after(1500)))
-                .isInstanceOf(Tickets.Unknown.class);
-        assertThat(unreachable.releaseTeamTickets(TICKETS, Deadline.after(1500))).isFalse();
+    void game_match不在_四个方法各自落到约定的失败形态() {
+        assertThat(check(unreachable, 1500).code()).isEqualTo(TeamTips.INTERNAL);
+        assertThat(tickets(unreachable, 1500)).isInstanceOf(Tickets.Unknown.class);
+        assertThatThrownBy(() -> unreachable.queryIntent(CALLER, REQUEST_ID, ByteString.EMPTY, Deadline.after(1500)))
+                .isInstanceOf(Deadline.DependencyException.class);
         CompletableFuture<Gather> stage = unreachable.runTeamGather(1, 500, ROSTER, TICKETS, 2).toCompletableFuture();
         assertThatThrownBy(() -> stage.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
     }

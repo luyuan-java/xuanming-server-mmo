@@ -55,15 +55,15 @@ import org.springframework.core.Ordered;
  * 这 20 s 是<b>设计预算</b>，取值与 {@code spring.lifecycle.timeout-per-shutdown-phase} 相同，但 <b>Spring 不会拿它截断这个同步的 {@code stop()}</b>：
  * 本类没有覆盖 {@code stop(Runnable)}，缺省实现先同步跑完 {@code stop()} 再回调，而 {@code DefaultLifecycleProcessor} 的每阶段等待在全部成员的
  * stop 调用返回之后才开始（spring-context 6.2.19；同 scene-drain-spec 的 G16）。真正的硬期限在进程外、从 SIGTERM 起算、还包含第 1、2 步：
- * 本机切片是 {@code tools/local/stop-slice.sh} 的 20 s（match-spec §9.8 已登记可能超出而被强杀，后果自愈）；容器部署是按这个值推出来的宽限期
- * （ops-release-spec §0.6 #30：preStop 5 + 20 + 10 = 35 s）——第 3–5 步守住 20 s，那条公式才继续成立。
+ * 本机切片是 {@code tools/local/stop-slice.sh} 的 20 s（match-spec §9.8 已登记可能超出而被强杀，后果自愈），compose 整栈是 60 s，
+ * K8s 上是 75 s（{@code deploy/helm/game-lib/templates/_services.tpl}）——第 3–5 步要守住 20 s，加步骤之前先对一遍这三个数。
  * 等 163 在一条辅助线程（{@code match-stop-watches}）上做，停机线程自己排空工作池、再回头收辅助线程的结果；
  * 辅助线程到了「{@code watchDrainTimeout} + {@link #WATCH_DRAIN_GRACE}」还不返回（实现违反约定）就放弃它，停机不被拖住。
  * 清扫器排在 163 之后停：在途的 163 还可能读写索引，清扫本身是幂等的只删操作，早停晚停都无害，放在这里只为「不再有请求时才停后台件」。
  * 它是串在第 3 步与第 5 步之间的一步，所以<b>不等手上那一轮清扫自己做完</b>（{@link SweeperControl#stop} 的契约：当场中断、只等线程退出），
  * 第 3–5 步的最坏时长仍是 10 + 10 = 20 s，与加观战之前相同。
  *
- * <p>停机时长挂的 {@code runTeamGather} 会被第 2 步切断：game-team 按传输失败处理（推 MATCH_FAILED、计 {@code gather_unknown}，<b>不删票</b>），
+ * <p>停机时长挂的 {@code runTeamGather} 会被第 2 步切断：game-team 只看落库的终局，还没有就不清锁、不推送（留给它的后台恢复），
  * gather 本身不受影响、在第 5 步的窗口里跑完并自己收尾票据。
  *
  * <p>各步都幂等、互不抛异常（停机路径上任何一步出错只记日志，继续后面的步骤）；启动的第 8 / 9 步抛异常 = 拒绝启动（Spring Boot 随即关闭上下文，
@@ -165,7 +165,6 @@ public final class MatchLifecycle implements SmartLifecycle, SmartApplicationLis
     public synchronized boolean maintenanceStopAndReport(String run,Duration timeout)throws Exception {
         closeMaintenanceRoots(run);if(maintenanceQuiesced)return true;
         long until=System.nanoTime()+Math.min(timeout.toNanos(),60_000_000_000L);
-        if(global.store().maintenanceOutstanding()!=0)return false;
         synchronized(gate){if(matcherStartAttempted)matcher.stop();matcherStopped.set(true);}
         drainWorkers.run();
         if(!watches.awaitIdle(Duration.ofNanos(Math.max(0,until-System.nanoTime())))
@@ -173,7 +172,6 @@ public final class MatchLifecycle implements SmartLifecycle, SmartApplicationLis
         if(sweeperStartAttempted)sweeper.stop();
         if(consumerStartAttempted)consumer.stop();
         if(!consumerStopped.getAsBoolean())return false;
-        rankOutbox.stopSource();
         if(!global.stopAndReport(Math.max(0,until-System.nanoTime()))
                 ||!terminalReplay.stopAndReport(Math.max(0,until-System.nanoTime()))
                 ||!rankOutbox.stopAndReport(Math.max(0,until-System.nanoTime())))return false;

@@ -25,7 +25,7 @@ class PlayerTradeEligibilityTest {
             f.sql.update("INSERT INTO guild_player_state VALUES(1)"); f.sql.update("INSERT INTO guild_member VALUES(1,77)");
             assertEquals(Code.CONFLICT, assertThrows(Failure.class, () -> actual.beginFreeze(request, timeout)).code());
             assertEquals(0, f.count("player_trade_freeze")); f.sql.update("DELETE FROM guild_member");
-            f.sql.update("INSERT INTO trade_commerce VALUES(99,1,0,4)");
+            f.sql.update("INSERT INTO trade_commerce(commerce_id,seller_player_id,buyer_player_id,status) VALUES(99,1,0,4)");
             assertEquals(Code.NOT_READY, assertThrows(Failure.class, () -> actual.beginFreeze(request, timeout)).code());
             assertEquals(0, f.count("player_trade_freeze")); assertEquals(0, f.row(1).getTradeListingId());
             f.sql.update("UPDATE trade_commerce SET status=11");
@@ -39,9 +39,9 @@ class PlayerTradeEligibilityTest {
             var eligibility = new PlayerStoreAutoConfiguration().playerTradeFreezeEligibility(false);
             var store = new PlayerTradeStore(f.source, f.manager, f.clock::get, 5, null, eligibility);
             var request = new FreezeRequest(101, 1, "seller", 1); var timeout = Duration.ofSeconds(5);
-            f.sql.update("INSERT INTO trade_commerce VALUES(99,2,1,2)");
+            f.sql.update("INSERT INTO trade_commerce(commerce_id,seller_player_id,buyer_player_id,status) VALUES(99,2,1,2)");
             assertEquals(Code.NOT_READY, assertThrows(Failure.class, () -> store.beginFreeze(request, timeout)).code());
-            f.sql.update("DELETE FROM trade_commerce"); f.sql.update("INSERT INTO trade_commerce VALUES(101,1,0,3)");
+            f.sql.update("DELETE FROM trade_commerce"); f.sql.update("INSERT INTO trade_commerce(commerce_id,seller_player_id,buyer_player_id,status) VALUES(101,1,0,3)");
             assertEquals(Status.FREEZING, store.beginFreeze(request, timeout).status());
         }
     }

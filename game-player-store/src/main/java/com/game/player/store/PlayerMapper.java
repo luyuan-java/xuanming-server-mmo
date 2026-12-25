@@ -1,5 +1,7 @@
 package com.game.player.store;
 
+import com.game.player.store.audit.AuditOutboxEntry;
+import com.game.player.store.audit.AuditOutboxRow;
 import java.util.List;
 import java.util.Optional;
 import org.apache.ibatis.annotations.Arg;
@@ -48,9 +50,14 @@ public interface PlayerMapper {
     @Select("SELECT COUNT(*) FROM player WHERE account = #{account}")
     int countByAccount(@Param("account") String account);
 
-    /** 统计该区历史上已建角色总数（走 idx_player_zone，含已删除角色，删角不减）。 */
-    @Select("SELECT COUNT(*) FROM player WHERE zone_id = (CASE WHEN #{zoneId}<0 THEN #{zoneId}+4294967296 ELSE #{zoneId} END)")
-    long countByZone(@Param("zoneId") int zoneId);
+    /** 归属区在这几个区里的角色总数（走 idx_player_zone）；{@code zones} 是无符号值，不能为空。 */
+    @Select("""
+            <script>
+            SELECT COUNT(*) FROM player WHERE zone_id IN
+            <foreach collection="zones" item="zone" open="(" separator="," close=")">#{zone}</foreach>
+            </script>
+            """)
+    long countByZones(@Param("zones") List<Long> zones);
 
     @Select("SELECT " + PLAYER_COLUMNS + " FROM player WHERE player_id = #{playerId}")
     PlayerRow selectById(@Param("playerId") long playerId);
@@ -123,22 +130,6 @@ public interface PlayerMapper {
              WHERE player_id = #{playerId} AND trade_listing_id=0 AND (owner_released = 1 OR owner_lease_until < #{now})
             """)
     int claimOwnerEpoch(@Param("playerId") long playerId, @Param("now") long now, @Param("leaseUntil") long leaseUntil);
-
-    /**
-     * 历史恢复专用：调用方已在同一事务 FOR UPDATE 锁住玩家，并由独立审核上界选定严格更大的新纪元。
-     * 仍在提交语句里复核原纪元与释放/过期条件；只改归属元数据，不触碰玩家资产或其 saved_epoch。
-     */
-    @Update("""
-            UPDATE player
-               SET owner_epoch = #{nextEpoch}, owner_revision=#{nextRevision}, owner_released = 0, owner_lease_until = #{leaseUntil}, updated_at = #{now}
-             WHERE player_id = #{playerId} AND owner_epoch = #{expectedEpoch} AND trade_listing_id=0
-               AND owner_revision=#{expectedRevision}
-               AND (owner_released = 1 OR owner_lease_until < #{now})
-            """)
-    int recoverOwnerEpoch(@Param("playerId") long playerId, @Param("expectedEpoch") long expectedEpoch,
-                          @Param("expectedRevision") long expectedRevision,@Param("nextRevision") long nextRevision,
-                          @Param("nextEpoch") long nextEpoch, @Param("now") long now,
-                          @Param("leaseUntil") long leaseUntil);
 
     @Select("SELECT owner_epoch FROM player WHERE player_id = #{playerId}")
     Long selectOwnerEpoch(@Param("playerId") long playerId);
@@ -255,60 +246,67 @@ public interface PlayerMapper {
     PlayerStore.FinalSaveRow selectFinalSave(@Param("playerId") long playerId, @Param("epoch") long epoch);
 
     @Insert("""
-            INSERT INTO player_final_save (player_id,owner_epoch,save_seq,protocol_version,source_instance,status,
-                    created_at,next_attempt_at) VALUES (#{playerId},#{epoch},1,1,#{source},'OPEN',#{now},#{now})
+            INSERT INTO player_final_save (player_id,owner_epoch,work_shard,save_seq,protocol_version,source_instance,status,
+                    created_at,next_attempt_at) VALUES (#{playerId},#{epoch},#{shard},1,1,#{source},'OPEN',#{now},#{reviewAt})
             """)
-    int insertFinalAdmission(@Param("playerId") long playerId,@Param("epoch") long epoch,
-                            @Param("source") String source,@Param("now") long now);
+    int insertFinalAdmission(@Param("playerId") long playerId,@Param("epoch") long epoch,@Param("shard") int shard,
+                            @Param("source") String source,@Param("now") long now,@Param("reviewAt") long reviewAt);
 
     /** 只在已锁P且核原调用身份的新load中登记；旧空准入不允许UPDATE补权。 */
     @Insert("""
-            INSERT INTO player_final_save (player_id,owner_epoch,save_seq,protocol_version,source_instance,status,
+            INSERT INTO player_final_save (player_id,owner_epoch,work_shard,save_seq,protocol_version,source_instance,status,
                     admission_proto,created_at,next_attempt_at)
-            VALUES (#{playerId},#{epoch},1,1,#{source},'OPEN',#{admission},#{now},#{now})
+            VALUES (#{playerId},#{epoch},#{shard},1,1,#{source},'OPEN',#{admission},#{now},#{reviewAt})
             """)
-    int insertFinalAdmissionOriginal(@Param("playerId") long playerId,@Param("epoch") long epoch,
-                                     @Param("source") String source,@Param("admission") byte[] admission,@Param("now") long now);
+    int insertFinalAdmissionOriginal(@Param("playerId") long playerId,@Param("epoch") long epoch,@Param("shard") int shard,
+                                     @Param("source") String source,@Param("admission") byte[] admission,@Param("now") long now,
+                                     @Param("reviewAt") long reviewAt);
 
     @Select("SELECT admission_proto FROM player_final_save WHERE player_id=#{playerId} AND owner_epoch=#{epoch} FOR UPDATE")
     // Optional明确这是单行BLOB，避免Mapper把byte[]当作多行byte结果集。
     Optional<byte[]> selectFinalAdmissionProto(@Param("playerId") long playerId,@Param("epoch") long epoch);
 
     @Insert("""
-            INSERT INTO player_final_save (player_id,owner_epoch,save_seq,protocol_version,source_instance,status,
+            INSERT INTO player_final_save (player_id,owner_epoch,work_shard,save_seq,protocol_version,source_instance,status,
                     level,scene_config_id,pos_x,pos_y,pos_z,appearance_id,afk_pass_expires_at,afk_pass_last_req_id,
                     data,payload_digest,created_at,next_attempt_at)
-            VALUES (#{row.playerId},#{row.ownerEpoch},1,1,#{source},'PENDING',#{row.level},(CASE WHEN #{row.sceneConfigId}<0 THEN #{row.sceneConfigId}+4294967296 ELSE #{row.sceneConfigId} END),
+            VALUES (#{row.playerId},#{row.ownerEpoch},#{shard},1,1,#{source},'PENDING',#{row.level},(CASE WHEN #{row.sceneConfigId}<0 THEN #{row.sceneConfigId}+4294967296 ELSE #{row.sceneConfigId} END),
                     #{row.posX},#{row.posY},#{row.posZ},#{row.appearanceId},#{row.afkPassExpiresAt},#{row.afkPassLastReqId},
                     #{data},#{digest},#{now},#{now})
             """)
-    int insertFinalSave(@Param("row") PlayerRow row,@Param("data") byte[] data,@Param("digest") byte[] digest,
+    int insertFinalSave(@Param("row") PlayerRow row,@Param("shard") int shard,@Param("data") byte[] data,@Param("digest") byte[] digest,
                         @Param("source") String source,@Param("now") long now);
 
     @Update("UPDATE player_final_save SET status='PENDING',level=#{row.level},scene_config_id=(CASE WHEN #{row.sceneConfigId}<0 THEN #{row.sceneConfigId}+4294967296 ELSE #{row.sceneConfigId} END),pos_x=#{row.posX},pos_y=#{row.posY},pos_z=#{row.posZ},appearance_id=#{row.appearanceId},afk_pass_expires_at=#{row.afkPassExpiresAt},afk_pass_last_req_id=#{row.afkPassLastReqId},data=#{data},payload_digest=#{digest},created_at=#{now},next_attempt_at=#{now} WHERE player_id=#{row.playerId} AND owner_epoch=#{row.ownerEpoch} AND " + EXACT_OPEN + " AND save_seq=1 AND protocol_version=1 AND source_instance=#{source}")
     int registerOpenFinalSave(@Param("row") PlayerRow row,@Param("data") byte[] data,@Param("digest") byte[] digest,
                              @Param("source") String source,@Param("now") long now);
 
-    @Update("UPDATE player_final_save SET status='APPLIED',applied_at=#{now},last_error_code='' WHERE player_id=#{playerId} AND owner_epoch=#{epoch} AND " + EXACT_PENDING + " AND payload_digest=#{digest}")
+    /** 存档字节同时清空：内容已在 player_state，收据只留摘要，不给每名玩家多存一份。 */
+    @Update("UPDATE player_final_save SET status='APPLIED',data=NULL,applied_at=#{now},next_attempt_at=#{reviewAt},last_error_code='' WHERE player_id=#{playerId} AND owner_epoch=#{epoch} AND " + EXACT_PENDING + " AND payload_digest=#{digest}")
     int markFinalApplied(@Param("playerId") long playerId,@Param("epoch") long epoch,
-                         @Param("digest") byte[] digest,@Param("now") long now);
+                         @Param("digest") byte[] digest,@Param("now") long now,@Param("reviewAt") long reviewAt);
 
-    @Select("SELECT player_id,owner_epoch FROM player_final_save WHERE " + EXACT_PENDING + " AND next_attempt_at <= #{now} ORDER BY next_attempt_at,player_id,owner_epoch LIMIT #{limit}")
+    /** 逐字节判断用不上索引，所以同时写状态等值；下一条同理。 */
+    @Select("SELECT player_id,owner_epoch FROM player_final_save WHERE work_shard=#{shard} AND status='PENDING' AND " + EXACT_PENDING + " AND next_attempt_at <= #{now} ORDER BY next_attempt_at,player_id,owner_epoch LIMIT #{limit}")
     @ConstructorArgs({@Arg(column="player_id",javaType=long.class),@Arg(column="owner_epoch",javaType=long.class)})
-    List<PlayerStore.FinalSaveKey> selectDueFinalSaves(@Param("now") long now,@Param("limit") int limit);
+    List<PlayerStore.FinalSaveKey> selectDueFinalSaves(@Param("shard") int shard,@Param("now") long now,@Param("limit") int limit);
 
     @Update("UPDATE player_final_save SET next_attempt_at=#{next},attempt_count=LEAST(attempt_count+1,9223372036854775806),last_error_code=#{code} WHERE player_id=#{playerId} AND owner_epoch=#{epoch} AND " + EXACT_PENDING)
     int postponeFinalSave(@Param("playerId") long playerId,@Param("epoch") long epoch,
                           @Param("next") long next,@Param("code") String code);
 
-    @Select("SELECT f.player_id,f.owner_epoch FROM player_final_save f JOIN player p ON p.player_id=f.player_id AND p.owner_epoch>f.owner_epoch WHERE f.status=#{status} AND (" + EXACT_OPEN + " OR " + EXACT_APPLIED + ") AND f.created_at < #{cutoff} AND (" + EXACT_OPEN + " OR f.applied_at < #{cutoff}) ORDER BY f.created_at,f.player_id,f.owner_epoch LIMIT #{limit}")
+    /** 保留期满的收据。看过的行不是删掉就是把时刻往后推，都离开这个范围，所以每轮只读还没看的。 */
+    @Select("SELECT player_id,owner_epoch FROM player_final_save WHERE work_shard=#{shard} AND status IN ('OPEN','APPLIED') AND (" + EXACT_OPEN + " OR " + EXACT_APPLIED + ") AND next_attempt_at <= #{now} LIMIT #{limit}")
     @ConstructorArgs({@Arg(column="player_id",javaType=long.class),@Arg(column="owner_epoch",javaType=long.class)})
-    List<PlayerStore.FinalSaveKey> selectRetiredFinalKeys(@Param("status") String status,
-            @Param("cutoff") long cutoff,@Param("limit") int limit);
+    List<PlayerStore.FinalSaveKey> selectExpiredFinalReceipts(@Param("shard") int shard,@Param("now") long now,@Param("limit") int limit);
 
     /** 调用方已先锁player并证明owner_epoch更大；PENDING永不进入此删除入口。 */
-    @Delete("DELETE FROM player_final_save WHERE player_id=#{playerId} AND owner_epoch=#{epoch} AND created_at < #{cutoff} AND (" + EXACT_OPEN + " OR (" + EXACT_APPLIED + " AND applied_at < #{cutoff}))")
-    int deleteRetiredFinal(@Param("playerId") long playerId,@Param("epoch") long epoch,@Param("cutoff") long cutoff);
+    @Delete("DELETE FROM player_final_save WHERE player_id=#{playerId} AND owner_epoch=#{epoch} AND next_attempt_at <= #{now} AND (" + EXACT_OPEN + " OR " + EXACT_APPLIED + ")")
+    int deleteRetiredFinal(@Param("playerId") long playerId,@Param("epoch") long epoch,@Param("now") long now);
+
+    /** 仍是当前归属代的收据：再留一个周期。 */
+    @Update("UPDATE player_final_save SET next_attempt_at=#{reviewAt} WHERE player_id=#{playerId} AND owner_epoch=#{epoch} AND next_attempt_at <= #{now} AND (" + EXACT_OPEN + " OR " + EXACT_APPLIED + ")")
+    int keepFinalReceipt(@Param("playerId") long playerId,@Param("epoch") long epoch,@Param("now") long now,@Param("reviewAt") long reviewAt);
 
     /** 批量续约：只续仍由对应 epoch 持有的归属。返回匹配的行数（驱动默认 useAffectedRows=false，即 found rows）。 */
     @Update({"<script>",
@@ -325,6 +323,44 @@ public interface PlayerMapper {
             "<foreach collection='leases' item='l' open='(' separator=',' close=')'>(#{l.playerId}, #{l.ownerEpoch})</foreach>",
             "</script>"})
     List<Long> selectStillHeld(@Param("leases") List<OwnerLease> leases);
+
+    // ---------------------------------------------------------------- 审计发件箱
+
+    /** 只在存档事务里调用。同一笔存盘重试撞上同一行时保持原样。 */
+    @Insert({"<script>",
+            "INSERT INTO player_audit_outbox (shard, kind, created_ms, player_id, record_id, payload) VALUES",
+            "<foreach collection='entries' item='e' separator=','>",
+            "(#{e.shard}, #{e.kind}, #{createdMs}, #{e.playerId}, #{e.recordId}, #{e.payload})</foreach>",
+            " ON DUPLICATE KEY UPDATE record_id = VALUES(record_id)",
+            "</script>"})
+    int insertAuditOutbox(@Param("entries") List<AuditOutboxEntry> entries, @Param("createdMs") long createdMs);
+
+    /** 一个（片, 种类）里最老一行的入箱时刻；没有行返回 null。 */
+    @Select("SELECT created_ms FROM player_audit_outbox WHERE shard = #{shard} AND kind = #{kind}"
+            + " ORDER BY created_ms, player_id, record_id LIMIT 1")
+    Long selectOldestAuditOutboxMs(@Param("shard") int shard, @Param("kind") int kind);
+
+    /** 一个（片, 种类）里还没转发出去的行各是谁的，一行一个；取满 {@code limit} 就是没看全。 */
+    @Select("SELECT player_id FROM player_audit_outbox WHERE shard = #{shard} AND kind = #{kind} LIMIT #{limit}")
+    List<Long> selectAuditOutboxPlayers(@Param("shard") int shard, @Param("kind") int kind, @Param("limit") int limit);
+
+    /** 一个（片, 种类）里主键在 (createdMs, playerId, recordId) 之后的一批行，从老到新。 */
+    @Select("SELECT created_ms, player_id, record_id, payload FROM player_audit_outbox"
+            + " WHERE shard = #{shard} AND kind = #{kind} AND created_ms >= #{createdMs}"
+            + " AND (created_ms > #{createdMs} OR player_id > #{playerId} OR (player_id = #{playerId} AND record_id > #{recordId}))"
+            + " ORDER BY created_ms, player_id, record_id LIMIT #{limit}")
+    @ConstructorArgs({
+            @Arg(column = "created_ms", javaType = long.class), @Arg(column = "player_id", javaType = long.class),
+            @Arg(column = "record_id", javaType = long.class), @Arg(column = "payload", javaType = byte[].class)})
+    List<AuditOutboxRow> selectAuditOutboxAfter(@Param("shard") int shard, @Param("kind") int kind,
+            @Param("createdMs") long createdMs, @Param("playerId") long playerId, @Param("recordId") long recordId,
+            @Param("limit") int limit);
+
+    @Delete({"<script>",
+            "DELETE FROM player_audit_outbox WHERE shard = #{shard} AND kind = #{kind} AND (created_ms, player_id, record_id) IN",
+            "<foreach collection='rows' item='r' open='(' separator=',' close=')'>(#{r.createdMs}, #{r.playerId}, #{r.recordId})</foreach>",
+            "</script>"})
+    int deleteAuditOutbox(@Param("shard") int shard, @Param("kind") int kind, @Param("rows") List<AuditOutboxRow> rows);
 
     // ---------------------------------------------------------------- 实名认证、账号注销与渠道身份
 
@@ -434,11 +470,48 @@ public interface PlayerMapper {
     @Delete("DELETE FROM player_state WHERE player_id = #{playerId}")
     int deletePlayerState(@Param("playerId") long playerId);
 
+    @Delete("DELETE FROM player_final_save WHERE player_id = #{playerId}")
+    int deletePlayerFinalSaves(@Param("playerId") long playerId);
+
     @Delete("DELETE FROM player_name_hold WHERE owner_player_id = #{playerId}")
     int deleteNameHoldsByOwner(@Param("playerId") long playerId);
 
     @Delete("DELETE FROM player WHERE player_id = #{playerId} AND account = #{account} AND trade_listing_id = 0")
     int deletePlayerForAccount(@Param("playerId") long playerId, @Param("account") String account);
+
+    @Insert("""
+            INSERT INTO account_role_removal (player_id, account, owner_revision, started_ms)
+            VALUES (#{playerId}, #{account}, #{ownerRevision}, #{startedMs})
+            """)
+    int insertRoleRemoval(@Param("playerId") long playerId, @Param("account") String account,
+                          @Param("ownerRevision") long ownerRevision, @Param("startedMs") long startedMs);
+
+    @Select("SELECT player_id FROM account_role_removal WHERE account = #{account} ORDER BY player_id")
+    List<Long> selectRoleRemovals(@Param("account") String account);
+
+    /** 待清名单里账号没在注销（{@code deletion_state} 不是 2）的角色，最老的在前。只看名单最前面 1000 条：清理停摆时名单会一直变长。 */
+    @Select("""
+            SELECT r.player_id FROM (SELECT player_id, account, started_ms FROM account_role_removal
+                                      ORDER BY started_ms, player_id LIMIT 1000) r
+              LEFT JOIN account a ON a.account = r.account
+             WHERE a.account IS NULL OR a.deletion_state <> 2
+             ORDER BY r.started_ms, r.player_id LIMIT #{limit}
+            """)
+    List<Long> selectRoleRemovalsOutsideDeletion(@Param("limit") int limit);
+
+    @Delete("DELETE FROM account_role_removal WHERE player_id = #{playerId}")
+    int deleteRoleRemoval(@Param("playerId") long playerId);
+
+    /** 数到 1 万为止：积压越重越要靠这份读数，不能让它越重越慢。 */
+    @Select("""
+            SELECT COUNT(*) FROM (SELECT 1 FROM account
+                                   WHERE deletion_state IN (1, 2) AND deletion_execute_after_ms <= #{dueBeforeMs} LIMIT 10000) overdue
+            """)
+    long countDeletionsDueBefore(@Param("dueBeforeMs") long dueBeforeMs);
+
+    /** 待清名单是空的返回 null。 */
+    @Select("SELECT started_ms FROM account_role_removal ORDER BY started_ms LIMIT 1")
+    Long selectOldestRoleRemovalStart();
 
     @Insert("""
             INSERT INTO account_channel_identity (account, channel, open_id, updated_at)

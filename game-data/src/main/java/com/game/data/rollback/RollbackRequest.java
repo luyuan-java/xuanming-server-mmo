@@ -21,6 +21,7 @@ import java.util.stream.Collectors;
  * @param snapshotId       按号选快照（只允许单个玩家）；与 targetTimeMs 二选一
  * @param targetTimeMs     按时刻选快照（该时刻之前最近的一份，不含安全快照）
  * @param sections         空 = FULL
+ * @param acceptDivergence 接受帮会、账本差集、付款三道检查列出的分歧与「说不准」（§4.6）；回收逆转另由 acceptRecallReversal 放行
  */
 public record RollbackRequest(Scope scope, List<Long> players, List<Integer> zones, boolean allZones, Long snapshotId,
                               Long targetTimeMs, Set<RollbackSection> sections, IfOnline ifOnline,
@@ -38,10 +39,15 @@ public record RollbackRequest(Scope scope, List<Long> players, List<Integer> zon
         REJECT, KICK
     }
 
-    /** 请求体（JSON）。玩家号、快照号是十进制字符串（uint64）。 */
+    /** 请求体（JSON）。玩家号、快照号是十进制字符串（uint64）；真跑必须带双人复核批准记录。 */
     public record Body(String scope, List<String> players, List<Long> zones, Boolean allZones, String snapshotId,
                        Long targetTimeMs, List<String> sections, String ifOnline, Boolean acceptDivergence,
-                       Boolean acceptRecallReversal, String reason, Boolean dryRun) {
+                       Boolean acceptRecallReversal, String reason, Boolean dryRun, OpsRequests.Approval approval) {
+
+        /** 只预演（缺省是真跑）。 */
+        public boolean preview() {
+            return Boolean.TRUE.equals(dryRun);
+        }
     }
 
     /**
@@ -130,7 +136,7 @@ public record RollbackRequest(Scope scope, List<Long> players, List<Integer> zon
         }
         return new RollbackRequest(scope, List.copyOf(players), List.copyOf(zones), allZones, snapshotId, target,
                 sections, ifOnline, Boolean.TRUE.equals(body.acceptDivergence()),
-                Boolean.TRUE.equals(body.acceptRecallReversal()), reason, Boolean.TRUE.equals(body.dryRun()));
+                Boolean.TRUE.equals(body.acceptRecallReversal()), reason, body.preview());
     }
 
     /** allZones 展开之后的请求（区号来自区服目录）。 */

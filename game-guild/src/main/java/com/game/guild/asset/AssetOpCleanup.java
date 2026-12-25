@@ -69,7 +69,7 @@ public final class AssetOpCleanup {
             firstDelay = ThreadLocalRandom.current().nextLong(interval.toMillis());
             scheduler.scheduleWithFixedDelay(this::runOnceGuarded, firstDelay, interval.toMillis(), TimeUnit.MILLISECONDS);
         }
-        log.info("[GuildAsset] 账本清理已启动 interval={} 首轮延迟={}ms terminal_retention={} counter_retention={}", interval,
+        log.info("[GuildAsset] ledger cleanup started: interval={} firstDelayMs={} terminalRetention={} counterRetention={}", interval,
                 firstDelay, terminalRetention, counterRetention);
     }
 
@@ -92,11 +92,11 @@ public final class AssetOpCleanup {
                     ? store.cleanupOnce(clockMs.getAsLong(), terminalRetention, counterRetention)
                     : store.cleanupOnce(clockMs.getAsLong(), terminalRetention, counterRetention, filter);
             if (report.assetOpsDeleted() > 0 || report.countersDeleted() > 0 || report.clientRequestsDeleted() > 0) {
-                log.info("[GuildAsset] 清理一轮：终态指令行 {}，计数行 {}，幂等键去重记录 {}", report.assetOpsDeleted(),
+                log.info("[GuildAsset] cleanup round deleted: terminalOps={} counters={} clientRequests={}", report.assetOpsDeleted(),
                         report.countersDeleted(), report.clientRequestsDeleted());
             }
         } catch (Throwable t) {
-            log.error("[GuildAsset] 清理出错（本轮作废，下一轮照常）", t);
+            log.error("[GuildAsset] cleanup round failed, the next round runs as usual", t);
         }
     }
 

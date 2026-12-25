@@ -324,7 +324,7 @@ class SeasonFeatureAndServiceTest {
 
         // 赋予真实全量技能目录并让玩家达到解锁等级
         ScenePlayer player = enterLevelPlayer(f, 11, 1001L, 60);
-        // 用真实配表构建技能目录（FakeSceneTables 的默认目录仅含通用旧技能，这里验证全量目录行为）
+        // 用真实配表构建技能目录（FakeSceneTables 的目录只有三条手造技能，这里验证全量目录行为）
         ScenePlayer realCatalogPlayer = com.game.scene.world.WorldTestAccess.playerWithCatalog(
                 player.playerId(), player.classId(), 60,
                 BattleFixture.persistentState(player), ClassSkillCatalog.from(BattleFixture.CONFIG));

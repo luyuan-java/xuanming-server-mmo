@@ -47,6 +47,7 @@ class ConfirmResendTest {
 
         h.service().submit(A, SubmitBattleActionRequest.newBuilder().setBattleId(4002)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, MONSTER)).build());
+        h.startReadyRound(4002);
         assertThat(h.service().roomCount()).isZero();
         h.scheduler.advanceTo(RoomHarness.T0 + 400_000);
 

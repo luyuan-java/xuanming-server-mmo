@@ -1,12 +1,15 @@
 package com.game.match.spectate;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
+import com.game.common.workshard.LoopLiveness;
 import com.game.match.gather.BattleNodes;
 import com.game.match.global.GlobalWatchAuthority;
 import com.game.match.global.pb.GlobalWatchingRow;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.placement.PlacementDialer;
 import com.game.match.proto.BattlePlacement;
+import com.game.match.support.FleetLoops;
 import com.game.proto.*;
 import java.time.Duration;
 import java.util.*;
@@ -29,6 +32,8 @@ public final class SqlSpectateStore implements SpectateStore,AutoCloseable {
     /** JDK 21 虚拟线程按任务派生 + Semaphore 有界并发，避免池化虚拟线程反模式。 */
     private final ExecutorService workers=Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("match-watch-recovery-",0).factory());
     private final Semaphore workerPermits=new Semaphore(8);
+    private final LoopLiveness recovery=new LoopLiveness("match","watch_recovery");
+    private final LoopLiveness requestPurge=new LoopLiveness("match","watch_request_purge",Duration.ofMillis(REQUEST_PURGE_PERIOD_MS));
     private long afterMs,afterPlayer;
     private long upperMs,upperPlayer;
     private boolean scanning;
@@ -47,9 +52,12 @@ public final class SqlSpectateStore implements SpectateStore,AutoCloseable {
         return nodes.lookup(placement.getBattleNodeId(),placement.getBattleInstanceId(),d);
     }
     public void start(){
-        timer.scheduleWithFixedDelay(this::recover,1000,1000,TimeUnit.MILLISECONDS);
-        timer.scheduleWithFixedDelay(this::purgeRequests,REQUEST_PURGE_PERIOD_MS,REQUEST_PURGE_PERIOD_MS,TimeUnit.MILLISECONDS);
+        if(!FleetLoops.runHere(recovery,requestPurge))return;
+        timer.scheduleWithFixedDelay(()->recovery.runGuarded(this::recover),1000,1000,TimeUnit.MILLISECONDS);
+        timer.scheduleWithFixedDelay(()->requestPurge.runGuarded(this::purgeRequests),REQUEST_PURGE_PERIOD_MS,REQUEST_PURGE_PERIOD_MS,TimeUnit.MILLISECONDS);
     }
+    /** 两个定时循环的活性，由装配绑到指标上。 */
+    public List<LoopLiveness> liveness(){return List.of(recovery,requestPurge);}
     @Override public boolean sqlAuthority(){return true;}
     @Override public Entry entry(long player,Deadline d){throw new SecurityException("全球观战入口必须带原SessionContext");}
     @Override public Acquire acquire(long player,String mark,Deadline d){throw new SecurityException("全球观战保留必须带永久原UUID");}
@@ -74,12 +82,14 @@ public final class SqlSpectateStore implements SpectateStore,AutoCloseable {
     }
     @Override public Map<Long,String> marksOf(List<Long> players,Deadline d){return authority.marks(players,d);}
     @Override public Snapshot read(long battle,Deadline d){return authority.formation(battle,d);}
-    @Override public Pick pickRandom(double random,Deadline d){return authority.pick(random,d);}
+    @Override public Pick pickRandom(double random,Deadline d){return pickRandom(random,ReleaseTrack.STABLE,d);}
+    @Override public Pick pickRandom(double random,ReleaseTrack viewer,Deadline d){return authority.pick(random,viewer,d);}
     // 以下仅展示清理；不能删除权威Formation、原参战票或观战许可。
     @Override public boolean evict(Eviction e,Deadline d){return false;}
     @Override public void evictAsync(List<Eviction> batch){}
     @Override public boolean publish(BattlePlacement placement,Deadline d){return read(placement.getBattleId(),d).published();}
-    @Override public Listed list(int limit,Deadline d){return authority.list(limit,d);}
+    @Override public Listed list(int limit,Deadline d){return list(limit,ReleaseTrack.STABLE,d);}
+    @Override public Listed list(int limit,ReleaseTrack viewer,Deadline d){return authority.list(limit,viewer,d);}
     @Override public Map<Long,Record> readPlacements(List<Long> ids,Deadline d){
         if(ids.size()>50)throw new IllegalArgumentException("观战批读超过50");Map<Long,Record> result=new LinkedHashMap<>();for(long id:new LinkedHashSet<>(ids))result.put(id,read(id,d).record());return result;
     }
@@ -156,11 +166,11 @@ public final class SqlSpectateStore implements SpectateStore,AutoCloseable {
         metrics.watchUnprovenClose(reason);
         log.info("原观战不带取消证明关闭 player={} mark={} reason={}",Long.toUnsignedString(work.getPlayerId()),work.getMark(),reason);
     }
-    /** 只在同run根cut且所有SQL原件已有终局后调用，返回真实timer/workers join结果。 */
+    /** 只在同run根cut之后调用，返回真实timer/workers join结果。 */
     public boolean stopAndReport(long nanos)throws InterruptedException{
         long until=System.nanoTime()+Math.max(0,Math.min(nanos,10_000_000_000L));timer.shutdown();
         if(!timer.awaitTermination(Math.max(0,until-System.nanoTime()),TimeUnit.NANOSECONDS))return false;
         workers.shutdown();return workers.awaitTermination(Math.max(0,until-System.nanoTime()),TimeUnit.NANOSECONDS);
     }
-    @Override public void close(){timer.shutdownNow();workers.shutdown();try{if(!workers.awaitTermination(5,TimeUnit.SECONDS))workers.shutdownNow();}catch(InterruptedException stop){Thread.currentThread().interrupt();workers.shutdownNow();}}
+    @Override public void close(){timer.shutdownNow();recovery.close();requestPurge.close();workers.shutdown();try{if(!workers.awaitTermination(5,TimeUnit.SECONDS))workers.shutdownNow();}catch(InterruptedException stop){Thread.currentThread().interrupt();workers.shutdownNow();}}
 }

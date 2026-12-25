@@ -107,6 +107,8 @@ class FairMonetizationB3SceneTest {
                 UnlockPetSquadPresetSlotRequest.newBuilder().setClientRequestId(299)
                         .setExpectedUnlockedSlots(5).setExpectedPriceDiamond(60).build());
         assertThat(cap.response().getErrorMessage().getId()).isEqualTo(PetErrorTip.pet_error.kPetSquadMaxSlotsReached_VALUE);
+        assertThat(cap.response().getUnlockedSlots()).as("拒绝也带权威槽数与余额").isEqualTo(5);
+        assertThat(cap.response().getDiamondBalance()).isEqualTo(20L);
 
         // 传入未拥有灵宠 ID 拒 kPetNotFound (26000)
         SavePetSquadPresetResponse invalidPet = f.pets.saveSquadPreset(player,
@@ -143,6 +145,8 @@ class FairMonetizationB3SceneTest {
                     f.clock.epochMillis());
             assertThat(r.response().getErrorMessage().getId()).isZero();
             assertThat(r.response().getNewCapacity()).isEqualTo(12 + i * 12);
+            assertThat(r.response().getMaxCapacity()).isEqualTo(48);
+            assertThat(r.response().getDiamondBalance()).isEqualTo(200L - i * 60L);
         }
         SeasonService.ExpandSavedBuildOutcome maxed = f.season.expandSavedBuildSlots(player,
                 ExpandSavedBuildSlotsRequest.newBuilder().setClientRequestId(399)

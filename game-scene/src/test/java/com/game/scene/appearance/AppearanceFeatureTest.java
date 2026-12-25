@@ -95,7 +95,7 @@ class AppearanceFeatureTest {
                     appearanceService.initializeOnLoad(player);
                 }, PlayerSnapshots.NONE);
         handler = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS, RunMode.DEV,
-                List.of(new AppearanceFeature(appearanceService)));
+                List.of(new AppearanceFeature(appearanceService, null)));
         Scene scene = world.createScene(1);
 
         PlayerState.Builder state = PlayerState.newBuilder();
@@ -141,9 +141,9 @@ class AppearanceFeatureTest {
         assertThat(infoResp.getErrorMessage().getId()).isZero();
         assertThat(infoResp.getInfo().getOwnedCardCount()).isEqualTo(1);
         assertThat(infoResp.getInfo().getMallPriceFen()).isEqualTo(1000L);
-        assertThat(infoResp.getInfo().getAppearancesCount()).isEqualTo(41);
+        assertThat(infoResp.getInfo().getAppearancesCount()).isEqualTo(241);
         assertThat(infoResp.getInfo().getAppearancesList().stream()
-                .filter(e -> e.getCardUnlockable()).count()).isEqualTo(40);
+                .filter(e -> e.getCardUnlockable()).count()).isEqualTo(240);
         assertThat(infoResp.getInfo().getAppearancesList().stream()
                 .filter(e -> !e.getCardUnlockable()).map(e -> e.getAppearanceId()).toList())
                 .containsExactly("20_star_formation_master_girl");
@@ -308,7 +308,7 @@ class AppearanceFeatureTest {
         start("00_reference_topright_boy", 1);
         GetAppearanceInfoResponse init = GetAppearanceInfoResponse.parseFrom(
                 call("GetAppearanceInfo", GetAppearanceInfoRequest.getDefaultInstance()).getSerializedMessage());
-        assertThat(init.getInfo().getSeriesProgressCount()).isEqualTo(5);
+        assertThat(init.getInfo().getSeriesProgressCount()).isEqualTo(9);
         var lantern = init.getInfo().getSeriesProgress(0);
         assertThat(lantern.getSeriesId()).isEqualTo(1);
         assertThat(lantern.getSeriesKey()).isEqualTo("lantern_courtyard");
@@ -359,7 +359,7 @@ class AppearanceFeatureTest {
         assertThat(AppearanceTables.biographyFieldsValid("星璇", "", "小传", "十八星印", "   ")).isFalse();
 
         var rows = config.characterAppearance().all();
-        assertThat(rows).hasSize(41);
+        assertThat(rows).hasSize(241);
         assertThat(rows).allSatisfy(row -> {
             assertThat(AppearanceTables.biographyFieldsValid(
                     row.getArchiveName(), row.getNickname(), row.getBiographySummary(),
@@ -704,37 +704,53 @@ class AppearanceFeatureTest {
                 f.pushes(friend, claimId).stream().filter(m -> m.getId() == cl2).findFirst().orElseThrow().getSerializedMessage());
         assertThat(dupClaim.getErrorMessage().getId()).isEqualTo(AppearanceService.CELEBRATION_ALREADY_CLAIMED);
 
-        // 3. 好友赠礼：未满 7 天拒；满 7 天扣真实灵石并入箱 + M-4 拒付撤销清除位图
-        List<com.game.proto.player_inbox.CosmeticGiftCreditPayload> queued = new java.util.ArrayList<>();
-        f.appearance.withFriend7DayVerifier((a, b) -> false)
-                .withGiftInboxDispatcher((targetId, payload) -> { queued.add(payload); return true; });
+        // 3. 好友赠礼：应答只说「处理中」，好友核对通过才扣真实灵石，结局另推；落盘后投给对方。各种失败怎么收见 CosmeticGiftServiceTest
+        int infoId = Contracts.REGISTRY.requireId(SERVICE, "GetAppearanceInfo");
+        long i1 = f.request(player, infoId, GetAppearanceInfoRequest.getDefaultInstance());
+        var info = GetAppearanceInfoResponse.parseFrom(
+                f.pushes(player, infoId).stream().filter(m -> m.getId() == i1).findFirst().orElseThrow().getSerializedMessage());
+        assertThat(info.getInfo().getCosmeticGiftSendEnabled()).isTrue();
+        long giftPrice = info.getInfo().getShowcaseCosmeticsList().stream()
+                .filter(cosmetic -> cosmetic.getConfigId() == 2).findFirst().orElseThrow().getGiftPriceDiamond();
+        assertThat(giftPrice).isEqualTo(80L);
+
         int giftId = Contracts.REGISTRY.requireId(SERVICE, "SendCosmeticGift");
         long g1 = f.request(player, giftId, com.game.proto.SendCosmeticGiftRequest.newBuilder()
                 .setClientRequestId(9405L).setTargetPlayerId(friend.playerId())
                 .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_SHOWCASE)
-                .setTargetIdU32(2).setExpectedPriceDiamond(80L).build());
-        var notFriend = com.game.proto.SendCosmeticGiftResponse.parseFrom(
+                .setTargetIdU32(2).setExpectedPriceDiamond(giftPrice)
+                .setClientChannel(com.game.proto.CosmeticGiftClientChannel.COSMETIC_GIFT_CLIENT_CHANNEL_GLOBAL_ANDROID).build());
+        var giftAccepted = com.game.proto.SendCosmeticGiftResponse.parseFrom(
                 f.pushes(player, giftId).stream().filter(m -> m.getId() == g1).findFirst().orElseThrow().getSerializedMessage());
-        assertThat(notFriend.getErrorMessage().getId()).isEqualTo(AppearanceService.GIFT_NOT_FRIEND_7_DAYS);
+        assertThat(giftAccepted.getPending()).isTrue();
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(500L);
 
-        f.appearance.withFriend7DayVerifier((a, b) -> true);
-        long g2 = f.request(player, giftId, com.game.proto.SendCosmeticGiftRequest.newBuilder()
-                .setClientRequestId(9406L).setTargetPlayerId(friend.playerId())
-                .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_SHOWCASE)
-                .setTargetIdU32(2).setExpectedPriceDiamond(80L).build());
-        var giftOk = com.game.proto.SendCosmeticGiftResponse.parseFrom(
-                f.pushes(player, giftId).stream().filter(m -> m.getId() == g2).findFirst().orElseThrow().getSerializedMessage());
-        assertThat(giftOk.getErrorMessage().getId()).isZero();
-        assertThat(giftOk.getSpentDiamond()).isEqualTo(80L);
-        assertThat(queued).hasSize(1);
+        f.giftRemote.checks.remove().reply().complete(new CosmeticGiftRemote.SocialVerdict(true, false, true));
+        f.drain();
+        var giftResult = com.game.proto.CosmeticGiftSendResultNotify.parseFrom(f.pushes(player,
+                Contracts.REGISTRY.requireId(SERVICE, "NotifyCosmeticGiftSendResult")).getLast().getSerializedMessage());
+        assertThat(giftResult.getErrorMessage().getId()).isZero();
+        assertThat(giftResult.getSpentDiamond()).isEqualTo(80L);
+        assertThat(player.wallet().balance(com.game.scene.player.Wallet.DIAMOND)).isEqualTo(420L);
 
-        assertThat(f.appearance.applyCosmeticGiftCredit(friend, queued.getFirst(), f.travelPass)).isTrue();
-        friend.appearance().setEquippedShowcaseCosmetic(1, 2);
-        assertThat(f.appearance.applyCosmeticGiftRevoke(friend, com.game.proto.player_inbox.CosmeticGiftRevokePayload.newBuilder()
-                .setGiftId(queued.getFirst().getGiftId()).setSenderPlayerId(player.playerId())
+        f.completeSaves(com.game.scene.world.PlayerRepository.ProgressResult.SAVED);
+        f.gifts.tick();
+        var credit = f.giftRemote.credits.remove();
+        assertThat(credit.targetPlayerId()).isEqualTo(friend.playerId());
+        assertThat(f.gifts.applyCredit(friend, credit.payload())).isEqualTo(new com.game.scene.inbox.InboxConsumers.Applied());
+        long e1 = f.request(friend, equipShowcaseId, com.game.proto.EquipShowcaseCosmeticRequest.newBuilder()
+                .setClientRequestId(9406L).setSlotKind(1).setCosmeticId(2).setExpectFreeEquip(true).build());
+        assertThat(com.game.proto.EquipShowcaseCosmeticResponse.parseFrom(
+                f.pushes(friend, equipShowcaseId).stream().filter(m -> m.getId() == e1).findFirst().orElseThrow().getSerializedMessage())
+                .getEquippedCosmeticId()).as("收到的礼已归受赠方，免费穿上").isEqualTo(2);
+
+        // 渠道撤销付款：收回这一件并脱下来
+        assertThat(f.gifts.applyRevoke(friend, com.game.proto.player_inbox.CosmeticGiftRevokePayload.newBuilder()
+                .setGiftId(credit.payload().getGiftId()).setSenderPlayerId(player.playerId())
                 .setTargetKind(com.game.proto.CosmeticGiftTargetKind.COSMETIC_GIFT_TARGET_SHOWCASE_VALUE)
-                .setTargetIdU32(2).setReason("payment_reversal").build(), f.travelPass)).isTrue();
-        assertThat(friend.appearance().isShowcaseCosmeticOwned(2)).isFalse();
+                .setTargetIdU32(2).setReason("payment_reversal").build()))
+                .isEqualTo(new com.game.scene.inbox.InboxConsumers.Applied());
+        assertThat(friend.appearance().isShowcaseCosmeticOwned(1)).isFalse();
         assertThat(friend.appearance().equippedShowcaseCosmetic(1)).isZero();
     }
 }

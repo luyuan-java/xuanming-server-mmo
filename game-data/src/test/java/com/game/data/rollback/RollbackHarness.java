@@ -16,10 +16,12 @@ import com.game.data.ops.OpsIds;
 import com.game.data.ops.OpsJobRunner;
 import com.game.data.ops.OpsJobService;
 import com.game.data.ops.OpsJobStore;
+import com.game.data.ops.ZoneScope;
 import com.game.data.ops.fence.AdminOwnership;
 import com.game.data.ops.pb.OpsJobRow;
 import com.game.data.ops.pb.OpsJobStatus;
 import com.game.data.query.TransactionLogQueryService;
+import com.game.data.recall.IngestCompleteness;
 import com.game.data.snapshot.PlayerSnapshotRow;
 import com.game.data.snapshot.SnapshotCauses;
 import com.game.data.store.TransactionLogMapper;
@@ -48,6 +50,7 @@ import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionOperations;
 
 /**
@@ -74,6 +77,7 @@ final class RollbackHarness implements AutoCloseable {
     final DataProperties props;
     final GatewayStoreMapper zoneMapper = mock(GatewayStoreMapper.class);
     final GatewayStore zones;
+    final ZoneScope zoneScope;
 
     /** 让出请求记录；{@link #onTakeover} 模拟 scene：收到就带围栏释放。 */
     final List<long[]> takeovers = new CopyOnWriteArrayList<>();
@@ -84,6 +88,8 @@ final class RollbackHarness implements AutoCloseable {
     final List<Function<ListAppliedAssetOpsSinceRequest, ListAppliedAssetOpsSinceResponse>> guildAnswers =
             new CopyOnWriteArrayList<>();
     final List<ListAppliedAssetOpsSinceRequest> guildCalls = new CopyOnWriteArrayList<>();
+    /** 流水落库的核对：缺省答「都已入库」（没打桩的 {@code notIngested} 返回空表）。 */
+    final IngestCompleteness ingest = mock(IngestCompleteness.class);
     /** 战斗锁替身（{@link BattleLockGate.Reader}）：锁仍在的玩家；缺省谁也不在战斗。 */
     final Set<Long> battleLocked = ConcurrentHashMap.newKeySet();
     /** 每次批量读锁问了哪些人（按调用顺序）。 */
@@ -106,7 +112,7 @@ final class RollbackHarness implements AutoCloseable {
     static final class Seams {
         /** 全部组件共用的作业表访问（事件、明细、单飞槽、作业行）。 */
         UnaryOperator<OpsJobStore> jobs = UnaryOperator.identity();
-        /** 只换写事务（{@link RollbackWriter}）用的流水 Mapper；回收逆转检查读流水走的仍是真实的。 */
+        /** 只换写事务（{@link RollbackWriter}）用的流水 Mapper。 */
         UnaryOperator<TransactionLogMapper> writerTxlog = UnaryOperator.identity();
         /** 只包写事务的提交边界，允许真实提交后模拟确认丢失。 */
         UnaryOperator<org.springframework.transaction.PlatformTransactionManager> writerTransactions = UnaryOperator.identity();
@@ -141,12 +147,14 @@ final class RollbackHarness implements AutoCloseable {
                 new org.springframework.transaction.support.TransactionTemplate(seams.writerTransactions.apply(db.transactionManager)),
                 json, Clock.systemUTC());
         BattleLockGate battleLocks = new BattleLockGate(this::readBattleLocks, props.ops().battleLockWait());
-        deps = new RollbackJob.Deps(new RollbackPlanner(db.players, db.snapshots), writer, ownership, guild, battleLocks,
-                db.players, db.snapshots, new TransactionLogQueryService(db.txlog, Duration.ofDays(7)), jobs, props, metrics,
-                json);
+        PaymentDivergenceGate payments = new PaymentDivergenceGate(new TransactionLogQueryService(db.txlog, Duration.ofDays(7)),
+                ingest, props.retention().transactionLog(), Clock.systemUTC());
+        deps = new RollbackJob.Deps(new RollbackPlanner(db.players, db.snapshots), writer, ownership, guild, payments, battleLocks,
+                db.players, db.snapshots, jobs, props, metrics, json);
         zones = new GatewayStore(zoneMapper, TransactionOperations.withoutTransaction(), System::currentTimeMillis);
         when(zoneMapper.selectZones()).thenReturn(List.of());
-        rollbacks = new RollbackService(deps, service, zones, props, Clock.systemUTC());
+        zoneScope = new ZoneScope(zones, new JdbcTemplate(db.dataSource));
+        rollbacks = new RollbackService(deps, service, zoneScope, props, Clock.systemUTC());
     }
 
     private CompletableFuture<Map<Long, Boolean>> readBattleLocks(Collection<Long> playerIds) {
@@ -283,6 +291,6 @@ final class RollbackHarness implements AutoCloseable {
     static RollbackRequest.Body players(List<String> players, String snapshotId, Long targetTimeMs, List<String> sections,
                                         String ifOnline, boolean acceptDivergence) {
         return new RollbackRequest.Body("players", players, null, null, snapshotId, targetTimeMs, sections, ifOnline,
-                acceptDivergence, false, "客诉补偿", false);
+                acceptDivergence, false, "客诉补偿", false, null);
     }
 }

@@ -3,16 +3,22 @@ package com.game.data.admin;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.game.data.DataConfiguration;
+import com.game.data.DataProperties;
 import com.game.data.metrics.DataMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.server.ResponseStatusException;
 
 class AdminAuthFilterTest {
 
@@ -95,6 +101,7 @@ class AdminAuthFilterTest {
     void 指标op标签_已知接口固定值_封禁子路径归一_其余other() {
         assertThat(AdminAuthFilter.opOf("/admin/transaction-log")).isEqualTo("transaction_log");
         assertThat(AdminAuthFilter.opOf("/admin/audit/consumer-probes")).isEqualTo("audit_consumer_probes");
+        assertThat(AdminAuthFilter.opOf("/admin/audit/replay")).isEqualTo("audit_replay");
         assertThat(AdminAuthFilter.opOf("/admin/audit/consumer-probesX")).isEqualTo("other");
         assertThat(AdminAuthFilter.opOf("/admin/consistency/check")).isEqualTo("consistency");
         assertThat(AdminAuthFilter.opOf("/admin/consistency/checkX")).isEqualTo("other");
@@ -128,6 +135,31 @@ class AdminAuthFilterTest {
         assertThat(AdminAuthFilter.opOf("/admin/rollbacksX")).isEqualTo("other");
         assertThat(AdminAuthFilter.printable("/admin/whitelist/1/a\nforged")).isEqualTo("/admin/whitelist/1/a?forged");
         assertThat(AdminAuthFilter.printable(null)).isNull();
+    }
+
+    @Test
+    void 认证标记只在本次过滤链内有效_请求头冒充不了() throws Exception {
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", AuditReplayAdminController.PATH);
+        request.setServletPath(AuditReplayAdminController.PATH);
+        request.addHeader(AdminAuthFilter.TOKEN_HEADER, "secret");
+        request.addHeader(AdminAuthFilter.OPERATOR_HEADER, "ops");
+        request.addHeader("X-Game-Admin-Authenticated", "true");
+        assertThatThrownBy(() -> AdminAuthFilter.authenticatedOperator(request)).isInstanceOf(ResponseStatusException.class);
+
+        String[] seen = new String[1];
+        new AdminAuthFilter("secret", new DataMetrics(meters)).doFilter(request, new MockHttpServletResponse(),
+                (req, res) -> seen[0] = AdminAuthFilter.authenticatedOperator(request));
+
+        assertThat(seen[0]).isEqualTo("ops");
+        assertThatThrownBy(() -> AdminAuthFilter.authenticatedOperator(request)).isInstanceOf(ResponseStatusException.class);
+    }
+
+    @Test
+    void 改了DispatcherServlet前缀_运维路径仍在过滤器范围内() {
+        DataProperties props = new Binder(new MapConfigurationPropertySource(Map.of())).bindOrCreate("game.data", DataProperties.class);
+
+        assertThat(new DataConfiguration().adminAuthFilter(props, new DataMetrics(meters), "/rpc").getUrlPatterns())
+                .containsExactlyInAnyOrder("/admin/*", "/rpc/admin/*");
     }
 
     @Test

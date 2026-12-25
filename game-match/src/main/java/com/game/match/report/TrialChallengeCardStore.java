@@ -1,6 +1,8 @@
 package com.game.match.report;
 
+import com.game.common.player.PlayerRouteAuthority;
 import com.game.common.token.NetworkProbes;
+import com.game.match.support.MatchTx;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleReplayEnvelope;
@@ -51,6 +53,18 @@ public final class TrialChallengeCardStore {
     private record ExistingCard(long cardId, long battleId, long expiresMs, byte[] viewBytes) {
     }
 
+    /** 这一局有没有人能凭它签发约战帖。终局原件的保留期清理也按它决定清不清：帖子的签发要读两份原件。 */
+    public static boolean cardEligible(BattleResultEvent event) {
+        return event.getSettlementsList().stream().anyMatch(settlement -> cardEligible(event, settlement));
+    }
+
+    private static boolean cardEligible(BattleResultEvent event, BattleSettlementData settlement) {
+        MatchMode mode = MatchMode.forNumber(event.getMatchMode());
+        return (mode == MatchMode.MATCH_MODE_PVE_SOLO || mode == MatchMode.MATCH_MODE_PVE_TEAM)
+                && isTrialVictoryForPlayer(event, settlement)
+                && settlement.hasTrialFacts() && settlement.getTrialFacts().getJournalEntryId() != 0;
+    }
+
     static boolean isTrialVictoryForPlayer(BattleResultEvent event, BattleSettlementData settlement) {
         if (event == null || settlement == null || settlement.getFled() || event.getTotalRounds() == 0) {
             return false;
@@ -62,57 +76,26 @@ public final class TrialChallengeCardStore {
     }
 
     /**
-     * 签发试炼约战帖；若目标对局不属于本人有效通关的试炼志 PVE 战报，返回 {@link Optional#empty()}。
+     * 签发试炼约战帖；目标对局不是本人有效通关的试炼志 PVE 战报就返回 {@link Optional#empty()}。
+     *
+     * @param newCardId 新帖的号，事务外先发好（号段用完时发号要远程调用，不能夹在持锁的事务里）；这一局已经签过时不用它
      */
-    public Optional<TrialChallengeCardView> createCard(long ownerPlayerId, long battleId, LongSupplier nextCardId)
-            throws SQLException {
-        if (ownerPlayerId == 0L || battleId == 0L || nextCardId == null) {
+    public Optional<TrialChallengeCardView> createCard(long ownerPlayerId, long battleId, long newCardId) throws SQLException {
+        if (newCardId == 0L) {
+            throw new IllegalArgumentException("a trial challenge card needs an id minted before the transaction");
+        }
+        if (ownerPlayerId == 0L || battleId == 0L) {
             return Optional.empty();
         }
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                Optional<TrialChallengeCardView> out = createCardInTx(c, ownerPlayerId, battleId, nextCardId);
-                if (out.isPresent()) {
-                    c.commit();
-                } else {
-                    c.rollback();
-                }
-                return out;
-            } catch (SQLException | RuntimeException e) {
-                try {
-                    c.rollback();
-                } catch (SQLException suppressed) {
-                    e.addSuppressed(suppressed);
-                }
-                throw e;
-            }
-        }
+        return MatchTx.run(dataSource, c -> createCardInTx(c, ownerPlayerId, battleId, newCardId));
     }
 
     private Optional<TrialChallengeCardView> createCardInTx(Connection c, long ownerPlayerId, long battleId,
-                                                            LongSupplier nextCardId) throws SQLException {
+                                                            long cardId) throws SQLException {
         long nowMs = clockMs.getAsLong();
 
-        // 0. 串行化同一玩家的约战帖签发（对齐 Go lockActor）：READ COMMITTED 下 0->1 / 9->10 并发若无行锁锚点，
-        // 两次 SELECT ... FOR UPDATE 都锁不到新行会导致同局重复签发双倍 ref_count 或突破 10 张上限。
-        // 锁序：match_rating(player_id) -> match_trial_challenge_card -> match_battle_report(battle_id ASC)，与 RatingStore 同向无死锁。
-        try (PreparedStatement ensure = c.prepareStatement(
-                "INSERT INTO match_rating (player_id, rating_centi, games, updated_at_ms, match_mode) VALUES (?, ?, 0, ?, 0) "
-                        + "ON DUPLICATE KEY UPDATE player_id = player_id")) {
-            ensure.setObject(1, PbMysql.uint64(ownerPlayerId));
-            ensure.setLong(2, com.game.match.rating.RatingReader.DEFAULT_CENTI);
-            ensure.setLong(3, nowMs);
-            ensure.executeUpdate();
-        }
-        try (PreparedStatement lockActor = c.prepareStatement(
-                "SELECT 1 FROM match_rating WHERE player_id=? AND match_mode=0 FOR UPDATE")) {
-            lockActor.setObject(1, PbMysql.uint64(ownerPlayerId));
-            try (ResultSet ignored = lockActor.executeQuery()) {
-                // 行锁已持有
-            }
-        }
+        // 0. 同一个人的签发排队：10 张上限是先数后插，还没插的行锁不住。锁序：角色行 → 约战帖 → 战报（对局号升序）。
+        PlayerRouteAuthority.lock(c, List.of(ownerPlayerId), 3);
 
         // 1. 核验本人参战战报列表包含该局，防越权把他人对局签成约战帖。
         byte[] summaryBytes = null;
@@ -185,10 +168,6 @@ public final class TrialChallengeCardStore {
         } catch (InvalidProtocolBufferException e) {
             throw new SQLException("corrupt completion payload for battle " + Long.toUnsignedString(battleId), e);
         }
-        MatchMode mode = MatchMode.forNumber(event.getMatchMode());
-        if (mode != MatchMode.MATCH_MODE_PVE_SOLO && mode != MatchMode.MATCH_MODE_PVE_TEAM) {
-            return Optional.empty();
-        }
         BattleSettlementData mySettlement = null;
         for (BattleSettlementData item : event.getSettlementsList()) {
             if (item.getPlayerId() == ownerPlayerId) {
@@ -196,9 +175,7 @@ public final class TrialChallengeCardStore {
                 break;
             }
         }
-        if (!isTrialVictoryForPlayer(event, mySettlement)
-                || !mySettlement.hasTrialFacts()
-                || mySettlement.getTrialFacts().getJournalEntryId() == 0) {
+        if (!cardEligible(event, mySettlement)) {
             return Optional.empty();
         }
 
@@ -253,10 +230,6 @@ public final class TrialChallengeCardStore {
             }
         }
 
-        long cardId = nextCardId.getAsLong();
-        if (cardId == 0L) {
-            throw new IllegalStateException("allocated trial challenge card_id is 0");
-        }
         BattleTrialJournalFacts facts = mySettlement.getTrialFacts();
         List<Integer> artifacts = new ArrayList<>(facts.getUsedArtifactEffectIdsList());
         artifacts.sort(Integer::compareUnsigned);
@@ -309,7 +282,7 @@ public final class TrialChallengeCardStore {
 
     private static String resolveOwnerName(Connection c, long battleId, long ownerPlayerId, byte[] summaryBytes)
             throws SQLException {
-        // 优先从 match_global_formation.create_request 读取建房冻结名，表或行缺失时回退战报摘要成员名。
+        // 优先从 match_global_formation.create_request 读取建房冻结名，没有这一局或原件解析不出时回退战报摘要成员名。
         try (PreparedStatement ps = c.prepareStatement(
                 "SELECT create_request FROM match_global_formation WHERE battle_id=?")) {
             ps.setObject(1, PbMysql.uint64(battleId));
@@ -326,8 +299,8 @@ public final class TrialChallengeCardStore {
                     }
                 }
             }
-        } catch (SQLException | InvalidProtocolBufferException ignored) {
-            // 非全局成局或精简测试库不含 match_global_formation 时回退战报摘要
+        } catch (InvalidProtocolBufferException ignored) {
+            // 原件坏了就用下面的战报摘要；读库出错照样上抛，不当成没有这一局
         }
         if (summaryBytes != null && summaryBytes.length > 0) {
             try {

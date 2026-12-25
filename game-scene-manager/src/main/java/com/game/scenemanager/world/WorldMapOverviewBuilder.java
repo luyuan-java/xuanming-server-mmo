@@ -69,10 +69,6 @@ public final class WorldMapOverviewBuilder {
                 : WorldMapHeatLevel.WORLD_MAP_HEAT_LEVEL_ACTIVE;
     }
 
-    public static WorldMapOverview build(int zoneId, WorldChannelProperties.WorldMapPlay play,
-                                         Map<Integer, SceneChannelDirectory> directoriesByConfig, long nowMs) {
-        return build(zoneId, play, directoriesByConfig, nowMs, 0);
-    }
 
     public static WorldMapOverview build(int zoneId, WorldChannelProperties.WorldMapPlay play,
                                          Map<Integer, SceneChannelDirectory> directoriesByConfig, long nowMs,

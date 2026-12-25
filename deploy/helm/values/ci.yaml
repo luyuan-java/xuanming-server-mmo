@@ -1,0 +1,51 @@
+# 一次性 kind 集群（.github/workflows/k8s.yml）与本机集群。依赖由 game-infra 提供，装在 namespace game-java-infra。
+gameNamespace: ci
+runMode: dev
+tidb: {host: tidb.game-java-infra.svc.cluster.local, port: 4000, sslMode: DISABLED}
+redis: {address: "redis://redis.game-java-infra.svc.cluster.local:6379"}
+kafka:
+  bootstrapServers: kafka-0.kafka.game-java-infra.svc.cluster.local:19092,kafka-1.kafka.game-java-infra.svc.cluster.local:19092,kafka-2.kafka.game-java-infra.svc.cluster.local:19092
+writerSlots: 2
+# 测试集群没有做过锁行为鉴定，两个摘要是占位的固定值
+physicalAuthoritySha256: "1111111111111111111111111111111111111111111111111111111111111111"
+lockQualificationSha256: "2222222222222222222222222222222222222222222222222222222222222222"
+# 20 多个 JVM 在 4 核上一起起
+startupSeconds: 900
+clientAccess: {mode: podIP}
+serviceDefaults:
+  replicas: 1
+  autoscale: false
+  cpu: 50m
+  memory: 640Mi
+  memoryRequest: 300Mi
+  env:
+    # kind 节点的 nofile 由宿主的 containerd 决定，测试集群只告警
+    NODE_OPEN_FILE_LIMIT_MODE: warn
+    # 20 多个 JVM 一起冷启动时建连很慢，同 deploy/compose/stack.yaml
+    SPRING_DATASOURCE_DRUID_MAX_WAIT: "10000"
+    # 整套挤在一台 16GB 的机器上：串行 GC、只用 C1，每个进程省下约 100MB，启动也快
+    JDK_JAVA_OPTIONS: "-XX:MaxRAMPercentage=60 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError"
+services:
+  # 两个副本，用来验证逐台滚动期间登录不中断
+  game-login:
+    replicas: 2
+    env: {GAME_LOGIN_MODE: dev, GAME_LOGIN_CONTENT_GUARD_ENABLED: "true"}
+  game-battle:
+    env: {GLOBAL_MATCH_ENABLED: "true"}
+  game-chat:
+    env: {GAME_CHAT_CONTENT_GUARD_ENABLED: "true"}
+  game-data:
+    env: {GAME_DATA_OPS_ENABLED: "true"}
+  game-guild:
+    env: {GLOBAL_MATCH_ENABLED: "true", GAME_GUILD_CONTENT_GUARD_ENABLED: "true"}
+  game-match:
+    env: {GLOBAL_MATCH_ENABLED: "true", GAME_MATCH_CONTENT_GUARD_ENABLED: "true"}
+  game-scene:
+    memory: 1Gi
+    memoryRequest: 450Mi
+    env: {GLOBAL_MATCH_ENABLED: "true", GAME_SCENE_CONTENT_GUARD_ENABLED: "true"}
+  game-trade:
+    env: {GAME_TRADE_CONTENT_GUARD_ENABLED: "true", GAME_TRADE_COMMERCE_ENABLED: "true", GAME_TRADE_MALL_ENABLED: "true"}
+# 试验副本只起一个登录服：写库、选路、撤掉之后退回稳定版都验得到，内存也还够
+canary:
+  game-login: {}

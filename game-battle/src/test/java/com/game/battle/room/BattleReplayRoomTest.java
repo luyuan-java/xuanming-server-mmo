@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.battle.port.BattleResultSink;
 import com.game.battle.testing.FakeBattleData;
 import com.game.proto.BattleAction;
+import com.game.proto.BattleActorBuildSummary;
 import com.game.proto.BattleReplay;
 import com.game.proto.BattleReplayEnvelope;
 import com.game.proto.CreateBattleRequest;
@@ -63,6 +64,7 @@ class BattleReplayRoomTest {
                 .setAction(BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND)).build());
         h.service().submit(B, SubmitBattleActionRequest.newBuilder().setBattleId(battleId)
                 .setAction(BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND)).build());
+        h.startReadyRound(battleId);
     }
 
     private void killBInOneRound(long battleId) {
@@ -70,6 +72,7 @@ class BattleReplayRoomTest {
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, B)).build());
         h.service().submit(B, SubmitBattleActionRequest.newBuilder().setBattleId(battleId)
                 .setAction(BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND)).build());
+        h.startReadyRound(battleId);
     }
 
     @Test
@@ -81,7 +84,7 @@ class BattleReplayRoomTest {
         assertThat(capturedReplays).hasSize(1);
         BattleReplayEnvelope first = capturedReplays.getFirst();
         assertThat(first).isNotNull();
-        BattleReplay replay = BattleReplayRecorder.decode(first);
+        BattleReplay replay = RoomHarness.decodeReplay(first);
         assertThat(replay.getBattleId()).isEqualTo(43001L);
         assertThat(replay.getTableFingerprint()).isEqualTo(RoomHarness.NODE_FINGERPRINT);
         assertThat(replay.getEndReason()).isEqualTo(eBattleReplayEndReason.BATTLE_REPLAY_END_FINISHED);
@@ -89,8 +92,18 @@ class BattleReplayRoomTest {
         assertThat(replay.getTotalRounds()).isEqualTo(2);
         assertThat(replay.getRoundsList()).hasSize(2);
         assertThat(replay.hasFinalState()).isFalse();
+        assertThat(replay.getActorBuildsList()).extracting(BattleActorBuildSummary::getPlayerId).containsExactly(A, B);
         assertThat(replay.getStartState().getSelfItemsList()).isEmpty();
+        assertThat(replay.getStartState().getActionWindowStartMs()).isZero();
         assertThat(replay.getStartState().getActionDeadlineMs()).isZero();
+        assertThat(replay.getStartState().getRoundEndStartMs()).isZero();
+        assertThat(replay.getStartState().getServerTimeMs()).isZero();
+        assertThat(replay.getRoundsList()).allSatisfy(round -> {
+            assertThat(round.getState().getRoundEndStartMs()).isZero();
+            assertThat(round.getState().getActionWindowStartMs()).isZero();
+            assertThat(round.getState().getActionDeadlineMs()).isZero();
+            assertThat(round.getState().getServerTimeMs()).isZero();
+        });
         assertThat(replay.getStartState().getPendingActorIdsList()).isEmpty();
         assertThat(replay.getStartState().getActorsList()).allSatisfy(actor -> {
             assertThat(actor.hasCombat()).isFalse();
@@ -100,7 +113,7 @@ class BattleReplayRoomTest {
         // 首次提交失败重投：必须复用同一个冻结后的回放对象，不重压缩、不产生摘要漂移
         decisions.getFirst().completeExceptionally(new IllegalStateException("match timeout"));
         h.scheduler.runPending();
-        h.scheduler.advance(1_000);
+        h.scheduler.advance(RoomConstants.OUTCOME_RETRY_MS);
         assertThat(capturedReplays).hasSize(2);
         assertThat(capturedReplays.get(1)).isSameAs(first);
 
@@ -126,10 +139,11 @@ class BattleReplayRoomTest {
         h.scheduler.advance(1);
 
         assertThat(capturedReplays).hasSize(1);
-        BattleReplay replay = BattleReplayRecorder.decode(capturedReplays.getFirst());
+        BattleReplay replay = RoomHarness.decodeReplay(capturedReplays.getFirst());
         assertThat(replay.getEndReason()).isEqualTo(eBattleReplayEndReason.BATTLE_REPLAY_END_DEADLINE_DRAW);
         assertThat(replay.getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_DRAW);
         assertThat(replay.hasFinalState()).isTrue();
+        assertThat(replay.getFinalState().getActionWindowStartMs()).isZero();
         assertThat(replay.getFinalState().getActionDeadlineMs()).isZero();
         assertThat(replay.getFinalState().getPendingActorIdsList()).isEmpty();
         assertThat(replay.getFinalState().getSelfItemsList()).isEmpty();

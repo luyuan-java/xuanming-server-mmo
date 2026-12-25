@@ -45,10 +45,6 @@ public final class SpiritShopTables {
                                 int limitGroupId, int limitGroupWeight,
                                 long startTimeMs, long endTimeMs, int grantMode,
                                 long originalPrice, int minLevel, int maxLevel) {
-        public boolean allBound() {
-            return allBound(items);
-        }
-
         public static boolean allBound(List<ItemGrant> grants) {
             for (ItemGrant g : grants) {
                 if (!g.bound()) {
@@ -105,6 +101,14 @@ public final class SpiritShopTables {
 
     public SpiritShopTables(List<SpiritShopLimitGroupTable> groups, List<SpiritShopGoodsTable> goods,
                             List<ItemTable> items) {
+        // 限购记录每个限购商品、每个共享组一人一条，不回收，到顶是拒绝成交。表里的行数一旦超过上限，买全的玩家就再也买不了
+        // 新的限购商品，而且没有任何报错指向表，所以启动时拦住。停售的行也算：它卖出过的记录还留在玩家身上。
+        long limitedGoodsRows = goods.stream().filter(row -> row.getLimitCount() != 0).count();
+        if (limitedGoodsRows > PlayerSpiritShop.MAX_GOODS_RECORDS || groups.size() > PlayerSpiritShop.MAX_GROUP_RECORDS) {
+            throw new IllegalStateException("百宝阁的限购行数超过单个玩家能记的条数：限购商品 " + limitedGoodsRows + " 行（上限 "
+                    + PlayerSpiritShop.MAX_GOODS_RECORDS + "），共享组 " + groups.size() + " 行（上限 "
+                    + PlayerSpiritShop.MAX_GROUP_RECORDS + "）；先调大 PlayerSpiritShop.MAX_GOODS_RECORDS / MAX_GROUP_RECORDS 再加行");
+        }
         Map<Integer, ItemTable> itemsById = new LinkedHashMap<>();
         for (ItemTable item : items) {
             itemsById.putIfAbsent(item.getId(), item);
@@ -154,10 +158,6 @@ public final class SpiritShopTables {
                 tables.spiritShopLimitGroup().all(),
                 tables.spiritShopGoods().all(),
                 tables.item().all());
-    }
-
-    public static SpiritShopTables empty() {
-        return new SpiritShopTables(List.of(), List.of(), List.of());
     }
 
     public List<ResolvedGroup> groups() {

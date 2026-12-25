@@ -116,11 +116,6 @@ class ChannelPlanFollowerTest {
         }
 
         @Override
-        public boolean releaseReservation(int zoneId, long sceneId, long playerId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
         public List<Long> countReservations(int zoneId, List<Long> sceneIds) {
             throw new UnsupportedOperationException();
         }

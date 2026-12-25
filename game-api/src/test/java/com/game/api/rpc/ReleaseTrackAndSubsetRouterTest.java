@@ -56,6 +56,8 @@ class ReleaseTrackAndSubsetRouterTest {
         BitList<Invoker<ClientMessageService>> canaryRouted = canaryRouter.doRoute(all, consumerUrl, callWithTrack("canary"), false, null, null);
         assertThat(canaryRouted).extracting(i -> i.getUrl().getParameter("instance.id"))
                 .containsExactlyInAnyOrder("canary-p0", "canary-p1");
+        assertThat(all.clone().and(canaryRouted)).as("Dubbo 拿返回值与原列表按下标求交，求完还得是这两台")
+                .containsExactlyElementsOf(canaryRouted);
 
         // 3. canary 会话：无 canary 提供者时退回 stable
         BitList<Invoker<ClientMessageService>> stableOnly = new BitList<>(providers.subList(0, 8));
@@ -83,6 +85,9 @@ class ReleaseTrackAndSubsetRouterTest {
             clockNanos.addAndGet(Duration.ofMinutes(5).toNanos()); // t1 空闲 11m，t2 空闲 5m
             assertThat(clients.evictIdle(NodeRpcClients.DEFAULT_IDLE_TIMEOUT)).isEqualTo(1);
             assertThat(clients.size()).isEqualTo(1);
+            clockNanos.addAndGet(Duration.ofMinutes(5).toNanos()); // t2 空闲满 10m
+            clients.clientAsync(new NodeRpcClients.Target("127.0.0.1", 65003, "inst-3"));
+            assertThat(clients.size()).as("建新地址的引用时顺手回收没人用的").isEqualTo(1);
         }
     }
 

@@ -167,6 +167,7 @@ class BattleSnapshotsTest {
                 .setDefense(333)
                 .addPets(pet)
                 .addSkillTableIds(NORMAL)
+                .putSkillRanks(NORMAL, 1)
                 .setRouting(ROUTING)
                 .setTableFingerprint(FINGERPRINT)
                 .build());
@@ -236,6 +237,7 @@ class BattleSnapshotsTest {
         assertThat(build(player(3, 0, List.of(), PlayerState.getDefaultInstance())).getLevel()).isEqualTo(1);
         assertThat(build(player(3, 1, List.of(), PlayerState.getDefaultInstance())).getLevel()).isEqualTo(1);
         assertThat(build(player(3, 2, List.of(), PlayerState.getDefaultInstance())).getLevel()).isEqualTo(2);
+        assertThat(build(player(3, 86, List.of(), PlayerState.getDefaultInstance())).getLevel()).as("存储等级超上限按 85").isEqualTo(85);
     }
 
     /** 派生上限为 0（缺配）时保守取当前值，不给引擎超治疗空间；当前值也是 0 时取 1（上限不能是 0）。气血、法力各自兜底。 */
@@ -409,7 +411,8 @@ class BattleSnapshotsTest {
     void 指纹等于battle侧TableBattleData的指纹_快照与应答两处同值() {
         BattleFixture f = new BattleFixture();
         f.enter(SESSION, PLAYER);
-        String battleSide = new TableBattleData(BattleFixture.CONFIG).fingerprint();
+        String battleSide = new TableBattleData(BattleFixture.CONFIG, com.game.proto.BattleRewardConfig.newBuilder()
+                .addProfiles(com.game.proto.BattleRewardProfile.getDefaultInstance()).build()).fingerprint();
 
         PrepareBattleResponse response = f.prepared(PLAYER, 7);
 
@@ -492,7 +495,7 @@ class BattleSnapshotsTest {
             assertThat(pet.getPetId()).isEqualTo(9_001);
             assertThat(pet.getOwnerPlayerId()).isEqualTo(PLAYER);
             assertThat(pet.getPetTableId()).isEqualTo(6);
-            assertThat(pet.getPetName()).isEqualTo("绛铃");
+            assertThat(pet.getPetName()).as("没起过名：引擎按种类号下发种类名令牌").isEmpty();
         });
     }
 }

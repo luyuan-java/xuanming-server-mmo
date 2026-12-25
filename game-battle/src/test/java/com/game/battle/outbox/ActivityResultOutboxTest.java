@@ -7,11 +7,9 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.game.battle.metrics.BattleMetrics;
 import com.game.battle.outbox.OutboxMetrics.ActivityEvent;
 import com.game.battle.port.BattleResultSink;
 import com.game.battle.port.BattleResultSink.Channel;
-import com.game.battle.port.LoggingBattleResultSink;
 import com.game.battle.room.EventLoopBattleScheduler;
 import com.game.battle.testing.CallJournal;
 import com.game.battle.testing.FakeActivityStore;
@@ -475,24 +473,5 @@ class ActivityResultOutboxTest {
 
         assertThat(journal.count("activity-store:")).as("线程已停之后的那一局没有落库").isEqualTo(1);
         assertThat(publisher.events).isEmpty();
-    }
-
-    // ================================================================== 计数通道（OBX-12）
-
-    @Test
-    void 经缺省发布端口_首发与每次重发都计channel_activity_plain不动() {
-        SimpleMeterRegistry battleRegistry = new SimpleMeterRegistry();
-        BattleMetrics battleMetrics = new BattleMetrics(battleRegistry);
-        ActivityResultOutbox real = new ActivityResultOutbox(scheduler, store, new LoggingBattleResultSink(battleMetrics), metrics,
-                scheduler::nowMs);
-
-        real.dispatch(event(B));
-        scheduler.runPending();
-        rounds(3);
-
-        assertThat(battleRegistry.get("game.battle.results").tag("channel", "activity").tag("result", "logged").counter().count())
-                .as("首发 1 + 重发 3").isEqualTo(4);
-        assertThat(battleRegistry.get("game.battle.results").tag("channel", "plain").tag("result", "logged").counter().count())
-                .as("活动局不混进普通局的计数").isZero();
     }
 }

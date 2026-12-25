@@ -4,10 +4,11 @@ import static com.game.trade.commerce.CommerceRules.*;
 
 import com.game.api.asset.AssetOpSignatures;
 import com.game.api.asset.AssetRpc;
-import com.game.api.proto.AssetBundle;
-import com.game.api.proto.AssetOpRequest;
 import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
+import com.game.common.workshard.WorkShard;
+import com.game.discovery.asset.AssetOpWakeSubscriber;
 import com.game.discovery.asset.ReliableAssetDelivery;
 import com.game.player.store.asset.AssetSeqState;
 import com.game.player.store.asset.PersistedAssetLedgerReader;
@@ -21,7 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** 有界恢复循环；关闭时先取消并等工作线程，再由Spring关闭RPC客户端/计时器/数据源。 */
+/**
+ * 合同、商城与人民币寄售的恢复循环，一条线程、一秒一拍、整轮 10 秒；资产指令的投递在 {@link TradeAssetOpLoop} 自己的线程上。
+ * 关闭时先等各循环停下，再由 Spring 关 RPC 客户端、计时器与数据源。
+ */
 public final class CommerceRuntime implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(CommerceRuntime.class);
     /** 2026-10-22 评审修正（L947）：单行推进预算必须从整轮截止推出并预留推迟与 ACK 余量。 */
@@ -39,10 +43,10 @@ public final class CommerceRuntime implements AutoCloseable {
         return Math.min(MAX_STEP_BUDGET_MS, Math.max(MIN_STEP_BUDGET_MS, available / 2L));
     }
 
-    /** 将合同推进异常归为五类（conflict / role_conflict / owner_changed / corrupt / too_many_pending / retry）。 */
+    /** 合同推进失败的类别，取值见 {@link CommerceEvents#CONTRACT_FAILURES}。conflict 只指锁内发现预读的东西已经变了，立即重试即可。 */
     static String classifyContractFailure(TradeCommerceRow row, Throwable failure) {
         if (failure instanceof CommerceEngine.OwnerChangedContract) {
-            return row.getKind() == 6 ? "retry" : "owner_changed";
+            return row.getKind() == 6 ? "role_conflict" : "owner_changed"; // 寄售牵着商城的订单，不能自己隔离，隔几分钟再看
         }
         if (failure instanceof CommerceEngine.CorruptContract) {
             return "corrupt";
@@ -53,8 +57,7 @@ public final class CommerceRuntime implements AutoCloseable {
         if (failure instanceof CommerceRules.Refusal ref && ref.tip() == CommerceRules.CONFLICT) {
             return "role_conflict";
         }
-        if (failure instanceof java.util.ConcurrentModificationException
-                || (failure instanceof SQLException sqlEx && "40001".equals(sqlEx.getSQLState()))) {
+        if (failure instanceof java.util.ConcurrentModificationException) {
             return "conflict";
         }
         return "retry";
@@ -68,7 +71,10 @@ public final class CommerceRuntime implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final OfficialMallClient mall;
     private final RmbConsignmentService rmb;
-    private volatile com.game.common.workshard.WorkShard.Membership shardMembership;
+    private final TradeAssetOpLoop assetOps;
+    private volatile AssetOpWakeSubscriber wake;
+    private volatile CommerceEvents events = CommerceEvents.NONE;
+    private volatile WorkShard.Membership shardMembership;
     private volatile com.game.common.workshard.LoopLiveness liveness;
     // 仅由驱动 tick 的单个工作线程持有；尝试后前移、到表尾再绕回，不让离线玩家占满首页。
     private long ackAfterOpId;
@@ -87,12 +93,30 @@ public final class CommerceRuntime implements AutoCloseable {
         this.ledger = ledger;
         this.mall = mall;
         this.rmb = rmb;
+        this.assetOps = new TradeAssetOpLoop(e.store, delivery, ledger, e.clock);
     }
 
     /** 挂载 64 片 HRW 后台分工成员表（未挂载或成员表为空时本副本承担全部 64 片）。 */
-    public CommerceRuntime withShardMembership(com.game.common.workshard.WorkShard.Membership membership) {
+    public CommerceRuntime withShardMembership(WorkShard.Membership membership) {
         this.shardMembership = membership;
+        assetOps.withShardMembership(membership);
         return this;
+    }
+
+    CommerceRuntime withEvents(CommerceEvents sink) {
+        this.events = sink;
+        assetOps.withEvents(sink);
+        return this;
+    }
+
+    /** 玩家落地唤醒的订阅端，随本循环一起启停；不接时未决指令只靠自己的退避。 */
+    CommerceRuntime withWake(AssetOpWakeSubscriber subscriber) {
+        this.wake = subscriber;
+        return this;
+    }
+
+    TradeAssetOpLoop assetOps() {
+        return assetOps;
     }
 
     /** 挂载后台循环活性探针与每轮 Throwable 兜底。 */
@@ -101,8 +125,15 @@ public final class CommerceRuntime implements AutoCloseable {
         return this;
     }
     public void start() {
+        if (!ReleaseTrack.fromEnv().runsGlobalBackgroundWork()) { // 金丝雀副本不做全服的后台工作
+            close();
+            return;
+        }
         if (started.compareAndSet(false, true)) {
             worker.scheduleWithFixedDelay(this::runScheduledRound, 0, 1, TimeUnit.SECONDS);
+            assetOps.start();
+            if (wake != null)
+                wake.start();
         }
     }
 
@@ -113,7 +144,7 @@ public final class CommerceRuntime implements AutoCloseable {
                 tick(Deadline.after(10000));
             } catch (Exception failure) {
                 if (!Thread.currentThread().isInterrupted())
-                    log.error("交易合同/资产恢复失败", failure);
+                    log.error("commerce recovery round failed", failure);
             }
         };
         if (live != null) {
@@ -122,20 +153,9 @@ public final class CommerceRuntime implements AutoCloseable {
             try {
                 step.run();
             } catch (Throwable failure) {
-                log.error("交易恢复循环未捕获异常，本轮停留在未知结局并继续下一拍", failure);
+                log.error("commerce recovery round crashed, next round continues", failure);
             }
         }
-    }
-    static AssetOpRequest request(TradeAssetOpRow op) throws InvalidProtocolBufferException {
-        return AssetOpRequest.newBuilder()
-            .setPlayerId(op.getPlayerId())
-            .setStreamValue(op.getStream())
-            .setStreamEpoch(op.getStreamEpoch())
-            .setSeq(op.getSeq())
-            .setCorrelationId(op.getOpId())
-            .setTxType(op.getTxType())
-            .setBundle(AssetBundle.parseFrom(op.getPayload()))
-            .build();
     }
     /** 只由本工作线程或未启动 worker 的测试串行调用；ACK 游标不允许并发驱动。 */
     public void tick(Deadline budget) throws SQLException {
@@ -143,55 +163,24 @@ public final class CommerceRuntime implements AutoCloseable {
             try { rmb.poll(Deadline.after(Math.min(2500, budget.remainingMillis()))); }
             catch (Exception unknown) {
                 if (unknown instanceof InterruptedException) Thread.currentThread().interrupt();
-                log.error("人民币寄售扫描失败，原游标与合同保留", unknown);
+                log.error("rmb consignment poll failed, cursor and contracts kept", unknown);
             }
         }
-        // 扫描预算先于离线资产重试分配；首页慢玩家不能耗尽后页订单的准入机会。
         if (mall != null && budget.remainingMillis() > 500)
             try {
                 mall.tick(Deadline.after(Math.min(2500, budget.remainingMillis())));
             } catch (Exception unknown) {
                 if (unknown instanceof InterruptedException)
                     Thread.currentThread().interrupt();
-                log.error("商城交付恢复失败，原订单与资产seq保留", unknown);
+                log.error("mall delivery recovery failed, orders kept", unknown);
             }
         var membership = this.shardMembership;
-        var opFilter = membership == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
-                : membership.sqlFilter("trade_op", "player_id");
-        var commerceFilter = membership == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
-                : membership.sqlFilter("trade_commerce", "commerce_id");
-        var ackFilter = membership == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL
-                : membership.sqlFilter("trade_ack", "op_id");
-        long now = e.clock.getAsLong();
-        var pendingOps = opFilter.isAll()
-                ? e.store.ops("status=1 AND next_attempt_ms<=? AND lease_until_ms<=? ORDER BY op_id LIMIT ?", now, now, 50)
-                : e.store.pendingOps(now, 50, opFilter);
-        for (var candidate : pendingOps) {
-            if (budget.remainingMillis() < 500)
-                break;
-            TradeAssetOpRow op = candidate;
-            try {
-                op = claim(candidate.getOpId(), budget);
-                if (op != null)
-                    send(op, Deadline.after(Math.min(5000, budget.remainingMillis())));
-            } catch (SQLException | RuntimeException failure) {
-                if (budget.expired() || Thread.currentThread().isInterrupted())
-                    break;
-                log.error("交易资产单行投递失败，保留原seq op_id={}", Long.toUnsignedString(candidate.getOpId()), failure);
-                if (op != null)
-                    try {
-                        reschedule(op, backoff(op), budget);
-                    } catch (SQLException | RuntimeException deferFailure) {
-                        log.error("交易资产单行推迟失败 op_id={}", Long.toUnsignedString(op.getOpId()), deferFailure);
-                    }
-            }
-        }
-        var dueRows = commerceFilter.isAll()
-                ? e.store.due(e.clock.getAsLong(), 100)
-                : e.store.due(e.clock.getAsLong(), 100, commerceFilter);
+        var dueRows = e.store.due(e.clock.getAsLong(), 100, membership == null ? WorkShard.allShardsColumnFilter("work_shard")
+                : membership.shardColumnFilter("trade_commerce", "work_shard"));
         for (var row : dueRows) {
             long rowBudgetMs = stepBudgetMs(budget.remainingMillis());
             if (rowBudgetMs < MIN_STEP_BUDGET_MS) {
+                events.tickTruncated();
                 break;
             }
             try {
@@ -205,16 +194,15 @@ public final class CommerceRuntime implements AutoCloseable {
                 deferContract(row, failure, Deadline.after(deferBudgetMs));
             }
         }
-        var acks = ackFilter.isAll()
-                ? e.store.ackDue(ackAfterOpId, 50)
-                : e.store.ackDue(ackAfterOpId, 50, ackFilter);
+        var acks = e.store.ackDue(ackAfterOpId, 50, membership == null ? WorkShard.SqlFilter.ALL
+                : membership.sqlFilter("trade_ack", "player_id"));
         for (var op : acks) {
             if (budget.remainingMillis() < 300)
                 return;
             try {
                 ack(op, budget);
             } catch (SQLException failure) {
-                log.error("交易收据ACK落库失败，原待办保留 op_id={}", Long.toUnsignedString(op.getOpId()), failure);
+                log.error("receipt release could not be saved, kept op_id={}", Long.toUnsignedString(op.getOpId()), failure);
             }
             ackAfterOpId = op.getOpId();
         }
@@ -223,12 +211,12 @@ public final class CommerceRuntime implements AutoCloseable {
     }
     private void step(TradeCommerceRow row, Deadline budget) throws SQLException {
         if (row.getKind() == 6) {
-            if (rmb == null) throw new SQLException("人民币寄售恢复未装配");
+            if (rmb == null) throw new SQLException("rmb consignment is not configured");
             try { rmb.advance(row, budget); }
-            catch (SQLException failure) { throw failure; }
+            catch (SQLException | RuntimeException failure) { throw failure; }
             catch (Exception failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-                throw new SQLException("人民币寄售原合同保留，等待恢复", failure);
+                throw new SQLException("rmb consignment step failed, contract kept", failure);
             }
             return;
         }
@@ -245,16 +233,29 @@ public final class CommerceRuntime implements AutoCloseable {
         TradeCommerceRow candidate = advanced != null ? advanced : row;
         if (candidate.getKind() == 4 && candidate.getSide() != 0 && candidate.getOnOrderBook()) {
             try {
-                matching.match(candidate, budget);
-            } catch (SQLException matchFailure) {
-                // 撮合失败（锁竞争/瞬态冲突）时把 taker 调度键拉回下一轮，避免卡在 1 小时稳态窗口里
-                try {
-                    e.store.wake(candidate.getCommerceId(), e.clock.getAsLong(),
-                            Deadline.after(Math.min(1000, Math.max(200, budget.remainingMillis()))));
-                } catch (SQLException | RuntimeException ignored) {
-                }
-                throw matchFailure;
+                if (matching.match(candidate, budget))
+                    events.contractQuarantined();
+            } catch (SQLException | RuntimeException failure) {
+                rematchSoon(candidate, failure);
             }
+        }
+    }
+    /** 撮合没成不是这张挂单的错，不推迟它，单独计数；推进刚把它排到一小时后，要拉回来下一拍再撮一次。 */
+    private void rematchSoon(TradeCommerceRow taker, Exception failure) {
+        if (Thread.currentThread().isInterrupted())
+            return;
+        String category = classifyContractFailure(taker, failure);
+        events.matchFailed(category);
+        if ("conflict".equals(category))
+            log.info("order book changed while matching, retried next round commerce_id={}", Long.toUnsignedString(taker.getCommerceId()));
+        else
+            log.error("order matching failed, retried next round class={} commerce_id={}", category,
+                Long.toUnsignedString(taker.getCommerceId()), failure);
+        try {
+            // 自己的一小段时间：这一行的预算可能就是撮合用完的
+            e.store.wake(taker.getCommerceId(), e.clock.getAsLong(), Deadline.after(RESERVE_DEFER_MS));
+        } catch (SQLException | RuntimeException wakeFailure) {
+            log.warn("rematch wake failed commerce_id={}", Long.toUnsignedString(taker.getCommerceId()), wakeFailure);
         }
     }
     private void settleHeldBid(TradeCommerceRow row, Deadline budget) throws SQLException {
@@ -295,9 +296,10 @@ public final class CommerceRuntime implements AutoCloseable {
     }
     private void deferContract(TradeCommerceRow row, Exception failure, Deadline budget) {
         String category = classifyContractFailure(row, failure);
+        events.contractFailed(category);
         // 观察值并发变化（conflict）不推迟，留待下一轮立即重试。
         if ("conflict".equals(category)) {
-            log.info("交易合同并发冲突不推迟、下一拍立即重试 class=conflict commerce_id={} version={}",
+            log.info("contract changed while advancing, retried next round class=conflict commerce_id={} version={}",
                     Long.toUnsignedString(row.getCommerceId()), row.getVersion());
             return;
         }
@@ -308,178 +310,57 @@ public final class CommerceRuntime implements AutoCloseable {
                                 e.clock.getAsLong(), budget)
                         : e.store.quarantine(row, budget);
                 if (quarantined) {
-                    log.error("交易合同隔离为人工 class={} commerce_id={} version={}", category,
+                    events.contractQuarantined();
+                    log.error("contract quarantined for manual handling class={} commerce_id={} version={}", category,
                         Long.toUnsignedString(row.getCommerceId()), row.getVersion(), failure);
                     return;
                 }
             } catch (SQLException | RuntimeException quarantineFailure) {
-                log.error("交易合同隔离失败 commerce_id={}", Long.toUnsignedString(row.getCommerceId()), quarantineFailure);
+                log.error("contract quarantine failed commerce_id={}", Long.toUnsignedString(row.getCommerceId()), quarantineFailure);
             }
-        // 角色冻结/投票中暂态冲突（role_conflict）分钟级退避（5 分钟）并单独告警。
+        // 参与的角色正挂着寄售，或寄售的卖家换过主人（role_conflict）：重试没用，5 分钟再看，单独告警。
         long base = "role_conflict".equals(category) ? 300_000L
             : "too_many_pending".equals(category) ? 60_000L : 10_000L;
         long until = e.clock.getAsLong() + (long) (base * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
         try {
             boolean deferred = e.store.defer(row, until, budget);
             if ("too_many_pending".equals(category))
-                log.info("交易合同背压推迟 class={} commerce_id={} deferred={} until_ms={}", category,
+                log.info("contract waits for the player's pending asset ops class={} commerce_id={} deferred={} until_ms={}", category,
                     Long.toUnsignedString(row.getCommerceId()), deferred, until);
             else if ("role_conflict".equals(category))
-                log.warn("交易合同角色冲突分钟级退避 class={} commerce_id={} deferred={} until_ms={}", category,
+                log.warn("contract blocked by a party role class={} commerce_id={} deferred={} until_ms={}", category,
                     Long.toUnsignedString(row.getCommerceId()), deferred, until);
             else
-                log.error("交易合同单行失败 class={} commerce_id={} deferred={} until_ms={}", category,
+                log.error("contract step failed class={} commerce_id={} deferred={} until_ms={}", category,
                     Long.toUnsignedString(row.getCommerceId()), deferred, until, failure);
         } catch (SQLException | RuntimeException deferFailure) {
             failure.addSuppressed(deferFailure);
-            log.error("交易合同推迟失败 class={} commerce_id={}", category, Long.toUnsignedString(row.getCommerceId()), failure);
+            log.error("contract step failed and could not be deferred class={} commerce_id={}", category, Long.toUnsignedString(row.getCommerceId()), failure);
         }
     }
 
-    /** 玩家落地唤醒：将指定玩家名下尚未到期的 PENDING 交易资产待办立即拉回可投递时刻（assetop:wake）。 */
-    public int wakePlayer(long playerId, Deadline budget) throws SQLException {
-        if (playerId == 0L) {
-            return 0;
-        }
-        long now = e.clock.getAsLong();
-        return e.store.transaction(budget, c -> CommerceStore.execute(c,
-                "UPDATE trade_asset_op SET next_attempt_ms=?,updated_ms=? WHERE player_id=? AND status=1 AND next_attempt_ms>?",
-                now, now, playerId, now));
-    }
-    private TradeAssetOpRow claim(long id, Deadline d) throws SQLException {
-        return e.store.transaction(d, c -> {
-            var rows = e.store.ops(c, "op_id=? FOR UPDATE", id);
-            if (rows.isEmpty())
-                return null;
-            var op = rows.getFirst();
-            long now = e.clock.getAsLong();
-            if (op.getStatus() != 1 || op.getLeaseUntilMs() > now || op.getNextAttemptMs() > now)
-                return null;
-            long token;
-            do {
-                token = ThreadLocalRandom.current().nextLong();
-            } while (token == 0);
-            CommerceStore.execute(c,
-                "UPDATE trade_asset_op SET "
-                    + "lease_token=?,lease_until_ms=?,attempts=attempts+1,last_send_ms=?,updated_ms=? WHERE op_id=? "
-                    + "AND "
-                    + "status=1",
-                token, now + 10000, now, now, id);
-            return op.toBuilder()
-                .setLeaseToken(token)
-                .setLeaseUntilMs(now + 10000)
-                .setAttempts(op.getAttempts() + 1)
-                .setLastSendMs(now)
-                .build();
-        });
-    }
-    private void send(TradeAssetOpRow op, Deadline budget) throws SQLException {
-        AssetOpRequest request;
-        try {
-            request = request(op);
-        } catch (InvalidProtocolBufferException corrupted) {
-            log.error("交易资产待办损坏，需要人工处理op={}", Long.toUnsignedString(op.getOpId()));
-            reschedule(op, 3600000, budget);
-            return;
-        }
-        AssetRpc rpc = op.getDeadlineMs() != 0 && op.getDeadlineMs() <= e.clock.getAsLong() ? AssetRpc.ABORT_DEBIT
-            : op.getStream() == 3                                                           ? AssetRpc.DEBIT
-                                                                                            : AssetRpc.CREDIT;
-        try {
-            Deadline call = Deadline.after(Math.min(2500, budget.remainingMillis() - 100));
-            var answer = call.await(delivery.deliver(rpc, request, call), "交易资产投递");
-            if (!answer.answered())
-                log.warn("交易资产RPC依赖失败，继续查原seq的SQL结局 op_id={}", Long.toUnsignedString(op.getOpId()), answer.error());
-        } catch (RuntimeException unknown) {
-            if (Thread.currentThread().isInterrupted())
-                return;
-            log.warn("交易资产RPC未知，继续查原seq的SQL结局 op_id={}", Long.toUnsignedString(op.getOpId()), unknown);
-        }
-        // SQL为终结证据；即使RPC丢包、离线或误报durable，也只据同事务存档确认。
-        var read = ledger.read(op.getPlayerId());
-        if (read instanceof PersistedAssetLedgerReader.Read.Failed failed)
-            log.warn("交易资产SQL结局读取失败，保留原seq op_id={} reason={}",
-                Long.toUnsignedString(op.getOpId()), failed.reason(), failed.cause());
-        if (!(read instanceof PersistedAssetLedgerReader.Read.Loaded loaded)) {
-            reschedule(op, backoff(op), budget);
-            return;
-        }
-        var proof = loaded.ledger();
-        var outcome = proof.outcomeOf(op.getStream(), op.getStreamEpoch(), op.getSeq());
-        if (!outcome.conclusive() || !proof.identityMatches(op.getStream(), op.getStreamEpoch(), op.getSeq(),
-                op.getOpId(), AssetOpSignatures.requestDigest(request))) {
-            reschedule(op, backoff(op), budget);
-            return;
-        }
-        var receipt = proof.receipt(op.getStream(), op.getStreamEpoch(), op.getSeq());
-        if (op.getStream() == 3 && outcome.state() == AssetSeqState.APPLIED
-            && (request.getBundle().getItemUuidsCount() > 0 || request.getBundle().getPetId() != 0)
-            && (receipt == null || receipt.getSnapshotProto().isEmpty())) {
-            reschedule(op, backoff(op), budget);
-            return;
-        }
-        if (receipt != null
-            && (receipt.getCorrelationId() != op.getOpId()
-                || !receipt.getRequestDigest().equals(AssetOpSignatures.requestDigest(request)))) {
-            reschedule(op, 60000, budget);
-            return;
-        }
-        int status = outcome.state() == AssetSeqState.APPLIED ? (outcome.partial() ? 5 : 2)
-            : op.getDeadlineMs() != 0 && rpc == AssetRpc.ABORT_DEBIT && outcome.rejectionReason() == 0 ? 4
-                                                                                                       : 3;
-        var snapshot = receipt == null ? com.google.protobuf.ByteString.EMPTY : receipt.getSnapshotProto();
-        long now = e.clock.getAsLong();
-        Boolean finalized = e.store.transaction(budget, c -> {
-            var rows = e.store.ops(c, "op_id=? FOR UPDATE", op.getOpId());
-            if (rows.isEmpty() || rows.getFirst().getStatus() != 1)
-                return false;
-            CommerceStore.execute(c,
-                "UPDATE trade_asset_op SET "
-                    + "status=?,durable=1,last_outcome=?,last_reason=?,escrow_snapshot=?,receipt_ack_pending=?,lease_"
-                    + "until_"
-                    + "ms=0,next_attempt_ms=?,updated_ms=? WHERE op_id=? AND status=1",
-                status, outcome.state() == AssetSeqState.APPLIED ? 1 : 2, outcome.rejectionReason(), snapshot,
-                receipt != null && !receipt.getSnapshotProto().isEmpty() && status == 2, now, now, op.getOpId());
-            return true;
-        });
-        // 事件唤醒：在资产指令终结事务提交之后单独唤醒所属交易合同（不在 op 行锁里锁合同行）。
-        if (Boolean.TRUE.equals(finalized) && op.getRefKind() == 2 && op.getRefId() != 0L) {
-            try {
-                e.store.wake(op.getRefId(), e.clock.getAsLong(),
-                        Deadline.after(Math.min(1000, Math.max(200, budget.remainingMillis()))));
-            } catch (SQLException | RuntimeException wakeFailure) {
-                log.warn("资产指令终结后唤醒交易合同失败，合同将在 30 秒兜底周期推进 commerce_id={} op_id={}",
-                        Long.toUnsignedString(op.getRefId()), Long.toUnsignedString(op.getOpId()), wakeFailure);
-            }
-        }
-    }
     private void ack(TradeAssetOpRow op, Deadline budget) throws SQLException {
         try {
-            var req = request(op);
+            var req = TradeAssetOpLoop.request(op);
             var before = ledger.read(op.getPlayerId());
             if (before instanceof PersistedAssetLedgerReader.Read.Loaded loaded
                 && loaded.ledger().classify(op.getStream(), op.getStreamEpoch(), op.getSeq()) == AssetSeqState.BEHIND_WINDOW
-                && op.getStatus() == 2 && op.getDurable() && !op.getEscrowSnapshot().isEmpty()) {
+                && op.getStatus() == 2 && !op.getEscrowSnapshot().isEmpty()) {
                 // 原业务已提交并持有完整快照；这里仅清理释放待办，不以滑出窗口证明任何新业务结局。
-                e.store.transaction(budget, c -> {
-                    CommerceStore.execute(c,
-                        "UPDATE trade_asset_op SET receipt_ack_pending=0 WHERE op_id=? AND status=2 AND durable=1",
-                        op.getOpId());
-                    return null;
-                });
+                e.store.ackDone(CommerceStore.OpKey.of(op), budget);
                 return;
             }
             Deadline call = Deadline.after(Math.min(1500, budget.remainingMillis() - 50));
-            var answer = call.await(delivery.deliver(AssetRpc.ACK_RECEIPT, req, call), "交易收据释放");
+            var answer = call.await(delivery.deliver(AssetRpc.ACK_RECEIPT, req, call), "receipt release");
             if (!answer.answered()) {
-                log.warn("交易收据ACK依赖失败，原待办保留 op_id={}", Long.toUnsignedString(op.getOpId()), answer.error());
+                log.warn("receipt release got no answer, kept op_id={}", Long.toUnsignedString(op.getOpId()), answer.error());
                 return;
             }
             if (answer.response().getOutcome() != AssetOutcome.ASSET_OUTCOME_APPLIED)
                 return;
             var read = ledger.read(op.getPlayerId());
             if (read instanceof PersistedAssetLedgerReader.Read.Failed failed) {
-                log.warn("交易收据ACK的SQL确认失败，原待办保留 op_id={}", Long.toUnsignedString(op.getOpId()), failed.cause());
+                log.warn("receipt release could not be confirmed from the archive, kept op_id={}", Long.toUnsignedString(op.getOpId()), failed.cause());
                 return;
             }
             if (!(read instanceof PersistedAssetLedgerReader.Read.Loaded loaded)
@@ -488,31 +369,11 @@ public final class CommerceRuntime implements AutoCloseable {
                     AssetOpSignatures.requestDigest(req))
                 || !loaded.ledger().receipt(op.getStream(), op.getStreamEpoch(), op.getSeq()).getSnapshotProto().isEmpty())
                 return;
-            e.store.transaction(budget, c -> {
-                CommerceStore.execute(c,
-                    "UPDATE trade_asset_op SET receipt_ack_pending=0 WHERE op_id=? AND status=2 AND durable=1",
-                    op.getOpId());
-                return null;
-            });
+            e.store.ackDone(CommerceStore.OpKey.of(op), budget);
         } catch (InvalidProtocolBufferException | RuntimeException unknown) {
             // 同一ACK待办保留并越过本行；下一轮绕回重试，坏载荷不能挡住其它玩家。
-            log.warn("交易收据ACK未完成 op_id={}", Long.toUnsignedString(op.getOpId()), unknown);
+            log.warn("receipt release failed op_id={}", Long.toUnsignedString(op.getOpId()), unknown);
         }
-    }
-    private static long backoff(TradeAssetOpRow op) {
-        return Math.min(60000, 1000L << Math.min(6, op.getAttempts()));
-    }
-    private void reschedule(TradeAssetOpRow op, long delay, Deadline d) throws SQLException {
-        if (d.expired() || Thread.currentThread().isInterrupted())
-            return;
-        long now = e.clock.getAsLong();
-        e.store.transaction(d, c -> {
-            CommerceStore.execute(c,
-                "UPDATE trade_asset_op SET lease_until_ms=0,next_attempt_ms=?,updated_ms=? WHERE op_id=? AND status=1 "
-                    + "AND lease_token=?",
-                now + delay, now, op.getOpId(), op.getLeaseToken());
-            return null;
-        });
     }
     @Override
     public void close() {
@@ -520,13 +381,19 @@ public final class CommerceRuntime implements AutoCloseable {
         if (live != null) {
             live.close();
         }
+        // 先不接新的唤醒：反过来的话，本副本还会抢走去重键，却什么也不处理
+        if (wake != null)
+            wake.stopAccepting();
+        assetOps.close();
+        if (wake != null)
+            wake.close();
         worker.shutdownNow();
         try {
             if (!worker.awaitTermination(10, TimeUnit.SECONDS))
-                throw new IllegalStateException("交易恢复线程未排空");
+                throw new IllegalStateException("commerce recovery thread did not stop in time");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("交易恢复关闭被中断", e);
+            throw new IllegalStateException("interrupted while closing commerce recovery", e);
         }
     }
 }

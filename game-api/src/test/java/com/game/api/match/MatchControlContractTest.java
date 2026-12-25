@@ -10,11 +10,9 @@ import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
-import com.game.proto.Empty;
 import com.game.proto.match.ActivityBattleReject;
 import com.game.proto.match.StartActivityBattleRequest;
 import com.game.proto.match.StartActivityBattleResponse;
@@ -86,7 +84,6 @@ class MatchControlContractTest {
         assertFields(TeamTicketsRequest.getDescriptor(), "battle_config_id", 1, "team_id", 2, "roster", 3, "zones", 4, "ticket_ids", 5,"request_id",6,"initiator_player_id",7,"client_request",8,"owner_account",9,"owner_revision",10,"launch_original",11);
         assertFields(com.game.api.proto.TeamMatchIntentQuery.getDescriptor(),"player_id",1,"request_id",2,"client_request",3,"owner_account",4,"owner_revision",5);
         assertFields(TeamTicketsReply.getDescriptor(), "status", 1, "failed_player_id", 2);
-        assertFields(TeamTicketsRelease.getDescriptor(), "ticket_ids", 1);
         assertFields(TeamGatherRequest.getDescriptor(), "battle_config_id", 1, "team_id", 2, "roster", 3, "ticket_ids", 4);
         assertFields(TeamGatherReply.getDescriptor(), "ok", 1, "outcome", 2, "battle_id", 3);
     }
@@ -115,9 +112,9 @@ class MatchControlContractTest {
     }
 
     @Test
-    void 整队端口包含原四方法与可靠意图查询() throws Exception {
+    void 整队端口只有预检_建票_开局与意图查询() throws Exception {
         assertThat(Arrays.stream(MatchTeamService.class.getDeclaredMethods()).map(Method::getName))
-                .containsExactlyInAnyOrder("checkTeamMatch", "createTeamTickets", "releaseTeamTickets", "runTeamGather","queryTeamMatchIntent");
+                .containsExactlyInAnyOrder("checkTeamMatch", "createTeamTickets", "runTeamGather","queryTeamMatchIntent");
         for (Method method : MatchTeamService.class.getDeclaredMethods()) {
             assertThat(method.getReturnType()).as(method.getName()).isEqualTo(CompletableFuture.class);
             assertThat(method.getParameterCount()).as(method.getName()).isEqualTo(1);
@@ -132,11 +129,6 @@ class MatchControlContractTest {
             @Override
             public CompletableFuture<TeamTicketsReply> createTeamTickets(TeamTicketsRequest request) {
                 return CompletableFuture.completedFuture(TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_CREATED).build());
-            }
-
-            @Override
-            public CompletableFuture<Empty> releaseTeamTickets(TeamTicketsRelease request) {
-                return CompletableFuture.completedFuture(Empty.getDefaultInstance());
             }
 
             @Override

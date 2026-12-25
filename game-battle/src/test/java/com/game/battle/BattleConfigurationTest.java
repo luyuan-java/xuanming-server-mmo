@@ -1,6 +1,7 @@
 package com.game.battle;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 
@@ -10,7 +11,6 @@ import com.game.battle.admin.BattleAdminAuthFilter;
 import com.game.battle.admin.DevBattleBackend;
 import com.game.battle.port.ActivityResultSink;
 import com.game.battle.port.BattleResultSink;
-import com.game.battle.port.LoggingBattleResultSink;
 import com.game.battle.port.SettlementSink;
 import com.game.battle.port.kafka.BattleResultProperties;
 import com.game.battle.port.kafka.KafkaBattleResultSink;
@@ -27,6 +27,8 @@ import com.game.common.token.BattleTickets;
 import com.game.discovery.RedisProperties;
 import com.game.discovery.namespace.GameNamespaceAutoConfiguration;
 import com.game.proto.BattleActivityContext;
+import com.game.proto.BattleCurrencyGain;
+import com.game.proto.BattleRewardProfile;
 import com.game.proto.BattleRouting;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.contracts.kafka.BattleResultEvent;
@@ -34,6 +36,9 @@ import com.game.proto.eBattleActivityKind;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,6 +52,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.redisson.api.RedissonClient;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -63,7 +69,6 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 class BattleConfigurationTest {
 
     static final String SECRET = "battle-ticket-secret-for-context-tests-0123456789";
-    static final String GATE_SECRET = "gate-token-secret-for-context-tests-0123456789";
     static final String OUTCOME_SECRET = "outcome-secret-for-context-tests-0123456789";
 
     /** 只替换远程边界；未声明的终局提交保持默认失败，不连接真实Match。 */
@@ -88,7 +93,7 @@ class BattleConfigurationTest {
             .withBean(BattleInfrastructure.class, () -> infra)
             .withBean("battleOutcomeClient", org.apache.dubbo.config.ReferenceConfig.class, BattleConfigurationTest::fakeOutcomeClient)
             .withPropertyValues(
-                    "game.advertise-host=127.0.0.1",
+                    "game.advertise-host=10.1.2.3",
                     "game.table-dir=../config-data/tables",
                     "game.battle.global-match.enabled=true",
                     "game.battle.result.replication-factor=3",
@@ -98,8 +103,7 @@ class BattleConfigurationTest {
                     "GAME_DUBBO_SECRET=dubbo-secret-for-context-tests",
                     "GAME_ADMIN_TOKEN=",
                     "game.run-mode=prod",
-                    BattleConfiguration.TICKET_SECRET_ENV + "=" + SECRET,
-                    BattleConfiguration.GATE_SECRET_ENV + "=" + GATE_SECRET);
+                    BattleConfiguration.TICKET_SECRET_ENV + "=" + SECRET);
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withUserConfiguration(BattleConfiguration.class)
@@ -110,7 +114,7 @@ class BattleConfigurationTest {
             .withBean("battleOutcomeClient", org.apache.dubbo.config.ReferenceConfig.class, BattleConfigurationTest::fakeOutcomeClient)
             .withBean(KafkaBattleResultSink.Clients.class, () -> kafka)
             .withPropertyValues(
-                    "game.advertise-host=127.0.0.1",
+                    "game.advertise-host=10.1.2.3",
                     "game.table-dir=../config-data/tables",
                     "game.battle.global-match.enabled=true",
                     "game.battle.result.replication-factor=3",
@@ -118,8 +122,7 @@ class BattleConfigurationTest {
                     "game.battle.global-match.probe-secret=fixture-only-global-probe-key-00000000000000",
                     com.game.api.MatchInternalService.OUTCOME_SECRET_ENV + "=" + OUTCOME_SECRET,
                     "GAME_DUBBO_SECRET=dubbo-secret-for-context-tests",
-                    "GAME_ADMIN_TOKEN=",
-                    BattleConfiguration.GATE_SECRET_ENV + "=" + GATE_SECRET);
+                    "GAME_ADMIN_TOKEN=");
 
     private ApplicationContextRunner prod(String secret) {
         return runner.withPropertyValues("game.run-mode=prod", BattleConfiguration.TICKET_SECRET_ENV + "=" + secret);
@@ -156,7 +159,7 @@ class BattleConfigurationTest {
                 assertThat(info.getAccepting()).isTrue();
                 assertThat(info.getTableFingerprint()).isEqualTo(tables.fingerprint());
             });
-            assertThat(infra.events).contains("rpc.export:127.0.0.1:21200");
+            assertThat(infra.events).contains("rpc.export:10.1.2.3:21200");
         });
         assertThat(infra.events).as("上下文关闭时节点按顺序停机").endsWith("rpc.close", "lease.close");
     }
@@ -202,39 +205,10 @@ class BattleConfigurationTest {
     }
 
     @Test
-    void prod密钥太短_拒启() {
-        prod("short-secret").run(ctx -> {
-            assertThat(ctx).hasFailed();
-            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("不足 32 字节");
-        });
-    }
-
-    @Test
-    void prod密钥与gate相同_去首尾空白后比较_拒启() {
-        prod("  " + GATE_SECRET + "\t").run(ctx -> {
-            assertThat(ctx).hasFailed();
-            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("与 GAME_GATE_TOKEN_SECRET 相同");
-        });
-    }
-
-    @Test
-    void gate密钥不可见时不比() {
-        runner.withPropertyValues("game.run-mode=prod", BattleConfiguration.TICKET_SECRET_ENV + "=" + GATE_SECRET,
-                BattleConfiguration.GATE_SECRET_ENV + "=").run(ctx -> assertThat(ctx).hasNotFailed());
-    }
-
-    @Test
-    void dev密钥太短或与gate相同_只告警照常启动(CapturedOutput output) {
-        dev("short-secret").run(ctx -> assertThat(ctx).hasNotFailed());
-        dev(GATE_SECRET).run(ctx -> assertThat(ctx).hasNotFailed());
-        assertThat(output.getOut()).contains("不足 32 字节").contains("与 GAME_GATE_TOKEN_SECRET 相同").contains("只因 run_mode=dev 才放行");
-    }
-
-    @Test
     void 运行模式写错按prod判定并告警(CapturedOutput output) {
-        runner.withPropertyValues("game.run-mode=develop", BattleConfiguration.TICKET_SECRET_ENV + "=short-secret").run(ctx -> {
+        prod(SECRET).withPropertyValues("game.run-mode=develop", "game.battle.max-connections=0").run(ctx -> {
             assertThat(ctx).hasFailed();
-            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("run_mode=prod");
+            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("max-connections = 0");
         });
         assertThat(output.getOut()).contains("取值不认识");
     }
@@ -246,6 +220,15 @@ class BattleConfigurationTest {
             assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("max-connections = 0");
         });
         dev(SECRET).withPropertyValues("game.battle.max-connections=0").run(ctx -> assertThat(ctx).hasNotFailed());
+    }
+
+    @Test
+    void prod下没开全球匹配_拒启_dev允许() {
+        prod(SECRET).withPropertyValues("game.battle.global-match.enabled=false").run(ctx -> {
+            assertThat(ctx).hasFailed();
+            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("必须启用全球机房");
+        });
+        dev(SECRET).withPropertyValues("game.battle.global-match.enabled=false").run(ctx -> assertThat(ctx).hasNotFailed());
     }
 
     @Test
@@ -276,6 +259,46 @@ class BattleConfigurationTest {
     void 配表目录不对_拒启() {
         prod(SECRET).withPropertyValues("game.table-dir=does-not-exist").run(ctx -> assertThat(ctx).hasFailed());
         assertThat(infra.events).isEmpty();
+    }
+
+    @Test
+    void 奖励配置_缺省用jar内那份_可以换成外部文件(@TempDir Path dir) throws IOException {
+        prod(SECRET).run(ctx -> {
+            BattleRewardProfile profile = ctx.getBean(BattleTables.class).data().battleReward(1).orElseThrow();
+            assertThat(profile.getExpGain()).isEqualTo(100);
+            assertThat(profile.getCurrenciesList()).extracting(BattleCurrencyGain::getAmount).containsExactly(100L, 10L, 20L);
+            assertThat(profile.getItemDraws()).isEqualTo(2);
+            assertThat(profile.getRandomItemsCount()).isEqualTo(2);
+        });
+        Path file = Files.writeString(dir.resolve("rewards.json"),
+                "{\"profiles\":[{\"exp_gain\":\"10\"},{\"battle_config_id\":7,\"exp_gain\":\"20\"}]}");
+        prod(SECRET).withPropertyValues("game.battle.reward-config-path=" + file).run(ctx -> {
+            BattleTables tables = ctx.getBean(BattleTables.class);
+            assertThat(tables.data().battleReward(7).orElseThrow().getExpGain()).isEqualTo(20);
+            assertThat(tables.data().battleReward(8).orElseThrow().getExpGain()).as("没单独配的副本用默认档").isEqualTo(10);
+        });
+    }
+
+    @Test
+    void 奖励配置读不到或不合法_拒启(@TempDir Path dir) throws IOException {
+        Path unknownItem = Files.writeString(dir.resolve("unknown-item.json"),
+                "{\"profiles\":[{\"random_items\":[{\"item_table_id\":999999,\"count\":1,\"weight\":1}]}]}");
+        prod(SECRET).withPropertyValues("game.battle.reward-config-path=" + unknownItem).run(ctx -> {
+            assertThat(ctx).hasFailed();
+            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("item_table_id=999999");
+        });
+        assertThat(infra.events).as("门禁在任何端口打开之前").isEmpty();
+
+        assertRewardConfigRejected(dir.resolve("missing.json"));
+        assertRewardConfigRejected(Files.writeString(dir.resolve("empty.json"), ""));
+        assertRewardConfigRejected(Files.writeString(dir.resolve("huge.json"), " ".repeat(1024 * 1024) + "{}"));
+        assertRewardConfigRejected(Files.writeString(dir.resolve("broken.json"), "invalid json"));
+        assertRewardConfigRejected(Files.writeString(dir.resolve("unknown-key.json"), "{\"profiles\":[{\"unknown_key\":1}]}"));
+    }
+
+    private static void assertRewardConfigRejected(Path file) {
+        assertThatThrownBy(() -> BattleConfiguration.loadRewardConfig(file.toString()))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Battle reward config rejected: " + file);
     }
 
     // ---------------------------------------------------------------- 6.3：battle → scene 的真实传输（scene-battle-spec §7.15–§7.17、§8）
@@ -458,7 +481,6 @@ class BattleConfigurationTest {
             assertThat(kafka.sent().stream().filter(message -> message.key().equals("77102")).findFirst().orElseThrow().event())
                     .isEqualTo(activityResult(77102));
             assertThat(kafka.sendThreads()).containsOnly("battle-result-out");
-            assertThat(results(meters, "plain", "logged") + results(meters, "activity", "logged")).as("不再是只记日志").isZero();
             assertThat(kafka.producer(0).closed()).isFalse();
         });
         assertThat(kafka.producer(0).closed()).as("上下文销毁时关生产者").isTrue();
@@ -548,8 +570,7 @@ class BattleConfigurationTest {
 
     @Test
     void 测试自己提供结果发布端口时_缺省的Kafka实现让位_不碰Kafka() {
-        SimpleMeterRegistry ownMeters = new SimpleMeterRegistry();
-        BattleResultSink own = org.mockito.Mockito.spy(new LoggingBattleResultSink(new com.game.battle.metrics.BattleMetrics(ownMeters)));
+        BattleResultSink own = mock(BattleResultSink.class);
 
         prod(SECRET).withBean(BattleResultSink.class, () -> own).run(ctx -> {
             assertThat(ctx).hasNotFailed().doesNotHaveBean(KafkaBattleResultSink.class);
@@ -558,7 +579,6 @@ class BattleConfigurationTest {
             BattleResultEvent forwarded = result(77202);
             infra.roomDeps.results().publish(forwarded);
             org.mockito.Mockito.verify(own).publish(forwarded, BattleResultSink.Channel.PLAIN);
-            assertThat(results(ownMeters, "plain", "logged")).isEqualTo(1);
         });
 
         assertThat(kafka.adminsOpened()).isZero();
@@ -595,7 +615,7 @@ class BattleConfigurationTest {
 
         assertThat(kafka.adminsOpened()).as("这条用例没有走假 Kafka").isZero();
         assertThat(output.getOut()).contains("对局结果经 Kafka 发布 kafka=没有端口的地址 topic=" + RESULT_TOPIC
-                + " client_id=game-battle-result-127.0.0.1-21200 已核对=false");
+                + " client_id=game-battle-result-10.1.2.3-21200 已核对=false");
     }
 
     @Test
@@ -606,7 +626,7 @@ class BattleConfigurationTest {
         });
 
         assertThat(output.getOut()).contains("对局结果经 Kafka 发布 kafka=没有端口的地址 topic=nstest-battle-result-g1"
-                + " client_id=nstest-battle-result-127.0.0.1-21200 已核对=false");
+                + " client_id=nstest-battle-result-10.1.2.3-21200 已核对=false");
     }
 
     /**

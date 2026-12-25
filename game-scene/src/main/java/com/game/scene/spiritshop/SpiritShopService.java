@@ -251,7 +251,7 @@ public final class SpiritShopService {
                 return rejectBuy(GROUP_LIMIT_REACHED);
             }
         }
-        if (!shop.canRecordPurchase(goods.goodsId(), count, goods.limitResetKind(),
+        if (!shop.canRecordPurchase(goods.goodsId(), count, goods.limitCount(), goods.limitResetKind(),
                 goods.limitGroupId(), addWeight, groupResetKind, weekStartMs)) {
             return rejectBuy(UNAVAILABLE);
         }
@@ -304,7 +304,7 @@ public final class SpiritShopService {
                 + ",\"chosen_item_index\":" + Integer.toUnsignedString(chosenItemIndex)
                 + ",\"bound\":" + ResolvedGoods.allBound(selectedItems) + "}";
         deduction.commit(candidateBags, AssetAudit.Reason.SPIRIT_SHOP_BUY, clientRequestId, extra);
-        shop.recordPurchase(goods.goodsId(), count, goods.limitResetKind(),
+        shop.recordPurchase(goods.goodsId(), count, goods.limitCount(), goods.limitResetKind(),
                 goods.limitGroupId(), addWeight, groupResetKind, weekStartMs);
         ledger.remember(ClientRequestRecordState.newBuilder()
                 .setKey(clientRequestId)
@@ -320,7 +320,7 @@ public final class SpiritShopService {
     }
 
     private static int effectiveLevel(ScenePlayer player) {
-        return PlayerLevels.effective(PlayerLevels.clampStored(player.level()));
+        return PlayerLevels.effective(player.level());
     }
 
     private static boolean hasUnknownFields(BuySpiritShopGoodsRequest req) {

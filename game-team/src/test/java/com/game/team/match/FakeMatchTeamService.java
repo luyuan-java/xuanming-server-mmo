@@ -7,11 +7,9 @@ import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
-import com.game.proto.Empty;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -30,7 +28,8 @@ import org.apache.dubbo.rpc.RpcContext;
  * 这样「每跳超时 = min(3 s, 剩余预算)，并把这同一个值当预算带给 game-match」能在不起 Dubbo 的单测里断言。
  *
  * <p>预检是提供方逻辑的简化模型：副本人数（{@link #sizes}，没配 = 未开放）→ 按名单顺序找第一个 {@link #offline} / {@link #inBattle} /
- * {@link #notReady} 的人。四个方法的应答都可以整体顶替（{@code xxxReply}），用来制造传输失败（异常完成的 future）、永不完成、缺字段的应答。
+ * {@link #notReady} 的人。预检、查意图、建票与 gather 的应答都可以整体顶替（{@code xxxReply}），用来制造传输失败（异常完成的 future）、
+ * 永不完成、缺字段的应答。
  * 线程安全。
  */
 public final class FakeMatchTeamService implements MatchTeamService {
@@ -51,7 +50,6 @@ public final class FakeMatchTeamService implements MatchTeamService {
 
     public final List<Call<TeamMatchCheckRequest>> checks = Collections.synchronizedList(new ArrayList<>());
     public final List<Call<TeamTicketsRequest>> tickets = Collections.synchronizedList(new ArrayList<>());
-    public final List<Call<TeamTicketsRelease>> releases = Collections.synchronizedList(new ArrayList<>());
     public final List<Call<TeamGatherRequest>> gathers = Collections.synchronizedList(new ArrayList<>());
 
     /** 副本号 → 组队人数上限；没有的副本 = 未开放组队。 */
@@ -71,7 +69,6 @@ public final class FakeMatchTeamService implements MatchTeamService {
     };
     public volatile Function<TeamTicketsRequest, CompletableFuture<TeamTicketsReply>> ticketsReply =
             request -> done(TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_CREATED).build());
-    public volatile Function<TeamTicketsRelease, CompletableFuture<Empty>> releaseReply = request -> done(Empty.getDefaultInstance());
     public volatile Function<TeamGatherRequest, CompletableFuture<TeamGatherReply>> gatherReply = request -> done(gathered(true, 9001));
 
     public volatile Function<com.game.api.proto.TeamMatchIntentQuery,CompletableFuture<com.game.proto.team.TeamMatchIntent>> queryReply=
@@ -82,12 +79,6 @@ public final class FakeMatchTeamService implements MatchTeamService {
     public FakeMatchTeamService open(int battleConfigId, int teamSize) {
         sizes.put(battleConfigId, teamSize);
         return this;
-    }
-
-    /** 之后的建票一律回 FAILED + 这个人。 */
-    public void failTickets(long playerId) {
-        ticketsReply = request -> done(TeamTicketsReply.newBuilder().setStatus(TeamTicketsStatus.TEAM_TICKETS_FAILED)
-                .setFailedPlayerId(playerId).build());
     }
 
     @Override
@@ -126,12 +117,6 @@ public final class FakeMatchTeamService implements MatchTeamService {
     public CompletableFuture<TeamTicketsReply> createTeamTickets(TeamTicketsRequest request) {
         tickets.add(call(request));
         return ticketsReply.apply(request);
-    }
-
-    @Override
-    public CompletableFuture<Empty> releaseTeamTickets(TeamTicketsRelease request) {
-        releases.add(call(request));
-        return releaseReply.apply(request);
     }
 
     @Override

@@ -96,6 +96,11 @@
             <artifactId>micrometer-registry-prometheus</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- SQL夹具沿根BOM使用标准JDBC工具，不改变运行时依赖。 -->
         <dependency>
             <groupId>org.springframework</groupId>

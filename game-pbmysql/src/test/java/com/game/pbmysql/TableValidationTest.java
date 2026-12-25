@@ -9,6 +9,9 @@ import static com.game.pbmysql.TableOption.withMaxLength;
 import static com.game.pbmysql.TableOption.withNullableFields;
 import static com.game.pbmysql.TableOption.withPrimaryKey;
 import static com.game.pbmysql.TableOption.withTableName;
+import static com.game.pbmysql.TableOption.withTiDBHashPartitions;
+import static com.game.pbmysql.TableOption.withTiDBKeyPartitions;
+import static com.game.pbmysql.TableOption.withTiDBPresplit;
 import static com.game.pbmysql.TableOption.withUniqueKey;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -26,6 +29,7 @@ import com.google.protobuf.DescriptorProtos.FieldDescriptorProto.Type;
 import com.google.protobuf.DescriptorProtos.MessageOptions;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Message;
+import java.util.List;
 import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.jupiter.api.Test;
 
@@ -222,5 +226,38 @@ class TableValidationTest {
         // 普通索引 / 唯一键的第一列都算
         assertThat(TableSchema.of(KitchenSink.getDefaultInstance(), withAutoIncrementKey("slot"), withIndexes("slot,owner_id"))
                 .createTableSql()).contains("`slot` int unsigned NOT NULL AUTO_INCREMENT COMMENT 'pb:2'");
+    }
+
+    // ================================================================ TiDB 布局
+
+    @Test
+    void 哈希分区列必须是整数_字符串列用KEY_都得在主键与唯一键里_分区数在区间内() {
+        rejects(INVALID_TABLE_OPTION, ScalarRow.getDefaultInstance(), withTiDBHashPartitions("nope", 64))
+                .hasMessageContaining("引用了不存在的字段");
+        rejects(INVALID_TABLE_OPTION, StringKeyRow.getDefaultInstance(), withTiDBHashPartitions("sub", 64))
+                .hasMessageContaining("must be an int32/int64/uint32/uint64 scalar");
+        rejects(INVALID_TABLE_OPTION, ScalarRow.getDefaultInstance(), withTiDBHashPartitions("i64", 64))
+                .hasMessageContaining("must be part of the primary key");
+        rejects(INVALID_TABLE_OPTION, KitchenSink.getDefaultInstance(), withTiDBHashPartitions("owner_id", 64))
+                .hasMessageContaining("and of the unique key");
+        rejects(INVALID_TABLE_OPTION, ScalarRow.getDefaultInstance(), withTiDBHashPartitions("id", 1)).hasMessageContaining("out of range");
+        assertThat(TableSchema.of(KitchenSink.getDefaultInstance(), withUniqueKey("token,owner_id"),
+                withTiDBHashPartitions("owner_id", 64)).tidbPartitions()).isEqualTo(64);
+        rejects(INVALID_TABLE_OPTION, ScalarRow.getDefaultInstance(), withTiDBKeyPartitions("id", 64))
+                .hasMessageContaining("partition integers by HASH");
+        rejects(INVALID_TABLE_OPTION, StringKeyRow.getDefaultInstance(), withTiDBKeyPartitions("sub", 64))
+                .hasMessageContaining("and of the unique key");
+        assertThat(TableSchema.of(StringKeyRow.getDefaultInstance(), withUniqueKey("provider,sub"), withTiDBKeyPartitions("sub", 64))
+                .tidbPartitionColumn()).isEqualTo("sub");
+    }
+
+    @Test
+    void 预切的切点严格递增_主键整数打头_不与分区同用() {
+        rejects(INVALID_TABLE_OPTION, ScalarRow.getDefaultInstance(), withTiDBPresplit(List.of(4L, 4L)))
+                .hasMessageContaining("strictly increasing");
+        rejects(INVALID_TABLE_OPTION, StringKeyRow.getDefaultInstance(), withTiDBPresplit(List.of(4L)))
+                .hasMessageContaining("must be an int32/int64/uint32/uint64 scalar");
+        rejects(INVALID_TABLE_OPTION, ScalarRow.getDefaultInstance(), withTiDBHashPartitions("id", 64), withTiDBPresplit(List.of(4L)))
+                .hasMessageContaining("no partitioning");
     }
 }

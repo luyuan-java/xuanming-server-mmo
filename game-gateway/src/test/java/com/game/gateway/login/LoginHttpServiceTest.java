@@ -71,7 +71,7 @@ class LoginHttpServiceTest {
         HttpLoginResponse response = service.login(password(1)).join();
 
         assertThat(response).isEqualTo(HttpLoginResponse.ok(
-                List.of(new HttpLoginResponse.PlayerInfo(11, "道友aaaaaa", 0)), "a", "r", 100, 200));
+                List.of(new HttpLoginResponse.PlayerInfo(11, "道友aaaaaa", 0)), "a", "r", 100, 200, 0, 0, 0, null));
         ArgumentCaptor<LoginRequest> sent = ArgumentCaptor.forClass(LoginRequest.class);
         verify(login).login(sent.capture());
         assertThat(sent.getValue()).isEqualTo(LoginRequest.newBuilder().setAccount("robot_0001").setPassword("secret").build());
@@ -209,14 +209,36 @@ class LoginHttpServiceTest {
         assertThat(count("refresh", 500)).isEqualTo(1);
     }
 
+    /** 令牌本来就无效也是「已退出」；只有没吊销成的（login 不可用）才回错误，让客户端知道它可能还有效。 */
+    @Test
+    void 退出登录_吊销与否都回0_没带令牌401且不调login_login不可用500() {
+        when(login.logout("live")).thenReturn(CompletableFuture.completedFuture(true));
+        when(login.logout("gone")).thenReturn(CompletableFuture.completedFuture(false));
+        when(login.logout("down")).thenReturn(CompletableFuture.failedFuture(
+                new RpcException(RpcException.TIMEOUT_EXCEPTION, "refresh_token=down")));
+
+        assertThat(service.logout(new HttpLogoutRequest("live"), null).join()).isEqualTo(new HttpLogoutResponse(0, null));
+        assertThat(service.logout(new HttpLogoutRequest("gone"), null).join()).isEqualTo(new HttpLogoutResponse(0, null));
+        assertThat(service.logout(new HttpLogoutRequest("down"), null).join())
+                .isEqualTo(new HttpLogoutResponse(500, "login_unavailable"));
+        verify(login, org.mockito.Mockito.times(3)).logout(any());
+        assertThat(service.logout(new HttpLogoutRequest(null), null).join())
+                .isEqualTo(new HttpLogoutResponse(401, "empty_refresh_token"));
+        assertThat(service.logout(new HttpLogoutRequest(" "), null).join().code()).isEqualTo(401);
+        org.mockito.Mockito.verifyNoMoreInteractions(login);
+        assertThat(count("logout", 0)).isEqualTo(2);
+        assertThat(count("logout", 401)).isEqualTo(2);
+        assertThat(count("logout", 500)).isEqualTo(1);
+    }
+
     @Test
     void JSON形状_蛇形键_没有值的字段不出现_成功时players即使为空也在() throws Exception {
         ObjectMapper json = new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
         String ok = json.writeValueAsString(HttpLoginResponse.ok(
-                List.of(new HttpLoginResponse.PlayerInfo(11, "n", 0)), "a", "r", 100, 200));
+                List.of(new HttpLoginResponse.PlayerInfo(11, "n", 0)), "a", "r", 100, 200, 0, 0, 0, null));
         assertThat(ok).isEqualTo("{\"code\":0,\"players\":[{\"player_id\":11,\"name\":\"n\",\"level\":0,\"zone_id\":0}],"
                 + "\"access_token\":\"a\",\"refresh_token\":\"r\",\"access_token_expire\":100,\"refresh_token_expire\":200}");
-        assertThat(json.writeValueAsString(HttpLoginResponse.ok(List.of(), "", "", 0, 0))).contains("\"players\":[]");
+        assertThat(json.writeValueAsString(HttpLoginResponse.ok(List.of(), "", "", 0, 0, 0, 0, 0, null))).contains("\"players\":[]");
         assertThat(json.writeValueAsString(HttpLoginResponse.error(401, "upstream_err=2000")))
                 .isEqualTo("{\"code\":401,\"message\":\"upstream_err=2000\"}");
         assertThat(json.writeValueAsString(HttpRefreshTokenResponse.error(401, "empty_refresh_token")))

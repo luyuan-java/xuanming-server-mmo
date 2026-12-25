@@ -1,6 +1,7 @@
 package com.game.guild.metrics;
 
 import com.game.api.asset.AssetRpc;
+import com.game.discovery.asset.AssetOpWakeSubscriber;
 import com.game.discovery.location.SceneAssetLocator.ResolveResult;
 import com.game.guild.asset.AssetOpAction;
 import com.game.guild.asset.AssetOpMetrics;
@@ -31,6 +32,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -38,7 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <ul>
  *   <li>{@code game_guild_requests_seconds{method, result}} ← serverbase 的 {@code rpc_duration_seconds} 与 {@code rpc_inband_*}：
- *       {@code fault} 单独一类（in-band 14008，基线 Tip 表 fault 列），不并进 {@code internal_error}（信封 1003）；</li>
+ *       {@code fault} 单独一类（in-band 的 {@code GuildTips.FAULTS}，基线 Tip 表 fault 列），不并进 {@code internal_error}（信封 1003）；</li>
  *   <li>{@code game_guild_pushes_total{kind, outcome}} ← {@code guild_push_total}（按收件人计）；</li>
  *   <li>{@code game_guild_tx_deadlocks_total} / {@code game_guild_tx_budget_exceeded_total} / {@code game_guild_tx_lock_wait_timeouts_total}
  *       {@code {op}} ← {@code guild_tx_*_total}；</li>
@@ -57,18 +59,19 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>{@code game_guild_assetop_*} ← 基线 {@code assetop_*} 全集（{@link AssetOpMetrics}）：{@code rpc_total{stream, rpc, outcome}}、
  *       {@code rpc_duration_seconds{rpc}}（基线 {@code rpc_seconds}：Micrometer 不允许计数器与计时器同名，计时器多一个 duration 段）、
  *       {@code requery_total}、{@code finalize_total}、{@code reschedule_total}、{@code reschedule_lost_total}、{@code unknown_total}、
- *       {@code outcome_flip_total}、{@code partial_total}、{@code claim_total}、{@code ledger_read_total}、{@code manual_resolve_total}、
- *       {@code store_errors_total}、{@code pending_oldest_age_seconds}；</li>
+ *       {@code outcome_flip_total}、{@code partial_total}、{@code claim_total}、{@code ledger_read_total}、{@code store_errors_total}、
+ *       {@code pending_oldest_age_seconds}、{@code pending_rows}、{@code abandoned_total}、{@code abandon_skipped_total}、{@code wake_total}、
+ *       {@code wake_subscribed_shards}；</li>
  *   <li>{@code game_guild_scene_resolve_total{result}} ← {@code scenenode_resolve_total}；落库与循环 worker 池
  *       {@code executor_*{name="guild-asset-settle" | "guild-asset-worker"}} 由池自己绑定。</li>
  * </ul>
  *
  * <p>全部可能出现的标签组合启动时预建为 0（不预建的话「从未发生」的序列不存在，{@code rate(...) > 0} 的告警既不报警也不报错）。
- * <b>标签基数</b>（AGENTS.md §5）：不以 player_id / guild_id / op_id / seq / zone 作标签；{@code method} 只取 {@link GuildMethods} 的 28 个方法名或
+ * <b>标签基数</b>（AGENTS.md §5）：不以 player_id / guild_id / op_id / seq / zone 作标签；{@code method} 只取 {@link GuildMethods} 的方法名或
  * {@link #UNROUTED}；{@code op} 只取 {@link GuildTxOp} / {@link InvalidationOp} 的固定集合；资产通道的流号只分三档。线程安全、不抛异常。
  */
 public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, GuildRankMetrics, GuildPushes.PushMetrics,
-        OnlineStatuses.Metrics, PlayerNames.Metrics, AssetOpMetrics, ExpectedGuildMetrics {
+        OnlineStatuses.Metrics, PlayerNames.Metrics, AssetOpMetrics, AssetOpWakeSubscriber.Observer, ExpectedGuildMetrics {
 
     static final String REQUESTS = "game.guild.requests";
     static final String PUSHES = "game.guild.pushes";
@@ -98,9 +101,12 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
     static final String ASSETOP_PARTIAL = "game.guild.assetop.partial";
     static final String ASSETOP_CLAIM = "game.guild.assetop.claim";
     static final String ASSETOP_LEDGER_READ = "game.guild.assetop.ledger.read";
-    static final String ASSETOP_MANUAL_RESOLVE = "game.guild.assetop.manual.resolve";
+    static final String ASSETOP_ABANDONED = "game.guild.assetop.abandoned";
+    static final String ASSETOP_ABANDON_SKIPPED = "game.guild.assetop.abandon.skipped";
+    static final String ASSETOP_WAKE = "game.guild.assetop.wake";
     static final String ASSETOP_STORE_ERRORS = "game.guild.assetop.store.errors";
     static final String ASSETOP_PENDING_OLDEST_AGE = "game.guild.assetop.pending.oldest.age.seconds";
+    static final String ASSETOP_PENDING_ROWS = "game.guild.assetop.pending.rows";
     static final String SCENE_RESOLVE = "game.guild.scene.resolve";
     // ---- 客户端请求按会话保序（mmorpg client-request-ordering.md O14） ----
     static final String EXPECTED_GUILD = "game.guild.expected.guild";
@@ -132,7 +138,7 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
         OK,
         /** 应答体是业务 tip（in-band 拒绝，含 14021 写冲突）。 */
         BUSINESS_ERROR,
-        /** 应答体是 in-band 故障码 14008（发号器不可用；基线 serverbase 计 {@code rpc_inband_fault_total}）。 */
+        /** 应答体是 in-band 故障码（{@code GuildTips.FAULTS}：发号、内容检查、历练与帮战的依赖不可用；基线 serverbase 计 {@code rpc_inband_fault_total}）。 */
         FAULT,
         /** 信封 1003：依赖故障、双存储矛盾、配表缺行、处理器异常。 */
         INTERNAL_ERROR,
@@ -144,7 +150,7 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
         UNAUTHENTICATED,
         /** 上行 8 UpdateGuildScore / 220 NotifyGuildChanged（基线会话白名单拒绝，信封 1003）。 */
         FORBIDDEN,
-        /** 4.6 活动占位号（in-band 1006，D13），或不认识的号（信封 1013 / 1006）。 */
+        /** 不认识的号（信封 1013 / 1006）。 */
         UNSUPPORTED
     }
 
@@ -164,7 +170,7 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
      */
     public enum EconomyResult {
         OK, UNCHANGED, APPLIED, PENDING, REJECTED, ABORTED, APPLIED_PARTIAL, LIMIT, INSUFFICIENT, PENDING_GUARD, BUSY_RETRY,
-        FENCE, NOT_MEMBER, LEVEL, RANK, NOT_FOUND, DISABLED, ID_UNAVAILABLE, OTHER_REJECT, ERROR, REPLAYED, REQUEST_CONFLICT;
+        NOT_MEMBER, LEVEL, RANK, NOT_FOUND, DISABLED, ID_UNAVAILABLE, OTHER_REJECT, ERROR, REPLAYED, REQUEST_CONFLICT;
 
         public String label() {
             return tagValue(this);
@@ -218,43 +224,31 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
     private final Map<String, Counter> partialTotal = new HashMap<>();
     private final Map<ClaimResult, Counter> claims = new EnumMap<>(ClaimResult.class);
     private final Map<LedgerReadResult, Counter> ledgerReads = new EnumMap<>(LedgerReadResult.class);
-    private final Map<AssetOpStatus, Counter> manualResolves = new EnumMap<>(AssetOpStatus.class);
+    private final Map<String, Counter> abandonedTotal = new HashMap<>();
+    private final Map<AbandonSkip, Counter> abandonSkipped = new EnumMap<>(AbandonSkip.class);
+    private final Map<AssetOpWakeSubscriber.Result, Counter> wakes = new EnumMap<>(AssetOpWakeSubscriber.Result.class);
+    private final AtomicInteger wakeSubscribedShards = new AtomicInteger();
     private final Map<StoreOp, Counter> storeErrors = new EnumMap<>(StoreOp.class);
     private final Map<String, AtomicLong> pendingOldestAge = new HashMap<>();
+    private final Map<String, AtomicLong> pendingRows = new HashMap<>();
     private final Map<ResolveResult, Counter> sceneResolve = new EnumMap<>(ResolveResult.class);
     private final Map<ExpectedGuildMetrics.Method, Map<ExpectedGuildMetrics.Outcome, Counter>> expectedGuild =
             new EnumMap<>(ExpectedGuildMetrics.Method.class);
 
     public GuildMetrics(MeterRegistry registry) {
         this.registry = registry;
-        // 请求：只预建可能出现的组合（16 + 5 个 C2S 走工作线程池；8 / 220 只会被拒；5 个活动占位只回 1006）
-        for (List<String> methods : List.of(GuildMethods.CLIENT_REQUESTS, GuildMethods.ECONOMY_REQUESTS)) {
-            for (String method : methods) {
-                for (RequestResult result : List.of(RequestResult.OK, RequestResult.BUSINESS_ERROR,
-                        RequestResult.INTERNAL_ERROR, RequestResult.OVERLOADED, RequestResult.BAD_REQUEST,
-                        RequestResult.UNAUTHENTICATED)) {
-                    timer(method, result);
-                }
+        // 请求：只预建可能出现的组合（进处理器的什么结果都可能出，客户端不得上行的只会被拒）
+        for (String method : GuildMethods.handled()) {
+            for (RequestResult result : List.of(RequestResult.OK, RequestResult.BUSINESS_ERROR, RequestResult.FAULT,
+                    RequestResult.INTERNAL_ERROR, RequestResult.OVERLOADED, RequestResult.BAD_REQUEST,
+                    RequestResult.UNAUTHENTICATED)) {
+                timer(method, result);
             }
-        }
-        // in-band 故障：发号（14008）与内容安全不可用（14045）
-        for (String method : List.of(GuildMethods.CREATE_GUILD, GuildMethods.SET_ANNOUNCEMENT, GuildMethods.RENAME_GUILD,
-                GuildMethods.DONATE_TO_GUILD, GuildMethods.BUY_GUILD_SHOP_GOODS, GuildMethods.UNLOCK_GUILD_EMBLEM)) {
-            timer(method, RequestResult.FAULT);
         }
         for (String method : GuildMethods.FORBIDDEN) {
             for (RequestResult result : List.of(RequestResult.FORBIDDEN, RequestResult.BAD_REQUEST,
                     RequestResult.UNAUTHENTICATED)) {
                 timer(method, result);
-            }
-        }
-        for (List<String> placeholders : List.of(GuildMethods.PLACEHOLDERS, GuildMethods.GUILD_WAR_PLACEHOLDERS,
-                GuildMethods.JIANGHU_PLACEHOLDERS)) {
-            for (String method : placeholders) {
-                for (RequestResult result : List.of(RequestResult.UNSUPPORTED, RequestResult.BAD_REQUEST,
-                        RequestResult.UNAUTHENTICATED)) {
-                    timer(method, result);
-                }
             }
         }
         timer(UNROUTED, RequestResult.UNSUPPORTED);
@@ -331,8 +325,10 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
         }
         for (Orphan orphan : Orphan.values()) {
             orphans.put(orphan, Counter.builder(ASSET_ORPHANS)
-                    .description("资产指令终结时对侧账无处可记：donate/guild_gone = 帮会已解散，donate/member_gone = 捐献者已离帮（资金照记），"
-                            + "shop/refund_member_gone = 兑换被拒但兑换者已离帮（帮贡退不回去）")
+                    .description("Asset operations whose guild-side entry could not be booked: donate/guild_gone = guild disbanded, "
+                            + "donate/member_gone = donor left (funds still booked), shop/refund_member_gone = contribution refund lost, "
+                            + "emblem_unlock/guild_gone and emblem_unlock/emblem_unknown = charged but not unlocked (refund queued), "
+                            + "emblem_refund/not_delivered = refund ended undelivered, compensate manually")
                     .tag("kind", orphan.kind()).tag("what", orphan.what()).register(registry));
         }
         for (CleanupTable table : CleanupTable.values()) {
@@ -362,15 +358,18 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
                 }
             }
             for (AssetOpStatus status : AssetOpStatus.values()) {
-                if (status.terminal()) {
+                // 自动放弃另计 abandoned_total
+                if (status.terminal() && status != AssetOpStatus.ABANDONED) {
                     finalizeTotal.put(key(stream, status.label()), Counter.builder(ASSETOP_FINALIZE)
                             .description("终结的资产指令行数，按最终状态分")
                             .tag("stream", stream).tag("status", status.label()).register(registry));
                 }
             }
-            for (AssetOpAction action : List.of(AssetOpAction.AWAIT_DURABLE, AssetOpAction.RETRY, AssetOpAction.ALERT)) {
+            for (AssetOpAction action : List.of(AssetOpAction.AWAIT_DURABLE, AssetOpAction.RETRY, AssetOpAction.OFFLINE,
+                    AssetOpAction.ALERT)) {
                 rescheduleTotal.put(key(stream, action.label()), Counter.builder(ASSETOP_RESCHEDULE)
-                        .description("重排次数：await_durable / retry / alert")
+                        .description("Rescheduled asset operations by reason: await_durable, retry, offline (parked until the player "
+                                + "lands), alert")
                         .tag("stream", stream).tag("reason", action.label()).register(registry));
             }
             rescheduleLost.put(stream, Counter.builder(ASSETOP_RESCHEDULE_LOST)
@@ -384,6 +383,10 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
                     .tag("stream", stream).register(registry));
             partialTotal.put(stream, Counter.builder(ASSETOP_PARTIAL)
                     .description("部分发放次数；对侧账不做，须人工补偿")
+                    .tag("stream", stream).register(registry));
+            abandonedTotal.put(stream, Counter.builder(ASSETOP_ABANDONED)
+                    .description("Asset operations given up after the abandon window with proof that scene never applied them; irreversible, "
+                            + "check every one")
                     .tag("stream", stream).register(registry));
         }
         for (AssetRpc rpc : AssetRpc.values()) {
@@ -406,26 +409,41 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
                     .description("离线读已落盘账本的结果：finalized / unseen / absent / error")
                     .tag("result", result.label()).register(registry));
         }
-        for (AssetOpStatus status : AssetOpStatus.values()) {
-            if (status.terminal()) {
-                manualResolves.put(status, Counter.builder(ASSETOP_MANUAL_RESOLVE)
-                        .description("人工终结次数，按最终状态分")
-                        .tag("status", status.label()).register(registry));
-            }
+        for (AbandonSkip reason : AbandonSkip.values()) {
+            abandonSkipped.put(reason, Counter.builder(ASSETOP_ABANDON_SKIPPED)
+                    .description("Old pending asset operations left alone by the abandon round, by the evidence that was missing")
+                    .tag("reason", reason.label()).register(registry));
         }
+        for (AssetOpWakeSubscriber.Result result : AssetOpWakeSubscriber.Result.values()) {
+            wakes.put(result, Counter.builder(ASSETOP_WAKE)
+                    .description("Player landing wake-ups: received, dropped (all slots busy), deduped (another replica took it), "
+                            + "woke / none (rows processed or nothing pending), error")
+                    .tag("result", result.label()).register(registry));
+        }
+        Gauge.builder("game.guild.assetop.wake.subscribed.shards", wakeSubscribedShards, AtomicInteger::get)
+                .description("Wake shards this replica is subscribed to; the sum over replicas must reach 64")
+                .register(registry);
         for (StoreOp op : StoreOp.values()) {
             storeErrors.put(op, Counter.builder(ASSETOP_STORE_ERRORS)
-                    .description("资产账本存储出错次数：list / claim / decode / finalize / reschedule / ledger_read / pending_age / "
-                            + "manual_resolve / settle_rejected（同步投递的落库执行器已满）")
+                    .description("Asset operation store failures by step; settle_rejected / settle_late = the synchronous delivery left the "
+                            + "row to the redelivery loop")
                     .tag("op", op.label()).register(registry));
         }
         for (int stream : AssetOpMetrics.GUILD_STREAMS) {
             String label = AssetOpMetrics.streamLabel(stream);
-            AtomicLong bits = new AtomicLong(Double.doubleToLongBits(0));
-            pendingOldestAge.put(label, bits);
-            Gauge.builder(ASSETOP_PENDING_OLDEST_AGE, bits, b -> Double.longBitsToDouble(b.get()))
-                    .description("最老未决行的年龄（秒）；超过业务截止时间很久就是卡死行")
-                    .tag("stream", label).register(registry);
+            for (PendingClass pendingClass : PendingClass.values()) {
+                AtomicLong bits = new AtomicLong(Double.doubleToLongBits(0));
+                pendingOldestAge.put(key(label, pendingClass.label()), bits);
+                Gauge.builder(ASSETOP_PENDING_OLDEST_AGE, bits, b -> Double.longBitsToDouble(b.get()))
+                        .description("Age of the oldest pending asset operation by class; every replica reports the same table, aggregate with max")
+                        .tag("stream", label).tag("class", pendingClass.label()).register(registry);
+                AtomicLong rows = new AtomicLong();
+                pendingRows.put(key(label, pendingClass.label()), rows);
+                Gauge.builder(ASSETOP_PENDING_ROWS, rows, AtomicLong::get)
+                        .description("Pending asset operations by class among the 10000 due soonest; every replica reports the same table, "
+                                + "aggregate with max")
+                        .tag("stream", label).tag("class", pendingClass.label()).register(registry);
+            }
         }
         for (ResolveResult result : ResolveResult.values()) {
             sceneResolve.put(result, Counter.builder(SCENE_RESOLVE)
@@ -625,11 +643,23 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
     }
 
     @Override
-    public void manualResolve(AssetOpStatus status) {
-        Counter c = manualResolves.get(status);
-        if (c != null) {
-            c.increment();
-        }
+    public void abandoned(int stream) {
+        abandonedTotal.get(AssetOpMetrics.streamLabel(stream)).increment();
+    }
+
+    @Override
+    public void abandonSkipped(AbandonSkip reason) {
+        abandonSkipped.get(reason).increment();
+    }
+
+    @Override
+    public void wake(AssetOpWakeSubscriber.Result result) {
+        wakes.get(result).increment();
+    }
+
+    @Override
+    public void subscribedShards(int count) {
+        wakeSubscribedShards.set(count);
     }
 
     @Override
@@ -638,11 +668,10 @@ public final class GuildMetrics implements GuildTxListener, GuildCacheMetrics, G
     }
 
     @Override
-    public void pendingOldestAge(int stream, double seconds) {
-        AtomicLong bits = pendingOldestAge.get(AssetOpMetrics.streamLabel(stream));
-        if (bits != null) {
-            bits.set(Double.doubleToLongBits(Math.max(0, seconds)));
-        }
+    public void pending(int stream, PendingClass pendingClass, long rows, double oldestAgeSeconds) {
+        String series = key(AssetOpMetrics.streamLabel(stream), pendingClass.label());
+        pendingRows.get(series).set(rows);
+        pendingOldestAge.get(series).set(Double.doubleToLongBits(oldestAgeSeconds));
     }
 
     private static String key(String... parts) {

@@ -8,11 +8,12 @@ import com.game.player.store.state.CurrencyState;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.battle.BattleFixture;
 import com.game.scene.battle.BattleFreeze;
-import com.game.scene.battle.PlayerBattleService;
+import com.game.scene.battle.PlayerBattleService.BattleTerminalVerdict;
 import com.game.scene.player.BagType;
 import com.game.scene.player.Wallet;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -95,30 +96,29 @@ class Batch4S2AndActorGuardTest {
     @Test
     void FIGHTING到期先查SQL终局_未应用续冻至多15分钟_判废即解冻() {
         BattleFixture f = new BattleFixture();
-        AtomicReference<PlayerBattleService.SqlTerminalVerdict> verdict =
-                new AtomicReference<>(PlayerBattleService.SqlTerminalVerdict.HOLD_AND_EXTEND);
-        f.battle.withTerminalOutcomeReader((pid, bid) -> verdict.get());
+        AtomicReference<BattleTerminalVerdict> verdict = new AtomicReference<>(BattleTerminalVerdict.COMPLETE);
+        f.battle.withBattleTerminalReviewer(battleId -> CompletableFuture.completedFuture(verdict.get()));
 
         ScenePlayer p = f.enter(1, 3001L);
         f.fighting(3001L, 777L);
         long effectiveDeadline = p.battle().freeze().effectiveDeadlineMs();
 
-        // 超过到期时刻：HOLD_AND_EXTEND -> 续冻，不解冻
+        // 超过到期时刻：COMPLETE 未应用 -> 续冻，不解冻
         f.clock.advanceMillis((effectiveDeadline - f.clock.epochMillis()) + 5_000L);
-        f.battle.reap();
+        f.reap();
         assertThat(p.inBattle()).as("COMPLETE 未应用或无终局时应续冻").isTrue();
 
         // 超过最大续冻上限（+15 分钟）：强行解冻兜底
         f.clock.advanceMillis(BattleFreeze.MAX_FIGHTING_EXTEND_MS + 60_000L);
-        f.battle.reap();
+        f.reap();
         assertThat(p.inBattle()).as("超出 15 分钟续冻上限强制解冻").isFalse();
 
-        // 另开一局：SAFE_TO_RELEASE (ABORT/无原件) -> 到期立即解冻
+        // 另开一局：ABORT -> 到期立即解冻
         f.fighting(3001L, 778L);
         long effectiveDeadline2 = p.battle().freeze().effectiveDeadlineMs();
-        verdict.set(PlayerBattleService.SqlTerminalVerdict.SAFE_TO_RELEASE);
+        verdict.set(BattleTerminalVerdict.ABORTED);
         f.clock.advanceMillis((effectiveDeadline2 - f.clock.epochMillis()) + 5_000L);
-        f.battle.reap();
+        f.reap();
         assertThat(p.inBattle()).as("ABORT/无原件立即解冻").isFalse();
     }
 }

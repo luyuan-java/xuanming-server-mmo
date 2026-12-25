@@ -124,6 +124,22 @@ class MissionServiceTest {
         return audit.items.stream().filter(item -> item.reason() == Reason.QUEST_REWARD).toList();
     }
 
+    /** 发过奖的任务，按发放先后；奖励是 4 件不可叠加物，一件一条流水。 */
+    private List<String> rewardedMissions() {
+        assertThat(questRewards()).allSatisfy(item -> {
+            assertThat(item.configId()).isEqualTo(1);
+            assertThat(item.quantity()).isEqualTo(1);
+            assertThat(item.correlationId()).isZero();
+        });
+        assertThat(questRewards()).extracting(Item::itemUuid).doesNotHaveDuplicates();
+        List<String> batches = new java.util.ArrayList<>();
+        for (int i = 0; i < questRewards().size(); i += 4) {
+            assertThat(questRewards().subList(i, i + 4)).extracting(Item::extra).containsOnly(questRewards().get(i).extra());
+            batches.add(questRewards().get(i).extra());
+        }
+        return batches;
+    }
+
     // ------------------------------------------------------------------ 接取闸
 
     @Test
@@ -431,13 +447,8 @@ class MissionServiceTest {
         assertThat(missions().isComplete(9)).isTrue();
         assertThat(missions().isAccepted(10)).as("10 的怪打不到（1003），链断").isFalse();
         assertThat(items()).isEqualTo(12);
-        assertThat(questRewards()).extracting(Item::extra)
+        assertThat(rewardedMissions())
                 .containsExactly("{\"mission_id\":7}", "{\"mission_id\":8}", "{\"mission_id\":9}");
-        assertThat(questRewards()).allSatisfy(item -> {
-            assertThat(item.quantity()).isEqualTo(4);
-            assertThat(item.correlationId()).isZero();
-            assertThat(item.configId()).isEqualTo(1);
-        });
     }
 
     @Test
@@ -452,7 +463,7 @@ class MissionServiceTest {
         assertThat(missions().isComplete(15)).isTrue();
         assertThat(missions().isComplete(16)).isTrue();
         assertThat(missions().isComplete(14)).isTrue();
-        assertThat(questRewards()).extracting(Item::extra)
+        assertThat(rewardedMissions())
                 .containsExactly("{\"mission_id\":15}", "{\"mission_id\":16}", "{\"mission_id\":14}");
     }
 
@@ -496,8 +507,7 @@ class MissionServiceTest {
         assertThat(items()).isEqualTo(4);
         assertThat(missions().isClaimable(12)).isFalse();
         assertThat(missions().isComplete(12)).isTrue();
-        assertThat(questRewards()).hasSize(1);
-        assertThat(questRewards().get(0).extra()).isEqualTo("{\"mission_id\":12}");
+        assertThat(rewardedMissions()).containsExactly("{\"mission_id\":12}");
         assertThat(service.claim(player, 0, 12)).isEqualTo(12000);
         assertThat(items()).isEqualTo(4);
     }

@@ -28,7 +28,8 @@ message RankBoardRow {
   uint64 generation = 6;
   string producer = 7;
   uint64 source_epoch = 8;
-  uint64 committed_cursor = 9;
+  // 9 是整榜游标，18 是整榜条目数：都归 rank_board_shard，按各片行求和得出，榜行上不再另记一份。
+  reserved 9, 18;
   uint32 ascending = 10;
   uint32 state = 11;
   uint64 settlement_id = 12;
@@ -37,12 +38,12 @@ message RankBoardRow {
   uint64 created_ms = 15;
   uint64 sealed_ms = 16;
   uint64 deleted_ms = 17;
-  uint64 entries = 18;
 }
 message RankScoreRow {
   option (proto2mysql.table_name) = "rank_score";
   option (proto2mysql.primary_key) = "board_id,generation,entity_id";
-  option (proto2mysql.index) = "board_id,generation,score,achieved_ms,entity_id;board_id,generation,order_key,achieved_ms,entity_id";
+  // 名次一律按 order_key 排（降序榜存成负分，两种榜同一方向），分页、求名次、封榜取前 N 都顺着这条索引走
+  option (proto2mysql.index) = "board_id,generation,order_key,achieved_ms,entity_id";
   uint64 board_id = 1;
   uint64 generation = 2;
   uint64 entity_id = 3;
@@ -50,8 +51,11 @@ message RankScoreRow {
   uint64 achieved_ms = 5;
   uint64 source_cursor = 6;
   int64 order_key = 7;
+  // 写下这个分数的那一批自带的版本，由生产者保证严格递增；0 = 不带版本。旧版本迟到直接跳过，榜分不会退回旧值。
+  uint64 score_version = 8;
 }
-// 同榜写入按来源片并行（主仓缺口清单第 17 条）：每片独占游标与条目计数行，写入只锁本片不锁 rank_board。
+// 同榜写入按来源片并行：每片一行，记本片已落账到的游标，以及记在本片名下的实体数（只有各片之和有意义）。
+// 锁序只有一条：榜行 → 片行（按片号升序）→ 分数行。写分只锁本片；封榜、摘榜、隐藏整代先锁榜行再锁全部片行。
 message RankBoardShardRow {
   option (proto2mysql.table_name) = "rank_board_shard";
   option (proto2mysql.primary_key) = "board_id,generation,source_shard";
@@ -107,7 +111,7 @@ message RankMailRewardRow {
   uint64 player_id = 3;
   uint64 rank = 4;
   bytes attachments = 5;
-  uint32 status = 6;
+  uint32 status = 6; // 1 待投、2 已投、3 放弃（终态，行原样保留，人工核对后处理）
   uint64 mail_id = 7;
   uint64 next_attempt_ms = 8;
   uint64 lease_until_ms = 9;
@@ -115,6 +119,8 @@ message RankMailRewardRow {
   uint32 attempts = 11;
   uint64 created_ms = 12;
   uint64 updated_ms = 13;
+  // 奖励邮件的过期时刻，封榜时写定，每次重投原样带上：重启、换副本都不改变载荷摘要。0 只可能是坏原件。
+  uint64 expire_ms = 14;
 }
 message RankMutationRow {
   option (proto2mysql.table_name) = "rank_mutation";

@@ -9,11 +9,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.game.common.deadline.Deadline;
+import com.game.player.store.state.BagItemState;
+import com.game.player.store.state.EquipmentState;
+import com.game.player.store.state.SealedSkillBookState;
 import com.game.proto.AssetBundle;
 import com.game.proto.AssetItemInstance;
 import com.game.proto.AssetSnapshot;
-import com.game.proto.ItemComp;
-import com.game.proto.SealedSkillBookData;
 import com.game.proto.trade.CreateWantedSkillBookOrderRequest;
 import com.game.proto.trade.FulfillWantedSkillBookOrderRequest;
 import com.game.proto.trade.ListWantedSkillBookOrdersRequest;
@@ -32,7 +33,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -42,32 +43,19 @@ class WantedSkillBookTest {
 
     private static final Policy POLICY = new Policy(Set.of(), Set.of(), Set.of(0), true, List.of());
 
-    private static final WantedSkillBook.SkillCatalog TEST_CATALOG = new WantedSkillBook.SkillCatalog() {
-        @Override
-        public Optional<WantedSkillBook.SkillInfo> lookup(int skillTableId) {
-            return switch (skillTableId) {
-                case 5001 -> Optional.of(new WantedSkillBook.SkillInfo(1, "青木回春诀", "五行本源卷"));
-                case 5002 -> Optional.of(new WantedSkillBook.SkillInfo(1, "烈火焚天诀", "五行本源卷"));
-                case 5999 -> Optional.of(new WantedSkillBook.SkillInfo(9, "稀世禁术", "稀世卷"));
-                default -> Optional.empty();
-            };
-        }
-
-        @Override
-        public boolean isEligible(int skillTableId) {
-            return skillTableId == 5001 || skillTableId == 5002;
-        }
-    };
+    /** 5001、5002 能悬赏，同属 1 号卷宗；别的（含稀世 5999）都不能。 */
+    private static final WantedSkillBook.SkillCatalog TEST_CATALOG =
+            skillTableId -> skillTableId == 5001 || skillTableId == 5002 ? OptionalInt.of(1) : OptionalInt.empty();
 
     private static AssetItemInstance sealedBookInstance(long itemUuid, int configId, int stackSize,
                                                         int skillId, int rarityTier, boolean bound,
                                                         String crafterName, long crafterId) {
-        ItemComp item = ItemComp.newBuilder()
-                .setItemId(itemUuid)
+        BagItemState item = BagItemState.newBuilder()
+                .setItemUuid(itemUuid)
                 .setConfigId(configId)
-                .setSize(stackSize)
+                .setStackSize(stackSize)
                 .setBound(bound)
-                .setSealedSkillBook(SealedSkillBookData.newBuilder()
+                .setSealedSkillBook(SealedSkillBookState.newBuilder()
                         .setSkillTableId(skillId)
                         .setScrollId(1)
                         .setRarityTier(rarityTier)
@@ -118,6 +106,13 @@ class WantedSkillBookTest {
     }
 
     @Test
+    void 挂单里装备的强化等级从场景交回的那一格读_坏字节按0() {
+        assertThat(CommerceClientService.enhanceLevel(BagItemState.newBuilder().setItemUuid(77).setConfigId(3101).setStackSize(1)
+                .setEquipment(EquipmentState.newBuilder().setEnhanceLevel(9)).build().toByteString())).isEqualTo(9);
+        assertThat(CommerceClientService.enhanceLevel(com.google.protobuf.ByteString.copyFrom(new byte[] {(byte) 0xFF}))).isZero();
+    }
+
+    @Test
     void 封卷道籍快照核对覆盖绑定稀世技能错署名错与实例损坏() {
         TradeWantedSkillBookTerms plainTerms = TradeWantedSkillBookTerms.newBuilder()
                 .setSkillTableId(5001).setRequireMasterSignature(false).build();
@@ -140,6 +135,9 @@ class WantedSkillBookTest {
         assertThat(WantedSkillBook.bookMatches(validUnsigned, plainTerms)).isTrue();
         assertThat(WantedSkillBook.bookMatches(validUnsigned, signedTerms)).isFalse();
         assertThat(WantedSkillBook.bookMatches(validSigned, signedTerms)).isTrue();
+        AssetBundle signedByIdOnly = AssetBundle.newBuilder()
+                .addItemInstances(sealedBookInstance(707L, 3414, 1, 5001, 0, false, "", 88L)).build();
+        assertThat(WantedSkillBook.bookMatches(signedByIdOnly, signedTerms)).as("有没有署名只看制作人号").isTrue();
         assertThat(WantedSkillBook.bookMatches(boundBook, plainTerms)).isFalse();
         assertThat(WantedSkillBook.bookMatches(rareBook, plainTerms)).isFalse();
         assertThat(WantedSkillBook.bookMatches(wrongSkill, plainTerms)).isFalse();
@@ -226,6 +224,66 @@ class WantedSkillBookTest {
     }
 
     @Test
+    void 不符的书退不回去就转人工_补发退书腿到账后回到挂榜() {
+        var r = newWantedRow(9004L, 100L, 1_000L).setSellerPlayerId(200L);
+        var w = newWantedWorkflow(5001, true, 1_000L).setQuantityReserved(1L).setStage(WantedSkillBook.STAGE_FILL);
+        String debitRole = WantedSkillBook.debitRole(1L, CommerceEngine.key(WantedSkillBook.FULFILL_SCOPE, 200L, "req-fulfill-0004"));
+        CommerceRules.add(w, debitRole, 200L, 3, AssetBundle.newBuilder().addItemUuids(804L).build());
+        CommerceRules.leg(w, debitRole).setOpId(40L).setOutcome(2).setSnapshot(AssetSnapshot.newBuilder()
+                .addItems(sealedBookInstance(804L, 3414, 1, 5001, 0, false, "", 0L)));
+        CommerceRules.plan(r, w, 4_000L, POLICY);
+        CommerceRules.leg(w, "seller_return_1").setOpId(41L).setOutcome(3);
+
+        CommerceRules.plan(r, w, 4_100L, POLICY);
+        assertThat(r.getStatus()).isEqualTo(MANUAL);
+        assertThat(w.getQuarantine().getStage()).isEqualTo(WantedSkillBook.STAGE_FILL);
+        assertThat(w.getQuarantine().getReason()).isEqualTo(MANUAL_REASON_FINAL_CREDIT);
+        assertThat(w.getQuarantine().getAtMs()).isEqualTo(4_100L);
+        assertThat(ManualContractPlanner.reissuable(w.getQuarantine())).isTrue();
+
+        // 人工补发退书腿：原腿标被取代，合同回到原阶段，到账后单子重新挂榜
+        CommerceRules.leg(w, "seller_return_1").setSupersededBy("seller_return_1#2");
+        CommerceRules.addEscrowLeg(w, "seller_return_1#2", 200L, 200L, CommerceRules.leg(w, "seller_return_1").getBundle());
+        CommerceRules.leg(w, "seller_return_1#2").setOpId(42L).setOutcome(2);
+        w.setStage(WantedSkillBook.STAGE_FILL);
+        r.setStatus(ESCROWING);
+        CommerceRules.plan(r, w, 4_200L, POLICY);
+        assertThat(w.getStage()).isEqualTo(WantedSkillBook.STAGE_OPEN);
+        assertThat(r.getSellerPlayerId()).isZero();
+    }
+
+    @Test
+    void 发榜记下当时的角色名_开关关掉后本人的单照样列得出_坏合同不拖垮整页() throws Exception {
+        try (var db = new TradeH2()) {
+            db.player(100L);
+            db.update("UPDATE player SET name=? WHERE player_id=?", "求书道友", 100L);
+            var ids = new AtomicLong(9_100L);
+            var open = new CommerceEngine(db.store, ids::incrementAndGet, POLICY, db.clock::get).withWantedSkills(TEST_CATALOG);
+            open.createWantedSkillBookOrder(100L, CreateWantedSkillBookOrderRequest.newBuilder()
+                    .setClientRequestId("req-12345678").setSkillTableId(5001).setRewardGold(1_000L).build(), Deadline.after(5_000));
+            var broken = open.createWantedSkillBookOrder(100L, CreateWantedSkillBookOrderRequest.newBuilder()
+                    .setClientRequestId("req-87654321").setSkillTableId(5002).setRewardGold(1_000L).build(), Deadline.after(5_000));
+            db.update("UPDATE trade_commerce SET workflow_proto=? WHERE commerce_id=?", new byte[] {(byte) 0xFF}, broken.getCommerceId());
+
+            var closed = new CommerceClientService(
+                    new CommerceEngine(db.store, ids::incrementAndGet, POLICY, db.clock::get), (players, d) -> Map.of());
+            var mine = (ListWantedSkillBookOrdersResponse) closed.handle("ListWantedSkillBookOrders", 100L,
+                    ListWantedSkillBookOrdersRequest.newBuilder().setOnlyMine(true).build(),
+                    ListWantedSkillBookOrdersResponse.getDefaultInstance(), Deadline.after(5_000));
+            assertThat(mine.getErrorMessage().getId()).isZero();
+            assertThat(mine.getOrdersList()).singleElement().satisfies(order -> {
+                assertThat(order.getPosterName()).isEqualTo("求书道友");
+                assertThat(order.getSkillTableId()).isEqualTo(5001);
+                assertThat(order.getScrollId()).isEqualTo(1);
+            });
+            var board = (ListWantedSkillBookOrdersResponse) closed.handle("ListWantedSkillBookOrders", 100L,
+                    ListWantedSkillBookOrdersRequest.getDefaultInstance(),
+                    ListWantedSkillBookOrdersResponse.getDefaultInstance(), Deadline.after(5_000));
+            assertThat(board.getErrorMessage().getId()).isEqualTo(WantedSkillBook.ERR_DISABLED);
+        }
+    }
+
+    @Test
     void 发榜人收书被拒整单退回退全额悬赏而非95pct() {
         // 对齐 Go delivery_order_test.go TestWantedBuyerRejectedRefundsTheFullReward
         var r = newWantedRow(9002L, 100L, 1_000L).setSellerPlayerId(300L);
@@ -283,7 +341,7 @@ class WantedSkillBookTest {
         // 2. 无状态校验与目录开关门禁
         CommerceStore store = mock(CommerceStore.class);
         CommerceEngine disabledEngine = new CommerceEngine(store, new AtomicLong(1)::incrementAndGet, POLICY, () -> 1000L);
-        assertThatThrownBy(() -> disabledEngine.createWantedSkillBookOrder(100L, "",
+        assertThatThrownBy(() -> disabledEngine.createWantedSkillBookOrder(100L,
                 CreateWantedSkillBookOrderRequest.newBuilder()
                         .setClientRequestId("req-12345678").setSkillTableId(5001).setRewardGold(1000L).build(),
                 Deadline.after(5_000)))
@@ -293,14 +351,14 @@ class WantedSkillBookTest {
         CommerceEngine enabledEngine = disabledEngine.withWantedSkills(TEST_CATALOG);
         // 悬赏额低于下限 100 或高于上限 50000、或技能非可求购 -> INVALID
         for (long badReward : List.of(99L, 50_001L)) {
-            assertThatThrownBy(() -> enabledEngine.createWantedSkillBookOrder(100L, "",
+            assertThatThrownBy(() -> enabledEngine.createWantedSkillBookOrder(100L,
                     CreateWantedSkillBookOrderRequest.newBuilder()
                             .setClientRequestId("req-12345678").setSkillTableId(5001).setRewardGold(badReward).build(),
                     Deadline.after(5_000)))
                     .isInstanceOf(Refusal.class)
                     .extracting(e -> ((Refusal) e).tip()).isEqualTo(INVALID);
         }
-        assertThatThrownBy(() -> enabledEngine.createWantedSkillBookOrder(100L, "",
+        assertThatThrownBy(() -> enabledEngine.createWantedSkillBookOrder(100L,
                 CreateWantedSkillBookOrderRequest.newBuilder()
                         .setClientRequestId("req-12345678").setSkillTableId(5999).setRewardGold(500L).build(),
                 Deadline.after(5_000)))
@@ -313,7 +371,7 @@ class WantedSkillBookTest {
         // 验证真实 config-data/tables 可加载为 SkillCatalog
         ConfigTables tables = ConfigTables.load(Path.of("../config-data/tables"));
         WantedSkillBook.SkillCatalog realCatalog = WantedSkillBook.SkillCatalog.fromTables(tables);
-        assertThat(realCatalog.isEligible(0)).isFalse();
+        assertThat(realCatalog.wantedScroll(0)).isEmpty();
 
         // 客户端协议 ListWantedSkillBookOrders：公开榜按悬赏额降序、技能过滤与翻页游标
         CommerceStore store = mock(CommerceStore.class);

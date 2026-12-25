@@ -13,7 +13,7 @@ import java.time.Duration;
  * 签发 gate 令牌（客户端契约，形状与 mmorpg {@code loginqueue.SignGateToken} 一致）：
  * {@code GateTokenPayload} 序列化字节 + {@link GateTokens} 签名（64 字节小写 hex ASCII）。
  *
- * <p>两种票据（docs/porting/zone-travel-spec.md §1.4）：
+ * <p>三种票据（docs/porting/zone-travel-spec.md §1.4）：
  * <ul>
  *   <li><b>普通登录令牌</b> {@link #issue}（gateway 签）：有效期 {@link #TOKEN_TTL}，带每会话 HMAC 密钥，{@code player_id = 0}。
  *       与 mmorpg 的差异：本版固定填 {@code target_zone_id = zone_id}，把令牌钉死在签发时的 zone，
@@ -21,6 +21,8 @@ import java.time.Duration;
  *   <li><b>重定向票据</b> {@link #issueRedirect}（批次 5.4，scene-manager 签；跨 zone 传送 226 与登录期重定向 GO-5 用）：有效期
  *       {@link #REDIRECT_TICKET_TTL}，<b>不带</b>会话密钥，带持票者 {@code player_id} 与 {@code target_zone_id}。
  *       字段与 mmorpg scene_manager 的 {@code signRedirectToGate}（{@code gate_redirect.go:80-87}）一致。</li>
+ *   <li><b>排空迁移票据</b> {@link #issueMigration}（login 签，同 mmorpg {@code SignMigrationGateToken}）：有效期
+ *       {@link #REDIRECT_TICKET_TTL}，带会话密钥，绑玩家或绑账号，{@code target_zone_id = 0}。</li>
  * </ul>
  *
  * <p>线程安全：{@link SecureRandom} 与 {@link GateTokens} 都可并发使用。
@@ -136,6 +138,35 @@ public final class GateTokenIssuer {
                 .setExpireTimestamp(deadline)
                 .setPlayerId(playerId)
                 .setTargetZoneId(targetZoneId)
+                .build()
+                .toByteString();
+        return new IssuedGateToken(payload, tokens.sign(payload), deadline);
+    }
+
+    /**
+     * 为 gate 排空迁移签一张票：游戏中的连接（{@code playerId} 非 0）只有这名玩家能用，停在选角界面的连接只有这个账号能用。
+     *
+     * <p>{@code target_zone_id} 恒为 0：钉了本区的票在 login 眼里是「持票来到本区」（{@code EnterRoutes.pinned}），
+     * 迁移只是换一台 gate，进场要照普通短重连回原场景。
+     *
+     * @throws IllegalArgumentException 节点号或区为 0，或既没有玩家也没有账号：不签谁都能用的票
+     */
+    public IssuedGateToken issueMigration(int gateNodeId, int zoneId, long playerId, String account) {
+        if (gateNodeId == 0 || zoneId == 0 || (playerId == 0 && (account == null || account.isEmpty()))) {
+            throw new IllegalArgumentException("migration ticket needs a gate, a zone and a holder: gate_node_id="
+                    + Integer.toUnsignedString(gateNodeId) + " zone_id=" + Integer.toUnsignedString(zoneId)
+                    + " player_id=" + Long.toUnsignedString(playerId));
+        }
+        long deadline = clock.instant().plus(REDIRECT_TICKET_TTL).getEpochSecond();
+        byte[] sessionKey = new byte[SESSION_KEY_BYTES];
+        random.nextBytes(sessionKey);
+        ByteString payload = GateTokenPayload.newBuilder()
+                .setGateNodeId(gateNodeId)
+                .setZoneId(zoneId)
+                .setExpireTimestamp(deadline)
+                .setHmacSessionKey(ByteString.copyFrom(sessionKey))
+                .setPlayerId(playerId)
+                .setAccountDigest(playerId == 0 ? ticketAccountDigest(account) : ByteString.EMPTY)
                 .build()
                 .toByteString();
         return new IssuedGateToken(payload, tokens.sign(payload), deadline);

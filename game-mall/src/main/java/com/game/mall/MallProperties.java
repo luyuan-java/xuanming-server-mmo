@@ -10,7 +10,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public record MallProperties(Boolean requireTidb, String gatewaySecret, String paymentSecret,
                              String paymentSubject, Integer maxUnpaidOrders, String deliverySecret,
                              String adminSecret, String adminSubject, Boolean mockPaymentEnabled,
-                             Set<String> allowedPaymentChannels) {
+                             Set<String> allowedPaymentChannels, Boolean adminAllowUnapproved) {
     public MallProperties(Boolean requireTidb,String gatewaySecret,String paymentSecret,String paymentSubject,Integer maxUnpaidOrders){this(requireTidb,gatewaySecret,paymentSecret,paymentSubject,maxUnpaidOrders,null);}
     public MallProperties(Boolean requireTidb, String gatewaySecret, String paymentSecret, String paymentSubject,
                           Integer maxUnpaidOrders, String deliverySecret) {
@@ -18,7 +18,7 @@ public record MallProperties(Boolean requireTidb, String gatewaySecret, String p
     }
     public MallProperties(Boolean requireTidb, String gatewaySecret, String paymentSecret, String paymentSubject,
                           Integer maxUnpaidOrders, String deliverySecret, String adminSecret, String adminSubject) {
-        this(requireTidb, gatewaySecret, paymentSecret, paymentSubject, maxUnpaidOrders, deliverySecret, adminSecret, adminSubject, false, Set.of());
+        this(requireTidb, gatewaySecret, paymentSecret, paymentSubject, maxUnpaidOrders, deliverySecret, adminSecret, adminSubject, false, Set.of(), false);
     }
     @org.springframework.boot.context.properties.bind.ConstructorBinding
     public MallProperties {
@@ -27,6 +27,7 @@ public record MallProperties(Boolean requireTidb, String gatewaySecret, String p
         adminSubject = adminSubject == null ? "mall-admin" : adminSubject;
         maxUnpaidOrders = maxUnpaidOrders == null ? 5 : maxUnpaidOrders;
         mockPaymentEnabled = Boolean.TRUE.equals(mockPaymentEnabled);
+        adminAllowUnapproved = Boolean.TRUE.equals(adminAllowUnapproved);
         allowedPaymentChannels = allowedPaymentChannels == null ? Set.of() : Set.copyOf(allowedPaymentChannels);
         if (allowedPaymentChannels.size() > 32 || allowedPaymentChannels.stream().anyMatch(value ->
                 !value.matches("[a-z][a-z0-9_-]{1,31}") || value.equals("mock"))) {

@@ -15,8 +15,8 @@ CLI的sendAsync future等待覆盖到body subscriber完成，使用16分钟绝�
 | ID | 实际检查 | 边界 |
 |---|---|---|
 | route.meta | 唯一 id=1、规范 UUID、64 分片、writable=0/1 | writable=0 合法；route.fences 未实现 |
-| zone.player | player→zone_config 与 zone_merged_into | 配置 CLOSED/MAINTENANCE 仍是已知区；zone=0/缺区/退休引用 BLOCK |
-| zone.guild | guild→zone_config 与 zone_merged_into | 同上，不查询 guild_player_state 哨兵 |
+| zone.player | player→zone_config | 配置 CLOSED/MAINTENANCE 仍是已知区；zone=0/缺区 BLOCK。留在已合走的区是正常状态（2026-12-25 起合服不改写记录） |
+| zone.guild | guild→zone_config | 同上，不查询 guild_player_state 哨兵 |
 | zone.guild_rank | SSCAN 索引 + SCAN 物理区榜键、TYPE、SQL 区身份 A→Redis→SQL B | 维护锁存在 UNKNOWN；只支持已配置为单节点的连接；重复键去重；消失计 transient；索引不一致 UNKNOWN |
 | account.player_account | player.account→account 同语句反连接，owner_revision>0 | 不 SELECT 账号内容、密码或令牌，不复制 Go account_role/player_route |
 | friend.orphan | friend/request/block 两端按组合主键反连接 | 好友跨区合法；完整扫描后仅 friend 边孤儿占比≥5%升级 BLOCK；缺表和部分扫描不计算全量比率 |

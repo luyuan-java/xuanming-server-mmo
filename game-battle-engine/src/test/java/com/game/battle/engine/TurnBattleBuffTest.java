@@ -288,9 +288,9 @@ class TurnBattleBuffTest {
         assertThat(stateActor(engine.buildStateSnapshot(), MONSTER_ID).getBuffs(0).getBuffId()).as("实例号 1 已被瞬时 buff 用掉").isEqualTo(2);
     }
 
-    // 规格 §5.2 第 9、10 步：sub_buff 挂给持有者（施法者不变），target_sub_buff 挂回施法者（方向对调）
+    // 规格 §5.2：sub_buff 挂给持有者（施法者不变）；target_sub_buff 要有受击目标，挂载时不生效
     @Test
-    void 子buff挂给持有者_target_sub_buff挂回施法者() {
+    void 子buff挂给持有者_target_sub_buff挂载时不生效() {
         MemoryBattleData data = standard();
         data.addBuff(261).setDuration(12.0).addSubBuff(262).addTargetSubBuff(263);
         data.addBuff(262).setDuration(12.0);
@@ -302,15 +302,14 @@ class TurnBattleBuffTest {
 
         engine.submitAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 115));
         TurnResultS2C result = engine.resolveCurrentRound();
-        // 回合末 A（g3）与 M0（g4）都有 buff，各占一组但不出事件（类型 0 没有周期效果，2 回合未到期）
+        // 回合末 M0（g3）有 buff，占一组但不出事件（类型 0 没有周期效果，2 回合未到期）
         assertThat(describeAll(result)).containsExactly(
                 "g1 SKILL 5001->M0 skill115",
                 "g1 BUFF_ADD 5001->M0 buff261 v1",
                 "g1 BUFF_ADD 5001->M0 buff262 v1",
-                "g1 BUFF_ADD M0->5001 buff263 v1",
                 "g2 ATTACK M0->5001",
                 "g2 DAMAGE M0->5001 v15 hp985");
-        assertThat(stateActor(result.getState(), PLAYER_A).getBuffsList()).containsExactly(entry(3, 263, 1, 1, MONSTER_ID));
+        assertThat(stateActor(result.getState(), PLAYER_A).getBuffsList()).isEmpty();
         assertThat(stateActor(result.getState(), MONSTER_ID).getBuffsList()).containsExactly(
                 entry(1, 261, 1, 1, PLAYER_A),
                 entry(2, 262, 1, 1, PLAYER_A));

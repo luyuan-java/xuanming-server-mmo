@@ -98,4 +98,11 @@ public interface MemberPrecheck {
      * @param roster 名单顺序（整队：队长在前；活动：发起人在前）；调用方已校验过非空、不含 0、不重复
      */
     Result check(List<Long> roster, Deadline d);
+
+    /**
+     * 预检一份名单（支持挂机月卡离线托管队员放行；发起人 {@code initiatorPlayerId} 本人必须在线）。
+     */
+    default Result check(List<Long> roster, Deadline d, long initiatorPlayerId, boolean allowHosted) {
+        return check(roster, d);
+    }
 }

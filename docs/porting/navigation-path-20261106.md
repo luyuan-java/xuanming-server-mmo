@@ -56,6 +56,8 @@ if (result.status() == NavMeshPathQuery.Status.COMPLETE) {
 
 ## 场景接入只读复核
 
+> 2026-12-25 已接入：副本与镜像场景用这里的查询做落位、移动裁决和组队跟随的寻路，见 [接入方案的实现记录](navigation-scene-integration-plan-20261106.md)。下面两段是 2026-11-06 的复核原文。
+
 当前 `game-scene` 仍由 `SceneNodeConfiguration` 启动读取 `ConfigSceneTables`，后者仅对 `main/penglai/donghai` 映射为 `CurrentMapNavigation` 的三图 mask。`SceneNavigation` 接口只有 `isWalkable`、`trace` 和 `velocity`，没有路径查询；`game-scene` 也未依赖 `game-navigation`。进场、移动上报和外推继续调用既有策略，没有因为新增查询类自动使用 MSET。
 
 后续生产接入需明确：启动时读取并核验 MSET 的来源与失败策略；服务器 `(x,y,z)` 和导航 `(y,z,x)` 的边界转换；进场吸附、移动阻挡回缩和多层终点归属；按场景配置选择导航策略；路径业务调用方、预算失败和不可达响应；原三图 mask 行为与旧无导航场景回归。文件 I/O 应在启动/重载阶段完成，运行中的场景逻辑线程只查询不可变数据。不能在该批测试未跑、剩余地图未同步核验时将三图策略直接替换并标为完整对齐。

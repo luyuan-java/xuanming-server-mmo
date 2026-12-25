@@ -1,0 +1,9 @@
+# 一个区一份，文件名里的区号必须等于 zoneId。字段说明见 docs/ops/kubernetes.md，加区步骤见 docs/ops/release-and-deploy.md
+zoneId: 1
+services:
+  game-gate:
+    replicas: 2
+    # clientAccess.mode 是 hostIP 或 publicHost 时每个副本占一个 NodePort，各区的端口段不能重叠
+    nodePortBase: 30100
+  game-scene:
+    replicas: 2

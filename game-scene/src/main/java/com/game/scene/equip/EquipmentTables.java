@@ -88,7 +88,6 @@ public final class EquipmentTables {
     public EquipArtifactTable artifact(int id) { return artifacts.get(id); }
     public List<EquipArtifactTable> artifacts() { return List.copyOf(artifacts.values()); }
     public EquipAffixQualityTable affixQuality(int tier) { return affixQualities.get(tier); }
-    public List<EquipAffixQualityTable> affixQualities() { return List.copyOf(affixQualities.values()); }
 
     /** 校验 5 档词条品相表：1..5 齐备、比例严格递增且 5 档=100%、学徒/巧匠/宗师权重总和各=10000。 */
     public boolean validateQualityTable() {
@@ -123,14 +122,6 @@ public final class EquipmentTables {
         return EquipCraftQualityRules.defaultQualityRatioPct(tier);
     }
 
-    public String qualityName(int tier) {
-        EquipAffixQualityTable row = affixQualities.get(tier);
-        if (row != null && !row.getName().isEmpty()) {
-            return row.getName();
-        }
-        return EquipCraftQualityRules.defaultQualityName(tier);
-    }
-
     public int[] qualityWeightsForMastery(int masteryTier) {
         int[] fallback = {2500, 3500, 2200, 1300, 500};
         int[] weights = new int[EquipCraftQualityRules.MAX_QUALITY_TIER];
@@ -147,7 +138,6 @@ public final class EquipmentTables {
         }
         return sum == EquipCraftQualityRules.QUALITY_WEIGHT_TOTAL_BPS ? weights : fallback;
     }
-    public List<EquipEnhanceTable> enhancements() { return List.copyOf(enhancements.values()); }
     public EquipAttributeTable attribute(int id) { return attributes.get(id); }
     public List<EquipAttributeTable> attributes() { return List.copyOf(attributes.values()); }
     public EquipAffixRuleTable rule(int id) { return rules.get(id); }
@@ -178,6 +168,9 @@ public final class EquipmentTables {
         for (var row : attributes.values()) if (!EquipmentRules.accepted(row)) issues.add("EquipAttribute 无效效果 id=" + row.getId());
         for (var row : items.values()) if (row.getEquipKind() != 0) {
             if (row.getMaxStackSize() != 1) issues.add("Item 装备必须不可堆叠 id=" + row.getId());
+            int profile = row.getEquipProfile();
+            if (!EquipmentRules.knownProfile(profile) || profile != 0 && (row.getAffixPool() != 0 || row.getAffixRule() != 0))
+                issues.add("Item 装备类型不认识，或固定词条装备配了随机词条 id=" + row.getId() + " profile=" + profile);
             if (row.getAffixRule() != 0 && rule(row.getAffixRule()) == null) issues.add("Item 缺随机规则 id=" + row.getId());
             if (row.getAffixPool() != 0 && pool(row.getAffixPool()).isEmpty()) issues.add("Item 缺随机池 id=" + row.getId());
             for (var base : row.getBaseAttrList()) if (attribute(base.getBaseAttrId()) == null)

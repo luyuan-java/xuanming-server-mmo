@@ -6,7 +6,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 import com.game.common.GameNamespace;
-import com.game.common.KafkaNames;
 import com.game.discovery.NodeIdLease;
 import com.game.discovery.RedisKeys;
 import com.game.scene.discovery.SceneDirectoryPublisher;
@@ -37,7 +36,7 @@ class SceneEvacuationMarkCallbackTest {
     private final SceneDirectoryPublisher publisher = mock(SceneDirectoryPublisher.class);
     private final List<Runnable> tasks = new ArrayList<>();
     private final SceneNode node = new SceneNode(props, redis, keys, null, null, null, null, null, null, null, null,
-            null, null, SceneMetrics.noop(), null, new KafkaNames(GameNamespace.of("game")), null, null);
+            null, null, SceneMetrics.noop(), null, null, null);
 
     @BeforeEach void prepare() {
         when(props.zoneId()).thenReturn(1);

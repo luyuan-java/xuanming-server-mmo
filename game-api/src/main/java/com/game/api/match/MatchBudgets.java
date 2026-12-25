@@ -68,8 +68,10 @@ public final class MatchBudgets {
     /** 最长的 matched TTL（10 人）= scene PREPARING 冻结的最晚作废期限。battle 的确认补发窗口必须 ≥ 它 + scene 锁余量 60 s。 */
     public static final int MAX_MATCHED_TTL_SECONDS = 96;
 
-    /** 战斗最长时限：177 的 {@code expire_at_ms} = gather 起点 + 它（客户端可见）。 */
+    /** 本地模式一局的时限：177 的 {@code expire_at_ms} = gather 起点 + 它（客户端可见）。全球模式的期限按玩法模板算，见 {@link #MAX_BATTLE_SECONDS}。 */
     public static final int BATTLE_MAX_DURATION_SECONDS = 300;
+    /** 单局战斗时长上限（秒，与 mmorpg Go {@code catalog.MaxBattleSeconds} 同值）：玩法模板给的时长按它截断。 */
+    public static final int MAX_BATTLE_SECONDS = 3_600;
 
     /**
      * 全球局 v1 终局宽限（毫秒，与 mmorpg Go {@code terminalOutcomeGraceMs} 同值）：战斗期限之后这么久之内 game-match 仍接受原局的 COMPLETE，
@@ -78,8 +80,11 @@ public final class MatchBudgets {
      * 两边引用这一个常量，不各写 60000。
      */
     public static final long TERMINAL_OUTCOME_GRACE_MS = 60_000L;
-    /** 落点记录的 TTL = 战斗最长时限 + 60 s。 */
-    public static final int PLACEMENT_TTL_SECONDS = BATTLE_MAX_DURATION_SECONDS + 60;
+    /**
+     * 落点记录的 TTL（秒，与 mmorpg Go {@code spectateTTLSeconds} 同值）= 单局时长上限 + 备战租约 120 + 终局宽限 60：长局打到一半不会先丢落点、
+     * 从可观战列表里消失、把观众踢掉。打完的局由 {@code GatherHooks#onEnded} 当场摘掉，不靠它到期。
+     */
+    public static final int PLACEMENT_TTL_SECONDS = MAX_BATTLE_SECONDS + 120 + 60;
 
     /**
      * 开战锁时长的契约上限（秒）：game-match 只给出不超过它的锁（{@code MatchStartupChecks} 启动时核对最长的 5 人锁 = 101），game-team 收到更长的锁
@@ -98,7 +103,7 @@ public final class MatchBudgets {
 
     // ---------------------------------------------------------------- 观战（批次 6.5，spectate-spec §5.1、§5.3）
 
-    /** 观战标记的 TTL = 落点记录的 TTL：标记到期时那一场必已按期限收尾（360 ≥ 300）。 */
+    /** 观战标记的 TTL = 落点记录的 TTL：标记到期时那一场必已按期限收尾。 */
     public static final int WATCHING_TTL_SECONDS = PLACEMENT_TTL_SECONDS;
     /**
      * 可观战索引的过期分界（毫秒）：成员的分数（{@code created_at_ms}）早于「Redis 时间 − 它」即是残留——读路径（随机选场、列表）与清扫同一个口径。

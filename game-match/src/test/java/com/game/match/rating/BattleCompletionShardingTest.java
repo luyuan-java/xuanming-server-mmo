@@ -17,6 +17,7 @@ import com.game.common.workshard.WorkShard;
 import com.game.match.global.GlobalMatchStore;
 import com.game.match.metrics.MatchMetrics;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.List;
@@ -30,9 +31,12 @@ import org.junit.jupiter.api.Test;
 class BattleCompletionShardingTest {
 
     @Test
-    void 终局重投整局按battleId个人按playerId分64片且LIMIT前置_截止自动放弃不分片_canary不读发件箱() throws Exception {
+    void 终局重投整局按battleId个人按playerId分64片且LIMIT前置_TiDB上只读自己的分区_截止自动放弃不分片_canary不读发件箱() throws Exception {
         DataSource ds = mock(DataSource.class);
         Connection conn = mock(Connection.class);
+        DatabaseMetaData tidb = mock(DatabaseMetaData.class);
+        when(tidb.getDatabaseProductVersion()).thenReturn("8.0.11-TiDB-v8.5.0");
+        when(conn.getMetaData()).thenReturn(tidb);
         PreparedStatement ps = mock(PreparedStatement.class);
         ResultSet rs = mock(ResultSet.class);
         when(ds.getConnection()).thenReturn(conn);
@@ -66,7 +70,7 @@ class BattleCompletionShardingTest {
             assertThat(panics.get()).isZero();
 
             // 模拟未捕获 Error（如 OOM/AssertionError）不推进活性时间戳但循环不死
-            when(formations.terminalDeadlineCandidates(anyLong(), anyLong())).thenThrow(new AssertionError("boom"));
+            when(ds.getConnection()).thenThrow(new AssertionError("boom"));
             long beforeError = liveness.lastCompletedEpochSeconds();
             clock.addAndGet(10_000L);
             replay.roundSafely();
@@ -76,9 +80,11 @@ class BattleCompletionShardingTest {
         assertThat(liveness.isClosed()).isTrue();
 
         verify(conn, atLeastOnce()).prepareStatement(argThat(sql ->
-                sql.contains("MOD(battle_id,64) IN(") && sql.indexOf("MOD(battle_id,64)") < sql.indexOf("LIMIT 16")));
+                sql.contains("FROM `match_battle_completion` PARTITION (p")
+                        && sql.contains("MOD(battle_id,64) IN(") && sql.indexOf("MOD(battle_id,64)") < sql.indexOf("LIMIT 16")));
         verify(conn, atLeastOnce()).prepareStatement(argThat(sql ->
-                sql.contains("MOD(player_id,64) IN(") && sql.contains("MAX(battle_id)")));
+                sql.contains("FROM `match_battle_player_completion` PARTITION (p")
+                        && sql.contains("MOD(player_id,64) IN(") && sql.indexOf("MOD(player_id,64)") < sql.indexOf("LIMIT")));
 
         // canary 不在成员表内 -> 整局/个人发件箱均不碰库，仅执行截止自动放弃检查
         DataSource canaryDs = mock(DataSource.class);
@@ -95,6 +101,7 @@ class BattleCompletionShardingTest {
                 "0123456789abcdef0123456789abcdef", clock::get, mock(MatchMetrics.class))
                 .withWorkShard(canary)) {
             canaryReplay.round();
+            canaryReplay.recoverDeadlines();
         }
         verify(canaryFormations).terminalDeadlineCandidates(0L, 0L);
         verify(canaryDs, never()).getConnection();

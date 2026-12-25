@@ -14,6 +14,7 @@ import com.game.proto.BattleMonsterDefeat;
 import com.game.proto.BattlePetSettlementData;
 import com.game.proto.BattlePetSnapshot;
 import com.game.proto.BattlePlayerSnapshot;
+import com.game.proto.BattleRandomItemReward;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.BattleStateS2C;
 import com.game.proto.CreateBattleRequest;
@@ -62,11 +63,11 @@ import org.junit.jupiter.params.provider.MethodSource;
  *       同一行动组只有一个出手者，出手者的先后是出手序的子序列；</li>
  *   <li>结束后再结算不产生事件、不耗随机数、快照不变，提交 / 校验 / 挂机分别为 false / 1005 / 1005；total_rounds 等于实际结算过的回合数；</li>
  *   <li>击杀簿 = 由事件流推出的「满足记账条件的怪物 DEATH」（凶手取紧挨着 DEATH 的那条 DAMAGE / BUFF_TICK 的 source）；</li>
- *   <li>只有 A 方胜才有掉落、只发给合格玩家；每种物品的掉落数介于「掉率 ≥ 10000 的槽」与「全部非空槽」的 drop_count 之和之间；</li>
- *   <li>结算重复读取字节相同，字段与终局快照一致（含宝宝终值、经验金币）；</li>
- *   <li>提交收集完后，待行动名单 = 存活、未逃、非挂机且没有任何一次 validateAction == 1000 的玩家；submitAction 的返回值恒等于 allPlayersReady()；</li>
+ *   <li>只有 PVE 的 A 方胜才发奖、只发给合格玩家：经验与货币恰好是奖励档的额度，道具按抽取次数对得上账，与击杀数、怪物表的旧奖励列无关；</li>
+ *   <li>结算重复读取字节相同，字段与终局快照一致（含宝宝终值）；</li>
+ *   <li>提交收集完后，待行动名单 = 存活、未逃、非挂机、没被眩晕 / 冰冻且没有任何一次 validateAction == 1000 的玩家；submitAction 的返回值恒等于 allPlayersReady()；</li>
  *   <li>{@code rngDrawsForTest()} 等于按 §8.4 的账从事件流逐项累计的次数：R1 普攻目标 ≠ 行动目标、R2 单体技能目标 ≠ 行动目标、
- *       R4 出手者暴击率非 0 的每条 DAMAGE、R5 PVE 的每条 FLEE、R6 判出 A 方胜那一回合的「合格人数 × Σ 击杀簿里每只怪的非空掉落槽数」；</li>
+ *       R4 出手者暴击率非 0 的每条 DAMAGE、R5 PVE 的每条 FLEE；发奖不占战斗随机数；</li>
  *   <li>（Java 追加）出手序 = 回合开始时存活未逃的单位按速度降序、actor_id 升序（都按无符号）排列；胜负与各方存活情况、回合上限一致。</li>
  * </ol>
  * 道具账另核对「消耗 + 剩余 = 快照初始数量」、ITEM 事件数 = 消耗数、PVP 每人消耗 ≤ 5。
@@ -162,6 +163,10 @@ class TurnBattleInvariantTest {
             generateItems(r, data);
             generateMonsters(r, data);
             generateDungeon(r, data);
+            // 奖励档：额度固定，抽取次数随场景变（两件道具的件数不同，数量可反推每件抽中几次）
+            TestTables.configureRewards(data, 0).setItemDraws(rewardDraws(seed))
+                    .addRandomItems(BattleRandomItemReward.newBuilder().setItemTableId(ITEM_BASE).setCount(2).setWeight(1))
+                    .addRandomItems(BattleRandomItemReward.newBuilder().setItemTableId(ITEM_BASE + 1).setCount(3).setWeight(3));
 
             int matchMode = pick(r, MATCH_MODES);
             boolean pve = matchMode == BattleConstants.MATCH_MODE_PVE_SOLO || matchMode == BattleConstants.MATCH_MODE_PVE_TEAM;
@@ -282,6 +287,10 @@ class TurnBattleInvariantTest {
             return new Scenario(seed, data, request.build(), pve, hasPermission);
         }
 
+        private static int rewardDraws(long seed) {
+            return (int) (seed % 5);
+        }
+
         private static void generateBuffs(SplittableRandom r, MemoryBattleData data) {
             for (int i = 0; i < BUFF_COUNT; i++) {
                 int id = BUFF_BASE + i;
@@ -350,8 +359,8 @@ class TurnBattleInvariantTest {
         }
 
         private static void generateItems(SplittableRandom r, MemoryBattleData data) {
-            data.addItem(ITEM_BASE).setBattleUsable(1).setBattleHealHp(50 + r.nextInt(100));
-            data.addItem(ITEM_BASE + 1).setBattleUsable(1).setBattleHealMp(20 + r.nextInt(40));
+            data.addItem(ITEM_BASE).setBattleUsable(1).setBattleHealHp(50 + r.nextInt(100)).setMaxStackSize(99);
+            data.addItem(ITEM_BASE + 1).setBattleUsable(1).setBattleHealMp(20 + r.nextInt(40)).setMaxStackSize(99);
             data.addItem(ITEM_BASE + 2).setBattleUsable(1).setBattleHealHp(1 + r.nextInt(80)).setBattleHealMp(1 + r.nextInt(40));
             data.addItem(ITEM_BASE + 3).setBattleUsable(r.nextInt(2)); // 两列效果都是 0
         }
@@ -365,7 +374,7 @@ class TurnBattleInvariantTest {
                 monster.setResistance(r.nextInt(31));
                 monster.setCritchance(r.nextBoolean() ? 0 : r.nextInt(31));
                 monster.setSpeed(pick(r, 0, 12, 60, 120, 200, 360));
-                monster.setExpReward(r.nextInt(51));
+                monster.setExpReward(r.nextInt(51)); // 旧奖励列照样随机填：结算不该读它们
                 monster.setGoldReward(r.nextInt(51));
                 int slots = r.nextInt(3);
                 for (int s = 0; s < slots; s++) {
@@ -604,6 +613,13 @@ class TurnBattleInvariantTest {
             return !actor.getIsDead() && !actor.getFled();
         }
 
+        /** 眩晕 / 冰冻中的单位本回合没有指令权：不等它，它的提交也不收。 */
+        private boolean controlled(BattleActorState actor) {
+            return actor.getBuffsList().stream().map(entry -> scenario.data().buff(entry.getBuffTableId()).orElse(null))
+                    .anyMatch(row -> row != null && (row.getBuffType() == BattleConstants.BUFF_TYPE_STUN
+                            || row.getBuffType() == BattleConstants.BUFF_TYPE_FREEZE));
+        }
+
         private BattleActorState stateOf(BattleStateS2C state, long actorId) {
             BattleActorState actor = TestBattles.stateActor(state, actorId);
             assertThat(actor).as("快照里应有单位 %s", EngineTestSupport.actorName(actorId)).isNotNull();
@@ -658,10 +674,12 @@ class TurnBattleInvariantTest {
             BattleActorState actor = stateOf(roundStart, playerId);
             if (!active(actor)) {
                 assertThat(verdict).as("已死或已逃的玩家提交").isEqualTo(ENTITY_INVALID);
+            } else if (controlled(actor)) {
+                assertThat(verdict).as("眩晕 / 冰冻中的玩家提交").isEqualTo(ActionChecks.SKILL_CANNOT_CAST_IN_STATE);
             }
         }
 
-        /** 不变量 10：收集完提交后，待行动名单 = 存活、未逃、非挂机、且没有被收下行动的玩家（按插入序）。 */
+        /** 不变量 10：收集完提交后，待行动名单 = 存活、未逃、非挂机、没被控制、且没有被收下行动的玩家（按插入序）。 */
         void afterCollection(Map<Long, BattleAction> accepted) {
             BattleStateS2C collected = engine.buildStateSnapshot();
             List<Long> expectedPending = new ArrayList<>();
@@ -669,7 +687,7 @@ class TurnBattleInvariantTest {
                 assertThat(actor.getIsAuto()).as("%s 的挂机标记", EngineTestSupport.actorName(actor.getActorId()))
                         .isEqualTo(autoState.get(actor.getActorId()));
                 if (actor.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PLAYER && active(actor) && !actor.getIsAuto()
-                        && !accepted.containsKey(actor.getActorId())) {
+                        && !controlled(actor) && !accepted.containsKey(actor.getActorId())) {
                     expectedPending.add(actor.getActorId());
                 }
             }
@@ -852,7 +870,8 @@ class TurnBattleInvariantTest {
             if (outcome == eBattleOutcome.BATTLE_OUTCOME_ONGOING) {
                 assertThat(state.getRoundIndex()).isEqualTo(round + 1);
                 List<Long> expectedPending = state.getActorsList().stream()
-                        .filter(a -> a.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PLAYER && active(a) && !a.getIsAuto())
+                        .filter(a -> a.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PLAYER && active(a) && !a.getIsAuto()
+                                && !controlled(a))
                         .map(BattleActorState::getActorId)
                         .toList();
                 assertThat(state.getPendingActorIdsList()).as("结算后的待行动名单").containsExactlyElementsOf(expectedPending);
@@ -861,15 +880,7 @@ class TurnBattleInvariantTest {
                 assertThat(state.getPendingActorIdsList()).isEmpty();
             }
 
-            // 不变量 11：R6 掉落掷点，只在刚判出 A 方胜的这一回合
-            if (outcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN) {
-                long qualifying = qualifyingPlayers(state).size();
-                long slots = 0;
-                for (int monsterId : creditedKills) {
-                    slots += scenario.data().monster(monsterId).map(Checker::nonEmptySlots).orElse(0);
-                }
-                draws += qualifying * slots;
-            }
+            // 不变量 11：判出 A 方胜的这一回合也没有额外抽数（发奖用独立随机源）
             expectedDraws = draws;
             assertThat(engine.rngDrawsForTest()).as("第 %d 回合后的随机数总抽数", round).isEqualTo(expectedDraws);
         }
@@ -895,16 +906,6 @@ class TurnBattleInvariantTest {
             }
         }
 
-        private static int nonEmptySlots(MonsterTable row) {
-            int slots = 0;
-            for (Monsterdrop drop : row.getDropList()) {
-                if (drop.getDropItem() != 0 && drop.getDropCount() != 0 && drop.getDropRate() != 0) {
-                    slots++;
-                }
-            }
-            return slots;
-        }
-
         private static List<Long> qualifyingPlayers(BattleStateS2C state) {
             return state.getActorsList().stream()
                     .filter(a -> a.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PLAYER && a.getTeamIndex() == 0 && active(a))
@@ -916,6 +917,7 @@ class TurnBattleInvariantTest {
         private void checkState(BattleStateS2C state) {
             assertThat(state.getBattleId()).isEqualTo(scenario.request().getBattleId());
             assertThat(state.getActionDeadlineMs()).isZero();
+            assertThat(state.getActionWindowStartMs()).isZero();
             assertThat(state.getSelfItemsList()).isEmpty();
             assertThat(state.getActorsList()).extracting(BattleActorState::getActorId).containsExactlyElementsOf(initialOrder);
             for (BattleActorState actor : state.getActorsList()) {
@@ -954,28 +956,7 @@ class TurnBattleInvariantTest {
             assertThat(engine.lastActionOrder()).isEqualTo(lastOrder);
 
             List<Long> qualifying = qualifyingPlayers(finalState);
-            boolean sideAWin = outcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN;
-            long expectedExp = 0;
-            long expectedGold = 0;
-            Map<Integer, Long> dropLower = new TreeMap<>();
-            Map<Integer, Long> dropUpper = new TreeMap<>();
-            for (int monsterId : creditedKills) {
-                MonsterTable row = scenario.data().monster(monsterId).orElse(null);
-                if (row == null) {
-                    continue;
-                }
-                expectedExp += row.getExpReward();
-                expectedGold += row.getGoldReward();
-                for (Monsterdrop drop : row.getDropList()) {
-                    if (drop.getDropItem() == 0 || drop.getDropCount() == 0 || drop.getDropRate() == 0) {
-                        continue;
-                    }
-                    dropUpper.merge(drop.getDropItem(), Integer.toUnsignedLong(drop.getDropCount()), Long::sum);
-                    if (Integer.compareUnsigned(drop.getDropRate(), BattleConstants.DROP_RATE_DENOMINATOR) >= 0) {
-                        dropLower.merge(drop.getDropItem(), Integer.toUnsignedLong(drop.getDropCount()), Long::sum);
-                    }
-                }
-            }
+            boolean pveWin = scenario.pve() && outcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN;
 
             for (BattlePlayerSnapshot snapshot : scenario.request().getPlayersList()) {
                 long playerId = snapshot.getPlayerId();
@@ -994,6 +975,7 @@ class TurnBattleInvariantTest {
                 assertThat(settlement.getTotalRounds()).as(name + " total_rounds").isEqualTo(resolved);
                 assertThat(settlement.getPlayerTeamIndex()).isEqualTo(actor.getTeamIndex());
                 assertThat(settlement.getHealth()).isEqualTo(actor.getAttributes().getHealth());
+                assertThat(settlement.getMaxHealth()).as(name + " 气血上限随结算带出").isEqualTo(actor.getMaxHealth());
                 assertThat(settlement.getMana()).isEqualTo(actor.getAttributes().getMana());
                 assertThat(settlement.getIsDead()).isEqualTo(actor.getIsDead());
                 assertThat(settlement.getFled()).isEqualTo(actor.getFled());
@@ -1005,34 +987,32 @@ class TurnBattleInvariantTest {
                                 .setHealth(other.getAttributes().getHealth())
                                 .setMana(other.getAttributes().getMana())
                                 .setIsDead(other.getIsDead())
+                                .setMaxHealth(other.getMaxHealth())
                                 .build());
                     }
                 }
                 assertThat(settlement.getPetsList()).as(name + " 宝宝终值").containsExactlyElementsOf(expectedPets);
 
-                // 不变量 7、8：击杀簿、经验金币、掉落只给 A 方胜时的合格玩家
-                if (sideAWin && qualifying.contains(playerId)) {
+                // 不变量 7、8：击杀簿与奖励只给 PVE 的 A 方胜时的合格玩家
+                if (pveWin && qualifying.contains(playerId)) {
                     assertThat(settlement.getDefeatedMonstersList()).as(name + " 击杀簿")
                             .extracting(BattleMonsterDefeat::getMonsterConfigId).containsExactlyElementsOf(creditedKills);
                     assertThat(settlement.getDefeatedMonstersList()).allMatch(d -> d.getCount() == 1);
-                    assertThat(settlement.getExpGain()).isEqualTo(expectedExp);
-                    assertThat(settlement.getGoldGain()).isEqualTo(expectedGold);
+                    TestTables.assertConfiguredRewards(settlement);
                     Set<Integer> seen = new HashSet<>();
+                    long draws = 0;
                     for (BattleItemEntry gained : settlement.getItemsGainedList()) {
-                        assertThat(seen.add(gained.getItemTableId())).as(name + " 掉落按物品合并").isTrue();
-                        assertThat(gained.getCount()).as(name + " 物品 %d 的掉落数", gained.getItemTableId())
-                                .isBetween(dropLower.getOrDefault(gained.getItemTableId(), 0L),
-                                        dropUpper.getOrDefault(gained.getItemTableId(), 0L));
+                        assertThat(seen.add(gained.getItemTableId())).as(name + " 抽到的道具按物品合并").isTrue();
+                        assertThat(gained.getItemTableId()).isIn(ITEM_BASE, ITEM_BASE + 1);
+                        int perDraw = gained.getItemTableId() == ITEM_BASE ? 2 : 3;
                         assertThat(gained.getCount()).isPositive();
+                        assertThat(gained.getCount() % perDraw).as(name + " 物品 %d 的件数", gained.getItemTableId()).isZero();
+                        draws += gained.getCount() / perDraw;
                     }
-                    for (Map.Entry<Integer, Long> lower : dropLower.entrySet()) {
-                        assertThat(seen).as(name + " 必掉的物品 %d", lower.getKey()).contains(lower.getKey());
-                    }
+                    assertThat(draws).as(name + " 抽取次数").isEqualTo(Scenario.rewardDraws(scenario.seed()));
                 } else {
                     assertThat(settlement.getDefeatedMonstersList()).as(name).isEmpty();
-                    assertThat(settlement.getExpGain()).as(name).isZero();
-                    assertThat(settlement.getGoldGain()).as(name).isZero();
-                    assertThat(settlement.getItemsGainedList()).as(name + " 不合格者没有掉落").isEmpty();
+                    TestTables.assertNoRewards(settlement);
                 }
 
                 // 道具账：消耗 + 剩余 = 快照初始数量；ITEM 事件数 = 消耗数；PVP 每人 ≤ 5

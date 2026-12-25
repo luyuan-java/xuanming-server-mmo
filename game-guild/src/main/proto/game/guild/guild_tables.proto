@@ -1,10 +1,9 @@
-// game-guild 的四张核心表 + 4.5 的资产三表（game 库），经 game-pbmysql 建表 / 补列 / 补索引（只扩展、从不删改）。guild-spec §1.2、§7.5；
-// guild-economy-spec §1.1、§7.2。
+// game-guild 的四张核心表 + 4.5 的资产三表（game 库），由 `--migrate` 经 game-pbmysql 建表 / 补列；常驻进程只核对，缺列、缺索引、
+// 列不符都拒绝启动（docs/design/db-migrations.md）。guild-spec §1.2、§7.5；guild-economy-spec §1.1、§7.2。
 //
 // 形状与已移植基线的 GuildRecord / GuildPlayerStateRecord / GuildMemberRecord / GuildApplicationRecord
 // （及 4.5 的 GuildPlayerOpSeqRecord / GuildAssetOpRecord / GuildDailyCounterRecord）逐字段相同（表名、列、字段号、主键、唯一键、二级索引、TiDB 选项）。
-// store 包的 GuildTablesTest 拿同步来的 com.game.proto.guild.*Record 对拍；只排除 PARITY.md 已登记待做的自动放弃字段 last_send_ms = 29，
-// 该字段须随完整功能迁移并维护，见 guild-economy-spec §1.1。这是 Java 版自己的一份：
+// store 包的 GuildTablesTest 拿同步来的 com.game.proto.guild.*Record 对拍。这是 Java 版自己的一份：
 // 同步来的那份是契约产物、不许手改，Java 的库表也不该随 mmorpg 漂移（先例 game-friend/src/main/proto/game/friend/friend_tables.proto）。
 //
 // 改表纪律（guild_db.proto:11-12）：字段只追加、字段号永不复用（删字段用 reserved 占住，pbmysql 按列注释 pb:N 识别字段）；
@@ -41,7 +40,7 @@ message GuildRow {
   string announcement = 5;    // ≤ 600 UTF-8 字节（logic 校验）；读时 COALESCE(announcement, '')
   uint64 create_time_ms = 6;  // 建帮时刻（服务进程时钟）
   uint32 max_members = 7;     // 建帮写 GuildLevel[1].max_members；4.5 升级改写；申请 / 审批判满读的是这一列
-  uint32 zone_id = 8;         // 归属区：清榜与事务内合服闸门的权威来源
+  uint32 zone_id = 8;         // 归属区：清榜的权威来源
   int64 score = 9;            // 排行分的权威副本，ZSET 由它重建（绝对值写入）
   uint64 funds = 10;          // 帮会资金：建帮写 0，4.5 起写入
   string name_norm = 11;      // NFKC → TrimSpace → 逐码点小写，≤ 48 码点；不声明 max_length，保持缺省 VARCHAR(191)（与 Go DDL 逐字相同）
@@ -61,7 +60,7 @@ message GuildPlayerStateRow {
   option (proto2mysql.table_name) = "guild_player_state";
   option (proto2mysql.primary_key) = "player_id";
 
-  uint64 player_id = 1;       // 行由 INSERT IGNORE 在业务事务外（全局插入守卫下的短事务里）建出，永不删除
+  uint64 player_id = 1;       // 行由 INSERT IGNORE 在业务事务外（全局插入守卫下的短事务里）建出；角色还在就不删，注销后随收尾清理删掉
   uint64 updated_ms = 2;      // 建行时刻，只供诊断
   // 追加区：从 3 起。刻意不存「待审申请数」：别的路径删申请时不锁申请人行，计数会漂。
 }
@@ -86,7 +85,9 @@ message GuildMemberRow {
 message GuildApplicationRow {
   option (proto2mysql.table_name) = "guild_application";
   option (proto2mysql.primary_key) = "guild_id,player_id";
-  option (proto2mysql.index) = "player_id;expire_ms";  // idx_guild_application_0 = 本人申请；idx_guild_application_1 = 过期清理
+  // idx_guild_application_0 = 本人申请。过期申请在下一次申请时按申请人、按帮会顺手删（JdbcGuildStore A10 / A11），
+  // 没有按时间找它的语句，所以没有 expire_ms 索引：首列是到期时刻的索引，全服申请都写进末尾同一个 Region。
+  option (proto2mysql.index) = "player_id";
 
   uint64 guild_id = 1;
   uint64 player_id = 2;        // 申请人
@@ -108,7 +109,10 @@ enum GuildAssetOpStatus {
   GUILD_ASSET_OP_STATUS_APPLIED = 2;
   GUILD_ASSET_OP_STATUS_REJECTED = 3;
   GUILD_ASSET_OP_STATUS_ABORTED = 4;
-  GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL = 5;  // 只终结：不做对侧账、不自动清理，转人工补偿
+  GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL = 5;  // 只终结：不自动清理，转人工补偿；对侧账只有追杀令托管要把单作废
+  // 自动放弃：未决超过 180 天、玩家不在任何场景、离最后一次可能的发送足够久、存档里确认没见过这个序号。只在库内用，
+  // 客户端视图映射成 ABORTED；对侧账同 REJECTED，不置 durable、不改 last_outcome。人工终结不写它。
+  GUILD_ASSET_OP_STATUS_ABANDONED = 6;
 }
 
 // 指令种类（guild_db.proto:109-115）。没有「捐献退款」：用户决策 D2——离帮 / 被踢 / 解散后已扣款的捐献照记给帮会、不退款，4 号空着。
@@ -121,6 +125,7 @@ enum GuildAssetOpKind {
   GUILD_ASSET_OP_KIND_BOUNTY_ESCROW = 6;    // 发布追杀令银两托管扣款：GUILD_DEBIT 流
   GUILD_ASSET_OP_KIND_BOUNTY_PAYOUT = 7;    // 追杀/反杀赏金与过期退本金：GUILD_CREDIT 流
   GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK = 8;    // B3 帮主个人真实灵石买断本帮永久定制帮徽：GUILD_DEBIT 流
+  GUILD_ASSET_OP_KIND_EMBLEM_REFUND = 9;    // 帮徽买断原额退回（guild_emblem_refund_owed 转成）：GUILD_CREDIT 流
 }
 
 // 计数种类（guild_db.proto:117-122）。
@@ -133,7 +138,7 @@ enum GuildDailyCounterKind {
   GUILD_DAILY_COUNTER_KIND_WAR_BOUNTY_PAYOUT = 5;  // 角色每日追杀/反杀领赏次数
 }
 
-// Q：每个 (玩家, 流) 的序号行（锁序位置 5，guild_db.proto:124-136）。无二级索引；行建出后永不删除（economy_repo.go:145、:772）。
+// Q：每个 (玩家, 流) 的序号行（锁序位置 5，guild_db.proto:124-136）。无二级索引；角色还在就不删（economy_repo.go:145、:772），注销后随收尾清理删掉。
 message GuildPlayerOpSeqRow {
   option (proto2mysql.table_name) = "guild_player_op_seq";
   option (proto2mysql.primary_key) = "player_id,stream";
@@ -148,9 +153,11 @@ message GuildPlayerOpSeqRow {
 }
 
 // O：资产指令账本（锁序位置 6，guild_db.proto:138-180）。列序 = 字段序 = SQL 列清单序（AssetOpColumns，29 列）。
+// 主键带 player_id：TiDB 上按 player_id 分 64 区（GuildTables.PARTITIONED_BY_PLAYER），分区列必须在每个唯一键里。因此库不再替 op_id
+// 单独判重，全服唯一靠发号；只带 op_id 的入口（人工终结、assetopfix）先查它属于哪个玩家，查到两个玩家就停下。
 message GuildAssetOpRow {
   option (proto2mysql.table_name) = "guild_asset_op";
-  option (proto2mysql.primary_key) = "op_id";
+  option (proto2mysql.primary_key) = "op_id,player_id";
   option (proto2mysql.unique_key) = "player_id,stream,stream_epoch,seq";  // uk_guild_asset_op：同一序号至多一条指令
   // idx_guild_asset_op_0 = 到期领取 / 终态清理 / 回档前检查；idx_guild_asset_op_1 = 按帮查；
   // idx_guild_asset_op_2 = 未决行普通读、离帮提前截止候选、本人待结算列表。索引名从 0 起编号，组只能追加、不得调序。
@@ -174,13 +181,13 @@ message GuildAssetOpRow {
   uint32 period_key = 15;        // 占用的计数行周期键（GameDay 日键 / 周键）；0 = 未占计数行，退回时跳过
   uint64 contribution_delta = 16;  // 捐献：应得帮贡；商店：已扣帮贡（永久拒绝时退回）
   uint64 funds_delta = 17;       // 捐献：应记帮会资金
-  uint32 reason_tip_id = 18;     // 终态原因，只在终结时写一次（只有 REJECTED 非 0）
+  uint32 reason_tip_id = 18;     // 终态原因，只在终结时写：REJECTED 写 scene 原因；帮徽买断扣到账却没解锁时写没解锁的原因
   uint64 created_ms = 19;
   uint64 updated_ms = 20;
   uint64 lease_until_ms = 21;    // 领取租约截止；0 = 未被领取
   uint64 lease_token = 22;       // 领取令牌（随机 64 位、最低位置 1：约一半 ≥ 2^63，一律按无符号绑定）
   uint32 tx_type = 23;           // TransactionType 数值（24 捐献 / 25 商店 / 26 活动发奖），重投时原样带上
-  uint32 last_outcome = 24;      // 最近一次 scene 答复的 AssetOutcome（诊断；E12：传输失败不覆盖）
+  uint32 last_outcome = 24;      // 最近一次投递的 AssetOutcome（诊断）；没拿到答复记 RETRY，0 只剩 scene 答不知道、坏流号、毒行
   uint32 last_reason = 25;       // 最近一次 scene 原因；PENDING 视图展示它；兼作部分发放粘性标记（27007）
   uint64 stream_epoch = 26;      // = 分配 seq 时 guild_player_op_seq.epoch
   string resolved_by = 27;       // 人工终结（assetopfix）写：操作人，≤ 64 字
@@ -238,4 +245,21 @@ message GuildNameHoldRow {
   string name_norm = 2;
   uint64 guild_id = 3;
   uint64 held_until_ms = 4;
+}
+
+// E：帮徽买断的待退款行（形状同 guild_db.proto 的 GuildEmblemRefundOwedRecord）。排在活动、帮战各表之后，是全库锁序的最后一张。
+// 终结写：买断扣款到账而帮会已解散（或帮徽编号无效）时，与指令离开 PENDING 同一次提交插一行，灵石不会凭空消失。
+// 转换删：锁付款人的角色行 → 分 seq → 本行还在 → 插 EMBLEM_REFUND 指令 → 删本行。删除者（转换、删角收尾）都先持他的角色行，
+// 同一笔买断至多退一次。终结事务里不能直接插退款指令：那要先锁 seq 行，而它在锁序里排在已经持有的指令行之前。
+message GuildEmblemRefundOwedRow {
+  option (proto2mysql.table_name) = "guild_emblem_refund_owed";
+  option (proto2mysql.primary_key) = "player_id,purchase_op_id";
+  option (proto2mysql.index) = "created_ms";  // 转换按先来后到翻页
+
+  uint64 player_id = 1;       // 付款的角色
+  uint64 purchase_op_id = 2;  // 扣到账的那笔买断指令
+  uint64 guild_id = 3;        // 买断绑定的帮会（审计；多半已解散）
+  uint32 emblem_id = 4;       // 帮徽编号（审计）
+  bytes payload = 5;          // 买断指令的扣款包原样，按它原额退回
+  uint64 created_ms = 6;
 }

@@ -258,10 +258,7 @@ final class BundleMysqlReader {
         }
     }
 
-    /**
-     * 涉及这名玩家的运维作业（回档等，{@code ops_job_player} 联 {@code ops_job}）。{@code ops_job_player} 的主键是 (job_id, player_id)，
-     * 按玩家查是全表扫描；运维作业量很小，可以接受。
-     */
+    /** 涉及这名玩家的运维作业（回档、回收等，{@code ops_job_player} 联 {@code ops_job}）。 */
     List<Map<String, Object>> readOpsJobs(long playerId, int limit) throws SQLException {
         List<Map<String, Object>> out = new ArrayList<>();
         try (PreparedStatement ps = connection.prepareStatement("""
@@ -269,7 +266,7 @@ final class BundleMysqlReader {
                        p.planned_snapshot_id, p.planned_snapshot_ms, p.claimed_epoch, p.pre_snapshot_id, p.outcome, p.detail_json,
                        p.written_ms
                   FROM ops_job_player p LEFT JOIN ops_job j ON j.job_id = p.job_id
-                 WHERE p.player_id = ? ORDER BY p.job_id DESC LIMIT ?""")) {
+                 WHERE p.player_id = ? ORDER BY j.created_ms DESC, p.job_id DESC LIMIT ?""")) {
             bindU64(ps, 1, playerId);
             ps.setInt(2, limit);
             try (ResultSet rs = ps.executeQuery()) {

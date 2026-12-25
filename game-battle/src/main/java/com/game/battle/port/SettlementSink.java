@@ -5,8 +5,7 @@ import com.game.proto.BattleSettlementData;
 
 /**
  * battle → scene 的结算出站端口（基线 {@code DispatchSettlementDurably}，{@code room.cpp:138-149}、{@code :248-255}；battle-node-spec §4.6、§7.9；
- * scene-battle-spec §7.15）。生产实现是 6.3 的结算发件箱（{@code SettlementOutbox}：先落 Redis 待结算记录、后投递、未销账就有界重投）；
- * {@link LoggingSettlementSink} 只记日志，留给不接传输的测试装配。
+ * scene-battle-spec §7.15）。生产实现是 6.3 的结算发件箱（{@code SettlementOutbox}：先落 Redis 待结算记录、后投递、未销账就有界重投）。
  *
  * <p>契约：
  * <ul>

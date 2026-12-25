@@ -7,11 +7,13 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
 import com.game.common.GameNamespace;
+import com.game.common.killswitch.KillSwitch;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +75,19 @@ class NodeIdLeaseRecoveryTest {
         void failure() { replies.add(() -> { throw new IllegalStateException("Redis unavailable"); }); }
     }
 
+    /** 运维按租约 / 目录里的 UUID 写单实例规则；占号时没登记，规则写成功也不会有谁停。 */
+    @Test void 占到节点号即登记实例号_单实例热关停规则认它() {
+        KillSwitch killSwitch = new KillSwitch(-1, System::nanoTime);
+        KillSwitch.installGlobal(killSwitch);
+        try {
+            new Fixture(true);
+            killSwitch.setRules(Map.of("instance/original/*", new KillSwitch.Rule(true, "", 0)));
+            assertThat(killSwitch.blocked("/a.S/M")).isPresent();
+        } finally {
+            KillSwitch.installGlobal(null);
+        }
+    }
+
     @Test void 满TTL未知挂起只通知一次_原持有者续上按原代次恢复() {
         var f = new Fixture(true);
         f.now += 15 * SECOND;
@@ -116,7 +131,7 @@ class NodeIdLeaseRecoveryTest {
     @Test void 空键复占竞争失败永久Taken_后续不再碰Redis() {
         var f = new Fixture(true);
         f.canAcquire = false;
-        f.reply(0); f.lease.renew();
+        f.reply(0); f.reply(-1); f.lease.renew();
         f.reply(1); f.lease.renew();
         assertThat(f.events).containsExactly("suspended", "taken");
         assertThat(f.lease.isLost()).isTrue();
@@ -124,6 +139,19 @@ class NodeIdLeaseRecoveryTest {
         assertThat(f.lease.leaseEpoch()).isEqualTo(41);
         assertThat(f.replies).hasSize(1);
         verify(f.task).cancel(false);
+    }
+
+    @Test void 复占的SETNX应答丢失后重发回已存在_键里是本实例就不算被占_键不在则下轮再占() {
+        var f = new Fixture(true);
+        f.canAcquire = false;
+        f.reply(0); f.reply(0); f.lease.renew();
+        assertThat(f.events).containsExactly("suspended");
+        assertThat(f.lease.isLost()).isFalse();
+        assertThat(f.lease.leaseEpoch()).isEqualTo(41);
+        f.reply(0); f.reply(1); f.reply(1); f.lease.renew();
+        assertThat(f.events).containsExactly("suspended", "regained:42");
+        assertThat(f.lease.isValid()).isTrue();
+        assertThat(f.replies).isEmpty();
     }
 
     @Test void INCR失败且释放也失败_即使下次续上本实例也必须领新代次() {
@@ -186,6 +214,22 @@ class NodeIdLeaseRecoveryTest {
         assertThat(f.lease.isValid()).isFalse();
         f.reply(1); f.lease.renew();
         assertThat(f.lease.isValid()).isTrue();
+    }
+
+    @Test void 单调钟停着而墙钟走过有效窗口也失效_墙钟回拨一秒以内不算_再多就失效() {
+        var f = new Fixture(false); // 只借它的 Redis 替身与调度替身；下面这份租约的两只钟分开拨
+        long[] wallMs = {1_000_000L};
+        var lease = NodeIdLease.acquire(f.redis, KEYS, f.scheduler, NodeTypes.SCENE, 3, 7, 7, "original", TTL,
+                () -> { }, () -> f.now, () -> wallMs[0]);
+        assertThat(lease.isValid()).isTrue();
+        wallMs[0] += 9_999;
+        assertThat(lease.isValid()).isTrue();
+        wallMs[0] += 1; // 整机挂起 10 秒：单调钟没走，租约在 Redis 那头已经走了 2/3 个 TTL
+        assertThat(lease.isValid()).isFalse();
+        wallMs[0] = 1_000_000L - 1_000;
+        assertThat(lease.isValid()).isTrue();
+        wallMs[0] -= 1;
+        assertThat(lease.isValid()).isFalse();
     }
 
     @Test void 旧模式仍把空键与其他持有者及超TTL错误映射永久丢失() {

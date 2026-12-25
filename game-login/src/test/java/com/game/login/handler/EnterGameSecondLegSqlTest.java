@@ -13,7 +13,6 @@ import com.game.api.proto.AssignSceneRequest;
 import com.game.api.proto.AssignSceneResponse;
 import com.game.api.proto.SessionContext;
 import com.game.discovery.proto.PlayerLocation;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.login.dispatch.HandlerReply;
 import com.game.login.metrics.LoginMetrics;
 import com.game.login.ownership.OwnerTakeovers;
@@ -27,7 +26,6 @@ import com.game.player.store.PlayerStore.HandOffResult;
 import com.game.player.store.state.PlayerState;
 import com.game.proto.login.EnterGameRequest;
 import com.game.proto.login.EnterGameResponse;
-import com.game.table.LoginErrorTip;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.sql.Connection;
 import java.time.Duration;
@@ -130,8 +128,7 @@ class EnterGameSecondLegSqlTest {
         EnterGameHandler handler = new EnterGameHandler(store, scenes, takeovers, Runnable::run, 1,
                 Duration.ofSeconds(5), claimWait, metrics, delay -> Runnable::run, System::nanoTime, session -> null,
                 id -> Optional.of(PlayerLocation.newBuilder().setPlayerId(id).setZoneId(ZONE_B).setSceneNodeId(0)
-                        .setSceneId(0).setSceneConfigId(TRAVEL_CONF).setOwnerEpoch(1).build()),
-                ZoneMergeFence.OPEN);
+                        .setSceneId(0).setSceneConfigId(TRAVEL_CONF).setOwnerEpoch(1).build()));
         SessionContext session = SessionContext.newBuilder().setGateNodeId(1).setGateInstanceId("gate-z2")
                 .setSessionId((1 << 17) | 3).setZoneId(ZONE_B).setAccount(ACCOUNT)
                 .setTicketPlayerId(playerId).setTicketTargetZoneId(ZONE_B).build();
@@ -180,11 +177,13 @@ class EnterGameSecondLegSqlTest {
         HandlerReply reply = secondLeg(p, metrics, Duration.ZERO);
 
         EnterGameResponse response = EnterGameResponse.parseFrom(reply.body().orElseThrow().toByteString());
-        assertThat(response.getErrorMessage().getId()).isEqualTo(LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        assertThat(response.hasErrorMessage()).isFalse();
+        assertThat(reply.directives()).singleElement().satisfies(directive ->
+                assertThat(directive.getEnterGameWaiting().getHeldOwnerEpoch()).as("先受理，请 gate 等这个持有者").isEqualTo(2));
         verify(takeovers).request(p, 2);
         assertThat(store.probeOwnership(p, TX_TIMEOUT)).get().extracting(OwnerState::ownerEpoch, OwnerState::released)
                 .as("没夺到：仍是交出铸出的 E+1、有人持有").containsExactly(2L, false);
-        assertThat(meters.get("game.login.owner.claims").tag("outcome", "timeout").timer().count()).isEqualTo(1);
+        assertThat(meters.get("game.login.owner.claims").tag("outcome", "pending").timer().count()).isEqualTo(1);
     }
 
     /** 与生产相同的装配要素：建表脚本、Mapper、列名下划线转驼峰、Spring 事务（@Transactional 经代理生效）。 */
@@ -200,7 +199,7 @@ class EnterGameSecondLegSqlTest {
                     + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000");
             try {
                 new ResourceDatabasePopulator(new ClassPathResource("db/game-route-authority-schema.sql"), new ClassPathResource("db/game-player-schema.sql")).execute(h2);
-                try(var connection=h2.getConnection()){com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),List.of(1,2,3), schemaPrincipal(connection));}
+                try(var connection=h2.getConnection()){com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(), schemaPrincipal(connection));}
                 return new H2Authority(h2);
             } catch(java.sql.SQLException|RuntimeException|Error failure) {
                 try(var raw=h2.getConnection();var statement=raw.createStatement()){statement.execute("SHUTDOWN");}

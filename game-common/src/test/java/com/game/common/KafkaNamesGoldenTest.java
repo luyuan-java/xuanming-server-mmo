@@ -1,6 +1,7 @@
 package com.game.common;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -27,12 +28,14 @@ class KafkaNamesGoldenTest {
         assertThat(KAFKA_NAMES.matchRatingGroup()).isEqualTo("game-match-rating");
         assertThat(KAFKA_NAMES.guildTrialGroup()).isEqualTo("game-guild-trial");
         assertThat(KAFKA_NAMES.guildTrialClientId("guild-1")).isEqualTo("game-guild-trial-guild-1");
+        assertThat(KAFKA_NAMES.deadLetterTopic(KAFKA_NAMES.dataTransactionLogGroup())).isEqualTo("game-data-transaction-log-dlq");
+        assertThat(KAFKA_NAMES.deadLetterTopic(KAFKA_NAMES.dataPlayerSnapshotGroup())).isEqualTo("game-data-player-snapshot-dlq");
         assertThat(KAFKA_NAMES.dataAdminClientId()).isEqualTo("game-data-admin");
+        assertThat(KAFKA_NAMES.dataAuditRelayClientId()).isEqualTo("game-data-audit-relay");
         assertThat(KAFKA_NAMES.dataConsumerClientId("game-data-transaction-log")).isEqualTo("game-data-game-data-transaction-log");
         assertThat(KAFKA_NAMES.dataConsumerClientId("game-data-player-snapshot")).isEqualTo("game-data-game-data-player-snapshot");
         assertThat(KAFKA_NAMES.matchAdminClientId()).isEqualTo("game-match-admin");
         assertThat(KAFKA_NAMES.matchRatingClientId("match-1")).isEqualTo("game-match-rating-match-1");
-        assertThat(KAFKA_NAMES.sceneAuditClientId(1, 2)).isEqualTo("game-scene-audit-z1-n2");
         assertThat(KAFKA_NAMES.battleResultClientId("10.0.0.5", 21200)).isEqualTo("game-battle-result-10.0.0.5-21200");
         assertThat(KAFKA_NAMES).hasToString("KafkaNames[game]");
     }
@@ -48,12 +51,19 @@ class KafkaNamesGoldenTest {
         assertThat(ns.dataPlayerSnapshotGroup()).isEqualTo("nstest-data-player-snapshot");
         assertThat(ns.matchRatingGroup()).isEqualTo("nstest-match-rating");
         assertThat(ns.dataAdminClientId()).isEqualTo("nstest-data-admin");
+        assertThat(ns.dataAuditRelayClientId()).isEqualTo("nstest-data-audit-relay");
         assertThat(ns.dataConsumerClientId("nstest-data-transaction-log")).isEqualTo("nstest-data-nstest-data-transaction-log");
         assertThat(ns.matchAdminClientId()).isEqualTo("nstest-match-admin");
         assertThat(ns.matchRatingClientId("m1")).isEqualTo("nstest-match-rating-m1");
-        assertThat(ns.sceneAuditClientId(3, 4)).isEqualTo("nstest-scene-audit-z3-n4");
         assertThat(ns.battleResultClientId("::1", 21200)).as("client.id 不收紧字符集").isEqualTo("nstest-battle-result-::1-21200");
         assertThat(KAFKA_NAMES.transactionLogTopicBase()).as("两个命名空间在同一个 JVM 里并存、互不影响").isEqualTo("game-transaction-log");
+    }
+
+    @Test
+    void 死信topic取实际生效的组名_拼不成合法topic名就拒绝() {
+        assertThat(KAFKA_NAMES.deadLetterTopic("ops.custom_group")).isEqualTo("ops.custom_group-dlq");
+        assertThatThrownBy(() -> KAFKA_NAMES.deadLetterTopic("组")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> KAFKA_NAMES.deadLetterTopic("g".repeat(246))).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

@@ -2,27 +2,37 @@ package com.game.data;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.audit.AuditProperties;
+import com.game.audit.AuditTopics;
 import com.game.audit.KafkaTopicAdmin;
 import com.game.common.KafkaNames;
 import com.game.common.token.DubboCallAuth;
 import com.game.data.admin.AdminAuthFilter;
+import com.game.data.consume.AuditTopicScalingPolicy;
 import com.game.data.gainblock.GainBlockStore;
 import com.game.data.metrics.DataMetrics;
-import com.game.data.mall.MallAdminProperties;
+import com.game.data.merge.ZoneMergeTables;
 import com.game.data.ops.OpsIds;
 import com.game.data.ops.OpsJobRunner;
 import com.game.data.ops.OpsJobService;
 import com.game.data.ops.OpsJobStore;
 import com.game.data.ops.OpsTables;
+import com.game.data.ops.OrphanPlayerDetacher;
+import com.game.data.ops.ZoneScope;
 import com.game.data.ops.fence.AdminOwnership;
 import com.game.data.ops.fence.RedisTakeoverRequests;
 import com.game.data.ops.fence.StrictClock;
 import com.game.data.query.TransactionLogQueryService;
-import com.game.data.recall.RecallExecutor;
+import com.game.data.recall.IngestCompleteness;
+import com.game.data.recall.RecallJob;
 import com.game.data.recall.RecallPlanner;
+import com.game.data.recall.RecallService;
+import com.game.data.recall.RecallWriter;
+import com.game.data.relay.AuditOutboxRelay;
+import com.game.data.relay.KafkaAuditPublisher;
 import com.game.data.rollback.BattleLockGate;
 import com.game.data.rollback.DubboGuildInternalClient;
 import com.game.data.rollback.GuildDivergenceGate;
+import com.game.data.rollback.PaymentDivergenceGate;
 import com.game.data.rollback.RollbackJob;
 import com.game.data.rollback.RollbackPlanner;
 import com.game.data.rollback.RollbackService;
@@ -30,27 +40,37 @@ import com.game.data.rollback.RollbackWriter;
 import com.game.data.snapshot.SnapshotAdminService;
 import com.game.data.snapshot.SnapshotDiffService;
 import com.game.data.snapshot.ZoneSnapshotService;
+import com.game.data.store.BucketedRetentionPurger;
 import com.game.data.store.PersistedPlayerMapper;
 import com.game.data.store.PlayerSnapshotMapper;
 import com.game.data.store.TransactionLogMapper;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.battle.BattleLockReader;
 import com.game.discovery.location.PlayerLocationDirectory;
+import com.game.discovery.workshard.RedisWorkShardMembership;
 import com.game.gateway.store.GatewayStore;
 import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.SchemaMigration;
+import com.game.pbmysql.SchemaScript;
 import com.game.player.store.PlayerMapper;
 import com.game.player.store.PlayerStore;
+import com.game.table.ConfigTables;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.lang.management.ManagementFactory;
-import java.sql.SQLException;
+import java.nio.file.Path;
 import java.time.Clock;
-import java.time.Duration;
+import java.util.List;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.mybatis.spring.annotation.MapperScan;
 import org.mybatis.spring.boot.autoconfigure.ConfigurationCustomizer;
 import org.redisson.api.RedissonClient;
@@ -63,6 +83,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -74,14 +95,19 @@ import org.springframework.transaction.support.TransactionTemplate;
  * {@link DataApplication} 排除：{@link PlayerStore} 由这里定义（严格递增时钟，见 {@link StrictClock}）。
  */
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties({DataProperties.class, AuditProperties.class, MallAdminProperties.class})
+@EnableConfigurationProperties({DataProperties.class, AuditProperties.class})
 @MapperScan(basePackages = "com.game.data.store", basePackageClasses = PlayerMapper.class, annotationClass = Mapper.class)
 public class DataConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(DataConfiguration.class);
 
-    /** 运维表结构同步那条连接的 socket 超时（咨询锁最多等 30 s，再加 DDL；同 game-trade）。 */
-    static final Duration SCHEMA_SYNC_NETWORK_TIMEOUT = Duration.ofMinutes(2);
+    /** 流水与快照两张表是手写 DDL（列宽由 MyBatis 语句约定）；与 {@link #tables()} 合起来是本服务拥有的全部表。 */
+    static final SchemaScript AUDIT_TABLES = new SchemaScript("/db/game-data-schema.sql");
+
+    /** 由 proto 登记的表：发布步骤 {@code --migrate} 与启动核对用同一份。首个是运维作业表。 */
+    static List<PbMysql> tables() {
+        return List.of(OpsTables.registry(), ZoneMergeTables.registry());
+    }
 
     /** 列名下划线转驼峰（与 game-player-store 同口径）。 */
     @Bean
@@ -108,18 +134,47 @@ public class DataConfiguration {
         return new GainBlockStore(redis, json, keys);
     }
 
+    /** 审计生产者（懒建，装配期不连 broker）：发件箱转发与消费者的死信共用。 */
+    @Bean(destroyMethod = "close")
+    public KafkaAuditPublisher auditPublisher(AuditProperties audit, KafkaNames names) {
+        AuditTopics topics = new AuditTopics(names);
+        Properties config = KafkaAuditPublisher.producerConfig(audit.bootstrapServers(), names.dataAuditRelayClientId());
+        return new KafkaAuditPublisher(() -> new KafkaProducer<>(config, new StringSerializer(), new ByteArraySerializer()),
+                topics.transactionLog(audit.topicGeneration()).name(), topics.playerSnapshot(audit.topicGeneration()).name(),
+                System::currentTimeMillis);
+    }
+
     /**
      * 审计消费。Kafka 侧的名字（topic 基名、消费组缺省值、消费者与 topic 管理客户端的 client.id）都取自注入的 {@link KafkaNames}：
      * 核对审计 topic 用的 admin 客户端 client.id 为 {@code <ns>-data-admin}（缺省 {@code game-data-admin}）。
+     * 保留期清理从随机一桶起，各副本错开。
      */
     @Bean
     public DataNode dataNode(AuditProperties audit, DataProperties props, KafkaNames names, TransactionLogMapper transactionLog,
                              PlayerSnapshotMapper playerSnapshot, PlatformTransactionManager transactionManager,
-                             DataMetrics metrics, Clock clock, @Value("${game.run-mode:prod}") String runMode) {
+                             DataMetrics metrics, KafkaAuditPublisher publisher, DataSource dataSource, Clock clock,
+                             @Value("${spring.datasource.druid.max-active}") int dbPoolSize,
+                             @Value("${game.run-mode:prod}") String runMode) {
         audit.validateFor(com.game.common.RunMode.parse(runMode));
         String adminClientId = names.dataAdminClientId();
+        BucketedRetentionPurger purger = new BucketedRetentionPurger(BucketedRetentionPurger.ShardLock.mysqlGetLock(dataSource),
+                ThreadLocalRandom.current().nextInt(AuditTopicScalingPolicy.SHARD_COUNT));
         return new DataNode(audit, props, names, transactionLog, playerSnapshot, new TransactionTemplate(transactionManager),
-                metrics, () -> new KafkaTopicAdmin(audit.bootstrapServers(), adminClientId), clock);
+                metrics, () -> new KafkaTopicAdmin(audit.bootstrapServers(), adminClientId), publisher, purger, dbPoolSize, clock);
+    }
+
+    /**
+     * 审计发件箱的转发（表由 scene 随存档写，见 {@code player_audit_outbox}）。各副本按 64 片分工，成员表 {@code <ns>:workshard:data:0}；
+     * {@code game.audit.enabled=false} 时只量积压、不发，topic 换代时用。
+     */
+    @Bean
+    public AuditOutboxRelay auditOutboxRelay(PlayerMapper players, KafkaAuditPublisher publisher, DataNode data, AuditProperties audit,
+                                             ObjectProvider<RedissonClient> redis, RedisKeys keys, MeterRegistry meters,
+                                             @Value("${game.instance-id:}") String configuredInstanceId) {
+        String instanceId = configuredInstanceId.isBlank() ? "data-" + UUID.randomUUID() : configuredInstanceId.strip();
+        return new AuditOutboxRelay(players, publisher,
+                () -> new RedisWorkShardMembership(redis.getObject(), keys, "data", 0, instanceId),
+                () -> audit.enabled() && data.topicsVerified(), meters);
     }
 
     @Bean
@@ -161,21 +216,18 @@ public class DataConfiguration {
                 clock::millis, OpsIds.RETRY);
     }
 
-    /** 运维作业表经 game-pbmysql 建表 / 只扩不缩地同步（结构漂移拒绝启动，由人工迁移）。 */
+    /** 运维作业表与合区原件表：只读核对，不建表（{@link SchemaMigration}）；Freeze/审批/Release 只由显式维护工具执行。 */
     @Bean
-    public PbMysql opsTables(DataSource dataSource) throws SQLException {
-        PbMysql db = OpsTables.sync(dataSource, SCHEMA_SYNC_NETWORK_TIMEOUT);
-        log.info("运维作业表已同步: {}", OpsTables.NAMES);
-        return db;
+    public PbMysql opsTables(DataSource dataSource) {
+        List<PbMysql> tables = tables();
+        SchemaMigration.verify("game-data", dataSource, tables, AUDIT_TABLES);
+        return tables.getFirst();
     }
 
     @Bean
     public OpsJobStore opsJobStore(DataSource dataSource, @Qualifier("opsTables") PbMysql opsTables) {
         return new OpsJobStore(dataSource, opsTables);
     }
-    /** 只建合区正规原件的结构；Freeze/审批/Release只由显式维护工具执行，启动不seed或解冻。 */
-    @Bean
-    public PbMysql zoneMergeTables(DataSource dataSource)throws SQLException{return com.game.data.merge.ZoneMergeTables.sync(dataSource);}
 
     @Bean
     public TransactionLogQueryService transactionLogQueryService(TransactionLogMapper mapper, DataProperties props) {
@@ -207,11 +259,9 @@ public class DataConfiguration {
     }
 
     @Bean
-    public RecallExecutor recallExecutor(DataSource dataSource, TransactionLogQueryService txlog, OpsJobStore jobs,
-                                         OpsIds opsIds, PlatformTransactionManager transactionManager,
-                                         ObjectMapper json, Clock clock, DataProperties props) {
-        return new RecallExecutor(dataSource, txlog, jobs, opsIds, new TransactionTemplate(transactionManager), json,
-                clock, props.recall().maxRows(), runnerId());
+    public OrphanPlayerDetacher orphanPlayerDetacher(PlayerStore playerStore, PlayerMapper playerMapper,
+                                                     PlatformTransactionManager transactionManager, Clock clock) {
+        return new OrphanPlayerDetacher(playerStore, playerMapper, new TransactionTemplate(transactionManager), clock);
     }
 
     // ================================================================ 作业框架、栅栏与回档（批次 7.2b）
@@ -223,9 +273,10 @@ public class DataConfiguration {
     static void checkOpsWriteGate(DataProperties props, String dubboSecret) {
         if (props.ops().enabled()) {
             DubboCallAuth.requireFromEnvValue(dubboSecret);
-            log.info("运维写操作已开启（game.data.ops.enabled=true）：回档 / 取消作业可用");
+            log.info("ops writes enabled (game.data.ops.enabled=true): rollback, recall, job cancel and orphan detach accepted");
         } else {
-            log.info("运维写操作未开启（game.data.ops.enabled=false）：回档执行回 503 ops_disabled，只读与 dry-run 照常");
+            log.info("ops writes disabled (game.data.ops.enabled=false): writes to player data answer 503 ops_disabled, "
+                    + "read-only and dry-run stay available");
         }
     }
 
@@ -305,28 +356,51 @@ public class DataConfiguration {
 
     @Bean
     public RollbackJob.Deps rollbackDeps(PersistedPlayerMapper players, PlayerSnapshotMapper snapshots,
-                                         TransactionLogMapper txlog, TransactionLogQueryService txlogQuery,
-                                         PlayerStore playerStore, PlayerMapper playerMapper, OpsJobStore jobs, OpsIds opsIds,
+                                         TransactionLogMapper txlog, PlayerStore playerStore, PlayerMapper playerMapper,
+                                         OpsJobStore jobs, OpsIds opsIds,
                                          AdminOwnership ownership, GuildDivergenceGate guild, BattleLockGate battleLocks,
+                                         TransactionLogQueryService txlogQuery, IngestCompleteness ingest,
                                          PlatformTransactionManager transactionManager, ObjectMapper json, Clock clock,
                                          DataProperties props, DataMetrics metrics) {
         RollbackWriter writer = new RollbackWriter(playerStore, playerMapper, players, snapshots, txlog, jobs, opsIds,
                 new TransactionTemplate(transactionManager), json, clock);
-        return new RollbackJob.Deps(new RollbackPlanner(players, snapshots), writer, ownership, guild, battleLocks, players,
-                snapshots, txlogQuery, jobs, props, metrics, json);
+        return new RollbackJob.Deps(new RollbackPlanner(players, snapshots), writer, ownership, guild,
+                new PaymentDivergenceGate(txlogQuery, ingest, props.retention().transactionLog(), clock), battleLocks, players,
+                snapshots, jobs, props, metrics, json);
+    }
+
+    /** 整区回档与维护前快照共用：全服有哪些区、区停了没有，都要连合服映射一起看。 */
+    @Bean
+    public ZoneScope zoneScope(GatewayStore gatewayStore, DataSource dataSource) {
+        return new ZoneScope(gatewayStore, new JdbcTemplate(dataSource));
     }
 
     @Bean
-    public RollbackService rollbackService(RollbackJob.Deps deps, OpsJobService jobs, GatewayStore gatewayStore,
+    public RollbackService rollbackService(RollbackJob.Deps deps, OpsJobService jobs, ZoneScope zoneScope,
                                            DataProperties props, Clock clock) {
-        return new RollbackService(deps, jobs, gatewayStore, props, clock);
+        return new RollbackService(deps, jobs, zoneScope, props, clock);
+    }
+
+    /** 批量回收（data-ops-spec §5）：与回档共用归属栅栏、战斗锁闸与单飞槽；物品能不能叠加查物品表。 */
+    @Bean
+    public RecallService recallService(RecallPlanner planner, IngestCompleteness ingest, PersistedPlayerMapper players,
+                                       PlayerSnapshotMapper snapshots, TransactionLogMapper txlog, PlayerStore playerStore,
+                                       PlayerMapper playerMapper, OpsJobStore jobStore, OpsIds opsIds, AdminOwnership ownership,
+                                       BattleLockGate battleLocks, OpsJobService jobs, DataMetrics metrics,
+                                       PlatformTransactionManager transactionManager, ObjectMapper json, Clock clock,
+                                       DataProperties props, @Value("${game.table-dir:config-data/tables}") String tableDir) {
+        RecallWriter writer = new RecallWriter(playerStore, playerMapper, players, snapshots, txlog, jobStore, opsIds,
+                new TransactionTemplate(transactionManager), json, clock);
+        return new RecallService(planner, ingest, ConfigTables.load(Path.of(tableDir)),
+                new RecallJob.Deps(writer, ownership, battleLocks, jobStore, metrics, json, props.ops().claimWait()), jobs, props,
+                clock);
     }
 
     @Bean
     public ZoneSnapshotService zoneSnapshotService(PersistedPlayerMapper players, PlayerSnapshotMapper snapshots,
-                                                   OpsIds opsIds, OpsJobService jobs, GatewayStore gatewayStore,
+                                                   OpsIds opsIds, OpsJobService jobs, ZoneScope zoneScope,
                                                    PlatformTransactionManager transactionManager, Clock clock) {
-        return new ZoneSnapshotService(players, snapshots, opsIds, jobs, gatewayStore,
+        return new ZoneSnapshotService(players, snapshots, opsIds, jobs, zoneScope,
                 new TransactionTemplate(transactionManager), clock);
     }
 }

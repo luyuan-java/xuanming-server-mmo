@@ -107,7 +107,6 @@ class MatchClientMessageServiceTest {
     private static final RedisKeys REDIS_KEYS = new RedisKeys(GameNamespace.of("game"));
 
     private static final MessageIdRegistry REGISTRY = MessageIdRegistry.loadFromClasspath();
-    private static final String BUSY_TEXT = "服务器繁忙,请稍后再试";
     /** 字段 1 声明成长度前缀、长度却超出剩余字节：任何消息类型都解析不了。 */
     private static final ByteString TRUNCATED = ByteString.copyFrom(new byte[] {0x0A, 0x7F, 0x01});
 
@@ -324,7 +323,7 @@ class MatchClientMessageServiceTest {
 
     private static void assertInBandBusy(TipInfoMessage tip) {
         assertThat(tip.getId()).isEqualTo(16004);
-        assertThat(tip.getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(tip.getParametersList()).isEmpty();
     }
 
     // ================================================================ 10 个号的派发
@@ -604,11 +603,12 @@ class MatchClientMessageServiceTest {
 
     /** 与各包的装配类（QueueConfiguration / ReissueConfiguration / ChallengeConfiguration / InlineHandlers）登记的是同一批处理器类。 */
     private List<MatchMethodHandler> realHandlers() {
-        MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
+        MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null);
         MatchIds ids = new MatchIds(new Snowflake(3), () -> true, () -> false);
-        QueueService queue = new QueueService(props, realPlayers, realTickets, new DefaultTicketHealing(realTickets), new FixedRatingReader(),
+        QueueService queue = new QueueService(props, com.game.match.testing.PlayModes.defaults(), realPlayers, realTickets, new DefaultTicketHealing(realTickets), new FixedRatingReader(),
                 realGather, ids, metrics, REDIS_KEYS);
-        ChallengeService challenge = new ChallengeService(realPlayers, realChallenges, ids, new RecordingPushes(), realGather, metrics,
+        ChallengeService challenge = new ChallengeService(new com.game.match.testing.PlayModes().open(com.game.match.support.MatchModes.PVP_CHALLENGE, 0).catalog(),
+                realPlayers, realChallenges, ids, new RecordingPushes(), realGather, metrics,
                 Runnable::run, 60_000, IDS.get(MatchMethods.NOTIFY_CHALLENGE_INVITE), IDS.get(MatchMethods.NOTIFY_CHALLENGE_RESULT));
         BattleTicketReissue reissue = new BattleTicketReissue(realPlacements, new FakePlacementDialer(new FakeBattleNode()), metrics);
         InlineHandlers inline = new InlineHandlers();
@@ -616,7 +616,7 @@ class MatchClientMessageServiceTest {
         BattleScriptService scripts = new BattleScriptService(
                 mock(BattleScriptStore.class), mock(BattleScriptCatalog.class), mock(BattleScriptValidator.Tables.class), () -> 1L);
         RankedService ranked = new RankedService(mock(RankedStore.class), mock(RankedTables.class), System::currentTimeMillis);
-        TournamentService tournament = new TournamentService(mock(TournamentStore.class), () -> 1L, null);
+        TournamentService tournament = new TournamentService(mock(TournamentStore.class), () -> 1L, null, null, null, null, null, null, false);
         List<MatchMethodHandler> handlers = new ArrayList<>(List.of(
                 new com.game.match.global.ProbeHandlers.Plan(() -> null),
                 new com.game.match.global.ProbeHandlers.Commit(() -> null),
@@ -635,10 +635,11 @@ class MatchClientMessageServiceTest {
         handlers.add(TrialChallengeCardHandlers.getHandler(trialCards));
         handlers.add(TrialChallengeCardHandlers.sharedReplayHandler(trialCards));
         var puzzles = new com.game.match.puzzle.TacticalPuzzleService(
-                mock(com.game.match.puzzle.TacticalPuzzleStore.class), () -> 1L, null, null, null);
+                mock(com.game.match.puzzle.TacticalPuzzleStore.class), () -> 1L, null, null, mock(com.game.match.ranked.RankedTables.class));
         handlers.addAll(puzzles.clientHandlers());
         var spectateChat = new com.game.match.spectate.SpectateChatService(
-                realPlacements, new com.game.match.spectate.SpectateChatHub(com.game.match.spectate.SpectateChatHub.Config.DEFAULT),
+                new com.game.match.spectate.SpectateRooms(com.game.match.spectate.SpectateRooms.local(realPlacements), System::currentTimeMillis),
+                new com.game.match.spectate.SpectateChatHub(com.game.match.spectate.SpectateChatHub.Config.DEFAULT),
                 null, (id, d) -> "", System::currentTimeMillis);
         handlers.addAll(spectateChat.clientHandlers());
         return handlers;
@@ -653,15 +654,13 @@ class MatchClientMessageServiceTest {
         return call(157, JoinQueueRequest.newBuilder().setModeValue(mode).setBattleConfigId(configId).build().toByteString(), 1001);
     }
 
-    /** 六个业务号各发一条（请求体对各自的请求类型都合法）。 */
+    /** 走公用工作池的五个业务号各发一条（请求体对各自的请求类型都合法）。 */
     private static Map<String, ClientCall> businessCalls() {
         Map<String, ClientCall> calls = new LinkedHashMap<>();
         calls.put(MatchMethods.JOIN_QUEUE, joinCall(3, 0));
         calls.put(MatchMethods.CHALLENGE_PLAYER, call(152, ChallengePlayerRequest.newBuilder().setTargetPlayerId(1002).build().toByteString(), 1001));
         calls.put(MatchMethods.RESPOND_CHALLENGE,
                 call(151, RespondChallengeRequest.newBuilder().setChallengeId(7001).setAccept(true).build().toByteString(), 1001));
-        calls.put(MatchMethods.REQUEST_BATTLE_TICKET,
-                call(179, RequestBattleTicketRequest.newBuilder().setBattleId(42).build().toByteString(), 1001));
         calls.put(MatchMethods.CANCEL_QUEUE, call(148, ByteString.EMPTY, 1001));
         calls.put(MatchMethods.GET_QUEUE_STATUS, call(153, ByteString.EMPTY, 1001));
         return calls;
@@ -674,7 +673,7 @@ class MatchClientMessageServiceTest {
         verifyNoInteractions(realChallenges);
     }
 
-    /** §8.1「过载」一列逐格：有 in-band 错误字段的四个号回 in-band 16004，只能用信封的两个号回信封 1003。 */
+    /** §8.1「过载」一列逐格：有 in-band 错误字段的三个号回 in-band 16004，只能用信封的两个号回信封 1003。 */
     private static void assertOverloadReplies(Map<String, ClientReply> replies) throws Exception {
         JoinQueueResponse joined = JoinQueueResponse.parseFrom(replies.get(MatchMethods.JOIN_QUEUE).getBody());
         assertThat(replies.get(MatchMethods.JOIN_QUEUE).getTipId()).as("in-band：信封不带 tip").isZero();
@@ -688,11 +687,6 @@ class MatchClientMessageServiceTest {
         ClientReply respond = replies.get(MatchMethods.RESPOND_CHALLENGE);
         assertThat(respond.getTipId()).isZero();
         assertInBandBusy(RespondChallengeResponse.parseFrom(respond.getBody()).getErrorMessage());
-        ClientReply reissue = replies.get(MatchMethods.REQUEST_BATTLE_TICKET);
-        assertThat(reissue.getTipId()).isZero();
-        RequestBattleTicketResponse reissued = RequestBattleTicketResponse.parseFrom(reissue.getBody());
-        assertInBandBusy(reissued.getErrorMessage());
-        assertThat(reissued.hasAssignment()).isFalse();
         for (String method : List.of(MatchMethods.CANCEL_QUEUE, MatchMethods.GET_QUEUE_STATUS)) {
             assertThat(replies.get(method).getTipId()).as(method).isEqualTo(1003);
             assertThat(replies.get(method).getBody().isEmpty()).as(method).isTrue();
@@ -701,7 +695,7 @@ class MatchClientMessageServiceTest {
     }
 
     @Test
-    void 真处理器_观战之外的八个处理器恰好覆盖契约里观战之外的八个方法_两个当场回_六个进工作池() {
+    void 真处理器_观战之外的处理器恰好覆盖契约里观战之外的方法_两个当场回_补签自带执行器_其余进工作池() {
         List<MatchMethodHandler> handlers = realHandlers();
         MatchDispatcher dispatcher = realDispatcher(2, 8, 4500);
 
@@ -713,11 +707,12 @@ class MatchClientMessageServiceTest {
         assertThat(dispatcher.unhandledMethods()).as("163 / 164 的处理器由观战包提供（这里没装）").containsExactly("ListWatchableBattles", "WatchBattle");
         assertThat(handlers.stream().filter(MatchMethodHandler::inline).map(MatchMethodHandler::method))
                 .as("不涉及 I/O、当场回的只有这两个").containsExactlyInAnyOrderElementsOf(INLINE);
-        assertThat(handlers).as("这八个都跑在共用的 match-worker 上，不带自己的执行器").allSatisfy(handler -> assertThat(handler.executor()).isNull());
+        assertThat(handlers.stream().filter(handler -> handler.executor() != null).map(MatchMethodHandler::method))
+                .as("要等 battle 应答的不占共用的 match-worker").containsExactly(MatchMethods.REQUEST_BATTLE_TICKET);
     }
 
     @Test
-    void 真处理器_工作池满_四个有in_band字段的号回in_band的16004_取消与查状态回信封1003_一条依赖都没碰() throws Exception {
+    void 真处理器_工作池满_三个有in_band字段的号回in_band的16004_取消与查状态回信封1003_一条依赖都没碰() throws Exception {
         MatchClientMessageService service = new MatchClientMessageService(realDispatcher(1, 1, 4500));
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch occupied = new CountDownLatch(1);
@@ -779,6 +774,35 @@ class MatchClientMessageServiceTest {
     }
 
     @Test
+    void 真处理器_二十个补签卡在不应答的战斗节点上_取消与查状态照常应答() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        BattleTicketReissue stuck = mock(BattleTicketReissue.class);
+        org.mockito.Mockito.when(stuck.reissue(org.mockito.ArgumentMatchers.any(com.game.api.proto.SessionContext.class),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+                    release.await(10, TimeUnit.SECONDS);
+                    return RequestBattleTicketResponse.getDefaultInstance();
+                });
+        List<MatchMethodHandler> handlers = realHandlers();
+        handlers.replaceAll(handler -> handler instanceof ReissueHandler ? new ReissueHandler(stuck) : handler);
+        pool = new MatchWorkerPool(1, 4, Duration.ofSeconds(2));
+        MatchClientMessageService service = new MatchClientMessageService(new MatchDispatcher(REGISTRY, handlers, pool, metrics, 4500));
+        ByteString body = RequestBattleTicketRequest.newBuilder().setBattleId(42).build().toByteString();
+        List<CompletableFuture<ClientReply>> reissues = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            reissues.add(service.handle(call(179, body, 1001 + i)));
+        }
+
+        assertThat(await(service.handle(call(148, ByteString.EMPTY, 1001))).getTipId()).as("取消排队").isZero();
+        assertThat(await(service.handle(call(153, ByteString.EMPTY, 1001))).getTipId()).as("查状态").isZero();
+        assertThat(reissues).as("补签还都挂着").noneMatch(CompletableFuture::isDone);
+
+        release.countDown();
+        for (CompletableFuture<ClientReply> reissue : reissues) {
+            assertThat(await(reissue).getTipId()).isZero();
+        }
+    }
+
+    @Test
     void 真处理器_依赖故障_取消与查状态回信封1003_排队与补签回in_band的16004() throws Exception {
         MatchClientMessageService service = new MatchClientMessageService(realDispatcher(2, 8, 4500));
         realTickets.faults.failAlways("read").failAlways("status");
@@ -835,7 +859,7 @@ class MatchClientMessageServiceTest {
         RequestBattleTicketResponse reissued = RequestBattleTicketResponse.parseFrom(reissue.getBody());
         assertThat(reissue.getTipId()).isZero();
         assertThat(reissued.getErrorMessage().getId()).as("没有落点记录：这局不存在").isEqualTo(1005);
-        assertThat(reissued.getErrorMessage().getParametersList()).containsExactly("该战斗不存在或已结束");
+        assertThat(reissued.getErrorMessage().getParametersList()).isEmpty();
         assertThat(requests("JoinQueue", "ok")).isEqualTo(1);
     }
 

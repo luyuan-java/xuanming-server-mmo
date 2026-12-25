@@ -7,7 +7,7 @@ import java.util.Objects;
  * 人工终结安静 CAS 的三列见证（对齐主仓 {@code assetop.QuietWitness} 与 2026-11-26 §6.2 补记）：
  * 读证据时的 {@code lease_until_ms}、{@code last_send_ms} 与 {@code attempts}。
  *
- * <p>条件写必须三列全等（{@link #matches}）；跨越「从未应用」观察窗口时允许只领没发的本地 NOT_HERE 重排
+ * <p>条件写必须三列全等；跨越「从未应用」观察窗口时允许只领没发的本地 NOT_HERE 重排
  * （只推进 {@code attempts}，{@code lease_until_ms} 与 {@code last_send_ms} 不变，见 {@link #leaseAndSendUnchanged}），
  * 随后的条件写使用窗口后第二次读到的新见证。
  */
@@ -19,14 +19,6 @@ public record QuietWitness(long leaseUntilMs, long lastSendMs, int attempts) {
     public static QuietWitness of(GuildAssetOpRow row) {
         Objects.requireNonNull(row, "row");
         return new QuietWitness(row.getLeaseUntilMs(), row.getLastSendMs(), row.getAttempts());
-    }
-
-    /** 条件写复核：三列全部未变才放行。 */
-    public boolean matches(GuildAssetOpRow row) {
-        return row != null
-                && row.getLeaseUntilMs() == leaseUntilMs
-                && row.getLastSendMs() == lastSendMs
-                && row.getAttempts() == attempts;
     }
 
     /** 跨观察窗口复核：只比租约与发送时刻（允许期间发生不发 RPC 的本地重排推进 attempts）。 */

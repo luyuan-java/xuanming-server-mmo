@@ -36,8 +36,8 @@ public interface MessageRoutes {
     String BACKEND_UNSUPPORTED = "unsupported";
 
     /**
-     * 只走客户端直连、gate 永不中继的客户端服务（服务裸名）。现在只有战斗服务 {@code BattleClientPlayer}：它的 12 个号
-     * （139 / 140 / 143 / 144 / 149 / 150 / 158 / 161 / 162 / 165 / 166 / 177，含各 Notify 号）在大厅连接上一律当场回
+     * 只走客户端直连、gate 永不中继的客户端服务（服务裸名）。现在只有战斗服务 {@code BattleClientPlayer}：它的全部号
+     * （含各 Notify 号；逐个清单在 {@code MessageRoutesTest}）在大厅连接上一律当场回
      * 带请求 id 的信封 1003（2026-10-15 起，原为 23 推送；mmorpg client-request-ordering.md O6），不计非法包、不断连（基线 {@code client_message_processor.cpp:937-950} 按 {@code targetNodeType == BattleNodeService}
      * 判定；scene-battle-spec §2.5、§7.19，D12）。
      *
@@ -156,7 +156,7 @@ public interface MessageRoutes {
         return NODE_BACKENDS.getOrDefault(entry.nodeType(), BACKEND_UNSUPPORTED);
     }
 
-    /** 从消息号注册表构建（启动时一次，之后只读，线程安全）。 */
+    /** 按描述符反射重算一遍的对照表：生产走 {@link #fromGenerated()}，单测拿它逐条核对编译期生成的那张。 */
     static MessageRoutes of(MessageIdRegistry registry) {
         Map<Integer, MessageRoute> table = new HashMap<>();
         for (MessageMethod method : registry.all()) {

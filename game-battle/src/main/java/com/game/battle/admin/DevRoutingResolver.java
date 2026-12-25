@@ -36,7 +36,8 @@ import org.redisson.api.RedissonClient;
  *   <li><b>scene 部分</b>（{@code scene_node_id / scene_instance_id}，只有参战者要）：位置记录 {@code game:location:{pid}} 只认在线状态 {@code o}
  *       （同 {@code SceneAssetLocator}；重连租约 / 登出墓碑 / 没有记录都算补不全）+ scene 目录（zone = 位置记录的 zone）里该节点的 {@code instance_id}。</li>
  *   <li>观众路由的 scene 字段恒为 0（同基线 {@code room.h:197-202}）。</li>
- *   <li>快照里已带 {@code gate_instance_id} 的原样保留（调用方给了完整路由）。</li>
+ *   <li>快照里已带 {@code gate_instance_id} 的原样保留（调用方给了完整路由）；离线托管的参战者（{@code offline_hosted}）本来就没有 gate 路由，
+ *       也原样保留，scene 部分由调用方给，缺了由建房校验拒掉。</li>
  * </ul>
  * 读失败 / 超时 / 条目损坏抛 {@link LookupException}（接口回 503，与「补不全」的 422 分开）。阻塞调用：只在管理 Tomcat 线程上用，
  * 不得在逻辑线程上调。线程安全。
@@ -112,13 +113,13 @@ public final class DevRoutingResolver {
         });
     }
 
-    /** 建房：给 {@code routing.gate_instance_id} 为空的每个快照补全完整路由。 */
+    /** 建房：给 {@code routing.gate_instance_id} 为空、又不是离线托管的每个快照补全完整路由。 */
     public Resolution<CreateBattleRequest> fillCreate(CreateBattleRequest request) throws LookupException {
         CreateBattleRequest.Builder out = request.toBuilder();
         List<String> unresolved = new ArrayList<>();
         for (int i = 0; i < request.getPlayersCount(); i++) {
             BattlePlayerSnapshot snapshot = request.getPlayers(i);
-            if (!snapshot.getRouting().getGateInstanceId().isEmpty()) {
+            if (!snapshot.getRouting().getGateInstanceId().isEmpty() || snapshot.getOfflineHosted()) {
                 continue;
             }
             long playerId = snapshot.getPlayerId();

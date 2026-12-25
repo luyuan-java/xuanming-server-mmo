@@ -1,0 +1,23 @@
+# Java 进程的文件描述符用量告警。两个序列由 Micrometer 的 FileDescriptorMetrics 导出（Spring Boot actuator 自动注册），
+# 只在类 Unix 系统上有值。启动门槛见 com.game.common.startup.OpenFileLimit。
+# 安装：kubectl apply -n observability -f deploy/k8s/node-resource-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: java-node-resource-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: java-node.resources
+      interval: 30s
+      rules:
+        - alert: JavaProcessOpenFilesNearLimit
+          expr: |
+            max by (namespace, instance) (process_files_open_files / process_files_max_files) > 0.8
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }} 的 {{ $labels.instance }} 打开的文件描述符已超过上限的 80%"
+            description: "先看它是持续上涨（泄漏）还是跟着连接数走（容量）。跟着连接数走时把 game.gate.max-connections / game.battle.max-connections 调到上限以内或加台数；用尽之后节点间、Redis、Kafka、Nacos 的重连都会失败。"

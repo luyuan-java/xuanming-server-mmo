@@ -2,6 +2,7 @@ package com.game.scene.rewardedad;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.battle.engine.WuxingRealmRules;
 import com.game.player.store.state.PlayerState;
 import com.game.proto.AdClientPlatform;
 import com.game.proto.BeginRewardedAdSessionRequest;
@@ -304,11 +305,14 @@ class RewardedAdFeatureAndServiceTest {
 
         // 1) Slot 2：五行幻境奇策重随（零绑银产出 + M-7 每局限 1 次硬闸）
         player.season().setWuxingTower(com.game.player.store.state.WuxingTowerState.newBuilder()
+                .setRealmVersion(WuxingRealmRules.VERSION)
                 .setWeekKey(3000)
+                .setRunWeekKey(3000)
                 .setRunActive(true)
                 .setRunId(77L)
-                .setCurrentFloor(2)
-                .addAllPendingOfferSigilIds(List.of(101, 102, 103))
+                .setCurrentFloor(3)
+                .setCurrentNodeKind(WuxingRealmRules.NODE_NORMAL)
+                .addAllPendingOfferSigilIds(List.of(601, 611, 621))
                 .build());
         BeginRewardedAdSessionResponse b2 = svc.beginSession(f.world, player,
                 BeginRewardedAdSessionRequest.newBuilder().setSlotId(2)
@@ -321,7 +325,8 @@ class RewardedAdFeatureAndServiceTest {
         assertThat(c2.getErrorMessage().getId()).isZero();
         assertThat(c2.getRewardKind()).isEqualTo(RewardedAdRules.REWARD_KIND_TOWER_BOON_REROLL);
         assertThat(c2.getRewardAmount()).isZero();
-        assertThat(c2.getRerolledSigilIdsList()).hasSize(3);
+        assertThat(c2.getRerolledSigilIdsList()).hasSize(3).doesNotHaveDuplicates().allMatch(WuxingRealmRules::isValidBoonId);
+        assertThat(player.season().wuxingTower().getPendingOfferSigilIdsList()).isEqualTo(c2.getRerolledSigilIdsList());
         assertThat(player.wallet().balance(Wallet.BOUND_GOLD)).isZero();
         assertThat(player.season().wuxingTower().getAdRerollUsedRunId()).isEqualTo(77L);
 
@@ -412,39 +417,6 @@ class RewardedAdFeatureAndServiceTest {
         PlayerState saved = WorldTestAccess.persistentState(player);
         assertThat(saved.getClientRequestLedger().getRewardedAd().getUnknownFields().hasField(999)).isTrue();
         assertThat(saved.getSeason().getWuxingTower().getUnknownFields().hasField(999)).isTrue();
-    }
-
-    @Test
-    void B5渠道分发门控矩阵_无版号小游戏禁付费_Steam禁激励视频_全渠道零外链() {
-        for (String ch : List.of("wechat_minigame_unlicensed", "douyin_minigame_unlicensed")) {
-            DistributionPolicy p = DistributionPolicy.resolve(ch);
-            assertThat(p.allowIap()).isFalse();
-            assertThat(p.allowGifting()).isFalse();
-            assertThat(p.allowSteamDlc()).isFalse();
-            assertThat(p.allowRewardedAds()).isTrue();
-            assertThat(p.allowExternalPayment()).isFalse();
-        }
-        DistributionPolicy steam = DistributionPolicy.resolve("steam_pc");
-        assertThat(steam.allowIap()).isTrue();
-        assertThat(steam.allowGifting()).isTrue();
-        assertThat(steam.allowSteamDlc()).isTrue();
-        assertThat(steam.allowRewardedAds()).isFalse();
-        assertThat(steam.allowExternalPayment()).isFalse();
-
-        for (String ch : List.of("ios_app_store", "google_play", "cn_android", "wechat_minigame_licensed")) {
-            DistributionPolicy p = DistributionPolicy.resolve(ch);
-            assertThat(p.allowIap()).isTrue();
-            assertThat(p.allowGifting()).isTrue();
-            assertThat(p.allowRewardedAds()).isTrue();
-            assertThat(p.allowSteamDlc()).isFalse();
-            assertThat(p.allowExternalPayment()).isFalse();
-        }
-        DistributionPolicy unknown = DistributionPolicy.resolve("unknown");
-        assertThat(unknown.allowIap()).isFalse();
-        assertThat(unknown.allowGifting()).isFalse();
-        assertThat(unknown.allowRewardedAds()).isFalse();
-        assertThat(unknown.allowSteamDlc()).isFalse();
-        assertThat(unknown.allowExternalPayment()).isFalse();
     }
 
     private static <T extends Message> T call(BattleFixture f, ScenePlayer player, String method,

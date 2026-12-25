@@ -13,7 +13,7 @@ import org.springframework.beans.factory.annotation.Value;
 
 /**
  * 引入本模块的进程自动得到 {@link PlayerStore}（数据源、MyBatis、事务管理器由 Spring Boot starter 装配）。
- * 表结构只由 game-login 在启动时初始化（{@code db/game-player-schema.sql}），其他进程只读写。
+ * 表结构（{@code db/game-player-schema.sql}）由发布步骤 fresh-schema 建好，各进程只读写、不建表。
  */
 @AutoConfiguration
 @MapperScan(basePackageClasses = PlayerMapper.class, annotationClass = Mapper.class)

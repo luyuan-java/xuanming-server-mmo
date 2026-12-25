@@ -1,6 +1,12 @@
 package com.game.match.puzzle;
 
+import com.game.common.deadline.Deadline;
+import com.game.common.player.PlayerRouteAuthority;
 import com.game.common.token.NetworkProbes;
+import com.game.match.ranked.RankedTables;
+import com.game.match.report.BattleReportStore;
+import com.game.match.support.MatchTx;
+import com.game.match.support.PurgeBatch;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.BattleReplayEnvelope;
 import com.game.proto.BattleSettlementData;
@@ -20,13 +26,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
-import java.util.TreeMap;
 import java.util.function.LongSupplier;
 import javax.sql.DataSource;
 
@@ -79,10 +83,12 @@ public final class TacticalPuzzleStore {
 
     private final DataSource dataSource;
     private final LongSupplier clockMs;
+    private final RankedTables presets;
 
-    public TacticalPuzzleStore(DataSource dataSource, LongSupplier clockMs) {
+    public TacticalPuzzleStore(DataSource dataSource, LongSupplier clockMs, RankedTables presets) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         this.clockMs = clockMs == null ? System::currentTimeMillis : clockMs;
+        this.presets = Objects.requireNonNull(presets, "presets");
     }
 
     private static PuzzleRow readPuzzleRow(ResultSet rs) throws SQLException {
@@ -144,6 +150,7 @@ public final class TacticalPuzzleStore {
         return b.build();
     }
 
+    /** @param newPuzzleId 新题的号，事务外先发好（号段用完时发号要远程调用，不能夹在持锁的事务里）；改旧题时不用，给 0 */
     public TacticalPuzzleSummaryView saveDraft(
             long authorPlayerId,
             String authorName,
@@ -152,9 +159,12 @@ public final class TacticalPuzzleStore {
             String hint,
             int tagMask,
             TacticalPuzzleSpec spec,
-            LongSupplier nextPuzzleId) throws SQLException, StoreException {
-        if (authorPlayerId == 0L || nextPuzzleId == null
-                || !TacticalPuzzleSpecValidator.isValidSpec(spec)
+            long newPuzzleId) throws SQLException, StoreException {
+        if (puzzleId == 0L && newPuzzleId == 0L) {
+            throw new IllegalArgumentException("a new puzzle needs an id minted before the transaction");
+        }
+        if (authorPlayerId == 0L
+                || !TacticalPuzzleSpecValidator.isValidSpec(spec, presets)
                 || !TacticalPuzzleSpecValidator.isValidTagMask(tagMask)) {
             throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleSpecInvalid_VALUE, "spec invalid");
         }
@@ -162,144 +172,145 @@ public final class TacticalPuzzleStore {
         String safeName = authorName == null ? "" : authorName;
         long nowMs = clockMs.getAsLong();
 
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                PuzzleRow saved;
-                if (puzzleId == 0L) {
-                    int count;
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "SELECT COUNT(*) FROM match_tactical_puzzle WHERE author_player_id=? FOR UPDATE")) {
-                        ps.setObject(1, PbMysql.uint64(authorPlayerId));
-                        try (ResultSet rs = ps.executeQuery()) {
-                            count = rs.next() ? rs.getInt(1) : 0;
-                        }
-                    }
-                    if (count >= TacticalPuzzleSpecValidator.MAX_PUZZLES_PER_PLAYER) {
-                        throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleLimitReached_VALUE, "limit reached");
-                    }
-                    long newId = nextPuzzleId.getAsLong();
-                    if (newId == 0L) {
-                        throw new SQLException("failed to allocate tactical puzzle id");
-                    }
-                    saved = new PuzzleRow(newId, authorPlayerId, safeName,
-                            TacticalPuzzleSpecValidator.STATE_DRAFT, 1, title, hint, tagMask, specBytes,
-                            0L, 0, 0, 0, 0, 0, nowMs, 0L, nowMs);
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "INSERT INTO match_tactical_puzzle(" + SELECT_COLS
-                                    + ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
-                        ps.setObject(1, PbMysql.uint64(saved.puzzleId()));
-                        ps.setObject(2, PbMysql.uint64(saved.authorPlayerId()));
-                        ps.setString(3, saved.authorName());
-                        ps.setInt(4, saved.state());
-                        ps.setInt(5, saved.specRevision());
-                        ps.setString(6, saved.title());
-                        ps.setString(7, saved.hintText());
-                        ps.setInt(8, saved.tagMask());
-                        ps.setBytes(9, saved.specPayload());
-                        ps.setObject(10, PbMysql.uint64(0L));
-                        ps.setInt(11, 0);
-                        ps.setInt(12, 0);
-                        ps.setInt(13, 0);
-                        ps.setInt(14, 0);
-                        ps.setInt(15, 0);
-                        ps.setObject(16, PbMysql.uint64(nowMs));
-                        ps.setObject(17, PbMysql.uint64(0L));
-                        ps.setObject(18, PbMysql.uint64(nowMs));
-                        ps.executeUpdate();
-                    }
-                } else {
-                    PuzzleRow existing;
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "SELECT " + SELECT_COLS + " FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
-                        ps.setObject(1, PbMysql.uint64(puzzleId));
-                        try (ResultSet rs = ps.executeQuery()) {
-                            if (!rs.next()) {
-                                throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
-                            }
-                            existing = readPuzzleRow(rs);
-                        }
-                    }
-                    if (existing.authorPlayerId() != authorPlayerId) {
-                        throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotOwner_VALUE, "not owner");
-                    }
-                    int nextRev = existing.specRevision() + 1;
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "UPDATE match_tactical_puzzle SET author_name=?,state=?,spec_revision=?,title=?,hint_text=?,"
-                                    + "tag_mask=?,spec_payload=?,verified_battle_id=0,author_best_rounds=0,updated_ms=? "
-                                    + "WHERE puzzle_id=?")) {
-                        ps.setString(1, safeName);
-                        ps.setInt(2, TacticalPuzzleSpecValidator.STATE_DRAFT);
-                        ps.setInt(3, nextRev);
-                        ps.setString(4, title);
-                        ps.setString(5, hint);
-                        ps.setInt(6, tagMask);
-                        ps.setBytes(7, specBytes);
-                        ps.setObject(8, PbMysql.uint64(nowMs));
-                        ps.setObject(9, PbMysql.uint64(puzzleId));
-                        ps.executeUpdate();
-                    }
-                    if (existing.verifiedBattleId() != 0L) {
-                        releaseBattleReportsInTx(c, Map.of(existing.verifiedBattleId(), 1));
-                    }
-                    saved = new PuzzleRow(existing.puzzleId(), existing.authorPlayerId(), safeName,
-                            TacticalPuzzleSpecValidator.STATE_DRAFT, nextRev, title, hint, tagMask, specBytes,
-                            0L, 0, existing.attemptCount(), existing.clearCount(), existing.globalBestRounds(),
-                            existing.likeCount(), existing.createdMs(), existing.publishedMs(), nowMs);
-                }
-                c.commit();
-                return toSummaryView(saved, null);
-            } catch (SQLException | StoreException | RuntimeException e) {
-                rollbackQuietly(c, e);
-                throw e;
-            }
-        }
-    }
-
-    public void deletePuzzle(long authorPlayerId, long puzzleId) throws SQLException, StoreException {
-        if (authorPlayerId == 0L || puzzleId == 0L) {
-            throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
-        }
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                long ownerId;
-                long verifiedBattleId;
+        return MatchTx.run(dataSource, c -> {
+            // 上限是先数后插，还没插的行锁不住：先锁本人角色行排队，不然两笔并发会一起越过上限
+            PlayerRouteAuthority.lock(c, List.of(authorPlayerId), 3);
+            PuzzleRow saved;
+            if (puzzleId == 0L) {
+                int count;
                 try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT author_player_id,verified_battle_id FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
+                        "SELECT COUNT(*) FROM match_tactical_puzzle WHERE author_player_id=?")) {
+                    ps.setObject(1, PbMysql.uint64(authorPlayerId));
+                    try (ResultSet rs = ps.executeQuery()) {
+                        count = rs.next() ? rs.getInt(1) : 0;
+                    }
+                }
+                if (count >= TacticalPuzzleSpecValidator.MAX_PUZZLES_PER_PLAYER) {
+                    throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleLimitReached_VALUE, "limit reached");
+                }
+                saved = new PuzzleRow(newPuzzleId, authorPlayerId, safeName,
+                        TacticalPuzzleSpecValidator.STATE_DRAFT, 1, title, hint, tagMask, specBytes,
+                        0L, 0, 0, 0, 0, 0, nowMs, 0L, nowMs);
+                try (PreparedStatement ps = c.prepareStatement(
+                        "INSERT INTO match_tactical_puzzle(" + SELECT_COLS
+                                + ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                    ps.setObject(1, PbMysql.uint64(saved.puzzleId()));
+                    ps.setObject(2, PbMysql.uint64(saved.authorPlayerId()));
+                    ps.setString(3, saved.authorName());
+                    ps.setInt(4, saved.state());
+                    ps.setInt(5, saved.specRevision());
+                    ps.setString(6, saved.title());
+                    ps.setString(7, saved.hintText());
+                    ps.setInt(8, saved.tagMask());
+                    ps.setBytes(9, saved.specPayload());
+                    ps.setObject(10, PbMysql.uint64(0L));
+                    ps.setInt(11, 0);
+                    ps.setInt(12, 0);
+                    ps.setInt(13, 0);
+                    ps.setInt(14, 0);
+                    ps.setInt(15, 0);
+                    ps.setObject(16, PbMysql.uint64(nowMs));
+                    ps.setObject(17, PbMysql.uint64(0L));
+                    ps.setObject(18, PbMysql.uint64(nowMs));
+                    ps.executeUpdate();
+                }
+            } else {
+                PuzzleRow existing;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT " + SELECT_COLS + " FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
                     ps.setObject(1, PbMysql.uint64(puzzleId));
                     try (ResultSet rs = ps.executeQuery()) {
                         if (!rs.next()) {
                             throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
                         }
-                        ownerId = Long.parseUnsignedLong(rs.getString(1));
-                        verifiedBattleId = Long.parseUnsignedLong(rs.getString(2));
+                        existing = readPuzzleRow(rs);
                     }
                 }
-                if (ownerId != authorPlayerId) {
+                if (existing.authorPlayerId() != authorPlayerId) {
                     throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotOwner_VALUE, "not owner");
                 }
-                try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE puzzle_id=?")) {
-                    ps.setObject(1, PbMysql.uint64(puzzleId));
-                    ps.executeUpdate();
-                }
+                int nextRev = existing.specRevision() + 1;
                 try (PreparedStatement ps = c.prepareStatement(
-                        "DELETE FROM match_tactical_puzzle WHERE puzzle_id=? AND author_player_id=?")) {
-                    ps.setObject(1, PbMysql.uint64(puzzleId));
-                    ps.setObject(2, PbMysql.uint64(authorPlayerId));
+                        "UPDATE match_tactical_puzzle SET author_name=?,state=?,spec_revision=?,title=?,hint_text=?,"
+                                + "tag_mask=?,spec_payload=?,verified_battle_id=0,author_best_rounds=0,updated_ms=? "
+                                + "WHERE puzzle_id=?")) {
+                    ps.setString(1, safeName);
+                    ps.setInt(2, TacticalPuzzleSpecValidator.STATE_DRAFT);
+                    ps.setInt(3, nextRev);
+                    ps.setString(4, title);
+                    ps.setString(5, hint);
+                    ps.setInt(6, tagMask);
+                    ps.setBytes(7, specBytes);
+                    ps.setObject(8, PbMysql.uint64(nowMs));
+                    ps.setObject(9, PbMysql.uint64(puzzleId));
                     ps.executeUpdate();
                 }
-                if (verifiedBattleId != 0L) {
-                    releaseBattleReportsInTx(c, Map.of(verifiedBattleId, 1));
+                if (existing.verifiedBattleId() != 0L) {
+                    BattleReportStore.releaseBodies(c, Map.of(existing.verifiedBattleId(), 1));
                 }
-                c.commit();
-            } catch (SQLException | StoreException | RuntimeException e) {
-                rollbackQuietly(c, e);
-                throw e;
+                saved = new PuzzleRow(existing.puzzleId(), existing.authorPlayerId(), safeName,
+                        TacticalPuzzleSpecValidator.STATE_DRAFT, nextRev, title, hint, tagMask, specBytes,
+                        0L, 0, existing.attemptCount(), existing.clearCount(), existing.globalBestRounds(),
+                        existing.likeCount(), existing.createdMs(), existing.publishedMs(), nowMs);
+            }
+            return toSummaryView(saved, null);
+        });
+    }
+
+    /**
+     * 删除本人残局，连同全部闯关记录，并释放标准解录像的引用。热门残局有上万行记录，一个事务删不完：每个事务删一批，最后一个才删残局行。
+     * 到期就停在两批之间，作者再点一次接着删。
+     */
+    public void deletePuzzle(long authorPlayerId, long puzzleId, Deadline deadline) throws SQLException, StoreException {
+        if (authorPlayerId == 0L || puzzleId == 0L) {
+            throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
+        }
+        while (deletePuzzleBatch(authorPlayerId, puzzleId)) {
+            if (deadline.expired()) {
+                throw new SQLException("deleting puzzle " + Long.toUnsignedString(puzzleId) + " ran out of time, records remain");
             }
         }
+    }
+
+    /** 一个事务：删一批闯关记录，删完了就删残局行。回还有没有剩。 */
+    private boolean deletePuzzleBatch(long authorPlayerId, long puzzleId) throws SQLException, StoreException {
+        return MatchTx.run(dataSource, c -> {
+            long ownerId;
+            long verifiedBattleId;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT author_player_id,verified_battle_id FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
+                ps.setObject(1, PbMysql.uint64(puzzleId));
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
+                    }
+                    ownerId = Long.parseUnsignedLong(rs.getString(1));
+                    verifiedBattleId = Long.parseUnsignedLong(rs.getString(2));
+                }
+            }
+            if (ownerId != authorPlayerId) {
+                throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotOwner_VALUE, "not owner");
+            }
+            if (PurgeBatch.full(c, "DELETE FROM match_tactical_puzzle_clear WHERE puzzle_id=?", puzzleId)) {
+                // 没删完先退回草稿：别人看不到、也不能再闯和点赞，不会有人对着只剩一半的记录
+                try (PreparedStatement ps = c.prepareStatement("UPDATE match_tactical_puzzle SET state=? WHERE puzzle_id=?")) {
+                    ps.setInt(1, TacticalPuzzleSpecValidator.STATE_DRAFT);
+                    ps.setObject(2, PbMysql.uint64(puzzleId));
+                    ps.executeUpdate();
+                }
+                return true;
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "DELETE FROM match_tactical_puzzle WHERE puzzle_id=? AND author_player_id=?")) {
+                ps.setObject(1, PbMysql.uint64(puzzleId));
+                ps.setObject(2, PbMysql.uint64(authorPlayerId));
+                ps.executeUpdate();
+            }
+            if (verifiedBattleId != 0L) {
+                BattleReportStore.releaseBodies(c, Map.of(verifiedBattleId, 1));
+            }
+            return false;
+        });
     }
 
     public TacticalPuzzleSummaryView getPuzzle(long viewerId, long puzzleId) throws SQLException, StoreException {
@@ -420,75 +431,66 @@ public final class TacticalPuzzleStore {
         if (playerId == 0L || puzzleId == 0L) {
             throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
         }
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                long authorId;
-                int state;
-                int likeCount;
-                try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT author_player_id,state,like_count FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
-                    ps.setObject(1, PbMysql.uint64(puzzleId));
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (!rs.next()) {
-                            throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
-                        }
-                        authorId = Long.parseUnsignedLong(rs.getString(1));
-                        state = rs.getInt(2);
-                        likeCount = rs.getInt(3);
+        return MatchTx.run(dataSource, c -> {
+            long authorId;
+            int state;
+            int likeCount;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT author_player_id,state,like_count FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
+                ps.setObject(1, PbMysql.uint64(puzzleId));
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotFound_VALUE, "not found");
                     }
+                    authorId = Long.parseUnsignedLong(rs.getString(1));
+                    state = rs.getInt(2);
+                    likeCount = rs.getInt(3);
                 }
-                if (state != TacticalPuzzleSpecValidator.STATE_PUBLISHED) {
-                    throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotPublished_VALUE, "not published");
-                }
-                if (authorId == playerId) {
-                    throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleCannotLikeOwn_VALUE, "cannot like own");
-                }
-                boolean cleared;
-                boolean liked;
-                try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT cleared,liked FROM match_tactical_puzzle_clear WHERE puzzle_id=? AND player_id=? FOR UPDATE")) {
-                    ps.setObject(1, PbMysql.uint64(puzzleId));
-                    ps.setObject(2, PbMysql.uint64(playerId));
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (!rs.next()) {
-                            throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleClearRequiredToLike_VALUE, "not cleared");
-                        }
-                        cleared = rs.getBoolean(1);
-                        liked = rs.getBoolean(2);
-                    }
-                }
-                if (!cleared) {
-                    throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleClearRequiredToLike_VALUE, "not cleared");
-                }
-                if (liked) {
-                    c.commit();
-                    return new LikeResult(likeCount, true);
-                }
-                long nowMs = clockMs.getAsLong();
-                try (PreparedStatement ps = c.prepareStatement(
-                        "UPDATE match_tactical_puzzle_clear SET liked=1,updated_ms=? WHERE puzzle_id=? AND player_id=?")) {
-                    ps.setObject(1, PbMysql.uint64(nowMs));
-                    ps.setObject(2, PbMysql.uint64(puzzleId));
-                    ps.setObject(3, PbMysql.uint64(playerId));
-                    ps.executeUpdate();
-                }
-                int updatedLikes = likeCount + 1;
-                try (PreparedStatement ps = c.prepareStatement(
-                        "UPDATE match_tactical_puzzle SET like_count=?,updated_ms=? WHERE puzzle_id=?")) {
-                    ps.setInt(1, updatedLikes);
-                    ps.setObject(2, PbMysql.uint64(nowMs));
-                    ps.setObject(3, PbMysql.uint64(puzzleId));
-                    ps.executeUpdate();
-                }
-                c.commit();
-                return new LikeResult(updatedLikes, true);
-            } catch (SQLException | StoreException | RuntimeException e) {
-                rollbackQuietly(c, e);
-                throw e;
             }
-        }
+            if (state != TacticalPuzzleSpecValidator.STATE_PUBLISHED) {
+                throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleNotPublished_VALUE, "not published");
+            }
+            if (authorId == playerId) {
+                throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleCannotLikeOwn_VALUE, "cannot like own");
+            }
+            boolean cleared;
+            boolean liked;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT cleared,liked FROM match_tactical_puzzle_clear WHERE puzzle_id=? AND player_id=? FOR UPDATE")) {
+                ps.setObject(1, PbMysql.uint64(puzzleId));
+                ps.setObject(2, PbMysql.uint64(playerId));
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleClearRequiredToLike_VALUE, "not cleared");
+                    }
+                    cleared = rs.getBoolean(1);
+                    liked = rs.getBoolean(2);
+                }
+            }
+            if (!cleared) {
+                throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleClearRequiredToLike_VALUE, "not cleared");
+            }
+            if (liked) {
+                return new LikeResult(likeCount, true);
+            }
+            long nowMs = clockMs.getAsLong();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE match_tactical_puzzle_clear SET liked=1,updated_ms=? WHERE puzzle_id=? AND player_id=?")) {
+                ps.setObject(1, PbMysql.uint64(nowMs));
+                ps.setObject(2, PbMysql.uint64(puzzleId));
+                ps.setObject(3, PbMysql.uint64(playerId));
+                ps.executeUpdate();
+            }
+            int updatedLikes = likeCount + 1;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE match_tactical_puzzle SET like_count=?,updated_ms=? WHERE puzzle_id=?")) {
+                ps.setInt(1, updatedLikes);
+                ps.setObject(2, PbMysql.uint64(nowMs));
+                ps.setObject(3, PbMysql.uint64(puzzleId));
+                ps.executeUpdate();
+            }
+            return new LikeResult(updatedLikes, true);
+        });
     }
 
     public BattleReplayEnvelope getSolutionReplay(long viewerId, long puzzleId) throws SQLException, StoreException {
@@ -567,7 +569,7 @@ public final class TacticalPuzzleStore {
             } catch (InvalidProtocolBufferException e) {
                 throw new SQLException("corrupt tactical puzzle spec " + Long.toUnsignedString(puzzleId), e);
             }
-            if (!TacticalPuzzleSpecValidator.isValidSpec(spec)) {
+            if (!TacticalPuzzleSpecValidator.isValidSpec(spec, presets)) {
                 throw new StoreException(MatchErrorTip.match_error.kMatchPuzzleSpecInvalid_VALUE, "spec invalid");
             }
             return TacticalPuzzleBattleContext.newBuilder()
@@ -671,7 +673,7 @@ public final class TacticalPuzzleStore {
                 ps.executeUpdate();
             }
             if (hasReport && oldVerified != 0L && oldVerified != newVerified) {
-                releaseBattleReportsInTx(c, Map.of(oldVerified, 1));
+                BattleReportStore.releaseBodies(c, Map.of(oldVerified, 1));
             }
             return;
         }
@@ -748,67 +750,51 @@ public final class TacticalPuzzleStore {
         }
     }
 
-    /** 删角收尾清理：删除被删角色创作的全部残局与个人破局记录，并按 battle_id 升序释放标准解录像引用。 */
-    public static void purgeRemovedPlayerInTx(Connection c, long playerId) throws SQLException {
-        List<long[]> owned = new ArrayList<>();
+    /**
+     * 删角收尾：删一批闯关记录，别人在他出的残局上的和他自己的都算。先锁残局行再删它的记录，与落战果、点赞同一锁序；锁住之后没有人能再给它添记录，
+     * 所以全删完的那个事务里可以接着删残局行（{@link #purgePlayerPuzzles}）。
+     *
+     * @return 可能还有剩
+     */
+    public static boolean purgeClears(Connection c, long playerId) throws SQLException {
+        for (long puzzleId : ownedPuzzles(c, playerId).keySet()) {
+            try (PreparedStatement ps = c.prepareStatement("SELECT puzzle_id FROM match_tactical_puzzle WHERE puzzle_id=? FOR UPDATE")) {
+                ps.setObject(1, PbMysql.uint64(puzzleId));
+                ps.executeQuery();
+            }
+            if (PurgeBatch.full(c, "DELETE FROM match_tactical_puzzle_clear WHERE puzzle_id=?", puzzleId)) {
+                return true;
+            }
+        }
+        return PurgeBatch.full(c, "DELETE FROM match_tactical_puzzle_clear WHERE player_id=?", playerId);
+    }
+
+    /** 删角收尾：删他出的全部残局，标准解录像的引用记进 {@code released} 由调用方释放。闯关记录已由 {@link #purgeClears} 删完。 */
+    public static void purgePlayerPuzzles(Connection c, long playerId, Map<Long, Integer> released) throws SQLException {
+        for (Map.Entry<Long, Long> owned : ownedPuzzles(c, playerId).entrySet()) {
+            try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle WHERE puzzle_id=? AND author_player_id=?")) {
+                ps.setObject(1, PbMysql.uint64(owned.getKey()));
+                ps.setObject(2, PbMysql.uint64(playerId));
+                if (ps.executeUpdate() == 1 && owned.getValue() != 0L) {
+                    released.merge(owned.getValue(), 1, Integer::sum);
+                }
+            }
+        }
+    }
+
+    /** 他出的残局：题号 → 标准解录像的对局号（0 = 没有），按题号升序。每人最多 {@link TacticalPuzzleSpecValidator#MAX_PUZZLES_PER_PLAYER} 道。 */
+    private static Map<Long, Long> ownedPuzzles(Connection c, long playerId) throws SQLException {
+        Map<Long, Long> owned = new LinkedHashMap<>();
         try (PreparedStatement ps = c.prepareStatement(
                 "SELECT puzzle_id,verified_battle_id FROM match_tactical_puzzle WHERE author_player_id=? ORDER BY puzzle_id")) {
             ps.setObject(1, PbMysql.uint64(playerId));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    owned.add(new long[]{
-                            Long.parseUnsignedLong(rs.getString(1)),
-                            Long.parseUnsignedLong(rs.getString(2))
-                    });
+                    owned.put(Long.parseUnsignedLong(rs.getString(1)), Long.parseUnsignedLong(rs.getString(2)));
                 }
             }
         }
-        Map<Long, Integer> released = new TreeMap<>(Long::compareUnsigned);
-        for (long[] pair : owned) {
-            try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE puzzle_id=?")) {
-                ps.setObject(1, PbMysql.uint64(pair[0]));
-                ps.executeUpdate();
-            }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "DELETE FROM match_tactical_puzzle WHERE puzzle_id=? AND author_player_id=?")) {
-                ps.setObject(1, PbMysql.uint64(pair[0]));
-                ps.setObject(2, PbMysql.uint64(playerId));
-                if (ps.executeUpdate() == 1 && pair[1] != 0L) {
-                    released.merge(pair[1], 1, Integer::sum);
-                }
-            }
-        }
-        try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE player_id=?")) {
-            ps.setObject(1, PbMysql.uint64(playerId));
-            ps.executeUpdate();
-        }
-        releaseBattleReportsInTx(c, released);
-    }
-
-    private static void releaseBattleReportsInTx(Connection c, Map<Long, Integer> released) throws SQLException {
-        if (released == null || released.isEmpty()) {
-            return;
-        }
-        List<Long> ids = new ArrayList<>(released.keySet());
-        ids.sort(Long::compareUnsigned);
-        for (long battleId : ids) {
-            int dec = released.getOrDefault(battleId, 0);
-            if (dec <= 0) {
-                continue;
-            }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "UPDATE match_battle_report SET ref_count=CASE WHEN ref_count>? THEN ref_count-? ELSE 0 END WHERE battle_id=?")) {
-                ps.setInt(1, dec);
-                ps.setInt(2, dec);
-                ps.setObject(3, PbMysql.uint64(battleId));
-                ps.executeUpdate();
-            }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "DELETE FROM match_battle_report WHERE battle_id=? AND ref_count=0")) {
-                ps.setObject(1, PbMysql.uint64(battleId));
-                ps.executeUpdate();
-            }
-        }
+        return owned;
     }
 
     private static ClearRow readClearRow(Connection c, long puzzleId, long playerId) throws SQLException {
@@ -868,66 +854,12 @@ public final class TacticalPuzzleStore {
                 }
             }
         }
-        TacticalPuzzleSpecValidator.HonorInfo honor =
-                TacticalPuzzleSpecValidator.deriveHonor(published, cleared, likesReceived);
         return TacticalPuzzleProfileView.newBuilder()
                 .setPublishedCount(published)
                 .setDraftCount(drafts)
                 .setTotalClearedCount(cleared)
                 .setTotalLikesReceived(likesReceived)
-                .setHonorTier(honor.tier())
+                .setHonorTier(TacticalPuzzleSpecValidator.deriveHonorTier(published, cleared, likesReceived))
                 .build();
-    }
-
-    /**
-     * 账号注销删角同事务清理该玩家自创残局与挑战记录（对齐 Go {@code purgeTacticalPuzzlesTx}）：
-     * 删除本人创作的 UGC 残局正文、关联解题记录以及本人对他人残局的解题记录，并将已验证录像的引用扣减登记至 {@code released}。
-     */
-    public static void purgePlayerPuzzles(Connection c, long playerId, Map<Long, Integer> released) throws SQLException {
-        List<long[]> owned = new ArrayList<>();
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT puzzle_id,verified_battle_id FROM match_tactical_puzzle WHERE author_player_id=? ORDER BY puzzle_id")) {
-            ps.setObject(1, PbMysql.uint64(playerId));
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    owned.add(new long[] {
-                            Long.parseUnsignedLong(rs.getString(1)),
-                            Long.parseUnsignedLong(rs.getString(2))
-                    });
-                }
-            }
-        } catch (SQLException e) {
-            String s = e.getSQLState();
-            if ("42S02".equals(s) || "42102".equals(s)) {
-                return;
-            }
-            throw e;
-        }
-        for (long[] item : owned) {
-            try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE puzzle_id=?")) {
-                ps.setObject(1, PbMysql.uint64(item[0]));
-                ps.executeUpdate();
-            }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "DELETE FROM match_tactical_puzzle WHERE puzzle_id=? AND author_player_id=?")) {
-                ps.setObject(1, PbMysql.uint64(item[0]));
-                ps.setObject(2, PbMysql.uint64(playerId));
-                if (ps.executeUpdate() == 1 && item[1] != 0L && released != null) {
-                    released.merge(item[1], 1, Integer::sum);
-                }
-            }
-        }
-        try (PreparedStatement ps = c.prepareStatement("DELETE FROM match_tactical_puzzle_clear WHERE player_id=?")) {
-            ps.setObject(1, PbMysql.uint64(playerId));
-            ps.executeUpdate();
-        }
-    }
-
-    private static void rollbackQuietly(Connection c, Throwable primary) {
-        try {
-            c.rollback();
-        } catch (SQLException suppressed) {
-            primary.addSuppressed(suppressed);
-        }
     }
 }

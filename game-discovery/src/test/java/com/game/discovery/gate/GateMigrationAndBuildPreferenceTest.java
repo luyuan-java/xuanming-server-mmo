@@ -4,12 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.api.proto.GateNodeInfo;
 import com.game.discovery.BuildGenerationSelector;
-import com.game.discovery.world.WorldLeaderLock;
-import java.time.Duration;
+
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
-/** 覆盖排空迁移目标筛选（不回落、新一代构建优先、余量估算）及选主重试间隔解耦。 */
+/** 覆盖排空迁移目标筛选（不回落、新一代构建优先、余量估算）。 */
 class GateMigrationAndBuildPreferenceTest {
 
     private static GateNodeInfo gate(int nodeId, boolean draining, int players, int max, String buildId) {
@@ -55,14 +54,5 @@ class GateMigrationAndBuildPreferenceTest {
         // 排空余量估算（90% 水位 900 - 已连）
         assertThat(GatePicker.remainingMigrationHeadroom(1, 1, List.of(g1, g2, g3, g4)))
                 .isEqualTo((900 - 100) + (900 - 150));
-    }
-
-    @Test
-    void 选主重试间隔与TTL脱钩且分线目录TTL同源推导() {
-        assertThat(WorldLeaderLock.DEFAULT_RETRY_INTERVAL).isEqualTo(Duration.ofSeconds(2));
-        assertThat(WorldLeaderLock.deriveChannelDirectoryTtl(Duration.ofSeconds(2), Duration.ofSeconds(2)))
-                .isEqualTo(Duration.ofSeconds(15));
-        assertThat(WorldLeaderLock.deriveChannelDirectoryTtl(Duration.ofSeconds(5), Duration.ofSeconds(4)))
-                .isEqualTo(Duration.ofSeconds(22));
     }
 }

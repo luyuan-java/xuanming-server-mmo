@@ -36,14 +36,13 @@ class PveTeamSizeChecksTest {
         assertThatThrownBy(() -> PveTeamSizeChecks.request(7, 2, UUID.randomUUID().toString(), "")).isInstanceOf(IllegalArgumentException.class);
     }
 
-    @Test void 超限拒绝同时核错误码文案与无票_非法UUID或依赖失败不能冒充通过() {
+    @Test void 超限拒绝同时核错误码无文字与无票_非法UUID或依赖失败不能冒充通过() {
         var rejected = JoinQueueResponse.newBuilder().setErrorCode(BattleSmokeChecks.TIP_MODE_NOT_OPEN)
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(BattleSmokeChecks.TIP_MODE_NOT_OPEN)
-                        .addParameters(PveTeamSizeChecks.OVER_LIMIT_TEXT)).build();
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(BattleSmokeChecks.TIP_MODE_NOT_OPEN)).build();
         assertThat(PveTeamSizeChecks.overLimitProblem(rejected)).isEmpty();
         for (var invalid : List.of(rejected.toBuilder().clearErrorCode().build(), rejected.toBuilder().setQueueTicket("ticket").build(),
                 rejected.toBuilder().setErrorMessage(rejected.getErrorMessage().toBuilder().setId(1005)).build(),
-                rejected.toBuilder().setErrorMessage(rejected.getErrorMessage().toBuilder().clearParameters()).build()))
+                rejected.toBuilder().setErrorMessage(rejected.getErrorMessage().toBuilder().addParameters("该副本不支持这个队伍人数")).build()))
             assertThat(PveTeamSizeChecks.overLimitProblem(invalid)).isNotEmpty();
     }
 

@@ -16,6 +16,8 @@ import com.game.proto.WorldMapOverview;
 import com.game.scene.world.PlayerChannels;
 import com.game.player.store.OwnerState;
 import com.game.player.store.PlayerStore;
+import com.game.player.store.PlayerStore.HandOffMode;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.storage.StoragePlayerRepository;
 import com.game.scene.world.PlayerRepository;
@@ -160,7 +162,7 @@ class SharedPlayerChannelsTest {
             ExecutorService storage = mock(ExecutorService.class);
             doAnswer(inv -> { storageTasks.add(inv.getArgument(0)); return null; }).when(storage).execute(any());
             repository = new StoragePlayerRepository(store, storage, logic::add, SceneMetrics.noop());
-            when(store.handOffOwnership(any(), any(), anyLong(), anyLong(), any()))
+            when(store.handOffOwnership(any(), any(), any(), anyLong(), anyLong(), any(), any()))
                     .thenReturn(new PlayerStore.HandOffResult.HandedOff(10));
             when(store.releaseOwnership(99, 10)).thenReturn(true);
         }
@@ -192,7 +194,7 @@ class SharedPlayerChannelsTest {
                     continuation.run();
                 });
             } else {
-                repository.handOff(new PlayerSave(99, 9, 1, 1, Vec3.ORIGIN), outcome -> {
+                repository.handOff(new PlayerSave(99, 9, 1, 1, Vec3.ORIGIN), SaveAudit.NONE, HandOffMode.HOLD, outcome -> {
                     assertThat(outcome).isEqualTo(new PlayerRepository.HandOffOutcome.HandedOff(10));
                     continuation.run();
                 });

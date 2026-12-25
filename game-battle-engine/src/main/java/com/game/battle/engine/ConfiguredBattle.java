@@ -6,6 +6,7 @@ import static com.game.proto.eBattleHitKind.*;
 
 import com.game.common.combat.CombatDamageRules;
 import com.game.common.math.Unsigned;
+import com.game.localization.ServerTextIds;
 import com.game.proto.*;
 import com.game.table.BuffTable;
 import com.game.table.SkillTable;
@@ -29,12 +30,7 @@ final class ConfiguredBattle {
         effects = new ConfiguredEffects(this);
     }
 
-    boolean activeFor(BattleUnit source, BattleUnit target) {
-        return hasEffects(source) || hasEffects(target) || source.state().hasEquipmentEffects()
-                || target.state().hasEquipmentEffects() || source.state().hasPetCultivation();
-    }
-
-    /** 装备反震在存在配置态效果时接入配置管线，确保无敌、护盾、土灵脉与唤醒沉睡一致生效（对齐 C++ TryReflectDamage）。 */
+    /** 普攻反震：弹回的是已经结算完的实扣值，不再过减伤公式、不掷必杀，但照样过无敌、护盾与灵脉（C++ {@code TryReflectDamage}）。 */
     void reflectDamage(BattleUnit defender, BattleUnit attacker, long reflected) {
         impact.damage(defender, attacker, Unsigned.toDouble(reflected), CombatDamageRules.PHYSICAL_DAMAGE,
                 new Hit(0, 1, REFLECTED, attacker.actorId()), BATTLE_HIT_REFLECT);
@@ -48,6 +44,11 @@ final class ConfiguredBattle {
         int mask = actor.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_PET ? 2 : 1;
         return row.getBattleModel() == 1 && (row.getCasterMask() & mask) != 0
                 && Integer.compareUnsigned(actor.getLevel(), row.getUnlockLevel()) >= 0;
+    }
+
+    /** 本单位此刻按几级施放这个技能；主体或等级不合的按 0 级。 */
+    static int configuredRank(BattleUnit actor, SkillTable row) {
+        return subject(actor.state(), row) ? actor.state().getSkillRanksOrDefault(row.getId(), 0) : 0;
     }
 
     boolean targetAllowed(BattleUnit actor, BattleUnit target, SkillTable skill) {
@@ -162,10 +163,13 @@ final class ConfiguredBattle {
                 SkillTable skill = skill(entry.getSourceSkillId());
                 sources.addSourcesBuilder().setKind(listener(entry) ? 2 : 3).setEffectKind(stat == OUT_SHIELD ? 2 : 1)
                         .setBuffInstanceId(entry.getBuffId()).setSkillTableId(entry.getSourceSkillId())
-                        .setName(skill == null ? "状态 #" + entry.getBuffTableId() : skill.getName())
+                        .setName(skill == null
+                                ? ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_STATUS_FALLBACK_NAME_FMT, Integer.toUnsignedString(entry.getBuffTableId()))
+                                : ServerTextIds.encodeTable("Skill", entry.getSourceSkillId(), "name"))
                         .setRawBonusBps(value * 10000).setRemainRounds(entry.getRemainRounds())
                         .setInfinite(effect.getInfiniteDuration() != 0)
-                        .setReason(available ? "同类更强修正优先生效" : "要求来源仍存活，当前未生效");
+                        .setReason(ServerTextIds.encode(available ? ServerTextIds.SERVER_BATTLE_MODIFIER_STRONGER_OVERRIDE
+                                : ServerTextIds.SERVER_BATTLE_MODIFIER_REQUIRE_LIVING_CASTER));
             }
             if (available && value > gain) { gain = value; bestGain = index; }
             if (available && value < loss) { loss = value; bestLoss = index; }
@@ -183,33 +187,40 @@ final class ConfiguredBattle {
         return modifier(actor, FORBID_MAGIC) > 0.0;
     }
 
-    int check(BattleUnit actor, BattleAction action, SkillTable skill) {
-        if (ctx.isSkillBanned(skill.getId())) return ActionChecks.SKILL_BANNED_IN_BATTLE;
-        if (!subject(actor.state(), skill) || actor.state().getSkillRanksOrDefault(skill.getId(), 0) == 0
-                || skill.getAbilityKind() != 1 || hasState(actor, SEAL_ACTIVE)
-                || ((skill.getActionTags() & 1) != 0 && (hasState(actor, SEAL_PHYSICAL) || isPhysicalForbidden(actor)))
-                || ((skill.getActionTags() & 2) != 0 && (hasState(actor, SEAL_MAGIC) || isMagicForbidden(actor)))) return ActionChecks.SKILL_CANNOT_CAST_IN_STATE;
-        if (actor.state().getChargingSkillId() != 0) {
-            for (int effectId : skill.getEffectList()) {
-                BuffTable effect = row(effectId);
-                if (effect != null && effect.getBattleOp() == PREPARE_CAST) {
-                    return ActionChecks.SKILL_CANNOT_CAST_IN_STATE;
-                }
-            }
+    /** 被封物，或身上有「禁物理」修正：物攻技能与普攻都出不了手。 */
+    boolean isPhysicalSealed(BattleUnit actor) {
+        return hasState(actor, SEAL_PHYSICAL) || isPhysicalForbidden(actor);
+    }
+
+    /** 被封法，或身上有「禁法术」修正。 */
+    boolean isMagicSealed(BattleUnit actor) {
+        return hasState(actor, SEAL_MAGIC) || isMagicForbidden(actor);
+    }
+
+    /** 带行动控制（封灵、封法、封物、混乱、昏睡、冰冻）的技能：对人战限目标数、共用冷却都只认它。 */
+    boolean carriesActionControl(SkillTable skill) {
+        for (int effectId : skill.getEffectList()) {
+            BuffTable effect = row(effectId);
+            if (effect != null && effect.getBattleOp() == CONTROL && effect.getStateKind() >= SEAL_ACTIVE
+                    && effect.getStateKind() <= FREEZE) return true;
         }
-        if (actor.state().getSkillCooldownRoundsOrDefault(skill.getId(), 0) != 0) return ActionChecks.SKILL_COOLDOWN_NOT_READY;
-        if ((skill.getMaxBattleUses() != 0 && Integer.compareUnsigned(actor.state().getAbilityUseCountsOrDefault(skill.getId(), 0),
-                skill.getMaxBattleUses()) >= 0) || (skill.getHealthCostMode() == 1 && Long.compareUnsigned(actor.health(), 1) <= 0)
-                || Long.compareUnsigned(equipment.manaCost(actor, skill), actor.mana()) > 0) return ActionChecks.SKILL_CANNOT_CAST_IN_STATE;
-        if (action.getTargetId() != 0) {
-            BattleUnit target = ctx.findActor(action.getTargetId());
-            return target != null && targetAllowed(actor, target, skill) ? ActionChecks.SUCCESS : ActionChecks.SKILL_INVALID_TARGET;
+        return false;
+    }
+
+    /** 对人战行动控制的目标上限：每侧都有 3 名及以上玩家时 2 个，否则 1 个；按开局人数算，倒下的也算在内。 */
+    private int pvpActionControlTargetCap() {
+        int[] playersPerSide = new int[2];
+        for (BattleUnit unit : ctx.units()) {
+            if (unit.isPlayer() && Integer.compareUnsigned(unit.teamIndex(), playersPerSide.length) < 0) playersPerSide[unit.teamIndex()]++;
         }
-        return ctx.units().stream().anyMatch(t -> targetAllowed(actor,t,skill)) ? ActionChecks.SUCCESS : ActionChecks.SKILL_INVALID_TARGET;
+        return Math.min(playersPerSide[0], playersPerSide[1]) >= BattleConstants.PVP_TEAM_ACTION_CONTROL_MIN_PLAYERS_PER_SIDE
+                ? BattleConstants.PVP_TEAM_ACTION_CONTROL_TARGET_CAP : BattleConstants.PVP_ACTION_CONTROL_TARGET_CAP;
     }
 
     List<BattleUnit> targets(BattleUnit actor, SkillTable skill, long primary) {
-        int limit = skill.getTargetTeam() == 3 ? 1 : Math.max(1, actor.isPet() ? skill.getPetMaxTargets() : skill.getMaxTargets());
+        int tableLimit = Math.max(1, actor.isPet() ? skill.getPetMaxTargets() : skill.getMaxTargets());
+        int limit = skill.getTargetTeam() == 3 ? 1
+                : !ctx.isPve() && carriesActionControl(skill) ? Math.min(tableLimit, pvpActionControlTargetCap()) : tableLimit;
         List<BattleUnit> chosen = new ArrayList<>(), candidates = new ArrayList<>();
         for (BattleUnit target : ctx.units()) {
             if (targetAllowed(actor, target, skill)) (target.actorId() == primary ? chosen : candidates).add(target);
@@ -303,9 +314,11 @@ final class ConfiguredBattle {
     }
 
     void cast(BattleUnit actor, SkillTable skill, long selected, int origin, double scale, int rankOverride) {
-        List<BattleUnit> targets = origin == CONFUSED ? List.of(ctx.findActor(selected)) : targets(actor, skill, selected);
+        List<BattleUnit> targets = targets(actor, skill, selected);
+        // 混乱照样先按规则选一遍再改打队友：随机数消费与 C++ 一致。
+        if (origin == CONFUSED) targets = List.of(ctx.findActor(selected));
         if (targets.isEmpty()) return;
-        int rank = rankOverride > 0 ? rankOverride : actor.state().getSkillRanksOrDefault(skill.getId(), 0);
+        int rank = rankOverride > 0 ? rankOverride : configuredRank(actor, skill);
         Hit cast = new Hit(skill.getId(), origin == MIRRORED ? Math.max(1,rank) : rank, origin, targets.getFirst().actorId());
         cast.scale = scale;
         int subjectMaxTargets = actor.isPet()
@@ -321,21 +334,13 @@ final class ConfiguredBattle {
         cast.isMultiTargetSkill = (actor.isPet() ? skill.getPetMaxTargets() : skill.getMaxTargets()) > 1;
         ctx.events().append(BATTLE_EVENT_SKILL, actor.actorId(), cast.primary).setSkillTableId(skill.getId())
                 .setHitKind(origin == MIRRORED ? BATTLE_HIT_MIRROR : BATTLE_HIT_NORMAL);
+        if (origin == DIRECT && actor.isPlayer() && skill.getSeasonId() != 0) {
+            ctx.encounter.markAntiControlOrSeasonSkill(actor.actorId());
+            ctx.encounter.markSeasonSkillCast(actor.actorId());
+        }
         if (origin == DIRECT || origin == CONFUSED) {
-            if (actor.isPlayer() && skill.getSeasonId() != 0) {
-                ctx.encounter.markAntiControlOrSeasonSkill(actor.actorId());
-                if (origin == DIRECT) {
-                    ctx.encounter.markSeasonSkillCast(actor.actorId());
-                }
-            }
             boolean consumeBreathResonance = equipment.defendManaDiscountResonancePct(actor, skill.getId()) > 0;
-            cast.paidMana = equipment.manaCost(actor, skill);
-            if (cast.paidMana != 0) {
-                actor.setMana(actor.mana() - cast.paidMana);
-                ctx.events().append(BATTLE_EVENT_MANA, actor.actorId(), actor.actorId()).setSkillTableId(skill.getId())
-                        .setValue(cast.paidMana).setManaDelta(EventLog.signedManaDelta(cast.paidMana, false))
-                        .setTargetHealthAfter(actor.health()).setTargetManaAfter(actor.mana());
-            }
+            cast.paidMana = equipment.consumeMana(actor, skill);
             if (consumeBreathResonance) {
                 var rt = ctx.seasonSealRuntime(actor.actorId());
                 rt.defendResonanceReadyRound = 0;
@@ -347,8 +352,19 @@ final class ConfiguredBattle {
                             SeasonRules.RESONANCE_EVENT_BREATH_HALF_MANA, saved);
                 }
             }
-            int effectiveCd = ctx.effectiveCooldownRounds(skill.getCooldownRounds());
-            if (effectiveCd > 0) actor.state().putSkillCooldownRounds(skill.getId(), effectiveCd);
+            int effectiveCd = ctx.realm.cooldownRounds(actor, ctx.effectiveConfiguredCooldownRounds(skill));
+            if (effectiveCd > 0) {
+                actor.state().putSkillCooldownRounds(skill.getId(), effectiveCd);
+                // 对人战行动控制共用冷却：自己其余带行动控制的技能一起进入同样的冷却。
+                if (!ctx.isPve() && carriesActionControl(skill)) {
+                    for (int otherId : actor.state().getSkillTableIdsList()) {
+                        SkillTable other = skill(otherId);
+                        if (otherId == skill.getId() || other == null || !carriesActionControl(other)) continue;
+                        actor.state().putSkillCooldownRounds(otherId,
+                                Math.max(actor.state().getSkillCooldownRoundsOrDefault(otherId, 0), effectiveCd));
+                    }
+                }
+            }
             actor.state().putAbilityUseCounts(skill.getId(), actor.state().getAbilityUseCountsOrDefault(skill.getId(), 0) + 1);
             if (skill.getHealthCostMode() != 0) {
                 long after = skill.getHealthCostMode() == 1 ? 1 : 0;
@@ -357,6 +373,7 @@ final class ConfiguredBattle {
                 ctx.events().append(BATTLE_EVENT_DAMAGE, actor.actorId(), actor.actorId()).setSkillTableId(skill.getId())
                         .setValue(cast.paidHealth).setDamageOrigin(COST).setTargetHealthAfter(after);
                 if (after == 0) ctx.handleDeath(actor, actor.actorId());
+                ctx.realm.grantClutchShield(actor);
             }
         }
         int effectsBegin = ctx.events().eventCount();
@@ -397,7 +414,6 @@ final class ConfiguredBattle {
             if (target.fled()) continue;
             ctx.events().setHitIndex(i);
             Hit hit = cast.derived(origin);
-            hit.primaryFocusBonus = cast.primaryFocusBonus;
             final int targetOrdinal = i;
             var eligible = skill.getEffectList().stream().map(this::row)
                     .filter(r -> r != null
@@ -439,25 +455,31 @@ final class ConfiguredBattle {
             }
         }
         ctx.events().setHitIndex(0);
-        boolean hitDirectly = false;
-        boolean landedDirectStrike = false;
-        for (int idx = effectsBegin; idx < ctx.events().eventCount(); idx++) {
-            BattleEventItem ev = ctx.events().eventAt(idx);
-            if (ev.getEventType() == BATTLE_EVENT_DAMAGE && ev.getSourceId() == actor.actorId()
-                    && ev.getSkillTableId() == skill.getId() && ev.getDamageOrigin() == DIRECT) {
-                if (ev.getValue() != 0L) hitDirectly = true;
-                if (ev.getValue() != 0L || ev.getAbsorbed() != 0L) landedDirectStrike = true;
-            }
+        if (origin == DIRECT) finishActiveSkillCast(actor, skill.getDamageType(), effectsBegin, castSupportEffect, cast);
+    }
+
+    /** 一次出手的直接伤害：有没有真掉血、有没有打出去（整段被护盾接住也算打出去，闪避 / 未命中不算）。 */
+    record DirectStrike(boolean dealtHealthDamage, boolean landed) { }
+
+    DirectStrike inspectDirectStrike(int eventsBegin, long sourceId, int skillId) {
+        boolean dealtHealthDamage = false, landed = false;
+        for (int i = eventsBegin; i < ctx.events().eventCount(); i++) {
+            BattleEventItem event = ctx.events().eventAt(i);
+            if (event.getEventType() != BATTLE_EVENT_DAMAGE || event.getSourceId() != sourceId
+                    || event.getSkillTableId() != skillId || event.getDamageOrigin() != DIRECT) continue;
+            dealtHealthDamage |= event.getValue() != 0;
+            landed |= event.getValue() != 0 || event.getAbsorbed() != 0;
         }
-        if (origin == DIRECT && landedDirectStrike && actor.isActive()) {
-            consumeOneShotAttackModifiers(actor, skill.getDamageType());
-        }
-        if (origin == DIRECT && hitDirectly && actor.isActive()) {
-            trigger(actor, targets.getFirst(), AFTER_SKILL, skill.getDamageType(), cast);
-        }
-        if (origin == DIRECT && castSupportEffect && actor.isActive()) {
-            trigger(actor, actor, AFTER_SUPPORT_CAST, 0, cast);
-        }
+        return new DirectStrike(dealtHealthDamage, landed);
+    }
+
+    /** 主动技能的出手收尾，公共技能、蓄力释放与职业技能共用：花掉「下一次攻击」印记 → 技能掉血后 → 施放治疗 / 护盾后。 */
+    void finishActiveSkillCast(BattleUnit actor, int damageType, int eventsBegin, boolean castSupportEffect, Hit cast) {
+        DirectStrike strike = inspectDirectStrike(eventsBegin, actor.actorId(), cast.skill);
+        if (strike.landed() && actor.isActive()) consumeOneShotAttackModifiers(actor, damageType);
+        BattleUnit primary = ctx.findActor(cast.primary);
+        if (strike.dealtHealthDamage() && actor.isActive() && primary != null) trigger(actor, primary, AFTER_SKILL, damageType, cast);
+        if (castSupportEffect && actor.isActive()) trigger(actor, actor, AFTER_SUPPORT_CAST, 0, cast);
     }
 
     Optional<BattleAction> auto(BattleUnit actor, ActionChecks checks) {
@@ -489,32 +511,43 @@ final class ConfiguredBattle {
 
     boolean control(BattleUnit actor, BattleAction action, ActionChecks checks) {
         if (hasState(actor, FREEZE) || hasState(actor, SLEEP)) return true;
-        if (!hasState(actor, CONFUSION)) return action.getActionType() == eBattleActionType.BATTLE_ACTION_ATTACK
-                && (hasState(actor, SEAL_PHYSICAL) || isPhysicalForbidden(actor));
+        if (!hasState(actor, CONFUSION)) return action.getActionType() == eBattleActionType.BATTLE_ACTION_ATTACK && isPhysicalSealed(actor);
         var allies = ctx.units().stream().filter(t -> t != actor && t.teamIndex() == actor.teamIndex() && t.isActive()).toList();
         if (!allies.isEmpty()) {
             var ally = allies.get(allies.size() == 1 ? 0 : (int)ctx.rng().randIndex(allies.size()));
             for (int id : actor.state().getSkillTableIdsList()) {
                 SkillTable skill = skill(id);
                 if (skill != null && skill.getBattleModel() == 1 && (skill.getActionTags() & 3) != 0
-                        && !((skill.getActionTags() & 1) != 0 && (hasState(actor, SEAL_PHYSICAL) || isPhysicalForbidden(actor)))
-                        && !((skill.getActionTags() & 2) != 0 && (hasState(actor, SEAL_MAGIC) || isMagicForbidden(actor)))
-                        && checks.checkActionPrerequisites(actor, action(id, 0)) == ActionChecks.SUCCESS) {
+                        && checks.checkSkillCastable(actor, skill).castable()
+                        && checks.validateSkillCastTarget(actor, skill, 0) == ActionChecks.SUCCESS) {
                     cast(actor,skill,ally.actorId(), CONFUSED, 1);
                     return true;
                 }
             }
-            if (!hasState(actor,SEAL_PHYSICAL) && !isPhysicalForbidden(actor)) {
+            if (!isPhysicalSealed(actor)) {
                 ctx.events().append(BATTLE_EVENT_ATTACK,actor.actorId(),ally.actorId());
                 Hit hit = new Hit(0,1,CONFUSED,0);
                 impact.weaponHit(actor,ally,CombatDamageRules.PHYSICAL_DAMAGE,1,hit,BATTLE_HIT_NORMAL);
                 return true;
             }
         }
-        actor.setDefending(true);
-        ctx.events().append(BATTLE_EVENT_DEFEND,actor.actorId(),actor.actorId());
-        equipment.defend(actor);
+        executeDefend(actor);
         return true;
+    }
+
+    /**
+     * 防御姿态（{@code ExecuteDefend}；规格 §3.8）：<strong>执行这一刻</strong>才置防御位，一直保持到回合末 tick 之后；
+     * 速度更快的敌人在此之前打出的伤害不减半，回合末毒 / 灼烧会减半。DEFEND 事件 source = target = 自己。
+     * 防御类法宝只在玩家自己点防御时生效，由调用方另行处理。
+     */
+    void executeDefend(BattleUnit actor) {
+        actor.setDefending(true);
+        var ev = ctx.events().append(BATTLE_EVENT_DEFEND, actor.actorId(), actor.actorId());
+        int manaRegenBps = SeasonRules.defendBonusManaRegenBps(ctx.activeSeasonWeeklyAffixId());
+        if (manaRegenBps > 0 && Long.compareUnsigned(actor.mana(), actor.maxMana()) < 0) {
+            long raw = Long.divideUnsigned(actor.maxMana() * Integer.toUnsignedLong(manaRegenBps), 10000L);
+            ev.setValue(actor.restoreMana(ctx.realm.manaRegen(actor, raw == 0 ? 1L : raw)));
+        }
     }
 
     static boolean matches(BuffTable row, int type) {
@@ -550,7 +583,8 @@ final class ConfiguredBattle {
             owner.state().getBuffsBuilder(index).setLastTriggerRound(ctx.roundIndex()).setTriggerCount(count + 1);
             Hit child = hit.derived(hit.origin);
             child.skill = saved.getSourceSkillId();
-            child.rank = owner.state().getSkillRanksOrDefault(child.skill, 1);
+            SkillTable sourceSkill = skill(child.skill);
+            child.rank = sourceSkill == null ? 1 : configuredRank(owner, sourceSkill);
             switch (row.getBattleOp()) {
                 case MIRROR -> {
                     if (!other.isActive() || hasState(owner, FREEZE) || hasState(owner, SLEEP)) break;
@@ -568,7 +602,7 @@ final class ConfiguredBattle {
                     var chosen = new ArrayList<>(List.of(other));
                     var candidates = new ArrayList<>(ctx.units().stream().filter(t -> t != other && t.teamIndex() != owner.teamIndex() && t.isActive()).toList());
                     fillTargets(chosen,candidates, owner.isPet() ? row.getPetTargetCount() : row.getTargetCount());
-                    for (var target : chosen) impact.weaponHit(owner,target,row.getDamageFilter() == 2 ? CombatDamageRules.MAGIC_DAMAGE : CombatDamageRules.PHYSICAL_DAMAGE,
+                    for (var target : chosen) if (target.isActive()) impact.weaponHit(owner,target,row.getDamageFilter() == 2 ? CombatDamageRules.MAGIC_DAMAGE : CombatDamageRules.PHYSICAL_DAMAGE,
                             row.getRatio() > 0 ? row.getRatio() : 1,child.derived(PURSUED),BATTLE_HIT_PURSUIT);
                 }
                 case CONDITIONAL_HEAL -> impact.heal(owner, owner,effects.value(owner,owner,row,child),child,false,false);
@@ -705,15 +739,14 @@ final class ConfiguredBattle {
         BuffTable prepareRow = row(saved);
         SkillTable skillRow = skill(saved.getSourceSkillId());
         boolean blocked = prepareRow == null || skillRow == null
-                || ctx.isSkillBanned(skillRow.getId())
                 || ctx.actorHasBuffOfType(actor, BattleConstants.BUFF_TYPE_STUN)
                 || ctx.actorHasBuffOfType(actor, BattleConstants.BUFF_TYPE_FREEZE)
                 || hasState(actor, FREEZE)
                 || hasState(actor, SLEEP)
                 || hasState(actor, CONFUSION)
                 || hasState(actor, SEAL_ACTIVE)
-                || ((skillRow.getActionTags() & 1) != 0 && (hasState(actor, SEAL_PHYSICAL) || isPhysicalForbidden(actor)))
-                || ((skillRow.getActionTags() & 2) != 0 && (hasState(actor, SEAL_MAGIC) || isMagicForbidden(actor)));
+                || ((skillRow.getActionTags() & 1) != 0 && isPhysicalSealed(actor))
+                || ((skillRow.getActionTags() & 2) != 0 && isMagicSealed(actor));
 
         // 无论释放或被打断，蓄力状态均在本回合窗口消耗清除（打断不退蓝、不退冷却）。
         remove(actor, saved.getBuffId());
@@ -726,7 +759,7 @@ final class ConfiguredBattle {
             return true;
         }
 
-        int rank = Math.max(1, actor.state().getSkillRanksOrDefault(skillRow.getId(), 1));
+        int rank = Math.max(1, configuredRank(actor, skillRow));
         Hit cast = new Hit(skillRow.getId(), rank, DIRECT, chosen.getFirst().actorId());
         cast.isPreparedCast = true;
         int subjectMaxTargets = actor.isPet()
@@ -751,7 +784,6 @@ final class ConfiguredBattle {
             if (target.fled()) continue;
             ctx.events().setHitIndex(i);
             Hit targetHit = cast.derived(DIRECT);
-            targetHit.primaryFocusBonus = cast.primaryFocusBonus;
             for (int childBuffId : payloadBuffs) {
                 effects.apply(actor, target, childBuffId, targetHit, 1);
                 BuffTable def = row(childBuffId);
@@ -761,21 +793,7 @@ final class ConfiguredBattle {
             }
         }
         ctx.events().setHitIndex(0);
-
-        boolean hitDirectly = false;
-        for (int idx = effectsBegin; idx < ctx.events().eventCount(); idx++) {
-            BattleEventItem ev = ctx.events().eventAt(idx);
-            if (ev.getEventType() == BATTLE_EVENT_DAMAGE && ev.getSourceId() == actor.actorId()
-                    && ev.getSkillTableId() == skillRow.getId()
-                    && ev.getValue() != 0L && ev.getDamageOrigin() == DIRECT) {
-                hitDirectly = true;
-                break;
-            }
-        }
-        if (hitDirectly && actor.isActive()) {
-            consumeOneShotAttackModifiers(actor, skillRow.getDamageType());
-            trigger(actor, chosen.getFirst(), AFTER_SKILL, skillRow.getDamageType(), cast);
-        }
+        finishActiveSkillCast(actor, skillRow.getDamageType(), effectsBegin, false, cast);
         return true;
     }
 

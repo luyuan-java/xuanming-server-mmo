@@ -39,10 +39,6 @@ public final class PlayerCraft {
         return state.getScrollMasteryExp();
     }
 
-    public long scrollCraftRevision() {
-        return state.getScrollCraftRevision();
-    }
-
     public boolean isSkillBookUnlocked(int skillTableId) {
         if (skillTableId == 0) {
             return false;

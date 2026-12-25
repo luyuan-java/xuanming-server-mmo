@@ -20,9 +20,4 @@ public record AssignGateRequest(
         String deviceId,
         String queueToken,
         String accessToken) {
-
-    /** 兼容不带 access_token 的旧测试/调用方。 */
-    public AssignGateRequest(long zoneId, String account, String deviceId, String queueToken) {
-        this(zoneId, account, deviceId, queueToken, null);
-    }
 }

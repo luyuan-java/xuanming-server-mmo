@@ -253,30 +253,6 @@ public final class TrialJournalTables {
         return isValidExclusiveSkillVfx(cosmeticId, skillVfxById);
     }
 
-    public String appearanceDisplayName(String appearanceId) {
-        if (appearanceId == null || appearanceId.isEmpty()) {
-            return "";
-        }
-        CharacterAppearanceTable row = appearanceById.get(appearanceId);
-        return row == null ? "" : row.getName();
-    }
-
-    public String petCosmeticDisplayName(int cosmeticId) {
-        if (cosmeticId == 0) {
-            return "";
-        }
-        PetCosmeticTable row = petCosmeticById.get(cosmeticId);
-        return row == null ? "" : row.getName();
-    }
-
-    public String skillVfxDisplayName(int cosmeticId) {
-        if (cosmeticId == 0) {
-            return "";
-        }
-        SkillVfxCosmeticTable row = skillVfxById.get(cosmeticId);
-        return row == null ? "" : row.getName();
-    }
-
     public List<TrialJournalEntryTable> entries() {
         return entries;
     }

@@ -18,7 +18,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 切磋两个客户端消息号的处理器（match-spec §8.1 的 152 / 151 两行）：只做协议适配——解析请求体、调 {@link ChallengeService}、把应答装进应答体。
- * 都进 {@code match-worker}（要读写 Redis）。应答规则：
+ * 都进 {@code match-worker}（要读写数据库与 Redis）。应答规则：
  * <ul>
  *   <li>业务拒绝、会话没绑定玩家、依赖故障：in-band {@code error_message}（都在 {@link ChallengeService} 里定）；</li>
  *   <li>请求体解析失败：让 {@link InvalidProtocolBufferException} 抛出，派发器回信封 1003；</li>

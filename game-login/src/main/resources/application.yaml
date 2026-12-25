@@ -3,8 +3,10 @@
 #
 # 秘密只从环境变量注入，不写进本文件：
 #   GAME_LOGIN_DEV_PASSWORD  开发口令（game.login.mode=dev 时必填，缺失即拒绝启动）
-#   GAME_MYSQL_PASSWORD      MySQL 密码（本机无密码的 root 可不设）
+#   MMORPG_SQL_USERNAME / MMORPG_SQL_PASSWORD  库账号，两个都必填（口令可以是空串）
 #   GAME_DUBBO_SECRET        Dubbo 调用方鉴权密钥（必填，game-login / game-scene-manager / game-gate 必须一致；缺失即拒绝启动）
+#   GAME_GATE_TOKEN_SECRET   gate 令牌密钥（与 game-gateway、game-gate 同一把）：替排空中的 gate 签迁移票；缺失照常启动，只是不签，排空中的
+#                            gate 就只能等玩家自己下线
 spring:
   application:
     name: game-login
@@ -18,9 +20,9 @@ spring:
   datasource:
     # 库名 = 部署命名空间 game.namespace（环境变量 GAME_NAMESPACE，缺省 game）；部署只覆盖 host / port，启动时核对 DATABASE() 等于命名空间
     # （库名偏离规格的存量部署应急用 game.mysql.expect-database，环境变量 GAME_MYSQL_EXPECT_DATABASE）。
-    # createDatabaseIfNotExist：本地开发首次启动自动建库 <ns>（缺省 game）。connect / socket 超时与会话锁等待（L738：8s < 10s）给阻塞 I/O 设上界，
+    # connect / socket 超时与会话锁等待（L738：8s < 10s）给阻塞 I/O 设上界，
     # 等锁由库端 1205 中止，请求在客户端 15s 预算内失败，而不是把 login-worker 线程永久挂住。
-    url: jdbc:mysql://127.0.0.1:3306/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"
     username: ${MMORPG_SQL_USERNAME}
     password: ${MMORPG_SQL_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -35,11 +37,8 @@ spring:
       test-on-borrow: false
   sql:
     init:
-      # 表结构只由 game-login 初始化（建表语句幂等：CREATE TABLE IF NOT EXISTS）。
+      # 表由发布步骤先建好（docs/design/db-migrations.md），常驻进程不建表，所以不给脚本位置
       mode: never
-      schema-locations: classpath:db/game-route-authority-schema.sql,classpath:db/game-player-schema.sql
-      encoding: UTF-8
-      continue-on-error: false
 
 # 管理端点：http://127.0.0.1:18101/actuator/health 与 /actuator/prometheus，这个 HTTP 端口上只有 actuator。
 # 默认只绑本机；要被别的机器上的 Prometheus 抓取时用 GAME_MANAGEMENT_ADDRESS 指定内网地址（不要暴露到公网）。
@@ -84,13 +83,28 @@ game:
     content-guard-url: tri://127.0.0.1:20919
     guild-url: tri://127.0.0.1:20886
     match-url: tri://127.0.0.1:20888
+    trade-url: tri://127.0.0.1:20887
+    inbox-url: tri://127.0.0.1:20918
+    friend-url: tri://127.0.0.1:20883
+    mail-url: tri://127.0.0.1:20916
+    team-url: tri://127.0.0.1:20885
   login:
+    # gate 排空时把在线玩家迁到同区其他 gate。应急关闭用：关掉后 login 不再签迁移票，gate 停止迁移。
+    gate-migration-enabled: ${GAME_LOGIN_GATE_MIGRATION_ENABLED:true}
+    # 角色名先过 game-content-guard。关着时 dev / test 不审核，生产模式拒绝启动（ProductionGate）。
+    content-guard-enabled: ${GAME_LOGIN_CONTENT_GUARD_ENABLED:false}
+    compliance:
+      anti-addiction:
+        # 实名与防沉迷。关着时未成年人完全不受限，所以生产模式没开就拒绝启动（ProductionGate）；打开时另要 NPPA_SECRET_KEY。
+        enabled: ${GAME_LOGIN_COMPLIANCE_ANTI_ADDICTION_ENABLED:false}
     role-trade:
       enabled: ${GAME_PLAYER_TRADE_ENABLED:false}
+    # 后台的账号命令（代办注销、重置实名）必须带双人复核批准记录。只有本机开发才打开它放行不带记录的调用；生产模式开着拒绝启动。
+    admin-allow-unapproved: ${GAME_LOGIN_ADMIN_ALLOW_UNAPPROVED:false}
     # dev：启用开发口令认证（账号前缀白名单 + GAME_LOGIN_DEV_PASSWORD）；prod：关闭开发口令——生产口令（Argon2id）另由
     # game.login.auth.password.enabled 打开（见下方 auth 段），两者都没开时口令登录一律 2000（fail-closed）。
-    # 生产部署必须显式改成 prod。配置缺省（不写这一项）时代码按 prod 处理。
-    mode: dev
+    # 生产部署必须给 GAME_LOGIN_MODE=prod，否则拒绝启动（ProductionGate）。配置缺省（不写这一项）时代码按 prod 处理。
+    mode: ${GAME_LOGIN_MODE:dev}
     dev-account-prefixes:
       - robot_
       - dev_
@@ -100,7 +114,7 @@ game:
     # 进游戏时等 scene-manager 分配结果的上限（Dubbo 调用本身 3s 超时，这里是兜底）。
     # 登录期重定向（GO-5，角色在别的 zone）等 scene-manager 签票也用它兜底，到点按调用失败、退化为在入口 zone 按首登进游戏。
     scene-assign-timeout: 5s
-    # 进游戏夺取数据归属时，上一个写者（旧实例）还没写回释放：请它让出并等待的上限，之后回 2005。
+    # 进游戏夺取数据归属时，上一个写者（旧实例）还没写回释放：一次请求里请它让出并等待的上限，之后先受理、由 gate 隔一会儿重发接着等。
     owner-claim-wait: 3s
     # 一次 EnterGame 的时间预算（从 login 处理器开始算）：上面两项的等待都按它的剩余收紧，用完就不再调 scene-manager、不再夺权
     # （登录期重定向没成时的回落 = 签票 + 分配 + 夺权，三段加起来也不超过它）。必须小于 gate 调 login 的 Dubbo 超时
@@ -122,7 +136,7 @@ game:
     device-session-ttl: 30m
     # 认证（同 mmorpg login.yaml 的 PasswordAuth / AuthProviders）：没写的一项 = 不启用。秘密只从环境变量读。
     # auth:
-    #   # 生产口令认证：读 account.password_hash 的 Argon2id（存量账号的哈希用 PasswordAdmin 工具写）；与 mode=dev 互斥
+    #   # 生产口令认证：读 account.password_hash 的 Argon2id（口令账号用 PasswordAdmin 工具开通）；与 mode=dev 互斥
     #   password:
     #     enabled: true
     #     kdf-concurrency: 2      # 每次 KDF 占 64 MiB，上限 8

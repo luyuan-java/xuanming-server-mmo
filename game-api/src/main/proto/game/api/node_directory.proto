@@ -98,7 +98,7 @@ message BattleNodeInfo {
   // 通告给客户端的直连地址（排障用；票据里的地址以 battle 自签的为准）。
   string client_host = 5;
   uint32 client_port = 6;
-  // 准入闸 OPEN 且节点号租约有效：false 时不得再往这个节点建房。
+  // 准入闸 OPEN、节点号租约有效，且直连数没到上限的九成：false 时不得再往这个节点建房。
   bool accepting = 7;
   uint32 room_count = 8;
   // 直连数（含未握手）。

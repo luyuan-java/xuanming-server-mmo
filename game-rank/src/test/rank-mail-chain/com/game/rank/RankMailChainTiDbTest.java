@@ -47,7 +47,6 @@ import com.google.protobuf.Message;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.ServerSocket;
 import java.sql.DriverManager;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -100,7 +99,7 @@ class RankMailChainTiDbTest {
         assertNotNull(System.getenv("GAME_DUBBO_SECRET"), "真实 Dubbo HMAC 必须由测试进程环境注入");
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(root,
                 System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                "rankchain",false,List.of(1)),(connection,principal)->{
+                "rankchain",false),(connection,principal)->{
             GlobalMatchStore.registry().initializeFresh(connection,principal);
             MatchRatingTables.registry().initializeFresh(connection,principal);
             RankTables.registry().initializeFresh(connection,principal);
@@ -117,18 +116,21 @@ class RankMailChainTiDbTest {
         pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());pool.setMaxActive(8);pool.setMaxWait(3000);
         AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),true);
         try(var first=pool.getConnection();var second=pool.getConnection()){StrongTiDbConnectionPolicy.verify(first,true);StrongTiDbConnectionPolicy.verify(second,true);}
-        MatchRatingTables.sync(pool, Duration.ofSeconds(60));
-        RankTables.sync(pool); MailTables.sync(pool); GuildTables.sync(pool, Duration.ofSeconds(60));
+        com.game.pbmysql.SchemaMigration.verify("game-match", pool, List.of(MatchRatingTables.registry()));
+        RankTables.sync(pool); MailTables.sync(pool); 
+        com.game.pbmysql.SchemaMigration.verify("game-guild", pool, List.of(GuildTables.registry()));
         sql = new AuthorityJdbc(pool);
         ranks = new RankStore(sql, new AuthorityIds(sql, "rank_id_sequence"), id -> id == 1, System::currentTimeMillis);
         mails = new MailStore(sql, new AuthorityIds(sql, "mail_id_sequence"), id -> id == 1, System::currentTimeMillis);
-        rankProvider = new RankProvider(ranks, new ServiceCallSignatures(Map.of("match", RANK_SECRET), System::currentTimeMillis));
+        rankProvider = new RankProvider(ranks, new ServiceCallSignatures(Map.of("match", RANK_SECRET), System::currentTimeMillis),
+                metrics, false, "prod");
         // 在线提醒不参与耐久性证明；显式离线夹具，使本用例仅依赖 TiDB 与本机 RPC。
         var pushes = mock(PlayerPushes.class);
         when(pushes.pushToPlayer(anyLong(), any())).thenReturn(CompletableFuture.completedFuture(PlayerPushes.Outcome.OFFLINE));
         var notifications = new MailNotifications(pushes,
                 MessageIdRegistry.loadFromClasspath().requireId("ClientPlayerMail", "NotifyMailChanged"), metrics);
-        mailProvider = new MailProvider(mails, new ServiceCallSignatures(Map.of("rank", MAIL_SECRET), System::currentTimeMillis), notifications);
+        mailProvider = new MailProvider(mails, new ServiceCallSignatures(Map.of("rank", MAIL_SECRET), System::currentTimeMillis), notifications,
+                metrics, false, "prod");
         lost.delegate = mailProvider;
         mailDispatch = RankMailClientFixture.dispatcher(mails);
         server = IsolatedDubboModule.create("rank-mail-chain-provider");
@@ -167,6 +169,10 @@ class RankMailChainTiDbTest {
 
     private static <T extends Message> T signed(String method, T request) {
         return ServiceCallSignatures.sign(method, request, "match", RANK_SECRET, System.currentTimeMillis());
+    }
+
+    private static FreezeRankGenerationResponse freeze(FreezeRankGenerationRequest request) throws Exception {
+        return rankRemote.freezeRankGeneration(signed(RankAdminService.FREEZE_METHOD, request)).get(8, TimeUnit.SECONDS);
     }
 
     private static long count(String query, Object... args) throws Exception { return sql.read(budget(), s -> s.count(query, args)); }
@@ -213,21 +219,20 @@ class RankMailChainTiDbTest {
         var first = result(91001);
         assertEquals(RatingStore.Outcome.APPLIED, ratings.apply(first).outcome());
         assertEquals(RatingStore.Outcome.DUPLICATE, ratings.apply(first).outcome());
-        assertEquals(RatingStore.Outcome.APPLIED, ratings.apply(result(91002)).outcome());
+        // 与第一局同一片（对局号模 64），游标接着数
+        assertEquals(RatingStore.Outcome.APPLIED, ratings.apply(result(91001 + 64)).outcome());
         assertEquals(2, count("SELECT COUNT(*) FROM match_rating_applied"));
         assertEquals(2, count("SELECT COUNT(*) FROM match_global_rank_outbox"));
         var attachments = MailAttachments.newBuilder().addCurrencies(MailCurrency.newBuilder().setCurrencyType(0).setAmount(10))
                 .addItems(MailItem.newBuilder().setConfigId(1).setCount(3)).build();
         var sealing = FreezeRankGenerationRequest.newBuilder().setRequestId(99).setTopN(2)
                 .addRewards(RankRewardTier.newBuilder().setFirstRank(1).setLastRank(1).setAttachments(attachments)).build();
-        assertThrows(IllegalStateException.class, () -> firstOutbox.freeze(sealing));
-        assertEquals(2, firstOutbox.stopSource());
-        assertEquals(2, firstOutbox.stopSource());
         var before = ratings.findOrFresh(WINNER);
-        assertThrows(RatingStore.StoreException.class, () -> ratings.apply(result(91003)));
-        assertEquals(before, ratings.findOrFresh(WINNER));
-        assertEquals(2, count("SELECT COUNT(*) FROM match_rating_applied"));
-        assertThrows(IllegalStateException.class, () -> firstOutbox.freeze(sealing));
+        // 停源以后的局照常计分，只是不上榜
+        assertEquals(1, sql.tx(budget(), s -> s.update("UPDATE match_global_rank_source SET stopped=1 WHERE source_epoch=1")));
+        assertEquals(RatingStore.Outcome.APPLIED, ratings.apply(result(91001 + 128)).outcome());
+        assertEquals(3, count("SELECT COUNT(*) FROM match_rating_applied"));
+        assertEquals(2, count("SELECT COUNT(*) FROM match_global_rank_outbox"));
 
         // 用新对象从 SQL 恢复来源；不依赖前一个 outbox 的进程内状态。
         var recoveredOutbox = outbox();
@@ -239,7 +244,7 @@ class RankMailChainTiDbTest {
         assertEquals(2, page.getTotalCount());
         assertEquals(WINNER, page.getEntries(0).getEntityId());
         assertEquals(before.ratingCenti(), page.getEntries(0).getScore());
-        assertEquals(2, count("SELECT committed_cursor FROM rank_board WHERE board_id=?", board));
+        assertEquals(2, count("SELECT SUM(committed_cursor) FROM rank_board_shard WHERE board_id=?", board));
         byte[] originalBytes = sql.read(budget(), s -> s.one(
                 "SELECT entries FROM match_global_rank_outbox WHERE source_epoch=1 AND source_cursor=1", row -> row.getBytes(1)));
         var original = SubmitRankScoresRequest.parseFrom(originalBytes);
@@ -248,19 +253,21 @@ class RankMailChainTiDbTest {
         assertEquals(0, replayed.getErrorMessage().getId()); assertTrue(replayed.getDuplicated()); assertEquals(2, replayed.getCommittedCursor());
         var gap = replay.toBuilder().setSourceCursor(4).setRequestId(91004).build();
         assertNotEquals(0, rankRemote.submitRankScores(signed(RankAdminService.SUBMIT_METHOD, gap)).get(8, TimeUnit.SECONDS).getErrorMessage().getId());
-        assertEquals(2, count("SELECT committed_cursor FROM rank_board WHERE board_id=?", board));
+        assertEquals(2, count("SELECT SUM(committed_cursor) FROM rank_board_shard WHERE board_id=?", board));
 
-        var frozen = recoveredOutbox.freeze(sealing);
+        var freezing = sealing.toBuilder().setBoardId(board).setGeneration(1).setSourceEpoch(1).setExpectedSourceCursor(2).build();
+        assertNotEquals(0, freeze(freezing.toBuilder().setRequestId(98).setExpectedSourceCursor(3).build()).getErrorMessage().getId(), "批次没有投齐不封榜");
+        var frozen = freeze(freezing);
         assertEquals(0, frozen.getErrorMessage().getId()); assertEquals(2, frozen.getWinnerCount());
-        var duplicated = recoveredOutbox.freeze(sealing);
+        var duplicated = freeze(freezing);
         assertEquals(frozen.getSettlementId(), duplicated.getSettlementId()); assertTrue(duplicated.getDuplicated());
-        assertNotEquals(0, recoveredOutbox.freeze(sealing.toBuilder().setTopN(1).build()).getErrorMessage().getId());
+        assertNotEquals(0, freeze(freezing.toBuilder().setTopN(1).build()).getErrorMessage().getId());
         assertEquals(1, count("SELECT COUNT(*) FROM rank_settlement"));
         assertEquals(2, count("SELECT COUNT(*) FROM rank_snapshot"));
         assertEquals(1, count("SELECT COUNT(*) FROM rank_mail_reward"));
 
-        long reward = ranks.due(budget(), System.currentTimeMillis()).getFirst();
-        new RankRewardWorker(ranks, MAIL_SECRET, mailRemote).process(reward);
+        long reward = ranks.due(budget(), System.currentTimeMillis()).getFirst().id();
+        new RankRewardWorker(ranks, MAIL_SECRET, metrics, mailRemote, System::currentTimeMillis).process(reward);
         var committed = lost.committed.get(5, TimeUnit.SECONDS);
         assertEquals(0, committed.getErrorMessage().getId()); assertNotEquals(0, committed.getMailId());
         assertEquals(1, count("SELECT COUNT(*) FROM mail_message"));
@@ -272,7 +279,7 @@ class RankMailChainTiDbTest {
         assertEquals(0, mailbox(OTHER).getMailsCount());
 
         var restarted = new RankStore(sql, new AuthorityIds(sql, "rank_id_sequence"), id -> id == 1, System::currentTimeMillis);
-        try (var worker = new RankRewardWorker(restarted, MAIL_SECRET, mailRemote)) {
+        try (var worker = new RankRewardWorker(restarted, MAIL_SECRET, metrics, mailRemote, System::currentTimeMillis)) {
             worker.process(reward); worker.process(reward);
         }
         assertEquals(2, lost.requests.size());

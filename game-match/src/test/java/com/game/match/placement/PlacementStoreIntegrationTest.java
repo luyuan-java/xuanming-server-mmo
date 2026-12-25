@@ -30,7 +30,7 @@ import org.redisson.config.Config;
 
 /**
  * 落点记录的 Redis 实现连真 Redis（缺省跳过：{@code -Dgame.it.redis=redis://127.0.0.1:6379}；match-spec §4.3、§15.3）：键与两个字段的形状、
- * <b>单调写</b>（attempt 小的迟到写盖不掉新写）、TTL 360 s 与同值补写刷新、可重放、无条件删除、三态读（损坏的记录是 Failed，不折成不存在）。
+ * <b>单调写</b>（attempt 小的迟到写盖不掉新写）、TTL 3780 s 与同值补写刷新、可重放、无条件删除、三态读（损坏的记录是 Failed，不折成不存在）。
  * 用 DB 13、随机 battle_id，只删自己写的键。
  */
 @EnabledIfSystemProperty(named = "game.it.redis", matches = ".+")
@@ -99,7 +99,7 @@ class PlacementStoreIntegrationTest {
     // ================================================================ 写
 
     @Test
-    void 首写_键是带tag的无符号十进制_HASH两个字段_读回逐字节相同_TTL是360秒() {
+    void 首写_键是带tag的无符号十进制_HASH两个字段_读回逐字节相同_TTL是3780秒() {
         RedissonPlacementStore store = new RedissonPlacementStore(redis, REDIS_KEYS);
         long battleId = newBattleId();
         BattlePlacement placement = placement(battleId, 1, 1, "inst-a");
@@ -112,7 +112,7 @@ class PlacementStoreIntegrationTest {
         assertThat(new String(raw(battleId).get("a"), StandardCharsets.US_ASCII)).isEqualTo("1");
         assertThat(raw(battleId).get("pb")).isEqualTo(placement.toByteArray());
         assertThat(found(store.read(battleId, d()))).isEqualTo(placement);
-        assertThat(ttlMs(battleId)).isBetween(350_000L, 360_000L);
+        assertThat(ttlMs(battleId)).isBetween(3_770_000L, 3_780_000L);
     }
 
     @Test
@@ -157,7 +157,7 @@ class PlacementStoreIntegrationTest {
     }
 
     @Test
-    void 同值补写_内容不变_TTL刷回360秒_写两次与写一次结果相同() {
+    void 同值补写_内容不变_TTL刷回3780秒_写两次与写一次结果相同() {
         RedissonPlacementStore store = new RedissonPlacementStore(redis, REDIS_KEYS);
         long battleId = newBattleId();
         BattlePlacement placement = placement(battleId, 2, 2, "inst-b");
@@ -170,7 +170,7 @@ class PlacementStoreIntegrationTest {
 
         assertThat(found(store.read(battleId, d()))).isEqualTo(placement);
         assertThat(raw(battleId).readAllMap()).containsOnlyKeys("a", "pb");
-        assertThat(ttlMs(battleId)).isBetween(350_000L, 360_000L);
+        assertThat(ttlMs(battleId)).isBetween(3_770_000L, 3_780_000L);
     }
 
     @Test
@@ -242,7 +242,7 @@ class PlacementStoreIntegrationTest {
         // 已知且无害：超时那次迟到落盘把记录「复活」，补签会直拨到 battle、由 battle 回房间不存在，记录随 TTL 自清
         assertThat(store.write(placement(battleId, 1, 1, "inst-a"))).isTrue();
         assertThat(found(store.read(battleId, d())).getAttempt()).isEqualTo(1);
-        assertThat(ttlMs(battleId)).isBetween(350_000L, 360_000L);
+        assertThat(ttlMs(battleId)).isBetween(3_770_000L, 3_780_000L);
     }
 
     // ================================================================ 故障与线程

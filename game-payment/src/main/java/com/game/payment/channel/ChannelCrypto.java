@@ -1,10 +1,10 @@
 package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.ChannelException;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -506,28 +506,14 @@ public final class ChannelCrypto {
         }
     }
 
-    /** 发一次渠道 HTTP 请求：传输失败时不回显含敏感参数的完整 URL，只保留方法与主机名。 */
-    public static HttpResult send(HttpClient client, HttpRequest request) throws ChannelException {
-        HttpResponse<InputStream> resp;
+    /** 发一次渠道 HTTP 请求（时限与应答体上限见 {@link BoundedHttp}）：失败时不回显含敏感参数的完整 URL，只保留方法与主机名。 */
+    public static HttpResult send(HttpClient client, HttpRequest request, Deadline deadline) throws ChannelException {
         try {
-            resp = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ChannelException(ChannelException.Kind.OTHER,
-                    "payment channel: " + request.method() + " " + hostOf(request.uri()) + " interrupted", e);
+            HttpResponse<byte[]> resp = BoundedHttp.exchange(client, request, MAX_RESPONSE_BYTES, deadline);
+            return new HttpResult(resp.statusCode(), resp.headers().map(), resp.body());
         } catch (IOException e) {
-            throw new ChannelException(ChannelException.Kind.OTHER,
-                    "payment channel: " + request.method() + " " + hostOf(request.uri()) + " failed", e);
-        }
-        try (InputStream in = resp.body()) {
-            byte[] raw = in.readNBytes(MAX_RESPONSE_BYTES + 1);
-            if (raw.length > MAX_RESPONSE_BYTES) {
-                throw new ChannelException(ChannelException.Kind.OTHER, "payment channel: answer is too large");
-            }
-            return new HttpResult(resp.statusCode(), resp.headers().map(), raw);
-        } catch (IOException e) {
-            throw new ChannelException(ChannelException.Kind.OTHER,
-                    "payment channel: reading answer from " + hostOf(request.uri()) + " failed", e);
+            throw new ChannelException(ChannelException.Kind.OTHER, "payment channel: " + request.method() + " "
+                    + hostOf(request.uri()) + " failed: " + e.getClass().getSimpleName(), e);
         }
     }
 

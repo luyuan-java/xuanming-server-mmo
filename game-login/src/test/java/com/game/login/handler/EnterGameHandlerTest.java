@@ -19,7 +19,6 @@ import com.game.api.proto.AssignSceneResponse;
 import com.game.api.proto.EnterScene;
 import com.game.api.proto.SessionContext;
 import com.game.discovery.proto.PlayerLocation;
-import com.game.discovery.zone.ZoneMergeFence;
 import com.game.login.dispatch.HandlerReply;
 import com.game.login.metrics.LoginMetrics;
 import com.game.login.ownership.OwnerTakeovers;
@@ -42,6 +41,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.TriRpcStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -133,6 +134,19 @@ class EnterGameHandlerTest {
         assertThat(reply.directives()).isEmpty();
     }
 
+    /** 受理了、归属还在 {@code heldEpoch} 手里：应答不带错误，附一条请 gate 接着等的指令。 */
+    static void assertWaiting(HandlerReply reply, long heldEpoch) throws Exception {
+        EnterGameResponse response = response(reply);
+        assertThat(response.hasErrorMessage()).isFalse();
+        assertThat(response.getPlayerId()).isEqualTo(PLAYER);
+        assertThat(reply.directives()).singleElement().satisfies(directive -> {
+            assertThat(directive.hasEnterGameWaiting()).isTrue();
+            assertThat(directive.getEnterGameWaiting().getHeldOwnerEpoch()).isEqualTo(heldEpoch);
+            assertThat(directive.getEnterGameWaiting().getRetryAfterMs()).isBetween(1_000, 2_000);
+            assertThat(directive.getEnterGameWaiting().getGiveUpAfterMs()).isEqualTo(35_000);
+        });
+    }
+
     @Test
     void 成功_回player_id并下发进场景指令() throws Exception {
         HandlerReply reply = enter(SESSION, PLAYER);
@@ -211,18 +225,18 @@ class EnterGameHandlerTest {
     }
 
     @Test
-    void 归属在等待窗口内一直被持有_回2005_每次重试都请持有者让出() throws Exception {
+    void 归属在等待窗口内一直被持有_先受理请gate接着等_每次重试都请持有者让出() throws Exception {
         when(store.claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class))).thenAnswer(inv -> {
             nanos.addAndGet(Duration.ofSeconds(1).toNanos());
             return new ClaimResult.Held(4);
         });
 
-        assertError(enter(SESSION, PLAYER), LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        assertWaiting(enter(SESSION, PLAYER), 4);
 
         verify(store, times(3)).claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class));
         verify(takeovers, times(3)).request(PLAYER, 4);
         assertThat(backoffs).allSatisfy(delay -> assertThat(delay).isLessThanOrEqualTo(EnterGameHandler.MAX_CLAIM_BACKOFF));
-        assertThat(claims("timeout")).isEqualTo(1);
+        assertThat(claims("pending")).isEqualTo(1);
 
         // 等待链结束后在途闸门已释放：下一次（持有者已释放）能进。
         when(store.claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class))).thenReturn(new ClaimResult.Claimed(5));
@@ -232,7 +246,7 @@ class EnterGameHandlerTest {
     @Test
     void 归属等待的截止不晚于进游戏的时间预算_分配慢时夺权少等() throws Exception {
         // 分配用了 2 s：claimWait（3 s）本可以等到第 5 s，可 gate 调 login 5 s 就放弃、迟到的应答被丢弃，
-        // 那时夺到的归属没人接——所以夺权只等到时间预算（缺省 4 s）截止，回 2005 让客户端重试。
+        // 那时夺到的归属没人接——所以夺权只等到时间预算（缺省 4 s）截止，然后受理、请 gate 接着等。
         assertThat(EnterGameHandler.DEFAULT_ENTER_BUDGET).isEqualTo(Duration.ofSeconds(4));
         long start = nanos.get();
         when(scenes.assign(any())).thenAnswer(inv -> {
@@ -246,7 +260,7 @@ class EnterGameHandlerTest {
             return new ClaimResult.Held(4);
         });
 
-        assertError(enter(SESSION, PLAYER), LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        assertWaiting(enter(SESSION, PLAYER), 4);
 
         assertThat(attempts).as("每次夺权都在预算之内发起，最后一次排在预算截止上").containsExactly(Duration.ofMillis(2000),
                 Duration.ofMillis(2500), Duration.ofMillis(3000), Duration.ofMillis(3500));
@@ -254,7 +268,7 @@ class EnterGameHandlerTest {
         // 可能踢掉客户端重试进来的新会话。前 3 次结果回来时预算都还有剩余，照常请。
         verify(takeovers, times(3)).request(PLAYER, 4);
         assertThat(meters.get("game.login.owner.takeover.requests").counter().count()).isEqualTo(3);
-        assertThat(claims("timeout")).isEqualTo(1);
+        assertThat(claims("pending")).isEqualTo(1);
     }
 
     /** 退避真的耗时：计时器按延迟（再加 {@code lag}，模拟计时器晚触发、回工作线程时排队）拨动单调时钟，再交回工作线程。 */
@@ -270,9 +284,9 @@ class EnterGameHandlerTest {
     }
 
     @Test
-    void 下一次重试只能排在预算截止上_不再空等_当场回2005() throws Exception {
+    void 下一次重试只能排在预算截止上_不再空等_当场受理() throws Exception {
         // 分配用了 2 s，夺权等待截止取预算截止（第 4 s）。退避 100 / 200 / 400 / 800 ms 之后，第 3.5 s 那次仍被持有：
-        // 下一次退避（800 ms）会被截到预算截止上，醒来时预算必然已用完、注定不夺权——不排这次重试，当场回 2005，
+        // 下一次退避（800 ms）会被截到预算截止上，醒来时预算必然已用完、注定不夺权——不排这次重试，当场受理、请 gate 接着等，
         // 不白等 500 ms（那段时间一直占着在途闸门和 gate 上这条会话的队列，回包离 gate 放行也更近）。
         List<Duration> delays = new ArrayList<>();
         EnterGameHandler sleeping = sleeping(delays, Duration.ZERO);
@@ -287,8 +301,8 @@ class EnterGameHandlerTest {
             return new ClaimResult.Held(4);
         });
 
-        assertError(sleeping.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build())
-                .orTimeout(5, TimeUnit.SECONDS).join(), LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        assertWaiting(sleeping.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build())
+                .orTimeout(5, TimeUnit.SECONDS).join(), 4);
 
         assertThat(delays).as("没有截到预算截止上的那次退避").containsExactly(Duration.ofMillis(100), Duration.ofMillis(200),
                 Duration.ofMillis(400), Duration.ofMillis(800));
@@ -296,7 +310,7 @@ class EnterGameHandlerTest {
                 Duration.ofMillis(2700), Duration.ofMillis(3500));
         assertThat(Duration.ofNanos(nanos.get() - start)).as("第 3.5 s 就回包，不等到预算截止").isEqualTo(Duration.ofMillis(3500));
         verify(takeovers, times(5)).request(PLAYER, 4);
-        assertThat(claims("timeout")).isEqualTo(1);
+        assertThat(claims("pending")).isEqualTo(1);
     }
 
     @Test
@@ -317,14 +331,90 @@ class EnterGameHandlerTest {
             return new ClaimResult.Held(4);
         });
 
-        assertError(sleeping.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build())
-                .orTimeout(5, TimeUnit.SECONDS).join(), LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        assertWaiting(sleeping.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build())
+                .orTimeout(5, TimeUnit.SECONDS).join(), 4);
 
         assertThat(delays).containsExactly(Duration.ofMillis(100), Duration.ofMillis(200), Duration.ofMillis(400));
         assertThat(attempts).as("第 4.5 s 醒来的那次不再夺权").containsExactly(Duration.ofMillis(2000),
                 Duration.ofMillis(2700), Duration.ofMillis(3500));
         verify(takeovers, times(3)).request(PLAYER, 4);
+        assertThat(claims("pending")).isEqualTo(1);
+    }
+
+    // ---- gate 替客户端重发的几轮（EnterGameWaiting；SessionContext.waited_owner_epoch）----
+
+    private static final SessionContext RESENT = SESSION.toBuilder().setWaitedOwnerEpoch(4).build();
+
+    private PlayerRow rowHeldBy(long epoch) {
+        PlayerRow row = LoginHandlerTest.row(PLAYER, ACCOUNT, "张三");
+        row.setOwnerEpoch(epoch);
+        when(store.findPlayer(PLAYER)).thenReturn(Optional.of(row));
+        return row;
+    }
+
+    @Test
+    void gate重发的一轮只夺权一次_没夺到接着等_夺到照常进场() throws Exception {
+        rowHeldBy(4);
+        when(store.claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class)))
+                .thenReturn(new ClaimResult.Held(4), new ClaimResult.Claimed(5));
+
+        assertWaiting(enter(RESENT, PLAYER), 4);
+        verify(store, times(1)).claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class));
+        verify(takeovers, times(1)).request(PLAYER, 4);
+        assertThat(backoffs).as("两轮之间由 gate 等，不在 login 里退避").isEmpty();
+        assertThat(claims("pending")).isEqualTo(1);
+
+        HandlerReply entered = enter(RESENT, PLAYER);
+        assertThat(entered.directives().get(0).getEnterScene().getOwnerEpoch()).isEqualTo(5);
+        assertThat(claims("waited")).isEqualTo(1);
+        assertThat(claims("claimed")).isZero();
+    }
+
+    @Test
+    void gate重发时归属已换过手_不再等_不请新的持有者让出() throws Exception {
+        // 更新的一次进场先进去了：这条旧连接再抢，会把它踢下线
+        rowHeldBy(5);
+        assertError(enter(RESENT, PLAYER), LoginErrorTip.login_error.kLoginInProgress_VALUE);
+        verify(scenes, never()).assign(any());
+        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
+
+        // 读角色行之后、夺权之前才换手：同样不等、不请
+        rowHeldBy(4);
+        when(store.claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class))).thenReturn(new ClaimResult.Held(5));
+        assertError(enter(RESENT, PLAYER), LoginErrorTip.login_error.kLoginInProgress_VALUE);
         assertThat(claims("timeout")).isEqualTo(1);
+        verify(takeovers, never()).request(anyLong(), anyLong());
+    }
+
+    @Test
+    void gate重发时同一角色的另一次进场在途_接着等而不是回2005() throws Exception {
+        rowHeldBy(4);
+        CompletableFuture<AssignSceneResponse> pending = new CompletableFuture<>();
+        when(scenes.assign(any())).thenReturn(pending);
+        CompletableFuture<HandlerReply> other =
+                handler.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build());
+
+        assertWaiting(enter(RESENT, PLAYER), 4);
+        verify(scenes, times(1)).assign(any());
+
+        pending.complete(ASSIGNED);
+        assertThat(other.join().directives().get(0).hasEnterScene()).isTrue();
+    }
+
+    @Test
+    void 已经知道归属在谁手里之后夺权事务超时_也先受理() throws Exception {
+        when(store.claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class)))
+                .thenReturn(new ClaimResult.Held(4), new ClaimResult.TimedOut());
+        assertWaiting(enter(SESSION, PLAYER), 4);
+        verify(store, times(2)).claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class));
+    }
+
+    @Test
+    void 等归属的总时长盖住最长的剩余租约_加上最后一轮仍短于客户端等79的60秒() {
+        assertThat(EnterGameHandler.OWNERSHIP_WAIT)
+                .isGreaterThan(PlayerStore.OWNER_LEASE.plusMillis(EnterGameHandler.MAX_RESEND_DELAY_MS));
+        assertThat(EnterGameHandler.OWNERSHIP_WAIT.plus(EnterGameHandler.DEFAULT_ENTER_BUDGET).plusSeconds(18))
+                .as("再留 3 + 5 + 10 s 给 gate 建链、握手与 scene 读档").isLessThan(Duration.ofSeconds(60));
     }
 
     @Test
@@ -398,6 +488,37 @@ class EnterGameHandlerTest {
         assertThat(assigns("error")).isEqualTo(3);
     }
 
+    /** 三种异常都是 Dubbo 3.3.6 在请求发出去之前给的：连接不在、注册中心里一个都没有、直连地址已被标成不可用。 */
+    @Test
+    void 连不上scene_manager_先受理由gate重发_不夺权_它回来后的那一轮照常进场() throws Exception {
+        PlayerRow row = LoginHandlerTest.row(PLAYER, ACCOUNT, "张三");
+        row.setOwnerEpoch(4);
+        when(store.findPlayer(PLAYER)).thenReturn(Optional.of(row));
+        when(scenes.assign(any())).thenReturn(
+                CompletableFuture.failedFuture(TriRpcStatus.fromCode(TriRpcStatus.Code.UNAVAILABLE)
+                        .withDescription("upstream 10.0.0.1:20882 is unavailable").asException()),
+                CompletableFuture.failedFuture(new RpcException(RpcException.FORBIDDEN_EXCEPTION, "No provider available from registry")),
+                CompletableFuture.failedFuture(new RpcException(RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER, "No provider available")),
+                CompletableFuture.completedFuture(ASSIGNED));
+
+        assertWaiting(enter(SESSION, PLAYER), 4);
+        SessionContext resent = SESSION.toBuilder().setWaitedOwnerEpoch(4).build();
+        assertWaiting(enter(resent, PLAYER), 4);
+        assertWaiting(enter(resent, PLAYER), 4);
+        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
+        assertThat(assigns("error")).isEqualTo(3);
+
+        assertThat(enter(resent, PLAYER).directives()).singleElement()
+                .satisfies(directive -> assertThat(directive.getEnterScene().getOwnerEpoch()).isEqualTo(5));
+    }
+
+    @Test
+    void 分配方法被运维关停_对端回的拒绝不是连不上_当场回3023() throws Exception {
+        when(scenes.assign(any())).thenReturn(CompletableFuture.failedFuture(TriRpcStatus.fromCode(TriRpcStatus.Code.PERMISSION_DENIED)
+                .withDescription("killswitch: method SceneDirectoryService/assign is closed").asException()));
+        assertError(enter(SESSION, PLAYER), SceneErrorTip.scene_error.kEnterSceneFailed_VALUE);
+    }
+
     @Test
     void 场景分配超时回3023并释放在途闸门() throws Exception {
         CompletableFuture<AssignSceneResponse> never = new CompletableFuture<>();
@@ -463,6 +584,16 @@ class EnterGameHandlerTest {
     }
 
     @Test
+    void 读角色或账号失败回2029_不分配不夺权_释放闸门() throws Exception {
+        when(store.readAccountLifecycle(ACCOUNT, false)).thenThrow(new IllegalStateException("db down"))
+                .thenReturn(Optional.empty());
+        assertError(enter(SESSION, PLAYER), LoginErrorTip.login_error.kLoginAccountDataLoadFailed_VALUE);
+        verify(scenes, never()).assign(any());
+        verify(store, never()).claimOwnership(anyLong(), any(String.class), anyLong(), any(Duration.class));
+        assertThat(response(enter(SESSION, PLAYER)).hasErrorMessage()).isFalse();
+    }
+
+    @Test
     void 夺权故障_future异常完成且释放闸门() throws Exception {
         doThrow(new IllegalStateException("db down")).when(store).claimOwnership(eq(PLAYER), eq(ACCOUNT), eq(1L), any(Duration.class));
         assertThatThrownBy(() -> enter(SESSION, PLAYER)).isInstanceOf(CompletionException.class);
@@ -486,8 +617,7 @@ class EnterGameHandlerTest {
     void 设备数续期被拒_回拒绝码_不查角色不分配场景() throws Exception {
         EnterGameHandler limited = new EnterGameHandler(store, scenes, takeovers, Runnable::run, 1,
                 Duration.ofMillis(200), CLAIM_WAIT, metrics, delay -> Runnable::run, nanos::get,
-                session -> LoginErrorTip.login_error.kLoginRedisSetFailed_VALUE, PlayerLocationLookup.NONE,
-                ZoneMergeFence.OPEN);
+                session -> LoginErrorTip.login_error.kLoginRedisSetFailed_VALUE, PlayerLocationLookup.NONE);
         HandlerReply reply = limited.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build()).join();
         assertThat(response(reply).getErrorMessage().getId()).isEqualTo(LoginErrorTip.login_error.kLoginRedisSetFailed_VALUE);
         org.mockito.Mockito.verifyNoInteractions(scenes);
@@ -500,7 +630,7 @@ class EnterGameHandlerTest {
     private AssignSceneRequest assignWith(SessionContext entry, PlayerLocationLookup locations) {
         EnterGameHandler located = new EnterGameHandler(store, scenes, takeovers, Runnable::run, 1,
                 Duration.ofMillis(200), CLAIM_WAIT, metrics, delay -> Runnable::run, nanos::get, session -> null,
-                locations, ZoneMergeFence.OPEN);
+                locations);
         located.handle(entry, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build()).join();
         ArgumentCaptor<AssignSceneRequest> request = ArgumentCaptor.forClass(AssignSceneRequest.class);
         verify(scenes).assign(request.capture());
@@ -539,7 +669,7 @@ class EnterGameHandlerTest {
     private HandlerReply enterWith(PlayerLocationLookup locations) {
         EnterGameHandler located = new EnterGameHandler(store, scenes, takeovers, Runnable::run, 1,
                 Duration.ofMillis(200), CLAIM_WAIT, metrics, delay -> Runnable::run, nanos::get, session -> null,
-                locations, ZoneMergeFence.OPEN);
+                locations);
         return located.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build()).join();
     }
 
@@ -637,10 +767,10 @@ class EnterGameHandlerTest {
         assertThat(response(ok).hasErrorMessage()).isFalse();
         assertThat(ok.directives().getFirst().getEnterScene().getMinorPlayDeadlineMs()).isEqualTo(futureDeadline);
 
-        // 2. 账本读异常 -> fail-closed 拒绝（kLoginRedisSetFailed），不分配场景也不夺权
+        // 2. 账本读异常 -> fail-closed 拒绝（kLoginRedisError，同 Go entergamelogic.go），不分配场景也不夺权
         org.mockito.Mockito.doThrow(new RuntimeException("redis down")).when(map).get(org.mockito.ArgumentMatchers.anyString());
         HandlerReply failed = gated.handle(SESSION, EnterGameRequest.newBuilder().setPlayerId(PLAYER).build()).join();
-        assertError(failed, LoginErrorTip.login_error.kLoginRedisSetFailed_VALUE);
+        assertError(failed, LoginErrorTip.login_error.kLoginRedisError_VALUE);
 
         // 3. 已越过未成年人可玩截止时刻 -> 拒绝（kLoginMinorPlayTimeOver）
         org.mockito.Mockito.doReturn("||" + (nowMs - 1_000L)).when(map).get(org.mockito.ArgumentMatchers.anyString());

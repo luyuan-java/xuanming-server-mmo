@@ -105,6 +105,9 @@ class ClassSkillClientTest {
                 .allSatisfy(row -> assertThat(row.getCasterMask() & 2).isEqualTo(2));
         assertThat(f.upgrade(10018, 0).getErrorMessage().getId()).isEqualTo(com.game.table.SkillErrorTip.skill_error.kSkillNotInClass_VALUE);
         assertThat(f.upgrade(petId + 1, 10018, 0).getErrorMessage().getId()).isEqualTo(com.game.table.PetErrorTip.pet_error.kPetNotFound_VALUE);
+        assertThat(f.upgrade(petId, 10018, 0).getErrorMessage().getId())
+                .isEqualTo(com.game.table.SkillErrorTip.skill_error.kSkillCraftBookRequired_VALUE);
+        f.player().craft().replace(f.player().craft().state().toBuilder().addBookUnlockedSkillIds(10018).build());
         assertThat(f.upgrade(petId, 10018, 0).getUpgradedCount()).isEqualTo(1);
         long paid = f.player().wallet().balance(0);
         assertThat(paid).isLessThan(10000);
@@ -211,6 +214,7 @@ class ClassSkillClientTest {
 
     @Test void 治疗被动按现代初始化效果修习后立即推人物支援面板() throws Exception {
         var f = new Fixture(funded(),1);
+        f.player().craft().replace(f.player().craft().state().toBuilder().addBookUnlockedSkillIds(12005).build());
         assertThat(f.upgrade(12005,0).getUpgradedCount()).isEqualTo(1);
         var pushes = f.sink.to(1,11);
         assertThat(pushes).extracting(e -> e.getMessageId()).containsExactly(

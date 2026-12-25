@@ -54,7 +54,7 @@ public final class TradeWorkerPool implements Executor, AutoCloseable, MeterBind
         pool.shutdown();
         try {
             if (!pool.awaitTermination(drainTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                log.warn("{} 线程池 {} 内未排空，中断剩余任务", NAME, drainTimeout);
+                log.warn("{} pool did not drain within {}, interrupting the remaining tasks", NAME, drainTimeout);
                 pool.shutdownNow();
             }
         } catch (InterruptedException e) {

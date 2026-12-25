@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 整栈开发夹具权威初始化：
-# 1) 以独立 schema 主体调用 InitializeRouteAuthority --command fresh-schema 建路由+玩家表并播种 route_meta / 64 片围栏；
+# 1) 以独立 schema 主体调用 InitializeRouteAuthority --command fresh-schema 建路由+玩家表并播种 route_meta；
 # 2) 以独立 operator 主体调用 InitializeRouteAuthority --command register 注册 <ns>_app@% 并写出 /boot/grant/grant.json(.sha256)。
 set -euo pipefail
 if [[ "$(id -u)" == "0" ]]; then
@@ -38,18 +38,12 @@ init_dir="/tmp/route-init"
 rm -rf "$init_dir"
 mkdir -m 700 "$init_dir"
 
-# fresh-schema 拒绝任何含 '.' 的语句正文（防跨库限定名），仅在临时拷贝中清除玩家表 COMMENT 中的点号，不改源码。
-{
-  cat /route-schema.sql
-  printf '\n'
-  sed -E '/^[[:space:]]*--/d; s/\./ /g' /player-schema.sql
-} > "$init_dir/fresh-schema.sql"
+{ cat /route-schema.sql; printf '\n'; cat /player-schema.sql; } > "$init_dir/fresh-schema.sql"
 
 java -cp /app/app.jar:/app/lib/* com.game.data.tools.InitializeRouteAuthority \
   --command fresh-schema \
   --schema-file "$init_dir/fresh-schema.sql" \
   --generation "$GAME_ROUTE_GENERATION" \
-  --zones "${GAME_INITIAL_ZONES:-1}" \
   --expect-database "$GAME_NAMESPACE"
 
 printf 'game:\n  namespace: %s\n' "$GAME_NAMESPACE" > "$init_dir/runtime.yaml"

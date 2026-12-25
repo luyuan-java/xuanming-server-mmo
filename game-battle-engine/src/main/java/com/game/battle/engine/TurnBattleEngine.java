@@ -3,14 +3,16 @@ package com.game.battle.engine;
 import com.game.common.combat.CombatDamageRules;
 import com.game.common.combatai.MonsterUtilityAi;
 import com.game.common.math.Unsigned;
+import com.game.localization.ServerTextIds;
 import com.game.proto.BaseAttributesComp;
 import com.game.proto.BattleAction;
+import com.game.proto.BattleActorBuildSummary;
 import com.game.proto.BattleActorState;
+import com.game.proto.BattleAutoCommand;
 import com.game.proto.BattleBuffEntry;
 import com.game.proto.BattleEventItem;
 import com.game.proto.BattleHighlightKind;
 import com.game.proto.BattleItemEntry;
-import com.game.proto.BattleMonsterDefeat;
 import com.game.proto.BattleParticipationFact;
 import com.game.proto.BattlePetSnapshot;
 import com.game.proto.BattlePingKind;
@@ -19,6 +21,7 @@ import com.game.proto.BattlePrepPetOption;
 import com.game.proto.BattlePrepPlayerState;
 import com.game.proto.BattlePrepSealOption;
 import com.game.proto.BattlePrepState;
+import com.game.proto.BattleRewardProfile;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.BattleStateS2C;
 import com.game.proto.BattleSurrenderVoteState;
@@ -36,13 +39,14 @@ import com.game.proto.eBattleActorType;
 import com.game.proto.eBattleEventType;
 import com.game.proto.eBattleHitKind;
 import com.game.proto.eBattleOutcome;
+import com.game.proto.eBattleSkillBlockReason;
 import com.game.table.BuffTable;
 import com.game.table.DungeonTable;
 import com.game.table.MatchErrorTip;
 import com.game.table.MonsterTable;
-import com.game.table.Monsterdrop;
 import com.game.table.SkillTable;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -51,6 +55,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.stream.Stream;
 
 /**
  * 回合制战斗确定性引擎：一场战斗一个实例（基线 {@code turn_battle_engine.{h,cpp}}，规格 docs/porting/battle-engine-spec.md）。
@@ -63,8 +68,8 @@ import java.util.TreeSet;
  *
  * <p>生命周期：只能经 {@link #start(CreateBattleRequest, BattleData)} 得到；开局失败不产生实例（D1）。
  *
- * <p>内部分工（规格 §10.2）：本类负责开局、行动收集、回合编排（普攻 / 技能 / 防御 / 逃跑）、冷却、胜负、掉落、结算与快照；
- * {@link ActionChecks}（校验链）、{@link BuffEngine}（buff）、{@link ItemLedger}（道具）只是按职责拆开的文件，
+ * <p>内部分工（规格 §10.2）：本类负责开局、行动收集、回合编排（普攻 / 技能 / 防御 / 逃跑）、冷却、胜负、发奖、结算与快照；
+ * {@link ActionChecks}（校验链）、{@link BuffEngine}（buff）、{@link ItemLedger}（道具）、{@link BattleRewards}（奖励档）只是按职责拆开的文件，
  * 与本类共用同一份 {@link BattleContext}（单位、RNG、事件日志等），调用顺序严格照基线，尤其是规格 §8.4 的每个随机数消耗点。
  */
 public final class TurnBattleEngine {
@@ -74,9 +79,12 @@ public final class TurnBattleEngine {
             .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK)
             .setTargetId(0)
             .build();
+    private static final BattleAction DEFEND_ACTION = BattleAction.newBuilder()
+            .setActionType(eBattleActionType.BATTLE_ACTION_DEFEND)
+            .build();
 
-    /** 怪物的固定名字（{@code engine.cpp:267}）。 */
-    private static final String MONSTER_NAME = "野怪";
+    /** 战报「看配装」每人最多列几个技能。 */
+    private static final int REPLAY_BUILD_MAX_SKILLS = 12;
 
     /** 开局请求（不可变）；道具余量另由 {@link ItemLedger} 承载，不就地改它（规格 §1.1）。 */
     private final CreateBattleRequest request;
@@ -89,6 +97,10 @@ public final class TurnBattleEngine {
     private final BattleScriptEvaluator scriptEvaluator;
     /** actor_id → 本回合行动；按 actor_id 无符号升序（基线 {@code std::map}）。现在只做查找，用有序容器防止日后有人遍历它。 */
     private final NavigableMap<Long, BattleAction> pendingActions = new TreeMap<>(Long::compareUnsigned);
+    /** actor_id → 本场最近一次手动下的普攻 / 技能 / 防御，点「自动」时存的就是它。 */
+    private final Map<Long, BattleAction> lastManualCommands = new HashMap<>();
+    /** actor_id → 点「自动」时保存的指令，之后每回合照它出手，关掉自动即删（规格 §2.3.1）。 */
+    private final Map<Long, BattleAction> autoCommands = new HashMap<>();
     /** 副本怪物 HFSM + 行为树 + 定点效用 AI 控制器（有序容器保确定性，不消耗 RNG）。 */
     private final NavigableMap<Long, DungeonMonsterAi.Controller> monsterAiControllers =
             new TreeMap<>(Long::compareUnsigned);
@@ -105,8 +117,11 @@ public final class TurnBattleEngine {
     /** uint32；回合上限（{@code engine.h:228}）。 */
     private int maxRounds = BattleConstants.DEFAULT_MAX_ROUNDS;
     private eBattleOutcome outcome = eBattleOutcome.BATTLE_OUTCOME_ONGOING;
+    /** PVE 开局冻结的通用奖励档；其余模式保持空档，永不发奖。 */
+    private BattleRewardProfile rewardProfile = BattleRewardProfile.getDefaultInstance();
     /** 最近一回合的出手序（含回合中途被跳过者）；下一次结算前保持不变（{@code engine.h:62-65}）。 */
     private List<Long> lastActionOrder = List.of();
+    private int lastActedCount;
     /** 论剑排位参与事实（有序容器保确定性，不消耗 RNG）。 */
     private final TreeSet<Long> enteredPlayers = new TreeSet<>(Long::compareUnsigned);
     private final TreeSet<Long> manualActionPlayers = new TreeSet<>(Long::compareUnsigned);
@@ -114,6 +129,7 @@ public final class TurnBattleEngine {
     private final TreeSet<Long> hadOperableTurnPlayers = new TreeSet<>(Long::compareUnsigned);
     /** 帮战守旗阵 AI 托管玩家集合：强制自动出手、拒收手动输入、不建个人结算。 */
     private final TreeSet<Long> aiControlledPlayers = new TreeSet<>(Long::compareUnsigned);
+    private final List<String> garrisonWarnings = new ArrayList<>();
     /** PVP 延迟投降状态与连续未手动挂机计数（确定性、零挂钟）。 */
     private int surrenderedTeam = -1;
     private final BattleSurrenderVoteState.Builder[] teamSurrenderVotes = new BattleSurrenderVoteState.Builder[] {
@@ -181,6 +197,7 @@ public final class TurnBattleEngine {
         final List<Integer> nominatedCloneSkillIds = new ArrayList<>();
     }
 
+    /** {@code errorTip} 成功是 {@link ActionChecks#SUCCESS}（基线 {@code kSuccess}），不是 0；下面两个结果同此。 */
     public record SurrenderVoteResult(int errorTip, BattleSurrenderVoteState voteState) {
     }
 
@@ -213,6 +230,11 @@ public final class TurnBattleEngine {
     /** 开局时被忽略的非法战斗剧本及英文原因（由 battle 节点打 ERROR 日志）。 */
     public List<String> scriptRejections() {
         return scriptEvaluator.rejections();
+    }
+
+    /** 守旗阵托管快照里失效、开局时放宽处理（不带装备效果 / 不上场）的条目，英文（由 battle 节点打 WARN 日志）。 */
+    public List<String> garrisonWarnings() {
+        return List.copyOf(garrisonWarnings);
     }
 
     // =====================================================================================================
@@ -276,7 +298,8 @@ public final class TurnBattleEngine {
 
         TurnBattleEngine engine = new TurnBattleEngine(request, data);
 
-        // 模块 A/B：校验并加载阵法（0..5）与五行幻境上下文（1..10 层、101..503 符印）。
+        // 模块 A/B：校验并加载阵法（0..5）与五行幻境上下文（V1 为 1..10 层与 101..503 符印；V2 为 1..6 关、战斗类关卡，另收 601..643 奇策）。
+        boolean[] teamFormationFrozen = new boolean[2];
         for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
             int formId = snapshot.getFormationId();
             if (!WuxingExpansionRules.isValidFormationId(formId)) {
@@ -284,14 +307,20 @@ public final class TurnBattleEngine {
                         "五行阵法配置非法: battle_id=" + Long.toUnsignedString(request.getBattleId())
                                 + " formation_id=" + Integer.toUnsignedString(formId));
             }
-            if (formId != 0 && Integer.compareUnsigned(snapshot.getTeamIndex(), 1) <= 0) {
-                engine.ctx.setTeamFormationId(snapshot.getTeamIndex(), formId);
+            // 组队取 1 号位（本阵营最先进名单的玩家）的阵法；他没布阵全队就没有，不往后找队友的
+            int team = snapshot.getTeamIndex();
+            if (Integer.compareUnsigned(team, 1) <= 0 && !teamFormationFrozen[team]) {
+                teamFormationFrozen[team] = true;
+                engine.ctx.setTeamFormationId(team, formId);
             }
             if (snapshot.hasTowerContext() && snapshot.getTowerContext().getFloor() != 0) {
                 var tc = snapshot.getTowerContext();
+                boolean realmV2 = Integer.compareUnsigned(tc.getRealmVersion(), WuxingRealmRules.VERSION) >= 0;
+                int maxFloor = realmV2 ? WuxingRealmRules.MAX_NODES : WuxingExpansionRules.TOWER_MAX_FLOORS;
                 if (request.getMatchMode() != BattleConstants.MATCH_MODE_PVE_SOLO
                         || engine.ctx.hasTowerContext()
-                        || tc.getFloor() < 1 || tc.getFloor() > WuxingExpansionRules.TOWER_MAX_FLOORS
+                        || tc.getFloor() < 1 || tc.getFloor() > maxFloor
+                        || (realmV2 && !WuxingRealmRules.isCombatNodeKind(tc.getNodeKind()))
                         || tc.getRunId() == 0L) {
                     return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
                             "五行幻境上下文非法: battle_id=" + Long.toUnsignedString(request.getBattleId())
@@ -299,12 +328,16 @@ public final class TurnBattleEngine {
                 }
                 for (int sigilId : tc.getActiveSigilIdsList()) {
                     var def = WuxingExpansionRules.findTowerSigil(sigilId);
-                    if (def.id() == 0) {
+                    if (def.id() == 0 && !(realmV2 && WuxingRealmRules.isValidBoonId(sigilId))) {
                         return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
                                 "五行幻境符印非法: battle_id=" + Long.toUnsignedString(request.getBattleId())
                                         + " sigil_id=" + Integer.toUnsignedString(sigilId));
                     }
                     engine.ctx.towerSigilTotals().add(def);
+                }
+                if (realmV2) {
+                    tc = tc.toBuilder()
+                            .setActiveResonanceElement(engine.ctx.realm.enableV2(tc.getActiveSigilIdsList())).build();
                 }
                 engine.ctx.setTowerContext(tc);
                 if (tc.getLeylineElement() != com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED) {
@@ -351,6 +384,7 @@ public final class TurnBattleEngine {
             if (!hasExplicitRoundLimit) {
                 engine.maxRounds = Math.min(engine.maxRounds, BattleConstants.GUILD_WAR_DEFAULT_MAX_ROUNDS);
             }
+            engine.ctx.setGuildWarFrenzyStartRound(request.getActivityContext().getGuildWar().getFrenzyStartRound());
         }
         // 道友切磋坊 / 论剑 V7 自定义切磋规则校验与冻结（对齐 C++ turn_battle_engine.cpp:336-350, 453-455）。
         if (request.hasCustomDuelRules()) {
@@ -428,6 +462,7 @@ public final class TurnBattleEngine {
                         ? duelCloneRule : rankedCloneRule;
             }
             engine.ctx.setSkillCloneRule(engine.skillCloneRule);
+            engine.ctx.setClonedSkillIds(engine.clonedSkillIds);
             if (engine.skillCloneRule != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE) {
                 if (engine.ctx.isPve() || !engine.usesFreePreset() || engine.isRankedBattle()) {
                     return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
@@ -453,11 +488,8 @@ public final class TurnBattleEngine {
             int overrideRounds = request.hasJianghuDuelContext()
                     ? request.getJianghuDuelContext().getRoundLimitOverride()
                     : 0;
-            if (overrideRounds >= 1 && overrideRounds <= 100) {
-                engine.maxRounds = overrideRounds;
-            } else {
-                engine.maxRounds = BattleConstants.JIANGHU_DUEL_DEFAULT_MAX_ROUNDS;
-            }
+            engine.maxRounds = overrideRounds == 0 ? BattleConstants.JIANGHU_DUEL_DEFAULT_MAX_ROUNDS
+                    : (int) Math.min(Integer.toUnsignedLong(overrideRounds), 100L);
         }
         // 瑞兽迎春硬性准入门禁：boss_trial_kind=7 必须且仅能携带合法冻结的 FESTIVAL_BEAST 上下文、单人携单只锁定出战宝宝。
         boolean hasFestivalActivity = request.hasActivityContext()
@@ -540,7 +572,7 @@ public final class TurnBattleEngine {
                     || hasTowerReq
                     || request.hasCustomDuelRules()
                     || requestedVowMask != 0
-                    || !TacticalPuzzleRules.isValidContext(request.getTacticalPuzzleContext())) {
+                    || !TacticalPuzzleRules.isValidContext(request.getTacticalPuzzleContext(), request.getPlayers(0))) {
                 return new BattleStart.Rejected(InitRejection.INVALID_PLAYER,
                         "万象残局坊开局上下文非法: battle_id=" + Long.toUnsignedString(request.getBattleId())
                                 + " config_id=" + Integer.toUnsignedString(request.getBattleConfigId()));
@@ -559,6 +591,44 @@ public final class TurnBattleEngine {
             engine.ctx.encounter.configureTrial(
                     request.getTrialContext().getGuardMonsterTableId(),
                     request.getTrialContext().getGuardStanceBuffId());
+        }
+
+        // 灵脉与周词缀在单位入场前就定好：开场绝学给的护盾（守主灵契、合纵星阵）也要吃它们的加成。
+        // 灵脉以残局题面为先，再是幻境（上面已设），最后才是锦标赛。
+        if (engine.tacticalPuzzleContext != null
+                && engine.tacticalPuzzleContext.getSpec().getLeylineElement() != com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED) {
+            engine.ctx.setActiveTournamentLeyline(engine.tacticalPuzzleContext.getSpec().getLeylineElement());
+        } else if (engine.ctx.activeTournamentLeyline() == com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED
+                && request.hasTournamentContext()) {
+            engine.ctx.setActiveTournamentLeyline(request.getTournamentContext().getLeylineElement());
+        }
+        // 赛季全员对称周环境词缀：未启用锦标赛五行灵脉、非瑞兽迎春/五行幻境爬塔/万象残局坊且全体玩家快照一致携带 1..4 时激活，分歧 fail-closed 退回 0。
+        boolean hasFestival = request.hasActivityContext()
+                && request.getActivityContext().getKind() == eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST;
+        boolean hasTower = request.getPlayersList().stream()
+                .anyMatch(p -> p.hasTowerContext() && p.getTowerContext().getFloor() != 0);
+        if (engine.ctx.activeTournamentLeyline() == com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED
+                && !hasFestival && !hasTower && !request.hasCustomDuelRules()
+                && engine.tacticalPuzzleContext == null
+                && request.getPlayersCount() > 0) {
+            int unanimous = SeasonRules.WEEKLY_AFFIX_NONE;
+            boolean consistent = true;
+            for (BattlePlayerSnapshot snap : request.getPlayersList()) {
+                int candidate = snap.getSeasonWeeklyAffixId();
+                if (!SeasonRules.isValidWeeklyAffixId(candidate)) {
+                    consistent = false;
+                    break;
+                }
+                if (unanimous == SeasonRules.WEEKLY_AFFIX_NONE) {
+                    unanimous = candidate;
+                } else if (unanimous != candidate) {
+                    consistent = false;
+                    break;
+                }
+            }
+            if (consistent && SeasonRules.isValidWeeklyAffixId(unanimous)) {
+                engine.ctx.setActiveSeasonWeeklyAffixId(unanimous);
+            }
         }
 
         BattleStart.Rejected rejected = engine.initPlayers();
@@ -590,10 +660,16 @@ public final class TurnBattleEngine {
             return rejected;
         }
         if (engine.ctx.isPve()) {
-            rejected = engine.initMonsters();
-            if (rejected != null) {
-                return rejected;
+            rejected = engine.freezeRewardProfile();
+            if (rejected == null) {
+                rejected = engine.initMonsters();
             }
+        } else if (engine.isGuardianSiege() && !data.dungeonMonsterIds(request.getBattleConfigId()).isEmpty()) {
+            // 守卫模板没配怪物组时不刷兜底野怪，由下面的两侧检查拒开；奖励由 guild 结算，不走 PVE 奖励档
+            rejected = engine.initMonsters();
+        }
+        if (rejected != null) {
+            return rejected;
         }
 
         // 两侧都必须有单位（engine.cpp:96-104）：team 0 记 A 方，其余一律记 B 方
@@ -619,14 +695,14 @@ public final class TurnBattleEngine {
                 engine.buffs.sanitizeSnapshotBuffs(unit);
             }
         }
+        engine.scriptEvaluator.bind(request);
+        engine.bindDungeonMonsterAis(monsterAiProfiles, autoHumanLikeMonsterAi);
         // 战前 15 秒明牌变阵期间延迟到 finalizePrepPhase 锁阵后再初始化开场光环/被动，防止被换掉的首发宠残留旧光环。
         if (!engine.prepActive) {
             engine.rebuildMidBattleStandbyPools();
             engine.ctx.configured.initialize();
         }
-        engine.scriptEvaluator.bind(request);
         engine.ctx.encounter.initSpecialState(request.getMatchMode(), engine.maxRounds);
-        engine.bindDungeonMonsterAis(monsterAiProfiles, autoHumanLikeMonsterAi);
         if (engine.tacticalPuzzleContext != null) {
             engine.applyTacticalPuzzleSetup();
             var puzzleSpec = engine.tacticalPuzzleContext.getSpec();
@@ -634,46 +710,10 @@ public final class TurnBattleEngine {
                 engine.bannedSkillIds.add(puzzleSpec.getBannedSkillId());
                 engine.ctx.setBannedSkills(engine.bannedSkillIds);
             }
-            if (puzzleSpec.getLeylineElement() != com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED) {
-                engine.ctx.setActiveTournamentLeyline(puzzleSpec.getLeylineElement());
-                engine.applyTournamentEarthShieldIfActive();
-            }
         }
-        // 锦标赛 V2 五行灵脉与五行阵法/幻境开局护盾：非变阵期立刻赋予，变阵期延后到 finalizePrepPhase 锁阵后统一赋予。
-        if (request.hasTournamentContext()) {
-            var leyline = request.getTournamentContext().getLeylineElement();
-            engine.ctx.setActiveTournamentLeyline(leyline);
-        }
+        // 五行灵脉、五行阵法与幻境的开局护盾：非变阵期立刻赋予，变阵期延后到 finalizePrepPhase 锁阵后统一赋予。
         if (!engine.prepActive) {
             engine.applyTournamentEarthShieldIfActive();
-        }
-        // 赛季全员对称周环境词缀：未启用锦标赛五行灵脉、非瑞兽迎春/五行幻境爬塔/万象残局坊且全体玩家快照一致携带 1..4 时激活，分歧 fail-closed 退回 0。
-        boolean hasFestival = request.hasActivityContext()
-                && request.getActivityContext().getKind() == eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST;
-        boolean hasTower = request.getPlayersList().stream()
-                .anyMatch(p -> p.hasTowerContext() && p.getTowerContext().getFloor() != 0);
-        if (engine.ctx.activeTournamentLeyline() == com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED
-                && !hasFestival && !hasTower && !request.hasCustomDuelRules()
-                && engine.tacticalPuzzleContext == null
-                && request.getPlayersCount() > 0) {
-            int unanimous = SeasonRules.WEEKLY_AFFIX_NONE;
-            boolean consistent = true;
-            for (BattlePlayerSnapshot snap : request.getPlayersList()) {
-                int candidate = snap.getSeasonWeeklyAffixId();
-                if (!SeasonRules.isValidWeeklyAffixId(candidate)) {
-                    consistent = false;
-                    break;
-                }
-                if (unanimous == SeasonRules.WEEKLY_AFFIX_NONE) {
-                    unanimous = candidate;
-                } else if (unanimous != candidate) {
-                    consistent = false;
-                    break;
-                }
-            }
-            if (consistent && SeasonRules.isValidWeeklyAffixId(unanimous)) {
-                engine.ctx.setActiveSeasonWeeklyAffixId(unanimous);
-            }
         }
         // 首领试炼周常金周反向考验：敌方全体开局获得 8% 最大气血金甲护盾。
         if (weeklyAffixId == BossTrialWeeklyAffixRules.AFFIX_METAL) {
@@ -752,8 +792,15 @@ public final class TurnBattleEngine {
                     var firstArtifact = effects.getArtifacts(0);
                     effects = effects.toBuilder().clearArtifacts().addArtifacts(firstArtifact).build();
                 }
-                if (!BattleEquipment.initialize(actor, effects))
-                    return new BattleStart.Rejected(InitRejection.INVALID_PLAYER, "装备快照非法");
+                if (!BattleEquipment.initialize(actor, effects)) {
+                    // 守旗阵托管快照是成员登记时抓拍的，之后改过配表就可能对不上：不带装备效果照常上阵，不让一份旧快照拦住整局攻旗。
+                    // 真人快照取自这一刻，对不上照旧拒绝开局。
+                    if (!snapshot.getAiControlled()) {
+                        return new BattleStart.Rejected(InitRejection.INVALID_PLAYER, "装备快照非法");
+                    }
+                    garrisonWarnings.add("garrison snapshot equipment effects rejected; fighting without them: player_id="
+                            + Long.toUnsignedString(playerId));
+                }
             }
             if (snapshot.hasCombat()) actor.setCombat(snapshot.getCombat());
             // 参战 buff 原样拷贝；实例号也纳入局内自增域，避免与新加 buff 撞号
@@ -794,6 +841,12 @@ public final class TurnBattleEngine {
             if (snapshot.getAiControlled()) {
                 actor.setIsAuto(true);
                 aiControlledPlayers.add(playerId);
+            } else if (snapshot.getOfflineHosted()) {
+                // 挂机月卡离线托管：没有客户端来开自动，开局就托管；算进房 + 显式自动，参战判定与结算同在线玩家。
+                // 不进 aiControlledPlayers：重连后 setActorAuto 可取消（afk-offline-hosted-battle.md §3）。
+                actor.setIsAuto(true);
+                explicitAutoPlayers.add(playerId);
+                enteredPlayers.add(playerId);
             }
             ctx.units().add(new BattleUnit(actor));
 
@@ -811,49 +864,76 @@ public final class TurnBattleEngine {
      * actor_id = 宝宝号段 + 序号，真实 pet_id 另存。pet_id 为 0 拒；同一只宝宝（按 pet_id）已入场拒；快照自带的 owner_player_id
      * 非 0 且不等于所在快照的玩家拒（归属只认所在快照）。与主人同队、恒为挂机，技能按玩家相同规则过滤，不建结算条目。
      *
+     * <p>守旗阵托管快照是成员登记时抓拍的，里面的灵宠此后可能已交易给本局的进攻方或别的守旗成员：真人快照里的灵宠优先，托管快照里
+     * 重号或已失效的那只不上场（托管之间按快照顺序先到先得），不拒绝开局——否则两名成员先后带同一只灵宠登记，本帮灵脉就永远打不了。
+     *
      * @return 拒绝原因；全部成功返回 null
      */
     private BattleStart.Rejected initPets() {
         nextPetActorIndex = 0;
-        boolean allowTempPet = usesFreePreset();
+        TreeSet<Long> livePetIds = new TreeSet<>(Long::compareUnsigned);
+        for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
+            if (!snapshot.getAiControlled()) {
+                snapshot.getPetsList().forEach(pet -> livePetIds.add(pet.getPetId()));
+            }
+        }
         for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
             if (snapshot.getTeamIndex() == 0 && ctx.hasTrialVow(TrialJournalRules.VOW_NO_PET)) {
                 continue;
             }
             for (BattlePetSnapshot pet : snapshot.getPetsList()) {
-                boolean competitiveTemp = pet.getCompetitiveTemporary();
-                if (competitiveTemp && !allowTempPet) {
-                    return new BattleStart.Rejected(InitRejection.PET_ID_ZERO,
-                            "非免费预设对局禁止临时竞技宝宝: battle_id=" + Long.toUnsignedString(request.getBattleId())
-                                    + " player_id=" + Long.toUnsignedString(snapshot.getPlayerId()));
+                BattleStart.Rejected rejected = rejectPet(snapshot, pet);
+                if (rejected == null && snapshot.getAiControlled() && pet.getPetId() != 0 && livePetIds.contains(pet.getPetId())) {
+                    rejected = duplicatePet(pet);
                 }
-                if (pet.getPetId() == 0 && !(competitiveTemp && allowTempPet)) {
-                    return new BattleStart.Rejected(InitRejection.PET_ID_ZERO,
-                            "宝宝 pet_id 为 0: battle_id=" + Long.toUnsignedString(request.getBattleId())
-                                    + " player_id=" + Long.toUnsignedString(snapshot.getPlayerId()));
+                BattleActorState.Builder actor = rejected != null ? null : buildPetActor(snapshot, pet,
+                        BattleConstants.PET_ACTOR_ID_BASE + nextPetActorIndex, ctx.nextFormationSlot(snapshot.getTeamIndex()));
+                if (rejected == null && actor == null) {
+                    rejected = new BattleStart.Rejected(InitRejection.INVALID_PLAYER, "宝宝条目快照非法");
                 }
-                if (pet.getPetId() != 0 && petAlreadyJoined(pet.getPetId())) {
-                    return new BattleStart.Rejected(InitRejection.DUPLICATE_PET,
-                            "CreateBattle 同一只宝宝重复参战: battle_id=" + Long.toUnsignedString(request.getBattleId())
-                                    + " pet_id=" + Long.toUnsignedString(pet.getPetId()));
+                if (rejected == null) {
+                    nextPetActorIndex++;
+                    ctx.units().add(new BattleUnit(actor));
+                } else if (snapshot.getAiControlled()) {
+                    garrisonWarnings.add("garrison snapshot pet skipped: player_id=" + Long.toUnsignedString(snapshot.getPlayerId())
+                            + " pet_id=" + Long.toUnsignedString(pet.getPetId()) + " reason=" + rejected.reason());
+                } else {
+                    return rejected;
                 }
-                long actorId = BattleConstants.PET_ACTOR_ID_BASE + nextPetActorIndex;
-                nextPetActorIndex++;
-                if (pet.getOwnerPlayerId() != 0 && pet.getOwnerPlayerId() != snapshot.getPlayerId()) {
-                    return new BattleStart.Rejected(InitRejection.PET_OWNER_MISMATCH,
-                            "CreateBattle 宝宝归属与所在快照不一致: battle_id=" + Long.toUnsignedString(request.getBattleId())
-                                    + " pet_id=" + Long.toUnsignedString(pet.getPetId())
-                                    + " owner=" + Long.toUnsignedString(pet.getOwnerPlayerId())
-                                    + " snapshot_player=" + Long.toUnsignedString(snapshot.getPlayerId()));
-                }
-                BattleActorState.Builder actor = buildPetActor(snapshot, pet, actorId, ctx.nextFormationSlot(snapshot.getTeamIndex()));
-                if (actor == null) {
-                    return new BattleStart.Rejected(InitRejection.INVALID_PLAYER, "宝宝条目快照非法");
-                }
-                ctx.units().add(new BattleUnit(actor));
             }
         }
         return null;
+    }
+
+    /** 宝宝条目能不能进场：临时竞技宝宝只限免费预设、pet_id 必填、同一只不重复参战、归属与所在快照一致。可以进场返回 null。 */
+    private BattleStart.Rejected rejectPet(BattlePlayerSnapshot snapshot, BattlePetSnapshot pet) {
+        if (pet.getCompetitiveTemporary() && !usesFreePreset()) {
+            return new BattleStart.Rejected(InitRejection.PET_ID_ZERO,
+                    "非免费预设对局禁止临时竞技宝宝: battle_id=" + Long.toUnsignedString(request.getBattleId())
+                            + " player_id=" + Long.toUnsignedString(snapshot.getPlayerId()));
+        }
+        if (pet.getPetId() == 0 && !pet.getCompetitiveTemporary()) {
+            return new BattleStart.Rejected(InitRejection.PET_ID_ZERO,
+                    "宝宝 pet_id 为 0: battle_id=" + Long.toUnsignedString(request.getBattleId())
+                            + " player_id=" + Long.toUnsignedString(snapshot.getPlayerId()));
+        }
+        if (pet.getPetId() != 0 && petAlreadyJoined(pet.getPetId())) {
+            return duplicatePet(pet);
+        }
+        if (pet.getOwnerPlayerId() != 0 && pet.getOwnerPlayerId() != snapshot.getPlayerId()) {
+            return new BattleStart.Rejected(InitRejection.PET_OWNER_MISMATCH,
+                    "CreateBattle 宝宝归属与所在快照不一致: battle_id=" + Long.toUnsignedString(request.getBattleId())
+                            + " pet_id=" + Long.toUnsignedString(pet.getPetId())
+                            + " owner=" + Long.toUnsignedString(pet.getOwnerPlayerId())
+                            + " snapshot_player=" + Long.toUnsignedString(snapshot.getPlayerId()));
+        }
+        return null;
+    }
+
+    private BattleStart.Rejected duplicatePet(BattlePetSnapshot pet) {
+        return new BattleStart.Rejected(InitRejection.DUPLICATE_PET,
+                "CreateBattle 同一只宝宝重复参战: battle_id=" + Long.toUnsignedString(request.getBattleId())
+                        + " pet_id=" + Long.toUnsignedString(pet.getPetId()));
     }
 
     private BattleActorState.Builder buildPetActor(BattlePlayerSnapshot ownerSnap, BattlePetSnapshot pet,
@@ -871,7 +951,8 @@ public final class TurnBattleEngine {
                 .setTeamIndex(ownerSnap.getTeamIndex())
                 .setOwnerPlayerId(ownerSnap.getPlayerId())
                 .setPetTableId(pet.getPetTableId())
-                .setName(pet.getPetName())
+                // 玩家起过名就用玩家的名；没起过发 Pet 表令牌，客户端按当前语种显示物种名
+                .setName(pet.getPetName().isEmpty() ? ServerTextIds.encodeTable("Pet", pet.getPetTableId(), "name") : pet.getPetName())
                 .setLevel(pet.getLevel())
                 .setAttributes(attributes)
                 .setMaxHealth(fallbackMax(pet.getMaxHealth(), attributes.getHealth()))
@@ -901,7 +982,8 @@ public final class TurnBattleEngine {
             }
             actor.addSkillTableIds(skillTableId);
         }
-        if (actor.getSkillRanksCount() > 0) actor.setIsAuto(false);
+        // 守旗阵托管快照的灵宠没有真人出指令：一直托管出手，否则全员就绪每回合都要等它到超时。
+        if (actor.getSkillRanksCount() > 0 && !ownerSnap.getAiControlled() && !ownerSnap.getOfflineHosted()) actor.setIsAuto(false);
         return actor;
     }
 
@@ -954,6 +1036,7 @@ public final class TurnBattleEngine {
                 }
                 SkillTable row = rowOpt.get();
                 if (row.getBattleModel() != 1 || row.getAbilityKind() != 1
+                        || (row.getCasterMask() & 1) == 0 || row.getMaxBattleUses() != 0 || row.getHealthCostMode() != 0
                         || (row.getClonePoolMask() & requiredMask) != requiredMask) {
                     continue;
                 }
@@ -1180,10 +1263,31 @@ public final class TurnBattleEngine {
         return false;
     }
 
+    /** 冻结本局的通用奖励档：之后配置怎么换都不影响这一局。 */
+    private BattleStart.Rejected freezeRewardProfile() {
+        BattleRewardProfile profile = ctx.data().battleReward(request.getBattleConfigId()).orElse(null);
+        String problem = profile == null ? "no reward profile" : BattleRewards.problemOf(profile, ctx.data()::item);
+        if (problem != null) {
+            return new BattleStart.Rejected(InitRejection.INVALID_REWARD_PROFILE, "battle reward profile rejected: battle_id="
+                    + Long.toUnsignedString(request.getBattleId()) + " battle_config_id="
+                    + Integer.toUnsignedString(request.getBattleConfigId()) + ": " + problem);
+        }
+        rewardProfile = profile;
+        return null;
+    }
+
+    /** 帮战攻旗没带守旗快照（无主灵脉、敌帮没登记守旗阵）：守方是 battle_config_id 指向的灵脉守卫副本模板里的镇守使怪物。 */
+    private boolean isGuardianSiege() {
+        return request.getMatchMode() == BattleConstants.MATCH_MODE_GUILD_WAR_SIEGE
+                && request.getPlayersList().stream().noneMatch(snapshot -> snapshot.getTeamIndex() == 1);
+    }
+
     /**
-     * 怪物入场（{@code InitMonsters}，{@code engine.cpp:240-259}；规格 §1.7），只在 PVE：参考等级 = max(1, 所有玩家快照等级)（宝宝不参与，
-     * uint32）；普通 PVE 按进攻方玩家数循环生成完整怪物组，最多十只，宝宝不计人数。
+     * 怪物入场（{@code InitMonsters}，{@code engine.cpp:240-259}；规格 §1.7），只在 PVE 与没有守旗快照的攻旗局：
+     * 参考等级 = max(1, 所有玩家快照等级)（宝宝不参与，uint32）；普通 PVE 按进攻方玩家数循环生成完整怪物组，最多十只，宝宝不计人数。
      * 活动对局保留固定组；空组仍是每个玩家快照一只兜底怪（id 0）。
+     * 副本表 {@code scale_by_entry_level} 打开的，气血与力量再按参考等级查 {@link BattleConstants#entryLevelScalePct} 缩放（首领试炼、
+     * 护卫救援与野外同一条曲线，受保护的护卫随首领一起缩放，困难档再乘一档）；五行幻境有自己的层数曲线，不叠加。
      */
     private BattleStart.Rejected initMonsters() {
         int referenceLevel = 1;
@@ -1289,6 +1393,17 @@ public final class TurnBattleEngine {
                     .setCapturePetTableId(0);
             return null;
         }
+        // 五行幻境有自己的关卡曲线，不与入场等级缩放叠加。
+        boolean tower = ctx.hasTowerContext();
+        boolean scaleByEntryLevel = !tower && ctx.data().dungeon(request.getBattleConfigId())
+                .filter(dungeon -> dungeon.getScaleByEntryLevel() != 0).isPresent();
+        boolean hardTrial = Integer.compareUnsigned(ctx.encounter.battleDifficulty(), 2) >= 0;
+        long healthBp = tower ? ctx.realm.monsterHealthPct() * 100L
+                : (long) BattleConstants.entryLevelScalePct(referenceLevel, true)
+                * (hardTrial ? BattleConstants.BOSS_TRIAL_HARD_HEALTH_PCT : 100);
+        long strengthBp = tower ? ctx.realm.monsterAttackPct() * 100L
+                : (long) BattleConstants.entryLevelScalePct(referenceLevel, false)
+                * (hardTrial ? BattleConstants.BOSS_TRIAL_HARD_STRENGTH_PCT : 100);
         int monsterIndex = 0;
         for (int monsterTableId : monsterIds) {
             appendMonsterActor(monsterTableId, monsterIndex, referenceLevel);
@@ -1302,6 +1417,13 @@ public final class TurnBattleEngine {
             }
             long unitHpScale = isSupportGuard ? Math.max(1L, (attackerCount + 1L) / 2L) : hpScale;
             long scaledHp = baseHp * unitHpScale;
+            if (tower || scaleByEntryLevel) {
+                scaledHp = scaleAtLeastOne(scaledHp, healthBp);
+                long strength = spawned.state().getAttributes().getStrength();
+                if (strength != 0) {
+                    spawned.state().getAttributesBuilder().setStrength(scaleAtLeastOne(strength, strengthBp));
+                }
+            }
             if (scaledHp != spawned.maxHealth()) {
                 spawned.state().setMaxHealth(scaledHp);
                 spawned.setHealth(scaledHp);
@@ -1319,7 +1441,8 @@ public final class TurnBattleEngine {
     }
 
     /**
-     * 追加一只怪（{@code AppendMonsterActor}，{@code engine.cpp:261-297}）：team 1、名字「野怪」、参考等级、局内号 = 怪物号段 + 序号。
+     * 追加一只怪（{@code AppendMonsterActor}，{@code engine.cpp:261-297}）：team 1、名字「野怪」（文案令牌，可捕捉的用宠物名）、参考等级、
+     * 局内号 = 怪物号段 + 序号。
      * 表行存在<strong>且 health &gt; 0</strong> 才取表属性（speed 为 0 时回落 60），否则全用默认值；表行存在但 health 为 0 时
      * monster_table_id 仍是表 id，击杀照样记账。stamina 与 mana 都是 0；不查重，靠号段隔离。
      */
@@ -1328,7 +1451,7 @@ public final class TurnBattleEngine {
                 .setActorId(BattleConstants.MONSTER_ACTOR_ID_BASE + Integer.toUnsignedLong(monsterIndex))
                 .setActorType(eBattleActorType.BATTLE_ACTOR_TYPE_MONSTER)
                 .setTeamIndex(1)
-                .setName(MONSTER_NAME)
+                .setName(ServerTextIds.encode(ServerTextIds.SERVER_BATTLE_MONSTER_FALLBACK_NAME))
                 .setLevel(referenceLevel)
                 .setMonsterTableId(monsterTableId)
                 .setFormationSlot(ctx.nextFormationSlot(1));
@@ -1355,15 +1478,6 @@ public final class TurnBattleEngine {
                     .setSpeed(BattleConstants.MONSTER_DEFAULT_SPEED);
             actor.setMaxHealth(BattleConstants.MONSTER_DEFAULT_HEALTH);
         }
-        if (ctx.hasTowerContext()) {
-            int floor = ctx.towerContext().getFloor();
-            int hpPct = WuxingExpansionRules.towerMonsterHealthPct(floor);
-            int atkPct = WuxingExpansionRules.towerMonsterAttackPct(floor);
-            long scaledHp = Math.max(1L, Long.divideUnsigned(actor.getMaxHealth() * hpPct, 100L));
-            long scaledStr = Math.max(1L, Long.divideUnsigned(attributes.getStrength() * atkPct, 100L));
-            actor.setMaxHealth(scaledHp);
-            attributes.setHealth(scaledHp).setStrength(scaledStr);
-        }
         var dungeon = ctx.data().dungeon(request.getBattleConfigId());
         var pet = monsterRow.flatMap(row -> ctx.data().pet(row.getCapturePetTableId()));
         if (ctx.isPve() && request.getActivityContext().getKindValue() == 0 && dungeon.isPresent() &&
@@ -1371,9 +1485,16 @@ public final class TurnBattleEngine {
                 pet.isPresent() && pet.get().getAcquisitionTier() == 0 &&
                 Integer.toUnsignedLong(monsterRow.get().getCaptureRate()) > 0 &&
                 Integer.toUnsignedLong(monsterRow.get().getCaptureRate()) <= 10000) {
-            actor.setCapturePetTableId(pet.get().getId()).setCaptureMinLevel(pet.get().getUnlockLevel()).setName(pet.get().getName());
+            actor.setCapturePetTableId(pet.get().getId()).setCaptureMinLevel(pet.get().getUnlockLevel())
+                    .setName(ServerTextIds.encodeTable("Pet", pet.get().getId(), "name"));
         }
         ctx.units().add(new BattleUnit(actor));
+    }
+
+    /** 按万分比缩放（uint64 截断），至少 1。 */
+    private static long scaleAtLeastOne(long value, long basisPoints) {
+        long scaled = Long.divideUnsigned(value * basisPoints, 10000L);
+        return scaled == 0 ? 1L : scaled;
     }
 
     /** 快照没带上限时以当前值为上限（可能为 0）：声明值 &gt; 0（uint64）用声明值（{@code FallbackMax}，{@code engine.cpp:27-29}）。 */
@@ -1390,15 +1511,15 @@ public final class TurnBattleEngine {
         return request.getBattleId();
     }
 
-    /** 是否为论剑排位对局（{@code ranked_context.season_id != 0}）。 */
-    /** 是否为正式论剑排位局（按 season_id != 0 判定）。 */
+    /** 是否为正式论剑排位局（{@code ranked_context.season_id != 0}）。 */
     public boolean isRankedBattle() {
         return request.hasRankedContext() && request.getRankedContext().getSeasonId() != 0;
     }
 
-    /** 是否为免费 3×3 预设娱乐场（护卫救援 / 物法易势 5V5）：仅此开关放行临时竞技宠并隔离场外养成。 */
+    /** 是否为免费 3×3 预设局（护卫救援 / 物法易势 5V5 娱乐场、五行幻境公平试炼）：仅此开关放行临时竞技宠并隔离场外养成。 */
     public boolean usesFreePreset() {
-        return request.hasRankedContext() && request.getRankedContext().getUseFreePreset();
+        return request.getRankedContext().getUseFreePreset()
+                || (ctx.hasTowerContext() && ctx.towerContext().getUseFreePreset());
     }
 
     /** 是否为天墉生死状一期对局（MATCH_MODE_JIANGHU_DUEL=12）。 */
@@ -1505,7 +1626,7 @@ public final class TurnBattleEngine {
                         .setPassed(false)
                         .clearAgreedPlayerIds()
                         .setNextAllowedRound(roundIdx + BattleConstants.PVP_SURRENDER_REJECT_COOLDOWN_ROUNDS);
-                return new SurrenderVoteResult(0, vote.build());
+                return new SurrenderVoteResult(ActionChecks.SUCCESS, vote.build());
             }
             List<Long> ids = new ArrayList<>(vote.getAgreedPlayerIdsList());
             ids.add(playerId);
@@ -1518,9 +1639,9 @@ public final class TurnBattleEngine {
             surrenderedTeam = teamIdx;
             outcome = teamIdx == 0 ? eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN : eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN;
             ctx.encounter.clearActiveTelegraphs();
-            rollDrops();
+            rollRewards();
         }
-        return new SurrenderVoteResult(0, vote.build());
+        return new SurrenderVoteResult(ActionChecks.SUCCESS, vote.build());
     }
 
     /** 返回收信玩家己方队伍当前应展示的投降投票状态（敌方/观众返回 null）。 */
@@ -1539,14 +1660,6 @@ public final class TurnBattleEngine {
             return vote.build();
         }
         return null;
-    }
-
-    public void fillSurrenderVoteForViewer(BattleStateS2C.Builder state, long viewerPlayerId) {
-        state.clearSurrenderVote();
-        BattleSurrenderVoteState vote = surrenderVoteForViewer(viewerPlayerId);
-        if (vote != null) {
-            state.setSurrenderVote(vote);
-        }
     }
 
     private void expireSurrenderVotesForRoundAdvance() {
@@ -1572,11 +1685,10 @@ public final class TurnBattleEngine {
 
     /** 组装该玩家的排位有效参与事实（纯读）。 */
     public BattleParticipationFact buildParticipationFact(long playerId) {
-        BattleUnit actor = ctx.findActor(playerId);
         boolean entered = enteredPlayers.contains(playerId);
         boolean manual = manualActionPlayers.contains(playerId);
         boolean explicitAuto = explicitAutoPlayers.contains(playerId);
-        boolean noOpportunity = actor != null && !actor.fled() && !hadOperableTurnPlayers.contains(playerId);
+        boolean noOpportunity = entered && !hadOperableTurnPlayers.contains(playerId);
         return BattleParticipationFact.newBuilder()
                 .setPlayerId(playerId)
                 .setEnteredRoom(entered)
@@ -1589,7 +1701,7 @@ public final class TurnBattleEngine {
     /** 判定该玩家在排位中是否满足有效参赛口径（与 C++ / Go 逐条一致）。 */
     public boolean didPlayerParticipate(long playerId) {
         BattleUnit actor = ctx.findActor(playerId);
-        if (actor == null || !actor.isPlayer() || actor.fled()) {
+        if (completedRounds() == 0 || actor == null || !actor.isPlayer() || actor.fled()) {
             return false;
         }
         if (manualActionPlayers.contains(playerId)) {
@@ -1599,14 +1711,6 @@ public final class TurnBattleEngine {
             return true;
         }
         return enteredPlayers.contains(playerId) && !hadOperableTurnPlayers.contains(playerId);
-    }
-
-    private boolean isPlayerHardControlled(BattleUnit actor) {
-        return ctx.actorHasBuffOfType(actor, BattleConstants.BUFF_TYPE_STUN)
-                || ctx.actorHasBuffOfType(actor, BattleConstants.BUFF_TYPE_FREEZE)
-                || ctx.configured.hasState(actor, BattleEffect.FREEZE)
-                || ctx.configured.hasState(actor, BattleEffect.SLEEP)
-                || ctx.configured.hasState(actor, BattleEffect.CONFUSION);
     }
 
     public static long splitMix64(long x) {
@@ -1620,10 +1724,6 @@ public final class TurnBattleEngine {
         return splitMix64(seed ^ splitMix64(Integer.toUnsignedLong(roundIndex)) ^ splitMix64(actorId));
     }
 
-    /**
-     * 零副作用的提交预检（{@code ValidateAction}，{@code engine.cpp:333-346}；规格 §2.2）：已结束 → 1005；单位不存在或不是玩家 → 1005；
-     * 已死或已逃 → 1009；其余返回校验链结果。与 {@link #submitAction} 的接受条件逐条同源：{@code == 1000} 等价于这次提交会被收下。
-     */
     /** 论剑 V3 是否处于战前明牌变阵期。 */
     public boolean isInPrepPhase() {
         return prepActive;
@@ -1838,10 +1938,6 @@ public final class TurnBattleEngine {
         }
     }
 
-    public boolean isSkillBanned(int skillTableId) {
-        return ctx.isSkillBanned(skillTableId);
-    }
-
     private static final class BanVoteEntry {
         final int skillId;
         int votes;
@@ -2001,7 +2097,7 @@ public final class TurnBattleEngine {
             if (sealChanged || petChanged || banChanged || protectChanged || cloneChanged) {
                 return new UpdatePrepResult(ActionChecks.FEATURE_UNAVAILABLE, BattlePrepState.getDefaultInstance());
             }
-            return new UpdatePrepResult(0, buildPrepStateForViewer(playerId, 0L));
+            return new UpdatePrepResult(ActionChecks.SUCCESS, buildPrepStateForViewer(playerId, 0L));
         }
         if (selectedSealId != 0) {
             boolean found = false;
@@ -2095,7 +2191,7 @@ public final class TurnBattleEngine {
         if (ready) {
             opt.ready = true;
         }
-        return new UpdatePrepResult(0, buildPrepStateForViewer(playerId, 0L));
+        return new UpdatePrepResult(ActionChecks.SUCCESS, buildPrepStateForViewer(playerId, 0L));
     }
 
     /** 结束战前变阵期：原子替换选定赛季印与首发灵宠，再一次性初始化全部开场光环/成长被动（对齐 C++ {@code FinalizePrepPhase}）。 */
@@ -2267,7 +2363,7 @@ public final class TurnBattleEngine {
             long shieldPct = earthLeyline ? 8L : 0L;
             shieldPct += WuxingExpansionRules.formationOf(ctx.teamFormationId(unit.teamIndex())).openingShieldPct();
             if (ctx.hasTowerContext() && unit.teamIndex() == 0) {
-                shieldPct += ctx.towerSigilTotals().openingShieldPct;
+                shieldPct += ctx.towerSigilTotals().openingShieldPct + ctx.realm.openingShieldPct();
             }
             if (shieldPct > 0L) {
                 long shield = Math.max(1L, Long.divideUnsigned(unit.maxHealth() * shieldPct, 100L));
@@ -2435,8 +2531,9 @@ public final class TurnBattleEngine {
         nextPetActorIndex++;
 
         BattleUnit summoned = new BattleUnit(rebuilt);
-        if (actor.isAuto() && summoned.state().getSkillRanksCount() != 0) {
-            summoned.setAuto(true);
+        // 带技能的新宠跟主人此刻的自动状态走：开局快照只记离线托管，主人中途开关过自动就不准了
+        if (summoned.state().getSkillRanksCount() != 0) {
+            summoned.setAuto(actor.isAuto());
         }
         if (existingIdx >= 0) {
             pendingActions.remove(ctx.units().get(existingIdx).actorId());
@@ -2447,7 +2544,6 @@ public final class TurnBattleEngine {
 
         summonPetRemainingByPlayer.put(ownerId, 0);
         standbyPetPoolByPlayer.remove(ownerId);
-        ctx.encounter.recordEffectiveContribution(actor);
 
         ctx.events().append(eBattleEventType.BATTLE_EVENT_SUMMON_PET, ownerId, newActorId)
                 .setSkillTableId(summoned.state().getPetTableId())
@@ -2518,7 +2614,7 @@ public final class TurnBattleEngine {
                 .setRoundIndex(prepActive ? 0 : ctx.roundIndex())
                 .build();
         teamPings[senderTeam].put(playerId, ping);
-        return new BattlePingResult(0, ping);
+        return new BattlePingResult(ActionChecks.SUCCESS, ping);
     }
 
     /** 仅向同队参战者返回本队当前有效战术标点（对手与观众为空）。 */
@@ -2531,14 +2627,6 @@ public final class TurnBattleEngine {
             return List.of();
         }
         return List.copyOf(teamPings[team.getAsInt()].values());
-    }
-
-    public void fillPrepStateForViewer(BattleStateS2C.Builder state, long viewerPlayerId, long deadlineMs) {
-        state.clearPrepState();
-        if (!prepActive) {
-            return;
-        }
-        state.setPrepState(buildPrepStateForViewer(viewerPlayerId, deadlineMs));
     }
 
     private BattlePrepState buildPrepStateForViewer(long viewerPlayerId, long deadlineMs) {
@@ -2683,19 +2771,50 @@ public final class TurnBattleEngine {
         if (unit == null || aiControlledPlayers.contains(owner)
                 || !(unit.isPlayer() && unit.actorId() == owner || unit.isPet() && unit.ownerPlayerId() == owner))
             return ActionChecks.INVALID_PARAMETER;
-        return checks.checkActionPrerequisites(unit,action);
+        return validateCommand(unit, action);
+    }
+
+    /**
+     * 已核过归属的单位能不能收下这条指令。受无法行动类控制的本回合没有指令权（{@link #allPlayersReady} 不等它，面板显示受控）；
+     * 混乱单位出手由引擎随机代打，收下指令只会让客户端误以为已提交，所以同样拒收。
+     */
+    private int validateCommand(BattleUnit unit, BattleAction action) {
+        if (!unit.isActive()) {
+            return ActionChecks.ENTITY_INVALID;
+        }
+        return ctx.isActionLocked(unit) ? ActionChecks.SKILL_CANNOT_CAST_IN_STATE : checks.checkActionPrerequisites(unit, action);
     }
 
     public boolean submitOwnedAction(long owner, long actorId, BattleAction action) {
         if (outcome != eBattleOutcome.BATTLE_OUTCOME_ONGOING || prepActive) return false;
         if (validateOwnedAction(owner,actorId,action) != ActionChecks.SUCCESS) return false;
-        pendingActions.put(actorId,action);
-        manualActionPlayers.add(owner);
-        enteredPlayers.add(owner);
-        ctx.encounter.recordManualActionRound(owner, ctx.roundIndex());
+        acceptManualCommand(owner, actorId, action);
         return allPlayersReady();
     }
 
+    private void acceptManualCommand(long ownerId, long actorId, BattleAction action) {
+        pendingActions.put(actorId, action);
+        if (isSavableAutoCommand(action)) {
+            lastManualCommands.put(actorId, action);
+        }
+        manualActionPlayers.add(ownerId);
+        enteredPlayers.add(ownerId);
+        ctx.encounter.recordManualActionRound(ownerId, ctx.roundIndex());
+    }
+
+    /** 能存成自动指令的只有这三种。道具、逃跑、捕捉、召回、唤宠不存：每回合照做就是每回合吃一瓶药、逃一次。 */
+    private static boolean isSavableAutoCommand(BattleAction action) {
+        return switch (action.getActionType()) {
+            case BATTLE_ACTION_ATTACK, BATTLE_ACTION_SKILL, BATTLE_ACTION_DEFEND -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * 零副作用的提交预检（{@code ValidateAction}；规格 §2.2）：已结束 → 1005；变阵期 → 1006；单位不存在、不是玩家或由引擎代打 → 1005；
+     * 已死或已逃 → 1009；受无法行动类控制 → 该状态不能施放；其余返回校验链结果。与 {@link #submitAction} 的接受条件逐条同源：
+     * {@code == 1000} 等价于这次提交会被收下。
+     */
     public int validateAction(long actorId, BattleAction action) {
         if (outcome != eBattleOutcome.BATTLE_OUTCOME_ONGOING) {
             return ActionChecks.INVALID_PARAMETER;
@@ -2707,14 +2826,11 @@ public final class TurnBattleEngine {
         if (actor == null || !actor.isPlayer() || aiControlledPlayers.contains(actorId)) {
             return ActionChecks.INVALID_PARAMETER;
         }
-        if (!actor.isActive()) {
-            return ActionChecks.ENTITY_INVALID;
-        }
-        return checks.checkActionPrerequisites(actor, action);
+        return validateCommand(actor, action);
     }
 
     /**
-     * 提交行动（{@code SubmitAction}，{@code engine.cpp:315-331}；规格 §2.1）：已结束返回 false；只收存活未逃的玩家、且校验链通过的行动，
+     * 提交行动（{@code SubmitAction}，{@code engine.cpp:315-331}；规格 §2.1）：已结束返回 false；只收存活未逃未受控的玩家、且校验链通过的行动，
      * 同回合后到的合法提交覆盖先到的（整条 action 原样保存）；不合法的提交<strong>不清掉</strong>此前已收下的行动（基线行为）。
      * 无论收没收都返回 {@link #allPlayersReady()}。对宝宝 / 怪物 / 不存在的 id 提交被静默忽略。挂机玩家也能手动提交，手动优先。
      */
@@ -2723,19 +2839,17 @@ public final class TurnBattleEngine {
             return false;
         }
         BattleUnit actor = ctx.findActor(actorId);
-        if (actor != null && actor.isPlayer() && !aiControlledPlayers.contains(actorId) && actor.isActive()
-                && checks.checkActionPrerequisites(actor, action) == ActionChecks.SUCCESS) {
-            pendingActions.put(actorId, action);
-            manualActionPlayers.add(actorId);
-            enteredPlayers.add(actorId);
-            ctx.encounter.recordManualActionRound(actorId, ctx.roundIndex());
+        if (actor != null && actor.isPlayer() && !aiControlledPlayers.contains(actorId)
+                && validateCommand(actor, action) == ActionChecks.SUCCESS) {
+            acceptManualCommand(actorId, actorId, action);
         }
         return allPlayersReady();
     }
 
     /**
-     * 挂机开关（{@code SetActorAuto}，{@code engine.cpp:348-364}；规格 §2.3）：已结束 → 1005；不存在或不是玩家 → 1005；已死或已逃 → 1009；
-     * 否则写 is_auto 并返回 1000（基线成功返回 0，Java 统一为 1000，有意差异 D2）。不检查眩晕；不耗随机数、不触发结算。
+     * 自动战斗开关（{@code SetActorAuto}；规格 §2.3）：已结束 → 1005；变阵期 → 1006；不存在、不是玩家或由引擎代打 → 1005；
+     * 角色与宝宝都已倒下或离场 → 1009；否则翻本人角色与带技能宝宝的 is_auto 并返回 1000，关闭时连同自动指令一起删掉。
+     * 不检查受控状态；不耗随机数、不触发结算：何时开打由节点按 {@link #allPlayersReady()} 安排。
      */
     public int setActorAuto(long actorId, boolean enabled) {
         if (outcome != eBattleOutcome.BATTLE_OUTCOME_ONGOING) {
@@ -2748,22 +2862,83 @@ public final class TurnBattleEngine {
         if (actor == null || !actor.isPlayer() || aiControlledPlayers.contains(actorId)) {
             return ActionChecks.INVALID_PARAMETER;
         }
-        if (actor.isDead() || actor.fled()) {
+        List<BattleUnit> commanded = commandedUnits(actorId);
+        // 角色倒下而宝宝还在场时照样能开关：宝宝仍归他指挥
+        if (commanded.stream().noneMatch(BattleUnit::isActive)) {
             return ActionChecks.ENTITY_INVALID;
         }
-        actor.setAuto(enabled);
         if (enabled) {
             explicitAutoPlayers.add(actorId);
         }
-        for (BattleUnit pet : ctx.units()) {
-            if (pet.isPet() && pet.ownerPlayerId() == actor.actorId() && pet.state().getSkillRanksCount() != 0) pet.setAuto(enabled);
+        for (BattleUnit unit : commanded) {
+            unit.setAuto(enabled);
+            if (!enabled) {
+                autoCommands.remove(unit.actorId());
+            }
         }
         return ActionChecks.SUCCESS;
     }
 
+    /** 归这名玩家下指令的单位：角色本人，以及带技能的本人宝宝（没有技能的旧快照宝宝一直由系统代打）。 */
+    private List<BattleUnit> commandedUnits(long playerId) {
+        return ctx.units().stream()
+                .filter(unit -> unit.isPet()
+                        ? unit.ownerPlayerId() == playerId && unit.state().getSkillRanksCount() != 0
+                        : unit.isPlayer() && unit.actorId() == playerId)
+                .toList();
+    }
+
     /**
-     * 每个存活、未逃跑、未挂机的玩家都已有本回合行动（{@code AllPlayersReady}，{@code engine.cpp:366-380}；规格 §2.4）。
-     * 没有这样的玩家时为真（空真）。不看胜负。
+     * 玩家点开自动时，把角色与宝宝各自「当前的指令」存下来，之后每回合照它出手（{@code SaveAutoCommands}；规格 §2.3.1）：
+     * 本场手动下过普攻 / 技能 / 防御的存最近一次；没下过的用 {@code carried}（上一场留下的，逐条校验、不认目标）；都没有就不存、由系统选技能。
+     * 已经存过的不覆盖，所以重连后重发「开启」是安全的。只在玩家自己开自动时调，掉线托管不调。
+     */
+    public void saveAutoCommands(long playerId, List<BattleAutoCommand> carried) {
+        for (BattleUnit unit : commandedUnits(playerId)) {
+            if (autoCommands.containsKey(unit.actorId())) {
+                continue;
+            }
+            BattleAction manual = lastManualCommands.get(unit.actorId());
+            if (manual != null) {
+                autoCommands.put(unit.actorId(), manual);
+                continue;
+            }
+            carried.stream().filter(command -> isUsableCarriedCommand(unit, command)).findFirst().ifPresent(command ->
+                    autoCommands.put(unit.actorId(), command.getAction().toBuilder().clearTargetId().build()));
+        }
+    }
+
+    private boolean isUsableCarriedCommand(BattleUnit unit, BattleAutoCommand command) {
+        BattleAction action = command.getAction();
+        if (command.getActorType() != unit.actorType() || command.getPetId() != unit.petId()
+                || !isSavableAutoCommand(action)) {
+            return false;
+        }
+        if (action.getActionType() != eBattleActionType.BATTLE_ACTION_SKILL) {
+            return true;
+        }
+        int skillId = action.getSkillTableId();
+        // 目标不带过来，而付气血的技能不能替玩家另挑目标，所以也不带
+        return ctx.data().skill(skillId).filter(row -> row.getHealthCostMode() == 0).isPresent()
+                && !ctx.isSkillBanned(skillId) && unit.state().getSkillTableIdsList().contains(skillId);
+    }
+
+    /** 本人此刻的自动指令。只能发给本人：别人看得到就等于知道他下一手出什么。 */
+    public List<BattleAutoCommand> autoCommands(long playerId) {
+        List<BattleAutoCommand> commands = new ArrayList<>(2);
+        for (BattleUnit unit : commandedUnits(playerId)) {
+            BattleAction saved = autoCommands.get(unit.actorId());
+            if (saved != null) {
+                commands.add(BattleAutoCommand.newBuilder()
+                        .setActorType(unit.actorType()).setPetId(unit.petId()).setAction(saved).build());
+            }
+        }
+        return commands;
+    }
+
+    /**
+     * 每个存活、未逃跑、未挂机、未受无法行动类控制的玩家（及其宝宝）都已有本回合行动（{@code AllPlayersReady}，
+     * {@code engine.cpp:366-380}；规格 §2.4）。没有这样的玩家时为真（空真）。不看胜负。
      */
     public boolean allPlayersReady() {
         if (prepActive) {
@@ -2773,7 +2948,8 @@ public final class TurnBattleEngine {
             if ((!unit.isPlayer() && !unit.isPet()) || !unit.isActive()) {
                 continue;
             }
-            if (unit.isAuto()) {
+            // 受控单位本回合没有指令权，等它只会让整回合空等到超时
+            if (unit.isAuto() || ctx.isActionLocked(unit)) {
                 continue;
             }
             if (!pendingActions.containsKey(unit.actorId())) {
@@ -2792,9 +2968,10 @@ public final class TurnBattleEngine {
      *
      * <p>已结束：只带 battle_id、round_index、state，无事件、不耗随机数、出手序不变（{@code :617-620}）。否则依次：
      * 补默认行动 → 组号归 0、排出手序 → 按出手序逐个（回合开始后死亡 / 逃跑的跳过、不占组号）先开组再执行 →
-     * 回合末 buff tick → 冷却衰减 → 全体撤防御 → 判胜负 → 掉落（只在刚判出 A 方胜时掷）→ 清空本回合行动、未结束则回合号加 1 → 快照。
+     * 回合末 buff tick → 冷却衰减 → 全体撤防御 → 判胜负 → 发奖（只在刚判出 A 方胜时，用独立随机源）→ 清空本回合行动、未结束则回合号加 1 → 快照。
      *
      * <p>{@code round_index} 是本次结算的回合号；{@code state.round_index} 未结束时是下一回合号、已结束时是同一回合号。
+     * {@code round_end_event_begin} 之前的事件是「本回合战斗」，从它起（中毒、流血、增益到期等）是「回合结束」。
      * {@code action_order} 不填，由节点从 {@link #lastActionOrder()} 透传。
      */
     public TurnResultS2C resolveCurrentRound() {
@@ -2806,6 +2983,14 @@ public final class TurnBattleEngine {
         }
         if (prepActive) {
             finalizePrepPhase();
+        }
+        // 本回合指令窗口里受控的玩家没有指令权，回合末不计「连续未手动提交」。必须在任何结算之前取：结算中控制可能被施加或解除，
+        // 而指令窗口看的是开窗时的状态
+        TreeSet<Long> actionLockedPlayers = new TreeSet<>(Long::compareUnsigned);
+        for (BattleUnit unit : ctx.units()) {
+            if (unit.isPlayer() && unit.isActive() && ctx.isActionLocked(unit)) {
+                actionLockedPlayers.add(unit.actorId());
+            }
         }
 
         ctx.configured.beginRound();
@@ -2837,6 +3022,7 @@ public final class TurnBattleEngine {
             }
         }
         // 锦标赛 V2 水润灵脉 + 云垂阵 + 五行幻境回合初法力/气血恢复（均封顶至最大值）。
+        ctx.realm.beginRound();
         boolean waterLeyline = ctx.activeTournamentLeyline() == com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_WATER;
         for (BattleUnit unit : ctx.units()) {
             if (!unit.isActive()) {
@@ -2850,19 +3036,22 @@ public final class TurnBattleEngine {
             if (manaRegenPct > 0L && Long.compareUnsigned(unit.maxMana(), 0L) > 0
                     && Long.compareUnsigned(unit.mana(), unit.maxMana()) < 0) {
                 long regen = Math.max(1L, Long.divideUnsigned(unit.maxMana() * manaRegenPct, 100L));
-                unit.restoreMana(regen);
+                unit.restoreMana(ctx.realm.manaRegen(unit, regen));
             }
-            long hpRegenPct = (ctx.hasTowerContext() && unit.teamIndex() == 0) ? ctx.towerSigilTotals().roundHpRegenPct : 0L;
+            long hpRegenPct = (ctx.hasTowerContext() && unit.teamIndex() == 0)
+                    ? ctx.towerSigilTotals().roundHpRegenPct + ctx.realm.roundHealthRegenPct() : 0L;
             if (hpRegenPct > 0L && Long.compareUnsigned(unit.maxHealth(), 0L) > 0
                     && Long.compareUnsigned(unit.health(), unit.maxHealth()) < 0) {
                 long regenHp = Math.max(1L, Long.divideUnsigned(unit.maxHealth() * hpRegenPct, 100L));
                 unit.setHealth(Math.min(unit.maxHealth(), EquipmentCombatRules.addSaturated(unit.health(), regenHp)));
             }
         }
+        ctx.realm.strikePeriodicAtRoundStart();
         fillDefaultActions();
 
         List<Long> order = buildTurnOrder();
         lastActionOrder = order;
+        lastActedCount = 0;
         ctx.snapshotRoundStartSpeeds();
 
         for (long actorId : order) {
@@ -2877,19 +3066,36 @@ public final class TurnBattleEngine {
             if (action == null) {
                 continue;
             }
-            if (actor.isPlayer() && !isPlayerHardControlled(actor)) {
+            if (actor.isPlayer() && !ctx.isActionLocked(actor)) {
                 hadOperableTurnPlayers.add(actor.actorId());
             }
             // 每个行动一组：该行动产生的全部事件（含降级普攻 / 死亡 / buff）共用 group_id；即使最终没有事件也占组号
             ctx.events().beginGroup();
+            int eventsBefore = ctx.events().eventCount();
             executeAction(actor, action);
+            if (ctx.events().eventCount() > eventsBefore) {
+                lastActedCount++;
+            }
         }
 
         // 首领试炼慢速重击与护卫周期机制：排在常规行动之后、回合末 buff tick 与摘除防御之前。
+        int bossPhaseBegin = ctx.events().eventCount();
+        int countedGroupId = ctx.events().groupId();
         ctx.encounter.executeSlowAndGuardianActions(checks);
+        // 一次重劈点名几个人就是几组，客户端一下一下播，所以一组算一次出手
+        for (int i = bossPhaseBegin; i < result.getEventsCount(); i++) {
+            int groupId = result.getEventsOrBuilder(i).getGroupId();
+            if (groupId != countedGroupId) {
+                countedGroupId = groupId;
+                lastActedCount++;
+            }
+        }
+        // 到这里为止是「本回合战斗」，之后的事件放在「回合结束」阶段播
+        result.setRoundEndEventBegin(result.getEventsCount());
 
         buffs.tickAtRoundEnd();
         ctx.configured.endRound();
+        ctx.realm.burnHealthiestAtRoundEnd();
         decayCooldowns();
         // 防御只覆盖本回合（含刚结算的回合末周期伤害），此刻统一摘除（engine.cpp:652-655）
         for (BattleUnit unit : ctx.units()) {
@@ -2900,18 +3106,17 @@ public final class TurnBattleEngine {
             ctx.encounter.processBossTrialRoundEnd(checks);
             updateOutcome();
         }
-        rollDrops();
+        rollRewards();
 
         int settledRound = ctx.roundIndex();
         for (BattleUnit unit : ctx.units()) {
-            if (!unit.isPlayer() || !unit.isActive()) {
+            if (!unit.isPlayer()) {
                 continue;
             }
             if (ctx.encounter.hadManualActionInRound(unit.actorId(), settledRound)) {
                 consecutiveIdleRoundsByPlayer.put(unit.actorId(), 0);
-            } else {
-                consecutiveIdleRoundsByPlayer.put(unit.actorId(),
-                        consecutiveIdleRoundsByPlayer.getOrDefault(unit.actorId(), 0) + 1);
+            } else if (!actionLockedPlayers.contains(unit.actorId())) {
+                consecutiveIdleRoundsByPlayer.merge(unit.actorId(), 1, Integer::sum);
             }
         }
 
@@ -3556,14 +3761,84 @@ public final class TurnBattleEngine {
                 healerScore, damageScore, defendStreak, isControlSkill, likelyLethal));
     }
 
+    /** 开着自动且有自动指令的单位先按它填好这回合的行动；剧本与系统选技能只替剩下的单位出手。 */
+    private void fillAutoCommandActions() {
+        for (BattleUnit unit : ctx.units()) {
+            BattleAction saved = autoCommands.get(unit.actorId());
+            if (saved != null && unit.isAuto() && unit.isActive() && !pendingActions.containsKey(unit.actorId())) {
+                pendingActions.put(unit.actorId(), autoCommandActionThisRound(unit, saved));
+            }
+        }
+    }
+
+    /** 自动指令落成这回合的行动：目标没了就换，技能放不出来打普攻，普攻也打不了就防御。保存的指令本身不变。 */
+    private BattleAction autoCommandActionThisRound(BattleUnit unit, BattleAction saved) {
+        if (saved.getActionType() == eBattleActionType.BATTLE_ACTION_DEFEND) {
+            return saved;
+        }
+        long targetId = saved.getTargetId();
+        if (saved.getActionType() == eBattleActionType.BATTLE_ACTION_SKILL) {
+            SkillTable skill = ctx.data().skill(saved.getSkillTableId()).orElse(null);
+            if (skill != null) {
+                targetId = autoCommandSkillTarget(unit, skill, targetId);
+            }
+            // 新一代技能到出手时才发现放不出来，这一手会直接作废，所以在这里先判，放不出来就改普攻
+            BattleAction action = saved.toBuilder().setTargetId(targetId).build();
+            if (checks.checkActionPrerequisites(unit, action) == ActionChecks.SUCCESS) {
+                return action;
+            }
+        }
+        if (ctx.configured.isPhysicalSealed(unit)) {
+            return DEFEND_ACTION;
+        }
+        // 原目标还在场就打它，不在了填 0，出手时随机存活敌方
+        BattleUnit target = ctx.findActor(targetId);
+        boolean canHitTarget = target != null && target.isActive() && target.teamIndex() != unit.teamIndex();
+        return canHitTarget ? DEFAULT_ACTION.toBuilder().setTargetId(targetId).build() : DEFAULT_ACTION;
+    }
+
+    private long autoCommandSkillTarget(BattleUnit unit, SkillTable skill, long savedTargetId) {
+        if (skill.getHealthCostMode() != 0) {
+            return savedTargetId; // 付气血的技能不换目标：代价不花在玩家没点过的人身上
+        }
+        if (isAllyHealSkill(skill)) {
+            // 每回合都挑能治的队友里气血比例最低的；一样低按单位插入序，不消费随机数
+            BattleUnit neediest = null;
+            for (BattleUnit ally : ctx.units()) {
+                if (ally.isActive() && checks.validateSkillCastTarget(unit, skill, ally.actorId()) == ActionChecks.SUCCESS
+                        && (neediest == null || ClassSkillCombat.healthRatio(ally) < ClassSkillCombat.healthRatio(neediest))) {
+                    neediest = ally;
+                }
+            }
+            return neediest == null ? 0L : neediest.actorId();
+        }
+        if (checks.validateSkillCastTarget(unit, skill, savedTargetId) == ActionChecks.SUCCESS) {
+            return savedTargetId;
+        }
+        // 0 = 出手时按技能自己的规则挑；只有旧通用技能必须给出具体目标
+        long[] enemies = ctx.collectAliveEnemyIds(unit);
+        return skill.getBattleModel() == 1 || BattleRules.isClassSkill(skill) || enemies.length == 0 ? 0L : enemies[0];
+    }
+
+    private boolean isAllyHealSkill(SkillTable skill) {
+        if (skill.getTargetTeam() != ClassSkillExecution.ALLY) {
+            return false;
+        }
+        return skill.getBattleModel() == 1
+                ? skill.getEffectList().stream().map(ctx.configured::row)
+                        .anyMatch(effect -> effect != null && effect.getBattleOp() == BattleEffect.HEAL)
+                : ClassSkillExecution.heals(skill);
+    }
+
     /**
      * 按单位插入序，给每个存活、未逃、还没有行动的单位补一条「普攻，目标 0」（{@code FillDefaultActions}，{@code engine.cpp:673-687}）：
-     * 配置了副本 AI 的怪物先走 HFSM + 行为树 + 定点效用打分；
+     * 玩家保存的自动指令最先（那是他自己的选择），其次战斗剧本；配置了副本 AI 的怪物再走 HFSM + 行为树 + 定点效用打分；
      * 挂机玩家先尝试有净收益的职业技能；非挂机玩家和未配置 AI 的怪物仍用普攻。
      * 宝宝按快照技能顺序尝试首个通过原校验链的技能，目标按单位插入序取存活敌方。
      * 没有可用技能则普攻，也包括被眩晕的单位（执行时被跳过）。选技能与目标不耗随机数。
      */
     private void fillDefaultActions() {
+        fillAutoCommandActions();
         scriptEvaluator.fillActions(pendingActions);
         fillDungeonMonsterAiActions();
         for (BattleUnit unit : ctx.units()) {
@@ -3572,15 +3847,12 @@ public final class TurnBattleEngine {
             }
             if (!pendingActions.containsKey(unit.actorId())) {
                 if (ctx.encounter.protectedGuardActorId() != 0L && unit.actorId() == ctx.encounter.protectedGuardActorId()) {
-                    pendingActions.put(unit.actorId(), BattleAction.newBuilder()
-                            .setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build());
+                    pendingActions.put(unit.actorId(), DEFEND_ACTION);
                     continue;
                 }
-                BattleAction fallback = ctx.configured.isPhysicalForbidden(unit)
-                        ? BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build()
-                        : DEFAULT_ACTION;
+                BattleAction fallback = ctx.configured.isPhysicalForbidden(unit) ? DEFEND_ACTION : DEFAULT_ACTION;
                 BattleAction modern = unit.isPet() || (unit.isPlayer() && unit.isAuto()) ? ctx.configured.auto(unit,checks).orElse(null) : null;
-                BattleAction action = modern != null ? modern : unit.isPet() ? defaultPetAction(unit)
+                BattleAction action = modern != null ? modern : unit.isPet() ? defaultPetAction(unit, fallback)
                         : unit.isPlayer() && unit.isAuto() ? autoClassSkills.select(unit).orElse(fallback)
                         : fallback;
                 pendingActions.put(unit.actorId(), action);
@@ -3588,10 +3860,10 @@ public final class TurnBattleEngine {
         }
     }
 
-    private BattleAction defaultPetAction(BattleUnit pet) {
+    private BattleAction defaultPetAction(BattleUnit pet, BattleAction fallback) {
         long[] targets = ctx.collectAliveEnemyIds(pet);
         if (targets.length == 0) {
-            return DEFAULT_ACTION;
+            return fallback;
         }
         for (int skillTableId : pet.state().getSkillTableIdsList()) {
             BattleAction action = BattleAction.newBuilder()
@@ -3603,10 +3875,10 @@ public final class TurnBattleEngine {
                 return action;
             }
         }
-        return DEFAULT_ACTION;
+        return fallback;
     }
 
-    /** 回合开始时固定出手序：可施放职业技能的 initiative、有效速度降序，最后按无符号 actor_id 升序。 */
+    /** 回合开始时固定出手序：可施放职业技能的 initiative、有效速度降序；同速时正式排位与免费预设局按种子破平，最后按无符号 actor_id 升序。 */
     private List<Long> buildTurnOrder() {
         List<BattleUnit> ordered = new ArrayList<>(ctx.units().size());
         for (BattleUnit unit : ctx.units()) {
@@ -3614,7 +3886,7 @@ public final class TurnBattleEngine {
                 ordered.add(unit);
             }
         }
-        boolean ranked = isRankedBattle();
+        boolean ranked = isRankedBattle() || usesFreePreset();
         long seed = request.getSeed();
         int roundIdx = ctx.roundIndex();
         ordered.sort((left, right) -> {
@@ -3666,7 +3938,10 @@ public final class TurnBattleEngine {
                 executeAttack(actor, action.getTargetId());
             }
             case eBattleActionType.BATTLE_ACTION_SKILL_VALUE -> executeSkill(actor, action);
-            case eBattleActionType.BATTLE_ACTION_DEFEND_VALUE -> executeDefend(actor);
+            case eBattleActionType.BATTLE_ACTION_DEFEND_VALUE -> {
+                ctx.configured.executeDefend(actor);
+                ctx.configured.equipment.defend(actor);
+            }
             case eBattleActionType.BATTLE_ACTION_ITEM_VALUE -> ledger.executeItem(actor, action, checks);
             case eBattleActionType.BATTLE_ACTION_CAPTURE_VALUE -> executeCapture(actor, action);
             case eBattleActionType.BATTLE_ACTION_RECALL_PET_VALUE -> {
@@ -3690,12 +3965,15 @@ public final class TurnBattleEngine {
      *   <li>目标不存在、已死、已逃，或<strong>与自己同队</strong>时重选：从存活敌方（插入序）里 RandIndex 选一个——
      *       <strong>只有 1 个候选也消耗一次随机数</strong>（R1）；没有敌方则落空、不发事件。显式指定了存活敌方时不耗随机数；</li>
      *   <li>ATTACK 事件；命中判定恒为真（MISS 分支不可达，骨架保留）；</li>
-     *   <li>伤害：基础 10、物攻、倍率 1，暴击掷骰 R4 在这里；落血；DAMAGE 事件（value = 实扣，为 0 也发；不带 skill_table_id）；</li>
-     *   <li>目标气血为 0 时结算死亡（快照带进来的「0 血但活着」的单位被打一下也会走到这里判死）。</li>
+     *   <li>伤害：基础 10、物攻、倍率 1，暴击掷骰 R4 在这里；首段触发「下一次普攻」状态后，落血走全引擎唯一的直伤结算；</li>
+     *   <li>首段没扣到血（无敌、免伤、整段被护盾接住、闪避）就到此为止：不判连击、反击与反震。</li>
      * </ol>
      */
     private void executeAttack(BattleUnit actor, long targetId) {
         BattleUnit target = ctx.findActor(targetId);
+        // 点的目标已不在场而临时改打别人时，这一下不算打主目标，认主目标的装备特效不触发
+        boolean primaryEligible = targetId == 0
+                || (target != null && target.isActive() && target.teamIndex() != actor.teamIndex());
         if (target == null || !target.isActive() || target.teamIndex() == actor.teamIndex()) {
             long[] enemyIds = ctx.collectAliveEnemyIds(actor);
             if (enemyIds.length == 0) {
@@ -3710,11 +3988,18 @@ public final class TurnBattleEngine {
 
         ctx.events().append(eBattleEventType.BATTLE_EVENT_ATTACK, actor.actorId(), targetId);
 
-        if (!resolveBasicAttackHit(actor, target, eBattleHitKind.BATTLE_HIT_NORMAL)) return;
+        int eventsBegin = ctx.events().eventCount();
+        if (!resolveBasicAttackHit(actor, target, eBattleHitKind.BATTLE_HIT_NORMAL, primaryEligible ? targetId : 0)) {
+            // 整段被护盾接住也算打出去了：「下一次攻击」印记照样花掉，与技能同口径；闪避 / 未命中则留着
+            if (actor.isActive() && ctx.configured.inspectDirectStrike(eventsBegin, actor.actorId(), 0).landed()) {
+                ctx.configured.consumeOneShotAttackModifiers(actor, CombatDamageRules.PHYSICAL_DAMAGE);
+            }
+            return;
+        }
         for (int hit = 1; hit <= BattleConstants.MAX_COMBO_EXTRA_HITS; hit++) {
             if (!actor.isActive() || !target.isActive() || !ctx.rng().rollPercent(actor.combat().getComboRate())) break;
             ctx.events().setHitIndex(hit);
-            resolveBasicAttackHit(actor, target, eBattleHitKind.BATTLE_HIT_COMBO);
+            resolveBasicAttackHit(actor, target, eBattleHitKind.BATTLE_HIT_COMBO, 0);
         }
         ctx.events().setHitIndex(0);
         // 单次物理攻击标记（S01 截锋令 / S09 授锋战印）覆盖整次普攻行动（含连击），行动末一次性消耗。
@@ -3724,8 +4009,8 @@ public final class TurnBattleEngine {
         tryCounterAttack(actor, target);
     }
 
-    /** 普攻每段独立命中 / 必杀；仅连击段乘 50%，普通段不额外乘除，保住旧回放浮点末位。 */
-    private boolean resolveBasicAttackHit(BattleUnit actor, BattleUnit target, eBattleHitKind kind) {
+    /** 普攻每段独立命中 / 必杀；仅连击段乘 50%，普通段不额外乘除，保住旧回放浮点末位。返回这一段有没有真扣到血。 */
+    private boolean resolveBasicAttackHit(BattleUnit actor, BattleUnit target, eBattleHitKind kind, long primaryTargetId) {
         if (!ctx.rollHit(actor, target)) {
             ctx.events().append(eBattleEventType.BATTLE_EVENT_MISS, actor.actorId(), target.actorId())
                     .setValue(0)
@@ -3738,46 +4023,22 @@ public final class TurnBattleEngine {
                 BattleConstants.BASIC_ATTACK_BASE_DAMAGE, ctx.effectivePhysicalAttack(actor), 1.0, CombatDamageRules.PHYSICAL_DAMAGE);
         double damage = finalDamage.value();
         if (kind == eBattleHitKind.BATTLE_HIT_COMBO) damage *= BattleConstants.COMBO_DAMAGE_PERCENT / 100.0;
-        if (ctx.configured.activeFor(actor,target)) {
-            var hit = new BattleEffect.Hit(0,1,kind == eBattleHitKind.BATTLE_HIT_COUNTER ? BattleEffect.MIRRORED : BattleEffect.DIRECT,target.actorId());
-            hit.critical = finalDamage.critical();
-            if (kind == eBattleHitKind.BATTLE_HIT_COMBO) hit.damageOrdinal = 1;
-            long landed = ctx.configured.impact.damage(actor,target,damage,CombatDamageRules.PHYSICAL_DAMAGE,hit,kind);
-            hit.actualDamage = landed;
-            if (landed != 0 && kind == eBattleHitKind.BATTLE_HIT_NORMAL && target.isActive()) {
-                ctx.encounter.applyBreakerSunder(actor, target);
-            }
-            if (landed != 0 && kind == eBattleHitKind.BATTLE_HIT_NORMAL && actor.isActive())
-                ctx.configured.trigger(actor,target,BattleEffect.AFTER_BASIC,CombatDamageRules.PHYSICAL_DAMAGE,hit);
-            if (kind != eBattleHitKind.BATTLE_HIT_COUNTER) tryReflectDamage(actor,target,landed);
-            return landed != 0;
-        }
-        double legacyDamage = damage;
-        if (ctx.escalationStacks() > 0) {
-            legacyDamage *= ctx.escalationDamagePct() / 100.0;
-        }
-        long dealt = ctx.encounter.applyLegacyDamage(actor, target, legacyDamage, CombatDamageRules.PHYSICAL_DAMAGE,
-                kind != eBattleHitKind.BATTLE_HIT_COUNTER);
-        if (kind != eBattleHitKind.BATTLE_HIT_COUNTER) {
-            ctx.encounter.recordTrialDirectDamage(actor, target, CombatDamageRules.PHYSICAL_DAMAGE, dealt);
-        }
-        if (dealt != 0) ctx.encounter.recordEffectiveContribution(actor);
-
-        ctx.events().append(eBattleEventType.BATTLE_EVENT_DAMAGE, actor.actorId(), target.actorId())
-                .setValue(dealt)
-                .setIsCritical(finalDamage.critical())
-                .setTargetHealthAfter(target.health())
-                .setTargetManaAfter(target.mana()).setHitKind(kind);
-
-        if (dealt != 0 && kind == eBattleHitKind.BATTLE_HIT_NORMAL && target.health() != 0) {
+        // 「下一次普攻」状态只认普通行动的首段；连击、反击不会消费本行动刚生成的触发状态
+        if (kind == eBattleHitKind.BATTLE_HIT_NORMAL) damage = buffs.triggerBeforeBasicAttack(actor, target, damage);
+        var hit = new BattleEffect.Hit(0, 1,
+                kind == eBattleHitKind.BATTLE_HIT_COUNTER ? BattleEffect.MIRRORED : BattleEffect.DIRECT, primaryTargetId);
+        hit.critical = finalDamage.critical();
+        if (kind == eBattleHitKind.BATTLE_HIT_COMBO) hit.damageOrdinal = 1;
+        long dealt = ctx.configured.impact.damage(actor, target, damage, CombatDamageRules.PHYSICAL_DAMAGE, hit, kind);
+        hit.actualDamage = dealt;
+        if (dealt != 0 && kind == eBattleHitKind.BATTLE_HIT_NORMAL && target.isActive()) {
             ctx.encounter.applyBreakerSunder(actor, target);
         }
-
-        if (target.health() == 0) {
-            ctx.handleDeath(target, actor.actorId());
+        if (dealt != 0 && kind == eBattleHitKind.BATTLE_HIT_NORMAL && actor.isActive()) {
+            ctx.configured.trigger(actor, target, BattleEffect.AFTER_BASIC, CombatDamageRules.PHYSICAL_DAMAGE, hit);
         }
         if (kind != eBattleHitKind.BATTLE_HIT_COUNTER) tryReflectDamage(actor, target, dealt);
-        return true;
+        return dealt != 0;
     }
 
     private void tryReflectDamage(BattleUnit attacker, BattleUnit defender, long dealt) {
@@ -3785,17 +4046,7 @@ public final class TurnBattleEngine {
                 || !ctx.rng().rollPercent(defender.combat().getReflectRate())) return;
         // 用整数实扣计算，不再过抗性 / 必杀 / 防御姿态；ceil 在 uint64 上也不溢出。
         long reflected = EquipmentCombatRules.percentCeil(dealt, BattleConstants.REFLECT_DAMAGE_PERCENT);
-        long amount = reflected == 0 ? 1 : reflected;
-        if (ctx.configured.hasEffects(attacker) || ctx.configured.hasEffects(defender)) {
-            ctx.configured.reflectDamage(defender, attacker, amount);
-            return;
-        }
-        long landed = Unsigned.minUnsigned(attacker.health(), amount);
-        attacker.setHealth(attacker.health() - landed);
-        ctx.events().append(eBattleEventType.BATTLE_EVENT_DAMAGE, defender.actorId(), attacker.actorId())
-                .setValue(landed).setHitKind(eBattleHitKind.BATTLE_HIT_REFLECT)
-                .setTargetHealthAfter(attacker.health()).setTargetManaAfter(attacker.mana());
-        if (attacker.health() == 0) ctx.handleDeath(attacker, defender.actorId());
+        ctx.configured.reflectDamage(defender, attacker, reflected == 0 ? 1 : reflected);
     }
 
     private void tryCounterAttack(BattleUnit attacker, BattleUnit defender) {
@@ -3806,14 +4057,14 @@ public final class TurnBattleEngine {
         ctx.events().beginGroup();
         ctx.events().append(eBattleEventType.BATTLE_EVENT_ATTACK, defender.actorId(), attacker.actorId())
                 .setHitKind(eBattleHitKind.BATTLE_HIT_COUNTER);
-        resolveBasicAttackHit(defender, attacker, eBattleHitKind.BATTLE_HIT_COUNTER);
+        resolveBasicAttackHit(defender, attacker, eBattleHitKind.BATTLE_HIT_COUNTER, 0);
     }
 
     /**
-     * 技能（{@code ExecuteSkill}，{@code engine.cpp:785-856}；规格 §4.7）。
+     * 技能（{@code ExecuteSkill}，{@code engine.cpp:785-856}；规格 §4.7）。公共技能与职业技能各走自己的执行路径，以下是旧技能：
      * <ol>
-     *   <li>重跑整条校验链（提交后到出手前，冷却 / 沉默 / 目标状态都可能变了），不通过或表行缺失就<strong>降级为普攻</strong>，
-     *       事件落在同一组（R3 走 R1）；</li>
+     *   <li>重跑整条校验链（提交后到出手前，冷却 / 沉默 / 封印 / 目标状态都可能变了），不通过或表行缺失就<strong>降级为普攻</strong>，
+     *       事件落在同一组（R3 走 R1）；被封物时普攻同样出不了手，这一手作废；</li>
      *   <li>目标集：AOE（任一位号是 AOE）取全体存活敌方（插入序，不耗随机数），为空则直接返回——不出 SKILL、不开冷却、不扣蓝；
      *       单体：指定目标存在且存活未逃就用它（<strong>不查阵营，可以打队友或自己</strong>），否则从存活敌方 RandIndex 选一个（R2），
      *       没有敌方直接返回；</li>
@@ -3823,23 +4074,28 @@ public final class TurnBattleEngine {
      * </ol>
      */
     private void executeSkill(BattleUnit actor, BattleAction action) {
-        Optional<SkillTable> classRow = ctx.data().skill(action.getSkillTableId());
-        if (classRow.isPresent() && classRow.get().getBattleModel() == 1) {
-            if (checks.checkActionPrerequisites(actor,action) == ActionChecks.SUCCESS)
-                ctx.configured.cast(actor,classRow.get(),action.getTargetId(),BattleEffect.DIRECT,1);
+        Optional<SkillTable> skillRow = ctx.data().skill(action.getSkillTableId());
+        if (skillRow.isPresent() && skillRow.get().getBattleModel() == 1) {
+            // 提交后主目标可能已倒下或离场：出手时只要求场上还有合法目标，由目标选择按本技能的规则补位，与职业技能、蓄力释放同一口径。
+            // 付气血的技能不补位：代价不花在玩家没点过的人身上
+            BattleAction recheck = skillRow.get().getHealthCostMode() == 0 ? action.toBuilder().setTargetId(0).build() : action;
+            if (checks.checkActionPrerequisites(actor, recheck) == ActionChecks.SUCCESS) {
+                ctx.configured.cast(actor, skillRow.get(), action.getTargetId(), BattleEffect.DIRECT, 1);
+            }
             return;
         }
-        if (classRow.isPresent() && BattleRules.isClassSkill(classRow.get())) {
-            if (classSkills.execute(actor, action, classRow.get()) == ClassSkillExecution.Outcome.FALLBACK_ATTACK) {
+        if (skillRow.isPresent() && BattleRules.isClassSkill(skillRow.get())) {
+            if (classSkills.execute(actor, action, skillRow.get()) == ClassSkillExecution.Outcome.FALLBACK_ATTACK) {
                 executeAttack(actor, action.getTargetId());
             }
             return;
         }
         if (checks.checkActionPrerequisites(actor, action) != ActionChecks.SUCCESS) {
-            executeAttack(actor, action.getTargetId());
+            if (!ctx.configured.isPhysicalSealed(actor)) {
+                executeAttack(actor, action.getTargetId());
+            }
             return;
         }
-        Optional<SkillTable> skillRow = ctx.data().skill(action.getSkillTableId());
         if (skillRow.isEmpty()) {
             executeAttack(actor, action.getTargetId());
             return;
@@ -3872,13 +4128,13 @@ public final class TurnBattleEngine {
         long cooldownMs = ctx.data().cooldownDurationMs(row.getCooldownId());
         if (cooldownMs != 0) {
             actor.state().putSkillCooldownRounds(action.getSkillTableId(),
-                    ctx.effectiveCooldownRounds(BattleRules.roundsFromMillis(cooldownMs)));
+                    ctx.realm.cooldownRounds(actor, BattleRules.roundsFromMillis(cooldownMs)));
         }
 
         ctx.events().append(eBattleEventType.BATTLE_EVENT_SKILL, actor.actorId(), primaryTargetId)
                 .setSkillTableId(action.getSkillTableId());
 
-        consumeSkillMana(actor, row, action.getSkillTableId());
+        ctx.configured.equipment.consumeMana(actor, row);
 
         double baseDamage = ctx.data().skillDamage(action.getSkillTableId(), EquipmentCombatRules.skillLevel(actor.level(), actor.combat()));
 
@@ -3888,18 +4144,18 @@ public final class TurnBattleEngine {
                 continue;
             }
             ctx.events().setHitIndex(hitIndex);
-            applySkillToTarget(actor, action, row, baseDamage, target, primaryTargetId);
+            applySkillToTarget(actor, action, row, baseDamage, target, hitIndex);
         }
         ctx.events().setHitIndex(0);
     }
 
     /**
      * 技能对单个目标落地（{@code ApplySkillToTarget}，{@code engine.cpp:858-901}）：命中恒为真（不耗随机数）；基础伤害 &gt; 0 时
-     * 按 damage_type 选物攻 / 法攻、过伤害公式（暴击掷骰 R4 逐目标一次）、落血、出 DAMAGE（带 skill_table_id）、气血为 0 结算死亡；
+     * 按 damage_type 选物攻 / 法攻、过伤害公式（暴击掷骰 R4 逐目标一次）、乘本技能的对人战系数后走全引擎唯一的直伤结算；
      * 基础伤害为 0、负数或 NaN 时整段跳过（没有 DAMAGE，也不掷暴击）。目标没死才按 effect[] 表序逐个挂 buff（施法者为出手者，深度 0）。
      */
     private void applySkillToTarget(BattleUnit actor, BattleAction action, SkillTable row, double baseDamage,
-                                    BattleUnit target, long primaryTargetId) {
+                                    BattleUnit target, int hitIndex) {
         if (!ctx.rollHit(actor, target)) {
             ctx.events().append(eBattleEventType.BATTLE_EVENT_MISS, actor.actorId(), target.actorId())
                     .setSkillTableId(action.getSkillTableId())
@@ -3911,89 +4167,22 @@ public final class TurnBattleEngine {
 
         if (baseDamage > 0) {
             long attack = CombatDamageRules.selectAttack(row.getDamageType(),
-                    ctx.effectivePhysicalAttack(actor), actor.magicAttack());
+                    ctx.effectivePhysicalAttack(actor), ctx.effectiveMagicAttack(actor));
             BattleContext.FinalDamage finalDamage = ctx.calculateFinalDamage(actor, target, baseDamage, attack,
                     row.getAttackMultiplier(), row.getDamageType());
-            boolean isAreaSkill = BattleRules.isAreaSkill(row);
-            if (ctx.configured.activeFor(actor,target)) {
-                var hit = new BattleEffect.Hit(row.getId(),1,BattleEffect.DIRECT,primaryTargetId);
-                hit.critical = finalDamage.critical();
-                hit.isMultiTargetSkill = isAreaSkill;
-                ctx.configured.impact.damage(actor,target,finalDamage.value(),row.getDamageType(),hit,eBattleHitKind.BATTLE_HIT_NORMAL);
-            } else {
-            double legacySkillDamage = finalDamage.value();
-            if (ctx.escalationStacks() > 0) {
-                legacySkillDamage *= ctx.escalationDamagePct() / 100.0;
-            }
-            boolean isPrimaryTarget = primaryTargetId == 0L || target.actorId() == primaryTargetId;
-            boolean[] splashReduced = new boolean[1];
-            long dealt = ctx.encounter.applyLegacyDamage(actor, target, legacySkillDamage, row.getDamageType(), true,
-                    isAreaSkill, isPrimaryTarget, splashReduced);
-            ctx.encounter.recordTrialDirectDamage(actor, target, row.getDamageType(), dealt);
-            if (dealt != 0) ctx.encounter.recordEffectiveContribution(actor);
-
-            var dmgEv = ctx.events().append(eBattleEventType.BATTLE_EVENT_DAMAGE, actor.actorId(), target.actorId())
-                    .setSkillTableId(action.getSkillTableId())
-                    .setValue(dealt)
-                    .setIsCritical(finalDamage.critical())
-                    .setTargetHealthAfter(target.health())
-                    .setTargetManaAfter(target.mana());
-            if (splashReduced[0]) {
-                dmgEv.setIsSplashReduced(true);
-            }
-
-            if (target.health() == 0) {
-                ctx.handleDeath(target, actor.actorId());
-            }
-        }
-
+            // 点了谁谁就是主目标；没点时群攻取第一个
+            long primaryTargetId = action.getTargetId() != 0 ? action.getTargetId() : hitIndex == 0 ? target.actorId() : 0;
+            var hit = new BattleEffect.Hit(action.getSkillTableId(), 1, BattleEffect.DIRECT, primaryTargetId);
+            hit.critical = finalDamage.critical();
+            hit.isMultiTargetSkill = BattleRules.isAreaSkill(row);
+            ctx.configured.impact.damage(actor, target, finalDamage.value() * ctx.pvpSkillDamageFactor(row.getId()),
+                    row.getDamageType(), hit, eBattleHitKind.BATTLE_HIT_NORMAL);
         }
         if (!target.isDead()) {
             for (int effectBuffId : row.getEffectList()) {
                 buffs.addBuffToActor(target, effectBuffId, actor.actorId(), 0);
             }
         }
-    }
-
-    /**
-     * 扣蓝（{@code ConsumeSkillMana}，{@code engine.cpp:924-940}；规格 §4.6）：耗蓝为 0 不出事件；{@code after = before > cost ? before - cost : 0}
-     * （uint64）；MANA 事件 source = target = 施法者，value = 实耗，mana_delta 为负的实际量，越过 sint64 时饱和显示。
-     */
-    private void consumeSkillMana(BattleUnit actor, SkillTable row, int skillTableId) {
-        long manaCost = ctx.encounter.adjustWeeklySkillManaCost(actor, row, BattleRules.skillManaCost(row));
-        if (manaCost == 0) {
-            return;
-        }
-        long manaBefore = actor.mana();
-        long manaAfter = Long.compareUnsigned(manaBefore, manaCost) > 0 ? manaBefore - manaCost : 0;
-        actor.setMana(manaAfter);
-
-        ctx.events().append(eBattleEventType.BATTLE_EVENT_MANA, actor.actorId(), actor.actorId())
-                .setSkillTableId(skillTableId)
-                .setValue(manaBefore - manaAfter)
-                .setManaDelta(EventLog.signedManaDelta(manaBefore - manaAfter, false))
-                .setTargetHealthAfter(actor.health())
-                .setTargetManaAfter(manaAfter);
-    }
-
-    /**
-     * 防御（{@code ExecuteDefend}，{@code engine.cpp:942-945}；规格 §3.8）：<strong>执行这一刻</strong>才置防御位，一直保持到回合末 tick 之后；
-     * 速度更快的敌人在此之前打出的伤害不减半，回合末毒 / 灼烧会减半。DEFEND 事件 source = target = 自己。
-     */
-    private void executeDefend(BattleUnit actor) {
-        actor.setDefending(true);
-        var ev = ctx.events().append(eBattleEventType.BATTLE_EVENT_DEFEND, actor.actorId(), actor.actorId());
-        int manaRegenBps = SeasonRules.defendBonusManaRegenBps(ctx.activeSeasonWeeklyAffixId());
-        if (manaRegenBps > 0 && Long.compareUnsigned(actor.maxMana(), 0L) > 0
-                && Long.compareUnsigned(actor.mana(), actor.maxMana()) < 0) {
-            long curMana = actor.mana();
-            long missing = actor.maxMana() - curMana;
-            long raw = Long.divideUnsigned(actor.maxMana() * Integer.toUnsignedLong(manaRegenBps), 10000L);
-            long gain = Long.compareUnsigned(missing, Math.max(1L, raw)) < 0 ? missing : Math.max(1L, raw);
-            actor.setMana(curMana + gain);
-            ev.setValue(gain);
-        }
-        ctx.configured.equipment.defend(actor);
     }
 
     /** 捕获后离场并登记本人的待结算宠物；目标失效仍消耗行动。 */
@@ -4122,51 +4311,21 @@ public final class TurnBattleEngine {
     }
 
     /**
-     * 掉落（{@code RollDrops}，{@code engine.cpp:1196-1243}；规格 §6.5）：只在刚判出 A 方胜且击杀簿非空时执行；战斗结束后结算会提前返回，
-     * 所以整局恰好执行一次，且在本回合全部战斗随机数之后。三层遍历顺序都固定：
-     * 合格玩家（player_id 无符号升序；actor 存在、team 0、未逃、未死）× 击杀簿（击杀序；查不到怪物表行跳过）×
-     * 掉落槽（表序；物品 / 数量 / 概率任一为 0 是空槽，不掷骰）。非空槽<strong>一律掷一次</strong> Rand01（R6，概率 ≥ 10000 也掷），
-     * {@code Rand01() × 10000 >= drop_rate} 不掉；掉落时在 items_gained 里找第一条同物品的条目累加，找不到就追加。
-     * 组队人人独立掷骰、不分赃；击杀簿 count 恒为 1，不按 count 放大。
+     * 终局发奖（{@code RollRewards}；规格 §6.5）：只在 PVE 刚判出 A 方胜时执行，战斗结束后结算会提前返回，所以整局恰好一次。
+     * 每名合格玩家（actor 存在、team 0、未逃、未死）各领一份开局冻结的奖励档，与人数、击杀数无关，随机源独立于战斗 RNG。
+     * 瑞兽迎春、五行幻境、万象残局坊不发。
      */
-    private void rollDrops() {
-        if (outcome != eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN || ctx.defeatedMonsters().isEmpty()
-                || isFestivalBeastBattle() || tacticalPuzzleContext != null) {
+    private void rollRewards() {
+        if (!ctx.isPve() || outcome != eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN
+                || isFestivalBeastBattle() || ctx.hasTowerContext() || tacticalPuzzleContext != null) {
             return;
         }
-        for (Map.Entry<Long, BattleSettlementData.Builder> playerSettlement : ctx.settlements().entrySet()) {
-            BattleUnit actor = ctx.findActor(playerSettlement.getKey());
-            if (actor == null || actor.teamIndex() != 0 || actor.fled() || actor.isDead()) {
-                continue;
+        ctx.settlements().forEach((playerId, settlement) -> {
+            BattleUnit actor = ctx.findActor(playerId);
+            if (actor != null && actor.teamIndex() == 0 && actor.isActive()) {
+                BattleRewards.grant(rewardProfile, request.getSeed(), playerId, settlement);
             }
-            BattleSettlementData.Builder settlement = playerSettlement.getValue();
-            for (BattleMonsterDefeat defeat : ctx.defeatedMonsters()) {
-                Optional<MonsterTable> monsterRow = ctx.data().monster(defeat.getMonsterConfigId());
-                if (monsterRow.isEmpty()) {
-                    continue;
-                }
-                for (Monsterdrop drop : monsterRow.get().getDropList()) {
-                    if (drop.getDropItem() == 0 || drop.getDropCount() == 0 || drop.getDropRate() == 0) {
-                        continue;
-                    }
-                    if (ctx.rng().rand01() * (double) BattleConstants.DROP_RATE_DENOMINATOR
-                            >= (double) Integer.toUnsignedLong(drop.getDropRate())) {
-                        continue;
-                    }
-                    BattleItemEntry.Builder gained = null;
-                    for (BattleItemEntry.Builder entry : settlement.getItemsGainedBuilderList()) {
-                        if (entry.getItemTableId() == drop.getDropItem()) {
-                            gained = entry;
-                            break;
-                        }
-                    }
-                    if (gained == null) {
-                        gained = settlement.addItemsGainedBuilder().setItemTableId(drop.getDropItem());
-                    }
-                    gained.setCount(gained.getCount() + Integer.toUnsignedLong(drop.getDropCount()));
-                }
-            }
-        }
+        });
     }
 
     // =====================================================================================================
@@ -4178,6 +4337,14 @@ public final class TurnBattleEngine {
         return lastActionOrder;
     }
 
+    /**
+     * 最近一回合真正出手了几次：没轮到就倒下、被控住、行动作废的不算，首领慢速重击打几下算几次。
+     * 节点按它定「本回合战斗」阶段多长（{@link BattleConstants#FIGHT_MS_PER_ACT}）。
+     */
+    public int lastActedCount() {
+        return lastActedCount;
+    }
+
     /** 当前胜负。 */
     public eBattleOutcome outcome() {
         return outcome;
@@ -4186,11 +4353,10 @@ public final class TurnBattleEngine {
     /**
      * 某玩家的结算（{@code BuildSettlement}，{@code engine.cpp:1570-1627}；规格 §6.6）：纯读，可重复调用，每次结果逐字节相同。
      * <ol>
-     *   <li>从累积条目拷一份（带消耗账与掉落），没有就从空对象开始；存着的 builder 不动；</li>
+     *   <li>从累积条目拷一份（带消耗账与终局已冻结的奖励），没有就从空对象开始；存着的 builder 不动；</li>
      *   <li>写 battle_id、player_id、全局胜负（不换视角）、已完成回合数，清掉 defeated_monsters；</li>
      *   <li>玩家不在本局 → 到此为止；否则写 team、气血、法力、死亡、逃跑，并按插入序追加名下全部宝宝（不论死活）的终值；</li>
-     *   <li>只有 A 方胜、本人 team 0、未逃、未死时：拷击杀簿，经验 / 金币是各怪物表行奖励的 uint64 和（查不到行的怪物照样拷、不计数值），
-     *       组队人人全额。</li>
+     *   <li>只有 PVE、A 方胜、本人 team 0、未逃、未死时：拷击杀簿（只供任务记真实击杀，不参与发奖）。</li>
      * </ol>
      */
     public BattleSettlementData buildSettlement(long playerId) {
@@ -4210,6 +4376,7 @@ public final class TurnBattleEngine {
         }
         settlement.setPlayerTeamIndex(actor.teamIndex())
                 .setHealth(actor.health())
+                .setMaxHealth(actor.maxHealth())
                 .setMana(actor.mana())
                 .setIsDead(actor.isDead())
                 .setFled(actor.fled())
@@ -4337,22 +4504,24 @@ public final class TurnBattleEngine {
             settlement.addPetsBuilder()
                     .setPetId(other.petId())
                     .setHealth(other.health())
+                    .setMaxHealth(other.maxHealth())
                     .setMana(other.mana())
                     .setIsDead(other.isDead());
         }
 
         settlement.setUseFreePreset(usesFreePreset())
-                .setManualActionRounds(ctx.encounter.manualActionRounds(playerId))
-                .setEffectiveCombatContribution(ctx.encounter.hasEffectiveContribution(playerId))
                 .setBattleDifficulty(ctx.encounter.battleDifficulty())
                 .setBossTrialKind(ctx.encounter.bossTrialKind());
+        // 只给对人局的负平局奖励用；结算会原样发给客户端，打怪局带上就与 C++ 不一致
+        if (!ctx.isPve()) {
+            settlement.setManualActionRounds(ctx.encounter.manualActionRounds(playerId))
+                    .setEffectiveCombatContribution(ctx.encounter.hasEffectiveContribution(playerId));
+        }
+        // 有效参与只有正式排位填：娱乐场也填的话，输家会点亮只该赢家拿的战法印（TrialJournalRules 的「赢了或算参战」）
         if (isRankedBattle()) {
             settlement.setCompetitiveRanked(true)
                     .setSeasonId(request.getRankedContext().getSeasonId())
                     .setRankedRuleVersion(request.getRankedContext().getRuleVersion())
-                    .setParticipated(didPlayerParticipate(playerId));
-        } else if (usesFreePreset()) {
-            settlement.setRankedRuleVersion(request.getRankedContext().getRuleVersion())
                     .setParticipated(didPlayerParticipate(playerId));
         }
 
@@ -4363,19 +4532,10 @@ public final class TurnBattleEngine {
             settlement.setJianghuDuel(request.getJianghuDuelContext());
         }
 
-        if (!isFestivalBeastBattle() && outcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN && actor.teamIndex() == 0
-                && !actor.fled() && !actor.isDead()) {
-            long expSum = 0;
-            long goldSum = 0;
-            for (BattleMonsterDefeat defeat : ctx.defeatedMonsters()) {
-                settlement.addDefeatedMonsters(defeat);
-                Optional<MonsterTable> row = ctx.data().monster(defeat.getMonsterConfigId());
-                if (row.isPresent()) {
-                    expSum += row.get().getExpReward();
-                    goldSum += row.get().getGoldReward();
-                }
-            }
-            settlement.setExpGain(expSum).setGoldGain(goldSum);
+        // 奖励已在终局冻结，这里只带出实际击杀事实。瑞兽迎春与五行幻境不带（任务进度不计）。
+        if (ctx.isPve() && !isFestivalBeastBattle() && !ctx.hasTowerContext()
+                && outcome == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN && actor.teamIndex() == 0 && actor.isActive()) {
+            settlement.addAllDefeatedMonsters(ctx.defeatedMonsters());
         }
         ctx.encounter.populateTrialFacts(request, actor, playerId, outcome, usesFreePreset(), settlement);
         if (tacticalPuzzleContext != null) {
@@ -4387,7 +4547,10 @@ public final class TurnBattleEngine {
                     .setWeekKey(tc.getWeekKey())
                     .setRunId(tc.getRunId())
                     .setFloor(tc.getFloor())
-                    .setTotalRounds(completedRounds());
+                    .setTotalRounds(completedRounds())
+                    .setRealmVersion(tc.getRealmVersion())
+                    .setNodeKind(tc.getNodeKind())
+                    .setUseFreePreset(tc.getUseFreePreset());
         }
         return settlement.build();
     }
@@ -4402,21 +4565,23 @@ public final class TurnBattleEngine {
 
     /**
      * 全知快照（{@code BuildStateSnapshot}，{@code engine.cpp:1629-1656}；规格 §7.1）：全部单位按插入序整份拷贝（含死亡与逃跑的单位、
-     * 全员冷却与 buff），节点下发前必须按收信人裁剪。action_deadline_ms 为 0（引擎无时钟，由节点回填）；self_items 不填。
-     * pending_actor_ids 只在进行中填：按插入序取存活未逃、未挂机、还没有行动的玩家。
+     * 全员冷却与 buff），节点下发前必须按收信人裁剪。各阶段的时刻为 0（引擎无时钟，由节点回填）；self_items、self_auto_commands 不填。
+     * pending_actor_ids 只在进行中填：按插入序取存活未逃、未挂机、未受控、还没有行动的玩家与宝宝。
      */
     public BattleStateS2C buildStateSnapshot() {
         BattleStateS2C.Builder state = BattleStateS2C.newBuilder()
                 .setBattleId(request.getBattleId())
                 .setRoundIndex(ctx.roundIndex())
                 .setOutcome(outcome)
-                .setActionDeadlineMs(0)
                 .setRoundLimit(maxRounds)
                 .setEscalationStacks(escalationStacks())
                 .setEscalationStartRound(escalationStartRound())
                 .setSurrenderUnlockRound(surrenderUnlockRound())
                 .setSummonPetUnlockRound(summonPetUnlockRound())
                 .setSpectateChatEnabled(request.getSpectateChatEnabled());
+        if (escalationStartRound() != 0) {
+            state.setEscalationStepPct(ctx.escalationStepPct());
+        }
         if (request.hasTournamentContext() && request.getTournamentContext().getMatchId() != 0L) {
             state.setTournamentContext(request.getTournamentContext());
         }
@@ -4434,10 +4599,6 @@ public final class TurnBattleEngine {
         }
         if (tacticalPuzzleContext != null) {
             state.setTacticalPuzzleContext(tacticalPuzzleContext);
-            int puzzleFormationId = tacticalPuzzleContext.getSpec().getFormationId();
-            if (puzzleFormationId != 0) {
-                state.setTeamAFormationId(puzzleFormationId);
-            }
         }
         if (ctx.activeSeasonWeeklyAffixId() != SeasonRules.WEEKLY_AFFIX_NONE) {
             state.setSeasonWeeklyAffixId(ctx.activeSeasonWeeklyAffixId());
@@ -4485,7 +4646,7 @@ public final class TurnBattleEngine {
                     if ((!unit.isPlayer() && !unit.isPet()) || !unit.isActive()) {
                         continue;
                     }
-                    if (unit.isAuto()) {
+                    if (unit.isAuto() || ctx.isActionLocked(unit)) {
                         continue;
                     }
                     if (!pendingActions.containsKey(unit.actorId())) {
@@ -4497,12 +4658,97 @@ public final class TurnBattleEngine {
         return state.build();
     }
 
-    /** 下发前清除引擎专用概率；调用方传自己的副本 builder，不分本人、敌方、观众。 */
+    /**
+     * 下发前清除引擎专用概率；调用方传自己的副本 builder，不分本人、敌方、观众。
+     * runtime_skills 不在此列：本人与本人宝宝要据此展示被动 / 追击 / 开场技能，由节点按视角裁掉别人的。
+     */
     public static void stripEngineOnlyState(BattleStateS2C.Builder state) {
         for (BattleActorState.Builder actor : state.getActorsBuilderList()) {
-            actor.clearCombat().clearPetCultivation().clearAbilityUseCounts().clearRoundEffectUsage().clearRuntimeSkills()
+            actor.clearCombat().clearPetCultivation().clearAbilityUseCounts().clearRoundEffectUsage()
                     .clearEquipmentEffects().clearArtifactStates().clearSeasonSealState().clearEntryMaxHealth().clearEntryMaxMana();
         }
+    }
+
+    /**
+     * 战报「看配装」，每个参战者一条（{@code RefreshReplayActorBuilds}）；节点录第一帧前取一次。
+     * 赛季印、技能与出战灵宠按局内单位取：战前变阵、技能克隆都会让它们与入场快照不同。
+     */
+    public List<BattleActorBuildSummary> replayActorBuilds() {
+        boolean usedFreePreset = request.hasRankedContext() && request.getRankedContext().getUseFreePreset();
+        List<BattleActorBuildSummary> builds = new ArrayList<>(request.getPlayersCount());
+        for (BattlePlayerSnapshot snapshot : request.getPlayersList()) {
+            BattleActorState.Builder live = ctx.findActor(snapshot.getPlayerId()).state();
+            BattleActorBuildSummary.Builder summary = BattleActorBuildSummary.newBuilder()
+                    .setPlayerId(snapshot.getPlayerId())
+                    .setName(snapshot.getPlayerName())
+                    .setTeamIndex(snapshot.getTeamIndex())
+                    .setClassId(snapshot.getClassId())
+                    .setLevel(snapshot.getLevel())
+                    .setFormationId(ctx.isSkillCloneMode() ? 0 : snapshot.getFormationId())
+                    .setWuxingElement(WuxingExpansionRules.elementOfClass(snapshot.getClassId()))
+                    .setSeasonSealId(live.getEquipmentEffects().getSeasonSeal().getSealId())
+                    .addAllSkillTableIds(live.getSkillTableIdsList().stream().limit(REPLAY_BUILD_MAX_SKILLS).toList())
+                    .addAllWuxingSigilIds(snapshot.getTowerContext().getActiveSigilIdsList())
+                    .setUsedFreePreset(usedFreePreset);
+            fieldedPetSnapshot(snapshot).ifPresent(pet -> {
+                int petTableId = pet.getCombatPetTableId() != 0 ? pet.getCombatPetTableId() : pet.getPetTableId();
+                summary.setActivePetTableId(petTableId)
+                        .setActivePetName(pet.getPetName())
+                        .setActivePetElement(WuxingExpansionRules.elementOfPet(petTableId));
+            });
+            builds.add(summary.build());
+        }
+        return builds;
+    }
+
+    /**
+     * 此刻在场那只灵宠的入场快照，没有灵宠在场时为空。种类与名字要取快照的：局内单位的 pet_table_id 是外观，
+     * 没起名时 name 是本地化令牌，而战报这一栏客户端不解析令牌。
+     */
+    private Optional<BattlePetSnapshot> fieldedPetSnapshot(BattlePlayerSnapshot owner) {
+        return ctx.units().stream()
+                .filter(unit -> unit.isPet() && unit.ownerPlayerId() == owner.getPlayerId())
+                .findFirst()
+                .flatMap(unit -> Stream.concat(owner.getPetsList().stream(), owner.getStandbyPetsList().stream())
+                        .filter(pet -> pet.getPetId() == unit.petId())
+                        .findFirst());
+    }
+
+    /**
+     * 逐技能禁用原因（{@code FillSkillCastStateForViewer}）：先清掉全部单位的，进行中再只给本人与本人宝宝回填，可施放的技能不写。
+     * 判定看引擎此刻的权威单位，不看传入的副本（副本可能是冻结的终局帧）。
+     */
+    public void fillSkillCastStateForViewer(BattleStateS2C.Builder state, long viewerPlayerId) {
+        for (BattleActorState.Builder visible : state.getActorsBuilderList()) {
+            visible.clearSkillBlockReasons();
+            boolean own = viewerPlayerId != 0
+                    && (visible.getActorId() == viewerPlayerId || visible.getOwnerPlayerId() == viewerPlayerId);
+            BattleUnit unit = own && outcome == eBattleOutcome.BATTLE_OUTCOME_ONGOING ? ctx.findActor(visible.getActorId()) : null;
+            if (unit == null || !unit.isActive()) {
+                continue;
+            }
+            for (int skillId : unit.state().getSkillTableIdsList()) {
+                eBattleSkillBlockReason reason = skillBlockReason(unit, skillId);
+                if (reason != eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_NONE) {
+                    visible.putSkillBlockReasons(skillId, reason);
+                }
+            }
+        }
+    }
+
+    private eBattleSkillBlockReason skillBlockReason(BattleUnit unit, int skillId) {
+        if (ctx.isActionLocked(unit)) {
+            return eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_ACTION_LOCKED;
+        }
+        SkillTable row = ctx.data().skill(skillId).orElse(null);
+        if (row == null) {
+            return eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_UNAVAILABLE;
+        }
+        ActionChecks.SkillVerdict verdict = checks.checkSkillCastable(unit, row);
+        // 公共技能（如复活、驱散）可能整场找不到合法目标；职业技能 / 旧技能出手时按规则另选目标，不因此不可施放
+        return verdict.castable() && row.getBattleModel() == 1
+                && checks.validateSkillCastTarget(unit, row, 0) != ActionChecks.SUCCESS
+                ? eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_NO_TARGET : verdict.reason();
     }
 
     /** 该玩家剩余的战斗道具（规格 §6.3）：余量非 0 的条目按 item_table_id 升序（稳定排序，D6）；不在本局的玩家返回空列表。 */
@@ -4521,9 +4767,12 @@ public final class TurnBattleEngine {
         return ctx.encounter.bossWeeklyAffixId();
     }
 
-    /** 万象残局坊 V1：按冻结题面缩放我方血蓝并挂载开局护盾、负面状态及敌方护盾/增益。 */
+    /** 万象残局坊 V1：按冻结题面换上阵法、缩放我方血蓝，并挂载开局护盾、负面状态及敌方护盾/增益。 */
     private void applyTacticalPuzzleSetup() {
         TacticalPuzzleSpec spec = tacticalPuzzleContext.getSpec();
+        // 玩家自己装备的阵法会跟着预设快照进来，这里整个换成题面的（题面没有就是没有），对面不带阵法
+        ctx.setTeamFormationId(0, spec.getFormationId());
+        ctx.setTeamFormationId(1, 0);
         long firstEnemyId = 0L;
         for (BattleUnit unit : ctx.units()) {
             if (unit.teamIndex() == 1 && unit.isMonster()) {

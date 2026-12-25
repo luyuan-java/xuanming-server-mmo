@@ -2,8 +2,6 @@ package com.game.scene.player;
 
 import com.game.player.store.state.ItemGainBlockState;
 import com.google.protobuf.UnknownFieldSet;
-import java.util.Collections;
-import java.util.Set;
 import java.util.TreeSet;
 
 /**
@@ -48,10 +46,6 @@ public final class PlayerItemGainBlock {
     /** 幂等解封指定物品配置号；返回是否实际移除。 */
     public boolean unblock(int itemConfigId) {
         return itemConfigId != 0 && blockedIds.remove(itemConfigId);
-    }
-
-    public Set<Integer> blockedIds() {
-        return Collections.unmodifiableSet(blockedIds);
     }
 
     public boolean isPristine() {

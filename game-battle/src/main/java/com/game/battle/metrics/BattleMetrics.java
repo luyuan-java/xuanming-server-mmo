@@ -1,6 +1,7 @@
 package com.game.battle.metrics;
 
 import com.game.battle.admission.AdmissionPhase;
+import com.game.battle.ai.PveLlmDirector;
 import com.game.battle.protocol.BattleMessageIds.Notify;
 import com.game.battle.protocol.BattleMessageIds.Upstream;
 import com.game.battle.push.PushCategory;
@@ -8,7 +9,9 @@ import com.game.battle.push.PushRoute;
 import com.game.battle.room.FingerprintMode;
 import com.game.common.net.ConnectionAdmissionController;
 import com.game.common.token.BattleTickets;
+import com.game.common.workshard.LoopLiveness;
 import com.game.discovery.presence.PlayerPushes;
+import com.game.discovery.workshard.LoopLivenessMeters;
 import com.game.net.client.ClientFrameException;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
@@ -23,10 +26,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
+import java.util.function.ToDoubleFunction;
 
 /**
  * battle 节点的低基数指标（Micrometer，经 actuator 以 Prometheus 格式导出；battle-node-spec §9）。指标名与标签只在这里定义，
@@ -43,14 +48,15 @@ import java.util.function.Supplier;
  * <p><b>谁计什么</b>（每个事件恰好由一处计）：
  * <ul>
  *   <li>房间（{@code com.game.battle.room} / {@code push} / {@code ticket}）：{@link #roomCreate}（除 NOT_ALLOCATABLE）、{@link #roomEnd}、
- *       {@link #fingerprintMismatch}、{@link #round}、{@link #roundResolve}、{@link #push}、{@link #ticket}、{@link #observerReclaimed}；大厅回落的结局由
+ *       {@link #fingerprintMismatch}、{@link #settlementSourceInvalid}、{@link #round}、{@link #roundResolve}、{@link #push}、{@link #ticket}、{@link #observerReclaimed}；大厅回落的结局由
  *       {@code PresenceLobbyAnnouncer} 计 {@link #lobbyPushOutcome}；</li>
  *   <li>直连面（{@code com.game.battle.edge}）：{@link #handshake}、{@link #clientRequest}、{@link #invalidFrame}、{@link #disconnect}
  *       （含房间经 {@code DirectLink.closeGracefully / closeNow} 传入的原因，由直连面在真正关闭时计一次）；</li>
  *   <li>出站端口实现：{@link #sceneEvent}、{@link #result}；对局结果的 Kafka 传输（{@code port.kafka.KafkaBattleResultSink}）另计
  *       {@link #resultEvent}；</li>
  *   <li>控制面（{@code rpc} / {@code BattleNode}）：{@link #rpc}、{@code roomCreate(NOT_ALLOCATABLE)}、{@link #leaseLost}；</li>
- *   <li>dev 管理接口（{@code admin.DevGatherController}）：{@link #devGather}。</li>
+ *   <li>dev 管理接口（{@code admin.DevGatherController}）：{@link #devGather}；</li>
+ *   <li>PvE 慢脑导演（{@code ai.PveLlmDirector}）自己计数，这里只经 {@link #bindPveLlmDirector} 读它的快照。</li>
  * </ul>
  * Gauge 由装配方绑定：{@code bindRooms(rooms::roomCount)}、{@code bindDirectConnections(edge::connectionCount)}、
  * {@code bindLogicPendingTasks(scheduler::pendingTasks)}、{@code bindAdmissionPhase(admission::phase)}。
@@ -60,6 +66,8 @@ public final class BattleMetrics {
     static final String ROOMS = "game.battle.rooms";
     static final String ROOM_CREATES = "game.battle.room.creates";
     static final String ROOM_ENDS = "game.battle.room.ends";
+    static final String STUCK_OUTCOME_ROOMS = "game.battle.sql.outcome.stuck.rooms";
+    static final String SETTLEMENT_SOURCE_FAILURES = "game.battle.settlement.source.failures";
     static final String FINGERPRINT_MISMATCH = "game.battle.fingerprint.mismatch";
     static final String ROUNDS = "game.battle.rounds";
     static final String ROUND_RESOLVE = "game.battle.round.resolve";
@@ -82,6 +90,9 @@ public final class BattleMetrics {
     static final String ADMISSION_PHASE = "game.battle.admission.phase";
     static final String LEASE_LOST = "game.battle.lease.lost";
     static final String DEV_GATHER = "game.battle.dev.gather";
+    static final String PVE_LLM_REQUESTS = "game.battle.pve.llm.requests";
+    static final String PVE_LLM_INFLIGHT = "game.battle.pve.llm.inflight";
+    static final String PVE_LLM_CIRCUIT_OPEN = "game.battle.pve.llm.circuit.open";
     static final String WEBSOCKET_HANDSHAKES = "game.battle.websocket.handshakes";
     static final String WEBSOCKET_PROTOCOL_CLOSED = "game.battle.websocket.protocol.closed";
     /** 与主仓 deploy/k8s/battle-connection-alerts.yaml 共用同名 Prometheus 指标。 */
@@ -134,17 +145,17 @@ public final class BattleMetrics {
         /** DestroyBattle（match 补偿 / dev 接口）。 */
         DESTROYED,
         /** 停机作废（abortAll）。 */
-        ABORTED
+        ABORTED,
+        /** 终局提交满上限仍没有决定，本地删房（不发布终局，由 match 裁决）。 */
+        OUTCOME_ABANDONED
     }
 
-    /** 回合结算的触发方式（{@code game_battle_rounds_total{trigger}}），每次结算恰好计一次。 */
+    /** 回合因为什么开打（{@code game_battle_rounds_total{trigger}}），每次结算恰好计一次。 */
     public enum RoundTrigger {
-        /** 回合窗口到期。 */
-        TIMER,
-        /** 149 提交使全员就绪（含全自动房间里的合法提交，B2）。 */
+        /** 指令齐了（手动交齐，或剩下的人都开着自动）。 */
         ALL_READY,
-        /** 162 开自动造成「未就绪 → 就绪」翻转。 */
-        AUTO_FLIP
+        /** 收集指令到截止时仍有人没下指令。 */
+        TIMEOUT
     }
 
     /** 观众席回收的起因（{@code game_battle_observer_reclaimed_total{reason}}），每名被回收的观众恰好计一次。 */
@@ -194,6 +205,8 @@ public final class BattleMetrics {
         RATE_LIMITED,
         /** 信封 1005：消息号不在白名单。 */
         NOT_ALLOWED,
+        /** 信封 1003：方法被热关停。 */
+        KILLED,
         /** 信封 1005：请求体解析失败。 */
         BAD_BODY
     }
@@ -269,9 +282,8 @@ public final class BattleMetrics {
         SETTLEMENT
     }
 
-    /** 出站端口一次调用的结局（{@code game_battle_scene_events_total{result}}）。6.2 的日志缺省实现只有 {@link #LOGGED}。 */
+    /** 出站端口一次调用的结局（{@code game_battle_scene_events_total{result}}）。 */
     public enum SceneEventResult {
-        LOGGED,
         SENT,
         /** 确认：快照路由的实例已不在（备战节点重启 / 下线），回落到定位器、发往玩家现在的实例（D28）。 */
         REROUTED,
@@ -289,11 +301,9 @@ public final class BattleMetrics {
     }
 
     /**
-     * 对局结果事件一次发布的结局（{@code game_battle_results_total{result}}），每次 {@code publish} 恰好计一次。只记日志的实现
-     * （{@code LoggingBattleResultSink}）只有 {@link #LOGGED}；Kafka 实现（6.4）在结局确定时计 {@link #SENT} 或 {@link #ERROR}。
+     * 对局结果事件一次发布的结局（{@code game_battle_results_total{result}}），每次 {@code publish} 在结局确定时恰好计一次。
      */
     public enum ResultOutcome {
-        LOGGED,
         /** Kafka 已确认。 */
         SENT,
         /** 没能由 Kafka 确认（已完整写进兜底日志 {@code game.battle.result.fallback}；细分见 {@link ResultEvent}）。 */
@@ -376,6 +386,7 @@ public final class BattleMetrics {
     private final MeterRegistry registry;
     private final Map<CreateResult, Counter> roomCreates;
     private final Map<RoomEnd, Counter> roomEnds;
+    private final Counter settlementSourceInvalid;
     private final Map<FingerprintMode, Counter> fingerprintMismatches;
     private final Map<RoundTrigger, Counter> rounds;
     private final Timer roundResolve;
@@ -401,10 +412,12 @@ public final class BattleMetrics {
     private final DistributionSummary handshakeDurationMs;
 
     private volatile IntSupplier roomCount = () -> 0;
+    private volatile IntSupplier stuckOutcomeRooms = () -> 0;
     private volatile IntSupplier directConnectionCount = () -> 0;
     private volatile IntSupplier logicPendingTasks = () -> 0;
     private volatile Supplier<AdmissionPhase> admissionPhase = () -> AdmissionPhase.NOT_STARTED;
     private volatile ConnectionAdmissionController<?> boundAdmission;
+    private volatile PveLlmDirector boundPveLlmDirector;
 
     public BattleMetrics(MeterRegistry registry) {
         this.registry = Objects.requireNonNull(registry, "registry");
@@ -412,6 +425,12 @@ public final class BattleMetrics {
         Gauge.builder(ROOMS, () -> roomCount.getAsInt()).description("本节点的房间数").register(registry);
         this.roomCreates = counters(CreateResult.class, ROOM_CREATES, "建房结局（每次 createBattle 恰好计一次）", "result", BattleMetrics::lower);
         this.roomEnds = counters(RoomEnd.class, ROOM_ENDS, "房间结局（每间房移除时恰好计一次）", "reason", BattleMetrics::lower);
+        Gauge.builder(STUCK_OUTCOME_ROOMS, () -> stuckOutcomeRooms.getAsInt())
+                .description("Battle rooms whose outcome still has no decision after the fast replay span; "
+                        + "the node cannot drain until they are cleared").register(registry);
+        this.settlementSourceInvalid = Counter.builder(SETTLEMENT_SOURCE_FAILURES)
+                .description("Battle results whose settlement source could not be committed (invalid: the outcome stays unknown)")
+                .tag("kind", "invalid").register(registry);
         Map<FingerprintMode, Counter> mismatches = new EnumMap<>(FingerprintMode.class);
         for (FingerprintMode mode : new FingerprintMode[] {FingerprintMode.WARN, FingerprintMode.ENFORCE}) {
             mismatches.put(mode, Counter.builder(FINGERPRINT_MISMATCH).description("战斗配表指纹不一致（warn 放行 / enforce 拒绝）")
@@ -498,6 +517,10 @@ public final class BattleMetrics {
             var a = m.boundAdmission;
             return a == null ? 0.0 : a.policy().preAuthEvictableAgeMs();
         }).description("battle 未认证连接可淘汰最短建连年龄（毫秒）").register(registry);
+        FunctionCounter.builder("battle.source.untracked", this, m -> {
+            var a = m.boundAdmission;
+            return a == null ? 0.0 : a.sourceRateLimiter().untrackedTotal();
+        }).description("Connections let through because the source prefix table was full").register(registry);
 
         for (Notify notify : Notify.values()) {
             pushCounter(notify.category(), PushRoute.DIRECT, notify);
@@ -560,6 +583,21 @@ public final class BattleMetrics {
             gathers.put(mode, byResult);
         }
         this.devGathers = gathers;
+
+        // 取值同 C++ PveLlmDirector::CollectMetrics
+        pveLlmRequests("applied", PveLlmDirector.MetricsSnapshot::applied);
+        pveLlmRequests("stale", PveLlmDirector.MetricsSnapshot::stale);
+        pveLlmRequests("timeout", PveLlmDirector.MetricsSnapshot::timeout);
+        pveLlmRequests("transport_error", PveLlmDirector.MetricsSnapshot::transportError);
+        pveLlmRequests("parse_error", PveLlmDirector.MetricsSnapshot::parseError);
+        pveLlmRequests("rate_limited", PveLlmDirector.MetricsSnapshot::rateLimited);
+        pveLlmRequests("circuit_open", PveLlmDirector.MetricsSnapshot::circuitOpenRejected);
+        pveLlmRequests("concurrency_full", PveLlmDirector.MetricsSnapshot::concurrencyFullRejected);
+        Gauge.builder(PVE_LLM_INFLIGHT, this, m -> m.pveLlm(PveLlmDirector.MetricsSnapshot::inflight))
+                .description("In-flight async PvE LLM slow-brain requests on this battle node").register(registry);
+        Gauge.builder(PVE_LLM_CIRCUIT_OPEN, this, m -> m.pveLlm(s -> s.circuitOpen() ? 1 : 0))
+                .description("1 when the PvE LLM slow-brain circuit breaker is open and monsters use the local AI only")
+                .register(registry);
     }
 
     // ---------------------------------------------------------------- Gauge 绑定（回调必须线程安全、不阻塞）
@@ -567,6 +605,11 @@ public final class BattleMetrics {
     /** 房间数（房间表 hooks 维护的原子量）。 */
     public void bindRooms(IntSupplier count) {
         this.roomCount = Objects.requireNonNull(count);
+    }
+
+    /** 终局滞留的房间数（房间服务维护的原子量）。 */
+    public void bindStuckOutcomeRooms(IntSupplier count) {
+        this.stuckOutcomeRooms = Objects.requireNonNull(count);
     }
 
     /** 直连数（含未握手；直连面维护的原子量）。 */
@@ -579,6 +622,11 @@ public final class BattleMetrics {
         this.logicPendingTasks = Objects.requireNonNull(pending);
     }
 
+    /** 逻辑线程的心跳（{@code game_loop_last_completed_epoch_seconds{service="battle",loop="logic"}}）。 */
+    public LoopLiveness watchLogicLoop(ScheduledExecutorService logic) {
+        return LoopLivenessMeters.watchLogicLoop(registry, "battle", logic);
+    }
+
     /** 准入闸阶段（{@code AdmissionGate::phase}）。 */
     public void bindAdmissionPhase(Supplier<AdmissionPhase> phase) {
         this.admissionPhase = Objects.requireNonNull(phase);
@@ -587,6 +635,11 @@ public final class BattleMetrics {
     /** 绑定直连准入控制器（同名对齐主仓 {@code battle-connection-alerts.yaml}）。 */
     public void bindAdmission(ConnectionAdmissionController<?> admission) {
         this.boundAdmission = admission;
+    }
+
+    /** 绑定 PvE 慢脑导演（缺省没有，读数为 0）。 */
+    public void bindPveLlmDirector(PveLlmDirector director) {
+        this.boundPveLlmDirector = director;
     }
 
     public void admissionRejected(ConnectionAdmissionController.RejectReason reason) {
@@ -609,6 +662,11 @@ public final class BattleMetrics {
 
     public void roomEnd(RoomEnd reason) {
         roomEnds.get(reason).increment();
+    }
+
+    /** 终局原件超限、提交不了的一局（C++ {@code battle_settlement_source_failures_total{kind="invalid"}}）。 */
+    public void settlementSourceInvalid() {
+        settlementSourceInvalid.increment();
     }
 
     /** 指纹不一致（只计 warn / enforce；off 不比，不会调到这里，调了也忽略）。 */
@@ -724,6 +782,17 @@ public final class BattleMetrics {
         return pushes.computeIfAbsent(key, k -> Counter.builder(PUSHES).description("房间推送的出口（直连 / 经 gate / 丢弃）")
                 .tag("category", category.label()).tag("route", route.label()).tag("message", message.method())
                 .register(registry));
+    }
+
+    private void pveLlmRequests(String result, ToDoubleFunction<PveLlmDirector.MetricsSnapshot> value) {
+        FunctionCounter.builder(PVE_LLM_REQUESTS, this, m -> m.pveLlm(value))
+                .description("Async PvE LLM slow-brain advice outcomes on this battle node")
+                .tag("result", result).register(registry);
+    }
+
+    private double pveLlm(ToDoubleFunction<PveLlmDirector.MetricsSnapshot> value) {
+        PveLlmDirector director = boundPveLlmDirector;
+        return director == null ? 0.0 : value.applyAsDouble(director.metricsSnapshot());
     }
 
     private Map<RequestResult, Counter> requestCounters(String method) {

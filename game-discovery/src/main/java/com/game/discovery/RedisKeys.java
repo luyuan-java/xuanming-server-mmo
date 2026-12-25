@@ -50,14 +50,15 @@ public final class RedisKeys {
         return "RedisKeys[" + namespace + "]";
     }
 
-    /** 节点号租约：{@code game:node-id:{type}:{zone}:{id}}，值为持有实例的 uuid。 */
+    /** 节点号租约：{@code game:node-id:<type>:{z:<zone>}:<id>}，值为持有实例的 uuid。 */
     public String nodeId(String nodeType, int zoneId, int id) {
-        return prefix + "node-id:" + nodeType + ":" + zoneId + ":" + id;
+        return prefix + "node-id:" + nodeType + ":" + zoneTag(zoneId) + ":" + id;
     }
 
     /**
-     * 节点号租约的防护代次计数器：{@code game:node-id-epoch:{type}:{zone}:{id}}，整数，每占到一次这个号 INCR 一次，
-     * 不过期（单调性要跨越租约键的过期）。
+     * 节点号租约的防护代次计数器：{@code game:node-id-epoch:<type>:<zone>:<id>}，整数，每占到一次这个号 INCR 一次，
+     * 不过期（单调性要跨越租约键的过期）。只做单键 INCR，不进多键脚本，所以不打 {@code {z:<zone>}}；
+     * 键名也不能改：改了等于从 1 重新计，节点目录里不过期地记着更大的旧代次，会把重启后的节点当旧代拒掉。
      */
     public String nodeIdEpoch(String nodeType, int zoneId, int id) {
         return prefix + "node-id-epoch:" + nodeType + ":" + zoneId + ":" + id;
@@ -103,51 +104,33 @@ public final class RedisKeys {
     }
 
     /**
-     * gate 排空标记 {@code game:gate-draining:{zone}:{node}}：值为打标记时刻（Redis 服务器时间，Unix 秒），必须带 TTL——
+     * gate 排空标记 {@code game:gate-draining:{z:<zone>}:<node>}：值为打标记时刻（Redis 服务器时间，Unix 秒），必须带 TTL——
      * 打标记的人中途挂了，到期后这台 gate 自动重新接客（容量不会永久蒸发）。game-data 运维接口写，game-gateway 读。
      */
     public String gateDraining(int zoneId, int nodeId) {
-        return prefix + "gate-draining:" + zoneId + ":" + nodeId;
+        return prefix + "gate-draining:" + zoneTag(zoneId) + ":" + nodeId;
     }
 
     /**
-     * gate 已排空到可以安全下线 {@code game:gate-drained:{zone}:{node}}：值为判定理由（below_threshold / deadline），
+     * gate 已排空到可以安全下线 {@code game:gate-drained:{z:<zone>}:<node>}：值为判定理由（below_threshold / deadline），
      * TTL 取排空标记的剩余 TTL（不比它活得久）。game-gateway 的排空判定循环写，运维 / 缩容脚本读。
      */
     public String gateDrained(int zoneId, int nodeId) {
-        return prefix + "gate-drained:" + zoneId + ":" + nodeId;
+        return prefix + "gate-drained:" + zoneTag(zoneId) + ":" + nodeId;
     }
 
-    /** 场景节点运维疏散标记：Redis TIME 秒:实例，必须带 TTL，game-data 写、scene 读。 */
+    /** 场景节点运维疏散标记 {@code game:scene-evacuating:{z:<zone>}:<node>}：Redis TIME 秒:实例，必须带 TTL，game-data 写、scene 读。 */
     public String sceneEvacuating(int zoneId, int nodeId) {
-        return prefix + "scene-evacuating:" + zoneId + ":" + nodeId;
+        return prefix + "scene-evacuating:" + zoneTag(zoneId) + ":" + nodeId;
     }
 
     /**
-     * 好友列表缓存 {@code game:friend:{<player_id>}:list}（game-friend 读写）：JSON 数组 {@code [{friend_player_id, since_ms}]}，
-     * 带 TTL；同一玩家的键共用 hash tag，上 Cluster 时两条 Lua 碰到的键同槽。玩家号按无符号十进制。
-     */
-    public String friendList(long playerId) {
-        return prefix + "friend:{" + Long.toUnsignedString(playerId) + "}:list";
-    }
-
-    /** 入站好友申请缓存 {@code game:friend:{<player_id>}:req}（形状同 {@link #friendList}）。 */
-    public String friendPending(long playerId) {
-        return prefix + "friend:{" + Long.toUnsignedString(playerId) + "}:req";
-    }
-
-    /**
-     * 版本化缓存的代次键 {@code <数据键>:gen}（好友、帮会共用这一条规则）：写路径失效时写一个新的唯一值（带 TTL）再删数据键，
+     * 版本化缓存的代次键 {@code <数据键>:gen}（帮会用）：写路径失效时写一个新的唯一值（带 TTL）再删数据键，
      * 回填只在代次未变时写——防「写之前读到旧快照的回填」在写之后落地。与数据键共用 hash tag（数据键里的 {@code {...}} 原样保留），
      * 两段 Lua 在 Cluster 下同槽。
      */
     public String cacheGeneration(String dataKey) {
         return dataKey + ":gen";
-    }
-
-    /** 好友缓存的代次键 {@code <数据键>:gen}（即 {@link #cacheGeneration}；保留原名，键形状不变）。 */
-    public String friendCacheGeneration(String dataKey) {
-        return cacheGeneration(dataKey);
     }
 
     /** 发好友申请的每分钟配额计数 {@code game:friend:{<player_id>}:quota}（固定窗口，INCR + EXPIRE）。 */
@@ -165,55 +148,9 @@ public final class RedisKeys {
         return prefix + "presence:";
     }
 
-    /** 世界频道聊天历史 {@code game:chat:{world}:log}（LIST，新在前，全服一条，game-chat 读写）。 */
-    public String chatWorldLog() {
-        return prefix + "chat:{world}:log";
-    }
-
     /** 世界频道实时消息与撤回广播频道 {@code game:chat:world:events}（Redis pub/sub，game-chat 发布、各 game-gate 订阅）。 */
     public String chatWorldTopic() {
         return prefix + "chat:world:events";
-    }
-
-    /** 私聊历史 {@code game:chat:{p:<小号>:<大号>}:log}：两个玩家号按无符号排序，A→B 与 B→A 写同一把键。 */
-    public String chatPrivateLog(long a, long b) {
-        long lo = Long.compareUnsigned(a, b) <= 0 ? a : b;
-        long hi = lo == a ? b : a;
-        return prefix + "chat:{p:" + Long.toUnsignedString(lo) + ":" + Long.toUnsignedString(hi) + "}:log";
-    }
-
-    /** 发言的幂等键 {@code game:chat:{req:<player_id>}:<request_id>}（SET NX EX；request_id 由客户端给、≤ 64 字节）。 */
-    public String chatRequestId(long playerId, String requestId) {
-        return prefix + "chat:{req:" + Long.toUnsignedString(playerId) + "}:" + requestId;
-    }
-
-    /** 发言的每秒限速计数 {@code game:chat:{rl:<player_id>}}。 */
-    public String chatRateLimit(long playerId) {
-        return prefix + "chat:{rl:" + Long.toUnsignedString(playerId) + "}";
-    }
-
-    /**
-     * 组队权威记录 {@code game:{team}:rec:<team_id>}（Hash：{@code ver} 版本号、{@code pb} TeamRecord；空闲 24 h 过期）。
-     * 组队的四类键统一 hash tag {@code {team}}：写脚本一次要原子写记录、投影与多名玩家的索引，将来上 Cluster 仍同槽（team-spec D2）。
-     * 只经 game-team 的 Lua 写。
-     */
-    public String teamRecord(long teamId) {
-        return prefix + "{team}:rec:" + Long.toUnsignedString(teamId);
-    }
-
-    /** 组队投影 {@code game:{team}:info:<team_id>}（String：{@code game.discovery.TeamInfo}；game-team 与记录同一段 Lua 写，game-scene 读）。 */
-    public String teamInfo(long teamId) {
-        return prefix + "{team}:info:" + Long.toUnsignedString(teamId);
-    }
-
-    /** 玩家的组队索引 {@code game:{team}:player:<player_id>}（Hash：{@code tid} 所在队，无队为 "0"；{@code epoch} 成员关系版本）。 */
-    public String teamPlayer(long playerId) {
-        return prefix + "{team}:player:" + Long.toUnsignedString(playerId);
-    }
-
-    /** 被邀请人的邀请反查 {@code game:{team}:invite:<player_id>}（ZSET：成员 = team_id，分数 = expire_at_ms；TTL 1 h）。 */
-    public String teamInvite(long playerId) {
-        return prefix + "{team}:invite:" + Long.toUnsignedString(playerId);
     }
 
     /**
@@ -253,7 +190,7 @@ public final class RedisKeys {
 
     /**
      * 帮会全服榜 {@code game:guild:{rank}:all}（ZSET：成员 = 帮会号无符号十进制，分数 = 排行分）。排行的全部键共用 hash tag {@code {rank}}，
-     * 多键 Lua 与换榜的 RENAME 在 Cluster 下同槽（guild-spec D16）。基线 {@code guild_rank}（guild_repo.go:154）。
+     * 多键 Lua 在 Cluster 下同槽（guild-spec D16）。基线 {@code guild_rank}（guild_repo.go:154）。
      */
     public String guildRankAll() {
         return prefix + "guild:{rank}:all";
@@ -269,14 +206,14 @@ public final class RedisKeys {
         return prefix + "guild:{rank}:tomb";
     }
 
-    /** 帮会区榜 {@code game:guild:{rank}:zone:<zone_id>}（形状同 {@link #guildRankAll}；只放 zone ≠ 0 的帮）。基线 {@code guild_rank:zone:{z}}。 */
+    /** 帮会区榜 {@code game:guild:{rank}:zone:<zone_id>}（形状同 {@link #guildRankAll}；只放 zone ≠ 0 的帮，按合服后的最终区放）。基线 {@code guild_rank:zone:{z}}。 */
     public String guildRankZone(int zoneId) {
         return prefix + "guild:{rank}:zone:" + Integer.toUnsignedString(zoneId);
     }
 
     /**
-     * 帮会区榜索引 {@code game:guild:{rank}:zones}（SET：成员 = 出现过区榜的 zone_id 无符号十进制），代替基线的 {@code SCAN guild_rank:zone:*}：
-     * 入榜脚本 SADD、重建换榜时整体重写，清榜按它找全部区榜键。
+     * 帮会区榜索引 {@code game:guild:{rank}:zones}（SET：成员 = 有区榜的 zone_id 无符号十进制），代替基线的 {@code SCAN guild_rank:zone:*}：
+     * 写榜脚本 SADD，摘榜脚本摘空一张区榜时 SREM；重建、折叠与解散按它找全部区榜键。
      */
     public String guildRankZones() {
         return prefix + "guild:{rank}:zones";
@@ -285,16 +222,6 @@ public final class RedisKeys {
     /** 帮会排行维护锁 {@code game:guild:{rank}:lock}（值 = 持有者令牌，PX 30 s 并由持有者续期）。基线 {@code guild_rank:maintenance_lock}（5 min）。 */
     public String guildRankLock() {
         return prefix + "guild:{rank}:lock";
-    }
-
-    /** 重建排行的全服榜临时键 {@code game:guild:{rank}:tmp:<token>:all}（带 PEXPIRE，换榜时 RENAME 成正式键）。 */
-    public String guildRankTmpAll(String token) {
-        return prefix + "guild:{rank}:tmp:" + token + ":all";
-    }
-
-    /** 重建排行的区榜临时键 {@code game:guild:{rank}:tmp:<token>:zone:<zone_id>}。 */
-    public String guildRankTmpZone(String token, int zoneId) {
-        return prefix + "guild:{rank}:tmp:" + token + ":zone:" + Integer.toUnsignedString(zoneId);
     }
 
     /**
@@ -385,7 +312,6 @@ public final class RedisKeys {
 
     public String worldZoneKeysPrefix(int zoneId) { return worldZonePrefix(zoneId); }
 
-    public String nodeIdsInZone(int zoneId) { return prefix + "node-id:*:" + zoneId + ":*"; }
 
     /**
      * 频道计划的分 zone 领导锁 {@code game:world:{z:<zone>}:leader}（STRING：持有者令牌 {@code <instanceId>:<uuid>}，PX = 锁 TTL，持有者续期）。
@@ -421,7 +347,12 @@ public final class RedisKeys {
     }
 
     private String worldZonePrefix(int zoneId) {
-        return prefix + "world:{z:" + Integer.toUnsignedString(zoneId) + "}:";
+        return prefix + "world:" + zoneTag(zoneId) + ":";
+    }
+
+    /** 同一个 zone 的控制域键（世界频道、节点号租约、排空与疏散标记）共用的 hash tag：脚本一次要碰同区好几把，上 Cluster 必须同槽。 */
+    private String zoneTag(int zoneId) {
+        return "{z:" + Integer.toUnsignedString(zoneId) + "}";
     }
 
     /**
@@ -432,33 +363,49 @@ public final class RedisKeys {
         return prefix + "killswitch";
     }
 
-    /** 登录排队：区的队列 {@code game:login-queue:{zone}}，ZSET（成员 = 排队号，分数 = 入队毫秒）。game-gateway 读写。 */
-    public String loginQueue(int zoneId) {
-        return prefix + "login-queue:" + zoneId;
+    /**
+     * 内容安全词库 {@code game:content_guard:lexicon}（哈希：{@code current} = 当前版本的登记信息，{@code text:<版本>} = 那一版正文的 gzip）。
+     * 发布工具 LexiconAdmin 用一段脚本整体换，game-content-guard 各副本每几秒看一次 {@code current}。
+     */
+    public String contentGuardLexicon() {
+        return prefix + "content_guard:lexicon";
     }
 
     /**
-     * 登录排队：区里已放行、还没进到 gate 的占位 {@code game:login-queue-admitted:{zone}}，ZSET（成员 = 排队号或 {@code fast:<uuid>}，
-     * 分数 = 占位到期毫秒，过期的计数前清掉；客户端取走放行槽后再留 15 s，等 gate 把人数发布出来）。
+     * 登录排队：区的队列 {@code game:login-queue:{lq:<zone>}:waiting}，ZSET（成员 = 排队号，分数 = 入队毫秒）。game-gateway 读写。
+     * 一个区的四种排队键共用 hash tag {@code {lq:<zone>}}：入队、放行、轮询都是多键脚本，上 Redis Cluster 时必须同槽。
+     */
+    public String loginQueue(int zoneId) {
+        return loginQueuePrefix(zoneId) + "waiting";
+    }
+
+    /**
+     * 登录排队：区里已放行、还没进到 gate 的占位 {@code game:login-queue:{lq:<zone>}:admitted}，ZSET（成员 = 排队号或
+     * {@code reconnect:<player_id>}，分数 = 占位到期毫秒，过期的不计；客户端取走放行槽后再留 15 s，等 gate 把人数发布出来）。
      */
     public String loginQueueAdmitted(int zoneId) {
-        return prefix + "login-queue-admitted:" + zoneId;
+        return loginQueuePrefix(zoneId) + "admitted";
     }
 
     /**
-     * 登录排队：放行时选好的 gate {@code game:login-queue-admit:{queue_id}}（{@code game.api.GateNodeInfo}，带 TTL，取走即删）。
-     * 放行脚本拿 {@code loginQueueAdmit("")} 当前缀拼键，排队号必须在键尾。
+     * 登录排队：放行时选好的 gate {@code game:login-queue:{lq:<zone>}:admit:<queue_id>}（{@code game.api.GateNodeInfo}，带 TTL，取走即删）。
+     * 放行脚本拿 {@code loginQueueAdmit(zone, "")} 当前缀拼键，排队号必须在键尾。
      */
-    public String loginQueueAdmit(String queueId) {
-        return prefix + "login-queue-admit:" + queueId;
+    public String loginQueueAdmit(int zoneId, String queueId) {
+        return loginQueuePrefix(zoneId) + "admit:" + queueId;
     }
 
     /**
-     * 登录排队：一个排队条目的元数据 {@code game:login-queue-meta:{queue_id}}，Hash（zone / created / admitted；取走放行槽后加
-     * taken_by / slot——同一请求被 Redisson 重发时据此认出），带 TTL。放行脚本拿 {@code loginQueueMeta("")} 当前缀拼键，排队号必须在键尾。
+     * 登录排队：一个排队条目的元数据 {@code game:login-queue:{lq:<zone>}:meta:<queue_id>}，Hash（created / admitted / acct_digest；
+     * 取走放行槽后加 slot / retake_until，应答丢了重试时据此还给同一个槽），带 TTL。放行脚本拿 {@code loginQueueMeta(zone, "")}
+     * 当前缀拼键，排队号必须在键尾。
      */
-    public String loginQueueMeta(String queueId) {
-        return prefix + "login-queue-meta:" + queueId;
+    public String loginQueueMeta(int zoneId, String queueId) {
+        return loginQueuePrefix(zoneId) + "meta:" + queueId;
+    }
+
+    private String loginQueuePrefix(int zoneId) {
+        return prefix + "login-queue:{lq:" + Integer.toUnsignedString(zoneId) + "}:";
     }
 
     /** 开服限流：区的令牌桶 {@code game:rl:zone:{zone}}（Hash：t = 余量 ×1000、ms = 上次补充毫秒），闲置 1 h 过期。game-gateway 读写。 */
@@ -621,7 +568,7 @@ public final class RedisKeys {
     // ------------------------------------------------------------------ 匹配（game-match，批次 6.4，match-spec §9.4）
     //
     // 全部 match 键共用一个 hash tag {match}：票据、队列、弹组标记、切磋记录、落点记录同槽，入队 / 取消 / 弹组 / 回队首 / 切磋的发起与消费
-    // 都能各用一段 Lua 原子完成（先例 {team}，team-spec D2）；基线票据不带 tag、与队列跨 slot，才需要三条自愈路径。只有 game-match 写这些键。
+    // 都能各用一段 Lua 原子完成；基线票据不带 tag、与队列跨 slot，才需要三条自愈路径。只有 game-match 写这些键。
 
     /**
      * 一条排队队列的身份（{@link #matchQueue} 的两段）。
@@ -778,11 +725,32 @@ public final class RedisKeys {
     }
 
     /**
-     * 离线托管归位元数据 {@code game:player:hosted_homing:{<player_id>}}（STRING/JSON，记录 zone_id、owner_revision、session_id、login_generation，
-     * TTL 对齐挂机月卡到期时刻），供会话续租侧在无节点持有时替玩家发起同 zone 托管落点。
+     * 离线托管归位信息 {@code game:player:hosted_homing:{<player_id>}}（STRING，值见 {@code HostedRoles.Homing}，TTL 对齐挂机月卡到期时刻），
+     * 供 login 在没有节点负责这名角色时替他放回世界。
      */
     public String playerHostedHoming(long playerId) {
         return prefix + "player:hosted_homing:{" + Long.toUnsignedString(playerId) + "}";
+    }
+
+    /**
+     * 托管角色下一次该查的时刻 {@code game:player:hosted_homing_due}（ZSET：成员 = player_id 的无符号十进制，分数 = Unix 毫秒）。
+     * scene 写归位信息时加入，login 取走到点的并推后一个周期；全服一个键。
+     */
+    public String playerHostedHomingDue() {
+        return prefix + "player:hosted_homing_due";
+    }
+
+    /**
+     * 五行幻境周榜 {@code game:wuxing:realm:lb:{<week_key>}:self|preset}（ZSET，成员 = 玩家号，分数 = 最高关 × 10^6 − 回合数，14 天过期）。
+     * 与 {@link #wuxingRealmLeaderboardEntries} 共用 hash tag {@code {<week_key>}}，由同一段脚本一起写。
+     */
+    public String wuxingRealmLeaderboard(int weekKey, boolean freePreset) {
+        return prefix + "wuxing:realm:lb:{" + Integer.toUnsignedString(weekKey) + "}:" + (freePreset ? "preset" : "self");
+    }
+
+    /** 上榜者的展示条目 {@code game:wuxing:realm:lb_meta:{<week_key>}:self|preset}（HASH，字段 = 玩家号，值 = {@code WuxingTowerLeaderboardEntry} 字节）。 */
+    public String wuxingRealmLeaderboardEntries(int weekKey, boolean freePreset) {
+        return prefix + "wuxing:realm:lb_meta:{" + Integer.toUnsignedString(weekKey) + "}:" + (freePreset ? "preset" : "self");
     }
 
     /**
@@ -822,14 +790,37 @@ public final class RedisKeys {
         return prefix + "spectate:chat:{" + Long.toUnsignedString(battleId) + "}:closed";
     }
 
+    /** 赛事观战喝彩的双边人气与末位序号（HASH）：{@code <ns>:spectate:cheer:{battle_id}:room}，与近期队列同槽。 */
+    public String matchSpectateCheerRoom(long battleId) {
+        return prefix + "spectate:cheer:{" + Long.toUnsignedString(battleId) + "}:room";
+    }
+
+    /** 赛事观战的近期喝彩（LIST）：{@code <ns>:spectate:cheer:{battle_id}:recent}。 */
+    public String matchSpectateCheerRecent(long battleId) {
+        return prefix + "spectate:cheer:{" + Long.toUnsignedString(battleId) + "}:recent";
+    }
+
+    /** 本人在一场的喝彩冷却：{@code <ns>:spectate:cheer:cooldown:{player_id}:{battle_id}}。按人分槽：每次发送都碰它，跟着场次走就全压在一场的那个槽上。 */
+    public String matchSpectateCheerCooldown(long playerId, long battleId) {
+        return prefix + "spectate:cheer:cooldown:{" + Long.toUnsignedString(playerId) + "}:" + Long.toUnsignedString(battleId);
+    }
+
     /** 后台 64 片 HRW 分工的活跃 stable 成员集合（ZSET，score 为到期时间 ms）：{@code <ns>:workshard:{service}:{zone}}。 */
     public String workShardMembers(String service, int zoneId) {
         return prefix + "workshard:" + Objects.requireNonNull(service, "service") + ":" + zoneId;
     }
 
-    /** 场景落地唤醒资产通道重投的 Redis pub/sub 频道：{@code <ns>:assetop:wake}。 */
-    public String assetOpWakeChannel() {
-        return prefix + "assetop:wake";
+    /**
+     * 玩家落地唤醒资产重投的 Redis 分片 pub/sub 频道 {@code <ns>:assetop:wake:{aw:<片号>}}，片号 = {@code player_id % 64}（与重投分工同一规则，
+     * {@code WorkShard.shardOf}）。scene 在进场完成后发布，消息 = 玩家编号的无符号十进制；帮会与交易各订自己负责的片。
+     */
+    public String assetOpWakeChannel(int shard) {
+        return prefix + "assetop:wake:{aw:" + shard + "}";
+    }
+
+    /** 某个服务对某名玩家这一次落地唤醒的跨副本去重键：{@code <ns>:assetop:wake:<service>:<player_id>}（STRING，带 TTL）。 */
+    public String assetOpWakeDedup(String service, long playerId) {
+        return prefix + "assetop:wake:" + Objects.requireNonNull(service, "service") + ":" + Long.toUnsignedString(playerId);
     }
 
     private static String queueSuffix(int mode, int config) {

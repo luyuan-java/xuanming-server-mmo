@@ -54,7 +54,7 @@ class GmOidcAndDualControlTest {
         Clock clock = Clock.fixed(Instant.ofEpochSecond(nowSec), ZoneOffset.UTC);
         OidcJwtVerifier verifier = new OidcJwtVerifier(
                 json, "https://idp.example.com", "game-gm-admin",
-                OidcJwtVerifier.parseJwks(json, jwks),
+                OidcJwtVerifier.parseJwks(json, jwks)::get,
                 Map.of("gm-approvers", Set.of("gm:mail:approve", "gm:trade:approve")),
                 clock);
 

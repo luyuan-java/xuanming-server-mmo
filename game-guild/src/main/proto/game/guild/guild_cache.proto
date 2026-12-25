@@ -21,7 +21,7 @@ message GuildSnapshot {
   string announcement = 5;
   uint64 create_time_ms = 6;
   uint32 max_members = 7;
-  uint32 zone_id = 8;           // 帮会归属区（合服后会被改写，快照最多陈旧一个 TTL；清榜只信事务内读到的 zone）
+  uint32 zone_id = 8;           // 帮会归属区（原始区，合服不改写，按区比较前先折合成最终区；清榜只信事务内读到的 zone）
   int64 score = 9;              // 排行分的 MySQL 权威副本（ZSET 只是读加速）
   uint64 funds = 10;            // 帮会资金；4.4 恒 0，4.5 起写入
   repeated GuildMemberSnapshot members = 11;  // player_id 无符号升序

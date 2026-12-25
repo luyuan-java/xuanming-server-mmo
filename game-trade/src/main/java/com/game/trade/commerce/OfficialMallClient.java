@@ -5,6 +5,8 @@ import static com.game.trade.commerce.CommerceRules.*;
 import com.fasterxml.jackson.databind.*;
 import com.game.common.deadline.Deadline;
 import com.game.proto.AssetBundle;
+import com.game.proto.CurrencyAmount;
+import com.game.proto.common.base.CurrencyType;
 import com.game.proto.ItemGrant;
 import com.game.proto.trade.*;
 import com.game.trade.store.pb.TradeCommerceRow;
@@ -29,6 +31,7 @@ public final class OfficialMallClient implements AutoCloseable {
     private final CommerceEngine e;
     private final ObjectMapper json;
     // 只由 CommerceRuntime 的恢复线程推进；进程重启从头重放，SQL 请求键保持原合同和 seq。
+    private static final String ORDER_ID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
     private String deliveryCursor = "";
     private String reversalCursor = "";
     private final HttpClient http = HttpClient.newBuilder()
@@ -142,7 +145,7 @@ public final class OfficialMallClient implements AutoCloseable {
         } else {
             String id = method.equals("GetCommerceOrder") ? ((GetCommerceOrderRequest) input).getOrderId()
                                                           : ((CancelCommerceOrderRequest) input).getOrderId();
-            if (!id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))
+            if (!id.matches(ORDER_ID))
                 throw new Refusal(INVALID);
             boolean cancel = method.equals("CancelCommerceOrder");
             order = call("gateway", subject, "POST", cancel ? "/api/orders/cancel" : "/api/orders/query",
@@ -163,24 +166,13 @@ public final class OfficialMallClient implements AutoCloseable {
     private CommerceOrderResponse answer(JsonNode order, long player) {
         if (!order.path("buyerId").asText().equals(Long.toUnsignedString(player)))
             throw new IllegalStateException("商城订单主体不匹配");
-        int state = switch (order.path("state").asText()) {
-            case "AWAITING_PAYMENT" -> 2;
-            case "DELIVERY_PENDING" -> 4;
-            case "DELIVERED" -> 5;
-            case "CANCELLED" -> 7;
-            case "REFUND_PENDING" -> 8;
-            case "REFUNDED" -> 9;
-            case "MANUAL" -> 10;
-            case "REVERSAL_PENDING" -> 12;
-            case "REVERSED" -> 13;
-            default -> throw new IllegalStateException("商城状态未知");
-        };
+        int state = orderState(order.path("state").asText());
         return CommerceOrderResponse.newBuilder()
             .setOrder(CommerceOrderView.newBuilder()
                     .setOrderId(order.path("orderId").asText())
                     .setKindValue(1)
                     .setStateValue(state)
-                    .setVersion(state)
+                    .setVersion(orderVersion(order.path("paymentRevision").asInt(), state))
                     .setBuyerPlayerId(player)
                     .setAmount(order.path("amountMinor").asLong())
                     .setCurrency(order.path("currency").asText())
@@ -188,14 +180,65 @@ public final class OfficialMallClient implements AutoCloseable {
             .setServerNowMs(System.currentTimeMillis())
             .build();
     }
-    private TradeCommerceRow accept(JsonNode in, Deadline d) throws Exception {
+    /** 商城订单状态对应的 {@code CommerceOrderState}。 */
+    static int orderState(String mallState) {
+        return switch (mallState) {
+            case "AWAITING_PAYMENT" -> 2;
+            case "DELIVERY_PENDING" -> 4;
+            case "DELIVERED" -> 5;
+            case "CANCELLED" -> 7;
+            case "REFUND_PENDING" -> 8;
+            case "REFUNDED" -> 9;
+            case "MANUAL" -> 10;
+            case "REVERSING" -> 12;
+            case "REVERSED" -> 13;
+            default -> throw new IllegalStateException("商城订单状态未知");
+        };
+    }
+    /**
+     * 商城订单给客户端的版本号，只增不减：付款修订号（渠道每撤销、撤回一次加一）在高位，同一修订号内按生命周期排先后。
+     * 直接拿状态值当版本号的话，扣回中 12 → 已交付 5 会倒退，客户端按版本号去旧的缓存就再也不更新了。
+     */
+    static long orderVersion(int paymentRevision, int state) {
+        int rank = switch (state) {
+            case 2 -> 1;
+            case 4 -> 2;
+            case 7, 12 -> 3;
+            case 8 -> 4;
+            case 10 -> 6;
+            default -> 5;
+        };
+        return (long) paymentRevision << 4 | rank;
+    }
+    /**
+     * 找回或新建这张订单的交付合同，并把商城报来的付款修订号（没有为 0）记上，只增不减。
+     */
+    private TradeCommerceRow contract(JsonNode intent, int paymentRevision, Deadline d) throws Exception {
+        var row = accept(intent, paymentRevision, d);
+        return paymentRevision == 0 ? row : e.applyPaymentRevision(row.getCommerceId(), paymentRevision, d);
+    }
+    /**
+     * 意图里的发放物转成资产包：物品（itemConfigId × itemCount）或货币（currencyType × currencyAmount，如充值灵石包）二选一；
+     * 两种都有、都没有、越界或币种不认识都拒绝。货币种类 0 是银两，有没有货币发放看数量。
+     */
+    static AssetBundle officialBundle(JsonNode in) {
+        int config = in.path("itemConfigId").asInt(), count = in.path("itemCount").asInt(), currency = in.path("currencyType").asInt();
+        long amount = in.path("currencyAmount").asLong();
+        if (config > 0 && count >= 1 && count <= 4096 && currency == 0 && amount == 0)
+            return AssetBundle.newBuilder().addItems(ItemGrant.newBuilder().setConfigId(config).setCount(count)).build();
+        if (config == 0 && count == 0 && amount > 0 && CurrencyType.forNumber(currency) != null)
+            return AssetBundle.newBuilder().addCurrencies(CurrencyAmount.newBuilder().setCurrencyType(currency).setAmount(amount)).build();
+        throw new Refusal(INVALID);
+    }
+    /** {@code paymentRevision} 只在新建时用；已有的合同原样返回，修订号由 {@link #contract} 另行记上。 */
+    private TradeCommerceRow accept(JsonNode in, int paymentRevision, Deadline d) throws Exception {
         long player = Long.parseUnsignedLong(in.path("buyerId").asText());
         String account = RmbConsignmentClient.text(in,"buyerAccount"), rawRevision = RmbConsignmentClient.text(in,"buyerOwnerRevision");
         long revision = CommerceClientService.id(rawRevision);
         if (account.isEmpty()) throw new Refusal(INVALID);
         String order = in.path("orderId").asText();
-        int config = in.path("itemConfigId").asInt(), count = in.path("itemCount").asInt();
-        if (player == 0 || !order.matches("[0-9a-f-]{36}") || config <= 0 || count < 1 || count > 4096)
+        AssetBundle bundle = officialBundle(in);
+        if (player == 0 || !order.matches("[0-9a-f-]{36}") || in.path("quantity").asInt() <= 0)
             throw new Refusal(INVALID);
         String key = CommerceEngine.key("official", player, order);
         var digest = CommerceEngine.sha(json.writeValueAsBytes(in));
@@ -206,16 +249,18 @@ public final class OfficialMallClient implements AutoCloseable {
             return old;
         }
         long now = e.clock.getAsLong();
+        boolean revoked = (paymentRevision & 1) == 1;
         var workflow = TradeCommerceWorkflow.newBuilder()
-                           .setStage("official_deliver")
+                           .setStage(STAGE_OFFICIAL_DELIVER)
+                           .setPaymentRevision(paymentRevision)
+                           .setPaymentRevoked(revoked)
                            .setExternalOrderSn(order)
                            .setSkuId(in.path("skuId").asLong())
                            .setSkuQuantity(in.path("quantity").asInt())
                            .setExternalAmount(in.path("amountMinor").asLong())
                            .setExternalCurrency(in.path("currency").asText())
                            .setBuyerIdentity(TradeRoleIdentity.newBuilder().setAccount(account).setOwnerRevision(revision))
-                           .setOfficialBundle(AssetBundle.newBuilder().addItems(
-                               ItemGrant.newBuilder().setConfigId(config).setCount(count)));
+                           .setOfficialBundle(bundle);
         var row = TradeCommerceRow.newBuilder()
                       .setCommerceId(e.ids.getAsLong())
                       .setRequestKey(key)
@@ -231,10 +276,15 @@ public final class OfficialMallClient implements AutoCloseable {
         try {
             return e.store.transaction(d, c -> {
                 var accepted = row.toBuilder();
-                try { com.game.common.player.PlayerSessionAuthority.lock(c,player,account,revision,2); }
-                catch (SecurityException ownershipChanged) {
-                    // 尚未发任何资产op，原身份已失效的已付款意图只能原单退款，不给当前新主。
-                    accepted.setStatus(8).setWorkflowProto(workflow.setStage("official_refund").build().toByteString());
+                if (revoked) {
+                    // 付款已被渠道撤销：不发放，也就不看角色归属，直接记下「不持有」的终局。
+                    accepted.setStatus(CANCELLED).setWorkflowProto(workflow.setStage(STAGE_OFFICIAL_REVERSED).build().toByteString());
+                } else {
+                    try { com.game.common.player.PlayerSessionAuthority.lock(c,player,account,revision,2); }
+                    catch (SecurityException ownershipChanged) {
+                        // 买家角色已不归下单时的主人，还没发过任何资产指令：先记下「不交付、退原款」的终局再回报商城，别的副本就不会改发给新主。
+                        accepted.setStatus(CANCELLED).setWorkflowProto(workflow.setStage(STAGE_OFFICIAL_REFUND).build().toByteString());
+                    }
                 }
                 CommerceStore.insert(c, "trade_commerce", accepted.build());
                 return accepted.build();
@@ -290,7 +340,7 @@ public final class OfficialMallClient implements AutoCloseable {
             boolean interrupted = false;
             try {
                 // 只把原 Intent 交给 accept；分页包装绝不进入已有请求摘要。
-                deliverIntent(entry.intent(), Deadline.after(Math.min(2500, d.remainingMillis())));
+                deliverIntent(entry, Deadline.after(Math.min(2500, d.remainingMillis())));
             } catch (Exception failure) {
                 if (firstFailure == null)
                     firstFailure = failure;
@@ -343,67 +393,47 @@ public final class OfficialMallClient implements AutoCloseable {
             throw firstFailure;
     }
 
-    record DeliveryEntry(JsonNode intent, String cursor) {}
+    /** {@code paymentRevision}：订单绑定付款的最新修订号（被渠道撤销，或撤销又被撤回过），没有为 0。人民币寄售的交付页不带。 */
+    record DeliveryEntry(JsonNode intent, String cursor, int paymentRevision) {}
     record ReversalEntry(JsonNode intent, int revision, boolean entitled, String cursor) {}
-    private record DeliveryScan(long afterMs, String afterId, long upperMs, String upperId) {}
-    private static int compareDeliveryKey(long firstMs, String firstId, long secondMs, String secondId) {
-        int time = Long.compare(firstMs, secondMs);
-        return time == 0 ? firstId.compareTo(secondId) : time;
-    }
-    private static DeliveryScan decodeDeliveryCursor(String cursor) {
-        String uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-        String[] fields = cursor.split(":", -1);
-        if (cursor.length() > 256 || fields.length != 5 || !fields[0].equals("v1")
-            || !fields[1].matches("0|[1-9][0-9]{0,18}") || !fields[3].matches("0|[1-9][0-9]{0,18}")
-            || !fields[2].matches(uuid) || !fields[4].matches(uuid))
-            throw new IllegalStateException("商城交付页游标格式非法");
-        try {
-            var scan = new DeliveryScan(Long.parseLong(fields[1]), fields[2], Long.parseLong(fields[3]), fields[4]);
-            if (compareDeliveryKey(scan.afterMs(), scan.afterId(), scan.upperMs(), scan.upperId()) > 0)
-                throw new IllegalStateException("商城交付页游标超过扫描上界");
-            return scan;
-        } catch (NumberFormatException overflow) {
-            throw new IllegalStateException("商城交付页游标毫秒越界", overflow);
-        }
+    /**
+     * 待办页一项的游标。页从请求的游标之后起、按订单号严格升序，游标就是本项的订单号；只有最后一项可以是空串，表示这一轮到头、
+     * 下轮从头再来。不合这个规矩就整页拒收。
+     */
+    private static String pageCursor(JsonNode entry, String previousOrder, boolean last) {
+        String order = entry.path("intent").path("orderId").asText(), cursor = entry.path("cursor").textValue();
+        if (order.compareTo(previousOrder) <= 0)
+            throw new IllegalStateException("mall pending page is not in ascending order id");
+        if (cursor.isEmpty() ? !last : !cursor.equals(order) || !order.matches(ORDER_ID))
+            throw new IllegalStateException("mall pending page cursor is invalid");
+        return cursor;
     }
     /** 先校验完整包装，再开始任何副作用；业务内容错误留给逐项尝试处理。 */
     static List<DeliveryEntry> deliveryPage(JsonNode page, String requestedCursor) {
         if (!page.isObject() || !page.path("entries").isArray() || page.path("entries").size() > 20)
             throw new IllegalStateException("商城交付页包装非法");
-        DeliveryScan previous = requestedCursor.isEmpty() ? null : decodeDeliveryCursor(requestedCursor);
+        String previousOrder = requestedCursor;
         List<DeliveryEntry> result = new ArrayList<>();
         var entries = page.path("entries");
-        Set<String> orders = new HashSet<>();
         for (int i = 0; i < entries.size(); i++) {
             var entry = entries.get(i);
             if (!entry.isObject() || !entry.path("intent").isObject() || !entry.path("cursor").isTextual())
                 throw new IllegalStateException("商城交付项包装非法");
-            String cursor = entry.path("cursor").textValue();
-            String order = entry.path("intent").path("orderId").asText();
-            if (!orders.add(order))
-                throw new IllegalStateException("商城交付页重复订单");
-            if (cursor.isEmpty()) {
-                if (i != entries.size() - 1)
-                    throw new IllegalStateException("商城交付页在末项前提前绕回");
-            } else {
-                DeliveryScan next = decodeDeliveryCursor(cursor);
-                if (!next.afterId().equals(order) || previous != null
-                    && (next.upperMs() != previous.upperMs() || !next.upperId().equals(previous.upperId())
-                        || compareDeliveryKey(next.afterMs(), next.afterId(), previous.afterMs(), previous.afterId()) <= 0))
-                    throw new IllegalStateException("商城交付页游标乱序或上界变化");
-                previous = next;
-            }
-            result.add(new DeliveryEntry(entry.path("intent"), cursor));
+            var revision = entry.path("paymentRevision");
+            if (!revision.isMissingNode() && (!revision.isInt() || revision.intValue() < 0))
+                throw new IllegalStateException("mall delivery entry has an invalid payment revision");
+            String cursor = pageCursor(entry, previousOrder, i == entries.size() - 1);
+            previousOrder = entry.path("intent").path("orderId").asText();
+            result.add(new DeliveryEntry(entry.path("intent"), cursor, revision.asInt()));
         }
         return result;
     }
     static List<ReversalEntry> reversalPage(JsonNode page, String requestedCursor) {
         if (!page.isObject() || !page.path("entries").isArray() || page.path("entries").size() > 20)
             throw new IllegalStateException("商城扣回页包装非法");
-        DeliveryScan previous = requestedCursor.isEmpty() ? null : decodeDeliveryCursor(requestedCursor);
+        String previousOrder = requestedCursor;
         List<ReversalEntry> result = new ArrayList<>();
         var entries = page.path("entries");
-        Set<String> orders = new HashSet<>();
         for (int i = 0; i < entries.size(); i++) {
             var entry = entries.get(i);
             if (!entry.isObject() || !entry.path("intent").isObject() || !entry.path("cursor").isTextual()
@@ -414,75 +444,40 @@ public final class OfficialMallClient implements AutoCloseable {
             boolean entitled = entry.path("entitled").booleanValue();
             if (entitled != ((revision & 1) == 0))
                 throw new IllegalStateException("商城扣回项修订号与应持有奇偶不符");
-            String cursor = entry.path("cursor").textValue();
-            String order = entry.path("intent").path("orderId").asText();
-            if (!orders.add(order))
-                throw new IllegalStateException("商城扣回页重复订单");
-            if (cursor.isEmpty()) {
-                if (i != entries.size() - 1)
-                    throw new IllegalStateException("商城扣回页在末项前提前绕回");
-            } else {
-                DeliveryScan next = decodeDeliveryCursor(cursor);
-                if (!next.afterId().equals(order) || previous != null
-                    && (next.upperMs() != previous.upperMs() || !next.upperId().equals(previous.upperId())
-                        || compareDeliveryKey(next.afterMs(), next.afterId(), previous.afterMs(), previous.afterId()) <= 0))
-                    throw new IllegalStateException("商城扣回页游标乱序或上界变化");
-                previous = next;
-            }
+            String cursor = pageCursor(entry, previousOrder, i == entries.size() - 1);
+            previousOrder = entry.path("intent").path("orderId").asText();
             result.add(new ReversalEntry(entry.path("intent"), revision, entitled, cursor));
         }
         return result;
     }
 
     private void reconcileReversal(ReversalEntry entry, Deadline d) throws Exception {
-        var accepted = accept(entry.intent(), d);
-        var updated = e.applyPaymentRevision(accepted.getCommerceId(), entry.revision(), d);
-        var workflow = CommerceEngine.workflow(updated).build();
-        String state = officialReversalState(updated, workflow);
-        if (state.isEmpty()) {
-            return;
+        var row = contract(entry.intent(), entry.revision(), d);
+        var workflow = CommerceEngine.workflow(row);
+        if (workflow.getPaymentRevision() != entry.revision()) {
+            return; // 合同已记到更新的修订号：这条待办过时了，商城下一轮给新的
         }
-        call("delivery", "trade", "POST", "/internal/reversals/receipt",
-            Map.of("orderId", entry.intent().path("orderId").asText(),
-                "revision", workflow.getPaymentRevision(),
-                "tradeOrderId", Long.toUnsignedString(updated.getCommerceId()),
-                "state", state,
-                "proof", HexFormat.of().formatHex(CommerceEngine.sha(updated.getWorkflowProto().toByteArray()).toByteArray())), d);
+        receipt("/internal/reversals/receipt", entry.intent(), row, officialReversalState(row, workflow),
+            Map.of("revision", entry.revision()), d);
     }
 
-    private void deliverIntent(JsonNode in, Deadline d) throws Exception {
-        var r = accept(in, d);
-        String state = switch (r.getStatus()) {
-            case SETTLED -> "DELIVERED";
-            case 8 -> "REFUND_PENDING";
-            case CANCELLED -> {
-                var w = CommerceEngine.workflow(r);
-                if (w.getStage().equals("official_refund")) yield "REFUND_PENDING";
-                if (w.getStage().equals(STAGE_OFFICIAL_REVERSED))
-                    yield applied(leg(w, OFFICIAL_CREDIT_ROLE)) ? "DELIVERED" : "VOIDED";
-                yield "";
-            }
-            case MANUAL -> "MANUAL";
-            default -> "";
-        };
+    private void deliverIntent(DeliveryEntry entry, Deadline d) throws Exception {
+        var row = contract(entry.intent(), entry.paymentRevision(), d);
+        receipt("/internal/deliveries/receipt", entry.intent(), row,
+            officialDeliveryState(row, CommerceEngine.workflow(row)), Map.of(), d);
+    }
+
+    /** 把合同的结论回报商城；还没有结论（空串）就不报。proof 是合同 workflow 的摘要。 */
+    private void receipt(String path, JsonNode intent, TradeCommerceRow row, String state, Map<String, Object> extra, Deadline d)
+        throws Exception {
         if (state.isEmpty())
             return;
-        call("delivery", "trade", "POST", "/internal/deliveries/receipt",
-            Map.of("orderId", in.path("orderId").asText(), "tradeOrderId", Long.toUnsignedString(r.getCommerceId()),
-                "state", state, "proof",
-                HexFormat.of().formatHex(CommerceEngine.sha(r.getWorkflowProto().toByteArray()).toByteArray())), d);
-        if (r.getStatus() == 8) {
-            // Mall已持久接管原款退款。游戏资产合同终止，无后续credit；资金状态仍由Mall展示为退款中。
-            // 保留原workflow原字节，重放时生成相同REFUND_PENDING/proof，不伪造已退款事实。
-            e.store.transaction(d, c -> {
-                var current=e.store.lock(c,r.getCommerceId());
-                if(current != null && current.getStatus() == 8 && current.getWorkflowProto().equals(r.getWorkflowProto())) {
-                    e.store.markConsumed(c,current.getCommerceId());
-                    e.store.save(c,current.toBuilder().setStatus(CANCELLED).setUpdatedMs(e.clock.getAsLong()));
-                }
-                return null;
-            });
-        }
+        var body = new HashMap<String, Object>(extra);
+        body.put("orderId", intent.path("orderId").asText());
+        body.put("tradeOrderId", Long.toUnsignedString(row.getCommerceId()));
+        body.put("state", state);
+        body.put("proof", HexFormat.of().formatHex(CommerceEngine.sha(row.getWorkflowProto().toByteArray()).toByteArray()));
+        call("delivery", "trade", "POST", path, body, d);
     }
 
     @Override

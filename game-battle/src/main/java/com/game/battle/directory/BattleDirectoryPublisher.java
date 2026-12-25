@@ -1,6 +1,7 @@
 package com.game.battle.directory;
 
 import com.game.api.proto.BattleNodeInfo;
+import com.game.discovery.gate.GatePicker;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
@@ -55,12 +56,17 @@ public final class BattleDirectoryPublisher {
      * @param leaseLost       节点号租约是否已丢失（丢失后不再发布）
      * @param roomCount       房间数
      * @param connectionCount 直连数（含未握手）
+     * @param connectionLimit 直连上限（&gt; 0）
      */
-    public record Snapshot(boolean admissionOpen, boolean leaseValid, boolean leaseLost, int roomCount, int connectionCount) {
+    public record Snapshot(boolean admissionOpen, boolean leaseValid, boolean leaseLost, int roomCount, int connectionCount,
+                           int connectionLimit) {
 
-        /** {@code accepting}：准入闸 OPEN 且租约有效。 */
+        /**
+         * {@code accepting}：准入闸 OPEN、租约有效，且直连数没到上限的九成（与 gate 同一条水位）。
+         * 满员的节点会直接断开新连接，再往上开局，进得了房间的只有一部分人；留出的一成给已经分过来的对局与断线重连的人。
+         */
         public boolean accepting() {
-            return admissionOpen && leaseValid && !leaseLost;
+            return admissionOpen && leaseValid && !leaseLost && connectionCount < GatePicker.watermarkCapacity(connectionLimit);
         }
     }
 

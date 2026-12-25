@@ -22,7 +22,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * 故障变体与 battle-settle 两个场景里不连服务端就走得到的部分：用同步来的消息号表构造得出来（服务名 / 方法名写错在这里就失败）、
- * 没有运维令牌 / 状态文件不对（别的变体、阶段没走完、gold_gain = 0 见证不了「恰好一次」、battle-after-store 的 arm 结局不是 rescued）时
+ * 没有运维令牌 / 状态文件不对（别的变体、阶段没走完、silver_gain = 0 见证不了「恰好一次」、battle-after-store 的 arm 结局不是 rescued）时
  * 在第一步就停下并给出带步骤号的汇总行、arm 一开始就删掉上一轮的状态文件。
  * 需要活的切片的部分（断点、kill、rescue、重登）由 {@code tools/local/battle-crash-window.sh} 在本机切片上跑。
  */
@@ -55,12 +55,13 @@ class BattleCrashScenarioTest {
     /**
      * verify 阶段期望读到的那种状态文件：scene-after-150 停在断点（armed）；battle-after-store 的 arm 已看完结局（observed，带 {@code outcome}）。
      *
-     * @param outcome 只对 battle-after-store 有意义
+     * @param silverGain 两个变体都要大于 0 才见证得了「恰好一次」
+     * @param outcome    只对 battle-after-store 有意义
      */
-    private static State readyForVerify(Variant variant, long goldGain, String outcome) {
-        State armed = new State(variant, Stage.ARMED, "robot_java_bct1_a", 7, 1_760_000_000_000_001L, 100, goldGain, 1_760_000_100_000L,
+    private static State readyForVerify(Variant variant, long silverGain, String outcome) {
+        State armed = new State(variant, Stage.ARMED, "robot_java_bct1_a", 7, 1_760_000_000_000_001L, 100, silverGain, 1_760_000_100_000L,
                 1_760_000_050_000L, 0, "");
-        return variant == Variant.BATTLE_AFTER_STORE ? armed.observed(1_760_000_111_500L, outcome) : armed;
+        return variant == Variant.BATTLE_AFTER_STORE ? armed.observed(1_760_000_111_500L, outcome, silverGain) : armed;
     }
 
     @Test
@@ -115,8 +116,8 @@ class BattleCrashScenarioTest {
     }
 
     @Test
-    void verify_状态文件的gold_gain为0_金币见证不了恰好一次_停在state一步_不去登录(@TempDir Path dir) throws Exception {
-        // gold_gain = 0 时「结算整笔丢失」与「已落盘、不重发」的现象完全相同（0 条 150、金币不变）：这样的状态文件不能拿来下结论
+    void verify_状态文件的silver_gain为0_金币见证不了恰好一次_停在state一步_不去登录(@TempDir Path dir) throws Exception {
+        // silver_gain = 0 时「结算整笔丢失」与「已落盘、不重发」的现象完全相同（0 条 150、金币不变）：这样的状态文件不能拿来下结论
         for (Variant variant : new Variant[] {Variant.SCENE_AFTER_150, Variant.BATTLE_AFTER_STORE}) {
             Path file = dir.resolve(variant.wire() + ".state");
             BattleCrashChecks.write(file, readyForVerify(variant, 0, Landing.RESCUED.wire()));
@@ -125,10 +126,10 @@ class BattleCrashScenarioTest {
             CheckReport report = crash(null, "token", variant, Phase.VERIFY, file).run();
 
             assertThat(report.passed()).as(variant.wire()).isFalse();
-            assertThat(report.items()).filteredOn(item -> !item.passed()).as("%s：只有 gold_gain 这一条失败，没有「流程中断：relogin」", variant.wire())
+            assertThat(report.items()).filteredOn(item -> !item.passed()).as("%s：只有 silver_gain 这一条失败，没有「流程中断：relogin」", variant.wire())
                     .singleElement().satisfies(item -> {
-                        assertThat(item.name()).contains("gold_gain > 0");
-                        assertThat(item.detail()).contains("gold_gain=0", "见证不了");
+                        assertThat(item.name()).contains("silver_gain > 0");
+                        assertThat(item.detail()).contains("silver_gain=0", "见证不了");
                     });
             // 变体与阶段那一条通过；battle-after-store 的结局（rescued）那一条也照常判、通过
             assertThat(report.items()).filteredOn(CheckReport.Item::passed).hasSize(variant == Variant.BATTLE_AFTER_STORE ? 2 : 1);
@@ -157,7 +158,7 @@ class BattleCrashScenarioTest {
 
     @Test
     void verify_状态文件是旧判定版本的robot写的_停在state一步_不去登录(@TempDir Path dir) throws Exception {
-        // arm 用了旧包（判定版本 1：写断点不看胜负与 gold_gain）、verify 用新包：内容再「合格」也不认，否则旧 arm 放过的一局会被新 verify 报成 OK
+        // arm 用了旧包（判定版本 1：写断点不看胜负与金币）、verify 用新包：内容再「合格」也不认，否则旧 arm 放过的一局会被新 verify 报成 OK
         for (Variant variant : new Variant[] {Variant.SCENE_AFTER_150, Variant.BATTLE_AFTER_STORE}) {
             Path file = dir.resolve(variant.wire() + ".state");
             String current = readyForVerify(variant, 30, Landing.RESCUED.wire()).encode();

@@ -2,6 +2,7 @@ package com.game.scene.player;
 
 import com.google.protobuf.UnknownFieldSet;
 import com.game.player.store.state.EquipmentState;
+import com.game.player.store.state.SealedSkillBookState;
 import java.util.Comparator;
 
 /**
@@ -22,6 +23,7 @@ public final class BagItem {
     private long size;
     private int slot;
     private EquipmentState equipment;
+    private SealedSkillBookState sealedSkillBook;
 
     BagItem(long guid, int configId, long size, long acquireSeq, UnknownFieldSet unknownFields) {
         this(guid, configId, size, acquireSeq, false, unknownFields);
@@ -46,10 +48,29 @@ public final class BagItem {
         this.bound = bound;
     }
 
+    /**
+     * 把玩家手里已有的可交易物品转绑（同 C++ {@code BindExistingItem}）。装备同时记下「原本可交易」，日后才解得开；
+     * 一出生就绑定的不经过这里，也就永远解不开。
+     */
+    public void bindExisting() {
+        if (bound) {
+            return;
+        }
+        bound = true;
+        if (equipment != null) {
+            equipment = equipment.toBuilder().setBoundFromTradable(true).build();
+        }
+    }
+
     /** 不可变存档值；null 与空值严格区分，空值代表已完成初始化。 */
     public EquipmentState equipment() { return equipment; }
 
     public void equipment(EquipmentState equipment) { this.equipment = equipment; }
+
+    /** 封卷道籍里封着的技能书；null = 不是封卷道籍。 */
+    public SealedSkillBookState sealedSkillBook() { return sealedSkillBook; }
+
+    public void sealedSkillBook(SealedSkillBookState book) { this.sealedSkillBook = book; }
 
     public long guid() {
         return guid;
@@ -80,6 +101,11 @@ public final class BagItem {
 
     UnknownFieldSet unknownFields() {
         return unknownFields;
+    }
+
+    /** 带着更新版本才有的物品字段：不能当普通单位按配置号计数或扣除（同基线 ItemStore::IsCountableByConfig 取反）。 */
+    public boolean carriesNewerVersionFields() {
+        return !unknownFields.asMap().isEmpty();
     }
 
     void size(long size) {

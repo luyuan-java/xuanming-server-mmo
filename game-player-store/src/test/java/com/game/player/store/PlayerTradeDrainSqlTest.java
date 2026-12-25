@@ -118,8 +118,10 @@ class PlayerTradeDrainSqlTest {
             refuses(Code.NOT_READY, () -> trades.confirmFreeze(request, BUDGET));
             f.sql.update("UPDATE player_final_save SET status='PENDING' WHERE player_id=1 AND owner_epoch=1");
             f.players.completeFinalSave(1, 1, BUDGET);
+            assertEquals(Status.FREEZING, trades.recordSceneDrain(task, BUDGET).status(), "应用之后待办行没有存档字节，ACK 重放按 player_state 核对");
             f.sql.update("UPDATE player_state SET data=? WHERE player_id=1", PlayerState.getDefaultInstance().toByteArray());
             refuses(Code.NOT_READY, () -> trades.confirmFreeze(request, BUDGET));
+            refuses(Code.NOT_READY, () -> trades.recordSceneDrain(task, BUDGET));
             f.sql.update("UPDATE player_state SET data=? WHERE player_id=1", bytes);
             f.sql.update("UPDATE player SET pos_x=999 WHERE player_id=1");
             refuses(Code.NOT_READY, () -> trades.confirmFreeze(request, BUDGET));
@@ -227,9 +229,9 @@ class PlayerTradeDrainSqlTest {
     @Test void 旧OPEN恢复计划绑定route及完整旧准入_任何漂移不删原行() throws Exception {
         try(var f=fixture()) {
             var r=recovery(f,true);var plan=r.store().planOpenRecovery(r.request(),BUDGET);
-            f.sql.update("UPDATE zone_merge_fence SET revision=revision+1 WHERE zone_id=7 AND shard=0");
+            f.sql.update("UPDATE route_meta SET catalog_revision=catalog_revision+1 WHERE id=1");
             refuses(Code.CONFLICT,()->r.store().applyOpenRecovery(plan,BUDGET));notRecovered(f);
-            f.sql.update("UPDATE zone_merge_fence SET revision=revision-1 WHERE zone_id=7 AND shard=0");
+            f.sql.update("UPDATE route_meta SET catalog_revision=catalog_revision-1 WHERE id=1");
             f.sql.update("UPDATE player_final_save SET admission_proto=? WHERE player_id=1 AND owner_epoch=1",identity(1,"different-source").toByteArray());
             refuses(Code.CORRUPT,()->r.store().applyOpenRecovery(plan,BUDGET));notRecovered(f);
         }

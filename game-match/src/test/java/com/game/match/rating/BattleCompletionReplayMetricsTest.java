@@ -13,6 +13,7 @@ import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MatchMetrics.TerminalDeliveryKind;
 import com.game.match.metrics.MatchMetrics.TerminalDeliveryOutcome;
 import com.game.match.metrics.MetricLabels;
+import com.game.match.rating.BattleCompletionStore.InboxReceipt;
 import com.game.proto.player_inbox.BattleSettlementInboxRequest;
 import com.game.proto.player_inbox.BattleSettlementInboxResponse;
 import com.game.proto.player_inbox.PlayerInboxItemState;
@@ -25,6 +26,7 @@ import java.security.MessageDigest;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
@@ -92,6 +94,19 @@ class BattleCompletionReplayMetricsTest {
         }
     }
 
+    @Test void 结果发出去并记下以后才通知散场_没记下的留给下一轮() throws Exception {
+        try (var f = new Fixture()) {
+            var unrecorded = result(121); var published = result(122);
+            f.results(unrecorded, published);
+            doThrow(new IllegalStateException("提交UNKNOWN")).when(f.store).resultPublished(unrecorded);
+            var ended = new LinkedBlockingQueue<Long>();
+            f.replay.withBattleEnded(ended::add);
+            f.replay.round();
+            assertEquals(Long.valueOf(122), ended.poll(10, TimeUnit.SECONDS));
+            assertNull(ended.poll(200, TimeUnit.MILLISECONDS));
+        }
+    }
+
     @Test void 全局摘要协议或正文损坏计corrupt_没有发布尝试() throws Exception {
         var good = result(105);
         var malformed = ByteString.copyFrom(new byte[]{(byte) 0xff});
@@ -115,10 +130,10 @@ class BattleCompletionReplayMetricsTest {
                     var row = person(first ? 0 : 71);
                     f.people(first, row);
                     f.receipt(first, state, 71);
-                    boolean applied = state == PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED;
+                    var applied = state == PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED ? InboxReceipt.APPLIED : InboxReceipt.PENDING;
                     doAnswer(call -> { assertEquals(0, f.total()); return null; }).when(f.store).inboxReceipt(row, 71, applied);
                     f.replay.round();
-                    f.only(first ? "first" : "waiting", applied ? "applied" : "pending");
+                    f.only(first ? "first" : "waiting", applied == InboxReceipt.APPLIED ? "applied" : "pending");
                     var order = inOrder(f.store, f.inbox);
                     order.verify(f.store).claimInboxAttempt(row);
                     if (first) {
@@ -145,7 +160,7 @@ class BattleCompletionReplayMetricsTest {
                     f.replay.round();
                     f.only(first ? "first" : "waiting", failedStore ? "store_error" : "claim_lost");
                     verifyNoInteractions(f.inbox);
-                    verify(f.store, never()).inboxReceipt(any(), anyLong(), anyBoolean());
+                    verify(f.store, never()).inboxReceipt(any(), anyLong(), any());
                 }
             }
         }
@@ -161,7 +176,7 @@ class BattleCompletionReplayMetricsTest {
                 f.only("first", "corrupt");
                 verify(f.store).claimInboxAttempt(row);
                 verifyNoInteractions(f.inbox);
-                verify(f.store, never()).inboxReceipt(any(), anyLong(), anyBoolean());
+                verify(f.store, never()).inboxReceipt(any(), anyLong(), any());
             }
         }
     }
@@ -178,7 +193,7 @@ class BattleCompletionReplayMetricsTest {
                     } else f.receipt(first, PlayerInboxItemState.PLAYER_INBOX_ITEM_UNSPECIFIED, 71);
                     f.replay.round();
                     f.only(first ? "first" : "waiting", "failed");
-                    verify(f.store, never()).inboxReceipt(any(), anyLong(), anyBoolean());
+                    verify(f.store, never()).inboxReceipt(any(), anyLong(), any());
                 }
             }
         }
@@ -193,7 +208,7 @@ class BattleCompletionReplayMetricsTest {
                 else f.receipt(false, PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED, 72);
                 f.replay.round();
                 f.only("waiting", "failed");
-                verify(f.store, never()).inboxReceipt(any(), anyLong(), anyBoolean());
+                verify(f.store, never()).inboxReceipt(any(), anyLong(), any());
             }
         }
     }
@@ -204,7 +219,7 @@ class BattleCompletionReplayMetricsTest {
                 var row = person(first ? 0 : 71);
                 f.people(first, row);
                 f.receipt(first, PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED, 71);
-                doThrow(new IllegalStateException("本地SQL提交未知")).when(f.store).inboxReceipt(row, 71, true);
+                doThrow(new IllegalStateException("本地SQL提交未知")).when(f.store).inboxReceipt(row, 71, InboxReceipt.APPLIED);
                 f.replay.round();
                 f.only(first ? "first" : "waiting", "store_error");
             }
@@ -237,7 +252,7 @@ class BattleCompletionReplayMetricsTest {
                 f.only("result", "failed");
                 verify(f.publisher, times(1)).publish(any(), any());
                 verify(f.store, never()).resultPublished(any());
-                verify(f.store, never()).pendingInbox(anyBoolean(), anyLong(), anyLong(), anyLong());
+                verify(f.store, never()).pendingInbox(anyBoolean(), any(), anyInt());
             } finally { Thread.interrupted(); }
         }
     }
@@ -298,14 +313,14 @@ class BattleCompletionReplayMetricsTest {
             var metrics = override == null ? new MatchMetrics(meters, new MetricLabels(id -> false)) : override;
             when(formations.terminalDeadlineCandidates(anyLong(), anyLong())).thenReturn(new GlobalMatchStore.TerminalDeadlineBatch(0, List.of()));
             when(store.pendingResults(anyLong())).thenReturn(List.of());
-            when(store.pendingInbox(anyBoolean(), anyLong(), anyLong(), anyLong())).thenReturn(new BattleCompletionStore.PendingInboxBatch(0, List.of()));
+            when(store.pendingInbox(anyBoolean(), any(), anyInt())).thenReturn(List.of());
             when(publisher.publish(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
             replay = new BattleCompletionReplay(store, formations, inbox, publisher, SECRET, () -> NOW, metrics);
         }
 
         void results(BattleCompletionRow... rows) { when(store.pendingResults(anyLong())).thenReturn(List.of(rows)); }
         void people(boolean first, BattlePlayerCompletionRow row) {
-            when(store.pendingInbox(eq(first), anyLong(), anyLong(), anyLong())).thenReturn(new BattleCompletionStore.PendingInboxBatch(row.getBattleId(), List.of(row)));
+            when(store.pendingInbox(eq(first), any(), anyInt())).thenReturn(List.of(row));
             when(store.claimInboxAttempt(row)).thenReturn(true);
         }
         void receipt(boolean first, PlayerInboxItemState state, long sequence) {

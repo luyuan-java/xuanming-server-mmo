@@ -9,6 +9,7 @@ import com.game.player.store.state.SkillLoadoutSchemeState;
 import com.game.proto.SkillLoadoutSchemeInfo;
 import com.game.proto.SkillLoadoutSnapshot;
 import com.game.scene.attribute.AttributeService;
+import com.game.scene.player.NameRules;
 import com.game.scene.player.PlayerSkills;
 import com.game.table.SkillTable;
 import java.util.ArrayList;
@@ -29,7 +30,6 @@ public final class SkillLoadoutRules {
     public static final int BASE_FREE_SCHEMES = 2;
     public static final int MAX_LEVEL_FREE_SCHEME_UNLOCK_LEVEL = 85;
     public static final int MAX_LEVEL_BONUS_FREE_SCHEMES = 1;
-    public static final int BASE_MAX_SCHEMES = BASE_FREE_SCHEMES;
     public static final int LIGHT_CARD_BONUS_SCHEMES = 2;
     public static final int MAX_RENTED_EXTRA_SLOTS = 5;
     public static final int MAX_SCHEMES = 7;
@@ -91,25 +91,12 @@ public final class SkillLoadoutRules {
         return Math.max(0, MAX_SCHEMES - base);
     }
 
-    public static int maxRentableExtraSlots(boolean lightCardActive) {
-        return maxRentableExtraSlots(BASE_FREE_SCHEMES, lightCardActive);
-    }
-
     public static int unlockedSchemes(int freeSchemes, boolean lightCardActive, int storedRentedSlots,
                                       long rentExpiresAtSec, long nowUnixSec) {
         int total = freeSchemes
                 + (lightCardActive ? LIGHT_CARD_BONUS_SCHEMES : 0)
                 + activeRentedSlots(storedRentedSlots, rentExpiresAtSec, nowUnixSec);
         return Math.min(total, MAX_SCHEMES);
-    }
-
-    public static int unlockedSchemes(boolean lightCardActive, int storedRentedSlots,
-                                      long rentExpiresAtSec, long nowUnixSec) {
-        return unlockedSchemes(BASE_FREE_SCHEMES, lightCardActive, storedRentedSlots, rentExpiresAtSec, nowUnixSec);
-    }
-
-    public static int unlockedSchemes(boolean lightCardActive) {
-        return unlockedSchemes(BASE_FREE_SCHEMES, lightCardActive, 0, 0L, 0L);
     }
 
     public static boolean validSchemeId(int schemeId) {
@@ -148,20 +135,6 @@ public final class SkillLoadoutRules {
         };
     }
 
-    public static boolean hasReservedTokenPrefix(String name) {
-        if (name == null || name.isEmpty()) {
-            return false;
-        }
-        if (name.startsWith(ServerTextIds.WIRE_TOKEN_PREFIX)) {
-            return true;
-        }
-        int pos = 0;
-        while (pos < name.length() && (name.charAt(pos) == ' ' || name.charAt(pos) == '\t')) {
-            pos++;
-        }
-        return name.startsWith(ServerTextIds.WIRE_TOKEN_PREFIX, pos);
-    }
-
     private static boolean isInvisibleCodePoint(int cp) {
         return cp == 0x20 || cp == 0xA0 || (cp >= 0x2000 && cp <= 0x200F) || cp == 0x2028 || cp == 0x2029
                 || cp == 0x202F || cp == 0x205F || cp == 0x2060 || cp == 0x3000 || cp == 0xFEFF;
@@ -169,7 +142,12 @@ public final class SkillLoadoutRules {
 
     /** 方案名合法性校验：UTF-8 1..12 字符、非全空白、禁止 @@i18n: 前缀、无控制字符/尖括号、过敏感词检查（对齐 C++ ValidateSchemeName）。 */
     public static boolean validateSchemeName(String name) {
-        if (name == null || name.isEmpty() || hasReservedTokenPrefix(name)) {
+        return validateSchemeName(name, MAX_NAME_CODE_POINTS);
+    }
+
+    /** 同上，码点数上限由调用方给：加点方案名取表、战报书签标题按字节上限（C++ 四处共用同一份 scheme_name_rules.h）。 */
+    public static boolean validateSchemeName(String name, long maxCodePoints) {
+        if (name == null || name.isEmpty() || NameRules.hasReservedTokenPrefix(name)) {
             return false;
         }
         int codePoints = 0;
@@ -181,7 +159,7 @@ public final class SkillLoadoutRules {
                 return false;
             }
             codePoints++;
-            if (codePoints > MAX_NAME_CODE_POINTS) {
+            if (codePoints > maxCodePoints) {
                 return false;
             }
             if (!isInvisibleCodePoint(cp)) {
@@ -201,12 +179,6 @@ public final class SkillLoadoutRules {
     }
 
     /** 按套按月租用 / 扩容补差价 / 续期纯规划（与 C++ skillloadout::PlanRent 逐项一致）。 */
-    public static RentPlan planRent(boolean lightCardActive, int storedRentedSlots, long currentExpiresAtSec,
-                                    long nowUnixSec, int targetRentedSlots, int addPeriods) {
-        return planRent(BASE_FREE_SCHEMES, lightCardActive, storedRentedSlots, currentExpiresAtSec,
-                nowUnixSec, targetRentedSlots, addPeriods);
-    }
-
     public static RentPlan planRent(int freeSchemes, boolean lightCardActive, int storedRentedSlots, long currentExpiresAtSec,
                                     long nowUnixSec, int targetRentedSlots, int addPeriods) {
         int maxBuyable = maxRentableExtraSlots(freeSchemes, lightCardActive);
@@ -228,13 +200,6 @@ public final class SkillLoadoutRules {
     }
 
     /** 校验一份待保存的构筑方案；0 表示通过，否则返回对应的 tip 码。 */
-    public static int validateScheme(int schemeId, int roleTag, List<Integer> passiveIds,
-                                     List<Integer> pursuitIds, List<Integer> openingIds,
-                                     ClassSkillCatalog catalog, int classId, int level, PlayerSkills owned) {
-        return validateScheme(schemeId, roleTag, passiveIds, pursuitIds, openingIds,
-                catalog, classId, level, owned, MAX_SCHEMES);
-    }
-
     public static int validateScheme(int schemeId, int roleTag, List<Integer> passiveIds,
                                      List<Integer> pursuitIds, List<Integer> openingIds,
                                      ClassSkillCatalog catalog, int classId, int level, PlayerSkills owned,
@@ -328,19 +293,6 @@ public final class SkillLoadoutRules {
             return null;
         }
         return catalog.usable(classId, level, owned, skillId) ? row : null;
-    }
-
-    public static SkillLoadoutSnapshot buildSnapshot(ClassSkillCatalog catalog, int classId,
-                                                     int level, PlayerSkills owned) {
-        return buildSnapshot(catalog, classId, level, owned,
-                new SnapshotContext(false, 0L, 0L, 0L, 0L, 1, null));
-    }
-
-    public static SkillLoadoutSnapshot buildSnapshot(ClassSkillCatalog catalog, int classId,
-                                                     int level, PlayerSkills owned, int unlockedSchemes) {
-        boolean lc = unlockedSchemes >= BASE_FREE_SCHEMES + LIGHT_CARD_BONUS_SCHEMES;
-        return buildSnapshot(catalog, classId, level, owned,
-                new SnapshotContext(lc, 0L, 0L, 0L, 0L, 1, null));
     }
 
     public static SkillLoadoutSnapshot buildSnapshot(ClassSkillCatalog catalog, int classId,

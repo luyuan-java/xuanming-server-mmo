@@ -10,8 +10,6 @@ public final class RewardedAdRules {
 
     public static final long DAY_MS = 86_400_000L;
     public static final long WEEK_MS = 7L * DAY_MS;
-    /** UTC+8 05:00 切日偏移（与装备材料自选/周软上限同源）。 */
-    public static final long SHIFT_MS = 10_800_000L;
     /** 1970-01-05 05:00:00 UTC+8 = 1970-01-04 21:00:00 UTC（每周一 05:00 切周基准）。 */
     public static final long FIRST_MONDAY_05_UTC8_MS = 334_800_000L;
     public static final int MAX_DAILY_LIMIT = 20;
@@ -63,18 +61,6 @@ public final class RewardedAdRules {
     }
 
     private RewardedAdRules() {
-    }
-
-    /** 解析 nowMs 所属游戏日区间 [dayStartMs, nextDayMs)，切点 UTC+8 每日 05:00；异常/溢出返回 null。 */
-    public static long[] resolveGameDay(long nowMs) {
-        if (nowMs < 0L || nowMs > Long.MAX_VALUE - SHIFT_MS - DAY_MS) {
-            return null;
-        }
-        long shifted = nowMs + SHIFT_MS;
-        long dayIndex = shifted / DAY_MS;
-        long dayStart = dayIndex == 0L ? 0L : (dayIndex * DAY_MS - SHIFT_MS);
-        long nextDay = (dayIndex + 1L) * DAY_MS - SHIFT_MS;
-        return new long[] { dayStart, nextDay };
     }
 
     /** 解析 nowMs 所属游戏周区间 [weekStartMs, nextWeekMs)，切点 UTC+8 每周一 05:00；异常/溢出返回 null。 */
@@ -139,15 +125,7 @@ public final class RewardedAdRules {
         return null;
     }
 
-    /** 抗时钟回拨的今日/本周已领次数查询：只有 currentDayStartMs 严格前进才归零。 */
-    public static int effectiveClaimedToday(RewardedAdLedgerState ledger, long currentDayStartMs) {
-        if (Long.compareUnsigned(currentDayStartMs, ledger.getDayStartsAtMs()) > 0) {
-            return 0;
-        }
-        return ledger.getClaimedToday();
-    }
-
-    /** 按槽位查询本周已领次数（兼容旧档槽位 1 claimed_today 字段）。 */
+    /** 按槽位查询本周已领次数（兼容旧档槽位 1 claimed_today 字段）；抗时钟回拨：只有周起点严格前进才归零。 */
     public static int effectiveSlotClaimed(RewardedAdLedgerState ledger, int slotId, long currentWeekStartMs) {
         if (Long.compareUnsigned(currentWeekStartMs, ledger.getDayStartsAtMs()) > 0) {
             return 0;

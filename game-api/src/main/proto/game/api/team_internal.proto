@@ -1,0 +1,25 @@
+// Java 版内部契约：组队的服务间内部查询（game-team 提供，Dubbo group "team"；接口 com.game.api.TeamInternalService）。
+// 对应 mmorpg proto/match/match_internal.proto 的 MatchInternal.ReadPlayerTeams：那一版的队伍归 match 管，Java 归 game-team，所以是 Java 自有格式。
+// 不占消息号、不进客户端白名单。
+syntax = "proto3";
+
+package game.api;
+
+option java_package = "com.game.api.proto";
+option java_multiple_files = true;
+
+message ReadPlayerTeamsRequest {
+  // 必填，1..64 个，不得含 0。
+  repeated uint64 player_ids = 1;
+}
+
+message PlayerTeam {
+  uint64 leader_id = 1;
+  // 全体成员，含队长，按入队先后。
+  repeated uint64 member_ids = 2;
+}
+
+message ReadPlayerTeamsResponse {
+  // player_id → 他此刻所在的队伍。没有队伍的人不在里面。
+  map<uint64, PlayerTeam> teams = 1;
+}

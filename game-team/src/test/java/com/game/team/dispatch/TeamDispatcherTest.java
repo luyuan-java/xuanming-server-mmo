@@ -5,12 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.proto.ClientCall;
 import com.game.api.proto.ClientReply;
-import com.game.api.proto.SessionContext;
-import com.game.common.GameNamespace;
 import com.game.common.deadline.Deadline;
 import com.game.contract.MessageIdRegistry;
 import com.game.contract.TeamContractFixtures;
-import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPushes;
 import com.game.proto.team.ApplyJoinTeamRequest;
 import com.game.proto.team.ListMyInvitesResponse;
@@ -25,15 +22,17 @@ import com.game.team.presence.SessionReads;
 import com.game.team.push.TeamPushes;
 import com.game.team.rules.RuleConfig;
 import com.game.team.rules.SessionState;
+import com.game.team.rules.TeamRankedRules;
 import com.game.team.rules.TeamTips;
 import com.game.team.service.TeamMethods;
 import com.game.team.service.TeamService;
-import com.game.team.store.TeamRedis;
-import com.game.team.store.TeamScript;
 import com.game.team.store.TeamStore;
+import com.game.team.store.TeamTestDb;
+import com.game.team.voice.TeamVoiceIssuer;
 import com.google.protobuf.ByteString;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -41,75 +40,61 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 
 /**
  * 派发层（team-spec §6.3，§10.3「TeamDispatcher」）：路由、上行推送号、解析先于身份、缺身份 in-band 4001、过载 / 排队超预算 / 处理器异常
- * in-band 4030、不认识的号、指标 result、契约缺号启动失败。不连 Redis：存储层用假 {@link TeamRedis}。
+ * in-band 4030、不认识的号、指标 result、契约缺号启动失败。
  */
 class TeamDispatcherTest {
 
-    private static final RedisKeys REDIS_KEYS = new RedisKeys(GameNamespace.of("game"));
-
     private static final MessageIdRegistry REGISTRY = MessageIdRegistry.loadFromClasspath();
-    private static final long NOW = 1_800_000_000_000L;
-    private static final long ME = Long.MIN_VALUE + 5;
+    private static final long ME = 5;
 
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final TeamMetrics metrics = new TeamMetrics(registry, false);
-    private final AtomicInteger redisCalls = new AtomicInteger();
+    /** 业务代码取了几次连接。 */
+    private final AtomicInteger connections = new AtomicInteger();
 
-    /** 假 Redis 的三种行为。 */
+    /** 库的三种行为。 */
     enum Mode {
-        /** 谁都没有队伍。 */
+        /** 角色在，没有队伍。 */
         NO_TEAM,
-        /** 所有调用异常完成（依赖故障）。 */
+        /** 连不上（依赖故障）。 */
         FAIL,
-        /** 同步抛出（模拟程序缺陷：异常越过存储层的故障约定）。 */
+        /** 抛出存储层不折算成故障的异常（模拟程序缺陷）。 */
         THROW
     }
 
-    private final class FakeRedis implements TeamRedis {
-
-        private final Mode mode;
-
-        FakeRedis(Mode mode) {
-            this.mode = mode;
+    private DataSource source(Mode mode) {
+        DataSource database = null;
+        if (mode == Mode.NO_TEAM) {
+            try {
+                TeamTestDb.TestDb db = TeamTestDb.createDb(0);
+                TeamTestDb.seedPlayers(db.raw(), ME);
+                database = db.normal();
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
         }
-
-        @Override
-        public CompletionStage<Object> eval(TeamScript script, List<Object> keys, List<byte[]> args) {
-            redisCalls.incrementAndGet();
-            return switch (mode) {
-                case THROW -> throw new IllegalStateException("bug");
-                case FAIL -> CompletableFuture.failedFuture(new IllegalStateException("redis down"));
-                case NO_TEAM -> switch (script) {
-                    case READ -> CompletableFuture.completedFuture(List.of(ascii(""), ascii(NOW), ascii(""), ascii(""), -2L,
-                            ascii(NOW)));
-                    case INVITE_LIST -> CompletableFuture.completedFuture(List.of(ascii(NOW)));
-                    default -> CompletableFuture.failedFuture(new IllegalStateException("unexpected " + script));
+        return new DelegatingDataSource(database) {
+            @Override
+            public Connection getConnection() throws SQLException {
+                connections.incrementAndGet();
+                return switch (mode) {
+                    case NO_TEAM -> super.getConnection();
+                    case FAIL -> throw new SQLException("connection refused");
+                    case THROW -> throw new IllegalStateException("bug");
                 };
-            };
-        }
-
-        @Override
-        public CompletionStage<byte[]> hget(String key, String field) {
-            redisCalls.incrementAndGet();
-            return switch (mode) {
-                case THROW -> throw new IllegalStateException("bug");
-                case FAIL -> CompletableFuture.failedFuture(new IllegalStateException("redis down"));
-                case NO_TEAM -> CompletableFuture.completedFuture(null);
-            };
-        }
-    }
-
-    private static byte[] ascii(Object v) {
-        return String.valueOf(v).getBytes(StandardCharsets.US_ASCII);
+            }
+        };
     }
 
     private static final SessionReads NO_SESSIONS = new SessionReads() {
@@ -127,13 +112,14 @@ class TeamDispatcherTest {
     private final List<Long> pushed = Collections.synchronizedList(new ArrayList<>());
 
     private TeamService service(Mode mode) {
-        TeamStore store = new TeamStore(new FakeRedis(mode), REDIS_KEYS);
+        TeamStore store = new TeamStore(source(mode), RuleConfig.DEFAULT::zones);
         TeamPushes pushes = new TeamPushes(store, (ids, d) -> Map.of(), (pid, content) -> {
             pushed.add(pid);
             return CompletableFuture.completedFuture(PlayerPushes.Outcome.SENT);
         }, Runnable::run, metrics, Duration.ofSeconds(3), new TeamPushes.MessageIds(213, 215, 203));
         return new TeamService(store, NO_SESSIONS, (ids, d) -> Map.of(), (ids, d) -> Map.of(), () -> 1L,
-                new MatchTeamBattle(new FakeMatchTeamService()), Runnable::run, pushes, metrics, RuleConfig.DEFAULT, () -> false);
+                new MatchTeamBattle(new FakeMatchTeamService()), Runnable::run, pushes, metrics, TeamTestDb.RULES,
+                TeamRankedRules.defaults(), TeamVoiceIssuer.DISABLED);
     }
 
     private TeamDispatcher dispatcher(Mode mode, Executor executor, long budgetMillis) {
@@ -150,7 +136,7 @@ class TeamDispatcherTest {
 
     private static ClientCall call(int messageId, long playerId, ByteString body) {
         return ClientCall.newBuilder().setMessageId(messageId).setBody(body)
-                .setSession(SessionContext.newBuilder().setGateNodeId(1).setSessionId(9).setPlayerId(playerId)).build();
+                .setSession(TeamTestDb.actor(playerId).toBuilder().setGateNodeId(1).setSessionId(9)).build();
     }
 
     private double requests(String method, String result) {
@@ -181,7 +167,7 @@ class TeamDispatcherTest {
         // 推送占位也先解码（基线 gRPC 解码在业务之前）：坏包回信封 1003
         assertThat(d.dispatch(call(id("NotifyTeamEvent"), ME, BAD_BODY)).join().getTipId()).isEqualTo(1003);
         assertThat(requests("NotifyTeamEvent", "bad_request")).isEqualTo(1);
-        assertThat(redisCalls).hasValue(0);
+        assertThat(connections).hasValue(0);
         assertThat(pushed).isEmpty();
     }
 
@@ -210,7 +196,7 @@ class TeamDispatcherTest {
             }
             assertThat(requests(method, "unauthenticated")).isEqualTo(2);
         }
-        assertThat(redisCalls).hasValue(0);
+        assertThat(connections).hasValue(0);
     }
 
     @Test
@@ -223,7 +209,7 @@ class TeamDispatcherTest {
         assertThat(bad.getTipId()).isEqualTo(1003);
         assertThat(bad.getBody()).isEmpty();
         assertThat(requests(TeamMethods.APPLY_JOIN_TEAM, "bad_request")).isEqualTo(2);
-        assertThat(redisCalls).hasValue(0);
+        assertThat(connections).hasValue(0);
     }
 
     @Test
@@ -241,16 +227,19 @@ class TeamDispatcherTest {
         ClientReply reply = ok.dispatch(call(id(TeamMethods.GET_MY_TEAM), ME, ByteString.EMPTY)).join();
         TeamResponse mine = TeamResponse.parseFrom(reply.getBody());
         assertThat(mine.hasErrorMessage()).isFalse();
-        assertThat(mine.getTeam()).isEqualTo(TeamView.newBuilder().setCapacity(5).setMembershipEpoch(NOW).setServerTimeMs(NOW)
-                .build());
+        assertThat(mine.getTeam().getServerTimeMs()).isPositive();
+        assertThat(mine.getTeam().toBuilder().clearServerTimeMs().build()).as("从没进过队：空视图，epoch 0")
+                .isEqualTo(TeamView.newBuilder().setCapacity(5).build());
         assertThat(requests(TeamMethods.GET_MY_TEAM, "ok")).isEqualTo(1);
 
         ListMyInvitesResponse invites = ListMyInvitesResponse.parseFrom(
                 ok.dispatch(call(id(TeamMethods.LIST_MY_INVITES), ME, ByteString.EMPTY)).join().getBody());
-        assertThat(invites).isEqualTo(ListMyInvitesResponse.newBuilder().setServerTimeMs(NOW).build());
+        assertThat(invites.getServerTimeMs()).isPositive();
+        assertThat(invites.toBuilder().clearServerTimeMs().build()).isEqualTo(ListMyInvitesResponse.getDefaultInstance());
 
         // 目标为自己：4001 + 调用者自由读视图（与缺身份的 4001 不同，带视图）
-        ByteString self = ApplyJoinTeamRequest.newBuilder().setTargetPlayerId(ME).build().toByteString();
+        ByteString self = ApplyJoinTeamRequest.newBuilder().setTargetPlayerId(ME).setRequestId(UUID.randomUUID().toString()).build()
+                .toByteString();
         TeamResponse rejected = TeamResponse.parseFrom(ok.dispatch(call(id(TeamMethods.APPLY_JOIN_TEAM), ME, self)).join()
                 .getBody());
         assertThat(rejected.getErrorMessage().getId()).isEqualTo(TeamTips.PLAYER_ID);
@@ -278,7 +267,7 @@ class TeamDispatcherTest {
 
     @Test
     void 工作队列满回in_band4030_不带视图和参数() throws Exception {
-        TeamDispatcher d = dispatcher(Mode.NO_TEAM, task -> {
+        TeamDispatcher d = dispatcher(Mode.THROW, task -> {
             throw new RejectedExecutionException("full");
         }, 3500);
         ClientReply reply = d.dispatch(call(id(TeamMethods.CREATE_TEAM), ME, ByteString.EMPTY)).join();
@@ -291,7 +280,7 @@ class TeamDispatcherTest {
         assertThat(list.getErrorMessage().getParametersList()).isEmpty();
         assertThat(requests(TeamMethods.CREATE_TEAM, "overloaded")).isEqualTo(1);
         assertThat(requests(TeamMethods.LIST_MY_INVITES, "overloaded")).isEqualTo(1);
-        assertThat(redisCalls).hasValue(0);
+        assertThat(connections).hasValue(0);
     }
 
     @Test
@@ -304,19 +293,19 @@ class TeamDispatcherTest {
             }
             task.run();
         });
-        TeamDispatcher d = dispatcher(Mode.NO_TEAM, slow, 30);
+        TeamDispatcher d = dispatcher(Mode.THROW, slow, 30);
         ClientReply reply = d.dispatch(call(id(TeamMethods.GET_MY_TEAM), ME, ByteString.EMPTY)).join();
         TeamResponse r = TeamResponse.parseFrom(reply.getBody());
         assertThat(r.getErrorMessage().getId()).isEqualTo(TeamTips.INTERNAL);
         assertThat(r.hasTeam()).isFalse();
         assertThat(requests(TeamMethods.GET_MY_TEAM, "overloaded")).isEqualTo(1);
-        assertThat(redisCalls).hasValue(0);
+        assertThat(connections).hasValue(0);
     }
 
     @Test
     void 调用方截止已尽_本地预算还很充足_不调处理不碰存储_回in_band4030() throws Exception {
         // gate 传来的剩余已经用完（CallerDeadline，已扣传播余量）：gate 随时放行同一会话的下一条，这时建队 / 开战会与下一条交错
-        TeamDispatcher d = dispatcher(Mode.NO_TEAM);
+        TeamDispatcher d = dispatcher(Mode.THROW);
 
         ClientReply reply = d.dispatch(call(id(TeamMethods.CREATE_TEAM), ME, ByteString.EMPTY),
                 Optional.of(Deadline.fromCallerRemaining(0))).join();
@@ -325,7 +314,7 @@ class TeamDispatcherTest {
         assertThat(TeamResponse.parseFrom(reply.getBody())).isEqualTo(TeamResponse.newBuilder()
                 .setErrorMessage(com.game.proto.TipInfoMessage.newBuilder().setId(TeamTips.INTERNAL)).build());
         assertThat(requests(TeamMethods.CREATE_TEAM, "overloaded")).isEqualTo(1);
-        assertThat(redisCalls).as("不碰存储").hasValue(0);
+        assertThat(connections).as("不碰存储").hasValue(0);
     }
 
     @Test

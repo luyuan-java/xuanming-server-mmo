@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * {@link PlacementStore} 的内存实现：单调写（只收 attempt ≥ 已存值）、无条件删、三态读；不模拟 TTL（360 s 的到期由真实现的集成测试钉）。
+ * {@link PlacementStore} 的内存实现：单调写（只收 attempt ≥ 已存值）、无条件删、三态读；不模拟 TTL（3780 s 的到期由真实现的集成测试钉）。
  *
  * <pre>
  * InMemoryPlacementStore placements = new InMemoryPlacementStore(events);    // events：与别的替身共用的事件序列（可省）

@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.common.GameNamespace;
 import com.game.common.deadline.Deadline.DependencyException;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.discovery.RedisKeys;
 import com.game.guild.rules.GuildReject;
 import com.game.guild.rules.GuildTip;
@@ -21,6 +22,7 @@ import com.game.guild.store.GuildStore.Disbanded;
 import com.game.guild.store.GuildStore.Left;
 import com.game.guild.store.GuildStoreException;
 import com.game.guild.store.TxOutcome;
+import com.game.proto.SyncDomain;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.guild.ApplyJoinGuildRequest;
 import com.game.proto.guild.CancelGuildApplicationRequest;
@@ -42,14 +44,15 @@ import com.game.proto.guild.SetAnnouncementResponse;
 import com.game.proto.guild.SetGuildMemberRoleRequest;
 import com.game.proto.guild.TransferGuildLeaderRequest;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * 服务层：建 / 查 / 退 / 解散 / 公告的完整前置顺序与结局（guild-spec §3.2–§3.7、§11.2；基线 client_zone_test.go、merge_fence_test.go、
- * guild_manage_logic_test.go 的公共前置用例、guild_logic_names_test.go），以及所有写 RPC 共用的会话 → 归属区 → 闸门顺序。
+ * 服务层：建 / 查 / 退 / 解散 / 公告的完整前置顺序与结局（guild-spec §3.2–§3.7、§11.2；基线 client_zone_test.go、
+ * guild_manage_logic_test.go 的公共前置用例、guild_logic_names_test.go），以及所有写 RPC 共用的会话 → 归属区顺序。
  */
 class GuildServiceTest {
 
@@ -75,8 +78,8 @@ class GuildServiceTest {
     private record Write(String name, Function<GuildServiceFixture, TipInfoMessage> run) {
     }
 
-    /** 所有过合服闸门的写 RPC（基线 fenceGuardedWrites：8 个管理写 + 退 / 解散 / 公告 / 建帮；审批用拒绝分支）。 */
-    private static List<Write> fenceGuardedWrites() {
+    /** 所有先查归属区的写 RPC（管理写 + 退 / 解散 / 公告 / 建帮；审批用拒绝分支）。 */
+    private static List<Write> zoneGuardedWrites() {
         return List.of(
                 new Write("SetGuildMemberRole", x -> x.manage.setGuildMemberRole(ME,
                         SetGuildMemberRoleRequest.newBuilder().setTargetPlayerId(7).setRole(1).build(), d()).getErrorMessage()),
@@ -103,37 +106,10 @@ class GuildServiceTest {
     }
 
     @Test
-    void 合服中所有写RPC回14013_查的是请求者的归属区_不碰存储() {
-        for (Write w : fenceGuardedWrites()) {
+    void 归属区未知回14012_不碰存储() {
+        for (Write w : zoneGuardedWrites()) {
             try (GuildServiceFixture x = new GuildServiceFixture()) {
-                x.zones.put(ME, ZONE);
-                x.merging = true;
-                TipInfoMessage tip = w.run().apply(x);
-                assertThat(tip).as(w.name()).isEqualTo(GuildTip.ZONE_MERGING.proto());
-                assertThat(x.fenceZones).as(w.name()).containsExactly(ZONE);
-                assertThat(x.called("store.")).as(w.name()).isFalse();
-            }
-        }
-    }
-
-    @Test
-    void 闸门读不出来_fail_closed回14013() {
-        for (Write w : fenceGuardedWrites()) {
-            try (GuildServiceFixture x = new GuildServiceFixture()) {
-                x.zones.put(ME, ZONE);
-                x.fenceFailure = new IllegalStateException("dial tcp: connection refused");
-                assertThat(w.run().apply(x)).as(w.name()).isEqualTo(GuildTip.MERGE_FENCE_UNREADABLE.proto());
-            }
-        }
-    }
-
-    @Test
-    void 归属区未知回14012_且先于闸门_不发闸门查询() {
-        for (Write w : fenceGuardedWrites()) {
-            try (GuildServiceFixture x = new GuildServiceFixture()) {
-                x.merging = true;
                 assertThat(w.run().apply(x)).as(w.name()).isEqualTo(GuildTip.HOME_ZONE_UNKNOWN.proto());
-                assertThat(x.fenceZones).as(w.name()).isEmpty();
                 assertThat(x.called("store.")).as(w.name()).isFalse();
             }
         }
@@ -141,7 +117,7 @@ class GuildServiceTest {
 
     @Test
     void 归属区查询故障原样抛_派发器回信封1003() {
-        for (Write w : fenceGuardedWrites()) {
+        for (Write w : zoneGuardedWrites()) {
             try (GuildServiceFixture x = new GuildServiceFixture()) {
                 x.zoneFailure = new DependencyException("读玩家资料失败");
                 assertThatThrownBy(() -> w.run().apply(x)).as(w.name()).isInstanceOf(DependencyException.class);
@@ -189,13 +165,14 @@ class GuildServiceTest {
             assertThat(m.getName()).isEqualTo("建帮者");
         });
         assertThat(f.zoneCalls).containsExactly(List.of(ME));
-        assertThat(f.fenceZones).containsExactly(ZONE);
         // 提交后：失效 guild(G) 与建帮者映射，然后入榜；不推送
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(901))).isGreaterThan(f.indexOf("store.create"));
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildOfPlayer(ME))).isGreaterThan(f.indexOf("store.create"));
         assertThat(f.indexOf("rank.add 901")).isGreaterThan(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(901)));
         assertThat(f.rankRedis.zsets.get(REDIS_KEYS.guildRankZone(ZONE))).containsKey("901");
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).as("建帮事务还清掉了他的全部申请").containsExactly(new GuildServiceFixture.Digest(List.of(ME),
+                List.of(SyncDomain.SYNC_DOMAIN_GUILD, SyncDomain.SYNC_DOMAIN_GUILD_APPLICATION)));
         // 名字一次批量（成员 + 帮主），在线一次
         assertThat(f.nameCalls).hasSize(1);
         assertThat(f.onlineCalls).hasSize(1);
@@ -289,7 +266,17 @@ class GuildServiceTest {
                 .isEqualTo(GuildTip.GUILD_NOT_FOUND.proto());
         assertThat(f.guilds.getGuild(ME, GetGuildRequest.newBuilder().setGuildId(0).build(), d()).getErrorMessage())
                 .isEqualTo(GuildTip.GUILD_NOT_FOUND.proto());
-        assertThat(f.fenceZones).isEmpty();
+    }
+
+    @Test
+    void 查帮_合服后两区互相可见_给客户端的是最终区_撤销后恢复原区() {
+        meInZone();
+        f.store.put(guild(G, ZONE + 1, 5));
+        f.mergedZones = MergedZoneResolver.of(Map.of(ZONE + 1, ZONE));
+        GetGuildRequest request = GetGuildRequest.newBuilder().setGuildId(G).build();
+        assertThat(f.guilds.getGuild(ME, request, d()).getGuild().getZoneId()).isEqualTo(ZONE);
+        f.mergedZones = MergedZoneResolver.of(Map.of());
+        assertThat(f.guilds.getGuild(ME, request, d()).getErrorMessage()).isEqualTo(GuildTip.GUILD_NOT_FOUND.proto());
     }
 
     @Test
@@ -414,6 +401,8 @@ class GuildServiceTest {
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(ME);
         assertThat(push.recipients()).containsExactly(5L, 7L);
+        assertThat(f.digests).as("摘要含离开的人自己").containsExactly(
+                new GuildServiceFixture.Digest(List.of(5L, 7L, ME), List.of(SyncDomain.SYNC_DOMAIN_GUILD)));
         int push0 = f.indexOf("push");
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G))).isBetween(0, push0);
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildOfPlayer(ME))).isBetween(0, push0);
@@ -487,19 +476,21 @@ class GuildServiceTest {
         f.rankRedis.put(REDIS_KEYS.guildRankZone(ZONE + 3), G, 0);
         f.rankRedis.sets.computeIfAbsent(REDIS_KEYS.guildRankZones(), k -> new java.util.LinkedHashSet<>())
                 .add(Integer.toString(ZONE + 3));
-        f.store.disband = g -> TxOutcome.ok(new Disbanded(G, ZONE + 3, ME, List.of(5L, 7L, ME)));
+        f.store.disband = g -> TxOutcome.ok(new Disbanded(G, ZONE + 3, ME, List.of(5L, 7L, ME), 88L));
         assertThat(f.guilds.disbandGuild(ME, DisbandGuildRequest.getDefaultInstance(), d()).hasErrorMessage()).isFalse();
-        assertThat(f.store.lastFence).isNotNull();
         GuildServiceFixture.Push push = f.onlyPush();
         assertThat(push.change().getKind()).isEqualTo(GuildChangeKind.GUILD_CHANGE_KIND_DISBANDED);
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isZero();
         assertThat(push.recipients()).containsExactly(5L, 7L);
+        assertThat(f.digests).as("摘要含解散的帮主").containsExactly(
+                new GuildServiceFixture.Digest(List.of(5L, 7L, ME), List.of(SyncDomain.SYNC_DOMAIN_GUILD)));
         int inv = f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G));
         int rm = f.indexOf("rank.remove " + G);
         int pushAt = f.indexOf("push");
         assertThat(inv).isGreaterThanOrEqualTo(0).isLessThan(rm);
         assertThat(rm).isLessThan(pushAt);
+        assertThat(f.indexOf("feud.forfeited 88")).as("判给对手的约战在解散推送之后播").isGreaterThan(pushAt);
         for (long m : List.of(5L, 7L, ME)) {
             assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildOfPlayer(m))).isBetween(0, pushAt);
         }
@@ -555,6 +546,8 @@ class GuildServiceTest {
         assertThat(push.change().getKind()).isEqualTo(GuildChangeKind.GUILD_CHANGE_KIND_ANNOUNCEMENT_CHANGED);
         assertThat(push.change().getTargetPlayerId()).isZero();
         assertThat(push.recipients()).containsExactly(5L, 7L);
+        assertThat(f.digests).containsExactly(
+                new GuildServiceFixture.Digest(List.of(5L, 7L, ME), List.of(SyncDomain.SYNC_DOMAIN_GUILD)));
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G))).isBetween(0, f.indexOf("push"));
     }
 
@@ -599,8 +592,8 @@ class GuildServiceTest {
     void 解散的CommitThenReject与Reject同样映射() {
         meInZone();
         f.store.put(guild(G, ZONE, ME));
-        f.store.disband = g -> TxOutcome.commitThenReject(GuildReject.ZONE_MERGING);
+        f.store.disband = g -> TxOutcome.commitThenReject(GuildReject.WRITE_CONFLICT);
         assertThat(f.guilds.disbandGuild(ME, DisbandGuildRequest.getDefaultInstance(), d()).getErrorMessage())
-                .isEqualTo(GuildTip.ZONE_MERGING.proto());
+                .isEqualTo(GuildTip.WRITE_CONFLICT.proto());
     }
 }

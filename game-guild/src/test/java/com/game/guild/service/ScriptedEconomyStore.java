@@ -1,8 +1,8 @@
 package com.game.guild.service;
 
 import com.game.common.deadline.Deadline;
+import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.store.EconomyStore;
-import com.game.guild.store.GuildStore.ZoneFence;
 import com.game.guild.store.TxOutcome;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import java.util.ArrayDeque;
@@ -57,7 +57,6 @@ public final class ScriptedEconomyStore implements EconomyStore {
     final List<DonationReserve> donations = Collections.synchronizedList(new ArrayList<>());
     final List<ShopReserve> shopOrders = Collections.synchronizedList(new ArrayList<>());
     final List<EmblemUnlockReserve> emblemUnlocks = Collections.synchronizedList(new ArrayList<>());
-    volatile ZoneFence lastFence;
     volatile int lastDayKey;
     volatile int lastWeekKey;
 
@@ -92,7 +91,6 @@ public final class ScriptedEconomyStore implements EconomyStore {
             throw new AssertionError("预留入参违约: " + invalid);
         }
         donations.add(in);
-        lastFence = in.fence();
         return donate.apply(in);
     }
 
@@ -107,18 +105,16 @@ public final class ScriptedEconomyStore implements EconomyStore {
             throw new AssertionError("预留入参违约: " + invalid);
         }
         shopOrders.add(in);
-        lastFence = in.fence();
         return shop.apply(in);
     }
 
     @Override
     public TxOutcome<Upgraded> upgradeGuild(long guildId, long playerId, int expectedLevel, UpgradeLevels levels,
-                                            ZoneFence fence, Deadline deadline) {
+                                            Deadline deadline) {
         journal.accept("economy.upgrade " + guildId + " " + expectedLevel);
         if (upgrade == null) {
             throw new AssertionError("不该调用升级");
         }
-        lastFence = fence;
         return upgrade.apply(expectedLevel, levels);
     }
 
@@ -133,18 +129,16 @@ public final class ScriptedEconomyStore implements EconomyStore {
             throw new AssertionError("帮徽预留入参违约: " + invalid);
         }
         emblemUnlocks.add(in);
-        lastFence = in.fence();
         return emblemUnlock.apply(in);
     }
 
     @Override
-    public TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, ZoneFence fence,
+    public TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId,
                                                       Deadline deadline) {
         journal.accept("economy.equipGuildEmblem " + guildId + " " + emblemId);
         if (emblemEquip == null) {
             throw new AssertionError("不该调用帮徽切换");
         }
-        lastFence = fence;
         return emblemEquip.apply(guildId, emblemId);
     }
 
@@ -170,13 +164,13 @@ public final class ScriptedEconomyStore implements EconomyStore {
     }
 
     @Override
-    public Optional<OpState> opState(long opId, Deadline deadline) {
-        journal.accept("economy.opState " + Long.toUnsignedString(opId));
+    public Optional<OpState> opState(OpKey key, Deadline deadline) {
+        journal.accept("economy.opState " + Long.toUnsignedString(key.opId()));
         RuntimeException e = opStateFailure;
         if (e != null) {
             throw e;
         }
-        return Optional.ofNullable(opStates.get(opId));
+        return Optional.ofNullable(opStates.get(key.opId()));
     }
 
     @Override

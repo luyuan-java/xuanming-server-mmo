@@ -23,7 +23,7 @@ import java.util.Map;
  *
  * <p><b>开销</b>：每个格子持有 3×3 邻域里现存格子的引用（建格时互相挂上、回收时互相摘掉），所以帧内热路径
  * {@link #collectAround}（按条目查邻域）是 9 次数组访问，不按坐标查表、不装箱，结果写进调用方复用的集合。
- * 按坐标查格要以 {@code long} 键查表（装箱），只发生在插入、换格与 {@link #collectNear} 上。
+ * 按坐标查格要以 {@code long} 键查表（装箱），只发生在插入与换格时。
  * 插入 / 移动 / 删除 O(1)（建格、回收格各多 8 次查表 / 引用更新）。
  */
 final class GridIndex<T> {
@@ -131,7 +131,10 @@ final class GridIndex<T> {
         }
     }
 
-    /** 把任意点 (x, y) 所在格及 8 个邻格里的全部条目追加到 {@code out}（不先清空）。按坐标查 9 次表，不在帧内热路径上用。 */
+    /**
+     * 把任意点 (x, y) 所在格及 8 个邻格里的全部条目追加到 {@code out}（不先清空）。只给用例作对照：不走邻格引用、按坐标查 9 次表，
+     * 拿它验 {@link #collectAround} 在格子反复建出与回收之后没有丢邻居。
+     */
     void collectNear(double x, double y, Collection<? super T> out) {
         int cx = cellIndex(x);
         int cy = cellIndex(y);

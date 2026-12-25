@@ -43,7 +43,7 @@ public final class GuildJdbc {
     private final Deadline deadline;
     private final int queryTimeoutCapSeconds;
 
-    GuildJdbc(Connection connection, Deadline deadline, int queryTimeoutCapSeconds) {
+    public GuildJdbc(Connection connection, Deadline deadline, int queryTimeoutCapSeconds) {
         this.connection = connection;
         this.deadline = deadline;
         this.queryTimeoutCapSeconds = queryTimeoutCapSeconds;

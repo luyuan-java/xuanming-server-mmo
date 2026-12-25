@@ -18,6 +18,7 @@ import com.game.match.rating.RatingReader;
 import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.FixedRatingReader;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.DefaultTicketHealing;
 import com.game.match.ticket.RedissonTicketStore;
 import com.game.match.ticket.TicketHealing;
@@ -43,7 +44,8 @@ class QueueConfigurationTest {
                 .withUserConfiguration(QueueConfiguration.class)
                 .withBean(RedissonClient.class, () -> redis)
                 .withBean(RedisProperties.class, () -> new RedisProperties(null, null, null, null, null, null, null))
-                .withBean(MatchProperties.class, () -> new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null))
+                .withBean(MatchProperties.class, () -> new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null))
+                .withBean(com.game.match.ranked.PlayModeCatalog.class, PlayModes::defaults)
                 .withBean(PlayerStatusReader.class, FakePlayerStatus::new)
                 .withBean(MatchIds.class, () -> new MatchIds(new Snowflake(7), () -> true, () -> false))
                 .withBean(MatchMetrics.class, () -> new MatchMetrics(new SimpleMeterRegistry(), new MetricLabels(id -> false)));

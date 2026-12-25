@@ -13,9 +13,9 @@ public enum AssetSeqState {
     BEHIND_WINDOW,
     /** 窗口内未见（含「请求纪元更大、按空账本看」）。 */
     UNSEEN,
-    /** seq > watermark + 1024 但没超跳号上限：必为未见，记账时窗口上滑。 */
+    /** seq > watermark + W 但没超跳号上限：必为未见，记账时窗口上滑（W = {@link AssetLedgerRules#WINDOW_BITS}）。 */
     AHEAD_OF_WINDOW,
-    /** seq > max_seq + 1024（纪元更大时为 seq > 1024）。 */
+    /** seq > max_seq + W（纪元更大时为 seq > W）。 */
     JUMP_TOO_FAR,
     /** 已应用（含部分发放）。 */
     APPLIED,

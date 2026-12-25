@@ -14,6 +14,8 @@ import org.springframework.transaction.support.TransactionOperations;
  * 「改 / 状态」的存在性按回读判定（不看受影响行数——连接参数 useAffectedRows 会让「值没变」报 0 行）。
  * 参数校验（名字长度、状态值、文案长度）在这里做，库的 sql_mode 不严格时也不会把非法值静默截断写进去。
  *
+ * <p>全局停写由连接池里的写者闸门（{@link com.game.common.sql.WriterAuthority}）在每笔事务开头核，这里不再各自核一遍。
+ *
  * <p>线程安全；阻塞（MySQL），不得在 Netty I/O 线程上调用。
  */
 public final class GatewayStore {
@@ -32,24 +34,11 @@ public final class GatewayStore {
     private final GatewayStoreMapper mapper;
     private final TransactionOperations tx;
     private final LongSupplier nowMs;
-    private final javax.sql.DataSource routeSource;
 
     public GatewayStore(GatewayStoreMapper mapper, TransactionOperations tx, LongSupplier nowMs) {
-        this(mapper,tx,nowMs,tx instanceof org.springframework.transaction.support.TransactionTemplate template
-            && template.getTransactionManager() instanceof org.springframework.jdbc.datasource.DataSourceTransactionManager manager?manager.getDataSource():null);
-    }
-    public GatewayStore(GatewayStoreMapper mapper, TransactionOperations tx, LongSupplier nowMs,javax.sql.DataSource routeSource) {
         this.mapper = mapper;
         this.tx = tx;
         this.nowMs = nowMs;
-        this.routeSource=routeSource;
-    }
-    private void route(int zone){
-        if(routeSource==null)return; // 只有显式Mapper/TransactionOperations无IO夹具没有真实连接；生产装配必传DataSource。
-        var c=org.springframework.jdbc.datasource.DataSourceUtils.getConnection(routeSource);
-        try{com.game.common.player.PlayerRouteAuthority.lockConfigurationZone(c,zone,3);}
-        catch(java.sql.SQLException failure){throw new IllegalStateException("目录更新被SQL路由维护原件拒绝",failure);}
-        finally{org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(c,routeSource);}
     }
 
     // ------------------------------------------------------------------ 区服目录
@@ -68,7 +57,6 @@ public final class GatewayStore {
         checkZone(zone);
         long now = nowMs.getAsLong();
         return retryOnDeadlock(() -> tx.execute(status -> {
-            route(zone.zoneId());
             mapper.upsertZone(zone, now);
             return zone(zone.zoneId()).orElseThrow(() -> new IllegalStateException(
                     "zone_config upsert 之后同一事务内回读不到该行 zone_id=" + zone.zoneId()));
@@ -78,7 +66,7 @@ public final class GatewayStore {
     /** 启动播种：不存在才插入，已有的不动。@return 是否插入了 */
     public boolean seedZone(ZoneRow zone) {
         checkZone(zone);
-        return Boolean.TRUE.equals(tx.execute(status->{route(zone.zoneId());return mapper.insertZoneIfAbsent(zone,nowMs.getAsLong())>0;}));
+        return Boolean.TRUE.equals(tx.execute(status -> mapper.insertZoneIfAbsent(zone, nowMs.getAsLong()) > 0));
     }
 
     /** 覆盖已存在区服的业务列（{@code zoneId} 以路径为准，忽略 values 里的）；不存在为空，绝不插入。 */
@@ -87,7 +75,6 @@ public final class GatewayStore {
                 values.openTime(), values.recommended(), values.sortOrder(), 0, 0));
         long now = nowMs.getAsLong();
         return tx.execute(status -> {
-            route(zoneId);
             if (mapper.selectZoneForUpdate(zoneId) == null) {
                 return Optional.empty();
             }
@@ -103,7 +90,6 @@ public final class GatewayStore {
         }
         long now = nowMs.getAsLong();
         return tx.execute(txStatus -> {
-            route(zoneId);
             if (mapper.selectZoneForUpdate(zoneId) == null) {
                 return Optional.empty();
             }
@@ -116,7 +102,6 @@ public final class GatewayStore {
     public Optional<ZoneRow> setCreateRoleClosed(int zoneId, boolean closed) {
         long now = nowMs.getAsLong();
         return tx.execute(txStatus -> {
-            route(zoneId);
             if (mapper.selectZoneForUpdate(zoneId) == null) {
                 return Optional.empty();
             }
@@ -132,7 +117,6 @@ public final class GatewayStore {
         }
         long now = nowMs.getAsLong();
         return tx.execute(txStatus -> {
-            route(zoneId);
             if (mapper.selectZoneForUpdate(zoneId) == null) {
                 return Optional.empty();
             }
@@ -148,7 +132,6 @@ public final class GatewayStore {
         }
         long now = nowMs.getAsLong();
         return Boolean.TRUE.equals(tx.execute(txStatus -> {
-            route(zoneId);
             if (mapper.selectZoneForUpdate(zoneId) == null) {
                 return false;
             }
@@ -159,7 +142,6 @@ public final class GatewayStore {
     /** @return 是否删了（不存在为 false） */
     public boolean deleteZone(int zoneId) {
         return Boolean.TRUE.equals(tx.execute(status -> {
-            route(zoneId);
             if (mapper.selectZoneForUpdate(zoneId) == null) {
                 return false;
             }

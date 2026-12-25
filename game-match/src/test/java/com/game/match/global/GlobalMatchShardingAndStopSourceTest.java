@@ -42,8 +42,6 @@ class GlobalMatchShardingAndStopSourceTest {
 
     private static void initGlobalSchema(DataSource ds) throws Exception {
         PbMysql matchSchema = GlobalMatchStore.registry();
-        matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRow.getDefaultInstance());
-        matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRegionRow.getDefaultInstance());
         try (Connection c = RatingTestDatabase.h2SchemaDataSource(ds).getConnection();
              Statement st = c.createStatement()) {
             for (TableSchema table : matchSchema.tables()) {
@@ -65,7 +63,7 @@ class GlobalMatchShardingAndStopSourceTest {
             GlobalMatchProperties gProps = new GlobalMatchProperties(true, false, 15, 250, 300,
                     "0123456789abcdef0123456789abcdef");
             GlobalMatchStore store = new GlobalMatchStore(db.dataSource, gProps,
-                    new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null), true);
+                    new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null));
 
             // 写入 16 条待推进成局（battle_id = 1..16）与 16 条已建房票（player_id = 101..116）
             PbMysql pb = GlobalMatchStore.registry();
@@ -158,11 +156,11 @@ class GlobalMatchShardingAndStopSourceTest {
                 long afterFirst = ratings.findOrFresh(11L).ratingCenti();
                 assertThat(afterFirst).isGreaterThan(150_000L);
 
-                // 停写评级来源：返回最终游标 1
-                assertThat(outbox.stopSource()).isEqualTo(1L);
+                // 停写评级来源
+                db.update("UPDATE match_global_rank_source SET stopped=1");
 
-                // 停写后的新局：不报错、评分照记、入账标记照写、不写 outbox、游标保持 1、unpublished 计数 +1
-                BattleResultEvent b2 = b1.toBuilder().setBattleId(1002L).build();
+                // 停写后同一片的新局：不报错、评分照记、入账标记照写、不写 outbox、游标保持 1、unpublished 计数 +1
+                BattleResultEvent b2 = b1.toBuilder().setBattleId(1001L + 64).build();
                 assertThat(ratings.apply(b2).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
                 assertThat(ratings.findOrFresh(11L).ratingCenti()).isGreaterThan(afterFirst);
                 assertThat(meters.get("game.match.rating.unpublished").tag("mode", "MATCH_MODE_1V1").counter().count())

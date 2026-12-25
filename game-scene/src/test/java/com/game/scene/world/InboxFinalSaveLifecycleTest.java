@@ -110,6 +110,17 @@ class InboxFinalSaveLifecycleTest {
         assertThat(player.persistedState()).isEqualTo(hooks.persisted.getFirst());
     }
 
+    @Test
+    void 进场与战斗解冻各唤醒一次资产重投() {
+        List<String> wakes = new ArrayList<>();
+        world.withAssetWakes(player -> wakes.add("entered " + player.playerId()),
+                player -> wakes.add("unfrozen " + player.playerId()));
+
+        world.battleFreezeCleared(enter());
+
+        assertThat(wakes).containsExactly("entered 7", "unfrozen 7");
+    }
+
     private static PlayerStore.FinalSaveReceipt applied(PlayerRepository.FinalSaveReceipt receipt) {
         return new PlayerStore.FinalSaveReceipt(PlayerStore.FinalSaveStatus.APPLIED, receipt.playerId(),
                 receipt.ownerEpoch(), receipt.saveSeq(), receipt.sourceInstance(), receipt.payloadDigest());

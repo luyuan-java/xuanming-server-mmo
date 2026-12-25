@@ -57,7 +57,7 @@ public interface RemoteSwitchTargets {
             public Chosen(int sceneNodeId, long sceneId, int sceneConfigId) { this(sceneNodeId, sceneId, sceneConfigId, 0); }
         }
 
-        /** scene-manager 业务拒绝（tip 只进日志与指标；客户端一律看到 23 {3023}，同基线把非 0 非 18 映射成 3023）。 */
+        /** scene-manager 业务拒绝。主动选线的 3029 / 3006 / 3030 原样推给客户端，其余 tip 只进日志与指标、客户端看到 23 {3023}。 */
         record Refused(int tipId) implements Selection {
         }
 

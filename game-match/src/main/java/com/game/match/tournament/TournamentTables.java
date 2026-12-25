@@ -1,5 +1,6 @@
 package com.game.match.tournament;
 
+import com.game.localization.ServerTextIds;
 import com.game.proto.common.base.CurrencyType;
 import com.game.proto.mail.MailAttachments;
 import com.game.proto.mail.MailCurrency;
@@ -12,11 +13,11 @@ import com.game.table.TournamentRewardTable;
 import com.game.table.TournamentRuleTable;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /** 全服赛季战队锦标赛《群仙问道赛》V1 配表只读视图（{@code TournamentRule} id=1 + {@code TournamentReward} 全部档位）。 */
 public final class TournamentTables {
@@ -26,20 +27,16 @@ public final class TournamentTables {
     public static final int DEFAULT_RULE_ID = 1;
     public static final int MAX_MAIL_TITLE_CHARS = 128;
     public static final int MAX_MAIL_BODY_CHARS = 4096;
-    public static final String DEFAULT_MAIL_TITLE = "群仙问道赛赛季奖励";
-    public static final String DEFAULT_MAIL_BODY = "本赛季群仙问道赛奖励已结算，请查收附件。";
+    private static final String REWARD_TABLE = "TournamentReward";
 
     private final TournamentRuleTable rule;
-    private final Map<Integer, TournamentRewardTable> rewardsById;
     private final List<TournamentRewardTable> orderedRewards;
     private final List<TournamentRewardTierView> rewardTierViews;
 
     private TournamentTables(TournamentRuleTable rule,
-                             Map<Integer, TournamentRewardTable> rewardsById,
                              List<TournamentRewardTable> orderedRewards,
                              List<TournamentRewardTierView> rewardTierViews) {
         this.rule = rule;
-        this.rewardsById = rewardsById;
         this.orderedRewards = orderedRewards;
         this.rewardTierViews = rewardTierViews;
     }
@@ -47,56 +44,78 @@ public final class TournamentTables {
     public static TournamentTables from(ConfigTables config) {
         Objects.requireNonNull(config, "config");
         TournamentRuleTable rule = config.tournamentRule().find(DEFAULT_RULE_ID)
-                .orElseThrow(() -> new IllegalStateException("TournamentRule 表缺少 id=1 规则行"));
+                .orElseThrow(() -> new IllegalStateException("TournamentRule row id=1 is missing"));
         validateRule(rule);
         List<TournamentRewardTable> sorted = config.tournamentReward().all().stream()
                 .sorted(Comparator.comparingInt(TournamentRewardTable::getId))
                 .toList();
-        Map<Integer, TournamentRewardTable> byId = new LinkedHashMap<>(sorted.size() * 2);
+        Set<Integer> ids = new HashSet<>();
         List<TournamentRewardTierView> views = new ArrayList<>(sorted.size());
         for (TournamentRewardTable row : sorted) {
             validateRewardRow(row);
-            byId.put(row.getId(), row);
+            if (!ids.add(row.getId())) {
+                throw new IllegalStateException("duplicate TournamentReward id=" + row.getId());
+            }
             views.add(toTierView(row));
         }
-        return new TournamentTables(rule, Map.copyOf(byId), List.copyOf(sorted), List.copyOf(views));
+        return new TournamentTables(rule, sorted, List.copyOf(views));
     }
 
     private static void validateRewardRow(TournamentRewardTable row) {
+        // 领奖邮件只下发指向这两格的令牌：配表空着，玩家就会收到一封没字的信
+        if (row.getMailTitle().isEmpty() || row.getMailBody().isEmpty()) {
+            throw new IllegalStateException("TournamentReward.mail_title and mail_body must not be empty: id=" + row.getId());
+        }
         if (row.getMailTitle().length() > MAX_MAIL_TITLE_CHARS) {
-            throw new IllegalStateException("TournamentReward.mail_title 超长(" + MAX_MAIL_TITLE_CHARS + "): id=" + row.getId());
+            throw new IllegalStateException("TournamentReward.mail_title is longer than " + MAX_MAIL_TITLE_CHARS + ": id=" + row.getId());
         }
         if (row.getMailBody().length() > MAX_MAIL_BODY_CHARS) {
-            throw new IllegalStateException("TournamentReward.mail_body 超长(" + MAX_MAIL_BODY_CHARS + "): id=" + row.getId());
+            throw new IllegalStateException("TournamentReward.mail_body is longer than " + MAX_MAIL_BODY_CHARS + ": id=" + row.getId());
         }
     }
 
-    public static String resolvedMailTitle(TournamentRewardTable row) {
-        return (row != null && !row.getMailTitle().isEmpty()) ? row.getMailTitle() : DEFAULT_MAIL_TITLE;
+    /** 结算时冻结进奖励行的领奖邮件标题：指向配表单元格的令牌，客户端按当前语种渲染；领奖重发读行里冻结的值。 */
+    public static String mailTitleToken(TournamentRewardTable row) {
+        return ServerTextIds.encodeTable(REWARD_TABLE, row.getId(), "mail_title");
     }
 
-    public static String resolvedMailBody(TournamentRewardTable row) {
-        return (row != null && !row.getMailBody().isEmpty()) ? row.getMailBody() : DEFAULT_MAIL_BODY;
+    public static String mailBodyToken(TournamentRewardTable row) {
+        return ServerTextIds.encodeTable(REWARD_TABLE, row.getId(), "mail_body");
     }
 
     private static void validateRule(TournamentRuleTable rule) {
         if (rule.getBattleConfigId() <= 0) {
-            throw new IllegalStateException("TournamentRule.battle_config_id 必须 > 0");
+            throw new IllegalStateException("TournamentRule.battle_config_id must be positive");
         }
         int teamSize = rule.getBattleTeamSize();
         int rosterMax = rule.getRosterMaxSize();
         if (teamSize < 1 || teamSize > 5) {
-            throw new IllegalStateException("TournamentRule.battle_team_size 越界: " + teamSize);
+            throw new IllegalStateException("TournamentRule.battle_team_size is out of range: " + teamSize);
         }
         if (rosterMax < teamSize || rosterMax > 7) {
-            throw new IllegalStateException("TournamentRule.roster_max_size 越界: " + rosterMax);
+            throw new IllegalStateException("TournamentRule.roster_max_size is out of range: " + rosterMax);
+        }
+        if (rule.getRegistrationDays() <= 0 || rule.getQualifierDays() <= 0
+                || rule.getKnockoutDays() <= 0 || rule.getSettleDisplayDays() <= 0) {
+            throw new IllegalStateException("all four TournamentRule stage lengths must be positive");
+        }
+        // 海选名次序键里积分、胜场、平局各占 8 位：打满场次也得放得下，否则不同战绩编成同一个键、排错名次
+        long maxMatches = Integer.toUnsignedLong(rule.getQualifierMaxMatches());
+        long perMatch = Math.max(Integer.toUnsignedLong(rule.getQualifierWinPoints()),
+                Math.max(Integer.toUnsignedLong(rule.getQualifierDrawPoints()), Integer.toUnsignedLong(rule.getQualifierLossPoints())));
+        if (maxMatches == 0 || maxMatches > 255 || maxMatches * perMatch > 255) {
+            throw new IllegalStateException("TournamentRule.qualifier_max_matches=" + maxMatches + " with up to " + perMatch
+                    + " points per match does not fit the 8 bits of the standings key");
+        }
+        if (rule.getKnockoutRoundTimeoutSeconds() <= 0) {
+            throw new IllegalStateException("TournamentRule.knockout_round_timeout_seconds must be positive");
         }
         int maxTeams = rule.getKnockoutMaxTeams();
         if (maxTeams != 2 && maxTeams != 4 && maxTeams != 8 && maxTeams != 16) {
-            throw new IllegalStateException("TournamentRule.knockout_max_teams 必须为 2/4/8/16: " + maxTeams);
+            throw new IllegalStateException("TournamentRule.knockout_max_teams must be 2, 4, 8 or 16: " + maxTeams);
         }
         if (Integer.compareUnsigned(rule.getSkillBanSlotsPerTeam(), 3) > 0) {
-            throw new IllegalStateException("TournamentRule.skill_ban_slots_per_team 越界: "
+            throw new IllegalStateException("TournamentRule.skill_ban_slots_per_team is out of range: "
                     + Integer.toUnsignedString(rule.getSkillBanSlotsPerTeam()));
         }
     }
@@ -105,12 +124,18 @@ public final class TournamentTables {
         return rule;
     }
 
-    public List<TournamentRewardTierView> rewardTierViews() {
-        return rewardTierViews;
+    /** 命中几场才发神机竞猜礼；没配按 2 场。 */
+    public int predictionMinHits() {
+        return rule.getPredictionRewardMinHits() == 0 ? 2 : rule.getPredictionRewardMinHits();
     }
 
-    public Optional<TournamentRewardTable> rewardById(int id) {
-        return Optional.ofNullable(rewardsById.get(id));
+    /** 三局两胜局间换阵的时长；没配按 {@value TournamentRules#DEFAULT_INTERMISSION_SEC} 秒。 */
+    public long intermissionMs() {
+        return (rule.getIntermissionSeconds() > 0 ? rule.getIntermissionSeconds() : TournamentRules.DEFAULT_INTERMISSION_SEC) * 1000L;
+    }
+
+    public List<TournamentRewardTierView> rewardTierViews() {
+        return rewardTierViews;
     }
 
     /** 返回名次对应的最高一档奖励；不在前 16 且完赛达标则返回参赛保底档。 */

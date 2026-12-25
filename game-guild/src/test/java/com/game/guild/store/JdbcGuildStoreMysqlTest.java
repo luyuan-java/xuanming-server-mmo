@@ -41,7 +41,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  * mmorpg guild_manage_repo_test.go:618-1829 与 guild_repo_zone_test.go:82-151：任命到上限、长老不能任免、陈旧的高职位不生效、
  * 等级配置缺失 fail-closed；踢人矩阵；转让三种降级与 leader 不一致 fail-closed；退帮；申请刷新（同一毫秒、帮满时刷新）、每人上限只数
  * 未过期、帮会队列满、每次至多清 10 条、审批人名单；撤回；I1 过滤；审批通过的全部分支（含 1062 子分支）；建帮删自己的申请；解散按 MySQL
- * 授权并删申请、事务内判闸门；公告回快照；锁等待封顶；并发四例；跨区与规范化撞名。基线里经缓存的那几例（陈旧映射自愈、被踢后的陈旧快照）
+ * 授权并删申请；公告回快照；锁等待封顶；并发四例；跨区与规范化撞名。基线里经缓存的那几例（陈旧映射自愈、被踢后的陈旧快照）
  * 只移植 MySQL 一侧：存储读到的必须是真相。Java 增项：≥ 2^63 的无符号 id 全流程、子预算用完不写库、COMMIT 结果不明、转让后帮主数不为 1。
  */
 @EnabledIfSystemProperty(named = "game.it.mysql", matches = ".+")
@@ -583,7 +583,7 @@ class JdbcGuildStoreMysqlTest {
         assertThat(stored.members()).containsExactly(new GuildData.Member(founder, GuildRoles.LEADER, NOW, NOW, 0, 0));
         assertThat(db.queryU64("SELECT 1 FROM guild WHERE guild_id = ? AND name_norm = 'founder-guild'", g2)).isEqualTo(1L);
 
-        store.disbandGuild(g2, founder, NOW, null, d()).orThrow();
+        store.disbandGuild(g2, founder, NOW, d()).orThrow();
         assertThat(store.listApplicants(g1, NOW, 50, d())).isEmpty();
         assertThat(db.playerApplications(founder)).isZero();
         assertThat(store.createGuild(founding(7373, l1, "second", 2, NOW), d()).rejection()).as("已入帮")
@@ -621,10 +621,10 @@ class JdbcGuildStoreMysqlTest {
         db.seedApplication(g, outsider, NOW - 10, NOW + TTL);
         db.seedApplication(other, member, NOW - 10, NOW + TTL);
 
-        assertThat(store.disbandGuild(g, officer, NOW, null, d()).rejection()).isEqualTo(GuildReject.RANK_TOO_LOW);
+        assertThat(store.disbandGuild(g, officer, NOW, d()).rejection()).isEqualTo(GuildReject.RANK_TOO_LOW);
         assertThat(db.guildRows(g)).isEqualTo(1);
 
-        Disbanded res = store.disbandGuild(g, leader, NOW, null, d()).orThrow();
+        Disbanded res = store.disbandGuild(g, leader, NOW, d()).orThrow();
         assertThat(res.zoneId()).as("清榜只能信删除事务里读到的 zone").isEqualTo(zone);
         assertThat(res.memberIds()).as("player_id 升序").containsExactly(leader, officer, member);
         assertThat(res.pushRecipients()).containsExactly(officer, member);
@@ -637,44 +637,13 @@ class JdbcGuildStoreMysqlTest {
         assertThat(db.playerApplications(member)).as("I3：成员在他帮的申请也要清掉").isZero();
         assertThat(hooks.calls).contains("accelerate:" + g + ":[" + leader + ", " + officer + ", " + member + "]:" + NOW,
                 "activity:" + g);
-        assertThat(store.disbandGuild(g, leader, NOW, null, d()).rejection()).as("重放").isEqualTo(GuildReject.GUILD_GONE);
-    }
-
-    @Test
-    void 解散_事务内按行里的zone判合服闸门() throws SQLException {
-        long g = 7396, leader = 8396, member = 8397;
-        int zone = 6;
-        db.seedGuild(g, zone, 1, 50, leader, roles(member, GuildRoles.MEMBER));
-        List<Integer> fenced = new ArrayList<>();
-        GuildStore.ZoneFence merging = z -> {
-            fenced.add(z);
-            return true;
-        };
-        assertThat(store.disbandGuild(g, leader, NOW, merging, d()).rejection()).isEqualTo(GuildReject.ZONE_MERGING);
-        assertThat(fenced).as("闸门拿事务内读到的 zone_id 调").containsExactly(zone);
-        assertThat(db.guildRows(g)).as("闸门拒绝必须整体回滚").isEqualTo(1);
-        assertThat(db.memberships(member)).isEqualTo(1);
-
-        GuildStore.ZoneFence unreadable = z -> {
-            throw new IllegalStateException("redis: connection refused");
-        };
-        assertThat(store.disbandGuild(g, leader, NOW, unreadable, d()).rejection()).as("读不出来同样拒绝（fail-closed）")
-                .isEqualTo(GuildReject.ZONE_MERGING);
-        assertThat(db.guildRows(g)).isEqualTo(1);
-
-        fenced.clear();
-        assertThat(store.disbandGuild(g, member, NOW, merging, d()).rejection()).as("非帮主先吃 RANK_TOO_LOW")
-                .isEqualTo(GuildReject.RANK_TOO_LOW);
-        assertThat(fenced).isEmpty();
-
-        assertThat(store.disbandGuild(g, leader, NOW, GuildStore.ZoneFence.OPEN, d()).orThrow().zoneId()).isEqualTo(zone);
-        assertThat(db.guildRows(g)).isZero();
+        assertThat(store.disbandGuild(g, leader, NOW, d()).rejection()).as("重放").isEqualTo(GuildReject.GUILD_GONE);
     }
 
     /**
      * 解散区分「已不是本帮成员」与「不是帮主」（mmorpg client-request-ordering.md O14；基线 data/expected_guild_repo_test.go）：
      * 原帮主转让并离帮、入了别帮之后，晚到的解散在同一把 guild 行锁下答 NOT_MEMBER（服务对带 expected_guild_id 的回 14002）；
-     * 仍是成员的非帮主照旧 RANK_TOO_LOW。两种拒绝都在闸门之前、整体回滚，别的帮原封不动；新帮主照常能解散。
+     * 仍是成员的非帮主照旧 RANK_TOO_LOW。两种拒绝都整体回滚，别的帮原封不动；新帮主照常能解散。
      */
     @Test
     void 解散_已离帮的原帮主答NOT_MEMBER_成员照旧RANK_TOO_LOW() throws SQLException {
@@ -687,17 +656,11 @@ class JdbcGuildStoreMysqlTest {
         db.exec("UPDATE guild_member SET role = ? WHERE guild_id = ? AND player_id = ?", GuildRoles.LEADER, g, heir);
         db.exec("DELETE FROM guild_member WHERE guild_id = ? AND player_id = ?", g, formerLeader);
         db.seedMember(other, formerLeader, GuildRoles.MEMBER);
-        List<Integer> fenced = new ArrayList<>();
-        GuildStore.ZoneFence recording = z -> {
-            fenced.add(z);
-            return false;
-        };
 
-        assertThat(store.disbandGuild(g, formerLeader, NOW, recording, d()).rejection()).as("已不是本帮成员")
+        assertThat(store.disbandGuild(g, formerLeader, NOW, d()).rejection()).as("已不是本帮成员")
                 .isEqualTo(GuildReject.NOT_MEMBER);
-        assertThat(store.disbandGuild(g, member, NOW, recording, d()).rejection()).as("仍是成员、只是不是帮主")
+        assertThat(store.disbandGuild(g, member, NOW, d()).rejection()).as("仍是成员、只是不是帮主")
                 .isEqualTo(GuildReject.RANK_TOO_LOW);
-        assertThat(fenced).as("两种拒绝都在闸门之前").isEmpty();
         assertThat(db.guildRows(g)).isEqualTo(1);
         assertThat(db.guildRows(other)).isEqualTo(1);
         assertThat(db.leaderOf(g)).isEqualTo(heir);
@@ -705,8 +668,7 @@ class JdbcGuildStoreMysqlTest {
         assertThat(db.memberships(heir)).isEqualTo(1);
         assertThat(db.memberships(member)).isEqualTo(1);
 
-        assertThat(store.disbandGuild(g, heir, NOW, recording, d()).orThrow().zoneId()).as("成功路径不变").isEqualTo(zone);
-        assertThat(fenced).containsExactly(zone);
+        assertThat(store.disbandGuild(g, heir, NOW, d()).orThrow().zoneId()).as("成功路径不变").isEqualTo(zone);
         assertThat(db.guildRows(g)).isZero();
     }
 
@@ -744,7 +706,7 @@ class JdbcGuildStoreMysqlTest {
 
         db.seedApplication(elsewhere, stayer, NOW - 10, NOW + TTL);
         db.seedApplication(elsewhere, leader, NOW - 10, NOW + TTL);
-        store.disbandGuild(g, leader, NOW, null, d()).orThrow();
+        store.disbandGuild(g, leader, NOW, d()).orThrow();
         assertThat(db.playerApplications(stayer)).isZero();
         assertThat(db.playerApplications(leader)).isZero();
     }
@@ -784,15 +746,11 @@ class JdbcGuildStoreMysqlTest {
         assertThat(store.playerGuildId(player, d())).isEqualTo(g2);
         assertThat(store.loadGuild(g2, d()).orElseThrow().hasMember(player)).isTrue();
         assertThat(store.loadGuild(7439, d())).isEmpty();
-        assertThat(store.guildZoneId(g2, d())).hasValue(2);
-        assertThat(store.guildZoneId(7439, d())).isEmpty();
-        db.exec("UPDATE guild SET score = -5 WHERE guild_id = ?", g2);
-        assertThat(store.guildScore(g2, d())).hasValue(new GuildStore.GuildScore(g2, 2, -5));
-        assertThat(store.allGuildScores(d())).containsExactlyInAnyOrder(new GuildStore.GuildScore(g1, 2, 0),
-                new GuildStore.GuildScore(g2, 2, -5));
-        List<GuildStore.GuildScore> scanned = new ArrayList<>();
-        store.scanGuildScores(d(), scanned::add);
-        assertThat(scanned).hasSize(2);
+        db.exec("UPDATE guild SET score = -5, score_version = 3 WHERE guild_id = ?", g2);
+        assertThat(store.guildScores(List.of(g2, 7439L), d())).as("不存在的帮会不在结果里")
+                .containsExactly(new GuildStore.VersionedScore(g2, 2, -5, 3));
+        assertThat(store.allVersionedGuildScores(d())).containsExactlyInAnyOrder(new GuildStore.VersionedScore(g1, 2, 0, 0),
+                new GuildStore.VersionedScore(g2, 2, -5, 3));
     }
 
     // ================================================================ 并发
@@ -882,7 +840,7 @@ class JdbcGuildStoreMysqlTest {
                 continue;
             }
             assertThat(store.countLiveApplications(g1, now, d())).as("round %d：I2", round).isZero();
-            Disbanded res = store.disbandGuild(founded, player, now, null, d()).orThrow();
+            Disbanded res = store.disbandGuild(founded, player, now, d()).orThrow();
             assertThat(res.memberIds()).containsExactly(player);
             assertThat(store.listApplicants(g1, now, 50, d())).extracting(ApplicantRow::playerId)
                     .as("round %d：解散之后旧申请不许复活", round).doesNotContain(player);
@@ -927,7 +885,7 @@ class JdbcGuildStoreMysqlTest {
         db.seedApplication(other, big, NOW, NOW + TTL);
         db.seedApplication(g, Long.MIN_VALUE + 9, NOW, NOW + TTL);
         assertThat(store.listApplicants(g, NOW, 10, d())).extracting(ApplicantRow::playerId).containsExactly(Long.MIN_VALUE + 9);
-        Disbanded disbanded = store.disbandGuild(g, big, NOW, null, d()).orThrow();
+        Disbanded disbanded = store.disbandGuild(g, big, NOW, d()).orThrow();
         assertThat(disbanded.memberIds()).containsExactly(big);
         assertThat(disbanded.zoneId()).isEqualTo(zone);
         assertThat(db.playerApplications(big)).as("I3").isZero();
@@ -973,13 +931,13 @@ class JdbcGuildStoreMysqlTest {
     }
 
     @Test
-    void 结构同步幂等_四张表的索引齐全() throws SQLException {
-        GuildTables.sync(db.dataSource, java.time.Duration.ofMinutes(1));
+    void 只读核对通过_四张表的索引齐全() throws SQLException {
+        com.game.pbmysql.SchemaMigration.verify("game-guild", db.dataSource, List.of(GuildTables.registry()));
         Map<String, List<String>> expected = Map.of(
                 "guild", List.of("PRIMARY", "idx_guild_0", "idx_guild_1", "uk_guild"),
                 "guild_player_state", List.of("PRIMARY"),
                 "guild_member", List.of("PRIMARY", "uk_guild_member"),
-                "guild_application", List.of("PRIMARY", "idx_guild_application_0", "idx_guild_application_1"));
+                "guild_application", List.of("PRIMARY", "idx_guild_application_0"));
         for (Map.Entry<String, List<String>> e : expected.entrySet()) {
             List<String> indexes = new ArrayList<>();
             try (Connection c = db.dataSource.getConnection();

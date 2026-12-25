@@ -2,6 +2,8 @@ package com.game.mall;
 
 import com.game.common.RunMode;
 import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,6 +18,18 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Mall 侧可靠交付意图与退款/转人工待办；相同 order 只能绑定一个 trade 合同，未知结果保留原意图。 */
 @Component
 public final class DeliveryStore {
+    /** 一单货币发放的上限，与商城金额上限同一量级；上架（CatalogAdminStore）与下单冻结（MallOrderStore.create）按同一个值拦。 */
+    static final long MAX_CURRENCY_GRANT = 9_000_000_000_000_000L;
+    /**
+     * 交付待办与扣回待办共用的订单条款列（Intent 的来源）。同一张订单走这两条路给 trade 的 Intent 必须逐字段相同：
+     * trade 按 Intent 的摘要找回同一张合同（OfficialMallClient）。调用方以别名 d 引入交付待办。
+     */
+    private static final String INTENT_COLUMNS = "d.order_sn,d.buyer_id,d.sku_id,d.quantity,g.item_config_id,g.count_per_unit,g.title,"
+            + "o.pay_amount,o.currency,p.buyer_account,p.buyer_owner_revision,o.buyer_id,o.sku_id,o.quantity,g.currency_type,g.currency_amount";
+    private static final String INTENT_JOINS = "JOIN commerce_order_grant g ON g.order_sn=d.order_sn JOIN oms_order o ON o.order_sn=d.order_sn "
+            + "LEFT JOIN commerce_official_owner p ON p.order_sn=d.order_sn";
+    /** INTENT_COLUMNS 之后的第一列。 */
+    private static final int AFTER_INTENT = 17;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
     private final PaymentPolicy paymentPolicy;
@@ -65,11 +79,12 @@ public final class DeliveryStore {
         if (page == null || page.afterSkuId() < 0 || page.limit() < 1 || page.limit() > 100) {
             throw new MallException(400, "商品分页非法");
         }
-        return new DeliveryApi.Skus(jdbc.query("SELECT s.id,g.title,s.price_minor,s.currency,s.stock-s.lock_stock,g.item_config_id,g.count_per_unit FROM "
+        return new DeliveryApi.Skus(jdbc.query("SELECT s.id,g.title,s.price_minor,s.currency,s.stock-s.lock_stock,"
+                        + "g.item_config_id,g.count_per_unit,g.currency_type,g.currency_amount FROM "
                         + "pms_sku_stock s JOIN commerce_sku_grant g ON g.sku_id=s.id WHERE "
                         + "s.published=1 AND s.stock>s.lock_stock AND s.id>? ORDER BY s.id LIMIT ?",
                 (r, n) -> new DeliveryApi.Sku(r.getLong(1), r.getString(2), r.getLong(3), r.getString(4), r.getLong(5),
-                        r.getInt(6), r.getInt(7), 0, 0L),
+                        r.getInt(6), r.getInt(7), r.getInt(8), r.getLong(9)),
                 page.afterSkuId(), page.limit()));
     }
 
@@ -77,61 +92,78 @@ public final class DeliveryStore {
         return poll(new DeliveryApi.Poll(limit)).entries().stream().map(DeliveryApi.Entry::intent).toList();
     }
 
-    private record PendingRow(DeliveryApi.Intent intent, long createdMs) {}
+    private record PendingRow(DeliveryApi.Intent intent, int paymentRevision) {}
 
+    /**
+     * 待办页（交付、扣回、寄售交付）按订单号升序翻：游标是上一次实际处理到的订单号，空串从头开始，一轮的最后一项返回空串、下轮从头再来。
+     * 订单号是随机 UUID，新单均匀插在整段里而不是一直添在末尾，所以不用另记本轮上界，一轮也总能走完。
+     */
+    static String afterOrder(DeliveryApi.Poll input) {
+        String cursor = input.cursor() == null ? "" : input.cursor();
+        if (!cursor.isEmpty() && !cursor.matches(PaymentPolicy.ORDER)) {
+            throw new MallException(400, "invalid pending cursor");
+        }
+        return cursor;
+    }
+
+    /**
+     * 交付待办。订单有扣回待办时照样下发，并带上绑定付款的最新修订号：付款在交付之前就被撤销的订单，trade 见到奇数修订号只记
+     * 作废标记并回执 VOIDED，交付待办由此了结；不会因为交付待办先于扣回待办被看到而把已撤销的订单先发出去再扣回来。
+     */
     public DeliveryApi.PollPage poll(DeliveryApi.Poll input) {
         if (input == null || input.limit() < 1 || input.limit() > 100) {
             throw new MallException(400, "交付批量非法");
         }
-        PendingScanCursor cursor = PendingScanCursor.parse(input.cursor());
-        if (cursor == null) {
-            var upper = jdbc.query("SELECT created_ms,order_sn FROM commerce_delivery_intent WHERE status='PENDING' "
-                            + "ORDER BY created_ms DESC,order_sn DESC LIMIT 1",
-                    (r, n) -> new PendingScanCursor(0, "", r.getLong(1), r.getString(2)));
-            if (upper.isEmpty()) {
-                return new DeliveryApi.PollPage(List.of());
-            }
-            cursor = upper.getFirst();
-            if (cursor.upperMs() < 0 || !cursor.upperId().matches(PaymentPolicy.ORDER)) {
-                throw new MallException(503, "交付意图排序键损坏");
-            }
-        }
-        var rows = jdbc.query("SELECT "
-                        + "d.order_sn,d.buyer_id,d.sku_id,d.quantity,g.item_config_id,g.count_per_unit,g.title,o.pay_"
-                        + "amount,o.currency,d.created_ms,p.buyer_account,p.buyer_owner_revision,o.buyer_id,o.sku_id,o.quantity "
-                        + "FROM commerce_delivery_intent d JOIN commerce_order_grant g ON g.order_sn=d.order_sn JOIN oms_order "
-                        + "o ON o.order_sn=d.order_sn LEFT JOIN commerce_official_owner p ON p.order_sn=d.order_sn "
-                        + "WHERE d.status='PENDING' AND d.sku_id<>0 AND o.status=1 "
-                        + "AND NOT EXISTS (SELECT 1 FROM commerce_reversal_intent r WHERE r.order_sn=d.order_sn) "
-                        + "AND (d.created_ms>? OR (d.created_ms=? AND d.order_sn>?)) "
-                        + "AND (d.created_ms<? OR (d.created_ms=? AND d.order_sn<=?)) "
-                        + "ORDER BY d.created_ms,d.order_sn LIMIT ?",
-                (r, n) -> {
-                    long count = Math.multiplyExact(r.getInt(4), (long) r.getInt(6));
-                    if (count < 1 || count > 4096) {
-                        throw new MallException(503, "已冻结的SKU游戏数量越界");
-                    }
-                    if (r.getLong(10) < 0 || !r.getString(1).matches(PaymentPolicy.ORDER)) {
-                        throw new MallException(503, "交付意图排序键损坏");
-                    }
-                    if (!r.getString(2).equals(r.getString(13)) || r.getLong(3) != r.getLong(14) || r.getInt(4) != r.getInt(15)) {
-                        throw new MallException(503, "交付意图与原OMS角色或商品不符");
-                    }
-                    return new PendingRow(new DeliveryApi.Intent(r.getString(1), r.getString(2),
-                            CommerceIdentity.storedAccount(r.getBytes(11)), CommerceIdentity.storedRevision(r.getBytes(12)),
-                            r.getLong(3), r.getInt(4), r.getInt(5),
-                            (int) count, r.getString(7), r.getLong(8), r.getString(9)), r.getLong(10));
-                },
-                cursor.afterMs(), cursor.afterMs(), cursor.afterId(), cursor.upperMs(), cursor.upperMs(), cursor.upperId(), input.limit() + 1);
+        var rows = jdbc.query("SELECT " + INTENT_COLUMNS + ",COALESCE(v.revision,0) FROM commerce_delivery_intent d " + INTENT_JOINS
+                        + " LEFT JOIN commerce_reversal_intent v ON v.order_sn=d.order_sn"
+                        + " WHERE d.status='PENDING' AND d.sku_id<>0 AND d.order_sn>? ORDER BY d.order_sn LIMIT ?",
+                (r, n) -> new PendingRow(intent(r), r.getInt(AFTER_INTENT)), afterOrder(input), input.limit() + 1);
         boolean hasMore = rows.size() > input.limit();
         int count = Math.min(rows.size(), input.limit());
         List<DeliveryApi.Entry> entries = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             var row = rows.get(i);
-            entries.add(new DeliveryApi.Entry(row.intent(), !hasMore && i == count - 1 ? ""
-                    : cursor.after(row.createdMs(), row.intent().orderId())));
+            entries.add(new DeliveryApi.Entry(row.intent(), !hasMore && i == count - 1 ? "" : row.intent().orderId(),
+                    row.paymentRevision()));
         }
         return new DeliveryApi.PollPage(List.copyOf(entries));
+    }
+
+    /**
+     * 一行订单条款（INTENT_COLUMNS）转成 Intent。发放物二选一：物品（itemConfigId × itemCount，已乘购买数量，一单至多 4096 件）
+     * 或货币（currencyType × currencyAmount，已乘购买数量），另一种全为 0。货币种类 0 是银两，有没有货币发放看数量是否大于 0。
+     * 冻结的条款越界或两种都有说明存储已坏，回 503。
+     */
+    private static DeliveryApi.Intent intent(ResultSet r) throws SQLException {
+        if (!r.getString(2).equals(r.getString(12)) || r.getLong(3) != r.getLong(13) || r.getInt(4) != r.getInt(14)) {
+            throw new MallException(503, "交付意图与原OMS角色或商品不符");
+        }
+        int quantity = r.getInt(4), itemConfigId = r.getInt(5), perUnit = r.getInt(6), currencyType = r.getInt(15);
+        long currencyPerUnit = r.getLong(16);
+        int itemCount = 0;
+        long currencyAmount = 0;
+        try {
+            if (itemConfigId > 0 && perUnit > 0 && currencyType == 0 && currencyPerUnit == 0) {
+                long count = Math.multiplyExact(quantity, (long) perUnit);
+                if (count < 1 || count > 4096) {
+                    throw new MallException(503, "已冻结的SKU游戏数量越界");
+                }
+                itemCount = (int) count;
+            } else if (itemConfigId == 0 && perUnit == 0 && CatalogAdminStore.ALLOWED_CURRENCY_TYPES.contains(currencyType)
+                    && currencyPerUnit > 0 && quantity > 0) {
+                currencyAmount = Math.multiplyExact(quantity, currencyPerUnit);
+                if (currencyAmount > MAX_CURRENCY_GRANT) {
+                    throw new MallException(503, "frozen SKU currency amount is out of range");
+                }
+            } else {
+                throw new MallException(503, "frozen SKU grant is invalid");
+            }
+        } catch (ArithmeticException overflow) {
+            throw new MallException(503, "frozen SKU grant amount overflows");
+        }
+        return new DeliveryApi.Intent(r.getString(1), r.getString(2),
+                CommerceIdentity.storedAccount(r.getBytes(10)), CommerceIdentity.storedRevision(r.getBytes(11)),
+                r.getLong(3), quantity, itemConfigId, itemCount, r.getString(7), r.getLong(8), r.getString(9), currencyType, currencyAmount);
     }
 
     public void receipt(DeliveryApi.Receipt in) {
@@ -193,12 +225,7 @@ public final class DeliveryStore {
                 jdbc.update("UPDATE oms_order SET status=7 WHERE order_sn=? AND status=1", in.orderId());
             }
             if (in.state().equals("REFUND_PENDING")) {
-                int intents = jdbc.update("INSERT INTO commerce_refund_intent(channel,transaction_id,order_sn,source,status) "
-                        + "SELECT channel,transaction_id,order_sn,'" + MallApi.RefundReason.DELIVERY_REJECTED.name() + "','PENDING' "
-                        + "FROM commerce_payment_receipt WHERE order_sn=?", in.orderId());
-                if (intents != 1) {
-                    throw new MallException(503, "交付退款缺订单付款回执");
-                }
+                insertDeliveryRejectedRefund(in.orderId(), "交付退款缺订单付款回执");
                 jdbc.update("UPDATE oms_order SET status=5 WHERE order_sn=? AND status=1", in.orderId());
             }
         });
@@ -368,75 +395,46 @@ public final class DeliveryStore {
         if (input == null || input.limit() < 1 || input.limit() > 100) {
             throw new MallException(400, "扣回批量非法");
         }
-        PendingScanCursor cursor = PendingScanCursor.parse(input.cursor());
-        if (cursor == null) {
-            var upper = jdbc.query("SELECT updated_ms,order_sn FROM commerce_reversal_intent WHERE status='PENDING' "
-                            + "ORDER BY updated_ms DESC,order_sn DESC LIMIT 1",
-                    (r, n) -> new PendingScanCursor(0, "", r.getLong(1), r.getString(2)));
-            if (upper.isEmpty()) {
-                return new DeliveryApi.ReversalPage(List.of());
-            }
-            cursor = upper.getFirst();
-            if (cursor.upperMs() < 0 || !cursor.upperId().matches(PaymentPolicy.ORDER)) {
-                throw new MallException(503, "扣回意图排序键损坏");
-            }
-        }
-        record ReversalRow(DeliveryApi.Intent intent, long updatedMs, int revision) {}
-        var rows = jdbc.query("SELECT "
-                        + "d.order_sn,d.buyer_id,d.sku_id,d.quantity,g.item_config_id,g.count_per_unit,g.title,o.pay_"
-                        + "amount,o.currency,v.updated_ms,p.buyer_account,p.buyer_owner_revision,o.buyer_id,o.sku_id,o.quantity,v.revision "
-                        + "FROM commerce_reversal_intent v JOIN commerce_delivery_intent d ON d.order_sn=v.order_sn "
-                        + "JOIN commerce_order_grant g ON g.order_sn=d.order_sn JOIN oms_order o ON o.order_sn=d.order_sn "
-                        + "LEFT JOIN commerce_official_owner p ON p.order_sn=d.order_sn "
-                        + "WHERE v.status='PENDING' AND d.sku_id<>0 "
-                        + "AND (v.updated_ms>? OR (v.updated_ms=? AND v.order_sn>?)) "
-                        + "AND (v.updated_ms<? OR (v.updated_ms=? AND v.order_sn<=?)) "
-                        + "ORDER BY v.updated_ms,v.order_sn LIMIT ?",
+        record ReversalRow(DeliveryApi.Intent intent, int revision) {}
+        var rows = jdbc.query("SELECT " + INTENT_COLUMNS + ",v.revision FROM commerce_reversal_intent v "
+                        + "JOIN commerce_delivery_intent d ON d.order_sn=v.order_sn " + INTENT_JOINS
+                        + " WHERE v.status='PENDING' AND d.sku_id<>0 AND v.order_sn>? ORDER BY v.order_sn LIMIT ?",
                 (r, n) -> {
-                    long count = Math.multiplyExact(r.getInt(4), (long) r.getInt(6));
-                    if (count < 1 || count > 4096) {
-                        throw new MallException(503, "已冻结的SKU游戏数量越界");
-                    }
-                    if (r.getLong(10) < 0 || !r.getString(1).matches(PaymentPolicy.ORDER)) {
-                        throw new MallException(503, "扣回意图排序键损坏");
-                    }
-                    if (!r.getString(2).equals(r.getString(13)) || r.getLong(3) != r.getLong(14) || r.getInt(4) != r.getInt(15)) {
-                        throw new MallException(503, "扣回意图与原OMS角色或商品不符");
-                    }
-                    int rev = r.getInt(16);
-                    if (rev < 1) {
+                    int revision = r.getInt(AFTER_INTENT);
+                    if (revision < 1) {
                         throw new MallException(503, "扣回待办修订号非法");
                     }
-                    return new ReversalRow(new DeliveryApi.Intent(r.getString(1), r.getString(2),
-                            CommerceIdentity.storedAccount(r.getBytes(11)), CommerceIdentity.storedRevision(r.getBytes(12)),
-                            r.getLong(3), r.getInt(4), r.getInt(5),
-                            (int) count, r.getString(7), r.getLong(8), r.getString(9)), r.getLong(10), rev);
+                    return new ReversalRow(intent(r), revision);
                 },
-                cursor.afterMs(), cursor.afterMs(), cursor.afterId(), cursor.upperMs(), cursor.upperMs(), cursor.upperId(), input.limit() + 1);
+                afterOrder(input), input.limit() + 1);
         boolean hasMore = rows.size() > input.limit();
         int count = Math.min(rows.size(), input.limit());
         List<DeliveryApi.ReversalEntry> entries = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             var row = rows.get(i);
             entries.add(new DeliveryApi.ReversalEntry(row.intent(), row.revision(), row.revision() % 2 == 0,
-                    !hasMore && i == count - 1 ? "" : cursor.after(row.updatedMs(), row.intent().orderId())));
+                    !hasMore && i == count - 1 ? "" : row.intent().orderId()));
         }
         return new DeliveryApi.ReversalPage(List.copyOf(entries));
     }
 
     /**
-     * 扣回回执（/internal/reversals/receipt，delivery 角色）：按 (order_sn, revision) 幂等；
-     * 仅最新修订号推进待办与订单（REVERSED -> 9、DELIVERED -> 2、MANUAL -> 7），旧修订号只留档。
+     * 扣回回执（/internal/reversals/receipt，delivery 角色）：按 (order_sn, revision) 幂等，同一修订号换一种结论回 409；
+     * 仅最新修订号推进待办与订单（REVERSED -> 9、DELIVERED -> 2、MANUAL -> 7、REFUND_PENDING -> 5），旧修订号只留档。
+     * 结论必须与修订号相符：撤销（奇数）只能 REVERSED / MANUAL，恢复（偶数）只能 DELIVERED / REFUND_PENDING / MANUAL。
+     * <p>REFUND_PENDING：撤销被撤回、付款又有效，而 trade 补不了发放（补发被拒、买家角色已换主），判定这一单不交付。
+     * 与交付被拒同一种退款：同一事务按订单绑定的那笔付款建退款待办（jubaozhai-market.md §15.7.4）。之后渠道再修订这笔付款，
+     * PaymentRevisionStore 按退款待办处理，不再写扣回待办。
      */
     public void reversalReceipt(DeliveryApi.ReversalReceipt in) {
         if (in == null || in.orderId() == null || !in.orderId().matches(PaymentPolicy.ORDER) || in.revision() < 1
                 || in.tradeOrderId() == null || !in.tradeOrderId().matches("[1-9][0-9]{0,19}")
                 || in.proof() == null || !in.proof().matches("[0-9a-f]{64}")
-                || !Set.of("REVERSED", "DELIVERED", "MANUAL").contains(in.state())) {
+                || !Set.of("REVERSED", "DELIVERED", "REFUND_PENDING", "MANUAL").contains(in.state())) {
             throw new MallException(400, "扣回回执非法");
         }
         boolean entitled = in.revision() % 2 == 0;
-        if (in.state().equals(entitled ? "REVERSED" : "DELIVERED")) {
+        if (!(entitled ? Set.of("DELIVERED", "REFUND_PENDING", "MANUAL") : Set.of("REVERSED", "MANUAL")).contains(in.state())) {
             throw new MallException(400, "扣回回执的结论与修订号不符");
         }
         tx.executeWithoutResult(status -> {
@@ -471,15 +469,32 @@ public final class DeliveryStore {
             }
             jdbc.update("UPDATE commerce_reversal_intent SET status=?,updated_ms=? WHERE order_sn=? AND revision=? AND status='PENDING'",
                     in.state(), clock.millis(), in.orderId(), in.revision());
+            if (in.state().equals("REFUND_PENDING")) {
+                insertDeliveryRejectedRefund(in.orderId(), "payment receipt is missing for the reversal refund");
+            }
             int next = switch (in.state()) {
                 case "REVERSED" -> 9;
                 case "DELIVERED" -> 2;
+                case "REFUND_PENDING" -> 5;
                 default -> 7;
             };
             if (jdbc.update("UPDATE oms_order SET status=? WHERE order_sn=? AND status=8", next, in.orderId()) != 1) {
                 throw new MallException(503, "扣回中的订单状态不一致");
             }
         });
+    }
+
+    /**
+     * 不交付时退订单绑定的那笔付款，待办按它的交易键建（一张订单可能另有异常付款的待办）。
+     * 写退款待办、付款修订、退款回执都先锁订单行，在订单行上串行，之后的行锁先后不成环。
+     */
+    private void insertDeliveryRejectedRefund(String orderId, String missingPayment) {
+        int intents = jdbc.update("INSERT INTO commerce_refund_intent(channel,transaction_id,order_sn,source,status) "
+                + "SELECT channel,transaction_id,order_sn,'" + MallApi.RefundReason.DELIVERY_REJECTED.name() + "','PENDING' "
+                + "FROM commerce_payment_receipt WHERE order_sn=?", orderId);
+        if (intents != 1) {
+            throw new MallException(503, missingPayment);
+        }
     }
 
     private static byte[] ascii(String value) {

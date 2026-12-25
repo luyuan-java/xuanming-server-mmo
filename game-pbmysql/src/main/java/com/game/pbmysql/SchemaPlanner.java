@@ -57,7 +57,14 @@ final class SchemaPlanner {
     /** 按普通列、主键、二级索引分阶段；自增列与提供键的定义保持同句。全部为空表示结构已对齐。 */
     record Plan(List<String> columnClauses, List<String> primaryKeyClauses, List<String> indexClauses) {
         boolean isEmpty() {
-            return columnClauses.isEmpty() && primaryKeyClauses.isEmpty() && indexClauses.isEmpty();
+            return columnClauses.isEmpty() && keyClauses().isEmpty();
+        }
+
+        /** 主键、索引以及必须和它们同句的自增列。 */
+        List<String> keyClauses() {
+            List<String> clauses = new ArrayList<>(primaryKeyClauses);
+            clauses.addAll(indexClauses);
+            return clauses;
         }
     }
 
@@ -224,7 +231,6 @@ final class SchemaPlanner {
                 pkClause += TableSchema.TIDB_NONCLUSTERED_PK_SQL;
             }
             pkClauses.add(pkClause);
-            log.info("table {} is missing its primary key; adding {}", table, String.join(",", pkCols));
         }
 
         for (String clause : missingIndexClauses(t, existingIndexes)) {
@@ -324,8 +330,8 @@ final class SchemaPlanner {
             if (!indexMetaEqual(online, want)) {
                 diffs.add(String.format("index %s definition mismatch (online=%s, proto=%s)",
                         indexName, formatIndexMeta(online), formatIndexMeta(want)));
-                fixes.add(alter + "DROP INDEX " + escapeName(indexName) + ", ADD INDEX " + escapeName(indexName)
-                        + " (" + t.indexColumnsSql(indexes.get(i)) + ")");
+                fixes.add(alter + "DROP INDEX " + escapeName(indexName)); // 分两句：TiDB 不接受同一条 ALTER 里删建同名索引
+                fixes.add(alter + "ADD INDEX " + escapeName(indexName) + " (" + t.indexColumnsSql(indexes.get(i)) + ")");
             }
         }
         if (!t.uniqueKey().isEmpty() && !referencesAny(MysqlSyntax.splitTrimmed(t.uniqueKey()), legacy)) {
@@ -336,8 +342,8 @@ final class SchemaPlanner {
                 if (!indexMetaEqual(online, want)) {
                     diffs.add(String.format("unique index %s definition mismatch (online=%s, proto=%s)",
                             ukName, formatIndexMeta(online), formatIndexMeta(want)));
-                    fixes.add(alter + "DROP INDEX " + escapeName(ukName) + ", ADD UNIQUE KEY " + escapeName(ukName)
-                            + " (" + t.indexColumnsSql(t.uniqueKey()) + ")");
+                    fixes.add(alter + "DROP INDEX " + escapeName(ukName));
+                    fixes.add(alter + "ADD UNIQUE KEY " + escapeName(ukName) + " (" + t.indexColumnsSql(t.uniqueKey()) + ")");
                 }
             }
         }
@@ -364,17 +370,12 @@ final class SchemaPlanner {
             if (lookupIndex(existing, name) != null) {
                 continue;
             }
-            String cols = t.indexColumnsSql(indexes.get(i));
-            clauses.add("ADD INDEX " + escapeName(name) + " (" + cols + ")");
-            log.info("table {} 补索引 {} ({})", t.tableName(), name, cols);
+            clauses.add("ADD INDEX " + escapeName(name) + " (" + t.indexColumnsSql(indexes.get(i)) + ")");
         }
         if (!t.uniqueKey().isEmpty()) {
             String name = t.uniqueKeyName();
             if (lookupIndex(existing, name) == null) {
-                String cols = t.indexColumnsSql(t.uniqueKey());
-                clauses.add("ADD UNIQUE KEY " + escapeName(name) + " (" + cols + ")");
-                log.warn("table {} 补唯一键 {} ({})：线上若已有重复行，这条 ALTER 会失败，需先人工去重再重试（fail-closed，不会静默跳过）",
-                        t.tableName(), name, cols);
+                clauses.add("ADD UNIQUE KEY " + escapeName(name) + " (" + t.indexColumnsSql(t.uniqueKey()) + ")");
             }
         }
         return clauses;

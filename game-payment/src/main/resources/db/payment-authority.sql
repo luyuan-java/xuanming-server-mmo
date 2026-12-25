@@ -1,5 +1,7 @@
 -- 支付服务权威库表结构（对应 proto/payment/payment_table.proto）
 -- 全部主键由自然键确定性派生，不依赖外部号段；未成年人限额与意图状态在同一事务行锁下收敛。
+-- work_shard 是工作分片号（主键低位对 64 取余，插入时写定）：到点扫描的三条索引由它打头，
+-- 状态列只有几个取值，单独打头会让全部待推进的行挤在索引末尾一小段，写入与扫描都压在同一个 Region 上。
 
 CREATE TABLE IF NOT EXISTS payment_intent (
     order_hi BIGINT NOT NULL,
@@ -24,8 +26,9 @@ CREATE TABLE IF NOT EXISTS payment_intent (
     spender_lo BIGINT NOT NULL DEFAULT 0,
     paid_ms BIGINT NOT NULL DEFAULT 0,
     minor_age INT NOT NULL DEFAULT 0,
+    work_shard INT NOT NULL DEFAULT 0,
     PRIMARY KEY (order_hi, order_lo),
-    INDEX idx_payment_intent_due (state, next_check_ms),
+    INDEX idx_payment_intent_due (work_shard, state, next_check_ms),
     INDEX idx_payment_intent_spender (spender_hi, spender_lo, state, paid_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -73,9 +76,10 @@ CREATE TABLE IF NOT EXISTS payment_txn (
     finalize_state INT NOT NULL DEFAULT 0,
     finalize_next_ms BIGINT NOT NULL DEFAULT 0,
     product_id VARCHAR(191) NOT NULL DEFAULT '',
+    work_shard INT NOT NULL DEFAULT 0,
     PRIMARY KEY (channel, txn_hi, txn_lo),
-    INDEX idx_payment_txn_mall_due (mall_due, next_attempt_ms),
-    INDEX idx_payment_txn_finalize (finalize_state, finalize_next_ms)
+    INDEX idx_payment_txn_mall_due (work_shard, mall_due, next_attempt_ms),
+    INDEX idx_payment_txn_finalize (work_shard, finalize_state, finalize_next_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS payment_channel_cursor (

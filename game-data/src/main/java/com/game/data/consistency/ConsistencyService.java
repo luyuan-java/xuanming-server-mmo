@@ -2,12 +2,14 @@ package com.game.data.consistency;
 
 import com.game.common.GameNamespace;
 import com.game.common.deadline.Deadline;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.discovery.RedisKeys;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
@@ -102,6 +104,20 @@ public final class ConsistencyService {
     private List<Map<String,Object>> query(Query query,int limit,ConsistencyBudget budget) {
         budget.check(); return sql.query(query.sql(),query.parameters(),limit,budget);
     }
+    /** 帮会对成员、挂单对卖家按合服后的最终区比。映射读在行之后：两次读之间映射变了，二读比较会报成并发变化。 */
+    private List<Map<String,Object>> rows(Plan plan,Query query,int limit,ConsistencyBudget budget) {
+        var rows=query(query,limit,budget);
+        if(!plan.projection().contains("AS player_zone"))return rows;
+        var mergedInto=new HashMap<Integer,Integer>();
+        for(var row:query(new Query("SELECT zone_id,target_zone FROM zone_merged_into",List.of()),2_000,budget))
+            mergedInto.put((int)number(row,"zone_id"),(int)number(row,"target_zone"));
+        MergedZoneResolver zones;
+        try{zones=MergedZoneResolver.of(mergedInto);}
+        catch(IllegalStateException broken){throw new ConsistencyBudget.Failure("merged_zones_unresolved");}
+        for(var row:rows)for(String zone:List.of("guild_zone","market_zone","player_zone"))
+            if(row.get(zone)!=null)row.put(zone,zones.resolveFinalZone((int)number(row,zone)));
+        return rows;
+    }
     private void scan(Progress p,ConsistencyBudget budget,Request request) {
         long friendEdges=0,friendOrphans=0;
         List<Plan> plans = forCheck(p.id);
@@ -111,7 +127,7 @@ public final class ConsistencyService {
         for (Plan plan : plans) {
             long scannedBefore=p.scanned,badBefore=p.bad;
             // 空源表也必须证明所有被引用表和列存在，不能在取upper为空时跳过依赖。
-            query(plan.schema(),1,budget);
+            rows(plan,plan.schema(),1,budget);
             var upperRows=query(plan.upper(),1,budget);
             if(upperRows.isEmpty())continue;
             Key upper=key(upperRows.getFirst()),cursor=null;p.upper=upper.toString();
@@ -119,7 +135,7 @@ public final class ConsistencyService {
                 budget.check();
                 int size=(int)Math.min(request.pageSize,request.maxRows-p.scanned);
                 if(size<1)throw new ConsistencyBudget.Failure("partial_coverage");
-                var page=query(plan.page(cursor,upper,size),size,budget);
+                var page=rows(plan,plan.page(cursor,upper,size),size,budget);
                 if(page.isEmpty())break;
                 var candidates=new ArrayList<Map<String,Object>>();
                 for(var row:page) {
@@ -135,7 +151,7 @@ public final class ConsistencyService {
                 if(!candidates.isEmpty()) {
                     delay.waitFor(budget);
                     for(var before:candidates) {
-                        var after=query(plan.point(key(before)),1,budget);
+                        var after=rows(plan,plan.point(key(before)),1,budget);
                         if(after.isEmpty()){p.transientCount++;continue;}
                         p.observe(after.getFirst());Finding found=finding(plan,after.getFirst());
                         if(found==null){p.transientCount++;continue;}

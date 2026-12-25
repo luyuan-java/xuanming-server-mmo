@@ -13,7 +13,7 @@ import com.google.protobuf.ByteString;
 /**
  * 匹配的 tip 码与「按 tip 组装各应答体」的小工厂（match-spec §8.1、§8.2；基线 {@code go/match/internal/constants/errors.go}）。
  *
- * <p>码值只取自导表生成的 {@code MatchErrorTip.match_error} / {@code CommonErrorTip.common_error}，不手写数字。每个发生点的码与中文串在 {@link MatchTip}。
+ * <p>码值只取自导表生成的 {@code MatchErrorTip.match_error} / {@code CommonErrorTip.common_error}，不手写数字。每个发生点的码在 {@link MatchTip}；应答只带码，不带文字。
  * 三层应答（{@code ClientMessageService} 的契约）在匹配里的落点：
  * <ul>
  *   <li><b>in-band</b>（应答体自己的 {@code error_message}）：157 / 152 / 151 / 179 / 163 的业务拒绝、依赖故障与过载——用下面的工厂；</li>
@@ -31,6 +31,7 @@ public final class MatchTips {
     public static final int ALREADY_QUEUED = MatchErrorTip.match_error.kMatchAlreadyQueued_VALUE;
     public static final int MODE_NOT_OPEN = MatchErrorTip.match_error.kMatchModeNotOpen_VALUE;
     public static final int TEAM_SIZE_NOT_CONFIGURED = MatchErrorTip.match_error.kMatchTeamSizeNotConfigured_VALUE;
+    public static final int RANKED_PRESET_INVALID = MatchErrorTip.match_error.kMatchRankedPresetInvalid_VALUE;
     /** 身份缺失、依赖故障、过载、邀请发送失败、179 读记录失败——匹配段唯一的「故障」码。 */
     public static final int INTERNAL = MatchErrorTip.match_error.kMatchInternal_VALUE;
     public static final int CHALLENGE_SELF = MatchErrorTip.match_error.kMatchChallengeSelf_VALUE;

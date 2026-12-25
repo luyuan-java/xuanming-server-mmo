@@ -192,11 +192,6 @@ public final class GatePicker {
                 bound -> ThreadLocalRandom.current().nextInt(bound));
     }
 
-    static Optional<GateNodeInfo> pickForMigration(int zoneId, int excludeSourceNodeId, List<GateNodeInfo> gates,
-                                                   GateInflight inflight, IntUnaryOperator intn) {
-        return pickFromCandidates(eligibleForMigration(zoneId, excludeSourceNodeId, gates), inflight, intn);
-    }
-
     private static Optional<GateNodeInfo> pickFromCandidates(List<GateNodeInfo> candidates, GateInflight inflight,
                                                              IntUnaryOperator intn) {
         int n = candidates.size();

@@ -9,6 +9,7 @@ import com.game.common.GameNamespace;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.world.WorldChannelStore;
 import com.game.discovery.world.WorldChannels;
+import com.game.scenemanager.world.ChannelSwitchProperties;
 import com.game.scenemanager.world.NodeAvailability;
 import com.game.scenemanager.world.WorldChannelControlPlane;
 import com.game.scenemanager.world.WorldChannelMetrics;
@@ -92,7 +93,7 @@ class SceneIdAllocatorRedisIntegrationTest {
                 .bindOrCreate("game.scene-manager.world", WorldChannelProperties.class);
         WorldChannelControlPlane shell = WorldChannelControlPlane.start(Mockito.mock(WorldChannelStore.class),
                 zone -> List.of(), new WorldSceneConfigs(1, new LinkedHashSet<>(List.of(1))), props,
-                new WorldChannelMetrics(new SimpleMeterRegistry(), List.of(1)), canary);
+                new WorldChannelMetrics(new SimpleMeterRegistry(), List.of(1)), canary, null, ChannelSwitchProperties.defaults(), null);
         try {
             assertThat(leader.worker()).isBetween(1, 1023).isNotEqualTo(canary.worker());
             assertThat(shell.coordinator()).isNull();

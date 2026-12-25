@@ -12,7 +12,10 @@ import org.redisson.api.RedissonClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -81,11 +84,13 @@ public class SceneManagerConfiguration {
     /**
      * 全服 scene_id 发号器（批次 5.3 R5）：<b>每个副本都申领</b>发号租约，不论 {@code leader-eligible}——主世界频道（控制面，只在领导者上用）
      * 与镜像 / 副本实例取号（{@link InstanceIdIssuer}，任一副本都可能被调到）共用。启动时占不到号即启动失败；停服时最后还租约
-     * （控制面与提供方都依赖它，先于它销毁）。
+     * （控制面与提供方都依赖它，先于它销毁）。号被别的实例占走后本进程再也发不出号，存活探针随即失败，由 K8s 换一个进程重新占号。
      */
     @Bean(destroyMethod = "close")
-    public SceneIdAllocator sceneIdAllocator(RedissonClient redis, RedisKeys redisKeys) {
-        return SceneIdAllocator.acquire(redis, redisKeys);
+    public SceneIdAllocator sceneIdAllocator(RedissonClient redis, RedisKeys redisKeys, ApplicationEventPublisher events) {
+        SceneIdAllocator ids = SceneIdAllocator.acquire(redis, redisKeys);
+        ids.onLost(() -> AvailabilityChangeEvent.publish(events, ids, LivenessState.BROKEN));
+        return ids;
     }
 
     /**

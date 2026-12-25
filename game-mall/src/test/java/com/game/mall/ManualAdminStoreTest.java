@@ -3,6 +3,7 @@ package com.game.mall;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.RunMode;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
@@ -14,15 +15,43 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
 /**
  * 商城人工单查询与处置单测（对齐主仓 {@code ManualAdminStore} 与 jubaozhai-market.md §16.1）：
- * 覆盖官方订单人工处置、退款待办人工处置、寄售付款仍 PAID 禁退回托管改走 RETRY_DELIVERY、付款已 REVOKED 才放行 RETURN_TO_SELLER、
+ * 覆盖官方订单人工处置（交付结局只按 trade 回执收敛）、退款待办人工处置、寄售付款仍 PAID 禁退回托管改走 RETRY_DELIVERY、付款已 REVOKED 才放行 RETURN_TO_SELLER、
  * 卖家收入解冻/没收以及 commerce_admin_command 幂等重放与条款冲突保护。
  */
 class ManualAdminStoreTest {
     private static final String ACTOR = "ops-admin";
     private static final Clock CLOCK = Clock.fixed(Instant.ofEpochMilli(1_760_000_000_000L), ZoneOffset.UTC);
+    private static final String PROOF = "a".repeat(64);
 
     private static ManualAdminStore manual(MallTestDatabase db) {
         return new ManualAdminStore(db.jdbc, new DataSourceTransactionManager(db.source), new ObjectMapper(), CLOCK);
+    }
+
+    private static DeliveryStore delivery(MallTestDatabase db) {
+        return new DeliveryStore(db.jdbc, new DataSourceTransactionManager(db.source), MallTestDatabase.properties(), RunMode.TEST);
+    }
+
+    private static PaymentRevisionStore revision(MallTestDatabase db) {
+        return new PaymentRevisionStore(db.jdbc, new DataSourceTransactionManager(db.source), CLOCK, MallTestDatabase.properties(), RunMode.TEST);
+    }
+
+    /** 走真实下单与付款（SKU 1，单价 1250 分），返回订单号。 */
+    private static String paidOfficialOrder(MallTestDatabase db, String buyer, String transactionId) {
+        String orderId = db.store.create(buyer, new MallApi.CreateOrder("req-" + transactionId, 1, 1, "acct-" + buyer, "1")).orderId();
+        db.store.recordTrustedPayment(new MallApi.Payment(orderId, "test", transactionId, 1250, "CNY"));
+        return orderId;
+    }
+
+    private static ManualAdminApi.ResolveOrder order(String requestId, String orderId, String action) {
+        return new ManualAdminApi.ResolveOrder(requestId, orderId, action, "ticket-" + requestId);
+    }
+
+    private static String state(MallTestDatabase db, String orderId) {
+        return db.store.paymentOrderView(orderId).state();
+    }
+
+    private static int deliveryReceipts(MallTestDatabase db, String orderId) {
+        return db.jdbc.queryForObject("SELECT COUNT(*) FROM commerce_delivery_receipt WHERE order_sn=?", Integer.class, orderId);
     }
 
     private static byte[] ascii(String s) {
@@ -37,8 +66,8 @@ class ManualAdminStoreTest {
                                                     Integer revRevision, String revStatus, String paymentFact) {
         String orderId = UUID.randomUUID().toString();
         db.jdbc.update(
-                "INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms)"
-                        + " VALUES(?,?,?,?,1,1250,'CNY',7,1000,901000)",
+                "INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,work_shard)"
+                        + " VALUES(?,?,?,?,1,1250,'CNY',7,1000,901000,63)",
                 orderId, "10001", ascii("req-" + orderId), 1L);
         db.jdbc.update(
                 "INSERT INTO commerce_payment_receipt(channel,transaction_id,order_sn,amount_minor,currency,revision,fact)"
@@ -69,8 +98,8 @@ class ManualAdminStoreTest {
                                                   boolean withIncome, long reservedFen) {
         String orderId = UUID.randomUUID().toString();
         db.jdbc.update(
-                "INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms)"
-                        + " VALUES(?,?,?,?,1,10000,'CNY',7,1000,901000)",
+                "INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,work_shard)"
+                        + " VALUES(?,?,?,?,1,10000,'CNY',7,1000,901000,0)",
                 orderId, "20002", ascii("creq-" + listingId), 0L);
         db.jdbc.update(
                 "INSERT INTO commerce_payment_receipt(channel,transaction_id,order_sn,amount_minor,currency,revision,fact)"
@@ -85,8 +114,8 @@ class ManualAdminStoreTest {
                 "digest-" + listingId, "神兵", 10000L, 500, 3600_000L, 2000L, 9999_000L, "MANUAL", orderId, 1000L);
         db.jdbc.update(
                 "INSERT INTO commerce_consignment_order(order_sn,listing_id,buyer_account,buyer_owner_revision,"
-                        + "request_id,seller_account,escrow_reference,escrow_proof,fee_bps,cooling_ms)"
-                        + " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        + "request_id,seller_account,escrow_reference,escrow_proof,fee_bps,cooling_ms,created_ms)"
+                        + " VALUES(?,?,?,?,?,?,?,?,?,?,1000)",
                 orderId, listingId, ascii("buyer-acc"), ascii("1"), ascii("buy-" + listingId),
                 ascii("seller-acc"), "trade:" + listingId, "proof-" + listingId, 500, 3600_000L);
         if (deliveryIntentStatus != null) {
@@ -178,28 +207,34 @@ class ManualAdminStoreTest {
     void 官方订单与退款人工待办列表分页与处置() {
         try (var db = new MallTestDatabase()) {
             ManualAdminStore admin = manual(db);
+            DeliveryStore delivery = delivery(db);
+            db.sku(1, 10);
 
-            // 官方订单：RETRY_REVERSAL 清 MANUAL 回执置 REVERSING(8)；奇数修订号 MARK_REVERSED 置 REVERSED(9)；交付 MANUAL 走 CREATE_REFUND 置 REFUND_PENDING(5)
+            // 官方订单：RETRY_REVERSAL 清 MANUAL 回执置 REVERSING(8)；奇数修订号 MARK_REVERSED 置 REVERSED(9)；
+            // 交付 MANUAL 走 RETRY_DELIVERY 交还 trade，由它的 REFUND_PENDING 回执建退款待办（订单 5）
             String oRetry = insertOfficialManualOrder(db, "DELIVERED", 1, "MANUAL", PaymentRevisionStore.REVOKED);
             String oRev = insertOfficialManualOrder(db, "DELIVERED", 3, "MANUAL", PaymentRevisionStore.REVOKED);
-            String oRefund = insertOfficialManualOrder(db, "MANUAL", null, null, PaymentRevisionStore.PAID);
+            String oRefund = paidOfficialOrder(db, "3", "manual-list-003");
+            delivery.receipt(new DeliveryApi.Receipt(oRefund, "2003", "MANUAL", PROOF));
 
             var summary = admin.list(new ManualAdminApi.ListQuery("", "", "", 50));
             assertEquals(3, summary.orders().size());
 
             var r1 = admin.resolveOrder(ACTOR, new ManualAdminApi.ResolveOrder("req-ord-retry1", oRetry, "RETRY_REVERSAL", "重试扣回"));
-            assertEquals("REVERSAL_PENDING", r1.resultingState());
+            assertEquals("REVERSING", r1.resultingState());
             assertEquals(0, db.jdbc.queryForObject("SELECT COUNT(*) FROM commerce_reversal_receipt WHERE order_sn=?", Integer.class, oRetry));
 
             var r2 = admin.resolveOrder(ACTOR, new ManualAdminApi.ResolveOrder("req-ord-rev001", oRev, "MARK_REVERSED", "线下已扣回"));
             assertEquals("REVERSED", r2.resultingState());
 
-            var r3 = admin.resolveOrder(ACTOR, new ManualAdminApi.ResolveOrder("req-ord-ref001", oRefund, "CREATE_REFUND", "无法发奖转退款"));
-            assertEquals("REFUND_PENDING", r3.resultingState());
+            var r3 = admin.resolveOrder(ACTOR, new ManualAdminApi.ResolveOrder("req-ord-ref001", oRefund, "RETRY_DELIVERY", "trade 已判定不发"));
+            assertEquals("DELIVERY_PENDING", r3.resultingState());
+            assertEquals(0, db.count("commerce_refund_intent"), "trade 回执之前没有退款待办");
+            delivery.receipt(new DeliveryApi.Receipt(oRefund, "2003", "REFUND_PENDING", PROOF));
+            assertEquals("REFUND_PENDING", state(db, oRefund));
 
             // 退款待办转 MANUAL 后可通过 list 查到，并支持 MARK_REFUNDED 落回执将订单收敛为 REFUNDED(6)
-            db.jdbc.update("UPDATE commerce_refund_intent SET status='MANUAL',close_reason='CHANNEL_UNSUPPORTED' WHERE order_sn=?", oRefund);
-            db.jdbc.update("UPDATE oms_order SET status=7 WHERE order_sn=?", oRefund);
+            delivery.closeRefund(new MallApi.RefundClosure(oRefund, "test", "manual-list-003", "CHANNEL_UNSUPPORTED"));
             var refundList = admin.list(new ManualAdminApi.ListQuery("", "", "", 50));
             assertEquals(1, refundList.refunds().size());
             var rf = refundList.refunds().getFirst();
@@ -209,6 +244,79 @@ class ManualAdminStoreTest {
             assertEquals("REFUNDED", resolvedRefund.resultingState());
             assertEquals(6, db.jdbc.queryForObject("SELECT status FROM oms_order WHERE order_sn=?", Integer.class, oRefund));
             assertEquals(1, db.jdbc.queryForObject("SELECT COUNT(*) FROM commerce_refund_receipt WHERE order_sn=?", Integer.class, oRefund));
+        }
+    }
+
+    /**
+     * 对拍主仓同名用例：发放到没到账只有 trade 的合同知道。商城单方面建退款遇上还在途的发放腿，或单方面标已交付而发放其实没到，
+     * 就是「既退款又到货」或「收了钱没货」，所以交付人工单只能交还 trade 重新回执。
+     */
+    @Test
+    void 官方交付转人工后只按交易回执收敛_商城不单方面标已交付或建退款() {
+        try (var db = new MallTestDatabase()) {
+            ManualAdminStore admin = manual(db);
+            DeliveryStore delivery = delivery(db);
+            db.sku(1, 10);
+
+            String o1 = paidOfficialOrder(db, "1", "pay-deliv-001");
+            delivery.receipt(new DeliveryApi.Receipt(o1, "2001", "MANUAL", PROOF));
+            rejects(400, () -> admin.resolveOrder(ACTOR, order("ord-refund-001", o1, "CREATE_REFUND")));
+            rejects(400, () -> admin.resolveOrder(ACTOR, order("ord-mark-001", o1, "MARK_DELIVERED")));
+            assertEquals("MANUAL", state(db, o1));
+            assertEquals(0, db.count("commerce_refund_intent"));
+            assertEquals(1, deliveryReceipts(db, o1));
+
+            var retry = order("ord-retry-d-001", o1, "RETRY_DELIVERY");
+            var retried = admin.resolveOrder(ACTOR, retry);
+            assertEquals("DELIVERY_PENDING", retried.resultingState());
+            assertEquals(retried, admin.resolveOrder(ACTOR, retry), "同 requestId 重放返回原提交快照");
+            assertEquals(0, deliveryReceipts(db, o1));
+            assertTrue(delivery.poll(100).stream().anyMatch(intent -> intent.orderId().equals(o1)), "trade 能重新拉到这张交付待办");
+            // trade 仍在人工：订单回到人工单；换请求号可以再收敛一次，到账后全程没有退款待办。
+            delivery.receipt(new DeliveryApi.Receipt(o1, "2001", "MANUAL", PROOF));
+            assertEquals("MANUAL", state(db, o1));
+            admin.resolveOrder(ACTOR, order("ord-retry-d-002", o1, "RETRY_DELIVERY"));
+            delivery.receipt(new DeliveryApi.Receipt(o1, "2001", "DELIVERED", PROOF));
+            assertEquals("DELIVERED", state(db, o1));
+            assertEquals(0, db.count("commerce_refund_intent"));
+            rejects(409, () -> admin.resolveOrder(ACTOR, order("ord-retry-d-003", o1, "RETRY_DELIVERY")));
+
+            // 交付转人工之后付款被渠道撤销：订单归扣回流程管，RETRY_DELIVERY 拒绝，改用 RETRY_REVERSAL。
+            String o2 = paidOfficialOrder(db, "2", "pay-deliv-002");
+            delivery.receipt(new DeliveryApi.Receipt(o2, "2002", "MANUAL", PROOF));
+            revision(db).record(new MallApi.Revision(o2, "test", "pay-deliv-002", 1, "REVOKED"));
+            delivery.reversalReceipt(new DeliveryApi.ReversalReceipt(o2, 1, "2002", "MANUAL", PROOF));
+            rejects(409, () -> admin.resolveOrder(ACTOR, order("ord-retry-d-004", o2, "RETRY_DELIVERY")));
+            assertEquals("REVERSING", admin.resolveOrder(ACTOR, order("ord-retry-r-004", o2, "RETRY_REVERSAL")).resultingState());
+        }
+    }
+
+    @Test
+    void 撤销又被撤回的扣回人工单不能标已扣回_交还交易后按回执回到已交付或转退款() {
+        try (var db = new MallTestDatabase()) {
+            ManualAdminStore admin = manual(db);
+            DeliveryStore delivery = delivery(db);
+            PaymentRevisionStore revision = revision(db);
+            db.sku(1, 10);
+            for (String outcome : new String[]{"DELIVERED", "REFUND_PENDING"}) {
+                String txn = "pay-rev-" + outcome.toLowerCase(java.util.Locale.ROOT);
+                String orderId = paidOfficialOrder(db, "1", txn);
+                delivery.receipt(new DeliveryApi.Receipt(orderId, "1001", "DELIVERED", PROOF));
+                revision.record(new MallApi.Revision(orderId, "test", txn, 1, "REVOKED"));
+                revision.record(new MallApi.Revision(orderId, "test", txn, 2, "PAID"));
+                delivery.reversalReceipt(new DeliveryApi.ReversalReceipt(orderId, 2, "1001", "MANUAL", PROOF));
+                rejects(409, () -> admin.resolveOrder(ACTOR, order("ord-bad-" + outcome, orderId, "MARK_REVERSED")));
+                assertEquals("MANUAL", state(db, orderId), "拒绝时什么也不改");
+                assertEquals("REVERSING", admin.resolveOrder(ACTOR, order("ord-retry-" + outcome, orderId, "RETRY_REVERSAL")).resultingState());
+                // 奇数结论不能套在偶数修订号上；补发到账回已交付，补不了发放就按交付被拒同一种退款处理。
+                rejects(400, () -> delivery.reversalReceipt(new DeliveryApi.ReversalReceipt(orderId, 2, "1001", "REVERSED", PROOF)));
+                delivery.reversalReceipt(new DeliveryApi.ReversalReceipt(orderId, 2, "1001", outcome, PROOF));
+                assertEquals(outcome, state(db, orderId));
+            }
+            assertEquals(1, delivery.refunds().size());
+            var refund = delivery.refunds().getFirst();
+            assertEquals("pay-rev-refund_pending", refund.transactionId());
+            assertEquals(MallApi.RefundReason.DELIVERY_REJECTED, refund.reason());
         }
     }
 }

@@ -11,7 +11,7 @@ import org.junit.jupiter.api.Test;
 class AuthorityPoolTiDbTest {
     @Test void druidHolderAndDeadlineFilterKeepTheirRealTypes()throws Exception{
         String root=System.getProperty("game.it.authority.jdbc",System.getProperty("game.it.mysql"));org.junit.jupiter.api.Assumptions.assumeTrue(root!=null&&!root.isBlank(),"未配置真实fixture：game.it.authority.jdbc（兼容game.it.mysql）");
-        var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jpooldrain",false,java.util.List.of(1));
+        var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jpooldrain",false);
         // 本例只需SELECT 1与slot保护；正式控制/player DDL和注册由fixture创建。
         try(var fixture=AuthoritySqlFixture.prepareWithPlayerSchema(options,(schema,actualSchemaPrincipal)->{});var pool=new DruidDataSource()){
             var boot=fixture.writerBoot();
@@ -86,7 +86,7 @@ class AuthorityPoolTiDbTest {
     }
     @Test void 维护标记NORMAL可持行锁但数据库拒绝全部写与DDL()throws Exception{
         String root=System.getProperty("game.it.authority.jdbc",System.getProperty("game.it.mysql"));org.junit.jupiter.api.Assumptions.assumeTrue(root!=null&&!root.isBlank(),"未配置真实fixture：game.it.authority.jdbc（兼容game.it.mysql）");
-        var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jmarkeracl",false,java.util.List.of(1));
+        var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jmarkeracl",false);
         try(var fixture=AuthoritySqlFixture.prepareWithPlayerSchema(options,(schema,principal)->{
             try(var statement=schema.createStatement()){
                 statement.setQueryTimeout(5);

@@ -3,6 +3,7 @@ package com.game.mall;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.workshard.WorkShard;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -42,9 +43,11 @@ public class ManualAdminStore {
     private static final int MAX_LIMIT = 100;
     private static final String CHANNEL_PATTERN = "[a-z][a-z0-9_-]{1,31}";
     private static final String TXN_PATTERN = "[A-Za-z0-9_-]{1,128}";
-    private static final Set<String> ORDER_ACTIONS = Set.of("RETRY_REVERSAL", "MARK_REVERSED", "MARK_DELIVERED", "CREATE_REFUND");
+    private static final Set<String> ORDER_ACTIONS = Set.of("RETRY_DELIVERY", "RETRY_REVERSAL", "MARK_REVERSED");
     private static final Set<String> REFUND_ACTIONS = Set.of("RETRY_REFUND", "MARK_REFUNDED", "MARK_REVOKED");
     private static final Set<String> CONSIGNMENT_ACTIONS = Set.of("RETRY_DELIVERY", "RETURN_TO_SELLER", "UNFREEZE_INCOME", "FORFEIT_INCOME");
+    private static final Set<String> DISPUTE_ACTIONS = Set.of("FREEZE_DISPUTE", "RELEASE_DISPUTE");
+    private static final String CASE_ID_PATTERN = "[A-Za-z0-9_-]{3,64}";
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
@@ -76,6 +79,8 @@ public class ManualAdminStore {
         }
         String afterRefund = input == null || input.afterRefundCursor() == null ? "" : input.afterRefundCursor();
 
+        // 按状态取订单的索引由片号打头，要把片号全列出来才走得上它，否则是扫整张订单表。
+        var everyShard = WorkShard.allShardsColumnFilter("o.work_shard");
         var orders = jdbc.query(
                 "SELECT o.order_sn,o.buyer_id,o.sku_id,o.quantity,o.pay_amount,o.currency,"
                         + "COALESCE(pr.revision,0) AS payment_revision,d.status AS delivery_status,"
@@ -89,7 +94,7 @@ public class ManualAdminStore {
                         + "LEFT JOIN commerce_consignment_order co ON co.order_sn=o.order_sn "
                         + "LEFT JOIN commerce_consignment c ON c.listing_id=co.listing_id "
                         + "LEFT JOIN commerce_seller_income i ON i.order_sn=o.order_sn "
-                        + "WHERE o.status=7 AND o.order_sn>? ORDER BY o.order_sn LIMIT ?",
+                        + "WHERE " + everyShard.sql() + " AND o.status=7 AND o.order_sn>? ORDER BY o.order_sn LIMIT ?",
                 (r, n) -> new ManualAdminApi.ManualOrder(
                         r.getString("order_sn"),
                         r.getString("buyer_id"),
@@ -108,7 +113,7 @@ public class ManualAdminStore {
                         nullableLong(r, "paid_fen"),
                         nullableLong(r, "forfeited_fen"),
                         nullableLong(r, "available_ms")),
-                afterOrder, limit);
+                everyShard.argsThen(afterOrder, limit));
 
         var refundPage = listManualRefunds(afterRefund, limit);
 
@@ -169,6 +174,7 @@ public class ManualAdminStore {
                         throw new MallException(409, "order has no MANUAL reversal intent to retry");
                     }
                     int rev = ((Number) reversals.getFirst().get("revision")).intValue();
+                    // 清除本修订号的非终局 MANUAL 回执，避免 trade 再次收敛成功、回执同修订号时触发 409 冲突。
                     jdbc.update("DELETE FROM commerce_reversal_receipt WHERE order_sn=? AND revision=? AND state='MANUAL'", in.orderId(), rev);
                     if (jdbc.update("UPDATE commerce_reversal_intent SET status='PENDING',updated_ms=? WHERE order_sn=? AND revision=? AND status='MANUAL'",
                             now, in.orderId(), rev) != 1) {
@@ -196,65 +202,33 @@ public class ManualAdminStore {
                     }
                     resultingState = MallOrderStore.stateName(9);
                 }
-                case "MARK_DELIVERED" -> {
+                case "RETRY_DELIVERY" -> {
+                    // 收敛交付：交付有没有到账只有 trade 的合同知道，商城不自己下「已交付」或「退款」的结论，只把交付待办放回 PENDING，
+                    // 由 trade 按合同现状重新回执 —— 已到账回 DELIVERED（订单 2），确定不发回 REFUND_PENDING（这时才建退款待办，订单 5），
+                    // 仍在人工再回 MANUAL（订单回到 7）。写法与 RETRY_REVERSAL、寄售的 RETRY_DELIVERY 相同（jubaozhai-market.md §15.7.2）。
                     if (!reversals.isEmpty()) {
-                        if (!"MANUAL".equals(reversals.getFirst().get("status"))) {
-                            throw new MallException(409, "order reversal intent is not in MANUAL state");
-                        }
-                        int rev = ((Number) reversals.getFirst().get("revision")).intValue();
-                        if (rev % 2 != 0) {
-                            throw new MallException(409, "odd payment revision is revoked and cannot be marked DELIVERED");
-                        }
-                        if (jdbc.update("UPDATE commerce_reversal_intent SET status='DELIVERED',updated_ms=? WHERE order_sn=? AND revision=? AND status='MANUAL'",
-                                now, in.orderId(), rev) != 1) {
-                            throw new MallException(409, "reversal intent state changed concurrently");
-                        }
-                    } else {
-                        var deliveries = jdbc.queryForList("SELECT status FROM commerce_delivery_intent WHERE order_sn=? FOR UPDATE", in.orderId());
-                        if (deliveries.size() != 1 || !"MANUAL".equals(deliveries.getFirst().get("status"))) {
-                            throw new MallException(409, "order has no MANUAL delivery intent");
-                        }
-                        if (jdbc.update("UPDATE commerce_delivery_intent SET status='DELIVERED' WHERE order_sn=? AND status='MANUAL'", in.orderId()) != 1) {
-                            throw new MallException(409, "delivery intent state changed concurrently");
-                        }
-                    }
-                    if (jdbc.update("UPDATE oms_order SET status=2 WHERE order_sn=? AND status=7", in.orderId()) != 1) {
-                        throw new MallException(409, "order state changed concurrently");
-                    }
-                    resultingState = MallOrderStore.stateName(2);
-                }
-                case "CREATE_REFUND" -> {
-                    if (!reversals.isEmpty()) {
-                        throw new MallException(409, "orders governed by payment reversal cannot create a new refund intent");
+                        throw new MallException(409, "order is governed by payment reversal; use RETRY_REVERSAL");
                     }
                     var deliveries = jdbc.queryForList("SELECT status FROM commerce_delivery_intent WHERE order_sn=? FOR UPDATE", in.orderId());
                     if (deliveries.size() != 1 || !"MANUAL".equals(deliveries.getFirst().get("status"))) {
-                        throw new MallException(409, "CREATE_REFUND requires a MANUAL delivery intent");
+                        throw new MallException(409, "order has no MANUAL delivery intent");
                     }
-                    var receipts = jdbc.queryForList("SELECT channel,transaction_id,fact FROM commerce_payment_receipt WHERE order_sn=? FOR UPDATE", in.orderId());
-                    if (receipts.size() != 1) {
-                        throw new MallException(503, "bound payment receipt missing for official order");
+                    // 绑定付款被撤销时商城会先建扣回待办（PaymentRevisionStore）；没有扣回待办而付款不是 PAID 说明存储不一致，拒绝而不是照做。
+                    if (!PaymentRevisionStore.PAID.equals(boundPaymentFact(in.orderId()))) {
+                        throw new MallException(503, "bound payment is revoked but the order has no reversal intent");
                     }
-                    if (!PaymentRevisionStore.PAID.equals(receipts.getFirst().get("fact"))) {
-                        throw new MallException(409, "bound payment is not PAID");
+                    // 交付回执按订单只认一张：不清掉 MANUAL 回执，trade 之后的 DELIVERED / REFUND_PENDING 回执会 409。
+                    if (jdbc.update("DELETE FROM commerce_delivery_receipt WHERE order_sn=? AND state='MANUAL'", in.orderId()) != 1
+                            || !jdbc.queryForList("SELECT state FROM commerce_delivery_receipt WHERE order_sn=?", in.orderId()).isEmpty()) {
+                        throw new MallException(503, "delivery receipt does not match its MANUAL delivery intent");
                     }
-                    byte[] channelBytes = (byte[]) receipts.getFirst().get("channel");
-                    byte[] txnBytes = (byte[]) receipts.getFirst().get("transaction_id");
-                    var existingRefund = jdbc.queryForList(
-                            "SELECT status FROM commerce_refund_intent WHERE channel=? AND transaction_id=? FOR UPDATE",
-                            channelBytes, txnBytes);
-                    if (!existingRefund.isEmpty()) {
-                        throw new MallException(409, "refund intent already exists; resolve it through manual/refunds/resolve");
-                    }
-                    jdbc.update("INSERT INTO commerce_refund_intent(channel,transaction_id,order_sn,source,status) VALUES(?,?,?,?,?)",
-                            channelBytes, txnBytes, in.orderId(), MallApi.RefundReason.DELIVERY_REJECTED.name(), "PENDING");
-                    if (jdbc.update("UPDATE commerce_delivery_intent SET status='REFUND_PENDING' WHERE order_sn=? AND status='MANUAL'", in.orderId()) != 1) {
+                    if (jdbc.update("UPDATE commerce_delivery_intent SET status='PENDING' WHERE order_sn=? AND status='MANUAL'", in.orderId()) != 1) {
                         throw new MallException(409, "delivery intent state changed concurrently");
                     }
-                    if (jdbc.update("UPDATE oms_order SET status=5 WHERE order_sn=? AND status=7", in.orderId()) != 1) {
+                    if (jdbc.update("UPDATE oms_order SET status=1 WHERE order_sn=? AND status=7", in.orderId()) != 1) {
                         throw new MallException(409, "order state changed concurrently");
                     }
-                    resultingState = MallOrderStore.stateName(5);
+                    resultingState = MallOrderStore.stateName(1);
                 }
                 default -> throw new MallException(400, "unsupported manual order action");
             }
@@ -552,6 +526,77 @@ public class ManualAdminStore {
         });
     }
 
+    /**
+     * 逐单争议冻结 / 释放卖家收入；与 {@link RmbConsignmentStore#withdraw} 共用 {@code commerce_seller_guard} 账号锁，
+     * 冻结与提现预留不会同时花掉同一笔余款。
+     */
+    public ManualAdminApi.Resolution resolveIncomeDispute(String actor, ManualAdminApi.ResolveIncomeDispute in) {
+        if (in == null || in.orderId() == null || !in.orderId().matches(PaymentPolicy.ORDER)
+                || in.action() == null || !DISPUTE_ACTIONS.contains(in.action())
+                || in.amountFen() < 1 || in.amountFen() > MallOrderStore.MAX_AMOUNT_MINOR
+                || in.caseId() == null || !in.caseId().matches(CASE_ID_PATTERN)) {
+            throw new MallException(400, "invalid income dispute request");
+        }
+        String reason = requireReason(in.reason());
+        return command(actor, in.requestId(), "income_dispute", in, "INCOME_DISPUTE", in.orderId(), () -> {
+            var orderRows = jdbc.queryForList("SELECT status,sku_id FROM oms_order WHERE order_sn=? FOR UPDATE", in.orderId());
+            if (orderRows.size() != 1) {
+                throw new MallException(404, "order not found");
+            }
+            if (((Number) orderRows.getFirst().get("sku_id")).longValue() != 0) {
+                throw new MallException(409, "dispute freeze only applies to consignment orders");
+            }
+            var sellerAccounts = jdbc.query("SELECT account FROM commerce_seller_income WHERE order_sn=?",
+                    (row, n) -> row.getBytes(1), in.orderId());
+            if (sellerAccounts.size() != 1) {
+                throw new MallException(404, "seller income record not found");
+            }
+            lockSeller(sellerAccounts.getFirst());
+            var incomeRows = jdbc.queryForList(
+                    "SELECT net_fen,reserved_fen,paid_fen,forfeited_fen,dispute_frozen_fen FROM commerce_seller_income WHERE order_sn=? FOR UPDATE",
+                    in.orderId());
+            if (incomeRows.size() != 1) {
+                throw new MallException(503, "seller income record missing under seller lock");
+            }
+            var income = incomeRows.getFirst();
+            long disputeFrozen = ((Number) income.get("dispute_frozen_fen")).longValue();
+            long now = clock.millis();
+            String resultingState;
+            switch (in.action()) {
+                case "FREEZE_DISPUTE" -> {
+                    long free = ((Number) income.get("net_fen")).longValue() - ((Number) income.get("reserved_fen")).longValue()
+                            - ((Number) income.get("paid_fen")).longValue() - ((Number) income.get("forfeited_fen")).longValue() - disputeFrozen;
+                    if (free < in.amountFen()) {
+                        throw new MallException(409, "free seller income insufficient to freeze; funds may already be reserved or paid out");
+                    }
+                    if (jdbc.update("UPDATE commerce_seller_income SET dispute_frozen_fen=dispute_frozen_fen+?,dispute_case_id=? "
+                                    + "WHERE order_sn=? AND net_fen-reserved_fen-paid_fen-forfeited_fen-dispute_frozen_fen>=?",
+                            in.amountFen(), in.caseId(), in.orderId(), in.amountFen()) != 1) {
+                        throw new MallException(409, "seller income changed concurrently");
+                    }
+                    resultingState = "DISPUTE_FROZEN:" + (disputeFrozen + in.amountFen());
+                }
+                case "RELEASE_DISPUTE" -> {
+                    if (disputeFrozen < in.amountFen()) {
+                        throw new MallException(409, "dispute release exceeds currently frozen amount");
+                    }
+                    long remainingFrozen = disputeFrozen - in.amountFen();
+                    String nextCase = remainingFrozen == 0 ? null : in.caseId();
+                    if (jdbc.update("UPDATE commerce_seller_income SET dispute_frozen_fen=dispute_frozen_fen-?,dispute_case_id=? "
+                                    + "WHERE order_sn=? AND dispute_frozen_fen>=?",
+                            in.amountFen(), nextCase, in.orderId(), in.amountFen()) != 1) {
+                        throw new MallException(409, "seller income changed concurrently");
+                    }
+                    resultingState = remainingFrozen == 0 ? "DISPUTE_RELEASED" : "DISPUTE_FROZEN:" + remainingFrozen;
+                }
+                default -> throw new MallException(400, "unsupported income dispute action");
+            }
+            afterCommit(() -> LOG.warn("seller income dispute updated: actor={} order={} action={} amountFen={} caseId={} resultingState={} reason={}",
+                    actor, in.orderId(), in.action(), in.amountFen(), in.caseId(), resultingState, reason));
+            return new ManualAdminApi.Resolution("INCOME_DISPUTE", in.orderId(), in.action(), resultingState, reason, now);
+        });
+    }
+
     private record RefundPage(List<ManualAdminApi.ManualRefund> entries, String nextCursor) {}
 
     private RefundPage listManualRefunds(String rawCursor, int limit) {
@@ -608,7 +653,7 @@ public class ManualAdminStore {
             String actor,
             String requestId,
             String kind,
-            Object input,
+            AdminApproval.Command input,
             String targetType,
             String targetId,
             Supplier<ManualAdminApi.Resolution> mutation) {
@@ -620,12 +665,15 @@ public class ManualAdminStore {
         byte[] actorKey = ascii(actor);
         byte[] requestKey = ascii(requestId);
         String pending = "pending:" + UUID.randomUUID();
+        AdminApproval approval = input.approval();
         try {
             return Objects.requireNonNull(tx.execute(status -> {
+                // 发起人、批准人随命令行落库（批准记录已在控制器核过）；摘要覆盖整份请求，同号重放时两列不会变。
                 jdbc.update(
-                        "INSERT INTO commerce_admin_command(actor,request_id,command_type,request_digest,result_json,created_ms) "
-                                + "VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE request_id=request_id",
-                        actorKey, requestKey, kind, digest, pending, clock.millis());
+                        "INSERT INTO commerce_admin_command(actor,request_id,command_type,request_digest,result_json,created_ms,proposer,approver) "
+                                + "VALUES(?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE request_id=request_id",
+                        actorKey, requestKey, kind, digest, pending, clock.millis(),
+                        approval == null ? null : ascii(approval.proposer()), approval == null ? null : ascii(approval.approver()));
                 var rows = jdbc.queryForList(
                         "SELECT command_type,request_digest,result_json FROM commerce_admin_command WHERE actor=? AND request_id=? FOR UPDATE",
                         actorKey, requestKey);
@@ -661,7 +709,7 @@ public class ManualAdminStore {
     private String boundPaymentFact(String orderId) {
         var receipts = jdbc.queryForList("SELECT fact FROM commerce_payment_receipt WHERE order_sn=? FOR UPDATE", orderId);
         if (receipts.size() != 1) {
-            throw new MallException(503, "bound payment receipt missing for consignment order");
+            throw new MallException(503, "bound payment receipt missing for order");
         }
         return (String) receipts.getFirst().get("fact");
     }

@@ -7,6 +7,7 @@ import com.game.player.store.state.AssetOpLedgerState;
 import com.game.player.store.state.AssetOpRejectionState;
 import com.game.player.store.state.AssetOpStreamLedgerState;
 import com.game.scene.asset.AssetOpLedger.RecordKind;
+import com.game.player.store.asset.AssetLedgerRules;
 import com.game.player.store.asset.AssetSeqState;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.ArrayList;
@@ -24,6 +25,7 @@ class AssetOpLedgerTest {
     private static final int REASON = 27000;
     private static final long MAX = -1L;
     private static final int BITS = AssetOpLedger.WINDOW_BITS;
+    private static final int WORDS = AssetOpLedger.WINDOW_WORDS;
 
     private final AssetOpLedger ledger = AssetOpLedger.empty();
 
@@ -86,7 +88,7 @@ class AssetOpLedgerTest {
     private static AssetOpStreamLedgerState.Builder raw(long epoch, long watermark, long maxSeq) {
         AssetOpStreamLedgerState.Builder b = AssetOpStreamLedgerState.newBuilder().setStream(STREAM)
                 .setStreamEpoch(epoch).setWatermark(watermark).setMaxSeq(maxSeq);
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < WORDS; i++) {
             b.addSeenBits(0).addAppliedBits(0);
         }
         return b;
@@ -106,7 +108,7 @@ class AssetOpLedgerTest {
     void 空账本分类() {
         assertThat(classify(1)).isEqualTo(AssetSeqState.UNSEEN);
         assertThat(classify(BITS)).isEqualTo(AssetSeqState.UNSEEN);
-        assertThat(classify(BITS + 1)).as("纪元 0 的空账本按纪元更大看：seq > 1024 即跳号").isEqualTo(AssetSeqState.JUMP_TOO_FAR);
+        assertThat(classify(BITS + 1)).as("纪元 0 的空账本按纪元更大看：seq > W 即跳号").isEqualTo(AssetSeqState.JUMP_TOO_FAR);
         assertThat(classify(0)).isEqualTo(AssetSeqState.INVALID);
         assertThat(ledger.classify(STREAM, 0, 1)).isEqualTo(AssetSeqState.INVALID);
         assertThat(ledger.isPristine()).isTrue();
@@ -135,7 +137,7 @@ class AssetOpLedgerTest {
                     : seq % 7 == 0 ? RecordKind.APPLIED_PARTIAL : RecordKind.APPLIED;
             record(seq, kind);
             AssetOpStreamLedgerState s = stream();
-            for (int word = 0; word < 16; word++) {
+            for (int word = 0; word < WORDS; word++) {
                 assertThat(s.getAppliedBits(word) & ~s.getSeenBits(word)).isZero();
             }
         }
@@ -147,13 +149,13 @@ class AssetOpLedgerTest {
         record(1, RecordKind.APPLIED);
         assertThat(stream().getSeenBits(0)).isEqualTo(1L);
         record(BITS, RecordKind.REJECTED);
-        assertThat(stream().getSeenBits(15)).isEqualTo(1L << 63);
-        assertThat(stream().getAppliedBits(15)).isZero();
+        assertThat(stream().getSeenBits(WORDS - 1)).isEqualTo(1L << 63);
+        assertThat(stream().getAppliedBits(WORDS - 1)).isZero();
         assertThat(classify(1)).isEqualTo(AssetSeqState.APPLIED);
         assertThat(classify(BITS)).isEqualTo(AssetSeqState.REJECTED);
         assertThat(classify(2)).isEqualTo(AssetSeqState.UNSEEN);
         assertThat(classify(BITS - 1)).isEqualTo(AssetSeqState.UNSEEN);
-        for (int word = 1; word < 15; word++) {
+        for (int word = 1; word < WORDS - 1; word++) {
             assertThat(stream().getSeenBits(word)).isZero();
         }
     }
@@ -177,7 +179,7 @@ class AssetOpLedgerTest {
     }
 
     @Test
-    void 正好滑1024位_旧位全丢() {
+    void 正好滑一整窗_旧位全丢() {
         record(BITS, RecordKind.APPLIED);
         assertThat(classify(2L * BITS)).isEqualTo(AssetSeqState.AHEAD_OF_WINDOW);
         record(2L * BITS, RecordKind.APPLIED);
@@ -185,24 +187,24 @@ class AssetOpLedgerTest {
         assertThat(classify(1)).isEqualTo(AssetSeqState.BEHIND_WINDOW);
         assertThat(classify(BITS)).isEqualTo(AssetSeqState.BEHIND_WINDOW);
         assertThat(classify(2L * BITS)).isEqualTo(AssetSeqState.APPLIED);
-        assertThat(stream().getSeenBits(15)).isEqualTo(1L << 63);
-        for (int word = 0; word < 15; word++) {
+        assertThat(stream().getSeenBits(WORDS - 1)).isEqualTo(1L << 63);
+        for (int word = 0; word < WORDS - 1; word++) {
             assertThat(stream().getSeenBits(word)).isZero();
         }
     }
 
     @Test
     void 滑出整窗_全清() {
-        // 真实流里跳号上限让 shift > 1024 不可达；手工抬高 max_seq 覆盖这条防御分支
+        // 真实流里跳号上限让 shift > W 不可达；手工抬高 max_seq 覆盖这条防御分支
         AssetOpLedger l = restore(raw(EPOCH, 0, 4000).setSeenBits(0, 1).setAppliedBits(0, 1));
-        assertThat(l.classify(STREAM, EPOCH, 5000)).isEqualTo(AssetSeqState.AHEAD_OF_WINDOW);
-        assertThat(l.record(STREAM, EPOCH, 5000, RecordKind.APPLIED, 0)).isTrue();
+        assertThat(l.classify(STREAM, EPOCH, 4000 + BITS)).isEqualTo(AssetSeqState.AHEAD_OF_WINDOW);
+        assertThat(l.record(STREAM, EPOCH, 4000 + BITS, RecordKind.APPLIED, 0)).isTrue();
         AssetOpStreamLedgerState s = l.toState().getStreams(0);
-        assertThat(s.getWatermark()).isEqualTo(5000 - BITS);
+        assertThat(s.getWatermark()).isEqualTo(4000);
         assertThat(l.classify(STREAM, EPOCH, 1)).isEqualTo(AssetSeqState.BEHIND_WINDOW);
-        assertThat(l.classify(STREAM, EPOCH, 5000)).isEqualTo(AssetSeqState.APPLIED);
-        assertThat(s.getSeenBits(15)).isEqualTo(1L << 63);
-        for (int word = 0; word < 15; word++) {
+        assertThat(l.classify(STREAM, EPOCH, 4000 + BITS)).isEqualTo(AssetSeqState.APPLIED);
+        assertThat(s.getSeenBits(WORDS - 1)).isEqualTo(1L << 63);
+        for (int word = 0; word < WORDS - 1; word++) {
             assertThat(s.getSeenBits(word)).isZero();
         }
     }
@@ -223,19 +225,19 @@ class AssetOpLedgerTest {
     }
 
     @Test
-    void 移位按1024位大整数整体右移() {
-        long[] words = new long[16];
+    void 移位按整窗大整数整体右移() {
+        long[] words = new long[WORDS];
         words[0] = 0b1011;
         words[1] = 1L;
-        words[15] = 1L << 63;
+        words[WORDS - 1] = 1L << 63;
         AssetOpLedger.shiftRight(words, 1);
         assertThat(words[0]).isEqualTo(0b101L | (1L << 63));
         assertThat(words[1]).isZero();
-        assertThat(words[14]).isZero();
-        assertThat(words[15]).as("位 1023 → 1022，仍在第 15 个字").isEqualTo(1L << 62);
-        AssetOpLedger.shiftRight(words, 64 * 14 + 63);
-        assertThat(words[0]).as("位 1022 → 63，低位全部丢弃").isEqualTo(1L << 63);
-        for (int word = 1; word < 16; word++) {
+        assertThat(words[WORDS - 2]).isZero();
+        assertThat(words[WORDS - 1]).as("位 W−1 → W−2，仍在最后一个字").isEqualTo(1L << 62);
+        AssetOpLedger.shiftRight(words, 64 * (WORDS - 2) + 63);
+        assertThat(words[0]).as("位 W−2 → 63，低位全部丢弃").isEqualTo(1L << 63);
+        for (int word = 1; word < WORDS; word++) {
             assertThat(words[word]).isZero();
         }
     }
@@ -354,11 +356,12 @@ class AssetOpLedgerTest {
 
     @Test
     void watermark接近溢出_加载即判损坏_分类恒INVALID() {
-        AssetOpLedger l = restore(raw(EPOCH, MAX - 1000, MAX - 1000));
+        assertThat(restore(raw(EPOCH, MAX - BITS, MAX - BITS)).invalidReason()).as("上限本身仍合法").isNull();
+        AssetOpLedger l = restore(raw(EPOCH, MAX - BITS + 1, MAX - BITS + 1));
         assertThat(l.invalidReason()).contains("watermark 接近溢出");
-        assertThat(l.classify(STREAM, EPOCH, MAX - 999)).isEqualTo(AssetSeqState.INVALID);
+        assertThat(l.classify(STREAM, EPOCH, MAX - BITS + 2)).isEqualTo(AssetSeqState.INVALID);
         assertThat(l.classify(STREAM, EPOCH, 1)).isEqualTo(AssetSeqState.INVALID);
-        assertThat(l.record(STREAM, EPOCH, MAX - 999, RecordKind.APPLIED, 0)).isFalse();
+        assertThat(l.record(STREAM, EPOCH, MAX - BITS + 2, RecordKind.APPLIED, 0)).isFalse();
     }
 
     @Test
@@ -450,10 +453,10 @@ class AssetOpLedgerTest {
     @Test
     void 同纪元跳号上限() {
         record(10, RecordKind.APPLIED);
-        assertThat(classify(1024)).isEqualTo(AssetSeqState.UNSEEN);
-        assertThat(classify(1034)).isEqualTo(AssetSeqState.AHEAD_OF_WINDOW);
-        assertThat(classify(1035)).isEqualTo(AssetSeqState.JUMP_TOO_FAR);
-        assertThat(ledger.record(STREAM, EPOCH, 1035, RecordKind.APPLIED, 0)).isFalse();
+        assertThat(classify(BITS)).isEqualTo(AssetSeqState.UNSEEN);
+        assertThat(classify(BITS + 10)).isEqualTo(AssetSeqState.AHEAD_OF_WINDOW);
+        assertThat(classify(BITS + 11)).isEqualTo(AssetSeqState.JUMP_TOO_FAR);
+        assertThat(ledger.record(STREAM, EPOCH, BITS + 11, RecordKind.APPLIED, 0)).isFalse();
         assertThat(stream().getMaxSeq()).isEqualTo(10);
     }
 
@@ -490,13 +493,13 @@ class AssetOpLedgerTest {
     @Test
     void 各种损坏都判出来_每条规则单独钉住_原样带回不改写() {
         List<Broken> cases = List.of(
-                new Broken(valid().clearSeenBits().addAllSeenBits(Collections.nCopies(15, 0L)), "seen_bits 数量=15"),
-                new Broken(valid().addAppliedBits(0), "applied_bits 数量=17"),
+                new Broken(valid().clearSeenBits().addAllSeenBits(Collections.nCopies(WORDS - 1, 0L)), "seen_bits 数量=3"),
+                new Broken(valid().addAppliedBits(0), "applied_bits 数量=5"),
                 new Broken(valid().setAppliedBits(1, 1), "applied 不是 seen 的子集"),
                 new Broken(valid().setStream(0), "不是合法流"),
                 new Broken(valid().setStream(99), "不是合法流"),
                 new Broken(valid().setStreamEpoch(0), "stream_epoch = 0"),
-                new Broken(raw(EPOCH, MAX - 1000, MAX - 1000), "watermark 接近溢出"),
+                new Broken(raw(EPOCH, MAX - BITS + 1, MAX - BITS + 1), "watermark 接近溢出"),
                 new Broken(raw(EPOCH, 100, 99), "max_seq=99 < watermark=100"),
                 new Broken(valid().addRejections(rejection(BITS + 1)), "rejections 越窗"),
                 new Broken(raw(EPOCH, 10, 20).addRejections(rejection(5)), "rejections 越窗"),
@@ -564,8 +567,8 @@ class AssetOpLedgerTest {
 
     @Test
     void 未决seq永远在窗口内_已记账的结局永远不变() {
-        int maxPending = 16;
-        long maxSpan = 512;
+        int maxPending = AssetLedgerRules.MAX_PENDING;
+        long maxSpan = AssetLedgerRules.MAX_SPAN;
         SplittableRandom rng = new SplittableRandom(20260917);
         long nextSeq = 1;
         TreeMap<Long, Boolean> pending = new TreeMap<>();

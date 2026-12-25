@@ -50,6 +50,8 @@ COPY --from=layers /x/out/application/ ./
 # OOM 直接退出不带病运行。用 JDK_JAVA_OPTIONS 而不是 JAVA_TOOL_OPTIONS：只作用于 java 启动器，不污染 jcmd 等工具。
 # compose / K8s 用同名环境变量整串替换
 ENV JDK_JAVA_OPTIONS="-XX:MaxRAMPercentage=60 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"
+# 容器里一行一条 JSON，供采集解析（game-discovery 的 ServiceLauncher.LOGGING）；设成空就是本机那样的文本
+ENV GAME_LOG_FORMAT=logstash
 # 版本戳 ARG 放在运行阶段末尾，只让下面几层随提交失效。created 取提交时间（git log -1 --format=%cI）而不是墙钟，
 # 同一个提交两次构建得到相同的 label
 ARG MODULE

@@ -34,7 +34,6 @@ class SceneWorldNavigationTest {
             @Override public Vec3 spawnPoint(int id) { return id == 1 ? grid.spawn() : legacy.spawnPoint(id); }
             @Override public SceneNavigation navigation(int id) { return id == 1 ? grid : SceneNavigation.NONE; }
             @Override public List<Integer> initialSkills() { return legacy.initialSkills(); }
-            @Override public boolean skillExists(int id) { return legacy.skillExists(id); }
             @Override public boolean mirrorExists(int id) { return legacy.mirrorExists(id); }
             @Override public OptionalInt dungeonSceneConfigId(int id) { return legacy.dungeonSceneConfigId(id); }
         };

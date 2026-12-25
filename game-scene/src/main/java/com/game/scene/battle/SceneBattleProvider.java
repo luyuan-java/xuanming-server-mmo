@@ -9,13 +9,19 @@ import com.game.proto.BattleConfirmedEvent;
 import com.game.api.battle.LegacyBattleSettlementCodec;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.CancelBattlePrepareRequest;
+import com.game.proto.CaptureGarrisonSnapshotRequest;
+import com.game.proto.CaptureGarrisonSnapshotResponse;
+import com.game.proto.CheckJianghuDuelEligibilityRequest;
+import com.game.proto.CheckJianghuDuelEligibilityResponse;
 import com.game.proto.PrepareBattleRequest;
 import com.game.proto.PrepareBattleResponse;
+import com.game.proto.TipInfoMessage;
 import com.game.scene.metrics.SceneBattleMetrics;
 import com.game.scene.metrics.SceneBattleMetrics.RpcMethod;
 import com.game.scene.metrics.SceneBattleMetrics.RpcResult;
 import com.game.table.CommonErrorTip;
 import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.MessageLite;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -33,7 +39,7 @@ import org.slf4j.LoggerFactory;
  * <ol>
  *   <li>在途名额（{@code game.scene.battle-rpc-max-inflight}，与资产通道各自独立）：超出回 OVERLOADED（保证没进逻辑线程、零副作用）；</li>
  *   <li>实例核对：{@code target_instance_id} 与本进程不符 → NOT_HERE，不进逻辑线程（等价基线 Kafka 的 target_instance_id 过滤）；</li>
- *   <li>解析 body：失败时备战回 HANDLED + {@code {1005}}，结算回 HANDLED + DISCARDED，其余 HANDLED，都打 ERROR；</li>
+ *   <li>解析 body：失败时备战、守旗阵抓拍与江湖战书资格复核回 HANDLED + {@code {1005}}，结算回 HANDLED + DISCARDED，其余 HANDLED，都打 ERROR；</li>
  *   <li>投递逻辑线程（{@link PlayerBattleService}）：被拒 = 逻辑线程已停 → future 异常完成（调用方按传输失败处理）。</li>
  * </ol>
  * 应答在回写线程池（{@code scene-asset-reply}，与资产通道共用）上完成，Dubbo 的序列化不占逻辑线程。线程安全。
@@ -86,9 +92,39 @@ public final class SceneBattleProvider implements SceneBattleService {
             } catch (InvalidProtocolBufferException e) {
                 log.error("备战请求体解析失败 player={}", Long.toUnsignedString(body.getPlayerId()));
                 return CompletableFuture.completedFuture(handled(PrepareBattleResponse.newBuilder()
-                        .setErrorMessage(com.game.proto.TipInfoMessage.newBuilder().setId(INVALID_PARAMETER)).build()));
+                        .setErrorMessage(TipInfoMessage.newBuilder().setId(INVALID_PARAMETER)).build()));
             }
             return onLogic(() -> svc.prepare(request).thenApply(SceneBattleProvider::handled));
+        });
+    }
+
+    @Override
+    public CompletableFuture<SceneBattleReply> captureGarrisonSnapshot(SceneBattleCall call) {
+        return submit(RpcMethod.GARRISON_SNAPSHOT, call, (svc, body) -> {
+            CaptureGarrisonSnapshotRequest request;
+            try {
+                request = CaptureGarrisonSnapshotRequest.parseFrom(body.getBody());
+            } catch (InvalidProtocolBufferException e) {
+                log.error("malformed garrison snapshot request body player={}", Long.toUnsignedString(body.getPlayerId()));
+                return CompletableFuture.completedFuture(handled(CaptureGarrisonSnapshotResponse.newBuilder()
+                        .setErrorMessage(TipInfoMessage.newBuilder().setId(INVALID_PARAMETER)).build()));
+            }
+            return onLogic(() -> CompletableFuture.completedFuture(handled(svc.captureGarrisonSnapshot(request))));
+        });
+    }
+
+    @Override
+    public CompletableFuture<SceneBattleReply> checkJianghuDuelEligibility(SceneBattleCall call) {
+        return submit(RpcMethod.DUEL_ELIGIBILITY, call, (svc, body) -> {
+            CheckJianghuDuelEligibilityRequest request;
+            try {
+                request = CheckJianghuDuelEligibilityRequest.parseFrom(body.getBody());
+            } catch (InvalidProtocolBufferException e) {
+                log.error("jianghu duel eligibility request is malformed payer={}", Long.toUnsignedString(body.getPlayerId()));
+                return CompletableFuture.completedFuture(handled(CheckJianghuDuelEligibilityResponse.newBuilder()
+                        .setErrorMessage(TipInfoMessage.newBuilder().setId(INVALID_PARAMETER)).build()));
+            }
+            return onLogic(() -> CompletableFuture.completedFuture(handled(svc.checkJianghuDuelEligibility(request))));
         });
     }
 
@@ -238,7 +274,7 @@ public final class SceneBattleProvider implements SceneBattleService {
         };
     }
 
-    private static SceneBattleReply handled(PrepareBattleResponse response) {
+    private static SceneBattleReply handled(MessageLite response) {
         return SceneBattleReply.newBuilder().setStatus(SceneBattleStatus.SCENE_BATTLE_HANDLED).setBody(response.toByteString()).build();
     }
 

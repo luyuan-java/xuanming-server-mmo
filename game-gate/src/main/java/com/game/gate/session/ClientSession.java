@@ -49,12 +49,17 @@ public final class ClientSession {
     long ticketPlayerId;
     /** 同上，票据里的目标 zone（{@code GateTokenPayload.target_zone_id} → {@code SessionContext.ticket_target_zone_id}）。 */
     int ticketTargetZoneId;
+    /** 公网来源地址与设备摘要（{@link ClientOrigin}）：验票通过时各算一次，随会话上下文交给业务服务做风控比对；看不到、没报时为空。 */
+    String sourceAddress = "";
+    String deviceDigest = "";
     /**
-     * 已重定向（REDIRECTED，批次 5.4）：已给客户端推过 124 {@code RedirectToGateNotify}，请它改连别的 zone 的 gate。
+     * 已重定向（REDIRECTED，批次 5.4）：已给客户端推过 124 {@code RedirectToGateNotify}，请它改连别的 gate（别的 zone 的，或本 gate
+     * 排空时同 zone 的）。
      * 推 124 时还在排队的请求先逐条回带请求 id 的信封 1003（写在 124 之前，{@code ClientDispatcher.failQueuedOnRedirect}）；
      * 此后到达的请求不转发，合法消息号一律回带请求 id 的信封 1003（{@code ClientDispatcher.onRequest}，2026-11-11 起，原为静默丢弃），
      * 再次握手静默丢弃；此前转出、此后才回来的 login / 后端应答照常下发，但其中的会话指令一律忽略；
-     * 没有场景绑定（推 124 之前已解绑或本就没有）。会话一直停在这个状态，直到客户端自己断开或收口时限到点由 gate 关闭。
+     * 跨 zone 的两种没有场景绑定（推 124 之前已解绑或本就没有）；排空迁移的<b>还绑着场景</b>，断开时照常发 PlayerLeave，
+     * 玩家进断线保留，等新连接接回。会话一直停在这个状态，直到客户端自己断开或收口时限到点由 gate 关闭。
      */
     boolean redirected;
     /** 已决定关闭（握手被拒、CloseSession 指令、超限）：不再处理任何上行。 */
@@ -152,10 +157,25 @@ public final class ClientSession {
     private ScheduledFuture<?> playDeadlineTask;
     /** 周期向 login 续租的定时器（刷新设备与 NPPA 会话账本租约；断线、重定向或解绑时撤销）。 */
     private ScheduledFuture<?> sessionRenewTask;
-    /** 场景 lane 暂存与重投状态机（换场景节点期间按序暂存白名单请求并标记旧场景路由）。 */
+    /**
+     * 替客户端等角色归属的一次进游戏（login 的 {@code EnterGameWaiting}）；null = 没有在等。客户端早已收到受理应答，
+     * gate 隔一会儿把同一个请求重发给 login；有了结果、断线，或客户端又发了登录域请求时清空。
+     */
+    EnterWait enterWait;
+    private ScheduledFuture<?> enterResendTask;
+    /**
+     * 所在的场景实例：login 的 EnterScene 指令、跨节点换图的改绑指令、scene 推的 79 都会更新它；0 = 不在场景里，或换图请求已成功、
+     * 新场景的 79 还没到。只用来认出「这条消息是在上一个场景里收的」（{@link SceneRequestLane.RouteKey}）。
+     */
+    long sceneId;
+    /** 发往 scene 的请求队列（单飞、稍后重投、旧路由标记）。 */
     final SceneRequestLane sceneLane = new SceneRequestLane();
-    /** 最近一次发 EnterGame 的时刻（Unix 毫秒，0 = 未发过；排空迁移要求选角态 5 分钟安静）。 */
-    long lastEnterGameAtMs;
+    private ScheduledFuture<?> sceneLaneWake;
+    private long sceneLaneWakeAtMs;
+    /** 排空迁移（{@link GateDrainMigrator}）：正在替这个会话向 login 要票。 */
+    boolean migrationInFlight;
+    /** 排空迁移：上次没迁成，最早什么时候再试（单调时钟毫秒，0 = 没失败过）。 */
+    long migrationRetryAtMs;
 
     ClientSession(int sessionId, Channel channel, String clientIp) {
         this(sessionId, channel, clientIp, 0L, null);
@@ -229,8 +249,15 @@ public final class ClientSession {
         return true;
     }
 
-    /** 发完这条再关（给客户端一个收到原因的窗口，同时挂 100ms 强关兜底防零窗口拖住连接）。 */
+    /**
+     * 发完这条再关（给客户端一个收到原因的窗口，同时挂 100ms 强关兜底防零窗口拖住连接）。已重定向的会话不发、直接关：
+     * 客户端正在换连接，它在新 gate 上重新登录会顶掉这一条，这时再弹「账号在别处登录」是误导。
+     */
     void sendThenClose(Message message) {
+        if (redirected) {
+            close();
+            return;
+        }
         channel.writeAndFlush(message).addListener(ChannelFutureListener.CLOSE);
         if (channel.isActive()) {
             try {
@@ -246,6 +273,26 @@ public final class ClientSession {
 
     void close() {
         channel.close();
+    }
+
+    /** 记下这次进游戏在等，并挂重发定时器（在本连接的 EventLoop 上到点执行）。EventLoop 已关闭（进程退出中）时不挂：连接会随之关闭。 */
+    void waitToEnter(EnterWait wait, long delayNanos, Runnable resend) {
+        cancelEnterWait();
+        enterWait = wait;
+        try {
+            enterResendTask = channel.eventLoop().schedule(resend, delayNanos, TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException e) {
+            log.debug("session event loop is shut down, enter game will not be resent session={}",
+                    Integer.toUnsignedString(sessionId));
+        }
+    }
+
+    void cancelEnterWait() {
+        enterWait = null;
+        if (enterResendTask != null) {
+            enterResendTask.cancel(false);
+            enterResendTask = null;
+        }
     }
 
     void scheduleHandshakeTimeout(Duration timeout, Runnable onTimeout) {
@@ -334,6 +381,36 @@ public final class ClientSession {
         }
     }
 
+    /**
+     * 让场景车道最晚在 {@code dueAtMs} 醒一次（等重投到点、在途等满）。已挂着不晚于它的就不动，醒来再看下一次——
+     * 不为每条请求建一个又撤一个定时器。EventLoop 已关闭（进程退出中）时不挂：连接会随之关闭。
+     */
+    void wakeSceneLaneBy(long dueAtMs, long nowMs, Runnable onDue) {
+        if (sceneLaneWake != null) {
+            if (sceneLaneWakeAtMs <= dueAtMs) {
+                return;
+            }
+            cancelSceneLaneWake();
+        }
+        try {
+            sceneLaneWake = channel.eventLoop().schedule(() -> {
+                sceneLaneWake = null;
+                onDue.run();
+            }, Math.max(1L, dueAtMs - nowMs), TimeUnit.MILLISECONDS);
+            sceneLaneWakeAtMs = dueAtMs;
+        } catch (RejectedExecutionException e) {
+            log.debug("session event loop is shut down, scene lane will not wake session={}",
+                    Integer.toUnsignedString(sessionId));
+        }
+    }
+
+    void cancelSceneLaneWake() {
+        if (sceneLaneWake != null) {
+            sceneLaneWake.cancel(false);
+            sceneLaneWake = null;
+        }
+    }
+
     /** 挂未成年人防沉迷可玩截止定时器（在本连接的 EventLoop 上到点踢线）。 */
     void schedulePlayDeadline(long delayMs, Runnable onExpired) {
         cancelPlayDeadline();
@@ -379,6 +456,16 @@ public final class ClientSession {
 
     /** 一条已通过入口校验、等待按序处理的上行请求。 */
     record PendingRequest(MessageRoute route, ClientRequest request) {
+    }
+
+    /**
+     * 替客户端等角色归属的一次进游戏（{@link #enterWait}）。
+     *
+     * @param request        客户端发来的原请求，重发时原样带上
+     * @param heldOwnerEpoch 正在等的那个持有者（{@code SessionContext.waited_owner_epoch}）
+     * @param giveUpAtNanos  最多等到什么时候（单调时钟），第一次收到指令时定下，之后不再往后推
+     */
+    record EnterWait(ClientRequest request, long heldOwnerEpoch, long giveUpAtNanos) {
     }
 
     /**

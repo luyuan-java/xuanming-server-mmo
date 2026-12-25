@@ -23,7 +23,7 @@ import org.slf4j.LoggerFactory;
  *   <li>读 {@code game:location:{pid}}（{@link PlayerLocationDirectory#findHolderAsync}）出错 → {@link Failure}（故障：调用方按 Retry 处理并告警，
  *       <b>不</b>算「没人持有」——把数据面事故藏成不在线，资产操作会静悄悄地永远不落地，{@code locator.go:145-146}）；</li>
  *   <li>键不存在 / {@code s=x} 登出墓碑 / {@code s=l} 重连租约 → {@link NoHolder}（NOT_ONLINE / LOGGED_OUT / LEASE）：调用方本地合成 NOT_HERE。
- *       Java 断线即最终写回并释放归属，租约期间没有任何节点持有该玩家（E14，基线租约内实体还在、可以应用）；</li>
+ *       断线保留的 25 秒里记录仍是 {@code o}、实体还在，照常投递；重连租约是到点写回并释放归属之后才写的，那时没有任何节点持有该玩家（E14）；</li>
  *   <li>值损坏 / 与键不符 / 状态值不认识 → {@link Failure}；位置记录没写 zone（不可能来自正常写者）→ {@link Failure}；
  *       没写节点号 → {@link NoHolder}(NODE_UNKNOWN)（基线「node_id 为空、无 epoch」同样归到不知道发给谁）；</li>
  *   <li>节点目录（zone = 记录里的 zone_id）读失败或条目损坏 → {@link Failure}；没有这个节点号 → NODE_UNKNOWN；

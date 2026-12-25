@@ -1,6 +1,7 @@
 package com.game.match.report;
 
 import com.game.common.token.NetworkProbes;
+import com.game.match.support.PurgeBatch;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleReplayEnvelope;
@@ -53,15 +54,21 @@ public final class BattleReportStore {
     public static final String DROP_NOT_REQUESTED = "not_requested";
 
     private final DataSource dataSource;
-    private final java.util.function.LongPredicate publicReplayAllowed;
+    /** 这一场的回放是不是对所有人公开。读不到抛异常，不许当成不公开。 */
+    @FunctionalInterface
+    public interface PublicReplays {
+        boolean allowed(long battleId) throws SQLException;
+    }
+
+    private final PublicReplays publicReplays;
 
     public BattleReportStore(DataSource dataSource) {
         this(dataSource, battleId -> false);
     }
 
-    public BattleReportStore(DataSource dataSource, java.util.function.LongPredicate publicReplayAllowed) {
+    public BattleReportStore(DataSource dataSource, PublicReplays publicReplays) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
-        this.publicReplayAllowed = publicReplayAllowed == null ? battleId -> false : publicReplayAllowed;
+        this.publicReplays = Objects.requireNonNull(publicReplays, "publicReplays");
     }
 
     /** 校验回放外壳，合格返回空串；null 由调用方按「未录制」处理。 */
@@ -226,7 +233,7 @@ public final class BattleReportStore {
                 auth.setObject(1, PbMysql.uint64(playerId));
                 auth.setObject(2, PbMysql.uint64(battleId));
                 try (ResultSet rs = auth.executeQuery()) {
-                    if (!rs.next() && !publicReplayAllowed.test(battleId)) {
+                    if (!rs.next() && !publicReplays.allowed(battleId)) {
                         return Optional.empty();
                     }
                 }
@@ -248,37 +255,26 @@ public final class BattleReportStore {
         }
     }
 
-    /** 删角收尾：删除已删除角色的全部战报列表行并同步减正文引用计数。 */
-    public static int purgePlayerReports(Connection c, long playerId) throws SQLException {
-        Map<Long, Integer> released = new TreeMap<>(Long::compareUnsigned);
-        List<long[]> rows = new ArrayList<>();
+    /**
+     * 删角收尾：删他的一批战报列表行，同一事务给正文减引用数；删过就回 true。每行三条语句：删列表行、正文减引用、减到 0 删正文。
+     * 删过就要先提交：正文按 battle_id 升序加锁，约战帖和残局随后也要减引用，放在同一个事务里升序就断了。
+     */
+    public static boolean purgePlayerReports(Connection c, long playerId) throws SQLException {
+        List<long[]> victims = new ArrayList<>();
         try (PreparedStatement ps = c.prepareStatement(
-                "SELECT created_ms,battle_id FROM match_player_battle_report WHERE player_id=?")) {
+                "SELECT created_ms,battle_id FROM match_player_battle_report WHERE player_id=? ORDER BY created_ms,battle_id LIMIT ?")) {
             ps.setObject(1, PbMysql.uint64(playerId));
+            ps.setInt(2, PurgeBatch.STATEMENTS / 3);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    rows.add(new long[]{Long.parseUnsignedLong(rs.getString(1)), Long.parseUnsignedLong(rs.getString(2))});
+                    victims.add(new long[]{Long.parseUnsignedLong(rs.getString(1)), Long.parseUnsignedLong(rs.getString(2))});
                 }
             }
         }
-        int deleted = 0;
-        for (long[] row : rows) {
-            try (PreparedStatement del = c.prepareStatement(
-                    "DELETE FROM match_player_battle_report WHERE player_id=? AND created_ms=? AND battle_id=?")) {
-                del.setObject(1, PbMysql.uint64(playerId));
-                del.setObject(2, PbMysql.uint64(row[0]));
-                del.setObject(3, PbMysql.uint64(row[1]));
-                if (del.executeUpdate() == 1) {
-                    released.merge(row[1], 1, Integer::sum);
-                    deleted++;
-                }
-            }
-        }
-        TrialChallengeCardStore.purgePlayerCards(c, playerId, released);
-        com.game.match.puzzle.TacticalPuzzleStore.purgePlayerPuzzles(c, playerId, released);
-        com.game.match.ranked.RankedStore.purgePlayerRankedData(c, playerId);
+        Map<Long, Integer> released = new TreeMap<>(Long::compareUnsigned);
+        deleteListRows(c, playerId, victims, released);
         releaseBodies(c, released);
-        return deleted;
+        return !victims.isEmpty();
     }
 
     private static int evictPlayerExcess(Connection c, long playerId, Map<Long, Integer> released) throws SQLException {
@@ -294,20 +290,25 @@ public final class BattleReportStore {
                 }
             }
         }
-        int evicted = 0;
-        for (long[] v : victims) {
-            try (PreparedStatement del = c.prepareStatement(
-                    "DELETE FROM match_player_battle_report WHERE player_id=? AND created_ms=? AND battle_id=?")) {
+        return deleteListRows(c, playerId, victims, released);
+    }
+
+    /** 删他的几行列表（{@code [created_ms, battle_id]}）；只按真正删掉的行记引用，同一行被并发删到 0 行时不多减。 */
+    private static int deleteListRows(Connection c, long playerId, List<long[]> rows, Map<Long, Integer> released) throws SQLException {
+        int deleted = 0;
+        try (PreparedStatement del = c.prepareStatement(
+                "DELETE FROM match_player_battle_report WHERE player_id=? AND created_ms=? AND battle_id=?")) {
+            for (long[] row : rows) {
                 del.setObject(1, PbMysql.uint64(playerId));
-                del.setObject(2, PbMysql.uint64(v[0]));
-                del.setObject(3, PbMysql.uint64(v[1]));
+                del.setObject(2, PbMysql.uint64(row[0]));
+                del.setObject(3, PbMysql.uint64(row[1]));
                 if (del.executeUpdate() == 1) {
-                    released.merge(v[1], 1, Integer::sum);
-                    evicted++;
+                    released.merge(row[1], 1, Integer::sum);
+                    deleted++;
                 }
             }
         }
-        return evicted;
+        return deleted;
     }
 
     public static void releaseBodies(Connection c, Map<Long, Integer> released) throws SQLException {

@@ -27,7 +27,6 @@ import com.google.protobuf.Message;
 import io.micrometer.core.instrument.Timer;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -250,12 +249,12 @@ public final class TradeDispatcher {
         }
         long me = call.hasSession() ? call.getSession().getPlayerId() : 0;
         if (me == 0) {
-            log.error("[trade] 会话没有绑定玩家（未进游戏）method={} {}", route.method(), describe(call.getSession()));
+            log.error("[trade] the session has no player bound (not in game) method={} {}", route.method(), describe(call.getSession()));
             metrics.requestCompleted(sample, route.method(), RequestResult.UNAUTHENTICATED);
             return CompletableFuture.completedFuture(envelope(TradeTips.SERVICE_UNAVAILABLE));
         }
         if (route.kind() == Kind.FORBIDDEN) {
-            log.warn("[trade] 客户端上行了内部方法 {}.{}（message_id={}）{}", TradeMethods.ADMIN_SERVICE, route.method(),
+            log.warn("[trade] client sent the internal method {}.{} message_id={} {}", TradeMethods.ADMIN_SERVICE, route.method(),
                     call.getMessageId(), describe(call.getSession()));
             metrics.requestCompleted(sample, route.method(), RequestResult.FORBIDDEN);
             return CompletableFuture.completedFuture(envelope(TradeTips.SERVICE_UNAVAILABLE));
@@ -272,7 +271,7 @@ public final class TradeDispatcher {
                 }
             });
         } catch (RejectedExecutionException e) {
-            log.warn("[trade] 工作队列已满，拒绝请求 method={} {}", route.method(), describe(session));
+            log.warn("[trade] worker queue is full, request refused method={} {}", route.method(), describe(session));
             metrics.requestCompleted(sample, route.method(), RequestResult.OVERLOADED);
             reply.complete(route.inBand(request, TradeTip.OVERLOADED));
         }
@@ -283,7 +282,7 @@ public final class TradeDispatcher {
     private ClientReply handle(Route route, long me, Message request, Deadline deadline, Timer.Sample sample,
                                SessionContext session) {
         if (deadline.expired()) {
-            log.warn("[trade] 请求在工作队列里等过了预算 method={} {}", route.method(), describe(session));
+            log.warn("[trade] request spent its whole budget in the worker queue method={} {}", route.method(), describe(session));
             metrics.requestCompleted(sample, route.method(), RequestResult.OVERLOADED);
             return route.inBand(request, TradeTip.OVERLOADED);
         }
@@ -291,12 +290,12 @@ public final class TradeDispatcher {
         if (check != null && requiresPrivateOwnerCheck(route.method(), request)) {
             try {
                 if (session == null || !check.isCurrentOwner(me, session.getAccount(), session.getOwnerRevision())) {
-                    log.warn("[trade] 私有只读接口角色归属已失效 method={} {}", route.method(), describe(session));
+                    log.warn("[trade] private read refused, the session no longer owns the role method={} {}", route.method(), describe(session));
                     metrics.requestCompleted(sample, route.method(), RequestResult.UNAUTHENTICATED);
                     return envelope(TradeTips.SERVICE_UNAVAILABLE);
                 }
             } catch (java.sql.SQLException e) {
-                log.error("[trade] 私有只读接口归属查询失败 method={} {}", route.method(), describe(session), e);
+                log.error("[trade] private read could not check role ownership method={} {}", route.method(), describe(session), e);
                 metrics.requestCompleted(sample, route.method(), RequestResult.INTERNAL_ERROR);
                 return route.inBand(request, TradeTip.INTERNAL_ERROR);
             }
@@ -309,10 +308,10 @@ public final class TradeDispatcher {
                 ? commerce.handle(route.method(), session, request, contractOf(TradeMethods.SERVICE, route.method()).responsePrototype(), deadline)
                 : route.handler().handle(me, request, deadline);
             if (response == null) {
-                throw new IllegalStateException("处理器返回了空应答");
+                throw new IllegalStateException("the handler returned no response");
             }
         } catch (RuntimeException e) {
-            log.error("[trade] {} 处理失败（回 in-band 1003）{}", route.method(), describe(session), e);
+            log.error("[trade] {} failed, answering in-band 1003 {}", route.method(), describe(session), e);
             metrics.requestCompleted(sample, route.method(), RequestResult.INTERNAL_ERROR);
             return route.inBand(request, TradeTip.INTERNAL_ERROR);
         }
@@ -337,7 +336,7 @@ public final class TradeDispatcher {
         try {
             return route.requestPrototype().getParserForType().parseFrom(call.getBody());
         } catch (InvalidProtocolBufferException e) {
-            log.warn("[trade] 请求体解析失败 method={} {}: {}", route.method(), describe(call.getSession()), e.getMessage());
+            log.warn("[trade] request body does not parse method={} {}: {}", route.method(), describe(call.getSession()), e.getMessage());
             return null;
         }
     }
@@ -345,8 +344,8 @@ public final class TradeDispatcher {
     private ClientReply unsupported(ClientCall call) {
         Optional<MessageMethod> known = registry.byId(call.getMessageId());
         int tip = known.isPresent() ? TradeTips.FEATURE_UNAVAILABLE : TradeTips.MESSAGE_ID_NOT_FOUND;
-        log.warn("[trade] 不处理的消息号 message_id={} 方法={} {}", call.getMessageId(),
-                known.map(MessageMethod::key).orElse("<未知>"), describe(call.getSession()));
+        log.warn("[trade] message id is not served here message_id={} method={} {}", call.getMessageId(),
+                known.map(MessageMethod::key).orElse("<unknown>"), describe(call.getSession()));
         return envelope(tip);
     }
 
@@ -358,12 +357,5 @@ public final class TradeDispatcher {
     static String describe(SessionContext session) {
         return "gate=" + session.getGateNodeId() + " session=" + session.getSessionId()
                 + " player=" + Long.toUnsignedString(session.getPlayerId());
-    }
-
-    /** 测试用：登记的方法名集合。 */
-    Set<String> routedMethods() {
-        Set<String> out = new HashSet<>();
-        routes.values().forEach(r -> out.add(r.method()));
-        return out;
     }
 }

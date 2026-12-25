@@ -5,7 +5,6 @@ import com.game.proto.TournamentLeylineElement;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 
@@ -37,11 +36,8 @@ public final class TournamentRules {
     public record NormalizedName(String display, String norm) {
     }
 
-    public record StandingEntry(long squadId, int qualifierPoints, int qualifierWins,
-                                int qualifierDraws, long registeredMs) {
-    }
-
-    public record KnockoutTieMetrics(long squadId, int seedRank, int survivingUnits, long remainingHpSum) {
+    /** @param remainingHpBpsSum 每名存活单位剩余血量万分比之和（0..10000×N） */
+    public record KnockoutTieMetrics(long squadId, int seedRank, int survivingUnits, long remainingHpBpsSum) {
     }
 
     /** 校验并归一化战队名：去首尾空白、2..12 Unicode 字符、禁控制字符，归一化键为全小写去空白。 */
@@ -111,21 +107,39 @@ public final class TournamentRules {
         };
     }
 
-    /** 确定性海选排名比较器：积分降序 -> 胜场降序 -> 平局降序 -> 锁定时间升序 -> 队 ID 升序。 */
-    public static final Comparator<StandingEntry> STANDING_ORDER = Comparator
-            .comparingInt(StandingEntry::qualifierPoints).reversed()
-            .thenComparing(Comparator.comparingInt(StandingEntry::qualifierWins).reversed())
-            .thenComparing(Comparator.comparingInt(StandingEntry::qualifierDraws).reversed())
-            .thenComparingLong(StandingEntry::registeredMs)
-            .thenComparing((a, b) -> Long.compareUnsigned(a.squadId(), b.squadId()));
+    /** 键里报名（命中）时刻占低 40 位，约 34 年。 */
+    private static final long KEY_OFFSET_MAX = (1L << 40) - 1;
+
+    private static long keyOffset(long ms, long registrationStartMs) {
+        return ms > registrationStartMs ? Math.min(ms - registrationStartMs, KEY_OFFSET_MAX) : 0L;
+    }
+
+    /**
+     * 海选名次序的升序键（无符号比较）：积分降序 → 胜场降序 → 平局降序 → 报名时刻升序；同键再按战队号升序。存在战队行上、
+     * 建索引 {@code (season_id,state,standings_key,squad_id)}，积分榜翻页、排对阵树与定名次都顺着索引读。各占 8 位，
+     * 超过 255 按 255 算（加载配表时已校验打满场次也到不了，见 {@link TournamentTables}）。
+     */
+    public static long standingsKey(int points, int wins, int draws, long registeredMs, long registrationStartMs) {
+        return (long) (255 - Math.min(points, 255)) << 56
+                | (long) (255 - Math.min(wins, 255)) << 48
+                | (long) (255 - Math.min(draws, 255)) << 40
+                | keyOffset(registeredMs, registrationStartMs);
+    }
+
+    /** 神机问道榜的升序键（无符号比较）：命中积分降序 → 命中场次降序 → 最后一次命中的对局落定时刻升序；同键再按玩家号升序。 */
+    public static long predictionBoardKey(int points, int hits, long lastHitMs, long registrationStartMs) {
+        return (long) (0xFFFF - Math.min(points, 0xFFFF)) << 48
+                | (long) (0xFF - Math.min(hits, 0xFF)) << 40
+                | keyOffset(lastHitMs, registrationStartMs);
+    }
 
     /** 淘汰赛打满回合判平时四级确定性决胜：返回 0 表示 A 方晋级，1 表示 B 方晋级。 */
     public static int resolveKnockoutDrawWinner(KnockoutTieMetrics a, KnockoutTieMetrics b) {
         if (a.survivingUnits() != b.survivingUnits()) {
             return a.survivingUnits() > b.survivingUnits() ? 0 : 1;
         }
-        if (a.remainingHpSum() != b.remainingHpSum()) {
-            return Long.compareUnsigned(a.remainingHpSum(), b.remainingHpSum()) > 0 ? 0 : 1;
+        if (a.remainingHpBpsSum() != b.remainingHpBpsSum()) {
+            return Long.compareUnsigned(a.remainingHpBpsSum(), b.remainingHpBpsSum()) > 0 ? 0 : 1;
         }
         if (a.seedRank() != b.seedRank() && a.seedRank() > 0 && b.seedRank() > 0) {
             return a.seedRank() < b.seedRank() ? 0 : 1;
@@ -144,6 +158,11 @@ public final class TournamentRules {
             remaining /= 2;
         }
         return remaining / 2 + 1;
+    }
+
+    /** 没进淘汰赛的已报名战队的最终名次：按海选种子顺位。全季不足 2 支队（bracketSize = 0）不排名次，孤队只按完赛场次拿参与保底。 */
+    public static int finalRankWithoutKnockout(int bracketSize, int seed) {
+        return bracketSize == 0 || seed < 1 ? 0 : seed;
     }
 
     public static byte[] encodeLineup(List<Long> ids) {
@@ -277,22 +296,22 @@ public final class TournamentRules {
         return bits;
     }
 
-    public record HighlightClass(int tag, String label, int priority) {
+    public record HighlightClass(int tag, int priority) {
     }
 
-    /** V4 模块 I：为已完赛的公开淘汰赛判定名局录标签与确定性排序优先级（0 最高，与 Go ClassifyHighlightTag 同源）。 */
+    /** V4 模块 I：名局录标签（取值即 TournamentHighlightTag，文字由客户端查本地化表）与确定性排序优先级（0 最高）。 */
     public static HighlightClass classifyHighlightTag(
             boolean isThirdPlace, int roundIndex, int maxRound, int bestOf, int winsA, int winsB) {
         if (!isThirdPlace && maxRound > 0 && roundIndex >= maxRound) {
-            return new HighlightClass(1, "总决赛巅峰局", 0);
+            return new HighlightClass(1, 0);
         }
         if (bestOf >= 3 && winsA + winsB >= 3) {
-            return new HighlightClass(2, "决胜三局激战", 1);
+            return new HighlightClass(2, 1);
         }
         if (isThirdPlace) {
-            return new HighlightClass(3, "季军争夺战", 2);
+            return new HighlightClass(3, 2);
         }
-        return new HighlightClass(4, "高光问鼎局", 3);
+        return new HighlightClass(4, 3);
     }
 
     public static String encodeLeylineSequence(List<TournamentLeylineElement> seq) {

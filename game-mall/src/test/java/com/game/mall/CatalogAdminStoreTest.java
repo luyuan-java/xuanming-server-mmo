@@ -28,11 +28,9 @@ import java.util.function.IntFunction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.springframework.boot.autoconfigure.jdbc.DataSourceProperties;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import javax.sql.DataSource;
@@ -244,6 +242,47 @@ class CatalogAdminStoreTest {
         }
     }
 
+    @Test void 发放物是物品或货币二选一_货币只接受已知游戏币种_其余组合拒绝() {
+        try (var f = new CatalogFixture()) {
+            var store = admin(f);
+            for (int type : List.of(0, 1, 2)) {
+                var created = store.create(ACTOR, new CatalogAdminApi.Create("currency-ok-00" + type, 10 + type,
+                    grant(0, 0, type, 60), 100));
+                assertEquals(type, created.currencyType());
+                assertEquals(60, created.currencyAmount());
+                assertEquals(created, sku(store, 10 + type));
+            }
+            var refused = List.of(grant(0, 0, -1, 60), grant(0, 0, 3, 60), grant(0, 0, 99, 60), grant(0, 0, 1, 0),
+                grant(0, 0, 1, DeliveryStore.MAX_CURRENCY_GRANT + 1), grant(10, 1, 1, 60), grant(10, 1, 0, 60), grant(10, 0, 0, 0), grant(0, 0, 0, 0));
+            for (int i = 0; i < refused.size(); i++) {
+                var bad = new CatalogAdminApi.Create("currency-bad-00" + i, 99, refused.get(i), 10);
+                refuses(400, () -> store.create(ACTOR, bad));
+            }
+            assertEquals(3, f.count("pms_sku_stock"));
+            // 物品改成货币（充值包）是一次普通的条款更新：旧字段必须一起清零，不能留成两种都有。
+            store.create(ACTOR, new CatalogAdminApi.Create("currency-switch-001", 20, terms(100, 10, 1, "原物品"), 5));
+            var switched = store.update(ACTOR, new CatalogAdminApi.Update("currency-switch-002", 20, 1, grant(0, 0, 1, 300)));
+            assertEquals(0, switched.itemConfigId());
+            assertEquals(0, switched.countPerUnit());
+            assertEquals(300, switched.currencyAmount());
+        }
+    }
+
+    @Test void 批准记录的发起人与批准人随命令行落库_不带批准的命令两列为空() {
+        try (var f = new CatalogFixture()) {
+            var store = admin(f);
+            store.create(ACTOR, new CatalogAdminApi.Create("830000001", 1, terms(100, 10, 1, "带批准"), 5,
+                new AdminApproval("830000001", "alice", "bob", 1_700_000_000_000L)));
+            store.create(ACTOR, new CatalogAdminApi.Create("830000002", 2, terms(100, 10, 1, "系统补齐"), 5));
+            var approved = f.jdbc.queryForMap("SELECT proposer,approver FROM commerce_admin_command WHERE request_id=?", ascii("830000001"));
+            assertArrayEquals(ascii("alice"), (byte[]) approved.get("proposer"));
+            assertArrayEquals(ascii("bob"), (byte[]) approved.get("approver"));
+            var unattended = f.jdbc.queryForMap("SELECT proposer,approver FROM commerce_admin_command WHERE request_id=?", ascii("830000002"));
+            assertNull(unattended.get("proposer"));
+            assertNull(unattended.get("approver"));
+        }
+    }
+
     @Test void 坏响应日志一律返回服务不可用_不能接管重做或替换原件() throws Exception {
         try (var f = new CatalogFixture()) {
             var store = admin(f);
@@ -358,35 +397,6 @@ class CatalogAdminStoreTest {
         }
     }
 
-    @Test void H2旧V2结构执行V3后保留订单和库存_管理修订从零开始() throws Exception {
-        try (var f = new MallTestDatabase()) {
-            f.sku(1, 10);
-            var order = f.store.create("1", new MallApi.CreateOrder("migration-order-001", 1, 2, "fixture-account", "1"));
-            var frozen = f.jdbc.queryForMap("SELECT * FROM commerce_order_grant WHERE order_sn=?", order.orderId());
-            // 仅在本例随机H2库重建旧V2形状，再执行真实升级脚本；不碰其他测试或运行库。
-            f.jdbc.execute("DROP TABLE commerce_admin_command");
-            f.jdbc.execute("ALTER TABLE pms_sku_stock DROP COLUMN catalog_revision");
-            var verifier = new MallSchemaVerifier(f.source, MallTestDatabase.properties());
-            assertThrows(SQLException.class, verifier::verify);
-            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__catalog_admin.sql")).execute(f.source);
-            verifier.verify();
-            assertEquals(order, f.store.get("1", new MallApi.OwnedOrder(order.orderId(), "fixture-account", "1")));
-            assertEquals(frozen, f.jdbc.queryForMap("SELECT * FROM commerce_order_grant WHERE order_sn=?", order.orderId()));
-            assertEquals(10, f.stock(1, "stock"));
-            assertEquals(2, f.stock(1, "lock_stock"));
-            assertEquals(0L, f.jdbc.queryForObject("SELECT catalog_revision FROM pms_sku_stock WHERE id=1", Long.class).longValue());
-            assertEquals(0, f.count("commerce_admin_command"));
-            var store = new CatalogAdminStore(f.jdbc, new DataSourceTransactionManager(f.source), new ObjectMapper(), CLOCK);
-            var updated = store.update(ACTOR,
-                new CatalogAdminApi.Update("migration-update-001", 1, 0, terms(999, 20, 3, "升级后条款")));
-            assertEquals(1, updated.revision());
-            assertEquals(10, updated.stock());
-            assertEquals(2, updated.lockedStock());
-            assertEquals(order, f.store.get("1", new MallApi.OwnedOrder(order.orderId(), "fixture-account", "1")));
-            assertEquals(frozen, f.jdbc.queryForMap("SELECT * FROM commerce_order_grant WHERE order_sn=?", order.orderId()));
-        }
-    }
-
     private static MockHttpServletRequest signedMock(String path, String role, String subject, String key) {
         byte[] body = "{\"afterSkuId\":0,\"limit\":1}".getBytes(StandardCharsets.UTF_8);
         String timestamp = Long.toString(System.currentTimeMillis());
@@ -403,6 +413,10 @@ class CatalogAdminStoreTest {
 
     private static CatalogAdminStore admin(CatalogFixture f) {
         return new CatalogAdminStore(f.jdbc, f.manager, new ObjectMapper(), CLOCK);
+    }
+
+    private static CatalogAdminApi.Terms grant(int item, int count, int currencyType, long currencyAmount) {
+        return new CatalogAdminApi.Terms(200, "grant-sku", 600, "CNY", true, item, count, "发放物", currencyType, currencyAmount);
     }
 
     private static CatalogAdminApi.Terms terms(long price, int item, int count, String title) {
@@ -437,8 +451,8 @@ class CatalogAdminStoreTest {
         return Map.of(
             "sku", f.jdbc.queryForList("SELECT * FROM pms_sku_stock ORDER BY id"),
             "skuGrant", f.jdbc.queryForList("SELECT * FROM commerce_sku_grant ORDER BY sku_id"),
-            "order", f.jdbc.queryForList("SELECT id,order_sn,buyer_id,sku_id,quantity,pay_amount,currency,status,"
-                + "create_time_ms,payment_deadline_ms,payment_time_ms FROM oms_order ORDER BY id"),
+            "order", f.jdbc.queryForList("SELECT order_sn,buyer_id,sku_id,quantity,pay_amount,currency,status,"
+                + "create_time_ms,payment_deadline_ms,payment_time_ms FROM oms_order ORDER BY order_sn"),
             "item", f.jdbc.queryForList("SELECT * FROM oms_order_item ORDER BY order_sn"),
             "orderGrant", f.jdbc.queryForList("SELECT * FROM commerce_order_grant ORDER BY order_sn"));
     }

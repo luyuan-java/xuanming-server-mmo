@@ -15,7 +15,6 @@ import com.game.proto.match.WatchBattleResponse;
 import com.game.robot.client.MatchAdminClient.Rating;
 import com.game.table.CommonErrorTip;
 import com.game.table.MatchErrorTip;
-import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -26,8 +25,7 @@ import java.util.regex.Pattern;
  * 匹配各场景（battle-smoke / match-activity / match-5v5 / team 的开战段）的纯判据（match-spec §15.5）：不碰网络，输入是已解析的应答 / 推送，
  * 输出是问题描述（没问题返回 null）。判据集中在这里便于单测；场景只负责收发。
  *
- * <p><b>文案是客户端契约</b>：{@code parameters[0]} 的中文串逐字节照搬 match-spec §2.2 / §4.1 / §6.1（基线 Go 源码写死的串，<b>逗号是半角</b>）。
- * robot 是纯客户端、不依赖 game-match，只能各写一份；{@code MatchTextsTest} 读 game-match 的源码把两边钉成一样。
+ * <p>拒绝应答只带 tip 码、不带文字（{@code parameters} 为空），文字由客户端按码查本地化表。
  */
 final class BattleSmokeChecks {
 
@@ -45,19 +43,6 @@ final class BattleSmokeChecks {
     static final int TIP_CHALLENGE_NOT_TARGET = MatchErrorTip.match_error.kMatchChallengeNotTarget_VALUE;
     static final int TIP_INVALID_PARAMETER = CommonErrorTip.common_error.kInvalidParameter_VALUE;
 
-    // ---- parameters[0]（逐字节；半角逗号） ----
-    static final String TEXT_IN_BATTLE = "战斗尚未结束,无法排队";
-    static final String TEXT_ALREADY_QUEUED = "已在匹配队列中";
-    static final String TEXT_MODE_NOT_OPEN = "该匹配模式未开放";
-    static final String TEXT_TEAM_SIZE_NOT_CONFIGURED = "该副本未开放组队";
-    static final String TEXT_CHALLENGE_SELF = "不能挑战自己";
-    static final String TEXT_CHALLENGE_TARGET_OFFLINE = "对方不在线";
-    static final String TEXT_CHALLENGE_TARGET_BUSY = "对方正在战斗中";
-    static final String TEXT_CHALLENGE_SELF_BUSY = "战斗尚未结束,无法发起切磋";
-    static final String TEXT_CHALLENGE_PENDING = "对方已有待处理的切磋邀请";
-    static final String TEXT_CHALLENGE_EXPIRED = "切磋邀请已过期";
-    static final String TEXT_CHALLENGE_NOT_TARGET = "该邀请不是发给你的";
-    static final String TEXT_BATTLE_GONE = "该战斗不存在或已结束";
 
     /** 排队票号的形状（§15.5 第 3 步；服务端发的是 UUIDv4 小写带连字符）。 */
     static final Pattern QUEUE_TICKET = Pattern.compile("[0-9a-f-]{36}");
@@ -67,7 +52,7 @@ final class BattleSmokeChecks {
     static final long CHALLENGE_TTL_MS = 60_000;
     /** 核对服务端时刻的容差（robot 与切片同机，时钟一致；留给 gather 耗时与调度抖动，§15.5 第 4 步）。 */
     static final long CLOCK_SLACK_MS = 5_000;
-    /** 回合打满按平局的阈值（§5.5：缺省对所有 config 恒为 300）。 */
+    /** 没有副本的 1V1（battle_config_id = 0）的回合上限，打满按平局；与 game-match 的 {@code PlayModeCatalog} 同值。 */
     static final int RATING_DRAW_ROUND_CAP = 300;
     /** K = 32：两边赛前同分时胜负局的 |Δ| = 16.00（centi）。 */
     static final long EVEN_DELTA_CENTI = 1_600;
@@ -80,12 +65,6 @@ final class BattleSmokeChecks {
      * （对票据不自愈，spectate-spec BW1）；S12 在切磋开局之前用 153 等它过期（{@link #readyResidue}）。
      */
     static final long READY_TICKET_TTL_MS = 60_000;
-    /**
-     * 观战段 S6 用的「凑不成局」的 1V1 配置号的起点（spectate-spec §10.7 S6：900000 + runTag 低 16 位；1V1 不校验 config，
-     * 它只是队列键的一部分）。
-     */
-    static final int SOLO_QUEUE_CONFIG_BASE = 900_000;
-
     private BattleSmokeChecks() {
     }
 
@@ -119,12 +98,11 @@ final class BattleSmokeChecks {
     }
 
     /**
-     * 157 的拒绝应答：{@code error_code == error_message.id == code}、{@code parameters} 恰好一项且逐字节等于 {@code text}、
-     * {@code queue_ticket} 等于 {@code ticket}（16001 带现有票号，其余为空）。
+     * 157 的拒绝应答：{@code error_code == error_message.id == code}、不带文字、{@code queue_ticket} 等于 {@code ticket}（16001 带现有票号，其余为空）。
      *
      * @return null = 没问题
      */
-    static String joinRejectProblem(JoinQueueResponse response, int code, String text, String ticket) {
+    static String joinRejectProblem(JoinQueueResponse response, int code, String ticket) {
         List<String> problems = new ArrayList<>();
         if (response.getErrorCode() != code) {
             problems.add("error_code=" + response.getErrorCode() + "（期望 " + code + "）");
@@ -132,7 +110,7 @@ final class BattleSmokeChecks {
         if (response.getErrorMessage().getId() != response.getErrorCode()) {
             problems.add("error_message.id=" + response.getErrorMessage().getId() + " 与 error_code=" + response.getErrorCode() + " 不同值");
         }
-        String params = parametersProblem(response.getErrorMessage(), text);
+        String params = parametersProblem(response.getErrorMessage());
         if (params != null) {
             problems.add(params);
         }
@@ -143,23 +121,19 @@ final class BattleSmokeChecks {
     }
 
     /**
-     * 一条 in-band tip：id 等于 {@code code}，{@code parameters} 恰好一项且逐字节等于 {@code text}；{@code text} 为 null 时只核对 id
-     * （battle 透传的码不带文案）。
+     * 一条 in-band tip：id 等于 {@code code}，且不带文字。
      *
      * @return null = 没问题
      */
-    static String tipProblem(TipInfoMessage tip, int code, String text) {
+    static String tipProblem(TipInfoMessage tip, int code) {
         if (tip.getId() != code) {
             return "tip=" + tip.getId() + "（期望 " + code + "）" + (tip.getParametersCount() > 0 ? " parameters=" + tip.getParametersList() : "");
         }
-        return text == null ? null : parametersProblem(tip, text);
+        return parametersProblem(tip);
     }
 
-    private static String parametersProblem(TipInfoMessage tip, String text) {
-        if (tip.getParametersCount() != 1 || !tip.getParameters(0).equals(text)) {
-            return "parameters=" + tip.getParametersList() + "（期望恰好一项「" + text + "」，逐字节）";
-        }
-        return null;
+    private static String parametersProblem(TipInfoMessage tip) {
+        return tip.getParametersCount() == 0 ? null : "parameters=" + tip.getParametersList() + "（期望为空：只发码）";
     }
 
     static String describe(JoinQueueResponse response) {
@@ -421,16 +395,6 @@ final class BattleSmokeChecks {
 
     // ---------------------------------------------------------------- 观战段（spectate-spec §10.7）
 
-    /**
-     * 观战段 S6 的 1V1 配置号：{@value #SOLO_QUEUE_CONFIG_BASE} + run-tag（按 36 进制数读）的低 16 位。每轮 run-tag 不同，这条队列里只有本轮的
-     * SB 一个人，凑不成局——用来证明「观战中可以排队，而且只排队不会被清退」。
-     *
-     * @param runTag {@code [a-z0-9]{1,16}}
-     */
-    static int soloQueueConfig(String runTag) {
-        return SOLO_QUEUE_CONFIG_BASE + new BigInteger(runTag, 36).and(BigInteger.valueOf(0xFFFF)).intValueExact();
-    }
-
     /** 143 / 140 的状态里某个玩家的角色名（{@code BattleActorState.name}，来自备战快照的 {@code player_name}）；不在 actors 里为空。 */
     static Optional<String> actorName(BattleStateS2C state, long playerId) {
         for (BattleActorState actor : state.getActorsList()) {
@@ -442,7 +406,7 @@ final class BattleSmokeChecks {
     }
 
     /**
-     * 屏障期（S1 收到 177 到 S8 结束）的用时预算：战斗 X 不开自动，靠 6 s 的回合超时活着，脚本慢了它会先打完。
+     * 屏障期（S1 收到 177 到 S8 结束）的用时预算：战斗 X 不开自动，靠 25 s 的回合超时活着，脚本慢了它会先打完。
      *
      * @return null = 没超
      */
@@ -468,7 +432,7 @@ final class BattleSmokeChecks {
      * 而 163 先查票据后查锁、对票据不自愈（BW1），带着它进切磋局发 163 会回 16014 而不是 16015。所以在切磋<b>开局之前</b>用 153 把它等掉：
      * 153 是纯读，与 163 读的是同一张票，153 回 NOT_QUEUED 之后 163 一定越过票据检查。
      *
-     * <p>不在切磋局里等：切磋双方带着上一局 1V1 的结算血量进场（胜者残血、败者复活回满），不开自动的切磋局可以只有 1 回合（6 s），
+     * <p>不在切磋局里等：切磋双方带着上一局 1V1 的结算血量进场（胜者残血、败者复活回满），不开自动的切磋局可以只有 1 回合（25 s），
      * 等不起（2026-10-08 切片实测：1V1 打 29 回合、紧接着的切磋局 1 回合）。
      *
      * @param windowOpen 此刻距上一局收到 177 还不满「ready TTL + 余量」
@@ -484,14 +448,14 @@ final class BattleSmokeChecks {
     }
 
     /**
-     * S12 的后半：切磋局里（开自动之前）A 发 163(0) 的应答必须是 {@code {16015, 战斗尚未结束,无法观战}}——切磋不建票，A 只有战斗锁。
+     * S12 的后半：切磋局里（开自动之前）A 发 163(0) 的应答必须是 16015——切磋不建票，A 只有战斗锁。
      * ready 残留已经在开局之前等掉了，这里再见到 16014 就是不对（不再按过渡态重试）。
      *
      * @return null = 没问题
      */
     static String inBattleWatchProblem(WatchBattleResponse response) {
-        String problem = SpectateSteps.rejectedProblem(response, SpectateSteps.TIP_IN_BATTLE, SpectateSteps.TEXT_IN_BATTLE);
-        if (problem != null && SpectateSteps.isRejection(response, SpectateSteps.TIP_QUEUED, SpectateSteps.TEXT_QUEUED)) {
+        String problem = SpectateSteps.rejectedProblem(response, SpectateSteps.TIP_IN_BATTLE);
+        if (problem != null && SpectateSteps.isRejection(response, SpectateSteps.TIP_QUEUED)) {
             return problem + "——回的是 16014：A 还持着票。切磋不建票，开局之前也已经等到 153 → NOT_QUEUED（或那一步已经报了票据没过期），"
                     + "这里不该再见到它";
         }

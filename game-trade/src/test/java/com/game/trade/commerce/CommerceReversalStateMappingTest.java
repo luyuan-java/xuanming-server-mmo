@@ -6,15 +6,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.proto.trade.CommerceOrderView;
 import org.junit.jupiter.api.Test;
 
-/** 商城新增 REVERSAL_PENDING / REVERSED 订单状态在 game-trade 映射至 proto 12 / 13，不抛未知状态异常。 */
+/** 商城 REVERSING / REVERSED 订单状态在 game-trade 映射至 proto 12 / 13，不抛未知状态异常。 */
 class CommerceReversalStateMappingTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
-    void rmbConsignmentClient_mapsReversalPendingAndReversed() throws Exception {
+    void rmbConsignmentClient_mapsReversingAndReversed() throws Exception {
         CommerceOrderView pending = RmbConsignmentClient.order(JSON.readTree("""
-                {"orderId":"ord-1","state":"REVERSAL_PENDING","currency":"CNY","buyerId":"1001","amountMinor":500}
+                {"orderId":"ord-1","state":"REVERSING","currency":"CNY","buyerId":"1001","amountMinor":500}
                 """));
         assertThat(pending.getStateValue()).isEqualTo(12);
 

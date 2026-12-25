@@ -3,7 +3,11 @@ package com.game.login.compliance;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.api.proto.SessionContext;
+import com.game.common.RunMode;
 import com.game.common.compliance.AntiAddictionRules;
+import com.game.common.release.ReleaseTrack;
+import com.game.common.zone.MergedZoneResolver;
+import com.game.discovery.workshard.LoopLivenessMeters;
 import com.game.login.LoginAccountService;
 import com.game.login.account.AccountLogin;
 import com.game.login.auth.DevPasswordRule;
@@ -17,6 +21,7 @@ import com.game.player.store.PlayerMapper;
 import com.game.player.store.PlayerRow;
 import com.game.player.store.PlayerStore;
 import com.game.player.store.RoleDeletionPrecheck;
+import com.game.proto.common.base.AdminApproval;
 import com.game.proto.login.AccountDeletionRequest;
 import com.game.proto.login.AccountDeletionResponse;
 import com.game.proto.login.CancelAccountDeletionRequest;
@@ -174,13 +179,14 @@ class LoginComplianceTest {
         InMemoryLoginTokens tokens = new InMemoryLoginTokens();
         InMemoryLoginDevices devices = new InMemoryLoginDevices(3);
         AccountLogin accountLogin = new AccountLogin(
-                LoginAuthenticator.withDevPassword(new DevPasswordRule(SECRET, List.of("dev_")), tokens),
-                store, tokens, devices, new InFlightKeys<>(), gate, true);
+                new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("dev_")), tokens, Map.of()),
+                store, tokens, devices, new InFlightKeys<>(), gate, true, () -> MergedZoneResolver.of(Map.of()));
         AccountDeletionService deletion = new AccountDeletionService(store, tokens, null, RoleDeletionPrecheck.NONE,
                 Duration.ofHours(1), null, false, new SimpleMeterRegistry());
         LoginAccountService rpc = new LoginAccountService(accountLogin, new RefreshTokenHandler(tokens), tokens,
                 store, gate, deletion, Runnable::run);
-        LoginAdminRpcService admin = new LoginAdminRpcService(store, deletion, gate, Runnable::run);
+        LoginAdminRpcService admin = new LoginAdminRpcService(store, deletion, gate, Runnable::run,
+                new SimpleMeterRegistry(), false, RunMode.PROD);
 
         // 1. HTTP 登录：自有渠道未实名 -> 返回 real_name_required=true 且拿到 access_token
         var httpLogin = rpc.login(LoginRequest.newBuilder().setAccount("dev_u1").setPassword(SECRET).build()).join();
@@ -191,7 +197,7 @@ class LoginComplianceTest {
         // 2. TCP 登录绑定：未实名被拒 2042
         SessionContext tcp = SessionContext.newBuilder().setGateInstanceId("g1").setSessionId(11).setZoneId(1).build();
         AccountLogin.Outcome blockedTcp = accountLogin.loginOnSession(tcp,
-                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(accessToken).build());
+                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(accessToken).build(), () -> false);
         assertThat(blockedTcp.succeeded()).isFalse();
         assertThat(blockedTcp.response().getErrorMessage().getId())
                 .isEqualTo(LoginErrorTip.login_error.kLoginRealNameRequired_VALUE);
@@ -211,21 +217,22 @@ class LoginComplianceTest {
 
         // 5. TCP 登录绑定：未成年人在周五 20:30 放行并下发 playDeadlineMs
         AccountLogin.Outcome minorOk = accountLogin.loginOnSession(tcp,
-                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(afterResolve.getAccessToken()).build());
+                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(afterResolve.getAccessToken()).build(), () -> false);
         assertThat(minorOk.succeeded()).isTrue();
         assertThat(minorOk.playDeadlineMs()).isEqualTo(expectedDeadline);
 
         // 6. 拨表到 21:05 -> 未成年人不在可玩时段被拒 2048
         CLOCK_MS.set(expectedDeadline + 300_000L);
         AccountLogin.Outcome minorRejected = accountLogin.loginOnSession(tcp,
-                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(afterResolve.getAccessToken()).build());
+                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(afterResolve.getAccessToken()).build(), () -> false);
         assertThat(minorRejected.succeeded()).isFalse();
         assertThat(minorRejected.response().getErrorMessage().getId())
                 .isEqualTo(LoginErrorTip.login_error.kLoginMinorNotInPlayTime_VALUE);
 
         // 7. 客服重置实名（按 account）后，恢复未实名状态，可重绑成年人 PI
-        ResetAccountRealNameResponse reset = admin.resetAccountRealName(ResetAccountRealNameRequest.newBuilder()
-                .setAccount("dev_u1").setOperator("cs_1").setReason("wrong id").build()).join();
+        ResetAccountRealNameResponse reset = calledBy("game-gm-admin", () -> admin.resetAccountRealName(
+                ResetAccountRealNameRequest.newBuilder().setAccount("dev_u1").setOperator("cs_1").setReason("wrong id")
+                        .setApproval(approvedFor("cs_1")).build()).join());
         assertThat(reset.hasErrorMessage()).isFalse();
         assertThat(reset.getHadRealName()).isTrue();
 
@@ -240,14 +247,15 @@ class LoginComplianceTest {
                 new DevPasswordRule(SECRET, List.of("dev_")),
                 tokens,
                 Map.of("wechat", code -> "wx_good".equals(code) ? java.util.Optional.of("wx_u99") : java.util.Optional.empty()));
-        AccountLogin oauthLogin = new AccountLogin(oauthAuth, store, tokens, devices, new InFlightKeys<>(), gate, true);
+        AccountLogin oauthLogin = new AccountLogin(oauthAuth, store, tokens, devices, new InFlightKeys<>(), gate, true,
+                () -> MergedZoneResolver.of(Map.of()));
         AccountLogin.Outcome wxHttp = oauthLogin.loginWithoutSession(
                 LoginRequest.newBuilder().setAuthType("wechat").setAuthToken("wx_good").build());
         assertThat(wxHttp.succeeded()).isTrue();
         assertThat(wxHttp.response().getAntiAddiction().getRealNameRequired()).isFalse();
         SessionContext wxTcp = SessionContext.newBuilder().setGateInstanceId("g1").setSessionId(12).setZoneId(1).build();
         AccountLogin.Outcome wxBound = oauthLogin.loginOnSession(wxTcp,
-                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(wxHttp.response().getAccessToken()).build());
+                LoginRequest.newBuilder().setAuthType("access_token").setAuthToken(wxHttp.response().getAccessToken()).build(), () -> false);
         assertThat(wxBound.succeeded()).isTrue();
     }
 
@@ -257,15 +265,16 @@ class LoginComplianceTest {
         InMemoryLoginTokens tokens = new InMemoryLoginTokens();
         InMemoryLoginDevices devices = new InMemoryLoginDevices(3);
         AccountLogin accountLogin = new AccountLogin(
-                LoginAuthenticator.withDevPassword(new DevPasswordRule(SECRET, List.of("dev_")), tokens),
-                store, tokens, devices, new InFlightKeys<>(), null, true);
+                new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("dev_")), tokens, Map.of()),
+                store, tokens, devices, new InFlightKeys<>(), null, true, () -> MergedZoneResolver.of(Map.of()));
         RoleDeletionPrecheck guildLeader = (c, p, self) -> self ? List.of("guild_leader") : List.of();
         AccountDeletionService deletion = new AccountDeletionService(store, tokens,
                 (pid, epoch) -> kickedPlayers.add(pid), guildLeader, Duration.ofHours(1),
                 null, false, new SimpleMeterRegistry());
         LoginAccountService rpc = new LoginAccountService(accountLogin, new RefreshTokenHandler(tokens), tokens,
                 store, null, deletion, Runnable::run);
-        LoginAdminRpcService admin = new LoginAdminRpcService(store, deletion, null, Runnable::run);
+        LoginAdminRpcService admin = new LoginAdminRpcService(store, deletion, null, Runnable::run,
+                new SimpleMeterRegistry(), false, RunMode.PROD);
 
         // 登录建号并建角色 501
         var loginResp = rpc.login(LoginRequest.newBuilder().setAccount("dev_d1").setPassword(SECRET).build()).join();
@@ -274,13 +283,7 @@ class LoginComplianceTest {
         p.setPlayerId(501); p.setAccount("dev_d1"); p.setZoneId(1); p.setName("道友注销"); p.setClassId(1); p.setGender(1);
         store.createPlayer(p);
         store.setAccountRealName("dev_d1", PI_ADULT);
-        org.apache.dubbo.rpc.RpcContext.getServerAttachment()
-                .setAttachment(org.apache.dubbo.common.constants.CommonConstants.REMOTE_APPLICATION_KEY, "game-payment");
-        try {
-            assertThat(admin.realNamePiOfPlayer(501).join()).isEqualTo(PI_ADULT);
-        } finally {
-            org.apache.dubbo.rpc.RpcContext.removeServerAttachment();
-        }
+        assertThat(calledBy("game-payment", () -> admin.realNamePiOfPlayer(501).join())).isEqualTo(PI_ADULT);
 
         // 1. 拒绝用 access_token 申请注销
         AccountDeletionResponse rejectTok = rpc.requestAccountDeletion(AccountDeletionRequest.newBuilder()
@@ -297,8 +300,9 @@ class LoginComplianceTest {
         });
 
         // 3. 运维代办跳过帮主拦阻，进入冷静期并吊销旧令牌
-        AccountDeletionResponse scheduled = admin.scheduleAccountDeletion(ScheduleAccountDeletionRequest.newBuilder()
-                .setPlayerId(501).setOperator("ops1").setReason("ticket-99").build()).join();
+        AccountDeletionResponse scheduled = calledBy("game-gm-admin", () -> admin.scheduleAccountDeletion(
+                ScheduleAccountDeletionRequest.newBuilder().setPlayerId(501).setOperator("ops1").setReason("ticket-99")
+                        .setApproval(approvedFor("ops1")).build()).join());
         assertThat(scheduled.hasErrorMessage()).isFalse();
         assertThat(scheduled.getState()).isEqualTo(AccountLifecycle.DELETION_PENDING);
         assertThat(tokens.validateAccess(loginResp.getAccessToken())).isEmpty();
@@ -314,8 +318,8 @@ class LoginComplianceTest {
         assertThat(cancelled.getState()).isEqualTo(AccountLifecycle.DELETION_NONE);
 
         // 5. 再次代办注销并推进时钟到期 -> 后台执行器删角、写回执、删账号行
-        admin.scheduleAccountDeletion(ScheduleAccountDeletionRequest.newBuilder()
-                .setPlayerId(501).setOperator("ops1").setReason("ticket-100").build()).join();
+        calledBy("game-gm-admin", () -> admin.scheduleAccountDeletion(ScheduleAccountDeletionRequest.newBuilder()
+                .setPlayerId(501).setOperator("ops1").setReason("ticket-100").setApproval(approvedFor("ops1")).build()).join());
         CLOCK_MS.addAndGet(Duration.ofHours(1).toMillis() + 1000L);
         AccountDeletionService.RoundResult round = deletion.runExecutorOnce();
         assertThat(round.claimed()).isEqualTo(1);
@@ -327,6 +331,152 @@ class LoginComplianceTest {
         assertThat(reborn.hasErrorMessage()).isFalse();
         assertThat(reborn.getAccountDeletionState()).isZero();
         assertThat(reborn.getPreviousAccountDeletedAt()).isEqualTo(CLOCK_MS.get() / 1000L);
+    }
+
+    @Test
+    void 没清完的删角名单在库里_换新执行器实例接着清完_清完之前账号不收尾() {
+        store.ensureAccount("dev_d2");
+        for (long id : new long[] {601, 602}) {
+            PlayerRow p = new PlayerRow();
+            p.setPlayerId(id); p.setAccount("dev_d2"); p.setZoneId(1); p.setName("待清" + id); p.setClassId(1); p.setGender(1);
+            store.createPlayer(p);
+        }
+        store.requestAccountDeletion("dev_d2", AccountLifecycle.SOURCE_ADMIN, Duration.ofHours(1), RoleDeletionPrecheck.NONE);
+        CLOCK_MS.addAndGet(Duration.ofHours(1).toMillis() + 1000L);
+
+        // 第一个实例：帮会给 601 提交了两批、第三批出错，602 一次清完；匹配两名都清完
+        AtomicInteger guildBatches = new AtomicInteger();
+        List<Long> matchPurged = new ArrayList<>();
+        AccountDeletionService.RoundResult first = executorWith(List.of(pid -> {
+            if (pid == 601 && guildBatches.incrementAndGet() > 2) {
+                throw new IllegalStateException("guild down");
+            }
+            return pid != 601;
+        }, matchPurged::add)).runExecutorOnce();
+        assertThat(first.waiting()).isEqualTo(1);
+        assertThat(guildBatches).hasValue(3);
+        assertThat(matchPurged).containsExactly(601L, 602L);
+        assertThat(store.listPlayers("dev_d2")).isEmpty();
+        assertThat(store.listUnsettledRemovals("dev_d2")).containsExactly(601L);
+        assertThat(store.readAccountLifecycle("dev_d2", false)).isPresent();
+
+        // 进程重启或换副本：租约过期后新实例只凭库里的名单接着清，清完才收尾
+        CLOCK_MS.addAndGet(AccountDeletionService.EXECUTION_LEASE.toMillis() + 1000L);
+        List<Long> purged = new ArrayList<>();
+        AccountDeletionService.RoundResult second = executorWith(List.of(pid -> {
+            purged.add(pid);
+            return purged.size() == 2;
+        })).runExecutorOnce();
+        assertThat(second.finished()).isEqualTo(1);
+        assertThat(purged).containsExactly(601L, 601L);
+        assertThat(store.listUnsettledRemovals("dev_d2")).isEmpty();
+        assertThat(store.readAccountLifecycle("dev_d2", false)).isEmpty();
+    }
+
+    @Test
+    void 账号没在注销的待清名单也会清完_账号照旧能用() {
+        store.ensureAccount("dev_d3");
+        PlayerRow orphan = new PlayerRow();
+        orphan.setPlayerId(603); orphan.setAccount("dev_d3"); orphan.setZoneId(1); orphan.setName("孤儿603");
+        orphan.setClassId(1); orphan.setGender(1);
+        store.createPlayer(orphan);
+        assertThat(store.removeRoleForDeletion("dev_d3", 603, RoleDeletionPrecheck.NONE))
+                .isEqualTo(PlayerStore.RoleRemovalStatus.REMOVED);
+
+        List<Long> purged = new ArrayList<>();
+        AccountDeletionService.RoundResult round = executorWith(List.of(purged::add)).runExecutorOnce();
+        assertThat(round.claimed()).isZero();
+        assertThat(purged).containsExactly(603L);
+        assertThat(store.listUnsettledRemovals("dev_d3")).isEmpty();
+        assertThat(store.readAccountLifecycle("dev_d3", false).orElseThrow().deletionState())
+                .isEqualTo(AccountLifecycle.DELETION_NONE);
+    }
+
+    @Test
+    void 注销逾期与没清完的删角看得见_数不成时停在上次不往外抛() {
+        PlayerStore counted = org.mockito.Mockito.mock(PlayerStore.class);
+        org.mockito.Mockito.when(counted.readDeletionBacklog(AccountDeletionService.OVERDUE_AFTER))
+                .thenReturn(new PlayerStore.DeletionBacklog(2, 90_000L))
+                .thenThrow(new IllegalStateException("db down"));
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        AccountDeletionService service = new AccountDeletionService(counted, new InMemoryLoginTokens(), null,
+                RoleDeletionPrecheck.NONE, Duration.ofHours(1), null, true, meters);
+        service.start();
+        try {
+            assertThat(meters.get(LoopLivenessMeters.METRIC_LAST_COMPLETED).tag("loop", "account_deletion").gauge().value()).isPositive();
+            for (int round = 0; round < 2; round++) { // 第二轮库读不了
+                service.tick();
+                assertThat(meters.get("game.login.account.deletion.overdue").gauge().value()).isEqualTo(2);
+                assertThat(meters.get("game.login.account.deletion.oldest.removal.age").gauge().value()).isEqualTo(90);
+            }
+        } finally {
+            service.stop();
+        }
+        assertThat(meters.find(LoopLivenessMeters.METRIC_LAST_COMPLETED).gauge()).as("正常停机不留停摆的序列").isNull();
+    }
+
+    @Test
+    void 注销执行器与上下线上报是全服的后台工作_只在稳定副本上跑() {
+        for (ReleaseTrack track : ReleaseTrack.values()) {
+            SimpleMeterRegistry meters = new SimpleMeterRegistry();
+            AccountDeletionService deletion = new AccountDeletionService(org.mockito.Mockito.mock(PlayerStore.class), new InMemoryLoginTokens(),
+                    null, RoleDeletionPrecheck.NONE, Duration.ofHours(1), null, true, meters);
+            NppaReporter reporter = new NppaReporter(org.mockito.Mockito.mock(NppaLedger.class), null, batch -> List.of(), null, meters);
+            deletion.start(track);
+            reporter.start(track);
+            try {
+                assertThat(deletion.isRunning()).as(track.value()).isEqualTo(track.isStable());
+                assertThat(reporter.isRunning()).as(track.value()).isEqualTo(track.isStable());
+                assertThat(meters.find(LoopLivenessMeters.METRIC_LAST_COMPLETED).gauge() != null).as("不跑的循环不留停摆读数").isEqualTo(track.isStable());
+            } finally {
+                deletion.stop();
+                reporter.stop();
+            }
+        }
+    }
+
+    @Test
+    void 过户走的角色不清数据_一个账号出错不拖累同一批() {
+        PlayerStore fake = org.mockito.Mockito.mock(PlayerStore.class);
+        org.mockito.Mockito.when(fake.claimDueAccountDeletions(AccountDeletionService.CLAIM_BATCH, AccountDeletionService.EXECUTION_LEASE))
+                .thenReturn(List.of("dev_broken", "dev_moved"));
+        org.mockito.Mockito.when(fake.readAccountLifecycle("dev_broken", false)).thenThrow(new IllegalStateException("db down"));
+        org.mockito.Mockito.when(fake.readAccountLifecycle("dev_moved", false)).thenReturn(java.util.Optional.of(
+                new AccountLifecycle("dev_moved", "", AccountLifecycle.DELETION_DELETING, 1L, 2L, 3L, 1, 0L)));
+        PlayerRow moved = new PlayerRow();
+        moved.setPlayerId(701);
+        org.mockito.Mockito.when(fake.listPlayers("dev_moved")).thenReturn(List.of(moved));
+        org.mockito.Mockito.when(fake.removeRoleForDeletion("dev_moved", 701, RoleDeletionPrecheck.NONE))
+                .thenReturn(PlayerStore.RoleRemovalStatus.NOT_OWNER);
+        org.mockito.Mockito.when(fake.finishAccountDeletion("dev_moved")).thenReturn(new PlayerStore.FinishDeletionOutcome(true, 0));
+        List<Long> purged = new ArrayList<>();
+        AccountDeletionService.RoundResult round = new AccountDeletionService(fake, new InMemoryLoginTokens(), null,
+                RoleDeletionPrecheck.NONE, Duration.ofHours(1), null, false, null)
+                .withRolePurgeCleanups(List.of(purged::add)).runExecutorOnce();
+        assertThat(round.failed()).isEqualTo(1);
+        assertThat(round.finished()).isEqualTo(1);
+        assertThat(purged).isEmpty();
+    }
+
+    /** 以指定应用的身份调一次管理接口（Dubbo 把调用方应用名放在服务端附件里）。 */
+    private static <T> T calledBy(String app, java.util.function.Supplier<T> call) {
+        org.apache.dubbo.rpc.RpcContext.getServerAttachment()
+                .setAttachment(org.apache.dubbo.common.constants.CommonConstants.REMOTE_APPLICATION_KEY, app);
+        try {
+            return call.get();
+        } finally {
+            org.apache.dubbo.rpc.RpcContext.removeServerAttachment();
+        }
+    }
+
+    private static AdminApproval approvedFor(String operator) {
+        return AdminApproval.newBuilder().setApprovalId("10088").setProposer(operator).setApprover("lead")
+                .setApprovedAtMs(1_700_000_000_000L).build();
+    }
+
+    private AccountDeletionService executorWith(List<java.util.function.LongPredicate> cleanups) {
+        return new AccountDeletionService(store, new InMemoryLoginTokens(), null, RoleDeletionPrecheck.NONE,
+                Duration.ofHours(1), null, false, new SimpleMeterRegistry()).withRolePurgeCleanups(cleanups);
     }
 
     private static void respondJson(com.sun.net.httpserver.HttpExchange ex, String json) throws java.io.IOException {
@@ -390,7 +540,7 @@ class LoginComplianceTest {
                     new ClassPathResource("db/game-player-schema.sql")).execute(h2);
             try (var c = h2.getConnection(); var s = c.createStatement(); var rs = s.executeQuery("SELECT CURRENT_USER()")) {
                 if (!rs.next()) throw new java.sql.SQLException("缺主体");
-                com.game.common.player.RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), List.of(1), rs.getString(1));
+                com.game.common.player.RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), rs.getString(1));
             }
             var authority = org.mockito.Mockito.mock(com.game.common.sql.WriterAuthority.class, inv -> {
                 String m = inv.getMethod().getName();

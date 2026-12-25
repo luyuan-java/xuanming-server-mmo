@@ -174,27 +174,29 @@ public final class PlayerSpiritShop {
         return 0L;
     }
 
-    /** 预检记账是否会触发容量上限或 uint32 溢出（提交前调用，避免部分写入）。 */
-    public boolean canRecordPurchase(int goodsId, long count, int goodsResetKind,
+    /** 预检记账是否会触发容量上限或 uint32 溢出（提交前调用，避免部分写入）。不限购的商品（{@code goodsLimitCount == 0}）不记单品计数。 */
+    public boolean canRecordPurchase(int goodsId, long count, int goodsLimitCount, int goodsResetKind,
                                      int groupId, long addWeight, int groupResetKind, long currentWeekStartMs) {
         if (!valid || goodsId == 0 || count <= 0) {
             return false;
         }
-        GoodsRecord gr = goodsRecords.get(goodsId);
-        if (gr == null && goodsRecords.size() >= MAX_GOODS_RECORDS) {
-            return false;
-        }
-        long lifetimeAfter = (gr == null ? 0L : Integer.toUnsignedLong(gr.lifetimeBought)) + count;
-        if (lifetimeAfter > MAX_U32) {
-            return false;
-        }
-        if (goodsResetKind == RESET_WEEKLY) {
-            if (currentWeekStartMs == 0L) {
+        if (goodsLimitCount != 0) {
+            GoodsRecord gr = goodsRecords.get(goodsId);
+            if (gr == null && goodsRecords.size() >= MAX_GOODS_RECORDS) {
                 return false;
             }
-            long weeklyAfter = boughtCount(goodsId, RESET_WEEKLY, currentWeekStartMs) + count;
-            if (weeklyAfter > MAX_U32) {
+            long lifetimeAfter = (gr == null ? 0L : Integer.toUnsignedLong(gr.lifetimeBought)) + count;
+            if (lifetimeAfter > MAX_U32) {
                 return false;
+            }
+            if (goodsResetKind == RESET_WEEKLY) {
+                if (currentWeekStartMs == 0L) {
+                    return false;
+                }
+                long weeklyAfter = boughtCount(goodsId, RESET_WEEKLY, currentWeekStartMs) + count;
+                if (weeklyAfter > MAX_U32) {
+                    return false;
+                }
             }
         }
         if (groupId != 0) {
@@ -223,16 +225,18 @@ public final class PlayerSpiritShop {
     }
 
     /** 记录一次成功成交并递增 {@code shop_revision}；调用前必须通过 {@link #canRecordPurchase} 预检。 */
-    public void recordPurchase(int goodsId, long count, int goodsResetKind,
+    public void recordPurchase(int goodsId, long count, int goodsLimitCount, int goodsResetKind,
                                int groupId, long addWeight, int groupResetKind, long currentWeekStartMs) {
-        GoodsRecord gr = goodsRecords.computeIfAbsent(goodsId, k -> new GoodsRecord());
-        gr.lifetimeBought = (int) (Integer.toUnsignedLong(gr.lifetimeBought) + count);
-        if (goodsResetKind == RESET_WEEKLY) {
-            if (gr.weekStartsAtMs == 0L || Long.compareUnsigned(currentWeekStartMs, gr.weekStartsAtMs) > 0) {
-                gr.weekStartsAtMs = currentWeekStartMs;
-                gr.weeklyBought = (int) count;
-            } else {
-                gr.weeklyBought = (int) (Integer.toUnsignedLong(gr.weeklyBought) + count);
+        if (goodsLimitCount != 0) {
+            GoodsRecord gr = goodsRecords.computeIfAbsent(goodsId, k -> new GoodsRecord());
+            gr.lifetimeBought = (int) (Integer.toUnsignedLong(gr.lifetimeBought) + count);
+            if (goodsResetKind == RESET_WEEKLY) {
+                if (gr.weekStartsAtMs == 0L || Long.compareUnsigned(currentWeekStartMs, gr.weekStartsAtMs) > 0) {
+                    gr.weekStartsAtMs = currentWeekStartMs;
+                    gr.weeklyBought = (int) count;
+                } else {
+                    gr.weeklyBought = (int) (Integer.toUnsignedLong(gr.weeklyBought) + count);
+                }
             }
         }
         if (groupId != 0) {

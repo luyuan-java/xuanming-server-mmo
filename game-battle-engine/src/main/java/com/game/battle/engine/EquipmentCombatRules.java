@@ -36,8 +36,12 @@ final class EquipmentCombatRules {
         return Unsigned.toDouble(addSaturated(Integer.toUnsignedLong(level), combat.getSkillLevelBonus()));
     }
 
-    /** 无混乱类型；灼烧也不属于异常抗性映射。先做 uint64 饱和和减法，再由掷骰钳到 100。 */
-    static OptionalLong ailmentResistance(CombatAttributes defender, CombatAttributes caster, int buffType) {
+    /**
+     * 无混乱类型；灼烧也不属于异常抗性映射。先做 uint64 饱和和减法，再由掷骰钳到 100。
+     *
+     * @param formationResistPct 目标队伍阵法等给的控制抗性百分点，与装备抗性相加后一起受施加者的忽视抵扣
+     */
+    static OptionalLong ailmentResistance(CombatAttributes defender, CombatAttributes caster, int buffType, int formationResistPct) {
         long specific;
         switch (buffType) {
             case BattleConstants.BUFF_TYPE_POISON -> specific = defender.getResistPoison();
@@ -46,7 +50,7 @@ final class EquipmentCombatRules {
             case BattleConstants.BUFF_TYPE_SILENCE -> specific = defender.getResistForget();
             default -> { return OptionalLong.empty(); }
         }
-        long total = addSaturated(specific, defender.getResistAllAilment());
+        long total = addSaturated(addSaturated(specific, defender.getResistAllAilment()), formationResistPct);
         long ignored = caster.getIgnoreAilmentResist();
         return OptionalLong.of(Long.compareUnsigned(total, ignored) > 0 ? total - ignored : 0);
     }

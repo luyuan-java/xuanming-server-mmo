@@ -3,7 +3,7 @@
 ## 需求分析
 围绕 `PARITY.md` 剩余的 5 项高频业务对账待做条目，在当前契约基线上用最小、原生的 Java 21 实现全部收口：
 1. **帮会历练被 match 作废回 `14042`（`game-guild`）**：`GuildActivityStore.closeTerminalLobby` 在有签名取消回执且 `battle_id != 0`（对局已建但被作废）时写入 `kGuildTrialBattleAborted`（`14042`），仅在 `battle_id == 0`（开战未成）时写 `kGuildTrialServiceBusy`（`14041`）。
-2. **帮会 `score_version` 原子递增（`game-guild`）**：`GuildStore` / `JdbcGuildStore` 补齐 `updateGuildScore(guildId, score, deadline)`，在 `guild` 行锁同一事务内原子写 `score` 并将 `score_version + 1`，提供带版本号的 `VersionedScore` 查询，不破坏既有 `INSERT_GUILD` / `SELECT_ALL_SCORES` 护栏。
+2. **帮会 `score_version` 原子递增（`game-guild`）**（2026-12-25 修订：两版都没有调用方，`updateGuildScore` 已删；`score_version` 与带版本的读保留，排行按版本条件写，见 `docs/porting/guild-spec.md` §5.9）：`GuildStore` / `JdbcGuildStore` 补齐 `updateGuildScore(guildId, score, deadline)`，在 `guild` 行锁同一事务内原子写 `score` 并将 `score_version + 1`，提供带版本号的 `VersionedScore` 查询，不破坏既有 `INSERT_GUILD` / `SELECT_ALL_SCORES` 护栏。
 3. **账号注销帮会收尾：帮主自动让位或解散（`game-guild`）**：`GuildStore.purgeDeletedPlayer` 在账号注销执行期自动移除已删角成员；若删角者为帮主，按「职位最高 → 累计帮贡最多 → 入帮最早 → player_id 最小」自动让位给下任帮主，仅剩帮主一人时自动解散帮会并清理相关记录。
 4. **收件箱 GM 物品获取封锁 / 解封（类型 5 / 6，`game-player-store` + `game-inbox` + `game-scene`）**：在 `PlayerState` 第 8 代持久台账追加 `ItemGainBlockState`（字段 13），`BagService.addItems` 同时核对全局与个人封锁清单，`InboxConsumers` 注册 `GM_BLOCK_ITEM_GAIN` / `GM_UNBLOCK_ITEM_GAIN` 执行器，`InboxRegistry.V1_DISABLED` 解禁类型 5 / 6。
 5. **活动中心活跃度快照与领奖（`SceneActivityClientPlayer.ClaimActivityVitalityReward` + `GetActivityList.vitality`，`game-player-store` + `game-scene`）**：在 `PlayerState` 第 8 代持久台账追加 `ActivityVitalityState`（字段 14），实现周期计算、一次性活动任务位图永久去重、积分上限截断、原 `request_id` 优先重放、`kRewardPeriodEnded`（`12001`）、已结束周期领取记录 64 条裁剪窗口与原子发奖。
@@ -11,7 +11,7 @@
 ## 设计分析
 - **`game-guild`**：
   - `GuildActivityStore.cancelledLobbyEndTip(long battleId)` 纯函数区分 `battleId != 0 → 14042` 与 `battleId == 0 → 14041`。
-  - `JdbcGuildStore.updateGuildScore` 使用 `SELECT zone_id, score_version FROM guild WHERE guild_id = ? FOR UPDATE` 与 `UPDATE guild SET score = ?, score_version = ? WHERE guild_id = ?`，单事务强一致推进版本号。
+  - （已删，见上）`JdbcGuildStore.updateGuildScore` 使用 `SELECT zone_id, score_version FROM guild WHERE guild_id = ? FOR UPDATE` 与 `UPDATE guild SET score = ?, score_version = ? WHERE guild_id = ?`，单事务强一致推进版本号。
   - `JdbcGuildStore.purgeDeletedPlayer` 先查成员所在帮会，事务内按 `G → M` 锁序核验；若为帮主则按 `ORDER BY role DESC, total_contribution DESC, join_time_ms ASC, player_id ASC LIMIT 1` 选定继任者提拔为 `role=3` 并改 `guild.leader_id`，无继任者则删成员、删申请、删帮会。
 - **`game-player-store`**：
   - 在 `player_state.proto` 的 `PlayerState`（已在持久台账 `ALLOW_ADDITIONS` 内）追加字段 13 `ItemGainBlockState` 与字段 14 `ActivityVitalityState`，通过 `PersistentSchemaTool append` 登记第 8 代 `0008.schema`。

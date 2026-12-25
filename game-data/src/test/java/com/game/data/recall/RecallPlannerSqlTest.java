@@ -2,14 +2,16 @@ package com.game.data.recall;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.audit.proto.TransactionReason;
 import com.game.data.ops.OpsException;
 import com.game.data.ops.OpsIds;
+import com.game.data.ops.pb.AuditReplayLineRow;
 import com.game.data.ops.pb.OpsJobEventRow;
 import com.game.data.ops.pb.OpsJobEventType;
 import com.game.data.ops.pb.OpsJobKind;
+import com.game.data.ops.pb.OpsJobPlayerRow;
 import com.game.data.ops.pb.OpsJobRow;
 import com.game.data.ops.pb.OpsJobStatus;
 import com.game.data.ops.pb.RecallSourceRow;
@@ -35,8 +37,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 
 /**
- * 回收 dry-run（T-C1 的 7.2a 部分，§5.2–§5.4）：金币可作目标、扣减行不算候选、同一 tx 只计一次、已回收的源流水标出且不计入、
- * 按已落盘状态估算可回收量与缺口、截断 422 零变更且照写审计作业；参数校验（保留期、全服窗口、players 上限）。
+ * 回收计划（T-C1，§5.2–§5.4）：金币可作目标、扣减行不算候选、同一 tx 只计一次、已回收与要人工核对的源流水标出且不计入、
+ * 按已落盘状态试算可回收量与缺口、截断 422 零变更且照写审计作业、摘要覆盖命中的每一行；参数校验（保留期、全服窗口、players 上限）。
  */
 class RecallPlannerSqlTest {
 
@@ -76,9 +78,21 @@ class RecallPlannerSqlTest {
         return new TransactionLogRow(txId, timeMs, 9, 2, 0, to, 0, 0, 0, 0, 900 + txId, config, qty, 0, "", 1);
     }
 
-    private static RecallPlanner.Plan currencyPlan(List<Long> players, long since, long until) {
-        return RecallPlanner.plan(players, "currency", 0L, null, since, until, List.of(9), null, NOW, Duration.ZERO,
-                MAX_WINDOW);
+    private static RecallPlanner.Filter gold(List<Long> players, List<Integer> reasons) {
+        return RecallPlanner.filter(players, "currency", 0L, null, 0L, 1_000L, reasons, NOW, Duration.ZERO, MAX_WINDOW);
+    }
+
+    private static RecallPlanner.Filter item(List<Long> players) {
+        return RecallPlanner.filter(players, "item", null, 501L, 0L, 1_000L, null, NOW, Duration.ZERO, MAX_WINDOW);
+    }
+
+    private Map<String, Object> preview(RecallPlanner.Filter filter) {
+        RecallPlanner planner = planner(100);
+        return planner.preview(planner.match(filter, "ops", ""), true);
+    }
+
+    private String digest(RecallPlanner.Filter filter) {
+        return planner(100).match(filter, "ops", "").digest();
     }
 
     @Test
@@ -92,31 +106,97 @@ class RecallPlannerSqlTest {
             db.ops.insert(c, RecallSourceRow.newBuilder().setTxId(3).setJobId(1).setPlayerId(7).build());
         }
 
-        Map<String, Object> out = planner(100).dryRun(currencyPlan(List.of(7L, 7L), 0, 1_000), "ops");
+        Map<String, Object> out = preview(gold(List.of(7L, 7L), List.of(9)));
 
         assertThat(list(out, "rows")).extracting(m -> m.get("txId"), m -> m.get("alreadyRecalled"))
                 .as("只认获得行；原因过滤 9；同一玩家重复给只查一次").containsExactly(
                         org.assertj.core.groups.Tuple.tuple("1", false), org.assertj.core.groups.Tuple.tuple("3", true));
         assertThat(list(out, "players")).singleElement().satisfies(p -> assertThat(p)
-                .containsEntry("player", "7").containsEntry("owed", "300").containsEntry("held", "250")
-                .containsEntry("recoverable", "250").containsEntry("shortfall", "50"));
-        assertThat(map(out, "totals")).containsEntry("alreadyRecalled", 1).containsEntry("owed", "300");
-        assertThat(out).containsEntry("truncated", false).containsEntry("ingestCheck", "not_checked");
-        assertThat(db.count("ops_job")).as("dry-run 不截断时不写作业").isZero();
+                .containsEntry("player", "7").containsEntry("owed", "300").containsEntry("recoverable", "250")
+                .containsEntry("shortfall", "50").doesNotContainKey("note"));
+        assertThat(map(out, "totals")).containsEntry("alreadyRecalled", 1).containsEntry("owed", "300")
+                .containsEntry("estimatedShortfall", "50");
+        assertThat(out).containsEntry("truncated", false).containsEntry("dryRun", true);
+        assertThat(db.count("ops_job")).as("不截断时不写作业").isZero();
+    }
+
+    @Test
+    void 摘要覆盖条件与命中的每一行_多一行少一行要核对的变了都不同() throws Exception {
+        txlog(gold(1, 100, 0, 7, 300, 9), gold(2, 110, 0, 8, 40, 9));
+        String first = digest(gold(List.of(), null));
+
+        assertThat(first).hasSize(64).isEqualTo(digest(gold(List.of(), List.of()))).as("条件也进摘要")
+                .isNotEqualTo(digest(gold(List.of(), List.of(9))));
+        txlog(gold(3, 120, 0, 9, 1, 9));
+        String withNewRow = digest(gold(List.of(), null));
+        assertThat(withNewRow).isNotEqualTo(first);
+        try (Connection c = db.dataSource.getConnection()) {
+            db.ops.insert(c, RecallSourceRow.newBuilder().setTxId(3).setJobId(1).setPlayerId(9).build());
+        }
+        assertThat(digest(gold(List.of(), null))).as("收过的行不在计划里").isEqualTo(first);
+        try (Connection c = db.dataSource.getConnection()) {
+            db.ops.insert(c, AuditReplayLineRow.newBuilder().setFileSha256("f").setLineNo(1).setTxId(2).setOutcome("inserted")
+                    .build());
+        }
+        assertThat(digest(gold(List.of(), null))).isNotEqualTo(first);
+    }
+
+    @Test
+    void 兜底日志回灌才入库的行只列出来核对_不自动收_入库时已有原行的照收() throws Exception {
+        txlog(gold(1, 100, 0, 7, 300, 9), gold(2, 110, 0, 8, 40, 9));
+        try (Connection c = db.dataSource.getConnection()) {
+            db.ops.insert(c, AuditReplayLineRow.newBuilder().setFileSha256("f").setLineNo(1).setTxId(1).setOutcome("inserted")
+                    .build());
+            db.ops.insert(c, AuditReplayLineRow.newBuilder().setFileSha256("f").setLineNo(2).setTxId(2).setOutcome("duplicate")
+                    .build());
+        }
+
+        RecallPlanner.Plan plan = planner(100).match(gold(List.of(), null), "ops", "");
+
+        assertThat(plan.needsReview()).containsExactly(1L);
+        assertThat(plan.dues()).containsExactly(
+                new RecallPlanner.PlayerDue(8, 40, List.of(new RecallPlanner.Source(2, 110, 0, 40))));
+    }
+
+    private void rollback(long jobId, long snapshotMs, long writtenMs, boolean assets, String outcome) {
+        db.jobs().insertPlayer(OpsJobPlayerRow.newBuilder().setJobId(jobId).setPlayerId(7).setPlannedSnapshotMs(snapshotMs)
+                .setWrittenMs(writtenMs).setRestoresAssets(assets).setOutcome(outcome).build());
+    }
+
+    @Test
+    void 被回档撤销的获得不再收_那次回档又被撤销就照收_回档还原的数量不算获得() {
+        txlog(gold(1, 100, 0, 7, 300, 9), gold(2, 200, 0, 7, 40, 9),
+                gold(3, 300, 0, 7, 5, TransactionReason.TX_ROLLBACK_RESTORE_VALUE), gold(4, 400, 0, 7, 20, 9));
+        rollback(1, 150, 300, true, "RESTORED");
+        rollback(2, 50, 600, false, "RESTORED");
+        rollback(3, 50, 700, true, "fence_lost");
+
+        RecallPlanner.Plan plan = planner(100).match(gold(List.of(7L), null), "ops", "");
+
+        assertThat(plan.undone()).as("只有回到 150 的那次动了资产").containsExactly(2L);
+        assertThat(plan.dues()).singleElement().satisfies(due -> {
+            assertThat(due.amount()).isEqualTo(320);
+            assertThat(due.sources()).extracting(RecallPlanner.Source::txId).containsExactly(1L, 4L);
+        });
+        assertThat(list(preview(gold(List.of(7L), null)), "rows")).extracting(m -> m.get("undoneByRollback"))
+                .containsExactly(false, true, false);
+
+        rollback(4, 250, 500, true, "RESTORED");
+        assertThat(planner(100).match(gold(List.of(7L), null), "ops", "").undone())
+                .as("拿那次回档之前的快照撤销它：200 的获得回来了，400 的没了").containsExactly(4L);
     }
 
     @Test
     void 全服按物品_走配置号_截断时422零变更并写审计作业() {
         txlog(item(1, 100, 7, 501, 2), item(2, 110, 8, 501, 1), item(3, 120, 9, 501, 4), item(4, 130, 9, 502, 4));
-        RecallPlanner.Plan plan = RecallPlanner.plan(List.of(), "item", null, 501L, 0L, 1_000L, List.of(), "排查",
-                NOW, Duration.ZERO, MAX_WINDOW);
 
-        Map<String, Object> out = planner(3).dryRun(plan, "ops");
+        RecallPlanner exact = planner(3);
+        Map<String, Object> out = exact.preview(exact.match(item(List.of()), "ops", "排查"), true);
         assertThat(list(out, "rows")).extracting(m -> m.get("txId")).containsExactly("1", "2", "3");
-        assertThat(list(out, "players")).extracting(m -> m.get("heldNote")).as("玩家不存在按 0 估")
+        assertThat(list(out, "players")).extracting(m -> m.get("note")).as("玩家不存在，算不出能收多少")
                 .containsOnly("player_not_found");
 
-        assertThatThrownBy(() -> planner(2).dryRun(plan, "ops")).isInstanceOfSatisfying(OpsException.class, e -> {
+        assertThatThrownBy(() -> planner(2).match(item(List.of()), "ops", "排查")).isInstanceOfSatisfying(OpsException.class, e -> {
             assertThat(e.status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
             assertThat(e.code()).isEqualTo(OpsException.RESULT_TRUNCATED);
             assertThat(e.details()).containsEntry("truncated", true).containsEntry("audited", true).containsKey("jobId");
@@ -140,51 +220,34 @@ class RecallPlannerSqlTest {
                 .addItems(BagItemState.newBuilder().setItemUuid(3).setConfigId(777).setStackSize(9))).build()
                 .toByteArray(), 1, 1);
         txlog(item(1, 100, 7, 501, 2), item(3, 120, 9, 501, 4), item(5, 140, 9, 501, 4));
-        RecallPlanner.Plan plan = RecallPlanner.plan(List.of(9L), "item", null, 501L, 0L, 1_000L, null, null, NOW,
-                Duration.ZERO, MAX_WINDOW);
 
-        Map<String, Object> out = planner(10).dryRun(plan, "ops");
+        Map<String, Object> out = preview(item(List.of(9L)));
 
         assertThat(list(out, "rows")).extracting(m -> m.get("txId")).containsExactly("3", "5");
         assertThat(list(out, "players")).singleElement().satisfies(p -> assertThat(p).containsEntry("owed", "8")
-                .containsEntry("held", "5").containsEntry("shortfall", "3"));
+                .containsEntry("recoverable", "5").containsEntry("shortfall", "3"));
     }
 
-    @Test
-    void 币种是uint32_大于等于2的31次方时估算不越界() {
-        // H2 的 MySQL 模式接受 INT UNSIGNED 但按有符号 INT 存，3000000000 写不进去：这一条只在真 MySQL 上有意义（CI 的集成测试 job 会跑）
-        assumeTrue(DataSqlFixture.mysql(), "需要真 MySQL（-Dgame.it.mysql）：H2 的 INT UNSIGNED 是有符号的");
-        int hugeType = (int) 3_000_000_000L;
-        db.insertPlayer(7, 1, 1, 0, 1, true, 0, 1, 1);
-        db.putState(7, PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(250)).build()
-                .toByteArray(), 1, 1);
-        txlog(new TransactionLogRow(1, 100, 9, 1, 0, 7, hugeType, 5, 0, 5, 0, 0, 0, 0, "", 1));
-        RecallPlanner.Plan plan = RecallPlanner.plan(List.of(7L), "currency", 3_000_000_000L, null, 0L, 1_000L, null,
-                null, NOW, Duration.ZERO, MAX_WINDOW);
-
-        Map<String, Object> out = planner(10).dryRun(plan, "ops");
-
-        assertThat(list(out, "rows")).extracting(m -> m.get("currencyType")).containsExactly(3_000_000_000L);
-        assertThat(list(out, "players")).singleElement().satisfies(p -> assertThat(p).containsEntry("owed", "5")
-                .containsEntry("held", "0").containsEntry("shortfall", "5"));
+    private static void refused(String why, List<Long> players, String kind, Long currencyType, Long itemConfigId, long since,
+                                long until, Duration retention) {
+        assertThatThrownBy(() -> RecallPlanner.filter(players, kind, currencyType, itemConfigId, since, until, null, NOW,
+                retention, MAX_WINDOW)).as(why).isInstanceOfSatisfying(OpsException.class,
+                        e -> assertThat(e.status()).isEqualTo(HttpStatus.BAD_REQUEST));
     }
 
     @Test
     void 参数校验() {
-        assertThatThrownBy(() -> RecallPlanner.plan(List.of(), "currency", null, null, 0L, 1L, null, null, NOW,
-                Duration.ZERO, MAX_WINDOW)).as("货币必须给币种").isInstanceOf(OpsException.class);
-        assertThatThrownBy(() -> RecallPlanner.plan(List.of(), "item", null, 0L, 0L, 1L, null, null, NOW, Duration.ZERO,
-                MAX_WINDOW)).as("物品配置号不能为 0").isInstanceOf(OpsException.class);
-        assertThatThrownBy(() -> RecallPlanner.plan(List.of(), "currency", 0L, null, 0L, MAX_WINDOW.toMillis() + 1, null,
-                null, NOW, Duration.ZERO, MAX_WINDOW)).as("全服窗口超上限").isInstanceOf(OpsException.class);
-        assertThatThrownBy(() -> RecallPlanner.plan(List.of(), "currency", 0L, null, Long.MIN_VALUE, Long.MAX_VALUE, null,
-                null, NOW, Duration.ZERO, MAX_WINDOW)).as("全服窗口宽度溢出也算超上限").isInstanceOf(OpsException.class);
-        assertThatThrownBy(() -> RecallPlanner.plan(List.of(1L), "currency", 0L, null, NOW - Duration.ofDays(31).toMillis(),
-                NOW, null, null, NOW, Duration.ofDays(30), MAX_WINDOW)).as("早于流水保留期").isInstanceOf(OpsException.class);
-        assertThatThrownBy(() -> RecallPlanner.plan(List.of(1L), "currency", 0L, null, 5L, 5L, null, null, NOW,
-                Duration.ZERO, MAX_WINDOW)).as("空窗口").isInstanceOf(OpsException.class);
-        assertThat(RecallPlanner.plan(List.of(1L), "currency", 0L, null, 0L, Long.MAX_VALUE, null, null, NOW,
-                Duration.ZERO, MAX_WINDOW).players()).as("指定玩家时不限窗口").containsExactly(1L);
+        refused("货币必须给币种", List.of(), "currency", null, null, 0, 1, Duration.ZERO);
+        refused("没有这种货币", List.of(), "currency", 4L, null, 0, 1, Duration.ZERO);
+        refused("币种越过 uint32", List.of(), "currency", 1L << 32, null, 0, 1, Duration.ZERO);
+        refused("物品配置号不能为 0", List.of(), "item", null, 0L, 0, 1, Duration.ZERO);
+        refused("全服窗口超上限", List.of(), "currency", 0L, null, 0, MAX_WINDOW.toMillis() + 1, Duration.ZERO);
+        refused("全服窗口宽度溢出也算超上限", List.of(), "currency", 0L, null, Long.MIN_VALUE, Long.MAX_VALUE, Duration.ZERO);
+        refused("早于流水保留期", List.of(1L), "currency", 0L, null, NOW - Duration.ofDays(31).toMillis(), NOW,
+                Duration.ofDays(30));
+        refused("空窗口", List.of(1L), "currency", 0L, null, 5, 5, Duration.ZERO);
+        assertThat(RecallPlanner.filter(List.of(1L), "currency", 0L, null, 0L, Long.MAX_VALUE, null, NOW, Duration.ZERO,
+                MAX_WINDOW).players()).as("指定玩家时不限窗口").containsExactly(1L);
     }
 
     @SuppressWarnings("unchecked")

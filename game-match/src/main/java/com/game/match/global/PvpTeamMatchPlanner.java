@@ -75,14 +75,6 @@ public final class PvpTeamMatchPlanner {
     private PvpTeamMatchPlanner() {
     }
 
-    /** 计算一个单位的队伍分（centi）。 */
-    public static long teamRatingCenti(long baseAvgRatingCenti, int size, long teamBonusCenti) {
-        if (size < 1 || size > 5) {
-            throw new IllegalArgumentException("无效单位人数: " + size);
-        }
-        return baseAvgRatingCenti + (size - 1L) * Math.max(0L, teamBonusCenti);
-    }
-
     /**
      * 校验车队对等：两侧最大车队人数差 <= 1 立即可成；更大差值要求吃亏一侧每个单位均满足
      * {@code 1 + max(0, nowMs - enqueuedMs) / premadeStepMs >= diff}。

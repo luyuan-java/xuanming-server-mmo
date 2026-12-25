@@ -2,6 +2,7 @@ package com.game.trade.commerce;
 
 import static com.game.trade.commerce.CommerceRules.*;
 
+import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
 import com.game.common.player.HomeZones;
 import com.game.proto.TipInfoMessage;
@@ -13,14 +14,18 @@ import com.google.protobuf.Message;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.function.LongSupplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** 客户端只选已有资产；应答摘要来自已提交托管快照，所有写入经同一合同引擎。 */
 public final class CommerceClientService {
+    private static final Logger log = LoggerFactory.getLogger(CommerceClientService.class);
     private static final int MAX_SELLER_REVIEW_COMMENT_CODEPOINTS = 200;
     private static final int REFERENCE_WINDOW_DAYS = 7;
 
     private final CommerceEngine engine;
     private final HomeZones homes;
+    private static final WantedSkillBook.MyCursor FROM_START = new WantedSkillBook.MyCursor(0, 0);
     private final OfficialMallClient mall;
     private final RmbConsignmentService rmb;
     private final RmbConsignmentService.TextGuard textGuard;
@@ -72,7 +77,7 @@ public final class CommerceClientService {
                         return null;
                     });
                 }
-                return handleCredit(method, session.getPlayerId(), session.getAccount(), input, prototype, d);
+                return handleCredit(method, session, input, prototype, d);
             }
             if (!RmbConsignmentService.METHODS.contains(method)) {
                 if (engine == null) return rejection(prototype, com.game.table.TradeErrorTip.trade_error.kTradeFeatureDisabled_VALUE);
@@ -97,7 +102,7 @@ public final class CommerceClientService {
     }
     public Message handle(String method, long me, Message input, Message prototype, Deadline d) {
         if (TradeMethods.CREDIT_REQUESTS.contains(method)) {
-            return handleCredit(method, me, "", input, prototype, d);
+            return handleCredit(method, SessionContext.newBuilder().setPlayerId(me).build(), input, prototype, d);
         }
         if (engine == null)
             return rejection(prototype, com.game.table.TradeErrorTip.trade_error.kTradeFeatureDisabled_VALUE);
@@ -122,6 +127,7 @@ public final class CommerceClientService {
                     order(engine.mutate(me, id(((ConfirmPlayerTradeRequest) input).getOrderId()), "confirm", d));
                 case "CreateConsignment" -> {
                     var in = (CreateConsignmentRequest) input;
+                    recordSellerSource(d);
                     if (in.getDesignatedBuyerPlayerId() != 0 && homes.homeZoneOf(in.getDesignatedBuyerPlayerId(), d) == 0)
                         throw new Refusal(com.game.table.TradeErrorTip.trade_error.kTradeCounterpartyUnknown_VALUE);
                     yield order(engine.consignment(me, in, d));
@@ -157,20 +163,21 @@ public final class CommerceClientService {
                     }
                     if (after.startsWith("mall:"))
                         after = "";
-                    for (var r : engine.store.list("commerce_id>? AND kind<>1 AND (seller_player_id=? OR "
-                                 + "buyer_player_id=?) ORDER BY commerce_id LIMIT ?",
-                             cursor(after), me, me, limit(in.getLimit(), 100))) {
-                        out.setNextCursor(Long.toUnsignedString(r.getCommerceId()));
-                        if (matchesPrivateActor(r, me, engine.actor())) {
+                    var from = WantedSkillBook.MyCursor.parse(after).orElse(FROM_START);
+                    for (var r : engine.store.history(me, from.createdMs(), from.commerceId(), limit(in.getLimit(), 100))) {
+                        out.setNextCursor(new WantedSkillBook.MyCursor(r.getCreatedMs(), r.getCommerceId()).format());
+                        if (visibleToActor(r, me)) {
                             out.addOrders(view(r));
                         }
                     }
                     yield out.build();
                 }
-                case "PlaceMarketOrder" ->
-                    MarketOrderResponse.newBuilder()
-                        .setOrder(market(engine.market(me, (PlaceMarketOrderRequest) input, d)))
-                        .build();
+                case "PlaceMarketOrder" -> {
+                    var in = (PlaceMarketOrderRequest) input;
+                    if (in.getSide() == MarketOrderSide.MARKET_ORDER_SIDE_SELL)
+                        recordSellerSource(d);
+                    yield MarketOrderResponse.newBuilder().setOrder(market(engine.market(me, in, d))).build();
+                }
                 case "CancelMarketOrder" ->
                     MarketOrderResponse.newBuilder()
                         .setOrder(market(
@@ -179,11 +186,12 @@ public final class CommerceClientService {
                 case "ListMarketOrders" -> {
                     var in = (ListMarketOrdersRequest) input;
                     var out = ListMarketOrdersResponse.newBuilder();
-                    for (var r : engine.store.list(
-                             "commerce_id>? AND seller_player_id=? AND kind=4 AND side<>0 ORDER BY commerce_id LIMIT ?",
-                             cursor(in.getCursor()), me, limit(in.getLimit(), 100))) {
-                        out.setNextCursor(Long.toUnsignedString(r.getCommerceId()));
-                        if (matchesPrivateActor(r, me, engine.actor())) {
+                    var from = WantedSkillBook.MyCursor.parse(in.getCursor()).orElse(FROM_START);
+                    for (var r : engine.store.list("seller_player_id=? AND kind=4 AND side<>0 AND (seller_history_ms>? OR ("
+                                 + "seller_history_ms=? AND commerce_id>?)) ORDER BY seller_history_ms,commerce_id LIMIT ?",
+                             me, from.createdMs(), from.createdMs(), from.commerceId(), limit(in.getLimit(), 100))) {
+                        out.setNextCursor(new WantedSkillBook.MyCursor(r.getCreatedMs(), r.getCommerceId()).format());
+                        if (visibleToActor(r, me)) {
                             out.addOrders(market(r));
                         }
                     }
@@ -192,11 +200,13 @@ public final class CommerceClientService {
                 case "ListTradeMarkets" ->
                     ListTradeMarketsResponse.newBuilder().addAllMarkets(engine.policy.markets()).build();
                 case "GetMarketDepth" -> depth((GetMarketDepthRequest) input, d);
-                case "CreateAuctionLot" ->
-                    AuctionLotResponse.newBuilder()
+                case "CreateAuctionLot" -> {
+                    recordSellerSource(d);
+                    yield AuctionLotResponse.newBuilder()
                         .setLot(lot(engine.lot(me, (CreateAuctionLotRequest) input, d)))
                         .setServerNowMs(engine.clock.getAsLong())
                         .build();
+                }
                 case "PlaceAuctionBid" -> {
                     var in = (PlaceAuctionBidRequest) input;
                     new CommerceMatching(engine).bid(me, id(in.getLotId()), in, d);
@@ -222,7 +232,7 @@ public final class CommerceClientService {
                 case "BrowseCommerceOffers" -> browse((BrowseCommerceOffersRequest) input);
                 case "CreateWantedSkillBookOrder" -> {
                     var in = (CreateWantedSkillBookOrderRequest) input;
-                    var row = engine.createWantedSkillBookOrder(me, "", in, d);
+                    var row = engine.createWantedSkillBookOrder(me, in, d);
                     yield wantedResponse(row, me);
                 }
                 case "FulfillWantedSkillBookOrder" -> {
@@ -236,27 +246,46 @@ public final class CommerceClientService {
             };
         } catch (Refusal denied) {
             return rejection(prototype, denied.tip());
-        } catch (SQLException | IllegalArgumentException failure) {
-            return rejection(prototype,
-                failure instanceof IllegalArgumentException
-                    ? INVALID
-                    : com.game.table.CommonErrorTip.common_error.kServiceUnavailable_VALUE);
+        } catch (SecurityException notCurrentOwner) {
+            return rejection(prototype, CONFLICT); // 角色已换主、已删或正挂在寄售：是确定的拒绝，不是服务故障
+        } catch (IllegalArgumentException invalid) {
+            return rejection(prototype, INVALID);
         } catch (Exception failure) {
             if (failure instanceof InterruptedException)
                 Thread.currentThread().interrupt();
             return rejection(prototype, com.game.table.CommonErrorTip.common_error.kServiceUnavailable_VALUE);
         }
     }
+    /**
+     * 卖家挂货前登记这次会话的来源网络与设备：登记不上就不建单，不然换了人的店铺能带着旧信用继续挂货。
+     * 当面交易、揭榜与集市买单不计店铺信用，不登记。
+     */
+    private void recordSellerSource(Deadline d) throws SQLException {
+        if (credits != null && engine.actor() != null)
+            credits.recordSession(engine.actor(), seller(engine.actor()), false, d);
+    }
+    private static SellerCreditService.Seller seller(SessionContext session) {
+        return new SellerCreditService.Seller(session.getPlayerId(), session.getAccount(), session.getOwnerRevision());
+    }
     /** 私有历史按合同内记录的原账号与 owner_revision 过滤，新主看不到旧主留下的挂单与订单。 */
     static boolean matchesPrivateActor(TradeCommerceRow r, long me, com.game.api.proto.SessionContext actor) throws SQLException {
+        var w = CommerceEngine.workflow(r);
         if (actor == null || actor.getOwnerRevision() <= 0 || actor.getAccount().isEmpty()) {
             return true;
         }
-        var w = CommerceEngine.workflow(r);
         if (r.getSellerPlayerId() == me && identityMatches(w.getSellerIdentity(), actor)) {
             return true;
         }
         return r.getBuyerPlayerId() == me && identityMatches(w.getBuyerIdentity(), actor);
+    }
+
+    /** 私有列表里的一行给不给看。解不开的合同等人工处置，不展示，也不能让它把整页一起带失败。 */
+    private boolean visibleToActor(TradeCommerceRow r, long me) throws SQLException {
+        try {
+            return matchesPrivateActor(r, me, engine.actor());
+        } catch (CommerceEngine.CorruptContract undecodable) {
+            return false;
+        }
     }
 
     private static boolean identityMatches(com.game.proto.trade.TradeRoleIdentity id, com.game.api.proto.SessionContext actor) {
@@ -378,10 +407,10 @@ public final class CommerceClientService {
             .setOrderStateValue(r.getStatus())
             .build();
     }
-    /** 物品名不下发（客户端按 config_id 查表）；装备带强化等级，对齐 Go offerItem。 */
+    /** 物品名不下发（客户端按 config_id 查表）；装备带强化等级，对齐 Go offerItem。实例字节是场景存档里的那一格。 */
     static int enhanceLevel(com.google.protobuf.ByteString instanceProto) {
         try {
-            return com.game.proto.ItemComp.parseFrom(instanceProto).getEquip().getEnhanceLevel();
+            return com.game.player.store.state.BagItemState.parseFrom(instanceProto).getEquipment().getEnhanceLevel();
         } catch (com.google.protobuf.InvalidProtocolBufferException e) {
             return 0;
         }
@@ -409,13 +438,14 @@ public final class CommerceClientService {
 
     private WantedSkillBookOrderResponse wantedResponse(TradeCommerceRow r, long viewerId) throws SQLException {
         return WantedSkillBookOrderResponse.newBuilder()
-                .setOrder(WantedSkillBook.view(r, CommerceEngine.workflow(r).build(), viewerId, engine.wantedSkills()))
+                .setOrder(WantedSkillBook.view(r, CommerceEngine.workflow(r).build(), viewerId))
                 .setServerNowMs(engine.clock.getAsLong())
                 .build();
     }
 
+    /** 开关关掉之后公开榜回「功能未开放」（挂着的单揭不了）；本人的单照常列出，好让发榜人撤单取回悬赏。 */
     private Message listWanted(ListWantedSkillBookOrdersRequest in, long viewerId) throws SQLException {
-        if (engine.wantedSkills() == null) {
+        if (!in.getOnlyMine() && engine.wantedSkills() == null) {
             throw new Refusal(WantedSkillBook.ERR_DISABLED);
         }
         int limit = in.getLimit() == 0 ? 20 : limit(in.getLimit(), 50);
@@ -423,18 +453,15 @@ public final class CommerceClientService {
         var out = ListWantedSkillBookOrdersResponse.newBuilder().setServerNowMs(engine.clock.getAsLong());
         if (in.getOnlyMine()) {
             var rows = engine.listMyWantedSkillBookOrders(viewerId, WantedSkillBook.MyCursor.parse(in.getCursor()), limit);
-            var session = engine.actor();
             for (var r : rows) {
-                var w = CommerceEngine.workflow(r).build();
-                if (session != null && w.hasBuyerIdentity()
-                        && (!session.getAccount().equals(w.getBuyerIdentity().getAccount())
-                            || session.getOwnerRevision() != w.getBuyerIdentity().getOwnerRevision())) {
+                if (!visibleToActor(r, viewerId)) {
                     continue;
                 }
+                var w = CommerceEngine.workflow(r).build();
                 if (filterSkill != 0 && w.getWantedSkillBook().getSkillTableId() != filterSkill) {
                     continue;
                 }
-                out.addOrders(WantedSkillBook.view(r, w, viewerId, engine.wantedSkills()));
+                out.addOrders(WantedSkillBook.view(r, w, viewerId));
             }
             if (rows.size() == limit) {
                 var last = rows.getLast();
@@ -448,7 +475,7 @@ public final class CommerceClientService {
             if (filterSkill != 0 && w.getWantedSkillBook().getSkillTableId() != filterSkill) {
                 continue;
             }
-            out.addOrders(WantedSkillBook.view(r, w, viewerId, engine.wantedSkills()));
+            out.addOrders(WantedSkillBook.view(r, w, viewerId));
         }
         if (rows.size() == limit) {
             var last = rows.getLast();
@@ -464,47 +491,26 @@ public final class CommerceClientService {
                          .orElseThrow(() -> new Refusal(INVALID));
         if (in.getMarketId() != 1)
             throw new Refusal(INVALID);
-        var out = GetMarketDepthResponse.newBuilder().setServerNowMs(engine.clock.getAsLong());
-        engine.store.transaction(d, c -> {
-            for (int side : new int[] {1, 2})
-                try (var q = c.prepareStatement(
-                         "SELECT unit_price,SUM(quantity-filled_quantity) FROM trade_commerce WHERE kind=4 AND side=? "
-                         + "AND market_id=1 AND item_config_id=? AND currency_type=? AND status=3 AND on_order_book=1 AND "
-                         + "filled_quantity<quantity GROUP BY unit_price ORDER BY unit_price "
-                         + (side == 1 ? "DESC" : "ASC") + " LIMIT ?")) {
-                    q.setQueryTimeout(2);
-                    q.setInt(1, side);
-                    q.setInt(2, in.getItemConfigId());
-                    q.setInt(3, market.getCurrencyType());
-                    q.setInt(4, limit(in.getLimit(), 50));
-                    try (var rows = q.executeQuery()) {
-                        while (rows.next()) {
-                            var v = MarketDepthLevel.newBuilder()
-                                        .setUnitPrice(rows.getLong(1))
-                                        .setQuantity(rows.getLong(2));
-                            if (side == 1)
-                                out.addBids(v);
-                            else
-                                out.addAsks(v);
-                        }
-                    }
-                }
-            return null;
-        });
-        return out.build();
+        var depth = engine.store.marketDepth(1, in.getItemConfigId(), market.getCurrencyType(), d);
+        int levels = limit(in.getLimit(), CommerceStore.DEPTH_LEVELS);
+        return GetMarketDepthResponse.newBuilder()
+            .setServerNowMs(engine.clock.getAsLong())
+            .addAllBids(depth.bids().subList(0, Math.min(levels, depth.bids().size())))
+            .addAllAsks(depth.asks().subList(0, Math.min(levels, depth.asks().size())))
+            .build();
     }
 
-    private Message handleCredit(String method, long me, String account, Message input, Message prototype, Deadline d) {
-        long nowMs = clock.getAsLong();
+    private Message handleCredit(String method, SessionContext session, Message input, Message prototype, Deadline d) {
+        long nowMs = clock.getAsLong(), me = session.getPlayerId();
         try {
             CommerceStore.active(d);
             if (me == 0) {
                 throw new Refusal(INVALID);
             }
             return switch (method) {
-                case TradeMethods.GET_SELLER_CREDIT -> getSellerCredit(me, (GetSellerCreditRequest) input, nowMs);
+                case TradeMethods.GET_SELLER_CREDIT -> getSellerCredit(session, (GetSellerCreditRequest) input, nowMs, d);
                 case TradeMethods.SUBMIT_SELLER_REVIEW ->
-                        submitSellerReview(me, account, (SubmitSellerReviewRequest) input, nowMs, d);
+                        submitSellerReview(session, (SubmitSellerReviewRequest) input, nowMs, d);
                 case TradeMethods.GET_MARKET_REFERENCE_PRICE ->
                         getMarketReferencePrice((GetMarketReferencePriceRequest) input, nowMs);
                 case TradeMethods.GET_PLAYER_TRADE_QUOTA ->
@@ -518,20 +524,36 @@ public final class CommerceClientService {
         }
     }
 
-    private SellerCreditResponse getSellerCredit(long me, GetSellerCreditRequest in, long nowMs) throws SQLException {
+    /**
+     * 店铺信用。客户端每次进游戏查一次自己的，顺带登记来源：常用网络与设备靠它攒起来，换了人的店铺也不用等到下一次挂货才清 0。
+     */
+    private SellerCreditResponse getSellerCredit(SessionContext session, GetSellerCreditRequest in, long nowMs, Deadline d)
+            throws SQLException {
         if (credits == null) {
             throw new Refusal(com.game.table.TradeErrorTip.trade_error.kTradeFeatureDisabled_VALUE);
         }
+        long me = session.getPlayerId();
         long targetId = in.getSellerPlayerId() == 0 ? me : in.getSellerPlayerId();
-        SellerCreditService.Profile prof = credits.getProfile(targetId, nowMs);
-        return SellerCreditResponse.newBuilder()
-                .setProfile(SellerCreditService.toView(prof))
-                .setServerNowMs(nowMs)
-                .build();
+        if (targetId == me) {
+            try {
+                credits.recordSession(session, seller(session), true, d);
+            } catch (SQLException | RuntimeException failure) {
+                // 不挡他查看：下次进游戏、下次挂货还会登记。
+                log.warn("[trade] recording the seller source on entry failed seller_id={}", Long.toUnsignedString(me), failure);
+            }
+        }
+        var profile = credits.getProfile(targetId);
+        var view = SellerCreditService.toView(profile).toBuilder();
+        if (targetId == me && engine != null) {
+            view.setListingLimit(engine.listingLimit(profile));
+        }
+        return SellerCreditResponse.newBuilder().setProfile(view).setServerNowMs(nowMs).build();
     }
 
     private SubmitSellerReviewResponse submitSellerReview(
-            long me, String account, SubmitSellerReviewRequest in, long nowMs, Deadline d) throws SQLException {
+            SessionContext session, SubmitSellerReviewRequest in, long nowMs, Deadline d) throws SQLException {
+        long me = session.getPlayerId();
+        String account = session.getAccount();
         if (credits == null || engine == null) {
             throw new Refusal(com.game.table.TradeErrorTip.trade_error.kTradeFeatureDisabled_VALUE);
         }
@@ -546,7 +568,7 @@ public final class CommerceClientService {
         if (!comment.isEmpty()) {
             int rejectTip;
             try {
-                rejectTip = textGuard.checkTradeTitle(me, account == null ? "" : account, comment, d);
+                rejectTip = textGuard.checkTradeTitle(me, account, comment, d);
             } catch (RuntimeException unavailable) {
                 throw new Refusal(TEXT_CHECK_UNAVAILABLE);
             }
@@ -569,14 +591,13 @@ public final class CommerceClientService {
             throw new Refusal(MISSING);
         }
         // 换主后新账号不得替前任买家的历史成交打差评/改信誉分
-        if (!fact.buyerAccount().isEmpty()
-                && (account == null || account.isEmpty() || !fact.buyerAccount().equals(account))) {
+        if (!fact.buyerAccount().isEmpty() && !fact.buyerAccount().equals(account)) {
             throw new Refusal(MISSING);
         }
-        SellerCreditService.ReviewSubmission sub = credits.submitReview(
-                new SellerCreditService.ReviewRequest(fact, rating, comment), nowMs);
+        SellerCreditService.ReviewSubmission sub = credits.submitReview(new SellerCreditService.ReviewRequest(
+                fact, session.getClientIp(), session.getClientDeviceDigest(), rating, comment), nowMs, d);
         return SubmitSellerReviewResponse.newBuilder()
-                .setCountedForScore(sub.review().countedForScore())
+                .setCountedForScore(sub.review().getCountedForScore())
                 .setReplayed(sub.replayed())
                 .setProfile(SellerCreditService.toView(sub.profile()))
                 .setServerNowMs(nowMs)

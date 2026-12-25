@@ -11,7 +11,7 @@ import java.util.Optional;
  * battle 直连面与房间用到的消息号（battle-node-spec §5.1、§7.4）：启动时按「服务裸名 {@value #SERVICE} + 方法名」从契约
  * {@code message_id.txt} 解析（号会被生成器复用空洞，不许写死），缺任何一个即拒绝启动（写法同 {@code SceneMessageIds}）。
  *
- * <p>4 个上行号就是直连面的白名单（§3.5 第 3 道闸）；7 个下行号是房间推送的全部消息。握手的两种类型没有消息号，靠帧里的类型名区分。
+ * <p>上行号就是直连面的白名单（§3.5 第 3 道闸）；下行号是房间推送的全部消息。握手的两种类型没有消息号，靠帧里的类型名区分。
  * 不可变，线程安全。
  */
 public final class BattleMessageIds {
@@ -19,7 +19,7 @@ public final class BattleMessageIds {
     /** 契约服务裸名（{@code proto/battle/player_battle.proto service BattleClientPlayer}）。 */
     public static final String SERVICE = "BattleClientPlayer";
 
-    /** 直连上行的四条客户端 RPC（白名单）。每条都回包，成功也回（应答类型都不是 Empty）。 */
+    /** 直连上行的客户端 RPC（白名单）。每条都回包，成功也回（应答类型都不是 Empty）。 */
     public enum Upstream {
         /** 149 提交行动 → {@code SubmitBattleActionResponse}。 */
         SUBMIT_BATTLE_ACTION("SubmitBattleAction"),
@@ -46,9 +46,14 @@ public final class BattleMessageIds {
         public String method() {
             return method;
         }
+
+        /** 热关停规则按它匹配（该服务的 proto 没有 package）。 */
+        public String rpcPath() {
+            return "/" + SERVICE + "/" + method;
+        }
     }
 
-    /** 房间下行的 7 种推送（{@code MessageContent{id = 0, message_id, serialized_message}}）。 */
+    /** 房间下行的推送（{@code MessageContent{id = 0, message_id, serialized_message}}）。 */
     public enum Notify {
         /** 177 {@code BattleAssignedS2C}：落点分配（大厅公告）。 */
         BATTLE_ASSIGNED("NotifyBattleAssigned", PushCategory.LOBBY_ANNOUNCEMENT),
@@ -103,7 +108,7 @@ public final class BattleMessageIds {
     }
 
     /**
-     * 从契约解析全部 11 个号。
+     * 从契约解析全部上行号与下行号。
      *
      * @throws IllegalStateException 缺号（同步产物与代码不一致：拒绝启动）
      */
@@ -132,7 +137,7 @@ public final class BattleMessageIds {
         return notifyIds.get(notify);
     }
 
-    /** 白名单查询：这个号是不是四条上行之一。 */
+    /** 白名单查询：这个号是不是直连上行。 */
     public Optional<Upstream> upstream(int messageId) {
         return Optional.ofNullable(upstreamById.get(messageId));
     }

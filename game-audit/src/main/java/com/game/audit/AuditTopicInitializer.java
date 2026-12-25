@@ -13,7 +13,7 @@ import org.slf4j.LoggerFactory;
  * 契约不符抛 {@link AuditTopicContractException}。
  * {@link Mode#OWN}（消费方）还会把保留策略等 topic 配置校正到规格并读回确认。连不上 broker 抛 {@link AuditBrokerUnavailableException}。
  *
- * <p>broker 若开着自动建 topic，生产方在核对通过之前不得发送（自动建出来的是默认分区数）——见 scene 的审计管线。
+ * <p>broker 若开着自动建 topic，生产方在核对通过之前不得发送（自动建出来的是默认分区数）——见 game-data 的审计发件箱转发。
  */
 public final class AuditTopicInitializer {
 
@@ -23,8 +23,7 @@ public final class AuditTopicInitializer {
 
     /** 审计 topic 的代次环境变量名（分区数不符时的报错里提示它）。 */
     public static final String AUDIT_GENERATION_ENV = "GAME_AUDIT_TOPIC_GENERATION";
-    /** 日志与报错里对这组 topic 的称呼。 */
-    private static final String GENERIC_LABEL = "Kafka topic";
+
 
     /** 核对方式。 */
     public enum Mode {
@@ -46,18 +45,9 @@ public final class AuditTopicInitializer {
     }
 
     /**
-     * 核对别的 topic 的分区与主人配置（规格见各自的常量类）；副本持久性由各规格类自行核验。日志与报错不写「审计」，分区数不符时提示的代次环境变量是
-     * {@code generationEnv}——否则运维会照着报错去升审计的代次（match-spec 评审问题 7）。对局结果 topic 直接用
-     * {@link BattleResultTopics#ensure}（它带上自己的称呼与 {@link BattleResultTopics#GENERATION_ENV}）。
-     *
-     * @param generationEnv 这组 topic 的代次环境变量名（只进报错文案），不能为空
+     * 同包的规格类用：核对别的 topic 的分区与主人配置，副本持久性由各规格类自行核验。{@code what} 是日志与报错里对这组 topic 的称呼
+     * （如「对局结果 topic」）；{@code generationEnv} 是这组 topic 的代次环境变量名，只进报错文案——报错里写审计的变量，运维就会去升错代次。
      */
-    public static void ensure(TopicAdmin admin, List<TopicSpec> specs, Mode mode, short replicationFactor,
-                              Duration timeout, String generationEnv) {
-        ensureLabeled(admin, specs, mode, replicationFactor, timeout, GENERIC_LABEL, generationEnv);
-    }
-
-    /** 同包的规格类用：{@code what} 是日志与报错里对这组 topic 的称呼（如「对局结果 topic」）。 */
     static void ensureLabeled(TopicAdmin admin, List<TopicSpec> specs, Mode mode, short replicationFactor,
                               Duration timeout, String what, String generationEnv) {
         ensureLabeled(admin, specs, mode, replicationFactor, timeout, what, generationEnv, false);
@@ -66,9 +56,7 @@ public final class AuditTopicInitializer {
     /** {@code allowInPlacePartitionGrowth = true} 时允许审计 topic 原地增加分区（actual >= spec），减分区仍须换代。 */
     static void ensureLabeled(TopicAdmin admin, List<TopicSpec> specs, Mode mode, short replicationFactor,
                               Duration timeout, String what, String generationEnv, boolean allowInPlacePartitionGrowth) {
-        if (generationEnv == null || generationEnv.isBlank()) {
-            throw new IllegalArgumentException("代次环境变量名不能为空");
-        }
+
         long deadline = System.nanoTime() + timeout.toNanos();
         List<String> names = specs.stream().map(TopicSpec::name).toList();
         Map<String, Integer> existing = admin.partitionCounts(names, remaining(deadline));

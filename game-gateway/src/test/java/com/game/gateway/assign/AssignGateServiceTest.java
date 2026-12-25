@@ -67,7 +67,7 @@ class AssignGateServiceTest {
                 new ZoneRow(Integer.MIN_VALUE, "另一高位区", 0, 100, "", null, false, 0, 0, 0)), System::nanoTime);
         var queue = mock(com.game.gateway.queue.LoginQueue.class);
         var tokens = new com.game.gateway.queue.QueueTokens("unit-only-queue-key".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        String id = com.game.gateway.queue.QueueTokens.newQueueId();
+        String id = "a-0123456789abcdef0123456789abcdef";
         String token = tokens.sign(id, -1, 200);
         org.mockito.Mockito.when(queue.lookup(-1, id)).thenReturn(new com.game.gateway.queue.LoginQueue.Waiting(2, 3));
         var service = new AssignGateService(directory, gates, issuer,

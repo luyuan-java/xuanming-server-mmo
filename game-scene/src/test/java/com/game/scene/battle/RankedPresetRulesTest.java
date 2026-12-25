@@ -10,16 +10,17 @@ import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleRouting;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.RankedMatchContext;
+import com.game.proto.RankedMemberLoadout;
 import com.game.proto.RankedPresetSelection;
 import com.game.proto.eBattleOutcome;
 import com.game.proto.match.MatchMode;
 import com.game.scene.equip.EquipmentCraftService;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.WorldTestAccess;
+import com.game.table.CommonErrorTip.common_error;
 import com.game.table.ConfigTables;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Optional;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -70,27 +71,9 @@ class RankedPresetRulesTest {
                 .build();
         ScenePlayer veteran = WorldTestAccess.player(10002L, 3, 85, "老号", 2, List.of(), "acc2", vetState);
 
-        RankedMatchContext ctx = RankedMatchContext.newBuilder()
-                .setSeasonId(0)
-                .setRuleVersion(sceneBattleTables.ranked().rule().getRuleVersion())
-                .setConfigFingerprint(sceneBattleTables.ranked().configFingerprint())
-                .setTeamSize(1)
-                .setUseFreePreset(true)
-                .build();
-        RankedPresetSelection sel = RankedPresetSelection.newBuilder()
-                .setCharacterPresetId(101)
-                .setPetPresetId(201)
-                .build();
-
-        Optional<BattlePlayerSnapshot> nOpt = RankedPresetRules.buildCompetitiveSnapshot(
-                newbie, sceneBattleTables, ctx, sel, ROUTING, 1_700_000_000L);
-        Optional<BattlePlayerSnapshot> vOpt = RankedPresetRules.buildCompetitiveSnapshot(
-                veteran, sceneBattleTables, ctx, sel, ROUTING, 1_700_000_000L);
-        assertThat(nOpt).isPresent();
-        assertThat(vOpt).isPresent();
-
-        BattlePlayerSnapshot ns = nOpt.get();
-        BattlePlayerSnapshot vs = vOpt.get();
+        RankedMatchContext ctx = context(101, 201, 10001L, 10002L);
+        BattlePlayerSnapshot ns = accepted(newbie, ctx, 1);
+        BattlePlayerSnapshot vs = accepted(veteran, ctx, 1);
 
         // 六项派生、参考职业、等级、技能等级、动作候选、装备/道具零泄露完全一致
         assertThat(ns.getClassId()).isEqualTo(1).isEqualTo(vs.getClassId());
@@ -130,12 +113,71 @@ class RankedPresetRulesTest {
         assertThat(np.getSkillRanksMap()).isEqualTo(vp.getSkillRanksMap());
         assertThat(np.getSkillTableIdsList()).isEqualTo(vp.getSkillTableIdsList());
         assertThat(np.getPetTableId()).isEqualTo(np.getCombatPetTableId());
+        assertThat(np.getPetName()).as("默认外观的临时宝宝不发中文种类名，引擎按种类号下发令牌").isEmpty();
         assertThat(vp.getPetName()).isEqualTo("高配灵宠");
 
-        // 指纹不匹配 fail-closed 拒绝
-        RankedMatchContext badCtx = ctx.toBuilder().setConfigFingerprint("0000").build();
-        assertThat(RankedPresetRules.buildCompetitiveSnapshot(newbie, sceneBattleTables, badCtx, sel, ROUTING, 1_700_000_000L))
-                .isEmpty();
+        // 出战宝宝没起过名：外观照用、名字留空
+        veteran.pets().find(88001L).rename("");
+        assertThat(accepted(veteran, ctx, 1).getPets(0).getPetTableId()).isEqualTo(6);
+        assertThat(accepted(veteran, ctx, 1).getPets(0).getPetName()).isEmpty();
+    }
+
+    /** 失败分支与错误码（C++ {@code BuildCompetitiveBattleSnapshot}）：版本与预设是请求问题，指纹不一致是两边配表不同步。 */
+    @Test
+    void 规则版本_配表指纹_预设不符各回各的码_不替玩家挑默认预设() {
+        ScenePlayer player = WorldTestAccess.player(10001L, 1, 1, "新人", 1, List.of(), "acc1",
+                PlayerState.getDefaultInstance());
+        RankedMatchContext ctx = context(101, 201, 10001L);
+
+        assertThat(build(player, ctx.toBuilder().setRuleVersion(0).build(), 1).tip())
+                .as("版本填 0 也不放行").isEqualTo(common_error.kInvalidParameter_VALUE);
+        assertThat(build(player, ctx.toBuilder().setConfigFingerprint("0000").build(), 1).tip())
+                .isEqualTo(common_error.kFeatureUnavailable_VALUE);
+        assertThat(build(player, ctx.toBuilder().clearMembers().build(), 1).tip())
+                .as("名单里没有本人").isEqualTo(common_error.kInvalidParameter_VALUE);
+        assertThat(build(player, context(201, 101, 10001L), 1).tip())
+                .as("人物与宝宝预设填反").isEqualTo(common_error.kInvalidParameter_VALUE);
+        assertThat(build(player, context(101, 0, 10001L), 1).tip())
+                .as("没开放无宠时宝宝预设必填").isEqualTo(common_error.kInvalidParameter_VALUE);
+        assertThat(RankedPresetRules.buildCompetitiveSnapshot(player, sceneBattleTables, context(101, 0, 10001L), 1,
+                ROUTING, 1_700_000_000L, true).snapshot().getPetsList()).as("残局与克隆局允许无宠").isEmpty();
+    }
+
+    /** 守心（103）与护主（203）只在每侧 3 人及以上的对人局提供；打怪（人数传 0）不限。 */
+    @Test
+    void 支援预设按每侧人数开放_打怪不限() {
+        ScenePlayer player = WorldTestAccess.player(10001L, 1, 1, "新人", 1, List.of(), "acc1",
+                PlayerState.getDefaultInstance());
+        for (RankedMatchContext ctx : List.of(context(103, 201, 10001L), context(101, 203, 10001L))) {
+            assertThat(build(player, ctx, 1).tip()).isEqualTo(common_error.kInvalidParameter_VALUE);
+            accepted(player, ctx, 3);
+            accepted(player, ctx, 5);
+            accepted(player, ctx, 0);
+        }
+    }
+
+    private static RankedMatchContext context(int characterPresetId, int petPresetId, long... playerIds) {
+        RankedMatchContext.Builder ctx = RankedMatchContext.newBuilder()
+                .setRuleVersion(sceneBattleTables.ranked().rule().getRuleVersion())
+                .setConfigFingerprint(sceneBattleTables.ranked().configFingerprint())
+                .setUseFreePreset(true);
+        for (long playerId : playerIds) {
+            ctx.addMembers(RankedMemberLoadout.newBuilder().setPlayerId(playerId)
+                    .setPresets(RankedPresetSelection.newBuilder()
+                            .setCharacterPresetId(characterPresetId).setPetPresetId(petPresetId)));
+        }
+        return ctx.build();
+    }
+
+    private static RankedPresetRules.CompetitiveSnapshot build(ScenePlayer player, RankedMatchContext ctx, int pvpTeamSize) {
+        return RankedPresetRules.buildCompetitiveSnapshot(
+                player, sceneBattleTables, ctx, pvpTeamSize, ROUTING, 1_700_000_000L, false);
+    }
+
+    private static BattlePlayerSnapshot accepted(ScenePlayer player, RankedMatchContext ctx, int pvpTeamSize) {
+        RankedPresetRules.CompetitiveSnapshot built = build(player, ctx, pvpTeamSize);
+        assertThat(built.tip()).isZero();
+        return built.snapshot();
     }
 
     @Test

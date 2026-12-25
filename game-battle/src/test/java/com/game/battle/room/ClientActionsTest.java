@@ -6,12 +6,14 @@ import static com.game.battle.room.RoomHarness.C;
 import static com.game.battle.room.RoomHarness.D;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.battle.engine.BattleConstants;
 import com.game.battle.room.RoomHarness.FakeLink;
 import com.game.battle.testing.FakeBattleData;
 import com.game.proto.AddObserverRequest;
 import com.game.proto.BaseAttributesComp;
 import com.game.proto.BattleAction;
 import com.game.proto.BattleActorState;
+import com.game.proto.BattleAutoCommand;
 import com.game.proto.BattleStateS2C;
 import com.game.proto.CreateBattleRequest;
 import com.game.proto.GetBattleStateRequest;
@@ -21,8 +23,15 @@ import com.game.proto.StopWatchBattleRequest;
 import com.game.proto.StopWatchBattleResponse;
 import com.game.proto.SubmitBattleActionRequest;
 import com.game.proto.SubmitBattleActionResponse;
+import com.game.proto.SurrenderBattleRequest;
+import com.game.proto.SurrenderBattleResponse;
+import com.game.proto.TurnResultS2C;
 import com.game.proto.eBattleActionType;
+import com.game.proto.eBattleActorType;
+import com.game.proto.eBattleSkillBlockReason;
 import com.game.proto.eBattleTicketRole;
+import com.game.table.MatchErrorTip;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /** 直连上的四条客户端 RPC（基线 {@code room.cpp:672-772}、{@code :931-1020}；battle-node-spec §5.2–§5.5、§13.2）。 */
@@ -134,6 +143,7 @@ class ClientActionsTest {
         observe(6005, C);
         submit(A, 6005, RoomHarness.skill(FakeBattleData.SKILL_DAMAGE, B));
         submit(B, 6005, RoomHarness.skill(FakeBattleData.SKILL_DAMAGE, A));
+        h.startReadyRound(6005);
         long deadline = h.service().room(6005).actionDeadlineMs;
 
         BattleStateS2C forA = state(A, 6005);
@@ -143,6 +153,10 @@ class ClientActionsTest {
         assertThat(forA.getActionDeadlineMs()).isEqualTo(deadline);
         assertThat(actor(forA, A).getSkillCooldownRoundsMap()).containsKey(FakeBattleData.SKILL_DAMAGE);
         assertThat(actor(forA, B).getSkillCooldownRoundsMap()).isEmpty();
+        assertThat(actor(forA, A).getSkillBlockReasonsMap()).as("禁用原因由引擎只给本人回填")
+                .containsExactly(Map.entry(FakeBattleData.SKILL_DAMAGE, eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_COOLDOWN));
+        assertThat(actor(forA, B).getSkillBlockReasonsMap()).isEmpty();
+        assertThat(forC.getActorsList()).allSatisfy(x -> assertThat(x.getSkillBlockReasonsMap()).isEmpty());
         assertThat(forA.getSelfItemsList()).hasSize(1);
         assertThat(forC.getActorsList()).allSatisfy(x -> assertThat(x.getSkillCooldownRoundsMap()).isEmpty());
         assertThat(forC.getSelfItemsList()).isEmpty();
@@ -164,23 +178,97 @@ class ClientActionsTest {
 
         // B 一发必杀打死 A（2V1，A 死后 D 还在，房间继续）
         submit(B, 6006, RoomHarness.skill(FakeBattleData.SKILL_NUKE, A));
-        h.scheduler.advance(6000);
+        h.scheduler.advance(com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
         assertThat(h.service().room(6006)).isNotNull();
         assertThat(actor(state(A, 6006), A).getIsDead()).isTrue();
         assertThat(setAuto(A, 6006, true).getErrorMessage().getId()).isEqualTo(1009);
     }
 
     @Test
-    void 自动_成功时应答体为空_翻转立即结算() {
+    void 自动_应答回填本回合的窗口_指令齐了随后开打() {
         h.create(h.pve(6007, A).setBattleConfigId(RoomHarness.DUNGEON_TANK));
         FakeLink a = h.connect(6007, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
 
         SetAutoBattleResponse response = setAuto(A, 6007, true);
 
-        assertThat(response.toByteArray()).isEmpty();
+        assertThat(response.hasErrorMessage()).isFalse();
+        assertThat(response.getActionWindowStartMs()).isEqualTo(RoomHarness.T0);
+        assertThat(response.getActionDeadlineMs()).as("开自动不缩短收集时间").isEqualTo(RoomHarness.T0 + BattleConstants.ACTION_TIMEOUT_MS);
+        assertThat(response.getAutoCommandsList()).as("还没手动下过令，没有可存的").isEmpty();
+        assertThat(a.messageIds()).as("应答先于 139").isEmpty();
+        h.scheduler.advance(0);
         assertThat(a.messageIds()).containsExactly(139);
         assertThat(setAuto(A, 6007, true).hasErrorMessage()).isFalse();
-        assertThat(a.messageIds()).as("全自动时重复开启不结算").hasSize(1);
+        h.scheduler.advance(0);
+        assertThat(a.messageIds()).as("上一回合还在演，重复开启不提前开打").hasSize(1);
+    }
+
+    /** 别人看得到自动指令，就等于知道他下一手出什么。 */
+    @Test
+    void 自动指令存最近一次手动的_应答与补拉与139都只给本人_取消就清空() {
+        h.create(h.pvp(6041, A, B));
+        observe(6041, C);
+        FakeLink a = h.connect(6041, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
+        FakeLink b = h.connect(6041, B, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
+        FakeLink c = h.connect(6041, C, eBattleTicketRole.BATTLE_TICKET_ROLE_OBSERVER);
+        BattleAction cast = RoomHarness.skill(FakeBattleData.SKILL_DAMAGE, B);
+        submit(A, 6041, cast);
+
+        SetAutoBattleResponse reply = setAuto(A, 6041, true);
+
+        BattleAutoCommand saved = playerCommand(cast);
+        assertThat(reply.getAutoCommandsList()).containsExactly(saved);
+        assertThat(state(A, 6041).getSelfAutoCommandsList()).as("重连后靠补拉找回").containsExactly(saved);
+        assertThat(state(B, 6041).getSelfAutoCommandsList()).isEmpty();
+        assertThat(state(C, 6041).getSelfAutoCommandsList()).isEmpty();
+
+        submit(B, 6041, RoomHarness.action(eBattleActionType.BATTLE_ACTION_DEFEND, 0));
+        h.startReadyRound(6041);
+        assertThat(a.parsed(139, TurnResultS2C.parser())).singleElement()
+                .satisfies(turn -> assertThat(turn.getState().getSelfAutoCommandsList()).containsExactly(saved));
+        assertThat(b.parsed(139, TurnResultS2C.parser())).singleElement()
+                .satisfies(turn -> assertThat(turn.getState().getSelfAutoCommandsList()).isEmpty());
+        assertThat(c.parsed(158, TurnResultS2C.parser())).singleElement()
+                .satisfies(turn -> assertThat(turn.getState().getSelfAutoCommandsList()).isEmpty());
+
+        assertThat(setAuto(A, 6041, false).getAutoCommandsList()).isEmpty();
+        assertThat(state(A, 6041).getSelfAutoCommandsList()).isEmpty();
+    }
+
+    @Test
+    void 上一局带来的自动指令_不会的技能不存_目标不带过来_关闭时带上也不理() {
+        h.create(h.pvp(6042, A, B));
+        SetAutoBattleRequest.Builder request = SetAutoBattleRequest.newBuilder().setBattleId(6042)
+                .addCarriedCommands(playerCommand(RoomHarness.skill(999, 777)))
+                .addCarriedCommands(playerCommand(RoomHarness.skill(FakeBattleData.SKILL_NUKE, 777)));
+
+        assertThat(h.service().setAuto(A, request.setEnabled(false).build()).getAutoCommandsList()).isEmpty();
+        assertThat(h.service().setAuto(A, request.setEnabled(true).build()).getAutoCommandsList())
+                .containsExactly(playerCommand(RoomHarness.skill(FakeBattleData.SKILL_NUKE, 0)));
+    }
+
+    private static BattleAutoCommand playerCommand(BattleAction action) {
+        return BattleAutoCommand.newBuilder().setActorType(eBattleActorType.BATTLE_ACTOR_TYPE_PLAYER).setAction(action).build();
+    }
+
+    // ---------------------------------------------------------------- 投降
+
+    @Test
+    void 投降_解锁前回引擎tip_解锁后表决通过_应答只带表决态且对局收尾() {
+        h.create(h.pvp(6040, A, B));
+        BattleRoom room = h.service().room(6040);
+        SurrenderBattleRequest agree = SurrenderBattleRequest.newBuilder().setBattleId(6040).setAgree(true).build();
+        assertThat(h.service().surrender(A, agree).getErrorMessage().getId())
+                .isEqualTo(MatchErrorTip.match_error.kMatchBattleSurrenderTooEarly_VALUE);
+        for (int round = 1; round < BattleConstants.PVP_SURRENDER_UNLOCK_ROUND; round++) {
+            h.service().resolveRound(room);
+        }
+
+        SurrenderBattleResponse response = h.service().surrender(A, agree);
+
+        assertThat(response.hasErrorMessage()).as("引擎的成功码是 1000，不能当错误回给客户端").isFalse();
+        assertThat(response.getVoteState().getPassed()).isTrue();
+        assertThat(h.service().room(6040)).isNull();
     }
 
     // ---------------------------------------------------------------- 165

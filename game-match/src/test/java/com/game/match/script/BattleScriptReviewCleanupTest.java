@@ -23,20 +23,20 @@ class BattleScriptReviewCleanupTest {
 
     @Test
     void 保留期配置缺省或0取180天_越出30至365天拒启() {
-        MatchProperties defaultProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+        MatchProperties defaultProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
         assertThat(defaultProps.scriptReviewRetentionDays()).isEqualTo(180);
 
-        MatchProperties zeroProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null, 0);
+        MatchProperties zeroProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, 0);
         assertThat(zeroProps.scriptReviewRetentionDays()).isEqualTo(180);
 
-        MatchProperties minProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null, 30);
+        MatchProperties minProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, 30);
         assertThat(minProps.scriptReviewRetentionDays()).isEqualTo(30);
 
-        MatchProperties maxProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null, 365);
+        MatchProperties maxProps = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, 365);
         assertThat(maxProps.scriptReviewRetentionDays()).isEqualTo(365);
 
         for (int bad : new int[] {-1, 1, 29, 366, 999}) {
-            assertThatThrownBy(() -> new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null, bad))
+            assertThatThrownBy(() -> new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, bad))
                     .isInstanceOf(IllegalArgumentException.class);
         }
     }

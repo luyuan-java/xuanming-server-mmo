@@ -1,7 +1,9 @@
 package com.game.match.script;
 
+import com.game.common.workshard.LoopLiveness;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MatchMetrics.RetentionTarget;
+import com.game.match.support.FleetLoops;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Executors;
@@ -33,6 +35,7 @@ public final class BattleScriptReviewCleanup implements AutoCloseable {
     private final int batchSize;
     private final int maxPagesPerRound;
     private final ScheduledExecutorService scheduler;
+    private final LoopLiveness liveness = new LoopLiveness("match", "script_review_purge", INTERVAL);
     private volatile boolean closed;
     private BattleScriptStore.ReviewCursor cursor = BattleScriptStore.ReviewCursor.START;
 
@@ -55,7 +58,15 @@ public final class BattleScriptReviewCleanup implements AutoCloseable {
                 Thread.ofPlatform().name(THREAD_NAME).daemon(true).factory());
     }
 
+    /** 这个循环的活性，由装配绑到指标上；失败的那一轮不算跑完，一直失败由停摆告警报出来。 */
+    public LoopLiveness liveness() {
+        return liveness;
+    }
+
     public void start() {
+        if (!FleetLoops.runHere(liveness)) {
+            return;
+        }
         scheduler.scheduleWithFixedDelay(this::runQuietly, INITIAL_DELAY.toMillis(), INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
     }
 
@@ -65,6 +76,7 @@ public final class BattleScriptReviewCleanup implements AutoCloseable {
             if (deleted > 0) {
                 log.info("battle script review retention cleanup deleted rows={} retention={}", deleted, retention);
             }
+            liveness.markCompleted();
         } catch (Throwable e) {
             if (metrics != null) {
                 metrics.retentionPurgeFailed(RetentionTarget.BATTLE_SCRIPT_REVIEW);
@@ -110,6 +122,7 @@ public final class BattleScriptReviewCleanup implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        liveness.close();
         scheduler.shutdownNow();
     }
 }

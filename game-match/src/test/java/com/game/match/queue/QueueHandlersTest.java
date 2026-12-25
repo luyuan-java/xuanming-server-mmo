@@ -22,6 +22,7 @@ import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.FixedRatingReader;
 import com.game.match.testing.InMemoryTicketStore;
 import com.game.match.testing.ManualRedisClock;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.DefaultTicketHealing;
 import com.game.match.ticket.QueueRef;
 import com.game.match.ticket.TicketState;
@@ -61,8 +62,8 @@ class QueueHandlersTest {
     private final FakePlayerStatus players = new FakePlayerStatus();
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
-    private final QueueService service = new QueueService(new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null),
-            players, store, new DefaultTicketHealing(store), new FixedRatingReader(), new FakeGatherLauncher(),
+    private final QueueService service = new QueueService(new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null),
+            PlayModes.defaults(), players, store, new DefaultTicketHealing(store), new FixedRatingReader(), new FakeGatherLauncher(),
             new MatchIds(new Snowflake(7), () -> true, () -> false), metrics, REDIS_KEYS, () -> "ticket-1");
     private final List<MatchMethodHandler> handlers = List.of(new QueueHandlers.Join(service, metrics), new QueueHandlers.Cancel(service),
             new QueueHandlers.Status(service));
@@ -99,7 +100,7 @@ class QueueHandlersTest {
 
     private static ByteString busy() {
         return JoinQueueResponse.newBuilder().setErrorCode(16004)
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16004).addParameters("服务器繁忙,请稍后再试")).build().toByteString();
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(16004)).build().toByteString();
     }
 
     private static JoinQueueRequest join1v1() {
@@ -264,7 +265,7 @@ class QueueHandlersTest {
 
         assertThat(reply.getTipId()).as("业务拒绝在应答体里，不走信封").isZero();
         assertThat(reply.getBody()).isEqualTo(JoinQueueResponse.newBuilder().setErrorCode(16004)
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16004).addParameters("缺少玩家身份")).build().toByteString());
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(16004)).build().toByteString());
         assertThat(store.ticketOf(VICTIM)).as("没进游戏的会话不能替别人排队（修基线 B1）").isEmpty();
     }
 

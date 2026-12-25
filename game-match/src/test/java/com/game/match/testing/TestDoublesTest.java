@@ -405,7 +405,7 @@ class TestDoublesTest {
     private static LocalObserverOperation observerOriginal(BattlePlacement placement, long observerId) {
         return LocalObserverOperation.create(placement, observerId,
                 BattleRouting.newBuilder().setZoneId(2).setGateNodeId(1).setGateInstanceId("gate-z2").setSessionId(9).build(),
-                "观众", new java.util.UUID(placement.getBattleId(), observerId).toString(), ManualRedisClock.DEFAULT_START_MS);
+                "观众", new java.util.UUID(placement.getBattleId(), observerId).toString(), ManualRedisClock.DEFAULT_START_MS, 0L);
     }
 
     private static AddObserverRequest addRequest(long battleId, long observerId) {

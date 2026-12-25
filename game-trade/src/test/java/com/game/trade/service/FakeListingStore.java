@@ -71,10 +71,10 @@ public final class FakeListingStore implements ListingStore {
     }
 
     @Override
-    public long countListings(ListingQuery query, Deadline deadline) {
+    public long countListings(ListingQuery query, long maxRows, Deadline deadline) {
         enter("CountListings", deadline);
         lastQuery = query;
-        return total;
+        return Math.min(total, maxRows);
     }
 
     @Override

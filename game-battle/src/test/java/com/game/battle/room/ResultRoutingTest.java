@@ -41,6 +41,7 @@ class ResultRoutingTest {
         assertThat(h.service().createBattle(request.build(), origin).hasErrorMessage()).isFalse();
         h.service().submit(A, SubmitBattleActionRequest.newBuilder().setBattleId(battleId)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, MONSTER)).build());
+        h.startReadyRound(battleId);
         assertThat(h.service().room(battleId)).as("房间应当已打完").isNull();
     }
 
@@ -83,6 +84,7 @@ class ResultRoutingTest {
 
         h.service().submit(A, SubmitBattleActionRequest.newBuilder().setBattleId(12004)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, MONSTER)).build());
+        h.startReadyRound(12004);
 
         assertThat(a.messageIds()).containsSubsequence(139, 150);
         assertThat(h.settlementsOut()).isEmpty();
@@ -100,6 +102,7 @@ class ResultRoutingTest {
 
         h.service().submit(A, SubmitBattleActionRequest.newBuilder().setBattleId(12005)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, MONSTER)).build());
+        h.startReadyRound(12005);
 
         assertThat(h.settlementsOut()).as("快照来自 scene，照常结算（scene-battle-spec §7.18）").hasSize(1);
         assertThat(h.settlementsOut().get(0).getPlayerId()).isEqualTo(A);

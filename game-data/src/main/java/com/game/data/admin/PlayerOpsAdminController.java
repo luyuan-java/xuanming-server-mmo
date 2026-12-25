@@ -1,13 +1,12 @@
 package com.game.data.admin;
 
+import com.game.data.DataProperties;
 import com.game.data.ops.OpsException;
 import com.game.data.ops.OpsRequests;
-import com.game.data.recall.RecallExecutor;
+import com.game.data.ops.OrphanPlayerDetacher;
 import com.game.data.snapshot.SnapshotDiffService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Map;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -24,23 +23,16 @@ public class PlayerOpsAdminController {
 
     public static final String PATH = "/admin/players";
 
-    public record DetachOrphanBody(String reason) {}
+    public record DetachOrphanBody(String reason, OpsRequests.Approval approval) {}
 
     private final SnapshotDiffService diff;
-    private final RecallExecutor recallExecutor;
+    private final OrphanPlayerDetacher orphans;
+    private final DataProperties props;
 
-    @Autowired
-    public PlayerOpsAdminController(SnapshotDiffService diff, ObjectProvider<RecallExecutor> recallExecutor) {
-        this(diff, recallExecutor == null ? null : recallExecutor.getIfAvailable());
-    }
-
-    public PlayerOpsAdminController(SnapshotDiffService diff) {
-        this(diff, (RecallExecutor) null);
-    }
-
-    public PlayerOpsAdminController(SnapshotDiffService diff, RecallExecutor recallExecutor) {
+    public PlayerOpsAdminController(SnapshotDiffService diff, OrphanPlayerDetacher orphans, DataProperties props) {
         this.diff = diff;
-        this.recallExecutor = recallExecutor;
+        this.orphans = orphans;
+        this.props = props;
     }
 
     /**
@@ -55,17 +47,18 @@ public class PlayerOpsAdminController {
                 snapshot == null ? null : OpsRequests.u64("snapshot", snapshot), atMs);
     }
 
-    /** 摘除无写权行/无存档行的离线孤儿角色（需运维口令与操作人头，经 {@link AdminAuthFilter} 鉴权）。 */
+    /** 摘除无写权行/无存档行的离线孤儿角色（经 {@link AdminAuthFilter} 鉴权，另要双人复核：删掉的行撤不回）。 */
     @PostMapping(PATH + "/{player}/detach-orphan")
     public Map<String, Object> detachOrphan(@PathVariable("player") String player,
                                             @RequestBody(required = false) DetachOrphanBody body,
                                             HttpServletRequest request) {
-        if (recallExecutor == null) {
-            throw new OpsException(HttpStatus.NOT_IMPLEMENTED, OpsException.NOT_IMPLEMENTED,
-                    "当前实例未装配孤儿角色摘除执行器");
-        }
-        String reason = body == null || body.reason() == null ? null : OpsRequests.text("reason", body.reason());
         String operator = AdminAuthFilter.operator(request.getHeader(AdminAuthFilter.OPERATOR_HEADER));
-        return recallExecutor.detachOrphanPlayer(OpsRequests.u64("player", player), operator, reason);
+        DualControl.require("detach_orphan", player, body == null ? null : body.approval(), operator, null);
+        if (!props.ops().enabled()) {
+            throw new OpsException(HttpStatus.SERVICE_UNAVAILABLE, OpsException.OPS_DISABLED,
+                    "ops writes are disabled (game.data.ops.enabled=false)");
+        }
+        String reason = OpsRequests.reason(body.reason());
+        return orphans.detach(OpsRequests.u64("player", player), operator, reason);
     }
 }

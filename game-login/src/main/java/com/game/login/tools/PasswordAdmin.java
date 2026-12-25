@@ -24,23 +24,25 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 存量口令迁移工具（同 mmorpg {@code go/login/cmd/password_admin}）：只给<b>已存在</b>、还没有 Argon2id 哈希的账号写一次哈希；
- * 不注册新账号、不改密 / 重置，口令不进命令行参数、日志与 SQL 文件。
+ * 口令账号的写入工具（同 mmorpg {@code go/login/cmd/password_admin}），login 自己从不写口令：缺省给已有、还没有 Argon2id 哈希的账号写一次哈希；
+ * {@code --create} 开通一个新的口令账号，账号已存在就拒绝。不改密：要重置，先由 DBA 把那一行的 {@code password_hash} 置 NULL。
+ * 口令不进命令行参数、日志与 SQL 文件。
  *
  * <p>用法（在仓库根目录，game-login 已打包）：
  * <pre>
  * export GAME_NAMESPACE=game        # 部署命名空间，必须与服务进程同值（不设 = game；也可以用 -Dgame.namespace=game）
- * export GAME_PASSWORD_ADMIN_JDBC_URL='jdbc:mysql://127.0.0.1:3306/&lt;库名 = 部署命名空间&gt;?user=...&amp;password=...'
+ * export GAME_PASSWORD_ADMIN_JDBC_URL='jdbc:mysql://127.0.0.1:4000/&lt;库名 = 部署命名空间&gt;'   # 里面带账号口令会被拒绝
+ * export MMORPG_SQL_REPAIR_USER=... MMORPG_SQL_REPAIR_PASSWORD=... MMORPG_SQL_REPAIR_PRINCIPAL='...@%'   # 人工修复专用的库账号
  * java -cp game-login/target/game-login-0.1.0-SNAPSHOT.jar -Dloader.main=com.game.login.tools.PasswordAdmin \
- *      org.springframework.boot.loader.launch.PropertiesLauncher --account &lt;账号&gt; [--password-stdin] [--expect-database &lt;库名&gt;]
+ *      org.springframework.boot.loader.launch.PropertiesLauncher --account &lt;账号&gt; [--create] [--password-stdin] [--expect-database &lt;库名&gt;]
  * </pre>
- * 口令从终端读两遍（不回显）；{@code --password-stdin} 从标准输入读恰好两行（批处理用）。JDBC URL（含库名与账号口令）只从环境变量读，
+ * 口令从终端读两遍（不回显）；{@code --password-stdin} 从标准输入读恰好两行（批处理用）。JDBC URL 只从环境变量读，
  * 变量名可用 {@code --jdbc-url-env} 换。
  *
  * <p>部署命名空间与服务进程同口径绑定（{@link GameNamespaceBinder}：{@code -Dgame.namespace} 优先于环境变量 {@code GAME_NAMESPACE}，不设为 game，
  * 空串与非法值拒绝），连同来源打印到标准错误；
  * 连上库后、<b>读口令之前</b>核对 {@code SELECT DATABASE()} 等于期望库名（规格：库名 = 命名空间；{@code --expect-database} 只是给库名偏离规格的
- * 存量部署的应急开关），不一致退出 2、不读口令、不写库——URL 指错库时不会给另一个部署的账号设口令（与服务进程、AuditFallbackReplay、assetopfix
+ * 存量部署的应急开关），不一致退出 2、不读口令、不写库——URL 指错库时不会给另一个部署的账号设口令（与服务进程、assetopfix
  * 同一套核对，{@link NamespaceDatabaseCheck}）。
  *
  * <p>退出码 0 成功、1 失败、2 参数解析错误（未知参数 / 缺值 / {@code --expect-database} 为空，同基线）或命名空间非法 / 库名核对不过（Java 版新增）。
@@ -69,12 +71,6 @@ public final class PasswordAdmin {
         System.exit(code);
     }
 
-    /** 没有系统属性的 {@link #run(List, Map, Map, Console, InputStream, Connections, PrintStream, PrintStream)}（测试用）。 */
-    static int run(List<String> args, Map<String, String> env, Console console, InputStream stdin,
-                   Connections connections, PrintStream out, PrintStream err) {
-        return run(args, env, Map.of(), console, stdin, connections, out, err);
-    }
-
     /**
      * @param env              环境变量（JDBC URL、部署命名空间）
      * @param systemProperties 系统属性（部署命名空间 {@code -Dgame.namespace}）
@@ -84,6 +80,7 @@ public final class PasswordAdmin {
         String account = null;
         String urlEnv = DEFAULT_URL_ENV;
         String expectDatabase = null;
+        boolean create = false;
         boolean passwordStdin = false;
         // 参数解析错误回 2（同基线 Go flag 包），其余失败回 1
         for (int i = 0; i < args.size(); i++) {
@@ -107,6 +104,7 @@ public final class PasswordAdmin {
                         }
                     }
                 }
+                case "--create" -> create = true;
                 case "--password-stdin" -> passwordStdin = true;
                 default -> {
                     err.println("未知参数：" + arg);
@@ -142,7 +140,7 @@ public final class PasswordAdmin {
             err.println(e.getMessage());
             return 2;
         }
-        // migrate 自己也会关连接；JDBC 的 close 对已关的连接是空操作
+        // writeHash 自己也会关连接；JDBC 的 close 对已关的连接是空操作
         try (Connection connection = connections.open(url)) {
             // 读口令、写库之前核对库名：命名空间与库必须属于同一个部署
             String mismatch = NamespaceDatabaseCheck.verify(connection, expectDatabase, namespace, EXPECT_DATABASE_HINT);
@@ -152,22 +150,26 @@ public final class PasswordAdmin {
             }
             String password = passwordStdin ? readPasswordLines(stdin) : readPasswordTwice(console);
             String encoded = Argon2id.hash(password, new SecureRandom());
-            migrate(connection, account, encoded);
-            out.println("已为既有账号写入口令哈希");
+            writeHash(connection, account, encoded, create);
+            out.println(create ? "password account created" : "password hash written");
             return 0;
         } catch (IllegalArgumentException | IllegalStateException e) {
             err.println("失败：" + e.getMessage());
             return 1;
         } catch (SQLException e) {
-            // 不打异常消息：驱动的消息可能原样带 URL（「No suitable driver found for <url>」），里面有库口令
+            // 驱动报的错不打消息：可能原样带 URL（「No suitable driver found for <url>」），里面有库口令。
+            // 没有 SQLState 的是连接入口自己的拒绝（URL 带口令、缺账号变量、连上的不是声明的账号、写入被冻结），固定文案，要让运维看见
             err.println("失败：数据库出错 SQLState=" + e.getSQLState() + " errorCode=" + e.getErrorCode() + " "
-                    + e.getClass().getSimpleName());
+                    + (e.getSQLState() == null ? e.getMessage() : e.getClass().getSimpleName()));
             return 1;
         }
     }
 
-    /** 一个事务里：锁住账号行 → 恰好一行、还没有 Argon2id 哈希 → 写入 → 恰好影响一行 → 提交。 */
-    static void migrate(Connection connection, String account, String encoded) throws SQLException {
+    /**
+     * 一个事务里：锁住账号行 → 按有没有这一行、有没有哈希决定做不做 → 写入 → 恰好影响一行 → 提交。
+     * 两个 {@code --create} 同时跑：行还不存在时锁不住谁，后到的撞主键失败。
+     */
+    static void writeHash(Connection connection, String account, String encoded, boolean create) throws SQLException {
         try (connection) {
             connection.setAutoCommit(false);
             int rows = 0;
@@ -184,20 +186,26 @@ public final class PasswordAdmin {
                     }
                 }
             }
-            if (rows != 1) {
+            if (create != (rows == 0)) {
                 connection.rollback();
-                throw new IllegalStateException("账号必须已存在且恰好一行，实际 " + rows + " 行（本工具不注册新账号）");
+                throw new IllegalStateException(create
+                        ? "account already exists; run without --create to set the password of an account that has none"
+                        : "account does not exist; pass --create to provision a new password account");
             }
             if (alreadyMigrated) {
                 connection.rollback();
                 throw new IllegalStateException("账号已有 Argon2id 哈希；本工具不支持改密 / 重置");
             }
-            try (PreparedStatement update = connection.prepareStatement(
-                    "UPDATE account SET password_hash = ? WHERE account = ?")) {
-                update.setQueryTimeout(TIMEOUT_SECONDS);
-                update.setString(1, encoded);
-                update.setString(2, account);
-                int affected = update.executeUpdate();
+            try (PreparedStatement write = connection.prepareStatement(create
+                    ? "INSERT INTO account (password_hash, account, created_at) VALUES (?, ?, ?)"
+                    : "UPDATE account SET password_hash = ? WHERE account = ?")) {
+                write.setQueryTimeout(TIMEOUT_SECONDS);
+                write.setString(1, encoded);
+                write.setString(2, account);
+                if (create) {
+                    write.setLong(3, System.currentTimeMillis());
+                }
+                int affected = write.executeUpdate();
                 if (affected != 1) {
                     connection.rollback();
                     throw new IllegalStateException("写入影响了 " + affected + " 行，应恰好 1 行");

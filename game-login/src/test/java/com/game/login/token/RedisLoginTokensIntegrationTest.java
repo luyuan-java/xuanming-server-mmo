@@ -382,6 +382,27 @@ class RedisLoginTokensIntegrationTest {
     }
 
     @Test
+    void 退出登录_拿当前或已轮换掉的refresh都吊销整个家族_宽限重放随之失效_同账号其他登录不受影响() {
+        TokenPair current = issue();
+        assertThat(tokens.revokeFamilyOf(current.refreshToken())).isTrue();
+        assertThat(exists(familyKey(current))).isFalse();
+        assertThat(exists(refreshKey(current))).as("家族头一并删除").isFalse();
+        assertThat(index(account).contains(familyId(current))).as("已从账号索引摘掉").isFalse();
+        assertThat(tokens.validateAccess(current.accessToken())).isEmpty();
+        assertThat(tokens.revokeFamilyOf(current.refreshToken())).as("再退一次：家族已不在").isFalse();
+
+        // 轮换的应答丢了、玩家随即退出：手里只有旧的那一枚
+        TokenPair old = issue();
+        TokenPair unseen = refresh(old.refreshToken()).orElseThrow();
+        TokenPair other = issue();
+        assertThat(tokens.revokeFamilyOf(old.refreshToken())).isTrue();
+        assertThat(refresh(old.refreshToken())).as("宽限窗口内也拿不回那一对").isEmpty();
+        assertThat(refresh(unseen.refreshToken())).isEmpty();
+        assertThat(tokens.validateAccess(unseen.accessToken())).isEmpty();
+        assertThat(tokens.validateAccess(other.accessToken())).as("另一次登录不受影响").isPresent();
+    }
+
+    @Test
     void 判定为重用但吊销失败_抛存储异常_不带令牌_家族仍在() {
         TokenPair first = issue();
         TokenPair second = refresh(first.refreshToken()).orElseThrow();
@@ -391,6 +412,8 @@ class RedisLoginTokensIntegrationTest {
 
         assertThatThrownBy(() -> tokens.refresh(first.refreshToken())).isInstanceOf(TokenStoreException.class)
                 .hasMessageNotContaining(first.refreshToken()).hasMessageNotContaining(familyId(first)).hasNoCause();
+        assertThatThrownBy(() -> tokens.revokeFamilyOf(second.refreshToken())).as("退出登录同样不能说成已吊销")
+                .isInstanceOf(TokenStoreException.class).hasMessageNotContaining(second.refreshToken()).hasNoCause();
         assertThat(exists(familyKey(first))).as("没能吊销：家族还活着，等运维处理").isTrue();
     }
 

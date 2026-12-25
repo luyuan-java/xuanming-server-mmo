@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.proto.ZoneRedirect;
 import com.game.player.store.PlayerStore.HandOffMode;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.testing.FakePlayerRepository.PendingHandOff;
 import com.game.scene.testing.RecordingLocations.PendingPlacement;
 import com.game.scene.world.PlayerSave;
@@ -260,18 +261,18 @@ class TravelFakesTest {
     }
 
     @Test
-    void 存储替身_记下交出的模式_两参数形式是HOLD() {
+    void 存储替身_记下交出的模式() {
         FakePlayerRepository repo = new FakePlayerRepository();
         PlayerSave frozen = new PlayerSave(1001, 9, 4, 2, new Vec3(7, 8, 9), null);
 
-        repo.handOff(frozen, HandOffMode.RELEASE, outcome -> { });
-        repo.handOff(frozen, outcome -> { });
+        repo.handOff(frozen, SaveAudit.NONE, HandOffMode.RELEASE, outcome -> { });
+        repo.handOff(frozen, SaveAudit.NONE, HandOffMode.HOLD, outcome -> { });
 
         PendingHandOff release = repo.takeHandOff();
         PendingHandOff hold = repo.takeHandOff();
         assertThat(release.mode()).isEqualTo(HandOffMode.RELEASE);
         assertThat(release.frozen()).isSameAs(frozen);
         assertThat(hold.mode()).isEqualTo(HandOffMode.HOLD);
-        assertThatThrownBy(() -> repo.handOff(frozen, null, outcome -> { })).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> repo.handOff(frozen, SaveAudit.NONE, null, outcome -> { })).isInstanceOf(NullPointerException.class);
     }
 }

@@ -194,8 +194,8 @@ public final class OpsJobRunner implements SmartLifecycle {
 
     // ------------------------------------------------------------------ 提交与执行
 
-    /** 本实例正在执行的作业（排障用）；空闲为空。 */
-    public Optional<Long> currentJobId() {
+    /** 本实例正在执行的作业，空闲为空；用例等作业收尾用。 */
+    Optional<Long> currentJobId() {
         JobContext ctx = current;
         return ctx == null ? Optional.empty() : Optional.of(ctx.jobId());
     }

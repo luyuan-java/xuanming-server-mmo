@@ -47,7 +47,7 @@ class FestivalBeastBattleEngineTest {
     @BeforeAll
     static void loadTables() {
         tables = ConfigTables.load(Path.of("../config-data/tables"));
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
 
         activityRow = tables.festivalBeastActivity().all().stream()
                 .findFirst()

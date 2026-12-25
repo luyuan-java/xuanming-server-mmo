@@ -27,6 +27,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param clientAdvertiseHost    票据（177 / 补签）与目录 {@code client_host} 里给<b>客户端</b>的直连主机；不配（null / 空白）= 取
  *                               {@code game.advertise-host}。与控制面的通告地址分开（deploy-ci-spec Q9）：端口映射 / NodePort 部署时，客户端要的是
  *                               宿主可达的地址，{@code rpc_host} 要的是容器网络内的服务名，二者必然不同（同 gate 的 advertise-port 与 client-port 之分）
+ * @param clientWsBaseUrl        小游戏走的 WebSocket 基地址；不配时 {@code BattleNode} 取环境变量 {@code CLIENT_WS_BASE_URL}，都没有 = 不接小游戏
+ * @param plannedDrainBudget     停机信号之后先等在打的房间打完，最多等这么久；缺省 0 = 不等（集群给 300 s，宽限期跟着放长）
  */
 @ConfigurationProperties("game.battle")
 public record BattleProperties(

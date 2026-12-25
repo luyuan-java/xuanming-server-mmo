@@ -68,6 +68,27 @@ public final class ServerTextIds {
     /** 奖励来信 */
     public static final int SERVER_MAIL_SENDER_REWARD = 201009;
 
+    /** 赠礼收回通知 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_REVOKED_TITLE = 201010;
+
+    /** 好友赠送给您的礼物「{0}」，因赠礼方的付款被支付渠道撤销，已按规则收回。礼单号：{1}。如有疑问请联系客服。 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_REVOKED_BODY_FMT = 201011;
+
+    /** 收到好友赠礼 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_RECEIVED_TITLE = 201012;
+
+    /** 好友 {0} 送给您一份礼物「{1}」，已经到账。外观可在衣柜查看，手记典藏可在游历手记查看。礼单号：{2}。 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_RECEIVED_BODY_FMT = 201013;
+
+    /** 赠礼退款通知 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_REFUNDED_TITLE = 201014;
+
+    /** 您送给好友的礼物，对方已经拥有，{0} 灵石已原数退回。礼单号：{1}。 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_REFUNDED_OWNED_BODY_FMT = 201015;
+
+    /** 您送给好友的礼物没能送达，{0} 灵石已原数退回。礼单号：{1}。 */
+    public static final int SERVER_MAIL_COSMETIC_GIFT_REFUNDED_UNDELIVERED_BODY_FMT = 201016;
+
     /** 状态 #{0} */
     public static final int SERVER_BATTLE_STATUS_FALLBACK_NAME_FMT = 202001;
 
@@ -500,10 +521,10 @@ public final class ServerTextIds {
     /** 活动所需玩法或当前状态暂不满足参与条件 */
     public static final int SERVER_ACTIVITY_CONDITION_NOT_MET = 202144;
 
-    /** 完成主要战斗可获得精进材料自选份数（每周一补充150份，最多滚存4周/600份，仙途轻享卡生效中：胜局含1份可交易）。 */
+    /** 完成主要战斗可获得精进材料自选份数（每周一补充150份，最多滚存4周/600份，全绑定自用，时间保值不淘汰）。 */
     public static final int SERVER_MATERIAL_REWARD_WEEKLY_LIGHT_CARD = 202145;
 
-    /** 完成主要战斗可获得精进材料自选份数（每周一补充150份，最多滚存4周/600份，全绑定；开通仙途轻享卡可解锁胜局可交易产出）。 */
+    /** 完成主要战斗可获得精进材料自选份数（每周一补充150份，最多滚存4周/600份，全绑定自用，时间保值不淘汰）。 */
     public static final int SERVER_MATERIAL_REWARD_WEEKLY_BOUND = 202146;
 
     /** 完成主要战斗可获得首套材料自选份数（首套总池660份，无每日限制）。 */
@@ -706,6 +727,9 @@ public final class ServerTextIds {
 
     /** 当前状态暂不可前往试炼 */
     public static final int SERVER_TRIAL_JOURNAL_ENTER_UNAVAILABLE = 202213;
+
+    /** {0} · {1} */
+    public static final int SERVER_SUPPORT_SOURCE_EQUIP_AFFIX_FMT = 202214;
 
 
     private ServerTextIds() {

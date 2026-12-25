@@ -81,7 +81,7 @@ public final class SeedListingService {
             return true;
         }
         metrics.seedListing(SeedResult.REJECTED);
-        log.error("[trade] 拒绝 SeedListing：运行模式 {} 不是 dev / test", runMode);
+        log.error("[trade] SeedListing refused: run mode {} is not dev / test", runMode);
         return false;
     }
 
@@ -93,7 +93,7 @@ public final class SeedListingService {
     public SeedListingResponse seed(SeedListingRequest in, Deadline deadline) {
         final String method = TradeMethods.SEED_LISTING;
         if (!enabled()) {
-            throw new IllegalStateException("运行模式 " + runMode + " 不开放播种（调用方应先 admit）");
+            throw new IllegalStateException("listing seeding is closed in run mode " + runMode + ", call admit() first");
         }
         if (!ListingRules.validSeedRequest(in)) {
             return reject(TradeTip.INVALID_SEED_REQUEST, SeedResult.REJECTED);
@@ -110,12 +110,12 @@ public final class SeedListingService {
         try {
             listingId = listingIds.getAsLong();
         } catch (RuntimeException e) {
-            log.error("[trade] {}: 领 listing_id 失败 seller={}", method, Long.toUnsignedString(seller), e);
+            log.error("[trade] {}: failed to allocate listing_id seller={}", method, Long.toUnsignedString(seller), e);
             return reject(TradeTip.LISTING_ID_UNAVAILABLE, SeedResult.ERROR);
         }
         if (listingId == 0) {
             // 发号器保证不返回 0；真出现就是发号源 bug，绝不能写进主键（:89-93）
-            log.error("[trade] {}: 发号返回了 listing_id=0 seller={}", method, Long.toUnsignedString(seller));
+            log.error("[trade] {}: the id source returned listing_id=0 seller={}", method, Long.toUnsignedString(seller));
             return reject(TradeTip.LISTING_ID_UNAVAILABLE, SeedResult.ERROR);
         }
 
@@ -144,13 +144,13 @@ public final class SeedListingService {
         try {
             store.insertListing(row, deadline);
         } catch (RuntimeException e) {
-            log.error("[trade] {}: InsertListing 失败 listing_id={} seller={}", method, Long.toUnsignedString(listingId),
+            log.error("[trade] {}: InsertListing failed listing_id={} seller={}", method, Long.toUnsignedString(listingId),
                     Long.toUnsignedString(seller), e);
             return reject(TradeTip.STORE_FAULT, SeedResult.ERROR);
         }
 
         metrics.seedListing(SeedResult.OK);
-        log.info("[trade] {} 成功 listing_id={} seller={} market_zone={} category={} notice_end_ms={} sale_end_ms={}", method,
+        log.info("[trade] {} succeeded listing_id={} seller={} market_zone={} category={} notice_end_ms={} sale_end_ms={}", method,
                 Long.toUnsignedString(listingId), Long.toUnsignedString(seller), Integer.toUnsignedString(homeZone),
                 row.category(), Long.toUnsignedString(row.noticeEndMs()), Long.toUnsignedString(row.saleEndMs()));
         return SeedListingResponse.newBuilder().setListingId(listingId).setMarketZone(homeZone).build();

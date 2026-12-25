@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.proto.ClientForward;
 import com.game.common.RunMode;
+import com.game.common.killswitch.KillSwitch;
 import com.game.proto.MessageContent;
 import com.game.proto.PlayerSkillComp;
 import com.game.proto.ActorCreateS2C;
@@ -31,7 +32,10 @@ import com.game.table.CommonErrorTip;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,6 +46,7 @@ class ClientRequestHandlerTest {
     private static final long LINK = 1;
     private static final SceneMessageIds IDS = Contracts.IDS;
 
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private RecordingSink sink;
     private FakePlayerRepository repo;
     private SceneWorld world;
@@ -55,7 +60,7 @@ class ClientRequestHandlerTest {
         repo = new FakePlayerRepository();
         AtomicLong ids = new AtomicLong(5000);
         FakeSceneTables tables = new FakeSceneTables();
-        world = new SceneWorld(tables, IDS, sink, repo, ids::incrementAndGet, new ManualClock(), SceneMetrics.noop());
+        world = new SceneWorld(tables, IDS, sink, repo, ids::incrementAndGet, new ManualClock(), new SceneMetrics(meters));
         handler = new ClientRequestHandler(world, Contracts.REGISTRY, IDS);
         scene1 = world.createScene(1);
         scene2 = world.createScene(2);
@@ -240,6 +245,32 @@ class ClientRequestHandlerTest {
         assertThat(toA.get(0).getId()).isEqualTo(77L);
         GetCurrencyListResponse response = GetCurrencyListResponse.parseFrom(toA.get(0).getSerializedMessage());
         assertThat(response.getErrorMessage().getId()).isEqualTo(1006);
+    }
+
+    /** gate 只按 gate 自己的身份判热关停；点名场景类型或本节点实例的规则在场景派发前生效。 */
+    @Test
+    void 热关停命中_不进处理器_回应答内1003且不计故障_应答Empty的不回_没命中的照常() throws Exception {
+        List<String> blocked = new ArrayList<>();
+        KillSwitch killSwitch = new KillSwitch(-1, System::nanoTime);
+        killSwitch.addNodeType("SceneNodeService");
+        killSwitch.onBlocked(blocked::add);
+        killSwitch.setRules(Map.of("type/SceneNodeService/SceneSceneClientPlayer/*", new KillSwitch.Rule(true, "", 0)));
+        KillSwitch.installGlobal(killSwitch);
+        try {
+            forward(11, 1001, IDS.enterScene(), enterSceneRequest(2, 0, 0), 5);
+            forward(11, 1001, IDS.sceneInfoC2S(), SceneInfoRequest.getDefaultInstance(), 6);
+            forward(11, 1001, IDS.listSkills(), ListSkillsRequest.getDefaultInstance(), 7);
+        } finally {
+            KillSwitch.installGlobal(null);
+        }
+
+        List<MessageContent> toA = sink.to(LINK, 11);
+        assertThat(toA).extracting(MessageContent::getId).containsExactly(5L, 7L);
+        assertThat(tipOf(toA.get(0))).isEqualTo(1003);
+        assertThat(entitySceneOf(11)).as("63 没进处理器").isSameAs(scene1);
+        assertThat(ListSkillsResponse.parseFrom(toA.get(1).getSerializedMessage()).hasSkillList()).isTrue();
+        assertThat(blocked).containsExactly("SceneSceneClientPlayer.EnterScene", "SceneSceneClientPlayer.SceneInfoC2S");
+        assertThat(meters.find("rpc.inband.fault").counters()).as("运维主动关的不算服务端故障").isEmpty();
     }
 
     @Test

@@ -14,7 +14,7 @@ import javax.crypto.spec.SecretKeySpec;
  * C++ {@code gate_spectate_ticket} 同算法）。凭证字节 = {@link SpectateTicket} 的序列化，客户端原样转交、不解析。
  *
  * <p>签名 = HMAC-SHA256(密钥, payload 序列化字节) 的 <b>64 字节小写 hex ASCII</b>（与 gate 令牌、battle 直连票据同口径）。验签对象是 payload 的原字节，
- * gate 验过才反序列化，两版不必对 protobuf 的编码细节达成一致。密钥与 gate / battle 令牌分域（{@link SpectateSecretPolicy}）。
+ * gate 验过才反序列化，两版不必对 protobuf 的编码细节达成一致。密钥与 gate / battle 令牌分域（{@link com.game.common.startup.ProductionGate}）。
  *
  * <p>无状态，线程安全（每次调用新建 {@code Mac}）。
  */

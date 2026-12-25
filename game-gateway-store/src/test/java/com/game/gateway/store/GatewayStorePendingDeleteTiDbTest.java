@@ -3,7 +3,6 @@ package com.game.gateway.store;
 import static org.junit.jupiter.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.game.common.player.PlayerRouteAuthority;
 import com.game.common.sql.testing.AuthoritySqlFixture;
 import java.math.*;
 import java.sql.*;
@@ -25,9 +24,9 @@ class GatewayStorePendingDeleteTiDbTest {
     private static final String ACCOUNT="pending-delete-account",PARAMS="?connectTimeout=3000&socketTimeout=3000";
     private static final long NOW=1_800_000_000_000L;
     private static final ObjectMapper JSON=new ObjectMapper();
-    @Test void 真TiDB_区服pendingDelete_两个生产writer沿围栏等待并唯一最后写()throws Exception{run(Kind.ZONE,false,1);}
+    @Test void 真TiDB_区服pendingDelete_两个生产writer等待自然键并唯一最后写()throws Exception{run(Kind.ZONE,false,1);}
     @Test void 真TiDB_白名单pendingDelete_两个生产writer等待自然键并唯一最后备注()throws Exception{run(Kind.WHITELIST,false,1);}
-    @Test void 真TiDB_区服相同route前缀普通INSERT负控只容一个writer()throws Exception{run(Kind.ZONE,true,1);}
+    @Test void 真TiDB_区服普通INSERT负控只容一个writer()throws Exception{run(Kind.ZONE,true,1);}
     @Test void 真TiDB_白名单复合主键普通INSERT五轮负控只容一份()throws Exception{run(Kind.WHITELIST,true,5);}
     private static void run(Kind kind,boolean plain,int rounds)throws Exception{
         for(int round=0;round<rounds;round++)try(var h=new Harness(kind)){h.compete(plain);}
@@ -49,7 +48,7 @@ class GatewayStorePendingDeleteTiDbTest {
             if(!r.next())throw new SQLException("缺owned连接标识");String id=decimal(r.getString(1));if(r.next())throw new SQLException("owned连接不唯一");b.check();return id;
         }}
     }
-    /** 3秒仅为单调成功观察门槛；不承诺底层BEGIN、route64和commit在此期限终止。 */
+    /** 3秒仅为单调成功观察门槛；不承诺底层BEGIN和commit在此期限终止。 */
     private static final class Budget{
         private volatile long until;
         void arm(){if(until!=0)throw new IllegalStateException("争用预算不能续时");until=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);}
@@ -115,7 +114,7 @@ class GatewayStorePendingDeleteTiDbTest {
     private static GatewayStore store(DataSource ds,TransactionOperations tx)throws Exception{
         var factory=new SqlSessionFactoryBean();factory.setDataSource(ds);var sessions=factory.getObject();if(sessions==null)throw new IllegalStateException("缺MyBatis工厂");
         sessions.getConfiguration().setDefaultStatementTimeout(3);sessions.getConfiguration().addMapper(GatewayStoreMapper.class);
-        return new GatewayStore(new SqlSessionTemplate(sessions).getMapper(GatewayStoreMapper.class),tx,()->NOW,ds);
+        return new GatewayStore(new SqlSessionTemplate(sessions).getMapper(GatewayStoreMapper.class),tx,()->NOW);
     }
     private static final class Worker{
         final String role;final Harness h;final Pinned source;final Trace trace=new Trace();final TransactionOperations tx;final GatewayStore store;
@@ -138,7 +137,6 @@ class GatewayStorePendingDeleteTiDbTest {
         Done execute(boolean plain){Object value=null;Throwable failure=null;
             try{if(!plain)value=h.kind==Kind.ZONE?store.upsertZone(zone(role)):store.addWhitelist(ZONE,ACCOUNT,role);
                 else value=tx.execute(status->{Connection c=DataSourceUtils.getConnection(source);try{
-                    if(h.kind==Kind.ZONE)PlayerRouteAuthority.lockConfigurationZone(c,ZONE,3);
                     String sql=h.kind==Kind.ZONE?"INSERT INTO zone_config(zone_id,name,created_at,updated_at) VALUES(?,?,?,?)":"INSERT INTO zone_whitelist(zone_id,account,note) VALUES(?,?,?)";
                     try(var insert=c.prepareStatement(sql)){h.budget.check();insert.setQueryTimeout(3);insert.setInt(1,ZONE);if(h.kind==Kind.ZONE){insert.setString(2,role);insert.setLong(3,NOW);insert.setLong(4,NOW);}else{insert.setString(2,ACCOUNT);insert.setString(3,role);}assertEquals(1,insert.executeUpdate());}
                     return h.kind==Kind.ZONE?store.zone(ZONE).orElseThrow():store.whitelist(ZONE).stream().filter(r->r.account().equals(ACCOUNT)).findFirst().orElseThrow();
@@ -164,7 +162,7 @@ class GatewayStorePendingDeleteTiDbTest {
             this.kind=kind;
             try{
                 String root=System.getProperty("game.it.authority.jdbc",System.getProperty("game.it.mysql"));org.junit.jupiter.api.Assumptions.assumeTrue(root!=null&&!root.isBlank(),"未配置真实Gateway TiDB");
-                var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jgw_pending",false,List.of(ZONE));
+                var options=AuthoritySqlFixture.Options.fromEnvironment(root,System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jgw_pending",false);
                 try(var lease=AuthoritySqlFixture.beginUnpublishedWithPlayerBaseSchema(options)){
                     lease.withSchema((c,principal,database)->{new ResourceDatabasePopulator(new ClassPathResource("db/game-gateway-schema.sql")).populate(c);return null;});fixture=lease.publish();
                 }
@@ -172,7 +170,6 @@ class GatewayStorePendingDeleteTiDbTest {
                 GatewayStore seeder=store(normal,seedTx);if(kind==Kind.ZONE)seeder.upsertZone(zone("seed"));else seeder.addWhitelist(ZONE,ACCOUNT,"seed");
                 holder=fixture.schemaConnection();observer=fixture.schemaConnection();assertEquals(fixture.database(),holder.getCatalog());assertEquals(fixture.database(),observer.getCatalog());
                 shapes.put(kind.table,Shape.read(observer,fixture.database(),kind.table,kind.primary));
-                if(kind==Kind.ZONE)shapes.put("zone_merge_fence",Shape.read(observer,fixture.database(),"zone_merge_fence",List.of("zone_id","shard")));
                 inspectionSource=new Pinned(normal.getConnection(),budget);inspection=store(inspectionSource,new TransactionTemplate(new DataSourceTransactionManager(inspectionSource)));
                 first=new Worker("writer1",this,normal.getConnection());second=new Worker("writer2",this,normal.getConnection());
             }catch(Exception|Error failure){observe(failure);try{close();}catch(Exception|Error cleanup){retain(cleanup);if(cleanup!=failure)failure.addSuppressed(cleanup);}throw failure;}
@@ -251,7 +248,7 @@ class GatewayStorePendingDeleteTiDbTest {
                     String raw=r.getString("KEY_INFO");if(raw==null||raw.length()>16384)throw new SQLException("KEY_INFO形状未知","0A000");
                     JsonNode info;try{info=JSON.readTree(raw);}catch(Exception invalid){throw new SQLException("KEY_INFO不是已校准JSON","0A000");}
                     if(!fixture.database().equals(info.path("db_name").asText()))throw new SQLException("owned边数据库不同","08007");
-                    String table=info.path("table_name").asText();Shape shape=shapes.get(table);if(shape==null)throw new SQLException("等待边不在owned正式目标或route前缀","08007");
+                    String table=info.path("table_name").asText();Shape shape=shapes.get(table);if(shape==null)throw new SQLException("等待边不在owned正式目标","08007");
                     KeyMatch matched=shape.validate(info);result.add(new Edge(waiter,holding,table,matched.lockKind(),matched.keyIdentity()));if(result.size()>2)throw new SQLException("owned边超过本三事务边界","08007");
                 }}budget.check();
             }catch(SQLException e){observe(e);throw safe("owned DATA_LOCK_WAITS观测未就绪",e);}
@@ -260,12 +257,8 @@ class GatewayStorePendingDeleteTiDbTest {
         boolean validGraph(List<Edge> edges){
             if(edges.size()!=2||edges.stream().anyMatch(e->e.waiter().equals("holder")))return false;
             if(!edges.stream().map(Edge::waiter).collect(java.util.stream.Collectors.toSet()).equals(Set.of("writer1","writer2")))return false;
-            if(kind==Kind.WHITELIST){
-                if(edges.stream().anyMatch(e->!e.table().equals(kind.table)))return false;
-                for(String writer:List.of("writer1","writer2")){String current=writer;Set<String> seen=new HashSet<>();while(!current.equals("holder")){if(!seen.add(current))return false;String node=current;Edge edge=edges.stream().filter(e->e.waiter().equals(node)).findFirst().orElse(null);if(edge==null)return false;current=edge.holder();}}return true;
-            }
-            Edge business=edges.stream().filter(e->e.holder().equals("holder")&&e.table().equals("zone_config")).findFirst().orElse(null);
-            return business!=null&&edges.stream().anyMatch(e->!e.waiter().equals(business.waiter())&&e.holder().equals(business.waiter())&&e.table().equals("zone_merge_fence"));
+            for(String writer:List.of("writer1","writer2")){String current=writer;Set<String> seen=new HashSet<>();while(!current.equals("holder")){if(!seen.add(current))return false;String node=current;Edge edge=edges.stream().filter(e->e.waiter().equals(node)).findFirst().orElse(null);if(edge==null)return false;current=edge.holder();}}
+            return true;
         }
         @Override public void close()throws Exception{
             if(!workersTerminated)retain(new SQLException("normal actor尚未确认终结","08007"));
@@ -291,7 +284,6 @@ class GatewayStorePendingDeleteTiDbTest {
             Set<List<String>> tuples=new HashSet<>();
             if(table.equals("zone_config"))tuples.add(List.of(Integer.toString(ZONE)));
             else if(table.equals("zone_whitelist"))tuples.add(List.of(Integer.toString(ZONE),ACCOUNT));
-            else if(table.equals("zone_merge_fence"))for(int shard=0;shard<64;shard++)tuples.add(List.of(Integer.toString(ZONE),Integer.toString(shard)));
             else throw new SQLException("不是本fixture正式目标表","08007");
             Map<String,List<String>> ints=new HashMap<>(),common=new HashMap<>();
             if(clustered){
@@ -329,7 +321,7 @@ class GatewayStorePendingDeleteTiDbTest {
                 if(!info.path("handle_type").asText().isEmpty()||!info.path("handle_value").asText().isEmpty())throw new SQLException("index与record形状混淆","0A000");
                 JsonNode values=info.get("index_values");if(values==null||!values.isArray()||values.size()!=primary.size())throw new SQLException("PRIMARY index_values列数未知","0A000");
                 List<String> tuple=new ArrayList<>();for(JsonNode value:values){if(!value.isTextual())throw new SQLException("v8.5.8 index_values不是string数组","0A000");tuple.add(value.textValue());}tuple=List.copyOf(tuple);
-                if(!tuples.contains(tuple))throw new SQLException("PRIMARY值不是本owned自然键或64片","08007");
+                if(!tuples.contains(tuple))throw new SQLException("PRIMARY值不是本owned自然键","08007");
                 return new KeyMatch("PRIMARY_INDEX",identity(info,table,tuple));
             }
             if(info.hasNonNull("index_values"))throw new SQLException("record不应携带index_values","0A000");

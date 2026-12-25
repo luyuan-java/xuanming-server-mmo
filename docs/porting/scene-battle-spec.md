@@ -52,7 +52,7 @@
 
 - **冻结的权威**：基线是 scene 实体上的 `InBattleComp{battle_id, battle_node_id, deadline_ms, state, prepare_deadline_ms}`（`battle_comp.proto:16-22`），不落库；
   伴生 Redis 锁 `battle:lock:{pid}`（值 = battle_id）与上下文 `battle:ctx:{pid}`（组件序列化），所有删 / 续都「值等于本局才动」（`pb.cpp:170-191`）。
-- **Java 的根本前提不同**：断线即写回、释放、移除实例，重连从库新建实例（`SceneWorld.java:1384-1415`；`PARITY.md:91` ①）。内存冻结活不过任何一次断线，
+- **Java 的根本前提不同**：重连、顶号时旧实例写回、释放、移除，从库新建实例（`SceneWorld.onTakeoverRequested`）；断线先保留 25 秒，月卡有效的转离线托管，到点同样移除。内存冻结活不过任何一次重连，
   所以 **Java 的锁不再只是咨询性的，而是承重的**：备战时先把锁写成功再回 match，写失败就拒绝；锁独占，被别的局占着就拒绝（D3）。
 - **锁的形态**：锁与上下文合成一个 Hash `game:battle:{<pid>}:lock`（字段 `b n s d p`），「锁与 ctx 同生共死」由结构保证（D2）。
 - **结算幂等**：账本进 `player_state.battle_ledger`（新字段 9），与货币 / 背包 / 宝宝 / 任务同一次带 `owner_epoch` 围栏的 MySQL 写；
@@ -66,7 +66,7 @@
   `ScenePlayer.inBattle()`，客户端入口按方法声明 `BattlePolicy`（缺省 REJECT，D11），再加一张参数化「闸门矩阵」测试钉住。
 - **与 5.2 互斥**：63 先判战斗在途（3023）再判换图在途（3014）；`PrepareBattle` 拒绝 `switchPhase ≠ NONE`；进入 FREEZING 前复查战斗在途；
   FREEZING 期间到达的结算回 DEFERRED、零副作用。
-- **修掉的基线残留（多数只在故障路径上可见）**：进场恢复完成前结算回 DEFERRED（D20）；FIGHTING 判废加 10 s 宽限、判废前先查本局待结算记录（D21）；
+- **修掉的基线残留（多数只在故障路径上可见）**：进场恢复完成前结算回 DEFERRED（D20）；FIGHTING 判废加 10 s 宽限、判废前先查本局待结算记录（D21；2026-12-25 起生产改为到期查 SQL 终局，§7.9）；
   探测出错不再当成已销账（D15）；单槽覆盖丢奖消失（D13）。
 - **宝宝参战**：快照与结算回写逐项照基线（死宝宝不参战、技能不过滤、按现算上限夹、阵亡回满、推一次 184）。
 - **gate 拒绝战斗上行**：Java 已对齐（2026-10-15 起两版都回带请求 id 的信封 1003，原为 23 `{1003}`）；6.3 把拒绝提前到 GM 闸之后、热关停与待处理队列之前，回到基线位置（D12，`MessageRoute.directOnly`，§7.19）。
@@ -293,8 +293,8 @@ Redisson 不保证这一点（`PARITY.md:91` 记过 NOSCRIPT 重发时命令被�
 | 整理背包 | 192 | 1005 | 合法性 1005 → 缺背包 1003 → 层不一致 → **1005** | `snap.cpp:160-172` |
 | 资产通道 | Dubbo debit / credit | `RETRY{27002}`，**不记账** | 第 7 步：冻结 27003（第 5 步）与中止占位（第 6 步，战斗中也允许）之后 | `asset.cpp:750-796` |
 | 放技能（施法者） | 84 | `7004 kSkillCannotBeCastInCurrentState` | 查表之后、目标之前 | `skill.cpp:219-229` |
-| 放技能（目标） | 84 | `7002 kSkillInvalidTarget` | 目标类型之后 | `skill.cpp:410-414` |
-| 施法点目标已进战斗 / 实时 buff | — | 丢弃 / 不落 | — | `skill.cpp:703-712`；`buff.cpp:107-115`（两版都不生效：`PARITY.md:77`、`:80`） |
+| 放技能（目标） | 84 | `7002 kSkillInvalidTarget` | 目标类型之后。2026-12-24 起目标是别的玩家一律 7002，判在施法者 7004 之前，见 §7.13 | `skill.cpp:410-414`；`player_skill_handler.cpp` |
+| 施法点目标已进战斗 / 实时 buff | — | 丢弃 / 不落 | — | `skill.cpp:703-712`；`buff.cpp:107-115`（Java 有意不接命中效果：`docs/design/architecture.md` §4.9） |
 | GM 回档 / 回收 | GmAttachDebt 等 | 1005 | 冻结之后 | `rbh.cpp:57-82` |
 | 组队跟随 | 服务器触发 | 跳过；在途**或锁存在**都跳过（同一跳读队长位置 + 自己的锁，读不到按在途） | — | `team.cpp:350-406` |
 | 解冻后补跟随 | — | `OnBattleFreezeCleared → RefreshAndFollow` | — | `team.cpp:139-142`；`pb.cpp:166`、`:304-309` |
@@ -324,11 +324,11 @@ Redisson 不保证这一点（`PARITY.md:91` 记过 NOSCRIPT 重发时命令被�
 
 - **前置闸顺序**：会话存在 → 已过令牌校验（`:858-863`，否则断连）→ 消息号在白名单（`:874-886`，计非法包）→ 体积与限频（`:888-889`）→ GM 闸（`:909-933`）→ **战斗拒绝**（`:944-950`）。
 - **战斗拒绝**：`targetNodeType == BattleNodeService` 的号一律回带请求 id 的信封 `MessageContent{id, message_id, error_message={1003 kServiceUnavailable}}`（2026-10-15 起，原为 23 `TipInfoMessage{1003}`，见 D12 修订）；不计非法包、不断连，逐条只打 DEBUG；直连与路由两种模式都拦。
-  范围是 `BattleClientPlayer` 服务的全部 12 个号：139 / 140 / 143 / 144 / 149 / 150 / 158 / 161 / 162 / 165 / 166 / 177（`player_battle.proto:185-203`；`message_id.txt`）。
+  范围是 `BattleClientPlayer` 服务的全部号，现行 18 个：139 / 140 / 143 / 144 / 149 / 150 / 158 / 161 / 162 / 165 / 166 / 177 / 479 / 480 / 504 / 505 / 532 / 533（`player_battle.proto:185-203`；`message_id.txt`）。
 - **时序**：当场发出，不排在其他在途请求之后。
 - **`targetNodeType` 的来源**（实现时核对；§7.19 原稿曾把它当成方法的 `OptionFileDefaultNode`，不对）：基线 gate 的节点类型来自 protogen `NodeServiceForCpp` 的三级回落——
   服务名（加 `NodeService` 后命中 `eNodeType`）→ proto package 驼峰化后命中 → proto 所在目录名（`protogen/internal/model.go:167-183`），与 `OptionFileDefaultNode` 无关。
-  `BattleClientPlayer` 没有 package，靠目录名 `battle` 落到 `BattleNodeService`；现行契约上圈出的正是这 12 个号。
+  `BattleClientPlayer` 没有 package，靠目录名 `battle` 落到 `BattleNodeService`；现行契约上圈出的正是这些号。
 - **限频在前**：战斗拒绝排在体积与限频之后（`ValidateClientMessage`，`:888-889`）。被拒的战斗号照样占限频额度：同一个号每秒超过表里的额度（缺省 3 条）时，
   超出的回信封 1008 并计非法包，超长回 1010 并计非法包——「不计非法包」只指战斗拒绝这一步本身。Java 同（§7.19）。
 
@@ -512,10 +512,10 @@ pending 每人一槽，battle 无条件 SET。下一局如果在上一局销账�
 | 战斗中重连 / 顶号 / 交出进场，冻结为 FIGHTING | 79 / 21 / 47 之后大厅推 144 |
 | 结算应用（本次新应用） | 184（有宝宝条目时，一次）→ 150 `BattleEndS2C{battle_id, outcome, settlement=引擎原值}`，同一条 gate 链路 FIFO；账本命中的不推 |
 | 结算回写气血 | 不推 170 / 66（同基线 Q-h）；面板 167 / 181 主动拉取可见 |
-| 在途闸 | 63 → 3023（先于 3014）；134 / 132 静默丢；131 只清速度；168 / 172 / 174 / 171 / 169 / 175 → 25011；183 / 185 / 186 / 182 / 189 / 187 → 26008；192 → 1005；84 → 7004，打在途目标 → 7002；资产通道 RETRY 27002（帮会捐献等表现为稍后重试）；173 / 188 / 37 / 49 / 94 / 95 / 194 / 195 与只读入口照常 |
-| 大厅连接发战斗号 | 12 个号都回带请求 id 的信封 1003（2026-10-15 起，原为 23 `{1003}`，见 scene-battle-spec D12 修订），不断连 |
+| 在途闸 | 63 → 3023（先于 3014）；134 / 132 静默丢；131 只清速度；168 / 172 / 174 / 171 / 169 / 175 → 25011；183 / 185 / 186 / 182 / 189 / 187 → 26008；192 → 1005；84 → 7004（目标是别的玩家先回 7002，与在不在途无关）；资产通道 RETRY 27002（帮会捐献等表现为稍后重试）；173 / 188 / 37 / 49 / 94 / 95 / 194 / 195 与只读入口照常 |
+| 大厅连接发战斗号 | 每个号都回带请求 id 的信封 1003（2026-10-15 起，原为 23 `{1003}`，见 scene-battle-spec D12 修订），不断连 |
 | 队伍视图 | `TeamMemberView.in_battle` 在锁存在期间为 true（6.3 起；之前恒 false） |
-| 冻结解除时刻 | 结算应用即解；作废：PREPARING 在备战期限后 ≤ 30 s，FIGHTING 在期限 + 10 s 后 ≤ 30 s（D21） |
+| 冻结解除时刻 | 结算应用即解；PREPARING 在备战期限后 ≤ 30 s；FIGHTING 到「战斗期限 + 2 分钟」才查 SQL 终局：不会再有结算就解，否则续冻、最多再 15 分钟（§7.9「冻结到期查 SQL 终局」，两版同一规则）。没接终局复核的装配（测试、本机切片）仍按 D21：战斗期限 + 2 分钟 + 10 s 后 ≤ 30 s |
 
 ### 6.2 只在竞态 / 故障路径上可见的差异
 
@@ -523,7 +523,7 @@ pending 每人一槽，battle 无条件 SET。下一局如果在上一局销账�
 |---|---|---|
 | 换图选目标中（RESOLVING，≤ 4 s）恰好备战 | 开战，随后换图失败（23 `{3023}`） | 这人被 match 判为备战失败，换图照常（D4） |
 | 备战时 Redis 故障 | 照常开战（锁缺失） | 开局失败（D3） |
-| battle 在落库后、首投前崩溃（B-3），或超时平局输给 reaper（S-8） | 作废，无奖励 | 期限 + 10 s 时按本局记录正常结算并推 150（D21） |
+| battle 在落库后、首投前崩溃（B-3），或超时平局输给 reaper（S-8）。只剩直投路径；全球匹配的局走收件箱，不靠这条 | 作废，无奖励 | 冻结到期 + 10 s 时按本局记录正常结算并推 150（D21） |
 | 下一局覆盖了上一局未销账的记录（S-9） | 上一局丢失 | 两局都在，登录按局序应用（D13） |
 | 进场恢复未完成时到达的结算（S-7） | 可能被判废删除 | 延后到恢复之后应用（D20） |
 | 消耗按格子扣 | 未规定哪一堆先扣 | 格子号升序（D22） |
@@ -559,12 +559,12 @@ pending 每人一槽，battle 无条件 SET。下一局如果在上一局销账�
 
 | 键 | 类型 / 字段 | 写者 | 读者 | TTL | 基线对应 |
 |---|---|---|---|---|---|
-| `game:battle:{<pid>}:lock` | Hash：`b` battle_id（无符号十进制）、`n` battle_node_id、`s` `P` / `F`、`d` deadline_ms、`p` prepare_deadline_ms | 只有 scene | scene；match（EXISTS，含活动开局预检）；team（批量 EXISTS）；读 `b` 的接口留给 4.6（基线帮会没有生产读者，§1.2） | `max(0, 有效期限 − now)/1000 + 60`；结算应用后至少 180 s | `battle:lock` + `battle:ctx`（`pb.cpp:81-97`） |
+| `game:battle:{<pid>}:lock` | Hash：`b` battle_id（无符号十进制）、`n` battle_node_id、`s` `P` / `F`、`d` deadline_ms、`p` prepare_deadline_ms | 只有 scene | scene；match（EXISTS，含活动开局预检）；team（批量 EXISTS）；读 `b` 的接口留给 4.6（基线帮会没有生产读者，§1.2） | `max(0, 基准 − now)/1000 + 60`（`BattleFreeze.lockDeadlineMs`）：备战期的基准是备战期限；战斗期从确认那一刻起就是续冻上限（战斗期限 + 2 分钟 + 15 分钟，§7.9），`d` 仍写原始战斗期限；结算应用后至少 180 s | `battle:lock` + `battle:ctx`（`pb.cpp:81-97`） |
 | `game:battle:{<pid>}:settlement` | Hash：字段名 = battle_id（无符号十进制），值 = 契约 `BattleSettlementEvent` 字节 | battle（落库）；scene（只删字段） | battle 探测（HEXISTS）；scene 进场恢复 / rescue | 7 天，每次写刷新整键 | `pending` + `pending:id`（`outbox.h:94-99`），单槽改每局一字段（D13） |
 | `game:battle:{<pid>}:settled:<battle_id>` | String `"1"`：这一局已销账的墓碑（`RedisKeys.battleSettled`，Java 独有，D29） | scene（`ACK`，无条件写）；battle（`ACK_IF_SUPERSEDED` 删记录的分支） | battle 的落库脚本（见到就不写） | 600 s（`SETTLED_TOMBSTONE_TTL_SEC`，≥ `OUTBOX_MAX_AGE`） | 无 |
 | `game:battle:activity-result:<battle_id>` | String：契约 `BattleResultEvent` 字节 | battle | guild（4.6，消费后 DEL）；battle 探测（EXISTS） | 7 天 | `battle:activity_result:{id}`（`activity.h:30-41`） |
 
-- `{<pid>}` hash tag 的写法同 `RedisKeys.friendList`（`RedisKeys.java:74-80`）：锁、待结算记录、墓碑三键同槽，销账、取代、落库三段 Lua 跨键执行，将来上 Cluster 不用改。
+- `{<pid>}` hash tag 的写法同 `RedisKeys.playerSyncDigest`：锁、待结算记录、墓碑三键同槽，销账、取代、落库三段 Lua 跨键执行，将来上 Cluster 不用改。
   脚本只碰经 `KEYS` 传入的键，**不在 Lua 里用 ARGV 拼键**（`BattleRedisConstantsTest` 钉住）。
 - 这组键名**取代** node-spec §7.13 预留的 `game:battle:settlement:pending:{pid}` / `…:pending-id:{pid}` / `game:battle:lock:{pid}` / `game:battle:ctx:{pid}`（没有 hash tag，销账脚本无法同槽）；6.2 不写这些键，改名只影响文档。
 - 所有比较用 `Long.toUnsignedString(battle_id)`；脚本用 `ByteArrayCodec`；读者一律经 `BattleLockReader`（锁是 Hash，Go 侧的 MGET 写法不移植：对 Hash 键 `MGET` 回 nil、**不报错**，
@@ -580,7 +580,7 @@ pending 每人一槽，battle 无条件 SET。下一局如果在上一局销账�
 | `PREPARE_LOCK` | scene | lock；X, n, d, p, ttl | **键里没有 `b`**（键不存在，或键在而缺 `b` 的残缺锁——按空键处理，键上其它字段保留）→ `HSET b=X n s=P d p` + `EXPIRE ttl` → 返回 `"0"`；`b == X`、`s == P` → 视为**重放**：重写 n d p + `EXPIRE ttl` → `"0"`；其余（别的局，或同局已 F）→ 返回现 `b`（拒绝，不改字段与 TTL）。回复为空以异常完成 | 无条件两条 SET（`pb.cpp:1187-1217`），D3 |
 | `CONFIRM` | scene | lock；X, d, ttl | `b ≠ X` → nil；否则 `HSET s=F`，`d ≠ "0"` 才写 `d`，`ttl ≠ "0"` 才 `EXPIRE` → 返回 `HGETALL`（未命中时 Redisson 给 null，封装对 null 与空表都按未命中） | `kConfirmLockIfMatchScript` + `kGetCtxIfLockMatchScript`（`:179-187`）；离线确认 / 在线升级 / 迟到确认重建共用一段 |
 | `CANCEL_OFFLINE` | scene（两个入口共用：离线取消 `cancelOffline`；在线路径的**只删备战锁** `deletePreparingIfMatch`，D31） | lock；X | `b ≠ X` → 0；`s == F` → 2（拒绝，锁的字段与 TTL 不动）；否则 DEL → 1 | 基线读 ctx、C++ 解析、再条件删两次往返（`:1239-1280`） |
-| `DELETE_IF_MATCH` | scene（**只给 reaper 判废用**，D31） | lock；X | `b == X` → DEL → 1，否则 0；不看 `s`（F 也删），不写墓碑 | `kDeleteLockIfMatchScript`（`:174-176`） |
+| `DELETE_IF_MATCH` | scene（**只给 reaper 解开到期的 FIGHTING 用**，D31） | lock；X | `b == X` → DEL → 1，否则 0；不看 `s`（F 也删），不写墓碑 | `kDeleteLockIfMatchScript`（`:174-176`） |
 | `TOUCH` | scene | lock；X, ttl, s, d, p | `b ≠ X` → 0；锁上 `s == F` 而入参 `s == P` → **什么都不改**（不降级、不改 d / p、不动 TTL）→ 2（D30）；否则 HSET s d p + EXPIRE → 1。入参是 F 时永远不会得到 2 | 重建复核 `ConfirmRebuiltFreeze`（`:540-579`） |
 | `HOLD` | scene | lock；X, hold | `b ≠ X` → 0；TTL 在 [0, hold) 就 `EXPIRE hold`（只延不缩；TTL = -1 时不加 TTL）→ 1 | `kHoldLockIfMatchScript`（`:220-227`） |
 | `ACK` | scene | lock, settlement, 墓碑；X, 墓碑 TTL | `HDEL settlement X` 删到 → r = 1；`HGET lock b == X` → DEL lock，r += 2；**无论记录与锁在不在都** `SET 墓碑 EX`（not_durable 的落库可能还在路上）；返回 r | `kAckSettlementScript`（`:193-205`）：销账与放锁同一段；墓碑是 Java 独有（D29） |
@@ -632,7 +632,7 @@ match 也从不对同一 battle_id 重发备战（`gather.go:236-255` 失败即�
 | `SETTLEMENT_RETRY_INTERVAL` / `_MAX` | 10 s / 12 | `room.h:172-176` |
 | `ACTIVITY_RESULT_TTL_SEC` / `ACTIVITY_RETRY_INTERVAL` / `_MAX` | 7 天 / 10 s / 30 | `activity.h:30-36` |
 | `REAPER_INTERVAL` | 30 s | `pb.h:101-102`；是缺省值，`game.scene.battle.reaper-interval`（§8）只许调小（启动校验 ≤ 30 s），供本机切片 |
-| `FIGHTING_EXPIRY_GRACE` | 10 s | D21；单测钉住 `GRACE + REAPER_INTERVAL < LOCK_EXTRA_TTL_SEC`（10 + 30 < 60）：第一次 rescue 最晚在期限 + 40 s，此时锁一定还在 |
+| `FIGHTING_EXPIRY_GRACE` | 10 s | D21；单测钉住 `GRACE + REAPER_INTERVAL < LOCK_EXTRA_TTL_SEC`（10 + 30 < 60）：第一次 rescue 最晚在期限 + 40 s，此时锁一定还在。只剩没接终局复核的装配在用（§7.9） |
 | `OUTBOX_MAX_AGE` | 10 min | Java 独有：两个发件箱的条目登记超过它仍没有结论（探测 / 定位一直出错、不计次）→ 按用尽摘除。D15 让出错不计次，没有这条上界，持久性的单键错误会让条目永远留在内存里 |
 | `SETTLED_TOMBSTONE_TTL_SEC` | 600 | Java 独有（D29）：已销账墓碑的寿命。单测钉住 ≥ `OUTBOX_MAX_AGE`——发件箱还可能为这一局发出落库 / 重发的整个窗口里，销账之后的落库都被挡住 |
 | `SETTLEMENT_FIELDS_WARN` | 16 | Java 独有：`STORE_SETTLEMENT` 返回的 `HLEN` 超过就 ERROR 并计 `fields_overflow`（正常为 1） |
@@ -655,6 +655,9 @@ public interface SceneBattleService {
     CompletableFuture<SceneBattleReply> cancelBattlePrepare(SceneBattleCall call); // body = CancelBattlePrepareRequest
     CompletableFuture<SceneBattleReply> confirmBattle(SceneBattleCall call);       // body = BattleConfirmedEvent
     CompletableFuture<SceneBattleReply> applySettlement(SceneBattleCall call);     // body = BattleSettlementEvent（与 Redis 记录逐字节相同）
+    // 只读，重发无害：守旗阵抓拍（game-guild 调，body = CaptureGarrisonSnapshotRequest）、战书资格查询（game-match 调，body = CheckJianghuDuelEligibilityRequest）
+    default CompletableFuture<SceneBattleReply> captureGarrisonSnapshot(SceneBattleCall call) { … }
+    default CompletableFuture<SceneBattleReply> checkJianghuDuelEligibility(SceneBattleCall call) { … }
 }
 ```
 
@@ -722,7 +725,7 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
     boolean lockPending;        // 备战写锁在途
     boolean cancelRequested;    // 写锁在途时收到取消，延后到写锁完成后再删锁
     boolean lockExtended;       // FIGHTING 的条件续期已确认成功（D9）
-    boolean rescuing;           // reaper 的 rescue 读在途（防重复处理）
+    boolean rescuing;           // reaper 的 rescue 读在途（防重复处理）；只在没接终局复核的装配里用（§7.9）
 }
 // com.game.scene.battle.BattleLedger —— 持久化（§7.12）
 ```
@@ -731,7 +734,7 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
 - **改冻结状态的唯一入口** `PlayerBattleService.clearFreeze(player, LockAction)`：摘掉冻结，再按 `LockAction` 处置锁——
   - `DELETE_PREPARING`（**只删备战锁**：`b == X` 且 `s ≠ F` 才删，D31）：在线取消、写锁在途的延后取消用它；删锁的结局回到逻辑线程后补一次组队跟随
     （`TeamFollow.onBattleFreezeCleared`，补给谁见下）。删除回 2（这条删除被 Redisson 排到了确认之后，锁已标 F）时锁保留，只打 INFO；
-  - `DELETE_IF_MATCH`（不看 `s`）：**reaper 判废专用**（rescue 没读到 / DEFERRED / 期限 + 60 s 放弃）；删完同样补一次跟随；
+  - `DELETE_IF_MATCH`（不看 `s`）：**reaper 解开到期的 FIGHTING 专用**（SQL 终局说不会再有结算、已应用过、续冻到上限；没接终局复核的装配是 rescue 没读到 / DEFERRED / 到期 + 60 s 放弃）；删完同样补一次跟随；
   - `KEEP_LOCK`：立即调（此时锁还在，跟随链读到锁会放弃，与基线 `pb.cpp:2149` 相同，锁真正放掉时由销账回调补）。reaper 备战到期、结算应用后的解冻、备战被占 / 写锁出错后的解冻、
     复核落空的撤销用它。
 
@@ -764,22 +767,25 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
 1. 判定（码同基线，前一步拒绝后面不执行、零痕迹）：
    1. player_id / battle_id / deadline_ms 为 0 → 1005；`deadline_ms` 或 `prepare_deadline_ms` 比现在晚了超过 7 天（`MAX_DEADLINE_AHEAD_MS`，按无符号比较，
       ≥ 2^63 的垃圾值同样超界）→ 同样 1005（D36）。理由：`PREPARE_LOCK` 先 HSET 后 EXPIRE，期限是天文数字时 TTL 超出 Redis 的上限，EXPIRE 报错、脚本中止，
-      已执行的 HSET 不回滚，留下一把**没有 TTL** 的锁。只设上界：已经过去的期限照旧放行（锁 TTL 取下限 60 s，冻结由下一轮 reaper 摘掉）；
-   2. 玩家不在本节点（含仍在加载）→ 1004；
+      已执行的 HSET 不回滚，留下一把**没有 TTL** 的锁。备战期限（0 时看 `deadline_ms`）已经过去的同样 1005，挂冻结之前再看一次：过了原工作代次的备战不得再冻人；
+   2. 玩家不在本节点（含仍在加载）→ 1004；正在离开本节点的（`SceneWorld.departure`）：他自己走的回 1006（match 判他出局），服务器在搬他的回 1004（谁也不怪）；
    3. 换图在途（`SceneWorld.switchInFlight`）→ 1006（FREEZING 对应基线 `PlayerFrozenComp`；RESOLVING 是 D4）。经世界的「在途」判定而不是直接看 `switchPhase`：
       过了期限的 RESOLVING 槽（选目标兜底超时 4 s + 1 s，结果回调丢了）在这里**当场作废并放行**，迟到的选目标结果按过期丢弃，不会在战斗冻结挂上之后再进交出；
    4. 已有冻结 → 1006；
    5. `recovery ≠ READY`、账本损坏、账本里有**未落盘**条目 → 1006（D4；已落盘未销账的不挡：锁要么还在、NX 自然拒绝，要么已过期、下一局覆盖不了已落盘的结果）；
-   6. 气血 0 → 1006；
-   7. 组快照（§7.11 的快照部分）：Java 实例加载即有属性、一定绑着会话，基线 1004 / 1011 两个组快照失败码只做防御（链路不在 → 1011、ERROR）。
+   6. 各玩法自己的准入（野外栖息地与首领要人在对应地图、困难首领要先通普通、五行幻境的轮次、瑞兽的上下文与锁定宝宝、归元城三种的场景），码与次序照 `player_battle.cpp`；
+   7. 气血 0 → 1006；**隔离入场的局不看场外气血**（本节末「隔离入场」）；
+   8. 没有活的客户端会话、又不在离线托管中 → 1006（他自己不在）；会话还在、它所在的 gate 实例查不到 → 1003、ERROR（本节点一时接不住，谁也不怪）；
+   9. 组快照（§7.11 的快照部分）；生死状再预检战书费（只读），挂冻结之前拒掉付不起的。
 
-   四种 1006 在指标上分得开：`prepares{switching / in_battle / not_ready / dead}`；第 5 步的三种原因同计 `not_ready`，账本损坏那一种另打一条带原因、player、battle_id 的 WARN；
-   1011 计 `not_here`；期限超界与参数为 0 同计 `invalid`。
+   几种 1006 在指标上分得开：`prepares{switching / in_battle / not_ready / dead}`；第 5 步的三种原因同计 `not_ready`，账本损坏那一种另打一条带原因、player、battle_id 的 WARN；
+   正在离开、没有会话、gate 实例查不到都计 `not_here`；期限不合法、玩法准入与战书费不过同计 `invalid`。
 2. 挂上 `BattleFreeze{PREPARING, preparedHere = true, lockPending = true}`；此后各闸立刻生效，快照到应答之间状态不会再变。
 3. `stopMotion()` 并置速度脏位（D5，同 `SceneWorld.freeze` 的做法，`SceneWorld.java:970-973`）。
 4. `PREPARE_LOCK(X, n, d, p, ttl(prepare_deadline))`；结果回到逻辑线程：
    - **实例未换、冻结仍是这个对象、仍 PREPARING**：
-     - `"0"` → `lockPending = false`；若 `cancelRequested` → `clearFreeze(DELETE_PREPARING)`、回 1006（计 `prepare{cancelled}`）；否则回快照与指纹（成功的应答**不带** `error_message`，
+     - `"0"` → `lockPending = false`；若 `cancelRequested` 或备战期限已在写锁期间过去 → `clearFreeze(DELETE_PREPARING)`、回 1006（计 `prepare{cancelled}`）；
+       否则占住道具、预扣战书费（下面「占住带进战斗的东西」），办不成就 `clearFreeze(DELETE_PREPARING)` 并回那一步的码；都成了才回快照与指纹（成功的应答**不带** `error_message`，
        dev gather / robot 按「没有 error_message 且带快照」判成功）；
      - 被占（别的局，或同局已 F）→ `clearFreeze(KEEP_LOCK)` → 1006（`lock_held`），锁不动；Redisson 重发造成的「同局 P」已在脚本里按成功处理（§7.2 重放语义）；
      - Redis 出错 / 超时（`game.redis` 缺省 2 s × 重试 1 次，最坏 4.2 s）→ `clearFreeze(KEEP_LOCK)`，再尽力发一次**只删备战锁**（脚本可能已执行、只是回复丢了；D31）→ 1003（`redis_error`）。
@@ -799,17 +805,32 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
    - **没有冻结可摘、而锁确实是这一次删掉的（返回 1）**→ 给现任实例补一次组队跟随（它没有战斗冻结时；§7.4「删锁结局回来之后补给谁」）。
 5. 指纹在启动时用 `BattleTableFingerprint.compute(tables)` 算一次（scene 没有表热更），快照和应答两处同值。
 
+**隔离入场**（2026-12-25 与 `player_battle.cpp` 的 `isolateBattleTempState` 对齐）：下面这些局以本人与出战宝宝满血满蓝、不带道具与捕捉格的快照入场，场外残血或 0 血不挡开战：
+免费预设、正式论剑、帮战、**切磋（带不带自定义规则都算）**、**天墉生死状**、首领试炼、护道救援、瑞兽迎春、五行幻境、归元城演武 / 残局 / 奇谈。其中切磋、首领试炼与护道救援
+结算时也不回写场外的气血、法力与宝宝（`BattleSettlementService.leavesFieldVitalsAlone`，备战与结算两头共用同一个判据——只写一头就成了残血进去、满血出来），经验、银两、掉落与击杀照常；
+其余几种走各自的隔离结算，本来就不碰这些。
+
+**占住带进战斗的东西**（写锁成功之后、回快照之前，同一个逻辑任务里）：
+
+- 快照里的道具按配置合并数量，记进 `BattleReservationBook`（`PlayerState.battle_reservations`，与背包同一次提交）。押着的数量从各出包入口扣不动；
+  结算只从本局这一份里扣，扣完连余量一起放；取消、作废、SQL 终局说不会再有结算时整份放回。
+- 生死状的战书费（`JianghuService`）：金帖随道具一起占住 1 张，正常结算才从发起方队长扣；普通战书当场预扣可交易银两，并在 `PlayerState.jianghu` 里记「哪一局、多少、何时复核」。
+  退还一律先入账、后清标记，入账不成标记就留着；标记只容一笔，别的局那笔没结清时新的普通战书拒 1006（发战书前的资格查询 `CheckJianghuDuelEligibility` 会先告诉发起方）。
+- 两样共用一个复核时刻：这一局 FIGHTING 冻结的到期时刻。冻结先没了而它们还在，由 reaper 收尾（§7.9）。占住之后立即存盘：本节点随后崩溃，重登后它们还在。
+
+**离线托管的玩家**（挂机月卡，断线后留在场景里）：能备战。快照标 `offline_hosted`，会话号与 gate 两项留空，放不放行由 match 按玩法判，battle 只对带这个标记的快照接受空路由。
+
 ### 7.6 取消 `cancelBattlePrepare`
 
 | 情形 | Java | 与基线 |
 |---|---|---|
 | player_id 或 battle_id 为 0 | 忽略，计 `mismatch` | — |
 | 玩家不在本节点 | `CANCEL_OFFLINE`，1 / 2 / 0 分别计 `offline_deleted` / `offline_rejected_fighting` / `offline_absent`，脚本失败计 `offline_error`；应答等脚本结局。脚本在途期间这名玩家若已进场：按下面「删锁结局回来时」的规则收尾 | 同（一次往返，D2） |
-| 在线、没有冻结 | 忽略（不碰锁），计 `idempotent` | 同（B2） |
+| 在线、没有冻结 | 不碰锁，计 `idempotent`；备战冻结可能已先被 reaper 摘掉，这一局预扣的战书费照退，占住的道具留给 §7.9 的复核 | 同（B2） |
 | battle_id 不符 | 忽略，计 `mismatch` | 同 |
 | FIGHTING | 拒绝，计 `rejected_fighting` | 同（B1） |
 | PREPARING 且 `lockPending` | 记 `cancelRequested`，不立刻删锁，计 `deferred`；写锁完成后再 `clearFreeze(DELETE_PREPARING)` | Java 特有：Redisson 可能把删锁排到 SET 之前（§1.8） |
-| PREPARING | `clearFreeze(DELETE_PREPARING)`：当场解冻、**只删备战锁**（D31），计 `cleared`；应答与补跟随都等删锁结局 | 基线的条件删锁不看阶段 |
+| PREPARING | 退还预扣的战书费、放回占住的道具，再 `clearFreeze(DELETE_PREPARING)`：当场解冻、**只删备战锁**（D31），计 `cleared`；应答与补跟随都等删锁结局 | 基线的条件删锁不看阶段 |
 
 - **只删备战锁的理由**：这条删除若被 Redisson 排到紧随其后的确认之后，锁已标 F、迟到确认可能已据此重建 FIGHTING 冻结——不能再删。删除回 2 时锁保留，只打 INFO。
 - **删锁结局回来时**（在线、延后、离线三条取消路径同一套规则，§7.4「删锁结局回来之后补给谁」）：先看现任实例上有没有按这把锁重建出来的备战冻结，有就摘掉
@@ -846,6 +867,9 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
   当场再发一条 `CONFIRM(X, 锁的 d, ttl(锁的 d))`，成功才置真；失败计 `confirms{error}`，下一次补发确认走 `reextended`。否则之后的补发全走零 Redis 的幂等分支，锁停在备战 TTL 提前过期。
   事件带期限时那段 `CONFIRM` 已写 `d`、续了 TTL，直接置 `lockExtended = true`。
 - **`confirm()` 入口不查已销账集合**：已销账的局收到重复确认时仍会发一条 `CONFIRM`（回 nil，计 `mismatch`），无害，只是多一次往返。
+- **锁续到哪**：上面每一段带期限的 `CONFIRM` 都把锁的 TTL 续到续冻上限（`BattleFreeze.fightingHoldDeadlineMs` 的剩余 + 60 s，§7.9），离线、交出在途时也一样；`d` 写的是原始战斗期限。
+  锁若只活到冻结到期，玩家到期之前下线、之后才重登就读不到锁、重建不出冻结，迟到的结算又会按当时持有量夹紧，match 也会提前放他进下一场。
+- **这一局的收件箱结算已应用并落盘**（`inboxPersistedApplied`）时，确认只删本局的锁、不挂冻结；进场恢复读到这样的锁同样只删、不重建（§7.8 第 3 步）。
 - **账本损坏的玩家**（D24）收到迟到确认仍会按锁重建 FIGHTING（账本判断以「账本完好」为前置）；这名玩家的结算一律 DEFERRED，冻结要等 reaper 判废（§10.5）。
 - **144 的规则**：全部推送路径（确认升级、迟到确认、进场重建的复核、沿用旧实例）都经 `pushReconnectOnce`，以 `preparedHere` 作「已推过 / 不必推」标记，
   同一个冻结对象上**恰好一次**；PREPARING 永不推（B5）。
@@ -878,7 +902,7 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
 1. `recovery = PENDING`，**开新一代**（`recoveryGeneration + 1`），发 `ENTER_READ`。回调回到逻辑线程先核对实例，再核对代际：不是最新一代（之后又因原地解冻 / reaper 重试发过恢复读）→
    整份丢弃，不计指标、不改状态（D32）。读失败（含发读时同步抛出）→ `recovery = RETRY`、计 `recovery{retry}`，由 reaper 重读（基线 Redis 断开时只是跳过这次，D20）。
    读回来了、但处理快照（第 2–4 步）时抛出意外异常 → 同样置 RETRY，另计 `recovery{error}` 并打 ERROR（正常恒为 0，非 0 就是代码缺陷；已应用的局有账本兜着，重跑是幂等的）。
-2. **待结算记录**：按 battle_id 无符号升序逐个处理（雪花号升序即时间顺序；HP 是终值，顺序就是语义）：
+2. **待结算记录**：按 `finished_at_ms` 升序逐个处理（HP 是终值，顺序就是语义；同一时刻再按 battle_id 无符号升序，只为次序确定）：
    - 字段名不是规范的无符号十进制（§7.2）、字段解析失败、或 blob 里的 `battle_id` ≠ 字段名、或 `player_id` ≠ 自己 → 按字段名的**原始字节**删这个字段（`DELETE_SETTLEMENT_FIELD`，天然条件删），计 `pending_corrupt`，字段名合法时记下这个 id；
    - 否则按 `login` 路径应用（§7.10 第 8 步之后的收尾：不看锁、不要求冻结匹配，同 `pb.cpp:1926-1931`）：
      `ALREADY_APPLIED` → `HOLD(X)` + `writeOff`；`APPLIED` → `HOLD(X)` + `writeOff(X)` + 推 150，冻结 id == X 时 `clearFreeze(KEEP_LOCK)`；
@@ -894,15 +918,16 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
      这一局本轮刚应用或账本命中（离线结算后在期限内登录的**常态**，已在第 2 步销账，不再多调一次 `writeOff`）→ `ledger_hit`；记录被延后、或排在延后的那一局之后还没轮到 → `skipped_pending`；
    - 账本里有 `b`，或 `b` 在本实例已销账集合里（这份快照早于那次销账，锁其实已放，D32）→ 不重建，再推一次 `writeOff(b)`，计 `ledger_hit`；
    - 否则（锁指向一场**仍在进行**、没有结算记录的局）按 §1.2 的取值规则重建（纯函数 `BattleFreeze.fromLock`：`s` 只有等于 `P` 才是备战，缺失或不认识一律按 F；
-     `d` 为 0 按 `now + max(TTL, 0) × 1000`；P 缺 `p` 取 `d`；`n` 缺失按 0），`preparedHere = false`、`lockExtended = (s == F)`，**挂上冻结即停步**（不等复核），
-     再发 `TOUCH(b, ttl(有效期限), s, d, p)` 复核。是否推 144 **按重建那一刻的阶段**决定，不看回调时刻的阶段（重建出 PREPARING、复核在途时确认到达，升级那一下已经推过，这里不得再推）：
+     `d` 为 0 按锁的剩余 TTL 反推：长过「续冻上限 + 60 s」的一定是战斗期的锁，扣掉它比战斗期限多活的那几项；更短的分不清阶段，取 `now + max(TTL, 0) × 1000`，宁可多冻；
+     P 缺 `p` 取 `d`；`n` 缺失按 0），`preparedHere = false`、`lockExtended = (s == F)`，**挂上冻结即停步**（不等复核），
+     再发 `TOUCH(b, ttl(锁基准，§7.2), s, d, p)` 复核。是否推 144 **按重建那一刻的阶段**决定，不看回调时刻的阶段（重建出 PREPARING、复核在途时确认到达，升级那一下已经推过，这里不得再推）：
      - 没命中（0）→ `clearFreeze(KEEP_LOCK)`、计 `rebuilds{login, reverted}`；
      - 命中（1），或命中但锁上已是 F 而入参是 P（2，什么都没改，D30）→ 计 `rebuilds{login, rebuilt}`；重建时是 FIGHTING 的推 144。返回 2 时冻结**保持 PREPARING**、
        不升级、不补推 144，等下一次补发确认升级（B17「S1 还在」一支的行为不变，§10.5）；
      - 复核脚本出错 → 保守保留冻结，计 `rebuilds{login, error}`；重建时是 FIGHTING 的**照样推 144**（冻结既然留着，重连提示就该给；同基线不等复核结果就推），
        并把 `lockExtended` 置回 false，让下一次补发确认再续一次锁；重建为 PREPARING 的不推；
      - 回调回来时实例已换、玩家已离场、或挂着的冻结已不是这次重建的对象 → 整个丢弃（§7.4）。
-     锁缺 `d` 时的一个后果：冻结期限 = 现在 + 锁的剩余 TTL，`TOUCH` 把这个值写回锁并把 TTL 续成它 + 60 s——每经过一次这样的重建锁的寿命多出 60 s。只在锁字段不全时出现，`PREPARE_LOCK` 总写 `d`。
+     锁缺 `d` 时的一个后果：反推出的期限只会偏晚，`TOUCH` 把它写回锁并按它续 TTL，锁的寿命会比原来长。只在锁字段不全时出现，`PREPARE_LOCK` 总写 `d`。
      原稿在第 2 步延后时连锁步骤一起停掉：金币长期被封时，一场仍在打的局在本实例上没有冻结，各在途闸全部敞开、也不推 144，这一条修掉它。
    - 回调时玩家处于 **FREEZING**（进场后马上发的 63 已进入交出）→ **不挂冻结**（计 `rebuilds{login, miss}`），同 §7.7「FREEZING 时只续期」：交出提交后目标节点的进场恢复会重建；
      交出没提交时，原地解冻之后**重跑完整的进场恢复**（下面一条）。RESOLVING 照常挂上，随后 `onSwitchTargetChosen` 的复查中止换图、推 23 `{3023}`。两种冻结因此始终互斥。
@@ -923,10 +948,50 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
 | 情形 | 动作 | 基线 |
 |---|---|---|
 | PREPARING 过了 `prepareDeadline`（0 时看 `deadline`） | `clearFreeze(KEEP_LOCK)`，锁留到 TTL；计 `freeze_expired{preparing}` | `pb.cpp:2137-2151` |
-| FIGHTING 过了 `deadline + 10 s` 且没在 rescue | 置 `rescuing`，`READ_IF_OURS(X)` → 回调（实例与冻结未换，先清 `rescuing`）：有记录且有效 → 按 `rescue` 路径应用（与 §7.10 同一组前置：`recovery ≠ READY` / FREEZING → DEFERRED；APPLIED / ALREADY → 同 §7.10 收尾，计 `rescues{applied/already}`）；没有记录 / 应用回 DEFERRED → `clearFreeze(DELETE_IF_MATCH)`，计 `freeze_expired{fighting}`（DEFERRED 时记录留在 Redis，由进场恢复按局序补应用）。**读出错 → 本轮不判废**，计 `rescues{error}`，下一轮再读；直到 `now > deadline + LOCK_EXTRA_TTL_SEC` 仍读不到才不读直接判废（此时锁已过期，Redis 也多半整体不可用）。原稿把「出错」并进「没有」：判废删锁后，随后到达的重投会落进「无冻结、锁不在」被 DISCARDED 并销账——一次读错就丢奖，与 D15 的口径相反 | 基线无宽限、直接判废（`:2153-2158`），D21 |
+| FIGHTING 过了到期时刻（战斗期限 + 2 分钟） | 查这一局的 SQL 终局再定（本节「冻结到期查 SQL 终局」） | 同（`ResolveExpiredFightingFreeze`） |
+| 冻结不在，道具预留或预扣的战书费还在，且过了复核时刻 | 同一次 SQL 终局查询收尾两样（同上） | 同（`ReviewBattleHoldsAndFees`） |
+| **只在没接终局复核的装配里**：FIGHTING 过了「到期时刻 + 10 s」且没在 rescue（下文与 §7.21 里的「期限 + 10 s」「期限 + 60 s」都从到期时刻算） | 置 `rescuing`，`READ_IF_OURS(X)` → 回调（实例与冻结未换，先清 `rescuing`）：有记录且有效 → 按 `rescue` 路径应用（与 §7.10 同一组前置：`recovery ≠ READY` / FREEZING → DEFERRED；APPLIED / ALREADY → 同 §7.10 收尾，计 `rescues{applied/already}`）；没有记录 / 应用回 DEFERRED → `clearFreeze(DELETE_IF_MATCH)`，计 `freeze_expired{fighting}`（DEFERRED 时记录留在 Redis，由进场恢复按局序补应用）。**读出错 → 本轮不判废**，计 `rescues{error}`，下一轮再读；直到 `now > deadline + LOCK_EXTRA_TTL_SEC` 仍读不到才不读直接判废（此时锁已过期，Redis 也多半整体不可用）。原稿把「出错」并进「没有」：判废删锁后，随后到达的重投会落进「无冻结、锁不在」被 DISCARDED 并销账——一次读错就丢奖，与 D15 的口径相反 | 基线无宽限、直接判废（`:2153-2158`），D21 |
 | 账本非空，且 `recovery == READY`、账本完好 | 每条 `writeOff` | `:2161-2190` |
 | `recovery == RETRY` | **只**重跑进场恢复（第 1 步起，开新一代）；**本轮不排空账本**，账本条目由恢复读回来后的第 2、4 步销（D32） | Java 独有（D20） |
 | `recovery == PENDING` | 不排空账本，也不重发恢复读（在途的那次回来后自己销） | Java 独有 |
+
+#### 冻结到期查 SQL 终局（2026-12-25）
+
+对应主仓 `turn-battle-gap-closure.md` §11.2 与 `battle-item-reservation.md` §2.2，两版同一规则。要解决的事：match 在战斗期限之后仍有 60 s 宽限接受这一局的 COMPLETE，
+个人结算随后才经收件箱到达。冻结若按期限就解开，玩家可以先把本局用掉的药转走，结算到了只能按剩余持有夹紧——每打一局就能多留一份。
+
+**接没接**：`GLOBAL_MATCH_ENABLED=true` 就接上——按 `game.dubbo.match-url` 直连 match，用场景密钥（`MMORPG_INTERNAL_SECRET_SCENE`，与 game-match 同值）签名，密钥缺失或不足 32 字节拒绝启动；
+prod 没接上同样拒绝启动。关着的装配（测试、本机切片）没有 SQL 权威可问，退回上表里只看 Redis 待结算记录的旧规则。
+
+**时刻**（都从战斗期限 D 起算）：
+
+| 时刻 | 含义 |
+|---|---|
+| D + 60 s | match 的终局宽限（`MatchBudgets.TERMINAL_OUTCOME_GRACE_MS`），之后不再接受这一局的 COMPLETE |
+| D + 120 s | **到期时刻**：再加 60 s 收件箱投递余量（`BattleFreeze.INBOX_DELIVERY_MARGIN_MS`）；也是道具预留与战书费的复核时刻 |
+| D + 120 s + 15 分钟 | **续冻上限**（`MAX_FIGHTING_EXTEND_MS`）；FIGHTING 锁的 TTL 从确认起就按它写 |
+
+**流程**（reaper 每 30 s 一拍，逻辑线程；查询全程异步）：
+
+1. 到期的 FIGHTING：结算已在本实例应用过 → 直接解冻；越过续冻上限 → 计 `cap_reached`、ERROR，只解冻，预留与战书费留着。
+2. 其余发一次 `MatchInternal.GetBattleTerminalDecision`（`MatchTerminalReviewer`：请求用场景密钥签，回包核对签名并绑定本次请求的摘要；单次 6 s、不重试）。
+   同一名玩家的同一局同时至多一条在途，冻结到期与预留 / 战书费复核共用；36 s 还没回来按丢失摘掉登记，计 `query_lost`。
+3. 按回答处理：
+
+   | 回答 | 到期的冻结 | 冻结已不在的预留与战书费 |
+   |---|---|---|
+   | ABORT，或没有终局也没有可裁决的原件（COMPLETE 永远落不了库） | 解冻、删锁，放回道具、退还战书费 | 放回道具、退还战书费 |
+   | COMPLETE，本地还没应用 | 续冻一拍（`held_complete`），等收件箱投到 | 留着 |
+   | 有原件而终局未定 | 续冻一拍（`held_pending`） | 留着 |
+   | 没问到：超时、签名不过、match 没读成、不认识的取值 | 续冻一拍（`held_unknown`），计 `terminal_query_unknown` | 留着 |
+
+   续冻时顺手把锁补到上限（`HOLD`，只延不缩），补的是确认那次续期没落地、或按锁重建时 TTL 偏短的情形。
+4. 预留与战书费没有上限：放早了，晚到的结算就只能夹紧；玩家这时照常能玩，只是押着的那几样动不了、开不了新的普通战书。越过复核时刻 15 分钟之后每局每 10 分钟计一次 `item_hold_overdue` / `duel_fee_overdue`。
+   COMPLETE 且结算已应用而战书费标记还在，只可能是缺陷：按已消耗清掉、不退，计 `duel_fee_consumed`。
+
+**取舍**：问不到一律当「可能还有结算」，代价是 match 不可用时到期的玩家最多多冻 15 分钟；反过来当成「没有」会复现上面那个复制口子。告警在 `deploy/k8s/scene-battle-alerts.yaml`。
+
+#### 其余规则
 
 - **RETRY 不排空账本的理由**（审计确认的重复发奖竞态，改前实测金币 200 / 期望 100）：销账与恢复读背靠背发出时，两条脚本在 Redis 上的次序、两个回调的次序都没有保证；
   快照早于销账而回调晚于 `forget`，就会把已销账的局再应用一遍。第二层保险是本实例已销账集合（§7.4）。
@@ -934,7 +999,7 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
   `settlements{path=rescue, result=deferred_*}`）都判废删锁（`DELETE_IF_MATCH`）并计 `freeze_expired{fighting}`；`gave_up` 是期限 + 60 s 不读直接判废。
 - **判废删锁之后的补跟随**：`clearFreeze(DELETE_IF_MATCH)` 的删锁结局回来后按 §7.4「删锁结局回来之后补给谁」处理——被判废的那个实例还在就补给它；
   删锁在途期间玩家同 epoch 重进了，锁确实是这一次删掉的（返回 1）才补给新实例，返回 0 或玩家已离场都不补。
-- **`game_scene_battle_frozen` 的口径**：reaper 每轮数一遍。本轮因备战到期被摘的 PREPARING 不计入；本轮同步判废（期限 + 60 s 放弃）的 FIGHTING 仍计入本轮的 fighting，下一轮才归零。
+- **`game_scene_battle_frozen` 的口径**：reaper 每轮数一遍。本轮因备战到期被摘的 PREPARING 不计入；本轮解开的 FIGHTING（续冻到上限、已应用过，或旧规则的期限 + 60 s 放弃）仍计入本轮的 fighting，下一轮才归零。
 - reaper 处理单个玩家抛异常只记 ERROR、继续下一个；遍历的是快照，逐个再核对实例仍在。
 
 ### 7.10 结算到达 `applySettlement`（对应 `ApplySettlement`）
@@ -969,15 +1034,25 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
 | a | `settlement.player_id == player.playerId()` 且 battle_id ≠ 0 | DISCARDED（ERROR） | `:1617-1625` |
 | b | `ledger.has(X)` → ALREADY_APPLIED（不推 150） | — | `:1631-1637` |
 | c | `frozen()` 或账本损坏 → DEFERRED，零副作用 | DEFERRED | `:1643-1648`；D24 |
-| d | **金币先行**：`gold_gain` 按无符号读，`> Long.MAX_VALUE` → DEFERRED + ERROR；`> 0` 时 `currency.add(player, 金币, gold, BATTLE_REWARD, correlationId = X)`，失败（GM 封禁 / 全服封禁 / 溢出 / 冻结）→ DEFERRED。此前没有任何副作用（B7） | DEFERRED | `:1672-1690`；`CurrencyService.java:64-97` |
+| d | **货币先行**（2026-12-25 起按币种）：`currency_gains` 非空就只认它，为空才把旧的 `gold_gain` 当流通银两（`SettlementCurrencies`）。同一币种出现两次、数额超出 int64、有本版本不认识的币种 → DEFERRED + ERROR；全部币种预检通过才逐个 `currency.add(…, BATTLE_REWARD, correlationId = X)`，任一币种过不了（GM 封禁 / 全服封禁 / 溢出 / 冻结）→ 整笔 DEFERRED。此前没有任何副作用（B7）。<br>权威收件箱那条路（`applyInbox`）只有两处不同：被封的币种跳过、不再让整笔延后；不认识的币种按版本错位停用本域（`metric=persist_version_skew where=battle_currency`） | DEFERRED | `:1672-1690`；`CurrencyService.java:64-97` |
 | e | **气血、法力**都只在各自的派生上限 `> 0` 时才夹到上限（同基线 `pb.cpp:1693-1697`；上限为 0 时取结算值，不把残血抹成 0 当成阵亡）；然后 `PlayerRevive.reviveIfDead(夹后气血, 夹后法力, maxH, maxM)`（只在气血 0 时回满；`is_dead` 但气血 > 0 与基线一样不复活）；不推 170 / 66（B12） | 之后各步单独 try / catch，记 ERROR、继续 | `:1691-1722`；`PlayerRevive.java:27-33` |
 | f | **宝宝**：逐个 `PetService.applyBattleSettlement`（§7.14），有宝宝条目时经 `PetFeature` 推一次 184 | 同上 | `:1724-1734` |
 | g | **经验**：INFO + 计 `exp_ignored`（B8） | — | `:1736-1742` |
 | h | **消耗**：跳过 0；非 `battle_usable`（`SceneBattleTables.battleUsable`，与快照共用判据）→ ERROR、计 `consume_rejected`、跳过；单条数量夹到 `0xFFFFFFFF`，同一配置的多条累加后**仍饱和在 `0xFFFFFFFF`**（基线是 uint32 的 `+=`，两条大数会回绕，D35）；`BagService.removeClamped(INVENTORY, counts, X, extra)` 按实际持有夹紧、**格子号升序**抽取（D22），逐实例记 `ITEM_DESTROY`（关联号 X，extra 同基线）；实扣 < 请求时 WARN + `consume_clamped`；之后 `BagService.mergeOnly`（只合并不重排） | 同上 | `:709-767` |
-| i | **掉落**：跳过 id 或数量为 0 的；单条数量同样夹到 `0xFFFFFFFF` 后按配置累加（`:776-783`；累加同样饱和，D35）；入包前按配置记 `bag.total(config)`；`addItems(INVENTORY, …, ITEM_AWARD, X, extra)`；失败时用「现有 − 入包前」算没进去的部分改投 TEMPORARY（`drop_overflow`）；仍失败 → ERROR + `drop_lost`，**不让整笔失败**（B10）。全服封禁的物品走同一条失败路径 | 同上 | `:769-836`；`BagService.java:70-93` |
+| i | **掉落**：跳过 id 或数量为 0 的；单条数量同样夹到 `0xFFFFFFFF` 后按配置累加（`:776-783`；累加同样饱和，D35）；入包前按配置记 `bag.total(config)`；`addItems(INVENTORY, …, ITEM_AWARD, X, extra)`；失败时用「现有 − 入包前」算没进去的部分改投 TEMPORARY（`drop_overflow`）；仍失败 → ERROR + `drop_lost`，**不让整笔失败**（B10）。全服封禁的物品走同一条失败路径。**2026-12-25 修订**：两个包都放不下的掉落整批改投邮件，在 d 步之前先备好；邮件也收不下就整笔 DEFERRED（`deferred_bag_full`）、零副作用，不再丢掉落（`docs/design/reliable-player-inbox-20261014.md`「战斗掉落改投邮件」） | 同上 | `:769-836`；`BagService.java:70-93` |
 | j | **击杀**：每条 `defeated_monsters` 调 `MissionService.onMonsterKilled(player, config, count)`（每只一条事实，0 号跳过） | 同上 | `:1755-1767`；`MissionService.java:208-215` |
-| k | `ledger.record(X, now)`：e–j 包在一个 `try` 里、本步放在它的 `finally`，而这个 `try` **从 d 步成功之后才开始**——a–d 任一步返回（DISCARDED / ALREADY / DEFERRED）都不登记，**金币一旦入账（或 `gold_gain = 0` 走过 d 步）就一定登记**；evicted 时 ERROR + `ledger_evictions` | — | `:1768-1779` |
+| k | `ledger.record(X, now)`：e–j 包在一个 `try` 里、本步放在它的 `finally`，而这个 `try` **从 d 步成功之后才开始**——a–d 任一步返回（DISCARDED / ALREADY / DEFERRED）都不登记，**货币一旦入账（或没有货币、走过 d 步）就一定登记**；evicted 时 ERROR + `ledger_evictions` | — | `:1768-1779` |
 | l | `world.requestSave(player)`（同一玩家至多一笔在途、脏比对相同就跳过的规则不变） | — | `:1789-1796`；`SceneWorld.java:1587-1609` |
+
+上表是直投路径（`apply`）。全球匹配的局走收件箱（`applyInbox`，`docs/design/reliable-player-inbox-20261014.md`），步骤相同，差别是全部会失败的都先预检、结算与收件箱水位同一次提交。两条路径共同的补充规则（2026-12-25）：
+
+- **不碰场外状态的局**：切磋、首领试炼与护道救援跳过 e、f 两步（`leavesFieldVitalsAlone`，备战那头同一判据，§7.5「隔离入场」）；g–k 照常。
+- **本节点查不到的配置整笔延后**（`carriesConfigUnknownHere`，排在封禁剔除与按持有夹紧之前）：消耗、掉落的物品行或还在身上的宝宝的种类行查不到 → `deferred_ledger`、零副作用，
+  物品另计 `items{consume_config_missing / drop_config_missing}`。这两张表的行号只增不删，查不到只说明这一行还没热更到本节点；热更之后同一条重投即可成功。只剔除那一项等于丢掉玩家的东西。
+- **消耗只从本局的道具预留里扣**，扣完连余量一起放（§7.5「占住带进战斗的东西」）；直投或预留已不在时按持有夹紧，冻结已不在而被夹紧的另计 `consume_clamped_unfrozen`。
+- **生死状**（`JianghuService.applySettlement`）：不发经验、银两、掉落、材料、赛季印、试炼志与游历点。打过的局：预扣的银两就此消耗、金帖从发起方队长扣 1 张、败方挂战败印记、赢了旧仇的一方清掉印记；
+  0 回合流局或作废：银两退还、金帖放回、不挂印记。会失败的先预检，过不了就整笔延后。
+- **不进试炼志的局**：瑞兽、生死状、五行幻境、归元城演武 / 残局 / 奇谈。
 
 - **服务闸的关系**：d–j 用到的 `CurrencyService.add` / `BagService.writable` / `MissionService.writable` 只在冻结时拒绝，c 步已排除冻结，所以不会出现「闸半拒、账本照记」（基线 `:345-353`
   要求整笔判据是内部闸的超集）。**应用时战斗冻结还没摘**（§7.10 第 9 步在应用之后才 `clearFreeze`），`inBattle()` 为真：d–j 走到的任何代码都不得看 `inBattle()`。
@@ -996,9 +1071,9 @@ final class BattleFreeze {      // 可变：只在逻辑线程上改
 | `max_*` / 物伤 / 法伤 / 防御 | 派生属性；max 为 0 时 `max(当前, 1)` | 同 |
 | `pets` | `PetService.buildBattleSnapshot`（§7.14） | 同 |
 | `skill_table_ids` | `player.skills()` 原顺序；跳过 0 与无表行；`BattleRules.isTurnBattleCastableSkill`（经 `SceneBattleTables.castable`，启动时算好） | 同（engine-spec D7） |
-| `buffs` | 恒空（Java 玩家身上没有实时 buff，`PARITY.md:80`） | 两版结果相同 |
-| `items` | `INVENTORY`；跳过数量 0；`SceneBattleTables.battleUsable`；`TreeMap(Integer::compareUnsigned)` 合并，数量 uint64 累加 | 同 |
-| `routing` | `session_id` = 会话号；`gate_node_id` / `gate_instance_id` = `GateLinks.Link`（`GateLinks.java:42`，恒有值）；scene 节点号 / 实例 / zone = `SceneNode.nodeId()` / `instanceId()` / `zoneId()`（`SceneNode.java:443-455`） | 同；gate 实例 id 恒非空（6.2 的 CreateBattle 对空值回 1005） |
+| `buffs` | 玩家身上的实时持续 buff：控制类、瞬时与到期的不带，剩余毫秒按 6 s 一回合换算（至少 1 回合）；「隔离入场」不清它 | 同 |
+| `items` | `INVENTORY`；跳过数量 0；`SceneBattleTables.battleUsable`；`TreeMap(Integer::compareUnsigned)` 合并，数量 uint64 累加，再扣掉别的局预留住的 | 同 |
+| `routing` | 离线托管的玩家没有会话：会话号与 gate 两项留空。其余 `session_id` = 会话号；`gate_node_id` / `gate_instance_id` = `GateLinks.Link`（`GateLinks.java:42`，恒有值）；scene 节点号 / 实例 / zone = `SceneNode.nodeId()` / `instanceId()` / `zoneId()`（`SceneNode.java:443-455`） | 同；gate 实例 id 恒非空（6.2 的 CreateBattle 对空值回 1005） |
 | `team_index` | 0 | 同 |
 | `table_fingerprint` | 启动时算好的指纹 | 同 |
 
@@ -1065,13 +1140,18 @@ message BattleLedgerEntry { uint64 battle_id = 1; uint64 applied_at_ms = 2; }  /
 | DROP | 134 MoveStart、132 MoveSync | 静默丢，计 `moves{result=in_battle}` | `mvh.cpp:170-173`、`:205-208` |
 | STOP_ONLY | 131 MoveStop | 只把速度清零，不收位置。速度非 0 时停步并置脏位；速度已为 0（常态：挂冻结时已停步）时是空操作，不广播 66，但照样计 `moves{in_battle}` 与 `gate_rejects{move}` | `mvh.cpp:188-192` |
 | GATED | 63 EnterScene | 处理器第一步 3023（先于 `switchInFlight` 的 3014，`ClientRequestHandler.java:296`） | `psh.cpp:54-61` |
-| GATED | 84 ReleaseSkill | `SkillService.release`（`:74` 的桩）：1001 之后施法者 7004；`SkillRules.checkTarget`（`:51` 的桩）：目标是本节点玩家但在战斗中 → 7002（与「不是玩家」的 7001 分开）。目标闸只管**指定目标**的技能：范围 / 无目标技能在目标方式处先放行，目标号指向在途玩家也回 0（同基线 `ValidateTarget`，`skill.cpp:386-389`） | `skill.cpp:219-229`、`:410-414` |
+| GATED | 84 ReleaseSkill | `SkillService.release`：1001 → 被动与回合制技能 7004 → 目标是别的玩家 7002 → 施法者在途 7004 → 指定目标的技能没有目标 7001。2026-12-24 起实时施法只能对自己（C++ 还能对 NPC，Java 场景里没有 NPC 实体），原来「目标在途 7002」那一支不会再走到，已删；范围 / 无目标技能同样不收别的玩家 | `player_skill_handler.cpp`；`skill.cpp:219-229` |
 | GATED | 168 / 172 / 174 / 171 / 169 / 175 | `AttributeService.checkWritable`：冻结 1005 → 战斗 25011（`AttributeService.java:532-534`） | `attr.cpp:279-291` |
 | GATED | 183 / 185 / 186 / 182 / 189 / 187 | `PetService.checkWritable`：冻结 1005 → 战斗 26008（`PetService.java:497-499`） | `pet.cpp:230-242` |
 | GATED | 226 TravelToZone（批次 5.4） | `SceneWorld.requestTravel` 同步段第 3 步：3024 / 3007 之后、在途（13000 / 3014）之前判 → 应答内 **3025**，计 `gate_rejects{zone_travel}`（码与 63 的 3023 不同，所以单列一个取值）；在队检查读回来时复查一次（3025），选中目标时再复查一次（23 {3025}、计 `travel_resolves{in_battle}`） | `player_lifecycle.cpp:2784-2788`、`:2849-2859` |
+| GATED | 460–463、573，以及 543 封卷 / 544 开卷 / 558 收集里程碑 / 559 批量拆页 | `SkillCraftService.checkWritable`：交出冻结与战斗在途都回 7013（`kSkillUpgradeBusy`），排在参数检查与同号重发之后 | `player_craft.cpp` 各处理函数开头 |
+| GATED | 537 保存装备方案 / 538 切换 / 539 单独解锁（已退役，战斗外恒回 1006） | `EquipmentService.writable`：交出冻结 28008、战斗在途 28007（计 `gate_rejects{equipment}`），排在请求号检查与同号重发之后。536 查询是 ALLOW | `player_equip_loadout.cpp` 的 `CheckWritable` |
+| GATED | 556 设置免战 / 557 清风洗尘；555 查询是 ALLOW | `JianghuService`：交出冻结与战斗在途都回 1006（计 `gate_rejects{jianghu}`）；557 先按请求号回放旧结果、再判这两条 | `player_jianghu.cpp` |
 | GATED | 192 SortBag | `BagFeature.sortBag`：类型合法之后、`sortByPlayer` 之前判 → 1005（`BagFeature.java:62-66`）。`BagService` 保持不闸（D48） | `snap.cpp:160-172` |
 | ALLOW | 43、77、54、167、181、190、191、193（只读）；173、188（只给建议）；37、49、94、95（GM 货币）；194、195（任务） | 照常 | §2.3 |
 | REJECT（缺省） | 以后新加、没声明的方法 | 应答内 `error_message{1005}`（与冻结 REJECT 同形，`ClientRequestHandler.java:251-258`） | Java 独有（D11）；现有方法逐个显式声明，**没有行为变化** |
+
+表里没列的后加方法（云游珍宝阁、赛季、试炼志、灵宠阁、激励视频、游历录）各自的闸与码以 `InBattleGateMatrixTest` 为准：它遍历注册表，新方法不进矩阵就失败。
 
 **资产通道**：`AssetOpService` 第 7 步（`AssetOpService.java:230` 的桩）`inBattle()` → `RETRY 27002`，不记账；第 5 步的 27003 优先，第 6 步中止占位照常放行（`asset.cpp:782-796`）。
 
@@ -1102,7 +1182,7 @@ message BattleLedgerEntry { uint64 battle_id = 1; uint64 applied_at_ms = 2; }  /
    没有单独的超时键，与在线读共用请求预算（§8）。咨询性读，部署约束见 §10.5。
 5. **5.4 / 7.2 钩子**：226 在 3024 / 3007 之后、3026 之前判 → 3025（**5.4 已接**，2026-10-11，见上表 226 一行；5.4 的跨 zone 冻结（`reason = TRAVEL`）与战斗冻结同样互斥，`BattleFixture` 装上了跨 zone 传送）。**GM 回档（7.2b）已接**，但不在 scene 侧、也不是 1005：game-data 的回档作业在夺权之后、账本差集之前
    批量读战斗锁（`BattleLockGate`），命中记逐玩家结局 `in_battle`，读失败 fail-closed 记 `battle_lock_unknown`，无条件拒绝（不走 acceptDivergence），整区有人在战计入 `zone_not_quiescent`
-   （见 data-ops-spec）。7.2c 的回收 / 精确回收 / 欠款写操作落地时也要过同一道闸。
+   （见 data-ops-spec）。批量回收（2026-12-25）过同一道闸；欠款改走玩家收件箱、精确回收不做。
 6. **帧外推**（`SceneWorld.integrate`，第二轮修正）：有战斗冻结（备战或战斗中）的玩家整个跳过——不外推、不动速度、不置脏位，也不走挂机停推那一支
    （同基线 `movement.cpp:49-52` 的 `exclude<InBattleComp>`）。Java 挂冻结时已经停步（D5）、在途的移动上行也不收速度，正常流程里在途玩家的速度恒为 0，这里是纵深防御；解冻后照常外推。
    基线同一行还排除了 `PlayerFrozenComp`；Java 的交出冻结（FREEZING）在帧外推里**没有**跳过——冻结那一步已把速度清零、之后的移动上行被冻结闸丢弃，登记为写法上的出入（§10.5）。
@@ -1141,7 +1221,7 @@ message BattleLedgerEntry { uint64 battle_id = 1; uint64 applied_at_ms = 2; }  /
      结局不明的那条 EVAL 即使之后才落地，也会被 scene 销账留下的墓碑挡住，不会再造出孤儿记录（§7.21 J17）。
   3. 投递只发生在 SET 结局之后（成功或明确降级）——顺序是硬要求（§3.3 第 4 条）。
 - **寻址**（D14）：首投与重投都走 `SceneAssetLocator`（`SceneAssetLocator.java:21-35`）：只认位置状态 `o`；`l` / `x` / 缺失 → NoHolder（本轮无目标）；出错 → 本轮跳过不计次。
-  `target_instance_id` 取目录里的实例 id。快照路由里的 scene 字段只进日志。Java 断线即写回并释放，重连租约期间没有持有者，这段时间的结算由进场恢复应用——与基线离线分支同一结局。
+  `target_instance_id` 取目录里的实例 id。快照路由里的 scene 字段只进日志。断线保留到点就写回并释放，重连租约期间没有持有者，这段时间的结算由进场恢复应用——与基线离线分支同一结局。
 - **每 10 s 一轮**（`BattleScheduler`；测试用手动调度器），名单空了**当场**停表（每个摘除点之后都查一次，不等下一轮；探测到已销账的那条路径也一样）。每条：
   - `probing` 为真（上一轮的往返还没回来）→ 跳过、不计次；
   - 登记已超过 `OUTBOX_MAX_AGE`（10 min）→ 按 `EXHAUSTED` 摘除、计 `expired`（ERROR）：只有「探测 / 定位一直出错、从不计次」才会走到这里，记录仍在 Redis；
@@ -1213,10 +1293,10 @@ message BattleLedgerEntry { uint64 battle_id = 1; uint64 applied_at_ms = 2; }  /
   不计非法包、不断连——客户端结果与基线相同，但有两处细节差异：热关停检查排在前面（运维热关停了某个战斗方法时客户端收到的是信封 1003 而不是 23 `{1003}`）；
   请求先进待处理队列（login 调用在途时 tip 要等它完成才发，队列溢出还可能断连）。
 - **已落地的改法**（D12）：
-  - `MessageRoute`（record）多一个分量 `directOnly`；`MessageRoutes.of` 按**服务裸名**置位：`MessageRoutes.DIRECT_ONLY_SERVICES = {"BattleClientPlayer"}`，圈出 12 个号。
+  - `MessageRoute`（record）多一个分量 `directOnly`；`MessageRoutes.of` 按**服务裸名**置位：`MessageRoutes.DIRECT_ONLY_SERVICES = {"BattleClientPlayer"}`，圈出上面那些号。
     原稿的另一种判据「方法的 `OptionFileDefaultNode = NODE_BATTLE`」**没有采用**：它不是基线的判据（§2.5），`MessageMethod` 也只暴露服务语义；Java 不照搬基线「按 proto 目录名」的回落，
     因为 `AGENTS.md` §1 不许依赖同步来的 proto 所在目录。等价性由 `MessageRoutesTest` 守：照算基线回落的前两级（服务名、package），第三级以 `OptionFileDefaultNode` 近似，
-    合成判据圈出的号必须等于 `directOnly` 的 12 个号；并钉住「前两级不命中且文件没写 option」的客户端服务清单（现在恰为 Login / Friend / Guild 三个）——
+    合成判据圈出的号必须等于 `directOnly` 的那些号；并钉住「前两级不命中且文件没写 option」的客户端服务清单（现在恰为 Login / Friend / Guild 三个）——
     mmorpg 以后新增这类服务时用例先失败，由人去 mmorpg 生成物确认它是不是 `BattleNodeService`。残余盲区：option 与目录自相矛盾的文件测不出，属 mmorpg 自身错配。
   - `ClientDispatcher.onRequest` 的闸序：关闭中 / 未握手 → 白名单 → 体积 → 限频 → GM 闸 → **直连闸（新）** → 热关停 → 后端队列 / 待处理队列，与基线 `gate_cmp.cpp:858-950` 逐段相同。
     直连闸当场回带请求 id 的信封 1003（`MessageContent{id, message_id = 请求号, error_message = {1003}}`，body 为空；2026-10-15 起，原为推 23 `{1003}`，见 D12 的修订）、计 `game_gate_client_requests_total{result="battle_rejected"}`、return：不进待处理队列与后端队列、不计非法包、不断连、不调热关停的计数，逐条只打 DEBUG。
@@ -1242,6 +1322,8 @@ message BattleLedgerEntry { uint64 battle_id = 1; uint64 applied_at_ms = 2; }  /
 | game-team 工作线程 / 推送线程 | 在请求预算内限时等战斗锁的批量读（§7.13 第 4 条） | 无限等待 |
 
 ### 7.21 Java 的失败与崩溃窗口一览
+
+J1、J3、J10、J19 说的是没接终局复核的装配（直投路径，「期限」指冻结到期时刻）；全球匹配的局由 match 的个人发件箱经收件箱投递，battle 或 scene 崩溃后照样能投到，冻结到期按 §7.9「冻结到期查 SQL 终局」处理。
 
 | # | 窗口 | 归属与数据 | 客户端 | 指标 |
 |---|---|---|---|---|
@@ -1284,6 +1366,8 @@ message BattleLedgerEntry { uint64 battle_id = 1; uint64 applied_at_ms = 2; }  /
 |---|---|---|---|
 | `game.scene.battle-rpc-max-inflight` | 256 | `SceneNodeProperties`（校验 ≥ 1，同 `asset-op-max-inflight`，`:93-94`、`:126-127`） | `SceneBattleService` 在途上限 |
 | `game.scene.battle.reaper-interval` | 30 s | 同上（嵌套的 `BattleSettings` 记录） | yaml 里取环境变量 `GAME_SCENE_BATTLE_REAPER_INTERVAL`（缺省 30 s）；本机切片由 `tools/local/start-slice.sh` 导出 2 s 供 robot 用，生产不改。启动校验 0 < 值 ≤ 30 s（保住 `GRACE + 间隔 < LOCK_EXTRA_TTL_SEC`，§7.2） |
+| `game.scene.global-match.enabled` | false（环境变量 `GLOBAL_MATCH_ENABLED`，与 game-match / game-battle 同一个） | `SceneNodeConfiguration` | 开 = FIGHTING 冻结到期、道具预留与战书费复核都向 match 查 SQL 终局（§7.9）；prod 不开拒绝启动 |
+| `game.dubbo.match-url` | `tri://127.0.0.1:20888`（环境变量 `GAME_DUBBO_MATCHURL`） | 同上 | 直连 match：瑞兽开局与上面的终局查询 |
 | `game.battle.scene-rpc-timeout` | 5 s | `SceneTransportProperties`（与 `BattleProperties` 同前缀、分开绑定；不在 `BattleProperties` 里） | 确认 / 结算调用超时；必须大于 scene 侧一条 Redis 脚本的最坏耗时 4.2 s（§7.2、§7.3），启动时与 `RedisProperties.worstCaseCommandMillis()` 比较（`requireAbove`）、不满足拒绝启动；必须为正 |
 | `game.battle.outbox-drain-timeout` | 3 s | 同上 | 停机时等待在途落库与首投；0 合法，表示停机不等；不能为负 |
 
@@ -1311,23 +1395,25 @@ battle 私有的 `SceneClientSweeper.SWEEP_INTERVAL`（60 s）。
 | `game_scene_battle_confirms_total` | `result` = upgraded / idempotent / reextended / mismatch / rebuilt / frozen_extended / offline_extended / offline_miss / ledger_hit / invalid / error |
 | `game_scene_battle_rebuilds_total` | `reason` = login / late_confirm / carried；`result` = rebuilt / reverted / ledger_hit / skipped_corrupt / skipped_pending / miss / error |
 | `game_scene_battle_freeze_expired_total` | `phase` = preparing / fighting |
-| `game_scene_battle_rescues_total` | `result` = applied / already_applied / deferred / miss / error（读出错、下一轮重试）/ gave_up（期限 + 60 s 仍读不到，直接判废） |
+| `game_scene_battle_freeze_events_total` | `event` = held_complete / held_pending / held_unknown / cap_reached / query_lost / item_hold_overdue / duel_fee_overdue（§7.9「冻结到期查 SQL 终局」） |
+| `game_scene_battle_terminal_query_unknown_total` | —（向 match 查终局没问到） |
+| `game_scene_battle_rescues_total` | `result` = applied / already_applied / deferred / miss / error（读出错、下一轮重试）/ gave_up（期限 + 60 s 仍读不到，直接判废）；只在没接终局复核的装配里走到 |
 | `game_scene_battle_reconnect_hints_total` | `trigger` = confirm / late_confirm / login / carried |
 | `game_scene_battle_frozen`（gauge） | `state` = preparing / fighting |
-| `game_scene_battle_rpc_total` | `method`（4 个）；`result` = handled / not_here / deferred / overloaded / error |
-| `game_scene_battle_settlements_total` | `path` = online / by_lock / login / rescue；`result` = applied / already_applied / discarded_invalid / discarded_mismatch / discarded_void / deferred_frozen / deferred_currency / deferred_recovering / deferred_lock_read / deferred_ledger / not_here |
+| `game_scene_battle_rpc_total` | `method`（6 个，含守旗阵抓拍 garrison_snapshot 与生死状资格查询 duel_eligibility）；`result` = handled / not_here / deferred / overloaded / error |
+| `game_scene_battle_settlements_total` | `path` = online / by_lock / login / rescue；`result` = applied / already_applied / discarded_invalid / discarded_mismatch / discarded_void / deferred_frozen / deferred_currency / deferred_recovering / deferred_lock_read / deferred_ledger / deferred_bag_full / not_here |
 | `game_scene_battle_acks_total` | `trigger` = apply / persisted / reaper / login / discard；`result` = released / not_ours / deferred / error |
 | `game_scene_battle_recovery_total` | `result` = ready / retry / error |
-| `game_scene_battle_items_total` | `kind` = consume_clamped / consume_rejected / drop_overflow / drop_lost |
-| `game_scene_battle_ledger_evictions_total`、`game_scene_battle_pending_corrupt_total`、`game_scene_battle_exp_ignored_total` | — |
-| `game_scene_battle_gate_rejects_total` | `gate` = enter_scene / skill / attribute / pet / bag_sort / asset / move / default |
+| `game_scene_battle_items_total` | `kind` = consume_clamped / consume_rejected / drop_overflow / drop_lost / consume_config_missing / drop_config_missing（本节点查不到的配置，整笔延后一次计一次）/ consume_clamped_unfrozen（冻结放开之后才到、已经不够扣） |
+| `game_scene_battle_ledger_evictions_total`、`game_scene_battle_pending_corrupt_total`、`game_scene_battle_exp_ignored_total`、`game_scene_battle_duel_fee_consumed_total` | — |
+| `game_scene_battle_gate_rejects_total` | `gate` = enter_scene / skill / attribute / pet / bag_sort / asset / move / default / zone_travel / equipment / mystery_merchant / season / trial_journal / spirit_shop / rewarded_ad / travel_pass / jianghu（17 个） |
 
-现有指标的结果枚举补值：`game_scene_moves_total{result=in_battle}`、放技能结果（`game_scene_skill_releases_total`）补 **`caster_in_battle` / `target_in_battle` 两个取值**
-（按 7004 / 7002 两个回码拆开，没有 `in_battle` 这个取值）、`game_scene_team_follow_total{result=in_battle|battle_lock}`、`game_scene_switch_resolves_total{result=in_battle}`、`game_scene_channel_relocations_total{result=in_battle}`。
+现有指标的结果枚举补值：`game_scene_moves_total{result=in_battle}`、放技能结果（`game_scene_skill_releases_total`）补 **`caster_in_battle`**
+（没有 `in_battle` 这个取值；`target_in_battle` 随 2026-12-24 的「实时施法只能对自己」删掉）、`game_scene_team_follow_total{result=in_battle|battle_lock}`、`game_scene_switch_resolves_total{result=in_battle}`、`game_scene_channel_relocations_total{result=in_battle}`。
 
 全部 scene 战斗计数器在 `SceneBattleMetrics` 构造时预建全部标签组合（「从没发生」与「指标不存在」分得开）。**口径**（单测已钉住）：
 
-- `prepares`：`not_here` 含组快照取不到路由的 1011；`invalid` 含期限超界（D36）；`not_ready` 含恢复未就绪、账本未落盘、账本损坏三种（损坏另有 WARN 日志）。
+- `prepares`：`not_here` 含正在离开本节点、没有会话与组快照取不到路由；`invalid` 含期限已过或超界（D36）、玩法准入与战书费预检不过；`not_ready` 含恢复未就绪、账本未落盘、账本损坏三种（损坏另有 WARN 日志）。
 - `cancels`：`mismatch` 含 player_id / battle_id 为 0。
 - `confirms`：**不是「每条确认恰好计一次」**。`error` 既计确认脚本失败，也计升级 / 再续之后的续锁失败——后者与同一条确认已计的 `upgraded` / `reextended` 叠加；
   `idempotent` 含迟到确认回来时实例已换 / 已在交出冻结 / 已有别的局或同局 FIGHTING 的冻结；`upgraded` 含迟到确认回来时发现同局备战冻结而升级的那一支（D33）；
@@ -1342,8 +1428,8 @@ battle 私有的 `SceneClientSweeper.SWEEP_INTERVAL`（60 s）。
 - `acks`：`released` = 脚本删到了记录或锁，`not_ours` = 都不是本局，`deferred` = 还没落盘（压一次存盘）；`released / not_ours` 在实例核对**之前**计数，
   所以「实例已换」的那次销账照样计数，但不 `forget` 旧实例的账本（放了锁时对现任实例补一次跟随，§7.12）。
 - `recovery`：`retry` = 恢复读失败，或有延后的待结算记录（后者同时计 `settlements{path=login, result=deferred_*}`）；`error` = 读回来了、处理快照时出了意外异常（正常恒为 0）。
-- `gate_rejects`：每条被闸拒的请求恰好计一次，只计在自己的闸上——63 计 `enter_scene`，84 的施法者与目标都计 `skill`，属性六写计 `attribute`，宝宝六写计 `pet`，192 计 `bag_sort`，
-  134 / 132 / 131 计 `move`，缺省 REJECT 计 `default`，资产 debit / credit 计 `asset`。不计闸的：ALLOW 的方法、84 的 1001（技能不存在）、192 的类型非法、资产 abort 与已见 seq 的重放、
+- `gate_rejects`：每条被闸拒的请求恰好计一次，只计在自己的闸上——63 计 `enter_scene`，84 的施法者在途计 `skill`，属性六写计 `attribute`，宝宝六写计 `pet`，192 计 `bag_sort`，
+  134 / 132 / 131 计 `move`，缺省 REJECT 计 `default`，资产 debit / credit 计 `asset`。不计闸的：ALLOW 的方法、84 的 1001（技能不存在）与 7002（目标是别的玩家）、192 的类型非法、资产 abort 与已见 seq 的重放、
   没有处理器的方法、交出冻结先判掉的请求。
 - `frozen`（gauge）的口径见 §7.9。
 
@@ -1364,7 +1450,7 @@ battle 私有的 `SceneClientSweeper.SWEEP_INTERVAL`（60 s）。
 
 **gate**：`game_gate_client_requests_total{result=battle_rejected}`（`route = unsupported`、`method = BattleClientPlayer.<方法名>`，12 条序列装配时预建；战斗上行不再计 `result=unsupported`，§7.19）。
 
-**告警**：`not_durable > 0`；`exhausted`（有目标）> 0；`expired > 0`；`fields_overflow > 0`；`ledger_evictions > 0`；`drop_lost > 0`；`pending_corrupt > 0`；`recovery{error} > 0`（代码缺陷）；
+**告警**：scene 侧已装的规则在 `deploy/k8s/scene-battle-alerts.yaml`（续冻到上限、道具预留与战书费超期、终局查询问不到、解冻后才扣且不够、账本淘汰、恢复出错、掉落丢失）。其余按下列口径看：`not_durable > 0`；`exhausted`（有目标）> 0；`expired > 0`；`fields_overflow > 0`；`ledger_evictions > 0`；`drop_lost > 0`；`pending_corrupt > 0`；`recovery{error} > 0`（代码缺陷）；
 `frozen{state=fighting}` 长时间不降；`recovery{retry}` 持续增长；`settlements{result=deferred_currency}` 持续出现（该玩家按 Q18 开不了战，需 GM 处置）；
 gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗上行）。
 
@@ -1406,7 +1492,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | B4 | 宝宝技能列表不过滤，进入客户端可见的 `BattleActorState` | `pet.cpp:95-109`；engine-spec `:617` |
 | B5 | PREPARING 永不推 144 | `pb.cpp:2076-2079` |
 | B6 | reaper 精度 30 s | `pb.h:101-102` |
-| B7 | 金币入账失败（封禁 / 溢出）让**整笔**延后；在线时多半最后被判废，HP、宝宝、任务、道具一并作废 | `pb.cpp:1672-1690` |
+| B7 | 货币入账失败（封禁 / 溢出）让**整笔**延后；在线时多半最后被判废，HP、宝宝、任务、道具一并作废。只剩本地匹配与 dev gather 走的直投路径还这样，收件箱路径只跳过被封的币种（§7.11 d 步） | `pb.cpp:1672-1690` |
 | B8 | 经验只打日志（两版都没有经验系统） | `:1736-1742` |
 | B9 | 150 从直连与大厅各来一份，客户端按 battle_id 幂等；已应用过的不再推 | `room.cpp:1162-1165`；`pb.cpp:1914`、`:1933` |
 | B10 | 道具 fail-soft：两处都放不下、或被获取封禁拒绝的掉落直接丢失并 ERROR | `pb.cpp:830-834` |
@@ -1416,7 +1502,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | B14 | 在线且无冻结时，锁不符的迟到结算被丢弃（与离线「登录照样补」口径不一致） | `pb.cpp:1880-1888` |
 | B15 | 自动加点 173 / 188 战斗中不闸 | `attr.cpp:675`；`pet.cpp:601` |
 | B16 | 快照 buff 按表全量时长换算（Java buff 恒空，碰不到） | `pb.cpp:1035-1046` |
-| B17 | 备战期间玩家断线重进、落到了别的节点（Java 断线即移除实例，所以只要备战窗口内重进就可能发生）：确认仍发往快照路由的旧节点 S1。**S1 还在**：它走离线分支只改锁（标 F、续到正式期限），新节点重建的 PREPARING 不会升级、不推 144，到期被 reaper 摘掉，之后在途闸敞开直到结算，结算按锁应用。**S1 已重启 / 下线**（实例不符）：基线确认一条都送不到，锁停在备战 TTL 后过期，玩家在这局还在打时就能被再次匹配，这局结算在线上被「冻结不符」丢弃——Java 由 D28 的定位器回落修掉在线的这一支，离线超过 180 s 的仍照基线 | node-spec §7.9；`pb.cpp:1331-1373`；`room.cpp:1107-1128` |
+| B17 | 备战期间玩家断线重进、落到了别的节点（重连要换实例，所以只要备战窗口内重进就可能发生）：确认仍发往快照路由的旧节点 S1。**S1 还在**：它走离线分支只改锁（标 F、续到正式期限），新节点重建的 PREPARING 不会升级、不推 144，到期被 reaper 摘掉，之后在途闸敞开直到结算，结算按锁应用。**S1 已重启 / 下线**（实例不符）：基线确认一条都送不到，锁停在备战 TTL 后过期，玩家在这局还在打时就能被再次匹配，这局结算在线上被「冻结不符」丢弃——Java 由 D28 的定位器回落修掉在线的这一支，离线超过 180 s 的仍照基线 | node-spec §7.9；`pb.cpp:1331-1373`；`room.cpp:1107-1128` |
 
 ### 10.3 基线缺陷（Java 修）
 
@@ -1435,12 +1521,14 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
   （match 的 96 s 仍是字面值，等 6.4 有了 match 的常量再换——6.4 已换：game-battle 的 `ConfirmWindowConstraintTest` 直接引用 `MatchBudgets.MAX_MATCHED_TTL_SECONDS`；game-discovery 的 `BattleRedisConstantsTest` 里的 96 仍是字面值）。实现时另钉一条更严的：计次实现下 +180 s 那次只停表、不发，**最后一次实际补发在 170 s**，它同样要 ≥ 156 s——
   实际余量是 14 s，不是标称的 24 s（基线同样如此，`room.cpp:1115`）；`LOCK_EXTRA_TTL_SEC` 或 match 最长 matched TTL 合计再涨超过 14 s 时这条用例会失败。
 - `LOCK_HOLD_AFTER_APPLY_SEC`（180）≥ `SETTLEMENT_RETRY_INTERVAL × MAX + 60`（单测钉住）。
-- `FIGHTING_EXPIRY_GRACE`（10 s）+ reaper 间隔（≤ 30 s）< `LOCK_EXTRA_TTL_SEC`（60 s）：第一次 rescue 最晚发生在期限 + 40 s，锁一定还在（单测钉住；reaper 间隔配置启动校验 ≤ 30 s）。
+- `FIGHTING_EXPIRY_GRACE`（10 s）+ reaper 间隔（≤ 30 s）< `LOCK_EXTRA_TTL_SEC`（60 s）：第一次 rescue 最晚发生在期限 + 40 s，锁一定还在（单测钉住；reaper 间隔配置启动校验 ≤ 30 s）。只约束没接终局复核的装配。
+- FIGHTING 锁活到续冻上限 + 60 s（`LOCK_EXTRA_TTL_SEC`），而越过上限后的第一拍（≤ 30 s）就解冻、不等在途查询：冻结活着时锁一定在。
+- 续冻上限（战斗期限 + 17 分钟）要晚于 match 补写 ABORT 的硬上限：match 或 battle 失联时，没打完的局靠这份 ABORT 才能提前放人。
 - battle → scene 的确认 / 结算调用超时（`game.battle.scene-rpc-timeout`）与 dev gather 的单次 scene 调用 > scene 侧一条脚本最坏耗时 4.2 s（`RedisProperties.java:14`）；改 `game.redis.*` 时一起核。
   **match 的备战 / 取消调用不受这条约束（裁决，2026-10-06）**：保持 3 s，超时按结局不明处理并补发取消（§7.3）；match-spec 的数值表与跨进程不等式整表不动。
 - `SETTLED_TOMBSTONE_TTL_SEC`（600 s）≥ `OUTBOX_MAX_AGE`（10 min）：发件箱里一份结算从登记到摘除的最长寿命内，销账之后的落库都被墓碑挡住（单测钉住）。
 - `MAX_DEADLINE_AHEAD_MS`（7 天）= 待结算记录的保留期：对应的锁 TTL 是 604 860 s，EXPIRE 不会报错；正常对局的期限（集合起点 + 300 s）远小于它。
-- **D13 的「按 battle_id 升序 = 时间顺序」依赖 battle_id 生成器按时间递增**：基线是 match 节点的 snowflake（`gather.go:83`、`:202-209`；切磋 `challengelogic.go:105` 同源）。
+- **D13 的局序（2026-12-24 修订）**：battle_id 出号前已打散、大小不代表先后，局序改看结算里的 `finished_at_ms`（battle 冻结终局时盖；同一玩家两局至少隔一整局，节点间时钟差翻不了次序）。下面是修订前的依据，仅作历史：基线是 match 节点的 snowflake（`gather.go:83`、`:202-209`；切磋 `challengelogic.go:105` 同源）。
   6.4 的 Java match 必须用时间在高位的雪花号；dev gather 由调用方给 battle_id，robot 必须按时间递增取号（§13.8 的 X1 < X2 < …）。
   （6.4 已满足：game-match 的 battle_id 由 `MatchIds` 发——`Snowflake` + `NodeTypes.MATCH` 的 worker 租约，时间在高位；活动开战预发的号同源。）
 - 房间期限 = 确认里的 `deadline_ms` = scene 冻结的正式期限 = 票据寿命（node-spec §10.4）。
@@ -1470,7 +1558,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 - **「结局不明」按摘处理的反面**：只删备战锁其实该回 2（锁已标 F）、但回复两次都丢时，会按结局不明摘掉一个在打的局的 PREPARING 重建冻结；下一次补发确认会按锁重建 FIGHTING 并推 144，有界。
 - **删锁 / 销账被 Redisson 重放且实例已换时，补给现任实例的那次组队跟随会丢**：首发已删（已放）、重发回 0，回调只看到 0。由下一次跟随事件兜住；影响只是归队晚一拍（§7.2、§7.6）。
 - **沿用一个复核还在途的按锁重建冻结时，新实例不再复核**：同 epoch 重进时旧实例的 `TOUCH` 回调被丢弃，新实例已有冻结、不会再发复核。那次复核本来会落空的话，新实例带着一把没有锁的冻结
-  （FIGHTING 的 144 已在沿用时推出）直到期限加宽限由 reaper 判废，PREPARING 的到备战期限。换会话沿用早就是这个行为；要收口得给 `BattleFreeze` 加「复核在途」状态，或对这种冻结不沿用，没有做。
+  （FIGHTING 的 144 已在沿用时推出）直到冻结到期由 reaper 处理（§7.9），PREPARING 的到备战期限。换会话沿用早就是这个行为；要收口得给 `BattleFreeze` 加「复核在途」状态，或对这种冻结不沿用，没有做。
 - **同一实例对同一局先后两次备战**：第一次写锁的过期回调（stale 分支）会删掉第二次占到的锁。`preparedHere` 守卫保证不摘第二次的冻结，但那把锁确实被删了，冻结到备战期限由 reaper 摘。
   match 不会对同一局重复备战（`gather.go:236-255`），dev gather 理论上可以；登记，不处理。
 - **确认事件的期限没有上界**（D36 只管备战）：天文数字的 `deadline_ms` 会让 `CONFIRM` 的 EXPIRE 报错（锁原有的 TTL 还在），内存里的冻结升级成一个到不了的期限，要等结算或重登。
@@ -1486,7 +1574,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 - **已销账集合满 64**：先进先出淘汰最早的；被淘汰的那一局的销账早已落地，过期读不会迟到这么久。稳态 0~1 个。
 - **`lockTtlSec` 用有符号相减**，基线是无符号比较：期限 ≥ 2^63 的垃圾值两版结果不同；Java 的备战入口已按无符号把这类值拒在 1005（D36），正常的毫秒时间戳完全一致。
 - **活动结果通道停机不排空**：`SceneTransport.close` 只有界排空结算发件箱；停机瞬间打完的活动局可能既没落库也没发布。整条通道两版现在都不可达（Q11），6.4 / 4.6 接上真实消费方后再裁决。（6.4 接上了发布的真实传输与开战入口，消费方仍没有；这条取舍留到 4.6。）
-- **永久性的结算延后**：`gold_gain > Long.MAX_VALUE`（只可能是坏数据）、钱包溢出、长期 GM 封禁会让这条记录一直 DEFERRED。按 Q18，进场恢复停在它上面、该玩家备战一律 1006，
+- **永久性的结算延后**：货币条目是坏数据（数额超出 int64、币种重复）、钱包溢出、长期 GM 封禁会让这条记录一直 DEFERRED。按 Q18，进场恢复停在它上面、该玩家备战一律 1006，
   直到记录 7 天过期（每次新写会刷新整键 TTL，但备战被拒就不会有新写）。告警 `deferred_currency` + `recovery{retry}`，处置入口随 7.4 的 GM 工具（删掉该字段或解封）。基线同样会无限重投这类记录，只是不拦下一局。
 
 ### 10.6 分区稿之间的分歧与裁决（都回到代码核对过）
@@ -1494,7 +1582,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | # | 分歧 | 分区稿说法 | 裁决与依据 |
 |---|---|---|---|
 | 1 | 锁与 ctx 的形态 | ① 锁为 String、ctx 为 Hash，两键；② 沿用①；③ 合成一个 Hash | **一个 Hash**（D2）：Go 读者只 EXISTS（`pc.go:112-121`）或 MGET（`presence.go:92`，Java 读者统一走 `BattleLockReader`，不移植 MGET 写法）；两键并存正是 `combat.md:303`「ctx 必须与锁同命」要防的 |
-| 2 | 待结算记录 | ② 保持单槽（理由：多条要定义应用顺序，HP 是终值）；③ 每局一个字段 | **每局一个字段**（D13）：基线文档自认这是「彻底修法」，只因两端 key 是跨语言契约才没做（`gap.md:332-333`），Java 的键是内部的；顺序问题用「按 battle_id 升序、遇延后即停」解决（雪花号即时间序，同一玩家两局至少隔一整局时长）；再加备战闸保证正常路径上至多一条 |
+| 2 | 待结算记录 | ② 保持单槽（理由：多条要定义应用顺序，HP 是终值）；③ 每局一个字段 | **每局一个字段**（D13）：基线文档自认这是「彻底修法」，只因两端 key 是跨语言契约才没做（`gap.md:332-333`），Java 的键是内部的；顺序问题用「按结束时刻升序、遇延后即停」解决（2026-12-24 前按 battle_id；同一玩家两局至少隔一整局时长）；再加备战闸保证正常路径上至多一条 |
 | 3 | 备战写锁语义 | ① 不存在或等于本局才写，Redis 出错回 1003；③ NX，Redis 出错回 1006 | **NX，但「同局且仍是 P」按重放成功**（评审修订：原裁决「同局也拒」在 Redisson 重发下会把自己写的锁当成被占，§7.2 重放语义；同实例同局重复备战仍由内存冻结判 1006）；同局已 F、别的局 → 拒绝；Redis 出错 / 超时回 **1003**（语义更准；两码对客户端都不可见） |
 | 4 | 备战时停步 | ① 停（stopMotion + 脏位）；③ 不停，照基线跳过积分 | **停**（D5）：与 5.2 冻结（`SceneWorld.java:970-973`）、Java 挂机停推（`:1326-1330`）同一做法；基线自己在 131 的注释里承认「战后带着旧速度继续飘」是问题（`mvh.cpp:185-187`） |
 | 5 | 已 FIGHTING 时的重复确认 | ① 每次再续期；③ 零 Redis 幂等 | **只在之前的续期没成功时再发**（D9，`lockExtended`）：正常路径零开销，异常路径自愈 |
@@ -1548,7 +1636,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | D10 | 重建复核 | 两条路径都两次往返 | 迟到确认一段 Lua；登录重建保留复核（复核脚本单调，见 D30） | 单键原子 | 否 | 否 |
 | D11 | 战斗闸的缺省 | 每个系统自己判 | `BattlePolicy` 显式声明，缺省 REJECT 1005 | 新入口默认 fail-closed（`combat.md:327`） | 否（现有方法不变） | 否 |
 | D12 | gate 拒绝战斗上行的位置与判据 | GM 闸之后、分派之前，当场回；按 `targetNodeType == BattleNodeService` 判（protogen 的服务名 → package → 目录名回落） | 位置同基线（6.3 已落地：`MessageRoute.directOnly`，GM 闸之后、热关停之前当场推 23 `{1003}`，不进队列；6.3 之前排在热关停与待处理队列之后）；**2026-10-15 修订：回执形状由 23 `{1003}` 改为带请求 id 的信封 1003，GM 闸的 23 `{1006}` 同步改为信封 1006**（mmorpg `docs/design/client-request-ordering.md` O6，两版同批：这两道闸排在会话队列与后端 lane 之前，回执可能先于更早请求的应答到达，不带 id 的 23 会被客户端当成别的请求的失败）；判据按服务裸名 `BattleClientPlayer`（现行契约上与基线圈出同一组 12 个号，单测守等价，§7.19）；计 `battle_rejected`、不再计 `unsupported` | 回到基线时序；Java 不许依赖 proto 目录（`AGENTS.md` §1） | 6.3 之后与基线相同（之前的边角：热关停时回包形状、login 在途时 tip 到达时刻） | 否 |
-| D13 | 待结算记录 | 每人单槽、无条件覆盖；坏记录无条件 DEL | 每局一个 Hash 字段；进场按 battle_id 升序应用、遇延后即停；坏字段单独删（按字段名原始字节）；字段名只认规范的无符号十进制，`"05"` 这类写法按坏字段删（§7.2） | 消除覆盖丢奖（`gap.md:332-333`）；销账按规范串删不到非规范字段，当合法记录应用会每次进场重发 | 仅故障路径：以前被覆盖的那一局能到账 | 可选 |
+| D13 | 待结算记录 | 每人单槽、无条件覆盖；坏记录无条件 DEL | 每局一个 Hash 字段；进场按结束时刻升序应用、遇延后即停；坏字段单独删（按字段名原始字节）；字段名只认规范的无符号十进制，`"05"` 这类写法按坏字段删（§7.2） | 消除覆盖丢奖（`gap.md:332-333`）；销账按规范串删不到非规范字段，当合法记录应用会每次进场重发 | 仅故障路径：以前被覆盖的那一局能到账 | 可选 |
 | D14 | 结算寻址 | 首投按快照路由；重投节点号、实例留空 | 首投与重投都按位置记录 + 目录，带实例 id 围栏 | 一条路径；保住实例围栏 | 否 | 否 |
 | D15 | 探测出错 / 没问到结论 | 结算：当已销账；活动结果：当仍在 | 一律本轮跳过、不计次。实现把同一口径推到底：回整数的脚本得到空回复一律异常完成（含 `PREPARE_LOCK`）；battle 两个发件箱的探测 / 定位 / 落库结果为 null、端口返回 null future 都按出错（`probe_error` / `locate_error` / `not_durable`） | 基线缺陷 F1，两通道统一；没问到结论不能当成任何一种结论 | 否（只影响延迟） | 可选 |
 | D16 | 投递应答 | 无 | 类型化应答，只计数 | 销账仍以落盘为准 | 否 | 否 |
@@ -1556,7 +1644,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | D18 | 幂等基底 | 进程内应用缓存 + 实体账本 + 落盘快照 | 持久账本 + 不重入断言 | 同步应用没有在途；缓存的跨实体快路径被基线自己判为有害（`pb.cpp:1650-1659`） | 否 | 否 |
 | D19 | 快路径 | 同连接 PING | 在线存盘落地回调 | 结论来自真实结局 | 否 | 否 |
 | D20 | 进场恢复闸 | 无闸；Redis 断开就跳过这次 | 恢复前结算 DEFERRED、备战 1006；读失败与延后的记录由 reaper 重试 | 修 F2 | 仅故障路径（不丢奖） | 可选 |
-| D21 | FIGHTING 判废 | `deadline < now` 即判废 | 期限 + 10 s 宽限；判废前读本局记录、有就应用 | 修 F5（B-3、S-8） | **是**（故障路径）：作废变成正常结算 + 150；battle 崩溃时冻结最多晚 10 s 解除 | 可选（需用户同意改 mmorpg） |
+| D21（2026-12-25 起只剩没接终局复核的装配；生产两版都查 SQL 终局，§7.9） | FIGHTING 判废 | `deadline < now` 即判废 | 期限 + 10 s 宽限；判废前读本局记录、有就应用 | 修 F5（B-3、S-8） | **是**（故障路径）：作废变成正常结算 + 150；battle 崩溃时冻结最多晚 10 s 解除 | 可选（需用户同意改 mmorpg） |
 | D22 | 消耗抽取顺序 | entt 视图序（未规定） | 格子号升序 | 确定性 | **是**：191 里哪一堆变少（总量相同） | 否 |
 | D23 | 流水原因 | 金币 `TX_CURRENCY_ADD`、关联号 0；掉落 `TX_ITEM_AWARD`；消耗 `TX_ITEM_DESTROY` | 金币 `TX_BATTLE_REWARD(1005)`、关联号 battle_id；其余同 | Java 按原因分开记的惯例（`AssetAudit.java:25-32`） | 否 | 否 |
 | D24 | 账本格式与校验 | 无序、不校验 | battle_id 升序写出；加载校验，损坏时该玩家 fail-closed | 脏比对；同资产通道账本 | 仅损坏时 | 否 |
@@ -1628,8 +1716,8 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | game-scene 测试件 `com.game.scene.testing` | `FakeBattleLocks`（内存版 Redis，按 `BattleRedis` 真值表执行，可控「Redis 执行」与「回复交回」的次序、重放、先执行再失败）+ `FakeBattleLocksTest`（约 60 步走遍每段脚本每个分支，先对字面期望，`-Dgame.it.redis` 下再与真 Redis 逐步对拍）、`ManualExecutor`、`RecordingTeamFollow`；`com.game.scene.battle.BattleFixture`（与 `SceneNode` 同形的一整套装配，别的包可用） | §13.2 的假件 |
 | game-player-store | `PlayerStoreSqlTest`（H2 与真 MySQL 各一遍） | §13.3 |
 | game-battle `outbox` / `port.scene` / `testing` | `SettlementOutboxTest`、`ActivityResultOutboxTest`、`SettlementRetryRulesTest`、`ActivityRetryRulesTest`、`OutboxMetricsTest`（新增）、`OutboxRedisIntegrationTest`（真发件箱 + 真脚本的整链，新增）；`DubboSceneBattleEventsTest`、`SceneTransportTest`、`SceneTransportPropertiesTest`、`SceneClientSweeperTest`（后三个新增）；假件 `FakeSettlementStore`（+ `FakeSettlementStoreTest`）、`FakeActivityStore`、`FakeSceneLocator`、`RecordingSceneTransport`、`Scripted`、`CallJournal` | §13.1、§13.4、§13.5 |
-| game-battle 其它 | `room.ConfirmWindowConstraintTest`、`room.ResultRoutingTest`、`room.ConfirmResendTest`、`port.LoggingPortsTest`、`BattleConfigurationTest`、`admin.DevGatherTest` / `DevGatherControllerTest` / `DevGatherControllerProdTest` / `DevGatherControllerNoTokenTest`、`e2e.BattleNodeEndToEndTest` | §13.5 |
-| game-gate | `BattleUplinkRejectedTest`（真实契约的 12 个号）、`ClientDispatcherTest`「战斗上行」一节（手写路由的闸序）、`MessageRoutesTest`（`directOnly` 与基线判据的等价） | §13.6 |
+| game-battle 其它 | `room.ConfirmWindowConstraintTest`、`room.ResultRoutingTest`、`room.ConfirmResendTest`、`BattleConfigurationTest`、`admin.DevGatherTest` / `DevGatherControllerTest` / `DevGatherControllerProdTest` / `DevGatherControllerNoTokenTest`、`e2e.BattleNodeEndToEndTest` | §13.5 |
+| game-gate | `BattleUplinkRejectedTest`（真实契约的全部战斗号）、`ClientDispatcherTest`「战斗上行」一节（手写路由的闸序）、`MessageRoutesTest`（`directOnly` 与基线判据的等价） | §13.6 |
 | game-team | `TeamDisplayTest`、`TeamDisplayRedisIntegrationTest`（真 Redis、真脚本）、`TeamConfigurationTest`、`TeamViewsTest` | §13.8 第 12 步的组件级等价验证 |
 | game-api | `rpc.NodeRpcClientsTest`（真 Triple 回环） | §13.7 |
 | game-common | `deadline.DeadlineTest`（第二轮修正补 `Deadline.await` 中断分支的两条：等待中被中断、调用时已带中断标志） | — |
@@ -1642,7 +1730,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 - **§13.2 的四个类没有放进审计建议的 world / team 包**：`InBattleGateMatrixTest`、`HandOffBattleExclusionTest`、`TeamFollowBattleTest`、`SceneBattleProviderTest` 都在 `com.game.scene.battle`，共用 `BattleFixture`。
 - **§13.5 的几个短语落在房间层**：「`DEV` 房间不调端口、`DEV_GATHER` 照调」「`kind = NONE` 不进通道、不认识的 kind 进通道」「`DEV_GATHER` 房间的结算端口被调用、结果事件端口不被调用」在 `ResultRoutingTest`；
   「补发节奏」在 `ConfirmResendTest`；「非 dev → 403」在 `DevGatherControllerProdTest`；「缺令牌 → 503」在 `DevGatherControllerNoTokenTest`。
-- **§13.6 分两处**：真实契约的 12 个号在 `BattleUplinkRejectedTest`，手写路由的闸序用例在 `ClientDispatcherTest`。
+- **§13.6 分两处**：真实契约的全部战斗号在 `BattleUplinkRejectedTest`，手写路由的闸序用例在 `ClientDispatcherTest`。
 - **§13.7 并进 `SceneRpcServerTest`**：调用方用 game-api 的 `NodeRpcClients<SceneBattleService>`，对面是真的 `SceneBattleProvider` 加真的 `PlayerBattleService`；鉴权拒绝按 Triple 状态码 `UNAUTHENTICATED` 断言。
 - **`InBattleGateMatrixTest` 多一道守卫**：扫描主代码编译产物里全部 `SceneFeature` 实现类，必须与 `BattleFixture.features` 相等——新功能类不进夹具即失败，进了夹具其方法又必须进 §7.13 的表与探测。
   「钉住不闸」的定义是：对照玩家（另一套相同装配、不在战斗）发同一条请求办得成，在途玩家得到逐项相同的结果。
@@ -1678,7 +1766,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 | `SettlementDeliverTest` | 冻结匹配 → 应用 + 摘冻结 + HOLD + 150；冻结不匹配 → DISCARDED + 销账；无冻结锁 == X → 应用；无冻结锁不在 → DISCARDED + 销账；读锁失败 → DEFERRED 零副作用；异步读回来时实例已换 → DEFERRED；回调时已有别的局冻结 → DISCARDED 不销账；实例不符 → NOT_HERE；恢复中 / FREEZING → DEFERRED |
 | `SettlementApplyTest`（逐条对照 `t_settle`） | `:120` 重复回调与重入只付一次、只推一次进度（重入抛断言）；`:141` 金币失败时 HP / 宝宝 / 任务都不动，解封后应用一次；`:157` 重登读到旧记录不再发奖、不碰新一局的冻结与锁；`:185` 的 Java 对应：实例 A 应用后存盘失败被移除 → 实例 B 恰好应用一次；`:203` 不适用（`ScenePlayer` 总有属性对象，测试里写明）；`:213` 错玩家不应用、不毒化合法重投；`:233` 账本进入 `toSave()`；`:245` 带账本加载 → ALREADY_APPLIED、无 150；`:262` / `:282` FREEZING → DEFERRED、无金币 / 道具；`:295` 未落盘不 ACK；`:308` `onProgressSaved(SAVED)` 后 ACK、成功后 forget；道具 `:406-455`（扣与发、按持有夹紧、没有不报错、非战斗道具拒扣不销毁、重复应用不重扣不重发） |
 | `SettlementApplyValuesTest` | HP 夹到上限；MP 上限 0 不夹；`is_dead` 且 0 血回满，`is_dead` 但气血 > 0 不复活；宝宝夹、阵亡回满、未知宝宝忽略、184 只推一次且先于 150；N 个击杀 N 条事实、0 号跳过；数量夹到 `0xFFFFFFFF`；`gold > Long.MAX` → DEFERRED；主包满 → 临时格只补没进去的部分；两处都满 → `drop_lost` 但账本照记、150 照推；抽取按格子号升序；流水（金币 `BATTLE_REWARD` 关联号 X、`ITEM_AWARD` 带 extra、每个被抽实例一条 `ITEM_DESTROY`）；第 65 条 → evicted；某一步抛异常时其余照做、账本照记；a–d 返回时账本不登记；闸超集（c 步放行时 d–j 不被冻结闸拒）；**在冻结为 FIGHTING 的玩家身上应用**，宝宝回写与气血回写都生效（没有经过带 26008 / 25011 的 `checkWritable`）；掉落数量同样夹到 `0xFFFFFFFF` |
-| `InBattleGateMatrixTest`（参数化，遍历注册表） | 断言每个已注册方法的 `BattlePolicy` 与本稿 §7.13 表一致（新方法不在表里即失败）。在途玩家：63 → 3023（同时换图在途仍回 3023）；134 / 132 位置不变；131 速度为 0；168 / 172 / 174 / 171 / 169 / 175 → 25011，173 照常；183 / 185 / 186 / 182 / 189 / 187 → 26008，188 照常；192 → 1005，191 照常；84 → 7004，打在途目标 → 7002；资产 debit / credit → RETRY 27002 且账本不变、abort 照常；**钉住不闸**：37 / 49 / 94 / 95 / 194 / 195 / 54 / 167 / 181 / 193 / 190 / 43 / 77。解冻后各项恢复 |
+| `InBattleGateMatrixTest`（参数化，遍历注册表） | 断言每个已注册方法的 `BattlePolicy` 与本稿 §7.13 表一致（新方法不在表里即失败）。在途玩家：63 → 3023（同时换图在途仍回 3023）；134 / 132 位置不变；131 速度为 0；168 / 172 / 174 / 171 / 169 / 175 → 25011，173 照常；183 / 185 / 186 / 182 / 189 / 187 → 26008，188 照常；192 → 1005，191 照常；84 → 7004，目标是别的玩家先回 7002；资产 debit / credit → RETRY 27002 且账本不变、abort 照常；**钉住不闸**：37 / 49 / 94 / 95 / 194 / 195 / 54 / 167 / 181 / 193 / 190 / 43 / 77。解冻后各项恢复 |
 | `HandOffBattleExclusionTest`（扩展 `RemoteSwitchTest` / `HandOffTransferTest`） | 战斗中 63 远端 → 3023；`beginRemoteSwitch` 直接调用时对战斗中的玩家拒绝（不进 RESOLVING）；FREEZING / RESOLVING 时备战 → 1006；RESOLVING 期间迟到确认重建，随后选中远端 → 回 NONE、推 23 `{3023}`；选中本节点 → 照常换场景；FREEZING 时资产码为 27003；FREEZING 时 ACK 回来不改账本、冻结快照与内存一致；交出提交后目标节点进场恢复为已应用的局销账；排空改派跳过战斗中的玩家 |
 | `TeamFollowBattleTest` | 在途跳过；锁存在跳过；读锁失败按在途；解冻且删锁完成后补跟随；保留锁的解冻不补；ACK 放锁后补跟随 |
 | `SceneBattleProviderTest` | 在途上限 → OVERLOADED 且未进逻辑线程；实例不符 → NOT_HERE 且未进逻辑线程；解析失败的各方法回包；在回写线程上完成；逻辑线程已停 → 异常完成 |
@@ -1713,7 +1801,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 
 ### 13.6 gate
 
-`ClientDispatcherTest`：12 个战斗号都回带请求 id 的信封 1003（2026-10-15 起，原为 23 `{1003}`）；不计非法包、不断连；login 在途时当场回（不排队）；热关停了某个战斗方法时仍由战斗闸先拒（同一个信封 1003，不计 killed）；6.4 把 `MatchService` 接入后 `BattleClientPlayer` 仍被拒。
+`ClientDispatcherTest`：战斗号都回带请求 id 的信封 1003（2026-10-15 起，原为 23 `{1003}`）；不计非法包、不断连；login 在途时当场回（不排队）；热关停了某个战斗方法时仍由战斗闸先拒（同一个信封 1003，不计 killed）；6.4 把 `MatchService` 接入后 `BattleClientPlayer` 仍被拒。
 （6.2 已计划一条钉住用例，本批补齐。）
 
 ### 13.7 跨进程
@@ -1730,7 +1818,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 2. **gate 拒绝**：A 在大厅连接上发 149 / 140 / 162 / 165 → 每条都收到带请求 id 的信封 1003（2026-10-15 起，原为 23 `{1003}`），连接不断。
 3. **只备战**：`gather{PREPARE_ONLY, X1, deadline = now + 300 s, prepare_deadline = now + 60 s, [A]}` → 200。快照核对：player_id、level ≥ 1、speed > 0、max_health > 0；
    routing 的 scene 节点与实例、gate 实例非空；指纹 `^[0-9a-f]{32}$`；items 都是 `battle_usable`；pets 只有一只、`owner = A`；技能都可施放。
-4. **在途闸**（PREPARING）：63（同节点另一场景）→ 3023；168 → 25011；185 → 26008；187 → 26008；192 → 1005；84 → 7004；**B 对 A 放 84 → 7002**；173 照常回建议；194 接任务 13 成功；
+4. **在途闸**（PREPARING）：63（同节点另一场景）→ 3023；168 → 25011；185 → 26008；187 → 26008；192 → 1005；84（对自己）→ 7004；173 照常回建议；194 接任务 13 成功；
    A 发 134 带新坐标 → 1 s 内 B 收不到 A 的位置变化，且 B 在备战那一刻收到 A 速度为 0 的 66；再发 `gather{PREPARE_ONLY, X2}` → 备战结果 1006。
 5. **取消**：`cancel-prepare{A, X1}` → 闸立即解除（168 成功）；再取消一次幂等；`gather{PREPARE_ONLY, X3}` 成功后再取消。
    **备战到期**（只在 `--slow` 跑，约 70 s）：`gather{PREPARE_ONLY, X3b, prepare_deadline = now + 3 s}` 不取消 → 3 + 2 s 内 63 / 168 恢复（reaper 只摘冻结）；
@@ -1738,7 +1826,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 6. **完整一局**：`gather{CREATE, X4, battle_config_id = 1, 固定 seed, [A]}` → ADMITTED；大厅先收 177、后收 143；直连握手、补拉 140。
    **重连提示**：关掉 A 的大厅连接并重新登录 → 进场后大厅收到 **144** `{X4}`；63 仍回 3023。经 `dev/issue-ticket` 补签 → 重新直连 → 162 开自动 → 直连收到 150（`SIDE_A_WIN`）。
    大厅随后收到 **184**（宝宝有回写时）和 **150**：battle_id、settlement 与直连那份逐字段相同，**184 在 150 之前**。
-7. **结算效果**：54 金币增量 = `gold_gain`；掉落进背包（主包或临时格），消耗按持有夹紧；167 气血 = `min(health, 上限)`，阵亡时回满；181 宝宝气血 = 结算值，阵亡时回满；
+7. **结算效果**：54 金币增量 = 大厅 150 的 `silver_gain`（scene 实际入账的数；引擎给的明细在 `settlement.currency_gains`）；掉落进背包（主包或临时格），消耗按持有夹紧；167 气血 = `min(health, 上限)`，阵亡时回满；181 宝宝气血 = 结算值，阵亡时回满；
    每 250 ms 轮询 193，5 s 内任务 12 可领 → 195 成功、重复领取被拒；闸已解除（63 成功、168 成功）；**锁已放**：2 s 内 `gather{PREPARE_ONLY, X5}` 成功，随后取消。
 8. **重登不重发**：A 登出再登入 → 任务、背包、金币与第 7 步相同；10 s 内大厅**没有**第二条 150。
 9. **离线结算**：`gather{CREATE, X6}` → 直连开自动 → 立即关掉大厅与直连 → 等结算完成并越过重投窗口（`--slow` 跑满 130 s：12 次重投、第 13 轮用尽，§3.4；快跑 15 s）→ A 登录 → 大厅收到 150 `{X6}`，金币只增一次；再等 10 s 无重复。
@@ -1774,8 +1862,8 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
   - `battle-after-store`：没有去赌「SET 之后、首投之前」的毫秒级窗口，而是用不改服务端的办法把窗口撑开——A 先用 GM 94 封禁自己的金币获取，首投到 scene 时金币先行入账被拒，
     整笔 DEFERRED、冻结保持 FIGHTING、记录留在 Redis；杀掉 battle 后用 GM 95 解封，等期限 + 10 s + reaper 间隔，大厅 150 的到达时刻不早于期限 + 10 s − 1 s 才算 rescued。
     与「纯」窗口的差别：scene 在 battle 被杀之前见过一次被延后的投递。
-  - 判定版本：`BattleCrashChecks.STATE_VERSION = 2`（也是状态文件的 `version`）：打赢且 `gold_gain > 0` 才写断点、verify 拒绝 `gold_gain = 0`、`battle-after-store` 的 verify 只认 rescued。
-    robot 帮助里报出 `[crash-window-rev=2]`，脚本的 `ROBOT_CRASH_REVISION` 必须相等；改判定要两边一起加一。
+  - 判定版本：`BattleCrashChecks.STATE_VERSION = 3`（也是状态文件的 `version`；3 起按大厅 150 的 `silver_gain` 核对）：打赢且 `silver_gain > 0` 才写断点、verify 拒绝 `silver_gain = 0`、`battle-after-store` 的 verify 只认 rescued。
+    robot 帮助里报出 `[crash-window-rev=3]`，脚本的 `ROBOT_CRASH_REVISION` 必须相等；改判定要两边一起加一。
   - 脚本前置：只支持 `start-slice.sh` 起的切片，要在启动切片的同一个 shell 里执行；只允许 dev / test；robot 包要认 `--crash-window`、判定版本相符、且不比 `game-robot/src/main` 与 `pom.xml` 里任何文件旧
     （改了 game-robot 源码必须重新打包）；`scene-after-150` 在第二个 scene 节点活着时拒绝。脚本里重启用的函数、端口表、命令行是从 `start-slice.sh` 逐字复制的，由 `SliceScriptsTest` 在构建期钉住两份不走样。
 
@@ -1859,7 +1947,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 - game-api：`SceneBattleService`；`game/api/scene_battle.proto`（同 §7.3）；`DubboGroups.SCENE_BATTLE`，`SCENE_ASSET` 的注释已同步；
   `battle_control.proto` 追加 `DevGatherMode / DevGatherMember / DevGatherRequest / DevGatherPrepareResult / DevGatherResponse`，并 import `scene_battle.proto` 以引用 `SceneBattleStatus`。
 - game-api：`com.game.api.rpc.NodeRpcClients<S>`（Q20）。按 (host, port) 缓存编程式引用，实例变了就重建；`retries = 0`；引用在自己的守护线程上建；重连间隔与心跳都是 1 s（同资产通道）。
-  `SceneAssetOpClients` 还**没有**改成它的薄包装，留到与 guild 资产通道同批合入时再改，这次不动 guild 的调用面。测试：`NodeRpcClientsTest`（5 条，真 Triple 回环）。
+  `SceneAssetOpClients` 当时没有改成它的薄包装，2026-12-25 已改（公开方法不变）。测试：`NodeRpcClientsTest`（5 条，真 Triple 回环）。
 - game-battle：`RoomOrigin.DEV_GATHER`，加 `settles()` / `publishesResult()`。`BattleRoomServiceImpl` 的结算与结果出站改按这两个方法判断：
   DEV 仍不结算；DEV_GATHER 照常结算、不发结果事件；MATCH 不变。`ResultRoutingTest` 补 2 条。
 - game-battle 指标：`game_battle_dev_gather_total{mode, result}`。与 §9 相比多两个取值：`mode=unknown` 用于解析请求体之前就被拒的请求（403、坏请求体）；
@@ -1881,7 +1969,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
    补偿取消另有 6 s 预算，免得主路径超时后冻结一直留到备战期限。
 6. **请求形状校验（400）**：mode 合法；battle_id ≠ 0；deadline_ms ≠ 0；成员 1–10 人；player_id 非 0 且不重复；team_index 只能是 0 或 1。
    `PrepareBattleRequest.battle_node_id` 取本节点的租约号；节点没在运行时回 503。
-7. **cancel-prepare**：定位到持有者就发取消，scene `HANDLED` 回 204。玩家此刻没有持有者节点时回 422：Java 断线即写回，离线玩家没有可以代跑 `CANCEL_OFFLINE` 的节点，dev 接口不代办。
+7. **cancel-prepare**：定位到持有者就发取消，scene `HANDLED` 回 204。玩家此刻没有持有者节点时回 422：断线保留到点就写回移除，这样的玩家没有可以代跑 `CANCEL_OFFLINE` 的节点，dev 接口不代办。
    定位故障、传输失败、非 `HANDLED` 都回 503。
 
 测试：`DevGatherTest`（18 条，纯编排）、`DevGatherControllerTest`（6 条，真 Tomcat + 真控制面 + 桩房间 + 指标）、`DevGatherControllerProdTest`（1 条）、`BattleMetricsTest` 补 1 条。
@@ -1965,7 +2053,7 @@ gate 的 `battle_rejected` 持续增长（旧客户端或误走大厅的战斗�
 - `com.game.battle.port.scene`：`SceneTransport`（一条 `battle-outbox` 线程、一个 `NodeRpcClients<SceneBattleService>`、定位器与 scene 目录；交出三个真实端口；`close` 有界排空）、
   `SceneTransportProperties`、`DubboSceneBattleEvents`（端口 `Directory` / `Locator` / `Transport`）、`SceneClientSweeper`（包内可见）。
 - `com.game.battle.port`：`BattleResultSink` 的抽象方法改为 `publish(event, Channel)`（6.4 接真实传输时按新形状实现）；`SettlementSink` / `SceneBattleEvents` / `ActivityResultSink` 的契约注释重写。
-  `LoggingBattleResultSink` 按通道计数。
+  （`Logging*Sink` 四个占位实现与它们的用例 2026-12-25 删除：生产装配早已不用。）
 - 配置：`application.yaml` 补两个键与文件头的 Redis 读写说明。
 
 **game-gate**：`MessageRoute.directOnly`、`MessageRoutes.DIRECT_ONLY_SERVICES` / `directOnly(method)` / `all()`、`GateMetrics.RequestResult.BATTLE_REJECTED` 与 `registerRequest`、`ClientDispatcher.onRequest` 的直连闸。
@@ -2146,7 +2234,7 @@ game-scene 跳过的 4 条是缺省跳过的：`ScenePlanPullIntegrationTest`、
   「已取代判定的结局」这一跳的线程所有权没有真线程证据；「先落库后投递」的次序只有正向断言、没有做变异。
 - `SceneTransportTest` 慢（整类约 17–22 s：对刚关掉的本机端口建 Dubbo 引用要等连接被拒）且带墙钟断言，机器极端繁忙时理论上可能误报；要压下来得让客户端缓存可注入，属装配改动，没做。
 - `SettlementRetryRules.classify` 的 `stillOurs` 形参与走不到的 `DONE` 分支有意保留（§7.15）。
-- `SceneAssetOpClients` 还没有改成 `NodeRpcClients<S>` 的薄包装（上一段实现记录）。
+- `SceneAssetOpClients` 改成 `NodeRpcClients<S>` 的薄包装：2026-12-25 已做。
 
 **game-gate / game-team**
 

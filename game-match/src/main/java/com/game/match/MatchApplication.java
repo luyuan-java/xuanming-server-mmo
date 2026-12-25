@@ -1,8 +1,10 @@
 package com.game.match;
 
 import com.game.common.startup.ClockCheck;
+import com.game.discovery.namespace.GameNamespaceBinder;
+import com.game.discovery.startup.ServiceLauncher;
+import com.game.pbmysql.SchemaMigration;
 import org.apache.dubbo.config.spring.context.annotation.EnableDubbo;
-import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
@@ -24,7 +26,9 @@ import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 public class MatchApplication {
 
     public static void main(String[] args) {
+        SchemaMigration.exitIfRequested("game-match", args, () -> GameNamespaceBinder.bind(System.getProperties(), System.getenv()).namespace(),
+                MatchTables::registries);
         ClockCheck.mustPass("game-match");
-        SpringApplication.run(MatchApplication.class, args);
+        ServiceLauncher.run(MatchApplication.class, args);
     }
 }

@@ -1,0 +1,37 @@
+# 指标抓取目标。标签 release 是 kube-prometheus-stack 选监控对象用的；告警与看板按 job、zone、instance 三个标签写，都在这里给出。
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: game
+  labels: {release: kube-prometheus-stack}
+spec:
+  namespaceSelector: {any: true}
+  selector:
+    matchLabels: {app.kubernetes.io/part-of: game-java}
+  # job = 模块名，如 game-scene
+  jobLabel: app.kubernetes.io/name
+  podMetricsEndpoints:
+    - port: mgmt
+      path: /actuator/prometheus
+      interval: 15s
+      scrapeTimeout: 10s
+      relabelings:
+        # 只有 gate 与 scene 带区号，别的服务没有这个标签
+        - {sourceLabels: [__meta_kubernetes_pod_label_game_zone], targetLabel: zone}
+        # 用 Pod 名而不是 IP：StatefulSet 重建之后还是同一条序列
+        - {sourceLabels: [__meta_kubernetes_pod_name], targetLabel: instance}
+---
+# 采集栈自己：Alloy、Loki、Tempo
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: observability
+  labels: {release: kube-prometheus-stack}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/part-of: game-observability}
+  jobLabel: app.kubernetes.io/name
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

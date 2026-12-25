@@ -1,5 +1,6 @@
 package com.game.match.rating;
 
+import com.game.common.deadline.Deadline;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.binder.MeterBinder;
@@ -89,40 +90,50 @@ public final class JdbcRatingReader implements RatingReader, MeterBinder, AutoCl
 
     @Override
     public Map<Long, Long> loadAllCentiOrDefault(int mode, Collection<Long> playerIds) {
-        Map<Long, Long> out = new LinkedHashMap<>();
-        for (Long playerId : playerIds) {
-            if (playerId != null) {
-                out.put(playerId, DEFAULT_CENTI);
-            }
+        try {
+            return loadAllCenti(mode, playerIds);
+        } catch (Deadline.DependencyException e) {
+            log.error("[rating] rating read failed, falling back to the default 1500 players={}: {}", unsigned(playerIds), e.getMessage(), e.getCause());
+            return Collections.unmodifiableMap(defaults(playerIds));
         }
+    }
+
+    @Override
+    public Map<Long, Long> loadAllCenti(int mode, Collection<Long> playerIds) {
+        Map<Long, Long> out = defaults(playerIds);
         if (out.isEmpty() || !com.game.match.support.MatchModes.rated(mode)) {
-            return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
+            return Collections.unmodifiableMap(out);
         }
         List<Long> distinct = List.copyOf(out.keySet());
         Future<Map<Long, RatingStore.Rating>> pending;
         try {
             pending = pool.submit(() -> source.find(mode, distinct));
         } catch (RejectedExecutionException e) {
-            log.error("[rating] 读评分的线程池已满或已关闭，按默认 1500 处理 players={}", unsigned(distinct));
-            return Collections.unmodifiableMap(out);
+            throw new Deadline.DependencyException("rating read pool is full or closed", e);
         }
         try {
-            pending.get(waitMs, TimeUnit.MILLISECONDS).forEach((playerId, row) -> {
-                if (out.containsKey(playerId)) {
-                    out.put(playerId, row.ratingCenti());
-                }
-            });
+            pending.get(waitMs, TimeUnit.MILLISECONDS).forEach((playerId, row) -> out.computeIfPresent(playerId, (id, old) -> row.ratingCenti()));
+            return Collections.unmodifiableMap(out);
         } catch (TimeoutException e) {
             pending.cancel(false);
-            log.error("[rating] 读评分超过 {} ms，按默认 1500 处理 players={}", waitMs, unsigned(distinct));
+            throw new Deadline.DependencyException("rating read exceeded " + waitMs + " ms", e);
         } catch (ExecutionException e) {
-            log.error("[rating] 读评分失败，按默认 1500 处理 players={}: {}", unsigned(distinct), String.valueOf(e.getCause()));
+            throw new Deadline.DependencyException("rating read failed", e.getCause());
         } catch (InterruptedException e) {
             pending.cancel(false);
             Thread.currentThread().interrupt();
-            log.error("[rating] 读评分被中断，按默认 1500 处理 players={}", unsigned(distinct));
+            throw new Deadline.DependencyException("rating read was interrupted", e);
         }
-        return Collections.unmodifiableMap(out);
+    }
+
+    private static Map<Long, Long> defaults(Collection<Long> playerIds) {
+        Map<Long, Long> out = new LinkedHashMap<>();
+        for (Long playerId : playerIds) {
+            if (playerId != null) {
+                out.put(playerId, DEFAULT_CENTI);
+            }
+        }
+        return out;
     }
 
     @Override
@@ -141,7 +152,7 @@ public final class JdbcRatingReader implements RatingReader, MeterBinder, AutoCl
         pool.shutdownNow();
     }
 
-    private static List<String> unsigned(List<Long> ids) {
-        return ids.stream().map(Long::toUnsignedString).toList();
+    private static List<String> unsigned(Collection<Long> ids) {
+        return ids.stream().filter(Objects::nonNull).map(Long::toUnsignedString).toList();
     }
 }

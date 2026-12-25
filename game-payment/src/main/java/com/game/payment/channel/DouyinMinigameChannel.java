@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -48,7 +49,7 @@ public final class DouyinMinigameChannel implements PaymentChannel, PaymentChann
     @Override public boolean needsProduct() { return false; }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) throws ChannelException {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException {
         if (!"CNY".equals(order.currency())) {
             throw new ChannelException(ChannelException.Kind.OTHER, "douyin_minigame only takes CNY");
         }
@@ -74,14 +75,14 @@ public final class DouyinMinigameChannel implements PaymentChannel, PaymentChann
     }
 
     @Override
-    public QueryResult query(QueryRequest req) throws ChannelException {
+    public QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException {
         throw new ChannelException(ChannelException.Kind.QUERY_UNSUPPORTED, "douyin_minigame cannot be queried");
     }
 
-    @Override public void close(String outTradeNo) {}
+    @Override public void close(String outTradeNo, Deadline deadline) {}
 
     @Override
-    public RefundResult refund(RefundRequest req) {
+    public RefundResult refund(RefundRequest req, Deadline deadline) {
         return RefundResult.UNSUPPORTED;
     }
 

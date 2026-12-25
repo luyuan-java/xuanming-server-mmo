@@ -1,5 +1,10 @@
 # 合服（批次 7.3）移植统一规格：围栏、归属改写、跨系统步骤、预检 / 审计 / 验证 / 撤销、合服后提示
 
+> **2026-12-25 方案已换成不停服合服**（对齐 mmorpg `docs/ops/merge-zone-runbook.md`，2026-10-30 定）：合服只写一行 `zone_merged_into`（源区 → 目标区），玩家、帮会、商品一行都不改，读的时候解析成最终区；
+> 不踢人、不解散队伍、不冻结。本稿里「围栏之下按清单改写三列」「刷新派生状态」「合服后提示」「撤销只在没人进过游戏时允许」这些做法都作废，只作历史保留。
+> 读侧怎么做见 `docs/design/architecture.md` §7「不停服合服的读侧」；写侧、操作步骤与撤销见 `docs/design/live-zone-merge.md`。
+> 旧流程的代码、`zone_merge_run` / `zone_merge_item` 两张表、按区的 64 片写入围栏 `zone_merge_fence` 和 `RetireZoneHotState` 已经删除，下文提到它们的地方都是历史。
+
 > **基线**：mmorpg `26ceb70ca`（`D:\work\mmorpg` 稀疏克隆，与 `contract/SOURCE.properties` 的 `mmorpg.commit` 相同）。本稿用到的目录全部已检出、没有缺失：
 > `tools/merge_zone/**`（约 18k 行，含测试）、`tools/data_consistency_check/`、`go/{data_service,scene_manager,login,guild,trade,friend,chat,match}/**`、`proto/**`、
 > `docs/ops/merge-zone-runbook.md`、`docs/design/**`、`java/gateway_node/**`、`PROGRESS.md`、`robot/*.go`。
@@ -27,7 +32,7 @@
 > **本轮的基线主流程分区稿缺失（未交付）**，§1 沿用上一版内容，关键行号按 `26ceb70ca` 抽查重核。分歧都回到代码核对，裁决见 §0.7（历次）与 §0.8（本轮）。本稿只读代码，没有改任何源文件。
 >
 > **契约影响**：7.3 **不改任何客户端契约**，不需要跑 ContractSync。用到的客户端可见面全部已在同步产物里：26 `EnterGameResponse` 字段 3 `post_merge_notice_ts` / 字段 4 `force_rename_required`
-> （`game-proto/src/main/proto/proto/login/login.proto:88-120`）、124 RedirectToGate、tip 2020 `kLoginDataSerializeFailed`（`game-table/src/main/proto/tip/login_error_tip.proto:52`）、
+> （`game-proto/src/main/proto/proto/login/login.proto:88-120`）、124 RedirectToGate、tip 2060 `kLoginCreatePlayerBusy`（`game-table/src/main/proto/tip/login_error_tip.proto:110`）、
 > 3023 `kEnterSceneFailed`（`scene_error_tip.proto:58`）、3027 `kZoneTravelTargetBusy`（`:66`）、14013 `kGuildZoneMerging`（`guild_error_tip.proto:38`；文案 `config-data/tables/tip_text.json:37`）、
 > 4020 `kTeamCrossZoneDenied`（`team_error_tip.proto:52`，robot 断言用）。新增的 `zone_merge.proto`、`SelectTravelTargetRequest.home_zone_id` 都是 game-api 内部 proto。
 
@@ -73,7 +78,7 @@
    （清单 = src 区玩家 `owner_released = 1` 或租约早于 now − 余量）加清单玩家无在线目录 / 位置记录 / 活队伍，每批改写在同一事务里 `FOR UPDATE` 复核；dst 区玩家持有归属只报 warn。
 9. **合服提示**：`player.merge_notice_ms` 与 `zone_id` 在**同一条 UPDATE** 里写；login 在夺权成功的那一刻用条件 UPDATE 原子消费（只出现一次、进场被拒不吞提示）。撤销在同一条语句里还原成改写前的值。
 10. **撤销**：只在「合服后没人进过游戏」时允许——清单玩家的 `owner_epoch` 不得比改归属时大，清单帮会不得有合服后入帮的成员；不提供强制选项（修基线 B4）。
-11. **客户端可见**：窗口内建角 14 {2020}、进游戏 26 {3023}（同步口径，5.4 已定）、跨区传送 23 {3027}、帮会写 14013；合服后角色列表、帮会、区榜、聚宝斋、好友视图都按目标区，
+11. **客户端可见**：窗口内建角 14 {2060}、进游戏 26 {3023}（同步口径，5.4 已定）、跨区传送 23 {3027}、帮会写 14013；合服后角色列表、帮会、区榜、聚宝斋、好友视图都按目标区，
     两区玩家组队不再出现 4020；源区在区服列表里是 CLOSED；26 字段 3 只出现一次，字段 4 恒 false。当前 Unity 客户端不读字段 3 / 4（`GameClient.cs:795-805`），但**已实现 124**（`:1037-1066`）。
 
 ### 0.3 不做 / 不适用
@@ -146,7 +151,7 @@ game-data 自己的 `PlayerStore` bean（现状 `DataApplication.java:14` 排除
 | 3 | 玩家改归属一个大事务 / 每批一个事务 | **每批 1000 人一个事务**，清单进度同事务（Q5） |
 | 4 | 区榜：ZSET 合并（基线） / 全量重建 / 只重建两区 | **复用 `GuildRanks.rebuild` 全量重建**：锁内、临时键带 TTL、Lua 原子换榜、重写区索引（`GuildRanks.java:222-270`），game-guild 每次启动都在跑（`GuildConfiguration.java:269-281`），零新 Lua（Q6） |
 | 5 | dst 节点必须下线 / 可继续运行 | **不强制 dst 下线**：两区 MAINTENANCE / CLOSED、清单玩家归属静止、src 的 gate 与 scene 目录为空；dst 节点只报 info、dst 玩家持有只报 warn（Q7、Q26） |
-| 6 | 围栏键 `game:merge-fence:{zone}` / `game:{merge}:fence:<zone>` | **后者**：两把键一段 Lua，hash tag 保证将来上 Cluster 同槽（先例 `{team}` `RedisKeys.java:138-160`、`{rank}` `:187-221`） |
+| 6 | 围栏键 `game:merge-fence:{zone}` / `game:{merge}:fence:<zone>` | **后者**：两把键一段 Lua，hash tag 保证将来上 Cluster 同槽（先例 `{rank}`） |
 | 7 | 围栏值 JSON 串 / Hash | **Hash**：参与方要 `HGET run` 精确比较；基线用子串查找比较 run_id（`fence.go:72-85`） |
 | 8 | 清单：各参与方自记 / 中央两表 | **中央 `zone_merge_run` + `zone_merge_item`**：参与方无状态，撤销与验证只查一处 |
 | 9 | 参与方接口形状 | **list / count / preflight / rezone / finish 五个方法**（§7.7） |
@@ -306,7 +311,7 @@ game-data 自己的 `PlayerStore` bean（现状 `DataApplication.java:14` 排除
 
 | 读者 | 行为 | 玩家看到 | 出处 |
 |---|---|---|---|
-| data_service `RegisterPlayerZone`（建角） | EXISTS 预检（读失败按封锁）+ 提交时同一段 Lua 原子复核 | 14 {2020} | `router.go:152-162`、`:220-235`；`createplayerlogic.go:257-268`、`:696-717` |
+| data_service `RegisterPlayerZone`（建角） | EXISTS 预检（读失败按封锁）+ 提交时同一段 Lua 原子复核 | 14 {2060} | `router.go:152-162`、`:220-235`；`createplayerlogic.go:257-268`、`:696-717` |
 | `GetPlayerHomeZone` → scene_manager `EnterScene` | 一段 Lua 同时读 home 与围栏；围栏在回 `ErrHomeZoneMerging = 21`，可重试、不写状态 | 26 先成功，再推 23 {3023} | `router.go:282-305`；`home_zone.go`(SM)`:173-200`；`go/scene_manager/internal/constants/errors.go:62-69`；`entergamelogic.go:431-471` |
 | 同上，跨区传送第一条腿 | 同上 | 23 {3027} | `zone-travel-spec.md:458` |
 | guild 写 RPC | 事务外按请求者归属区 `EXISTS`（读失败也拒）；事务内按锁住行的 `guild.zone_id` 再判 | 14013 | `merge_fence.go:11-74`；`guild_logic.go:293-320`；`economy_logic.go:288-311` |
@@ -348,7 +353,7 @@ game-data 自己的 `PlayerStore` bean（现状 `DataApplication.java:14` 排除
   （2026-10-12 补记，部署命名空间，architecture.md §6.2）本稿写成 `game:…` 的键都指缺省命名空间下的样子，落地时一律经注入的 `RedisKeys` 生成，main 代码里
   不得写死 `game:`（`NamespaceLiteralGuardTest` 的 R1）、不得自己 `new RedisKeys`（R3）。合服 / 撤销作业跑在 game-data 进程里：`RedisKeys` 构造器注入，
   库名由 `NamespaceDatabaseVerifier` 在启动期核对 `DATABASE()` = 命名空间，作业本身不需要另取命名空间。薄壳 `tools/MergeZone.java` 只调 game-data 的运维接口
-  （`/admin/zone-merges`，§5.3），不连 Redis / MySQL，不涉及命名空间；以后若有直连 Redis / MySQL 的合服工具，必须与 AuditFallbackReplay、assetopfix、PasswordAdmin
+  （`/admin/zone-merges`，§5.3），不连 Redis / MySQL，不涉及命名空间；以后若有直连 Redis / MySQL 的合服工具，必须与 assetopfix、PasswordAdmin
   同口径：经 game-discovery 的 `GameNamespaceBinder` 取部署命名空间、用它构造 `RedisKeys`，连库后、写任何数据之前核对 `DATABASE()`（`NamespaceDatabaseCheck`），
   不一致退出 2。
 - **值**：Hash，字段 `run`（run_id 无符号十进制）、`op`（`merge` / `unmerge` / `drill`）、`src`、`dst`、`by`（操作人）、`at`（立起毫秒）、`exp`（预计到期毫秒，只给人看）。
@@ -388,7 +393,7 @@ game-data 自己的 `PlayerStore` bean（现状 `DataApplication.java:14` 排除
 
 | # | 位置 | 判哪个 zone | 命中或读不到（7.3 起） | 基线 |
 |---|---|---|---|---|
-| F1 | login `CreatePlayer`，铸号与事务之前（5.4） | 会话 zone（新角色的归属区） | 14 {2020}，不发号、不插行 | `createplayerlogic.go:257-268` |
+| F1 | login `CreatePlayer`，铸号与事务之前（5.4） | 会话 zone（新角色的归属区） | 14 {2060}，不发号、不插行 | `createplayerlogic.go:257-268` |
 | F2 | login `EnterGame` 落地路径，`findPlayer`（`EnterGameHandler.java:200`）之后、`callAssign` 与夺权之前（5.4） | `row.zone_id` | 26 {error_message 3023}，不分配、不夺权 | 26 成功后推 23 {3023}（`home_zone.go`(SM)`:176-199`） |
 | F3 | EnterGame 重定向路径 | 不查 | — | 同基线「只送连接不查」 |
 | F4 | scene-manager `selectTravelTarget` 第 3 步（5.4） | 归属区：7.3 给内部请求 `SelectTravelTargetRequest` 加 `home_zone_id`，game-scene 填加载时的 `player.zone_id` | scene 留原地、推 23 {3027} | `enterscenelogic.go:413` → `player_lifecycle.cpp:4362-4372` |
@@ -682,8 +687,8 @@ COMMIT;
 |---|---|---|---|---|
 | 好友（`friend` / `friend_request` 等表） | 无 zone 列；**不写**；审计各出一条 info 计数行，库表查不到报 INFRA | 不写、不计数（D17） | `FriendEntry.zone_id`（`friend.proto:68`）每次读时现查归属区，自动显示 dst；在线目录只返回与调用者同归属区的玩家，合服后两区玩家互相可见 | 基线 `audit_resources.go:488-592`、`go/friend/.../friend_profiles.go:73-79`、`online_directory.go:100-108`；Java `FriendService.java:321`、`OnlineDirectory.java:255` |
 | 好友缓存 | 只存关系 | 只存关系 | — | 基线 `friend_repo.go:280-296`；Java `RedisKeys.java:78-107` |
-| 聊天 | 世界频道全服一条，私聊按玩家对 | 同；`game:chat:{world}:log` | 无变化 | `chat_logic.go:8-15`；`RedisKeys.java:116-119` |
-| 组队 | 记录存队伍 zone 与成员 zone，**不迁移**；P7：索引 tid ≠ 0 且 `team:rec` 存在即拒，孤儿索引不阻断，读错误按拒绝；无管理员解散入口，runbook 明令不要手工 DEL `team:*` | 同口径阻断：`TeamMembershipReader.readAsync`（`:69`）一段只读 Lua 原子读索引 + 投影；投影存在即在队（记录与投影同一段脚本写、同 TTL、同删，`TeamScript.java:92-97`，所以不需要基线的 `EXISTS rec`）；`KEY_MISSING` / tid = 0 / 投影缺失（孤儿索引）放行；异常完成（损坏 / 读失败）fail-closed；不改写记录 | 合服前两区玩家组队回 4020（`team_error_tip.proto:52`）；合服后同区、可组队；新建队伍按新归属记 zone | `preflight.go:270-350`；`runbook:466-474`；`TeamMembershipReader.java:13-33`、`:80-106` |
+| 聊天 | 世界频道全服一条，私聊按玩家对 | 同；库表 `chat_send_authority`，流键不含区号 | 无变化 | `chat_logic.go:8-15`；`JdbcChatStore.java`（`WORLD_STREAMS`、`stream`） |
+| 组队 | 记录存队伍 zone 与成员 zone，**不迁移**；P7：索引 tid ≠ 0 且 `team:rec` 存在即拒，孤儿索引不阻断，读错误按拒绝；无管理员解散入口，runbook 明令不要手工 DEL `team:*` | 同口径阻断：`TeamMembershipReader.readAsync` 一次 SQL 快照读成员行与队伍投影；没有成员行 / tid = 0 放行，在队即拒；成员行与队伍对不上、投影损坏、读失败都按拒绝；不改写记录 | 合服前两区玩家组队回 4020（`team_error_tip.proto:52`）；合服后同区、可组队；新建队伍按新归属记 zone | `preflight.go:270-350`；`runbook:466-474`；`TeamMembershipReader.java` |
 | 匹配票据 / 评分 | 票据有 zone_id，只用于观测；评分 ZSET 全服共用；工具不读不写 | 只报 info | — | `queue.go:56-58`；`keys.go:17`、`:70`；`match-spec.md:359`、`:986` |
 | 战斗锁 / 待结算 | — | 只报 warn（计数），理由见 §3.3 在途状态表 | — | `scene-battle-spec.md:49-55`、`:546`；`battle-node-spec.md:242` |
 | 角色名 | 全服唯一；只出一条 info 行 | 同；只出 info | 不改名 | `audit_resources.go:421-486` |
@@ -711,13 +716,12 @@ COMMIT;
 | `game:guild:{g:<id>}:snap(:gen)`（`RedisKeys.java:162-169`） | game-guild | 参与方严格失效 | 同 |
 | `game:guild:{rank}:all / zone:<z> / zones / lock / tmp:*`（`:187-221`） | game-guild | `finishRezone` 全量重建（`:all` 内容不变） | 同 |
 | `game:guild:{p:<pid>}:gid`、申请推送冷却 | game-guild | 不动 | 不动 |
-| `game:{team}:*`（`:138-160`） | game-team | 只读（预检） | 只读 |
 | `game:world:zones`（`:274-281`） | scene 启动时 `registerZone`；7.3 起合服作业 `unregisterZone` | SREM src | 不恢复（src 的 scene 启动时重新登记） |
 | `game:world:{z:<src>}:{ch,desired,cooldown,leader,resv:*}` | 领导者（`WorldChannelStore`） | 领导者 `retireZone` 删除 | 不恢复 |
 | `game:world:{z:<src>}:ver` | 领导者 | **保留** | — |
 | `game:presence`、`game:location`、`game:nodes:*`（`:29`、`:45`、`:54`） | gate / scene / 节点 | 只读（预检） | 只读 |
 | `game:node-id-epoch:*`（`:20-26`） | 节点 | **绝不删** | 同 |
-| `game:friend:*`、`game:chat:*`、`game:{match}:*`、`game:battle:{<pid>}:*`、`game:owner-takeover`、`game:gate-push:*`、`game:scene-evacuating:*`、`game:login-queue*:<z>`、`game:rl:zone:<z>`、登录令牌 / 设备、产出封禁、热关停 | 各自 | 不动：带 TTL、不带 zone，或 src 置 CLOSED 后不可达 | 不动 |
+| `game:friend:*`、`game:chat:*`、`game:{match}:*`、`game:battle:{<pid>}:*`、`game:owner-takeover`、`game:gate-push:*`、`game:scene-evacuating:*`、`game:login-queue:{lq:<z>}:*`、`game:rl:zone:<z>`、登录令牌 / 设备、产出封禁、热关停 | 各自 | 不动：带 TTL、不带 zone，或 src 置 CLOSED 后不可达 | 不动 |
 
 ---
 
@@ -838,7 +842,7 @@ verify 在 Tomcat 线程上同步执行，几条按清单 join 的 SQL（50 万�
 
 | 时机 | 消息 | Java | 基线 | 当前客户端 |
 |---|---|---|---|---|
-| 窗口内建角（src / dst 会话） | 14 | `{2020}`（F1） | 同（`createplayerlogic.go:696-717`） | 同 |
+| 窗口内建角（src / dst 会话） | 14 | `{2060}`（F1） | 同（`createplayerlogic.go:696-717`） | 同 |
 | 窗口内进游戏（归属 src / dst，从任何 zone 进） | 26 | **26 `{error_message 3023}` 同步回**（F2，5.4 已定口径，`zone-travel-spec.md:456`） | 26 成功后推 23 {3023}（`entergamelogic.go:431-471`） | 两种都按失败处理（`GameClient.cs:802-803` 判 error_message；23 走 tip 处理器） |
 | 窗口内跨区传送（归属 src / dst） | 226 → 23 | 23 `{3027}`「目标区服繁忙,请稍后再试」（`tip_text.json:156`），玩家原地不动 | 同 | 同 |
 | 窗口内帮会写 | 帮会应答 | in-band 14013「区服合并维护中，帮会操作暂停，请稍后再试」（`tip_text.json:37`） | 同（`MergeMarkerRedis` 配置正确时） | 同 |
@@ -916,7 +920,7 @@ verify 在 Tomcat 线程上同步执行，几条按清单 join 的 SQL（50 万�
 5. 审核原件与后置结果后 `release --run <原UUID> --hash <原hash> --generation <独立保留的原generation> --operator <审批者>`。只CAS释放自己128片并恢复同世代meta；源marker仍拒旧源入口。该指令不是初始化工具的修复/解冻兼容分支。
 6. 未写任何实体时可 `abort --run <原UUID> --hash <当前原hash> --operator <审批者>`，再按相同hash显式release。已写实体禁止abort；只能续跑原run。撤销是新freeze，加 `--original-run <原已完成并释放的正向UUID>`、交换source/target、expected填原迁入人数，再走同一计划审批流程；原字节或任何原owner/E已变则保留冻结拒绝，不能force。
 
-生产Guild快照/映射与区榜读SQL原件，Redis继续作为投影，不要求合区期间改一份跨副本缓存真相；Gateway目录写持meta/zone前缀，退役源不能被启动seed或普通admin重开。Login同时核真实home和入口zone，避免旧源session在合区后绕过退役标记。新增回归源码为ZoneMergeSqlAuthorityTiDbTest，含正反迁移、失败留冻、P7未知/manual、完整字节CAS、ABA与meta共享锁并发；尚未执行。
+生产Guild快照/映射与区榜读SQL原件，Redis继续作为投影，不要求合区期间改一份跨副本缓存真相（2026-12-25 修订：不停服合服不改帮会行，区榜改回读 Redis，见 `guild-spec.md` §5.9）；Gateway目录写持meta/zone前缀，退役源不能被启动seed或普通admin重开。Login同时核真实home和入口zone，避免旧源session在合区后绕过退役标记。新增回归源码为ZoneMergeSqlAuthorityTiDbTest，含正反迁移、失败留冻、P7未知/manual、完整字节CAS、ABA与meta共享锁并发；尚未执行。
 
 ### 2026-10-23 真实 TiDB 共享锁兼容与容量边界
 
@@ -938,6 +942,6 @@ MergeZone 的每次写命令属于P0预列的独立 MAINTENANCE issuer/instance�
 
 P7与P8均要求P0工具目录完整闭合且真实关闭时刻不早于原freeze。RecoveryAudit选择最终域release命令产生的唯一maintenance.domain.pb；控制器在同一meta/run/ticket维护事务内，重新调用ZoneMergeStore.auditReleased核实际state=6、完整128片已清、全服owner已释放、清单全提交或安全放弃、迁后归属及目录marker，并与pinned正式域原件全文相等。closure只证明命令owner已结束，不能代替业务审核。域release仍不恢复全局writable。
 
-RecoverTradeAdmission的独立recovery target与事务writable=1契约保持原义，生产入口消费NORMAL grant，不因“维护”名称提权为Operator。AuditFallbackReplay按data-ops-spec §2.4保持常态NORMAL回灌，结束时真实关闭租约、join续租线程并有界关闭Redis；它不是P6工具。有限NORMAL工具退出后历史ACTIVE目录的正式退役，仍由统一控制协议处理，seal或进程退出本身不能冒充Catalog RETIRED。
+RecoverTradeAdmission的独立recovery target与事务writable=1契约保持原义。2026-12-25修订：生产入口改用人工修复账号（`MMORPG_SQL_REPAIR_*`），不再消费NORMAL grant——那份授权只发给登记过的Pod，人临时起的工具拿不到；它也不因“维护”名称提权为Operator。审计兜底日志回灌在2026-12-25改成game-data的运维接口（data-ops-spec §2.4），用服务自己的NORMAL账号与号源，不再是离线工具。有限NORMAL工具退出后历史ACTIVE目录的正式退役，仍由统一控制协议处理，seal或进程退出本身不能冒充Catalog RETIRED。
 
 新增源码检查与回归不构成执行证据。当前descriptor生成、编译、默认单测、真实TiDB、双副本Kafka、P6完整运行与Windows私有文件helper资格均未执行。

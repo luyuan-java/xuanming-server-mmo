@@ -40,4 +40,25 @@ public interface SceneBattleService {
 
     /** 兼容结算投递：body = {@link com.game.api.battle.LegacyBattleSettlementCodec} 旧信封（与 Redis 原记录逐字节相同）。 */
     CompletableFuture<SceneBattleReply> applySettlement(SceneBattleCall call);
+
+    /**
+     * 帮战守旗阵抓拍（game-guild 登记本人时调；基线 {@code SceneNodeGrpc/CaptureGarrisonSnapshot}）：body = 契约
+     * {@code CaptureGarrisonSnapshotRequest}，reply.body = 契约 {@code CaptureGarrisonSnapshotResponse}。只读，重发无害。
+     * {@code error_message} 非空 = scene 的业务拒绝，原样回给客户端；NOT_HERE / OVERLOADED / 异常完成都是「这次没拍成」，请玩家稍后再试。
+     * 快照是不可信大小的字节，调用方入库前自己核对 player_id 与长度上限。
+     */
+    default CompletableFuture<SceneBattleReply> captureGarrisonSnapshot(SceneBattleCall call) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("captureGarrisonSnapshot 未实现"));
+    }
+
+    /**
+     * 江湖战书发出前的资格复核（game-match 调；基线 {@code SceneNodeGrpc/CheckJianghuDuelEligibility}）：body = 契约
+     * {@code CheckJianghuDuelEligibilityRequest}，reply.body = 契约 {@code CheckJianghuDuelEligibilityResponse}。只读，重发无害：
+     * 答的是本节点上谁在线、谁闭关免战、付费方够不够，不扣费也不占住任何东西，真正的闸在 {@link #prepareBattle}。
+     * NOT_HERE / OVERLOADED / 异常完成都是「这次没问到」，不能当成「不在线」。
+     */
+    default CompletableFuture<SceneBattleReply> checkJianghuDuelEligibility(SceneBattleCall call) {
+        return CompletableFuture.failedFuture(
+                new UnsupportedOperationException("checkJianghuDuelEligibility is not implemented by this provider"));
+    }
 }

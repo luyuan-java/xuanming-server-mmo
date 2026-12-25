@@ -254,9 +254,9 @@ class FreezeGateTest {
                         TravelFixture.RESOLVE_TIMEOUT, TravelFixture.TOMBSTONE_TTL));
         handler = new ClientRequestHandler(world, Contracts.REGISTRY, Contracts.IDS, RunMode.DEV, List.of(
                 new CurrencyFeature(currency),
-                new AttributeFeature(attributes, Contracts.REGISTRY, call -> {
-                    pets.onOwnerLevelChanged(call);
-                    missions.onLevelChanged(call.player());
+                new AttributeFeature(attributes, Contracts.REGISTRY, (w, player) -> {
+                    pets.onOwnerLevelChanged(w, player);
+                    missions.onLevelChanged(player);
                 }),
                 new BagFeature(bags, currency), new com.game.scene.battle.BattleResultFeature(),
                 new MissionFeature(missions), new ActivityFeature(missions),
@@ -264,7 +264,7 @@ class FreezeGateTest {
         assetOps = new AssetOpService(world, currency, bags, new AssetOpAuth(caller -> SECRET), clock, metrics);
         Scene scene = world.createScene(1);
         world.createScene(2);
-        repo.put(new PlayerData(PLAYER, E, 1, 1, "", 30, 0, Vec3.ORIGIN, null));
+        repo.put(new PlayerData(PLAYER, E, 3, 1, "", 30, 0, Vec3.ORIGIN, null));
         world.onPlayerEnter(LINK, PlayerEnter.newBuilder()
                 .setSessionId(SESSION).setPlayerId(PLAYER).setSceneId(scene.sceneId()).setOwnerEpoch(E).build());
         repo.completeAll();
@@ -553,7 +553,7 @@ class FreezeGateTest {
                         .setBagType(BagType.WAREHOUSE.code())
                         .setExpectedCapacity(BagService.WAREHOUSE_DEFAULT_CAPACITY)
                         .setExpectedPriceDiamond(BagService.WAREHOUSE_EXPAND_PRICE_DIAMOND).build(),
-                INVALID_PARAMETER));
+                com.game.table.BagErrorTip.bag_error.kBagTemporaryRetrieveBusy_VALUE));
         probes.add(new Probe("SceneBattleResultClientPlayer", "GetRecentBattleResults",
                 com.game.proto.GetRecentBattleResultsRequest.getDefaultInstance(), 0));
         probes.add(new Probe("SceneBattleResultClientPlayer", "AckBattleResults",

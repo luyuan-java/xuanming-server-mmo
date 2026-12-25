@@ -2,6 +2,7 @@ package com.game.guild.dispatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 import com.game.api.proto.ClientCall;
 import com.game.api.proto.ClientReply;
@@ -11,9 +12,13 @@ import com.game.common.deadline.Deadline.DependencyException;
 import com.game.contract.GuildContractFixtures;
 import com.game.contract.MessageIdRegistry;
 import com.game.contract.MessageMethod;
+import com.game.guild.activity.GuildActivityService;
+import com.game.guild.jianghu.GuildJianghuGrudgeService;
 import com.game.guild.rules.GuildTip;
 import com.game.guild.rules.GuildTips;
+import com.game.guild.service.GuildEconomyService;
 import com.game.guild.service.GuildServiceFixture;
+import com.game.guild.war.GuildWarService;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.guild.CreateGuildRequest;
 import com.game.proto.guild.CreateGuildResponse;
@@ -36,7 +41,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * 派发器的准入与错误映射（guild-spec §7.3、§6.5、§11.2；基线 session_test.go:59-147 的准入用例、guild_server.go:128-133）。
- * 已拍板的两处覆盖：过载 → in-band 14021「guild service overloaded」（不是信封）；4.6 的 5 个活动号 → in-band 1006（4.5 的经济号已换成真实处理器）。
+ * 过载 → in-band 14021「guild service overloaded」（已拍板，不是信封）。
  */
 class GuildDispatcherTest {
 
@@ -54,9 +59,13 @@ class GuildDispatcherTest {
         return REGISTRY.requireId(GuildMethods.SERVICE, method);
     }
 
+    private GuildDispatcher dispatcher(MessageIdRegistry registry, GuildEconomyService economy, Executor executor, long budgetMillis) {
+        return new GuildDispatcher(registry, f.guilds, f.manage, f.rankService, economy, mock(GuildActivityService.class),
+                mock(GuildWarService.class), mock(GuildJianghuGrudgeService.class), executor, f.metrics, budgetMillis);
+    }
+
     private GuildDispatcher dispatcher(Executor executor, long budgetMillis) {
-        return new GuildDispatcher(REGISTRY, f.guilds, f.manage, f.rankService, f.economy, executor, f.metrics,
-                budgetMillis);
+        return dispatcher(REGISTRY, f.economy, executor, budgetMillis);
     }
 
     private GuildDispatcher dispatcher() {
@@ -89,11 +98,11 @@ class GuildDispatcherTest {
         assertThat(d.messageIdsOf(GuildMethods.CLIENT_REQUESTS)).hasSize(17);
         assertThat(d.messageIdsOf(GuildMethods.ECONOMY_REQUESTS)).containsExactlyInAnyOrder(53, 76, 120, 228, 233, 598, 599);
         assertThat(d.messageIdsOf(GuildMethods.FORBIDDEN)).containsExactlyInAnyOrder(8, 220, 494);
-        assertThat(d.messageIdsOf(GuildMethods.PLACEHOLDERS)).containsExactlyInAnyOrder(239, 240, 241, 242, 243);
-        assertThat(d.messageIdsOf(GuildMethods.GUILD_WAR_PLACEHOLDERS))
+        assertThat(d.messageIdsOf(GuildMethods.ACTIVITY_REQUESTS)).containsExactlyInAnyOrder(239, 240, 241, 242, 243);
+        assertThat(d.messageIdsOf(GuildMethods.WAR_REQUESTS))
                 .containsExactlyInAnyOrder(485, 486, 487, 488, 489, 490, 491, 492, 493, 499, 567, 568);
-        assertThat(d.messageIdsOf(GuildMethods.JIANGHU_PLACEHOLDERS)).containsExactlyInAnyOrder(547);
-        // 契约里的 GuildService 恰好就是这 43 个
+        assertThat(d.messageIdsOf(GuildMethods.JIANGHU_REQUESTS)).containsExactlyInAnyOrder(547);
+        // 契约里的 GuildService 恰好就是这些
         Set<String> contract = new HashSet<>();
         for (MessageMethod m : REGISTRY.all()) {
             if (GuildMethods.SERVICE.equals(m.serviceName())) {
@@ -108,14 +117,13 @@ class GuildDispatcherTest {
         for (String method : List.of(GuildMethods.CREATE_GUILD, GuildMethods.NOTIFY_GUILD_CHANGED,
                 GuildMethods.DONATE_TO_GUILD, GuildMethods.UPDATE_GUILD_SCORE)) {
             MessageIdRegistry broken = GuildContractFixtures.registryWithout(GuildMethods.SERVICE + method);
-            assertThatThrownBy(() -> new GuildDispatcher(broken, f.guilds, f.manage, f.rankService, f.economy, Runnable::run,
-                    f.metrics,
-                    3500)).as(method).isInstanceOf(IllegalStateException.class).hasMessageContaining(method);
+            assertThatThrownBy(() -> dispatcher(broken, f.economy, Runnable::run, 3500))
+                    .as(method).isInstanceOf(IllegalStateException.class).hasMessageContaining(method);
         }
     }
 
     @Test
-    void C2S与占位的应答都有error_message字段_推送占位的应答是Empty() {
+    void 除推送外每个应答都有error_message字段_推送的应答是Empty() {
         for (String method : GuildMethods.all()) {
             MessageMethod m = REGISTRY.byId(id(method)).orElseThrow();
             FieldDescriptor field = m.responsePrototype().getDescriptorForType().findFieldByName("error_message");
@@ -172,25 +180,10 @@ class GuildDispatcherTest {
     }
 
     @Test
-    void 活动的5个号仍回in_band_1006_计unsupported() throws Exception {
-        GuildDispatcher d = dispatcher();
-        for (String method : GuildMethods.PLACEHOLDERS) {
-            ClientReply reply = d.dispatch(call(id(method), ME, ByteString.EMPTY)).join();
-            assertThat(reply.getTipId()).as(method).isZero();
-            Message response = REGISTRY.byId(id(method)).orElseThrow().responsePrototype().getParserForType()
-                    .parseFrom(reply.getBody());
-            FieldDescriptor field = response.getDescriptorForType().findFieldByName("error_message");
-            TipInfoMessage tip = (TipInfoMessage) response.getField(field);
-            assertThat(tip.getId()).as(method).isEqualTo(GuildTips.FEATURE_UNAVAILABLE);
-            assertThat(requests(method, "unsupported")).as(method).isEqualTo(1);
-        }
-    }
-
-    @Test
-    void 经济5个号换成真实处理器_D13的1006占位撤销() throws Exception {
+    void 经济号进真实处理器_业务拒绝写在应答体里() throws Exception {
         GuildDispatcher d = dispatcher();
         f.zones.put(ME, GuildServiceFixture.ZONE);
-        // 不在帮：经济前置回 14002（不查归属区），不再是 1006
+        // 不在帮：经济前置回 14002（不查归属区）
         DonateToGuildResponse donate = DonateToGuildResponse.parseFrom(
                 d.dispatch(call(id(GuildMethods.DONATE_TO_GUILD), ME, ByteString.EMPTY)).join().getBody());
         assertThat(donate.getErrorMessage()).isEqualTo(GuildTip.NOT_IN_ANY_GUILD.proto());
@@ -200,10 +193,6 @@ class GuildDispatcherTest {
         donate = DonateToGuildResponse.parseFrom(
                 d.dispatch(call(id(GuildMethods.DONATE_TO_GUILD), ME, ByteString.EMPTY)).join().getBody());
         assertThat(donate.getErrorMessage()).isEqualTo(GuildTip.ASSET_CHANNEL_DISABLED.proto());
-        for (String method : GuildMethods.ECONOMY_REQUESTS) {
-            assertThat(f.meters.find("game.guild.requests").tag("method", method).tag("result", "unsupported").timer())
-                    .as(method + " 不再是占位").isNull();
-        }
     }
 
     @Test
@@ -211,10 +200,9 @@ class GuildDispatcherTest {
         // 在帮、通道开启：预留事务抛依赖故障（同步部分）→ 信封 1003，与 4.4 的处理器一致
         f.zones.put(ME, GuildServiceFixture.ZONE);
         f.store.put(com.game.guild.service.ScriptedStore.guild(500, GuildServiceFixture.ZONE, ME));
-        com.game.guild.service.GuildEconomyService broken = f.economy((op, origin, budget) ->
+        GuildEconomyService broken = f.economy((op, origin, budget) ->
                 java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("bug")), Runnable::run);
-        GuildDispatcher d = new GuildDispatcher(REGISTRY, f.guilds, f.manage, f.rankService, broken, Runnable::run, f.metrics,
-                3500);
+        GuildDispatcher d = dispatcher(REGISTRY, broken, Runnable::run, 3500);
         f.economyStore.donate = in -> {
             throw new DependencyException("mysql down");
         };
@@ -317,27 +305,19 @@ class GuildDispatcherTest {
 
     @Test
     void 可能出现的指标组合启动即预建() {
-        for (List<String> methods : List.of(GuildMethods.CLIENT_REQUESTS, GuildMethods.ECONOMY_REQUESTS)) {
-            for (String method : methods) {
-                for (String result : List.of("ok", "business_error", "internal_error", "overloaded", "bad_request",
-                        "unauthenticated")) {
-                    assertThat(requests(method, result)).isZero();
-                }
+        for (String method : GuildMethods.handled()) {
+            for (String result : List.of("ok", "business_error", "fault", "internal_error", "overloaded", "bad_request",
+                    "unauthenticated")) {
+                assertThat(requests(method, result)).isZero();
             }
         }
-        assertThat(requests(GuildMethods.CREATE_GUILD, "fault")).isZero();
-        assertThat(requests(GuildMethods.DONATE_TO_GUILD, "fault")).isZero();
-        assertThat(requests(GuildMethods.BUY_GUILD_SHOP_GOODS, "fault")).isZero();
         for (String method : GuildMethods.FORBIDDEN) {
             assertThat(requests(method, "forbidden")).isZero();
-        }
-        for (String method : GuildMethods.PLACEHOLDERS) {
-            assertThat(requests(method, "unsupported")).isZero();
         }
         assertThat(requests("unrouted", "unsupported")).isZero();
         for (String op : List.of("create", "set_role", "kick", "transfer", "leave", "apply", "cancel", "review", "disband",
                 "announcement", "verify_mapping", "score", "upgrade", "asset_finalize", "activity", "trial_settle", "donate",
-                "shop", "insert_guard")) {
+                "shop", "role_purge", "insert_guard")) {
             assertThat(f.meters.get("game.guild.tx.deadlocks").tag("op", op).counter().count()).isZero();
             assertThat(f.meters.get("game.guild.tx.budget.exceeded").tag("op", op).counter().count()).isZero();
             assertThat(f.meters.get("game.guild.tx.lock.wait.timeouts").tag("op", op).counter().count()).isZero();

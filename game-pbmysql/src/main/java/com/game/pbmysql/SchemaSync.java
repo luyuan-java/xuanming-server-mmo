@@ -26,10 +26,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 只扩不缩的结构同步：读 information_schema → {@link SchemaPlanner} 规划 → 执行 ADD。
+ * 表结构的核对与建表：读 information_schema → {@link SchemaPlanner} 规划。常驻进程只走只读核对 {@link #findings}；
+ * 执行 DDL 的只有 {@link #migrate}（发布步骤 {@code --migrate}）与测试夹具的未发布库入口。
  *
- * <p>整轮同步在调用方给的<b>同一条连接</b>上完成，并持有 MySQL 咨询锁（{@code GET_LOCK}，会话级）：N 个副本同时冷启动时
- * 不会一个 ALTER 成功、其余撞 Error 1060；锁与释放必须在同一会话上，换连接等于没锁。锁名与 Go 版相同
+ * <p>整轮 DDL 在调用方给的<b>同一条连接</b>上完成，并持有 MySQL 咨询锁（{@code GET_LOCK}，会话级）：两个迁移同时跑时
+ * 不会一个 ALTER 成功、另一个撞 Error 1060；锁与释放必须在同一会话上，换连接等于没锁。锁名与 Go 版相同
  * （{@code proto2mysql:sync:<库名 FNV-1a>}），Go 与 Java 进程同步同一个库时也互斥。
  */
 final class SchemaSync {
@@ -55,18 +56,75 @@ final class SchemaSync {
         }
         requireSchemaPrincipal(conn,schemaPrincipal);
         String database = currentDatabase(conn);
-        List<TableSchema> sorted = new ArrayList<>(tables);
-        sorted.sort(Comparator.comparing(TableSchema::tableName)
-                .thenComparing(t -> t.descriptor().getFullName()));
-
-        String lockName = lockName(database);
-        boolean locked = acquireLock(conn, lockName);
-        try {
+        List<TableSchema> sorted = sortedByName(tables);
+        withDdlLock(conn, database, () -> {
             for(TableSchema table:sorted)if(tableExists(conn,database,table.tableName()))
                 throw new SQLException("fresh-prestart仅建全新表；已有存量必须另交迁移证据，保持HOLD");
             for (TableSchema table : sorted) {
                 syncTable(conn, database, table);
             }
+        });
+    }
+
+    /**
+     * 发布步骤（{@link SchemaMigration}）：缺的表建出来，缺的列补上，TiDB 布局补齐；其余差异一律不自动改，逐条返回由人处理。
+     * 可重复执行；只加表加列，旧版本进程在线时也能跑。
+     *
+     * @return 需要人工处理的项；空 = 结构已与声明一致
+     */
+    static List<String> migrate(Connection conn, List<TableSchema> tables, List<SchemaScript> scripts, String schemaPrincipal)
+            throws SQLException {
+        checkDuplicateMappings(tables);
+        requireConnectedAs(conn, schemaPrincipal);
+        TidbLayout.requireClusterSettings(conn);
+        String database = currentDatabase(conn);
+        List<TableSchema> sorted = sortedByName(tables);
+        List<String> manual = new ArrayList<>();
+        withDdlLock(conn, database, () -> {
+            for (SchemaScript script : scripts) {
+                script.create(conn);
+                manual.addAll(script.findings(conn));
+            }
+            for (TableSchema table : sorted) {
+                String name = table.tableName();
+                if (!tableExists(conn, database, name)) {
+                    createTable(conn, table);
+                }
+                try {
+                    Plan plan = plan(conn, database, table);
+                    addColumns(conn, database, name, plan.columnClauses());
+                    if (!plan.keyClauses().isEmpty()) {
+                        manual.add(missingKeys(name, plan));
+                    }
+                } catch (SchemaDriftException drift) {
+                    manual.add(drift.getMessage());
+                }
+            }
+            if (!TidbLayout.onTiDb(conn)) {
+                return;
+            }
+            manual.addAll(TidbLayout.mismatches(conn, database, sorted, true));
+            if (manual.isEmpty()) {
+                TidbLayout.place(conn, database, sorted);
+            }
+        });
+        return manual;
+    }
+
+    @FunctionalInterface
+    private interface DdlWork {
+        void run() throws SQLException;
+    }
+
+    /** 持咨询锁执行一轮 DDL；TiDB 上先把会话钉成主键聚簇（生成的建表语句不写关键字，与 Go 版逐字节相同，靠会话变量定）。 */
+    private static void withDdlLock(Connection conn, String database, DdlWork work) throws SQLException {
+        String lockName = lockName(database);
+        boolean locked = acquireLock(conn, lockName);
+        try {
+            if (TidbLayout.onTiDb(conn)) {
+                exec(conn, TidbLayout.CLUSTERED_SESSION_SQL);
+            }
+            work.run();
         } catch (SQLException | RuntimeException e) {
             if (locked) {
                 try {
@@ -86,7 +144,6 @@ final class SchemaSync {
     private static final List<String> UNPUBLISHED_AUTHORITY_TABLES=List.of(
             "route_meta",
             "zone_merged_into",
-            "zone_merge_fence",
             "writer_registry",
             "writer_slot",
             "writer_lifecycle_receipt",
@@ -113,9 +170,7 @@ final class SchemaSync {
         checkOwnedRegistry(registry);
         if(!conn.getAutoCommit())throw new IllegalStateException("结构升级不能在事务里执行：DDL会隐式提交");
         requireOwnedSchemaBinding(conn,configuredPrincipal,expectedDatabase);
-        List<TableSchema> sorted=new ArrayList<>(tables);
-        sorted.sort(Comparator.comparing(TableSchema::tableName)
-                .thenComparing(t -> t.descriptor().getFullName()));
+        List<TableSchema> sorted=sortedByName(tables);
         requireExistingTarget(conn,expectedDatabase,sorted);
         // 整批预检先于任何CREATE/ALTER；TiDB不支持的AUTO_INCREMENT仍明确0A000，原件不变。
         preflightAutoIncrementAlter(conn,expectedDatabase,sorted);
@@ -153,22 +208,81 @@ final class SchemaSync {
             throw new SQLException("目标已安装authority控制表，禁止未发布结构升级："+table);
     }
 
-    /** normal启动唯一入口：只读现存结构，缺表、列或索引一律拒启。 */
+    /** 只读核对：缺表、列、索引，同名索引的列不同，TiDB 布局不符，都抛异常；第一处就停。 */
     static void sync(Connection conn,List<TableSchema> tables,List<TableSchema> registry)throws SQLException {
         checkDuplicateMappings(registry);String database=currentDatabase(conn);
         for(TableSchema table:tables){
-            if(!tableExists(conn,database,table.tableName()))throw new SQLException("缺少显式fresh-prestart表："+table.tableName());
-            Plan plan=SchemaPlanner.plan(table,readColumns(conn,database,table.tableName()),
-                    readIndexes(conn,database,table.tableName(),false),
-                    table.primaryKey().isEmpty()?null:primaryKeyOf(readIndexes(conn,database,table.tableName(),true)));
-            if(!plan.isEmpty())throw new SQLException("normal只读结构核验发现未迁移列、主键或索引："+table.tableName());
+            String missing=missing(conn,database,table);
+            if(!missing.isEmpty())throw new SQLException(missing);
+        }
+        if(!tables.isEmpty()&&TidbLayout.onTiDb(conn)){
+            List<String> mismatches=TidbLayout.mismatches(conn,database,tables,false);
+            if(!mismatches.isEmpty())throw new SQLException(String.join("\n",mismatches));
+        }
+    }
+
+    /** 常驻启动的只读核对（{@link SchemaMigration#verify}）：同 {@link #sync}，但一次列全；空 = 结构与声明一致。 */
+    static List<String> findings(Connection conn, List<TableSchema> tables) throws SQLException {
+        checkDuplicateMappings(tables);
+        String database = currentDatabase(conn);
+        List<String> findings = new ArrayList<>();
+        for (TableSchema table : sortedByName(tables)) {
+            try {
+                String missing = missing(conn, database, table);
+                if (!missing.isEmpty()) {
+                    findings.add(missing);
+                }
+            } catch (SchemaDriftException drift) {
+                findings.add(drift.getMessage());
+            }
+        }
+        if (TidbLayout.onTiDb(conn)) {
+            findings.addAll(TidbLayout.mismatches(conn, database, tables, false));
+        }
+        return findings;
+    }
+
+    /** 这张表缺什么，点名到索引并带上补齐用的语句；不缺返回空串。 */
+    private static String missing(Connection conn, String database, TableSchema table) throws SQLException {
+        String name = table.tableName();
+        if (!tableExists(conn, database, name)) {
+            return "table " + name + " is missing";
+        }
+        Plan plan = plan(conn, database, table);
+        if (plan.isEmpty()) {
+            return "";
+        }
+        return plan.columnClauses().isEmpty() ? missingKeys(name, plan)
+                : "table " + name + " is missing columns: " + String.join(", ", plan.columnClauses())
+                        + (plan.keyClauses().isEmpty() ? "" : "; " + missingKeys(name, plan));
+    }
+
+    /** 缺主键、唯一键、普通索引都要人来补：补唯一性之前要先去重，在有数据的表上建索引要挑时间。 */
+    private static String missingKeys(String table, Plan plan) {
+        return "table " + table + " is missing keys, add them (check for duplicate rows before a primary or unique key): ALTER TABLE "
+                + escapeName(table) + " " + String.join(", ", plan.keyClauses());
+    }
+
+    private static Plan plan(Connection conn, String database, TableSchema table) throws SQLException {
+        String name = table.tableName();
+        return SchemaPlanner.plan(table, readColumns(conn, database, name), readIndexes(conn, database, name, false),
+                table.primaryKey().isEmpty() ? null : primaryKeyOf(readIndexes(conn, database, name, true)));
+    }
+
+    private static List<TableSchema> sortedByName(List<TableSchema> tables) {
+        List<TableSchema> sorted = new ArrayList<>(tables);
+        sorted.sort(Comparator.comparing(TableSchema::tableName).thenComparing(t -> t.descriptor().getFullName()));
+        return sorted;
+    }
+
+    private static void requireConnectedAs(Connection conn,String principal)throws SQLException {
+        if(principal==null||principal.isBlank()||!conn.getAutoCommit())throw new SQLException("DDL needs a dedicated schema principal and a connection without an open transaction");
+        try(var s=conn.createStatement();var r=s.executeQuery("SELECT CURRENT_USER()")){
+            if(!r.next()||!principal.equals(r.getString(1))||r.next())throw new SQLException("the connection is not logged in as the configured schema principal");
         }
     }
     private static void requireSchemaPrincipal(Connection conn,String principal)throws SQLException {
-        if(principal==null||principal.isBlank()||!conn.getAutoCommit())throw new SQLException("fresh-prestart需要独立schema主体和无事务连接");
-        try(var s=conn.createStatement();var r=s.executeQuery("SELECT CURRENT_USER()")){
-            if(!r.next()||!principal.equals(r.getString(1))||r.next())throw new SQLException("实际schema主体不符");
-        }
+        requireConnectedAs(conn,principal);
         String database=currentDatabase(conn);
         if(tableExists(conn,database,"writer_registry"))try(var s=conn.createStatement();var r=s.executeQuery("SELECT 1 FROM writer_registry LIMIT 1")){
             if(r.next())throw new SQLException("已有writer，fresh-prestart结束，禁止进入DDL");
@@ -180,9 +294,7 @@ final class SchemaSync {
 
     /** 两个不同 message 映射到同一张物理表（MySQL 表名按大小写不敏感比较）时拒绝：两套定义会把同一张表来回改。 */
     static void checkDuplicateMappings(List<TableSchema> registry) {
-        List<TableSchema> sorted = new ArrayList<>(registry);
-        sorted.sort(Comparator.comparing(TableSchema::tableName)
-                .thenComparing(t -> t.descriptor().getFullName()));
+        List<TableSchema> sorted = sortedByName(registry);
         for (int i = 0; i < sorted.size(); i++) {
             for (int j = i + 1; j < sorted.size(); j++) {
                 TableSchema a = sorted.get(i);
@@ -262,33 +374,15 @@ final class SchemaSync {
     private static void syncTable(Connection conn, String database, TableSchema table) throws SQLException {
         String name = table.tableName();
         if (!tableExists(conn, database, name)) {
-            String create = table.buildCreateTableSql();
-            try {
-                exec(conn, create);
-            } catch (SQLException e) {
-                throw wrap("创建表 " + name + " 失败", create, e);
-            }
-            log.info("pbmysql 建表 {}", name);
+            createTable(conn, table);
         }
         // 建完不 return：CREATE TABLE IF NOT EXISTS 在并发冷启动下可能整条是 no-op（另一个版本的进程先建了），
         // 落到对齐路径上按真实结构补齐本进程独有的列与索引
-        Map<String, ColumnMeta> columns = readColumns(conn, database, name);
-        Map<String, IndexMeta> indexes = readIndexes(conn, database, name, false);
-        IndexMeta primaryKey = table.primaryKey().isEmpty() ? null : primaryKeyOf(readIndexes(conn, database, name, true));
-        Plan plan = SchemaPlanner.plan(table, columns, indexes, primaryKey);
+        Plan plan = plan(conn, database, table);
         if (plan.isEmpty()) {
             return;
         }
-        if (!plan.columnClauses().isEmpty()) {
-            String alter = "ALTER TABLE " + escapeName(name) + " " + String.join(", ", plan.columnClauses());
-            try {
-                exec(conn, alter);
-            } catch (SQLException e) {
-                throw wrap("更新表 " + name + " 结构失败", alter, e);
-            }
-            log.info("pbmysql 对齐表 {}: {}", name, alter);
-            awaitColumnsVisible(conn, database, name, plan.columnClauses());
-        }
+        addColumns(conn, database, name, plan.columnClauses());
         if (!plan.primaryKeyClauses().isEmpty()) {
             String alter = "ALTER TABLE " + escapeName(name) + " " + String.join(", ", plan.primaryKeyClauses());
             try {
@@ -312,17 +406,41 @@ final class SchemaSync {
         }
     }
 
+    private static void createTable(Connection conn, TableSchema table) throws SQLException {
+        String create = table.buildCreateTableSql();
+        try {
+            exec(conn, create);
+        } catch (SQLException e) {
+            throw wrap("creating table " + table.tableName() + " failed", create, e);
+        }
+        log.info("pbmysql created table {}", table.tableName());
+    }
+
+    private static void addColumns(Connection conn, String database, String table, List<String> clauses) throws SQLException {
+        if (clauses.isEmpty()) {
+            return;
+        }
+        String alter = "ALTER TABLE " + escapeName(table) + " " + String.join(", ", clauses);
+        try {
+            exec(conn, alter);
+        } catch (SQLException e) {
+            throw wrap("altering table " + table + " failed", alter, e);
+        }
+        log.info("pbmysql altered table {}: {}", table, alter);
+        awaitColumnsVisible(conn, database, table, clauses);
+    }
+
     private static SQLException wrap(String what, String sql, SQLException e) {
         return new SQLException(what + ": " + e.getMessage() + ", SQL: " + sql, e.getSQLState(), e.getErrorCode(), e);
     }
 
-    private static void exec(Connection conn, String sql) throws SQLException {
+    static void exec(Connection conn, String sql) throws SQLException {
         try (Statement st = conn.createStatement()) {
             st.execute(sql);
         }
     }
 
-    private static boolean tableExists(Connection conn, String database, String table) throws SQLException {
+    static boolean tableExists(Connection conn, String database, String table) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?")) {
             ps.setString(1, database);

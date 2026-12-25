@@ -3,10 +3,15 @@ package com.game.data.snapshot;
 import com.game.player.store.asset.AssetLedgerRules;
 import com.game.player.store.asset.AssetSeqState;
 import com.game.player.store.asset.PersistedAssetLedger;
+import com.game.player.store.inbox.InboxLedgerRules;
 import com.game.player.store.state.AssetOpLedgerState;
 import com.game.player.store.state.AssetOpStreamLedgerState;
+import com.game.player.store.state.InboxDomainCursorState;
+import com.game.player.store.state.InboxLedgerState;
 import com.game.player.store.state.PlayerState;
+import com.game.proto.player_inbox.PlayerInboxDomain;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -30,6 +35,9 @@ import java.util.TreeMap;
  * 7.2a 只在快照差异里展示（§3.6 第 7 项）；7.2b 起同时是回档的账本差集闸（{@code RollbackJob} 与回档 dry-run 都调它）。
  * 本类一直在 game-data（规格初稿曾打算 7.2b 挪进 game-player-store 的 asset 包，没有挪，§4.6.2 / §13.1 第 2 条）；判定规则本身复用
  * game-player-store 的 {@link PersistedAssetLedger} / {@link AssetLedgerRules}，与 scene 在线账本是同一份代码。
+ *
+ * <p>收件箱账本（{@code inbox_ledger}）一并比：逐域列出快照之后又终结到哪（{@link InboxRow}）。收件箱已确认的条目不会再投，
+ * 效果随资产退掉就是真的没了；别人付了钱的（赠礼）要运维接受，自己打出来的（战斗结算）与快照之后的其它收益同样处理，只列不拦。
  */
 public final class LedgerDiff {
 
@@ -44,25 +52,58 @@ public final class LedgerDiff {
     }
 
     /**
-     * @param rows          分歧行
+     * 收件箱一个域在快照之后又终结的一段 {@code (after, through]}：效果会随资产退掉。
+     *
+     * @param divergence 算不算分歧（要 {@code acceptDivergence}）；false = 只列出
+     */
+    public record InboxRow(int domain, long after, long through, boolean divergence) {
+
+        /** 快照差异、回档 dry-run 与作业事件共用的写法。 */
+        public Map<String, Object> view() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("domain", Integer.toUnsignedLong(domain));
+            m.put("after", Long.toUnsignedString(after));
+            m.put("through", Long.toUnsignedString(through));
+            m.put("divergence", divergence);
+            return m;
+        }
+    }
+
+    /**
+     * @param rows          资产通道的分歧行
      * @param rowsTruncated 分歧行超过上限被截断
+     * @param inbox         收件箱在快照之后又终结过条目的域（不含处置域，见 {@link #inboxEffectsKept}）
      * @param unprovable    不可证明的流
      */
-    public record Result(List<Row> rows, boolean rowsTruncated, List<Unprovable> unprovable) {
+    public record Result(List<Row> rows, boolean rowsTruncated, List<InboxRow> inbox, List<Unprovable> unprovable) {
 
         /** 没有分歧、没有不可证明。 */
         public boolean clean() {
-            return rows.isEmpty() && unprovable.isEmpty();
+            return divergenceRows() == 0 && unprovable.isEmpty();
+        }
+
+        /** 分歧行数：资产通道逐 seq 一行，收件箱算分歧的域一域一行。 */
+        public int divergenceRows() {
+            return rows.size() + (int) inbox.stream().filter(InboxRow::divergence).count();
         }
     }
 
     private LedgerDiff() {
     }
 
+    /**
+     * 处置域：执行出来的封币种、封物品获取回档不解除（data-ops-spec D6），水位跟着效果留现档。
+     * 欠款类处置还没开放；欠款在货币段、会随资产退掉，开放时要重定这个域的口径。
+     */
+    public static boolean inboxEffectsKept(int domain) {
+        return domain == PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_GM_SANCTION_VALUE;
+    }
+
     public static Result compare(PlayerState snapshot, PlayerState current) {
         AssetOpLedgerState s = snapshot.getAssetLedger();
         AssetOpLedgerState c = current.getAssetLedger();
         List<Unprovable> unprovable = new ArrayList<>();
+        List<InboxRow> inbox = inboxRows(snapshot.getInboxLedger(), current.getInboxLedger(), unprovable);
         String sInvalid = AssetLedgerRules.validate(s);
         String cInvalid = AssetLedgerRules.validate(c);
         if (sInvalid != null || cInvalid != null) {
@@ -72,7 +113,7 @@ public final class LedgerDiff {
             if (cInvalid != null) {
                 unprovable.add(new Unprovable(0, "当前账本损坏：" + cInvalid));
             }
-            return new Result(List.of(), false, unprovable);
+            return new Result(List.of(), false, inbox, unprovable);
         }
         PersistedAssetLedger sLedger = PersistedAssetLedger.restore(s);
         Map<Integer, AssetOpStreamLedgerState> sStreams = byStream(s);
@@ -123,7 +164,32 @@ public final class LedgerDiff {
                 unprovable.add(new Unprovable(stream, "当前已应用的 seq 在快照里已滑出窗口"));
             }
         }
-        return new Result(rows, truncated[0], unprovable);
+        return new Result(rows, truncated[0], inbox, unprovable);
+    }
+
+    private static List<InboxRow> inboxRows(InboxLedgerState s, InboxLedgerState c, List<Unprovable> unprovable) {
+        String sInvalid = InboxLedgerRules.validate(s, false);
+        String cInvalid = InboxLedgerRules.validate(c, false);
+        if (sInvalid != null) {
+            unprovable.add(new Unprovable(0, "快照收件箱账本损坏：" + sInvalid));
+        }
+        if (cInvalid != null) {
+            unprovable.add(new Unprovable(0, "当前收件箱账本损坏：" + cInvalid));
+        }
+        List<InboxRow> rows = new ArrayList<>();
+        if (sInvalid != null || cInvalid != null) {
+            return rows;
+        }
+        for (InboxDomainCursorState cursor : c.getCursorsList()) {
+            int domain = cursor.getDomain();
+            long after = InboxLedgerRules.decidedThrough(s, domain);
+            if (!inboxEffectsKept(domain) && Long.compareUnsigned(cursor.getDecidedThroughSeq(), after) > 0) {
+                // 不认识的新域按分歧算：宁可多让运维接受一次，也不静默退掉别人付过钱的东西
+                rows.add(new InboxRow(domain, after, cursor.getDecidedThroughSeq(),
+                        domain != PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_BATTLE_SETTLEMENT_VALUE));
+            }
+        }
+        return rows;
     }
 
     /** (S 水位, C 水位] 里有没有 S 未见的 seq（它们已滑出 C 的窗口，C 的结局无从得知）；有就给出原因。 */
@@ -148,7 +214,7 @@ public final class LedgerDiff {
         void accept(long seq);
     }
 
-    /** C 窗口里已应用的每个 seq（升序）。窗口已由 validate 保证恰好 16 个字。 */
+    /** C 窗口里已应用的每个 seq（升序）。位图字数已由 validate 保证。 */
     private static void forEachApplied(AssetOpStreamLedgerState stream, SeqConsumer consumer) {
         long watermark = stream.getWatermark();
         for (int i = 0; i < AssetLedgerRules.WINDOW_BITS; i++) {

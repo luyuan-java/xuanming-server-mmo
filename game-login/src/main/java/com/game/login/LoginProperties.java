@@ -17,7 +17,8 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
  * @param workerQueueCapacity   工作队列上限；满了直接拒绝（回「服务不可用」），不无限堆积
  * @param sceneAssignTimeout    进游戏时等 scene-manager 分配结果的兜底上限；登录期重定向（GO-5）等签票也用它；
  *                              再按 {@code enterGameBudget} 的剩余收紧
- * @param ownerClaimWait        进游戏夺取玩家数据归属时，归属仍被上一个写者持有，最多等它释放多久（期间退避重试），之后回 2005；
+ * @param ownerClaimWait        进游戏夺取玩家数据归属时，归属仍被上一个写者持有，一次请求里最多等它释放多久（期间退避重试），
+ *                              之后先受理、由 gate 隔一会儿重发接着等（{@code EnterGameHandler} 类注释「等归属」）；
  *                              截止不晚于 {@code enterGameBudget}
  * @param enterGameBudget       一次 EnterGame 从 login 受理这条请求开始算（含工作队列排队）的时间预算：等 scene-manager（签票、分配）按剩余预算收紧，
  *                              用完就不再发起调用、不再夺权。必须小于 gate 调 login 的 Dubbo 超时（game-gate

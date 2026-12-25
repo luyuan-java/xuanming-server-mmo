@@ -1,17 +1,13 @@
 package com.game.trade.commerce;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import com.game.api.proto.AssetOutcome;
-import com.game.common.deadline.Deadline;
-import com.game.trade.store.pb.TradeAssetOpRow;
 import com.game.trade.store.pb.TradeCommerceRow;
 import java.sql.SQLException;
 import java.util.ConcurrentModificationException;
 import org.junit.jupiter.api.Test;
 
-/** 交易单行预算预留、五类失败分类（L947）与卡死资产指令人工终结（L963）单测。 */
+/** 合同推进的单行预算与失败归因。 */
 class CommerceRuntimeBudgetAndFixTest {
 
     @Test
@@ -31,32 +27,18 @@ class CommerceRuntimeBudgetAndFixTest {
         assertThat(CommerceRuntime.classifyContractFailure(normal, new ConcurrentModificationException("stale")))
                 .isEqualTo("conflict");
         assertThat(CommerceRuntime.classifyContractFailure(normal, new SQLException("serialization", "40001")))
-                .isEqualTo("conflict");
+                .as("事务已经自己重做过一遍，还撞就按故障退避").isEqualTo("retry");
         assertThat(CommerceRuntime.classifyContractFailure(normal, new CommerceRules.Refusal(CommerceRules.CONFLICT)))
                 .isEqualTo("role_conflict");
         assertThat(CommerceRuntime.classifyContractFailure(normal, new CommerceEngine.OwnerChangedContract("moved")))
                 .isEqualTo("owner_changed");
         assertThat(CommerceRuntime.classifyContractFailure(rmb, new CommerceEngine.OwnerChangedContract("moved")))
-                .isEqualTo("retry");
+                .as("寄售牵着商城的订单，不自己隔离，隔几分钟再看").isEqualTo("role_conflict");
         assertThat(CommerceRuntime.classifyContractFailure(normal, new CommerceEngine.CorruptContract("bad")))
                 .isEqualTo("corrupt");
         assertThat(CommerceRuntime.classifyContractFailure(normal, new CommerceStore.PendingBackpressure()))
                 .isEqualTo("too_many_pending");
         assertThat(CommerceRuntime.classifyContractFailure(normal, new SQLException("io", "08001")))
                 .isEqualTo("retry");
-    }
-
-    @Test
-    void 交易卡死资产指令人工终结前置门禁与参数校验() {
-        assertThatThrownBy(() -> new TradeAssetOpFixService(null, () -> 0L))
-                .isInstanceOf(NullPointerException.class);
-        assertThat(TradeAssetOpFixService.MIN_ATTEMPTS_FOR_MANUAL_RESOLVE).isEqualTo(10);
-        assertThat(TradeAssetOpFixService.STATUS_PENDING).isEqualTo(1);
-        assertThat(TradeAssetOpFixService.STATUS_APPLIED).isEqualTo(2);
-        assertThat(TradeAssetOpFixService.STATUS_REJECTED).isEqualTo(3);
-        assertThat(TradeAssetOpFixService.STATUS_ABORTED).isEqualTo(4);
-        assertThat(AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE).isZero();
-        assertThat(TradeAssetOpRow.getDefaultInstance().getResolvedBy()).isEmpty();
-        assertThat(Deadline.after(1000).remainingMillis()).isPositive();
     }
 }

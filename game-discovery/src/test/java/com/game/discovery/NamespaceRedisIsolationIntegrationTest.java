@@ -55,10 +55,10 @@ class NamespaceRedisIsolationIntegrationTest {
     @Test
     void 别的命名空间占着同号_本命名空间照样拿到_对方的键不动() {
         String otherTenantKey = GAME_KEYS.nodeId(TYPE, 1, 1);
-        assertThat(otherTenantKey).isEqualTo("game:node-id:" + TYPE + ":1:1");
+        assertThat(otherTenantKey).isEqualTo("game:node-id:" + TYPE + ":{z:1}:1");
         RBucket<String> other = redis.getBucket(otherTenantKey, StringCodec.INSTANCE);
         other.set("other-tenant", Duration.ofSeconds(120));
-        assertThat(NSTEST_KEYS.nodeId(TYPE, 1, 1)).isEqualTo("nstest:node-id:" + TYPE + ":1:1").isNotEqualTo(otherTenantKey);
+        assertThat(NSTEST_KEYS.nodeId(TYPE, 1, 1)).isEqualTo("nstest:node-id:" + TYPE + ":{z:1}:1").isNotEqualTo(otherTenantKey);
 
         AtomicBoolean lost = new AtomicBoolean();
         try (NodeIdLease lease = NodeIdLease.acquire(redis, NSTEST_KEYS, scheduler, TYPE, 1, 1, 1, "mine", Duration.ofSeconds(5),

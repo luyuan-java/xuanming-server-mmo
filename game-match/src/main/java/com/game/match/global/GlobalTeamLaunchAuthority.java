@@ -34,7 +34,7 @@ final class GlobalTeamLaunchAuthority {
     }
     static void bind(com.game.match.global.pb.GlobalDirectIntentRow key,TeamLaunchOriginal original,ByteString payload){
         var request=GlobalMatchStore.validateRequestId(original.getRequest().getRequestId());var actor=original.getActor();
-        if(key.getKind()!=1||key.getOwnerId()!=actor.getPlayerId()||!key.getOwnerAccount().equals(actor.getOwnerAccount())||key.getOwnerRevision()!=actor.getOwnerRevision()||key.getRequestHigh()!=request.getMostSignificantBits()||key.getRequestLow()!=request.getLeastSignificantBits()||!payload.equals(original.getRequest().toByteString()))throw new SecurityException("整队业务键未绑定完整原发起者/UUID/正文");
+        if(key.getKind()!=DirectIntentKinds.PLAYER_LAUNCH||key.getOwnerId()!=actor.getPlayerId()||!key.getOwnerAccount().equals(actor.getOwnerAccount())||key.getOwnerRevision()!=actor.getOwnerRevision()||key.getRequestHigh()!=request.getMostSignificantBits()||key.getRequestLow()!=request.getLeastSignificantBits()||!payload.equals(original.getRequest().toByteString()))throw new SecurityException("整队业务键未绑定完整原发起者/UUID/正文");
     }
     static int lock(Connection c,TeamLaunchOriginal original,ByteString raw,List<GlobalTicketRow> members)throws Exception {
         if(members.size()!=original.getMembersCount())throw new SecurityException("整队开局成员数量不同");

@@ -11,7 +11,6 @@ import com.game.api.proto.AssetOutcome;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.time.Duration;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
@@ -35,7 +34,7 @@ class SceneAssetOpClientsTest {
     /**
      * 对端停机多久再在同一端口重新导出：要盖过 Dubbo 断连后的<b>第一次</b>重连——断连 1 s 后发起，单次至多 connect.timeout（3 s）。
      * Windows 上连接被拒要重试 SYN 约 2 s，这一次重连常常拖到对端重新监听、碰巧连上，所以旧用例只在 Windows 上通过；
-     * 停机盖过这个窗口，第一次重连在任何平台上都必然落空，恢复只能靠之后的周期重连（{@link SceneAssetOpClients#RECONNECT_INTERVAL}）。
+     * 停机盖过这个窗口，第一次重连在任何平台上都必然落空，恢复只能靠之后的周期重连（{@link com.game.api.rpc.NodeRpcClients#RECONNECT_INTERVAL}）。
      */
     private static final Duration PEER_DOWN = Duration.ofMillis(4_500);
     /**
@@ -258,7 +257,7 @@ class SceneAssetOpClientsTest {
     }
 
     @Test
-    void 同地址换实例重建_retainOnly与evict清掉不在目录里的() throws Exception {
+    void 同地址换实例重建_evict只清掉实例相符的() throws Exception {
         Duration timeout = Duration.ofSeconds(5);
         SceneAssetOpService first = clients.clientAsync(endpoint(INSTANCE)).get(10, TimeUnit.SECONDS);
         assertThat(clients.clientAsync(endpoint(INSTANCE)).get(10, TimeUnit.SECONDS)).isSameAs(first);
@@ -270,12 +269,7 @@ class SceneAssetOpClientsTest {
 
         clients.evict(endpoint(INSTANCE));
         assertThat(clients.size()).as("实例不符的 evict 不动").isEqualTo(1);
-        clients.retainOnly(List.of(endpoint("instance-b")));
-        assertThat(clients.size()).isEqualTo(1);
-        clients.retainOnly(List.of(endpoint("instance-c")));
-        assertThat(clients.size()).isZero();
-        clients.clientAsync(endpoint(INSTANCE)).get(10, TimeUnit.SECONDS);
-        clients.evict(endpoint(INSTANCE));
+        clients.evict(endpoint("instance-b"));
         assertThat(clients.size()).isZero();
     }
 

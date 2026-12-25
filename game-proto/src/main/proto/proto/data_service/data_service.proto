@@ -595,7 +595,7 @@ message BatchRecallItemsResponse {
   repeated RecallReviewRow needs_review = 15;  // 只有预览回:没进自动回收、要人工核对的流水
 }
 
-// 一条流水为什么没进自动回收。流水在内存改动时就发出、早于存盘提交,只是线索;
+// 一条流水为什么没进自动回收。流水只是线索(原因见 docs/design/exploit_loss_prevention_zh.md「计划怎么算」);
 // 只有玩家已提交的资产账本(player_store)能证明一条收益真的落了盘、只落了一次。
 enum RecallReviewReason {
   RECALL_REVIEW_REASON_UNSPECIFIED = 0;

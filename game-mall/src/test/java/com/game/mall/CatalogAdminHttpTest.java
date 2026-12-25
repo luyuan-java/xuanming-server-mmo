@@ -59,11 +59,34 @@ class CatalogAdminHttpTest {
         assertNotNull(catalogAdminStore.list(new DeliveryApi.SkuPage(0, 1)));
     }
 
+    /** 后台双人复核的批准记录：请求号就是批准号。 */
+    private static AdminApproval approval(String approvalId) { return new AdminApproval(approvalId, "alice", "bob", 1_700_000_000_000L); }
+
+    @Test
+    void 写命令缺省必须带合格的批准记录_拒绝发生在任何写入之前() throws Exception {
+        var terms = new CatalogAdminApi.Terms(82, "admin-sku-821", 1250, "CNY", true, 10, 1, "玄铁");
+        var refused = java.util.Map.of(
+                "不带批准记录", new CatalogAdminApi.Create("820000001", 821, terms, 5),
+                "自己批自己", new CatalogAdminApi.Create("820000002", 821, terms, 5, new AdminApproval("820000002", "alice", "alice", 1L)),
+                "请求号不是批准号", new CatalogAdminApi.Create("820000003", 821, terms, 5, approval("820000099")),
+                "主体不合规", new CatalogAdminApi.Create("820000004", 821, terms, 5, new AdminApproval("820000004", "alice", "bo b", 1L)));
+        for (var entry : refused.entrySet()) {
+            assertEquals(403, call("admin", "mall-admin", "/internal/admin/skus/create", json.writeValueAsString(entry.getValue())).statusCode(), entry.getKey());
+        }
+        assertEquals(403, call("admin", "mall-admin", "/internal/admin/manual/incomes/dispute", json.writeValueAsString(
+                new ManualAdminApi.ResolveIncomeDispute("820000005", "1", "FREEZE_DISPUTE", 1, "CASE-1", "核对"))).statusCode(), "收入争议同样要批准");
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pms_sku_stock WHERE id=821", Integer.class));
+        for (int i = 1; i <= 5; i++) {
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM commerce_admin_command WHERE request_id=?", Integer.class,
+                    ("82000000" + i).getBytes(StandardCharsets.US_ASCII)));
+        }
+    }
+
     @Test
     void 独立管理签名经真实双前缀入口_命令重放冻结订单与越权拒绝() throws Exception {
         assertEquals("mall-admin", properties.adminSubject());
         var originalTerms = new CatalogAdminApi.Terms(100, "http-managed", 125, "CNY", true, 10, 2, "旧玄铁");
-        var creation = new CatalogAdminApi.Create("http-admin-create-001", 101, originalTerms, 8);
+        var creation = new CatalogAdminApi.Create("810000001", 101, originalTerms, 8, approval("810000001"));
         String body = json.writeValueAsString(creation);
         for (String role : new String[]{"gateway", "payment", "delivery"}) {
             String subject = role.equals("gateway") ? "1" : role.equals("payment") ? "payment-adapter" : "trade";
@@ -86,7 +109,7 @@ class CatalogAdminHttpTest {
         assertEquals(snapshot, json.readTree(call("admin", "mall-admin", "/internal/admin/skus/create", body).body()));
         assertEquals(1, count("commerce_admin_command"));
         assertEquals(409, call("admin", "mall-admin", "/internal/admin/skus/create",
-                json.writeValueAsString(new CatalogAdminApi.Create(creation.requestId(), 101, originalTerms, 9))).statusCode());
+                json.writeValueAsString(new CatalogAdminApi.Create(creation.requestId(), 101, originalTerms, 9, creation.approval()))).statusCode());
 
         var orderResponse = call("gateway", "1", "/api/orders",
                 json.writeValueAsString(new MallApi.CreateOrder("http-admin-order-001", 101, 2, "fixture-account", "1")));
@@ -101,20 +124,20 @@ class CatalogAdminHttpTest {
 
         var terms = new CatalogAdminApi.Terms(200, "http-new-terms", 999, "USD", true, 20, 3, "新玄铁");
         var update = call("admin", "mall-admin", "/internal/admin/skus/update",
-                json.writeValueAsString(new CatalogAdminApi.Update("http-admin-update-001", 101, 1, terms)));
+                json.writeValueAsString(new CatalogAdminApi.Update("810000002", 101, 1, terms, approval("810000002"))));
         assertEquals(200, update.statusCode(), update.body());
         assertEquals(8, json.readTree(update.body()).path("stock").asInt());
         assertEquals(2, json.readTree(update.body()).path("lockedStock").asInt());
-        var adjustment = new CatalogAdminApi.AdjustStock("http-admin-stock-001", 101, 2, -3);
+        var adjustment = new CatalogAdminApi.AdjustStock("810000003", 101, 2, -3, approval("810000003"));
         var adjusted = call("admin", "mall-admin", "/internal/admin/skus/stock", json.writeValueAsString(adjustment));
         assertEquals(200, adjusted.statusCode(), adjusted.body());
         assertEquals(5, json.readTree(adjusted.body()).path("stock").asInt());
         assertEquals(2, json.readTree(adjusted.body()).path("lockedStock").asInt());
         assertEquals(3, json.readTree(adjusted.body()).path("revision").asLong());
         assertEquals(409, call("admin", "mall-admin", "/internal/admin/skus/stock",
-                json.writeValueAsString(new CatalogAdminApi.AdjustStock("http-admin-stock-bad", 101, 3, -4))).statusCode());
+                json.writeValueAsString(new CatalogAdminApi.AdjustStock("810000004", 101, 3, -4, approval("810000004")))).statusCode());
         assertEquals(401, call("gateway", "1", "/api/forward-admin",
-                json.writeValueAsString(new CatalogAdminApi.AdjustStock("http-admin-forward", 101, 3, 1))).statusCode());
+                json.writeValueAsString(new CatalogAdminApi.AdjustStock("810000005", 101, 3, 1, approval("810000005")))).statusCode());
         assertEquals(grant, jdbc.queryForMap("SELECT * FROM commerce_order_grant WHERE order_sn=?", orderId));
         assertEquals(order, json.readTree(call("payment", "payment-adapter", "/internal/payments/order-view",
                 json.writeValueAsString(new MallApi.OrderQuery(orderId))).body()));

@@ -187,10 +187,6 @@ public final class FakeWorldChannelStore implements WorldChannelStore {
         live(zone(zoneId), sceneId).put(playerId, nowMs + ttl.toMillis());
     }
 
-    @Override
-    public synchronized boolean releaseReservation(int zoneId, long sceneId, long playerId) {
-        return live(zone(zoneId), sceneId).remove(playerId) != null;
-    }
 
     @Override
     public synchronized List<Long> countReservations(int zoneId, List<Long> sceneIds) {

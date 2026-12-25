@@ -171,6 +171,7 @@ public final class PlayerBags {
             BagItem item = new BagItem(entry.getItemUuid(), entry.getConfigId(), Integer.toUnsignedLong(entry.getStackSize()),
                     seq, entry.getBound(), entry.getUnknownFields());
             if (entry.hasEquipment()) item.equipment(entry.getEquipment());
+            if (entry.hasSealedSkillBook()) item.sealedSkillBook(entry.getSealedSkillBook());
             items.add(item);
             savedSlots.add(entry.getPos());
         }
@@ -258,6 +259,7 @@ public final class PlayerBags {
                         .setBound(item.bound())
                         .setUnknownFields(item.unknownFields());
                 if (item.equipment() != null) stored.setEquipment(item.equipment());
+                if (item.sealedSkillBook() != null) stored.setSealedSkillBook(item.sealedSkillBook());
                 state.addItems(stored);
             }
         }

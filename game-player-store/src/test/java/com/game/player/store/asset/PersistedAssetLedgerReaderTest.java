@@ -3,6 +3,8 @@ package com.game.player.store.asset;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.alibaba.druid.pool.DruidDataSource;
+import com.game.player.store.asset.PersistedAssetLedgerReader.Owned;
+import com.game.player.store.asset.PersistedAssetLedgerReader.Ownership;
 import com.game.player.store.asset.PersistedAssetLedgerReader.Read;
 import com.game.player.store.state.AssetOpLedgerState;
 import com.game.player.store.state.AssetOpRejectionState;
@@ -86,7 +88,7 @@ class PersistedAssetLedgerReaderTest {
         // seq 1 部分发放、seq 2 拒绝（27000）、seq 3 应用
         AssetOpStreamLedgerState.Builder b = AssetOpStreamLedgerState.newBuilder().setStream(GUILD_DEBIT)
                 .setStreamEpoch(EPOCH).setMaxSeq(3);
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < AssetLedgerRules.WINDOW_WORDS; i++) {
             b.addSeenBits(i == 0 ? 0b111 : 0).addAppliedBits(i == 0 ? 0b101 : 0);
         }
         return b.addRejections(AssetOpRejectionState.newBuilder().setSeq(2).setReasonTipId(27000)).addPartialSeqs(1);
@@ -96,6 +98,33 @@ class PersistedAssetLedgerReaderTest {
         Read read = new PersistedAssetLedgerReader(dataSource, PersistedAssetLedgerReader.DEFAULT_TIMEOUT, false).read(playerId);
         assertThat(read).isInstanceOf(Read.Loaded.class);
         return ((Read.Loaded) read).ledger();
+    }
+
+    private void putPlayer(long playerId, int released) {
+        jdbc.update("INSERT INTO player (player_id, account, zone_id, name, name_key, class_id, gender, owner_released, created_at, updated_at)"
+                + " VALUES (?, ?, 1, ?, ?, 1, 1, ?, 0, 0)", playerId, "a" + playerId, "n" + playerId, "n" + playerId, released);
+    }
+
+    @Test
+    void 写权与账本一起读_四种写权状态() {
+        PersistedAssetLedgerReader reader = new PersistedAssetLedgerReader(dataSource, PersistedAssetLedgerReader.DEFAULT_TIMEOUT, false);
+        assertThat(reader.readWithOwner(42)).as("没有玩家行").isEqualTo(new Owned(Ownership.MISSING, new Read.Absent()));
+
+        putPlayer(42, 1);
+        assertThat(reader.readWithOwner(42)).as("从没写过状态").isEqualTo(new Owned(Ownership.RELEASED, new Read.Absent()));
+        putState(42, PlayerState.newBuilder().setAssetLedger(AssetOpLedgerState.newBuilder().addStreams(stream()))
+                .build().toByteArray());
+        Owned released = reader.readWithOwner(42);
+        assertThat(released.ownership()).isEqualTo(Ownership.RELEASED);
+        assertThat(((Read.Loaded) released.ledger()).ledger().outcomeOf(GUILD_DEBIT, EPOCH, 3).conclusive()).isTrue();
+
+        jdbc.update("UPDATE player SET owner_released = 0 WHERE player_id = 42");
+        assertThat(reader.readWithOwner(42).ownership()).isEqualTo(Ownership.HELD);
+
+        jdbc.execute("DROP TABLE player_state");
+        Owned broken = reader.readWithOwner(42);
+        assertThat(broken.ownership()).as("读失败不能当成已释放").isEqualTo(Ownership.UNKNOWN);
+        assertThat(broken.ledger()).isInstanceOf(Read.Failed.class);
     }
 
     @Test

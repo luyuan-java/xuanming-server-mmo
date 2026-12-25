@@ -7,7 +7,6 @@ import com.game.player.store.PlayerStore.CreateResult;
 import com.game.player.store.PlayerStore.RenameOutcome;
 import com.game.player.store.PlayerStore.RenameStatus;
 import java.time.Duration;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
@@ -98,8 +97,10 @@ class PlayerRenameStoreTest {
         assertThat(reloaded.getName()).isEqualTo("青莲剑仙");
         assertThat(reloaded.getRenamedMs()).isEqualTo(t1);
 
-        // 3. 冷却期内再次改名被拒并带 nextAllowedMs
+        // 3. 冷却期内再次改名被拒并带 nextAllowedMs；没收到结局的那次原样重发则回同名，带回上次提交的名字与时刻（不误判成冷却）
         CLOCK.addAndGet(3_600_000L);
+        assertThat(store.renamePlayer(101, e1, "青莲剑仙", COOLDOWN_MS, HOLD_MS, TIMEOUT))
+                .isEqualTo(new RenameOutcome(RenameStatus.SAME_NAME, "青莲剑仙", t1, t1 + COOLDOWN_MS));
         RenameOutcome cooling = store.renamePlayer(101, e1, "第三名", COOLDOWN_MS, HOLD_MS, TIMEOUT);
         assertThat(cooling.status()).isEqualTo(RenameStatus.COOLDOWN);
         assertThat(cooling.nextAllowedMs()).isEqualTo(t1 + COOLDOWN_MS);
@@ -145,7 +146,7 @@ class PlayerRenameStoreTest {
                     new ClassPathResource("db/role-pending-fence-fixture.sql")).execute(h2);
             try (var c = h2.getConnection(); var s = c.createStatement(); var rs = s.executeQuery("SELECT CURRENT_USER()")) {
                 if (!rs.next()) throw new java.sql.SQLException("缺主体");
-                com.game.common.player.RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), List.of(1), rs.getString(1));
+                com.game.common.player.RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), rs.getString(1));
             }
             h2Authority = new PlayerTradeStoreTest.H2Authority(h2);
             return h2Authority.normalSource();

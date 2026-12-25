@@ -65,7 +65,7 @@ class JdbcGuildStoreUnitTest {
         assertThatThrownBy(() -> s.reviewApplication(1, 5, 5, false, 0, 1, d())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> s.reviewApplication(1, 5, 6, true, 0, 1, d()))
                 .as("通过时申请人归属区必须已知").isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> s.disbandGuild(1, 5, 0, null, d())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> s.disbandGuild(1, 5, 0, d())).isInstanceOf(IllegalArgumentException.class);
         GuildData twoMembers = new GuildData(1, "g", 5, 1, "", 1, 30, 2, 0, 0, List.of(
                 new GuildData.Member(5, GuildRoles.LEADER, 1, 1, 0, 0), new GuildData.Member(6, GuildRoles.MEMBER, 1, 1, 0, 0)));
         assertThatThrownBy(() -> s.createGuild(twoMembers, d())).as("恰好一名建帮成员").isInstanceOf(IllegalArgumentException.class);

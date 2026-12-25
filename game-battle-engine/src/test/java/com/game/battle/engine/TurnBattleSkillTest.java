@@ -58,7 +58,6 @@ class TurnBattleSkillTest {
     private static final int INVALID_TARGET_ID = SkillErrorTip.skill_error.kSkillInvalidTargetId_VALUE;
     private static final int COOLDOWN_NOT_READY = SkillErrorTip.skill_error.kSkillCooldownNotReady_VALUE;
     private static final int CANNOT_CAST = SkillErrorTip.skill_error.kSkillCannotBeCastInCurrentState_VALUE;
-    private static final int STUN_RESTRICTION = SkillErrorTip.skill_error.kSkillCannotBeCastStunRestriction_VALUE;
 
     // 基线 CooldownConvertsToRoundsAndBlocksResubmission（test.cpp:324-348）【C++ 断言】
     @Test
@@ -246,19 +245,19 @@ class TurnBattleSkillTest {
         engine.resolveCurrentRound();
         assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, SKILL_DAMAGE))).isEqualTo(COOLDOWN_NOT_READY);
         assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 105))).isEqualTo(COOLDOWN_NOT_READY);
-        // 目标校验在冷却之前
-        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, 0, 105))).isEqualTo(INVALID_TARGET_ID);
+        // 先判技能能不能放，再判目标：冷却中的技能即使没给目标也回冷却
+        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, 0, 105))).isEqualTo(COOLDOWN_NOT_READY);
 
-        // 沉默中：许可行宽 6，位号 6 越界 → 1002（规格 §4.5）；冷却仍在 CheckBuff 之前
+        // 沉默中：许可行宽 6，位号 6 越界 → 1002（规格 §4.5）；沉默排在冷却之前
         assertThat(engine.addBuffForTest(PLAYER_A, BUFF_SILENCE, MONSTER_ID)).isTrue();
         assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 108))).isEqualTo(INVALID_TABLE_DATA);
-        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 105))).isEqualTo(COOLDOWN_NOT_READY);
+        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 105))).isEqualTo(SILENCE_RESTRICTION);
 
-        // 眩晕：CheckState 排在一切技能检查之前（连不存在的技能也回 7006），普攻、防御同样被拒
+        // 眩晕：本回合没有指令权，排在一切技能检查之前（连不存在的技能也回 7004），普攻、防御同样被拒
         assertThat(engine.addBuffForTest(PLAYER_A, 250, MONSTER_ID)).isTrue();
-        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 9999))).isEqualTo(STUN_RESTRICTION);
-        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_ATTACK, MONSTER_ID))).isEqualTo(STUN_RESTRICTION);
-        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_DEFEND))).isEqualTo(STUN_RESTRICTION);
+        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_SKILL, MONSTER_ID, 9999))).isEqualTo(CANNOT_CAST);
+        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_ATTACK, MONSTER_ID))).isEqualTo(CANNOT_CAST);
+        assertThat(engine.validateAction(PLAYER_A, action(BATTLE_ACTION_DEFEND))).isEqualTo(CANNOT_CAST);
     }
 
     // 规格 §4.5：许可行缺失回 1002（与实时侧缺行回 1001 不同），格值为 0 也回 1002

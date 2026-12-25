@@ -38,13 +38,9 @@ public final class ClientPipeline {
     private ClientPipeline() {
     }
 
-    public static void install(ChannelPipeline pipeline, SessionRegistry registry, ClientDispatcher dispatcher) {
-        install(pipeline, registry, dispatcher, 0, null);
-    }
-
-    public static void install(ChannelPipeline pipeline, SessionRegistry registry, ClientDispatcher dispatcher,
-                               int maxConnections, com.game.common.net.SourcePrefixRateLimiter sourceRateLimiter) {
-        installHandler(pipeline, dispatcher, new ClientChannelHandler(registry, dispatcher, maxConnections, sourceRateLimiter));
+    /** 不限连接数、不限来源的流水线（单测用）。 */
+    static void install(ChannelPipeline pipeline, SessionRegistry registry, ClientDispatcher dispatcher) {
+        installHandler(pipeline, dispatcher, new ClientChannelHandler(registry, dispatcher));
     }
 
     public static void install(ChannelPipeline pipeline, SessionRegistry registry, ClientDispatcher dispatcher,

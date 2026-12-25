@@ -1,17 +1,16 @@
 package com.game.match.activity;
 
 import com.game.common.deadline.Deadline;
-import com.game.match.gather.GatherLauncher;
-import com.game.match.gather.GatherPlan;
-import com.game.match.gather.GatherResult;
+import com.game.match.global.DirectIntentKinds;
+import com.game.match.global.GlobalMatchService;
+import com.game.match.global.GlobalMatchStore;
+import com.game.match.global.pb.GlobalFormationRow;
 import com.game.match.id.MatchIds;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MatchMetrics.ActivityResult;
 import com.game.match.precheck.MemberPrecheck;
-import com.game.match.team.GroupTickets;
-import com.game.match.ticket.TicketStore;
-import com.game.match.ticket.TicketStore.GroupMember;
-import com.game.proto.BattleActivityContext;
+import com.game.match.precheck.OfflineHostedRules;
+import com.game.match.ranked.RankedTables;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.eBattleActivityKind;
 import com.game.proto.match.ActivityBattleReject;
@@ -26,199 +25,96 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 帮会活动开战（match-spec §7.1、§7.2；基线 {@code go/match/internal/logic/activitybattlelogic.go}）。Dubbo 提供方
- * （{@link MatchInternalServiceImpl}）与 dev 管理口走的是这同一个实现。步骤与基线逐条对应：
+ * 帮会活动、瑞兽与帮战的点名开战（match-spec §7.1、§7.2）。Dubbo 提供方（{@link MatchInternalServiceImpl}）与 dev 管理口走的是这同一个实现：
  * <ol>
- *   <li>参数校验（{@link ActivityRequestValidator}）→ {@code INVALID_ARGUMENT}；</li>
+ *   <li>参数校验 → {@code INVALID_ARGUMENT}；</li>
+ *   <li>同一请求号已有落库的意图 → 不再预检，内容不同 {@code INVALID_ARGUMENT}、已取消 {@code INTERNAL}、否则接着办并回同一局；</li>
  *   <li>逐成员只读预检（{@link MemberPrecheck}，名单顺序，第一个不满足的人即为结论）；</li>
- *   <li>发号（battle_id 要同步回给调用方登记，所以在这里发、不在管线里发）；发不出 → {@code INTERNAL}，绝不拿 0 顶替；</li>
- *   <li>原子建全员的 matched 票（PVE_TEAM、不入队、不写 team_id、每人一个新的 UUID）：有人已有票 → {@code MEMBER_NOT_READY} + 该成员，
- *       什么都没写；建票调用出错（结局不明）→ 独立预算回滚后 {@code INTERNAL}；</li>
- *   <li>调用方已放弃（请求预算用完）→ 回滚票据、{@code INTERNAL}：调用方拿不到 battle_id 会把这次开战判为失败，这时再开局等于把玩家拉进一场
- *       它以为没开的战斗；</li>
- *   <li>异步 gather（预发的号 + 活动上下文原样透传），同步回 {@code battle_id}。</li>
+ *   <li>一次事务占住全员并成局（{@code GlobalMatchService.reserveDirect}），异步推进开局，同步回 {@code battle_id}。</li>
  * </ol>
  *
  * <p><b>预检的翻译（活动入口的口径，与整队入口不同，别抄混）</b>：不在线 → {@code MEMBER_OFFLINE}；有战斗锁 → {@code MEMBER_IN_BATTLE}；
  * 没有可用位置 / 有在途票据 → {@code MEMBER_NOT_READY}；一切读失败——<b>含读战斗锁出错</b>——与预算用完 → {@code INTERNAL}、offender = 0。
- *
- * <p>发号租约无效（含已丢失）时第 3 步自然失败 → {@code INTERNAL}，此时还没有建票。gather 之后失败由管线全员删票、不回队列，这个 battle_id
- * 不会产生结果事件——调用方必须有过期兜底（§12.1 第 7 条）。
+ * {@code INTERNAL} 可能是「已经写了但没得到确认」：调用方凭同一请求号再问。成局之后开不成的由匹配发取消结果，调用方仍须有过期兜底（§12.1 第 7 条）。
  *
  * <p>阻塞（在 {@code match-worker} 或管理口的 Tomcat 线程上调）；业务拒绝都在应答的 {@code reject} 里，永不抛依赖异常。线程安全，无可变状态。
  */
 public final class ActivityBattleService {
 
     private static final Logger log = LoggerFactory.getLogger(ActivityBattleService.class);
-    private static final String WHAT = "活动开战";
 
     private final MemberPrecheck precheck;
-    private final GroupTickets groupTickets;
-    private final GatherLauncher gather;
+    private final GlobalMatchService global;
     private final MatchIds ids;
     private final MatchMetrics metrics;
-    private final Supplier<String> ticketIds;
-    private final java.util.function.LongSupplier clockMs;
-    private com.game.match.global.GlobalMatchService global;
-    private com.game.match.ranked.RankedTables rankedTables;
-    public ActivityBattleService withGlobal(com.game.match.global.GlobalMatchService global){this.global=global;return this;}
-    public ActivityBattleService withRankedTables(com.game.match.ranked.RankedTables rankedTables){this.rankedTables=rankedTables;return this;}
+    private RankedTables rankedTables;
+    private boolean offlineHostedPvp;
+    public ActivityBattleService withRankedTables(RankedTables rankedTables){this.rankedTables=rankedTables;return this;}
+    public ActivityBattleService withOfflineHostedPvp(boolean enabled){this.offlineHostedPvp=enabled;return this;}
 
-    public ActivityBattleService(MemberPrecheck precheck, TicketStore tickets, GatherLauncher gather, MatchIds ids, MatchMetrics metrics) {
-        this(precheck, tickets, gather, ids, metrics, () -> UUID.randomUUID().toString(), System::currentTimeMillis);
-    }
-
-    /** @param ticketIds 票号来源（生产是随机 UUID；测试可注入确定的值） */
-    ActivityBattleService(MemberPrecheck precheck, TicketStore tickets, GatherLauncher gather, MatchIds ids, MatchMetrics metrics,
-                          Supplier<String> ticketIds) {
-        this(precheck, tickets, gather, ids, metrics, ticketIds, System::currentTimeMillis);
-    }
-
-    ActivityBattleService(MemberPrecheck precheck, TicketStore tickets, GatherLauncher gather, MatchIds ids, MatchMetrics metrics,
-                          Supplier<String> ticketIds, java.util.function.LongSupplier clockMs) {
+    public ActivityBattleService(MemberPrecheck precheck, GlobalMatchService global, MatchIds ids, MatchMetrics metrics) {
         this.precheck = Objects.requireNonNull(precheck, "precheck");
-        this.groupTickets = new GroupTickets(Objects.requireNonNull(tickets, "tickets"));
-        this.gather = Objects.requireNonNull(gather, "gather");
+        this.global = Objects.requireNonNull(global, "global");
         this.ids = Objects.requireNonNull(ids, "ids");
         this.metrics = Objects.requireNonNull(metrics, "metrics");
-        this.ticketIds = Objects.requireNonNull(ticketIds, "ticketIds");
-        this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
     }
 
     /**
      * 开一场活动战斗。
      *
-     * @param d 本次请求的截止（调用方的剩余预算；到点即视为调用方已放弃）
-     * @return {@code reject = NONE} 时 {@code battle_id ≠ 0}、票据已建、gather 已异步启动
+     * @param deadline 预检的截止（调用方的剩余预算）
+     * @return {@code reject = NONE} 时 {@code battle_id ≠ 0}、成局已落库、开局在后台推进
      */
-    public StartActivityBattleResponse start(StartActivityBattleRequest request, Deadline d) {
-        if(global!=null)return startGlobal(request,d);
-        int kind = request.getActivityContext().getKindValue(); // 没有上下文时是 0（NONE）
-        List<Long> members = request.getMemberPlayerIdsList();
-        int configId = request.getBattleConfigId();
-        BattleActivityContext context = request.getActivityContext();
-
-        // 1. 参数校验
-        String invalid = ActivityRequestValidator.invalidReason(request);
-        if (invalid != null) {
-            log.error("[match] 活动开战参数非法：{} config={} members={} ctx=[{}]", invalid, Integer.toUnsignedString(configId), describe(members),
-                    describe(request));
-            return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0);
+    public StartActivityBattleResponse start(StartActivityBattleRequest request,Deadline deadline) {
+        int kind=request.getActivityContext().getKindValue(); // 没有上下文时是 0（NONE）
+        String invalid=ActivityRequestValidator.invalidReason(request);
+        if(invalid!=null){
+            log.warn("[match] invalid activity battle request: {} config={} members={}",invalid,Integer.toUnsignedString(request.getBattleConfigId()),
+                    request.getMemberPlayerIdsList().stream().map(Long::toUnsignedString).toList());
+            return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT,0);
         }
-        boolean isFestivalBeast = context.getKind() == com.game.proto.eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST;
-        if (isFestivalBeast) {
-            if (rankedTables != null && rankedTables.bossTrialKind(configId)
-                    != com.game.match.ranked.RankedTables.BOSS_TRIAL_KIND_FESTIVAL_BEAST) {
-                return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0);
-            }
-            var fb = context.getFestivalBeast();
-            long nowMs = clockMs.getAsLong();
-            if (Long.compareUnsigned(nowMs, fb.getEffectiveStartAtMs()) < 0
-                    || Long.compareUnsigned(nowMs, fb.getEffectiveEndAtMs()) >= 0) {
-                return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_OUTSIDE_WINDOW, 0);
-            }
-        }
-
-        // 2. 逐成员只读预检
-        MemberPrecheck.Result checked = precheck.check(members, d);
-        if (!checked.passed()) {
-            return rejectedPrecheck(kind,checked);
-        }
-
-        // 3. 发号
-        OptionalLong issued = ids.nextBattleId();
-        if (issued.isEmpty()) {
-            log.error("[match] 活动开战 battle_id 发号失败（发号租约无效或时钟回拨） members={} ctx=[{}]", describe(members), describe(request));
-            return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0);
-        }
-        long battleId = issued.getAsLong();
-
-        // 4. 原子建全员的 matched 票
-        Map<Long, String> tickets = new LinkedHashMap<>();
-        List<GroupMember> group = new ArrayList<>(members.size());
-        for (long playerId : members) {
-            String ticketId = ticketIds.get();
-            tickets.put(playerId, ticketId);
-            group.add(new GroupMember(playerId, ticketId, checked.zones().getOrDefault(playerId, 0)));
-        }
-        GroupTickets.Outcome created = groupTickets.create(configId, 0, group, d, WHAT);
-        if (created instanceof GroupTickets.Outcome.Conflict conflict) {
-            return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY, conflict.playerId());
-        }
-        if (!(created instanceof GroupTickets.Outcome.Created)) {
-            return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0);
-        }
-
-        // 5. 调用方已放弃就不再开局
-        if (d.expired()) {
-            log.error("[match] 活动开战前调用方已放弃，回滚票据 battle={} members={}", Long.toUnsignedString(battleId), describe(members));
-            groupTickets.rollback(group, WHAT);
-            return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0);
-        }
-
-        // 6. 异步 gather（回调在 gather 的线程上：只计数与记日志）
-        CompletableFuture<GatherResult> launched;
-        try {
-            launched = gather.launch(GatherPlan.activity(configId, members, tickets, battleId, context));
-        } catch (RuntimeException e) {
-            log.error("[match] 活动开战没能交给开局管线，回滚票据 battle={} members={}", Long.toUnsignedString(battleId), describe(members), e);
-            groupTickets.rollback(group, WHAT);
-            return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0);
-        }
-        launched.whenComplete((result, error) -> {
-            boolean ok = error == null && result != null && result.ok();
-            metrics.activityBattle(kind, ok ? ActivityResult.GATHER_OK : ActivityResult.GATHER_FAILED);
-            if (!ok) {
-                log.error("[match] 活动开战的 gather 失败（票据已由管线删除；这个 battle_id 不会有结果事件） battle={} outcome={}",
-                        Long.toUnsignedString(battleId), result == null ? "error" : result.outcome().label(), error);
-            }
-        });
-
-        // 7. 同步回 battle_id
-        long admittedAtMs = isFestivalBeast ? clockMs.getAsLong() : 0L;
-        log.info("[match] 活动开战已受理 battle={} config={} members={} zones={} ctx=[{}]", Long.toUnsignedString(battleId),
-                Integer.toUnsignedString(configId), describe(members), checked.zones().values(), describe(request));
-        metrics.activityBattle(kind, ActivityResult.STARTED);
-        return StartActivityBattleResponse.newBuilder().setBattleId(battleId).setAdmittedAtMs(admittedAtMs).build();
-    }
-
-    private StartActivityBattleResponse startGlobal(StartActivityBattleRequest request,Deadline deadline) {
-        int kind=request.getActivityContext().getKindValue();
-        if(ActivityRequestValidator.invalidReason(request)!=null)return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT,0);
-        if(request.getActivityContext().getKind()==com.game.proto.eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST){
-            return startGlobalFestivalBeast(request,kind,deadline);
-        }
+        if(request.getActivityContext().getKind()==eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST)return startFestivalBeast(request,kind,deadline);
         if(request.getRequestId()==0||request.getActivityContext().getLaunchRequestId()!=request.getRequestId())
             return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT,0);
         try{
-            var key=com.game.match.global.pb.GlobalDirectIntentRow.newBuilder().setKind(2).setOwnerId(request.getActivityContext().getGuildId()).setRequestLow(request.getRequestId()).build();
+            var key=com.game.match.global.pb.GlobalDirectIntentRow.newBuilder().setKind(DirectIntentKinds.GUILD_ACTIVITY).setOwnerId(request.getActivityContext().getGuildId()).setRequestLow(request.getRequestId()).build();
             var old=global.store().direct(key);
             if(old!=null){if(old.getCancelled())return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL,0);
                 if(!old.getPayload().equals(request.toByteString()))return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT,0);
-                var f=old.getBattleId()!=0?global.store().formation(old.getBattleId()):global.reserveDirect(key,request.toByteString(),com.game.proto.match.MatchMode.MATCH_MODE_PVE_TEAM_VALUE,request.getBattleConfigId(),request.getMemberPlayerIdsList(),Map.of(),0,request.getActivityContext());global.launchCommitted(f);return globalReply(f);}
-            var checked=precheck.check(request.getMemberPlayerIdsList(),deadline);
+                return started(kind,old.getBattleId()!=0?global.store().formation(old.getBattleId()):reserve(key,request,MatchMode.MATCH_MODE_PVE_TEAM));}
+            int bossTrialKind = rankedTables == null ? 0 : rankedTables.bossTrialKind(request.getBattleConfigId());
+            boolean allowHosted = OfflineHostedRules.allowed(MatchMode.MATCH_MODE_PVE_TEAM, bossTrialKind, offlineHostedPvp);
+            var checked = precheck.check(request.getMemberPlayerIdsList(), deadline, request.getMemberPlayerIds(0), allowHosted);
             if(!checked.passed())return rejectedPrecheck(kind,checked);
-            var f=global.reserveDirect(key,request.toByteString(),com.game.proto.match.MatchMode.MATCH_MODE_PVE_TEAM_VALUE,request.getBattleConfigId(),request.getMemberPlayerIdsList(),Map.of(),0,request.getActivityContext());
-            global.launchCommitted(f);return globalReply(f);
-        }catch(RuntimeException e){log.warn("活动原意图提交结果尚未确认",e);return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL,0);}
+            return started(kind,reserve(key,request,MatchMode.MATCH_MODE_PVE_TEAM));
+        }catch(RuntimeException e){log.warn("[match] activity battle intent not confirmed",e);return rejected(kind,ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL,0);}
+    }
+    private GlobalFormationRow reserve(com.game.match.global.pb.GlobalDirectIntentRow key,StartActivityBattleRequest request,MatchMode mode) {
+        return global.reserveDirect(key,request.toByteString(),mode.getNumber(),request.getBattleConfigId(),request.getMemberPlayerIdsList(),Map.of(),0,request.getActivityContext());
+    }
+    /** 成局已落库：推进开局、计一次受理、回原局。 */
+    private StartActivityBattleResponse started(int kind,GlobalFormationRow formation) {
+        if(formation==null||formation.getBattleId()==0||formation.getState()<1||formation.getState()>5)
+            throw new IllegalStateException("the activity formation is missing or in an unknown state");
+        global.launchCommitted(formation);
+        metrics.activityBattle(kind,ActivityResult.STARTED);
+        return StartActivityBattleResponse.newBuilder().setBattleId(formation.getBattleId()).setFormationState(formation.getState())
+                .setAdmittedAtMs(formation.getCreatedMs()).build();
     }
 
-    private StartActivityBattleResponse startGlobalFestivalBeast(StartActivityBattleRequest request, int kind, Deadline deadline) {
+    private StartActivityBattleResponse startFestivalBeast(StartActivityBattleRequest request, int kind, Deadline deadline) {
         if (rankedTables != null && rankedTables.bossTrialKind(request.getBattleConfigId())
-                != com.game.match.ranked.RankedTables.BOSS_TRIAL_KIND_FESTIVAL_BEAST) {
+                != RankedTables.BOSS_TRIAL_KIND_FESTIVAL_BEAST) {
             return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0);
         }
         try {
             long playerId = request.getMemberPlayerIds(0);
             var key = com.game.match.global.pb.GlobalDirectIntentRow.newBuilder()
-                    .setKind(5)
+                    .setKind(DirectIntentKinds.FESTIVAL_BEAST)
                     .setOwnerId(playerId)
                     .setRequestHigh(request.getRequestHigh())
                     .setRequestLow(request.getRequestLow())
@@ -229,49 +125,26 @@ public final class ActivityBattleService {
                 if (!old.getPayload().equals(request.toByteString())) {
                     return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0);
                 }
-                var f = old.getBattleId() != 0
-                        ? global.store().formation(old.getBattleId())
-                        : global.reserveDirect(key, request.toByteString(),
-                        com.game.proto.match.MatchMode.MATCH_MODE_PVE_SOLO_VALUE,
-                        request.getBattleConfigId(), request.getMemberPlayerIdsList(),
-                        Map.of(), 0, request.getActivityContext());
-                global.launchCommitted(f);
-                return globalReply(f);
+                return started(kind, old.getBattleId() != 0 ? global.store().formation(old.getBattleId()) : reserve(key, request, MatchMode.MATCH_MODE_PVE_SOLO));
             }
             var checked = precheck.check(request.getMemberPlayerIdsList(), deadline);
             if (!checked.passed()) return rejectedPrecheck(kind, checked);
-            var f = global.reserveDirect(key, request.toByteString(),
-                    com.game.proto.match.MatchMode.MATCH_MODE_PVE_SOLO_VALUE,
-                    request.getBattleConfigId(), request.getMemberPlayerIdsList(),
-                    Map.of(), 0, request.getActivityContext());
-            global.launchCommitted(f);
-            return globalReply(f);
-        } catch (com.game.match.global.GlobalMatchStore.OutsideActivityWindowException outside) {
+            return started(kind, reserve(key, request, MatchMode.MATCH_MODE_PVE_SOLO));
+        } catch (GlobalMatchStore.OutsideActivityWindowException outside) {
             return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_OUTSIDE_WINDOW, 0);
         } catch (RuntimeException e) {
-            log.warn("瑞兽迎春原意图提交结果尚未确认", e);
+            log.warn("[match] festival beast battle intent not confirmed", e);
             return rejected(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0);
         }
     }
 
-    private static StartActivityBattleResponse globalReply(com.game.match.global.pb.GlobalFormationRow formation) {
-        if(formation==null||formation.getBattleId()==0||formation.getState()<1||formation.getState()>5)
-            throw new IllegalStateException("活动成局原件或状态缺失");
-        return StartActivityBattleResponse.newBuilder()
-                .setBattleId(formation.getBattleId())
-                .setFormationState(formation.getState())
-                .setAdmittedAtMs(formation.getCreatedMs())
-                .build();
-    }
-
     public com.game.proto.match.CancelActivityBattleResponse cancel(com.game.proto.match.CancelActivityBattleRequest request,Deadline d) {
-        if(global==null)throw new IllegalStateException("活动取消需要SQL权威；旧内存模式不能证明迟到请求已被阻止");
         if(d.expired()||Thread.currentThread().isInterrupted())throw new IllegalStateException("活动取消预算结束");
         var original=request.getOriginal();
         if(!request.hasOriginal()||original.getRequestId()==0||original.getActivityContext().getLaunchRequestId()!=original.getRequestId()
             ||ActivityRequestValidator.invalidReason(original)!=null)
             throw new IllegalArgumentException("活动取消缺少完整有效原请求");
-        var key=com.game.match.global.pb.GlobalDirectIntentRow.newBuilder().setKind(2)
+        var key=com.game.match.global.pb.GlobalDirectIntentRow.newBuilder().setKind(DirectIntentKinds.GUILD_ACTIVITY)
             .setOwnerId(original.getActivityContext().getGuildId()).setRequestLow(original.getRequestId()).build();
         var decision=global.store().cancelActivity(key,original.toByteString());
         var response=com.game.proto.match.CancelActivityBattleResponse.newBuilder().setBattleId(decision.getBattleId())
@@ -293,9 +166,6 @@ public final class ActivityBattleService {
         };
     }
 
-    /**
-     * 请求没能执行（工作池满 / 排队超预算 / 处理中出了未分类的异常）时的应答：{@code INTERNAL}、offender = 0，计入同步出口的 internal。
-     */
     /** 帮会全天帮战 V2 零匹配池直打开局（支持真人 PVP 与守旗阵 AI 托管，目标刚入战时带回 offender_battle_id 供一键观战）。 */
     public StartGuildWarBattleResponse startGuildWar(StartGuildWarBattleRequest request, Deadline d) {
         int kind = eBattleActivityKind.BATTLE_ACTIVITY_KIND_GUILD_WAR_VALUE;
@@ -308,102 +178,56 @@ public final class ActivityBattleService {
         if (mode != MatchMode.MATCH_MODE_GUILD_WAR_PVP && mode != MatchMode.MATCH_MODE_GUILD_WAR_SIEGE) {
             return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
         }
-        List<Long> attackers = request.getAttackerPlayerIdsList();
-        List<Long> defenders = request.getDefenderPlayerIdsList();
+        String invalid = invalidGuildWar(request, mode);
+        if (invalid != null) {
+            log.warn("[match] invalid guild war battle request: {} config={} mode={}", invalid,
+                    Integer.toUnsignedString(request.getBattleConfigId()), mode);
+            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
+        }
         List<BattlePlayerSnapshot> aiDefenders = request.getAiDefenderSnapshotsList();
-        if (attackers.isEmpty() || attackers.size() > 5) {
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
-        }
-        if (mode == MatchMode.MATCH_MODE_GUILD_WAR_PVP && (defenders.isEmpty() || defenders.size() > 5)) {
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
-        }
-        if (mode == MatchMode.MATCH_MODE_GUILD_WAR_SIEGE && (aiDefenders.isEmpty() || aiDefenders.size() > 5)) {
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
-        }
-
-        List<Long> humans = new ArrayList<>(attackers.size() + defenders.size());
+        List<Long> humans = new ArrayList<>(request.getAttackerPlayerIdsList());
+        humans.addAll(request.getDefenderPlayerIdsList());
         Map<Long, Integer> memberTeams = new LinkedHashMap<>();
-        for (long pid : attackers) {
-            if (pid == 0L || memberTeams.put(pid, 0) != null) {
-                return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
-            }
-            humans.add(pid);
-        }
-        for (long pid : defenders) {
-            if (pid == 0L || memberTeams.put(pid, 1) != null) {
-                return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT, 0L, 0L);
-            }
-            humans.add(pid);
-        }
-
-        if (global != null) {
-            return startGlobalGuildWar(request, kind, mode, humans, memberTeams, aiDefenders, d);
-        }
-
-        MemberPrecheck.Result checked = precheck.check(humans, d);
-        if (!checked.passed()) {
-            return switch (checked.reason()) {
-                case OFFLINE -> rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE, checked.offender(), 0L);
-                case IN_BATTLE -> rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE,
-                        checked.offender(), checked.offenderBattleId());
-                case NO_LOCATION, TICKET_IN_FLIGHT -> rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY,
-                        checked.offender(), 0L);
-                default -> rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-            };
-        }
-
-        OptionalLong issued = ids.nextBattleId();
-        if (issued.isEmpty()) {
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-        }
-        long battleId = issued.getAsLong();
-
-        Map<Long, String> tickets = new LinkedHashMap<>();
-        List<GroupMember> group = new ArrayList<>(humans.size());
-        for (long pid : humans) {
-            String ticketId = ticketIds.get();
-            tickets.put(pid, ticketId);
-            group.add(new GroupMember(pid, ticketId, checked.zones().getOrDefault(pid, 0)));
-        }
-        int configId = request.getBattleConfigId();
-        GroupTickets.Outcome created = groupTickets.create(configId, 0, group, d, "帮战直打");
-        if (created instanceof GroupTickets.Outcome.Conflict conflict) {
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY, conflict.playerId(), 0L);
-        }
-        if (!(created instanceof GroupTickets.Outcome.Created)) {
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-        }
-        if (d.expired()) {
-            groupTickets.rollback(group, "帮战直打");
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-        }
-
-        GatherPlan plan = GatherPlan.guildWar(mode, configId, humans, memberTeams, tickets, battleId,
-                request.getActivityContext(), aiDefenders);
-        CompletableFuture<GatherResult> launched;
-        try {
-            launched = gather.launch(plan);
-        } catch (RuntimeException e) {
-            log.error("[match] 帮战直打交给开局管线失败，回滚票据 battle={}", Long.toUnsignedString(battleId), e);
-            groupTickets.rollback(group, "帮战直打");
-            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-        }
-        launched.whenComplete((result, error) -> {
-            boolean ok = error == null && result != null && result.ok();
-            metrics.activityBattle(kind, ok ? ActivityResult.GATHER_OK : ActivityResult.GATHER_FAILED);
-            if (!ok) {
-                log.error("[match] 帮战直打 gather 失败 battle={} outcome={}", Long.toUnsignedString(battleId),
-                        result == null ? "error" : result.outcome().label(), error);
-            }
-        });
-        metrics.activityBattle(kind, ActivityResult.STARTED);
-        return StartGuildWarBattleResponse.newBuilder().setBattleId(battleId).build();
+        request.getAttackerPlayerIdsList().forEach(pid -> memberTeams.put(pid, 0));
+        request.getDefenderPlayerIdsList().forEach(pid -> memberTeams.put(pid, 1));
+        return reserveGuildWar(request, kind, mode, humans, memberTeams, aiDefenders, d);
     }
 
-    /** 生产全球 SQL 权威模式下的帮战直打入口（kind=6，保留攻守阵营与守旗阵 AI 守卫快照）。 */
-    private StartGuildWarBattleResponse startGlobalGuildWar(StartGuildWarBattleRequest request, int kind, MatchMode mode,
-                                                            List<Long> humans, Map<Long, Integer> memberTeams,
-                                                            List<BattlePlayerSnapshot> aiDefenders, Deadline d) {
+    /** 约战两边都是真人；攻旗局只有进攻方是真人，守旗快照可以没有（守方由副本模板出镇守使怪物）。回 null 表示合法。 */
+    private static String invalidGuildWar(StartGuildWarBattleRequest request, MatchMode mode) {
+        if (request.getActivityContext().getGuildWar().getAttackerGuildId() == 0) {
+            return "attacker_guild_id is 0";
+        }
+        if (request.getAttackerPlayerIdsCount() < 1 || request.getAttackerPlayerIdsCount() > 5) {
+            return "attacker count out of range";
+        }
+        int defenders = request.getDefenderPlayerIdsCount();
+        int guards = request.getAiDefenderSnapshotsCount();
+        if (mode == MatchMode.MATCH_MODE_GUILD_WAR_PVP) {
+            if (defenders < 1 || defenders > 5) {
+                return "defender count out of range for live pvp";
+            }
+            if (guards != 0) {
+                return "live pvp must not carry ai_defender_snapshots";
+            }
+        } else if (defenders != 0) {
+            return "siege mode must not carry human defender_player_ids";
+        } else if (guards > 5) {
+            return "siege mode allows at most 5 ai_defender_snapshots";
+        }
+        List<Long> everyone = new ArrayList<>(request.getAttackerPlayerIdsList());
+        everyone.addAll(request.getDefenderPlayerIdsList());
+        request.getAiDefenderSnapshotsList().forEach(guard -> everyone.add(guard.getPlayerId()));
+        if (everyone.contains(0L) || everyone.stream().distinct().count() != everyone.size()) {
+            return "player id is 0 or duplicated";
+        }
+        return null;
+    }
+
+    /** 同一场帮战只开一局；攻守阵营与守旗阵 AI 守卫快照随成局行冻结。 */
+    private StartGuildWarBattleResponse reserveGuildWar(StartGuildWarBattleRequest request, int kind, MatchMode mode,
+                                                        List<Long> humans, Map<Long, Integer> memberTeams,
+                                                        List<BattlePlayerSnapshot> aiDefenders, Deadline d) {
         long requestId = request.getRequestId();
         if (requestId == 0L) {
             OptionalLong issued = ids.nextBattleId();
@@ -413,13 +237,10 @@ public final class ActivityBattleService {
             requestId = issued.getAsLong();
         }
         long ownerGuildId = request.getActivityContext().getGuildWar().getAttackerGuildId();
-        if (ownerGuildId == 0L) {
-            ownerGuildId = humans.getFirst();
-        }
         com.google.protobuf.ByteString stablePayload = request.toBuilder().clearAuth().build().toByteString();
         try {
             var key = com.game.match.global.pb.GlobalDirectIntentRow.newBuilder()
-                    .setKind(6)
+                    .setKind(DirectIntentKinds.GUILD_WAR)
                     .setOwnerId(ownerGuildId)
                     .setRequestLow(requestId)
                     .build();
@@ -435,16 +256,11 @@ public final class ActivityBattleService {
                         ? global.store().formation(old.getBattleId())
                         : global.reserveDirectGuildWar(key, stablePayload, mode.getNumber(), request.getBattleConfigId(),
                                 humans, memberTeams, request.getActivityContext(), aiDefenders);
-                if (f == null || f.getBattleId() == 0L || f.getState() == 5) {
-                    return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-                }
-                global.launchCommitted(f);
-                return StartGuildWarBattleResponse.newBuilder()
-                        .setBattleId(f.getBattleId())
-                        .setFormationState(f.getState())
-                        .build();
+                return startedWar(kind, f);
             }
-            MemberPrecheck.Result checked = precheck.check(humans, d);
+            int bossTrialKind = rankedTables == null ? 0 : rankedTables.bossTrialKind(request.getBattleConfigId());
+            boolean allowHosted = OfflineHostedRules.allowed(mode, bossTrialKind, offlineHostedPvp);
+            MemberPrecheck.Result checked = precheck.check(humans, d, humans.getFirst(), allowHosted);
             if (!checked.passed()) {
                 return switch (checked.reason()) {
                     case OFFLINE -> rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE, checked.offender(), 0L);
@@ -457,19 +273,27 @@ public final class ActivityBattleService {
             }
             var f = global.reserveDirectGuildWar(key, stablePayload, mode.getNumber(), request.getBattleConfigId(),
                     humans, memberTeams, request.getActivityContext(), aiDefenders);
-            if (f == null || f.getBattleId() == 0L || f.getState() == 5) {
-                return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
-            }
-            global.launchCommitted(f);
-            metrics.activityBattle(kind, ActivityResult.STARTED);
-            return StartGuildWarBattleResponse.newBuilder()
-                    .setBattleId(f.getBattleId())
-                    .setFormationState(f.getState())
-                    .build();
+            return startedWar(kind, f);
         } catch (RuntimeException e) {
-            log.warn("[match] 全球帮战直打原意图提交结果尚未确认", e);
+            // 并发抢点落败：点名刚被别人抢进战斗的那位，客户端可以一键观战
+            if (com.game.common.player.MatchEntryAuthority.OccupiedException.in(e) != null) {
+                MemberPrecheck.Result now = precheck.check(humans, d);
+                if (!now.passed() && now.reason() == MemberPrecheck.Reason.IN_BATTLE) {
+                    return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE, now.offender(), now.offenderBattleId());
+                }
+            }
+            log.warn("[match] guild war battle intent not confirmed", e);
             return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
         }
+    }
+
+    private StartGuildWarBattleResponse startedWar(int kind, GlobalFormationRow formation) {
+        if (formation == null || formation.getBattleId() == 0L || formation.getState() == 5) {
+            return rejectedWar(kind, ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0L, 0L);
+        }
+        global.launchCommitted(formation);
+        metrics.activityBattle(kind, ActivityResult.STARTED);
+        return StartGuildWarBattleResponse.newBuilder().setBattleId(formation.getBattleId()).setFormationState(formation.getState()).build();
     }
 
     public StartGuildWarBattleResponse unavailableGuildWar(StartGuildWarBattleRequest request) {
@@ -492,6 +316,7 @@ public final class ActivityBattleService {
                 .build();
     }
 
+    /** 请求没能执行（工作池满 / 排队超预算 / 处理中出了未分类的异常）时的应答：{@code INTERNAL}、offender = 0，计入 internal。 */
     public StartActivityBattleResponse unavailable(StartActivityBattleRequest request) {
         return rejected(request.getActivityContext().getKindValue(), ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INTERNAL, 0);
     }
@@ -505,21 +330,5 @@ public final class ActivityBattleService {
             default -> ActivityResult.INTERNAL;
         });
         return StartActivityBattleResponse.newBuilder().setReject(reject).setOffenderPlayerId(offender).build();
-    }
-
-    private static String describe(List<Long> members) {
-        return members.stream().map(Long::toUnsignedString).toList().toString();
-    }
-
-    /** 活动上下文的单行日志形式。 */
-    private static String describe(StartActivityBattleRequest request) {
-        if (!request.hasActivityContext()) {
-            return "无";
-        }
-        BattleActivityContext context = request.getActivityContext();
-        return "kind=" + context.getKindValue() + " guild=" + Long.toUnsignedString(context.getGuildId())
-                + " activity=" + Integer.toUnsignedString(context.getActivityId()) + " period=" + Integer.toUnsignedString(context.getPeriodKey())
-                + " guild_period=" + Integer.toUnsignedString(context.getGuildPeriodKey())
-                + " initiator=" + Long.toUnsignedString(context.getInitiatorPlayerId());
     }
 }

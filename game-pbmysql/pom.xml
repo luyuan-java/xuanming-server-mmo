@@ -37,6 +37,12 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 只用于测试：手写建表脚本（SchemaScript）在 MySQL 兼容模式里真建一遍；版本由 Spring Boot BOM 管理 -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- 只用于测试：mmorpg 的表消息（friend / guild）用 mmorpg 自己的 proto/db/proto_option.proto 声明表选项，
              验证同号选项在「另一套扩展定义」下也能读出、建出与 Go 版相同的 DDL -->
         <dependency>

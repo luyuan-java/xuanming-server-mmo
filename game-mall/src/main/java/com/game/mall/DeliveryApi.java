@@ -10,12 +10,22 @@ public final class DeliveryApi {
         public Poll(int limit) { this(limit, ""); }
     }
 
+    /**
+     * 发放物二选一：物品（itemConfigId × itemCount）或货币（currencyType × currencyAmount），都已乘过购买数量，另一种全为 0。
+     * 货币种类 0 是银两，有没有货币发放看 currencyAmount 是否大于 0。
+     */
     public record Intent(String orderId, String buyerId, String buyerAccount, String buyerOwnerRevision,
                          long skuId, int quantity, int itemConfigId, int itemCount,
-                         String title, long amountMinor, String currency) {}
+                         String title, long amountMinor, String currency, int currencyType, long currencyAmount) {}
 
-    /** 页游标属于扫描包装，不进入原 Intent 或游戏合同摘要。 */
-    public record Entry(Intent intent, String cursor) {}
+    /**
+     * 页游标属于扫描包装，不进入原 Intent 或游戏合同摘要。
+     * paymentRevision 同理放包装里：订单绑定付款的最新修订号（有扣回待办时，见 ReversalEntry），没有为 0；
+     * 奇数 = 付款已被撤销，trade 不再发放，只记作废标记并回执 VOIDED。
+     */
+    public record Entry(Intent intent, String cursor, int paymentRevision) {
+        public Entry(Intent intent, String cursor) { this(intent, cursor, 0); }
+    }
 
     public record PollPage(List<Entry> entries) {}
 
@@ -33,8 +43,8 @@ public final class DeliveryApi {
 
     public record Receipt(String orderId, String tradeOrderId, String state, String proof) {}
 
-    // 发放物二选一：物品（itemConfigId × countPerUnit）或货币（currencyType × currencyAmount），都是每份数量；玩家看到的商品名由客户端按编号拼，title 只是后台备注名。
-    // shortcut: 货币类 SKU（commerce_sku_grant.currency_type/currency_amount）尚未从 mmorpg mall_game 移植，恒为 0；接货币商品时补列与发放。
+    // 发放物二选一：物品（itemConfigId × countPerUnit）或货币（currencyType × currencyAmount），都是每份数量，另一种全为 0。
+    // 玩家看到的商品名由客户端按这几个编号拼；title 只是后台备注名（渠道收银台的商品描述可用），trade 不往玩家下发。
     public record Sku(long skuId, String title, long priceMinor, String currency, long available,
         int itemConfigId, int countPerUnit, int currencyType, long currencyAmount) {}
 
@@ -45,6 +55,9 @@ public final class DeliveryApi {
 
     public record ReversalPage(List<ReversalEntry> entries) {}
 
-    /** 扣回回执（/internal/reversals/receipt，delivery 角色）：state 取 REVERSED / DELIVERED / MANUAL。 */
+    /**
+     * 扣回回执（/internal/reversals/receipt，delivery 角色）：state 取 REVERSED（已不持有）/ DELIVERED（持有）/
+     * REFUND_PENDING（撤销被撤回而 trade 判定不再补发，退款）/ MANUAL（扣不回，人工）。
+     */
     public record ReversalReceipt(String orderId, int revision, String tradeOrderId, String state, String proof) {}
 }

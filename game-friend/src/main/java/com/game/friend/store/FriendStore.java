@@ -40,6 +40,14 @@ public interface FriendStore {
 
     record RejectOutcome(RejectResult result, long fromPlayerId, boolean changed) { }
 
+    /**
+     * 拉黑的结果与它在同一事务里对被拉黑方可见状态的实际效果（都为 false = 对方的任何列表都没变）。
+     *
+     * @param edgeRemoved         真的删掉了好友边（对方的好友列表变了）
+     * @param sentRequestRejected 我发给对方的待处理申请真的被置为已拒绝（对方的收件箱少了一条）
+     */
+    record BlockOutcome(BlockResult result, boolean edgeRemoved, boolean sentRequestRejected) { }
+
     /** 好友边（列表读）。 */
     record FriendEdge(long friendPlayerId, long sinceMs) {
     }
@@ -67,7 +75,7 @@ public interface FriendStore {
     RemoveResult remove(long me, long target, Deadline deadline);
 
     /** 拉黑：写黑名单（幂等）、双向删边并减计数、两个方向的待处理置已拒绝。 */
-    BlockResult block(long me, long target, Deadline deadline);
+    BlockOutcome block(long me, long target, Deadline deadline);
 
     /** 解除拉黑（单条 DELETE，幂等，不恢复好友）。 */
     void unblock(long me, long target, Deadline deadline);
@@ -81,58 +89,22 @@ public interface FriendStore {
     /** 我拉黑的人（至多 {@code limit} 条，直读、不缓存）。 */
     List<BlockEdge> blocks(long me, int limit, Deadline deadline);
 
-    /** 批量社交关系校验结论（供天墉生死状校验双向拉黑与全员互为好友）。 */
+    /** 批量社交关系校验结论（天墉生死状与好友赠礼用）。 */
     record SocialRelationSummary(boolean hasAnyBlock, boolean allAreFriends) {
     }
 
     /**
-     * 批量检查两队跨队成员是否存在任意单向/双向拉黑，以及跨队成员是否两两均为好友。
-     * 缺省基于权威 {@link #blocks} 与 {@link #friends} 读组合实现；存储层可按需覆写批量 SQL 优化。
+     * 两组角色之间是否存在任意方向的拉黑、是否两两互为好友（两个方向的边都在）。按完整主键逐对点查，读到拉黑立即返回；各组去重后再配对。
+     * 编号非 0、两组不重叠、每组人数上限由上层挡住。
+     *
+     * @param minFriendDurationMs 大于 0 时要求双方的好友时长都已满这么久
      */
-    default SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, int listLimit, Deadline deadline) {
-        return batchCheckSocialRelations(sideA, sideB, listLimit, 0L, System.currentTimeMillis(), deadline);
-    }
+    SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, long minFriendDurationMs, Deadline deadline);
 
-    default SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, int listLimit,
-                                                            long minFriendDurationMs, long nowMs, Deadline deadline) {
-        if (sideA == null || sideB == null || sideA.isEmpty() || sideB.isEmpty()) {
-            return new SocialRelationSummary(false, false);
-        }
-        int cap = Math.max(1, listLimit);
-        java.util.Set<Long> bSet = new java.util.HashSet<>(sideB);
-        java.util.Set<Long> aSet = new java.util.HashSet<>(sideA);
-        for (long a : sideA) {
-            for (BlockEdge blk : blocks(a, cap, deadline)) {
-                if (bSet.contains(blk.blockedPlayerId())) {
-                    return new SocialRelationSummary(true, false);
-                }
-            }
-        }
-        for (long b : sideB) {
-            for (BlockEdge blk : blocks(b, cap, deadline)) {
-                if (aSet.contains(blk.blockedPlayerId())) {
-                    return new SocialRelationSummary(true, false);
-                }
-            }
-        }
-        boolean allFriends = true;
-        for (long a : sideA) {
-            java.util.Map<Long, Long> myFriends = new java.util.HashMap<>();
-            for (FriendEdge edge : friends(a, cap, deadline)) {
-                myFriends.put(edge.friendPlayerId(), edge.sinceMs());
-            }
-            for (long b : sideB) {
-                Long sinceMs = myFriends.get(b);
-                if (sinceMs == null || (minFriendDurationMs > 0L
-                        && (sinceMs <= 0L || nowMs < sinceMs || (nowMs - sinceMs) < minFriendDurationMs))) {
-                    allFriends = false;
-                    break;
-                }
-            }
-            if (!allFriends) {
-                break;
-            }
-        }
-        return new SocialRelationSummary(false, allFriends);
-    }
+    /**
+     * 删角之后的收尾清理：一个事务清一批。只在系统实例上调用，角色行还在就抛异常、一行不动。
+     *
+     * @return {@code true} 已经没有剩；{@code false} 这一批已提交、还有剩，接着调
+     */
+    boolean purgeRemovedRole(long playerId, Deadline deadline);
 }

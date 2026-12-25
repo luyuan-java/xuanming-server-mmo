@@ -1,6 +1,7 @@
 package com.game.guild.store;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildNames;
 import com.game.guild.rules.GuildReject;
@@ -12,12 +13,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -88,20 +90,12 @@ public final class JdbcGuildStore implements GuildStore {
     static final String INSERT_NAME_HOLD =
             "INSERT INTO guild_name_hold (hold_id, name_norm, guild_id, held_until_ms) VALUES (?, ?, ?, ?)";
     private static final SecureRandom HOLD_ID_RANDOM = new SecureRandom();
-    /** G8：归属区的非锁定读（authoritativeZoneID / readOperatorRole）。 */
+    /** G8：归属区的非锁定读（readOperatorRole）。 */
     static final String SELECT_GUILD_ZONE = "SELECT zone_id FROM guild WHERE guild_id = ?";
     /** G9：loadGuild 的帮会行。 */
     static final String SELECT_GUILD = "SELECT guild_id, name, leader_id, level, COALESCE(announcement, ''), create_time_ms,"
             + " max_members, zone_id, score, funds, emblem_skin_id, unlocked_emblem_bits FROM guild WHERE guild_id = ?";
-    /** G10：排行重建的全表普通读。 */
-    static final String SELECT_ALL_SCORES = "SELECT guild_id, zone_id, score FROM guild";
-    /** G10 的单帮版（Java 增项）。 */
-    static final String SELECT_GUILD_SCORE = "SELECT guild_id, zone_id, score FROM guild WHERE guild_id = ?";
-    /** G12：写分事务锁帮会行并取当前版本号。 */
-    static final String LOCK_GUILD_SCORE = "SELECT zone_id, score_version FROM guild WHERE guild_id = ? FOR UPDATE";
-    /** G13：写分同事务推进 score_version。 */
-    static final String UPDATE_GUILD_SCORE = "UPDATE guild SET score = ?, score_version = ? WHERE guild_id = ?";
-    /** G14：带版本号的权威积分全表普通读。 */
+    /** G10：排行重建的全表普通读；按批复核时后面接 {@code WHERE guild_id IN (…)}。 */
     static final String SELECT_ALL_VERSIONED_SCORES = "SELECT guild_id, zone_id, score, score_version FROM guild";
     /** M12：帮主注销自动让位候选排序（职位最高→累计帮贡最多→入帮最早→player_id 最小）。 */
     static final String SELECT_SUCCESSOR_MEMBER =
@@ -193,11 +187,22 @@ public final class JdbcGuildStore implements GuildStore {
             + " WHERE a.guild_id = ? AND a.expire_ms > ? AND m.player_id IS NULL"
             + " ORDER BY a.apply_ms ASC, a.player_id ASC LIMIT ?";
 
+    /** 注销收尾要清的本人各表，按表间锁序；欠他的帮战入账与帮徽退款随角色作废。每条都落在他自己那个分区。 */
+    private static final List<String> PURGE_PERSONAL_ROWS = List.of(
+            "DELETE FROM guild_player_op_seq WHERE player_id = ? LIMIT ?",
+            "DELETE FROM guild_daily_counter WHERE player_id = ? LIMIT ?",
+            "DELETE FROM guild_client_request WHERE player_id = ? LIMIT ?",
+            "DELETE FROM guild_war_garrison WHERE player_id = ? LIMIT ?",
+            "DELETE FROM guild_war_player_state WHERE player_id = ? LIMIT ?",
+            "DELETE FROM guild_war_credit_owed WHERE player_id = ? LIMIT ?",
+            "DELETE FROM guild_emblem_refund_owed WHERE player_id = ? LIMIT ?");
+
     private final GuildTx tx;
     private final GuildTxHooks hooks;
     @FunctionalInterface interface RoleMembershipGuard { boolean lockAvailable(GuildJdbc sql, long player) throws SQLException; }
     private final RoleMembershipGuard roleMembershipGuard;
     private volatile com.game.guild.war.GuildWarStore.RoleFence targetFence = com.game.guild.war.GuildWarStore.RoleFence.OPEN;
+    private volatile Supplier<MergedZoneResolver> mergedZones = () -> MergedZoneResolver.of(Map.of());
 
     /**
      * @param tx    事务基座（连接、语句超时上限、指标钩子都在它里面）
@@ -218,8 +223,15 @@ public final class JdbcGuildStore implements GuildStore {
         return this;
     }
 
+    /** 装配不停服合服的映射：申请与审批按最终区比较，被合区与保留区的玩家互相能入帮。 */
+    public JdbcGuildStore withMergedZones(Supplier<MergedZoneResolver> mergedZones) {
+        this.mergedZones = Objects.requireNonNull(mergedZones, "mergedZones");
+        return this;
+    }
+
     @Override public JdbcGuildStore forActor(com.game.api.proto.SessionContext actor) {
-        return new JdbcGuildStore(tx.forActor(actor), hooks, roleMembershipGuard).withTargetFence(targetFence);
+        return new JdbcGuildStore(tx.forActor(actor), hooks, roleMembershipGuard).withTargetFence(targetFence)
+                .withMergedZones(mergedZones);
     }
 
     // ================================================================ 建帮
@@ -396,7 +408,7 @@ public final class JdbcGuildStore implements GuildStore {
             }
             // leader_id 与 role=3 是同一事实的两份存储：对不上不猜哪份对，直接拒写（fail-closed）
             if (guild.leaderId() != actorId) {
-                log.error("帮会 {} 转让: leader_id={} 与 role=3 的操作者 {} 不一致，拒写", id(guildId), id(guild.leaderId()),
+                log.error("[guild] transfer of guild {} refused: leader_id={} differs from the operator with role 3 {}", id(guildId), id(guild.leaderId()),
                         id(actorId));
                 return TxOutcome.reject(GuildReject.LEADER_MISMATCH);
             }
@@ -478,7 +490,7 @@ public final class JdbcGuildStore implements GuildStore {
             if (guild == null) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
             }
-            if (requiredZone != 0 && guild.zoneId() != requiredZone) {
+            if (requiredZone != 0 && !mergedZones.get().sameFinalZone(guild.zoneId(), requiredZone)) {
                 return TxOutcome.reject(GuildReject.ZONE_MISMATCH);
             }
             lockPlayerState(t, playerId);
@@ -508,7 +520,7 @@ public final class JdbcGuildStore implements GuildStore {
             int inserted = t.update(INSERT_APPLICATION, guildId, playerId, nowMs, expireMs);
             if (inserted != 1) {
                 // 撞上活记录：有人绕过了 S(p) 的串行化（或状态行被手工删掉）。不猜、不吞：回忙错误整体回滚，原地重试会命中刷新分支
-                log.error("申请 ({},{}) 在玩家守卫下仍撞上活记录（rows affected {}），回 WRITE_CONFLICT", id(guildId),
+                log.error("[guild] application ({},{}) hit a live row under the player guard (rows affected {}), answering WRITE_CONFLICT", id(guildId),
                         id(playerId), inserted);
                 return TxOutcome.reject(GuildReject.WRITE_CONFLICT);
             }
@@ -600,8 +612,8 @@ public final class JdbcGuildStore implements GuildStore {
                 return snapshot == null ? TxOutcome.reject(GuildReject.GUILD_GONE)
                         : TxOutcome.ok(new Reviewed(snapshot, false, actorId, applicantId));
             }
-            // zone 复核：合服回滚只改 guild.zone_id、不动申请表，批准残留的跨区申请就造出跨区成员
-            if (guild.zoneId() != applicantZone) {
+            // zone 复核：撤销合服之后两区重新分开，批准合并期间留下的申请就造出跨区成员
+            if (!mergedZones.get().sameFinalZone(guild.zoneId(), applicantZone)) {
                 t.update(DELETE_APPLICATION, guildId, applicantId);
                 return TxOutcome.commitThenReject(GuildReject.APPLICATION_NOT_FOUND);
             }
@@ -631,10 +643,9 @@ public final class JdbcGuildStore implements GuildStore {
     // ================================================================ 解散 / 公告
 
     @Override
-    public TxOutcome<Disbanded> disbandGuild(long guildId, long actorId, long nowMs, ZoneFence fence, Deadline deadline) {
+    public TxOutcome<Disbanded> disbandGuild(long guildId, long actorId, long nowMs, Deadline deadline) {
         requirePlayer(actorId, "解散者");
         requireNow(nowMs, "解散");
-        ZoneFence zoneFence = fence == null ? ZoneFence.OPEN : fence;
         // 事务外建状态行：这次读不加锁，只决定给谁建行；帮会不存在时读到空集，照常进事务拿 GUILD_GONE
         List<Long> preread = tx.read(deadline, db -> db.ids(SELECT_MEMBER_IDS, guildId));
         GuildReject ensure = ensurePlayerStateRows(GuildTxOp.DISBAND, nowMs, deadline, preread);
@@ -654,10 +665,6 @@ public final class JdbcGuildStore implements GuildStore {
                 return TxOutcome.reject(memberRoleOf(t, guildId, actorId) == null ? GuildReject.NOT_MEMBER
                         : GuildReject.RANK_TOO_LOW);
             }
-            // 事务内闸门：用行里的 zone_id（事务外那次查的是请求者归属区，有检查到使用的窗口）
-            if (fenceRejects(zoneFence, guild.zoneId(), guildId)) {
-                return TxOutcome.reject(GuildReject.ZONE_MERGING);
-            }
             List<Long> members = lockAllMembers(t, guildId);
             // 删成员行紧跟锁成员行、排在删申请之前（否则持着申请行去等 uk 上的 S next-key 会成环，guild_manage_repo.go:2236-2242）
             for (long member : members) {
@@ -670,9 +677,9 @@ public final class JdbcGuildStore implements GuildStore {
             }
             keys.addAll(applicationKeysOfPlayers(t, members));
             deleteApplicationRows(t, keys);
-            hooks.accelerateDonationDeadlines(t, guildId, members, nowMs);
+            hooks.accelerateDeadlinesOnDisband(t, guildId, members, nowMs);
             hooks.deleteGuildActivityProgress(t, guildId);
-            hooks.cleanupGuildWarOnDisband(t, guildId, nowMs);
+            long forfeitedFeudId = hooks.cleanupGuildWarOnDisband(t, guildId, nowMs);
             int deleted = t.update(DELETE_GUILD, guildId);
             if (deleted == 0) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
@@ -681,7 +688,7 @@ public final class JdbcGuildStore implements GuildStore {
                 throw new GuildStoreException(GuildStoreException.Kind.ROW_COUNT_MISMATCH,
                         "解散 " + id(guildId) + " 删掉了 " + deleted + " 行帮会");
             }
-            return TxOutcome.ok(new Disbanded(guildId, guild.zoneId(), actorId, members));
+            return TxOutcome.ok(new Disbanded(guildId, guild.zoneId(), actorId, members, forfeitedFeudId));
         });
     }
 
@@ -831,12 +838,6 @@ public final class JdbcGuildStore implements GuildStore {
     }
 
     @Override
-    public OptionalInt guildZoneId(long guildId, Deadline deadline) {
-        Integer zone = tx.read(deadline, db -> db.one(SELECT_GUILD_ZONE, rs -> GuildJdbc.u32(rs, 1), guildId));
-        return zone == null ? OptionalInt.empty() : OptionalInt.of(zone);
-    }
-
-    @Override
     public long countLiveApplications(long guildId, long nowMs, Deadline deadline) {
         return tx.read(deadline, db -> db.count(COUNT_LIVE_APPLICATIONS_OF_GUILD, guildId, nowMs));
     }
@@ -862,129 +863,105 @@ public final class JdbcGuildStore implements GuildStore {
     }
 
     @Override
-    public List<GuildScore> allGuildScores(Deadline deadline) {
-        return tx.read(deadline, db -> db.list(SELECT_ALL_SCORES, JdbcGuildStore::scoreRow));
-    }
-
-    @Override
-    public void scanGuildScores(Deadline deadline, Consumer<GuildScore> sink) {
-        tx.read(deadline, db -> {
-            db.forEach(SELECT_ALL_SCORES, JdbcGuildStore::scoreRow, sink);
-            return null;
-        });
-    }
-
-    @Override
-    public Optional<GuildScore> guildScore(long guildId, Deadline deadline) {
-        return Optional.ofNullable(tx.read(deadline, db -> db.one(SELECT_GUILD_SCORE, JdbcGuildStore::scoreRow, guildId)));
-    }
-
-    @Override
-    public Optional<VersionedScore> updateGuildScore(long guildId, long score, Deadline deadline) {
-        TxOutcome<VersionedScore> outcome = tx.run(GuildTxOp.SCORE, deadline, t -> {
-            long[] row = t.one(LOCK_GUILD_SCORE, rs -> new long[] {GuildJdbc.u32(rs, 1), GuildJdbc.u64(rs, 2)}, guildId);
-            if (row == null) {
-                return TxOutcome.reject(GuildReject.GUILD_GONE);
-            }
-            int zoneId = (int) row[0];
-            long nextVersion = row[1] + 1L;
-            t.updateExactlyOne("帮会 " + id(guildId) + " 写分与递增 score_version",
-                    UPDATE_GUILD_SCORE, score, nextVersion, guildId);
-            return TxOutcome.ok(new VersionedScore(guildId, zoneId, score, nextVersion));
-        });
-        return outcome instanceof TxOutcome.Ok<VersionedScore> ok ? Optional.of(ok.value()) : Optional.empty();
-    }
-
-    @Override
     public List<VersionedScore> allVersionedGuildScores(Deadline deadline) {
-        return tx.read(deadline, db -> db.list(SELECT_ALL_VERSIONED_SCORES,
-                rs -> new VersionedScore(GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), rs.getLong(3), GuildJdbc.u64(rs, 4))));
+        return tx.read(deadline, db -> db.list(SELECT_ALL_VERSIONED_SCORES, JdbcGuildStore::scoreRow));
     }
 
+    @Override
+    public List<VersionedScore> guildScores(List<Long> guildIds, Deadline deadline) {
+        if (guildIds.isEmpty()) {
+            return List.of();
+        }
+        return tx.read(deadline, db -> {
+            List<VersionedScore> scores = new ArrayList<>(guildIds.size());
+            for (int from = 0; from < guildIds.size(); from += GuildLimits.IN_LIST_CHUNK) {
+                List<Long> chunk = guildIds.subList(from, Math.min(from + GuildLimits.IN_LIST_CHUNK, guildIds.size()));
+                scores.addAll(db.list(SELECT_ALL_VERSIONED_SCORES + " WHERE guild_id IN (" + placeholders(chunk.size()) + ")",
+                        JdbcGuildStore::scoreRow, chunk.toArray()));
+            }
+            return scores;
+        });
+    }
+
+    /**
+     * 离帮（连同让位、解散）、他的申请和守旗槽位单独一批：这一批锁着全帮共用的 guild 行，先提交放掉，他自己的行留给后面几次调用。
+     * 角色行没了以后，写他这些行的入口都在那把锁上被拒，所以「建出后永不删除」的状态行与序号行到这里可以删。
+     */
     @Override
     public DeletionOutcome purgeDeletedPlayer(long playerId, long nowMs, Deadline deadline) {
         requirePlayer(playerId, "注销角色");
         requireNow(nowMs, "注销帮会收尾");
-        long preGuildId = playerGuildId(playerId, deadline);
-        TxOutcome<DeletionOutcome> outcome = tx.run(GuildTxOp.DISBAND, deadline, t -> {
-            long guildId = preGuildId;
-            GuildRow guild = null;
-            if (guildId != 0L) {
-                guild = lockGuildRow(t, guildId);
-                if (guild == null) {
-                    guildId = 0L;
-                }
+        TxOutcome<DeletionOutcome> outcome = tx.run(GuildTxOp.ROLE_PURGE, deadline, t -> {
+            if (targetFence.classifyInTx(t.connection(), playerId) != com.game.guild.war.GuildWarStore.CreditFenceState.DELETED) {
+                throw new GuildStoreException(GuildStoreException.Kind.INVARIANT_BROKEN,
+                        "refusing to purge guild data of a role that still exists, player=" + id(playerId));
             }
-            // 状态行若存在则按锁序位置 2 锁住，随后在事务末尾删除
+            Long memberOf = t.one(SELECT_MEMBER_GUILD, rs -> GuildJdbc.u64(rs, 1), playerId);
+            GuildRow guild = memberOf == null ? null : lockGuildRow(t, memberOf);
             t.one(LOCK_PLAYER_STATE, rs -> GuildJdbc.u64(rs, 1), playerId);
-            Integer role = guildId == 0L ? null : memberRoleOf(t, guildId, playerId);
+            // 锁住 guild 行之后读到的职位才算数：锁之前他可能刚被踢出，或帮会已解散
+            Integer role = guild == null ? null : memberRoleOf(t, memberOf, playerId);
             if (role == null) {
-                guildId = 0L;
+                deleteApplicationsOfPlayer(t, playerId);
+                t.update("DELETE FROM guild_player_state WHERE player_id = ?", playerId);
+                return TxOutcome.ok(new DeletionOutcome(DeletionOutcome.Kind.NOT_IN_GUILD, 0L, 0, 0L, List.of(),
+                        purgePersonalRows(t, playerId)));
             }
 
-            DeletionOutcome.Kind kind = DeletionOutcome.Kind.NOT_IN_GUILD;
-            long resultGuildId = 0L;
-            int resultZoneId = 0;
+            long guildId = memberOf;
+            DeletionOutcome.Kind kind;
             long successorId = 0L;
-            if (guildId != 0L && guild != null) {
-                resultGuildId = guildId;
-                resultZoneId = guild.zoneId();
-                if (GuildRoles.rank(role) != GuildRoles.Rank.LEADER && guild.leaderId() != playerId) {
-                    lockMemberRole(t, guildId, playerId);
-                    t.updateExactlyOne("注销删普通成员 " + id(playerId), DELETE_MEMBER, guildId, playerId);
+            if (GuildRoles.rank(role) != GuildRoles.Rank.LEADER && guild.leaderId() != playerId) {
+                lockMemberRole(t, guildId, playerId);
+                t.updateExactlyOne("注销删普通成员 " + id(playerId), DELETE_MEMBER, guildId, playerId);
+                hooks.accelerateDonationDeadlines(t, guildId, List.of(playerId), nowMs);
+                hooks.cleanupGuildWarGarrison(t, guildId, List.of(playerId));
+                kind = DeletionOutcome.Kind.REMOVED;
+            } else {
+                Long successor = t.one(SELECT_SUCCESSOR_MEMBER, rs -> GuildJdbc.u64(rs, 1), guildId, playerId);
+                if (successor != null) {
+                    // 按主键升序双点锁（同 TransferLeader），先改 guild.leader_id，再升职，再删原帮主，并断言恰好 1 名帮主
+                    MemberPair pair = lockMemberPair(t, guildId, playerId, successor);
+                    if (pair.reject() != null) {
+                        throw new GuildStoreException(GuildStoreException.Kind.INVARIANT_BROKEN,
+                                "注销让位锁定成员对失败 guild=" + id(guildId) + " reject=" + pair.reject());
+                    }
+                    t.updateExactlyOne("注销帮主让位改 leader_id", UPDATE_LEADER, successor, guildId);
+                    t.update(UPDATE_MEMBER_ROLE, GuildRoles.LEADER, guildId, successor);
+                    t.updateExactlyOne("注销删除原帮主成员行 " + id(playerId), DELETE_MEMBER, guildId, playerId);
+                    long leaders = t.count(COUNT_MEMBERS_BY_ROLE, guildId, GuildRoles.LEADER);
+                    if (leaders != 1) {
+                        throw new GuildStoreException(GuildStoreException.Kind.INVARIANT_BROKEN,
+                                "注销帮主让位后帮主人数应为 1，实际 " + leaders);
+                    }
                     hooks.accelerateDonationDeadlines(t, guildId, List.of(playerId), nowMs);
                     hooks.cleanupGuildWarGarrison(t, guildId, List.of(playerId));
-                    kind = DeletionOutcome.Kind.REMOVED;
+                    kind = DeletionOutcome.Kind.LEADER_TRANSFERRED;
+                    successorId = successor;
                 } else {
-                    Long successor = t.one(SELECT_SUCCESSOR_MEMBER, rs -> GuildJdbc.u64(rs, 1), guildId, playerId);
-                    if (successor != null && successor != 0L) {
-                        // 按主键升序双点锁（同 TransferLeader），先改 guild.leader_id，再升职，再删原帮主，并断言恰好 1 名帮主
-                        MemberPair pair = lockMemberPair(t, guildId, playerId, successor);
-                        if (pair.reject() != null) {
-                            throw new GuildStoreException(GuildStoreException.Kind.INVARIANT_BROKEN,
-                                    "注销让位锁定成员对失败 guild=" + id(guildId) + " reject=" + pair.reject());
-                        }
-                        t.updateExactlyOne("注销帮主让位改 leader_id", UPDATE_LEADER, successor, guildId);
-                        t.update(UPDATE_MEMBER_ROLE, GuildRoles.LEADER, guildId, successor);
-                        t.updateExactlyOne("注销删除原帮主成员行 " + id(playerId), DELETE_MEMBER, guildId, playerId);
-                        long leaders = t.count(COUNT_MEMBERS_BY_ROLE, guildId, GuildRoles.LEADER);
-                        if (leaders != 1) {
-                            throw new GuildStoreException(GuildStoreException.Kind.INVARIANT_BROKEN,
-                                    "注销帮主让位后帮主人数应为 1，实际 " + leaders);
-                        }
-                        hooks.accelerateDonationDeadlines(t, guildId, List.of(playerId), nowMs);
-                        hooks.cleanupGuildWarGarrison(t, guildId, List.of(playerId));
-                        kind = DeletionOutcome.Kind.LEADER_TRANSFERRED;
-                        successorId = successor;
-                    } else {
-                        // 仅剩帮主一人：同事务解散并清空帮战守旗阵与灵脉归属
-                        lockMemberRole(t, guildId, playerId);
-                        t.updateExactlyOne("注销解散删唯一成员 " + id(playerId), DELETE_MEMBER, guildId, playerId);
-                        List<AppKey> keys = new ArrayList<>();
-                        for (long applicant : t.ids(SELECT_APPLICANTS_OF_GUILD, guildId)) {
-                            keys.add(new AppKey(guildId, applicant));
-                        }
-                        keys.addAll(applicationKeysOfPlayers(t, List.of(playerId)));
-                        deleteApplicationRows(t, keys);
-                        hooks.accelerateDonationDeadlines(t, guildId, List.of(playerId), nowMs);
-                        hooks.deleteGuildActivityProgress(t, guildId);
-                        hooks.cleanupGuildWarOnDisband(t, guildId, nowMs);
-                        t.updateExactlyOne("注销解散删帮会 " + id(guildId), DELETE_GUILD, guildId);
-                        kind = DeletionOutcome.Kind.DISBANDED;
+                    // 仅剩帮主一人：同事务解散并清空帮战守旗阵与灵脉归属
+                    lockMemberRole(t, guildId, playerId);
+                    t.updateExactlyOne("注销解散删唯一成员 " + id(playerId), DELETE_MEMBER, guildId, playerId);
+                    List<AppKey> keys = new ArrayList<>();
+                    for (long applicant : t.ids(SELECT_APPLICANTS_OF_GUILD, guildId)) {
+                        keys.add(new AppKey(guildId, applicant));
                     }
+                    keys.addAll(applicationKeysOfPlayers(t, List.of(playerId)));
+                    deleteApplicationRows(t, keys);
+                    hooks.accelerateDeadlinesOnDisband(t, guildId, List.of(playerId), nowMs);
+                    hooks.deleteGuildActivityProgress(t, guildId);
+                    // 判给对手的约战不播收官（同权威）：他在冷静期里上不了线，这时还在打，只可能是别的长老刚发完或应完就离帮
+                    hooks.cleanupGuildWarOnDisband(t, guildId, nowMs);
+                    t.updateExactlyOne("注销解散删帮会 " + id(guildId), DELETE_GUILD, guildId);
+                    kind = DeletionOutcome.Kind.DISBANDED;
                 }
             }
             if (kind != DeletionOutcome.Kind.DISBANDED) {
                 deleteApplicationsOfPlayer(t, playerId);
             }
             t.update("DELETE FROM guild_player_state WHERE player_id = ?", playerId);
-            deleteOptionalPersonalRows(t, "DELETE FROM guild_player_op_seq WHERE player_id = ?", playerId);
-            deleteOptionalPersonalRows(t, "DELETE FROM guild_daily_counter WHERE player_id = ?", playerId);
-            deleteOptionalPersonalRows(t, "DELETE FROM guild_client_request WHERE player_id = ?", playerId);
-            hooks.cleanupGuildWarPlayerRows(t, playerId);
-            List<Long> remaining = (resultGuildId != 0L && kind != DeletionOutcome.Kind.DISBANDED)
-                    ? t.ids(SELECT_MEMBER_IDS, resultGuildId) : List.of();
-            return TxOutcome.ok(new DeletionOutcome(kind, resultGuildId, resultZoneId, successorId, remaining));
+            List<Long> remaining = kind == DeletionOutcome.Kind.DISBANDED ? List.of() : t.ids(SELECT_MEMBER_IDS, guildId);
+            return TxOutcome.ok(new DeletionOutcome(kind, guildId, guild.zoneId(), successorId, remaining, true));
         });
         if (outcome instanceof TxOutcome.Ok<DeletionOutcome> ok) {
             return ok.value();
@@ -992,16 +969,16 @@ public final class JdbcGuildStore implements GuildStore {
         throw new Deadline.DependencyException("注销帮会收尾事务未确认，禁止伪装不在帮: " + outcome);
     }
 
-    private static void deleteOptionalPersonalRows(GuildJdbc t, String sql, long playerId) throws SQLException {
-        try {
-            t.update(sql, playerId);
-        } catch (SQLException e) {
-            String state = e.getSQLState();
-            if ("42S02".equals(state) || "42102".equals(state)) {
-                return;
+    /** 各表合计至多清一批；回「可能还有剩」。 */
+    private static boolean purgePersonalRows(GuildJdbc t, long playerId) throws SQLException {
+        int left = GuildLimits.ROLE_PURGE_BATCH_ROWS;
+        for (String sql : PURGE_PERSONAL_ROWS) {
+            left -= t.update(sql, playerId, left);
+            if (left == 0) {
+                return true;
             }
-            throw e;
         }
+        return false;
     }
 
     // ================================================================ 状态行与守卫
@@ -1179,19 +1156,8 @@ public final class JdbcGuildStore implements GuildStore {
                 head.emblemSkinId(), head.unlockedEmblemBits());
     }
 
-    private static GuildScore scoreRow(java.sql.ResultSet rs) throws SQLException {
-        return new GuildScore(GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), rs.getLong(3));
-    }
-
-    /** 事务内合服闸门：合服中或读不出来（fail-closed）都拒绝（checkFence，economy_repo.go:323-335；4.5 的经济事务共用）。 */
-    static boolean fenceRejects(ZoneFence fence, int zoneId, long guildId) {
-        try {
-            return fence.merging(zoneId);
-        } catch (Exception e) {
-            log.error("帮会 {} 的合服闸门读失败（zone {}），按合服中拒绝: {}", id(guildId), Integer.toUnsignedString(zoneId),
-                    e.toString());
-            return true;
-        }
+    private static VersionedScore scoreRow(java.sql.ResultSet rs) throws SQLException {
+        return new VersionedScore(GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), rs.getLong(3), GuildJdbc.u64(rs, 4));
     }
 
     // ================================================================ 申请行的「候选普通读 + 主键点删」
@@ -1268,7 +1234,7 @@ public final class JdbcGuildStore implements GuildStore {
             candidates = tx.read(deadline, db -> db.ids(SELECT_EXPIRED_APPLICANTS_OF_GUILD, guildId, nowMs,
                     GuildLimits.PURGE_EXPIRED_APPLICATIONS_PER_APPLY));
         } catch (RuntimeException e) {
-            log.info("清理帮会 {} 的过期申请：读候选失败: {}", id(guildId), e.toString());
+            log.info("[guild] cleaning expired applications of guild {}: reading candidates failed: {}", id(guildId), e.toString());
             return;
         }
         for (long playerId : candidates) {
@@ -1281,11 +1247,11 @@ public final class JdbcGuildStore implements GuildStore {
                     return TxOutcome.ok(null);
                 });
             } catch (RuntimeException e) {
-                log.info("清理帮会 {} 的过期申请 ({},{}) 失败: {}", id(guildId), id(guildId), id(playerId), e.toString());
+                log.info("[guild] cleaning expired applications of guild {}: deleting ({},{}) failed: {}", id(guildId), id(guildId), id(playerId), e.toString());
                 return;
             }
             if (!outcome.isOk()) {
-                log.info("清理帮会 {} 的过期申请 ({},{}) 失败: {}", id(guildId), id(guildId), id(playerId),
+                log.info("[guild] cleaning expired applications of guild {}: deleting ({},{}) was refused: {}", id(guildId), id(guildId), id(playerId),
                         outcome.rejection());
                 return;
             }

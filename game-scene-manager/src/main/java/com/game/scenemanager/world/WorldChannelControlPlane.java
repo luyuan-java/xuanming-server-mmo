@@ -33,17 +33,6 @@ public final class WorldChannelControlPlane implements AutoCloseable {
     }
 
     /** 按配置起控制面；不参与竞选时返回一个空壳（{@link #coordinator()} 为 null）。 */
-    public static WorldChannelControlPlane start(WorldChannelStore store, SceneNodeSource source, WorldSceneConfigs worldConfigs,
-                                                 WorldChannelProperties props, WorldChannelMetrics metrics,
-                                                 SceneIdAllocator ids) {
-        return start(store, source, worldConfigs, props, metrics, ids, null, ChannelSwitchProperties.defaults());
-    }
-
-    public static WorldChannelControlPlane start(WorldChannelStore store, SceneNodeSource source, WorldSceneConfigs worldConfigs,
-                                                 WorldChannelProperties props, WorldChannelMetrics metrics, SceneIdAllocator ids,
-                                                 WorldChannelDirectoryStore directories, ChannelSwitchProperties switchProps) {
-        return start(store, source, worldConfigs, props, metrics, ids, directories, switchProps, null);
-    }
 
     public static WorldChannelControlPlane start(WorldChannelStore store, SceneNodeSource source, WorldSceneConfigs worldConfigs,
                                                  WorldChannelProperties props, WorldChannelMetrics metrics, SceneIdAllocator ids,
@@ -65,6 +54,7 @@ public final class WorldChannelControlPlane implements AutoCloseable {
                 source, switchProps, props, worldConfigs.orderedConfigIds(), coordinator::ledZones, token,
                 System::currentTimeMillis, metrics, mysteryMerchant);
         WorldChannelRunner runner = new WorldChannelRunner(coordinator, props.tick(), props.leaderLockTtl().dividedBy(3), publisher);
+        runner.liveness().forEach(metrics::watchLoop);
         return new WorldChannelControlPlane(ids, coordinator, runner);
     }
 

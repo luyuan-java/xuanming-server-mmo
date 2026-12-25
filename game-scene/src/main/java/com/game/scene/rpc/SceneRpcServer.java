@@ -3,6 +3,8 @@ package com.game.scene.rpc;
 import com.game.api.DubboGroups;
 import com.game.api.SceneAssetOpService;
 import com.game.api.SceneBattleService;
+import com.game.api.SceneGmCommandService;
+import com.game.api.SceneHostedPlacementService;
 import com.game.api.SceneInboxService;
 import com.game.api.SceneTeamService;
 import com.game.api.asset.IsolatedDubboModule;
@@ -15,10 +17,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * scene 节点的 Dubbo 提供方导出（原 {@code SceneAssetRpcServer}，6.3 起一个端口导出两个服务；guild-economy-spec §4.6、scene-battle-spec §7.3）：
- * 协议 Triple、一个 {@link IsolatedDubboModule}、一个 {@link ProtocolConfig}，两个 {@link ServiceConfig}——资产通道
- * {@link SceneAssetOpService}（group {@link DubboGroups#SCENE_ASSET}）与回合制战斗入口 {@link SceneBattleService}
- * （group {@link DubboGroups#SCENE_BATTLE}），都是 <b>{@code register = false}</b>（地址只来自 Redis 节点目录 {@code SceneNodeInfo.rpc_host / rpc_port}）、
+ * scene 节点的 Dubbo 提供方导出（原 {@code SceneAssetRpcServer}；guild-economy-spec §4.6、scene-battle-spec §7.3）：协议 Triple、
+ * 一个 {@link IsolatedDubboModule}、一个端口，按 group 分开资产通道、回合制战斗、收件箱提醒、队伍刷新、离线托管落点与后台的在线玩家命令，
+ * 都是 <b>{@code register = false}</b>（地址只来自 Redis 节点目录 {@code SceneNodeInfo.rpc_host / rpc_port}）、
  * 无注册中心。配置键（{@code game.scene.asset-rpc-port}）与 Dubbo 应用名（{@value #APPLICATION}）不改，避免运维配置与指标序列变动。
  *
  * <p>编程式导出（自己的 Dubbo 模型），不用 {@code @DubboService}：导出 / 反导出必须排进 {@code SceneNode} 的启停顺序——启动时导出成功之后才把
@@ -45,26 +46,21 @@ public final class SceneRpcServer implements AutoCloseable {
         this.port = port;
     }
 
-    /**
-     * 导出（阻塞到端口开好）。失败（端口被占、缺 {@code GAME_DUBBO_SECRET} 等）抛 {@link IllegalStateException}，已建的 Dubbo 模型一并销毁。
-     *
-     * @param battle 回合制战斗入口；null = 只导出资产通道（测试）
-     * @param host   通告地址（写进 Dubbo URL；与目录里的 rpc_host 相同）
-     * @param port   端口（1..65535）
-     */
+    /** 只导出资产通道与战斗入口，供不关心其余入口的测试用。 */
     public static SceneRpcServer export(SceneAssetOpService asset, SceneBattleService battle, String host, int port) {
-        return export(asset, battle, null, host, port);
+        return export(asset, battle, null, null, null, null, host, port);
     }
 
-    /** 同上，另在同一端口导出收件箱在线提醒入口（group scene-inbox，register = false）；inbox 为 null = 不导出。 */
-    public static SceneRpcServer export(SceneAssetOpService asset, SceneBattleService battle, SceneInboxService inbox, String host,
-                                        int port) {
-        return export(asset, battle, inbox, null, host, port);
-    }
-
-    /** 同一实例端口另导出队伍刷新提示；旧重载供不需要组队的测试使用。 */
+    /**
+     * 导出（阻塞到端口开好）；传 null 的入口不导出（测试）。失败（端口被占、缺 {@code GAME_DUBBO_SECRET} 等）抛
+     * {@link IllegalStateException}，已建的 Dubbo 模型一并销毁。
+     *
+     * @param host 通告地址（写进 Dubbo URL；与目录里的 rpc_host 相同）
+     * @param port 端口（1..65535）
+     */
     public static SceneRpcServer export(SceneAssetOpService asset, SceneBattleService battle, SceneInboxService inbox,
-                                        SceneTeamService team, String host, int port) {
+                                        SceneTeamService team, SceneHostedPlacementService hosted, SceneGmCommandService gmCommands,
+                                        String host, int port) {
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("scene RPC 端口超出范围: " + port);
         }
@@ -83,8 +79,14 @@ public final class SceneRpcServer implements AutoCloseable {
             if (team != null) {
                 exported.add(exportOne(dubbo, protocol, SceneTeamService.class, team, DubboGroups.SCENE_TEAM));
             }
-            log.info("scene Dubbo 提供方已导出 {}://{}:{} groups={} register=false", PROTOCOL, host, port,
-                    battle != null ? DubboGroups.SCENE_ASSET + "," + DubboGroups.SCENE_BATTLE : DubboGroups.SCENE_ASSET);
+            if (hosted != null) {
+                exported.add(exportOne(dubbo, protocol, SceneHostedPlacementService.class, hosted, DubboGroups.SCENE_HOSTED));
+            }
+            if (gmCommands != null) {
+                exported.add(exportOne(dubbo, protocol, SceneGmCommandService.class, gmCommands, DubboGroups.SCENE_GM));
+            }
+            log.info("scene Dubbo providers exported {}://{}:{} groups={} register=false", PROTOCOL, host, port,
+                    exported.stream().map(ServiceConfig::getGroup).toList());
             return new SceneRpcServer(dubbo, List.copyOf(exported), port);
         } catch (RuntimeException e) {
             for (ServiceConfig<?> service : exported) {

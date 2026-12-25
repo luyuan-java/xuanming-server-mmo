@@ -72,6 +72,7 @@ class AssetStoreLockPlanMysqlTest {
         int applied = GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_VALUE;
         int rejected = GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_REJECTED_VALUE;
         int aborted = GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED_VALUE;
+        int abandoned = GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED_VALUE;
         int outcomeApplied = AssetOutcome.ASSET_OUTCOME_APPLIED_VALUE;
         int outcomeRetry = AssetOutcome.ASSET_OUTCOME_RETRY_VALUE;
         int outcomeUnknown = AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE;
@@ -90,27 +91,29 @@ class AssetStoreLockPlanMysqlTest {
                 new PlanCase("Q5 LOCK_SEQ_GUARD", JdbcGuildAssetStore.LOCK_SEQ_GUARD, List.of(MEMBER, CREDIT),
                         "guild_player_op_seq", LOCK_READ),
                 // guild_asset_op（位置 6）：全是主键 CAS
-                new PlanCase("O11 CLAIM", JdbcGuildAssetStore.CLAIM, List.of(NOW + LEASE_MS, TOKEN + 1, NOW, OP_ID, pending, NOW),
-                        op, POINT_WRITE),
+                new PlanCase("O11 CLAIM", JdbcGuildAssetStore.CLAIM, List.of(NOW + LEASE_MS, TOKEN + 1, NOW, OP_ID, MEMBER, pending,
+                        NOW), op, POINT_WRITE),
                 new PlanCase("O13 POISON", JdbcGuildAssetStore.POISON,
-                        List.of(outcomeUnknown, NOW + 3_600_000, NOW, OP_ID, TOKEN, pending), op, POINT_WRITE),
+                        List.of(outcomeUnknown, NOW + 3_600_000, NOW, OP_ID, MEMBER, TOKEN, pending), op, POINT_WRITE),
                 new PlanCase("O14 RESCHEDULE", JdbcGuildAssetStore.RESCHEDULE,
-                        List.of(NOW + 5000, 0, outcomeRetry, 0, NOW, 1, NOW, OP_ID, pending, TOKEN), op, POINT_WRITE),
-                new PlanCase("O14' RESCHEDULE_WITHOUT_ANSWER", JdbcGuildAssetStore.RESCHEDULE_WITHOUT_ANSWER,
-                        List.of(NOW + 5000, NOW, NOW, OP_ID, pending, TOKEN), op, POINT_WRITE),
+                        List.of(NOW + 5000, 0, outcomeRetry, 0, NOW, 1, NOW, OP_ID, MEMBER, pending, TOKEN), op, POINT_WRITE),
                 new PlanCase("O16 FINALIZE", JdbcGuildAssetStore.FINALIZE,
-                        List.of(applied, outcomeApplied, 0, 0, NOW, NOW, OP_ID, pending), op, POINT_WRITE),
+                        List.of(applied, outcomeApplied, 0, 0, NOW, NOW, OP_ID, MEMBER, pending), op, POINT_WRITE),
                 new PlanCase("O17 RESOLVE", JdbcGuildAssetStore.RESOLVE,
-                        List.of(applied, "ops", "lock-plan", NOW, NOW, OP_ID, pending), op, POINT_WRITE),
-                new PlanCase("O17' RESOLVE_QUIET", JdbcGuildAssetStore.RESOLVE_QUIET,
-                        List.of(applied, "ops", "lock-plan", NOW, NOW, OP_ID, pending, 0L, NOW, 0), op, POINT_WRITE),
-                new PlanCase("O15 SELECT_IMMUTABLE", JdbcGuildAssetStore.SELECT_IMMUTABLE, List.of(OP_ID), op, null),
-                new PlanCase("O12 SELECT_BY_ID", JdbcGuildAssetStore.SELECT_BY_ID, List.of(OP_ID), op, null),
+                        List.of(applied, "ops", "lock-plan", NOW, NOW, OP_ID, MEMBER, pending, 0L, NOW, 0), op, POINT_WRITE),
+                new PlanCase("O17'' ABANDON", JdbcGuildAssetStore.ABANDON,
+                        List.of(abandoned, NOW, NOW, OP_ID, MEMBER, pending, TOKEN), op, POINT_WRITE),
+                new PlanCase("RELEASE_LEASE", JdbcGuildAssetStore.RELEASE_LEASE, List.of(NOW, OP_ID, MEMBER, pending, TOKEN), op,
+                        POINT_WRITE),
+                new PlanCase("SET_NOT_PLACED_REASON", JdbcGuildAssetStore.SET_NOT_PLACED_REASON, List.of(1, OP_ID, MEMBER), op,
+                        POINT_WRITE),
+                new PlanCase("O15 SELECT_IMMUTABLE", JdbcGuildAssetStore.SELECT_IMMUTABLE, List.of(OP_ID, MEMBER), op, null),
+                new PlanCase("O12 SELECT_ASSET_OP_BY_KEY", JdbcEconomyStore.SELECT_ASSET_OP_BY_KEY, List.of(OP_ID, MEMBER), op, null),
                 // op 行写前的主键点锁（V1）：未决行与终态行各点一次，证明两种行上计划相同
-                new PlanCase("O2 LOCK_ASSET_OP(未决行)", JdbcEconomyStore.LOCK_ASSET_OP, List.of(OP_ID), op, LOCK_READ),
-                new PlanCase("O2 LOCK_ASSET_OP(终态行)", JdbcEconomyStore.LOCK_ASSET_OP, List.of(OLD_OP_ID), op, LOCK_READ),
+                new PlanCase("O2 LOCK_ASSET_OP(未决行)", JdbcEconomyStore.LOCK_ASSET_OP, List.of(OP_ID, MEMBER), op, LOCK_READ),
+                new PlanCase("O2 LOCK_ASSET_OP(终态行)", JdbcEconomyStore.LOCK_ASSET_OP, List.of(OLD_OP_ID, MEMBER), op, LOCK_READ),
                 new PlanCase("O21 CLEANUP_TERMINAL_OP", JdbcGuildAssetStore.CLEANUP_TERMINAL_OP,
-                        List.of(OLD_OP_ID, applied, rejected, aborted, NOW), op, POINT_WRITE),
+                        List.of(OLD_OP_ID, MEMBER, applied, rejected, aborted, abandoned, NOW), op, POINT_WRITE),
                 // guild_daily_counter（位置 7）：退计数、清理点锁与点删
                 new PlanCase("C4 REFUND_COUNTER", JdbcGuildAssetStore.REFUND_COUNTER,
                         List.of(1, 1, NOW, MEMBER, COUNTER_SHOP, GOODS, DAY_KEY), "guild_daily_counter", POINT_WRITE),

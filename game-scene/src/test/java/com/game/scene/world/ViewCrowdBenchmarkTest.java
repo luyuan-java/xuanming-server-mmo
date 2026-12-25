@@ -161,7 +161,8 @@ class ViewCrowdBenchmarkTest {
                 (delivered.count() - deliveredBefore) / simulatedSeconds,
                 (caught.count() - caughtBefore) / simulatedSeconds);
         System.out.printf(Locale.ROOT, "  avg watching %.1f%n", averageWatching(scene, players));
-        assertThat(averageWatching(scene, players)).as("确实是人群：兴趣列表接近满").isGreaterThan(80);
+        // 机器慢到触发压力裁表（AoiLoadMonitor）时每人的名额会收到 20，上面打印的平均数就是当时的名额
+        assertThat(averageWatching(scene, players)).as("确实是人群：兴趣列表接近名额").isGreaterThan(AoiLoadMonitor.CAPACITY_MIN * 0.8);
     }
 
     /** 每人每 {@link #REPORT_EVERY_FRAMES} 帧上报一次（按下标错开）；跑出半径的人掉头朝出生点。 */

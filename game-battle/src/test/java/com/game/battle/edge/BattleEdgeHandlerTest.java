@@ -24,6 +24,7 @@ import com.game.battle.protocol.BattleFrames;
 import com.game.battle.protocol.BattleMessageIds;
 import com.game.battle.protocol.BattleMessageIds.Notify;
 import com.game.battle.room.DirectLink;
+import com.game.common.killswitch.KillSwitch;
 import com.game.common.token.BattleTickets;
 import com.game.net.limit.MessageLimits;
 import com.game.proto.BattleEndS2C;
@@ -188,27 +189,22 @@ class BattleEdgeHandlerTest {
     }
 
     @Test
-    void 已验证连接再握手_不回包不重新绑定_计非法包达阈值断开() {
+    void 已验证连接再握手_不看新票回旧battle_id_不重新绑定也不计非法包() {
         edge = edge(EdgeTestKit.props(4096, Duration.ofSeconds(10), 3));
         EmbeddedChannel ch = verifiedParticipant();
         BattleTokenVerifyRequest garbage = BattleTokenVerifyRequest.newBuilder()
                 .setPayload(ByteString.copyFromUtf8("garbage")).setSignature(ByteString.copyFromUtf8("nope")).build();
 
-        ch.writeInbound(buf(garbage));
+        // 非法包阈值 = 3：重复握手若计非法包，第 3 次就会断开
+        for (int i = 1; i <= 4; i++) {
+            ch.writeInbound(buf(garbage));
+            assertThat(drain(ch)).as("第 %d 次", i).containsExactly(BattleFrames.verifyAccepted(BATTLE));
+        }
 
-        assertThat(drain(ch)).isEmpty();
         assertThat(ch.isOpen()).isTrue();
-        assertThat(session(ch).illegalPackets()).isEqualTo(1);
+        assertThat(session(ch).illegalPackets()).isZero();
         assertThat(rooms.events).containsExactly("attach:" + PLAYER, "verified:" + PLAYER + ":1");
-        assertThat(count("game.battle.handshakes", "result", "repeat")).isEqualTo(1);
-
-        // 非法包阈值=3：再发 2 次重复握手即断开
-        ch.writeInbound(buf(garbage));
-        assertThat(ch.isOpen()).isTrue();
-        ch.writeInbound(buf(garbage));
-        assertThat(drain(ch)).isEmpty();
-        assertThat(ch.isOpen()).isFalse();
-        assertThat(count("game.battle.disconnects", "reason", "illegal_packets")).isEqualTo(1);
+        assertThat(count("game.battle.handshakes", "result", "repeat")).isEqualTo(4);
     }
 
     @Test
@@ -625,7 +621,7 @@ class BattleEdgeHandlerTest {
     }
 
     @Test
-    void 身份只来自票据_player_id取会话里绑定的_battle_id必须与原票相同() {
+    void 身份只来自票据_player_id取会话里绑定的() {
         EmbeddedChannel ch = verifiedParticipant();
         ch.writeInbound(buf(request(1, SUBMIT, SubmitBattleActionRequest.newBuilder().setBattleId(BATTLE).build())));
         ch.writeInbound(buf(request(2, SET_AUTO, SetAutoBattleRequest.newBuilder().setBattleId(BATTLE).setEnabled(true).build())));
@@ -639,28 +635,60 @@ class BattleEdgeHandlerTest {
                 .isEqualTo(MessageContent.newBuilder().setId(3).setMessageId(GET_STATE).build().toByteString());
     }
 
+    /** 客户端会这样发：玩家进了自己的战斗之后，才补发上一局的退出观战。房间按请求里的局号与票据里的身份判，直连面不拦、不断开（同基线）。 */
     @Test
-    void 四条业务请求都不能借原票访问另一battle() {
-        List<ClientRequest> wrongBattle = List.of(
+    void 请求里写的是别的局号_照常交给房间判_连接不断() {
+        EmbeddedChannel ch = verifiedParticipant();
+        rooms.onSubmit = (pid, req) -> SubmitBattleActionResponse.newBuilder()
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(1005)).build();
+        rooms.onGetState = (pid, req) -> BattleStateS2C.getDefaultInstance();
+        ch.writeInbound(buf(
                 request(1, SUBMIT, SubmitBattleActionRequest.newBuilder().setBattleId(999).build()),
                 request(2, SET_AUTO, SetAutoBattleRequest.newBuilder().setBattleId(999).setEnabled(true).build()),
                 request(3, GET_STATE, GetBattleStateRequest.newBuilder().setBattleId(999).build()),
-                request(4, STOP_WATCH, StopWatchBattleRequest.newBuilder().setBattleId(999).build()));
-        for (ClientRequest request : wrongBattle) {
+                request(4, STOP_WATCH, StopWatchBattleRequest.newBuilder().setBattleId(999).build())));
+
+        assertThat(labels(drain(ch))).containsExactly("reply:149", "reply:162", "reply:140", "reply:165");
+        assertThat(rooms.events).containsSubsequence("submit:" + PLAYER + ":999", "setAuto:" + PLAYER + ":true",
+                "getState:" + PLAYER + ":999", "stopWatch:" + PLAYER);
+        assertThat(ch.isOpen()).isTrue();
+        assertThat(session(ch).illegalPackets()).isZero();
+    }
+
+    /** 热关停（mmorpg rpc-kill-switch.md §7、§8）：排在白名单之后、解析请求体之前。 */
+    @Test
+    void 被热关停的方法回信封1003_不解析不进房间不计非法包_服务通配关不掉退出观战() {
+        KillSwitch killSwitch = new KillSwitch(-1, System::nanoTime);
+        killSwitch.protectMethods(KillSwitch.DEFAULT_PROTECTED_METHODS);
+        List<String> blocked = new ArrayList<>();
+        killSwitch.onBlocked(blocked::add);
+        KillSwitch.installGlobal(killSwitch);
+        try {
             EmbeddedChannel ch = verifiedParticipant();
-            rooms.events.clear();
-            ch.writeInbound(buf(request));
-            assertThat(ch.isOpen()).as("消息号 %s", request.getMessageId()).isFalse();
-            assertThat(drain(ch)).isEmpty();
-            assertThat(rooms.events).noneMatch(e -> e.startsWith("submit:") || e.startsWith("setAuto:")
-                    || e.startsWith("getState:") || e.startsWith("stopWatch:"));
+            killSwitch.setRules(Map.of("BattleClientPlayer/SubmitBattleAction", new KillSwitch.Rule(true, "", 0)));
+            ch.writeInbound(buf(EdgeTestKit.rawRequest(1, SUBMIT, new byte[] {0x08}), getState(2)));
+            assertThat(labels(drain(ch))).containsExactly("error:149:1003", "reply:140");
+            assertThat(session(ch).illegalPackets()).isZero();
+
+            killSwitch.setRules(Map.of("BattleClientPlayer/*", new KillSwitch.Rule(true, "", 0)));
+            ch.writeInbound(buf(getState(3), request(4, STOP_WATCH, StopWatchBattleRequest.newBuilder().setBattleId(BATTLE).build()),
+                    request(5, 157, GetBattleStateRequest.getDefaultInstance())));
+            assertThat(labels(drain(ch))).containsExactly("error:140:1003", "reply:165", "error:157:1005");
+            assertThat(session(ch).illegalPackets()).as("只有白名单外的 157 计非法包").isEqualTo(1);
+
+            assertThat(blocked).containsExactly("BattleClientPlayer.SubmitBattleAction", "BattleClientPlayer.GetBattleState");
+            assertThat(count2("game.battle.client.requests", "SubmitBattleAction", "killed")).isEqualTo(1);
+            assertThat(rooms.events).noneMatch(e -> e.startsWith("submit:"));
+            assertThat(ch.isOpen()).isTrue();
+        } finally {
+            KillSwitch.installGlobal(null);
         }
     }
 
     // ---------------------------------------------------------------- 线上顺序（§5.8 O2 / O3 / O8；R2 / R3）
 
     @Test
-    void 提交使全员就绪_线上依次是139_150_应答_同一次读里后面的请求照常应答_然后FIN() {
+    void 处理器里推帧并收尾_线上依次是推送_应答_同一次读里后面的请求照常应答_然后FIN() {
         EmbeddedChannel ch = verifiedParticipant();
         EdgeTestKit.WireRecorder wire = record(ch);
         DirectSession s = session(ch);
@@ -803,7 +831,7 @@ class BattleEdgeHandlerTest {
     }
 
     @Test
-    void 开自动翻转_139先于162应答_连接保持() {
+    void 处理器里推出的帧先于应答_连接保持() {
         EmbeddedChannel ch = verifiedParticipant();
         EdgeTestKit.WireRecorder wire = record(ch);
         rooms.onSetAuto = (pid, req) -> {

@@ -6,7 +6,7 @@ GAME_SQL_BOOT_LIBRARY_ONLY=1 source "$repo/tools/local/start-slice.sh"
 task=$(mktemp -d "${TMPDIR:-/tmp}/mmorpg-principal-boot.XXXXXX")
 cleanup() { [[ "$task" == "${TMPDIR:-/tmp}/mmorpg-principal-boot."* ]] && rm -rf -- "$task"; }
 trap cleanup EXIT
-mkdir -m 700 "$task/catalog" "$task/consume" "$task/fences"
+(umask 077; mkdir "$task/catalog" "$task/consume" "$task/fences")
 # 该文件故意不是有效proto grant；只检验shell传递及SHA，不能据此声称可获数据库资格。
 printf '{}\n' > "$task/grant.fixture.json"
 sha=$(sha256sum -- "$task/grant.fixture.json");sha=${sha%% *}
@@ -24,9 +24,11 @@ MMORPG_SQL_RUNTIME_CONFIG_SHA256=$config_sha
 EOF
 export MMORPG_SQL_REGISTRAR_DSN=fixture-control-not-secret MMORPG_SQL_SCHEMA_DSN=fixture-schema-not-secret
 export MMORPG_SQL_OPERATOR_JDBC_URL=fixture-control-not-secret MMORPG_SQL_OPERATOR_USER=fixture MMORPG_SQL_OPERATOR_PASSWORD=fixture-not-secret MMORPG_SQL_OPERATOR_PRINCIPAL=fixture
+export MMORPG_SQL_SCHEMA_JDBC_URL=fixture-schema-not-secret MMORPG_SQL_SCHEMA_USER=fixture MMORPG_SQL_SCHEMA_PASSWORD=fixture-not-secret MMORPG_SQL_SCHEMA_PRINCIPAL=fixture
 sql_boot_environment game-match
 [[ "$MMORPG_SQL_DEPLOYMENT_ID" == fixture-boot && "$SPRING_CONFIG_ADDITIONAL_LOCATION" == "file:$task/runtime.fixture.yaml" && -z "${MMORPG_SQL_REGISTRAR_DSN:-}" && -z "${MMORPG_SQL_SCHEMA_DSN:-}" ]] || exit 1
 [[ -z "${MMORPG_SQL_OPERATOR_JDBC_URL:-}${MMORPG_SQL_OPERATOR_USER:-}${MMORPG_SQL_OPERATOR_PASSWORD:-}${MMORPG_SQL_OPERATOR_PRINCIPAL:-}" ]] || { echo 'normal继承了operator凭据' >&2; exit 1; }
+[[ -z "${MMORPG_SQL_SCHEMA_JDBC_URL:-}${MMORPG_SQL_SCHEMA_USER:-}${MMORPG_SQL_SCHEMA_PASSWORD:-}${MMORPG_SQL_SCHEMA_PRINCIPAL:-}" ]] || { echo 'a running service inherited the schema credentials' >&2; exit 1; }
 if sql_boot_environment game-match game-match prepare 2>/dev/null; then echo '尚无真实prepared接缝的Match被放行' >&2; exit 1; fi
 cat > "$task/catalog/game-battle.env" <<EOF
 MMORPG_SQL_RUNTIME_CONFIG_FILE=$task/runtime.fixture.yaml

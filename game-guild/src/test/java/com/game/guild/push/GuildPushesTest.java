@@ -129,7 +129,12 @@ class GuildPushesTest {
         }
         assertThat(GuildPushes.kindLabel(GuildChangeKind.GUILD_CHANGE_KIND_UNSPECIFIED)).isEqualTo("other");
         assertThat(GuildPushes.kindLabel(GuildChangeKind.UNRECOGNIZED)).isEqualTo("other");
-        assertThat(GuildPushes.KIND_LABELS).hasSize(16).doesNotHaveDuplicates();
+        assertThat(GuildPushes.KIND_LABELS).hasSize(22).doesNotHaveDuplicates();
+        // 除了「没填」与「不认识」，每个类型都要有自己的标签：归到 other 的类型在面板上看不见
+        for (GuildChangeKind kind : EnumSet.complementOf(EnumSet.of(GuildChangeKind.GUILD_CHANGE_KIND_UNSPECIFIED,
+                GuildChangeKind.UNRECOGNIZED))) {
+            assertThat(GuildPushes.kindLabel(kind)).as(kind.name()).isNotEqualTo(GuildPushes.OTHER_KIND);
+        }
         for (String kind : GuildPushes.KIND_LABELS) {
             for (String outcome : List.of("ok", "offline", "error", "session_error")) {
                 assertThat(count(kind, outcome)).isZero();

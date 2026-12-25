@@ -103,7 +103,8 @@ final class BattleInboxRecoveryTest {
             var blocked=f.store.battleSettlement(budget(),request(92),true);assertEquals(InboxTips.FULL,blocked.getErrorMessage().getId());assertNull(f.item(92));
             var admin=new InboxAdminStore(f.base.jdbc,InboxRegistry.load(),new JdbcPlayerTables(f.base.jdbc),new InboxMetrics(f.base.metrics),f.clock::get);
             for(var mode:List.of(PlayerInboxVoidMode.PLAYER_INBOX_VOID_MODE_NORMAL,PlayerInboxVoidMode.PLAYER_INBOX_VOID_MODE_FORCE_MISMATCH)){
-                var result=admin.voidItem(budget(),new InboxAdminStore.VoidParams(1,DOMAIN,first.getSeq(),PlayerInboxVoidReason.PLAYER_INBOX_VOID_CANCELLED,"fixture","audit","fixture",mode));
+                var result=admin.voidItem(budget(),new InboxAdminStore.VoidParams(1,DOMAIN,first.getSeq(),PlayerInboxVoidReason.PLAYER_INBOX_VOID_CANCELLED,"fixture","audit","fixture",mode,
+                        com.game.proto.common.base.AdminApproval.getDefaultInstance()));
                 assertEquals(InboxTips.ITEM_STATE_CONFLICT,result.getErrorMessage().getId());assertEquals(1,f.item(91).getState());
             }
         }

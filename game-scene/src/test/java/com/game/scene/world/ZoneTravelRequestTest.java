@@ -707,11 +707,6 @@ class ZoneTravelRequestTest {
         }
 
         @Override
-        public boolean skillExists(int skillTableId) {
-            return delegate.skillExists(skillTableId);
-        }
-
-        @Override
         public boolean mirrorExists(int mirrorConfigId) {
             return delegate.mirrorExists(mirrorConfigId);
         }

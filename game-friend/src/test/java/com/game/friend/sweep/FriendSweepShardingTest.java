@@ -2,7 +2,6 @@ package com.game.friend.sweep;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -32,7 +31,7 @@ class FriendSweepShardingTest {
         stable.updateMembers(List.of("friend-1", "friend-2"));
 
         when(store.sweepTerminalRequests(eq(SweepStore.MODE_DELETE), eq(7), eq(100), anyLong(), any(),
-                argThat(f -> !f.isAll() && !f.isNone() && f.sql().startsWith("MOD(to_player_id,64) IN("))))
+                argThat(f -> !f.isNone() && f.args().size() < 64 && f.sql().startsWith("work_shard IN("))))
                 .thenReturn(new SweepStore.Result(5, 5, null));
         when(store.sweepIdleCapacityRows(eq(SweepStore.MODE_DELETE), eq(7), eq(100), anyLong(), any(),
                 argThat(f -> !f.isAll() && !f.isNone() && f.sql().startsWith("MOD(player_id,64) IN("))))
@@ -47,7 +46,7 @@ class FriendSweepShardingTest {
         }
 
         verify(store).sweepTerminalRequests(eq(SweepStore.MODE_DELETE), eq(7), eq(100), anyLong(), any(),
-                argThat(f -> f.sql().startsWith("MOD(to_player_id,64) IN(")));
+                argThat(f -> f.sql().startsWith("work_shard IN(")));
         verify(store).sweepIdleCapacityRows(eq(SweepStore.MODE_DELETE), eq(7), eq(100), anyLong(), any(),
                 argThat(f -> f.sql().startsWith("MOD(player_id,64) IN(")));
         assertThat(liveness.isClosed()).isTrue();
@@ -56,6 +55,6 @@ class FriendSweepShardingTest {
         WorkShard.Membership canary = new WorkShard.Membership(30_000L, clock::get);
         canary.setSelf("friend-canary");
         canary.updateMembers(List.of("friend-1", "friend-2"));
-        assertThat(canary.sqlFilter("friend_sweep_request", "to_player_id").isNone()).isTrue();
+        assertThat(canary.shardColumnFilter("friend_sweep_request", "work_shard").isNone()).isTrue();
     }
 }

@@ -14,7 +14,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * {@link BattleRedis} 的回复解析与编码纯函数（不连 Redis；做法同 {@code TeamMembershipReaderTest}）：{@code ENTER_READ} 的扁平回复 → {@link EnterRead}、
+ * {@link BattleRedis} 的回复解析与编码纯函数（不连 Redis）：{@code ENTER_READ} 的扁平回复 → {@link EnterRead}、
  * 待结算字段名的原始字节与规范判定（审计 RDS-11）、无符号十进制的解析与编码。
  */
 class BattleRedisReplyTest {
@@ -24,6 +24,22 @@ class BattleRedisReplyTest {
 
     private static byte[] s(String text) {
         return text.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** ENTER_READ 回复的扁平形状：TTL、锁字段个数 × 2、锁的键值对、其后全部是待结算字段（字段名用原始字节）。 */
+    private static List<Object> flatEnterRead(long ttl, Map<String, String> lock, List<SettlementField> settlements) {
+        List<Object> out = new ArrayList<>();
+        out.add(ttl);
+        out.add((long) lock.size() * 2);
+        lock.forEach((k, v) -> {
+            out.add(s(k));
+            out.add(s(v));
+        });
+        settlements.forEach(field -> {
+            out.add(field.rawName());
+            out.add(field.value());
+        });
+        return out;
     }
 
     private static Map<String, String> lock(String state) {
@@ -40,7 +56,7 @@ class BattleRedisReplyTest {
 
     @Test
     void 无锁无记录_TTL为负2_两个段都空() {
-        EnterRead read = BattleRedis.toEnterRead(BattleRedis.flatEnterRead(-2, Map.of(), List.of()));
+        EnterRead read = BattleRedis.toEnterRead(flatEnterRead(-2, Map.of(), List.of()));
 
         assertThat(read.lockTtlSec()).isEqualTo(-2);
         assertThat(read.lock()).isEmpty();
@@ -50,7 +66,7 @@ class BattleRedisReplyTest {
 
     @Test
     void 有锁无记录_字段齐全_b按无符号解析() {
-        EnterRead read = BattleRedis.toEnterRead(BattleRedis.flatEnterRead(155, lock("P"), List.of()));
+        EnterRead read = BattleRedis.toEnterRead(flatEnterRead(155, lock("P"), List.of()));
 
         assertThat(read.lockTtlSec()).isEqualTo(155);
         assertThat(read.lock()).isEqualTo(lock("P"));
@@ -62,7 +78,7 @@ class BattleRedisReplyTest {
     void 锁与记录都有_记录保持读出顺序_值原样() {
         byte[] first = {0x00, (byte) 0xFF, 0x0A, 0x00};
         byte[] second = {};
-        EnterRead read = BattleRedis.toEnterRead(BattleRedis.flatEnterRead(200, lock("F"),
+        EnterRead read = BattleRedis.toEnterRead(flatEnterRead(200, lock("F"),
                 List.of(SettlementField.of(BATTLE, first), SettlementField.of(5, second))));
 
         assertThat(read.lock().get(BattleRedis.FIELD_STATE)).isEqualTo("F");
@@ -75,7 +91,7 @@ class BattleRedisReplyTest {
 
     @Test
     void 无锁有记录_锁段长度0_记录紧跟其后() {
-        EnterRead read = BattleRedis.toEnterRead(BattleRedis.flatEnterRead(-2, Map.of(), List.of(SettlementField.of(9, s("x")))));
+        EnterRead read = BattleRedis.toEnterRead(flatEnterRead(-2, Map.of(), List.of(SettlementField.of(9, s("x")))));
 
         assertThat(read.lock()).isEmpty();
         assertThat(read.settlements()).containsExactly(SettlementField.of(9, s("x")));
@@ -84,7 +100,7 @@ class BattleRedisReplyTest {
     @Test
     void 整数项也可以是十进制字节串() {
         // Redisson 对多值回复里的整数给 Long；这里钉住解析对「整数以 bulk string 形式出现」同样成立，不依赖客户端版本
-        List<Object> flat = new ArrayList<>(BattleRedis.flatEnterRead(0, lock("P"), List.of()));
+        List<Object> flat = new ArrayList<>(flatEnterRead(0, lock("P"), List.of()));
         flat.set(0, s("-1"));
         flat.set(1, s("10"));
 
@@ -119,11 +135,11 @@ class BattleRedisReplyTest {
         for (String b : new String[] {"", "abc", "-5", "18446744073709551616", "1.5", " 7"}) {
             Map<String, String> lock = lock("P");
             lock.put("b", b);
-            assertThat(BattleRedis.toEnterRead(BattleRedis.flatEnterRead(60, lock, List.of())).lockBattleId()).as("b=%s", b).isZero();
+            assertThat(BattleRedis.toEnterRead(flatEnterRead(60, lock, List.of())).lockBattleId()).as("b=%s", b).isZero();
         }
         Map<String, String> max = lock("P");
         max.put("b", "18446744073709551615");
-        assertThat(BattleRedis.toEnterRead(BattleRedis.flatEnterRead(60, max, List.of())).lockBattleId()).isEqualTo(-1L);
+        assertThat(BattleRedis.toEnterRead(flatEnterRead(60, max, List.of())).lockBattleId()).isEqualTo(-1L);
     }
 
     @Test
@@ -148,7 +164,7 @@ class BattleRedisReplyTest {
         byte[] otherInvalid = {(byte) 0xC0, (byte) 0xFE, '1'};   // 按 UTF-8 解码会和上一个变成同一个串（都是两个 U+FFFD + "1"）
         assertThat(new String(invalidUtf8, StandardCharsets.UTF_8)).isEqualTo(new String(otherInvalid, StandardCharsets.UTF_8));
 
-        EnterRead read = BattleRedis.toEnterRead(BattleRedis.flatEnterRead(-2, Map.of(), List.of(
+        EnterRead read = BattleRedis.toEnterRead(flatEnterRead(-2, Map.of(), List.of(
                 new SettlementField(invalidUtf8, s("a")), new SettlementField(otherInvalid, s("b")))));
 
         // 两个字段都在（没有因为解码成同一个 String 而互相覆盖），原始字节一字不差——拿它去 HDEL 才删得到

@@ -1,136 +1,72 @@
 package com.game.scene.world;
 
-import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
+import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * AOI 服务器压力裁表监控（L625，对齐 mmorpg {@code AoiLoadMonitor}）：
- * <ul>
- *   <li>按模拟步耗时 / 步长的指数滑动平均（EMA）计算负载比；</li>
- *   <li>0.5 以下为 0 压、0.9 及以上为满压 1.0，量化为 0..10 共 11 档（带防抖、每秒最多变档一次）；</li>
- *   <li>暴露低基数 Micrometer 读数：{@code scene_aoi_load_ema_ratio}、{@code scene_aoi_load_pressure_level}、
- *       {@code scene_aoi_load_effective_capacity}。</li>
- * </ul>
+ * 服务器压力监测（主仓 {@code spatial/system/aoi_load.h} 的 {@code AoiLoadMonitor}，规则见主仓 {@code docs/design/aoi-directed-interest.md}
+ * 「服务器压力」）：每个模拟步报一次耗时，利用率 = 耗时 / 步长，指数平均以后换成 0～{@value #LEVELS} 档压力，
+ * 压力决定每个观察者最多显示多少人。逻辑线程忙不过来时少显示、少同步几个，先保住模拟步不超时。
+ *
+ * <p>只看模拟步自己的耗时，处理客户端请求的时间不算。只在场景逻辑线程上使用。
+ * shortcut: 阈值没有压测数据支撑，跑出 AOI 压测基线以后两版一起校准。
  */
-public final class AoiLoadMonitor {
+final class AoiLoadMonitor {
 
-    static final double DEFAULT_ALPHA = 0.25;
-    static final double LOW_RATIO = 0.5;
-    static final double HIGH_RATIO = 0.9;
-    static final int MAX_PRESSURE_LEVEL = 10;
-    static final long MIN_UPDATE_INTERVAL_MS = 1_000L;
-    static final int DEBOUNCE_SAMPLES = 2;
+    private static final Logger log = LoggerFactory.getLogger(AoiLoadMonitor.class);
 
-    private final int baseCapacity;
-    private final double alpha;
+    /** 每步的平滑权重：20 FPS 下时间常数约 1 秒。 */
+    static final double SMOOTHING = 0.05;
+    /** 压力最多每秒决定一次。 */
+    static final long DECISION_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /** 平滑利用率到这里之前压力为 0。 */
+    static final double LOW_UTILIZATION = 0.5;
+    /** 到这里压力最大。 */
+    static final double HIGH_UTILIZATION = 0.9;
+    static final int LEVELS = 10;
+    /** 偏离当前档超过 3/4 档才换档，档位边界上的抖动不会让容量来回变。 */
+    static final double HYSTERESIS_LEVELS = 0.75;
+    /** 不受压时、压力最大时，服务器允许每个观察者显示的人数。 */
+    static final int CAPACITY_MAX = 200;
+    static final int CAPACITY_MIN = 20;
 
-    private boolean initialized;
-    private double emaRatio;
-    private int pressureLevel;
-    private int effectiveCapacity;
-    private int pendingLevel;
-    private int pendingStreak;
-    private long lastLevelChangeMs = Long.MIN_VALUE;
+    private double smoothedUtilization;
+    private long sinceDecisionNanos;
+    private int level;
 
-    public AoiLoadMonitor(int baseCapacity, MeterRegistry registry) {
-        this(baseCapacity, DEFAULT_ALPHA, registry);
-    }
-
-    AoiLoadMonitor(int baseCapacity, double alpha, MeterRegistry registry) {
-        if (baseCapacity < 1) {
-            throw new IllegalArgumentException("baseCapacity 必须为正数: " + baseCapacity);
-        }
-        if (alpha <= 0.0 || alpha > 1.0) {
-            throw new IllegalArgumentException("EMA alpha 必须在 (0, 1] 内: " + alpha);
-        }
-        this.baseCapacity = baseCapacity;
-        this.alpha = alpha;
-        this.effectiveCapacity = baseCapacity;
-        if (registry != null) {
-            Gauge.builder("scene_aoi_load_ema_ratio", this, AoiLoadMonitor::emaRatio)
-                    .description("Scene simulation step duration / interval EMA ratio")
-                    .register(registry);
-            Gauge.builder("scene_aoi_load_pressure_level", this, AoiLoadMonitor::pressureLevel)
-                    .description("AOI load pressure level (0..10)")
-                    .register(registry);
-            Gauge.builder("scene_aoi_load_effective_capacity", this, AoiLoadMonitor::effectiveCapacity)
-                    .description("Current effective AOI interest list capacity")
-                    .register(registry);
-        }
-    }
-
-    /**
-     * 记录一次模拟步耗时。若压力档位（与有效容量）发生变化则返回 {@code true}，调用方应同步到 {@link ViewIndex#setEffectiveCapacity}。
-     */
-    public boolean recordStep(double stepDurationMs, double stepIntervalMs, long nowMs) {
-        if (stepIntervalMs <= 0.0) {
+    /** 报一个模拟步的耗时。返回 true 表示到了做决定的时候，调用方把 {@link #serverCapacity()} 写进各场景。 */
+    boolean observe(long stepNanos) {
+        double utilization = Math.max(0, (double) stepNanos / SceneTicker.STEP_NANOS);
+        smoothedUtilization += SMOOTHING * (utilization - smoothedUtilization);
+        sinceDecisionNanos += SceneTicker.STEP_NANOS;
+        if (sinceDecisionNanos < DECISION_INTERVAL_NANOS) {
             return false;
         }
-        double ratio = Math.max(0.0, stepDurationMs / stepIntervalMs);
-        if (!initialized) {
-            emaRatio = ratio;
-            initialized = true;
-        } else {
-            emaRatio = alpha * ratio + (1.0 - alpha) * emaRatio;
+        sinceDecisionNanos = 0;
+        double scaled = LEVELS * Math.clamp(
+                (smoothedUtilization - LOW_UTILIZATION) / (HIGH_UTILIZATION - LOW_UTILIZATION), 0.0, 1.0);
+        if (Math.abs(scaled - level) > HYSTERESIS_LEVELS) {
+            int previous = level;
+            level = (int) Math.round(scaled);
+            log.info("AOI pressure level changed: {} -> {} of {}, smoothed step utilization {}%", previous, level, LEVELS,
+                    utilizationPercent());
         }
-        int targetLevel = quantizeLevel(emaRatio);
-        if (targetLevel == pressureLevel) {
-            pendingLevel = targetLevel;
-            pendingStreak = 0;
-            return false;
-        }
-        if (targetLevel == pendingLevel) {
-            pendingStreak++;
-        } else {
-            pendingLevel = targetLevel;
-            pendingStreak = 1;
-        }
-        if (pendingStreak < DEBOUNCE_SAMPLES) {
-            return false;
-        }
-        if (lastLevelChangeMs != Long.MIN_VALUE && nowMs - lastLevelChangeMs < MIN_UPDATE_INTERVAL_MS) {
-            return false;
-        }
-        pressureLevel = targetLevel;
-        pendingStreak = 0;
-        lastLevelChangeMs = nowMs;
-        effectiveCapacity = computeEffectiveCapacity(baseCapacity, pressureLevel);
         return true;
     }
 
-    static int quantizeLevel(double emaRatio) {
-        if (emaRatio <= LOW_RATIO) {
-            return 0;
-        }
-        if (emaRatio >= HIGH_RATIO) {
-            return MAX_PRESSURE_LEVEL;
-        }
-        double norm = (emaRatio - LOW_RATIO) / (HIGH_RATIO - LOW_RATIO);
-        return Math.min(MAX_PRESSURE_LEVEL, Math.max(0, (int) Math.round(norm * MAX_PRESSURE_LEVEL)));
+    /** 平滑后的模拟步耗时占步长的百分数。 */
+    int utilizationPercent() {
+        return (int) Math.round(smoothedUtilization * 100);
     }
 
-    /** 0 档满容；10 档收缩到 max(1, baseCapacity / 5)，中间线性插值。 */
-    static int computeEffectiveCapacity(int baseCapacity, int level) {
-        int minCap = Math.max(1, baseCapacity / 5);
-        if (level <= 0) {
-            return baseCapacity;
-        }
-        if (level >= MAX_PRESSURE_LEVEL) {
-            return minCap;
-        }
-        int span = baseCapacity - minCap;
-        return Math.max(minCap, baseCapacity - (int) Math.round(span * (level / (double) MAX_PRESSURE_LEVEL)));
+    /** 当前压力的百分数：0 = 不受压，100 = 容量降到 {@value #CAPACITY_MIN}。 */
+    int pressurePercent() {
+        return level * 100 / LEVELS;
     }
 
-    public double emaRatio() {
-        return emaRatio;
-    }
-
-    public int pressureLevel() {
-        return pressureLevel;
-    }
-
-    public int effectiveCapacity() {
-        return effectiveCapacity;
+    /** 当前压力下，服务器允许每个观察者显示的人数。 */
+    int serverCapacity() {
+        return CAPACITY_MAX - level * (CAPACITY_MAX - CAPACITY_MIN) / LEVELS;
     }
 }

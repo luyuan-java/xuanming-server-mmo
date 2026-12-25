@@ -1,0 +1,70 @@
+# 排行榜告警（对齐主仓 deploy/k8s/rank-alerts.yaml）。写接口结局由 com.game.rank.RankProvider 注册，其余由 com.game.rank.RankRewardWorker 注册，
+# 计数都在启动时建出全部序列。
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: rank-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: rank.sql
+      interval: 60s
+      rules:
+        - alert: RankWriteFailing
+          expr: |
+            sum by (namespace, operation) (rate(game_rank_write_total{outcome="error"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "排行榜权威写持续失败（{{ $labels.operation }}）"
+            description: "SQL 失败、超时或结果未知；这类请求不算写成功。查 game-rank 到数据库的连接、锁等待与路由写闸。生产者会用原请求重试，不要手工补分。"
+    - name: rank.reward
+      interval: 60s
+      rules:
+        - alert: RankRewardScanFailing
+          expr: |
+            sum by (namespace) (rate(game_rank_reward_scan_total{outcome="error"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "排行榜持久奖励查询持续失败"
+            description: "工作器读不出到期榜奖，新封榜的奖励会一直不发。查 game-rank 到数据库的连接与锁等待。"
+        - alert: RankRewardDispatchFailing
+          expr: |
+            sum by (namespace, outcome) (rate(game_rank_reward_dispatch_total{outcome=~"error|unknown|rejected"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "排行榜邮件奖励持续未能确认投递（{{ $labels.outcome }}）"
+            description: "error = 本服 SQL 或签名失败，unknown = 邮件结果未知，rejected = 邮件明确拒收但可再投。只有拿到邮件号且终态已提交才算投递成功；工作器会按原奖励号重投，不要手工改行。"
+        - alert: RankRewardOverdue
+          expr: |
+            max by (namespace) (game_rank_reward_due_delay_seconds) > 900
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "排行榜邮件奖励逾期未结算"
+            description: "最早到期的榜奖已经等了 15 分钟以上（工作器读不出来时这个值停在上一次）。查 game-rank 到 game-mail 的调用与 rank_mail_reward 里 status=1 的行；不要绕过 game-mail 直接发资产。"
+        - alert: RankRewardInvalidPayload
+          expr: |
+            sum by (namespace) (increase(game_rank_reward_dispatch_total{outcome="invalid"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "排行榜奖励的封榜原件损坏"
+            description: "附件解不开，或没有写定的过期时刻，这条榜奖没有发出。日志「mail reward attachments cannot be decoded」给出奖励号。在发件截止点（过期前 24 小时）之前修好 rank_mail_reward 那一行，工作器会照常投；一直不修，过期 1 小时后转为放弃。"
+        - alert: RankRewardAbandoned
+          expr: |
+            sum by (namespace) (increase(game_rank_reward_dispatch_total{outcome="abandoned"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "排行榜结算奖励进入永久放弃终态"
+            description: "过期 1 小时后用原请求核对仍被邮件拒收（一直没有投成），或拒收次数到顶、原件损坏、收件角色已删（这一种只打 INFO 日志，不用处理）。日志「mail reward abandoned」给出奖励号；处理步骤见 docs/design/leaderboard.md「放弃的榜奖怎么处理」，先查邮件里有没有这封信再决定重投还是补偿。"

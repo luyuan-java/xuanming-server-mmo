@@ -2,6 +2,7 @@ package com.game.pbmysql;
 
 import static com.game.pbmysql.MysqlSyntax.escapeName;
 
+import com.game.common.workshard.WorkShard.SqlFilter;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.Message;
@@ -359,6 +360,22 @@ public final class PbMysql {
             throws SQLException {
         TableSchema t = schema(type);
         return queryList(conn, t, t.selectSql() + " WHERE " + normalizeWhere(where), sqlArgs(args));
+    }
+
+    /**
+     * 后台按片扫描：片条件 {@code shards} 写在最前，一片都不负责就不发 SQL；TiDB 上这张表按同一列分了区时只读那几个分区
+     * （{@link SqlFilter#from}）。{@code where} 同 {@link #findAll}，可以带 ORDER BY / LIMIT，但不能为空。
+     */
+    public <T extends Message> List<T> findAllInShards(Connection conn, Class<T> type, SqlFilter shards, String where, Object... args)
+            throws SQLException {
+        if (shards.isNone()) {
+            return List.of();
+        }
+        TableSchema t = schema(type);
+        boolean partitioned = !t.tidbPartitionColumn().isEmpty() && TidbLayout.onTiDb(conn);
+        String source = shards.from(escapeName(t.tableName()), t.tidbPartitionColumn(), partitioned);
+        return queryList(conn, t, "SELECT " + t.columnListSql() + " FROM " + source + " WHERE " + shards.sql() + " AND " + where,
+                sqlArgs(shards.argsThen(args)));
     }
 
     /**

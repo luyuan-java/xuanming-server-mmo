@@ -45,7 +45,7 @@ class MatchInternalServiceImplTest {
     private final FakeGatherLauncher gather = new FakeGatherLauncher();
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
-    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
+    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null);
     private final ActivityBattleService service = service(precheck);
 
     private ActivityBattleService service(MemberPrecheck check) {
@@ -112,6 +112,13 @@ class MatchInternalServiceImplTest {
         assertThat(precheck.rosters).isEmpty();
         assertThat(tickets.calls).isEmpty();
         assertThat(internal()).isEqualTo(1);
+    }
+
+    /** 清不了只能回异常：回 true 会让注销流程以为没有剩，回 false 会让它每 100 毫秒来一次。 */
+    @Test
+    void 注销清理没接库就回异常_不冒充清完() {
+        CompletableFuture<Boolean> purge = new MatchInternalServiceImpl(service, Runnable::run, props).purgeRemovedRole(7L);
+        assertThat(purge.isCompletedExceptionally()).isTrue();
     }
 
     @Test

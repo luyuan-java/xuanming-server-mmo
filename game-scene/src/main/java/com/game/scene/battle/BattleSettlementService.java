@@ -2,6 +2,7 @@ package com.game.scene.battle;
 
 import static com.game.scene.world.SceneMessageIds.push;
 
+import com.game.player.store.state.MailOutboxEntryState;
 import com.game.proto.BattleItemEntry;
 import com.game.proto.BattleMonsterDefeat;
 import com.game.proto.BattleSettlementData;
@@ -22,8 +23,10 @@ import com.game.scene.player.Wallet;
 import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.SortedMap;
 import java.util.TreeMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,9 +38,10 @@ import org.slf4j.LoggerFactory;
  *   <li>a 归属：{@code settlement.player_id == 玩家} 且 battle_id ≠ 0，否则 DISCARDED（不应用、不销账、不毒化合法重投）；</li>
  *   <li>b 账本命中 → ALREADY_APPLIED（不推 150）；</li>
  *   <li>c 交出冻结中或账本损坏 → DEFERRED，零副作用；</li>
- *   <li>d <b>金币先行</b>：唯一会正常失败的入账，失败（封禁 / 溢出 / 冻结）→ DEFERRED，此前没有任何副作用；</li>
+ *   <li>d <b>货币先行</b>：唯一会正常失败的入账，全部币种先预检再逐项入账，任何一种过不了（封禁 / 溢出 / 冻结）→ DEFERRED，此前没有任何副作用；</li>
  *   <li>e–j 气血法力（夹到上限、阵亡回满，不推属性消息）→ 宝宝（有条目推一次 184）→ 经验（只打日志）→ 消耗（按持有夹紧、格子号升序）→
- *       掉落（主包放不下的改投临时格，再放不下丢失并 ERROR）→ 击杀事实；每步单独 try / catch，出错只记 ERROR、继续；</li>
+ *       掉落（主包放不下的改投临时格，再放不下丢失并 ERROR）→ 击杀事实；每步单独 try / catch，出错只记 ERROR、继续；
+ *       切磋、首领试炼与护卫救援跳过气血法力与宝宝两步（{@link #leavesFieldVitalsAlone}）；</li>
  *   <li>k 在 e–j 的 {@code finally} 里登记账本（金币一旦入账就一定登记）；</li>
  *   <li>l 请求一次在线存盘。</li>
  * </ol>
@@ -73,6 +77,33 @@ public final class BattleSettlementService {
             }
         }
         return true;
+    }
+
+    /**
+     * 场外的气血、法力与出战宝宝不参与的战斗（基线 {@code LeavesFieldVitalsAlone}）：切磋（带不带自定义规则都算）、首领试炼与护卫救援。
+     * 备战以满血满蓝、不带道具入场，结算也不回写；两头用同一个判据，只写一头就会变成残血进去、满血出来。经验、银两、掉落与击杀照常结算。
+     */
+    static boolean leavesFieldVitalsAlone(int matchMode, int bossTrialKind) {
+        return matchMode == com.game.proto.match.MatchMode.MATCH_MODE_PVP_CHALLENGE_VALUE
+                || com.game.battle.engine.BattleConstants.isBossTrialOrRescueKind(bossTrialKind);
+    }
+
+    /**
+     * 应用一份作废结算：不会再有真正的结算，放回本局道具预留、让瑞兽活动收回本局占用、退还战书预扣的银两，再记一条空明细的 VOID 近期战果。
+     * 不碰血蓝、宝宝、货币产出、经验、道具、任务与赛季；解冻、放锁与推送由调用方在存盘确认之后统一做。
+     */
+    private void applyVoid(ScenePlayer player, BattleSettlementData settlement) {
+        long battleId = settlement.getBattleId();
+        player.battleReservations().release(battleId);
+        if (festivalBeastService != null) {
+            // 不给世界 = 不在这里发起存盘：存盘由调用方在记完收件箱水位 / 战斗账本之后统一发起，不能抢先落一份半成品快照
+            festivalBeastService.onBattlePrepareCancelledOrVoid(null, player, battleId);
+        }
+        if (jianghuService != null) {
+            // 入不了账时标记留着、作废照常记已应用：终局复核会按同一个 ABORT 接着退
+            jianghuService.refundPendingSilverFee(player, battleId, "void_settlement");
+        }
+        recordVoidBattleResult(player, settlement);
     }
 
     private void recordVoidBattleResult(ScenePlayer player, BattleSettlementData settlement) {
@@ -233,12 +264,18 @@ public final class BattleSettlementService {
                             Long.toUnsignedString(player.playerId()), Long.toUnsignedString(settlement.getBattleId()));
                     return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
                 }
-                // 场景侧短路：不回写血蓝/宠物/货币/经验/道具/任务/赛季额度，只记一条空明细 VOID 近期战果并释放本局道具预留；
-                // 存盘确认后由调用方统一解冻、放锁并推 BattleEndS2C{outcome=VOID}。
-                player.battleReservations().release(settlement.getBattleId());
-                recordVoidBattleResult(player, settlement);
+                applyVoid(player, settlement);
                 return Result.APPLIED;
             }
+            SettlementCurrencies currencies = SettlementCurrencies.of(settlement);
+            if (currencies.verdict() != SettlementCurrencies.Verdict.VALID) {
+                return rejectedCurrencies(player, settlement, currencies.verdict());
+            }
+            if (progressCannotBeRecorded(player, settlement)) {
+                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
+            }
+            SortedMap<Integer, Long> currencyGains = currencies.gains();
+            long explicitSilver = currencyGains.getOrDefault(Wallet.GOLD, 0L);
             boolean isGuildWar = com.game.battle.engine.BattleConstants.isGuildWarMatchMode(settlement.getMatchMode());
             boolean isJianghuDuel = settlement.getMatchMode() == com.game.battle.engine.BattleConstants.MATCH_MODE_JIANGHU_DUEL;
             boolean festivalBattle = isFestivalBeast(settlement);
@@ -248,12 +285,18 @@ public final class BattleSettlementService {
             long now = currency.nowSeconds();
             long nowMs = clock.epochMillis();
             if (isolatedMode) {
-                // 天墉生死状一期：零经验/零银两/零 660 装备材料/零赛季试炼游历外溢，仅落战败社交印记。
+                // 天墉生死状：零经验/零银两/零 660 装备材料/零赛季试炼游历外溢，只结清战书银两与金帖、落战败印记。
                 if (isJianghuDuel) {
+                    Map<Integer, Long> writ = Map.of();
                     if (jianghuService != null) {
-                        jianghuService.applyDuelSettlement(player, settlement);
+                        var duel = jianghuService.applySettlement(player, settlement);
+                        if (duel.deferredReason() != null) {
+                            return new Result(Outcome.DEFERRED, duel.deferredReason());
+                        }
+                        writ = duel.consumed();
                     }
-                    recordBattleResult(world, player, settlement, 0L, Map.of(), Map.of(),
+                    player.battleReservations().release(settlement.getBattleId());
+                    recordBattleResult(world, player, settlement, 0L, Map.of(), writ,
                             com.game.scene.progression.BattleProgressionRules.BattleProgressionDelta.NONE);
                     return Result.APPLIED;
                 }
@@ -263,11 +306,12 @@ public final class BattleSettlementService {
                     if (festivalBattle) {
                         markNormalBossTrialIfCleared(player, settlement);
                     }
+                    player.battleReservations().release(settlement.getBattleId());
                     recordBattleResult(world, player, settlement, 0L, Map.of(), Map.of(),
                             com.game.scene.progression.BattleProgressionRules.BattleProgressionDelta.NONE);
                     return Result.APPLIED;
                 }
-                var prepared = prepareProgression(player, settlement, nowMs, 0L);
+                var prepared = prepareProgression(player, settlement, nowMs, explicitSilver);
                 var delta = prepared.delta();
                 var economyCandidate = prepared.candidateLedger();
                 long silverBefore = silverBeforeInCandidateWeek(player.clientRequestLedger().battleEconomy(), economyCandidate);
@@ -291,7 +335,7 @@ public final class BattleSettlementService {
                     if (silverTip == Wallet.BLOCKED) {
                         // 被产出封禁跳过银两时，绝不消耗本周银两软上限额度。
                         economyCandidate = economyCandidate.toBuilder().setBattleSilverThisWeek(silverBefore).build();
-                        delta = delta.withSilverBlocked(silverBefore);
+                        delta = delta.withSilverBlocked();
                         log.warn("隔离模式战斗银两奖励按产出封禁跳过 battle={} player={} silver={}",
                                 Long.toUnsignedString(settlement.getBattleId()), Long.toUnsignedString(player.playerId()), silverToCredit);
                     } else {
@@ -310,23 +354,22 @@ public final class BattleSettlementService {
                         delta = delta.withLevelProgress(lp);
                     }
                 }
+                player.battleReservations().release(settlement.getBattleId());
                 markNormalBossTrialIfCleared(player, settlement);
                 recordBattleResult(world, player, settlement, actualSilver, Map.of(), Map.of(), delta);
                 return Result.APPLIED;
-            }
-            long explicitSilver = com.game.scene.progression.BattleProgressionRules.extractExplicitSilver(settlement);
-            if (explicitSilver < 0L) {
-                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_CURRENCY);
             }
             var prepared = prepareProgression(player, settlement, nowMs, explicitSilver);
             var delta = prepared.delta();
             var economyCandidate = prepared.candidateLedger();
             long silverBefore = silverBeforeInCandidateWeek(player.clientRequestLedger().battleEconomy(), economyCandidate);
-            long gold = delta.silverGain();
-            int goldTip = gold > 0L ? currency.checkAdd(player, Wallet.GOLD, gold, now) : 0;
-            // 产出封禁是明确跳过该奖励的业务决定；冻结、溢出等仍须整笔延后，不能丢掉应补发的金币。
-            if (gold < 0L || goldTip != 0 && goldTip != Wallet.BLOCKED)
+            // 流通银两以周软上限算完的数为准，其余币种照结算原样。产出封禁是明确跳过这一种的业务决定；冻结、溢出等仍须整笔延后，
+            // 不能丢掉应补发的奖励。
+            currencyGains.put(Wallet.GOLD, delta.silverGain());
+            Map<Integer, Long> blockedGains = new TreeMap<>();
+            if (precheckCurrencies(player, currencyGains, blockedGains, now) != 0) {
                 return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_CURRENCY);
+            }
             if (attributeService != null && delta.expGain() != 0L) {
                 if (com.game.scene.progression.BattleProgressionRules.resolveLevelForExp(
                         player.level(), player.progression().totalExp(), delta.expGain(),
@@ -343,15 +386,16 @@ public final class BattleSettlementService {
                 return new Result(Outcome.DEFERRED,SettlementResult.DEFERRED_LEDGER);
             if(petState.getActivePetId()!=0&&!owned.contains(petState.getActivePetId()))
                 return new Result(Outcome.DEFERRED,SettlementResult.DEFERRED_LEDGER);
+            if(carriesConfigUnknownHere(player,settlement))return new Result(Outcome.DEFERRED,SettlementResult.DEFERRED_LEDGER);
             var known=pets.buildList(player).getPetsList();
             var applicablePets=new java.util.ArrayList<com.game.proto.BattlePetSettlementData>();
             java.util.Set<Long> seen=new java.util.HashSet<>();
             for(var entry:settlement.getPetsList()){
                 if(entry.getPetId()==0||!seen.add(entry.getPetId())||!entry.getUnknownFields().asMap().isEmpty())
                     return new Result(Outcome.DEFERRED,SettlementResult.DEFERRED_LEDGER);
-                // PetService正式面板仅在pool/table均存在时给正maxHealth；永久缺失只跳此子效果。
+                // 战斗期间转走的宝宝、没配宝宝属性池的节点：只跳过这一只的战后终值，其余照常（种类查不到的上面已经整笔延后）。
                 if(!owned.contains(entry.getPetId())||known.stream().noneMatch(p->p.getPetId()==entry.getPetId()&&p.getDerived().getMaxHealth()>0)){
-                    log.warn("战斗宠物子效果不再适用 reason=retired_or_missing_config battle={} pet={}",
+                    log.warn("pet result skipped, the rest of the settlement still applies reason=not_owned_or_pool_missing battle={} pet={}",
                             Long.toUnsignedString(settlement.getBattleId()),Long.toUnsignedString(entry.getPetId()));
                     continue;
                 }
@@ -365,9 +409,6 @@ public final class BattleSettlementService {
             }
             for(var item:settlement.getItemsGainedList())if(item.getItemTableId()!=0&&item.getCount()!=0)
                 gained.merge(item.getItemTableId(),clampCount(item.getCount()),(a,b)->Math.min(a+b,UINT32_MAX));
-            // 配置行已被新版本删掉的掉落 / 消耗：只剔除这一项（记 ERROR 与计数），其余照常应用——同宠物缺配置只跳子效果。
-            dropRetiredItems(settlement.getBattleId(),consumed,ItemKind.CONSUME_CONFIG_MISSING);
-            dropRetiredItems(settlement.getBattleId(),gained,ItemKind.DROP_CONFIG_MISSING);
             // 产出封禁口径与主仓统一：被全服或个人产出封禁的掉落项跳过（解封不补发），其余奖励照常 APPLIED。
             dropBlockedItems(player,settlement.getBattleId(),gained);
             Map<Integer,Long> shortfalls=new TreeMap<>(Integer::compareUnsigned);
@@ -377,55 +418,50 @@ public final class BattleSettlementService {
                 if(avail<wanted)shortfalls.put(config,wanted-avail);
             });
             var bag=bags.prepareBattle(player, settlement.getBattleId(), consumed, gained);
-            boolean itemsMailed = false;
-            if(bag.tip()!=0) {
-                boolean bagSpaceFull = !gained.isEmpty()
-                        && bag.tip() != Bag.INVALID_PARAM
-                        && bag.tip() != BagService.REFUSED
-                        && bag.tip() != BagService.ITEM_BLOCKED;
-                if (bagSpaceFull && mailOutboxService != null && mailOutboxService.canEnqueueBattleOverflow(player, gained)) {
-                    var consumeOnly = bags.prepareBattle(player, settlement.getBattleId(), consumed, Map.of());
-                    if (consumeOnly.tip() == 0) {
-                        bag = consumeOnly;
-                        itemsMailed = true;
-                    } else {
-                        return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
-                    }
-                } else {
-                    return new Result(Outcome.DEFERRED,SettlementResult.DEFERRED_LEDGER);
+            List<MailOutboxEntryState> overflowMails = null;
+            if (bag.tip() == Bag.NO_SPACE) {
+                // 两个包都放不下：整批掉落改投邮件；邮件也收不下才延后，玩家腾出格子时收件箱凭这个原因马上续做
+                overflowMails = prepareOverflowMails(player, settlement.getBattleId(), gained);
+                if (overflowMails == null) {
+                    return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_BAG_FULL);
                 }
+                bag = bags.prepareBattle(player, settlement.getBattleId(), consumed, Map.of());
+            }
+            if (bag.tip() != 0) {
+                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
             }
             var captured = pets.prepareCapturedPets(player, settlement.getCapturedPetTableIdsList());
             if (captured.tip() != 0) return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
             // 正常业务拒绝已全部预检。普通异常交给组合根不存盘隔离，绝不逐步catch后登记APPLIED。
-            if (itemsMailed && !mailOutboxService.enqueueBattleOverflow(player, settlement.getBattleId(), gained)) {
-                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
+            if (blockedGains.containsKey(Wallet.GOLD)) {
+                // 没入账的银两不占本周软上限
+                economyCandidate = economyCandidate.toBuilder().setBattleSilverThisWeek(silverBefore).build();
+                delta = delta.withSilverBlocked();
             }
-            long actualGold = 0L;
-            if (gold > 0L) {
-                if (goldTip == Wallet.BLOCKED) {
-                    economyCandidate = economyCandidate.toBuilder().setBattleSilverThisWeek(silverBefore).build();
-                    delta = delta.withSilverBlocked(silverBefore);
-                    log.warn("战斗金币奖励按产出封禁跳过，其它结算仍应用 battle={} player={} gold={}",
-                            Long.toUnsignedString(settlement.getBattleId()), Long.toUnsignedString(player.playerId()), gold);
-                } else {
-                    var change = currency.add(player, Wallet.GOLD, gold, AssetAudit.Reason.BATTLE_REWARD, settlement.getBattleId(), now);
-                    if (change.tipId() != 0) throw new IllegalStateException("战斗金币预检与同任务提交不一致");
-                    actualGold = gold;
-                }
-            }
+            blockedGains.forEach((type, amount) -> log.warn("metric=battle_settlement_currency_blocked battle_id={} player={} currency_type={} amount={}; "
+                            + "currency gain is blocked, this currency is skipped and the rest of the settlement still applies",
+                    Long.toUnsignedString(settlement.getBattleId()), Long.toUnsignedString(player.playerId()), type, amount));
+            creditCurrencies(player, settlement.getBattleId(), currencyGains, now);
             if (delta.ledgerChanged()) {
                 player.clientRequestLedger().setBattleEconomy(economyCandidate);
             }
             bag.commitBattle(settlement.getBattleId());
+            if (overflowMails != null) {
+                overflowMails.forEach(player.mailOutbox()::append);
+            }
             player.battleReservations().release(settlement.getBattleId());
-            applyVitals(player,settlement);
+            boolean writesFieldVitals = !leavesFieldVitalsAlone(settlement.getMatchMode(), settlement.getBossTrialKind());
+            if (writesFieldVitals) {
+                applyVitals(player, settlement);
+            }
             pets.commitCapturedPets(player, captured);
             if (!captured.pets().isEmpty()) {
                 world.sendTo(player, push(notifyPetListChanged,
                         PetListChangedS2C.newBuilder().setPets(pets.buildList(player)).build()));
             }
-            pets.applyBattleSettlement(player,applicablePets);
+            if (writesFieldVitals) {
+                pets.applyBattleSettlement(player, applicablePets);
+            }
             // 应用时战斗冻结已不在（判废期限已过才到达）：本局消耗的物品可能已在解冻之后经交易 / 帮会托管转走。夹紧照旧（不能扣成负数），
             // 另记专用计数与 WARN 供对账——它说明「冻结覆盖 Match 终局宽限 + 收件箱投递余量」这条不变量被打破了。
             boolean released=!shortfalls.isEmpty()&&player.battle().freeze()==null;
@@ -455,27 +491,118 @@ public final class BattleSettlementService {
                 if (got > 0) actualConsumed.put(cfg, got);
             });
             markNormalBossTrialIfCleared(player, settlement);
-            recordBattleResult(world, player, settlement, actualGold, gained, actualConsumed, delta, itemsMailed);
+            recordBattleResult(world, player, settlement, currencyGains, gained, actualConsumed, delta, overflowMails != null);
+            recordHostedRecap(player, settlement, currencyGains, gained, delta);
             return Result.APPLIED;
         }finally{player.battle().setApplying(false);}
     }
 
+    /** 掉落两个包都放不下时备好改投的邮件，不改玩家；null = 邮件也收不下。 */
+    private List<MailOutboxEntryState> prepareOverflowMails(ScenePlayer player, long battleId, Map<Integer, Long> gained) {
+        return mailOutboxService == null ? null : mailOutboxService.prepareBattleOverflow(player, battleId, gained);
+    }
+
+    private static Result rejectedCurrencies(ScenePlayer player, BattleSettlementData settlement, SettlementCurrencies.Verdict verdict) {
+        log.error("battle settlement currencies rejected, deferring the whole settlement without side effects "
+                        + "verdict={} player={} battle_id={} gold_gain={} currency_gains={}", verdict,
+                Long.toUnsignedString(player.playerId()), Long.toUnsignedString(settlement.getBattleId()),
+                Long.toUnsignedString(settlement.getGoldGain()), settlement.getCurrencyGainsCount());
+        return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_CURRENCY);
+    }
+
     /**
-     * 剔除物品配置行已不存在的条目（新版本删了这一行）：剩下的照常进整包候选。只认「表里没有这一行」；行还在但语义未知（未知字段、堆叠上限 0）
-     * 仍由整包候选拒绝、整笔延后，不在这里放过。每剔除一项记一次 {@code kind}（低基数）与一行 ERROR。
+     * 逐币种预检入账，不改玩家：数额为 0 的去掉，被全服或个人产出封禁的从 {@code gains} 挪到 {@code blocked}（要不要因此整笔延后由调用方定）。
+     *
+     * @return 0 = 剩下的都能入账；否则是第一种过不了的提示码（冻结、余额溢出），调用方整笔延后
      */
-    private void dropRetiredItems(long battleId, Map<Integer, Long> counts, ItemKind kind) {
-        for (var it = counts.entrySet().iterator(); it.hasNext(); ) {
-            var entry = it.next();
-            if (bags.tables().item(entry.getKey()) != null) {
+    private int precheckCurrencies(ScenePlayer player, SortedMap<Integer, Long> gains, Map<Integer, Long> blocked, long nowSeconds) {
+        for (var it = gains.entrySet().iterator(); it.hasNext(); ) {
+            var gain = it.next();
+            if (gain.getValue() == 0L) {
+                it.remove();
                 continue;
             }
-            it.remove();
-            metrics.item(kind);
-            log.error("战斗结算的物品配置行已不存在，跳过这一项、其余照常应用 reason=item_config_missing kind={} battle={} item={} count={}",
-                    kind.name().toLowerCase(java.util.Locale.ROOT), Long.toUnsignedString(battleId), Integer.toUnsignedString(entry.getKey()),
-                    entry.getValue());
+            int tip = currency.checkAdd(player, gain.getKey(), gain.getValue(), nowSeconds);
+            if (tip == Wallet.BLOCKED) {
+                blocked.put(gain.getKey(), gain.getValue());
+                it.remove();
+            } else if (tip != 0) {
+                return tip;
+            }
         }
+        return 0;
+    }
+
+    /** 把预检过的币种按币种号升序逐项入账；预检与入账在同一个逻辑任务里、用同一个时刻，这里还被拒只可能是缺陷。 */
+    private void creditCurrencies(ScenePlayer player, long battleId, SortedMap<Integer, Long> gains, long nowSeconds) {
+        gains.forEach((type, amount) -> {
+            Wallet.Change change = currency.add(player, type, amount, AssetAudit.Reason.BATTLE_REWARD, battleId, nowSeconds);
+            if (!change.ok()) {
+                throw new IllegalStateException("battle currency credit refused right after a passing precheck, type=" + type + " tip=" + change.tipId());
+            }
+        });
+    }
+
+    /**
+     * 本局要往存档里记进度，而那份进度读不出来（或瑞兽上下文残缺）：由调用方整笔延后、零副作用，修好之后同一条重投即可成功。
+     * 照常应用等于把这一局的材料额度、游历点、瑞兽胜场静默丢掉。必须排在任何入账之前；三种情形与 C++ ApplySettlementToEntity 一致。
+     */
+    private boolean progressCannotBeRecorded(ScenePlayer player, BattleSettlementData settlement) {
+        String broken;
+        if (!player.clientRequestLedger().isValid() && !isWuxingTower(settlement)
+                && com.game.scene.equip.EquipmentCraftService.isEligibleBattle(settlement)) {
+            broken = "client_request_ledger";
+        } else if (travelPassService != null && !player.travelPass().isValid()
+                && com.game.scene.travelpass.TravelPassService.isEligibleBattle(settlement)) {
+            broken = "travel_pass";
+        } else if (isFestivalBeast(settlement) && (settlement.getFestivalBeast().getRewardIdentity().isEmpty()
+                || settlement.getFestivalBeast().getRequiredWins() == 0)) {
+            broken = "festival_context";
+        } else {
+            return false;
+        }
+        log.error("battle settlement deferred without side effects, its progress cannot be recorded reason={} player={} battle_id={}",
+                broken, Long.toUnsignedString(player.playerId()), Long.toUnsignedString(settlement.getBattleId()));
+        return true;
+    }
+
+    /**
+     * 结算里有没有本节点物品表 / 宝宝表查不到的配置号；有就由调用方整笔延后、零副作用，热更到那一行之后同一条重投即可成功。
+     * 两张表的行号只增不删（主仓 {@code data/AGENTS.md}「行 id 只增不删」），查不到只可能是这一行还没热更到本节点，或结算、宝宝来自更新的版本；
+     * 只剔除这一项等于丢掉玩家的东西。必须排在剔除封禁项与按持有夹紧之前：查不到既不是「被封」，也不是「持有 0」。
+     * 已经不在玩家身上的宝宝不看种类：战斗期间转走是正常的，只跳过它自己的战后终值。
+     */
+    private boolean carriesConfigUnknownHere(ScenePlayer player, BattleSettlementData settlement) {
+        if (hasUnknownItem(player, settlement, settlement.getItemsConsumedList(), ItemKind.CONSUME_CONFIG_MISSING)
+                || hasUnknownItem(player, settlement, settlement.getItemsGainedList(), ItemKind.DROP_CONFIG_MISSING)) {
+            return true;
+        }
+        for (var entry : settlement.getPetsList()) {
+            var pet = player.pets().find(entry.getPetId());
+            if (pet != null && !pets.isKnownSpecies(pet.petTableId())) {
+                log.warn("metric=persist_version_skew where=battle_pet player={} battle_id={} pet_id={} pet_table_id={}; "
+                                + "species row is not in this node's pet table, deferring the whole settlement without side effects",
+                        Long.toUnsignedString(player.playerId()), Long.toUnsignedString(settlement.getBattleId()),
+                        Long.toUnsignedString(entry.getPetId()), Integer.toUnsignedString(pet.petTableId()));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasUnknownItem(ScenePlayer player, BattleSettlementData settlement, java.util.List<BattleItemEntry> items, ItemKind kind) {
+        for (BattleItemEntry item : items) {
+            if (item.getItemTableId() == 0 || item.getCount() == 0 || bags.tables().item(item.getItemTableId()) != null) {
+                continue;
+            }
+            metrics.item(kind);
+            log.warn("metric=persist_version_skew where=battle_item player={} battle_id={} side={} config_id={}; "
+                            + "item row is not in this node's item table, deferring the whole settlement without side effects",
+                    Long.toUnsignedString(player.playerId()), Long.toUnsignedString(settlement.getBattleId()),
+                    kind == ItemKind.CONSUME_CONFIG_MISSING ? "consumed" : "gained", Integer.toUnsignedString(item.getItemTableId()));
+            return true;
+        }
+        return false;
     }
 
     /** 跳过被全服或个人产出封禁的战斗掉落项（不整笔 DEFER，解封不补发；其余奖励照常 APPLIED）。 */
@@ -492,14 +619,14 @@ public final class BattleSettlementService {
         }
     }
 
-    /** 提取当前结算中有效、未退休且未被产出封禁的掉落映射（用于满包改投邮件）。 */
+    /** 本局未被产出封禁的掉落（用于满包改投邮件）。 */
     private Map<Integer, Long> collectCleanBattleDrops(ScenePlayer player, BattleSettlementData settlement) {
         Map<Integer, Long> gained = new TreeMap<>(Integer::compareUnsigned);
         for (BattleItemEntry item : settlement.getItemsGainedList()) {
             if (item.getItemTableId() == 0 || item.getCount() == 0) {
                 continue;
             }
-            if (bags.tables().item(item.getItemTableId()) == null || bags.isItemGainBlocked(player, item.getItemTableId())) {
+            if (bags.isItemGainBlocked(player, item.getItemTableId())) {
                 continue;
             }
             gained.merge(item.getItemTableId(), clampCount(item.getCount()), (a, b) -> Math.min(a + b, UINT32_MAX));
@@ -507,7 +634,7 @@ public final class BattleSettlementService {
         return gained;
     }
 
-    /** 预检普通战斗结算中未被封禁且配置有效的掉落是否能放进人物背包 + 临时格（已计入本局消耗腾出的格子）。 */
+    /** 预检本局未被封禁的掉落是否能放进人物背包 + 临时格（已计入本局消耗腾出的格子）。 */
     private boolean canFitBattleDrops(ScenePlayer player, BattleSettlementData settlement) {
         if (settlement.getItemsGainedCount() == 0) {
             return true;
@@ -517,7 +644,7 @@ public final class BattleSettlementService {
             if (item.getItemTableId() == 0 || item.getCount() == 0) {
                 continue;
             }
-            if (bags.tables().item(item.getItemTableId()) == null || bags.isItemGainBlocked(player, item.getItemTableId())) {
+            if (bags.isItemGainBlocked(player, item.getItemTableId())) {
                 continue;
             }
             gained.merge(item.getItemTableId(), clampCount(item.getCount()), (a, b) -> Math.min(a + b, UINT32_MAX));
@@ -528,9 +655,6 @@ public final class BattleSettlementService {
         Map<Integer, Long> consumed = new TreeMap<>(Integer::compareUnsigned);
         for (BattleItemEntry item : settlement.getItemsConsumedList()) {
             if (item.getItemTableId() == 0 || item.getCount() == 0 || !tables.battleUsable(item.getItemTableId())) {
-                continue;
-            }
-            if (bags.tables().item(item.getItemTableId()) == null) {
                 continue;
             }
             consumed.merge(item.getItemTableId(), clampCount(item.getCount()), (a, b) -> Math.min(a + b, UINT32_MAX));
@@ -601,8 +725,7 @@ public final class BattleSettlementService {
                 return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
             }
             try {
-                player.battleReservations().release(battleId);
-                step("作废近期战果", player, battleId, () -> recordVoidBattleResult(player, settlement));
+                step("作废", player, battleId, () -> applyVoid(player, settlement));
             } finally {
                 long evicted = ledger.record(battleId, clock.epochMillis());
                 if (evicted != 0) {
@@ -614,6 +737,9 @@ public final class BattleSettlementService {
             }
             world.requestSave(player);
             return Result.APPLIED;
+        }
+        if (progressCannotBeRecorded(player, settlement)) {
+            return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
         }
         boolean isGuildWar = com.game.battle.engine.BattleConstants.isGuildWarMatchMode(settlement.getMatchMode());
         boolean isJianghuDuel = isJianghuDuel(settlement);
@@ -648,15 +774,22 @@ public final class BattleSettlementService {
                 }
                 deltaRef[0] = delta;
             }
+            Map<Integer, Long> writ = Map.of();
             if (isJianghuDuel && jianghuService != null) {
-                jianghuService.applyDuelSettlement(player, settlement);
+                var duel = jianghuService.applySettlement(player, settlement);
+                if (duel.deferredReason() != null) {
+                    return new Result(Outcome.DEFERRED, duel.deferredReason());
+                }
+                writ = duel.consumed();
             }
+            player.battleReservations().release(battleId);
             final long credited = actualSilver;
+            final Map<Integer, Long> consumedWrit = writ;
             try {
                 if (!isJianghuDuel) {
                     step("试炼志首领首通", player, battleId, () -> markNormalBossTrialIfCleared(player, settlement));
                 }
-                step("近期战果", player, battleId, () -> recordBattleResult(world, player, settlement, credited, Map.of(), Map.of(), deltaRef[0]));
+                step("近期战果", player, battleId, () -> recordBattleResult(world, player, settlement, credited, Map.of(), consumedWrit, deltaRef[0]));
             } finally {
                 long evicted = ledger.record(battleId, clock.epochMillis());
                 if (evicted != 0) {
@@ -669,53 +802,55 @@ public final class BattleSettlementService {
             world.requestSave(player);
             return Result.APPLIED;
         }
+        if (carriesConfigUnknownHere(player, settlement)) {
+            return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
+        }
         var captured = pets.prepareCapturedPets(player, settlement.getCapturedPetTableIdsList());
         if (captured.tip() != 0) return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
-        // 预检背包与临时格空间：两包都放不下时优先整批改投个人邮件（与结算同事务落盘），待寄达 32 条上限或未装配出箱时回落整笔延后。
+        // 预检背包与临时格空间：两包都放不下时整批改投个人邮件（与结算同事务落盘），邮件也收不下时整笔延后。
+        // 邮件在动玩家之前就备好：等银两入了账再取请求号，取不到时这批掉落就没了。
         Map<Integer, Long> overflowMailDrops = Map.of();
-        boolean itemsMailed = false;
+        List<MailOutboxEntryState> overflowMails = null;
         if (!canFitBattleDrops(player, settlement)) {
-            Map<Integer, Long> cleanDrops = collectCleanBattleDrops(player, settlement);
-            if (!cleanDrops.isEmpty() && mailOutboxService != null
-                    && mailOutboxService.canEnqueueBattleOverflow(player, cleanDrops)) {
-                overflowMailDrops = cleanDrops;
-                itemsMailed = true;
-            } else {
-                log.warn("战斗结算人物背包与临时格均放不下且无法入待寄出箱，整笔延后等待腾位 player={} battle_id={}",
+            overflowMailDrops = collectCleanBattleDrops(player, settlement);
+            overflowMails = prepareOverflowMails(player, battleId, overflowMailDrops);
+            if (overflowMails == null) {
+                log.warn("both bags are full and the mail outbox cannot take the battle drops, deferring the whole settlement player={} battle_id={}",
                         Long.toUnsignedString(playerId), Long.toUnsignedString(battleId));
-                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_LEDGER);
+                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_BAG_FULL);
             }
         }
-        // d. 金币先行（唯一会正常失败的入账，之前不得有任何副作用）
-        long explicitSilver = com.game.scene.progression.BattleProgressionRules.extractExplicitSilver(settlement);
-        if (explicitSilver < 0L) {
-            log.error("战斗结算金币超出 int64（坏数据），延后 player={} battle_id={} gold={}", Long.toUnsignedString(playerId),
-                    Long.toUnsignedString(battleId), Long.toUnsignedString(settlement.getGoldGain()));
-            return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_CURRENCY);
+        // d. 货币先行（唯一会正常失败的入账，之前不得有任何副作用）
+        SettlementCurrencies currencies = SettlementCurrencies.of(settlement);
+        if (currencies.verdict() != SettlementCurrencies.Verdict.VALID) {
+            return rejectedCurrencies(player, settlement, currencies.verdict());
         }
-        var prepared = prepareProgression(player, settlement, nowMs, explicitSilver);
+        SortedMap<Integer, Long> currencyGains = currencies.gains();
+        var prepared = prepareProgression(player, settlement, nowMs, currencyGains.getOrDefault(Wallet.GOLD, 0L));
         var delta = prepared.delta();
-        long gold = delta.silverGain();
-        if (gold < 0L) {
+        currencyGains.put(Wallet.GOLD, delta.silverGain());
+        long nowSeconds = currency.nowSeconds();
+        Map<Integer, Long> blockedGains = new TreeMap<>();
+        int currencyTip = precheckCurrencies(player, currencyGains, blockedGains, nowSeconds);
+        if (currencyTip != 0 || !blockedGains.isEmpty()) {
+            log.warn("battle settlement currency credit refused (blocked, overflow or frozen), deferring the whole settlement "
+                            + "player={} battle_id={} blocked={} tip={}", Long.toUnsignedString(playerId), Long.toUnsignedString(battleId),
+                    blockedGains, currencyTip);
             return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_CURRENCY);
         }
-        if (gold > 0L) {
-            Wallet.Change change = currency.add(player, Wallet.GOLD, gold, AssetAudit.Reason.BATTLE_REWARD, battleId);
-            if (!change.ok()) {
-                log.warn("战斗结算金币入账失败（封禁 / 溢出 / 冻结），整笔延后 player={} battle_id={} gold={} tip={}",
-                        Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), gold, change.tipId());
-                return new Result(Outcome.DEFERRED, SettlementResult.DEFERRED_CURRENCY);
-            }
-        }
+        creditCurrencies(player, battleId, currencyGains, nowSeconds);
         if (delta.ledgerChanged()) {
             player.clientRequestLedger().setBattleEconomy(prepared.candidateLedger());
         }
         final var deltaBox = new com.game.scene.progression.BattleProgressionRules.BattleProgressionDelta[] { delta };
-        // e–j：金币已入账，之后任何一步出错都不得让整笔失败；k 在 finally 里登记账本
+        // e–j：货币已入账，之后任何一步出错都不得让整笔失败；k 在 finally 里登记账本
         try {
             pets.commitCapturedPets(player, captured);
-            step("气血法力", player, battleId, () -> applyVitals(player, settlement));
-            step("宝宝", player, battleId, () -> applyPets(world, player, settlement));
+            boolean writesFieldVitals = !leavesFieldVitalsAlone(settlement.getMatchMode(), settlement.getBossTrialKind());
+            if (writesFieldVitals) {
+                step("气血法力", player, battleId, () -> applyVitals(player, settlement));
+            }
+            step("宝宝", player, battleId, () -> applyPets(world, player, settlement, writesFieldVitals));
             step("经验", player, battleId, () -> {
                 if (attributeService != null && deltaBox[0].expGain() != 0L) {
                     var lp = attributeService.applyBattleExpAndLevelUp(player, deltaBox[0].expGain(), pets, missions);
@@ -730,13 +865,14 @@ public final class BattleSettlementService {
             });
             Map<Integer, Long> actualConsumed = new TreeMap<>(Integer::compareUnsigned);
             Map<Integer, Long> actualGained = new TreeMap<>(Integer::compareUnsigned);
-            final boolean mailedFinal = itemsMailed;
+            final List<MailOutboxEntryState> overflowMailsFinal = overflowMails;
+            final boolean mailedFinal = overflowMails != null;
             final Map<Integer, Long> overflowMailFinal = overflowMailDrops;
             step("消耗", player, battleId, () -> actualConsumed.putAll(applyConsumed(player, settlement)));
             player.battleReservations().release(battleId);
             if (mailedFinal) {
                 step("满包掉落转邮件", player, battleId, () -> {
-                    mailOutboxService.enqueueBattleOverflow(player, battleId, overflowMailFinal);
+                    overflowMailsFinal.forEach(player.mailOutbox()::append);
                     actualGained.putAll(overflowMailFinal);
                 });
             } else {
@@ -748,7 +884,10 @@ public final class BattleSettlementService {
                 }
             });
             step("试炼志首领首通", player, battleId, () -> markNormalBossTrialIfCleared(player, settlement));
-            step("近期战果", player, battleId, () -> recordBattleResult(world, player, settlement, gold, actualGained, actualConsumed, deltaBox[0], mailedFinal));
+            step("近期战果", player, battleId, () -> {
+                recordBattleResult(world, player, settlement, currencyGains, actualGained, actualConsumed, deltaBox[0], mailedFinal);
+                recordHostedRecap(player, settlement, currencyGains, actualGained, deltaBox[0]);
+            });
         } finally {
             long evicted = ledger.record(battleId, clock.epochMillis());
             if (evicted != 0) {
@@ -760,8 +899,8 @@ public final class BattleSettlementService {
         }
         // l. 尽快落盘（销账要等 durable）
         world.requestSave(player);
-        log.info("战斗结算已应用 player={} battle_id={} outcome={} gold={} hp={} consumed={} gained={} pets={} kills={}",
-                Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), settlement.getOutcome(), gold,
+        log.info("battle settlement applied player={} battle_id={} outcome={} currencies={} hp={} consumed={} gained={} pets={} kills={}",
+                Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), settlement.getOutcome(), currencyGains,
                 settlement.getHealth(), settlement.getItemsConsumedCount(), settlement.getItemsGainedCount(),
                 settlement.getPetsCount(), settlement.getDefeatedMonstersCount());
         return Result.APPLIED;
@@ -793,13 +932,15 @@ public final class BattleSettlementService {
         attributes.setMana(revived.mana());
     }
 
-    /** f：宝宝逐个回写（不经 checkWritable），有条目时推一次 184。 */
-    private void applyPets(SceneWorld world, ScenePlayer player, BattleSettlementData settlement) {
-        if (settlement.getPetsCount() == 0 && settlement.getCapturedPetTableIdsCount() == 0) {
-            return;
+    /** f：宝宝逐个回写（不经 checkWritable；{@code writesFieldVitals} 为假的局不回写），回写过或捕到了新的才推一次 184。 */
+    private void applyPets(SceneWorld world, ScenePlayer player, BattleSettlementData settlement, boolean writesFieldVitals) {
+        boolean writesPets = writesFieldVitals && settlement.getPetsCount() != 0;
+        if (writesPets) {
+            pets.applyBattleSettlement(player, settlement.getPetsList());
         }
-        pets.applyBattleSettlement(player, settlement.getPetsList());
-        world.sendTo(player, push(notifyPetListChanged, PetListChangedS2C.newBuilder().setPets(pets.buildList(player)).build()));
+        if (writesPets || settlement.getCapturedPetTableIdsCount() != 0) {
+            world.sendTo(player, push(notifyPetListChanged, PetListChangedS2C.newBuilder().setPets(pets.buildList(player)).build()));
+        }
     }
 
     /** h：消耗（跳过 0；非 battle_usable 拒扣；数量夹到 uint32；按持有夹紧、格子号升序；之后只合并不重排）。 */
@@ -848,20 +989,26 @@ public final class BattleSettlementService {
     }
 
     /** 结算应用同帧写入本人近期战斗结果（确认落盘后才对 371/372 可见），并按游戏日上限累计装备材料自选额度。 */
-    private void recordBattleResult(SceneWorld world, ScenePlayer player, BattleSettlementData settlement, long goldCredited,
+    private void recordBattleResult(SceneWorld world, ScenePlayer player, BattleSettlementData settlement, long silverCredited,
                                     Map<Integer, Long> itemsGained, Map<Integer, Long> itemsConsumed,
                                     com.game.scene.progression.BattleProgressionRules.BattleProgressionDelta progressionDelta) {
-        recordBattleResult(world, player, settlement, goldCredited, itemsGained, itemsConsumed, progressionDelta, false);
+        Map<Integer, Long> currenciesCredited = silverCredited > 0L ? Map.of(Wallet.GOLD, silverCredited) : Map.of();
+        recordBattleResult(world, player, settlement, currenciesCredited, itemsGained, itemsConsumed, progressionDelta, false);
     }
 
-    private void recordBattleResult(SceneWorld world, ScenePlayer player, BattleSettlementData settlement, long goldCredited,
+    /** @param currenciesCredited 实际入账的货币（币种 → 数额，按币种号升序；被产出封禁跳过的不在里面） */
+    private void recordBattleResult(SceneWorld world, ScenePlayer player, BattleSettlementData settlement, Map<Integer, Long> currenciesCredited,
                                     Map<Integer, Long> itemsGained, Map<Integer, Long> itemsConsumed,
                                     com.game.scene.progression.BattleProgressionRules.BattleProgressionDelta progressionDelta,
                                     boolean itemsMailed) {
         long nowMs = clock.epochMillis();
         boolean festivalBattle = isFestivalBeast(settlement);
         boolean jianghuDuel = isJianghuDuel(settlement);
-        var materialDelta = jianghuDuel
+        // 五行幻境借用首领试炼 1–4 的副本，但不发装备材料额度、不进试炼志（同 C++ player_battle.cpp 的 creditsMaterialReward / creditsTrialJournal）；
+        // 归元城演武 / 残局 / 奇谈同样不进试炼志，其余几项由各服务自己的达标判据挡住
+        boolean wuxingTower = isWuxingTower(settlement);
+        boolean npcIsolated = com.game.battle.engine.BattleConstants.isNpcIsolatedEncounterKind(settlement.getBossTrialKind());
+        var materialDelta = jianghuDuel || wuxingTower
                 ? com.game.scene.equip.EquipmentCraftService.BattleCreditDelta.NONE
                 : com.game.scene.equip.EquipmentCraftService.creditBattleMaterialRewardDelta(player, settlement, nowMs);
         if (materialDelta.tradableUnitsAdded() > 0 && world != null) {
@@ -874,13 +1021,14 @@ public final class BattleSettlementService {
         var seasonCredit = (festivalBattle || jianghuDuel || seasonService == null)
                 ? com.game.scene.season.SeasonService.BattleCreditOutcome.NONE
                 : seasonService.creditBattlePoints(player, settlement, nowMs);
-        var trialDelta = (festivalBattle || jianghuDuel || trialJournalService == null)
+        var trialDelta = (festivalBattle || jianghuDuel || wuxingTower || npcIsolated || trialJournalService == null)
                 ? com.game.scene.trial.TrialJournalService.SettlementDelta.NONE
                 : trialJournalService.applyBattleCredit(player, settlement, nowMs);
         var festivalDelta = (!festivalBattle || jianghuDuel || festivalBeastService == null)
                 ? com.game.scene.festivalbeast.FestivalBeastService.SettlementDelta.NONE
                 : festivalBeastService.applyBattleSettlement(player, settlement, nowMs);
-        if (!festivalBattle && !jianghuDuel && travelPassService != null) {
+        // 瑞兽迎春的胜局也给游历点（同 C++ creditsTravelPass：只排除 NPC 隔离局与生死状，前者由 isEligibleBattle 挡住）
+        if (!jianghuDuel && travelPassService != null) {
             travelPassService.creditBattlePoints(player, settlement, nowMs);
         }
         var materialAfter = com.game.scene.festivalbeast.FestivalBeastService.buildMaterialSummary(player, nowMs);
@@ -926,8 +1074,6 @@ public final class BattleSettlementService {
                     .setLevelAfter(progressionDelta.levelAfter())
                     .setTotalExpAfter(progressionDelta.totalExpAfter())
                     .setNextLevelTotalExp(progressionDelta.nextLevelTotalExp())
-                    .setBattleSilverWeeklyUsed(progressionDelta.weeklySilverUsedAfter())
-                    .setBattleSilverWeeklySoftCap(progressionDelta.weeklySilverSoftCap())
                     .setBattleSilverDiminished(progressionDelta.silverDiminished());
         }
         if (festivalDelta.active()) {
@@ -938,11 +1084,9 @@ public final class BattleSettlementService {
                     .setFestivalRequiredWins(festivalDelta.requiredWins())
                     .setFestivalNewlyEligible(festivalDelta.newlyEligible());
         }
-        if (goldCredited > 0) {
-            entry.addCurrencies(com.game.player.store.state.BattleResultCurrencyState.newBuilder()
-                    .setCurrencyType(Wallet.GOLD)
-                    .setAmount(goldCredited));
-        }
+        currenciesCredited.forEach((type, amount) -> entry.addCurrencies(com.game.player.store.state.BattleResultCurrencyState.newBuilder()
+                .setCurrencyType(type)
+                .setAmount(amount)));
         java.util.List<com.game.player.store.state.BattleResultItemState> gainedLines = new java.util.ArrayList<>();
         boolean truncGained = com.game.scene.player.PlayerBattleResults.fillItemLines(itemsGained, gainedLines);
         java.util.List<com.game.player.store.state.BattleResultItemState> consumedLines = new java.util.ArrayList<>();
@@ -951,7 +1095,12 @@ public final class BattleSettlementService {
                 .addAllItemsConsumed(consumedLines)
                 .setLinesTruncated(truncGained || truncConsumed);
         player.battleResults().record(entry);
-        // 离线托管期间真实战斗结算同帧累加至托管收获简报（零额外免费产出；含溢出转邮件物品件数）。
+    }
+
+    /** 离线托管期间的战斗同帧累加进收获简报（只记真实入账，含改投邮件的物品件数）；隔离局不走这里，同 C++ 只在常规分支汇总。 */
+    private void recordHostedRecap(ScenePlayer player, BattleSettlementData settlement, Map<Integer, Long> currenciesCredited,
+                                   Map<Integer, Long> itemsGained,
+                                   com.game.scene.progression.BattleProgressionRules.BattleProgressionDelta progressionDelta) {
         boolean won = (settlement.getOutcome() == com.game.proto.eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN
                 && settlement.getPlayerTeamIndex() == 0)
                 || (settlement.getOutcome() == com.game.proto.eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN
@@ -965,12 +1114,13 @@ public final class BattleSettlementService {
         }
         int itemCount = totalItemsGained >= 0xFFFF_FFFFL ? 0xFFFF_FFFF : (int) totalItemsGained;
         com.game.scene.afkpass.AfkPassService.recordHostedBattleSettlement(
-                player, won, expGained, Math.max(0L, goldCredited), itemCount, Math.floorDiv(nowMs, 1000L));
+                player, won, expGained, currenciesCredited.getOrDefault(Wallet.GOLD, 0L), itemCount,
+                Math.floorDiv(clock.epochMillis(), 1000L));
     }
 
-    /** 任意普通难度首领试炼（boss_trial_kind 1..4 且 difficulty == 1）获胜未逃时持久标记解锁困难首领试炼。 */
+    /** 任意普通难度首领试炼（boss_trial_kind 1..4 且 difficulty == 1）获胜未逃时持久标记解锁困难首领试炼；五行幻境借用同一批副本，不算。 */
     private void markNormalBossTrialIfCleared(ScenePlayer player, BattleSettlementData settlement) {
-        if (settlement.getFled() || settlement.getBattleConfigId() == 0) {
+        if (settlement.getFled() || settlement.getBattleConfigId() == 0 || isWuxingTower(settlement)) {
             return;
         }
         var dungeon = tables.dungeon(settlement.getBattleConfigId());

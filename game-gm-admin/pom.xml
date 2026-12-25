@@ -47,9 +47,23 @@
             <groupId>com.game</groupId>
             <artifactId>game-common</artifactId>
         </dependency>
+        <!-- 提示码 -->
+        <dependency>
+            <groupId>com.game</groupId>
+            <artifactId>game-table</artifactId>
+        </dependency>
+        <!-- 运维命令的参数按下游 proto 解析 -->
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java-util</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.game</groupId>
             <artifactId>game-discovery</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.game</groupId>
+            <artifactId>game-pbmysql</artifactId>
         </dependency>
         <dependency>
             <groupId>com.alibaba</groupId>

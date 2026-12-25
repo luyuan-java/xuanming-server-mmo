@@ -10,7 +10,7 @@ spring:
     timeout-per-shutdown-phase: 20s
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
-    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED'"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',innodb_lock_wait_timeout=1"
     username: ${GAME_MYSQL_USER:${GAME_MYSQL_USERNAME:root}}
     password: ${GAME_MYSQL_PASSWORD:}
     druid:
@@ -52,7 +52,6 @@ game:
     login-url: tri://127.0.0.1:20881
   payment:
     workers-enabled: true
-    verify-schema: true
     notify-base-url: ${GAME_PAYMENT_NOTIFY_BASE_URL:}
     minor-spending-gate: ${GAME_PAYMENT_MINOR_SPENDING_GATE:none}
     mall:

@@ -4,12 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.game.api.proto.GuildAssetOpBrief;
-import com.game.audit.proto.TransactionReason;
 import com.game.data.ops.pb.OpsJobEventRow;
 import com.game.data.ops.pb.OpsJobEventType;
 import com.game.data.ops.pb.OpsJobPlayerRow;
 import com.game.data.ops.pb.OpsJobRow;
 import com.game.data.ops.pb.OpsJobStatus;
+import com.game.data.ops.pb.RecallSourceRow;
 import com.game.data.snapshot.SnapshotCauses;
 import com.game.gateway.store.ZoneManualStatus;
 import com.game.player.store.OwnerState;
@@ -71,16 +71,11 @@ class RollbackBattleLockSqlTest {
         return h.db.tx().execute(s -> h.db.playerMapper.selectOwnerForUpdate(playerId));
     }
 
-    /** 零写入：现档原样、没有安全快照、没有回档流水、没有任何明细是 RESTORED。 */
-    private void assertNothingWritten(long jobId, long... playerIds) throws Exception {
-        assertNothingWrittenBesides(0, jobId, playerIds);
-    }
-
     /**
-     * 零写入，流水表里只有用例自己预置的 {@code seededTxlog} 行（{@link #seedRecall} 的回收扣减），一行不多。
+     * 零写入：现档原样、没有安全快照、没有流水、没有任何明细是 RESTORED。
      * 等级 9 / 场景 1001 是 player 行的现值，快照里是 5 / 2002：只回 level / position 的回档写成了也会在这里露出来。
      */
-    private void assertNothingWrittenBesides(int seededTxlog, long jobId, long... playerIds) throws Exception {
+    private void assertNothingWritten(long jobId, long... playerIds) throws Exception {
         for (long playerId : playerIds) {
             assertThat(persisted(playerId)).as("玩家 %d 的现档", playerId).isEqualTo(CURRENT);
             assertThat(h.db.players.find(playerId).getLevel()).as("玩家 %d 的等级", playerId).isEqualTo(9);
@@ -88,9 +83,7 @@ class RollbackBattleLockSqlTest {
             assertThat(h.db.players.find(playerId).getStateSavedEpoch()).as("玩家 %d 的现档写入 epoch", playerId).isEqualTo(3L);
         }
         assertThat(h.count("SELECT COUNT(*) FROM player_snapshot WHERE cause = ?", SnapshotCauses.PRE_ROLLBACK)).isZero();
-        assertThat(h.count("SELECT COUNT(*) FROM transaction_log")).isEqualTo(seededTxlog);
-        assertThat(h.count("SELECT COUNT(*) FROM transaction_log WHERE reason = ?",
-                TransactionReason.TX_ROLLBACK_RESTORE_VALUE)).isZero();
+        assertThat(h.count("SELECT COUNT(*) FROM transaction_log")).isZero();
         assertThat(h.jobs.players(jobId, 0, 100)).extracting(OpsJobPlayerRow::getOutcome).doesNotContain("RESTORED");
     }
 
@@ -124,12 +117,12 @@ class RollbackBattleLockSqlTest {
 
     private static RollbackRequest.Body zones(long target) {
         return new RollbackRequest.Body("zones", null, List.of(1L), false, null, target, null, null, false, false,
-                "合服前回滚", false);
+                "合服前回滚", false, null);
     }
 
     private static RollbackRequest.Body dryRun(List<String> players, String snapshotId, Long target) {
         return new RollbackRequest.Body("players", players, null, null, snapshotId, target, null, null, false, false, "预演",
-                true);
+                true, null);
     }
 
     // ------------------------------------------------------------------ 单人 / 多人
@@ -421,19 +414,18 @@ class RollbackBattleLockSqlTest {
                 .map(p -> RollbackHarness.op(70_000 + p, p, after)).toArray(GuildAssetOpBrief[]::new)));
     }
 
-    /** 流水里这名玩家快照之后有一笔精确回收扣减：走到回收逆转检查时缺省 {@code recall_reversal}，要 {@code acceptRecallReversal} 才放行。 */
+    /** 这名玩家快照之后被批量回收过一笔：走到回收逆转检查时缺省 {@code recall_reversal}，要 {@code acceptRecallReversal} 才放行。 */
     private void seedRecall(long playerId) {
-        long after = System.currentTimeMillis() - 1000;
-        h.db.jdbc().update("INSERT INTO transaction_log (tx_id, time_ms, reason, kind, from_player, currency_type, "
-                        + "currency_delta, extra, zone_id, ingested_at) VALUES (?, ?, ?, 1, ?, 0, -100, '', 1, ?)",
-                90_000 + playerId, after, TransactionReason.TX_CLAWBACK_VALUE, playerId, after);
+        h.jobs.insertRecallSources(List.of(RecallSourceRow.newBuilder().setTxId(90_000 + playerId).setJobId(88)
+                .setPlayerId(playerId).setKind(1).setMatchedQty(100).setRecoveredQty(100)
+                .setAtMs(System.currentTimeMillis() - 1000).build()));
     }
 
     /** 单人按号回档的请求体，两个放行开关与 sections 都自己给（{@link RollbackHarness#players} 把 acceptRecallReversal 写死 false）。 */
     private static RollbackRequest.Body single(long playerId, long snapshotId, List<String> sections, boolean acceptDivergence,
                                                boolean acceptRecallReversal) {
         return new RollbackRequest.Body("players", List.of(Long.toString(playerId)), null, null, Long.toString(snapshotId),
-                null, sections, null, acceptDivergence, acceptRecallReversal, "客诉补偿", false);
+                null, sections, null, acceptDivergence, acceptRecallReversal, "客诉补偿", false, null);
     }
 
     @Test
@@ -472,7 +464,7 @@ class RollbackBattleLockSqlTest {
                 assertThat(h.battleLockCalls).as(what).hasSize(jobs);
                 assertThat(h.battleLockCalls.get(jobs - 1)).as(what).containsExactly(p);
                 assertThat(h.summary(job).at("/battleLock/inBattlePlayers/0").asText()).as(what).isEqualTo(Long.toString(p));
-                assertNothingWrittenBesides(jobs, job.getJobId(), p);
+                assertNothingWritten(job.getJobId(), p);
                 assertReleased(p);
             }
         }
@@ -509,10 +501,12 @@ class RollbackBattleLockSqlTest {
                 assertThat(persisted(p)).as(what).isEqualTo(CURRENT);
             }
         }
-        // 两个开关都开 × 每一种段：与上一例逐一对应的请求，只差没有锁——走到裁决、记下放行、写入
+        // 两个开关都开 × 每一种段：与上一例逐一对应的请求，只差没有锁——动资产的走到裁决、记下放行，然后都写入
         for (List<String> sections : SECTION_CHOICES) {
             p++;
             String what = "sections=" + sections;
+            boolean assets = sections == null || sections.contains("assets");
+            int asked = h.guildCalls.size();
             player(p, 5000 + p, false);
             seedRecall(p);
 
@@ -520,9 +514,12 @@ class RollbackBattleLockSqlTest {
 
             assertThat(job.getStatus()).as(what).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
             assertThat(job.getResultCode()).as(what).isEqualTo("ok");
-            assertThat(job.getAcceptedDivergence()).as(what).isTrue();
-            assertThat(job.getAcceptedRecallReversal()).as(what).isTrue();
-            assertThat(h.eventTypes(job.getJobId())).as(what).containsSubsequence("CLAIMED", "CHECK", "ACCEPTED", "WRITE");
+            // 只回非资产段时钱物不动、没有分歧可裁：不问帮会，两个开关开着也不留「已放行」
+            assertThat(job.getAcceptedDivergence()).as(what).isEqualTo(assets);
+            assertThat(job.getAcceptedRecallReversal()).as(what).isEqualTo(assets);
+            assertThat(h.guildCalls.size() > asked).as(what).isEqualTo(assets);
+            assertThat(h.eventTypes(job.getJobId())).as(what).containsSubsequence("CLAIMED", "CHECK", "WRITE");
+            assertThat(h.eventTypes(job.getJobId()).contains("ACCEPTED")).as(what).isEqualTo(assets);
             assertThat(outcomes(job.getJobId())).as(what).containsExactly(Map.entry(Long.toString(p), "RESTORED"));
             assertThat(h.summary(job).at("/battleLock/checked").asInt()).as(what).isEqualTo(1);
             assertThat(h.summary(job).at("/battleLock/inBattleCount").asInt()).as(what).isZero();
@@ -647,7 +644,7 @@ class RollbackBattleLockSqlTest {
     }
 
     @Test
-    void 整区_两个放行开关都开且只回非资产段_有人在战照样zone_not_quiescent零写入_锁没了同一请求才被放行写入() throws Exception {
+    void 整区_两个放行开关都开且只回非资产段_有人在战照样zone_not_quiescent零写入_锁没了同一请求才写入() throws Exception {
         h = new RollbackHarness(Map.of());
         h.zone(1, ZoneManualStatus.MAINTENANCE.code());
         long now = System.currentTimeMillis();
@@ -660,7 +657,7 @@ class RollbackBattleLockSqlTest {
         seedGuildDivergence();
         h.battleLocked.add(12L);
         RollbackRequest.Body body = new RollbackRequest.Body("zones", null, List.of(1L), false, null, target, List.of("level"),
-                null, true, true, "合服前回滚", false);
+                null, true, true, "合服前回滚", false, null);
 
         OpsJobRow job = h.await(h.submit(body, "k1"));
 
@@ -679,19 +676,20 @@ class RollbackBattleLockSqlTest {
         assertThat(job.getAcceptedDivergence()).isFalse();
         assertThat(job.getAcceptedRecallReversal()).isFalse();
         assertThat(h.battleLockCalls).containsExactly(List.of(11L, 12L));
-        assertNothingWrittenBesides(2, job.getJobId(), 11, 12);
+        assertNothingWritten(job.getJobId(), 11, 12);
         assertReleased(11, 12);
 
-        // 对照：同一个请求体、同样的帮会分歧与回收扣减，只是锁没了 → 走到裁决、两个开关放行、两人都写
+        // 对照：同一个请求体、同样的帮会分歧与回收扣减，只是锁没了 → 等级不涉及资产、没有要裁决的，两人都写
         h.battleLocked.clear();
         OpsJobRow written = h.await(h.submit(body, "k2"));
 
         assertThat(written.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
         assertThat(written.getResultCode()).isEqualTo("ok");
-        assertThat(written.getAcceptedDivergence()).isTrue();
-        assertThat(written.getAcceptedRecallReversal()).isTrue();
+        assertThat(written.getAcceptedDivergence()).isFalse();
+        assertThat(written.getAcceptedRecallReversal()).isFalse();
         assertThat(written.getPlayersAffected()).isEqualTo(2);
-        assertThat(h.eventTypes(written.getJobId())).containsSubsequence("CHECK", "ACCEPTED", "WRITE");
+        assertThat(h.guildCalls).isEmpty();
+        assertThat(h.eventTypes(written.getJobId())).containsSubsequence("CHECK", "WRITE").doesNotContain("ACCEPTED", "RECHECK");
         assertThat(outcomes(written.getJobId())).containsExactly(Map.entry("11", "RESTORED"), Map.entry("12", "RESTORED"));
         for (long p = 11; p <= 12; p++) {
             assertThat(h.db.players.find(p).getLevel()).as("玩家 %d 的等级回到快照", p).isEqualTo(5);
@@ -772,7 +770,7 @@ class RollbackBattleLockSqlTest {
         h.snapshot(7012, 12, target - 10, SnapshotCauses.LOGOUT, 1, 5, 2002, SNAPSHOT.toByteArray());
         h.battleLocked.add(12L);
         RollbackRequest.Body dry = new RollbackRequest.Body("zones", null, List.of(1L), false, null, target, null, null, false,
-                false, "预演", true);
+                false, "预演", true, null);
 
         JsonNode view = h.json.valueToTree(h.rollbacks.handle(dry, "ops", null));
 
@@ -801,7 +799,7 @@ class RollbackBattleLockSqlTest {
         player(P, SNAP, false);
         h.battleLocked.add(P);
         RollbackRequest.Body dry = new RollbackRequest.Body("players", List.of("1001"), null, null, "5001", null,
-                List.of("level"), null, true, true, "预演", true);
+                List.of("level"), null, true, true, "预演", true, null);
 
         JsonNode view = h.json.valueToTree(h.rollbacks.handle(dry, "ops", null));
 

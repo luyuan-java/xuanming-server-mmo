@@ -2,6 +2,7 @@ package com.game.scene.world;
 
 import com.game.player.store.PlayerStore.HandOffMode;
 import com.game.proto.common.base.RoleAdmissionIdentity;
+import com.game.scene.audit.SaveAudit;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -27,7 +28,8 @@ import java.util.function.Consumer;
  *             夺权立即成功。所以 RELEASE 下任何路径都<b>不再释放新 epoch</b>（上面那条例外也不做），并多一种结局 {@code Superseded}。</li>
  *       </ul></li>
  *   <li>每次阻塞写均有时限、支持取消。在线存盘/释放有限次重试；最终接管每轮有界退避，
- *       仍未登记时保留冻结状态，停机截止明确回Unconfirmed，已登记的SQL待办持续补偿。</li>
+ *       仍未登记时保留冻结状态，停机截止明确回Unconfirmed，已登记的SQL待办持续补偿；</li>
+ *   <li>{@link SaveAudit} 是这笔存档描述的审计记录，与存档在同一个事务里写进审计发件箱：存档没提交，它们也不在库里。</li>
  * </ul>
  * 同一玩家同一时刻至多一个写在途，由调用方（场景逻辑）保证。例外只有冻结中的三种，都带 (E, 未释放) 围栏、谁先提交都安全
  * （scene-handoff-spec §5.5）：冻结前已在途的在线存盘与交出并发（在线存盘先 → 交出覆盖它；交出先 → 在线存盘被拒）；停服 / 同会话换角色时
@@ -37,10 +39,6 @@ public interface PlayerRepository {
 
     /** 新的自动改派只在存储队列有余量时开始；不参与 SQL 归属判定。 */
     default boolean evacuationCapacityAvailable() { return true; }
-
-    /** 仅装配迁移期间保留旧签名；生产入口必须传预期 epoch，不得借旧加载绕过最终准入。 */
-    @Deprecated
-    void load(long playerId, Consumer<LoadResult> onLoaded);
 
     /**
      * 同 SQL 事务检查预期 E/未释放/无最终门，并绑定本仓储的 source instance 后才读一致快照。
@@ -53,16 +51,12 @@ public interface PlayerRepository {
         throw new UnsupportedOperationException("仓储未实现完整场景准入");
     }
 
-    /** 迁移后不得再有运行调用；不能把无结果投队列当最终保存完成。 */
-    @Deprecated
-    void save(PlayerSave save);
-
     /**
      * 接收一份已经冻结的唯一最终快照。瞬时登记失败时保持该逻辑请求和快照，分轮有界重试，不能静默丢弃。
      * onRegistration 只在取得耐久凭据或终止/冲突/失去归属时在逻辑线程恰好执行一次。
      * 停机取消尚未取得凭据的请求须回 Unconfirmed，由调用方计 unclean；已取得凭据后进程退出不撤销 SQL 待办。
      */
-    void saveFinal(PlayerSave save, Consumer<FinalSaveRegistration> onRegistration);
+    void saveFinal(PlayerSave save, SaveAudit audit, Consumer<FinalSaveRegistration> onRegistration);
 
     /** 最终存储接管凭据，不表示资产收据已经写入 player_state 或可以回 durable=true。 */
     record FinalSaveReceipt(long playerId, long ownerEpoch, long saveSeq, String sourceInstance,
@@ -96,7 +90,7 @@ public interface PlayerRepository {
         throw new UnsupportedOperationException("仓储未实现完整场景准入释放");
     }
 
-    void saveProgress(PlayerSave save, Consumer<ProgressResult> onDone);
+    void saveProgress(PlayerSave save, SaveAudit audit, Consumer<ProgressResult> onDone);
 
     /**
      * 带 {@code owner_epoch} 围栏的原子角色改名（异步在存储线程执行，结局投递回场景逻辑线程）。
@@ -135,12 +129,7 @@ public interface PlayerRepository {
      *
      * @param mode 不能为 null
      */
-    void handOff(PlayerSave frozen, HandOffMode mode, Consumer<HandOffOutcome> onDone);
-
-    /** 跨节点换图的交出（批次 5.2 的形式）：等于 {@code handOff(frozen, HandOffMode.HOLD, onDone)}。 */
-    default void handOff(PlayerSave frozen, Consumer<HandOffOutcome> onDone) {
-        handOff(frozen, HandOffMode.HOLD, onDone);
-    }
+    void handOff(PlayerSave frozen, SaveAudit audit, HandOffMode mode, Consumer<HandOffOutcome> onDone);
 
     /**
      * 交出结局不明（{@link HandOffOutcome.Failed}）之后的探测：加锁读归属（等任何仍持有行锁的在途交出事务结束），

@@ -8,10 +8,12 @@ import com.game.common.token.GateTokens;
 import com.game.common.token.NodeLinkAuth;
 import com.game.common.token.SpectateTickets;
 import com.game.contract.MessageIdRegistry;
+import com.game.discovery.BuildGenerationSelector;
 import com.game.discovery.NodeDirectory;
 import com.game.discovery.NodeIdLease;
 import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
+import com.game.discovery.drain.GateDrainMarks;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.spectate.SpectateFrameChannel;
 import com.game.gate.presence.GatePresence;
@@ -26,6 +28,7 @@ import com.game.gate.link.SupersessionSweep;
 import com.game.gate.metrics.GateMetrics;
 import com.game.gate.session.ClientDispatcher;
 import com.game.gate.session.ClientPipeline;
+import com.game.gate.session.GateDrainMigrator;
 import com.game.gate.session.GateIdentity;
 import com.game.gate.session.GateLimits;
 import com.game.gate.session.MessageRoutes;
@@ -49,6 +52,7 @@ import io.netty.util.concurrent.DefaultThreadFactory;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.InstantSource;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -62,7 +66,11 @@ import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.ByteArrayCodec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.ApplicationEventPublisherAware;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.Ordered;
@@ -75,7 +83,7 @@ import org.springframework.core.annotation.Order;
  * 保证第一个客户端请求到来时 login 引用已就绪。退出在 {@link ContextClosedEvent} 上以最高优先级执行，
  * 赶在 Dubbo 销毁引用之前把断线通知发出去。
  */
-public final class GateNode {
+public final class GateNode implements ApplicationEventPublisherAware {
 
     private static final Logger log = LoggerFactory.getLogger(GateNode.class);
 
@@ -107,6 +115,9 @@ public final class GateNode {
     private final String instanceId = UUID.randomUUID().toString();
     /** 本进程所属发布轨道（读自 MMORPG_RELEASE_TRACK，启动即校验，进程存续期间不变）。 */
     private final com.game.common.release.ReleaseTrack releaseTrack = com.game.common.release.ReleaseTrack.fromEnv();
+    /** 部署代次（镜像构建标识 + 工作负载修订，部署清单经环境变量注入，没注入为空串）：别的 gate 排空时，迁移优先选不在换下来的构建上的。 */
+    private final String deploymentBuildId = BuildGenerationSelector.composeBuildId(
+            System.getenv("GAME_DEPLOYMENT_BUILD_ID"), System.getenv("GAME_WORKLOAD_REVISION"));
     /**
      * 进程启动时刻（Unix 毫秒）：构造时取定一次，之后每次刷新目录都写这同一个值（{@code GateNodeInfo.started_at_ms}，批次 5.4）。
      * 读的是墙钟：只用来在同一地址的几条目录条目之间比新旧，对钟的要求同租约（部署要求 NTP）。
@@ -135,6 +146,8 @@ public final class GateNode {
     private EventLoopGroup linkGroup;
     private volatile Channel serverChannel;
     private volatile ScheduledFuture<?> publishTask;
+    /** 本 gate 排空时把在线连接迁走；许可靠 {@link #followDrainMark} 续。 */
+    private GateDrainMigrator drainMigrator;
     /** 本 gate 在玩家在线目录里的条目（gate 是唯一写者）。 */
     private volatile GatePresence presence;
     /** 本 gate 的服务端推送频道订阅。 */
@@ -144,6 +157,13 @@ public final class GateNode {
     private SpectateTickets spectateTickets = SpectateTickets.disabled();
     private ExecutorService spectateThread;
     private volatile SpectateHub spectateHub;
+    /** 容器注入；单独构造（测试）时不发。 */
+    private ApplicationEventPublisher events = event -> { };
+
+    @Override
+    public void setApplicationEventPublisher(ApplicationEventPublisher events) {
+        this.events = events;
+    }
 
     /** 接上观战凭证的验签（装配时调用一次，启动之前）。 */
     public GateNode withSpectateTickets(SpectateTickets tickets) {
@@ -189,6 +209,8 @@ public final class GateNode {
         if (started) {
             return;
         }
+        com.game.common.startup.OpenFileLimit.mustPass("game-gate", properties.maxConnections());
+        com.game.common.startup.AdvertiseHost.mustPass("game-gate", "game.advertise-host", advertiseHost, runMode);
         started = true;
         try {
             doStart();
@@ -256,6 +278,9 @@ public final class GateNode {
                 messageIdRegistry.requireId("ClientPlayerChat", "NotifyWorldChatRetracted"));
         worldChatSubscriber.start();
         presence.start(scheduler);
+        drainMigrator = new GateDrainMigrator(registry, dispatcher,
+                messageIdRegistry.requireId("ClientPlayerLogin", "RequestGateMigration"));
+        scheduler.scheduleWithFixedDelay(drainMigrator::tick, 1, 1, TimeUnit.SECONDS);
         // 状态量由抓取线程读：会话表与链路表都是并发容器，size() 线程安全、不阻塞。
         metrics.bindSessionCount(registry::size);
         metrics.bindSceneLinkCount(links::linkCount);
@@ -305,7 +330,23 @@ public final class GateNode {
                 zoneId, identity.nodeId(), instanceId, properties.clientPort(), advertiseHost, properties.advertisePort(),
                 runMode, runMode.allowsGmCommands() ? "放行" : "拒绝");
 
-        publishTask = scheduler.scheduleAtFixedRate(this::publish, 0, PUBLISH_PERIOD.toMillis(), TimeUnit.MILLISECONDS);
+        // 读排空标记跟在上报目录后面、同一个任务里：两件都是阻塞的 Redis 调用，各占一条线程会饿死同池上的租约续期
+        GateDrainMarks drainMarks = new GateDrainMarks(redis, keys);
+        publishTask = scheduler.scheduleAtFixedRate(() -> {
+            publish();
+            followDrainMark(drainMarks);
+        }, 0, PUBLISH_PERIOD.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /** 每 5 秒看一次本实例有没有被打上排空标记（运维经 game-data 打）。读不到 Redis 就不动：正在进行的迁移撑到许可到期。 */
+    private void followDrainMark(GateDrainMarks marks) {
+        int nodeId = lease.nodeId();
+        try {
+            GateDrainMarks.Mark mark = marks.draining(zoneId, List.of(nodeId)).get(nodeId);
+            drainMigrator.onDrainMark(mark != null && mark.appliesTo(instanceId));
+        } catch (RuntimeException e) {
+            log.warn("cannot read the drain mark of this gate, retrying next round node_id={}", nodeId, e);
+        }
     }
 
     /** 本 gate 的节点号；还没启动、已退出或租约已丢为 0。任意线程可调。 */
@@ -339,28 +380,6 @@ public final class GateNode {
      * 读方据此在「同一个客户端地址有多条条目」（进程重启换了节点号、旧条目还没过期）时只留最新的一条。
      * gate 自己从不标排空（{@code draining} 恒为 false；排空标记由运维另写，见 {@code RedisGateSource}）。
      */
-    static GateNodeInfo directoryEntry(int zoneId, int nodeId, String instanceId, String clientHost, int clientPort,
-                                       int playerCount, long startedAtMs) {
-        return directoryEntry(zoneId, nodeId, instanceId, clientHost, clientPort, playerCount, startedAtMs, 0);
-    }
-
-    static GateNodeInfo directoryEntry(int zoneId, int nodeId, String instanceId, String clientHost, int clientPort,
-                                       int playerCount, long startedAtMs, long leaseEpoch) {
-        return directoryEntry(zoneId, nodeId, instanceId, clientHost, clientPort, playerCount, startedAtMs, leaseEpoch, "");
-    }
-
-    static GateNodeInfo directoryEntry(int zoneId, int nodeId, String instanceId, String clientHost, int clientPort,
-                                       int playerCount, long startedAtMs, long leaseEpoch, String clientWsUrl) {
-        return directoryEntry(zoneId, nodeId, instanceId, clientHost, clientPort, playerCount, startedAtMs, leaseEpoch,
-                clientWsUrl, 0);
-    }
-
-    static GateNodeInfo directoryEntry(int zoneId, int nodeId, String instanceId, String clientHost, int clientPort,
-                                       int playerCount, long startedAtMs, long leaseEpoch, String clientWsUrl,
-                                       int maxConnections) {
-        return directoryEntry(zoneId, nodeId, instanceId, clientHost, clientPort, playerCount, startedAtMs, leaseEpoch,
-                clientWsUrl, maxConnections, com.game.common.release.ReleaseTrack.STABLE);
-    }
 
     static GateNodeInfo directoryEntry(int zoneId, int nodeId, String instanceId, String clientHost, int clientPort,
                                        int playerCount, long startedAtMs, long leaseEpoch, String clientWsUrl,
@@ -388,7 +407,8 @@ public final class GateNode {
         synchronized (directoryIoLock) {
             if (acceptingStopped) return;
             GateNodeInfo info = directoryEntry(zoneId, lease.nodeId(), instanceId, advertiseHost, properties.advertisePort(),
-                    registry.size(), startedAtMs, lease.leaseEpoch(), clientWsUrl, properties.maxConnections(), releaseTrack);
+                    registry.size(), startedAtMs, lease.leaseEpoch(), clientWsUrl, properties.maxConnections(), releaseTrack)
+                    .toBuilder().setDeploymentBuildId(deploymentBuildId).build();
             try {
                 gateDirectory.publish(zoneId, lease.nodeId(), info, DIRECTORY_TTL);
             } catch (RuntimeException e) {
@@ -402,11 +422,13 @@ public final class GateNode {
      * 有效性拒绝），并关闭全部现有会话——它们的会话号带着这个节点号作高位，新持有者会发出同样的会话号。
      * 各会话照常走断线流程：经仍然就绪的旧链路让 scene 放掉玩家（写回），并通知 login。
      * 不主动摘目录条目：这个号可能已归新持有者，条目键相同，删了会误删对方刚上报的条目；旧条目最多一个 TTL 后自然过期。
+     * 本进程之后不会再接客，所以存活探针从这一刻起失败，由 K8s 换一个进程重新占号（约半分钟后动手，下面的收尾早已做完）。
      */
     private void onLeaseLost() {
         SessionRegistry sessions = registry;
         log.error("gate 节点号租约丢失：停止接受新连接、不再新建 scene 链路、关闭全部会话 node_id={} instance={} 会话数={}",
                 lease.nodeId(), instanceId, sessions == null ? 0 : sessions.size());
+        AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);
         stopAccepting(false);
         stopPush();
         if (sessions != null) {

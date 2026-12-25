@@ -1,346 +1,175 @@
 package com.game.guild.jianghu;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doAnswer;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import com.game.api.proto.ClientCall;
 import com.game.api.proto.ClientReply;
 import com.game.api.proto.SessionContext;
+import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
 import com.game.contract.MessageIdRegistry;
+import com.game.guild.activity.GuildActivityService;
 import com.game.guild.dispatch.GuildDispatcher;
 import com.game.guild.dispatch.GuildMethods;
+import com.game.guild.jianghu.GuildJianghuGrudgeService.GuildSide;
+import com.game.guild.metrics.GuildMetrics;
 import com.game.guild.rules.GuildTips;
-import com.game.guild.service.GuildServiceFixture;
+import com.game.guild.service.GuildEconomyService;
+import com.game.guild.service.GuildManageService;
+import com.game.guild.service.GuildRankService;
+import com.game.guild.service.GuildService;
+import com.game.guild.store.GuildH2;
+import com.game.guild.war.GuildWarService;
 import com.game.proto.JianghuDuelBattleContext;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.eBattleOutcome;
-import com.game.proto.guild.GetGuildJianghuGrudgeWallRequest;
 import com.game.proto.guild.GetGuildJianghuGrudgeWallResponse;
+import com.game.proto.guild.GuildJianghuGrudgeRecordView;
+import com.game.proto.guild.GuildJianghuRivalSummaryView;
 import com.game.proto.match.MatchMode;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import javax.sql.DataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-/**
- * 帮派生死状恩怨墙（RPC 547）三表强一致持久化、锁序与成员资格回归。
- */
+/** 帮派生死状恩怨墙：生产那段 SQL 跑在 {@link GuildH2} 上。 */
 final class GuildJianghuGrudgeServiceTest {
 
-    private static final MessageIdRegistry REGISTRY = MessageIdRegistry.loadFromClasspath();
-    private final GuildServiceFixture f = new GuildServiceFixture();
+    private static final long GUILD_A = 100L;
+    private static final long GUILD_B = 200L;
+    private static final long MEMBER_OF_A = 1001L;
+    private static final long OUTSIDER = 9999L;
+
+    private final GuildH2 db = new GuildH2();
+    private final GuildJianghuGrudgeService service = new GuildJianghuGrudgeService(db.tx(), db.backgroundTx(),
+            (playerId, deadline) -> playerId == MEMBER_OF_A ? GUILD_A : 0L);
 
     @AfterEach
-    void close() {
-        f.close();
+    void close() throws Exception {
+        db.close();
     }
 
-    private static BattleResultEvent duelEvent(long battleId, long gidA, String nameA, long gidB, String nameB,
-                                               eBattleOutcome outcome, int rounds, long finishedMs) {
+    private static BattleResultEvent.Builder duel(long battleId, long guildA, long guildB, eBattleOutcome outcome, long finishedMs) {
         return BattleResultEvent.newBuilder()
                 .setBattleId(battleId)
                 .setMatchMode(MatchMode.MATCH_MODE_JIANGHU_DUEL_VALUE)
                 .setOutcome(outcome)
-                .setTotalRounds(rounds)
+                .setTotalRounds(6)
                 .setFinishedAtMs(finishedMs)
                 .setJianghuDuelContext(JianghuDuelBattleContext.newBuilder()
-                        .setSideAGuildId(gidA)
-                        .setSideAGuildName(nameA)
-                        .setSideBGuildId(gidB)
-                        .setSideBGuildName(nameB)
-                        .setWritTier(2)
-                        .setTeamSize(3)
-                        .setChallengerCaptainName("剑圣")
-                        .setTargetCaptainName("刀狂"))
-                .build();
+                        .setSideAGuildId(guildA).setSideAGuildName("guild-" + guildA)
+                        .setSideBGuildId(guildB).setSideBGuildName("guild-" + guildB)
+                        .setWritTier(2).setTeamSize(3)
+                        .setChallengerCaptainName("challenger").setTargetCaptainName("target"));
+    }
+
+    private boolean settle(BattleResultEvent.Builder event) {
+        return service.recordDuelResult(event.build());
+    }
+
+    private GetGuildJianghuGrudgeWallResponse wall(long playerId) {
+        return service.getWallForPlayer(playerId, Deadline.after(5_000));
     }
 
     @Test
-    void 派发器接线547校验本帮成员资格并返回恩怨墙() throws Exception {
-        Map<Long, Long> playerGuilds = Map.of(1001L, 500L);
-        GuildJianghuGrudgeService service = new GuildJianghuGrudgeService((pid, d) -> playerGuilds.getOrDefault(pid, 0L));
-        assertThat(service.recordDuelResult(duelEvent(
-                8001L, 500L, "青云盟", 600L, "血煞阁", eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 7, 1_700_000_000_000L)))
-                .isTrue();
+    void 散人混编_同帮切磋_没打完_作废_别的模式都不上墙() {
+        assertThat(settle(duel(1, 0, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
+        assertThat(settle(duel(2, GUILD_A, 0, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
+        assertThat(settle(duel(3, GUILD_A, GUILD_A, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
+        assertThat(settle(duel(4, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_VOID, 1_000))).isFalse();
+        assertThat(settle(duel(5, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000).setTotalRounds(0))).isFalse();
+        assertThat(settle(duel(6, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000).setMatchMode(0))).isFalse();
+        assertThat(settle(duel(0, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
 
-        GuildDispatcher dispatcher = new GuildDispatcher(
-                REGISTRY, f.guilds, f.manage, f.rankService, f.economy, null, null, service,
-                Runnable::run, f.metrics, 3500);
-        int msgId = REGISTRY.requireId(GuildMethods.SERVICE, GuildMethods.GET_GUILD_JIANGHU_GRUDGE_WALL);
-
-        // 非帮众返回 in-band 14002（绝不返回 1006 占位也不泄露他人帮会数据）
-        ClientReply outsiderReply = dispatcher.dispatch(ClientCall.newBuilder()
-                .setMessageId(msgId)
-                .setBody(GetGuildJianghuGrudgeWallRequest.getDefaultInstance().toByteString())
-                .setSession(SessionContext.newBuilder().setGateNodeId(1).setSessionId(1).setPlayerId(9999L))
-                .build()).join();
-        assertThat(outsiderReply.getTipId()).isZero();
-        GetGuildJianghuGrudgeWallResponse outsider = GetGuildJianghuGrudgeWallResponse.parseFrom(outsiderReply.getBody());
-        assertThat(outsider.getErrorMessage().getId()).isEqualTo(GuildTips.NOT_IN_GUILD);
-
-        // 本帮成员拿到宿敌汇总与战绩
-        ClientReply memberReply = dispatcher.dispatch(ClientCall.newBuilder()
-                .setMessageId(msgId)
-                .setBody(GetGuildJianghuGrudgeWallRequest.getDefaultInstance().toByteString())
-                .setSession(SessionContext.newBuilder().setGateNodeId(1).setSessionId(2).setPlayerId(1001L))
-                .build()).join();
-        assertThat(memberReply.getTipId()).isZero();
-        GetGuildJianghuGrudgeWallResponse wall = GetGuildJianghuGrudgeWallResponse.parseFrom(memberReply.getBody());
-        assertThat(wall.getErrorMessage().getId()).isZero();
-        assertThat(wall.getGuildId()).isEqualTo(500L);
-        assertThat(wall.getRivalsCount()).isEqualTo(1);
-        assertThat(wall.getRivals(0).getRivalGuildId()).isEqualTo(600L);
-        assertThat(wall.getRivals(0).getWins()).isEqualTo(1);
-        assertThat(wall.getRecentRecordsCount()).isEqualTo(1);
-        assertThat(wall.getRecentRecords(0).getBattleId()).isEqualTo(8001L);
+        assertThat(db.count("guild_jianghu_grudge_applied")).isZero();
+        assertThat(db.count("guild_jianghu_rival_summary")).isZero();
     }
 
     @Test
-    void sql三表持久化严格升序锁序并由永不裁剪闸门防止20场裁掉后重复计分() throws Exception {
-        FakeGrudgeDb db = new FakeGrudgeDb();
-        GuildJianghuGrudgeService service = GuildJianghuGrudgeService.withDataSource(db.ds, (pid, d) -> 100L);
-        service.ensureSchema();
-        assertThat(db.ddlStatements).anySatisfy(sql -> assertThat(sql).contains("guild_jianghu_rival_summary"));
-        assertThat(db.ddlStatements).anySatisfy(sql -> assertThat(sql).contains("guild_jianghu_grudge_record"));
-        assertThat(db.ddlStatements).anySatisfy(sql -> assertThat(sql).contains("guild_jianghu_grudge_applied"));
+    void 两帮按无符号帮会号升序写_三张表按锁序走() {
+        long high = 0x8000_0000_0000_0001L;
+        assertThat(GuildJianghuGrudgeService.sidesOf(duel(1, high, GUILD_A, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000).build()))
+                .extracting(GuildSide::guildId, GuildSide::rivalId, GuildSide::outcome, GuildSide::ourCaptain)
+                .containsExactly(tuple(GUILD_A, high, 2, "target"), tuple(high, GUILD_A, 1, "challenger"));
 
-        // 散人混编、同帮、VOID 与 0 回合局全部忽略
-        assertThat(service.recordDuelResult(duelEvent(1L, 0L, "", 200L, "B", eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 5, 1000L))).isFalse();
-        assertThat(service.recordDuelResult(duelEvent(2L, 100L, "A", 100L, "A", eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 5, 1000L))).isFalse();
-        assertThat(service.recordDuelResult(duelEvent(3L, 100L, "A", 200L, "B", eBattleOutcome.BATTLE_OUTCOME_VOID, 5, 1000L))).isFalse();
-        assertThat(service.recordDuelResult(duelEvent(4L, 100L, "A", 200L, "B", eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0, 1000L))).isFalse();
-
-        // 故意传入 sideA=200 > sideB=100，验证写入顺序强制按 guild_id 升序（100 先于 200）且先 Pass1 汇总再 Pass2 战绩再 Pass3 闸门
-        assertThat(service.recordDuelResult(duelEvent(1001L, 200L, "大号帮", 100L, "小号帮",
-                eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6, 10_000L))).isTrue();
-        assertThat(db.lastTxOps).containsExactly(
-                "summary:100", "summary:200",
-                "record:100", "record:200",
-                "applied:1001");
-
-        // 连续再打 21 场，把 1001 号战绩挤出每帮 20 条上限
-        for (int i = 2; i <= 22; i++) {
-            assertThat(service.recordDuelResult(duelEvent(1000L + i, 100L, "小号帮", 200L, "大号帮",
-                    eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 4, 10_000L + i * 1000L))).isTrue();
-        }
-        GetGuildJianghuGrudgeWallResponse wall = service.getWall(100L);
-        assertThat(wall.getRivalsCount()).isEqualTo(1);
-        assertThat(wall.getRivals(0).getWins()).isEqualTo(21);
-        assertThat(wall.getRivals(0).getLosses()).isEqualTo(1);
-        assertThat(wall.getRecentRecordsCount()).isEqualTo(GuildJianghuGrudgeService.MAX_WALL_RECORDS);
-        assertThat(wall.getRecentRecordsList()).noneMatch(r -> r.getBattleId() == 1001L);
-
-        // 重投已被裁掉的 1001 号战报：guild_jianghu_grudge_applied 仍持有该 battle_id，必须幂等忽略、胜负不多算（r2-jh#3）
-        assertThat(service.recordDuelResult(duelEvent(1001L, 200L, "大号帮", 100L, "小号帮",
-                eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6, 10_000L))).isFalse();
-        GetGuildJianghuGrudgeWallResponse afterReplay = service.getWall(100L);
-        assertThat(afterReplay.getRivals(0).getWins()).isEqualTo(21);
-        assertThat(afterReplay.getRivals(0).getLosses()).isEqualTo(1);
+        db.statements.clear();
+        assertThat(settle(duel(1, high, GUILD_A, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isTrue();
+        assertThat(db.statements.stream().filter(sql -> sql.startsWith("INSERT INTO ")).map(sql -> sql.split(" ")[2]))
+                .containsExactly("guild_jianghu_rival_summary", "guild_jianghu_rival_summary",
+                        "guild_jianghu_grudge_record", "guild_jianghu_grudge_record", "guild_jianghu_grudge_applied");
+        assertThat(db.number("SELECT work_shard FROM guild_jianghu_grudge_applied WHERE battle_id = 1")).isEqualTo(WorkShard.shardOf(1L));
     }
 
-    /** 轻量模拟三张恩怨墙表，核验 SQL 语句顺序、裁剪与 guild_jianghu_grudge_applied 闸门。 */
-    private static final class FakeGrudgeDb {
-        final DataSource ds = mock(DataSource.class);
-        final List<String> ddlStatements = new ArrayList<>();
-        final List<String> lastTxOps = new ArrayList<>();
-        final Set<Long> applied = new HashSet<>();
-        final Map<String, SummaryRow> summaries = new HashMap<>();
-        final Map<Long, List<RecRow>> records = new HashMap<>();
+    @Test
+    void 胜负平各记各的_墙上新的在前_两帮的面相反() {
+        assertThat(settle(duel(11, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 3_000))).isTrue();
+        assertThat(settle(duel(12, GUILD_B, GUILD_A, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isTrue();
+        assertThat(settle(duel(13, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_DRAW, 2_000))).isTrue();
+        assertThat(settle(duel(14, 300, GUILD_A, eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, 4_000))).isTrue();
 
-        static final class SummaryRow {
-            final long guildId;
-            final long rivalId;
-            String rivalName;
-            int wins;
-            int losses;
-            int draws;
-            long lastBattleMs;
+        GetGuildJianghuGrudgeWallResponse wall = wall(MEMBER_OF_A);
+        assertThat(wall.getGuildId()).isEqualTo(GUILD_A);
+        assertThat(wall.getRivalsList())
+                .extracting(GuildJianghuRivalSummaryView::getRivalGuildId, GuildJianghuRivalSummaryView::getRivalGuildName,
+                        GuildJianghuRivalSummaryView::getWins, GuildJianghuRivalSummaryView::getLosses,
+                        GuildJianghuRivalSummaryView::getDraws, GuildJianghuRivalSummaryView::getLastBattleMs)
+                .containsExactly(tuple(300L, "guild-300", 1, 0, 0, 4_000L), tuple(GUILD_B, "guild-200", 1, 1, 1, 3_000L));
+        assertThat(wall.getRecentRecordsList())
+                .extracting(GuildJianghuGrudgeRecordView::getBattleId, GuildJianghuGrudgeRecordView::getOutcomeForGuild,
+                        GuildJianghuGrudgeRecordView::getOurCaptainName, GuildJianghuGrudgeRecordView::getRivalCaptainName)
+                .containsExactly(tuple(14L, 1, "target", "challenger"), tuple(11L, 1, "challenger", "target"),
+                        tuple(13L, 3, "challenger", "target"), tuple(12L, 2, "target", "challenger"));
+        assertThat(wall.getRecentRecords(1).getWritTier()).isEqualTo(2);
+        assertThat(wall.getRecentRecords(1).getTeamSize()).isEqualTo(3);
+        assertThat(wall.getRecentRecords(1).getTotalRounds()).isEqualTo(6);
+        assertThat(db.number("SELECT losses FROM guild_jianghu_rival_summary WHERE guild_id = 200 AND rival_guild_id = 100")).isEqualTo(1);
+    }
 
-            SummaryRow(long guildId, long rivalId, String rivalName, int wins, int losses, int draws, long lastBattleMs) {
-                this.guildId = guildId;
-                this.rivalId = rivalId;
-                this.rivalName = rivalName;
-                this.wins = wins;
-                this.losses = losses;
-                this.draws = draws;
-                this.lastBattleMs = lastBattleMs;
-            }
+    @Test
+    void 每帮只留最近20场_被裁掉的那一局重投也不再算一遍() {
+        assertThat(settle(duel(1, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isTrue();
+        assertThat(settle(duel(1, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
+        for (int i = 1; i <= GuildJianghuGrudgeService.MAX_WALL_RECORDS + 1; i++) {
+            assertThat(settle(duel(1 + i, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000 + i * 1_000L))).isTrue();
         }
+        assertThat(wall(MEMBER_OF_A).getRecentRecordsList()).hasSize(GuildJianghuGrudgeService.MAX_WALL_RECORDS)
+                .noneMatch(row -> row.getBattleId() == 1);
 
-        record RecRow(long guildId, long battleId, long rivalId, String rivalName, int outcome,
-                      int writTier, int teamSize, int totalRounds, String ourCap, String rivalCap, long finishedMs) {
-        }
+        assertThat(settle(duel(1, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
 
-        FakeGrudgeDb() throws SQLException {
-            when(ds.getConnection()).thenAnswer(inv -> newConnection());
-        }
+        assertThat(wall(MEMBER_OF_A).getRivals(0).getWins()).isEqualTo(GuildJianghuGrudgeService.MAX_WALL_RECORDS + 2);
+        assertThat(db.count("guild_jianghu_grudge_record")).isEqualTo(2L * GuildJianghuGrudgeService.MAX_WALL_RECORDS);
+    }
 
-        private Connection newConnection() throws SQLException {
-            Connection c = mock(Connection.class);
-            when(c.getAutoCommit()).thenReturn(true);
-            Statement st = mock(Statement.class);
-            when(c.createStatement()).thenReturn(st);
-            when(st.execute(anyString())).thenAnswer(inv -> {
-                ddlStatements.add(inv.getArgument(0));
-                return false;
-            });
-            doAnswer(inv -> {
-                if (Boolean.FALSE.equals(inv.getArgument(0))) {
-                    lastTxOps.clear();
-                }
-                return null;
-            }).when(c).setAutoCommit(org.mockito.ArgumentMatchers.anyBoolean());
-            when(c.prepareStatement(anyString())).thenAnswer(inv -> newPrepared(inv.getArgument(0)));
-            return c;
-        }
+    @Test
+    void 同一局的另一笔先写进去了_整笔回滚_汇总不多算() {
+        // 预检读不到闸门行、插战绩行才撞上：另一笔是在预检之后提交的
+        db.update("INSERT INTO guild_jianghu_grudge_record (guild_id, battle_id, finished_ms) VALUES (?, ?, ?)", GUILD_B, 7L, 1_000L);
 
-        private PreparedStatement newPrepared(String sql) throws SQLException {
-            PreparedStatement ps = mock(PreparedStatement.class);
-            Object[] params = new Object[16];
-            doAnswer(inv -> {
-                params[(int) inv.getArgument(0)] = inv.getArgument(1);
-                return null;
-            }).when(ps).setObject(anyInt(), org.mockito.ArgumentMatchers.any());
-            doAnswer(inv -> {
-                params[(int) inv.getArgument(0)] = inv.getArgument(1);
-                return null;
-            }).when(ps).setInt(anyInt(), anyInt());
-            doAnswer(inv -> {
-                params[(int) inv.getArgument(0)] = inv.getArgument(1);
-                return null;
-            }).when(ps).setString(anyInt(), anyString());
+        assertThat(settle(duel(7, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isFalse();
 
-            when(ps.executeQuery()).thenAnswer(inv -> {
-                if (sql.contains("FROM guild_jianghu_grudge_applied")) {
-                    long bid = ((Number) params[1]).longValue();
-                    return applied.contains(bid) ? rowsResultSet(List.<Object[]>of(new Object[] {bid})) : rowsResultSet(List.of());
-                }
-                if (sql.contains("SELECT battle_id FROM guild_jianghu_grudge_record")) {
-                    long gid = ((Number) params[1]).longValue();
-                    int offset = (int) params[2];
-                    List<RecRow> sorted = sortedRecords(gid);
-                    List<Object[]> stale = new ArrayList<>();
-                    for (int i = offset; i < sorted.size(); i++) {
-                        stale.add(new Object[] {sorted.get(i).battleId()});
-                    }
-                    return rowsResultSet(stale);
-                }
-                if (sql.contains("FROM guild_jianghu_rival_summary")) {
-                    long gid = ((Number) params[1]).longValue();
-                    int limit = (int) params[2];
-                    List<Object[]> rows = summaries.values().stream()
-                            .filter(r -> r.guildId == gid)
-                            .sorted(Comparator.comparingLong((SummaryRow r) -> r.lastBattleMs).reversed()
-                                    .thenComparingLong(r -> -r.rivalId))
-                            .limit(limit)
-                            .map(r -> new Object[] {r.rivalId, r.rivalName, r.wins, r.losses, r.draws, r.lastBattleMs})
-                            .toList();
-                    return rowsResultSet(rows);
-                }
-                if (sql.contains("FROM guild_jianghu_grudge_record")) {
-                    long gid = ((Number) params[1]).longValue();
-                    int limit = (int) params[2];
-                    List<Object[]> rows = sortedRecords(gid).stream()
-                            .limit(limit)
-                            .map(r -> new Object[] {
-                                    r.battleId(), r.rivalId(), r.rivalName(), r.outcome(),
-                                    r.writTier(), r.teamSize(), r.totalRounds(),
-                                    r.ourCap(), r.rivalCap(), r.finishedMs()})
-                            .toList();
-                    return rowsResultSet(rows);
-                }
-                throw new AssertionError("unexpected query: " + sql);
-            });
+        assertThat(db.count("guild_jianghu_rival_summary")).isZero();
+        assertThat(db.count("guild_jianghu_grudge_record")).isEqualTo(1);
+        assertThat(db.count("guild_jianghu_grudge_applied")).isZero();
+    }
 
-            when(ps.executeUpdate()).thenAnswer(inv -> {
-                if (sql.startsWith("UPDATE guild_jianghu_rival_summary")) {
-                    long gid = ((Number) params[7]).longValue();
-                    long rid = ((Number) params[8]).longValue();
-                    SummaryRow row = summaries.get(gid + ":" + rid);
-                    if (row == null) {
-                        return 0;
-                    }
-                    lastTxOps.add("summary:" + gid);
-                    row.rivalName = (String) params[1];
-                    row.wins += (int) params[2];
-                    row.losses += (int) params[3];
-                    row.draws += (int) params[4];
-                    long fin = ((Number) params[5]).longValue();
-                    row.lastBattleMs = Math.max(row.lastBattleMs, fin);
-                    return 1;
-                }
-                if (sql.startsWith("INSERT INTO guild_jianghu_rival_summary")) {
-                    long gid = ((Number) params[1]).longValue();
-                    long rid = ((Number) params[2]).longValue();
-                    lastTxOps.add("summary:" + gid);
-                    summaries.put(gid + ":" + rid, new SummaryRow(
-                            gid, rid, (String) params[3], (int) params[4], (int) params[5], (int) params[6],
-                            ((Number) params[7]).longValue()));
-                    return 1;
-                }
-                if (sql.startsWith("INSERT INTO guild_jianghu_grudge_record")) {
-                    long gid = ((Number) params[1]).longValue();
-                    long bid = ((Number) params[2]).longValue();
-                    lastTxOps.add("record:" + gid);
-                    List<RecRow> list = records.computeIfAbsent(gid, k -> new ArrayList<>());
-                    if (list.stream().anyMatch(r -> r.battleId() == bid)) {
-                        throw new SQLException("Duplicate entry", "23000", 1062);
-                    }
-                    list.add(new RecRow(
-                            gid, bid, ((Number) params[3]).longValue(), (String) params[4], (int) params[5],
-                            (int) params[6], (int) params[7], (int) params[8], (String) params[9], (String) params[10],
-                            ((Number) params[11]).longValue()));
-                    return 1;
-                }
-                if (sql.startsWith("DELETE FROM guild_jianghu_grudge_record")) {
-                    long gid = ((Number) params[1]).longValue();
-                    long bid = ((Number) params[2]).longValue();
-                    records.getOrDefault(gid, List.of()).removeIf(r -> r.battleId() == bid);
-                    return 1;
-                }
-                if (sql.startsWith("INSERT INTO guild_jianghu_grudge_applied")) {
-                    long bid = ((Number) params[1]).longValue();
-                    lastTxOps.add("applied:" + bid);
-                    if (!applied.add(bid)) {
-                        throw new SQLException("Duplicate entry", "23000", 1062);
-                    }
-                    return 1;
-                }
-                throw new AssertionError("unexpected update: " + sql);
-            });
-            return ps;
-        }
+    @Test
+    void 消息547进到恩怨墙_不在帮的人什么都看不到() throws Exception {
+        assertThat(settle(duel(1, GUILD_A, GUILD_B, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_000))).isTrue();
+        MessageIdRegistry registry = MessageIdRegistry.loadFromClasspath();
+        GuildDispatcher dispatcher = new GuildDispatcher(registry, mock(GuildService.class), mock(GuildManageService.class),
+                mock(GuildRankService.class), mock(GuildEconomyService.class), mock(GuildActivityService.class), mock(GuildWarService.class),
+                service, Runnable::run, new GuildMetrics(new SimpleMeterRegistry()), 3_500);
+        ClientCall.Builder call = ClientCall.newBuilder()
+                .setMessageId(registry.requireId(GuildMethods.SERVICE, GuildMethods.GET_GUILD_JIANGHU_GRUDGE_WALL));
 
-        private List<RecRow> sortedRecords(long gid) {
-            return records.getOrDefault(gid, List.of()).stream()
-                    .sorted(Comparator.comparingLong(RecRow::finishedMs).reversed()
-                            .thenComparingLong(r -> -r.battleId()))
-                    .toList();
-        }
+        ClientReply member = dispatcher.dispatch(call.setSession(SessionContext.newBuilder().setPlayerId(MEMBER_OF_A)).build()).join();
+        assertThat(GetGuildJianghuGrudgeWallResponse.parseFrom(member.getBody()).getRecentRecordsList()).hasSize(1);
 
-        private static ResultSet rowsResultSet(List<Object[]> rows) throws SQLException {
-            ResultSet rs = mock(ResultSet.class);
-            int[] idx = {-1};
-            when(rs.next()).thenAnswer(inv -> ++idx[0] < rows.size());
-            when(rs.getObject(anyInt())).thenAnswer(inv -> rows.get(idx[0])[(int) inv.getArgument(0) - 1]);
-            when(rs.getInt(anyInt())).thenAnswer(inv -> ((Number) rows.get(idx[0])[(int) inv.getArgument(0) - 1]).intValue());
-            when(rs.getString(anyInt())).thenAnswer(inv -> (String) rows.get(idx[0])[(int) inv.getArgument(0) - 1]);
-            return rs;
-        }
+        ClientReply outsider = dispatcher.dispatch(call.setSession(SessionContext.newBuilder().setPlayerId(OUTSIDER)).build()).join();
+        GetGuildJianghuGrudgeWallResponse refused = GetGuildJianghuGrudgeWallResponse.parseFrom(outsider.getBody());
+        assertThat(refused.getErrorMessage().getId()).isEqualTo(GuildTips.NOT_IN_GUILD);
+        assertThat(refused.getRecentRecordsList()).isEmpty();
     }
 }

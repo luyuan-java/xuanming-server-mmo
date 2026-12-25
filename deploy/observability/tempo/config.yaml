@@ -1,0 +1,35 @@
+# Tempo 单副本：块放对象存储，保留 7 天。它停着只是查不了链路，日志、指标与游戏都不受影响。
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc: {endpoint: "0.0.0.0:4317"}
+
+ingester:
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    block_retention: 168h
+
+storage:
+  trace:
+    backend: s3
+    s3:
+      endpoint: ${S3_ENDPOINT}
+      region: ${S3_REGION}
+      bucket: ${TEMPO_S3_BUCKET}
+      access_key: ${S3_ACCESS_KEY_ID}
+      secret_key: ${S3_SECRET_ACCESS_KEY}
+      forcepathstyle: true
+      insecure: ${S3_INSECURE}
+    wal: {path: /var/tempo/wal}
+
+usage_report:
+  reporting_enabled: false

@@ -11,6 +11,7 @@ import com.game.common.deadline.Deadline;
 import com.game.common.id.Snowflake;
 import com.game.common.player.PlayerHomeZones;
 import com.game.common.player.PlayerProfiles;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.trade.BrowseListingsResponse;
 import com.game.proto.trade.GetListingDetailRequest;
 import com.game.proto.trade.GetListingDetailResponse;
@@ -35,8 +36,9 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -75,7 +77,7 @@ class TradeFlowMysqlTest {
     @BeforeAll
     void setUp() throws Exception {
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(BASE_URL,USER,PASSWORD,
-                "game_trade_flow",true,List.of(ZONE,ZONE+1)),(c,principal)->{
+                "game_trade_flow",true),(c,principal)->{
             TradeTables.registry().initializeFresh(c,principal);
             try(var st=c.createStatement()){
             st.execute("CREATE TABLE player (player_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, name VARCHAR(64) NOT NULL DEFAULT '',"
@@ -90,7 +92,7 @@ class TradeFlowMysqlTest {
         dataSource.setUsername(fixture.normalUser());dataSource.setPassword(fixture.normalPassword());dataSource.setMaxWait(10000);
         dataSource.setDefaultTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         AuthorityDataSourcePolicy.protectDruid(dataSource,fixture.writerBoot(),false);
-        TradeTables.sync(dataSource,Duration.ofMinutes(1));
+        TradeTables.sync(dataSource);
         store = new JdbcListingStore(dataSource::getConnection, 3, metrics);
         homeZones = new PlayerHomeZones(dataSource,
                 Duration.ofMillis(TradeLimits.HOME_ZONE_LOOKUP_TIMEOUT_MS));
@@ -105,7 +107,8 @@ class TradeFlowMysqlTest {
     }
 
     private JubaozhaiService service(MarketScope scope) {
-        return new JubaozhaiService(store, homeZones, metrics, new MarketSettings(scope, 20, 20, 100, 100), System::currentTimeMillis);
+        return new JubaozhaiService(store, homeZones, () -> MergedZoneResolver.of(Map.of()), metrics,
+                new MarketSettings(scope, 20, 20, 100, 100), System::currentTimeMillis);
     }
 
     private static Deadline d() {
@@ -115,8 +118,9 @@ class TradeFlowMysqlTest {
     @Test
     void 播种然后浏览_详情_收藏_货架() {
         String nonce = "FLOW-" + System.nanoTime();
+        AtomicLong seededAtMs = new AtomicLong(System.currentTimeMillis() - 1_000); // 每条晚 1 ms：货架按上架时刻排，同一毫秒就分不出先后
         SeedListingService seeds = new SeedListingService(store, homeZones, new ListingIds(new Snowflake(5), () -> true)::nextId, metrics,
-                RunMode.DEV, System::currentTimeMillis);
+                RunMode.DEV, seededAtMs::incrementAndGet);
         SeedListingResponse onSale = seeds.seed(TradeServiceFixture.seedRequest().setSellerPlayerId(SELLER).setTitle(nonce + "-A").build(), d());
         SeedListingResponse notice = seeds.seed(TradeServiceFixture.seedRequest().setSellerPlayerId(SELLER).setTitle(nonce + "-AN")
                 .setNoticeDurationMs(3_600_000L).build(), d());

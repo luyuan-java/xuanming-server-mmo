@@ -1,0 +1,35 @@
+# 机器时钟偏差（与主仓 deploy/k8s/clock-alerts.yaml 同两条）。服务启动时会核对时钟，差 30 秒以上拒启（game-common 的 ClockCheck）；
+# 已经在跑的进程只有这里看得见，而归属租约、服务间签名（±60 秒）、令牌过期、每日重置都按墙钟算。
+# 不只靠 kube-prometheus-stack 自带的 NodeClockSkewDetected：它读内核的偏移量，手工改错的时钟、chrony 不经内核调时的偏差它可能看不见。
+# 这里比的是节点自己报的时间与 Prometheus 抓取那一刻的时间；全部节点一起响，就先看 Prometheus 所在的那一台。
+# 指标来自 kube-prometheus-stack 自带的 node_exporter。
+# 安装：kubectl apply -n observability -f deploy/k8s/clock-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: clock-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: node-clock.rules
+      interval: 30s
+      rules:
+        - alert: NodeClockOffsetDrifting
+          expr: |
+            abs(node_time_seconds - timestamp(node_time_seconds)) > 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "节点 {{ $labels.instance }} 的时钟和 Prometheus 差 {{ $value | printf \"%.1f\" }} 秒"
+            description: "在这个节点上看 chronyc tracking 与 chronyc sources：时间源是否可达、是否被选中。差距一直变大是对时没在工作；突然跳变是有人或有程序改过时间。"
+        - alert: NodeClockOffsetTooLarge
+          expr: |
+            abs(node_time_seconds - timestamp(node_time_seconds)) > 30
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "节点 {{ $labels.instance }} 的时钟和 Prometheus 差 {{ $value | printf \"%.0f\" }} 秒"
+            description: "30 秒等于一整个归属租约，偏快的一方会提前夺走别人的玩家；这个节点上的进程重启后也起不来。先隔离节点（kubectl cordon 再 drain），对好时再放回调度；时钟改回来之前不要用 MMORPG_CLOCK_CHECK_MODE=warn 硬拉起来。"

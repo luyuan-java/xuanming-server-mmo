@@ -5,18 +5,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.game.contract.MessageIdRegistry;
+import com.game.proto.EnterSceneS2C;
 import com.game.proto.MessageContent;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.login.EnterGameResponse;
 import com.game.robot.RobotOptions;
 import com.game.robot.client.Received;
-import com.game.table.LoginErrorTip;
-import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /** rollback 场景里不连服务端就能钉住的部分：子命令、账号名、用法说明，以及请求编码与判定用的纯函数。 */
@@ -63,93 +64,78 @@ class RollbackScenarioTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    // ------------------------------------------------------------------ 运维持有期间进游戏回 2005
+    @Test
+    void 真跑带两个人的批准记录_原请求不变() {
+        ObjectNode request = RollbackScenario.rollbackBody(JSON, 1001, "5001", null, "reject", false);
+        JsonNode approval = RollbackScenario.approved(request, "42").get("approval");
+        assertThat(approval.get("approvalId").asText()).isEqualTo("42");
+        assertThat(approval.get("proposer").asText()).as("发起人 = X-Game-Operator").isEqualTo("game-robot");
+        assertThat(approval.get("approver").asText()).isNotBlank().isNotEqualTo("game-robot");
+        assertThat(approval.get("approvedAtMs").asLong()).isPositive();
+        assertThat(request.has("approval")).isFalse();
+    }
+
+    @Test
+    void 整区回档请求体_只按时刻_不带玩家与ifOnline_预演才带dryRun() throws Exception {
+        // 区号按无符号 32 位写
+        JsonNode execute = JSON.readTree(RollbackScenario.zoneRollbackBody(JSON, -1, 1_791_264_000_123L, false).toString());
+        assertThat(execute.toString()).isEqualTo("{\"scope\":\"zones\",\"zones\":[4294967295],\"targetTimeMs\":1791264000123,"
+                + "\"acceptDivergence\":true,\"acceptRecallReversal\":true,\"reason\":\"robot 整区回档演练\"}");
+        assertThat(JSON.readTree(RollbackScenario.zoneRollbackBody(JSON, 1, 5L, true).toString()).get("dryRun").asBoolean()).isTrue();
+    }
+
+    @Test
+    void 回收请求体_缺省是试跑_执行时带上试跑看到的摘要() throws Exception {
+        ObjectNode preview = RollbackScenario.recallBody(JSON, -1L, 1_000, 2_000);
+        assertThat(preview.toString()).isEqualTo("{\"players\":[\"18446744073709551615\"],\"kind\":\"currency\",\"currencyType\":1,"
+                + "\"sinceMs\":1000,\"untilMs\":2000,\"reasons\":[9],\"reason\":\"robot 回收演练\"}");
+        ObjectNode execute = RollbackScenario.recallExecution(preview, JSON.readTree("{\"planDigest\":\"ab12\"}"));
+        assertThat(execute.get("dryRun").asBoolean(true)).isFalse();
+        assertThat(execute.get("planDigest").asText()).isEqualTo("ab12");
+        assertThat(preview.has("dryRun")).as("试跑的请求体原样留着，下一次还要用").isFalse();
+    }
+
+    // ------------------------------------------------------------------ 运维持有期间进游戏：先受理，收尾之后才收到 79
 
     private static final int ENTER_GAME = 26;
+    private static final int ENTER_SCENE = 79;
 
-    private static Received received(List<Received> log, int messageId, long requestId, Message body, int envelopeTip) {
-        MessageContent.Builder content = MessageContent.newBuilder().setMessageId(messageId).setId(requestId);
-        if (body != null) {
-            content.setSerializedMessage(body.toByteString());
-        }
-        if (envelopeTip != 0) {
-            content.setErrorMessage(TipInfoMessage.newBuilder().setId(envelopeTip));
-        }
-        Received r = new Received(log.size(), System.nanoTime(), content.build());
-        log.add(r);
-        return r;
+    private static void received(List<Received> log, long atMillis, int messageId, long requestId, Message body) {
+        log.add(new Received(log.size(), TimeUnit.MILLISECONDS.toNanos(atMillis), MessageContent.newBuilder()
+                .setMessageId(messageId).setId(requestId).setSerializedMessage(body.toByteString()).build()));
     }
 
-    private static EnterGameResponse rejected(int tip) {
-        return EnterGameResponse.newBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(tip)).build();
+    private static long delay(List<Received> log) {
+        return RollbackScenario.millisFromAcceptedToScene(log, ENTER_GAME, ENTER_SCENE);
     }
 
     @Test
-    void 进游戏应答的结局_只看26的应答_按到达顺序_2005被自动重试吞掉之后仍然翻得出来() {
-        assertThat(RollbackScenario.ENTER_IN_PROGRESS).isEqualTo(2005)
-                .isEqualTo(LoginErrorTip.login_error.kLoginInProgress_VALUE);
+    void 受理应答到79的间隔_从第一条受理算起_被拒的应答与更早的79不算() {
+        EnterGameResponse accepted = EnterGameResponse.newBuilder().setPlayerId(7).build();
+        EnterGameResponse rejected = EnterGameResponse.newBuilder()
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(2005)).build();
         List<Received> log = new ArrayList<>();
-        received(log, 48, 1, null, 0);                                             // 登录应答
-        received(log, ENTER_GAME, 2, rejected(2005), 0);                           // 第一次进游戏：运维持有 → 2005
-        received(log, 23, 0, TipInfoMessage.newBuilder().setId(2005).build(), 0);  // 别的推送（id = 0），不是应答
-        received(log, ENTER_GAME, 0, rejected(2005), 0);                           // 消息号相同但 id = 0：不是应答，不算
-        received(log, ENTER_GAME, 3, EnterGameResponse.newBuilder().setPlayerId(7).build(), 0); // PlayerFlow 重试：成功
-        received(log, 79, 0, null, 0);                                             // 进场通知
+        assertThat(delay(log)).as("一条应答都没有").isEqualTo(-1);
+        received(log, 0, ENTER_SCENE, 0, EnterSceneS2C.getDefaultInstance());
+        received(log, 100, ENTER_GAME, 2, rejected);
+        received(log, 1_100, ENTER_GAME, 3, accepted);
+        assertThat(delay(log)).as("受理了、还没进场").isEqualTo(-1);
 
-        List<Integer> outcomes = RollbackScenario.enterGameOutcomes(log, ENTER_GAME);
-
-        assertThat(outcomes).containsExactly(2005, 0);
-        assertThat(RollbackScenario.firstEnterRejectedInProgress(outcomes)).isTrue();
-    }
-
-    @Test
-    void 第一次就进去了_或者被别的tip拒绝_都不算持有期间被挡() {
-        List<Received> entered = new ArrayList<>();
-        received(entered, ENTER_GAME, 2, EnterGameResponse.newBuilder().setPlayerId(7).build(), 0);
-        assertThat(RollbackScenario.enterGameOutcomes(entered, ENTER_GAME)).containsExactly(0);
-        assertThat(RollbackScenario.firstEnterRejectedInProgress(List.of(0))).isFalse();
-
-        // 先成功、后面才出现 2005（不可能是「持有期间被挡」）
-        assertThat(RollbackScenario.firstEnterRejectedInProgress(List.of(0, 2005))).isFalse();
-        // 别的拒绝原因
-        assertThat(RollbackScenario.firstEnterRejectedInProgress(List.of(2017, 0))).isFalse();
-        // 一条应答都没有
-        assertThat(RollbackScenario.firstEnterRejectedInProgress(List.of())).isFalse();
-        // 一直是 2005（持有时间长于自动重试的窗口）也成立
-        assertThat(RollbackScenario.firstEnterRejectedInProgress(List.of(2005, 2005, 2005, 2005))).isTrue();
-    }
-
-    @Test
-    void 进游戏应答_信封层的错误取信封上的tip_消息体解析不了记负一() {
-        List<Received> log = new ArrayList<>();
-        received(log, ENTER_GAME, 2, null, 1006);                                   // 信封层：服务不可用
-        Received garbage = new Received(log.size(), System.nanoTime(), MessageContent.newBuilder().setMessageId(ENTER_GAME)
-                .setId(3).setSerializedMessage(ByteString.copyFrom(new byte[] {(byte) 0xFF, (byte) 0xFF})).build());
-        log.add(garbage);
-        // 成功时带了 id = 0 的空 tip：按「没被拒」算（是不是违约由 PlayerFlow 判）
-        received(log, ENTER_GAME, 4, rejected(0), 0);
-
-        assertThat(RollbackScenario.enterGameOutcomes(log, ENTER_GAME)).containsExactly(1006, -1, 0);
-    }
-
-    @Test
-    void 自动重试到头仍是2005时的异常文案_只认进游戏的2005() {
-        // PlayerFlow.requireNoError 的文案：step + " 被拒：error_message.id=" + id（带参数时后面还有 parameters=…）
-        assertThat(RollbackScenario.isEnterInProgressFailure("进游戏（26） 被拒：error_message.id=2005")).isTrue();
-        assertThat(RollbackScenario.isEnterInProgressFailure("进游戏（26） 被拒：error_message.id=2005 parameters=[x]")).isTrue();
-        assertThat(RollbackScenario.isEnterInProgressFailure("进游戏（26） 被拒：error_message.id=20051")).isFalse();
-        assertThat(RollbackScenario.isEnterInProgressFailure("进游戏（26） 被拒：error_message.id=2017")).isFalse();
-        assertThat(RollbackScenario.isEnterInProgressFailure("登录（48） 被拒：error_message.id=2005")).isFalse();
-        assertThat(RollbackScenario.isEnterInProgressFailure("发出进游戏后 15000 ms 内没有收到 79 NotifyEnterScene")).isFalse();
-        assertThat(RollbackScenario.isEnterInProgressFailure(null)).isFalse();
+        received(log, 4_300, ENTER_SCENE, 0, EnterSceneS2C.getDefaultInstance());
+        received(log, 9_000, ENTER_SCENE, 0, EnterSceneS2C.getDefaultInstance());
+        assertThat(delay(log)).as("后面换图的 79 不算").isEqualTo(3_200);
     }
 
     @Test
     void 场景用到的消息号在契约注册表里() {
         MessageIdRegistry registry = MessageIdRegistry.loadFromClasspath();
         assertThat(registry.requireId("ClientPlayerLogin", "EnterGame")).isEqualTo(ENTER_GAME);
+        assertThat(registry.requireId("SceneSceneClientPlayer", "NotifyEnterScene")).isEqualTo(ENTER_SCENE);
         assertThat(registry.requireId("ClientPlayerLogin", "LeaveGame")).isPositive();
         assertThat(registry.requireId("SceneCurrencyClientPlayer", "GmAddCurrency")).isPositive();
+        for (String method : List.of("CreateGuild", "GetPlayerGuild", "GetGuildDonateOptions", "DonateToGuild", "DisbandGuild")) {
+            assertThat(registry.requireId("GuildService", method)).as(method).isPositive();
+        }
     }
 
     // ------------------------------------------------------------------ 差异接口：有没有资产差异

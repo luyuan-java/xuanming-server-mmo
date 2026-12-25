@@ -163,6 +163,37 @@ class AfkPassHostingAndTeamFollowTest {
     }
 
     @Test
+    void 开卡附赠头像框_每个套餐只送一次_手记记不进去就拒开且不扣钱() {
+        ManualClock clock = new ManualClock();
+        clock.advanceMillis(1_800_000_000_000L);
+        SceneMetrics metrics = new SceneMetrics(new SimpleMeterRegistry());
+        CurrencyService currency = new CurrencyService(AssetAudit.log(), GainAnomalyDetector.off(), metrics, clock);
+        AfkPassService afkPass = new AfkPassService(AfkPassTables.of(new AfkPassTables.Rule(
+                2, 30, CURRENCY_JADE, 300, 365, 72, 0, 0, "", "frame_season_card", "", "")), currency, clock);
+        FakePlayerRepository repo = new FakePlayerRepository();
+        SceneWorld world = newWorld(clock, new RecordingSink(), repo, metrics).withAfkPassService(afkPass);
+        enterPlayer(world, repo, 1002L, 1, 102, world.createScene(1).sceneId(), 1L);
+        ScenePlayer p = world.playerById(1002L);
+        currency.add(p, CURRENCY_JADE, 1000, AssetAudit.Reason.GM_GRANT, 0);
+        BuyAfkPassRequest.Builder buy = BuyAfkPassRequest.newBuilder().setPlanId(2)
+                .setExpectedCurrencyType(CURRENCY_JADE).setExpectedPrice(300L);
+
+        assertThat(afkPass.buy(world, p, buy.setClientRequestId(1).build()).getErrorMessage().getId()).isZero();
+        assertThat(afkPass.buy(world, p, buy.setClientRequestId(2).build()).getErrorMessage().getId()).isZero();
+        var pass = p.travelPass().toState();
+        assertThat(pass.getBonusCosmeticKeysList()).containsExactly("frame_season_card");
+        assertThat(pass.getBonusFrameGrantedPlanMask()).isEqualTo(0b10L);
+        assertThat(pass.getPassRevision()).isEqualTo(1L);
+
+        // 键比置位多 = 坏存档：记不进去，先于扣款拒掉
+        p.travelPass().replaceFrom(com.game.scene.player.PlayerTravelPass.restore(
+                pass.toBuilder().setBonusFrameGrantedPlanMask(0L).build()));
+        assertThat(afkPass.buy(world, p, buy.setClientRequestId(3).build()).getErrorMessage().getId())
+                .isEqualTo(AfkPassService.UNAVAILABLE);
+        assertThat(p.wallet().balance(CURRENCY_JADE)).isEqualTo(400L);
+    }
+
+    @Test
     void 购买与GM修改挂机月卡实时推送属性面板变更_重放不重复推送() throws Exception {
         java.nio.file.Path dir = java.nio.file.Files.isDirectory(java.nio.file.Path.of("../config-data/tables"))
                 ? java.nio.file.Path.of("../config-data/tables") : java.nio.file.Path.of("config-data/tables");
@@ -228,7 +259,7 @@ class AfkPassHostingAndTeamFollowTest {
     }
 
     @Test
-    void 断线保留25秒退出_有挂机月卡自动离线托管并支持无损接回与到期退场() {
+    void 断线保留25秒退出_有挂机月卡自动离线托管_重连即结束托管_到期退场() {
         ManualClock clock = new ManualClock();
         clock.advanceMillis(1_800_000_000_000L);
         RecordingSink sink = new RecordingSink();
@@ -251,7 +282,7 @@ class AfkPassHostingAndTeamFollowTest {
         assertThat(world.sweepConnectionLostHolds()).isEqualTo(1);
         assertThat(world.playerById(2001L)).isNull();
 
-        // 玩家 B 有月卡（120 秒）：断线自动进入离线托管并挂起跟随意图；40 秒后仍在场（越过 25s 普通窗口），同代重连无损接回
+        // 玩家 B 有月卡（120 秒）：断线自动进入离线托管并挂起跟随意图；40 秒后仍在场（越过 25s 普通窗口）
         enterPlayer(world, repo, 2002L, 1, 202, scene.sceneId(), 1L);
         world.playerById(2002L).setAfkPassExpiresAt(clock.epochMillis() / 1000L + 120L);
         world.onPlayerLeave(1, PlayerLeave.newBuilder().setSessionId(202).setPlayerId(2002L).setVoluntary(false).build());
@@ -262,15 +293,18 @@ class AfkPassHostingAndTeamFollowTest {
         assertThat(world.sweepConnectionLostHolds()).isZero();
         assertThat(world.playerById(2002L)).isNotNull();
 
-        // 重连接回：新会话 299 接管原实例，免读库
+        // 重连：login 请他让出，新会话 299 带着下一代重新进场
         sink.clear();
+        world.onTakeoverRequested(2002L, 1L);
+        repo.claim(2002L, 2L);
         world.onPlayerEnter(1, PlayerEnter.newBuilder().setSessionId(299).setPlayerId(2002L)
-                .setSceneId(scene.sceneId()).setOwnerEpoch(1L).build());
+                .setSceneId(scene.sceneId()).setOwnerEpoch(2L).build());
+        repo.completeAll();
         assertThat(world.playerById(2002L).connectionLostHold()).isNull();
         assertThat(world.playerById(2002L).session().sessionId()).isEqualTo(299);
         assertThat(sink.results()).extracting(RecordingSink.EnterResult::sessionId).contains(299);
 
-        // 再次断线后推进时钟越过到期 + 15s 宽限 -> 自动退场
+        // 再次断线后推进时钟越过月卡到期 -> 自动退场
         world.onPlayerLeave(1, PlayerLeave.newBuilder().setSessionId(299).setPlayerId(2002L).setVoluntary(false).build());
         clock.advanceMillis(100_000L);
         assertThat(world.sweepConnectionLostHolds()).isEqualTo(1);
@@ -279,16 +313,14 @@ class AfkPassHostingAndTeamFollowTest {
 
     @Test
     void 服务器驱动组队跟随_沿队长轨迹前进_折返回收不截断随从_暂离立即回收空队形() throws Exception {
-        // 1. 纯折线折返回收与保护里程验证
-        TeamFollowTrail trail = new TeamFollowTrail(new Vec3(0, 0, 0));
-        trail.feed(new Vec3(2, 0, 0), -100, TeamFollowTrail.WalkableCheck.ALWAYS);
-        trail.feed(new Vec3(4, 0, 0), -100, TeamFollowTrail.WalkableCheck.ALWAYS);
-        trail.feed(new Vec3(4, 2, 0), -100, TeamFollowTrail.WalkableCheck.ALWAYS);
-        trail.feed(new Vec3(2, 2, 0), -100, TeamFollowTrail.WalkableCheck.ALWAYS);
-        double odoBefore = trail.headOdo();
-        // 队长折返到 (0.5, 0, 0)，靠近起点 (0, 0, 0) -> 回收环路缩短轨迹
-        trail.feed(new Vec3(0.5, 0, 0), -100, TeamFollowTrail.WalkableCheck.ALWAYS);
-        assertThat(trail.headOdo()).isLessThan(odoBefore);
+        // 1. 队长沿原路折返 1 米：身后没人的那段剪掉；已经有队员站在 4 米处的不剪，照常接上折返的路
+        for (double protectOdo : new double[] {-100, 4}) {
+            TeamFollowTrail trail = new TeamFollowTrail(new Vec3(0, 0, 0));
+            trail.feed(new Vec3(2, 0, 0), protectOdo, TeamFollowTrail.WalkableCheck.ALWAYS);
+            trail.feed(new Vec3(4, 0, 0), protectOdo, TeamFollowTrail.WalkableCheck.ALWAYS);
+            trail.feed(new Vec3(3, 0, 0), protectOdo, TeamFollowTrail.WalkableCheck.ALWAYS);
+            assertThat(trail.headOdo()).isEqualTo(protectOdo < 0 ? 3 : 5);
+        }
 
         // 2. 场景内队长 + 随从实测：TeamFollowC2S{follow=true} -> 队形驱动、丢弃随从客户端移动上报、follow=false 立即回收空队形
         ManualClock clock = new ManualClock();
@@ -451,7 +483,7 @@ class AfkPassHostingAndTeamFollowTest {
     }
 
     @Test
-    void 统一入场重推跟随态_多随从合并广播135_已确认队长跳过15秒重查() throws Exception {
+    void 多随从合并广播135_已确认队长跳过15秒重查() throws Exception {
         ManualClock clock = new ManualClock();
         clock.advanceMillis(1_800_000_000_000L);
         RecordingSink sink = new RecordingSink();
@@ -506,15 +538,7 @@ class AfkPassHostingAndTeamFollowTest {
                 .extracting(com.game.proto.ActorMoveS2C::getEntity)
                 .containsExactly(f1.entity(), f2.entity());
 
-        // 2. 离线托管断线无损接回时，通过统一 resendStateAfterEntry 重推驱动态
-        f1.setAfkPassExpiresAt(clock.epochMillis() / 1000L + 300L);
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(702).setPlayerId(7002L).setVoluntary(false).build());
-        sink.clear();
-        world.onPlayerEnter(1L, PlayerEnter.newBuilder().setSessionId(799).setPlayerId(7002L)
-                .setSceneId(scene.sceneId()).setOwnerEpoch(1L).build());
-        assertThat(sink.messageIdsTo(1, 799)).contains(Contracts.IDS.notifyTeamFollowState());
-
-        // 3. 已确认队长在离线托管期间即使带有跟随意图也跳过 15s 重查，而普通队员正常触发
+        // 2. 已确认队长在离线托管期间即使带有跟随意图也跳过 15s 重查，而普通队员正常触发
         leader.setAfkPassExpiresAt(clock.epochMillis() / 1000L + 300L);
         f2.setAfkPassExpiresAt(clock.epochMillis() / 1000L + 300L);
         world.teamFollowCoordinator().detach(world, f2, TeamFollowStopReason.TEAM_FOLLOW_STOP_REASON_LEFT_FOLLOW);

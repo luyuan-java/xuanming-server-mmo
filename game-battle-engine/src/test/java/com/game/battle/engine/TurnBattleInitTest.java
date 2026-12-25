@@ -12,13 +12,19 @@ import static com.game.battle.engine.TestTables.PLAYER_B;
 import static com.game.battle.engine.TestTables.standard;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.proto.BattleActorBuildSummary;
 import com.game.proto.BattleActorState;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.BattleStateS2C;
 import com.game.proto.CreateBattleRequest;
+import com.game.proto.EquipmentEffects;
+import com.game.proto.SeasonSealEffect;
+import com.game.proto.TournamentLeylineElement;
+import com.game.proto.WuxingTowerBattleContext;
 import com.game.proto.eBattleActionType;
 import com.game.proto.eBattleActorType;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -273,7 +279,7 @@ class TurnBattleInitTest {
         BattleActorState monster = stateActor(state, MONSTER_ID + 1);
         assertThat(monster.getLevel()).isEqualTo(17);
         assertThat(monster.getTeamIndex()).isEqualTo(1);
-        assertThat(monster.getName()).isEqualTo("野怪");
+        assertThat(monster.getName()).as("名字是文案令牌，客户端按语言显示").isEqualTo("@@i18n:202016");
         assertThat(monster.getMonsterTableId()).isZero();
         assertThat(monster.getFormationSlot()).isEqualTo(1);
         assertThat(monster.getAttributes().getHealth()).isEqualTo(BattleConstants.MONSTER_DEFAULT_HEALTH);
@@ -291,5 +297,88 @@ class TurnBattleInitTest {
         BattleActorState actor = stateActor(engine.buildStateSnapshot(), PLAYER_A);
         assertThat(actor.getMaxHealth()).isEqualTo(640);
         assertThat(actor.getMaxMana()).isEqualTo(55);
+    }
+
+    @Test
+    void 战报配装摘要_身份与符印取入场快照_技能取局内且最多12个() {
+        MemoryBattleData data = standard();
+        CreateBattleRequest.Builder request = request(9061, PVE_SOLO, 7);
+        BattlePlayerSnapshot.Builder player = addPlayer(request, PLAYER_A, 0, 5000, 5000, 100, 0, 0, 100)
+                .setPlayerName("青云剑客")
+                .setClassId(1)
+                .setLevel(45)
+                .setFormationId(3)
+                .setEquipmentEffects(EquipmentEffects.newBuilder().setSeasonSeal(SeasonSealEffect.newBuilder()
+                        .setSeasonId(1).setSealId(104).setEffectId(7)
+                        .setBonusBps(400).setPerRoundLimit(1).setBattleLimit(3)))
+                .setTowerContext(WuxingTowerBattleContext.newBuilder()
+                        .setWeekKey(100).setRunId(2).setFloor(4)
+                        .setLeylineElement(TournamentLeylineElement.TOURNAMENT_LEYLINE_METAL)
+                        .addActiveSigilIds(101).addActiveSigilIds(501));
+        for (int skillId = 2001; skillId <= 2010; skillId++) {
+            data.addSkill(skillId).addTargetingMode(1).addSkillType(BattleConstants.SKILL_TYPE_BIT_GENERAL);
+            player.addSkillTableIds(skillId);
+        }
+        addPet(player, TestTables.PET_A, 300, 300, 4, 150).setPetTableId(6).setCombatPetTableId(18).setPetName("绯耳灵");
+
+        assertThat(TestBattles.start(request, data).replayActorBuilds()).containsExactly(BattleActorBuildSummary.newBuilder()
+                .setPlayerId(PLAYER_A)
+                .setName("青云剑客")
+                .setClassId(1)
+                .setLevel(45)
+                .setFormationId(3)
+                .setWuxingElement(1)
+                .setSeasonSealId(104)
+                .setActivePetTableId(18)
+                .setActivePetName("绯耳灵")
+                .setActivePetElement(3)
+                .addAllSkillTableIds(List.of(TestTables.SKILL_DAMAGE, TestTables.SKILL_POISON, TestTables.SKILL_NUKE,
+                        TestTables.SKILL_DISPEL, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008))
+                .addWuxingSigilIds(101).addWuxingSigilIds(501)
+                .build());
+    }
+
+    // 基线 OfflineHostedSnapshotStartsAutoAndCountsAsParticipation（turn_battle_engine_test.cpp:988-1010）
+    @Test
+    void offlineHostedSnapshotStartsAutoAndCountsAsParticipation() {
+        MemoryBattleData data = standard();
+        data.addSkill(901)
+                .setBattleModel(1)
+                .setCasterMask(2)
+                .setUnlockLevel(1)
+                .setMaxRank(5)
+                .addTargetingMode(1)
+                .addSkillType(BattleConstants.SKILL_TYPE_BIT_GENERAL);
+
+        CreateBattleRequest.Builder request = request(9026, PVP_1V1, 1);
+        BattlePlayerSnapshot.Builder hostedSnap = addPlayer(request, PLAYER_A, 0, 500, 500, 0, 100, 0, 120)
+                .setLevel(10)
+                .setOfflineHosted(true);
+        addPet(hostedSnap, TestTables.PET_A, 300, 300, 4, 150)
+                .setLevel(10)
+                .addSkillTableIds(901);
+        addPlayer(request, PLAYER_B, 1, 500, 500, 0, 100, 0, 60).setLevel(10);
+
+        TurnBattleEngine engine = TestBattles.start(request, data);
+        BattleStateS2C state = engine.buildStateSnapshot();
+        BattleActorState hosted = stateActor(state, PLAYER_A);
+        BattleActorState hostedPet = petActor(state, TestTables.PET_A);
+        assertThat(hosted).isNotNull();
+        assertThat(hosted.getIsAuto()).as("开局即托管，不等客户端开自动").isTrue();
+        assertThat(hostedPet).isNotNull();
+        assertThat(hostedPet.getIsAuto()).as("离线托管玩家的带技能灵宠保持自动").isTrue();
+        assertThat(state.getPendingActorIdsList()).containsExactly(PLAYER_B);
+
+        engine.submitAction(PLAYER_B, action(eBattleActionType.BATTLE_ACTION_DEFEND, 0));
+        engine.resolveCurrentRound();
+        var fact = engine.buildParticipationFact(PLAYER_A);
+        assertThat(fact.getEnteredRoom()).isTrue();
+        assertThat(fact.getExplicitAutoEnabled()).isTrue();
+        assertThat(engine.didPlayerParticipate(PLAYER_A)).as("托管参战照常算参战、照常结算").isTrue();
+
+        assertThat(engine.setActorAuto(PLAYER_A, false))
+                .as("不是 ai_controlled：重连后可取消")
+                .isEqualTo(ActionChecks.SUCCESS);
+        assertThat(stateActor(engine.buildStateSnapshot(), PLAYER_A).getIsAuto()).isFalse();
     }
 }

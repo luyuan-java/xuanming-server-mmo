@@ -1,8 +1,11 @@
 package com.game.match.rating;
 
+import com.game.common.workshard.WorkShard;
 import com.game.match.completion.pb.BattleCompletionRow;
 import com.game.match.completion.pb.BattlePlayerCompletionRow;
+import com.game.match.support.MatchTx;
 import com.game.pbmysql.PbMysql;
+import com.game.pbmysql.TableOption;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.google.protobuf.ByteString;
@@ -11,7 +14,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -40,63 +42,47 @@ public final class BattleCompletionStore {
         this.source=java.util.Objects.requireNonNull(source);this.clock=java.util.Objects.requireNonNull(clock);
     }
 
-    /** 不受重试时刻过滤；未来待重放、UNKNOWN和未APPLIED来源都真实计入。 */
-    public long maintenanceOutstanding(){
-        try(var c=source.getConnection();var s=c.prepareStatement("SELECT (SELECT COUNT(*) FROM match_battle_completion WHERE terminal_decision=1 AND result_published=0)+(SELECT COUNT(*) FROM match_battle_player_completion WHERE applied=0)")){
-            s.setQueryTimeout(3);try(var r=s.executeQuery()){if(!r.next())throw new SQLException("缺少持久终局排空计数");return r.getLong(1);}
-        }catch(SQLException failure){throw new IllegalStateException("终局来源不可读，不能证明排空",failure);}
+    /** 一类待投行的积压。行数到 {@link #BACKLOG_ROWS} 为止，到顶说明不止这么多，年龄是下界。 */
+    public record Backlog(long rows, double oldestAgeSeconds) { }
+    /** 积压越重越要靠这份读数，不能让它越重越慢。 */
+    private static final int BACKLOG_ROWS = 10_000;
+
+    /** 三类待投行的条数与最老一行自归档以来的年龄（同连接数据库时钟）。 */
+    public Map<com.game.match.metrics.MatchMetrics.TerminalDeliveryKind, Backlog> backlog() {
+        try (Connection c = source.getConnection()) {
+            long stamp = nowMillis(c);
+            return Map.of(
+                    com.game.match.metrics.MatchMetrics.TerminalDeliveryKind.RESULT,
+                    backlog(c, stamp, "match_battle_completion WHERE terminal_decision=1 AND result_published=0"),
+                    com.game.match.metrics.MatchMetrics.TerminalDeliveryKind.FIRST,
+                    backlog(c, stamp, "match_battle_player_completion WHERE applied=0 AND inbox_seq=0 AND owner_revision>0"),
+                    com.game.match.metrics.MatchMetrics.TerminalDeliveryKind.WAITING,
+                    backlog(c, stamp, "match_battle_player_completion WHERE applied=0 AND inbox_seq>0 AND owner_revision>0"));
+        } catch (SQLException failure) {
+            throw new IllegalStateException("terminal outbox backlog read failed", failure);
+        }
     }
 
-    /** 个人结算首投（inbox_seq == 0）积压快照：待首投行数与最老一行自 COMPLETE 提交以来的年龄（秒）。 */
-    public record FirstDeliveryBacklog(long rows, double oldestPendingAgeSeconds) { }
-
-    /** 采样尚未进入收件箱（inbox_seq == 0）的个人结算首投积压；按同连接数据库时钟算年龄，无积压返回 (0, 0.0)。 */
-    public FirstDeliveryBacklog firstDeliveryBacklog() {
-        try (Connection c = source.getConnection()) {
-            long nowMs = nowMillis(c);
-            try (var query = c.prepareStatement(
-                    "SELECT COUNT(*), MIN(issued_at_ms) FROM match_battle_player_completion "
-                            + "WHERE applied=0 AND owner_revision>0 AND inbox_seq=0")) {
-                query.setQueryTimeout(3);
-                try (var rs = query.executeQuery()) {
-                    if (!rs.next()) {
-                        return new FirstDeliveryBacklog(0L, 0.0);
-                    }
-                    long count = rs.getLong(1);
-                    if (count <= 0L) {
-                        return new FirstDeliveryBacklog(0L, 0.0);
-                    }
-                    String minStr = rs.getString(2);
-                    if (minStr == null || minStr.isBlank()) {
-                        return new FirstDeliveryBacklog(count, 0.0);
-                    }
-                    long oldestIssuedMs = Long.parseUnsignedLong(minStr);
-                    double ageSeconds = oldestIssuedMs > 0L && nowMs > oldestIssuedMs
-                            ? (nowMs - oldestIssuedMs) / 1000.0
-                            : 0.0;
-                    return new FirstDeliveryBacklog(count, ageSeconds);
-                }
+    private static Backlog backlog(Connection c, long stamp, String pending) throws SQLException {
+        try (var query = c.prepareStatement("SELECT COUNT(*),MIN(issued_at_ms) FROM (SELECT issued_at_ms FROM " + pending
+                + " LIMIT " + BACKLOG_ROWS + ") head")) {
+            query.setQueryTimeout(3);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new SQLException("terminal outbox backlog query returned no row");
+                String oldest = row.getString(2);
+                long issued = oldest == null ? 0 : Long.parseUnsignedLong(oldest);
+                return new Backlog(row.getLong(1), issued <= 0 ? 0 : Math.max(0, stamp - issued) / 1000.0);
             }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("个人结算首投积压采样失败", failure);
         }
     }
     public static PbMysql registry() {
-        PbMysql db=new PbMysql();
-        db.register(BattleCompletionRow.getDefaultInstance());
-        db.register(BattlePlayerCompletionRow.getDefaultInstance());
-        return db;
+        return register(new PbMysql());
     }
-
-    /** 与现有评分建表同口径，只放宽本条 DDL 连接的网络预算。 */
-    public static void sync(DataSource source) throws SQLException {
-        try(Connection c=source.getConnection()) {
-            c.setAutoCommit(true);
-            int oldTimeout=c.getNetworkTimeout();
-            c.setNetworkTimeout(Runnable::run,(int)Duration.ofMinutes(2).toMillis());
-            try { registry().syncAll(c); }
-            finally { if(!c.isClosed())c.setNetworkTimeout(Runnable::run,oldTimeout); }
-        }
+    /** 两张完成来源表的唯一登记；全球匹配的登记（{@link com.game.match.global.GlobalMatchStore#registry()}）也从这里加，分区声明只写一份。 */
+    public static PbMysql register(PbMysql db) {
+        db.register(BattleCompletionRow.getDefaultInstance(),TableOption.withTiDBHashPartitions("battle_id",WorkShard.SHARDS));
+        db.register(BattlePlayerCompletionRow.getDefaultInstance(),TableOption.withTiDBHashPartitions("player_id",WorkShard.SHARDS));
+        return db;
     }
 
     public Outcome archive(BattleResultConsumer.Received received) {
@@ -107,10 +93,8 @@ public final class BattleCompletionStore {
                 .setFormatVersion(1).setOriginal(received.original()).setOriginalDigest(digest(received.original()))
                 .setSourceTopic(received.topic()).setSourcePartition(received.partition()).setSourceOffset(received.offset())
                 .setPlayerCount(settlements.size()).build();
-        try(Connection c=source.getConnection()) {
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);c.setAutoCommit(false);
-            try {
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c,3,true);
+        try {
+            return MatchTx.run(source,c -> {
                 boolean inserted=insertCompletion(c,candidate);
                 BattleCompletionRow stored=db.findOneByPkForUpdate(c,BattleCompletionRow.newBuilder()
                         .setBattleId(event.getBattleId()).build()).orElseThrow();
@@ -130,17 +114,8 @@ public final class BattleCompletionStore {
                             throw new OriginalConflictException("个人完成来源原件不同或已损坏");
                     }
                 }
-                try(var query=c.prepareStatement("SELECT COUNT(*) FROM match_battle_player_completion WHERE battle_id=?")) {
-                    query.setObject(1,PbMysql.uint64(event.getBattleId()));query.setQueryTimeout(3);
-                    try(var result=query.executeQuery()) {
-                        if(!result.next()||result.getInt(1)!=settlements.size())throw new OriginalConflictException("个人来源归档人数与原件不符");
-                    }
-                }
-                c.commit();return inserted?Outcome.ARCHIVED:Outcome.DUPLICATE;
-            } catch(Exception failed) {
-                try { c.rollback(); } catch(SQLException rollback) { failed.addSuppressed(rollback); }
-                throw failed;
-            }
+                return inserted?Outcome.ARCHIVED:Outcome.DUPLICATE;
+            });
         } catch(SQLException failed) { throw new IllegalStateException("战斗完成来源归档失败，保留消费位点",failed); }
     }
 
@@ -165,88 +140,59 @@ public final class BattleCompletionStore {
         if (filter.isNone()) {
             return java.util.List.of();
         }
-        String shardClause = filter.isAll() ? "" : " AND " + filter.sql();
-        Object[] params = new Object[1 + filter.args().size()];
-        params[0] = PbMysql.uint64(after);
-        for (int i = 0; i < filter.args().size(); i++) {
-            params[1 + i] = filter.args().get(i);
-        }
         try(Connection c=source.getConnection()) {
-            return db.findAll(c,BattleCompletionRow.class,
-                    "terminal_decision=1 AND result_published=0 AND battle_id>?"+shardClause+" ORDER BY battle_id LIMIT 16",params);
+            return db.findAllInShards(c,BattleCompletionRow.class,filter,
+                    "terminal_decision=1 AND result_published=0 AND battle_id>? ORDER BY battle_id LIMIT 16",PbMysql.uint64(after));
         } catch(SQLException failure) { throw new IllegalStateException("全局结果待投来源读取失败",failure); }
     }
-    public java.util.List<BattlePlayerCompletionRow> pendingPlayers(long battle,long player) {
+    /** 已到期的个人来源，按到期先后取；首投（还没入箱）与等待 APPLIED 分开取，等待行攒得再多也占不满首投的名额。片条件在 LIMIT 之前。 */
+    public java.util.List<BattlePlayerCompletionRow> pendingInbox(boolean first,com.game.common.workshard.WorkShard.SqlFilter shard,int limit) {
+        if(shard.isNone())return java.util.List.of();
         try(Connection c=source.getConnection()) {
-            return db.findAll(c,BattlePlayerCompletionRow.class,
-                    "applied=0 AND owner_revision>0 AND (battle_id>? OR (battle_id=? AND player_id>?)) ORDER BY battle_id,player_id LIMIT 16",
-                    PbMysql.uint64(battle),PbMysql.uint64(battle),PbMysql.uint64(player));
-        } catch(SQLException failure) { throw new IllegalStateException("个人永久来源待投读取失败",failure); }
-    }
-    /** 两类各保留8个名额；本轮固定最大battle，持续新流不能阻止旧失败项回头。 */
-    public record PendingInboxBatch(long upperBattle,java.util.List<BattlePlayerCompletionRow> sources) { }
-    public PendingInboxBatch pendingInbox(boolean first,long battle,long player,long upperBattle) {
-        return pendingInbox(first, battle, player, upperBattle, com.game.common.workshard.WorkShard.SqlFilter.ALL);
-    }
-
-    /** 按 64 片分工扫描个人终局待投来源（首投与等待确认共用 MOD(player_id,64) IN(...) 且位于 LIMIT 之前）。 */
-    public PendingInboxBatch pendingInbox(boolean first,long battle,long player,long upperBattle,
-            com.game.common.workshard.WorkShard.SqlFilter shardFilter) {
-        var filter = shardFilter == null ? com.game.common.workshard.WorkShard.SqlFilter.ALL : shardFilter;
-        if (filter.isNone()) {
-            return new PendingInboxBatch(0, java.util.List.of());
-        }
-        String shardClause = filter.isAll() ? "" : " AND " + filter.sql();
-        String stage=first?"inbox_seq=0":"inbox_seq>0";
-        try(Connection c=source.getConnection()) {
-            long stamp=nowMillis(c),upper=upperBattle;
-            if(upper==0)try(var query=c.prepareStatement("SELECT MAX(battle_id) FROM match_battle_player_completion WHERE applied=0 AND owner_revision>0 AND "+stage+" AND retry_ms<=?"+shardClause)) {
-                query.setQueryTimeout(3);query.setLong(1,stamp);
-                for (int i = 0; i < filter.args().size(); i++) {
-                    query.setObject(2 + i, filter.args().get(i));
-                }
-                try(var rows=query.executeQuery()){if(rows.next()&&rows.getString(1)!=null)upper=Long.parseUnsignedLong(rows.getString(1));}
-            }
-            if(upper==0)return new PendingInboxBatch(0,java.util.List.of());
-            Object[] params = new Object[5 + filter.args().size()];
-            params[0] = stamp;
-            params[1] = PbMysql.uint64(upper);
-            params[2] = PbMysql.uint64(battle);
-            params[3] = PbMysql.uint64(battle);
-            params[4] = PbMysql.uint64(player);
-            for (int i = 0; i < filter.args().size(); i++) {
-                params[5 + i] = filter.args().get(i);
-            }
-            var rows=db.findAll(c,BattlePlayerCompletionRow.class,
-                    "applied=0 AND owner_revision>0 AND "+stage+" AND retry_ms<=? AND battle_id<=? AND (battle_id>? OR (battle_id=? AND player_id>?))"+shardClause+" ORDER BY battle_id,player_id LIMIT 8",
-                    params);
-            return new PendingInboxBatch(upper,rows);
+            return db.findAllInShards(c,BattlePlayerCompletionRow.class,shard,"applied=0 AND "+(first?"inbox_seq=0":"inbox_seq>0")
+                    +" AND owner_revision>0 AND retry_ms<=? ORDER BY retry_ms,battle_id,player_id LIMIT ?",nowMillis(c),limit);
         } catch(SQLException failure){throw new IllegalStateException("个人来源到期分批读取失败",failure);}
     }
-    /** 在原route/P/个人行锁内先登记下一次到期；并发副本及旧扫描不得重复领取同次RPC。 */
+    /** 一次投递的租约：认领后没来得及回写就退出的，到期由任一副本重投同一份原件。 */
+    private static final long INBOX_LEASE_MS=30_000L;
+    /** 以读到的到期时刻为条件改成本轮租约；改不到 = 别的副本先领走了。不锁玩家：原件与归属写下后不变，角色删掉以后他的行也要能销账。 */
     public boolean claimInboxAttempt(BattlePlayerCompletionRow expected) {
-        try(Connection c=source.getConnection()) {
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);c.setAutoCommit(false);
-            try {
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c,3,true);
-                com.game.common.player.PlayerSessionAuthority.lock(c,expected.getPlayerId(),expected.getOwnerAccount(),expected.getOwnerRevision(),3);
-                var row=db.findOneByPkForUpdate(c,BattlePlayerCompletionRow.newBuilder().setBattleId(expected.getBattleId()).setPlayerId(expected.getPlayerId()).build()).orElseThrow();
-                if(!row.getOriginal().equals(expected.getOriginal())||!row.getOriginalDigest().equals(expected.getOriginalDigest())
-                        ||!row.getOwnerAccount().equals(expected.getOwnerAccount())||row.getOwnerRevision()!=expected.getOwnerRevision()
-                        ||row.getIssuedAtMs()!=expected.getIssuedAtMs())throw new SQLException("个人投递领取原件不同");
-                long stamp=nowMillis(c);
-                if(row.getApplied()||row.getInboxSeq()!=expected.getInboxSeq()||row.getRetryMs()!=expected.getRetryMs()
-                        ||Long.compareUnsigned(row.getRetryMs(),stamp)>0){c.commit();return false;}
-                // 首投2秒、永久seq后只Lookup并退避15秒；失联/异常也不在500ms轮询中热重发。
-                long delay=row.getInboxSeq()==0?2_000L:15_000L;
-                long next=stamp>Long.MAX_VALUE-delay?Long.MAX_VALUE:stamp+delay;
-                try(var update=c.prepareStatement("UPDATE match_battle_player_completion SET retry_ms=? WHERE battle_id=? AND player_id=? AND applied=0 AND inbox_seq=? AND retry_ms=?")) {
-                    update.setQueryTimeout(3);update.setLong(1,next);update.setObject(2,PbMysql.uint64(row.getBattleId()));update.setObject(3,PbMysql.uint64(row.getPlayerId()));
-                    update.setObject(4,PbMysql.uint64(row.getInboxSeq()));update.setObject(5,PbMysql.uint64(row.getRetryMs()));
-                    boolean claimed=update.executeUpdate()==1;c.commit();return claimed;
-                }
-            } catch(Exception failure){try{c.rollback();}catch(SQLException rollback){failure.addSuppressed(rollback);}throw failure;}
-        } catch(SQLException failure){throw new IllegalStateException("个人来源投递退避领取失败",failure);}
+        return inboxWrite((c,stamp)->update(c,"UPDATE match_battle_player_completion SET retry_ms=? WHERE battle_id=? AND player_id=? AND applied=0 AND inbox_seq=?"
+                +" AND retry_ms=? AND retry_ms<=?",stamp+INBOX_LEASE_MS,PbMysql.uint64(expected.getBattleId()),PbMysql.uint64(expected.getPlayerId()),
+                PbMysql.uint64(expected.getInboxSeq()),PbMysql.uint64(expected.getRetryMs()),stamp))==1;
+    }
+    /** 收件箱对一条个人来源的答复：等玩家执行、已入账、角色已删除（本人的结算随角色作废）。 */
+    public enum InboxReceipt { PENDING, APPLIED, ROLE_REMOVED }
+    /**
+     * 按已验签的答复推进。PENDING 记下永久 seq，按签发至今的时间退避；另两种销账并清空个人原件——读原件的只有投递，销账后不再投。
+     * 已销账或 seq 不同的行改不到，不报错：结论早已落下。
+     */
+    public void inboxReceipt(BattlePlayerCompletionRow expected,long seq,InboxReceipt receipt) {
+        if(seq==0&&receipt!=InboxReceipt.ROLE_REMOVED||expected.getInboxSeq()!=0&&expected.getInboxSeq()!=seq)
+            throw new SecurityException("the permanent inbox seq was replaced");
+        Object battle=PbMysql.uint64(expected.getBattleId()),player=PbMysql.uint64(expected.getPlayerId()),at=PbMysql.uint64(seq);
+        String same=" WHERE battle_id=? AND player_id=? AND applied=0 AND (inbox_seq=0 OR inbox_seq=?)";
+        inboxWrite((c,stamp)->receipt==InboxReceipt.PENDING
+                ?update(c,"UPDATE match_battle_player_completion SET inbox_seq=?,retry_ms=?"+same,at,
+                        stamp+pendingDelayMs(expected.getIssuedAtMs(),stamp),battle,player,at)
+                :update(c,"UPDATE match_battle_player_completion SET inbox_seq=?,applied=1,role_removed=?,retry_ms=0,original=?"+same,at,
+                        receipt==InboxReceipt.ROLE_REMOVED?1:0,new byte[0],battle,player,at));
+    }
+    /** 等玩家执行的查单退避：从 5 秒起随签发至今的时间翻倍，封顶 5 分钟——不再上线的玩家会一直留着行。 */
+    static long pendingDelayMs(long issued,long stamp) {
+        long delay=5_000L;
+        for(long age=stamp-issued;delay<300_000L&&age>=delay;delay*=2)age-=delay;
+        return Math.min(delay,300_000L);
+    }
+    @FunctionalInterface private interface InboxWrite { int run(Connection c,long stamp)throws SQLException; }
+    private int inboxWrite(InboxWrite write) {
+        try { return MatchTx.run(source,c -> write.run(c,nowMillis(c))); }
+        catch(SQLException failure){throw new IllegalStateException("personal settlement outbox write failed; the row stays pending",failure);}
+    }
+    private static int update(Connection c,String sql,Object...args)throws SQLException {
+        try(var statement=c.prepareStatement(sql)) {
+            statement.setQueryTimeout(3);for(int i=0;i<args.length;i++)statement.setObject(i+1,args[i]);return statement.executeUpdate();
+        }
     }
     private long nowMillis(Connection c)throws SQLException { return clock.now(c); }
     private static long databaseNowMillis(Connection c)throws SQLException {
@@ -259,35 +205,15 @@ public final class BattleCompletionStore {
         }
     }
     public void resultPublished(BattleCompletionRow expected) {
-        try(Connection c=source.getConnection()) {
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);c.setAutoCommit(false);
-            try {
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c,3,true);
+        try {
+            MatchTx.run(source,c -> {
                 var row=db.findOneByPkForUpdate(c,BattleCompletionRow.newBuilder().setBattleId(expected.getBattleId()).build()).orElseThrow();
                 if(row.getTerminalDecision()!=1||!row.getOriginal().equals(expected.getOriginal())
                         ||!row.getOriginalDigest().equals(expected.getOriginalDigest()))throw new SQLException("全局结果确认原件不同");
-                db.updateByPk(c,row.toBuilder().setResultPublished(true).build());c.commit();
-            } catch(Exception failure) { try{c.rollback();}catch(SQLException rollback){failure.addSuppressed(rollback);}throw failure; }
+                return db.updateByPk(c,row.toBuilder().setResultPublished(true).build());
+            });
         } catch(SQLException failure) { throw new IllegalStateException("全局结果已投回执提交未知，须原字节重放",failure); }
     }
-    public void inboxReceipt(BattlePlayerCompletionRow expected,long seq,boolean applied) {
-        if(seq==0||expected.getInboxSeq()!=0&&expected.getInboxSeq()!=seq)throw new SecurityException("个人永久seq被替换");
-        try(Connection c=source.getConnection()) {
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);c.setAutoCommit(false);
-            try {
-                com.game.common.player.PlayerRouteAuthority.requireMeta(c,3,true);
-                com.game.common.player.PlayerSessionAuthority.lock(c,expected.getPlayerId(),expected.getOwnerAccount(),expected.getOwnerRevision(),3);
-                var key=BattlePlayerCompletionRow.newBuilder().setBattleId(expected.getBattleId()).setPlayerId(expected.getPlayerId()).build();
-                var row=db.findOneByPkForUpdate(c,key).orElseThrow();
-                if(!row.getOriginal().equals(expected.getOriginal())||!row.getOriginalDigest().equals(expected.getOriginalDigest())
-                        ||!row.getOwnerAccount().equals(expected.getOwnerAccount())||row.getOwnerRevision()!=expected.getOwnerRevision()
-                        ||row.getIssuedAtMs()!=expected.getIssuedAtMs()||row.getInboxSeq()!=0&&row.getInboxSeq()!=seq)
-                    throw new SQLException("个人待投原件或永久seq不同");
-                db.updateByPk(c,row.toBuilder().setInboxSeq(seq).setApplied(row.getApplied()||applied).build());c.commit();
-            } catch(Exception failure) { try{c.rollback();}catch(SQLException rollback){failure.addSuppressed(rollback);}throw failure; }
-        } catch(SQLException failure) { throw new IllegalStateException("个人Inbox回执提交未知，保留来源重读",failure); }
-    }
-
     private static Map<Long,BattleSettlementData> validate(BattleResultConsumer.Received received) {
         return validateOriginal(received.event(), received.original());
     }
@@ -309,6 +235,14 @@ public final class BattleCompletionStore {
                 ||!event.getDeadPlayerIdsList().equals(new java.util.ArrayList<>(dead)))
             throw new IllegalArgumentException("全局逃跑/阵亡名单与逐人原件不同或非唯一升序");
         return values;
+    }
+    /** 这份终局是不是可能只有别的版本认得：请求或正文带不认识的字段，或结算格式版本不同。解不开不算——新字段只会落进未知字段。 */
+    public static boolean versionSkew(com.game.proto.match.CommitBattleOutcomeRequest request) {
+        if(unknown(request))return true;
+        try {
+            var event=BattleResultEvent.parseFrom(request.getRawResultPayload());
+            return event.getSettlementFormatVersion()!=1||unknown(event);
+        } catch(InvalidProtocolBufferException corrupt) { return false; }
     }
     private static boolean unknown(com.google.protobuf.Message message) {
         if(!message.getUnknownFields().asMap().isEmpty())return true;

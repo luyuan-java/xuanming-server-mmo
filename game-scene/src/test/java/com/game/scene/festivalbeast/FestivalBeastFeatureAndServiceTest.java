@@ -331,6 +331,8 @@ class FestivalBeastFeatureAndServiceTest {
         deliverFestivalSettlement(f, p, 91001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, false, fbCtx);
         assertThat(p.festivalBeast().state().getPeriodProgress(0).getWins()).isEqualTo(1);
         assertThat(p.clientRequestLedger().materialReward().getAvailableUnits()).isEqualTo(10L);
+        assertThat(f.travelPass.buildSnapshot(p, f.clock.epochMillis(), 0).getProgressPoints())
+                .as("瑞兽迎春胜局与普通 PVE 同档给游历点").isEqualTo(20);
         // 局外血量/宠血/金币零污染
         assertThat(p.attributes().health()).isEqualTo(123L);
         assertThat(p.pets().find(activePetId).health()).isEqualTo(77L);
@@ -341,6 +343,7 @@ class FestivalBeastFeatureAndServiceTest {
         deliverFestivalSettlement(f, p, 91003L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, true, fbCtx);
         assertThat(p.festivalBeast().state().getPeriodProgress(0).getWins()).isEqualTo(1);
         assertThat(p.clientRequestLedger().materialReward().getAvailableUnits()).isEqualTo(10L);
+        assertThat(f.travelPass.buildSnapshot(p, f.clock.epochMillis(), 0).getProgressPoints()).isEqualTo(20);
 
         // 3. 第 2 胜、第 3 胜 → 产生永久待领资格 + BattleEndS2C + GetRecentBattleResults 字段齐全
         deliverFestivalSettlement(f, p, 91004L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, false, fbCtx);
@@ -409,7 +412,7 @@ class FestivalBeastFeatureAndServiceTest {
         AssetOpService assetOps = new AssetOpService(
                 f.world, f.currency, f.bags, new AssetOpAuth(c -> ASSET_SECRET), f.clock, f.sceneMetrics,
                 f.pets::transferCapacity)
-                .withPetRules(f.pets::isTransferableSpecies, f.pets::hasNormalPetSlot);
+                .withPetRules(f.pets::isKnownSpecies, f.pets::isTransferableSpecies, f.pets::hasNormalPetSlot);
         AssetOpRequest debitReq = AssetOpSignatures.sign(
                 AssetRpc.DEBIT,
                 AssetOpRequest.newBuilder()

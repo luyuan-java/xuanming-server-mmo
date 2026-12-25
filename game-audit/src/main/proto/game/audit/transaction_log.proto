@@ -11,6 +11,7 @@ option java_package = "com.game.audit.proto";
 option java_multiple_files = true;
 
 // 变动原因。与 mmorpg TransactionType 含义相同的沿用其数值；Java 独有的从 1001 起。
+// mmorpg 的 47（装备方案位解锁）与 55（全城同乐领银两）两版都已没有写入方，这里没有加，数值不许另作他用。
 enum TransactionReason {
   TX_REASON_UNSPECIFIED = 0;
   // 任务奖励（同 mmorpg TX_QUEST_REWARD）
@@ -55,6 +56,14 @@ enum TransactionReason {
   TX_AUCTION_RETURN = 30;
   // 渠道撤单 / 拒付后的官方商城发放扣回（数值同 mmorpg TX_PAYMENT_REVERSAL = 31）
   TX_PAYMENT_REVERSAL = 31;
+  // 挂机月卡开通 / 续费扣灵石（数值同 mmorpg TX_AFK_PASS_BUY = 32）
+  TX_AFK_PASS_BUY = 32;
+  // 角色改名成功扣掉的改名卡，correlation_id = 改名流水号（数值同 mmorpg TX_ROLE_RENAME = 33）
+  TX_ROLE_RENAME = 33;
+  // 角色形象、灵宠外观、技能特效、名片装饰用卡买断时销毁的卡（数值同 mmorpg TX_APPEARANCE_SWITCH = 34）
+  TX_APPEARANCE_SWITCH = 34;
+  // 灵石补齐本季单槽赛季印进度（数值同 mmorpg TX_SEASON_SEAL_CATCHUP = 35）
+  TX_SEASON_SEAL_CATCHUP = 35;
   // 五行试炼志 V2 里程碑发奖（仅自用重铸砂 / 法宝拓印）与拓印兑换仅自用法宝（数值同 mmorpg TransactionType）
   TX_TRIAL_JOURNAL_MILESTONE = 36;
   TX_TRIAL_ARTIFACT_REDEEM = 37;
@@ -73,8 +82,28 @@ enum TransactionReason {
   TX_TRAVEL_PASS_REWARD = 46;
   // 7 套非永久「战法·加点」流派方案槽位按月租用/扩容/续期（数值同 mmorpg TransactionType = 48）
   TX_SKILL_LOADOUT_RENT = 48;
-  // 运维面（game-data 直写，数值同 mmorpg TransactionType；基线有枚举值、没有写入方）：
-  // 回档恢复（余额 / 实例变化，correlation_id = 作业号）、精确回收、批量回收
+  // 江湖战书：战书费、没打成退回、花银两洗掉败北印记（数值同 mmorpg TransactionType = 49..51）
+  TX_JIANGHU_DUEL_FEE = 49;
+  TX_JIANGHU_DUEL_REFUND = 50;
+  TX_JIANGHU_CLEAR_DEFEAT_MARK = 51;
+  // 衣柜收藏系列按缺口补齐、月卡开卡直赠的绑定礼包、全城同乐道具施放（数值同 mmorpg TransactionType = 52..54）
+  TX_APPEARANCE_SERIES_BUNDLE = 52;
+  TX_AFK_PASS_BONUS_GRANT = 53;
+  TX_SOCIAL_CELEBRATION_CAST = 54;
+  // 好友赠礼：送礼方扣灵石、没送成退回本人、渠道撤销付款后收回（correlation_id = 礼单号，数值同 mmorpg TransactionType = 56..58）
+  TX_COSMETIC_GIFT_SEND = 56;
+  TX_COSMETIC_GIFT_REFUND = 57;
+  TX_COSMETIC_GIFT_REVOKE = 58;
+  // 只扣真实灵石的扩容与买断：仓库、灵宠编队预设位、战报配装收藏位、帮徽（数值同 mmorpg TransactionType = 59..62）
+  TX_BAG_EXPAND = 59;
+  TX_PET_SQUAD_SLOT_UNLOCK = 60;
+  TX_BUILD_BOOKMARK_EXPAND = 61;
+  TX_GUILD_EMBLEM_UNLOCK = 62;
+  // 帮会退回本人托管的货币：追杀令本金退还（到期、撕单退发布人那一半）、帮徽买断原额退回（数值同 mmorpg TransactionType = 63..64）
+  TX_GUILD_BOUNTY_REFUND = 63;
+  TX_GUILD_EMBLEM_REFUND = 64;
+  // 运维面（game-data 直写，数值同 mmorpg TransactionType，correlation_id = 作业号）：
+  // 回档恢复（余额 / 实例变化）、批量回收。17 精确回收只占号，两版都没有写入方
   TX_ROLLBACK_RESTORE = 16;
   TX_CLAWBACK = 17;
   TX_BATCH_RECALL = 19;

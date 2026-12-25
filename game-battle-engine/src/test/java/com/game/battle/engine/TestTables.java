@@ -1,5 +1,13 @@
 package com.game.battle.engine;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.game.proto.BattleCurrencyGain;
+import com.game.proto.BattleRandomItemReward;
+import com.game.proto.BattleRewardConfig;
+import com.game.proto.BattleRewardProfile;
+import com.game.proto.BattleSettlementData;
+import com.game.proto.common.base.CurrencyType;
 import com.game.table.BuffTable;
 import com.game.table.CommonErrorTip;
 import com.game.table.ItemTable;
@@ -8,6 +16,7 @@ import com.game.table.Monsterdrop;
 import com.game.table.SkillErrorTip;
 import com.game.table.SkillPermissionTable;
 import com.game.table.SkillTable;
+import java.util.List;
 
 /**
  * 引擎单测共用的标准表与 id（逐项移植基线 {@code turn_battle_engine_test.cpp:44-139} 的常量与 {@code MakeProvider}，
@@ -19,7 +28,8 @@ import com.game.table.SkillTable;
  *   <li>技能 101：指向性(位号 1)，普通施放，冷却组 9 = 12000 ms（2 回合），伤害定值 50；</li>
  *   <li>技能 102：指向性，普通施放，effect = 201（挂毒），无伤害；技能 103：指向性，普通施放，伤害 1000；
  *       技能 104：指向性，普通施放，effect = 220（驱散）；</li>
- *   <li>道具 301：battle_usable 1，回血 100；</li>
+ *   <li>道具 301：battle_usable 1，回血 100，可堆叠 99；</li>
+ *   <li>默认奖励档：经验 73，银两 31、灵石 11、绑定灵石 17，不抽道具；</li>
  *   <li>buff 201：毒(50)，12 s，间隔 6 s，interval_effect [10]，max_layer 3，tag {poison_tag}；buff 210：沉默(31)，12 s；
  *       buff 220：驱散(35)，dispel_tag {poison_tag}；buff 230：无限，immune_tag {poison_tag}；
  *       buff 240：按损血回血(42)，12 s，间隔 6 s，回血定值 25；</li>
@@ -65,9 +75,17 @@ final class TestTables {
     /** 标准请求的 battle_config_id；标准表里没有这一行。 */
     static final int DUNGEON_CONFIG = 7;
 
+    // ---- 标准奖励档的额度（基线 :93-96） ----
+
+    static final long REWARD_EXP = 73;
+    static final List<BattleCurrencyGain> REWARD_CURRENCIES = List.of(
+            currency(CurrencyType.CURRENCY_TYPE_GOLD, 31),
+            currency(CurrencyType.CURRENCY_TYPE_DIAMOND, 11),
+            currency(CurrencyType.CURRENCY_TYPE_BIND_DIAMOND, 17));
+
     // ---- 掉落 / 道具 / 快照清洗用例的 id（基线 :1856-1862） ----
 
-    /** 必掉 {@link #ITEM_POTION} ×2 的测试怪（只在 {@link #withDrops()} 里有）。 */
+    /** 带旧掉落列的测试怪（只在 {@link #withDrops()} 里有）：奖励只看奖励档，这几列不该起作用。 */
     static final int MONSTER_WITH_DROP = 61;
     /** 只有 {@link #MONSTER_WITH_DROP} 的副本（只在 {@link #withDrops()} 里有）。 */
     static final int DUNGEON_WITH_DROP = 62;
@@ -93,6 +111,7 @@ final class TestTables {
     /** 一套标准测试表（基线 {@code MakeProvider()}），每次调用返回新实例。 */
     static MemoryBattleData standard() {
         MemoryBattleData data = new MemoryBattleData();
+        configureRewards(data, 0);
 
         // 伤害技能：单体目标（targeting_mode 存位号，1 = 指向性），普通施放类型
         SkillTable.Builder damageSkill = data.addSkill(SKILL_DAMAGE);
@@ -124,6 +143,7 @@ final class TestTables {
         ItemTable.Builder potion = data.addItem(ITEM_POTION);
         potion.setBattleUsable(1);
         potion.setBattleHealHp(100);
+        potion.setMaxStackSize(99);
 
         // 毒 buff：12 秒 → 2 回合，6 秒周期 → 每回合 tick，每层 10 点
         BuffTable.Builder poisonBuff = data.addBuff(BUFF_POISON);
@@ -169,8 +189,8 @@ final class TestTables {
     }
 
     /**
-     * 标准表 + 一只「必掉药」的怪 + 只有它的副本（基线 {@code MakeDropProvider()}）：怪 61 血 1、速度 1、exp 7、gold 3，
-     * 掉落 {301 ×2 @ 10000}；副本 62 的怪物组为 [61]、time_limit 1800 s。
+     * 标准表 + 一只带旧奖励列的怪 + 只有它的副本（基线 {@code MakeDropProvider()}）：怪 61 血 1、速度 1，旧列 exp 7、gold 3、
+     * 掉落 {301 ×2 @ 10000}；副本 62 的怪物组为 [61]、time_limit 1800 s，自己的奖励档 = 标准额度 + 抽 1 次（池里只有 301 ×2）。
      */
     static MemoryBattleData withDrops() {
         MemoryBattleData data = standard();
@@ -185,6 +205,46 @@ final class TestTables {
                 .setDropRate(10000)); // 万分比：必掉
         data.setDungeonMonsters(DUNGEON_WITH_DROP, MONSTER_WITH_DROP);
         data.addDungeon(DUNGEON_WITH_DROP).setTimeLimit(1800);
+        configureRewards(data, DUNGEON_WITH_DROP).setItemDraws(1)
+                .addRandomItems(BattleRandomItemReward.newBuilder().setItemTableId(ITEM_POTION).setCount(2).setWeight(1));
         return data;
+    }
+
+    /** 把一个副本（0 = 默认档）的奖励档重置成标准额度、不抽道具（基线 {@code ConfigureRewards}）。 */
+    static BattleRewardProfile.Builder configureRewards(MemoryBattleData data, int battleConfigId) {
+        return data.addBattleReward(battleConfigId).clear().setBattleConfigId(battleConfigId)
+                .setExpGain(REWARD_EXP).addAllCurrencies(REWARD_CURRENCIES);
+    }
+
+    /** 让一个副本每人抽 {@code draws} 次：301 ×2 权重 1、302 ×3 权重 3（基线 {@code ConfigureRandomRewardPool}）。 */
+    static void configureRandomRewardPool(MemoryBattleData data, int battleConfigId, int draws) {
+        data.addItem(ITEM_MANA_POTION).setMaxStackSize(99);
+        data.addBattleReward(battleConfigId).setItemDraws(draws).clearRandomItems()
+                .addRandomItems(BattleRandomItemReward.newBuilder().setItemTableId(ITEM_POTION).setCount(2).setWeight(1))
+                .addRandomItems(BattleRandomItemReward.newBuilder().setItemTableId(ITEM_MANA_POTION).setCount(3).setWeight(3));
+    }
+
+    /** 绑真实配置表的用例给 {@link TableBattleData} 用的奖励配置：只有一份标准额度的默认档。 */
+    static BattleRewardConfig rewardConfig() {
+        return BattleRewardConfig.newBuilder().addProfiles(configureRewards(new MemoryBattleData(), 0)).build();
+    }
+
+    /** 经验与货币恰好是标准额度（基线 {@code ExpectConfiguredRewards}）；道具由用例另断言。 */
+    static void assertConfiguredRewards(BattleSettlementData settlement) {
+        assertThat(settlement.getExpGain()).isEqualTo(REWARD_EXP);
+        assertThat(settlement.getGoldGain()).as("旧金币字段恒为 0").isZero();
+        assertThat(settlement.getCurrencyGainsList()).isEqualTo(REWARD_CURRENCIES);
+    }
+
+    /** 什么奖励都没有（基线 {@code ExpectNoRewards}）。 */
+    static void assertNoRewards(BattleSettlementData settlement) {
+        assertThat(settlement.getExpGain()).isZero();
+        assertThat(settlement.getGoldGain()).isZero();
+        assertThat(settlement.getCurrencyGainsList()).isEmpty();
+        assertThat(settlement.getItemsGainedList()).isEmpty();
+    }
+
+    private static BattleCurrencyGain currency(CurrencyType type, long amount) {
+        return BattleCurrencyGain.newBuilder().setCurrencyType(type.getNumber()).setAmount(amount).build();
     }
 }

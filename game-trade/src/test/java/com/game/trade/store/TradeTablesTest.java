@@ -5,15 +5,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.trade.ListingCategory;
 import com.game.proto.trade.ListingStatus;
+import com.game.proto.trade.TradeAssetOpRecord;
+import com.game.proto.trade.TradeCommerceRecord;
 import com.game.proto.trade.TradeFavoriteRecord;
 import com.game.proto.trade.TradeListingRecord;
-import com.game.proto.trade.TradeSellerCompletedOrderRecord;
 import com.game.proto.trade.TradeSellerCreditRecord;
 import com.game.proto.trade.TradeSellerReviewRecord;
 import com.game.proto.trade.TradeSellerViolationRecord;
+import com.game.trade.store.pb.TradeAssetOpRow;
+import com.game.trade.store.pb.TradeCommerceRow;
 import com.game.trade.store.pb.TradeFavoriteRow;
 import com.game.trade.store.pb.TradeListingRow;
-import com.game.trade.store.pb.TradeSellerCompletedOrderRow;
 import com.game.trade.store.pb.TradeSellerCreditRow;
 import com.game.trade.store.pb.TradeSellerReviewRow;
 import com.game.trade.store.pb.TradeSellerViolationRow;
@@ -79,15 +81,47 @@ class TradeTablesTest {
         go.register(TradeListingRecord.getDefaultInstance());
         go.register(TradeFavoriteRecord.getDefaultInstance());
         go.register(TradeSellerCreditRecord.getDefaultInstance());
-        go.register(TradeSellerCompletedOrderRecord.getDefaultInstance());
         go.register(TradeSellerReviewRecord.getDefaultInstance());
         go.register(TradeSellerViolationRecord.getDefaultInstance());
         assertThat(java.createTableSql(TradeListingRow.class)).isEqualTo(go.createTableSql(TradeListingRecord.class));
         assertThat(java.createTableSql(TradeFavoriteRow.class)).isEqualTo(go.createTableSql(TradeFavoriteRecord.class));
         assertThat(java.createTableSql(TradeSellerCreditRow.class)).isEqualTo(go.createTableSql(TradeSellerCreditRecord.class));
-        assertThat(java.createTableSql(TradeSellerCompletedOrderRow.class)).isEqualTo(go.createTableSql(TradeSellerCompletedOrderRecord.class));
         assertThat(java.createTableSql(TradeSellerReviewRow.class)).isEqualTo(go.createTableSql(TradeSellerReviewRecord.class));
         assertThat(java.createTableSql(TradeSellerViolationRow.class)).isEqualTo(go.createTableSql(TradeSellerViolationRecord.class));
+    }
+
+    /** 合同与资产指令：Java 把契约的枚举列声明成 uint32、把 on_book 叫作 on_order_book，所以不比整条 DDL，只比字段与键。 */
+    @Test
+    void 合同与资产指令两张表的字段和索引与契约相同() {
+        assertThat(TradeCommerceRow.getDescriptor().getFields().stream().map(f -> f.getNumber() + ":" + f.getName()).toList())
+                .isEqualTo(TradeCommerceRecord.getDescriptor().getFields().stream()
+                        .map(f -> f.getNumber() + ":" + (f.getName().equals("on_book") ? "on_order_book" : f.getName())).toList());
+        assertSameFields(TradeAssetOpRow.getDescriptor().getFields(), TradeAssetOpRecord.getDescriptor().getFields());
+        PbMysql java = TradeTables.registry();
+        PbMysql go = new PbMysql();
+        go.register(TradeCommerceRecord.getDefaultInstance());
+        go.register(TradeAssetOpRecord.getDefaultInstance());
+        assertThat(keysOf(java.createTableSql(TradeCommerceRow.class)))
+                .isEqualTo(keysOf(go.createTableSql(TradeCommerceRecord.class).replace("`on_book`", "`on_order_book`")))
+                .hasSize(12);
+        assertThat(keysOf(java.createTableSql(TradeAssetOpRow.class)))
+                .isEqualTo(keysOf(go.createTableSql(TradeAssetOpRecord.class))).hasSize(6);
+    }
+
+    /** 建表语句里主键、唯一键、索引那几行。 */
+    private static List<String> keysOf(String ddl) {
+        return ddl.lines().map(String::strip).map(line -> line.endsWith(",") ? line.substring(0, line.length() - 1) : line)
+                .filter(line -> line.startsWith("PRIMARY KEY") || line.startsWith("UNIQUE KEY") || line.startsWith("INDEX")).toList();
+    }
+
+    @Test
+    void 只有资产指令表按玩家分区() {
+        PbMysql db = TradeTables.registry();
+        for (var prototype : TradeTables.PROTOTYPES) {
+            String table = db.schema(prototype).tableName();
+            assertThat(db.createTableSql(prototype.getClass()).contains("/*T! PARTITION BY HASH(`player_id`) PARTITIONS 64 */")).as(table)
+                    .isEqualTo(table.equals("trade_asset_op"));
+        }
     }
 
     @Test
@@ -102,14 +136,13 @@ class TradeTablesTest {
         assertThat(TradeTables.NAMES).containsExactly(
                 "trade_listing", "trade_favorite", "trade_commerce", "trade_commerce_guard",
                 "trade_player_op_seq", "trade_asset_op",
-                "trade_seller_credit", "trade_seller_completed_order", "trade_seller_review", "trade_seller_violation");
+                "trade_seller_credit", "trade_seller_review", "trade_seller_violation");
         PbMysql db = TradeTables.registry();
         List<String> registered = TradeTables.PROTOTYPES.stream().map(m -> db.schema(m).tableName()).toList();
         assertThat(registered).isEqualTo(TradeTables.NAMES);
         assertThat(TradeTables.LISTING).isEqualTo(db.schema(TradeListingRow.class).tableName());
         assertThat(TradeTables.FAVORITE).isEqualTo(db.schema(TradeFavoriteRow.class).tableName());
         assertThat(TradeTables.SELLER_CREDIT).isEqualTo(db.schema(TradeSellerCreditRow.class).tableName());
-        assertThat(TradeTables.SELLER_COMPLETED_ORDER).isEqualTo(db.schema(TradeSellerCompletedOrderRow.class).tableName());
         assertThat(TradeTables.SELLER_REVIEW).isEqualTo(db.schema(TradeSellerReviewRow.class).tableName());
         assertThat(TradeTables.SELLER_VIOLATION).isEqualTo(db.schema(TradeSellerViolationRow.class).tableName());
         // 手写 SQL 里的表名字面量与登记的一致
@@ -123,7 +156,6 @@ class TradeTablesTest {
         assertSameFields(TradeListingRow.getDescriptor().getFields(), TradeListingRecord.getDescriptor().getFields());
         assertSameFields(TradeFavoriteRow.getDescriptor().getFields(), TradeFavoriteRecord.getDescriptor().getFields());
         assertSameFields(TradeSellerCreditRow.getDescriptor().getFields(), TradeSellerCreditRecord.getDescriptor().getFields());
-        assertSameFields(TradeSellerCompletedOrderRow.getDescriptor().getFields(), TradeSellerCompletedOrderRecord.getDescriptor().getFields());
         assertSameFields(TradeSellerReviewRow.getDescriptor().getFields(), TradeSellerReviewRecord.getDescriptor().getFields());
         assertSameFields(TradeSellerViolationRow.getDescriptor().getFields(), TradeSellerViolationRecord.getDescriptor().getFields());
         assertThat(TradeListingRow.getDescriptor().findFieldByName("category").getType()).isEqualTo(FieldDescriptor.Type.INT32);

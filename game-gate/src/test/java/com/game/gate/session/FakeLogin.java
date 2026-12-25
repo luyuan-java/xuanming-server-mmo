@@ -45,6 +45,11 @@ final class FakeLogin implements ClientMessageService {
         pending.remove().complete(reply);
     }
 
+    /** 完成最晚发起的那个在途调用（更早的还没回来）。 */
+    void completeNewest(ClientReply reply) {
+        pending.removeLast().complete(reply);
+    }
+
     void fail(Throwable error) {
         pending.remove().completeExceptionally(error);
     }

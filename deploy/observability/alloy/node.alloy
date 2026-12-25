@@ -1,0 +1,224 @@
+// 每个节点一份（DaemonSet）：读 kubelet 落在 /var/log/pods 的容器输出，推给 Loki；收本节点各服务的 OTLP span，按 trace_id 转给 trace-gateway。
+// 照 mmorpg 的 deploy/k8s/manifests/infra/pod-log-collector.yaml（在 kind 里跑过）裁成只收 Java。
+//
+// Loki 标签只有 namespace / service / zone / level / stream_class 五个，取值都有限。Pod、容器、logger、trace_id、player_id 放结构化元数据，
+// 查询时写在竖线后面：{service="game-scene"} | player_id="1001"。
+logging {
+  level  = "warn"
+  format = "logfmt"
+}
+
+// 只看本节点上的 Pod，不 watch 全集群
+discovery.kubernetes "pods" {
+  role = "pod"
+  selectors {
+    role  = "pod"
+    field = "spec.nodeName=" + sys.env("NODE_NAME")
+    label = "app.kubernetes.io/part-of=game-java"
+  }
+}
+
+// 一个目标 = 一个容器的日志目录。init 容器也收：建表、登记写者槽位失败时，原因只在它们的输出里
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+    target_label  = "service"
+  }
+  // 只有 gate 与 scene 的 Pod 带区号
+  rule {
+    target_label = "zone"
+    replacement  = "global"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_game_zone"]
+    regex         = "(.+)"
+    target_label  = "zone"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label  = "container"
+  }
+  // /var/log/pods/<命名空间>_<Pod 名>_<UID>/<容器名>/<重启次数>.log；轮转下来的旧文件不以 .log 结尾，不会再读一遍
+  rule {
+    source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+    separator     = "/"
+    target_label  = "__path__"
+    replacement   = "/var/log/pods/*$1/*.log"
+  }
+}
+
+local.file_match "pods" {
+  path_targets = discovery.relabel.pods.output
+  sync_period  = "5s"
+}
+
+loki.source.file "pods" {
+  targets    = local.file_match.pods.targets
+  forward_to = [loki.process.java.receiver]
+
+  file_watch {
+    min_poll_frequency = "500ms"
+    max_poll_frequency = "2s"
+  }
+}
+
+loki.process "java" {
+  forward_to = [loki.write.loki.receiver]
+
+  // <时间> <stdout|stderr> <F|P> <正文>：取出正文，拼回超过 16 KiB 被切开的行，时刻用容器运行时收下这一行的时刻
+  stage.cri {}
+
+  // 文本格式的堆栈续行并进上一条；JSON 行自己就是一整条
+  stage.multiline {
+    firstline     = `^(\{|\d{4}-\d{2}-\d{2}T\d{2}:|\d{2}:\d{2}:\d{2}\.\d{3} )`
+    max_wait_time = "2s"
+    max_lines     = 256
+  }
+
+  // 服务的日志：Boot 的 logstash 格式（game-discovery 的 ServiceLauncher.LOGGING）
+  stage.match {
+    selector = `{namespace=~".+"} |~ "^\\{" |~ "\"level\":\"[A-Z]+\""`
+
+    stage.json {
+      expressions = {
+        level  = "level",
+        logger = "logger_name",
+      }
+    }
+    stage.template {
+      source   = "level"
+      template = `{{ ToLower .Value }}`
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+    stage.structured_metadata {
+      values = { logger = "" }
+    }
+  }
+
+  // 只对真带了这些键的行取值，不给其余的行写空值。消息正文里的同名字样是转义过的 \"trace_id\"，选不中
+  stage.match {
+    selector = `{namespace=~".+"} |~ "^\\{" |= "\"trace_id\":\""`
+
+    stage.json {
+      expressions = {
+        trace_id = "trace_id",
+        span_id  = "span_id",
+      }
+    }
+    stage.structured_metadata {
+      values = {
+        trace_id = "",
+        span_id  = "",
+      }
+    }
+  }
+  stage.match {
+    selector = `{namespace=~".+"} |~ "^\\{" |= "\"player_id\":\""`
+
+    stage.json {
+      expressions = { player_id = "player_id" }
+    }
+    stage.structured_metadata {
+      values = { player_id = "" }
+    }
+  }
+
+  // 审计日志留得久（loki/config.yaml 的 retention_stream），兜底流水要靠它回灌
+  stage.static_labels {
+    values = { stream_class = "app" }
+  }
+  stage.match {
+    selector = `{namespace=~".+"} |~ "^\\{" |= "\"logger_name\":\"game.audit."`
+
+    stage.static_labels {
+      values = { stream_class = "audit" }
+    }
+  }
+
+  // 起 Spring 之前的输出（--migrate、JVM 的提示）是文本，只取得出级别
+  stage.match {
+    selector = `{namespace=~".+"} !~ "^\\{" |~ "\\b(TRACE|DEBUG|INFO|WARN|ERROR)\\b"`
+
+    stage.regex {
+      expression = `\b(?P<level>TRACE|DEBUG|INFO|WARN|ERROR)\b`
+    }
+    stage.template {
+      source   = "level"
+      template = `{{ ToLower .Value }}`
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+  }
+
+  // Pod 与文件名每次重建都变，做标签会不停地开新流
+  stage.structured_metadata {
+    values = {
+      pod       = "",
+      container = "",
+      stream    = "",
+    }
+  }
+  stage.label_drop {
+    values = ["filename", "pod", "container", "stream"]
+  }
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+    // 0 = 一直重试。缺省重试约 8 分钟就丢，而审计兜底流水只有日志这一份；Loki 停着时读取也跟着停住，日志留在节点上等
+    max_backoff_retries = 0
+    max_backoff_period  = "30s"
+  }
+}
+
+// 链路：节点级不采样，一条 trace 的 span 散在各个节点上，要在 trace-gateway 收齐了再决定留不留
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.loadbalancing.trace_gateway.input]
+  }
+}
+
+otelcol.exporter.loadbalancing "trace_gateway" {
+  routing_key = "traceID"
+  resolver {
+    dns {
+      hostname = "trace-gateway"
+      port     = "4317"
+    }
+  }
+  protocol {
+    otlp {
+      client {
+        tls {
+          insecure = true
+        }
+      }
+    }
+  }
+}

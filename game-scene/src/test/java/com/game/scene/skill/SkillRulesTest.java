@@ -64,20 +64,14 @@ class SkillRulesTest {
 
     @Test
     void 目标闸() {
-        Set<Long> present = Set.of(77L);
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of()), 0, present::contains)).as("没有目标方式不查").isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(0)), 0, present::contains)).as("无目标技能放行 targetId=0").isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(2)), 0, present::contains)).as("范围技能放行 targetId=0").isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(3)), 0, present::contains)).as("认不出的方式跳过后放行").isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(1)), 0, present::contains)).as("指定目标不允许 targetId=0").isEqualTo(7001);
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(3)), 5, present::contains)).isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(1, 2)), 5, present::contains)).isEqualTo(7001);
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(1, 2)), 77, present::contains)).isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(2, 1)), 5, present::contains)).as("第一个认得出的方式说了算")
-                .isZero();
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(3, 1)), 5, present::contains)).as("认不出的方式跳过")
-                .isEqualTo(7001);
-        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(0)), -1, present::contains)).isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of()), false)).as("没有目标方式不查").isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(0)), false)).as("无目标技能不要目标").isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(2)), false)).as("范围技能不要目标").isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(3)), false)).as("认不出的方式跳过后放行").isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(1, 2)), false)).as("指定目标要有目标").isEqualTo(7001);
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(1, 2)), true)).isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(2, 1)), false)).as("第一个认得出的方式说了算").isZero();
+        assertThat(SkillRules.checkTarget(skill(List.of(1), List.of(3, 1)), false)).as("认不出的方式跳过").isEqualTo(7001);
     }
 
     @Test

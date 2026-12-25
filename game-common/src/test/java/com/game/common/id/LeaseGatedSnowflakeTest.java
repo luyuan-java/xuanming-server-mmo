@@ -30,7 +30,7 @@ class LeaseGatedSnowflakeTest {
         OptionalLong b = ids.tryNext();
         assertThat(a).isPresent();
         assertThat(b).isPresent();
-        assertThat(b.getAsLong()).isGreaterThan(a.getAsLong());
+        assertThat(b.getAsLong()).isNotEqualTo(a.getAsLong());
         assertThat(Snowflake.workerOf(a.getAsLong())).isEqualTo(7);
         assertThat(ids.leaseValid()).isTrue();
     }

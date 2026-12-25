@@ -311,7 +311,7 @@ class PlayerBundleSqlTest {
     void 未终局交易合同阻止导入_不改角色存档也不清Redis(@TempDir Path dir) throws Exception {
         Path file = exported(dir);
         assertThat(importLocal(file, new FakeRedis("local-run"), "--execute")).as(err()).isEqualTo(0);
-        target.jdbc().update("INSERT INTO trade_commerce VALUES(101,?,0,4)", PLAYER);
+        target.jdbc().update("INSERT INTO trade_commerce(commerce_id,seller_player_id,buyer_player_id,status) VALUES(101,?,0,4)", PLAYER);
         var before = localFinalSaveSnapshot(); var redis = new FakeRedis("local-run"); err.reset();
         assertThat(importLocal(file, redis, "--execute", "--replace")).as(err()).isEqualTo(2);
         assertThat(err()).contains("未终局交易"); assertThat(redis.deleted).isEmpty();
@@ -333,7 +333,7 @@ class PlayerBundleSqlTest {
                 "INSERT INTO guild_activity_reward_owed VALUES(102," + PLAYER + ",0)",
                 "INSERT INTO guild_asset_op VALUES(103," + PLAYER + ",5)",
                 "INSERT INTO mail_asset_op VALUES(104," + PLAYER + ",4)",
-                "INSERT INTO match_global_ticket VALUES(" + PLAYER + ",2)",
+                "INSERT INTO match_global_ticket(player_id,state) VALUES(" + PLAYER + ",2)",
                 "INSERT INTO match_global_watching VALUES(" + PLAYER + ",4)",
                 "INSERT INTO match_global_challenge VALUES(1," + PLAYER + ",1,9223372036854775807)")) {
             target.jdbc().update(pending);

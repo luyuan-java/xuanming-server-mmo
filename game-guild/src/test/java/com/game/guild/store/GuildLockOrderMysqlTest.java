@@ -391,7 +391,7 @@ class GuildLockOrderMysqlTest {
             List<Result> r = concurrently(
                     () -> mustInsert(store.applyToGuild(g1, applicant, zone, now, RULES, d())),
                     () -> store.cancelApplication(g2, applicant, now, d()),
-                    () -> store.disbandGuild(g2, l2, now, null, d()),
+                    () -> store.disbandGuild(g2, l2, now, d()),
                     () -> store.reviewApplication(g1, l1, expiredX, false, 0, now, d()));
             assertThat(r.get(0).ok()).as("round %d 申请 %s", round, r).isTrue();
             assertRejectIn(r.get(1), GuildReject.APPLICATION_NOT_FOUND);
@@ -534,7 +534,7 @@ class GuildLockOrderMysqlTest {
             observation.seedCompleted();
             try {
                 List<Result> r = concurrently(
-                        () -> observation.run(0, () -> store.disbandGuild(g, leader, now, null, d())),
+                        () -> observation.run(0, () -> store.disbandGuild(g, leader, now, d())),
                         () -> observation.run(1, () -> store.kickMember(g, leader, m1, now, d())),
                         () -> observation.run(2, () -> store.leaveGuild(g, m2, now, d())),
                         () -> observation.run(3, () -> store.kickMember(g, officer, m3, now, d())));
@@ -569,7 +569,7 @@ class GuildLockOrderMysqlTest {
             Map<String, Supplier<TxOutcome<?>>> calls = new java.util.LinkedHashMap<>();
             calls.put("leave", () -> store.leaveGuild(g, p, NOW, d()));
             calls.put("kick", () -> store.kickMember(g, leader, p, NOW, d()));
-            calls.put("disband", () -> store.disbandGuild(g, leader, NOW, null, d()));
+            calls.put("disband", () -> store.disbandGuild(g, leader, NOW, d()));
             for (Map.Entry<String, Supplier<TxOutcome<?>>> call : calls.entrySet()) {
                 long start = System.nanoTime();
                 TxOutcome<?> out = call.getValue().get();
@@ -1016,7 +1016,7 @@ class GuildLockOrderMysqlTest {
             execOn(blocker, "SELECT id FROM " + GuildMysqlFixture.GATE_TABLE + " WHERE id = 1 FOR UPDATE");
             hooks.blockOn = g;
 
-            CompletableFuture<Result> disband = async(() -> store.disbandGuild(g, lg, NOW, null, d()));
+            CompletableFuture<Result> disband = async(() -> store.disbandGuild(g, lg, NOW, d()));
             db.awaitLockWaits(1, 300);
             CompletableFuture<Result> approve = async(() -> store.reviewApplication(g2, l2, p, true, zone, NOW, d()));
             db.awaitLockWaits(2, 300);

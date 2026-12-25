@@ -25,7 +25,6 @@ import com.game.proto.match.WatchBattleResponse;
 import com.google.protobuf.ByteString;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,7 +48,6 @@ class WatchBattleHandlerTest {
     private static final MessageIdRegistry REGISTRY = MessageIdRegistry.loadFromClasspath();
     private static final int WATCH_BATTLE = REGISTRY.requireId(MatchMethods.SERVICE, MatchMethods.WATCH_BATTLE);
     private static final long X = 7_000_000_163L;
-    private static final String BUSY = "服务器繁忙,请稍后再试";
 
     private final List<String> events = new CopyOnWriteArrayList<>();
     private final ManualRedisClock clock = new ManualRedisClock();
@@ -115,13 +113,12 @@ class WatchBattleHandlerTest {
         return placement;
     }
 
-    private static void assertInBand(ClientReply reply, int code, String text) throws Exception {
+    private static void assertInBand(ClientReply reply, int code) throws Exception {
         assertThat(reply.getTipId()).as("in-band：信封的 tip_id 为 0").isZero();
         WatchBattleResponse response = WatchBattleResponse.parseFrom(reply.getBody());
         assertThat(response.getBattleId()).isZero();
         assertThat(response.getErrorMessage().getId()).isEqualTo(code);
-        assertThat(response.getErrorMessage().getParametersList()).hasSize(1);
-        assertThat(response.getErrorMessage().getParameters(0).getBytes(StandardCharsets.UTF_8)).isEqualTo(text.getBytes(StandardCharsets.UTF_8));
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
     }
 
     private static void assertEnvelope1003(ClientReply reply) {
@@ -248,7 +245,7 @@ class WatchBattleHandlerTest {
         CompletableFuture<ClientReply> second = dispatcher.dispatch(watch(1002, X));
 
         assertThat(second).as("拒收是当场的：不排队、不等许可").isDone();
-        assertInBand(reply(second), 16004, BUSY);
+        assertInBand(reply(second), 16004);
         assertThat(spectate.calls).as("被拒的请求没有进处理流程：存储里没有它的任何调用").noneMatch(call -> call.contains("1002"));
         assertThat(spectate.markOf(1002)).as("标记从未写入").isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("overloaded", 1.0));
@@ -274,7 +271,7 @@ class WatchBattleHandlerTest {
 
         ClientReply reply = reply(dispatcher.dispatch(watch(1001, X)));
 
-        assertInBand(reply, 16004, BUSY);
+        assertInBand(reply, 16004);
         assertThat(spectate.calls).isEmpty();
         assertThat(observers.calls).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("overloaded", 1.0));
@@ -282,15 +279,14 @@ class WatchBattleHandlerTest {
     }
 
     @Test
-    void 过载应答逐字节_error_message带16004与一条半角逗号的说明_没有battle_id() throws Exception {
+    void 过载应答逐字节_error_message只带16004_没有battle_id() throws Exception {
         dispatcher(1, 4_500);
         Reply overload = new WatchBattleHandler(service, executor, metrics).onOverload();
 
         assertThat(overload).isInstanceOf(Reply.Body.class);
         ByteString bytes = ((Reply.Body) overload).bytes();
         assertThat(bytes).isEqualTo(WatchBattleResponse.newBuilder()
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16004).addParameters("服务器繁忙,请稍后再试")).build().toByteString());
-        assertThat(WatchBattleResponse.parseFrom(bytes).getErrorMessage().getParameters(0)).doesNotContain("，");
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(16004)).build().toByteString());
         assertThat(outcomes()).as("功能自己的出口计数在 onOverload 里记").isEqualTo(Map.of("overloaded", 1.0));
     }
 
@@ -348,7 +344,7 @@ class WatchBattleHandlerTest {
 
         ClientReply reply = reply(dispatcher.dispatch(call(session(0), forged)));
 
-        assertInBand(reply, 16004, "缺少玩家身份");
+        assertInBand(reply, 16004);
         assertThat(spectate.calls).as("基线这里会回落到请求体的 player_id（B-s9）").isEmpty();
         assertThat(observers.calls).isEmpty();
         assertThat(outcomes()).isEqualTo(Map.of("internal", 1.0));
@@ -384,7 +380,7 @@ class WatchBattleHandlerTest {
         MatchDispatcher dispatcher = dispatcher(1, 2_500);
 
         // 1 业务拒绝（in-band）：指定一场不存在的战斗
-        assertInBand(reply(dispatcher.dispatch(watch(1001, 424_242))), 16018, "该战斗不存在或已结束");
+        assertInBand(reply(dispatcher.dispatch(watch(1001, 424_242))), 16018);
         awaitInflight(0);
 
         // 2 正常
@@ -394,7 +390,7 @@ class WatchBattleHandlerTest {
         // 3 超时：先确认取消上次操作；新 Add 到硬截止仍未知，补偿取消也明确模拟未知，原件须保留。
         observers.nextRemove(new Outcome.Replied(0), new Outcome.Unknown("补偿取消没有正证明"));
         observers.hangAdd();
-        assertInBand(reply(dispatcher.dispatch(watch(1001, X))), 16018, "该战斗当前无法观战");
+        assertInBand(reply(dispatcher.dispatch(watch(1001, X))), 16018);
         observers.releaseAdd();
         awaitInflight(0);
         assertThat(spectate.markOf(1001).flatMap(LocalObserverOperation::decode))
@@ -423,10 +419,10 @@ class WatchBattleHandlerTest {
         MatchDispatcher dispatcher = dispatcher(1, 4_500);
 
         observers.nextAdd(new Outcome.NotDelivered("连不上"));
-        assertInBand(reply(dispatcher.dispatch(watch(1001, X))), 16018, "该战斗当前无法观战");
+        assertInBand(reply(dispatcher.dispatch(watch(1001, X))), 16018);
         awaitInflight(0);
         observers.nextAdd(new Outcome.Dead());
-        assertInBand(reply(dispatcher.dispatch(watch(1001, X))), 16018, "该战斗不存在或已结束");
+        assertInBand(reply(dispatcher.dispatch(watch(1001, X))), 16018);
         awaitInflight(0);
 
         assertThat(outcomes()).isEqualTo(Map.of("rejected", 1.0, "not_found", 1.0));

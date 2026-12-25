@@ -238,13 +238,13 @@ class BattleSmokeScenarioTest {
     }
 
     @Test
-    void 文案用了全角逗号_第6步的逐字节核对失败() {
-        world.faults.add(Fault.FULL_WIDTH_COMMA);
+    void 又带上服务端写死的中文_第6步核对失败() {
+        world.faults.add(Fault.CHINESE_TEXT);
         BattleSmokeScenario scenario = scenario("f4", world.admin());
 
         CheckReport report = scenario.run();
 
-        assertThat(failed(report)).singleElement().asString().startsWith("第 6 步 战斗中").contains("逐字节", "战斗尚未结束，无法排队");
+        assertThat(failed(report)).singleElement().asString().startsWith("第 6 步 战斗中").contains("只发码", "战斗尚未结束");
         assertThat(scenario.resultLine()).startsWith("BATTLE_SMOKE_FAIL step=6-direct-fight ");
     }
 
@@ -467,7 +467,7 @@ class BattleSmokeScenarioTest {
 
         assertThat(report.notes()).contains("预清理：第 1 轮的 163(0) 没有让列表变短（还有 2 条），停止清理；S8 的随机观战可能要多试几次");
         assertThat(failed(report).get(0)).startsWith("S8 SC 发 163(0)（随机；16017 每 1 s 重试、上限 0 s）→ 成功，battle_id ≠ 0")
-                .contains("tip=16017", "当前没有可观战的战斗");
+                .contains("tip=16017");
         assertThat(scenario.resultLine()).startsWith("BATTLE_SMOKE_FAIL step=s8-random ");
         assertThat(report.items()).as("预清理停了之后前面的步骤照常").anyMatch(i -> i.passed() && i.name().startsWith("S7 SC 发 163"));
         // 预清理没有空转 30 轮：164 只有 S0 一条、预清理两条（第二条发现没变短）、S2 两条
@@ -698,7 +698,7 @@ class BattleSmokeScenarioTest {
         assertThat(scenario.resultLine()).startsWith("BATTLE_SMOKE_FAIL step=s12-ready-residue ").doesNotContain(" s12_ready_residue=");
         // 票还在：切磋局里那一条 163 回 16014。不再按过渡态重试——只发一次，直接判失败
         assertThat(failed(report).get(1)).startsWith("S12 切磋局里（开自动之前）A 发 163(0) → {16015, 战斗尚未结束,无法观战}")
-                .contains("tip=16014", "匹配中无法观战", "回的是 16014：A 还持着票");
+                .contains("tip=16014", "回的是 16014：A 还持着票");
         assertThat(world.receivedCount(MatchSupport.Ids.resolve(world.registry()).watchBattle())).as("S12 的 163 没有重试").isEqualTo(9);
         assertThat(report.items()).as("S12 不通过也不拖垮切磋：两人照常开自动打完").anyMatch(i -> i.passed() && i.name().startsWith("第 9 步 都开自动"));
         assertThat(failed(report)).anyMatch(f -> f.startsWith("S13 指标 game_match_watch_battle_total{outcome=\"in_battle\"}"));
@@ -706,7 +706,7 @@ class BattleSmokeScenarioTest {
 
     @Test
     void ready残留还在而切磋局只有一个回合_残留在开局之前就等掉了_整条照样通过() {
-        // 真服务端上的情形（评审 R-2）：切磋双方带着上一局 1V1 的结算血量进场，不开自动的切磋局可以 6 s 就结束——
+        // 真服务端上的情形（评审 R-2）：切磋双方带着上一局 1V1 的结算血量进场，不开自动的切磋局可以一个回合就结束——
         // 在切磋局里按 16014 重试等 ready 票据过期（最长几十秒）是等不起的
         world.readyResiduePolls = 3;
         world.faults.add(Fault.CHALLENGE_ENDS_AFTER_FIRST_WATCH);

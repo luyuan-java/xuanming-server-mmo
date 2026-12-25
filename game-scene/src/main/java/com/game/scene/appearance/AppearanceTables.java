@@ -1,5 +1,7 @@
 package com.game.scene.appearance;
 
+import com.game.proto.CosmeticGiftTargetKind;
+import com.game.scene.player.Wallet;
 import com.game.table.AppearanceRuleTable;
 import com.game.table.AppearanceSeriesTable;
 import com.game.table.CharacterAppearanceTable;
@@ -32,12 +34,7 @@ public final class AppearanceTables {
 
     public record Series(int seriesId, String seriesKey, String name, int sortOrder,
                          String completionBadgeName, String epilogueTitle,
-                         int bundleDiscountBps, long unitPriceDiamond) {
-        public Series(int seriesId, String seriesKey, String name, int sortOrder,
-                      String completionBadgeName, String epilogueTitle) {
-            this(seriesId, seriesKey, name, sortOrder, completionBadgeName, epilogueTitle, 0, 0L);
-        }
-    }
+                         int bundleDiscountBps, long unitPriceDiamond) { }
 
     public record Entry(int configId, int bitIndex, String appearanceId, String name, int sortOrder,
                         boolean starterCreatable, boolean cardUnlockable, int seriesId) { }
@@ -58,6 +55,15 @@ public final class AppearanceTables {
                                    int cardItemId, int cardItemCount, int spiritShopGoodsId,
                                    String acquireHint, String desc) { }
 
+    /** 百宝阁里人人随时买得到、只卖一张外观券的一行（{@link #giftPriceDiamond} 按它标价）。 */
+    private record CardGoods(int cardItemId, long price, long startTimeMs, long endTimeMs) {
+        boolean onSale(long nowMs) {
+            return (startTimeMs == 0L || Long.compareUnsigned(nowMs, startTimeMs) >= 0)
+                    && (endTimeMs == 0L || Long.compareUnsigned(nowMs, endTimeMs) < 0);
+        }
+    }
+
+    private final ConfigTables source;
     private final Rule rule;
     private final List<Entry> enabledEntries;
     private final Map<String, Entry> enabledByAppearanceId;
@@ -69,18 +75,17 @@ public final class AppearanceTables {
     private final Map<Integer, SkillVfxCosmetic> enabledSkillVfxCosmeticsById;
     private final List<ShowcaseCosmetic> enabledShowcaseCosmetics;
     private final Map<Integer, ShowcaseCosmetic> enabledShowcaseCosmeticsById;
-    private final Map<Integer, Long> spiritShopGoodsPriceDiamond;
-    private final Map<Integer, Long> travelPassPriceDiamond;
+    private final List<CardGoods> cardGoods;
 
-    private AppearanceTables(Rule rule, List<Entry> enabledEntries, Map<String, Entry> enabledByAppearanceId,
+    private AppearanceTables(ConfigTables source, Rule rule, List<Entry> enabledEntries, Map<String, Entry> enabledByAppearanceId,
                              Map<String, Entry> allByAppearanceId, List<Series> enabledSeries,
                              List<PetCosmetic> enabledPetCosmetics, Map<Integer, PetCosmetic> enabledPetCosmeticsById,
                              List<SkillVfxCosmetic> enabledSkillVfxCosmetics,
                              Map<Integer, SkillVfxCosmetic> enabledSkillVfxCosmeticsById,
                              List<ShowcaseCosmetic> enabledShowcaseCosmetics,
                              Map<Integer, ShowcaseCosmetic> enabledShowcaseCosmeticsById,
-                             Map<Integer, Long> spiritShopGoodsPriceDiamond,
-                             Map<Integer, Long> travelPassPriceDiamond) {
+                             List<CardGoods> cardGoods) {
+        this.source = source;
         this.rule = rule;
         this.enabledEntries = enabledEntries;
         this.enabledByAppearanceId = enabledByAppearanceId;
@@ -92,8 +97,7 @@ public final class AppearanceTables {
         this.enabledSkillVfxCosmeticsById = enabledSkillVfxCosmeticsById;
         this.enabledShowcaseCosmetics = enabledShowcaseCosmetics;
         this.enabledShowcaseCosmeticsById = enabledShowcaseCosmeticsById;
-        this.spiritShopGoodsPriceDiamond = spiritShopGoodsPriceDiamond;
-        this.travelPassPriceDiamond = travelPassPriceDiamond;
+        this.cardGoods = cardGoods;
     }
 
     public static AppearanceTables from(ConfigTables tables) {
@@ -183,17 +187,16 @@ public final class AppearanceTables {
         entries.sort(Comparator.comparingInt(Entry::sortOrder).thenComparingInt(Entry::configId));
 
         Map<Integer, Integer> spiritShopGoodsItem1 = new LinkedHashMap<>();
-        Map<Integer, Long> spiritShopGoodsPrices = new LinkedHashMap<>();
+        List<CardGoods> cardGoods = new ArrayList<>();
         for (var g : tables.spiritShopGoods().all()) {
             spiritShopGoodsItem1.put(g.getId(), g.getItemId1());
-            if (g.getCurrencyType() == 1 && g.getPrice() > 0) {
-                spiritShopGoodsPrices.put(g.getId(), g.getPrice());
-            }
-        }
-        Map<Integer, Long> travelPassPrices = new LinkedHashMap<>();
-        for (var tp : tables.travelPassSeason().all()) {
-            if (tp.getEnabled() != 0 && tp.getPremiumCurrencyType() == 1 && tp.getPremiumPrice() > 0) {
-                travelPassPrices.put(tp.getId(), tp.getPremiumPrice());
+            boolean sellsOneCardOnly = g.getItemCount1() == 1 && g.getItemId2() == 0;
+            // 限购、限等级的特价不算数，否则一张限购的特价券会变成人人每周都能照这个价送
+            boolean openToEveryone = g.getLimitCount() == 0 && g.getLimitGroupId() == 0
+                    && g.getMinLevel() == 0 && g.getMaxLevel() == 0;
+            if (g.getEnabled() != 0 && g.getCurrencyType() == Wallet.DIAMOND && g.getPrice() > 0
+                    && sellsOneCardOnly && openToEveryone) {
+                cardGoods.add(new CardGoods(g.getItemId1(), g.getPrice(), g.getStartTimeMs(), g.getEndTimeMs()));
             }
         }
 
@@ -328,12 +331,12 @@ public final class AppearanceTables {
                 .thenComparingInt(ShowcaseCosmetic::sortOrder)
                 .thenComparingInt(ShowcaseCosmetic::configId));
 
-        return new AppearanceTables(parsedRule, List.copyOf(entries), Map.copyOf(byAppearanceId),
+        return new AppearanceTables(tables, parsedRule, List.copyOf(entries), Map.copyOf(byAppearanceId),
                 Map.copyOf(allById), List.copyOf(seriesList),
                 List.copyOf(petCosmetics), Map.copyOf(petCosmeticsById),
                 List.copyOf(skillVfxs), Map.copyOf(skillVfxsById),
                 List.copyOf(showcases), Map.copyOf(showcasesById),
-                Map.copyOf(spiritShopGoodsPrices), Map.copyOf(travelPassPrices));
+                List.copyOf(cardGoods));
     }
 
     public static boolean validTintHex(String hex) {
@@ -430,11 +433,32 @@ public final class AppearanceTables {
         return enabledShowcaseCosmeticsById.get(configId);
     }
 
-    public long spiritShopPriceDiamond(int goodsId) {
-        return spiritShopGoodsPriceDiamond.getOrDefault(goodsId, 0L);
+    /**
+     * 一件外观送给好友的价（真实灵石）：它的解锁券在百宝阁单卖的现价 × 解锁要的张数；几行都符合取最低，0 = 现在不能送。
+     * 价只记在 {@code SpiritShopGoods} 一处，策划改价、下架同时作用到「自己买」和「送人」。
+     */
+    public long giftPriceDiamond(int cardItemId, int cardItemCount, long nowMs) {
+        long unitPrice = 0L;
+        for (CardGoods goods : cardGoods) {
+            if (goods.cardItemId() == cardItemId && goods.onSale(nowMs)
+                    && (unitPrice == 0L || goods.price() < unitPrice)) {
+                unitPrice = goods.price();
+            }
+        }
+        return unitPrice * cardItemCount;
     }
 
-    public long travelPassPriceDiamond(int passId) {
-        return travelPassPriceDiamond.getOrDefault(passId, 0L);
+    /**
+     * 一件外观在永久收藏位图里的位号，按全部配置行认（停用的也算）；不认识回 -1。撤回赠礼用：礼物送出之后那一行可能已经下架。
+     */
+    public int ownedBitIndex(CosmeticGiftTargetKind kind, int configId) {
+        boolean known = switch (kind) {
+            case COSMETIC_GIFT_TARGET_CHARACTER -> source.characterAppearance().contains(configId);
+            case COSMETIC_GIFT_TARGET_PET_COSMETIC -> source.petCosmetic().contains(configId);
+            case COSMETIC_GIFT_TARGET_SKILL_VFX -> source.skillVfxCosmetic().contains(configId);
+            case COSMETIC_GIFT_TARGET_SHOWCASE -> source.cosmeticShowcase().contains(configId);
+            default -> false;
+        };
+        return known ? configId - 1 : -1;
     }
 }

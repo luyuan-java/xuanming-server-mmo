@@ -21,8 +21,20 @@ class MallDatabaseConfigurationTest {
         assertThat(pool.getTransactionIsolation()).isEqualTo("TRANSACTION_READ_COMMITTED");
         assertThat(pool.getConnectionInitSql()).contains("pessimistic", "leader", "tidb_snapshot=''", "tidb_read_consistency='strict'", "tidb_read_staleness=0", "tidb_low_resolution_tso=OFF", "STRICT_TRANS_TABLES", "innodb_lock_wait_timeout=5");
         assertThat(pool.getDataSourceProperties()).containsEntry("connectTimeout", "3000").containsEntry("socketTimeout", "6000");
+        for (var forbidden : new MallProperties[]{production(true, java.util.Set.of(), false), production(false, java.util.Set.of("alipay", "devpay"), false),
+                production(false, java.util.Set.of("mock-local"), false), production(false, java.util.Set.of("alipay"), true)}) {
+            assertThatThrownBy(() -> MallDatabaseConfiguration.poolConfiguration(source, forbidden, "prod")).as("%s", forbidden.allowedPaymentChannels())
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(MallDatabaseConfiguration.poolConfiguration(source, production(false, java.util.Set.of("alipay"), false), "prod").getMaximumPoolSize()).isEqualTo(16);
         source.setUrl("jdbc:h2:mem:isolated");
         assertThat(MallDatabaseConfiguration.poolConfiguration(source, MallTestDatabase.properties(), "test").getDataSourceProperties()).isEmpty();
+    }
+
+    /** 本地 mock 支付、联调渠道、放开批准记录都不能带进生产。 */
+    private static MallProperties production(boolean mockPayment, java.util.Set<String> channels, boolean allowUnapproved) {
+        return new MallProperties(true, MallTestDatabase.GATEWAY_KEY, MallTestDatabase.PAYMENT_KEY, null, null, null, null, null,
+                mockPayment, channels, allowUnapproved);
     }
 
     @Test
@@ -39,6 +51,14 @@ class MallDatabaseConfigurationTest {
         }
         try (MallTestDatabase db = new MallTestDatabase()) {
             db.jdbc.execute("DROP INDEX idx_commerce_buyer_status");
+            assertThatThrownBy(new MallSchemaVerifier(db.source, MallTestDatabase.properties())::verify).isInstanceOf(IllegalStateException.class).hasMessageContaining("索引");
+        }
+        try (MallTestDatabase db = new MallTestDatabase()) {
+            db.jdbc.execute("ALTER TABLE commerce_payment_receipt ALTER COLUMN order_sn SET NOT NULL");
+            assertThatThrownBy(new MallSchemaVerifier(db.source, MallTestDatabase.properties())::verify).isInstanceOf(IllegalStateException.class).hasMessageContaining("可空");
+        }
+        try (MallTestDatabase db = new MallTestDatabase()) {
+            db.jdbc.execute("DROP INDEX idx_commerce_status_deadline");
             assertThatThrownBy(new MallSchemaVerifier(db.source, MallTestDatabase.properties())::verify).isInstanceOf(IllegalStateException.class).hasMessageContaining("索引");
         }
         try (MallTestDatabase db = new MallTestDatabase()) {

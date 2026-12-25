@@ -26,6 +26,8 @@ public enum InitRejection {
     DUPLICATE_PET(true),
     /** 宝宝快照的 {@code owner_player_id} 非 0 且不等于所在玩家快照的 player_id（{@code engine.cpp:211-216}）。 */
     PET_OWNER_MISMATCH(true),
+    /** PVE 局找不到本副本与默认的通用奖励档，或那一档不合法（{@code Initialize} 里的 {@code FindBattleReward} + {@code IsValidRewardProfile}）。 */
+    INVALID_REWARD_PROFILE(false),
     /** 全部单位就位后有一方没有任何单位（team 0 记 A 方，其余记 B 方；{@code engine.cpp:102-104}）。 */
     ONE_SIDED(false);
 

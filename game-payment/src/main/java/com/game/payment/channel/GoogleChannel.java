@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -44,17 +45,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Google Play 一次性消耗型商品（对齐 Go {@code google.go}）：
  * <ul>
- *   <li>服务账号 OAuth2 令牌锁外拉取并单飞合并，401 自动清缓存重试一次；</li>
- *   <li>Pub/Sub OIDC 公钥 JWKS 锁外拉取 + 单飞合并 + 60 秒最小刷新冷却（2026-11-20 审计修复，防随机 kid 触发 JWKS DoS）；</li>
+ *   <li>服务账号 OAuth2 令牌的缓存与换新见 {@link AccessTokenCache}，401 时清缓存重试一次；</li>
+ *   <li>Pub/Sub OIDC 公钥 JWKS 缓存 1 小时，并发抓取合并成一次，60 秒最小刷新冷却（2026-11-20 审计修复，防随机 kid 触发 JWKS DoS）；</li>
  *   <li>支持 ProductPurchaseV2 核实、consume 收尾、按 orderId 退款、作废购买历史游标补漏（窗口减半推进）。</li>
  * </ul>
  */
@@ -66,6 +62,9 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     private static final String DEFAULT_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs";
     private static final String SCOPE = "https://www.googleapis.com/auth/androidpublisher";
     public static final Duration CERTS_MIN_REFETCH = Duration.ofMinutes(1);
+    private static final Duration CERTS_TTL = Duration.ofHours(1);
+    /** 回调验签等公钥的上限；抓取本身不受它影响，这次没等到就请渠道重发，下一次多半已经在缓存里。 */
+    private static final long CERTS_WAIT_MILLIS = 5_000L;
     private static final ObjectMapper JSON = new ObjectMapper();
 
     public record Config(
@@ -87,19 +86,19 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     private final HttpClient http;
     private final Clock clock;
 
-    private final ReentrantLock tokenLock = new ReentrantLock();
-    private String accessToken = "";
-    private Instant tokenExpiry = Instant.EPOCH;
-    private CompletableFuture<TokenResult> tokenInflight;
+    private final AccessTokenCache tokens;
+    private final SharedFetch<Certs> certFetches = new SharedFetch<>();
+    private volatile Certs certs = new Certs(Map.of(), Instant.EPOCH);
 
-    private final ReentrantLock certsLock = new ReentrantLock();
-    private Map<String, RSAPublicKey> certs = Map.of();
-    private Instant certsExpiry = Instant.EPOCH;
-    private Instant certsFetchedAt = Instant.EPOCH;
-    private CompletableFuture<CertsResult> certsInflight;
+    /** 一次抓到的公钥集。 */
+    private record Certs(Map<String, RSAPublicKey> keys, Instant fetchedAt) {
 
-    private record TokenResult(String token, Instant expiry, ChannelException error) {}
-    private record CertsResult(Map<String, RSAPublicKey> keys, ChannelException error) {}
+        /** 能不能直接答 {@code kid}：没过期且有这把钥匙；或刚抓过不久——那时没有就是没有，不为随机 kid 反复去抓。 */
+        boolean answers(String kid, Instant now) {
+            return now.isBefore(fetchedAt.plus(CERTS_TTL))
+                    && (keys.containsKey(kid) || now.isBefore(fetchedAt.plus(CERTS_MIN_REFETCH)));
+        }
+    }
 
     public GoogleChannel(Config cfg) {
         if (isBlank(cfg.packageName()) || isBlank(cfg.clientEmail()) || cfg.privateKey() == null) {
@@ -114,6 +113,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
         this.certsUrl = isBlank(cfg.certsUrl()) ? DEFAULT_CERTS_URL : cfg.certsUrl();
         this.http = cfg.http() == null ? ChannelCrypto.newHttpClient() : cfg.http();
         this.clock = cfg.clock() == null ? Clock.systemUTC() : cfg.clock();
+        this.tokens = new AccessTokenCache(this::fetchToken, clock);
     }
 
     public static String transactionId(String purchaseToken) {
@@ -124,7 +124,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     @Override public String name() { return ChannelTypes.NAME_GOOGLE; }
     @Override public boolean supports(String currency) { return currency != null && !currency.isEmpty(); }
     @Override public boolean needsProduct() { return true; }
-    @Override public void close(String outTradeNo) {}
+    @Override public void close(String outTradeNo, Deadline deadline) {}
 
     @Override
     public String accountRef(long playerId) {
@@ -132,7 +132,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) throws ChannelException {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException {
         if (isBlank(order.productId())) {
             throw new ChannelException(ChannelException.Kind.OTHER, "google needs productId");
         }
@@ -144,18 +144,17 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     }
 
     @Override
-    public QueryResult query(QueryRequest req) throws ChannelException {
+    public QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException {
         throw new ChannelException(ChannelException.Kind.QUERY_UNSUPPORTED, "google cannot be queried by out_trade_no");
     }
 
     @Override
-    public QueryResult verify(Receipt receipt) throws ChannelException {
+    public QueryResult verify(Receipt receipt, Deadline deadline) throws ChannelException {
         PurchaseFetch fetched;
         try {
-            fetched = fetchPurchase(receipt.purchaseToken());
+            fetched = fetchPurchase(receipt.purchaseToken(), deadline);
         } catch (ChannelException e) {
-            if (e.kind() == ChannelException.Kind.CALL_ERROR
-                    && (e.status() == 400 || e.status() == 404 || e.status() == 410)) {
+            if (e.rejectsPurchase()) {
                 return QueryResult.closed();
             }
             throw e;
@@ -223,14 +222,14 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     }
 
     @Override
-    public void finalizePurchase(String productId, String purchaseToken) throws ChannelException {
+    public void finalizePurchase(String productId, String purchaseToken, Deadline deadline) throws ChannelException {
         String path = "/purchases/products/" + enc(productId) + "/tokens/" + enc(purchaseToken) + ":consume";
-        ChannelCrypto.HttpResult res = apiCall("POST", path, null);
+        ChannelCrypto.HttpResult res = apiCall("POST", path, null, deadline);
         if (res.status() / 100 == 2) {
             return;
         }
         try {
-            JsonNode bought = fetchPurchase(purchaseToken).root();
+            JsonNode bought = fetchPurchase(purchaseToken, deadline).root();
             JsonNode items = bought.path("productLineItem");
             if (items.isArray() && items.size() == 1
                     && "CONSUMPTION_STATE_CONSUMED".equals(
@@ -244,19 +243,22 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     }
 
     @Override
-    public RefundResult refund(RefundRequest req) throws ChannelException {
+    public RefundResult refund(RefundRequest req, Deadline deadline) throws ChannelException {
         if (isBlank(req.channelOrderId())) {
             return new RefundResult(RefundState.FAILED, "", null, "NO_ORDER_ID");
         }
         try {
-            JsonNode bought = fetchPurchase(req.channelToken()).root();
+            JsonNode bought = fetchPurchase(req.channelToken(), deadline).root();
             if ("CANCELLED".equals(bought.path("purchaseStateContext").path("purchaseState").asText(""))) {
                 return new RefundResult(RefundState.SUCCEEDED, req.outRefundNo(), clock.instant(), "");
             }
-        } catch (ChannelException ignored) {
-            // proceed to refund endpoint
+        } catch (ChannelException e) {
+            if (!e.rejectsPurchase()) {
+                throw e; // 一时查不通就等重试：已经退过的单再发起会被拒，进而判成退款失败
+            }
         }
-        ChannelCrypto.HttpResult res = apiCall("POST", "/orders/" + enc(req.channelOrderId()) + ":refund?revoke=false", null);
+        ChannelCrypto.HttpResult res = apiCall("POST",
+                "/orders/" + enc(req.channelOrderId()) + ":refund?revoke=false", null, deadline);
         if (res.status() / 100 == 2) {
             return new RefundResult(RefundState.SUCCEEDED, req.outRefundNo(), clock.instant(), "");
         }
@@ -317,7 +319,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
     }
 
     @Override
-    public HistoryPollResult pollHistory(Instant since) throws ChannelException {
+    public HistoryPollResult pollHistory(Instant since, Deadline deadline) throws ChannelException {
         Instant now = clock.instant();
         Instant floor = now.minus(Duration.ofDays(29));
         Instant start = since.isBefore(floor) ? floor : since;
@@ -326,7 +328,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
             return new HistoryPollResult(List.of(), start);
         }
         while (true) {
-            WindowResult wr = voidedWindow(start, until);
+            WindowResult wr = voidedWindow(start, until, deadline);
             if (wr.complete()) {
                 return new HistoryPollResult(wr.notes(), until);
             }
@@ -340,7 +342,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
 
     private record WindowResult(List<Notification> notes, boolean complete) {}
 
-    private WindowResult voidedWindow(Instant since, Instant until) throws ChannelException {
+    private WindowResult voidedWindow(Instant since, Instant until, Deadline deadline) throws ChannelException {
         List<Notification> out = new ArrayList<>();
         String pageToken = "";
         for (int page = 0; page < 50; page++) {
@@ -348,7 +350,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
                     ? "startTime=" + since.toEpochMilli() + "&endTime=" + until.toEpochMilli()
                       + "&maxResults=1000&type=0&includeQuantityBasedPartialRefund=true"
                     : "token=" + enc(pageToken) + "&maxResults=1000";
-            ChannelCrypto.HttpResult res = apiCall("GET", "/purchases/voidedpurchases?" + query, null);
+            ChannelCrypto.HttpResult res = apiCall("GET", "/purchases/voidedpurchases?" + query, null, deadline);
             if (res.status() != 200) {
                 throw new ChannelException(name(), "voided_purchases", res.status(), "");
             }
@@ -389,7 +391,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
         return new AckResponse(kind == AckKind.OK ? 204 : 500, "text/plain", "");
     }
 
-    // ---- OIDC 验签 + JWKS 锁外单飞与 60s 冷却 ----
+    // ---- OIDC 验签与 JWKS ----
 
     private void verifyPushToken(String authorization) throws ChannelException {
         if (authorization == null || !authorization.startsWith("Bearer ") || authorization.length() <= 7) {
@@ -432,81 +434,33 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
         }
     }
 
-    /**
-     * 锁外拉取 JWKS + 同批未命中单飞合并 + 距上次成功拉取不足 60 秒遇未知 kid 直接返 null 防刷新 DoS。
-     */
+    /** 取验签公钥；不认识的 kid 返回 null。抓不到公钥时报 TEMP_UNAVAILABLE，请渠道稍后重发。 */
     RSAPublicKey certKey(String kid) throws ChannelException {
-        Instant now = clock.instant();
-        CompletableFuture<CertsResult> waitOn = null;
-        CompletableFuture<CertsResult> leader = null;
-        certsLock.lock();
-        try {
-            if (now.isBefore(certsExpiry)) {
-                RSAPublicKey hit = certs.get(kid);
-                if (hit != null) {
-                    return hit;
-                }
-                if (!certsFetchedAt.equals(Instant.EPOCH)
-                        && Duration.between(certsFetchedAt, now).compareTo(CERTS_MIN_REFETCH) < 0) {
-                    return null;
-                }
-            }
-            if (certsInflight != null) {
-                waitOn = certsInflight;
-            } else {
-                leader = new CompletableFuture<>();
-                certsInflight = leader;
-            }
-        } finally {
-            certsLock.unlock();
+        Certs cached = certs;
+        if (cached.answers(kid, clock.instant())) {
+            return cached.keys().get(kid);
         }
-        if (waitOn != null) {
-            try {
-                CertsResult r = waitOn.get(10, TimeUnit.SECONDS);
-                if (r.error() != null) throw r.error();
-                return r.keys().get(kid);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new ChannelException(ChannelException.Kind.TEMP_UNAVAILABLE, "google certs wait interrupted", e);
-            } catch (ExecutionException | TimeoutException e) {
-                throw new ChannelException(ChannelException.Kind.TEMP_UNAVAILABLE, "google certs wait failed", e);
-            }
-        }
-        CertsResult fetched = null;
         try {
-            fetched = new CertsResult(fetchCerts(), null);
+            return certFetches.get(deadline -> refreshCerts(kid, deadline), Deadline.after(CERTS_WAIT_MILLIS)).keys().get(kid);
         } catch (ChannelException e) {
-            fetched = new CertsResult(Map.of(),
-                    new ChannelException(ChannelException.Kind.TEMP_UNAVAILABLE, "google OIDC certs unavailable: " + e.getMessage(), e));
-        } catch (RuntimeException e) {
-            fetched = new CertsResult(Map.of(),
-                    new ChannelException(ChannelException.Kind.TEMP_UNAVAILABLE, "google OIDC certs unavailable", e));
-        } finally {
-            CertsResult completed = fetched != null ? fetched
-                    : new CertsResult(Map.of(), new ChannelException(ChannelException.Kind.TEMP_UNAVAILABLE, "google OIDC certs aborted"));
-            certsLock.lock();
-            try {
-                certsInflight = null;
-                if (completed.error() == null) {
-                    Instant fetchedAt = clock.instant();
-                    certs = completed.keys();
-                    certsFetchedAt = fetchedAt;
-                    certsExpiry = fetchedAt.plus(Duration.ofHours(1));
-                }
-                leader.complete(completed);
-            } finally {
-                certsLock.unlock();
-            }
+            throw new ChannelException(ChannelException.Kind.TEMP_UNAVAILABLE,
+                    "google OIDC certs unavailable: " + e.getMessage(), e);
         }
-        if (fetched.error() != null) {
-            throw fetched.error();
-        }
-        return fetched.keys().get(kid);
     }
 
-    private Map<String, RSAPublicKey> fetchCerts() throws ChannelException {
-        HttpRequest req = HttpRequest.newBuilder(URI.create(certsUrl)).timeout(Duration.ofSeconds(10)).GET().build();
-        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req);
+    private Certs refreshCerts(String kid, Deadline deadline) throws ChannelException {
+        Certs cached = certs;
+        if (cached.answers(kid, clock.instant())) {
+            return cached;
+        }
+        Certs fresh = new Certs(fetchCerts(deadline), clock.instant());
+        certs = fresh;
+        return fresh;
+    }
+
+    private Map<String, RSAPublicKey> fetchCerts(Deadline deadline) throws ChannelException {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(certsUrl)).GET().build();
+        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req, deadline);
         if (res.status() != 200) {
             throw new ChannelException(name(), "certs", res.status(), "");
         }
@@ -547,11 +501,11 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
 
     private record PurchaseFetch(JsonNode root, int status) {}
 
-    private PurchaseFetch fetchPurchase(String purchaseToken) throws ChannelException {
+    private PurchaseFetch fetchPurchase(String purchaseToken, Deadline deadline) throws ChannelException {
         if (purchaseToken == null || purchaseToken.isEmpty() || purchaseToken.length() > 1024) {
             throw new ChannelException(ChannelException.Kind.OTHER, "google purchaseToken invalid");
         }
-        ChannelCrypto.HttpResult res = apiCall("GET", "/purchases/productsv2/tokens/" + enc(purchaseToken), null);
+        ChannelCrypto.HttpResult res = apiCall("GET", "/purchases/productsv2/tokens/" + enc(purchaseToken), null, deadline);
         if (res.status() != 200) {
             throw new ChannelException(name(), "purchase", res.status(), "");
         }
@@ -562,12 +516,11 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
         }
     }
 
-    private ChannelCrypto.HttpResult apiCall(String method, String path, byte[] body) throws ChannelException {
+    private ChannelCrypto.HttpResult apiCall(String method, String path, byte[] body, Deadline deadline) throws ChannelException {
         String fullUrl = apiBase + "/androidpublisher/v3/applications/" + enc(cfg.packageName()) + path;
         for (int attempt = 0; attempt < 2; attempt++) {
-            String tok = accessToken();
+            String tok = tokens.get(deadline);
             HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(fullUrl))
-                    .timeout(Duration.ofSeconds(6))
                     .header("Authorization", "Bearer " + tok)
                     .header("Accept", "application/json");
             if (body != null) {
@@ -576,9 +529,9 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
             } else {
                 rb.method(method, HttpRequest.BodyPublishers.noBody());
             }
-            ChannelCrypto.HttpResult res = ChannelCrypto.send(http, rb.build());
+            ChannelCrypto.HttpResult res = ChannelCrypto.send(http, rb.build(), deadline);
             if (res.status() == 401 && attempt == 0) {
-                invalidateToken(tok);
+                tokens.invalidate(tok);
                 continue;
             }
             return res;
@@ -586,65 +539,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
         throw new ChannelException(ChannelException.Kind.OTHER, "google api retry exhausted");
     }
 
-    private String accessToken() throws ChannelException {
-        Instant now = clock.instant();
-        CompletableFuture<TokenResult> waitOn = null;
-        CompletableFuture<TokenResult> leader = null;
-        tokenLock.lock();
-        try {
-            if (!accessToken.isEmpty() && now.isBefore(tokenExpiry.minus(Duration.ofMinutes(5)))) {
-                return accessToken;
-            }
-            if (tokenInflight != null) {
-                waitOn = tokenInflight;
-            } else {
-                leader = new CompletableFuture<>();
-                tokenInflight = leader;
-            }
-        } finally {
-            tokenLock.unlock();
-        }
-        if (waitOn != null) {
-            try {
-                TokenResult r = waitOn.get(10, TimeUnit.SECONDS);
-                if (r.error() != null) throw r.error();
-                return r.token();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new ChannelException(ChannelException.Kind.OTHER, "google token interrupted", e);
-            } catch (ExecutionException | TimeoutException e) {
-                throw new ChannelException(ChannelException.Kind.OTHER, "google token wait failed", e);
-            }
-        }
-        TokenResult res = null;
-        try {
-            res = fetchToken();
-        } catch (ChannelException e) {
-            res = new TokenResult("", Instant.EPOCH, e);
-        } catch (RuntimeException e) {
-            res = new TokenResult("", Instant.EPOCH, new ChannelException(ChannelException.Kind.OTHER, e.getMessage(), e));
-        } finally {
-            TokenResult completed = res != null ? res
-                    : new TokenResult("", Instant.EPOCH, new ChannelException(ChannelException.Kind.OTHER, "google token aborted"));
-            tokenLock.lock();
-            try {
-                tokenInflight = null;
-                if (completed.error() == null) {
-                    accessToken = completed.token();
-                    tokenExpiry = completed.expiry();
-                }
-                leader.complete(completed);
-            } finally {
-                tokenLock.unlock();
-            }
-        }
-        if (res.error() != null) {
-            throw res.error();
-        }
-        return res.token();
-    }
-
-    private TokenResult fetchToken() throws ChannelException {
+    private AccessTokenCache.Token fetchToken(Deadline deadline) throws ChannelException {
         Instant now = clock.instant();
         String assertion = ChannelCrypto.signJwtRs256(
                 Map.of("alg", "RS256", "typ", "JWT"),
@@ -653,11 +548,10 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
                 cfg.privateKey());
         String form = "grant_type=" + enc("urn:ietf:params:oauth:grant-type:jwt-bearer") + "&assertion=" + enc(assertion);
         HttpRequest req = HttpRequest.newBuilder(URI.create(tokenUrl))
-                .timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
                 .build();
-        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req);
+        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req, deadline);
         if (res.status() != 200) {
             throw new ChannelException(name(), "token", res.status(), "");
         }
@@ -672,19 +566,7 @@ public final class GoogleChannel implements PaymentChannel, PaymentChannel.Recei
         if (tok.isEmpty() || expiresIn <= 0) {
             throw new ChannelException(ChannelException.Kind.OTHER, "google token answer unusable");
         }
-        return new TokenResult(tok, now.plusSeconds(expiresIn), null);
-    }
-
-    private void invalidateToken(String bad) {
-        tokenLock.lock();
-        try {
-            if (accessToken.equals(bad)) {
-                accessToken = "";
-                tokenExpiry = Instant.EPOCH;
-            }
-        } finally {
-            tokenLock.unlock();
-        }
+        return new AccessTokenCache.Token(tok, now.plusSeconds(expiresIn));
     }
 
     private static String enc(String s) {

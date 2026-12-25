@@ -41,7 +41,7 @@ public interface MatchMethodHandler {
 
     /**
      * 这个处理器（非 {@link #inline()}）跑在哪个执行器上。缺省 {@code null} = 共用的 {@code match-worker}（固定线程、有界队列），
-     * 九个号里除 163 之外都用它。163 观战要同步等 battle 的 RPC（每跳至多 3 s），占着工作线程会拖住排队与补签，所以它给出自己的执行器：
+     * 除观战 163 与补签 179 之外都用它。这两个要同步等 battle 的 RPC（每跳至多 3 s），占着工作线程会拖住排队与取消，所以各自给出执行器：
      * 每个请求一条虚拟线程、全局在途上限 {@code game.match.spectate.max-inflight}（spectate-spec §4.9）。
      *
      * <p><b>对自带执行器的要求</b>（派发器照这几条用它）：

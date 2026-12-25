@@ -8,10 +8,13 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.game.api.proto.ListAppliedAssetOpsSinceResponse;
 import com.game.api.proto.ListAppliedResult;
+import com.game.audit.PaidTo;
 import com.game.audit.proto.TransactionReason;
 import com.game.data.ops.OpsJobStore;
 import com.game.data.ops.pb.OpsJobEventRow;
@@ -19,6 +22,7 @@ import com.game.data.ops.pb.OpsJobEventType;
 import com.game.data.ops.pb.OpsJobPlayerRow;
 import com.game.data.ops.pb.OpsJobRow;
 import com.game.data.ops.pb.OpsJobStatus;
+import com.game.data.ops.pb.RecallSourceRow;
 import com.game.data.snapshot.SnapshotCauses;
 import com.game.data.store.PlayerSnapshotEntry;
 import com.game.data.store.TransactionLogMapper;
@@ -33,6 +37,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -137,13 +142,13 @@ class RollbackJobBranchesSqlTest {
     private static RollbackRequest.Body single(long playerId, List<String> sections, boolean acceptDivergence,
                                                boolean acceptRecallReversal) {
         return new RollbackRequest.Body("players", List.of(Long.toString(playerId)), null, null,
-                Long.toString(5000 + playerId), null, sections, null, acceptDivergence, acceptRecallReversal, "客诉补偿", false);
+                Long.toString(5000 + playerId), null, sections, null, acceptDivergence, acceptRecallReversal, "客诉补偿", false, null);
     }
 
     /** 多人按时刻回档（目标时刻 = 30 s 前：每人选中自己 60 s 前的那份快照）。 */
     private static RollbackRequest.Body many(List<Long> playerIds, boolean acceptDivergence) {
         return new RollbackRequest.Body("players", playerIds.stream().map(Long::toUnsignedString).toList(), null, null,
-                null, System.currentTimeMillis() - 30_000, null, null, acceptDivergence, false, "客诉补偿", false);
+                null, System.currentTimeMillis() - 30_000, null, null, acceptDivergence, false, "客诉补偿", false, null);
     }
 
     private PlayerState persisted(long playerId) throws Exception {
@@ -482,22 +487,19 @@ class RollbackJobBranchesSqlTest {
 
     // ------------------------------------------------------------------ 回收逆转
 
-    private void txlogRow(long txId, int reason, long timeMs, long fromPlayer, long toPlayer) {
-        h.db.jdbc().update("INSERT INTO transaction_log (tx_id, time_ms, reason, kind, from_player, to_player, currency_type, "
-                + "currency_delta, extra, zone_id, ingested_at) VALUES (?, ?, ?, 1, ?, ?, 0, -100, '', 1, ?)", txId, timeMs,
-                reason, fromPlayer, toPlayer, timeMs);
+    private void recalled(long txId, long playerId, long atMs) {
+        h.jobs.insertRecallSources(List.of(RecallSourceRow.newBuilder().setTxId(txId).setJobId(88).setPlayerId(playerId)
+                .setKind(1).setMatchedQty(100).setRecoveredQty(100).setAtMs(atMs).build()));
     }
 
     @Test
-    void 快照之后有回收扣减_缺省拒绝_recall_reversal_零写入_快照之前的_别人的_别的原因的都不算() throws Exception {
+    void 快照之后有回收扣减_缺省拒绝_recall_reversal_零写入_快照之前的_别人的都不算() throws Exception {
         h = new RollbackHarness(Map.of());
         player(P);
         long snapshotTime = h.db.snapshots.findById(5000 + P).getTimeMs();
-        txlogRow(9001, TransactionReason.TX_BATCH_RECALL_VALUE, snapshotTime + 1000, P, 0);  // 算：快照之后从他身上回收
-        txlogRow(9002, TransactionReason.TX_CLAWBACK_VALUE, snapshotTime - 1000, P, 0);      // 快照之前：快照里已经是扣过的
-        txlogRow(9003, TransactionReason.TX_BATCH_RECALL_VALUE, snapshotTime + 1000, 0, P);  // 他是获得方，不是被回收的
-        txlogRow(9004, TransactionReason.TX_GM_GRANT_VALUE, snapshotTime + 1000, P, 0);      // 别的原因
-        txlogRow(9005, TransactionReason.TX_CLAWBACK_VALUE, snapshotTime + 1000, 4242, 0);   // 别人的
+        recalled(9001, P, snapshotTime + 1000);            // 算：快照之后从他身上回收
+        recalled(9002, P, snapshotTime - 3_600_000);       // 快照之前（出了时钟余量）：快照里已经是扣过的
+        recalled(9003, 4242, snapshotTime + 1000);         // 别人的
 
         OpsJobRow job = h.await(h.submit(single(P, null, false, false), "k1"));
 
@@ -510,7 +512,7 @@ class RollbackJobBranchesSqlTest {
         assertThat(check.get("recallReversal")).hasSize(1);
         assertThat(check.at("/recallReversal/0/playerId").asText()).isEqualTo("1001");
         assertThat(check.at("/recallReversal/0/txId").asText()).isEqualTo("9001");
-        assertThat(check.at("/recallReversal/0/reason").asInt()).isEqualTo(TransactionReason.TX_BATCH_RECALL_VALUE);
+        assertThat(check.at("/recallReversal/0/recallJobId").asText()).isEqualTo("88");
         assertThat(h.eventTypes(job.getJobId())).containsExactly("STARTED", "PLANNED", "CLAIMED", "CHECK", "RESULT");
         assertThat(outcomes(job.getJobId())).containsExactly(entry("1001", "rejected"));
         assertUntouched(P);
@@ -524,7 +526,7 @@ class RollbackJobBranchesSqlTest {
         h = new RollbackHarness(Map.of());
         player(P);
         long snapshotTime = h.db.snapshots.findById(5000 + P).getTimeMs();
-        txlogRow(9001, TransactionReason.TX_CLAWBACK_VALUE, snapshotTime + 1000, P, 0);
+        recalled(9001, P, snapshotTime + 1000);
 
         // 只带 acceptDivergence：那是给帮会 / 账本分歧的开关，管不了回收逆转
         OpsJobRow wrongSwitch = h.await(h.submit(single(P, null, true, false), "k1"));
@@ -548,6 +550,100 @@ class RollbackJobBranchesSqlTest {
         assertThat(accepted.at("/recallReversal/0/txId").asText()).isEqualTo("9001");
         assertThat(persisted(P).getCurrency().getBalancesList()).containsExactly(1000L, 0L);
         assertThat(preSnapshots(P)).isEqualTo(1);
+    }
+
+    // ------------------------------------------------------------------ 付给别人的钱
+
+    /** 一条扣 80 灵石的流水，附加信息由场景写。 */
+    private void deducted(long txId, long playerId, long atMs, String extra) {
+        h.db.txlog.insertDirectAll(List.of(new TransactionLogRow(txId, atMs, TransactionReason.TX_COSMETIC_GIFT_SEND_VALUE, 1,
+                playerId, 0, 2, -80, 500, 420, 0, 0, 0, 77, extra, 1)), atMs + 50);
+    }
+
+    @Test
+    void 快照之后付给别人的钱_缺省拒绝_payment_divergence_列出付给了谁_放行后写成() throws Exception {
+        h = new RollbackHarness(Map.of());
+        player(P);
+        long snapshotTime = h.db.snapshots.findById(5000 + P).getTimeMs();
+        String gift = PaidTo.extra("cosmetic_gift", 4242, 80);
+        deducted(9001, P, snapshotTime + 1000, gift);                                    // 算
+        deducted(9002, P, snapshotTime - 3_600_000, gift);                               // 快照里已经是付过的
+        deducted(9003, P, snapshotTime + 2000, "{\"operation\":\"skill_scroll_craft\"}");  // 自己用掉的
+        deducted(9004, 4242, snapshotTime + 1000, PaidTo.extra("cosmetic_gift", P, 80)); // 别人付的
+
+        OpsJobRow rejected = h.await(h.submit(single(P, null, false, false), "k1"));
+
+        assertThat(rejected.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_REJECTED);
+        assertThat(rejected.getResultCode()).isEqualTo("payment_divergence");
+        assertThat(rejected.getDivergenceRows()).isEqualTo(1);
+        assertThat(rejected.getUnprovablePlayers()).isZero();
+        JsonNode payments = h.summary(rejected).get("payments");
+        assertThat(payments.get("rows").asInt()).isEqualTo(1);
+        assertThat(payments.at("/sample/0/txId").asText()).isEqualTo("9001");
+        assertThat(payments.at("/sample/0/correlationId").asText()).isEqualTo("77");
+        assertThat(payments.at("/sample/0/extra").asText()).isEqualTo(gift);
+        assertUntouched(P);
+        assertThat(divergenceChecks("payment", "divergence")).isEqualTo(1);
+
+        JsonNode preview = h.json.valueToTree(h.rollbacks.handle(new RollbackRequest.Body("players", List.of("1001"), null, null,
+                "6001", null, null, null, false, false, "预演", true, null), "ops", null));
+        assertThat(preview.at("/players/0/payments/sample/0/txId").asText()).as("预览就看得到").isEqualTo("9001");
+
+        OpsJobRow job = h.await(h.submit(single(P, null, true, false), "k2"));
+
+        assertThat(job.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+        assertThat(job.getAcceptedDivergence()).isTrue();
+        assertThat(event(job.getJobId(), OpsJobEventType.OPS_JOB_EVENT_ACCEPTED).at("/payments/sample/0/txId").asText())
+                .isEqualTo("9001");
+        assertThat(persisted(P).getCurrency().getBalancesList()).containsExactly(1000L, 0L);
+        assertThat(h.meters.get("game.data.rollback.divergence.rows").tag("source", "payment").counter().count()).isEqualTo(1);
+    }
+
+    @Test
+    void 流水还没全部入库_付没付过说不准_算不可证明_同样要放行() throws Exception {
+        h = new RollbackHarness(Map.of());
+        player(P);
+        when(h.ingest.notIngested(Set.of(P))).thenReturn(Map.of(P, "outbox_pending"));
+
+        OpsJobRow rejected = h.await(h.submit(single(P, null, false, false), "k1"));
+
+        assertThat(rejected.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_REJECTED);
+        assertThat(rejected.getResultCode()).isEqualTo("payment_divergence");
+        assertThat(rejected.getDivergenceRows()).isZero();
+        assertThat(rejected.getUnprovablePlayers()).isEqualTo(1);
+        assertThat(h.summary(rejected).at("/payments/unprovablePlayers/0/reason").asText()).isEqualTo("outbox_pending");
+        assertUntouched(P);
+        assertThat(divergenceChecks("payment", "unprovable")).isEqualTo(1);
+
+        assertThat(h.await(h.submit(single(P, null, true, false), "k2")).getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+    }
+
+    // ------------------------------------------------------------------ 不动资产组
+
+    @Test
+    void 只回等级位置_钱物都不动_四道检查与写后复查都不做_帮会没装配也照写() throws Exception {
+        // 沉降若照做，用例会等到观察窗耗尽
+        h = new RollbackHarness(Map.of("game.data.rollback.guild.settle", "10m"), false);
+        player(P);
+        long snapshotTime = h.db.snapshots.findById(5000 + P).getTimeMs();
+        recalled(9001, P, snapshotTime + 1000);
+        deducted(9002, P, snapshotTime + 1000, PaidTo.extra("cosmetic_gift", 4242, 80));
+
+        OpsJobRow job = h.await(h.submit(single(P, List.of("level", "position"), false, false), "k1"));
+
+        assertThat(job.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+        assertThat(job.getResultCode()).isEqualTo("ok");
+        assertThat(job.getDivergenceRows()).isZero();
+        assertThat(job.getUnprovablePlayers()).isZero();
+        assertThat(job.getAcceptedDivergence()).isFalse();
+        assertThat(job.getAcceptedRecallReversal()).isFalse();
+        assertThat(h.eventTypes(job.getJobId())).containsExactly("STARTED", "PLANNED", "CLAIMED", "CHECK", "WRITE", "RESULT");
+        assertThat(event(job.getJobId(), OpsJobEventType.OPS_JOB_EVENT_CHECK).get("assetsRestored").asBoolean()).isFalse();
+        assertThat(persisted(P)).isEqualTo(CURRENT);
+        assertThat(h.db.players.find(P).getLevel()).isEqualTo(5);
+        assertThat(h.db.players.find(P).getSceneConfigId()).isEqualTo(2002);
+        assertThat(h.meters.find("game.data.rollback.divergence.check").counters()).as("没做的检查不计通过").isEmpty();
+        verifyNoInteractions(h.ingest);
     }
 
     // ------------------------------------------------------------------ 写阶段失去围栏
@@ -658,7 +754,7 @@ class RollbackJobBranchesSqlTest {
     void 运维持有期间_login的夺权一直得到Held且带运维的epoch_写的仍是运维的epoch_收尾释放后才夺得到() throws Exception {
         h = new RollbackHarness(Map.of());
         player(P);
-        // login 用它自己的 PlayerStore（同一张表、同一套 SQL）；进游戏时调 claimOwnership，Held → 发让出请求（game-data 不订阅）→ 2005
+        // login 用它自己的 PlayerStore（同一张表、同一套 SQL）；进游戏时调 claimOwnership，Held → 发让出请求（game-data 不订阅）→ 接着等
         PlayerStore login = h.db.playerStore(System::currentTimeMillis);
         List<ClaimResult> seen = new CopyOnWriteArrayList<>();
         h.guildAnswers.add(r -> {
@@ -739,11 +835,13 @@ class RollbackJobBranchesSqlTest {
 
         OpsJobRow levelOnly = h.await(h.submit(single(P, List.of("level"), false, false), "k1"));
         assertThat(levelOnly.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+        assertThat(h.jobs.players(levelOnly.getJobId(), 0, 10).get(0).getRestoresAssets()).as("批量回收据此不排除").isFalse();
         assertThat(persisted(P).getBattleLedger()).isEqualTo(battleLedger(72, 73));
         assertThat(persisted(P).getCurrency()).isEqualTo(CURRENT.getCurrency());
 
         OpsJobRow assets = h.await(h.submit(single(P, List.of("assets"), false, false), "k2"));
         assertThat(assets.getStatus()).isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
+        assertThat(h.jobs.players(assets.getJobId(), 0, 10).get(0).getRestoresAssets()).isTrue();
         assertThat(persisted(P).getBattleLedger()).isEqualTo(battleLedger(71));
     }
 }

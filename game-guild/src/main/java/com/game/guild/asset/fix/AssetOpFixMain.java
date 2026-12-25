@@ -1,22 +1,28 @@
 package com.game.guild.asset.fix;
 
+import com.game.api.asset.AssetOpSignatures;
 import com.game.api.proto.AssetOutcome;
-import com.game.common.asset.ManualAssetOpJudge;
 import com.game.common.deadline.Deadline;
+import com.game.guild.asset.AssetOp;
+import com.game.guild.asset.AssetOpDecisions;
 import com.game.guild.asset.AssetOpStatus;
 import com.game.guild.asset.GuildAssetStore;
-import com.game.guild.asset.GuildAssetStore.FinalizeResult;
 import com.game.guild.asset.ManualResolution;
 import com.game.guild.asset.QuietWitness;
-import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
+import com.game.player.store.asset.ManualOpEvidence;
+import com.game.player.store.asset.ManualOpEvidence.Verdict;
+import com.game.player.store.asset.PersistedAssetLedgerReader.Owned;
+import com.game.player.store.asset.PersistedAssetLedgerReader.Read;
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.io.PrintStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,26 +32,33 @@ import org.slf4j.LoggerFactory;
  * guild-economy-spec §2.12、§7.10；裁决 D4：v1 只做 CLI、进程里不挂人工终结入口；Q11：game-guild 内的第二个主类）。
  *
  * <p>为什么需要它：scene 对某个 seq 回 UNKNOWN（窗口已过 / 信封非法）时，重投循环走 ALERT、按 max-backoff 反复重排、永不终结；同一玩家同一条流累计
- * 16 行未决后，新的捐献 / 兑换全被 14026 挡住。UNKNOWN 的 seq，scene 以后也不会再应用，唯一的疑问是「以前有没有应用过」——只能由人查流水回答；
- * 查清之后人工终结是安全的。
+ * 16 行未决后，新的捐献 / 兑换全被 14026 挡住。UNKNOWN 的 seq，scene 以后也不会再应用，唯一的疑问是「以前有没有应用过」。
+ *
+ * <p>凭什么判：只认这名玩家已提交的资产账本（{@link ManualOpEvidence}，与交易的同名工具共用一份规则），不认资产流水——流水会积压、也会丢个别
+ * 记录，没有流水证明不了没应用过。账本支持哪种结局才能选哪种；支持不了任何一种的行留着逐件核对，本工具终结不了，{@code -force} 也不行。
  *
  * <p>边界：只连 MySQL 与缓存 Redis（终结会改帮会资金 / 成员帮贡，必须失效缓存；Redis 连不上拒绝执行）；不起 Spring / Dubbo、不连 scene / Kafka，
  * <b>不推送</b>。人工终结<b>不置 durable</b>，只开放 applied / aborted 两种结局（裁决 E：REJECTED 是 scene 的判定、PARTIAL 需逐件核对）；
- * 对侧账与自动终结共用 {@link GuildAssetStore#resolveManually} 里的同一个 terminate（同一把 {@code status = PENDING} 的 CAS，只有一个赢家）。
+ * 对侧账与自动终结共用 {@link GuildAssetStore#resolveManuallyIfQuiet} 里的同一个 terminate（同一把 {@code status = PENDING} 的 CAS，只有一个赢家）。
  *
  * <p>用法（同一个 jar，换主类）：
  * <pre>
- * java -cp game-guild.jar -Dloader.main=com.game.guild.asset.fix.AssetOpFixMain org.springframework.boot.loader.launch.PropertiesLauncher \
+ * # 发布镜像里：jar 已解开，直接指定主类。单独起一个同镜像的临时 Pod，不要进服务 Pod 里跑（两个 JVM 共用一份内存上限）
+ * java -cp /app/app.jar com.game.guild.asset.fix.AssetOpFixMain \
  *     [-f application.yaml] [-expect-database &lt;库名&gt;] list [-min-age-min 60] [-limit 50]
  * ... resolve -op &lt;op_id&gt; -as applied|aborted -operator &lt;名字&gt; -reason &lt;依据&gt; -confirm &lt;op_id&gt; -txlog-checked [-force]
+ * # 本机打出来的可执行 jar：依赖还在包里，要经 PropertiesLauncher
+ * java -cp game-guild.jar -Dloader.main=com.game.guild.asset.fix.AssetOpFixMain org.springframework.boot.loader.launch.PropertiesLauncher ...
  * </pre>
- * 配置与服务进程同一份（缺省读 jar 里的 {@code application.yaml}，环境变量 / {@code -D} 覆盖规则同 Spring Boot）。部署命名空间（{@code game.namespace} /
+ * 库账号是人工修复专用的，不是服务进程的写者账号：只从环境变量 {@code MMORPG_SQL_REPAIR_USER} / {@code _PASSWORD} / {@code _PRINCIPAL} 读，
+ * 要哪些凭据由 {@code AuthorityDataSource.fromEnvironment} 定（所有人工修复工具共用）。其余配置与服务进程同一份（缺省读 jar 里的 {@code application.yaml}，环境变量 / {@code -D} 覆盖规则同 Spring Boot）。部署命名空间（{@code game.namespace} /
  * {@code GAME_NAMESPACE}，缓存键前缀与库名）与服务进程同口径绑定（{@code GameNamespaceBinder}：{@code -D} 系统属性、环境变量，最后是 {@code -f} 的 yaml）
  * 并校验，非法退出 2；用它构造缓存键（{@code RedisKeys}）。
  * 连上库后核对 {@code DATABASE()} 等于期望库名（规格：库名 = 命名空间；{@code -expect-database} 只是给库名偏离规格的存量部署的应急开关），
  * 不一致退出 2、不连 Redis。
  *
- * <p>退出码：0 成功；1 执行出错；2 参数不合法或前置条件不满足（含缺 {@code -txlog-checked}）；3 行已不在 PENDING（被自动终结或别人抢先），本次未做任何改动。
+ * <p>退出码：0 成功；1 执行出错（含读不到账本）；2 参数不合法、前置或证据不满足（含缺 {@code -txlog-checked}）；3 行已不在 PENDING，或读证据之后
+ * 有人动过它，本次未做任何改动。
  */
 public final class AssetOpFixMain {
 
@@ -59,8 +72,8 @@ public final class AssetOpFixMain {
     /** 只终结创建早于 30 分钟前的行：更新的行循环还在正常重试，人工插手只会和它抢同一行。 */
     static final long RESOLVE_MIN_AGE_MS = 30L * 60_000L;
     /**
-     * 只处理「反复 UNKNOWN」的行（{@code -force} 只跳过这一条）。E12 之后传输失败不再把 last_outcome 写成 0，但新插的行 last_outcome 初值就是 0：
-     * 从创建起只遇到过传输失败的行列上仍是 0，所以核对清单第 0 步照旧要求先确认 scene 可达、循环仍在报 UNKNOWN。
+     * 只处理「反复 UNKNOWN」的行（{@code -force} 只跳过这一条）：离线、背包满、战斗中这些循环自己会收口，不该由人判结局。
+     * 没拿到答复的投递记 RETRY，所以投过这么多次、last_outcome 仍是 0 的，只剩 scene 答不知道与坏流号。
      */
     static final int RESOLVE_MIN_ATTEMPTS = 10;
     static final int LIST_DEFAULT_MIN_AGE_MIN = 60;
@@ -70,42 +83,49 @@ public final class AssetOpFixMain {
     static final long OP_TIMEOUT_MS = 15_000L;
 
     static final String USAGE = """
-            assetopfix：帮会资产指令（guild_asset_op）卡死行的人工终结工具（guild-economy-spec §2.12）
+            usage: assetopfix [-f <config yaml>] [-expect-database <database>] list [-min-age-min 60] [-limit 50]
+                   assetopfix [-f <config yaml>] [-expect-database <database>] resolve -op <op_id> -as applied|aborted \\
+                       -operator <name> -reason <basis> -confirm <op_id> -txlog-checked [-force]
 
-            用法：
-              assetopfix [-f <配置 yaml>] [-expect-database <库名>] list [-min-age-min 60] [-limit 50]
-              assetopfix [-f <配置 yaml>] [-expect-database <库名>] resolve -op <op_id> -as applied|aborted -operator <名字> -reason <依据> \\
-                  -confirm <op_id> -txlog-checked [-force]
+            assetopfix finalizes stuck guild asset op (guild_asset_op) rows by hand (docs/porting/guild-economy-spec.md 2.12).
 
-            部署命名空间与服务进程同口径绑定：-Dgame.namespace、环境变量 GAME_NAMESPACE，再到 -f 的 yaml（依次优先，缺省 game；
-            必须与服务进程同值，取值规则同服务进程，非法退出 2；生效的值与来源打在日志里）；
-            连上库后核对 DATABASE() 等于期望库名（规格：库名 = 命名空间；库名偏离规格的存量部署应急时用 -expect-database 给出），
-            不一致退出 2。
+            The database account is the one reserved for manual repairs, read only from MMORPG_SQL_REPAIR_USER, MMORPG_SQL_REPAIR_PASSWORD
+            and MMORPG_SQL_REPAIR_PRINCIPAL (user@host).
+            The namespace is bound like in the service process and must be the same: -Dgame.namespace, then the environment variable
+            GAME_NAMESPACE, then the -f yaml (default game). The database name must equal the namespace; for a deployment whose
+            database name deviates, pass it with -expect-database.
 
-            resolve 的前置条件（任一不满足即拒绝，不改任何数据）：
-              行存在且为 PENDING；创建早于 30 分钟前；
-              last_outcome = UNKNOWN(0) 且 attempts >= 10（-force 只跳过这一条）；
-              -confirm 与 -op 相同（二次确认）；
-              带 -txlog-checked（不带则打印核对清单后退出）。
+            The only evidence is the player's committed asset ledger (player_state), not the transaction log: a missing log record
+            does not prove that the op was never applied.
+              -as applied: the ledger records this seq as applied in full and the receipt matches this row's request;
+              -as aborted: the ledger records it as rejected and the receipt matches; or no scene holds the player, the ledger has
+                           never seen this seq, nobody holds the lease and the last possible send was more than 30 minutes ago.
+                           Before finalizing on the latter ground, the tool waits twice the lease (at least 1 minute) and reads the
+                           row and the ledger again.
+              Rows the ledger cannot settle (slid out of the window, epoch mismatch, player still on a scene, partial grant) are never
+              finalized.
 
-            注意：last_outcome = 0 也包括「从创建起只遇到过传输失败、scene 从没答复过」的行（scene 可能已应用、只是回包丢了）。
-            list 里的 yes 只说明列上的前置满足，动手前必须按核对清单第 0 步确认 scene 可达、循环仍在报 UNKNOWN 告警。
+            resolve preconditions (any one unmet refuses and changes nothing):
+              the row exists and is PENDING; it was created more than 30 minutes ago;
+              last_outcome = UNKNOWN(0) and attempts >= 10 (-force skips only this one; evidence is still checked);
+              the committed ledger supports the chosen outcome;
+              -confirm equals -op (second confirmation);
+              -txlog-checked is given (without it the tool prints the checklist and exits).
 
-            退出码：0 成功；1 执行出错；2 参数 / 前置条件不满足；3 行已不在 PENDING，未做改动。
+            yes in list only means the preconditions and evidence are met; before acting, still confirm per step 0 of the checklist
+            that scene is reachable and the loop still raises the UNKNOWN alert.
+
+            exit codes: 0 success; 1 execution error (including an unreadable ledger); 2 arguments, preconditions or evidence not met;
+            3 the row is no longer PENDING or someone claimed it after the evidence was read, nothing changed.
             """;
 
-    /** 按配置连上 MySQL 与缓存 Redis，给出 Store；失败抛异常（消息不含口令与连接串原文）。 */
+    /**
+     * 按配置连上 MySQL 与缓存 Redis，给出 Store；失败抛异常（消息不含口令与连接串原文）。
+     * expectDatabase 是 {@code -expect-database}，null = 取部署命名空间。
+     */
     @FunctionalInterface
     interface StoreOpener {
-        OpenedStore open(String configPath) throws Exception;
-
-        /**
-         * 带期望库名打开（{@code -expect-database}；null = 取部署命名空间）。缺省忽略期望值、走 {@link #open(String)}（测试替身）；
-         * 生产实现 {@link AssetOpFixEnvironment#OPENER} 覆盖它。
-         */
-        default OpenedStore open(String configPath, String expectDatabase) throws Exception {
-            return open(configPath);
-        }
+        OpenedStore open(String configPath, String expectDatabase) throws Exception;
     }
 
     /** 打开 Store 前的前置条件不满足（部署命名空间非法、库名核对不过）：退出 2，不连 Redis、不改数据。 */
@@ -115,34 +135,18 @@ public final class AssetOpFixMain {
         }
     }
 
-    /** 缺省租约时长（与 GuildProperties.AssetOp 缺省 10 s 一致）。 */
-    static final long DEFAULT_LEASE_MS = 10_000L;
-
-    /** 判「从未应用」前的本机单调时钟观察等待器（测试可注入无阻塞替身验证窗口时长与重读）。 */
+    /** 判「从未应用」之前在本机单调时钟上等。 */
     @FunctionalInterface
     interface ObserveWaiter {
         void awaitMillis(long millis) throws InterruptedException;
-
-        /** 生产等待器：基于本机单调时钟 {@link System#nanoTime()}，不受墙钟回拨影响。 */
-        ObserveWaiter MONOTONIC = millis -> {
-            long remainingNs = Math.max(0L, millis) * 1_000_000L;
-            long deadlineNs = System.nanoTime() + remainingNs;
-            while (remainingNs > 0L) {
-                long ms = remainingNs / 1_000_000L;
-                int ns = (int) (remainingNs % 1_000_000L);
-                Thread.sleep(ms, ns);
-                remainingNs = deadlineNs - System.nanoTime();
-            }
-        };
-
-        ObserveWaiter NOOP = millis -> { };
     }
 
-    /** 打开的 Store、要在退出前关掉的资源，以及配置的循环行租约时长（用于算观察窗口）。 */
-    record OpenedStore(GuildAssetStore store, AutoCloseable resources, long leaseMs) {
-        OpenedStore(GuildAssetStore store, AutoCloseable resources) {
-            this(store, resources, DEFAULT_LEASE_MS);
-        }
+    /**
+     * @param ledger    读一名玩家的写权与已提交账本，不抛异常
+     * @param resources 退出前要关掉的连接
+     * @param leaseMs   投递循环领一行的租约：观察窗口与安静间隔按它算
+     */
+    record OpenedStore(GuildAssetStore store, LongFunction<Owned> ledger, AutoCloseable resources, long leaseMs) {
     }
 
     private AssetOpFixMain() {
@@ -150,8 +154,7 @@ public final class AssetOpFixMain {
 
     public static void main(String[] args) {
         logToStderr();
-        System.exit(run(args, System.out, System.err, AssetOpFixEnvironment.OPENER, System::currentTimeMillis,
-                ObserveWaiter.MONOTONIC));
+        System.exit(run(args, System.out, System.err, AssetOpFixEnvironment::open, System::currentTimeMillis, Thread::sleep));
     }
 
     /**
@@ -181,12 +184,7 @@ public final class AssetOpFixMain {
         context.getLogger("io.netty").setLevel(ch.qos.logback.classic.Level.WARN);
     }
 
-    /** 可测的入口：不调 {@code System.exit}，返回退出码（默认跳过真实睡眠，供既有单元测试快速执行）。 */
-    static int run(String[] args, PrintStream out, PrintStream err, StoreOpener opener, LongSupplier clockMs) {
-        return run(args, out, err, opener, clockMs, ObserveWaiter.NOOP);
-    }
-
-    /** 完整可测入口：支持注入本机单调时钟观察等待器。 */
+    /** 可测的入口：不调 {@code System.exit}，返回退出码。 */
     static int run(String[] args, PrintStream out, PrintStream err, StoreOpener opener, LongSupplier clockMs,
                    ObserveWaiter waiter) {
         Flags global = new Flags(Map.of("f", false, "expect-database", false, "h", true, "help", true));
@@ -208,7 +206,7 @@ public final class AssetOpFixMain {
         String configPath = global.string("f");
         String expectDatabase = global.string("expect-database");
         if (expectDatabase != null && expectDatabase.isBlank()) {
-            err.println("-expect-database 不能为空");
+            err.println("-expect-database must not be empty");
             return EXIT_REJECTED;
         }
         String[] sub = rest.subList(1, rest.size()).toArray(String[]::new);
@@ -217,17 +215,15 @@ public final class AssetOpFixMain {
             case "list" -> {
                 ListOptions o = parseList(sub, err);
                 yield o == null ? EXIT_REJECTED
-                        : withStore(opener, configPath, expectDatabase, err,
-                                opened -> runList(opened.store(), o, out, err, clockMs));
+                        : withStore(opener, configPath, expectDatabase, err, opened -> runList(opened, o, out, err, clockMs));
             }
             case "resolve" -> {
                 ResolveOptions o = parseResolve(sub, err);
                 yield o == null ? EXIT_REJECTED
-                        : withStore(opener, configPath, expectDatabase, err,
-                                opened -> runResolve(opened.store(), opened.leaseMs(), o, out, err, clockMs, waiter));
+                        : withStore(opener, configPath, expectDatabase, err, opened -> runResolve(opened, o, out, err, clockMs, waiter));
             }
             default -> {
-                err.println("未知子命令 \"" + rest.getFirst() + "\"");
+                err.println("Unknown subcommand \"" + rest.getFirst() + "\"");
                 err.println();
                 err.print(USAGE);
                 yield EXIT_REJECTED;
@@ -256,7 +252,7 @@ public final class AssetOpFixMain {
             try {
                 opened.resources().close();
             } catch (Exception e) {
-                err.println("关闭连接时出错（忽略）: " + e);
+                err.println("Closing the connections failed (ignored): " + e);
             }
         }
     }
@@ -274,7 +270,7 @@ public final class AssetOpFixMain {
             return null;
         }
         if (!flags.positional().isEmpty()) {
-            err.println("list 不接受位置参数: " + flags.positional());
+            err.println("list does not accept positional arguments: " + flags.positional());
             return null;
         }
         Integer minAge = flags.integer("min-age-min", LIST_DEFAULT_MIN_AGE_MIN, err);
@@ -283,54 +279,98 @@ public final class AssetOpFixMain {
             return null;
         }
         if (minAge < 0) {
-            err.println("-min-age-min 不能为负（得到 " + minAge + "）");
+            err.println("-min-age-min must not be negative (got " + minAge + ")");
             return null;
         }
         if (limit < 1 || limit > LIST_MAX_LIMIT) {
-            err.println("-limit 必须在 [1, " + LIST_MAX_LIMIT + "] 内（得到 " + limit + "）");
+            err.println("-limit must be within [1, " + LIST_MAX_LIMIT + "] (got " + limit + ")");
             return null;
         }
         return new ListOptions(minAge, limit);
     }
 
-    static int runList(GuildAssetStore store, ListOptions o, PrintStream out, PrintStream err, LongSupplier clockMs) {
+    static int runList(OpenedStore opened, ListOptions o, PrintStream out, PrintStream err, LongSupplier clockMs) {
         long nowMs = clockMs.getAsLong();
         long createdBeforeMs = nowMs - o.minAgeMin() * 60_000L;
+        Deadline budget = Deadline.after(OP_TIMEOUT_MS);
         List<GuildAssetOpRow> rows;
         try {
-            rows = store.listStuck(createdBeforeMs, o.limit(), Deadline.after(OP_TIMEOUT_MS));
+            rows = opened.store().listStuck(createdBeforeMs, o.limit(), budget);
         } catch (RuntimeException e) {
-            err.println("列出未决行失败: " + e);
+            err.println("Failed to list unresolved rows: " + e);
             return EXIT_ERROR;
         }
         if (rows.isEmpty()) {
-            out.println("没有创建早于 " + o.minAgeMin() + " 分钟前的 PENDING 行");
+            out.println("No PENDING rows created more than " + o.minAgeMin() + " minutes ago");
             return EXIT_OK;
         }
+        // 一名玩家只读一次账本；库慢时预算用完就不再逐个等到超时。读不到的行记 error、命令以 1 退出，别把残缺的表当完整结论
+        Map<Long, Owned> ledgers = new HashMap<>();
+        boolean incomplete = false;
         // 表头与取值只用 ASCII：按字符数对齐，中文双宽字符会把列挤歪
         List<String[]> table = new ArrayList<>();
         table.add(new String[] {"op_id", "player_id", "guild_id", "stream", "epoch", "seq", "kind", "attempts", "last_outcome",
-                "last_reason", "age_min", "resolvable"});
+                "last_reason", "age_min", "evidence", "allowed", "resolvable"});
         for (GuildAssetOpRow r : rows) {
+            Owned owned = budget.expired() ? ledgers.get(r.getPlayerId())
+                    : ledgers.computeIfAbsent(r.getPlayerId(), opened.ledger()::apply);
+            boolean unreadable = owned == null || owned.ledger() instanceof Read.Failed;
+            incomplete |= unreadable;
+            Verdict verdict = unreadable ? Verdict.NONE : judge(owned, r, nowMs, opened.leaseMs()).verdict();
             table.add(new String[] {u(r.getOpId()), u(r.getPlayerId()), u(r.getGuildId()), Integer.toUnsignedString(r.getStream()),
                     u(r.getStreamEpoch()), u(r.getSeq()), r.getKind().name(), Integer.toUnsignedString(r.getAttempts()),
                     Integer.toUnsignedString(r.getLastOutcome()), Integer.toUnsignedString(r.getLastReason()),
-                    Long.toString(ageMinutes(r.getCreatedMs(), nowMs)), resolvableLabel(r, nowMs)});
+                    Long.toString(ageMinutes(r.getCreatedMs(), nowMs)), unreadable ? "error" : verdict.label(), verdict.allowedAs(),
+                    resolvableLabel(r, verdict, nowMs)});
         }
         printTable(out, table);
         out.println();
-        out.println("共 " + rows.size() + " 行。resolvable: yes = 满足 resolve 在列上的全部前置；force = 只差\"反复 UNKNOWN\"一条，"
-                + "确需人工介入时加 -force；no = 不能人工终结。");
-        out.println("注意：last_outcome=0 也包括从创建起只遇到过传输失败的行（scene 可能已应用、只是回包丢了，scene 恢复后循环会自己终结）。"
-                + "yes 不等于该人工终结：先确认对应 scene 节点可达、日志里循环仍在报 \"scene 回 UNKNOWN，不终结 op_id=<id>\"。");
+        out.println(rows.size() + " rows total. evidence comes from the player's committed asset ledger (player_state), the transaction log is"
+                + " only a lead. allowed = the only -as the evidence supports. resolvable: yes = row preconditions and evidence both met;"
+                + " force = only missing the repeated UNKNOWN condition, add -force when manual intervention is required (evidence is still"
+                + " required); no = cannot be finalized with this tool.");
+        out.println("yes does not mean manual finalization is appropriate: first confirm the scene node is reachable and the guild log still"
+                + " reports \"Scene returned UNKNOWN; not finalizing op_id=<id>\".");
+        if (incomplete) {
+            err.println("Some committed ledgers could not be read; their rows are marked evidence=error and are not resolvable.");
+            return EXIT_ERROR;
+        }
         return EXIT_OK;
     }
 
-    static String resolvableLabel(GuildAssetOpRow r, long nowMs) {
-        if (checkResolvable(r, nowMs, false) == null) {
-            return "yes";
+    /** 行上的前置与证据合起来看：证据不支持任何结局时一律 no。 */
+    static String resolvableLabel(GuildAssetOpRow r, Verdict verdict, long nowMs) {
+        if (verdict.allowedAs().equals("none") || checkResolvable(r, nowMs, true) != null) {
+            return "no";
         }
-        return checkResolvable(r, nowMs, true) == null ? "force" : "no";
+        return checkResolvable(r, nowMs, false) == null ? "yes" : "force";
+    }
+
+    // ================================================================ 证据
+
+    private static ManualOpEvidence readEvidence(OpenedStore opened, GuildAssetOpRow row, long nowMs) {
+        Owned owned = opened.ledger().apply(row.getPlayerId());
+        if (owned.ledger() instanceof Read.Failed failed) {
+            throw new IllegalStateException("the committed asset ledger of player_id=" + u(row.getPlayerId()) + " is unreadable: "
+                    + failed.reason(), failed.cause());
+        }
+        return judge(owned, row, nowMs, opened.leaseMs());
+    }
+
+    private static ManualOpEvidence judge(Owned owned, GuildAssetOpRow r, long nowMs, long leaseMs) {
+        AssetOp op;
+        try {
+            op = AssetOp.of(r);
+        } catch (InvalidProtocolBufferException e) {
+            return ManualOpEvidence.none("the payload of the row cannot be decoded, its receipt cannot be checked");
+        }
+        return ManualOpEvidence.judge(owned, new ManualOpEvidence.Op(op.stream(), op.streamEpoch(), op.seq(), op.opId(),
+                AssetOpSignatures.requestDigest(op.request()), false, op.lastReason() == AssetOpDecisions.REASON_PARTIAL_APPLIED,
+                op.lastSendMs(), r.getLeaseUntilMs()), nowMs, leaseMs);
+    }
+
+    private static String describe(ManualOpEvidence evidence) {
+        return evidence.verdict().label() + " (allows -as " + evidence.verdict().allowedAs() + "): " + evidence.detail();
     }
 
     // ================================================================ resolve
@@ -355,7 +395,7 @@ public final class AssetOpFixMain {
             return null;
         }
         if (!flags.positional().isEmpty()) {
-            err.println("resolve 不接受位置参数: " + flags.positional());
+            err.println("resolve does not accept positional arguments: " + flags.positional());
             return null;
         }
         Long opId = flags.unsignedLong("op", 0, err);
@@ -364,32 +404,32 @@ public final class AssetOpFixMain {
             return null;
         }
         if (opId == 0) {
-            err.println("缺 -op");
+            err.println("Missing -op");
             return null;
         }
         String as = flags.string("as");
         AssetOpStatus status = finalStatusOf(as);
         if (status == null) {
-            err.println("-as 只能是 applied 或 aborted（得到 \"" + (as == null ? "" : as) + "\"）");
+            err.println("-as must be applied or aborted (got \"" + (as == null ? "" : as) + "\")");
             return null;
         }
         String operator = flags.string("operator");
         if (operator == null || operator.isBlank()) {
-            err.println("缺 -operator：人工终结必须留下操作人");
+            err.println("Missing -operator: manual finalization must record the operator");
             return null;
         }
         // 操作人按原样进审计行：带换行 / 控制字符就能伪造出第二条 [AssetOpManual]，所以直接拒绝（长度上限由 ManualResolution 统一校验）
         if (hasControl(operator)) {
-            err.println("-operator 不能含换行或控制字符");
+            err.println("-operator must not contain newlines or control characters");
             return null;
         }
         String reason = flags.string("reason");
         if (reason == null || reason.isBlank()) {
-            err.println("缺 -reason：人工终结必须写明判定依据");
+            err.println("Missing -reason: manual finalization must state its evidence");
             return null;
         }
         if (!confirm.equals(opId)) {
-            err.println("二次确认失败：-confirm（" + u(confirm) + "）必须与 -op（" + u(opId) + "）相同");
+            err.println("Confirmation failed: -confirm (" + u(confirm) + ") must equal -op (" + u(opId) + ")");
             return null;
         }
         return new ResolveOptions(opId, as, status, operator, reason, flags.bool("txlog-checked"), flags.bool("force"));
@@ -406,104 +446,124 @@ public final class AssetOpFixMain {
         return null;
     }
 
-    static int runResolve(GuildAssetStore store, ResolveOptions o, PrintStream out, PrintStream err, LongSupplier clockMs) {
-        return runResolve(store, DEFAULT_LEASE_MS, o, out, err, clockMs, ObserveWaiter.NOOP);
-    }
-
-    static int runResolve(GuildAssetStore store, long leaseMs, ResolveOptions o, PrintStream out, PrintStream err,
-                          LongSupplier clockMs, ObserveWaiter waiter) {
-        Optional<GuildAssetOpRow> found;
+    static int runResolve(OpenedStore opened, ResolveOptions o, PrintStream out, PrintStream err, LongSupplier clockMs,
+                          ObserveWaiter waiter) {
+        GuildAssetOpRow row;
+        ManualOpEvidence evidence;
         try {
-            found = store.getOp(o.opId(), Deadline.after(OP_TIMEOUT_MS));
+            row = opened.store().getOp(o.opId(), Deadline.after(OP_TIMEOUT_MS)).orElse(null);
+            if (row == null) {
+                err.println("op_id=" + u(o.opId()) + " does not exist");
+                return EXIT_REJECTED;
+            }
+            long nowMs = clockMs.getAsLong();
+            String refused = checkResolvable(row, nowMs, o.force());
+            if (refused != null) {
+                err.println("Refusing to finalize op_id=" + u(o.opId()) + ": " + refused);
+                return EXIT_REJECTED;
+            }
+            evidence = readEvidence(opened, row, nowMs);
         } catch (RuntimeException e) {
-            err.println("读取 op_id=" + u(o.opId()) + " 失败: " + e);
+            err.println("Failed to read op_id=" + u(o.opId()) + " or its evidence, no changes made: " + e);
             return EXIT_ERROR;
         }
-        if (found.isEmpty()) {
-            err.println("op_id=" + u(o.opId()) + " 不存在");
-            return EXIT_REJECTED;
-        }
-        GuildAssetOpRow row = found.get();
-        String refused = checkResolvable(row, clockMs.getAsLong(), o.force());
-        if (refused != null) {
-            err.println("拒绝终结 op_id=" + u(o.opId()) + ": " + refused);
+        if (!evidence.verdict().allowedAs().equals(o.as())) {
+            err.println("Refusing to finalize op_id=" + u(o.opId()) + " as " + o.as() + ": " + describe(evidence));
             return EXIT_REJECTED;
         }
         if (!o.txlogChecked()) {
-            printChecklist(err, row);
+            printChecklist(err, row, evidence);
             return EXIT_REJECTED;
         }
 
-        // 前置检查与下面的安静 CAS（WHERE status=PENDING AND lease_until_ms=? AND last_send_ms=? AND attempts=?）之间，
-        // 若行被领过、发过或终结，CAS 必落空。判「从未应用」（aborted）前，在本机单调时钟上等满 max(1 分钟, 2×租约)
-        // 观察窗口后复读行，跨窗口只比租约与发送时刻（允许不发 RPC 的本地重排推进 attempts），条件写采用第二次读到的三列见证。
         ManualResolution resolution = new ManualResolution(o.opId(), o.status(), o.operator(), o.reason());
-        QuietWitness witness = QuietWitness.of(row);
-        boolean finalized = false;
+        String finalized = "false";
         String refusal = null;
         String failure = resolution.validate();
-        if (failure == null && o.status() == AssetOpStatus.ABORTED) {
-            long windowMs = QuietWitness.observeWindowMs(leaseMs);
-            err.println("判为 aborted（从未应用），正在本机单调时钟上等待观察窗口 " + windowMs + " ms 后复核...");
+        if (failure == null) {
             try {
-                waiter.awaitMillis(windowMs);
-                Optional<GuildAssetOpRow> againOpt = store.getOp(o.opId(), Deadline.after(OP_TIMEOUT_MS));
-                if (againOpt.isEmpty()
-                        || againOpt.get().getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING
-                        || !witness.leaseAndSendUnchanged(againOpt.get())) {
-                    refusal = "观察窗口期间该行已被领取、发送或终结";
-                } else {
-                    witness = QuietWitness.of(againOpt.get());
+                Observed observed = observe(opened, row, evidence, err, clockMs, waiter);
+                refusal = observed.refusal();
+                if (refusal == null) {
+                    // 从这里起抛异常就说不清写没写成（提交的答复可能丢在路上）
+                    finalized = "unknown";
+                    boolean done = opened.store().resolveManuallyIfQuiet(resolution, observed.witness(), clockMs.getAsLong(),
+                            Deadline.after(OP_TIMEOUT_MS)).finalized();
+                    finalized = String.valueOf(done);
+                    refusal = done ? null : "it is no longer PENDING, or it was claimed after the evidence was read";
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                failure = "观察窗口等待被打断，未做任何改动: " + e;
-            } catch (RuntimeException e) {
-                failure = "观察窗口后重读 op_id=" + u(o.opId()) + " 失败，未做任何改动: " + e;
-            }
-        }
-        if (failure == null && refusal == null) {
-            try {
-                FinalizeResult result = store.resolveManuallyIfQuiet(resolution, witness, clockMs.getAsLong(),
-                        Deadline.after(OP_TIMEOUT_MS));
-                finalized = result.finalized();
+                failure = "the observation window was interrupted";
             } catch (RuntimeException e) {
                 failure = e.toString();
             }
         }
 
-        // 审计行无论成败都打（ERROR 级确保进日志检索），并原样打到 stdout 供贴进运维工单；末尾 force：跳过了哪条前置，事后追责必须看得到
+        // 审计行无论成败都打（ERROR 级确保进日志检索），并原样打到 stdout 供贴进运维工单；凭什么判的、跳过了哪条前置，事后追责必须看得到
         String audit = "[AssetOpManual] operator=" + o.operator() + " op_id=" + u(row.getOpId()) + " player_id=" + u(row.getPlayerId())
                 + " stream=" + Integer.toUnsignedString(row.getStream()) + " seq=" + u(row.getSeq()) + " kind=" + row.getKindValue()
-                + " as=" + o.as() + " reason=" + quote(o.reason()) + " finalized=" + finalized + " force=" + o.force();
+                + " as=" + o.as() + " reason=" + quote(o.reason()) + " evidence=" + evidence.verdict().label()
+                + " evidence_source=player_state finalized=" + finalized + " force=" + o.force();
         log.error(audit);
         out.println(audit);
 
         if (failure != null) {
-            log.error("[AssetOpManual] op_id={} 人工终结失败: {}", u(o.opId()), failure);
-            err.println("人工终结失败 op_id=" + u(o.opId()) + ": " + failure);
+            String known = finalized.equals("unknown") ? "it may or may not be finalized, rerun to see where it stands" : "no changes made";
+            log.error("[AssetOpManual] op_id={} manual finalization failed, {}: {}", u(o.opId()), known, failure);
+            err.println("Manual finalization failed op_id=" + u(o.opId()) + ", " + known + ": " + failure);
             return EXIT_ERROR;
         }
         if (refusal != null) {
-            log.error("[AssetOpManual] op_id={} 观察窗口后未终结: {}", u(o.opId()), refusal);
-            out.println("op_id=" + u(o.opId()) + " 未终结：" + refusal + "，本次未做任何改动（请重新核对证据，不要手工补账）");
+            log.error("[AssetOpManual] op_id={} not finalized: {}", u(o.opId()), refusal);
+            out.println("op_id=" + u(o.opId()) + " not finalized: " + refusal
+                    + "; no changes made (rerun to re-check the evidence; do not adjust the ledger manually)");
             return EXIT_NOT_PENDING;
         }
-        if (!finalized) {
-            out.println("op_id=" + u(o.opId()) + " 已被自动终结 / 已非 PENDING / 读证据后已被领取重排，本次未做任何改动（不要再手工补账）");
-            return EXIT_NOT_PENDING;
-        }
-        out.println("op_id=" + u(o.opId()) + " 已人工终结为 " + o.as() + "。请把上面的 [AssetOpManual] 审计行贴到运维工单。");
+        out.println("op_id=" + u(o.opId()) + " manually finalized as " + o.as()
+                + ". Attach the [AssetOpManual] audit line above to the operations ticket.");
         return EXIT_OK;
     }
 
-    /** resolve 的前置条件（checkResolvable，main.go:428-447）；{@code force} 只跳过「反复 UNKNOWN」这一条。null = 满足。 */
+    /** @param witness 条件写要带的见证；refusal 非 null = 不能终结的原因 */
+    private record Observed(QuietWitness witness, String refusal) {
+    }
+
+    /**
+     * 「从未应用」的安静是拿本机的钟判的，别的机器的钟可能差得远：在本机单调时钟上等满观察窗口（读证据时还在路上的投递，一个租约之内必有结果），
+     * 再读一次行和账本。应用过、被拒过有收据作证，不用等。
+     */
+    private static Observed observe(OpenedStore opened, GuildAssetOpRow row, ManualOpEvidence evidence, PrintStream err,
+                                    LongSupplier clockMs, ObserveWaiter waiter) throws InterruptedException {
+        QuietWitness witness = QuietWitness.of(row);
+        if (evidence.verdict() != Verdict.NEVER_APPLIED) {
+            return new Observed(witness, null);
+        }
+        long windowMs = QuietWitness.observeWindowMs(opened.leaseMs());
+        err.println("Evidence is never_applied, judged against this machine's clock; waiting " + windowMs + " ms on the local monotonic clock,"
+                + " then re-reading the row and the committed ledger");
+        waiter.awaitMillis(windowMs);
+        // 先读行、后读账本：读账本时还在路上的投递，它的领取在读行时就已改了租约。
+        // 窗口里允许 attempts 变（玩家不在线时只领不发的重排），条件写认第二次读到的见证
+        GuildAssetOpRow again = opened.store().getOp(row.getOpId(), Deadline.after(OP_TIMEOUT_MS)).orElse(null);
+        if (again == null || again.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING || !witness.leaseAndSendUnchanged(again)) {
+            return new Observed(witness, "it was claimed, sent or finalized during the observation window");
+        }
+        ManualOpEvidence recheck = readEvidence(opened, again, clockMs.getAsLong());
+        if (recheck.verdict() != Verdict.NEVER_APPLIED) {
+            return new Observed(witness, "the evidence is no longer never_applied after the observation window: " + describe(recheck));
+        }
+        return new Observed(QuietWitness.of(again), null);
+    }
+
+    /** resolve 的行级前置（checkResolvable，main.go:428-447）；{@code force} 只跳过「反复 UNKNOWN」这一条，证据另外判。null = 满足。 */
     static String checkResolvable(GuildAssetOpRow r, long nowMs, boolean force) {
         if (r.getStatus() != GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING) {
-            return "status=" + r.getStatus() + "，不是 PENDING：已终结的行不能再人工改";
+            return "status=" + r.getStatus() + ", not PENDING: a finalized row can no longer be resolved manually";
         }
         if (Long.compareUnsigned(r.getCreatedMs() + RESOLVE_MIN_AGE_MS, nowMs) > 0) {
-            return "创建于 " + ageMinutes(r.getCreatedMs(), nowMs) + " 分钟前，不足 30 分钟：新行循环还在正常重试，人工插手只会和它抢";
+            return "created " + ageMinutes(r.getCreatedMs(), nowMs) + " minutes ago, younger than 30 minutes: the loop is still retrying this"
+                    + " new row normally and manual intervention would only race with it";
         }
         if (force) {
             return null;
@@ -511,45 +571,46 @@ public final class AssetOpFixMain {
         int unknown = AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE;
         if (r.getLastOutcome() != unknown || Integer.compareUnsigned(r.getAttempts(), RESOLVE_MIN_ATTEMPTS) < 0) {
             return "last_outcome=" + Integer.toUnsignedString(r.getLastOutcome()) + " attempts=" + Integer.toUnsignedString(r.getAttempts())
-                    + "：只处理反复 UNKNOWN（last_outcome=" + unknown + " 且 attempts >= " + RESOLVE_MIN_ATTEMPTS + "）的行；"
-                    + "其它原因（玩家离线、背包满、战斗中）循环会自己收口，确需人工介入时加 -force";
+                    + ": only rows that keep ending UNKNOWN (last_outcome=" + unknown + " and attempts >= " + RESOLVE_MIN_ATTEMPTS
+                    + ") are handled; the loop settles other causes (player offline, bag full, in combat) on its own, add -force when manual"
+                    + " intervention is really needed (evidence is still checked)";
         }
         return null;
     }
 
-    /** 按共享资产账本判据复核本次人工终结是否满足证据口径（复用 {@link ManualAssetOpJudge#judgeManual}）。 */
-    public static ManualAssetOpJudge.Verdict judgeManualEvidence(
-            ManualAssetOpJudge.RequestedOutcome requested,
-            GuildAssetOpRow row, ManualAssetOpJudge.LedgerStatus ledgerStatus, boolean receiptMatches,
-            boolean ownerReleased, long nowMs, long leaseMs) {
-        boolean hasLiveLease = Long.compareUnsigned(row.getLeaseUntilMs(), nowMs) > 0;
-        return ManualAssetOpJudge.judgeManual(requested, new ManualAssetOpJudge.Evidence(
-                ledgerStatus, receiptMatches, ownerReleased, hasLiveLease, row.getLastSendMs(), leaseMs, nowMs));
-    }
-
-    /** 核对清单（printChecklist，main.go:449-472）：只读这一行已有的列，不查任何别的系统，结论必须由人给出。 */
-    static void printChecklist(PrintStream w, GuildAssetOpRow r) {
-        w.println("未带 -txlog-checked，本次不做任何改动。请先完成核对：");
-        w.println("  行：op_id=" + u(r.getOpId()) + " player_id=" + u(r.getPlayerId()) + " guild_id=" + u(r.getGuildId()) + " stream="
+    /** 核对清单（printChecklist，main.go:449-472）。证据已由工具读出，这里给人的是确认步骤，不是让人凭流水下结论。 */
+    static void printChecklist(PrintStream w, GuildAssetOpRow r, ManualOpEvidence evidence) {
+        w.println("-txlog-checked missing; no changes made. Complete these checks first:");
+        w.println("  Row: op_id=" + u(r.getOpId()) + " player_id=" + u(r.getPlayerId()) + " guild_id=" + u(r.getGuildId()) + " stream="
                 + Integer.toUnsignedString(r.getStream()) + " epoch=" + u(r.getStreamEpoch()) + " seq=" + u(r.getSeq()) + " kind="
                 + r.getKind().name() + " attempts=" + Integer.toUnsignedString(r.getAttempts()) + " last_outcome="
                 + Integer.toUnsignedString(r.getLastOutcome()) + " last_reason=" + Integer.toUnsignedString(r.getLastReason()));
-        w.println("  0. 先确认这是 scene 真回了 UNKNOWN：该玩家所在 scene 节点可达，且日志里循环最近仍在报 \"[AssetOp] scene 回 UNKNOWN，"
-                + "不终结 op_id=" + u(r.getOpId()) + "\"。last_outcome=0 也包括从创建起只遇到过传输失败的行——那种行 scene 可能已应用、"
-                + "只是回包丢了，恢复 scene 后循环会自己终结，不要人工终结");
-        w.println("  1. 查玩家已提交的资产账本（非仅资产流水）：op_id=" + u(r.getOpId()) + " / stream=" + Integer.toUnsignedString(r.getStream())
-                + " seq=" + u(r.getSeq()) + "；仅当账本已应用且收据匹配本请求才可判 applied，部分发放严禁人工终结，账本无法判定时不许判 aborted");
-        w.println("  2. 若账本未见且写权行已释放，须满足行安静（无活租约且距 last_send_ms 超过 max(30 分钟, 租约)）才可判 aborted；流水仅作交叉参考");
-        w.println("  3. 结论：账本确认已应用且收据匹配 → -as applied；账本已拒绝或释放+安静+未见 → -as aborted");
-        if (r.getKind() == GuildAssetOpKind.GUILD_ASSET_OP_KIND_DONATE) {
-            w.println("  本行是捐献：applied = 帮会资金 +" + u(r.getFundsDelta()) + "、捐献者帮贡 +" + u(r.getContributionDelta())
-                    + "（帮会已解散则只记孤儿计数）；aborted = 退回今日捐献次数");
-        } else if (r.getKind() == GuildAssetOpKind.GUILD_ASSET_OP_KIND_SHOP) {
-            w.println("  本行是商店兑换：applied = 不动帮贡（下单时已扣）；aborted = 退回帮贡 " + u(r.getContributionDelta()) + " 与限购次数");
-        } else {
-            w.println("  本行 kind=" + r.getKind().name() + "：只改状态，不做对侧账");
-        }
-        w.println("核对完毕后带上 -txlog-checked 重跑同一条命令。");
+        w.println("  Evidence: " + describe(evidence));
+        w.println("  0. Confirm scene actually returned UNKNOWN: the player's scene node is reachable and the guild log still reports"
+                + " \"[AssetOp] Scene returned UNKNOWN; not finalizing op_id=" + u(r.getOpId()) + "\"");
+        w.println("  1. Transaction log records with correlation_id=" + u(r.getOpId()) + " agree with the evidence; they are only leads, a"
+                + " missing one does not prove that the op was not applied");
+        w.println("  2. Conclusion supported by the evidence: -as " + evidence.verdict().allowedAs());
+        w.println("  " + effects(r));
+        w.println("After checking, rerun the same command with -txlog-checked. If the row is claimed again before the finalization commits,"
+                + " it is not finalized (exit code 3); rerun to re-read the evidence.");
+    }
+
+    /** 两种结局各自会动什么：照 {@code JdbcGuildAssetStore} 的对侧账写，那边改了这里要一起改。 */
+    private static String effects(GuildAssetOpRow r) {
+        return "This row is " + switch (r.getKind()) {
+            case GUILD_ASSET_OP_KIND_DONATE -> "a donation: applied = guild funds +" + u(r.getFundsDelta()) + ", donor contribution +"
+                    + u(r.getContributionDelta()) + " (only counted as orphan if the guild is gone); aborted = refund that day's donation count";
+            case GUILD_ASSET_OP_KIND_SHOP -> "a shop exchange: applied = contribution unchanged (deducted on order); aborted = refund contribution "
+                    + u(r.getContributionDelta()) + " and the purchase-limit count";
+            case GUILD_ASSET_OP_KIND_BOUNTY_ESCROW -> "a bounty escrow: applied = the bounty becomes active; aborted = the bounty is closed as"
+                    + " escrow failed";
+            case GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK -> "an emblem purchase: applied = the guild gets the emblem, or a refund is queued if it is"
+                    + " gone; aborted = the player was not charged and the guild gets nothing";
+            case GUILD_ASSET_OP_KIND_EMBLEM_REFUND -> "an emblem refund: applied = the player has it; aborted = it was not delivered and has to be"
+                    + " compensated by hand";
+            default -> r.getKind().name() + ": only the row status changes, an aborted one is not sent again";
+        };
     }
 
     // ================================================================ 工具
@@ -643,11 +704,11 @@ public final class AssetOpFixMain {
                 }
                 Boolean isBool = spec.get(name);
                 if (isBool == null) {
-                    return "未知参数 -" + name;
+                    return "Unknown option -" + name;
                 }
                 if (isBool) {
                     if (value != null && !value.equals("true") && !value.equals("false")) {
-                        return "-" + name + " 只接受 true / false（得到 \"" + value + "\"）";
+                        return "-" + name + " accepts only true or false (got \"" + value + "\")";
                     }
                     values.put(name, value == null ? "true" : value);
                     i++;
@@ -655,7 +716,7 @@ public final class AssetOpFixMain {
                 }
                 if (value == null) {
                     if (i + 1 >= args.length) {
-                        return "-" + name + " 缺值";
+                        return "-" + name + " needs a value";
                     }
                     value = args[++i];
                 }
@@ -688,7 +749,7 @@ public final class AssetOpFixMain {
             try {
                 return Integer.parseInt(v.trim());
             } catch (NumberFormatException e) {
-                err.println("-" + name + " 不是整数: \"" + v + "\"");
+                err.println("-" + name + " is not an integer: \"" + v + "\"");
                 return null;
             }
         }
@@ -701,7 +762,7 @@ public final class AssetOpFixMain {
             try {
                 return Long.parseUnsignedLong(v.trim());
             } catch (NumberFormatException e) {
-                err.println("-" + name + " 不是无符号整数: \"" + v + "\"");
+                err.println("-" + name + " is not an unsigned integer: \"" + v + "\"");
                 return null;
             }
         }

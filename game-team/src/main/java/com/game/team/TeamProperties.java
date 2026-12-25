@@ -5,8 +5,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
  * game-team 业务配置（{@code game.team.*}，team-spec §6.11）。缺省值同基线 go/match（match_service.yaml / team 包常量）。
- * 规则常量（容量 5、申请 / 邀请 TTL 与上限……）写死在代码里，不做成配置（§0.4）。组队人数（{@code pve-team-size-by-config-id}）
- * 不在 game-team 配：它归 game-match（{@code game.match.pve-team-size-by-config-id}），game-team 经 {@code checkTeamMatch} 取结论（match-spec Q11）。
+ * 规则常量（容量 5、申请 / 邀请 TTL 与上限……）写死在代码里，不做成配置（§0.4）。组队人数
+ * 不在 game-team 配：它看配置表 PlayMode，由 game-match 判，game-team 经 {@code checkTeamMatch} 取结论（match-spec Q11）。
  *
  * @param allowCrossZone      是否允许不同 home zone 的玩家同队（缺省 false；从 true 改回 false 只拦新增）
  * @param requestBudget       整请求预算（缺省 3500 ms，须在 [500 ms, 3500 ms] 内：先于 gate 调 team 的 5 s Dubbo 超时把 in-band 结果回去）
@@ -16,8 +16,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param workerQueueCapacity 请求工作队列上限（缺省 1024；满了回 in-band 4030，不无限堆积）
  * @param pushThreads         推送线程数（缺省 4）
  * @param pushQueueCapacity   推送队列上限（缺省 1024；满了整批放弃，记 error）
- * @param matchEndThreads     整队开战收尾（清开战锁、退票）的线程数（缺省 4；一次收尾通常是一两次 Redis 往返，Redis 持续故障时
- *                            一个任务最坏占线程锁时长 + 3.2 s，5 人 104.2 s）
+ * @param matchEndThreads     整队开战收尾（清开战锁、收回离队者的语音权限）的线程数（缺省 4；清一次锁通常是一两次数据库往返，
+ *                            数据库持续故障时一个任务最坏占线程锁时长 + 3.2 s，5 人 104.2 s）
  * @param matchEndQueueCapacity 整队开战收尾队列上限（缺省 1024；满了放弃本次调度并记 ERROR，永久原件继续由恢复器重试）
  */
 @ConfigurationProperties("game.team")

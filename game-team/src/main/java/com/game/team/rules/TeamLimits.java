@@ -13,7 +13,7 @@ public final class TeamLimits {
      */
     public static final int CAPACITY = com.game.common.team.TeamPolicyContract.CAPACITY;
 
-    /** 申请有效期（毫秒，Redis TIME 口径；rules.go:26）。 */
+    /** 申请有效期（毫秒，SQL 时钟口径；rules.go:26）。 */
     public static final long APPLICATION_TTL_MS = com.game.common.team.TeamPolicyContract.APPLICATION_TTL_MS;
 
     /** 每队申请上限；超限时淘汰最早一条、本次刚加的永不淘汰，不报错（rules.go:27、:978-1002）。 */
@@ -26,8 +26,7 @@ public final class TeamLimits {
     public static final int MAX_INVITES_PER_TEAM = com.game.common.team.TeamPolicyContract.MAX_INVITES_PER_TEAM;
 
     /**
-     * 每个被邀请人的待处理邀请上限。规则层不判，只在提交脚本里原子判定（超限回 {@code {-3,i}} → 4022），
-     * 作为 ARGV 最后一项传入（基线 rules.go:33-34、store.go:847；已知可超出 1 条，见 team-spec §8.1 第 1 条，照搬基线）。
+     * 每个被邀请人的待处理邀请上限。规则层不判：别的队伍发给他的邀请不在本队记录里，由存储层在提交事务里锁住他的角色行之后数（超限 → 4022）。
      */
     public static final int MAX_PENDING_INVITES_PER_INVITEE = com.game.common.team.TeamPolicyContract.MAX_PENDING_INVITES_PER_INVITEE;
 

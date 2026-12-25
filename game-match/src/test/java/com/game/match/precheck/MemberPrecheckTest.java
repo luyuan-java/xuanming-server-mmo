@@ -201,6 +201,37 @@ class MemberPrecheckTest {
         assertThat(players.reads).isEmpty();
     }
 
+    @Test
+    void 离线托管放行非发起人且需月卡未到期和场景ONLINE_发起人离线或已登出或过期仍拒() {
+        long nowMs = 1_800_000_000_000L;
+        DefaultMemberPrecheck checked = new DefaultMemberPrecheck(players, healing, () -> nowMs);
+        // B 断开在线目录但仍挂着 ONLINE 位置记录 + 有效月卡 -> 允许放行
+        players.disconnected(B).location(B, 2, 8).afkPassExpiryMs(B, nowMs + 60_000L);
+        Result ok = checked.check(List.of(A, B), d(), A, true);
+        assertThat(ok.passed()).isTrue();
+        assertThat(ok.zones()).containsExactly(entry(A, 1), entry(B, 2));
+
+        // 发起人 A 离线即使有月卡也必须在线
+        players.disconnected(A).location(A, 1, 7).afkPassExpiryMs(A, nowMs + 60_000L);
+        assertThat(checked.check(List.of(A, B), d(), A, true)).isEqualTo(Result.failed(Reason.OFFLINE, A));
+
+        // B 月卡过期 -> OFFLINE
+        players.online(A, 1, 7).afkPassExpiryMs(B, nowMs - 1_000L);
+        assertThat(checked.check(List.of(A, B), d(), A, true)).isEqualTo(Result.failed(Reason.OFFLINE, B));
+
+        // B 干净登出即使月卡有效 -> OFFLINE（不是 NO_LOCATION）
+        players.loggedOut(B).afkPassExpiryMs(B, nowMs + 60_000L);
+        assertThat(checked.check(List.of(A, B), d(), A, true)).isEqualTo(Result.failed(Reason.OFFLINE, B));
+
+        // 读月卡失败 -> PRESENCE_READ_FAILED（fail-closed）
+        players.location(B, 2, 8).failAfkPass(B);
+        assertThat(checked.check(List.of(A, B), d(), A, true)).isEqualTo(Result.failed(Reason.PRESENCE_READ_FAILED, B));
+
+        // 不放行离线托管的战斗（如 PVP / 首领）-> OFFLINE
+        players.heal(B).afkPassExpiryMs(B, nowMs + 60_000L);
+        assertThat(checked.check(List.of(A, B), d(), A, false)).isEqualTo(Result.failed(Reason.OFFLINE, B));
+    }
+
     private static java.util.Map.Entry<Long, Integer> entry(long playerId, int zone) {
         return java.util.Map.entry(playerId, zone);
     }

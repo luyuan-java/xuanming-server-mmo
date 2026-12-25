@@ -408,6 +408,25 @@ public final class SqlWriterSlotCatalog {
         }
     }
 
+    /** 当前世代；登记请求必须带它，登记事务内还会再核一次。 */
+    public String currentGeneration(Connection c) throws SQLException {
+        return readMeta(c).generation();
+    }
+
+    /** 一代写者的登记时刻（毫秒）；启动授权的签发时刻取它，同一次登记重放出来的授权才逐字节相同。 */
+    public long registeredMs(Connection c, ByteString writerKey) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT registered_ms FROM " + table("writer_registry") + " WHERE writer_key=?")) {
+            ps.setBytes(1, writerKey.toByteArray());
+            try (ResultSet r = ps.executeQuery()) {
+                if (!r.next()) {
+                    throw new SQLException("the writer is not registered", "45000");
+                }
+                return u64(r, 1);
+            }
+        }
+    }
+
     /** 读取指定槽位账号在目录中已登记的最大 boot_seq（不存在返回 0）。 */
     public long maxBootSeq(Connection c, ByteString sqlPrincipal) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement(
@@ -437,30 +456,6 @@ public final class SqlWriterSlotCatalog {
                 }
                 return SqlWriterLifecycleReceipt.Request.parseFrom(bytes);
             }
-        }
-    }
-
-    /** 统计当前表里 ACTIVE 写者数与 writer_slot 总行数（用于验证 slot 表恒为 ACTIVE × 64）。 */
-    public long countActiveWriters(Connection c) throws SQLException {
-        return countQuery(c, "SELECT COUNT(*) FROM " + table("writer_registry") + " WHERE state=1");
-    }
-
-    public long countSlotRows(Connection c) throws SQLException {
-        return countQuery(c, "SELECT COUNT(*) FROM " + table("writer_slot"));
-    }
-
-    public long countSlotRowsForWriter(Connection c, ByteString writerKey) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("SELECT COUNT(*) FROM " + table("writer_slot") + " WHERE writer_key=?")) {
-            ps.setBytes(1, writerKey.toByteArray());
-            try (ResultSet r = ps.executeQuery()) {
-                return r.next() ? r.getLong(1) : 0L;
-            }
-        }
-    }
-
-    private long countQuery(Connection c, String sql) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(sql); ResultSet r = ps.executeQuery()) {
-            return r.next() ? r.getLong(1) : 0L;
         }
     }
 

@@ -5,6 +5,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import org.redisson.api.RScript;
 import org.redisson.api.RedissonClient;
@@ -17,18 +20,23 @@ import org.slf4j.LoggerFactory;
  * 只试一次不排队，拿不到由调用方回 2005 kLoginInProgress）。
  *
  * <p>无参构造只做本进程互斥（供单测）；{@link #distributed} 在本进程互斥之上叠加 Redis {@code SET NX PX} + Lua 令牌核对释放，
- * 供多实例 {@code game-login} 共享互斥。Redis 瞬时不可达时降级为本进程互斥，不阻断下游 SQL / Redis 权威护栏。线程安全。
+ * 供多实例 {@code game-login} 共享互斥。Redis 瞬时不可达时降级为本进程互斥，不阻断下游 SQL / Redis 权威护栏；这时锁可能已经写进
+ * Redis、只是没收到应答，所以令牌照样留着，{@link #release} 时按令牌删，不让它没人持有、空占到 TTL。线程安全。
  *
  * @param <K> 键类型（账号、player_id）
  */
 public final class InFlightKeys<K> {
 
     private static final Logger log = LoggerFactory.getLogger(InFlightKeys.class);
-    private static final String LOCAL_TOKEN = "<local>";
+    /** 释放至多等这么久（同 mmorpg accountLockReleaseTimeout）。 */
+    private static final long RELEASE_WAIT_MS = 1000;
 
-    /** KEYS[1] 锁键；ARGV[1] 持有者令牌、ARGV[2] TTL 毫秒。返回 1 占用成功，0 已被其他实例占用。 */
+    /**
+     * KEYS[1] 锁键；ARGV[1] 持有者令牌、ARGV[2] TTL 毫秒。返回 1 占用成功，0 已被其他实例占用。键里已经是这个令牌也算占用成功：
+     * Redisson 等不到应答会把同一条命令重发一次，首发其实写进去了时，重发看到的正是自己的值。
+     */
     static final String ACQUIRE_SCRIPT = """
-            if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+            if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) or redis.call('GET', KEYS[1]) == ARGV[1] then
               return 1
             end
             return 0
@@ -76,56 +84,47 @@ public final class InFlightKeys<K> {
 
     /** 占用成功返回 true；调用方必须在操作结束（含异步链结束）后 {@link #release}。 */
     public boolean tryAcquire(K key) {
-        if (redis == null) {
-            return heldTokens.putIfAbsent(key, LOCAL_TOKEN) == null;
-        }
         String token = UUID.randomUUID().toString();
         if (heldTokens.putIfAbsent(key, token) != null) {
             return false;
         }
-        String redisKey = keyMapper.apply(key);
-        try {
-            RScript script = redis.getScript(StringCodec.INSTANCE);
-            if (script == null) {
-                heldTokens.replace(key, token, LOCAL_TOKEN);
-                return true;
-            }
-            Long acquired = script.eval(RScript.Mode.READ_WRITE, ACQUIRE_SCRIPT, RScript.ReturnType.INTEGER,
-                    List.of(redisKey), token, ttlMs);
-            if (acquired == null) {
-                heldTokens.replace(key, token, LOCAL_TOKEN);
-                return true;
-            }
-            if (acquired == 1L) {
-                return true;
-            }
-            heldTokens.remove(key, token);
-            return false;
-        } catch (RuntimeException e) {
-            log.warn("跨实例在途闸门 Redis 加锁失败，本次降级为本进程互斥 key={}: {}", redisKey, e.toString());
-            heldTokens.replace(key, token, LOCAL_TOKEN);
+        if (redis == null) {
             return true;
         }
+        String redisKey = keyMapper.apply(key);
+        try {
+            long acquired = redis.getScript(StringCodec.INSTANCE).<Long>eval(RScript.Mode.READ_WRITE, ACQUIRE_SCRIPT,
+                    RScript.ReturnType.INTEGER, List.of(redisKey), token, ttlMs);
+            if (acquired != 1L) {
+                heldTokens.remove(key, token);
+                return false;
+            }
+        } catch (RuntimeException e) {
+            log.warn("in-flight lock outcome is unknown, falling back to in-process exclusion key={}: {}",
+                    redisKey, e.toString());
+        }
+        return true;
     }
 
+    /**
+     * 释放：按令牌删，删不到别人的锁。命令一旦发出就不收回——等不到应答、或者停服时工作线程被中断，都只是不再等它。
+     * 没删成（Redis 仍不通，或赶在还没执行的加锁之前到达）就等 TTL。
+     */
     public void release(K key) {
         String token = heldTokens.remove(key);
-        if (token == null || redis == null || LOCAL_TOKEN.equals(token)) {
+        if (token == null || redis == null) {
             return;
         }
         String redisKey = keyMapper.apply(key);
         try {
-            RScript script = redis.getScript(StringCodec.INSTANCE);
-            if (script != null) {
-                script.eval(RScript.Mode.READ_WRITE, RELEASE_SCRIPT, RScript.ReturnType.INTEGER,
-                        List.of(redisKey), token);
-            }
-        } catch (RuntimeException e) {
-            log.warn("跨实例在途闸门 Redis 释放失败（按 TTL {}ms 自愈） key={}: {}", ttlMs, redisKey, e.toString());
+            redis.getScript(StringCodec.INSTANCE).evalAsync(RScript.Mode.READ_WRITE, RELEASE_SCRIPT,
+                    RScript.ReturnType.INTEGER, List.of(redisKey), token)
+                    .toCompletableFuture().get(RELEASE_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException | RuntimeException e) {
+            log.warn("in-flight lock release did not finish, the lock expires within {} ms key={}: {}",
+                    ttlMs, redisKey, e.toString());
         }
-    }
-
-    public boolean isHeld(K key) {
-        return heldTokens.containsKey(key);
     }
 }

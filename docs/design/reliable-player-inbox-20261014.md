@@ -147,6 +147,115 @@ Fetch/Ack必须带原RoleAdmissionIdentity，并按InboxCallContract的完整方
 
 Java复用既有loadForScene/player_final_save同代准入，不建第二张admission表或角色owner事实。首次正规load接收固定原PlayerEnter身份与SceneAdmissionSource，在同P原账号/revision/E核验后直接登记完整admission_proto；原行缺失raw或任一字段不同不能补填。generation采用Java原SQL E；scene/node/instance/zone/session/login_generation全部来自原请求及固定进程来源，不读当前目录重建旧caller。最终退出把OPEN变为PENDING/APPLIED后，旧场景不能继续Fetch/Ack；新持有代用自己的完整原件从持久账本恢复确认。
 
-普通/强制作废均在同P核待办原owner；强制作废在锁住原条目之后同P读取真实player_state账本，不以事务外旧账本作为修改证明。保留期不再删终态，Fetch指标只记录有限查询实际读回的候选数，最多max_items+1，不为观测COUNT永久全历史，也不称为存储引擎物理扫描数。
+普通/强制作废均在同P核待办原owner；强制作废在锁住原条目之后同P读取真实player_state账本，不以事务外旧账本作为修改证明。保留期不再删终态，Fetch指标只记录有限查询实际读回的候选数，最多max_items+1，不为观测COUNT永久全历史，也不称为存储引擎物理扫描数。（2026-12-25 修订：这个指标已删。未决条目的读取钉在带状态的索引上，翻不到历史，没有要看的东西了；见文末「当前口径」。）
 
 InboxOwnerAdmissionTest与InboxRouteFenceTest共用同一隔离TiDB/H2选择，覆盖跨主旧UUID与永久终态、签名整请求/方法绑定、完整admission各字段、空raw/退出/unknown拒绝、空流/无流验权、P等待换主零投递写、强制作废同P真实证明。AssetArrivalTiDbTest首次进场改走真实完整准入，测试传输同规范签名并在真实SQL核原件；其收件箱应答仍是受控夹具，不将它冒充真实Inbox RPC。RankMailChainTiDbTest实际没有Inbox或load调用，不为它增加无关消费路径。本补充及测试源尚未编译、执行或部署。
+
+## 2026-12-25 当前口径（源码，未编译、未跑测试）
+
+本节是现状，与上文旧段落不一致时以本节为准。
+
+**域与类型**：GM 处置（封锁 / 解封货币与物品获取；挂欠款列进白名单即拒启）、战斗结算、好友赠礼（到账 / 退款 / 撤回）。白名单 `game.inbox.enqueue-types` 缺省与 mmorpg 相同，放开战斗结算与赠礼三种；赠礼到账必须连同退款与撤回一起放，否则拒启。能不能送礼看 scene 的开关（缺省关），不看白名单，所以关掉送礼之后付过灵石的礼仍然送得到、退得回、收得走。赠礼整条链见 [friend-gift.md](friend-gift.md)。
+
+**一条待办的状态**
+
+| 状态 | 怎么来 | 之后 |
+|---|---|---|
+| PENDING | 入箱；同一请求号同内容重投回原收据，内容不同报冲突 | scene 拉取、执行，存档落库后才确认 |
+| APPLIED | scene 确认已生效 | 终态 |
+| REJECTED | scene 确认永久不能执行（带提示码） | 终态；付过钱的赠礼同事务记一笔待退款 |
+| VOIDED | 运维作废，或角色已删除时收尾 | 终态；战斗结算与赠礼域不许运维作废 |
+| SETTLED_UNKNOWN | scene 账本已经越过它、环里又没有它的结局 | 终态，告警 `PlayerInboxSettledUnknown`，人工对账 |
+
+终态行、请求号与摘要永久保留，重投永远按原收据回答。载荷在终结 14 天后置空（`terminal-payload-retention`，0 = 不置空），旧的 `terminal-retention` / `sweep-interval` 两个配置已删。
+
+**每一步失败怎么收**
+
+- 入箱时库不通、结果未知：调用方原请求重投，靠唯一键判重。
+- 线上任一 scene 没开消费：入箱回 `Disabled`，一行不写；不会出现收了却没人执行的条目。
+- 拉取、确认失败：条目留在 PENDING，scene 按退避再来；确认迟到或重复按 `(owner_epoch, seq)` 围栏判，旧节点写不进。
+- 提醒推送丢了：30 秒起退避到 30 分钟重发。玩家离线就当场落定，等下次落地主动拉；位置记录指向的节点查不到时先留给补发，悬满 1 小时才落定并打 ERROR。
+- 角色注销：登录侧在硬删 `player` 行之后调 `purgeRemovedRole`，每次一个事务一批：没终结的战斗结算与赠礼记 VOIDED（付过钱的赠礼记退款），再清掉条目里的个人内容；角色行还在就拒绝。清不完靠下一轮接着清，剩下的行就是进度。
+- 退款、撤回要再投给另一位玩家：先写发件表，后台单独投递，投不出去按退避重试，收到终局才删行。
+- 玩家存档或收件箱库回过档：下一段。
+
+**两个方向的回档怎么发现**
+
+存档和收件箱是两个库，任何一边恢复到旧时刻，另一边就多出一段。两种都在玩家换归属后头一次拉取时、在同一个事务里当场判出来：
+
+| | 看出来的依据 | 系统自己做的 | 人要做的 |
+|---|---|---|---|
+| 收件箱库旧（CursorAhead） | 存档水位 ≥ 收件箱下一个条目号 | 把下一个条目号抬到水位之上，照常投递 | 恢复窗口里丢掉的条目核对后用新请求号重下 |
+| 存档旧（CursorBehind） | 存档水位之上，有消费方早就确认过的条目 | 只报警：终态不翻转，也不重投 | 逐个对账、逐条核实后补发 |
+
+- 核对只在围栏判 FIRST / ADVANCE 时做一次，按主键最多读 32 条；同一归属再拉不报。查到的条目号不随事务重试清空：提交结局未知时场景会重发，那次判 MATCH、不再查，清空就漏报了。
+- 处理完下一条新条目之前，他每换一次归属都会再报一行，处理完就不报了。所以**告警停了不等于补过了**，名单以 ERROR 日志为准。
+- 没上线的玩家看不到。整库回档时回到哪个时刻是知道的，在收件箱库上逐片（`shard` 0–63）圈人，再只对他们对账：
+
+  ```sql
+  SELECT player_id, domain, COUNT(*) FROM player_inbox_item
+   WHERE shard = ? AND state IN (2, 3, 4, 5) AND finalized_by = 1 AND updated_ms >= ?
+   GROUP BY player_id, domain;
+  ```
+
+  `updated_ms` 填回档时刻往前几分钟（Unix 毫秒），盖住机器之间的时钟差。名单只多不少。收件箱库一起回到同一时刻的不用圈。
+- 原来每小时一轮的定时对账已经删掉。它要扫近期终结的全部行，扫不过来就截断，发现得也晚；同一件事在玩家拉取时一眼就看得出来，还跟着副本数一起扩。按玩家的手工对账保留：`GET /admin/inbox/players/{id}/reconcile`，读完他的全部条目才回答，读不完回错误，不回半份结论。
+
+手工对账报 `FINAL_NOT_IN_LEDGER` 的行，是哪一种缺口看收件箱同一时刻的 ERROR 日志 `Reconcile mismatch` 的 `gap=`：
+
+| `gap=` | 含义 | 处置 |
+|---|---|---|
+| `beyond_watermark` | 存档水位没到这一条 | 存档回退，按下面的补发办法 |
+| `missing_in_ring` | 水位过了，最近结局里却没有它：丢掉之后他又处理过新条目 | 同上；查不到回档记录的按数据损坏上报 |
+| `ring_mismatch` | 同一条目号记的是另一笔请求，或另一个结局 | 数据损坏，或有人冒充场景确认。保留现场，不要补发 |
+
+补发办法：处置用新请求号重下；战斗结算与赠礼没有重投入口，能做成附件的（物品、货币）从后台发补偿信（一人发起、另一人批准），经验、外观这类逐条上报。任何时候都不改收件箱的行，也不用原请求号重放：原条目可能已在某个场景上执行过，重放会得到新条目号、再执行一次。
+
+**未决条目的读取钉在带状态的索引上**：终态条目永久保留，老玩家的行会越来越多。按玩家读未决条目的语句都写明走 `idx_player_inbox_item_1`（协议同步后是 `shard, player_id, state, domain, seq`）；只加宽索引不够，主键也以同一名玩家打头、也给得出 `seq` 次序，优化器可能改走主键，从他的第一条历史翻起。用到的地方：拉取、确认与入箱都要跑的「未决条目归属核对」、角色注销、运维概况与封禁单、带状态的翻页。
+
+**场景侧什么时候等、什么时候停**
+
+- **延后**（条件解除就继续）：战斗中、冻结或交出、还没拿到归属代、收件箱不可达、执行器暂时做不了等。按退避重查；战斗解冻会立刻重查。**背包放不下**单列：背包或临时格一腾出位置，下一个 tick 就重试，不等退避；别的原因延后的域不受影响，失败次数也不清零。
+- **停用**（这个域到实例重建之前不再拉）：不认识的类型、版本错位、回放对不上、确认结果异常等。停用那一刻打一行 ERROR，之后每 5 分钟补打一行带 `relog=1` 的 WARN，问题还在就一直搜得到；`game_scene_inbox_halted_player_domains{reason}` 是此刻停着的「玩家 × 域」数，实例离开就归零。
+- **账本坏了**：全部域都不拉，按退避补打日志，`game_scene_inbox_ledger_invalid_players` 是此刻的人数。
+- **离开本节点**：结局已定且已落盘的，尽力补发一次确认，不等回包。没确认成的不是故障，等他下次落地再确认；原因分布看 `game_scene_inbox_leave_ack_total{result}`。
+
+**战斗掉落改投邮件**：人物背包和临时格都放不下这一局的掉落时，整批掉落写进玩家存档的待寄队列，随同一次存盘提交，落盘之后由场景寄成个人邮件。
+
+- 先备好邮件（核余量、取请求号，不碰玩家），再发银两、扣道具、记账本。邮件收不下就整笔延后、零副作用，计 `deferred_bag_full`：发件没接上、待寄已满（每人 32 封）、请求号暂时取不到。
+- 同一封信永远用同一个请求号、同样的内容重寄，邮件侧判重。请求不带过期时刻，有效期从邮件首次落库起算，攒久了也寄得出去。
+- 只认带邮件号的成功回包；回「成功」却没有邮件号按结果未知处理，照样重寄。
+- 失败分两类。会自己好的（邮箱满、邮件服务不可达、结果未知）1 秒起退避到 60 秒，只打日志。不会自己好的（没接上、签不了名、签名被拒、被判无效）计 `game_scene_mail_outbox_stuck_total{reason}` 并告警，30 秒起退避到 5 分钟。
+
+**运维写要两个人**：处置、作废、赠礼撤回（非演练）都要带双人复核批准记录，发起人等于请求头里的操作人，批准人不能是同一个人；处置与撤回的批准号就是请求号。不合格一律 403，不碰库。
+
+**线程**：续领导租约 1 条；后台循环 5 条，每个循环至多占一条（提醒补发、赠礼退款、赠礼撤回、载荷置空、容量巡检）；扫描型读数 1 条，单独放是因为与业务扫描共用时，一次慢扫描会让积压告警跟着停数。载荷置空按 64 片分给各副本，其余只在领导者上跑。
+
+### 告警处置（`deploy/k8s/player-inbox-alerts.yaml`）
+
+标签不带玩家号，找人看同一时刻的英文日志。连接池用满、后台循环停住由通用规则看，不在这份文件里。
+
+| 告警 | 级别 | 先看什么 | 怎么处理 |
+|---|---|---|---|
+| `PlayerInboxCursorBehind` | critical | 收件箱日志 `CursorBehind`（玩家、水位、条目号） | 见上「两个方向的回档」。很多人一起报先查存档库回到了哪个时刻，再用上面的 SQL 圈全，不要等人一个个上线 |
+| `PlayerInboxCursorAhead` | critical | 收件箱日志 `CursorAhead` | 记下恢复点与恢复完成时刻，这段时间入箱又丢掉的条目对照工单与场景日志，没生效的用新请求号重下 |
+| `PlayerInboxFenceRegressed` | critical | 收件箱日志 `STALE classified fence_regressed` | 玩家表的 `owner_epoch` 被改小了，存盘围栏同样靠它。先停人工写库，再把号抬到高于收件箱概况里的 `max_fence_epoch` |
+| `PlayerInboxAckAnomaly` | critical | 收件箱日志 `ack protocol anomaly` | `conflict` 永不翻转，保留现场，要补偿就另下一条；`mismatch` 多见于收件箱库恢复后的旧行，对账证实同一条目号是另一笔请求之后走强制作废；其余三种查场景版本与伪造 |
+| `PlayerInboxGiftRefundConflict`、`PlayerInboxGiftRevokeManual`、`PlayerInboxGiftItemRejectedByScene` | critical | 收件箱日志 `gift refund / gift revoke needs attention` | 停在半路、不会自己好。见 [friend-gift.md](friend-gift.md)「告警处置」 |
+| `PlayerInboxGiftRefundRejected`、`PlayerInboxGiftRevokeRejected` | warning | 同上，看 `tip=` | 白名单漏了类型，或时钟差超过 5 分钟；修好自己投出 |
+| `PlayerInboxEnqueuedButNeverFetched` | warning | `game_inbox_fetch_total{fence="no_stream"}` 还涨不涨 | 在涨：只是那几个人没上线。不涨：场景拉不到收件箱，查地址、两边密钥、执行器自检 |
+| `PlayerInboxDeliveredUnackedTooOld`、`PlayerInboxPoisonSuspect` | warning | `GET /admin/inbox/players/{id}/items` 投递次数高的行 | 对照场景日志：延后的等条件解除；存盘失败先修存盘；版本错位先升级场景；确是毒消息，处置域可按 QUARANTINED 作废，战斗结算与赠礼只能修场景 |
+| `PlayerInboxNotifyBacklog` | warning | `game_inbox_notify_total` 各 `result` 的增速 | 提醒只是加速，不丢条目。`error` 查场景直连与 Redis；`node_*` 查场景节点登记 |
+| `GameGaugeReadingStale`（`reading="inbox.scan_gauges"`） | warning | 有没有副本当选领导者、收件箱日志 `maintenance round failed loop=gauges` | 上面两行与提醒积压此刻不响，不代表没事 |
+| `PlayerInboxSettledUnknown` | warning | 收件箱日志 `item settled as SETTLED_UNKNOWN` | 按玩家对账，没生效的用新请求号重下 |
+| `PlayerInboxPayloadClearShardsUnowned` | warning | 成员表登记与副本健康 | 不影响玩家，恢复后自己补清 |
+| `PlayerInboxTableOverBudget` | warning | 收件箱日志 `db_capacity_budget_exceeded` | 不自动删数据，由人定归档；退款发件表超行数说明退款循环卡住 |
+| `PlayerInboxOpenItemsTrend`、`PlayerInboxDeliveredUnackedStale`、`PlayerInboxForceVoided` | info | — | 前两条看趋势；强制作废逐条对审计与工单 |
+| `ScenePlayerInboxReplayMismatch` | critical | 场景日志 `metric=inbox_replay_mismatch` 两边的请求号 | 手工对账应看到这一条是 `PENDING_BUT_DECIDED`，再走强制作废；请求在他身上从未生效，仍要执行就重下 |
+| `ScenePlayerInboxUnknownType` | warning | `metric=inbox_unknown_type` | 先把类型移出白名单或升级场景；不要了的条目普通作废，他下次登录时跳过 |
+| `ScenePlayerInboxAckAnomaly` | warning | `metric=inbox_ack_anomaly` 的 `detail=` | 逐条异常的按上面 `PlayerInboxAckAnomaly`；整次参数错只会是场景缺陷 |
+| `ScenePlayerInboxDomainHalted` | warning | `metric=inbox_halted` 的 `reason` 与 `detail=` | `version_skew` 升级场景后自愈，不要作废；其余按对应那一行 |
+| `ScenePlayerInboxLedgerInvalid` | warning | `metric=inbox_ledger_invalid` | 不要清空账本：它是「哪些待办已经执行过」的唯一记录。留存原样，对照场景日志修正后写回，水位宁高勿低 |
+| `ScenePlayerInboxRegistryBroken` | warning | `metric=inbox_registry_broken` 的 `detail=` | 构建缺陷，回滚或修好再发，不动账本 |
+| `ScenePlayerInboxConsumerDisabled` | warning | `metric=inbox_consumer_disabled` | 有一台关着，全区入箱都被拒。打开 `game.scene.inbox.consumer-enabled` 并滚动场景 |
+| `SceneMailOutboxStuck` | warning | `metric=mail_outbox_stuck` 的 `reason=` | `no_sender` 配 `game.dubbo.mail-url` 与 `MAIL_PRODUCER_SECRET_BATTLE`；`signature_rejected` 核两边密钥与时钟；`mail_rejected` 查附件配置。条目还在队列里，**不要**另外补发一封，寄到之后玩家会拿到两份 |

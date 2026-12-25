@@ -31,6 +31,10 @@ public interface TeamFollow {
     default void onRefresh(SceneWorld world, ScenePlayer player, boolean follow) {
     }
 
+    /** 每秒一次：发出到点的成员关系重读（没读成的重试、读成之后的定期对账）。缺省什么都不做。 */
+    default void sweepScheduledReads(SceneWorld world) {
+    }
+
     /** 不跟随（测试与不接 Redis 的装配）。 */
     TeamFollow NONE = (world, player) -> {
     };

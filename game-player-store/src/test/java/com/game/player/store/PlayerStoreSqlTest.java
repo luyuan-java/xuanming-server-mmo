@@ -1,6 +1,8 @@
 package com.game.player.store;
 
+import com.game.common.inbox.InboxShards;
 import com.game.common.sql.testing.AuthoritySqlFixture;
+import com.game.common.workshard.WorkShard;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -13,11 +15,13 @@ import com.game.player.store.PlayerStore.FinalSaveReceipt;
 import com.game.player.store.PlayerStore.FinalSaveStatus;
 import com.game.player.store.PlayerStore.HandOffMode;
 import com.game.player.store.PlayerStore.HandOffResult;
+import com.game.player.store.audit.AuditOutboxEntry;
 import com.game.player.store.state.BattleLedgerEntry;
 import com.game.player.store.state.BattleLedgerState;
 import com.game.player.store.state.Facing;
 import com.game.player.store.state.PlayerState;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -54,6 +58,7 @@ class PlayerStoreSqlTest {
 
     private static final String ACCOUNT = "robot_0001";
     private static final AtomicLong CLOCK = new AtomicLong();
+    private static final long RETENTION_MS = PlayerStore.FINAL_RECEIPT_RETENTION.toMillis();
     /**
      * 设了 {@code -Dgame.it.mysql=jdbc:mysql://127.0.0.1:3306} 就改跑真 MySQL（用户 {@code game.it.mysql.user}，缺省 root；
      * 口令取环境变量 GAME_MYSQL_PASSWORD），否则用 H2 的 MySQL 兼容模式。
@@ -150,7 +155,6 @@ class PlayerStoreSqlTest {
         schemaJdbc().update("UPDATE player SET trade_listing_id=101 WHERE player_id=?", p);
         CLOCK.addAndGet(PlayerStore.OWNER_LEASE.toMillis() * 2);
         assertThat(store.claimOwnership(p, Duration.ofSeconds(3))).isEqualTo(new ClaimResult.Held(1));
-        assertThat(store.recoverOwnershipAfterRestore(p, 5, 1, Duration.ofSeconds(3))).isEqualTo(new ClaimResult.Held(1));
         assertThat(store.loadForScene(p, 1, FINAL_SOURCE, Duration.ofSeconds(3))).isEmpty();
         assertThat(jdbc().queryForObject("SELECT COUNT(*) FROM player_final_save WHERE player_id=?", Long.class, p)).isZero();
         assertThat(jdbc().queryForObject("SELECT COUNT(*) FROM player_state WHERE player_id=?", Long.class, p)).isEqualTo(1);
@@ -202,35 +206,6 @@ class PlayerStoreSqlTest {
         assertThat(jdbc().queryForObject("SELECT admission_proto FROM player_final_save WHERE player_id=? AND owner_epoch=1", byte[].class, p))
                 .isEqualTo(com.game.common.player.SceneAdmissionAuthority.original(original));
     }
-
-    @Test
-    void 历史恢复保留全部在途原合同_精确终态后才同时提高纪元和归属修订() {
-        long p = newPlayer(9003, "恢复原合同闸");
-        assertThat(store.claimOwnership(p, ACCOUNT, 1, TX_TIMEOUT)).isEqualTo(new ClaimResult.Claimed(1));
-        CLOCK.addAndGet(PlayerStore.OWNER_LEASE.toMillis() * 2);
-        String[] insertions = {
-            "INSERT INTO team_launch_role VALUES (?,101,1)",
-            "INSERT INTO guild_trial_launch_role VALUES (?,102,1)",
-            "INSERT INTO player_inbox_item(shard,player_id,state) VALUES ("
-                    + com.game.common.inbox.InboxShards.rowShard(p) + ",?,1)",
-            "INSERT INTO trade_asset_op(op_id,player_id,status,receipt_ack_pending,business_consumed) VALUES (103,?,1,0,0)"
-        };
-        String[] tables = {"team_launch_role", "guild_trial_launch_role", "player_inbox_item", "trade_asset_op"};
-        for (int i = 0; i < tables.length; i++) {
-            schemaJdbc().update(insertions[i], p);
-            assertThat(store.recoverOwnershipAfterRestore(p, 10, 20, TX_TIMEOUT)).isEqualTo(new ClaimResult.Held(1));
-            PlayerRow unchanged = store.findPlayer(p).orElseThrow();
-            assertThat(unchanged.getOwnerEpoch()).isEqualTo(1);
-            assertThat(unchanged.getOwnerRevision()).isEqualTo(1);
-            assertThat(unchanged.getAccount()).isEqualTo(ACCOUNT);
-            schemaJdbc().update("DELETE FROM " + tables[i] + " WHERE player_id=?", p);
-        }
-        schemaJdbc().update("INSERT INTO player_inbox_item(shard,player_id,state) VALUES (?,?,5)",
-                com.game.common.inbox.InboxShards.rowShard(p), p);
-        schemaJdbc().update("INSERT INTO trade_asset_op(op_id,player_id,status,receipt_ack_pending,business_consumed) VALUES (103,?,2,0,1)", p);
-        assertThat(store.recoverOwnershipAfterRestore(p, 10, 20, TX_TIMEOUT)).isEqualTo(new ClaimResult.Claimed(11));
-        assertThat(store.findPlayer(p).orElseThrow().getOwnerRevision()).isEqualTo(21);
-    }
     private static final String OTHER_SOURCE = "00000000-0000-0000-0000-000000000002";
 
     private long finalSavePlayer(long id, String name) {
@@ -277,6 +252,12 @@ class PlayerStoreSqlTest {
         assertThat(store.findPlayer(p).orElseThrow().getPosX()).isEqualTo(42.5);
         assertThat(savedEpoch(p)).isEqualTo(1);
         assertThat(owner(p).released()).isTrue();
+        var receipt = jdbc().queryForMap("SELECT data, payload_digest FROM player_final_save WHERE player_id = ? AND owner_epoch = 1", p);
+        assertThat(receipt.get("data")).as("内容已在 player_state，收据不再多存一份").isNull();
+        assertThat(receipt.get("payload_digest")).isNotNull();
+        assertThat(registerFinal(p)).as("只凭摘要照样认回同一次登记").isEqualTo(store.probeFinalSave(p, 1, TX_TIMEOUT));
+        assertThat(store.registerFinalSave(save(p, 1, 2, 42.5), facing(8).toByteArray(), FINAL_SOURCE, TX_TIMEOUT).status())
+                .as("内容不同的重投仍是冲突").isEqualTo(FinalSaveStatus.CONFLICT);
     }
 
     @Test
@@ -386,7 +367,7 @@ class PlayerStoreSqlTest {
     }
 
     @Test
-    void PENDING门禁拒绝在线写裸释放handoff与历史恢复_普通claim不能读旧态() {
+    void PENDING门禁拒绝在线写裸释放与handoff_普通claim不能读旧态() {
         long p = finalSavePlayer(1907, "终存庚");
         registerFinal(p);
         assertThat(store.saveStateHeld(save(p, 1, 9, 99), facing(9))).isFalse();
@@ -394,7 +375,6 @@ class PlayerStoreSqlTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThat(store.releaseOwnership(p, 1)).isFalse();
         CLOCK.addAndGet(PlayerStore.OWNER_LEASE.toMillis() + 1);
-        assertThat(store.recoverOwnershipAfterRestore(p, 20, 1, TX_TIMEOUT)).isEqualTo(new ClaimResult.Held(1));
         assertThat(owner(p).ownerEpoch()).isEqualTo(1);
         ClaimResult result = store.claimOwnership(p);
         if (result instanceof ClaimResult.Claimed claimed) {
@@ -618,15 +598,21 @@ class PlayerStoreSqlTest {
 
     @Test
     void 补偿延后只改调度元数据_不能删除待办改绑来源或让OPEN混入扫描() {
+        // 相差 64 的号在同一片，另一片的待办不该混进来
         long first = finalSavePlayer(1917, "终存午");
-        long second = finalSavePlayer(1918, "终存未");
-        long open = finalSavePlayer(1919, "终存申");
+        long second = finalSavePlayer(1917 + 64, "终存未");
+        long open = finalSavePlayer(1917 + 128, "终存申");
+        long elsewhere = finalSavePlayer(1918, "终存酉二");
+        int shard = WorkShard.shardOf(first);
         FinalSaveReceipt original = registerFinal(first);
         registerFinal(second);
-        assertThat(store.dueFinalSaves(CLOCK.get(), 1))
+        registerFinal(elsewhere);
+        assertThat(store.dueFinalSaves(WorkShard.shardOf(elsewhere), CLOCK.get(), 32))
+                .containsExactly(new PlayerStore.FinalSaveKey(elsewhere, 1));
+        assertThat(store.dueFinalSaves(shard, CLOCK.get(), 1))
                 .containsExactly(new PlayerStore.FinalSaveKey(first, 1));
         store.postponeFinalSave(first, 1, CLOCK.get() + 100, "sql_timeout", TX_TIMEOUT);
-        assertThat(store.dueFinalSaves(CLOCK.get(), 32))
+        assertThat(store.dueFinalSaves(shard, CLOCK.get(), 32))
                 .containsExactly(new PlayerStore.FinalSaveKey(second, 1));
         assertThat(store.probeFinalSave(first, 1, TX_TIMEOUT)).isEqualTo(original);
         assertThat(finalStatus(first, 1)).isEqualTo("PENDING");
@@ -634,9 +620,9 @@ class PlayerStoreSqlTest {
         assertThat(jdbc().queryForObject("SELECT attempt_count FROM player_final_save WHERE player_id = ? AND owner_epoch = 1",
                 Long.class, first)).isEqualTo(1);
         CLOCK.addAndGet(100);
-        assertThat(store.dueFinalSaves(CLOCK.get(), 32))
+        assertThat(store.dueFinalSaves(shard, CLOCK.get(), 32))
                 .containsExactly(new PlayerStore.FinalSaveKey(second, 1), new PlayerStore.FinalSaveKey(first, 1));
-        assertThatThrownBy(() -> store.dueFinalSaves(CLOCK.get(), 33)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.dueFinalSaves(shard, CLOCK.get(), 33)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -653,7 +639,6 @@ class PlayerStoreSqlTest {
             schemaJdbc().update("UPDATE player_final_save SET status=? WHERE player_id=? AND owner_epoch=1",broken,p);
             assertThat(store.claimOwnership(p)).as("状态="+broken).isEqualTo(new ClaimResult.Held(1));
             assertThat(store.claimOwnership(p,TX_TIMEOUT)).isEqualTo(new ClaimResult.Held(1));
-            assertThat(store.recoverOwnershipAfterRestore(p, 20, 1, TX_TIMEOUT)).isEqualTo(new ClaimResult.Held(1));
             assertThat(store.loadForScene(p,1,FINAL_SOURCE,TX_TIMEOUT)).isEmpty();
             assertThat(store.saveStateHeld(save(p,1,2,99),facing(9))).isFalse();
             assertThat(store.releaseOwnership(p,1)).isFalse();
@@ -663,7 +648,7 @@ class PlayerStoreSqlTest {
             assertThat(registerFinal(p).status()).isEqualTo(FinalSaveStatus.CONFLICT);
             assertThat(store.completeFinalSave(p,1,TX_TIMEOUT).status()).isEqualTo(FinalSaveStatus.CONFLICT);
             assertThat(store.probeFinalSave(p,1,TX_TIMEOUT).status()).isEqualTo(FinalSaveStatus.CONFLICT);
-            assertThat(store.dueFinalSaves(CLOCK.get(),32)).isEmpty();
+            assertThat(store.dueFinalSaves(WorkShard.shardOf(p),CLOCK.get(),32)).isEmpty();
             assertThat(finalStatus(p,1)).isEqualTo(broken);
             assertThat(owner(p).ownerEpoch()).isEqualTo(1);
             assertThat(owner(p).released()).isFalse();
@@ -680,7 +665,6 @@ class PlayerStoreSqlTest {
         for(String broken:List.of("BROKEN","open","OPEN ","applied","APPLIED ")) {
             schemaJdbc().update("UPDATE player_final_save SET status=?,applied_at=1 WHERE player_id=? AND owner_epoch=1",broken,p);
             assertThat(store.claimOwnership(p,TX_TIMEOUT)).isEqualTo(new ClaimResult.Held(2));
-            assertThat(store.recoverOwnershipAfterRestore(p, 20, 1, TX_TIMEOUT)).isEqualTo(new ClaimResult.Held(2));
             assertThat(store.loadForScene(p,2,OTHER_SOURCE,TX_TIMEOUT)).isEmpty();
             assertThat(store.saveStateHeld(save(p,2,2,99),facing(9))).isFalse();
             assertThat(store.saveStateAndRelease(save(p,2,2,99),facing(9))).isFalse();
@@ -688,7 +672,7 @@ class PlayerStoreSqlTest {
             assertThatThrownBy(()->handOff(p,2,2,99,facing(9))).isInstanceOf(IllegalStateException.class);
             assertThat(store.registerFinalSave(save(p,2,2,99),facing(9).toByteArray(),OTHER_SOURCE,TX_TIMEOUT).status())
                     .isEqualTo(FinalSaveStatus.CONFLICT);
-            assertThat(store.cleanRetiredFinalSaves(CLOCK.get(),32,TX_TIMEOUT)).isZero();
+            assertThat(store.cleanRetiredFinalSaves(WorkShard.shardOf(p),CLOCK.get(),32,TX_TIMEOUT)).isZero();
             assertThat(finalStatus(p,1)).isEqualTo(broken);
             assertThat(owner(p).ownerEpoch()).isEqualTo(2);
             assertThat(stateBytes(p)).containsExactly(before);
@@ -809,8 +793,8 @@ class PlayerStoreSqlTest {
 
     @Test
     void M14不能只认同名索引_游标完整列序与复合主键必须准确() throws Exception {
-        recreateFinalTable(sql -> sql.replace("KEY idx_final_save_due (status, next_attempt_at, player_id, owner_epoch)",
-                "KEY idx_final_save_due (player_id, next_attempt_at, status, owner_epoch)"));
+        recreateFinalTable(sql -> sql.replace("KEY idx_final_save_due (work_shard, status, next_attempt_at, player_id, owner_epoch)",
+                "KEY idx_final_save_due (status, next_attempt_at, player_id, owner_epoch)"));
         try (var connection = context.getBean(DataSource.class).getConnection()) {
             assertThatThrownBy(() -> PlayerSqlAuthorityAutoConfiguration.verifyFinalSaveSchema(connection))
                     .isInstanceOf(IllegalStateException.class);
@@ -843,38 +827,43 @@ class PlayerStoreSqlTest {
     }
 
     @Test
-    void 最终收据清理永不删除PENDING以及当前E的OPEN或APPLIED() {
+    void 最终收据清理永不删除PENDING以及当前E的OPEN或APPLIED_看过的再留一个周期() {
         long pending = finalSavePlayer(1930, "清理甲");
         registerFinal(pending);
-        long applied = finalSavePlayer(1931, "清理乙");
+        long applied = finalSavePlayer(1930 + 64, "清理乙");
         registerFinal(applied);
         store.completeFinalSave(applied, 1, TX_TIMEOUT);
-        long open = finalSavePlayer(1932, "清理丙");
-        CLOCK.addAndGet(100_000);
+        long open = finalSavePlayer(1930 + 128, "清理丙");
+        CLOCK.addAndGet(RETENTION_MS);
 
-        assertThat(store.cleanRetiredFinalSaves(CLOCK.get(), 32, TX_TIMEOUT)).isZero();
+        assertThat(store.cleanRetiredFinalSaves(WorkShard.shardOf(pending), CLOCK.get(), 32, TX_TIMEOUT)).isZero();
         assertThat(finalStatus(pending, 1)).isEqualTo("PENDING");
         assertThat(finalStatus(applied, 1)).isEqualTo("APPLIED");
         assertThat(finalStatus(open, 1)).isEqualTo("OPEN");
+        assertThat(jdbc().queryForList("SELECT next_attempt_at FROM player_final_save WHERE status <> 'PENDING'", Long.class))
+                .as("当前代的收据永远不删，不往后推就每轮都要重读").containsExactly(CLOCK.get() + RETENTION_MS, CLOCK.get() + RETENTION_MS);
         assertThat(store.loadState(pending)).isEqualTo(facing(0.1));
         assertThat(store.loadState(applied)).isEqualTo(facing(0.9));
     }
 
     @Test
-    void 旧OPEN和APPLIED只在新E成立后按总批次预算清理_清理后旧E重放被围栏拒绝() {
+    void 旧OPEN和APPLIED只在新E成立后按批清理_清理后旧E重放被围栏拒绝() {
         long oldOpen = finalSavePlayer(1933, "清理丁");
         CLOCK.addAndGet(PlayerStore.OWNER_LEASE.toMillis() + 1);
         assertThat(store.claimOwnership(oldOpen)).isEqualTo(new ClaimResult.Claimed(2));
         assertThat(store.loadForScene(oldOpen, 2, OTHER_SOURCE, TX_TIMEOUT)).isPresent();
-        long oldApplied = finalSavePlayer(1934, "清理戊");
+        long oldApplied = finalSavePlayer(1933 + 64, "清理戊");
         registerFinal(oldApplied);
         store.completeFinalSave(oldApplied, 1, TX_TIMEOUT);
         assertThat(store.claimOwnership(oldApplied)).isEqualTo(new ClaimResult.Claimed(2));
         assertThat(store.loadForScene(oldApplied, 2, OTHER_SOURCE, TX_TIMEOUT)).isPresent();
-        long cutoff = CLOCK.get() + 1;
+        long now = CLOCK.get() + RETENTION_MS;
 
-        assertThat(store.cleanRetiredFinalSaves(cutoff, 1, TX_TIMEOUT)).as("OPEN与APPLIED共用一份批次预算").isEqualTo(1);
-        assertThat(store.cleanRetiredFinalSaves(cutoff, 32, TX_TIMEOUT)).isEqualTo(1);
+        int removed = 0;
+        for (int round = 0; round < 4; round++) {
+            removed += store.cleanRetiredFinalSaves(WorkShard.shardOf(oldOpen), now, 1, TX_TIMEOUT);
+        }
+        assertThat(removed).as("新旧两代共四行，一轮看一行：看过的不是删掉就是往后推，四轮看完").isEqualTo(2);
         assertThat(jdbc().queryForObject("SELECT COUNT(*) FROM player_final_save WHERE owner_epoch = 1", Long.class)).isZero();
         assertThat(finalStatus(oldOpen, 2)).isEqualTo("OPEN");
         assertThat(finalStatus(oldApplied, 2)).isEqualTo("OPEN");
@@ -886,14 +875,16 @@ class PlayerStoreSqlTest {
     }
 
     @Test
-    void 最终收据清理保留期严格小于截止_不能清理刚达到边界的已应用收据() {
+    void 已应用收据从应用那一刻起留满保留期才清理_差一毫秒也不清() {
         long p = finalSavePlayer(1935, "清理己");
         registerFinal(p);
+        CLOCK.addAndGet(100);
         store.completeFinalSave(p, 1, TX_TIMEOUT);
         assertThat(store.claimOwnership(p)).isEqualTo(new ClaimResult.Claimed(2));
-        assertThat(store.cleanRetiredFinalSaves(CLOCK.get(), 32, TX_TIMEOUT)).isZero();
+        long due = CLOCK.get() + RETENTION_MS;
+        assertThat(store.cleanRetiredFinalSaves(WorkShard.shardOf(p), due - 1, 32, TX_TIMEOUT)).isZero();
         assertThat(finalStatus(p, 1)).isEqualTo("APPLIED");
-        assertThat(store.cleanRetiredFinalSaves(CLOCK.get() + 1, 32, TX_TIMEOUT)).isEqualTo(1);
+        assertThat(store.cleanRetiredFinalSaves(WorkShard.shardOf(p), due, 32, TX_TIMEOUT)).isEqualTo(1);
         assertThat(store.probeFinalSave(p, 1, TX_TIMEOUT).status()).isEqualTo(FinalSaveStatus.NOT_FOUND);
         assertThat(store.loadState(p)).isEqualTo(facing(0.9));
     }
@@ -991,6 +982,21 @@ class PlayerStoreSqlTest {
     }
 
     @Test
+    void 按区数角色_传几个区就一起数_行删了就不计() {
+        newPlayer(1091, "一区角色");
+        for (int zone : new int[]{7, 9}) {
+            PlayerRow row = freshRow(1092 + zone);
+            row.setZoneId(zone);
+            assertThat(store.createPlayerWithinCap(row, 5, List.of("区" + zone + "角色")).status()).isEqualTo(PlayerStore.CreateStatus.CREATED);
+        }
+        assertThat(store.countByZones(List.of(7))).isEqualTo(1);
+        assertThat(store.countByZones(List.of(1, 7, 11))).isEqualTo(2);
+        assertThat(store.countByZones(List.of(11))).isZero();
+        jdbc().update("DELETE FROM player WHERE player_id=1091");
+        assertThat(store.countByZones(List.of(1, 7, 11))).isEqualTo(1);
+    }
+
+    @Test
     void 从未写过玩法数据时读到默认实例() {
         long p = newPlayer(1101, "丁");
         assertThat(store.loadState(p)).isEqualTo(PlayerState.getDefaultInstance());
@@ -1077,6 +1083,31 @@ class PlayerStoreSqlTest {
         assertThat(store.renewOwnerLeases(List.of(new OwnerLease(a, 7))))
                 .as("epoch 不是当前值的续不上").containsExactly(new OwnerLease(a, 7));
         assertThat(store.claimOwnership(a)).as("续不上的那次没有动到真正持有者的租约").isEqualTo(new ClaimResult.Held(1));
+    }
+
+    @Test
+    void 续约有一批超时_不算失去归属_别的批照常续() {
+        List<OwnerLease> leases = new ArrayList<>();
+        for (int i = 0; i <= PlayerStore.RENEW_BATCH; i++) {
+            assertThat(store.createPlayerWithinCap(freshRow(4301 + i), 100, List.of("续约" + i)).status())
+                    .isEqualTo(PlayerStore.CreateStatus.CREATED);
+            store.claimOwnership(4301 + i);
+            leases.add(new OwnerLease(4301 + i, 1));
+        }
+        OwnerState before = owner(4301);
+        CLOCK.addAndGet(10_000);
+        AtomicLong nanos = new AtomicLong();
+        AtomicLong batches = new AtomicLong();
+        PlayerStore slow = timedStore(observed(method -> {
+            if (method.equals("renewOwnerLeases") && batches.incrementAndGet() == 1) {
+                nanos.addAndGet(Duration.ofSeconds(3).toNanos());
+            }
+        }), nanos);
+
+        assertThat(slow.renewOwnerLeases(leases)).as("库慢时没读到归属换了人，不能把人当成失去归属踢下线").isEmpty();
+        assertThat(owner(4301)).as("超时的那一批整笔回滚").isEqualTo(before);
+        assertThat(owner(4301 + PlayerStore.RENEW_BATCH)).as("后面那一批照常续")
+                .isEqualTo(new OwnerState(1, false, CLOCK.get() + PlayerStore.OWNER_LEASE.toMillis()));
     }
 
     // ================================================================ 交出（跨节点换图，归属协议第 6 步）
@@ -1857,7 +1888,7 @@ class PlayerStoreSqlTest {
         var item=com.game.player.store.state.BagItemState.newBuilder().setItemUuid(700).setConfigId(1).setStackSize(1).setUnknownFields(unknown).build();
         var receipt=com.game.player.store.state.AssetOpReceiptState.newBuilder().setSeq(1).setCorrelationId(999).setRequestDigest(com.google.protobuf.ByteString.copyFrom(new byte[32])).setSnapshotProto(item.toByteString()).build();
         var stream=com.game.player.store.state.AssetOpStreamLedgerState.newBuilder().setStream(3).setStreamEpoch(1).setMaxSeq(1).addReceipts(receipt);
-        for(int word=0;word<16;word++){stream.addSeenBits(word==0?1:0).addAppliedBits(word==0?1:0);}
+        for(int word=0;word<com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS;word++){stream.addSeenBits(word==0?1:0).addAppliedBits(word==0?1:0);}
         var state=PlayerState.newBuilder().setBag(com.game.player.store.state.BagState.newBuilder().addItems(item)).setPets(com.game.player.store.state.PetState.newBuilder().addPets(pet)).setAssetLedger(com.game.player.store.state.AssetOpLedgerState.newBuilder().addStreams(stream)).build();
         assertThat(store.saveStateAndRelease(save(p,1,1,20),state)).isTrue();
         // 新的仓储对象不读scene内存，直接从生产Mapper/SQL恢复完整未知字段及同一收据。
@@ -1883,7 +1914,7 @@ class PlayerStoreSqlTest {
         CountDownLatch release = new CountDownLatch(1);
         // 「实例 A」：在自己的事务里拿到账号锁后停住，再插第 5 个并提交。
         CompletableFuture<Void> first = CompletableFuture.runAsync(() -> tx.executeWithoutResult(status -> {
-            store.lockRoutes(List.of(3000L), List.of(1));
+            store.lockRoutes(List.of(3000L));
             assertThat(mapper.lockAccount(ACCOUNT)).isEqualTo(ACCOUNT);
             locked.countDown();
             await(release);
@@ -1906,7 +1937,7 @@ class PlayerStoreSqlTest {
         CompletableFuture<PlayerStore.CreateOutcome> second =
                 CompletableFuture.supplyAsync(() -> store.createPlayerWithinCap(sixth, 5, List.of("第六个")));
         Thread.sleep(300);
-        assertThat(second).as("B 在同一提交围栏内等待 A；H2使用更强的meta排他锁").isNotDone();
+        assertThat(second).as("B 等 A 手里的账号行锁").isNotDone();
 
         release.countDown();
         first.get(10, TimeUnit.SECONDS);
@@ -2520,6 +2551,73 @@ class PlayerStoreSqlTest {
         }
     }
 
+    // ================================================================ 审计发件箱：与存档同一事务
+
+    private static AuditOutboxEntry flow(long playerId, long txId) {
+        return new AuditOutboxEntry(AuditOutboxEntry.KIND_TRANSACTION, playerId, txId, new byte[] {1});
+    }
+
+    private List<Long> auditRecordIds() {
+        return jdbc().queryForList("SELECT record_id FROM player_audit_outbox ORDER BY created_ms, record_id", Long.class);
+    }
+
+    @Test
+    void 审计行随在线存盘一起提交_被围栏拒绝或整笔回滚时一行不留() {
+        long p = newPlayer(2101, "出箱甲");
+        store.claimOwnership(p);
+        assertThat(store.saveStateHeld(save(p, 1, 2, 10), facing(0.5), List.of(flow(p, 11), flow(p, 12)))).isTrue();
+        assertThat(auditRecordIds()).containsExactly(11L, 12L);
+        assertThat(jdbc().queryForObject("SELECT created_ms FROM player_audit_outbox WHERE record_id = 11", Long.class))
+                .isEqualTo(CLOCK.get());
+
+        assertThat(store.saveStateHeld(save(p, 9, 2, 20), facing(0.6), List.of(flow(p, 13)))).as("旧代").isFalse();
+        tx.executeWithoutResult(status -> {
+            assertThat(store.saveStateHeld(save(p, 1, 2, 30), facing(0.7), List.of(flow(p, 14)))).isTrue();
+            status.setRollbackOnly();
+        });
+        assertThat(auditRecordIds()).containsExactly(11L, 12L);
+        assertThat(store.loadState(p)).isEqualTo(facing(0.5));
+    }
+
+    @Test
+    void 最终登记带的审计行只写一次_重放认回原登记不再写() {
+        long p = finalSavePlayer(2102, "出箱乙");
+        List<AuditOutboxEntry> audit = List.of(flow(p, 21),
+                new AuditOutboxEntry(AuditOutboxEntry.KIND_SNAPSHOT, p, 22, new byte[] {2}));
+        for (int i = 0; i < 2; i++) {
+            assertThat(store.registerFinalSave(save(p, 1, 2, 42.5), facing(0.9).toByteArray(), audit, FINAL_SOURCE, TX_TIMEOUT)
+                    .status()).isEqualTo(FinalSaveStatus.ACCEPTED);
+            CLOCK.addAndGet(1_000);
+        }
+        assertThat(auditRecordIds()).containsExactly(21L, 22L);
+    }
+
+    @Test
+    void 交出提交才写审计行_没交出的一行不写() {
+        long p = newPlayer(2103, "出箱丙");
+        store.claimOwnership(p);
+        long lease = CLOCK.get() + PlayerStore.OWNER_LEASE.toMillis();
+        assertThat(store.handOffOwnership(save(p, 1, 5, 77.5), facing(3), List.of(flow(p, 31)), lease,
+                CLOCK.get() + MARGIN_MS, TX_TIMEOUT, HandOffMode.HOLD)).isEqualTo(new HandOffResult.HandedOff(2));
+        assertThat(store.handOffOwnership(save(p, 1, 5, 80), facing(4), List.of(flow(p, 32)), lease,
+                CLOCK.get() + MARGIN_MS, TX_TIMEOUT, HandOffMode.HOLD)).isInstanceOf(HandOffResult.Fenced.class);
+        assertThat(auditRecordIds()).containsExactly(31L);
+    }
+
+    @Test
+    void 发件箱里还有谁的行_按片与种类各查各的_到上限就停() {
+        long p = newPlayer(2104, "出箱丁");
+        store.claimOwnership(p);
+        assertThat(store.saveStateHeld(save(p, 1, 2, 10), facing(0.5), List.of(flow(p, 41), flow(p, 42)))).isTrue();
+        int shard = AuditOutboxEntry.shardOf(p);
+
+        assertThat(mapper.selectAuditOutboxPlayers(shard, AuditOutboxEntry.KIND_TRANSACTION, 100)).containsExactly(p, p);
+        assertThat(mapper.selectAuditOutboxPlayers(shard, AuditOutboxEntry.KIND_TRANSACTION, 1)).containsExactly(p);
+        assertThat(mapper.selectAuditOutboxPlayers(shard, AuditOutboxEntry.KIND_SNAPSHOT, 100)).isEmpty();
+        assertThat(mapper.selectAuditOutboxPlayers((shard + 1) % InboxShards.SHARD_COUNT, AuditOutboxEntry.KIND_TRANSACTION, 100))
+                .isEmpty();
+    }
+
     /** 与生产相同的装配要素：建表脚本、Mapper、列名下划线转驼峰、Spring 事务（@Transactional 经代理生效）。 */
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement
@@ -2542,7 +2640,7 @@ class PlayerStoreSqlTest {
             if(MYSQL_URL!=null){
                 fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(MYSQL_URL,
                         System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                        "game_player",!REQUIRE_TIDB,java.util.List.of(1,2,3,7,9,11)),(connection,principal)->{
+                        "game_player",!REQUIRE_TIDB),(connection,principal)->{
                     new ResourceDatabasePopulator(new ClassPathResource("db/game-player-schema.sql"),
                             new ClassPathResource("db/role-pending-fence-fixture.sql")).populate(connection);
                 });
@@ -2563,7 +2661,7 @@ class PlayerStoreSqlTest {
                     new ClassPathResource("db/role-pending-fence-fixture.sql")).execute(h2);
             try(var connection=h2.getConnection();var statement=connection.createStatement();var identity=statement.executeQuery("SELECT CURRENT_USER()")){
                 if(!identity.next())throw new java.sql.SQLException("H2 schema主体缺失");
-                com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),java.util.List.of(1,2,3,7,9,11),identity.getString(1));
+                com.game.common.player.RouteAuthorityInitializer.initialize(connection,UUID.randomUUID().toString(),identity.getString(1));
             }
             h2Authority=new PlayerTradeStoreTest.H2Authority(h2);
             return h2Authority.normalSource();

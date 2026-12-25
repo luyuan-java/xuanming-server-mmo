@@ -34,19 +34,9 @@ public class PlayerSqlAuthorityAutoConfiguration {
                 StrongTiDbConnectionPolicy.verify(connection, require);
                 verifyFinalSaveSchema(connection);
                 verifyTradeSchema(connection);
-                verifyRouteSchema(connection);
+                com.game.common.player.PlayerRouteAuthority.verifySchema(connection);
             }
         };
-    }
-    static void verifyRouteSchema(java.sql.Connection connection)throws java.sql.SQLException{
-        com.game.common.player.PlayerRouteAuthority.verifySchema(connection);
-        for(String sql:java.util.List.of("SELECT id,generation,writable,fence_shards,writer_epoch,catalog_revision,freeze_run_id FROM route_meta WHERE 1=0","SELECT zone_id,shard,run_id,revision FROM zone_merge_fence WHERE 1=0")){
-            try(var statement=connection.prepareStatement(sql);var rows=statement.executeQuery()){
-                var metadata=rows.getMetaData();for(int i=1;i<=metadata.getColumnCount();i++)if(metadata.isNullable(i)!=java.sql.ResultSetMetaData.columnNoNulls)throw new IllegalStateException("SQL路由围栏列不能可空");
-            }
-        }
-        // 读取小聚合，不从player补任何围栏；无效home/缺片/未知run拒启动。
-        try(var statement=connection.prepareStatement("SELECT p.zone_id FROM (SELECT DISTINCT zone_id FROM player) p LEFT JOIN zone_merge_fence f ON f.zone_id=p.zone_id GROUP BY p.zone_id HAVING p.zone_id=0 OR COUNT(f.shard)<>64 OR MIN(f.shard)<>0 OR MAX(f.shard)<>63 OR MIN(f.revision)<=0 LIMIT 1")){statement.setQueryTimeout(3);try(var rows=statement.executeQuery()){if(rows.next())throw new IllegalStateException("真实player归属区缺少完整SQL围栏原件");}}
     }
 
     /** M15不能仅依赖CREATE IF NOT EXISTS，旧库必须显式迁移后才能启写者。 */
@@ -162,7 +152,7 @@ public class PlayerSqlAuthorityAutoConfiguration {
     /** Mapper自动配置被game-data排除也必须执行；缺表或旧结构不能静默回退。 */
     static void verifyFinalSaveSchema(java.sql.Connection connection) throws java.sql.SQLException {
         try (var statement=connection.prepareStatement("""
-                SELECT player_id,owner_epoch,save_seq,protocol_version,source_instance,status,
+                SELECT player_id,owner_epoch,work_shard,save_seq,protocol_version,source_instance,status,
                        level,scene_config_id,pos_x,pos_y,pos_z,appearance_id,afk_pass_expires_at,afk_pass_last_req_id,
                        data,payload_digest,created_at,next_attempt_at,attempt_count,last_error_code,applied_at,admission_proto
                   FROM player_final_save WHERE 1=0
@@ -228,7 +218,6 @@ public class PlayerSqlAuthorityAutoConfiguration {
             throw new IllegalStateException("player_final_save必须以player_id/owner_epoch唯一锁定一代终态，请执行M14迁移");
         }
         var dueIndex=new java.util.TreeMap<Short,String>();
-        var retiredIndex=new java.util.TreeMap<Short,String>();
         try(var indexes=metadata.getIndexInfo(connection.getCatalog(),schema,table,false,false)) {
             while(indexes.next()) {
                 String name=indexes.getString("INDEX_NAME");
@@ -240,20 +229,12 @@ public class PlayerSqlAuthorityAutoConfiguration {
                         throw new IllegalStateException("player_final_save补偿索引元数据不兼容，请执行M14迁移");
                     }
                 }
-                if(name!=null && name.equalsIgnoreCase("idx_final_save_retired")) {
-                    short ordinal=indexes.getShort("ORDINAL_POSITION");
-                    String column=indexes.getString("COLUMN_NAME");
-                    if(ordinal<=0 || column==null || !indexes.getBoolean("NON_UNIQUE")
-                            || retiredIndex.put(ordinal,column.toLowerCase(java.util.Locale.ROOT))!=null)
-                        throw new IllegalStateException("player_final_save清理索引元数据不兼容，请执行M14迁移");
-                }
             }
         }
-        if(!java.util.List.copyOf(dueIndex.values()).equals(java.util.List.of("status","next_attempt_at","player_id","owner_epoch"))) {
-            throw new IllegalStateException("player_final_save补偿索引必须按status/next_attempt_at/player_id/owner_epoch排序，请执行M14迁移");
+        if(!java.util.List.copyOf(dueIndex.values()).equals(java.util.List.of("work_shard","status","next_attempt_at","player_id","owner_epoch"))) {
+            throw new IllegalStateException("player_final_save index idx_final_save_due must be (work_shard, status, next_attempt_at, player_id, owner_epoch):"
+                    + " recreate the player tables with fresh-schema");
         }
-        if(!java.util.List.copyOf(retiredIndex.values()).equals(java.util.List.of("status","created_at","player_id","owner_epoch")))
-            throw new IllegalStateException("player_final_save清理索引列序不兼容，请执行M14迁移");
     }
 
     private record FinalSaveColumn(int type,long size,int nullability) { }

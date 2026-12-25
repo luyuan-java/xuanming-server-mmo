@@ -6,8 +6,8 @@ spring:
     init:
       mode: never
   datasource:
-    # 库名遵守全仓 namespace 规则；仅覆盖主机/端口，不自动创建库或导入示例数据。
-    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?useSSL=false&characterEncoding=utf8&connectTimeout=3000&socketTimeout=6000&useAffectedRows=true"
+    # 库名遵守全仓 namespace 规则；仅覆盖主机/端口，不自动创建库或导入示例数据。锁等待 5 秒由连接池的初始化语句设（MallDatabaseConfiguration）。
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&characterEncoding=utf8&connectTimeout=3000&socketTimeout=6000&useAffectedRows=true"
     username: ${GAME_MYSQL_USER:root}
     password: ${GAME_MYSQL_PASSWORD:}
 server:
@@ -27,7 +27,10 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
 
 game:
   run-mode: ${GAME_RUN_MODE:prod}
@@ -38,6 +41,8 @@ game:
     delivery-secret: ${GAME_MALL_DELIVERY_SECRET:}
     admin-secret: ${GAME_MALL_ADMIN_SECRET:}
     admin-subject: ${GAME_MALL_ADMIN_SUBJECT:mall-admin}
+    # 只给本机开发用：打开后不带双人复核批准记录的管理写命令也接受（每次打 ERROR 并计数）；prod 下打开就拒启。
+    admin-allow-unapproved: ${GAME_MALL_ADMIN_ALLOW_UNAPPROVED:false}
     payment-subject: ${GAME_MALL_PAYMENT_SUBJECT:payment-adapter}
     max-unpaid-orders: ${GAME_MALL_MAX_UNPAID_ORDERS:5}
     mock-payment-enabled: ${GAME_MALL_MOCK_PAYMENT_ENABLED:false}

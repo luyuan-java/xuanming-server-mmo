@@ -10,7 +10,7 @@
     </parent>
     <artifactId>game-audit</artifactId>
     <name>game-audit</name>
-    <description>资产审计管线的共享件：Java 自有的流水 / 快照消息格式（game.audit）、Kafka topic 规格与启动期核对。生产方 game-scene，消费方 game-data</description>
+    <description>资产审计管线的共享件：Java 自有的流水 / 快照消息格式（game.audit）、Kafka topic 规格与启动期核对、消费组积压探针。game-scene 把记录随存档写进审计发件箱，生产与消费都在 game-data</description>
 
     <dependencies>
         <!-- 部署命名空间：KafkaNames / GameNamespace（topic 基名的前缀 <ns>-）。仓库内部模块，不是新三方库 -->
@@ -35,6 +35,16 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot</artifactId>
+        </dependency>
+        <!-- 消费组积压探针（lag 包）的指标；用它的进程本来就带 -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>

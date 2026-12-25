@@ -65,7 +65,7 @@ final class BundleAnalyzer {
             persistence = releasedPersistence(stateFound, savedEpoch, ownerEpoch, state);
         } else if (player.ownerLeaseUntil() == LocalPlayerImporter.IMPORT_HOLD_LEASE) {
             ownership = IMPORT_HOLD;
-            online = "本地导入中断留下的占位（epoch " + player.ownerEpoch() + "）：登录会一直回 2005，带 --replace 重跑导入即可";
+            online = "本地导入中断留下的占位（epoch " + player.ownerEpoch() + "）：这个角色一直进不了游戏，带 --replace 重跑导入即可";
             persistence = "导入占位：库里是导入第一段写下的数据，还没有发布";
             warnings.add("这是本地导入中断的痕迹，不是线上状态");
         } else {

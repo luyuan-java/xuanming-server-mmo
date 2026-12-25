@@ -1,0 +1,115 @@
+# 生产环境的样例：复制到仓库外改成真值，再交给 game-ops deploy … --values <文件>。口令不写在这里，只在 Secret 里。
+# 没列出来的项用 deploy/helm/game-lib/templates/_services.tpl 与各服务 application.yaml 的缺省。
+
+# 部署命名空间：库名、Redis 键前缀、Kafka 名前缀。上线后不能改
+gameNamespace: game
+runMode: prod
+
+# 外接依赖。TiDB：至少三台 TiKV、跨故障域；Redis：一个高可用地址，开 AOF、noeviction；Kafka：至少三个 broker
+tidb: {host: tidb.example.internal, port: 4000, sslMode: VERIFY_IDENTITY}
+redis: {address: "rediss://redis.example.internal:6379"}
+kafka: {bootstrapServers: "kafka-0.example.internal:9092,kafka-1.example.internal:9092,kafka-2.example.internal:9092"}
+
+# 每个工作负载预备多少个数据库账号 = 副本数的上限。只能加，不能减
+writerSlots: 8
+# 这套 TiDB 的身份（每套随机生成一次：openssl rand -hex 32）与锁行为鉴定报告的 SHA-256。全 0 会被拒绝
+physicalAuthoritySha256: "0000000000000000000000000000000000000000000000000000000000000000"
+lockQualificationSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+
+startupSeconds: 180
+priorityClassName: ""
+# 日志、指标与链路装在这里（deploy/observability）：放行它来抓指标，并把 span 发给本节点的采集器
+monitoringNamespace: observability
+serviceDefaults:
+  env: {OTEL_EXPORTER_OTLP_ENDPOINT: "http://log-collector.observability:4318"}
+
+# 玩家怎么连 gate 与 battle：每个副本一个负载均衡，域名里带序号
+clientAccess:
+  mode: loadBalancer
+  # 装了 external-dns 就打开这一行，域名自动指到各个负载均衡；没装就得手工加解析
+  # annotations: {external-dns.alpha.kubernetes.io/hostname: "{host}"}
+  # 小游戏平台只给 WebSocket；填了它，gate / battle 要改用 IPv4 地址登记，见 docs/porting/ops-release-spec.md §5.5
+  webSocketBaseUrl: ""
+
+services:
+  game-login:
+    env:
+      GAME_LOGIN_MODE: prod
+      GAME_LOGIN_CONTENT_GUARD_ENABLED: "true"
+      # 防沉迷：没开生产模式拒绝启动
+      GAME_LOGIN_COMPLIANCE_ANTI_ADDICTION_ENABLED: "true"
+      # 角色交易，过审前保持关
+      GAME_PLAYER_TRADE_ENABLED: "false"
+  game-gateway:
+    ingress: {host: api.example.com, className: nginx, tlsSecret: api-example-com-tls}
+    env:
+      GAME_GATEWAY_QUEUE_ENABLED: "true"
+      GAME_GATEWAY_RATE_LIMIT_ENABLED: "true"
+      # 入口代理的网段；不写的话全部玩家共用一个限流额度
+      GAME_GATEWAY_RATELIMIT_TRUSTEDPROXIES: 10.0.0.0/8
+  game-content-guard:
+    # 词库在 Redis 里，首次安装时要先发布一份，否则它一直不就绪（docs/ops/kubernetes.md）
+    env: {GAME_CONTENT_GUARD_REQUIRE_LEXICON: "true"}
+  game-chat:
+    env: {GAME_CHAT_CONTENT_GUARD_ENABLED: "true"}
+  game-guild:
+    env: {GLOBAL_MATCH_ENABLED: "true", GAME_GUILD_CONTENT_GUARD_ENABLED: "true"}
+  game-match:
+    env: {GLOBAL_MATCH_ENABLED: "true", GAME_MATCH_CONTENT_GUARD_ENABLED: "true"}
+  game-trade:
+    env:
+      GAME_TRADE_CONTENT_GUARD_ENABLED: "true"
+      GAME_TRADE_COMMERCE_ENABLED: "true"
+      GAME_TRADE_MALL_ENABLED: "true"
+      # 人民币寄售，过审前保持关
+      GAME_TRADE_RMB_ENABLED: "false"
+  game-battle:
+    replicas: 3
+    # 比副本多备一个地址：加副本时它的负载均衡和域名已经是通的
+    clientAddresses: 4
+    clientHost: "battle-{ordinal}.example.com"
+    env: {GLOBAL_MATCH_ENABLED: "true"}
+  game-gate:
+    clientHost: "gate-{zone}-{ordinal}.example.com"
+  game-scene:
+    env:
+      GLOBAL_MATCH_ENABLED: "true"
+      GAME_SCENE_CONTENT_GUARD_ENABLED: "true"
+  game-data:
+    # 回档、改档这些运维操作的总开关
+    env: {GAME_DATA_OPS_ENABLED: "true"}
+  # 运营后台只在集群里，从外面怎么进见 docs/ops/kubernetes.md
+  game-gm-admin:
+    env:
+      # 管理员登录：接一个 OIDC 身份提供方，生产不配就拒绝启动
+      GAME_GM_OIDC_ISSUER: https://sso.example.com
+      GAME_GM_OIDC_AUDIENCE: game-gm-admin
+      GAME_GM_OIDC_JWKSURL: https://sso.example.com/.well-known/jwks.json
+      # 那边的分组 → 后台的角色：gm_operator 发起，gm_approver 批准（要两个人），gm_auditor 只读
+      GAME_GM_OIDC_ROLEMAPPING: '{"ops":"gm_operator","ops-lead":"gm_approver","audit":"gm_auditor"}'
+      # 这几项缺省关着，要哪项开哪项：发邮件、审核战斗剧本与作废滞留的对局（后者还要给 game-match 写环境名）、代办注销与重置实名、删榜单成绩
+      # GAME_GM_MAILENABLED: "true"
+      # GAME_GM_MATCHOPSENABLED: "true"
+      # GAME_GM_OPS_ACCOUNTENABLED: "true"
+      # GAME_GM_OPS_RANKENABLED: "true"
+  # 支付各渠道（GAME_PAYMENT_WECHATPAY_ENABLED 等）缺省全关：拿到版号、逐个渠道验收之后才开
+  game-payment:
+    ingress: {host: pay.example.com, className: nginx, tlsSecret: pay-example-com-tls}
+    env:
+      GAME_PAYMENT_NOTIFY_BASE_URL: https://pay.example.com
+
+# 试新版本时与稳定版并排跑的副本，只接灰度区玩家的请求（docs/ops/kubernetes.md 第 5 节）。写在这里不会自己起，跑 deploy canary-up 才起。
+# 每个缺省 1 个副本，其余配置沿用上面的；一般全列上，新版本的 gate 才不会调到旧版本
+canary:
+  game-login: {}
+  game-friend: {}
+  game-chat: {}
+  game-team: {}
+  game-guild: {}
+  game-trade: {}
+  game-mail: {}
+  game-rank: {}
+  game-match: {}
+  game-payment: {}
+  # 客户端地址要自己写一套，不能与稳定版的战斗服相同
+  game-battle: {clientHost: "battle-canary-{ordinal}.example.com"}

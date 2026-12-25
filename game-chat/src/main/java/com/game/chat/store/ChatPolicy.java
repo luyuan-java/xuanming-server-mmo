@@ -14,8 +14,10 @@ public final class ChatPolicy {
     private final byte[] original;
 
     public ChatPolicy(ChatProperties rules) {
-        var text = new StringBuilder("chat-sql-v2\n")
+        // v3：世界频道的分段数与原件保留天数也固定下来，两边不一致时旧消息读不到、或者还看得见就被删掉
+        var text = new StringBuilder("chat-sql-v3\n")
                 .append(ChatProperties.MAX_PULL_MESSAGES).append('\n')
+                .append(ChatProperties.WORLD_STREAM_SHARDS).append('\n').append(ChatProperties.ORIGINAL_RETENTION_DAYS).append('\n')
                 .append(rules.maxContentBytes()).append('\n').append(rules.rateLimitPerSecond()).append('\n')
                 .append(rules.historyMaxEntries()).append('\n').append(rules.historyTtl().toSeconds()).append('\n')
                 .append(rules.historyDefaultLimit()).append('\n').append(rules.historyMaxLimit()).append('\n')

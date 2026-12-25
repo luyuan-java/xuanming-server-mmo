@@ -15,7 +15,10 @@ CREATE TABLE IF NOT EXISTS gm_command (
     attempt BIGINT NOT NULL DEFAULT 0,
     created_ms BIGINT NOT NULL,
     updated_ms BIGINT NOT NULL,
-    CONSTRAINT uq_gm_command_request UNIQUE (operator_name, client_request_id)
+    CONSTRAINT uq_gm_command_request UNIQUE (operator_name, client_request_id),
+    INDEX idx_gm_command_created (command_type, created_ms, id),
+    INDEX idx_gm_command_status (command_type, status, created_ms, id),
+    INDEX idx_gm_command_player (player_id, command_type, created_ms, id)
 );
 
 CREATE TABLE IF NOT EXISTS gm_command_audit (

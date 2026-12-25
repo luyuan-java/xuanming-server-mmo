@@ -8,8 +8,6 @@ import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPresenceDirectory.StrictLookup;
 import com.game.discovery.presence.PlayerPushes;
 import com.game.discovery.proto.PlayerPresence;
-import com.game.friend.cache.FriendCache;
-import com.game.friend.cache.InMemoryCacheRedis;
 import com.game.friend.metrics.FriendMetrics;
 import com.game.common.player.PlayerProfiles.Profile;
 import com.game.friend.quota.FriendRequestQuota;
@@ -17,9 +15,11 @@ import com.game.friend.store.FriendStore;
 import com.game.friend.store.FriendStoreException;
 import com.game.common.deadline.Deadline;
 import com.game.proto.MessageContent;
+import com.game.proto.SyncDomain;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.friend.AcceptFriendRequest;
 import com.game.proto.friend.AddFriendRequest;
+import com.game.proto.friend.BatchCheckSocialRelationsRequest;
 import com.game.proto.friend.BlockRequest;
 import com.game.proto.friend.FriendEntry;
 import com.game.proto.friend.FriendEventReason;
@@ -54,7 +54,7 @@ class FriendServiceTest {
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final FriendMetrics metrics = new FriendMetrics(registry);
     private final StubStore store = new StubStore();
-    private final InMemoryCacheRedis cacheRedis = new InMemoryCacheRedis();
+    /** 提交之后的副作用，按发生顺序：{@code digest:<玩家>:<域号>} 与 {@code push:<玩家>}。 */
     private final List<String> events = new CopyOnWriteArrayList<>();
     private final AtomicInteger quotaCount = new AtomicInteger();
     private final Map<Long, PlayerPresence> online = new HashMap<>();
@@ -66,10 +66,9 @@ class FriendServiceTest {
     private int quotaLimit = 10;
 
     private FriendService service() {
-        FriendCache cache = new FriendCache(new RecordingRedis(), REDIS_KEYS, Duration.ofMinutes(30), metrics);
         FriendRequestQuota quota = new FriendRequestQuota(
                 (key, timeout) -> CompletableFuture.completedFuture((long) quotaCount.incrementAndGet()), REDIS_KEYS, quotaLimit, metrics);
-        return new FriendService(store, cache, REDIS_KEYS, quota, (ids, deadline) -> {
+        return new FriendService(store, quota, (ids, deadline) -> {
             Map<Long, Profile> out = new HashMap<>();
             ids.forEach(id -> {
                 if (profiles.containsKey(id)) {
@@ -86,36 +85,12 @@ class FriendServiceTest {
                 }
             });
             return CompletableFuture.completedFuture(new StrictLookup(found, ids.size() - found.size() - onlineErrors, onlineErrors));
-        }, (to, content) -> {
+        }, (ids, domains) -> events.add("digest:" + ids + ":" + domains.stream().map(SyncDomain::getNumber).toList()), (to, content) -> {
             events.add("push:" + to);
             pushedTo.add(to);
             pushed.add(content);
             return CompletableFuture.completedFuture(PlayerPushes.Outcome.SENT);
         }, metrics, 1000, Duration.ofMillis(1500), () -> 123_456L, NOTIFY_ID);
-    }
-
-    /** 记录失效顺序的缓存 Redis（验证「失效完成之后才推送」）。 */
-    private final class RecordingRedis implements FriendCache.CacheRedis {
-        @Override
-        public java.util.concurrent.CompletionStage<String> get(String key) {
-            return cacheRedis.get(key);
-        }
-
-        @Override
-        public java.util.concurrent.CompletionStage<String> generation(String g, String candidate, long t) {
-            return cacheRedis.generation(g, candidate, t);
-        }
-
-        @Override
-        public java.util.concurrent.CompletionStage<Boolean> fill(String g, String d, String e, String p, long t) {
-            return cacheRedis.fill(g, d, e, p, t);
-        }
-
-        @Override
-        public java.util.concurrent.CompletionStage<Void> invalidate(String g, String d, String n, long t) {
-            events.add("invalidate:" + d);
-            return cacheRedis.invalidate(g, d, n, t);
-        }
     }
 
     private static Deadline deadline() {
@@ -147,10 +122,10 @@ class FriendServiceTest {
     }
 
     @Test
-    void 发申请成功_只失效对方收件箱_失效之后才推送_推送内容() throws Exception {
+    void 发申请成功_递增对方的申请域_再推送_推送内容() throws Exception {
         FriendService s = service();
         assertThat(s.addFriend(SESSION, add(200), deadline()).hasErrorMessage()).isFalse();
-        assertThat(events).containsExactly("invalidate:" + REDIS_KEYS.friendPending(200), "push:200");
+        assertThat(events).containsExactly("digest:[200]:[2]", "push:200");
         MessageContent content = pushed.get(0);
         assertThat(content.getMessageId()).isEqualTo(NOTIFY_ID);
         assertThat(content.getId()).isZero();
@@ -174,7 +149,7 @@ class FriendServiceTest {
             store.add = result;
             assertThat(s.addFriend(SESSION, add(200), deadline()).getErrorMessage().getId()).as(result.name()).isEqualTo(code);
         });
-        assertThat(events).isEmpty(); // 被拒不失效、不推送
+        assertThat(events).isEmpty(); // 被拒不递增摘要、不推送
     }
 
     @Test
@@ -193,7 +168,7 @@ class FriendServiceTest {
     // ================================================================ AcceptFriend / Reject / Remove
 
     @Test
-    void 同意_入口校验_拒绝码映射_成功失效四个键再推给原申请人() throws Exception {
+    void 同意_入口校验_拒绝码映射_成功递增双方的好友与申请域再推给原申请人() throws Exception {
         FriendService s = service();
         assertThat(s.acceptFriend(SESSION, AcceptFriendRequest.getDefaultInstance(), deadline()).getErrorMessage())
                 .isEqualTo(tip(1005, "request_id required"));
@@ -210,14 +185,13 @@ class FriendServiceTest {
         store.accept = FriendStore.AcceptResult.OK;
         assertThat(s.acceptFriend(SESSION, accept(200), deadline()).hasErrorMessage()).isFalse();
         assertThat(store.calls).last().isEqualTo("accept:123->100");
-        assertThat(events).containsExactly("invalidate:" + REDIS_KEYS.friendList(200), "invalidate:" + REDIS_KEYS.friendList(ME),
-                "invalidate:" + REDIS_KEYS.friendPending(ME), "invalidate:" + REDIS_KEYS.friendPending(200), "push:200");
+        assertThat(events).containsExactly("digest:[100, 200]:[1, 2]", "push:200");
         assertThat(FriendEventS2C.parseFrom(pushed.get(0).getSerializedMessage()).getReason())
                 .isEqualTo(FriendEventReason.FRIEND_EVENT_REASON_REQUEST_ACCEPTED);
     }
 
     @Test
-    void 拒绝_无申请15005不失效_成功只失效自己收件箱不推送() {
+    void 拒绝_无申请15005_成功只递增自己的申请域_不推送() {
         FriendService s = service();
         store.changed = false;
         assertThat(s.rejectFriend(SESSION, reject(ME), deadline()).hasErrorMessage()).isFalse();
@@ -228,11 +202,11 @@ class FriendServiceTest {
         assertThat(events).isEmpty();
         store.reject = FriendStore.RejectResult.OK;
         assertThat(s.rejectFriend(SESSION, reject(200), deadline()).hasErrorMessage()).isFalse();
-        assertThat(events).containsExactly("invalidate:" + REDIS_KEYS.friendPending(ME));
+        assertThat(events).containsExactly("digest:[100]:[2]");
     }
 
     @Test
-    void 删除_删自己不做IO_不是好友成功且不失效_删到才失效双方列表() {
+    void 删除_删自己不做IO_不是好友成功且不递增_真删到才递增双方的好友域() {
         FriendService s = service();
         assertThat(s.removeFriend(SESSION, RemoveFriendRequest.getDefaultInstance(), deadline()).getErrorMessage().getId())
                 .isEqualTo(1005);
@@ -243,30 +217,38 @@ class FriendServiceTest {
         assertThat(events).isEmpty();
         store.remove = FriendStore.RemoveResult.REMOVED;
         assertThat(s.removeFriend(SESSION, remove(200), deadline()).hasErrorMessage()).isFalse();
-        assertThat(events).containsExactly("invalidate:" + REDIS_KEYS.friendList(ME), "invalidate:" + REDIS_KEYS.friendList(200));
+        assertThat(events).containsExactly("digest:[100, 200]:[1]");
     }
 
     // ================================================================ Block / Unblock
 
     @Test
-    void 拉黑_目标非法1005_满15008_成功失效四个键不推送_解除不失效() {
+    void 拉黑_目标非法1005_满15008_本人恒递增三个域_对方只按实际效果_不推送_解除只递增黑名单域() {
         FriendService s = service();
         assertThat(s.block(SESSION, BlockRequest.newBuilder().setTargetPlayerId(ME).build(), deadline()).getErrorMessage())
                 .isEqualTo(tip(1005, "target_player_id invalid"));
-        store.block = FriendStore.BlockResult.BLOCK_LIST_FULL;
+        store.block = new FriendStore.BlockOutcome(FriendStore.BlockResult.BLOCK_LIST_FULL, false, false);
         assertThat(s.block(SESSION, BlockRequest.newBuilder().setTargetPlayerId(200).build(), deadline()).getErrorMessage())
                 .isEqualTo(tip(15008, "block list full"));
-        store.block = FriendStore.BlockResult.OK;
-        assertThat(s.block(SESSION, BlockRequest.newBuilder().setTargetPlayerId(200).build(), deadline()).hasErrorMessage())
-                .isFalse();
-        assertThat(events).containsExactly("invalidate:" + REDIS_KEYS.friendList(ME), "invalidate:" + REDIS_KEYS.friendList(200),
-                "invalidate:" + REDIS_KEYS.friendPending(ME), "invalidate:" + REDIS_KEYS.friendPending(200));
-        events.clear();
+        assertThat(events).isEmpty();
+        Map<FriendStore.BlockOutcome, List<String>> effects = Map.of(
+                new FriendStore.BlockOutcome(FriendStore.BlockResult.OK, false, false), List.of("digest:[100]:[3, 1, 2]"),
+                new FriendStore.BlockOutcome(FriendStore.BlockResult.OK, true, false), List.of("digest:[100]:[3, 1, 2]", "digest:[200]:[1]"),
+                new FriendStore.BlockOutcome(FriendStore.BlockResult.OK, false, true), List.of("digest:[100]:[3, 1, 2]", "digest:[200]:[2]"),
+                new FriendStore.BlockOutcome(FriendStore.BlockResult.OK, true, true), List.of("digest:[100]:[3, 1, 2]", "digest:[200]:[1, 2]"));
+        effects.forEach((outcome, expected) -> {
+            store.block = outcome;
+            assertThat(s.block(SESSION, BlockRequest.newBuilder().setTargetPlayerId(200).build(), deadline()).hasErrorMessage())
+                    .isFalse();
+            assertThat(events).as(outcome.toString()).isEqualTo(expected);
+            events.clear();
+        });
         assertThat(s.unblock(SESSION, UnblockRequest.newBuilder().setTargetPlayerId(0).build(), deadline()).getErrorMessage())
                 .isEqualTo(tip(1005, "target_player_id invalid"));
+        assertThat(events).isEmpty();
         assertThat(s.unblock(SESSION, UnblockRequest.newBuilder().setTargetPlayerId(200).build(), deadline()).hasErrorMessage())
                 .isFalse();
-        assertThat(events).isEmpty();
+        assertThat(events).containsExactly("digest:[100]:[3]");
     }
 
     // ================================================================ 读
@@ -297,7 +279,6 @@ class FriendServiceTest {
         assertThat(onlineCalls).isZero();
 
         store.friends = List.of(new FriendStore.FriendEdge(200, 10), new FriendStore.FriendEdge(300, 20));
-        cacheRedis.values.clear();
         online.put(200L, PlayerPresence.newBuilder().setPlayerId(200).build());
         onlineErrors = 1;
         var response = s.getFriendList(SESSION, GetFriendListRequest.getDefaultInstance(), deadline());
@@ -325,7 +306,7 @@ class FriendServiceTest {
     }
 
     @Test
-    void 重复申请与重复终结不重复推送或失效_仍回原申请ID() {
+    void 重复申请与重复终结不重复推送或递增摘要_仍回原申请ID() {
         FriendService service = service();
         store.created = false;
         var replay = service.addFriend(SESSION, add(200), deadline());
@@ -351,18 +332,43 @@ class FriendServiceTest {
     }
 
     @Test
-    void 旧缓存不能作为好友关系与申请权威返回_SQL失败就拒绝() {
-        cacheRedis.values.put(REDIS_KEYS.friendList(ME), "[{\"friend_player_id\":200,\"since_ms\":1}]");
-        cacheRedis.values.put(REDIS_KEYS.friendPending(ME), "[{\"from_player_id\":200,\"to_player_id\":100,\"request_time_ms\":1,\"status\":1}]");
+    void 列表读库失败就拒绝() {
         FriendService service = service();
-        assertThat(service.getFriendList(SESSION, GetFriendListRequest.getDefaultInstance(), deadline()).getFriendsList()).isEmpty();
-        assertThat(service.getPendingRequests(SESSION, GetPendingRequestsRequest.getDefaultInstance(), deadline()).getRequestsList()).isEmpty();
         store.fail = true;
         assertThat(service.getFriendList(SESSION, GetFriendListRequest.getDefaultInstance(), deadline()).getErrorMessage().getId()).isEqualTo(1003);
         assertThat(service.getPendingRequests(SESSION, GetPendingRequestsRequest.getDefaultInstance(), deadline()).getErrorMessage().getId()).isEqualTo(1003);
     }
 
+    @Test
+    void 批量关系校验_空组_超五人_零号_两组重叠_负时长都回1005且不读库_其余原样交给存储() {
+        FriendService s = service();
+        for (var bad : List.of(
+                relations(List.of(), List.of(2L), 0), relations(List.of(1L), List.of(), 0),
+                relations(List.of(1L, 2L, 3L, 4L, 5L, 6L), List.of(7L), 0),
+                relations(List.of(1L), List.of(2L, 3L, 4L, 5L, 6L, 7L), 0),
+                relations(List.of(0L), List.of(2L), 0), relations(List.of(1L), List.of(0L), 0),
+                relations(List.of(1L, 2L), List.of(2L), 0), relations(List.of(1L), List.of(2L), -1))) {
+            assertThat(s.batchCheckSocialRelations(bad, deadline()).getErrorMessage().getId()).as(bad.toString()).isEqualTo(1005);
+        }
+        assertThat(store.calls).isEmpty();
+
+        var ok = s.batchCheckSocialRelations(relations(List.of(1L), List.of(2L), 604_800_000L), deadline());
+        assertThat(ok.hasErrorMessage()).isFalse();
+        assertThat(ok.getAllAreFriends()).isTrue();
+        assertThat(ok.getHasAnyBlock()).isFalse();
+        assertThat(store.calls).containsExactly("relations:[1]x[2]>=604800000");
+
+        store.fail = true;
+        assertThat(s.batchCheckSocialRelations(relations(List.of(1L), List.of(2L), 0), deadline()).getErrorMessage().getId())
+                .isEqualTo(1003);
+    }
+
     // ================================================================ 工具
+
+    private static BatchCheckSocialRelationsRequest relations(List<Long> sideA, List<Long> sideB, long minFriendDurationMs) {
+        return BatchCheckSocialRelationsRequest.newBuilder().addAllSideAPlayerIds(sideA).addAllSideBPlayerIds(sideB)
+                .setMinFriendDurationMs(minFriendDurationMs).build();
+    }
 
     private static TipInfoMessage tip(int id, String message) {
         return TipInfoMessage.newBuilder().setId(id).addParameters(message).build();
@@ -385,23 +391,23 @@ class FriendServiceTest {
     }
 
     @Test
-    void 原会话存储拒绝时所有入口回1003_没有关系缓存推送或在线读取副作用() {
+    void 角色身份核不过时所有入口回1006_没有写库摘要推送或在线读取副作用() {
         FriendService service = service();
         store.rejectActor = true;
-        assertThat(service.addFriend(SESSION, add(200), deadline()).getErrorMessage().getId()).isEqualTo(1003);
-        assertThat(service.acceptFriend(SESSION, accept(200), deadline()).getErrorMessage().getId()).isEqualTo(1003);
-        assertThat(service.rejectFriend(SESSION, reject(200), deadline()).getErrorMessage().getId()).isEqualTo(1003);
-        assertThat(service.removeFriend(SESSION, remove(200), deadline()).getErrorMessage().getId()).isEqualTo(1003);
+        assertThat(service.addFriend(SESSION, add(200), deadline()).getErrorMessage().getId()).isEqualTo(1006);
+        assertThat(service.acceptFriend(SESSION, accept(200), deadline()).getErrorMessage().getId()).isEqualTo(1006);
+        assertThat(service.rejectFriend(SESSION, reject(200), deadline()).getErrorMessage().getId()).isEqualTo(1006);
+        assertThat(service.removeFriend(SESSION, remove(200), deadline()).getErrorMessage().getId()).isEqualTo(1006);
         assertThat(service.block(SESSION, BlockRequest.newBuilder().setTargetPlayerId(200).build(), deadline())
-                .getErrorMessage().getId()).isEqualTo(1003);
+                .getErrorMessage().getId()).isEqualTo(1006);
         assertThat(service.unblock(SESSION, UnblockRequest.newBuilder().setTargetPlayerId(200).build(), deadline())
-                .getErrorMessage().getId()).isEqualTo(1003);
+                .getErrorMessage().getId()).isEqualTo(1006);
         assertThat(service.getFriendList(SESSION, GetFriendListRequest.getDefaultInstance(), deadline())
-                .getErrorMessage().getId()).isEqualTo(1003);
+                .getErrorMessage().getId()).isEqualTo(1006);
         assertThat(service.getPendingRequests(SESSION, GetPendingRequestsRequest.getDefaultInstance(), deadline())
-                .getErrorMessage().getId()).isEqualTo(1003);
+                .getErrorMessage().getId()).isEqualTo(1006);
         assertThat(service.listBlocks(SESSION, ListBlocksRequest.getDefaultInstance(), deadline())
-                .getErrorMessage().getId()).isEqualTo(1003);
+                .getErrorMessage().getId()).isEqualTo(1006);
         assertThat(store.calls).isEmpty();
         assertThat(events).isEmpty();
         assertThat(pushed).isEmpty();
@@ -427,7 +433,8 @@ class FriendServiceTest {
         AcceptResult accept = AcceptResult.OK;
         RejectResult reject = RejectResult.OK;
         RemoveResult remove = RemoveResult.REMOVED;
-        BlockResult block = BlockResult.OK;
+        BlockOutcome block = new BlockOutcome(BlockResult.OK, false, false);
+        SocialRelationSummary relation = new SocialRelationSummary(false, true);
         List<FriendEdge> friends = List.of();
         List<PendingRequest> pending = List.of();
         List<BlockEdge> blocks = List.of();
@@ -464,7 +471,7 @@ class FriendServiceTest {
         }
 
         @Override
-        public BlockResult block(long me, long target, Deadline deadline) {
+        public BlockOutcome block(long me, long target, Deadline deadline) {
             call("block:" + me + "-" + target);
             return block;
         }
@@ -490,6 +497,19 @@ class FriendServiceTest {
         public List<BlockEdge> blocks(long me, int limit, Deadline deadline) {
             call("blocks:" + me);
             return blocks;
+        }
+
+        @Override
+        public SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, long minFriendDurationMs,
+                                                               Deadline deadline) {
+            call("relations:" + sideA + "x" + sideB + ">=" + minFriendDurationMs);
+            return relation;
+        }
+
+        @Override
+        public boolean purgeRemovedRole(long playerId, Deadline deadline) {
+            call("purge:" + playerId);
+            return true;
         }
     }
 }

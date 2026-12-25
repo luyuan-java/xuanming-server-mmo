@@ -78,7 +78,7 @@ public final class ApplyPushCooldown {
             }
             return Boolean.TRUE.equals(deadline.await(marked, "占申请推送冷却 " + key));
         } catch (DependencyException e) {
-            log.info("[guild] 申请推送冷却不可用，本次不推 guild={}: {}", Long.toUnsignedString(guildId), GuildCache.rootMessage(e));
+            log.info("[guild] application push cooldown is unavailable, not pushing guild={}: {}", Long.toUnsignedString(guildId), GuildCache.rootMessage(e));
             return false;
         }
     }

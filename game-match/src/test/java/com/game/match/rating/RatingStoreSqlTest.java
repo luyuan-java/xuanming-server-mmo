@@ -8,12 +8,12 @@ import com.game.match.rating.RatingStore.Outcome;
 import com.game.match.rating.RatingStore.Result;
 import com.game.match.rating.RatingStore.StoreException;
 import com.game.match.support.MatchModes;
+import com.game.pbmysql.SchemaMigration;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -147,7 +147,7 @@ class RatingStoreSqlTest extends RatingStoreCases {
     // ================================================================ 建表
 
     @Test
-    void 生产的建表路径_列类型与索引都在_再同步一次不改任何东西() throws Exception {
+    void 生产的建表路径_列类型与索引都在_启动核对不改任何东西() throws Exception {
         List<String> columns = db.query("SELECT CONCAT(table_name, '.', column_name, ' ', column_type) FROM information_schema.columns"
                 + " WHERE table_schema = DATABASE() AND table_name IN ('match_rating', 'match_rating_applied')"
                 + " ORDER BY table_name, ordinal_position", rs -> {
@@ -169,16 +169,15 @@ class RatingStoreSqlTest extends RatingStoreCases {
 
         assertThat(columns).containsExactly(
                 "match_rating.player_id bigint unsigned", "match_rating.rating_centi bigint", "match_rating.games int unsigned",
-                "match_rating.updated_at_ms bigint unsigned", "match_rating.match_mode int",
+                "match_rating.updated_at_ms bigint unsigned", "match_rating.match_mode int", "match_rating.score_changed_ms bigint unsigned",
                 "match_rating_applied.battle_id bigint unsigned", "match_rating_applied.match_mode int",
                 "match_rating_applied.delta_a_centi bigint", "match_rating_applied.applied_at_ms bigint unsigned");
         assertThat(indexes).containsExactlyInAnyOrder("match_rating.PRIMARY(player_id)", "match_rating.PRIMARY(match_mode)",
                 "match_rating_applied.idx_match_rating_applied_0(applied_at_ms)", "match_rating_applied.PRIMARY(battle_id)");
 
         db.putRating(1, 151_600, 1);
-        MatchRatingTables.sync(db.dataSource, Duration.ofMinutes(1));
-        MatchRatingTables.PBMYSQL.sync(db.dataSource);
-        assertThat(db.ratingRow(1)).as("重复同步只扩不缩、不动数据").hasValueSatisfying(row -> assertThat(row).containsExactly(151_600, 1, 0));
+        SchemaMigration.verify("game-match", db.dataSource, List.of(MatchRatingTables.registry()));
+        assertThat(db.ratingRow(1)).as("启动核对只读、不动数据").hasValueSatisfying(row -> assertThat(row).containsExactly(151_600, 1, 0));
     }
 
     // ================================================================ 真库才有的错误码

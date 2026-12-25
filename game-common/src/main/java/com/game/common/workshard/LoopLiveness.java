@@ -1,5 +1,6 @@
 package com.game.common.workshard;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -35,6 +36,11 @@ public final class LoopLiveness implements AutoCloseable {
         this(service, loop, DEFAULT_STALL_THRESHOLD_SECONDS, System::currentTimeMillis);
     }
 
+    /** 间隔以分钟计的循环：停摆阈值取三个间隔（不低于缺省值），不然正常等下一轮也会被当成停摆。 */
+    public LoopLiveness(String service, String loop, Duration interval) {
+        this(service, loop, Math.max(DEFAULT_STALL_THRESHOLD_SECONDS, interval.toSeconds() * 3), System::currentTimeMillis);
+    }
+
     public LoopLiveness(String service, String loop, long stallThresholdSeconds, LongSupplier clockMs) {
         this.service = Objects.requireNonNull(service, "service");
         this.loop = Objects.requireNonNull(loop, "loop");
@@ -68,6 +74,11 @@ public final class LoopLiveness implements AutoCloseable {
 
     public boolean isClosed() {
         return closed.get();
+    }
+
+    /** 超过停摆阈值没跑完一轮；有意关闭之后恒为 false。 */
+    public boolean stalled() {
+        return !closed.get() && clockMs.getAsLong() / 1000L - lastCompletedEpochSeconds.get() > stallThresholdSeconds;
     }
 
     /** 绑定 Micrometer 计数器与有意关闭摘除回调（由 {@code LoopLivenessMeters} 调用）。 */

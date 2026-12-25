@@ -22,6 +22,7 @@ import com.game.match.script.BattleScriptResolver;
 import com.game.match.script.BattleScriptService;
 import com.game.match.script.BattleScriptStore;
 import com.game.match.script.BattleScriptValidator;
+import com.game.proto.BattleParticipationFact;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleReplayEnvelope;
 import com.game.proto.BattleScript;
@@ -31,6 +32,7 @@ import com.game.proto.BattleScriptTarget;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.BattleTeamScript;
 import com.game.proto.CreateBattleRequest;
+import com.game.proto.RankedMatchContext;
 import com.game.proto.eBattleActionType;
 import com.game.proto.eBattleActorType;
 import com.game.proto.eBattleOutcome;
@@ -38,6 +40,7 @@ import com.game.proto.eBattleReplayCodec;
 import com.game.proto.eBattleScriptOrigin;
 import com.game.proto.eBattleScriptTargetSide;
 import com.game.proto.contracts.kafka.BattleResultEvent;
+import com.game.proto.contracts.kafka.BattleResultTeam;
 import com.game.proto.match.BattleScriptLoadoutEntry;
 import com.game.proto.match.BattleScriptReviewReject;
 import com.game.proto.match.BattleScriptReviewState;
@@ -55,7 +58,6 @@ import com.game.proto.match.ListPendingBattleScriptsRequest;
 import com.game.proto.match.ListPendingBattleScriptsResponse;
 import com.game.proto.match.MatchMode;
 import com.game.proto.match.RankedCosmeticLoadout;
-import com.game.proto.match.RankedMatchRatingStatus;
 import com.game.proto.match.RankedTier;
 import com.game.proto.match.ReviewBattleScriptRequest;
 import com.game.proto.match.ReviewBattleScriptResponse;
@@ -75,6 +77,8 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeAll;
@@ -215,7 +219,7 @@ class MatchReportsScriptsAndRankedTest {
             String opsSecret = "ops-script-review-secret-0123456789";
             MatchInternalServiceImpl internal = new MatchInternalServiceImpl(
                     mock(ActivityBattleService.class), Runnable::run,
-                    new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null),
+                    new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null),
                     service, opsSecret);
 
             ListPendingBattleScriptsResponse denied = internal.listPendingBattleScripts(
@@ -263,7 +267,7 @@ class MatchReportsScriptsAndRankedTest {
 
             // 4. 建房解析：PVE 选用玩家剧本 + 怪物方官方绑定（副本 3）；评分 PVP_TEAM 跳过玩家剧本
             List<BattleTeamScript> pveScripts = resolver.resolveForBattle(9001L, MatchMode.MATCH_MODE_PVE_SOLO_VALUE, 3,
-                    List.of(BattlePlayerSnapshot.newBuilder().setPlayerId(2001L).setTeamIndex(0).build()));
+                    List.of(BattlePlayerSnapshot.newBuilder().setPlayerId(2001L).setTeamIndex(0).build()), Set.of());
             assertThat(pveScripts).hasSize(2);
             assertThat(pveScripts.get(0).getOrigin()).isEqualTo(eBattleScriptOrigin.BATTLE_SCRIPT_ORIGIN_PLAYER);
             assertThat(pveScripts.get(0).getPlayerScriptId()).isEqualTo(scriptId);
@@ -272,7 +276,7 @@ class MatchReportsScriptsAndRankedTest {
 
             List<BattleTeamScript> ratedScripts = resolver.resolveForBattle(9002L, MatchMode.MATCH_MODE_PVP_TEAM_VALUE, 5,
                     List.of(BattlePlayerSnapshot.newBuilder().setPlayerId(2001L).setTeamIndex(0).build(),
-                            BattlePlayerSnapshot.newBuilder().setPlayerId(2002L).setTeamIndex(1).build()));
+                            BattlePlayerSnapshot.newBuilder().setPlayerId(2002L).setTeamIndex(1).build()), Set.of());
             assertThat(ratedScripts).isEmpty();
 
             // 5. 删除剧本同步清选用 + 审核流水游标清理
@@ -339,9 +343,23 @@ class MatchReportsScriptsAndRankedTest {
             // 4. 连续结算 4 场有效排位：首场 1516 亮段为初试、第 2 场 1532 破冰升青锋、第 4 场解锁头像纹样里程碑并可查战果与佩戴
             for (long bid = 7001; bid <= 7004; bid++) {
                 now.addAndGet(60_000L);
-                var settled = store.recordBattleSettlement(new RankedStore.SettlementInput(
-                        3001L, bid, 1, 3, RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED,
-                        eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0, 6, true, false, 1600L, 102, 201));
+                long games = bid - 7000;
+                BattleResultEvent event = BattleResultEvent.newBuilder()
+                        .setBattleId(bid)
+                        .setMatchMode(com.game.match.support.MatchModes.PVP_TEAM)
+                        .setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN)
+                        .setTotalRounds(6)
+                        .addTeams(BattleResultTeam.newBuilder().setTeamIndex(0).addPlayerIds(3001L))
+                        .addParticipationFacts(BattleParticipationFact.newBuilder().setPlayerId(3001L).setEnteredRoom(true).setManualActionAccepted(true))
+                        .setRankedContext(RankedMatchContext.newBuilder().setSeasonId(1).setTeamSize(3))
+                        .build();
+                try (java.sql.Connection c = db.dataSource.getConnection()) {
+                    c.setAutoCommit(false);
+                    store.recordBattleResultInTx(c, event, Map.of(3001L, 150_000L + 1_600L * (games - 1)),
+                            Map.of(3001L, new RankedStore.Score(150_000L + 1_600L * games, now.get(), games)), false, now.get());
+                    c.commit();
+                }
+                var settled = store.getBattleResult(3001L, bid).orElseThrow();
                 if (bid == 7001) {
                     assertThat(settled.getNewlyQualified()).isTrue();
                     assertThat(settled.getTierBefore()).isEqualTo(RankedTier.RANKED_TIER_UNSPECIFIED);

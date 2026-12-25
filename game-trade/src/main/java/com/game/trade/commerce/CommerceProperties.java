@@ -19,7 +19,8 @@ public record CommerceProperties(
         SellerCredit sellerCredit,
         WantedSkillBook wantedSkillBook) {
 
-    public record Market(int itemConfigId, int currencyType, String title) {}
+    /** 一种材料与它唯一的结算币种；名字由客户端按编号查自己的表。 */
+    public record Market(int itemConfigId, int currencyType) {}
 
     /** 悬赏求书（kind 7）开关与配表目录（对应 Go Commerce.WantedSkillBook）。 */
     public record WantedSkillBook(Boolean enabled, String tablesDir) {
@@ -102,15 +103,22 @@ public record CommerceProperties(
         pets = pets == null ? Set.of() : Set.copyOf(pets);
         currencies = currencies == null ? Set.of() : Set.copyOf(currencies);
         markets = markets == null ? List.of() : List.copyOf(markets);
+        if (items.contains(0))
+            throw new IllegalArgumentException("game.trade.commerce.items must not contain item config ID 0");
+        if (!Set.of(CurrencyType.CURRENCY_TYPE_GOLD_VALUE, CurrencyType.CURRENCY_TYPE_DIAMOND_VALUE).containsAll(currencies))
+            throw new IllegalArgumentException("game.trade.commerce.currencies allows only gold 0 and diamond 1, bound currencies cannot be traded");
         for (var m : markets)
-            if (!items.contains(m.itemConfigId()) || !currencies.contains(m.currencyType()) || m.title() == null
-                    || m.title().isBlank())
-                throw new IllegalArgumentException("全服材料目录必须来自可交易模板与币种，且有玩家可读的名称");
+            if (!items.contains(m.itemConfigId()) || !currencies.contains(m.currencyType()))
+                throw new IllegalArgumentException("game.trade.commerce.markets: item " + m.itemConfigId() + " with currency "
+                        + m.currencyType() + " is not in the tradable items and currencies");
         if (markets.stream().map(Market::itemConfigId).distinct().count() != markets.size())
-            throw new IllegalArgumentException("每个材料目录只允许一个结算币种，防止深度混币种");
+            throw new IllegalArgumentException("game.trade.commerce.markets: an item can settle in one currency only");
         for (int item : items)
             if (markets.stream().noneMatch(m -> m.itemConfigId() == item))
-                throw new IllegalArgumentException("可交易物品缺少服务端名称目录");
+                throw new IllegalArgumentException("game.trade.commerce.markets: tradable item " + item + " has no market");
+        if (!enabled && wantedSkillBook != null && wantedSkillBook.isEnabled()) {
+            throw new IllegalArgumentException("game.trade.commerce.wanted-skill-book.enabled=true requires game.trade.commerce.enabled=true");
+        }
         if (playerTrade != null) {
             playerTrade.toPolicy().validate();
         }

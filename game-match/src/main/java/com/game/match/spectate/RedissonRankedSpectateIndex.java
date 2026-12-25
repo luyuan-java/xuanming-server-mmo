@@ -1,5 +1,6 @@
 package com.game.match.spectate;
 
+import com.game.api.match.MatchBudgets;
 import com.game.common.deadline.Deadline;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -8,9 +9,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 import org.redisson.api.RScoredSortedSet;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
@@ -20,30 +18,21 @@ import org.slf4j.LoggerFactory;
 
 /**
  * {@link RankedSpectateIndex} 的 Redisson 16 桶 Redis Cluster 实现（{@code spectate:ranked:active:{srk:0..15}}）：
- * 写路径单桶 O(log N) 并附 30 分钟安全 TTL；读路径带 1 秒进程内快照缓存，避免大厅 164 高并发放大到 16 桶扫库。
+ * 写路径单桶 O(log N)，整桶的兜底 TTL 与落点记录同长；读路径逐桶取最新的几场再合并，164 每个副本每秒至多来读一次（{@link WatchableListService}）。
  */
 public final class RedissonRankedSpectateIndex implements RankedSpectateIndex {
 
     private static final Logger log = LoggerFactory.getLogger(RedissonRankedSpectateIndex.class);
-    static final long LOBBY_CACHE_TTL_MS = 1_000L;
-    private static final Duration BUCKET_SAFETY_TTL = Duration.ofMinutes(30);
+    /** 与过期分界同长：桶里最后登记的那一场还可能在打，桶就不能先没了。 */
+    private static final Duration BUCKET_SAFETY_TTL = Duration.ofSeconds(MatchBudgets.PLACEMENT_TTL_SECONDS);
     private static final int PER_BUCKET_FETCH = 16;
-
-    private record LobbyCache(long loadedAtMs, List<Long> battleIds) { }
 
     private final RedissonClient redis;
     private final String prefix;
-    private final LongSupplier clockMs;
-    private final AtomicReference<LobbyCache> lobbyCache = new AtomicReference<>();
 
     public RedissonRankedSpectateIndex(RedissonClient redis, String prefix) {
-        this(redis, prefix, System::currentTimeMillis);
-    }
-
-    RedissonRankedSpectateIndex(RedissonClient redis, String prefix, LongSupplier clockMs) {
         this.redis = Objects.requireNonNull(redis, "redis");
         this.prefix = prefix == null ? "" : prefix;
-        this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
     }
 
     @Override
@@ -96,11 +85,6 @@ public final class RedissonRankedSpectateIndex implements RankedSpectateIndex {
         if (limit <= 0) {
             return List.of();
         }
-        long tick = clockMs.getAsLong();
-        LobbyCache cached = lobbyCache.get();
-        if (cached != null && tick >= cached.loadedAtMs() && (tick - cached.loadedAtMs()) < LOBBY_CACHE_TTL_MS) {
-            return cached.battleIds().size() > limit ? cached.battleIds().subList(0, limit) : cached.battleIds();
-        }
         long cutoffMs = SpectateRules.staleCutoff(nowMs);
         Map<Long, Double> merged = new LinkedHashMap<>();
         int perBucket = Math.min(PER_BUCKET_FETCH, Math.max(4, limit));
@@ -127,12 +111,6 @@ public final class RedissonRankedSpectateIndex implements RankedSpectateIndex {
         List<Long> sorted = new ArrayList<>(merged.keySet());
         sorted.sort(Comparator.<Long>comparingDouble(id -> merged.getOrDefault(id, 0.0)).reversed()
                 .thenComparing(Long::compareUnsigned));
-        List<Long> snapshot = List.copyOf(sorted);
-        lobbyCache.set(new LobbyCache(tick, snapshot));
-        return snapshot.size() > limit ? snapshot.subList(0, limit) : snapshot;
-    }
-
-    void clearCacheForTest() {
-        lobbyCache.set(null);
+        return List.copyOf(sorted.size() > limit ? sorted.subList(0, limit) : sorted);
     }
 }

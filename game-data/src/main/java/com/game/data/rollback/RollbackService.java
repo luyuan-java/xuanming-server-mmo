@@ -4,6 +4,7 @@ import com.game.data.DataProperties;
 import com.game.data.ops.OpsException;
 import com.game.data.ops.OpsJobService;
 import com.game.data.ops.OpsRequests;
+import com.game.data.ops.ZoneScope;
 import com.game.data.ops.pb.OpsJobKind;
 import com.game.data.query.AuditViews;
 import com.game.data.rollback.RollbackPlanner.Target;
@@ -12,8 +13,6 @@ import com.game.data.store.PersistedPlayer;
 import com.game.data.store.PersistedPlayerMapper;
 import com.game.data.store.PlayerSnapshotEntry;
 import com.game.data.store.PlayerSnapshotMapper;
-import com.game.gateway.store.GatewayStore;
-import com.game.gateway.store.ZoneManualStatus;
 import com.game.gateway.store.ZoneRow;
 import com.game.player.store.state.PlayerState;
 import java.time.Clock;
@@ -31,7 +30,7 @@ import org.springframework.http.HttpStatus;
  * <ul>
  *   <li>{@code game.data.ops.enabled=false}：非 dry-run 回 503 {@code ops_disabled}；dry-run 照常（只读）。</li>
  *   <li>单人按号：快照必须属于该玩家，否则 404 {@code snapshot_not_found}（同基线 resolveSnapshot）。</li>
- *   <li>整区：每个区 {@code zone_config.manual_status} 必须是 MAINTENANCE 或 CLOSED，否则 409 {@code zone_open}（Q7）；
+ *   <li>整区：每个区（合走的连同它的最终区）必须是 MAINTENANCE 或 CLOSED，否则 409 {@code zone_open}（Q7，{@link ZoneScope}）；
  *       玩家总数超过 {@code max-players-per-job} 回 422 {@code plan_too_large}（不自动拆批，拆批会破坏「整份计划过闸才写第一个玩家」；
  *       dry-run 同样先数人再计划，不在请求线程上对超限的范围逐人查快照）。</li>
  * </ul>
@@ -43,11 +42,11 @@ public final class RollbackService {
 
     private final RollbackJob.Deps deps;
     private final OpsJobService jobs;
-    private final GatewayStore zones;
+    private final ZoneScope zones;
     private final DataProperties props;
     private final Clock clock;
 
-    public RollbackService(RollbackJob.Deps deps, OpsJobService jobs, GatewayStore zones, DataProperties props, Clock clock) {
+    public RollbackService(RollbackJob.Deps deps, OpsJobService jobs, ZoneScope zones, DataProperties props, Clock clock) {
         this.deps = deps;
         this.jobs = jobs;
         this.zones = zones;
@@ -82,6 +81,7 @@ public final class RollbackService {
             planned = (int) requireWithinCap(expanded);
         }
         Map<String, Object> request = expanded.view();
+        request.put("approval", body.approval());
         if (expanded.allZones()) {
             request.put("expandedZones", expanded.zones().stream().map(Integer::toUnsignedLong).toList());
         }
@@ -89,39 +89,14 @@ public final class RollbackService {
                 req.canonical(), request, operator, req.reason(), key, planned, new RollbackJob(deps, expanded)));
     }
 
-    /** allZones → 区服目录全部区（升序）；执行时（{@code requireMaintenance}）每个区必须是维护 / 关闭态。 */
-    private RollbackRequest expandZones(RollbackRequest req, boolean requireMaintenance) {
+    /** allZones → 全部区（升序）；执行时（{@code requireStopped}）每个区必须是维护 / 关闭态。 */
+    private RollbackRequest expandZones(RollbackRequest req, boolean requireStopped) {
         if (req.scope() != RollbackRequest.Scope.ZONES) {
             return req;
         }
-        List<Integer> ids = new ArrayList<>(req.zones());
-        Map<Integer, ZoneRow> rows = new LinkedHashMap<>();
-        for (ZoneRow row : zones.zones()) {
-            rows.put(row.zoneId(), row);
-        }
-        if (req.allZones()) {
-            ids = rows.keySet().stream().sorted(Integer::compareUnsigned).toList();
-            if (ids.isEmpty()) {
-                throw new OpsException(HttpStatus.NOT_FOUND, OpsException.ZONE_NOT_FOUND, "区服目录是空的");
-            }
-        }
-        if (requireMaintenance) {
-            List<Long> open = new ArrayList<>();
-            for (int zone : ids) {
-                ZoneRow row = rows.get(zone);
-                if (row == null) {
-                    throw new OpsException(HttpStatus.NOT_FOUND, OpsException.ZONE_NOT_FOUND,
-                            "区服目录里没有区 " + Integer.toUnsignedString(zone));
-                }
-                ZoneManualStatus status = row.status();
-                if (status != ZoneManualStatus.MAINTENANCE && status != ZoneManualStatus.CLOSED) {
-                    open.add(Integer.toUnsignedLong(zone));
-                }
-            }
-            if (!open.isEmpty()) {
-                throw new OpsException(HttpStatus.CONFLICT, OpsException.ZONE_OPEN,
-                        "整区回档要求区服先进维护态（MAINTENANCE / CLOSED）", Map.of("openZones", open), null);
-            }
+        List<Integer> ids = req.allZones() ? zones.all() : List.copyOf(req.zones());
+        if (requireStopped) {
+            zones.requireStopped(ids);
         }
         return req.withZones(ids);
     }
@@ -154,7 +129,7 @@ public final class RollbackService {
 
     /**
      * dry-run（同步、只读、不夺权）：逐人选中的快照（{@code timeMs} / {@code ingestedAt} / {@code cause}，由运维判断是不是想要的那份）、
-     * 是否在线、按现档预演的恢复内容与账本差集。帮会检查要沉降，只在执行时做。
+     * 是否在线、按现档预演的恢复内容、账本差集与付给别人的钱（只列已经入库的）。帮会检查要沉降，只在执行时做。
      *
      * <p>战斗锁（批次 6.3）：对有快照可回的全部目标查一次（请求线程上限时等，{@link BattleLockGate}），应答顶层 {@code battleLock} 给人数与
      * 前 100 个在战玩家号，逐人 {@code inBattle} = true / false，读不到为 {@code null}。只是此刻的值：执行时在夺权之后重查，
@@ -179,7 +154,7 @@ public final class RollbackService {
         out.put("battleLock", locks.view());
         if (req.scope() == RollbackRequest.Scope.ZONES) {
             List<Map<String, Object>> zoneViews = new ArrayList<>();
-            for (ZoneRow row : zones.zones()) {
+            for (ZoneRow row : zones.directory()) {
                 if (req.zones().contains(row.zoneId())) {
                     zoneViews.add(Map.of("zoneId", Integer.toUnsignedLong(row.zoneId()), "status", row.status().name()));
                 }
@@ -193,7 +168,7 @@ public final class RollbackService {
         out.put("players", players);
         out.put("playersTruncated", targets.size() > DRY_RUN_LIST);
         out.put("caveat", "dry-run 不夺权、以已落盘状态预演；执行时以夺权（kick 时 scene 已写回）之后的现档为准，"
-                + "帮会检查在沉降之后才做；战斗锁是此刻的值，执行时在夺权之后重查，锁在或读不到的玩家都不写");
+                + "帮会检查在沉降之后才做；付给别人的钱（payments）只列已经入库的流水，执行时先核对是否全部入库；战斗锁是此刻的值，执行时在夺权之后重查，锁在或读不到的玩家都不写");
         return out;
     }
 
@@ -229,10 +204,15 @@ public final class RollbackService {
                 LedgerDiff.Result diff = LedgerDiff.compare(s, c);
                 Map<String, Object> ledger = new LinkedHashMap<>();
                 ledger.put("clean", diff.clean());
-                ledger.put("rows", diff.rows().size());
+                ledger.put("rows", diff.divergenceRows());
+                ledger.put("inbox", diff.inbox().stream().map(LedgerDiff.InboxRow::view).toList());
                 ledger.put("unprovable", diff.unprovable().stream().map(u -> Map.of("stream", u.stream(), "reason",
                         u.reason())).toList());
                 m.put("ledger", ledger);
+            }
+            if (RollbackSection.restoresAssets(req.sections())) {
+                m.put("payments", deps.payments().preview(t.playerId(), GuildDivergenceGate.since(full.getTimeMs(),
+                        props.rollback().guild().clockSkewMargin())).view());
             }
         } catch (RestoreBuilder.UnknownSectionsException e) {
             m.put("outcome", RollbackWriter.UNKNOWN_SECTIONS);

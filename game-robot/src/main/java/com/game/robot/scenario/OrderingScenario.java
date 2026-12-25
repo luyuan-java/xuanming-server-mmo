@@ -95,7 +95,7 @@ import java.util.Optional;
  *       {@link #ROUND_SPACING}，所以任何号都碰不到上限。</li>
  * </ul>
  *
- * <p>前置：环境里没有别的玩家在排 1V1（{@code battle_config_id = }{@link BattleSmokeScenario#PVP_CONFIG}，与 battle-smoke 不要同时跑）——
+ * <p>前置：环境里没有别的玩家在排 1V1（{@code battle_config_id = }{@link BattleSmokeScenario#QUEUE_CONFIG}，与 battle-smoke 不要同时跑）——
  * 否则主机器人可能在 157 与 148 之间被凑走，O3 按前置不满足失败。帮会 / 好友申请配额都是每人每分钟 10 次（固定 60 s 窗口）：O5 / O6
  * 每次运行各用 5 次，同一 {@code --run-tag} 一分钟内最多连跑两次。157 / 148 不带 {@code request_id}（同 battle-smoke）：带了的话 148 会
  * 永久阻止同号的 157 迟到入队，把乱序盖住。
@@ -275,7 +275,7 @@ public final class OrderingScenario {
                 step = "O3-pipeline";
                 int mark = bot.mark();
                 Sent[] sent = bot.pipeline(match.joinQueue(),
-                        MatchSupport.joinRequest(bot.playerId, MatchMode.MATCH_MODE_1V1, BattleSmokeScenario.PVP_CONFIG),
+                        MatchSupport.joinRequest(bot.playerId, MatchMode.MATCH_MODE_1V1, BattleSmokeScenario.QUEUE_CONFIG),
                         match.cancelQueue(), CancelQueueRequest.newBuilder().setPlayerId(bot.playerId).build());
                 JoinQueueResponse joined = bot.reply(mark, sent[0], JoinQueueResponse.parser());
                 if (!BattleSmokeChecks.accepted(joined)) {

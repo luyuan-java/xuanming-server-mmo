@@ -1,9 +1,12 @@
 package com.game.match.jianghu;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.proto.SessionContext;
-import com.game.match.activity.MatchInternalServiceImpl;
+import com.game.match.activity.RemovedRolePurge;
+import com.game.match.jianghu.JianghuDuelService.ResultOutcome;
+import com.game.match.jianghu.JianghuDuelStore.TeamRoster;
 import com.game.match.rating.RatingTestDatabase;
 import com.game.proto.JianghuDuelBattleContext;
 import com.game.proto.chat.PublishSystemWorldNoticeRequest;
@@ -18,14 +21,16 @@ import com.game.proto.match.JianghuDuelInviteView;
 import com.game.proto.match.JianghuWritTier;
 import com.game.proto.match.MatchMode;
 import com.game.proto.match.RespondJianghuDuelInviteRequest;
+import com.game.proto.team.TeamMemberRecord;
+import com.game.proto.team.TeamRecord;
 import com.game.table.JianghuErrorTip;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
@@ -53,11 +58,21 @@ class JianghuDuelSqlStoreTest {
                         .setWritTier(JianghuWritTier.JIANGHU_WRIT_TIER_SILVER_VALUE)
                         .setChallengerCaptainId(capA)
                         .setChallengerCaptainName("剑客" + capA)
+                        .setChallengerCaptainOwnerRevision(1L)
                         .setTargetCaptainId(capB)
                         .setTargetCaptainName("刀客" + capB)
+                        .setTargetCaptainOwnerRevision(1L)
                         .setTeamSize(1)
                         .build())
                 .build();
+    }
+
+    /** 队伍由测试给定，不在表里的人就是没有队伍；真的权威表另测。 */
+    private static JdbcJianghuDuelStore store(DataSource ds, Map<Long, List<Long>> teams) {
+        return new JdbcJianghuDuelStore(ds, (c, playerId) -> {
+            List<Long> team = teams.get(playerId);
+            return team == null ? TeamRoster.solo(playerId) : new TeamRoster(team.get(0), team.get(0), team);
+        });
     }
 
     private static long queryCount(DataSource ds, String sql, Object... args) throws Exception {
@@ -75,7 +90,6 @@ class JianghuDuelSqlStoreTest {
     @Test
     void 跨副本与重启后战书确认_成局返还每日次数与启动失败回滚ABORTED() throws Exception {
         try (RatingTestDatabase db = RatingTestDatabase.h2()) {
-            JdbcJianghuDuelStore store = new JdbcJianghuDuelStore(db.dataSource);
             AtomicLong clock = new AtomicLong(1_760_000_000_000L);
             AtomicLong idGen = new AtomicLong(5000L);
             Map<Long, List<Long>> teams = Map.of(
@@ -83,14 +97,10 @@ class JianghuDuelSqlStoreTest {
                     1002L, List.of(1001L, 1002L),
                     2001L, List.of(2001L, 2002L),
                     2002L, List.of(2001L, 2002L));
+            JdbcJianghuDuelStore store = store(db.dataSource, teams);
             long[] nextBattleId = {99001L};
 
             JianghuDuelService.Ports ports = new JianghuDuelService.Ports() {
-                @Override
-                public Optional<List<Long>> authoritativeTeamOf(long captainPlayerId) {
-                    return Optional.ofNullable(teams.get(captainPlayerId));
-                }
-
                 @Override
                 public long launchBattle(JianghuDuelInviteView invite, JianghuDuelBattleContext duelContext) {
                     return nextBattleId[0];
@@ -154,9 +164,40 @@ class JianghuDuelSqlStoreTest {
     }
 
     @Test
+    void 应战落库归属修订号_权威队伍行缺失时报错而不当成没有队伍() throws Exception {
+        try (RatingTestDatabase db = RatingTestDatabase.h2(); Connection c = db.dataSource.getConnection(); var st = c.createStatement()) {
+            JianghuDuelService svc = new JianghuDuelService(() -> null, new JianghuDuelService.Ports() {
+                @Override
+                public long launchBattle(JianghuDuelInviteView invite, JianghuDuelBattleContext duelContext) {
+                    return 1L;
+                }
+            }, store(db.dataSource, Map.of()), () -> 1_760_000_000_000L, () -> 811L);
+            svc.createInvite(session(1001L, 3L), CreateJianghuDuelInviteRequest.newBuilder()
+                    .setTargetPlayerId(2001L).setWritTier(JianghuWritTier.JIANGHU_WRIT_TIER_SILVER).build());
+            svc.respondInvite(session(2001L, 7L), RespondJianghuDuelInviteRequest.newBuilder().setDuelInviteId(811L).setAccept(true).build());
+            assertThat(queryCount(db.dataSource, "SELECT target_revision FROM match_jianghu_duel_invitation WHERE duel_invite_id=811")).isEqualTo(7L);
+
+            st.execute("CREATE TABLE team_member_authority(player_id NUMERIC(20) PRIMARY KEY,team_id NUMERIC(20))");
+            st.execute("CREATE TABLE team_authority(team_id NUMERIC(20) PRIMARY KEY,tombstone BOOLEAN,record_proto BLOB)");
+            st.execute("INSERT INTO team_member_authority VALUES(1001,0),(2001,50),(2002,50),(3001,60)");
+            byte[] record = TeamRecord.newBuilder().setTeamId(50).setLeaderId(2002)
+                    .addMembers(TeamMemberRecord.newBuilder().setPlayerId(2002)).addMembers(TeamMemberRecord.newBuilder().setPlayerId(2001)).build().toByteArray();
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO team_authority VALUES(50,FALSE,?)")) {
+                ps.setBytes(1, record);
+                ps.executeUpdate();
+            }
+            JdbcJianghuDuelStore real = new JdbcJianghuDuelStore(db.dataSource);
+            assertThat(real.loadTeam(1001L)).isEqualTo(TeamRoster.solo(1001L));
+            assertThat(real.loadTeam(9999L)).isEqualTo(TeamRoster.solo(9999L));
+            assertThat(real.loadTeam(2001L)).isEqualTo(new TeamRoster(50L, 2002L, List.of(2001L, 2002L)));
+            assertThatThrownBy(() -> real.loadTeam(3001L)).isInstanceOf(SQLException.class);
+        }
+    }
+
+    @Test
     void SQL恩怨录20条战报与50宿敌裁剪_r2jh3闸门防重放双计与一笔勾销重启保留() throws Exception {
         try (RatingTestDatabase db = RatingTestDatabase.h2()) {
-            JdbcJianghuDuelStore store = new JdbcJianghuDuelStore(db.dataSource);
+            JdbcJianghuDuelStore store = store(db.dataSource, Map.of());
             List<PublishSystemWorldNoticeRequest> notices = new ArrayList<>();
             JianghuDuelService.Ports ports = new JianghuDuelService.Ports() {
                 @Override
@@ -165,18 +206,17 @@ class JianghuDuelSqlStoreTest {
                 }
             };
             JianghuDuelService svc = new JianghuDuelService(() -> null, ports, store, () -> 1_760_000_000_000L, () -> 1L);
-            Map<Long, Long> revs = Map.of(1001L, 1L, 2001L, 1L);
 
             // 连续打 22 场：战报只保留最近 20 条，且第 1 场被裁掉后重放仍被 match_grudge_applied 挡住不双计
             for (long i = 1; i <= 22; i++) {
                 assertThat(svc.applyBattleResult(
-                        battleEvent(i, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_000_000L + i * 1000L),
-                        revs)).isTrue();
+                        battleEvent(i, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_000_000L + i * 1000L)))
+                        .isEqualTo(ResultOutcome.APPLIED);
             }
             int noticesBeforeReplay = notices.size();
             assertThat(svc.applyBattleResult(
-                    battleEvent(1L, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_001_000L),
-                    revs)).isFalse();
+                    battleEvent(1L, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_001_000L)))
+                    .isEqualTo(ResultOutcome.DUPLICATE);
             assertThat(notices).hasSize(noticesBeforeReplay);
 
             // 重启新实例读取：战绩 22 胜、日志严格裁为 20 条、最新局在前
@@ -201,8 +241,8 @@ class JianghuDuelSqlStoreTest {
             for (int r = 1; r <= 51; r++) {
                 long peer = 5000L + r;
                 assertThat(restarted.applyBattleResult(
-                        battleEvent(1000L + r, 9001L, peer, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_000_000L + r * 100L),
-                        Map.of(9001L, 1L, peer, 1L))).isTrue();
+                        battleEvent(1000L + r, 9001L, peer, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_000_000L + r * 100L)))
+                        .isEqualTo(ResultOutcome.APPLIED);
             }
             var capped = restarted.listGrudges(session(9001L, 1L)).getGrudgesList();
             assertThat(capped).hasSize(50);
@@ -214,7 +254,7 @@ class JianghuDuelSqlStoreTest {
     void 删角全表清理同步删UGC残局与个人恩怨并匿名化对手镜像且保留防重放闸门() throws Exception {
         try (RatingTestDatabase db = RatingTestDatabase.h2()) {
             DataSource ds = db.dataSource;
-            JdbcJianghuDuelStore store = new JdbcJianghuDuelStore(ds);
+            JdbcJianghuDuelStore store = store(ds, Map.of());
             JianghuDuelService svc = new JianghuDuelService(() -> null, new JianghuDuelService.Ports() {}, store,
                     () -> 1_760_000_000_000L, () -> 801L);
 
@@ -222,8 +262,8 @@ class JianghuDuelSqlStoreTest {
             svc.createInvite(session(1001L, 1L), CreateJianghuDuelInviteRequest.newBuilder()
                     .setTargetPlayerId(2001L).setWritTier(JianghuWritTier.JIANGHU_WRIT_TIER_SILVER).build());
             assertThat(svc.applyBattleResult(
-                    battleEvent(7001L, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_005_000L),
-                    Map.of(1001L, 1L, 2001L, 1L))).isTrue();
+                    battleEvent(7001L, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_005_000L)))
+                    .isEqualTo(ResultOutcome.APPLIED);
 
             // 2. 构造玩家 1001 自创的万象残局 + 解题记录 + 关联录像引用（ref_count=1）
             try (Connection c = ds.getConnection(); var st = c.createStatement()) {
@@ -240,7 +280,9 @@ class JianghuDuelSqlStoreTest {
             }
 
             // 3. 执行 7 天删角收尾清理
-            MatchInternalServiceImpl.purgeRemovedRoleInTx(ds, 1001L, 1_760_000_010_000L);
+            while (!RemovedRolePurge.batch(ds, 1001L, 1_760_000_010_000L)) {
+                // 一批一批清到没有剩
+            }
 
             // 4. 校验 UGC 残局、解题记录、关联孤儿录像、1001 个人恩怨与冷却全部清净
             assertThat(queryCount(ds, "SELECT COUNT(*) FROM match_tactical_puzzle WHERE author_player_id=1001")).isZero();
@@ -257,8 +299,8 @@ class JianghuDuelSqlStoreTest {
             assertThat(peerGrudges.get(0).getPeerName()).isEmpty();
             assertThat(queryCount(ds, "SELECT COUNT(*) FROM match_grudge_applied WHERE battle_id=7001")).isEqualTo(1L);
             assertThat(svc.applyBattleResult(
-                    battleEvent(7001L, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_005_000L),
-                    Map.of(1001L, 1L, 2001L, 1L))).isFalse();
+                    battleEvent(7001L, 1001L, 2001L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 1_760_000_005_000L)))
+                    .isEqualTo(ResultOutcome.DUPLICATE);
         }
     }
 }

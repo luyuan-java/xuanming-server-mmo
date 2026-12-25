@@ -82,12 +82,12 @@ class PersistedAssetLedgerTest {
         }
         for (Case c : new Case[] {
                 new Case(EPOCH, 5, AssetSeqState.UNSEEN),
-                new Case(EPOCH, 1024, AssetSeqState.UNSEEN),
-                new Case(EPOCH, 1025, AssetSeqState.AHEAD_OF_WINDOW),
-                new Case(EPOCH, 4 + 1025, AssetSeqState.JUMP_TOO_FAR),
+                new Case(EPOCH, 256, AssetSeqState.UNSEEN),
+                new Case(EPOCH, 257, AssetSeqState.AHEAD_OF_WINDOW),
+                new Case(EPOCH, 4 + 257, AssetSeqState.JUMP_TOO_FAR),
                 new Case(EPOCH - 1, 1, AssetSeqState.STALE_EPOCH),
                 new Case(EPOCH + 1, 1, AssetSeqState.UNSEEN),
-                new Case(EPOCH + 1, 1025, AssetSeqState.JUMP_TOO_FAR),
+                new Case(EPOCH + 1, 257, AssetSeqState.JUMP_TOO_FAR),
                 new Case(EPOCH, 0, AssetSeqState.INVALID),
                 new Case(0, 1, AssetSeqState.INVALID)}) {
             PersistedAssetLedger.Outcome outcome = l.outcomeOf(GUILD_DEBIT, c.epoch(), c.seq());
@@ -126,9 +126,33 @@ class PersistedAssetLedgerTest {
                 PlayerState.newBuilder().setAssetLedger(AssetOpLedgerState.getDefaultInstance()).build());
         assertThat(empty.invalidReason()).isNull();
         assertThat(empty.classify(GUILD_DEBIT, EPOCH, 1)).isEqualTo(AssetSeqState.UNSEEN);
-        assertThat(empty.classify(GUILD_DEBIT, EPOCH, 1025)).isEqualTo(AssetSeqState.JUMP_TOO_FAR);
+        assertThat(empty.classify(GUILD_DEBIT, EPOCH, 257)).isEqualTo(AssetSeqState.JUMP_TOO_FAR);
         assertThat(empty.rejectionReason(GUILD_DEBIT, 1)).isZero();
         assertThat(empty.isPartial(GUILD_DEBIT, 1)).isFalse();
+    }
+
+    /** 窗口、跳号上限与调用方守卫同属一条证明（主仓 player-data-capacity-and-slimming-audit §7.1），与 C++ / Go 的取值逐项相等。 */
+    @Test
+    void 窗口与守卫的取值() {
+        assertThat(AssetLedgerRules.WINDOW_BITS).isEqualTo(256);
+        assertThat(AssetLedgerRules.WINDOW_WORDS).isEqualTo(4);
+        assertThat(AssetLedgerRules.MAX_SEQ_JUMP).isEqualTo(256);
+        assertThat(AssetLedgerRules.MAX_PARTIAL_SEQS).isEqualTo(256);
+        assertThat(AssetLedgerRules.MAX_REJECTIONS).isEqualTo(64);
+        assertThat(AssetLedgerRules.MAX_PENDING).isEqualTo(16);
+        assertThat(AssetLedgerRules.MAX_SPAN).as("另一半留给没被 scene 见过就终结的号").isEqualTo(128);
+    }
+
+    /** 旧的 1024 位账本（16 个字）按损坏处理：分类恒 INVALID，资产通道对该玩家关闭，不会被误读成「未见」。 */
+    @Test
+    void 旧宽度的账本判损坏() {
+        var old = sample(GUILD_DEBIT);
+        for (int i = AssetLedgerRules.WINDOW_WORDS; i < 16; i++) {
+            old.addSeenBits(0).addAppliedBits(0);
+        }
+        PersistedAssetLedger l = ledger(old);
+        assertThat(l.invalidReason()).contains("seen_bits 数量=16 应为 4");
+        assertThat(l.classify(GUILD_DEBIT, EPOCH, 1)).isEqualTo(AssetSeqState.INVALID);
     }
 
     @Test

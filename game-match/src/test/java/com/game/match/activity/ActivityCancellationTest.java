@@ -24,7 +24,7 @@ import org.junit.jupiter.api.Test;
 class ActivityCancellationTest {
     private static final String SECRET="activity-cancel-fixture-secret-0000000000001";
     private static final String METHOD=MatchInternalServiceImpl.CANCEL_METHOD;
-    private final MatchProperties properties=new MatchProperties(null,null,null,null,null,null,null,null,null,null,null,null,null);
+    private final MatchProperties properties=new MatchProperties(null,null,null,null,null,null,null,null,null,null,null,null);
     private StartActivityBattleRequest original() {
         return StartActivityBattleRequest.newBuilder().setRequestId(701).setBattleConfigId(1).addMemberPlayerIds(11)
             .setActivityContext(BattleActivityContext.newBuilder().setKind(eBattleActivityKind.BATTLE_ACTIVITY_KIND_GUILD_TRIAL)

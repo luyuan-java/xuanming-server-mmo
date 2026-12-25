@@ -83,8 +83,26 @@ public final class GmShutdownHandler {
     }
 
     public Reply shutdown(Request request) {
+        Reply refused = refusal(method, request);
+        if (refused != null) {
+            return refused;
+        }
+        Identity id = identity.get();
+        int count = affected.getAsInt();
+        log.warn("GM graceful shutdown accepted method={} zone={} node_id={} instance={} operator={} reason={} affected={}", method,
+                id.zoneId(), id.nodeId(), id.instanceId(), request.operator(), clip(decode(request.encodedReason())), count);
+        return new Reply(200, Map.of("affected_count", count), true);
+    }
+
+    /**
+     * 来源、节点在运行、签名信封三道校验，拒绝在这里打日志。停机之外的 GM 接口（scene 的查实体）也走这一道，各签各的方法名，
+     * 一个接口的签名拿不到另一个上用。
+     *
+     * @return 通过为 null，否则是要原样回给调用方的拒绝
+     */
+    public Reply refusal(String gmMethod, Request request) {
         if (!allowed(request.remoteAddr())) {
-            log.error("GM 停机请求被拒：不是本机来的 method={} remote={}", method, clip(request.remoteAddr()));
+            log.error("GM request rejected, not from this host method={} remote={}", gmMethod, clip(request.remoteAddr()));
             return forbidden();
         }
         Identity id = identity.get();
@@ -93,18 +111,15 @@ public final class GmShutdownHandler {
         }
         String reason = decode(request.encodedReason());
         GmRequestAuth.Result result = reason == null ? GmRequestAuth.Result.MALFORMED_ENVELOPE
-                : auth.verify(method, target(id.zoneId(), id.nodeId(), id.instanceId()),
+                : auth.verify(gmMethod, target(id.zoneId(), id.nodeId(), id.instanceId()),
                         new GmRequestAuth.Envelope(request.operator(), request.timestamp(), request.nonce(),
                                 request.signature()), reason);
-        if (result != GmRequestAuth.Result.OK) {
-            log.error("GM 停机请求被拒 method={} zone={} node_id={} result={} operator={} reason={}", method, id.zoneId(),
-                    id.nodeId(), result.logName(), clip(request.operator()), clip(reason));
-            return forbidden();
+        if (result == GmRequestAuth.Result.OK) {
+            return null;
         }
-        int count = affected.getAsInt();
-        log.warn("GM 停机已受理 method={} zone={} node_id={} instance={} operator={} reason={} 影响={}", method, id.zoneId(),
-                id.nodeId(), id.instanceId(), request.operator(), clip(reason), count);
-        return new Reply(200, Map.of("affected_count", count), true);
+        log.error("GM request rejected method={} zone={} node_id={} result={} operator={} reason={}", gmMethod, id.zoneId(),
+                id.nodeId(), result.logName(), clip(request.operator()), clip(reason));
+        return forbidden();
     }
 
     /** 本机来的（或打开了远程）才受理。对端地址是 IP 字面量，不会触发 DNS。 */
@@ -120,8 +135,8 @@ public final class GmShutdownHandler {
         return a.startsWith("127.") || a.equals("::1") || a.equals("0:0:0:0:0:0:0:1");
     }
 
-    /** 百分号解码；没有为空串；不合法为 null（按信封不合法拒）。 */
-    static String decode(String encoded) {
+    /** 原因头的百分号解码；没有为空串；不合法为 null（按信封不合法拒）。 */
+    public static String decode(String encoded) {
         if (encoded == null || encoded.isEmpty()) {
             return "";
         }

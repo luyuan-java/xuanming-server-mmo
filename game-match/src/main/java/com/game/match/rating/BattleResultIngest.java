@@ -99,7 +99,7 @@ public final class BattleResultIngest implements ResultConsumerControl {
     /**
      * @param topics          对局结果 topic 的规格（由本进程注入的 {@code KafkaNames} 构造：基名 {@code <ns>-battle-result}）
      * @param adminFactory    建 topic 管理客户端（每次核对新建一个、用完关闭）
-     * @param consumerFactory 建 KafkaConsumer（关自动提交、{@code earliest}；每次（重）启动消费循环新建一个，由循环关闭）
+     * @param consumerFactory 建 KafkaConsumer（关自动提交、不自动重置位点；每次（重）启动消费循环新建一个，由循环关闭）
      * @param handler         入账（{@code ratingStore::apply}）
      */
     public BattleResultIngest(Settings settings, BattleResultTopics topics, Supplier<TopicAdmin> adminFactory,
@@ -136,7 +136,7 @@ public final class BattleResultIngest implements ResultConsumerControl {
     }
 
     /**
-     * 生产用的 KafkaConsumer 工厂：关自动提交（入账成功才提交）、新消费组从最早位点开始（match 晚于 battle 启动时先发的结果不能丢）、
+     * 生产用的 KafkaConsumer 工厂：关自动提交（入账成功才提交）、不自动重置位点、
      * 不许自动建 topic（自动建出来的是 broker 默认分区数）。同组的多个 match 实例分摊分区，每条结果只被一个实例消费。
      *
      * @param group    消费组（{@code game.match.rating.consumer-group}，缺省 {@code <ns>-match-rating}，缺省命名空间下即 {@code game-match-rating}）
@@ -149,12 +149,17 @@ public final class BattleResultIngest implements ResultConsumerControl {
             p.put(ConsumerConfig.GROUP_ID_CONFIG, group);
             p.put(ConsumerConfig.CLIENT_ID_CONFIG, clientId);
             p.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
-            p.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+            p.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none"); // 从哪里读由消费循环定：没提交过的从头读，越界的停下来等人
             p.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
             p.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, Integer.toString(MAX_POLL_RECORDS));
             p.put(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, "500");
             return new KafkaConsumer<>(p, new StringDeserializer(), new ByteArrayDeserializer());
         };
+    }
+
+    /** 本副本消不消费对局结果（启不启动由 {@link #start()}）。 */
+    boolean consumes() {
+        return settings.enabled() || settings.requireDurability();
     }
 
     /**
@@ -168,8 +173,8 @@ public final class BattleResultIngest implements ResultConsumerControl {
             return;
         }
         if(settings.requireDurability()&&!durabilityVerified)requireDurableTopicBeforeAdmission();
-        if (!settings.enabled()&&!settings.requireDurability()) {
-            log.warn("[rating] game.match.rating.enabled=false：不消费对局结果，评分停在已有值（新号 1500），凑单退化为纯等待序");
+        if (!consumes()) {
+            log.warn("[rating] battle results are not consumed on this replica (game.match.rating.enabled=false, or a canary replica)");
             return;
         }
         running = true;

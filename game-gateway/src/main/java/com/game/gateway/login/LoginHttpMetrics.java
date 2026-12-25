@@ -6,15 +6,17 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * HTTP 登录 / 刷新令牌的结局计数（{@code game.gateway.login{endpoint, code}}，见 architecture.md §11）：每个进到 {@link LoginHttpService} 的请求
+ * HTTP 登录入口各端点的结局计数（{@code game.gateway.login{endpoint, code}}，见 architecture.md §11）：每个进到 {@link LoginHttpService} 的请求
  * 恰好计一次；请求体解析失败 / Content-Type 不对的由 Spring 默认回 400 / 415（同基线），不计。
- * 标签只有端点（login / refresh）与应答体业务码，不带账号 / 令牌 / IP / 上游 tip。已知组合启动时预先注册。线程安全。
+ * 标签只有端点与应答体业务码，不带账号 / 令牌 / IP / 上游 tip。登录、刷新、退出的已知组合启动时预先注册，其余端点首次出现时注册。
+ * 线程安全。
  */
 public final class LoginHttpMetrics {
 
     static final String NAME = "game.gateway.login";
     static final String LOGIN = "login";
     static final String REFRESH = "refresh";
+    static final String LOGOUT = "logout";
     static final String REAL_NAME = "real_name";
     static final String ACCOUNT_DELETION = "account_deletion";
 
@@ -23,15 +25,13 @@ public final class LoginHttpMetrics {
 
     public LoginHttpMetrics(MeterRegistry registry) {
         this.registry = registry;
-        for (String endpoint : List.of(LOGIN, REFRESH)) {
+        for (String endpoint : List.of(LOGIN, REFRESH, LOGOUT)) {
             for (int code : List.of(HttpLoginResponse.CODE_OK, HttpLoginResponse.CODE_AUTH_REJECTED,
-                    HttpLoginResponse.CODE_INTERNAL)) {
+                    HttpLoginResponse.CODE_RATE_LIMITED, HttpLoginResponse.CODE_INTERNAL)) {
                 counter(endpoint, code);
             }
         }
         counter(LOGIN, HttpLoginResponse.CODE_QUEUEING);
-        counter(LOGIN, HttpLoginResponse.CODE_RATE_LIMITED);
-        counter(REFRESH, HttpLoginResponse.CODE_RATE_LIMITED);
     }
 
     public void login(int code) {
@@ -40,6 +40,10 @@ public final class LoginHttpMetrics {
 
     public void refresh(int code) {
         counter(REFRESH, code).increment();
+    }
+
+    public void logout(int code) {
+        counter(LOGOUT, code).increment();
     }
 
     public void realName(int code) {
@@ -52,7 +56,7 @@ public final class LoginHttpMetrics {
 
     private Counter counter(String endpoint, int code) {
         return counters.computeIfAbsent(endpoint + "/" + code, k -> Counter.builder(NAME)
-                .description("HTTP 登录 / 刷新令牌的结局（HTTP 恒 200，按应答体的业务码分类）")
+                .description("Outcomes of the HTTP login endpoints by the code in the response body (HTTP status is always 200)")
                 .tag("endpoint", endpoint)
                 .tag("code", Integer.toString(code))
                 .register(registry));

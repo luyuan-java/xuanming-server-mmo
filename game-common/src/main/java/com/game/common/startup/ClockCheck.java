@@ -94,7 +94,8 @@ public final class ClockCheck {
         return reason;
     }
 
-    private static SSLContext clusterContext() throws Exception {
+    /** 只信本集群 CA 的 TLS 上下文；在 Pod 里访问 API server 用它（CA 文件由 kube-root-ca.crt 投影到固定路径）。 */
+    public static SSLContext clusterContext() throws Exception {
         KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
         trust.load(null, null);
         try (InputStream in = Files.newInputStream(Path.of(CLUSTER_CA))) {

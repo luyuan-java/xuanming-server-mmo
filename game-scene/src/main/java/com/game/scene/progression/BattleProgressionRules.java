@@ -2,12 +2,10 @@ package com.game.scene.progression;
 
 import com.game.battle.engine.BattleConstants;
 import com.game.player.store.state.BattleEconomyLedgerState;
-import com.game.proto.BattleCurrencyGain;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.eBattleOutcome;
 import com.game.proto.match.MatchMode;
 import com.game.scene.player.PlayerLevels;
-import com.game.scene.player.Wallet;
 import java.util.List;
 
 /**
@@ -25,6 +23,21 @@ public final class BattleProgressionRules {
     public static final long WEEK_MS = 7L * 86_400_000L;
     /** 战斗银两周上限最多滚存 3 周（软上限 30,000 → 90,000；硬封顶 45,000 → 135,000）。 */
     public static final long SILVER_ROLLOVER_MAX_WEEKS = 3L;
+    /** 胜局和达标平负各有一档奖励的对人模式。新模式加进这里，BattleProgressionReward 表就要补齐两行，缺行时场景拒绝启动。 */
+    static final List<Integer> PVP_PROGRESSION_MODES = List.of(
+            MatchMode.MATCH_MODE_5V5_VALUE,
+            MatchMode.MATCH_MODE_1V1_VALUE,
+            MatchMode.MATCH_MODE_PVP_TEAM_VALUE,
+            MatchMode.MATCH_MODE_POLARITY_5V5_VALUE,
+            MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
+            MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE,
+            MatchMode.MATCH_MODE_SEASON_TOURNAMENT_VALUE);
+    /** 只有胜局才有奖励的模式，表里各要有一行胜局。 */
+    static final List<Integer> WIN_ONLY_PROGRESSION_MODES = List.of(
+            MatchMode.MATCH_MODE_PVE_SOLO_VALUE,
+            MatchMode.MATCH_MODE_PVE_TEAM_VALUE,
+            MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE,
+            WUXING_TOWER_LOOKUP_MODE);
 
     private static long saturatedMul(long a, long b) {
         if (a == 0L || b == 0L) {
@@ -80,27 +93,27 @@ public final class BattleProgressionRules {
     public record BattleProgressionDelta(long expGain, long silverGain,
                                          int levelBefore, int levelAfter,
                                          long totalExpAfter, long nextLevelTotalExp,
-                                         long weeklySilverUsedAfter, long weeklySilverSoftCap,
+                                         long weeklySilverSoftCap,
                                          boolean silverDiminished, boolean leveledUp,
                                          boolean ledgerChanged, boolean usedTableSilver) {
         public static final BattleProgressionDelta NONE =
-                new BattleProgressionDelta(0L, 0L, 0, 0, 0L, 0L, 0L, 0L, false, false, false, false);
+                new BattleProgressionDelta(0L, 0L, 0, 0, 0L, 0L, 0L, false, false, false, false);
 
         public BattleProgressionDelta withLevelProgress(LevelProgressResult lp) {
             return new BattleProgressionDelta(
                     expGain, silverGain,
                     lp.levelBefore(), lp.levelAfter(),
                     lp.totalExpAfter(), lp.nextLevelTotalExp(),
-                    weeklySilverUsedAfter, weeklySilverSoftCap,
+                    weeklySilverSoftCap,
                     silverDiminished, lp.leveledUp(), ledgerChanged, usedTableSilver);
         }
 
-        public BattleProgressionDelta withSilverBlocked(long weeklySilverUsedBefore) {
+        public BattleProgressionDelta withSilverBlocked() {
             return new BattleProgressionDelta(
                     expGain, 0L,
                     levelBefore, levelAfter,
                     totalExpAfter, nextLevelTotalExp,
-                    weeklySilverUsedBefore, weeklySilverSoftCap,
+                    weeklySilverSoftCap,
                     false, leveledUp, ledgerChanged, false);
         }
     }
@@ -139,7 +152,7 @@ public final class BattleProgressionRules {
 
     /** 计算面板 / 战果展示用的本级经验进度（绝不因 GM 调级后 totalExp &lt; req(level) 下溢）。 */
     public static LevelExpDisplay computeLevelExpDisplay(int effectiveLevel, long totalExp, List<LevelExpRow> sortedRows) {
-        int lvl = PlayerLevels.effective(PlayerLevels.clampStored(effectiveLevel));
+        int lvl = PlayerLevels.effective(effectiveLevel);
         if (lvl >= PlayerLevels.MAX_LEVEL) {
             return new LevelExpDisplay(totalExp, 0L, 0L, 0L, true);
         }
@@ -170,7 +183,7 @@ public final class BattleProgressionRules {
         if (Long.compareUnsigned(expGain, room) > 0) {
             return null;
         }
-        int levelBefore = PlayerLevels.effective(PlayerLevels.clampStored(storedLevel));
+        int levelBefore = PlayerLevels.effective(storedLevel);
         long totalExpAfter = currentTotalExp + expGain;
         int storedLevelAfter;
         int levelAfter;
@@ -179,7 +192,7 @@ public final class BattleProgressionRules {
         boolean storedAtOrAboveMax = storedLevel < 0 || storedLevel >= PlayerLevels.MAX_LEVEL;
         if (sortedRows == null || sortedRows.isEmpty() || !validateLevelExpRows(sortedRows) || storedAtOrAboveMax) {
             storedLevelAfter = storedLevel;
-            levelAfter = PlayerLevels.effective(PlayerLevels.clampStored(storedLevel));
+            levelAfter = PlayerLevels.effective(storedLevel);
             leveledUp = false;
         } else {
             int targetLevel = 1;
@@ -199,7 +212,7 @@ public final class BattleProgressionRules {
             targetLevel = Math.min(targetLevel, PlayerLevels.MAX_LEVEL);
             int baseStored = storedLevel == 0 ? 1 : storedLevel;
             storedLevelAfter = Math.max(baseStored, targetLevel);
-            levelAfter = PlayerLevels.effective(PlayerLevels.clampStored(storedLevelAfter));
+            levelAfter = PlayerLevels.effective(storedLevelAfter);
             leveledUp = storedLevelAfter > baseStored;
         }
         LevelExpDisplay display = computeLevelExpDisplay(levelAfter, totalExpAfter, sortedRows);
@@ -208,35 +221,11 @@ public final class BattleProgressionRules {
     }
 
     public static boolean isPvpProgressionMode(int matchMode) {
-        return matchMode == MatchMode.MATCH_MODE_5V5_VALUE
-                || matchMode == MatchMode.MATCH_MODE_1V1_VALUE
-                || matchMode == MatchMode.MATCH_MODE_PVP_TEAM_VALUE
-                || matchMode == MatchMode.MATCH_MODE_POLARITY_5V5_VALUE
-                || matchMode == MatchMode.MATCH_MODE_SKILL_CLONE_VALUE
-                || matchMode == MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE
-                || matchMode == MatchMode.MATCH_MODE_SEASON_TOURNAMENT_VALUE;
+        return PVP_PROGRESSION_MODES.contains(matchMode);
     }
 
     public static boolean isGuildWarMode(int matchMode) {
         return BattleConstants.isGuildWarMatchMode(matchMode);
-    }
-
-    /** 提取结算里显式下发的银两（合并 gold_gain 与 currency_gains 中的 GOLD 条目）；溢出返回 -1。 */
-    public static long extractExplicitSilver(BattleSettlementData settlement) {
-        long explicit = settlement.getGoldGain();
-        if (explicit < 0L) {
-            return -1L;
-        }
-        for (BattleCurrencyGain gain : settlement.getCurrencyGainsList()) {
-            if (gain.getCurrencyType() == Wallet.GOLD) {
-                long amt = gain.getAmount();
-                if (amt < 0L || Long.MAX_VALUE - explicit < amt) {
-                    return -1L;
-                }
-                explicit += amt;
-            }
-        }
-        return explicit;
     }
 
     /** 判定单局是否具备基础经验/银两资格，返回查表键；无资格返回 null。 */
@@ -405,7 +394,6 @@ public final class BattleProgressionRules {
 
         long creditedSilver = rawSilver;
         boolean diminished = false;
-        long usedAfter = cand.getBattleSilverThisWeek();
         long softCap = 0L;
         boolean usedTableSilver = false;
 
@@ -429,10 +417,9 @@ public final class BattleProgressionRules {
                 usedTableSilver = true;
                 WeeklySilverEval eval = evaluateWeeklySilverCap(rawSilver, cand.getBattleSilverThisWeek(), effectiveRule);
                 creditedSilver = eval.creditedSilver();
-                usedAfter = eval.usedAfter();
                 diminished = eval.diminished();
                 if (creditedSilver != 0L) {
-                    cand.setBattleSilverThisWeek(usedAfter);
+                    cand.setBattleSilverThisWeek(eval.usedAfter());
                 }
             }
         }
@@ -446,7 +433,7 @@ public final class BattleProgressionRules {
         boolean ledgerChanged = weekReset || finalExp != 0L || (usedTableSilver && creditedSilver != 0L);
         BattleProgressionDelta delta = new BattleProgressionDelta(
                 finalExp, creditedSilver, 0, 0, 0L, 0L,
-                usedAfter, softCap, diminished, false, ledgerChanged, usedTableSilver);
+                softCap, diminished, false, ledgerChanged, usedTableSilver);
         return new PreparedEconomy(cand.build(), delta);
     }
 }

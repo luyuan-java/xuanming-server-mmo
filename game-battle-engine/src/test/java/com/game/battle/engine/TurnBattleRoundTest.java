@@ -279,16 +279,15 @@ class TurnBattleRoundTest {
         assertThat(rounds).as("多回合（不是 1 回合秒杀）").isGreaterThanOrEqualTo(3);
         assertThat(engine.outcome()).isEqualTo(BATTLE_OUTCOME_SIDE_A_WIN);
 
-        // 结算：击杀怪物累加经验 / 金币
-        BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
-        assertThat(settlement.getExpGain()).isEqualTo(50);
-        assertThat(settlement.getGoldGain()).isEqualTo(25);
+        // 结算按奖励档发，不读怪物表的经验与金币
+        TestTables.assertConfiguredRewards(engine.buildSettlement(PLAYER_A));
     }
 
     // 基线 PlayerDefeatYieldsNoReward（test.cpp:948-969）【C++ 断言】
     @Test
     void 玩家战败不发奖() {
         MemoryBattleData data = standard();
+        TestTables.configureRandomRewardPool(data, 0, 6);
         int bossTableId = 7001;
         MonsterTable.Builder boss = data.addMonster(bossTableId);
         boss.setHealth(100000);   // 打不死
@@ -304,9 +303,7 @@ class TurnBattleRoundTest {
         engine.submitAction(PLAYER_A, action(BATTLE_ACTION_ATTACK, MONSTER_ID));
         engine.resolveCurrentRound();
         assertThat(engine.outcome()).as("玩家败").isEqualTo(BATTLE_OUTCOME_SIDE_B_WIN);
-        BattleSettlementData settlement = engine.buildSettlement(PLAYER_A);
-        assertThat(settlement.getExpGain()).as("败方无奖励").isZero();
-        assertThat(settlement.getGoldGain()).isZero();
+        TestTables.assertNoRewards(engine.buildSettlement(PLAYER_A));
     }
 
     // 基线 DerivedPhysicalAttackIsAdditiveOnBasicAttack（test.cpp:975-994）【C++ 断言】
@@ -389,8 +386,8 @@ class TurnBattleRoundTest {
         BattleEventItem damage = firstEvent(result, BATTLE_EVENT_DAMAGE);
         assertThat(damage).isNotNull();
         assertThat(damage.getSourceId()).as("A 速度快，先出手").isEqualTo(PLAYER_A);
-        // 31 × 0.3 = 9.3 → 向上取整 10；PVE 口径（不乘系数）是 31
-        assertThat(damage.getValue()).isEqualTo(10);
+        // 31 × 0.25 = 7.75 → 向上取整 8；PVE 口径（不乘系数）是 31
+        assertThat(damage.getValue()).isEqualTo(8);
     }
 
     // 基线 MonsterRowWithoutStatsFallsBackToDefaults（test.cpp:1096-1128）【C++ 断言】
@@ -551,6 +548,7 @@ class TurnBattleRoundTest {
         assertThat(first.getState().getRoundIndex()).isEqualTo(2);
         assertThat(first.getState().getOutcome()).isEqualTo(BATTLE_OUTCOME_ONGOING);
         assertThat(first.getState().getActionDeadlineMs()).as("由节点回填").isZero();
+        assertThat(first.getState().getActionWindowStartMs()).as("由节点回填").isZero();
 
         TurnResultS2C second = engine.resolveCurrentRound();
         assertThat(second.getRoundIndex()).isEqualTo(2);

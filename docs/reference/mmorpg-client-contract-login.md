@@ -171,7 +171,7 @@
 
 - **gate TCP 路径（旧路径，robot_smoke 走这条）**：请求经 gate 转发时带着 SessionDetails 且 `session_id>0`（`loginlogic.go:82`）。
 - **HTTP 路径（新路径）**：Java Gateway 的 `POST /api/login` 直接调 gRPC，不带 session（`loginlogic.go:116-141`）。这条路只做认证、签 token、返回角色列表，**不绑定会话**。之后客户端还必须在 gate 的 TCP 上再发一次 `Login{auth_type:"access_token"}` 来完成绑定（`robot/main.go:794-853`）。
-- 旧路径有一个开关：`LegacyGateLoginEnabled`，默认 true（login.yaml:286，`go/login/internal/config/config.go:87`）。设为 false 后旧路径直接返回 2015（`loginlogic.go:102-109`）。
+- 旧路径有一个开关：`LegacyGateLoginEnabled`，默认 true（login.yaml:286，`go/login/internal/config/config.go:87`）。设为 false 后旧路径直接返回 2062（`loginlogic.go:102-109`）。
 
 robot_smoke 的配置 `robot/etc/robot_smoke.yaml` 没有设置 `use_http_login`，默认 false（`robot/config/config.go:75-87`）。因此机器人走的是：HTTP assign-gate → TCP → `Login{account, password}`，此时 **auth_type 为空**（`robot/main.go:701-706, 788-791`）。
 
@@ -224,11 +224,12 @@ robot_smoke 使用的口令是 `password: "<robot 冒烟配置里的开发口令
 |---|---|
 | 2000 kLoginAccountNotFound | 任何认证失败（§4.2） |
 | 2005 kLoginInProgress | 账号锁已被占用，或加锁时 Redis 出错 |
-| 2015 kLoginUnknownError | 旧路径开关被关闭 |
+| 2062 kLoginLegacyGateLoginDisabled | 旧路径开关被关闭 |
+| 2063 kLoginGateTicketAccountMismatch | 这条连接的 gate 票据发给了别的账号 |
 | 2018 kLoginSessionIdNotFound | 写在代码里（`loginlogic.go:143-147`），但旧路径判定已经要求 session_id>0，**实际走不到** |
 | 2023 kLoginRedisSetFailed | 写 login_session、设备集合 pipeline 或 SCARD 失败 |
 | 2024 kTooManyDevices | 设备数超过 3 |
-| （gRPC error）→ 客户端看到 1003 | 读取或初始化账号目录失败（`loginlogic.go:191-194`，返回 `nil, err`），客户端按 §2.2 的方式收到 1003 |
+| 2029 kLoginAccountDataLoadFailed | 读取或初始化账号目录失败（`account_directory.go` 的 `loginDirectoryFailureTip`）；HTTP 路径同码 |
 
 ---
 
@@ -242,9 +243,9 @@ robot_smoke 使用的口令是 `password: "<robot 冒烟配置里的开发口令
 
 ### 5.2 参数默认值与校验
 
-- **class_id**：0 表示取 `ClassTableManagerInstance.FindAll()[0].Id`，也就是 `generated/tables/class.json` 按文件顺序的第一行，**id=1**（164-168 行）。非 0 但不在 Class 表里（id 1–9）→ 2015（169-173 行）。
-- **gender**：0 表示 1；大于 2 → 2015（174-182 行）。
-- **appearance_id**：`""` 合法，并**保持为空**，不自动分配。非空时必须在以下白名单内，否则 2015（183-187 行；`character_appearance.go:5-16`）：
+- **class_id**：0 表示取 `ClassTableManagerInstance.FindAll()[0].Id`，也就是 `generated/tables/class.json` 按文件顺序的第一行，**id=1**（164-168 行）。非 0 但不在 Class 表里（id 1–9）→ 1005（169-173 行）。
+- **gender**：0 表示 1；大于 2 → 1005（174-182 行）。
+- **appearance_id**：`""` 合法，并**保持为空**，不自动分配。非空时必须在以下白名单内，否则 1005（183-187 行；`character_appearance.go:5-16`）：
   `00_reference_topright_boy`、`01_ice_sword_girl`、`02_fire_talisman_boy`、`03_lotus_healer_girl`、`04_mountain_guardian_boy`、`05_celestial_musician_girl`、`06_thunder_caster_boy`、`07_moon_shadow_assassin_girl`、`08_alchemy_prodigy_boy`、`09_bamboo_archer_girl`、`10_crimson_spear_girl`、`14_short_hair_snow_summoner_girl`、`15_water_dragon_scholar_boy`、`17_ghost_script_calligrapher_boy`、`20_star_formation_master_girl`。
 - **每账号角色上限**：已有角色数 **≥ `MaxPlayersPerAccount`** 时返回 2001。这个值在 login.yaml 里没有配置，使用 config.go:381 的**默认值 5**（157-161 行）。
 - **并发锁**：`account_lock:create:{account}`，TTL 20s，拿不到返回 2005（117-125 行）。
@@ -268,7 +269,7 @@ Schema 是 `RoleNameRuleTable{id=1,min_chars=2,max_chars=3,generated_prefix=4,ge
 - 前缀字符数 + suffix_len 落在 [min, max] 内
 - max_generate_attempts 在 [1, 10] 内
 
-任一项不满足就返回 **2020**（193-198 行）。
+任一项不满足就返回 **2060**（193-198 行）。
 
 **玩家提交名字时的归一化与判定**（`playername.Normalize`，playername.go:144-167）：
 
@@ -289,7 +290,7 @@ Schema 是 `RoleNameRuleTable{id=1,min_chars=2,max_chars=3,generated_prefix=4,ge
 - 每位取 1 个随机字节 b：b ≥ 252 丢弃重取，否则取字母表第 `b % 36` 个字符。
 - 撞名（Taken）就重新生成，最多 5 次。
 - 整个登记步骤总预算 3s，单次登记 1s，剩余预算不足 1s 时不再尝试（createplayerlogic.go:45；playernamereg.go:40）。
-- 全部撞名、预算耗尽或注册表不可用 → 2020。
+- 全部撞名、预算耗尽或注册表不可用 → 2060。
 
 名字唯一性以 data_service 的 `player_name` 表为准，全服唯一。登记在发号之后、登记 home zone 之前（createplayerlogic.go:231-255）。
 
@@ -311,14 +312,13 @@ Schema 是 `RoleNameRuleTable{id=1,min_chars=2,max_chars=3,generated_prefix=4,ge
 | 2028 kLoginSessionNotFound | `login_session:{sid}` 不存在 |
 | 2005 kLoginInProgress | 建角锁已被占用；或围栏写返回 −1 且回读确认未写入（626-635、647-649 行） |
 | 2000 kLoginAccountNotFound | 账号目录键不存在（136-139 行） |
-| 2021 kLoginRedisError | 读账号目录遇到其它 Redis 错误。但代码返回的是 `resp, err`（141-143 行），gRPC 会丢掉 resp，**客户端实际看到 1003** |
-| 2022 kLoginDataParseFailed | 账号目录反序列化失败 |
+| 2029 kLoginAccountDataLoadFailed | 读账号目录失败，含反序列化失败（键不存在回 2000） |
 | 2001 kLoginAccountPlayerFull | 角色数已达 5 |
-| 2015 kLoginUnknownError | class_id 不存在、gender > 2、appearance_id 不在白名单 |
+| 1005 kInvalidParameter | class_id 不存在、gender > 2、appearance_id 不在白名单 |
 | 2034 kRoleNameSensitive | 名字命中敏感词 |
 | **2032 kRoleNameInvalid** | 名字不合法（UTF-8、长度、字符集），或 data_service 复检不通过。**`parameters = ["2","12"]`**，即 min 和 max 的十进制字符串（332-334 行） |
 | 2033 kRoleNameTaken | 名字被别人占用，且不符合丢响应重试的条件 |
-| 2020 kLoginDataSerializeFailed | 读表失败、发号失败、名字登记故障、生成名用尽或超预算、home zone 登记失败、序列化失败 |
+| 2060 kLoginCreatePlayerBusy | 读表失败、发号失败、名字登记故障、生成名用尽或超预算、home zone 登记失败、序列化失败 |
 | 2023 kLoginRedisSetFailed | 围栏写报错或结果未知，回读后确认未写入或无法判定 |
 
 ---
@@ -372,8 +372,8 @@ Schema 是 `RoleNameRuleTable{id=1,min_chars=2,max_chars=3,generated_prefix=4,ge
 | 2005 kLoginInProgress | 本连接已绑定别的角色；或同一角色的 EnterGame 异步链还没结束 |
 | 2057 kLoginRoleTradeFrozen | 角色正处于聚宝斋角色交易挂单冻结期，禁止进游戏 |
 | 2058 kLoginEnterGameBusy | 预加载池已满（进场链未启动），客户端可退避重试 |
-| 2000 kLoginAccountNotFound | 读账号目录失败，包括键不存在（141-146 行） |
-| 2022 kLoginDataParseFailed | 账号目录反序列化失败 |
+| 2000 kLoginAccountNotFound | 账号目录键不存在 |
+| 2029 kLoginAccountDataLoadFailed | 读账号目录失败，含反序列化失败（键不存在回 2000） |
 
 ---
 
@@ -403,6 +403,7 @@ Schema 是 `RoleNameRuleTable{id=1,min_chars=2,max_chars=3,generated_prefix=4,ge
 | 同一账号并发 Login | 后到的那个收到 2005 |
 | 设备数超限（处于 Login→EnterGame 窗口的连接超过 3 条） | 2024 |
 | 同一角色并发 EnterGame，或上一条异步链还没结束 | 2005。压测记录里有 `enter game: server error id:2005`（`robot/login_test_results.csv:12`） |
+| 角色所在的场景节点刚死，或上一次离场还没写回完，或 scene-manager 正在重启 | 26 照常成功，79 晚到；等不到推 23 {3023}，可在同一连接上重试。C++/Go 版至多等 25 s（`location-release-binding.md` §19.9），Java 版至多 35 s（2026-12-24 起，原为回 2005；architecture.md §4.1「等归属的进游戏」）。客户端等 79 的上限是 60 s |
 | **顶号**：旧会话仍在线，新连接对同一角色 EnterGame | 旧连接先收到 **msg 34**，负载 `MessageContent{message_id:34, serialized: GameKickPlayerRequest{reason: TipInfoMessage{id: 2017 kLoginBeKickByAnOtherAccount}}}`，随后 gate 执行 `shutdown()`（`gate_event_handler.cpp:108-140`；`GameKickPlayerRequest{TipInfoMessage reason=1; string operator=2}` 见 `proto/scene/client_player_common.proto:12-15`）。新连接收到正常的 26 应答，接着收到 79 |
 | **短线重连**：旧会话处于断线租约内（30s）且账号相同 | 不踢任何连接；新连接正常收到 26，接着收到 79；location 只决定 zone，zone 内落默认主世界人数最少的频道（scene 契约 §1 第 5 条）。location 在别的 zone 时 26 之后是一条 124（GO-5，见下面「跨区重定向」一行） |
 | 租约过期，或曾经 LeaveGame | 按 FirstLogin 处理 |
@@ -434,12 +435,12 @@ Schema 是 `RoleNameRuleTable{id=1,min_chars=2,max_chars=3,generated_prefix=4,ge
 | 码 | 名字 | 码 | 名字 |
 |---|---|---|---|
 | 1003 | kServiceUnavailable | 2011 | kLoginEnterGameGuid |
-| 1005 | kInvalidParameter（路由服） | 2015 | kLoginUnknownError |
+| 1005 | kInvalidParameter（路由服；建角参数非法） | 2063 | kLoginGateTicketAccountMismatch |
 | 1010 | kMessageSizeExceeded | 2017 | kLoginBeKickByAnOtherAccount |
 | 1014 | kRequestMessageParseError | 2018 | kLoginSessionIdNotFound |
-| 2000 | kLoginAccountNotFound | 2020 | kLoginDataSerializeFailed |
+| 2000 | kLoginAccountNotFound | 2060 | kLoginCreatePlayerBusy |
 | 2001 | kLoginAccountPlayerFull | 2021 | kLoginRedisError |
-| 2005 | kLoginInProgress | 2022 | kLoginDataParseFailed |
+| 2005 | kLoginInProgress | 2029 | kLoginAccountDataLoadFailed |
 | 2023 | kLoginRedisSetFailed | 2024 | kTooManyDevices |
 | 2028 | kLoginSessionNotFound | 2032 | kRoleNameInvalid（params [min,max]） |
 | 2033 | kRoleNameTaken | 2034 | kRoleNameSensitive |

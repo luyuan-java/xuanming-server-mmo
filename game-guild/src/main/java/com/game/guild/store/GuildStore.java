@@ -7,7 +7,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
-import java.util.function.Consumer;
 
 /**
  * 帮会的权威存储（mmorpg go/guild internal/data 的 guild_repo.go 写 / 读 MySQL 部分 + guild_manage_repo.go 的 Java 版；
@@ -44,18 +43,6 @@ public interface GuildStore {
     @FunctionalInterface
     interface OfficerCaps {
         OptionalInt maxOfficers(int level);
-    }
-
-    /**
-     * 事务内合服闸门（基线 FenceFunc + checkFence，economy_repo.go:159-160、:323-335）：入参是事务内 {@code FOR UPDATE} 读到的
-     * guild.zone_id。返回 true = 合服中；抛任何异常 = 闸门读不出来，按合服中处理（fail-closed）——两者都回
-     * {@link GuildReject#ZONE_MERGING}。4.4 的服务传 {@link #OPEN}（D4：MergeFence.NONE）。
-     */
-    @FunctionalInterface
-    interface ZoneFence {
-        boolean merging(int zoneId) throws Exception;
-
-        ZoneFence OPEN = zoneId -> false;
     }
 
     // ================================================================ 结果
@@ -159,8 +146,9 @@ public interface GuildStore {
      *
      * @param zoneId    删除事务内 {@code FOR UPDATE} 读到的归属区——清榜唯一可信的输入（缓存里的 zone 合服后会陈旧一个 TTL）
      * @param memberIds 解散前的全部成员，player_id 无符号升序；既是推送收件人来源，也是要失效的映射键
+     * @param forfeitedFeudId 随解散判给对手的那场约战；0 = 没有
      */
-    record Disbanded(long guildId, int zoneId, long actorId, List<Long> memberIds) {
+    record Disbanded(long guildId, int zoneId, long actorId, List<Long> memberIds, long forfeitedFeudId) {
         public Disbanded {
             memberIds = List.copyOf(memberIds);
         }
@@ -219,26 +207,22 @@ public interface GuildStore {
     record ApplicantRow(long playerId, long applyMs, long expireMs) {
     }
 
-    /** 排行重建的一行权威数据（G10）。 */
-    record GuildScore(long guildId, int zoneId, long score) {
-    }
-
-    /** 带递增版本号的帮会权威积分行（写分同事务 score_version + 1，对齐 Go guild_repo.go）。 */
+    /** 排行榜的一行权威数据（G10）：{@code scoreVersion} 只增不减，写榜脚本凭它丢掉旧分。{@code zoneId} 是原始区，不折合并。 */
     record VersionedScore(long guildId, int zoneId, long score, long scoreVersion) {
     }
 
-    /** 账号注销帮会收尾结果：不在帮、普通离帮、帮主自动让位或单人帮解散。 */
-    record DeletionOutcome(Kind kind, long guildId, int zoneId, long newLeaderId, List<Long> remainingMembers) {
+    /**
+     * 注销收尾里已提交的一批：不在帮、普通离帮、帮主自动让位或单人帮解散。
+     *
+     * @param more 可能还有剩，要再调一次
+     */
+    record DeletionOutcome(Kind kind, long guildId, int zoneId, long newLeaderId, List<Long> remainingMembers, boolean more) {
         public enum Kind {
             NOT_IN_GUILD, REMOVED, LEADER_TRANSFERRED, DISBANDED
         }
 
         public DeletionOutcome {
-            remainingMembers = remainingMembers == null ? List.of() : List.copyOf(remainingMembers);
-        }
-
-        public DeletionOutcome(Kind kind, long guildId, int zoneId, long newLeaderId) {
-            this(kind, guildId, zoneId, newLeaderId, List.of());
+            remainingMembers = List.copyOf(remainingMembers);
         }
     }
 
@@ -307,11 +291,11 @@ public interface GuildStore {
     /**
      * 解散（guild_manage_repo.go:2227-2384；spec §3.6；子预算 2500 ms）。授权只看 guild.leader_id（不看 role）：不是 → 在同一把 guild 行锁下
      * 普通读操作者的成员行，仍是成员 → RANK_TOO_LOW、已不是成员 → NOT_MEMBER（服务对旧客户端两者都回 14005，带 expected_guild_id 的
-     * NOT_MEMBER 回 14002，mmorpg client-request-ordering.md O14）；锁住 guild 行后按行里的 zone_id 调 {@code fence} → ZONE_MERGING。
+     * NOT_MEMBER 回 14002，mmorpg client-request-ordering.md O14）。
      * 删全体成员行（先于删申请）、本帮申请与成员们在别帮的申请、4.5 / 4.6 钩子、最后删 guild 行。
-     * 拒绝：GUILD_GONE / RANK_TOO_LOW / NOT_MEMBER / ZONE_MERGING / WRITE_CONFLICT。
+     * 拒绝：GUILD_GONE / RANK_TOO_LOW / NOT_MEMBER / WRITE_CONFLICT。
      */
-    TxOutcome<Disbanded> disbandGuild(long guildId, long actorId, long nowMs, ZoneFence fence, Deadline deadline);
+    TxOutcome<Disbanded> disbandGuild(long guildId, long actorId, long nowMs, Deadline deadline);
 
     /**
      * 改公告（guild_manage_repo.go:2386-2429；spec §3.7）。长度由服务校验。拒绝：GUILD_GONE / ANNOUNCEMENT_FORBIDDEN（不在该帮或
@@ -337,9 +321,6 @@ public interface GuildStore {
     /** 非锁定读权威 role（MemberRole，M4）：只给只读 RPC（列待审）授权与预读答复用，写路径必须在事务里复核。空 = 不是成员。 */
     OptionalInt memberRole(long guildId, long playerId, Deadline deadline);
 
-    /** 帮会归属区的非锁定读（authoritativeZoneID，G8）；空 = 帮会不存在。清榜在帮会行仍在时用它取权威 zone。 */
-    OptionalInt guildZoneId(long guildId, Deadline deadline);
-
     /** 按 I1 统计帮会有效待审数（A13），供 GuildInfo.pending_application_count 现算（不进缓存）。 */
     long countLiveApplications(long guildId, long nowMs, Deadline deadline);
 
@@ -349,37 +330,16 @@ public interface GuildStore {
     /** 帮会有效申请（I1 过滤），apply_ms 升序、player_id 升序，至多 limit 条（A15）；limit ≤ 0 返回空。 */
     List<ApplicantRow> listApplicants(long guildId, long nowMs, int limit, Deadline deadline);
 
-    /** 全表 (guild_id, zone_id, score)（G10）：排行重建的唯一数据源（score 是权威分，ZSET 由它重建）。 */
-    List<GuildScore> allGuildScores(Deadline deadline);
+    /** 全表积分（G10）：启动期重建排行的底稿。 */
+    List<VersionedScore> allVersionedGuildScores(Deadline deadline);
+
+    /** 这些帮会此刻的积分，不存在的不在结果里：重建与合服折叠落笔前按批复核用。 */
+    List<VersionedScore> guildScores(List<Long> guildIds, Deadline deadline);
 
     /**
-     * 同 {@link #allGuildScores}，逐行交给 {@code sink}（启动期重建排行用：rank 的 {@code RankSource.scan}）。sink 抛的异常原样上抛，
-     * SQL 故障抛 {@link com.game.common.deadline.Deadline.DependencyException}。
+     * 账号注销删角收尾，一次调用一个事务清一批（对齐 docs/design/account-deletion.md）：先离帮——普通成员直接退帮，帮主按
+     * 「职位最高→累计帮贡最多→入帮最早→player_id 最小」自动让位，仅剩帮主一人时解散帮会；再清他自己的行。
+     * 角色行还在、数据库出错或超时一律抛出，这一批不提交。
      */
-    void scanGuildScores(Deadline deadline, Consumer<GuildScore> sink);
-
-    /** 单个帮会的 (guild_id, zone_id, score)；不存在返回空（Java 增项：入榜 / 校对单帮用，与 G10 同列）。 */
-    Optional<GuildScore> guildScore(long guildId, Deadline deadline);
-
-    /**
-     * 原子更新帮会积分并在同一事务内递增 {@code score_version}；帮会不存在返回空（对齐 Go {@code UpdateGuildScore}）。
-     */
-    default Optional<VersionedScore> updateGuildScore(long guildId, long score, Deadline deadline) {
-        return Optional.empty();
-    }
-
-    /** 全表带版本号的权威积分快照（{@code SELECT guild_id, zone_id, score, score_version FROM guild}）。 */
-    default List<VersionedScore> allVersionedGuildScores(Deadline deadline) {
-        return allGuildScores(deadline).stream()
-                .map(s -> new VersionedScore(s.guildId(), s.zoneId(), s.score(), 0L))
-                .toList();
-    }
-
-    /**
-     * 账号注销删角收尾：普通成员直接退帮，帮主按「职位最高→累计帮贡最多→入帮最早→player_id 最小」自动让位，
-     * 仅剩帮主一人时自动解散帮会并清理成员与待审申请（对齐 docs/design/account-deletion.md）。
-     */
-    default DeletionOutcome purgeDeletedPlayer(long playerId, long nowMs, Deadline deadline) {
-        return new DeletionOutcome(DeletionOutcome.Kind.NOT_IN_GUILD, 0L, 0, 0L);
-    }
+    DeletionOutcome purgeDeletedPlayer(long playerId, long nowMs, Deadline deadline);
 }

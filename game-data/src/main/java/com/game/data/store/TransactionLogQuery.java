@@ -1,6 +1,8 @@
 package com.game.data.store;
 
+import com.game.data.consume.AuditTopicScalingPolicy;
 import java.util.List;
+import java.util.stream.IntStream;
 
 /**
  * 流水筛选查询的参数（{@link TransactionLogMapper#query}）。等值条件为 null = 不过滤；时间窗半开 [since, until)；
@@ -11,6 +13,8 @@ import java.util.List;
  */
 public final class TransactionLogQuery {
 
+    private static final List<Integer> SHARDS = IntStream.range(0, AuditTopicScalingPolicy.SHARD_COUNT).boxed().toList();
+
     private final Long fromPlayer;
     private final Long toPlayer;
     private final Long itemUuid;
@@ -18,6 +22,7 @@ public final class TransactionLogQuery {
     private final Integer itemConfigId;
     private final Integer currencyType;
     private final boolean acquisitionsOnly;
+    private final boolean paidToOthers;
     private final List<Integer> reasons;
     private final long since;
     private final long until;
@@ -33,6 +38,7 @@ public final class TransactionLogQuery {
         this.itemConfigId = b.itemConfigId;
         this.currencyType = b.currencyType;
         this.acquisitionsOnly = b.acquisitionsOnly;
+        this.paidToOthers = b.paidToOthers;
         this.reasons = b.reasons == null ? List.of() : List.copyOf(b.reasons);
         this.since = b.since;
         this.until = b.until;
@@ -54,6 +60,7 @@ public final class TransactionLogQuery {
         b.itemConfigId = itemConfigId;
         b.currencyType = currencyType;
         b.acquisitionsOnly = acquisitionsOnly;
+        b.paidToOthers = paidToOthers;
         b.reasons = reasons;
         b.since = since;
         b.until = until;
@@ -61,6 +68,11 @@ public final class TransactionLogQuery {
         b.afterTxId = afterTxId;
         b.fetch = fetch;
         return b;
+    }
+
+    /** 流水的全部分桶；每个桶各取一段再归并。 */
+    public List<Integer> getShards() {
+        return SHARDS;
     }
 
     public Long getFromPlayer() {
@@ -90,6 +102,11 @@ public final class TransactionLogQuery {
     /** 只要获得方的行（回收匹配规则，data-ops-spec §5.2）：{@code to_player <> 0}，且货币行的 delta > 0。 */
     public boolean isAcquisitionsOnly() {
         return acquisitionsOnly;
+    }
+
+    /** 只要付给另一名玩家、又没走资产通道的扣款（附加信息带 {@link com.game.audit.PaidTo#MARKER}）。 */
+    public boolean isPaidToOthers() {
+        return paidToOthers;
     }
 
     public List<Integer> getReasons() {
@@ -124,6 +141,7 @@ public final class TransactionLogQuery {
         private Integer itemConfigId;
         private Integer currencyType;
         private boolean acquisitionsOnly;
+        private boolean paidToOthers;
         private List<Integer> reasons;
         private long since;
         private long until = Long.MAX_VALUE;
@@ -166,6 +184,11 @@ public final class TransactionLogQuery {
 
         public Builder acquisitionsOnly(boolean v) {
             acquisitionsOnly = v;
+            return this;
+        }
+
+        public Builder paidToOthers(boolean v) {
+            paidToOthers = v;
             return this;
         }
 

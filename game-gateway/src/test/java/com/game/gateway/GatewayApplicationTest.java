@@ -13,22 +13,14 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.util.List;
-import java.util.UUID;
-import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.ApplicationArguments;
-import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
-import org.springframework.core.Ordered;
-import org.springframework.core.annotation.Order;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -44,34 +36,16 @@ import org.springframework.test.web.servlet.MockMvc;
 @AutoConfigureMockMvc
 @AutoConfigureObservability(tracing = false)
 // game.zone-id 显式钉住，免得开发机上的 GAME_ZONE_ID 环境变量改掉默认区服。
-@TestPropertySource(properties = {GatewayConfiguration.TOKEN_SECRET_ENV + "=boot-test-secret", "game.zone-id=1",
+@TestPropertySource(properties = {GatewayConfiguration.TOKEN_SECRET_ENV + "=boot-test-secret", "game.zone-id=1", "game.run-mode=dev",
         "management.server.port=0",
         "spring.autoconfigure.exclude=com.game.discovery.sql.AuthorityDataSourcePolicy",
         "spring.sql.init.mode=always",
+        "spring.sql.init.schema-locations=classpath:db/game-gateway-schema.sql",
         // 仅H2 Web接缝预建schema；不造BootGrant/I3，不隔离HTTP令牌或管理端口安全配置
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.url=jdbc:h2:mem:gwapp;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
         "spring.datasource.username=sa", "spring.datasource.password="})
 class GatewayApplicationTest {
-
-    /** 与 GatewayStoreSqlTest 同形：只给本测试内存库登记显式路由原件，生产缺件仍拒绝启动。 */
-    @TestConfiguration(proxyBeanMethods = false)
-    @Order(Ordered.HIGHEST_PRECEDENCE)
-    static class RouteFixture implements ApplicationRunner {
-        private final DataSource dataSource;
-
-        RouteFixture(DataSource dataSource) {
-            this.dataSource = dataSource;
-        }
-
-        @Override
-        public void run(ApplicationArguments args) throws Exception {
-            try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-                statement.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,zone_id INT UNSIGNED NOT NULL)");
-                com.game.common.player.RouteAuthorityInitializer.initialize(connection, UUID.randomUUID().toString(), List.of(1), schemaPrincipal(connection));
-            }
-        }
-    }
 
     @MockitoBean
     private RedissonClient redisson;
@@ -134,5 +108,4 @@ class GatewayApplicationTest {
                 .contains("game_gateway_assign_gate_total{application=\"game-gateway\",code=\"0\",reason=\"ok\"} 0")
                 .doesNotContain("zone_id");
     }
-    private static String schemaPrincipal(java.sql.Connection connection)throws java.sql.SQLException{try(var statement=connection.createStatement();var rows=statement.executeQuery("SELECT CURRENT_USER()")){if(!rows.next())throw new java.sql.SQLException("缺少实际schema主体");return rows.getString(1);}}
 }

@@ -3,52 +3,83 @@ package com.game.trade.commerce;
 import static com.game.trade.commerce.CommerceRules.CONFLICT;
 import static com.game.trade.commerce.CommerceRules.ENDED;
 import static com.game.trade.commerce.CommerceRules.INVALID;
-import static com.game.trade.commerce.CommerceRules.MISSING;
 import static com.game.trade.commerce.CommerceRules.REQUEST_CONFLICT;
 import static com.game.trade.commerce.CommerceRules.SELF;
 import static com.game.trade.commerce.CommerceRules.SETTLED;
+import static com.game.trade.rules.TradeTips.COUNTERPARTY_UNKNOWN;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.api.proto.SessionContext;
+import com.game.common.deadline.Deadline;
 import com.game.proto.trade.SellerCreditView;
 import com.game.proto.trade.TradeCommerceWorkflow;
+import com.game.trade.commerce.CommerceRules.Refusal;
+import com.game.trade.commerce.ManualContractPlanner.NotAllowedException;
+import com.game.trade.commerce.ManualContractPlanner.VersionChangedException;
 import com.game.trade.store.pb.TradeCommerceRow;
-import java.math.BigInteger;
+import com.game.trade.store.pb.TradeSellerCreditRow;
+import com.game.trade.store.pb.TradeSellerReviewRow;
+import com.game.trade.store.pb.TradeSellerViolationRow;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * 卖家店铺信用评分服务：
+ * 类店铺卖家信用（规则同 Go {@code seller_credit.go}，docs/design/jubaozhai-market.md §15.11～§15.14）：
  * <ul>
- *   <li>按 {@code (sellerPlayerId, ownerRevision)} 严格隔离每一任持有者的店铺评分，官方过户换人立即清空重算；</li>
- *   <li>同一持有周期内，单纯换 IP（出差/切 5G）或同 IP 换常用设备零影响；仅当同时命中「陌生新设备 + IP 变化」时直接将正面信用清 0，但保留历史差评与违约计数严禁洗白；</li>
- *   <li>评价强制绑定原成交 {@code ownerRevision}、禁止同账号/同 IP/同设备互刷，支持最低计分金额、7 日配对上限与异地换机后好评冷静期。</li>
+ *   <li>每名角色一行档案，存现任主人的；官方过户时整行换成新主人的初始档案，买高分老号行骗没有用；</li>
+ *   <li>来源（公网网段、设备摘要）只取 gate 签名的会话；没见过的设备出现在没见过的网段才清 0，差评与违约不洗；</li>
+ *   <li>成交随合同结案同一笔事务记；评价绑定卖出时的 {@code owner_revision}，自买自卖、同网络同设备、短期重复的只留痕不计分；</li>
+ *   <li>违约登记、撤销与误清补回只走人工处置（{@link ManualContractService}），一张合同最多一条。</li>
  * </ul>
+ * 改档案的事务都先锁卖家的 {@code player} 行（锁序同合同：先角色，后业务行），所以「读档案、算、写整行」不会互相覆盖。
+ * 只看不改的读不建行。
  */
 public final class SellerCreditService {
-    public static final int DEFAULT_INITIAL_SCORE = 60;
-    public static final int DEFAULT_INITIAL_STAR_TENTHS = 30; // 3.0★
+    private static final Logger log = LoggerFactory.getLogger(SellerCreditService.class);
+    public static final int INITIAL_SCORE = 60;
+    public static final int INITIAL_STAR_TENTHS = 30; // 3.0 星
     public static final long DEFAULT_REVIEW_WINDOW_MS = 7L * 24 * 3600 * 1000;
     public static final long DEFAULT_PAIR_SCORE_WINDOW_MS = 7L * 24 * 3600 * 1000;
     public static final int DEFAULT_MAX_SCORED_PAIR_REVIEWS = 1;
     private static final int POSITIVE_DELTA = 2;
     private static final int NEGATIVE_PENALTY = 6;
     private static final int VIOLATION_PENALTY = 25;
-    private static final int MAX_KNOWN_SELLER_DEVICES = 8;
+    /** 常用设备最多记几台，最久没用过的先挤掉。 */
+    static final int MAX_KNOWN_DEVICES = 8;
+    /** 常用网段最多记几个。家用宽带隔几天换一次地址、手机流量几乎每次都换，记少了会把正常卖家当成异地。 */
+    static final int MAX_KNOWN_NETWORKS = 32;
+    /**
+     * 判「同一买家近期评过没有」时最多往回看的评价条数：大卖家一周的评价没有上界，不能每来一条就全读一遍。
+     * 只看这么多不影响结果：净 20 条好评信用分就到顶，同一买家两次评价之间隔了这么多条，多计一条改变不了什么。
+     */
+    private static final int PAIR_REVIEW_SCAN_ROWS = 200;
+    /** 一条语句最多抹几行评价（同 Go rolefence.PurgeBatchRows）。 */
+    static final int FORGET_BATCH_ROWS = 500;
 
     private static final long MAX_POLICY_WINDOW_MS = 90L * 24 * 3600 * 1000;
     private static final long MAX_POLICY_COOLDOWN_MS = 30L * 24 * 3600 * 1000;
+    private static final String PROFILE_TABLE = "trade_seller_credit";
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Pattern IP_LITERAL = Pattern.compile(
+            "(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?!$)|$)){4}|[0-9a-f:][0-9a-f:.]*:[0-9a-f:.]*");
 
     /** 买家对已完成托管订单给出的评价档位。 */
     public enum Rating {
@@ -116,142 +147,99 @@ public final class SellerCreditService {
         RoleOwnership lookup(long playerId) throws SQLException;
     }
 
-    /** 按 {@code (sellerPlayerId, ownerRevision)} 唯一隔离一任持有者的店铺信用。 */
-    public record CreditKey(long sellerPlayerId, long ownerRevision) {}
+    /** 一张合同的卖家：角色，以及卖出时持有它的账号与归属修订号。 */
+    public record Seller(long playerId, String account, long ownerRevision) {
+        boolean complete() {
+            return playerId != 0 && ownerRevision != 0 && account != null && !account.isEmpty();
+        }
+    }
 
     /**
-     * 卖家在当前持有周期内的店铺信用档案。
-     * {@code lastIp} / {@code lastDeviceId} / {@code knownDevices} 仅供服务端内部防刷分判定，不得下发给其他玩家。
+     * 卖家一次进游戏或挂货时的来源，取自 gate 签名的会话，不收客户端在请求里自报的。
+     *
+     * @param ip           公网来源地址，看不到时为空
+     * @param deviceDigest 设备标识的摘要，没报时为空
+     * @param existingOnly 没有档案就不登记。进游戏时用：从没卖过东西的人不为此建行，也不留下他的地址和设备
      */
-    public record Profile(
-            long sellerPlayerId,
-            String ownerAccount,
-            long ownerRevision,
-            boolean ownershipChanged,
-            long ownershipChangedAtMs,
-            long epochStartedAtMs,
-            long completedOrders,
-            long positiveReviews,
-            long neutralReviews,
-            long negativeReviews,
-            long violationCount,
-            boolean envCreditCleared,
-            long envResetCount,
-            long lastEnvChangedAtMs,
-            String lastIp,
-            String lastDeviceId,
-            List<String> knownDevices,
-            int creditScore,
-            int starRatingTenths,
-            int positiveRateBps,
-            RiskTier riskTier) {
+    public record EnvironmentEvent(Seller seller, String ip, String deviceDigest, long observedAtMs, boolean existingOnly) {}
 
-        public Profile {
-            ownerAccount = ownerAccount == null ? "" : ownerAccount;
-            lastIp = lastIp == null ? "" : lastIp;
-            lastDeviceId = lastDeviceId == null ? "" : lastDeviceId;
-            knownDevices = knownDevices == null ? List.of() : List.copyOf(knownDevices);
-            riskTier = riskTier == null ? RiskTier.NEW_OR_TRANSFERRED : riskTier;
+    /** 一笔经官方托管真实完成的成交。 */
+    public record CompletedTradeFact(String orderId, Seller seller, long buyerPlayerId, String buyerAccount,
+                                     long amountMinor, long settledAtMs) {
+        /** 核一笔成交事实是否齐全，并拒绝自己买自己的。 */
+        private void check() {
+            if (orderId == null || orderId.isEmpty() || !seller.complete() || buyerPlayerId == 0) {
+                throw new Refusal(INVALID);
+            }
+            if (seller.playerId() == buyerPlayerId || seller.account().equals(buyerAccount)) {
+                throw new Refusal(SELF);
+            }
         }
     }
 
-    /** 服务端可信会话采集的卖家环境观测事件。 */
-    public record EnvironmentEvent(
-            long sellerPlayerId,
-            String ownerAccount,
-            long ownerRevision,
-            String ip,
-            String deviceId,
-            long observedAtMs) {}
-
-    /** 环境观测结果，{@code cleared=true} 表示本次触发了异地陌生新设备正面信用清 0。 */
-    public record EnvironmentUpdate(Profile profile, boolean cleared) {}
-
-    /** 官方托管真实成交事实（含可选的可信 IP/设备指纹）。 */
-    public record CompletedTradeFact(
-            String orderId,
-            long sellerPlayerId,
-            String sellerAccount,
-            long sellerOwnerRevision,
-            String sellerIp,
-            String sellerDeviceId,
-            long buyerPlayerId,
-            String buyerAccount,
-            String buyerIp,
-            String buyerDeviceId,
-            long amountMinor,
-            long settledAtMs) {
-
-        public CompletedTradeFact(
-                String orderId,
-                long sellerPlayerId,
-                String sellerAccount,
-                long sellerOwnerRevision,
-                long buyerPlayerId,
-                String buyerAccount,
-                long amountMinor,
-                long settledAtMs) {
-            this(orderId, sellerPlayerId, sellerAccount, sellerOwnerRevision, "", "",
-                    buyerPlayerId, buyerAccount, "", "", amountMinor, settledAtMs);
-        }
-    }
-
-    /** 买家提交评价请求。 */
-    public record ReviewRequest(CompletedTradeFact trade, Rating rating, String comment) {
-        public ReviewRequest(CompletedTradeFact trade, Rating rating) {
-            this(trade, rating, "");
-        }
-    }
-
-    /** 持久化保存的单笔评价凭证（按 {@code orderId} 幂等唯一）。 */
-    public record ReviewRecord(
-            String orderId,
-            long sellerPlayerId,
-            long sellerOwnerRevision,
-            long buyerPlayerId,
-            String buyerAccount,
-            String buyerIp,
-            String buyerDeviceId,
-            Rating rating,
-            boolean countedForScore,
-            String comment,
-            long createdAtMs) {
-
-        public ReviewRecord {
-            buyerAccount = buyerAccount == null ? "" : buyerAccount;
-            buyerIp = buyerIp == null ? "" : buyerIp;
-            buyerDeviceId = buyerDeviceId == null ? "" : buyerDeviceId;
-            comment = comment == null ? "" : comment.trim();
-        }
-
-        public ReviewRecord(
-                String orderId,
-                long sellerPlayerId,
-                long sellerOwnerRevision,
-                long buyerPlayerId,
-                String buyerAccount,
-                String buyerIp,
-                String buyerDeviceId,
-                Rating rating,
-                boolean countedForScore,
-                long createdAtMs) {
-            this(orderId, sellerPlayerId, sellerOwnerRevision, buyerPlayerId, buyerAccount, buyerIp, buyerDeviceId,
-                    rating, countedForScore, "", createdAtMs);
-        }
-    }
+    /** 买家在评价窗口内提交的一次店铺评价；{@code buyerIp}、{@code buyerDeviceDigest} 是评价那一刻买家会话的来源。 */
+    public record ReviewRequest(CompletedTradeFact trade, String buyerIp, String buyerDeviceDigest, Rating rating,
+                                String comment) {}
 
     /** 评价提交结果。 */
-    public record ReviewSubmission(ReviewRecord review, Profile profile, boolean replayed) {}
+    public record ReviewSubmission(TradeSellerReviewRow review, TradeSellerCreditRow profile, boolean replayed) {}
 
-    /** 经核实的违约/欺诈/恶意拒付扣分记录（按 {@code caseId} 幂等唯一）。 */
-    public record ViolationRecord(
-            String caseId,
-            String orderId,
-            long sellerPlayerId,
-            String sellerAccount,
-            long sellerOwnerRevision,
-            String reason,
-            long recordedAtMs) {}
+    /**
+     * 一次人工改信用的依据：谁、为什么、什么时候，谁批准的。{@code approver} 与 {@code approvalId} 同空同有（本机开发没经双人复核时都为空）。
+     * JSON 键名就是 {@code cleared_credit_json.last_restore} 里的键名，改名等于改存储格式。
+     */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public record Ruling(
+            @JsonProperty("at_ms") long atMs,
+            @JsonProperty("operator") String operator,
+            @JsonProperty("reason") String reason,
+            @JsonProperty("approver") String approver,
+            @JsonProperty("approval_id") String approvalId) {
+        public Ruling {
+            operator = Objects.requireNonNullElse(operator, "");
+            reason = Objects.requireNonNullElse(reason, "");
+            approver = Objects.requireNonNullElse(approver, "");
+            approvalId = Objects.requireNonNullElse(approvalId, "");
+        }
+
+        /** 与早先那一次是同一个批准号：是同一次处置的重放，不再改动。没有批准号的认不出重放。 */
+        boolean replays(Ruling earlier) {
+            return !approvalId.isEmpty() && approvalId.equals(earlier.approvalId);
+        }
+
+        @Override
+        public String toString() {
+            return "at_ms=" + atMs + " operator=" + ManualContractService.quoted(operator)
+                    + " approval_id=" + ManualContractService.quoted(approvalId);
+        }
+    }
+
+    /**
+     * 这一任里异地换机清 0 时清掉的东西，误清时凭它补回。数目是累加的：误清之后主人换回旧设备会再清一次，只留最近一次的话，
+     * 真正攒下的那份就被冲掉了。JSON 键名就是 {@code cleared_credit_json} 里的键名。
+     */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    record ClearedCredit(
+            @JsonProperty("completed_orders") long completedOrders,
+            @JsonProperty("positive_reviews") long positiveReviews,
+            @JsonProperty("neutral_reviews") long neutralReviews,
+            @JsonProperty("known_devices") List<String> knownDevices,
+            @JsonProperty("known_networks") List<String> knownNetworks,
+            @JsonProperty("last_restore") Ruling lastRestore) {
+        static final ClearedCredit NONE = new ClearedCredit(0, 0, 0, null, null, null);
+
+        ClearedCredit {
+            knownDevices = knownDevices == null ? List.of() : List.copyOf(knownDevices);
+            knownNetworks = knownNetworks == null ? List.of() : List.copyOf(knownNetworks);
+            lastRestore = lastRestore == null ? new Ruling(0, "", "", "", "") : lastRestore;
+        }
+    }
+
+    /**
+     * 一次人工改信用的结果。{@code before} / {@code after} 是这名角色现任的档案，不影响现任时两份相同；
+     * {@code replayed} 非空：同一个批准号早就执行过，这次什么都没改，它是当时记下的依据。
+     */
+    public record Outcome(TradeSellerCreditRow before, TradeSellerCreditRow after, Ruling replayed) {}
 
     /** 卖家信用防刷分窗口与冷静期策略。 */
     public record Policy(
@@ -285,393 +273,606 @@ public final class SellerCreditService {
         public void validate() {
             if (maxScoredReviewsPerPairInWindow < 0 || maxScoredReviewsPerPairInWindow > 10) {
                 throw new IllegalArgumentException(
-                        "game.trade.commerce.seller-credit.max-scored-reviews-per-pair-in-window("
-                                + maxScoredReviewsPerPairInWindow + ") 必须在 [0, 10] 内");
+                        "game.trade.commerce.seller-credit.max-scored-reviews-per-pair-in-window ("
+                                + maxScoredReviewsPerPairInWindow + ") must be within [0, 10]");
             }
             if (Long.compareUnsigned(reviewWindowMs, MAX_POLICY_WINDOW_MS) > 0) {
-                throw new IllegalArgumentException("game.trade.commerce.seller-credit.review-window-ms 不能超过 90 天");
+                throw new IllegalArgumentException("game.trade.commerce.seller-credit.review-window-ms must not exceed 90 days");
             }
             if (Long.compareUnsigned(pairScoreWindowMs, MAX_POLICY_WINDOW_MS) > 0) {
-                throw new IllegalArgumentException("game.trade.commerce.seller-credit.pair-score-window-ms 不能超过 90 天");
+                throw new IllegalArgumentException("game.trade.commerce.seller-credit.pair-score-window-ms must not exceed 90 days");
             }
             if (Long.compareUnsigned(postEnvChangeScoreCooldownMs, MAX_POLICY_COOLDOWN_MS) > 0) {
                 throw new IllegalArgumentException(
-                        "game.trade.commerce.seller-credit.post-env-change-score-cooldown-ms 不能超过 30 天");
+                        "game.trade.commerce.seller-credit.post-env-change-score-cooldown-ms must not exceed 30 days");
             }
         }
     }
 
-    /** 卖家信用、成交计数、评价与违约记录的持久层抽象。 */
-    public interface Store {
-        @FunctionalInterface
-        interface StoreWork<T> {
-            T run(Store txStore) throws SQLException;
-        }
-
-        /** 在单事务内按卖家 (player_id, owner_revision) 串行化读写，防止并发评价/违约相互覆盖或绕过频控。 */
-        default <T> T inTransaction(CreditKey lockKey, StoreWork<T> work) throws SQLException {
-            return work.run(this);
-        }
-
-        default void insertProfileIfAbsent(Profile profile) throws SQLException {
-            if (getProfile(new CreditKey(profile.sellerPlayerId(), profile.ownerRevision())).isEmpty()) {
-                saveProfile(profile);
-            }
-        }
-
-        Optional<Profile> getProfile(CreditKey key) throws SQLException;
-
-        boolean hasPriorEpoch(long sellerPlayerId, long currentRevision) throws SQLException;
-
-        void saveProfile(Profile profile) throws SQLException;
-
-        boolean markOrderCompleted(String orderId, CreditKey key) throws SQLException;
-
-        Optional<ReviewRecord> getReviewByOrder(String orderId) throws SQLException;
-
-        int countPairScoredReviews(
-                CreditKey key,
-                String buyerKey,
-                String buyerIp,
-                String buyerDeviceId,
-                long sinceMs,
-                long nowMs) throws SQLException;
-
-        void saveReview(ReviewRecord record) throws SQLException;
-
-        boolean hasViolation(String caseId) throws SQLException;
-
-        void saveViolation(ViolationRecord record) throws SQLException;
-    }
-
-    private final Store store;
+    private final CommerceStore store;
     private final RoleOwnershipLookup ownership;
     private final Policy policy;
+    private final LongSupplier clock;
+    private final Runnable onCleared;
 
-    public SellerCreditService(Store store, RoleOwnershipLookup ownership, Policy policy) {
-        this.store = Objects.requireNonNull(store, "卖家信用存储未装配");
-        this.ownership = ownership;
-        this.policy = policy == null ? Policy.defaults() : policy;
-    }
-
-    /** 角色完成官方过户换账号时，立即创建全新清空的信用档案并标记换人重算。 */
-    public Profile onCharacterTransferred(long playerId, String newAccount, long newOwnerRevision, long nowMs)
-            throws SQLException {
-        if (playerId == 0 || newAccount == null || newAccount.isEmpty() || newOwnerRevision == 0) {
-            throw new CommerceRules.Refusal(INVALID);
-        }
-        CreditKey key = new CreditKey(playerId, newOwnerRevision);
-        return store.inTransaction(key, tx -> {
-            Profile fresh = newInitialProfile(playerId, newAccount, newOwnerRevision, true, nowMs);
-            tx.saveProfile(fresh);
-            return fresh;
-        });
+    /** @param onCleared 每清 0 一份信用回调一次（指标用） */
+    public SellerCreditService(CommerceStore store, RoleOwnershipLookup ownership, Policy policy, LongSupplier clock,
+                               Runnable onCleared) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.ownership = Objects.requireNonNull(ownership, "ownership");
+        this.policy = Objects.requireNonNull(policy, "policy").normalized();
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.onCleared = Objects.requireNonNull(onCleared, "onCleared");
     }
 
     /**
-     * 记录卖家可信登录/交易环境：
-     * 仅同时命中「从未见过的陌生新设备 + IP 发生变化」时清 0 正面信用与分数（保留差评与违约防洗白）；
-     * 单纯换 IP 或同 IP 换设备或切回常用设备零影响。
+     * 把这次会话的来源网络与设备登记到 {@code seller} 的店铺信用上。来源只取 gate 签名的会话；看不到来源的会话（本机联调）不登记。
      */
-    public EnvironmentUpdate recordSellerEnvironment(EnvironmentEvent ev) throws SQLException {
-        if (ev == null) {
-            throw new CommerceRules.Refusal(INVALID);
+    void recordSession(SessionContext session, Seller seller, boolean existingOnly, Deadline d) throws SQLException {
+        if (session.getClientIp().isEmpty() && session.getClientDeviceDigest().isEmpty()) {
+            return;
         }
-        String ip = normalizeEnvToken(ev.ip());
-        String device = normalizeEnvToken(ev.deviceId());
-        if (ev.sellerPlayerId() == 0
-                || ev.ownerRevision() == 0
-                || ev.ownerAccount() == null
-                || ev.ownerAccount().isEmpty()
-                || (ip.isEmpty() && device.isEmpty())) {
-            throw new CommerceRules.Refusal(INVALID);
+        if (recordEnvironment(new EnvironmentEvent(seller, session.getClientIp(), session.getClientDeviceDigest(),
+                clock.getAsLong(), existingOnly), d)) {
+            log.info("[trade] seller credit cleared, unfamiliar device on an unfamiliar network: seller_id={} owner_revision={}",
+                    Long.toUnsignedString(seller.playerId()), Long.toUnsignedString(seller.ownerRevision()));
         }
-        CreditKey key = new CreditKey(ev.sellerPlayerId(), ev.ownerRevision());
-        return store.inTransaction(key, tx -> {
-            Profile profile = ensureEpochProfile(
-                    tx, ev.sellerPlayerId(), ev.ownerAccount(), ev.ownerRevision(), ev.observedAtMs());
-
-            boolean ipChanged = !ip.isEmpty() && !profile.lastIp().isEmpty() && !ip.equals(profile.lastIp());
-            boolean hasDeviceBaseline = !profile.knownDevices().isEmpty() || !profile.lastDeviceId().isEmpty();
-            boolean isUnknownNewDevice = !device.isEmpty()
-                    && hasDeviceBaseline
-                    && !profile.knownDevices().contains(device)
-                    && !device.equals(profile.lastDeviceId());
-
-            boolean updated = false;
-            String nextIp = profile.lastIp();
-            if (!ip.isEmpty() && !ip.equals(nextIp)) {
-                nextIp = ip;
-                updated = true;
-            }
-
-            boolean cleared = false;
-            Profile next;
-            if (isUnknownNewDevice && ipChanged) {
-                // 严禁清空 negativeReviews 与 violationCount，防止借异地换机洗白黑历史。
-                next = recompute(new Profile(
-                        profile.sellerPlayerId(),
-                        profile.ownerAccount(),
-                        profile.ownerRevision(),
-                        profile.ownershipChanged(),
-                        profile.ownershipChangedAtMs(),
-                        profile.epochStartedAtMs(),
-                        0L,
-                        0L,
-                        0L,
-                        profile.negativeReviews(),
-                        profile.violationCount(),
-                        true,
-                        profile.envResetCount() + 1L,
-                        ev.observedAtMs(),
-                        nextIp,
-                        device,
-                        List.of(device),
-                        0,
-                        0,
-                        0,
-                        RiskTier.RESTRICTED));
-                cleared = true;
-                updated = true;
-            } else {
-                String nextDevice = profile.lastDeviceId();
-                List<String> nextKnown = profile.knownDevices();
-                if (!device.isEmpty()) {
-                    if (!device.equals(nextDevice)) {
-                        nextDevice = device;
-                        updated = true;
-                    }
-                    if (!nextKnown.contains(device)) {
-                        nextKnown = rememberKnownDevice(nextKnown, device);
-                        updated = true;
-                    }
-                }
-                next = updated
-                        ? new Profile(
-                                profile.sellerPlayerId(),
-                                profile.ownerAccount(),
-                                profile.ownerRevision(),
-                                profile.ownershipChanged(),
-                                profile.ownershipChangedAtMs(),
-                                profile.epochStartedAtMs(),
-                                profile.completedOrders(),
-                                profile.positiveReviews(),
-                                profile.neutralReviews(),
-                                profile.negativeReviews(),
-                                profile.violationCount(),
-                                profile.envCreditCleared(),
-                                profile.envResetCount(),
-                                profile.lastEnvChangedAtMs(),
-                                nextIp,
-                                nextDevice,
-                                nextKnown,
-                                profile.creditScore(),
-                                profile.starRatingTenths(),
-                                profile.positiveRateBps(),
-                                profile.riskTier())
-                        : profile;
-            }
-            if (updated) {
-                tx.saveProfile(next);
-            }
-            return new EnvironmentUpdate(next, cleared);
-        });
     }
 
-    /** 查询卖家在当前权威持有周期下的信用档案；角色一旦过户自动切换至全新清空档案。 */
-    public Profile getProfile(long sellerPlayerId, long nowMs) throws SQLException {
-        if (ownership == null) {
-            throw new IllegalStateException("卖家信用归属查询未装配");
+    /**
+     * 登记卖家一次来源，在陌生网段上出现陌生设备时把信用清 0：
+     * <ul>
+     *   <li>第一次只记基线；</li>
+     *   <li>用过的设备换到任何网络：不影响，新网段记成常用（坐高铁回家、出差、切 5G / Wi-Fi）；</li>
+     *   <li>没见过的设备出现在常用网段：不影响，设备记成常用（家里手机换电脑、在家换新手机）；</li>
+     *   <li>没见过的设备出现在没见过的网段（私下卖号、外地借号、盗号换机）：成交、好评、中评与信用分清 0，常用设备与网段只留这一次的；
+     *       差评与违约保留。清掉的留底，误清了由 {@link #restoreClearedCredit} 补回。</li>
+     * </ul>
+     * 来源没变时只有一次按主键的读，不开事务。
+     *
+     * @return 这次触发了清 0
+     */
+    public boolean recordEnvironment(EnvironmentEvent ev, Deadline d) throws SQLException {
+        String ip = normalize(ev.ip());
+        String device = normalize(ev.deviceDigest());
+        if (!ev.seller().complete() || ip.isEmpty() && device.isEmpty()) {
+            throw new Refusal(INVALID);
         }
+        long seller = ev.seller().playerId();
+        var stored = store.read(c -> profile(c, seller));
+        // 这里是不加锁算的，只用来跳过没变的那些；要写就锁住之后重新读、重新算。
+        if (stored == null && ev.existingOnly() || !observe(stored, ev, ip, device).updated()) {
+            return false;
+        }
+        boolean cleared = store.transaction(d, c -> {
+            lockLiveRoles(c, seller);
+            var next = observe(profile(c, seller), ev, ip, device);
+            if (next.updated()) {
+                save(c, next.profile());
+            }
+            return next.cleared();
+        });
+        if (cleared) {
+            onCleared.run();
+        }
+        return cleared;
+    }
+
+    /** {@code updated}：档案变了要存；{@code cleared}：这次触发了清 0。 */
+    private record Observation(TradeSellerCreditRow.Builder profile, boolean updated, boolean cleared) {}
+
+    private static Observation observe(TradeSellerCreditRow stored, EnvironmentEvent ev, String ip, String device) {
+        var epoch = epochProfile(stored, ev.seller(), ev.observedAtMs());
+        var p = epoch.profile().toBuilder();
+        if (!epoch.current()) {
+            return new Observation(p, false, false); // 前任的会话迟到了，与现任的信用无关
+        }
+        boolean updated = !ip.isEmpty() && !ip.equals(p.getLastIp());
+        if (updated) {
+            p.setLastIp(ip);
+        }
+        if (device.isEmpty()) {
+            // 没报设备就不判，也不把这个网段记成常用：只有常用设备才能带进新网段，不然先不报设备登一次、再正常登录就绕过去了。
+            return new Observation(p, updated, false);
+        }
+        String network = networkOf(ip);
+        List<String> devices = strings(p.getKnownDevicesJson());
+        List<String> networks = strings(p.getKnownNetworksJson());
+        boolean strangeDevice = !devices.isEmpty() && !devices.contains(device);
+        boolean strangeNetwork = !network.isEmpty() && !networks.isEmpty() && !networks.contains(network);
+        boolean cleared = strangeDevice && strangeNetwork;
+        if (cleared) {
+            var kept = cleared(p);
+            p.setClearedCreditJson(json(new ClearedCredit(
+                    kept.completedOrders() + p.getCompletedOrders(),
+                    kept.positiveReviews() + p.getPositiveReviews(),
+                    kept.neutralReviews() + p.getNeutralReviews(),
+                    mergeRecent(kept.knownDevices(), devices, MAX_KNOWN_DEVICES),
+                    mergeRecent(kept.knownNetworks(), networks, MAX_KNOWN_NETWORKS),
+                    kept.lastRestore())));
+            // 刻意不清差评与违约，防止劣迹账号借异地换机洗白。
+            p.setCompletedOrders(0).setPositiveReviews(0).setNeutralReviews(0).setEnvCreditCleared(true)
+                    .setEnvResetCount(p.getEnvResetCount() + 1).setLastEnvChangedAtMs(ev.observedAtMs());
+            devices = List.of();
+            networks = List.of();
+            recompute(p);
+        }
+        var nextDevices = mergeRecent(devices, List.of(device), MAX_KNOWN_DEVICES);
+        var nextNetworks = network.isEmpty() ? networks : mergeRecent(networks, List.of(network), MAX_KNOWN_NETWORKS);
+        if (!nextDevices.equals(devices) || !nextNetworks.equals(networks)) {
+            p.setKnownDevicesJson(json(nextDevices)).setKnownNetworksJson(json(nextNetworks));
+            updated = true;
+        }
+        return new Observation(p, updated, cleared);
+    }
+
+    /**
+     * 卖家现任的店铺信用。只读：没有档案的按初始信用算一份回去，不写库。这时不知道当任从哪天开始，时刻给 0，客户端显示成未知。
+     */
+    public TradeSellerCreditRow getProfile(long sellerPlayerId) throws SQLException {
         if (sellerPlayerId == 0) {
-            throw new CommerceRules.Refusal(INVALID);
+            throw new Refusal(INVALID);
         }
-        RoleOwnership owned = ownership.lookup(sellerPlayerId);
-        if (owned == null || owned.ownerRevision() == 0 || owned.account() == null || owned.account().isEmpty()) {
-            throw new CommerceRules.Refusal(CONFLICT);
+        var owned = ownership.lookup(sellerPlayerId);
+        if (owned == null || owned.ownerRevision() == 0 || owned.account().isEmpty()) {
+            throw new Refusal(CONFLICT);
         }
-        return ensureEpochProfile(store, sellerPlayerId, owned.account(), owned.ownerRevision(), nowMs);
+        var stored = store.read(c -> profile(c, sellerPlayerId));
+        return epochProfile(stored, new Seller(sellerPlayerId, owned.account(), owned.ownerRevision()), 0).profile();
     }
 
-    /** 官方托管真实成交结案后按 {@code orderId} 幂等累加卖家成交笔数，拒绝自买自卖。 */
-    public Profile recordCompletedTrade(CompletedTradeFact fact) throws SQLException {
-        if (fact == null
-                || fact.orderId() == null
-                || fact.orderId().isEmpty()
-                || fact.sellerPlayerId() == 0
-                || fact.buyerPlayerId() == 0
-                || fact.sellerOwnerRevision() == 0
-                || fact.sellerAccount() == null
-                || fact.sellerAccount().isEmpty()) {
-            throw new CommerceRules.Refusal(INVALID);
-        }
-        if (fact.sellerPlayerId() == fact.buyerPlayerId()
-                || (fact.buyerAccount() != null && !fact.buyerAccount().isEmpty()
-                        && fact.sellerAccount().equals(fact.buyerAccount()))) {
-            throw new CommerceRules.Refusal(SELF);
-        }
-        CreditKey key = new CreditKey(fact.sellerPlayerId(), fact.sellerOwnerRevision());
-        return store.inTransaction(key, tx -> recordCompletedTradeInTx(tx, fact));
-    }
-
-    private Profile recordCompletedTradeInTx(Store tx, CompletedTradeFact fact) throws SQLException {
-        CreditKey key = new CreditKey(fact.sellerPlayerId(), fact.sellerOwnerRevision());
-        Profile profile = ensureEpochProfile(
-                tx, fact.sellerPlayerId(), fact.sellerAccount(), fact.sellerOwnerRevision(), fact.settledAtMs());
-        boolean inserted = tx.markOrderCompleted(fact.orderId(), key);
-        if (inserted) {
-            profile = recompute(withCounters(
-                    profile,
-                    profile.completedOrders() + 1L,
-                    profile.positiveReviews(),
-                    profile.neutralReviews(),
-                    profile.negativeReviews(),
-                    profile.violationCount()));
-            tx.saveProfile(profile);
-        }
-        return profile;
+    /** 建单事务里读这名角色现任的信用。调用方已锁住他的角色行。 */
+    TradeSellerCreditRow profileTx(Connection c, Seller seller) throws SQLException {
+        return epochProfile(profile(c, seller.playerId()), seller, clock.getAsLong()).profile();
     }
 
     /**
-     * 处理买家评价：绑定原成交 {@code sellerOwnerRevision}、按 {@code orderId} 幂等（改评拒回 {@code REQUEST_CONFLICT}）、
-     * 严格校验评价窗口、禁止自买自评与同 IP/同设备/超频/低金额/换环境冷静期内涨分。
+     * 在合同结案的同一笔事务里给卖家加一笔真实成交；调用方已锁住卖家的角色行。一张合同从没结案变成结案只发生一次，成交数随它一起提交：
+     * 不需要按订单去重的行，也不会合同结了、这一笔却没记上。合同属于前任时（角色已过户）不记到现任头上。
      */
-    public ReviewSubmission submitReview(ReviewRequest in, long nowMs) throws SQLException {
-        if (in == null || in.trade() == null) {
-            throw new CommerceRules.Refusal(INVALID);
+    void recordCompletedTradeTx(Connection c, CompletedTradeFact fact) throws SQLException {
+        fact.check();
+        var epoch = epochProfile(profile(c, fact.seller().playerId()), fact.seller(), fact.settledAtMs());
+        if (epoch.current()) {
+            var p = epoch.profile().toBuilder();
+            recompute(p.setCompletedOrders(p.getCompletedOrders() + 1));
+            save(c, p);
         }
-        CompletedTradeFact t = in.trade();
-        if (t.orderId() == null
-                || t.orderId().isEmpty()
-                || t.sellerPlayerId() == 0
-                || t.buyerPlayerId() == 0
-                || t.sellerOwnerRevision() == 0
-                || t.sellerAccount() == null
-                || t.sellerAccount().isEmpty()
-                || (in.rating() != Rating.POSITIVE && in.rating() != Rating.NEUTRAL && in.rating() != Rating.NEGATIVE)) {
-            throw new CommerceRules.Refusal(INVALID);
+    }
+
+    /**
+     * 角色过户提交之后，把这名角色的信用整行换成新主人的初始档案，前任的账号、地址、设备与常用网段随之覆盖掉。
+     * 调用方已锁住这名角色，且先抹过前任写的评价（{@link #forgetFormerBuyer}）。档案已经是新主人的就不动。
+     */
+    void onCharacterTransferredTx(Connection c, Seller newOwner, long nowMs) throws SQLException {
+        if (!newOwner.complete()) {
+            throw new Refusal(INVALID);
         }
-        if (t.sellerPlayerId() == t.buyerPlayerId()
-                || (t.buyerAccount() != null && !t.buyerAccount().isEmpty()
-                        && t.sellerAccount().equals(t.buyerAccount()))) {
-            throw new CommerceRules.Refusal(SELF);
+        var stored = profile(c, newOwner.playerId());
+        if (stored == null || Long.compareUnsigned(stored.getOwnerRevision(), newOwner.ownerRevision()) < 0) {
+            save(c, initialProfile(newOwner, true, nowMs).toBuilder());
         }
-        Policy p = policy.normalized();
-        if (Long.compareUnsigned(nowMs, t.settledAtMs()) < 0
-                || Long.compareUnsigned(nowMs - t.settledAtMs(), p.reviewWindowMs()) > 0) {
-            throw new CommerceRules.Refusal(ENDED);
+    }
+
+    /**
+     * 过户提交之后、结案之前抹掉前任用这名角色写过的评价里的个人信息，新主人写的不动。条数跟着他买过多少东西走，没有上界，
+     * 所以一批一笔事务，抹完才回；中途失败的话已抹的不重来。角色冻结之后前任写不进新的评价，所以抹得完。
+     */
+    void forgetFormerBuyer(long playerId, String newAccount, Deadline d) throws SQLException {
+        if (playerId == 0 || newAccount.isEmpty()) {
+            throw new Refusal(INVALID);
         }
+        boolean more = true;
+        while (more) {
+            more = store.transaction(d, c -> {
+                lockLiveRoles(c, playerId);
+                return forgetBuyerTx(c, playerId, newAccount);
+            });
+        }
+    }
 
-        CreditKey key = new CreditKey(t.sellerPlayerId(), t.sellerOwnerRevision());
-        return store.inTransaction(key, tx -> {
-            // 先锁卖家信用档案行，再查重/计数/插评价/回写分数，杜绝并发超频刷分与覆盖违约记录。
-            Profile lockedBase = ensureEpochProfile(
-                    tx, t.sellerPlayerId(), t.sellerAccount(), t.sellerOwnerRevision(), nowMs);
-            Optional<ReviewRecord> existing = tx.getReviewByOrder(t.orderId());
-            if (existing.isPresent()) {
-                ReviewRecord prior = existing.get();
-                if (prior.rating() != in.rating()
-                        || prior.buyerPlayerId() != t.buyerPlayerId()
-                        || prior.sellerPlayerId() != t.sellerPlayerId()) {
-                    throw new CommerceRules.Refusal(REQUEST_CONFLICT);
-                }
-                return new ReviewSubmission(prior, lockedBase, true);
-            }
+    /**
+     * 抹掉这名角色作为买家写过的评价里的账号、IP、设备与评语，订单号与评分留着；{@code keepAccount} 写的不动（换主传新主人的账号，删角传空）。
+     * 按账号认「还没抹过」：写评价时账号必填，空的就是抹过的。一次只抹一批，回还有没有剩。
+     */
+    static boolean forgetBuyerTx(Connection c, long buyerPlayerId, String keepAccount) throws SQLException {
+        return CommerceStore.execute(c,
+                "UPDATE trade_seller_review SET buyer_account='',buyer_ip='',buyer_device_id='',comment='' "
+                        + "WHERE buyer_player_id=? AND buyer_account NOT IN ('',?) LIMIT ?",
+                buyerPlayerId, keepAccount, FORGET_BATCH_ROWS) == FORGET_BATCH_ROWS;
+    }
 
-            Profile profile = recordCompletedTradeInTx(tx, t);
-
-            String buyerKey = (t.buyerAccount() == null || t.buyerAccount().isEmpty())
-                    ? "player:" + Long.toUnsignedString(t.buyerPlayerId())
-                    : t.buyerAccount();
-            String sellerIp = normalizeEnvToken(t.sellerIp());
-            if (sellerIp.isEmpty()) {
-                sellerIp = profile.lastIp();
-            }
-            String sellerDev = normalizeEnvToken(t.sellerDeviceId());
-            if (sellerDev.isEmpty()) {
-                sellerDev = profile.lastDeviceId();
-            }
-            String buyerIp = normalizeEnvToken(t.buyerIp());
-            String buyerDev = normalizeEnvToken(t.buyerDeviceId());
-
-            long windowStart = Long.compareUnsigned(nowMs, p.pairScoreWindowMs()) > 0
-                    ? nowMs - p.pairScoreWindowMs()
-                    : 0L;
-            int pairCount = tx.countPairScoredReviews(key, buyerKey, buyerIp, buyerDev, windowStart, nowMs);
-
-            boolean counted = true;
-            if ((!sellerIp.isEmpty() && !buyerIp.isEmpty() && sellerIp.equals(buyerIp))
-                    || (!sellerDev.isEmpty() && !buyerDev.isEmpty() && sellerDev.equals(buyerDev))) {
-                counted = false;
-            }
-            if (in.rating() == Rating.POSITIVE
-                    && Long.compareUnsigned(t.amountMinor(), p.minScoreAmountMinor()) < 0) {
-                counted = false;
-            }
-            if (pairCount >= p.maxScoredReviewsPerPairInWindow()) {
-                counted = false;
-            }
-            if (in.rating() == Rating.POSITIVE
-                    && p.postEnvChangeScoreCooldownMs() > 0
-                    && profile.lastEnvChangedAtMs() != 0
-                    && Long.compareUnsigned(nowMs, profile.lastEnvChangedAtMs()) >= 0
-                    && Long.compareUnsigned(nowMs - profile.lastEnvChangedAtMs(), p.postEnvChangeScoreCooldownMs()) < 0) {
-                counted = false;
-            }
-
-            ReviewRecord rec = new ReviewRecord(
-                    t.orderId(),
-                    t.sellerPlayerId(),
-                    t.sellerOwnerRevision(),
-                    t.buyerPlayerId(),
-                    buyerKey,
-                    buyerIp,
-                    buyerDev,
-                    in.rating(),
-                    counted,
-                    in.comment() == null ? "" : in.comment().trim(),
-                    nowMs);
-            tx.saveReview(rec);
-            if (counted) {
-                long pos = profile.positiveReviews() + (in.rating() == Rating.POSITIVE ? 1L : 0L);
-                long neu = profile.neutralReviews() + (in.rating() == Rating.NEUTRAL ? 1L : 0L);
-                long neg = profile.negativeReviews() + (in.rating() == Rating.NEGATIVE ? 1L : 0L);
-                profile = recompute(withCounters(profile, profile.completedOrders(), pos, neu, neg, profile.violationCount()));
-                tx.saveProfile(profile);
-            }
-            return new ReviewSubmission(rec, profile, false);
+    /** 买家对一笔已结案的官方托管订单评价。绑定卖出时的归属修订号：角色过户后的迟到评价只留痕，不影响新主人。 */
+    public ReviewSubmission submitReview(ReviewRequest in, long nowMs, Deadline d) throws SQLException {
+        var trade = in.trade();
+        if (in.rating() == Rating.UNSPECIFIED) {
+            throw new Refusal(INVALID);
+        }
+        trade.check();
+        if (nowMs < trade.settledAtMs() || nowMs - trade.settledAtMs() > policy.reviewWindowMs()) {
+            throw new Refusal(ENDED);
+        }
+        // 买家的角色行一起锁：评价行存着他的账号，删角清理跑过之后不能再写进去。
+        return store.transaction(d, c -> {
+            lockLiveRoles(c, trade.seller().playerId(), trade.buyerPlayerId());
+            return submitReviewTx(c, in, nowMs);
         });
     }
 
-    /** 记入经核实的违约/欺诈/恶意拒付，按 {@code caseId} 幂等扣减当任信用并立即降级为 {@code RESTRICTED}。 */
-    public Profile recordViolation(ViolationRecord rec) throws SQLException {
-        if (rec == null
-                || rec.caseId() == null
-                || rec.caseId().isEmpty()
-                || rec.sellerPlayerId() == 0
-                || rec.sellerOwnerRevision() == 0
-                || rec.sellerAccount() == null
-                || rec.sellerAccount().isEmpty()) {
-            throw new CommerceRules.Refusal(INVALID);
-        }
-        CreditKey key = new CreditKey(rec.sellerPlayerId(), rec.sellerOwnerRevision());
-        return store.inTransaction(key, tx -> {
-            Profile profile = ensureEpochProfile(
-                    tx, rec.sellerPlayerId(), rec.sellerAccount(), rec.sellerOwnerRevision(), rec.recordedAtMs());
-            if (tx.hasViolation(rec.caseId())) {
-                return profile;
+    private ReviewSubmission submitReviewTx(Connection c, ReviewRequest in, long nowMs) throws SQLException {
+        var trade = in.trade();
+        var seller = trade.seller();
+        var epoch = epochProfile(profile(c, seller.playerId()), seller, nowMs);
+        var p = epoch.profile().toBuilder();
+        var prior = CommerceStore.one(c, TradeSellerReviewRow.getDefaultInstance(), "trade_seller_review", "order_id=?",
+                trade.orderId());
+        if (prior != null) {
+            if (prior.getRating() != in.rating().code() || prior.getBuyerPlayerId() != trade.buyerPlayerId()
+                    || prior.getSellerPlayerId() != seller.playerId()) {
+                throw new Refusal(REQUEST_CONFLICT);
             }
-            tx.saveViolation(rec);
-            profile = recompute(withCounters(
-                    profile,
-                    profile.completedOrders(),
-                    profile.positiveReviews(),
-                    profile.neutralReviews(),
-                    profile.negativeReviews(),
-                    profile.violationCount() + 1L));
-            tx.saveProfile(profile);
-            return profile;
+            return new ReviewSubmission(prior, p.build(), true);
+        }
+        String buyerKey = trade.buyerAccount().isEmpty()
+                ? "player:" + Long.toUnsignedString(trade.buyerPlayerId()) : trade.buyerAccount();
+        String buyerIp = normalize(in.buyerIp());
+        String buyerDevice = normalize(in.buyerDeviceDigest());
+        boolean positive = in.rating() == Rating.POSITIVE;
+        // 卖出这一单的主人已经不是现任：只留痕。
+        boolean counted = epoch.current()
+                // 买卖双方同网络或同设备：自开小号。设备和卖家全部常用设备比；地址只和他最近一次的比，
+                // 手机流量的出口地址许多人共用，和他用过的地址都比一遍会误伤真买家。
+                && !(!buyerIp.isEmpty() && buyerIp.equals(p.getLastIp()))
+                && !(!buyerDevice.isEmpty() && strings(p.getKnownDevicesJson()).contains(buyerDevice))
+                // 低于最低计分金额的好评不涨分（防 1 银两刷五星）。
+                && !(positive && Long.compareUnsigned(trade.amountMinor(), policy.minScoreAmountMinor()) < 0)
+                // 同一买家账号、网络或设备在窗口内已经计过分。
+                && countPairScoredReviews(c, seller, buyerKey, buyerIp, buyerDevice, nowMs)
+                        < policy.maxScoredReviewsPerPairInWindow()
+                // 清 0 之后的冷静期里，突击好评不涨分。
+                && !(positive && policy.postEnvChangeScoreCooldownMs() > 0 && p.getLastEnvChangedAtMs() > 0
+                        && nowMs >= p.getLastEnvChangedAtMs()
+                        && nowMs - p.getLastEnvChangedAtMs() < policy.postEnvChangeScoreCooldownMs());
+        var review = TradeSellerReviewRow.newBuilder()
+                .setOrderId(trade.orderId())
+                .setSellerPlayerId(seller.playerId())
+                .setSellerOwnerRevision(seller.ownerRevision())
+                .setBuyerPlayerId(trade.buyerPlayerId())
+                .setBuyerAccount(buyerKey)
+                .setBuyerIp(buyerIp)
+                .setBuyerDeviceId(buyerDevice)
+                .setRating(in.rating().code())
+                .setCountedForScore(counted)
+                .setComment(in.comment() == null ? "" : in.comment().strip())
+                .setCreatedMs(nowMs)
+                .build();
+        CommerceStore.insert(c, "trade_seller_review", review);
+        if (counted) {
+            switch (in.rating()) {
+                case POSITIVE -> p.setPositiveReviews(p.getPositiveReviews() + 1);
+                case NEUTRAL -> p.setNeutralReviews(p.getNeutralReviews() + 1);
+                default -> p.setNegativeReviews(p.getNegativeReviews() + 1);
+            }
+            recompute(p);
+            save(c, p);
+        }
+        return new ReviewSubmission(review, p.build(), false);
+    }
+
+    private int countPairScoredReviews(Connection c, Seller seller, String buyerKey, String buyerIp, String buyerDevice,
+                                       long nowMs) throws SQLException {
+        return CommerceStore.queryInt(c,
+                "SELECT COUNT(*) FROM (SELECT buyer_account,buyer_ip,buyer_device_id,counted_for_score FROM trade_seller_review "
+                        + "WHERE seller_player_id=? AND seller_owner_revision=? AND created_ms>=? AND created_ms<=? "
+                        + "ORDER BY created_ms DESC LIMIT ?) recent "
+                        + "WHERE counted_for_score=1 AND (buyer_account=? OR (?<>'' AND buyer_ip=?) OR (?<>'' AND buyer_device_id=?))",
+                seller.playerId(), seller.ownerRevision(), Math.max(0, nowMs - policy.pairScoreWindowMs()), nowMs,
+                PAIR_REVIEW_SCAN_ROWS, buyerKey, buyerIp, buyerIp, buyerDevice, buyerDevice);
+    }
+
+    /**
+     * 给合同的卖家记一次经人工核实的违约、欺诈或恶意拒付：扣信用分、降到受限档，凭证留底。违约的是前任时（角色已过户）只留凭证，不扣现任的分。
+     * 一张合同最多一条：登记过的拒绝，撤销过的也不能再登记。{@code execute=false} 时只试算（同样加锁）。
+     */
+    Outcome recordViolation(long commerceId, Seller seller, Ruling ruling, boolean execute, Deadline d) throws SQLException {
+        return applyRuling(seller, ruling, d, (c, before, current) -> {
+            var prior = violation(c, commerceId);
+            if (prior != null) {
+                if (ruling.replays(recorded(prior))) {
+                    return new Outcome(before, before, recorded(prior));
+                }
+                throw new NotAllowedException(prior.getRevokedMs() != 0
+                        ? "合同 " + Long.toUnsignedString(commerceId) + " 的违约登记过又撤销了(" + revoked(prior) + ")，一张合同最多登记一次"
+                        : "合同 " + Long.toUnsignedString(commerceId) + " 已登记过违约(" + recorded(prior) + ")，一张合同最多登记一次");
+            }
+            var after = before.toBuilder();
+            if (current) {
+                recompute(after.setViolationCount(before.getViolationCount() + 1));
+            }
+            if (execute) {
+                CommerceStore.insert(c, "trade_seller_violation", TradeSellerViolationRow.newBuilder()
+                        .setCommerceId(commerceId)
+                        .setSellerPlayerId(seller.playerId())
+                        .setSellerOwnerRevision(seller.ownerRevision())
+                        .setSellerAccount(seller.account())
+                        .setReason(ruling.reason())
+                        .setRecordedMs(ruling.atMs())
+                        .setOperator(ruling.operator())
+                        .setApprover(ruling.approver())
+                        .setApprovalId(ruling.approvalId())
+                        .build());
+                if (current) {
+                    save(c, after);
+                }
+            }
+            return new Outcome(before, after.build(), null);
         });
+    }
+
+    /**
+     * 撤销登记错的那一次违约：凭证留着，标上撤销的依据；当初扣的是现任，就把那一次还给他。
+     * 登记之后合同的卖家又改绑过（redirect）的，没有谁的分要还：改绑只在原来那名角色已换主、已删之后才做。
+     */
+    Outcome revokeViolation(long commerceId, Seller seller, Ruling ruling, boolean execute, Deadline d) throws SQLException {
+        return applyRuling(seller, ruling, d, (c, before, current) -> {
+            var violation = violation(c, commerceId);
+            if (violation == null) {
+                throw new NotAllowedException("合同 " + Long.toUnsignedString(commerceId) + " 没有登记过违约");
+            }
+            if (ruling.replays(revoked(violation))) {
+                return new Outcome(before, before, revoked(violation));
+            }
+            if (violation.getRevokedMs() != 0) {
+                throw new NotAllowedException("合同 " + Long.toUnsignedString(commerceId) + " 的违约已经撤销(" + revoked(violation) + ")");
+            }
+            boolean counted = current && before.getViolationCount() > 0 && seller.equals(new Seller(
+                    violation.getSellerPlayerId(), violation.getSellerAccount(), violation.getSellerOwnerRevision()));
+            var after = before.toBuilder();
+            if (counted) {
+                recompute(after.setViolationCount(before.getViolationCount() - 1));
+            }
+            if (execute) {
+                // 条件里带 revoked_ms=0：合同的卖家改绑过时，两次撤销锁的可能不是同一名角色，靠它保证只有一次写得进去。
+                if (CommerceStore.execute(c, "UPDATE trade_seller_violation SET revoke_reason=?,revoked_ms=?,revoke_operator=?,"
+                                + "revoke_approver=?,revoke_approval_id=? WHERE commerce_id=? AND revoked_ms=0",
+                        ruling.reason(), ruling.atMs(), ruling.operator(), ruling.approver(), ruling.approvalId(),
+                        commerceId) != 1) {
+                    throw new SQLException("seller violation was already revoked by another request, commerce_id=" + Long.toUnsignedString(commerceId));
+                }
+                if (counted) {
+                    save(c, after);
+                }
+            }
+            return new Outcome(before, after.build(), null);
+        });
+    }
+
+    /**
+     * 把误清的信用补回去，用在核实过这一任从头到尾是同一个人之后（换了设备又搬了家、运营商改了地址段）。清掉的成交、好评、中评加回现在的数目，
+     * 信用分重新从 60 分的基准算，冷静期结束；原来的常用设备与网段也并回来，不然他一用回旧设备又会被清一次。差评与违约从没清过，不动。
+     *
+     * @param resetCount 操作人看过的清 0 次数：之后又清过一次，来的可能已经是别人，要重新核实
+     */
+    Outcome restoreClearedCredit(Seller seller, long resetCount, Ruling ruling, boolean execute, Deadline d)
+            throws SQLException {
+        return applyRuling(seller, ruling, d, (c, before, current) -> {
+            String who = "卖家 " + Long.toUnsignedString(seller.playerId());
+            if (!current) {
+                throw new NotAllowedException(who + " 的角色在这张合同之后换过主人，请从现任主人卖出的合同发起");
+            }
+            var kept = cleared(before);
+            if (ruling.replays(kept.lastRestore())) {
+                return new Outcome(before, before, kept.lastRestore());
+            }
+            if (!before.getEnvCreditCleared()) {
+                throw new NotAllowedException(who + " 的信用没有被清 0");
+            }
+            if (before.getEnvResetCount() != resetCount) {
+                throw new VersionChangedException(who + " 的信用已被清 0 " + Long.toUnsignedString(before.getEnvResetCount())
+                        + " 次，操作人核实的是第 " + Long.toUnsignedString(resetCount) + " 次");
+            }
+            var after = before.toBuilder()
+                    .setCompletedOrders(before.getCompletedOrders() + kept.completedOrders())
+                    .setPositiveReviews(before.getPositiveReviews() + kept.positiveReviews())
+                    .setNeutralReviews(before.getNeutralReviews() + kept.neutralReviews())
+                    .setKnownDevicesJson(json(mergeRecent(
+                            kept.knownDevices(), strings(before.getKnownDevicesJson()), MAX_KNOWN_DEVICES)))
+                    .setKnownNetworksJson(json(mergeRecent(
+                            kept.knownNetworks(), strings(before.getKnownNetworksJson()), MAX_KNOWN_NETWORKS)))
+                    .setEnvCreditCleared(false)
+                    .setLastEnvChangedAtMs(0)
+                    .setClearedCreditJson(json(new ClearedCredit(0, 0, 0, null, null, ruling)));
+            recompute(after);
+            if (execute) {
+                save(c, after);
+            }
+            return new Outcome(before, after.build(), null);
+        });
+    }
+
+    /** 不加锁读这名角色这一任被清 0 的次数，没有档案回 0。给操作人看，补回时要原样带回来。 */
+    long envResetCount(long sellerPlayerId) throws SQLException {
+        var stored = store.read(c -> profile(c, sellerPlayerId));
+        return stored == null ? 0 : stored.getEnvResetCount();
+    }
+
+    @FunctionalInterface
+    private interface RulingWork {
+        /** @param current 卖出那张合同的人就是现任 */
+        Outcome apply(Connection c, TradeSellerCreditRow before, boolean current) throws SQLException;
+    }
+
+    /** 三种人工改信用的共同外壳：锁住卖家，读出这名角色现任的档案，交给 work 判断、修改与保存。 */
+    private Outcome applyRuling(Seller seller, Ruling ruling, Deadline d, RulingWork work) throws SQLException {
+        if (!seller.complete() || ruling.atMs() == 0) {
+            throw new Refusal(INVALID);
+        }
+        return store.transaction(d, c -> {
+            lockLiveRoles(c, seller.playerId());
+            var epoch = epochProfile(profile(c, seller.playerId()), seller, ruling.atMs());
+            return work.apply(c, epoch.profile(), epoch.current());
+        });
+    }
+
+    /** 信用事务的第一把锁。角色已删就拒绝：删角清理已经跑过，再写就把清掉的账号、IP、设备又写回去。 */
+    private static void lockLiveRoles(Connection c, long... players) throws SQLException {
+        var live = CommerceStore.lockRoles(c, players);
+        for (long player : players) {
+            if (!live.contains(player)) {
+                throw new Refusal(CONFLICT);
+            }
+        }
+    }
+
+    /** {@code current=false}：档案属于更晚的一任，这件事是前任的，调用方不能改它。 */
+    private record Epoch(TradeSellerCreditRow profile, boolean current) {}
+
+    /** 给出 seller 这一任的档案。没有档案就按初始信用算一份，只算不写：档案在第一次改动时才落库，查看别人的信用不会给他建行。 */
+    private static Epoch epochProfile(TradeSellerCreditRow stored, Seller seller, long nowMs) {
+        if (stored == null) {
+            return new Epoch(initialProfile(seller, seller.ownerRevision() != 1, nowMs), true);
+        }
+        int order = Long.compareUnsigned(stored.getOwnerRevision(), seller.ownerRevision());
+        if (order > 0) {
+            return new Epoch(stored, false);
+        }
+        // 换了人，从初始信用重新积累。修订号没变而账号变了是异常或后台修复，同样按换人处理。
+        return new Epoch(order < 0 || !stored.getOwnerAccount().equals(seller.account())
+                ? initialProfile(seller, true, nowMs) : stored, true);
+    }
+
+    private static TradeSellerCreditRow initialProfile(Seller seller, boolean ownershipChanged, long nowMs) {
+        return TradeSellerCreditRow.newBuilder()
+                .setSellerPlayerId(seller.playerId())
+                .setOwnerAccount(seller.account())
+                .setOwnerRevision(seller.ownerRevision())
+                .setOwnershipChanged(ownershipChanged)
+                .setOwnershipChangedAtMs(ownershipChanged ? nowMs : 0)
+                .setEpochStartedAtMs(nowMs)
+                .setCreditScore(INITIAL_SCORE)
+                .setStarRatingTenths(INITIAL_STAR_TENTHS)
+                .setRiskTier(RiskTier.NEW_OR_TRANSFERRED.wireName())
+                .build();
+    }
+
+    private static void recompute(TradeSellerCreditRow.Builder p) {
+        // 清过 0 的从 0 分重新攒，不回到 60。
+        long score = (p.getEnvCreditCleared() ? 0 : INITIAL_SCORE) + p.getPositiveReviews() * POSITIVE_DELTA
+                - p.getNegativeReviews() * NEGATIVE_PENALTY - p.getViolationCount() * VIOLATION_PENALTY;
+        int credit = (int) Math.max(0, Math.min(100, score));
+        long rated = p.getPositiveReviews() + p.getNeutralReviews() + p.getNegativeReviews();
+        int positiveBps = rated == 0 ? 0 : (int) (p.getPositiveReviews() * 10000 / rated);
+        boolean untouched = !p.getEnvCreditCleared() && rated == 0 && p.getViolationCount() == 0;
+        long completed = p.getCompletedOrders();
+        RiskTier tier;
+        if (p.getViolationCount() > 0 || credit < 40) {
+            tier = RiskTier.RESTRICTED;
+        } else if (completed < 5 || (p.getOwnershipChanged() || p.getEnvCreditCleared()) && completed < 10) {
+            tier = RiskTier.NEW_OR_TRANSFERRED;
+        } else if (completed >= 20 && credit >= 85 && positiveBps >= 9500) {
+            tier = RiskTier.TRUSTED;
+        } else {
+            tier = RiskTier.STANDARD;
+        }
+        p.setCreditScore(credit)
+                .setPositiveRateBps(positiveBps)
+                .setStarRatingTenths(untouched ? INITIAL_STAR_TENTHS : 10 + (credit * 40 + 50) / 100)
+                .setRiskTier(tier.wireName());
+    }
+
+    /** 要保守对待的卖家：受限档，以及刚换过主人或刚被清 0、还没重新攒够成交的。 */
+    static boolean guarded(TradeSellerCreditRow p) {
+        return switch (RiskTier.fromWire(p.getRiskTier())) {
+            case RESTRICTED -> true;
+            case NEW_OR_TRANSFERRED -> p.getOwnershipChanged() || p.getEnvCreditCleared();
+            default -> false;
+        };
+    }
+
+    static boolean isTrusted(TradeSellerCreditRow p) {
+        return RiskTier.fromWire(p.getRiskTier()) == RiskTier.TRUSTED;
+    }
+
+    private static TradeSellerCreditRow profile(Connection c, long sellerPlayerId) throws SQLException {
+        return CommerceStore.one(c, TradeSellerCreditRow.getDefaultInstance(), PROFILE_TABLE, "seller_player_id=?",
+                sellerPlayerId);
+    }
+
+    private void save(Connection c, TradeSellerCreditRow.Builder profile) throws SQLException {
+        CommerceStore.upsert(c, PROFILE_TABLE, profile.setUpdatedMs(clock.getAsLong()).build());
+    }
+
+    private static TradeSellerViolationRow violation(Connection c, long commerceId) throws SQLException {
+        return CommerceStore.one(c, TradeSellerViolationRow.getDefaultInstance(), "trade_seller_violation", "commerce_id=?",
+                commerceId);
+    }
+
+    private static Ruling recorded(TradeSellerViolationRow v) {
+        return new Ruling(v.getRecordedMs(), v.getOperator(), v.getReason(), v.getApprover(), v.getApprovalId());
+    }
+
+    private static Ruling revoked(TradeSellerViolationRow v) {
+        return new Ruling(v.getRevokedMs(), v.getRevokeOperator(), v.getRevokeReason(), v.getRevokeApprover(),
+                v.getRevokeApprovalId());
+    }
+
+    private static String normalize(String raw) {
+        return raw == null ? "" : raw.strip().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 来源地址所在的网段：IPv4 前 24 位，IPv6 前 48 位，认不出的回空。判「换没换地方」按网段比：家用宽带重拨、手机流量每次拿到的地址都不同，
+     * 按完整地址比，卖家在家开一台新电脑就可能被清 0。
+     */
+    static String networkOf(String ip) {
+        if (!IP_LITERAL.matcher(ip).matches()) {
+            return ""; // 只收字面地址，InetAddress 不会为它们查 DNS
+        }
+        try {
+            byte[] raw = InetAddress.getByName(ip).getAddress();
+            int kept = raw.length == 4 ? 3 : 6;
+            Arrays.fill(raw, kept, raw.length, (byte) 0);
+            return InetAddress.getByAddress(raw).getHostAddress() + "/" + kept * 8;
+        } catch (UnknownHostException invalid) {
+            return "";
+        }
+    }
+
+    /** 把 newer 依次接到 older 后面（已经有的挪到最后），超过 limit 时丢掉最久没用过的。 */
+    private static List<String> mergeRecent(List<String> older, List<String> newer, int limit) {
+        var merged = new LinkedHashSet<>(older);
+        for (String value : newer) {
+            merged.remove(value);
+            merged.add(value);
+        }
+        var all = List.copyOf(merged);
+        return all.subList(Math.max(0, all.size() - limit), all.size());
+    }
+
+    private static String json(Object value) {
+        try {
+            return JSON.writeValueAsString(value);
+        } catch (JsonProcessingException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    /** 解档案里存成 JSON 的列。解不开当成还没有记录：下一次来源重新记起，不因为坏数据把人清 0，也不让他的信用读不出来。 */
+    private static <T> T decode(String raw, TypeReference<T> type, T empty) {
+        try {
+            T value = raw.isEmpty() ? empty : JSON.readValue(raw, type);
+            return value == null ? empty : value;
+        } catch (JsonProcessingException damaged) {
+            return empty;
+        }
+    }
+
+    private static List<String> strings(String raw) {
+        return decode(raw, new TypeReference<List<String>>() {}, List.of());
+    }
+
+    private static ClearedCredit cleared(com.game.trade.store.pb.TradeSellerCreditRowOrBuilder p) {
+        return decode(p.getClearedCreditJson(), new TypeReference<ClearedCredit>() {}, ClearedCredit.NONE);
     }
 
     /**
@@ -725,299 +926,52 @@ public final class SellerCreditService {
         if (buyerId == 0 || buyerId == row.getSellerPlayerId()) {
             return Optional.empty();
         }
-        String sellerAcct = workflow.getSellerIdentity().getAccount();
-        long sellerRev = workflow.getSellerIdentity().getOwnerRevision();
+        Seller seller = sellerOf(row, workflow);
         String buyerAcct = workflow.getBuyerIdentity().getAccount();
-        if (row.getKind() == 6 && workflow.hasRmb()) {
-            if (sellerAcct.isEmpty()) {
-                sellerAcct = workflow.getRmb().getSellerAccount();
-            }
-            if (sellerRev == 0) {
-                sellerRev = workflow.getRmb().getSellerOwnerRevision();
-            }
-            if (buyerAcct.isEmpty()) {
-                buyerAcct = workflow.getRmb().getBuyerAccount();
-            }
+        if (row.getKind() == 6 && buyerAcct.isEmpty()) {
+            buyerAcct = workflow.getRmb().getBuyerAccount();
         }
-        if (sellerAcct.isEmpty() || sellerRev == 0 || (!buyerAcct.isEmpty() && sellerAcct.equals(buyerAcct))) {
+        if (!seller.complete() || !buyerAcct.isEmpty() && seller.account().equals(buyerAcct)) {
             return Optional.empty();
         }
-        return Optional.of(new CompletedTradeFact(
-                orderId,
-                row.getSellerPlayerId(),
-                sellerAcct,
-                sellerRev,
-                buyerId,
-                buyerAcct,
-                amount,
-                settledAtMs));
+        return Optional.of(new CompletedTradeFact(orderId, seller, buyerId, buyerAcct, amount, settledAtMs));
     }
 
-    private Profile ensureEpochProfile(Store s, long playerId, String account, long revision, long nowMs)
-            throws SQLException {
-        CreditKey key = new CreditKey(playerId, revision);
-        Optional<Profile> existing = s.getProfile(key);
-        if (existing.isEmpty()) {
-            boolean hasPrior = s.hasPriorEpoch(playerId, revision);
-            boolean changed = hasPrior || Long.compareUnsigned(revision, 1L) > 0;
-            Profile fresh = newInitialProfile(playerId, account, revision, changed, nowMs);
-            // INSERT IGNORE 确保首建行存在，再以 FOR UPDATE 重读锁定，消除并发首建丢失更新。
-            s.insertProfileIfAbsent(fresh);
-            existing = s.getProfile(key);
-            if (existing.isEmpty()) {
-                s.saveProfile(fresh);
-                return fresh;
+    /** 合同的卖家与他建单时的账号、归属修订号；人民币寄售缺统一身份时取条款里冻结的那份。缺了的是空值，用 {@link Seller#complete} 判。 */
+    static Seller sellerOf(TradeCommerceRow row, TradeCommerceWorkflow workflow) {
+        String account = workflow.getSellerIdentity().getAccount();
+        long revision = workflow.getSellerIdentity().getOwnerRevision();
+        if (row.getKind() == 6) {
+            if (account.isEmpty()) {
+                account = workflow.getRmb().getSellerAccount();
+            }
+            if (revision == 0) {
+                revision = workflow.getRmb().getSellerOwnerRevision();
             }
         }
-        Profile p = existing.get();
-        if (!p.ownerAccount().isEmpty() && !account.isEmpty() && !p.ownerAccount().equals(account)) {
-            Profile reset = newInitialProfile(playerId, account, revision, true, nowMs);
-            s.saveProfile(reset);
-            return reset;
-        }
-        return p;
+        return new Seller(row.getSellerPlayerId(), account, revision);
     }
 
-    private static Profile newInitialProfile(
-            long playerId, String account, long revision, boolean changed, long nowMs) {
-        return new Profile(
-                playerId,
-                account,
-                revision,
-                changed,
-                changed ? nowMs : 0L,
-                nowMs,
-                0L,
-                0L,
-                0L,
-                0L,
-                0L,
-                false,
-                0L,
-                0L,
-                "",
-                "",
-                List.of(),
-                DEFAULT_INITIAL_SCORE,
-                DEFAULT_INITIAL_STAR_TENTHS,
-                0,
-                RiskTier.NEW_OR_TRANSFERRED);
-    }
-
-    private static Profile withCounters(
-            Profile p, long completed, long positive, long neutral, long negative, long violations) {
-        return new Profile(
-                p.sellerPlayerId(),
-                p.ownerAccount(),
-                p.ownerRevision(),
-                p.ownershipChanged(),
-                p.ownershipChangedAtMs(),
-                p.epochStartedAtMs(),
-                completed,
-                positive,
-                neutral,
-                negative,
-                violations,
-                p.envCreditCleared(),
-                p.envResetCount(),
-                p.lastEnvChangedAtMs(),
-                p.lastIp(),
-                p.lastDeviceId(),
-                p.knownDevices(),
-                p.creditScore(),
-                p.starRatingTenths(),
-                p.positiveRateBps(),
-                p.riskTier());
-    }
-
-    private static Profile recompute(Profile p) {
-        long baseScore = p.envCreditCleared() ? 0L : DEFAULT_INITIAL_SCORE;
-        long score = baseScore
-                + p.positiveReviews() * POSITIVE_DELTA
-                - p.negativeReviews() * NEGATIVE_PENALTY
-                - p.violationCount() * VIOLATION_PENALTY;
-        if (score < 0) {
-            score = 0;
-        }
-        if (score > 100) {
-            score = 100;
-        }
-        int clampedScore = (int) score;
-
-        long totalRated = p.positiveReviews() + p.neutralReviews() + p.negativeReviews();
-        int positiveRateBps = totalRated > 0 ? (int) ((p.positiveReviews() * 10_000L) / totalRated) : 0;
-
-        int starTenths = (!p.envCreditCleared() && totalRated == 0 && p.violationCount() == 0)
-                ? DEFAULT_INITIAL_STAR_TENTHS
-                : 10 + (clampedScore * 40 + 50) / 100;
-
-        RiskTier tier;
-        if (p.violationCount() > 0 || clampedScore < 40) {
-            tier = RiskTier.RESTRICTED;
-        } else if (p.completedOrders() < 5
-                || (p.ownershipChanged() && p.completedOrders() < 10)
-                || (p.envCreditCleared() && p.completedOrders() < 10)) {
-            tier = RiskTier.NEW_OR_TRANSFERRED;
-        } else if (p.completedOrders() >= 20 && clampedScore >= 85 && positiveRateBps >= 9500) {
-            tier = RiskTier.TRUSTED;
-        } else {
-            tier = RiskTier.STANDARD;
-        }
-
-        return new Profile(
-                p.sellerPlayerId(),
-                p.ownerAccount(),
-                p.ownerRevision(),
-                p.ownershipChanged(),
-                p.ownershipChangedAtMs(),
-                p.epochStartedAtMs(),
-                p.completedOrders(),
-                p.positiveReviews(),
-                p.neutralReviews(),
-                p.negativeReviews(),
-                p.violationCount(),
-                p.envCreditCleared(),
-                p.envResetCount(),
-                p.lastEnvChangedAtMs(),
-                p.lastIp(),
-                p.lastDeviceId(),
-                p.knownDevices(),
-                clampedScore,
-                starTenths,
-                positiveRateBps,
-                tier);
-    }
-
-    private static String normalizeEnvToken(String raw) {
-        return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
-    }
-
-    private static List<String> rememberKnownDevice(List<String> existing, String device) {
-        if (device.isEmpty() || existing.contains(device)) {
-            return existing;
-        }
-        var out = new ArrayList<String>(existing.size() + 1);
-        out.addAll(existing);
-        out.add(device);
-        if (out.size() > MAX_KNOWN_SELLER_DEVICES) {
-            return List.copyOf(out.subList(out.size() - MAX_KNOWN_SELLER_DEVICES, out.size()));
-        }
-        return List.copyOf(out);
-    }
-
-    /** 线程安全的内存存储实现，供单元测试与隔离原型演练使用。 */
-    public static final class MemoryStore implements Store {
-        private final Map<CreditKey, Profile> profiles = new HashMap<>();
-        private final Map<String, CreditKey> completedOrders = new HashMap<>();
-        private final Map<String, ReviewRecord> reviewsByOrder = new HashMap<>();
-        private final List<ReviewRecord> reviews = new ArrayList<>();
-        private final Map<String, ViolationRecord> violations = new HashMap<>();
-
-        @Override
-        public synchronized <T> T inTransaction(CreditKey lockKey, StoreWork<T> work) throws SQLException {
-            return work.run(this);
-        }
-
-        @Override
-        public synchronized Optional<Profile> getProfile(CreditKey key) {
-            return Optional.ofNullable(profiles.get(key));
-        }
-
-        @Override
-        public synchronized boolean hasPriorEpoch(long sellerPlayerId, long currentRevision) {
-            for (var k : profiles.keySet()) {
-                if (k.sellerPlayerId() == sellerPlayerId
-                        && Long.compareUnsigned(k.ownerRevision(), currentRevision) < 0) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        @Override
-        public synchronized void saveProfile(Profile profile) {
-            profiles.put(new CreditKey(profile.sellerPlayerId(), profile.ownerRevision()), profile);
-        }
-
-        @Override
-        public synchronized boolean markOrderCompleted(String orderId, CreditKey key) {
-            if (completedOrders.containsKey(orderId)) {
-                return false;
-            }
-            completedOrders.put(orderId, key);
-            return true;
-        }
-
-        @Override
-        public synchronized Optional<ReviewRecord> getReviewByOrder(String orderId) {
-            return Optional.ofNullable(reviewsByOrder.get(orderId));
-        }
-
-        @Override
-        public synchronized int countPairScoredReviews(
-                CreditKey key,
-                String buyerKey,
-                String buyerIp,
-                String buyerDeviceId,
-                long sinceMs,
-                long nowMs) {
-            int count = 0;
-            for (var r : reviews) {
-                if (r.sellerPlayerId() != key.sellerPlayerId()
-                        || r.sellerOwnerRevision() != key.ownerRevision()
-                        || !r.countedForScore()
-                        || Long.compareUnsigned(r.createdAtMs(), sinceMs) < 0
-                        || Long.compareUnsigned(r.createdAtMs(), nowMs) > 0) {
-                    continue;
-                }
-                boolean sameBuyer = r.buyerAccount().equals(buyerKey)
-                        || (!buyerIp.isEmpty() && !r.buyerIp().isEmpty() && r.buyerIp().equals(buyerIp))
-                        || (!buyerDeviceId.isEmpty() && !r.buyerDeviceId().isEmpty()
-                                && r.buyerDeviceId().equals(buyerDeviceId));
-                if (sameBuyer) {
-                    count++;
-                }
-            }
-            return count;
-        }
-
-        @Override
-        public synchronized void saveReview(ReviewRecord record) {
-            reviewsByOrder.put(record.orderId(), record);
-            reviews.add(record);
-        }
-
-        @Override
-        public synchronized boolean hasViolation(String caseId) {
-            return violations.containsKey(caseId);
-        }
-
-        @Override
-        public synchronized void saveViolation(ViolationRecord record) {
-            violations.put(record.caseId(), record);
-        }
-    }
-
-    /** 构造对外脱敏视图：严禁包含卖家原始账号、IP 或设备指纹。 */
-    public static SellerCreditView toView(Profile p) {
+    /** 对外脱敏视图：不带账号、IP、设备与常用网段。 */
+    public static SellerCreditView toView(TradeSellerCreditRow p) {
         return SellerCreditView.newBuilder()
-                .setSellerPlayerId(p.sellerPlayerId())
-                .setOwnerRevision(p.ownerRevision())
-                .setOwnershipChanged(p.ownershipChanged())
-                .setOwnershipChangedAtMs(p.ownershipChangedAtMs())
-                .setEpochStartedAtMs(p.epochStartedAtMs())
-                .setCompletedOrders(p.completedOrders())
-                .setPositiveReviews(p.positiveReviews())
-                .setNeutralReviews(p.neutralReviews())
-                .setNegativeReviews(p.negativeReviews())
-                .setViolationCount(p.violationCount())
-                .setEnvCreditCleared(p.envCreditCleared())
-                .setEnvResetCount(p.envResetCount())
-                .setLastEnvChangedAtMs(p.lastEnvChangedAtMs())
-                .setCreditScore(p.creditScore())
-                .setStarRatingTenths(p.starRatingTenths())
-                .setPositiveRateBps(p.positiveRateBps())
-                .setRiskTier(p.riskTier().wireName())
+                .setSellerPlayerId(p.getSellerPlayerId())
+                .setOwnerRevision(p.getOwnerRevision())
+                .setOwnershipChanged(p.getOwnershipChanged())
+                .setOwnershipChangedAtMs(p.getOwnershipChangedAtMs())
+                .setEpochStartedAtMs(p.getEpochStartedAtMs())
+                .setCompletedOrders(p.getCompletedOrders())
+                .setPositiveReviews(p.getPositiveReviews())
+                .setNeutralReviews(p.getNeutralReviews())
+                .setNegativeReviews(p.getNegativeReviews())
+                .setViolationCount(p.getViolationCount())
+                .setEnvCreditCleared(p.getEnvCreditCleared())
+                .setEnvResetCount(p.getEnvResetCount())
+                .setLastEnvChangedAtMs(p.getLastEnvChangedAtMs())
+                .setCreditScore(p.getCreditScore())
+                .setStarRatingTenths(p.getStarRatingTenths())
+                .setPositiveRateBps(p.getPositiveRateBps())
+                .setRiskTier(p.getRiskTier())
                 .build();
     }
 
@@ -1038,10 +992,10 @@ public final class SellerCreditService {
             try (Connection c = source.getConnection();
                     PreparedStatement stmt = c.prepareStatement(QUERY)) {
                 stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, playerId);
+                stmt.setObject(1, com.game.common.player.PlayerRouteAuthority.u64(playerId));
                 try (var rs = stmt.executeQuery()) {
                     if (!rs.next()) {
-                        throw new CommerceRules.Refusal(MISSING);
+                        throw new CommerceRules.Refusal(COUNTERPARTY_UNKNOWN);
                     }
                     String account = rs.getString(1);
                     String rawRev = rs.getString(2);
@@ -1050,442 +1004,5 @@ public final class SellerCreditService {
                 }
             }
         }
-    }
-
-    /**
-     * 基于参数化 SQL 的卖家信用持久层（对齐 Go {@code seller_credit_sql.go}）；
-     * 表结构由 {@code TradeTables} 经 game-pbmysql 同步，本类不含任何 DDL。
-     */
-    public static final class SqlStore implements Store {
-        private static final String PROFILE_COLUMNS =
-                "seller_player_id,owner_revision,owner_account,ownership_changed,ownership_changed_at_ms,"
-                        + "epoch_started_at_ms,completed_orders,positive_reviews,neutral_reviews,negative_reviews,violation_count,"
-                        + "env_credit_cleared,env_reset_count,last_env_changed_at_ms,last_ip,last_device_id,known_devices_json,"
-                        + "credit_score,star_rating_tenths,positive_rate_bps,risk_tier,updated_ms";
-        private static final String SELECT_PROFILE =
-                "SELECT " + PROFILE_COLUMNS + " FROM trade_seller_credit WHERE seller_player_id=? AND owner_revision=?";
-        private static final String SELECT_PROFILE_FOR_UPDATE = SELECT_PROFILE + " FOR UPDATE";
-        private static final String SELECT_PRIOR_EPOCH =
-                "SELECT 1 FROM trade_seller_credit WHERE seller_player_id=? AND owner_revision<? LIMIT 1";
-        private static final String INSERT_PROFILE_IGNORE =
-                "INSERT IGNORE INTO trade_seller_credit (" + PROFILE_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
-        private static final String UPSERT_PROFILE =
-                "INSERT INTO trade_seller_credit (" + PROFILE_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                        + "ON DUPLICATE KEY UPDATE owner_account=VALUES(owner_account),ownership_changed=VALUES(ownership_changed),"
-                        + "ownership_changed_at_ms=VALUES(ownership_changed_at_ms),epoch_started_at_ms=VALUES(epoch_started_at_ms),"
-                        + "completed_orders=VALUES(completed_orders),positive_reviews=VALUES(positive_reviews),neutral_reviews=VALUES(neutral_reviews),"
-                        + "negative_reviews=VALUES(negative_reviews),violation_count=VALUES(violation_count),env_credit_cleared=VALUES(env_credit_cleared),"
-                        + "env_reset_count=VALUES(env_reset_count),last_env_changed_at_ms=VALUES(last_env_changed_at_ms),last_ip=VALUES(last_ip),"
-                        + "last_device_id=VALUES(last_device_id),known_devices_json=VALUES(known_devices_json),credit_score=VALUES(credit_score),"
-                        + "star_rating_tenths=VALUES(star_rating_tenths),positive_rate_bps=VALUES(positive_rate_bps),risk_tier=VALUES(risk_tier),updated_ms=VALUES(updated_ms)";
-        private static final String INSERT_COMPLETED_ORDER =
-                "INSERT IGNORE INTO trade_seller_completed_order (record_id,order_id,seller_player_id,owner_revision,created_ms) VALUES (?,?,?,?,?)";
-        private static final String SELECT_REVIEW_BY_ORDER =
-                "SELECT order_id,seller_player_id,seller_owner_revision,buyer_player_id,buyer_account,buyer_ip,buyer_device_id,"
-                        + "rating,counted_for_score,comment,created_ms FROM trade_seller_review WHERE order_id=?";
-        private static final String COUNT_PAIR_REVIEWS =
-                "SELECT COUNT(*) FROM trade_seller_review "
-                        + "WHERE seller_player_id=? AND seller_owner_revision=? AND counted_for_score=1 AND created_ms>=? AND created_ms<=? "
-                        + "AND (buyer_account=? OR (?<>'' AND buyer_ip=?) OR (?<>'' AND buyer_device_id=?))";
-        private static final String INSERT_REVIEW =
-                "INSERT INTO trade_seller_review (review_id,order_id,seller_player_id,seller_owner_revision,buyer_player_id,"
-                        + "buyer_account,buyer_ip,buyer_device_id,rating,counted_for_score,comment,created_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
-        private static final String SELECT_VIOLATION =
-                "SELECT 1 FROM trade_seller_violation WHERE case_id=? LIMIT 1";
-        private static final String INSERT_VIOLATION =
-                "INSERT INTO trade_seller_violation (violation_id,case_id,order_id,seller_player_id,seller_owner_revision,"
-                        + "seller_account,reason,recorded_ms) VALUES (?,?,?,?,?,?,?,?)";
-        private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
-
-        private final DataSource source;
-        private final LongSupplier ids;
-        private final LongSupplier clock;
-        private final ObjectMapper json;
-
-        public SqlStore(DataSource source, LongSupplier ids, LongSupplier clock, ObjectMapper json) {
-            this.source = Objects.requireNonNull(source, "卖家信用 SQL 数据源未装配");
-            this.ids = Objects.requireNonNull(ids, "卖家信用发号器未装配");
-            this.clock = clock == null ? System::currentTimeMillis : clock;
-            this.json = json == null ? new ObjectMapper() : json;
-        }
-
-        @Override
-        public <T> T inTransaction(CreditKey lockKey, StoreWork<T> work) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-                c.setAutoCommit(false);
-                try {
-                    T result = work.run(new BoundTxStore(c));
-                    c.commit();
-                    return result;
-                } catch (SQLException | RuntimeException | Error failure) {
-                    try {
-                        c.rollback();
-                    } catch (SQLException rollback) {
-                        failure.addSuppressed(rollback);
-                    }
-                    throw failure;
-                }
-            }
-        }
-
-        @Override
-        public Optional<Profile> getProfile(CreditKey key) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                return readProfile(c, SELECT_PROFILE, key);
-            }
-        }
-
-        @Override
-        public boolean hasPriorEpoch(long sellerPlayerId, long currentRevision) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                return hasPriorEpoch(c, sellerPlayerId, currentRevision);
-            }
-        }
-
-        @Override
-        public void insertProfileIfAbsent(Profile p) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                writeProfile(c, INSERT_PROFILE_IGNORE, p);
-            }
-        }
-
-        @Override
-        public void saveProfile(Profile p) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                writeProfile(c, UPSERT_PROFILE, p);
-            }
-        }
-
-        @Override
-        public boolean markOrderCompleted(String orderId, CreditKey key) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                return markOrderCompleted(c, orderId, key);
-            }
-        }
-
-        @Override
-        public Optional<ReviewRecord> getReviewByOrder(String orderId) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                return getReviewByOrder(c, orderId);
-            }
-        }
-
-        @Override
-        public int countPairScoredReviews(
-                CreditKey key,
-                String buyerKey,
-                String buyerIp,
-                String buyerDeviceId,
-                long sinceMs,
-                long nowMs) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                return countPairScoredReviews(c, key, buyerKey, buyerIp, buyerDeviceId, sinceMs, nowMs);
-            }
-        }
-
-        @Override
-        public void saveReview(ReviewRecord rec) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                saveReview(c, rec);
-            }
-        }
-
-        @Override
-        public boolean hasViolation(String caseId) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                return hasViolation(c, caseId);
-            }
-        }
-
-        @Override
-        public void saveViolation(ViolationRecord rec) throws SQLException {
-            try (Connection c = source.getConnection()) {
-                saveViolation(c, rec);
-            }
-        }
-
-        private Optional<Profile> readProfile(Connection c, String sql, CreditKey key) throws SQLException {
-            try (PreparedStatement stmt = c.prepareStatement(sql)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, key.sellerPlayerId());
-                bindUnsignedLong(stmt, 2, key.ownerRevision());
-                try (var rs = stmt.executeQuery()) {
-                    if (!rs.next()) {
-                        return Optional.empty();
-                    }
-                    List<String> known = List.of();
-                    String knownJson = rs.getString(17);
-                    if (knownJson != null && !knownJson.isEmpty()) {
-                        try {
-                            List<String> parsed = json.readValue(knownJson, STRING_LIST_TYPE);
-                            if (parsed != null) {
-                                known = parsed;
-                            }
-                        } catch (JsonProcessingException ignored) {
-                            known = List.of();
-                        }
-                    }
-                    return Optional.of(new Profile(
-                            readUnsignedLong(rs, 1),
-                            rs.getString(3),
-                            readUnsignedLong(rs, 2),
-                            rs.getBoolean(4),
-                            readUnsignedLong(rs, 5),
-                            readUnsignedLong(rs, 6),
-                            readUnsignedLong(rs, 7),
-                            readUnsignedLong(rs, 8),
-                            readUnsignedLong(rs, 9),
-                            readUnsignedLong(rs, 10),
-                            readUnsignedLong(rs, 11),
-                            rs.getBoolean(12),
-                            readUnsignedLong(rs, 13),
-                            readUnsignedLong(rs, 14),
-                            rs.getString(15),
-                            rs.getString(16),
-                            known,
-                            rs.getInt(18),
-                            rs.getInt(19),
-                            rs.getInt(20),
-                            RiskTier.fromWire(rs.getString(21))));
-                }
-            }
-        }
-
-        private boolean hasPriorEpoch(Connection c, long sellerPlayerId, long currentRevision) throws SQLException {
-            try (PreparedStatement stmt = c.prepareStatement(SELECT_PRIOR_EPOCH)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, sellerPlayerId);
-                bindUnsignedLong(stmt, 2, currentRevision);
-                try (var rs = stmt.executeQuery()) {
-                    return rs.next();
-                }
-            }
-        }
-
-        private void writeProfile(Connection c, String sql, Profile p) throws SQLException {
-            String knownJson = "[]";
-            if (!p.knownDevices().isEmpty()) {
-                try {
-                    knownJson = json.writeValueAsString(p.knownDevices());
-                } catch (JsonProcessingException err) {
-                    throw new SQLException("序列化常用设备指纹列表失败", err);
-                }
-            }
-            try (PreparedStatement stmt = c.prepareStatement(sql)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, p.sellerPlayerId());
-                bindUnsignedLong(stmt, 2, p.ownerRevision());
-                stmt.setString(3, p.ownerAccount());
-                stmt.setBoolean(4, p.ownershipChanged());
-                bindUnsignedLong(stmt, 5, p.ownershipChangedAtMs());
-                bindUnsignedLong(stmt, 6, p.epochStartedAtMs());
-                bindUnsignedLong(stmt, 7, p.completedOrders());
-                bindUnsignedLong(stmt, 8, p.positiveReviews());
-                bindUnsignedLong(stmt, 9, p.neutralReviews());
-                bindUnsignedLong(stmt, 10, p.negativeReviews());
-                bindUnsignedLong(stmt, 11, p.violationCount());
-                stmt.setBoolean(12, p.envCreditCleared());
-                bindUnsignedLong(stmt, 13, p.envResetCount());
-                bindUnsignedLong(stmt, 14, p.lastEnvChangedAtMs());
-                stmt.setString(15, p.lastIp());
-                stmt.setString(16, p.lastDeviceId());
-                stmt.setString(17, knownJson);
-                stmt.setInt(18, p.creditScore());
-                stmt.setInt(19, p.starRatingTenths());
-                stmt.setInt(20, p.positiveRateBps());
-                stmt.setString(21, p.riskTier().wireName());
-                bindUnsignedLong(stmt, 22, clock.getAsLong());
-                stmt.executeUpdate();
-            }
-        }
-
-        private boolean markOrderCompleted(Connection c, String orderId, CreditKey key) throws SQLException {
-            long recordId = ids.getAsLong();
-            try (PreparedStatement stmt = c.prepareStatement(INSERT_COMPLETED_ORDER)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, recordId);
-                stmt.setString(2, orderId);
-                bindUnsignedLong(stmt, 3, key.sellerPlayerId());
-                bindUnsignedLong(stmt, 4, key.ownerRevision());
-                bindUnsignedLong(stmt, 5, clock.getAsLong());
-                return stmt.executeUpdate() == 1;
-            }
-        }
-
-        private Optional<ReviewRecord> getReviewByOrder(Connection c, String orderId) throws SQLException {
-            try (PreparedStatement stmt = c.prepareStatement(SELECT_REVIEW_BY_ORDER)) {
-                stmt.setQueryTimeout(2);
-                stmt.setString(1, orderId);
-                try (var rs = stmt.executeQuery()) {
-                    if (!rs.next()) {
-                        return Optional.empty();
-                    }
-                    return Optional.of(new ReviewRecord(
-                            rs.getString(1),
-                            readUnsignedLong(rs, 2),
-                            readUnsignedLong(rs, 3),
-                            readUnsignedLong(rs, 4),
-                            rs.getString(5),
-                            rs.getString(6),
-                            rs.getString(7),
-                            Rating.fromCode(rs.getInt(8)),
-                            rs.getBoolean(9),
-                            rs.getString(10),
-                            readUnsignedLong(rs, 11)));
-                }
-            }
-        }
-
-        private int countPairScoredReviews(
-                Connection c,
-                CreditKey key,
-                String buyerKey,
-                String buyerIp,
-                String buyerDeviceId,
-                long sinceMs,
-                long nowMs) throws SQLException {
-            String safeIp = buyerIp == null ? "" : buyerIp;
-            String safeDev = buyerDeviceId == null ? "" : buyerDeviceId;
-            try (PreparedStatement stmt = c.prepareStatement(COUNT_PAIR_REVIEWS)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, key.sellerPlayerId());
-                bindUnsignedLong(stmt, 2, key.ownerRevision());
-                bindUnsignedLong(stmt, 3, sinceMs);
-                bindUnsignedLong(stmt, 4, nowMs);
-                stmt.setString(5, buyerKey == null ? "" : buyerKey);
-                stmt.setString(6, safeIp);
-                stmt.setString(7, safeIp);
-                stmt.setString(8, safeDev);
-                stmt.setString(9, safeDev);
-                try (var rs = stmt.executeQuery()) {
-                    return rs.next() ? rs.getInt(1) : 0;
-                }
-            }
-        }
-
-        private void saveReview(Connection c, ReviewRecord rec) throws SQLException {
-            long reviewId = ids.getAsLong();
-            try (PreparedStatement stmt = c.prepareStatement(INSERT_REVIEW)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, reviewId);
-                stmt.setString(2, rec.orderId());
-                bindUnsignedLong(stmt, 3, rec.sellerPlayerId());
-                bindUnsignedLong(stmt, 4, rec.sellerOwnerRevision());
-                bindUnsignedLong(stmt, 5, rec.buyerPlayerId());
-                stmt.setString(6, rec.buyerAccount());
-                stmt.setString(7, rec.buyerIp());
-                stmt.setString(8, rec.buyerDeviceId());
-                stmt.setInt(9, rec.rating().code());
-                stmt.setBoolean(10, rec.countedForScore());
-                stmt.setString(11, rec.comment());
-                bindUnsignedLong(stmt, 12, rec.createdAtMs());
-                stmt.executeUpdate();
-            }
-        }
-
-        private boolean hasViolation(Connection c, String caseId) throws SQLException {
-            try (PreparedStatement stmt = c.prepareStatement(SELECT_VIOLATION)) {
-                stmt.setQueryTimeout(2);
-                stmt.setString(1, caseId);
-                try (var rs = stmt.executeQuery()) {
-                    return rs.next();
-                }
-            }
-        }
-
-        private void saveViolation(Connection c, ViolationRecord rec) throws SQLException {
-            long violationId = ids.getAsLong();
-            try (PreparedStatement stmt = c.prepareStatement(INSERT_VIOLATION)) {
-                stmt.setQueryTimeout(2);
-                bindUnsignedLong(stmt, 1, violationId);
-                stmt.setString(2, rec.caseId());
-                stmt.setString(3, rec.orderId() == null ? "" : rec.orderId());
-                bindUnsignedLong(stmt, 4, rec.sellerPlayerId());
-                bindUnsignedLong(stmt, 5, rec.sellerOwnerRevision());
-                stmt.setString(6, rec.sellerAccount());
-                stmt.setString(7, rec.reason() == null ? "" : rec.reason());
-                bindUnsignedLong(stmt, 8, rec.recordedAtMs());
-                stmt.executeUpdate();
-            }
-        }
-
-        private final class BoundTxStore implements Store {
-            private final Connection c;
-
-            private BoundTxStore(Connection c) {
-                this.c = c;
-            }
-
-            @Override
-            public <T> T inTransaction(CreditKey lockKey, StoreWork<T> work) throws SQLException {
-                return work.run(this);
-            }
-
-            @Override
-            public Optional<Profile> getProfile(CreditKey key) throws SQLException {
-                return readProfile(c, SELECT_PROFILE_FOR_UPDATE, key);
-            }
-
-            @Override
-            public boolean hasPriorEpoch(long sellerPlayerId, long currentRevision) throws SQLException {
-                return SqlStore.this.hasPriorEpoch(c, sellerPlayerId, currentRevision);
-            }
-
-            @Override
-            public void insertProfileIfAbsent(Profile profile) throws SQLException {
-                writeProfile(c, INSERT_PROFILE_IGNORE, profile);
-            }
-
-            @Override
-            public void saveProfile(Profile profile) throws SQLException {
-                writeProfile(c, UPSERT_PROFILE, profile);
-            }
-
-            @Override
-            public boolean markOrderCompleted(String orderId, CreditKey key) throws SQLException {
-                return SqlStore.this.markOrderCompleted(c, orderId, key);
-            }
-
-            @Override
-            public Optional<ReviewRecord> getReviewByOrder(String orderId) throws SQLException {
-                return SqlStore.this.getReviewByOrder(c, orderId);
-            }
-
-            @Override
-            public int countPairScoredReviews(
-                    CreditKey key,
-                    String buyerKey,
-                    String buyerIp,
-                    String buyerDeviceId,
-                    long sinceMs,
-                    long nowMs) throws SQLException {
-                return SqlStore.this.countPairScoredReviews(c, key, buyerKey, buyerIp, buyerDeviceId, sinceMs, nowMs);
-            }
-
-            @Override
-            public void saveReview(ReviewRecord record) throws SQLException {
-                SqlStore.this.saveReview(c, record);
-            }
-
-            @Override
-            public boolean hasViolation(String caseId) throws SQLException {
-                return SqlStore.this.hasViolation(c, caseId);
-            }
-
-            @Override
-            public void saveViolation(ViolationRecord record) throws SQLException {
-                SqlStore.this.saveViolation(c, record);
-            }
-        }
-    }
-
-    private static void bindUnsignedLong(PreparedStatement stmt, int idx, long value) throws SQLException {
-        stmt.setObject(idx, value < 0 ? new BigInteger(Long.toUnsignedString(value)) : value);
-    }
-
-    private static long readUnsignedLong(java.sql.ResultSet rs, int idx) throws SQLException {
-        String raw = rs.getString(idx);
-        return raw == null ? 0L : Long.parseUnsignedLong(raw);
     }
 }

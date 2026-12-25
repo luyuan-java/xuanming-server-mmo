@@ -1,0 +1,7 @@
+{{ include "game-lib.databaseHook" . }}
+---
+{{ include "game-lib.writerIdentity" . }}
+---
+{{ include "game-lib.slotRetirer" . }}
+---
+{{ include "game-lib.podReaper" . }}

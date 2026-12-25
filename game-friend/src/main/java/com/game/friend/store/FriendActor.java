@@ -19,7 +19,7 @@ record FriendActor(long playerId, String account, long ownerRevision) {
         }
     }
 
-    /** 所有 P 锁先于领域锁，双方按 unsigned 升序；冻结目标也不能产生新的关系变更。 */
+    /** 所有 P 锁先于领域锁，双方按 unsigned 升序；冻结或不存在的目标也不能产生新的关系变更。 */
     void lock(Connection connection, Deadline deadline, int timeoutCap, long... players) throws SQLException {
         if (players.length == 0) {
             players = new long[] {playerId};
@@ -49,12 +49,15 @@ record FriendActor(long playerId, String account, long ownerRevision) {
             if (player == playerId) {
                 PlayerSessionAuthority.lock(connection, playerId, account, ownerRevision, timeout);
             } else {
-                // 目标不存在仍沿用原好友语义；存在时必须在同一事务锁住，禁止修改冻结角色的关系。
+                // 目标必须在同一事务锁住。角色行不在 = 已删角或从未存在：放行会给他写回关系行，而注销清理只跑一次，这些行就没有人再清。
                 try (var statement = connection.prepareStatement("SELECT trade_listing_id FROM player WHERE player_id=? FOR UPDATE")) {
                     statement.setQueryTimeout(timeout);
                     statement.setObject(1, JdbcFriendStore.uid(player));
                     try (var row = statement.executeQuery()) {
-                        if (row.next() && row.getLong(1) != 0) {
+                        if (!row.next()) {
+                            throw new SecurityException("Friend target role does not exist");
+                        }
+                        if (row.getLong(1) != 0) {
                             throw new SecurityException("好友目标角色已冻结");
                         }
                     }

@@ -82,7 +82,7 @@ class WatchBattleConfigurationTest {
                 .withUserConfiguration(WatchBattleConfiguration.class)
                 .withBean(DataSource.class, () -> RatingTestDatabase.h2WithProfiles(Map.of(PLAYER, "公开观众1001")))
                 .withBean(MatchProperties.class,
-                        () -> new MatchProperties(null, requestBudget, null, null, null, null, null, null, null, null, null, null, spectateProps))
+                        () -> new MatchProperties(null, requestBudget, null, null, null, null, null, null, null, null, null, spectateProps))
                 .withBean(MatchMetrics.class, () -> metrics)
                 .withBean(SpectateStore.class, () -> spectate)
                 .withBean(PlacementStore.class, () -> placements)
@@ -159,7 +159,7 @@ class WatchBattleConfigurationTest {
             ByteString reply = bytes(handler.onOverload());
 
             assertThat(reply).isEqualTo(WatchBattleResponse.newBuilder()
-                    .setErrorMessage(TipInfoMessage.newBuilder().setId(16004).addParameters("服务器繁忙,请稍后再试")).build().toByteString());
+                    .setErrorMessage(TipInfoMessage.newBuilder().setId(16004)).build().toByteString());
             assertThat(meters.get("game.match.watch.battle").tag("outcome", "overloaded").counter().count()).isEqualTo(1.0);
         });
     }
@@ -237,7 +237,7 @@ class WatchBattleConfigurationTest {
     @Test
     void 预算核对_低于2300_告警带旧标记的换场恒回16004_还够登记时不说观战整体不可用() {
         assertThat(WatchBattleConfiguration.budgetWarning(Duration.ofMillis(2_299))).hasValueSatisfying(text -> assertThat(text)
-                .contains("game.match.request-budget=2299ms", "低于 2300 ms", "换场", "16004", "360 s").doesNotContain("观战整体不可用"));
+                .contains("game.match.request-budget=2299ms", "低于 2300 ms", "换场", "16004", "3780 s").doesNotContain("观战整体不可用"));
         assertThat(WatchBattleConfiguration.budgetWarning(Duration.ofMillis(1_100))).hasValueSatisfying(text -> assertThat(text)
                 .contains("game.match.request-budget=1100ms", "换场").doesNotContain("观战整体不可用"));
     }

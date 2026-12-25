@@ -21,6 +21,7 @@ public final class SceneBattleMetrics {
     static final String CONFIRMS = "game.scene.battle.confirms";
     static final String REBUILDS = "game.scene.battle.rebuilds";
     static final String FREEZE_EXPIRED = "game.scene.battle.freeze.expired";
+    static final String FREEZE_EVENTS = "game.scene.battle.freeze.events";
     static final String RESCUES = "game.scene.battle.rescues";
     static final String RECONNECT_HINTS = "game.scene.battle.reconnect.hints";
     static final String FROZEN = "game.scene.battle.frozen";
@@ -32,6 +33,8 @@ public final class SceneBattleMetrics {
     static final String LEDGER_EVICTIONS = "game.scene.battle.ledger.evictions";
     static final String PENDING_CORRUPT = "game.scene.battle.pending.corrupt";
     static final String EXP_IGNORED = "game.scene.battle.exp.ignored";
+    static final String DUEL_FEE_CONSUMED = "game.scene.battle.duel.fee.consumed";
+    static final String TERMINAL_QUERY_UNKNOWN = "game.scene.battle.terminal.query.unknown";
 
     /** 备战的结论（§7.5）。 */
     public enum Prepare {
@@ -88,7 +91,21 @@ public final class SceneBattleMetrics {
         PREPARING, FIGHTING
     }
 
-    /** FIGHTING 判废前的 rescue（D21）。 */
+    /**
+     * reaper 向 match 复核 SQL 终局时的事件（基线 {@code scene_battle_freeze_events_total{event}}，同名同义；解冻本身计在 {@code freeze.expired}，
+     * 「已应用却还留着待退银两」计在 {@code duel.fee.consumed}）：
+     * <ul>
+     *   <li>{@code held_*}：FIGHTING 冻结到期而结算可能还会来，续冻一拍（已 COMPLETE 未应用 / 有原件还没终局 / 没问到）；</li>
+     *   <li>{@code cap_reached}：续冻到上限仍没收到结算，照常解冻（道具预留与待退银两留着）；</li>
+     *   <li>{@code query_lost}：一次查询迟迟没有回来，按没问到处理；</li>
+     *   <li>{@code *_overdue}：冻结早已不在，道具预留 / 预扣的战书银两越过复核时刻 + 15 分钟仍没收尾，每局每 10 分钟计一次。</li>
+     * </ul>
+     */
+    public enum FreezeEvent {
+        HELD_COMPLETE, HELD_PENDING, HELD_UNKNOWN, CAP_REACHED, QUERY_LOST, ITEM_HOLD_OVERDUE, DUEL_FEE_OVERDUE
+    }
+
+    /** FIGHTING 判废前的 rescue（D21）；只在没接 match 终局复核的装配里走到。 */
     public enum Rescue {
         APPLIED, ALREADY_APPLIED, DEFERRED, MISS, ERROR, GAVE_UP
     }
@@ -98,9 +115,9 @@ public final class SceneBattleMetrics {
         CONFIRM, LATE_CONFIRM, LOGIN, CARRIED
     }
 
-    /** {@code SceneBattleService} 的四个方法。 */
+    /** {@code SceneBattleService} 的六个方法。 */
     public enum RpcMethod {
-        PREPARE, CANCEL, CONFIRM, SETTLEMENT
+        PREPARE, CANCEL, CONFIRM, SETTLEMENT, GARRISON_SNAPSHOT, DUEL_ELIGIBILITY
     }
 
     /** RPC 提供方的结局。 */
@@ -116,11 +133,11 @@ public final class SceneBattleMetrics {
     /**
      * 结算到达的结论。口径（审计 OPS-22）：{@code path = by_lock} 的 {@code deferred_recovering} 也包含「读锁回来时实例已换」
      * （回调时玩家在交出冻结则计 {@code deferred_frozen}）；{@code already_applied} 也包含「本实例已为这一局发出过销账、过期的读又把它带回来」
-     * （账本可能已 forget，按已应用收尾、不再应用，审计 FRZ-1）。
+     * （账本可能已 forget，按已应用收尾、不再应用，审计 FRZ-1）；{@code deferred_bag_full} = 两个包都放不下、改投邮件也接不住，腾出格子就能好。
      */
     public enum SettlementResult {
         APPLIED, ALREADY_APPLIED, DISCARDED_INVALID, DISCARDED_MISMATCH, DISCARDED_VOID, DEFERRED_FROZEN, DEFERRED_CURRENCY,
-        DEFERRED_RECOVERING, DEFERRED_LOCK_READ, DEFERRED_LEDGER, NOT_HERE
+        DEFERRED_RECOVERING, DEFERRED_LOCK_READ, DEFERRED_LEDGER, DEFERRED_BAG_FULL, NOT_HERE
     }
 
     /** 销账的触发点（§7.12）。 */
@@ -143,9 +160,9 @@ public final class SceneBattleMetrics {
     }
 
     /**
-     * 结算道具的异常路径（§7.11 h / i 步）。{@code CONSUME_CONFIG_MISSING} / {@code DROP_CONFIG_MISSING}：收件箱结算里消耗 / 掉落的物品配置行已被
-     * 新版本删掉，跳过这一项、其余照常应用；{@code CONSUME_CLAMPED_UNFROZEN}：战斗冻结已释放之后结算才到达、消耗仍被夹紧（物品可能已在解冻后
-     * 转走，非 0 要告警对账）。
+     * 结算道具的异常路径（§7.11 h / i 步）。{@code CONSUME_CONFIG_MISSING} / {@code DROP_CONFIG_MISSING}：消耗 / 掉落里有本节点物品表查不到的
+     * 配置行（还没热更到这一行），整笔延后一次计一次；{@code CONSUME_CLAMPED_UNFROZEN}：战斗冻结已释放之后结算才到达、消耗仍被夹紧（物品可能
+     * 已在解冻后转走，非 0 要告警对账）。
      */
     public enum ItemKind {
         CONSUME_CLAMPED, CONSUME_REJECTED, DROP_OVERFLOW, DROP_LOST, CONSUME_CONFIG_MISSING, DROP_CONFIG_MISSING, CONSUME_CLAMPED_UNFROZEN
@@ -156,6 +173,7 @@ public final class SceneBattleMetrics {
     private final Map<Confirm, Counter> confirms;
     private final Map<RebuildReason, Map<RebuildResult, Counter>> rebuilds = new EnumMap<>(RebuildReason.class);
     private final Map<Phase, Counter> freezeExpired;
+    private final Map<FreezeEvent, Counter> freezeEvents;
     private final Map<Rescue, Counter> rescues;
     private final Map<HintTrigger, Counter> hints;
     private final Map<Phase, AtomicInteger> frozen = new EnumMap<>(Phase.class);
@@ -167,6 +185,8 @@ public final class SceneBattleMetrics {
     private final Counter ledgerEvictions;
     private final Counter pendingCorrupt;
     private final Counter expIgnored;
+    private final Counter duelFeeConsumed;
+    private final Counter terminalQueryUnknown;
 
     public SceneBattleMetrics(MeterRegistry registry) {
         prepares = counters(registry, Prepare.class, PREPARES, "result", "回合制战斗备战的结论（scene-battle-spec §7.5）");
@@ -181,6 +201,7 @@ public final class SceneBattleMetrics {
             rebuilds.put(reason, byResult);
         }
         freezeExpired = counters(registry, Phase.class, FREEZE_EXPIRED, "phase", "reaper 按期限摘掉的冻结（§7.9）");
+        freezeEvents = counters(registry, FreezeEvent.class, FREEZE_EVENTS, "event", "SQL outcome reviews of expired battle freezes, held items and pending duel fees");
         rescues = counters(registry, Rescue.class, RESCUES, "result", "FIGHTING 判废前读本局记录（D21）");
         hints = counters(registry, HintTrigger.class, RECONNECT_HINTS, "trigger", "推 144 重连提示");
         for (Phase phase : Phase.values()) {
@@ -218,6 +239,10 @@ public final class SceneBattleMetrics {
         ledgerEvictions = Counter.builder(LEDGER_EVICTIONS).description("结算账本满 64 淘汰最旧项（告警）").register(registry);
         pendingCorrupt = Counter.builder(PENDING_CORRUPT).description("待结算记录里的坏字段（只删该字段）").register(registry);
         expIgnored = Counter.builder(EXP_IGNORED).description("结算里的经验（两版都没有经验系统，只打日志）").register(registry);
+        duelFeeConsumed = Counter.builder(DUEL_FEE_CONSUMED)
+                .description("Pending duel fees cleared as spent because the settlement was already applied here (0 when healthy)").register(registry);
+        terminalQueryUnknown = Counter.builder(TERMINAL_QUERY_UNKNOWN)
+                .description("Battle outcome queries to match that got no answer: transport failure, bad reply signature or match read failure").register(registry);
     }
 
     /** 不导出（测试用）。 */
@@ -243,6 +268,10 @@ public final class SceneBattleMetrics {
 
     public void freezeExpired(Phase phase) {
         freezeExpired.get(phase).increment();
+    }
+
+    public void freezeEvent(FreezeEvent event) {
+        freezeEvents.get(event).increment();
     }
 
     public void rescue(Rescue result) {
@@ -289,6 +318,14 @@ public final class SceneBattleMetrics {
 
     public void expIgnored() {
         expIgnored.increment();
+    }
+
+    public void duelFeeConsumed() {
+        duelFeeConsumed.increment();
+    }
+
+    public void terminalQueryUnknown() {
+        terminalQueryUnknown.increment();
     }
 
     private static <E extends Enum<E>> Map<E, Counter> counters(MeterRegistry registry, Class<E> type, String name, String tag,

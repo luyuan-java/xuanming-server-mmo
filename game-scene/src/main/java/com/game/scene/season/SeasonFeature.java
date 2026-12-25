@@ -4,12 +4,14 @@ import com.game.contract.MessageIdRegistry;
 import com.game.proto.AbandonWuxingTowerRunRequest;
 import com.game.proto.AttributePanelChangedS2C;
 import com.game.proto.CatchupSeasonSealRequest;
+import com.game.proto.ChooseWuxingRealmBranchRequest;
 import com.game.proto.DeleteBattleBuildBookmarkRequest;
 import com.game.proto.EquipSeasonSealRequest;
 import com.game.proto.EquipWuxingFormationRequest;
 import com.game.proto.GetSeasonStateRequest;
 import com.game.proto.GetWuxingTowerStateRequest;
 import com.game.proto.PickWuxingTowerSigilRequest;
+import com.game.proto.ResolveWuxingRealmEventRequest;
 import com.game.proto.SaveBattleBuildBookmarkRequest;
 import com.game.proto.SetRetroHonorTargetRequest;
 import com.game.proto.StartWuxingTowerRunRequest;
@@ -19,7 +21,7 @@ import com.game.scene.world.FreezePolicy;
 import com.game.scene.world.SceneFeature;
 
 /**
- * 赛季客户端入口（{@code SceneSeasonClientPlayer} 453–455、515–521、569）。
+ * 赛季客户端入口（{@code SceneSeasonClientPlayer} 453–455、515–521、569、585、586、603）。
  */
 public final class SeasonFeature implements SceneFeature {
 
@@ -96,6 +98,22 @@ public final class SeasonFeature implements SceneFeature {
         r.on(SERVICE, "AbandonWuxingTowerRun", AbandonWuxingTowerRunRequest.class, FreezePolicy.GATED, BattlePolicy.GATED,
                 (call, request) -> {
                     var outcome = season.abandonWuxingTowerRun(call.player(), request, season.nowMillis());
+                    if (outcome.changed()) {
+                        call.world().requestKeyProgressSave(call.player());
+                    }
+                    call.reply(outcome.response());
+                });
+        r.on(SERVICE, "ChooseWuxingRealmBranch", ChooseWuxingRealmBranchRequest.class, FreezePolicy.GATED, BattlePolicy.GATED,
+                (call, request) -> {
+                    var outcome = season.chooseWuxingRealmBranch(call.player(), request, season.nowMillis());
+                    if (outcome.changed()) {
+                        call.world().requestKeyProgressSave(call.player());
+                    }
+                    call.reply(outcome.response());
+                });
+        r.on(SERVICE, "ResolveWuxingRealmEvent", ResolveWuxingRealmEventRequest.class, FreezePolicy.GATED, BattlePolicy.GATED,
+                (call, request) -> {
+                    var outcome = season.resolveWuxingRealmEvent(call.player(), request, season.nowMillis());
                     if (outcome.changed()) {
                         call.world().requestKeyProgressSave(call.player());
                     }

@@ -16,13 +16,7 @@ public record PlayerSave(long playerId, long ownerEpoch, int level, int sceneCon
         appearanceId = appearanceId == null ? "" : appearanceId;
     }
 
-    /** 未改挂机月卡（旧调用方与测试）。 */
-    public PlayerSave(long playerId, long ownerEpoch, int level, int sceneConfigId, Vec3 position,
-                      PlayerState state, String appearanceId) {
-        this(playerId, ownerEpoch, level, sceneConfigId, position, state, appearanceId, 0L, 0L);
-    }
-
-    /** 未改永久外观（旧调用方与测试）。 */
+    /** 未改永久外观与挂机月卡（测试）。 */
     public PlayerSave(long playerId, long ownerEpoch, int level, int sceneConfigId, Vec3 position, PlayerState state) {
         this(playerId, ownerEpoch, level, sceneConfigId, position, state, "", 0L, 0L);
     }

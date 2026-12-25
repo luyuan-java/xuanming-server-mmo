@@ -19,7 +19,7 @@ class BattleCompletionStoreTiDbTest extends BattleCompletionStoreCases {
     @BeforeEach void open()throws Exception {
         jdbcRoot=RatingTestDatabase.tidbRoot(System.getenv("MATCH_IT_TIDB"));
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(jdbcRoot,RatingTestDatabase.MYSQL_USER,
-                RatingTestDatabase.MYSQL_PASSWORD,"jcompletion",false,List.of(1)),(connection,principal)->{
+                RatingTestDatabase.MYSQL_PASSWORD,"jcompletion",false),(connection,principal)->{
             BattleCompletionStore.registry().initializeFresh(connection,principal);
             try(var statement=connection.createStatement()){
                 statement.execute("CREATE TABLE player(player_id BIGINT PRIMARY KEY,zone_id INT NOT NULL DEFAULT 1,name VARCHAR(128) NOT NULL DEFAULT '',level INT NOT NULL DEFAULT 1,class_id INT NOT NULL DEFAULT 0,gender INT NOT NULL DEFAULT 0,appearance_id VARCHAR(128) NOT NULL DEFAULT '')");
@@ -30,7 +30,7 @@ class BattleCompletionStoreTiDbTest extends BattleCompletionStoreCases {
         pool.setUrl(fixture.jdbcUrl("?useSSL=false&connectTimeout=3000&socketTimeout=4000"));
         pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());pool.setMaxActive(8);pool.setMaxWait(3000);
         AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),true);
-        BattleCompletionStore.sync(data);store=new BattleCompletionStore(data);
+        com.game.pbmysql.SchemaMigration.verify("game-match",data,List.of(BattleCompletionStore.registry()));store=new BattleCompletionStore(data);
     }
     java.sql.Connection schemaConnection()throws java.sql.SQLException{return fixture.schemaConnection();}
     @AfterEach void close()throws Exception {

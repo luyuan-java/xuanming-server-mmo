@@ -3,32 +3,20 @@ package com.game.scene.season;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.battle.engine.BattleConstants;
-import com.game.battle.engine.WuxingExpansionRules;
 import com.game.player.store.state.PlayerSeasonState;
 import com.game.player.store.state.PlayerState;
-import com.game.proto.AbandonWuxingTowerRunRequest;
-import com.game.proto.AbandonWuxingTowerRunResponse;
-import com.game.proto.BattleSettlementData;
 import com.game.proto.DeleteBattleBuildBookmarkRequest;
 import com.game.proto.DeleteBattleBuildBookmarkResponse;
 import com.game.proto.EquipWuxingFormationRequest;
 import com.game.proto.EquipWuxingFormationResponse;
 import com.game.proto.GetSeasonStateRequest;
 import com.game.proto.GetSeasonStateResponse;
-import com.game.proto.GetWuxingTowerStateRequest;
-import com.game.proto.GetWuxingTowerStateResponse;
 import com.game.proto.MessageContent;
-import com.game.proto.PickWuxingTowerSigilRequest;
-import com.game.proto.PickWuxingTowerSigilResponse;
 import com.game.proto.PrepareBattleRequest;
 import com.game.proto.PrepareBattleResponse;
 import com.game.proto.SaveBattleBuildBookmarkRequest;
 import com.game.proto.SaveBattleBuildBookmarkResponse;
 import com.game.proto.SavedBattleBuildBookmarkView;
-import com.game.proto.StartWuxingTowerRunRequest;
-import com.game.proto.StartWuxingTowerRunResponse;
-import com.game.proto.WuxingTowerSettlementEcho;
-import com.game.proto.eBattleOutcome;
 import com.game.scene.battle.BattleFixture;
 import com.game.scene.player.PlayerSeason;
 import com.game.scene.testing.Contracts;
@@ -40,7 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
-/** 五行玩法三大扩展 V1（515–521：五行阵法、五行幻境 10 层与周榜、战报配装收藏夹及备战权威注入）端到端单测。 */
+/** 五行阵法（515）与战报配装收藏夹（520、521）端到端单测；五行幻境见 {@link WuxingRealmSceneTest}。 */
 class WuxingExpansionSceneTest {
 
     private static final String SERVICE = "SceneSeasonClientPlayer";
@@ -108,160 +96,6 @@ class WuxingExpansionSceneTest {
     }
 
     @Test
-    void 五行幻境516至519完整爬塔推进_权威备战校验_符印抽选_放弃与周榜排序() throws Exception {
-        BattleFixture f = new BattleFixture();
-        ScenePlayer p1 = enterPlayer(f, 21, 2001L, "青云甲");
-        ScenePlayer p2 = enterPlayer(f, 22, 2002L, "蓬莱乙");
-
-        // 1. 未开局时带 is_wuxing_tower 备战必须被拒
-        long nowMs = f.clock.epochMillis();
-        PrepareBattleResponse notStarted = prepareSync(f, PrepareBattleRequest.newBuilder()
-                .setPlayerId(p1.playerId())
-                .setBattleId(8001L)
-                .setBattleNodeId(1)
-                .setDeadlineMs(nowMs + 120_000L)
-                .setPrepareDeadlineMs(nowMs + 30_000L)
-                .setBattleConfigId(101)
-                .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
-                .setIsWuxingTower(true)
-                .build());
-        assertThat(notStarted.getErrorMessage().getId())
-                .isEqualTo(CommonErrorTip.common_error.kInvalidParameter_VALUE);
-
-        // 2. 517 开启第 1 轮，确认 floor=1 & dungeon=101
-        long startReq = f.request(p1, SERVICE, "StartWuxingTowerRun", StartWuxingTowerRunRequest.getDefaultInstance());
-        StartWuxingTowerRunResponse started = StartWuxingTowerRunResponse.parseFrom(
-                lastReply(f, p1, "StartWuxingTowerRun", startReq).getSerializedMessage());
-        assertThat(started.getErrorMessage().getId()).isZero();
-        assertThat(started.getState().getRunActive()).isTrue();
-        assertThat(started.getState().getRunId()).isEqualTo(1L);
-        assertThat(started.getState().getCurrentFloor()).isEqualTo(1);
-        assertThat(started.getState().getCurrentFloorDungeonId()).isEqualTo(101);
-        int weekKey = started.getState().getWeekKey();
-
-        // 错误副本号 103 备战被拒
-        PrepareBattleResponse wrongDungeon = prepareSync(f, PrepareBattleRequest.newBuilder()
-                .setPlayerId(p1.playerId())
-                .setBattleId(8002L)
-                .setBattleNodeId(1)
-                .setDeadlineMs(nowMs + 120_000L)
-                .setPrepareDeadlineMs(nowMs + 30_000L)
-                .setBattleConfigId(103)
-                .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
-                .setIsWuxingTower(true)
-                .build());
-        assertThat(wrongDungeon.getErrorMessage().getId())
-                .isEqualTo(CommonErrorTip.common_error.kInvalidParameter_VALUE);
-
-        // 正确副本号 101 备战成功并注入 tower_context（即使角色 0 血也满血蓝隔离入场）
-        p1.attributes().setHealth(0);
-        PrepareBattleResponse okPrep = prepareSync(f, PrepareBattleRequest.newBuilder()
-                .setPlayerId(p1.playerId())
-                .setBattleId(8003L)
-                .setBattleNodeId(1)
-                .setDeadlineMs(nowMs + 120_000L)
-                .setPrepareDeadlineMs(nowMs + 30_000L)
-                .setBattleConfigId(101)
-                .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
-                .setIsWuxingTower(true)
-                .build());
-        assertThat(okPrep.hasErrorMessage()).isFalse();
-        assertThat(okPrep.getSnapshot().hasTowerContext()).isTrue();
-        assertThat(okPrep.getSnapshot().getTowerContext().getFloor()).isEqualTo(1);
-        assertThat(okPrep.getSnapshot().getBaseAttributes().getHealth()).isPositive();
-        f.cancel(p1.playerId(), 8003L);
-        f.drain();
-
-        // 3. 连续推进 1..10 层（每层结算 + 518 选印）直至通关第 10 层
-        long battleSeq = 8100L;
-        for (int floor = 1; floor <= WuxingExpansionRules.TOWER_MAX_FLOORS; floor++) {
-            BattleSettlementData settle = BattleSettlementData.newBuilder()
-                    .setBattleId(battleSeq++)
-                    .setPlayerId(p1.playerId())
-                    .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
-                    .setBattleConfigId(WuxingExpansionRules.towerFloorDungeonId(floor))
-                    .setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN)
-                    .setPlayerTeamIndex(0)
-                    .setTotalRounds(2)
-                    .setTowerSettlement(WuxingTowerSettlementEcho.newBuilder()
-                            .setWeekKey(weekKey)
-                            .setRunId(1L)
-                            .setFloor(floor)
-                            .setTotalRounds(2))
-                    .build();
-            f.season.creditBattlePoints(p1, settle, f.clock.epochMillis());
-
-            if (floor < WuxingExpansionRules.TOWER_MAX_FLOORS) {
-                var tower = p1.season().wuxingTower();
-                assertThat(tower.getPendingOfferSigilIdsList()).hasSize(3).doesNotHaveDuplicates();
-                // 未选符印前禁止进入下一层备战
-                PrepareBattleResponse blocked = prepareSync(f, PrepareBattleRequest.newBuilder()
-                        .setPlayerId(p1.playerId())
-                        .setBattleId(battleSeq++)
-                        .setBattleNodeId(1)
-                        .setDeadlineMs(nowMs + 120_000L)
-                        .setPrepareDeadlineMs(nowMs + 30_000L)
-                        .setBattleConfigId(WuxingExpansionRules.towerFloorDungeonId(floor))
-                        .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
-                        .setIsWuxingTower(true)
-                        .build());
-                assertThat(blocked.getErrorMessage().getId())
-                        .isEqualTo(CommonErrorTip.common_error.kInvalidParameter_VALUE);
-
-                int chosenSigil = tower.getPendingOfferSigilIds(0);
-                long pickReq = f.request(p1, SERVICE, "PickWuxingTowerSigil",
-                        PickWuxingTowerSigilRequest.newBuilder()
-                                .setExpectedRunId(1L)
-                                .setSigilId(chosenSigil)
-                                .build());
-                PickWuxingTowerSigilResponse picked = PickWuxingTowerSigilResponse.parseFrom(
-                        lastReply(f, p1, "PickWuxingTowerSigil", pickReq).getSerializedMessage());
-                assertThat(picked.getErrorMessage().getId()).isZero();
-                assertThat(picked.getState().getCurrentFloor()).isEqualTo(floor + 1);
-                assertThat(picked.getState().getActiveSigilIdsList()).contains(chosenSigil);
-                assertThat(picked.getState().getPendingOfferSigilIdsList()).isEmpty();
-            }
-        }
-        // 第 10 层通关后轮次自动结束，总回合 20，首通位图 10 位全亮
-        var p1Finished = p1.season().wuxingTower();
-        assertThat(p1Finished.getRunActive()).isFalse();
-        assertThat(p1Finished.getWeeklyClearedMask()).isEqualTo((1 << 10) - 1);
-        assertThat(p1Finished.getWeeklyBestFloor()).isEqualTo(10);
-        assertThat(p1Finished.getWeeklyBestRounds()).isEqualTo(20);
-
-        // 4. p2 仅通关第 1 层后通过 519 放弃本轮；516 周榜中 p1 排第 1、p2 排第 2
-        long p2Start = f.request(p2, SERVICE, "StartWuxingTowerRun", StartWuxingTowerRunRequest.getDefaultInstance());
-        lastReply(f, p2, "StartWuxingTowerRun", p2Start);
-        f.season.creditBattlePoints(p2, BattleSettlementData.newBuilder()
-                .setBattleId(battleSeq++)
-                .setPlayerId(p2.playerId())
-                .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
-                .setBattleConfigId(101)
-                .setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN)
-                .setPlayerTeamIndex(0)
-                .setTotalRounds(1)
-                .setTowerSettlement(WuxingTowerSettlementEcho.newBuilder()
-                        .setWeekKey(weekKey).setRunId(1L).setFloor(1).setTotalRounds(1))
-                .build(), f.clock.epochMillis());
-        long abReq = f.request(p2, SERVICE, "AbandonWuxingTowerRun",
-                AbandonWuxingTowerRunRequest.newBuilder().setExpectedRunId(1L).build());
-        AbandonWuxingTowerRunResponse abResp = AbandonWuxingTowerRunResponse.parseFrom(
-                lastReply(f, p2, "AbandonWuxingTowerRun", abReq).getSerializedMessage());
-        assertThat(abResp.getErrorMessage().getId()).isZero();
-        assertThat(abResp.getState().getRunActive()).isFalse();
-        assertThat(abResp.getState().getWeeklyBestFloor()).isEqualTo(1);
-
-        long getReq = f.request(p1, SERVICE, "GetWuxingTowerState", GetWuxingTowerStateRequest.getDefaultInstance());
-        GetWuxingTowerStateResponse stateResp = GetWuxingTowerStateResponse.parseFrom(
-                lastReply(f, p1, "GetWuxingTowerState", getReq).getSerializedMessage());
-        assertThat(stateResp.getState().getWeeklyLeaderboardList()).hasSize(2);
-        assertThat(stateResp.getState().getWeeklyLeaderboard(0).getPlayerId()).isEqualTo(p1.playerId());
-        assertThat(stateResp.getState().getWeeklyLeaderboard(0).getRank()).isEqualTo(1);
-        assertThat(stateResp.getState().getWeeklyLeaderboard(1).getPlayerId()).isEqualTo(p2.playerId());
-        assertThat(stateResp.getState().getWeeklyLeaderboard(1).getRank()).isEqualTo(2);
-    }
-
-    @Test
     void 战报配装收藏夹520和521_上限12条_文本48字节截断_非法符印过滤与删除校验() throws Exception {
         BattleFixture f = new BattleFixture();
         ScenePlayer player = enterPlayer(f, 31, 3001L, "配装收藏家");
@@ -272,9 +106,8 @@ class WuxingExpansionSceneTest {
                 .setTitle(longTitle)
                 .setFormationId(5)
                 .setSeasonSealId(101)
-                .addWuxingSigilIds(101)
-                .addWuxingSigilIds(999)
-                .addWuxingSigilIds(501);
+                .setPinReplay(true)
+                .addAllWuxingSigilIds(java.util.List.of(101, 999, 501, 601, 999, 999, 999, 999, 999, 999, 201));
         for (int i = 1; i <= 15; i++) {
             firstBm.addSkillTableIds(100 + i);
         }
@@ -286,7 +119,21 @@ class WuxingExpansionSceneTest {
         assertThat(r1.getSaved().getBookmarkId()).isEqualTo(1L);
         assertThat(r1.getSaved().getTitle().getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(48);
         assertThat(r1.getSaved().getSkillTableIdsList()).hasSize(12);
-        assertThat(r1.getSaved().getWuxingSigilIdsList()).containsExactly(101, 501);
+        assertThat(r1.getSaved().getWuxingSigilIdsList()).as("新旧两版奇策都收，只看前 10 个").containsExactly(101, 501, 601);
+        assertThat(r1.getSaved().getPinReplay()).as("没有来源战斗就没有回放可置顶").isFalse();
+
+        // 标题和方案名同一份校验：底线词、尖括号、冒充系统文字都拒，不落库
+        for (String badTitle : java.util.List.of("官方推荐", "<b>加粗</b>", "@@i18n:202001")) {
+            long badReq = f.request(player, SERVICE, "SaveBattleBuildBookmark",
+                    SaveBattleBuildBookmarkRequest.newBuilder()
+                            .setBookmark(SavedBattleBuildBookmarkView.newBuilder().setTitle(badTitle).setFormationId(1))
+                            .build());
+            SaveBattleBuildBookmarkResponse bad = SaveBattleBuildBookmarkResponse.parseFrom(
+                    lastReply(f, player, "SaveBattleBuildBookmark", badReq).getSerializedMessage());
+            assertThat(bad.getErrorMessage().getId()).as(badTitle)
+                    .isEqualTo(CommonErrorTip.common_error.kInvalidParameter_VALUE);
+            assertThat(bad.getAllBookmarksList()).as(badTitle).hasSize(1);
+        }
 
         // 写满 12 条后第 13 条拒绝
         for (int i = 2; i <= 12; i++) {

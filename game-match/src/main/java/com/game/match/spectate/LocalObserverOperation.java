@@ -35,11 +35,6 @@ public record LocalObserverOperation(BattlePlacement placement, AddObserverReque
     }
 
     public static LocalObserverOperation create(BattlePlacement placement, long player, BattleRouting routing,
-                                                String publicName, String operation, long nowMs) {
-        return create(placement, player, routing, publicName, operation, nowMs, 0L);
-    }
-
-    public static LocalObserverOperation create(BattlePlacement placement, long player, BattleRouting routing,
                                                 String publicName, String operation, long nowMs, long minorPlayDeadlineMs) {
         if (nowMs <= 0 || nowMs > Long.MAX_VALUE - ADMISSION_MS) throw new IllegalArgumentException("观战准入时钟非法");
         AddObserverRequest.Builder builder = AddObserverRequest.newBuilder().setBattleId(placement.getBattleId())
@@ -82,7 +77,7 @@ public record LocalObserverOperation(BattlePlacement placement, AddObserverReque
         }
     }
 
-    /** 未知版本或损坏的版本化原件均须保留，不能当成已失效的旧 nonce 标记删除。 */
+    /** 未知版本或损坏的版本化原件均须保留，不能当成脏值删除。 */
     public static boolean isVersionedMark(String value) {
         return value != null && value.startsWith("observer-");
     }

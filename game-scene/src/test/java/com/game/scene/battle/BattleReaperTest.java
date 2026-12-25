@@ -40,7 +40,8 @@ import org.junit.jupiter.api.Test;
  *   <li>账本排空（已落盘 → 销账，没落盘 → 压存盘）；遍历时不改集合；一名玩家出错不影响其余；冻结人数指标。</li>
  * </ul>
  * 时间线（{@link BattleFixture#fighting}）：战斗期限 = 进战斗时刻 + 300 s，有效期限 = 期限 + 120 s（{@link #EXPIRY}），
- * 锁 TTL = 480 s（有效期限 + 60 s，{@link BattleFixture#FIGHTING_LOCK_TTL_SEC}）；宽限 10 s。
+ * 锁 TTL = 1380 s（有效期限 + 续冻上限 900 s + 60 s，{@link BattleFixture#FIGHTING_LOCK_TTL_SEC}）；宽限 10 s。接了 match 终局复核时
+ * FIGHTING 到期走另一条规则（{@link BattleFreezeHoldTest}），这里是没接时的旧规则。
  * 相邻用例：恢复待重试的玩家本轮只重启恢复、不排空账本（{@code BattleStaleReadTest}）；写锁在途时备战到期（{@code PrepareBattleTest}）。
  */
 class BattleReaperTest {
@@ -230,7 +231,8 @@ class BattleReaperTest {
         assertThat(player.inBattle()).isFalse();
         assertThat(f.locks.ops()).as("读记录 → 续锁；不删锁，没落盘不销账").containsExactly(Op.READ_SETTLEMENT, Op.HOLD);
         assertThat(f.locks.lockBattleId(PLAYER)).isEqualTo(X);
-        assertThat(f.locks.lockTtlSec(PLAYER)).as("锁本来只剩 50 s，续到 180 s").isEqualTo(180);
+        assertThat(f.locks.lockTtlSec(PLAYER)).as("锁本来就活到续冻上限之后，续锁只延长不缩短")
+                .isEqualTo(BattleFixture.FIGHTING_LOCK_TTL_SEC - (EXPIRY + GRACE) / 1000);
         assertThat(f.battleEnds(player)).singleElement().satisfies(end -> {
             assertThat(end.getBattleId()).isEqualTo(X);
             assertThat(end.getSettlement()).isEqualTo(settlement);
@@ -386,7 +388,7 @@ class BattleReaperTest {
 
     /**
      * 评审修订第 8 条：rescue <b>读出错不判废</b>（判废删锁后，随后到达的重投会落进「无冻结、锁不在」被丢弃并销账——一次读错就丢奖）。
-     * 本轮只计 {@code rescues{error}}、清掉在途标记，下一轮再读；直到过了有效期限 + 60 s（锁也已过期）仍读不到，才不读直接判废。
+     * 本轮只计 {@code rescues{error}}、清掉在途标记，下一轮再读；直到过了有效期限 + 60 s 仍读不到，才不读直接判废。
      */
     @Test
     void 读本局记录出错_不判废_下一轮再读_过了有效期限加60秒才不读直接判废() {
@@ -427,7 +429,7 @@ class BattleReaperTest {
         assertThat(expired("fighting")).isEqualTo(1);
         assertThat(f.locks.calls(Op.DELETE_IF_MATCH)).singleElement().satisfies(delete -> {
             assertThat(delete.battleId()).isEqualTo(X);
-            assertThat(delete.lastReply()).as("锁此时已按 TTL 过期，条件删落空").isEqualTo(0L);
+            assertThat(delete.lastReply()).as("锁活到续冻上限之后，条件删命中").isEqualTo(1L);
         });
         assertThat(f.follows.freezeCleared).containsExactly(PLAYER);
     }
@@ -451,7 +453,7 @@ class BattleReaperTest {
         assertThat(f.battleEnds(player)).hasSize(1);
         assertThat(f.rescues("error")).isEqualTo(1);
         assertThat(f.rescues("applied")).isEqualTo(1);
-        assertThat(f.locks.lockBattleId(PLAYER)).as("锁没被删过，续到了 180 s").isEqualTo(X);
+        assertThat(f.locks.lockBattleId(PLAYER)).as("锁没被删过").isEqualTo(X);
     }
 
     /**

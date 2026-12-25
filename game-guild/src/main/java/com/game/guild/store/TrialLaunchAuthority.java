@@ -4,6 +4,7 @@ import static com.game.discovery.sql.AuthorityJdbc.u64;
 
 import com.game.api.proto.SessionContext;
 import com.game.common.player.PlayerSessionAuthority;
+import com.game.common.workshard.WorkShard;
 import com.game.discovery.sql.AuthorityJdbc;
 import com.game.proto.BattleActivityContext;
 import com.game.proto.eBattleActivityKind;
@@ -94,11 +95,12 @@ final class TrialLaunchAuthority {
         } catch (IOException failure) { throw new SQLException("历练同意原件写入失败", failure); }
     }
     static GuildTrialLaunchRecord load(AuthorityJdbc.Session sql, long request, boolean lock) throws SQLException {
-        return sql.one("SELECT request_id,battle_id,state,original_proto,request_digest,created_ms,updated_ms,cancel_receipt"
+        return sql.one("SELECT request_id,battle_id,state,original_proto,request_digest,created_ms,updated_ms,cancel_receipt,realtime_end_tip"
                 + " FROM guild_trial_launch WHERE request_id=?" + (lock ? " FOR UPDATE" : ""), row ->
                 GuildTrialLaunchRecord.newBuilder().setRequestId(u64(row,1)).setBattleId(u64(row,2)).setState(row.getInt(3))
                     .setOriginalProto(ByteString.copyFrom(row.getBytes(4))).setRequestDigest(ByteString.copyFrom(row.getBytes(5)))
-                    .setCreatedMs(u64(row,6)).setUpdatedMs(u64(row,7)).setCancelReceipt(ByteString.copyFrom(row.getBytes(8))).build(),u64(request));
+                    .setCreatedMs(u64(row,6)).setUpdatedMs(u64(row,7)).setCancelReceipt(ByteString.copyFrom(row.getBytes(8)))
+                    .setRealtimeEndTip(ByteString.copyFrom(row.getBytes(9))).build(),u64(request));
     }
     static GuildTrialLaunchOriginal original(GuildTrialLaunchRecord record) throws SQLException {
         if (record == null || record.getRequestId() == 0 || record.getState() < 1 || record.getState() > 3
@@ -159,8 +161,8 @@ final class TrialLaunchAuthority {
         }
         com.game.common.player.MatchEntryAuthority.requireFreeForTrial(sql.connection(),original,3);
         byte[] raw = bytes(original);
-        sql.update("INSERT INTO guild_trial_launch(request_id,battle_id,state,original_proto,request_digest,created_ms,updated_ms,cancel_receipt) VALUES(?,0,1,?,?,?,?,?)",
-            u64(original.getRequestId()),raw,digest(raw),now,now,new byte[0]);
+        sql.update("INSERT INTO guild_trial_launch(request_id,battle_id,state,original_proto,request_digest,created_ms,updated_ms,cancel_receipt,realtime_end_tip,work_shard) VALUES(?,0,1,?,?,?,?,?,?,?)",
+            u64(original.getRequestId()),raw,digest(raw),now,now,new byte[0],new byte[0],WorkShard.shardOf(original.getRequestId()));
         for (var identity : original.getRosterList())
             sql.update("INSERT INTO guild_trial_launch_role(player_id,request_id,account,owner_revision,state) VALUES(?,?,?,?,1)",
                 u64(identity.getPlayerId()),u64(original.getRequestId()),identity.getAccount(),u64(identity.getOwnerRevision()));

@@ -10,8 +10,6 @@ import com.game.contract.MessageIdRegistry;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPresenceDirectory.StrictLookup;
 import com.game.discovery.presence.PlayerPushes;
-import com.game.friend.cache.FriendCache;
-import com.game.friend.cache.InMemoryCacheRedis;
 import com.game.friend.directory.OnlineDirectory;
 import com.game.friend.metrics.FriendMetrics;
 import com.game.friend.quota.DirectoryQuota;
@@ -81,8 +79,8 @@ class FriendDispatcherTest {
             }
 
             @Override
-            public BlockResult block(long me, long target, Deadline deadline) {
-                return BlockResult.OK;
+            public BlockOutcome block(long me, long target, Deadline deadline) {
+                return new BlockOutcome(BlockResult.OK, false, false);
             }
 
             @Override
@@ -103,10 +101,21 @@ class FriendDispatcherTest {
             public List<BlockEdge> blocks(long me, int limit, Deadline deadline) {
                 return List.of();
             }
+
+            @Override
+            public SocialRelationSummary batchCheckSocialRelations(List<Long> sideA, List<Long> sideB, long minFriendDurationMs,
+                                                                   Deadline deadline) {
+                return new SocialRelationSummary(false, false);
+            }
+
+            @Override
+            public boolean purgeRemovedRole(long playerId, Deadline deadline) {
+                return true;
+            }
         };
-        FriendService service = new FriendService(store, new FriendCache(new InMemoryCacheRedis(), REDIS_KEYS, Duration.ofMinutes(1), metrics), REDIS_KEYS,
+        FriendService service = new FriendService(store,
                 new FriendRequestQuota((k, timeout) -> CompletableFuture.completedFuture(1L), REDIS_KEYS, 10, metrics), (ids, d) -> Map.of(),
-                ids -> CompletableFuture.completedFuture(new StrictLookup(Map.of(), 0, 0)),
+                ids -> CompletableFuture.completedFuture(new StrictLookup(Map.of(), 0, 0)), (ids, domains) -> { },
                 (to, content) -> CompletableFuture.completedFuture(PlayerPushes.Outcome.OFFLINE),
                 metrics, 1000, Duration.ofMillis(100), System::currentTimeMillis, NOTIFY);
         RecommendService recommend = new RecommendService(new RecommendStore(null, 1, (lo, span) -> 0),

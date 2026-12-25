@@ -39,6 +39,7 @@ import com.game.battle.BattleNode;
 import com.game.battle.admin.DevBattleController;
 import com.game.battle.e2e.DirectClient.Frame;
 import com.game.battle.e2e.GatePushInbox.Delivery;
+import com.game.battle.engine.BattleConstants;
 import com.game.battle.port.scene.SceneTransport;
 import com.game.battle.protocol.BattleMessageIds;
 import com.game.battle.testing.FakeResultKafka;
@@ -121,7 +122,7 @@ import org.springframework.test.context.DynamicPropertySource;
  * 订阅推送频道的「gate」（{@link GatePushInbox}，收大厅公告 177 / 143）、阻塞 socket 直连客户端（{@link DirectClient}，按线上字节收发）。
  *
  * <p>逐条核对 battle-node-spec 的线上顺序 O1–O8、R1–R3：开局大厅先 177 后 143（一条 {@code GatePush{message_batch}}）、握手应答是第一帧、
- * 观众应答之后才 161、上行触发的结算 139 →（150）→ 应答 → FIN、定时结算、整场期限 DRAW（没有终局 139，观众 166 ABORTED + DRAW）、
+ * 观众应答之后才 161、上行促成的结算 应答 → 139 →（150）→ FIN、超时结算、整场期限 DRAW（没有终局 139，观众 166 ABORTED + DRAW）、
  * Destroy 参战者只看到 FIN、重连顶替旧连接不发帧、165 应答 → FIN 且没有 166；以及直连面的闸门（握手前、握手拒绝串、信封错误、限频、非法包阈值）。
  *
  * <p>对局结果（6.4）：进程装配出的是 Kafka 生产方，但 Kafka 客户端换成 {@link FakeResultKafka}——这个类只开 Redis 的开关，不该依赖本机的真 Kafka，
@@ -256,7 +257,7 @@ class BattleNodeEndToEndTest {
     }
 
     @Test
-    void PVE全流程_大厅先177后143_握手应答为首帧_非法行动1005_合法行动139先于应答_同票重连顶替_挂机打完150后FIN() throws Exception {
+    void PVE全流程_大厅先177后143_握手应答为首帧_非法行动1005_合法行动应答先于139_同票重连顶替_挂机打完150后FIN() throws Exception {
         long a = player(1);
         gate.online(a, 101);
         long battleId = nextBattleId();
@@ -303,7 +304,10 @@ class BattleNodeEndToEndTest {
         assertThat(startState.getBattleId()).isEqualTo(battleId);
         assertThat(startState.getRoundIndex()).isEqualTo(1);
         assertThat(startState.getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_ONGOING);
-        assertThat(startState.getActionDeadlineMs()).as("第一回合恒为 6 s").isBetween(beforeCreate + 6000, afterCreate + 6000);
+        assertThat(startState.getActionWindowStartMs()).as("首回合无上一回合演出").isBetween(beforeCreate, afterCreate);
+        long manualWindowMs = BattleConstants.ACTION_TIMEOUT_MS;
+        assertThat(startState.getActionDeadlineMs()).as("第一回合恒为完整手动窗口")
+                .isBetween(beforeCreate + manualWindowMs, afterCreate + manualWindowMs);
         assertThat(startState.getPendingActorIdsList()).containsExactly(a);
         assertThat(startState.getSelfItemsList()).containsExactly(BattleItemEntry.newBuilder().setItemTableId(ITEM_HEAL).setCount(3).build());
         assertThat(startState.getActorsList()).filteredOn(actor -> actor.getActorType() == eBattleActorType.BATTLE_ACTOR_TYPE_MONSTER)
@@ -337,59 +341,55 @@ class BattleNodeEndToEndTest {
             assertThat(rejected.getErrorMessage().getId()).isEqualTo(TIP_INVALID_PARAMETER);
             first.expectSilence(Duration.ofMillis(200));
 
-            // 合法行动：单人房全员就绪 → 当场结算；139 先于这条应答（R2 / O3）
+            // 合法行动：单人房指令齐了 → 应答先回，随后由回合计时器开打推 139（O3）
             long submitId = first.request(SUBMIT_BATTLE_ACTION, submit(battleId, BattleAction.newBuilder()
                     .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(monsters.get(0)).build()));
-            long beforeResolve = System.currentTimeMillis();
-            TurnResultS2C round1 = TurnResultS2C.parseFrom(first.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
+            long afterSubmit = System.currentTimeMillis();
             Frame submitReply = first.expect("reply:" + SUBMIT_BATTLE_ACTION);
             assertThat(submitReply.content().getId()).isEqualTo(submitId);
             assertThat(submitReply.content().getSerializedMessage()).as("成功应答体 0 字节").isEmpty();
+            TurnResultS2C round1 = TurnResultS2C.parseFrom(first.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
             assertThat(round1.getBattleId()).isEqualTo(battleId);
             assertThat(round1.getRoundIndex()).isEqualTo(1);
             assertThat(round1.getState().getRoundIndex()).isEqualTo(2);
             assertThat(round1.getState().getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_ONGOING);
             assertThat(round1.getActionOrderList()).isNotEmpty();
-            assertThat(round1.getState().getActionDeadlineMs()).as("139 带的是下一回合的截止（先装填再广播）")
-                    .isBetween(beforeResolve - 1000 + 6000, System.currentTimeMillis() + 6000);
+            BattleStateS2C afterRound1 = round1.getState();
+            assertThat(afterRound1.getServerTimeMs()).isBetween(afterSubmit - 1000, System.currentTimeMillis());
+            assertThat(afterRound1.getRoundEndStartMs() - afterRound1.getServerTimeMs()).as("英雄和两只怪：出手 1～3 次，每次 1.5 秒")
+                    .isBetween(BattleConstants.FIGHT_MS_PER_ACT - 500, 3 * BattleConstants.FIGHT_MS_PER_ACT);
+            assertThat(afterRound1.getActionWindowStartMs()).as("回合结束停 3 秒再收集指令")
+                    .isEqualTo(afterRound1.getRoundEndStartMs() + BattleConstants.ROUND_END_MS);
+            assertThat(afterRound1.getActionDeadlineMs()).isEqualTo(afterRound1.getActionWindowStartMs() + manualWindowMs);
 
             // O7：同一张票再连一条：新连接握手成功，旧连接被强关且不收任何帧
             try (DirectClient second = DirectClient.connectWith(assigned)) {
                 second.expect("verify-ok:" + battleId);
                 assertThat(first.expectClosed(Duration.ofSeconds(3))).isIn("fin", "reset");
 
-                // 挂机：「未就绪 → 全员就绪」翻转当场结算（139 先于 162 应答），之后每 2 s 一回合，直到 150，然后 FIN
+                // 挂机：上一回合还在演，等它演完并停 3 秒才续打；每回合照刚才手动下的那条指令出手
                 second.request(SET_AUTO_BATTLE, SetAutoBattleRequest.newBuilder().setBattleId(battleId).setEnabled(true).build());
+                SetAutoBattleResponse autoReply = SetAutoBattleResponse.parseFrom(
+                        second.expect("reply:" + SET_AUTO_BATTLE).content().getSerializedMessage());
+                assertThat(autoReply.getActionWindowStartMs()).as("开自动不改本回合的时刻").isEqualTo(afterRound1.getActionWindowStartMs());
+                assertThat(autoReply.getActionDeadlineMs()).isEqualTo(afterRound1.getActionDeadlineMs());
+                assertThat(autoReply.getAutoCommandsList()).singleElement()
+                        .satisfies(command -> assertThat(command.getAction()).isEqualTo(attack(monsters.get(0))));
                 tail = second.untilClosed(Duration.ofSeconds(60));
             }
         }
 
         List<String> labels = tail.stream().map(Frame::label).toList();
-        assertThat(labels.getFirst()).as("翻转当场结算：139 先于应答 %s", labels).isEqualTo("push:" + NOTIFY_TURN_RESULT);
-        assertThat(labels.getLast()).as("终局之后是 FIN（不是 RST）%s", labels).isEqualTo("closed:fin");
-        assertThat(labels).as("应答恰好一条 %s", labels).containsOnlyOnce("reply:" + SET_AUTO_BATTLE);
-        int endAt = labels.indexOf("push:" + NOTIFY_BATTLE_END);
-        int replyAt = labels.indexOf("reply:" + SET_AUTO_BATTLE);
-        assertThat(endAt).as("有 150 %s", labels).isPositive();
-        if (replyAt > endAt) {
-            // O3：翻转那一回合就打完 → 139 → 150 → 应答 → FIN
-            assertThat(labels.subList(endAt, labels.size()))
-                    .containsExactly("push:" + NOTIFY_BATTLE_END, "reply:" + SET_AUTO_BATTLE, "closed:fin");
-        } else {
-            // 其后的回合由 2 s 计时器触发：150 之后就是 FIN
-            assertThat(labels.subList(endAt, labels.size())).containsExactly("push:" + NOTIFY_BATTLE_END, "closed:fin");
-            List<Long> timerTurns = new ArrayList<>();
-            for (int i = replyAt + 1; i < endAt; i++) {
-                assertThat(labels.get(i)).isEqualTo("push:" + NOTIFY_TURN_RESULT);
-                timerTurns.add(tail.get(i).atNanos());
-            }
-            for (int i = 1; i < timerTurns.size(); i++) {
-                long gapMs = TimeUnit.NANOSECONDS.toMillis(timerTurns.get(i) - timerTurns.get(i - 1));
-                assertThat(gapMs).as("全自动节奏 2 s").isBetween(1500L, 3500L);
-            }
-        }
+        int endAt = labels.size() - 2;
+        assertThat(labels.subList(endAt, labels.size())).as("终局之后是 FIN（不是 RST）%s", labels)
+                .containsExactly("push:" + NOTIFY_BATTLE_END, "closed:fin");
+        assertThat(labels.subList(0, endAt)).isNotEmpty().containsOnly("push:" + NOTIFY_TURN_RESULT);
+        assertAutoPacing(tail.subList(0, endAt));
         TurnResultS2C lastTurn = TurnResultS2C.parseFrom(tail.get(endAt - 1).content().getSerializedMessage());
-        assertThat(lastTurn.getState().getActionDeadlineMs()).as("分出胜负的回合截止为 0").isZero();
+        assertThat(lastTurn.getState().getRoundEndStartMs()).as("分出胜负的那一回合不带任何时刻").isZero();
+        assertThat(lastTurn.getState().getActionWindowStartMs()).isZero();
+        assertThat(lastTurn.getState().getActionDeadlineMs()).isZero();
+        assertThat(lastTurn.getState().getServerTimeMs()).isZero();
         assertThat(lastTurn.getState().getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN);
         BattleEndS2C end = BattleEndS2C.parseFrom(tail.get(endAt).content().getSerializedMessage());
         assertThat(end.getBattleId()).isEqualTo(battleId);
@@ -398,7 +398,9 @@ class BattleNodeEndToEndTest {
         assertThat(end.getSettlement().getBattleId()).isEqualTo(battleId);
         assertThat(end.getSettlement().getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN);
         assertThat(end.getSettlement().getTotalRounds()).isGreaterThanOrEqualTo(2);
-        assertThat(end.getSettlement().getExpGain()).as("打赢有经验").isPositive();
+        assertThat(end.getSettlement().getExpGain()).as("打赢按缺省奖励档发经验").isEqualTo(100);
+        assertThat(end.getSettlement().getCurrencyGainsList()).extracting(com.game.proto.BattleCurrencyGain::getAmount)
+                .containsExactly(100L, 10L, 20L);
         assertThat(end.getSettlement().getDefeatedMonstersList()).isNotEmpty();
 
         // 房间已删：旧票重新握手 → 名单拒绝串，然后 FIN
@@ -420,12 +422,10 @@ class BattleNodeEndToEndTest {
         assertThat(published.getTeamsList()).singleElement().satisfies(team -> assertThat(team.getPlayerIdsList()).containsExactly(a));
         assertThat(published.hasActivityContext()).isFalse();
         assertThat(count(meters, "game.battle.results", "channel", "plain", "result", "sent") - resultsBefore).isEqualTo(1);
-        assertThat(count(meters, "game.battle.results", "result", "logged")).as("不再是只记日志").isZero();
         assertThat(count(meters, "game.battle.results", "result", "error")).isZero();
         assertThat(count(meters, "game.battle.lobby.push.outcomes", "outcome", "sent")).isGreaterThan(lobbySentBefore);
         assertThat(count(meters, "game.battle.disconnects", "reason", "replaced") - replacedBefore).isEqualTo(1);
         assertThat(count(meters, "game.battle.rounds", "trigger", "all_ready")).isPositive();
-        assertThat(count(meters, "game.battle.rounds", "trigger", "auto_flip")).isPositive();
     }
 
     @Test
@@ -473,9 +473,9 @@ class BattleNodeEndToEndTest {
                         .setActionType(eBattleActionType.BATTLE_ACTION_SKILL).setSkillTableId(10040).setTargetId(owner).build()));
                 assertThat(a.expect("reply:" + SUBMIT_BATTLE_ACTION).content().getSerializedMessage()).isEmpty();
                 b.request(SUBMIT_BATTLE_ACTION, submit(battleId, BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build()));
+                assertThat(b.expect("reply:" + SUBMIT_BATTLE_ACTION).content().getSerializedMessage()).isEmpty();
                 var turn = TurnResultS2C.parseFrom(a.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
                 var enemyTurn = TurnResultS2C.parseFrom(b.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
-                assertThat(b.expect("reply:" + SUBMIT_BATTLE_ACTION).content().getSerializedMessage()).isEmpty();
                 assertThat(turn.getRoundIndex()).isEqualTo(start.getRoundIndex());
                 assertThat(enemyTurn.getEventsList()).isEqualTo(turn.getEventsList());
                 assertThat(enemyTurn.getState().getActorsList()).filteredOn(unit -> unit.getActorId() == owner).singleElement()
@@ -536,10 +536,10 @@ class BattleNodeEndToEndTest {
             ca.expectSilence(Duration.ofMillis(300));
             cb.expectSilence(Duration.ofMillis(10));
 
-            // B 再交 → 全员就绪当场结算：两边各一条 139；B 的 139 先于 B 的应答
+            // B 再交 → 指令齐了：B 先收到应答，随后开打，两边各一条 139
             cb.request(SUBMIT_BATTLE_ACTION, submit(battleId, attack(a)));
-            TurnResultS2C turnB = TurnResultS2C.parseFrom(cb.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
             cb.expect("reply:" + SUBMIT_BATTLE_ACTION);
+            TurnResultS2C turnB = TurnResultS2C.parseFrom(cb.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
             TurnResultS2C turnA = TurnResultS2C.parseFrom(ca.expect("push:" + NOTIFY_TURN_RESULT).content().getSerializedMessage());
             assertThat(turnA.getRoundIndex()).isEqualTo(1);
             assertThat(turnB.getRoundIndex()).isEqualTo(1);
@@ -552,13 +552,14 @@ class BattleNodeEndToEndTest {
             BattleStateS2C stateA = BattleStateS2C.parseFrom(ca.expect("reply:" + GET_BATTLE_STATE).content().getSerializedMessage());
             assertThat(stateA.getBattleId()).isEqualTo(battleId);
             assertThat(stateA.getSelfItemsList()).isEmpty();
-            // 直连只授权原票绑定的房间；跨 battle 的 140 必须无业务帧关闭，不能套用房间层的空态语义。
+            // 请求里写别的局号：房间按成员身份判，不在那一局就是 0 字节的空状态；连接照旧（同基线）
             ca.request(GET_BATTLE_STATE, GetBattleStateRequest.newBuilder().setBattleId(battleId + 1_000_000).build());
-            assertThat(ca.expectClosed(Duration.ofSeconds(3))).isEqualTo("fin");
+            assertThat(ca.expect("reply:" + GET_BATTLE_STATE).content().getSerializedMessage()).isEmpty();
 
-            // 越权请求不改房间和票据；用同一原票重连，再保留 O6 对两个活直连的完整检验。
+            // 同一张票再连一次：新连接顶掉旧连接，状态照旧
             try (DirectClient reconnected = DirectClient.connectWith(assignedA)) {
                 reconnected.expect("verify-ok:" + battleId);
+                assertThat(ca.expectClosed(Duration.ofSeconds(3))).isIn("fin", "reset");
                 reconnected.request(GET_BATTLE_STATE, GetBattleStateRequest.newBuilder().setBattleId(battleId).build());
                 BattleStateS2C restored = BattleStateS2C.parseFrom(
                         reconnected.expect("reply:" + GET_BATTLE_STATE).content().getSerializedMessage());
@@ -635,16 +636,10 @@ class BattleNodeEndToEndTest {
         List<String> aLabels = participantTail.stream().map(Frame::label).toList();
         List<String> wLabels = watcherTail.stream().map(Frame::label).toList();
         long turns = aLabels.stream().filter(("push:" + NOTIFY_TURN_RESULT)::equals).count();
-        assertThat(turns).as("两只怪：翻转当场一回合 + 之后至少一回合 %s", aLabels).isGreaterThanOrEqualTo(2);
-        assertThat(aLabels.getFirst()).isEqualTo("push:" + NOTIFY_TURN_RESULT);
-        assertThat(aLabels.get(1)).as("翻转那一回合没打完：139 → 应答").isEqualTo("reply:" + SET_AUTO_BATTLE);
+        assertThat(turns).as("两只怪：开自动后立刻一回合 + 之后至少一回合 %s", aLabels).isGreaterThanOrEqualTo(2);
+        assertThat(aLabels.getFirst()).as("应答先于它促成的回合").isEqualTo("reply:" + SET_AUTO_BATTLE);
         assertThat(aLabels.subList(aLabels.size() - 2, aLabels.size())).containsExactly("push:" + NOTIFY_BATTLE_END, "closed:fin");
-        // 翻转之后装填时已全员就绪（全自动）→ 每回合 2 s（§4.4.1）
-        List<Long> turnTimes = participantTail.stream().filter(f -> f.label().equals("push:" + NOTIFY_TURN_RESULT))
-                .map(Frame::atNanos).toList();
-        for (int i = 1; i < turnTimes.size(); i++) {
-            assertThat(TimeUnit.NANOSECONDS.toMillis(turnTimes.get(i) - turnTimes.get(i - 1))).as("全自动节奏 2 s").isBetween(1500L, 3500L);
-        }
+        assertAutoPacing(participantTail.stream().filter(f -> f.label().equals("push:" + NOTIFY_TURN_RESULT)).toList());
         // 观众：每回合一条 158（与参战者的 139 同样多），然后 166，然后 FIN
         List<String> expectedWatcher = new ArrayList<>();
         for (int i = 0; i < turns; i++) {
@@ -710,7 +705,7 @@ class BattleNodeEndToEndTest {
     }
 
     @Test
-    void 整场期限_第一回合定时结算后到期_参战者150DRAW无奖励_观众166ABORTED加DRAW_没有终局139_然后FIN() throws Exception {
+    void 整场期限_第一回合超时结算后到期_参战者150DRAW无奖励_观众166ABORTED加DRAW_没有终局139_然后FIN() throws Exception {
         long a = player(31);
         long b = player(32);
         long watcher = player(33);
@@ -718,10 +713,12 @@ class BattleNodeEndToEndTest {
         double settlementsBefore = count(meters, "game.battle.scene.events", "kind", "settlement", "result", "sent");
         double resultsBefore = count(meters, "game.battle.results", "channel", "plain", "result", "sent");
         double deadlineEndsBefore = count(meters, "game.battle.room.ends", "reason", "deadline");
-        double timerRoundsBefore = count(meters, "game.battle.rounds", "trigger", "timer");
+        double timeoutRoundsBefore = count(meters, "game.battle.rounds", "trigger", "timeout");
 
         long t0 = System.currentTimeMillis();
-        long deadline = t0 + 8_000;
+        long windowMs = BattleConstants.ACTION_TIMEOUT_MS;
+        // 晚于第一回合到期、早于直连 30 s 读空闲断开
+        long deadline = t0 + windowMs + 2_000;
         // 都不在线：大厅公告 OFFLINE（至多一次），票据经补签拿
         createAdmitted(battle, pvp(battleId, deadline, tank(a, 0, routing(gate, 401)), tank(b, 1, routing(gate, 402))));
         String observerOperation=UUID.randomUUID().toString();
@@ -742,12 +739,12 @@ class BattleNodeEndToEndTest {
             cw.expect("verify-ok:" + battleId);
             cw.expect("push:" + NOTIFY_SPECTATE_STATE);
 
-            // 没人出手：6 s 窗口到期按默认行动结算（O4：没有应答那一步）
-            Frame turnA = ca.expect("push:" + NOTIFY_TURN_RESULT, Duration.ofSeconds(9));
+            // 没人出手：手动窗口到期按默认行动结算（O4：没有应答那一步）
+            Frame turnA = ca.expect("push:" + NOTIFY_TURN_RESULT, Duration.ofMillis(windowMs + 3_000));
             cb.expect("push:" + NOTIFY_TURN_RESULT, Duration.ofSeconds(2));
             cw.expect("push:" + NOTIFY_SPECTATE_TURN_RESULT, Duration.ofSeconds(2));
             long turnAtMs = System.currentTimeMillis();
-            assertThat(turnAtMs - t0).as("第一回合恒为 6 s").isBetween(5_500L, 7_900L);
+            assertThat(turnAtMs - t0).as("第一回合恒为完整手动窗口").isBetween(windowMs - 500L, windowMs + 1_900L);
             TurnResultS2C turn = TurnResultS2C.parseFrom(turnA.content().getSerializedMessage());
             assertThat(turn.getRoundIndex()).isEqualTo(1);
             assertThat(turn.getState().getActionDeadlineMs()).as("下一回合截止已装填（期限会先到）").isGreaterThan(deadline);
@@ -784,7 +781,7 @@ class BattleNodeEndToEndTest {
         assertThat(published.getTeamsList()).extracting(team -> team.getPlayerIdsList().get(0)).containsExactly(a, b);
         assertThat(count(meters, "game.battle.results", "channel", "plain", "result", "sent") - resultsBefore).isEqualTo(1);
         assertThat(count(meters, "game.battle.room.ends", "reason", "deadline") - deadlineEndsBefore).isEqualTo(1);
-        assertThat(count(meters, "game.battle.rounds", "trigger", "timer") - timerRoundsBefore).isEqualTo(1);
+        assertThat(count(meters, "game.battle.rounds", "trigger", "timeout") - timeoutRoundsBefore).isEqualTo(1);
         assertThat(issueTip(battleId, a)).isEqualTo(TIP_INVALID_PARAMETER);
     }
 
@@ -859,16 +856,16 @@ class BattleNodeEndToEndTest {
             c.expect("reply:" + GET_BATTLE_STATE);
             c.expect("error:" + GET_BATTLE_STATE + ":" + TIP_RATE_LIMIT_EXCEEDED);
 
-            // G10：已验证后再握手（垃圾 payload）→ 不回包、计 1 次非法包、不重新绑定
+            // B1：已验证后再握手（垃圾 payload）→ success + 原 battle_id，新票一个字节都不看，不计非法包
             c.send(BattleTokenVerifyRequest.newBuilder().setPayload(ByteString.copyFromUtf8("garbage"))
                     .setSignature(ByteString.copyFromUtf8("garbage")).build());
-            c.expectSilence(Duration.ofMillis(100));
+            c.expect("verify-ok:" + battleId);
 
-            // 非法包阈值 50：已有 4 个（157 / 1010 / 1008 / 重复验签）；再来 45 个仍在线，第 50 个断开（刚写的信封错误不保证送达，B5）
-            for (int i = 0; i < 45; i++) {
+            // 非法包阈值 50：已有 3 个（157 / 1010 / 1008）；再来 46 个仍在线，第 50 个断开（刚写的信封错误不保证送达，B5）
+            for (int i = 0; i < 46; i++) {
                 c.request(157, GetBattleStateRequest.newBuilder().setBattleId(battleId).build());
             }
-            for (int i = 0; i < 45; i++) {
+            for (int i = 0; i < 46; i++) {
                 assertThat(c.next().label()).isIn("error:157:" + TIP_INVALID_PARAMETER, "error:157:" + TIP_RATE_LIMIT_EXCEEDED);
             }
             c.expectSilence(Duration.ofMillis(200));
@@ -901,6 +898,16 @@ class BattleNodeEndToEndTest {
 
     private static BattleAction attack(long target) {
         return BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(target).build();
+    }
+
+    /** 全员自动时，下一条 139 就在上一条写明的收集阶段开始时刻到（演完本回合再停 3 秒），不等 25 秒。 */
+    private static void assertAutoPacing(List<Frame> turns) throws IOException {
+        for (int i = 1; i < turns.size(); i++) {
+            BattleStateS2C previous = TurnResultS2C.parseFrom(turns.get(i - 1).content().getSerializedMessage()).getState();
+            long expectedMs = previous.getActionWindowStartMs() - previous.getServerTimeMs();
+            long gapMs = TimeUnit.NANOSECONDS.toMillis(turns.get(i).atNanos() - turns.get(i - 1).atNanos());
+            assertThat(gapMs).as("第 %d 条 139 的间隔", i + 1).isBetween(expectedMs - 500L, expectedMs + 1500L);
+        }
     }
 
     private static BattleAssignedS2C assignedFrom(Delivery delivery) throws IOException {

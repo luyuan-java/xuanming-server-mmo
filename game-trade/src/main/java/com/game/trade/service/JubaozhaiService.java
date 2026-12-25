@@ -2,6 +2,7 @@ package com.game.trade.service;
 
 import com.game.common.deadline.Deadline;
 import com.game.common.player.HomeZones;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.trade.BrowseListingsRequest;
 import com.game.proto.trade.BrowseListingsResponse;
 import com.game.proto.trade.GetListingDetailRequest;
@@ -27,6 +28,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,6 +47,8 @@ import org.slf4j.LoggerFactory;
  *       详情在 GetListing 之前取，收藏只在「加收藏」分支取（§2.1）。</li>
  *   <li><b>身份只取会话</b>：{@code me} 来自 gate 填的 {@code SessionContext.player_id}，请求体里刻意没有 player_id。{@code me == 0} → 1005
  *       （基线「无会话」；Java 经 gate 不可达，派发层先回信封 1003，T6；服务层仍保留判定）。</li>
+ *   <li>商品记的是上架时的原始区，合服不改写：按区查询、判可见性、把区号回给客户端都按合服映射解析，一次请求只取一份映射
+ *       （docs/design/architecture.md §7）。</li>
  *   <li>不推送、不读在线目录、不读写业务 Redis、不移动任何资产（:16）。</li>
  * </ul>
  * 所有 uint32 / uint64 字段按位模式处理（§5.9 第 1 条），枚举一律按整数值判（第 2 条）。
@@ -58,17 +62,20 @@ public final class JubaozhaiService {
 
     private final ListingStore store;
     private final HomeZoneResolver homeZones;
+    private final Supplier<MergedZoneResolver> mergedZones;
     private final MarketSettings market;
     private final LongSupplier clockMs;
 
     /**
-     * @param homeZones 归属区查询（生产 {@code PlayerHomeZones}，单次上限 1500 ms）
-     * @param clockMs   服务端时间（Unix 毫秒；生产 {@code System::currentTimeMillis}，测试注入固定时钟）
+     * @param homeZones   归属区查询（生产 {@code PlayerHomeZones}，单次上限 1500 ms）
+     * @param mergedZones 当前的合服映射（生产 {@code MergedZoneCache::current}，不做 I/O）
+     * @param clockMs     服务端时间（Unix 毫秒；生产 {@code System::currentTimeMillis}，测试注入固定时钟）
      */
-    public JubaozhaiService(ListingStore store, HomeZones homeZones, TradeMetrics metrics, MarketSettings market,
-                            LongSupplier clockMs) {
+    public JubaozhaiService(ListingStore store, HomeZones homeZones, Supplier<MergedZoneResolver> mergedZones, TradeMetrics metrics,
+                            MarketSettings market, LongSupplier clockMs) {
         this.store = store;
         this.homeZones = new HomeZoneResolver(homeZones, metrics);
+        this.mergedZones = mergedZones;
         this.market = market;
         this.clockMs = clockMs;
     }
@@ -98,6 +105,7 @@ public final class JubaozhaiService {
         MarketScope scope = market.scope();
         int pageSize = ListingRules.clampPageSize(in.getPageSize(), market.defaultPageSize(), market.maxPageSize());
         long nowMs = nowMillis();
+        MergedZoneResolver zones = mergedZones.get();
 
         ListingQuery query = ListingQuery.of(in.getTabValue(), in.getCategoryValue(), nowMs)
                 .withSubcategory(in.getSubcategory())
@@ -108,12 +116,14 @@ public final class JubaozhaiService {
             if (zone.rejected()) {
                 return rejectBrowse(zone.reject());
             }
-            query = query.withMarketZone(zone.zone());
+            query = query.withMarketZones(zones.memberZonesOf(zone.zone()));
         } else if (scope == MarketScope.MARKET_SCOPE_GLOBAL) {
-            query = query.withMarketZone(in.getZoneFilter()); // 0 = 全部区（:138-139）
+            if (in.getZoneFilter() != 0) { // 0 = 全部区
+                query = query.withMarketZones(zones.memberZonesOf(in.getZoneFilter()));
+            }
         } else {
             // 启动校验已保证走不到；万一走到，按故障拒绝而不是退化成全服可见（:140-144）
-            log.error("[trade] {}: 市场范围 {} 非法，拒绝请求 player={}", method, scope, Long.toUnsignedString(me));
+            log.error("[trade] {}: invalid market scope {}, request refused player={}", method, scope, Long.toUnsignedString(me));
             return rejectBrowse(TradeTip.SCOPE_UNSPECIFIED);
         }
         if (!search.isEmpty()) {
@@ -126,7 +136,7 @@ public final class JubaozhaiService {
 
         long total;
         try {
-            total = store.countListings(query, deadline);
+            total = store.countListings(query, Integer.toUnsignedLong(market.maxPage()) * Integer.toUnsignedLong(pageSize), deadline);
         } catch (RuntimeException e) {
             return rejectBrowse(storeFault(method, "CountListings", me, e));
         }
@@ -144,7 +154,7 @@ public final class JubaozhaiService {
             return rejectBrowse(storeFault(method, "FavoriteIDs", me, e));
         }
         return BrowseListingsResponse.newBuilder()
-                .addAllListings(toSummaries(page, nowMs, me, favorites))
+                .addAllListings(toSummaries(page, nowMs, me, favorites, zones))
                 .setTotalCount(ListingRules.totalCount(total))
                 .setPage(window.page())
                 .setPageSize(pageSize)
@@ -157,7 +167,7 @@ public final class JubaozhaiService {
     // ================================================================ 200 GetMyShelf（jubaozhai_logic.go:181-220）
 
     /**
-     * 调用者自己上架的商品：任意状态（已结束显示 ENDED）、{@code listing_id DESC}、{@code is_mine} 恒真。不查归属区、不受市场范围约束；
+     * 调用者自己上架的商品：任意状态（已结束显示 ENDED）、新上架在前、{@code is_mine} 恒真。不查归属区、不受市场范围约束；
      * 同样受 MaxPage 封顶。应答<b>没有</b> {@code market_scope}（jubaozhai.proto:144-152）。
      */
     public GetMyShelfResponse getMyShelf(long me, GetMyShelfRequest in, Deadline deadline) {
@@ -188,7 +198,7 @@ public final class JubaozhaiService {
             return rejectShelf(storeFault(method, "FavoriteIDs", me, e));
         }
         return GetMyShelfResponse.newBuilder()
-                .addAllListings(toSummaries(page, nowMs, me, favorites))
+                .addAllListings(toSummaries(page, nowMs, me, favorites, mergedZones.get()))
                 .setTotalCount(ListingRules.totalCount(total))
                 .setPage(window.page())
                 .setPageSize(pageSize)
@@ -210,8 +220,9 @@ public final class JubaozhaiService {
             return rejectDetail(TradeTip.LISTING_ID_ZERO);
         }
         long nowMs = nowMillis();
+        MergedZoneResolver zones = mergedZones.get();
 
-        Visible visible = loadVisibleListing(method, me, listingId, nowMs, deadline);
+        Visible visible = loadVisibleListing(method, me, listingId, nowMs, zones, deadline);
         if (visible.reject() != null) {
             return rejectDetail(visible.reject());
         }
@@ -224,7 +235,7 @@ public final class JubaozhaiService {
         Listing listing = visible.listing();
         return GetListingDetailResponse.newBuilder()
                 .setDetail(ListingDetail.newBuilder()
-                        .setSummary(toSummary(listing, nowMs, me, favorite))
+                        .setSummary(toSummary(listing, nowMs, me, favorite, zones))
                         .setDescription(listing.description()))
                 .setServerNowMs(nowMs)
                 .build();
@@ -260,7 +271,7 @@ public final class JubaozhaiService {
         }
 
         long nowMs = nowMillis();
-        Visible visible = loadVisibleListing(method, me, listingId, nowMs, deadline);
+        Visible visible = loadVisibleListing(method, me, listingId, nowMs, mergedZones.get(), deadline);
         if (visible.reject() != null) {
             return rejectFavorite(listingId, visible.reject());
         }
@@ -335,7 +346,7 @@ public final class JubaozhaiService {
      * 也不查归属区）→ ZONE 下查归属区（未映射 → 20001；失败 → 1003）→ VisibleToBuyer（否 → 20000，不泄露别区有哪些商品）。
      * 所以「查一件不存在的商品」不会去查归属区，没有归属区的玩家查不存在的商品得到 20000 而不是 20001（§2.4）。
      */
-    private Visible loadVisibleListing(String method, long me, long listingId, long nowMs, Deadline deadline) {
+    private Visible loadVisibleListing(String method, long me, long listingId, long nowMs, MergedZoneResolver zones, Deadline deadline) {
         Optional<Listing> found;
         try {
             found = store.getListing(listingId, deadline);
@@ -358,7 +369,7 @@ public final class JubaozhaiService {
             }
             callerHomeZone = zone.zone();
         }
-        if (!ListingRules.visibleToBuyer(listing, nowMs, scope, callerHomeZone)) {
+        if (!ListingRules.visibleToBuyer(listing, nowMs, scope, callerHomeZone, zones)) {
             return Visible.rejected(TradeTip.LISTING_NOT_VISIBLE);
         }
         return Visible.of(listing);
@@ -376,19 +387,20 @@ public final class JubaozhaiService {
         return store.favoriteIds(me, ids, deadline);
     }
 
-    private static List<ListingSummary> toSummaries(List<Listing> page, long nowMs, long me, Set<Long> favorites) {
+    private static List<ListingSummary> toSummaries(List<Listing> page, long nowMs, long me, Set<Long> favorites, MergedZoneResolver zones) {
         List<ListingSummary> out = new ArrayList<>(page.size());
         for (Listing listing : page) {
-            out.add(toSummary(listing, nowMs, me, favorites.contains(listing.listingId())));
+            out.add(toSummary(listing, nowMs, me, favorites.contains(listing.listingId()), zones));
         }
         return out;
     }
 
     /**
      * 存储行 → 客户端可见的摘要（toSummary，:399-418）。刻意不带 seller_player_id / seller_account（设计 §9）：客户端只需要知道「是不是我」。
-     * phase 用本请求唯一一次取到的 now 推导；类目写整数值（{@code setCategoryValue}，不经 UNRECOGNIZED，§5.9 第 2 条）。
+     * phase 用本请求唯一一次取到的 now 推导；类目写整数值（{@code setCategoryValue}，不经 UNRECOGNIZED，§5.9 第 2 条）；
+     * market_zone 给最终区，和玩家自己的归属区同一口径。
      */
-    static ListingSummary toSummary(Listing listing, long nowMs, long me, boolean favorite) {
+    static ListingSummary toSummary(Listing listing, long nowMs, long me, boolean favorite, MergedZoneResolver zones) {
         return ListingSummary.newBuilder()
                 .setListingId(listing.listingId())
                 .setCategoryValue(listing.category())
@@ -399,7 +411,7 @@ public final class JubaozhaiService {
                 .setPhase(ListingRules.phase(listing, nowMs))
                 .setNoticeEndMs(listing.noticeEndMs())
                 .setSaleEndMs(listing.saleEndMs())
-                .setMarketZone(listing.marketZone())
+                .setMarketZone(zones.resolveFinalZone(listing.marketZone()))
                 .setIsFavorite(favorite)
                 .setIsMine(listing.sellerPlayerId() == me)
                 .setSummary(listing.summary())
@@ -409,7 +421,7 @@ public final class JubaozhaiService {
 
     /** 记一条存储故障日志并返回 1003（storeFault，:354-358）。player_id 只进日志，不进指标。 */
     private static TradeTip storeFault(String method, String op, long me, RuntimeException e) {
-        log.error("[trade] {}: {} 失败 player={}", method, op, Long.toUnsignedString(me), e);
+        log.error("[trade] {}: {} failed player={}", method, op, Long.toUnsignedString(me), e);
         return TradeTip.STORE_FAULT;
     }
 

@@ -2,6 +2,7 @@ package com.game.battle.testing;
 
 import com.game.battle.engine.BattleConstants;
 import com.game.battle.engine.BattleData;
+import com.game.proto.BattleRewardProfile;
 import com.game.table.BuffTable;
 import com.game.table.DungeonTable;
 import com.game.table.ItemTable;
@@ -22,7 +23,8 @@ import java.util.Optional;
  *   <li>技能 {@link #SKILL_DAMAGE}（101）：指向性、普通施放、冷却组 9 = 12000 ms（2 回合）、伤害定值 50；</li>
  *   <li>技能 {@link #SKILL_NUKE}（103）：指向性、普通施放、伤害 1000（一击打死兜底怪）；</li>
  *   <li>道具 {@link #ITEM_POTION}（301）：战斗可用，回血 100；</li>
- *   <li>副本 {@link #DUNGEON_NONE}（7）没有行：PVE 每名玩家对一只兜底怪（300 hp、速度 60，actor_id = {@link #MONSTER_ID}）。</li>
+ *   <li>副本 {@link #DUNGEON_NONE}（7）没有行：PVE 每名玩家对一只兜底怪（300 hp、速度 60，actor_id = {@link #MONSTER_ID}）；</li>
+ *   <li>奖励档什么都不发：PVE 局没有奖励档开不起来，发奖规则本身由引擎与真表用例覆盖。</li>
  * </ul>
  * 行以 builder 存着，查询时现场 build；只在测试线程上用。
  */
@@ -117,6 +119,11 @@ public final class FakeBattleData implements BattleData {
     }
 
     @Override
+    public Optional<BattleRewardProfile> battleReward(int battleConfigId) {
+        return Optional.of(BattleRewardProfile.getDefaultInstance());
+    }
+
+    @Override
     public long cooldownDurationMs(int cooldownTableId) {
         return cooldowns.getOrDefault(cooldownTableId, 0L);
     }
@@ -133,6 +140,11 @@ public final class FakeBattleData implements BattleData {
 
     @Override
     public double buffHealthRegeneration(int buffTableId, double level, double lostHealth) {
+        return 0.0;
+    }
+
+    @Override
+    public double buffBonusDamage(int buffTableId) {
         return 0.0;
     }
 }

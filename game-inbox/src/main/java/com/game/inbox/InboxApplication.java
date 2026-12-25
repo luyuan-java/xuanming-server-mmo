@@ -1,8 +1,12 @@
 package com.game.inbox;
 
 import com.game.common.startup.ClockCheck;
+import com.game.discovery.namespace.GameNamespaceBinder;
+import com.game.discovery.startup.ServiceLauncher;
+import com.game.inbox.store.InboxTables;
+import com.game.pbmysql.SchemaMigration;
+import java.util.List;
 import org.apache.dubbo.config.spring.context.annotation.EnableDubbo;
-import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
@@ -18,7 +22,9 @@ public class InboxApplication {
 
     public static void main(String[] args) {
         System.setProperty("dubbo.shutdownHook.listenIgnore", "true");
+        SchemaMigration.exitIfRequested("game-inbox", args, () -> GameNamespaceBinder.bind(System.getProperties(), System.getenv()).namespace(),
+                () -> List.of(InboxTables.registry()));
         ClockCheck.mustPass("game-inbox");
-        SpringApplication.run(InboxApplication.class, args);
+        ServiceLauncher.run(InboxApplication.class, args);
     }
 }

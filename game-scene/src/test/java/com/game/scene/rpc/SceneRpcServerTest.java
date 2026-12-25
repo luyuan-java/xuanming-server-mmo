@@ -2,12 +2,21 @@ package com.game.scene.rpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 import com.game.api.DubboGroups;
 import com.game.api.SceneBattleService;
+import com.game.api.SceneGmCommandService;
+import com.game.api.SceneHostedPlacementService;
 import com.game.api.SceneInboxService;
+import com.game.api.proto.PlayerEnter;
 import com.game.api.proto.SceneInboxNotify;
 import com.game.api.proto.SceneInboxNotifyStatus;
+import com.game.api.proto.SceneNodeInfo;
+import com.game.common.GameNamespace;
+import com.game.common.token.GmPlayerCommandAuth;
+import com.game.discovery.RedisKeys;
+import com.game.discovery.presence.HostedRoles;
 import com.game.scene.inbox.InboxConsumers;
 import com.game.scene.inbox.InboxService;
 import com.game.scene.inbox.InboxTransport;
@@ -30,7 +39,11 @@ import com.game.api.proto.SceneBattleStatus;
 import com.game.api.proto.SettlementDisposition;
 import com.game.api.rpc.NodeRpcClients;
 import com.game.proto.BattleConfirmedEvent;
+import com.game.proto.GmAddCurrencyRequest;
 import com.game.proto.PrepareBattleResponse;
+import com.game.proto.scene_node.GmExecutePlayerCommandRequest;
+import com.game.scene.admin.SceneGmCommandProvider;
+import com.game.scene.admin.SceneMaintenanceController;
 import com.game.scene.asset.AssetOpAuth;
 import com.game.scene.asset.AssetOpEndpoint;
 import com.game.scene.asset.AssetOpService;
@@ -40,6 +53,10 @@ import com.game.scene.battle.BattleFixture;
 import com.game.scene.battle.SceneBattleProvider;
 import com.game.scene.player.Wallet;
 import com.game.scene.testing.FakeBattleLocks;
+import com.game.scene.transfer.RemoteHostedPlacements;
+import com.game.scene.transfer.SceneHostedPlacementProvider;
+import com.game.scene.world.HostedPlacements.PlaceResult;
+import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -48,6 +65,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -55,10 +73,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.redisson.api.RedissonClient;
 
 /**
  * scene 节点的 Dubbo 导出（scene-battle-spec §7.3「导出」；§13.2 SceneRpcServerTest 与 §13.7 跨进程的进程内真 Triple 回环）：
@@ -163,6 +183,15 @@ class SceneRpcServerTest {
         assertThat(response.getSnapshot().getPlayerId()).isEqualTo(PLAYER);
         assertThat(response.getTableFingerprint()).isEqualTo(f.tables.fingerprint());
         assertThat(player.inBattle()).isTrue();
+
+        SceneBattleReply captured = await(battle(s -> s.captureGarrisonSnapshot(call(com.game.proto.CaptureGarrisonSnapshotRequest.newBuilder()
+                .setPlayerId(PLAYER).build().toByteArray()))));
+        assertThat(com.game.proto.CaptureGarrisonSnapshotResponse.parseFrom(captured.getBody()).getSnapshot().getPlayerId())
+                .as("守旗阵抓拍是接口的 default 方法：经 Triple 到达提供方，不在调用方本地执行").isEqualTo(PLAYER);
+        SceneBattleReply eligibility = await(battle(s -> s.checkJianghuDuelEligibility(call(
+                com.game.proto.CheckJianghuDuelEligibilityRequest.newBuilder().addPlayerIds(PLAYER).build().toByteArray()))));
+        assertThat(com.game.proto.CheckJianghuDuelEligibilityResponse.parseFrom(eligibility.getBody()).getPlayers(0).getOnlineOnNode())
+                .as("战书资格查询也是 default 方法").isTrue();
 
         AssetOpResponse gated = await(asset(AssetRpc.DEBIT, debit(2, 30)));
         assertThat(gated.getOutcome()).as("战斗在途：资产通道 RETRY").isEqualTo(AssetOutcome.ASSET_OUTCOME_RETRY);
@@ -353,11 +382,11 @@ class SceneRpcServerTest {
             @Override public void ack(AckPlayerInboxRequest request,
                     java.util.function.BiConsumer<AckPlayerInboxResponse, Throwable> done) { throw new AssertionError("提醒不得冒持久确认"); }
         };
-        var inbox = new InboxService(InboxConsumers.gmSanction(f.currency), noCalls, f.clock,
+        var inbox = new InboxService(InboxConsumers.gmSanction(f.currency), noCalls, f.clock, f.sceneMetrics,
                 new InboxService.Settings(true, 30), () -> BattleFixture.LOCAL_NODE, () -> 500);
         inbox.attach(f.world);
         var provider = new SceneInboxProvider(() -> inbox, BattleFixture.SCENE_INSTANCE, logicQueue::add);
-        server = SceneRpcServer.export(assetProvider(), newBattleProvider(8), provider, "127.0.0.1", port);
+        server = SceneRpcServer.export(assetProvider(), newBattleProvider(8), provider, null, null, null, "127.0.0.1", port);
         assertThat(server.exportedUrls()).hasSize(3).anySatisfy(url -> assertThat(url)
                 .contains("/com.game.api.SceneInboxService").contains("group=scene-inbox").contains("register=false"));
         try (var clients = new NodeRpcClients<>("game-scene-test-inbox-caller", SceneInboxService.class, DubboGroups.SCENE_INBOX,
@@ -374,13 +403,6 @@ class SceneRpcServerTest {
         }
     }
 
-    // ================================================================== 工具
-
-    /**
-     * 这次调用是被提供方的<b>鉴权过滤器</b>拒的（不是连不上、超时或别的传输失败）：异常完成，原因是 Triple 状态 {@code UNAUTHENTICATED}
-     * （提供方过滤器抛的 {@code RpcException(AUTHORIZATION_EXCEPTION)} 在线上的形态）。过滤器给的那句中文原因经 grpc-message 头传过来只剩问号，
-     * 所以按状态码认，不按文案认。
-     */
     @Test
     void 同端口组队提醒服务可直连且保留目标实例与跟随语义() throws Exception {
         List<com.game.api.proto.SceneTeamRefresh> signals = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -388,7 +410,7 @@ class SceneRpcServerTest {
             signals.add(request);
             return CompletableFuture.completedFuture(com.game.api.proto.SceneTeamRefreshReply.newBuilder().setAccepted(true).build());
         };
-        server = SceneRpcServer.export(assetProvider(), newBattleProvider(8), null, provider, "127.0.0.1", port);
+        server = SceneRpcServer.export(assetProvider(), newBattleProvider(8), null, provider, null, null, "127.0.0.1", port);
         assertThat(server.exportedUrls()).hasSize(3).anySatisfy(url -> assertThat(url)
                 .contains("/com.game.api.SceneTeamService").contains("group=scene-team").contains("register=false"));
         try (var clients = new NodeRpcClients<>("game-scene-test-team-caller", com.game.api.SceneTeamService.class,
@@ -400,6 +422,85 @@ class SceneRpcServerTest {
         }
     }
 
+    /** 离线托管落点两端一起走真 Dubbo：没收下（目录里没有、实例换了、不是托管落点）、收下、没回话三种结局分得开。 */
+    @Test
+    void 离线托管落点_目标进了逻辑线程才算收下_没回话不能当成没收下() throws Exception {
+        server = SceneRpcServer.export(assetProvider(), newBattleProvider(8), null, null,
+                new SceneHostedPlacementProvider(() -> f.world, BattleFixture.SCENE_INSTANCE, logicQueue::add), null, "127.0.0.1", port);
+        assertThat(server.exportedUrls()).hasSize(3).anySatisfy(url -> assertThat(url)
+                .contains("/com.game.api.SceneHostedPlacementService").contains("group=scene-hosted").contains("register=false"));
+
+        SceneNodeInfo node = SceneNodeInfo.newBuilder().setRpcHost("127.0.0.1").setRpcPort(port)
+                .setInstanceId(BattleFixture.SCENE_INSTANCE).build();
+        AtomicReference<Optional<SceneNodeInfo>> directory = new AtomicReference<>(Optional.empty());
+        LinkedBlockingQueue<Runnable> sourceLogic = new LinkedBlockingQueue<>();
+        List<PlaceResult> results = new ArrayList<>();
+        PlayerEnter enter = PlayerEnter.newBuilder().setPlayerId(PLAYER).setSessionId(7).setSceneId(f.scene1.sceneId())
+                .setOwnerEpoch(3).setAccount("account").setLoginGeneration(1).setHostedPlacement(true).build();
+        try (RemoteHostedPlacements source = new RemoteHostedPlacements(
+                new HostedRoles(mock(RedissonClient.class), new RedisKeys(GameNamespace.of("game"))), "source-instance",
+                nodeId -> CompletableFuture.completedFuture(directory.get()),
+                new NodeRpcClients<>("game-scene-test-hosted-caller", SceneHostedPlacementService.class, DubboGroups.SCENE_HOSTED,
+                        RemoteHostedPlacements.CALL_TIMEOUT, "test-scene-hosted-connect"),
+                sourceLogic::add, SceneClock.SYSTEM)) {
+            source.place(BattleFixture.LOCAL_NODE, enter, results::add);
+            sourceLogic.poll(10, TimeUnit.SECONDS).run();
+            directory.set(Optional.of(node.toBuilder().setInstanceId("old-instance").build()));
+            source.place(BattleFixture.LOCAL_NODE, enter, results::add);
+            sourceLogic.poll(10, TimeUnit.SECONDS).run();
+            directory.set(Optional.of(node));
+            source.place(BattleFixture.LOCAL_NODE, enter.toBuilder().setHostedPlacement(false).build(), results::add);
+            sourceLogic.poll(10, TimeUnit.SECONDS).run();
+            assertThat(results).containsExactly(PlaceResult.NOT_TAKEN, PlaceResult.NOT_TAKEN, PlaceResult.NOT_TAKEN);
+            assertThat(logicQueue).isEmpty();
+
+            source.place(BattleFixture.LOCAL_NODE, enter, results::add);
+            Runnable landing = logicQueue.poll(10, TimeUnit.SECONDS);
+            assertThat(sourceLogic).as("目标还没进逻辑线程").isEmpty();
+            landing.run();
+            sourceLogic.poll(10, TimeUnit.SECONDS).run();
+            assertThat(results).last().isEqualTo(PlaceResult.ACCEPTED);
+
+            source.place(BattleFixture.LOCAL_NODE, enter, results::add);
+            sourceLogic.poll(10, TimeUnit.SECONDS).run();
+            assertThat(results).as("请求停在目标的队列里，等到超时").last().isEqualTo(PlaceResult.UNKNOWN);
+            assertThat(logicQueue).hasSize(1);
+        }
+    }
+
+    /** 后台到场景这一程走真 Dubbo：签对了执行一次，同一条再来、改过的都按没过鉴权回，后台据此知道没有执行。 */
+    @Test
+    void 后台的在线玩家命令_签对了执行一次_重复与改过的按鉴权失败回() throws Exception {
+        String secret = "g".repeat(32);
+        server = SceneRpcServer.export(assetProvider(), newBattleProvider(8), null, null, null,
+                new SceneGmCommandProvider(() -> f.world, new GmPlayerCommandAuth(secret, BattleFixture.LOCAL_NODE, () -> 1_700_000_000L), true,
+                        Runnable::run, new SceneMaintenanceController.Gate(), f.currency, f.equipment, f.petFeature, f.attributeFeature),
+                "127.0.0.1", port);
+        assertThat(server.exportedUrls()).hasSize(3).anySatisfy(url -> assertThat(url)
+                .contains("/com.game.api.SceneGmCommandService").contains("group=scene-gm").contains("register=false"));
+        GmExecutePlayerCommandRequest command = GmPlayerCommandAuth.sign(GmExecutePlayerCommandRequest.newBuilder().setCommandId(9)
+                .setPlayerId(PLAYER).setOperator("alice").setReason("ticket 9").setTargetNodeId(BattleFixture.LOCAL_NODE)
+                .setExpectedSessionId(12345).setExpectedLoginGeneration(1).setIssuedAtMs(1_700_000_000_000L)
+                .setAddCurrency(GmAddCurrencyRequest.newBuilder().setCurrencyType(Wallet.GOLD).setAmount(1)).build(), secret);
+        try (var clients = new NodeRpcClients<>("game-scene-test-gm-caller", SceneGmCommandService.class, DubboGroups.SCENE_GM, TIMEOUT,
+                "test-scene-gm-connect")) {
+            var reply = clients.call(target(), TIMEOUT, service -> service.execute(command)).get(10, TimeUnit.SECONDS);
+            assertThat(reply.getCommandId()).isEqualTo(9);
+            assertThat(reply.getExecuted()).as("人不在场，收到了但不执行").isFalse();
+
+            for (GmExecutePlayerCommandRequest refused : List.of(command, command.toBuilder().setPlayerId(PLAYER + 1).build())) {
+                assertAuthRejected(() -> clients.call(target(), TIMEOUT, service -> service.execute(refused)).get(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    // ================================================================== 工具
+
+    /**
+     * 这次调用是被提供方的<b>鉴权过滤器</b>拒的（不是连不上、超时或别的传输失败）：异常完成，原因是 Triple 状态 {@code UNAUTHENTICATED}
+     * （提供方过滤器抛的 {@code RpcException(AUTHORIZATION_EXCEPTION)} 在线上的形态）。过滤器给的那句中文原因经 grpc-message 头传过来只剩问号，
+     * 所以按状态码认，不按文案认。
+     */
     private static void assertAuthRejected(org.assertj.core.api.ThrowableAssert.ThrowingCallable invocation) {
         assertThatThrownBy(invocation).isInstanceOf(ExecutionException.class)
                 .cause().isInstanceOf(org.apache.dubbo.rpc.StatusRpcException.class)
@@ -460,6 +561,16 @@ class SceneRpcServerTest {
         @Override
         public CompletableFuture<SceneBattleReply> applySettlement(SceneBattleCall call) {
             return watch(() -> delegate.applySettlement(call));
+        }
+
+        @Override
+        public CompletableFuture<SceneBattleReply> captureGarrisonSnapshot(SceneBattleCall call) {
+            return watch(() -> delegate.captureGarrisonSnapshot(call));
+        }
+
+        @Override
+        public CompletableFuture<SceneBattleReply> checkJianghuDuelEligibility(SceneBattleCall call) {
+            return watch(() -> delegate.checkJianghuDuelEligibility(call));
         }
     }
 

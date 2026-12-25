@@ -1,5 +1,7 @@
 package com.game.scene.mission;
 
+import com.game.localization.ServerTextIds;
+import com.game.proto.PlayerActivityCategory;
 import com.game.proto.PlayerActivityStatus;
 import com.game.scene.mission.MissionTables.MissionDef;
 import com.game.table.ActivityScheduleTable;
@@ -10,10 +12,10 @@ import com.game.table.ActivityScheduleTable;
  */
 final class ActivitySchedules {
 
-    static final String REASON_INVALID = "活动配置异常，暂不可参与";
-    static final String REASON_UNSCHEDULED = "活动尚未排期，敬请期待";
-    static final String REASON_UPCOMING = "活动尚未开始";
-    static final String REASON_ENDED = "活动已结束";
+    static final String REASON_INVALID = ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_CONFIG_INVALID);
+    static final String REASON_UNSCHEDULED = ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_UNSCHEDULED);
+    static final String REASON_UPCOMING = ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_UPCOMING);
+    static final String REASON_ENDED = ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_ENDED);
 
     /**
      * 一个活动的排期结果（基线 BuildInfo）。配置非法时全部清零（活动号 0、状态未排期），{@code tip} 为 1002。
@@ -30,18 +32,25 @@ final class ActivitySchedules {
     private ActivitySchedules() {
     }
 
-    /** 窗口非法：有窗口但起点为 0 或终点不晚于起点，或启用了却没有窗口（停用的行也校验，同基线）。 */
-    static boolean windowInvalid(ActivityScheduleTable schedule) {
+    /**
+     * 排期行不可用（停用的行也校验，同基线）：分类超出枚举；给活跃度却没有内容身份（开放后会吞掉唯一一次完成贡献，所以接取前就拦）；
+     * 有窗口但起点为 0 或终点不晚于起点；启用了却没有窗口。
+     */
+    static boolean scheduleInvalid(ActivityScheduleTable schedule) {
         long start = schedule.getBaselineStartAtMs();
         long end = schedule.getBaselineEndAtMs();
         boolean empty = start == 0 && end == 0;
-        return (!empty && (start == 0 || Long.compareUnsigned(end, start) <= 0)) || (schedule.getEnabled() && empty);
+        return PlayerActivityCategory.forNumber(schedule.getCategory()) == null
+                || (schedule.getVitalityPoints() != 0
+                        && (schedule.getDefinitionKey().isEmpty() || schedule.getConfigurationRevision() == 0))
+                || (!empty && (start == 0 || Long.compareUnsigned(end, start) <= 0))
+                || (schedule.getEnabled() && empty);
     }
 
     static Info build(MissionDef def, long nowMs) {
         ActivityScheduleTable schedule = def.schedule();
         if (def.id() == 0 || !def.activity() || (schedule != null && schedule.getId() != def.id())
-                || (schedule != null && windowInvalid(schedule))) {
+                || (schedule != null && scheduleInvalid(schedule))) {
             return new Info(MissionTables.INVALID_TABLE_DATA, 0, 0, 0, PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED,
                     0, 0, REASON_INVALID);
         }

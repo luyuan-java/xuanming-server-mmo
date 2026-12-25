@@ -15,8 +15,8 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * 对局结果 topic 的规格（match-spec §5.4）与带代次环境变量名的核对重载（评审问题 7）：名字、分区数、保留期钉住；分区数不符时报错指向
- * {@code GAME_BATTLE_RESULT_TOPIC_GENERATION} 而不是审计的变量；审计的旧签名文案一个字不变。
+ * 对局结果 topic 的规格（match-spec §5.4）：名字、分区数、保留期钉住；分区数不符时报错指向
+ * {@code GAME_BATTLE_RESULT_TOPIC_GENERATION} 而不是审计的变量。
  */
 class BattleResultTopicsTest {
 
@@ -210,34 +210,7 @@ class BattleResultTopicsTest {
     }
 
     @Test
-    void 带代次环境变量名的通用重载_报错里是调用方给的变量名() {
-        FakeAdmin admin = new FakeAdmin();
-        TopicSpec spec = new TopicSpec("game-some-topic-g1", 4, Map.of("retention.ms", "1000"));
-        admin.partitions.put(spec.name(), 2);
-
-        assertThatThrownBy(() -> AuditTopicInitializer.ensure(admin, List.of(spec), Mode.CREATE_AND_VERIFY, (short) 1, TIMEOUT, "GAME_SOME_TOPIC_GENERATION"))
-                .isInstanceOf(AuditTopicContractException.class)
-                .hasMessage("Kafka topic game-some-topic-g1 分区数是 2，契约是 4；不能原地改分区数，请升 topic 代次（GAME_SOME_TOPIC_GENERATION）");
-
-        admin.partitions.put(spec.name(), 4);
-        AuditTopicInitializer.ensure(admin, List.of(spec), Mode.OWN, (short) 1, TIMEOUT, "GAME_SOME_TOPIC_GENERATION");
-        assertThat(admin.alters).as("重载与旧签名同一套逻辑：主人照样校正配置").containsExactly(Map.of("retention.ms", "1000"));
-    }
-
-    @Test
-    void 通用重载的变量名不能为空() {
-        FakeAdmin admin = new FakeAdmin();
-        List<TopicSpec> specs = List.of(BATTLE_RESULT_TOPICS.spec(1));
-
-        assertThatThrownBy(() -> AuditTopicInitializer.ensure(admin, specs, Mode.CREATE_AND_VERIFY, (short) 1, TIMEOUT, " "))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> AuditTopicInitializer.ensure(admin, specs, Mode.CREATE_AND_VERIFY, (short) 1, TIMEOUT, null))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThat(admin.created).as("参数不合法时什么都不建").isEmpty();
-    }
-
-    @Test
-    void 审计的旧签名文案一个字不变() {
+    void 审计topic的报错指向审计自己的代次变量() {
         FakeAdmin admin = new FakeAdmin();
         TopicSpec txlog = AUDIT_TOPICS.transactionLog(1);
         admin.partitions.put(txlog.name(), 1);

@@ -52,7 +52,7 @@ class BagServiceTest {
     }
 
     @Test
-    void 入包每个配置一条流水_记写到的第一个实例_量是整批请求量_带关联号与附加信息() {
+    void 入包流水_可叠加的一条记总量_不可叠加的一件一条_都带关联号与附加信息() {
         Bag.AddResult first = service.addItems(player, BagType.INVENTORY, Map.of(10, 5L), Reason.SYSTEM_GRANT, 0, "");
         long stack = first.written().get(0).guids().get(0);
         audit.items.clear();
@@ -61,9 +61,12 @@ class BagServiceTest {
                 Reason.SYSTEM_GRANT, 42, "{\"source\":\"test\"}");
 
         assertThat(result.ok()).isTrue();
+        // 不可叠加的两件各记各的实例号：批量回收只销毁流水点名的实例，少记一件就永远收不回来
+        List<Long> swords = result.written().get(0).guids();
+        assertThat(swords).hasSize(2);
         assertThat(audit.items).containsExactly(
-                new Item(true, PLAYER, result.written().get(0).guids().get(0), 1, 2, Reason.SYSTEM_GRANT, 42,
-                        "{\"source\":\"test\"}"),
+                new Item(true, PLAYER, swords.get(0), 1, 1, Reason.SYSTEM_GRANT, 42, "{\"source\":\"test\"}"),
+                new Item(true, PLAYER, swords.get(1), 1, 1, Reason.SYSTEM_GRANT, 42, "{\"source\":\"test\"}"),
                 new Item(true, PLAYER, stack, 10, 1000, Reason.SYSTEM_GRANT, 42, "{\"source\":\"test\"}"));
     }
 

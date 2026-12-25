@@ -41,10 +41,4 @@ public record Listing(
         Objects.requireNonNull(description, "description");
         Objects.requireNonNull(iconKey, "iconKey");
     }
-
-    /** 列表形状：去掉 description（浏览 / 货架的查询不取这一列，测试拿全行与列表结果对比时用）。 */
-    public Listing withoutDescription() {
-        return new Listing(listingId, sellerPlayerId, sellerAccount, marketZone, sellerZoneAtListing, category, subcategory, title,
-                level, priceFen, status, summary, "", iconKey, noticeEndMs, saleEndMs, createdMs, updatedMs, version);
-    }
 }

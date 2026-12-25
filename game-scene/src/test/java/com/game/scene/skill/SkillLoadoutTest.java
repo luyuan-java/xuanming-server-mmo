@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.api.proto.ClientForward;
 import com.game.api.proto.PlayerEnter;
 import com.game.common.RunMode;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.CurrencyState;
 import com.game.player.store.state.PlayerSkillBookState;
 import com.game.player.store.state.PlayerState;
@@ -14,6 +15,7 @@ import com.game.proto.RentSkillLoadoutSlotsRequest;
 import com.game.proto.RentSkillLoadoutSlotsResponse;
 import com.game.proto.SaveSkillLoadoutRequest;
 import com.game.proto.SaveSkillLoadoutResponse;
+import com.game.proto.SupportSkillPreview;
 import com.game.proto.SwitchSkillLoadoutRequest;
 import com.game.proto.SwitchSkillLoadoutResponse;
 import com.game.proto.UpgradeSkillRequest;
@@ -113,6 +115,22 @@ class SkillLoadoutTest {
         }
     }
 
+    /** 赛季技能人人按免费重数生效，面板只列当季的（C++ player_support_effects.cpp：战斗快照的 skill_ranks + IsSkillActiveInSeason）。 */
+    @Test
+    void 支援面板只列当季赛季技能_且算已学() {
+        ScenePlayer player = new Fixture().player();
+        int firstSeasonShield = 15003;
+        int secondSeasonShield = 15103;
+
+        assertThat(CharacterSupport.build(player, 1).getPreviewsList())
+                .filteredOn(p -> p.getSkillTableId() == firstSeasonShield).singleElement()
+                .satisfies(p -> assertThat(p.getLearned()).isTrue());
+        assertThat(CharacterSupport.build(player, 1).getPreviewsList()).extracting(SupportSkillPreview::getSkillTableId)
+                .doesNotContain(secondSeasonShield);
+        assertThat(CharacterSupport.build(player, 0).getPreviewsList()).extracting(SupportSkillPreview::getSkillTableId)
+                .isNotEmpty().doesNotContain(firstSeasonShield, secondSeasonShield);
+    }
+
     @Test
     void 兼容态互斥去重_自定义保存校验槽位与互斥_切换实时影响属性支援与战斗快照() throws Exception {
         Fixture f = new Fixture();
@@ -178,7 +196,9 @@ class SkillLoadoutTest {
         assertThat(f.sink.to(1, 11)).extracting(m -> m.getMessageId()).containsExactly(
                 Contracts.REGISTRY.requireId("SceneAttributeClientPlayer", "NotifyAttributePanelChanged"),
                 Contracts.REGISTRY.requireId("SceneSkillClientPlayer", "SaveSkillLoadout"));
-        assertThat(CharacterSupport.build(player).getHealing().getTotalBonusBps()).isEqualTo(1500);
+        assertThat(CharacterSupport.build(player, 0).getHealing().getTotalBonusBps()).isEqualTo(1500);
+        assertThat(CharacterSupport.build(player, 0).getHealing().getSourcesList()).isNotEmpty().allSatisfy(source ->
+                assertThat(source.getName()).isEqualTo(ServerTextIds.encodeTable("Skill", source.getSkillTableId(), "name")));
         var snap1 = BattleSnapshots.build(player, battleTables, List.of(), BattleRouting.getDefaultInstance());
         assertThat(snap1.getSkillRanksMap()).containsKeys(12005, 12101, 13101, 14001).doesNotContainKey(12102);
 
@@ -204,11 +224,15 @@ class SkillLoadoutTest {
         assertThat(f.sink.to(1, 11)).extracting(m -> m.getMessageId()).containsExactly(
                 Contracts.REGISTRY.requireId("SceneAttributeClientPlayer", "NotifyAttributePanelChanged"),
                 Contracts.REGISTRY.requireId("SceneSkillClientPlayer", "SwitchSkillLoadout"));
-        assertThat(CharacterSupport.build(player).getHealing().getTotalBonusBps()).isZero();
+        assertThat(CharacterSupport.build(player, 0).getHealing().getTotalBonusBps()).isZero();
         var snap2 = BattleSnapshots.build(player, battleTables, List.of(), BattleRouting.getDefaultInstance());
         assertThat(snap2.getSkillRanksMap()).doesNotContainKeys(12005, 12101, 12102, 13101, 14001);
 
-        // 方案 2 启用时新学被动 12006 自动入槽（空槽 + 无互斥）。
+        // 方案 2 启用时未研习技能书被拦截；研习解锁后新学被动 12006 自动入槽（空槽 + 无互斥）。
+        var blockedUpgrade = f.service.upgrade(player, UpgradeSkillRequest.newBuilder()
+                .setSkillTableId(12006).setExpectedRank(0).setCount(1).build());
+        assertThat(blockedUpgrade.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillCraftBookRequired_VALUE);
+        player.craft().replace(player.craft().state().toBuilder().addBookUnlockedSkillIds(12006).build());
         var upgraded = f.service.upgrade(player, UpgradeSkillRequest.newBuilder()
                 .setSkillTableId(12006).setExpectedRank(0).setCount(1).build());
         assertThat(upgraded.getErrorMessage().getId()).isZero();
@@ -445,6 +469,34 @@ class SkillLoadoutTest {
         assertThat(sw1.getState().getLoadout().getActiveAttributeSchemeId()).isEqualTo(2);
     }
 
+    /** 85 级总量 425：存着 426 点整池不生效，重配要确认但不收费；不认识的 999 仍占着 5 点。 */
+    @Test
+    void 一体化保存_不生效的加点重配免费_不认识的键占着点数() {
+        var f = new Fixture();
+        f.service.withClock(f.clock);
+        ScenePlayer player = f.player();
+        var scheme = player.attributes().scheme(1);
+        scheme.setAllocated(103, 426);
+        scheme.setAllocated(999, 5);
+        long goldBefore = player.wallet().spendableGoldWithBind();
+        var request = SaveSkillLoadoutRequest.newBuilder().setSchemeId(1).setRoleTag(1).setStateVersion(1L)
+                .setUpdateAttributeAllocation(true).setResetAttributeIfNeeded(true);
+
+        var tooMany = f.service.saveLoadout(player, request.clone().setRequestId("loadout-java-over-421")
+                .putAttributeAllocated(103, 421).build());
+        assertThat(tooMany.getErrorMessage().getId()).isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutAttributeInvalid_VALUE);
+        var unconfirmed = f.service.saveLoadout(player, request.clone().setRequestId("loadout-java-over-ask")
+                .putAttributeAllocated(103, 420).setResetAttributeIfNeeded(false).build());
+        assertThat(unconfirmed.getErrorMessage().getId())
+                .isEqualTo(SkillErrorTip.skill_error.kSkillLoadoutAttributeResetRequired_VALUE);
+        var saved = f.service.saveLoadout(player, request.clone().setRequestId("loadout-java-over-420")
+                .putAttributeAllocated(103, 420).build());
+
+        assertThat(saved.getErrorMessage().getId()).isZero();
+        assertThat(scheme.allocatedView()).isEqualTo(java.util.Map.of(103, 420L, 999, 5L));
+        assertThat(player.wallet().spendableGoldWithBind()).isEqualTo(goldBefore);
+    }
+
     @Test
     void 满级85自动永久赠第3套免费槽_防溢买上限同步收紧且不卡中途满级续期() throws Exception {
         var f = new Fixture();
@@ -510,10 +562,10 @@ class SkillLoadoutTest {
     void 方案名校验拒绝伪造i18n令牌前缀且默认方案名走ServerTextIds() {
         assertThat(SkillLoadoutRules.defaultSchemeName(1))
                 .isEqualTo(com.game.localization.ServerTextIds.encode(com.game.localization.ServerTextIds.SERVER_SCHEME_DEFAULT_1));
-        assertThat(SkillLoadoutRules.validateSchemeName("@@i18n:202076")).isFalse();
-        assertThat(SkillLoadoutRules.validateSchemeName("  \t@@i18n:202076")).isFalse();
-        assertThat(com.game.scene.player.NameRules.isValidDisplayName("@@i18n:202076", 12)).isFalse();
-        assertThat(com.game.scene.player.NameRules.isValidDisplayName(" @@i18n:202076", 12)).isFalse();
+        assertThat(SkillLoadoutRules.validateSchemeName("@@i18n:1")).isFalse();
+        assertThat(SkillLoadoutRules.validateSchemeName("  \t@@i18n:1")).isFalse();
+        assertThat(com.game.scene.player.NameRules.isValidDisplayName("@@i18n:1", 12)).isFalse();
+        assertThat(com.game.scene.player.NameRules.isValidDisplayName(" @@i18n:1", 12)).isFalse();
         assertThat(SkillLoadoutRules.validateSchemeName("破军流")).isTrue();
     }
 }

@@ -26,6 +26,12 @@ public interface AccountLoginService {
     /** refresh token 轮换：成功回新的一对、旧 refresh 作废；无效 / 已用过回 2000。 */
     CompletableFuture<RefreshTokenResponse> refreshToken(RefreshTokenRequest request);
 
+    /**
+     * 退出登录：吊销这枚 refresh token 所在的令牌家族——这次登录的 refresh 与 access 即刻全部失效，同账号的其他登录不受影响。
+     * 幂等：令牌无效、已轮换掉、家族已不在都算退出成功；回 true 表示这一次真的吊销了。令牌存储不可用时以异常结束 future。
+     */
+    CompletableFuture<Boolean> logout(String refreshToken);
+
     /** 实名提交（凭 access_token 鉴权，姓名与身份证号只经 NPPA 核验，不落明文）。 */
     default CompletableFuture<SubmitRealNameResponse> submitRealName(SubmitRealNameRequest request) {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("submitRealName not implemented"));
@@ -41,7 +47,10 @@ public interface AccountLoginService {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("cancelAccountDeletion not implemented"));
     }
 
-    /** 统计该区历史上已建角色总数（含已删除角色，删角不减；供网关按角色软上限自动暂停创角）。 */
+    /**
+     * 该区现有角色总数，合过服的区连同并进来的原始区一起数（供网关按角色软上限自动暂停创角）。
+     * zone 为 0 或读库失败都以异常结束 future，不回 0。
+     */
     default CompletableFuture<Long> countZoneRoles(int zoneId) {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("countZoneRoles not implemented"));
     }

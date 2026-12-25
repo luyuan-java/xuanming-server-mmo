@@ -91,10 +91,10 @@ final class AutoClassSkillSelector {
         return best == null ? Optional.empty() : Optional.of(best.action());
     }
 
-    private static Candidate consider(Candidate best, BattleUnit actor, SkillTable skill, Purpose purpose,
+    private Candidate consider(Candidate best, BattleUnit actor, SkillTable skill, Purpose purpose,
                                       long gain, long targetId) {
         if (gain == 0) return best;
-        var candidate = new Candidate(purpose, gain, BattleRules.skillManaCost(skill, actor.maxMana()),
+        var candidate = new Candidate(purpose, gain, ctx.configured.equipment.manaCost(actor, skill),
                 skill.getCooldownRounds(), skill.getId(), targetId);
         return best == null || candidate.betterThan(best) ? candidate : best;
     }
@@ -126,7 +126,7 @@ final class AutoClassSkillSelector {
     }
 
     private long manaGain(BattleUnit actor, SkillTable skill, int rank, List<BattleUnit> targets) {
-        long cost = BattleRules.skillManaCost(skill, actor.maxMana());
+        long cost = ctx.configured.equipment.manaCost(actor, skill);
         long total = 0;
         boolean lowMana = false;
         for (BattleUnit target : targets) {
@@ -135,8 +135,8 @@ final class AutoClassSkillSelector {
             long before = target.mana();
             if (target == actor) before = Long.compareUnsigned(before, cost) > 0 ? before - cost : 0;
             long missing = Long.compareUnsigned(target.maxMana(), before) > 0 ? target.maxMana() - before : 0;
-            long restored = ClassSkillRules.ceilRatio(target.maxMana(), skill.getRestoreManaPercent()
-                    * ClassSkillRules.supportRankFactor(rank));
+            long restored = ctx.realm.manaRegen(target, ClassSkillRules.ceilRatio(target.maxMana(),
+                    skill.getRestoreManaPercent() * ClassSkillRules.supportRankFactor(rank)));
             total = addSaturated(total, Unsigned.minUnsigned(missing, restored));
         }
         return lowMana && Long.compareUnsigned(total, cost) > 0 ? total - cost : 0;
@@ -188,7 +188,7 @@ final class AutoClassSkillSelector {
     }
 
     private long damageGain(BattleUnit actor, SkillTable skill, int rank, double baseDamage, List<BattleUnit> targets) {
-        long attack = CombatDamageRules.selectAttack(skill.getDamageType(), ctx.effectivePhysicalAttack(actor), actor.magicAttack());
+        long attack = CombatDamageRules.selectAttack(skill.getDamageType(), ctx.effectivePhysicalAttack(actor), ctx.effectiveMagicAttack(actor));
         long total = 0;
         for (BattleUnit target : targets) {
             double expected = ctx.expectedDamage(actor, target, baseDamage, attack, skill.getAttackMultiplier(), skill.getDamageType())

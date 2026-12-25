@@ -101,14 +101,14 @@ class PaymentContractHttpTest {
                     "{\"orderId\":\"" + o1 + "\",\"channel\":\"apple\",\"paymentTransactionId\":\"tx-dup-1\",\"reason\":\"NO_DEV_REFUND_API\"}").statusCode())
                     .isEqualTo(200);
 
-            // 8. 对原单绑定付款推送渠道撤销修订（POST /internal/payments/revision，rev=1 REVOKED）-> REVERSAL_PENDING
+            // 8. 对原单绑定付款推送渠道撤销修订（POST /internal/payments/revision，rev=1 REVOKED）-> REVERSING
             var rev1 = call(http, "payment", "payment-adapter", "/internal/payments/revision",
                     "{\"orderId\":\"" + o1 + "\",\"channel\":\"alipay\",\"transactionId\":\"tx-ok-1\",\"revision\":1,\"fact\":\"REVOKED\"}");
             assertThat(rev1.statusCode()).isEqualTo(200);
             JsonNode rev1Body = json.readTree(rev1.body());
             assertThat(rev1Body.get("revision").asInt()).isEqualTo(1);
             assertThat(rev1Body.get("fact").asText()).isEqualTo("REVOKED");
-            assertThat(rev1Body.get("orderState").asText()).isEqualTo("REVERSAL_PENDING");
+            assertThat(rev1Body.get("orderState").asText()).isEqualTo("REVERSING");
             // 过时/重放修订原样返回当前值 200
             JsonNode revReplay = json.readTree(call(http, "payment", "payment-adapter", "/internal/payments/revision",
                     "{\"orderId\":\"" + o1 + "\",\"channel\":\"alipay\",\"transactionId\":\"tx-ok-1\",\"revision\":1,\"fact\":\"REVOKED\"}").body());
@@ -117,13 +117,22 @@ class PaymentContractHttpTest {
             // 9. 查单视图反映最新状态与 paymentRevision=1
             JsonNode view = json.readTree(call(http, "payment", "payment-adapter", "/internal/payments/order-view",
                     "{\"orderId\":\"" + o1 + "\"}").body());
-            assertThat(view.get("state").asText()).isEqualTo("REVERSAL_PENDING");
+            assertThat(view.get("state").asText()).isEqualTo("REVERSING");
             assertThat(view.get("paymentRevision").asInt()).isEqualTo(1);
 
-            // 10. 已被撤销进入 REVERSAL_PENDING 的官方订单不得再被交付拉取发放道具
+            // 10. 交付之前就被撤销的订单仍下发给 trade，带奇数付款修订号：trade 不发货、只回 VOIDED 了结这张交付待办，订单仍归扣回待办管
             JsonNode polled = json.readTree(call(http, "delivery", "trade", "/internal/deliveries/poll",
                     "{\"cursor\":\"\",\"limit\":20}").body());
-            assertThat(polled.get("entries")).isEmpty();
+            assertThat(polled.get("entries")).hasSize(1);
+            assertThat(polled.at("/entries/0/intent/orderId").asText()).isEqualTo(o1);
+            assertThat(polled.at("/entries/0/paymentRevision").asInt()).isEqualTo(1);
+            assertThat(call(http, "delivery", "trade", "/internal/deliveries/receipt",
+                    "{\"orderId\":\"" + o1 + "\",\"tradeOrderId\":\"9001\",\"state\":\"VOIDED\",\"proof\":\"" + "d".repeat(64) + "\"}").statusCode())
+                    .isEqualTo(200);
+            assertThat(json.readTree(call(http, "delivery", "trade", "/internal/deliveries/poll",
+                    "{\"cursor\":\"\",\"limit\":20}").body()).get("entries")).isEmpty();
+            assertThat(json.readTree(call(http, "payment", "payment-adapter", "/internal/payments/order-view",
+                    "{\"orderId\":\"" + o1 + "\"}").body()).get("state").asText()).isEqualTo("REVERSING");
 
             // 11. 扣回待办拉取 (/internal/reversals/poll) 返回 revision=1, entitled=false
             JsonNode revPolled = json.readTree(call(http, "delivery", "trade", "/internal/reversals/poll",

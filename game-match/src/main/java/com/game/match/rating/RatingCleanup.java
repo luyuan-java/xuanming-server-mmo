@@ -1,5 +1,8 @@
 package com.game.match.rating;
 
+import com.game.common.workshard.LoopLiveness;
+import com.game.match.metrics.MatchMetrics;
+import com.game.match.support.FleetLoops;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Executors;
@@ -60,6 +63,8 @@ public final class RatingCleanup implements AutoCloseable {
     private final int batch;
     private final long batchPauseMs;
     private final ScheduledExecutorService scheduler;
+    private final LoopLiveness liveness = new LoopLiveness("match", "rating_applied_purge", INTERVAL);
+    private MatchMetrics metrics;
     private volatile boolean closed;
 
     /** @param clockMs 服务进程时钟（Unix 毫秒），与写 {@code applied_at_ms} 的是同一个 */
@@ -75,8 +80,22 @@ public final class RatingCleanup implements AutoCloseable {
         this.scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name(THREAD_NAME).daemon(true).factory());
     }
 
+    /** 清理失败的计数（装配时调用一次；不接就不计）。 */
+    public RatingCleanup withMetrics(MatchMetrics metrics) {
+        this.metrics = metrics;
+        return this;
+    }
+
+    /** 这个循环的活性，由装配绑到指标上；失败的那一轮不算跑完，一直失败由停摆告警报出来。 */
+    public LoopLiveness liveness() {
+        return liveness;
+    }
+
     /** 开始按小时清理。 */
     public void start() {
+        if (!FleetLoops.runHere(liveness)) {
+            return;
+        }
         scheduler.scheduleWithFixedDelay(this::runQuietly, INITIAL_DELAY.toMillis(), INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
     }
 
@@ -84,11 +103,15 @@ public final class RatingCleanup implements AutoCloseable {
         try {
             long deleted = purgeOnce();
             if (deleted > 0) {
-                log.info("[rating] 入账标记清理：删除 {} 行（{} 之前）", deleted, RETENTION);
+                log.info("[rating] purged {} applied markers older than {}", deleted, RETENTION);
             }
+            liveness.markCompleted();
         } catch (Throwable e) {
             // 库故障、锁等待超时等：下个周期再试；绝不让异常逃出去停掉调度
-            log.warn("[rating] 入账标记清理失败，下个周期再试：{}", e.toString());
+            log.warn("[rating] applied marker purge failed, retried next round: {}", e.toString());
+            if (metrics != null) {
+                metrics.retentionPurgeFailed(MatchMetrics.RetentionTarget.RATING_APPLIED);
+            }
         }
     }
 
@@ -119,6 +142,7 @@ public final class RatingCleanup implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        liveness.close();
         scheduler.shutdownNow();
     }
 }

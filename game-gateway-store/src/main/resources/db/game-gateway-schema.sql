@@ -1,4 +1,4 @@
--- game-gateway 的库表（库 game）：区服目录、区服白名单、登录公告。由 game-gateway 启动时执行（只 CREATE TABLE IF NOT EXISTS），
+-- game-gateway 的库表（库 game）：区服目录、区服白名单、登录公告。由 game-gateway 的发布步骤 --migrate 执行（只 CREATE TABLE IF NOT EXISTS），
 -- game-data 的运维接口写。时刻一律存整数：客户端看到的开放 / 公告时刻是 Unix 秒，创建 / 更新时刻是 Unix 毫秒
 -- （不用 DATETIME：基线 JVM 本地时间与 UTC 混用会差整数小时）。存量库的结构变更登记在 docs/design/db-migrations.md。
 

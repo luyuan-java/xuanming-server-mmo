@@ -3,6 +3,8 @@ package com.game.match.jianghu;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.api.proto.SessionContext;
+import com.game.match.dispatch.MatchMethods;
+import com.game.match.jianghu.JianghuDuelService.ResultOutcome;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.JianghuDuelBattleContext;
 import com.game.proto.chat.PublishSystemWorldNoticeRequest;
@@ -11,16 +13,19 @@ import com.game.proto.eBattleOutcome;
 import com.game.proto.match.ConfirmJianghuDuelMemberRequest;
 import com.game.proto.match.CreateJianghuDuelInviteRequest;
 import com.game.proto.match.DismissJianghuGrudgeRequest;
+import com.game.proto.match.JianghuDuelInviteS2C;
 import com.game.proto.match.JianghuDuelInviteState;
 import com.game.proto.match.JianghuDuelInviteView;
+import com.game.proto.match.JianghuDuelStatusS2C;
 import com.game.proto.match.JianghuWritTier;
 import com.game.proto.match.MatchMode;
 import com.game.proto.match.RespondJianghuDuelInviteRequest;
 import com.game.table.JianghuErrorTip;
+import com.google.protobuf.MessageLite;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
@@ -32,7 +37,7 @@ class JianghuDuelParityTest {
     }
 
     @Test
-    void fullFlow_1v1_3v3_StreakNotices_DismissAndVoidSingleRefund() {
+    void fullFlow_1v1_3v3_StreakNotices_DismissAndVoidSingleRefund() throws Exception {
         AtomicLong clock = new AtomicLong(1_730_000_000_000L);
         AtomicLong ids = new AtomicLong(100L);
         List<PublishSystemWorldNoticeRequest> notices = new ArrayList<>();
@@ -44,11 +49,6 @@ class JianghuDuelParityTest {
         JianghuDuelService svc = new JianghuDuelService(
                 () -> null,
                 new JianghuDuelService.Ports() {
-                    @Override
-                    public Optional<List<Long>> authoritativeTeamOf(long captainPlayerId) {
-                        return Optional.ofNullable(teams.get(captainPlayerId));
-                    }
-
                     @Override
                     public JianghuDuelService.SocialRelationCheck checkSocialRelations(List<Long> sideA, List<Long> sideB) {
                         return new JianghuDuelService.SocialRelationCheck(blocked[0], false);
@@ -64,7 +64,7 @@ class JianghuDuelParityTest {
                         notices.add(request);
                     }
                 },
-                clock::get,
+                JianghuDuelStore.inMemory(teams), clock::get,
                 ids::incrementAndGet);
 
         // 1. 拉黑直接拒绝
@@ -103,9 +103,8 @@ class JianghuDuelParityTest {
                 .isEqualTo(JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED);
 
         // 3. 3 连胜触发高光播报 -> 一笔勾销 -> 第 4 场对手翻盘自动重现并触发终结连胜播报
-        Map<Long, Long> revs = Map.of(1001L, 1L, 2001L, 1L);
         for (long b = 1; b <= 3; b++) {
-            assertThat(svc.applyBattleResult(makeResult(b, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6), revs)).isTrue();
+            assertThat(svc.applyBattleResult(makeResult(b, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6))).isEqualTo(ResultOutcome.APPLIED);
         }
         assertThat(notices).anyMatch(n ->
                 n.getTemplateId() == SystemWorldNoticeTemplate.SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_STREAK_MILESTONE
@@ -116,7 +115,7 @@ class JianghuDuelParityTest {
         assertThat(svc.listGrudges(session(1001L)).getGrudgesList()).isEmpty();
         assertThat(svc.listGrudges(session(2001L)).getGrudgesList()).hasSize(1);
 
-        assertThat(svc.applyBattleResult(makeResult(4L, eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, 9), revs)).isTrue();
+        assertThat(svc.applyBattleResult(makeResult(4L, eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, 9))).isEqualTo(ResultOutcome.APPLIED);
         var revived = svc.listGrudges(session(1001L)).getGrudgesList();
         assertThat(revived).hasSize(1);
         assertThat(revived.get(0).getWins()).isEqualTo(3);
@@ -127,7 +126,7 @@ class JianghuDuelParityTest {
 
         // 4. VOID 异常局严格禁止 match 侧再发退款邮件（单通道防双退银两：仅由 scene JianghuService 退还）
         BattleResultEvent voidEv = makeResult(99L, eBattleOutcome.BATTLE_OUTCOME_VOID, 0);
-        assertThat(svc.applyBattleResult(voidEv, revs)).isFalse();
+        assertThat(svc.applyBattleResult(voidEv)).isEqualTo(ResultOutcome.IGNORED);
         assertThat(java.util.Arrays.stream(JianghuDuelService.Ports.class.getDeclaredMethods())
                 .map(java.lang.reflect.Method::getName)).doesNotContain("sendSilverRefundMail");
 
@@ -136,7 +135,7 @@ class JianghuDuelParityTest {
                 .setJianghuDuelContext(makeResult(100L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 4)
                         .getJianghuDuelContext().toBuilder().setWritTier(999).build())
                 .build();
-        assertThat(svc.applyBattleResult(unknownTier, revs)).isTrue();
+        assertThat(svc.applyBattleResult(unknownTier)).isEqualTo(ResultOutcome.APPLIED);
     }
 
     @Test
@@ -154,23 +153,18 @@ class JianghuDuelParityTest {
                 () -> null,
                 new JianghuDuelService.Ports() {
                     @Override
-                    public Optional<List<Long>> authoritativeTeamOf(long captainPlayerId) {
-                        return Optional.ofNullable(teams.get(captainPlayerId));
-                    }
-
-                    @Override
                     public long launchBattle(JianghuDuelInviteView invite, JianghuDuelBattleContext duelContext) {
                         return nextBattleId[0];
                     }
                 },
-                clock::get,
+                JianghuDuelStore.inMemory(teams), clock::get,
                 nextId::get);
 
         // 1. 非队长 1002 发起组队约战被拒
         var nonLeader = svc.createInvite(session(1002L), CreateJianghuDuelInviteRequest.newBuilder()
                 .setTargetPlayerId(2001L).setWritTier(JianghuWritTier.JIANGHU_WRIT_TIER_SILVER).build());
         assertThat(nonLeader.getErrorMessage().getId())
-                .isEqualTo(JianghuErrorTip.jianghu_error.kJianghuTeamSizeMismatch_VALUE);
+                .isEqualTo(JianghuErrorTip.jianghu_error.kJianghuNotInviteParticipant_VALUE);
 
         // 2. 发号器返回 0 拒绝落入 invites[0]
         var zeroId = svc.createInvite(session(1001L), CreateJianghuDuelInviteRequest.newBuilder()
@@ -233,7 +227,7 @@ class JianghuDuelParityTest {
     void 江湖生死状分队前后半拆阵营_开局计划携带上下文且RatingStore分流结算不碰Elo() throws Exception {
         // 1. TeamAssignment 必须把 MATCH_MODE_JIANGHU_DUEL 前半置 0、后半置 1
         assertThat(com.game.match.gather.TeamAssignment.assign(
-                MatchMode.MATCH_MODE_JIANGHU_DUEL, List.of(1001L, 1002L, 2001L, 2002L), Map.of()))
+                MatchMode.MATCH_MODE_JIANGHU_DUEL, 777L, List.of(1001L, 1002L, 2001L, 2002L), Map.of()))
                 .containsExactly(0, 0, 1, 1);
 
         // 2. GatherPlan.jianghuDuel 携带 JianghuDuelBattleContext
@@ -269,6 +263,133 @@ class JianghuDuelParityTest {
         }
     }
 
+    /** 记下推送的端口替身：{@code "玩家:invite"} 或 {@code "玩家:原因码"}。 */
+    private static class Recorder implements JianghuDuelService.Ports {
+        final List<String> pushes = new ArrayList<>();
+        final List<PublishSystemWorldNoticeRequest> notices = new ArrayList<>();
+        boolean friendDown;
+
+        @Override
+        public JianghuDuelService.SocialRelationCheck checkSocialRelations(List<Long> sideA, List<Long> sideB) {
+            if (friendDown) {
+                throw new IllegalStateException("friend service is down");
+            }
+            return new JianghuDuelService.SocialRelationCheck(false, false);
+        }
+
+        @Override
+        public long launchBattle(JianghuDuelInviteView invite, JianghuDuelBattleContext duelContext) {
+            assertThat(duelContext.getChallengerCaptainOwnerRevision()).isEqualTo(1L);
+            assertThat(duelContext.getTargetCaptainOwnerRevision()).isEqualTo(1L);
+            return 88001L;
+        }
+
+        @Override
+        public void push(long playerId, String method, MessageLite body) {
+            boolean invite = method.equals(MatchMethods.NOTIFY_JIANGHU_DUEL_INVITE);
+            assertThat(invite ? ((JianghuDuelInviteS2C) body).hasInvite() : ((JianghuDuelStatusS2C) body).hasInvite()).isTrue();
+            pushes.add(playerId + ":" + (invite ? "invite" : ((JianghuDuelStatusS2C) body).getReasonCode()));
+        }
+
+        @Override
+        public void publishWorldNotice(PublishSystemWorldNoticeRequest request) {
+            notices.add(request);
+        }
+
+        List<String> drain() {
+            List<String> out = List.copyOf(pushes);
+            pushes.clear();
+            return out;
+        }
+    }
+
+    private static Map<Long, List<Long>> twoTeams() {
+        return new HashMap<>(Map.of(1001L, List.of(1001L, 1002L), 2001L, List.of(2001L, 2002L)));
+    }
+
+    private static CreateJianghuDuelInviteRequest silverTo(long targetId) {
+        return CreateJianghuDuelInviteRequest.newBuilder().setTargetPlayerId(targetId).setWritTier(JianghuWritTier.JIANGHU_WRIT_TIER_SILVER).build();
+    }
+
+    private static ConfirmJianghuDuelMemberRequest agree(long inviteId) {
+        return ConfirmJianghuDuelMemberRequest.newBuilder().setDuelInviteId(inviteId).setAgree(true).build();
+    }
+
+    private static RespondJianghuDuelInviteRequest accept(long inviteId) {
+        return RespondJianghuDuelInviteRequest.newBuilder().setDuelInviteId(inviteId).setAccept(true).build();
+    }
+
+    @Test
+    void 每一步都推给该知道的人_好友服不可用时不开战且战书保持原样() {
+        Recorder ports = new Recorder();
+        JianghuDuelService svc = new JianghuDuelService(() -> null, ports, JianghuDuelStore.inMemory(twoTeams()), () -> 1_730_000_000_000L, () -> 601L);
+
+        assertThat(svc.createInvite(session(1001L), silverTo(2001L)).hasErrorMessage()).isFalse();
+        assertThat(ports.drain()).containsExactly("1002:invite");
+        svc.confirmMember(session(1002L), agree(601L));
+        assertThat(ports.drain()).containsExactly("2001:invite", "1001:sent_to_target", "1002:sent_to_target");
+        // 不是目标队长的人先看身份再看状态，回包带着战书现状
+        var stranger = svc.respondInvite(session(1002L), accept(601L));
+        assertThat(stranger.getErrorMessage().getId()).isEqualTo(JianghuErrorTip.jianghu_error.kJianghuNotInviteParticipant_VALUE);
+        assertThat(stranger.getInvite().getDuelInviteId()).isEqualTo(601L);
+        svc.respondInvite(session(2001L), accept(601L));
+        assertThat(ports.drain()).containsExactly("2002:invite", "1001:awaiting_target_team", "1002:awaiting_target_team");
+
+        ports.friendDown = true;
+        var busy = svc.confirmMember(session(2002L), agree(601L));
+        assertThat(busy.getErrorMessage().getId()).isEqualTo(JianghuErrorTip.jianghu_error.kJianghuServiceBusy_VALUE);
+        assertThat(ports.drain()).isEmpty();
+        ports.friendDown = false;
+        var matched = svc.confirmMember(session(2002L), agree(601L));
+        assertThat(matched.getInvite().getState()).isEqualTo(JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_MATCHED);
+        assertThat(ports.drain()).containsExactly("1001:matched", "1002:matched", "2001:matched", "2002:matched");
+    }
+
+    @Test
+    void 等待期间队伍换了人整张战书作废() {
+        Map<Long, List<Long>> teams = twoTeams();
+        Recorder ports = new Recorder();
+        AtomicLong ids = new AtomicLong(700L);
+        AtomicLong clock = new AtomicLong(1_730_000_000_000L);
+        JianghuDuelService svc = new JianghuDuelService(() -> null, ports, JianghuDuelStore.inMemory(teams), clock::get, ids::incrementAndGet);
+
+        svc.createInvite(session(1001L), silverTo(2001L));
+        teams.put(1001L, List.of(1001L, 1003L));
+        var changed = svc.confirmMember(session(1002L), agree(701L));
+        assertThat(changed.getErrorMessage().getId()).isEqualTo(JianghuErrorTip.jianghu_error.kJianghuTeamChangedAborted_VALUE);
+        assertThat(changed.getInvite().getState()).isEqualTo(JianghuDuelInviteState.JIANGHU_DUEL_INVITE_STATE_ABORTED);
+        assertThat(ports.drain()).containsExactly("1002:invite", "1001:team_changed", "1002:team_changed", "2001:team_changed", "2002:team_changed");
+
+        // 目标方应战时对方已经换了队长
+        clock.addAndGet(301_000L);
+        svc.createInvite(session(1001L), silverTo(2001L));
+        svc.confirmMember(session(1003L), agree(702L));
+        teams.put(1001L, List.of(1003L, 1001L));
+        assertThat(svc.respondInvite(session(2001L), accept(702L)).getErrorMessage().getId())
+                .isEqualTo(JianghuErrorTip.jianghu_error.kJianghuTeamChangedAborted_VALUE);
+    }
+
+    @Test
+    void 没取到名字不播公告也不冲掉恩怨录里已知的名字_没冻结归属不入账() throws Exception {
+        Recorder ports = new Recorder();
+        JianghuDuelService svc = new JianghuDuelService(() -> null, ports, () -> 1_730_000_000_000L, () -> 1L);
+        assertThat(svc.applyBattleResult(makeResult(1L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6))).isEqualTo(ResultOutcome.APPLIED);
+        assertThat(ports.notices).hasSize(1);
+
+        BattleResultEvent second = makeResult(2L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6);
+        BattleResultEvent nameless = second.toBuilder().setJianghuDuelContext(
+                second.getJianghuDuelContext().toBuilder().setTargetCaptainName("")).build();
+        assertThat(svc.applyBattleResult(nameless)).isEqualTo(ResultOutcome.APPLIED);
+        svc.publishDuelStarted(2L, nameless.getJianghuDuelContext());
+        assertThat(ports.notices).hasSize(1);
+        assertThat(svc.listGrudges(session(1001L)).getGrudges(0).getPeerName()).isEqualTo("墨渊");
+
+        BattleResultEvent third = makeResult(3L, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 6);
+        assertThat(svc.applyBattleResult(third.toBuilder().setJianghuDuelContext(
+                third.getJianghuDuelContext().toBuilder().clearTargetCaptainOwnerRevision()).build())).isEqualTo(ResultOutcome.IGNORED);
+        assertThat(svc.listGrudges(session(1001L)).getGrudges(0).getWins()).isEqualTo(2);
+    }
+
     private static BattleResultEvent makeResult(long battleId, eBattleOutcome outcome, int rounds) {
         return BattleResultEvent.newBuilder()
                 .setBattleId(battleId)
@@ -281,8 +402,10 @@ class JianghuDuelParityTest {
                         .setWritTier(JianghuWritTier.JIANGHU_WRIT_TIER_SILVER_VALUE)
                         .setChallengerCaptainId(1001L)
                         .setChallengerCaptainName("清风")
+                        .setChallengerCaptainOwnerRevision(1L)
                         .setTargetCaptainId(2001L)
                         .setTargetCaptainName("墨渊")
+                        .setTargetCaptainOwnerRevision(1L)
                         .setTeamSize(1)
                         .build())
                 .build();

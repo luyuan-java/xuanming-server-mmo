@@ -1,0 +1,49 @@
+# 日志、链路、抓取配置与看板，一条命令装齐；先装好 kube-prometheus-stack，再建对象存储的 Secret observability-s3。
+#   kubectl apply -k deploy/observability
+# 步骤与每个键的含义见 docs/ops/release-and-deploy.md「观测」。命名空间固定叫 observability（deploy/k8s 的告警清单也装在这里）。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: observability
+
+resources:
+  - alloy/alloy.yaml
+  - loki/loki.yaml
+  - tempo/tempo.yaml
+  - prometheus/podmonitors.yaml
+  - prometheus/log-pipeline-alerts.yaml
+  - grafana/datasources.yaml
+
+configMapGenerator:
+  # 名字带内容摘要：改了配置，引用它的工作负载就跟着滚动
+  - name: log-collector
+    files: [config.alloy=alloy/node.alloy]
+  - name: trace-gateway
+    files: [config.alloy=alloy/trace-gateway.alloy]
+  - name: loki
+    files: [config.yaml=loki/config.yaml]
+  - name: tempo
+    files: [config.yaml=tempo/config.yaml]
+  # 看板不带摘要：旧的 ConfigMap 不会自己消失，两份同一个 uid 会互相覆盖
+  - name: dashboard-game-overview
+    files: [grafana/dashboards/game-overview.json]
+    options: &dashboard
+      disableNameSuffixHash: true
+      labels: {grafana_dashboard: "1"}
+  - name: dashboard-game-entry
+    files: [grafana/dashboards/game-entry.json]
+    options: *dashboard
+  - name: dashboard-game-scene
+    files: [grafana/dashboards/game-scene.json]
+    options: *dashboard
+  - name: dashboard-game-scene-manager
+    files: [grafana/dashboards/game-scene-manager.json]
+    options: *dashboard
+  - name: dashboard-game-services
+    files: [grafana/dashboards/game-services.json]
+    options: *dashboard
+  - name: dashboard-game-battle-match
+    files: [grafana/dashboards/game-battle-match.json]
+    options: *dashboard
+  - name: dashboard-game-logs
+    files: [grafana/dashboards/game-logs.json]
+    options: *dashboard

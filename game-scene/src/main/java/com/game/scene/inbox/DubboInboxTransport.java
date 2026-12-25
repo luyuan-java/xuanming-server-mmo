@@ -6,6 +6,8 @@ import com.game.api.PlayerInboxService;
 import com.game.api.rpc.NodeRpcClients;
 import com.game.proto.player_inbox.AckPlayerInboxRequest;
 import com.game.proto.player_inbox.AckPlayerInboxResponse;
+import com.game.proto.player_inbox.CosmeticGiftCreditInboxRequest;
+import com.game.proto.player_inbox.CosmeticGiftCreditInboxResponse;
 import com.game.proto.player_inbox.FetchPlayerInboxRequest;
 import com.game.proto.player_inbox.FetchPlayerInboxResponse;
 import java.net.URI;
@@ -67,6 +69,17 @@ public final class DubboInboxTransport implements InboxTransport, AutoCloseable 
     @Override
     public void ack(AckPlayerInboxRequest request, BiConsumer<AckPlayerInboxResponse, Throwable> onDone) {
         call(service -> service.ackItems(signer.sign(request)), onDone, request.getPlayerId());
+    }
+
+    /**
+     * 把一张已落盘的礼单投进受赠方的收件箱。回执核过签名与请求摘要才交出去，核不过按 {@link SecurityException} 异常完成；
+     * 在网络线程上完成，切回逻辑线程由调用方做。
+     */
+    public CompletableFuture<CosmeticGiftCreditInboxResponse> enqueueCosmeticGiftCredit(CosmeticGiftCreditInboxRequest request) {
+        return clients.call(target, CALL_TIMEOUT, service -> {
+            CosmeticGiftCreditInboxRequest signed = signer.sign(request);
+            return service.enqueueCosmeticGiftCredit(signed).thenApply(reply -> signer.verified(signed, reply));
+        });
     }
 
     private <R> void call(Function<PlayerInboxService, CompletableFuture<R>> invocation, BiConsumer<R, Throwable> onDone, long playerId) {

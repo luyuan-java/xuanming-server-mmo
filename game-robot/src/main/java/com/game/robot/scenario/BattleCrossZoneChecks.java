@@ -23,7 +23,7 @@ import java.util.List;
  */
 final class BattleCrossZoneChecks {
 
-    /** 1V1 的 battle_config_id：同基线 robot 与 Unity 客户端（都固定 1）；1V1 不校验它，但它是队列键的一部分（spectate-spec Q19）。 */
+    /** 1V1 的 battle_config_id：同基线 robot 与 Unity 客户端（都固定 1）；玩法表里 1V1 只开放这一个模板。 */
     static final int BATTLE_CONFIG = 1;
     /** 16020「请先进入场景」：读不到在线的位置记录。跨区时出现它，多半是二区的 scene 没把位置写进共用的 Redis。 */
     static final int TIP_NOT_IN_SCENE = MatchErrorTip.match_error.kMatchNotInScene_VALUE;

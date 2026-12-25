@@ -27,6 +27,10 @@ public final class CreationLedger {
                 &&Arrays.equals(old.canonical(),NetworkProbes.bytes(r)));
     }
     public void created(CreateBattleRequest r){if(marked(r))entries.put(r.getBattleId(),new Entry(r.getPlacementOperationId(),NetworkProbes.bytes(r),Math.max(r.getDeadlineMs(),r.getAdmitBeforeMs())+60_000,false));}
+    /**
+     * 销毁请求过账。返回 false = 房间还在，这次销毁不做任何事、也不立墓碑（基线 {@code battle_room_manager.cpp HandleDestroyBattle}）：
+     * 房间只由 match 的持久决定收尾，终局原件可能已提交，迟到的旧 worker 也不能销毁新 worker 已确认的同一房间。
+     */
     public boolean destroy(DestroyBattleRequest r,long now,boolean exists) {
         var old=entries.get(r.getBattleId());
         if(r.getPlacementOperationId().isEmpty()) {
@@ -35,8 +39,8 @@ public final class CreationLedger {
         }
         if(!config.enabled()||!r.getTargetInstanceId().equals(identity.instanceId())
                 ||old!=null&&!old.operation().equals(r.getPlacementOperationId()))throw new IllegalArgumentException("创建操作或执行实例不符");
-        // 和建房同一逻辑线程：旧恢复任务只能对缺席房间立墓碑，不能误杀已成功的原操作。
-        if(r.getReason().equals("global_match_abort_if_absent")&&exists)return false;
+        // 和建房同一逻辑线程，判断与立墓碑之间插不进别的建房。
+        if(exists)return false;
         entries.entrySet().removeIf(e->e.getValue().aborted()&&e.getValue().expiry()<now&&e.getKey()!=r.getBattleId());
         entries.put(r.getBattleId(),new Entry(r.getPlacementOperationId(),old==null?new byte[0]:old.canonical(),
                 Math.max(now+360_000,old==null?0:old.expiry()),true));

@@ -67,10 +67,6 @@ public final class ChannelPlanFollower {
     private final Runnable onApplied;
     private final LongConsumer onSynchronized;
     private final SceneMetrics metrics;
-    /** 节点号持有者校验回调（返回 true = 已从控制面确认当前仍归本实例；false = 已被新进程接走；null = 未启用）。 */
-    private volatile BooleanSupplier ownHolderMatches;
-    /** 节点是否已从权威控制面确认过自身节点号持有者记录（对应指标 scene_ownership_own_holder_known，绝不拿注册应答顶替）。 */
-    private volatile boolean ownHolderKnown;
     /** 上次应用成功的版本；-1 = 还没应用过（Redis 里没有计划时版本是 0，也要整读一次）。只在拉取线程上写。 */
     private volatile long appliedVersion = -1;
     private volatile boolean zoneRegistered;
@@ -158,52 +154,26 @@ public final class ChannelPlanFollower {
         }
     }
 
-    /** 挂接节点号持有者核对器（节点号被新进程接走时，返回 false 触发全量排空）。 */
-    public ChannelPlanFollower withOwnHolderCheck(BooleanSupplier ownHolderMatches) {
-        this.ownHolderMatches = ownHolderMatches;
-        return this;
-    }
-
-    /** 本节点是否已从权威控制面读到并确认自身节点号持有者记录（供 scene_ownership_own_holder_known 告警观测）。 */
-    public boolean isOwnHolderKnown() {
-        return ownHolderKnown;
-    }
-
     private synchronized boolean poll() {
         if (stopped) {
             return false;
         }
         long expectedEpoch = leaseEpoch.getAsLong();
+        // 节点号被别的进程占走不在这里查：租约每次续期都核对持有者，占走就停掉本拉取并整节点疏散（SceneNode.onLeaseLost）
         boolean leaseOk = sameLease(expectedEpoch);
-        boolean takenOver = false;
-        BooleanSupplier holderCheck = this.ownHolderMatches;
-        if (holderCheck != null) {
-            try {
-                boolean mine = holderCheck.getAsBoolean();
-                ownHolderKnown = true;
-                if (!mine) {
-                    takenOver = true;
-                    log.error("检测到本节点号已被其他实例接管，强制转入全量排空 zone={} node_id={}", zoneId, nodeId);
-                }
-            } catch (RuntimeException e) {
-                // 读不到持有者记录：绝不伪造已确认，保留 ownHolderKnown=false 供告警暴露
-                ownHolderKnown = false;
-                log.warn("读取自身节点号持有者记录失败 zone={} node_id={}", zoneId, nodeId, e);
-            }
-        }
-        if (!leaseOk && !takenOver && appliedVersion < 0) {
+        if (!leaseOk && appliedVersion < 0) {
             metrics.channelPlanApply(ChannelPlanApply.SKIPPED_LEASE);
             log.debug("尚未同步过频道计划且节点号租约无效，跳过本次拉取 zone={} node_id={}", zoneId, nodeId);
             return false;
         }
-        if (leaseOk && !takenOver) {
+        if (leaseOk) {
             registerZoneIfNeeded();
         }
         long version;
         WorldPlan plan;
         try {
             version = store.planVersion(zoneId);
-            if (leaseOk && !takenOver && version == appliedVersion) {
+            if (leaseOk && version == appliedVersion) {
                 if (!sameLease(expectedEpoch)) return false;
                 recovered();
                 onSynchronized.accept(expectedEpoch);
@@ -218,8 +188,8 @@ public final class ChannelPlanFollower {
         if (leaseEpoch.getAsLong() != expectedEpoch) {
             return false;
         }
-        boolean canOwn = sameLease(expectedEpoch) && !takenOver;
-        if (!canOwn && !takenOver && appliedVersion < 0) {
+        boolean canOwn = sameLease(expectedEpoch);
+        if (!canOwn && appliedVersion < 0) {
             return false;
         }
         List<WorldChannel> mine = canOwn ? plan.channelsOn(nodeId) : List.of();
@@ -237,7 +207,7 @@ public final class ChannelPlanFollower {
             return false;
         }
         if (!canOwn) {
-            // 失联/被接走期间不推进已同步版本，等租约恢复或停机退出
+            // 失联期间不推进已同步版本，等租约恢复或停机退出
             return false;
         }
         appliedVersion = plan.version();

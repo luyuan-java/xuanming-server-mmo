@@ -110,7 +110,7 @@ import java.util.Set;
  *   <li>第 5 步 取消：闸立即解除、再取消幂等、再备战成功后取消；{@code --slow} 另跑备战到期（reaper 只摘冻结、锁留到备战 TTL）；</li>
  *   <li>第 6 步 完整一局：dev gather 建房 → 大厅 177 后 143 → 直连握手 → 断开大厅重登收到 144 且 63 仍 3023 → 补签重连直连 → 162 挂机打完
  *       → 直连 150，大厅随后 184（有宝宝条目时）先于 150，大厅 150 与直连逐字段相同；</li>
- *   <li>第 7 步 结算效果：54 金币增量 = gold_gain、背包按掉落 / 消耗变化、167 气血、181 宝宝气血、193 任务 12 可领 → 195 领取、重复被拒、
+ *   <li>第 7 步 结算效果：54 各币种增量 = 结算条目（银两按大厅 150 的 silver_gain）、背包按掉落 / 消耗变化、167 气血、181 宝宝气血、193 任务 12 可领 → 195 领取、重复被拒、
  *       闸解除（168、63）、锁已放（2 s 内再备战成功）；</li>
  *   <li>第 8 步 重登不重发：金币、背包、任务原样，10 s 内没有第二条 150；</li>
  *   <li>第 9 步 离线结算：开局挂机后立即断开大厅与直连，等房间打完（{@code --slow} 再等过重投窗口 130 s）→ 登录收到 150、金币只增一次；</li>
@@ -151,7 +151,6 @@ public final class BattleSettleScenario {
     private static final int TIP_ATTRIBUTE_IN_BATTLE = AttributeErrorTip.attribute_error.kAttributeInBattle_VALUE;
     private static final int TIP_PET_IN_BATTLE = PetErrorTip.pet_error.kPetInBattle_VALUE;
     private static final int TIP_CASTER_IN_BATTLE = SkillErrorTip.skill_error.kSkillCannotBeCastInCurrentState_VALUE;
-    private static final int TIP_TARGET_IN_BATTLE = SkillErrorTip.skill_error.kSkillInvalidTarget_VALUE;
 
     /** PVE 单人（{@code MatchMode} 数值）、Dungeon 1（怪物 1、2；任务 12 要杀怪物 1）。 */
     static final int MATCH_MODE_PVE = 4;
@@ -165,15 +164,15 @@ public final class BattleSettleScenario {
     static final int GOLD = 0;
     static final int BAG_INVENTORY = 0;
     static final int BAG_TEMPORARY = 3;
-    /** 技能 1：单体（B 对在途的 A 放它 → 7002）。 */
-    static final int SKILL_SINGLE = 1;
+    /** 缺省 1 号职业的主动种子技能：单体、无冷却。 */
+    static final int SKILL_SINGLE = 1101;
 
     static final Duration LONG_DEADLINE = Duration.ofMinutes(5);
     static final Duration PREPARE_DEADLINE = Duration.ofSeconds(60);
     /** 确认到达 scene 的余量（收到 143 后再等它，冻结升级为 FIGHTING）。 */
     static final Duration CONFIRM_SETTLE = Duration.ofSeconds(1);
-    /** 挂机打完 PVE1 的上限（2 s 一回合）。 */
-    static final Duration AUTO_FINISH_TIMEOUT = Duration.ofSeconds(120);
+    /** 挂机打完 PVE1 的上限（每回合「出手次数 × 1.5 s + 3 s」）。 */
+    static final Duration AUTO_FINISH_TIMEOUT = MatchSupport.BATTLE_END_TIMEOUT;
     /** 结算落地后大厅收到 150 的上限。 */
     static final Duration LOBBY_END_TIMEOUT = Duration.ofSeconds(15);
     /** 重登 / 离线结算之后确认没有重复 150 的观察窗。 */
@@ -519,11 +518,6 @@ public final class BattleSettleScenario {
                 "第 4 步 173 自动加点建议照常（不回 25011）", REF_GATES);
         expectTip(a.callTip(acceptMission, MissionActionRequest.newBuilder().setScope(0).setMissionId(MISSION_13).build(),
                 GetMissionListResponse.parser(), r -> r.getErrorMessage().getId()), 0, "第 4 步 194 接任务 13 照常", REF_GATES);
-        if (b.id() != 0) {
-            int tip = b.callTip(releaseSkill, ReleaseSkillRequest.newBuilder().setSkillTableId(SKILL_SINGLE).setTargetId(a.entity)
-                    .setPosition(Vector3.newBuilder().setX(1).setZ(1)).build(), ReleaseSkillResponse.parser(), r -> r.getErrorMessage().getId());
-            expectTip(tip, TIP_TARGET_IN_BATTLE, "第 4 步 B 对在途的 A 放 84 → 7002", REF_GATES);
-        }
         // 134 静默丢：B 在 1 s 内看不到 A 的位置变化
         int markMove = b.mark();
         a.request(ids.moveStart(), MoveStartC2S.newBuilder().setStartLocation(a.at.plus(new Vec3(5, 0, 0)).toLocation())
@@ -553,8 +547,8 @@ public final class BattleSettleScenario {
                 r -> r.getErrorMessage().getId()), TIP_PET_IN_BATTLE, step + " 187 GM 发宝宝 → 26008", REF_GATES);
         expectTip(a.callTip(sortBag, SortBagRequest.newBuilder().setBagType(BAG_INVENTORY).build(), SortBagResponse.parser(),
                 r -> r.getErrorMessage().getId()), TIP_INVALID_PARAMETER, step + " 192 整理背包 → 1005", REF_GATES);
-        long target = b == null ? 1 : b.entity;
-        expectTip(a.callTip(releaseSkill, ReleaseSkillRequest.newBuilder().setSkillTableId(SKILL_SINGLE).setTargetId(target)
+        // 对自己放：对别的玩家放先是 7002（SkillScenario 覆盖），走不到战斗闸
+        expectTip(a.callTip(releaseSkill, ReleaseSkillRequest.newBuilder().setSkillTableId(SKILL_SINGLE).setTargetId(a.entity)
                         .setPosition(Vector3.newBuilder().setX(1).setZ(1)).build(), ReleaseSkillResponse.parser(), r -> r.getErrorMessage().getId()),
                 TIP_CASTER_IN_BATTLE, step + " 84 放技能 → 7004", REF_GATES);
     }
@@ -686,17 +680,17 @@ public final class BattleSettleScenario {
         report.check(direct.getBattleId() == x4 && direct.getOutcome() == eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN
                         && settlement.getPlayerId() == a.id() && settlement.getTotalRounds() >= 1,
                 "第 6 步 直连 150：SIDE_A_WIN、settlement.player_id = A、total_rounds ≥ 1", "outcome=" + direct.getOutcome() + " rounds="
-                        + settlement.getTotalRounds() + " gold=" + settlement.getGoldGain() + " pets=" + settlement.getPetsCount(),
+                        + settlement.getTotalRounds() + " 银两=" + BattleSettleChecks.explicitSilver(settlement) + " pets=" + settlement.getPetsCount(),
                 "robot/features_battle_smoke.go:82-95");
 
         // ---- 大厅 184 → 150 ----
         Optional<Received> lobbyEnd = a.connection().await(lobbyEndMark, r -> a.lobby().isLobbyPush(r, battleIds.battleEnd(), x4), LOBBY_END_TIMEOUT);
         // 不能写成 lobbyEnd.map(...).orElse(...)：一致时比对返回 null，map 会把它变成空 Optional、误报「没有收到」
         String mismatch;
+        BattleEndS2C body = lobbyEnd.map(r -> r.parseOrNull(BattleEndS2C.parser())).orElse(null);
         if (lobbyEnd.isEmpty()) {
             mismatch = "没有收到" + a.connection().describeSince(lobbyEndMark);
         } else {
-            BattleEndS2C body = lobbyEnd.get().parseOrNull(BattleEndS2C.parser());
             mismatch = body == null ? "大厅 150 解析失败" : BattleSettleChecks.lobbyEndMismatch(body, direct);
         }
         report.check(mismatch == null, "第 6 步 结算落地后大厅收到 150：battle_id、outcome、settlement 与直连逐字段相同", mismatch == null ? "一致" : mismatch,
@@ -706,10 +700,17 @@ public final class BattleSettleScenario {
                     .filter(r -> r.messageId() == notifyPetList && r.index() < lobbyEnd.get().index()).toList();
             report.check(petPushes.size() == 1, "第 6 步 有宝宝条目：150 之前恰好一条 184", petPushes.size() + " 条", "scene-battle-spec §7.11 f 步");
         }
-        fullBattleGold = settlement.getGoldGain();
+        if (body == null) {
+            throw new RobotException("大厅上没有可用的 150：实际入账的银两只写在它的 silver_gain 里，第 7 步没有依据");
+        }
+        String reward = BattleSettleChecks.soloRewardProblem(body);
+        report.check(reward == null, "第 6 步 大厅 150 的收益：赢了有经验、有银两（封顶要带标记）、等级不倒退", reward == null ? "exp_gain=" + body.getExpGain()
+                + " silver_gain=" + body.getSilverGain() + " level " + body.getLevelBefore() + " → " + body.getLevelAfter() : reward,
+                "robot/battle_smoke_scenario.go:battleSmokeSoloRewardError");
+        fullBattleGold = body.getSilverGain();
 
         // ---- 第 7 步：结算效果 ----
-        checkEffects(before, settlement);
+        checkEffects(before, settlement, fullBattleGold);
         missionOk = claimMission12(settlement);
         int allocateTip = allocateTip();
         expectNot(allocateTip, TIP_ATTRIBUTE_IN_BATTLE, "第 7 步 闸已解除：168 不再回 25011", REF_GATES);
@@ -735,11 +736,12 @@ public final class BattleSettleScenario {
         teamViewSample(false, TEAM_VIEW_WAIT, "第 12 步 结算销账后 in_battle 变回 false");
     }
 
-    /** 结算效果（§13.8 第 7 步）：金币、背包、气血、宝宝气血。 */
-    private void checkEffects(Baseline before, BattleSettlementData settlement) throws RobotException {
-        long goldAfter = gold(a);
-        report.check(goldAfter - before.gold() == settlement.getGoldGain(), "第 7 步 54 金币增量 = gold_gain",
-                before.gold() + " → " + goldAfter + "，gold_gain=" + settlement.getGoldGain(), REF_APPLY);
+    /** 结算效果（§13.8 第 7 步）：各币种、背包、气血、宝宝气血。 */
+    private void checkEffects(Baseline before, BattleSettlementData settlement, long silverGain) throws RobotException {
+        List<Long> currenciesAfter = currencies(a);
+        List<Long> currenciesExpected = BattleSettleChecks.expectedCurrencies(before.currencies(), settlement, silverGain);
+        report.check(currenciesAfter.equals(currenciesExpected), "第 7 步 54 各币种增量 = 结算条目（银两按大厅 150 的 silver_gain）",
+                before.currencies() + " → " + currenciesAfter + "，期望 " + currenciesExpected + "，silver_gain=" + silverGain, REF_APPLY);
         Map<Integer, Long> bagAfter = bagTotals(a);
         Map<Integer, Long> expected = BattleSettleChecks.expectedBagDelta(settlement, before.bag());
         Map<Integer, Long> actual = BattleSettleChecks.actualBagDelta(before.bag(), bagAfter);
@@ -844,15 +846,15 @@ public final class BattleSettleScenario {
         if (end.isEmpty()) {
             return;
         }
-        BattleSettlementData settlement = end.get().parse(BattleEndS2C.parser()).getSettlement();
+        long silverGain = end.get().parse(BattleEndS2C.parser()).getSilverGain();
         long goldAfter = gold(a);
-        report.check(goldAfter - goldBefore == settlement.getGoldGain(), "第 9 步 金币只增一次（= gold_gain）",
-                goldBefore + " → " + goldAfter + "，gold_gain=" + settlement.getGoldGain(), REF_APPLY);
+        report.check(goldAfter - goldBefore == silverGain, "第 9 步 金币只增一次（= 大厅 150 的 silver_gain）",
+                goldBefore + " → " + goldAfter + "，silver_gain=" + silverGain, REF_APPLY);
         BattleSupport.sleep(NO_REPEAT_WINDOW);
         long ends = a.connection().inbox().snapshot(0).stream().filter(r -> a.lobby().isLobbyPush(r, battleIds.battleEnd(), x6)).count();
         long goldLater = gold(a);
         report.check(ends == 1 && goldLater == goldAfter, "第 9 步 再等 10 s：没有重复的 150、金币不再变", ends + " 条 150，金币 " + goldLater, REF_APPLY);
-        offlineOk = ends == 1 && goldAfter - goldBefore == settlement.getGoldGain() && goldLater == goldAfter;
+        offlineOk = ends == 1 && goldAfter - goldBefore == silverGain && goldLater == goldAfter;
     }
 
     // ================================================================ 第 10 步
@@ -1153,11 +1155,11 @@ public final class BattleSettleScenario {
     }
 
     /** 结算前的快照。 */
-    private record Baseline(long gold, Map<Integer, Long> bag) {
+    private record Baseline(List<Long> currencies, Map<Integer, Long> bag) {
     }
 
     private Baseline baseline(Bot bot) throws RobotException {
-        return new Baseline(gold(bot), bagTotals(bot));
+        return new Baseline(currencies(bot), bagTotals(bot));
     }
 
     @FunctionalInterface
@@ -1267,11 +1269,16 @@ public final class BattleSettleScenario {
     }
 
     private long gold(Bot bot) throws RobotException {
+        return currencies(bot).get(GOLD);
+    }
+
+    /** 54 的全部币种余额，按币种号排列。 */
+    private List<Long> currencies(Bot bot) throws RobotException {
         GetCurrencyListResponse response = bot.call(getCurrencyList, GetCurrencyListRequest.getDefaultInstance(), GetCurrencyListResponse.parser());
         if (response.getCurrency().getValuesCount() <= GOLD) {
             throw new RobotException("GetCurrencyList（54）没有金币槽");
         }
-        return response.getCurrency().getValues(GOLD);
+        return response.getCurrency().getValuesList();
     }
 
     private Map<Integer, Long> bagTotals(Bot bot) throws RobotException {

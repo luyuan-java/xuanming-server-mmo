@@ -1,6 +1,7 @@
 package com.game.mall;
 
 import com.game.common.RunMode;
+import com.game.common.admin.DualControlValidator;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import java.time.Clock;
@@ -28,10 +29,16 @@ public class MallDatabaseConfiguration {
     }
 
     static HikariConfig poolConfiguration(DataSourceProperties source, MallProperties properties, String runMode) {
-        if (properties.mockPaymentEnabled() && RunMode.parse(runMode) == RunMode.PROD) {
+        RunMode mode = RunMode.parse(runMode);
+        if (mode == RunMode.PROD && properties.mockPaymentEnabled()) {
             throw new IllegalStateException("prod禁止启用本地mock支付");
         }
-        if (RunMode.parse(runMode) == RunMode.PROD && !properties.requireTidb()) {
+        if (mode == RunMode.PROD && properties.allowedPaymentChannels().stream().anyMatch(channel ->
+                channel.equals("devpay") || channel.startsWith("mock"))) {
+            throw new IllegalStateException("local test payment channels must not be allowed in prod");
+        }
+        DualControlValidator.assertProductionPolicy(mode, properties.adminAllowUnapproved());
+        if (mode == RunMode.PROD && !properties.requireTidb()) {
             throw new IllegalStateException("生产运行模式必须启用 game.mall.require-tidb");
         }
         HikariConfig pool = new HikariConfig();

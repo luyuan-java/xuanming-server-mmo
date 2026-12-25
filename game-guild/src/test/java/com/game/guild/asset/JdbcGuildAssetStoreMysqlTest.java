@@ -18,6 +18,7 @@ import static com.game.guild.store.EconomyFixtures.funds;
 import static com.game.guild.store.EconomyFixtures.insertOp;
 import static com.game.guild.store.EconomyFixtures.insertOpsBulk;
 import static com.game.guild.store.EconomyFixtures.opExists;
+import static com.game.guild.store.EconomyFixtures.opKey;
 import static com.game.guild.store.EconomyFixtures.record;
 import static com.game.guild.store.EconomyFixtures.rejected;
 import static com.game.guild.store.EconomyFixtures.roomy;
@@ -31,6 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetOutcome;
 import com.game.common.time.GameDay;
+import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.asset.GuildAssetStore.AppliedOpBrief;
 import com.game.guild.asset.GuildAssetStore.AppliedOpsPage;
 import com.game.guild.asset.GuildAssetStore.Claimed;
@@ -40,7 +42,9 @@ import com.game.guild.asset.GuildAssetStore.CleanupTable;
 import com.game.guild.asset.GuildAssetStore.FinalizeResult;
 import com.game.guild.asset.GuildAssetStore.FinalizedOp;
 import com.game.guild.asset.GuildAssetStore.Lost;
+import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.asset.GuildAssetStore.Orphan;
+import com.game.guild.asset.GuildAssetStore.PendingGroup;
 import com.game.guild.asset.GuildAssetStore.Poisoned;
 import com.game.guild.asset.GuildAssetStore.RescheduleResult;
 import com.game.guild.rules.GuildRoles;
@@ -74,7 +78,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 /**
  * 资产 Store 的真库用例（缺省跳过；移植 mmorpg economy_repo_test.go:1230-1740、:1890-1948 与 asset_op_divergence_repo_test.go:167-371；
- * guild-economy-spec §11.3）：ListDue 新行优先、Claim 返回整行并持租约、毒行推迟（含已被人工终结的竞态）、租约丢失、E12 的重排变体、
+ * guild-economy-spec §11.3）：ListDue 新行优先、Claim 返回整行并持租约、毒行推迟（含已被人工终结的竞态）、租约丢失、
  * Finalize 全部分支（三种 orphan、PARTIAL 只 CAS、活动只 CAS、未知 kind、行不存在）、人工终结写审计列并同写 next_attempt、最老未决、
  * assetopfix 的两个读、清理保留 PENDING 与 PARTIAL、回档检查 G1–G6 与 G5b、令牌 ≥ 2^63。
  */
@@ -122,8 +126,8 @@ class JdbcGuildAssetStoreMysqlTest {
         return in;
     }
 
-    private FinalizeResult finalizeOp(long opId, AssetOpStatus status, AssetOpResult res, long now) {
-        return store.finalizeOp(opId, status, res, now, DeliveryOrigin.LOOP, roomy());
+    private FinalizeResult finalizeOp(long opId, AssetOpStatus status, AssetOpResult res, long now) throws SQLException {
+        return store.finalizeOp(opKey(db, opId), status, res, now, DeliveryOrigin.LOOP, roomy());
     }
 
     // ================================================================ 领取与重排
@@ -142,12 +146,12 @@ class JdbcGuildAssetStoreMysqlTest {
         insertOp(db, shopRecord(302, player, epoch, 21).setLeaseUntilMs(NOW + 5000).build());
         insertOp(db, shopRecord(303, player, epoch, 22).setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED).build());
 
-        assertThat(store.listDue(NOW, 2, roomy())).as("新行满额时老行一条都不取").containsExactly(201L, 202L);
-        assertThat(store.listDue(NOW, 4, roomy())).as("第二段只补缺口，新行排在前面").containsExactly(201L, 202L, 101L, 102L);
-        assertThat(store.listDue(NOW, 100, roomy())).containsExactly(201L, 202L, 101L, 102L, 103L);
+        assertThat(store.listDue(NOW, 2, roomy())).extracting(OpKey::opId).as("新行满额时老行一条都不取").containsExactly(201L, 202L);
+        assertThat(store.listDue(NOW, 4, roomy())).extracting(OpKey::opId).as("第二段只补缺口，新行排在前面").containsExactly(201L, 202L, 101L, 102L);
+        assertThat(store.listDue(NOW, 100, roomy())).extracting(OpKey::opId).containsExactly(201L, 202L, 101L, 102L, 103L);
         // 新行判据是 attempts < 3
         db.exec("UPDATE guild_asset_op SET attempts = 2 WHERE op_id = 101");
-        assertThat(store.listDue(NOW, 3, roomy())).containsExactly(101L, 201L, 202L);
+        assertThat(store.listDue(NOW, 3, roomy())).extracting(OpKey::opId).containsExactly(101L, 201L, 202L);
     }
 
     /** 领到的 Op 带齐纪元 / correlation（= op_id）/ 令牌 / 包 / 库里的截止与次数；租约期内别人领不到（TestClaim_ReturnsFullOpAndHoldsLease）。 */
@@ -159,7 +163,7 @@ class JdbcGuildAssetStoreMysqlTest {
         insertOp(db, row);
 
         long token = 0xabc1;
-        ClaimResult claimed = store.claim(401, NOW, NOW + LEASE_MS, NOW + 3_600_000, token, roomy());
+        ClaimResult claimed = store.claim(opKey(db, 401), NOW, NOW + LEASE_MS, NOW + 3_600_000, token, roomy());
         assertThat(claimed).isInstanceOf(Claimed.class);
         AssetOp op = ((Claimed) claimed).op();
         assertThat(op.opId()).isEqualTo(401);
@@ -180,12 +184,12 @@ class JdbcGuildAssetStoreMysqlTest {
         assertThat(stored.getLeaseToken()).isEqualTo(token);
         assertThat(stored.getUpdatedMs()).isEqualTo(NOW);
 
-        assertThat(store.claim(401, NOW + 1, NOW + 1 + LEASE_MS, NOW + 3_600_000, 0xabc2, roomy()))
+        assertThat(store.claim(opKey(db, 401), NOW + 1, NOW + 1 + LEASE_MS, NOW + 3_600_000, 0xabc2, roomy()))
                 .as("租约期内另一个副本领不到").isEqualTo(Lost.INSTANCE);
-        assertThat(store.claim(999, NOW, NOW + LEASE_MS, NOW + 3_600_000, 0xabc3, roomy())).isEqualTo(Lost.INSTANCE);
+        assertThat(store.claim(opKey(db, 999), NOW, NOW + LEASE_MS, NOW + 3_600_000, 0xabc3, roomy())).isEqualTo(Lost.INSTANCE);
         // 终态行领不到
         insertOp(db, shopRecord(402, player, NOW - 100_000, 8).setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED).build());
-        assertThat(store.claim(402, NOW, NOW + LEASE_MS, NOW + 3_600_000, 0xabc5, roomy())).isEqualTo(Lost.INSTANCE);
+        assertThat(store.claim(opKey(db, 402), NOW, NOW + LEASE_MS, NOW + 3_600_000, 0xabc5, roomy())).isEqualTo(Lost.INSTANCE);
     }
 
     /**
@@ -202,7 +206,7 @@ class JdbcGuildAssetStoreMysqlTest {
         insertOp(db, shopRecord(504, player, NOW - 100_000, 4).setPayload(ByteString.EMPTY).build());
 
         for (long opId : new long[] {501, 502, 504}) {
-            ClaimResult result = store.claim(opId, NOW, NOW + LEASE_MS, poisonUntil, 0x77, roomy());
+            ClaimResult result = store.claim(opKey(db, opId), NOW, NOW + LEASE_MS, poisonUntil, 0x77, roomy());
             assertThat(result).as("op %d", opId).isInstanceOf(Poisoned.class);
             GuildAssetOpRow stored = record(db, opId);
             assertThat(stored.getNextAttemptMs()).as("毒行推迟到循环算好的时刻").isEqualTo(poisonUntil);
@@ -215,24 +219,24 @@ class JdbcGuildAssetStoreMysqlTest {
         insertOp(db, shopRecord(503, player, NOW - 100_000, 3).setPayload(ByteString.copyFrom(new byte[] {(byte) 0xff}))
                 .setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED).setLeaseToken(token).setNextAttemptMs(resolvedAt)
                 .setUpdatedMs(resolvedAt).setLastOutcome(AssetOutcome.ASSET_OUTCOME_RETRY_VALUE).build());
-        store.markPoison(503, token, NOW, poisonUntil, roomy());
+        store.markPoison(opKey(db, 503), token, NOW, poisonUntil, roomy());
         GuildAssetOpRow stored = record(db, 503);
         assertThat(stored.getStatus()).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED);
         assertThat(stored.getNextAttemptMs()).as("终态行的 next_attempt_ms 必须仍是终结时刻").isEqualTo(resolvedAt);
         assertThat(stored.getUpdatedMs()).as("终态行此后没有任何路径再改").isEqualTo(resolvedAt);
         assertThat(stored.getLastOutcome()).as("证据不能被抹成 0").isEqualTo(AssetOutcome.ASSET_OUTCOME_RETRY_VALUE);
         // 推迟时令牌已换（别的副本接管）：同样一个字不动
-        store.markPoison(501, 0x99, NOW + 1, poisonUntil + 1, roomy());
+        store.markPoison(opKey(db, 501), 0x99, NOW + 1, poisonUntil + 1, roomy());
         assertThat(record(db, 501).getNextAttemptMs()).isEqualTo(poisonUntil);
         background.assertNoDeadlocks("毒行");
     }
 
     /** 重排带错令牌必须回 LEASE_LOST（不能伪装成功）；带对令牌则推进次数、放租约、记下本次答复（TestClaimThenReschedule_LeaseLost）。 */
     @Test
-    void 重排_租约丢失_与E12不覆盖答复() throws SQLException {
+    void 重排_租约丢失() throws SQLException {
         long player = 8601;
         insertOp(db, shopRecord(601, player, NOW - 100_000, 1).build());
-        AssetOp op = ((Claimed) store.claim(601, NOW, NOW + LEASE_MS, NOW + 3_600_000, 0xa1, roomy())).op();
+        AssetOp op = ((Claimed) store.claim(opKey(db, 601), NOW, NOW + LEASE_MS, NOW + 3_600_000, 0xa1, roomy())).op();
 
         AssetOpResult retry = new AssetOpResult(AssetOutcome.ASSET_OUTCOME_RETRY, AssetOpDecisions.REASON_IN_BATTLE, false, false,
                 false);
@@ -254,18 +258,8 @@ class JdbcGuildAssetStoreMysqlTest {
         assertThat(store.reschedule(op, NOW + 6000, retry, NOW + 2, roomy()))
                 .as("租约已清但令牌未换：同一令牌再重排照样命中（令牌只在领取时换）").isEqualTo(RescheduleResult.RESCHEDULED);
 
-        // E12：传输失败的重排只推进 attempts / next_attempt_ms / 清租约，不覆盖 last_outcome / last_reason / durable
-        AssetOp again = ((Claimed) store.claim(601, NOW + 7000, NOW + 7000 + LEASE_MS, NOW + 3_600_000, 0xa3, roomy())).op();
-        assertThat(store.rescheduleWithoutAnswer(again, NOW + 9000, NOW + 7001, roomy())).isEqualTo(RescheduleResult.RESCHEDULED);
-        stored = record(db, 601);
-        assertThat(stored.getAttempts()).isEqualTo(3);
-        assertThat(stored.getNextAttemptMs()).isEqualTo(NOW + 9000);
-        assertThat(stored.getLeaseUntilMs()).isZero();
-        assertThat(stored.getLastOutcome()).as("E12：保留上一个真实答复").isEqualTo(AssetOutcome.ASSET_OUTCOME_RETRY_VALUE);
-        assertThat(stored.getLastReason()).isEqualTo(AssetOpDecisions.REASON_IN_BATTLE);
-        assertThat(store.rescheduleWithoutAnswer(stolen, NOW + 9000, NOW + 7002, roomy())).isEqualTo(RescheduleResult.LEASE_LOST);
-        // 本地 NOT_HERE 是答复：照常覆盖（reason 0）
-        AssetOp third = ((Claimed) store.claim(601, NOW + 10_000, NOW + 10_000 + LEASE_MS, NOW + 3_600_000, 0xa5, roomy())).op();
+        // 本地 NOT_HERE 没有发出去：照常覆盖答复列，不推进 last_send_ms
+        AssetOp third = ((Claimed) store.claim(opKey(db, 601), NOW + 10_000, NOW + 10_000 + LEASE_MS, NOW + 3_600_000, 0xa5, roomy())).op();
         assertThat(store.reschedule(third, NOW + 12_000, AssetOpResult.localNotHere(), NOW + 10_001, roomy()))
                 .isEqualTo(RescheduleResult.RESCHEDULED);
         assertThat(record(db, 601).getLastOutcome()).isEqualTo(AssetOutcome.ASSET_OUTCOME_NOT_HERE_VALUE);
@@ -275,7 +269,7 @@ class JdbcGuildAssetStoreMysqlTest {
         assertThat(store.reschedule(third, NOW + 13_000, AssetOpResult.localNotHere(), NOW + 12_001, roomy()))
                 .isEqualTo(RescheduleResult.LEASE_LOST);
         db.exec("DELETE FROM guild_asset_op WHERE op_id = 601");
-        assertThat(store.rescheduleWithoutAnswer(third, NOW + 13_000, NOW + 12_001, roomy())).isEqualTo(RescheduleResult.LEASE_LOST);
+        assertThat(store.reschedule(third, NOW + 13_000, retry, NOW + 12_001, roomy())).isEqualTo(RescheduleResult.LEASE_LOST);
         background.assertNoDeadlocks("重排");
     }
 
@@ -310,7 +304,7 @@ class JdbcGuildAssetStoreMysqlTest {
         assertThat(events.invalidations).as("改过帮会 / 成员行：失效 G 与 p 的映射")
                 .containsExactly(Invalidation.of(GuildTxOp.ASSET_FINALIZE, guildId, donor));
         assertThat(events.finalized).containsExactly(new FinalizedOp(in.opId(), donor, guildId,
-                GuildAssetOpKind.GUILD_ASSET_OP_KIND_DONATE, AssetOpStatus.APPLIED, DeliveryOrigin.LOOP));
+                GuildAssetOpKind.GUILD_ASSET_OP_KIND_DONATE, AssetOpStatus.APPLIED, DeliveryOrigin.LOOP, false));
         assertThat(events.orphans).isEmpty();
 
         assertThat(finalizeOp(in.opId(), AssetOpStatus.APPLIED, applied(), finalNow + 1)).as("第二次终结 CAS 落空")
@@ -320,7 +314,7 @@ class JdbcGuildAssetStoreMysqlTest {
         assertThat(counterUsed(db, donor, COUNTER_DONATE, 1, DAY_KEY)).as("APPLIED 保留次数").isEqualTo(1);
         // 同步投递的终结带 SYNC（推送层据此不推）
         DonationReserve sync = reserveDonation(9_610_002, donor, guildId);
-        store.finalizeOp(sync.opId(), AssetOpStatus.APPLIED, applied(), finalNow + 2, DeliveryOrigin.SYNC, roomy());
+        store.finalizeOp(opKey(db, sync.opId()), AssetOpStatus.APPLIED, applied(), finalNow + 2, DeliveryOrigin.SYNC, roomy());
         assertThat(events.finalized.getLast().origin()).isEqualTo(DeliveryOrigin.SYNC);
         background.assertNoDeadlocks("终结");
     }
@@ -331,7 +325,7 @@ class JdbcGuildAssetStoreMysqlTest {
         long guildId = 7621, leader = 8621, donor = 8622;
         seedGuild(guildId, leader, Map.of(donor, GuildRoles.MEMBER));
         DonationReserve in = reserveDonation(9_620_001, donor, guildId);
-        assertThat(guilds.disbandGuild(guildId, leader, NOW + 10, null, roomy()).isOk()).isTrue();
+        assertThat(guilds.disbandGuild(guildId, leader, NOW + 10, roomy()).isOk()).isTrue();
 
         FinalizeResult res = finalizeOp(in.opId(), AssetOpStatus.APPLIED, applied(), NOW + 20);
         assertThat(res.finalized()).as("帮会不在也要终结，否则这一行会被永远重投").isTrue();
@@ -521,7 +515,14 @@ class JdbcGuildAssetStoreMysqlTest {
 
         long resolveNow = NOW + 7_200_000;
         ManualResolution manual = new ManualResolution(in.opId(), AssetOpStatus.APPLIED, "ops-alice", "交易流水已核对，已扣款");
-        FinalizeResult res = store.resolveManually(manual, resolveNow, roomy());
+        QuietWitness seen = QuietWitness.of(record(db, in.opId()));
+        for (QuietWitness stale : List.of(new QuietWitness(seen.leaseUntilMs() + 1, seen.lastSendMs(), seen.attempts()),
+                new QuietWitness(seen.leaseUntilMs(), seen.lastSendMs() + 1, seen.attempts()),
+                new QuietWitness(seen.leaseUntilMs(), seen.lastSendMs(), seen.attempts() + 1))) {
+            assertThat(store.resolveManuallyIfQuiet(manual, stale, resolveNow, roomy()).finalized())
+                    .as("读证据之后有人领过、发过或重排过这一行").isFalse();
+        }
+        FinalizeResult res = store.resolveManuallyIfQuiet(manual, seen, resolveNow, roomy());
         assertThat(res.finalized()).isTrue();
         assertThat(res.op().origin()).isEqualTo(DeliveryOrigin.MANUAL);
 
@@ -536,32 +537,37 @@ class JdbcGuildAssetStoreMysqlTest {
         assertThat(rec.getLeaseUntilMs()).isZero();
         assertThat(funds(db, guildId)).as("人工判 APPLIED 同样记资金").isEqualTo(1000);
 
-        assertThat(store.resolveManually(manual, resolveNow, roomy()).finalized()).as("已非 PENDING").isFalse();
+        assertThat(resolveManually(manual, resolveNow).finalized()).as("已非 PENDING").isFalse();
         assertThat(finalizeOp(in.opId(), AssetOpStatus.APPLIED, applied(), resolveNow + 1).finalized())
                 .as("人工与自动只有一个赢家").isFalse();
         assertThat(funds(db, guildId)).isEqualTo(1000);
 
         // 人工判 ABORTED：退次数（与自动终结同一份对侧账）
         DonationReserve second = reserveDonation(9_670_002, donor, guildId);
-        assertThat(store.resolveManually(new ManualResolution(second.opId(), AssetOpStatus.ABORTED, "ops-bob", "scene 回 UNKNOWN"),
-                resolveNow, roomy()).finalized()).isTrue();
+        assertThat(resolveManually(new ManualResolution(second.opId(), AssetOpStatus.ABORTED, "ops-bob", "scene 回 UNKNOWN"),
+                resolveNow).finalized()).isTrue();
         assertThat(counterUsed(db, donor, COUNTER_DONATE, 1, DAY_KEY)).isEqualTo(1);
+    }
+
+    /** 行在读见证之后没动过的人工终结。 */
+    private FinalizeResult resolveManually(ManualResolution resolution, long nowMs) throws SQLException {
+        return store.resolveManuallyIfQuiet(resolution, QuietWitness.of(record(db, resolution.opId())), nowMs, roomy());
     }
 
     // ================================================================ 读
 
     @Test
-    void 最老未决_GetOp_ListStuck() throws SQLException {
+    void 未决行按类_GetOp_ListStuck() throws SQLException {
         long player = 8701;
-        assertThat(store.oldestPendingCreatedMs(CREDIT, roomy())).isEmpty();
+        assertThat(store.pendingByClass(roomy())).isEmpty();
         insertOp(db, shopRecord(801, player, NOW - 200_000, 1).setCreatedMs(NOW - 9_000).build());
         insertOp(db, shopRecord(802, player, NOW - 200_000, 2).setCreatedMs(NOW - 5_000).build());
         insertOp(db, shopRecord(803, player, NOW - 200_000, 3).setCreatedMs(NOW - 20_000)
                 .setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_REJECTED).build());
         insertOp(db, shopRecord(804, player, NOW - 200_000, 4).setStream(DEBIT).setCreatedMs(NOW - 30_000).build());
 
-        assertThat(store.oldestPendingCreatedMs(CREDIT, roomy())).hasValue(NOW - 9_000);
-        assertThat(store.oldestPendingCreatedMs(DEBIT, roomy())).hasValue(NOW - 30_000);
+        assertThat(store.pendingByClass(roomy())).containsExactlyInAnyOrder(new PendingGroup(CREDIT, PendingClass.ONLINE_RETRY, 2, NOW - 9_000),
+                new PendingGroup(DEBIT, PendingClass.ONLINE_RETRY, 1, NOW - 30_000));
         assertThat(store.listStuck(NOW, 10, roomy())).extracting(GuildAssetOpRow::getOpId).containsExactly(804L, 801L, 802L);
         assertThat(store.listStuck(NOW - 6_000, 10, roomy())).extracting(GuildAssetOpRow::getOpId).containsExactly(804L, 801L);
         assertThat(store.listStuck(NOW, 1, roomy())).extracting(GuildAssetOpRow::getOpId).containsExactly(804L);
@@ -775,8 +781,8 @@ class JdbcGuildAssetStoreMysqlTest {
         DonationReserve in = reserveDonation(9_850_001, donor, 7841);
         assertThat(list(0, List.of(donor), NOW - 1, 0, 500).ops()).as("未决行不是分歧").isEmpty();
         long resolveNow = NOW + 7_200_000;
-        assertThat(store.resolveManually(new ManualResolution(in.opId(), AssetOpStatus.APPLIED, "ops-alice", "回档检查用例"),
-                resolveNow, roomy()).finalized()).isTrue();
+        assertThat(resolveManually(new ManualResolution(in.opId(), AssetOpStatus.APPLIED, "ops-alice", "回档检查用例"), resolveNow)
+                .finalized()).isTrue();
         assertThat(list(0, List.of(donor), resolveNow - 1, 0, 500).ops()).extracting(AppliedOpBrief::opId)
                 .containsExactly(in.opId());
         assertThat(list(0, List.of(donor), resolveNow, 0, 500).ops()).as("人工终结时刻 = since 时不算分歧").isEmpty();
@@ -809,18 +815,18 @@ class JdbcGuildAssetStoreMysqlTest {
         DonationReserve in = reserveDonation(opId, donor, guildId);
 
         long token = 0xF000_0000_0000_0001L;
-        assertThat(store.claim(opId, in.leaseUntilMs(), in.leaseUntilMs() + LEASE_MS, NOW + 3_600_000, token, roomy()))
+        assertThat(store.claim(opKey(db, opId), in.leaseUntilMs(), in.leaseUntilMs() + LEASE_MS, NOW + 3_600_000, token, roomy()))
                 .as("插行租约（令牌 ≥ 2^63）到期之前循环领不到").isEqualTo(Lost.INSTANCE);
         long claimAt = in.leaseUntilMs() + 1;
-        AssetOp op = ((Claimed) store.claim(opId, claimAt, claimAt + LEASE_MS, NOW + 3_600_000, token, roomy())).op();
+        AssetOp op = ((Claimed) store.claim(opKey(db, opId), claimAt, claimAt + LEASE_MS, NOW + 3_600_000, token, roomy())).op();
         assertThat(op.opId()).isEqualTo(opId);
         assertThat(op.leaseToken()).isEqualTo(token);
         assertThat(op.playerId()).isEqualTo(donor);
         assertThat(record(db, opId).getLeaseToken()).isEqualTo(token);
-        assertThat(store.listDue(claimAt + LEASE_MS + 1, 10, roomy())).as("领到的租约过期之后又到期").containsExactly(opId);
+        assertThat(store.listDue(claimAt + LEASE_MS + 1, 10, roomy())).extracting(OpKey::opId).as("领到的租约过期之后又到期").containsExactly(opId);
         assertThat(store.reschedule(op, NOW + 50_000, AssetOpResult.localNotHere(), NOW + 20_000, roomy()))
                 .isEqualTo(RescheduleResult.RESCHEDULED);
-        AssetOp op2 = ((Claimed) store.claim(opId, NOW + 50_000, NOW + 60_000, NOW + 3_600_000, 0xFFFF_FFFF_FFFF_FFFFL,
+        AssetOp op2 = ((Claimed) store.claim(opKey(db, opId), NOW + 50_000, NOW + 60_000, NOW + 3_600_000, 0xFFFF_FFFF_FFFF_FFFFL,
                 roomy())).op();
         assertThat(op2.attempts()).isEqualTo(1);
         FinalizeResult res = finalizeOp(opId, AssetOpStatus.APPLIED, applied(), NOW + 50_001);

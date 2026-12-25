@@ -13,7 +13,7 @@ import java.util.List;
  *   <li><b>领导锁</b>（{@code :leader}）：{@link #tryAcquireLeader} / {@link #renewLeader} / {@link #releaseLeader}，值是持有者令牌；
  *       有效期判定在 {@link WorldLeaderLock}。</li>
  *   <li><b>软预占</b>（{@code :resv:<scene_id>}）：{@link #reserve} 在候选里原子挑最空的并记一条，{@link #reserveScene} 给指定场景记一条，
- *       {@link #releaseReservation} 撤一条，{@link #countReservations} 读未到期条数。</li>
+ *       {@link #countReservations} 读未到期条数；没有提前退还，到期自己消失。</li>
  *   <li><b>zone 集合</b>（{@code game:world:zones}）：{@link #registerZone} / {@link #zones}。</li>
  * </ul>
  *
@@ -72,8 +72,6 @@ public interface WorldChannelStore {
     /** 给指定场景记一条预占（{@code player_id → now + ttl}，键 {@code PEXPIRE ttl}）：分配选中原实例时用，让并发分配看得见（§4.11 第 3 步）。 */
     void reserveScene(int zoneId, long sceneId, long playerId, Duration ttl);
 
-    /** 撤掉一条预占（{@code ZREM}），回是否撤到了。5.1 的拒绝出口不需要成对退还（D7）；给将来需要提前退还的路径用。 */
-    boolean releaseReservation(int zoneId, long sceneId, long playerId);
 
     /**
      * 各场景未到期的预占条数（{@code ZCOUNT (now +inf}，now 取 Redis TIME），与 {@code sceneIds} 同序。

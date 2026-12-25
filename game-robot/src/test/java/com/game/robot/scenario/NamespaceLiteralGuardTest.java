@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
  *       别处一律构造器注入；</li>
  *   <li>R4：旧的进程级全局机制（静态 get / set、NamespaceHolder、EnvironmentPostProcessor / FailureAnalyzer、spring.factories、
  *       {@code @Tag("namespace")} 与 surefire 钉值）不回来；根 pom 的 surefire 排除会改变部署行为的环境变量（测试与开发者 shell 隔离，不是钉值）；</li>
- *   <li>R5：15 个SQL进程的 JDBC URL 按缺省命名空间解析后与正式配置逐字节相同（金样），别处的 yaml 不引用 {@code ${game.namespace}}，nacos profile 不配
+ *   <li>R5：连库进程的 JDBC URL 地址部分统一由变量给、参数与金样逐字节相同，部署不整条覆盖它；别处的 yaml 不引用 {@code ${game.namespace}}，nacos profile 不配
  *       registry 的 namespace（缺省行为不变：由部署显式给，{@code GAME_NACOS_ADDR} 带 {@code ?namespace=} 或 {@code dubbo.registry.parameters.namespace}）；各 Spring Boot 进程都直接依赖 game-discovery；</li>
  *   <li>R6：compose 预建哪个库由独立的 {@code GAME_MYSQL_INIT_DATABASE} 决定（没设取 game，空值 = 不预建），不读进程租户 {@code GAME_NAMESPACE}。</li>
  * </ul>
@@ -136,21 +136,19 @@ class NamespaceLiteralGuardTest {
             Map.entry("game-data/src/main/java/com/game/data/rollback/DubboGuildInternalClient.java", Set.of("game-data-guild-check")),
             // 同仓SQL夹具读取兄弟模块的正式player DDL；这是仓库目录身份，不是共享中间件名称。
             Map.entry("game-common/src/main/java/com/game/common/sql/testing/AuthoritySqlFixture.java", Set.of("game-player-store")),
-            // 离线发布原件的 Maven 模块 / jar 身份；不是 Redis / Kafka 名称，不随部署命名空间变化。
-            Map.entry("game-data/src/main/java/com/game/data/tools/release/ReleaseService.java", Set.of(
-                    "game-scene-manager", "game-login", "game-friend", "game-chat", "game-mail", "game-rank",
-                    "game-match", "game-team", "game-guild", "game-mall", "game-trade", "game-data", "game-inbox",
-                    "game-scene", "game-battle", "game-gate", "game-gateway", "game-robot")),
+            // 运维命令行用到的 Maven 模块、helm release、K8s 工作负载与 Secret 名；不是 Redis / Kafka 名称，不随部署命名空间变化。
+            Map.entry("game-ops/src/main/java/com/game/ops/Workloads.java", Set.of(
+                    "game-", "game-platform", "game-canary", "game-zone", "game-zone-", "game-secrets", "game-data", "game-gate", "game-scene",
+                    "game-robot", "game-ops")),
             // 存进去的值（发号租约的持有者 id 前缀），不是名字
             Map.entry("game-data/src/main/java/com/game/data/DataConfiguration.java", Set.of("game-data-")),
-            Map.entry("game-data/src/main/java/com/game/data/tools/AuditFallbackReplay.java", Set.of("game-audit-replay-")),
             // OTLP 链路导出器缺省服务名、全服 kill-switch 按 Spring 应用名推导节点类型、实名只读权限白名单应用名（均属代码身份，不跟命名空间走）
             Map.entry("game-common/src/main/java/com/game/common/trace/OtlpHttpSpanExporter.java", Set.of("game-service")),
             Map.entry("game-discovery/src/main/java/com/game/discovery/killswitch/KillSwitchAutoConfiguration.java", Set.of(
                     "game-gate", "game-scene", "game-login", "game-battle", "game-match", "game-trade", "game-guild",
                     "game-friend", "game-chat", "game-team", "game-mail", "game-rank", "game-payment", "game-data",
-                    "game-scene-manager", "game-gateway")),
-            Map.entry("game-login/src/main/java/com/game/login/compliance/LoginAdminRpcService.java", Set.of("game-payment")),
+                    "game-scene-manager", "game-inbox", "game-content-guard")),
+            Map.entry("game-login/src/main/java/com/game/login/compliance/LoginAdminRpcService.java", Set.of("game-payment", "game-gm-admin")),
             // 启动时钟校验 ClockCheck.mustPass 的进程名（仅日志 / 报错身份，不是共享中间件名字）
             Map.entry("game-battle/src/main/java/com/game/battle/BattleApplication.java", Set.of("game-battle")),
             Map.entry("game-chat/src/main/java/com/game/chat/ChatApplication.java", Set.of("game-chat")),
@@ -202,16 +200,15 @@ class NamespaceLiteralGuardTest {
 
     /**
      * R3 的构造入口白名单：装配类；命令行工具取命名空间的唯一入口 {@code GameNamespaceBinder}（与服务进程同一个属性类型、同口径绑定后
-     * {@code GameNamespace.of} 校验）；不起 Spring、拿到命名空间后自己 {@code new RedisKeys} 的命令行工具（回灌、assetopfix，以及玩家排障导出 / 导入——
+     * {@code GameNamespace.of} 校验）；不起 Spring、拿到命名空间后自己 {@code new RedisKeys} 的命令行工具（assetopfix，以及玩家排障导出 / 导入——
      * 两者共用 PlayerBundleExport 里的一处构造；PasswordAdmin 只取命名空间核对库名，不构造任何名字类，不在名单上）；以及定义这几个类型的三个类。
      */
     static final Set<String> CONSTRUCTION_SITES = Set.of(
             "game-discovery/src/main/java/com/game/discovery/namespace/GameNamespaceAutoConfiguration.java",
             "game-discovery/src/main/java/com/game/discovery/namespace/GameNamespaceBinder.java",
-            "game-data/src/main/java/com/game/data/tools/AuditFallbackReplay.java",
-            "game-data/src/main/java/com/game/data/tools/RetireZoneHotState.java",
             "game-data/src/main/java/com/game/data/tools/playerbundle/PlayerBundleExport.java",
             "game-guild/src/main/java/com/game/guild/asset/fix/AssetOpFixEnvironment.java",
+            "game-content-guard/src/main/java/com/game/contentguard/tools/LexiconAdmin.java",
             "game-common/src/main/java/com/game/common/GameNamespace.java",
             "game-common/src/main/java/com/game/common/KafkaNames.java",
             "game-discovery/src/main/java/com/game/discovery/RedisKeys.java");
@@ -268,10 +265,10 @@ class NamespaceLiteralGuardTest {
         CONSTRUCTION_SITES.stream().filter(file -> !file.startsWith("game-common/") && !file.endsWith("/RedisKeys.java")).forEach(file ->
                 assertThat(CONSTRUCTION.matcher(sources.get(file)).find()).as("%s 还在构造名字类，否则从白名单删掉", file).isTrue());
         // 命令行工具取命名空间都经同一个入口（与服务进程同口径），不另写一套只认环境变量的取值
-        for (String tool : List.of("game-data/src/main/java/com/game/data/tools/AuditFallbackReplay.java",
-                "game-data/src/main/java/com/game/data/tools/playerbundle/PlayerBundleExport.java",
+        for (String tool : List.of("game-data/src/main/java/com/game/data/tools/playerbundle/PlayerBundleExport.java",
                 "game-data/src/main/java/com/game/data/tools/playerbundle/PlayerBundleImport.java",
                 "game-guild/src/main/java/com/game/guild/asset/fix/AssetOpFixEnvironment.java",
+                "game-trade/src/main/java/com/game/trade/commerce/TradeAssetOpFixMain.java",
                 "game-login/src/main/java/com/game/login/tools/PasswordAdmin.java")) {
             assertThat(sources.get(tool)).as(tool).contains("GameNamespaceBinder.bind(").doesNotContain("getenv(\"GAME_NAMESPACE\")")
                     .doesNotContain("get(GameNamespace.ENV)");
@@ -368,77 +365,50 @@ class NamespaceLiteralGuardTest {
 
     // ================================================================ R5：yaml 与模块依赖
 
-    /** JDBC 完整模板金样：七个已切独立建库入口的NORMAL进程移除自动建库参数，其余主机、端口、参数和库名占位符逐字节守住。 */
-    private static final Map<String, String> GOLDEN_JDBC_URLS = Map.ofEntries(
-            Map.entry("game-chat", "jdbc:mysql://127.0.0.1:3306/game?useUnicode=true&characterEncoding=UTF-8"
-                    + "&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED'"),
-            Map.entry("game-data", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000"
-                    + "&socketTimeout=30000&useAffectedRows=true"),
-            Map.entry("game-friend", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=3"),
-            Map.entry("game-gateway", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&connectTimeout=3000&socketTimeout=10000"),
-            Map.entry("game-guild", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
-            Map.entry("game-inbox", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
-            Map.entry("game-login", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000"
+    /** 连库进程的地址部分逐字相同：部署只给主机、端口、TLS 模式三个变量，库名跟命名空间走。 */
+    private static final String JDBC_ADDRESS = "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}"
+            + "?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&";
+
+    private static final String READ_COMMITTED = "&sessionVariables=transaction_isolation='READ-COMMITTED'";
+    private static final String STRICT = ",sql_mode='STRICT_TRANS_TABLES'";
+
+    /** 地址之后的参数金样：超时与锁等待按各进程自己的请求预算定，逐字节守住。 */
+    private static final Map<String, String> GOLDEN_JDBC_PARAMETERS = Map.ofEntries(
+            Map.entry("game-chat", "allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=UTF-8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-data", "allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
+                    + "&useAffectedRows=true&sessionVariables=innodb_lock_wait_timeout=5"),
+            Map.entry("game-friend", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=3"),
+            Map.entry("game-gateway", "allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000"
+                    + "&sessionVariables=innodb_lock_wait_timeout=1"),
+            Map.entry("game-gm-admin", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-guild", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-inbox", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-login", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000"
                     + "&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"),
-            Map.entry("game-mail", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
-            Map.entry("game-mall", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&characterEncoding=utf8"
-                    + "&connectTimeout=3000&socketTimeout=6000&useAffectedRows=true"),
-            Map.entry("game-match", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
-            Map.entry("game-payment", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED'"),
-            Map.entry("game-gm-admin", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED'"),
-            Map.entry("game-rank", "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"),
-            Map.entry("game-scene", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&connectTimeout=3000&socketTimeout=10000"
+            Map.entry("game-mail", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-mall", "characterEncoding=utf8&connectTimeout=3000&socketTimeout=6000&useAffectedRows=true"),
+            Map.entry("game-match", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-payment", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-rank", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=2000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=1"),
+            Map.entry("game-scene", "allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000"
                     + "&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"),
-            Map.entry("game-scene-manager", "jdbc:mysql://127.0.0.1:4000/game?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8"
-                    + "&connectTimeout=3000&socketTimeout=5000"),
-            Map.entry("game-team", "jdbc:mysql://127.0.0.1:4000/game?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000"
-                    + "&socketTimeout=4000"),
-            Map.entry("game-trade", "jdbc:mysql://127.0.0.1:3306/game?useSSL=false&allowPublicKeyRetrieval=true"
-                    + "&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true"
-                    + "&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=2"
-                    + ",lock_wait_timeout=2"));
+            Map.entry("game-team", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&sessionVariables=innodb_lock_wait_timeout=1"),
+            Map.entry("game-trade", "allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000"
+                    + "&useAffectedRows=true" + READ_COMMITTED + STRICT + ",innodb_lock_wait_timeout=2,lock_wait_timeout=2"));
 
     private static final Pattern JDBC_URL_LINE = Pattern.compile("^\\s+url:\\s+\"?(jdbc:mysql://[^\"\\s]+)\"?\\s*$");
-
-    /** 只识别已登记的完整URL覆盖入口；其它包装仍无法通过完整进程集合与elsewhere守卫。 */
-    private static String jdbcDefaultLine(String line) {
-        String prefix = "\"${GAME_MYSQL_URL:";
-        if (line.stripLeading().startsWith("url: " + prefix) && line.endsWith("}\"")) {
-            String unwrapped = line.replace(prefix, "\"");
-            return unwrapped.substring(0, unwrapped.length() - 2) + "\"";
-        }
-        return line;
-    }
-
-    @Test
-    void R5_只解已登记的完整URL覆盖_保留库名变量_未知覆盖不被当成JDBC模板() {
-        String direct = "    url: \"jdbc:mysql://127.0.0.1:4000/${game.namespace:game}?useSSL=false\"";
-        assertThat(jdbcDefaultLine("    url: \"${GAME_MYSQL_URL:jdbc:mysql://127.0.0.1:4000/${game.namespace:game}?useSSL=false}\""))
-                .isEqualTo(direct);
-        assertThat(JDBC_URL_LINE.matcher(jdbcDefaultLine(direct)).matches()).isTrue();
-        assertThat(JDBC_URL_LINE.matcher(jdbcDefaultLine("    url: \"${UNKNOWN_SQL_URL:jdbc:mysql://127.0.0.1:4000/${game.namespace:game}?useSSL=false}\"")).matches())
-                .as("未知包装不能静默绕过已登记SQL进程集合").isFalse();
-    }
+    private static final Pattern LOCK_WAIT = Pattern.compile("innodb_lock_wait_timeout=(\\d+)");
+    private static final Pattern SOCKET_TIMEOUT = Pattern.compile("socketTimeout=(\\d+)");
 
     /** 各模块 src/main/resources 下的 application*.yaml / .yml（相对仓库根的路径 → 内容）。 */
     private static Map<String, String> applicationYamls() throws IOException {
@@ -458,29 +428,48 @@ class NamespaceLiteralGuardTest {
     }
 
     @Test
-    void R5_十五个SQL进程的JDBC_URL库名用命名空间占位符_缺省解析与正式金样逐字节相同_别处yaml不引用命名空间() throws IOException {
+    void R5_连库进程的地址统一由变量给_参数与金样逐字节相同_别处yaml不引用命名空间() throws IOException {
         Map<String, String> found = new TreeMap<>();
         List<String> elsewhere = new ArrayList<>();
         applicationYamls().forEach((file, text) -> {
-            assertThat(text).as("%s 不把库名写死成 game", file).doesNotContain("3306/game?");
             for (String line : text.split("\n", -1)) {
-                Matcher m = JDBC_URL_LINE.matcher(jdbcDefaultLine(line));
+                Matcher m = JDBC_URL_LINE.matcher(line);
                 if (file.endsWith("/application.yaml") && m.matches() && !found.containsKey(module(file))) {
                     found.put(module(file), m.group(1));
-                } else if (line.contains("${game.namespace")) {
+                } else if (line.contains("${game.namespace") || line.contains("jdbc:mysql:")) {
                     elsewhere.add(file + ": " + line.strip());
                 }
             }
         });
-        assertThat(found.keySet()).containsExactlyInAnyOrderElementsOf(GOLDEN_JDBC_URLS.keySet());
-        found.forEach((module, raw) -> {
-            // 全模板逐字节钉住主机/端口/参数；已切 TiDB 的服务保留环境变量及显式URL覆盖入口。
-            assertThat(raw).as(module)
-                    .isEqualTo(GOLDEN_JDBC_URLS.get(module).replace("/game?", "/${game.namespace:game}?"));
-            assertThat(raw.replace("${game.namespace:game}", "game")).as("%s 缺省解析后与以前逐字节相同", module)
-                    .isEqualTo(GOLDEN_JDBC_URLS.get(module));
+        assertThat(found.keySet()).containsExactlyInAnyOrderElementsOf(GOLDEN_JDBC_PARAMETERS.keySet());
+        found.forEach((module, url) -> assertThat(url).as(module).isEqualTo(JDBC_ADDRESS + GOLDEN_JDBC_PARAMETERS.get(module)));
+        assertThat(elsewhere).as("除各进程自己那一条 JDBC URL 之外 yaml 不引用 game.namespace：缺省值只在代码里一个出处").isEmpty();
+    }
+
+    /** 等锁先于套接字超时失败：反过来的话连接被掐断，事务结果不明，锁还要等库发现连接断了才放。商城由连接池初始化语句设同一个变量。 */
+    @Test
+    void R5_每个连库进程都限定锁等待_并短于套接字超时() throws IOException {
+        String mallPool = Files.readString(root.resolve("game-mall/src/main/java/com/game/mall/MallDatabaseConfiguration.java"), StandardCharsets.UTF_8);
+        GOLDEN_JDBC_PARAMETERS.forEach((module, parameters) -> {
+            Matcher lockWait = LOCK_WAIT.matcher(module.equals("game-mall") ? mallPool : parameters);
+            Matcher socket = SOCKET_TIMEOUT.matcher(parameters);
+            assertThat(lockWait.find()).as("%s 限定锁等待", module).isTrue();
+            assertThat(socket.find()).as("%s 限定套接字超时", module).isTrue();
+            assertThat(Integer.parseInt(lockWait.group(1)) * 1000).as(module).isLessThan(Integer.parseInt(socket.group(1)));
         });
-        assertThat(elsewhere).as("除15条已登记JDBC URL之外yaml不引用game.namespace：缺省值只在代码里一个出处").isEmpty();
+    }
+
+    /** 整条覆盖会把各进程自己的锁等待时限、隔离级别冲掉，还会给没声明的进程强加 useAffectedRows；部署只给主机、端口、TLS 模式。 */
+    @Test
+    void R5_部署清单与本机切片不整条覆盖连接串() throws IOException {
+        for (String file : List.of("deploy/compose/stack.yaml", "deploy/compose/env.example", "tools/LocalSlice.java",
+                "tools/local/start-slice.sh", "tools/local/battle-crash-window.sh")) {
+            for (String line : Files.readString(root.resolve(file), StandardCharsets.UTF_8).split("\n", -1)) {
+                if (!line.strip().startsWith("unset ")) {
+                    assertThat(line).as(file).doesNotContain("SPRING_DATASOURCE_URL");
+                }
+            }
+        }
     }
 
     @Test

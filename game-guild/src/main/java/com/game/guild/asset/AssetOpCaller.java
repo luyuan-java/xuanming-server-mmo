@@ -65,7 +65,8 @@ public final class AssetOpCaller implements AssetOpProcessor.Applier {
     public CompletableFuture<Delivery> deliver(AssetRpc rpc, AssetOpRequest request, Deadline budget) {
         return delivery.deliver(rpc, request, budget).thenApply(result -> {
             AssetOpResult response = result.response() == null ? null : new AssetOpResult(result.response().getOutcome(),
-                    result.response().getReason(), result.response().getDurable(), result.response().getPartial(), result.local());
+                    result.response().getReason(), result.response().getDurable(), result.response().getPartial(), result.local(),
+                    result.absent());
             if (result.error() instanceof ReliableAssetDelivery.OutcomeFlipException) {
                 return Delivery.flipped(response, new AssetOutcomeFlipException(result.error().getMessage()));
             }

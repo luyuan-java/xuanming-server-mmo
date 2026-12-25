@@ -37,7 +37,6 @@ import com.game.robot.scenario.SpectateSteps.Ended;
 import com.game.robot.scenario.SpectateSteps.Stopped;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -62,21 +61,9 @@ class SpectateStepsTest {
     // ---------------------------------------------------------------- 码、文案、时限
 
     @Test
-    void 六个观战码取自导表枚举_九条文案里观战的七条逐字节_逗号是半角() {
+    void 六个观战码取自导表枚举() {
         assertThat(List.of(SpectateSteps.TIP_QUEUED, SpectateSteps.TIP_IN_BATTLE, SpectateSteps.TIP_ALREADY_WATCHING, SpectateSteps.TIP_NO_BATTLE,
                 SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TIP_OFFLINE)).containsExactly(16014, 16015, 16016, 16017, 16018, 16019);
-        assertThat(SpectateSteps.TEXT_QUEUED).isEqualTo("匹配中无法观战");
-        assertThat(SpectateSteps.TEXT_ALREADY_WATCHING).isEqualTo("已在观战另一场战斗");
-        assertThat(SpectateSteps.TEXT_NO_BATTLE).isEqualTo("当前没有可观战的战斗");
-        assertThat(SpectateSteps.TEXT_NOT_FOUND).isEqualTo("该战斗不存在或已结束");
-        assertThat(SpectateSteps.TEXT_NOT_WATCHABLE).isEqualTo("该战斗当前无法观战");
-        for (String text : List.of(SpectateSteps.TEXT_IN_BATTLE, SpectateSteps.TEXT_OFFLINE)) {
-            assertThat(text).contains(",").doesNotContain("，");
-        }
-        // 逐字节：「战斗尚未结束,无法观战」= 6 个汉字 + 1 个 ASCII 逗号 + 4 个汉字；「会话不在线,无法观战」= 5 + 1 + 4
-        assertThat(SpectateSteps.TEXT_IN_BATTLE.getBytes(StandardCharsets.UTF_8)).hasSize(6 * 3 + 1 + 4 * 3);
-        assertThat(SpectateSteps.TEXT_OFFLINE.getBytes(StandardCharsets.UTF_8)).hasSize(5 * 3 + 1 + 4 * 3);
-        assertThat(SpectateSteps.TEXT_NOT_FOUND).as("16018 的这一条与 179 的「1005 该战斗不存在或已结束」同文不同码").isEqualTo(BattleSmokeChecks.TEXT_BATTLE_GONE);
     }
 
     @Test
@@ -84,7 +71,7 @@ class SpectateStepsTest {
         SpectateSteps.Timing standard = SpectateSteps.Timing.STANDARD;
         assertThat(standard.ticketTimeout()).isEqualTo(Duration.ofSeconds(15));
         assertThat(standard.firstFrameTimeout()).isEqualTo(Duration.ofSeconds(15));
-        assertThat(standard.endTimeout()).isEqualTo(Duration.ofSeconds(120)).isEqualTo(MatchSupport.BATTLE_END_TIMEOUT);
+        assertThat(standard.endTimeout()).isEqualTo(MatchSupport.BATTLE_END_TIMEOUT);
         assertThat(standard.publishRetry()).isEqualTo(Duration.ofSeconds(5));
         assertThat(standard.randomRetry()).isEqualTo(Duration.ofSeconds(10));
         assertThat(standard.evictTimeout()).isEqualTo(Duration.ofSeconds(10));
@@ -98,11 +85,11 @@ class SpectateStepsTest {
 
     @Test
     void 屏障期的预算有判别力_比战斗X的最短寿命短一个回合以上_又放得下各步正常的等待() {
-        // 评审 R-3：预算 60 s 时，新号单人 PVE 实测 7–10 回合、不开自动只活 42–60 s——脚本真慢的时候先触发的总是「X 提前结束」，
+        // 评审 R-3：回合窗口还是 6 s、预算 60 s 时，新号单人 PVE 实测 7–10 回合、不开自动只活 42–60 s——脚本真慢的时候先触发的总是「X 提前结束」，
         // 预算那条检查永远报不出来
         long budgetMs = SpectateSteps.Timing.STANDARD.liveBudget().toMillis();
         long shortestLifeMs = SpectateSteps.SOLO_PVE_MIN_ROUNDS * SpectateSteps.ROUND_TIMEOUT_MS;
-        assertThat(shortestLifeMs).as("新号单人 PVE 最少 7 回合 × 6 s").isEqualTo(42_000);
+        assertThat(shortestLifeMs).as("新号单人 PVE 最少 7 回合 × 25 s").isEqualTo(175_000);
         assertThat(budgetMs + SpectateSteps.ROUND_TIMEOUT_MS).as("预算用完时 X 至少还剩一个回合：超预算先于 X 结束报出来")
                 .isLessThanOrEqualTo(shortestLifeMs);
         // 另一头：S2 的公开重试（5 s）与 S8 的随机观战重试（10 s）都耗满，加上两个 1 s 的静默窗口，仍在预算内——预算不该因为这些合法的慢而报
@@ -113,8 +100,8 @@ class SpectateStepsTest {
 
     // ---------------------------------------------------------------- 163 的应答
 
-    private static WatchBattleResponse rejected(int code, String text) {
-        return WatchBattleResponse.newBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(code).addParameters(text)).build();
+    private static WatchBattleResponse rejected(int code) {
+        return WatchBattleResponse.newBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(code)).build();
     }
 
     @Test
@@ -131,30 +118,25 @@ class SpectateStepsTest {
         assertThat(SpectateSteps.acceptedProblem(emptyTip, X)).contains("不得带 error_message 字段");
         assertThat(SpectateSteps.acceptedProblem(WatchBattleResponse.getDefaultInstance(), 0)).contains("必须回填 battle_id");
         assertThat(SpectateSteps.accepted(WatchBattleResponse.getDefaultInstance())).isFalse();
-        WatchBattleResponse queued = rejected(16014, "匹配中无法观战");
+        WatchBattleResponse queued = rejected(16014);
         assertThat(SpectateSteps.accepted(queued)).isFalse();
-        assertThat(SpectateSteps.acceptedProblem(queued, X)).isEqualTo("期望成功，实得 battle_id=0 tip=16014 parameters=[匹配中无法观战]");
+        assertThat(SpectateSteps.acceptedProblem(queued, X)).isEqualTo("期望成功，实得 battle_id=0 tip=16014");
     }
 
     @Test
-    void 观战被拒_码与文案逐字节_battle_id必须是0() {
-        WatchBattleResponse gone = rejected(16018, "该战斗不存在或已结束");
-        assertThat(SpectateSteps.rejectedProblem(gone, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND)).isNull();
-        assertThat(SpectateSteps.isRejection(gone, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND)).isTrue();
-        // 同一个码的另一种文案：16018 有两条，不能混
-        assertThat(SpectateSteps.rejectedProblem(gone, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_WATCHABLE))
-                .contains("期望恰好一项「该战斗当前无法观战」");
-        assertThat(SpectateSteps.isRejection(gone, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_WATCHABLE)).isFalse();
-        assertThat(SpectateSteps.rejectedProblem(gone, SpectateSteps.TIP_NO_BATTLE, SpectateSteps.TEXT_NO_BATTLE)).contains("tip=16018（期望 16017）");
-        // 全角逗号
-        assertThat(SpectateSteps.rejectedProblem(rejected(16015, "战斗尚未结束，无法观战"), SpectateSteps.TIP_IN_BATTLE, SpectateSteps.TEXT_IN_BATTLE))
-                .contains("逐字节");
+    void 观战被拒_码对上且不带文字_battle_id必须是0() {
+        WatchBattleResponse gone = rejected(16018);
+        assertThat(SpectateSteps.rejectedProblem(gone, SpectateSteps.TIP_NOT_WATCHABLE)).isNull();
+        assertThat(SpectateSteps.isRejection(gone, SpectateSteps.TIP_NOT_WATCHABLE)).isTrue();
+        assertThat(SpectateSteps.rejectedProblem(gone, SpectateSteps.TIP_NO_BATTLE)).contains("tip=16018（期望 16017）");
+        // 又带上了服务端写死的文字
+        WatchBattleResponse chatty = gone.toBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(16018).addParameters("该战斗不存在或已结束")).build();
+        assertThat(SpectateSteps.rejectedProblem(chatty, SpectateSteps.TIP_NOT_WATCHABLE)).contains("只发码");
         // 拒绝了却带着 battle_id
-        assertThat(SpectateSteps.rejectedProblem(gone.toBuilder().setBattleId(X).build(), SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND))
+        assertThat(SpectateSteps.rejectedProblem(gone.toBuilder().setBattleId(X).build(), SpectateSteps.TIP_NOT_WATCHABLE))
                 .isEqualTo("拒绝的应答 battle_id 应为 0，实得 10376293541461622785");
         // 成功的应答当然不是拒绝
-        assertThat(SpectateSteps.isRejection(WatchBattleResponse.newBuilder().setBattleId(X).build(), SpectateSteps.TIP_NO_BATTLE,
-                SpectateSteps.TEXT_NO_BATTLE)).isFalse();
+        assertThat(SpectateSteps.isRejection(WatchBattleResponse.newBuilder().setBattleId(X).build(), SpectateSteps.TIP_NO_BATTLE)).isFalse();
     }
 
     // ---------------------------------------------------------------- 164 的应答
@@ -207,15 +189,15 @@ class SpectateStepsTest {
 
     @Test
     void 列表的时间窗_过期分界两头各留5秒_恰在边上算过_越过一毫秒就报() {
-        // 服务端按 Redis TIME − 360 s 判过期；robot 的墙钟可以比它快或慢几秒
-        assertThat(SpectateSteps.listProblem(list(summary(X, NOW - 365_000)), 0, NOW)).isNull();
-        assertThat(SpectateSteps.listProblem(list(summary(X, NOW - 365_001)), 0, NOW))
-                .contains("不在 [now − 365 s, now + 5 s]", "相对 now -365001 ms", "过期的场次不该出现在列表里");
+        // 服务端按 Redis TIME − 3780 s 判过期；robot 的墙钟可以比它快或慢几秒
+        assertThat(SpectateSteps.listProblem(list(summary(X, NOW - 3_785_000)), 0, NOW)).isNull();
+        assertThat(SpectateSteps.listProblem(list(summary(X, NOW - 3_785_001)), 0, NOW))
+                .contains("不在 [now − 3785 s, now + 5 s]", "相对 now -3785001 ms", "过期的场次不该出现在列表里");
         assertThat(SpectateSteps.listProblem(list(summary(X, NOW + 5_000)), 0, NOW)).isNull();
         assertThat(SpectateSteps.listProblem(list(summary(X, NOW + 5_001)), 0, NOW)).contains("相对 now 5001 ms");
         // created_at_ms 没填（0）：远在窗外
         assertThat(SpectateSteps.listProblem(list(summary(X, 0)), 0, NOW)).contains("created_at_ms=0 不在");
-        assertThat(SpectateSteps.STALE_MS).isEqualTo(360_000);
+        assertThat(SpectateSteps.STALE_MS).isEqualTo(3_780_000);
         assertThat(SpectateSteps.LIST_CLOCK_SLACK_MS).isEqualTo(5_000);
     }
 

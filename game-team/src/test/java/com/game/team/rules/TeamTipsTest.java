@@ -2,7 +2,10 @@ package com.game.team.rules;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.table.CommonErrorTip;
+import com.game.table.MatchErrorTip;
 import com.game.table.TeamErrorTip;
+import com.game.team.metrics.TeamMetrics;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -85,13 +88,22 @@ class TeamTipsTest {
         });
     }
 
-    /** 基线 fault 列只有 TeamInternal 标 1（faults.go:56）；Java 没有 fault 列，这里钉住写死的集合 = {4030}。 */
+    /** 分类来自导表生成的故障码表：team 段只有 TeamInternal 标了故障，别的段的故障码也认得。 */
     @Test
     void 只有INTERNAL是故障() {
         tipCodes().forEach((name, code) ->
                 assertThat(TeamTips.isFault(code)).as("%s = %d 的 fault 分类", name, code).isEqualTo(name.equals("INTERNAL")));
-        assertThat(TeamTips.FAULTS).containsExactly(4030);
+        assertThat(TeamTips.isFault(CommonErrorTip.common_error.kServiceUnavailable_VALUE)).isTrue();
         assertThat(TeamTips.isFault(TeamTips.OK)).isFalse();
+    }
+
+    @Test
+    void 开战拒绝按码表定性_匹配段的业务码不算不认识() {
+        assertThat(TeamMetrics.rejectOutcome(TeamTips.INTERNAL)).isEqualTo(TeamMetrics.MatchOutcome.INTERNAL);
+        assertThat(TeamMetrics.rejectOutcome(TeamTips.SIZE_EXCEEDED)).isEqualTo(TeamMetrics.MatchOutcome.REJECTED);
+        assertThat(TeamMetrics.rejectOutcome(MatchErrorTip.match_error.kMatchRankedSeasonSettling_VALUE))
+                .isEqualTo(TeamMetrics.MatchOutcome.REJECTED);
+        assertThat(TeamMetrics.rejectOutcome(999_999)).isEqualTo(TeamMetrics.MatchOutcome.UNKNOWN_CODE);
     }
 
     /** 每个码都必须直接写成 {@code TeamErrorTip.team_error.kTeamX_VALUE}，不能手写数字、别名或引用其他码轴（errors_test.go:92-132）。 */

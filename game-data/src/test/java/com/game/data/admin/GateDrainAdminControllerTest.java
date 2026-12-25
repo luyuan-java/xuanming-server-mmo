@@ -59,7 +59,7 @@ class GateDrainAdminControllerTest {
 
     @Test
     void 打给当前实例_带上其余gate做最后一台检查_缺省TTL一小时() {
-        when(directory.list(1)).thenReturn(List.of(gate(1, 0), gate(2, 5)));
+        when(directory.list(1)).thenReturn(List.of(gate(1, 0), gate(2, 5).toBuilder().setMaxConnections(100).build()));
         when(marks.mark(1, 1, "i1", Duration.ofHours(1), Map.of(2, "i2"))).thenReturn(MarkResult.MARKED);
         when(marks.draining(1, List.of(1))).thenReturn(Map.of(1, new Mark(123L, "i1", "123:i1")));
         GateDrainAdminController.DrainResult result =
@@ -67,6 +67,10 @@ class GateDrainAdminControllerTest {
         assertThat(result.marked()).isTrue();
         assertThat(result.instanceId()).isEqualTo("i1");
         assertThat(result.drainingSince()).isEqualTo(123L);
+        assertThat(result.peerHeadroom()).as("2 号 gate 到 90% 水位还能接 85 人").isEqualTo(85);
+        when(marks.draining(1, List.of(2))).thenReturn(Map.of(2, new Mark(120L, "i2", "120:i2")));
+        assertThat(controller.drain(new GateDrainAdminController.DrainBody(1L, 1L, null, null), request).peerHeadroom())
+                .as("2 号也在排空，接不了人").isZero();
     }
 
     @Test

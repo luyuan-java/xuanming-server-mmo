@@ -1,6 +1,7 @@
 package com.game.match.metrics;
 
 import com.game.discovery.presence.PlayerPushes;
+import com.game.discovery.workshard.GaugeFreshness;
 import com.game.match.dispatch.MatchMethods;
 import com.game.match.gather.FingerprintMode;
 import com.game.match.gather.GatherOutcome;
@@ -33,6 +34,11 @@ import java.util.function.IntSupplier;
  *   <tr><td>{@code game_match_starved_anchor_wait_seconds{mode, config}}</td><td>Gauge</td><td>本轮凑不到人的锚点里等得最久的秒数</td></tr>
  *   <tr><td>{@code game_match_wait_seconds{mode}} / {@code game_match_group_rating_spread{mode}}</td><td>分布</td><td>成组时锚点已等秒数 / 组内评分极差</td></tr>
  *   <tr><td>{@code game_match_matcher_rounds_total{result}}</td><td>Counter</td><td>凑单每轮的结局（含三种暂停）</td></tr>
+ *   <tr><td>{@code game_match_pool_round_seconds} / {@code game_match_pool_segments_owned{role}}</td><td>Timer / Gauge</td>
+ *       <td>全服撮合一轮的耗时 / 本副本此刻负责的撮合段数（各副本求和为 0 = 没人撮合）</td></tr>
+ *   <tr><td>{@code game_match_pool_claims_total{mode, level, pass, outcome}} / {@code game_match_pool_segment_claims_total{role, outcome}} /
+ *       {@code game_match_immediate_claims_total{mode, outcome}}</td><td>Counter</td><td>全服撮合提交一局的结局：按范围与机房阶段 / 按段的角色 / 一人档入队即开</td></tr>
+ *   <tr><td>{@code game_match_pool_expired_total{mode}}</td><td>Counter</td><td>测速没有续上、由撮合轮终止的排队单位</td></tr>
  *   <tr><td>{@code game_match_requeued_total{reason}} / {@code game_match_queue_dropped_total{reason}} / {@code game_match_queue_anomalies_total{reason}}</td>
  *       <td>Counter</td><td>回队首的人数 / 被剔出队列的人数 / 队列数据异常</td></tr>
  *   <tr><td>{@code game_match_gathers_total{mode, outcome}} / {@code game_match_gather_seconds{mode, outcome}} / {@code game_match_gathers_inflight}</td>
@@ -44,6 +50,10 @@ import java.util.function.IntSupplier;
  *   <tr><td>{@code game_match_rating_updates_total{mode, outcome}} / {@code game_match_rating_round_cap_draws_total{mode}} /
  *       {@code game_match_rating_consumer_paused}</td><td>Counter / Counter / Gauge</td><td>评分回流</td></tr>
  *   <tr><td>{@code game_match_outcome_outbox_delivery_total{kind, outcome}}</td><td>Counter</td><td>终局发件箱逐行处理结局；各副本计数求和</td></tr>
+ *   <tr><td>{@code game_match_terminal_aborts_total{cause}} / {@code game_match_terminal_abort_waits_total{evidence}} /
+ *       {@code game_match_terminal_original_mismatch_total}</td><td>Counter</td><td>match 写下的作废 / 过了截止、证据不足再等 / 原件与成局对不上</td></tr>
+ *   <tr><td>{@code game_match_expired_stranded_formations} / {@code game_match_deadline_abort_overdue_formations} /
+ *       {@code game_match_deadline_abort_overdue_oldest_seconds}</td><td>Gauge</td><td>每分钟盘点：过了截止却没有终局的局；每副本各读同一张表，看板取 max</td></tr>
  *   <tr><td>{@code game_match_battle_nodes{state}} / {@code game_match_lease_lost}</td><td>Gauge</td><td>battle 目录概况 / 发号租约是否已丢失（1 = 需要重启）</td></tr>
  *   <tr><td>{@code game_match_admin_requests_total{op, status}}</td><td>Counter</td><td>dev 管理口的 HTTP 审计</td></tr>
  *   <tr><td>{@code game_match_watch_battle_total{outcome}} / {@code game_match_list_watchable_total{result}}</td><td>Counter</td>
@@ -71,6 +81,12 @@ public final class MatchMetrics {
     static final String WAIT = "game.match.wait";
     static final String GROUP_RATING_SPREAD = "game.match.group.rating.spread";
     static final String MATCHER_ROUNDS = "game.match.matcher.rounds";
+    static final String POOL_ROUND = "game.match.pool.round";
+    static final String POOL_SEGMENTS_OWNED = "game.match.pool.segments.owned";
+    static final String POOL_CLAIMS = "game.match.pool.claims";
+    static final String POOL_SEGMENT_CLAIMS = "game.match.pool.segment.claims";
+    static final String IMMEDIATE_CLAIMS = "game.match.immediate.claims";
+    static final String POOL_EXPIRED = "game.match.pool.expired";
     static final String REQUEUED = "game.match.requeued";
     static final String QUEUE_DROPPED = "game.match.queue.dropped";
     static final String QUEUE_ANOMALIES = "game.match.queue.anomalies";
@@ -92,6 +108,12 @@ public final class MatchMetrics {
     public static final String OUTCOME_OUTBOX_BACKLOG_ROWS = "game.match.outcome.outbox.backlog.rows";
     public static final String OUTCOME_OUTBOX_OLDEST_PENDING_AGE = "game.match.outcome.outbox.oldest.pending.age";
     static final String BATTLE_NODES = "game.match.battle.nodes";
+    static final String TERMINAL_ABORTS = "game.match.terminal.aborts";
+    static final String TERMINAL_ABORT_WAITS = "game.match.terminal.abort.waits";
+    static final String TERMINAL_ORIGINAL_MISMATCH = "game.match.terminal.original.mismatch";
+    public static final String EXPIRED_STRANDED = "game.match.expired.stranded.formations";
+    public static final String DEADLINE_ABORT_OVERDUE = "game.match.deadline.abort.overdue.formations";
+    public static final String DEADLINE_ABORT_OVERDUE_OLDEST = "game.match.deadline.abort.overdue.oldest";
     static final String LEASE_LOST = "game.match.lease.lost";
     static final String ADMIN_REQUESTS = "game.match.admin.requests";
     static final String WATCH_BATTLE = "game.match.watch.battle";
@@ -113,6 +135,10 @@ public final class MatchMetrics {
             Duration.ofMillis(5), Duration.ofMillis(10), Duration.ofMillis(25), Duration.ofMillis(50),
             Duration.ofMillis(100), Duration.ofMillis(250), Duration.ofMillis(500), Duration.ofSeconds(1),
             Duration.ofMillis(2500), Duration.ofSeconds(5), Duration.ofSeconds(10)};
+    /** 全服撮合一轮的耗时（同 Go {@code metrics/pool.go}）。 */
+    static final Duration[] POOL_ROUND_BUCKETS = {
+            Duration.ofMillis(10), Duration.ofMillis(50), Duration.ofMillis(100), Duration.ofMillis(250), Duration.ofMillis(500),
+            Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(3), Duration.ofSeconds(5)};
     /** gather 耗时：基线的桶（10 ms～10 s）之上补 30 / 60 / 120 s——Java 的 timer 把补偿也算在内，失败的 gather 可以到 90 s。 */
     static final Duration[] GATHER_BUCKETS = {
             Duration.ofMillis(10), Duration.ofMillis(25), Duration.ofMillis(50), Duration.ofMillis(100),
@@ -124,6 +150,9 @@ public final class MatchMetrics {
      * 组内评分极差，单位评分点（基线 {@code metrics.go:114-119} 的桶去掉最前面的 0：Micrometer 不接受 ≤ 0 的桶边界，极差恰为 0 的样本落进 25 这一桶）。
      */
     static final double[] SPREAD_BUCKETS = {25, 50, 100, 200, 300, 500, 800, 1000, 1600};
+    /** 撮合段的角色与范围的层级；取值由 {@code global} 包的 {@code PoolSegmentPlanner.Role} / {@code MatchScope.Level} 决定。 */
+    static final List<String> POOL_ROLES = List.of("pool", "region", "sub", "cross");
+    static final List<String> POOL_LEVELS = List.of("zone", "group", "global");
     /** 预建的 HTTP 状态；别的状态首次出现时再建（状态码本身有界）。 */
     static final List<String> ADMIN_STATUSES = List.of("200", "400", "401", "403", "500", "503");
 
@@ -151,6 +180,21 @@ public final class MatchMetrics {
     /** 凑单一轮的结局：三种暂停都在抢锁之前判（battle 池不可分配 / 发号租约无效 / gather 许可已满）。 */
     public enum MatcherRound { OK, PAUSED_NO_BATTLE, PAUSED_NO_LEASE, PAUSED_SATURATED, ERROR }
 
+    /** 全服撮合提交一局的结局。 */
+    public enum PoolClaim {
+        COMMITTED,
+        /** 提交点复核没过：票变了、被别的段或副本先拿走、范围或跨机房还没等够。 */
+        CONFLICT,
+        /** 选中的机房此刻没有可选的战斗节点。 */
+        NO_NODE,
+        /** 本副本备战的局数已满，留到下一轮。 */
+        NO_SLOT,
+        /** 发不出战斗号。 */
+        ID_ERROR,
+        /** 单位里有人离线、正在重连或状态读不到。 */
+        PARTY_GONE
+    }
+
     /** 回队首的原因：有肇事者时的幸存者 / 无肇事者时的全员。 */
     public enum RequeueReason { GATHER_OFFENDER, GATHER_NO_OFFENDER }
 
@@ -172,16 +216,18 @@ public final class MatchMetrics {
     /** 切磋各出口（同基线 {@code chl.go} 的 outcome；{@code overloaded} 是 Java 新增）。哪个阶段会出现哪些值见 {@link #CHALLENGE_RESULTS}。 */
     public enum ChallengeResult {
         OK, INTERNAL, SELF, SELF_BUSY, TARGET_BUSY, TARGET_OFFLINE, PENDING, PUSH_FAILED,
-        EXPIRED, NOT_TARGET, DECLINED, CHALLENGER_BUSY, RESPONDER_BUSY, ACCEPTED, OVERLOADED
+        EXPIRED, NOT_TARGET, DECLINED, CHALLENGER_BUSY, RESPONDER_BUSY, ACCEPTED, OVERLOADED,
+        TEMPLATE_NOT_OPEN, INVALID_RULES, PRESET_INVALID
     }
 
     /** 每个阶段会出现的出口（预建用）。 */
     static final Map<ChallengeStage, List<ChallengeResult>> CHALLENGE_RESULTS = Map.of(
             ChallengeStage.INVITE, List.of(ChallengeResult.OK, ChallengeResult.INTERNAL, ChallengeResult.SELF, ChallengeResult.SELF_BUSY,
                     ChallengeResult.TARGET_BUSY, ChallengeResult.TARGET_OFFLINE, ChallengeResult.PENDING, ChallengeResult.PUSH_FAILED,
-                    ChallengeResult.OVERLOADED),
+                    ChallengeResult.EXPIRED, ChallengeResult.TEMPLATE_NOT_OPEN, ChallengeResult.INVALID_RULES, ChallengeResult.OVERLOADED),
             ChallengeStage.RESPOND, List.of(ChallengeResult.INTERNAL, ChallengeResult.EXPIRED, ChallengeResult.NOT_TARGET, ChallengeResult.DECLINED,
-                    ChallengeResult.CHALLENGER_BUSY, ChallengeResult.RESPONDER_BUSY, ChallengeResult.ACCEPTED, ChallengeResult.OVERLOADED));
+                    ChallengeResult.CHALLENGER_BUSY, ChallengeResult.RESPONDER_BUSY, ChallengeResult.PRESET_INVALID, ChallengeResult.ACCEPTED,
+                    ChallengeResult.OVERLOADED));
 
     /** 推送的消息（标签取消息号）。 */
     public enum PushKind {
@@ -214,7 +260,6 @@ public final class MatchMetrics {
     public enum TeamMethod {
         CHECK_TEAM_MATCH("checkTeamMatch"),
         CREATE_TEAM_TICKETS("createTeamTickets"),
-        RELEASE_TEAM_TICKETS("releaseTeamTickets"),
         RUN_TEAM_GATHER("runTeamGather");
 
         private final String label;
@@ -241,7 +286,6 @@ public final class MatchMetrics {
                     TeamCallResult.OVERLOADED),
             TeamMethod.CREATE_TEAM_TICKETS, List.of(TeamCallResult.CREATED, TeamCallResult.FAILED, TeamCallResult.EXPIRED, TeamCallResult.OVERLOADED,
                     TeamCallResult.ERROR),
-            TeamMethod.RELEASE_TEAM_TICKETS, List.of(TeamCallResult.OK, TeamCallResult.OVERLOADED, TeamCallResult.ERROR),
             TeamMethod.RUN_TEAM_GATHER, List.of(TeamCallResult.GATHER_OK, TeamCallResult.GATHER_FAILED));
 
     /**
@@ -254,17 +298,32 @@ public final class MatchMetrics {
      */
     public enum RatingOutcome { APPLIED, DUPLICATE, IGNORED, ERROR, DECODE_ERROR, ORIGINAL_CONFLICT, REJECTED }
 
-    /** 保留期清理对象（有界枚举）。 */
-    public enum RetentionTarget { WATCH_REQUEST, BATTLE_SCRIPT_REVIEW }
+    /** 保留期清理对象（有界枚举）。只有对玩家有承诺、或占地方最多的两种报「最老一行超期多久」，其余清理坏了看失败次数与循环停摆。 */
+    public enum RetentionTarget {
+        WATCH_REQUEST(false), BATTLE_SCRIPT_REVIEW(true), RATING_APPLIED(false), REQUEST_RECEIPT(false), COMPLETION_PAYLOAD(true);
+
+        private final boolean reportsOldest;
+
+        RetentionTarget(boolean reportsOldest) {
+            this.reportsOldest = reportsOldest;
+        }
+    }
 
     /** 终局发件箱去向：整局 Kafka、个人首次入箱、已入箱等待 APPLIED。 */
     public enum TerminalDeliveryKind { RESULT, FIRST, WAITING }
 
     /**
-     * 同固定源 993b6da9 的封闭词汇；成功只能在对应 SQL 回写确认后记录。
+     * 一局由 match 写成作废的原因：{@code DEADLINE} = 过了截止加宽限、且证明原节点没有冻结终局；{@code CANCEL} = 帮会取消时同上；
+     * {@code NO_ROOM} = 原节点确认房间没建；{@code INSTANCE_GONE} = 原进程确认已不在；{@code DEADLINE_CAP} = 越过硬上限、没有证据
+     * （可能作废了已经打完的一局，非 0 要查 battle）；{@code REJECTED_ORIGINAL} = battle 冻结的终局原件永远不合格；{@code MANUAL} = 人工处置。
+     */
+    public enum TerminalAbort { DEADLINE, CANCEL, NO_ROOM, INSTANCE_GONE, DEADLINE_CAP, REJECTED_ORIGINAL, MANUAL }
+
+    /**
+     * 同固定源 993b6da9 的封闭词汇；成功只能在对应 SQL 回写确认后记录。{@code ROLE_REMOVED} = 收件人已删角，这条个人结算就此了结。
      * DEFERRED 保留源词汇，当前 Java 串行恢复没有认领总预算，不产生此结局。
      */
-    public enum TerminalDeliveryOutcome { PUBLISHED, PENDING, APPLIED, FAILED, CORRUPT, CLAIM_LOST, DEFERRED, STORE_ERROR }
+    public enum TerminalDeliveryOutcome { PUBLISHED, PENDING, APPLIED, FAILED, CORRUPT, CLAIM_LOST, DEFERRED, STORE_ERROR, ROLE_REMOVED }
 
     /** dev 管理口的接口（其余路径一律 {@code other}）。 */
     public enum AdminOp { RATING, ACTIVITY_BATTLE, OTHER }
@@ -357,8 +416,16 @@ public final class MatchMetrics {
     private final ConcurrentHashMap<String, AtomicLong> gauges = new ConcurrentHashMap<>();
     private final AtomicInteger ratingConsumerPaused = new AtomicInteger();
     private final AtomicInteger leaseLost = new AtomicInteger();
+    private final AtomicLong expiredStranded = new AtomicLong();
+    private final AtomicLong deadlineAbortOverdue = new AtomicLong();
+    private final AtomicLong deadlineAbortOverdueOldestMs = new AtomicLong();
+    private final GaugeFreshness battleNodesFreshness;
+    private volatile GaugeFreshness expiredFormationsFreshness;
+    private volatile GaugeFreshness outcomeOutboxFreshness;
     private final AtomicInteger nodesAccepting = new AtomicInteger();
     private final AtomicInteger nodesNotAccepting = new AtomicInteger();
+    private final AtomicInteger nodesCooldown = new AtomicInteger();
+    private final AtomicInteger nodesGone = new AtomicInteger();
     private volatile IntSupplier inflightGathers = () -> 0;
     private final AtomicLong watchableBattles = new AtomicLong();
     private volatile IntSupplier inflightWatches = () -> 0;
@@ -369,15 +436,26 @@ public final class MatchMetrics {
     public MatchMetrics(MeterRegistry registry, MetricLabels labels) {
         this.registry = Objects.requireNonNull(registry, "registry");
         this.labels = Objects.requireNonNull(labels, "labels");
+        this.battleNodesFreshness = GaugeFreshness.expect(registry, "match.battle_nodes", Duration.ofMinutes(5));
         preregister();
         Gauge.builder(RATING_CONSUMER_PAUSED, ratingConsumerPaused, AtomicInteger::get)
-                .description("评分消费者因可恢复的库故障暂停中（1 = 暂停：评分整体停更，排队照常；持续为 1 要告警）").register(registry);
+                .description("1 while at least one partition of battle results stands still: a result cannot be applied yet, or its committed offset is no longer in the log").register(registry);
+        Gauge.builder(EXPIRED_STRANDED, expiredStranded, AtomicLong::get)
+                .description("过了截止、形状不合格、自动路径永远不会裁决的成局数（非 0 要人工处置，票一直占着）").register(registry);
+        Gauge.builder(DEADLINE_ABORT_OVERDUE, deadlineAbortOverdue, AtomicLong::get)
+                .description("过了最晚落定时刻仍没有终局的成局数（正常恒为 0；非 0 = 到期恢复跟不上，或原件与成局对不上）").register(registry);
+        Gauge.builder(DEADLINE_ABORT_OVERDUE_OLDEST, deadlineAbortOverdueOldestMs, v -> v.get() / 1000.0).baseUnit("seconds")
+                .description("其中最早的一局超出最晚落定时刻多久").register(registry);
         Gauge.builder(LEASE_LOST, leaseLost, AtomicInteger::get)
                 .description("发号租约是否已真正丢失（1 = 已丢失，不会自愈：开局类入口与排队一律拒，需要重启本进程）").register(registry);
         Gauge.builder(BATTLE_NODES, nodesAccepting, AtomicInteger::get).tag("state", "accepting")
-                .description("battle 节点目录概况（凑单每轮刷新）：accepting = 可分配，not_accepting = 在册但关闸中").register(registry);
+                .description("battle 节点目录概况（凑单每轮刷新）：accepting = 可分配，not_accepting = 在册但不接新局（关闸中，或直连数到了上限的九成）").register(registry);
         Gauge.builder(BATTLE_NODES, nodesNotAccepting, AtomicInteger::get).tag("state", "not_accepting")
-                .description("battle 节点目录概况（凑单每轮刷新）：accepting = 可分配，not_accepting = 在册但关闸中").register(registry);
+                .description("battle 节点目录概况（凑单每轮刷新）：accepting = 可分配，not_accepting = 在册但不接新局（关闸中，或直连数到了上限的九成）").register(registry);
+        Gauge.builder(BATTLE_NODES, nodesCooldown, AtomicInteger::get).tag("state", "cooldown")
+                .description("battle 目录里的节点数，按状态").register(registry);
+        Gauge.builder(BATTLE_NODES, nodesGone, AtomicInteger::get).tag("state", "gone")
+                .description("battle 目录里的节点数，按状态").register(registry);
         Gauge.builder(GATHERS_INFLIGHT, this, m -> m.inflightGathers.getAsInt())
                 .description("在途的 gather 数（上限 game.match.gather-max-inflight）").register(registry);
         Gauge.builder(WATCHABLE_BATTLES, watchableBattles, AtomicLong::get)
@@ -402,6 +480,27 @@ public final class MatchMetrics {
         }
         for (MatcherRound result : MatcherRound.values()) {
             counter(MATCHER_ROUNDS, "凑单每轮的结局（paused_* = 本轮在抢锁之前就暂停，队列原样保留）", "result", tag(result));
+        }
+        poolRoundTimer();
+        // 名下段数不预注册：本机撮合不分段，摆一个 0 会被告警当成「没有副本在撮合」
+        for (String role : POOL_ROLES) {
+            for (PoolClaim outcome : PoolClaim.values()) {
+                poolSegmentClaimCounter(role, outcome);
+            }
+        }
+        for (int mode : List.of(MatchModes.FIVE_V_FIVE, MatchModes.ONE_V_ONE, MatchModes.PVE_SOLO, MatchModes.PVE_TEAM, MatchModes.PVP_TEAM,
+                MatchModes.POLARITY_5V5, MatchModes.SKILL_CLONE)) {
+            String modeLabel = MetricLabels.mode(mode);
+            poolExpiredCounter(modeLabel);
+            for (PoolClaim outcome : PoolClaim.values()) {
+                for (String level : POOL_LEVELS) {
+                    poolClaimCounter(modeLabel, level, false, outcome);
+                    poolClaimCounter(modeLabel, level, true, outcome);
+                }
+                if (mode == MatchModes.PVE_SOLO || mode == MatchModes.PVE_TEAM) {
+                    immediateClaimCounter(modeLabel, outcome);
+                }
+            }
         }
         for (RequeueReason reason : RequeueReason.values()) {
             counter(REQUEUED, "gather 失败后回队首的人数", "reason", tag(reason));
@@ -451,8 +550,17 @@ public final class MatchMetrics {
                 terminalDeliveryCounter(kind, outcome);
             }
         }
-        // 个人结算首投积压 gauge 预建为 0（无积压即 0，避免未触发前缺失序列；标签仅有 kind）
-        outcomeOutboxBacklog(TerminalDeliveryKind.FIRST, 0L, 0.0);
+        for (TerminalAbort cause : TerminalAbort.values()) {
+            terminalAbortCounter(cause);
+        }
+        for (var evidence : com.game.match.global.DeadlineAbort.Evidence.values()) {
+            terminalAbortWaitCounter(evidence);
+        }
+        terminalOriginalMismatchCounter();
+        // 预建为 0：第一次采样之前也有序列
+        for (TerminalDeliveryKind kind : TerminalDeliveryKind.values()) {
+            outcomeOutboxBacklog(kind, 0L, 0.0);
+        }
         for (AdminOp op : AdminOp.values()) {
             for (String status : ADMIN_STATUSES) {
                 adminCounter(op, status);
@@ -487,7 +595,9 @@ public final class MatchMetrics {
         purgedScriptReviewsCounter();
         for (RetentionTarget target : RetentionTarget.values()) {
             retentionPurgeFailureCounter(target);
-            retentionOverdueGauge(target);
+            if (target.reportsOldest) {
+                retentionOverdueGauge(target);
+            }
         }
     }
 
@@ -549,6 +659,39 @@ public final class MatchMetrics {
         counter(MATCHER_ROUNDS, null, "result", tag(result)).increment();
     }
 
+    /** 全服撮合一轮：读候选、挑组、等全部提交返回。 */
+    public void poolRound(Duration elapsed) {
+        poolRoundTimer().record(elapsed);
+    }
+
+    /** 本副本此刻负责的某种角色的撮合段数；每轮对每种角色都写一次。 */
+    public void poolSegmentsOwned(String role, long count) {
+        poolSegmentsGauge(role).set(count);
+    }
+
+    /**
+     * 撮合轮提交一局的结局。
+     *
+     * @param level 这一局跨到哪一层：zone / group / global
+     * @param cross 有人的首选机房不是开战的机房
+     * @param role  切出这一局的撮合段
+     */
+    public void poolClaim(int mode, String level, boolean cross, String role, PoolClaim outcome) {
+        poolClaimCounter(MetricLabels.mode(mode), level, cross, outcome).increment();
+        poolSegmentClaimCounter(role, outcome).increment();
+    }
+
+    /** 一人档入队之后当场成局的结局；没成的由撮合轮接着试。 */
+    public void immediateClaim(int mode, PoolClaim outcome) {
+        immediateClaimCounter(MetricLabels.mode(mode), outcome).increment();
+    }
+
+    public void poolExpired(int mode, int units) {
+        if (units > 0) {
+            poolExpiredCounter(MetricLabels.mode(mode)).increment(units);
+        }
+    }
+
     /** gather 失败后回队首的人数。 */
     public void requeued(RequeueReason reason, int players) {
         if (players > 0) {
@@ -568,6 +711,13 @@ public final class MatchMetrics {
     public void battleNodes(int accepting, int notAccepting) {
         nodesAccepting.set(Math.max(0, accepting));
         nodesNotAccepting.set(Math.max(0, notAccepting));
+        battleNodesFreshness.refreshed();
+    }
+
+    /** 本副本选点熔断中、以及认定登记地址上已是另一个实例的节点数（全球匹配每轮报一次）。 */
+    public void battleNodesFused(int cooldown, int gone) {
+        nodesCooldown.set(Math.max(0, cooldown));
+        nodesGone.set(Math.max(0, gone));
     }
 
     // ================================================================ gather
@@ -641,13 +791,47 @@ public final class MatchMetrics {
         terminalDeliveryCounter(kind, outcome).increment();
     }
 
-    /** 终局发件箱待首投（inbox_seq == 0）积压行数与最老一行年龄（秒）；读失败时调用方不更新，保留上一次读数。 */
+    /** 作废已提交。 */
+    public void terminalAborted(TerminalAbort cause) {
+        terminalAbortCounter(cause).increment();
+    }
+
+    /** 过了截止却还不能作废，已排下次取证；{@code evidence} 说明在等什么。 */
+    public void terminalAbortWaited(com.game.match.global.DeadlineAbort.Evidence evidence) {
+        terminalAbortWaitCounter(evidence).increment();
+    }
+
+    /** 到期恢复访问到一局建房原件与成局对不上的：自动路径永远裁决不了，只能人工处置。 */
+    public void terminalOriginalMismatch() {
+        terminalOriginalMismatchCounter().increment();
+    }
+
+    /** 起终局重投与到期盘点两条循环时调用一次：一直读不出来时，直接读下面几个数的告警要有人知道。 */
+    public void expectTerminalReadings() {
+        expiredFormationsFreshness = GaugeFreshness.expect(registry, "match.expired_formations", Duration.ofMinutes(10));
+        outcomeOutboxFreshness = GaugeFreshness.expect(registry, "match.outcome_outbox_backlog", Duration.ofMinutes(10));
+    }
+
+    /** 过了截止却没有终局的局的盘点读数；读失败时调用方不更新，保留上一次读数。 */
+    public void expiredFormations(long stranded, long overdue, long oldestOverdueMs) {
+        expiredStranded.set(stranded);
+        deadlineAbortOverdue.set(overdue);
+        deadlineAbortOverdueOldestMs.set(oldestOverdueMs);
+        if (expiredFormationsFreshness != null) {
+            expiredFormationsFreshness.refreshed();
+        }
+    }
+
+    /** 终局发件箱一类待投行的积压条数与最老一行年龄（秒）；读失败时调用方不更新，保留上一次读数。 */
     public void outcomeOutboxBacklog(TerminalDeliveryKind kind, long rows, double oldestPendingAgeSeconds) {
         String kindLabel = tag(kind);
         outcomeOutboxBacklogRowsGauge(kindLabel).set(Math.max(0L, rows));
         long ageMillis = oldestPendingAgeSeconds <= 0.0 || !Double.isFinite(oldestPendingAgeSeconds)
                 ? 0L : Math.round(oldestPendingAgeSeconds * 1000.0);
         outcomeOutboxOldestAgeMillisGauge(kindLabel).set(Math.max(0L, ageMillis));
+        if (outcomeOutboxFreshness != null) {
+            outcomeOutboxFreshness.refreshed();
+        }
     }
 
     /** 评级来源停写后继续入账但未写入排行榜 outbox 的局数（不卡消费）。 */
@@ -758,6 +942,39 @@ public final class MatchMetrics {
         return counter(JOIN_QUEUE, "排队 157 的出口", "mode", mode, "outcome", tag(outcome));
     }
 
+    private Timer poolRoundTimer() {
+        return timer(POOL_ROUND, "Duration of one server-wide matching round over the segments this replica owns, commits included", POOL_ROUND_BUCKETS);
+    }
+
+    private AtomicLong poolSegmentsGauge(String role) {
+        return gauges.computeIfAbsent(key(POOL_SEGMENTS_OWNED, role), k -> {
+            AtomicLong holder = new AtomicLong();
+            Gauge.builder(POOL_SEGMENTS_OWNED, holder, AtomicLong::get)
+                    .description("Matching segments this replica currently owns, by role; 0 summed over all replicas means nobody matches")
+                    .tag("role", role).register(registry);
+            return holder;
+        });
+    }
+
+    private Counter poolClaimCounter(String mode, String level, boolean cross, PoolClaim outcome) {
+        return counter(POOL_CLAIMS, "Commit results of server-wide matching, by zone scope (level) and preferred or fallback data center (pass)",
+                "mode", mode, "level", level, "pass", cross ? "cross" : "local", "outcome", tag(outcome));
+    }
+
+    private Counter poolSegmentClaimCounter(String role, PoolClaim outcome) {
+        return counter(POOL_SEGMENT_CLAIMS, "Commit results of server-wide matching, by the role of the segment that picked the group", "role", role,
+                "outcome", tag(outcome));
+    }
+
+    private Counter immediateClaimCounter(String mode, PoolClaim outcome) {
+        return counter(IMMEDIATE_CLAIMS, "Results of starting a single-player battle right after it is queued; failures are retried by the matching round",
+                "mode", mode, "outcome", tag(outcome));
+    }
+
+    private Counter poolExpiredCounter(String mode) {
+        return counter(POOL_EXPIRED, "Queued units ended by the matching round because their network probe was not renewed", "mode", mode);
+    }
+
     private Counter gatherCounter(String mode, GatherOutcome outcome) {
         return counter(GATHERS, "开局管线的结局", "mode", mode, "outcome", outcome.label());
     }
@@ -785,6 +1002,18 @@ public final class MatchMetrics {
 
     private Counter ratingCounter(String mode, RatingOutcome outcome) {
         return counter(RATING_UPDATES, "对局结果的入账结局", "mode", mode, "outcome", tag(outcome));
+    }
+
+    private Counter terminalAbortCounter(TerminalAbort cause) {
+        return counter(TERMINAL_ABORTS, "由 match 写成作废的局数，按原因", "cause", tag(cause));
+    }
+
+    private Counter terminalAbortWaitCounter(com.game.match.global.DeadlineAbort.Evidence evidence) {
+        return counter(TERMINAL_ABORT_WAITS, "过了截止、因证据不足改为再等的次数，按这一次拿到的证据", "evidence", tag(evidence));
+    }
+
+    private Counter terminalOriginalMismatchCounter() {
+        return counter(TERMINAL_ORIGINAL_MISMATCH, "到期恢复访问到建房原件与成局对不上的局的次数（非 0 要人工处置）");
     }
 
     private Counter terminalDeliveryCounter(TerminalDeliveryKind kind, TerminalDeliveryOutcome outcome) {

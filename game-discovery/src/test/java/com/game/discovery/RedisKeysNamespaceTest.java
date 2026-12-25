@@ -41,7 +41,6 @@ class RedisKeysNamespaceTest {
     @Test
     void hash_tag不带命名空间_同一类键仍同槽() {
         assertThat(REDIS_KEYS.matchTicket(5)).contains("{match}");
-        assertThat(REDIS_KEYS.teamRecord(1)).contains("{team}");
         assertThat(REDIS_KEYS.guildRankAll()).contains("{rank}");
         assertThat(REDIS_KEYS.worldChannels(1)).contains("{z:1}");
         assertThat(REDIS_KEYS.battleLock(42)).contains("{42}");

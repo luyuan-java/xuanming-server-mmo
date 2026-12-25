@@ -5,28 +5,27 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.api.AccountLoginService;
 import com.game.api.DubboGroups;
 import com.game.contentguard.engine.ContentGuardEngine;
+import com.game.contentguard.lexstore.LexiconStore;
+import com.game.contentguard.lexstore.LexiconSync;
 import com.game.contentguard.platform.DouyinAdapter;
 import com.game.contentguard.platform.PlatformAdapter;
 import com.game.contentguard.platform.PlatformReviewer;
 import com.game.contentguard.platform.WeChatAdapter;
 import com.game.contentguard.service.ContentGuardRpcService;
-import com.game.contentguard.wordlist.Lexicon;
 import com.game.proto.data_service.GetPlayerChannelIdentityRequest;
-import java.io.IOException;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.http.HttpClient;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import com.game.discovery.RedisKeys;
+import com.game.discovery.startup.ServiceLauncher;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.apache.dubbo.config.spring.context.annotation.EnableDubbo;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.boot.SpringApplication;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -42,19 +41,17 @@ public class ContentGuardApplication {
 
     public static void main(String[] args) {
         ClockCheck.mustPass("game-content-guard");
-        SpringApplication.run(ContentGuardApplication.class, args);
+        ServiceLauncher.run(ContentGuardApplication.class, args);
     }
 
     @Bean
-    ContentGuardEngine contentGuardEngine(ContentGuardProperties props) throws IOException {
-        ContentGuardEngine engine = new ContentGuardEngine();
-        if (!props.lexiconFile().isBlank()) {
-            Path path = Path.of(props.lexiconFile());
-            Lexicon lexicon = Lexicon.parse(Files.readAllBytes(path));
-            long version = Math.max(1L, Files.getLastModifiedTime(path).toMillis());
-            engine.swap(version, lexicon);
-        }
-        return engine;
+    ContentGuardEngine contentGuardEngine() {
+        return new ContentGuardEngine();
+    }
+
+    @Bean(initMethod = "start")
+    LexiconSync lexiconSync(RedissonClient redis, RedisKeys keys, ContentGuardEngine engine, MeterRegistry meters) {
+        return new LexiconSync(new LexiconStore(redis, keys), engine, meters);
     }
 
     @Bean(destroyMethod = "close")
@@ -98,25 +95,15 @@ public class ContentGuardApplication {
     @Bean
     PlatformReviewer platformReviewer(ContentGuardProperties props, ObjectMapper json, HttpClient http,
                                       ObjectProvider<PlatformReviewer.IdentityLookup> lookupProvider,
-                                      ObjectProvider<RedissonClient> redisProvider,
-                                      ObjectProvider<RedisKeys> redisKeysProvider) {
-        RedissonClient redis = redisProvider == null ? null : redisProvider.getIfAvailable();
-        RedisKeys keys = redisKeysProvider == null ? null : redisKeysProvider.getIfAvailable();
-        DouyinAdapter.TokenStore douyinStore = (redis != null && keys != null)
-                ? DouyinAdapter.redisTokenStore(redis, keys.prefix() + "content_guard:platform_token:douyin", Clock.systemUTC())
-                : null;
-        return createPlatformReviewer(props, json, http,
-                lookupProvider == null ? null : lookupProvider.getIfAvailable(), douyinStore);
-    }
-
-    static PlatformReviewer createPlatformReviewer(ContentGuardProperties props, ObjectMapper json, HttpClient http,
-                                                   PlatformReviewer.IdentityLookup identityLookup) {
-        return createPlatformReviewer(props, json, http, identityLookup, null);
+                                      RedissonClient redis, RedisKeys keys, MeterRegistry meters) {
+        DouyinAdapter.TokenStore douyinStore = DouyinAdapter.redisTokenStore(
+                redis, keys.prefix() + "content_guard:platform_token:douyin", Clock.systemUTC());
+        return createPlatformReviewer(props, json, http, lookupProvider.getIfAvailable(), douyinStore, meters);
     }
 
     static PlatformReviewer createPlatformReviewer(ContentGuardProperties props, ObjectMapper json, HttpClient http,
                                                    PlatformReviewer.IdentityLookup identityLookup,
-                                                   DouyinAdapter.TokenStore douyinTokenStore) {
+                                                   DouyinAdapter.TokenStore douyinTokenStore, MeterRegistry meters) {
         ContentGuardProperties.PlatformProperties p = props.platform();
         // 半配凭据（只填 appId 或只填 appSecret）必须 fail-closed 拒启，杜绝生产静默降级跳过平台内容安全审核。
         if (p.wechatAppId().isBlank() != p.wechatAppSecret().isBlank()) {
@@ -146,7 +133,8 @@ public class ContentGuardApplication {
                 Duration.ofMillis(p.syncTimeoutMs()),
                 Duration.ofMillis(p.worldTimeoutMs()),
                 Duration.ofMillis(p.asyncTimeoutMs()),
-                clock);
+                clock,
+                meters);
     }
 
     @Bean

@@ -17,6 +17,7 @@ import com.game.match.metrics.MatchMetrics.MatcherRound;
 import com.game.match.testing.FakeBattleNodes;
 import com.game.match.testing.InMemoryTicketStore;
 import com.game.match.testing.ManualRedisClock;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.ForwardingTicketStore;
 import com.game.match.ticket.QueueRef;
 import com.game.match.ticket.Ticket;
@@ -774,7 +775,7 @@ class MatcherTest {
 
     /** 凑单锁 TTL = 1 s 的配置（合法的最小值）：队列的共用截止 1 s，「不再开始挑下一组」的阈值是它的十分之一。 */
     private static MatchProperties shortLock() {
-        return new MatchProperties(null, null, new MatchProperties.Matcher(null, Duration.ofSeconds(1)), null, null, null, null, null, null, null,
+        return new MatchProperties(null, null, new MatchProperties.Matcher(null, Duration.ofSeconds(1)), null, null, null, null, null, null,
                 null, null, null);
     }
 
@@ -890,7 +891,7 @@ class MatcherTest {
 
     private QueueMatcher matcherWith(GatherLauncher launcher, MatchMetrics metrics) {
         return new QueueMatcher(store, rig.players, launcher, rig.nodes, rig.ids, metrics, rig.labels, MatcherRig.defaults(),
-                new MatchInstance(MatcherRig.INSTANCE), REDIS_KEYS, rig.nanos::get);
+                PlayModes.defaults(), new MatchInstance(MatcherRig.INSTANCE), REDIS_KEYS, rig.nanos::get);
     }
 
     @Test

@@ -12,18 +12,78 @@ public final class MatchEntryAuthority {
     private static boolean exists(Connection c,int timeout,String sql,Object...args)throws SQLException{
         try(var q=c.prepareStatement(sql)){q.setQueryTimeout(timeout);for(int i=0;i<args.length;i++)q.setObject(i+1,args[i]);try(var rows=q.executeQuery()){return rows.next();}}
     }
+    /** 「角色被占着」是业务拒绝，与库出错分开；inBattle = 占着的是一张已建房还没结清的票，其余是排队、成局中、整队或历练。 */
+    public static final class OccupiedException extends SQLException{
+        private final boolean inBattle;
+        public OccupiedException(String message,boolean inBattle){super(message);this.inBattle=inBattle;}
+        public boolean inBattle(){return inBattle;}
+        /** 事务外壳会把原因包起来：沿 cause 链找，没有就回 null。 */
+        public static OccupiedException in(Throwable failure){
+            for(int depth=0;failure!=null&&depth<16;failure=failure.getCause(),depth++)if(failure instanceof OccupiedException found)return found;
+            return null;
+        }
+    }
+    private enum TicketHold{FREE,BATTLE,OTHER}
+    /** 只认空票的入口共用的读票：上一局已结清的票当场放掉再判。 */
+    private static TicketHold ticketHold(Connection c,long player,int timeout)throws SQLException{
+        int state;
+        try(var q=c.prepareStatement("SELECT state FROM match_global_ticket WHERE player_id=?")){
+            q.setQueryTimeout(timeout);q.setObject(1,PlayerRouteAuthority.u64(player));
+            try(var row=q.executeQuery()){
+                if(!row.next())return TicketHold.FREE;
+                state=row.getInt(1);if(row.wasNull())return TicketHold.OTHER;
+            }
+        }
+        if(state==4||state==3&&releaseFinishedTicket(c,player,timeout))return TicketHold.FREE;
+        return state==3?TicketHold.BATTLE:TicketHold.OTHER;
+    }
+    /**
+     * 放掉上一局的票：这一局已有永久终局，且（COMPLETE 时）本人这一局的结算已被收件箱永久入账。没终局、没入账、归属不符都回 false，票原样留着。
+     * 只认库里的原件，不问 battle 节点——房间不在证明不了个人到账，那一支只归 match 的后台巡检。收件箱与匹配同库，直接读它的永久收据，
+     * 不等 match 的结算发件箱下一次查单。调用方须已持本人 P 锁。逐条主键点读，不写成相关子查询：半连接可能把整张完赛表扫一遍。
+     */
+    public static boolean releaseFinishedTicket(Connection c,long player,int timeout)throws SQLException{
+        if(c.getAutoCommit()||player==0)throw new SQLException("放上一局的票需要持P原事务");
+        Object id=PlayerRouteAuthority.u64(player),battle,revision;String account;
+        try(var q=c.prepareStatement("SELECT formation_id,owner_account,owner_revision FROM match_global_ticket WHERE player_id=? AND state=3")){
+            q.setQueryTimeout(timeout);q.setObject(1,id);
+            try(var row=q.executeQuery()){
+                if(!row.next()||row.getString(1)==null||row.getString(2)==null||row.getString(3)==null)return false;
+                battle=PlayerRouteAuthority.u64(Long.parseUnsignedLong(row.getString(1)));account=row.getString(2);
+                revision=PlayerRouteAuthority.u64(Long.parseUnsignedLong(row.getString(3)));
+            }
+        }
+        int decision;
+        try(var q=c.prepareStatement("SELECT terminal_decision FROM match_battle_completion WHERE battle_id=? AND outcome_protocol_version=1")){
+            q.setQueryTimeout(timeout);q.setObject(1,battle);
+            try(var row=q.executeQuery()){decision=row.next()?row.getInt(1):0;}
+        }
+        if(decision!=1&&decision!=2)return false;
+        if(decision==1&&!exists(c,timeout,"SELECT 1 FROM match_battle_player_completion WHERE battle_id=? AND player_id=? AND owner_account=? AND owner_revision=? AND applied=1",battle,id,account,revision)
+                // 2 = PLAYER_INBOX_PRODUCER_MATCH / PLAYER_INBOX_ITEM_APPLIED
+                &&!exists(c,timeout,"SELECT 1 FROM player_inbox_item WHERE shard=? AND player_id=? AND producer_kind=2 AND request_id=? AND owner_account=? AND owner_revision=? AND state=2",
+                    com.game.common.inbox.InboxShards.rowShard(player),id,battle,account,revision))return false;
+        try(var q=c.prepareStatement("UPDATE match_global_ticket SET state=4 WHERE player_id=? AND state=3 AND formation_id=?")){
+            q.setQueryTimeout(timeout);q.setObject(1,id);q.setObject(2,battle);return q.executeUpdate()==1;
+        }
+    }
     public static boolean occupied(Connection c,long player,String ownTeam,long ownTrial,int timeout)throws SQLException{
         if(c.getAutoCommit()||player==0||ownTeam==null)throw new SQLException("入场互斥需要全员原事务");
-        if(exists(c,timeout,"SELECT 1 FROM match_global_ticket WHERE player_id=? AND (state IS NULL OR state<>4) LIMIT 1",PlayerRouteAuthority.u64(player)))return true;
-        return launchOccupied(c,player,ownTeam,ownTrial,timeout) || trialSlotOccupied(c,player,ownTrial,null,timeout);
+        return ticketHold(c,player,timeout)!=TicketHold.FREE||launchOccupied(c,player,ownTeam,ownTrial,timeout)||trialSlotOccupied(c,player,ownTrial,null,timeout);
     }
     public static void requireFree(Connection c,Collection<Long> players,String ownTeam,long ownTrial,int timeout)throws SQLException{
-        for(long player:players)if(occupied(c,player,ownTeam,ownTrial,timeout))throw new SQLException("角色已有未终局匹配票或原launch");
+        if(c.getAutoCommit()||ownTeam==null)throw new SQLException("入场互斥需要全员原事务");
+        for(long player:players){
+            if(player==0)throw new SQLException("入场互斥需要全员原事务");
+            var hold=ticketHold(c,player,timeout);
+            if(hold!=TicketHold.FREE)throw new OccupiedException("角色已有未终局匹配票",hold==TicketHold.BATTLE);
+            requireNoPendingLaunches(c,java.util.List.of(player),ownTeam,ownTrial,timeout);
+        }
     }
     public static void requireNoPendingLaunches(Connection c,Collection<Long> players,String ownTeam,long ownTrial,int timeout)throws SQLException{
         if(c.getAutoCommit()||ownTeam==null)throw new SQLException("入场互斥需要原事务");
         for(long player:players)if(launchOccupied(c,player,ownTeam,ownTrial,timeout)
-                ||trialSlotOccupied(c,player,ownTrial,null,timeout))throw new SQLException("角色已有另一个未终局原launch或历练大厅");
+                ||trialSlotOccupied(c,player,ownTrial,null,timeout))throw new OccupiedException("角色已有另一个未终局原launch或历练大厅",false);
     }
 
     /** 首次历练launch尚未存在，只能以已持全P/G/大厅锁的完整同意原件排除自己的真实大厅。 */
@@ -32,9 +92,9 @@ public final class MatchEntryAuthority {
         validateOriginal(original);
         for(var role:original.getRosterList()){
             long player=role.getPlayerId();
-            if(exists(c,timeout,"SELECT 1 FROM match_global_ticket WHERE player_id=? AND (state IS NULL OR state<>4) LIMIT 1",PlayerRouteAuthority.u64(player))
-                    ||launchOccupied(c,player,"",original.getRequestId(),timeout)
-                    ||trialSlotOccupied(c,player,original.getRequestId(),original,timeout))throw new SQLException("历练成员已有其它入场占用或原大厅不符");
+            var hold=ticketHold(c,player,timeout);
+            if(hold!=TicketHold.FREE||launchOccupied(c,player,"",original.getRequestId(),timeout)
+                    ||trialSlotOccupied(c,player,original.getRequestId(),original,timeout))throw new OccupiedException("历练成员已有其它入场占用或原大厅不符",hold==TicketHold.BATTLE);
         }
     }
     private static boolean launchOccupied(Connection c,long player,String ownTeam,long ownTrial,int timeout)throws SQLException{

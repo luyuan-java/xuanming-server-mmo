@@ -4,10 +4,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -18,17 +20,10 @@ import org.springframework.web.server.ResponseStatusException;
  */
 public final class GmAdminAuth {
 
-    public static final Set<String> ALL_PERMISSIONS = Set.of(
-            "gm:zone:read", "gm:player:read",
-            "gm:mail:prepare", "gm:mail:approve", "gm:mail:send",
-            "gm:system-mail:prepare", "gm:system-mail:approve", "gm:system-mail:send",
-            "gm:audit:read",
-            "gm:currency:add", "gm:currency:deduct", "gm:currency:block", "gm:currency:unblock",
-            "gm:player:level", "gm:player:approve", "gm:pet:grant", "gm:item:grant",
-            "gm:trade:read", "gm:trade:prepare", "gm:trade:approve",
-            "gm:mall:read", "gm:mall:prepare", "gm:mall:approve",
-            "gm:rank:prepare", "gm:rank:approve",
-            "gm:battle-script:review");
+    /** 三个标准角色各有哪些权限：操作员发起，复核员批准，审计员只读。身份提供方的分组经配置映射到这里。 */
+    static final Map<String, Set<String>> ROLES = roles();
+    public static final Set<String> ALL_PERMISSIONS = ROLES.values().stream().flatMap(Set::stream)
+            .collect(Collectors.toUnmodifiableSet());
 
     private static final Pattern USERNAME_PATTERN = Pattern.compile("[A-Za-z0-9._@-]{1,64}");
 
@@ -54,10 +49,6 @@ public final class GmAdminAuth {
     private final OidcJwtVerifier oidcVerifier;
     private final boolean allowStaticTokens;
 
-    public GmAdminAuth(Map<String, GmAdminProperties.OperatorEntry> operators) {
-        this(operators, null, true);
-    }
-
     /** 生产模式下强制只认 OIDC JWT（{@code allowStaticTokens=false}），禁止静态本地口令。 */
     public GmAdminAuth(Map<String, GmAdminProperties.OperatorEntry> operators,
                        OidcJwtVerifier oidcVerifier,
@@ -77,6 +68,22 @@ public final class GmAdminAuth {
                     return new Entry(e.getKey().strip().getBytes(StandardCharsets.UTF_8), new Principal(username, perms));
                 })
                 .toList();
+    }
+
+    private static Map<String, Set<String>> roles() {
+        Set<String> auditor = new HashSet<>(Set.of("gm:zone:read", "gm:player:read", "gm:audit:read"));
+        GmOpsCatalog.TARGETS.forEach(target -> auditor.add(GmOpsCatalog.permission(target, "read")));
+        Set<String> operator = new HashSet<>(auditor);
+        operator.addAll(Set.of("gm:mail:prepare", "gm:mail:send", "gm:system-mail:prepare", "gm:system-mail:send",
+                "gm:currency:add", "gm:currency:deduct", "gm:currency:block", "gm:currency:unblock",
+                "gm:player:level", "gm:pet:grant", "gm:item:grant", "gm:gateway:write", "gm:battle-script:review"));
+        Set<String> approver = new HashSet<>(auditor);
+        approver.addAll(Set.of("gm:mail:approve", "gm:system-mail:approve", "gm:player:approve", "gm:gateway:write"));
+        GmOpsCatalog.TARGETS.forEach(target -> {
+            operator.add(GmOpsCatalog.permission(target, "prepare"));
+            approver.add(GmOpsCatalog.permission(target, "approve"));
+        });
+        return Map.of("gm_operator", Set.copyOf(operator), "gm_approver", Set.copyOf(approver), "gm_auditor", Set.copyOf(auditor));
     }
 
     public Principal authenticate(HttpServletRequest request) {

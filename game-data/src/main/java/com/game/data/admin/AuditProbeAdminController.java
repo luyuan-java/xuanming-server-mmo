@@ -1,8 +1,8 @@
 package com.game.data.admin;
 
-import com.game.data.consume.AuditGroupProbe;
-import com.game.data.consume.AuditOffsetSnapshot;
-import com.game.data.consume.AuditProbeState;
+import com.game.audit.lag.ConsumerGroupProbe;
+import com.game.audit.lag.GroupOffsetSnapshot;
+import com.game.audit.lag.GroupProbeState;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.List;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -12,9 +12,9 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public final class AuditProbeAdminController {
     public static final String PATH = "/admin/audit/consumer-probes";
-    private final AuditGroupProbe probe;
+    private final ConsumerGroupProbe probe;
 
-    public AuditProbeAdminController(AuditGroupProbe probe) { this.probe = probe; }
+    public AuditProbeAdminController(ConsumerGroupProbe probe) { this.probe = probe; }
 
     public record PartitionView(int partition, String beginning, String committed, String end,
                                 String lag, String retentionGap) {}
@@ -32,16 +32,16 @@ public final class AuditProbeAdminController {
         return probe.views().stream().map(AuditProbeAdminController::render).toList();
     }
 
-    private static ProbeView render(AuditProbeState.View view) {
+    private static ProbeView render(GroupProbeState.View view) {
         var target = view.target();
-        return new ProbeView(target.consumer().label(), target.topic(), target.generation(), target.group(),
+        return new ProbeView(target.consumer(), target.topic(), target.generation(), target.group(),
                 target.partitionCount(), view.status().name(), view.reason(),
                 Double.isFinite(view.ageSeconds()) ? view.ageSeconds() : null,
                 view.lastAttemptMillis(), view.lastSuccessMillis(), render(view.lastSample()),
                 render(view.lastGapEvidence()), Long.toString(view.gapHighWater()));
     }
 
-    private static Evidence render(AuditOffsetSnapshot sample) {
+    private static Evidence render(GroupOffsetSnapshot sample) {
         if (sample == null) return null;
         return new Evidence(sample.topicId(), Long.toString(sample.lag()), Long.toString(sample.maxPartitionLag()),
                 Long.toString(sample.retentionGap()), sample.uncommittedPartitions(), sample.partitions().stream()

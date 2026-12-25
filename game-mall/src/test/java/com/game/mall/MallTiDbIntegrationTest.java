@@ -286,7 +286,7 @@ class MallTiDbIntegrationTest {
     }
 
     @Test
-    void 交付固定上界和同毫秒游标跨副本不漏后页_新增和终结下轮收敛() {
+    void 交付按订单号翻页跨副本不漏后页_插在前面的下轮再取_终结的不再出现() {
         var one = new DeliveryStore(jdbc, new DataSourceTransactionManager(pool), context.getBean(MallProperties.class));
         var two = new DeliveryStore(new JdbcTemplate(pool), new DataSourceTransactionManager(pool), context.getBean(MallProperties.class));
         String prefix = UUID.randomUUID().toString().substring(0, 24);
@@ -298,17 +298,13 @@ class MallTiDbIntegrationTest {
                 owned.add(order);
                 seedDelivery(order, created);
             }
-            String upper = owned.getLast();
-            var initial = one.poll(new DeliveryApi.Poll(1, ""));
-            assertThat(initial.entries()).hasSize(1);
-            assertThat(initial.entries().getFirst().cursor()).endsWith(":" + created + ":" + upper);
-            // 下界只排除本类其它用例的较早夹具；25 个同毫秒意图全部仍在窗口内。
-            String before = "v1:" + (created - 1) + ":ffffffff-ffff-ffff-ffff-ffffffffffff:" + created + ":" + upper;
+            // 从本用例的随机前缀翻起，避开本类其它用例留下的待办。
+            String before = prefix + "000000000000";
             var firstPage = one.poll(new DeliveryApi.Poll(20, before));
             assertThat(firstPage.entries()).extracting(entry -> entry.intent().orderId()).containsExactlyElementsOf(owned.subList(0, 20));
             assertThat(two.poll(new DeliveryApi.Poll(20, before))).isEqualTo(firstPage);
             String afterTwenty = firstPage.entries().getLast().cursor();
-            assertThat(afterTwenty).isNotEmpty();
+            assertThat(afterTwenty).isEqualTo(owned.get(19));
             var originalIntent = firstPage.entries().getFirst().intent();
             one.receipt(new DeliveryApi.Receipt(owned.get(2), "900123", "DELIVERED", "e".repeat(64)));
 
@@ -318,17 +314,18 @@ class MallTiDbIntegrationTest {
             String insertedBefore = prefix + "000000000000";
             owned.add(insertedBefore);
             seedDelivery(insertedBefore, created);
-            var tail = two.poll(new DeliveryApi.Poll(20, afterTwenty));
-            assertThat(tail.entries()).extracting(entry -> entry.intent().orderId()).containsExactlyElementsOf(owned.subList(20, 25));
-            assertThat(tail.entries().getLast().cursor()).isEmpty();
+            java.util.function.Function<DeliveryApi.PollPage, List<String>> mine = page -> page.entries().stream()
+                    .map(entry -> entry.intent().orderId()).filter(order -> order.startsWith(prefix)).toList();
+            // 插在游标之后的本轮就能取到，插在游标之前的留给下一轮。
+            assertThat(mine.apply(two.poll(new DeliveryApi.Poll(20, afterTwenty)))).containsExactlyElementsOf(owned.subList(20, 26));
             for (int i = 20; i < 25; i++)
                 one.receipt(new DeliveryApi.Receipt(owned.get(i), "9100" + i, "DELIVERED", "f".repeat(64)));
-            assertThat(two.poll(new DeliveryApi.Poll(20, afterTwenty)).entries()).isEmpty();
+            assertThat(mine.apply(two.poll(new DeliveryApi.Poll(20, afterTwenty)))).containsExactly(appended);
             assertThat(two.poll(new DeliveryApi.Poll(20, before)).entries().stream()
                     .map(DeliveryApi.Entry::intent).filter(intent -> intent.orderId().equals(originalIntent.orderId())).findFirst())
                     .contains(originalIntent);
 
-            // 重启从首页重放；固定窗口结束后，后插入的旧键与新上界之外的意图都能再次扫到。
+            // 重启从首页重放，插在前面的那一单这一轮扫到。
             var restarted = new DeliveryStore(new JdbcTemplate(pool), new DataSourceTransactionManager(pool), context.getBean(MallProperties.class));
             List<String> nextRound = new ArrayList<>();
             String cursor = "";
@@ -359,14 +356,9 @@ class MallTiDbIntegrationTest {
     @Test
     void 交付畸形游标和越界页长必须整体拒绝() {
         var delivery = new DeliveryStore(jdbc, new DataSourceTransactionManager(pool), context.getBean(MallProperties.class));
-        String first = "00000000-0000-0000-0000-000000000001";
-        String second = "00000000-0000-0000-0000-000000000002";
-        for (String invalid : List.of(" ", "v2:1:" + first + ":2:" + second,
-                "v1:-1:" + first + ":2:" + second, "v1:01:" + first + ":2:" + second,
-                "v1:9223372036854775808:" + first + ":9223372036854775808:" + second,
-                "v1:1:ABCDEF00-0000-0000-0000-000000000001:2:" + second,
-                "v1:1:" + first + ":2:not-an-order", "v1:3:" + first + ":2:" + second,
-                "v1:2:" + second + ":2:" + first, "v1:1:" + first + ":2:" + second + ":extra", "x".repeat(257))) {
+        String order = "00000000-0000-0000-0000-000000000001";
+        for (String invalid : List.of(" ", "not-an-order", "ABCDEF00-0000-0000-0000-000000000001", order + " ", "v1:1:" + order,
+                "x".repeat(257))) {
             assertThatThrownBy(() -> delivery.poll(new DeliveryApi.Poll(20, invalid)))
                     .isInstanceOfSatisfying(MallException.class, failure -> assertThat(failure.status()).isEqualTo(400));
         }
@@ -527,8 +519,8 @@ class MallTiDbIntegrationTest {
     /** 仅为 SQL 扫描夹具写入已冻结的原意图，不声称经过真实付款或资产到账。 */
     private static void seedDelivery(String order, long created) {
         new TransactionTemplate(new DataSourceTransactionManager(pool)).executeWithoutResult(status -> {
-            jdbc.update("INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms)"
-                    + " VALUES(?,'88001',?,88001,1,1250,'CNY',1,?,?)", order, order.getBytes(StandardCharsets.UTF_8), created, created + 60000);
+            jdbc.update("INSERT INTO oms_order(order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,work_shard)"
+                    + " VALUES(?,'88001',?,88001,1,1250,'CNY',1,?,?,0)", order, order.getBytes(StandardCharsets.UTF_8), created, created + 60000);
             jdbc.update("INSERT INTO commerce_order_grant(order_sn,item_config_id,count_per_unit,title) VALUES(?,10,1,'玄铁')", order);
             jdbc.update("INSERT INTO commerce_official_owner(order_sn,buyer_account,buyer_owner_revision) VALUES(?,?,?)",
                 order,"fixture-account".getBytes(StandardCharsets.UTF_8),"1".getBytes(StandardCharsets.US_ASCII));

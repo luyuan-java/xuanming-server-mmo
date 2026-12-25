@@ -121,11 +121,12 @@ class MailCampaignAndQuotaTest {
         assertThat(res.getDuplicated()).isFalse();
 
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
-        verify(session).update(sqlCaptor.capture(), eq(1), eq(77L), eq(1L), eq(10L), eq(1),
-                eq(1), eq(77L), eq(1L), eq(30L), eq(1));
+        // 名单行带上邮件号与到期时间（抄自活动行），玩家开信箱按它直接列出发给他的活动邮件
+        verify(session).update(sqlCaptor.capture(), eq(1), eq(77L), eq(1L), eq(10L), eq(1), eq(9001L), eq(9_999_999L),
+                eq(1), eq(77L), eq(1L), eq(30L), eq(1), eq(9001L), eq(9_999_999L));
         assertThat(sqlCaptor.getValue())
                 .startsWith("INSERT INTO mail_campaign_recipient ")
-                .contains("VALUES (?,?,?,?,?),(?,?,?,?,?)")
+                .contains("VALUES (?,?,?,?,?,?,?),(?,?,?,?,?,?,?)")
                 .doesNotContain("IGNORE")
                 .doesNotContain("ON DUPLICATE");
 

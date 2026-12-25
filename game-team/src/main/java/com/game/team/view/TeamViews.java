@@ -1,5 +1,6 @@
 package com.game.team.view;
 
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.team.TeamApplicationView;
 import com.game.proto.team.TeamIncomingInviteView;
 import com.game.proto.team.TeamMatchState;
@@ -27,19 +28,21 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * 视图构建（基线 go/match/internal/team/view.go，team-spec §4.1）。只放纯函数：输入「记录 + 版本 + 接收者 epoch + Redis 时钟 + 展示缓存」，
+ * 视图构建（基线 go/match/internal/team/view.go，team-spec §4.1）。只放纯函数：输入「记录 + 版本 + 接收者 epoch + SQL 时钟 + 展示缓存」，
  * 输出下发给客户端的视图，不做 I/O。可在任意线程调用。
  *
  * <p><b>同源前提</b>（客户端按 {@code (membership_epoch, version)} 排序的正确性全靠它）：一份视图里的 team_id / version / epoch / 记录
  * 必须出自同一次原子操作。所以只有三个入口，各自对应一种原子来源：
  * <ul>
- *   <li>{@link #viewFromSnapshot}：S_READ（调用者自己的索引 + 记录）；</li>
- *   <li>{@link #viewFromCommit}：S_COMMIT（提交后每人的 tid / epoch）；</li>
- *   <li>{@link #viewFromMembers}：S_READ_MEMBERS（记录 + 每名成员的 tid / epoch）。</li>
+ *   <li>{@link #viewFromSnapshot}：一次快照读（调用者自己的索引 + 记录）；</li>
+ *   <li>{@link #viewFromCommit}：一次提交（提交后每人的 tid / epoch）；</li>
+ *   <li>{@link #viewFromMembers}：一次读成员（记录 + 每名成员的 tid / epoch）。</li>
  * </ul>
  * 来源里接收者的 tid 与视图 team_id 对不上时一律返回空，调用方不推 / 改用自由读，绝不把「某时刻的记录」和「另一时刻的 epoch」拼在一起。
  *
  * <p>id、时间、版本都按无符号比较（基线 uint64），join_seq 按无符号 32 位。
+ *
+ * <p>记录里存的是原始区，给客户端的 {@code zone_id} 一律是合服之后的最终区（{@code zones}：调用方取的一份映射快照）。
  */
 public final class TeamViews {
 
@@ -58,10 +61,7 @@ public final class TeamViews {
     private TeamViews() {
     }
 
-    /**
-     * 无队伍视图（view.go:25-33）：team_id=0、version=0，只设 capacity、接收者最新 epoch 与 server_time_ms。
-     * 索引缺失时 S_READ 回报 Redis nowMs 作 epoch，保证整队过期后的空视图仍大于客户端手里的旧 epoch。
-     */
+    /** 无队伍视图（view.go:25-33）：team_id=0、version=0，只设 capacity、接收者最新 epoch（从没进过队是 0）与 server_time_ms。 */
     public static TeamView emptyTeamView(long epoch, long nowMs) {
         return TeamView.newBuilder()
                 .setCapacity(TeamLimits.CAPACITY)
@@ -75,7 +75,7 @@ public final class TeamViews {
      * （viewer ≠ 0 且 == leader），application_count 所有人可见。rec 为 null 或 team_id=0 时是空视图。
      */
     public static TeamView teamViewFor(long viewer, TeamRecord rec, long version, long epoch, long nowMs,
-                                       Map<Long, MemberDisplay> dc) {
+                                       Map<Long, MemberDisplay> dc, MergedZoneResolver zones) {
         if (rec == null || rec.getTeamId() == 0) {
             return emptyTeamView(epoch, nowMs);
         }
@@ -85,7 +85,7 @@ public final class TeamViews {
                 .setTeamId(live.getTeamId())
                 .setLeaderId(leader)
                 .setCapacity(TeamLimits.CAPACITY)
-                .setZoneId(live.getZoneId())
+                .setZoneId(zones.resolveFinalZone(live.getZoneId()))
                 .setVersion(version)
                 .setMembershipEpoch(epoch)
                 .setMatchState(TeamRules.matchLockActive(live, nowMs)
@@ -100,7 +100,7 @@ public final class TeamViews {
             if (m.getRankedRuleVersion() > ruleVersion) {
                 ruleVersion = m.getRankedRuleVersion();
             }
-            view.addMembers(memberView(m, leader, dc));
+            view.addMembers(memberView(m, leader, dc, zones));
         }
         if (ruleVersion > 0) {
             view.setRankedRuleVersion(ruleVersion);
@@ -113,7 +113,7 @@ public final class TeamViews {
         apps.sort(APPLICATION_ORDER);
         for (TeamApplicationRecord a : apps) {
             view.addApplications(TeamApplicationView.newBuilder()
-                    .setPlayer(memberView(a.getPlayerId(), a.getZoneId(), 0, leader, dc))
+                    .setPlayer(memberView(a.getPlayerId(), zones.resolveFinalZone(a.getZoneId()), 0, leader, dc))
                     .setAppliedAtMs(a.getAppliedAtMs())
                     .setExpireAtMs(a.getExpireAtMs()));
         }
@@ -121,15 +121,16 @@ public final class TeamViews {
         invites.sort(INVITE_ORDER);
         for (TeamInviteRecord inv : invites) {
             view.addPendingInvites(TeamOutgoingInviteView.newBuilder()
-                    .setInvitee(memberView(inv.getInviteeId(), inv.getZoneId(), 0, leader, dc))
+                    .setInvitee(memberView(inv.getInviteeId(), zones.resolveFinalZone(inv.getZoneId()), 0, leader, dc))
                     .setExpireAtMs(inv.getExpireAtMs()));
         }
         return view.build();
     }
 
     /** 成员展示视图（带排位预设确认快照）。 */
-    public static TeamMemberView memberView(TeamMemberRecord m, long leader, Map<Long, MemberDisplay> dc) {
-        TeamMemberView base = memberView(m.getPlayerId(), m.getZoneId(), m.getJoinSeq(), leader, dc);
+    private static TeamMemberView memberView(TeamMemberRecord m, long leader, Map<Long, MemberDisplay> dc,
+                                             MergedZoneResolver zones) {
+        TeamMemberView base = memberView(m.getPlayerId(), zones.resolveFinalZone(m.getZoneId()), m.getJoinSeq(), leader, dc);
         if (m.getRankedCharacterPresetId() == 0 && m.getRankedPetPresetId() == 0
                 && m.getRankedRuleVersion() == 0 && !m.getRankedPresetConfirmed()) {
             return base;
@@ -144,7 +145,7 @@ public final class TeamViews {
 
     /**
      * 一名玩家的展示视图（view.go:94-111）：昵称、等级、职业、外观、性别、在线、战斗中取自展示缓存（缺失为零值）；
-     * is_leader = pid == leader；zone_id 与 join_seq 由调用方传入。
+     * is_leader = pid == leader；zone_id（最终区）与 join_seq 由调用方传入。
      */
     public static TeamMemberView memberView(long playerId, int zone, int joinSeq, long leader, Map<Long, MemberDisplay> dc) {
         MemberDisplay d = dc == null ? null : dc.get(playerId);
@@ -172,7 +173,7 @@ public final class TeamViews {
      * 邀请人可能已离队：zone / join_seq 取不到时为 0。
      */
     public static TeamIncomingInviteView incomingInviteView(TeamRecord rec, long invitee, long nowMs,
-                                                            Map<Long, MemberDisplay> dc) {
+                                                            Map<Long, MemberDisplay> dc, MergedZoneResolver zones) {
         if (rec == null) {
             return null;
         }
@@ -183,14 +184,14 @@ public final class TeamViews {
         }
         long leader = live.getLeaderId();
         TeamMemberRecord inviter = TeamRules.findMember(live, inv.getInviterId());
-        int inviterZone = inviter == null ? 0 : inviter.getZoneId();
+        int inviterZone = inviter == null ? 0 : zones.resolveFinalZone(inviter.getZoneId());
         int inviterSeq = inviter == null ? 0 : inviter.getJoinSeq();
         return TeamIncomingInviteView.newBuilder()
                 .setTeamId(live.getTeamId())
                 .setInviter(memberView(inv.getInviterId(), inviterZone, inviterSeq, leader, dc))
                 .setLeaderId(leader)
                 .setMemberCount(live.getMembersCount())
-                .setZoneId(live.getZoneId())
+                .setZoneId(zones.resolveFinalZone(live.getZoneId()))
                 .setExpireAtMs(inv.getExpireAtMs())
                 .build();
     }
@@ -231,7 +232,7 @@ public final class TeamViews {
     // ================================================================ 三个同源入口
 
     /**
-     * S_READ 快照能否为 {@code snap.playerId} 构建同源视图（view.go:150-157）：调用者无队（索引 tid=0 或缺失），
+     * 一次快照读能否为 {@code snap.playerId} 构建同源视图（view.go:150-157）：调用者无队（索引 tid=0 或缺失），
      * 或调用者索引正指向这次读到的、存在的记录。
      */
     public static boolean snapshotViewable(Snapshot snap) {
@@ -241,15 +242,15 @@ public final class TeamViews {
         return snap.playerTeamId() == 0 || (snap.playerTeamId() == snap.teamId() && snap.record() != null);
     }
 
-    /** 由一次 S_READ 构建调用者视图；不可同源构建时为空（view.go:159-168）。 */
-    public static Optional<TeamView> viewFromSnapshot(Snapshot snap, Map<Long, MemberDisplay> dc) {
+    /** 由一次快照读构建调用者视图；不可同源构建时为空（view.go:159-168）。 */
+    public static Optional<TeamView> viewFromSnapshot(Snapshot snap, Map<Long, MemberDisplay> dc, MergedZoneResolver zones) {
         if (!snapshotViewable(snap)) {
             return Optional.empty();
         }
         if (snap.playerTeamId() == 0) {
             return Optional.of(emptyTeamView(snap.playerEpoch(), snap.nowMs()));
         }
-        return Optional.of(teamViewFor(snap.playerId(), snap.record(), snap.version(), snap.playerEpoch(), snap.nowMs(), dc));
+        return Optional.of(teamViewFor(snap.playerId(), snap.record(), snap.version(), snap.playerEpoch(), snap.nowMs(), dc, zones));
     }
 
     /** 提交结果能否为 pid 构建同源视图（view.go:170-180）：pid 在 J/K/L 里，且提交后 tid 为 0 或本队（且记录未删）。 */
@@ -265,10 +266,11 @@ public final class TeamViews {
     }
 
     /**
-     * 由 S_COMMIT 返回的 (tid, epoch) 为 pid 构建视图（view.go:182-193）；不可同源构建时为空
-     * （例如修复提交里被移出、索引已指向别队的成员）。移出者拿到的是 epoch 为提交后新值的空视图。
+     * 由提交后的 (tid, epoch) 为 pid 构建视图（view.go:182-193）；不可同源构建时为空。
+     * 移出者拿到的是 epoch 为提交后新值的空视图。
      */
-    public static Optional<TeamView> viewFromCommit(CommitResult c, long pid, Map<Long, MemberDisplay> dc) {
+    public static Optional<TeamView> viewFromCommit(CommitResult c, long pid, Map<Long, MemberDisplay> dc,
+                                                    MergedZoneResolver zones) {
         if (!commitViewable(c, pid)) {
             return Optional.empty();
         }
@@ -276,11 +278,12 @@ public final class TeamViews {
         if (idx.teamId() == 0) {
             return Optional.of(emptyTeamView(idx.epoch(), c.nowMs()));
         }
-        return Optional.of(teamViewFor(pid, c.decision().record(), c.version(), idx.epoch(), c.nowMs(), dc));
+        return Optional.of(teamViewFor(pid, c.decision().record(), c.version(), idx.epoch(), c.nowMs(), dc, zones));
     }
 
-    /** 由 S_READ_MEMBERS 为成员 pid 构建视图；只给索引 tid == 本队的成员（view.go:195-205）。 */
-    public static Optional<TeamView> viewFromMembers(MembersSnapshot m, long pid, Map<Long, MemberDisplay> dc) {
+    /** 由一次读成员为成员 pid 构建视图；只给索引 tid == 本队的成员（view.go:195-205）。 */
+    public static Optional<TeamView> viewFromMembers(MembersSnapshot m, long pid, Map<Long, MemberDisplay> dc,
+                                                     MergedZoneResolver zones) {
         if (m == null || m.record() == null) {
             return Optional.empty();
         }
@@ -288,7 +291,7 @@ public final class TeamViews {
         if (idx == null || idx.teamId() != m.teamId()) {
             return Optional.empty();
         }
-        return Optional.of(teamViewFor(pid, m.record(), m.version(), idx.epoch(), m.nowMs(), dc));
+        return Optional.of(teamViewFor(pid, m.record(), m.version(), idx.epoch(), m.nowMs(), dc, zones));
     }
 
     /** 空展示缓存（不需要加载时用）。 */

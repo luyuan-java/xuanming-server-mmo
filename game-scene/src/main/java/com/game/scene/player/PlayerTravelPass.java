@@ -4,7 +4,6 @@ import com.game.player.store.state.PlayerTravelPassState;
 import com.game.player.store.state.TravelPassSeasonProgressState;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -20,9 +19,17 @@ import java.util.TreeSet;
 public final class PlayerTravelPass {
 
     public static final int MAX_SEASONS = 64;
-    public static final int MAX_TIERS_PER_SEASON = 64;
-    public static final int MAX_COSMETICS_PER_SEASON = 64;
-    public static final int MAX_BONUS_COSMETICS = 64;
+    /**
+     * 档位序号 1..32，领取掩码只用低 32 位。纪念键只随某个「档位 × 轨道」领取位的首次置位而记，一位最多记一个，
+     * 所以每期键数不超过 2 × 32：策划怎么改已发布档位的键都挤不满，领奖不会因为键满而失败。
+     */
+    public static final int MAX_TIERS_PER_SEASON = 32;
+    public static final int MAX_COSMETICS_PER_SEASON = 2 * MAX_TIERS_PER_SEASON;
+    /**
+     * 挂机卡套餐 id 1..64（{@code AfkPassRule}，id 永不删除复用）。每个套餐对一个玩家只送一次附赠框，附赠键只随某一位的首次置位
+     * 而多一个，所以键数也不超过 64：策划换框、玩家连买多少年都挤不满，不会拦住买卡。
+     */
+    public static final int MAX_BONUS_FRAME_PLAN_ID = 64;
     public static final int MAX_COSMETIC_KEY_LENGTH = 64;
 
     public static final int COSMETIC_SLOT_FRAME = 1;
@@ -36,7 +43,6 @@ public final class PlayerTravelPass {
         private long freeClaimedMask;
         private long premiumClaimedMask;
         private final List<String> unlockedCosmeticKeys = new ArrayList<>();
-        private long lastUpdatedAtMs;
         private UnknownFieldSet unknownFields = UnknownFieldSet.getDefaultInstance();
 
         SeasonProgress(int passId) {
@@ -51,7 +57,6 @@ public final class PlayerTravelPass {
             this.freeClaimedMask = s.getFreeClaimedMask();
             this.premiumClaimedMask = s.getPremiumClaimedMask();
             this.unlockedCosmeticKeys.addAll(s.getUnlockedCosmeticKeysList());
-            this.lastUpdatedAtMs = s.getLastUpdatedAtMs();
             this.unknownFields = s.getUnknownFields();
         }
 
@@ -63,7 +68,6 @@ public final class PlayerTravelPass {
             out.freeClaimedMask = freeClaimedMask;
             out.premiumClaimedMask = premiumClaimedMask;
             out.unlockedCosmeticKeys.addAll(unlockedCosmeticKeys);
-            out.lastUpdatedAtMs = lastUpdatedAtMs;
             out.unknownFields = unknownFields;
             return out;
         }
@@ -112,10 +116,6 @@ public final class PlayerTravelPass {
             this.premiumClaimedMask = premiumClaimedMask;
         }
 
-        public List<String> unlockedCosmeticKeys() {
-            return Collections.unmodifiableList(unlockedCosmeticKeys);
-        }
-
         public boolean addCosmeticKey(String key) {
             if (key == null || key.isEmpty()) {
                 return true;
@@ -130,14 +130,6 @@ public final class PlayerTravelPass {
             return true;
         }
 
-        public long lastUpdatedAtMs() {
-            return lastUpdatedAtMs;
-        }
-
-        public void setLastUpdatedAtMs(long lastUpdatedAtMs) {
-            this.lastUpdatedAtMs = lastUpdatedAtMs;
-        }
-
         TravelPassSeasonProgressState toState() {
             return TravelPassSeasonProgressState.newBuilder()
                     .setPassId(passId)
@@ -147,7 +139,6 @@ public final class PlayerTravelPass {
                     .setFreeClaimedMask(freeClaimedMask)
                     .setPremiumClaimedMask(premiumClaimedMask)
                     .addAllUnlockedCosmeticKeys(unlockedCosmeticKeys)
-                    .setLastUpdatedAtMs(lastUpdatedAtMs)
                     .setUnknownFields(unknownFields)
                     .build();
         }
@@ -159,6 +150,7 @@ public final class PlayerTravelPass {
     private long passRevision;
     private int activePassId;
     private final List<String> bonusCosmeticKeys = new ArrayList<>();
+    private long bonusFrameGrantedPlanMask;
     private boolean valid = true;
     private PlayerTravelPassState rawInvalidState;
     private UnknownFieldSet unknownFields = UnknownFieldSet.getDefaultInstance();
@@ -203,8 +195,11 @@ public final class PlayerTravelPass {
         out.equippedTitleKey = state.getEquippedTitleKey();
         out.passRevision = state.getPassRevision();
         out.activePassId = state.getActivePassId();
+        out.bonusFrameGrantedPlanMask = state.getBonusFrameGrantedPlanMask();
         out.unknownFields = state.getUnknownFields();
-        if (state.getSeasonsCount() > MAX_SEASONS || state.getBonusCosmeticKeysCount() > MAX_BONUS_COSMETICS) {
+        // 附赠键只随套餐位的首次置位而多一个（grantBonusFrame），键比置位多就是坏存档；置位最多 64 个，容量也由此封顶
+        if (state.getSeasonsCount() > MAX_SEASONS
+                || state.getBonusCosmeticKeysCount() > Long.bitCount(out.bonusFrameGrantedPlanMask)) {
             out.valid = false;
             out.rawInvalidState = state;
             return out;
@@ -258,6 +253,7 @@ public final class PlayerTravelPass {
         out.passRevision = passRevision;
         out.activePassId = activePassId;
         out.bonusCosmeticKeys.addAll(bonusCosmeticKeys);
+        out.bonusFrameGrantedPlanMask = bonusFrameGrantedPlanMask;
         out.valid = valid;
         out.rawInvalidState = rawInvalidState;
         out.unknownFields = unknownFields;
@@ -275,6 +271,7 @@ public final class PlayerTravelPass {
         this.activePassId = candidate.activePassId;
         this.bonusCosmeticKeys.clear();
         this.bonusCosmeticKeys.addAll(candidate.bonusCosmeticKeys);
+        this.bonusFrameGrantedPlanMask = candidate.bonusFrameGrantedPlanMask;
         this.valid = candidate.valid;
         this.rawInvalidState = candidate.rawInvalidState;
         this.unknownFields = candidate.unknownFields;
@@ -285,7 +282,7 @@ public final class PlayerTravelPass {
     }
 
     public boolean isPristine() {
-        return valid && seasons.isEmpty() && bonusCosmeticKeys.isEmpty() && activePassId == 0
+        return valid && seasons.isEmpty() && bonusFrameGrantedPlanMask == 0L && activePassId == 0
                 && equippedFrameKey.isEmpty() && equippedTitleKey.isEmpty()
                 && passRevision == 0L && unknownFields.asMap().isEmpty();
     }
@@ -298,20 +295,28 @@ public final class PlayerTravelPass {
         this.activePassId = activePassId;
     }
 
-    public boolean addBonusCosmeticKey(String key) {
+    /**
+     * 开卡附赠框：每个套餐对一个玩家只结算一次（送了，或玩家本来就有这个键），结算即置位并递增手记版本；之后再开这个套餐不再送，
+     * 策划给套餐换了框也一样——想让老玩家也拿到新框就开新的套餐 id。
+     *
+     * @return false = 记不进去、什么都没改：键非法、套餐 id 越界，或存档已坏
+     */
+    public boolean grantBonusFrame(int planId, String key) {
         if (key == null || key.isEmpty()) {
             return true;
         }
-        if (!isValidCosmeticKey(key)) {
+        if (!valid || planId <= 0 || planId > MAX_BONUS_FRAME_PLAN_ID || !isValidCosmeticKey(key)) {
             return false;
         }
-        if (bonusCosmeticKeys.contains(key)) {
+        long planBit = 1L << (planId - 1);
+        if ((bonusFrameGrantedPlanMask & planBit) != 0L) {
             return true;
         }
-        if (bonusCosmeticKeys.size() >= MAX_BONUS_COSMETICS) {
-            return false;
+        if (!bonusCosmeticKeys.contains(key)) {
+            bonusCosmeticKeys.add(key); // 不会超过 64 个：键数 ≤ 置位数，而这一位此刻还没置上
         }
-        bonusCosmeticKeys.add(key);
+        bonusFrameGrantedPlanMask |= planBit;
+        bumpRevision();
         return true;
     }
 
@@ -345,10 +350,6 @@ public final class PlayerTravelPass {
 
     public SeasonProgress season(int passId) {
         return seasons.get(passId);
-    }
-
-    public List<SeasonProgress> seasons() {
-        return List.copyOf(seasons.values());
     }
 
     public SeasonProgress findOrAddSeason(int passId) {
@@ -397,6 +398,7 @@ public final class PlayerTravelPass {
                 .setPassRevision(passRevision)
                 .setActivePassId(activePassId)
                 .addAllBonusCosmeticKeys(bonusCosmeticKeys)
+                .setBonusFrameGrantedPlanMask(bonusFrameGrantedPlanMask)
                 .setUnknownFields(unknownFields);
         for (SeasonProgress s : seasons.values()) {
             b.addSeasons(s.toState());

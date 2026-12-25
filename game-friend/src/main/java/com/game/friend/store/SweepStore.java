@@ -1,5 +1,6 @@
 package com.game.friend.store;
 
+import com.game.common.workshard.WorkShard;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -18,8 +19,9 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>候选普通读、读完先关结果集，再<b>逐行、自动提交、按完整主键</b>删，WHERE 里重复条件作提交点复核——不许改成批量
  *       {@code DELETE ... LIMIT}：批量删按二级索引序锁多行，与写路径的「先主键」反序会成 1213；容量行回收任一时刻至多持一把守卫锁；</li>
- *   <li>终态必须写 {@code status IN (2,3)} 而不是 {@code <> 1}：这样 {@code updated_ms} 才是 {@code (status, updated_ms)} 索引的区间上界；
+ *   <li>终态必须写 {@code status IN (2,3)} 而不是 {@code <> 1}：这样 {@code updated_ms} 才是 {@code (work_shard, status, updated_ms)} 索引的区间上界；
  *       status = 0 的行永不清；pending 永不清；</li>
+ *   <li>终态申请的每一条候选读都列出片号（{@code work_shard IN (…)}，全部片都归本副本时也列全）：少了索引首列的等值，整条索引用不上；</li>
  *   <li>截止点非正（进程时钟不对）绝不传给 SQL：负值与无符号列比较会匹配所有行——delete 模式下等于清空整表；</li>
  *   <li>delete 模式的保险：存在 updated_ms = 0 的终态行（某条写路径漏写 updated_ms）时只数不删；</li>
  *   <li>出错时带着<b>已删行数</b>返回（前面各行已各自提交）。</li>
@@ -35,12 +37,11 @@ public final class SweepStore {
     public static final int MAX_RETENTION_DAYS = 36500;
     static final long MILLIS_PER_DAY = 86_400_000L;
 
-    static final String COUNT_TERMINAL = "SELECT COUNT(*) FROM (SELECT 1 FROM friend_request WHERE status IN (?, ?)"
-            + " AND updated_ms < ? LIMIT ?) AS bounded";
-    static final String COUNT_TERMINAL_MISSING_UPDATED = "SELECT COUNT(*) FROM (SELECT 1 FROM friend_request"
-            + " WHERE status IN (?, ?) AND updated_ms = 0 LIMIT ?) AS bounded";
-    static final String LIST_TERMINAL = "SELECT from_player_id, to_player_id FROM friend_request WHERE status IN (?, ?)"
-            + " AND updated_ms < ? LIMIT ?";
+    /** friend_request 里存着片号的列（= from_player_id % 64，插入时写）。 */
+    public static final String REQUEST_SHARD_COLUMN = "work_shard";
+    /** 不按片分工时用：本副本数和删全部片；也给「有没有漏写 updated_ms」那道看整张表的保险用。 */
+    public static final WorkShard.SqlFilter EVERY_REQUEST_SHARD = WorkShard.allShardsColumnFilter(REQUEST_SHARD_COLUMN);
+
     static final String DELETE_TERMINAL = "DELETE FROM friend_request WHERE from_player_id = ? AND to_player_id = ?"
             + " AND status IN (?, ?) AND updated_ms < ?";
     static final String LIST_IDLE_CAPACITY = "SELECT player_id FROM friend_capacity WHERE friend_count = 0 AND created_ms < ?"
@@ -81,31 +82,22 @@ public final class SweepStore {
         return cutoff;
     }
 
-    /** 终态好友申请（mode 不是 delete 时只数不删）。{@code keepGoing} 在逐行删之间检查（单轮预算）。 */
-    public Result sweepTerminalRequests(String mode, int retentionDays, int batchLimit, long nowMs, BooleanSupplier keepGoing) {
-        return sweepTerminalRequests(mode, retentionDays, batchLimit, nowMs, keepGoing,
-                com.game.common.workshard.WorkShard.SqlFilter.ALL);
-    }
-
-    /** 按 64 片 HRW 分片清理终态好友申请（分片条件 {@code MOD(to_player_id,64) IN(...)} 放在 LIMIT 之前，提交点仍逐行复核条件）。 */
+    /**
+     * 按 64 片 HRW 分片清理终态好友申请（分片条件放在 LIMIT 之前，提交点仍逐行复核条件）；mode 不是 delete 时只数不删。
+     *
+     * @param keepGoing 逐行删之间检查（单轮预算）
+     * @param filter    {@link #REQUEST_SHARD_COLUMN} 的片号列条件（{@link WorkShard#shardColumnFilter}）
+     */
     public Result sweepTerminalRequests(String mode, int retentionDays, int batchLimit, long nowMs, BooleanSupplier keepGoing,
-                                        com.game.common.workshard.WorkShard.SqlFilter filter) {
+                                        WorkShard.SqlFilter filter) {
         long cutoff = cutoffMs(retentionDays, batchLimit, nowMs);
-        if (cutoff < 0 || (filter != null && filter.isNone())) {
+        if (cutoff < 0 || filter.isNone()) {
             return Result.ok(0, 0);
         }
-        boolean sharded = filter != null && !filter.isAll();
-        String countSql = sharded
-                ? "SELECT COUNT(*) FROM (SELECT 1 FROM friend_request WHERE status IN (?, ?) AND " + filter.sql()
-                        + " AND updated_ms < ? LIMIT ?) AS bounded"
-                : COUNT_TERMINAL;
-        String listSql = sharded
-                ? "SELECT from_player_id, to_player_id FROM friend_request WHERE status IN (?, ?) AND " + filter.sql()
-                        + " AND updated_ms < ? LIMIT ?"
-                : LIST_TERMINAL;
         long pending;
         try {
-            pending = count(countSql, buildArgs(sharded ? filter.args() : List.of(),
+            pending = count("SELECT COUNT(*) FROM (SELECT 1 FROM friend_request WHERE " + filter.sql()
+                    + " AND status IN (?, ?) AND updated_ms < ? LIMIT ?) AS bounded", filter.argsThen(
                     JdbcFriendStore.STATUS_ACCEPTED, JdbcFriendStore.STATUS_REJECTED, cutoff, batchLimit));
         } catch (SQLException e) {
             return new Result(0, 0, e);
@@ -114,8 +106,9 @@ public final class SweepStore {
             return Result.ok(pending, 0);
         }
         try {
-            long missing = count(COUNT_TERMINAL_MISSING_UPDATED, JdbcFriendStore.STATUS_ACCEPTED,
-                    JdbcFriendStore.STATUS_REJECTED, batchLimit);
+            long missing = count("SELECT COUNT(*) FROM (SELECT 1 FROM friend_request WHERE " + EVERY_REQUEST_SHARD.sql()
+                    + " AND status IN (?, ?) AND updated_ms = 0 LIMIT ?) AS bounded", EVERY_REQUEST_SHARD.argsThen(
+                    JdbcFriendStore.STATUS_ACCEPTED, JdbcFriendStore.STATUS_REJECTED, batchLimit));
             if (missing > 0) {
                 log.error("[friend] sweep(delete) 拒绝删除：发现 {} 行终态好友申请的 updated_ms=0，说明有写路径没写 updated_ms"
                         + " 或旧数据搬迁时漏了这一列。修好写入方之前继续按观察模式运行；存量修法：UPDATE friend_request"
@@ -127,7 +120,8 @@ public final class SweepStore {
         }
         List<long[]> candidates = new ArrayList<>();
         try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = prepare(c, listSql, buildArgs(sharded ? filter.args() : List.of(),
+             PreparedStatement ps = prepare(c, "SELECT from_player_id, to_player_id FROM friend_request WHERE " + filter.sql()
+                     + " AND status IN (?, ?) AND updated_ms < ? LIMIT ?", filter.argsThen(
                      JdbcFriendStore.STATUS_ACCEPTED, JdbcFriendStore.STATUS_REJECTED, cutoff, batchLimit));
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
@@ -145,6 +139,7 @@ public final class SweepStore {
                 deleted += update(DELETE_TERMINAL, JdbcFriendStore.uid(key[0]), JdbcFriendStore.uid(key[1]),
                         JdbcFriendStore.STATUS_ACCEPTED, JdbcFriendStore.STATUS_REJECTED, cutoff);
             } catch (SQLException e) {
+                JdbcFriendStore.countRolledBack(e);
                 return new Result(pending, deleted, e);
             }
         }
@@ -196,25 +191,11 @@ public final class SweepStore {
             try {
                 deleted += update(DELETE_IDLE_CAPACITY, JdbcFriendStore.uid(id), cutoff);
             } catch (SQLException e) {
+                JdbcFriendStore.countRolledBack(e);
                 return new Result(idle, deleted, e);
             }
         }
         return Result.ok(idle, deleted);
-    }
-
-    private static Object[] buildArgs(List<Object> shardArgs, int status1, int status2, long cutoff, int batchLimit) {
-        List<Object> args = new ArrayList<>(shardArgs.size() + 4);
-        args.add(status1);
-        args.add(status2);
-        args.addAll(shardArgs);
-        args.add(cutoff);
-        args.add(batchLimit);
-        return args.toArray();
-    }
-
-    /** 直调用：按主键删一行容量行（提交点复核由 WHERE 保证；测试钉住）。 */
-    long deleteIdleCapacityRow(long playerId, long cutoff) throws SQLException {
-        return update(DELETE_IDLE_CAPACITY, JdbcFriendStore.uid(playerId), cutoff);
     }
 
     private long count(String sql, Object... args) throws SQLException {

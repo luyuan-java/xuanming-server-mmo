@@ -10,11 +10,13 @@ import static org.mockito.Mockito.when;
 
 import com.game.common.deadline.Deadline;
 import com.game.common.deadline.Deadline.DependencyException;
+import com.game.common.zone.MergedZoneResolver;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /** 资料读取受请求预算约束：取连接最多等剩余时长、等完没预算就不发语句，语句带毫秒级 MAX_EXECUTION_TIME。连接是替身。 */
@@ -41,6 +43,20 @@ class PlayerProfilesTest {
         assertThat(sqls).singleElement().satisfies(sql -> assertThat(sql).matches("SELECT /\\*\\+ MAX_EXECUTION_TIME\\(\\d+\\) \\*/ .*"));
         verify(ps).setQueryTimeout(1);
         verify(c).close();
+    }
+
+    @Test
+    void 归属区经构造时给的换算再出去() throws Exception {
+        Connection c = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        ResultSet rs = mock(ResultSet.class);
+        when(c.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getObject(1)).thenReturn(1L);
+        when(rs.getLong(7)).thenReturn(5L);
+        PlayerProfiles profiles = new PlayerProfiles(maxWait -> c, 3, MergedZoneResolver.of(Map.of(5, 6))::resolveFinalZone);
+        assertThat(profiles.loadStrict(List.of(1L), Deadline.after(800)).get(1L).zoneId()).isEqualTo(6);
     }
 
     @Test

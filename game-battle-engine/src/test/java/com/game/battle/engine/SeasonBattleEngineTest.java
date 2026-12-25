@@ -218,6 +218,34 @@ class SeasonBattleEngineTest {
         assertThat(overloadShield).isGreaterThan(baseShield);
     }
 
+    /** 守主灵契、合纵星阵这类开场就给的护盾，和出手放的一样吃周词缀与木灵脉：两样都得在单位入场前定好。 */
+    @Test
+    void 开场绝学的护盾也吃护盾过载与木灵脉() {
+        var data = standard();
+        data.addSkill(15997).setBattleModel(1).setAbilityKind(4).setCasterMask(1).setTargetTeam(2)
+                .setMaxTargets(1).setUnlockLevel(1).setMaxRank(10).addInitEffect(159970);
+        data.addBuff(159970).setBattleOp(BattleEffect.SHIELD).setDurationRounds(3).setMaxLayer(1)
+                .setRefreshPolicy(2).setFlatValue(1000.0);
+        java.util.function.ToLongBiFunction<Integer, com.game.proto.TournamentLeylineElement> openingShield =
+                (affixId, leyline) -> {
+                    var r = request(3, 23);
+                    addPlayer(r, PLAYER_A, 0, 10_000, 10_000, 0, 0, 0, 100)
+                            .putSkillRanks(15997, 1).setSeasonWeeklyAffixId(affixId);
+                    addPlayer(r, PLAYER_B, 1, 10_000, 10_000, 0, 0, 0, 10).setSeasonWeeklyAffixId(affixId);
+                    r.getTournamentContextBuilder().setMatchId(101L).setLeylineElement(leyline);
+                    return stateActor(TestBattles.start(r, data).buildStateSnapshot(), PLAYER_A).getBuffsList().stream()
+                            .filter(b -> b.getBuffTableId() == 159970)
+                            .mapToLong(com.game.proto.BattleBuffEntry::getRemainingCapacity).sum();
+                };
+        var noLeyline = com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_UNSPECIFIED;
+        long base = openingShield.applyAsLong(SeasonRules.WEEKLY_AFFIX_NONE, noLeyline);
+        assertThat(base).isPositive();
+        assertThat(openingShield.applyAsLong(SeasonRules.WEEKLY_AFFIX_SHIELD_OVERLOAD, noLeyline))
+                .isEqualTo(base * 115 / 100);
+        assertThat(openingShield.applyAsLong(SeasonRules.WEEKLY_AFFIX_NONE,
+                com.game.proto.TournamentLeylineElement.TOURNAMENT_LEYLINE_WOOD)).isEqualTo(base * 110 / 100);
+    }
+
     @Test
     void 第一赛季四组技印共鸣与战后赛季印功劳摘要双服同口径() {
         var data = standard();

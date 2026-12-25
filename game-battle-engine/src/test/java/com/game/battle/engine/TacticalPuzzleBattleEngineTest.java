@@ -1,6 +1,7 @@
 package com.game.battle.engine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -9,6 +10,7 @@ import com.game.proto.BaseAttributesComp;
 import com.game.proto.BattleAction;
 import com.game.proto.BattleActorState;
 import com.game.proto.BattleBuffEntry;
+import com.game.proto.BattlePetSnapshot;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.BattleStateS2C;
@@ -90,7 +92,7 @@ class TacticalPuzzleBattleEngineTest {
                 .setBattleId(95001L)
                 .setMatchMode(BattleConstants.MATCH_MODE_PVE_SOLO)
                 .setBattleConfigId(TacticalPuzzleRules.WORKSHOP_DUNGEON_ID)
-                .setSeed(TacticalPuzzleRules.deterministicSeed(88001L, 2))
+                .setSeed(0x76AE0DEA5490C18CL) // match 按 (残局 88001, 修订 2) 派生的种子
                 .setRankedContext(RankedMatchContext.newBuilder().setUseFreePreset(true).setTeamSize(1).build())
                 .addPlayers(BattlePlayerSnapshot.newBuilder()
                         .setPlayerId(HERO_A)
@@ -102,6 +104,7 @@ class TacticalPuzzleBattleEngineTest {
                         .setPhysicalAttack(100)
                         .setBaseAttributes(BaseAttributesComp.newBuilder()
                                 .setHealth(2000).setMana(1000).setSpeed(200).build())
+                        .putSkillRanks(10039, 1) // scene 按预设填的技能，禁招只能从里面选
                         .build())
                 .setTacticalPuzzleContext(TacticalPuzzleBattleContext.newBuilder()
                         .setPuzzleId(88001L)
@@ -187,6 +190,38 @@ class TacticalPuzzleBattleEngineTest {
                         .setSpec(req.getTacticalPuzzleContext().getSpec().toBuilder().setBannedSkillId(10020)))
                 .build();
         assertInstanceOf(BattleStart.Rejected.class, TurnBattleEngine.start(badBan, data));
+    }
+
+    /** 玩家自己装备的阵法会跟着预设快照进来，题面的阵法要整个换掉它，连同实战效果（看地载阵 4% 的开局护盾）。 */
+    @Test
+    void 题面的阵法换掉玩家自己的() {
+        assertPuzzleFormation(2, 3, 0L);
+        assertPuzzleFormation(3, 2, 80L);
+        assertPuzzleFormation(2, 0, 0L);
+    }
+
+    private static void assertPuzzleFormation(int ownFormationId, int puzzleFormationId, long openingShield) {
+        CreateBattleRequest.Builder request = validRequest().toBuilder();
+        request.getPlayersBuilder(0).setFormationId(ownFormationId);
+        request.getTacticalPuzzleContextBuilder().getSpecBuilder().setFormationId(puzzleFormationId);
+        TurnBattleEngine engine = assertInstanceOf(BattleStart.Started.class,
+                TurnBattleEngine.start(request.build(), buildData())).engine();
+        assertEquals(puzzleFormationId, engine.buildStateSnapshot().getTeamAFormationId());
+        assertEquals(openingShield, engine.tournamentEarthShieldOf(HERO_A));
+    }
+
+    @Test
+    void 禁招只看破局者与其灵宠快照里实有的技能() {
+        CreateBattleRequest req = validRequest();
+        BattlePlayerSnapshot solver = req.getPlayers(0);
+        TacticalPuzzleBattleContext.Builder ctx = req.getTacticalPuzzleContext().toBuilder();
+
+        ctx.getSpecBuilder().setBannedSkillId(10018);
+        assertFalse(TacticalPuzzleRules.isValidContext(ctx.build(), solver));
+        assertTrue(TacticalPuzzleRules.isValidContext(ctx.build(), solver.toBuilder()
+                .addPets(BattlePetSnapshot.newBuilder().putSkillRanks(10018, 1)).build()));
+        ctx.getSpecBuilder().setBannedSkillId(0);
+        assertTrue(TacticalPuzzleRules.isValidContext(ctx.build(), solver.toBuilder().clearSkillRanks().build()));
     }
 
     private static boolean hasBuff(List<BattleBuffEntry> buffs, int tableId, long expectedShield) {

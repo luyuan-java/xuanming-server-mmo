@@ -81,7 +81,7 @@ public final class PersistedLedgerReader {
         };
     }
 
-    private static Outcome classify(PersistedAssetLedger ledger, AssetOp op) {
+    static Outcome classify(PersistedAssetLedger ledger, AssetOp op) {
         if (ledger.invalidReason() != null) {
             return new Unreadable("已落盘账本加载即判损坏: " + ledger.invalidReason());
         }

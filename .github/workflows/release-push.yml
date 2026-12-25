@@ -1,0 +1,98 @@
+# 把一次 Release 运行出好的镜像推到镜像仓库，记下摘要（docs/porting/ops-release-spec.md §5.10）。由负责人看过制品之后手动触发。
+#
+# 不重新构建：推的就是那次运行里跑过冒烟的镜像。可以重跑，已经推上去的跳过；同名 tag 内容不同就拒绝。
+# 不打 git tag、不部署。共同约定（runner、action 钉 SHA、失败转 annotation）见 ci.yml 文件头。
+name: Release push
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要推送的版本，例如 v1.2.3"
+        required: true
+        type: string
+      run_id:
+        description: "出这个版本的那次 Release 运行的编号（网址里 /runs/ 后面的数字）"
+        required: true
+        type: string
+
+permissions:
+  actions: read                            # 取另一次运行的制品
+  contents: read
+  packages: write                          # 全仓只有这个 workflow 能写镜像仓库
+
+concurrency:
+  group: release-push
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  RUN_ID: ${{ inputs.run_id }}
+
+jobs:
+  push:
+    name: 推送镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: 来源必须是一次成功的 Release 运行
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json workflowName,conclusion,headSha --jq '"\(.workflowName) \(.conclusion) \(.headSha)"') || run="not found"
+          if [[ ! "$run" =~ ^Release\ success\ [0-9a-f]{40}$ ]]; then
+            echo "::error title=run_id::run $RUN_ID is \"$run\", expected a successful Release run"
+            exit 1
+          fi
+          echo "commit=${run##* }" >> "$GITHUB_OUTPUT"
+      - name: 腾出磁盘空间
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          problem-matcher: false
+      - name: 注册问题匹配器
+        run: |
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/maven-problem-matcher.json"
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/game-ops-problem-matcher.json"
+      - name: 构建 game-ops
+        run: ./mvnw -B -ntp -DskipTests -pl game-ops -am package
+      - name: 取制品
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "java-release-$VERSION" --dir "$RUNNER_TEMP/release" \
+            || { echo "::error title=java-release-$VERSION::run $RUN_ID has no such artifact, or it has expired"; exit 1; }
+      - name: 核对并推送
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          java -jar game-ops/target/game-ops-*.jar release push --version "$VERSION" --dir "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/digests-$VERSION.json"
+      - name: 上传镜像摘要
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: java-digests-${{ inputs.version }}
+          path: |
+            ${{ runner.temp }}/digests-${{ inputs.version }}.json
+            ${{ runner.temp }}/release/release-manifest.json
+            ${{ runner.temp }}/release/RELEASE_NOTES.md
+          retention-days: 90
+          if-no-files-found: error
+      - name: 接下来做什么
+        run: |
+          {
+            echo "\`$VERSION\` 的镜像已在仓库里。下载制品 \`java-digests-$VERSION\`，把 \`digests-$VERSION.json\` 存到长期保管的地方：部署与回滚都要用它。"
+            echo
+            echo "部署步骤见 docs/ops/release-and-deploy.md。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 退出镜像仓库
+        if: ${{ always() }}
+        run: docker logout ghcr.io

@@ -3,17 +3,26 @@ package com.game.guild.asset;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.game.api.proto.AssetBundle;
+import com.game.api.proto.AssetOutcome;
 import com.game.common.deadline.Deadline;
 import com.game.common.time.GameDay;
+import com.game.common.workshard.WorkShard;
+import com.game.guild.asset.AssetOpMetrics.PendingClass;
+import com.game.guild.asset.GuildAssetStore.OpKey;
+import com.game.guild.asset.GuildAssetStore.PendingGroup;
 import com.game.guild.asset.JdbcGuildAssetStore.CounterCutoffs;
 import com.game.guild.rules.GuildLimits;
 import com.game.guild.store.BackgroundTx;
+import com.game.guild.store.GuildH2;
 import com.game.guild.store.JdbcEconomyStore;
 import com.game.guild.store.JdbcGuildStore;
+import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -22,6 +31,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 
@@ -53,17 +63,18 @@ class JdbcGuildAssetStoreUnitTest {
     void 终结与人工终结拒绝非终态_不碰库() {
         JdbcGuildAssetStore store = noDatabase();
         AssetOpResult applied = new AssetOpResult(com.game.api.proto.AssetOutcome.ASSET_OUTCOME_APPLIED, 0, true, false, false);
+        QuietWitness witness = new QuietWitness(0, 0, 0);
         for (AssetOpStatus status : new AssetOpStatus[] {AssetOpStatus.PENDING, null}) {
-            assertThatThrownBy(() -> store.finalizeOp(1, status, applied, NOW, DeliveryOrigin.LOOP, d()))
+            assertThatThrownBy(() -> store.finalizeOp(new OpKey(1, 2), status, applied, NOW, DeliveryOrigin.LOOP, d()))
                     .as("finalize %s", status).isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> store.resolveManually(new ManualResolution(1, status, "ops", "test"), NOW, d()))
+            assertThatThrownBy(() -> store.resolveManuallyIfQuiet(new ManualResolution(1, status, "ops", "test"), witness, NOW, d()))
                     .as("resolve %s", status).isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> store.resolveManually(new ManualResolution(1, AssetOpStatus.APPLIED, "", "r"), NOW, d()))
+        assertThatThrownBy(() -> store.resolveManuallyIfQuiet(new ManualResolution(1, AssetOpStatus.APPLIED, "", "r"), witness, NOW, d()))
                 .as("操作人必填").isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.resolveManually(new ManualResolution(1, AssetOpStatus.APPLIED, "o".repeat(65), "r"),
-                NOW, d())).as("审计列超长在写库之前拒绝").isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.claim(1, NOW, NOW + 10_000, NOW + 3_600_000, 0, d()))
+        assertThatThrownBy(() -> store.resolveManuallyIfQuiet(new ManualResolution(1, AssetOpStatus.APPLIED, "o".repeat(65), "r"),
+                witness, NOW, d())).as("审计列超长在写库之前拒绝").isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.claim(new OpKey(1, 2), NOW, NOW + 10_000, NOW + 3_600_000, 0, d()))
                 .as("令牌 0 = 没有租约").isInstanceOf(IllegalArgumentException.class);
         assertThat(store.listDue(NOW, 0, d())).isEmpty();
         assertThat(store.listStuck(NOW, 0, d())).isEmpty();
@@ -173,9 +184,9 @@ class JdbcGuildAssetStoreUnitTest {
     private static BackgroundTx emptyCleanupDatabase(List<String> calls) {
         var jdbc = org.mockito.Mockito.mock(com.game.guild.store.GuildJdbc.class, invocation -> {
             String sql = invocation.getArgument(0);
-            if (sql.equals(JdbcGuildAssetStore.LIST_CLEANUP_TERMINAL_OPS)) calls.add("terminal");
-            else if (sql.equals(JdbcGuildAssetStore.LIST_CLEANUP_CLIENT_REQUESTS)) calls.add("client_request");
-            else if (sql.equals(JdbcGuildAssetStore.LIST_CLEANUP_COUNTERS)) calls.add("counter");
+            if (sql.equals(unsharded(JdbcGuildAssetStore.LIST_CLEANUP_TERMINAL_OPS))) calls.add("terminal");
+            else if (sql.equals(unsharded(JdbcGuildAssetStore.LIST_CLEANUP_CLIENT_REQUESTS))) calls.add("client_request");
+            else if (sql.equals(unsharded(JdbcGuildAssetStore.LIST_CLEANUP_COUNTERS))) calls.add("counter");
             else throw new AssertionError("意外 SQL: " + sql);
             return List.of();
         });
@@ -185,28 +196,79 @@ class JdbcGuildAssetStoreUnitTest {
         });
     }
 
+    private static String unsharded(JdbcGuildAssetStore.ShardedRead read) {
+        return read.sql(WorkShard.SqlFilter.ALL, false);
+    }
+
     // ================================================================ 语句形状
+
+    /** 后台候选读只列自己负责的分区（分区号 = 片号），条件照写；没分区的库（MySQL）与独占全部片时读整张表。片号实参在最前。 */
+    @Test
+    void 后台候选读只读本副本负责的分区() {
+        WorkShard.SqlFilter owned = WorkShard.sqlFilter(key -> key.endsWith(":3") || key.endsWith(":17"), "guild_asset_op", "player_id");
+        assertThat(JdbcGuildAssetStore.LIST_DUE_FRESH.sql(owned, true)).isEqualTo(
+                "SELECT `op_id`, `player_id` FROM guild_asset_op PARTITION (p3,p17) WHERE MOD(player_id,64) IN(?,?)"
+                        + " AND `status` = ? AND `next_attempt_ms` <= ? AND `lease_until_ms` < ? AND `attempts` < ?"
+                        + " ORDER BY `next_attempt_ms` ASC, `op_id` ASC LIMIT ?");
+        assertThat(JdbcGuildAssetStore.LIST_DUE_FRESH.sql(owned, false)).contains("FROM guild_asset_op WHERE MOD(player_id,64) IN(?,?)");
+        assertThat(unsharded(JdbcGuildAssetStore.LIST_DUE_AGED)).contains("FROM guild_asset_op WHERE 1=1 AND `status` = ?");
+
+        List<Object[]> bound = new ArrayList<>();
+        var jdbc = org.mockito.Mockito.mock(com.game.guild.store.GuildJdbc.class, invocation -> {
+            bound.add(java.util.Arrays.copyOfRange(invocation.getArguments(), 2, invocation.getArguments().length));
+            return List.of(new OpKey(5, 3));
+        });
+        BackgroundTx tx = org.mockito.Mockito.mock(BackgroundTx.class,
+                invocation -> invocation.<BackgroundTx.Body<?>>getArgument(1).run(jdbc));
+        assertThat(new JdbcGuildAssetStore(tx, GuildAssetStore.Listener.NONE).listDue(NOW, 9, d(), owned))
+                .as("同一行两段都出现时只留一份").containsExactly(new OpKey(5, 3));
+        int pending = GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING_VALUE;
+        assertThat(bound).containsExactly(new Object[] {3, 17, pending, NOW, NOW, GuildLimits.ASSET_FRESH_ATTEMPT_LIMIT, 9},
+                new Object[] {3, 17, pending, NOW, NOW, GuildLimits.ASSET_FRESH_ATTEMPT_LIMIT, 8});
+    }
+
+    /** 只有 op_id 的入口先查它属于哪个玩家：查不到 = 没有这一行；查到两个玩家 = 发号出了重号，停下而不是挑一个改。 */
+    @Test
+    void 只凭op_id定位_两个玩家名下都有就停下() {
+        List<Long> owners = new ArrayList<>();
+        var jdbc = org.mockito.Mockito.mock(com.game.guild.store.GuildJdbc.class, invocation -> {
+            assertThat(invocation.<String>getArgument(0)).isEqualTo(JdbcGuildAssetStore.SELECT_OWNER);
+            return List.copyOf(owners);
+        });
+        BackgroundTx tx = org.mockito.Mockito.mock(BackgroundTx.class,
+                invocation -> invocation.<BackgroundTx.Body<?>>getArgument(1).run(jdbc));
+        JdbcGuildAssetStore store = new JdbcGuildAssetStore(tx, GuildAssetStore.Listener.NONE);
+        ManualResolution resolution = new ManualResolution(1, AssetOpStatus.ABORTED, "ops", "test");
+        QuietWitness witness = new QuietWitness(0, 0, 0);
+        assertThat(store.getOp(1, d())).isEmpty();
+        assertThat(store.resolveManuallyIfQuiet(resolution, witness, NOW, d())).isEqualTo(GuildAssetStore.FinalizeResult.NOT_FINALIZED);
+        owners.addAll(List.of(11L, 12L));
+        assertThatThrownBy(() -> store.getOp(1, d())).isInstanceOf(Deadline.DependencyException.class)
+                .hasMessageContaining("more than one player");
+        assertThatThrownBy(() -> store.resolveManuallyIfQuiet(resolution, witness, NOW, d()))
+                .isInstanceOf(Deadline.DependencyException.class);
+    }
 
     /** 回档检查语句的两种完整形状（TestListAppliedSinceStatementShape，asset_op_divergence_repo_test.go:75）。 */
     @Test
     void 回档检查语句形状_占位符与参数一一对应_不加锁() {
-        assertThat(JdbcGuildAssetStore.appliedOpsSql(1, false)).isEqualTo(
+        assertThat(JdbcGuildAssetStore.appliedOpsSql(1, 0)).isEqualTo(
                 "SELECT o.`op_id`, o.`player_id`, o.`guild_id`, o.`stream`, o.`kind`, o.`status`,"
                         + " o.`funds_delta`, o.`contribution_delta`, o.`updated_ms` FROM guild_asset_op o"
                         + " WHERE o.`status` IN (?, ?) AND o.`next_attempt_ms` > ? AND o.`player_id` IN (?)"
                         + " AND o.`op_id` > ? ORDER BY o.`op_id` ASC LIMIT ?");
-        assertThat(JdbcGuildAssetStore.appliedOpsSql(2, true)).isEqualTo(
+        assertThat(JdbcGuildAssetStore.appliedOpsSql(2, 3)).isEqualTo(
                 "SELECT o.`op_id`, o.`player_id`, o.`guild_id`, o.`stream`, o.`kind`, o.`status`,"
                         + " o.`funds_delta`, o.`contribution_delta`, o.`updated_ms` FROM guild_asset_op o"
                         + " LEFT JOIN guild g ON g.guild_id = o.`guild_id`"
                         + " WHERE o.`status` IN (?, ?) AND o.`next_attempt_ms` > ? AND o.`player_id` IN (?,?)"
-                        + " AND o.`op_id` > ? AND (g.zone_id = ? OR g.guild_id IS NULL) ORDER BY o.`op_id` ASC LIMIT ?");
+                        + " AND o.`op_id` > ? AND (g.zone_id IN (?,?,?) OR g.guild_id IS NULL) ORDER BY o.`op_id` ASC LIMIT ?");
         for (int players : new int[] {1, 2, GuildLimits.APPLIED_OPS_MAX_PLAYER_IDS}) {
-            for (int zone : new int[] {0, 7}) {
-                AppliedOpsQuery q = new AppliedOpsQuery(zone, Collections.nCopies(players, 9L), 1, 5, 500);
-                String sql = JdbcGuildAssetStore.appliedOpsSql(players, zone != 0);
-                Object[] args = JdbcGuildAssetStore.appliedOpsArgs(q);
-                assertThat(sql.chars().filter(c -> c == '?').count()).as("players=%d zone=%d", players, zone)
+            for (Set<Integer> zones : List.of(Set.<Integer>of(), Set.of(7), Set.of(5, 7))) {
+                AppliedOpsQuery q = new AppliedOpsQuery(7, Collections.nCopies(players, 9L), 1, 5, 500);
+                String sql = JdbcGuildAssetStore.appliedOpsSql(players, zones.size());
+                Object[] args = JdbcGuildAssetStore.appliedOpsArgs(q, zones);
+                assertThat(sql.chars().filter(c -> c == '?').count()).as("players=%d zones=%s", players, zones)
                         .isEqualTo(args.length);
                 assertThat(args[0]).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_VALUE);
                 assertThat(args[1]).isEqualTo(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL_VALUE);
@@ -236,6 +298,31 @@ class JdbcGuildAssetStoreUnitTest {
                 .doesNotContain("LOCK_SEQ_GUARD").doesNotContain("FOR UPDATE");
     }
 
+    /** 「卡住了」只算在线重试：离线玩家的钱放多少天都正常，说不清结局的另有告警。判断顺序同基线 audit_test.go。 */
+    @Test
+    void 未决行归类_离线的不算卡住_说不清结局的单列() throws SQLException {
+        int notHere = AssetOutcome.ASSET_OUTCOME_NOT_HERE_VALUE;
+        try (GuildH2 h2 = new GuildH2()) {
+            h2.op(pendingRow(1, 1, 0, 0, 0).setCreatedMs(NOW - 5_000).build()); // 还没投过
+            h2.op(pendingRow(2, 1, 9, AssetOutcome.ASSET_OUTCOME_RETRY_VALUE, 0).setCreatedMs(NOW - 9_000).build()); // 没答复，或让再试
+            h2.op(pendingRow(3, 1, 9, notHere, AssetOpDecisions.REASON_PLAYER_NOT_HERE).setCreatedMs(NOW - 7_000).build()); // scene 说人刚走
+            h2.op(pendingRow(4, 1, 40, notHere, 0).setCreatedMs(NOW - 90 * DAY_MS).build());
+            h2.op(pendingRow(5, 1, 40, notHere, AssetOpDecisions.REASON_PARTIAL_APPLIED).setCreatedMs(NOW - DAY_MS).build()); // 原因是粘着的
+            h2.op(pendingRow(6, 2, 2, AssetOutcome.ASSET_OUTCOME_UNKNOWN_VALUE, 0).setCreatedMs(NOW - 60_000).build());
+            h2.op(pendingRow(7, 2, 1, notHere, 0).setStatus(GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_REJECTED).build());
+            var store = new JdbcGuildAssetStore(h2.backgroundTx(), GuildAssetStore.Listener.NONE);
+            assertThat(store.pendingByClass(d())).containsExactlyInAnyOrder(
+                    new PendingGroup(1, PendingClass.ONLINE_RETRY, 3, NOW - 9_000),
+                    new PendingGroup(1, PendingClass.OFFLINE, 2, NOW - 90 * DAY_MS),
+                    new PendingGroup(2, PendingClass.ALERT, 1, NOW - 60_000));
+        }
+    }
+
+    private static GuildAssetOpRow.Builder pendingRow(long opId, int stream, int attempts, int lastOutcome, int lastReason) {
+        return InMemoryAssetStore.pending(opId, 11, opId, AssetBundle.getDefaultInstance()).setStream(stream).setAttempts(attempts)
+                .setLastOutcome(lastOutcome).setLastReason(lastReason);
+    }
+
     /**
      * 候选读不加锁、点锁只许完整主键等值 + FOR UPDATE、点改 / 点删按完整主键定位、成员语句强制走主键（TestEconomyCandidateReadsTakeNoLocks
      * 的 Store 半边）。
@@ -243,14 +330,14 @@ class JdbcGuildAssetStoreUnitTest {
     @Test
     void 资产Store语句形状() {
         Map<String, String> plainReads = Map.of(
-                "O9", JdbcGuildAssetStore.LIST_DUE_FRESH,
-                "O10", JdbcGuildAssetStore.LIST_DUE_AGED,
-                "O12", JdbcGuildAssetStore.SELECT_BY_ID,
+                "O9", unsharded(JdbcGuildAssetStore.LIST_DUE_FRESH),
+                "O10", unsharded(JdbcGuildAssetStore.LIST_DUE_AGED),
+                "O12", JdbcEconomyStore.SELECT_ASSET_OP_BY_KEY,
                 "O15", JdbcGuildAssetStore.SELECT_IMMUTABLE,
-                "O18", JdbcGuildAssetStore.OLDEST_PENDING,
+                "O18", JdbcGuildAssetStore.PENDING_BY_CLASS,
                 "O19", JdbcGuildAssetStore.LIST_STUCK,
-                "O20", JdbcGuildAssetStore.LIST_CLEANUP_TERMINAL_OPS,
-                "C5", JdbcGuildAssetStore.LIST_CLEANUP_COUNTERS);
+                "O20", unsharded(JdbcGuildAssetStore.LIST_CLEANUP_TERMINAL_OPS),
+                "C5", unsharded(JdbcGuildAssetStore.LIST_CLEANUP_COUNTERS));
         plainReads.forEach((name, sql) -> {
             String upper = sql.toUpperCase(Locale.ROOT);
             for (String clause : new String[] {"FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"}) {
@@ -264,11 +351,10 @@ class JdbcGuildAssetStoreUnitTest {
         assertThat(JdbcGuildAssetStore.LOCK_GUILD_FUNDS).endsWith("WHERE guild_id = ? FOR UPDATE");
         // 点改 / 点删的定位是完整主键等值（复核条件另带）
         for (String sql : new String[] {JdbcGuildAssetStore.CLAIM, JdbcGuildAssetStore.POISON, JdbcGuildAssetStore.RESCHEDULE,
-                JdbcGuildAssetStore.RESCHEDULE_WITHOUT_ANSWER, JdbcGuildAssetStore.FINALIZE, JdbcGuildAssetStore.RESOLVE,
-                JdbcGuildAssetStore.RESOLVE_QUIET, JdbcGuildAssetStore.CLEANUP_TERMINAL_OP}) {
-            assertThat(sql).contains("WHERE `op_id` = ? AND");
+                JdbcGuildAssetStore.FINALIZE, JdbcGuildAssetStore.RESOLVE, JdbcGuildAssetStore.CLEANUP_TERMINAL_OP}) {
+            assertThat(sql).contains("WHERE `op_id` = ? AND `player_id` = ? AND");
         }
-        assertThat(JdbcGuildAssetStore.RESOLVE_QUIET)
+        assertThat(JdbcGuildAssetStore.RESOLVE)
                 .endsWith("AND `lease_until_ms` = ? AND `last_send_ms` = ? AND `attempts` = ?");
         assertThat(JdbcGuildAssetStore.CLAIM).contains("`last_send_ms` = GREATEST(");
         assertThat(JdbcGuildAssetStore.RESCHEDULE).contains("`last_send_ms` = IF(?, GREATEST(`last_send_ms`, ?), `last_send_ms`)");
@@ -281,15 +367,13 @@ class JdbcGuildAssetStoreUnitTest {
         assertThat(JdbcGuildAssetStore.FINALIZE).contains("`next_attempt_ms` = ?").contains("`durable` = 1");
         assertThat(JdbcGuildAssetStore.RESOLVE).contains("`next_attempt_ms` = ?").doesNotContain("durable")
                 .doesNotContain("last_outcome");
-        // 毒行推迟带令牌与 PENDING 两个条件；E12 的重排不碰 durable / last_outcome / last_reason
-        assertThat(JdbcGuildAssetStore.POISON).endsWith("WHERE `op_id` = ? AND `lease_token` = ? AND `status` = ?");
-        assertThat(JdbcGuildAssetStore.RESCHEDULE_WITHOUT_ANSWER).doesNotContain("durable").doesNotContain("last_outcome")
-                .doesNotContain("last_reason");
-        // 清理只删三种终态：APPLIED_PARTIAL 与 PENDING 永不自动删（占位符 3 个，绑定见实现）
-        assertThat(JdbcGuildAssetStore.CLEANUP_TERMINAL_OP).contains("`status` IN (?, ?, ?)");
+        // 毒行推迟带令牌与 PENDING 两个条件
+        assertThat(JdbcGuildAssetStore.POISON).endsWith("WHERE `op_id` = ? AND `player_id` = ? AND `lease_token` = ? AND `status` = ?");
+        // 清理只删 APPLIED / REJECTED / ABORTED / ABANDONED：APPLIED_PARTIAL 与 PENDING 永不自动删（占位符 4 个，绑定见实现）
+        assertThat(JdbcGuildAssetStore.CLEANUP_TERMINAL_OP).contains("`status` IN (?, ?, ?, ?)");
         // 退计数兜到 0，防 unsigned 减穿 1690
         assertThat(JdbcGuildAssetStore.REFUND_COUNTER).contains("IF(used_count >= ?, used_count - ?, 0)");
-        assertThat(JdbcEconomyStore.LOCK_ASSET_OP).endsWith("WHERE `op_id` = ? FOR UPDATE");
+        assertThat(JdbcEconomyStore.LOCK_ASSET_OP).endsWith("WHERE `op_id` = ? AND `player_id` = ? FOR UPDATE");
         assertThat(JdbcGuildStore.LOCK_MEMBER_ROLE).contains("FORCE INDEX (PRIMARY)");
     }
 

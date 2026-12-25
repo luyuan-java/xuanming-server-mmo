@@ -1,6 +1,7 @@
 package com.game.scene.travelpass;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.player.store.state.PlayerState;
 import com.game.player.store.state.PlayerTravelPassState;
@@ -31,11 +32,13 @@ import com.game.scene.player.PlayerTravelPass;
 import com.game.scene.player.Wallet;
 import com.game.scene.testing.Contracts;
 import com.game.scene.world.ScenePlayer;
+import com.game.table.TravelPassSeasonTable;
+import com.game.table.TravelPassTierTable;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 import com.google.protobuf.UnknownFieldSet;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -254,14 +257,95 @@ class TravelPassFeatureAndServiceTest {
                 .setPremiumCurrencyType(Wallet.BOUND_GOLD).build();
         var baseTier = real.travelPassTier().all().getFirst();
         var tiers = List.of(
-                baseTier.toBuilder().setId(9101).setPassId(101).setTierIndex(1).build(),
-                baseTier.toBuilder().setId(9102).setPassId(102).setTierIndex(1).build(),
-                baseTier.toBuilder().setId(9103).setPassId(103).setTierIndex(1).build());
+                baseTier.toBuilder().setId(10101).setPassId(101).setTierIndex(1).build(),
+                baseTier.toBuilder().setId(10201).setPassId(102).setTierIndex(1).build(),
+                baseTier.toBuilder().setId(10301).setPassId(103).setTierIndex(1).build());
         TravelPassTables parsed = new TravelPassTables(List.of(s1, s2, sBadCur), tiers, real.item().all());
         assertThat(parsed.season(101)).as("永不绝版书架制允许多个合法启用期次并存 A").isNotNull();
         assertThat(parsed.season(102)).as("永不绝版书架制允许多个合法启用期次并存 B").isNotNull();
         assertThat(parsed.season(103)).as("绑定银两定价的典藏手记必须拒绝加载").isNull();
         assertThat(parsed.enabledSeasons()).hasSize(2);
+    }
+
+    /** 期次行数、档位序号与档位 id 都按「单个玩家能记多少」校验：正好上限可以，多一行 / 多一位不行（C++ PlayerTravelPassTest 的三条）。 */
+    @Test
+    void 期次行数到上限可以_多一行拒启动_档位序号越界或同id换序号的期次不开放() {
+        assertThat(copiesOfFirstSeason(PlayerTravelPass.MAX_SEASONS).seasons()).hasSize(PlayerTravelPass.MAX_SEASONS);
+        assertThatThrownBy(() -> copiesOfFirstSeason(PlayerTravelPass.MAX_SEASONS + 1))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("PlayerTravelPass.MAX_SEASONS");
+
+        assertThat(firstSeasonWithLastTier(132, 32)).as("序号正好到上限").isNotNull();
+        assertThat(firstSeasonWithLastTier(133, 33)).as("序号越过上限").isNull();
+        assertThat(firstSeasonWithLastTier(110, 11)).as("id 没换、只挪序号：旧领取位会对到另一档上").isNull();
+    }
+
+    @Test
+    void 开卡附赠框每个套餐只记一次_键比置位多就是坏存档() {
+        PlayerTravelPass pass = PlayerTravelPass.empty();
+        assertThat(pass.grantBonusFrame(2, "frame_lightcard_season_s1")).isTrue();
+        assertThat(pass.grantBonusFrame(2, "frame_lightcard_season_s2")).isTrue();
+        assertThat(pass.passRevision()).as("同一套餐换了框也不再送").isEqualTo(1L);
+        assertThat(pass.grantBonusFrame(1, "frame_lightcard_season_s1")).isTrue();
+        assertThat(pass.passRevision()).as("别的套餐送的是已有的键：只置位，不多记").isEqualTo(2L);
+        assertThat(pass.grantBonusFrame(64, "frame_lightcard_s1")).isTrue();
+        assertThat(pass.grantBonusFrame(0, "frame_lightcard_s9")).isFalse();
+        assertThat(pass.grantBonusFrame(65, "frame_lightcard_s9")).isFalse();
+
+        PlayerTravelPassState saved = pass.toState();
+        assertThat(saved.getBonusCosmeticKeysList()).containsExactly("frame_lightcard_season_s1", "frame_lightcard_s1");
+        assertThat(saved.getBonusFrameGrantedPlanMask()).isEqualTo(0b11L | Long.MIN_VALUE);
+        assertThat(PlayerTravelPass.restore(saved).isValid()).isTrue();
+        assertThat(PlayerTravelPass.restore(saved).toState()).isEqualTo(saved);
+        assertThat(PlayerTravelPass.restore(saved.toBuilder().setBonusFrameGrantedPlanMask(1L).build()).isValid())
+                .as("键比置位的套餐多，只可能是坏存档").isFalse();
+    }
+
+    @Test
+    void 书架保留参加过的停用与过窗期次_售卖与送礼只看窗口_赠礼入账与撤单() {
+        BattleFixture f = new BattleFixture();
+        ScenePlayer player = f.enter(11, 1010);
+        long nowMs = f.clock.epochMillis();
+        var config = BattleFixture.CONFIG;
+        var season = config.travelPassSeason().all().getFirst().toBuilder().setSortOrder(0);
+        var tier = config.travelPassTier().all().getFirst().toBuilder();
+        TravelPassTables tables = new TravelPassTables(
+                List.of(season.setId(103).setEnabled(0).build(),
+                        season.setId(102).setEnabled(1).setIsArchived(1).setEndsAtMs(nowMs).build(),
+                        season.setId(101).setIsArchived(0).setEndsAtMs(0L).build()),
+                List.of(tier.setId(10101).setPassId(101).build(), tier.setId(10201).setPassId(102).build(),
+                        tier.setId(10301).setPassId(103).build()),
+                config.item().all());
+        TravelPassService service = new TravelPassService(tables, f.bags, f.currency, f.clock, f.sceneMetrics);
+        player.travelPass().findOrAddSeason(103).setProgressPoints(tier.getRequiredPoints());
+
+        // 102 过了窗口又没参加过：不上架；103 停用了但有奖没领：留在架上，只能补领
+        var snap = service.buildSnapshot(player, nowMs, 0);
+        assertThat(snap.getActivePassId()).isEqualTo(101);
+        assertThat(snap.getPremiumGiftPriceDiamond()).isEqualTo(snap.getPremiumPrice()).isPositive();
+        assertThat(snap.getBookshelfList()).extracting(b -> b.getPassId()).containsExactly(101, 103);
+        assertThat(snap.getBookshelfList()).extracting(b -> b.getOpenForProgress()).containsExactly(true, false);
+        assertThat(snap.getBookshelfList()).extracting(b -> b.getOpenForUnlock()).containsExactly(true, false);
+        assertThat(snap.getBookshelf(1).getClaimableCount()).isEqualTo(1);
+
+        // 归档标记不放宽窗口：过了窗口不能买、不能送
+        assertThat(service.premiumGiftPriceDiamond(102, nowMs - 1)).isEqualTo(snap.getPremiumPrice());
+        assertThat(service.premiumGiftPriceDiamond(102, nowMs)).isZero();
+        assertThat(service.unlockPremium(null, player, UnlockTravelPassPremiumRequest.newBuilder()
+                .setClientRequestId(1L).setPassId(102).build(), nowMs).getErrorMessage().getId())
+                .isEqualTo(TravelPassService.NOT_OPEN);
+
+        // 送出时在售、到账时已过窗口：照样入账，之后这一期还能涨点；停用的期次不收
+        assertThat(service.grantPremiumFromGift(player, 102, nowMs)).isEqualTo(TravelPassService.OK);
+        assertThat(service.grantPremiumFromGift(player, 102, nowMs)).isEqualTo(TravelPassService.ALREADY_UNLOCKED);
+        assertThat(service.grantPremiumFromGift(player, 103, nowMs)).isEqualTo(TravelPassService.NOT_OPEN);
+        assertThat(service.grantPremiumFromGift(player, 0, nowMs)).isEqualTo(TravelPassService.INVALID_PARAMETER);
+        assertThat(service.buildSnapshot(player, nowMs, 0).getBookshelf(1))
+                .matches(b -> b.getPassId() == 102 && b.getOpenForProgress() && !b.getOpenForUnlock());
+
+        assertThat(service.revokePremiumFromChargeback(player, 102)).isTrue();
+        assertThat(player.travelPass().season(102).premiumUnlocked()).isFalse();
+        assertThat(player.travelPass().season(102).premiumUnlockedAtMs()).isZero();
+        assertThat(service.revokePremiumFromChargeback(player, 999)).as("本来就没有也算收回").isTrue();
     }
 
     @Test
@@ -306,6 +390,36 @@ class TravelPassFeatureAndServiceTest {
                 .getProgressPoints()).isEqualTo(20);
     }
 
+    /** 对应 C++ UnrankedPvpAndGuildWarCreditWithoutTheRankedParticipationFlag。 */
+    @Test
+    void 有效参与只拦正式排位_娱乐与帮战局照给_帮战胜局按普通PVE那档() {
+        BattleFixture f = new BattleFixture();
+        ScenePlayer player = f.enter(11, 1001);
+        eBattleOutcome win = eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN;
+        eBattleOutcome loss = eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN;
+
+        for (int mode : new int[] {MatchMode.MATCH_MODE_POLARITY_5V5_VALUE, MatchMode.MATCH_MODE_SKILL_CLONE_VALUE,
+                MatchMode.MATCH_MODE_5V5_VALUE}) {
+            assertThat(gained(f, player, mode, win, false, false)).as("胜 %s", mode).isEqualTo(30);
+            assertThat(gained(f, player, mode, loss, false, false)).as("负 %s", mode).isEqualTo(15);
+        }
+        for (int mode : new int[] {MatchMode.MATCH_MODE_GUILD_WAR_PVP_VALUE, MatchMode.MATCH_MODE_GUILD_WAR_SIEGE_VALUE}) {
+            assertThat(gained(f, player, mode, win, false, false)).as("帮战胜 %s", mode).isEqualTo(20);
+            assertThat(gained(f, player, mode, loss, false, false)).as("帮战负 %s", mode).isEqualTo(15);
+        }
+        assertThat(gained(f, player, MatchMode.MATCH_MODE_PVP_TEAM_VALUE, win, true, true)).isEqualTo(30);
+        assertThat(gained(f, player, MatchMode.MATCH_MODE_PVP_TEAM_VALUE, win, true, false)).as("排位没有有效参与，赢了也不给").isZero();
+    }
+
+    /** 从 0 点打一局，返回第一期涨了多少点。 */
+    private static int gained(BattleFixture f, ScenePlayer player, int mode, eBattleOutcome outcome, boolean ranked,
+                              boolean participated) {
+        player.travelPass().findOrAddSeason(1).setProgressPoints(0);
+        f.travelPass.creditBattlePoints(player, battle(1L, player.playerId(), mode, 1, outcome, participated, false, 4, 2, true, 0)
+                .toBuilder().setCompetitiveRanked(ranked).build(), f.clock.epochMillis());
+        return player.travelPass().findOrAddSeason(1).progressPoints();
+    }
+
     private static BattleSettlementData battle(long battleId, long playerId, int matchMode, int difficulty,
                                                eBattleOutcome outcome, boolean participated, boolean fled,
                                                int totalRounds, int manualRounds, boolean effectiveContrib,
@@ -324,6 +438,32 @@ class TravelPassFeatureAndServiceTest {
                 .setEffectiveCombatContribution(effectiveContrib)
                 .setBossTrialKind(bossTrialKind)
                 .build();
+    }
+
+    /** 拿第一期和它的全部档位复制出 count 期。 */
+    private static TravelPassTables copiesOfFirstSeason(int count) {
+        var config = BattleFixture.CONFIG;
+        var season = config.travelPassSeason().all().getFirst();
+        List<TravelPassSeasonTable> seasons = new ArrayList<>();
+        List<TravelPassTierTable> tiers = new ArrayList<>();
+        for (int id = 90_000; id < 90_000 + count; id++) {
+            seasons.add(season.toBuilder().setId(id).build());
+            for (TravelPassTierTable tier : config.travelPassTier().all()) {
+                if (tier.getPassId() == season.getId()) {
+                    tiers.add(tier.toBuilder().setId(id * 100 + tier.getTierIndex()).setPassId(id).build());
+                }
+            }
+        }
+        return new TravelPassTables(seasons, tiers, config.item().all());
+    }
+
+    /** 真实第一期，只把末档（id 110、序号 10）换成给定的 id 与序号；校验不过返回 null。 */
+    private static TravelPassTables.ResolvedSeason firstSeasonWithLastTier(int tierId, int tierIndex) {
+        var config = BattleFixture.CONFIG;
+        var tiers = config.travelPassTier().all().stream().filter(tier -> tier.getPassId() == 1)
+                .map(tier -> tier.getId() == 110 ? tier.toBuilder().setId(tierId).setTierIndex(tierIndex).build() : tier)
+                .toList();
+        return new TravelPassTables(config.travelPassSeason().all(), tiers, config.item().all()).season(1);
     }
 
     private static PlayerActivityInfo findActivity(List<PlayerActivityInfo> list, int id) {

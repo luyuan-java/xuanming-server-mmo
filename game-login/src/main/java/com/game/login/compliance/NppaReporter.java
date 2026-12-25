@@ -1,5 +1,6 @@
 package com.game.login.compliance;
 
+import com.game.common.release.ReleaseTrack;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
@@ -46,7 +47,12 @@ public final class NppaReporter implements SmartLifecycle {
 
     @Override
     public void start() {
-        if (!running.compareAndSet(false, true)) {
+        start(ReleaseTrack.fromEnv());
+    }
+
+    /** 金丝雀副本只往账本里记，清扫与上报是全服的后台工作，由稳定副本做。 */
+    void start(ReleaseTrack track) {
+        if (!track.runsGlobalBackgroundWork() || !running.compareAndSet(false, true)) {
             return;
         }
         ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(
@@ -178,7 +184,7 @@ public final class NppaReporter implements SmartLifecycle {
 
     private void count(String result, int n) {
         if (meters != null && n > 0) {
-            meters.counter("login.nppa.report", "result", result).increment(n);
+            meters.counter("game.login.nppa.report", "result", result).increment(n);
         }
     }
 }

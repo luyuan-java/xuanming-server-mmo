@@ -15,12 +15,14 @@
 # GAME_SPECTATE_TOKEN_SECRET 是观战凭证的签名密钥（game-match 签、game-gate 验；去首尾空白后至少 32 字节、不得与 gate / battle 令牌密钥相同）；
 # 没设时本脚本生成本机随机值写进 run/game-spectate-token-secret。大厅档缺省开（满员转大厅档，要 Redis 7+），要关时在起切片的 shell 里设 GAME_MATCH_SPECTATE_RELAY_ENABLED=false。
 # game-match（批次 6.4：排队、凑单、开局、评分、切磋、补签）的 Dubbo 在 20888（GAME_MATCH_RPC_PORT）、管理端口 18113（actuator 与 dev 管理口
-# /admin/match/dev/*，令牌同 GAME_ADMIN_TOKEN）。它的评分表在 MySQL 库 <ns>（启动时自建），所以也读 GAME_MYSQL_PASSWORD。
+# /admin/match/dev/*，令牌同 GAME_ADMIN_TOKEN）。它的评分表在 MySQL 库 <ns>，所以也读 GAME_MYSQL_PASSWORD。
 # GAME_BATTLE_RESULT_TOPIC_GENERATION 是对局结果 topic game-battle-result-g<代次> 的代次（game-battle 生产、game-match 消费，两边必须一致），缺省 1；
 # 本脚本导出后两个进程继承同一个值。topic 的分区数与预期不符时（进程会明说）换一个代次重起切片。
-# 前置：MySQL 127.0.0.1:3306、Redis 127.0.0.1:6379、Kafka 127.0.0.1:9092（资产流水：game-scene 生产、game-data 消费；对局结果：game-battle 生产、
-# game-match 消费——按 match-spec §5.4 / §9.8，Kafka 不可达不拦这两个进程启动，只是评分不更新）已就绪；已执行 ./mvnw -DskipTests install；
-# 存量库已按 docs/design/db-migrations.md 迁移到最新结构（M2 起 player 表多了 owner_released / owner_lease_until）。
+# 前置：TiDB 127.0.0.1:4000（别的地址设 GAME_MYSQL_HOST / GAME_MYSQL_PORT；建表之前先用 root 执行 SET GLOBAL tidb_enable_check_constraint = ON，没开时建表那一步会拒绝）、Redis 127.0.0.1:6379、Kafka 127.0.0.1:9092（资产流水：game-scene 生产、
+# game-data 消费；对局结果：game-battle 生产、game-match 消费——按 match-spec §5.4 / §9.8，Kafka 不可达不拦这两个进程启动，只是评分不更新）已就绪；
+# 已执行 ./mvnw -DskipTests install；库里的路由权威表与玩家表已由 InitializeRouteAuthority fresh-schema 建好（docs/design/db-migrations.md）。
+# 其余的表由本脚本在起任何进程之前逐个模块跑 --migrate 建（见 migrate_schemas），以独立的 schema 主体连库，另要四个环境变量
+# MMORPG_SQL_SCHEMA_JDBC_URL / _USER / _PASSWORD / _PRINCIPAL；常驻进程拿不到它们，也没有执行 DDL 的路径，结构不对就拒启。
 # 进程按依赖顺序启动，每个都等端口就绪再起下一个；日志在 run/logs/，PID 在 run/pids/。
 #
 # 部署命名空间 GAME_NAMESPACE（architecture.md「部署命名空间」）：Redis 键前缀 <ns>:、Kafka topic / 消费组 <ns>-、MySQL 库 <ns>。缺省 game
@@ -29,14 +31,15 @@
 # 生效的值写进 run/game-namespace，battle-crash-window.sh 重启进程时读回核对。本脚本的端口写死、run/ 下的 PID 与秘密文件共用，
 # 同一个检出不能同时起两套（先 stop-slice.sh 停掉一套再起另一套，或用两个检出 / 两台机器各起一套、共用 infra）。
 #
-# 启动次序的一条硬约束：local profile 下静态直连（各进程 application.yaml 的 game.dubbo.*-url）的 Dubbo 提供方必须先于它的调用方启动。
-# Dubbo 3.3.6 的 Triple 客户端建引用时没连上，下一次重连排在 60 s 之后（game-gate 的 BackendReconnectTest 钉住）：调用方先起的话，
-# 提供方就绪后的头一分钟里调用一律失败（客户端看到信封 1003）。所以 game-match 排在 game-team（整队开战调它）与 game-gate（MatchService 的
+# 启动次序的一条约束：local profile 下静态直连（各进程 application.yaml 的 game.dubbo.*-url）的 Dubbo 提供方先于它的调用方启动。
+# Dubbo 3.3.6 的 Triple 客户端建引用时没连上，要等下一次重连（统一设成 5 s，game-gate 的 BackendReconnectTest 钉住）：调用方先起的话，
+# 提供方就绪后的头几秒里调用一律失败（客户端看到信封 1003）。所以 game-match 排在 game-team（整队开战调它）与 game-gate（MatchService 的
 # 10 个号转给它）之前，没有照 match-spec §15.4 的草案放在 game-battle 之后。它自己调 game-scene / game-battle 走节点目录、用到时才建引用，
 # 不要求它们先起：game-battle 就绪之前凑单暂停、队列原样保留。停止次序见 stop-slice.sh（game-match 最先停）。
 #
-# 场景节点数 GAME_SCENE_NODES（批次 5.2 跨节点换图，scene-handoff-spec §10.7）：缺省 1（与以前相同）；=2 时再起第二个 game-scene 实例
-# （日志 / PID 名 game-scene-2，链路 21001、资产通道 21101、管理端口 18114；节点号由 Redis 租约自动分到不同的号）。
+# 场景节点数 GAME_SCENE_NODES（批次 5.2 跨节点换图，scene-handoff-spec §10.7）：缺省 1；=2 时再起 game-scene-2（链路 21001、资产通道 21101、
+# 管理端口 18114），=3 时再加 game-scene-3（21002 / 21102 / 18124；场景排空的故障注入 K1–K15 要三个节点，scene-drain-spec §11.4）。
+# 日志与 PID 文件按实例名，节点号由 Redis 租约自动分到不同的号。
 # scene-manager 保持 per-node 覆盖，两个节点各有每张世界图一个频道：robot cross-node 场景据此判断「同图不同 scene_id = 不同节点」。
 #   GAME_SCENE_NODES=2 tools/local/start-slice.sh
 # GAME_SCENE_MANAGER_URL：scene → scene-manager 选跨节点目标的直连地址（game.scene.scene-manager-url，local profile），缺省 tri://127.0.0.1:20882。
@@ -73,12 +76,13 @@ sql_boot_environment() {
   local operator_url=${MMORPG_SQL_OPERATOR_JDBC_URL:-} operator_user=${MMORPG_SQL_OPERATOR_USER:-} operator_password=${MMORPG_SQL_OPERATOR_PASSWORD:-} operator_principal=${MMORPG_SQL_OPERATOR_PRINCIPAL:-}
   [[ "$mode" == normal || ( "$mode" == prepare && ( "$module" == game-scene || "$module" == game-match ) ) ]] || { echo 'prepare只支持已装配真实准备/开放接缝的game-scene/game-match' >&2; return 1; }
   local -A seen=()
-  case "$module" in game-battle|game-gate|game-gate-z2|game-content-guard) sql=0;; esac
+  case "$module" in game-battle|game-gate|game-gate-z2|game-content-guard|game-scene-manager) sql=0;; esac
   # 每次launch先摘掉上一实例能力与Spring高优先级SQL覆盖；只能读取本boot选中完整配置。
   unset MMORPG_SQL_WRITER_GRANT_FILE MMORPG_SQL_WRITER_GRANT_SHA256 MMORPG_SQL_WRITER_CONSUME_DIR MMORPG_SQL_DEPLOYMENT_ID MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256
   unset MMORPG_SQL_RUNTIME_CONFIG_FILE MMORPG_SQL_RUNTIME_CONFIG_SHA256 SPRING_CONFIG_ADDITIONAL_LOCATION
   unset MMORPG_SQL_REGISTRAR_DSN MMORPG_SQL_MAINTENANCE_DSN MMORPG_SQL_SCHEMA_DSN MMORPG_SQL_OPERATOR_PRINCIPAL MMORPG_SQL_SCHEMA_PRINCIPAL
   unset MMORPG_SQL_OPERATOR_JDBC_URL MMORPG_SQL_OPERATOR_USER MMORPG_SQL_OPERATOR_PASSWORD
+  unset MMORPG_SQL_SCHEMA_JDBC_URL MMORPG_SQL_SCHEMA_USER MMORPG_SQL_SCHEMA_PASSWORD
   unset SPRING_DATASOURCE_URL SPRING_DATASOURCE_USERNAME SPRING_DATASOURCE_PASSWORD GAME_MYSQL_USER GAME_MYSQL_PASSWORD
   if [[ "$mode" == normal ]]; then sql_assert_publication_open || return 1; fi
   [[ "$instance" =~ ^[A-Za-z0-9_-]{1,96}$ && -n "$catalog" && -d "$catalog" && ! -L "$catalog" ]] || { echo '缺少具名单boot启动目录' >&2; return 1; }
@@ -120,6 +124,56 @@ sql_boot_environment() {
   # 不在shell消费marker；真实BPP按正式proto、SQL主体/原REGISTER/部署绑定O_EXCL+fsync消费一次。
   unset MMORPG_SQL_REGISTRAR_DSN MMORPG_SQL_MAINTENANCE_DSN MMORPG_SQL_SCHEMA_DSN MMORPG_SQL_OPERATOR_PRINCIPAL MMORPG_SQL_SCHEMA_PRINCIPAL
   unset MMORPG_SQL_OPERATOR_JDBC_URL MMORPG_SQL_OPERATOR_USER MMORPG_SQL_OPERATOR_PASSWORD
+  unset MMORPG_SQL_SCHEMA_JDBC_URL MMORPG_SQL_SCHEMA_USER MMORPG_SQL_SCHEMA_PASSWORD
+}
+
+# 起进程前把上一轮的日志挪进 <日志目录>/archive/<本次启动时刻>/：起进程用的「> 文件」会清空同名文件，不先挪走，重启之后上一轮（往往就是出事的
+# 那一轮）的日志就没了。规则同 mmorpg tools/scripts/deploy-staging.sh 的 archive_previous_log：每个日志文件各留最新的一段归档，至多 20 代、合计至多
+# 32 MiB（按最后写入时间排，最新的一代无论多大都留）；归档里已有同名文件时换带序号的目录，从不覆盖。
+LOG_ARCHIVE_STAMP="$(date +%Y%m%d-%H%M%S)"
+LOG_GENERATIONS_TO_KEEP=20
+LOG_BYTES_TO_KEEP=$((32 * 1024 * 1024))
+archive_previous_log() {
+  local logfile=$1
+  [[ -f "$logfile" ]] || return 0
+  local root name dir sequence=2 kept=0 kept_bytes=0 full=0 size expired
+  root="$(dirname "$logfile")/archive"
+  name="$(basename "$logfile")"
+  dir="$root/$LOG_ARCHIVE_STAMP"
+  while [[ -e "$dir/$name" ]]; do
+    dir="$root/$LOG_ARCHIVE_STAMP-$sequence"
+    sequence=$((sequence + 1))
+  done
+  mkdir -p "$dir"
+  # Windows 上还有进程开着它时改名会失败：改为复制，截断由新进程的重定向完成；复制也失败就停在这里，不让这次启动把它冲掉
+  mv "$logfile" "$dir/$name" || cp -p "$logfile" "$dir/$name"
+  # 从新到旧数：第一份放不下（超代数或超字节）的那一代起，它和更旧的都删。清旧归档出错不拦启动（set -e 与 pipefail 开着，末尾的 || true 不能省）
+  # shortcut: -printf 只有 GNU find 有，macOS 自带的 find 上只归档、不清旧的；真要在 mac 上长期跑再换成 stat
+  find "$root" -mindepth 2 -maxdepth 2 -type f -name "$name" -printf '%T@ %s %p\n' | LC_ALL=C sort -rn \
+    | while read -r _ size expired; do
+        if (( kept > 0 && (full || kept >= LOG_GENERATIONS_TO_KEEP || kept_bytes + size > LOG_BYTES_TO_KEEP) )); then
+          full=1
+          rm -f "$expired" || true
+          rmdir "$(dirname "$expired")" 2>/dev/null || true
+        else
+          kept=$((kept + 1))
+          kept_bytes=$((kept_bytes + size))
+        fi
+      done || true
+}
+
+# run/pids/<实例名>.pid（$1 实例名）记的进程还活着，而且就是本检出起的这个模块的 jar。重启机器或进程退出之后，同一个号可能已经发给别的程序：
+# 只看 kill -0 会误报「切片在跑」而拒绝启动，停止时会把别人的进程杀掉。命令行里的 jar 是相对路径，是不是本检出看工作目录。
+# /proc/<pid>/cmdline 在 Linux 与 Git Bash（对原生的 java 给出它的 Windows 命令行）上都有；没有 /proc 的 macOS 用 ps，不核工作目录。
+slice_process_alive() {
+  local instance=$1 pid module command
+  pid=$(cat "run/pids/$instance.pid" 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  [[ ! -e "/proc/$pid/cwd" || "/proc/$pid/cwd" -ef . ]] || return 1
+  module=${instance%-z2}
+  module=${module%-[23]}
+  command=$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" || ps -o args= -p "$pid" 2>/dev/null) || return 1
+  [[ "$command" == *"-jar "*"$module/target/$module-"*.jar* ]]
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -151,7 +205,8 @@ sql_assert_publication_open
 
 # 运行模式：本机切片缺省 dev（放行 Gm* / Debug* / Test* 客户端指令，同基线 tools/scripts/start_game.ps1；game-trade 只在 dev / test 下开放播种，
 # game-match 的 dev 管理口——读评分、活动开战——同样只在 dev / test 下开放，其余一律 403）；
-# 进程自身缺省 prod，部署链不设它即拒绝。要在本机验证生产行为：GAME_RUN_MODE=prod tools/local/start-slice.sh
+# 进程自身缺省 prod，部署链不设它即拒绝。本机切片只能用 dev / test：生产自检要整套生产配置（各服务自己的库账号、防沉迷、词库、后台单点登录等），
+# 设成 prod 每个进程都会拒启。生产配置对不对，用 game-ops deploy preflight 查（docs/ops/release-and-deploy.md §3）。
 export GAME_RUN_MODE="${GAME_RUN_MODE:-dev}"
 echo "运行模式 GAME_RUN_MODE=$GAME_RUN_MODE"
 
@@ -171,21 +226,17 @@ validate_namespace() {
 export GAME_NAMESPACE="${GAME_NAMESPACE-game}"
 validate_namespace "$GAME_NAMESPACE" || exit 1
 echo "部署命名空间 GAME_NAMESPACE=$GAME_NAMESPACE"
-# 全部 Java 服务共享同一事务权威库；不让旧模块的 3306 默认与新模块的 4000 默认分裂。
-# 本机 TiDB 与该部署库必须先初始化；已有外部连接串原样保留，不关闭强读门禁。
-export SPRING_DATASOURCE_URL="${SPRING_DATASOURCE_URL:-jdbc:mysql://127.0.0.1:4000/${GAME_NAMESPACE}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000&useAffectedRows=true}"
 
 # 本检出里已有切片在跑（run/pids/*.pid 里有活进程）就拒绝启动，在写 run/game-namespace 与任何 PID 文件之前。否则：t1 的切片正在跑时，
 # 在一个新开、没设 GAME_NAMESPACE 的 shell 里误执行本脚本，记录先被改成 game，第一个进程随后因端口冲突退出（它的 PID 文件也被覆盖），
 # 之后 battle-crash-window.sh 读到 game、以 game 重启 t1 切片的 scene / battle——跨进同一套 infra 上缺省部署的目录、租约池与库。
 # 同一个命名空间重起也一样先停（端口与 PID 文件是同一套）。
 refuse_if_slice_running() {
-  local pidfile pid running="" recorded="（没有记录）"
+  local pidfile instance running="" recorded="（没有记录）"
   for pidfile in run/pids/*.pid; do
-    [[ -f "$pidfile" ]] || continue
-    pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      running+=" $(basename "$pidfile" .pid)"
+    instance=$(basename "$pidfile" .pid)
+    if slice_process_alive "$instance"; then
+      running+=" $instance"
     fi
   done
   [[ -z "$running" ]] && return 0
@@ -290,7 +341,7 @@ unset spectate_secret_trimmed other_secret
 export GAME_SPECTATE_TOKEN_SECRET
 
 # 新域的调用密钥各自生成，调用方与提供方继承同一值；商城四个信任域不得共用。
-for secret_name in GAME_ASSET_OP_SECRET_MAIL GAME_ASSET_OP_SECRET_TRADE MAIL_PRODUCER_SECRET_ADMIN MAIL_PRODUCER_SECRET_RANK RANK_PRODUCER_SECRET_MATCH \
+for secret_name in GAME_ASSET_OP_SECRET_MAIL GAME_ASSET_OP_SECRET_TRADE MAIL_PRODUCER_SECRET_ADMIN MAIL_PRODUCER_SECRET_BATTLE MAIL_PRODUCER_SECRET_RANK RANK_PRODUCER_SECRET_MATCH \
     MMORPG_INTERNAL_SECRET_SCENE GAME_MALL_GATEWAY_SECRET GAME_MALL_PAYMENT_SECRET GAME_MALL_DELIVERY_SECRET GAME_MALL_ADMIN_SECRET; do
   if [[ -z "${!secret_name:-}" ]]; then
     printf -v "$secret_name" '%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
@@ -300,7 +351,7 @@ for secret_name in GAME_ASSET_OP_SECRET_MAIL GAME_ASSET_OP_SECRET_TRADE MAIL_PRO
 done
 export GAME_TRADE_MALL_ENABLED="${GAME_TRADE_MALL_ENABLED:-true}"
 export GAME_TRADE_COMMERCE_ENABLED="${GAME_TRADE_COMMERCE_ENABLED:-true}"
-export GAME_DATA_MALL_ADMIN_URL="${GAME_DATA_MALL_ADMIN_URL:-http://127.0.0.1:18120}"
+export GAME_GM_OPS_MALLURL="${GAME_GM_OPS_MALLURL:-http://127.0.0.1:18120}"
 
 # 对局结果 topic 的代次（批次 6.4，match-spec §5.4）：game-battle 往 game-battle-result-g<代次> 生产、game-match 从同一个 topic 消费后更新评分，
 # 两边各自读这个变量、缺省都是 1；这里显式导出，免得只给其中一个进程设了别的值（两边不一致 = 结果发进一个没人消费的 topic，评分静默不更新）。
@@ -314,6 +365,8 @@ export GAME_DATA_OPS_ENABLED="${GAME_DATA_OPS_ENABLED:-true}"
 export GAME_DATA_OPS_MIN_TARGET_AGE="${GAME_DATA_OPS_MIN_TARGET_AGE:-5s}"
 export GAME_DATA_ROLLBACK_SETTLE="${GAME_DATA_ROLLBACK_SETTLE:-3s}"
 export GAME_DATA_ROLLBACK_RECHECK_DELAY="${GAME_DATA_ROLLBACK_RECHECK_DELAY:-2s}"
+# 批量回收要等窗口里的流水随存档落库（生产缺省 6 分钟，长于存盘周期）；robot 发完就下线，存档当场落库
+export GAME_DATA_RECALL_INGEST_SLACK="${GAME_DATA_RECALL_INGEST_SLACK:-5s}"
 echo "运维写操作 GAME_DATA_OPS_ENABLED=$GAME_DATA_OPS_ENABLED（沉降 $GAME_DATA_ROLLBACK_SETTLE、复查等待 $GAME_DATA_ROLLBACK_RECHECK_DELAY）"
 
 # 登录排队：进程缺省关闭（同基线 Queue.Enabled=false）；本机切片打开，robot 全程走快速通道，queue 场景压容量验证排队与放行
@@ -322,8 +375,8 @@ export GAME_GATEWAY_QUEUE_ENABLED="${GAME_GATEWAY_QUEUE_ENABLED:-true}"
 export GAME_GATEWAY_RATE_LIMIT_ENABLED="${GAME_GATEWAY_RATE_LIMIT_ENABLED:-true}"
 
 GAME_SCENE_NODES="${GAME_SCENE_NODES:-1}"
-if [[ "$GAME_SCENE_NODES" != "1" && "$GAME_SCENE_NODES" != "2" ]]; then
-  echo "GAME_SCENE_NODES 只能是 1 或 2：$GAME_SCENE_NODES" >&2
+if [[ ! "$GAME_SCENE_NODES" =~ ^[123]$ ]]; then
+  echo "GAME_SCENE_NODES 只能是 1、2 或 3：$GAME_SCENE_NODES" >&2
   exit 1
 fi
 GAME_SCENE_MANAGER_URL="${GAME_SCENE_MANAGER_URL:-tri://127.0.0.1:20882}"
@@ -351,7 +404,7 @@ SERVICES=(
                           # Dubbo 提供方，必须排在它们之前（文件头「启动次序的一条硬约束」）
   "game-team 20885"
   "game-guild 20886"
-  "game-mall 18120"         # 商城独立进程，冷库先显式执行其全新安装迁移；先于交易与支付调用方
+  "game-mall 18120"         # 商城独立进程；先于交易与支付调用方
   "game-payment 20920"      # 支付服务：紧随商城启动，先于 gate 直连（ClientPlayerPayment 396–399）
   "game-trade 20887"        # 聚宝斋；播种接口在管理端口 18111（Tomcat 先于 Dubbo 暴露就绪，等 20887 即可）
   "game-data 18106"
@@ -361,6 +414,12 @@ SERVICES=(
   "game-gate 11000"         # GAME_ZONES=2 时随后再起区 2 的 game-gate-z2（实例与端口见下面的 ZONE2_GATE）
   "game-gateway 18081"
   "game-battle"             # 战斗节点：先等控制面 21200、直连面 12000，再等准入闸打开（见 wait_battle_ready）
+)
+
+# 有自己的表的模块（main 里有 SchemaMigration.exitIfRequested 的全部十四个，SchemaMigrationOrderTest 核对）
+MIGRATED_MODULES=(
+  game-chat game-data game-friend game-gateway game-gm-admin game-guild game-inbox
+  game-mail game-mall game-match game-payment game-rank game-team game-trade
 )
 
 # game-battle 的端口（与 game-battle application.yaml 的缺省一致）：Dubbo 控制面、客户端直连面、管理端口（actuator 与 dev 接口 /admin/battle/dev/*）
@@ -379,11 +438,12 @@ MATCH_MGMT_PORT=18113
 SCENE_NODES=(
   "game-scene   21000 21100 18104"
   "game-scene-2 21001 21101 18114"
+  "game-scene-3 21002 21102 18124"
 )
 
-# 区 2 的实例（GAME_ZONES=2 才起；端口按 zone-travel-spec §5.13：避开 game-scene-2 的 21001 / 21101 / 18114 与批次 5.1 规划的 21002 / 18124）。
-# 没有并进上面的 SCENE_NODES / SERVICES：SCENE_NODES 是区 1 的节点表，battle-crash-window.sh 与它逐字相同、按「第 1 / 2 行 = 区 1 的两个节点」
-# 取用；SERVICES 的十五项与次序由 game-gate 的 LocalSliceOrderTest 钉着。区 2 的两个实例在主循环里紧跟区 1 的同类起。
+# 区 2 的实例（GAME_ZONES=2 才起；端口避开上面三个节点的，zone-travel-spec §5.13）。
+# 没有并进上面的 SCENE_NODES / SERVICES：SCENE_NODES 是区 1 的节点表，battle-crash-window.sh 与它逐字相同、当作「区 1 的全部节点」
+# 取用；SERVICES 的条目与次序由 game-gate 的 LocalSliceOrderTest 钉着。区 2 的两个实例在主循环里紧跟区 1 的同类起。
 # 场景节点：实例名 节点链路 link-port 资产通道 asset-rpc-port 管理端口 server.port；gate：实例名 客户端端口 client-port 管理端口 server.port
 ZONE2_ID=2
 ZONE2_SCENE_NODE="game-scene-z2 21010 21110 18115"
@@ -413,6 +473,7 @@ launch() {
     exit 1
   fi
   echo "启动 $instance ($jar)"
+  archive_previous_log "run/logs/$instance.log"
   (sql_boot_environment "$instance" "$module" && exec java -jar "$jar" "$@") > "run/logs/$instance.log" 2>&1 &
   echo $! > "run/pids/$instance.pid"
 }
@@ -585,7 +646,7 @@ wait_battle_ready() {
   done
 }
 
-# game-match 就绪（批次 6.4，match-spec §9.8）：进程按「密钥 / 配置表 / 预算检查 → 占发号租约 → 建评分表 → 导出 Dubbo（20888）→ 起凑单 →
+# game-match 就绪（批次 6.4，match-spec §9.8）：进程按「密钥 / 配置表 / 预算检查 → 占发号租约 → 核对评分表结构 → 导出 Dubbo（20888）→ 起凑单 →
 # 起评分消费 → 打就绪日志」的顺序起来，任何一步失败即退出。只等端口不够：端口在导出 Dubbo 那一步就开了，而凑单或评分消费起不来时
 # 进程随即关闭上下文退出——只看端口会把一个正在退出的进程报成就绪。所以端口能连之后再等日志里出现「match 已就绪」
 # （game-match 的 MatchLifecycle 在凑单、观战清扫与评分消费都起来之后打这一行；改那行日志的措辞要同步这里）。
@@ -606,6 +667,21 @@ wait_match_ready() {
     sleep 1
   done
 }
+
+# 建表与补列只在这里发生：起任何常驻进程之前，逐个模块用同一个可执行 jar 跑 --migrate（可重复执行，结构一致时什么都不改）。
+# 要全部跑完再起进程：有的服务启动时还要核别的模块的表（game-data 核 gateway 的三张）。输出直接到控制台，任何一个不是 0 就停下。
+migrate_schemas() {
+  local module jar
+  for module in "${MIGRATED_MODULES[@]}"; do
+    jar=$(ls "$module"/target/"$module"-*.jar 2>/dev/null | grep -v -- '-plain' | head -1 || true)
+    if [[ -z "$jar" ]]; then
+      echo "no runnable jar for $module, run ./mvnw -DskipTests install first" >&2
+      return 1
+    fi
+    java -jar "$jar" --migrate || { echo "$module --migrate exited with $?, no process was started" >&2; return 1; }
+  done
+}
+migrate_schemas || exit 1
 
 for entry in "${SERVICES[@]}"; do
   read -r name ports <<<"$entry"

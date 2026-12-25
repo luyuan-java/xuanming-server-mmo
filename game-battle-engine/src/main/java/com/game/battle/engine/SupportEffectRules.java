@@ -1,5 +1,7 @@
 package com.game.battle.engine;
 
+import com.game.localization.ServerTextIds;
+import com.game.proto.EquipmentArtifactSource;
 import com.game.proto.EquipmentEffects;
 import com.game.proto.SupportEffectSource;
 import com.game.proto.SupportEffectSummary;
@@ -7,6 +9,7 @@ import com.game.proto.SupportSkillPreview;
 import com.game.table.BuffTable;
 import com.game.table.SkillTable;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Optional;
@@ -88,16 +91,31 @@ public final class SupportEffectRules {
             part.setEquipmentCapBps(capBps);
             for (var artifact : equipment.getArtifactsList()) {
                 if (artifact.getEffectId() != kind + 3) continue;
-                String condition = kind == 1 ? "主目标首段即时治疗且气血≤" + artifact.getHealthThresholdBps() / 100.0 + "%" : "主目标首个独立容量盾";
-                if (artifact.getPerRoundLimit() > 0) condition += "，每回合" + artifact.getPerRoundLimit() + "次";
-                if (artifact.getBattleLimit() > 0) condition += "，每场" + artifact.getBattleLimit() + "次";
                 part.addSources(SupportEffectSource.newBuilder().setKind(4).setItemId(artifact.getItemId())
                         .setEffectKind(kind).setConditional(true).setRawBonusBps(artifact.getBonusBps())
-                        .setName(com.game.localization.ServerTextIds.encodeTable("EquipArtifact", artifact.getEffectId(), "name"))
-                        .setReason(condition + "，不计常驻总计"));
+                        .setName(ServerTextIds.encodeTable("EquipArtifact", artifact.getEffectId(), "name"))
+                        .setReason(artifactCondition(artifact, kind == 2)));
             }
         }
         return summary;
+    }
+
+    /** 治疗 / 护盾法宝的触发条件说明，下发文案令牌由客户端按语种渲染：次数上限没配的不提。 */
+    private static String artifactCondition(EquipmentArtifactSource artifact, boolean shield) {
+        String perRound = Integer.toUnsignedString(artifact.getPerRoundLimit());
+        String perBattle = Integer.toUnsignedString(artifact.getBattleLimit());
+        boolean hasPerRound = artifact.getPerRoundLimit() != 0, hasPerBattle = artifact.getBattleLimit() != 0;
+        if (shield) {
+            return hasPerRound && hasPerBattle ? ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_SHIELD_BOTH_FMT, perRound, perBattle)
+                    : hasPerRound ? ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_SHIELD_ROUND_FMT, perRound)
+                    : hasPerBattle ? ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_SHIELD_BATTLE_FMT, perBattle)
+                    : ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_SHIELD_BASE);
+        }
+        String threshold = BigDecimal.valueOf(Integer.toUnsignedLong(artifact.getHealthThresholdBps()), 2).stripTrailingZeros().toPlainString();
+        return hasPerRound && hasPerBattle ? ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_HEAL_BOTH_FMT, threshold, perRound, perBattle)
+                : hasPerRound ? ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_HEAL_ROUND_FMT, threshold, perRound)
+                : hasPerBattle ? ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_HEAL_BATTLE_FMT, threshold, perBattle)
+                : ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_ARTIFACT_HEAL_BASE_FMT, threshold);
     }
 
     public static Optional<SupportSkillPreview> preview(SkillTable skill, BuffTable effect, int level, int rank,

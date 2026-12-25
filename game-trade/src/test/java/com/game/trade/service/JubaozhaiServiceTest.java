@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.common.deadline.Deadline;
 import com.game.common.deadline.Deadline.DependencyException;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.trade.BrowseListingsRequest;
 import com.game.proto.trade.BrowseListingsResponse;
@@ -44,6 +45,7 @@ import com.game.trade.store.ListingStatuses;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
@@ -162,7 +164,7 @@ class JubaozhaiServiceTest {
         BrowseListingsResponse resp = zone().browseListings(PLAYER_B, browse().setZoneFilter(ZONE_B).build(), budget());
 
         assertThat(resp.hasErrorMessage()).isFalse();
-        assertThat(f.store.lastQuery.marketZone()).isEqualTo(ZONE_A);
+        assertThat(f.store.lastQuery.marketZones()).containsExactly(ZONE_A);
         assertThat(f.homes.calls).containsExactly(PLAYER_B);
         assertThat(resp.getMarketScope()).isEqualTo(MarketScope.MARKET_SCOPE_ZONE);
         assertThat(resp.getServerNowMs()).isEqualTo(NOW_MS);
@@ -177,9 +179,29 @@ class JubaozhaiServiceTest {
                     .browseListings(PLAYER_B, browse().setZoneFilter(filter).build(), budget());
 
             assertThat(resp.hasErrorMessage()).isFalse();
-            assertThat(fx.store.lastQuery.marketZone()).isEqualTo(filter);
+            assertThat(fx.store.lastQuery.marketZones()).isEqualTo(filter == 0 ? List.of() : List.of(filter));
             assertThat(fx.homes.calls).isEmpty();
             assertThat(resp.getMarketScope()).isEqualTo(MarketScope.MARKET_SCOPE_GLOBAL);
+        }
+    }
+
+    /** 合服不改写 market_zone：目标区买家要同时查到合进来的原始区；按 zone_filter 查源区或目标区，查到的也是同一组。 */
+    @Test
+    void 浏览_合服后按区查询带上合进来的原始区_回给客户端的是最终区() {
+        record Case(MarketScope scope, long caller, int filter) {
+        }
+        for (Case c : List.of(new Case(MarketScope.MARKET_SCOPE_ZONE, PLAYER_B, 0), new Case(MarketScope.MARKET_SCOPE_ZONE, PLAYER_C, 0),
+                new Case(MarketScope.MARKET_SCOPE_GLOBAL, PLAYER_B, ZONE_A), new Case(MarketScope.MARKET_SCOPE_GLOBAL, PLAYER_B, ZONE_B))) {
+            TradeServiceFixture fx = new TradeServiceFixture();
+            fx.mergedZones = MergedZoneResolver.of(Map.of(ZONE_B, ZONE_A));
+            fx.store.total = 1;
+            fx.store.page = List.of(onSale(11, PLAYER_A, ZONE_B));
+
+            BrowseListingsResponse resp = fx.service(c.scope()).browseListings(c.caller(), browse().setZoneFilter(c.filter()).build(), budget());
+
+            assertThat(resp.hasErrorMessage()).as(c.toString()).isFalse();
+            assertThat(fx.store.lastQuery.marketZones()).as(c.toString()).containsExactly(ZONE_A, ZONE_B);
+            assertThat(resp.getListingsList()).singleElement().satisfies(l -> assertThat(l.getMarketZone()).isEqualTo(ZONE_A));
         }
     }
 
@@ -215,9 +237,8 @@ class JubaozhaiServiceTest {
                 new Case(45, 9999, 50, 3, 20, 3, 40, 45),            // 页长超上限钳到 20，页码超末页按末页
                 new Case(9, 2, 4, 2, 4, 3, 4, 9),                    // 客户端显式页长 4
                 new Case(0, 5, 10, 1, 10, 1, 0, 0),                  // 空结果
-                new Case(100_000, 500, 20, 100, 20, 5000, 1980, 100_000),  // 页码上限 100，page_count 不封顶（N1）
-                new Case(45, 0xFFFF_FFFF, 0xFFFF_FFFF, 3, 20, 3, 40, 45), // uint32 位模式：-1 不能当成小于上限
-                new Case(1L << 32, 1, 20, 1, 20, (int) ((1L << 32) / 20 + 1), 0, 0xFFFF_FFFF)); // total_count 饱和
+                new Case(100_000, 500, 20, 100, 20, 100, 1980, 2000),      // 页码上限 100：只数翻得到的 2000 条
+                new Case(45, 0xFFFF_FFFF, 0xFFFF_FFFF, 3, 20, 3, 40, 45)); // uint32 位模式：-1 不能当成小于上限
         for (Case c : cases) {
             TradeServiceFixture fx = new TradeServiceFixture();
             fx.store.total = c.total();
@@ -550,6 +571,24 @@ class JubaozhaiServiceTest {
         assertRejectOnly(unmapped, TradeTips.HOME_ZONE_UNKNOWN);
     }
 
+    /** 可见性按最终区判：源区商品合服之后对目标区买家可见、也能收藏，字段是最终区；撤销合服就恢复不可见。 */
+    @Test
+    void 详情与收藏_合服后源区商品对目标区买家可见() {
+        f.store.listings.put(21L, onSale(21, PLAYER_C, ZONE_B));
+        GetListingDetailRequest detail = GetListingDetailRequest.newBuilder().setListingId(21).build();
+        assertRejectOnly(zone().getListingDetail(PLAYER_B, detail, budget()), TradeTips.LISTING_NOT_FOUND);
+
+        f.mergedZones = MergedZoneResolver.of(Map.of(ZONE_B, ZONE_A));
+        GetListingDetailResponse merged = zone().getListingDetail(PLAYER_B, detail, budget());
+        assertThat(merged.hasErrorMessage()).isFalse();
+        assertThat(merged.getDetail().getSummary().getMarketZone()).isEqualTo(ZONE_A);
+        assertThat(zone().setFavorite(PLAYER_B, SetFavoriteRequest.newBuilder().setListingId(21).setFavorite(true).build(), budget())
+                .getFavorite()).isTrue();
+
+        f.mergedZones = MergedZoneResolver.of(Map.of());
+        assertRejectOnly(zone().getListingDetail(PLAYER_B, detail, budget()), TradeTips.LISTING_NOT_FOUND);
+    }
+
     // ================================================================ 货架（:829-871）
 
     @Test
@@ -573,6 +612,10 @@ class JubaozhaiServiceTest {
         assertThat(resp.getListings(0).getIsFavorite()).isTrue();
         assertThat(resp.getListings(1).getPhase()).isEqualTo(ListingPhase.LISTING_PHASE_ENDED);
         assertThat(GetMyShelfResponse.getDescriptor().findFieldByName("market_scope")).isNull();
+
+        f.mergedZones = MergedZoneResolver.of(Map.of(ZONE_A, ZONE_B));
+        assertThat(zone().getMyShelf(PLAYER_A, GetMyShelfRequest.getDefaultInstance(), budget()).getListingsList())
+                .as("货架上的区号也是最终区").allMatch(l -> l.getMarketZone() == ZONE_B);
     }
 
     @Test

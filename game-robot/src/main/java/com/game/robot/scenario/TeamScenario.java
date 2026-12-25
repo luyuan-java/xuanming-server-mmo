@@ -6,6 +6,8 @@ import com.game.proto.EnterSceneC2SResponse;
 import com.game.proto.EnterSceneS2C;
 import com.game.proto.SceneInfoComp;
 import com.game.proto.TipInfoMessage;
+import com.game.proto.TravelToZoneRequest;
+import com.game.proto.TravelToZoneResponse;
 import com.game.proto.login.LeaveGameRequest;
 import com.game.proto.team.ApplyJoinTeamRequest;
 import com.game.proto.team.CreateTeamRequest;
@@ -60,6 +62,8 @@ import java.util.function.Predicate;
  *   <li>S3 邀请 D（D 收 215）→ D 的 ListMyInvites 里有 → D 拒绝，A 收 INVITE_CHANGED 且其中没有 D → 再邀请 → D 接受（Go :318-359）；</li>
  *   <li>S4 踢 D：D 收 team_id = 0 的 MEMBER_KICKED，membership_epoch 变大；A → B → A 转让（Go :361-398）；</li>
  *   <li>S5 D 申请、A 拒绝 → D 收 203 APPLICATION_REJECTED（actor = 队长 A）（Go :400-419）；</li>
+ *   <li>S5b 队员 B 在队里点跨区传送 → 3026，留在原地（Go :427-436）。scene 判「在不在队伍里」不看自己缓存的队伍号，先向组队权威现读一次、
+ *       读完才执行；回的是 3027 = scene 没读到组队权威。目标区只要不是本区就行：查目标区之前就被拒绝；</li>
  *   <li>S6 A 换图（World 表候选，同 {@link ReconnectScenario}）→ B 10 s 内收到 79，scene_id 等于 A 的新场景（Go :421-439；
  *       跟随由 game-scene 实现，team-spec §6.10）；</li>
  *   <li>开战拒绝码（批次 6.4，match-spec §15.5；这一条与下面两条在 {@link TeamMatchSteps}）：非队长 B 发 211 → 4018；A 发 211(2)
@@ -144,6 +148,7 @@ public final class TeamScenario {
     private final int notifyEvent;
     private final int enterScene;
     private final int notifyEnterScene;
+    private final int travelToZone;
     private final int leaveGame;
     private final int sendTip;
     private final CheckReport report = new CheckReport();
@@ -200,6 +205,7 @@ public final class TeamScenario {
         this.notifyEvent = registry.requireId(SERVICE, "NotifyTeamEvent");
         this.enterScene = registry.requireId("SceneSceneClientPlayer", "EnterScene");
         this.notifyEnterScene = registry.requireId("SceneSceneClientPlayer", "NotifyEnterScene");
+        this.travelToZone = registry.requireId(TravelScenario.TRAVEL_SERVICE, TravelScenario.TRAVEL_METHOD);
         this.leaveGame = registry.requireId("ClientPlayerLogin", "LeaveGame");
         this.sendTip = registry.requireId("SceneClientPlayerCommon", "SendTipToClient");
     }
@@ -434,6 +440,13 @@ public final class TeamScenario {
                 "S5 D 收到 203 APPLICATION_REJECTED（actor = 队长 A）",
                 rejectedEvent.map(ev -> "actor_id=" + uid(ev.getActorId()))
                         .orElse(PUSH_TIMEOUT.toSeconds() + " s 内没收到" + d.describeSince(dMark)), REF);
+
+        // ---- S5b：队员在队伍里点跨区传送 → 组队中不能传送 ----
+        steps.step("s5b-travel-in-team", report);
+        int travelTip = b.call(travelToZone, TravelToZoneRequest.newBuilder().setTargetZoneId(zoneId + 1).build(), TravelToZoneResponse.parser())
+                .getErrorMessage().getId();
+        report.check(travelTip == TravelScenario.TIP_IN_TEAM, "S5b 队员 B 在队里点跨区传送 → " + TravelScenario.TIP_IN_TEAM,
+                "tip=" + travelTip + (travelTip == TravelScenario.TIP_TRAVEL_FAILED ? "（scene 没读到组队权威）" : ""), REF);
 
         // ---- S6：A 换图，B 跟随 ----
         steps.step("s6-follow", report);

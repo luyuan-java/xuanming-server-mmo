@@ -66,7 +66,7 @@ public final class GuildWorkerPool implements Executor, AutoCloseable, MeterBind
         pool.shutdown();
         try {
             if (!pool.awaitTermination(drainTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                log.warn("{} 线程池 {} 内未排空，中断剩余任务", name, drainTimeout);
+                log.warn("[guild] pool {} did not drain within {}, interrupting the remaining tasks", name, drainTimeout);
                 pool.shutdownNow();
             }
         } catch (InterruptedException e) {

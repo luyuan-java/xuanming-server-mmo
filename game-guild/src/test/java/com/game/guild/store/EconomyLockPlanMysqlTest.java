@@ -77,11 +77,11 @@ class EconomyLockPlanMysqlTest {
                 new PlanCase("Q4 BUMP_SEQ", JdbcEconomyStore.BUMP_SEQ, List.of(NOW, MEMBER, DEBIT), "guild_player_op_seq",
                         POINT_WRITE),
                 // guild_asset_op（位置 6）：提前截止的点锁与点改
-                new PlanCase("O2 LOCK_ASSET_OP", JdbcEconomyStore.LOCK_ASSET_OP, List.of(OP_ID), "guild_asset_op", LOCK_READ),
+                new PlanCase("O2 LOCK_ASSET_OP", JdbcEconomyStore.LOCK_ASSET_OP, List.of(OP_ID, MEMBER), "guild_asset_op", LOCK_READ),
                 new PlanCase("O3 ACCELERATE_DONATION_DEADLINE", JdbcEconomyStore.ACCELERATE_DONATION_DEADLINE,
-                        List.of(NOW, NOW, NOW, OP_ID, pending, NOW), "guild_asset_op", POINT_WRITE),
+                        List.of(NOW, NOW, NOW, OP_ID, MEMBER, pending, NOW), "guild_asset_op", POINT_WRITE),
                 // O6：非锁定的单行回读，只断言走主键
-                new PlanCase("O6 SELECT_OP_STATE", JdbcEconomyStore.SELECT_OP_STATE, List.of(OP_ID), "guild_asset_op", null)));
+                new PlanCase("O6 SELECT_OP_STATE", JdbcEconomyStore.SELECT_OP_STATE, List.of(OP_ID, MEMBER), "guild_asset_op", null)));
         // 夹具行的截止在 NOW 之后，O3 的 deadline_ms > ? 对它成立
         org.assertj.core.api.Assertions.assertThat(EconomyFixtures.record(db, OP_ID).getDeadlineMs()).isEqualTo(NOW + DEADLINE_MS);
     }

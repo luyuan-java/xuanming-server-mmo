@@ -17,7 +17,7 @@ MMORPG 服务器的 **Java 实现**，与 C++/Go 版（[luyuan-cpp/xuanming-serv
 
 | 领域 | 当前状态 | 现状说明 |
 |---|---|---|
-| **Java 21 全链路服务** | ✅ 主体已落地 | 36 个 Maven 模块覆盖接入（`game-gateway`/`game-gate`）、场景（`game-scene`/`game-scene-manager`）、确定性回合引擎与战斗节点（`game-battle-engine`/`game-battle`）、社交/交易/匹配/帮会/支付/审核/GM 全套后端，以及 `game-robot` 端到端探针 |
+| **Java 21 全链路服务** | ✅ 主体已落地 | 37 个 Maven 模块覆盖接入（`game-gateway`/`game-gate`）、场景（`game-scene`/`game-scene-manager`）、确定性回合引擎与战斗节点（`game-battle-engine`/`game-battle`）、社交/交易/匹配/帮会/支付/审核/GM 全套后端，以及 `game-robot` 端到端探针 |
 | **玩法与契约对齐** | ✅ 主体已对齐 | 同步 152 份契约 proto 与 83 张配表；已对齐首领试炼与试炼志 V4、十季赛季技印（S1–S10）、战前禁选 V2（含护招破禁）、万象残局坊 V1.5、帮会全天帮战 V2.5、江湖恩怨生死状一期、反打卡治理 V1 等核心玩法 |
 | **持续增量同步** | 🟡 持续推进中 | 最新增量特性（如五行幻境 V2 等）及跨 zone 真切片端到端联调按 [PARITY.md](PARITY.md) 持续同步与核销 |
 | **合规与上线前门禁** | ⏳ 发版前待补齐 | 已内置实名防沉迷、7 天注销、UGC 内容审核及默认关闭的商业化合规门禁；上线前待完成生产级压测、全端真机发包与运维演练 |
@@ -51,7 +51,8 @@ Redis（Redisson）：节点目录 / 节点号租约 / 玩家在线目录与推�
   匹配池不分区：两个区的玩家可以凑成同一局 1V1，各自的结算回到各自区的 scene。
 - **battle**：回合制战斗房间。客户端凭票据直连 game-battle，不经 gate（大厅连接上的战斗上行由 gate 当场拒绝）；确认与结算经 Dubbo 发给 scene，结算先落 Redis 再投递，未销账的定时重投；打完的对局结果发到 Kafka。
 - **data**：scene 把资产流水与玩家快照发到 Kafka，game-data 消费后幂等落库，并提供带令牌的运维接口（流水查询、GM 快照与差异、回档）。
-- 详细设计：[docs/design/architecture.md](docs/design/architecture.md)；选型与理由：[docs/design/tech-stack.md](docs/design/tech-stack.md)。
+- 详细设计：[docs/design/architecture.md](docs/design/architecture.md)；选型与理由：[docs/design/tech-stack.md](docs/design/tech-stack.md)；上线后改不了的参数：[docs/design/launch-irreversible-parameters.md](docs/design/launch-irreversible-parameters.md)。
+- 发版、部署与日常运维：[docs/ops/release-and-deploy.md](docs/ops/release-and-deploy.md)；集群与外接依赖：[docs/ops/kubernetes.md](docs/ops/kubernetes.md)。
 - 重要玩家消息调研与双版本对照：[持久收件箱、接收端拉取与迁移窗口（2026-10-14）](docs/design/reliable-player-inbox-20261014.md)。
 
 ## 模块
@@ -71,11 +72,13 @@ Redis（Redisson）：节点目录 / 节点号租约 / 玩家在线目录与推�
 | `game-gateway-store` | 区服目录 / 白名单 / 登录公告的库表与读写 |
 | `game-audit` | 资产审计管线的共享件：流水消息格式与 Kafka topic 规格（对局结果 topic 的规格也在这里） |
 | `game-gateway` `game-gate` `game-login` `game-scene-manager` `game-scene` | 接入与场景进程：分配 gate 与 HTTP 登录、客户端接入与路由、登录建角、场景分配、场景与玩家逻辑 |
-| `game-friend` `game-chat` `game-team` `game-guild` `game-trade` | 社交与经济后端进程（Dubbo 服务）：好友、聊天、组队、帮会、聚宝斋只读面 |
+| `game-friend` `game-chat` `game-team` `game-guild` `game-trade` | 社交与经济后端进程（Dubbo 服务）：好友、聊天、组队、帮会、交易 |
+| `game-mail` `game-rank` `game-mall` `game-payment` | 邮件与附件到账、通用排行与榜奖、官方商城与人民币寄售的订单、充值收款与退款 |
 | `game-match` | 匹配进程（Dubbo 服务）：排队、凑单、开局管线与补偿、战斗票据补签、评分、切磋，整队开战与帮会活动开战的 match 侧，观战的 match 侧（观战、可观战列表、开局前清退观众） |
 | `game-battle` | battle 节点进程：回合制战斗房间，客户端凭票据直连（不经 gate），结算经发件箱投给 scene，对局结果经 Kafka 发给 match |
 | `game-data` | 审计与运维数据服务进程：资产流水与玩家快照经 Kafka 落库，带令牌的运维接口（查询、GM 快照与差异、回档） |
 | `game-robot` | 端到端探针客户端：按客户端契约跑各验收场景，不是服务端进程 |
+| `game-ops` | 运维命令行：发布流水线的各步、K8s 上的部署前检查、注入秘密、开区关区、逐台替换与回滚，不是服务端进程 |
 
 各模块的职责、端口与线程模型见 [docs/design/architecture.md](docs/design/architecture.md) §2。
 
@@ -97,11 +100,11 @@ export GAME_LOGIN_DEV_PASSWORD=...    # 开发模式登录口令
 export GAME_NODE_LINK_SECRET=...      # gate ↔ scene 链路握手密钥
 export GAME_DUBBO_SECRET=...          # Dubbo 调用方鉴权密钥（各进程读同一个值）
 # export GAME_NAMESPACE=game          # 可选：部署命名空间（缺省 game，名字与以前完全相同）；同一套 MySQL / Redis / Kafka 上起第二个游戏时换一个值
-tools/local/start-slice.sh            # 按依赖顺序启动 13 个进程（local profile，Dubbo 直连，不需要 Nacos）
+tools/local/start-slice.sh            # 按依赖顺序启动 20 个进程（local profile，Dubbo 直连，不需要 Nacos）
 tools/local/stop-slice.sh             # 哪种切片都用同一条命令停（只看 PID 文件）
 
-GAME_SCENE_NODES=2 tools/local/start-slice.sh   # 区 1 再起一个 scene 节点（跨节点换图）
-GAME_ZONES=2 tools/local/start-slice.sh         # 再起区 2 的 scene 与 gate，共 15 个进程（跨区 1V1）；两个开关可以同时用
+GAME_SCENE_NODES=2 tools/local/start-slice.sh   # 区 1 再起一个 scene 节点（跨节点换图）；最多 3 个（疏散与强杀之后还要剩两台）
+GAME_ZONES=2 tools/local/start-slice.sh         # 再起区 2 的 scene 与 gate，共 22 个进程（跨区 1V1）；两个开关可以同时用
 ```
 
 > **从改名前的版本升级**（2026-10-12 起 `xm` 前缀统一改为 `game`）：先用改名前版本的 `stop-slice.sh` 停掉旧切片（新脚本只认 `run/pids/game-*.pid`；
@@ -114,18 +117,19 @@ GAME_ZONES=2 tools/local/start-slice.sh         # 再起区 2 的 scene 与 gate
 > `-Dgame.namespace` 两边也都认），一个部署的全部进程与命令行工具必须同值，定下后不能改。
 > 起切片时写 `GAME_NAMESPACE=t1 tools/local/start-slice.sh`：脚本先校验；本检出已有切片在跑就拒绝（先 `stop-slice.sh`）；再把生效的值记进 `run/game-namespace`
 > （`battle-crash-window.sh` 读回核对，`stop-slice.sh` 停完后删掉）；设成空串不会被换成 `game`，照样拒绝。在 export 过 `GAME_NAMESPACE` 的 shell 里照样可以跑
-> `./mvnw test`（surefire 不把它传给测试进程），但不要给 mvn 传 `-Dgame.namespace`（AGENTS.md §4）。**库名必须等于命名空间**：连库的服务进程与三个命令行工具（AuditFallbackReplay、assetopfix、PasswordAdmin）启动时核对 `DATABASE()`，
+> `./mvnw test`（surefire 不把它传给测试进程），但不要给 mvn 传 `-Dgame.namespace`（AGENTS.md §4）。**库名必须等于命名空间**：连库的服务进程与命令行工具（assetopfix、PasswordAdmin 等）启动时核对 `DATABASE()`，
 > 库名不叫 `game` 的存量环境升级前先看 [db-migrations.md M13](docs/design/db-migrations.md)。
 > nacos profile 下 Nacos namespace 不随它自动变：多个部署共用一个 Nacos 时在 `GAME_NACOS_ADDR` 里带 `?namespace=<ID>`（或用 Dubbo 的配置项 `dubbo.registry.parameters.namespace`）
 > 显式配置，并先在 Nacos 建好 ID 等于该值的命名空间；不设则落在 public（与以前相同）。环境变量 `DUBBO_REGISTRY_PARAMETERS_NAMESPACE` Dubbo 不认，别用。
 > 这是命名隔离，不是安全边界；细节见 [architecture.md §6.2](docs/design/architecture.md)。
 
-进程清单与启动顺序以 `tools/local/start-slice.sh` 的 `SERVICES` 为准（scene-manager、login、friend、chat、match、team、guild、trade、data、scene、gate、gateway、battle；`GAME_SCENE_NODES=2` 时多起一个 scene 节点 `game-scene-2`）。
-`GAME_ZONES=2` 时在这十三项之外再起区 2 的两个实例（它们不在 `SERVICES` 里，各自紧跟区 1 的同类启动）：`game-scene-z2`（节点链路 21010、资产通道 21110、管理端口 18115）与 `game-gate-z2`（客户端 11010、管理端口 18123），其余进程两个区共用；
+进程清单与启动顺序以 `tools/local/start-slice.sh` 的 `SERVICES` 为准（`GAME_SCENE_NODES=2` / `3` 时多起 scene 节点 `game-scene-2`、`game-scene-3`）。
+`GAME_ZONES=2` 时在这份清单之外再起区 2 的两个实例（它们不在 `SERVICES` 里，各自紧跟区 1 的同类启动）：`game-scene-z2`（节点链路 21010、资产通道 21110、管理端口 18115）与 `game-gate-z2`（客户端 11010、管理端口 18123），其余进程两个区共用；
 区 2 的 scene / gate 节点号也是 1 号（节点号按区分配，与区 1 同号是有意的）。区 2 在区服列表里的状态由脚本跟着 `GAME_ZONES` 改：=2 时置为开放（库里还没有这个区就建出来），=1 时置为维护，脚本等区服列表反映出来才报「全部就绪」。
 区 2 的客户端入口是 `assign-gate` 带 `{"zone_id":2}`。
 次序里有一条硬约束：静态直连的 Dubbo 提供方要先于调用方启动，所以 game-match（Dubbo 20888、管理端口 18113）排在 game-team 与 game-gate 之前；运行中单独重启某个后端后，调用方到它的连接约一分钟才重连上。
-运维令牌、GM 停机密钥、帮会资产指令签名密钥、战斗票据密钥没设环境变量时由脚本生成到 `run/`；日志在 `run/logs/`。
+运维令牌、GM 停机密钥、帮会资产指令签名密钥、战斗票据密钥没设环境变量时由脚本生成到 `run/`；日志在 `run/logs/`，
+以前各轮的在 `run/logs/archive/<启动时刻>/`（目录名是挪走它的那次启动的时刻；每个文件各留最近 20 代、合计至多 32 MiB）。
 
 端到端验收用 `game-robot`（按客户端契约跑登录、移动、组队、帮会、匹配与战斗、观战、跨区 1V1、跨 zone 传送、战斗结算、GM 回档等场景，退出码即结论），在同一个 shell 里执行：
 `java -jar game-robot/target/game-robot-*.jar smoke`；场景与选项见 `java -jar game-robot/target/game-robot-*.jar --help` 与 [game-robot/README.md](game-robot/README.md)。

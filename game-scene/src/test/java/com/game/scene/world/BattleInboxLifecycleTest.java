@@ -153,23 +153,74 @@ class BattleInboxLifecycleTest {
         assertThat(next.repo.pendingProgress()).isZero();
     }
 
-    @Test void 已转出或永久缺配置宝宝只跳子效果_铸号失败仍首副作用前DEFER() {
+    @Test void 已转出的宝宝只跳子效果_种类本节点查不到整笔延后_铸号失败仍首副作用前DEFER() {
         var f = new Fixture(); ScenePlayer player = f.enter(PlayerState.getDefaultInstance());
         var missingPet = source(15, 10).toBuilder().addPets(BattlePetSettlementData.newBuilder().setPetId(9001)).build();
         assertThat(f.battle.applyInbox(player, missingPet).outcome()).isEqualTo(BattleSettlementService.Outcome.APPLIED);
         assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(10);
         var configured = new Fixture();
         var pet = com.game.player.store.state.PetEntry.newBuilder().setPetId(9002).setPetTableId(999999).setLevel(1).setHealth(17).build();
-        ScenePlayer retired = configured.enter(PlayerState.newBuilder().setPets(com.game.player.store.state.PetState.newBuilder().addPets(pet)).build());
-        var beforePets=retired.pets().toState();
-        assertThat(configured.battle.applyInbox(retired,source(18,10).toBuilder().addPets(BattlePetSettlementData.newBuilder().setPetId(9002)).build()).outcome())
-                .isEqualTo(BattleSettlementService.Outcome.APPLIED);
-        assertThat(retired.wallet().balance(Wallet.GOLD)).isEqualTo(10);assertThat(retired.pets().toState()).isEqualTo(beforePets);
+        ScenePlayer newer = configured.enter(PlayerState.newBuilder().setPets(com.game.player.store.state.PetState.newBuilder().addPets(pet)).build());
+        PlayerState untouched = newer.persistentState();
+        assertThat(configured.battle.applyInbox(newer,source(18,10).toBuilder().addPets(BattlePetSettlementData.newBuilder().setPetId(9002)).build()).outcome())
+                .as("宝宝还在身上，它的种类这个节点还不认识：跳过就永久丢掉战后终值").isEqualTo(BattleSettlementService.Outcome.DEFERRED);
+        assertThat(newer.persistentState()).isEqualTo(untouched);
         var mint = new Fixture(); ScenePlayer blocked = mint.enter(PlayerState.getDefaultInstance());
         PlayerState before = blocked.persistentState();mint.failMint = true;
         var dropped = source(19, 10).toBuilder().addItemsGained(BattleItemEntry.newBuilder().setItemTableId(11).setCount(1)).build();
         assertThat(mint.battle.applyInbox(blocked, dropped).outcome()).isEqualTo(BattleSettlementService.Outcome.DEFERRED);
         assertThat(blocked.persistentState()).isEqualTo(before);
+    }
+
+    /** 物品表的行只增不删：查不到 = 这一行还没热更到本节点，剔掉它就是丢玩家的东西。热更之后同一条重投照发。 */
+    @Test void 掉落或消耗的物品本节点还不认识_整笔延后零副作用_热更到那一行后重投照发() {
+        int newItem = 999_999;
+        var f = new Fixture(); ScenePlayer player = f.enter(PlayerState.getDefaultInstance());
+        var gained = source(31, 10).toBuilder().addItemsGained(BattleItemEntry.newBuilder().setItemTableId(11).setCount(1))
+                .addItemsGained(BattleItemEntry.newBuilder().setItemTableId(newItem).setCount(2)).build();
+        var consumed = source(32, 10).toBuilder().addItemsConsumed(BattleItemEntry.newBuilder().setItemTableId(newItem).setCount(1)).build();
+        PlayerState before = player.persistentState();
+        for (var settlement : List.of(gained, consumed)) {
+            assertThat(f.battle.applyInbox(player, settlement).outcome()).isEqualTo(BattleSettlementService.Outcome.DEFERRED);
+            assertThat(player.persistentState()).as("货币、背包、账本都不动").isEqualTo(before);
+        }
+
+        var config = org.mockito.Mockito.spy(BattleFixture.CONFIG);
+        var items = org.mockito.Mockito.mock(com.game.table.ItemRows.class);
+        var rows = new ArrayList<>(BattleFixture.CONFIG.item().all());
+        rows.add(rows.stream().filter(row -> row.getId() == 11).findFirst().orElseThrow().toBuilder().setId(newItem).build());
+        org.mockito.Mockito.doReturn(items).when(config).item(); org.mockito.Mockito.when(items.all()).thenReturn(rows);
+        var updated = new BagService(BagTables.from(config), f.ids, f.audit, GainAnomalyDetector.off(), SceneMetrics.noop());
+        var service = new BattleSettlementService(f.currency, updated, f.pets, f.missions, f.tables, SceneBattleMetrics.noop(), f.clock, 184);
+        assertThat(service.applyInbox(f.world, player, gained).outcome()).isEqualTo(BattleSettlementService.Outcome.APPLIED);
+        assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(10);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(11)).isEqualTo(1);
+        assertThat(player.bags().bag(BagType.INVENTORY).total(newItem)).isEqualTo(2);
+    }
+
+    /** 两个包都满、邮件也没接上：银两也先不发。玩家腾出一格，下一个 tick 就到账，不用等退避。 */
+    @Test void 背包放不下时整笔延后零副作用_腾出一格后下一个tick就到账() {
+        int single = 3; // 不可叠加：一件占一格
+        var f = new Fixture(); f.bags.withOnInventorySpaceFreed(f.inbox::onBagSpaceFreed);
+        ScenePlayer player = f.enter(PlayerState.getDefaultInstance());
+        for (BagType type : List.of(BagType.INVENTORY, BagType.TEMPORARY)) {
+            long cells = player.bags().bag(type).freeCells();
+            assertThat(f.bags.addItems(player, type, java.util.Map.of(single, cells), AssetAudit.Reason.SYSTEM_GRANT, 0, "").ok()).isTrue();
+            assertThat(player.bags().bag(type).freeCells()).isZero();
+        }
+        var settlement = source(33, 10).toBuilder().addItemsGained(BattleItemEntry.newBuilder().setItemTableId(single).setCount(1)).build();
+        PlayerState full = player.persistentState();
+        assertThat(f.battle.applyInbox(player, settlement)).isEqualTo(new BattleSettlementService.Result(
+                BattleSettlementService.Outcome.DEFERRED, SceneBattleMetrics.SettlementResult.DEFERRED_BAG_FULL));
+        f.fetch().reply(item(1, 33, settlement));
+        assertThat(player.persistentState()).isEqualTo(full);
+
+        assertThat(f.bags.removeClamped(player, BagType.INVENTORY, java.util.Map.of(single, 1L), AssetAudit.Reason.ITEM_DESTROY, 1, "")).isNotEmpty();
+        assertThat(player.wallet().balance(Wallet.GOLD)).as("回调里不续做").isZero();
+        f.inbox.tick();
+        assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(10);
+        assertThat(player.bags().bag(BagType.INVENTORY).freeCells()).isZero();
+        assertThat(player.inboxLedger().decidedThrough(DOMAIN)).isEqualTo(1);
     }
 
     @Test void 当前battleUsable热更不抹原消耗_真GUID扣减且无关opaque逐字保留() {
@@ -229,6 +280,33 @@ class BattleInboxLifecycleTest {
                 .addItemsGained(BattleItemEntry.newBuilder().setItemTableId(11).setCount(1)).build();
         assertThat(blocked.battle.applyInbox(other,reward).outcome()).isEqualTo(BattleSettlementService.Outcome.DEFERRED);
         assertThat(other.persistentState()).isEqualTo(original);
+    }
+
+    /** 同 C++ {@code PrepareThreeCurrencyInboxExchange} 一组：新集合在场就不再看旧金币字段；近期战果按币种号升序只记实际入账。 */
+    @Test void 多币种逐项入账_旧金币不叠加_被封的只跳那一种() {
+        var f = new Fixture(); ScenePlayer player = f.enter(PlayerState.getDefaultInstance());
+        assertThat(f.currency.block(player, Wallet.DIAMOND)).isZero();
+        var rewards = source(31, 999).toBuilder().addCurrencyGains(gain(Wallet.BOUND_DIAMOND, 3))
+                .addCurrencyGains(gain(Wallet.GOLD, 12)).addCurrencyGains(gain(Wallet.DIAMOND, 7)).build();
+        assertThat(f.battle.applyInbox(player, rewards).outcome()).isEqualTo(BattleSettlementService.Outcome.APPLIED);
+        assertThat(player.wallet().balance(Wallet.GOLD)).isEqualTo(12);
+        assertThat(player.wallet().balance(Wallet.DIAMOND)).isZero();
+        assertThat(player.wallet().balance(Wallet.BOUND_DIAMOND)).isEqualTo(3);
+        assertThat(player.battleResults().findByBattleId(31).getCurrenciesList()).extracting(c -> c.getCurrencyType(), c -> c.getAmount())
+                .containsExactly(org.assertj.core.groups.Tuple.tuple(Wallet.GOLD, 12L), org.assertj.core.groups.Tuple.tuple(Wallet.BOUND_DIAMOND, 3L));
+    }
+
+    @Test void 重复币种_数额越界_任一币种溢出_都整笔延后零副作用() {
+        var f = new Fixture(); ScenePlayer player = f.enter(PlayerState.getDefaultInstance());
+        player.wallet().add(Wallet.DIAMOND, Long.MAX_VALUE);
+        var before = player.persistentState();
+        var good = gain(Wallet.GOLD, 12);
+        for (var bad : List.of(good, gain(Wallet.BOUND_DIAMOND, -1), gain(Wallet.DIAMOND, 1))) {
+            var rewards = source(32, 0).toBuilder().addCurrencyGains(good).addCurrencyGains(bad).build();
+            assertThat(f.battle.applyInbox(player, rewards)).as("%s", bad).isEqualTo(new BattleSettlementService.Result(
+                    BattleSettlementService.Outcome.DEFERRED, SceneBattleMetrics.SettlementResult.DEFERRED_CURRENCY));
+            assertThat(player.persistentState()).as("%s", bad).isEqualTo(before);
+        }
     }
 
     @Test void 消耗相关unknown实例与损坏宠物均在首副作用前拒绝() {
@@ -293,6 +371,9 @@ class BattleInboxLifecycleTest {
         return BattleSettlementData.newBuilder().setPlayerId(7).setBattleId(battle).setGoldGain(gold)
                 .setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN).setHealth(10).setMana(10).build();
     }
+    private static com.game.proto.BattleCurrencyGain gain(int type, long amount) {
+        return com.game.proto.BattleCurrencyGain.newBuilder().setCurrencyType(type).setAmount(amount).build();
+    }
     private static PlayerInboxItem item(long seq, long battle, BattleSettlementData source) {
         return PlayerInboxItem.newBuilder().setSeq(seq).setRequestId(battle).setMsgType(TYPE).setPayload(source.toByteString()).build();
     }
@@ -335,8 +416,8 @@ class BattleInboxLifecycleTest {
         final BattleSettlementService settlements = new BattleSettlementService(currency, bags, pets, missions, tables, SceneBattleMetrics.noop(), clock, 184);
         final PlayerBattleService battle = new PlayerBattleService(new FakeBattleLocks(clock::epochMillis), settlements, tables, pets,
                 player -> com.game.proto.BattleRouting.getDefaultInstance(), TeamFollow.NONE, SceneBattleMetrics.noop(), clock, logic, 144, 150);
-        final InboxService inbox = new InboxService(InboxConsumers.withBattle(currency, battle), transport, clock,
-                new InboxService.Settings(true, 30), () -> 9, () -> 500);
+        final InboxService inbox = new InboxService(InboxConsumers.production(currency, bags, battle, null), transport, clock,
+                SceneMetrics.noop(), new InboxService.Settings(true, 30), () -> 9, () -> 500);
         final SceneWorld world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo, guids::incrementAndGet, clock,
                 SceneMetrics.noop(), player -> { bags.initializeOnLoad(player); pets.initializeOnLoad(player); missions.initializeOnLoad(player); },
                 PlayerSnapshots.NONE, PlayerLocations.NONE, TeamFollow.NONE, CrossNodeSwitch.DISABLED, SceneInstances.DISABLED,

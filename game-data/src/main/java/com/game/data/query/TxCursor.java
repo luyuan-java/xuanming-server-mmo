@@ -37,10 +37,4 @@ public record TxCursor(long timeMs, long txId) {
     public String format() {
         return timeMs + ":" + Long.toUnsignedString(txId);
     }
-
-    /** 与一行比较（时间、流水号无符号）。 */
-    public int compareTo(TransactionLogEntry e) {
-        int c = Long.compare(timeMs, e.getTimeMs());
-        return c != 0 ? c : Long.compareUnsigned(txId, e.getTxId());
-    }
 }

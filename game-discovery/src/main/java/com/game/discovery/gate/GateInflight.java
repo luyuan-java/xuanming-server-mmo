@@ -53,15 +53,7 @@ public final class GateInflight {
         }
     }
 
-    /** 查询 {@code nodeId} 在窗口内的在途票数，顺手淘汰所有过期条目以免下线节点残留。 */
-    public synchronized int count(int nodeId) {
-        long now = nanoClock.getAsLong();
-        pruneAll(now);
-        ArrayDeque<Long> q = handedOut.get(nodeId);
-        return q == null ? 0 : q.size();
-    }
-
-    /** 拍一份各节点窗口内有效在途票数快照，供单次选台或整批放行复用。 */
+    /** 拍一份各节点窗口内有效在途票数快照，供单次选台或整批放行复用；顺手淘汰所有过期条目以免下线节点残留。 */
     public synchronized Map<Integer, Integer> snapshot() {
         long now = nanoClock.getAsLong();
         pruneAll(now);

@@ -12,7 +12,7 @@ import java.util.List;
 /**
  * 账号注销 / 角色删除的跨域挂起预检（角色栅栏，复用 {@link RolePendingFence}）。
  *
- * <p>调用方已持当前事务与角色锁；返回非空原因列表即阻断（如 {@code "role_listed"}、{@code "guild_leader"}、{@code "pending"}），
+ * <p>调用方已持当前事务与角色锁；返回非空原因列表即阻断（取值见 {@link RolePendingFence#removalBlockers}），原样回给申请人；
  * 抛 {@link SQLException} 按 fail-closed 要求稍后重试，绝不当成无挂起放行。
  */
 @FunctionalInterface
@@ -20,6 +20,7 @@ public interface RoleDeletionPrecheck {
 
     String BLOCKER_ROLE_LISTED = "role_listed";
     String BLOCKER_GUILD_LEADER = "guild_leader";
+    /** 说不出更具体的（最后一份存档还没落定）；客户端按「有未完成的游戏内事务」显示。 */
     String BLOCKER_PENDING = "pending";
 
     /**
@@ -36,14 +37,7 @@ public interface RoleDeletionPrecheck {
 
     /** 生产默认全量 SQL 角色栅栏：复用 {@link RolePendingFence} 全部跨域待办表 + 经济锁表 + 帮主检查。 */
     RoleDeletionPrecheck SQL_FULL = (connection, playerId, includeSelfService) -> {
-        Deadline budget = Deadline.after(3000);
-        List<String> out = new ArrayList<>();
-        if (RolePendingFence.economicBlocked(connection, playerId, budget)) {
-            out.add(BLOCKER_ROLE_LISTED);
-        }
-        if (RolePendingFence.blocked(connection, playerId, budget)) {
-            out.add(BLOCKER_PENDING);
-        }
+        List<String> out = new ArrayList<>(RolePendingFence.removalBlockers(connection, playerId, Deadline.after(3000)));
         if (includeSelfService && isGuildLeader(connection, playerId)) {
             out.add(BLOCKER_GUILD_LEADER);
         }

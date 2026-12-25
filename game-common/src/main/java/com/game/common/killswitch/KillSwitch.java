@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -59,26 +60,37 @@ public final class KillSwitch {
     public static final String INSTANCE_SCOPE = "instance/";
     public static final String FEATURE_SCOPE = "feature/";
 
-    /** Java 侧受保护方法默认集合（会话/资源收尾、补偿与回执，通配与 feature 组均关不掉）。 */
+    /**
+     * Java 侧受保护方法默认集合（会话/资源收尾、补偿与回执，通配与 feature 组均关不掉）：基线 {@code kProtectedMessageIds} 与各 Go 服务
+     * {@code Protected} 名单在本仓库的对应方法。确认参战与个人结算在基线走 Kafka 命令、本来就不经热关停，这里是 Dubbo 调用，所以也列入。
+     * 按全名匹配，写错一个字等于没保护：{@code KillSwitchProviderFilterTest} 核对每个名字都真实存在。
+     */
     public static final Set<String> DEFAULT_PROTECTED_METHODS = Set.of(
             "/com.game.api.ClientMessageService/sessionClosed",
             "/com.game.api.ClientMessageService/abandonEnter",
             "/com.game.api.AccountLoginService/handlePassportEvent",
             "/com.game.api.GuildInternalService/purgeRemovedRole",
             "/com.game.api.MatchInternalService/purgeRemovedRole",
+            "/com.game.api.TradeInternalService/purgeRemovedRole",
+            "/com.game.api.PlayerInboxService/purgeRemovedRole",
+            "/com.game.api.FriendInternalService/purgeRemovedRole",
+            "/com.game.api.MailAdminService/purgeRemovedRole",
+            "/com.game.api.TeamInternalService/purgeRemovedRole",
             "/com.game.api.SceneAssetOpService/abortDebit",
             "/com.game.api.SceneAssetOpService/ackReceipt",
-            "/com.game.api.BattleRoomService/destroyBattle",
-            "/com.game.api.BattleRoomService/cancelBattlePrepare",
-            "/com.game.api.BattleRoomService/unsubscribeSpectate",
-            "/com.game.api.SceneControlService/leaveScene",
-            "/com.game.api.SceneControlService/destroyScene",
-            "/com.game.api.SceneControlService/releaseOwner",
-            "/com.game.api.GateControlService/kickPlayer",
-            "/com.game.api.GateControlService/closeSession",
+            "/com.game.api.SceneBattleService/cancelBattlePrepare",
+            "/com.game.api.SceneBattleService/confirmBattle",
+            "/com.game.api.SceneBattleService/applySettlement",
+            "/com.game.api.BattleNodeService/destroyBattle",
+            "/com.game.api.BattleNodeService/removeObserver",
+            "/com.game.api.MatchInternalService/cancelActivityBattle",
+            "/com.game.api.MatchInternalService/commitBattleOutcome",
+            "/com.game.api.MatchInternalService/getBattleTerminalDecision",
+            "/com.game.api.PlayerInboxService/ackItems",
             "/com.game.api.RankAdminService/removeRankEntry",
             "/loginpb.ClientPlayerLogin/LeaveGame",
-            "/gatepb.GateClientSpectate/UnsubscribeBattleSpectate");
+            "/BattleClientPlayer/StopWatchBattle",
+            "/GateClientSpectate/UnsubscribeSpectate");
 
     /** 同基线 json.Unmarshal：顶层值之后还有内容（多敲的括号、粘贴两遍）算写坏，整条忽略。 */
     private static final ObjectReader JSON = new ObjectMapper().reader()
@@ -121,6 +133,8 @@ public final class KillSwitch {
     }
 
     private static final AtomicReference<KillSwitch> GLOBAL_INSTANCE = new AtomicReference<>();
+    /** 本进程占节点号时用的实例 UUID。占号与装开关谁先谁后不一定，先记在这里，装的时候一并认。 */
+    private static final Set<String> PROCESS_INSTANCES = ConcurrentHashMap.newKeySet();
 
     private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(new Snapshot(Map.of(), 0));
     private final AtomicReference<Identity> identity = new AtomicReference<>(Identity.of(List.of(), List.of()));
@@ -143,6 +157,15 @@ public final class KillSwitch {
 
     public static void installGlobal(KillSwitch killSwitch) {
         GLOBAL_INSTANCE.set(killSwitch);
+        if (killSwitch != null) {
+            PROCESS_INSTANCES.forEach(killSwitch::addInstance);
+        }
+    }
+
+    /** 本进程以 {@code nodeUuid} 占到了节点号：全局开关从此认 {@code instance/<nodeUuid>/} 规则，之后才装上的也认。 */
+    public static void registerProcessInstance(String nodeUuid) {
+        PROCESS_INSTANCES.add(nodeUuid);
+        global().ifPresent(killSwitch -> killSwitch.addInstance(nodeUuid));
     }
 
     public static String typeScopePrefix(String nodeType) {

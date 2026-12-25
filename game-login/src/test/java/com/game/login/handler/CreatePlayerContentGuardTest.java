@@ -10,7 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.game.api.proto.SessionContext;
-import com.game.discovery.zone.ZoneMergeFence;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.login.character.CharacterRules;
 import com.game.login.character.PlayerIdGenerator;
 import com.game.login.character.RoleNameRules;
@@ -26,6 +26,7 @@ import com.game.table.LoginErrorTip;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -55,9 +56,10 @@ class CreatePlayerContentGuardTest {
         when(ids.nextId()).thenReturn(9001L);
 
         AtomicReference<CreatePlayerHandler.TextGuard> current = new AtomicReference<>();
-        CreatePlayerHandler handler = new CreatePlayerHandler(store, rules, ids, () -> 1, ZoneMergeFence.OPEN, 5,
+        CreatePlayerHandler handler = new CreatePlayerHandler(store, rules, ids, () -> 1, 5,
                 new LoginMetrics(new SimpleMeterRegistry()), s -> null, new InFlightKeys<>(),
-                (acc, name) -> current.get().checkRoleName(acc, name));
+                (acc, name) -> current.get().checkRoleName(acc, name), ZoneCreateRolePolicy.OPEN,
+                () -> MergedZoneResolver.of(Map.of()));
 
         // 1. REJECT -> 2034（不烧号）
         current.set((a, n) -> CheckTextResponse.newBuilder().setVerdict(TextVerdict.TEXT_VERDICT_REJECT).build());

@@ -56,6 +56,8 @@ public final class StubBattleRoomService implements BattleRoomService {
     public volatile int createTip;
     /** issueBattleTicket / addObserver 回的 tip（0 = 成功）。 */
     public volatile int ticketTip;
+    /** 装配时给的故障点动作（没点名故障点时一直是 null）。 */
+    public volatile java.util.function.LongConsumer beforeCreateBattleReply;
     /** 生命周期用例控制 SQL 原终局排空回调，不占用或睡眠逻辑线程。 */
     public volatile java.util.function.Supplier<java.util.concurrent.CompletableFuture<ShutdownReport>> shutdownAction;
 
@@ -63,6 +65,11 @@ public final class StubBattleRoomService implements BattleRoomService {
     public java.util.concurrent.CompletableFuture<ShutdownReport> beginShutdown(String reason,java.time.Duration budget){
         if(loop!=null)loop.assertInLoop();
         return shutdownAction==null?BattleRoomService.super.beginShutdown(reason,budget):shutdownAction.get();
+    }
+
+    @Override
+    public void setBeforeCreateBattleReply(java.util.function.LongConsumer action) {
+        beforeCreateBattleReply = action;
     }
 
     private void enter(String method) {

@@ -241,7 +241,7 @@
 - depends on: none
 - behavior: 运维可见：broker 不可用时节点照常启动（后台重连），但若 topic 分区数与契约不符则拒绝启动；生产失败日志限流（窗口内前 N 条逐条、其余计数并在窗口过期 / 重建 / 析构时补报）。
 - internal: 生产者：幂等（acks=all）、本地队列满先 poll(0) 再重试一次（不阻塞主循环）、ERR__FATAL 时按最小间隔重建实例、purge 回执计数但不再触发重建、停机有界 flush；消费者：`session.timeout.ms=45000`、`max.poll.interval.ms=900000`、可选显式分区 assign + 从末尾开始 + 不提交 offset（控制面用）、后台线程 poll 并把解码后的回调投递回节点 EventLoop；`DecodeKafkaProtoPayload<T>` 空载荷 / 解析失败只记日志丢弃。Java 版：spring-kafka（tech-stack 已选），等价配置为 `enable.idempotence=true`、手动 `assign()` + `seekToEnd()` + `enable.auto.commit=false`，回调投递到 scene 逻辑线程 / gate EventLoop（§3 线程所有权）。
-- java: partial（2026-10-03，批次 2.3a）— `game-audit`（topic 规格、启动期核对：缺就建、分区不符拒绝启动、消费方校正配置）+ scene `AuditPipeline`（专用线程、幂等生产者、兜底日志）+ game-data `ConsumerLoop`（落库成功才提交、可恢复故障暂停重试、毒丸隔离）。用官方 kafka-clients，不用 spring-kafka 容器。生产者进入致命状态时丢弃、由 30 秒一次的核对重建。尚缺：生产失败日志限流（现在每条失败都打 WARN）；通用消费封装（把解码后的回调投递到 scene 逻辑线程 / gate EventLoop，以及控制面用的显式 assign + seekToEnd + 不提交模式），随首个需要它的批次。
+- java: partial（2026-10-03，批次 2.3a；2026-12-25 起 scene 的 `AuditPipeline` 换成随存档提交的发件箱，由 game-data 转发，见 `docs/design/player-audit-outbox.md`）— `game-audit`（topic 规格、启动期核对：缺就建、分区不符拒绝启动、消费方校正配置）+ scene `AuditPipeline`（专用线程、幂等生产者、兜底日志）+ game-data `ConsumerLoop`（落库成功才提交、可恢复故障暂停重试、毒丸隔离）。用官方 kafka-clients，不用 spring-kafka 容器。生产者进入致命状态时丢弃、由 30 秒一次的核对重建。尚缺：生产失败日志限流（现在每条失败都打 WARN）；通用消费封装（把解码后的回调投递到 scene 逻辑线程 / gate EventLoop，以及控制面用的显式 assign + seekToEnd + 不提交模式），随首个需要它的批次。
 - size: M
 - robot: none
 - hazards: ① broker 自动建 topic（`auto.create.topics.enable` + `num.partitions=1`）抢在 topic-init 之前会建出 1 分区的 topic，显式分区的消费者永远收不到——必须启动期核对分区数（mmorpg 只在「查到且不等」时拒绝启动，查不到只告警）。② 共享分区上提交 offset 会互相覆盖，所以控制面消费者禁止提交。③ C++ 的 900s max.poll.interval 掩盖了主循环卡顿，Java 若用 group 消费需另配。

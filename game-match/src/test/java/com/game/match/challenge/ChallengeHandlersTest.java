@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * 152 / 151 两个处理器接在真的派发器上（match-spec §8.1 的 152 / 151 一行）：按契约的消息号派发、都进工作池；正常与业务拒绝回应答体；
- * 会话没绑定玩家 in-band 16004「缺少玩家身份」；请求体解析失败信封 1003；工作池满 in-band 16004「服务器繁忙,请稍后再试」（M29）。
+ * 会话没绑定玩家 in-band 16004；请求体解析失败信封 1003；工作池满 in-band 16004（M29）。
  */
 class ChallengeHandlersTest {
 
@@ -46,8 +46,9 @@ class ChallengeHandlersTest {
     private final FakeGatherLauncher gather = new FakeGatherLauncher();
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
-    private final ChallengeService service = new ChallengeService(players, store, new MatchIds(new Snowflake(5), () -> true, () -> false), pushes,
-            gather, metrics, Runnable::run, 60_000, 156, 154);
+    private final ChallengeService service = new ChallengeService(
+            new com.game.match.testing.PlayModes().open(com.game.match.support.MatchModes.PVP_CHALLENGE, 3).catalog(),
+            players, store, new MatchIds(new Snowflake(5), () -> true, () -> false), pushes, gather, metrics, Runnable::run, 60_000, 156, 154);
     private final List<MatchMethodHandler> handlers = List.of(ChallengeHandlers.challengePlayer(service, metrics),
             ChallengeHandlers.respondChallenge(service, metrics));
 
@@ -97,7 +98,7 @@ class ChallengeHandlersTest {
         RespondChallengeResponse rejected = RespondChallengeResponse.parseFrom(again.getBody());
         assertThat(again.getTipId()).as("业务拒绝也是 in-band").isZero();
         assertThat(rejected.getErrorMessage().getId()).isEqualTo(16012);
-        assertThat(rejected.getErrorMessage().getParametersList()).containsExactly("切磋邀请已过期");
+        assertThat(rejected.getErrorMessage().getParametersList()).isEmpty();
     }
 
     @Test
@@ -108,10 +109,10 @@ class ChallengeHandlersTest {
         ClientReply responded = reply(dispatcher, call(RESPOND_CHALLENGE, 0, RespondChallengeRequest.newBuilder().setChallengeId(1).build().toByteString()));
 
         assertThat(challenged.getTipId()).isZero();
-        assertThat(ChallengePlayerResponse.parseFrom(challenged.getBody()).getErrorMessage().getParametersList()).containsExactly("缺少玩家身份");
+        assertThat(ChallengePlayerResponse.parseFrom(challenged.getBody()).getErrorMessage().getParametersList()).isEmpty();
         assertThat(ChallengePlayerResponse.parseFrom(challenged.getBody()).getErrorMessage().getId()).isEqualTo(16004);
         assertThat(responded.getTipId()).isZero();
-        assertThat(RespondChallengeResponse.parseFrom(responded.getBody()).getErrorMessage().getParametersList()).containsExactly("缺少玩家身份");
+        assertThat(RespondChallengeResponse.parseFrom(responded.getBody()).getErrorMessage().getParametersList()).isEmpty();
     }
 
     @Test
@@ -141,11 +142,11 @@ class ChallengeHandlersTest {
         assertThat(challenged.getTipId()).as("152 / 151 有 in-band 错误字段：过载不用信封").isZero();
         ChallengePlayerResponse challengeBody = ChallengePlayerResponse.parseFrom(challenged.getBody());
         assertThat(challengeBody.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(challengeBody.getErrorMessage().getParametersList()).containsExactly("服务器繁忙,请稍后再试");
+        assertThat(challengeBody.getErrorMessage().getParametersList()).isEmpty();
         RespondChallengeResponse respondBody = RespondChallengeResponse.parseFrom(responded.getBody());
         assertThat(responded.getTipId()).isZero();
         assertThat(respondBody.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(respondBody.getErrorMessage().getParametersList()).containsExactly("服务器繁忙,请稍后再试");
+        assertThat(respondBody.getErrorMessage().getParametersList()).isEmpty();
         assertThat(players.reads).isEmpty();
         assertThat(store.calls).isEmpty();
         assertThat(meters.get("game.match.challenges").tags("stage", "invite", "result", "overloaded").counter().count()).isEqualTo(1);

@@ -2,7 +2,6 @@ package com.game.data.rollback;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.api.proto.GuildAssetOpBrief;
-import com.game.audit.proto.TransactionReason;
 import com.game.data.DataProperties;
 import com.game.data.metrics.DataMetrics;
 import com.game.data.ops.JobContext;
@@ -14,7 +13,7 @@ import com.game.data.ops.fence.AdminOwnership.Claim;
 import com.game.data.ops.pb.OpsJobEventType;
 import com.game.data.ops.pb.OpsJobPlayerRow;
 import com.game.data.ops.pb.OpsJobStatus;
-import com.game.data.query.TransactionLogQueryService;
+import com.game.data.ops.pb.RecallSourceRow;
 import com.game.data.rollback.RollbackPlanner.Target;
 import com.game.data.snapshot.LedgerDiff;
 import com.game.data.store.PersistedPlayer;
@@ -22,7 +21,6 @@ import com.game.data.store.PersistedPlayerMapper;
 import com.game.data.store.PlayerSnapshotEntry;
 import com.game.data.store.PlayerSnapshotMapper;
 import com.game.data.store.TransactionLogEntry;
-import com.game.data.store.TransactionLogQuery;
 import com.game.player.store.state.PlayerState;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -45,16 +43,17 @@ import org.slf4j.LoggerFactory;
  *   读不到 → battle_lock_unknown（fail-closed）；都不写（单人 / 多人：当场释放，其余继续；整区：有一人被挡 → 同样 zone_not_quiescent，
  *   摘要里战斗中的人数单列）
  * 3 续约（data-ops-fence 每 10 s，AdminOwnership.renew）
- * 4 账本差集（立即）→ 沉降 → 帮会检查 → 回收逆转检查 → 裁决；放行时 ACCEPTED 事件（写不进零写入）+ 逐行 ERROR 日志
+ * 4 动资产组时：账本差集（立即）→ 沉降 → 帮会检查 → 回收逆转检查 → 付款检查 → 裁决；放行时 ACCEPTED 事件（写不进零写入）+ 逐行 ERROR 日志
  * 5 逐人写事务（RollbackWriter），按 player_id 升序
- * 6 至少一人可能已写（成功或异常未获确认）时：等 recheck-delay → 写后复查（持有归属期间）；发现新 op_id → DIVERGED_AFTER_WRITE（紧急告警，不自动撤销）
+ * 6 动资产组且至少一人可能已写（成功或异常未获确认）时：等 recheck-delay → 写后复查（持有归属期间）；发现新 op_id → DIVERGED_AFTER_WRITE（紧急告警，不自动撤销）
  * 7 RESULT（OpsJobRunner）  8 逐人：位置墓碑 → 释放（afterResult）
  * </pre>
- * 不变量：STARTED 先于一切（受理时已提交，I3）；三道检查没有得出「通过」之前不写任何玩家，写后复查在释放之前（I4）；释放前已尝试写墓碑（I5）。
+ * 不变量：STARTED 先于一切（受理时已提交，I3）；四道检查没有得出「通过」之前不写任何玩家，写后复查在释放之前（I4）；释放前已尝试写墓碑（I5）。
  * 取消只在第一笔写之前有效（各阶段边界检查）。
  *
- * <p>三道资产分歧检查（账本差集 / 帮会 / 回收逆转）内联在 {@link #run}，不抽 {@code AssetDivergenceChecker} 接口（lead 2026-10-05 裁决：
- * 三道的输入、时机与裁决各不相同）。战斗结算账本（{@code battle_ledger}）没有单独的分歧检查：它按描述符归资产组、随 assets / FULL
+ * <p>四道资产分歧检查（账本差集 / 帮会 / 回收逆转 / 付给别人的钱）在 {@link #run} 里依次做，不抽 {@code AssetDivergenceChecker} 接口（lead
+ * 2026-10-05 裁决：各道的输入、时机与裁决各不相同）。只回等级、位置这类非资产段时钱物都不动，谁也不会多出或少掉一份，四道与写后复查都不做：
+ * 把人从坏位置救出来不该等帮会服务，也不该要求运维放行一笔不存在的分歧。战斗结算账本（{@code battle_ledger}）没有单独的分歧检查：它按描述符归资产组、随 assets / FULL
  * 整段回退，未销账的局回档后由待结算记录重投、相对快照恰好一次（scene-battle-spec S-11；{@code RestoreBuilderTest} 钉住整段回退）。
  * 战斗锁闸（2b）不是分歧检查，不走 {@code acceptDivergence}。
  */
@@ -64,9 +63,6 @@ public final class RollbackJob implements JobBody {
     private static final Logger audit = LoggerFactory.getLogger("game.audit.ops");
 
     static final String KIND = "rollback";
-    /** 回收逆转查的流水原因（批量回收 19、精确回收 17；7.2c 起才有写入方，7.2b 先接好检查）。 */
-    static final List<Integer> RECALL_REASONS = List.of(TransactionReason.TX_CLAWBACK_VALUE,
-            TransactionReason.TX_BATCH_RECALL_VALUE);
     /** 库级故障：连续这么多人写失败就停（剩下的记 not_executed）。 */
     static final int MAX_CONSECUTIVE_FAILURES = 3;
     /** 夺权循环里查取消标志的间隔（取消标志在库里，逐人查会多一倍读）。 */
@@ -82,6 +78,7 @@ public final class RollbackJob implements JobBody {
     static final String ZONE_NOT_QUIESCENT = "zone_not_quiescent";
     static final String GUILD_DIVERGENCE = "rollback_guild_divergence";
     static final String LEDGER_DIVERGENCE = "ledger_divergence";
+    static final String PAYMENT_DIVERGENCE = "payment_divergence";
     static final String RECALL_REVERSAL = "recall_reversal";
     static final String GUILD_CHECK_FAILED = "rollback_guild_check_failed";
     static final String DIVERGED_AFTER_WRITE = "rollback_guild_diverged_after_write";
@@ -118,8 +115,8 @@ public final class RollbackJob implements JobBody {
      * @param battleLocks 回档前的战斗锁闸（夺权之后、账本差集之前；dry-run 也用它标出在战玩家）
      */
     public record Deps(RollbackPlanner planner, RollbackWriter writer, AdminOwnership ownership, GuildDivergenceGate guild,
-                       BattleLockGate battleLocks, PersistedPlayerMapper players, PlayerSnapshotMapper snapshots,
-                       TransactionLogQueryService txlog, OpsJobStore jobs, DataProperties props, DataMetrics metrics,
+                       PaymentDivergenceGate payments, BattleLockGate battleLocks, PersistedPlayerMapper players,
+                       PlayerSnapshotMapper snapshots, OpsJobStore jobs, DataProperties props, DataMetrics metrics,
                        ObjectMapper json) {
     }
 
@@ -147,6 +144,7 @@ public final class RollbackJob implements JobBody {
     @Override
     public JobResult run(JobContext ctx) {
         DataProperties.Guild guild = d.props().rollback().guild();
+        boolean assets = RollbackSection.restoresAssets(req.sections());
         // ---------------------------------------------------------------- 1 计划
         List<Target> targets = d.planner().plan(req);
         Map<String, Object> planSummary = RollbackPlanner.summary(targets);
@@ -161,7 +159,8 @@ public final class RollbackJob implements JobBody {
             OpsJobPlayerRow.Builder row = OpsJobPlayerRow.newBuilder().setJobId(ctx.jobId()).setPlayerId(t.playerId())
                     .setOutcome(t.planned() ? OpsJobStore.PLANNED : t.outcome());
             if (t.planned()) {
-                row.setPlannedSnapshotId(t.snapshot().getSnapshotId()).setPlannedSnapshotMs(t.snapshot().getTimeMs());
+                row.setPlannedSnapshotId(t.snapshot().getSnapshotId()).setPlannedSnapshotMs(t.snapshot().getTimeMs())
+                        .setRestoresAssets(assets);
             } else {
                 outcomes.put(t.playerId(), t.outcome());
                 d.metrics().opsPlayer(KIND, t.outcome());
@@ -212,7 +211,7 @@ public final class RollbackJob implements JobBody {
             heldEpochs.forEach((player, epoch) -> d.ownership().requestTakeover(player, epoch));
             // 第二轮共用一个截止时刻（从让出请求发出时算起）：每人仍有完整的 claim-wait 等 scene 写回，而整轮至多一个 claim-wait——
             // 持有者不响应让出（发布失败、订阅断了、逻辑线程卡住但续约照常）时不会变成「在线人数 × claim-wait」，
-            // 第一轮已夺到的离线玩家也不会被长时间扣着（期间登录回 2005）。截止之后不再发 SQL，沿用首轮持有者记 busy，仍重发一次让出请求。
+            // 第一轮已夺到的离线玩家也不会被长时间扣着（期间登录进不去，只能等）。截止之后不再发 SQL，沿用首轮持有者记 busy，仍重发一次让出请求。
             long round2Deadline = System.nanoTime() + d.props().ops().claimWait().toNanos();
             for (Target t : online) {
                 ctx.checkpoint();
@@ -239,7 +238,7 @@ public final class RollbackJob implements JobBody {
         }
 
         // ---------------------------------------------------------------- 2b 战斗锁（批次 6.3，data-ops-spec §13.3）
-        // 两轮都夺完之后、账本差集之前，对全部已夺到的玩家批量查一次。这个位置同时覆盖 reject 夺到的离线玩家（断线即写回释放，战斗在 game-battle 继续）
+        // 两轮都夺完之后、账本差集之前，对全部已夺到的玩家批量查一次。这个位置同时覆盖 reject 夺到的离线玩家（断线保留到点就写回释放，战斗在 game-battle 继续）
         // 与 kick 踢下来的战斗中玩家（顶号通路不看是否在战斗）；夺到之后不会再开出新的一局（备战要有活实例，活实例要先拿到归属；
         // 备战写锁途中被踢走的，scene 在写锁回调里发现人已离场会自己删锁、回 1004）。
         // 整区即使已经有人夺不到也照查：与「两轮都夺完才裁决」同理，一次把挡路的人列全。
@@ -303,6 +302,8 @@ public final class RollbackJob implements JobBody {
         int ledgerRows = 0;
         Set<Long> ledgerUnprovable = new HashSet<>();
         List<Map<String, Object>> ledgerSample = new ArrayList<>();
+        List<Map<String, Object>> inboxSample = new ArrayList<>();
+        // 只有要还原资产组的玩家才有起点；不动资产组时留空，后面几道检查就没有要问的人
         Map<Long, Long> sinceByPlayer = new LinkedHashMap<>();
         for (Long playerId : List.copyOf(claimed.keySet())) {
             Target t = byPlayer.get(playerId);
@@ -339,15 +340,26 @@ public final class RollbackJob implements JobBody {
                 dropClaimed(ctx, playerId, RollbackWriter.UNKNOWN_SECTIONS);
                 continue;
             }
-            sinceByPlayer.put(playerId, GuildDivergenceGate.since(snapshot.getTimeMs(), guild.clockSkewMargin()));
-            if (!RollbackSection.restoresAssets(req.sections())) {
-                continue; // 不动资产组：账本不回退，不会有重复记账 / 扣款消失
+            if (!assets) {
+                continue;
             }
+            sinceByPlayer.put(playerId, GuildDivergenceGate.since(snapshot.getTimeMs(), guild.clockSkewMargin()));
             LedgerDiff.Result diff = LedgerDiff.compare(s, c);
             if (!diff.unprovable().isEmpty()) {
                 ledgerUnprovable.add(playerId);
             }
-            ledgerRows += diff.rows().size();
+            ledgerRows += diff.divergenceRows();
+            for (LedgerDiff.InboxRow row : diff.inbox()) {
+                if (inboxSample.size() < 20) {
+                    Map<String, Object> view = new LinkedHashMap<>();
+                    view.put("playerId", Long.toUnsignedString(playerId));
+                    view.putAll(row.view());
+                    inboxSample.add(view);
+                }
+                audit.info("[Rollback][Inbox] job={} player={} domain={} after={} through={} divergence={}", ctx.jobIdText(),
+                        Long.toUnsignedString(playerId), Integer.toUnsignedString(row.domain()),
+                        Long.toUnsignedString(row.after()), Long.toUnsignedString(row.through()), row.divergence());
+            }
             for (LedgerDiff.Row row : diff.rows()) {
                 if (ledgerSample.size() < 20) {
                     ledgerSample.add(Map.of("playerId", Long.toUnsignedString(playerId), "stream", row.stream(),
@@ -358,13 +370,13 @@ public final class RollbackJob implements JobBody {
                         Long.toUnsignedString(row.seq()));
             }
         }
-        d.metrics().divergenceCheck("ledger", ledgerUnprovable.isEmpty() ? ledgerRows == 0 ? "clean" : "divergence"
-                : "unprovable");
         if (claimed.isEmpty()) {
             return finishRejected(ctx, outcomes.values().iterator().next(), Map.of());
         }
         // 4.2 沉降 → 帮会检查
-        ctx.pause(guild.settle());
+        if (assets) {
+            ctx.pause(guild.settle());
+        }
         if (ctx.cancelRequested()) {
             return stopBeforeWrite(ctx, OpsJobStatus.OPS_JOB_CANCELLED, CANCELLED, Map.of("phase", "settle"));
         }
@@ -374,39 +386,48 @@ public final class RollbackJob implements JobBody {
         }
         long checkStart = System.nanoTime();
         GuildDivergenceGate.Result guildResult = d.guild().check(sinceByPlayer, guild.checkBudget());
-        d.metrics().guildCheckTime(System.nanoTime() - checkStart);
-        d.metrics().divergenceCheck("guild", guildResult.checkFailed() ? "check_failed"
-                : guildResult.clean() ? "clean" : guildResult.rows().isEmpty() ? "unprovable" : "divergence");
-        // 4.3 回收逆转（快照之后的批量 / 精确回收扣减）
+        long checkNanos = System.nanoTime() - checkStart;
+        // 4.3 回收逆转：快照之后批量回收收走的东西与挂上的欠款会随回档还原，而源流水已经用掉、不会再收第二次
         List<Map<String, Object>> reversals = new ArrayList<>();
-        for (Long playerId : claimed.keySet()) {
-            Target t = byPlayer.get(playerId);
-            List<TransactionLogEntry> rows = d.txlog().byPlayer(TransactionLogQuery.builder()
-                    .reasons(RECALL_REASONS).window(t.snapshot().getTimeMs(), Long.MAX_VALUE).fetch(20).build(), playerId);
-            for (TransactionLogEntry e : rows) {
-                if (e.getFromPlayer() == playerId) {
-                    reversals.add(Map.of("playerId", Long.toUnsignedString(playerId), "txId",
-                            Long.toUnsignedString(e.getTxId()), "reason", e.getReason()));
-                }
+        for (Map.Entry<Long, Long> since : sinceByPlayer.entrySet()) {
+            Long playerId = since.getKey();
+            for (RecallSourceRow r : d.jobs().recallsSince(playerId, since.getValue(), 20)) {
+                reversals.add(Map.of("playerId", Long.toUnsignedString(playerId), "txId", Long.toUnsignedString(r.getTxId()),
+                        "recallJobId", Long.toUnsignedString(r.getJobId())));
             }
         }
-        d.metrics().divergenceCheck("recall", reversals.isEmpty() ? "clean" : "divergence");
+        // 4.4 付给别人的钱：付款人回到快照钱就回来了，对方那份还在
+        PaymentDivergenceGate.Result payments = d.payments().check(sinceByPlayer, ctx::checkpoint);
+        if (assets) {
+            d.metrics().divergenceCheck("ledger", ledgerUnprovable.isEmpty() ? ledgerRows == 0 ? "clean" : "divergence"
+                    : "unprovable");
+            d.metrics().guildCheckTime(checkNanos);
+            d.metrics().divergenceCheck("guild", guildResult.checkFailed() ? "check_failed"
+                    : guildResult.clean() ? "clean" : guildResult.rows().isEmpty() ? "unprovable" : "divergence");
+            d.metrics().divergenceCheck("recall", reversals.isEmpty() ? "clean" : "divergence");
+            d.metrics().divergenceCheck("payment", payments.unprovable().isEmpty() ? payments.rows().isEmpty() ? "clean"
+                    : "divergence" : "unprovable");
+        }
 
         Map<String, Object> check = new LinkedHashMap<>();
+        check.put("assetsRestored", assets);
         check.put("guild", guildResult.view());
         Map<String, Object> ledgerView = new LinkedHashMap<>();
         ledgerView.put("rows", ledgerRows);
         ledgerView.put("unprovablePlayers", ledgerUnprovable.stream().map(Long::toUnsignedString).limit(20).toList());
         ledgerView.put("unprovableCount", ledgerUnprovable.size());
         ledgerView.put("sample", ledgerSample);
+        ledgerView.put("inbox", inboxSample);
         check.put("ledger", ledgerView);
         check.put("recallReversal", reversals.size() > 100 ? reversals.subList(0, 100) : reversals);
         check.put("recallReversalCount", reversals.size());
+        check.put("payments", payments.view());
         ctx.eventQuietly(OpsJobEventType.OPS_JOB_EVENT_CHECK, check);
 
-        int divergenceRows = ledgerRows + guildResult.rows().size();
+        int divergenceRows = ledgerRows + guildResult.rows().size() + payments.rows().size();
         Set<Long> unprovable = new HashSet<>(ledgerUnprovable);
         unprovable.addAll(guildResult.unprovable());
+        unprovable.addAll(payments.unprovable().keySet());
         if (guildResult.checkFailed()) {
             // 问不到：放行无效（基线 28）
             Map<String, Object> s = new LinkedHashMap<>(check);
@@ -415,8 +436,8 @@ public final class RollbackJob implements JobBody {
         }
         boolean divergence = divergenceRows > 0 || !unprovable.isEmpty();
         if (divergence && !req.acceptDivergence()) {
-            String code = !guildResult.rows().isEmpty() || !guildResult.unprovable().isEmpty() ? GUILD_DIVERGENCE
-                    : LEDGER_DIVERGENCE;
+            String code = !guildResult.clean() ? GUILD_DIVERGENCE
+                    : ledgerRows > 0 || !ledgerUnprovable.isEmpty() ? LEDGER_DIVERGENCE : PAYMENT_DIVERGENCE;
             return stopBeforeWrite(ctx, OpsJobStatus.OPS_JOB_REJECTED, code, check, divergenceRows, unprovable.size());
         }
         if (!reversals.isEmpty() && !req.acceptRecallReversal()) {
@@ -451,6 +472,14 @@ public final class RollbackJob implements JobBody {
                         Long.toUnsignedString(op.getGuildId()), op.getStream(), op.getKind(), op.getStatus(),
                         Long.toUnsignedString(op.getUpdatedMs()), printable(ctx.operator()), printable(ctx.reason()));
             }
+            for (TransactionLogEntry e : payments.rows()) {
+                // 要向对方追回时照这一行去找：付给了谁、多少在 extra 里，赠礼的 correlation 就是赠礼单号
+                log.error("[Rollback][Payment] accepted job={} player={} tx_id={} reason_code={} time_ms={} delta={} "
+                                + "correlation={} extra={} operator={} reason={}", ctx.jobIdText(),
+                        Long.toUnsignedString(e.getFromPlayer()), Long.toUnsignedString(e.getTxId()), e.getReason(),
+                        e.getTimeMs(), e.getCurrencyDelta(), Long.toUnsignedString(e.getCorrelationId()),
+                        printable(e.getExtra()), printable(ctx.operator()), printable(ctx.reason()));
+            }
             for (Long p : unprovable) {
                 log.error("[Rollback][Divergence] accepted job={} player={} source=unprovable operator={} reason={}",
                         ctx.jobIdText(), Long.toUnsignedString(p), printable(ctx.operator()), printable(ctx.reason()));
@@ -461,6 +490,7 @@ public final class RollbackJob implements JobBody {
             }
             d.metrics().divergenceRows("guild", true, guildResult.rows().size());
             d.metrics().divergenceRows("ledger", true, ledgerRows);
+            d.metrics().divergenceRows("payment", true, payments.rows().size());
         }
         if (ctx.cancelRequested()) {
             return stopBeforeWrite(ctx, OpsJobStatus.OPS_JOB_CANCELLED, CANCELLED, Map.of("phase", "checked"),
@@ -571,7 +601,7 @@ public final class RollbackJob implements JobBody {
                 summary.put("timedOut", true);
             }
             String code = null;
-            if (!possiblyWritten.isEmpty()) {
+            if (assets && !possiblyWritten.isEmpty()) {
                 Map<Long, Long> recheckSince = new LinkedHashMap<>();
                 for (Long p : possiblyWritten) {
                     recheckSince.put(p, sinceByPlayer.get(p));

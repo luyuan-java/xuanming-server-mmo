@@ -72,7 +72,7 @@ public final class SceneTeamEndpointSweeper implements AutoCloseable {
         scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("team-scene-sweep").daemon(true).factory());
         scheduler.scheduleWithFixedDelay(() -> {
             try { sweep(); }
-            catch (RuntimeException e) { log.warn("[team] 场景客户端清扫失败，下一轮重试", e); }
+            catch (RuntimeException e) { log.warn("[team] sweeping scene clients failed, retrying next round", e); }
         }, INTERVAL.toMillis(), INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
     }
 
@@ -111,7 +111,7 @@ public final class SceneTeamEndpointSweeper implements AutoCloseable {
             }
             return live;
         } catch (RuntimeException e) {
-            log.warn("[team] 读 scene 目录失败，本轮保留该区客户端 zone={}: {}", Integer.toUnsignedString(zone), e.toString());
+            log.warn("[team] reading the scene directory failed, clients of this zone kept for now zone={}: {}", Integer.toUnsignedString(zone), e.toString());
             return null;
         }
     }

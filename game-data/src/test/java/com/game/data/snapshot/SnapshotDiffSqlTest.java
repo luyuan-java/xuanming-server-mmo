@@ -3,6 +3,7 @@ package com.game.data.snapshot;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.game.audit.PaidTo;
 import com.game.data.ops.OpsException;
 import com.game.data.query.TransactionLogQueryService;
 import com.game.data.testing.DataSqlFixture;
@@ -13,10 +14,13 @@ import com.game.player.store.state.BagState;
 import com.game.player.store.state.CurrencyState;
 import com.game.player.store.state.EquipmentState;
 import com.game.player.store.state.Facing;
+import com.game.player.store.state.InboxDomainCursorState;
+import com.game.player.store.state.InboxLedgerState;
 import com.game.player.store.state.PetEntry;
 import com.game.player.store.state.PetState;
 import com.game.player.store.state.PlayerState;
 import com.game.player.store.state.Vitals;
+import com.game.proto.player_inbox.PlayerInboxDomain;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -166,6 +170,49 @@ class SnapshotDiffSqlTest {
         assertThat(map(sections, "facing")).containsEntry("same", false).containsKey("presence");
         assertThat(map(sections, "mission")).containsEntry("same", true);
         assertThat(map(diff, "ledger")).containsEntry("clean", true);
+    }
+
+    @Test
+    void 交出去还没人接的物品不算销毁_付给别人的钱不能退_快照之后收过的赠礼列进账本差集() {
+        PlayerState before = PlayerState.newBuilder()
+                .setCurrency(CurrencyState.newBuilder().addBalances(1000).addBalances(50))
+                .setBag(BagState.newBuilder().addItems(item(12, 501, 1, 0)).addItems(item(13, 501, 1, 1)))
+                .setInboxLedger(giftsDecidedThrough(5)).build();
+        PlayerState after = PlayerState.newBuilder()
+                .setCurrency(CurrencyState.newBuilder().addBalances(400).addBalances(20))
+                .setInboxLedger(giftsDecidedThrough(8)).build();
+        db.insertPlayer(PLAYER, 1, 12, 1002, 4, true, 0, 100, 9_000);
+        db.putState(PLAYER, after.toByteArray(), 4, 8_000);
+        snapshot(500, PLAYER, 1_000, SnapshotCauses.LOGOUT, before);
+        txlog(
+                // 12 挂上了拍卖行：从背包扣掉、还没人买，流水没有接收方
+                itemRow(1, 2_000, PLAYER, 0, 12, 1, 3),
+                // 13 制作时用掉
+                itemRow(2, 2_100, PLAYER, 0, 13, 1, 39),
+                // 金币送了礼（钱进了别人口袋，流水仍是单边扣款）；银两是自己花的
+                new TransactionLogRow(3, 2_200, 56, 1, PLAYER, 0, 0, -600, 1000, 400, 0, 0, 0, 77,
+                        PaidTo.extra("cosmetic_gift", OTHER, 600), 1),
+                new TransactionLogRow(4, 2_300, 39, 1, PLAYER, 0, 1, -30, 50, 20, 0, 0, 0, 0,
+                        "{\"operation\":\"skill_scroll_craft\"}", 1));
+
+        Map<String, Object> diff = service.diff(PLAYER, 500L, null);
+
+        assertThat(list(map(diff, "items"), "onlyInSnapshot")).extracting(m -> m.get("itemUuid"), m -> m.get("evidence"),
+                        m -> m.get("restorable"))
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("12", "TRANSFERRED", false),
+                        org.assertj.core.groups.Tuple.tuple("13", "DESTROYED", true));
+        List<Map<String, Object>> balances = list(map(diff, "currency"), "balances");
+        assertThat(balances.get(0)).containsEntry("transferAfterSnapshot", true).containsEntry("restorable", false)
+                .containsEntry("transferTxIds", List.of("3"));
+        assertThat(balances.get(1)).containsEntry("transferAfterSnapshot", false).containsEntry("restorable", true);
+        assertThat(map(diff, "ledger")).containsEntry("clean", false);
+        assertThat(list(map(diff, "ledger"), "inbox")).containsExactly(
+                Map.of("domain", 3L, "after", "5", "through", "8", "divergence", true));
+    }
+
+    private static InboxLedgerState giftsDecidedThrough(long seq) {
+        return InboxLedgerState.newBuilder().addCursors(InboxDomainCursorState.newBuilder()
+                .setDomain(PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_COSMETIC_GIFT_VALUE).setDecidedThroughSeq(seq)).build();
     }
 
     @Test

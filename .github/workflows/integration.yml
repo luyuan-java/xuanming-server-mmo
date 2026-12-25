@@ -2,7 +2,7 @@
 # 跑 -Dgame.it.* 打开的全量 verify，再用 TestReport --require-it-executed 证明集成测试真的执行了（标志传错时不会「全部跳过还是绿」）。
 # 本机没有 Docker，compose 文件除了这里不会在任何地方执行：让集成测试用它起依赖，等于每天自测一遍这个文件；
 # 依赖版本、关闭自动建 topic、Kafka 双监听也只写在 infra.yaml 一处（不另写一份 services: 服务容器）。
-# 整栈冒烟见 stack job：17 个 Java 服务共享 TiDB 开发权威域，另有 robot 工具镜像。
+# 整栈冒烟见 stack job：20 个 Java 服务共享 TiDB 开发权威域，先跑完各服务的 --migrate 再起常驻进程，另有 robot 工具镜像。
 # 共同约定（runner、权限、action 钉 SHA、失败转 annotation）见 ci.yml 文件头。
 name: Integration
 
@@ -12,6 +12,7 @@ on:
   schedule:
     - cron: '0 19 * * *'                   # 每天 UTC 19:00（北京时间 03:00）
   workflow_dispatch:
+  workflow_call:                           # release.yml 在同一次运行里先跑这一套
 
 permissions:
   contents: read

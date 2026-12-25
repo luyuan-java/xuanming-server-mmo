@@ -457,7 +457,7 @@ for 锚点 in snapshot 按 list 序（最多 32 个有效锚点，无效的不�
 | R1 | 参数非法 → 1005；玩家不在本节点 → **1004**；冻结中 / 已有在途战斗 / 0 血 → **1006**；快照构建失败 → 对应 tip；任何拒绝都**不留冻结痕迹** | `pb.cpp:1110-1164` | 加一条：`switchState ≠ NONE` 回 1006（`ho-spec:106`、`:559`；`dm-spec:121`） |
 | R2 | 成功：挂上 PREPARING 与 deadline / prepare_deadline；`SET battle:lock = battle_id EX (prepare 剩余 + 60)`，外加伴生 ctx 键；回快照与 `table_fingerprint` | `pb.cpp:1166-1230` | 键与值形状归 6.3：`RedisKeys.battleLock(pid)`，锁与 ctx 合成一个 Hash（scene-battle-spec D2，取代 `bn-spec` §7.13 的两键预留），match 经 `BattleLockReader` 只做 EXISTS（§9.7.2 第 4 条）；快照填 `BattleRouting`，**gate 实例与 scene 实例都不能为空**，否则 battle 回 1005（`bn-spec` §4.3.3） |
 | R3 | `prepare_deadline_ms = 0` 时才沿用 `deadline_ms` | `pb.cpp:1166-1169` | 照搬 |
-| R4 | Cancel：玩家不在本节点时，按锁值条件清锁；ctx 已是 FIGHTING 则拒绝 | `pb.cpp:1236-1281` | Java 断线即移除实体（`ho-spec:105`），这条「不在本节点」分支是**常态**，必须实现 |
+| R4 | Cancel：玩家不在本节点时，按锁值条件清锁；ctx 已是 FIGHTING 则拒绝 | `pb.cpp:1236-1281` | Java 断线保留到点（2026-11-27 起 25 秒，原来是断线当场）就移除实体（`ho-spec:105`），这条「不在本节点」分支是**常态**，必须实现 |
 | R5 | Cancel：没有在途战斗 → 幂等；battle_id 不符 → 忽略；**已 FIGHTING → 拒绝**（防止「房间活着、玩家已解冻」） | `pb.cpp:1283-1306` | 照搬 |
 | R6 | reaper：每 30 s 一次，PREPARING 按 prepare_deadline 解冻 | `pb.h:94-102` | 照搬（match 实例崩溃后靠它兜底） |
 
@@ -668,10 +668,10 @@ Java 照此：平均分按原名单求，第 3–6 步对 player_id 去重、保
 | 分区 / 保留 | 3 / 7 天（显式声明，不继承 broker 默认）；分区数是契约，改分区数就升代次 | `yaml:107`；`consumer.go:51` |
 | key / value | battle_id 的无符号十进制 / 契约 `contracts.kafka.BattleResultEvent` 的字节（`com.game.proto.contracts.kafka.BattleResultEvent`） | `me.proto:20-35` |
 | 规格件 | `game-audit` 新增 `BattleResultTopics`，复用 `TopicSpec` 与 `AuditTopicInitializer.ensure`；主人是 game-match（校正保留期并读回），game-battle 只核对分区数 | `EnsureTopics`（`consumer.go:70-76`） |
-| 生产方 | game-battle `KafkaBattleResultSink implements BattleResultSink`：逻辑线程只把不可变事件投进有界队列（1024），专用 `battle-result-out` 线程上 `producer.send`；生产者幂等，acks = all；队列满、未核对、发送失败、停服没发完，都把**完整字节**写进兜底日志 `game.battle.result.fallback`，可回灌（模式同 `AuditPipeline`，`arch` §4.5）；dev 房间不调用 sink（`bn-spec` §7.9） | `room.cpp:1181-1211` |
+| 生产方 | game-battle `KafkaBattleResultSink implements BattleResultSink`：逻辑线程只把不可变事件投进有界队列（1024），专用 `battle-result-out` 线程上 `producer.send`；生产者幂等，acks = all；队列满、未核对、发送失败、停服没发完，都把**完整字节**写进兜底日志 `game.battle.result.fallback`，可回灌（模式同当时的 `AuditPipeline`；scene 的流水 2026-12-25 已改走发件箱，对局结果仍是这一套）；dev 房间不调用 sink（`bn-spec` §7.9） | `room.cpp:1181-1211` |
 | 活动局 | 走 `ActivityResultSink`（6.3 / 4.6：先落 `game:battle:activity-result:<id>` 再发同一 topic，`bn-spec` §7.9）；评分侧因 PVE_TEAM 不计分自然忽略，game-guild 用自己的消费组 `game-guild-trial` | — |
 
-**生产方的落地细节**（game-battle `com.game.battle.port.kafka`：`KafkaBattleResultSink`、`BattleResultProperties`、`BattleResultFallbackLog`；它现在是缺省的 `BattleResultSink` bean，`LoggingBattleResultSink` 只剩测试替身在用）：
+**生产方的落地细节**（game-battle `com.game.battle.port.kafka`：`KafkaBattleResultSink`、`BattleResultProperties`、`BattleResultFallbackLog`；它是缺省的 `BattleResultSink` bean）：
 - **谁发**：只有 `RoomOrigin.MATCH` 的房间真正打完（含整场期限的 DRAW）才发；dev / dev gather 房间、Destroy、停机作废都不发，也不进兜底日志。普通局一局一条；活动局是首发 + 重发，同 key 同字节，
   在 4.6 的消费方销账之前一局最多 31 条——**消费方必须按 battle_id 幂等**。
 - **线程**：`publish` 由 `battle-logic`（普通局）与 `battle-outbox`（活动局）两条线程调，线程安全、不阻塞、不抛；序列化与 `producer.send` 只在守护线程 `battle-result-out` 上，有界队列 1024（正在发的那条不占队列）。
@@ -690,8 +690,9 @@ Java 照此：平均分按原名单求，第 3–6 步对 player_id 去重、保
 - 引擎的回合上限：Dungeon 行存在且 `time_limit > 0` 时按毫秒换算，否则 30（`game-battle-engine/src/main/java/com/game/battle/engine/TurnBattleEngine.java:133-136`；`engine-spec:280-282`）；
   真表 Dungeon 1 / 3 是 300 回合，Dungeon 2 是 600 回合。
 - 两者在 config = 0 或无 Dungeon 行时相同；在 config = 1 / 2 / 3 时不同。全自动的回合间隔 2 s，300 s 期限内最多约 150 回合，所以按引擎推导时这条规则在 Dungeon 1 上永远不触发，而基线在 30 回合起就判平。
-- **Java 照搬基线**：`game.match.rating.draw-round-cap: 30` + `game.match.rating.draw-round-cap-by-config-id: {}`（缺省空，值为 0 视为未配置，同 `cfg.go:180-183`）。
-  「按引擎推导」作为两版同改的开放问题（§14 Q5）。
+- **现行口径（2026-12-24 起，两版一致）**：不再有阈值配置，回合上限取副本表：先用 `round_limit`，没填按 `time_limit` 每 6 秒一回合向上取整，都没有才是 300
+  （Java `PlayModeCatalog.roundLimit`，Go `catalog.go` 的 `RoundLimit`，与引擎同一换算）。它用在两处：没有个人原件的旧结果、群仙问道赛的战果。
+  赛事副本的 `round_limit` 是 20，原来按固定的 300 判，打满的局永远判给 1 队。上面三条是移植时的旧情况，只作来历。
 
 ---
 
@@ -892,12 +893,15 @@ public interface MatchTeamService {
     CompletableFuture<TeamMatchCheckReply> checkTeamMatch(TeamMatchCheckRequest request);
     /** 第 7 步：按调用方给的每人 ticket id 原子建 matched 票（带 team_id，不入队）；冲突时不写任何东西，返回第一个冲突者。 */
     CompletableFuture<TeamTicketsReply> createTeamTickets(TeamTicketsRequest request);
-    /** 建票回包丢失时的补偿：按 (pid, ticket id) 逐个 CAS 删票，幂等。 */
-    CompletableFuture<Empty> releaseTeamTickets(TeamTicketsRelease request);
+    /** 按（发起人，请求号）查匹配落库的开战意图：此刻办到哪一步。建票没得到确认时靠它接着问。 */
+    CompletableFuture<TeamMatchIntent> queryTeamMatchIntent(TeamMatchIntentQuery request);
     /** 第 8 步：整队 gather（roster 原序、失败全员删票）；future 在 gather 结束时完成。调用方超时 = 开战锁时长。 */
     CompletableFuture<TeamGatherReply> runTeamGather(TeamGatherRequest request);
 }
 ```
+
+> **2026-12-25 修订**：整队开战的原件随开战锁落库之后（`team-spec` §5.5），「结果不明就退票、清锁、推失败」整套补偿都不再需要，`releaseTeamTickets` 与它的消息已删。
+> 建票没得到确认时 game-team 回 4030，锁与原件留着，由客户端同号重试或后台 `TeamLaunchRecovery` 接着办；清锁只认匹配落库的终局，锁不会自然过期。
 
 消息放在 Java 自有 proto `game-api/src/main/proto/game/api/match_control.proto`：
 - `TeamMatchCheckRequest{battle_config_id, repeated roster}` → `TeamMatchCheckReply{result, offender, map<pid, zone>, lock_ttl_seconds}`，
@@ -911,10 +915,7 @@ public interface MatchTeamService {
     Redis 整体不可用时它就是第一个人。Java 原子建票没有「第几个人出错」，取 roster[0] 让最常见的情形逐字节相同（客户端可见：tip 与 MATCH_FAILED 的 tip 都是 4026[队长]）。
     残余：先回滚后应答，Redis 挂起时回滚再耗 3 s，game-team 那一跳多半先超时，客户端看到的是 4030 而不是 4026[队长]。
   - `EXPIRED`：**这次建票没有执行、什么都没写**——请求到达时 `game-budget-ms` 已过期、工作池满 / 排队超预算、发号租约无效、参数不合法（名单空 / 超 5 人 / 含 0 / 重复 / 有人缺票号）。
-    这几种都不是哪名成员的问题，所以不回 `FAILED`（那会让客户端看到 4026[队长]）；`failed_player_id = 0`，game-team 按结果不明处理（先 `releaseTeamTickets`，回 4030）。
-- `TeamTicketsRelease{map<pid, ticket_id>}` → `Empty`：一次 `S_DEL_GROUP`，一次至多 10 项，玩家号为 0 或票号为空的项被跳过。它是四个方法里唯一用 **future 异常完成**表示「没删成」的（存储出错、工作池过载），调用方只记日志。
-  退票用**独立的 3 s 预算**（`MatchBudgets.TICKET_ROLLBACK_BUDGET_MS`，从出队执行的那一刻起算），不读调用方的 `game-budget-ms`：调用方是在建票结果不明之后来退票的，它那一跳的预算可能正好在工作队列里耗尽，
-  沿用的话存储会当场拒发、票要留到 matched TTL 才自灭。删票带票号 CAS、幂等，调用方放弃之后才删成也只有好处；只有工作池拒收才不删。
+    这几种都不是哪名成员的问题，所以不回 `FAILED`（那会让客户端看到 4026[队长]）；`failed_player_id = 0`，game-team 按没得到确认处理（锁与原件留着，回 4030）。
 - `TeamGatherRequest{battle_config_id, team_id, repeated roster, map<pid, ticket_id>}` → `TeamGatherReply{ok, outcome, battle_id}`：全默认值 = 失败；`outcome` 是 `GatherOutcome.label()`，只进日志与指标，不要按它分支；`battle_id` 在 `ok` 时非 0。
   名单与票号对不上时回 `{ok = false, outcome = "internal"}`，票据不动。
 
@@ -926,26 +927,23 @@ public interface MatchTeamService {
 
 设计要点：
 - **预检整个放在 match**：基线按「每个成员依次查四项」交错进行、首个失败即返回。若在线检查留在 team、其余在 match，先后次序会变（例：成员 1 有在途票、成员 2 离线，基线回 4026[成员 1]，拆开做会回 4024[成员 2]）。
-- **ticket id 由 game-team 生成（每人一个 UUID）**：跨进程后 `createTeamTickets` 的回包可能丢失，game-team 手里有 id 才能调 `releaseTeamTickets` 回滚；否则只能等 66 s 的 matched TTL。不用 lock_token（§0.5）。
+- **票号由请求号与角色号推出**（`TeamStore.ticketId`）：同一个请求号重放得到同一批票号，建票因此幂等。不用 lock_token（§0.5）。
 - **开战锁时长由 match 回给 team**：实现就是 `MatchBudgets.teamMatchLockSeconds(n)`（game-api 的纯函数），跨进程再传一次是为了防滚动升级时两边版本不一。
 - **`runTeamGather` 是长时间挂起的异步 RPC**（Triple 异步，调用方超时 = `lock_ttl_seconds`，5 人 101 s，大于 gather + 补偿的最坏 91 s）。gather 不受调用方取消影响，提供方的 future 独立完成。
   - 超时按**每次调用**设置（Dubbo 调用级 `timeout` 附件，先例 `SceneAssetOpClients.java:128`），引用级的缺省超时（其余三个方法用的 3 s 级）不适用于它；
     Triple 连接的心跳 / 空闲断开周期必须容得下 101 s 无数据的挂起流（§15.3 有一条专门的回环测试）。
-  - game-team 进程退出：match 照样把 gather 跑完，锁自然过期，同基线「进程退出不等 EndMatch」（`team-spec` §5.2）。
-    **优雅停机也守这一条**（评审 T1-02）：game-team 有一个停机标志（`TeamShutdown`，`ContextClosedEvent` 监听器，次序排在 Dubbo 的监听器之前）；
-    停机开始之后才异常完成的 gather 结果只计 `gather_unknown`、记 WARN，**不清锁、不推 MATCH_FAILED**；正常到达的结果在停机中照常收尾。
-    实测（Dubbo 3.3.6）：Spring 上下文关闭时消费端在途的 Triple 调用通常不会完成（回调执行器先于连接断开被销毁）；只销毁 Dubbo 模块而应用还活着时约 10.5 s 后以 `CANCELLED` 异常完成——
-    撤引用与销毁执行器之间若夹着超过 10 s 的慢步骤，没有这个标志就会走到「清锁 + 推 MATCH_FAILED」，所以把行为钉死，不依赖 Dubbo 内部的先后。
+  - game-team 进程退出或停机：match 照样把 gather 跑完；锁与开战原件在库里，由别的副本或重启后的 `TeamLaunchRecovery` 按落库终局清锁（早先靠停机标志 `TeamShutdown` 加锁自然过期，2026-12-25 已删）。
+    实测（Dubbo 3.3.6）：Spring 上下文关闭时消费端在途的 Triple 调用通常不会完成（回调执行器先于连接断开被销毁）；只销毁 Dubbo 模块而应用还活着时约 10.5 s 后以 `CANCELLED` 异常完成。两种都只是「没有回话」，不影响结局。
   - 实测的 Triple 事实（`MatchRpcLoopbackTest` / `MatchTeamBattleLoopbackTest`）：长挂的 `runTeamGather` 按调用级超时等到结果，引用缺省超时与 `dubbo.provider.timeout` 都是 1 s 时挂 3 s 与 6 s 照样完成；
     不设调用级超时则约 1 s 失败；客户端心跳 2 s 不会掐断挂 6 s 的调用。101 s 量级的长挂没有实测（回环只测到跨 3 个心跳周期）。
-    提供方停机时仍挂着的 `runTeamGather` 被切断，调用方 future 几秒内异常完成（game-team 按 `gather_unknown` 收尾、不删票）。
-  - game-match 中途退出或网络分区：future 异常完成 → game-team `finishMatch(false, tip = nil)`，推 MATCH_FAILED，计 `gather_unknown`。基线同进程一起死，什么都不推。
-    残余风险：分区时 match 仍活着，可能先推 MATCH_FAILED、随后又到 177 / 143（M20）。
-  - 这时 game-team **不调** `releaseTeamTickets`：gather 可能仍在跑，票据由它自己收尾（成功置 ready、失败删票），对端已死时按 matched TTL（5 人 66 s）自愈；
-    提前删票只会让在打的人 GetQueueStatus 掉成 NOT_QUEUED。`releaseTeamTickets` 只用于 `createTeamTickets` 结果不明、且还没发出 `runTeamGather` 的那一种情形。
+    提供方停机时仍挂着的 `runTeamGather` 被切断，调用方 future 几秒内异常完成（game-team 只看落库的终局）。
+  - game-match 中途退出或网络分区：future 异常完成 → game-team 去核落库终局，还没有就什么都不推，留给后台恢复。MATCH_FAILED 只在成局记录已中止时才推，所以不会先推失败、随后又到 177 / 143。
 - **为什么不让 match 回调 team**：会形成双向依赖，还要再做一个回调接口与重试。长挂 RPC 与基线「goroutine 同步跑 gather 再 finishMatch」语义一致（`tsvc.go:484-495`）。
 
 ### 7.6 game-team 改动（接 `team-spec` §5.5 的清单）
+
+> **2026-12-25 修订**：开战原件落库之后的现状以 `team-spec` §5.5 为准，本节是 6.4 落地时的记录。下面第 2、3、5 步里的后台清锁、退票、推 MATCH_FAILED，`ticket_failed` / `gather_unknown` 两个结局，
+> `finishMatch` / `releaseLockInBackground` / `settleUnconfirmedLock`，以及「锁靠自然过期」都已不存在。
 
 - `TeamBattlePort` 扩成与 `MatchTeamService` 对应的四个方法：前三个阻塞、带 `Deadline`（game-team 的请求本来就在 worker 上阻塞读 Redis）、**从不抛**；`runTeamGather` 返回 `CompletionStage`、不阻塞 worker
   （第 5 步挂回调）。实现类 `MatchTeamBattle`（Dubbo 客户端），`NoTeamBattle` 已删；引用的装配在新增的 `TeamDubboConfiguration`（`group = match`、`retries = 0`、`check = false`、
@@ -1077,7 +1075,7 @@ public interface MatchTeamService {
 | 新进程 | **game-match**：Spring Boot servlet 应用（`web-application-type: servlet`，Servlet 容器只挂 actuator 与 dev 管理口，同 game-team / game-trade，`arch` §11）+ Dubbo Triple 提供方。group `match` 上导出三个接口：`ClientMessageService`（gate 转来的 10 个号）、`MatchTeamService`（game-team 调）、`MatchInternalService`（4.6 的 game-guild 调）。根 pom 里排在 game-trade 之后、game-scene 之前 |
 | 端口 | Dubbo **20888**（`GAME_MATCH_RPC_PORT`；20881–20887 已占用，`tools/local/start-slice.sh:84-90`）；管理 **18113**（`SERVER_PORT`；18101–18112 已占用，18114 是 game-scene-2，`start-slice.sh:15`） |
 | Dubbo group | `DubboGroups.MATCH = "match"`：`ClientMessageService` 的 group 等于 proto 一级目录（`game-api/src/main/java/com/game/api/DubboGroups.java:3-6`）；`MatchTeamService`、`MatchInternalService` 同 group（先例 `GUILD` 下的 `GuildInternalService`） |
-| 发号 | `NodeTypes.MATCH = "match"`，作用域 0（全服），worker 范围 [0, 1023]，租约 TTL 15 s（续期线程 `match-lease`），作雪花 worker：battle_id 与 challenge_id 同源（基线还包括 team_id，Java 的 team_id 归 game-team 的 `NodeTypes.TEAM`；M23）。**battle_id 必须用时间在高位的雪花号（随时间递增）**：scene 的待结算记录每局一个字段、进场恢复按 battle_id 无符号升序应用并以此当作时间顺序（气血是终值，顺序就是语义；scene-battle-spec D13、§10.4），基线同样是 match 节点的 snowflake（`gather.go:83`、`:202-209`）。换成随机号或把时间放低位都会破坏这条局序。ticket id 用 `UUID.randomUUID().toString()`，格式同基线 |
+| 发号 | `NodeTypes.MATCH = "match"`，作用域 0（全服），worker 范围 [0, 1023]，租约 TTL 15 s（续期线程 `match-lease`），作雪花 worker：battle_id 与 challenge_id 同源（基线还包括 team_id，Java 的 team_id 归 game-team 的 `NodeTypes.TEAM`；M23）。（2026-12-24 修订：号出号前统一打散，大小不代表先后；scene 的局序改看 `finished_at_ms`，原来「battle_id 必须随时间递增」的约束取消，见 `docs/design/architecture.md` §9。）ticket id 用 `UUID.randomUUID().toString()`，格式同基线 |
 | 依赖 | game-api、game-discovery、game-common、game-proto、game-table、game-pbmysql、game-audit（TopicSpec）、kafka-clients、Redisson、Dubbo。**没有新的第三方依赖**，`tech-stack.md` 不改 |
 | 共享常量 | `com.game.api.match.MatchBudgets`（game-api，纯函数）：各跳超时、`GATHER_CREATE_STAGE_WORST_MS = 22 200`、`matchedTicketTtlSeconds(n)`、`compensationTtlSeconds(n)`、`teamMatchLockSeconds(n)`、`MAX_MATCHED_TTL_SECONDS = 96`、`BATTLE_MAX_DURATION_SECONDS = 300`、`PLACEMENT_TTL_SECONDS = 360`。game-match、game-team、game-battle（以及 6.5）的单测都引用它。落地的完整清单：备战 / 取消 3000 ms、建房 5000、销毁 / 补签 / 清退观众 3000、落点写入 6100、`TICKET_ROLLBACK_BUDGET_MS = 3000`、`DEFAULT_REQUEST_BUDGET_MS = 4500`、`TEAM_END_MATCH_DEADLINE_SECONDS = 110`、`MAX_TEAM_SIZE = 5`、`MAX_GATHER_PLAYERS = 10`、`MATCHED_TTL_FLOOR_SECONDS = 30`；另有 `gatherWorstSeconds(n)`（5 人 91 s）。公式一律用整数毫秒算、最后向上取整到秒。同包的 `MatchRpcAttachments` 是 `game-budget-ms` 附件的读写（§7.2） |
 
@@ -1123,7 +1121,7 @@ public interface MatchTeamService {
 | game-api | `DubboGroups.MATCH`；`MatchTeamService`、`MatchInternalService`；`game/api/match_control.proto`；`com.game.api.match.MatchBudgets`、`MatchRpcAttachments`（`game-budget-ms`）；`SceneBattleService` 的接口注释按裁决一改成两种口径（battle → scene 的确认 / 结算与 dev gather 的超时必须大于 scene 的最坏耗时；match 的备战 / 取消是 3 s，超时按结局不明并补发取消）。`com.game.api.rpc.NodeRpcClients<S>`（按 (host, port, 实例号) 缓存编程式引用、`retries = 0`、建引用在自己的守护线程上）已由 6.3 建好，6.4 只引用；`SceneAssetOpClients` **没有**改成它的薄包装（lead 裁决问题 3） |
 | game-discovery | `NodeTypes.MATCH`；`RedisKeys` 新增 §9.4 的 match 键（含评审后加的 `matchRequeueMarker`）与 `parseMatchQueue`（返回 `Optional<RedisKeys.MatchQueueId>`，只认规范形：无符号、无前导零）；战斗锁键 `RedisKeys.battleLock` 与 `BattleLockReader` 由 6.3 加，6.4 只引用；`SceneAssetLocator` 不改名、原样复用（scene 的战斗入口与资产通道同一端口，gather 的备战定位直接用它） |
 | game-gate | `MessageRoutes.SERVICE_BACKENDS` 加 `"MatchService" → DubboGroups.MATCH`，十个号整体转给 game-match；`GateConfiguration` 加 match 引用（`check = false`、`retries = 0`、`game.dubbo.match-url: tri://127.0.0.1:20888`，nacos profile 置空走注册中心，超时取 `dubbo.consumer.timeout` 5 s）。`backends(...)` 装配时核对「路由表指向的域（login 除外）= 后端表的键」，对不上拒启。148 / 154 / 156 应答类型是 Empty，tip = 0 不回包；后端失败或超时回带请求号的信封 1003（含 148），不断连、不计非法包；同一会话的 match 请求串行；十个号都不在 MessageLimiter 表里。`BattleClientPlayer` 的 12 个直连号仍是 unsupported 域里仅剩的内容；`MatchInternal` 不可路由。KillSwitch 的匹配键是 `match.MatchService/<Method>` 与 `match.MatchService/*` |
-| game-team | `NoTeamBattle` 换成 `MatchTeamBattle`，新增 `TeamDubboConfiguration`、`TeamShutdown`、收尾池 `team-match-end`；补齐 `team-spec` §5.5 清单（§7.6） |
+| game-team | `NoTeamBattle` 换成 `MatchTeamBattle`，新增 `TeamDubboConfiguration`、收尾池 `team-match-end`（另有停机标志 `TeamShutdown`，2026-12-25 已删）；补齐 `team-spec` §5.5 清单（§7.6） |
 | game-battle（6.2） | `KafkaBattleResultSink` + `battle-result-out` 线程 + topic 核对（§5.4）；pom 新增 game-audit；`game.battle.result.*` 四个键；`ConfirmWindowConstraintTest` 的 96 s 改引用 `MatchBudgets`；dev / dev gather 房间仍不调用 sink |
 | game-audit | `BattleResultTopics`（名字、3 分区、保留 7 天、key 的无符号十进制写法、`ensure(admin, 代次, 模式, 副本数, 超时)`）；`AuditTopicInitializer.ensure` 新增带代次环境变量名的重载，旧签名的行为与文案逐字不变 |
 | game-scene（6.3） | `SceneBattleService` 提供方与战斗锁（§9.7.2，由 6.3 交付）；6.4 没有改它的代码 |
@@ -1230,7 +1228,7 @@ public interface MatchTeamService {
     S_DROP 不会剔除「只是 `not_before_ms` 未到」的人，所以本轮内的重挑**有上限**（同一队列 3 次），用完就结束这条队列的本轮，防止同一批人反复被挑中又被 S_POP 拒绝的空转。
   - 队列锁只是效率手段：锁在单轮超过 10 s（Redis 慢）时过期、另一实例同时处理同一队列也不会双弹，因为 S_POP 在脚本里核对每个人仍在 list 且是 queued。
   - **凑单校验多一项位置检查**（M12）：候选与锚点通过战斗锁检查后，再读一次位置记录：状态 `l`（重连租约中）→ 本轮跳过、保留票据与位置；`x` 或不存在 → S_DROP 删票出局。
-    理由：Java 断线即移除实体（`ho-spec:105`），不能像基线那样把掉线玩家冻进战斗（B9），而这样的人在 PrepareBattle 上必然失败、还会让排在他前面的人白冻结一次。
+    理由：位置是 `l` 说明断线保留（2026-11-27 起 25 秒）已到点、实体已移除（`ho-spec:105`），冻不进战斗（B9）；保留期间位置仍是 `o`，由备战回 1006 判出局。这样的人在 PrepareBattle 上必然失败、还会让排在他前面的人白冻结一次。
   - `not_before_ms` 未到的票不作锚点也不作候选（M11）。
 - **落地的预算与次序**（`matcher.QueueMatcher`；评审 MATCHER-1 / MATCHER-3 之后的形态）：
   - 一条队列的**读与剔除**（抢锁、读长度、快照、读票、drop）共用一个等于凑单锁 TTL（缺省 10 s）的截止；读注册集的截止也是锁 TTL；放锁另有 3 s 独立预算。
@@ -1279,7 +1277,7 @@ record GatherPlan(MatchMode mode, int battleConfigId, List<Long> members,
 | 4.2 | `createBattle`（5 s）：`ADMITTED` 且 tip = 0 → 成功；`NOT_ALLOCATABLE` → 按 (节点号, 实例) 排除后再挑一个，`write(attempt = 2)`（失败 → `index_failed`）→ 再建一次；没有可换的节点 → 直接进 4.3 |
 | 4.3 | 最后一次的结局：`NOT_ALLOCATABLE` → `not_allocatable`（不发 destroy，删记录）；`ADMITTED` 且 tip ≠ 0 → **`create_rejected`**（不发 destroy，删记录，F-g2）；这一次调用**确定没有送达**（`RpcFailures` 判 `NOT_SENT` 且地址是本次目标）→ **`create_not_sent`**（不发 destroy，删记录，不换节点重试；M30，§3.3）；`UNSPECIFIED`、应答为空或解析失败、其余异常或超时 → 对**最后尝试的节点** `destroyBattle(reason = "gather_rollback")`（3 s）：成功 → `create_failed` 并删记录；失败 → `create_failed_room_alive`（不解冻、不动票据、保留记录）。建房成功只看准入 `ADMITTED` 且 tip = 0，不核对应答里的 battle_id |
 | 5 | 全员 `S_READY`（CAS）→ `PlacementStore.write(同一 attempt)` 补写 → `GatherHooks.onStarted(placement)`（6.5 在这里加入活跃集合：已接，落点的 attempt 仍是这一次的才登记进可观战索引 `game:{match}:watchable`，至多等 1 s、失败只计数）→ 指标 |
-| fail | `REQUEUE_SURVIVORS` 时先 `S_EXTEND`（TTL = (已冻结人数 + 结局不明人数) × 3 + 10）→ 逐人 `cancelBattlePrepare`（已冻结 ∪ 结局不明，每人 3 s，失败只记日志）→ 按 `onFail` 处理票据：肇事者 `S_DEL`、幸存者 `S_REQUEUE`（无肇事者时带 2 s 的 `not_before_ms`）；或 `S_DEL_GROUP` → 删预写的记录 → 指标。Cancel 发往**该成员 Prepare 时用的那个 scene 节点**（记下的 (节点号, 实例, rpc 地址)，同基线 `p.sceneEndpoint`，`gather.go:532-537`），不按位置记录重新解析：Java 断线即移除实体、位置随之变 `l`，重新解析会找不到持有者而漏发 Cancel（R4 正是给这种「玩家已不在本节点」的 Cancel 用的）；对端已重启时回实例不符或传输失败，都只记日志，冻结与锁由 R6 / 锁 TTL 收尾。落地：续期续的是本组全员的票（含肇事者，随后删），人数可以为 0；回队首每次补偿生成一个新的 requeue token（§9.4）；取消与回滚的 destroy 都经 `NodeCalls.callRemembered` 发——带着先前记下的目标发调用时复用该地址上现有的引用，不因过时的实例号销毁重建（§9.7.1） |
+| fail | `REQUEUE_SURVIVORS` 时先 `S_EXTEND`（TTL = (已冻结人数 + 结局不明人数) × 3 + 10）→ 逐人 `cancelBattlePrepare`（已冻结 ∪ 结局不明，每人 3 s，失败只记日志）→ 按 `onFail` 处理票据：肇事者 `S_DEL`、幸存者 `S_REQUEUE`（无肇事者时带 2 s 的 `not_before_ms`）；或 `S_DEL_GROUP` → 删预写的记录 → 指标。Cancel 发往**该成员 Prepare 时用的那个 scene 节点**（记下的 (节点号, 实例, rpc 地址)，同基线 `p.sceneEndpoint`，`gather.go:532-537`），不按位置记录重新解析：断线保留到点就移除实体、位置随之变 `l`，重新解析会找不到持有者而漏发 Cancel（R4 正是给这种「玩家已不在本节点」的 Cancel 用的）；对端已重启时回实例不符或传输失败，都只记日志，冻结与锁由 R6 / 锁 TTL 收尾。落地：续期续的是本组全员的票（含肇事者，随后删），人数可以为 0；回队首每次补偿生成一个新的 requeue token（§9.4）；取消与回滚的 destroy 都经 `NodeCalls.callRemembered` 发——带着先前记下的目标发调用时复用该地址上现有的引用，不因过时的实例号销毁重建（§9.7.1） |
 
 - **落地的判定细节**（`gather.GatherPipeline` / `ScenePreparer` / `Compensation`）：
   - 第 2 步读 Redis 时间失败 → `internal`，此时还没冻结任何人。`PrepareBattleRequest.battle_node_id` 填首选节点，换节点后不更新（同 B-g3）。
@@ -1353,7 +1351,7 @@ record GatherPlan(MatchMode mode, int battleConfigId, List<Long> members,
 6. 处理在 scene 逻辑线程上完成，结果经回复执行器回给 Dubbo（同资产通道的 `scene-asset-reply`）。
 7. **调用超时保持 3 s**（§9.6 末条的裁决）：prepare 超时 = 结局不明，按第 1 条最后一支处理并补发 Cancel。
 8. **备战请求的期限有上界**：`deadline_ms` / `prepare_deadline_ms` 比 scene 的当前时间晚超过 7 天会被拒（1005，scene-battle-spec D36）；本稿的期限是 TIME + 300 s / + matched TTL，远在界内。
-9. **battle_id 必须随时间递增**（时间在高位的雪花号，§9.1 发号一行）：scene 按 battle_id 升序当作局序。
+9. ~~battle_id 必须随时间递增~~（2026-12-24 取消）：battle_id 是打散过的号，scene 按 `finished_at_ms` 定局序。
 
 6.3 不交付时，6.4 只能用替身做组件测试，端到端无法验收（§14 Q21）。（6.3 已于 2026-10-06 落地；在 6.4 之前 6.3 自己用 game-battle 的 dev gather 管理口验收，scene-battle-spec §7.18。）
 
@@ -1391,25 +1389,28 @@ record GatherPlan(MatchMode mode, int battleConfigId, List<Long> members,
 - 等 163 与排空工作池**并行**（163 不在工作池上；辅助线程 `match-stop-watches`，实现不守约时再多等 1 s 后放弃并打断）：串行会让 `SmartLifecycle.stop()` 里这几步的最坏时长从 10 + 10 = 20 s 变成 25 s；并行之后与加观战之前相同。
   清扫是幂等的只删操作，停机时直接中断（已发出的命令 Redis 照样执行，没摘完的下一次启动 / 另一个实例接着摘），不给停机加时间。
 - **20 s 是设计预算，不是 Spring 的强制截断**：取值与 `spring.lifecycle.timeout-per-shutdown-phase` 相同，但 `MatchLifecycle` 只实现同步的 `stop()`，Spring 不会拿这个时限截断它（同 scene-drain-spec G16）。
-  真正的硬期限在进程外、从 SIGTERM 起算、还包含停凑单与撤 Dubbo 导出：本机切片是 `stop-slice.sh` 的 20 s（上一段说的「可能超过而被强杀」照旧成立），容器部署是按这个值推出来的宽限期（ops-release-spec §0.6 #30：5 + 20 + 10 = 35 s）。
+  真正的硬期限在进程外、从 SIGTERM 起算、还包含停凑单与撤 Dubbo 导出：本机切片是 `stop-slice.sh` 的 20 s（上一段说的「可能超过而被强杀」照旧成立），K8s 上是 75 s，compose 整栈是 60 s（2026-12-25 按落地的值改，原稿写 35 s）。
 - 等不完的 163：已抢到的观战标记留到 TTL，客户端按 gate 的超时收到信封 1003。
 
 **租约丢失**（有意差异 M28）：基线是「先 Fence 发号器，再注销发现 key、flush Kafka、`os.Exit(1)` 重启换 worker」（`msvc.go:207-221`）；
-Java 沿用全仓的约定（同 scene-manager 5.1）：进程不退出、只停发号。**「续期恢复后自动恢复」只对续期滞后成立；租约真正丢失（`NodeIdLease` 的 lost）不会自愈**（lead 裁决二，开工前定）。两种状态分开处理（`MatchIds.leaseValid()` / `leaseLost()`）：
+Java 沿用全仓的约定（同 scene-manager 5.1）：进程自己不退出、只停发号。**「续期恢复后自动恢复」只对续期滞后成立；租约真正丢失（`NodeIdLease` 的 lost）不会自愈**（lead 裁决二，开工前定）。两种状态分开处理（`MatchIds.leaseValid()` / `leaseLost()`）：
 
-**续期滞后**（`leaseValid` 为假、`leaseLost` 为假；Redis 抖动，恢复后自动继续）：
+> **2026-12-25 修订**：① Redis 中断多久都算「续期滞后」，恢复后续上原号（`NodeIdLease.acquireRecoverable`）；只有号已归别的实例才算「真正丢失」——原先中断超过 15 s 就永久丢失，一次 Redis 切换会让全部副本都要重启。
+> ② 真正丢失时把 Spring 存活状态置坏，`/actuator/health/liveness` 回 503，K8s 据此重启；原先靠健康组件 `matchLease`，但它只进总健康、不进存活探针，实际没有任何东西重启它。
+
+**续期滞后**（`leaseValid` 为假、`leaseLost` 为假；Redis 抖动或中断，恢复后自动继续）：
 - gather 第 1 步、切磋发号、活动开战发号失败（与基线 Fence 之后、退出之前的行为相同：16004 / INTERNAL / 推 154 false）；matcher 暂停（`paused_no_lease`，§9.5），队列原样保留；
 - JoinQueue 的 PVE_SOLO 在建票之前就回 16004（§2.2）；`checkTeamMatch` 回 INTERNAL（→ 4030 + 同源视图）、`createTeamTickets` 回 `EXPIRED` 不建票；活动开战回 INTERNAL——不让必败的请求先建票、加锁。
   `checkTeamMatch` 与活动开战里租约都判在成员预检之后，成员问题照常先报；
 - 其余入口照常服务：1V1 / 5V5 / PVE_TEAM 照常入队，取消、查询、补签、应答切磋的前半段不受影响；派发层不拒。健康组件 `matchLease` 仍 UP（详情 `lease = renewal_lagging`）。
 
 **真正丢失**（`leaseLost` 为真；需要重启进程）。在上面的基础上再加三件事：
-- 健康组件 `matchLease` DOWN（`/actuator/health` 回 503，详情 `lease = lost` 与重启提示；有编排层的环境靠它自动重启）；一条 ERROR 日志；gauge `game_match_lease_lost = 1`；
+- 存活探针失败，K8s 自动重启；健康组件 `matchLease` DOWN（`/actuator/health` 回 503，详情 `lease = lost` 与重启提示，给人看）；一条 ERROR 日志；gauge `game_match_lease_lost = 1`；
 - **拒收新的排队与点名开局入口**：派发层对 157 与 152 当场回 in-band 16004 `服务器繁忙,请稍后再试`（§9.9；计 `game_match_join_queue_total{outcome=internal}` / `game_match_challenges_total{stage=invite, result=internal}`，
   拒收日志每 10 s 至多一条 WARN），`QueueService` 自己也拒（§2.2）——不让票据入队后永不成局；整队建票回 `EXPIRED`、`checkTeamMatch` 与活动开战回 INTERNAL；
 - 凑单永久暂停，队列与票据不动（已排队的人停在 QUEUED，直到进程被重启或票据到期）。
 - **不受影响**：148、153、179、151、156、154、163、164。151 接受后的开局在 gather 发号失败，双方先收 154 true 再各收一次 154 false。
-- 本机切片没有编排层，丢失后要手工重启 game-match；重启后 gate 与 game-team 到它的 Dubbo 连接约 60 s 才重连上（期间 MatchService 十个号回信封 1003、211 回 4030），见文末实现记录的遗留。
+- 本机切片没有编排层，丢失后要手工重启 game-match；重启后 gate 与 game-team 到它的 Dubbo 连接最长约 5 s 重连上（期间 MatchService 十个号回信封 1003、211 回 4030；2026-12-25 前是约 60 s）。
 
 基线这段时间整个进程不在，客户端看到的是信封 1003。
 
@@ -1467,7 +1468,6 @@ Java 沿用全仓的约定（同 scene-manager 5.1）：进程不退出、只停
 | `challenge-ttl` | 60 s | `yaml:60`（156 的 `expires_at_ms`，客户端可见） |
 | `rating.tolerance.base / step-seconds / step-delta / max / max-wait-seconds` | 100 / 5 / 100 / 1000 / 90 | `yaml:112-118`；0 视为缺省 |
 | `rating.enabled` | true | `yaml:103` |
-| `rating.draw-round-cap` / `rating.draw-round-cap-by-config-id` | 30 / `{}` | `yaml:122-124`（§5.5）；总阈值 0 = 关闭这条判定，覆盖值 0 视为没配，负数拒启 |
 | `pve-team-size-by-config-id` | `{1: 5}` | `yaml:91-92`；键 > 0 且必须在 Dungeon 表里，值 ≥ 1，用时按 5 收口；没列出的副本 = 未开放组队 |
 | `table-fingerprint-mode` | warn | 枚举绑定（off / warn / enforce），非法拒启 |
 | `gather-max-inflight` | 256 | 同 battle `rpc-max-inflight` |
@@ -1582,7 +1582,7 @@ Java 沿用全仓的约定（同 scene-manager 5.1）：进程不退出、只停
 | `game_match_battle_ticket_reissues_total` | Counter | `result` = ok / rejected / not_found / no_session / internal / rpc_error / rpc_timeout / instance_changed | 同名（`rpc_timeout`、`instance_changed` 新增；基线的 `no_node` 在 Java 不出现，先直拨）。`instance_changed` = §4.3 第 5 行的三条证据都成立（回 1005）；`rpc_timeout` 含剩余预算不够拨号；没送达但判不了死与其余失败都计 `rpc_error`；工作池过载不计 |
 | `game_match_challenges_total` | Counter | `stage` = invite / respond，`result`：invite 取 ok / internal / self / self_busy / target_busy / target_offline / pending / push_failed / overloaded；respond 取 internal / expired / not_target / declined / challenger_busy / responder_busy / accepted / overloaded | 同名（`overloaded` 是 Java 新增） |
 | `game_match_activity_battles_total` | Counter | `kind`（guild_trial / none / unknown）、`result` = started / invalid / offline / in_battle / not_ready / internal（每个请求恰好一个同步出口），started 之后 gather 的终态另记 gather_ok / gather_failed | 同名 |
-| `game_match_team_calls_total` | Counter | `method` = checkTeamMatch / createTeamTickets / releaseTeamTickets / runTeamGather；`result`：check 取 ok / dungeon_not_open / size_exceeded / member_offline / member_in_battle / member_not_ready / internal / overloaded（含到达时已过期）；create 取 created / failed / expired / overloaded / error；release 取 ok / overloaded / error；gather 取 gather_ok / gather_failed | Java 新增 |
+| `game_match_team_calls_total` | Counter | `method` = checkTeamMatch / createTeamTickets / runTeamGather；`result`：check 取 ok / dungeon_not_open / size_exceeded / member_offline / member_in_battle / member_not_ready / internal / overloaded（含到达时已过期）；create 取 created / failed / expired / overloaded / error；gather 取 gather_ok / gather_failed | Java 新增 |
 | `game_match_rating_updates_total` / `game_match_rating_round_cap_draws_total` | Counter | `mode`、`outcome` = applied / duplicate / ignored / error / decode_error / rejected（`error` 每次入账失败计一次，重试会重复计；解不出的消息计 `{mode=unknown, outcome=decode_error}`；`rejected` = 被数据库判为数据错误、已跳过且永不入账，与 `decode_error` 一样任何增量都该告警）；round_cap_draws 只有 `mode` | 同名（没有 `partial`；`rejected` 是 Java 新增） |
 | `game_match_battle_nodes` | Gauge | `state` = accepting / not_accepting（凑单每轮刷新，读失败时清零） | `match_discovered_nodes` |
 | `game_match_pushes_total` | Counter | `kind` = 156 / 154，`outcome` = sent / offline / gate_unreachable / error（推送的 stage 异常完成） | `kafka_push_total` |
@@ -1590,7 +1590,7 @@ Java 沿用全仓的约定（同 scene-manager 5.1）：进程不退出、只停
 | `game_match_admin_requests_total` | Counter | `op` = rating / activity_battle / other，`status`（HTTP 状态） | Java 新增（dev 管理口的审计） |
 | `executor_*{name=match-worker / match-db / match-push}` | 标准 | — | — |
 | `game_battle_result_events_total`（game-battle） | Counter | `result` = sent / fallback / not_verified | Java 新增 |
-| `game_team_matches_total`（game-team，已有） | Counter | `outcome` 增加 success / gather_failed / ticket_failed / gather_unknown | `team_match_total` |
+| `game_team_matches_total`（game-team，已有） | Counter | `outcome` 增加 success / gather_failed / queue_canceled，在清锁那次提交时计（`team-spec` §5.5） | `team_match_total` |
 
 **标签净化**（修 B2）：`mode` 只取已知枚举名，其余记 `unknown`（基线 `in.Mode.String()` 对未知值会变成数字串，`join.go:48`）；
 `config` 只取 0 或 Dungeon 表里存在的 id，其余记 `other`（基线不校验，`matcher.go:270-276`，而 `metrics.go:71` 的注释声称这是有界的表 id）。
@@ -1621,7 +1621,7 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 10. **结果事件只在真正打完时发**，dev 房间永不发，否则 dev 接口会变成刷分的口子（`bn-spec` §7.9）。
 11. **1005 只用于「这局确实没了」**，补签的其它失败都不能回 1005（`bn-spec` §2.7）；直拨**超时**哪怕目录里同号已换实例也只回 1003（§4.3）。
     「请求没送达」本身也还不够——它不等于「原地址连不上」，判死前要再探测一次原地址，探测超时同样只回 1003。
-12. **Java 断线即移除实体**：CancelBattlePrepare 的离线分支（按锁值条件清锁、FIGHTING 时拒绝）是常态路径，6.3 必须覆盖（R4）；凑单校验的位置检查（§9.5）也基于这一点。
+12. **Java 断线保留到点就移除实体**（2026-11-27 起 25 秒，原来是断线当场）：CancelBattlePrepare 的离线分支（按锁值条件清锁、FIGHTING 时拒绝）是常态路径，6.3 必须覆盖（R4）；凑单校验的位置检查（§9.5）也基于这一点。
 13. **虚拟线程**：gather 代码里不得在 `synchronized` 块内阻塞；JDBC 只经 `match-db`；Redisson / Dubbo 都用异步 API 加 `future.get(剩余预算)`。
     登记的例外：选 battle 节点时读目录是 Redisson 的同步调用、没有本地截止（不持锁、不钉住，上界是 Redisson 自己的超时，§9.3）。
 14. **JDK 调度器遇到异常会停止**：matcher 与所有定时任务每轮 `try/catch Throwable`。
@@ -1629,7 +1629,7 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 16. **单 tag**：所有 match 键在一个 slot。Java 是单实例 Redis，没有问题；将来上 Cluster 时这是单分片，match 的 QPS 低（`keys.go:25-29`），可以接受。
 17. **battle_config_id 不校验**：客户端可以造出任意多条队列（每条一个 LIST + ZSET + 注册集成员），空队列由 matcher 懒剔除。照搬（客户端可见），只净化指标标签。
     「非空但全是残项」的队列（票据已过期、队列项没人清）不会被懒剔除，Java 另加了凑不满队列的残项清理（M31，§9.5）。
-18. **Cancel 发回 Prepare 时的那个节点**，不按位置记录重新解析（§9.6 fail 行）；Java 断线即移除实体，重新解析会漏发。
+18. **Cancel 发回 Prepare 时的那个节点**，不按位置记录重新解析（§9.6 fail 行）；断线保留到点就移除实体，重新解析会漏发。
 19. **整队开战的 `runTeamGather` 传输失败时不删票**：gather 可能仍在跑，票据由它收尾或按 matched TTL 自愈（§7.5）。
 20. **结果事件里的重复 player_id 要去重入账**（§5.2），否则 MySQL 版会对同一行加两次分、两次局数。
 
@@ -1706,7 +1706,7 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 | M9 | 旧数据 | 搬旧格式队列、补 queue_key、缺分补写 | 不移植 | 否 | 不适用 |
 | M10 | 凑单暂停 | battle 池为空（etcd 镜像无节点） | 目录无 `accepting = true` 条目或读失败；另加「发号租约无效」「gather 许可已满」。落地：可分配还要求 `rpc_host` 非空、`rpc_port` 在 1..65535；一轮中途许可用完或租约失效时不再弹组 | 否 | 否 |
 | M11 | 无肇事者失败后 | 全员立即回队首，500 ms 后再弹（B8） | 回队首的票 2 s 内不参与凑单 | 只影响失败路径的时序 | 可选 |
-| M12 | 凑单时的离线成员 | 不检查，弹出后 PrepareBattle 失败才删票（B9） | 位置 `l` 跳过保留、`x` / 无删票出局 | 是（很小：掉线重连中的人保留排队；登出的人更早出局，其他人不被白冻结） | 否（Java 断线即移除实体，模型不同） |
+| M12 | 凑单时的离线成员 | 不检查，弹出后 PrepareBattle 失败才删票（B9） | 位置 `l` 跳过保留、`x` / 无删票出局 | 是（很小：掉线重连中的人保留排队；登出的人更早出局，其他人不被白冻结） | 否（断线保留到点就移除实体，模型不同） |
 | M13 | gather 并发 | goroutine，不设上限 | 虚拟线程 + 在途上限 256；超限 `overloaded`、无副作用 | 只在过载时 | 否 |
 | M14 | PrepareBattle 结局不明 | 不发 Cancel，冻结到 prepare 期限（F-g1） | 也发 Cancel | 失败时冻结更短 | 建议 mmorpg 同修（可选） |
 | M15 | battle 明确拒绝建房 | 照发 Destroy，Destroy 失败就不解冻（F-g2） | 不发 Destroy，直接补偿 | 双重故障时冻结更短 | 建议 mmorpg 同修（可选） |
@@ -1714,7 +1714,7 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 | M17 | 切磋记录 | 多条命令、读与消费分开（G8） | 一个 tag 下的 Lua，发起与消费原子，可重放。落地：消费调用本身出错（结局不明）回 in-band 16004、不推 154、不开局（基线删记录的错误只记日志、照常往下走） | 只在竞态下：不再出现多余的 154 false；只在 Redis 故障时：151 回 16004 | 建议 mmorpg 同修（可选） |
 | M18 | 评分存储 | Redis hash 无 TTL，两层幂等，增量可交换 | MySQL（pbmysql）一个事务，行锁下按顺序算 Elo | 否（评分不下发；并发入账时第二局用更新后的分） | 否 |
 | M19 | 结果 topic 与消费 | `match-results`；失败重试 3 次后跳过 | `game-battle-result-g<N>`，启动核对；可恢复故障不跳过。落地：分区数与契约不符时两边都拒启；数据错误（SQLState 22 / 23）写毒丸日志后跳过；生产方发不出去的事件带完整字节进兜底日志 `game.battle.result.fallback` | 否 | 否 |
-| M20 | 整队开战跨进程 | 同进程端口；ticket id 由端口生成 | `MatchTeamService`；预检合成一次调用（顺序不变）；ticket id 由 game-team 每人生成；gather 结果靠长挂 RPC；match 崩溃或分区时推 MATCH_FAILED；match 侧建票 Redis 出错照基线回 4026[roster[0]]。落地：应答枚举首值 `UNSPECIFIED`、建票应答用 `CREATED / FAILED / EXPIRED`（`EXPIRED` = 没执行、什么都没写，game-team 按结果不明回 4030）；`game-budget-ms` 带每跳超时；game-team 自己优雅停机时在途 gather 的结果不明不清锁、不推 MATCH_FAILED（锁自然过期，同基线进程退出）；4025 只由 game-match 的预检给出 | 只在 game-match 崩溃 / 分区 / 调不通 / 过载 / 租约无效时：211 回 4030（基线没有这个故障面），多一条 MATCH_FAILED，分区时可能随后又到 177 / 143；match 侧 Redis 挂起时建票那一跳多半先超时，客户端看到 4030 而不是 4026[队长] | 否 |
+| M20 | 整队开战跨进程 | 同进程端口；ticket id 由端口生成 | `MatchTeamService`；预检合成一次调用（顺序不变）；票号由请求号推出；gather 靠长挂 RPC，成没成只看落库的终局；match 崩溃或分区时锁与原件留着、由后台恢复接着办（2026-12-25 前是推 MATCH_FAILED）；match 侧建票 Redis 出错照基线回 4026[roster[0]]。落地：应答枚举首值 `UNSPECIFIED`、建票应答用 `CREATED / FAILED / EXPIRED`（`EXPIRED` = 没执行、什么都没写，game-team 按结果不明回 4030）；`game-budget-ms` 带每跳超时；4025 只由 game-match 的预检给出 | 只在 game-match 崩溃 / 分区 / 调不通 / 过载 / 租约无效时：211 回 4030（基线没有这个故障面）；match 侧 Redis 挂起时建票那一跳多半先超时，客户端看到 4030 而不是 4026[队长] | 否 |
 | M21 | 时限与配置 | yaml 可调；matched TTL 下限配置无效；指纹模式由 go-zero `options=off\|warn\|enforce` 在加载时校验（`cfg.go:90`，写错即起不来；只有空串回落 warn，`gather.go:465-468`）；PVE 人数不校验、值 0 视为未配置（`cfg.go:198-201`） | `MatchBudgets` 代码常量（数值相同）；去掉下限配置；指纹模式枚举绑定、非法拒启（与基线同效）；PVE 人数 id 必须在 Dungeon 表里、值 ≥ 1，否则拒启 | 否 | 否 |
 | M22 | 163 / 164 | 已实现 | 6.4 期间 163 回 in-band 1006、164 回空列表，6.5 补齐。**已关闭（2026-10-08，批次 6.5）**：两个号都是真实现，临时处理器与临时 tip 已删；此后的差异见 spectate-spec §8（W1–W20） | **是**（只在 6.4 落地到 6.5 落地之间）；关闭后不再是差异 | 已关闭 |
 | M23 | 发号 | team_id、battle_id、challenge_id 同一个发号器 | battle_id 与 challenge_id 用 `NodeTypes.MATCH`；team_id 用 `NodeTypes.TEAM` | 否 | 否 |
@@ -1743,7 +1743,7 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 | Q2 键空间 | 采纳：单 tag `{match}`；`RedisKeysMatchTest` 钉住全部 match 键同槽。评审后多一个键 `game:{match}:requeue:<token>` |
 | Q3 凑单并发 | 采纳：按队列加锁；抢不到锁的实例把自己的 gauge 置 0。锁只是效率手段，弹组的预算可以越过锁 TTL（§9.5） |
 | Q4 评分存储 | 采纳：MySQL 两张表、一局一笔事务；读走 `match-db`（§5.2） |
-| Q5 回合打满的阈值 | 采纳：照搬基线 30 + 覆盖表（缺省空）；`draw-round-cap = 0` 关闭。「按 Dungeon.time_limit 推导」登记为 mmorpg 待做（两版同批改） |
+| Q5 回合打满的阈值 | 最初照搬基线 30 + 覆盖表；2026-12-24 起两版都取副本表的回合上限，配置项已删（§5.5） |
 | Q6 补签判死 | 采纳，并在评审后收紧：直拨的请求确定没送达 + 同号换实例 + 原地址的建连探测明确连不上，三条都成立才 1005；超时一律 1003（§4.3） |
 | Q7 148 成功是否回包 | 采纳：不回包（tip 0 + 空应答体，gate 按 Empty 规则不回）；`MatchBackendForwardingTest` 钉住 |
 | Q8 163 / 164 在 6.4 怎么回 | 采纳：163 回 in-band 1006（不带 parameters）、164 回空列表，`InlineHandlers`；6.5 替换（M22）。6.5 已替换成真处理器，M22 关闭（§8.6） |
@@ -1834,10 +1834,10 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
   并发两条接受只有一条成功、另一条 16012；S_CH_CONSUME 重放返回同一结果；156 推送结果为 OFFLINE / GATE_UNREACHABLE / 异常完成 → 都清理记录与占坑并回 16004 `邀请发送失败,请稍后再试`；
   `expires_at_ms` 与过期判定取替身时钟（Redis TIME），本机时钟偏移不影响结果（基线没有切磋单测，新增）。
 - **`ActivityBattleServiceTest`**：校验（含 `UNRECOGNIZED` 的 kind）；离线 / 有锁 / 读锁失败 → INTERNAL；无位置；票据冲突（原子建票不留残票）；结果不明的回滚；截止已过；发号失败；成功后异步 gather；gather 失败的指标。对照 `activitybattlelogic_test.go:147-498`（15 条）。
-- **`MatchTeamServiceImplTest`**：人数收口到 5、未配置 → DUNGEON_NOT_OPEN、超员 → SIZE_EXCEEDED；预检映射（读锁失败 → MEMBER_IN_BATTLE）；交错顺序（成员 1 在途票、成员 2 离线 → 成员 1）；按调用方的 id 原子建票；建票时 Redis 出错 → 已按本次 id 回滚、回 `failed_player_id = roster[0]`；`game-budget-ms` 已过期 → 不写、`expired = true`；`releaseTeamTickets` 幂等；`runTeamGather` 保持 roster 顺序。对照 `logic/team_battle_test.go`（8 条）。
-- **game-team `TeamServiceTest` 扩充**（替身 `MatchTeamService`）：加锁之前就拒绝；建票失败释放锁并带 tip 4026[pid]；roster 顺序；锁过期后可重开；并发只锁一次；迟到请求；整轮重来；提交结果未知时的补偿；EndMatch 冲突；
-  `checkTeamMatch` 非 OK 与传输失败都带同源视图（传输失败 → 4030）；`createTeamTickets` 回 `failed = 队长`（match 侧 Redis 出错）→ 4026[队长] 且 MATCH_FAILED 带同一 tip；`createTeamTickets` 回包丢失 → `releaseTeamTickets` + MATCH_FAILED（无 tip）+ 4030；
-  `runTeamGather` 传输失败 → MATCH_FAILED、计 `gather_unknown`，且**不调** `releaseTeamTickets`。对照 `team/team_battle_test.go`（11 条）。
+- **`MatchTeamServiceImplTest`**：人数收口到 5、未配置 → DUNGEON_NOT_OPEN、超员 → SIZE_EXCEEDED；预检映射（读锁失败 → MEMBER_IN_BATTLE）；交错顺序（成员 1 在途票、成员 2 离线 → 成员 1）；按调用方的 id 原子建票；建票时 Redis 出错 → 已按本次 id 回滚、回 `failed_player_id = roster[0]`；`game-budget-ms` 已过期 → 不写、`expired = true`；`runTeamGather` 保持 roster 顺序。对照 `logic/team_battle_test.go`（8 条）。
+- **game-team `TeamServiceTest` 扩充**（替身 `MatchTeamService`）：加锁之前就拒绝；roster 顺序；并发只锁一次；迟到请求；整轮重来；提交结果未知时锁与原件留着；EndMatch 冲突；
+  `checkTeamMatch` 非 OK 与传输失败都带同源视图（传输失败 → 4030）；`createTeamTickets` 没得到确认（回包丢失、`EXPIRED`、不认识的值）→ 4030，锁与原件留着；
+  `runTeamGather` 传输失败 → 只核落库终局，没有就不清锁、不推送。对照 `team/team_battle_test.go`（11 条）。
 - **`RatingStoreTest`**（缺省 H2，风格同 `PlayerStoreSqlTest`）：同一局只入账一次、重复投递 duplicate；事务中途失败整笔回滚、重投后恰好一次（替代基线 `TestApplyBattleResultResumesAfterPartialWrite`）；缺行补 1500；下限 0；精度；PVE / 切磋 / 队伍异常忽略；
   事件里同一 player_id 出现两次（同队 / 跨队）→ 只加一次、取首次出现的队别、`games + 1`（§5.2）。对照 `rating_match_test.go:369`、`:435`（`TestApplyBattleResultEloAndIdempotent`、`…5v5UsesTeamAverage`）。
 - **`BattleResultConsumerTest`**（`MockConsumer`）：坏消息跳过并提交；可恢复故障暂停、重试、不跳过、不提交；处理成功才提交；重平衡丢弃未提交批次；key 不一致只打日志。
@@ -1872,12 +1872,11 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 前置：MySQL、Redis、Kafka 已就绪（Kafka 已是切片前置）；game-match 缺 `GAME_DUBBO_SECRET` 即拒绝启动。脚本导出 `GAME_BATTLE_RESULT_TOPIC_GENERATION`（缺省 1；`battle-crash-window.sh` 同）。切片共 13 个服务进程（双 scene 时 14 个）。
 
 - **启动次序**（与原稿「在 game-battle 之后起 game-match」不同）：game-scene-manager、game-login、game-friend、game-chat、**game-match**、game-team、game-guild、game-trade、game-data、game-scene、game-gate、game-gateway、game-battle。
-  理由：local profile 下静态直连的提供方必须先于调用方启动——Dubbo 3.3.6 的 Triple 客户端在建引用时首次建连没连上，下一次重连在约 60 s 之后（`dubbo.application.least-reconnect-duration` 缺省 60 s），
-  这一分钟里调用一律失败。game-match 是 game-team（整队开战）与 game-gate（MatchService 十个号）的提供方，所以排在它们之前；它自己调 game-scene / game-battle 走节点目录、用到时才建引用，不要求它们先起（game-battle 就绪之前凑单暂停、队列保留）。
+  理由：local profile 下静态直连的提供方先于调用方启动——Dubbo 3.3.6 的 Triple 客户端在建引用时首次建连没连上，要等下一次重连（现在 5 s，原来是 Dubbo 缺省的 60 s），这期间调用一律失败。game-match 是 game-team（整队开战）与 game-gate（MatchService 十个号）的提供方，所以排在它们之前；它自己调 game-scene / game-battle 走节点目录、用到时才建引用，不要求它们先起（game-battle 就绪之前凑单暂停、队列保留）。
 - **就绪判断** `wait_match_ready`：先等 20888 可连（90 s），再等 `run/logs/game-match.log` 出现「match 已就绪」（60 s），期间进程退出立即判失败——只看端口会把一个启动第 8 / 9 步失败、正在退出的进程报成就绪。
 - **停止次序**（`stop-slice.sh`）：game-match 最先停，然后 game-battle、game-gateway、game-gate、game-scene-2、game-scene、game-data、game-trade、game-guild、game-team、game-chat、game-friend、game-login、game-scene-manager；每个进程 20 s 优雅退出。
   game-match 有在途 gather 时可能超过 20 s 被强制结束，留下的票据按 matched TTL 自愈、scene 按备战期限解冻、发号租约按 TTL 过期。
-- **运行中单独重启 game-match**：gate 与 game-team 到它的连接约 60 s 才重连上，期间 MatchService 十个号回信封 1003、211 回 4030；要么等一分钟，要么把 gate / team 一起重启（实现记录的遗留）。
+- **运行中单独重启 game-match**：gate 与 game-team 到它的连接最长约 5 s 重连上，期间 MatchService 十个号回信封 1003、211 回 4030；不用重启 gate / team。
 - 脚本与次序由 game-gate 的 `LocalSliceOrderTest`、game-robot 的 `SliceScriptsTest` 在文本层面钉住。
 
 ### 15.5 robot
@@ -1999,8 +1998,8 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 - §9.8 / M28：原稿说租约丢失「同基线 Fence、进程不退出」，基线实际是 Fence 后 `os.Exit(1)`（`msvc.go:207-221`）。登记为有意差异 M28（沿用 Java `LeaseGatedSnowflake` 约定），并让 PVE_SOLO 与 `checkTeamMatch` 在建票 / 加锁之前就拒，避免「回 0 再静默失败」。
 - §8.1 / M29：工作池过载回 in-band 16004 是基线没有的出口（基线过载 = 超时 → 信封 1003），登记为有意差异 M29（先例 guild 14021）。
 - §4.3 / M16 / Q6：补签直拨**超时**不再参与判死（只有建连失败 + 同号换实例才回 1005）。丢租约的 battle 正是「可能很慢」的进程，超时判 1005 会让客户端永久放弃一场还活着的战斗（`bn-spec` §2.7）。
-- §9.6：补偿的 Cancel 必须发回 Prepare 时的那个节点，不能按位置重新解析（Java 断线即移除实体，位置变 `l`，会漏发 Cancel）；补 F-g1 的残余竞态说明。
-- §7.5：`runTeamGather` 传输失败时 game-team **不调** `releaseTeamTickets`（gather 可能仍在跑）；超时按调用设置（先例 `SceneAssetOpClients.java:128`），并要求测 Triple 空闲探活不掐断 101 s 的挂起流。
+- §9.6：补偿的 Cancel 必须发回 Prepare 时的那个节点，不能按位置重新解析（断线保留到点就移除实体，位置变 `l`，会漏发 Cancel）；补 F-g1 的残余竞态说明。
+- §7.5：`runTeamGather` 传输失败时 game-team 不退票（gather 可能仍在跑；退票接口 2026-12-25 已删）；超时按调用设置（先例 `SceneAssetOpClients.java:128`），并要求测 Triple 空闲探活不掐断 101 s 的挂起流。
 - §7.6：原稿「四个阻塞方法」与「`runTeamGather` 挂回调」自相矛盾，改为三个阻塞 + 一个异步。
 - §7.2：调用方截止从绝对 Unix 毫秒（`game-deadline-ms`，跨主机比墙钟）改为相对预算 `game-budget-ms`；`createTeamTickets` 也带它，过期不写。
 - §5.2：结果事件里重复的 player_id 要去重入账（基线靠 `recent_battles` 只加一次、取首次出现的队别），否则 MySQL 版会加两次分。
@@ -2020,7 +2019,7 @@ game-team 的线程池标准指标 `executor_*` 新增 `name=team-match-end`。
 - §0.3、§9.7.2：6.3 已落地，`SceneBattleService` 的最低要求改为明确指向 scene-battle-spec §7.3–§7.6；`NodeRpcClients<S>` 已由 6.3 建在 game-api。
 - §9.7.2 第 4 条：写明 `BattleLockReader` 是咨询性读、权威在 scene 的备战写锁；锁存在的时段覆盖到结算销账。
 - §9.6 末条、§9.7.2 第 7 条、§10.3：**备战 / 取消调用超时保持 3 s 的裁决**。scene-battle-spec 评审稿里「6.4 的 match 备战调用同样 ≥ 5 s」作废，那份的 §7.3 / §10.4 / §13.9 已改写；本稿的数值表与不等式整表不动。
-- §9.1 发号、§9.7.2 第 9 条：battle_id 用时间在高位的雪花号（scene 的 D13 局序依赖它）。
+- §9.1 发号、§9.7.2 第 9 条：battle_id 用时间在高位的雪花号（scene 的 D13 局序依赖它；2026-12-24 取消，见那两处）。
 - §9.7.2 第 8 条：scene 对备战期限加了 7 天的上界（scene-battle-spec D36），对本稿的期限没有影响。
 - §10.3：补确认补发实际余量 14 s 的说明。
 
@@ -2068,7 +2067,7 @@ gate 的 `MatchService` 路由与本机切片脚本、robot 的三个新场景�
 | 评审修正 | `7e40fa3`、`828872e` | `port`、`placement` 等 | 新增 `port.NodeClientCache` / `NodeClientSweeper` / `IdleSweep`、`NodeCalls.callRemembered`、`placement.PlacementClients` / `ConnectProbe` / `TcpConnectProbe`、`GatherOutcome.CREATE_NOT_SENT`、`QueueMatcher.sweepStale`；其余是对已有类的修改（见「评审的发现与修正」） |
 
 **game-team**（T1，提交 `d54786b`，WIP `9516d8d`）：`match.TeamBattlePort`（扩成四个方法）、`match.MatchTeamBattle`（取代 `NoTeamBattle`）、`TeamDubboConfiguration`、`TeamService.startTeamMatch` / `finishMatch` 的开战编排、
-`TeamStore.commitMatchLock` / `endMatch` / `releaseMatchLockOnce`（`EndMatchResult` / `EndMatchStop` / `LockRelease` / `PinnedResult`）、收尾池 `team-match-end`、`TeamProperties` 的两个新键；评审修正新增 `TeamShutdown`。
+`TeamStore.commitMatchLock` / `endMatch` / `releaseMatchLockOnce`（`EndMatchResult` / `EndMatchStop` / `LockRelease` / `PinnedResult`）、收尾池 `team-match-end`、`TeamProperties` 的两个新键；评审修正新增 `TeamShutdown`（2026-12-25 随锁自然过期一并删除）。
 
 **game-battle**（B1，提交 `b1c3df5`，WIP `f52c508`）：`com.game.battle.port.kafka.{KafkaBattleResultSink, BattleResultProperties, BattleResultFallbackLog}`；`BattleConfiguration` 把它装成缺省的 `BattleResultSink`；
 `BattleMetrics` 的 `game_battle_result_events_total`；pom 新增 game-audit。
@@ -2164,7 +2163,7 @@ gate 的 `MatchService` 路由与本机切片脚本、robot 的三个新场景�
 | T5 | game-match 的三处已改成只留「至少等够」一个方向的时间依赖：`RedissonTicketStoreIntegrationTest`（1 s TTL 的票不再紧接着断言读得到，睡过整个 TTL 之后断言它没了）、`MatchClientMessageServiceTest`（用不带预算的裸任务占住唯一的工作线程）、`JdbcRatingReaderTest`（等待上限从 100 ms 提到 1 s）。game-team `TeamMatchScenarios` 里用 250 / 300 ms 请求预算跑整条 211 的两条用例，预算放宽到 1.5 s，边界断言同步改 |
 | T6 | 补。`BattleResultConsumerTest` 类上加抢占式超时（`@Timeout(30 s, threadMode = SEPARATE_THREAD)`；缺省的同线程模式只发一次中断，空转的循环不响应） |
 
-顺带做掉的：T1-01 留给 game-match 的两件——`releaseTeamTickets` 出队后改用独立的 3 s 预算、不读调用方的 `game-budget-ms`（§7.5）；`MatchTeamServiceImplTest` 补了「在真的工作池里排队超过附件给的预算时建票回 `EXPIRED`、什么都没写」与退票的两条用例。
+顺带做掉的：T1-01 留给 game-match 的两件——`releaseTeamTickets`（2026-12-25 已删）出队后改用独立的 3 s 预算、不读调用方的 `game-budget-ms`；`MatchTeamServiceImplTest` 补了「在真的工作池里排队超过附件给的预算时建票回 `EXPIRED`、什么都没写」与退票的两条用例。
 另有一处测试夹具的修正：`GatherFixture` 的发号器改成整个夹具共用一个（每条管线各建一个时，同一毫秒内建的两条管线会发出同一个 battle_id，在 CI 上暴露）。
 这一段没有做的：151 接受之前先看发号租约（会推翻已登记的行为——租约丢失时 151 照常受理、双方先收 true 再收 false，§6.3、§9.8）；按结果完成时刻拒收过旧事件的「年龄闸」、给 topic 显式声明 `segment.ms`（都是 RATING-1 的可选加固，留待后续裁决；现状的残余见「遗留与残余风险」的评分一段）。
 它的 game-match 整模块结果在下一小节的证据表里。154 的次序是用可控的推送替身钉的，不是用真网络故障复现的；这一段的改动在活切片上的表现以「最终验证」为准。
@@ -2193,7 +2192,7 @@ gate 的 `MatchService` 路由与本机切片脚本、robot 的三个新场景�
   - 切磋、预检、整队、活动：`ChallengeServiceTest`、`ChallengeHandlersTest`、契约 `ChallengeStoreContract`（`InMemoryChallengeStoreTest` 与真 Redis 的 `ChallengeStoreIntegrationTest` 共跑）、`MatchPushExecutorTest`、
     `MemberPrecheckTest` / `MemberPrecheckIntegrationTest`、`MatchTeamServiceImplTest`、`ActivityBattleServiceTest`、`MatchInternalServiceImplTest`、`DevActivityBattleControllerTest` / `DevActivityBattleControllerProdTest`。
   - 测试替身自身：`TestDoublesTest`。
-- **game-team**：`TeamServiceTest`（用例在 `TeamMatchScenarios`，内存后端）与 `TeamMatchRedisIntegrationTest`（同一批用例跑真 Redis）、`MatchTeamBattleTest`、`MatchTeamBattleLoopbackTest`（真 Triple 回环）、`TeamDubboConfigurationTest`、
+- **game-team**（6.4 当时；2026-12-25 起 Redis 后端与它的用例已删，现状见 `team-spec` §5.5 末）：`TeamServiceTest`（用例在 `TeamMatchScenarios`，内存后端）与 `TeamMatchRedisIntegrationTest`（同一批用例跑真 Redis）、`MatchTeamBattleTest`、`MatchTeamBattleLoopbackTest`（真 Triple 回环）、`TeamDubboConfigurationTest`、
   `TeamConfigurationTest`、`TeamBudgetConstraintTest`、`TeamStoreTest` / `TeamStoreIntegrationTest`（开战锁钉版本提交、EndMatch）、`TeamPushesTest`。
 - **game-battle**：`KafkaBattleResultSinkTest`、`KafkaBattleResultSinkIntegrationTest`（真 Kafka）、`BattleResultPropertiesTest`、`ResultRoutingTest`、`ConfirmWindowConstraintTest`、`BattleConfigurationTest`、`BattleMetricsTest`，以及端到端的
   `BattleNodeEndToEndTest` / `BattleNodeShutdownEndToEndTest` / `BattleApplicationIntegrationTest` 里对结果事件的断言。
@@ -2278,7 +2277,7 @@ game-gate 214、game-gateway 90、game-data 305、game-robot 400。GitHub Action
 
 **部署与运维**
 
-- **后端重启后约 60 s 才重连上**（lead 裁决：登记为已知遗留，调参留到部署批次 7.6 与全部后端一起定）。Dubbo 3.3.6 的 Triple 客户端断连后的下一次重连在约 60 s 之后（`dubbo.application.least-reconnect-duration` 缺省 60 s）；
+- **后端重启后约 60 s 才重连上**（**已解决**：全部静态直连引用统一成 5 s 重连间隔加 5 s 心跳，见 `docs/design/architecture.md`「断开之后多久重连」；下面是当时的记录）。Dubbo 3.3.6 的 Triple 客户端断连后的下一次重连在约 60 s 之后（`dubbo.application.least-reconnect-duration` 缺省 60 s）；
   gate 的 7 个后端引用与 game-team → game-match 的引用都没有加 `heartbeat = 1000` / `least-reconnect-duration = 1000`。运行中单独重启 game-match（含租约丢失后的重启）后约一分钟内 MatchService 十个号回信封 1003、211 回 4030；
   本机切片要么等一分钟、要么把 gate / team 一起重启，启动次序的约束照旧。实测：后端晚起 57.7 s、后端重启 59.4 s 后同一个引用恢复；把两个参数都设成 1000 后 2–4 s 恢复（代价是空闲连接每秒一次 PING、后端长停顿时在途请求会被掐断）。
 - 租约真正丢失不会自愈，本机切片没有编排层，要手工重启。凑单暂停期间（含租约丢失的永久暂停）不动 gauge，本实例最后一次的深度读数会滞留；多实例下丢租约的实例会让看板求和偏大直到被重启。
@@ -2314,14 +2313,13 @@ game-gate 214、game-gateway 90、game-data 305、game-robot 400。GitHub Action
 - 按兜底日志人工回灌超过入账标记保留期（30 天）的旧结果会重复入账（回灌要在保留期之内做）；还没有回灌工具。标记保留期是按「topic 保留 7 天 + broker 缺省滚段 7 天」推的，broker 把滚段周期调到 16 天以上时不等式不再成立。
 - battle 真生产 → Kafka → match 真消费 → MySQL 入账这条链，单测里是分段跑的（game-match 的 Kafka 集成用例落库用 H2）；端到端的证据是切片上 `battle-smoke` 第 8 步与 `match-5v5` 的评分断言。
 - `MatchPushExecutor` 的线程数与队列是代码常量（2 / 1024）；切磋并发消费在真 Redis 上只跑了 20 轮 × 2 线程。
-- 整队建票结局不明且 Redis 挂起时，客户端看到 4030 而不是 4026[队长]（§7.5）。`releaseTeamTickets` 用独立的 3 s 预算之后，工作线程会为一个已放弃的调用方至多多阻塞 3 s；工作池拒收时仍然不删，票按 matched TTL 过期。
+- 整队建票没得到确认时，客户端看到 4030 而不是 4026[队长]（§7.5）；同号重试或后台恢复会接着办完。
 - 活动的 battle_id 先交给了调用方，gather 失败没有结果事件（同基线，4.6 的巡检兜底）。
 
 **game-team**
 
-- 收尾执行器已满、或进程在 gather 途中退出 / 停机时，开战锁靠自然过期（最长 101 s），期间客户端停在 STARTING、名单操作回 4023。停机期间 game-match 真的同时出事时，队伍同样要等锁自然过期。
-- 网络分区时先推 MATCH_FAILED、随后可能又到 177 / 143（M20）。建票结果不明且退票也没调通时，票据按 matched TTL 过期，期间成员再排队回 16001。
-- `team-match-end` 的 4 / 1024 是估的，没有压测；`runTeamGather` 101 s 量级的长挂没有实测。内存后端 `InMemoryTeamRedis` 与真脚本的一致性只由整队开战那批用例共跑保证。
+- 收尾执行器已满、或进程在 gather 途中退出 / 停机时，锁由后台恢复清（每秒一轮），期间客户端停在 STARTING、名单操作回 4023；game-match 一直没有落终局的话，队伍会一直锁着，看 game-match 的成局恢复。
+- `team-match-end` 的 4 / 1024 是估的，没有压测；`runTeamGather` 101 s 量级的长挂没有实测。
 - Dubbo 3.3.6 的 `TripleProtocol.destroy()` 会关掉同一 JVM 里全部 Triple 服务端口：`TeamDubboConfigurationTest` 的两条用例因此依赖执行次序，以后在同一个测试类里加「销毁某个 Dubbo 模型」的用例要单独起提供方或放到最后。
 
 **game-battle**

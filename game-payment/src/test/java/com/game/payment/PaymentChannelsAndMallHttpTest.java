@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.AlipayChannel;
 import com.game.payment.channel.AppleChannel;
 import com.game.payment.channel.ChannelCrypto;
@@ -15,7 +16,10 @@ import com.game.payment.channel.ChannelTypes.Order;
 import com.game.payment.channel.ChannelTypes.Prepared;
 import com.game.payment.channel.ChannelTypes.QueryRequest;
 import com.game.payment.channel.ChannelTypes.QueryResult;
+import com.game.payment.channel.ChannelTypes.Receipt;
 import com.game.payment.channel.ChannelTypes.Ref;
+import com.game.payment.channel.ChannelTypes.RefundRequest;
+import com.game.payment.channel.ChannelTypes.RefundState;
 import com.game.payment.channel.ChannelTypes.TradeState;
 import com.game.payment.channel.DouyinMinigameChannel;
 import com.game.payment.channel.GoogleChannel;
@@ -23,7 +27,9 @@ import com.game.payment.channel.WechatMinigameChannel;
 import com.game.payment.channel.WechatPayChannel;
 import com.game.payment.mall.HttpMallClient;
 import com.game.payment.mall.MallClient;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLEncoder;
@@ -88,7 +94,7 @@ class PaymentChannelsAndMallHttpTest {
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
             HttpMallClient client = new HttpMallClient(base, "payment-adapter", secret, Duration.ofSeconds(2), Clock.systemUTC());
-            MallClient.OrderView ov = client.orderView("11111111-1111-1111-1111-111111111111");
+            MallClient.OrderView ov = client.orderView("11111111-1111-1111-1111-111111111111", Deadline.after(5_000L));
             assertThat(ov.buyerId()).isEqualTo("42");
             assertThat(ov.amountMinor()).isEqualTo(600L);
             MallClient.PaymentOutcome po = client.recordPayment(new MallClient.PaymentReport(
@@ -125,10 +131,11 @@ class PaymentChannelsAndMallHttpTest {
                     "https://pay.example.com/notify/alipay", "游戏商品", null, Clock.systemUTC()));
             Prepared prep = alipay.prepare(new Order(
                     "01234567-89ab-cdef-0123-456789abcdef", "0123456789abcdef0123456789abcdef",
-                    1001L, 610L, "CNY", Instant.now().plusSeconds(300), "", "月卡", "", ""), Ref.EMPTY);
+                    1001L, 610L, "CNY", Instant.now().plusSeconds(300), "", "月卡", "", ""), Ref.EMPTY, Deadline.after(5_000L));
             assertThat(prep.params().alipay().getOrderString()).contains("alipay.trade.app.pay");
 
-            QueryResult qr = alipay.query(new QueryRequest("0123456789abcdef0123456789abcdef", "", Ref.EMPTY, 610L, "CNY"));
+            QueryResult qr = alipay.query(new QueryRequest("0123456789abcdef0123456789abcdef", "", Ref.EMPTY, 610L, "CNY"),
+                    Deadline.after(5_000L));
             assertThat(qr.state()).isEqualTo(TradeState.PAID);
             assertThat(qr.payment().amountMinor()).isEqualTo(610L);
 
@@ -289,6 +296,9 @@ class PaymentChannelsAndMallHttpTest {
                     "http://127.0.0.1:" + server.getAddress().getPort() + "/certs",
                     null, clock));
 
+            // 字面金样：SHA-256("account:1001")。Google 按它认同一个买家，上线后不能改（launch-irreversible-parameters.md 3.5）
+            assertThat(g.accountRef(1001L)).isEqualTo("64c1f80f38b8ecabaa88da1f81fd427c5983567c8f2f9c80629df8a6d2d49ff7");
+
             // 合法 OIDC 推送触发第 1 次 JWKS 拉取
             String jwt = ChannelCrypto.signJwtRs256(
                     Map.of("alg", "RS256", "kid", "kid-1", "typ", "JWT"),
@@ -332,6 +342,58 @@ class PaymentChannelsAndMallHttpTest {
             assertThat(certsFetches.get()).isEqualTo(2);
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    void Google退款先查购买状态_查不通不发起_明确不认令牌才照退_自己的凭据被拒不算购买作废() throws Exception {
+        AtomicInteger tokenStatus = new AtomicInteger(200);
+        AtomicInteger purchaseStatus = new AtomicInteger(503);
+        AtomicInteger refunds = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/token", ex -> answer(ex, tokenStatus.get(), "{\"access_token\":\"access-1\",\"expires_in\":3600}"));
+        server.createContext("/androidpublisher/", ex -> {
+            if (ex.getRequestURI().getRawPath().endsWith(":refund")) {
+                refunds.incrementAndGet();
+                answer(ex, 200, "{}");
+            } else {
+                answer(ex, purchaseStatus.get(), "{\"purchaseStateContext\":{\"purchaseState\":\"CANCELLED\"}}");
+            }
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            var config = new GoogleChannel.Config("com.example.game", "svc@example.iam.gserviceaccount.com",
+                    (RSAPrivateKey) rsa2048().getPrivate(), "https://pay.example.com/notify/google",
+                    "push@example.iam.gserviceaccount.com", base, base + "/token", base + "/certs", null, null);
+            GoogleChannel google = new GoogleChannel(config);
+            var request = new RefundRequest("out-1", "txn-1", "rf-1", 600L, "USD", "", "purchase-token", "GPA.1");
+
+            assertThatThrownBy(() -> google.refund(request, Deadline.after(10_000L))).isInstanceOf(ChannelException.class);
+            assertThat(refunds.get()).as("可能已经退过：再发起会被拒，判成退款失败").isZero();
+            purchaseStatus.set(200);
+            assertThat(google.refund(request, Deadline.after(10_000L)).state()).isEqualTo(RefundState.SUCCEEDED);
+            assertThat(refunds.get()).as("渠道侧已经退掉的不再发起").isZero();
+            purchaseStatus.set(404);
+            assertThat(google.refund(request, Deadline.after(10_000L)).state()).isEqualTo(RefundState.SUCCEEDED);
+            assertThat(refunds.get()).isEqualTo(1);
+
+            tokenStatus.set(400);
+            GoogleChannel badCredentials = new GoogleChannel(config);
+            assertThatThrownBy(() -> badCredentials.verify(new Receipt("", "purchase-token", ""), Deadline.after(10_000L)))
+                    .isInstanceOf(ChannelException.class);
+            assertThatThrownBy(() -> badCredentials.refund(request, Deadline.after(10_000L))).isInstanceOf(ChannelException.class);
+            assertThat(refunds.get()).isEqualTo(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void answer(HttpExchange exchange, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
         }
     }
 

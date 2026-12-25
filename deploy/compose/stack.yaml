@@ -1,7 +1,7 @@
 # 完整 Java 开发栈：同一 TiDB 权威域，全部 20 个服务进程 + robot 工具镜像。
 # dev 固定在本文件；不可把单 PD/TiKV/Redis/Kafka 形态当成生产或故障耐久验收。
 # docker compose -f deploy/compose/stack.yaml --profile tools build
-# docker compose -f deploy/compose/stack.yaml up -d --wait --wait-timeout 600
+# docker compose -f deploy/compose/stack.yaml up -d --wait --wait-timeout 720
 include:
   - infra.yaml
   - tidb.yaml
@@ -42,7 +42,9 @@ x-common-env: &common-env
   MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: "health,prometheus,info"
   JDK_JAVA_OPTIONS: "-Xms64m -Xmx384m -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"
 x-db-env: &db-env
-  SPRING_DATASOURCE_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=10000&useAffectedRows=true"
+  # 只给地址：连接参数（锁等待时限、隔离级别、超时）各服务自己的 application.yaml 说了算，整条覆盖会把它们冲掉
+  GAME_MYSQL_HOST: "tidb"
+  GAME_MYSQL_PORT: "4000"
   SPRING_DATASOURCE_USERNAME: "${GAME_NAMESPACE:?}_app"
   SPRING_DATASOURCE_PASSWORD: "${GAME_MYSQL_PASSWORD:?}"
   SPRING_DATASOURCE_DRUID_MAX_WAIT: "10000"
@@ -50,6 +52,21 @@ x-db-env: &db-env
   MMORPG_SQL_PASSWORD: "${GAME_MYSQL_PASSWORD:?}"
   MMORPG_SQL_DEPLOYMENT_ID: "dev-${GAME_NAMESPACE:?}"
   MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256: "${GAME_SQL_PHYSICAL_AUTHORITY_SHA256:?}"
+# 建表用的 schema 主体：只有 route-init 与 migrate-* 这些跑完就退出的步骤拿得到，常驻服务一律没有
+x-schema-env: &schema-env
+  GAME_NAMESPACE: "${GAME_NAMESPACE:?}"
+  MMORPG_SQL_SCHEMA_JDBC_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
+  MMORPG_SQL_SCHEMA_USER: "${GAME_NAMESPACE:?}_sc"
+  MMORPG_SQL_SCHEMA_PASSWORD: "${GAME_SQL_SCHEMA_PASSWORD:?}"
+  MMORPG_SQL_SCHEMA_PRINCIPAL: "${GAME_NAMESPACE:?}_sc@%"
+  JDK_JAVA_OPTIONS: "-Xms32m -Xmx128m -XX:+ExitOnOutOfMemoryError"
+# 发布步骤：有自己的表的服务各跑一次 --migrate（建缺的表、补列、补 TiDB 布局），全部以 0 退出后才起常驻服务；常驻服务只核对，缺表就拒启。
+# 一个接一个跑：迁移锁按库，同时跑会互相等锁，等不到的以退出码 3 失败。
+x-migrate: &migrate
+  command: ["--migrate"]
+  environment: *schema-env
+  mem_limit: 256m
+  restart: "no"
 x-health: &health
   interval: 5s
   timeout: 5s
@@ -62,19 +79,13 @@ services:
     user: "0:0"
     entrypoint: ["bash", "/route-init.sh"]
     environment:
-      GAME_NAMESPACE: ${GAME_NAMESPACE:?}
+      <<: *schema-env
       GAME_ROUTE_GENERATION: "${GAME_ROUTE_GENERATION:?必须保存独立路由世代UUID}"
-      GAME_INITIAL_ZONES: "${GAME_INITIAL_ZONES:-1}"
-      MMORPG_SQL_SCHEMA_JDBC_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
-      MMORPG_SQL_SCHEMA_USER: "${GAME_NAMESPACE:?}_sc"
-      MMORPG_SQL_SCHEMA_PASSWORD: "${GAME_SQL_SCHEMA_PASSWORD:?}"
-      MMORPG_SQL_SCHEMA_PRINCIPAL: "${GAME_NAMESPACE:?}_sc@%"
-      MMORPG_SQL_OPERATOR_JDBC_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
+      MMORPG_SQL_OPERATOR_JDBC_URL: "jdbc:mysql://tidb:4000/${GAME_NAMESPACE:?}?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=30000"
       MMORPG_SQL_OPERATOR_USER: "${GAME_NAMESPACE:?}_op"
       MMORPG_SQL_OPERATOR_PASSWORD: "${GAME_SQL_OPERATOR_PASSWORD:?}"
       MMORPG_SQL_OPERATOR_PRINCIPAL: "${GAME_NAMESPACE:?}_op@%"
       MMORPG_SQL_PHYSICAL_AUTHORITY_SHA256: "${GAME_SQL_PHYSICAL_AUTHORITY_SHA256:?}"
-      JDK_JAVA_OPTIONS: "-Xms32m -Xmx128m -XX:+ExitOnOutOfMemoryError"
     volumes:
       - sql-boot:/boot
       - ./tidb/route-init.sh:/route-init.sh:ro
@@ -85,26 +96,79 @@ services:
     mem_limit: 256m
     restart: "no"
 
-  tidb-schema-init:
-    image: mysql:8.4.11@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242
-    entrypoint: ["bash", "/post-init.sh"]
-    environment:
-      GAME_NAMESPACE: ${GAME_NAMESPACE:?}
-    volumes:
-      - ./tidb/post-init.sh:/post-init.sh:ro
-      - ./tidb/stack-tables.sql:/stack-tables.sql:ro
-      - ../../game-mall/src/main/resources/db/migration/V1__official_sku.sql:/mall-fresh-install.sql:ro
-      - ../../game-chat/src/main/resources/db/chat-authority.sql:/chat-schema.sql:ro
-      - ../../game-data/src/main/resources/db/game-data-schema.sql:/data-schema.sql:ro
-      - ../../game-gateway-store/src/main/resources/db/game-gateway-schema.sql:/gateway-schema.sql:ro
-      - ../../game-gm-admin/src/main/resources/db/gm-schema.sql:/gm-schema.sql:ro
-      - ../../game-payment/src/main/resources/db/payment-authority.sql:/payment-schema.sql:ro
+  migrate-chat:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-chat:${GAME_IMAGE_TAG:?}
     depends_on:
       route-init: {condition: service_completed_successfully}
-    restart: "no"
+  migrate-data:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-data:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-chat: {condition: service_completed_successfully}
+  migrate-friend:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-friend:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-data: {condition: service_completed_successfully}
+  migrate-gateway:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-gateway:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-friend: {condition: service_completed_successfully}
+  migrate-gm-admin:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-gm-admin:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-gateway: {condition: service_completed_successfully}
+  migrate-guild:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-guild:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-gm-admin: {condition: service_completed_successfully}
+  migrate-inbox:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-inbox:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-guild: {condition: service_completed_successfully}
+  migrate-mail:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-mail:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-inbox: {condition: service_completed_successfully}
+  migrate-mall:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-mall:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-mail: {condition: service_completed_successfully}
+  migrate-match:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-match:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-mall: {condition: service_completed_successfully}
+  migrate-payment:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-payment:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-match: {condition: service_completed_successfully}
+  migrate-rank:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-rank:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-payment: {condition: service_completed_successfully}
+  migrate-team:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-team:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-rank: {condition: service_completed_successfully}
+  migrate-trade:
+    <<: *migrate
+    image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-trade:${GAME_IMAGE_TAG:?}
+    depends_on:
+      migrate-team: {condition: service_completed_successfully}
 
   game-scene-manager:
-    <<: *db-java
+    <<: *java
     image: ${GAME_IMAGE_NAMESPACE:-game-java}/game-scene-manager:${GAME_IMAGE_TAG:?必须设置不可变提交标签}
     build:
       context: ../..
@@ -114,14 +178,12 @@ services:
         GAME_BUILD_COMMIT: ${GAME_BUILD_COMMIT:?必须设置构建提交}
         GAME_BUILD_CONTRACT: ${GAME_BUILD_CONTRACT:?必须设置契约提交}
     environment:
-      <<: [*common-env, *db-env]
+      <<: *common-env
       GAME_ADVERTISE_HOST: "game-scene-manager"
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_GATE_TOKEN_SECRET: "${GAME_GATE_TOKEN_SECRET:?缺少 GAME_GATE_TOKEN_SECRET}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
-      kafka: {condition: service_healthy}
     healthcheck:
       <<: *health
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18102/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-scene-manager/20882'"]
@@ -161,15 +223,21 @@ services:
       <<: [*common-env, *db-env]
       GAME_ADVERTISE_HOST: "game-login"
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
+      GAME_GATE_TOKEN_SECRET: "${GAME_GATE_TOKEN_SECRET:?缺少 GAME_GATE_TOKEN_SECRET}"
       GAME_LOGIN_DEV_PASSWORD: "${GAME_LOGIN_DEV_PASSWORD:?缺少 GAME_LOGIN_DEV_PASSWORD}"
       GAME_DUBBO_SCENEMANAGERURL: "tri://game-scene-manager:20882"
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_DUBBO_GUILDURL: "tri://game-guild:20886"
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
+      GAME_DUBBO_TRADEURL: "tri://game-trade:20887"
+      GAME_DUBBO_INBOXURL: "tri://game-inbox:20918"
+      GAME_DUBBO_FRIENDURL: "tri://game-friend:20883"
+      GAME_DUBBO_MAILURL: "tri://game-mail:20916"
+      GAME_DUBBO_TEAMURL: "tri://game-team:20885"
       GAME_LOGIN_CONTENT_GUARD_ENABLED: "true"
       GAME_LOGIN_MODE: "dev"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-scene-manager: {condition: service_healthy}
@@ -194,7 +262,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_FRIEND_REQUIRETIDB: "true"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -219,7 +287,7 @@ services:
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_CHAT_CONTENT_GUARD_ENABLED: "true"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -243,10 +311,11 @@ services:
       GAME_ADVERTISE_HOST: "game-mail"
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       MAIL_PRODUCER_SECRET_ADMIN: "${MAIL_PRODUCER_SECRET_ADMIN:?缺少 MAIL_PRODUCER_SECRET_ADMIN}"
+      MAIL_PRODUCER_SECRET_BATTLE: "${MAIL_PRODUCER_SECRET_BATTLE:?缺少 MAIL_PRODUCER_SECRET_BATTLE}"
       MAIL_PRODUCER_SECRET_RANK: "${MAIL_PRODUCER_SECRET_RANK:?缺少 MAIL_PRODUCER_SECRET_RANK}"
       GAME_ASSET_OP_SECRET_MAIL: "${GAME_ASSET_OP_SECRET_MAIL:?缺少 GAME_ASSET_OP_SECRET_MAIL}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -272,7 +341,7 @@ services:
       GAME_RANK_MAILURL: "tri://game-mail:20916"
       MAIL_PRODUCER_SECRET_RANK: "${MAIL_PRODUCER_SECRET_RANK:?缺少 MAIL_PRODUCER_SECRET_RANK}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-mail: {condition: service_healthy}
@@ -306,9 +375,10 @@ services:
       GAME_DUBBO_CHATURL: "tri://game-chat:20884"
       GAME_MATCH_CHAT_ENABLED: "true"
       MMORPG_MATCH_INTERNAL_SECRET_GUILD: "${MMORPG_MATCH_INTERNAL_SECRET_GUILD:?缺少 MMORPG_MATCH_INTERNAL_SECRET_GUILD}"
+      MMORPG_INTERNAL_SECRET_SCENE: "${MMORPG_INTERNAL_SECRET_SCENE:?缺少 MMORPG_INTERNAL_SECRET_SCENE}"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-rank: {condition: service_healthy}
@@ -335,7 +405,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-match: {condition: service_healthy}
@@ -360,11 +430,13 @@ services:
       GAME_ASSET_OP_SECRET_GUILD: "${GAME_ASSET_OP_SECRET_GUILD:?缺少 GAME_ASSET_OP_SECRET_GUILD}"
       GAME_MATCH_URL: "tri://game-match:20888"
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
+      GAME_DUBBO_FRIENDURL: "tri://game-friend:20883"
+      GAME_DUBBO_TEAMURL: "tri://game-team:20885"
       GAME_GUILD_CONTENT_GUARD_ENABLED: "true"
       MMORPG_MATCH_INTERNAL_SECRET_GUILD: "${MMORPG_MATCH_INTERNAL_SECRET_GUILD:?缺少 MMORPG_MATCH_INTERNAL_SECRET_GUILD}"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-match: {condition: service_healthy}
@@ -392,7 +464,7 @@ services:
       GAME_MALL_ADMIN_SECRET: "${GAME_MALL_ADMIN_SECRET:?缺少 GAME_MALL_ADMIN_SECRET}"
       GAME_MALL_BIND_ADDRESS: "0.0.0.0"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -419,7 +491,7 @@ services:
       GAME_DUBBO_LOGINURL: "tri://game-login:20881"
       GAME_PAYMENT_NOTIFY_ADDRESS: "0.0.0.0"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -453,7 +525,7 @@ services:
       GAME_TRADE_CONTENT_GUARD_ENABLED: "true"
       GAME_ASSET_OP_SECRET_TRADE: "${GAME_ASSET_OP_SECRET_TRADE:?缺少 GAME_ASSET_OP_SECRET_TRADE}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -478,16 +550,13 @@ services:
       GAME_ADVERTISE_HOST: "game-data"
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       GAME_ADMIN_TOKEN: "${GAME_ADMIN_TOKEN:?缺少 GAME_ADMIN_TOKEN}"
-      GAME_MALL_ADMIN_SECRET: "${GAME_MALL_ADMIN_SECRET:?缺少 GAME_MALL_ADMIN_SECRET}"
       GAME_DATA_OPS_ENABLED: "true"
       GAME_DUBBO_GUILD_URL: "tri://game-guild:20886"
-      GAME_DATA_MALL_ADMIN_URL: "http://game-mall:18120"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-guild: {condition: service_healthy}
-      game-mall: {condition: service_healthy}
     healthcheck:
       <<: *health
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18106/actuator/health/readiness > /dev/null"]
@@ -510,16 +579,18 @@ services:
       GAME_GM_BIND_ADDRESS: "0.0.0.0"
       GAME_GM_GATEWAY_URL: "http://game-data:18106"
       GAME_GM_ALLOW_INSECURE_INTERNAL_GATEWAY: "true"
-      GAME_GM_AUTO_INIT_SCHEMA: "false"
       GAME_DUBBO_MAILURL: "tri://game-mail:20916"
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
+      GAME_GM_OPS_MALLURL: "http://game-mall:18120"
       MAIL_PRODUCER_SECRET_ADMIN: "${MAIL_PRODUCER_SECRET_ADMIN:?缺少 MAIL_PRODUCER_SECRET_ADMIN}"
+      GAME_MALL_ADMIN_SECRET: "${GAME_MALL_ADMIN_SECRET:?缺少 GAME_MALL_ADMIN_SECRET}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       game-data: {condition: service_healthy}
       game-mail: {condition: service_healthy}
       game-match: {condition: service_healthy}
+      game-mall: {condition: service_healthy}
     healthcheck:
       <<: *health
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18129/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-gm-admin/18128'"]
@@ -540,7 +611,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       MMORPG_INTERNAL_SECRET_SCENE: "${MMORPG_INTERNAL_SECRET_SCENE:?缺少 MMORPG_INTERNAL_SECRET_SCENE}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -571,11 +642,16 @@ services:
       GAME_SCENE_LINKBINDHOST: "0.0.0.0"
       GAME_SCENE_SCENEMANAGERURL: "tri://game-scene-manager:20882"
       GAME_SCENE_INBOX_URL: "tri://game-inbox:20918"
+      GAME_DUBBO_FRIENDURL: "tri://game-friend:20883"
+      GAME_DUBBO_MAILURL: "tri://game-mail:20916"
+      GAME_DUBBO_MATCHURL: "tri://game-match:20888"
+      GLOBAL_MATCH_ENABLED: "false"
+      MAIL_PRODUCER_SECRET_BATTLE: "${MAIL_PRODUCER_SECRET_BATTLE:?缺少 MAIL_PRODUCER_SECRET_BATTLE}"
       GAME_DUBBO_CONTENTGUARDURL: "tri://game-content-guard:20919"
       GAME_SCENE_CONTENT_GUARD_ENABLED: "true"
       GAME_ASSET_OP_SECRET_TRADE: "${GAME_ASSET_OP_SECRET_TRADE:?缺少 GAME_ASSET_OP_SECRET_TRADE}"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-scene-manager: {condition: service_healthy}
@@ -606,7 +682,7 @@ services:
       GAME_BATTLE_CLIENT_ADVERTISE_HOST: "${GAME_BATTLE_CLIENT_ADVERTISE_HOST:-game-battle}"
       GLOBAL_MATCH_ENABLED: "false"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-match: {condition: service_healthy}
@@ -644,7 +720,7 @@ services:
       GAME_DUBBO_MATCHURL: "tri://game-match:20888"
       GAME_DUBBO_PAYMENTURL: "tri://game-payment:20920"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}
@@ -680,7 +756,7 @@ services:
       GAME_GATE_TOKEN_SECRET: "${GAME_GATE_TOKEN_SECRET:?缺少 GAME_GATE_TOKEN_SECRET}"
       GAME_DUBBO_LOGINURL: "tri://game-login:20881"
     depends_on:
-      tidb-schema-init: {condition: service_completed_successfully}
+      migrate-trade: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       kafka: {condition: service_healthy}
       game-login: {condition: service_healthy}

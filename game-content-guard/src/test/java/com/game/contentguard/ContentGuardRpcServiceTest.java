@@ -129,7 +129,8 @@ final class ContentGuardRpcServiceTest {
             }
         };
         PlatformReviewer reviewer = new PlatformReviewer(
-                List.of(rejectAll), lookup, Duration.ofSeconds(1), Duration.ofMillis(100), Duration.ofSeconds(2), Clock.systemUTC());
+                List.of(rejectAll), lookup, Duration.ofSeconds(1), Duration.ofMillis(100), Duration.ofSeconds(2), Clock.systemUTC(),
+                new SimpleMeterRegistry());
         ContentGuardRpcService svc = new ContentGuardRpcService(engine, reviewer, true, 4096, new SimpleMeterRegistry());
 
         CheckTextResponse resp = svc.checkPlatformText(CheckTextRequest.newBuilder()

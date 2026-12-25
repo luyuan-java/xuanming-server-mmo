@@ -1,9 +1,11 @@
 package com.game.battle.engine;
 
+import com.game.common.combat.CombatDamageRules;
 import com.game.common.math.Unsigned;
 import com.game.proto.BattleBuffEntry;
 import com.game.proto.BattleBuffEntryOrBuilder;
 import com.game.proto.eBattleEventType;
+import com.game.proto.eBattleHitKind;
 import com.game.table.BuffTable;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,15 +52,15 @@ final class BuffEngine {
      *   <li>{@code depth > 8} 或目标已死 → 返回（深度 0..8 共 9 层都生效）；</li>
      *   <li>表行缺失 → 返回；</li>
      *   <li>免疫 → 返回，不出任何事件；</li>
-     *   <li>敌方施加的映射异常按装备抵抗率判定，成功发 RESIST 后返回；</li>
-     *   <li>驱散（新 buff 的 dispel_tag 命中现存条目的 tag）；</li>
+     *   <li>本局禁控的一方对敌方施加硬控制 → 发 RESIST 后返回；</li>
+     *   <li>敌方施加的映射异常按装备 + 阵法抵抗率判定，成功发 RESIST 后返回；</li>
+     *   <li>驱散（新 buff 的 dispel_tag 命中现存条目的 tag）；真驱掉东西、或对敌方落下硬控制，才给施法者记有效贡献；</li>
      *   <li>纯驱散(35) → 返回：不落地、不出 ADD；</li>
      *   <li>叠层 / 刷新命中 → 返回；</li>
      *   <li>新建条目：layer 1、施法者 casterId；剩余回合 = 无限 ? 0 : (duration &gt; 0 ? 秒换回合 : 1（瞬时）)；</li>
      *   <li>BUFF_ADD（source = casterId，value = 1）；</li>
-     *   <li>sub_buff 按表序递归挂给持有者本人（深度 + 1）；</li>
-     *   <li>target_sub_buff 非空、施法者存在且<strong>未死</strong>（不查是否已逃）时，按表序递归挂给施法者，方向对调：
-     *       施法者记为本 buff 的持有者（自己对自己施放时就挂回自己）；</li>
+     *   <li>sub_buff 按表序递归挂给持有者本人（深度 + 1），中途本条目被前一个子 buff 驱散就停；「下一次普攻」(36) 的子效果
+     *       留到触发那一刻（{@link #triggerBeforeBasicAttack}），挂载时不生效；</li>
      *   <li>瞬时条目：按新实例号重查下标，还在就移除并出 BUFF_REMOVE。</li>
      * </ol>
      */
@@ -76,20 +78,28 @@ final class BuffEngine {
             return;
         }
         BuffTable row = buffRow.get();
+        BattleUnit caster = ctx.findActor(casterId);
+        boolean hostile = caster != null && caster.teamIndex() != target.teamIndex();
+        boolean hostileHardControl = hostile && ctx.isHardControlBuff(buffTableId);
+        boolean extendControl = hostileHardControl && ctx.realm.extendsControl(caster, target);
         if (isImmuneToBuff(target, row)) {
+            if (extendControl) {
+                ctx.realm.markVulnerable(target);
+            }
             return;
         }
         // 免疫先于抵抗；抵抗成功必须早于驱散、叠层和子 buff，不能让没挂上的异常产生副作用。
-        BattleUnit caster = ctx.findActor(casterId);
-        if (ctx.isHardControlBuff(buffTableId)
-                && caster != null && caster.teamIndex() != target.teamIndex()
-                && ctx.isControlBannedForActor(caster)) {
+        if (hostileHardControl && ctx.isControlBannedForActor(caster)) {
             ctx.events().append(eBattleEventType.BATTLE_EVENT_RESIST, casterId, target.actorId()).setBuffTableId(buffTableId);
             return;
         }
-        if (caster != null && caster.teamIndex() != target.teamIndex()) {
-            var resist = EquipmentCombatRules.ailmentResistance(target.combat(), caster.combat(), row.getBuffType());
+        if (hostile) {
+            var resist = EquipmentCombatRules.ailmentResistance(target.combat(), caster.combat(), row.getBuffType(),
+                    ctx.wuxingControlResistPct(target));
             if (resist.isPresent() && ctx.rng().rollPercent(resist.getAsLong())) {
+                if (extendControl) {
+                    ctx.realm.markVulnerable(target);
+                }
                 ctx.events().append(eBattleEventType.BATTLE_EVENT_RESIST, casterId, target.actorId()).setBuffTableId(buffTableId);
                 return;
             }
@@ -98,10 +108,10 @@ final class BuffEngine {
         if (removedByTag > 0) {
             ctx.recordDispelLanded(casterId, removedByTag);
         }
-        if (caster != null && (row.getBuffType() == BattleConstants.BUFF_TYPE_DISPEL || row.getDispelTagCount() > 0)) {
-            if (caster.teamIndex() != target.teamIndex()) {
-                ctx.encounter.tryDispelBossStance(caster, target);
-            }
+        if (hostile && row.getBuffType() == BattleConstants.BUFF_TYPE_DISPEL) {
+            ctx.encounter.tryDispelBossStance(caster, target);
+        }
+        if (removedByTag > 0 || hostileHardControl) {
             ctx.encounter.recordEffectiveContribution(caster);
         }
         if (row.getBuffType() == BattleConstants.BUFF_TYPE_DISPEL) {
@@ -116,7 +126,7 @@ final class BuffEngine {
         if (row.getInfiniteDuration() != 0) {
             remainRounds = 0;
         } else if (row.getDuration() > 0) {
-            remainRounds = BattleRules.roundsFromSeconds(row.getDuration());
+            remainRounds = BattleRules.roundsFromSeconds(row.getDuration()) + (extendControl ? 1 : 0);
         } else {
             remainRounds = 1; // 瞬时 buff：驱散 / 子 buff 照样生效，条目本身随后立即移除
         }
@@ -128,32 +138,24 @@ final class BuffEngine {
                 .setRemainRounds(remainRounds)
                 .setCasterId(casterId);
         if (statPercent != 0.0) {
-            entry.setStatPercent(statPercent).setAppliedRound(ctx.roundIndex());
+            entry.setStatPercent(statPercent);
+        }
+        if (keepsFullAppliedRound(row, statPercent)) {
+            entry.setAppliedRound(ctx.roundIndex());
         }
         target.state().addBuffs(entry.build());
 
         ctx.events().append(eBattleEventType.BATTLE_EVENT_BUFF_ADD, casterId, target.actorId())
                 .setBuffTableId(buffTableId)
                 .setValue(1);
-        if (caster != null && caster.teamIndex() != target.teamIndex()
-                && (row.getBuffType() == BattleConstants.BUFF_TYPE_STUN
-                || row.getBuffType() == BattleConstants.BUFF_TYPE_FREEZE
-                || row.getBuffType() == BattleConstants.BUFF_TYPE_SILENCE
-                || row.getBuffType() == BattleConstants.BUFF_TYPE_POISON
-                || row.getBuffType() == BattleConstants.BUFF_TYPE_BURN)) {
-            ctx.encounter.recordEffectiveContribution(caster);
-        }
 
-        for (int subBuffId : row.getSubBuffList()) {
-            addBuffToActor(target, subBuffId, casterId, depth + 1);
-        }
-
-        if (row.getTargetSubBuffCount() > 0) {
-            caster = ctx.findActor(casterId);
-            if (caster != null && !caster.isDead()) {
-                for (int targetSubBuffId : row.getTargetSubBuffList()) {
-                    addBuffToActor(caster, targetSubBuffId, target.actorId(), depth + 1);
+        // target_sub_buff 要有实际受击目标才谈得上挂给谁，挂载时没有这个上下文，不反挂给施法者
+        if (row.getBuffType() != BattleConstants.BUFF_TYPE_NEXT_BASIC_ATTACK) {
+            for (int subBuffId : row.getSubBuffList()) {
+                if (target.findBuffIndex(newBuffId) < 0) {
+                    break;
                 }
+                addBuffToActor(target, subBuffId, casterId, depth + 1);
             }
         }
 
@@ -163,6 +165,42 @@ final class BuffEngine {
                 removeBuffAt(target, index);
             }
         }
+    }
+
+    /** 挂上 / 刷新的这一回合末不扣持续：职业增减益保持完整时长，「下一次普攻」保证还有一次完整的行动机会。 */
+    private static boolean keepsFullAppliedRound(BuffTable row, double statPercent) {
+        return statPercent != 0.0 || row.getBuffType() == BattleConstants.BUFF_TYPE_NEXT_BASIC_ATTACK;
+    }
+
+    /**
+     * 普攻首段落血前触发「下一次普攻」(36) 条目（{@code TriggerBeforeBasicAttackBuffs}），返回加上附伤后的原始伤害。附伤在公式与
+     * 必杀之后加入、不乘层数；sub_buff 挂给出手人、target_sub_buff 挂给受击者，施法者都沿用本条目的；触发后移除。
+     * 候选先定下来：子效果可能驱散父条目或授予新的「下一次普攻」，新给的留到下次普攻。
+     */
+    double triggerBeforeBasicAttack(BattleUnit attacker, BattleUnit target, double rawDamage) {
+        long[] triggerIds = attacker.state().getBuffsList().stream().filter(entry -> ctx.data().buff(entry.getBuffTableId())
+                        .filter(row -> row.getBuffType() == BattleConstants.BUFF_TYPE_NEXT_BASIC_ATTACK).isPresent())
+                .mapToLong(BattleBuffEntry::getBuffId).toArray();
+        for (long buffId : triggerIds) {
+            int index = attacker.findBuffIndex(buffId);
+            if (index < 0) {
+                continue; // 先前触发的子效果已把它驱散
+            }
+            BattleBuffEntry entry = attacker.state().getBuffs(index);
+            BuffTable row = ctx.data().buff(entry.getBuffTableId()).orElseThrow();
+            double bonusDamage = ctx.data().buffBonusDamage(row.getId());
+            if (Double.isFinite(bonusDamage) && bonusDamage > 0.0) {
+                rawDamage = Math.min(rawDamage + bonusDamage, Double.MAX_VALUE); // 有限值相加溢成无穷会被落血入口当非法值丢弃
+            }
+            for (int subBuffId : row.getSubBuffList()) {
+                addBuffToActor(attacker, subBuffId, entry.getCasterId(), 1);
+            }
+            for (int subBuffId : row.getTargetSubBuffList()) {
+                addBuffToActor(target, subBuffId, entry.getCasterId(), 1);
+            }
+            removeBuffAt(attacker, attacker.findBuffIndex(buffId));
+        }
+        return rawDamage;
     }
 
     /**
@@ -244,6 +282,8 @@ final class BuffEngine {
             if (statPercent != 0.0) {
                 // 弱幅度仍刷新持续时间，但不覆盖强幅度；原施法者与实例号保持不变。
                 if (Math.abs(statPercent) > Math.abs(entry.getStatPercent())) entry.setStatPercent(statPercent);
+            }
+            if (keepsFullAppliedRound(row, statPercent)) {
                 entry.setAppliedRound(ctx.roundIndex());
             }
             ctx.events().append(eBattleEventType.BATTLE_EVENT_BUFF_ADD, casterId, target.actorId())
@@ -406,26 +446,33 @@ final class BuffEngine {
      * 周期效果（{@code ApplyBuffIntervalEffect}，{@code engine.cpp:1118-1167}；规格 §5.6）：
      * <ul>
      *   <li>40 / 42 回血：损血 = (double)(max_health − health)（uint64 减法，当前超上限时回绕成巨大值），
-     *       回血量 = 公式(表 id, (double) 等级, 损血)，经 {@link BattleUnit#applyHeal}；实回 ≠ 0 才出 BUFF_TICK；</li>
+     *       回血量 = 公式(表 id, (double) 等级, 损血)；实回 ≠ 0 才出 BUFF_TICK、给施法者记有效贡献；</li>
      *   <li>50 / 51 毒、灼烧：interval_effect 为空无效果；raw = interval_effect[0] × (double) max(1, layer)，不乘 PvP 系数、
-     *       不掷暴击、不过伤害公式；经 {@link BattleUnit#applyDamage}（防御中减半）；实扣 ≠ 0 才出 BUFF_TICK；然后只要气血为 0
-     *       （包括本来就是 0）就按条目的施法者结算死亡；</li>
+     *       不掷暴击、不过伤害公式；经 {@link #applyLegacyPeriodicDamage}；实扣或护盾吸收 ≠ 0 才出 BUFF_TICK、给施法者记有效贡献；
+     *       然后只要气血为 0（包括本来就是 0）就按条目的施法者结算死亡；</li>
      *   <li>其余类型没有效果。</li>
      * </ul>
-     * BUFF_TICK 的 source 是条目的施法者，buff_table_id 取表行 id。
+     * BUFF_TICK 的 source 是条目的施法者，buff_table_id 取表行 id。持有者身上有公共技能的状态时，两类都改走公共技能的治疗 / 伤害
+     * 结算（事件相应变成 HEAL / DAMAGE）：护盾、免伤与受疗修正照常生效。
      */
     private void applyBuffIntervalEffect(BattleUnit actor, BattleBuffEntry entry, BuffTable row) {
+        BattleUnit caster = ctx.findActor(entry.getCasterId());
         switch (row.getBuffType()) {
             case BattleConstants.BUFF_TYPE_HEALTH_REGENERATION,
                  BattleConstants.BUFF_TYPE_HEALTH_REGENERATION_BASED_ON_LOST_HEALTH -> {
                 double lostHealth = Unsigned.toDouble(actor.maxHealth() - actor.health());
                 double healAmount = ctx.data().buffHealthRegeneration(row.getId(),
                         (double) Integer.toUnsignedLong(actor.level()), lostHealth);
+                if (ctx.configured.hasEffects(actor)) {
+                    ctx.configured.impact.heal(caster == null ? actor : caster, actor, healAmount,
+                            new BattleEffect.Hit(entry.getSourceSkillId(), 1, BattleEffect.DIRECT, 0), false, false);
+                    return;
+                }
                 long healed = ctx.applyHeal(actor, healAmount);
                 if (healed != 0) {
-                    BattleUnit caster = ctx.findActor(entry.getCasterId());
                     if (caster != null) {
                         ctx.encounter.recordTrialMonsterHeal(caster, actor, healed);
+                        ctx.encounter.recordEffectiveContribution(caster);
                     }
                     ctx.events().append(eBattleEventType.BATTLE_EVENT_BUFF_TICK, entry.getCasterId(), actor.actorId())
                             .setBuffTableId(row.getId())
@@ -441,28 +488,63 @@ final class BuffEngine {
                 int layer = entry.getLayer();
                 // std::max(1u, layer)：0 层按 1 层算（uint32）
                 double rawDamage = row.getIntervalEffect(0) * (double) Integer.toUnsignedLong(layer == 0 ? 1 : layer);
-                if (ctx.encounter.bossWeeklyAffixId() == BossTrialWeeklyAffixRules.AFFIX_WATER && actor.teamIndex() == 1) {
-                    BattleUnit source = ctx.findActor(entry.getCasterId());
-                    if (source != null && source.teamIndex() == 0) {
-                        rawDamage = rawDamage * (100.0 + BossTrialWeeklyAffixRules.WATER_CHARGE_OR_PERIODIC_DAMAGE_BONUS_PCT) / 100.0;
-                    }
+                if (ctx.configured.hasEffects(actor)) {
+                    var hit = new BattleEffect.Hit(0, 1, BattleEffect.DOT, 0);
+                    hit.periodicState = row.getBuffType() == BattleConstants.BUFF_TYPE_POISON ? BattleEffect.POISON : BattleEffect.BURN;
+                    ctx.configured.impact.damage(caster == null ? actor : caster, actor, rawDamage, CombatDamageRules.MAGIC_DAMAGE,
+                            hit, eBattleHitKind.BATTLE_HIT_NORMAL);
+                    return;
                 }
-                long dealt = actor.applyDamage(rawDamage);
-                if (dealt != 0) {
+                if (ctx.encounter.bossWeeklyAffixId() == BossTrialWeeklyAffixRules.AFFIX_WATER && actor.teamIndex() == 1
+                        && caster != null && caster.teamIndex() == 0) {
+                    rawDamage = rawDamage * (100.0 + BossTrialWeeklyAffixRules.WATER_CHARGE_OR_PERIODIC_DAMAGE_BONUS_PCT) / 100.0;
+                }
+                long shieldCapacityBefore = ctx.realm.shieldCapacity(actor);
+                long shieldBefore = actor.tournamentEarthShield();
+                long dealt = applyLegacyPeriodicDamage(actor, rawDamage);
+                long absorbed = shieldBefore - actor.tournamentEarthShield();
+                long brokenCapacity = shieldCapacityBefore - ctx.realm.shieldCapacity(actor);
+                if (dealt != 0 || absorbed != 0) {
+                    ctx.encounter.recordEffectiveContribution(caster);
                     ctx.events().append(eBattleEventType.BATTLE_EVENT_BUFF_TICK, entry.getCasterId(), actor.actorId())
                             .setBuffTableId(row.getId())
                             .setValue(dealt)
+                            .setAbsorbed(absorbed)
                             .setTargetHealthAfter(actor.health())
                             .setTargetManaAfter(actor.mana());
                 }
                 if (actor.health() == 0) {
                     ctx.handleDeath(actor, entry.getCasterId());
                 }
+                ctx.realm.grantClutchShield(actor);
+                ctx.realm.blastBrokenShield(caster == null ? actor : caster, actor, brokenCapacity);
+                ctx.realm.spreadPeriodic(entry.getCasterId(), actor, dealt);
             }
             default -> {
                 // 其余 buff 类型的周期语义一期不启用
             }
         }
+    }
+
+    /**
+     * 旧式中毒 / 灼烧落血（{@code ApplyLegacyPeriodicDamage}），返回实扣：无敌归零 → 防御减半 → 战意渐盛 → 向上取整 →
+     * 开局护盾 → 按当前气血封顶。先过护盾再封顶：高伤先被残血封顶会让护盾余量异常保命。
+     */
+    private long applyLegacyPeriodicDamage(BattleUnit target, double rawDamage) {
+        if (ctx.actorHasBuffOfType(target, BattleConstants.BUFF_TYPE_INVINCIBILITY)) {
+            return 0;
+        }
+        if (target.isDefending()) {
+            rawDamage *= 0.5;
+        }
+        if (ctx.escalationStacks() > 0) {
+            rawDamage *= ctx.escalationDamagePct() / 100.0;
+        }
+        long remaining = CombatDamageRules.damageToHealth(rawDamage, -1L);
+        remaining -= target.absorbTournamentEarthShield(remaining);
+        long dealt = Unsigned.minUnsigned(target.health(), remaining);
+        target.setHealth(target.health() - dealt);
+        return dealt;
     }
 
     // ---- 开局快照清洗（engine.cpp:1245-1285） ----

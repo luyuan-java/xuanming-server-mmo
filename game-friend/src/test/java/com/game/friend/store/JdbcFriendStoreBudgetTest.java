@@ -10,7 +10,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.game.common.deadline.Deadline;
+import com.game.discovery.sql.AuthorityDataSourcePolicy;
 import com.game.friend.store.FriendStore.RejectResult;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -59,6 +61,9 @@ class JdbcFriendStoreBudgetTest {
     private volatile String stallSql;
     private volatile int stallOccurrence;
     private volatile Deadline stallUntil;
+    /** 执行 {@link #failingSql} 时抛 {@link #failure}。 */
+    private volatile String failingSql;
+    private volatile SQLException failure;
 
     private JdbcFriendStore store;
     private DatabaseMetaData metadata;
@@ -137,6 +142,26 @@ class JdbcFriendStoreBudgetTest {
         assertThat(rollbacks).hasValue(1);
     }
 
+    /** 遇死锁不重做，玩家看到一次 1003；不计数的话死锁告警看不见好友服。计数是进程级的，只看差值。 */
+    @Test
+    void 遇死锁不重做_计进公共的回滚计数_别的错误不计() {
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        new AuthorityDataSourcePolicy().rolledBackTransactionMetrics().bindTo(meters);
+        var deadlocks = meters.get("game.sql.tx.rolled.back").tag("cause", "1213").functionCounter();
+        double before = deadlocks.count();
+        failingSql = JdbcFriendStore.DELETE_BLOCK;
+
+        failure = new SQLException("Deadlock found when trying to get lock", "40001", 1213);
+        assertThatThrownBy(() -> store.unblock(22, 33, Deadline.after(30_000))).isInstanceOf(FriendStoreException.class);
+        assertThat(updates).containsExactly(JdbcFriendStore.DELETE_BLOCK);
+        assertThat(rollbacks).hasValue(1);
+        assertThat(deadlocks.count() - before).isEqualTo(1);
+
+        failure = new SQLException("Data too long", "22001", 1406);
+        assertThatThrownBy(() -> store.unblock(22, 33, Deadline.after(30_000))).isInstanceOf(FriendStoreException.class);
+        assertThat(deadlocks.count() - before).isEqualTo(1);
+    }
+
     /** 守卫事务（Add / Accept / Remove / Block 共用）的代表：体内最后一条写跑过截止 → 不提交、回滚。 */
     @Test
     void 删好友_守卫事务体内最后一条写跑过请求截止_不提交_回滚() {
@@ -159,6 +184,73 @@ class JdbcFriendStoreBudgetTest {
         assertThat(capacityRollbacks).hasValue(1);
         assertThat(commits).as("好友事务截止之后不发 COMMIT").hasValue(0);
         assertThat(rollbacks).hasValue(1);
+    }
+
+    @Test
+    void 删角清理_角色行还在就拒绝_不动任何关系行() {
+        queryRows.put(JdbcFriendStore.COUNT_ROLE, List.<Object[]>of(new Object[] {1L}));
+
+        assertThatThrownBy(() -> store.purgeRemovedRole(22, Deadline.after(30_000))).isInstanceOf(FriendStoreException.class);
+
+        assertThat(updates).isEmpty();
+        assertThat(commits).hasValue(0);
+        assertThat(rollbacks).hasValue(1);
+        assertThatThrownBy(() -> store.purgeRemovedRole(0, Deadline.after(30_000))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.forActor(22, "original", 7).purgeRemovedRole(22, Deadline.after(30_000)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /** 每次调用一个事务、只清一张表的一批；好友批先锁齐容量行再动边，最后一次才删他的容量行并回 true。 */
+    @Test
+    void 删角清理_好友_申请_拉黑_容量行依次清_清过就回还有剩() {
+        queryRows.put(JdbcFriendStore.COUNT_ROLE, List.<Object[]>of(new Object[] {0L}));
+        queryRows.put(JdbcFriendStore.PURGE_FRIENDS, List.<Object[]>of(new Object[] {11L}, new Object[] {33L}));
+        assertThat(store.purgeRemovedRole(22, Deadline.after(30_000))).isFalse();
+        assertThat(queries).containsExactly(READ_ROUTE_META, JdbcFriendStore.COUNT_ROLE, JdbcFriendStore.PURGE_FRIENDS,
+                JdbcFriendStore.LOCK_CAPACITY, JdbcFriendStore.LOCK_CAPACITY, JdbcFriendStore.LOCK_CAPACITY);
+        assertThat(updates).containsExactly(
+                JdbcFriendStore.DELETE_EDGE, JdbcFriendStore.DECREMENT_COUNT, JdbcFriendStore.DELETE_EDGE, JdbcFriendStore.DECREMENT_COUNT,
+                JdbcFriendStore.DELETE_EDGE, JdbcFriendStore.DECREMENT_COUNT, JdbcFriendStore.DELETE_EDGE, JdbcFriendStore.DECREMENT_COUNT);
+        assertThat(commits).hasValue(1);
+
+        updates.clear();
+        queryRows.remove(JdbcFriendStore.PURGE_FRIENDS);
+        queryRows.put(JdbcFriendStore.PURGE_REQUESTS, List.<Object[]>of(new Object[] {33L, 22L}, new Object[] {22L, 11L}));
+        queryRows.put(JdbcFriendStore.PURGE_BLOCKS, List.<Object[]>of(new Object[] {22L, 44L}));
+        assertThat(store.purgeRemovedRole(22, Deadline.after(30_000))).isFalse();
+        assertThat(updates).containsExactly(JdbcFriendStore.DELETE_REQUEST, JdbcFriendStore.DELETE_REQUEST);
+
+        updates.clear();
+        queryRows.remove(JdbcFriendStore.PURGE_REQUESTS);
+        assertThat(store.purgeRemovedRole(22, Deadline.after(30_000))).isFalse();
+        assertThat(updates).containsExactly(JdbcFriendStore.DELETE_BLOCK);
+
+        updates.clear();
+        queryRows.remove(JdbcFriendStore.PURGE_BLOCKS);
+        assertThat(store.purgeRemovedRole(22, Deadline.after(30_000))).isTrue();
+        assertThat(updates).containsExactly(JdbcFriendStore.DELETE_CAPACITY);
+        assertThat(commits).hasValue(4);
+        assertThat(rollbacks).hasValue(0);
+    }
+
+    /** 存储的时钟固定为 1000。 */
+    @Test
+    void 批量关系校验_拉黑立即返回_时长按边的时刻算_时刻缺失算不满() {
+        queryRows.put(JdbcFriendStore.EDGE_SINCE, List.<Object[]>of(new Object[] {400L}));
+        assertThat(relation(600)).isEqualTo(new FriendStore.SocialRelationSummary(false, true));
+        assertThat(relation(601)).isEqualTo(new FriendStore.SocialRelationSummary(false, false));
+        queryRows.put(JdbcFriendStore.EDGE_SINCE, List.<Object[]>of(new Object[] {0L}));
+        assertThat(relation(0)).isEqualTo(new FriendStore.SocialRelationSummary(false, true));
+        assertThat(relation(1)).isEqualTo(new FriendStore.SocialRelationSummary(false, false));
+
+        queries.clear();
+        queryRows.put(JdbcFriendStore.BLOCK_EXISTS, List.<Object[]>of(new Object[] {1}));
+        assertThat(relation(0)).isEqualTo(new FriendStore.SocialRelationSummary(true, false));
+        assertThat(queries).containsExactly(JdbcFriendStore.BLOCK_EXISTS);
+    }
+
+    private FriendStore.SocialRelationSummary relation(long minFriendDurationMs) {
+        return store.batchCheckSocialRelations(List.of(22L), List.of(33L), minFriendDurationMs, Deadline.after(30_000));
     }
 
     // ================================================================ 记录型 JDBC 桩
@@ -225,9 +317,12 @@ class JdbcFriendStoreBudgetTest {
         return ps;
     }
 
-    private int update(String sql) {
+    private int update(String sql) throws SQLException {
         int occurrence = updateCounts.computeIfAbsent(sql, k -> new AtomicInteger()).incrementAndGet();
         updates.add(sql);
+        if (sql.equals(failingSql)) {
+            throw failure;
+        }
         Deadline until = stallUntil;
         if (sql.equals(stallSql) && occurrence == stallOccurrence) {
             stalledWrites.incrementAndGet();

@@ -1795,7 +1795,8 @@ class ClientDispatcherTest {
     @Test
     void 改绑之前源节点的下行照常下发_之后源节点的迟到帧全部丢弃() {
         EmbeddedChannel ch = confirmedInGame();
-        MessageContent before = MessageContent.newBuilder().setMessageId(63).setId(3).build();
+        ch.writeInbound(request(3, SCENE_MSG, "in-flight"));
+        MessageContent before = MessageContent.newBuilder().setMessageId(SCENE_MSG).setId(3).build();
         MessageContent after = MessageContent.newBuilder().setMessageId(66).build();
         links.generation = TARGET_GEN;
 
@@ -2142,9 +2143,12 @@ class ClientDispatcherTest {
         ch.runPendingTasks();
         ch.readOutbound();
         int framesBefore = links.sent.size();
+        SceneEventRouter scene = new SceneEventRouter(registry, limited);
 
         ch.writeInbound(request(2, SCENE_MSG, "a"));
+        answerScene(scene, ch, 2);
         ch.writeInbound(request(3, SCENE_MSG, "b"));
+        answerScene(scene, ch, 3);
         ch.writeInbound(request(4, SCENE_MSG, "c"));
 
         assertThat(links.sent).as("窗口内只放行 2 条").hasSize(framesBefore + 2);
@@ -2156,6 +2160,7 @@ class ClientDispatcherTest {
         nanos.addAndGet(Duration.ofSeconds(1).toNanos());
         ch.writeInbound(request(5, SCENE_MSG, "d"));
         assertThat(links.sent).hasSize(framesBefore + 3);
+        answerScene(scene, ch, 5);
 
         // 持续超频：被拒的计非法包，到阈值（3）断开。
         ch.writeInbound(request(6, SCENE_MSG, "e"));
@@ -2167,6 +2172,14 @@ class ClientDispatcherTest {
         assertThat(requests("scene", SCENE_MSG, "rate_limited")).isEqualTo(3);
         assertThat(requests("scene", SCENE_MSG, "forwarded")).isEqualTo(4);
         assertThat(disconnects("illegal_packets")).isEqualTo(1);
+    }
+
+    /** 场景回了这条请求：每个会话一次只放一条请求过去，不回就不发下一条。 */
+    private void answerScene(SceneEventRouter scene, EmbeddedChannel ch, long requestId) {
+        scene.onToClient(SCENE_NODE, links.generation,
+                toClient(MessageContent.newBuilder().setMessageId(SCENE_MSG).setId(requestId).build()));
+        ch.runPendingTasks();
+        assertThat(((MessageContent) ch.readOutbound()).getId()).isEqualTo(requestId);
     }
 
     // ================================================================ 指标

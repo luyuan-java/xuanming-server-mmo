@@ -235,6 +235,11 @@ final class SceneMoves {
         return connection.inbox().snapshot(mark).stream().anyMatch(r -> CrossNodeScenario.findActor(ids, r, guid) != null);
     }
 
+    /** 从 {@code mark} 起是否已经收到过 {@code entity} 的 51（不等待）。 */
+    boolean sawDestroy(GameConnection connection, int mark, long entity) {
+        return connection.inbox().snapshot(mark).stream().anyMatch(r -> CrossNodeScenario.destroys(ids, r, entity));
+    }
+
     Optional<Received> awaitDestroy(GameConnection connection, int mark, long entity, Duration timeout) throws RobotException {
         return connection.await(mark, r -> CrossNodeScenario.destroys(ids, r, entity), timeout);
     }

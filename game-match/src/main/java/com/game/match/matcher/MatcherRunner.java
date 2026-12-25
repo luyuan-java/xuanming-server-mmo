@@ -22,7 +22,7 @@ import org.slf4j.LoggerFactory;
  * <p><b>启停</b>：它就是进程的 {@link MatcherControl}，<b>自己不带任何生命周期</b>（不实现 {@code Lifecycle}、没有 init / destroy 方法）——
  * 凑单必须在 Dubbo 导出之后才开始、在撤导出之前就停下，这个次序只有 {@code MatchLifecycle} 排得出来（启动第 8 步、停机第 1 步）。
  * {@link #start} 起线程；{@link #stop} 置停机信号、等当前这一轮结束（至多等 {@code stopTimeout}，超时则中断）。两者都幂等，停了可以再起，
- * 没起过也能停。停机只停「产生新的 gather」，已经交给开局管线的不受影响。
+ * 没起过也能停。停机只停「产生新的成局」，已经在推进的不受影响。
  */
 public final class MatcherRunner implements MatcherControl {
 
@@ -45,9 +45,9 @@ public final class MatcherRunner implements MatcherControl {
     private volatile boolean stopRequested;
 
     /**
-     * @param round       一轮（生产为 {@code QueueMatcher::runRound}）
+     * @param round       一轮（生产为 {@code GlobalMatchService::round}）
      * @param interval    两轮之间的间隔（{@code game.match.matcher.interval}）
-     * @param stopTimeout 停机时等当前这一轮结束的上限（一轮里单条队列的操作以凑单锁的 TTL 为界，取比它稍长的值）
+     * @param stopTimeout 停机时等当前这一轮结束的上限
      */
     public MatcherRunner(Round round, Duration interval, Duration stopTimeout, MatchMetrics metrics) {
         this.round = Objects.requireNonNull(round, "round");
@@ -79,7 +79,7 @@ public final class MatcherRunner implements MatcherControl {
                 return;
             }
             stopRequested = true;
-            // shutdown 之后不再排新的一轮；正在跑的那一轮看到停机信号后在队列之间、两次弹组之间收手
+            // shutdown 之后不再排新的一轮
             executor.shutdown();
             boolean drained = false;
             try {
@@ -88,18 +88,11 @@ public final class MatcherRunner implements MatcherControl {
                 Thread.currentThread().interrupt();
             }
             if (!drained) {
-                log.warn("凑单循环在 {} ms 内没有停下，中断当前这一轮（已弹出的票据按 matched TTL 自愈）", stopTimeoutMs);
+                log.warn("[match] the matching round did not finish within {} ms and is interrupted, uncommitted groups leave no trace", stopTimeoutMs);
                 executor.shutdownNow();
             }
             executor = null;
             log.info("凑单循环已停止");
-        }
-    }
-
-    /** 调度线程此刻是否起着（{@link #start} 之后、{@link #stop} 之前）。 */
-    public boolean isRunning() {
-        synchronized (lifecycle) {
-            return executor != null;
         }
     }
 

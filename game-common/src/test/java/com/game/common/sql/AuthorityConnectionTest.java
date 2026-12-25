@@ -59,6 +59,16 @@ class AuthorityConnectionTest {
         assertSame(a,result.getStatement());assertSame(f.managed,a.getConnection());assertThrows(SQLException.class,()->a.unwrap(first.getClass()));
         result.close();verify(f.authority).verifyReadGate(f.raw);verify(f.authority,never()).begin(f.raw);verify(f.raw,never()).commit();
     }
+    @Test void 事务外的纯读一直翻到底也不进写闸门()throws Exception{
+        var f=fixture();Statement raw=mock(Statement.class);ResultSet rows=mock(ResultSet.class);
+        when(f.raw.createStatement()).thenReturn(raw);when(raw.executeQuery("SELECT v FROM business")).thenReturn(rows);when(rows.next()).thenReturn(true,false);
+        ResultSet result=f.managed.createStatement().executeQuery("SELECT v FROM business");
+        assertTrue(result.next());assertFalse(result.next());
+        verify(f.authority).verifyReadGate(f.raw);verify(f.authority,never()).begin(f.raw);verify(f.raw,never()).commit();
+        // 翻到底就让出连接：同一条连接上接着写，这时才进写闸门
+        f.managed.createStatement().executeUpdate("UPDATE business SET v=2");
+        verify(f.authority).begin(f.raw);verify(f.raw).commit();
+    }
     @Test void explicitBatchPreservesDefinite1062PrefixAndCallerDecision()throws Exception{
         var f=fixture();PreparedStatement statement=mock(PreparedStatement.class);when(f.raw.prepareStatement("INSERT INTO business(v) VALUES (?)")).thenReturn(statement);
         BatchUpdateException duplicate=new BatchUpdateException("重复键","23000",1062,new int[]{1,1});when(statement.executeBatch()).thenThrow(duplicate);
@@ -77,6 +87,22 @@ class AuthorityConnectionTest {
         assertThrows(SQLException.class,()->f.managed.unwrap(f.raw.getClass()));verify(f.raw,never()).prepareStatement(anyString());
     }
 
+    @Test void 整个包在括号里的查询按读放行_括号里只认SELECT()throws Exception{
+        for(String sql:java.util.List.of("(SELECT id FROM t WHERE a=? ORDER BY id LIMIT ?) UNION ALL (SELECT id FROM t WHERE b=? ORDER BY id LIMIT ?) ORDER BY id LIMIT ?",
+                "( /* 说明 */ (SELECT 1))"))assertEquals(AuthoritySql.Kind.READ,AuthoritySql.validate(sql),sql);
+        assertEquals(AuthoritySql.Kind.LOCKING_READ,AuthoritySql.validate("(SELECT id FROM t WHERE a=? FOR UPDATE)"));
+        for(String sql:java.util.List.of("((","(UPDATE t SET n=1)","(SELECT 1); COMMIT","(WITH x AS (SELECT 1) SELECT * FROM x)","(1)","()",
+                "(SELECT 1) INTO OUTFILE 'f'","(SELECT 1 FROM writer_slot FOR UPDATE)"))assertThrows(SQLException.class,()->AuthoritySql.validate(sql),sql);
+    }
+    @Test void 指明分区的扫描与清理照常按读写放行()throws Exception{
+        assertEquals(AuthoritySql.Kind.READ,AuthoritySql.validate("SELECT id FROM t PARTITION (p3,p17) WHERE MOD(id,64) IN(?,?) AND due_ms<=? ORDER BY due_ms LIMIT ?"));
+        assertEquals(AuthoritySql.Kind.WRITE,AuthoritySql.validate("DELETE FROM t PARTITION (p3,p17) WHERE MOD(id,64) IN(?,?) AND due_ms<? LIMIT ?"));
+    }
+    @Test void SHOW只放行读一张表的建表原文()throws Exception{
+        assertEquals(AuthoritySql.Kind.READ,AuthoritySql.validate("SHOW CREATE TABLE chat_send_authority"));
+        for(String sql:java.util.List.of("SHOW CREATE TABLE","SHOW TABLES","SHOW GRANTS","SHOW CREATE DATABASE game","SHOW CREATE TABLE a.b",
+                "SHOW CREATE TABLE a; SELECT 1","SHOW CREATE TABLE 'a'"))assertThrows(SQLException.class,()->AuthoritySql.validate(sql),sql);
+    }
     @Test void heldCursorReentersFenceAfterCommitAndRollback()throws Exception{
         for(boolean commit:new boolean[]{true,false}){
             var f=fixture();Statement raw=mock(Statement.class);ResultSet cursor=mock(ResultSet.class);

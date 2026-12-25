@@ -44,9 +44,9 @@ public final class SceneAssigner {
     private static final Logger log = LoggerFactory.getLogger(SceneAssigner.class);
 
     /**
-     * 没有可分配的场景。选 {@code kEnterSceneNotFound(3000)}：scene_error 段里语义最贴近「想进入的场景未找到」，
-     * 且是该段「场景找不到」类码里唯一在 Tip 表有文案的（3007 kEnterSceneSceneNotFound 没有文案，客户端弹不出字）。
-     * 这是给 login 的内部拒绝码；mmorpg 面向客户端统一推 3023 kEnterSceneFailed，是否照做由 login 决定。
+     * 没有可分配的场景。选 {@code kEnterSceneNotFound(3000)}：scene_error 段里语义最贴近「想进入的场景未找到」。
+     * 这是给 login 与 scene 的内部拒绝码，对客户端由调用方翻成 3023 kEnterSceneFailed；主动选线被拒的原因另有自己的码
+     * （{@link SwitchTargetSelector}）。
      */
     public static final int TIP_NO_SCENE = SceneErrorTip.scene_error.kEnterSceneNotFound_VALUE;
 

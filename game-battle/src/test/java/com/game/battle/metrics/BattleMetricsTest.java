@@ -34,8 +34,12 @@ class BattleMetricsTest {
                 "game_battle_rooms ",
                 "game_battle_room_creates_total{result=\"not_allocatable\"}",
                 "game_battle_room_ends_total{reason=\"deadline\"}",
+                "game_battle_room_ends_total{reason=\"outcome_abandoned\"} 0.0",
+                "game_battle_sql_outcome_stuck_rooms 0.0",
+                "game_battle_settlement_source_failures_total{kind=\"invalid\"} 0.0",
                 "game_battle_fingerprint_mismatch_total{mode=\"enforce\"}",
-                "game_battle_rounds_total{trigger=\"auto_flip\"}",
+                "game_battle_rounds_total{trigger=\"all_ready\"}",
+                "game_battle_rounds_total{trigger=\"timeout\"}",
                 "game_battle_round_resolve_seconds_bucket",
                 "game_battle_direct_connections ",
                 "game_battle_handshakes_total{result=\"ticket_not_in_roster\"}",
@@ -47,12 +51,15 @@ class BattleMetricsTest {
                 "game_battle_pushes_total{category=\"battle_frame\",message=\"NotifyTurnResult\",route=\"dropped\"}",
                 "game_battle_lobby_push_outcomes_total{outcome=\"gate_unreachable\"}",
                 "game_battle_tickets_total{path=\"reissue\",result=\"failed\"}",
-                "game_battle_scene_events_total{kind=\"confirm\",result=\"logged\"}",
-                "game_battle_results_total{channel=\"activity\",result=\"logged\"}",
+                "game_battle_scene_events_total{kind=\"confirm\",result=\"rerouted\"}",
+                "game_battle_results_total{channel=\"activity\",result=\"sent\"}",
                 "game_battle_rpc_seconds_bucket",
                 "game_battle_logic_pending_tasks ",
                 "game_battle_admission_phase ",
-                "game_battle_lease_lost_total ");
+                "game_battle_lease_lost_total ",
+                "game_battle_pve_llm_requests_total{result=\"concurrency_full\"} 0.0",
+                "game_battle_pve_llm_inflight 0.0",
+                "game_battle_pve_llm_circuit_open 0.0");
         assertThat(scrape).doesNotContain("fingerprint_mismatch_total{mode=\"off\"}");
     }
 

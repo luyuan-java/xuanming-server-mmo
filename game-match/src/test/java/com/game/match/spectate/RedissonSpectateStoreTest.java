@@ -207,7 +207,7 @@ class RedissonSpectateStoreTest {
         assertThat(evals).containsExactly(
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.ENTRY, RScript.ReturnType.MULTI, List.of(TICKET_KEY, MARK_KEY), List.of(), false),
                 new Eval(RScript.Mode.READ_WRITE, sha1(SpectateScripts.ACQUIRE), RScript.ReturnType.INTEGER, List.of(TICKET_KEY, MARK_KEY),
-                        List.of(MARK, "360000"), false),
+                        List.of(MARK, "3780000"), false),
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.RELEASE, RScript.ReturnType.INTEGER, List.of(MARK_KEY), List.of(MARK), false),
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.MARKS, RScript.ReturnType.MULTI, List.of("game:{match}:watching:5", MARK_KEY),
                         List.of(), false));
@@ -239,13 +239,13 @@ class RedissonSpectateStoreTest {
         assertThat(evals).containsExactly(
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.READ, RScript.ReturnType.MULTI, List.of(INDEX_KEY, PLACEMENT_KEY),
                         List.of(BATTLE_TEXT), false),
-                new Eval(RScript.Mode.READ_WRITE, SpectateScripts.PICK, RScript.ReturnType.MULTI, List.of(INDEX_KEY), List.of("0.25", "360000"), false),
+                new Eval(RScript.Mode.READ_WRITE, SpectateScripts.PICK, RScript.ReturnType.MULTI, List.of(INDEX_KEY), List.of("0.25", "3780000"), false),
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.PUBLISH, RScript.ReturnType.INTEGER, List.of(INDEX_KEY, PLACEMENT_KEY),
                         List.of("2", BATTLE_TEXT, "1900000000123"), false),
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.LIST, RScript.ReturnType.MULTI, List.of(INDEX_KEY), List.of("20"), false),
                 new Eval(RScript.Mode.READ_WRITE, SpectateScripts.RECORDS, RScript.ReturnType.MULTI, List.of("game:{match}:battle:9", PLACEMENT_KEY),
                         List.of(), false),
-                new Eval(RScript.Mode.READ_WRITE, SpectateScripts.SWEEP, RScript.ReturnType.INTEGER, List.of(INDEX_KEY), List.of("360000"), false));
+                new Eval(RScript.Mode.READ_WRITE, SpectateScripts.SWEEP, RScript.ReturnType.INTEGER, List.of(INDEX_KEY), List.of("3780000"), false));
     }
 
     @Test

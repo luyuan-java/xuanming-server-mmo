@@ -1,30 +1,30 @@
 package com.game.trade.commerce;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import com.game.common.deadline.Deadline;
+import com.game.proto.AssetBundle;
+import com.game.proto.ItemGrant;
 import com.game.proto.trade.GetMarketDepthRequest;
+import com.game.proto.trade.GetMarketDepthResponse;
+import com.game.proto.trade.MarketDepthLevel;
+import com.game.proto.trade.TradeCommerceLeg;
 import com.game.proto.trade.TradeCommerceWorkflow;
 import com.game.proto.trade.TradeMarketView;
+import com.game.proto.trade.TradeRoleIdentity;
 import com.game.trade.store.TradeTables;
 import com.game.trade.store.pb.TradeCommerceRow;
 import com.google.protobuf.ByteString;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 
 /** 聚宝斋材料盘口只收已托管订单（on_order_book 列、索引、撮合入口守卫、选单与深度 SQL 过滤）。 */
 class OrderBookFilterTest {
@@ -83,54 +83,44 @@ class OrderBookFilterTest {
     }
 
     @Test
-    void 撮合选对手单与深度查询均按on_order_book过滤() throws Exception {
-        CommerceStore store = mock(CommerceStore.class);
-        Connection conn = mock(Connection.class);
-        PreparedStatement guardStmt = mock(PreparedStatement.class);
-        ResultSet guardRs = mock(ResultSet.class);
-        when(guardRs.next()).thenReturn(true);
-        when(guardStmt.executeQuery()).thenReturn(guardRs);
-        when(conn.prepareStatement(anyString())).thenReturn(guardStmt);
-        when(store.transaction(any(), any())).thenAnswer(inv -> {
-            CommerceStore.Transaction<?> tx = inv.getArgument(1);
-            return tx.run(conn);
-        });
-        when(store.list(any(Connection.class), anyString(), any(Object[].class))).thenReturn(List.of());
+    void 撮合选对手与深度都只看在盘的单_没托管好的低价单两边都看不见() throws Exception {
+        try (var db = new TradeH2()) {
+            TradeMarketView market = TradeMarketView.newBuilder().setMarketId(1).setItemConfigId(10).setCurrencyType(1).build();
+            CommerceEngine engine = new CommerceEngine(db.store, new AtomicLong(9000)::incrementAndGet,
+                    new CommerceRules.Policy(Set.of(10), Set.of(), Set.of(1), false, List.of(market)), db.clock::get);
+            db.player(1);
+            db.player(2);
+            db.player(3);
+            db.insert("trade_commerce", order(601, 1, 1, 100, 5, 0, "market_open"));
+            db.insert("trade_commerce", order(602, 2, 2, 80, 5, 0, "escrow"));
+            db.insert("trade_commerce", order(603, 3, 2, 90, 7, 4, "market_open"));
 
-        TradeMarketView market = TradeMarketView.newBuilder()
-                .setMarketId(1).setItemConfigId(10).setCurrencyType(1).build();
-        CommerceEngine engine = new CommerceEngine(store, new AtomicLong(9000)::incrementAndGet,
-                new CommerceRules.Policy(Set.of(10), Set.of(), Set.of(1), false, List.of(market)), () -> 1_000_000L);
+            CommerceClientService client = new CommerceClientService(engine, null);
+            var depth = (GetMarketDepthResponse) client.depth(
+                    GetMarketDepthRequest.newBuilder().setMarketId(1).setItemConfigId(10).setLimit(10).build(), Deadline.after(5_000));
+            assertThat(depth.getBidsList()).extracting(MarketDepthLevel::getUnitPrice, MarketDepthLevel::getQuantity).containsExactly(tuple(100L, 5L));
+            assertThat(depth.getAsksList()).extracting(MarketDepthLevel::getUnitPrice, MarketDepthLevel::getQuantity).containsExactly(tuple(90L, 3L));
 
-        // 1. 撮合候选查询必须带 on_order_book=1
-        TradeCommerceRow openBuy = TradeCommerceRow.newBuilder()
-                .setCommerceId(601L).setKind(4).setSide(1).setStatus(CommerceRules.ESCROWING)
-                .setMarketId(1).setItemConfigId(10).setCurrencyType(1).setUnitPrice(100).setQuantity(5)
-                .setOnOrderBook(true)
-                .setWorkflowProto(TradeCommerceWorkflow.newBuilder().setStage("market_open").build().toByteString())
+            assertThat(new CommerceMatching(engine).match(db.store.get(601), Deadline.after(5_000))).isFalse();
+            assertThat(db.store.list("side=0")).singleElement().satisfies(fill -> {
+                assertThat(fill.getCounterpartyId()).isEqualTo(603);
+                assertThat(fill.getQuantity()).isEqualTo(3);
+                assertThat(fill.getUnitPrice()).as("后挂的 603 号更晚，按先挂的买价成交").isEqualTo(100);
+            });
+        }
+    }
+
+    private static TradeCommerceRow order(long id, long player, int side, long price, int quantity, int filled, String stage) {
+        AssetBundle escrow = AssetBundle.newBuilder().addItems(ItemGrant.newBuilder().setConfigId(10).setCount(quantity)).build();
+        return TradeCommerceRow.newBuilder()
+                .setCommerceId(id).setRequestKey("order-" + id).setKind(4).setSide(side).setStatus(CommerceRules.ESCROWING)
+                .setSellerPlayerId(player).setMarketId(1).setItemConfigId(10).setCurrencyType(1).setUnitPrice(price)
+                .setQuantity(quantity).setFilledQuantity(filled).setCreatedMs(id).setUpdatedMs(id).setVersion(1)
+                .setWorkflowProto(TradeCommerceWorkflow.newBuilder().setStage(stage)
+                        .setSellerIdentity(TradeRoleIdentity.newBuilder().setAccount("account-" + player).setOwnerRevision(1))
+                        .addLegs(TradeCommerceLeg.newBuilder().setRole("seller_debit").setPlayerId(player).setStream(3)
+                                .setOpId(id * 10).setOutcome(2).setBundle(escrow))
+                        .build().toByteString())
                 .build();
-        new CommerceMatching(engine).match(openBuy, Deadline.after(5_000));
-
-        ArgumentCaptor<String> matchWhere = ArgumentCaptor.forClass(String.class);
-        verify(store).list(any(Connection.class), matchWhere.capture(), any(Object[].class));
-        assertThat(matchWhere.getValue()).contains("status=3 AND on_order_book=1");
-
-        // 2. 深度查询买卖两面都必须带 on_order_book=1
-        List<String> depthSqls = new ArrayList<>();
-        PreparedStatement depthStmt = mock(PreparedStatement.class);
-        ResultSet emptyRs = mock(ResultSet.class);
-        when(emptyRs.next()).thenReturn(false);
-        when(depthStmt.executeQuery()).thenReturn(emptyRs);
-        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
-            depthSqls.add(inv.getArgument(0));
-            return depthStmt;
-        });
-
-        CommerceClientService client = new CommerceClientService(engine, null);
-        client.depth(GetMarketDepthRequest.newBuilder().setMarketId(1).setItemConfigId(10).setLimit(10).build(),
-                Deadline.after(5_000));
-
-        assertThat(depthSqls).hasSize(2);
-        assertThat(depthSqls).allSatisfy(sql -> assertThat(sql).contains("status=3 AND on_order_book=1"));
     }
 }

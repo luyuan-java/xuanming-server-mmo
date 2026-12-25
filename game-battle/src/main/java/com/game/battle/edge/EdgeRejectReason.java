@@ -54,12 +54,10 @@ enum EdgeRejectReason {
     OVERSIZED,
     /** 按消息号限频（信封 1008）。 */
     RATE_LIMITED,
-    /** 消息号不在四条上行白名单里（信封 1005）。 */
+    /** 消息号不在上行白名单里（信封 1005）。 */
     MESSAGE_ID_NOT_ALLOWED,
     /** 请求体解析失败（信封 1005）。 */
     BODY_PARSE_FAILED,
-    /** 已验证直连再次发握手帧（不回包，计非法包）。 */
-    REPEAT_VERIFY,
     /** 非法包累计达阈值，断开。 */
     ILLEGAL_THRESHOLD,
     /** 输出缓冲越过高水位（2 MiB），断开。 */

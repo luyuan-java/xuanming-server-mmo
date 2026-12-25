@@ -25,10 +25,17 @@ public final class RedisPlayerStatusReader implements PlayerStatusReader {
     private final LongFunction<? extends CompletionStage<Long>> lockBattleId;
     private final LongFunction<? extends CompletionStage<Optional<PlayerPresence>>> presences;
     private final LongFunction<? extends CompletionStage<HolderRead>> holders;
+    private final LongFunction<? extends CompletionStage<String>> afkPasses;
 
     /** 生产装配。 */
     public RedisPlayerStatusReader(BattleLockReader locks, PlayerPresenceDirectory presence, PlayerLocationDirectory locations) {
-        this(locks::exists, locks::battleId, presence::findStrictAsync, locations::findHolderAsync);
+        this(locks::exists, locks::battleId, presence::findStrictAsync, locations::findHolderAsync, null);
+    }
+
+    /** 生产装配（含挂机月卡投影读取）。 */
+    public RedisPlayerStatusReader(BattleLockReader locks, PlayerPresenceDirectory presence, PlayerLocationDirectory locations,
+                                   LongFunction<? extends CompletionStage<String>> afkPasses) {
+        this(locks::exists, locks::battleId, presence::findStrictAsync, locations::findHolderAsync, afkPasses);
     }
 
     /**
@@ -39,17 +46,26 @@ public final class RedisPlayerStatusReader implements PlayerStatusReader {
     public RedisPlayerStatusReader(LongFunction<? extends CompletionStage<Boolean>> lockExists,
                                    LongFunction<? extends CompletionStage<Optional<PlayerPresence>>> presences,
                                    LongFunction<? extends CompletionStage<HolderRead>> holders) {
-        this(lockExists, null, presences, holders);
+        this(lockExists, null, presences, holders, null);
     }
 
     public RedisPlayerStatusReader(LongFunction<? extends CompletionStage<Boolean>> lockExists,
                                    LongFunction<? extends CompletionStage<Long>> lockBattleId,
                                    LongFunction<? extends CompletionStage<Optional<PlayerPresence>>> presences,
                                    LongFunction<? extends CompletionStage<HolderRead>> holders) {
+        this(lockExists, lockBattleId, presences, holders, null);
+    }
+
+    public RedisPlayerStatusReader(LongFunction<? extends CompletionStage<Boolean>> lockExists,
+                                   LongFunction<? extends CompletionStage<Long>> lockBattleId,
+                                   LongFunction<? extends CompletionStage<Optional<PlayerPresence>>> presences,
+                                   LongFunction<? extends CompletionStage<HolderRead>> holders,
+                                   LongFunction<? extends CompletionStage<String>> afkPasses) {
         this.lockExists = Objects.requireNonNull(lockExists, "lockExists");
         this.lockBattleId = lockBattleId;
         this.presences = Objects.requireNonNull(presences, "presences");
         this.holders = Objects.requireNonNull(holders, "holders");
+        this.afkPasses = afkPasses;
     }
 
     @Override
@@ -96,6 +112,32 @@ public final class RedisPlayerStatusReader implements PlayerStatusReader {
             throw new Deadline.DependencyException("在线的位置记录没有位置值");
         }
         return read;
+    }
+
+    @Override
+    public long afkPassExpiryMs(long playerId, Deadline d) {
+        if (afkPasses == null) {
+            return 0L;
+        }
+        // RBucket.getAsync 在键不存在时正常返回 null（不是故障）。
+        return parseAfkPassExpiryMs(d.await(start(afkPasses, playerId, "读挂机月卡"), "读挂机月卡"));
+    }
+
+    /** 解析 {@code player:afk_pass:{id}}（Unix 秒十进制）为毫秒；空或非法返回 0（对齐 Go {@code AfkPassExpiryMs}）。 */
+    public static long parseAfkPassExpiryMs(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return 0L;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.charAt(0) == '+' || trimmed.charAt(0) == '-') {
+            return 0L;
+        }
+        try {
+            long sec = Long.parseUnsignedLong(trimmed);
+            return sec > 0L ? sec * 1000L : 0L;
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
     }
 
     /** 发起一次异步读；同步抛出的异常（客户端已关闭等）也变成失败的 stage，走同一条「失败」路径。 */

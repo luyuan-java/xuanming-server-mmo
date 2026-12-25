@@ -71,7 +71,7 @@ public class SeedListingController {
         try {
             seed = SeedListingRequest.parseFrom(body);
         } catch (InvalidProtocolBufferException e) {
-            log.warn("[trade] 播种请求体不是 SeedListingRequest: {}", e.getMessage());
+            log.warn("[trade] the seeding body is not a SeedListingRequest: {}", e.getMessage());
             return text(HttpStatus.BAD_REQUEST, "请求体不是 trade.SeedListingRequest 的 protobuf 二进制");
         }
         SeedListingResponse out = seeds.seed(seed, deadline);

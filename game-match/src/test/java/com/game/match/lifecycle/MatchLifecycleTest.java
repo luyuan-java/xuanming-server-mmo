@@ -864,7 +864,8 @@ class MatchLifecycleTest {
         final ObjectProvider<SqlSpectateStore> sqlSpectators = missingProvider(SqlSpectateStore.class);
 
         MatchLifecycle build(boolean globalEnabled) {
-            return new MatchConfiguration().matchLifecycle(matcher, consumer, gathers, workers, watches, sweeper,
+            return new MatchConfiguration().matchLifecycle(matcher, consumer, gathers, workers, watches,
+                    new com.game.match.reissue.ReissueHandler(Mockito.mock(com.game.match.reissue.BattleTicketReissue.class)), sweeper,
                     globalEnabled, globals, replays, outboxes, boot, sqlSpectators, frontier, consumerStopped);
         }
 

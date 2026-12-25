@@ -8,33 +8,37 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.redisson.api.RScript;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.ByteArrayCodec;
+import org.redisson.client.codec.StringCodec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 局外人观战公开交流室存储与限流中心（与 Go 版 {@code spectatechat/hub.go} 同构）：
+ * 局外人观战公开交流室的存储与限流（与 Go 版 {@code spectatechat/hub.go} 同构）：
  * <ul>
- *   <li>生产环境注入 {@link RedissonClient} 与 {@link RedisKeys} 时，走单槽（hash tag {@code {<battle_id>}}）原子 Lua，支持多 match 副本水平扩展；</li>
- *   <li>单测或未配置 Redis 时自动使用线程安全的进程内环形缓冲兜底，语义与 Redis 路径完全一致。</li>
+ *   <li>注入 {@link RedissonClient} 与 {@link RedisKeys} 时，走单槽（hash tag {@code {<battle_id>}}）原子 Lua，各 match 副本共享；</li>
+ *   <li>没有 Redis 的单测用线程安全的进程内环形缓冲，语义相同。</li>
  * </ul>
+ * 读写出错一律抛出，由调用方回「服务器繁忙」；{@link #markEnded} 例外，封不上房只记日志，键到期自清。
  */
 public final class SpectateChatHub {
 
     private static final Logger log = LoggerFactory.getLogger(SpectateChatHub.class);
 
+    /** 一场保留的最近消息条数，也是一次至多拉多少条。 */
     public static final int RING_LIMIT = 60;
-    public static final int DEFAULT_PULL_LIMIT = 30;
-    public static final int MAX_PULL_LIMIT = 60;
-    public static final int ROOM_TTL_SECONDS = 3600;
-    private static final long ROOM_IDLE_TTL_MS = ROOM_TTL_SECONDS * 1000L;
-    private static final long EVICT_INTERVAL_MS = 60_000L;
+    /** 第一次拉取（{@code after_seq = 0}）没填条数时给多少条。 */
+    public static final int DEFAULT_PULL_LIMIT = 20;
+    private static final int MIN_TTL_SECONDS = 60;
+    /** 终局封房之后消息再留多久，给最后几次拉取用。 */
+    private static final int CLOSED_GRACE_SECONDS = 120;
+    private static final long MEMORY_IDLE_MS = 2L * 3600 * 1000;
+    private static final int MEMORY_EVICT_AT = 64;
     private static final int COOLDOWN_PRUNE_THRESHOLD = 1024;
 
     public record Config(
@@ -67,13 +71,22 @@ public final class SpectateChatHub {
             long serverTimeMs) {
     }
 
-    public record PullResult(
-            List<BattleSpectateChatMessage> messages,
-            long latestSeq,
-            long cooldownUntilMs,
-            boolean battleEnded,
-            boolean roomExists,
-            long serverTimeMs) {
+    /** 一场交流室此刻的近期消息（seq 升序）与封房标记；多个请求共用同一份，只读。 */
+    public record Room(List<BattleSpectateChatMessage> messages, boolean closed) {
+
+        /** 最新一条的 seq；还没人说过话是 0。 */
+        public long latestSeq() {
+            return messages.isEmpty() ? 0L : messages.getLast().getSeq();
+        }
+
+        /** seq 比 {@code afterSeq} 新的消息里最近的 {@code limit} 条；没填条数时第一次拉取给 20 条、增量拉取给全部。 */
+        public List<BattleSpectateChatMessage> after(long afterSeq, int limit) {
+            int most = limit == 0 && afterSeq == 0L ? DEFAULT_PULL_LIMIT
+                    : limit == 0 || Integer.compareUnsigned(limit, RING_LIMIT) > 0 ? RING_LIMIT : limit;
+            List<BattleSpectateChatMessage> newer = messages.stream()
+                    .filter(m -> Long.compareUnsigned(m.getSeq(), afterSeq) > 0).toList();
+            return newer.subList(Math.max(0, newer.size() - most), newer.size());
+        }
     }
 
     // KEYS: [1]=seq, [2]=msgs, [3]=cd, [4]=rate, [5]=closed
@@ -119,22 +132,12 @@ public final class SpectateChatHub {
             return {0, seq, nextUntil}
             """;
 
-    // KEYS: [1]=seq, [2]=msgs, [3]=cd, [4]=closed
-    // ARGV: [1]=nowMs, [2]=playerId
-    // return: {latestSeq, cooldownUntilMs, closed(0/1), msgs...}
-    private static final String LUA_PULL = """
-            local nowMs = tonumber(ARGV[1])
-            local playerKey = ARGV[2]
-            local latestSeq = tonumber(redis.call('GET', KEYS[1]) or '0')
-            local closed = redis.call('EXISTS', KEYS[4])
-            local cd = tonumber(redis.call('HGET', KEYS[3], playerKey) or '0')
-            if cd <= nowMs then
-                cd = 0
-            end
-            local msgs = redis.call('LRANGE', KEYS[2], 0, -1)
-            local out = {tostring(latestSeq), tostring(cd), tostring(closed)}
-            for i = 1, #msgs do
-                out[#out + 1] = msgs[i]
+    // KEYS: [1]=msgs, [2]=closed
+    // return: {closed(0/1), msgs...}
+    private static final String LUA_ROOM = """
+            local out = {redis.call('EXISTS', KEYS[2])}
+            for _, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+                out[#out + 1] = entry
             end
             return out
             """;
@@ -165,7 +168,6 @@ public final class SpectateChatHub {
     private final RedissonClient redis;
     private final RedisKeys redisKeys;
     private final Map<Long, MemoryRoom> memRooms = new HashMap<>();
-    private long lastEvictMs;
 
     public SpectateChatHub(Config config) {
         this(config, null, null);
@@ -184,26 +186,57 @@ public final class SpectateChatHub {
         return config;
     }
 
+    /** @param ttlSeconds 这一场的存储键再留多久（不足一分钟按一分钟） */
     public SendResult send(long battleId, long senderPlayerId, String senderName,
-                           BattleSpectateChatRole role, String content, long nowMs) {
+                           BattleSpectateChatRole role, String content, int ttlSeconds, long nowMs) {
         long cooldownMs = role == BattleSpectateChatRole.BATTLE_SPECTATE_CHAT_ROLE_PARTICIPANT
                 ? config.participantCooldownMs()
                 : config.spectatorCooldownMs();
         if (redis != null) {
-            return sendRedis(battleId, senderPlayerId, senderName, role, content, cooldownMs, nowMs);
+            return sendRedis(battleId, senderPlayerId, senderName, role, content, cooldownMs, Math.max(MIN_TTL_SECONDS, ttlSeconds), nowMs);
         }
         return sendMemory(battleId, senderPlayerId, senderName, role, content, cooldownMs, nowMs);
     }
 
-    public PullResult pull(long battleId, long viewerPlayerId, long afterSeq, int limit, long nowMs) {
-        int clampedLimit = clampLimit(limit);
-        if (redis != null) {
-            return pullRedis(battleId, viewerPlayerId, afterSeq, clampedLimit, nowMs);
+    /** 读一场交流室此刻的近期消息与封房标记；没人说过话就是空的。 */
+    public Room room(long battleId) {
+        if (redis == null) {
+            synchronized (this) {
+                MemoryRoom room = memRooms.get(battleId);
+                return room == null ? new Room(List.of(), false) : new Room(List.copyOf(room.recent), room.closed);
+            }
         }
-        return pullMemory(battleId, viewerPlayerId, afterSeq, clampedLimit, nowMs);
+        List<Object> raw = redis.getScript(ByteArrayCodec.INSTANCE).eval(
+                RScript.Mode.READ_WRITE, LUA_ROOM, RScript.ReturnType.MULTI,
+                List.of(redisKeys.matchSpectateChatMessages(battleId), redisKeys.matchSpectateChatClosed(battleId)));
+        List<BattleSpectateChatMessage> messages = new ArrayList<>();
+        for (Object entry : raw.subList(1, raw.size())) {
+            BattleSpectateChatMessage message = decodeFramed(entry);
+            if (message != null) {
+                messages.add(message);
+            }
+        }
+        return new Room(messages, asLong(raw, 0) != 0L);
     }
 
-    public void markEnded(long battleId, long nowMs) {
+    /** 本人在这一场的发言冷却到几时（毫秒）；没在冷却是 0。 */
+    public long cooldown(long battleId, long playerId, long nowMs) {
+        long until;
+        if (redis == null) {
+            synchronized (this) {
+                MemoryRoom room = memRooms.get(battleId);
+                until = room == null ? 0L : room.cooldowns.getOrDefault(playerId, 0L);
+            }
+        } else {
+            String stored = redis.<String, String>getMap(redisKeys.matchSpectateChatCooldown(battleId), StringCodec.INSTANCE)
+                    .get(Long.toUnsignedString(playerId));
+            until = stored == null ? 0L : Long.parseLong(stored);
+        }
+        return until > nowMs ? until : 0L;
+    }
+
+    /** 这一场打完了：不再收新发言，已有的消息再留两分钟。 */
+    public void markEnded(long battleId) {
         if (battleId == 0L) {
             return;
         }
@@ -220,26 +253,22 @@ public final class SpectateChatHub {
                         LUA_MARK_ENDED,
                         RScript.ReturnType.INTEGER,
                         keys,
-                        ascii(Integer.toString(ROOM_TTL_SECONDS)));
+                        ascii(Integer.toString(CLOSED_GRACE_SECONDS)));
             } catch (RuntimeException e) {
-                log.warn("[spectate-chat] 标记战斗结束失败 battle_id={}: {}",
-                        Long.toUnsignedString(battleId), e.getMessage());
+                log.warn("[spectate-chat] close room failed battle={}: {}", Long.toUnsignedString(battleId), e.getMessage());
             }
             return;
         }
         synchronized (this) {
-            MemoryRoom room = memRooms.computeIfAbsent(battleId, k -> {
-                MemoryRoom r = new MemoryRoom();
-                r.lastActiveMs = nowMs;
-                return r;
-            });
-            room.closed = true;
-            room.lastActiveMs = nowMs;
+            MemoryRoom room = memRooms.get(battleId);
+            if (room != null) {
+                room.closed = true;
+            }
         }
     }
 
     private SendResult sendRedis(long battleId, long senderPlayerId, String senderName,
-                                 BattleSpectateChatRole role, String content, long cooldownMs, long nowMs) {
+                                 BattleSpectateChatRole role, String content, long cooldownMs, int ttlSeconds, long nowMs) {
         BattleSpectateChatMessage template = BattleSpectateChatMessage.newBuilder()
                 .setSenderPlayerId(senderPlayerId)
                 .setSenderName(senderName)
@@ -265,7 +294,7 @@ public final class SpectateChatHub {
                 ascii(Integer.toString(config.roomRateLimitPerSec())),
                 ascii(Long.toString(nowMs / 1000L)),
                 ascii(Integer.toString(RING_LIMIT)),
-                ascii(Integer.toString(ROOM_TTL_SECONDS)),
+                ascii(Integer.toString(ttlSeconds)),
                 template.toByteArray());
         long code = asLong(raw, 0);
         long seq = asLong(raw, 1);
@@ -276,41 +305,6 @@ public final class SpectateChatHub {
             case 3 -> new SendResult(SendStatus.ROOM_BUSY, null, 0L, nowMs);
             default -> new SendResult(SendStatus.OK, template.toBuilder().setSeq(seq).build(), cdUntil, nowMs);
         };
-    }
-
-    private PullResult pullRedis(long battleId, long viewerPlayerId, long afterSeq, int limit, long nowMs) {
-        List<Object> keys = List.of(
-                redisKeys.matchSpectateChatSeq(battleId),
-                redisKeys.matchSpectateChatMessages(battleId),
-                redisKeys.matchSpectateChatCooldown(battleId),
-                redisKeys.matchSpectateChatClosed(battleId));
-        @SuppressWarnings("unchecked")
-        List<Object> raw = redis.getScript(ByteArrayCodec.INSTANCE).eval(
-                RScript.Mode.READ_WRITE,
-                LUA_PULL,
-                RScript.ReturnType.MULTI,
-                keys,
-                ascii(Long.toString(nowMs)),
-                ascii(Long.toUnsignedString(viewerPlayerId)));
-        long latestSeq = asLong(raw, 0);
-        long cdUntil = asLong(raw, 1);
-        boolean closed = asLong(raw, 2) != 0L;
-        List<BattleSpectateChatMessage> decoded = new ArrayList<>();
-        if (raw != null && raw.size() > 3) {
-            for (int i = 3; i < raw.size(); i++) {
-                BattleSpectateChatMessage msg = decodeFramed(raw.get(i));
-                if (msg != null && Long.compareUnsigned(msg.getSeq(), afterSeq) > 0) {
-                    decoded.add(msg);
-                }
-            }
-        }
-        if (decoded.size() > limit) {
-            decoded = List.copyOf(decoded.subList(decoded.size() - limit, decoded.size()));
-        } else {
-            decoded = List.copyOf(decoded);
-        }
-        boolean exists = latestSeq != 0L || closed || !decoded.isEmpty();
-        return new PullResult(decoded, latestSeq, cdUntil, closed, exists, nowMs);
     }
 
     private synchronized SendResult sendMemory(long battleId, long senderPlayerId, String senderName,
@@ -360,50 +354,10 @@ public final class SpectateChatHub {
         return new SendResult(SendStatus.OK, msg, nextUntil, nowMs);
     }
 
-    private synchronized PullResult pullMemory(long battleId, long viewerPlayerId,
-                                               long afterSeq, int limit, long nowMs) {
-        MemoryRoom room = memRooms.get(battleId);
-        if (room == null) {
-            return new PullResult(List.of(), 0L, 0L, false, false, nowMs);
-        }
-        long cd = room.cooldowns.getOrDefault(viewerPlayerId, 0L);
-        long effectiveCd = cd > nowMs ? cd : 0L;
-        List<BattleSpectateChatMessage> out = new ArrayList<>();
-        for (BattleSpectateChatMessage m : room.recent) {
-            if (Long.compareUnsigned(m.getSeq(), afterSeq) > 0) {
-                out.add(m);
-            }
-        }
-        if (out.size() > limit) {
-            out = List.copyOf(out.subList(out.size() - limit, out.size()));
-        } else {
-            out = List.copyOf(out);
-        }
-        return new PullResult(out, room.nextSeq, effectiveCd, room.closed, true, nowMs);
-    }
-
     private void evictIdleLocked(long nowMs) {
-        if (memRooms.isEmpty()) {
-            return;
+        if (memRooms.size() >= MEMORY_EVICT_AT) {
+            memRooms.values().removeIf(room -> nowMs - room.lastActiveMs >= MEMORY_IDLE_MS);
         }
-        if (memRooms.size() < 64 && lastEvictMs != 0L && nowMs > lastEvictMs && nowMs - lastEvictMs < EVICT_INTERVAL_MS) {
-            return;
-        }
-        lastEvictMs = nowMs;
-        Iterator<Map.Entry<Long, MemoryRoom>> it = memRooms.entrySet().iterator();
-        while (it.hasNext()) {
-            MemoryRoom r = it.next().getValue();
-            if (nowMs > r.lastActiveMs && nowMs - r.lastActiveMs >= ROOM_IDLE_TTL_MS) {
-                it.remove();
-            }
-        }
-    }
-
-    private static int clampLimit(int limit) {
-        if (limit <= 0) {
-            return DEFAULT_PULL_LIMIT;
-        }
-        return Math.min(limit, MAX_PULL_LIMIT);
     }
 
     private static byte[] ascii(String s) {

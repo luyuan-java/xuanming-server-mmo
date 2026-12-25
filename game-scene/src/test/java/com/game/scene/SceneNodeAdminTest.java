@@ -12,7 +12,6 @@ import static org.mockito.Mockito.when;
 
 import com.game.api.proto.TeleportPlayerResponse;
 import com.game.common.GameNamespace;
-import com.game.common.KafkaNames;
 import com.game.discovery.RedisKeys;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.world.SceneWorld;
@@ -33,8 +32,7 @@ class SceneNodeAdminTest {
     private final SceneWorld world = mock(SceneWorld.class);
     private final DefaultEventLoop logic = mock(DefaultEventLoop.class);
     private final SceneNode node = new SceneNode(null, null, new RedisKeys(GameNamespace.of("game")), null, null,
-            null, null, null, null, null, null, null, null, metrics, null,
-            new KafkaNames(GameNamespace.of("game")), null, null);
+            null, null, null, null, null, null, null, null, metrics, null, null, null);
 
     private void running() {
         ReflectionTestUtils.setField(node, "world", world);

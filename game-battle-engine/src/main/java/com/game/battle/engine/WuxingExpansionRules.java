@@ -88,16 +88,16 @@ public final class WuxingExpansionRules {
     }
 
     private static final List<FormationDef> FORMATIONS = List.of(
-            // 1 天覆阵（金）：直伤 +5%、速度 +2%，克地载阵(2)
-            new FormationDef(1, ELEMENT_METAL, 2, 5, 0, 2, 0, 0, 0, 0, 0, 0),
-            // 2 地载阵（土）：受击减伤 +6%、开局 4% 护盾，克风扬阵(3)
-            new FormationDef(2, ELEMENT_EARTH, 3, 0, 6, 0, 0, 0, 0, 0, 0, 4),
-            // 3 风扬阵（木）：速度 +6%、治疗与护盾 +4%，克云垂阵(4)
-            new FormationDef(3, ELEMENT_WOOD, 4, 0, 0, 6, 4, 0, 0, 0, 0, 0),
-            // 4 云垂阵（水）：控制抗性 +8%、回合初回复 3% 法力，克虎翼阵(5)
-            new FormationDef(4, ELEMENT_WATER, 5, 0, 0, 0, 0, 8, 3, 0, 0, 0),
-            // 5 虎翼阵（火）：暴击率 +4%、出战灵宠伤害 +8%，克天覆阵(1)
-            new FormationDef(5, ELEMENT_FIRE, 1, 0, 0, 0, 0, 0, 0, 4, 8, 0)
+            // 1 天覆阵（金）：直伤 +5%、人物速度 +1%，克地载阵(2)
+            new FormationDef(1, ELEMENT_METAL, 2, 5, 0, 1, 0, 0, 0, 0, 0, 0),
+            // 2 地载阵（土）：受击减伤 +7%、开局 4% 护盾，克风扬阵(3)
+            new FormationDef(2, ELEMENT_EARTH, 3, 0, 7, 0, 0, 0, 0, 0, 0, 4),
+            // 3 风扬阵（木）：人物速度 +2%、治疗与护盾 +4%，克云垂阵(4)
+            new FormationDef(3, ELEMENT_WOOD, 4, 0, 0, 2, 4, 0, 0, 0, 0, 0),
+            // 4 云垂阵（水）：受击减伤 +7%、控制抗性 +8%、回合初回复 3% 法力，克虎翼阵(5)
+            new FormationDef(4, ELEMENT_WATER, 5, 0, 7, 0, 0, 8, 3, 0, 0, 0),
+            // 5 虎翼阵（火）：暴击率 +4%、出战灵宠伤害 +12%，克天覆阵(1)
+            new FormationDef(5, ELEMENT_FIRE, 1, 0, 0, 0, 0, 0, 0, 4, 12, 0)
     );
 
     private static final List<TowerSigilDef> TOWER_SIGILS = List.of(

@@ -23,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -44,15 +45,16 @@ public final class OidcJwtVerifier {
     private final ObjectMapper json;
     private final String issuer;
     private final String audience;
-    private final Map<String, PublicKey> keysByKid;
+    private final Function<String, PublicKey> keysByKid;
     private final Map<String, Set<String>> groupPermissions;
     private final Clock clock;
 
+    /** @param keysByKid 按 kid 找验签公钥，找不到回空；令牌没写 kid 时以空串来问 */
     public OidcJwtVerifier(
             ObjectMapper json,
             String issuer,
             String audience,
-            Map<String, PublicKey> keysByKid,
+            Function<String, PublicKey> keysByKid,
             Map<String, Set<String>> groupPermissions,
             Clock clock) {
         this.json = Objects.requireNonNull(json, "json");
@@ -61,15 +63,15 @@ public final class OidcJwtVerifier {
         if (this.issuer.isEmpty() || this.audience.isEmpty()) {
             throw new IllegalArgumentException("OIDC issuer 与 audience 不能为空");
         }
-        this.keysByKid = Map.copyOf(Objects.requireNonNull(keysByKid, "keysByKid"));
-        if (this.keysByKid.isEmpty()) {
-            throw new IllegalArgumentException("OIDC JWKS 公钥集不能为空");
-        }
+        this.keysByKid = Objects.requireNonNull(keysByKid, "keysByKid");
         this.groupPermissions = Map.copyOf(groupPermissions == null ? Map.of() : groupPermissions);
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
-    /** 从标准 JWKS JSON（含 RSA / EC P-256 / OKP Ed25519）构造公钥表。 */
+    /**
+     * 从标准 JWKS JSON 取出能用来验签的公钥（RSA / EC P-256 / OKP Ed25519）。加密用的和不认识的公钥跳过，
+     * 不让一把别的用途的公钥拖垮整份（RFC 7517 第 5 节）；一把可用的都没有才算错。
+     */
     public static Map<String, PublicKey> parseJwks(ObjectMapper json, String jwksJson) {
         try {
             JsonNode root = json.readTree(jwksJson);
@@ -79,15 +81,19 @@ public final class OidcJwtVerifier {
             }
             Map<String, PublicKey> out = new HashMap<>();
             for (JsonNode k : keys) {
-                String kid = k.path("kid").asText("");
-                String kty = k.path("kty").asText("");
-                PublicKey pub = switch (kty) {
+                String curve = k.path("crv").asText("");
+                PublicKey pub = k.path("use").asText("").equals("enc") ? null : switch (k.path("kty").asText("")) {
                     case "RSA" -> rsaKey(k);
-                    case "EC" -> ecP256Key(k);
-                    case "OKP" -> ed25519Key(k);
-                    default -> throw new IllegalArgumentException("不支持的 JWKS kty: " + kty);
+                    case "EC" -> curve.equals("P-256") ? ecP256Key(k) : null;
+                    case "OKP" -> curve.equals("Ed25519") ? ed25519Key(k) : null;
+                    default -> null;
                 };
-                out.put(kid, pub);
+                if (pub != null) {
+                    out.put(k.path("kid").asText(""), pub);
+                }
+            }
+            if (out.isEmpty()) {
+                throw new IllegalArgumentException("JWKS has no usable signing key");
             }
             return out;
         } catch (IllegalArgumentException e) {
@@ -112,10 +118,7 @@ public final class OidcJwtVerifier {
 
             String alg = header.path("alg").asText("");
             String kid = header.path("kid").asText("");
-            PublicKey pub = keysByKid.get(kid);
-            if (pub == null && keysByKid.size() == 1 && kid.isEmpty()) {
-                pub = keysByKid.values().iterator().next();
-            }
+            PublicKey pub = keysByKid.apply(kid);
             if (pub == null) {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "未找到匹配的 OIDC 公钥 kid");
             }

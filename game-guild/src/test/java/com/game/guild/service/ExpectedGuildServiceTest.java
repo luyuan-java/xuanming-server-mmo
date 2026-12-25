@@ -89,7 +89,7 @@ class ExpectedGuildServiceTest {
                         (f, locked) -> f.store.disband = g -> {
                             GuildReject reject = locked.get();
                             return reject != null ? TxOutcome.reject(reject)
-                                    : TxOutcome.ok(new Disbanded(G, ZONE, ME, f.store.guilds.get(G).memberIds()));
+                                    : TxOutcome.ok(new Disbanded(G, ZONE, ME, f.store.guilds.get(G).memberIds(), 0L));
                         }),
                 new Case(ExpectedGuildMetrics.Method.KICK, "store.kick", GuildRoles.OFFICER, true,
                         (f, expected) -> {

@@ -65,7 +65,7 @@ import java.util.concurrent.TimeUnit;
  * <ul>
  *   <li>S0 SC 发 164 {limit = 0}：条数 ≤ 20、{@code created_at_ms} 不增、都没过期；随后<b>预清理</b>：列表非空就发 163(0)——每次失败都会懒剔除
  *       已结束的残留场——直到列表为空（上限 30 轮；挑中别人的活战斗就 165 退出并停止清理）。残留场会让 S8 的随机观战一再扑空；</li>
- *   <li>S1 SA 排 PVE_SOLO → 战斗 X → 直连、<b>不开自动</b>（屏障：X 靠 6 s 的回合超时活着）；SA 发 163(X) → 16014（持票）；</li>
+ *   <li>S1 SA 排 PVE_SOLO → 战斗 X → 直连、<b>不开自动</b>（屏障：X 靠 25 s 的回合超时活着）；SA 发 163(X) → 16014（持票）；</li>
  *   <li>S2 SC 发 164：X 在列表里，mode / battle_config_id / player_names / created_at_ms 逐字段；{limit = 1} 至多一条；</li>
  *   <li>S3 SB 发 163(X)：成功只带 battle_id → 大厅 177（role = 2，期限同 SA 的票）→ 直连：握手应答之后紧跟 161 {observer_count = 1}；</li>
  *   <li>S4 SB 再发 163(X)（重看）：重推的 177 经<b>直连</b>到达且与第一条逐字节相同，随后再一条 161；大厅没有新的 177，直连上没有 166；</li>
@@ -80,17 +80,17 @@ import java.util.concurrent.TimeUnit;
  *       重投约两分钟才放弃；</li>
  *   <li>S12（插在第 9 步里）分两半：<b>切磋开局之前</b>用 153 把 A 上一局 1V1 的 ready 票据等掉（它在时 163 一律回 16014；每 1 s 问一次，
  *       到「第 8 步收到 177 + 62 s」还是 READY 即失败）；<b>切磋局里</b>（A、B 开自动之前）A 发一次 163(0)，必须是 16015。
- *       不在切磋局里等：切磋双方带着上一局的结算血量进场，不开自动的切磋局可以只有 1 回合（6 s）；</li>
+ *       不在切磋局里等：切磋双方带着上一局的结算血量进场，不开自动的切磋局可以只有 1 回合（25 s）；</li>
  *   <li>S13（场景末尾）game-match 的观战指标增量。</li>
  * </ul>
- * S1 收到 177 到 S8 结束合计预算 30 s（正常约 6 s；新号单人 PVE 最少 7 回合，不开自动的 X 至少活 42 s），超出记 {@code step=s<n>-budget}；
+ * S1 收到 177 到 S8 结束合计预算 30 s（正常约 6 s；新号单人 PVE 最少 7 回合，不开自动的 X 至少活 175 s），超出记 {@code step=s<n>-budget}；
  * S9 之前 X 就结束记 {@code step=s<n>-x-ended-early}。
  *
  * <p><b>匹配段</b>（三个新号 A / B / C，步骤号沿 6.4；原第 10 步——6.4 的 163 / 164 临时应答——随 M22 关闭删除）：
  * <ol>
  *   <li>第 1 步 登录；A 的 153 → NOT_QUEUED，两个秒数都是 0；</li>
  *   <li>第 2 步 拒绝码：157 {mode = 2} → 16002，{mode = 5, config = 2} → 16003（{@code error_code == error_message.id}、
- *       {@code parameters[0]} 逐字节、不带票号）；</li>
+ *       不带文字、不带票号）；</li>
  *   <li>第 3 步 排队与取消：1V1 入队拿到票 T → 再排 16001 带 T → 153 QUEUED → 148("stale") 1 s 内无回包且仍 QUEUED → 148(T) 无回包、
  *       153 → NOT_QUEUED；</li>
  *   <li>第 4 步 PVE_SOLO：受理 → 大厅先 177 后 143、同一 battle_id、票据形状、{@code expire_at_ms} ≈ 发起时刻 + 300 s → 153 是 MATCHED 或 READY；</li>
@@ -113,7 +113,7 @@ import java.util.concurrent.TimeUnit;
  * 前置：切片带 game-match、game-battle 与 6.3 的 scene，运行模式 dev，Kafka 就绪，有运维令牌。
  *
  * <p>节奏：同一会话相邻请求隔 {@link MatchSupport#REQUEST_SPACING}（gate 对 match 的号每秒 3 条）；过渡态每 1 s 重试、上限 20 s；
- * 等开战 30 s、等终局 120 s；等观众票与 161 各 15 s、等 166 120 s。各阶段独立：前一阶段中断时记失败并继续后面的阶段（它们各自从排队开始）。
+ * 等开战 30 s、等终局 300 s；等观众票与 161 各 15 s、等 166 300 s。各阶段独立：前一阶段中断时记失败并继续后面的阶段（它们各自从排队开始）。
  * 收尾时给 A / B 各发一条 148("")（取消当前票，尽力而为），免得中断的那一步把 6 小时的排队票留在队列里；观战段的四个号在该段结束时就下线
  * （S11 里刚打完的局先等结算落到 scene，上限是直连 150 之后 25 s）。
  *
@@ -127,9 +127,11 @@ public final class BattleSmokeScenario {
     static final String MARKER = "BATTLE_SMOKE";
     /** PVE 用 Dungeon 1（同基线 battle-smoke）。 */
     static final int PVE_CONFIG = 1;
-    /** 1V1 与切磋不带副本。 */
+    /** 切磋不带副本。 */
     static final int PVP_CONFIG = 0;
-    /** 没配组队人数的副本（缺省配置只有 {@code {1: 5}}）：PVE_TEAM 排它回 16003。 */
+    /** 排队打的对战模板：玩法表里 1V1、5V5 都只开放 1 号。 */
+    static final int QUEUE_CONFIG = 1;
+    /** 没配组队人数的副本（玩法表里没有它的组队入口）：PVE_TEAM 排它回 16003。 */
     static final int TEAM_CONFIG_NOT_OPEN = 2;
     /** 本场景成功的 PVE_SOLO 开局数（第 4 步与第 7 步）；另有 1V1 与切磋各一局。 */
     static final int EXPECTED_SOLO_GATHERS = 2;
@@ -366,7 +368,7 @@ public final class BattleSmokeScenario {
         Started x = MatchSupport.awaitBattle(sa.name, sa.connection(), saMark, 0, battleIds, tempo.battleStartTimeout());
         spectateBattleId = x.battleId();
         report.note("观战 battle_id=" + uid(x.battleId()));
-        // 屏障：立刻直连（回合帧只走直连），但不开自动——X 靠 6 s 的回合超时活着，直到 S9 放行
+        // 屏障：立刻直连（回合帧只走直连），但不开自动——X 靠 25 s 的回合超时活着，直到 S9 放行
         Direct saDirect = connect(sa.name, x.assigned());
         barrier = new Barrier(x.battleId(), saDirect, x.assignedAt().receivedNanos());
         Direct sbDirect;
@@ -380,7 +382,7 @@ public final class BattleSmokeScenario {
     }
 
     /**
-     * S0 与 S1 之间的预清理（不参与判定，只记观察）。已结束的战斗在可观战索引里最长留 360 s（BW7），前一遍 robot 留下的残留场会让 S8 的随机观战
+     * S0 与 S1 之间的预清理（不参与判定，只记观察）。散场时没摘掉的战斗在可观战索引里最长留 3780 s（BW7），前一遍 robot 留下的残留场会让 S8 的随机观战
      * 一再扑空：每次 163(0) 至多挑两场，挑中已结束的就把它剔掉、回 16017。所以这里在开 X 之前先把残留清掉——列表非空就发一次 163(0)，
      * 直到列表为空。停止的判据是「列表空了」而不是「回了 16017」：只要连着扑空两场就回 16017，那时索引里多半还有别的残留。
      * 163(0) 成功说明切片上有活着的战斗：经直连发 165 退出，并停止清理（再发也只会落到它上面）；列表不再变短、或回了别的码也停。
@@ -410,7 +412,7 @@ public final class BattleSmokeScenario {
                     leaveStranger(sc, mark, probe.getBattleId());
                     return;
                 }
-                if (!SpectateSteps.isRejection(probe, SpectateSteps.TIP_NO_BATTLE, SpectateSteps.TEXT_NO_BATTLE)) {
+                if (!SpectateSteps.isRejection(probe, SpectateSteps.TIP_NO_BATTLE)) {
                     report.note("预清理第 " + (rounds + 1) + " 轮：163(0) 回了 " + SpectateSteps.describe(probe) + "，停止清理（列表里还有 "
                             + listed.getBattlesCount() + " 条）");
                     return;
@@ -422,7 +424,7 @@ public final class BattleSmokeScenario {
         }
     }
 
-    /** 预清理时误入别人的战斗：等观众票 → 直连 → 165 退出。尽力而为，失败只记观察（观战标记留到 360 s 过期，下一条 163 会按换场清掉它）。 */
+    /** 预清理时误入别人的战斗：等观众票 → 直连 → 165 退出。尽力而为，失败只记观察（观战标记留到 3780 s 过期，下一条 163 会按换场清掉它）。 */
     private void leaveStranger(Bot sc, int mark, long strangerBattle) {
         try {
             Received r177 = SpectateSteps.awaitObserverTicket(sc.name, sc.connection(), mark, strangerBattle, battleIds, timing.ticketTimeout());
@@ -437,7 +439,7 @@ public final class BattleSmokeScenario {
     private Direct barrierSteps(Bot sa, Bot sb, Bot sc, Started x, long sentAt) throws RobotException {
         long xId = x.battleId();
         WatchBattleResponse own = SpectateSteps.watch(sa, ids, xId);
-        checkNull(SpectateSteps.rejectedProblem(own, SpectateSteps.TIP_QUEUED, SpectateSteps.TEXT_QUEUED),
+        checkNull(SpectateSteps.rejectedProblem(own, SpectateSteps.TIP_QUEUED),
                 "S1 SA 持着这一局的票（PVE_SOLO 直接建 matched 票，开局后 ready）发 163(X) → {16014, 匹配中无法观战}（票据检查先于战斗锁检查）",
                 SpectateSteps.describe(own), SPECTATE_REF + " S1；§3.1 第 3 行");
         barrierBudget(1);
@@ -517,18 +519,17 @@ public final class BattleSmokeScenario {
 
         // ---- S6：观战中可以排队，只排队不清退 ----
         barrierStep(6, "s6-queue-watching");
-        int soloConfig = BattleSmokeChecks.soloQueueConfig(runTag);
         int queueMark = sbDirect.mark();
-        JoinQueueResponse queued = MatchSupport.join(sb, ids, MatchMode.MATCH_MODE_1V1, soloConfig);
-        must(BattleSmokeChecks.joinAcceptedProblem(queued) == null, "S6 观战中的 SB 发 157 {mode = 3, config = " + soloConfig
-                        + "（本轮独有，凑不成局）} → 受理（观战中可以排队）",
+        JoinQueueResponse queued = MatchSupport.join(sb, ids, MatchMode.MATCH_MODE_5V5, QUEUE_CONFIG);
+        must(BattleSmokeChecks.joinAcceptedProblem(queued) == null, "S6 观战中的 SB 发 157 {mode = 1, config = " + QUEUE_CONFIG
+                        + "（5V5 只有 SB 一人，凑不成局）} → 受理（观战中可以排队）",
                 orDescribe(BattleSmokeChecks.joinAcceptedProblem(queued), BattleSmokeChecks.describe(queued)), SPECTATE_REF + " S6；BW3");
         spectatorQueueTicket = queued.getQueueTicket();
         Optional<BattleFrame> kicked = sbDirect.await(queueMark, f -> f.isPush(battleIds.spectateEnd()) || f.isClosed(), tempo.silence());
         report.check(kicked.isEmpty(), "S6 只排队不清退（进 gather 才清退）：SB 的直连上 " + tempo.silence().toMillis() + " ms 内没有 166",
                 kicked.map(f -> "收到了 " + f.label()).orElse(""), SPECTATE_REF + " S6；BW3");
         WatchBattleResponse whileQueued = SpectateSteps.watch(sb, ids, 0);
-        checkNull(SpectateSteps.rejectedProblem(whileQueued, SpectateSteps.TIP_QUEUED, SpectateSteps.TEXT_QUEUED),
+        checkNull(SpectateSteps.rejectedProblem(whileQueued, SpectateSteps.TIP_QUEUED),
                 "S6 持排队票的 SB 发 163(0) → {16014, 匹配中无法观战}", SpectateSteps.describe(whileQueued), SPECTATE_REF + " S6");
         MatchSupport.cancel(sb, ids, queued.getQueueTicket());
         GetQueueStatusResponse afterCancel = MatchSupport.status(sb, ids);
@@ -548,7 +549,7 @@ public final class BattleSmokeScenario {
         barrierStep(7, "s7-ghost");
         long ghost = BattleFixtures.newBattleId(random);
         WatchBattleResponse missing = SpectateSteps.watch(sc, ids, ghost);
-        checkNull(SpectateSteps.rejectedProblem(missing, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND),
+        checkNull(SpectateSteps.rejectedProblem(missing, SpectateSteps.TIP_NOT_WATCHABLE),
                 "S7 SC 发 163(随机且不存在的 id) → {16018, 该战斗不存在或已结束}", SpectateSteps.describe(missing), SPECTATE_REF + " S7；§3.1 第 12 行");
         barrierBudget(7);
 
@@ -608,7 +609,7 @@ public final class BattleSmokeScenario {
 
         steps.step("s10-ended", report);
         WatchBattleResponse ended = SpectateSteps.watch(sb, ids, xId);
-        checkNull(SpectateSteps.rejectedProblem(ended, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND),
+        checkNull(SpectateSteps.rejectedProblem(ended, SpectateSteps.TIP_NOT_WATCHABLE),
                 "S10 X 结束之后 SB 再发 163(X) → {16018, 该战斗不存在或已结束}（battle 回「房间不存在」）", SpectateSteps.describe(ended),
                 SPECTATE_REF + " S10；§3.1 第 16 行");
         ListWatchableBattlesResponse afterEnd = SpectateSteps.list(sc, ids, SpectateSteps.LIST_MAX);
@@ -734,7 +735,7 @@ public final class BattleSmokeScenario {
         while (true) {
             int mark = bot.mark();
             WatchBattleResponse response = SpectateSteps.watch(bot, ids, 0);
-            if (!SpectateSteps.isRejection(response, SpectateSteps.TIP_NO_BATTLE, SpectateSteps.TEXT_NO_BATTLE)
+            if (!SpectateSteps.isRejection(response, SpectateSteps.TIP_NO_BATTLE)
                     || System.nanoTime() - deadline >= 0) {
                 return new RandomWatch(mark, response, empty);
             }
@@ -752,7 +753,7 @@ public final class BattleSmokeScenario {
             report.fail("S" + n + " 之前战斗 X 就结束了（屏障期间 SA 的直连上出现了" + (ended ? " 150" : "关闭") + "）",
                     "X 打了 " + MatchSupport.turnCount(frames, battleIds) + " 回合，距 S1 收到 177 " + barrierElapsedMs()
                             + " ms。X 不开自动时每 " + SpectateSteps.ROUND_TIMEOUT_MS / 1000 + " s 按回合超时结算一次，新号单人 PVE 实测 "
-                            + SpectateSteps.SOLO_PVE_MIN_ROUNDS + "–10 回合（约 42–60 s）：回合数明显少于 " + SpectateSteps.SOLO_PVE_MIN_ROUNDS
+                            + SpectateSteps.SOLO_PVE_MIN_ROUNDS + "–10 回合（约 175–250 s）：回合数明显少于 " + SpectateSteps.SOLO_PVE_MIN_ROUNDS
                             + " 说明表数值变了（同步 SpectateSteps.SOLO_PVE_MIN_ROUNDS 与屏障期预算）；否则是脚本太慢——那样的话 "
                             + timing.liveBudget().toSeconds() + " s 的预算应当已经先报了 budget；帧=" + BattleSupport.labels(frames),
                     SPECTATE_REF + "「战斗 X 的寿命」");
@@ -810,23 +811,22 @@ public final class BattleSmokeScenario {
 
     private void queueSemantics(Bot a) throws RobotException {
         steps.step("2-reject-codes", report);
-        JoinQueueResponse notOpen = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_3V3, PVP_CONFIG);
-        checkNull(BattleSmokeChecks.joinRejectProblem(notOpen, BattleSmokeChecks.TIP_MODE_NOT_OPEN, BattleSmokeChecks.TEXT_MODE_NOT_OPEN, ""),
-                "第 2 步 157 {mode = 2（3V3）} → 16002「该匹配模式未开放」：error_code == error_message.id、parameters[0] 逐字节、不带票号",
+        JoinQueueResponse notOpen = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_3V3, QUEUE_CONFIG);
+        checkNull(BattleSmokeChecks.joinRejectProblem(notOpen, BattleSmokeChecks.TIP_MODE_NOT_OPEN, ""),
+                "第 2 步 157 {mode = 2（3V3）} → 16002「该匹配模式未开放」：error_code == error_message.id、不带文字、不带票号",
                 BattleSmokeChecks.describe(notOpen), "match-spec §2.2 第 2b 行");
         JoinQueueResponse noTeamSize = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_PVE_TEAM, TEAM_CONFIG_NOT_OPEN);
-        checkNull(BattleSmokeChecks.joinRejectProblem(noTeamSize, BattleSmokeChecks.TIP_TEAM_SIZE_NOT_CONFIGURED,
-                        BattleSmokeChecks.TEXT_TEAM_SIZE_NOT_CONFIGURED, ""),
+        checkNull(BattleSmokeChecks.joinRejectProblem(noTeamSize, BattleSmokeChecks.TIP_TEAM_SIZE_NOT_CONFIGURED, ""),
                 "第 2 步 157 {mode = 5, config = " + TEAM_CONFIG_NOT_OPEN + "} → 16003「该副本未开放组队」", BattleSmokeChecks.describe(noTeamSize),
                 "match-spec §2.2 第 2a 行");
 
         steps.step("3-queue-cancel", report);
-        JoinQueueResponse queued = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_1V1, PVP_CONFIG);
+        JoinQueueResponse queued = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_1V1, QUEUE_CONFIG);
         String ticket = queued.getQueueTicket();
-        must(BattleSmokeChecks.joinAcceptedProblem(queued) == null, "第 3 步 157 {mode = 3, config = 0} 受理，票号是 36 位小写 UUID",
+        must(BattleSmokeChecks.joinAcceptedProblem(queued) == null, "第 3 步 157 {mode = 3, config = 1} 受理，票号是 36 位小写 UUID",
                 orDescribe(BattleSmokeChecks.joinAcceptedProblem(queued), BattleSmokeChecks.describe(queued)));
-        JoinQueueResponse again = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_1V1, PVP_CONFIG);
-        checkNull(BattleSmokeChecks.joinRejectProblem(again, BattleSmokeChecks.TIP_ALREADY_QUEUED, BattleSmokeChecks.TEXT_ALREADY_QUEUED, ticket),
+        JoinQueueResponse again = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_1V1, QUEUE_CONFIG);
+        checkNull(BattleSmokeChecks.joinRejectProblem(again, BattleSmokeChecks.TIP_ALREADY_QUEUED, ticket),
                 "第 3 步 再排一次 → 16001「已在匹配队列中」，queue_ticket 是原来那张", BattleSmokeChecks.describe(again), "match-spec §2.2 第 6 行");
         expectState(a, "第 3 步 153 → QUEUED", QueueState.QUEUE_STATE_QUEUED);
 
@@ -891,9 +891,8 @@ public final class BattleSmokeScenario {
                 BattleSmokeChecks.describe(outsider.getErrorMessage()) + " assignment=" + outsider.hasAssignment(), "match-spec §4.3 第 4 行");
         long ghost = BattleFixtures.newBattleId(random);
         RequestBattleTicketResponse gone = reissue(c, ghost);
-        String goneProblem = BattleSmokeChecks.tipProblem(gone.getErrorMessage(), BattleSmokeChecks.TIP_INVALID_PARAMETER,
-                BattleSmokeChecks.TEXT_BATTLE_GONE);
-        report.check(goneProblem == null && !gone.hasAssignment(), "第 5 步 C 发不存在的 battle_id 的 179 → {1005, [\"该战斗不存在或已结束\"]}",
+        String goneProblem = BattleSmokeChecks.tipProblem(gone.getErrorMessage(), BattleSmokeChecks.TIP_INVALID_PARAMETER);
+        report.check(goneProblem == null && !gone.hasAssignment(), "第 5 步 C 发不存在的 battle_id 的 179 → 1005、不带文字",
                 orDescribe(goneProblem, "assignment=" + gone.hasAssignment()), "match-spec §4.3 第 3 行");
 
         // ---- 第 6 步：凭补签的票直连，打完 ----
@@ -902,7 +901,7 @@ public final class BattleSmokeScenario {
         BattleAssignedS2C ticket = sameTicket ? reissued.getAssignment() : started.assigned();
         Direct direct = connect(a.name, ticket);
         JoinQueueResponse inBattle = MatchSupport.join(a, ids, MatchMode.MATCH_MODE_PVE_SOLO, PVE_CONFIG);
-        checkNull(BattleSmokeChecks.joinRejectProblem(inBattle, BattleSmokeChecks.TIP_IN_BATTLE, BattleSmokeChecks.TEXT_IN_BATTLE, ""),
+        checkNull(BattleSmokeChecks.joinRejectProblem(inBattle, BattleSmokeChecks.TIP_IN_BATTLE, ""),
                 "第 6 步 战斗中（开自动之前）再排 PVE_SOLO → 16000「战斗尚未结束,无法排队」", BattleSmokeChecks.describe(inBattle),
                 "match-spec §2.2 第 4 行");
         AutoRequest auto = MatchSupport.enableAuto(direct, battleId, battleIds);
@@ -962,13 +961,13 @@ public final class BattleSmokeScenario {
         Rating beforeA = admin.rating(a.id());
         Rating beforeB = admin.rating(b.id());
         report.note("赛前评分 A " + beforeA + "，B " + beforeB);
-        JoinAttempts queueA = MatchSupport.joinRetrying(a, ids, MatchMode.MATCH_MODE_1V1, PVP_CONFIG, Set.of(BattleSmokeChecks.TIP_IN_BATTLE),
+        JoinAttempts queueA = MatchSupport.joinRetrying(a, ids, MatchMode.MATCH_MODE_1V1, QUEUE_CONFIG, Set.of(BattleSmokeChecks.TIP_IN_BATTLE),
                 tempo);
         must(queueA.accepted() && BattleSmokeChecks.joinAcceptedProblem(queueA.response()) == null,
                 "第 8 步 A 排 1V1 受理（上一局的锁未放时的 16000 按过渡态重试）", queueA.describe());
         // A 的受理应答已经回来：A 的票先入队，是锚点
         int markB = b.mark();
-        JoinQueueResponse queueB = MatchSupport.join(b, ids, MatchMode.MATCH_MODE_1V1, PVP_CONFIG);
+        JoinQueueResponse queueB = MatchSupport.join(b, ids, MatchMode.MATCH_MODE_1V1, QUEUE_CONFIG);
         must(BattleSmokeChecks.joinAcceptedProblem(queueB) == null, "第 8 步 A 受理之后 B 排同一条队列，受理",
                 orDescribe(BattleSmokeChecks.joinAcceptedProblem(queueB), BattleSmokeChecks.describe(queueB)));
         Started startA = MatchSupport.awaitBattle(a.name, a.connection(), queueA.mark(), 0, battleIds, tempo.battleStartTimeout());
@@ -1024,18 +1023,17 @@ public final class BattleSmokeScenario {
     private void challenge(Bot a, Bot b, Bot c) throws RobotException {
         steps.step("9-challenge", report);
         ChallengePlayerResponse self = challenge(a, a.id());
-        checkNull(BattleSmokeChecks.tipProblem(self.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_SELF, BattleSmokeChecks.TEXT_CHALLENGE_SELF),
+        checkNull(BattleSmokeChecks.tipProblem(self.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_SELF),
                 "第 9 步 A 挑战自己 → 16007「不能挑战自己」", BattleSmokeChecks.describe(self.getErrorMessage()), "match-spec §6.1");
 
         // 上一局（1V1）的战斗锁在结算落地前还在：A 的锁 → 16010，B 的锁 → 16009，都是过渡态
         Invite first = inviteRetrying(a, b, "第 9 步 A 挑战 B");
         ChallengePlayerResponse pending = challenge(c, b.id());
-        checkNull(BattleSmokeChecks.tipProblem(pending.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_PENDING, BattleSmokeChecks.TEXT_CHALLENGE_PENDING),
+        checkNull(BattleSmokeChecks.tipProblem(pending.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_PENDING),
                 "第 9 步 B 有待应答的邀请时 C 挑战 B → 16011「对方已有待处理的切磋邀请」", BattleSmokeChecks.describe(pending.getErrorMessage()),
                 "match-spec §6.1");
         RespondChallengeResponse notTarget = respond(c, first.challengeId(), true);
-        checkNull(BattleSmokeChecks.tipProblem(notTarget.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_NOT_TARGET,
-                        BattleSmokeChecks.TEXT_CHALLENGE_NOT_TARGET),
+        checkNull(BattleSmokeChecks.tipProblem(notTarget.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_NOT_TARGET),
                 "第 9 步 C 应答发给 B 的邀请 → 16013「该邀请不是发给你的」", BattleSmokeChecks.describe(notTarget.getErrorMessage()), "match-spec §6.1");
 
         int markA = a.mark();
@@ -1053,7 +1051,7 @@ public final class BattleSmokeScenario {
         report.check(strayPush.isEmpty(), "第 9 步 拒绝只推发起者：应答者 B 在 " + tempo.silence().toMillis() + " ms 内没有收到 154",
                 strayPush.isPresent() ? "B 也收到了" : "", "match-spec §8.3");
         RespondChallengeResponse consumed = respond(b, first.challengeId(), false);
-        checkNull(BattleSmokeChecks.tipProblem(consumed.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_EXPIRED, BattleSmokeChecks.TEXT_CHALLENGE_EXPIRED),
+        checkNull(BattleSmokeChecks.tipProblem(consumed.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_EXPIRED),
                 "第 9 步 B 再应答同一条邀请 → 16012「切磋邀请已过期」（记录是一次性的）", BattleSmokeChecks.describe(consumed.getErrorMessage()),
                 "match-spec §6.1");
 
@@ -1098,15 +1096,14 @@ public final class BattleSmokeScenario {
         Direct directB = connect(b.name, startB.assigned());
         // 开自动之前：A 持战斗锁，C 挑 A 被拒
         ChallengePlayerResponse busy = challenge(c, a.id());
-        checkNull(BattleSmokeChecks.tipProblem(busy.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_TARGET_BUSY,
-                        BattleSmokeChecks.TEXT_CHALLENGE_TARGET_BUSY),
+        checkNull(BattleSmokeChecks.tipProblem(busy.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_TARGET_BUSY),
                 "第 9 步 A 在战斗中（开自动之前）C 挑战 A → 16009「对方正在战斗中」", BattleSmokeChecks.describe(busy.getErrorMessage()),
                 "match-spec §6.1 第 4 行");
         // C 的戏份到此为止：按契约收尾（LeaveGame 后断开），gate 断线即删在线目录
         c.connection().send(leaveGame, LeaveGameRequest.getDefaultInstance());
         c.connection().close();
 
-        // S12 的后半（观战段的一步，借这一局）：切磋不建票，A 只有战斗锁。紧跟着开局发——不开自动的切磋局可以只有一个回合（6 s）
+        // S12 的后半（观战段的一步，借这一局）：切磋不建票，A 只有战斗锁。紧跟着开局发——不开自动的切磋局可以只有一个回合（25 s）
         inBattleWatch(a, directA, directB);
 
         AutoRequest autoA = MatchSupport.enableAuto(directA, challengeBattleId, battleIds);
@@ -1122,8 +1119,7 @@ public final class BattleSmokeScenario {
 
         // C 已下线：A 的锁在结算落地前仍在，先命中第 3 行 16010（过渡态），放掉之后才走到第 6 行 16008
         ChallengePlayerResponse offline = challengeRetrying(a, c.id(), Set.of(BattleSmokeChecks.TIP_CHALLENGE_SELF_BUSY));
-        checkNull(BattleSmokeChecks.tipProblem(offline.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE,
-                        BattleSmokeChecks.TEXT_CHALLENGE_TARGET_OFFLINE),
+        checkNull(BattleSmokeChecks.tipProblem(offline.getErrorMessage(), BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE),
                 "第 9 步 C 下线后 A 挑战 C → 16008「对方不在线」（此前的 16010 按过渡态重试）", BattleSmokeChecks.describe(offline.getErrorMessage())
                         + (offline.getChallengeId() != 0 ? " challenge_id=" + uid(offline.getChallengeId()) : ""), "match-spec §6.1 第 6 行");
     }
@@ -1202,7 +1198,7 @@ public final class BattleSmokeScenario {
      * 每 1 s 问一次，直到 NOT_QUEUED；到「第 8 步收到 177 的时刻 + 62 s」还是 READY 就记一条失败，照常往下跑。
      *
      * <p><b>不在切磋局里等</b>（规格最初的写法）：切磋双方带着上一局 1V1 的结算血量进场——胜者残血、败者复活回满——不开自动的切磋局
-     * 可以只有 1 回合（6 s），而等待最长要几十秒（2026-10-08 切片实测：1V1 打 29 回合时紧接着的切磋局只有 1 回合，那一遍是靠
+     * 可以只有 1 回合（25 s），而等待最长要几十秒（2026-10-08 切片实测：1V1 打 29 回合时紧接着的切磋局只有 1 回合，那一遍是靠
      * 「1V1 恰好打了 57 s，票刚过期」才过的）。在开局之前等完，S12 的后半就只需要切磋局的第一个回合窗口。
      *
      * <p>不抛异常：这一步出什么事，切磋照常往下跑。
@@ -1246,7 +1242,7 @@ public final class BattleSmokeScenario {
 
     /**
      * S12 的后半：A 在切磋局里（开自动之前）发<b>一次</b> 163(0)，必须是 16015——ready 残留已经在开局之前等掉了（{@link #awaitReadyResidue}），
-     * 这里再见到 16014 就是失败，不重试。切磋局不开自动时第一回合的窗口恒为 6 s，这一条紧跟着开局发出。
+     * 这里再见到 16014 就是失败，不重试。切磋局不开自动时第一回合的窗口恒为 25 s，这一条紧跟着开局发出。
      *
      * <p>不抛异常：这一步出什么事，后面「都开自动打完」都要照常跑，否则 A、B 带着战斗锁。
      */

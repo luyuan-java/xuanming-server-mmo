@@ -6,7 +6,7 @@ import java.util.Collection;
 import java.util.Map;
 
 /**
- * 批量读成员会话状态，供规则层判定惰性转让队长与转让目标在线（基线 store.go:58-60 SessionLoader）。
+ * 批量读成员会话状态，供规则层判定惰性转让队长与转让目标在线（基线 store.go SessionLoader）。每轮在事务外、预读之后调一次。
  *
  * <p>实现（服务层，team-spec §6.6）必须<b>逐成员 fail-closed、从不抛出</b>：读失败、条目损坏、身份不符的成员给
  * {@link SessionState#UNKNOWN} 或干脆不放进 map（缺项即 UNKNOWN）。万一实现抛了 RuntimeException，{@link TeamStore} 按全员 UNKNOWN

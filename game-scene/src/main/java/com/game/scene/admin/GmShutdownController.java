@@ -45,13 +45,18 @@ public class GmShutdownController {
 
     @PostMapping(PATH)
     public ResponseEntity<Map<String, Object>> shutdown(HttpServletRequest request) {
-        GmShutdownHandler.Reply reply = handler.shutdown(new GmShutdownHandler.Request(request.getRemoteAddr(),
-                request.getHeader(GmShutdownHandler.OPERATOR_HEADER), request.getHeader(GmShutdownHandler.TIMESTAMP_HEADER),
-                request.getHeader(GmShutdownHandler.NONCE_HEADER), request.getHeader(GmShutdownHandler.SIGNATURE_HEADER),
-                request.getHeader(GmShutdownHandler.REASON_HEADER)));
+        GmShutdownHandler.Reply reply = handler.shutdown(signed(request));
         if (reply.accepted()) {
             exit.exitSoon();
         }
         return ResponseEntity.status(reply.status()).body(reply.body());
+    }
+
+    /** 请求头里的签名信封与原因，原样取出。 */
+    static GmShutdownHandler.Request signed(HttpServletRequest request) {
+        return new GmShutdownHandler.Request(request.getRemoteAddr(),
+                request.getHeader(GmShutdownHandler.OPERATOR_HEADER), request.getHeader(GmShutdownHandler.TIMESTAMP_HEADER),
+                request.getHeader(GmShutdownHandler.NONCE_HEADER), request.getHeader(GmShutdownHandler.SIGNATURE_HEADER),
+                request.getHeader(GmShutdownHandler.REASON_HEADER));
     }
 }

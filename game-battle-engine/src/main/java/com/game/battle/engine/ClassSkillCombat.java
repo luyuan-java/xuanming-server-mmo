@@ -1,6 +1,7 @@
 package com.game.battle.engine;
 
 import com.game.common.math.Unsigned;
+import com.game.localization.ServerTextIds;
 import com.game.table.SkillTable;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -35,23 +36,6 @@ final class ClassSkillCombat {
         return 0.1 < combined ? combined : 0.1;
     }
 
-    long effectivePhysicalAttack(BattleUnit actor) {
-        return effective(actor.physicalAttack(), statMultiplier(actor, Stat.PHYSICAL_ATTACK, 0.0));
-    }
-
-    long effectiveDefense(BattleUnit actor) {
-        return effective(actor.defense(), statMultiplier(actor, Stat.DEFENSE, 0.0));
-    }
-
-    long effectiveSpeed(BattleUnit actor) {
-        return effective(actor.speed(), statMultiplier(actor, Stat.SPEED, 0.0));
-    }
-
-    private static long effective(long base, double multiplier) {
-        // 无职业增减益时直接返回 uint64 原位，不能先换 double 丢掉高位整数精度。
-        return multiplier == 1.0 ? base : ClassSkillRules.floorRatio(base, multiplier);
-    }
-
     private static boolean matches(int buffType, Stat stat) {
         return switch (stat) {
             case PHYSICAL_ATTACK -> buffType == 10;
@@ -74,14 +58,14 @@ final class ClassSkillCombat {
             double value = row.get().getPassivePercent() * ClassSkillRules.passiveRankFactor(entry.getValue());
             bonus += value;
             if (sources != null) sources.addSourcesBuilder().setKind(2).setSkillTableId(entry.getKey()).setEffectKind(1)
-                    .setName(row.get().getName()).setInfinite(true).setRawBonusBps(value * 10000).setEffectiveBonusBps(value * 10000);
+                    .setName(ServerTextIds.encodeTable("Skill", entry.getKey(), "name")).setInfinite(true).setRawBonusBps(value * 10000).setEffectiveBonusBps(value * 10000);
         }
         return bonus;
     }
 
-    /** 原始治疗量；是否存活、缺口封顶及落血取整仍由单位的治疗原语负责。 */
-    double healAmount(BattleUnit caster, SkillTable skill, int rank, BattleUnit target) {
-        double amount = (Unsigned.toDouble(caster.magicAttack()) * skill.getHealMultiplier()
+    /** 原始治疗量（法攻取增减益后的有效值）；是否存活、缺口封顶及落血取整仍由单位的治疗原语负责。 */
+    double healAmount(BattleUnit caster, long effectiveMagicAttack, SkillTable skill, int rank, BattleUnit target) {
+        double amount = (Unsigned.toDouble(effectiveMagicAttack) * skill.getHealMultiplier()
                 + Integer.toUnsignedLong(caster.level()) * skill.getHealPerLevel())
                 * ClassSkillRules.damageRankFactor(rank) * (1.0 + outgoingHealBonus(caster));
         if (skill.getExecuteHealThreshold() > 0 && healthRatio(target) < skill.getExecuteHealThreshold()) {

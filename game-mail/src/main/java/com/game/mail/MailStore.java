@@ -5,16 +5,22 @@ import static com.game.discovery.sql.AuthorityJdbc.u64;
 import com.game.api.asset.MailGrants;
 import com.game.api.proto.AssetBundle;
 import com.game.api.proto.AssetOpRequest;
+import com.game.api.proto.AssetOpResponse;
+import com.game.api.proto.AssetOutcome;
 import com.game.api.proto.AssetStream;
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
+import com.game.discovery.asset.PendingClass;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
 import com.game.discovery.sql.AuthorityIds;
 import com.game.discovery.sql.AuthorityJdbc;
+import com.game.player.store.asset.AssetLedgerRules;
 import com.game.player.store.asset.AssetSeqState;
 import com.game.player.store.asset.PersistedAssetLedger;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.mail.*;
+import com.game.table.AssetErrorTip;
 import com.game.table.CommonErrorTip;
 import com.game.table.MailErrorTip;
 import java.nio.charset.StandardCharsets;
@@ -23,11 +29,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.function.IntPredicate;
-import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-/** 全局邮件权威：邮箱守卫→状态→操作账本的锁序；广播附件只认封存名单。 */
+/** 全局邮件权威：角色行→邮箱守卫→状态→操作账本的锁序；广播附件只认封存名单。 */
 public final class MailStore {
+    private static final Logger LOG = LoggerFactory.getLogger(MailStore.class);
     public static final class Reject extends RuntimeException {
         final int tip;
         Reject(int tip) {
@@ -46,35 +54,65 @@ public final class MailStore {
     public static final int DEFAULT_MAX_ACTIVE_SYSTEM_MAILS = 100;
     /** 缺省单帮活跃帮会邮件上限（guild_id > 0，按帮独立计数，对齐主仓缺口清单第 27 条）。 */
     public static final int DEFAULT_MAX_ACTIVE_GUILD_MAILS = 20;
+    /** 邮件过期后再留多久才物理删除（玩家申诉、客服核对要看得到）。 */
+    static final long EXPIRED_RETENTION_MS = 7L * 86_400_000;
+    /** 终态资产指令保留多久。 */
+    static final long TERMINAL_OP_RETENTION_MS = 30L * 86_400_000;
+    /** 投递扫描一次最多取多少条；投过不足 {@link #FRESH_ATTEMPTS} 次的先取，反复失败的老行只补空位。 */
+    private static final int DUE_LIMIT = 32;
+    private static final int FRESH_ATTEMPTS = 3;
+    /** 角色删除清理一批的上限：一条语句删多少行、逐行点删多少条（共享契约 role-purge）。 */
+    static final int PURGE_ROWS = 500;
+    static final int PURGE_STATEMENTS = 200;
+    /** 未决指令的两组读数只看最该先投的这么多行：不随积压变慢。 */
+    private static final int PENDING_SCAN_ROWS = 10_000;
     private final AuthorityJdbc sql;
     private final AuthorityIds ids;
     private final IntPredicate itemExists;
     private final LongSupplier clock;
-    private final LongPredicate recipientDeleted;
+    private final boolean partitioned;
     private final long actorPlayer;
     private final int maxActiveSystemMails;
     private final int maxActiveGuildMails;
     private static final String MC = "mail_id,owner_player_id,guild_id,kind,sender_kind,request_id,request_hash,title,body,attachments,"
                                      + "sent_ms,expire_ms,campaign_id,manifest_generation";
+    /** 按 mail_id 定位之后才核的可见条件；实参依次是玩家、玩家、所在帮会（没有帮会传 0）。 */
+    private static final String VISIBLE =
+            "m.kind IN (1,2,3) AND (m.owner_player_id=? OR (m.owner_player_id=0 AND ((m.campaign_id>0 AND EXISTS (SELECT 1 FROM "
+            + "mail_campaign_recipient q WHERE q.sender_kind=m.sender_kind AND q.campaign_id=m.campaign_id AND "
+            + "q.manifest_generation=m.manifest_generation AND q.player_id=?)) OR (m.kind=2 AND m.campaign_id=0) OR (m.kind=3 AND "
+            + "m.campaign_id=0 AND m.guild_id=?))))";
+    /**
+     * 开信箱只从候选出发：个人邮件、系统与本帮的广播、点名给他的活动、还没了结的领取，四路都有打头的索引，读多少行只看他自己的邮件，
+     * 不随全库邮件数涨。候选只管「读哪些行」，看不看得见仍由 {@link #VISIBLE} 逐封核。实参见 {@link #inboxArgs}。
+     */
+    private static final String INBOX =
+            " FROM (SELECT mail_id FROM mail_message WHERE owner_player_id=? AND guild_id=0 AND expire_ms>? "
+            + "UNION SELECT mail_id FROM mail_message WHERE owner_player_id=0 AND guild_id IN (0,?) AND expire_ms>? "
+            + "UNION SELECT mail_id FROM mail_campaign_recipient WHERE player_id=? AND expire_ms>? "
+            + "UNION SELECT mail_id FROM mail_state WHERE player_id=? AND claim_state NOT IN (0,1,3)) v "
+            + "JOIN mail_message m ON m.mail_id=v.mail_id LEFT JOIN mail_state t ON t.player_id=? AND t.mail_id=m.mail_id WHERE " + VISIBLE
+            + " AND COALESCE(t.deleted_ms,0)=0 AND (m.expire_ms>? OR t.claim_state NOT IN (0,1,3))";
     public MailStore(AuthorityJdbc sql, AuthorityIds ids, IntPredicate itemExists, LongSupplier clock) {
-        this(sql, ids, itemExists, clock, id -> false, 0, DEFAULT_MAX_ACTIVE_SYSTEM_MAILS, DEFAULT_MAX_ACTIVE_GUILD_MAILS);
+        this(sql, ids, itemExists, clock, false);
     }
-    public MailStore(AuthorityJdbc sql, AuthorityIds ids, IntPredicate itemExists, LongSupplier clock, LongPredicate recipientDeleted) {
-        this(sql, ids, itemExists, clock, recipientDeleted, 0, DEFAULT_MAX_ACTIVE_SYSTEM_MAILS, DEFAULT_MAX_ACTIVE_GUILD_MAILS);
+    /** @param partitioned 库里 {@code mail_state} / {@code mail_asset_op} 是否真分了区（TiDB 才有），后台扫描据此只读自己的分区 */
+    public MailStore(AuthorityJdbc sql, AuthorityIds ids, IntPredicate itemExists, LongSupplier clock, boolean partitioned) {
+        this(sql, ids, itemExists, clock, partitioned, 0, DEFAULT_MAX_ACTIVE_SYSTEM_MAILS, DEFAULT_MAX_ACTIVE_GUILD_MAILS);
     }
     public MailStore withBroadcastLimits(int maxActiveSystemMails, int maxActiveGuildMails) {
         if (maxActiveSystemMails <= 0 || maxActiveGuildMails <= 0) {
             throw new IllegalArgumentException("邮件活跃上限必须为正: system=" + maxActiveSystemMails + " guild=" + maxActiveGuildMails);
         }
-        return new MailStore(sql, ids, itemExists, clock, recipientDeleted, actorPlayer, maxActiveSystemMails, maxActiveGuildMails);
+        return new MailStore(sql, ids, itemExists, clock, partitioned, actorPlayer, maxActiveSystemMails, maxActiveGuildMails);
     }
     private MailStore(AuthorityJdbc sql, AuthorityIds ids, IntPredicate itemExists, LongSupplier clock,
-                      LongPredicate recipientDeleted, long actorPlayer, int maxActiveSystemMails, int maxActiveGuildMails) {
+                      boolean partitioned, long actorPlayer, int maxActiveSystemMails, int maxActiveGuildMails) {
         this.sql = sql;
         this.ids = ids;
         this.itemExists = itemExists;
         this.clock = clock;
-        this.recipientDeleted = recipientDeleted == null ? id -> false : recipientDeleted;
+        this.partitioned = partitioned;
         this.actorPlayer = actorPlayer;
         this.maxActiveSystemMails = maxActiveSystemMails;
         this.maxActiveGuildMails = maxActiveGuildMails;
@@ -84,7 +122,7 @@ public final class MailStore {
         require(session != null && session.getPlayerId() != 0 && !session.getAccount().isEmpty()
                         && session.getOwnerRevision() > 0, INVALID);
         return new MailStore(sql.forActor(session.getPlayerId(), session.getAccount(), session.getOwnerRevision()),
-                ids, itemExists, clock, recipientDeleted, session.getPlayerId(), maxActiveSystemMails, maxActiveGuildMails);
+                ids, itemExists, clock, partitioned, session.getPlayerId(), maxActiveSystemMails, maxActiveGuildMails);
     }
     private void requireActor(long player) { require(actorPlayer == 0 || actorPlayer == player, INVALID); }
     public static int sender(String caller) {
@@ -149,21 +187,25 @@ public final class MailStore {
     private static void lock(AuthorityJdbc.Session s, long player) throws SQLException {
         require(s.one("SELECT player_id FROM mail_box WHERE player_id=? FOR UPDATE", r -> u64(r, 1), U(player)) != null, CONFLICT);
     }
-    private static String visible() {
-        return "m.kind IN (1,2,3) AND (m.owner_player_id=? OR (m.owner_player_id=0 AND ((m.campaign_id>0 AND EXISTS (SELECT 1 FROM "
-               + "mail_campaign_recipient q WHERE q.sender_kind=m.sender_kind AND q.campaign_id=m.campaign_id AND "
-               + "q.manifest_generation=m.manifest_generation AND q.player_id=?)) OR (m.kind=2 AND m.campaign_id=0) OR (m.kind=3 AND "
-               + "m.campaign_id=0 AND EXISTS (SELECT 1 FROM guild_member gm WHERE gm.player_id=? AND gm.guild_id=m.guild_id)))))";
+    /** 玩家当前所在帮会，没有为 0；与邮件读在同一事务（快照）里取，退帮之后立刻看不到帮会邮件。 */
+    private static long guildOf(AuthorityJdbc.Session s, long player) throws SQLException {
+        Long guild = s.one("SELECT guild_id FROM guild_member WHERE player_id=?", r -> u64(r, 1), U(player));
+        return guild == null ? 0 : guild;
     }
     private static String cols() {
         return "m." + MC.replace(",", ",m.");
     }
     private static String stateCols() {
-        return "COALESCE(t.read_ms,0),COALESCE(t.deleted_ms,0),COALESCE(t.claim_state,IF(LENGTH(m.attachments)>0,1,0)),COALESCE(t.current_"
-               + "op_id,0),COALESCE(t.claim_version,0),COALESCE(t.reason_tip_id,0)";
+        return "COALESCE(t.read_ms,0),COALESCE(t.deleted_ms,0),COALESCE(t.claim_state,CASE WHEN LENGTH(m.attachments)>0 THEN 1 ELSE 0 END),"
+               + "COALESCE(t.current_op_id,0),COALESCE(t.claim_version,0),COALESCE(t.reason_tip_id,0)";
     }
-    private static Object[] args(long player, long now) {
-        return new Object[] {U(player), U(player), U(player), U(player), now};
+    private static Object[] inboxArgs(long player, long guild, long now) {
+        Object p = U(player), g = U(guild);
+        return new Object[] {p, now, g, now, p, now, p, p, p, p, g, now};
+    }
+    /** 附件还没领完，不能当垃圾删：没领的看有没有过期，在途与待人工的一律算。 */
+    private static boolean attachmentPending(int claim, long expire, long now) {
+        return claim == 1 ? expire > now : claim != 0 && claim != 3;
     }
 
     public SendMailResponse send(String caller, int kind, SendMailRequest in, Deadline d) throws SQLException {
@@ -186,11 +228,9 @@ public final class MailStore {
         long now = clock.getAsLong(), expire = in.getExpireMs() == 0 ? now + 30L * 86400000 : in.getExpireMs();
         require(expire > now && expire - now <= 30L * 86400000, INVALID);
         boolean campaign = kind != 1 && payload.length > 0;
-        if (kind == 1) {
+        if (kind == 1)
             require(in.getRecipientPlayerId() != 0 && in.getGuildId() == 0, INVALID);
-            // 已注销/已删除角色直接拒收个人邮件（17011），不创建空邮箱行，上游榜单/系统发奖按终态放弃
-            require(!recipientDeleted.test(in.getRecipientPlayerId()), RECIPIENT_DELETED);
-        } else if (kind == 2)
+        else if (kind == 2)
             require(caller.equals("admin") && in.getRecipientPlayerId() == 0 && in.getGuildId() == 0, INVALID);
         else if (kind == 3)
             require(caller.equals("guild") && in.getRecipientPlayerId() == 0 && in.getGuildId() != 0, INVALID);
@@ -208,9 +248,17 @@ public final class MailStore {
         long id = ids.next(d);
         // 个人邮件锁玩家邮箱行，系统邮件锁 0 号行，帮会邮件锁高位互斥空间（与玩家号 1..2^63-1 及 0 永不相交）实现按帮独立限流。
         long guard = kind == 1 ? in.getRecipientPlayerId() : (kind == 3 ? (Long.MIN_VALUE | in.getGuildId()) : 0L);
-        ensure(d, guard);
+        if (kind != 1)
+            ensure(d, guard);
+        var approval = in.getApproval();
         try {
             return sql.tx(d, s -> {
+                if (kind == 1) {
+                    // 与删角在角色行上互斥：角色已删回 17011（榜奖、系统发奖按终态放弃），不建邮箱行；在删角之前提交的信由注销清理收走。
+                    require(s.one("SELECT player_id FROM player WHERE player_id=? FOR UPDATE", r -> u64(r, 1), U(guard)) != null,
+                            RECIPIENT_DELETED);
+                    s.update("INSERT IGNORE INTO mail_box (player_id,created_ms) VALUES (?,?)", U(guard), now);
+                }
                 lock(s, guard);
                 var receipt = findReceipt(s, in.getSenderKind(), in.getRequestId());
                 if (receipt != null) {
@@ -224,10 +272,9 @@ public final class MailStore {
                 long count;
                 int limit;
                 if (kind == 1) {
-                    count = s.count("SELECT COUNT(*) FROM mail_message m JOIN mail_state t ON t.mail_id=m.mail_id AND "
-                                    + "t.player_id=m.owner_player_id WHERE m.owner_player_id=? AND t.deleted_ms=0 AND (m.expire_ms>? OR "
-                                    + "t.claim_state NOT IN (0,1,3))",
-                            U(guard), now);
+                    count = s.count("SELECT COUNT(*) FROM mail_message m JOIN mail_state t ON t.mail_id=m.mail_id AND t.player_id=? "
+                                    + "WHERE m.owner_player_id=? AND t.deleted_ms=0 AND (m.expire_ms>? OR t.claim_state NOT IN (0,1,3))",
+                            U(guard), U(guard), now);
                     limit = 200;
                 } else if (kind == 3) {
                     count = s.count("SELECT COUNT(*) FROM mail_message WHERE owner_player_id=0 AND guild_id=? AND kind IN (0,3) AND expire_ms>?",
@@ -241,13 +288,17 @@ public final class MailStore {
                 require(count < limit, FULL);
                 // 发件判重收据与非活动邮件同事务写入，过期清理不删，确保清理后重试仍命中原 mail_id 绝不重复发物。
                 if (!campaign) {
-                    s.update("INSERT INTO mail_request_receipt (sender_kind,request_id,mail_id,request_hash,kind,created_ms) "
-                             + "VALUES (?,?,?,?,?,?)",
-                            in.getSenderKind(), U(in.getRequestId()), U(id), hash, kind, now);
+                    s.update("INSERT INTO mail_request_receipt (sender_kind,request_id,mail_id,request_hash,kind,created_ms,"
+                             + "approval_id,proposer,approver) VALUES (?,?,?,?,?,?,?,?,?)",
+                            in.getSenderKind(), U(in.getRequestId()), U(id), hash, kind, now,
+                            approval.getApprovalId(), approval.getProposer(), approval.getApprover());
                 }
-                s.update("INSERT INTO mail_message (" + MC + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", U(id), U(in.getRecipientPlayerId()),
+                s.update("INSERT INTO mail_message (" + MC + ",approval_id,proposer,approver,work_shard) VALUES "
+                                 + "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        U(id), U(in.getRecipientPlayerId()),
                         U(in.getGuildId()), campaign ? 0 : kind, in.getSenderKind(), U(in.getRequestId()), hash, in.getTitle(), in.getBody(),
-                        payload, now, expire, U(in.getCampaignId()), U(in.getManifestGeneration()));
+                        payload, now, expire, U(in.getCampaignId()), U(in.getManifestGeneration()),
+                        approval.getApprovalId(), approval.getProposer(), approval.getApprover(), WorkShard.shardOf(id));
                 if (kind == 1)
                     s.update("INSERT INTO mail_state "
                              + "(player_id,mail_id,read_ms,deleted_ms,claim_state,current_op_id,claim_version,reason_tip_id,updated_ms) VALUES "
@@ -256,11 +307,12 @@ public final class MailStore {
                 if (campaign)
                     s.update("INSERT INTO mail_campaign "
                              + "(sender_kind,campaign_id,manifest_generation,mail_id,request_id,producer,request_hash,title,body,attachments,"
-                             + "expire_ms,expected_recipient_count,expected_shard_count,manifest_hash,state,created_ms,sealed_ms,kind,guild_id)"
-                             + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,0,?,?)",
+                             + "expire_ms,expected_recipient_count,expected_shard_count,manifest_hash,state,created_ms,sealed_ms,kind,guild_id,"
+                             + "approval_id,proposer,approver) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,0,?,?,?,?,?)",
                             in.getSenderKind(), U(in.getCampaignId()), U(in.getManifestGeneration()), U(id), U(in.getRequestId()), caller, hash,
                             in.getTitle(), in.getBody(), payload, expire, U(in.getExpectedRecipientCount()), in.getExpectedShardCount(),
-                            in.getManifestHash(), now, kind, U(in.getGuildId()));
+                            in.getManifestHash(), now, kind, U(in.getGuildId()),
+                            approval.getApprovalId(), approval.getProposer(), approval.getApprover());
                 return SendMailResponse.newBuilder().setMailId(id).build();
             });
         } catch (SQLException e) {
@@ -375,8 +427,9 @@ public final class MailStore {
             require(imported + recipients.size() <= c.expected, INVALID);
             // 一片一条多行 INSERT（禁用 INSERT IGNORE / ON DUPLICATE KEY UPDATE），唯一键冲突即转 CONFLICT 整笔回滚。
             StringBuilder insertSql = new StringBuilder(
-                    "INSERT INTO mail_campaign_recipient (sender_kind,campaign_id,manifest_generation,player_id,shard_index) VALUES ");
-            Object[] params = new Object[recipients.size() * 5];
+                    "INSERT INTO mail_campaign_recipient "
+                    + "(sender_kind,campaign_id,manifest_generation,player_id,shard_index,mail_id,expire_ms) VALUES ");
+            Object[] params = new Object[recipients.size() * 7];
             int idx = 0;
             Object cid = U(in.getCampaignId());
             Object gen = U(in.getManifestGeneration());
@@ -384,12 +437,14 @@ public final class MailStore {
                 if (idx > 0) {
                     insertSql.append(',');
                 }
-                insertSql.append("(?,?,?,?,?)");
+                insertSql.append("(?,?,?,?,?,?,?)");
                 params[idx++] = in.getSenderKind();
                 params[idx++] = cid;
                 params[idx++] = gen;
                 params[idx++] = U(player);
                 params[idx++] = in.getShardIndex();
+                params[idx++] = U(c.mail);
+                params[idx++] = c.expire;
             }
             try {
                 s.update(insertSql.toString(), params);
@@ -442,24 +497,26 @@ public final class MailStore {
     public ListMailsResponse list(long player, ListMailsRequest in, Deadline d) throws SQLException {
         requireActor(player);
         require(player != 0, INVALID);
-        int limit = in.getLimit() == 0 ? 50 : Math.min(100, in.getLimit());
-        require(limit > 0, INVALID);
+        int limit = in.getLimit() == 0 ? 50 : (int) Math.min(100, Integer.toUnsignedLong(in.getLimit()));
         long now = clock.getAsLong();
         return sql.snapshot(d, s -> {
-            String base = " FROM mail_message m LEFT JOIN mail_state t ON t.player_id=? AND t.mail_id=m.mail_id WHERE " + visible()
-                    + " AND COALESCE(t.deleted_ms,0)=0 AND (m.expire_ms>? OR t.claim_state NOT IN (0,1,3))";
+            Object[] inbox = inboxArgs(player, guildOf(s, player), now);
             var result = ListMailsResponse.newBuilder().setServerNowMs(now);
-            var counts = s.one("SELECT COALESCE(SUM(COALESCE(t.read_ms,0)=0),0),COALESCE(SUM(m.expire_ms>" + now
-                            + " AND COALESCE(t.claim_state,IF(LENGTH(m.attachments)>0,1,0))=1),0)" + base,
-                    r -> new int[] {r.getInt(1), r.getInt(2)}, args(player, now));
+            var counts = s.one("SELECT /*+ INL_JOIN(m) */ COALESCE(SUM(CASE WHEN COALESCE(t.read_ms,0)=0 THEN 1 ELSE 0 END),0),"
+                            + "COALESCE(SUM(CASE WHEN m.expire_ms>" + now
+                            + " AND COALESCE(t.claim_state,CASE WHEN LENGTH(m.attachments)>0 THEN 1 ELSE 0 END)=1 THEN 1 ELSE 0 END),0)" + INBOX,
+                    r -> new int[] {r.getInt(1), r.getInt(2)}, inbox);
             result.setUnreadCount(counts[0]).setClaimableCount(counts[1]);
-            var values = new ArrayList<>(Arrays.asList(args(player, now)));
-            String query = "SELECT " + cols() + "," + stateCols() + base;
+            var values = new ArrayList<>(Arrays.asList(inbox));
+            String query = "SELECT /*+ INL_JOIN(m) */ " + cols() + "," + stateCols() + INBOX;
             if (in.getBeforeMailId() != 0) {
-                query += " AND m.mail_id<?";
-                values.add(U(in.getBeforeMailId()));
+                Long before = s.one("SELECT sent_ms FROM mail_message WHERE mail_id=?", r -> u64(r, 1), U(in.getBeforeMailId()));
+                if (before == null)
+                    return result.build(); // 上一页最后一封已被清理：这一页算空，客户端重新打开从头列
+                query += " AND (m.sent_ms<? OR (m.sent_ms=? AND m.mail_id<?))";
+                values.addAll(List.of(before, before, U(in.getBeforeMailId())));
             }
-            query += " ORDER BY m.mail_id DESC LIMIT ?";
+            query += " ORDER BY m.sent_ms DESC,m.mail_id DESC LIMIT ?";
             values.add(limit + 1);
             var views = s.list(query, r -> view(mail(r), state(r, 15)), values.toArray());
             for (int i = 0; i < Math.min(limit, views.size()); i++) result.addMails(views.get(i));
@@ -469,9 +526,9 @@ public final class MailStore {
         });
     }
     private record Locked(Mail mail, State state) {}
-    private Locked materialize(AuthorityJdbc.Session s, long player, long id, long now) throws SQLException {
-        var m = s.one("SELECT " + cols() + " FROM mail_message m WHERE m.mail_id=? AND " + visible(), MailStore::mail, U(id), U(player),
-                U(player), U(player));
+    private Locked materialize(AuthorityJdbc.Session s, long player, long guild, long id, long now) throws SQLException {
+        var m = s.one("SELECT " + cols() + " FROM mail_message m WHERE m.mail_id=? AND " + VISIBLE, MailStore::mail, U(id), U(player),
+                U(player), U(guild));
         require(m != null, NOT_FOUND);
         var state = s.one("SELECT read_ms,deleted_ms,claim_state,current_op_id,claim_version,reason_tip_id FROM mail_state WHERE "
                           + "player_id=? AND mail_id=? FOR UPDATE",
@@ -493,9 +550,9 @@ public final class MailStore {
         ensure(d, player);
         return sql.tx(d, s -> {
             lock(s, player);
-            var v = materialize(s, player, in.getMailId(), clock.getAsLong());
+            var v = materialize(s, player, guildOf(s, player), in.getMailId(), clock.getAsLong());
             require(v.mail.expire > clock.getAsLong() || (v.state.claim != 0 && v.state.claim != 1 && v.state.claim != 3), EXPIRED);
-            s.update("UPDATE mail_state SET read_ms=IF(read_ms=0,?,read_ms),updated_ms=? WHERE player_id=? AND mail_id=?",
+            s.update("UPDATE mail_state SET read_ms=CASE WHEN read_ms=0 THEN ? ELSE read_ms END,updated_ms=? WHERE player_id=? AND mail_id=?",
                     clock.getAsLong(), clock.getAsLong(), U(player), U(in.getMailId()));
             return ReadMailResponse.newBuilder()
                     .setMail(view(v.mail, new State(clock.getAsLong(), 0, v.state.claim, v.state.op, v.state.version, v.state.reason)))
@@ -509,16 +566,18 @@ public final class MailStore {
         long now = clock.getAsLong();
         return sql.tx(d, s -> {
             lock(s, player);
+            long guild = guildOf(s, player);
             var out = DeleteMailsResponse.newBuilder();
-            var targets = clear ? s.list("SELECT m.mail_id FROM mail_message m JOIN mail_state t ON t.mail_id=m.mail_id AND t.player_id=? "
-                                         + "WHERE t.read_ms>0 AND t.deleted_ms=0 AND "
-                                                  + visible() + " ORDER BY m.mail_id LIMIT 1000",
-                                          r -> u64(r, 1), U(player), U(player), U(player), U(player))
-                                : ids;
-            for (long id : new LinkedHashSet<>(targets)) {
+            if (clear) {
+                clearRead(s, player, guild, now, out);
+                return out.build();
+            }
+            for (long id : new LinkedHashSet<>(ids)) {
+                if (id == 0)
+                    continue;
                 try {
-                    var v = materialize(s, player, id, now);
-                    if ((v.state.claim != 0 && v.state.claim != 1 && v.state.claim != 3) || (v.state.claim == 1 && v.mail.expire > now)) {
+                    var v = materialize(s, player, guild, id, now);
+                    if (attachmentPending(v.state.claim, v.mail.expire, now)) {
                         out.addProtectedMailIds(id);
                         continue;
                     }
@@ -532,6 +591,25 @@ public final class MailStore {
             return out.build();
         });
     }
+    /** 一键清空已读：读一条、写一条，不逐封往返。附件没领完的留下并报给客户端。 */
+    private static void clearRead(AuthorityJdbc.Session s, long player, long guild, long now, DeleteMailsResponse.Builder out)
+            throws SQLException {
+        for (long[] row : s.list("SELECT /*+ INL_JOIN(m) */ m.mail_id,t.claim_state,m.expire_ms" + INBOX
+                        + " AND t.read_ms>0 ORDER BY m.mail_id LIMIT 1000",
+                r -> new long[] {u64(r, 1), r.getInt(2), u64(r, 3)}, inboxArgs(player, guild, now))) {
+            if (attachmentPending((int) row[1], row[2], now))
+                out.addProtectedMailIds(row[0]);
+            else
+                out.addDeletedMailIds(row[0]);
+        }
+        if (out.getDeletedMailIdsCount() == 0)
+            return;
+        List<Object> values = new ArrayList<>(List.of(now, now, U(player)));
+        out.getDeletedMailIdsList().forEach(id -> values.add(U(id)));
+        s.update("UPDATE mail_state SET deleted_ms=?,updated_ms=? WHERE player_id=? AND mail_id IN ("
+                        + String.join(",", Collections.nCopies(out.getDeletedMailIdsCount(), "?")) + ")",
+                values.toArray());
+    }
     public MailActionResult claim(long player, long id, Deadline d) throws SQLException {
         requireActor(player);
         require(player != 0 && id != 0, INVALID);
@@ -539,7 +617,7 @@ public final class MailStore {
         long op = ids.next(d), now = clock.getAsLong();
         return sql.tx(d, s -> {
             lock(s, player);
-            var v = materialize(s, player, id, now);
+            var v = materialize(s, player, guildOf(s, player), id, now);
             var result = MailActionResult.newBuilder().setMailId(id).setClaimStateValue(v.state.claim).setAssetOpId(v.state.op);
             if (v.state.claim != 1)
                 return result.build();
@@ -553,7 +631,8 @@ public final class MailStore {
             long[] pending = s.one("SELECT COUNT(*),COALESCE(MIN(seq),0) FROM mail_asset_op WHERE player_id=? AND stream=5 AND "
                                    + "stream_epoch=? AND status IN (1,4)",
                     r -> new long[] {r.getLong(1), u64(r, 2)}, U(player), U(seq[1]));
-            require(pending[0] < 16 && (pending[0] == 0 || Long.compareUnsigned(seq[0] - pending[1], 512) <= 0), PENDING);
+            require(pending[0] < AssetLedgerRules.MAX_PENDING
+                    && (pending[0] == 0 || Long.compareUnsigned(seq[0] - pending[1], AssetLedgerRules.MAX_SPAN) < 0), PENDING);
             // SYSTEM_CREDIT是mail唯一所有者；原附件→原操作的映射和状态推进同事务。
             byte[] bundle = MailGrants.bundle(attachments(v.mail), itemExists).toByteArray();
             s.update("INSERT INTO mail_asset_op "
@@ -563,7 +642,8 @@ public final class MailStore {
                     U(op), U(player), U(seq[0]), U(seq[1]), U(id), U(v.state.version + 1), bundle, now, now, now);
             s.update("UPDATE mail_player_op_seq SET next_seq=?,updated_ms=? WHERE player_id=? AND stream=5", U(seq[0] + 1), now, U(player));
             require(s.update("UPDATE mail_state SET "
-                             + "claim_state=2,current_op_id=?,claim_version=?,reason_tip_id=0,read_ms=IF(read_ms=0,?,read_ms),updated_ms=? "
+                             + "claim_state=2,current_op_id=?,claim_version=?,reason_tip_id=0,"
+                             + "read_ms=CASE WHEN read_ms=0 THEN ? ELSE read_ms END,updated_ms=? "
                              + "WHERE player_id=? AND mail_id=? AND claim_state=1 AND claim_version=?",
                             U(op), U(v.state.version + 1), now, now, U(player), U(id), U(v.state.version))
                             == 1,
@@ -588,81 +668,174 @@ public final class MailStore {
             }
         }
     }
-    public List<Long> due(Deadline d, long now) throws SQLException {
-        return due(d, now, com.game.common.workshard.WorkShard.SqlFilter.ALL);
+    /** 资产指令的完整主键：表按玩家号分区，领取、重排、终结都带上它才只读一个分区。 */
+    public record OpKey(long id, long player) {}
+
+    private static OpKey opKey(ResultSet r) throws SQLException {
+        return new OpKey(u64(r, 1), u64(r, 2));
     }
 
-    /** 按 64 片 HRW 分片拉取到期邮件附件重投行（{@code MOD(player_id,64) IN(...)} 放在 LIMIT 之前）。 */
-    public List<Long> due(Deadline d, long now, com.game.common.workshard.WorkShard.SqlFilter filter) throws SQLException {
-        if (filter == null || filter.isAll()) {
-            return sql.read(d,
-                    s -> s.list("SELECT op_id FROM mail_asset_op WHERE status=1 AND next_attempt_ms<=? AND lease_until_ms<? ORDER BY "
-                              + "next_attempt_ms,op_id LIMIT 32",
-                            r -> u64(r, 1), now, now));
-        }
-        if (filter.isNone()) {
+    /** 本副本负责的片里到期该投的指令，分片条件放在 LIMIT 之前；投过不足 {@link #FRESH_ATTEMPTS} 次的先取，反复失败的老行只补空位。 */
+    public List<OpKey> due(Deadline d, long now, WorkShard.SqlFilter owned) throws SQLException {
+        if (owned.isNone())
             return List.of();
-        }
-        List<Object> args = new ArrayList<>(filter.args().size() + 2);
-        args.addAll(filter.args());
-        args.add(now);
-        args.add(now);
-        String q = "SELECT op_id FROM mail_asset_op WHERE status=1 AND " + filter.sql()
-                + " AND next_attempt_ms<=? AND lease_until_ms<? ORDER BY next_attempt_ms,op_id LIMIT 32";
-        return sql.read(d, s -> s.list(q, r -> u64(r, 1), args.toArray()));
+        String scan = "SELECT op_id,player_id FROM " + owned.from("mail_asset_op", MailTables.PARTITION_COLUMN, partitioned) + " WHERE "
+                + owned.sql() + " AND status=1 AND next_attempt_ms<=? AND lease_until_ms<? AND attempts";
+        String order = "? ORDER BY next_attempt_ms,op_id LIMIT ?";
+        return sql.read(d, s -> {
+            // 两段是两次独立的读，之间 attempts 可能跨过分界，同一行两段都出现，按主键去重。
+            var keys = new LinkedHashSet<>(s.list(scan + "<" + order, MailStore::opKey, owned.argsThen(now, now, FRESH_ATTEMPTS, DUE_LIMIT)));
+            if (keys.size() < DUE_LIMIT)
+                keys.addAll(s.list(scan + ">=" + order, MailStore::opKey,
+                        owned.argsThen(now, now, FRESH_ATTEMPTS, DUE_LIMIT - keys.size())));
+            return List.copyOf(keys);
+        });
     }
+
+    /** 一类未决指令的行数与最老一条的建立时刻。 */
+    public record PendingGroup(PendingClass pendingClass, long rows, long oldestCreatedMs) {}
+
+    /** 未决指令按没终结的原因归类，没有行的类不回。全库口径的指标，有意读全部分区；只看最该先投的一段，不随积压变慢。 */
+    public List<PendingGroup> pendingByClass(Deadline d) throws SQLException {
+        return sql.read(d, s -> s.list("SELECT pending_class,COUNT(*),MIN(created_ms) FROM (SELECT created_ms,"
+                        + PendingClass.sqlCase(AssetErrorTip.asset_error.kAssetPlayerNotHere_VALUE) + " AS pending_class FROM mail_asset_op "
+                        + "WHERE status=1 ORDER BY next_attempt_ms,op_id LIMIT ?) head GROUP BY pending_class",
+                r -> new PendingGroup(PendingClass.values()[r.getInt(1)], r.getLong(2), u64(r, 3)), PENDING_SCAN_ROWS));
+    }
+
+    /** 一批过期清理的结果：删掉的邮件与领取记录行数，以及没写到期时间、永远清不掉的坏行数（只计数）。 */
+    public record Swept(int mails, int states, long invalid) {}
+
+    /** 过期满保留期、没有在途或待人工的领取、没有未终结的资产指令，才可以物理删除；活动邮件是发奖凭据，不归这里清。实参是保留期截止时刻。 */
+    private static final String CLEANABLE = "m.expire_ms>0 AND m.expire_ms<? AND m.campaign_id=0 AND m.kind IN (1,2,3)";
 
     /**
-     * 按 {@code MOD(mail_id,64)} 分片清理已过期邮件（全服邮件无收件人，按邮件号分片，分片条件置于 LIMIT 之前）；
-     * 提交点复核 {@code expire_ms < ?} 且无进行中领取（{@code claim_state=2}），绝不删除 {@code mail_request_receipt} 判重收据。
+     * 清一批过期邮件，片号列取自邮件号。删掉的行（邮件加领取记录）不超过 {@code limit}，全服信的领取记录可以很多，分几批删完才删邮件本身；
+     * 每封一个事务，删前锁住邮件行再核一遍。发件判重收据永不删，否则上游重试会重复发物。
      */
-    public int cleanupExpired(Deadline d, long nowMs, int limit, com.game.common.workshard.WorkShard.SqlFilter filter)
-            throws SQLException {
-        if (limit <= 0 || (filter != null && filter.isNone())) {
-            return 0;
-        }
-        boolean sharded = filter != null && !filter.isAll();
-        String listSql = sharded
-                ? "SELECT mail_id FROM mail_message WHERE " + filter.sql() + " AND expire_ms<? ORDER BY mail_id LIMIT ?"
-                : "SELECT mail_id FROM mail_message WHERE expire_ms<? ORDER BY mail_id LIMIT ?";
-        List<Object> listArgs = new ArrayList<>();
-        if (sharded) {
-            listArgs.addAll(filter.args());
-        }
-        listArgs.add(nowMs);
-        listArgs.add(limit);
-        List<Long> expiredIds = sql.read(d, s -> s.list(listSql, r -> u64(r, 1), listArgs.toArray()));
-        int deleted = 0;
-        for (long mailId : expiredIds) {
-            if (d.expired() || Thread.currentThread().isInterrupted()) {
+    public Swept cleanupExpired(Deadline d, long now, int limit, WorkShard.SqlFilter owned) throws SQLException {
+        if (owned.isNone())
+            return new Swept(0, 0, 0);
+        long cutoff = now - EXPIRED_RETENTION_MS;
+        var expired = sql.read(d, s -> s.list("SELECT m.mail_id,m.owner_player_id FROM mail_message m WHERE " + owned.sql() + " AND " + CLEANABLE
+                        + " AND NOT EXISTS (SELECT 1 FROM mail_state t WHERE t.mail_id=m.mail_id AND t.claim_state NOT IN (0,1,3))"
+                        + " AND NOT EXISTS (SELECT 1 FROM mail_asset_op o WHERE o.mail_id=m.mail_id AND o.status NOT IN (2,3,5)) LIMIT ?",
+                r -> new long[] {u64(r, 1), u64(r, 2)}, owned.argsThen(cutoff, limit)));
+        long invalid = sql.read(d, s -> s.count("SELECT COUNT(*) FROM (SELECT m.mail_id FROM mail_message m WHERE " + owned.sql()
+                + " AND m.expire_ms=0 LIMIT ?) invalid_rows", owned.argsThen(limit)));
+        int mails = 0, states = 0;
+        for (long[] row : expired) {
+            int left = limit - mails - states;
+            if (left <= 0 || d.expired() || Thread.currentThread().isInterrupted())
                 break;
+            try {
+                int[] removed = sql.tx(d, s -> deleteExpired(s, row[0], row[1], cutoff, left));
+                mails += removed[0];
+                states += removed[1];
+            } catch (SQLException failure) { // 一封删不掉不挡后面的，下一轮再来
+                LOG.warn("expired mail cleanup failed, mailId={} sqlState={} errorCode={}", Long.toUnsignedString(row[0]),
+                        failure.getSQLState(), failure.getErrorCode());
             }
-            int removed = sql.tx(d, s -> {
-                long pending = s.count("SELECT COUNT(*) FROM mail_state WHERE mail_id=? AND claim_state=2", U(mailId));
-                if (pending > 0) {
-                    return 0;
-                }
-                s.update("DELETE FROM mail_state WHERE mail_id=? AND claim_state<>2", U(mailId));
-                return s.update("DELETE FROM mail_message WHERE mail_id=? AND expire_ms<?", U(mailId), nowMs);
-            });
-            deleted += removed;
+        }
+        return new Swept(mails, states, invalid);
+    }
+
+    /** 回删掉的 {邮件, 领取记录} 行数。个人邮件（{@code owner} 非 0）只碰收件人那一个分区，广播的领取记录散在全部分区。 */
+    private static int[] deleteExpired(AuthorityJdbc.Session s, long mail, long owner, long cutoff, int left) throws SQLException {
+        boolean settled = owner == 0
+                ? s.one("SELECT m.mail_id FROM mail_message m WHERE m.mail_id=? AND " + CLEANABLE
+                                + " AND NOT EXISTS (SELECT 1 FROM mail_state t WHERE t.mail_id=m.mail_id AND t.claim_state NOT IN (0,1,3))"
+                                + " AND NOT EXISTS (SELECT 1 FROM mail_asset_op o WHERE o.mail_id=m.mail_id AND o.status NOT IN (2,3,5))"
+                                + " FOR UPDATE",
+                        r -> u64(r, 1), U(mail), cutoff) != null
+                : s.one("SELECT m.mail_id FROM mail_message m WHERE m.mail_id=? AND " + CLEANABLE
+                                + " AND NOT EXISTS (SELECT 1 FROM mail_state t WHERE t.player_id=? AND t.mail_id=m.mail_id"
+                                + " AND t.claim_state NOT IN (0,1,3)) AND NOT EXISTS (SELECT 1 FROM mail_asset_op o WHERE o.player_id=?"
+                                + " AND o.mail_id=m.mail_id AND o.status NOT IN (2,3,5)) FOR UPDATE",
+                        r -> u64(r, 1), U(mail), cutoff, U(owner), U(owner)) != null;
+        if (!settled)
+            return new int[] {0, 0};
+        int states = owner == 0
+                ? s.update("DELETE FROM mail_state WHERE mail_id=? AND claim_state IN (0,1,3) LIMIT ?", U(mail), left)
+                : s.update("DELETE FROM mail_state WHERE player_id=? AND mail_id=? AND claim_state IN (0,1,3) LIMIT ?", U(owner), U(mail), left);
+        // 名额用满说明领取记录可能还有剩，邮件行留到下一批；没用满就是删干净了，过期这么久不会再有新的。
+        return new int[] {states == left ? 0 : s.update("DELETE FROM mail_message WHERE mail_id=?", U(mail)), states};
+    }
+
+    /** 清一批终结满保留期的资产指令，回删掉的行数；未决与待人工的永不删。终结时刻写在 {@code next_attempt_ms}，与到期扫描共用索引。 */
+    public int cleanupTerminalOps(Deadline d, long now, int limit, WorkShard.SqlFilter owned) throws SQLException {
+        if (owned.isNone())
+            return 0;
+        long cutoff = now - TERMINAL_OP_RETENTION_MS;
+        var keys = sql.read(d, s -> s.list("SELECT op_id,player_id FROM " + owned.from("mail_asset_op", MailTables.PARTITION_COLUMN, partitioned)
+                        + " WHERE " + owned.sql() + " AND status IN (2,3,5) AND next_attempt_ms<? LIMIT ?",
+                MailStore::opKey, owned.argsThen(cutoff, limit)));
+        int deleted = 0;
+        for (var key : keys) {
+            if (d.expired() || Thread.currentThread().isInterrupted())
+                break;
+            try {
+                deleted += sql.tx(d, s -> s.update(
+                        "DELETE FROM mail_asset_op WHERE op_id=? AND player_id=? AND status IN (2,3,5) AND next_attempt_ms<?",
+                        U(key.id), U(key.player), cutoff));
+            } catch (SQLException failure) { // 一条删不掉不挡后面的，下一轮再来
+                LOG.warn("terminal mail asset op cleanup failed, opId={} sqlState={} errorCode={}", Long.toUnsignedString(key.id),
+                        failure.getSQLState(), failure.getErrorCode());
+            }
         }
         return deleted;
     }
-    public Operation lease(Deadline d, long id, long now, long token) throws SQLException {
+
+    /**
+     * 注销删角后的收尾清理，一次一批一个事务：先核角色行确实没了，再锁邮箱行，删他的个人邮件、领取记录、资产序号、已封存名单里的他，邮箱行最后删。
+     * 还在导入的名单不碰，少一个人整份名单就封不上；终态资产指令是审计，由 {@link #cleanupTerminalOps} 按保留期清。
+     *
+     * @return 没有剩；false = 这一批已提交、还有剩
+     */
+    public boolean purgeRemovedRole(Deadline d, long player) throws SQLException {
+        require(player != 0, INVALID);
         return sql.tx(d, s -> {
-            if (s.update("UPDATE mail_asset_op SET lease_until_ms=?,lease_token=?,last_send_ms=? WHERE op_id=? AND status=1 AND "
-                         + "lease_until_ms<?",
-                        now + 10000, U(token), now, U(id), now)
-                    != 1)
-                return null;
-            return s.one(
-                    "SELECT op_id,player_id,mail_id,claim_version,seq,stream_epoch,payload,lease_token FROM mail_asset_op WHERE op_id=?",
-                    r -> new Operation(u64(r, 1), u64(r, 2), u64(r, 3), u64(r, 4), u64(r, 5), u64(r, 6), r.getBytes(7), u64(r, 8)), U(id));
+            if (s.one("SELECT player_id FROM player WHERE player_id=? FOR UPDATE", r -> u64(r, 1), U(player)) != null)
+                throw new IllegalStateException("refusing to purge mail of a role that still exists, player=" + Long.toUnsignedString(player));
+            s.one("SELECT player_id FROM mail_box WHERE player_id=? FOR UPDATE", r -> u64(r, 1), U(player));
+            if (s.update("DELETE FROM mail_message WHERE owner_player_id=? LIMIT ?", U(player), PURGE_ROWS) == PURGE_ROWS
+                    || s.update("DELETE FROM mail_state WHERE player_id=? LIMIT ?", U(player), PURGE_ROWS) == PURGE_ROWS)
+                return false;
+            s.update("DELETE FROM mail_player_op_seq WHERE player_id=?", U(player));
+            var sealed = s.list("SELECT q.sender_kind,q.campaign_id,q.manifest_generation FROM mail_campaign_recipient q JOIN mail_campaign c "
+                            + "ON c.sender_kind=q.sender_kind AND c.campaign_id=q.campaign_id AND c.manifest_generation=q.manifest_generation "
+                            + "WHERE q.player_id=? AND c.state=2 LIMIT ?",
+                    r -> new long[] {r.getInt(1), u64(r, 2), u64(r, 3)}, U(player), PURGE_STATEMENTS);
+            for (long[] campaign : sealed)
+                s.update("DELETE FROM mail_campaign_recipient WHERE sender_kind=? AND campaign_id=? AND manifest_generation=? AND player_id=?",
+                        campaign[0], U(campaign[1]), U(campaign[2]), U(player));
+            if (sealed.size() == PURGE_STATEMENTS)
+                return false;
+            s.update("DELETE FROM mail_box WHERE player_id=?", U(player));
+            return true;
         });
     }
-    /** 仓储再次按独立SQL账本分类；缺证据/窗外/旧纪元一律重排，不能凭在线durable终结。 */
-    public void settle(Deadline d, Operation op, PersistedAssetLedger ledger) throws SQLException {
+
+    public Operation lease(Deadline d, OpKey key, long now, long token) throws SQLException {
+        return sql.tx(d, s -> {
+            if (s.update("UPDATE mail_asset_op SET lease_until_ms=?,lease_token=?,last_send_ms=? WHERE op_id=? AND player_id=? AND status=1 "
+                         + "AND lease_until_ms<?",
+                        now + 10000, U(token), now, U(key.id), U(key.player), now)
+                    != 1)
+                return null;
+            return s.one("SELECT op_id,player_id,mail_id,claim_version,seq,stream_epoch,payload,lease_token FROM mail_asset_op "
+                         + "WHERE op_id=? AND player_id=?",
+                    r -> new Operation(u64(r, 1), u64(r, 2), u64(r, 3), u64(r, 4), u64(r, 5), u64(r, 6), r.getBytes(7), u64(r, 8)),
+                    U(key.id), U(key.player));
+        });
+    }
+    /**
+     * 仓储再次按独立SQL账本分类；缺证据/窗外/旧纪元一律重排，不能凭在线durable终结。
+     *
+     * @param answer scene 这次的答复，只在重排时记到行上；null（没有答复）记成 RETRY。last_outcome 停在 0 只能是要人看的行，
+     *               {@link PendingClass#ALERT} 靠它挑
+     */
+    public void settle(Deadline d, Operation op, PersistedAssetLedger ledger, AssetOpResponse answer) throws SQLException {
         var proof = ledger == null || !ledger.identityMatches(5, op.epoch, op.seq, op.id,
                 com.game.api.asset.AssetOpSignatures.requestDigest(op.request()))
                 ? null : ledger.outcomeOf(5, op.epoch, op.seq);
@@ -673,25 +846,30 @@ public final class MailStore {
             lock(s, op.player);
             var state = s.one("SELECT current_op_id,claim_version,claim_state FROM mail_state WHERE player_id=? AND mail_id=? FOR UPDATE",
                     r -> new long[] {u64(r, 1), u64(r, 2), r.getLong(3)}, U(op.player), U(op.mail));
-            var lease = s.one("SELECT status,lease_token,attempts FROM mail_asset_op WHERE op_id=? FOR UPDATE",
-                    r -> new long[] {r.getLong(1), u64(r, 2), r.getLong(3)}, U(op.id));
+            var lease = s.one("SELECT status,lease_token,attempts FROM mail_asset_op WHERE op_id=? AND player_id=? FOR UPDATE",
+                    r -> new long[] {r.getLong(1), u64(r, 2), r.getLong(3)}, U(op.id), U(op.player));
             if (lease == null || lease[0] != 1 || lease[1] != op.token)
                 return null;
             if (outcome == 0) {
                 long delayMs = Math.min(60_000L, 2_000L << Math.min(5, (int) Math.max(0L, lease[2])));
-                s.update("UPDATE mail_asset_op SET attempts=attempts+1,next_attempt_ms=?,lease_until_ms=0,updated_ms=? WHERE op_id=?",
-                        now + delayMs, now, U(op.id));
+                s.update("UPDATE mail_asset_op SET attempts=attempts+1,next_attempt_ms=?,lease_until_ms=0,last_outcome=?,last_reason=?,"
+                         + "updated_ms=? WHERE op_id=? AND player_id=?",
+                        now + delayMs, answer == null ? AssetOutcome.ASSET_OUTCOME_RETRY_VALUE : answer.getOutcomeValue(),
+                        answer == null ? 0 : answer.getReason(), now, U(op.id), U(op.player));
                 return null;
             }
             require(state != null && state[0] == op.id && state[1] == op.version && state[2] == 2, CONFLICT);
             int claim = outcome == 1 ? 3 : outcome == 4 ? 4 : 1, status = outcome == 1 ? 2 : outcome == 4 ? 4 : 3;
+            int reasonTip = outcome == 4 ? MANUAL : reason;
             require(s.update("UPDATE mail_state SET claim_state=?,reason_tip_id=?,updated_ms=? WHERE player_id=? AND mail_id=? AND "
                              + "current_op_id=? AND claim_version=? AND claim_state=2",
-                            claim, outcome == 4 ? MANUAL : reason, now, U(op.player), U(op.mail), U(op.id), U(op.version))
+                            claim, reasonTip, now, U(op.player), U(op.mail), U(op.id), U(op.version))
                             == 1,
                     CONFLICT);
-            s.update("UPDATE mail_asset_op SET status=?,durable=1,last_outcome=?,last_reason=?,lease_until_ms=0,updated_ms=? WHERE op_id=?",
-                    status, outcome == 4 ? 1 : outcome, reason, now, U(op.id));
+            // next_attempt_ms 从此记终结时刻，终态清理按它判保留期。
+            s.update("UPDATE mail_asset_op SET status=?,durable=1,last_outcome=?,last_reason=?,reason_tip_id=?,next_attempt_ms=?,"
+                     + "lease_until_ms=0,updated_ms=? WHERE op_id=? AND player_id=?",
+                    status, outcome == 4 ? 1 : outcome, reason, reasonTip, now, now, U(op.id), U(op.player));
             return null;
         });
     }

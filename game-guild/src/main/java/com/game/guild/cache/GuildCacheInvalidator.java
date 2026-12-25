@@ -121,11 +121,11 @@ public final class GuildCacheInvalidator {
             if (failed.isEmpty()) {
                 return;
             }
-            log.info("[guild] {}: 缓存失效推迟到后台重试 {} 个键: {}", op.label(), failed.size(), lastError);
+            log.info("[guild] {}: {} cache keys are left to the background retry: {}", op.label(), failed.size(), lastError);
             scheduleRound(op, failed, 0, Deadline.after(backgroundBudgetMillis), lastError);
         } catch (RuntimeException e) {
             // 兜底：失效绝不让已提交的写失败
-            log.error("[guild] {}: 缓存失效出现意外异常（写已提交，相关键最多陈旧一个 TTL）", op.label(), e);
+            log.error("[guild] {}: cache invalidation failed unexpectedly; the write is committed, the keys stay stale for one TTL at most", op.label(), e);
             metrics.invalidationGaveUp(op);
         }
     }
@@ -197,7 +197,7 @@ public final class GuildCacheInvalidator {
     }
 
     private void giveUp(InvalidationOp op, List<String> pending, String lastError) {
-        log.error("[guild] {}: 缓存失效重试用尽，放弃 {} 个键（写已提交，这些键最多陈旧一个 TTL）{}: {}", op.label(), pending.size(),
+        log.error("[guild] {}: gave up invalidating {} cache keys; the write is committed, they stay stale for one TTL at most {}: {}", op.label(), pending.size(),
                 pending, lastError);
         metrics.invalidationGaveUp(op);
     }

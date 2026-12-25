@@ -1,0 +1,432 @@
+# 组合型告警的行为用例：表达式里有 and / or / unless / on / offset 的规则，每条至少一个「会响」的用例。
+# 这类规则两边的标签差一个，结果就是空的，既不报错也永远不响；语法检查与 AlertRuleMetricsTest 都看不出来。
+# 只有一个指标比一个数的规则不写：指标名、类型、标签、取值由 AlertRuleMetricsTest 核对。
+#
+# 由 .github/workflows/observability.yml 跑（promtool test rules）；新加了组合型规则没有写用例，那里会报红。
+# 规则在跑之前去掉了 annotations，所以 exp_alerts 只写标签（聚合剩下的标签 + 规则自己的 labels）。
+# 写法：'_x11 1x40' = 前 11 分钟没有这条序列，之后一直是 1；'0x10 1x40' = 前 11 分钟是 0，之后一直是 1。
+rule_files: ['*-alerts.yaml']
+evaluation_interval: 1m
+
+tests:
+  # 带动态标签的计数器第一次出事才出现，increase() 看不到「从无到 1」，靠 unless … offset 那一支补上。
+  # 每条规则两条序列：first 是第一次出现，again 是已经有了再加一。都要马上响；过了窗口都要停。
+  # 出事放在第 131 分钟：比最长的窗口（2 小时）晚，again 才不会被「新序列」那一支顺带算进去。
+  - name: 第一次发生与再次发生都响，过了窗口就停
+    interval: 1m
+    input_series:
+      - {series: 'game_data_ops_claims_total{namespace="first",outcome="timeout"}', values: '_x131 1x240'}
+      - {series: 'game_data_ops_claims_total{namespace="again",outcome="timeout"}', values: '0x130 1x240'}
+      - {series: 'game_data_ops_jobs_total{namespace="first",kind="recall",outcome="interrupted"}', values: '_x131 1x240'}
+      - {series: 'game_data_ops_jobs_total{namespace="again",kind="recall",outcome="interrupted"}', values: '0x130 1x240'}
+      - {series: 'game_data_ops_jobs_total{namespace="first",kind="rollback",outcome="diverged_after_write"}', values: '_x131 1x240'}
+      - {series: 'game_data_ops_jobs_total{namespace="again",kind="rollback",outcome="diverged_after_write"}', values: '0x130 1x240'}
+      - {series: 'game_data_rollback_divergence_check_total{namespace="first",source="guild",result="check_failed"}', values: '_x131 1x240'}
+      - {series: 'game_data_rollback_divergence_check_total{namespace="again",source="guild",result="post_write_failed"}', values: '0x130 1x240'}
+      - {series: 'game_scene_gain_anomalies_total{namespace="first",zone="1",kind="gold"}', values: '_x131 1x240'}
+      - {series: 'game_scene_gain_anomalies_total{namespace="again",zone="1",kind="gold"}', values: '0x130 1x240'}
+      - {series: 'game_login_nppa_report_total{namespace="first",result="rejected"}', values: '_x131 1x240'}
+      - {series: 'game_login_nppa_report_total{namespace="again",result="send_failed"}', values: '0x130 1x240'}
+      - {series: 'game_scene_link_idle_closes_total{namespace="first",zone="1",instance="s-0"}', values: '_x131 1x240'}
+      - {series: 'game_scene_link_idle_closes_total{namespace="again",zone="1",instance="s-0"}', values: '0x130 1x240'}
+      - {series: 'game_inbox_ack_total{namespace="first",domain="scene",result="mismatch"}', values: '_x131 1x240'}
+      - {series: 'game_inbox_ack_total{namespace="again",domain="scene",result="claimed_not_delivered"}', values: '0x130 1x240'}
+      - {series: 'game_inbox_ack_total{namespace="first",domain="scene",result="finalized_settled_unknown"}', values: '_x131 1x240'}
+      - {series: 'game_inbox_ack_total{namespace="again",domain="scene",result="finalized_settled_unknown"}', values: '0x130 1x240'}
+      - {series: 'game_inbox_void_total{namespace="first",path="force"}', values: '_x131 1x240'}
+      - {series: 'game_inbox_void_total{namespace="again",path="force"}', values: '0x130 1x240'}
+      - {series: 'game_inbox_table_over_budget_total{namespace="first",table="player_inbox",kind="rows"}', values: '_x131 1x240'}
+      - {series: 'game_inbox_table_over_budget_total{namespace="again",table="player_inbox",kind="rows"}', values: '0x130 1x240'}
+      - {series: 'game_scene_inbox_events_total{namespace="first",event="replay_mismatch"}', values: '_x131 1x240'}
+      - {series: 'game_scene_inbox_events_total{namespace="again",event="replay_mismatch"}', values: '0x130 1x240'}
+      - {series: 'game_scene_inbox_events_total{namespace="first",event="unknown_type"}', values: '_x131 1x240'}
+      - {series: 'game_scene_inbox_events_total{namespace="again",event="unknown_type"}', values: '0x130 1x240'}
+      - {series: 'game_scene_inbox_events_total{namespace="first",event="ack_anomaly"}', values: '_x131 1x240'}
+      - {series: 'game_scene_inbox_events_total{namespace="again",event="ack_anomaly"}', values: '0x130 1x240'}
+      - {series: 'game_scene_mail_outbox_stuck_total{namespace="first",reason="rejected"}', values: '_x131 1x240'}
+      - {series: 'game_scene_mail_outbox_stuck_total{namespace="again",reason="rejected"}', values: '0x130 1x240'}
+      - {series: 'game_scene_battle_freeze_events_total{namespace="first",event="cap_reached"}', values: '_x131 1x240'}
+      - {series: 'game_scene_battle_freeze_events_total{namespace="again",event="cap_reached"}', values: '0x130 1x240'}
+      - {series: 'game_scene_battle_freeze_events_total{namespace="first",event="item_hold_overdue"}', values: '_x131 1x240'}
+      - {series: 'game_scene_battle_freeze_events_total{namespace="again",event="item_hold_overdue"}', values: '0x130 1x240'}
+      - {series: 'game_scene_battle_freeze_events_total{namespace="first",event="duel_fee_overdue"}', values: '_x131 1x240'}
+      - {series: 'game_scene_battle_freeze_events_total{namespace="again",event="duel_fee_overdue"}', values: '0x130 1x240'}
+    alert_rule_test:
+      - eval_time: 132m
+        alertname: GameDataOpsClaimTimeouts
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: GameDataOpsClaimTimeouts}
+      - eval_time: 132m
+        alertname: GameDataOpsInterrupted
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, kind: recall}
+          - exp_labels: {severity: warning, namespace: again, kind: recall}
+      - {eval_time: 5h, alertname: GameDataOpsInterrupted}
+      - eval_time: 132m
+        alertname: GameDataRollbackDivergedAfterWrite
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: first, kind: rollback}
+          - exp_labels: {severity: critical, namespace: again, kind: rollback}
+      - {eval_time: 5h, alertname: GameDataRollbackDivergedAfterWrite}
+      - eval_time: 132m
+        alertname: GameDataRollbackCheckFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, source: guild, result: check_failed}
+          - exp_labels: {severity: warning, namespace: again, source: guild, result: post_write_failed}
+      - {eval_time: 5h, alertname: GameDataRollbackCheckFailing}
+      - eval_time: 132m
+        alertname: GameGainAnomalyDetected
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, zone: "1"}
+          - exp_labels: {severity: warning, namespace: again, zone: "1"}
+      - {eval_time: 5h, alertname: GameGainAnomalyDetected}
+      - eval_time: 132m
+        alertname: GameNppaReportFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, result: rejected}
+          - exp_labels: {severity: warning, namespace: again, result: send_failed}
+      - {eval_time: 5h, alertname: GameNppaReportFailing}
+      - eval_time: 132m
+        alertname: GameSceneLinkIdleCloses
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, zone: "1", instance: s-0}
+          - exp_labels: {severity: warning, namespace: again, zone: "1", instance: s-0}
+      - {eval_time: 5h, alertname: GameSceneLinkIdleCloses}
+      - eval_time: 132m
+        alertname: PlayerInboxAckAnomaly
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: first, result: mismatch}
+          - exp_labels: {severity: critical, namespace: again, result: claimed_not_delivered}
+      - {eval_time: 5h, alertname: PlayerInboxAckAnomaly}
+      - eval_time: 132m
+        alertname: PlayerInboxSettledUnknown
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: PlayerInboxSettledUnknown}
+      - eval_time: 132m
+        alertname: PlayerInboxForceVoided
+        exp_alerts:
+          - exp_labels: {severity: info, namespace: first}
+          - exp_labels: {severity: info, namespace: again}
+      - {eval_time: 5h, alertname: PlayerInboxForceVoided}
+      - eval_time: 132m
+        alertname: PlayerInboxTableOverBudget
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, table: player_inbox, kind: rows}
+          - exp_labels: {severity: warning, namespace: again, table: player_inbox, kind: rows}
+      - {eval_time: 5h, alertname: PlayerInboxTableOverBudget}
+      - eval_time: 132m
+        alertname: ScenePlayerInboxReplayMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: first}
+          - exp_labels: {severity: critical, namespace: again}
+      - {eval_time: 5h, alertname: ScenePlayerInboxReplayMismatch}
+      - eval_time: 132m
+        alertname: ScenePlayerInboxUnknownType
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: ScenePlayerInboxUnknownType}
+      - eval_time: 132m
+        alertname: ScenePlayerInboxAckAnomaly
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: ScenePlayerInboxAckAnomaly}
+      - eval_time: 132m
+        alertname: SceneMailOutboxStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first, reason: rejected}
+          - exp_labels: {severity: warning, namespace: again, reason: rejected}
+      - {eval_time: 5h, alertname: SceneMailOutboxStuck}
+      - eval_time: 132m
+        alertname: SceneBattleFreezeHoldCapReached
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: SceneBattleFreezeHoldCapReached}
+      - eval_time: 132m
+        alertname: SceneBattleItemHoldOverdue
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: SceneBattleItemHoldOverdue}
+      - eval_time: 132m
+        alertname: SceneJianghuDuelFeeOverdue
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: first}
+          - exp_labels: {severity: warning, namespace: again}
+      - {eval_time: 5h, alertname: SceneJianghuDuelFeeOverdue}
+
+  - name: 两个来源任一个出事都响
+    interval: 1m
+    input_series:
+      - {series: 'game_player_store_audit_outbox_bad_rows_total{namespace="game",instance="data-0"}', values: '0x10 1x20'}
+      - {series: 'game_scene_audit_outbox_dropped_total{namespace="game",instance="s-0",reason="no_id"}', values: '0x10 1x20'}
+      - {series: 'game_match_terminal_original_mismatch_total{namespace="a"}', values: '0x10 1x20'}
+      - {series: 'game_match_terminal_aborts_total{namespace="b",cause="rejected_original"}', values: '0x10 1x20'}
+    alert_rule_test:
+      - {eval_time: 10m, alertname: AuditOutboxBadRowOrSceneDrop}
+      - eval_time: 12m
+        alertname: AuditOutboxBadRowOrSceneDrop
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: game, instance: data-0}
+          - exp_labels: {severity: critical, namespace: game, instance: s-0, reason: no_id}
+      - {eval_time: 10m, alertname: MatchTerminalOriginalMismatch}
+      - eval_time: 12m
+        alertname: MatchTerminalOriginalMismatch
+        exp_alerts:
+          - exp_labels: {severity: warning, service: game-match, namespace: a}
+          - exp_labels: {severity: warning, service: game-match, namespace: b}
+
+  - name: 审计消费停住、清理落后、读数停更
+    interval: 1m
+    input_series:
+      # stuck：有消费者在跑，但 20 分钟没提交过；down：根本没有消费者（另有规则报），不重复响
+      - {series: 'game_kafka_group_commit_stall_seconds{namespace="stuck",consumer="transaction_log",instance="data-0"}', values: '0+60x90'}
+      - {series: 'game_data_kafka_consumer_up{namespace="stuck",consumer="transaction_log",instance="data-0"}', values: '0x90'}
+      - {series: 'game_data_kafka_consumer_up{namespace="stuck",consumer="transaction_log",instance="data-1"}', values: '1x90'}
+      - {series: 'game_kafka_group_commit_stall_seconds{namespace="down",consumer="transaction_log",instance="data-0"}', values: '0+60x90'}
+      - {series: 'game_data_kafka_consumer_up{namespace="down",consumer="transaction_log",instance="data-0"}', values: '0x90'}
+      # 保留 1 天。用例里的 time() 从 0 开始，所以「两天多以前清过」写成负数
+      - {series: 'game_data_retention_purged_until_unixtime{namespace="behind",table="transaction_log"}', values: '-200000x90'}
+      - {series: 'game_data_retention_keep_seconds{namespace="behind",table="transaction_log"}', values: '86400x90'}
+      - {series: 'game_data_retention_purged_until_unixtime{namespace="fine",table="transaction_log"}', values: '-90000+60x90'}
+      - {series: 'game_data_retention_keep_seconds{namespace="fine",table="transaction_log"}', values: '86400x90'}
+      # 两个副本，只有当选的那个在算：取最新的，不能因为另一个一直是 0 就响
+      - {series: 'game_gauge_refresh_last_success_epoch_seconds{namespace="fine",reading="mail.assetop_pending_age",instance="mail-0"}', values: '0+60x90'}
+      - {series: 'game_gauge_refresh_last_success_epoch_seconds{namespace="fine",reading="mail.assetop_pending_age",instance="mail-1"}', values: '0x90'}
+      - {series: 'game_gauge_refresh_max_age_seconds{namespace="fine",reading="mail.assetop_pending_age",instance="mail-0"}', values: '300x90'}
+      - {series: 'game_gauge_refresh_last_success_epoch_seconds{namespace="stale",reading="mail.assetop_pending_age",instance="mail-0"}', values: '0x90'}
+      - {series: 'game_gauge_refresh_max_age_seconds{namespace="stale",reading="mail.assetop_pending_age",instance="mail-0"}', values: '300x90'}
+    alert_rule_test:
+      - {eval_time: 14m, alertname: DataAuditConsumerStalled}
+      - eval_time: 21m
+        alertname: DataAuditConsumerStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: stuck, consumer: transaction_log}
+      - eval_time: 61m
+        alertname: DataAuditRetentionBehind
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: behind, table: transaction_log}
+      - {eval_time: 5m, alertname: GameGaugeReadingStale}
+      - eval_time: 25m
+        alertname: GameGaugeReadingStale
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: stale, reading: mail.assetop_pending_age}
+
+  - name: 审计消费组看不见了：只有失败没有成功才算
+    interval: 1m
+    input_series:
+      - {series: 'game_kafka_group_probe_attempts_total{namespace="blind",consumer="transaction_log",instance="data-0",outcome="ok"}', values: '5x30'}
+      - {series: 'game_kafka_group_probe_attempts_total{namespace="blind",consumer="transaction_log",instance="data-0",outcome="error"}', values: '0+1x30'}
+      - {series: 'game_kafka_group_probe_attempts_total{namespace="flaky",consumer="transaction_log",instance="data-0",outcome="ok"}', values: '0+1x30'}
+      - {series: 'game_kafka_group_probe_attempts_total{namespace="flaky",consumer="transaction_log",instance="data-0",outcome="error"}', values: '0+1x30'}
+      # 没轮到它去问：成功和失败都不涨
+      - {series: 'game_kafka_group_probe_attempts_total{namespace="idle",consumer="transaction_log",instance="data-1",outcome="ok"}', values: '0x30'}
+      - {series: 'game_kafka_group_probe_attempts_total{namespace="idle",consumer="transaction_log",instance="data-1",outcome="error"}', values: '0x30'}
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: KafkaConsumerGroupProbeBlind
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: blind, consumer: transaction_log, instance: data-0}
+
+  - name: 入口：没有区能建角、有 gate 没有 scene、job 标签与进程名对不上
+    interval: 1m
+    input_series:
+      - {series: 'game_gateway_zones_open{namespace="full",instance="gw-0"}', values: '3x20'}
+      - {series: 'game_gateway_zones_accepting_new_players{namespace="full",instance="gw-0"}', values: '0x20'}
+      - {series: 'game_gateway_zones_open{namespace="fine",instance="gw-0"}', values: '3x20'}
+      - {series: 'game_gateway_zones_accepting_new_players{namespace="fine",instance="gw-0"}', values: '1x20'}
+      # 全部区在维护：没有开放的区，不算「建不了角」
+      - {series: 'game_gateway_zones_open{namespace="maintenance",instance="gw-0"}', values: '0x20'}
+      - {series: 'game_gateway_zones_accepting_new_players{namespace="maintenance",instance="gw-0"}', values: '0x20'}
+      # 一区的 scene 全抓不到，二区连抓取目标都没有，三区正常；另一套部署的同号区不能把它们盖住
+      - {series: 'up{job="game-gate",namespace="game",zone="1",instance="g-0"}', values: '1x20'}
+      - {series: 'up{job="game-scene",namespace="game",zone="1",instance="s-0"}', values: '0x20'}
+      - {series: 'up{job="game-gate",namespace="game",zone="2",instance="g-0"}', values: '1x20'}
+      - {series: 'up{job="game-gate",namespace="game",zone="3",instance="g-0"}', values: '1x20'}
+      - {series: 'up{job="game-scene",namespace="game",zone="3",instance="s-0"}', values: '1x20'}
+      - {series: 'up{job="game-scene",namespace="staging",zone="1",instance="s-0"}', values: '1x20'}
+      - {series: 'process_start_time_seconds{job="game-mail",application="game-mail",namespace="game",instance="m-0"}', values: '1x20'}
+      - {series: 'process_start_time_seconds{job="game-mall",application="game-mail",namespace="game",instance="m-1"}', values: '1x20'}
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: GameNoZoneAcceptsNewCharacters
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: full}
+      - {eval_time: 1m, alertname: GameZoneGateWithoutScene}
+      - eval_time: 3m
+        alertname: GameZoneGateWithoutScene
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: game, zone: "1"}
+          - exp_labels: {severity: critical, namespace: game, zone: "2"}
+      - eval_time: 3m
+        alertname: GameScrapeLabelMismatch
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: game, job: game-mall, application: game-mail}
+
+  - name: 写库的定时任务：从来没成功过与很久没成功都响
+    interval: 1m
+    input_series:
+      - {series: 'kube_cronjob_created{namespace="new",cronjob="game-sql-pod-reaper"}', values: '0x40'}
+      - {series: 'kube_cronjob_created{namespace="stopped",cronjob="game-sql-pod-reaper"}', values: '0x40'}
+      - {series: 'kube_cronjob_status_last_successful_time{namespace="stopped",cronjob="game-sql-pod-reaper"}', values: '0+60x10 600x30'}
+      - {series: 'kube_cronjob_created{namespace="fine",cronjob="game-sql-pod-reaper"}', values: '0x40'}
+      - {series: 'kube_cronjob_status_last_successful_time{namespace="fine",cronjob="game-sql-pod-reaper"}', values: '0+60x40'}
+    alert_rule_test:
+      - {eval_time: 15m, alertname: GameSqlCronJobFailing}
+      - eval_time: 16m
+        alertname: GameSqlCronJobFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: new, cronjob: game-sql-pod-reaper}
+      - eval_time: 26m
+        alertname: GameSqlCronJobFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: new, cronjob: game-sql-pod-reaper}
+          - exp_labels: {severity: critical, namespace: stopped, cronjob: game-sql-pod-reaper}
+
+  - name: 等连接：等得久而且一直在等才算，偶尔一次不算
+    interval: 1m
+    input_series:
+      # busy：每秒 2 次，每次等 0.2 秒；rare：每分钟 6 次，每次等 1 秒；fast：每秒 2 次，每次 1 毫秒
+      - {series: 'game_sql_pool_wait_seconds_count{namespace="game",job="game-guild",pool="busy",instance="g-0"}', values: '0+120x30'}
+      - {series: 'game_sql_pool_wait_seconds_sum{namespace="game",job="game-guild",pool="busy",instance="g-0"}', values: '0+24x30'}
+      - {series: 'game_sql_pool_wait_seconds_count{namespace="game",job="game-guild",pool="rare",instance="g-0"}', values: '0+6x30'}
+      - {series: 'game_sql_pool_wait_seconds_sum{namespace="game",job="game-guild",pool="rare",instance="g-0"}', values: '0+6x30'}
+      - {series: 'game_sql_pool_wait_seconds_count{namespace="game",job="game-guild",pool="fast",instance="g-0"}', values: '0+120x30'}
+      - {series: 'game_sql_pool_wait_seconds_sum{namespace="game",job="game-guild",pool="fast",instance="g-0"}', values: '0+0.12x30'}
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GameSqlPoolSlowAcquire
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: game, job: game-guild, pool: busy}
+
+  - name: 收件箱只进不出
+    interval: 1m
+    input_series:
+      # 窗口是 6 小时，投递放在第 371 分钟。stuck：第一次投递，从来没有取过；again：以前投递过也取过，又投递了却没人取；
+      # fine：第一次投递，也取了；used：一直有投递有取；quiet：很久以前投递过，最近没有新的
+      - {series: 'game_inbox_enqueue_total{namespace="stuck",type="mail",result="created"}', values: '_x371 1x60'}
+      - {series: 'game_inbox_enqueue_total{namespace="again",type="mail",result="created"}', values: '5x370 6x60'}
+      - {series: 'game_inbox_fetch_total{namespace="again",domain="scene",fence="match"}', values: '5x431'}
+      - {series: 'game_inbox_enqueue_total{namespace="fine",type="mail",result="created"}', values: '_x371 1x60'}
+      - {series: 'game_inbox_fetch_total{namespace="fine",domain="scene",fence="first"}', values: '_x372 1x59'}
+      - {series: 'game_inbox_enqueue_total{namespace="used",type="mail",result="created"}', values: '5x370 6x60'}
+      - {series: 'game_inbox_fetch_total{namespace="used",domain="scene",fence="advance"}', values: '5x371 6x59'}
+      - {series: 'game_inbox_enqueue_total{namespace="quiet",type="mail",result="created"}', values: '5x431'}
+    alert_rule_test:
+      - {eval_time: 400m, alertname: PlayerInboxEnqueuedButNeverFetched}
+      - eval_time: 402m
+        alertname: PlayerInboxEnqueuedButNeverFetched
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: stuck}
+          - exp_labels: {severity: warning, namespace: again}
+
+  - name: 金丝雀比稳定版差才响
+    interval: 1m
+    input_series:
+      # bad：金丝雀 20% 失败，稳定版从没失败过；same：两边都是 5%（后端本身有问题，不怪新版本）；few：全失败，但一分钟才一次，看不出什么
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="bad",release_track="canary",result="ok",instance="g-1"}', values: '0+80x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="bad",release_track="canary",result="error",instance="g-1"}', values: '0+20x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="bad",release_track="stable",result="ok",instance="g-0"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="bad",release_track="stable",result="error",instance="g-0"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="same",release_track="canary",result="ok",instance="g-1"}', values: '0+95x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="same",release_track="canary",result="error",instance="g-1"}', values: '0+5x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="same",release_track="stable",result="ok",instance="g-0"}', values: '0+950x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="same",release_track="stable",result="error",instance="g-0"}', values: '0+50x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="few",release_track="canary",result="error",instance="g-1"}', values: '0+1x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="few",release_track="stable",result="ok",instance="g-0"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="few",release_track="stable",result="error",instance="g-0"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="tiny",release_track="canary",result="ok",instance="g-1"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_count{namespace="slow",release_track="canary",result="ok",instance="g-1"}', values: '0+100x40'}
+      # bad：稳定版都在 50 毫秒内，金丝雀都在 250～500 毫秒；same：两边都在 250～500 毫秒；few：同 bad，但流量太小；tiny：慢了一倍多，只差一两毫秒；
+      # slow：稳定版 375 毫秒，金丝雀 497 毫秒，没到 1.5 倍
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="stable",le="0.05"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="stable",le="0.25"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="stable",le="0.5"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="stable",le="+Inf"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="canary",le="0.05"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="canary",le="0.25"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="canary",le="0.5"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="bad",release_track="canary",le="+Inf"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="same",release_track="stable",le="0.25"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="same",release_track="stable",le="0.5"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="same",release_track="stable",le="+Inf"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="same",release_track="canary",le="0.25"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="same",release_track="canary",le="0.5"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="same",release_track="canary",le="+Inf"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="few",release_track="stable",le="0.05"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="few",release_track="stable",le="0.5"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="few",release_track="stable",le="+Inf"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="few",release_track="canary",le="0.05"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="few",release_track="canary",le="0.5"}', values: '0+1x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="few",release_track="canary",le="+Inf"}', values: '0+1x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="tiny",release_track="stable",le="0.001"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="tiny",release_track="stable",le="0.0025"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="tiny",release_track="stable",le="+Inf"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="tiny",release_track="canary",le="0.001"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="tiny",release_track="canary",le="0.0025"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="tiny",release_track="canary",le="+Inf"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="slow",release_track="stable",le="0.25"}', values: '0+980x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="slow",release_track="stable",le="0.5"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="slow",release_track="stable",le="+Inf"}', values: '0+1000x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="slow",release_track="canary",le="0.25"}', values: '0x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="slow",release_track="canary",le="0.5"}', values: '0+100x40'}
+      - {series: 'game_gate_backend_calls_seconds_bucket{namespace="slow",release_track="canary",le="+Inf"}', values: '0+100x40'}
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ReleaseTrackCanaryForwardErrorsHigh
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: bad}
+      - eval_time: 25m
+        alertname: ReleaseTrackCanaryForwardLatencyHigh
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: bad}
+
+  - name: 场景归属：一多半场景被收走，或持有者身份挂起时还带着场景
+    interval: 1m
+    input_series:
+      # wiped：20 个里收走 15 个；drain：40 个里收走 12 个，正常缩容；small：4 个里收走 3 个，数量太少不判
+      - {series: 'game_scene_channel_plan_applies_total{namespace="wiped",result="orphan_drained",instance="s-0"}', values: '0x10 15x20'}
+      - {series: 'game_scene_channels{namespace="wiped",state="active",instance="s-0"}', values: '20x10 5x20'}
+      - {series: 'game_scene_channel_plan_applies_total{namespace="drain",result="orphan_drained",instance="s-0"}', values: '0x10 12x20'}
+      - {series: 'game_scene_channels{namespace="drain",state="active",instance="s-0"}', values: '40x10 28x20'}
+      - {series: 'game_scene_channel_plan_applies_total{namespace="small",result="orphan_drained",instance="s-0"}', values: '0x10 3x20'}
+      - {series: 'game_scene_channels{namespace="small",state="active",instance="s-0"}', values: '4x10 1x20'}
+      # 节点身份：0 有效，1 挂起。挂起但手上没有场景的不用管
+      - {series: 'game_scene_node_identity{namespace="id",instance="s-0"}', values: '1x30'}
+      - {series: 'game_scene_channels{namespace="id",state="active",instance="s-0"}', values: '3x30'}
+      - {series: 'game_scene_node_identity{namespace="id",instance="s-1"}', values: '1x30'}
+      - {series: 'game_scene_channels{namespace="id",state="active",instance="s-1"}', values: '0x30'}
+      - {series: 'game_scene_node_identity{namespace="id",instance="s-2"}', values: '0x30'}
+      - {series: 'game_scene_channels{namespace="id",state="active",instance="s-2"}', values: '3x30'}
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SceneOwnershipMajorityReleased
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: wiped}
+      - eval_time: 3m
+        alertname: SceneOwnershipOwnHolderUnknown
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: id, instance: s-0}
+
+  - name: 日志推不进 Loki 要持续十分钟才响，被拒收的马上响
+    interval: 1m
+    input_series:
+      - {series: 'loki_write_batch_retries_total{namespace="observability",instance="log-collector-a"}', values: '0x5 1+1x40'}
+      - {series: 'loki_write_dropped_entries_total{namespace="observability",instance="log-collector-a",reason="ingester_error"}', values: '0x5 3x40'}
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GameLogsNotDelivered}
+      - eval_time: 20m
+        alertname: GameLogsNotDelivered
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: observability}
+      - {eval_time: 5m, alertname: GameLogsDropped}
+      - eval_time: 7m
+        alertname: GameLogsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: observability, reason: ingester_error}

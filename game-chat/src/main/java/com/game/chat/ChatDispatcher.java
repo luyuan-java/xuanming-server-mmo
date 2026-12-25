@@ -70,7 +70,7 @@ public final class ChatDispatcher {
         int id = registry.requireId(SERVICE, method);
         MessageMethod contract = registry.byId(id).orElseThrow();
         if (contract.requestPrototype().getClass() != requestType) {
-            throw new IllegalStateException("处理器类型与契约不符: " + contract.key());
+            throw new IllegalStateException("handler type does not match the contract: " + contract.key());
         }
         return id;
     }
@@ -113,19 +113,19 @@ public final class ChatDispatcher {
             if (messageId == retractWorldId || messageId == publishSystemNoticeId) {
                 String method = messageId == retractWorldId ? RETRACT_WORLD : PUBLISH_SYSTEM_NOTICE;
                 // SERVER_ONLY 方法：纵深防御，客户端入口一律回信封 1003
-                log.warn("[chat] 拒绝客户端上行 SERVER_ONLY 方法 {} gate={} session={} player={}",
+                log.warn("[chat] Client call to server-only method {} rejected, gate={} session={} player={}",
                         method, call.getSession().getGateNodeId(), call.getSession().getSessionId(), call.getSession().getPlayerId());
                 metrics.requestCompleted(sample, method, RequestResult.UNSUPPORTED);
                 return CompletableFuture.completedFuture(envelope(CommonErrorTip.common_error.kServiceUnavailable_VALUE));
             }
         } catch (InvalidProtocolBufferException e) {
-            log.warn("[chat] 请求体解析失败 message_id={} gate={} session={}: {}", messageId, call.getSession().getGateNodeId(),
+            log.warn("[chat] Request body cannot be parsed, message_id={} gate={} session={}: {}", messageId, call.getSession().getGateNodeId(),
                     call.getSession().getSessionId(), e.getMessage());
             metrics.requestCompleted(sample, methodName(messageId), RequestResult.BAD_REQUEST);
             return CompletableFuture.completedFuture(envelope(CommonErrorTip.common_error.kServiceUnavailable_VALUE));
         }
         Optional<MessageMethod> known = registry.byId(messageId);
-        log.warn("[chat] 不处理的消息号 message_id={} 方法={}", messageId, known.map(MessageMethod::key).orElse("<未知>"));
+        log.warn("[chat] Message not handled here, message_id={} method={}", messageId, known.map(MessageMethod::key).orElse("<unknown>"));
         metrics.requestCompleted(sample, ChatMetrics.UNROUTED, RequestResult.UNSUPPORTED);
         return CompletableFuture.completedFuture(envelope(known.isPresent()
                 ? CommonErrorTip.common_error.kFeatureUnavailable_VALUE
@@ -144,7 +144,7 @@ public final class ChatDispatcher {
     private ClientReply finish(Timer.Sample sample, String method, Message response, Throwable error) {
         if (error != null) {
             // 服务层把每个依赖故障都定性成 in-band 1003；走到这里是程序错误
-            log.error("[chat] {} 处理失败", method, error);
+            log.error("[chat] {} failed", method, error);
             metrics.requestCompleted(sample, method, RequestResult.INTERNAL_ERROR);
             return envelope(CommonErrorTip.common_error.kServiceUnavailable_VALUE);
         }

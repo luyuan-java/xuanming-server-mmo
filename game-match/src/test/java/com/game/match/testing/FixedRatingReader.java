@@ -48,4 +48,9 @@ public final class FixedRatingReader implements RatingReader {
         }
         return out;
     }
+
+    @Override
+    public Map<Long, Long> loadAllCenti(int mode, Collection<Long> playerIds) {
+        return loadAllCentiOrDefault(playerIds);
+    }
 }

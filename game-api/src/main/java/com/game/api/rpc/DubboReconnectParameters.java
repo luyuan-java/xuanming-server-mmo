@@ -1,5 +1,7 @@
 package com.game.api.rpc;
 
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.dubbo.remoting.Constants;
 
 /**
@@ -14,12 +16,14 @@ public final class DubboReconnectParameters {
     public static final String HEARTBEAT_MS = "5000";
     public static final String LEAST_RECONNECT_MS = "5000";
 
-    /** 直接用于 {@code @DubboReference(parameters = {Constants.HEARTBEAT_KEY, DubboReconnectParameters.HEARTBEAT_MS, ...})}。 */
-    public static final String[] PARAMETERS = {
-            Constants.HEARTBEAT_KEY, HEARTBEAT_MS,
-            Constants.LEAST_RECONNECT_DURATION_KEY, LEAST_RECONNECT_MS
-    };
-
     private DubboReconnectParameters() {
+    }
+
+    /** 编程式 {@code ReferenceConfig.setParameters} 用；每次给一份新的可变 Map（Dubbo 刷新配置时可能往里写）。注解式引用直接写上面两个常量。 */
+    public static Map<String, String> asMap() {
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put(Constants.HEARTBEAT_KEY, HEARTBEAT_MS);
+        parameters.put(Constants.LEAST_RECONNECT_DURATION_KEY, LEAST_RECONNECT_MS);
+        return parameters;
     }
 }

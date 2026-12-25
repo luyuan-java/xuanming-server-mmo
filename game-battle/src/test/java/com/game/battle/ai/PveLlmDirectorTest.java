@@ -119,6 +119,42 @@ class PveLlmDirectorTest {
     }
 
     @Test
+    void 整数字段四舍五入并夹进int_不是数字的忽略() {
+        var parsed = PveLlmDirector.parseOpenAiDirectorResponse(okOpenAi("""
+                {"ttl_rounds":1.6,"weight_patch":{"focus_threat":-1200.5,"focus_low_hp":99999999999,"skill_bias":"12"}}
+                """).body(), 3, 2).orElseThrow();
+        assertThat(parsed.ttlRounds()).isEqualTo(2);
+        assertThat(parsed.focusThreatDelta()).isEqualTo(-1201);
+        assertThat(parsed.focusLowHpDelta()).isEqualTo(DungeonMonsterAi.MAX_DIRECTOR_WEIGHT_DELTA);
+        assertThat(parsed.skillBiasDelta()).isZero();
+    }
+
+    @Test
+    void 响应体超过上限按传输失败收场() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            // 长度传 0 = 分块发送，对端不带 Content-Length
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(new byte[PveLlmDirector.MAX_RESPONSE_BYTES + 1]);
+            } catch (java.io.IOException expected) {
+                // 客户端超限即断开，写到一半失败是预期
+            }
+        });
+        server.start();
+        try {
+            var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/chat/completions");
+            var result = new PveLlmDirector.JdkHttpSlowBrainTransport(java.time.Duration.ofSeconds(2))
+                    .sendAsync(new PveLlmDirector.HttpRequestSpec(uri, "", "{}", java.time.Duration.ofSeconds(5)))
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(result.transportOk()).isFalse();
+            assertThat(result.timedOut()).isFalse();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void 异步建议新鲜生效且过期战场记为Stale不触发熔断() {
         ManualBattleScheduler scheduler = new ManualBattleScheduler(1_000_000L);
         FakeTransport transport = new FakeTransport();

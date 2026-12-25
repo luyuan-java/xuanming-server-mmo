@@ -66,4 +66,21 @@ class SystemWorldNoticeTest {
                 .setStreakCount(2)
                 .build())).isNull();
     }
+
+    @Test
+    void 播报号与展示名不合格就拒绝整条_不截断也不顶替_人数超过5拒绝() {
+        PublishSystemWorldNoticeRequest good = PublishSystemWorldNoticeRequest.newBuilder().setNoticeId(" " + "n".repeat(64) + " ")
+                .setTemplateId(SystemWorldNoticeTemplate.SYSTEM_WORLD_NOTICE_JIANGHU_DUEL_WIN_GOLD)
+                .setActorAName("清".repeat(21)).setActorBName("墨渊").setTotalRounds(-1).setTeamSize(5).build();
+        assertThat(SystemWorldNoticeTemplates.render(good)).isEqualTo(ServerTextIds.encode(
+                ServerTextIds.SERVER_NOTICE_JIANGHU_DUEL_WIN_GOLD, "清".repeat(21), "4294967295", "墨渊"));
+        for (PublishSystemWorldNoticeRequest bad : java.util.List.of(
+                good.toBuilder().setNoticeId("n".repeat(65)).build(),
+                good.toBuilder().setActorAName("清".repeat(22)).build(),
+                good.toBuilder().setActorBName(" \u200B\n ").build(),
+                good.toBuilder().setTeamSize(6).build(),
+                good.toBuilder().setTeamSize(-1).build())) {
+            assertThat(SystemWorldNoticeTemplates.render(bad)).isNull();
+        }
+    }
 }

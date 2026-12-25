@@ -28,7 +28,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 角色交易的唯一SQL写面。账号归属仍在player，玩法字节、名字和home zone不复制。
- * 锁序为SQL路由meta→zone围栏→player→原UTF-8字节序账号→listing→tx→最终存盘；事务内禁止调用网络、Redis或场景线程。
+ * 锁序为SQL路由meta→player→原UTF-8字节序账号→listing→tx→最终存盘；事务内禁止调用网络、Redis或场景线程。
  * 请求提交结果不明时只以原listing/tx重放；取消和过户收据永久保留，无TTL解锁。
  */
 public final class PlayerTradeStore {
@@ -147,7 +147,7 @@ public final class PlayerTradeStore {
             Owner owner = owner(request.playerId());
             if (!request.sellerAccount().equals(owner.account()) || request.ownerRevision() != owner.revision()
                     || owner.listing() != 0) throw fail(Code.CONFLICT, "角色归属或交易锁已变化");
-            if (RolePendingFence.blocked(sql,request.playerId()))
+            if (RolePendingFence.blockedForTransfer(sql,request.playerId()))
                 throw fail(Code.NOT_READY,"角色仍有历练ACTIVE、待发奖、未终局帮会/邮件资产或匹配在途");
             if (eligibility == null) throw fail(Code.NOT_READY, "角色出售资格提交验证尚未装配");
             eligibility.check(sql, request);
@@ -238,14 +238,15 @@ public final class PlayerTradeStore {
             if (deletionStates.getOrDefault(request.buyerAccount(), 0) != 0) {
                 throw fail(Code.CONFLICT, "买家账号已进入注销流程，禁止角色过户");
             }
-            if (listing.receipt().status() != Status.FROZEN || listing.cancelling()) throw fail(Code.NOT_READY, "角色尚未完成冻结或正在撤单");
+            if (listing.receipt().status() == Status.FREEZING && !listing.cancelling()) throw fail(Code.NOT_READY, "角色尚未完成冻结");
+            // 撤了冻结的单子再也过不了户：回冲突，让调用方退款，而不是一直等下去
+            if (listing.receipt().status() != Status.FROZEN || listing.cancelling()) throw fail(Code.CONFLICT, "角色冻结已撤单或已被别的过户用掉");
             Owner owner = bound(listing.receipt());
             if (!owner.released() || !verifiedDrain(sql, listing.receipt())) throw fail(Code.NOT_READY, "原写者尚未完成最终释放或排空证明已损坏");
             var blocking = sql.queryForList("SELECT owner_epoch FROM player_final_save WHERE player_id=? AND "
                     + PlayerMapper.BLOCKING_FINAL_STATUS + " ORDER BY owner_epoch LIMIT 1 FOR UPDATE", request.playerId());
             if (!blocking.isEmpty()) throw fail(Code.NOT_READY, "仍有未完成最终写回");
-            Long count = sql.queryForObject("SELECT COUNT(*) FROM player WHERE account=?", Long.class, request.buyerAccount());
-            if (count == null || count >= maxPlayers) throw fail(Code.FULL, "买家账号角色已满");
+            if (roleSlotFull(request.buyerAccount())) throw fail(Code.FULL, "买家账号角色已满");
             if (owner.revision() == Long.MAX_VALUE) throw fail(Code.CONFLICT, "账号归属修订已耗尽");
             long next = owner.revision() + 1;
             if (sql.update("UPDATE player SET account=?,owner_revision=?,trade_listing_id=0,updated_at=? WHERE player_id=?"
@@ -255,6 +256,13 @@ public final class PlayerTradeStore {
             sql.update("UPDATE player_trade_transfer SET status='APPLIED',new_revision=? WHERE tx_id=?", next, request.txId());
             return transferRow(request.txId()).receipt();
         });
+    }
+
+    /** 账号的角色名额满了没有。单独调用时不加锁、不算数，只供付款前和交付前先挡一下；过户时已锁住账号行，那一次才算数。 */
+    public boolean roleSlotFull(String buyerAccount) {
+        account(buyerAccount);
+        Long count = sql.queryForObject("SELECT COUNT(*) FROM player WHERE account=?", Long.class, buyerAccount);
+        return count == null || count >= maxPlayers;
     }
 
     private Owner bound(FreezeReceipt receipt) {
@@ -275,7 +283,7 @@ public final class PlayerTradeStore {
     private void routeLock(long player){
         var connection=org.springframework.jdbc.datasource.DataSourceUtils.getConnection(source);
         try{com.game.common.player.PlayerRouteAuthority.lock(connection,List.of(player),5);}
-        catch(SQLException failure){throw new Failure(Code.NOT_READY,"SQL归属区维护围栏尚未开放");}
+        catch(SQLException failure){throw new Failure(Code.NOT_READY,"全局写闸已关或归属区损坏");}
         finally{org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(connection,source);}
     }
     private static long revision(String value) {
@@ -434,7 +442,7 @@ public final class PlayerTradeStore {
                     request.playerId(), task.ownerEpoch());
             if (finalRows.size() != 1 || !task.sourceInstance().equals(finalRows.getFirst().get("source_instance"))
                     || !List.of("PENDING", "APPLIED").contains(finalRows.getFirst().get("status"))
-                    || snapshot(listing.receipt(), finalRows.getFirst()) == null)
+                    || snapshot(sql, listing.receipt(), finalRows.getFirst()) == null)
                 throw fail(Code.NOT_READY, "原场景尚未登记可恢复的完整最终快照");
             insertDrain(listing.receipt(), "SCENE_ACK", task.sourceInstance(), (byte[]) finalRows.getFirst().get("payload_digest"));
             if (listing.cancelling() && verifiedDrain(sql, listing.receipt())) unlock(listing.receipt());
@@ -495,29 +503,32 @@ public final class PlayerTradeStore {
 
     /** 重算原摘要并核player_state实际字节，不拿状态标记或接管ACCEPTED冒充最终完成。 */
     private static boolean applied(JdbcTemplate sql, FreezeReceipt receipt, java.util.Map<String, Object> row) {
-        PlayerRow snapshot = snapshot(receipt, row);
+        PlayerRow snapshot = snapshot(sql, receipt, row);
         if (snapshot == null || !"APPLIED".equals(row.get("status"))) return false;
-        byte[] data = (byte[]) row.get("data");
         long config = Integer.toUnsignedLong(snapshot.getSceneConfigId());
         var players = sql.queryForList("SELECT level,scene_config_id,pos_x,pos_y,pos_z,appearance_id,afk_pass_expires_at,afk_pass_last_req_id FROM player WHERE player_id=?", receipt.playerId());
         if (players.size() != 1) return false;
         var player = players.getFirst();
-        if (((Number) player.get("level")).longValue() != snapshot.getLevel()
-                || ((Number) player.get("scene_config_id")).longValue() != config
-                || Double.doubleToRawLongBits(((Number) player.get("pos_x")).doubleValue()) != Double.doubleToRawLongBits(snapshot.getPosX())
-                || Double.doubleToRawLongBits(((Number) player.get("pos_y")).doubleValue()) != Double.doubleToRawLongBits(snapshot.getPosY())
-                || Double.doubleToRawLongBits(((Number) player.get("pos_z")).doubleValue()) != Double.doubleToRawLongBits(snapshot.getPosZ())
-                || (!snapshot.getAppearanceId().isEmpty() && !snapshot.getAppearanceId().equals(player.get("appearance_id")))
-                || (snapshot.getAfkPassExpiresAt() != null && (!(player.get("afk_pass_expires_at") instanceof Number exp) || exp.longValue() != snapshot.getAfkPassExpiresAt()))
-                || (snapshot.getAfkPassLastReqId() != null && (!(player.get("afk_pass_last_req_id") instanceof Number req) || req.longValue() != snapshot.getAfkPassLastReqId()))) return false;
-        var saved = sql.queryForList("SELECT data,saved_epoch FROM player_state WHERE player_id=?", receipt.playerId());
-        return saved.size() == 1 && ((Number) saved.getFirst().get("saved_epoch")).longValue() == receipt.ownerEpoch()
-                && saved.getFirst().get("data") instanceof byte[] actual && Arrays.equals(data, actual);
+        return ((Number) player.get("level")).longValue() == snapshot.getLevel()
+                && ((Number) player.get("scene_config_id")).longValue() == config
+                && Double.doubleToRawLongBits(((Number) player.get("pos_x")).doubleValue()) == Double.doubleToRawLongBits(snapshot.getPosX())
+                && Double.doubleToRawLongBits(((Number) player.get("pos_y")).doubleValue()) == Double.doubleToRawLongBits(snapshot.getPosY())
+                && Double.doubleToRawLongBits(((Number) player.get("pos_z")).doubleValue()) == Double.doubleToRawLongBits(snapshot.getPosZ())
+                && (snapshot.getAppearanceId().isEmpty() || snapshot.getAppearanceId().equals(player.get("appearance_id")))
+                && (snapshot.getAfkPassExpiresAt() == null || player.get("afk_pass_expires_at") instanceof Number exp && exp.longValue() == snapshot.getAfkPassExpiresAt())
+                && (snapshot.getAfkPassLastReqId() == null || player.get("afk_pass_last_req_id") instanceof Number req && req.longValue() == snapshot.getAfkPassLastReqId());
     }
-    private static PlayerRow snapshot(FreezeReceipt receipt, java.util.Map<String, Object> row) {
+    /** 最终存档的字节：待应用时在待办行里，应用后只在 player_state（那时必须是这一代写的）。没有就是 null。 */
+    private static byte[] finalData(JdbcTemplate sql, FreezeReceipt receipt, java.util.Map<String, Object> row) {
+        if (!"APPLIED".equals(row.get("status"))) return (byte[]) row.get("data");
+        var saved = sql.queryForList("SELECT data FROM player_state WHERE player_id=? AND saved_epoch=?", receipt.playerId(), receipt.ownerEpoch());
+        return saved.isEmpty() ? null : (byte[]) saved.getFirst().get("data");
+    }
+    private static PlayerRow snapshot(JdbcTemplate sql, FreezeReceipt receipt, java.util.Map<String, Object> row) {
         try {
+            byte[] data = finalData(sql, receipt, row);
             if (((Number) row.get("save_seq")).longValue() != 1
-                    || ((Number) row.get("protocol_version")).intValue() != 1 || !(row.get("data") instanceof byte[] data)
+                    || ((Number) row.get("protocol_version")).intValue() != 1 || data == null
                     || !(row.get("payload_digest") instanceof byte[] expected)
                     || !(row.get("appearance_id") instanceof String appearanceId)) return null;
             PlayerRow snapshot = new PlayerRow(); snapshot.setPlayerId(receipt.playerId()); snapshot.setOwnerEpoch(receipt.ownerEpoch());
@@ -658,8 +669,7 @@ public final class PlayerTradeStore {
             if(zone!=recoveryTarget.zoneId())throw fail(Code.CONFLICT,"维护目标区号与原角色不符");
             if(!lockedZones.contains(admissionZone))throw fail(Code.CONFLICT,"原入场区号的维护标记没有在本事务持锁核验（并发改动或缺标记）");
             String generation=sql.queryForObject("SELECT generation FROM route_meta WHERE id=1",String.class);
-            String route=digestHex("recovery-route",rawRows("SELECT * FROM route_meta WHERE id=1"),
-                    rawRows("SELECT * FROM zone_merge_fence WHERE zone_id=? ORDER BY shard",zone));
+            String route=digestHex("recovery-route",rawRows("SELECT * FROM route_meta WHERE id=1"));
             var plan=new RecoveryPlan(request,catalog,current.epoch(),java.util.HexFormat.of().formatHex(admission),mode,sealUnused,(int)remaining,remainingDigest,generation,route,
                     rawRows("SELECT * FROM player_trade_freeze WHERE listing_id=?",wanted.listingId()),
                     rawRows("SELECT * FROM player WHERE player_id=? FOR UPDATE",wanted.playerId()),

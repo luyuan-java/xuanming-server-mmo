@@ -10,6 +10,7 @@ import com.game.login.metrics.LoginMetrics;
 import com.game.login.metrics.LoginMetrics.RequestResult;
 import com.game.proto.TipInfoMessage;
 import com.game.table.CommonErrorTip;
+import com.game.table.tip.TipFaults;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -170,15 +171,18 @@ public final class ClientMessageDispatcher {
         return builder.build();
     }
 
-    /** 处理器应答的结果分类：应答体设置了 {@code error_message} 即业务拒绝，否则成功（含不回包的空应答）。 */
+    /**
+     * 处理器应答的结果分类：应答体没设 {@code error_message} 是成功（含不回包的空应答）；设了的按 Tip.xlsx 的 fault 列分
+     * （同 mmorpg {@code serverbase.TipVerdict}）：故障码算内部故障，其余是业务拒绝。
+     */
     static RequestResult resultOf(HandlerReply reply) {
-        return reply.body().map(ClientMessageDispatcher::hasErrorMessage).orElse(false)
-                ? RequestResult.BUSINESS_ERROR : RequestResult.OK;
-    }
-
-    private static boolean hasErrorMessage(Message body) {
-        FieldDescriptor field = body.getDescriptorForType().findFieldByName(ERROR_MESSAGE_FIELD);
-        return field != null && !field.isRepeated() && body.hasField(field);
+        Message body = reply.body().orElse(null);
+        FieldDescriptor field = body == null ? null : body.getDescriptorForType().findFieldByName(ERROR_MESSAGE_FIELD);
+        if (field == null || field.isRepeated() || !body.hasField(field)) {
+            return RequestResult.OK;
+        }
+        return body.getField(field) instanceof TipInfoMessage tip && TipFaults.isFault(tip.getId())
+                ? RequestResult.INTERNAL_ERROR : RequestResult.BUSINESS_ERROR;
     }
 
     static String describe(SessionContext session) {

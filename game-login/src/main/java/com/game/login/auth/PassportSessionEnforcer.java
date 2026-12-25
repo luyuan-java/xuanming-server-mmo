@@ -299,7 +299,7 @@ public final class PassportSessionEnforcer implements AutoCloseable {
 
     private void count(String phase, String result) {
         if (meters != null) {
-            meters.counter("login.passport.session.check", "phase", phase, "result", result).increment();
+            meters.counter("game.login.passport.session.check", "phase", phase, "result", result).increment();
         }
     }
 

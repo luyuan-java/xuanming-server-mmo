@@ -5,7 +5,7 @@ import com.game.table.PlayerInboxErrorTip;
 
 /**
  * 收件箱写进 {@code TipInfoMessage.id} 的码（mmorpg {@code go/player_inbox/internal/constants} 的 Java 对应）。码值一律引用导表器生成的枚举，
- * 不许手写数字（两版共享的客户端契约，mmorpg AGENTS §7.5；{@code InboxTipsTest} 守住）。只引用两条码轴：
+ * 不许手写数字（两版共享的客户端契约，mmorpg AGENTS §7.5）。只引用两条码轴：
  * {@code player_inbox_error}（base 29000）与 {@code common_error} 的 {@code kInvalidParameter}。
  *
  * <p>「哪个码算服务端故障」由 Tip.xlsx 的 fault 列决定：本段只有 {@link #STORE_UNAVAILABLE} 是故障，其余都是业务拒绝。
@@ -36,10 +36,11 @@ public final class InboxTips {
     public static final int IDEMPOTENCY_CONFLICT = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxIdempotencyConflict_VALUE;
     public static final int STALE_OWNER = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxStaleOwner_VALUE;
     public static final int EPOCH_REQUIRED = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxEpochRequired_VALUE;
-    public static final int EPOCH_AHEAD = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxEpochAhead_VALUE;
     public static final int ITEM_NOT_FOUND = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxItemNotFound_VALUE;
     /** 运维接口要改的条目已是终态，或强制作废的账本证明不成立。 */
     public static final int ITEM_STATE_CONFLICT = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxItemStateConflict_VALUE;
+    /** 角色已删除、且收件箱没有这条请求的收据：这条请求永远进不了他的收件箱，生产方据此终结（赠礼退款、Battle 销账）。 */
+    public static final int ROLE_REMOVED = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxRoleRemoved_VALUE;
     /** 服务端故障：库、玩家表 / 存档或 Redis 不可用（fault = 1，只用于真故障）。 */
     public static final int STORE_UNAVAILABLE = PlayerInboxErrorTip.player_inbox_error.kPlayerInboxStoreUnavailable_VALUE;
 

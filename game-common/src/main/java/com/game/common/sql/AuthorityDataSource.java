@@ -25,10 +25,10 @@ public final class AuthorityDataSource implements DataSource {
     private static final String MALL_MYSQL="SET SESSION sql_mode=CONCAT(@@SESSION.sql_mode,',STRICT_TRANS_TABLES'),innodb_lock_wait_timeout=5";
     private final String url;
     private final Properties properties;
-    private final WriterAuthority authority;
+    private final AuthorityConnection.Gate authority;
     private final boolean requireTiDb;
     private final List<String> initialization;
-    public AuthorityDataSource(String url,Properties credentials,WriterAuthority authority,boolean requireTiDb,List<String> initialization)throws SQLException {
+    public AuthorityDataSource(String url,Properties credentials,AuthorityConnection.Gate authority,boolean requireTiDb,List<String> initialization)throws SQLException {
         this.url=Objects.requireNonNull(url);this.properties=new Properties();this.properties.putAll(credentials);
         this.authority=Objects.requireNonNull(authority);this.requireTiDb=requireTiDb;
         validateUrl(url);
@@ -36,14 +36,17 @@ public final class AuthorityDataSource implements DataSource {
         validateProperties(credentials);
         validateProperties(this.properties);
     }
-    /** CLI也使用同一NORMAL启动原件与独立主体，URL不得藏另一套账号。 */
+    /**
+     * 人工修复工具的连接：用专门的修复账号（{@link RepairAuthority}），不用服务的运行账号，也不要写者启动授权。
+     * 连接串里不许带账号口令：它会留在 shell 历史里，驱动的报错也会原样带出来。
+     */
     public static AuthorityDataSource fromEnvironment(String url,Map<String,String> env)throws SQLException{
-        if(url==null||url.matches("(?is).*[?&](user|password|token)=.*"))throw new SQLException("NORMAL CLI连接串不得携带主体或秘密");
-        String user=env.get("MMORPG_SQL_USERNAME"),password=env.get("MMORPG_SQL_PASSWORD");
-        if(user==null||user.isBlank()||password==null)throw new SQLException("缺少独立NORMAL主体环境");
+        if(url==null||url.matches("(?is).*[?&](user|password|token)=.*"))throw new SQLException("the JDBC URL is missing or carries credentials, pass the account in MMORPG_SQL_REPAIR_USER and MMORPG_SQL_REPAIR_PASSWORD");
+        String user=env.get("MMORPG_SQL_REPAIR_USER"),password=env.get("MMORPG_SQL_REPAIR_PASSWORD"),principal=env.get("MMORPG_SQL_REPAIR_PRINCIPAL");
+        if(user==null||user.isBlank()||password==null||principal==null||principal.isBlank())
+            throw new SQLException("MMORPG_SQL_REPAIR_USER, MMORPG_SQL_REPAIR_PASSWORD and MMORPG_SQL_REPAIR_PRINCIPAL (user@host) are required");
         Properties credentials=new Properties();credentials.setProperty("user",user);credentials.setProperty("password",password);
-        try{return new AuthorityDataSource(url,credentials,WriterAuthority.consume(env),true,List.of());}
-        catch(java.io.IOException invalid){throw new SQLException("NORMAL CLI启动资格不可消费",invalid);}
+        return new AuthorityDataSource(url,credentials,new RepairAuthority(principal),true,List.of());
     }
     public static List<String> checkedInitialization(Collection<String> sqls)throws SQLException {
         List<String> result=new ArrayList<>();

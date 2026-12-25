@@ -1,7 +1,9 @@
 package com.game.scene.world;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -24,7 +26,9 @@ import java.util.Set;
  *   <li>网格外的显式关注者同样在 {@code watchers(T)} 中收到广播，且目标不因此看到关注者；</li>
  *   <li>离场 / 换场景 / 销毁按两张索引与显式反向索引 O(度) 清理，不扫全节点；</li>
  *   <li>隐身开始与结束立即重判：无侦测授权的观察者收一次移除，解除时按最新位置重新加入；侦测授权只由显式来源给出；</li>
- *   <li>容量满时按有效权重淘汰最低权重项并通知观察者本人；名额空出后立即补回仍有效的暂隐显式关注。</li>
+ *   <li>容量满时按有效权重淘汰最低权重项并通知观察者本人。被拒、被挤掉的附近的人不留登记，显式来源的登记留着（暂隐）；
+ *       名额空出后先补暂隐的显式关注，再按权重、远近补附近的人（因别人离场空出的，在下一次 {@link #refresh} 补）；</li>
+ *   <li>容量随服务器压力收缩、回升（{@link #setEffectiveCapacity}）。</li>
  * </ul>
  */
 final class ViewIndex {
@@ -82,6 +86,8 @@ final class ViewIndex {
     private final GridIndex<Interest> grid = new GridIndex<>(CELL_SIZE);
     private final Map<ScenePlayer, Interest> interests = new HashMap<>();
     private final List<Interest> pendingRefresh = new ArrayList<>();
+    /** 满着的时候有人离场、空出了名额的观察者，下一次 {@link #refresh} 补回。 */
+    private final Set<Interest> freed = new LinkedHashSet<>();
     private final List<Interest> candidates = new ArrayList<>();
 
     ViewIndex() {
@@ -105,59 +111,61 @@ final class ViewIndex {
     }
 
     /**
-     * 服务器压力动态调节有效视野容量（L625）：
-     * 收缩时按有效权重从低到高、同权重先远后近裁表；回升时先补暂隐显式关注再补附近空间候选。
+     * 服务器压力改了每个观察者最多显示多少人（{@link AoiLoadMonitor}；不会超过本索引的容量）：收缩时留下权重高的、同权重离得近的，
+     * 其余裁掉；回升时原来满着的观察者补回。返回裁掉的条数。
      */
-    void setEffectiveCapacity(int nextCapacity, ViewChanges out) {
-        int clamped = Math.max(1, Math.min(capacity, nextCapacity));
-        if (clamped == effectiveCapacity) {
-            return;
-        }
-        boolean shrunk = clamped < effectiveCapacity;
-        effectiveCapacity = clamped;
-        if (shrunk) {
-            for (Interest obs : interests.values()) {
-                while (obs.watching.size() > effectiveCapacity) {
-                    ScenePlayer victim = pickTrimVictim(obs);
-                    if (victim == null) {
-                        break;
-                    }
-                    obs.watching.remove(victim);
-                    Interest tgt = interests.get(victim);
-                    if (tgt != null) {
-                        tgt.watchedBy.remove(obs.player);
-                    }
-                    if (out != null) {
-                        out.removed(obs.player, victim);
-                    }
+    int setEffectiveCapacity(int nextCapacity, ViewChanges out) {
+        int previous = effectiveCapacity;
+        effectiveCapacity = Math.max(1, Math.min(capacity, nextCapacity));
+        int trimmed = 0;
+        if (effectiveCapacity < previous) {
+            for (Interest watcher : interests.values()) {
+                trimmed += trim(watcher, out);
+            }
+        } else if (effectiveCapacity > previous) {
+            for (Interest watcher : interests.values()) {
+                if (watcher.watching.size() >= previous) {
+                    refill(watcher, out);
                 }
             }
-        } else {
-            for (Interest obs : interests.values()) {
-                backfillSuppressedExplicit(obs, out);
-                backfillNearbySpatial(obs, out);
-            }
         }
+        return trimmed;
     }
 
-    private static ScenePlayer pickTrimVictim(Interest obs) {
-        Vec3 origin = obs.player.position();
-        ScenePlayer victim = null;
-        int victimWeight = Integer.MAX_VALUE;
-        double victimDistSq = -1.0;
-        for (ScenePlayer target : obs.watching) {
-            int w = effectiveWeight(obs, target);
-            double distSq = target.position().distanceSquared(origin);
-            if (victim == null || w < victimWeight || (w == victimWeight && distSq > victimDistSq)) {
-                victim = target;
-                victimWeight = w;
-                victimDistSq = distSq;
-            }
-        }
-        return victim;
+    /** 一条候选在名额里的先后：权重高的在前，同权重近的在前。 */
+    private record Ranked(Interest target, int weight, double distanceSquared) {
+        static final Comparator<Ranked> KEEP_FIRST = Comparator.comparingInt(Ranked::weight).reversed()
+                .thenComparingDouble(Ranked::distanceSquared);
     }
 
+    private int trim(Interest watcher, ViewChanges out) {
+        if (watcher.watching.size() <= effectiveCapacity) {
+            return 0;
+        }
+        Vec3 at = watcher.player.position();
+        List<Ranked> shown = new ArrayList<>(watcher.watching.size());
+        for (ScenePlayer target : watcher.watching) {
+            shown.add(new Ranked(interests.get(target), effectiveWeight(watcher, target),
+                    target.position().distanceSquared(at)));
+        }
+        shown.sort(Ranked.KEEP_FIRST);
+        List<Ranked> excess = shown.subList(effectiveCapacity, shown.size());
+        for (Ranked victim : excess) {
+            hide(watcher, victim.target(), out);
+        }
+        return excess.size();
+    }
+
+    /** 玩家按当前位置进入本场景。返回双方各自新看见了谁。 */
     Entered enter(ScenePlayer entrant) {
+        return enter(entrant, List.of());
+    }
+
+    /**
+     * 他刚从这里让出归属、又回到原处，{@code stillShowing} 是客户端还显示着他的人：离他不到出视野的距离就接着互相看得见，
+     * 同没离开过一样。其余的人照常按进视野的距离判。
+     */
+    Entered enter(ScenePlayer entrant, Collection<ScenePlayer> stillShowing) {
         if (interests.containsKey(entrant)) {
             throw new IllegalStateException("玩家已在本场景的视野索引里: " + entrant.playerId());
         }
@@ -169,34 +177,37 @@ final class ViewIndex {
 
         List<ScenePlayer> seers = new ArrayList<>();
         ViewChanges displaced = new ViewChanges();
+        ViewChanges mineEvicted = new ViewChanges(); // 不下发：进场者还什么都没收到，它的列表整份由 seen 带
         candidates.clear();
+        for (ScenePlayer watcher : stillShowing) {
+            Interest theirs = interests.get(watcher);
+            if (theirs != null && watcher.position().within(at, LEAVE_RADIUS)) {
+                candidates.add(theirs);
+            }
+        }
+        int resumed = candidates.size();
         grid.collectAround(mine, candidates);
         for (int c = 0; c < candidates.size(); c++) {
             Interest theirs = candidates.get(c);
-            if (theirs == mine || !theirs.player.position().within(at, VIEW_RADIUS)) {
+            if (theirs == mine || c >= resumed && !theirs.player.position().within(at, VIEW_RADIUS)) {
                 continue;
             }
             if (!theirs.stealthed) {
-                mine.spatialTargets.add(theirs.player);
-                link(mine, theirs, null);
+                showNearby(mine, theirs, mineEvicted);
             }
-            if (!mine.stealthed) {
-                theirs.spatialTargets.add(mine.player);
-                if (link(theirs, mine, displaced)) {
-                    seers.add(theirs.player);
-                }
+            if (!mine.stealthed && showNearby(theirs, mine, displaced)) {
+                seers.add(theirs.player);
             }
         }
         candidates.clear();
         return new Entered(new ArrayList<>(mine.watching), seers, displaced);
     }
 
-    /** 玩家离开本场景：按正反向两张索引与显式关注反向索引彻底清理，不扫全节点。 */
+    /**
+     * 玩家离开本场景：按正反向两张索引与显式关注反向索引彻底清理，不扫全节点。返回离开前看得见它的人；
+     * 其中原来满着的，空出的名额在下一次 {@link #refresh} 补回。
+     */
     List<ScenePlayer> leave(ScenePlayer leaver) {
-        return leave(leaver, null);
-    }
-
-    List<ScenePlayer> leave(ScenePlayer leaver, ViewChanges backfillOut) {
         Interest mine = interests.remove(leaver);
         if (mine == null) {
             return List.of();
@@ -206,6 +217,7 @@ final class ViewIndex {
             pendingRefresh.remove(mine);
             mine.pendingRefresh = false;
         }
+        freed.remove(mine);
         for (ScenePlayer target : mine.watching) {
             Interest targetState = interests.get(target);
             if (targetState != null) {
@@ -225,6 +237,9 @@ final class ViewIndex {
         for (ScenePlayer watcher : watchers) {
             Interest watcherState = interests.get(watcher);
             if (watcherState != null) {
+                if (isFull(watcherState)) {
+                    freed.add(watcherState);
+                }
                 watcherState.watching.remove(leaver);
                 watcherState.spatialTargets.remove(leaver);
             }
@@ -236,16 +251,6 @@ final class ViewIndex {
             }
         }
         mine.explicitObservers.clear();
-
-        if (backfillOut != null) {
-            for (ScenePlayer watcher : watchers) {
-                Interest watcherState = interests.get(watcher);
-                if (watcherState != null) {
-                    backfillSuppressedExplicit(watcherState, backfillOut);
-                    backfillNearbySpatial(watcherState, backfillOut);
-                }
-            }
-        }
         return watchers;
     }
 
@@ -265,16 +270,7 @@ final class ViewIndex {
         if (!canSee(obs, tgt)) {
             return false;
         }
-        if (obs.watching.contains(target)) {
-            return false;
-        }
-        if (link(obs, tgt, out)) {
-            if (out != null) {
-                out.added(observer, target);
-            }
-            return true;
-        }
-        return false;
+        return showExplicit(obs, tgt, out);
     }
 
     /** 撤除一条显式关注来源；仍存在其他有效来源（另一显式来源或未隐身空间来源）时保持可见不断链，否则移除并回补暂隐显式关注。 */
@@ -296,13 +292,7 @@ final class ViewIndex {
             tgt.explicitObservers.remove(observer);
         }
         if (obs.watching.contains(target) && !canSee(obs, tgt)) {
-            obs.watching.remove(target);
-            tgt.watchedBy.remove(observer);
-            if (out != null) {
-                out.removed(observer, target);
-            }
-            backfillSuppressedExplicit(obs, out);
-            backfillNearbySpatial(obs, out);
+            hideAndRefill(obs, tgt, out);
         }
         return true;
     }
@@ -313,6 +303,7 @@ final class ViewIndex {
      *   <li>进入隐身：无侦测授权的观察者收一次移除，保留非侦测显式登记为暂隐，并为空出名额的观察者回补其他显式关注；</li>
      *   <li>解除隐身：按目标最新位置对显式关注者与 3×3 空间邻域重判并重新创建可见边。</li>
      * </ul>
+     * 眼下只有用例在调：大世界实时 buff 没有命中来源，Buff 表里也没有隐身（33 型）的行；接入条件见 {@code docs/design/architecture.md} §4.9。
      */
     void setStealth(ScenePlayer target, boolean stealthed, ViewChanges out) {
         Interest tgt = interests.get(target);
@@ -325,13 +316,7 @@ final class ViewIndex {
             for (ScenePlayer watcher : currentWatchers) {
                 Interest obs = interests.get(watcher);
                 if (obs != null && !hasStealthDetection(obs, target)) {
-                    obs.watching.remove(target);
-                    tgt.watchedBy.remove(watcher);
-                    if (out != null) {
-                        out.removed(watcher, target);
-                    }
-                    backfillSuppressedExplicit(obs, out);
-                    backfillNearbySpatial(obs, out);
+                    hideAndRefill(obs, tgt, out);
                 }
             }
             return;
@@ -340,32 +325,19 @@ final class ViewIndex {
         Vec3 at = target.position();
         for (ScenePlayer observer : new ArrayList<>(tgt.explicitObservers)) {
             Interest obs = interests.get(observer);
-            if (obs != null && !obs.watching.contains(target) && link(obs, tgt, out)) {
-                if (out != null) {
-                    out.added(observer, target);
-                }
+            if (obs != null) {
+                showExplicit(obs, tgt, out);
             }
         }
         candidates.clear();
         grid.collectAround(tgt, candidates);
         for (int c = 0; c < candidates.size(); c++) {
             Interest obs = candidates.get(c);
-            if (obs == tgt || !obs.player.position().within(at, VIEW_RADIUS)) {
-                continue;
-            }
-            obs.spatialTargets.add(target);
-            if (!obs.watching.contains(target) && link(obs, tgt, out)) {
-                if (out != null) {
-                    out.added(obs.player, target);
-                }
+            if (obs != tgt && obs.player.position().within(at, VIEW_RADIUS) && showNearby(obs, tgt, out)) {
+                out.added(obs.player, target);
             }
         }
         candidates.clear();
-    }
-
-    boolean isStealthed(ScenePlayer target) {
-        Interest tgt = interests.get(target);
-        return tgt != null && tgt.stealthed;
     }
 
     void moved(ScenePlayer player) {
@@ -382,6 +354,12 @@ final class ViewIndex {
     }
 
     void refresh(ViewChanges out) {
+        if (!freed.isEmpty()) {
+            for (Interest watcher : freed) {
+                refill(watcher, out);
+            }
+            freed.clear();
+        }
         if (pendingRefresh.isEmpty()) {
             return;
         }
@@ -413,7 +391,7 @@ final class ViewIndex {
 
     private void reevaluate(Interest mine, Vec3 at, ViewChanges out) {
         ScenePlayer mover = mine.player;
-        boolean mineFreed = false;
+        boolean mineWasFull = isFull(mine);
         for (Iterator<ScenePlayer> it = mine.watching.iterator(); it.hasNext(); ) {
             ScenePlayer target = it.next();
             if (!target.position().within(at, LEAVE_RADIUS)) {
@@ -425,13 +403,11 @@ final class ViewIndex {
                         tgt.watchedBy.remove(mover);
                     }
                     out.removed(mover, target);
-                    mineFreed = true;
                 }
             }
         }
-        if (mineFreed) {
-            backfillSuppressedExplicit(mine, out);
-            backfillNearbySpatial(mine, out);
+        if (mineWasFull) {
+            refill(mine, out);
         }
         for (Iterator<ScenePlayer> it = mine.watchedBy.iterator(); it.hasNext(); ) {
             ScenePlayer watcher = it.next();
@@ -440,11 +416,13 @@ final class ViewIndex {
                 if (obs != null) {
                     obs.spatialTargets.remove(mover);
                     if (!canSee(obs, mine)) {
+                        boolean obsWasFull = isFull(obs);
                         it.remove();
                         obs.watching.remove(mover);
                         out.removed(watcher, mover);
-                        backfillSuppressedExplicit(obs, out);
-                        backfillNearbySpatial(obs, out);
+                        if (obsWasFull) {
+                            refill(obs, out);
+                        }
                     }
                 } else {
                     it.remove();
@@ -453,28 +431,16 @@ final class ViewIndex {
         }
         candidates.clear();
         grid.collectAround(mine, candidates);
-        boolean mineFull = isFull(mine);
         for (int c = 0; c < candidates.size(); c++) {
             Interest theirs = candidates.get(c);
             if (theirs == mine || !theirs.player.position().within(at, VIEW_RADIUS)) {
                 continue;
             }
-            if (!theirs.stealthed) {
-                mine.spatialTargets.add(theirs.player);
-                if (!(mineFull && !teammates(mover, theirs.player) && !mine.explicitTargets.containsKey(theirs.player))) {
-                    if (link(mine, theirs, out)) {
-                        out.added(mover, theirs.player);
-                        mineFull = isFull(mine);
-                    }
-                }
+            if (!theirs.stealthed && showNearby(mine, theirs, out)) {
+                out.added(mover, theirs.player);
             }
-            if (!mine.stealthed) {
-                theirs.spatialTargets.add(mover);
-                if (!(isFull(theirs) && !teammates(theirs.player, mover) && !theirs.explicitTargets.containsKey(mover))) {
-                    if (link(theirs, mine, out)) {
-                        out.added(theirs.player, mover);
-                    }
-                }
+            if (!mine.stealthed && showNearby(theirs, mine, out)) {
+                out.added(theirs.player, mover);
             }
         }
     }
@@ -505,6 +471,7 @@ final class ViewIndex {
         grid.clear();
         interests.clear();
         pendingRefresh.clear();
+        freed.clear();
         candidates.clear();
     }
 
@@ -528,131 +495,146 @@ final class ViewIndex {
         return false;
     }
 
+    /** 正在显示的目标占名额的权重：各来源里最高的。 */
     private static int effectiveWeight(Interest watcher, ScenePlayer target) {
-        int weight = Integer.MIN_VALUE;
-        if (watcher.spatialTargets.contains(target)) {
-            weight = teammates(watcher.player, target) ? WEIGHT_TEAMMATE : WEIGHT_SPATIAL_NORMAL;
+        int explicit = explicitWeight(watcher, target);
+        return watcher.spatialTargets.contains(target) ? Math.max(explicit, nearbyWeight(watcher.player, target)) : explicit;
+    }
+
+    private static int nearbyWeight(ScenePlayer watcher, ScenePlayer target) {
+        return teammates(watcher, target) ? WEIGHT_TEAMMATE : WEIGHT_SPATIAL_NORMAL;
+    }
+
+    /** 显式来源里最高的权重；没有显式来源为 0。 */
+    private static int explicitWeight(Interest watcher, ScenePlayer target) {
+        Map<ExplicitKey, ExplicitSource> sources = watcher.explicitTargets.get(target);
+        if (sources == null) {
+            return 0;
         }
-        Map<ExplicitKey, ExplicitSource> map = watcher.explicitTargets.get(target);
-        if (map != null) {
-            for (ExplicitSource src : map.values()) {
-                if (src.weight() > weight) {
-                    weight = src.weight();
-                }
-            }
+        int weight = 0;
+        for (ExplicitSource source : sources.values()) {
+            weight = Math.max(weight, source.weight());
         }
-        return weight == Integer.MIN_VALUE ? WEIGHT_SPATIAL_NORMAL : weight;
+        return weight;
     }
 
     /**
-     * 建立 watcher → target 的可见边；容量满时按有效权重淘汰最低权重且严格低于候选权重的最早实体并通知观察者本人。
+     * 附近的人看得见了：已在显示的记上空间来源，没显示的争一个名额（挤掉谁记进 {@code evicted}）。返回这次有没有显示出来。
+     * 被拒的不留登记，所以人来人往也不会在满着的观察者身上越积越多；名额空出后由 {@link #refill} 重扫附近补回。
      */
-    private boolean link(Interest watcher, Interest target, ViewChanges out) {
+    private boolean showNearby(Interest watcher, Interest target, ViewChanges evicted) {
+        ScenePlayer nearby = target.player;
+        boolean shown = false;
+        if (!watcher.watching.contains(nearby)) {
+            int weight = Math.max(nearbyWeight(watcher.player, nearby), explicitWeight(watcher, nearby));
+            if (weight == WEIGHT_SPATIAL_NORMAL && isFull(watcher)) {
+                return false; // 普通的人挤不掉任何人，满了就不必扫表
+            }
+            if (!show(watcher, target, weight, evicted)) {
+                return false;
+            }
+            shown = true;
+        }
+        watcher.spatialTargets.add(nearby);
+        return shown;
+    }
+
+    /** 按显式来源显示。人就在附近的同时记上空间来源：显式来源撤掉以后照样看得见。 */
+    private boolean showExplicit(Interest watcher, Interest target, ViewChanges out) {
+        if (!show(watcher, target, explicitWeight(watcher, target.player), out)) {
+            return false;
+        }
+        if (!target.stealthed && target.player.position().within(watcher.player.position(), VIEW_RADIUS)) {
+            watcher.spatialTargets.add(target.player);
+        }
+        out.added(watcher.player, target.player);
+        return true;
+    }
+
+    /**
+     * 让 watcher 显示 target；满着时挤掉权重最低、且严格低于 {@code weight} 的最早一个，记进 {@code evicted}。
+     * 返回这次有没有显示出来（已在显示也是 false）。
+     */
+    private boolean show(Interest watcher, Interest target, int weight, ViewChanges evicted) {
         if (watcher.watching.contains(target.player)) {
             return false;
         }
         if (isFull(watcher)) {
-            int candidateWeight = effectiveWeight(watcher, target.player);
             ScenePlayer victim = null;
-            int victimWeight = candidateWeight;
+            int victimWeight = weight;
             for (ScenePlayer existing : watcher.watching) {
-                int w = effectiveWeight(watcher, existing);
-                if (w < victimWeight) {
-                    victimWeight = w;
+                int existingWeight = effectiveWeight(watcher, existing);
+                if (existingWeight < victimWeight) {
+                    victimWeight = existingWeight;
                     victim = existing;
                 }
             }
             if (victim == null) {
                 return false;
             }
-            watcher.watching.remove(victim);
-            Interest victimState = interests.get(victim);
-            if (victimState != null) {
-                victimState.watchedBy.remove(watcher.player);
-            }
-            if (out != null) {
-                out.removed(watcher.player, victim);
-            }
+            hide(watcher, interests.get(victim), evicted);
         }
-        if (!watcher.watching.add(target.player)) {
-            return false;
-        }
+        watcher.watching.add(target.player);
         target.watchedBy.add(watcher.player);
         return true;
     }
 
-    /** 容量空出后按有效权重从高到低补回因满员被暂隐的显式关注目标。 */
-    private void backfillSuppressedExplicit(Interest watcher, ViewChanges out) {
-        if (watcher.explicitTargets.isEmpty() || isFull(watcher)) {
-            return;
-        }
-        List<Interest> eligible = new ArrayList<>();
-        for (ScenePlayer target : watcher.explicitTargets.keySet()) {
-            if (watcher.watching.contains(target)) {
-                continue;
-            }
-            Interest tgt = interests.get(target);
-            if (tgt != null && canSee(watcher, tgt)) {
-                eligible.add(tgt);
-            }
-        }
-        if (eligible.isEmpty()) {
-            return;
-        }
-        eligible.sort((a, b) -> Integer.compare(
-                effectiveWeight(watcher, b.player), effectiveWeight(watcher, a.player)));
-        for (Interest tgt : eligible) {
-            if (isFull(watcher)) {
-                break;
-            }
-            if (watcher.watching.add(tgt.player)) {
-                tgt.watchedBy.add(watcher.player);
-                if (out != null) {
-                    out.added(watcher.player, tgt.player);
-                }
-            }
+    /** watcher 不再显示 target。显式来源的登记留着（暂隐）。 */
+    private static void hide(Interest watcher, Interest target, ViewChanges out) {
+        watcher.watching.remove(target.player);
+        watcher.spatialTargets.remove(target.player);
+        target.watchedBy.remove(watcher.player);
+        out.removed(watcher.player, target.player);
+    }
+
+    private void hideAndRefill(Interest watcher, Interest target, ViewChanges out) {
+        boolean wasFull = isFull(watcher);
+        hide(watcher, target, out);
+        if (wasFull) {
+            refill(watcher, out);
         }
     }
 
-    /** 名额空出后补回附近 3×3 网格内被拒/被挤掉的空间候选，无需等实体再次移动（L625）。 */
-    private void backfillNearbySpatial(Interest watcher, ViewChanges out) {
+    /**
+     * 补满空出的名额：先按权重补暂隐的显式关注，再按权重、远近补附近的人，不用等谁走动。
+     * 只有原来满着的观察者才可能有被拒、被挤掉的人，没满的不必调。
+     */
+    private void refill(Interest watcher, ViewChanges out) {
         if (isFull(watcher)) {
             return;
         }
-        Vec3 at = watcher.player.position();
-        List<Interest> nearby = new ArrayList<>();
-        grid.collectAround(watcher, nearby);
-        List<Interest> eligible = new ArrayList<>();
-        for (int i = 0; i < nearby.size(); i++) {
-            Interest theirs = nearby.get(i);
-            if (theirs == watcher || theirs.stealthed || watcher.watching.contains(theirs.player)) {
-                continue;
+        List<Ranked> waiting = new ArrayList<>();
+        for (ScenePlayer target : watcher.explicitTargets.keySet()) {
+            Interest state = interests.get(target);
+            if (state != null && !watcher.watching.contains(target) && canSee(watcher, state)) {
+                waiting.add(new Ranked(state, explicitWeight(watcher, target), 0));
             }
-            if (!theirs.player.position().within(at, VIEW_RADIUS)) {
-                continue;
-            }
-            watcher.spatialTargets.add(theirs.player);
-            eligible.add(theirs);
         }
-        if (eligible.isEmpty()) {
-            return;
-        }
-        eligible.sort((a, b) -> {
-            int cmp = Integer.compare(effectiveWeight(watcher, b.player), effectiveWeight(watcher, a.player));
-            if (cmp != 0) {
-                return cmp;
-            }
-            return Double.compare(a.player.position().distanceSquared(at), b.player.position().distanceSquared(at));
-        });
-        for (Interest tgt : eligible) {
+        waiting.sort(Ranked.KEEP_FIRST);
+        for (Ranked next : waiting) {
             if (isFull(watcher)) {
-                break;
+                return;
             }
-            if (watcher.watching.add(tgt.player)) {
-                tgt.watchedBy.add(watcher.player);
-                if (out != null) {
-                    out.added(watcher.player, tgt.player);
-                }
+            showExplicit(watcher, next.target(), out);
+        }
+        waiting.clear();
+        Vec3 at = watcher.player.position();
+        List<Interest> around = new ArrayList<>(); // 不能用 candidates：重判遍历它的时候会走到这里
+        grid.collectAround(watcher, around);
+        for (Interest near : around) {
+            if (near != watcher && !near.stealthed && !watcher.watching.contains(near.player)
+                    && near.player.position().within(at, VIEW_RADIUS)) {
+                waiting.add(new Ranked(near, nearbyWeight(watcher.player, near.player),
+                        near.player.position().distanceSquared(at)));
+            }
+        }
+        waiting.sort(Ranked.KEEP_FIRST);
+        for (Ranked next : waiting) {
+            if (isFull(watcher)) {
+                return;
+            }
+            if (showNearby(watcher, next.target(), out)) {
+                out.added(watcher.player, next.target().player);
             }
         }
     }
@@ -673,7 +655,7 @@ final class ViewIndex {
         final Set<ScenePlayer> watchedBy = new LinkedHashSet<>();
         final Set<ScenePlayer> watchingView = Collections.unmodifiableSet(watching);
         final Set<ScenePlayer> watchedByView = Collections.unmodifiableSet(watchedBy);
-        /** 空间邻近来源目标集合。 */
+        /** 因为就在附近而显示的目标：一定在 {@link #watching} 里，被拒、被挤掉的不留。 */
         final Set<ScenePlayer> spatialTargets = new HashSet<>();
         /** 显式关注正向表：target → (kind, instanceId) → source。 */
         final Map<ScenePlayer, Map<ExplicitKey, ExplicitSource>> explicitTargets = new LinkedHashMap<>();

@@ -284,7 +284,7 @@ class WorldChannelRedisIntegrationTest {
         SceneIdAllocator ids = SceneIdAllocator.acquire(redis, REDIS_KEYS);
         WorldChannelControlPlane plane = WorldChannelControlPlane.start(scoped(zone), dir,
                 new WorldSceneConfigs(1, new LinkedHashSet<>(CONFS)), props,
-                new WorldChannelMetrics(new SimpleMeterRegistry(), CONFS), ids);
+                new WorldChannelMetrics(new SimpleMeterRegistry(), CONFS), ids, null, ChannelSwitchProperties.defaults(), null);
         int worker = plane.idWorker();
         try {
             assertThat(worker).isEqualTo(ids.worker());

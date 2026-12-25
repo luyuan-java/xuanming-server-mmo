@@ -8,11 +8,17 @@ import com.game.discovery.world.WorldChannelStore;
 import com.game.scenemanager.SceneIdAllocator;
 import com.game.scenemanager.SceneNodeSource;
 import com.game.scenemanager.WorldSceneConfigs;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.regex.MatchResult;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -68,5 +74,24 @@ class WorldChannelConfigurationTest {
                             .isInstanceOf(IllegalStateException.class)
                             .hasMessageContaining("owner-claim-wait");
                 });
+    }
+
+    @Test
+    void 告警规则引用的控制面指标都真的注册过() throws IOException {
+        Path rules = Path.of("deploy/k8s/scene-ownership-alerts.yaml");
+        if (!Files.exists(rules)) {
+            rules = Path.of("..").resolve(rules);
+        }
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        new WorldChannelMetrics(meters, List.of(1));
+        List<String> registered = meters.getMeters().stream().flatMap(meter -> meter.getId().getTags().stream()
+                .map(tag -> meter.getId().getName().replace('.', '_') + (meter instanceof Counter ? "_total" : "")
+                        + "{" + tag.getKey() + "=\"" + tag.getValue() + "\"}")).toList();
+
+        List<String> referenced = Pattern.compile("game_scene_manager_\\w+(\\{[^}]*})?").matcher(Files.readString(rules))
+                .results().map(MatchResult::group).toList();
+
+        assertThat(referenced).hasSize(2);
+        assertThat(registered).as("写错名字或标签不会报错，只会永远不响").containsAll(referenced);
     }
 }

@@ -42,7 +42,7 @@ class GlobalMatchTransferIntentTest {
         org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(c,
                 new org.springframework.core.io.support.EncodedResource(
                         new org.springframework.core.io.ByteArrayResource(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
-        RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), List.of(1), principal);
+        RouteAuthorityInitializer.initialize(c, UUID.randomUUID().toString(), principal);
     }
 
     private static DataSource wrapAuthority(String url) throws Exception {
@@ -82,8 +82,6 @@ class GlobalMatchTransferIntentTest {
                 principal = rs.getString(1);
             }
             var matchSchema = GlobalMatchStore.registry();
-            matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRow.getDefaultInstance());
-            matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRegionRow.getDefaultInstance());
             for (var table : matchSchema.tables()) {
                 s.execute(h2Ddl(table.createTableSql()));
             }
@@ -105,8 +103,7 @@ class GlobalMatchTransferIntentTest {
         JdbcDataSource ds = db.raw();
         GlobalMatchStore store = new GlobalMatchStore(db.normal(),
                 new GlobalMatchProperties(true, false, 30, 180, 120, "test-global-probe-secret-0123456789"),
-                new com.game.match.MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null),
-                true);
+                new com.game.match.MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null));
 
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
             s.execute("INSERT INTO player(player_id,account,owner_revision,trade_listing_id,zone_id) VALUES(101,'old-acc',1,0,1)");

@@ -1,6 +1,7 @@
 package com.game.scene.spiritshop;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.player.store.state.PlayerSpiritShopState;
 import com.game.player.store.state.PlayerState;
@@ -29,6 +30,7 @@ import com.google.protobuf.Message;
 import com.google.protobuf.UnknownFieldSet;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -498,6 +500,57 @@ class SpiritShopFeatureAndServiceTest {
         assertThat(expiredReplay.getReplayed()).isTrue();
         assertThat(boundQuantity(player.bags().bag(BagType.INVENTORY), 3412)).isEqualTo(1L);
         assertThat(player.wallet().balance(Wallet.DIAMOND)).isEqualTo(580L);
+    }
+
+    /** 限购记录一人一条、不回收：行数正好到上限可以，多一行拒启动；停售的行也算，不限购的不算。 */
+    @Test
+    void 限购行数到单个玩家能记的上限可以_多一行拒启动() {
+        var limited = SpiritShopGoodsTable.newBuilder().setLimitCount(1).setEnabled(0);
+        var unlimited = SpiritShopGoodsTable.newBuilder().setId(9_999).build();
+        List<SpiritShopGoodsTable> fullGoods = IntStream.rangeClosed(1, PlayerSpiritShop.MAX_GOODS_RECORDS)
+                .mapToObj(id -> limited.setId(id).build()).toList();
+        var group = SpiritShopLimitGroupTable.newBuilder().setMaxWeight(1);
+        List<SpiritShopLimitGroupTable> fullGroups = IntStream.rangeClosed(1, PlayerSpiritShop.MAX_GROUP_RECORDS)
+                .mapToObj(id -> group.setId(id).build()).toList();
+
+        assertThat(new SpiritShopTables(fullGroups, plus(fullGoods, unlimited), List.of()).groups())
+                .hasSize(PlayerSpiritShop.MAX_GROUP_RECORDS);
+        assertThatThrownBy(() -> new SpiritShopTables(List.of(), plus(fullGoods, limited.setId(10_000).build()), List.of()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("MAX_GOODS_RECORDS");
+        assertThatThrownBy(() -> new SpiritShopTables(plus(fullGroups, group.setId(10_000).build()), List.of(), List.of()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("MAX_GROUP_RECORDS");
+    }
+
+    @Test
+    void 不限购的商品成交不留单品记录_带共享组的只记组() {
+        BattleFixture f = new BattleFixture();
+        ScenePlayer player = f.enter(11, 1009);
+        assertThat(f.currency.add(player, Wallet.DIAMOND, 100L, Reason.GM_GRANT).ok()).isTrue();
+        var goods = SpiritShopGoodsTable.newBuilder()
+                .setId(601).setTabId(1).setSortOrder(1).setEnabled(1).setName("不限购")
+                .setCurrencyType(Wallet.DIAMOND).setPrice(10).setMaxBuyPerRequest(5)
+                .setItemId1(3405).setItemCount1(1).setItemBound1(1);
+        SpiritShopTables tables = new SpiritShopTables(
+                List.of(SpiritShopLimitGroupTable.newBuilder().setId(2).setName("组").setMaxWeight(9).build()),
+                List.of(goods.build(), goods.setId(602).setSortOrder(2).setLimitGroupId(2).setLimitGroupWeight(1).build()),
+                BattleFixture.CONFIG.item().all());
+        SpiritShopService service = new SpiritShopService(tables, f.bags, f.currency, f.clock, f.sceneMetrics);
+        long nowMs = f.clock.epochMillis();
+
+        for (int goodsId : new int[] {601, 602}) {
+            SpiritShopGoodsView view = goodsView(service.getInfo(player, nowMs).getInfo().getGoodsList(), goodsId);
+            assertThat(service.buy(f.world, player, buyReq(9_600L + goodsId, view, 2), new BagFeature(f.bags), nowMs)
+                    .getErrorMessage().getId()).isZero();
+        }
+        PlayerSpiritShopState saved = player.spiritShop().toState();
+        assertThat(saved.getGoodsRecordsCount()).isZero();
+        assertThat(player.spiritShop().groupUsedWeight(2, PlayerSpiritShop.RESET_LIFETIME, 0L)).isEqualTo(2L);
+        assertThat(service.getInfo(player, nowMs).getInfo().getGoodsList())
+                .extracting(SpiritShopGoodsView::getBoughtCount).containsOnly(0);
+    }
+
+    private static <T> List<T> plus(List<T> list, T extra) {
+        return java.util.stream.Stream.concat(list.stream(), java.util.stream.Stream.of(extra)).toList();
     }
 
     private static SpiritShopGoodsView goodsView(List<SpiritShopGoodsView> list, int goodsId) {

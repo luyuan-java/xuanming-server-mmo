@@ -35,8 +35,11 @@ public class SpectateStoreConfiguration {
     @Bean(initMethod="start",destroyMethod="close")
     @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name="game.match.global.enabled",havingValue="true")
     public SqlSpectateStore sqlSpectateStore(com.game.match.global.GlobalWatchAuthority authority,com.game.match.placement.PlacementDialer dialer,
-                                             com.game.match.gather.BattleNodes battleNodes,com.game.match.metrics.MatchMetrics metrics){
-        return new SqlSpectateStore(authority,dialer,battleNodes,metrics);
+                                             com.game.match.gather.BattleNodes battleNodes,com.game.match.metrics.MatchMetrics metrics,
+                                             org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meters){
+        var store=new SqlSpectateStore(authority,dialer,battleNodes,metrics);var registry=meters.getIfAvailable();
+        if(registry!=null)store.liveness().forEach(live->com.game.discovery.workshard.LoopLivenessMeters.bind(registry,live));
+        return store;
     }
     @Bean
     @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name="game.match.global.enabled",havingValue="true")

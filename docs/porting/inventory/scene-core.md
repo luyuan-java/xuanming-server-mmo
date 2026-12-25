@@ -419,7 +419,7 @@ Java 版（game-scene）已有：进场与初始同步、场景内换图、移�
 - depends on: attribute-sync-66, buff / combat_state（combat 区域）
 - behavior: 每帧在属性同步之前处理脏位：kMoveSpeed = Σ buff 加速 − 减速、下限 0，写 MoveSpeedComp（不碰运动矢量 Velocity；移速属性目前无 S2C 通道）；kCombatState = 把 CombatStateCollectionComp 的键投影成 CombatStateFlagsComp 并置 66 脏位（含 entity_id）；kHealth / kEnergy 为 TODO 空实现；冻结实体跳过。
 - internal: 位图脏标记组件。
-- java: not_applicable（2026-10-03，批次 2.7）— 两版都未生效、不移植：kHealth / kEnergy 是空实现，移速没有读者，combat_state_flags 只由沉默 buff 驱动而玩家身上永远挂不上实时 buff（PARITY「运行时属性重算位」「实时 buff 框架与效果」行）。Java 66 只同步 transform / rotation / velocity
+- java: not_applicable（2026-10-03，批次 2.7）— 两版都未生效、不移植：kHealth / kEnergy 是空实现，移速没有读者，combat_state_flags 只由沉默 buff 驱动，而玩家能放的技能里没有带沉默的（PARITY「运行时属性重算位」「实时 buff 框架与效果」行；2026-12-25 更新：C++ 2026-10-14 起技能会挂 buff，结论不变）。Java 66 只同步 transform / rotation / velocity
 - size: S
 - robot: none
 - hazards: 旧实现把移速 buff 灌进 Velocity 导致角色沿 (1,1,1) 漂移并落库（已修）；旧实现战斗状态三层皆错（死组件、不置脏位、值写 false）。

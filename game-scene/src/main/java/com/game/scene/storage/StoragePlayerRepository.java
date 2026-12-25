@@ -8,6 +8,7 @@ import com.game.player.store.PlayerStore;
 import com.game.player.store.PlayerStore.HandOffMode;
 import com.game.player.store.PlayerStore.HandOffResult;
 import com.game.player.store.state.PlayerState;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.metrics.SceneMetrics.StorageOp;
 import com.game.scene.metrics.SceneMetrics.WriteResult;
@@ -212,12 +213,6 @@ public final class StoragePlayerRepository implements PlayerRepository {
     }
 
     @Override
-    @Deprecated
-    public void load(long playerId, Consumer<LoadResult> onLoaded) {
-        deliver(playerId,onLoaded,new LoadResult.Failed(new IllegalArgumentException("加载必须携带预期owner epoch")));
-    }
-
-    @Override
     public void load(long playerId,long expectedOwnerEpoch,Consumer<LoadResult> onLoaded) {
         try {
             storageExecutor.execute(() -> deliver(playerId, onLoaded, loadNow(playerId,expectedOwnerEpoch)));
@@ -275,14 +270,8 @@ public final class StoragePlayerRepository implements PlayerRepository {
     }
 
     @Override
-    @Deprecated
-    public void save(PlayerSave save) {
-        throw new IllegalStateException("最终保存必须使用saveFinal取得持久接管结果，不能无结果丢弃");
-    }
-
-    @Override
-    public void saveFinal(PlayerSave save,Consumer<FinalSaveRegistration> onRegistration) {
-        finalSaves.submit(save,result->{
+    public void saveFinal(PlayerSave save,SaveAudit audit,Consumer<FinalSaveRegistration> onRegistration) {
+        finalSaves.submit(save,audit,result->{
             if(result instanceof FinalSaveRegistration.Unconfirmed || result instanceof FinalSaveRegistration.Conflict) {
                 writeFailures.incrementAndGet();
                 log.error("最终保存尚未取得可完成凭据，禁止干净退出 player={} epoch={} result={}",
@@ -304,19 +293,19 @@ public final class StoragePlayerRepository implements PlayerRepository {
 
     @Override
     public void release(long playerId, long ownerEpoch) {
-        submit(new WriteTask(Kind.RELEASE, null, playerId, ownerEpoch, null));
+        submit(new WriteTask(Kind.RELEASE, null, null, playerId, ownerEpoch, null));
     }
 
     @Override
-    public void saveProgress(PlayerSave save, Consumer<ProgressResult> onDone) {
-        submit(new WriteTask(Kind.PROGRESS, save, save.playerId(), save.ownerEpoch(), onDone));
+    public void saveProgress(PlayerSave save, SaveAudit audit, Consumer<ProgressResult> onDone) {
+        submit(new WriteTask(Kind.PROGRESS, save, audit, save.playerId(), save.ownerEpoch(), onDone));
     }
 
     @Override
-    public void handOff(PlayerSave frozen, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
+    public void handOff(PlayerSave frozen, SaveAudit audit, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
         Objects.requireNonNull(mode, "mode");
         transfersUnsettled.incrementAndGet();
-        submit(new HandOffTask(frozen, mode, onDone));
+        submit(new HandOffTask(frozen, audit, mode, onDone));
     }
 
     @Override
@@ -482,15 +471,18 @@ public final class StoragePlayerRepository implements PlayerRepository {
         private final String expectedAccount;
         private final Kind kind;
         private final PlayerSave save;
+        private final SaveAudit audit;
         private final long playerId;
         private final long ownerEpoch;
         private final Consumer<ProgressResult> onDone;
 
-        WriteTask(Kind kind, PlayerSave save, long playerId, long ownerEpoch, Consumer<ProgressResult> onDone) {
+        WriteTask(Kind kind, PlayerSave save, SaveAudit audit, long playerId, long ownerEpoch,
+                  Consumer<ProgressResult> onDone) {
             this.admission = null;
             this.expectedAccount = null;
             this.kind = kind;
             this.save = save;
+            this.audit = audit;
             this.playerId = playerId;
             this.ownerEpoch = ownerEpoch;
             this.onDone = onDone;
@@ -501,6 +493,7 @@ public final class StoragePlayerRepository implements PlayerRepository {
             this.expectedAccount = expectedAccount;
             this.kind = Kind.RELEASE;
             this.save = null;
+            this.audit = null;
             this.playerId = admission.getPlayerId();
             this.ownerEpoch = admission.getOwnerEpoch();
             this.onDone = null;
@@ -542,10 +535,11 @@ public final class StoragePlayerRepository implements PlayerRepository {
                 case PROGRESS -> {
                     long serStart = nanoClock.getAsLong();
                     PlayerRow row = toRow(save);
+                    var auditEntries = audit.entries(save);
                     long dbStart = nanoClock.getAsLong();
                     metrics.saveStage(SceneMetrics.SaveStage.SERIALIZE, dbStart - serStart);
                     try {
-                        yield store.saveStateHeld(row, save.state());
+                        yield store.saveStateHeld(row, save.state(), auditEntries);
                     } finally {
                         metrics.saveStage(SceneMetrics.SaveStage.DB_WRITE, nanoClock.getAsLong() - dbStart);
                     }
@@ -610,6 +604,7 @@ public final class StoragePlayerRepository implements PlayerRepository {
     private final class HandOffTask extends StorageTask {
 
         private final PlayerSave frozen;
+        private final SaveAudit audit;
         /** 这次交出的模式：决定提交时 E+1 的释放标记与改判按哪张表（随结局不明的记录带给探测）。 */
         private final HandOffMode mode;
         private final Consumer<HandOffOutcome> onDone;
@@ -617,8 +612,9 @@ public final class StoragePlayerRepository implements PlayerRepository {
         private final List<Long> leases = new ArrayList<>();
         private long firstAttemptNanos;
 
-        HandOffTask(PlayerSave frozen, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
+        HandOffTask(PlayerSave frozen, SaveAudit audit, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
             this.frozen = frozen;
+            this.audit = audit;
             this.mode = mode;
             this.onDone = onDone;
         }
@@ -638,14 +634,9 @@ public final class StoragePlayerRepository implements PlayerRepository {
             long leaseUntil = now + PlayerStore.OWNER_LEASE.toMillis();
             leases.add(leaseUntil);
             long requireLeaseAtLeast = now + handOff.leaseMargin().toMillis();
-            if (mode == HandOffMode.HOLD) {
-                // 五个参数的形式就是 HOLD（批次 5.2 的调用原样不动）
-                return store.handOffOwnership(toRow(frozen), frozen.state(), leaseUntil, requireLeaseAtLeast,
-                        handOff.statementTimeout());
-            }
-            // 交出并释放（批次 5.4）：同一笔事务，提交时 E+1 同时释放；租约值照样写 L_i，只当这次尝试的标识
-            return store.handOffOwnership(toRow(frozen), frozen.state(), leaseUntil, requireLeaseAtLeast,
-                    handOff.statementTimeout(), mode);
+            // 交出并释放（RELEASE，批次 5.4）提交时 E+1 同时释放；租约值照样写 L_i，只当这次尝试的标识
+            return store.handOffOwnership(toRow(frozen), frozen.state(), audit.entries(frozen), leaseUntil,
+                    requireLeaseAtLeast, handOff.statementTimeout(), mode);
         }
 
         private HandOffOutcome classify(HandOffResult result) {
@@ -865,7 +856,7 @@ public final class StoragePlayerRepository implements PlayerRepository {
         }
         log.warn("场景逻辑线程已停止，交出结局投递不到（交出通知一定没发），在存储线程上释放新 epoch player={} epoch={}",
                 Long.toUnsignedString(playerId), newEpoch);
-        new WriteTask(Kind.RELEASE, null, playerId, newEpoch, null).run();
+        new WriteTask(Kind.RELEASE, null, null, playerId, newEpoch, null).run();
     }
 
     /** 交出在提交时写进 E+1 的释放标记（{@link HandOffMode#RELEASE} 已释放，{@link HandOffMode#HOLD} 未释放）：改判与探测据此认自己的提交。 */
@@ -905,7 +896,7 @@ public final class StoragePlayerRepository implements PlayerRepository {
     }
 
     static PlayerData toData(PlayerRow row, PlayerState state) {
-        // 等级列是 INT UNSIGNED：超出 int 的值（只可能来自手工改库）饱和到 int 上限，进场时由 PlayerLevels 压回等级上限（同基线）
+        // 等级列是 INT UNSIGNED：超出 int 的值（只可能来自手工改库）饱和到 int 上限；玩法按 PlayerLevels.effective 封顶
         int level = (int) Math.min(row.getLevel(), Integer.MAX_VALUE);
         return new PlayerData(row.getPlayerId(), row.getOwnerEpoch(), row.getClassId(), row.getGender(),
                 row.getAppearanceId(), level, row.getSceneConfigId(),

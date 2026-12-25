@@ -3,7 +3,7 @@ package com.game.scene.player;
 import com.game.localization.ServerTextIds;
 
 /**
- * 玩家自定义展示名的校验（属性方案名、宝宝名共用，同基线 player_attribute.cpp / player_pet.cpp 的同一口径）：
+ * 宝宝名的校验（同基线 player_pet.cpp；加点、战法、装备方案名走 {@code SkillLoadoutRules.validateSchemeName}，另有底线词表与尖括号两条）：
  * 非空、码点数不超上限、不含控制字符（U+0000–U+001F、U+007F）、至少一个可见码点
  * （全空格 / 零宽空格 / U+3000 / U+FEFF 之类不算，与客户端 IsNullOrWhiteSpace 对齐）。
  * 非法 UTF-8 在协议解析层就被拒（请求整条丢弃），到不了这里。

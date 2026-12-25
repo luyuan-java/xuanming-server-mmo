@@ -2,17 +2,22 @@ package com.game.inbox.store;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.game.api.inbox.InboxCallContract;
 import com.game.common.deadline.Deadline;
 import com.game.common.player.PlayerRouteAuthority;
 import com.game.common.player.SceneAdmissionAuthority;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
+import com.game.discovery.sql.AuthorityJdbc;
 import com.game.inbox.gate.ConsumerGate;
 import com.game.inbox.metrics.InboxMetrics;
 import com.game.inbox.notify.Notifier;
 import com.game.inbox.registry.InboxRegistry;
 import com.game.proto.common.base.RoleAdmissionIdentity;
 import com.game.proto.player_inbox.*;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
@@ -21,8 +26,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 /** 真实SQL事务回归；复用路由夹具的H2/隔离TiDB选择，原准入以SQL原件显式设置，不绕验签或缺表。 */
 final class InboxOwnerAdmissionTest {
@@ -40,16 +48,24 @@ final class InboxOwnerAdmissionTest {
         final InboxRouteFenceTest.Fixture base=new InboxRouteFenceTest.Fixture(true);
         final AtomicLong clock=new AtomicLong(NOW);
         final InboxStore store;
+        final Logger storeLog=(Logger)LoggerFactory.getLogger(InboxStore.class);
+        final ListAppender<ILoggingEvent> logs=new ListAppender<>();
         Fixture() throws Exception {
             try {
 
-                store=new InboxStore(base.jdbc,InboxRegistry.load(),Set.of(TYPE),new JdbcPlayerTables(base.jdbc),ConsumerGate.ALWAYS_OPEN,
-                        Notifier.NONE,new InboxMetrics(base.metrics),clock::get,new ServiceCallSignatures(Map.of(InboxCallContract.CALLER,SECRET),clock::get));
+                store=store(base.jdbc);
                 register(identity(1,1));
+                logs.start();storeLog.addAppender(logs);
             } catch(Exception | AssertionError failure) {
                 try{base.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;
             }
         }
+        InboxStore store(AuthorityJdbc jdbc){return new InboxStore(jdbc,InboxRegistry.load(),Set.of(TYPE),new JdbcPlayerTables(jdbc),ConsumerGate.ALWAYS_OPEN,
+                Notifier.NONE,new InboxMetrics(base.metrics),clock::get,new ServiceCallSignatures(Map.of(InboxCallContract.CALLER,SECRET),clock::get));}
+        /** 同一名主人重新登录：归属纪元推进，归属版本不变。 */
+        void relogin(long epoch)throws SQLException{update("UPDATE player SET owner_epoch=?",epoch);register(identity(1,epoch));}
+        double count(String meter,String...tags){return base.metrics.get(meter).tags(tags).counter().count();}
+        long logged(String fragment){return logs.list.stream().filter(event->event.getFormattedMessage().contains(fragment)).count();}
         void update(String sql,Object...args)throws SQLException{
             try(var connection=base.source.getConnection();var statement=connection.prepareStatement(sql)){
                 statement.setQueryTimeout(3);for(int i=0;i<args.length;i++)statement.setObject(i+1,args[i]);statement.executeUpdate();
@@ -72,6 +88,11 @@ final class InboxOwnerAdmissionTest {
         FetchPlayerInboxRequest request(RoleAdmissionIdentity original){return FetchPlayerInboxRequest.newBuilder().setPlayerId(1).setDomain(DOMAIN)
                 .setOwnerEpoch(original.getOwnerEpoch()).setCorrelationId(17).setMaxItems(16).setSceneNodeId(5).setAdmission(original).build();}
         FetchPlayerInboxResponse fetch(RoleAdmissionIdentity original)throws SQLException{return store.fetch(budget(),sign(InboxCallContract.FETCH,request(original)),"fixture");}
+        /** 带上存档里的水位拉取；回投递到的条目号。 */
+        List<Long> fetch(InboxStore from,long epoch,long decidedThrough)throws SQLException{
+            var request=request(identity(1,epoch)).toBuilder().setConsumerDecidedThrough(decidedThrough).build();
+            return from.fetch(budget(),sign(InboxCallContract.FETCH,request),"fixture").getItemsList().stream().map(PlayerInboxItem::getSeq).toList();
+        }
         AckPlayerInboxRequest ackRequest(RoleAdmissionIdentity original,long seq,long request){return AckPlayerInboxRequest.newBuilder().setPlayerId(1).setDomain(DOMAIN)
                 .setOwnerEpoch(original.getOwnerEpoch()).setCorrelationId(18).setSceneNodeId(5).setAdmission(original)
                 .addDecisions(PlayerInboxDecisionReport.newBuilder().setSeq(seq).setRequestId(request).setOutcome(PlayerInboxOutcome.PLAYER_INBOX_OUTCOME_APPLIED)).build();}
@@ -79,7 +100,7 @@ final class InboxOwnerAdmissionTest {
             return store.ack(budget(),sign(InboxCallContract.ACK,ackRequest(original,seq,request)),"fixture");
         }
         <T extends com.google.protobuf.Message>T sign(String method,T request){return ServiceCallSignatures.sign(method,request,InboxCallContract.CALLER,SECRET,clock.get());}
-        @Override public void close()throws SQLException{base.close();}
+        @Override public void close()throws SQLException{storeLog.detachAppender(logs);base.close();}
     }
 
     @Test void 新命令捕原owner_终态永久收据跨换主和签发窗仍不复活()throws Exception{
@@ -136,13 +157,11 @@ final class InboxOwnerAdmissionTest {
             assertThrows(SQLException.class,()->f.ack(identity(2,2),first.seq(),701));assertEquals(1,f.item(701).getState());assertEquals(0,f.item(701).getDeliveryCount());
             var admin=new InboxAdminStore(f.base.jdbc,InboxRegistry.load(),new JdbcPlayerTables(f.base.jdbc),new InboxMetrics(f.base.metrics),f.clock::get);
             assertThrows(SQLException.class,()->admin.voidItem(budget(),new InboxAdminStore.VoidParams(1,DOMAIN,first.seq(),PlayerInboxVoidReason.PLAYER_INBOX_VOID_CANCELLED,
-                    "fixture","audit","fixture",PlayerInboxVoidMode.PLAYER_INBOX_VOID_MODE_NORMAL)));
+                    "fixture","audit","fixture",PlayerInboxVoidMode.PLAYER_INBOX_VOID_MODE_NORMAL,
+                    com.game.proto.common.base.AdminApproval.getDefaultInstance())));
             f.update("UPDATE player SET account='fixture-owner',owner_revision=1,owner_epoch=1");f.update("UPDATE player_inbox_item SET state=99");
             assertThrows(SQLException.class,()->f.fetch(identity(1,1)));assertThrows(SQLException.class,()->f.enqueue(703));
             assertThrows(SQLException.class,()->f.store.enqueue(budget(),f.params(701)));
-            try(var c=f.base.source.getConnection()){assertThrows(SQLException.class,()->InboxTables.checkOwnerOriginals(c));}
-            f.update("UPDATE player_inbox_item SET state=1,owner_revision=NULL");
-            try(var c=f.base.source.getConnection()){assertThrows(SQLException.class,()->InboxTables.checkOwnerOriginals(c));}
         }
     }
 
@@ -153,6 +172,55 @@ final class InboxOwnerAdmissionTest {
             f.update("UPDATE player_final_save SET admission_proto=?",SceneAdmissionAuthority.original(identity(1,1)));
             assertEquals(PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM,f.fetch(identity(1,1)).getFence());
             assertEquals(PlayerInboxAckResult.PLAYER_INBOX_ACK_UNKNOWN_SEQ,f.ack(identity(1,1),1,801).getResults(0).getResult());
+            assertEquals(1,f.count("game.inbox.ack","result","unknown_seq"),"流不在了也要计数报警");
+        }
+    }
+
+    @Test void 存档落后于收件箱_换归属头一次拉取就报_条目照常投递且终态不翻转()throws Exception{
+        try(var f=new Fixture()){
+            long a=f.enqueue(911).seq(),b=f.enqueue(912).seq(),voided=f.enqueue(913).seq();
+            f.fetch(identity(1,1));f.ack(identity(1,1),a,911);f.ack(identity(1,1),b,912);
+            f.update("UPDATE player_inbox_item SET state=?,finalized_by=? WHERE request_id=913",PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED_VALUE,
+                    PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_ADMIN_VALUE);
+            long open=f.enqueue(914).seq();assertTrue(voided<open);
+
+            f.relogin(6);assertEquals(List.of(open),f.fetch(f.store,6,b));
+            assertEquals(0,f.count("game.inbox.cursor.behind"),"存档完好，水位之上只有运维作废的");
+            f.relogin(7);assertEquals(List.of(open),f.fetch(f.store,7,a));
+            assertEquals(1,f.count("game.inbox.cursor.behind"),"存档退回到只剩 a");assertEquals(1,f.logged("acked_seqs=["+b+"]"));
+            assertEquals(List.of(open),f.fetch(f.store,7,a));assertEquals(1,f.count("game.inbox.cursor.behind"),"同一归属再拉不重复报");
+            f.relogin(8);assertEquals(List.of(open),f.fetch(f.store,8,0));
+            assertEquals(2,f.count("game.inbox.cursor.behind"),"存档整份没了");assertEquals(1,f.logged("acked_seqs=["+a+", "+b+"]"));
+            for(long request:List.of(911L,912L)){
+                assertEquals(PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED_VALUE,f.item(request).getState());assertEquals(1,f.item(request).getDeliveryCount());
+            }
+        }
+    }
+
+    @Test void 存档落后的报警不随事务丢_死锁重跑只报一次_提交结局未知也报()throws Exception{
+        try(var f=new Fixture()){
+            long a=f.enqueue(921).seq();f.fetch(identity(1,1));f.ack(identity(1,1),a,921);long open=f.enqueue(922).seq();
+
+            var deadlocked=new AtomicBoolean();
+            var retried=f.store(new AuthorityJdbc(InboxRouteFenceTest.rewritingSql(f.base.source,sql->{
+                if(sql.startsWith("UPDATE player_inbox_item SET `delivery_count`")&&deadlocked.compareAndSet(false,true))throw new SQLException("deadlock","40001",1213);
+                return sql;
+            })));
+            f.relogin(2);assertEquals(List.of(open),f.fetch(retried,2,0));assertTrue(deadlocked.get());
+            assertEquals(1,f.count("game.inbox.cursor.behind"));assertEquals(1,f.logged("acked_seqs=["+a+"]"));
+
+            var unknown=f.store(new AuthorityJdbc(InboxRouteFenceTest.forward(DataSource.class,(method,args)->{
+                Object result=method.invoke(f.base.source,args);
+                if(!(result instanceof Connection connection))return result;
+                return InboxRouteFenceTest.forward(Connection.class,(call,callArgs)->{
+                    Object value=call.invoke(connection,callArgs);
+                    if(call.getName().equals("commit"))throw new SQLException("commit reply lost");
+                    return value;
+                });
+            })));
+            f.relogin(3);assertThrows(SQLException.class,()->f.fetch(unknown,3,0));
+            assertEquals(2,f.count("game.inbox.cursor.behind"),"事务其实提交了：场景重发时判同一归属、不再核对，这里不报就漏了");
+            assertEquals(List.of(open),f.fetch(f.store,3,0));assertEquals(2,f.count("game.inbox.cursor.behind"));
         }
     }
 
@@ -169,7 +237,8 @@ final class InboxOwnerAdmissionTest {
             LedgerReader oldSnapshot=(d,p)->new LedgerReader.Read(true,stale);
             var admin=new InboxAdminStore(f.base.jdbc,InboxRegistry.load(),oldSnapshot,new InboxMetrics(f.base.metrics),f.clock::get);
             var response=admin.voidItem(budget(),new InboxAdminStore.VoidParams(1,DOMAIN,first.seq(),PlayerInboxVoidReason.PLAYER_INBOX_VOID_CANCELLED,
-                    "fixture","audit-proof","fixture",PlayerInboxVoidMode.PLAYER_INBOX_VOID_MODE_FORCE_MISMATCH));
+                    "fixture","audit-proof","fixture",PlayerInboxVoidMode.PLAYER_INBOX_VOID_MODE_FORCE_MISMATCH,
+                    com.game.proto.common.base.AdminApproval.getDefaultInstance()));
             assertEquals(PlayerInboxForceVoidVerdict.PLAYER_INBOX_FORCE_VOID_REQUEST_IN_LEDGER,response.getForceVerdict());
             assertEquals(1,f.item(851).getState());assertEquals(1,f.value("SELECT open_count FROM player_inbox_stream"));
         }

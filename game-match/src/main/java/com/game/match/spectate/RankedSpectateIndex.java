@@ -34,6 +34,6 @@ public interface RankedSpectateIndex {
     /** 清扫全部 16 桶中早于 cutoffMs 的过期成员。 */
     long sweepExpired(long cutoffMs);
 
-    /** 读取当前活跃高段排位局 battle_id（含 1 秒进程内大厅缓存，按 createdAtMs 降序至多返回 limit 条）。 */
+    /** 读取当前活跃高段排位局 battle_id，按 createdAtMs 降序至多返回 limit 条；不缓存，164 缓存的是组好的一页。 */
     List<Long> activeBattles(int limit, long nowMs, Deadline deadline);
 }

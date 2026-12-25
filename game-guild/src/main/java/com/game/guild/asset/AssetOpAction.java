@@ -11,6 +11,8 @@ public enum AssetOpAction {
     AWAIT_DURABLE("await_durable"),
     /** 暂时条件（冻结 / 战斗 / 背包满 / 不在线 / 传输失败）：按退避重投。 */
     RETRY("retry"),
+    /** {@link #RETRY} 里玩家确实离线、又已试过几次的那一部分：改走停放档，等他上线时由落地唤醒处理（{@link AssetOpDecisions#shouldPark}）。 */
+    OFFLINE("offline"),
     /** 不该发生的情况（UNKNOWN、结局翻转、坏流号）：打日志 + 计数 + 长退避，<b>绝不终结</b>。 */
     ALERT("alert");
 

@@ -261,8 +261,9 @@ class MatchApplicationContextTest {
                     .hasSingleBean(MatchLifecycle.class)
                     .hasSingleBean(MatchLeaseHealthIndicator.class)
                     .hasSingleBean(MatchStartupChecks.Passed.class)
+                    .hasSingleBean(com.game.match.ranked.PlayModeCatalog.class)
                     .hasSingleBean(FilterRegistrationBean.class);
-            assertThat(context.getBean(MatchStartupChecks.Passed.class)).isEqualTo(new MatchStartupChecks.Passed(4200, 1));
+            assertThat(context.getBean(MatchStartupChecks.Passed.class)).isEqualTo(new MatchStartupChecks.Passed(4200));
             assertThat(redis.leaseAcquisitions()).isEqualTo(1);
             assertThat(context.getBean(MatchIds.class).leaseValid()).isTrue();
             assertThat(context.getBean(MatchLeaseHealthIndicator.class).health().getStatus()).isEqualTo(Status.UP);
@@ -403,7 +404,7 @@ class MatchApplicationContextTest {
         runner.withPropertyValues("game.namespace=nstest", "game.match.kafka.topic-generation=9644").run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context.getBean(RedisKeys.class).prefix()).isEqualTo("nstest:");
-            verify(redis.client).getBucket(startsWith("nstest:node-id:match:0:"), any(Codec.class));
+            verify(redis.client).getBucket(startsWith("nstest:node-id:match:{z:0}:"), any(Codec.class));
             verify(redis.client, never()).getBucket(startsWith("game:"), any(Codec.class));
             assertThat(context.getBean(BattleResultIngest.class).topic()).isEqualTo("nstest-battle-result-g9644");
         });
@@ -463,24 +464,6 @@ class MatchApplicationContextTest {
     }
 
     @Test
-    void PVE组队人数表的副本id不在Dungeon表里_拒启_不去占号() {
-        runner.withPropertyValues("game.match.pve-team-size-by-config-id.1=5", "game.match.pve-team-size-by-config-id.987654=5").run(context -> {
-            assertThat(context).hasFailed();
-            assertThat(rootCause(context.getStartupFailure())).isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("启动门禁未通过").hasMessageContaining("副本 id 987654 ").hasMessageContaining("不在 Dungeon 表里");
-        });
-        assertThat(redis.leaseAcquisitions()).as("门禁没过：不去占雪花 worker").isZero();
-    }
-
-    @Test
-    void PVE组队人数表的值小于1_拒启() {
-        runner.withPropertyValues("game.match.pve-team-size-by-config-id.1=0").run(context -> {
-            assertThat(context).hasFailed();
-            assertThat(context.getStartupFailure()).hasStackTraceContaining("pve-team-size-by-config-id[1] 必须 ≥ 1");
-        });
-    }
-
-    @Test
     void Redis预算断言不过_单条命令最坏耗时超过6100毫秒_拒启_不去占号() {
         runner.withPropertyValues("game.redis.timeout-ms=3000").run(context -> {
             assertThat(context).hasFailed();
@@ -490,15 +473,6 @@ class MatchApplicationContextTest {
         assertThat(redis.leaseAcquisitions()).isZero();
         runner.withPropertyValues("game.redis.timeout-ms=3000", "game.redis.retry-attempts=0").run(context ->
                 assertThat(context).as("同样的超时、不重试：最坏 3000 ms，通过").hasNotFailed());
-    }
-
-    @Test
-    void 两项门禁同时不过_一条异常里列全() {
-        runner.withPropertyValues("game.redis.timeout-ms=5000", "game.match.pve-team-size-by-config-id.555555=3").run(context -> {
-            assertThat(context).hasFailed();
-            assertThat(rootCause(context.getStartupFailure()))
-                    .hasMessageContaining("副本 id 555555 ").hasMessageContaining("Redis 单条命令的最坏耗时 10200 ms");
-        });
     }
 
     @Test
@@ -675,12 +649,17 @@ class MatchApplicationContextTest {
                 assertThat(adminStatus(context, path, "tok-for-context-test")).as("prod：dev 口 403 %s", path).isEqualTo(403);
                 assertThat(adminStatus(context, path, "wrong")).as("令牌仍是第一道闸").isEqualTo(401);
             }
-            // prod 模式下未显式开启 content-guard-enabled 时，UGC 审核必须 fail-closed 拒收，不得静默放行
-            var tournament = context.getBean(com.game.match.tournament.TournamentService.class);
-            var squadResp = tournament.createSquad(1001L, 1,
-                    com.game.proto.match.CreateTournamentSquadRequest.newBuilder().setSquadName("青云战队").build());
-            assertThat(squadResp.getErrorMessage().getId())
-                    .isEqualTo(com.game.table.MatchErrorTip.match_error.kMatchTournamentSquadNameInvalid_VALUE);
+            // prod 模式下没开 content-guard-enabled 时，玩家自由文本一律收不进来，不得静默放行
+            RatingTestDatabase db = context.getBean(RatingTestDatabase.class);
+            db.update("INSERT INTO player (player_id, name, level) VALUES (?, ?, ?)", 1001L, "青云", 20);
+            var reply = (MatchMethodHandler.Reply.Body) context.getBean("createTournamentSquadHandler", MatchMethodHandler.class).handle(
+                    com.game.api.proto.SessionContext.newBuilder().setPlayerId(1001).setZoneId(1).build(),
+                    com.game.proto.match.CreateTournamentSquadRequest.newBuilder().setSquadName("青云战队").build().toByteString(),
+                    com.game.common.deadline.Deadline.after(4_500));
+            assertThat(com.game.proto.match.CreateTournamentSquadResponse.parseFrom(reply.bytes()).getErrorMessage().getId())
+                    .isEqualTo(com.game.table.MatchErrorTip.match_error.kMatchInternal_VALUE);
+            assertThat(db.count("match_tournament_squad")).isZero();
+            assertThat(output.getOut()).contains("[tournament] game.match.content-guard-enabled is off in prod mode, all player text will be refused");
         });
     }
 

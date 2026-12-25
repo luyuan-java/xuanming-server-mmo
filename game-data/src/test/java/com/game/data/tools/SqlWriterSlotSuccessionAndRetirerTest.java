@@ -101,8 +101,8 @@ class SqlWriterSlotSuccessionAndRetirerTest {
             assertThat(res1.replayed()).isFalse();
             assertThat(res1.retiredPredecessorReceipt()).isNull();
             assertThat(res1.registerReceipt().getCatalogRevision()).isEqualTo(2L);
-            assertThat(catalog.countActiveWriters(c)).isEqualTo(1L);
-            assertThat(catalog.countSlotRows(c)).isEqualTo(64L);
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isEqualTo(1L);
+            assertThat(WriterSlotRows.slots(c, SCHEMA)).isEqualTo(64L);
 
             // 旧 boot_seq 抢跑/重放拒绝
             assertThatThrownBy(() -> catalog.registerSlotGeneration(c, registerReq(gen, "match_slot_0", 1L, ""), 1001L))
@@ -138,10 +138,10 @@ class SqlWriterSlotSuccessionAndRetirerTest {
             assertThat(retireProto.getSuccessorRequestId()).isEqualTo(r2.getRequestId());
 
             // 整表 slot 行恒为 ACTIVE * 64，上一代 slot 已被彻底删除（0 行）
-            assertThat(catalog.countActiveWriters(c)).isEqualTo(1L);
-            assertThat(catalog.countSlotRows(c)).isEqualTo(64L);
-            assertThat(catalog.countSlotRowsForWriter(c, r1.getWriter().getWriterKey())).isZero();
-            assertThat(catalog.countSlotRowsForWriter(c, r2.getWriter().getWriterKey())).isEqualTo(64L);
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isEqualTo(1L);
+            assertThat(WriterSlotRows.slots(c, SCHEMA)).isEqualTo(64L);
+            assertThat(WriterSlotRows.slotsOf(c, SCHEMA, r1.getWriter().getWriterKey())).isZero();
+            assertThat(WriterSlotRows.slotsOf(c, SCHEMA, r2.getWriter().getWriterKey())).isEqualTo(64L);
 
             // 已被换代的代 1 再次人工退休：确定返回 GenerationAlreadyEndedException
             var staleRetire = SqlWriterLifecycleReceipt.Request.newBuilder()
@@ -165,13 +165,13 @@ class SqlWriterSlotSuccessionAndRetirerTest {
             var m1 = catalog.retireGeneration(c, manualRetire, 3000L);
             var m2 = catalog.retireGeneration(c, manualRetire, 3001L);
             assertThat(m2).isEqualTo(m1);
-            assertThat(catalog.countActiveWriters(c)).isZero();
-            assertThat(catalog.countSlotRows(c)).isZero();
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isZero();
+            assertThat(WriterSlotRows.slots(c, SCHEMA)).isZero();
 
             var r3 = registerReq(gen, "match_slot_0", 3L, "k8s-sa:prod/registrar/uid-1");
             catalog.registerSlotGeneration(c, r3, 4000L);
-            assertThat(catalog.countActiveWriters(c)).isEqualTo(1L);
-            assertThat(catalog.countSlotRows(c)).isEqualTo(64L);
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isEqualTo(1L);
+            assertThat(WriterSlotRows.slots(c, SCHEMA)).isEqualTo(64L);
         }
 
         // TestLockedSlotsOutcome 分类边界
@@ -198,7 +198,7 @@ class SqlWriterSlotSuccessionAndRetirerTest {
                     DEPLOY_DIGEST, SqlWriterBootGrant.LockPrimitive.LOCK_TOUCH, QUAL_SHA,
                     failRecord, true, () -> { throw new IOException("api unreachable"); }, 1000L))
                     .isInstanceOf(IOException.class);
-            assertThat(catalog.countActiveWriters(c)).isZero();
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isZero();
             assertThat(failRecord).doesNotExist();
 
             // 同 Pod init 重跑幂等重放启动记录
@@ -224,8 +224,8 @@ class SqlWriterSlotSuccessionAndRetirerTest {
                         bootFile, false, null, 2000L + i);
             }
             assertThat(catalog.maxBootSeq(c, ByteString.copyFrom("slot_0", StandardCharsets.UTF_8))).isEqualTo(1100L);
-            assertThat(catalog.countActiveWriters(c)).isEqualTo(1L);
-            assertThat(catalog.countSlotRows(c)).isEqualTo(64L);
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isEqualTo(1L);
+            assertThat(WriterSlotRows.slots(c, SCHEMA)).isEqualTo(64L);
         }
     }
 
@@ -289,14 +289,13 @@ class SqlWriterSlotSuccessionAndRetirerTest {
             assertThat(rMixed.registeredElsewhere()).isEqualTo(5);
             assertThat(rMixed.pending()).isEqualTo(5);
             assertThat(rMixed.failed()).isEqualTo(5);
-            assertThat(rMixed.canDeleteCanaryCronJob()).isFalse();
-            assertThat(catalog.countActiveWriters(c)).isEqualTo(5L);
-            assertThat(catalog.countSlotRows(c)).isEqualTo(5L * 64L);
+            assertThat(rMixed.allSettled()).isFalse();
+            assertThat(WriterSlotRows.activeWriters(c, SCHEMA)).isEqualTo(5L);
+            assertThat(WriterSlotRows.slots(c, SCHEMA)).isEqualTo(5L * 64L);
 
             // 4. 仅含本集群槽位的金丝雀工作负载：再次对账 pending==0 && failed==0，允许自删定时任务
             var rCanaryDone = retirer.reconcile(c, catalog, onlySlot1Roster, allGoneCluster, 3100L);
             assertThat(rCanaryDone.allSettled()).isTrue();
-            assertThat(rCanaryDone.canDeleteCanaryCronJob()).isTrue();
         }
     }
 }

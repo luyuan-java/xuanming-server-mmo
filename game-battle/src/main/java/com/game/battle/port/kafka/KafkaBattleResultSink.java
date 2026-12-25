@@ -40,7 +40,6 @@ import org.slf4j.LoggerFactory;
  * topic {@code <ns>-battle-result-g<代次>}（缺省命名空间下即 {@code game-battle-result-g<代次>}；规格与名字由注入的 {@link BattleResultTopics}
  * 实例给出：3 分区、保留 7 天），key = battle_id 的无符号十进制，
  * value = 契约 {@code contracts.kafka.BattleResultEvent} 的字节。消费方是 game-match 的评分（按 battle_id 幂等；4.6 起 game-guild 用自己的消费组读活动局）。
- * 模式同 scene 的审计管线（{@code AuditPipeline}，architecture.md §4.5）。
  *
  * <p><b>线程</b>：
  * <ul>
@@ -74,9 +73,9 @@ public final class KafkaBattleResultSink implements BattleResultSink, AutoClosea
     public static final String THREAD_NAME = "battle-result-out";
     /** 发送队列的上限（match-spec §5.4）：满了新事件走兜底日志。正在发的那一条不占队列。 */
     public static final int QUEUE_CAPACITY = 1024;
-    /** 没核对通过时，两次核对之间的最短间隔（同 scene 审计管线的 30 s）。 */
+    /** 没核对通过时，两次核对之间的最短间隔。 */
     static final Duration REVERIFY_INTERVAL = Duration.ofSeconds(30);
-    /** {@code producer.send} 的最长阻塞（元数据 / 缓冲；只阻塞发送线程，同 scene 审计的缺省值）。 */
+    /** {@code producer.send} 的最长阻塞（元数据 / 缓冲；只阻塞发送线程）。 */
     static final Duration MAX_BLOCK = Duration.ofSeconds(2);
     /** 停机时等「队列发完 + 在途确认回来」的上限；超出的写兜底日志。 */
     static final Duration CLOSE_BUDGET = Duration.ofSeconds(3);
@@ -183,7 +182,6 @@ public final class KafkaBattleResultSink implements BattleResultSink, AutoClosea
 
     /**
      * 生产方的 Kafka 生产者：幂等（{@code acks = all}，同一会话内重试不重复、不乱序），{@code max.block.ms} 限住发送线程的最长阻塞。
-     * 配置同 scene 的审计生产者。
      */
     static Producer<String, byte[]> kafkaProducer(String bootstrapServers, String clientId, Duration maxBlock) {
         return new KafkaProducer<>(producerConfig(bootstrapServers, clientId, maxBlock), new StringSerializer(), new ByteArraySerializer());

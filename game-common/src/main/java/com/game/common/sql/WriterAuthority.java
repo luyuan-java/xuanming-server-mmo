@@ -11,7 +11,7 @@ import java.sql.*;
 import java.util.*;
 
 /** 已消费的NORMAL启动资格。只读registry与meta；无注册、补片、退休、维护或DDL入口。 */
-public final class WriterAuthority {
+public final class WriterAuthority implements AuthorityConnection.Gate {
     private static final ObjectMapper JSON=new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     private static final Set<String> FIELDS=Set.of("format","writerKey","instanceId","generation","authoritySchema",
             "protectedSchemas","sqlPrincipal","registrationDigest","deploymentId","grantId","grantedMs",
@@ -46,6 +46,7 @@ public final class WriterAuthority {
     private final boolean lockTouch;
     private final byte[] qualification;
     private final List<String> protectedSchemas;
+    private volatile boolean slotPartitionsVerified;
     private Path privateControlDirectory;
     private Map<String,String> privateFileEnvironment=Map.of();
     private final java.util.concurrent.atomic.AtomicInteger nextSlot=new java.util.concurrent.atomic.AtomicInteger(
@@ -178,7 +179,23 @@ public final class WriterAuthority {
         try{return MessageDigest.getInstance("SHA-256").digest(value);}catch(NoSuchAlgorithmException unavailable){throw new IOException(unavailable);}
     }
     private String table(String name){return (char)96+schema+(char)96+"."+name;}
+    /** 连上的就是说好的那个账号；会话的 SQL 词法也得是 {@link AuthoritySql} 认得的那一种。 */
+    static void requireSession(Connection raw,byte[] principal)throws SQLException {
+        boolean h2="H2".equals(raw.getMetaData().getDatabaseProductName());
+        try(var s=raw.createStatement();var r=s.executeQuery(h2?"SELECT CURRENT_USER":"SELECT CURRENT_USER(),@@SESSION.sql_mode")){
+            if(!r.next()||!MessageDigest.isEqual(principal,r.getString(1).getBytes(StandardCharsets.UTF_8)))throw new SQLException("connected as a different SQL account than the declared principal");
+            String mode=h2?"":r.getString(2).toUpperCase(Locale.ROOT);
+            if(mode.contains("NO_BACKSLASH_ESCAPES")||mode.contains("ANSI_QUOTES"))throw new SQLException("SQL词法会话模式未受支持");
+        }
+    }
+    /** 进入事务失败：回滚并复位连接，调用方再抛原来的失败；连复位都失败就说不清连接停在哪，按结局未知报。 */
+    static void undoEntry(Connection raw,Throwable failure)throws SQLException {
+        try{raw.rollback();raw.setAutoCommit(true);}catch(SQLException cleanup){
+            failure.addSuppressed(cleanup);throw new SQLNonTransientConnectionException("authority进入阶段的回滚或复位未知","08007",failure);
+        }
+    }
     /** 在真实physical connection交池之前调用，不能把检查放在已有RR事务中。 */
+    @Override
     public void verifyPhysical(Connection raw)throws SQLException {
         long started=System.nanoTime();
         try {
@@ -187,12 +204,7 @@ public final class WriterAuthority {
             String catalog=raw.getCatalog();
             if(catalog==null||!protectedSchemas.contains(catalog))catalog=raw.getSchema();
             if(catalog==null||!protectedSchemas.contains(catalog))throw new SQLException("连接schema不在固定保护集合");
-            boolean h2="H2".equals(raw.getMetaData().getDatabaseProductName());
-            try(var s=raw.createStatement();var r=s.executeQuery(h2?"SELECT CURRENT_USER":"SELECT CURRENT_USER(),@@SESSION.sql_mode")){
-                if(!r.next()||!MessageDigest.isEqual(principal,r.getString(1).getBytes(StandardCharsets.UTF_8)))throw new SQLException("实际SQL认证主体不匹配启动原件");
-                String mode=h2?"":r.getString(2).toUpperCase(Locale.ROOT);
-                if(mode.contains("NO_BACKSLASH_ESCAPES")||mode.contains("ANSI_QUOTES"))throw new SQLException("SQL词法会话模式未受支持");
-            }
+            requireSession(raw,principal);
             Epoch epoch=current(raw);
             if(maintenanceRun.length!=0&&epoch.run().length!=0&&!Arrays.equals(maintenanceRun,epoch.run()))
                 throw new SQLException("prepare-only boot不属于当前release run");
@@ -272,6 +284,22 @@ public final class WriterAuthority {
                 for(int i=1;i<=meta.getColumnCount();i++)if(meta.isNullable(i)!=ResultSetMetaData.columnNoNulls)throw new SQLException("authority正式列不可空");
             }
         }
+        if(!slotPartitionsVerified){requireSlotPartitions(raw,schema);slotPartitionsVerified=true;}
+    }
+    /** TiDB 上闸门表必须一槽一个分区：没分区的表会让全库写事务的锁挤在一个 Region 上，而分区只能在建表时定，普通身份不补，直接拒启。 */
+    static void requireSlotPartitions(Connection raw,String schema)throws SQLException{
+        if(!raw.getMetaData().getDatabaseProductVersion().toLowerCase(Locale.ROOT).contains("tidb"))return;
+        int partitions=0;boolean bySlot=true;
+        try(var s=raw.prepareStatement("SELECT PARTITION_METHOD,PARTITION_EXPRESSION FROM information_schema.partitions WHERE table_schema=? AND table_name='writer_slot'")){
+            s.setString(1,schema);s.setQueryTimeout(3);
+            try(var r=s.executeQuery()){
+                while(r.next()){
+                    String method=r.getString(1),expression=r.getString(2);partitions++;
+                    bySlot&="HASH".equalsIgnoreCase(method)&&expression!=null&&"slot".equalsIgnoreCase(expression.replace("`",""));
+                }
+            }
+        }
+        if(!bySlot||partitions!=64)throw new SQLException("writer_slot must be hash-partitioned by slot into 64 partitions on TiDB, and partitioning is fixed at creation: recreate the database with fresh-schema");
     }
     private void verifySlots(Connection raw,Epoch epoch)throws SQLException{
         try(var s=raw.prepareStatement("SELECT slot,generation,writer_epoch,state,lock_touch FROM "+table("writer_slot")+" WHERE writer_key=? ORDER BY slot")){
@@ -304,7 +332,8 @@ public final class WriterAuthority {
         }
     }
     /** 事务外纯读专用读闸门（主仓第 21 条）：只核一次 route_meta 的世代与 writable，不开事务、不锁不改 writer_slot；冻结时仍挡回。 */
-    void verifyReadGate(Connection raw) throws SQLException {
+    @Override
+    public void verifyReadGate(Connection raw) throws SQLException {
         long started = System.nanoTime();
         try {
             requireOpen();
@@ -348,7 +377,8 @@ public final class WriterAuthority {
     }
 
     /** normal唯一事务入口：pre-BEGIN强E → own-slot CURRENT ACTIVE锁（LOCK_TOUCH 命中即跳过回读）→ 合并读 meta+registry。 */
-    void begin(Connection raw)throws SQLException {
+    @Override
+    public void begin(Connection raw)throws SQLException {
         requireOpen();
         if(!raw.getAutoCommit())throw new SQLException("禁止在旧事务snapshot内做epoch预读");
         long beforeStart = System.nanoTime();
@@ -382,9 +412,7 @@ public final class WriterAuthority {
             Epoch after = verifyMetaAndRegistryMerged(raw);
             if(after.value()!=before.value()||after.catalog()!=before.catalog())throw new SQLException("epoch/catalog在事务进入期间变化","40001");
         } catch(SQLException|RuntimeException|Error failure){
-            try{raw.rollback();raw.setAutoCommit(true);}catch(SQLException cleanup){
-                failure.addSuppressed(cleanup);throw new SQLNonTransientConnectionException("authority进入阶段的回滚或复位未知","08007",failure);
-            }
+            undoEntry(raw,failure);
             throw failure;
         } finally {
             gateObserver.observe(schema, PHASE_ENTER, System.nanoTime() - enterStart);

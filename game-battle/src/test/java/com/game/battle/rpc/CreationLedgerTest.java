@@ -12,7 +12,10 @@ class CreationLedgerTest {
     @Test void exactRequestReplaysAndTombstoneBlocksLateCreate(){
         var r=request();assertTrue(ledger.admit(r,1000,false));ledger.created(r);assertTrue(ledger.admit(r,2000,true));
         assertFalse(ledger.admit(r.toBuilder().setSeed(4).build(),2000,true));
-        ledger.destroy(DestroyBattleRequest.newBuilder().setBattleId(7).setTargetInstanceId("instance").setPlacementOperationId("operation").build(),2000,true);
+        var destroy=DestroyBattleRequest.newBuilder().setBattleId(7).setTargetInstanceId("instance").setPlacementOperationId("operation").build();
+        assertFalse(ledger.destroy(destroy,2000,true),"房间还在：不论原因都不销毁、不立墓碑");
+        assertTrue(ledger.admit(r,2000,true),"原操作照常幂等命中");
+        assertTrue(ledger.destroy(destroy,2500,false));
         assertFalse(ledger.admit(r,3000,false));
         assertEquals(BattleCreationState.BATTLE_CREATION_ABORTED,ledger.query(QueryBattleCreationRequest.newBuilder().setBattleId(7)
                 .setTargetInstanceId("instance").setPlacementOperationId("operation").build(),false).getState());

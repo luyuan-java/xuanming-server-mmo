@@ -84,7 +84,7 @@ class AssetStoreLockOrderMysqlTest {
     @Test
     void 毒行推迟排在提前截止之后() throws Exception {
         runBehindWriter(9_995_002, 2, () -> {
-            store.markPoison(9_995_002, TOKEN, NOW + 2, NOW + 3_600_000, roomy());
+            store.markPoison(new GuildAssetStore.OpKey(9_995_002, PLAYER), TOKEN, NOW + 2, NOW + 3_600_000, roomy());
             return null;
         }, rec -> {
             assertThat(rec.getNextAttemptMs()).as("毒行推迟排在 B 之后写入").isEqualTo(NOW + 3_600_000);
@@ -104,10 +104,10 @@ class AssetStoreLockOrderMysqlTest {
         long commitElapsed;
         try {
             // 与生产的 accelerateDonationDeadlines 同序：先主键点锁，再带复核条件点改
-            execOn(writer, JdbcEconomyStore.LOCK_ASSET_OP, opId);
+            execOn(writer, JdbcEconomyStore.LOCK_ASSET_OP, opId, PLAYER);
             execOn(writer, "UPDATE guild_asset_op SET `deadline_ms` = ?, `next_attempt_ms` = LEAST(`next_attempt_ms`, ?),"
-                    + " `updated_ms` = ? WHERE `op_id` = ? AND `status` = ? AND `deadline_ms` > ?", acceleratedAt, acceleratedAt,
-                    acceleratedAt, opId, GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING_VALUE, acceleratedAt);
+                    + " `updated_ms` = ? WHERE `op_id` = ? AND `player_id` = ? AND `status` = ? AND `deadline_ms` > ?", acceleratedAt,
+                    acceleratedAt, acceleratedAt, opId, PLAYER, GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING_VALUE, acceleratedAt);
             done = CompletableFuture.supplyAsync(() -> {
                 try {
                     return backgroundWrite.call();

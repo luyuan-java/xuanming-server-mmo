@@ -51,6 +51,8 @@ final class BattleRoom {
     final NavigableMap<Long, DirectLink> directByPlayer = new TreeMap<>(Long::compareUnsigned);
     /** 未成年人防沉迷直连截止记录（0 = 不限的不入表；ended 只升不降，防墙钟回拨重新放开）。 */
     final Map<Long, MinorPlayLimit> minorPlayLimits = new HashMap<>();
+    /** 挂机月卡中途断线转托管到期时刻（Unix ms；0 = 不托管的不入表）。 */
+    final Map<Long, Long> afkHostingUntilMs = new HashMap<>();
 
     static final class MinorPlayLimit {
         final long deadlineMs;
@@ -61,7 +63,7 @@ final class BattleRoom {
         }
     }
 
-    /** 回合截止计时器。 */
+    /** 下一次开打的计时器（{@code scheduleNextRound}）。 */
     Cancellable roundTimer = Cancellable.NONE;
     /** 论剑 V3 战前 15 秒明牌变阵截止计时器。 */
     Cancellable prepTimer = Cancellable.NONE;
@@ -73,7 +75,12 @@ final class BattleRoom {
     Cancellable confirmResendTimer = Cancellable.NONE;
     /** 观战中继通道心跳计时器（§15.10：停服待确认房间保持到拆除前，不随 {@link #cancelTimers()} 撤销）。 */
     Cancellable spectateKeepaliveTimer = Cancellable.NONE;
-    /** 当前回合截止（Unix ms），回填进各类 state 的 {@code action_deadline_ms}。 */
+    /**
+     * 一回合三段（battle-node-spec §4.4）：上一回合的战斗演到 {@code roundEndStartMs}，回合结束停到 {@code actionWindowStartMs}，
+     * 收集指令到 {@code actionDeadlineMs}。都是 Unix ms，在 {@code beginNextRound} 一次定死；变阵期为 0。
+     */
+    long roundEndStartMs;
+    long actionWindowStartMs;
     long actionDeadlineMs;
     /** 论剑 V3 战前明牌变阵截止（Unix ms），回填进 {@code BattlePrepState.deadline_ms}。 */
     long prepDeadlineMs;
@@ -114,11 +121,11 @@ final class BattleRoom {
         final BattleMetrics.RoomEnd endReason;
         int failures;
         boolean inFlight;
+        /** 快速重投跨度已用尽，或原件超限、永远投不出去：计入滞留房间。 */
+        boolean stuck;
         Cancellable retryTimer = Cancellable.NONE;
-        PendingCompletion(BattleResultEvent event,TurnResultS2C finalTurn,BattleStateS2C visibleBefore,
-                          eSpectateEndReason spectateReason,BattleMetrics.RoomEnd endReason) {
-            this(event,null,finalTurn,visibleBefore,spectateReason,endReason);
-        }
+        /** 到点转滞留；滞留之后是到点本地删房。 */
+        Cancellable phaseTimer = Cancellable.NONE;
         PendingCompletion(BattleResultEvent event,BattleReplayEnvelope replay,TurnResultS2C finalTurn,BattleStateS2C visibleBefore,
                           eSpectateEndReason spectateReason,BattleMetrics.RoomEnd endReason) {
             this.event=event;this.original=event.toByteString();this.replay=replay;this.finalTurn=finalTurn;this.visibleBefore=visibleBefore;
@@ -167,7 +174,10 @@ final class BattleRoom {
         minorPlayDeadlineTimer.cancel();
         minorPlayDeadlineTimer = Cancellable.NONE;
         confirmResendTimer.cancel();
-        if (pendingCompletion != null) pendingCompletion.retryTimer.cancel();
+        if (pendingCompletion != null) {
+            pendingCompletion.retryTimer.cancel();
+            pendingCompletion.phaseTimer.cancel();
+        }
     }
 
     /** 该玩家在本房间的直连票据过期时刻：无限制取房间作废期限，未成年人再按直连截止时刻封顶。 */

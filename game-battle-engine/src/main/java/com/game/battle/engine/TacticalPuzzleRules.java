@@ -1,5 +1,6 @@
 package com.game.battle.engine;
 
+import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.TacticalPuzzleBattleContext;
 import com.game.proto.TacticalPuzzleEnemySpec;
 import com.game.proto.TacticalPuzzleSpec;
@@ -40,27 +41,6 @@ public final class TacticalPuzzleRules {
     public static final int MAX_SPEED_DELTA_PCT = 30;
     public static final int MAX_ENEMY_BUFF_KIND = 4;
     public static final int MAX_LEYLINE_ELEMENT = 5;
-
-    public static boolean isAllowedPresetSkill(int charPresetId, int petPresetId, int skillId) {
-        if (skillId == 0) {
-            return true;
-        }
-        boolean inChar = switch (charPresetId) {
-            case 101 -> skillId == 10002 || skillId == 10039 || skillId == 10025 || skillId == 10035;
-            case 102 -> skillId == 10006 || skillId == 10020 || skillId == 10034 || skillId == 10041;
-            case 103 -> skillId == 10010 || skillId == 10033 || skillId == 10040 || skillId == 10026;
-            default -> false;
-        };
-        if (inChar) {
-            return true;
-        }
-        return switch (petPresetId) {
-            case 201 -> skillId == 10002 || skillId == 10018 || skillId == 10016 || skillId == 13005;
-            case 202 -> skillId == 10006 || skillId == 10019 || skillId == 10034 || skillId == 13006;
-            case 203 -> skillId == 10014 || skillId == 10010 || skillId == 11006 || skillId == 11005;
-            default -> false;
-        };
-    }
 
     public static final int SHIELD_BUFF_ID = 100400;
     public static final int DEBUFF_ATK_DOWN_BUFF_ID = 100031;
@@ -145,9 +125,6 @@ public final class TacticalPuzzleRules {
         if (leylineVal < 0 || leylineVal > MAX_LEYLINE_ELEMENT) {
             return false;
         }
-        if (!isAllowedPresetSkill(charPreset, petPreset, spec.getBannedSkillId())) {
-            return false;
-        }
         int enemyCount = spec.getEnemiesCount();
         if (enemyCount < MIN_ENEMIES || enemyCount > MAX_ENEMIES) {
             return false;
@@ -177,21 +154,21 @@ public final class TacticalPuzzleRules {
         return true;
     }
 
-    public static boolean isValidContext(TacticalPuzzleBattleContext ctx) {
-        return ctx != null
-                && ctx.getPuzzleId() != 0L
-                && ctx.getSpecRevision() != 0
-                && ctx.hasSpec()
-                && isValidSpec(ctx.getSpec());
+    /**
+     * 破局者本人或其灵宠是否带着某招。快照由 scene 按 RankedPreset 表填好（追击等被动也在 skill_ranks 里），所以直接看快照，
+     * 不在引擎里另抄一份预设技能：抄了，预设一改就对不上。
+     */
+    private static boolean solverCarriesSkill(BattlePlayerSnapshot solver, int skillId) {
+        return solver.containsSkillRanks(skillId)
+                || solver.getPetsList().stream().anyMatch(pet -> pet.containsSkillRanks(skillId));
     }
 
-    /** 按 (puzzleId, specRevision) 确定性派生非零战斗 RNG 种子（与 Go puzzle.DeterministicSeed 逐位同源）。 */
-    public static long deterministicSeed(long puzzleId, int specRevision) {
-        long x = puzzleId ^ (Integer.toUnsignedLong(specRevision) * 0x9E3779B97F4A7C15L) ^ 0xA0761D6478BD642FL;
-        x += 0x9E3779B97F4A7C15L;
-        x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
-        x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
-        x = x ^ (x >>> 31);
-        return x == 0L ? 1L : x;
+    /** @param solver 本局唯一的破局者快照；禁招（0 = 不禁）只能选这份快照里带着的技能 */
+    public static boolean isValidContext(TacticalPuzzleBattleContext ctx, BattlePlayerSnapshot solver) {
+        return ctx.getPuzzleId() != 0L
+                && ctx.getSpecRevision() != 0
+                && ctx.hasSpec()
+                && isValidSpec(ctx.getSpec())
+                && (ctx.getSpec().getBannedSkillId() == 0 || solverCarriesSkill(solver, ctx.getSpec().getBannedSkillId()));
     }
 }

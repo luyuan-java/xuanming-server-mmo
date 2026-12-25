@@ -1,8 +1,8 @@
 package com.game.guild.push;
 
 import com.game.discovery.presence.PlayerPushes;
-import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.proto.MessageContent;
+import com.game.proto.SyncDomain;
 import com.game.proto.guild.GuildChangeKind;
 import com.game.proto.guild.GuildChangedS2C;
 import java.time.Duration;
@@ -10,10 +10,12 @@ import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,7 +36,8 @@ import org.slf4j.LoggerFactory;
  * 结局按<b>收件人</b>计（{@code game_guild_pushes_total{kind, outcome}}）：SENT → ok，OFFLINE → offline，GATE_UNREACHABLE → error；
  * 整个 stage 异常（在线目录读失败）→ 全体 session_error；超出推送上限 → 全体 error（D7）。
  *
- * <p>4.5 的 FUNDS_CHANGED 9 / DELIVERY_DONE 13 只推本人（{@link #assetFinalized}），LEVEL_UP 10 推全帮除操作者（{@link #levelUp}）。线程安全。
+ * <p>推送是在线时的提示，落地摘要（{@link #bumpDigest}）是落地后的提示：传送、断线、下线期间推送会丢且不补发，客户端落地后比对摘要、
+ * 只拉变了的域。两者写在同一处、守同样的时序。线程安全。
  */
 public final class GuildPushes {
 
@@ -81,31 +84,49 @@ public final class GuildPushes {
     /** 未知的 kind 一律归到这个标签（基线 changeKindLabel 的 default）。 */
     public static final String OTHER_KIND = "other";
 
-    /** kind 标签的固定集合：15 个有意义的值 + other（基线 push.go:232-269，含 4.5 / 4.6、改名与帮徽；指标启动即全部预建）。 */
+    /** kind 标签的固定集合：每个有意义的值 + other（基线 changeKindLabel；指标启动即全部预建）。 */
     public static final List<String> KIND_LABELS = List.of("member_joined", "member_left", "member_kicked", "role_changed",
             "leader_transferred", "disbanded", "application_received", "application_rejected", "funds_changed", "level_up",
-            "announcement_changed", "activity_changed", "delivery_done", "renamed", "emblem_changed", OTHER_KIND);
+            "announcement_changed", "activity_changed", "delivery_done", "renamed", "war_updated", "emblem_changed",
+            "emblem_unlock_not_charged", "war_bounty_activated", "war_bounty_escrow_failed", "war_credit_not_delivered",
+            "emblem_unlock_refunding", OTHER_KIND);
 
     private final Pusher pusher;
     private final PushMetrics metrics;
     private final int messageId;
     private final int warAlertMessageId;
     private final long timeoutMillis;
+    private final BiConsumer<Collection<Long>, List<SyncDomain>> syncDigests;
 
-    /**
-     * @param messageId 220 NotifyGuildChanged 的消息号（取自 {@code MessageIdRegistry}，不写数字）
-     * @param timeout   一批推送的上界（{@code game.guild.push-timeout}）
-     */
+    /** 测试用：不发帮战预警、不递增摘要。 */
     public GuildPushes(Pusher pusher, PushMetrics metrics, int messageId, Duration timeout) {
-        this(pusher, metrics, messageId, 0, timeout);
+        this(pusher, metrics, messageId, 0, timeout, (players, domains) -> {
+        });
     }
 
-    public GuildPushes(Pusher pusher, PushMetrics metrics, int messageId, int warAlertMessageId, Duration timeout) {
+    /**
+     * @param messageId   220 NotifyGuildChanged 的消息号（取自 {@code MessageIdRegistry}，不写数字）
+     * @param timeout     一批推送的上界（{@code game.guild.push-timeout}）
+     * @param syncDigests 给一组玩家递增落地摘要的若干域（{@code PlayerSyncDigestWriter.bump}；异步、不抛）
+     */
+    public GuildPushes(Pusher pusher, PushMetrics metrics, int messageId, int warAlertMessageId, Duration timeout,
+                       BiConsumer<Collection<Long>, List<SyncDomain>> syncDigests) {
         this.pusher = pusher;
         this.metrics = metrics;
         this.messageId = messageId;
         this.warAlertMessageId = warAlertMessageId;
         this.timeoutMillis = timeout.toMillis();
+        this.syncDigests = Objects.requireNonNull(syncDigests, "syncDigests");
+    }
+
+    /**
+     * 递增这些玩家的落地摘要（landing-recovery-sync-digest.md §3.3）。只在提交成功、缓存已失效之后调用：先递增后提交，客户端会把旧数据记成新版本。
+     * 收件人 = 「拉取结果会变的所有人」，<b>含操作者本人与已经离开的当事人</b>（推送刻意不发给操作者，他的回包却可能在断线时丢）。立即返回；永不抛。
+     */
+    public void bumpDigest(Collection<Long> players, SyncDomain... domains) {
+        if (domains.length > 0 && !players.isEmpty()) {
+            syncDigests.accept(players, List.of(domains));
+        }
     }
 
     /** 异步向在线目标推送帮战/追杀预警横幅（至多一次、不阻塞 RPC）。 */
@@ -131,11 +152,11 @@ public final class GuildPushes {
                     .orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
                     .whenComplete((outcomes, error) -> {
                         if (error != null) {
-                            log.warn("[guild] 帮战预警推送失败 recipients={}: {}", ids.size(), error.toString());
+                            log.warn("[guild] guild war alert push failed recipients={}: {}", ids.size(), error.toString());
                         }
                     });
         } catch (RuntimeException e) {
-            log.warn("[guild] 帮战预警推送发不出去 recipients={}: {}", ids.size(), e.toString());
+            log.warn("[guild] guild war alert push could not be sent recipients={}: {}", ids.size(), e.toString());
         }
     }
 
@@ -152,7 +173,7 @@ public final class GuildPushes {
         try {
             ids = uniqueNonZero(recipients);
         } catch (RuntimeException e) {
-            log.error("[guild] 推送收件人列表无法处理 kind={} guild={}", label, Long.toUnsignedString(guildId), e);
+            log.error("[guild] push recipients cannot be read kind={} guild={}", label, Long.toUnsignedString(guildId), e);
             return;
         }
         if (ids.isEmpty()) {
@@ -169,44 +190,14 @@ public final class GuildPushes {
         } catch (RuntimeException e) {
             // 同步抛出 = 发布没发出去：与「在线目录读失败」同一处置（整批不推），计 session_error
             safeCount(label, PushOutcome.SESSION_ERROR, ids.size());
-            log.error("[guild] 推送发不出去 kind={} guild={} recipients={}: {}", label, Long.toUnsignedString(guildId),
+            log.error("[guild] push could not be sent kind={} guild={} recipients={}: {}", label, Long.toUnsignedString(guildId),
                     ids.size(), e.toString());
         }
     }
 
-    /** 单收件人入口（4.5 的 FUNDS_CHANGED / DELIVERY_DONE 只推本人）。 */
+    /** 单收件人入口（资产指令的结局只推本人：捐献不广播全帮，避免 100 人帮会的推送风暴）。 */
     public void notifyPlayer(GuildChangeKind kind, long guildId, long actor, long target, long playerId) {
         notify(kind, guildId, actor, target, List.of(playerId));
-    }
-
-    /**
-     * 一条资产指令在<b>后台</b>被本次终结之后的变更提示（基线 OnAssetFinalized，economy_logic.go:667-691；guild-economy-spec §5）：
-     * <ul>
-     *   <li>只推本人（actor = 0 系统触发，target = 本人）：捐献不广播全帮，避免 100 人帮会的推送风暴，其他成员打开界面时自己拉（终结已失效缓存）；</li>
-     *   <li>DONATE → FUNDS_CHANGED 9（含拒绝 / 中止：客户端据此重拉捐献页，看到次数已退回）；SHOP / ACTIVITY_REWARD → DELIVERY_DONE 13；</li>
-     *   <li>未知 kind 记 ERROR、不推——推一个猜出来的类型，客户端会去拉错的页面。</li>
-     * </ul>
-     * 同步投递里终结的、人工终结的不推：由调用方按 {@code DeliveryOrigin} 判（E9）。立即返回；永不抛。
-     *
-     * @param guildId 发起时绑定的帮会（结算记给它，D2；推送里的 guild_id 也用它）
-     */
-    public void assetFinalized(GuildAssetOpKind kind, long guildId, long playerId) {
-        GuildChangeKind change;
-        switch (kind == null ? GuildAssetOpKind.UNRECOGNIZED : kind) {
-            case GUILD_ASSET_OP_KIND_DONATE -> change = GuildChangeKind.GUILD_CHANGE_KIND_FUNDS_CHANGED;
-            case GUILD_ASSET_OP_KIND_SHOP, GUILD_ASSET_OP_KIND_ACTIVITY_REWARD,
-                    GUILD_ASSET_OP_KIND_WAR_REWARD, GUILD_ASSET_OP_KIND_BOUNTY_ESCROW,
-                    GUILD_ASSET_OP_KIND_BOUNTY_PAYOUT ->
-                    change = GuildChangeKind.GUILD_CHANGE_KIND_DELIVERY_DONE;
-            case GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK ->
-                    change = GuildChangeKind.GUILD_CHANGE_KIND_EMBLEM_CHANGED;
-            default -> {
-                log.error("[GuildEconomy] finalized op of unknown kind={} guild={} player={}, no push", kind,
-                        Long.toUnsignedString(guildId), Long.toUnsignedString(playerId));
-                return;
-            }
-        }
-        notifyPlayer(change, guildId, 0, playerId, playerId);
     }
 
     /**
@@ -217,9 +208,9 @@ public final class GuildPushes {
         notify(GuildChangeKind.GUILD_CHANGE_KIND_LEVEL_UP, guildId, actor, 0, recipients);
     }
 
-    /** 帮徽切换成功后的 EMBLEM_CHANGED 16：通知全帮除操作者。 */
-    public void emblemChanged(long guildId, long actor, Collection<Long> recipients) {
-        notify(GuildChangeKind.GUILD_CHANGE_KIND_EMBLEM_CHANGED, guildId, actor, 0, recipients);
+    /** 帮徽变了（切换成功，或买断到账并换上）的 EMBLEM_CHANGED 16。 */
+    public void emblemChanged(long guildId, long actor, long target, Collection<Long> recipients) {
+        notify(GuildChangeKind.GUILD_CHANGE_KIND_EMBLEM_CHANGED, guildId, actor, target, recipients);
     }
 
     private void record(String label, long guildId, List<Long> ids, Map<Long, PlayerPushes.Outcome> outcomes,
@@ -229,11 +220,11 @@ public final class GuildPushes {
                 Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
                 if (cause instanceof TimeoutException) {
                     safeCount(label, PushOutcome.ERROR, ids.size());
-                    log.warn("[guild] 推送超过 {} ms 上限 kind={} guild={} recipients={}", timeoutMillis, label,
+                    log.warn("[guild] push took longer than {} ms kind={} guild={} recipients={}", timeoutMillis, label,
                             Long.toUnsignedString(guildId), ids.size());
                 } else {
                     safeCount(label, PushOutcome.SESSION_ERROR, ids.size());
-                    log.error("[guild] 推送读在线目录 / 发布失败，整批不推 kind={} guild={} recipients={}: {}", label,
+                    log.error("[guild] reading presence or publishing failed, nobody was pushed kind={} guild={} recipients={}: {}", label,
                             Long.toUnsignedString(guildId), ids.size(), cause.toString());
                 }
                 return;
@@ -257,10 +248,10 @@ public final class GuildPushes {
             safeCount(label, PushOutcome.OFFLINE, offline);
             safeCount(label, PushOutcome.ERROR, failed);
             if (failed > 0) {
-                log.warn("[guild] 推送有 {} 人没有送达 gate kind={} guild={}", failed, label, Long.toUnsignedString(guildId));
+                log.warn("[guild] push did not reach the gate for {} players kind={} guild={}", failed, label, Long.toUnsignedString(guildId));
             }
         } catch (RuntimeException e) {
-            log.error("[guild] 记录推送结局失败 kind={}", label, e);
+            log.error("[guild] recording push outcomes failed kind={}", label, e);
         }
     }
 
@@ -271,7 +262,7 @@ public final class GuildPushes {
         try {
             metrics.pushed(label, outcome, n);
         } catch (RuntimeException e) {
-            log.error("[guild] 推送指标出错 kind={} outcome={}", label, outcome.label(), e);
+            log.error("[guild] push metric failed kind={} outcome={}", label, outcome.label(), e);
         }
     }
 
@@ -313,7 +304,13 @@ public final class GuildPushes {
             case GUILD_CHANGE_KIND_ACTIVITY_CHANGED -> "activity_changed";
             case GUILD_CHANGE_KIND_DELIVERY_DONE -> "delivery_done";
             case GUILD_CHANGE_KIND_RENAMED -> "renamed";
+            case GUILD_CHANGE_KIND_WAR_UPDATED -> "war_updated";
             case GUILD_CHANGE_KIND_EMBLEM_CHANGED -> "emblem_changed";
+            case GUILD_CHANGE_KIND_EMBLEM_UNLOCK_NOT_CHARGED -> "emblem_unlock_not_charged";
+            case GUILD_CHANGE_KIND_WAR_BOUNTY_ACTIVATED -> "war_bounty_activated";
+            case GUILD_CHANGE_KIND_WAR_BOUNTY_ESCROW_FAILED -> "war_bounty_escrow_failed";
+            case GUILD_CHANGE_KIND_WAR_CREDIT_NOT_DELIVERED -> "war_credit_not_delivered";
+            case GUILD_CHANGE_KIND_EMBLEM_UNLOCK_REFUNDING -> "emblem_unlock_refunding";
             default -> OTHER_KIND;
         };
     }

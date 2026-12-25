@@ -5,6 +5,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
+import io.netty.util.AttributeKey;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -32,6 +33,13 @@ public final class WebSocketMuxHandler extends ByteToMessageDecoder {
     public static final int DEFAULT_MAX_PAYLOAD_BYTES = ClientFrames.DEFAULT_MAX_LEN + ClientFrames.HEADER_LEN + 64;
     /** 验签前单帧载荷上限（对应 {@link ClientFrames#PRE_AUTH_MAX_LEN} + 长度头 + 余量）。 */
     public static final int PRE_AUTH_MAX_PAYLOAD_BYTES = ClientFrames.PRE_AUTH_MAX_LEN + ClientFrames.HEADER_LEN + 64;
+    /**
+     * 升级请求里 {@code X-Forwarded-For} 的最后一段：离 gate 最近的那个代理写下的来源地址，没校验过的文本；没有这个头、或长得不像地址时不设。
+     * 只有 TCP 对端是自己的代理时才可信，直连的客户端能随便写，由 gate 判断用不用。
+     */
+    public static final AttributeKey<String> FORWARDED_FOR = AttributeKey.valueOf(WebSocketMuxHandler.class, "forwardedFor");
+    /** 地址文本的最大长度（IPv4 映射的 IPv6 全写）。 */
+    private static final int MAX_ADDRESS_TEXT = 45;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
     private static final byte[] RESP_400 = (
@@ -123,6 +131,9 @@ public final class WebSocketMuxHandler extends ByteToMessageDecoder {
         }
 
         observer.onHandshakeAccepted();
+        if (!parsed.forwardedFor().isEmpty()) {
+            ctx.channel().attr(FORWARDED_FOR).set(parsed.forwardedFor());
+        }
         String response = "HTTP/1.1 101 Switching Protocols\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
@@ -154,17 +165,17 @@ public final class WebSocketMuxHandler extends ByteToMessageDecoder {
         return -1;
     }
 
-    private record HandshakeResult(boolean ok, boolean versionMismatch, String key, String error) {
-        static HandshakeResult accepted(String key) {
-            return new HandshakeResult(true, false, key, null);
+    private record HandshakeResult(boolean ok, boolean versionMismatch, String key, String forwardedFor, String error) {
+        static HandshakeResult accepted(String key, String forwardedFor) {
+            return new HandshakeResult(true, false, key, forwardedFor, null);
         }
 
         static HandshakeResult badRequest(String error) {
-            return new HandshakeResult(false, false, null, error);
+            return new HandshakeResult(false, false, null, "", error);
         }
 
         static HandshakeResult badVersion() {
-            return new HandshakeResult(false, true, null, "unsupported_version");
+            return new HandshakeResult(false, true, null, "", "unsupported_version");
         }
     }
 
@@ -211,7 +222,9 @@ public final class WebSocketMuxHandler extends ByteToMessageDecoder {
         } catch (IllegalArgumentException e) {
             return HandshakeResult.badRequest("invalid_key_base64");
         }
-        return HandshakeResult.accepted(key);
+        String forwarded = headers.getOrDefault("x-forwarded-for", "");
+        String lastHop = forwarded.substring(forwarded.lastIndexOf(',') + 1).trim();
+        return HandshakeResult.accepted(key, lastHop.length() <= MAX_ADDRESS_TEXT ? lastHop : "");
     }
 
     private static boolean hasToken(String headerValue, String expectedLower) {

@@ -16,7 +16,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 生产口令认证（同 mmorpg {@code ProductionPasswordProvider}）：只读权威表 {@code account.password_hash} 里的 Argon2id 哈希；
- * 登录不注册、不改密（存量账号的哈希由 {@code PasswordAdmin} 工具写一次）。
+ * 登录不注册、不改密（口令账号由 {@code PasswordAdmin} 工具开通）。
  * <ul>
  *   <li>账号形状：合法 UTF-16、非空、首尾无空白（Go TrimSpace 口径）、不超过 64 个码点（Java 版账号列 VARCHAR(64)；基线 191）；
  *       口令 1–1024 字节；不合法的输入、不存在的账号、没有哈希的账号都照样跑一次同成本的 dummy KDF，压低账号枚举的时序信号；</li>

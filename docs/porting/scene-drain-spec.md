@@ -1,5 +1,8 @@
 # 场景排空 / 节点疏散、死节点判定与接管（批次 5.5）移植统一规格：从 mmorpg 基线到 Java 版
 
+> **2026-12-24 订正（归属还被持有时进游戏）**：正文里「夺权撞 Held、等不到回 2005、客户端稍后重试」的说法都已作废：login 现在先受理，由 gate 隔 1–2 s 重发接着等，
+> 至多 35 s，进去就是 79 晚到，等不到推 23 {3023}；2005 只剩「同一角色的另一次进游戏在途」与「没问到归属在谁手里预算就用完」。以 `docs/design/architecture.md` §4.1「等归属的进游戏」、§7 第 2 步为准。
+>
 > ## 基线复核（2026-10-12，mmorpg `73b852f3`）
 >
 > 批次 0.3 增量盘点时按 topology-login 领域逐条核对了本稿引用的基线（出处 `docs/porting/inventory/delta-20261010.md` §6）。**正文没有改写**；正文与本节冲突时以本节为准，5.5 开工前按本节改正文。
@@ -187,11 +190,11 @@
 | A8 | 选目标是否排除源节点 | ① 只在节点级疏散；②③ 疏散一律 | 计划驱动时本节点同图已先查过且没有可用的，带上无害、省一次无用往返 | `EVACUATE` 一律排除；`PLAYER` 只在节点疏散中排除（§5.2） |
 | A9 | 并发上限 | ① 一个键 32；③ 计划驱动 32 + 自疏散 64 | 存储池 4 线程、队列 1 万（`game-scene/.../application.yaml:85-86`），交出与在线存盘共用 | 一个键 `evacuation.max-in-flight` = 32，压测后定（Q11） |
 | A10 | 失败退避 | 2 s→30 s / 下一秒 / 1 s→30 s | 排空推进每秒一拍（`SceneNode.java:337-343`） | 1 s 起翻倍、封顶 30 s |
-| A11 | gate 侧的号复用围栏 | ② 目录实例不符持续 ≥20 s 才断旧链路（期间新进场仍进老进程 → 3023）；③ 握手比对 + 5 s 换代扫描 + 按代次寻址 + 30 s 宽限 | `forwardToScene` / `leaveScene` 按节点号发（`ClientDispatcher.java:601`、`:916`）；`SceneLinkManager` 每节点一条（`SceneLinkManager.java:15-22`） | 取 ③（§5.7.2–§5.7.4）；心跳取 ②（§5.7.1） |
+| A11 | gate 侧的号复用围栏 | ② 目录实例不符持续 ≥20 s 才断旧链路（期间新进场仍进老进程 → 3023）；③ 握手比对 + 5 s 换代扫描 + 按代次寻址 + 30 s 宽限 | （写作时）`forwardToScene` / `leaveScene` 按节点号发，`SceneLinkManager` 每节点一条；现在按代次寻址，上行转发在 `SceneRequestLane` | 取 ③（§5.7.2–§5.7.4）；心跳取 ②（§5.7.1） |
 | A12 | 链路心跳 | 只有 ② 提出 | gate 建链只设连接超时与写水位（`NettyLinkConnector.java:64-70`）；scene 只开 `SO_KEEPALIVE`（`NodeLinkServer.java:63`） | 采纳；滚动升级用握手字段协商（§5.7.1） |
 | A13 | 死节点判定的佐证 | 只有 ③ 提出租约键佐证 | 目录发布要在逻辑线程取快照（`SceneNode.java:405-410`，`callOnLogic` 5 s 超时），节点号续期在调度线程，两路信号独立 | 采纳（§5.6.5） |
 | A14 | 停服疏散预算 | ① 20 s；③ 15 s | — | 共用 15 s（`evacuation.budget`） |
-| A15 | 标记键与接口名 | ① `game:scene-draining:{z:<zone>}:<node>`、`/admin/scenes/drain`；③ `game:scene-evacuating:{zone}:{node}`、`/admin/scenes/evacuate` | gate 排空键是 `game:gate-draining:<zone>:<node>`（`RedisKeys.java:59-64`），标记类只支持单节点 Redis（`GateDrainMarks` 类注释） | `game:scene-evacuating:<zone>:<node>`、`/admin/scenes/evacuate`（与 5.1 的「频道排空」区分） |
+| A15 | 标记键与接口名 | ① `game:scene-draining:{z:<zone>}:<node>`、`/admin/scenes/drain`；③ `game:scene-evacuating:{zone}:{node}`、`/admin/scenes/evacuate` | gate 排空键是 `game:gate-draining:{z:<zone>}:<node>`（`RedisKeys.java:59-64`），标记类当时只支持单节点 Redis（2026-12-25 起两类标记与同区的节点号租约按 zone 共用 hash tag，Cluster 下同槽） | `game:scene-evacuating:{z:<zone>}:<node>`、`/admin/scenes/evacuate`（与 5.1 的「频道排空」区分） |
 | A16 | `ChannelEvacuator` / `SceneTransfers` | 5.1 / 5.2 / 5.3 规格的名字 | 全仓没有这两个符号；入口是 `SceneWorld.relocationTarget` 与 `beginRemoteSwitch` | 不新建：推广现有方法；规格名视为同一入口的别名（§8.3） |
 | A17 | 「5.1 规格 `enterscenelogic.go:726-730` 应为 `:728-730`」 | ① 提出的勘误 | `:726` 起注释、`:729` 扣人数、`:730` 收尾 | 5.1 原文无误，撤销这条勘误 |
 | A18 | 基线行号 | 三稿各有偏差（如 `beginDrainWorldChannel` 记成 `:276-366`） | 逐条复核：`world_autoscale.go:324-366`；`reconcileDeadNodeScenes` 自 `load_reporter.go:413`；`ReserveBestWorldChannelForEnter` 自 `world_init.go:441` | 以本稿行号为准 |
@@ -787,7 +790,7 @@ CONFLICT 时老进程 P1 不发布目录，新进程 P2 在目录里正常在场
 | 状况 | 判定 |
 |---|---|
 | 缺席 < `dead-node-grace`（20 s） | 不动（现状） |
-| 缺席 ≥ 20 s，`game:node-id:scene:<zone>:<N>` 不存在 | 删除该节点名下全部记录（现状） |
+| 缺席 ≥ 20 s，`game:node-id:scene:{z:<zone>}:<N>` 不存在 | 删除该节点名下全部记录（现状） |
 | 缺席 ≥ 20 s，键仍有持有者（同一实例：活着但发不出目录，典型是逻辑线程卡住、取快照超时；别的实例：正在换代重启） | 标 `world_nodes{state=stuck}`、保留记录；缺席满 `stuck-node-grace`（120 s）仍缺席才删，并打 ERROR |
 | 读键失败 | 按「有持有者」处理（偏晚、安全） |
 
@@ -874,7 +877,7 @@ scene 的跨节点能力取决于 `crossNode.enabled()`（5.2 装配）；两边
 
 | 接口 | 行为 |
 |---|---|
-| `POST /admin/scenes/evacuate {zone_id, node_id, ttl_sec?=3600, force?}` | 目录里没有该节点 → 404；TTL 不在 [`game.data.scene-evacuate.min-ttl` 30 min, 86400 s] → 400；一段 Lua 同时做「写 `game:scene-evacuating:<zone>:<node>` = `<Redis TIME 秒>:<目录里的实例>` EX ttl」与「打上之后本区是否还剩没在疏散的 scene 节点」：没有 → 409 `last_node`（`force` 才打）；同实例已有标记 → 起点不变、回 `marked=false`；已有同实例标记没有 TTL → 409 `existing_mark_invalid` |
+| `POST /admin/scenes/evacuate {zone_id, node_id, ttl_sec?=3600, force?}` | 目录里没有该节点 → 404；TTL 不在 [`game.data.scene-evacuate.min-ttl` 30 min, 86400 s] → 400；一段 Lua 同时做「写 `game:scene-evacuating:{z:<zone>}:<node>` = `<Redis TIME 秒>:<目录里的实例>` EX ttl」与「打上之后本区是否还剩没在疏散的 scene 节点」：没有 → 409 `last_node`（`force` 才打）；同实例已有标记 → 起点不变、回 `marked=false`；已有同实例标记没有 TTL → 409 `existing_mark_invalid` |
 | `GET /admin/scenes/{zone}` | 目录叠加：实例、`lease_epoch`、`evacuating`（节点自报）、标记（起点、`stale_mark`）、在线人数、频道（ACTIVE / 排空）、`evacuated = 标记适用 ∧ evacuating ∧ 在线 0` |
 | `DELETE /admin/scenes/evacuate/{zone}/{node}` | 删标记，恒 204 |
 
@@ -919,7 +922,7 @@ onTaken（scene-sched 线程，§5.5）:
 - **全部节点同时停**（K8s 删除整个工作负载、本机同时 `kill` 全部 scene 进程）：各节点在同一秒内发布 `evacuating`，彼此在 ≤ 1–2 s 内发现「没有别的接客节点」而提前结束，不白等预算。
   `tools/local/stop-slice.sh` **不是**这种情形：它按 gateway → gate → game-scene-2 → game-scene 的顺序**逐个**停（`stop-slice.sh:7`），gate 先停时会话已全部关掉，scene 停时没有人可疏散。
 - **部署（外部强杀期限，C2）**：`SceneNode` 只实现同步 `stop()`，Spring 的 `timeout-per-shutdown-phase` 约束不了它（G16），真正的上界是进程管理器的强杀期限。
-  `release()` 本身最坏约 `shutdown-save-timeout`（15 s）+ 逻辑线程停止（≤ 5 s，`SceneNode.java:556`）+ 回写池（≤ 2 s）+ 审计发完（`audit-flush-timeout`，缺省 5 s）≈ 27 s，
+  `release()` 本身最坏约 `shutdown-save-timeout`（15 s）+ 逻辑线程停止（≤ 5 s，`SceneNode.java:556`）+ 回写池（≤ 2 s）+ 审计发完（`audit-flush-timeout`，缺省 5 s；2026-12-25 起流水随存档提交，没有这一段了，下面的合计偏宽、不用改）≈ 27 s，
   加上疏散预算 15 s 与其余 Bean / Dubbo 反导出余量约 3 s，合计约 45 s：`tools/local/stop-slice.sh` 的等待从 20 s 改为 50 s（现在超时即 kill -9，会打断写回）；
   K8s `terminationGracePeriodSeconds` ≥ 60 s（7.6）。`timeout-per-shutdown-phase` 不必改，顺手更正 `application.yaml:21` 那句不成立的注释（§5.15）。
 - GM 签名停机的 `affected_count`、签名、nonce 一律不变；单次「先疏散再停」的独立 GM 方法（`Scene.GmEvacuateShutdown`）不做（N4）。
@@ -1058,7 +1061,7 @@ onTaken（scene-sched 线程，§5.5）:
 | `game-api/.../scene_directory.proto` `SelectSwitchTargetRequest` | `SwitchReason reason = 7`（`SWITCH_REASON_PLAYER = 0`、`SWITCH_REASON_EVACUATE = 1`）、`bool exclude_from_node = 8`、`uint32 fallback_scene_config_id = 9` |
 | `game-api/.../world_channel.proto` `DrainReason` | `DRAIN_EVACUATE = 4` |
 | `game-api/.../node_link.proto` | `NodeLinkFrame`：`LinkPing ping = 10`、`LinkPong pong = 11`；`LinkHello.ping_interval_ms = 7`；`LinkHelloAck.scene_lease_epoch = 6`、`ping_interval_ms = 7`。`PlayerTransfer` 不变 |
-| `game-discovery` `RedisKeys` | `sceneEvacuating(zone, node)` = `game:scene-evacuating:<zone>:<node>` |
+| `game-discovery` `RedisKeys` | `sceneEvacuating(zone, node)` = `game:scene-evacuating:{z:<zone>}:<node>` |
 | `game-discovery` `NodeIdLease` | 三值续期 Lua；`reacquireSameId` 模式；带原因的监听器（`onSuspended` / `onResumed` / `onRegained(epoch)` / `onTaken`）；旧的 `Runnable onLost` 构造保留给 gate / login |
 
 兼容：所有新字段缺省值都等于旧行为；滚动升级先升 scene-manager（认 `reason` / `exclude_from_node` / `fallback`），再升 scene，再升 gate（5.3 已要求先升 scene-manager）。
@@ -1093,20 +1096,20 @@ onTaken（scene-sched 线程，§5.5）:
 |---|---|---|
 | scene | `game.scene.channel.relocations` | `result` 在 5.1 的 same_map / default_world / blocked / switching 之上新增 remote_same_map、remote_default_world、deferred、deferred_cap、deferred_storage、skipped_battle、cancelled |
 | scene | `game.scene.switch.resolves`、`game.scene.transfers`、`game.scene.transfer.freeze`（5.2） | 加 `reason = player / travel / evacuate`（travel 由 5.4 加，`zone-travel-spec.md:898`） |
-| scene | `game.scene.evacuations.in.flight`（gauge） | 在途 EVACUATE |
-| scene | `game.scene.node.evacuations` | `trigger = admin / shutdown / conflict`，`result = drained / budget_exceeded / no_target / revoked` |
-| scene | `game.scene.node.evacuation.seconds`（timer） | 从开始到结束 |
+| scene | ~~`game.scene.evacuations.in.flight`~~ | **没做**：在途的跨节点迁移看 `game.scene.transfers.in.flight`，疏散原因看 `game.scene.transfers{reason=evacuate}` |
+| scene | ~~`game.scene.node.evacuations`~~ | **没做**：一次疏散的起止与结果在日志与 `GET /admin/scenes/{zone}` 里 |
+| scene | ~~`game.scene.node.evacuation.seconds`~~ | **没做**，理由同上 |
 | scene | `game.scene.node.evacuating`（gauge 0 / 1） | — |
 | scene | `game.scene.node.identity`（gauge） | 0 VALID / 1 SUSPENDED / 2 TAKEN |
 | scene | `game.scene.link.idle.closes` | scene 侧读空闲关链路次数（背压暂停读期间被忽略的读空闲事件另计 `game.scene.link.idle.ignored`，用来核对 §5.8 的豁免没有被滥用） |
 | scene-manager | `game.scene_manager.switch` | 加 `reason` |
-| scene-manager | `game.scene_manager.world.nodes`（gauge，只由领导者维护） | `state = present / absent / stuck / evacuating` |
-| scene-manager | `game.scene_manager.world.node.restarts` / `game.scene_manager.world.node.regained` | 实例变化 / 只有代次变化（§5.6.7） |
+| scene-manager | `game.scene_manager.world.nodes`（gauge，只由领导者维护） | `state = active / evacuating / stuck` |
+| scene-manager | ~~`game.scene_manager.world.node.restarts` / `.regained`~~ | **没做**：节点重启看 `game.scene.node.identity` 与进程启动时间 |
 | scene-manager | `game.scene_manager.world.autoscale` | 已有；跨节点缩容同样计 `scale_in/ok` |
 | gate | `game.gate.scene.links.superseded` | — |
-| gate | `game.gate.link.events` | `event` 加 `idle_timeout`、`superseded`、`peer_mismatch` |
+| gate | `game.gate.link.idle.timeouts` | 链路读空闲超时单独计数；`game.gate.link.events` 的 `event` 仍是 connecting / ready / connect_failed / down |
 | gate | `game.gate.disconnects` | `reason` 加 `scene_link_superseded` |
-| gate | `game.gate.link.dropped` | `reason` 加 `gen_gone`（按代次找不到链路） |
+| gate | `game.gate.link.dropped` | `reason` = lease_invalid / queue_full / link_failed / unavailable；按代次找不到链路计入 unavailable |
 
 停服 / 冲突收尾各打一行 INFO：疏散用时、迁走人数、剩余人数、原因。
 
@@ -1217,7 +1220,7 @@ onTaken（scene-sched 线程，§5.5）:
 |---|---|---|
 | Q1 | 停服 / GM 停机前是否先疏散？缺省开还是关？ | **做，缺省开**；预算 15 s；目录里没有别的接客节点就跳过、中途变成没有就提前结束；同批做 H12 前置（关 Dubbo 停机钩子）、`stop-slice.sh` 等待改 50 s，K8s 宽限 ≥ 60 s 记入 7.6（Spring 停机阶段时限约束不了同步 `stop()`，不改，G16）。切片 K10 不过就把缺省翻成关 |
 | Q2 | 号被别的实例占用后：疏散并退出（推荐），还是保持现状「服务到离开」？ | 疏散 15 s 后退出：对齐基线，解决同号双进程与 gate 旧链路；进程管理器重启后拿到新号 |
-| Q3 | 「失联挂起 + 原号复占」是否同批用于 gate / login 的 `NodeIdLease`？ | 不同批：gate 的会话号高位与节点号绑定、`onLeaseLost` 要关全部会话，语义需要单独评审，另起一项 |
+| Q3 | 「失联挂起 + 原号复占」是否同批用于 gate / login 的 `NodeIdLease`？ | 不同批：gate 的会话号高位与节点号绑定、`onLeaseLost` 要关全部会话，语义需要单独评审，另起一项。**2026-12-25 已定**：gate 不用，丢号照旧关全部会话，随后存活探针失败、由 K8s 换进程；login 等只拿号当雪花 worker 的 7 个服务改用原号复占（`architecture.md` §6） |
 | Q4 | gate 的号复用围栏：按代次寻址 + 30 s 宽限（推荐），还是一发现换代就立刻断旧链路？ | 按代次寻址 + 宽限：立刻断开会让旧进程上的玩家马上断线，自疏散失去意义 |
 | Q5 | 链路断开时先推 23 `{1003}` 再关（推荐），还是维持直接关？ | 先推 1003：与基线首个请求得到的码相同，又不挂一条哑连接 |
 | Q6 | 心跳 5 s、读空闲 15 s、换代扫描 5 s、宽限 30 s 是否合适？宽限要不要与 `dead-node-grace` 合并成一个配置？ | 保持这组值；不合并（一个是 gate 侧链路寿命，一个是规划器容量判定，含义不同） |
@@ -1231,7 +1234,7 @@ onTaken（scene-sched 线程，§5.5）:
 | Q14 | `stuck-node-grace` 120 s 是否合适？ | 合适：远大于目录 TTL 与 GC 停顿，又能在真正卡死的节点上 2 分钟内恢复容量 |
 | Q15 | scene 归属续约连续失败超过租约时是否自我围栏？ | 维持现状（N7），另起评审 |
 | Q16 | 战斗冻结中的玩家阻塞疏散：冲突 / 停服到期就写回、结算由 6.3 的 outbox 落到下一个持有者，可以接受吗？ | 接受；6.3 定细节。运维疏散没有预算，等战斗结束再迁 |
-| Q17 | 本机切片扩到 `GAME_SCENE_NODES=3` 并加备用实例开关（号复用测试用）？ | 做：kill -9 一台之后还要留两台才能测「疏散目标也在排空」与交出 |
+| Q17 | 本机切片扩到 `GAME_SCENE_NODES=3` 并加备用实例开关（号复用测试用）？ | 第三个节点已做（2026-12-25），备用实例开关没做（没有用例要它）：kill -9 一台之后还要留两台才能测「疏散目标也在排空」与交出 |
 | Q18 | PARITY「mmorpg 待做（可选）」登记哪些基线隐患？ | §8.1 标「登记」的：B1、B2、B3、B5、B8（含 B9、B10）、B11、B12、B14 |
 
 ---
@@ -1249,7 +1252,7 @@ onTaken（scene-sched 线程，§5.5）:
 | `node_detach_deferred_test.go:223-600` | `death_at` 先于摘除 | 不适用（E11）；对应租约键佐证 |
 | `logic_test.go:2847` 等死节点收尾 | 只销副本 | 不适用（5.3 D13）；规划器只删记录、重铺容量 |
 | `logic_test.go:878` StaleLocationCheckWaitsForReentryBarrier | 陈旧位置 + 屏障 | 不适用 |
-| `cross_zone_test.cpp:1161` ExitReleaseDecision.ConsumedRelocateTicketDoesNotWrite | 疏散票据与 A1′ 互斥 | 不适用：Java 没有 A1′（断线即写回释放），记 N/A |
+| `cross_zone_test.cpp:1161` ExitReleaseDecision.ConsumedRelocateTicketDoesNotWrite | 疏散票据与 A1′ 互斥 | 不适用：Java 没有 A1′（写回与释放是同一笔），记 N/A |
 | `routing_identity_test.cpp:544-557` | 节点摘除后重新绑定算「换了节点」 | gate 按代次寻址（§11.2 gate） |
 | `BeginSceneDrain` / `BeginEmergencyRelocateAll` | **无单测、无 robot** | §11.2–§11.6 全部新增 |
 
@@ -1320,19 +1323,19 @@ onTaken（scene-sched 线程，§5.5）:
 
 ### 11.4 本机多节点切片与故障注入
 
-切片：`GAME_SCENE_NODES=3`（第三个节点链路 21002、资产通道 21102、管理端口 18124；`tools/local/start-slice.sh:14-17` 现支持到 2，Q17），可选备用实例开关（号复用测试用）。
+切片：`GAME_SCENE_NODES=3`（第三个节点链路 21002、资产通道 21102、管理端口 18124；Q17，已做）。
 每个用例都核对：MySQL 每个玩家的 `owner_epoch` 单调、同一时刻只有一个持有者；scene 日志里没有被围栏拒绝的写回（`FENCED`）；`game.scene.transfer.post.freeze.mutations` 为 0。
 `kill -9` 用 `kill -9 $(cat run/pids/game-scene-2.pid)`（与 `stop-slice.sh` 的强杀同法）。
 
 | 编号 | 操作 | 期望 |
 |---|---|---|
-| K1 | 节点 2 上有 A、B，节点 1 上有 C；`kill -9` 节点 2 | gate 立即对 A、B 推 23 `{1003}` 后断开，C 不受影响；A 重登先回 2005，最后一次续期后 ≤30 s 进到节点 1 / 3 的同图，坐标是最近一次落库的；约 35–45 s 后规划器删除节点 2 的记录、`world.nodes{state}` 回到正常 |
+| K1 | 节点 2 上有 A、B，节点 1 上有 C；`kill -9` 节点 2 | gate 立即对 A、B 推 23 `{1003}` 后断开，C 不受影响；A 重登只点一次：login 先受理，等归属租约过期（最后一次续期后 ≤30 s）就进到节点 1 / 3 的同图，坐标是最近一次落库的；约 35–45 s 后规划器删除节点 2 的记录、`world.nodes{state}` 回到正常 |
 | K2 | 运维疏散节点 2 | A、B 收到非自己发起的 79（同图、节点 1 / 3 上的新 scene_id、坐标不变），**不断线、无 23**；疏散期间新登录不落节点 2；`GET` 显示 `evacuated`；撤销后下一拍节点 2 拿回频道 |
 | K3 | 运维疏散节点 2 的过程中 `kill -9` 节点 2 | 已提交交出的人：E+1 暂无持有者，重登 ≤30 s，数据是冻结快照；没提交的：最近一次落库；不会双持有 |
 | K4 | 疏散中，源节点刚提交交出、目标还没进场时 `kill -9` 目标节点 | 同 5.2 M5：23 `{3023}` 后断开，≤30 s 后重登成功 |
 | K5 | 疏散中 `kill -9` gate | 5.2 R-J1：E+1 至多 30 s 后才能再进；数据完整 |
 | K6 | 疏散中 `kill -9` scene-manager（单副本） | 运维疏散：改派无 tip 地退避，scene-manager 恢复后完成；停服疏散：到期写回、推 1003 后断开 |
-| K7 | `redis-cli SET game:node-id:scene:1:2 intruder PX 60000`（号被占） | 节点 2 ≤5 s 判 TAKEN → A、B 收到非自己发起的 79、**不断线**；节点 2 在预算内退出；目录条目 2 过期 |
+| K7 | `redis-cli SET game:node-id:scene:{z:1}:2 intruder PX 60000`（号被占） | 节点 2 ≤5 s 判 TAKEN → A、B 收到非自己发起的 79、**不断线**；节点 2 在预算内退出；目录条目 2 过期 |
 | K8 | 节点 2 挂起（`kill -STOP`）> 15 s，起备用实例占到 2 号，再 `kill -CONT` 节点 2 | ≤15 s 心跳超时，A、B 推 1003 后断开；≤5 s 内 gate 发现换代，分到 2 号的新登录进新进程、不再 3023；旧进程恢复后续期回 −1 → TAKEN，写回被围栏拒或成功释放（看日志），无玩家后退出 |
 | K9 | 停 Redis 20 s | 全部 scene 挂起：**不**疏散、**不退出**、不停链路监听；新登录失败；恢复后续上或原号复占（代次 +1）、恢复接客、目录与计划恢复。**玩家会断线**：gate 的节点号租约语义本批不改（Q3），续期失败超过 15 s 即 `onLeaseLost` 关全部会话（`GateNode.java:272-283`），各会话照常经链路让 scene 写回。所以本用例要核对的是 scene 侧：断线全部来自 gate（gate 断开原因计数），scene 没有 `TAKEN` / 退出、恢复后无需重启即可重新接客、重登成功；对照现状（每台 scene 永久停接客，G1）。想单独看 scene 挂起时「在场玩家照常」，用 K9′ |
 | K9′ | 只断开节点 2 到 Redis 的连接 20 s（本机用防火墙规则或 Redis `CLIENT KILL` 循环踢掉节点 2 的连接；gate 与别的节点照常） | 节点 2 挂起：A、B 照常移动与广播、不断线；目录条目过期后新登录不落节点 2；节点 2 名下频道约 35 s 后被规划器删除、在别处重铺；恢复后节点 2 原号复占、拉到计划，本地旧频道成「计划外」→ A、B 经 §5.3 改派（per-node 下领导者通常已给节点 2 铺了新号频道，于是同节点换到新 scene_id；否则跨节点；都是非自己发起的 79、无 23） |
@@ -1354,13 +1357,13 @@ onTaken（scene-sched 线程，§5.5）:
 
 | 子命令 | 前置 | 步骤与断言 |
 |---|---|---|
-| `evacuate`（新，`RobotOptions.Scenario.EVACUATE`） | ≥ 2 个 scene 节点、运维令牌、per-node 覆盖 | ① 照 `CrossNodeScenario` 的做法让 A、B 落在节点 2（同图不同 scene_id 即不同节点），观察者 C 在节点 1 同图；② `POST /admin/scenes/evacuate` 节点 2；③ A、B 在 ≤10 s 内收到一条**非请求触发的 79**：`scene_config_id` 不变、scene_id 属于节点 1、坐标在容差内，并收到自己的 21（新实体号），C 收到 A、B 的 21；④ 全程没有 23、没有断线（A、B 在收到 79 之前不发 63，否则疏散在途时会合法地得到 3014，§5.11）；⑤ A 移动后 C 收到 66，再发 63 / 43 / 54 正常应答；⑥ 新号 D 不落节点 2；⑦ `GET` 显示 `evacuated=true`；⑧ `DELETE` 后节点 2 再次被分到人 |
-| `evacuate-shutdown`（新） | 同上 | 用 `tools/GmShutdown.java` 签名停节点 2：A、B 在预算内落到别的节点、不断线；随后切片脚本重启节点 2。注意 GM 停机先关 Spring 上下文再 `System.exit`，**覆盖不到** H12（Dubbo 停机钩子只在 SIGTERM 路径上抢跑），SIGTERM 路径由 K10 覆盖 |
-| `evacuate-nowhere`（新） | 同上 | 不带 `force` 疏散最后一台 → 409 `last_node`；带 `force` 后全部疏散 → 玩家原地、没有 23、不断线；撤销后恢复 |
-| `node-loss`（新，两阶段 `--phase prepare / verify`，中间由脚本 `kill -9`） | ≥ 2 个 scene 节点 | verify：连接已被关闭且关前收到 23 `{1003}`；重登先回 2005，按退避重试（本场景用 40 s 截止，现有 `PlayerFlow` 只试 4 次、间隔 1 s，`PlayerFlow.java:45-47`，覆盖不了 30 s 租约）；最终落在幸存节点同图（PARITY ⑥） |
+| `evacuate` | ≥ 2 个 scene 节点、运维令牌、per-node 覆盖 | ① 照 `CrossNodeScenario` 的做法让 A、B 落在节点 2（同图不同 scene_id 即不同节点），观察者 C 在节点 1 同图；② `POST /admin/scenes/evacuate` 节点 2；③ A、B 在 ≤10 s 内收到一条**非请求触发的 79**：`scene_config_id` 不变、scene_id 属于节点 1、坐标在容差内，并收到自己的 21（新实体号），C 收到 A、B 的 21；④ 全程没有 23、没有断线（A、B 在收到 79 之前不发 63，否则疏散在途时会合法地得到 3014，§5.11）；⑤ A 移动后 C 收到 66，再发 63 / 43 / 54 正常应答；⑥ 新号 D 不落节点 2；⑦ `GET` 显示 `evacuated=true`；⑧ `DELETE` 后节点 2 再次被分到人 |
+| `evacuate-shutdown` | 同上，由 `tools/local/fault-drill.sh evacuate-shutdown` 编排 | 机器人把人放好后把节点号写进状态文件，脚本据此正常停掉那个节点：A、B 在停之前被送到别的节点、不断线；随后脚本补起。Windows 上脚本走签名停机，它先关 Spring 上下文再 `System.exit`，**覆盖不到** H12（Dubbo 停机钩子只在 SIGTERM 路径上抢跑）；SIGTERM 要在 Linux 上跑（K10） |
+| `evacuate-nowhere` | 同上 | 不带 `force` 疏散最后一台 → 409 `last_node`；带 `force` 后全部疏散 → 玩家原地、没有 23、不断线；撤销后恢复 |
+| `node-loss` | ≥ 2 个 scene 节点，由 `tools/local/fault-drill.sh node-loss` 编排 | 单进程、不拆两阶段：放好人 → 写状态文件 → 脚本强杀那个节点 → A、B 收到 23 `{1003}` 后被断开，C 不受影响 → A、B 各重登**一次**，40 s 内（归属租约 30 s 加进场）落到幸存节点的同一张图、原来的位置 |
 | 回归 | — | `cross-node`（5.2）、`drain`（gate 排空）、`reconnect`、`movement`、`skill` 照常通过；`movement` / `skill` 的「两个号同场景」假设不受影响（本场景用独立的号） |
 
-robot 要补的能力：被动等待非请求触发的 79（复用 `CrossNodeScenario` 的 79 处理）；调 game-data 管理接口（复用 `DrainScenario` 的 HTTP 客户端）；感知连接被关闭前的 23。
+实现在 `game-robot` 的 `EvacuationScenario`（2026-12-25）。谁在哪个节点上按运维接口给的频道表认，不靠「同图不同 scene_id」推断；区里已经有节点在疏散时整个不跑、什么都不写，自己打的标记结束时撤掉。还没有对着真切片跑过。
 
 **兼容**：用 mmorpg 的 Go robot 连 Java 切片做疏散——非自己发起的 79 无害（`SignalSceneReady` 只生效一次，`docs/reference/mmorpg-client-contract-scene.md:305`）；
 stress AI 的 `switch_scene` 在疏散期间仍可用；Go robot 感知不到连接被关（`docs/reference/mmorpg-client-contract-robot.md:204`），`node-loss` 只用 Java robot。

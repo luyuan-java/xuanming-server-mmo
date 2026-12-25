@@ -1,6 +1,7 @@
 package com.game.trade.rules;
 
 import com.game.common.text.GoSpaces;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.trade.ListingCategory;
 import com.game.proto.trade.ListingPhase;
 import com.game.proto.trade.ListingSection;
@@ -78,14 +79,15 @@ public final class ListingRules {
 
     /**
      * 非卖家的调用者能否看到这件商品（VisibleToBuyer，phase.go:40-60）：
-     * {@code status ∈ {LISTED, LOCKED}} 且 {@code now < sale_end_ms} 且（GLOBAL，或 ZONE 下 {@code callerHomeZone ≠ 0 && market_zone == callerHomeZone}）。
+     * {@code status ∈ {LISTED, LOCKED}} 且 {@code now < sale_end_ms} 且（GLOBAL，或 ZONE 下 {@code callerHomeZone ≠ 0} 且合服之后与商品同区）。
      * 公示中的商品对买家可见（只是不可买）；scope 为 UNSPECIFIED / 未知时恒不可见（fail-closed）。
      *
      * <p>卖家豁免（{@code seller_player_id == caller} 直接可见、不查归属区，jubaozhai_logic.go:334-336）由服务层在调用本函数之前判。
      *
      * @param callerHomeZone ZONE 范围下查到的调用者归属区（uint32 位模式）；GLOBAL 下不查、传 0
+     * @param zones          合服映射：{@code market_zone} 是上架时的原始区，合服不改写，两边都解析到最终区再比
      */
-    public static boolean visibleToBuyer(Listing listing, long nowMs, MarketScope scope, int callerHomeZone) {
+    public static boolean visibleToBuyer(Listing listing, long nowMs, MarketScope scope, int callerHomeZone, MergedZoneResolver zones) {
         int status = listing.status();
         if (status != ListingStatuses.LISTED && status != ListingStatuses.LOCKED) {
             return false;
@@ -97,7 +99,7 @@ public final class ListingRules {
             return true;
         }
         if (scope == MarketScope.MARKET_SCOPE_ZONE) {
-            return callerHomeZone != 0 && listing.marketZone() == callerHomeZone;
+            return callerHomeZone != 0 && zones.sameFinalZone(listing.marketZone(), callerHomeZone);
         }
         return false;
     }
@@ -134,7 +136,8 @@ public final class ListingRules {
      * 一页的窗口。
      *
      * @param page      钳制后的页码（uint32 位模式，1 起）
-     * @param pageCount 页数 {@code max(1, ceil(total / pageSize))}，饱和到 2^32−1；<b>不受 MaxPage 封顶</b>（N1：客户端可能看到 5000 页、最多翻到 100）
+     * @param pageCount 页数 {@code max(1, ceil(total / pageSize))}，饱和到 2^32−1。本函数不按 maxPage 封顶；浏览的 total 本来就只数到
+     *                  {@code maxPage × pageSize}，所以浏览回给客户端的页数不会超过 maxPage，货架没有这一层
      * @param offset    {@code (page − 1) × pageSize}（uint64 位模式）
      */
     public record PageWindow(int page, int pageCount, long offset) {

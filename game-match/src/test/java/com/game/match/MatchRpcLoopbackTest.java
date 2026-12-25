@@ -18,7 +18,6 @@ import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
 import com.game.api.proto.TeamMatchCheckResult;
-import com.game.api.proto.TeamTicketsRelease;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.api.proto.TeamTicketsStatus;
@@ -81,13 +80,13 @@ import org.springframework.context.annotation.Primary;
  * <ul>
  *   <li>三个接口（{@code ClientMessageService}、{@code MatchTeamService}、{@code MatchInternalService}）都在 group {@code match} 上导出，
  *       <b>不带调用方 MAC 的调用被拒</b>、进不到业务代码；</li>
- *   <li>带 MAC 的整队四个方法经真 Triple 走通真实现：预检通过回 OK + 开战锁时长 + 各人 zone；按调用方给的票号建票；退票；</li>
+ *   <li>带 MAC 的整队方法经真 Triple 走通真实现：预检通过回 OK + 开战锁时长 + 各人 zone；按调用方给的票号建票；</li>
  *   <li><b>{@code game-budget-ms} 过线</b>：调用方带来的预算已过期时 {@code createTeamTickets} 回 EXPIRED、<b>什么都没写</b>；</li>
  *   <li>长挂的 {@code runTeamGather}：名单原序交给开局管线；按<b>调用级超时</b>等到结果，不受引用上的缺省超时与提供方的
  *       {@code dubbo.provider.timeout} 约束（这里故意都配成比挂起时间短）；心跳周期（2 s）远小于挂起时间（6 s）时也不会被空闲探活掐断；</li>
  *   <li><b>启动次序</b>：凑单启动的那一刻 Dubbo 端口已经在听（第 7 步先于第 8 步）；</li>
  *   <li><b>停机次序</b>：停凑单时端口还在听（先停凑单）、等在途 gather 时端口已关（后撤导出），之后才停评分消费；停机时仍挂着的
- *       {@code runTeamGather} 被切断——调用方的 future 很快异常完成，而不是等满它的调用级超时（game-team 据此按 {@code gather_unknown} 收尾）。</li>
+ *       {@code runTeamGather} 被切断——调用方的 future 很快异常完成，而不是等满它的调用级超时（game-team 随即去看落库的终局）。</li>
  * </ul>
  * 启停口（凑单、评分消费）用记事件的替身盖过真的（{@code @Primary}）：这里要看的是它们被调的时刻相对 Dubbo 端口的先后。
  */
@@ -422,13 +421,9 @@ class MatchRpcLoopbackTest {
             assertThat(ticket.zoneId()).isEqualTo(check.getZonesMap().get(playerId));
         }
 
-        Empty released = team.releaseTeamTickets(TeamTicketsRelease.newBuilder().putAllTicketIds(ticketIds).build()).get(10, TimeUnit.SECONDS);
         StartActivityBattleResponse started = internal.startActivityBattle(StartActivityBattleRequest.getDefaultInstance()).get(10, TimeUnit.SECONDS);
         ClientReply uplink = client.handle(uplinkCall()).get(10, TimeUnit.SECONDS);
 
-        assertThat(released).isEqualTo(Empty.getDefaultInstance());
-        assertThat(TICKETS.ticketOf(1001)).as("按票号退掉了").isEmpty();
-        assertThat(TICKETS.ticketOf(1002)).isEmpty();
         assertThat(started.getReject()).as("空请求过不了活动开战的参数校验").isEqualTo(ActivityBattleReject.ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT);
         assertThat(started.getBattleId()).isZero();
         assertThat(uplink.getTipId()).as("带着 MAC：走到了处理器（没有处理器或被拒会是信封 1003 / 异常）").isZero();

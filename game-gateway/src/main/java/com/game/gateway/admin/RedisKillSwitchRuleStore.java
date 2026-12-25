@@ -3,6 +3,7 @@ package com.game.gateway.admin;
 import com.game.api.proto.BattleNodeInfo;
 import com.game.api.proto.GateNodeInfo;
 import com.game.api.proto.SceneNodeInfo;
+import com.game.common.id.Snowflake;
 import com.game.discovery.NodeDirectory;
 import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
@@ -13,6 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.IntStream;
 import org.redisson.api.RMap;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
@@ -79,16 +81,14 @@ public final class RedisKillSwitchRuleStore implements KillSwitchRuleStore {
                 }
             }
             default -> {
-                // 其他以雪花租约注册的服务按租约键查活跃节点实例 UUID（键值为 <instanceId>:<epoch> 或 <instanceId>）
+                // 其余服务只占全服雪花号（作用域 0），租约键的值就是实例 UUID。号段只有 1024 个，直接按键取：
+                // 按模式找要扫完整个库，库大了止血规则要等几分钟才写得进去
                 String leaseType = leaseTypeOf(nodeType);
                 if (!leaseType.isEmpty()) {
-                    for (String leaseKey : redis.getKeys().getKeysByPattern(keys.prefix() + "node-id:" + leaseType + ":*")) {
-                        Object raw = redis.getBucket(leaseKey, StringCodec.INSTANCE).get();
-                        if (raw instanceof String text && !text.isBlank()) {
-                            int sep = text.indexOf(':');
-                            addUuid(out, sep > 0 ? text.substring(0, sep) : text);
-                        }
-                    }
+                    String[] leaseKeys = IntStream.rangeClosed(0, Snowflake.MAX_WORKER)
+                            .mapToObj(id -> keys.nodeId(leaseType, 0, id)).toArray(String[]::new);
+                    Map<String, String> holders = redis.getBuckets(StringCodec.INSTANCE).get(leaseKeys);
+                    holders.values().forEach(holder -> addUuid(out, holder));
                 }
             }
         }

@@ -37,6 +37,24 @@ public interface PlayerInboxService {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("战斗永久收据读取尚未装配"));
     }
 
+    /**
+     * 送礼方 scene 把一张已扣款的赠礼投进受赠方的收件箱（请求号 = 礼单号，重投不会多一条）。请求与回执都用 scene 密钥签名
+     * （{@link com.game.api.inbox.InboxCallContract}）；future 异常完成 = 没有回执、结局未知，调用方只能重投，不得退款。
+     */
+    default CompletableFuture<com.game.proto.player_inbox.CosmeticGiftCreditInboxResponse> enqueueCosmeticGiftCredit(
+            com.game.proto.player_inbox.CosmeticGiftCreditInboxRequest request) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("cosmetic gift credit enqueue is not provided"));
+    }
+
+    /**
+     * 注销删掉玩家行之后的收件箱清理，一次一批；{@code retry = true} 表示这一批提交了、还有剩，调用方接着调。幂等。
+     * 清不下去（库出错、超时、工作池满）以异常完成；收件箱自己在库里核玩家行确已不在才动手，还在也以异常完成，给错玩家号不会清到活人。
+     */
+    default CompletableFuture<com.game.proto.rolefence.PurgeRemovedRoleResponse> purgeRemovedRole(
+            com.game.proto.rolefence.PurgeRemovedRoleRequest request) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("inbox role purge is not provided"));
+    }
+
     CompletableFuture<FetchPlayerInboxResponse> fetchItems(FetchPlayerInboxRequest request);
 
     CompletableFuture<AckPlayerInboxResponse> ackItems(AckPlayerInboxRequest request);

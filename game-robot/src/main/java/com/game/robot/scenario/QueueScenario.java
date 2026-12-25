@@ -156,12 +156,12 @@ public final class QueueScenario {
         return gateway.post("/api/queue-status", "{\"zone_id\":" + zone + ",\"queue_token\":\"" + token + "\"}");
     }
 
-    /** 整行覆盖（upsert 保留 created_at），只改容量。 */
+    /** 整行替换，只改容量。 */
     private void setCapacity(JsonNode original, int capacity) throws RobotException {
         ObjectNode body = ((ObjectNode) original.deepCopy()).put("capacity", capacity);
         body.remove("created_at");
         body.remove("updated_at");
-        admin.post("/admin/zones", body.toString());
+        admin.put("/admin/zones/" + zone, body.toString());
     }
 
     private static void sleep(Duration d) throws RobotException {

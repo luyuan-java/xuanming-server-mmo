@@ -1,6 +1,7 @@
 package com.game.guild.service;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.guild.presence.OnlineStatuses;
 import com.game.guild.presence.PlayerNames;
 import com.game.guild.rank.GuildRanks.RankEntry;
@@ -17,8 +18,10 @@ import com.game.proto.guild.GuildRankEntry;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,14 +54,16 @@ public final class GuildViews {
     private final GuildTableLookup tables;
     private final PendingCounter pending;
     private final LongSupplier clockMs;
+    private final Supplier<MergedZoneResolver> mergedZones;
 
     public GuildViews(OnlineStatuses online, PlayerNames names, GuildTableLookup tables, PendingCounter pending,
-                      LongSupplier clockMs) {
+                      LongSupplier clockMs, Supplier<MergedZoneResolver> mergedZones) {
         this.online = online;
         this.names = names;
         this.tables = tables;
         this.pending = pending;
         this.clockMs = clockMs;
+        this.mergedZones = Objects.requireNonNull(mergedZones, "mergedZones");
     }
 
     /**
@@ -84,7 +89,7 @@ public final class GuildViews {
                 .setGuildId(g.guildId()).setName(g.name()).setLeaderId(g.leaderId())
                 .setLeaderName(nameOf.getOrDefault(g.leaderId(), ""))
                 .setLevel(g.level()).setAnnouncement(g.announcement()).setCreateTimeMs(g.createTimeMs())
-                .setMaxMembers(g.maxMembers()).setZoneId(g.zoneId()).setFunds(g.funds())
+                .setMaxMembers(g.maxMembers()).setZoneId(mergedZones.get().resolveFinalZone(g.zoneId())).setFunds(g.funds())
                 .setEmblemSkinId(g.emblemSkinId()).setUnlockedEmblemBits(g.unlockedEmblemBits());
         int officers = 0;
         for (GuildData.Member m : g.members()) {

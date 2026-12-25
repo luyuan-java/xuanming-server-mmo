@@ -19,6 +19,7 @@ import com.game.match.testing.FakeBattleNodes;
 import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.InMemoryTicketStore;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.QueueRef;
 import com.game.match.ticket.TicketState;
 import com.game.match.ticket.TicketStore;
@@ -56,7 +57,8 @@ class MatcherConfigurationTest {
         return new ApplicationContextRunner().withConfiguration(AutoConfigurations.of(GameNamespaceAutoConfiguration.class))
                 .withUserConfiguration(MatcherConfiguration.class)
                 .withBean(MatchProperties.class, () -> new MatchProperties(null, null, new MatchProperties.Matcher(Duration.ofMillis(10), null), null,
-                        null, null, null, null, null, null, null, null, null))
+                        null, null, null, null, null, null, null, null))
+                .withBean(com.game.match.ranked.PlayModeCatalog.class, PlayModes::defaults)
                 .withBean(MatchInstance.class, () -> new MatchInstance("inst-ctx"))
                 .withBean(MatchIds.class, () -> new MatchIds(new Snowflake(9), () -> true, () -> false))
                 .withBean(MetricLabels.class, () -> labels)

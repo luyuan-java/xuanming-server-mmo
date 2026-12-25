@@ -22,11 +22,13 @@ import com.game.match.id.MatchIds;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MetricLabels;
 import com.game.match.queue.QueueService.CancelOutcome;
+import com.game.match.ranked.PlayModeCatalog;
 import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.FixedRatingReader;
 import com.game.match.testing.InMemoryTicketStore;
 import com.game.match.testing.ManualRedisClock;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.DefaultTicketHealing;
 import com.game.match.ticket.ForwardingTicketStore;
 import com.game.match.ticket.QueueRef;
@@ -41,7 +43,6 @@ import com.game.proto.match.JoinQueueResponse;
 import com.game.proto.match.MatchMode;
 import com.game.proto.match.QueueState;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -71,7 +72,6 @@ class QueueServiceTest {
     private static final int MODE_CHALLENGE = 6;
     private static final QueueRef Q_1V1 = new QueueRef(MODE_1V1, 0);
     private static final long SIX_HOURS = 21_600_000;
-    private static final String BUSY = "服务器繁忙,请稍后再试";
 
     private final ManualRedisClock clock = new ManualRedisClock();
     private final InMemoryTicketStore store = new InMemoryTicketStore(clock);
@@ -83,7 +83,9 @@ class QueueServiceTest {
     private final MatchIds ids = new MatchIds(new Snowflake(7), leaseValid::get, leaseLost::get);
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> id >= 1 && id <= 3));
-    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
+    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null);
+    private static final PlayModeCatalog PLAY_MODES = new PlayModes().pveTeam(1, 5).open(MODE_1V1, 0, 1, 0xFFFF_FFFF).open(MODE_5V5, 0, 1, 7)
+            .open(MODE_PVE_SOLO, 1, 999).catalog();
     private final AtomicInteger ticketSeq = new AtomicInteger();
     private final QueueService service = serviceOn(store);
 
@@ -92,7 +94,7 @@ class QueueServiceTest {
     }
 
     private QueueService serviceOn(TicketStore tickets, GatherLauncher launcher) {
-        return new QueueService(props, players, tickets, new DefaultTicketHealing(tickets), ratings, launcher, ids, metrics, REDIS_KEYS,
+        return new QueueService(props, PLAY_MODES, players, tickets, new DefaultTicketHealing(tickets), ratings, launcher, ids, metrics, REDIS_KEYS,
                 () -> "ticket-" + ticketSeq.incrementAndGet());
     }
 
@@ -117,14 +119,14 @@ class QueueServiceTest {
         return service.join(playerId, request(mode, configId), d());
     }
 
-    /** 拒绝应答的期望形状：error_code 与 error_message.id 同值、parameters[0] 是写死的中文串、queue_ticket 为空。 */
-    private static JoinQueueResponse rejected(int code, String text) {
-        return JoinQueueResponse.newBuilder().setErrorCode(code).setErrorMessage(TipInfoMessage.newBuilder().setId(code).addParameters(text)).build();
+    /** 拒绝应答的期望形状：error_code 与 error_message.id 同值、不带文字、queue_ticket 为空。 */
+    private static JoinQueueResponse rejected(int code) {
+        return JoinQueueResponse.newBuilder().setErrorCode(code).setErrorMessage(TipInfoMessage.newBuilder().setId(code)).build();
     }
 
     private static JoinQueueResponse alreadyQueued(String ticket) {
         return JoinQueueResponse.newBuilder().setErrorCode(16001).setQueueTicket(ticket)
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16001).addParameters("已在匹配队列中")).build();
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(16001)).build();
     }
 
     private static void assertBytes(JoinQueueResponse actual, JoinQueueResponse expected) {
@@ -145,7 +147,7 @@ class QueueServiceTest {
     void 第1行_身份为0_16004缺少玩家身份_什么都不读() {
         JoinQueueResponse response = join(0, MODE_1V1, 0);
 
-        assertBytes(response, rejected(16004, "缺少玩家身份"));
+        assertBytes(response, rejected(16004));
         assertThat(response.getErrorCode()).isEqualTo(response.getErrorMessage().getId());
         assertThat(response.getQueueTicket()).isEmpty();
         assertThat(players.reads).isEmpty();
@@ -159,7 +161,7 @@ class QueueServiceTest {
 
         JoinQueueResponse response = join(A, MODE_PVE_TEAM, 2);
 
-        assertBytes(response, rejected(16003, "该副本未开放组队"));
+        assertBytes(response, rejected(16003));
         assertThat(players.reads).as("模式判定先于一切读").isEmpty();
         assertThat(store.ticketOf(A)).isEmpty();
         assertThat(joined("MATCH_MODE_PVE_TEAM", "no_team_size")).isEqualTo(1);
@@ -170,7 +172,7 @@ class QueueServiceTest {
         inScene(A);
 
         for (int mode : new int[] {MODE_3V3, MODE_CHALLENGE, 0, 99, -1}) {
-            assertBytes(join(A, mode, 0), rejected(16002, "该匹配模式未开放"));
+            assertBytes(join(A, mode, 0), rejected(16002));
         }
 
         assertThat(players.reads).isEmpty();
@@ -188,8 +190,7 @@ class QueueServiceTest {
 
         JoinQueueResponse response = join(A, MODE_1V1, 0);
 
-        assertBytes(response, rejected(16004, BUSY));
-        assertThat(response.getErrorMessage().getParameters(0).getBytes(StandardCharsets.UTF_8)).as("半角逗号 0x2C").contains((byte) 0x2C);
+        assertBytes(response, rejected(16004));
         assertThat(players.reads).containsExactly("lock:1001");
         assertThat(store.calls).as("fail-closed：没有读票").isEmpty();
         assertThat(joined("MATCH_MODE_1V1", "internal")).isEqualTo(1);
@@ -200,7 +201,7 @@ class QueueServiceTest {
         inScene(A);
         players.inBattle(A, true);
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16000, "战斗尚未结束,无法排队"));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16000));
 
         assertThat(store.calls).isEmpty();
         assertThat(joined("MATCH_MODE_1V1", "in_battle")).isEqualTo(1);
@@ -210,12 +211,12 @@ class QueueServiceTest {
     void 第5行_读票出错_自愈出错_16004_不去读位置() {
         inScene(A);
         store.faults.failNext("read");
-        assertBytes(join(A, MODE_1V1, 0), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16004));
         assertThat(players.reads).as("读票失败就停，不读位置").containsExactly("lock:1001");
 
         store.putTicket(A, new Ticket("stale-ready", MODE_1V1, 0, TicketState.READY, 1, 1, "", 150_000, 0, 77, 0), 60_000);
         store.faults.failNext("heal");
-        assertBytes(join(A, MODE_1V1, 0), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16004));
 
         assertThat(store.ticketOf(A)).as("自愈没做成：票还在").isPresent();
         assertThat(joined("MATCH_MODE_1V1", "internal")).isEqualTo(2);
@@ -253,7 +254,7 @@ class QueueServiceTest {
         inScene(A);
         players.failLocation(A);
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16004));
 
         assertThat(players.reads).containsExactly("lock:1001", "location:1001");
         assertThat(store.ticketOf(A)).isEmpty();
@@ -265,7 +266,7 @@ class QueueServiceTest {
         for (LocationStatus status : new LocationStatus[] {LocationStatus.MISSING, LocationStatus.RECONNECT_LEASE, LocationStatus.LOGGED_OUT}) {
             players.location(A, status);
 
-            assertBytes(join(A, MODE_1V1, 0), rejected(16020, "请先进入场景"));
+            assertBytes(join(A, MODE_1V1, 0), rejected(16020));
         }
 
         assertThat(store.ticketOf(A)).isEmpty();
@@ -278,7 +279,7 @@ class QueueServiceTest {
         inScene(A);
         store.faults.failNext("enqueue");
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16004));
 
         assertThat(store.ticketOf(A)).isEmpty();
         assertThat(store.queueMembers(Q_1V1)).isEmpty();
@@ -291,7 +292,7 @@ class QueueServiceTest {
         inScene(A);
         store.faults.failNext("enqueue:after");
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16004));
 
         assertThat(store.ticketOf(A)).as("回滚：票已删").isEmpty();
         assertThat(store.queueMembers(Q_1V1)).as("回滚：队列项已摘").isEmpty();
@@ -305,7 +306,7 @@ class QueueServiceTest {
         store.faults.failNext("enqueue:after");
         store.faults.failNext("cancel");
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16004));
 
         assertThat(store.ticketOf(A).orElseThrow().ticketId()).isEqualTo("ticket-1");
         assertThat(store.queueMembers(Q_1V1)).containsExactly("1001");
@@ -357,7 +358,7 @@ class QueueServiceTest {
     void 受理_票号是UUIDv4小写带连字符_每次不同() {
         inScene(A);
         inScene(B);
-        QueueService real = new QueueService(props, players, store, new DefaultTicketHealing(store), ratings, gather, ids, metrics, REDIS_KEYS);
+        QueueService real = new QueueService(props, PLAY_MODES, players, store, new DefaultTicketHealing(store), ratings, gather, ids, metrics, REDIS_KEYS);
 
         String first = real.join(A, request(MODE_1V1, 0), d()).getQueueTicket();
         String second = real.join(B, request(MODE_1V1, 0), d()).getQueueTicket();
@@ -373,7 +374,7 @@ class QueueServiceTest {
         inScene(A);
         players.inBattle(A, true);
 
-        assertBytes(join(A, MODE_3V3, 0), rejected(16002, "该匹配模式未开放"));
+        assertBytes(join(A, MODE_3V3, 0), rejected(16002));
     }
 
     @Test
@@ -381,7 +382,7 @@ class QueueServiceTest {
         inScene(A);
         players.inBattle(A, true);
 
-        assertBytes(join(A, MODE_PVE_TEAM, 3), rejected(16003, "该副本未开放组队"));
+        assertBytes(join(A, MODE_PVE_TEAM, 3), rejected(16003));
     }
 
     @Test
@@ -390,7 +391,7 @@ class QueueServiceTest {
         players.inBattle(A, true);
         store.putTicket(A, new Ticket("ready-in-battle", MODE_1V1, 0, TicketState.READY, 1, 1, "", 150_000, 0, 77, 0), 60_000);
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16000, "战斗尚未结束,无法排队"));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16000));
 
         assertThat(store.ticketOf(A).orElseThrow().ticketId()).isEqualTo("ready-in-battle");
     }
@@ -411,7 +412,7 @@ class QueueServiceTest {
         players.location(A, LocationStatus.MISSING);
         store.putTicket(A, new Ticket("stale-ready", MODE_1V1, 0, TicketState.READY, 1, 1, "", 150_000, 0, 77, 0), 60_000);
 
-        assertBytes(join(A, MODE_1V1, 0), rejected(16020, "请先进入场景"));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16020));
 
         assertThat(store.ticketOf(A)).as("自愈先于读位置").isEmpty();
         assertThat(service.status(A, d()).getState()).isEqualTo(QueueState.QUEUE_STATE_NOT_QUEUED);
@@ -535,16 +536,20 @@ class QueueServiceTest {
     }
 
     @Test
-    void battle_config_id不校验_每个不同的值一条队列_指标标签净化() {
+    void 玩法表没开放的副本号回16002_每个开放的值一条队列_指标标签净化() {
         inScene(A);
         inScene(B);
 
+        for (int mode : new int[] {MODE_1V1, MODE_5V5, MODE_PVE_SOLO}) {
+            assertBytes(join(A, mode, 424242), rejected(16002));
+        }
+        assertThat(players.reads).as("开放判定先于一切读").isEmpty();
         assertThat(join(A, MODE_1V1, 0xFFFF_FFFF).getErrorCode()).isZero();
-        assertThat(join(B, MODE_1V1, 424242).getErrorCode()).isZero();
+        assertThat(join(B, MODE_1V1, 1).getErrorCode()).isZero();
 
         assertThat(store.ticketOf(A).orElseThrow().queueKey()).isEqualTo("game:{match}:queue:3:4294967295");
-        assertThat(store.ticketOf(B).orElseThrow().queueKey()).isEqualTo("game:{match}:queue:3:424242");
-        assertThat(store.queueIndex(d())).containsExactlyInAnyOrder("game:{match}:queue:3:4294967295", "game:{match}:queue:3:424242");
+        assertThat(store.ticketOf(B).orElseThrow().queueKey()).isEqualTo("game:{match}:queue:3:1");
+        assertThat(store.queueIndex(d())).containsExactlyInAnyOrder("game:{match}:queue:3:4294967295", "game:{match}:queue:3:1");
         assertThat(joined("MATCH_MODE_1V1", "ok")).isEqualTo(2);
     }
 
@@ -589,7 +594,7 @@ class QueueServiceTest {
     }
 
     @Test
-    void PVE_SOLO_副本号不校验_gather失败也不影响已经回出去的受理() {
+    void PVE_SOLO_gather失败也不影响已经回出去的受理() {
         inScene(A);
         gather.nextResult(GatherResult.failed(GatherOutcome.NO_BATTLE_NODE, 0));
 
@@ -605,7 +610,7 @@ class QueueServiceTest {
         inScene(B);
         leaseValid.set(false);
 
-        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16004));
         JoinQueueResponse queued = join(B, MODE_1V1, 0);
 
         assertThat(store.ticketOf(A)).as("不建票").isEmpty();
@@ -620,7 +625,7 @@ class QueueServiceTest {
         inScene(A);
         gather.permits(0);
 
-        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16004));
 
         assertThat(store.ticketOf(A)).isEmpty();
         assertThat(gather.plans).isEmpty();
@@ -634,7 +639,7 @@ class QueueServiceTest {
         gather.permits(0);
         store.putTicket(A, new Ticket("stale-ready", MODE_PVE_SOLO, 1, TicketState.READY, 1, 1, "", 150_000, 0, 77, 0), 60_000);
 
-        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16020, "请先进入场景"));
+        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16020));
 
         assertThat(store.ticketOf(A)).isEmpty();
     }
@@ -644,7 +649,7 @@ class QueueServiceTest {
         inScene(A);
         store.faults.failNext("createMatched:after");
 
-        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_PVE_SOLO, 1), rejected(16004));
 
         assertThat(store.ticketOf(A)).as("回滚：不留一张没人收尾的 matched 票").isEmpty();
         assertThat(gather.plans).isEmpty();
@@ -687,7 +692,7 @@ class QueueServiceTest {
             }
         };
 
-        assertBytes(serviceOn(store, broken).join(A, request(MODE_PVE_SOLO, 1), d()), rejected(16004, BUSY));
+        assertBytes(serviceOn(store, broken).join(A, request(MODE_PVE_SOLO, 1), d()), rejected(16004));
 
         assertThat(store.ticketOf(A)).isEmpty();
     }
@@ -701,9 +706,9 @@ class QueueServiceTest {
         leaseValid.set(false);
 
         for (int mode : new int[] {MODE_1V1, MODE_5V5, MODE_PVE_SOLO}) {
-            assertBytes(join(A, mode, 0), rejected(16004, BUSY));
+            assertBytes(join(A, mode, 1), rejected(16004));
         }
-        assertBytes(join(A, MODE_PVE_TEAM, 1), rejected(16004, BUSY));
+        assertBytes(join(A, MODE_PVE_TEAM, 1), rejected(16004));
 
         assertThat(store.ticketOf(A)).as("票入队后永不成局：不收").isEmpty();
         assertThat(store.queueIndex(d())).isEmpty();
@@ -711,11 +716,11 @@ class QueueServiceTest {
         assertThat(ratings.loads).as("拒在读评分之前").isEmpty();
         assertThat(joined("MATCH_MODE_1V1", "internal")).isEqualTo(1);
         // 前 8 步的先后不变
-        assertBytes(join(A, MODE_3V3, 0), rejected(16002, "该匹配模式未开放"));
+        assertBytes(join(A, MODE_3V3, 0), rejected(16002));
         players.inBattle(A, true);
-        assertBytes(join(A, MODE_1V1, 0), rejected(16000, "战斗尚未结束,无法排队"));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16000));
         players.inBattle(A, false).location(A, LocationStatus.MISSING);
-        assertBytes(join(A, MODE_1V1, 0), rejected(16020, "请先进入场景"));
+        assertBytes(join(A, MODE_1V1, 0), rejected(16020));
     }
 
     @Test

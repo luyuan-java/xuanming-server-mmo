@@ -77,14 +77,15 @@ public record GuildData(long guildId, String name, long leaderId, int level, Str
         return out;
     }
 
-    /** role 为长老（1）的人数（GuildInfo.officer_count，guild_logic.go:759-775）。 */
-    public int officerCount() {
-        int n = 0;
-        for (Member m : members) {
-            if (m.role() == GuildRoles.OFFICER) {
-                n++;
-            }
-        }
-        return n;
+    /** 全体成员 id，再加一名已不在快照里的当事人（离帮者、被踢者）。 */
+    public List<Long> memberIdsPlus(long gone) {
+        List<Long> out = memberIds();
+        out.add(gone);
+        return out;
+    }
+
+    /** 有审批权的成员（长老与帮主）：待审数只显示在他们的帮会页上。 */
+    public List<Long> reviewerIds() {
+        return members.stream().filter(m -> GuildRoles.canReviewApplications(m.role())).map(Member::playerId).toList();
     }
 }

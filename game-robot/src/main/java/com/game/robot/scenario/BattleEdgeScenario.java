@@ -132,7 +132,7 @@ public final class BattleEdgeScenario {
         LobbyBot b = enter("B", accountB);
         String metricsBefore = admin.scrapeMetrics();
 
-        // 主房间：PVP 1V1（B 不出手，6 s 定时结算，血厚打不完）；A 的票取自大厅 177
+        // 主房间：PVP 1V1（B 不出手，25 s 定时结算，血厚打不完）；A 的票取自大厅 177
         long battleId = BattleFixtures.newBattleId(random);
         int markA = a.mark();
         BattleAdminClient.CreateOutcome created = admin.create(BattleFixtures.pvp(battleId,

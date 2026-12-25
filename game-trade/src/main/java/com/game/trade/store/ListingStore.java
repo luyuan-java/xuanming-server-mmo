@@ -23,8 +23,11 @@ import java.util.Set;
  */
 public interface ListingStore {
 
-    /** L1：浏览条件命中的总数（分页的 total_count / page_count；listing_repo.go:97-110）。 */
-    long countListings(ListingQuery query, Deadline deadline);
+    /**
+     * L1：浏览条件命中的条数（分页的 total_count / page_count；listing_repo.go:103-118），最多数到 {@code maxRows}（uint64 位模式）：
+     * 调用方给「页码上限 × 页长」，也就是翻得到的条数。
+     */
+    long countListings(ListingQuery query, long maxRows, Deadline deadline);
 
     /** L2：浏览条件命中的一页（不取 description；listing_repo.go:112-127）。 */
     List<Listing> queryListings(ListingQuery query, long offset, int limit, Deadline deadline);
@@ -32,7 +35,7 @@ public interface ListingStore {
     /** L3：卖家任意状态的商品数（货架；listing_repo.go:129-139）。 */
     long countSellerListings(long sellerPlayerId, Deadline deadline);
 
-    /** L4：卖家货架的一页，任意状态，{@code listing_id DESC}（不取 description；listing_repo.go:141-146）。 */
+    /** L4：卖家货架的一页，任意状态，新上架在前（不取 description；listing_repo.go:147-152）。 */
     List<Listing> querySellerListings(long sellerPlayerId, long offset, int limit, Deadline deadline);
 
     /** L5：按主键取含 description 的完整行；不存在返回 {@link Optional#empty()}（listing_repo.go:171-185）。 */

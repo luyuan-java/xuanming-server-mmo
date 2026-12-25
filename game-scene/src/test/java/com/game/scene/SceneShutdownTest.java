@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.player.store.PlayerStore;
 import com.game.discovery.world.ChannelSwitchCooldown;
 import com.game.discovery.world.WorldChannelDirectoryStore;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.storage.StoragePlayerRepository;
 import com.game.scene.transfer.SharedPlayerChannels;
@@ -56,11 +57,11 @@ class SceneShutdownTest {
 
     private StoragePlayerRepository repository() {
         PlayerStore store = Mockito.mock(PlayerStore.class);
-        Mockito.when(store.registerFinalSave(Mockito.any(), Mockito.any(),Mockito.any(),Mockito.any())).thenAnswer(inv -> {
+        Mockito.when(store.registerFinalSave(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenAnswer(inv -> {
             var row=inv.<com.game.player.store.PlayerRow>getArgument(0);
             savedPlayers.add(row.getPlayerId());
             return new PlayerStore.FinalSaveReceipt(PlayerStore.FinalSaveStatus.APPLIED,row.getPlayerId(),
-                    row.getOwnerEpoch(),1,inv.getArgument(2),"a".repeat(64));
+                    row.getOwnerEpoch(),1,inv.getArgument(3),"a".repeat(64));
         });
         return new StoragePlayerRepository(store, storage, logic, SceneMetrics.noop());
     }
@@ -68,7 +69,8 @@ class SceneShutdownTest {
     @Test
     void SQL已交出后仍等冷却续接_先释放新epoch入队再关存储池() throws Exception {
         PlayerStore store = Mockito.mock(PlayerStore.class);
-        Mockito.when(store.handOffOwnership(Mockito.any(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(), Mockito.any()))
+        Mockito.when(store.handOffOwnership(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(),
+                        Mockito.any(), Mockito.any()))
                 .thenReturn(new PlayerStore.HandOffResult.HandedOff(10));
         Mockito.when(store.releaseOwnership(99, 10)).thenReturn(true);
         var repository = new StoragePlayerRepository(store, storage, logic, SceneMetrics.noop());
@@ -78,7 +80,7 @@ class SceneShutdownTest {
         CountDownLatch handedOff = new CountDownLatch(1);
         CountDownLatch shutdownReachedSettlement = new CountDownLatch(1);
         AtomicBoolean detached = new AtomicBoolean();
-        repository.handOff(new PlayerSave(99, 9, 1, 1, Vec3.ORIGIN), outcome -> {
+        repository.handOff(new PlayerSave(99, 9, 1, 1, Vec3.ORIGIN), SaveAudit.NONE, PlayerStore.HandOffMode.HOLD, outcome -> {
             assertThat(outcome).isEqualTo(new com.game.scene.world.PlayerRepository.HandOffOutcome.HandedOff(10));
             var continuation = repository.retainTransferContinuation();
             channels.switched(99, 30, () -> {
@@ -185,9 +187,9 @@ class SceneShutdownTest {
         }).start();
 
         SceneShutdown.Result result = SceneShutdown.writeBackThenDrainStorage(logic, () -> {
-            repository.saveFinal(new PlayerSave(1, 1, 1, 1, Vec3.ORIGIN), ignored -> { });
-            repository.saveFinal(new PlayerSave(2, 1, 1, 1, Vec3.ORIGIN), ignored -> { });
-            repository.saveFinal(new PlayerSave(3, 1, 1, 1, Vec3.ORIGIN), ignored -> { });
+            repository.saveFinal(new PlayerSave(1, 1, 1, 1, Vec3.ORIGIN), SaveAudit.NONE, ignored -> { });
+            repository.saveFinal(new PlayerSave(2, 1, 1, 1, Vec3.ORIGIN), SaveAudit.NONE, ignored -> { });
+            repository.saveFinal(new PlayerSave(3, 1, 1, 1, Vec3.ORIGIN), SaveAudit.NONE, ignored -> { });
             return 3;
         }, SceneShutdown.TransferSettlement.NONE, repository::awaitFinalRegistered, storage, Duration.ofSeconds(10), () -> 3, System::nanoTime);
 
@@ -205,7 +207,7 @@ class SceneShutdownTest {
 
         SceneShutdown.Result result = SceneShutdown.writeBackThenDrainStorage(logic, () -> {
             ran.set(true);
-            repository.saveFinal(new PlayerSave(1, 1, 1, 1, Vec3.ORIGIN), ignored -> { });
+            repository.saveFinal(new PlayerSave(1, 1, 1, 1, Vec3.ORIGIN), SaveAudit.NONE, ignored -> { });
             return 1;
         }, SceneShutdown.TransferSettlement.NONE, storage, Duration.ofMillis(200), () -> 1, System::nanoTime);
 

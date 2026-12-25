@@ -15,6 +15,7 @@ import com.game.match.queue.QueueService.CancelOutcome;
 import com.game.match.testing.FakeGatherLauncher;
 import com.game.match.testing.FakePlayerStatus;
 import com.game.match.testing.FixedRatingReader;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.DefaultTicketHealing;
 import com.game.match.ticket.ForwardingTicketStore;
 import com.game.match.ticket.QueueRef;
@@ -74,7 +75,7 @@ class QueuePortedIntegrationTest {
     private final FakePlayerStatus players = new FakePlayerStatus();
     private final FixedRatingReader ratings = new FixedRatingReader();
     private final FakeGatherLauncher gather = new FakeGatherLauncher();
-    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
+    private final MatchProperties props = new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null);
     private final MatchMetrics metrics = new MatchMetrics(new SimpleMeterRegistry(), new MetricLabels(id -> false));
     private final MatchIds ids = new MatchIds(new Snowflake(7), () -> true, () -> false);
     private QueueService service;
@@ -98,8 +99,8 @@ class QueuePortedIntegrationTest {
     void setUp() {
         fx = new TicketRedisFixture(redis, false);
         store = fx.store;
-        service = serviceOn(store);
         config = fx.configId(0);
+        service = serviceOn(store);
         queue = fx.track(new QueueRef(MODE_1V1, config));
     }
 
@@ -109,7 +110,8 @@ class QueuePortedIntegrationTest {
     }
 
     private QueueService serviceOn(TicketStore tickets) {
-        return new QueueService(props, players, tickets, new DefaultTicketHealing(tickets), ratings, gather, ids, metrics, REDIS_KEYS);
+        var playModes = new PlayModes().open(MODE_1V1, config).open(MODE_5V5, fx.configId(7)).open(MODE_PVE_SOLO, fx.configId(1)).catalog();
+        return new QueueService(props, playModes, players, tickets, new DefaultTicketHealing(tickets), ratings, gather, ids, metrics, REDIS_KEYS);
     }
 
     private static Deadline d() {
@@ -210,7 +212,7 @@ class QueuePortedIntegrationTest {
         response = joinQueue1v1(b);
         assertThat(response.getErrorCode()).isEqualTo(16001);
         assertThat(response.getQueueTicket()).isEqualTo(ticketId);
-        assertThat(response.getErrorMessage().getParameters(0)).isEqualTo("已在匹配队列中");
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(fx.rawTicket(b)).containsEntry("state", "matched");
     }
 
@@ -414,7 +416,7 @@ class QueuePortedIntegrationTest {
         JoinQueueResponse response = joinQueue1v1(a);
 
         assertThat(response.getErrorCode()).isEqualTo(16020);
-        assertThat(response.getErrorMessage().getParameters(0)).isEqualTo("请先进入场景");
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(response.getQueueTicket()).isEmpty();
         assertThat(fx.ticketOf(a)).as("被拒不能留票据").isEmpty();
         assertThat(fx.indexed(queue)).as("被拒不能登记队列").isFalse();

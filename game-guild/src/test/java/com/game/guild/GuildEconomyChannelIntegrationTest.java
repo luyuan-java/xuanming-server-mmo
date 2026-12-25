@@ -5,6 +5,7 @@ import com.game.discovery.sql.AuthorityDataSourcePolicy;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
 
 import com.alibaba.druid.pool.DruidDataSource;
 import com.game.api.DubboGroups;
@@ -36,6 +37,8 @@ import com.game.discovery.location.PlayerLocationDirectory;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.presence.PlayerPushes;
 import com.game.discovery.proto.PlayerLocation;
+import com.game.discovery.zone.MergedZoneCache;
+import com.game.guild.activity.GuildActivityService;
 import com.game.guild.asset.AssetOpLoop;
 import com.game.guild.asset.GuildAssetRuntime;
 import com.game.guild.asset.GuildAssetStore;
@@ -46,6 +49,7 @@ import com.game.guild.dispatch.GuildDispatcher;
 import com.game.guild.dispatch.GuildMethods;
 import com.game.guild.dispatch.GuildWorkerPool;
 import com.game.guild.id.GuildIds;
+import com.game.guild.jianghu.GuildJianghuGrudgeService;
 import com.game.guild.metrics.GuildMetrics;
 import com.game.guild.push.GuildPushes;
 import com.game.guild.rank.GuildRanks;
@@ -66,7 +70,7 @@ import com.game.guild.store.GuildStore;
 import com.game.guild.store.GuildTx;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
-import com.game.pbmysql.PbMysql;
+import com.game.guild.war.GuildWarService;
 import com.game.player.store.state.AssetOpLedgerState;
 import com.game.player.store.state.AssetOpStreamLedgerState;
 import com.game.player.store.state.PlayerState;
@@ -154,6 +158,7 @@ class GuildEconomyChannelIntegrationTest {
     private RedissonClient redis;
     private ScheduledExecutorService leaseScheduler;
     private ScheduledExecutorService background;
+    private MergedZoneCache mergedZones;
     private ScheduledExecutorService timer;
     private NodeIdLease lease;
     private GuildWorkerPool pool;
@@ -236,10 +241,10 @@ class GuildEconomyChannelIntegrationTest {
         Assumptions.assumeTrue(AssetOpSignatures.usableSecret(AssetOpSignatures.normalizeSecret(secret)),
                 "需要 surefire 注入的 GAME_ASSET_OP_SECRET_GUILD");
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
-                MYSQL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_guild_econ", true, List.of(zone)), (conn, principal) -> {
-            var registry = com.game.guild.store.GuildTables.registry();
-            registry.register(com.game.guild.activity.pb.ActivityProgressRow.getDefaultInstance());
-            registry.initializeFresh(conn, principal);
+                MYSQL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_guild_econ", true), (conn, principal) -> {
+            for (var registry : GuildSchema.registries()) {
+                registry.initializeFresh(conn, principal);
+            }
             try (Statement st = conn.createStatement()) {
             st.execute("CREATE TABLE player (player_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, name VARCHAR(64) NOT NULL,"
                     + " level INT UNSIGNED NOT NULL DEFAULT 1, class_id INT UNSIGNED NOT NULL DEFAULT 0,"
@@ -297,17 +302,17 @@ class GuildEconomyChannelIntegrationTest {
         // ---- 照 GuildConfiguration 的顺序装配（资产通道开启；Tick 间隔放长，由用例手动 tick）----
         GuildConfiguration wiring = new GuildConfiguration();
         GuildProperties.AssetOp assetOp = new GuildProperties.AssetOp(true, Duration.ofSeconds(60), null, null, null, null, null,
-                null, null, false, null, null, null);
+                null, null, null, null, null, null, false, null, null, null);
         GuildProperties props = new GuildProperties(null, null, null, null, null, 4, 64, assetOp);
         GuildMetrics metrics = wiring.guildMetrics(meters);
         ConfigTables tables = wiring.guildConfigTables(tableDir());
-        PbMysql synced = wiring.guildTables(dataSource, tables);
         GuildTx tx = wiring.guildTx(dataSource, props, metrics);
-        GuildConfiguration.SchemaReady ready = wiring.guildSchemaReady(tx, synced, redisKeys.namespace());
+        GuildConfiguration.SchemaReady ready = wiring.guildSchemaReady(dataSource, tx, tables, redisKeys.namespace());
+        mergedZones = wiring.mergedZoneCache(dataSource, meters);
         GuildStore store = wiring.guildStore(tx, ready);
         EconomyStore economyStore = wiring.economyStore(tx, ready);
         leaseScheduler = wiring.guildLeaseScheduler();
-        lease = wiring.guildIdLease(redis, redisKeys, leaseScheduler, ready);
+        lease = wiring.guildIdLease(redis, redisKeys, leaseScheduler, ready, event -> { });
         GuildIds ids = wiring.guildIds(lease);
         background = wiring.guildBackgroundScheduler();
         GuildCache.CacheRedis cacheRedis = wiring.guildCacheRedis(redis);
@@ -316,24 +321,25 @@ class GuildEconomyChannelIntegrationTest {
         PlayerPresenceDirectory presence = wiring.playerPresenceDirectory(redis, redisKeys);
         PlayerPushes playerPushes = wiring.playerPushes(redis, redisKeys, presence);
         PlayerProfiles profiles = wiring.playerProfiles(dataSource, props);
-        GuildPushes pushes = wiring.guildPushes(playerPushes, metrics, props, REGISTRY);
+        GuildPushes pushes = wiring.guildPushes(playerPushes, wiring.playerSyncDigestWriter(redis, redisKeys, meters), metrics,
+                props, REGISTRY);
         BackgroundTx backgroundTx = wiring.guildBackgroundTx(dataSource, props);
-        EconomyAssetEffects effects = wiring.economyAssetEffects(invalidator, pushes, metrics);
-        assetStore = wiring.guildAssetStore(backgroundTx, effects, ready, redis, redisKeys);
+        EconomyAssetEffects effects = wiring.economyAssetEffects(invalidator, cache, pushes, metrics);
+        assetStore = wiring.guildAssetStore(dataSource, backgroundTx, effects, ready, redis, redisKeys, mergedZones);
         EconomyTables.Lookup economyTables = wiring.economyTables(tables);
         settlePool = wiring.guildAssetSettlePool(props, dataSource, redis);
         workerPool = wiring.guildAssetWorkerPool(props, dataSource, redis);
         timer = wiring.guildAssetTimer();
         clients = wiring.sceneAssetOpClients();
         runtime = wiring.guildAssetRuntime(props, tables, assetStore, dataSource, redis, redisKeys, metrics, settlePool, workerPool, timer,
-                clients, lease);
+                clients, lease, null, null);
         assertThat(runtime.loop()).isPresent();
-        GuildRanks ranks = wiring.guildRanks(redis, redisKeys, background, metrics, store, lease, runtime,dataSource);
+        GuildRanks ranks = wiring.guildRanks(redis, redisKeys, background, metrics, store, lease, runtime, mergedZones);
         ApplyPushCooldown cooldown = wiring.guildApplyPushCooldown(redis, redisKeys);
         GuildTableLookup lookup = wiring.guildTableLookup(tables);
-        GuildAccess access = wiring.guildAccess(cache, profiles, invalidator, metrics,dataSource);
-        GuildViews views = wiring.guildViews(presence, profiles, metrics, props, lookup, store);
-        GuildService guilds = wiring.guildService(store, cache, access, views, ranks, pushes, ids, lookup);
+        GuildAccess access = wiring.guildAccess(cache, invalidator, metrics, dataSource, mergedZones);
+        GuildViews views = wiring.guildViews(presence, profiles, metrics, props, lookup, store, mergedZones);
+        GuildService guilds = new GuildService(store, cache, access, views, ranks, pushes, ids::nextId, lookup, System::currentTimeMillis);
         GuildManageService manage = wiring.guildManageService(store, cache, access, views, pushes, cooldown, lookup,
                 wiring.guildApplyQuota(redis, redisKeys, props, meters));
         GuildRankService rankService = wiring.guildRankService(ranks, cache, access, views);
@@ -341,7 +347,8 @@ class GuildEconomyChannelIntegrationTest {
         GuildEconomyService economy = wiring.guildEconomyService(economyStore, cache, access, views, economyTables, pushes,
                 metrics, ids, runtime, props, pool);
         internal = wiring.guildInternalQueries(assetStore, props, pool, metrics);
-        dispatcher = wiring.guildDispatcher(REGISTRY, guilds, manage, rankService, economy, pool, metrics, props);
+        dispatcher = new GuildDispatcher(REGISTRY, guilds, manage, rankService, economy, mock(GuildActivityService.class), mock(GuildWarService.class),
+                mock(GuildJianghuGrudgeService.class), pool, metrics, props.requestBudget().toMillis());
         runtime.start();
 
         // 预热到假 scene 的客户端：第一次建 Dubbo 引用要同步建连，可能超过单次 800 ms（生产上那一笔会 PENDING、由循环接手）
@@ -398,7 +405,7 @@ class GuildEconomyChannelIntegrationTest {
         if (runtime != null) {
             runtime.stop();
         }
-        for (AutoCloseable c : new AutoCloseable[] {pool, settlePool, workerPool, clients, sceneServer}) {
+        for (AutoCloseable c : new AutoCloseable[] {pool, settlePool, workerPool, clients, sceneServer, mergedZones}) {
             if (c != null) {
                 try {
                     c.close();
@@ -432,6 +439,8 @@ class GuildEconomyChannelIntegrationTest {
             keys.add(redisKeys.guildRankAll());
             keys.add(redisKeys.guildRankZone(zone));
             keys.add(redisKeys.guildRankZones());
+            keys.add(redisKeys.guildRankVersions());
+            keys.add(redisKeys.guildRankTombstones());
             keys.add(redisKeys.playerLocation(a));
             keys.add(redisKeys.nodeDirectory(NodeTypes.SCENE, zone));
             // 本用例独占namespace；v2水位不能随着随机zone留给后续用例。
@@ -622,7 +631,8 @@ class GuildEconomyChannelIntegrationTest {
                 if (streamIndex < 0) {
                     stream = AssetOpStreamLedgerState.newBuilder().setStream(request.getStreamValue())
                             .setStreamEpoch(request.getStreamEpoch()).setWatermark(0);
-                    for (int i = 0; i < 16; i++) stream.addSeenBits(0).addAppliedBits(0);
+                    for (int i = 0; i < com.game.player.store.asset.AssetLedgerRules.WINDOW_WORDS; i++)
+                        stream.addSeenBits(0).addAppliedBits(0);
                 } else {
                     stream = ledger.getStreams(streamIndex).toBuilder();
                     assertThat(stream.getStreamEpoch()).isEqualTo(request.getStreamEpoch());

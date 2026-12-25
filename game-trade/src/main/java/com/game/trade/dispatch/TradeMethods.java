@@ -7,7 +7,7 @@ import java.util.List;
  * 代码里不写数字。
  *
  * <ul>
- *   <li>{@link #SERVICE}（jubaozhai.proto:154-161）标了 {@code OptionIsClientProtocolService}：gate 把它的 4 个号路由到 group {@code trade}；</li>
+ *   <li>{@link #SERVICE}（jubaozhai.proto:154-161）标了 {@code OptionIsClientProtocolService}：gate 把它的号都路由到 group {@code trade}；</li>
  *   <li>{@link #ADMIN_SERVICE}（trade_admin.proto:43-45）刻意<b>不是</b>客户端服务：199 经 gate 走「路由为空」被丢弃（§0.8），理论上到不了这里；
  *       万一到了，派发器回信封 1003、计 forbidden（基线会话白名单 PermissionDenied，session.go:81-84）。Java 的播种走管理端口 HTTP（T5）。</li>
  * </ul>
@@ -26,7 +26,7 @@ public final class TradeMethods {
     /** 200：我的货架（jubaozhai.proto:160）。 */
     public static final String GET_MY_SHELF = "GetMyShelf";
 
-    /** 客户端可发的 4 个方法（基线会话白名单 ClientMethods，session.go:40-47）。 */
+    /** 合同类方法：官方商城、当面交易、寄售、集市、竞拍、悬赏求书。 */
     public static final List<String> COMMERCE_REQUESTS = List.of("ListOfficialSkus","CreateOfficialOrder","GetCommerceOrder","CancelCommerceOrder","ListCommerceOrders","CreatePlayerTrade","ConfirmPlayerTrade","CreateConsignment","BuyConsignment","CancelConsignment","PlaceMarketOrder","CancelMarketOrder","ListMarketOrders","GetMarketDepth","ListTradeMarkets","CreateAuctionLot","PlaceAuctionBid","GetAuctionLot","CancelAuctionLot","BrowseCommerceOffers","CreateWantedSkillBookOrder","FulfillWantedSkillBookOrder","ListWantedSkillBookOrders");
     public static final List<String> RMB_REQUESTS = List.of("CreateRmbConsignment", "GetRmbConsignment", "ListRmbConsignments",
         "BuyRmbConsignment", "CancelRmbConsignment", "GetRmbOrder", "ListRmbOrders", "CancelRmbOrder",
@@ -46,13 +46,8 @@ public final class TradeMethods {
     public static final String ADMIN_SERVICE = "TradeAdmin";
     /** 199：dev 播种（内部；Java 走 {@code POST /admin/trade/seed-listing}）。也是 {@code game.trade.requests} 里 forbidden 的 method 标签。 */
     public static final String SEED_LISTING = "SeedListing";
-    /** 496：内部环境信号上报（Java 走 {@code POST /admin/trade/seller-environment}）。 */
-    public static final String RECORD_SELLER_ENVIRONMENT = "RecordSellerEnvironment";
-    /** 497：内部核实违约记账（Java 走 {@code POST /admin/trade/seller-violation}）。 */
-    public static final String RECORD_SELLER_VIOLATION = "RecordSellerViolation";
     /** 禁止客户端上行的 TradeAdmin 内部方法集合（上行一律回信封 1003、计 forbidden）。 */
-    public static final List<String> FORBIDDEN_ADMIN_METHODS = List.of(
-        SEED_LISTING, RECORD_SELLER_ENVIRONMENT, RECORD_SELLER_VIOLATION);
+    public static final List<String> FORBIDDEN_ADMIN_METHODS = List.of(SEED_LISTING);
 
     private TradeMethods() {
     }

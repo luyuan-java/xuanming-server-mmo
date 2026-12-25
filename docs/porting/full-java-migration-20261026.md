@@ -51,7 +51,7 @@ Battle 停机补交、无 Create 原件的匹配 SQL 收尾、金币封禁仅跳
 
 本地观战的 18 文件补丁已集成，match 新增 17 个测试源码；未知取消与未知标记版本保留，迟到证明只能删除自身原串。原 v4 的 2802 项冻结未执行，现由 v5 取代：仓外 `frozen-v5-ready-inputs.json` 共 2820 项，根 reactor 33，计划为 `v5-build-plan.json`；监督脚本与资源政策不变，尚未启动构建。
 
-新增接入 R1a 离线发布工具（19 个新文件与模块身份守卫补丁，36 个普通测试、5 个参数化方法）和旧 Redis outbox UNKNOWN 恢复（13 个路径，15 个确定性测试、2 个 Redis gated 用例）。两组均经独立静态复核及完整候选摘要校验，未编译或运行。发布的镜像关联/live 门禁仍 UNKNOWN；outbox 只在每轮精确读取原件后有界重投，未提供跨写者 CAS 或跨重启恢复。详见 `release-offline-20261027.md` 与 `legacy-outbox-unknown-20261027.md`。
+新增接入 R1a 离线发布工具（19 个新文件与模块身份守卫补丁，36 个普通测试、5 个参数化方法）和旧 Redis outbox UNKNOWN 恢复（13 个路径，15 个确定性测试、2 个 Redis gated 用例）。两组均经独立静态复核及完整候选摘要校验，未编译或运行。发布的镜像关联/live 门禁仍 UNKNOWN；outbox 只在每轮精确读取原件后有界重投，未提供跨写者 CAS 或跨重启恢复。详见 `release-offline-20261027.md` 与 `legacy-outbox-unknown-20261027.md`。（2026-12-25：R1a 离线发布工具已由 `game-ops release` 取代并删除，见前一份。）
 
 下一批只读复核确认：异常过期成局周期观察（固定源 `global_expired_audit.go`，区别已落的一次性规则/正常恢复）；Java 自有 PlayerState 字段台账与构建演进门禁（固定源 `persistschema.Apply`，区别已有 unknown fields 携带）；世界频道的进程房间容量预约/归还（固定源 `k8s_allocator` / `agones_binding`，区别玩家名额和本图最少频道选址）。这三项尚未实现，也未纳入 v5。原版的 schema 回退告警和 Redis/K8s 双存储漂移仍有边界，不据它们宣称普遍混版本强一致或跨库恰好一次。
 

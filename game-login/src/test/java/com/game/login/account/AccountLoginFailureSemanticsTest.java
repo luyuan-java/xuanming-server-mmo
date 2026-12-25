@@ -83,7 +83,7 @@ class AccountLoginFailureSemanticsTest {
         when(tokens.issue(any(), any(), any())).thenThrow(new IllegalStateException("redis down"));
         AccountLogin accountLogin = login(Map.of("wechat", code -> Optional.of("wx_u1")));
         SessionContext session = SessionContext.newBuilder().setGateInstanceId("gate-1").setSessionId(7).build();
-        AccountLogin.Outcome outcome = accountLogin.loginOnSession(session, wechat("code"));
+        AccountLogin.Outcome outcome = accountLogin.loginOnSession(session, wechat("code"), () -> false);
         assertThat(outcome.succeeded()).isTrue();
         assertThat(outcome.response().hasErrorMessage()).isFalse();
         assertThat(outcome.response().getAccessToken()).isEmpty();

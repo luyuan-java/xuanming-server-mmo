@@ -49,7 +49,7 @@ class GuildStoreResultsTest {
         assertThat(new Left(guild(LEADER, OFFICER), MEMBER).invalidation()).isEqualTo(Invalidation.of(GuildTxOp.LEAVE, G, MEMBER));
         assertThat(new Reviewed(snap, true, LEADER, MEMBER).invalidation()).isEqualTo(Invalidation.of(GuildTxOp.REVIEW, G, MEMBER));
         assertThat(new Reviewed(snap, false, LEADER, 9001).invalidation().isEmpty()).as("拒绝不失效").isTrue();
-        assertThat(new Disbanded(G, 2, LEADER, List.of(LEADER, OFFICER, MEMBER)).invalidation())
+        assertThat(new Disbanded(G, 2, LEADER, List.of(LEADER, OFFICER, MEMBER), 0L).invalidation())
                 .isEqualTo(Invalidation.of(GuildTxOp.DISBAND, G, LEADER, OFFICER, MEMBER));
         assertThat(new AnnouncementUpdated(snap, OFFICER).invalidation()).isEqualTo(Invalidation.of(GuildTxOp.ANNOUNCEMENT, G));
         assertThat(new Renamed(snap, LEADER, 10_000L).invalidation()).isEqualTo(Invalidation.of(GuildTxOp.RENAME, G));
@@ -67,7 +67,7 @@ class GuildStoreResultsTest {
         assertThat(new Reviewed(snap, true, OFFICER, MEMBER).pushRecipients()).as("含新成员、除审批人")
                 .containsExactly(LEADER, MEMBER);
         assertThat(new Reviewed(guild(LEADER, OFFICER), false, OFFICER, 9001).pushRecipients()).containsExactly(9001L);
-        assertThat(new Disbanded(G, 2, LEADER, List.of(LEADER, OFFICER, MEMBER)).pushRecipients())
+        assertThat(new Disbanded(G, 2, LEADER, List.of(LEADER, OFFICER, MEMBER), 0L).pushRecipients())
                 .containsExactly(OFFICER, MEMBER);
         assertThat(new AnnouncementUpdated(snap, OFFICER).pushRecipients()).containsExactly(LEADER, MEMBER);
         assertThat(new Renamed(snap, LEADER, 10_000L).pushRecipients()).containsExactly(OFFICER, MEMBER);
@@ -81,7 +81,6 @@ class GuildStoreResultsTest {
         assertThat(snap.member(9999)).isNull();
         assertThat(snap.memberIds()).containsExactly(LEADER, OFFICER, MEMBER);
         assertThat(snap.memberIdsExcept(LEADER, MEMBER)).containsExactly(OFFICER);
-        assertThat(snap.officerCount()).isEqualTo(1);
         assertThatThrownBy(() -> snap.members().add(snap.members().getFirst())).as("不可变")
                 .isInstanceOf(UnsupportedOperationException.class);
     }
@@ -103,18 +102,17 @@ class GuildStoreResultsTest {
         assertThat(reject.isOk()).isFalse();
         assertThat(reject.rejection()).isEqualTo(GuildReject.GUILD_FULL);
         assertThatThrownBy(reject::orThrow).isInstanceOf(IllegalStateException.class);
-        TxOutcome<Integer> carried = TxOutcome.<String>commitThenReject(GuildReject.APPLICATION_NOT_FOUND).rejectAs();
-        assertThat(carried).isEqualTo(TxOutcome.commitThenReject(GuildReject.APPLICATION_NOT_FOUND));
-        assertThatThrownBy(ok::rejectAs).isInstanceOf(IllegalStateException.class);
+        assertThat(TxOutcome.commitThenReject(GuildReject.APPLICATION_NOT_FOUND).rejection()).isEqualTo(GuildReject.APPLICATION_NOT_FOUND);
     }
 
     @Test
     void op标签与子预算() {
         assertThat(GuildTxOp.DISBAND.budgetMillis()).isEqualTo(2_500L);
+        assertThat(GuildTxOp.ROLE_PURGE.budgetMillis()).as("可能连带解散").isEqualTo(2_500L);
         assertThat(GuildTxOp.APPLY.budgetMillis()).isEqualTo(1_500L);
         assertThat(java.util.Arrays.stream(GuildTxOp.values()).map(GuildTxOp::label)).containsExactly(
                 "create", "set_role", "kick", "transfer", "leave", "apply", "cancel", "review", "disband", "announcement",
                 "rename", "verify_mapping", "score", "upgrade", "asset_finalize", "activity", "trial_settle", "donate", "shop",
-                "emblem", "insert_guard");
+                "emblem", "role_purge", "insert_guard");
     }
 }

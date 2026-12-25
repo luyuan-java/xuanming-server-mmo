@@ -13,7 +13,7 @@ class DataAuditPolicyTest {
         for (boolean enabled : new boolean[]{true, false}) {
             var audit = new AuditProperties(enabled, "127.0.0.1:1", 1, (short) 1, Duration.ofSeconds(1));
             assertThatThrownBy(() -> new DataConfiguration().dataNode(audit,
-                    null, null, null, null, null, null, null, "prod"))
+                    null, null, null, null, null, null, null, null, null, 1, "prod"))
                     .isInstanceOf(AuditTopicContractException.class).hasMessageContaining("生产审计");
         }
     }

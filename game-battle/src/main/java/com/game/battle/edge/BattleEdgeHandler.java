@@ -6,8 +6,10 @@ import com.game.battle.metrics.BattleMetrics.Disconnect;
 import com.game.battle.metrics.BattleMetrics.HandshakeResult;
 import com.game.battle.metrics.BattleMetrics.RequestResult;
 import com.game.battle.protocol.BattleFrames;
+import com.game.battle.protocol.BattleMessageIds;
 import com.game.battle.protocol.BattleMessageIds.Upstream;
 import com.game.battle.room.BattleRoomService;
+import com.game.common.killswitch.KillSwitch;
 import com.game.common.net.ConnectionAdmissionController;
 import com.game.common.net.ConnectionAdmissionController.PreAuthEntry;
 import com.game.common.token.BattleTickets;
@@ -42,6 +44,7 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.io.IOException;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
@@ -59,9 +62,10 @@ import org.slf4j.LoggerFactory;
  * 0 已验证 → 回旧 battle_id（B1，不看新票）；2 验签（原字节）；3 解析 payload；4 字段判定（最便宜的先拒）；5 房间挂接。
  * 成功：置为已验证 → 写应答 → 只对观众推 161（{@code onDirectVerified}，R1 / O2）。
  *
- * <p><b>已验证连接的上行闸</b>（§3.5，顺序就是语义）：体积 1010 → 限频 1008 → 白名单 1005 → 体解析 1005，各计非法包一次，达阈值强关；
- * 过闸后交给房间，处理器<b>返回之后</b>才写这次请求的应答（R2）——处理器里推出的 139 / 150 / 166 先于应答，房间在处理器里发起的优雅关闭
- * 排在应答之后（R3）。身份只来自票据：player_id 用会话里绑定的，请求体里没有、也不信任。
+ * <p><b>已验证连接的上行闸</b>（§3.5，顺序就是语义）：体积 1010 → 限频 1008 → 白名单 1005 → 热关停 1003 → 体解析 1005；除热关停外各计非法包一次，达阈值强关；
+ * 过闸后交给房间，处理器<b>返回之后</b>才写这次请求的应答（R2）——处理器里推出的帧（投降表决与它促成的 150 / 166、变阵与亮牌）先于应答，
+ * 房间在处理器里发起的优雅关闭排在应答之后（R3）；回合结果 139 / 158 由回合计时器推，总在促成它的那条应答之后。
+ * 身份只来自票据：player_id 用会话里绑定的，请求体里没有、也不信任。
  */
 final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
 
@@ -84,6 +88,8 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
     static final int TIP_RATE_LIMIT_EXCEEDED = CommonErrorTip.common_error.kRateLimitExceeded_VALUE;
     /** 信封错误：整条超过 1024 B（基线 {@code kMessageSizeExceeded}）。 */
     static final int TIP_MESSAGE_SIZE_EXCEEDED = CommonErrorTip.common_error.kMessageSizeExceeded_VALUE;
+    /** 信封错误：方法被热关停（基线 {@code kServiceUnavailable}）。 */
+    static final int TIP_SERVICE_UNAVAILABLE = CommonErrorTip.common_error.kServiceUnavailable_VALUE;
 
     /** 探测连接总期限：建连时刻 + 10 秒（P2-4 规格）。 */
     private static final long PROBE_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(10);
@@ -384,12 +390,12 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
                 s.forceClose(null);
             } else if (msg instanceof com.game.proto.match.NetworkProbeEcho echo) {
                 onProbeEcho(s, echo);
-            } else if (msg instanceof BattleTokenVerifyRequest verify) {
+            } else if (msg instanceof BattleTokenVerifyRequest) {
                 if (probeGrant != null) {
                     s.forceClose(null);
                     return;
                 }
-                onVerifyVerified(s, verify);
+                onRepeatedVerify(s);
             } else if (msg instanceof ClientHeartbeatRequest heartbeat) {
                 onHeartbeat(s, heartbeat);
             } else if (msg instanceof ClientRequest request) {
@@ -477,15 +483,17 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
         s.gracefulClose(null, HANDSHAKE_REJECT_FORCE_CLOSE_MS);
     }
 
-    private void onVerifyVerified(DirectSession s, BattleTokenVerifyRequest request) {
+    /**
+     * 第 0 步：重复握手幂等（B1）。回成功与已绑定的 battle_id，新票一个字节都不看、不重新绑定、不计非法包。
+     * 「重复验签不回包、计非法包」只适用于 gate：战斗直连只有持有效票据的客户端到得了，应答也小（主仓 gate-connection-admission-control.md P1-6）。
+     */
+    private void onRepeatedVerify(DirectSession s) {
         if (!rooms.currentDirect(verifiedPayload, s)) {
             s.forceClose(Disconnect.REPLACED);
             return;
         }
-        // 已验证直连再次发验签：不回包、计非法包、达阈值断开（主仓 G10 / §5 第 5 条），不重新绑定。
         metrics.handshake(HandshakeResult.REPEAT);
-        edge.rejectLog().record(EdgeRejectReason.REPEAT_VERIFY, s.peer());
-        registerIllegal(s, EdgeRejectReason.REPEAT_VERIFY);
+        s.writeDirect(BattleFrames.verifyAccepted(s.battleId()));
     }
 
     private void onPreAuthVerify(Channel ch, PreAuthEntry<Channel> entry, BattleTokenVerifyRequest request) {
@@ -652,7 +660,7 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
             rejectRequest(s, request, upstream, TIP_RATE_LIMIT_EXCEEDED, RequestResult.RATE_LIMITED, EdgeRejectReason.RATE_LIMITED);
             return;
         }
-        // ③ 白名单 = BattleClientPlayer 的四条客户端 RPC（edge.cpp:455-510）
+        // ③ 白名单 = BattleClientPlayer 的客户端 RPC（edge.cpp:455-510）
         if (upstream == null) {
             rejectRequest(s, request, null, TIP_INVALID_PARAMETER, RequestResult.NOT_ALLOWED, EdgeRejectReason.MESSAGE_ID_NOT_ALLOWED);
             return;
@@ -661,7 +669,15 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
             s.forceClose(Disconnect.REPLACED);
             return;
         }
-        // ④ 请求体解析 → 交给房间 → 处理器返回之后写应答
+        // ④ 热关停（mmorpg rpc-kill-switch.md §7）：只判白名单内的号；不解析请求体、不计非法包（合法协议号）
+        Optional<KillSwitch> killSwitch = KillSwitch.global();
+        if (killSwitch.isPresent() && killSwitch.get().blocked(upstream.rpcPath()).isPresent()) {
+            killSwitch.get().recordBlocked(BattleMessageIds.SERVICE + "." + upstream.method());
+            s.writeDirect(BattleFrames.envelopeError(request, TIP_SERVICE_UNAVAILABLE));
+            metrics.clientRequest(upstream, RequestResult.KILLED);
+            return;
+        }
+        // ⑤ 请求体解析 → 交给房间（按请求里的 battle_id 查，身份只认票据）→ 处理器返回之后写应答
         long playerId = s.playerId();
         ByteString body = request.getBody();
         MessageLite response;
@@ -670,14 +686,12 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
             switch (upstream) {
                 case SUBMIT_BATTLE_ACTION -> {
                     SubmitBattleActionRequest req = SubmitBattleActionRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     SubmitBattleActionResponse resp = rooms.submit(playerId, req);
                     response = resp;
                     businessError = resp.hasErrorMessage();
                 }
                 case GET_BATTLE_STATE -> {
                     GetBattleStateRequest req = GetBattleStateRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     // 原请求已正常终结且本次read尚未结束：回复空态，不读取后来同player的新连接/观战操作。
                     BattleStateS2C resp = terminalStateReply ? BattleStateS2C.getDefaultInstance() : rooms.getState(playerId, req);
                     response = resp;
@@ -685,35 +699,30 @@ final class BattleEdgeHandler extends ChannelInboundHandlerAdapter {
                 }
                 case SET_AUTO_BATTLE -> {
                     SetAutoBattleRequest req = SetAutoBattleRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     SetAutoBattleResponse resp = rooms.setAuto(playerId, req);
                     response = resp;
                     businessError = resp.hasErrorMessage();
                 }
                 case STOP_WATCH_BATTLE -> {
                     StopWatchBattleRequest req = StopWatchBattleRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     StopWatchBattleResponse resp = rooms.stopWatch(playerId, req);
                     response = resp;
                     businessError = resp.hasErrorMessage();
                 }
                 case SURRENDER_BATTLE -> {
                     SurrenderBattleRequest req = SurrenderBattleRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     SurrenderBattleResponse resp = rooms.surrender(playerId, req);
                     response = resp;
                     businessError = resp.hasErrorMessage();
                 }
                 case UPDATE_BATTLE_PREP -> {
                     UpdateBattlePrepRequest req = UpdateBattlePrepRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     UpdateBattlePrepResponse resp = rooms.updateBattlePrep(playerId, req);
                     response = resp;
                     businessError = resp.hasErrorMessage();
                 }
                 case SEND_BATTLE_PING -> {
                     SendBattlePingRequest req = SendBattlePingRequest.parseFrom(body);
-                    if(req.getBattleId()!=s.battleId()){s.forceClose(Disconnect.REPLACED);return;}
                     SendBattlePingResponse resp = rooms.sendBattlePing(playerId, req);
                     response = resp;
                     businessError = resp.hasErrorMessage();

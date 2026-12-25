@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.proto.trade.MarketScope;
+import com.game.trade.commerce.CommerceProperties;
+import com.game.trade.commerce.PlayerTradeGuard;
 import com.game.trade.service.MarketSettings;
 import java.io.IOException;
 import java.time.Duration;
@@ -106,7 +108,28 @@ class TradePropertiesTest {
                 .rootCause().hasMessageContaining("game.trade.market.scope");
     }
 
+    /** 写面与求书榜缺省关；防骗与信用两段的缺省值和 Go trade.yaml 一致，漏写一段就等于那道门禁没有。 */
+    @Test
+    void application_yaml的交易写面缺省关_防骗与信用策略缺省就在() throws IOException {
+        CommerceProperties props = bindYaml(new MockEnvironment(), "game.trade.commerce", CommerceProperties.class);
+
+        assertThat(props.enabled()).isFalse();
+        assertThat(props.wantedSkillBook().isEnabled()).isFalse();
+        assertThat(props.wantedSkillBook().resolvedTablesDir()).isEqualTo("config-data/tables");
+        assertThat(props.playerTrade().toPolicy().mode()).isEqualTo(PlayerTradeGuard.MODE_STRICT_CONSUMABLES);
+        assertThat(props.playerTrade().toPolicy().maxDailyCurrencyAmount()).isEqualTo(10_000L);
+        var credit = props.sellerCredit().toPolicy();
+        assertThat(credit.reviewWindowMs()).isEqualTo(Duration.ofDays(7).toMillis());
+        assertThat(credit.maxScoredReviewsPerPairInWindow()).isEqualTo(1);
+        assertThat(credit.minScoreAmountMinor()).isEqualTo(100L);
+        assertThat(credit.postEnvChangeScoreCooldownMs()).isEqualTo(Duration.ofDays(7).toMillis());
+    }
+
     private static TradeProperties bindYaml(MockEnvironment overrides) throws IOException {
+        return bindYaml(overrides, "game.trade", TradeProperties.class);
+    }
+
+    private static <T> T bindYaml(MockEnvironment overrides, String prefix, Class<T> type) throws IOException {
         List<PropertySource<?>> yaml = new YamlPropertySourceLoader().load("application", new ClassPathResource("application.yaml"));
         StandardEnvironment env = new StandardEnvironment();
         MutablePropertySources sources = env.getPropertySources();
@@ -116,6 +139,6 @@ class TradePropertiesTest {
         overrides.getPropertySources().forEach(sources::addFirst);
         yaml.forEach(sources::addLast);
         ConfigurationPropertySources.attach(env);
-        return Binder.get(env).bind("game.trade", TradeProperties.class).get();
+        return Binder.get(env).bind(prefix, type).get();
     }
 }

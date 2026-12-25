@@ -2,40 +2,49 @@ package com.game.mail;
 
 import com.game.api.*;
 import com.game.api.proto.*;
+import com.game.common.RunMode;
+import com.game.common.admin.DualControlValidator;
 import com.game.common.deadline.Deadline;
+import com.game.discovery.serviceauth.AdminApprovals;
 import com.game.discovery.serviceauth.DomainClientDispatch;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.mail.*;
 import com.game.table.CommonErrorTip;
 import com.google.protobuf.Message;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
 import org.apache.dubbo.config.annotation.DubboService;
+import org.apache.dubbo.rpc.RpcException;
+import org.springframework.beans.factory.annotation.Value;
 
 /** 内部角色签名与玩家入口各自验证，阻塞JDBC只在有界工作池执行。 */
 @DubboService(group = DubboGroups.MAIL, interfaceClass = MailAdminService.class)
 public final class MailProvider implements MailAdminService, AutoCloseable {
+    /** 角色删除清理一批的期限，短于调用方 3 s 的超时。 */
+    private static final long PURGE_BUDGET_MS = 2_500;
     private final MailStore store;
     private final ServiceCallSignatures signatures;
     private final MailNotifications notifications;
     private final ThreadPoolExecutor admin;
-    private volatile boolean dualControlRequired = true;
-    private volatile io.micrometer.core.instrument.Counter unapprovedCounter;
+    private final boolean allowUnapproved;
+    private final Counter unapprovedCounter;
 
-    public MailProvider(MailStore store, ServiceCallSignatures signatures, MailNotifications notifications) {
+    /** @param allowUnapproved 应急开关：后台发信可以不带双人复核记录，每次计数告警；生产开着就拒启 */
+    public MailProvider(MailStore store, ServiceCallSignatures signatures, MailNotifications notifications, MeterRegistry meters,
+            @Value("${game.mail.admin-allow-unapproved:false}") boolean allowUnapproved,
+            @Value("${game.run-mode:prod}") String runMode) {
+        DualControlValidator.assertProductionPolicy(RunMode.parse(runMode), allowUnapproved);
         this.store = store;
         this.signatures = signatures;
         this.notifications = notifications;
+        this.allowUnapproved = allowUnapproved;
+        this.unapprovedCounter = AdminApprovals.unapprovedCounter(meters, "mail", "send_mail");
         admin = new ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256),
                 Thread.ofPlatform().name("mail-admin-", 0).daemon(true).factory(), new ThreadPoolExecutor.AbortPolicy());
-    }
-
-    /** 配置管理发信（仅 caller="admin"）的双人复核开关与应急告警计数器（系统生产方 match/rank/guild 不受限制）。 */
-    public MailProvider withDualControl(boolean required, io.micrometer.core.instrument.MeterRegistry meters) {
-        this.dualControlRequired = required;
-        this.unapprovedCounter = com.game.discovery.serviceauth.AdminApprovals.unapprovedCounter(meters, "mail", "send_mail");
-        return this;
     }
 
     static int error(Throwable failure) {
@@ -66,6 +75,9 @@ public final class MailProvider implements MailAdminService, AutoCloseable {
                     if (failure instanceof Error err) throw err;
                 }
             });
+        } catch (SecurityException refused) {
+            // 按鉴权错误码结束，调用方才分得清「密钥或时钟不对」与「邮件服务故障」（NodeRpcClients.isUnauthenticated）
+            response.completeExceptionally(new RpcException(RpcException.AUTHORIZATION_EXCEPTION, method + " caller is not authorized"));
         } catch (Exception failure) {
             response.completeExceptionally(failure);
         }
@@ -94,11 +106,27 @@ public final class MailProvider implements MailAdminService, AutoCloseable {
     }
 
     private void checkAdminApproval(String caller, SendMailRequest r, String action) {
-        // 仅对后台 admin 调用方强验双人复核（approval_id == request_id），系统生产方（rank/match/guild/trade）不受影响
-        if ("admin".equals(caller)) {
-            com.game.discovery.serviceauth.AdminApprovals.requireForRequestId(
-                    r.getApproval(), Long.toUnsignedString(r.getRequestId()),
-                    dualControlRequired, unapprovedCounter, "mail", action);
+        // 后台发信必须带双人复核记录（approval_id == request_id）；系统生产方不用带，带了就得合格，落库的留痕才可信。
+        if ("admin".equals(caller) || r.hasApproval()) {
+            AdminApprovals.requireForRequestId(r.getApproval(), Long.toUnsignedString(r.getRequestId()),
+                    !allowUnapproved || r.hasApproval(), unapprovedCounter, "mail", action);
+        }
+    }
+
+    /** 清不下去（角色还在、SQL 出错、超时、池满）一律以异常完成：回 false 会被调用方当成「有进展」一直重调。 */
+    @Override
+    public CompletableFuture<Boolean> purgeRemovedRole(long playerId) {
+        Deadline budget = Deadline.after(PURGE_BUDGET_MS);
+        try {
+            return CompletableFuture.supplyAsync(() -> {
+                try {
+                    return store.purgeRemovedRole(budget, playerId);
+                } catch (SQLException e) {
+                    throw new CompletionException(e);
+                }
+            }, admin);
+        } catch (RejectedExecutionException full) {
+            return CompletableFuture.failedFuture(full);
         }
     }
     public CompletableFuture<ImportMailRecipientsResponse> importMailRecipients(ImportMailRecipientsRequest r) {

@@ -12,16 +12,11 @@ import com.game.api.proto.AssetItem;
 import com.game.common.GameNamespace;
 import com.game.common.KafkaNames;
 import com.game.common.deadline.Deadline;
+import com.game.common.player.MatchEntryAuthority;
 import com.game.common.time.GameDay;
-import com.game.discovery.RedisKeys;
 import com.game.discovery.sql.AuthorityJdbc;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
-import com.game.guild.activity.pb.ActivityPoisonRow;
-import com.game.guild.activity.pb.ActivityProgressRow;
-import com.game.guild.activity.pb.ActivityRewardRow;
-import com.game.guild.activity.pb.ActivitySlotRow;
-import com.game.guild.activity.pb.TrialBattleRow;
-import com.game.guild.activity.pb.TrialLobbyRow;
+import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildTips;
 import com.game.guild.store.AssetOpColumns;
 import com.game.guild.store.GuildActivityStore;
@@ -29,6 +24,7 @@ import com.game.guild.store.GuildTables;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
+import com.game.pbmysql.SchemaMigration;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.contracts.kafka.BattleResultTeam;
 import com.game.proto.guild.GuildTrialLobbyView;
@@ -36,6 +32,7 @@ import com.game.proto.guild.GuildTrialLobbyConsent;
 import com.game.proto.guild.GuildTrialLaunchOriginal;
 import com.game.proto.guild.RespondGuildTrialInviteRequest;
 import com.game.proto.guild.StartGuildTrialRequest;
+import com.game.proto.match.ActivityBattleReject;
 import com.game.proto.match.MatchMode;
 import com.game.proto.match.StartActivityBattleResponse;
 import com.game.proto.match.CancelActivityBattleResponse;
@@ -65,9 +62,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.redisson.Redisson;
-import org.redisson.client.codec.ByteArrayCodec;
-import org.redisson.config.Config;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /** 真 TiDB、每例独立库；资产队列只造测试自己的记录，不接触已有游戏数据或修改共享消费位点。 */
 class GuildActivityStoreTiDbTest {
@@ -95,21 +90,18 @@ class GuildActivityStoreTiDbTest {
                 fail("MAIL_RANK_TEST_JDBC必须配置");
             Assumptions.assumeTrue(false, "未配置隔离TiDB");
         }
-        var registry = GuildTables.registry();
-        for (var prototype : List.of(ActivityProgressRow.getDefaultInstance(), ActivitySlotRow.getDefaultInstance(),
-                     TrialLobbyRow.getDefaultInstance(), TrialBattleRow.getDefaultInstance(), ActivityRewardRow.getDefaultInstance(),
-                     ActivityPoisonRow.getDefaultInstance()))
-            registry.register(prototype);
-        ActivityTables.registerTrialAuthority(registry);
+        var registries = List.of(GuildTables.registry(), ActivityTables.registry());
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
                 base, System.getProperty("game.it.mysql.user", "root"), System.getenv().getOrDefault("GAME_MYSQL_PASSWORD", ""),
-                "guild_activity", false, List.of(17)), (connection, principal) -> {
-            registry.initializeFresh(connection, principal);
+                "guild_activity", false), (connection, principal) -> {
+            for (var registry : registries)
+                registry.initializeFresh(connection, principal);
             try (var statement = connection.createStatement()) {
                 statement.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,account VARBINARY(191) NOT NULL,owner_revision BIGINT UNSIGNED NOT NULL,trade_listing_id BIGINT UNSIGNED NOT NULL DEFAULT 0,zone_id INT UNSIGNED NOT NULL DEFAULT 17)");
                 statement.execute("CREATE TABLE match_global_ticket(player_id BIGINT UNSIGNED PRIMARY KEY,state INT)");
                 statement.execute("CREATE TABLE team_launch(request_id VARCHAR(36) PRIMARY KEY,state INT)");
                 statement.execute("CREATE TABLE team_launch_role(player_id BIGINT UNSIGNED,request_id VARCHAR(36),state INT)");
+                statement.execute("CREATE TABLE match_battle_completion(battle_id BIGINT UNSIGNED PRIMARY KEY,original MEDIUMBLOB NOT NULL,terminal_decision INT UNSIGNED NOT NULL)");
             }
         });
         pool = new DruidDataSource();
@@ -123,8 +115,8 @@ class GuildActivityStoreTiDbTest {
         try (var first = pool.getConnection(); var second = pool.getConnection()) {
             StrongTiDbConnectionPolicy.verify(first, true);
             StrongTiDbConnectionPolicy.verify(second, true);
-            registry.syncAll(first);
         }
+        SchemaMigration.verify("game-guild", pool, registries);
         jdbc = new AuthorityJdbc(pool);
         ids = new AtomicLong(10_000);
         tables = mock(ConfigTables.class, RETURNS_DEEP_STUBS);
@@ -205,7 +197,7 @@ class GuildActivityStoreTiDbTest {
                 .setAccount("account-"+Long.toUnsignedString(player)).setOwnerRevision(7).build());
     }
     private GuildTrialLobbyView start(long at) throws SQLException {
-        return actor(PLAYER).start(PLAYER,
+        return actor(PLAYER).start(PLAYER, GUILD,
                 StartGuildTrialRequest.newBuilder().setActivityId(TRIAL).addMemberPlayerIds(PLAYER).addMemberPlayerIds(PARTNER).build(), at,
                 budget());
     }
@@ -286,6 +278,15 @@ class GuildActivityStoreTiDbTest {
     }
 
     @Test
+    void 今天在旧帮领过又换了帮_看到的是已领取而不是人数不够() throws Exception {
+        store.participate(PLAYER, GUILD, 2, REUNION, 3, NOW, budget());
+        exec("UPDATE guild_member SET guild_id=? WHERE guild_id=? AND player_id=?", OTHER_GUILD, GUILD, PLAYER);
+        var rejected =
+                assertThrows(GuildActivityStore.Rejected.class, () -> store.participate(PLAYER, OTHER_GUILD, 2, REUNION, 0, NOW, budget()));
+        assertEquals(GuildTips.ACTIVITY_ALREADY_CLAIMED, rejected.tip);
+    }
+
+    @Test
     void 重复建房和重复同意返回固定房间且只保存一个开战请求() throws Exception {
         var lobby = start(NOW);
         assertEquals(lobby.getLobbyId(), start(NOW + 1).getLobbyId());
@@ -346,7 +347,7 @@ class GuildActivityStoreTiDbTest {
     @Test
     void 冻结先提交则最后同意回滚_已接受者同账号新修订也不能替换旧同意() throws Exception {
         seedMember(GUILD,19);
-        var lobby = actor(PLAYER).start(PLAYER,StartGuildTrialRequest.newBuilder().setActivityId(TRIAL)
+        var lobby = actor(PLAYER).start(PLAYER,GUILD,StartGuildTrialRequest.newBuilder().setActivityId(TRIAL)
                 .addMemberPlayerIds(PLAYER).addMemberPlayerIds(PARTNER).addMemberPlayerIds(19).build(),NOW,budget());
         var accept = RespondGuildTrialInviteRequest.newBuilder().setLobbyId(lobby.getLobbyId()).setAccept(true).build();
         actor(PARTNER).respond(PARTNER,accept,NOW+1,budget());
@@ -505,7 +506,7 @@ class GuildActivityStoreTiDbTest {
     void 单个失败PREPARED推进排序水位_不饿死后面的永久原件() throws Exception {
         var first = readyLaunch(NOW);
         seedMember(GUILD,19); seedMember(GUILD,20);
-        var second = actor(19).start(19,StartGuildTrialRequest.newBuilder().setActivityId(TRIAL)
+        var second = actor(19).start(19,GUILD,StartGuildTrialRequest.newBuilder().setActivityId(TRIAL)
                 .addMemberPlayerIds(19).addMemberPlayerIds(20).build(),NOW+1,budget());
         actor(20).respond(20,RespondGuildTrialInviteRequest.newBuilder().setLobbyId(second.getLobbyId()).setAccept(true).build(),NOW+2,budget());
         store.deferLaunch(first.lobby(),NOW+100,budget());
@@ -583,7 +584,7 @@ class GuildActivityStoreTiDbTest {
         assertEquals(2, store.enqueueRewards(NOW + 2001, budget()));
         assertEquals(0, store.enqueueRewards(NOW + 2002, budget()));
         assertEquals(2, count("SELECT COUNT(*) FROM guild_asset_op WHERE kind=3 AND stream=2"));
-        assertEquals(2, count("SELECT COUNT(*) FROM guild_activity_reward_owed WHERE status=1 AND reward_id=op_id"));
+        assertEquals(0, count("SELECT COUNT(*) FROM guild_activity_reward_owed"), "入队之后就不再留欠发行");
     }
 
     @Test
@@ -721,43 +722,128 @@ class GuildActivityStoreTiDbTest {
     }
 
     @Test
-    void 真实Redis战报在SQL开战未确认时保留提交后才按字节删除且重复不再发奖() throws Exception {
-        String address = System.getenv("MAIL_RANK_TEST_REDIS");
-        if (address == null || address.isBlank()) {
-            if ("1".equals(System.getenv("MAIL_RANK_REQUIRE_TESTS")))
-                fail("MAIL_RANK_TEST_REDIS必须配置");
-            Assumptions.assumeTrue(false, "未配置隔离Redis");
+    void Kafka那份丢了_巡检按match归档原件补结且只发一次() throws Exception {
+        // tick 用真实时钟；活动日来自它，合法战报才不会被计数保留窗口隔离
+        long current = System.currentTimeMillis();
+        var launch = readyLaunch(current);
+        store.completeLaunch(launch, StartActivityBattleResponse.newBuilder().setBattleId(9011).build(), current, budget());
+        var event = result(launch, 9011, current);
+        assertNull(store.completedResult(9011, budget()), "还没有归档");
+        exec("INSERT INTO match_battle_completion VALUES(9011,?,2)", event.toByteArray());
+        assertNull(store.completedResult(9011, budget()), "作废的局没有战果");
+        exec("UPDATE match_battle_completion SET terminal_decision=1");
+        for (byte[] broken : List.of(new byte[0], new byte[] {(byte) 0x80}, event.toBuilder().setBattleId(9012).build().toByteArray())) {
+            exec("UPDATE match_battle_completion SET original=?", broken);
+            assertThrows(SQLException.class, () -> store.completedResult(9011, budget()), "读不出来不能当成没有");
         }
-        var namespace = GameNamespace.of("guildtrial" + UUID.randomUUID().toString().replace("-", "").substring(0, 16));
-        var keys = new RedisKeys(namespace);
-        var config = new Config();
-        config.setThreads(2).setNettyThreads(2);
-        config.useSingleServer().setAddress(address).setDatabase(0).setConnectionMinimumIdleSize(1).setConnectionPoolSize(2);
-        var redis = Redisson.create(config);
-        var meters = new SimpleMeterRegistry();
-        var bucket = redis.<byte[]>getBucket(keys.battleActivityResult(9011), ByteArrayCodec.INSTANCE);
-        try {
-            var launch = readyLaunch(System.currentTimeMillis());
-            // runtime 使用真实当前时钟；活动日来自该时钟，避免合法战报被保留窗口隔离。
-            long current = System.currentTimeMillis();
-            var event = result(launch, 9011, current);
-            bucket.set(event.toByteArray());
-            var runtime = new GuildActivityRuntime(
-                    store, redis, keys, new KafkaNames(namespace), "127.0.0.1:1", 1, false, true, meters, (guild, actor, players) -> {});
-            assertThrows(SQLException.class, () -> runtime.settle(event));
-            assertArrayEquals(event.toByteArray(), bucket.get());
-            assertEquals(0, count("SELECT COUNT(*) FROM guild_activity_reward_owed"));
-            store.completeLaunch(launch, StartActivityBattleResponse.newBuilder().setBattleId(9011).build(), current, budget());
-            runtime.settle(event);
-            assertNull(bucket.get());
-            assertEquals(2, count("SELECT COUNT(*) FROM guild_activity_reward_owed"));
-            runtime.settle(event);
-            assertEquals(2, count("SELECT COUNT(*) FROM guild_activity_reward_owed"));
-        } finally {
-            bucket.delete();
-            redis.shutdown();
-            meters.close();
-        }
+        exec("UPDATE match_battle_completion SET original=?", event.toByteArray());
+
+        var effects = mock(ActivityEffects.class);
+        var runtime = new GuildActivityRuntime(store, new KafkaNames(GameNamespace.of("game")), "127.0.0.1:1", 1, false, true,
+                new SimpleMeterRegistry(), effects);
+        ReflectionTestUtils.setField(runtime, "running", true);
+        exec("UPDATE guild_trial_battle SET next_inspect_ms=0");
+        runtime.tick();
+        assertEquals(2, count("SELECT state FROM guild_trial_battle WHERE battle_id=9011"));
+        assertEquals(30, count("SELECT SUM(contribution_balance) FROM guild_member WHERE guild_id=?", GUILD));
+        verify(effects).trialSettled(GUILD, PLAYER, List.of(PLAYER, PARTNER), List.of(PLAYER, PARTNER), true);
+        runtime.settle(event);
+        verifyNoMoreInteractions(effects);
+        assertEquals(30, count("SELECT SUM(contribution_balance) FROM guild_member WHERE guild_id=?", GUILD));
+    }
+
+    @Test
+    void 没人应答的邀请到期后被收掉_名单上的人都能再排() throws Exception {
+        var lobby = start(NOW);
+        var closed = new ArrayList<GuildActivityStore.EndedLobby>();
+        store.expireDueLobbies(NOW + 29_999, budget(), closed::add);
+        assertEquals(List.of(), closed, "没到应答时限的不动");
+        assertEquals(1, count("SELECT state FROM guild_trial_lobby WHERE lobby_id=?", lobby.getLobbyId()));
+
+        store.expireDueLobbies(NOW + 31_000, budget(), closed::add);
+        assertEquals(List.of(new GuildActivityStore.EndedLobby(GUILD, List.of(PLAYER, PARTNER))), closed);
+        assertEquals(4, count("SELECT state FROM guild_trial_lobby WHERE lobby_id=?", lobby.getLobbyId()));
+        assertEquals(0, count("SELECT COUNT(*) FROM guild_activity_slot WHERE lobby_id<>0"));
+        jdbc.tx(budget(), s -> {
+            // 单人排队、整队、另开历练共用的入场互斥
+            MatchEntryAuthority.requireFree(s.connection(), List.of(PLAYER, PARTNER), "", 0, 3);
+            return null;
+        });
+        store.expireDueLobbies(NOW + 90_000, budget(), closed::add);
+        assertEquals(1, closed.size(), "收过的不再收第二次");
+        assertThrows(GuildActivityStore.Rejected.class, () -> actor(PARTNER).respond(PARTNER, RespondGuildTrialInviteRequest.newBuilder()
+                .setLobbyId(lobby.getLobbyId()).setAccept(true).build(), NOW + 90_001, budget()));
+        assertEquals(1, actor(PARTNER).start(PARTNER, GUILD, StartGuildTrialRequest.newBuilder().setActivityId(TRIAL)
+                .addMemberPlayerIds(PARTNER).addMemberPlayerIds(PLAYER).build(), NOW + 90_002, budget()).getStateValue());
+    }
+
+    @Test
+    void 到期那一刻有人点同意_收尾与开战只有一个结局() throws Exception {
+        var lobby = start(NOW);
+        long expireAt = lobby.getExpireAtMs();
+        var accept = RespondGuildTrialInviteRequest.newBuilder().setLobbyId(lobby.getLobbyId()).setAccept(true).build();
+        var closed = new java.util.concurrent.atomic.AtomicInteger();
+        var turn = new java.util.concurrent.atomic.AtomicInteger();
+        parallel(2, () -> {
+            if (turn.getAndIncrement() == 0) {
+                store.expireDueLobbies(expireAt, budget(), ended -> closed.incrementAndGet());
+                return null;
+            }
+            try {
+                return actor(PARTNER).respond(PARTNER, accept, expireAt - 1, budget());
+            } catch (GuildActivityStore.Rejected late) {
+                return null;
+            }
+        });
+        long state = count("SELECT state FROM guild_trial_lobby WHERE lobby_id=?", lobby.getLobbyId());
+        assertEquals(closed.get() == 1 ? 4 : 2, state);
+        assertEquals(closed.get() == 1 ? 0 : 1, count("SELECT COUNT(*) FROM guild_trial_launch"));
+        assertEquals(closed.get() == 1 ? 0 : 2, count("SELECT COUNT(*) FROM guild_activity_slot WHERE lobby_id<>0"));
+    }
+
+    @Test
+    void 有人离线被拒_取消后全名单看到是谁() throws Exception {
+        var launch = readyLaunch(NOW);
+        store.completeLaunch(launch, StartActivityBattleResponse.newBuilder()
+                .setReject(ActivityBattleReject.ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE).setOffenderPlayerId(PARTNER).build(), NOW + 3, budget());
+        assertEquals(2, count("SELECT COUNT(*) FROM guild_trial_launch_role WHERE state=1"), "没拿到取消证明之前不释放");
+        // 之后一次重投结局未知，不能把已经记下的原因冲掉
+        store.completeLaunch(launch, null, NOW + 4, budget());
+        assertTrue(store.completeCancellation(launch, cancelProof(launch, 0, 0, true), NOW + 5, budget()));
+        assertFalse(store.completeCancellation(launch, cancelProof(launch, 0, 0, true), NOW + 6, budget()), "重放不算又变了一次");
+        var ended = GuildTrialLobbyView.parseFrom(bytes("SELECT payload FROM guild_trial_lobby WHERE lobby_id=?", launch.lobby()));
+        assertEquals(4, ended.getStateValue());
+        assertEquals(GuildTips.TRIAL_TEAM_INVALID, ended.getEndTipId());
+        assertEquals(List.of("offline", Long.toString(PARTNER)), ended.getEndParametersList());
+    }
+
+    @Test
+    void 已结束的历练过了保留期整组删掉_占位清零_没到期的不动() throws Exception {
+        var done = readyLaunch(NOW);
+        store.completeLaunch(done, StartActivityBattleResponse.newBuilder().setBattleId(9130).build(), NOW + 3, budget());
+        store.settle(result(done, 9130, NOW + 4), NOW + 5, budget());
+        long due = NOW + 5 + GuildLimits.SETTLED_ROW_RETENTION_MS;
+        store.purgeEndedTrials(due - 1, 50, budget());
+        assertEquals(1, count("SELECT COUNT(*) FROM guild_trial_battle"));
+
+        // 有人的占位还指着这间：大厅删掉之后它会被当成占用，要一起清零
+        exec("UPDATE guild_activity_slot SET lobby_id=?,expires_ms=? WHERE player_id=?", done.lobby(), due, PLAYER);
+        store.purgeEndedTrials(due, 50, budget());
+        for (String table : List.of("guild_trial_lobby", "guild_trial_launch", "guild_trial_launch_role", "guild_trial_battle"))
+            assertEquals(0, count("SELECT COUNT(*) FROM " + table), table);
+        assertEquals(0, count("SELECT COUNT(*) FROM guild_activity_slot WHERE lobby_id<>0"));
+        assertEquals(1, start(due + 1).getStateValue());
+    }
+
+    @Test
+    void 新周期第一笔删掉旧周期进度_刚写过的留着() throws Exception {
+        store.participate(PLAYER, GUILD, 1, LANTERN, 0, NOW, budget());
+        exec("INSERT INTO guild_activity_progress(guild_id,activity_id,period_key,progress,threshold_reached,funds_granted,updated_ms) VALUES(?,?,?,1,0,0,?)",
+                GUILD, LANTERN, GameDay.dayKey(NOW - DAY), NOW + 20 * DAY - 1000);
+        store.participate(PLAYER, GUILD, 1, LANTERN, 0, NOW + 20 * DAY, budget());
+        assertEquals(0, count("SELECT COUNT(*) FROM guild_activity_progress WHERE period_key=?", GameDay.dayKey(NOW)));
+        assertEquals(1, count("SELECT COUNT(*) FROM guild_activity_progress WHERE period_key=?", GameDay.dayKey(NOW - DAY)), "晚到的战果刚写过这一行");
+        assertEquals(1, count("SELECT COUNT(*) FROM guild_activity_progress WHERE period_key=?", GameDay.dayKey(NOW + 20 * DAY)));
     }
 
     @Test
@@ -832,7 +918,7 @@ class GuildActivityStoreTiDbTest {
         exec("UPDATE guild_asset_op SET status=2,durable=1 WHERE player_id=? AND op_id BETWEEN 200001 AND 200016", PLAYER);
         assertEquals(16, store.enqueueRewards(NOW + 1001, budget()));
         assertEquals(1, count("SELECT COUNT(*) FROM guild_asset_op WHERE op_id=10001 AND player_id=?", PLAYER));
-        assertEquals(1, count("SELECT COUNT(*) FROM guild_activity_reward_owed WHERE reward_id=10001 AND status=1 AND op_id=10001"));
+        assertEquals(0, count("SELECT COUNT(*) FROM guild_activity_reward_owed WHERE reward_id=10001"));
         assertEquals(0, store.enqueueRewards(NOW + 1001, budget()));
         assertEquals(16, count("SELECT COUNT(*) FROM guild_asset_op WHERE player_id=? AND kind=3", PLAYER));
     }

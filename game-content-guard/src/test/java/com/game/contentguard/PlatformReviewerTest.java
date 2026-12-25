@@ -12,6 +12,8 @@ import com.game.proto.content_guard.TextCategory;
 import com.game.proto.content_guard.TextScene;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
@@ -29,6 +31,7 @@ final class PlatformReviewerTest {
     private HttpServer server;
     private String baseUrl;
     private final ObjectMapper json = new ObjectMapper();
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
     private final AtomicInteger wxTokenCalls = new AtomicInteger();
@@ -110,7 +113,7 @@ final class PlatformReviewerTest {
         WeChatAdapter wx = new WeChatAdapter("wxApp", "wxSec", baseUrl, http, json, Clock.systemUTC());
         PlatformReviewer.IdentityLookup lookup = pid -> new PlatformReviewer.Identity("wechat_minigame", "wx_openid1", "wx_union1");
         PlatformReviewer reviewer = new PlatformReviewer(
-                List.of(wx), lookup, Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofSeconds(2), Clock.systemUTC());
+                List.of(wx), lookup, Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofSeconds(2), Clock.systemUTC(), meters);
 
         wxExpireFirstCheck = true;
         ReviewResult pass = reviewer.review(TextScene.TEXT_SCENE_ROLE_NAME, 1L, "", "逍遥子", false);
@@ -131,7 +134,7 @@ final class PlatformReviewerTest {
         WeChatAdapter wx = new WeChatAdapter("wxApp", "wxSec", baseUrl, http, json, Clock.systemUTC());
         PlatformReviewer.IdentityLookup lookup = pid -> new PlatformReviewer.Identity("wechat_minigame", "wx_openid_w", "wx_u");
         PlatformReviewer reviewer = new PlatformReviewer(
-                List.of(wx), lookup, Duration.ofSeconds(2), Duration.ofMillis(250), Duration.ofSeconds(2), Clock.systemUTC());
+                List.of(wx), lookup, Duration.ofSeconds(2), Duration.ofMillis(250), Duration.ofSeconds(2), Clock.systemUTC(), meters);
 
         wxRiskyErrCode = true;
         ReviewResult risky = reviewer.review(TextScene.TEXT_SCENE_CHAT_WORLD, 11L, "", "违规世界发言", true);
@@ -148,11 +151,23 @@ final class PlatformReviewerTest {
         WeChatAdapter wx = new WeChatAdapter("wxApp", "wxSec", baseUrl, http, json, Clock.systemUTC());
         PlatformReviewer.IdentityLookup lookup = pid -> new PlatformReviewer.Identity("wechat_minigame", "wx_openid2", "wx_u2");
         PlatformReviewer reviewer = new PlatformReviewer(
-                List.of(wx), lookup, Duration.ofSeconds(2), Duration.ofMillis(80), Duration.ofSeconds(2), Clock.systemUTC());
+                List.of(wx), lookup, Duration.ofSeconds(2), Duration.ofMillis(80), Duration.ofSeconds(2), Clock.systemUTC(), meters);
 
         wxSlow = true;
         ReviewResult pending = reviewer.review(TextScene.TEXT_SCENE_CHAT_WORLD, 2L, "", "你好", true);
         assertEquals(Outcome.PENDING, pending.outcome());
+        assertEquals(1.0, reviews("deferred"), "短预算没等到不算平台故障，补审那一次再记结局");
+        assertEquals(0.0, reviews("unavailable"));
+
+        // 不能补审的调用方：放行，但要记成平台不可用，否则平台挂了没有指标看得见
+        ReviewResult passed = reviewer.review(TextScene.TEXT_SCENE_CHAT_WORLD, 2L, "", "你好", false);
+        assertEquals(Outcome.SKIP, passed.outcome());
+        assertEquals(1.0, reviews("unavailable"));
+
+        // 补审用完整预算，等到了就记通过
+        ReviewResult followUp = reviewer.reviewSync(TextScene.TEXT_SCENE_CHAT_WORLD, 2L, "", "你好");
+        assertEquals(Outcome.PASS, followUp.outcome());
+        assertEquals(1.0, reviews("pass"));
 
         // 私聊、队聊、私有标签跳过外部审核
         ReviewResult skipped = reviewer.review(TextScene.TEXT_SCENE_CHAT_PRIVATE, 2L, "", "你好", false);
@@ -164,7 +179,7 @@ final class PlatformReviewerTest {
         DouyinAdapter dy = new DouyinAdapter("dyApp", "dySec", baseUrl, http, json, Clock.systemUTC());
         PlatformReviewer.IdentityLookup lookup = pid -> new PlatformReviewer.Identity("douyin_minigame", "dy_openid3", "dy_u3");
         PlatformReviewer reviewer = new PlatformReviewer(
-                List.of(dy), lookup, Duration.ofSeconds(2), Duration.ofMillis(250), Duration.ofSeconds(2), Clock.systemUTC());
+                List.of(dy), lookup, Duration.ofSeconds(2), Duration.ofMillis(250), Duration.ofSeconds(2), Clock.systemUTC(), meters);
 
         dyExpireFirstCheck = true;
         dyHit = true;
@@ -177,20 +192,20 @@ final class PlatformReviewerTest {
 
     @Test
     void 半配平台凭据或缺渠道回查依赖必须启动期拒绝_仅认小游戏渠道且建角按账号回查() {
-        var halfWx = new ContentGuardProperties(false, 4096, "",
+        var halfWx = new ContentGuardProperties(false, 4096,
                 new ContentGuardProperties.PlatformProperties(1500, 250, 2500, 150, "wx_app", "", baseUrl, "", "", ""));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                () -> ContentGuardApplication.createPlatformReviewer(halfWx, json, http, pid -> PlatformReviewer.Identity.EMPTY));
+                () -> ContentGuardApplication.createPlatformReviewer(halfWx, json, http, pid -> PlatformReviewer.Identity.EMPTY, null, meters));
 
-        var halfDy = new ContentGuardProperties(false, 4096, "",
+        var halfDy = new ContentGuardProperties(false, 4096,
                 new ContentGuardProperties.PlatformProperties(1500, 250, 2500, 150, "", "", "", "", "dy_sec", baseUrl));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                () -> ContentGuardApplication.createPlatformReviewer(halfDy, json, http, pid -> PlatformReviewer.Identity.EMPTY));
+                () -> ContentGuardApplication.createPlatformReviewer(halfDy, json, http, pid -> PlatformReviewer.Identity.EMPTY, null, meters));
 
-        var fullWx = new ContentGuardProperties(false, 4096, "",
+        var fullWx = new ContentGuardProperties(false, 4096,
                 new ContentGuardProperties.PlatformProperties(1500, 250, 2500, 150, "wx_app", "wx_sec", baseUrl, "", "", ""));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                () -> ContentGuardApplication.createPlatformReviewer(fullWx, json, http, null));
+                () -> ContentGuardApplication.createPlatformReviewer(fullWx, json, http, null, null, meters));
 
         wxReject = true;
         PlatformReviewer.IdentityLookup lookup = new PlatformReviewer.IdentityLookup() {
@@ -214,7 +229,7 @@ final class PlatformReviewerTest {
                 return PlatformReviewer.Identity.EMPTY;
             }
         };
-        PlatformReviewer wired = ContentGuardApplication.createPlatformReviewer(fullWx, json, http, lookup);
+        PlatformReviewer wired = ContentGuardApplication.createPlatformReviewer(fullWx, json, http, lookup, null, meters);
 
         // 小游戏渠道建角前（playerId=0, account 非空）按账号查出小游戏 openid 并送检
         ReviewResult preCreate = wired.review(TextScene.TEXT_SCENE_ROLE_NAME, 0L, "wx_union_create", "含违规词内容", false);
@@ -312,6 +327,11 @@ final class PlatformReviewerTest {
                 .withSharedToken(brokenStore);
         assertEquals(Outcome.PASS, fallbackReplica.check(TextScene.TEXT_SCENE_GUILD_NAME, "", "降级直取", Duration.ofSeconds(2)).outcome());
         assertEquals(4, dyTokenCalls.get());
+    }
+
+    private double reviews(String outcome) {
+        Counter counter = meters.find("game.content.guard.platform.reviews").tags("provider", "wechat", "outcome", outcome).counter();
+        return counter == null ? 0.0 : counter.count();
     }
 
     private static void respondJson(HttpExchange ex, int status, String body) throws IOException {

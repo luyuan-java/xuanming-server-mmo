@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package game.api;
+
+import "game/api/node_link.proto";
+
+option java_package = "com.game.api.proto";
+option java_multiple_files = true;
+
+// 托管落点：把一名离线托管中的角色放进目标 scene 节点（没有 gate 会话，不给客户端推任何东西）。
+// 调用方有两种：把托管角色搬走的源 scene 节点，和替没有节点负责的托管角色归位的 login。
+message HostedPlacementRequest {
+  // 目标节点目录条目里的实例 id；节点号被新进程接手后，发给旧实例的请求不受理。
+  string target_instance_id = 1;
+  // hosted_placement 恒为 true；session_id / login_generation 是断开的那次登录，owner_epoch 是调用方已经夺到（或交出到）的归属代。
+  PlayerEnter enter = 2;
+}
+
+message HostedPlacementReply {
+  // true 只表示进了目标节点的逻辑线程，加载不成由目标节点自己重试或释放归属；false = 没受理，归属仍归调用方处理。
+  bool accepted = 1;
+}

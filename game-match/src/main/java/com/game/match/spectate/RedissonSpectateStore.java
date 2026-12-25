@@ -45,7 +45,7 @@ import org.slf4j.LoggerFactory;
  *       {@link PlacementRecords}（落点怎么算损坏只有那一处定义）。<b>索引成员按字节一一对应成字符</b>（ISO-8859-1）：正常成员是十进制数字，
  *       不受影响；任何脏成员（含不是合法 UTF-8 的字节串）读出来再原样交回 {@link Eviction.Invalid} 都摘得掉，不会因为转码失真而永远留在索引里。
  *       <b>标记值按 UTF-8</b>：正常值是 ASCII；人工写进去的文本脏值原样读出、按原串删得掉。唯一删不掉的是「不是合法 UTF-8 的字节串」这种脏标记
- *       （解码失真，按值比不上），它只能等 360 s 的 TTL——game-match 自己从不写这样的值。</li>
+ *       （解码失真，按值比不上），它只能等 3780 s 的 TTL——game-match 自己从不写这样的值。</li>
  *   <li>两个 {@code *Async} 方法发出即返回、永不抛：{@link #releaseAsync} 是一条 {@code EVAL}；{@link #evictAsync} 用一个管道（{@code RBatch}）
  *       一次发出整批，占一条连接、一次往返，批里各条互不影响（管道不是事务，某一条报错不影响其余）。失败只记日志。</li>
  * </ul>

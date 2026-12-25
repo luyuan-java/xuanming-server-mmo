@@ -47,7 +47,8 @@ class TeamLaunchRecoveryShardingTest {
         }
         assertThat(liveness.isClosed()).isTrue();
         verify(conn).prepareStatement(argThat(sql ->
-                sql.contains("MOD(l.actor_player_id,64) IN(") && sql.indexOf("MOD(l.actor_player_id,64)") < sql.indexOf("LIMIT 2")));
+                sql.contains("MOD(l.actor_player_id,64) IN(") && sql.indexOf("MOD(l.actor_player_id,64)") < sql.indexOf("LIMIT 32")
+                        && sql.contains("u.state IN(1,2)")));
 
         DataSource canaryDs = mock(DataSource.class);
         WorkShard.Membership canary = new WorkShard.Membership(30_000L, now::get);

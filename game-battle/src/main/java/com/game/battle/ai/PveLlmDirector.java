@@ -6,17 +6,24 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.game.battle.engine.DungeonMonsterAi;
 import com.game.battle.room.BattleScheduler;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -46,6 +53,8 @@ public final class PveLlmDirector {
     public static final int MAX_CIRCUIT_FAILURES = 50;
     public static final int MIN_CIRCUIT_COOLDOWN_MS = 1_000;
     public static final int MAX_CIRCUIT_COOLDOWN_MS = 300_000;
+    /** 响应体上限（同 C++ {@code kMaxHttpResponseBytes}），超出按传输失败记。 */
+    static final int MAX_RESPONSE_BYTES = 256 * 1024;
 
     /** 慢脑配置（缺省关闭；密钥仅用于 Authorization 头，严禁进入日志或指标）。 */
     public record Config(
@@ -68,10 +77,6 @@ public final class PveLlmDirector {
             maxInflight = clamp(maxInflight, MIN_MAX_INFLIGHT, MAX_MAX_INFLIGHT);
             circuitFailureThreshold = clamp(circuitFailureThreshold, MIN_CIRCUIT_FAILURES, MAX_CIRCUIT_FAILURES);
             circuitCooldownMs = clamp(circuitCooldownMs, MIN_CIRCUIT_COOLDOWN_MS, MAX_CIRCUIT_COOLDOWN_MS);
-        }
-
-        public static Config disabled() {
-            return new Config(false, "", "", "qwen2.5:3b", 2500, 3, 8, 5, 30_000);
         }
 
         public static Config fromEnv(Function<String, String> envLookup) {
@@ -129,7 +134,7 @@ public final class PveLlmDirector {
                 builder.header("Authorization", "Bearer " + spec.authorizationBearer());
             }
             CompletableFuture<HttpResponse<String>> rawFuture =
-                    client.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString());
+                    client.sendAsync(builder.build(), responseInfo -> new LimitedBody());
             inFlight.add(rawFuture);
             return rawFuture.handle((resp, ex) -> {
                 inFlight.remove(rawFuture);
@@ -149,6 +154,58 @@ public final class PveLlmDirector {
                 f.cancel(true);
             }
             inFlight.clear();
+        }
+
+        /** 超过 {@link #MAX_RESPONSE_BYTES} 立即取消订阅，不让对端用无限响应体撑大节点内存。 */
+        private static final class LimitedBody implements HttpResponse.BodySubscriber<String> {
+            private final HttpResponse.BodySubscriber<String> delegate =
+                    HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8);
+            private Flow.Subscription subscription;
+            private long received;
+            private boolean failed;
+
+            @Override
+            public CompletionStage<String> getBody() {
+                return delegate.getBody();
+            }
+
+            @Override
+            public void onSubscribe(Flow.Subscription value) {
+                subscription = value;
+                delegate.onSubscribe(value);
+            }
+
+            @Override
+            public void onNext(List<ByteBuffer> chunks) {
+                if (failed) {
+                    return;
+                }
+                for (ByteBuffer chunk : chunks) {
+                    received += chunk.remaining();
+                }
+                if (received > MAX_RESPONSE_BYTES) {
+                    failed = true;
+                    subscription.cancel();
+                    delegate.onError(new IOException("slow-brain response body too large"));
+                    return;
+                }
+                delegate.onNext(chunks);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                if (!failed) {
+                    failed = true;
+                    delegate.onError(error);
+                }
+            }
+
+            @Override
+            public void onComplete() {
+                if (!failed) {
+                    delegate.onComplete();
+                }
+            }
         }
     }
 
@@ -180,18 +237,19 @@ public final class PveLlmDirector {
 
     // 以下状态严格只在 battle-logic 线程读写（scheduler.assertInLoop()）。
     private int consecutiveFailures;
-    private boolean circuitOpen;
+    private volatile boolean circuitOpen;
     private boolean halfOpenProbeInFlight;
     private long circuitOpenUntilMs;
-    private long appliedCount;
-    private long staleCount;
-    private long timeoutCount;
-    private long transportErrorCount;
-    private long parseErrorCount;
-    private long rateLimitedCount;
-    private long circuitOpenRejectedCount;
-    private long concurrencyFullRejectedCount;
-    private long inflightCount;
+    // 计数只由 battle-logic 线程写；volatile 供指标抓取线程读。
+    private volatile long appliedCount;
+    private volatile long staleCount;
+    private volatile long timeoutCount;
+    private volatile long transportErrorCount;
+    private volatile long parseErrorCount;
+    private volatile long rateLimitedCount;
+    private volatile long circuitOpenRejectedCount;
+    private volatile long concurrencyFullRejectedCount;
+    private volatile long inflightCount;
 
     public PveLlmDirector(BattleScheduler scheduler, Config config,
                           SlowBrainTransport transport, LongSupplier monoMillis) {
@@ -218,16 +276,8 @@ public final class PveLlmDirector {
         }
     }
 
-    public static PveLlmDirector fromEnv(BattleScheduler scheduler) {
-        return new PveLlmDirector(scheduler, Config.fromEnv(System::getenv), null, null);
-    }
-
     public boolean isEnabled() {
         return activeEnabled && !stopped.get();
-    }
-
-    public Config config() {
-        return config;
     }
 
     public boolean shouldTriggerForRound(int roundIndex, DungeonMonsterAi.BossPhaseId phase,
@@ -363,6 +413,7 @@ public final class PveLlmDirector {
         }
     }
 
+    /** 计数快照，任意线程可调（{@code BattleMetrics#bindPveLlmDirector} 在抓取线程上读）。 */
     public MetricsSnapshot metricsSnapshot() {
         return new MetricsSnapshot(
                 appliedCount, staleCount, timeoutCount, transportErrorCount, parseErrorCount,
@@ -535,42 +586,19 @@ public final class PveLlmDirector {
         if (preferredTargetId != 0L) {
             hasAnySignal = true;
         }
-        int ttlRounds = 3;
-        if (payload.has("ttl_rounds") && payload.get("ttl_rounds").isNumber()) {
-            int rawTtl = payload.get("ttl_rounds").asInt(3);
-            if (rawTtl > 0) {
-                ttlRounds = rawTtl;
-            }
-        }
+        int rawTtl = readInt(payload, "ttl_rounds").orElse(0);
+        int ttlRounds = rawTtl > 0 ? rawTtl : 3;
 
         JsonNode patchObj = payload.has("weight_patch") && payload.get("weight_patch").isObject()
                 ? payload.get("weight_patch")
                 : payload;
-        int focusLowHp = 0;
-        int focusHealer = 0;
-        int focusThreat = 0;
-        int skillBias = 0;
-        int defendBias = 0;
-        if (patchObj.has("focus_low_hp") && patchObj.get("focus_low_hp").isNumber()) {
-            focusLowHp = patchObj.get("focus_low_hp").asInt();
-            hasAnySignal = true;
-        }
-        if (patchObj.has("focus_healer") && patchObj.get("focus_healer").isNumber()) {
-            focusHealer = patchObj.get("focus_healer").asInt();
-            hasAnySignal = true;
-        }
-        if (patchObj.has("focus_threat") && patchObj.get("focus_threat").isNumber()) {
-            focusThreat = patchObj.get("focus_threat").asInt();
-            hasAnySignal = true;
-        }
-        if (patchObj.has("skill_bias") && patchObj.get("skill_bias").isNumber()) {
-            skillBias = patchObj.get("skill_bias").asInt();
-            hasAnySignal = true;
-        }
-        if (patchObj.has("defend_bias") && patchObj.get("defend_bias").isNumber()) {
-            defendBias = patchObj.get("defend_bias").asInt();
-            hasAnySignal = true;
-        }
+        OptionalInt focusLowHp = readInt(patchObj, "focus_low_hp");
+        OptionalInt focusHealer = readInt(patchObj, "focus_healer");
+        OptionalInt focusThreat = readInt(patchObj, "focus_threat");
+        OptionalInt skillBias = readInt(patchObj, "skill_bias");
+        OptionalInt defendBias = readInt(patchObj, "defend_bias");
+        hasAnySignal |= focusLowHp.isPresent() || focusHealer.isPresent() || focusThreat.isPresent()
+                || skillBias.isPresent() || defendBias.isPresent();
 
         String callout = payload.has("callout") && payload.get("callout").isTextual()
                 ? payload.get("callout").asText("")
@@ -583,7 +611,8 @@ public final class PveLlmDirector {
         }
         return Optional.of(DungeonMonsterAi.sanitizeAndClampDirective(new DungeonMonsterAi.DirectorDirective(
                 issuedRound, expectedPhase, ttlRounds, stance, preferredTargetId,
-                focusLowHp, focusHealer, focusThreat, skillBias, defendBias, callout)));
+                focusLowHp.orElse(0), focusHealer.orElse(0), focusThreat.orElse(0),
+                skillBias.orElse(0), defendBias.orElse(0), callout)));
     }
 
     private static String extractJsonObjectSlice(String text) {
@@ -608,6 +637,17 @@ public final class PveLlmDirector {
             return null;
         }
         return trimmed.substring(first, last + 1);
+    }
+
+    /** 数字四舍五入（.5 远离零）后夹进 int，同 C++ {@code ReadInt32Field}；缺字段或不是数字返回空。 */
+    private static OptionalInt readInt(JsonNode obj, String name) {
+        JsonNode node = obj.get(name);
+        if (node == null || !node.isNumber() || !Double.isFinite(node.asDouble())) {
+            return OptionalInt.empty();
+        }
+        double value = node.asDouble();
+        // double 强转 int 自带夹取
+        return OptionalInt.of((int) Math.copySign(Math.round(Math.abs(value)), value));
     }
 
     private static long readUnsignedLong(JsonNode node) {

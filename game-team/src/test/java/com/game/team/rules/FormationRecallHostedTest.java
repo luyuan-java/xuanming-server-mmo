@@ -65,7 +65,7 @@ class FormationRecallHostedTest {
         assertThat(same.changed()).isFalse();
 
         // TeamView 与 TeamInfo 投影透传 follow_formation
-        TeamView view = TeamViews.teamViewFor(102L, rec, 3L, 1L, now + 60, Map.of());
+        TeamView view = TeamViews.teamViewFor(102L, rec, 3L, 1L, now + 60, Map.of(), RuleConfig.DEFAULT.zones());
         assertThat(view.getFollowFormation()).isEqualTo(TeamFollowFormationStyle.TEAM_FOLLOW_FORMATION_ECHELON);
         TeamInfo proj = TeamStore.projectionOf(rec);
         assertThat(proj.getFollowFormation()).isEqualTo(TeamFollowFormationStyle.TEAM_FOLLOW_FORMATION_ECHELON_VALUE);

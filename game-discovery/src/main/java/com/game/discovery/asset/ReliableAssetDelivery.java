@@ -13,6 +13,7 @@ import com.game.discovery.location.SceneAssetLocator.Failure;
 import com.game.discovery.location.SceneAssetLocator.Found;
 import com.game.discovery.location.SceneAssetLocator.NoHolder;
 import com.game.discovery.location.SceneAssetLocator.Resolution;
+import com.game.discovery.location.SceneAssetLocator.ResolveResult;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -46,18 +47,26 @@ public final class ReliableAssetDelivery {
         default void requery(AssetRpc rpc, Requery result) { }
     }
 
-    /** 保留完整响应，不能在适配层丢掉托管快照或未来字段。partial 即便 durable 也只能转人工。 */
-    public record Delivery(AssetOpResponse response, boolean local, Throwable error) {
+    /**
+     * 保留完整响应，不能在适配层丢掉托管快照或未来字段。partial 即便 durable 也只能转人工。
+     *
+     * @param local  没有发出请求，NOT_HERE 是本地合成的
+     * @param absent 没发出去的原因是玩家确实不在任何节点上（没有位置记录，或只剩登出墓碑）。重连租约中、节点没注册、节点没有资产通道都不算：
+     *               那些马上会恢复，不能按离线停放
+     */
+    public record Delivery(AssetOpResponse response, boolean local, boolean absent, Throwable error) {
         public Delivery {
             if (response == null && error == null) throw new IllegalArgumentException("资产投递没有响应或错误");
         }
+        public Delivery(AssetOpResponse response, boolean local, Throwable error) { this(response, local, false, error); }
         public boolean answered() { return error == null; }
         public boolean terminal() { return answered() && response.getDurable() && sceneTerminal(response.getOutcome()); }
         public boolean completed() { return terminal() && !response.getPartial() && response.getOutcome() == AssetOutcome.ASSET_OUTCOME_APPLIED; }
         public static Delivery answered(AssetOpResponse response) { return new Delivery(Objects.requireNonNull(response), false, null); }
         public static Delivery failed(Throwable error) { return new Delivery(null, false, Objects.requireNonNull(error)); }
-        static Delivery noHolder() {
-            return new Delivery(AssetOpResponse.newBuilder().setOutcome(AssetOutcome.ASSET_OUTCOME_NOT_HERE).build(), true, null);
+        static Delivery noHolder(ResolveResult why) {
+            return new Delivery(AssetOpResponse.newBuilder().setOutcome(AssetOutcome.ASSET_OUTCOME_NOT_HERE).build(), true,
+                    why == ResolveResult.NOT_ONLINE || why == ResolveResult.LOGGED_OUT, null);
         }
     }
 
@@ -110,9 +119,9 @@ public final class ReliableAssetDelivery {
         Call call = new Call(rpc, request, budget);
         try {
             return locate(request.getPlayerId(), budget).thenCompose(resolution -> switch (resolution) {
-                case NoHolder ignored -> {
+                case NoHolder none -> {
                     observer.noLocation(request.getStreamValue(), rpc);
-                    yield CompletableFuture.completedFuture(Delivery.noHolder());
+                    yield CompletableFuture.completedFuture(Delivery.noHolder(none.result()));
                 }
                 case Failure failure -> CompletableFuture.completedFuture(Delivery.failed(new IllegalStateException("定位资产持有者失败")));
                 case Found found -> call.invoke(found.endpoint()).thenCompose(first -> call.afterFirst(found.endpoint(), first));

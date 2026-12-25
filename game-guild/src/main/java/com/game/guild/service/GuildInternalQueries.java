@@ -70,12 +70,12 @@ public final class GuildInternalQueries {
         if (invalid != null) {
             metrics.listApplied(ListAppliedResult.INVALID, 0);
             // 调用方的编程错误，不是运行期常态：ERROR 级，便于第一时间发现契约漂移
-            log.error("[GuildInternal] ListAppliedAssetOpsSince 入参非法: {}", invalid);
+            log.error("[GuildInternal] ListAppliedAssetOpsSince got an invalid argument: {}", invalid);
             return done(reject(com.game.api.proto.ListAppliedResult.LIST_APPLIED_RESULT_INVALID_ARGUMENT, invalid, 0));
         }
         if (store == null || terminalRetentionMs <= 0) {
             metrics.listApplied(ListAppliedResult.UNAVAILABLE, 0);
-            log.error("[GuildInternal] ListAppliedAssetOpsSince 不可用：资产 Store 已装配={} 终态保留期={}ms", store != null,
+            log.error("[GuildInternal] ListAppliedAssetOpsSince is unavailable: assetStoreWired={} terminalRetentionMs={}", store != null,
                     terminalRetentionMs);
             return done(reject(com.game.api.proto.ListAppliedResult.LIST_APPLIED_RESULT_UNAVAILABLE,
                     "guild asset op store is not available", 0));
@@ -88,7 +88,7 @@ public final class GuildInternalQueries {
             executor.execute(() -> out.complete(query(query, deadline)));
         } catch (RejectedExecutionException e) {
             metrics.listApplied(ListAppliedResult.ERROR, 0);
-            log.error("[GuildInternal] ListAppliedAssetOpsSince 工作队列已满 players={} zone_id={}", query.playerIds().size(),
+            log.error("[GuildInternal] ListAppliedAssetOpsSince refused, the work queue is full players={} zone_id={}", query.playerIds().size(),
                     Integer.toUnsignedString(query.zoneId()));
             out.complete(reject(com.game.api.proto.ListAppliedResult.LIST_APPLIED_RESULT_ERROR, "guild service overloaded", 0));
         }
@@ -105,13 +105,13 @@ public final class GuildInternalQueries {
             cutoff = AppliedOpsQuery.provableCutoffMs(clockMs.getAsLong(), terminalRetentionMs, watermark);
         } catch (RuntimeException e) {
             metrics.listApplied(ListAppliedResult.UNAVAILABLE, 0);
-            log.error("[GuildInternal] ListAppliedAssetOpsSince 读不到可信清理水位: {}", e.toString());
+            log.error("[GuildInternal] ListAppliedAssetOpsSince could not read the cleanup watermark: {}", e.toString());
             return reject(com.game.api.proto.ListAppliedResult.LIST_APPLIED_RESULT_UNAVAILABLE,
                     "guild asset op cleanup watermark is not available", 0);
         }
         if (Long.compareUnsigned(query.sinceMs(), cutoff) < 0) {
             metrics.listApplied(ListAppliedResult.RETENTION, 0);
-            log.info("[GuildInternal] ListAppliedAssetOpsSince since_ms={} 早于可证明下界 cutoff_ms={}",
+            log.info("[GuildInternal] ListAppliedAssetOpsSince since_ms={} is older than what can be proven cutoff_ms={}",
                     Long.toUnsignedString(query.sinceMs()), Long.toUnsignedString(cutoff));
             return reject(com.game.api.proto.ListAppliedResult.LIST_APPLIED_RESULT_RETENTION_REJECTED,
                     RETENTION_REJECTED_PREFIX + Long.toUnsignedString(cutoff), cutoff);
@@ -122,7 +122,7 @@ public final class GuildInternalQueries {
         } catch (RuntimeException e) {
             metrics.listApplied(ListAppliedResult.ERROR, 0);
             // 详情（含库错误）只进日志，不回给调用方；player_id 不进日志，只记规模
-            log.error("[GuildInternal] ListAppliedAssetOpsSince 查询失败 players={} zone_id={}: {}", query.playerIds().size(),
+            log.error("[GuildInternal] ListAppliedAssetOpsSince failed players={} zone_id={}: {}", query.playerIds().size(),
                     Integer.toUnsignedString(query.zoneId()), e.toString());
             return reject(com.game.api.proto.ListAppliedResult.LIST_APPLIED_RESULT_ERROR,
                     timedOut(e, deadline) ? "list applied asset ops timed out" : "list applied asset ops failed", 0);

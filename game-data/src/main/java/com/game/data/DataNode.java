@@ -5,14 +5,18 @@ import com.game.audit.AuditProperties;
 import com.game.audit.AuditTopicInitializer;
 import com.game.audit.AuditTopics;
 import com.game.audit.TopicAdmin;
+import com.game.audit.TopicSpec;
 import com.game.common.KafkaNames;
+import com.game.data.consume.AuditTopicScalingPolicy;
 import com.game.data.consume.ConsumerLoop;
 import com.game.data.consume.ConsumerLoop.Decoder;
 import com.game.data.consume.ConsumerLoop.Sink;
 import com.game.data.metrics.DataMetrics;
+import com.game.data.relay.KafkaAuditPublisher;
 import com.game.data.snapshot.PlayerSnapshotDecoder;
 import com.game.data.snapshot.PlayerSnapshotSink;
 import com.game.data.snapshot.SnapshotCauses;
+import com.game.data.store.BucketedRetentionPurger;
 import com.game.data.store.PlayerSnapshotMapper;
 import com.game.data.store.TransactionLogMapper;
 import com.game.data.txlog.TransactionLogDecoder;
@@ -21,6 +25,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.Executors;
@@ -38,9 +43,10 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * game-data 的运行时：启动时核对审计 topic（{@link AuditTopicInitializer.Mode#OWN}：缺就建、分区数不符拒绝启动、配置校正到规格），
- * 然后为每个审计 topic 起一条消费线程（资产流水、玩家快照）。第一次核对在启动线程上同步做（契约不符才能拒绝启动）；
+ * game-data 的运行时：启动时核对审计 topic 与它们的死信 topic（{@link AuditTopicInitializer.Mode#OWN}：缺就建、分区数不符拒绝启动、
+ * 配置校正到规格），然后为每个审计 topic 起一条消费线程（资产流水、玩家快照）。第一次核对在启动线程上同步做（契约不符才能拒绝启动）；
  * Kafka 不可达（含地址解析不了）时最多等 {@code game.audit.init-timeout} 后照常启动，后台每 30 秒重试核对，通过后再起消费者。
+ * 发件箱转发器也等同一次核对（{@link #topicsVerified()}）：没核对过就发，broker 会按缺省分区数自动建 topic。
  * 另有一条保留期清理线程。停止发生在数据源销毁之前（SmartLifecycle），未提交的批次留给下次启动重放。
  *
  * <p>Kafka 侧的名字都取自注入的 {@link KafkaNames}（部署命名空间 {@code <ns>}）：审计 topic 经 {@link AuditTopics}；消费组没配时取
@@ -67,20 +73,15 @@ public final class DataNode implements SmartLifecycle {
     private final TransactionTemplate tx;
     private final DataMetrics metrics;
     private final Supplier<TopicAdmin> adminFactory;
+    private final KafkaAuditPublisher publisher;
+    private final BucketedRetentionPurger purger;
+    private final int dbPoolSize;
     private final Clock clock;
     private volatile boolean running;
+    private volatile boolean topicsVerified;
     private final List<Worker> workers = new ArrayList<>();
     private Thread initThread;
     private ScheduledExecutorService retention;
-    private volatile com.game.data.store.BucketedRetentionPurger bucketedPurger;
-    private volatile int consumerDbConcurrency = 1;
-
-    /** 装配按 (表, 桶 0..15) GET_LOCK 分桶过期清理器与并行落库并发上限（= 连接池大小 - 1）。 */
-    public DataNode withHorizontalScaling(com.game.data.store.BucketedRetentionPurger purger, int dbPoolSize) {
-        this.bucketedPurger = purger;
-        this.consumerDbConcurrency = com.game.data.consume.AuditTopicScalingPolicy.maxDbConcurrency(dbPoolSize);
-        return this;
-    }
 
     /** 一条消费线程与它当前的消费循环（监督重启时换新循环）。 */
     private static final class Worker {
@@ -89,11 +90,15 @@ public final class DataNode implements SmartLifecycle {
     }
 
     /**
-     * @param names Kafka 名字的出处（注入的 bean）：审计 topic 由它构造 {@link AuditTopics}，消费组缺省值与 client.id 也取自它
+     * @param names      Kafka 名字的出处（注入的 bean）：审计 topic 由它构造 {@link AuditTopics}，消费组缺省值、死信 topic 与 client.id 也取自它
+     * @param publisher  死信写出端
+     * @param purger     保留期清理（多副本按桶互斥）
+     * @param dbPoolSize 数据库连接池大小，决定消费循环并行落库的上限（{@link AuditTopicScalingPolicy#maxDbConcurrency}）
      */
     public DataNode(AuditProperties audit, DataProperties props, KafkaNames names, TransactionLogMapper transactionLog,
                     PlayerSnapshotMapper playerSnapshot, TransactionTemplate tx, DataMetrics metrics,
-                    Supplier<TopicAdmin> adminFactory, Clock clock) {
+                    Supplier<TopicAdmin> adminFactory, KafkaAuditPublisher publisher, BucketedRetentionPurger purger,
+                    int dbPoolSize, Clock clock) {
         this.audit = audit;
         this.props = props;
         this.names = Objects.requireNonNull(names, "names");
@@ -103,7 +108,15 @@ public final class DataNode implements SmartLifecycle {
         this.tx = tx;
         this.metrics = metrics;
         this.adminFactory = adminFactory;
+        this.publisher = publisher;
+        this.purger = purger;
+        this.dbPoolSize = dbPoolSize;
         this.clock = clock;
+    }
+
+    /** 审计 topic 已核对通过（分区数与配置都对），可以往里发。 */
+    public boolean topicsVerified() {
+        return topicsVerified;
     }
 
     @Override
@@ -139,9 +152,13 @@ public final class DataNode implements SmartLifecycle {
     }
 
     private boolean verify() {
+        List<TopicSpec> specs = new ArrayList<>(topics.all(audit.topicGeneration()));
+        specs.add(AuditTopics.deadLetter(names.deadLetterTopic(transactionLogGroup()), 0));
+        specs.add(AuditTopics.deadLetter(names.deadLetterTopic(playerSnapshotGroup()), AuditTopics.PLAYER_SNAPSHOT_MAX_MESSAGE_BYTES));
         try (TopicAdmin admin = adminFactory.get()) {
-            AuditTopicInitializer.ensure(admin, topics.all(audit.topicGeneration(), audit.minInSyncReplicas()), AuditTopicInitializer.Mode.OWN,
+            AuditTopicInitializer.ensure(admin, AuditTopics.durable(specs, audit.minInSyncReplicas()), AuditTopicInitializer.Mode.OWN,
                     audit.replicationFactor(), audit.initTimeout());
+            topicsVerified = true;
             return true;
         } catch (AuditTopicContractException e) {
             throw e;
@@ -192,13 +209,15 @@ public final class DataNode implements SmartLifecycle {
     private <R> void startConsumer(String name, String threadName, String topic, String group,
                                    DataProperties.ConsumerSettings settings, Decoder<R> decoder, Sink<R> sink) {
         Worker worker = new Worker();
+        String deadLetterTopic = names.deadLetterTopic(group);
         worker.thread = new Thread(() -> {
             // 监督：消费循环意外退出（非停止）时换一个新的 KafkaConsumer 重来；未提交的批次会被重新消费
             while (running) {
                 ConsumerLoop<R> loop;
                 try {
                     loop = new ConsumerLoop<>(name, newConsumer(group, settings), topic, decoder, sink, metrics, POLL_TIMEOUT,
-                            props.dbRetry().initial(), props.dbRetry().max(), consumerDbConcurrency);
+                            props.dbRetry().initial(), props.dbRetry().max(), AuditTopicScalingPolicy.maxDbConcurrency(dbPoolSize))
+                            .withDlqSink((record, reason) -> publisher.deadLetter(deadLetterTopic, group, record, reason));
                 } catch (RuntimeException e) {
                     log.error("创建 {} 的 KafkaConsumer 失败，{} 毫秒后重试", name, RESTART_DELAY_MILLIS, e);
                     sleepQuietly(RESTART_DELAY_MILLIS);
@@ -253,6 +272,12 @@ public final class DataNode implements SmartLifecycle {
         if (r.transactionLog().isZero() && r.playerSnapshot().isZero() && r.gmSnapshot().isZero()) {
             return;
         }
+        Map.of(TRANSACTION_LOG, r.transactionLog(), PLAYER_SNAPSHOT, r.playerSnapshot(), PLAYER_SNAPSHOT_GM, r.gmSnapshot())
+                .forEach((table, keep) -> {
+                    if (!keep.isZero()) {
+                        metrics.registerRetention(table, keep);
+                    }
+                });
         retention = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread t = new Thread(runnable, "data-retention");
             t.setDaemon(true);
@@ -268,68 +293,39 @@ public final class DataNode implements SmartLifecycle {
      */
     void purgeExpired() {
         DataProperties.Retention r = props.retention();
-        var purger = this.bucketedPurger;
-        if (purger != null) {
-            purgeBucketed(purger, TRANSACTION_LOG, r.transactionLog(), transactionLog::deleteOlderThanInShard);
-            purgeBucketed(purger, PLAYER_SNAPSHOT, r.playerSnapshot(),
-                    (shard, before, limit) -> playerSnapshot.deleteOlderThanInShard(shard, before, SnapshotCauses.ROUTINE_RETENTION, limit));
-            purgeBucketed(purger, PLAYER_SNAPSHOT_GM, r.gmSnapshot(),
-                    (shard, before, limit) -> playerSnapshot.deleteOlderThanInShard(shard, before, SnapshotCauses.GM_RETENTION, limit));
-            return;
-        }
-        purge(TRANSACTION_LOG, r.transactionLog(), transactionLog::deleteOlderThan);
+        purge(TRANSACTION_LOG, r.transactionLog(), transactionLog::deleteOlderThanInShard, transactionLog::oldestExpiredInShard);
         purge(PLAYER_SNAPSHOT, r.playerSnapshot(),
-                (before, limit) -> playerSnapshot.deleteOlderThan(before, SnapshotCauses.ROUTINE_RETENTION, limit));
+                (shard, before, limit) -> playerSnapshot.deleteOlderThanInShard(shard, before, SnapshotCauses.ROUTINE_RETENTION, limit),
+                (shard, before) -> playerSnapshot.oldestExpiredInShard(shard, before, SnapshotCauses.ROUTINE_RETENTION));
         purge(PLAYER_SNAPSHOT_GM, r.gmSnapshot(),
-                (before, limit) -> playerSnapshot.deleteOlderThan(before, SnapshotCauses.GM_RETENTION, limit));
+                (shard, before, limit) -> playerSnapshot.deleteOlderThanInShard(shard, before, SnapshotCauses.GM_RETENTION, limit),
+                (shard, before) -> playerSnapshot.oldestExpiredInShard(shard, before, SnapshotCauses.GM_RETENTION));
     }
 
-    private void purgeBucketed(com.game.data.store.BucketedRetentionPurger purger, String table, Duration keep,
-                               com.game.data.store.BucketedRetentionPurger.ShardBatchDelete deleter) {
+    /**
+     * 逐桶分批删掉超过保留期的行（每批之间歇 100ms，避免长事务与大锁）；被别的副本锁住的桶跳过。清完再报这张表清到了哪一刻：
+     * 删除赶不上写入时它越落越远，删除行数看不出来。
+     */
+    private void purge(String table, Duration keep, BucketedRetentionPurger.ShardBatchDelete deleter,
+                       BucketedRetentionPurger.ShardOldestExpired oldestExpired) {
         if (keep.isZero()) {
             return;
         }
-        int batch = props.retention().batch();
         long before = clock.millis() - keep.toMillis();
-        try {
-            long total = purger.purgeAllShards(table, before, batch, () -> running, () -> sleepQuietly(100), deleter);
-            metrics.retentionDeleted(table, total);
-            if (total > 0) {
-                log.info("分桶保留期清理 {} 删除 {} 行（早于 {}）", table, total, before);
-            }
-        } catch (RuntimeException e) {
-            log.warn("分桶保留期清理 {} 失败，下个周期再试：{}", table, e.toString());
+        BucketedRetentionPurger.Round round = purger.purgeAllShards(table, before, props.retention().batch(), () -> running,
+                () -> sleepQuietly(100), deleter);
+        metrics.retentionDeleted(table, round.deleted());
+        metrics.retentionFailed(table, round.failedShards());
+        if (round.deleted() > 0) {
+            log.info("retention {}: deleted {} rows older than {}", table, round.deleted(), before);
         }
-    }
-
-    @FunctionalInterface
-    private interface BatchDelete {
-        int deleteOlderThan(long before, int limit);
-    }
-
-    /** 分批删掉超过保留期的行（每批之间歇 100ms，避免长事务与大锁）。 */
-    private void purge(String table, Duration keep, BatchDelete delete) {
-        if (keep.isZero()) {
+        if (!running) {
             return;
         }
-        int batch = props.retention().batch();
-        long before = clock.millis() - keep.toMillis();
         try {
-            long total = 0;
-            int deleted;
-            do {
-                deleted = delete.deleteOlderThan(before, batch);
-                total += deleted;
-                if (deleted == batch) {
-                    sleepQuietly(100);
-                }
-            } while (running && deleted == batch);
-            metrics.retentionDeleted(table, total);
-            if (total > 0) {
-                log.info("保留期清理 {} 删除 {} 行（早于 {}）", table, total, before);
-            }
+            metrics.retentionPurgedUntil(table, BucketedRetentionPurger.purgedUntil(before, oldestExpired));
         } catch (RuntimeException e) {
-            log.warn("保留期清理 {} 失败，下个周期再试：{}", table, e.toString());
+            log.warn("retention {}: reading the oldest expired row failed: {}", table, e.toString());
         }
     }
 

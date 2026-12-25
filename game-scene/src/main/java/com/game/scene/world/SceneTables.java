@@ -28,7 +28,7 @@ public interface SceneTables {
     }
 
     /**
-     * 旧通用表适配和配置检查使用的种子并集。生产加载调用 {@link #initialSkills(int)} 按职业取单行，
+     * 替身目录和配置检查使用的种子并集。生产加载调用 {@link #initialSkills(int)} 按职业取单行，
      * 再由职业技能目录按当前等级验证，不把全表并集授予玩家。
      */
     List<Integer> initialSkills();
@@ -36,12 +36,10 @@ public interface SceneTables {
     /** 当前职业的种子；正式表按 Class 的单行投影。 */
     default List<Integer> initialSkills(int classId) { return initialSkills(); }
 
-    /** 旧通用技能适配表；生产实现必须提供完整职业技能目录。 */
+    /** 没有完整配表时的替身目录；生产实现必须提供完整职业技能目录。 */
     default com.game.scene.skill.ClassSkillCatalog classSkills() {
         return com.game.scene.skill.ClassSkillCatalog.generic(initialSkills());
     }
-
-    boolean skillExists(int skillTableId);
 
     /**
      * Mirror 表里有没有这一行（批次 5.3 D7 / Q1：63 镜像分支的 {@code mirror_config_id} 必须在表里，否则 3005；只校验行存在，

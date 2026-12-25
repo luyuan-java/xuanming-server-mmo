@@ -150,7 +150,7 @@ class GuildCacheInvalidatorTest {
         assertThat(java.util.Arrays.stream(InvalidationOp.values()).map(InvalidationOp::label)).containsExactly(
                 "create", "set_role", "kick", "transfer", "leave", "apply", "cancel", "review", "disband", "announcement",
                 "rename", "verify_mapping", "score", "upgrade", "asset_finalize", "activity", "trial_settle", "donate", "shop",
-                "emblem", "insert_guard");
+                "emblem", "role_purge", "insert_guard");
         assertThat(InvalidationOp.ofLabel("verify_mapping")).isEqualTo(InvalidationOp.VERIFY_MAPPING);
         assertThatThrownBy(() -> InvalidationOp.ofLabel("nope")).isInstanceOf(IllegalArgumentException.class);
     }

@@ -169,7 +169,7 @@ public interface JianghuDuelStore {
                     return m.getName();
                 }
             }
-            return "道友" + Long.toUnsignedString(captainId);
+            return "";
         }
     }
 
@@ -190,15 +190,30 @@ public interface JianghuDuelStore {
         }
     }
 
-    @FunctionalInterface
-    interface TargetBusyChecker {
-        boolean isTargetBusy(long targetCaptainId, long nowMs) throws SQLException;
+    /**
+     * 一名玩家此刻的权威队伍。
+     *
+     * @param teamId  0 = 不在队里
+     * @param members 全部成员，无符号升序；不在队里时只有他自己
+     */
+    record TeamRoster(long teamId, long leaderId, List<Long> members) {
+        public static TeamRoster solo(long playerId) {
+            return new TeamRoster(0L, playerId, List.of(playerId));
+        }
+    }
+
+    /** 改写战书的事务里还要读的两样东西；读不到一律抛 {@link SQLException}，不折成「没有」。 */
+    interface InviteTx {
+        /** 这名队长是否已有另一张待应答 / 待全队确认的战书。 */
+        boolean targetBusy(long targetCaptainId, long nowMs) throws SQLException;
+
+        TeamRoster team(long playerId) throws SQLException;
     }
 
     @FunctionalInterface
     interface InviteMutator {
         /** 返回 {@code true} 表示提交本次修改，{@code false} 表示只读回滚。 */
-        boolean mutate(InviteRecord current, TargetBusyChecker checkTargetBusy) throws SQLException;
+        boolean mutate(InviteRecord current, InviteTx tx) throws SQLException;
     }
 
     /** 恩怨录终局入账摘要，供服务层决定高光全服播报。 */
@@ -226,8 +241,11 @@ public interface JianghuDuelStore {
 
     List<InviteRecord> listActiveInvitesForCaptains(List<Long> captainIds, long nowMs) throws SQLException;
 
-    GrudgeApplyResult applyBattleResult(BattleResultEvent event, Map<Long, Long> ownerRevs, long finishedMs)
-            throws SQLException;
+    /** 按结果事件入账一次；双方队长的归属修订号与完赛时刻都取自事件（成局时冻结），不另查。 */
+    GrudgeApplyResult applyBattleResult(BattleResultEvent event) throws SQLException;
+
+    /** 玩家此刻的权威队伍；读不到抛 {@link SQLException}。 */
+    TeamRoster loadTeam(long playerId) throws SQLException;
 
     List<JianghuGrudgeEntry> listGrudges(long playerId, long ownerRevision) throws SQLException;
 
@@ -235,7 +253,12 @@ public interface JianghuDuelStore {
 
     /** 纯内存实现（仅用于无数据库单测，行为与 {@link JdbcJianghuDuelStore} 严格一致）。 */
     static JianghuDuelStore inMemory() {
-        return new InMemoryJianghuDuelStore();
+        return inMemory(Map.of());
+    }
+
+    /** @param teams 玩家 → 他那支队伍的成员（队长排第一），每次现读；没有的人就是没有队伍 */
+    static JianghuDuelStore inMemory(Map<Long, List<Long>> teams) {
+        return new InMemoryJianghuDuelStore(teams);
     }
 
     final class InMemoryJianghuDuelStore implements JianghuDuelStore {
@@ -266,11 +289,23 @@ public interface JianghuDuelStore {
         }
 
         private final Object lock = new Object();
+        private final Map<Long, List<Long>> teams;
         private final Map<Long, InviteRecord> invites = new HashMap<>();
         private final Map<CooldownKey, Long> sameTargetCooldownUntil = new HashMap<>();
         private final Map<Long, DailyCounter> dailyCounters = new HashMap<>();
         private final Map<GrudgeKey, GrudgeState> grudges = new HashMap<>();
         private final Set<Long> appliedBattleIds = ConcurrentHashMap.newKeySet();
+
+        private InMemoryJianghuDuelStore(Map<Long, List<Long>> teams) {
+            this.teams = teams;
+        }
+
+        @Override
+        public TeamRoster loadTeam(long playerId) {
+            List<Long> team = teams.get(playerId);
+            return team == null ? TeamRoster.solo(playerId)
+                    : new TeamRoster(team.get(0), team.get(0), team.stream().sorted(Long::compareUnsigned).toList());
+        }
 
         @Override
         public CreateResult createInvite(InviteRecord rec, long sameTargetCooldownMs, int dailyUnmatchedLimit, long nowMs) {
@@ -312,18 +347,19 @@ public interface JianghuDuelStore {
                     return null;
                 }
                 InviteRecord working = stored.copy();
-                TargetBusyChecker busyChecker = (targetCap, ts) -> {
-                    for (InviteRecord existing : invites.values()) {
-                        if (existing.duelInviteId != duelInviteId
-                                && existing.targetCaptainId == targetCap
-                                && isTargetBusyState(existing.state)
-                                && existing.expiresAtMs > ts) {
-                            return true;
-                        }
+                boolean commit = mutator.mutate(working, new InviteTx() {
+                    @Override
+                    public boolean targetBusy(long targetCaptainId, long ts) {
+                        return invites.values().stream().anyMatch(existing -> existing.duelInviteId != duelInviteId
+                                && existing.targetCaptainId == targetCaptainId
+                                && isTargetBusyState(existing.state) && existing.expiresAtMs > ts);
                     }
-                    return false;
-                };
-                boolean commit = mutator.mutate(working, busyChecker);
+
+                    @Override
+                    public TeamRoster team(long playerId) {
+                        return loadTeam(playerId);
+                    }
+                });
                 if (commit) {
                     invites.put(duelInviteId, working.copy());
                 }
@@ -382,7 +418,7 @@ public interface JianghuDuelStore {
         }
 
         @Override
-        public GrudgeApplyResult applyBattleResult(BattleResultEvent event, Map<Long, Long> ownerRevs, long finishedMs) {
+        public GrudgeApplyResult applyBattleResult(BattleResultEvent event) {
             if (event == null || event.getBattleId() == 0L || !event.hasJianghuDuelContext()) {
                 return GrudgeApplyResult.SKIPPED;
             }
@@ -414,8 +450,9 @@ public interface JianghuDuelStore {
             if (!appliedBattleIds.add(event.getBattleId())) {
                 return GrudgeApplyResult.SKIPPED;
             }
-            long revA = ownerRevs != null ? ownerRevs.getOrDefault(capA, 0L) : 0L;
-            long revB = ownerRevs != null ? ownerRevs.getOrDefault(capB, 0L) : 0L;
+            long revA = ctx.getChallengerCaptainOwnerRevision();
+            long revB = ctx.getTargetCaptainOwnerRevision();
+            long finishedMs = event.getFinishedAtMs();
             synchronized (lock) {
                 int[] resA = updateSideLocked(capA, revA, capB, ctx.getTargetCaptainName(), outA, event, ctx, finishedMs);
                 int[] resB = updateSideLocked(capB, revB, capA, ctx.getChallengerCaptainName(), outB, event, ctx, finishedMs);
@@ -429,7 +466,9 @@ public interface JianghuDuelStore {
                                        BattleResultEvent event, JianghuDuelBattleContext ctx, long finishedMs) {
             GrudgeKey key = new GrudgeKey(playerId, ownerRev, peerId);
             GrudgeState state = grudges.computeIfAbsent(key, k -> new GrudgeState(peerId, peerName));
-            state.peerName = peerName;
+            if (!peerName.isEmpty()) {
+                state.peerName = peerName;
+            }
             state.lastBattleMs = finishedMs;
             state.dismissed = false;
             int prevWin = state.winStreak;

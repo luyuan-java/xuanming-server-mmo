@@ -1,45 +1,176 @@
-# 独立 Web GM 管理后台微服务设计（`game-gm-admin`）
+# 运营后台（`game-gm-admin`）
+
+运营和客服改游戏数据的唯一人用入口：发邮件、处置在线玩家、审核战斗剧本、处置商城与交易的人工单、回收与回档、收件箱处罚与撤回赠礼、删榜、代办注销。
+它只有 JSON 接口，没有网页，也没有对外入口；怎么连、怎么开各条通道见 [kubernetes.md](../ops/kubernetes.md) 第 4 节「运营后台」。
+
+对照的是 mmorpg 的 `java/gm_admin` 与 `docs/design/admin-identity-and-dual-control.md`。2026-12-25 补齐运维命令之后的口径如下，代码未编译、未运行。
 
 ## 需求分析
-将权威仓 `xuanming-server-mmo-cpp/java/gm_admin` 提供的 Web GM 后台能力完整移植到 Java 独立服务端，提供独立运行的 Spring Boot 3.5 管理后台进程（`game-gm-admin`），彻底消除对 JeecgBoot / Shiro / gRPC / etcd 与已废弃 `springboot_satoken_auth_starter` 的依赖：
-1. **管理员鉴权与细粒度 RBAC**：支持基于常量时间比对的操作员令牌认证与 15 项细粒度权限（区服只读、玩家只读、个人/系统/活动邮件拟稿与发送、审计查询、7 项在线玩家 GM 处置、战斗剧本审核），收紧管理员用户名字符集校验（仅允许 `[A-Za-z0-9._@-]`，禁止 `|` 与控制字符，≤64 UTF-8 字节）。
-2. **两阶段冻结命令账本与不可变审计**：沿用 `gm_command` / `gm_command_audit` 表结构，将「拟稿冻结（DRAFT）」与「执行发送（SENDING → DELIVERED / EXECUTED / REJECTED / UNKNOWN）」解耦；支持 `(operator_name, client_request_id)` 幂等重放与参数篡改冲突拦截（409），绝不在数据库事务内执行网络 RPC。
-3. **Java 原生服务集成**：
-   - 玩家查询经 `PlayerProfiles` + `PlayerHomeZones` + `PlayerPresenceDirectory` + `PlayerLocationDirectory`；
-   - 个人/全服/活动三段式邮件经 `MailAdminService`（`ServiceCallSignatures` HMAC-SHA256 `admin` 签名）；
-   - 战斗剧本运营审核经 `MatchInternalService`（387/388，`ops` 签名）；
-   - 区服只读概览经 Gateway `/admin/zones`（仅允许 HTTPS 或本机回环 HTTP，256 KiB 响应上限，禁用重定向）；
-   - 在线玩家 7 项 GM 命令（加/扣/封/解货币、改等级 1..85、发宝宝、发物品 1..99）保留 5 分钟草稿过期与 `UNKNOWN` 禁止重发护栏。
+
+- **人只面对一个入口。** 各服务的管理接口、网关的 `/admin/**` 都是它的下游，密钥只发给它，不发给人。
+- **高风险动作要两个人。** 一个人起草，另一个人批准，才能执行。下游自己再核一遍批准记录，后台配错了也放不过去。
+- **做过什么要查得到。** 谁起草、谁批准、参数是什么、每次执行什么结果，都先落库再往下走。
+- **结果不明时不许乱重发。** 断线、超时之后，只有下游能认出「这条我做过」的命令才给重试。
+
+| 类别 | 内容 | 入口 | 要不要两个人 |
+|---|---|---|---|
+| 邮件 | 个人邮件、全服邮件、按名单的活动邮件 | `/gm/mail`、`/gm/system-mail`、`/gm/mail-campaigns` | 要 |
+| 在线玩家处置 | 加 / 扣 / 封 / 解货币、改等级、发宝宝、发物品，共七种 | `/gm/player-commands` | 要 |
+| 运维命令 | 目录里的 19 条，见下文 | `/gm/ops` | 要 |
+| 网关管理写操作 | 区服目录、注册闸口、白名单、公告、热关停 | `/gm/gateway/admin` | 不要，一个人就能做 |
+| 战斗剧本审核 | 列待审、通过或驳回 | `/gm/battle-scripts` | 不要 |
+
+在线玩家处置只给开发服和测试服用：场景服跑在正式模式时一律回 1006，什么都不做，这一点和 C++ 版相同。正式环境封禁货币与物品获取、挂欠款走收件箱的处罚命令（`GmSanctionPlayer`），玩家不在线也能执行。
 
 ## 设计分析
-- **端口与部署隔离**：业务 HTTP 端口默认 `18128`，Actuator 管理端口 `18129`，Dubbo 仅作消费方（不暴露业务客户端协议端口）。
-- **核心模块划分**：
-  - `GmAdminAuth` / `GmPrincipal`：请求头令牌解析（`Authorization: Bearer ...` 或 `X-Gm-Token`）+ 常量时间比对 + 用户名格式与 RBAC 权限校验；
-  - `MailCampaignManifest`：与 `game-mail` / Go `campaign.go` 逐字节一致的 1000 人分片与 `v1\n` SHA-256 摘要计算；
-  - `GmCommandJournal`：`TransactionTemplate(REQUIRES_NEW)` 封装草稿创建、行锁租约抢占（邮件 60s / 活动 120s）与终态落盘审计；执行外部发送前显式校验 `!TransactionSynchronizationManager.isActualTransactionActive()`；
-  - `GmGamePort` / `DubboGmGamePort`：隔离协议组装、签名（`ServiceCallSignatures` 与 `gm-player-command-v1`）及下游调用失败归类（明确拒绝 `outcomeUnknown=false` vs 传输/未知状态 `outcomeUnknown=true`）；
-  - `GmController` / `GmPlayerCommandController`：严格 JSON 解析（拒绝未知字段、重复键、尾随 token 与超长请求体）并输出统一 `{success, code, message, result}` 响应。
+
+### 登录与权限
+
+- 请求头带 `Authorization: Bearer <身份提供方签发的 JWT>`。验签名（RS256 / ES256 / EdDSA）、`iss`、`aud`、`exp`、`nbf`，签发超过 12 小时一律重新登录。
+- 操作人就是令牌里的 `sub`，只收 `[A-Za-z0-9._@-]`、最长 64 个字符。它原样进流水、审计和下游的批准记录；不另建账号绑定表，免得同一个人换个本地账号就成了「另一个人」。
+- 权限只看令牌里的分组（`groups` / `roles`），按 `game.gm.oidc.role-mapping` 映射到三个写死在代码里的角色，每次请求重算。映射写错角色名就拒绝启动。
+- 验签公钥一小时内复用；过期或碰到不认识的 kid 才重取，一分钟最多一次；取不到时手上那份最多再用一天，之后回 503，不放行。
+- 本地口令表（`game.gm.operators`）只在开发、测试环境认。生产没配身份提供方就拒绝启动。
+
+| 角色 | 能做什么 |
+|---|---|
+| `gm_operator` | 看；起草并执行各类命令；网关管理写操作；审核战斗剧本 |
+| `gm_approver` | 看；批准或驳回各类命令；网关管理写操作 |
+| `gm_auditor` | 只看 |
+
+运维命令按下游分权限：`gm:<下游>:read`、`gm:<下游>:prepare`、`gm:<下游>:approve`。批准时按这条命令自己的类别查权限，能批邮件的人不能顺带批退款。
+
+### 一条命令怎么走
+
+```
+起草 ─> DRAFT ──另一人批准──> APPROVED ──发起人执行──> SENDING ──> EXECUTED / DELIVERED   做完了
+          │                                               ├──────> REJECTED               下游明确没执行
+          ├──另一人驳回──> REJECTED_APPROVAL              └──────> UNKNOWN                没拿到定论
+          └──发起人撤回──> WITHDRAWN                                  └──能重试的用原申请再执行──> SENDING
+```
+
+- **起草即冻结。** 参数、操作人、原因、请求号、时刻一次写死，之后只能按命令号执行。请求号就是批准号，也是下游判重用的号，重试多少次都不变。同一个 `clientRequestId` 原样再来，回原来那张；换了内容回 409。
+- **两个人不同判两遍。** 代码里先比一次，更新语句的条件里再比一次。批准人只记第一次。
+- **有效期。** 起草后 24 小时内没执行就作废，要重新起草；在线玩家处置只有 5 分钟。已经执行过一次、结果未知的不看有效期，可以一直重试到有定论。
+- **调下游不在数据库事务里。** 先提交「正在发送」，再调下游，最后写结果与审计。
+- **发到一半进程没了**：状态停在 SENDING。能重试的命令 60 秒后（活动邮件 120 秒）可以接着执行；不能重试的停在那里等人核对。
+- **重试被下游拒绝，仍记 UNKNOWN。** 拒绝只说明这一次没执行，前一次到底做没做还是不知道。
+
+下游的答复按三种收：拿到成功答复是做完了；400 / 401 / 403 / 404 / 409 / 413 / 422 或带提示码的答复是明确没执行；断线、超时、其他状态码、读不懂的答复是结果未知。收件箱与榜单的「存储不可用」、登录服的「注销繁忙」也算结果未知：写库出错时它们自己也不知道写没写进去。
+
+### 运维命令目录
+
+写在 `GmOpsCatalog`，目录外的命令和参数一律拒绝。操作人、原因、时刻、请求号、批准记录由服务端填，不在可填参数里。
+
+| 下游 | 命令 | 结果未知后能重试 | 有预览 |
+|---|---|---|---|
+| mall | `manual/orders/resolve`、`manual/refunds/resolve`、`manual/consignments/resolve`、`manual/incomes/dispute`、`skus/create`、`skus/update`、`skus/stock` | 能 | 无 |
+| trade | `ResolveManualContract` | 能 | 有。起草时自动演练一遍，判定不可执行就不建申请 |
+| account | `ScheduleAccountDeletion`、`ResetAccountRealName` | 能 | 无 |
+| data | `recalls`、`rollbacks` | 能 | 有。回收执行时必须带预览给出的 `planDigest` |
+| data | `ops-jobs/cancel`、`players/detach-orphan` | 能 | 无 |
+| inbox | `GmSanctionPlayer` | 能 | 无 |
+| inbox | `RevokeCosmeticGifts` | 能 | 有。执行时必须带 `expectedPlanDigest` |
+| inbox | `VoidItem` | **不能**。重放会得到「已是终态」，分不清是不是自己做的 | 无 |
+| rank | `RemoveRankEntry` | 能 | 无 |
+| match | `ResolveStrandedFormation` | **不能**。作废过的局再来一次只会答「已有终局」，分不清是不是自己做的 | 有。起草时自动演练一遍，判定不可执行就不建申请 |
+
+- 预览只读，只要该下游的 `read` 权限，不进流水。`POST /gm/ops/preview` 在起草之前用；`POST /gm/ops/commands/{id}/preview` 按冻结的参数再演练一遍，给批准人看现在的结果。
+- 处置之前要看的现状：`/gm/ops/mall/manual`、`/mall/orders/{订单号}`、`/mall/skus`、`/trade/contracts`、`/trade/contracts/{合同号}`、`/match/formations`、`/match/formations/{局号}`、`/data/jobs/{作业号}`。
+- `GET /gm/ops/catalog` 列出当前登录人看得到的下游、通道开没开、每条命令收哪些参数。
+
+### 下游怎么连
+
+| 下游 | 走什么 | 凭据 | 不配会怎样 |
+|---|---|---|---|
+| game-data（区服目录、回收、回档） | HTTP，`game.gm.gateway-url` | `GAME_ADMIN_TOKEN` | data 通道关 |
+| game-mall | HTTP，`game.gm.ops.mall-url` | `GAME_MALL_ADMIN_SECRET`，按完整路径、时刻、随机数、正文摘要签名 | mall 通道关 |
+| game-inbox | HTTP 管理口，`game.gm.ops.inbox-url` | `GAME_INBOX_ADMIN_TOKEN` | inbox 通道关 |
+| game-trade | HTTP 管理口，`game.gm.ops.trade-url` | `GAME_ADMIN_TOKEN` 加 `GAME_TRADE_MANUAL_SECRET` 签名 | trade 通道关 |
+| game-login | Dubbo，`game.gm.ops.account-enabled` | 只认 `game-gm-admin` 这个调用方 | account 通道关 |
+| game-rank | Dubbo，`game.gm.ops.rank-enabled` | `RANK_PRODUCER_SECRET_ADMIN` 签名 | rank 通道关 |
+| game-mail | Dubbo，`game.gm.mail-enabled` | `MAIL_PRODUCER_SECRET_ADMIN` 签名 | 邮件入口回 503 |
+| game-match | Dubbo，`game.gm.match-ops-enabled` | 剧本审核用 `MMORPG_MATCH_OPS_SECRET` 签名，处置滞留成局用 `MMORPG_MATCH_MANUAL_RESOLUTION_SECRET` 签名 | 剧本审核回 503；match 通道关 |
+| game-scene（玩家此刻所在的节点） | Dubbo 按节点目录直连，`game.gm.player-commands-enabled` | `MMORPG_GM_PLAYER_COMMAND_SECRET` 签名，场景服也要配同一个值 | 后台没配回 503；只有场景服没配，命令被拒 |
+
+签名密钥不足 32 字节按没配算。HTTP 只收 HTTPS；明文只给本机回环，或显式打开 `game.gm.allow-insecure-internal-gateway` 的集群内网。不跟随重定向，答复最多 4 MiB，一次调用有总期限。
+
+### 在线玩家处置怎么送到
+
+1. 起草时查玩家在不在线，不在线不建单。
+2. 执行时重新查一遍玩家在哪个节点、会话号、归属代次（`owner_epoch`），连同冻结的参数一起签名，直连那个节点，只发一次。
+3. 场景服验签：是发给本节点的、从起草到现在不超过 5 分钟、这个命令号没来过。不过就拒绝，不碰玩家。
+4. 进场景逻辑线程再核一遍：玩家在、有会话、不在交出途中、不在战斗里，会话号与归属代次还是后台查到的那一次。有一项不符回 1006。
+5. 和客户端 GM 指令走同一批服务改数据。宝宝列表和属性面板靠推送刷新。
+
+发出去没拿到答复，记 UNKNOWN，不能重试。命令只在内存里改过、还没落盘时场景服挂掉，也是这个结果，要人登录看一眼。
+
+### 网关管理写操作
+
+`POST /gm/gateway/admin`，正文 `{method, path, body?, ifMatch?}`。只转发名单里的方法与路径（区服建改删、维护与开放、建角开关与上限、白名单、公告、热关停），其余一律 400。口令留在服务端，操作人取登录身份。下游的状态码与正文原样带回。改整个区服要核对版本号，用 `ifMatch` 带过去。
+
+不在名单里的单人写接口（全服产出封禁、gate 排空、场景撤离、审计重放、快照）照旧由 `game-ops` 或直接调 game-data 的接口做，C++ 版的名单里也没有它们。
+
+### 和 C++ 版不一样的地方
+
+| 项 | C++ 版 | Java 版 | 为什么 |
+|---|---|---|---|
+| 执行 | 批准即执行 | 批准之后由发起人执行 | 前一版就是这样分的两步，下游看到的批准记录一样 |
+| 登录 | 后台自带登录页，走授权码换令牌 | 只收令牌，不带登录页 | 没有网页。令牌由身份提供方或放在前面的登录代理给 |
+| 重试被拒绝 | 改记 REJECTED | 仍记 UNKNOWN | C++ 的记法会把「做过一次、第二次被拒」写成没执行过 |
+| 处罚的签发时刻 | 算进「同一请求号」的比较，原样重放回 409 | 不算 | 时刻是服务端填的，不该让原样重放失败 |
+| 回收单张操作的人工了结、登记已核 | 有 | 没有 | game-data 没有对应接口 |
+| 在线玩家处置核对的代次 | 登录代次 | 归属代次 | 每次登录、每次换节点都会变，比只认登录更严 |
+| 在线玩家处置重复到达 | 回上次的结果 | 验签时拒绝 | 命令号就是签名里的随机数，后台也从不重发 |
+| 从账号名单里摘角色 | 按账号摘 | `players/detach-orphan`，只摘已经没有主的角色 | game-data 的做法 |
 
 ## 思想分析
-- **草稿即冻结原件**：所有涉及资产发放或玩家状态修改的 GM 操作必须先落盘冻结，再按草稿 ID 执行，天然隔离浏览器重复点击与前端篡改。
-- **宁留 `UNKNOWN` 不盲目重发**：邮件类依托 `MailAdminService` 的 `request_id` 跨进程幂等允许安全重投；在线玩家直接 GM 无跨进程幂等表，一旦进入 `SENDING` 后结局未知必须停留在 `UNKNOWN`，由人工核对后决定，杜绝双倍发奖/双倍扣款。
-- **最小依赖与原生适配**：完全复用 `game-api` / `game-proto` / `game-common` / `game-discovery` 与 Spring Boot 3.5 + JDBC，零引入 JeecgBoot / Shiro / gRPC 依赖。
+
+- **流水先于动作。** 数据库里有「正在发送」才会真的发，所以不存在「做了但没人知道」。代价是会留下结果未知的单子，由人核对。
+- **能不能重试由下游决定，不由后台猜。** 下游按批准号判重，或重放会收敛到同一个终态，目录里才写能重试；写在目录里、起草时冻结，后来改目录不影响旧单子。
+- **一次把目录做全。** 每个下游都要批准记录，后台少一条命令，那条处置在生产就没人能做。
+- **不做通用转发。** 网关写操作用固定名单，运维命令用固定目录；加一条要改代码，换来的是「后台能做什么」一眼看完。
 
 ## 漏洞分析
-1. **SSRF 风险**：`gatewayUrl` 若放任任意 URL 可被用于内网探测 → 构造期强制校验仅允许 `https` 或本机回环 `http`，禁用重定向，固定拼接 `/admin/zones` 并限制响应体 ≤256 KiB。
-2. **管理员名称注入签名分隔符**：`gm-player-command-v1` 签名串使用 `|` 分隔 → 认证层与命令执行层双重拦截 `|`、控制字符、超长与非 `[A-Za-z0-9._@-]` 字符。
-3. **JSON 重复键 / 未知字段绕过**：Jackson 默认覆盖重复键 → 启用 `JsonParser.Feature.STRICT_DUPLICATE_DETECTION`、拒绝尾随 token 与白名单字段检查。
-4. **越权探测草稿存在性**：`GmPlayerCommandController.send` 先校验调用者至少拥有一项玩家 GM 权限，避免无权用户枚举命令 ID。
-5. **事务内长耗时 RPC 拖垮连接池**：`GmCommandJournal.sendInternal` 显式断言不在活跃事务中执行发送回调，三步拆分（抢租约事务 → 事务外 RPC → 回写结果与审计事务）。
+
+| 风险 | 怎么挡 |
+|---|---|
+| 一个人用两个名字自己批自己 | 名字取身份提供方的 `sub`，本地不能改绑；两处比较都按字节 |
+| 批准了 A 执行 B | 参数起草时冻结，执行只收命令号；批准人可以按冻结参数当场再演练 |
+| 跳过后台直接调下游 | 下游都要批准记录，密钥只挂给后台这个进程 |
+| 借后台打内网 | 下游地址启动时核对；路径里的号码只收正整数；网关转发只认名单；不跟随重定向 |
+| 用重复键或多余字段绕过核对 | 重复键、多余内容、未知字段、超长正文一律拒绝 |
+| 名字或原因带换行，拆坏请求头或签名串 | 名字限字符集；原因不许有控制字符，最多 191 字节（交易那边的上限） |
+| 身份提供方换钥、短时不可用 | 不认识的 kid 会重取；取不到时旧公钥最多用一天 |
+| 有人拿乱写的 kid 反复来问 | 一分钟最多重取一次 |
+
+还没有挡住的：
+
+- **数据库管理员能改流水。** 每条事件提交后另打一行 `game.audit.gm` 日志，可以对出来，但不能阻止。
+- **批准了还没执行的单子撤不掉。** 只能等 24 小时过期。见文末「可选改进」。
 
 ## 步骤分析
-1. 在根 `pom.xml` 注册 `game-gm-admin` 模块并配置依赖与 `application.yaml` / `db/gm-schema.sql`。
-2. 实现 `GmAdminProperties`、`GmPrincipal`、`GmAdminAuth`、`MailCampaignManifest` 与 `GmCommandJournal`。
-3. 实现 `GmGamePort`、`DubboGmGamePort`、`GmController`、`GmPlayerCommandController` 与 `GmAdminConfiguration`。
-4. 编写 `MailCampaignManifestTest`、`GmCommandJournalTest`（H2 事务与并发/租约/TTL/未知结局）与 `GmAdminHttpTest`（MockMvc 鉴权、全端点与回环 Gateway 测试）。
-5. 执行 `mvn -o -B install -pl game-gm-admin` 与门禁校验，更新 `PARITY.md` 并提交推送。
+
+1. 登录：`GmAdminAuth`（角色与权限）、`OidcJwtVerifier`（验令牌）、`OidcKeySource`（公钥取用）。
+2. 流水：`GmCommandJournal`，两张表 `gm_command`、`gm_command_audit`（`db/gm-schema.sql`）。
+3. 入口：`GmController`（邮件、剧本、网关转发、批准 / 驳回 / 撤回）、`GmPlayerCommandController`、`GmOpsController`，共用 `GmRestSupport` 的解析与错误映射。
+4. 出口：`DubboGmGamePort`（邮件、剧本、在线玩家）、`GmOpsDownstream`（运维命令）、`GmHttp`（HTTP 的几条界限）。
+5. 部署：chart 与 compose 里下游地址和密钥的登记，`ServiceSecret` 里各密钥归哪个服务。
 
 ## 执行步骤
-1. 已完成 C++ 仓 `java/gm_admin` 全量代码审阅与 `game-api`（`MailAdminService` / `MatchInternalService`）能力对照。
-2. 创建 `game-gm-admin` 模块源码、配置与 DDL，并接入根 `pom.xml`。
-3. 编写并运行全套单测与 Spring MockMvc 测试，全部通过后安装并提交推送。
+
+- 加一条运维命令：先确认下游要批准记录并按请求号判重，再在 `GmOpsCatalog` 加一行、在 `GmOpsDownstream` 拼请求，最后在 `GmOpsControllerTest` 加一条走完起草、批准、执行的用例。
+- 加一个下游：另外加地址与密钥两项配置，在 `GmOpsDownstream.enabled` 写明什么算没配，chart、compose 与 `ServiceSecret` 一起改。
+- 跑用例：`game-gm-admin` 全部单测（内存库加本机回环，不需要外部服务）。运行结果以主窗口登记的为准。
+- 本机登录：启动 `tools/local/start-slice.sh` 之前导出下面这一行，之后请求头带 `X-Gm-Token: smoke-a`。给两个人，是因为起草的人不能批准自己。
+
+  ```bash
+  export SPRING_APPLICATION_JSON='{"game":{"gm":{"operators":{"smoke-a":{"username":"alice","permissions":["*"]},"smoke-b":{"username":"bob","permissions":["*"]}}}}}'
+  ```
+- 本机的切片脚本只接好了商城这一条下游。别的下游照「下游怎么连」一节导出地址、开关与密钥，`GET /gm/ops/catalog` 里 `enabled` 变成 `true` 就是通了。
+
+## 可选改进（负责人没有提过，未做）
+
+- **批准之后还能反悔。** 让发起人或任一有批准权限的人把 APPROVED 的单子作废。现在批错了只能等它过期。
+- **待批提醒。** 有新申请时推到运营的即时通讯群，批准人不用自己来翻。
+- **世界频道撤回。** `game-chat` 已经有撤回一条公开发言的内部接口，C++ 版后台的目录里没有这条命令，加进来是一行目录加一个调用。

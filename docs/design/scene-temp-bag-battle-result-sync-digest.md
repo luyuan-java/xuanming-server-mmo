@@ -22,6 +22,7 @@
   - `BattleResultFeature` 注册 `GetRecentBattleResults`（`READ_ONLY`, `ALLOW`）与 `AckBattleResults`（`GATED`, `ALLOW`；超过 10 条回 `kArraySizeTooLargeInMessage (1015)`，冻结回 `kFeatureUnavailable (1006)`）。
 - **落地同步摘要（253/254）**：
   - `RedisKeys.playerSyncDigest(playerId)` 返回 `<ns>:player:{<player_id>}:sync_digest`，受部署命名空间隔离守卫约束。
+  - 写侧（2026-12-24 补）：`com.game.discovery.presence.PlayerSyncDigestWriter`，脚本与 Go 的 `playersync.BumpScript` 逐字相同（首次以 Redis 时间起种代次、每域加一、整键续期 30 天）。只在业务提交成功之后递增，失败不影响业务。好友服务递增 1–3 号域；组队 4–5、帮会 6–9 用同一个写者。写侧接上之前，客户端看到的摘要一直是空的，每次落地都全量拉取。
   - `SyncDigestParser.parse(Map<String, String>)` 严格对齐 C++ `ParseSyncDigestFields`：空 Map 返回 `OK(generation=0)`；非空缺 `g`、或 `g == 0`、或非规范十进制无符号整数、或已知域值非法均判畸形并返回空触发 `UNAVAILABLE`；未知域字段向前兼容跳过。
   - `PlayerSyncDigests` 异步接口 + `RedisPlayerSyncDigests`（Redisson `RMap.readAllMapAsync` 回调切回逻辑线程，按 `playerId` 重查在场实例防已销毁/换人串推），注册 `GetSyncDigest` 于 `ClientRequestHandler.registerCore()`（`FreezePolicy.READ_ONLY`, `BattlePolicy.ALLOW`）。
 

@@ -2,6 +2,7 @@ package com.game.match.ranked;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.common.deadline.Deadline;
 import com.game.match.feature.pb.MatchRankedSeasonRow;
 import com.game.match.matcher.Tolerance;
 import com.game.match.metrics.MatchMetrics;
@@ -18,7 +19,6 @@ import com.game.proto.eBattleOutcome;
 import com.game.proto.match.GetRankedProfileRequest;
 import com.game.proto.match.GetRankedProfileResponse;
 import com.game.proto.match.RankedBattleSettlementView;
-import com.game.proto.match.RankedMatchRatingStatus;
 import com.game.proto.match.RankedRewardKind;
 import com.game.proto.match.RankedSeasonState;
 import com.game.proto.match.RankedTier;
@@ -26,12 +26,10 @@ import com.game.table.ConfigTables;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
-/** 论剑排位 V1 Java 侧双端对账回归（分差硬封顶、1540→1556 跨段、12 败局 3 件展示权益、临界分/同分排序/无榜首/跨季重放/崩溃恢复）。 */
+/** 论剑排位 V1 Java 侧双端对账回归（分差硬封顶、1540→1556 跨段、12 败局 3 件展示权益、临界分/同分排序/无榜首/旧季迟到）；换季引擎本身见 RankedRolloverTest。 */
 class RankedParityTest {
 
     private static final ConfigTables CONFIG = ConfigTables.load(Path.of("../config-data/tables"));
@@ -88,15 +86,13 @@ class RankedParityTest {
 
             // 1. V2 1584 -> 1600 跨段（青锋 -> 云章）与权威分档暴露
             long p1 = 20001L, p2 = 20002L;
-            db.putRating(MatchModes.PVP_TEAM, p1, 158_400L, 7);
-            db.putRating(MatchModes.PVP_TEAM, p2, 158_400L, 7);
             // 先让 p1 在本季已亮段 7 场（其中 5 胜 2 负，下一场胜即解锁 6 胜锋芒称号）
             for (int i = 0; i < 7; i++) {
-                rankedStore.recordBattleSettlement(new RankedStore.SettlementInput(
-                        p1, 100L + i, 1, 3, RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED,
-                        i < 5 ? eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN : eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN,
-                        0, 4, true, false, 0L, 101, 203));
+                ratingStore.apply(rankedBattle(100L + i, 1, 3, p1, 20100L + i,
+                        i < 5 ? eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN : eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN, true, true));
             }
+            db.putRating(MatchModes.PVP_TEAM, p1, 158_400L, 7);
+            db.putRating(MatchModes.PVP_TEAM, p2, 158_400L, 7);
             BattleResultEvent winEvent = rankedBattle(200L, 1, 3, p1, p2, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, true, true);
             assertThat(ratingStore.apply(winEvent).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
             // 重放只计一次
@@ -153,22 +149,33 @@ class RankedParityTest {
             assertThat(profile.getPresetsList()).allSatisfy(p -> assertThat(p.getSkillIdsCount()).isEqualTo(4));
 
             // 3. 正式排位上下文 use_free_preset=false，娱乐轮换(物法易势/护卫救援) use_free_preset=true 且 season_id=0
-            RankedMatchContext formalCtx = rankedStore.buildRankedContext(1, List.of(p1, p2), Map.of()).orElseThrow();
+            RankedMatchContext formalCtx = rankedStore.buildRankedContext(List.of(p1, p2), new int[]{0, 1}).orElseThrow();
             assertThat(formalCtx.getSeasonId()).isEqualTo(1);
             assertThat(formalCtx.getUseFreePreset()).isFalse();
             assertThat(formalCtx.getMembersList()).isEmpty();
             assertThat(TABLES.usesFreePreset(MatchModes.POLARITY_5V5, 110)).isTrue();
             assertThat(TABLES.usesFreePreset(MatchModes.PVE_SOLO, 109)).isTrue();
             assertThat(TABLES.usesFreePreset(MatchModes.PVP_TEAM, 5)).isFalse();
-            RankedMatchContext freeCtx = rankedStore.buildFreePresetContext(5, List.of(p2, p1), Map.of());
+            RankedMatchContext freeCtx = rankedStore.buildFreePresetContext(MatchModes.POLARITY_5V5, 110, 5, List.of(p2, p1));
             assertThat(freeCtx.getSeasonId()).isZero();
             assertThat(freeCtx.getUseFreePreset()).isTrue();
             assertThat(freeCtx.getMembersList()).extracting(RankedMemberLoadout::getPlayerId).containsExactly(p1, p2);
+            assertThat(freeCtx.getSkillCloneRule()).isEqualTo(com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE);
+            // 技能克隆：全员同一套缺省角色、不带宠物，规则随上下文冻结；没配克隆规则的模板开不了
+            RankedMatchContext cloneCtx = rankedStore.buildFreePresetContext(MatchModes.SKILL_CLONE, 116, 1, List.of(p2, p1));
+            assertThat(cloneCtx.getSkillCloneRule()).isEqualTo(TABLES.skillCloneRule(116)).isNotEqualTo(com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE);
+            assertThat(cloneCtx.getMembersList()).extracting(RankedMemberLoadout::getPlayerId).containsExactly(p1, p2);
+            assertThat(cloneCtx.getMembersList()).allSatisfy(member -> {
+                assertThat(member.getPresets().getCharacterPresetId()).isEqualTo(TABLES.rule().getDefaultCharacterPresetId());
+                assertThat(member.getPresets().getPetPresetId()).isZero();
+            });
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> rankedStore.buildFreePresetContext(MatchModes.SKILL_CLONE, 1, 1, List.of(p2, p1)))
+                    .isInstanceOf(IllegalStateException.class);
         }
     }
 
     @Test
-    void 封榜临界分_同分排序_无榜首_旧季迟到_崩溃恢复与未参赛回归不上新季榜() throws Exception {
+    void 封榜临界分_同分排序_无榜首_旧季迟到与未参赛回归不上新季榜() throws Exception {
         try (RatingTestDatabase db = RatingTestDatabase.h2()) {
             AtomicLong now = new AtomicLong(1_730_000_000_000L);
             RankedStore rankedStore = new RankedStore(db.dataSource, TABLES, now::get);
@@ -176,53 +183,38 @@ class RankedParityTest {
                     RatingStore.connections(db.dataSource), cfg -> 0,
                     new MatchMetrics(new SimpleMeterRegistry(), new com.game.match.metrics.MetricLabels(id -> true)),
                     now::get).withRankedStore(rankedStore);
-            rankedStore.ensureActiveSeason();
+            MatchRankedSeasonRow s1 = rankedStore.ensureActiveSeason();
 
-            // 同分 184999（临界无双线之下 => 无榜首）：A 亮段更早应排第 1，B 排第 2；另加一位云章 160000 校验 V2 云章起发永久徽章+称号
+            // 同分 184999（差一点到无双 => 无榜首）：A 先达到应排第 1，B 排第 2；另加一位云章 160000 校验 V2 云章起发永久徽章+称号
             long pA = 30001L, pB = 30002L, pLate = 30003L, pOpp = 30004L, pYunzhang = 30005L;
-            db.putRating(MatchModes.PVP_TEAM, pA, 184_999L, 5);
-            db.putRating(MatchModes.PVP_TEAM, pB, 184_999L, 5);
-            db.putRating(MatchModes.PVP_TEAM, pLate, 150_000L, 0);
-            db.putRating(MatchModes.PVP_TEAM, pOpp, 150_000L, 0);
-            db.putRating(MatchModes.PVP_TEAM, pYunzhang, 160_000L, 4);
-            now.set(1_730_000_100_000L);
-            rankedStore.recordBattleSettlement(new RankedStore.SettlementInput(
-                    pA, 401L, 1, 1, RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED,
-                    eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0, 3, true, false, 0L, 101, 203));
-            now.set(1_730_000_200_000L);
-            rankedStore.recordBattleSettlement(new RankedStore.SettlementInput(
-                    pB, 402L, 1, 1, RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED,
-                    eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0, 3, true, false, 0L, 101, 203));
-            now.set(1_730_000_250_000L);
-            rankedStore.recordBattleSettlement(new RankedStore.SettlementInput(
-                    pYunzhang, 404L, 1, 1, RankedMatchRatingStatus.RANKED_MATCH_RATING_CONFIRMED,
-                    eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, 0, 3, true, false, 0L, 101, 203));
+            qualified(db, pA, 184_999L, now.get() + 100_000L);
+            qualified(db, pB, 184_999L, now.get() + 200_000L);
+            qualified(db, pYunzhang, 160_000L, now.get() + 250_000L);
+            assertThat(track(db, rankedStore, 403L)).isTrue();
 
-            // 进入 SETTLING：阻止新季前的 S1 新局，但截止前已成局（season_id=1）的迟到结算仍算旧季
-            MatchRankedSeasonRow settling = rankedStore.beginSeasonRollover(1);
-            assertThat(settling.getState()).isEqualTo(RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE);
-            assertThat(rankedStore.buildRankedContext(1, List.of(pA, pB), Map.of())).isEmpty();
+            // 到了截止：不再开 S1 的新局，但截止前已成局（season_id=1）的迟到结算仍算旧季，等它了结才换季
+            now.set(s1.getEndMs());
+            RankedRollover rollover = RankedRolloverTest.rolloverWithDrainedBoard(db, rankedStore, id -> "甲", now::get);
+            rollover.rollCurrentSeason(Deadline.after(10_000));
+            assertThat(rankedStore.ensureActiveSeason().getState()).isEqualTo(RankedSeasonState.RANKED_SEASON_STATE_SETTLING_VALUE);
+            assertThat(rankedStore.buildRankedContext(List.of(pA, pB), new int[]{0, 1})).isEmpty();
+            assertThat(track(db, rankedStore, 404L)).as("停招以后不再收旧季的局").isFalse();
 
             BattleResultEvent lateS1 = rankedBattle(403L, 1, 1, pLate, pOpp, eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN, true, true);
             assertThat(ratingStore.apply(lateS1).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
             assertThat(rankedStore.getBattleResult(pLate, 403L).orElseThrow().getSeasonId()).isEqualTo(1);
 
-            // 崩溃恢复封榜并开启 S2（freezeHook 恰好执行一次）
-            AtomicInteger freezeCalls = new AtomicInteger();
-            MatchRankedSeasonRow s2 = rankedStore.recoverSeasonRollover(
-                    Map.of(pA, "甲", pB, "乙"),
-                    season -> freezeCalls.incrementAndGet());
-            assertThat(freezeCalls.get()).isEqualTo(1);
-            assertThat(s2.getSeasonId()).isEqualTo(2);
-            assertThat(s2.getSeasonKey()).isEqualTo("s2");
-            assertThat(s2.getState()).isEqualTo(RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE);
+            rollover.mergeFeaturedBuilds(Deadline.after(10_000));
 
-            // 重复调用恢复幂等：不再建 S3、不再调封榜
-            MatchRankedSeasonRow s2Again = rankedStore.recoverSeasonRollover(
-                    Map.of(pA, "甲", pB, "乙"),
-                    season -> freezeCalls.incrementAndGet());
-            assertThat(s2Again.getSeasonId()).isEqualTo(2);
-            assertThat(freezeCalls.get()).isEqualTo(1);
+            // 了结了就开 S2；重复推进幂等，不会再建 S3
+            for (int i = 0; i < 2; i++) {
+                rollover.rollCurrentSeason(Deadline.after(10_000));
+                MatchRankedSeasonRow s2 = rankedStore.ensureActiveSeason();
+                assertThat(s2.getSeasonId()).isEqualTo(2);
+                assertThat(s2.getSeasonKey()).isEqualTo("s2");
+                assertThat(s2.getState()).isEqualTo(RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE);
+                rollover.finishPreviousSeasons(Deadline.after(10_000));
+            }
 
             // 核验 S1 历史：无榜首（184999 < 185000）、同分 A 第 1 / B 第 2；pA 在 S2 沿用 184999 分但 qualified=false（未参赛不上新季榜）
             RankedService service = new RankedService(rankedStore, TABLES, now::get);
@@ -246,6 +238,23 @@ class RankedParityTest {
             assertThat(profYun.getEntitlementsList())
                     .extracting(r -> r.getItemCode())
                     .containsExactlyInAnyOrder("s1_tier_badge_yunzhang", "s1_tier_title_yunzhang");
+        }
+    }
+
+    /** 摆一名 S1 已亮段的玩家：永久评分与本季战绩一致。 */
+    private static void qualified(RatingTestDatabase db, long playerId, long ratingCenti, long achievedMs) {
+        db.putRating(MatchModes.PVP_TEAM, playerId, ratingCenti, 6);
+        db.update("INSERT INTO match_ranked_player_season(season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,wins,qualified_at_ms,rank_achieved_ms)"
+                + " VALUES(1,?,1,?,?,6,6,?,?)", playerId, ratingCenti, ratingCenti, achievedMs, achievedMs);
+    }
+
+    /** 成局事务的最后一步：登记这一局，换季要等它。 */
+    private static boolean track(RatingTestDatabase db, RankedStore store, long battleId) throws Exception {
+        try (java.sql.Connection c = db.dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            boolean tracked = store.track(c, battleId, 1);
+            c.commit();
+            return tracked;
         }
     }
 
@@ -319,7 +328,7 @@ class RankedParityTest {
             assertThat(prof1.getCurrentProgress().getBestWinStreak()).isEqualTo(3);
 
             // 达到 3 连胜后，buildRankedContext 透传 member_win_streaks 且保持 members 为空
-            RankedMatchContext ctx = rankedStore.buildRankedContext(1, List.of(p1, p2), Map.of()).orElseThrow();
+            RankedMatchContext ctx = rankedStore.buildRankedContext(List.of(p1, p2), new int[]{0, 1}).orElseThrow();
             assertThat(ctx.getMembersList()).isEmpty();
             assertThat(ctx.getMemberWinStreaksMap()).containsEntry(p1, 3).doesNotContainKey(p2);
 
@@ -371,7 +380,9 @@ class RankedParityTest {
                     now::get).withRankedStore(rankedStore);
             rankedStore.ensureActiveSeason();
 
+            RankedRollover rollover = RankedRolloverTest.rolloverWithDrainedBoard(db, rankedStore, id -> "", now::get);
             long p1 = 60001L, p2 = 60002L;
+            db.update("INSERT INTO player(player_id,name) VALUES(?,?),(?,?)", p1, "青云", p2, "玄烈");
             db.putRating(MatchModes.PVP_TEAM, p1, 165_000L, 10);
             db.putRating(MatchModes.PVP_TEAM, p2, 166_000L, 10);
             // 预埋 66001 / 66002 的战报正文（模拟终局落库战报），验证 featured_battle_id 仅在有录像时写入且 ref_count 精准护航/替换释放。
@@ -411,7 +422,7 @@ class RankedParityTest {
             assertThat(ratingStore.apply(b1).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
 
             // 再匹配时：buildRankedContext 透传宿敌记录，p1 对 p2 标记可雪耻；高段排位同步开启 V7 公开实时观战与最高分冻结
-            RankedMatchContext ctx = rankedStore.buildRankedContext(1, List.of(p1, p2), Map.of()).orElseThrow();
+            RankedMatchContext ctx = rankedStore.buildRankedContext(List.of(p1, p2), new int[]{0, 1}).orElseThrow();
             assertThat(ctx.getAllowPublicSpectate()).isTrue();
             assertThat(ctx.getPeakRatingCenti()).isGreaterThanOrEqualTo(165_000L);
             assertThat(com.game.match.spectate.SpectateVisibilityPolicy.decide(
@@ -451,6 +462,8 @@ class RankedParityTest {
                     .setSettlements(1, b1.getSettlements(1).toBuilder().setBattleId(66002L))
                     .build();
             assertThat(ratingStore.apply(b2).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
+            assertThat(rankedStore.isFeaturedRankedReplayAllowed(66002L)).as("流派由后台合并，不在入账事务里").isFalse();
+            rollover.mergeFeaturedBuilds(Deadline.after(10_000));
 
             RankedBattleSettlementView v1 = rankedStore.getBattleResult(p1, 66002L).orElseThrow();
             assertThat(v1.getRevengedRival()).isTrue();
@@ -478,6 +491,7 @@ class RankedParityTest {
                     .setSettlements(1, b2.getSettlements(1).toBuilder().setBattleId(66003L))
                     .build();
             assertThat(ratingStore.apply(b3).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
+            rollover.mergeFeaturedBuilds(Deadline.after(10_000));
             assertThat(rankedStore.isFeaturedRankedReplayAllowed(66003L)).isTrue();
             assertThat(rankedStore.isFeaturedRankedReplayAllowed(66002L)).isFalse();
             assertThat(refCount(db, 66003L)).isEqualTo(3);
@@ -491,6 +505,7 @@ class RankedParityTest {
                     .setSettlements(1, b2.getSettlements(1).toBuilder().setBattleId(66004L))
                     .build();
             assertThat(ratingStore.apply(b4NoReplay).outcome()).isEqualTo(RatingStore.Outcome.APPLIED);
+            rollover.mergeFeaturedBuilds(Deadline.after(10_000));
             assertThat(rankedStore.isFeaturedRankedReplayAllowed(66004L)).isFalse();
             assertThat(rankedStore.isFeaturedRankedReplayAllowed(66003L)).isTrue();
 
@@ -504,10 +519,9 @@ class RankedParityTest {
 
             // 删角收尾：清空注销角色在 featured_build 与对手宿敌行的展示名，并整删四张论剑个人表及本人宿敌行。
             rankedStore.savePreset(p2, 101, 201, TABLES.ruleVersion());
-            try (java.sql.Connection c = db.dataSource.getConnection()) {
-                c.setAutoCommit(false);
-                RankedStore.purgePlayerRankedData(c, p2);
-                c.commit();
+            db.update("DELETE FROM player WHERE player_id=?", p2);
+            while (!com.game.match.activity.RemovedRolePurge.batch(db.dataSource, p2, now.get())) {
+                // 一批一批清到没有剩
             }
             GetRankedProfileResponse prof1AfterPurge = service.getProfile(p1, GetRankedProfileRequest.getDefaultInstance());
             assertThat(prof1AfterPurge.getTopRivalsList()).hasSize(1);
@@ -520,76 +534,13 @@ class RankedParityTest {
             assertThat(countRows(db, "match_ranked_battle", p2)).isZero();
             assertThat(countRows(db, "match_ranked_battle", p1)).isPositive();
 
-            // 换季封榜释放旧季全部代表局 ref_count（66001 / 66003 均从 3 回到 2）。
-            rankedStore.sealSeasonAndOpenNext(1, Map.of(), null);
+            // 旧季收尾释放它全部代表局的 ref_count（66001 / 66003 均从 3 回到 2）。
+            now.set(rankedStore.ensureActiveSeason().getEndMs());
+            rollover.rollCurrentSeason(Deadline.after(10_000));
+            rollover.finishPreviousSeasons(Deadline.after(10_000));
             assertThat(refCount(db, 66001L)).isEqualTo(2);
             assertThat(refCount(db, 66003L)).isEqualTo(2);
             assertThat(rankedStore.isFeaturedRankedReplayAllowed(66003L)).isFalse();
-        }
-    }
-
-    @Test
-    void 换季分批短事务提交与懒查榜首昵称及幂等重跑() throws Exception {
-        try (RatingTestDatabase db = RatingTestDatabase.h2()) {
-            AtomicLong now = new AtomicLong(1_730_000_000_000L);
-            RankedStore rankedStore = new RankedStore(db.dataSource, TABLES, now::get);
-            rankedStore.ensureActiveSeason();
-
-            // 预置 5 名达标玩家（覆盖 batchSize=2 的 3 个短事务批次），其中 30001 达无双线（190000）成为榜首
-            long[][] players = {
-                    {30001L, 190_000L, 1000L},
-                    {30002L, 175_000L, 1100L},
-                    {30003L, 165_000L, 1200L},
-                    {30004L, 155_000L, 1300L},
-                    {30005L, 150_000L, 1400L}
-            };
-            try (java.sql.Connection c = db.dataSource.getConnection();
-                 java.sql.PreparedStatement ps = c.prepareStatement(
-                         "INSERT INTO match_ranked_player_season("
-                                 + "season_id,player_id,qualified,rating_centi,peak_rating_centi,valid_matches,"
-                                 + "wins,losses,draws,qualified_at_ms,milestone_bits,final_rank,champion_awarded,"
-                                 + "updated_ms,current_win_streak,best_win_streak) "
-                                 + "VALUES(1,?,1,?,?,5,5,0,0,?,0,0,0,?,0,0)")) {
-                for (long[] row : players) {
-                    ps.setObject(1, com.game.pbmysql.PbMysql.uint64(row[0]));
-                    ps.setLong(2, row[1]);
-                    ps.setLong(3, row[1]);
-                    ps.setObject(4, com.game.pbmysql.PbMysql.uint64(row[2]));
-                    ps.setObject(5, com.game.pbmysql.PbMysql.uint64(now.get()));
-                    ps.executeUpdate();
-                }
-            }
-
-            AtomicInteger nameLookupCalls = new AtomicInteger();
-            MatchRankedSeasonRow next = rankedStore.sealSeasonAndOpenNext(1, champId -> {
-                nameLookupCalls.incrementAndGet();
-                return champId == 30001L ? "无双剑尊" : "不应查";
-            }, null, 2);
-
-            assertThat(next.getSeasonId()).isEqualTo(2);
-            assertThat(next.getState()).isEqualTo(RankedSeasonState.RANKED_SEASON_STATE_ACTIVE_VALUE);
-            assertThat(nameLookupCalls.get()).as("仅应对最终榜首懒查 1 次昵称").isEqualTo(1);
-
-            try (java.sql.Connection c = db.dataSource.getConnection();
-                 java.sql.PreparedStatement ps = c.prepareStatement(
-                         "SELECT player_id, final_rank, champion_awarded FROM match_ranked_player_season WHERE season_id=1 ORDER BY final_rank ASC")) {
-                try (java.sql.ResultSet rs = ps.executeQuery()) {
-                    for (int rank = 1; rank <= 5; rank++) {
-                        assertThat(rs.next()).isTrue();
-                        assertThat(rs.getLong(1)).isEqualTo(30000L + rank);
-                        assertThat(rs.getLong(2)).isEqualTo(rank);
-                        assertThat(rs.getBoolean(3)).isEqualTo(rank == 1);
-                    }
-                }
-            }
-
-            // 重复调用完全幂等：不重查昵称、不改 S2
-            MatchRankedSeasonRow replay = rankedStore.sealSeasonAndOpenNext(1, id -> {
-                nameLookupCalls.incrementAndGet();
-                return "不应再查";
-            }, null, 2);
-            assertThat(replay.getSeasonId()).isEqualTo(2);
-            assertThat(nameLookupCalls.get()).isEqualTo(1);
         }
     }
 

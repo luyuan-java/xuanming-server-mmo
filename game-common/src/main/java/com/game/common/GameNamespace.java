@@ -37,8 +37,8 @@ public record GameNamespace(String value) {
     /** 缺省命名空间：缺省时生成的每一个名字都与引入命名空间之前逐字节相同。 */
     public static final String DEFAULT_VALUE = "game";
     /**
-     * 最长 28 个字符：标准 MySQL 账号名是 {@code <ns>_app}（ops-release-spec §7.5 / Q21），MySQL 用户名上限 32 个字符，减去后缀 {@code _app}。
-     * 校验直接强制这条约定，超长的值在启动时就被拒绝，不会拖到 {@code CREATE USER} 才失败。
+     * 最长 28 个字符：本机与 compose 的 MySQL 账号名是 {@code <ns>_app}，MySQL 用户名上限 32 个字符，减去后缀 {@code _app}。
+     * 校验直接强制这条约定，超长的值在启动时就被拒绝，不会拖到 {@code CREATE USER} 才失败。K8s 上的账号名另有前缀与上限（ops-release-spec §7.5）。
      */
     public static final int MAX_LENGTH = 28;
     /**

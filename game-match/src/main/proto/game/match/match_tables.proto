@@ -4,7 +4,7 @@
 // Java 改成 MySQL 一个事务（M18）。本文件不 import 同步来的 proto（先例 game-trade/src/main/proto/game/trade/trade_tables.proto）。
 //
 // 改表纪律：字段只追加、字段号永不复用（删字段用 reserved 占住，pbmysql 按列注释 pb:N 识别字段）；index 组只能追加到末尾，不得调序
-// （idx_<表>_<序号> 按位置命名）。追加区：MatchRatingRow 从 5 起、MatchRatingAppliedRow 从 5 起。
+// （idx_<表>_<序号> 按位置命名）。追加区：MatchRatingRow 从 7 起、MatchRatingAppliedRow 从 5 起。
 //
 // 锁序（一局一笔事务，RatingStore.apply）：先插 match_rating_applied（撞主键 = 这一局已入账），再按无符号 player_id 升序锁 match_rating 的行；
 // 任何事务都不得在持有 match_rating 的行锁之后回头去写 match_rating_applied。
@@ -29,7 +29,8 @@ message MatchRatingRow {
   uint32 games = 3;           // 已入账的计分局数（兼作本模式投榜 score_version）
   uint64 updated_at_ms = 4;   // 最近一次入账的时刻（服务进程时钟，Unix 毫秒；只作排障）
   int32 match_mode = 5;       // MatchMode 数值（1=5V5、3=1V1、7=PVP_TEAM；0 保留作行锁锚点）
-  // 追加区：从 6 起。
+  uint64 score_changed_ms = 6; // 当前评分是什么时候达到的；分数没变的局不动它，投榜按它给同分的人排先后
+  // 追加区：从 7 起。
 }
 
 // 入账标记：每一局计分对局一行，主键冲突 = 重复投递（恰好一次的依据）。保留 30 天（长于结果消息在 topic 里的最长寿命，

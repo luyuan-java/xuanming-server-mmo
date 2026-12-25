@@ -74,6 +74,10 @@
             <artifactId>game-discovery</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.game</groupId>
+            <artifactId>game-pbmysql</artifactId>
+        </dependency>
+        <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
         </dependency>

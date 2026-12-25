@@ -3,8 +3,11 @@ package com.game.scene.storage;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doAnswer;
@@ -14,11 +17,14 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.game.common.release.ReleaseTrack;
+import com.game.common.workshard.WorkShard;
 import com.game.player.store.PlayerStore;
 import com.game.player.store.PlayerStore.FinalSaveReceipt;
 import com.game.player.store.PlayerStore.FinalSaveStatus;
 import com.game.player.store.state.Facing;
 import com.game.player.store.state.PlayerState;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.world.PlayerRepository.FinalSaveRegistration;
 import com.game.scene.world.PlayerSave;
 import com.game.scene.world.Vec3;
@@ -55,8 +61,8 @@ class FinalSaveRecoveryTest {
     }
 
     private void accepts(long player, long epoch) {
-        when(store.dueFinalSaves(anyLong(),eq(16))).thenReturn(List.of(new PlayerStore.FinalSaveKey(player,epoch)));
-        when(store.registerFinalSave(any(), any(), eq(SOURCE), any()))
+        when(store.dueFinalSaves(anyInt(),anyLong(),eq(16))).thenReturn(List.of(new PlayerStore.FinalSaveKey(player,epoch)));
+        when(store.registerFinalSave(any(), any(), any(), eq(SOURCE), any()))
                 .thenReturn(receipt(FinalSaveStatus.ACCEPTED, player, epoch, SOURCE));
         when(store.completeFinalSave(eq(player), eq(epoch), any()))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED, player, epoch, SOURCE));
@@ -68,7 +74,7 @@ class FinalSaveRecoveryTest {
         List<FinalSaveRegistration> results = new ArrayList<>();
         List<FinalSaveReceipt> applied = new ArrayList<>();
         recovery.onApplied(applied::add);
-        recovery.submit(snapshot(7, 6), results::add);
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, results::add);
         assertThat(results).isEmpty();
         assertThat(recovery.unregisteredCount()).isEqualTo(1);
         assertThat(storage.size()).isEqualTo(1);
@@ -95,16 +101,16 @@ class FinalSaveRecoveryTest {
         assertThat(results).as("TX2 不把一个注册回调再执行第二次").hasSize(1);
         assertThat(applied).containsExactly(receipt(FinalSaveStatus.APPLIED, 7, 6, SOURCE));
         var order = inOrder(store);
-        order.verify(store).registerFinalSave(any(), any(), eq(SOURCE), any());
+        order.verify(store).registerFinalSave(any(), any(), any(), eq(SOURCE), any());
         order.verify(store).completeFinalSave(eq(7L), eq(6L), any());
     }
 
     @Test
     void 已APPLIED登记回执不再重复安排应用() {
-        when(store.registerFinalSave(any(), any(), eq(SOURCE), any()))
+        when(store.registerFinalSave(any(), any(), any(), eq(SOURCE), any()))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED, 7, 6, SOURCE));
         List<FinalSaveRegistration> results = new ArrayList<>();
-        recovery.submit(snapshot(7, 6), results::add);
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, results::add);
         storage.runOne();
         logic.runOne();
         assertThat(results).singleElement().isInstanceOfSatisfying(FinalSaveRegistration.Durable.class,
@@ -115,14 +121,14 @@ class FinalSaveRecoveryTest {
 
     @Test
     void 登记应答异常保留冻结快照_时间推进后仍以相同bytes来源与原epoch重投() {
-        when(store.registerFinalSave(any(), any(), eq(SOURCE), any()))
+        when(store.registerFinalSave(any(), any(), any(), eq(SOURCE), any()))
                 .thenThrow(new IllegalStateException("模拟提交后应答不可见"))
                 .thenReturn(receipt(FinalSaveStatus.ACCEPTED, 7, 6, SOURCE));
         when(store.completeFinalSave(eq(7L), eq(6L), any()))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED, 7, 6, SOURCE));
         List<FinalSaveRegistration> results = new ArrayList<>();
         PlayerSave frozen = snapshot(7, 6);
-        recovery.submit(frozen, results::add);
+        recovery.submit(frozen, SaveAudit.NONE, results::add);
         storage.runOne();
         assertThat(results).isEmpty();
         assertThat(recovery.unregisteredCount()).isEqualTo(1);
@@ -135,7 +141,7 @@ class FinalSaveRecoveryTest {
         assertThat(recovery.unregisteredCount()).isZero();
         ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
         ArgumentCaptor<com.game.player.store.PlayerRow> rows = ArgumentCaptor.forClass(com.game.player.store.PlayerRow.class);
-        verify(store, times(2)).registerFinalSave(rows.capture(), bytes.capture(), eq(SOURCE), any());
+        verify(store, times(2)).registerFinalSave(rows.capture(), bytes.capture(), any(), eq(SOURCE), any());
         assertThat(bytes.getAllValues().get(0)).containsExactly(frozen.state().toByteArray());
         assertThat(bytes.getAllValues().get(1)).containsExactly(bytes.getAllValues().get(0));
         assertThat(rows.getAllValues()).allSatisfy(row -> {
@@ -151,10 +157,10 @@ class FinalSaveRecoveryTest {
         FinalSaveRecovery subject = new FinalSaveRecovery(store, initiallyFull, logic, SOURCE, clock::get);
         accepts(7, 6);
         List<FinalSaveRegistration> results = new ArrayList<>();
-        subject.submit(snapshot(7, 6), results::add);
+        subject.submit(snapshot(7, 6), SaveAudit.NONE, results::add);
         assertThat(subject.unregisteredCount()).isEqualTo(1);
         assertThat(results).isEmpty();
-        verify(store, never()).registerFinalSave(any(), any(), any(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), any(), any());
         initiallyFull.reject = false;
         clock.addAndGet(60_000);
         subject.sweep();
@@ -162,7 +168,7 @@ class FinalSaveRecoveryTest {
         logic.drain();
         assertThat(results).singleElement().isInstanceOf(FinalSaveRegistration.Durable.class);
         assertThat(subject.unregisteredCount()).isZero();
-        verify(store, times(1)).registerFinalSave(any(), any(), eq(SOURCE), any());
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), eq(SOURCE), any());
     }
 
     @Test
@@ -170,15 +176,15 @@ class FinalSaveRecoveryTest {
         accepts(7, 6);
         List<FinalSaveRegistration> first = new ArrayList<>();
         List<FinalSaveRegistration> conflict = new ArrayList<>();
-        recovery.submit(snapshot(7, 6), first::add);
-        recovery.submit(new PlayerSave(7, 6, 99, 2, Vec3.ORIGIN), conflict::add);
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, first::add);
+        recovery.submit(new PlayerSave(7, 6, 99, 2, Vec3.ORIGIN), SaveAudit.NONE, conflict::add);
         logic.drain();
         assertThat(conflict).containsExactly(new FinalSaveRegistration.Conflict());
         assertThat(first).isEmpty();
         storage.drain();
         logic.drain();
         assertThat(first).singleElement().isInstanceOf(FinalSaveRegistration.Durable.class);
-        verify(store, times(1)).registerFinalSave(any(), any(), eq(SOURCE), any());
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), eq(SOURCE), any());
     }
 
     @Test
@@ -187,34 +193,34 @@ class FinalSaveRecoveryTest {
         List<FinalSaveRegistration> first = new ArrayList<>();
         List<FinalSaveRegistration> second = new ArrayList<>();
         PlayerSave frozen = snapshot(7, 6);
-        recovery.submit(frozen, first::add);
-        recovery.submit(frozen, second::add);
+        recovery.submit(frozen, SaveAudit.NONE, first::add);
+        recovery.submit(frozen, SaveAudit.NONE, second::add);
         assertThat(storage.size()).isEqualTo(1);
         storage.drain();
         logic.drain();
         assertThat(first).hasSize(1);
         assertThat(second).containsExactlyElementsOf(first);
-        verify(store, times(1)).registerFinalSave(any(), any(), eq(SOURCE), any());
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), eq(SOURCE), any());
     }
 
     @Test
     void 停机前没有接管凭据明确unclean_取消未跑任务但保留未登记计数() {
         List<FinalSaveRegistration> results = new ArrayList<>();
-        recovery.submit(snapshot(7, 6), results::add);
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, results::add);
         recovery.close();
         recovery.close();
         storage.drain();
         logic.drain();
         assertThat(results).containsExactly(new FinalSaveRegistration.Unconfirmed());
         assertThat(recovery.unregisteredCount()).isEqualTo(1);
-        verify(store, never()).registerFinalSave(any(), any(), any(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), any(), any());
         recovery.sweep();
         assertThat(storage.size()).isZero();
     }
 
     @Test
     void 新协调器只按持久待办原键完成_不能用新实例来源重新登记或改绑原epoch() {
-        when(store.dueFinalSaves(clock.get(), 16)).thenReturn(List.of(new PlayerStore.FinalSaveKey(7, 6)));
+        when(store.dueFinalSaves(anyInt(), eq(clock.get()), eq(16))).thenReturn(List.of(new PlayerStore.FinalSaveKey(7, 6)));
         when(store.completeFinalSave(eq(7L), eq(6L), any()))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED, 7, 6, ORIGINAL_SOURCE));
         recovery.sweep();
@@ -222,13 +228,13 @@ class FinalSaveRecoveryTest {
         assertThat(storage.size()).as("扫描在途时不会重复塞满原存储池").isEqualTo(1);
         storage.drain();
         verify(store, times(1)).completeFinalSave(eq(7L), eq(6L), any());
-        verify(store, never()).registerFinalSave(any(), any(), any(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), any(), any());
         assertThat(logic.size()).isZero();
     }
 
     @Test
     void 非瞬时应用失败保留SQL意图并延后_不删不改绑且之后仍能扫描完成() {
-        when(store.dueFinalSaves(anyLong(), eq(16))).thenReturn(List.of(new PlayerStore.FinalSaveKey(7, 6)));
+        when(store.dueFinalSaves(anyInt(), anyLong(), eq(16))).thenReturn(List.of(new PlayerStore.FinalSaveKey(7, 6)));
         when(store.completeFinalSave(eq(7L), eq(6L), any()))
                 .thenThrow(new IllegalStateException("模拟不可立即修复的SQL状态"))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED, 7, 6, ORIGINAL_SOURCE));
@@ -242,14 +248,14 @@ class FinalSaveRecoveryTest {
         recovery.sweep();
         storage.drain();
         verify(store, times(2)).completeFinalSave(eq(7L), eq(6L), any());
-        verify(store, never()).registerFinalSave(any(), any(), any(), any());
+        verify(store, never()).registerFinalSave(any(), any(), any(), any(), any());
     }
 
     @Test
     void 已登记后停止只取消本地应用任务_不会撤销接管凭据或报未登记() {
         accepts(7, 6);
         List<FinalSaveRegistration> results = new ArrayList<>();
-        recovery.submit(snapshot(7, 6), results::add);
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, results::add);
         storage.runOne();
         assertThat(recovery.unregisteredCount()).isZero();
         recovery.close();
@@ -258,17 +264,17 @@ class FinalSaveRecoveryTest {
         assertThat(results).singleElement().isInstanceOfSatisfying(FinalSaveRegistration.Durable.class,
                 durable -> assertThat(durable.applied()).isFalse());
         verify(store, never()).completeFinalSave(anyLong(), anyLong(), any());
-        verify(store, times(1)).registerFinalSave(any(), any(), eq(SOURCE), any());
+        verify(store, times(1)).registerFinalSave(any(), any(), any(), eq(SOURCE), any());
     }
 
     @Test
     void 失去归属或内容冲突是明确终结_不能重绑新epoch也不再提交应用() {
-        when(store.registerFinalSave(any(), any(), eq(SOURCE), any()))
+        when(store.registerFinalSave(any(), any(), any(), eq(SOURCE), any()))
                 .thenReturn(receipt(FinalSaveStatus.FENCED, 7, 6, SOURCE))
                 .thenReturn(receipt(FinalSaveStatus.CONFLICT, 8, 6, SOURCE));
         List<FinalSaveRegistration> results = new ArrayList<>();
-        recovery.submit(snapshot(7, 6), results::add);
-        recovery.submit(snapshot(8, 6), results::add);
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, results::add);
+        recovery.submit(snapshot(8, 6), SaveAudit.NONE, results::add);
         storage.drain();
         logic.drain();
         assertThat(results).containsExactly(new FinalSaveRegistration.Fenced(), new FinalSaveRegistration.Conflict());
@@ -277,7 +283,7 @@ class FinalSaveRecoveryTest {
         clock.addAndGet(60_000);
         recovery.sweep();
         storage.drain();
-        verify(store, times(2)).registerFinalSave(any(), any(), eq(SOURCE), any());
+        verify(store, times(2)).registerFinalSave(any(), any(), any(), eq(SOURCE), any());
     }
 
     @Test
@@ -297,11 +303,10 @@ class FinalSaveRecoveryTest {
     }
 
     @Test
-    void 单轮扫描多个大payload键最多排一个应用_剩余键下轮继续不挤占多份blob内存() {
+    void 扫到多个大payload键逐个应用_同时最多一个在途不挤占多份blob内存() {
         var first = new PlayerStore.FinalSaveKey(7, 6);
         var second = new PlayerStore.FinalSaveKey(8, 6);
-        when(store.dueFinalSaves(anyLong(), eq(16)))
-                .thenReturn(List.of(first, second)).thenReturn(List.of(second));
+        when(store.dueFinalSaves(anyInt(), anyLong(), eq(16))).thenReturn(List.of(first, second));
         when(store.completeFinalSave(eq(7L), eq(6L), any()))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED, 7, 6, ORIGINAL_SOURCE));
         when(store.completeFinalSave(eq(8L), eq(6L), any()))
@@ -312,9 +317,59 @@ class FinalSaveRecoveryTest {
         storage.runOne();
         verify(store).completeFinalSave(eq(7L), eq(6L), any());
         verify(store, never()).completeFinalSave(eq(8L), eq(6L), any());
+        assertThat(storage.size()).as("应用完一个就排下一个，不等下一轮扫描").isEqualTo(1);
         recovery.sweep();
-        storage.drain();
+        assertThat(storage.size()).isEqualTo(2);
+        storage.runOne();
         verify(store).completeFinalSave(eq(8L), eq(6L), any());
+        verify(store, times(1)).dueFinalSaves(anyInt(), anyLong(), anyInt());
+    }
+
+    @Test
+    void 每轮看一片_一圈看遍全部片_本节点还有没到账的再加看它那一片() {
+        for (int round = 0; round < WorkShard.SHARDS; round++) {
+            recovery.sweep();
+            storage.drain();
+        }
+        ArgumentCaptor<Integer> scanned = ArgumentCaptor.forClass(Integer.class);
+        ArgumentCaptor<Integer> cleaned = ArgumentCaptor.forClass(Integer.class);
+        verify(store, times(WorkShard.SHARDS)).dueFinalSaves(scanned.capture(), anyLong(), eq(16));
+        verify(store, times(WorkShard.SHARDS)).cleanRetiredFinalSaves(cleaned.capture(), eq(clock.get()), eq(16), any());
+        assertThat(scanned.getAllValues()).containsExactlyInAnyOrderElementsOf(
+                java.util.stream.IntStream.range(0, WorkShard.SHARDS).boxed().toList());
+        assertThat(cleaned.getAllValues()).isEqualTo(scanned.getAllValues());
+
+        when(store.registerFinalSave(any(), any(), any(), eq(SOURCE), any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED, 7, 6, SOURCE));
+        when(store.probeFinalSave(eq(7L), eq(6L), any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED, 7, 6, SOURCE));
+        recovery.submit(snapshot(7, 6), SaveAudit.NONE, ignored -> { });
+        storage.drain();
+        clearInvocations(store);
+        for (int round = 0; round < 2; round++) {
+            recovery.sweep();
+            storage.drain();
+        }
+        // 两轮里轮转至多碰到这一片一次，所以看到两次就是专门去看的
+        verify(store, atLeast(2)).dueFinalSaves(eq(WorkShard.shardOf(7)), anyLong(), eq(16));
+    }
+
+    @Test
+    void 金丝雀区的节点只应用本节点登记的_不替别人接手也不清过期收据() {
+        var canary = new FinalSaveRecovery(store, storage, logic, SOURCE, clock::get, ReleaseTrack.CANARY);
+        accepts(7, 6);
+        when(store.dueFinalSaves(anyInt(), anyLong(), eq(16))).thenReturn(List.of(
+                new PlayerStore.FinalSaveKey(8, 2), new PlayerStore.FinalSaveKey(7, 6)));
+        canary.sweep();
+        storage.drain();
+        verify(store, never()).dueFinalSaves(anyInt(), anyLong(), anyInt());
+
+        canary.submit(snapshot(7, 6), SaveAudit.NONE, ignored -> { });
+        storage.drain();
+        canary.sweep();
+        storage.drain();
+        verify(store).completeFinalSave(eq(7L), eq(6L), any());
+        verify(store, never()).completeFinalSave(eq(8L), anyLong(), any());
+        assertThat(canary.awaitingAppliedCount()).isZero();
+        verify(store, never()).cleanRetiredFinalSaves(anyInt(), anyLong(), anyInt(), any());
     }
 
     @Test
@@ -327,8 +382,8 @@ class FinalSaveRecoveryTest {
                 throw new RejectedExecutionException("确定性拒绝逻辑投递");
             };
             var subject=new FinalSaveRecovery(store,storage,rejecting,SOURCE,clock::get);reference.set(subject);
-            when(store.registerFinalSave(any(),any(),eq(SOURCE),any())).thenReturn(receipt(status,7,6,SOURCE));
-            subject.submit(snapshot(7,6),ignored->{throw new AssertionError("拒绝后不能执行回调");});
+            when(store.registerFinalSave(any(),any(), any(), eq(SOURCE), any())).thenReturn(receipt(status,7,6,SOURCE));
+            subject.submit(snapshot(7,6), SaveAudit.NONE, ignored->{throw new AssertionError("拒绝后不能执行回调");});
             storage.runOne();
             assertThat(subject.unregisteredCount()).as("SQL接管/围栏结局不因投递失败撤销").isZero();
             assertThat(subject.awaitRegistered(0)).isZero();
@@ -342,9 +397,9 @@ class FinalSaveRecoveryTest {
 
     @Test
     void 结果已接入逻辑队列但未执行也不能计为送达_执行后才回零() throws Exception {
-        when(store.registerFinalSave(any(),any(),eq(SOURCE),any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED,7,6,SOURCE));
+        when(store.registerFinalSave(any(),any(), any(), eq(SOURCE), any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED,7,6,SOURCE));
         List<FinalSaveRegistration> results=new ArrayList<>();
-        recovery.submit(snapshot(7,6),results::add);storage.runOne();
+        recovery.submit(snapshot(7,6), SaveAudit.NONE, results::add);storage.runOne();
         assertThat(recovery.unregisteredCount()).isZero();
         assertThat(recovery.awaitRegistered(0)).isZero();
         assertThat(recovery.undeliveredResultCount()).isEqualTo(1);
@@ -356,8 +411,8 @@ class FinalSaveRecoveryTest {
 
     @Test
     void 结果回调异常保留独立失败计数_不能撤销SQL凭据或伪称已送达() {
-        when(store.registerFinalSave(any(),any(),eq(SOURCE),any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED,7,6,SOURCE));
-        recovery.submit(snapshot(7,6),ignored->{throw new IllegalStateException("模拟逻辑结局处理失败");});
+        when(store.registerFinalSave(any(),any(), any(), eq(SOURCE), any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED,7,6,SOURCE));
+        recovery.submit(snapshot(7,6), SaveAudit.NONE, ignored->{throw new IllegalStateException("模拟逻辑结局处理失败");});
         storage.runOne();logic.runOne();
         assertThat(recovery.unregisteredCount()).isZero();
         assertThat(recovery.awaitingAppliedCount()).isEqualTo(1);
@@ -369,11 +424,11 @@ class FinalSaveRecoveryTest {
     void TX1应答丢失后TX2失败已经持久退避_本地短退避认回ACCEPTED不能提前再应用() {
         var key=new PlayerStore.FinalSaveKey(7,6);
         AtomicLong dueAt=new AtomicLong(clock.get());
-        when(store.registerFinalSave(any(),any(),eq(SOURCE),any()))
+        when(store.registerFinalSave(any(),any(), any(), eq(SOURCE), any()))
                 .thenThrow(new IllegalStateException("TX1已提交但应答丢失"))
                 .thenReturn(receipt(FinalSaveStatus.ACCEPTED,7,6,SOURCE));
-        when(store.dueFinalSaves(anyLong(),eq(16))).thenAnswer(call->
-                call.<Long>getArgument(0)>=dueAt.get()?List.of(key):List.of());
+        when(store.dueFinalSaves(anyInt(),anyLong(),eq(16))).thenAnswer(call->
+                call.<Long>getArgument(1)>=dueAt.get()?List.of(key):List.of());
         when(store.completeFinalSave(eq(7L),eq(6L),any()))
                 .thenThrow(new IllegalStateException("TX2锁等待失败"))
                 .thenReturn(receipt(FinalSaveStatus.APPLIED,7,6,SOURCE));
@@ -381,14 +436,14 @@ class FinalSaveRecoveryTest {
                 .when(store).postponeFinalSave(eq(7L),eq(6L),anyLong(),eq("sql_unconfirmed"),any());
         when(store.probeFinalSave(eq(7L),eq(6L),any())).thenReturn(receipt(FinalSaveStatus.ACCEPTED,7,6,SOURCE));
         List<FinalSaveRegistration> results=new ArrayList<>();
-        recovery.submit(snapshot(7,6),results::add);storage.runOne();
+        recovery.submit(snapshot(7,6), SaveAudit.NONE, results::add);storage.runOne();
         assertThat(recovery.unregisteredCount()).isEqualTo(1);
         recovery.sweep();storage.drain();
         verify(store,times(1)).completeFinalSave(eq(7L),eq(6L),any());
         assertThat(dueAt.get()).isBetween(clock.get()+5_000,clock.get()+5_999);
         clock.addAndGet(250); // 已超过200..239ms登记重试，但仍早于SQL的5..6s退避。
         recovery.sweep();storage.drain();logic.drain();
-        verify(store,times(2)).registerFinalSave(any(),any(),eq(SOURCE),any());
+        verify(store,times(2)).registerFinalSave(any(),any(), any(), eq(SOURCE), any());
         verify(store,times(1)).completeFinalSave(eq(7L),eq(6L),any());
         assertThat(results).singleElement().isInstanceOfSatisfying(FinalSaveRegistration.Durable.class,
                 result->assertThat(result.applied()).isFalse());
@@ -401,7 +456,7 @@ class FinalSaveRecoveryTest {
     }
 
     @Test void maintenanceCannotCloseAfterTx1BeforeAppliedOwnerRelease()throws Exception{
-        accepts(7,6);List<FinalSaveRegistration> received=new ArrayList<>();recovery.submit(snapshot(7,6),received::add);
+        accepts(7,6);List<FinalSaveRegistration> received=new ArrayList<>();recovery.submit(snapshot(7,6), SaveAudit.NONE, received::add);
         storage.drain();logic.drain();assertThat(recovery.awaitRegistered(0)).isZero();assertThat(recovery.awaitApplied(0)).isPositive();assertThat(recovery.stopIfApplied()).isFalse();
         recovery.sweep();storage.drain();logic.drain();assertThat(recovery.awaitApplied(0)).isZero();assertThat(recovery.stopIfApplied()).isTrue();
     }

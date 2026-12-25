@@ -3,16 +3,18 @@ package com.game.battle.engine;
 import static com.game.proto.eBattleActionType.*;
 import static com.game.proto.eBattleEventType.*;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 
 import com.game.proto.*;
 import com.game.table.ConfigTables;
 import com.game.table.SkillTable;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class ConfiguredBattleCatalogTest {
     private static final ConfigTables TABLES = ConfigTables.load(Path.of("../config-data/tables"));
-    private static final TableBattleData DATA = new TableBattleData(TABLES);
+    private static final TableBattleData DATA = new TableBattleData(TABLES, TestTables.rewardConfig());
     private static final long SELF = 101, ALLY = 102, ENEMY = 201;
 
     private static CreateBattleRequest.Builder request() {
@@ -41,14 +43,18 @@ class ConfiguredBattleCatalogTest {
         var skill = DATA.skill(id).orElseThrow();
         long actor = pet ? pet(engine,SELF) : SELF;
         long target = skill.getTargetTeam() == 3 ? actor : skill.getTargetTeam() == 1 ? pet(engine,ENEMY) : ALLY;
-        for (var unit : engine.buildStateSnapshot().getActorsList()) {
-            long owner = unit.getOwnerPlayerId() == 0 ? unit.getActorId() : unit.getOwnerPlayerId();
-            engine.submitOwnedAction(owner,unit.getActorId(),TestBattles.action(BATTLE_ACTION_DEFEND));
-        }
+        defendAll(engine);
         var action = TestBattles.action(BATTLE_ACTION_SKILL,target,id);
         assertThat(engine.validateOwnedAction(SELF,actor,action)).as("技能 %s，主体 %s",id,actor).isEqualTo(ActionChecks.SUCCESS);
         engine.submitOwnedAction(SELF,actor,action);
         return engine.resolveCurrentRound();
+    }
+
+    private static void defendAll(TurnBattleEngine engine) {
+        for (var unit : engine.buildStateSnapshot().getActorsList()) {
+            long owner = unit.getOwnerPlayerId() == 0 ? unit.getActorId() : unit.getOwnerPlayerId();
+            engine.submitOwnedAction(owner,unit.getActorId(),TestBattles.action(BATTLE_ACTION_DEFEND));
+        }
     }
 
     @Test void 宝宝群攻按两目标上限保留主目标且相同种子可回放() {
@@ -62,6 +68,110 @@ class ConfiguredBattleCatalogTest {
         var hits = result.getEventsList().stream().filter(e -> e.getEventType() == BATTLE_EVENT_DAMAGE && e.getSourceId() == source
                 && e.getSkillTableId() == 10002).map(BattleEventItem::getTargetId).toList();
         assertThat(hits).hasSize(2).doesNotHaveDuplicates().contains(selected);
+    }
+
+    /** 点中的目标在出手前被队友打倒：技能换人照常放出；付气血的技能不换人，也不付代价。 */
+    @Test void 目标先倒下时换人施放_付气血的技能作废且不付代价() {
+        for (int skill : new int[]{10002, 11013}) {
+            var request = request();
+            learn(request,skill,true);
+            request.getPlayersBuilder(1).getBaseAttributesBuilder().setSpeed(300);
+            request.getPlayersBuilder(2).getBaseAttributesBuilder().setHealth(1);
+            var engine = TestBattles.start(request,DATA);
+            long source = pet(engine,SELF);
+            defendAll(engine);
+            engine.submitOwnedAction(ALLY,ALLY,TestBattles.action(BATTLE_ACTION_ATTACK,ENEMY));
+            var action = TestBattles.action(BATTLE_ACTION_SKILL,ENEMY,skill);
+            assertThat(engine.validateOwnedAction(SELF,source,action)).as("技能 %s",skill).isEqualTo(ActionChecks.SUCCESS);
+            engine.submitOwnedAction(SELF,source,action);
+            var result = engine.resolveCurrentRound();
+            assertThat(TestBattles.stateActor(result.getState(),ENEMY).getIsDead()).isTrue();
+            assertThat(result.getEventsList()).as("技能 %s",skill)
+                    .filteredOn(e -> e.getEventType() == BATTLE_EVENT_SKILL && e.getSourceId() == source).hasSize(skill == 10002 ? 1 : 0);
+            assertThat(TestBattles.stateActor(result.getState(),source).getAttributes().getHealth()).isEqualTo(5000);
+        }
+    }
+
+    /** C++ SavedCommandHealsTheMostInjuredAllyAndNeverRetargetsHealthCostSkill。 */
+    @Test void 自动指令每回合治疗最重伤的队友_付气血的技能不替玩家换目标也不带到下一局() {
+        var request = request();
+        request.getPlayersBuilder(0).getPetsBuilder(0).getBaseAttributesBuilder().setHealth(1000);
+        request.getPlayersBuilder(2).getBaseAttributesBuilder().setHealth(1);
+        learn(request,10010,false);
+        learn(request,11013,true);
+        var engine = TestBattles.start(request,DATA);
+        long pet = pet(engine,SELF);
+        defendAll(engine);
+        engine.submitOwnedAction(ALLY,ALLY,TestBattles.action(BATTLE_ACTION_ATTACK,ENEMY));
+        engine.submitOwnedAction(SELF,SELF,TestBattles.action(BATTLE_ACTION_SKILL,ALLY,10010)); // 手动点的是半血的队友，宝宝只剩一成血
+        engine.submitOwnedAction(SELF,pet,TestBattles.action(BATTLE_ACTION_SKILL,ENEMY,11013));
+        assertThat(engine.setActorAuto(SELF,true)).isEqualTo(ActionChecks.SUCCESS);
+        engine.saveAutoCommands(SELF,List.of());
+        assertThat(TestBattles.stateActor(engine.resolveCurrentRound().getState(),ENEMY).getIsDead()).isTrue();
+
+        var saved = engine.autoCommands(SELF);
+        assertThat(saved).as("角色与宝宝各存一条").hasSize(2);
+        assertThat(saved.get(1).getActorType()).isEqualTo(eBattleActorType.BATTLE_ACTOR_TYPE_PET);
+        assertThat(saved.get(1).getPetId()).isEqualTo(SELF+1000);
+
+        engine.submitOwnedAction(ALLY,ALLY,TestBattles.action(BATTLE_ACTION_DEFEND));
+        engine.submitOwnedAction(ENEMY+1,ENEMY+1,TestBattles.action(BATTLE_ACTION_DEFEND));
+        var second = engine.resolveCurrentRound();
+        var heal = actOf(second,SELF);
+        assertThat(heal.getSkillTableId()).isEqualTo(10010);
+        assertThat(heal.getTargetId()).isEqualTo(pet);
+        assertThat(actOf(second,pet).getEventType()).as("舍命破灵的目标倒了：不替玩家另挑一个人付出气血").isEqualTo(BATTLE_EVENT_ATTACK);
+
+        var next = TestBattles.start(request,DATA);
+        assertThat(next.setActorAuto(SELF,true)).isEqualTo(ActionChecks.SUCCESS);
+        next.saveAutoCommands(SELF,saved);
+        assertThat(next.autoCommands(SELF)).singleElement()
+                .satisfies(command -> assertThat(command.getAction().getSkillTableId()).isEqualTo(10010));
+    }
+
+    /** C++ FallenCharacterCanStillToggleAutoForLivingPet。 */
+    @Test void 角色倒下后宝宝还在场_仍能替它开关自动() {
+        var request = request();
+        request.getPlayersBuilder(0).getBaseAttributesBuilder().setHealth(1);
+        request.getPlayersBuilder(2).getBaseAttributesBuilder().setSpeed(900);
+        learn(request,10002,true);
+        var engine = TestBattles.start(request,DATA);
+        long pet = pet(engine,SELF);
+        defendAll(engine);
+        engine.submitOwnedAction(ENEMY,ENEMY,TestBattles.action(BATTLE_ACTION_ATTACK,SELF));
+        var state = engine.resolveCurrentRound().getState();
+        assertThat(TestBattles.stateActor(state,SELF).getIsDead()).isTrue();
+        assertThat(TestBattles.stateActor(state,pet).getIsDead()).isFalse();
+        for (boolean enabled : new boolean[]{true, false}) {
+            assertThat(engine.setActorAuto(SELF,enabled)).isEqualTo(ActionChecks.SUCCESS);
+            assertThat(TestBattles.stateActor(engine.buildStateSnapshot(),pet).getIsAuto()).isEqualTo(enabled);
+        }
+    }
+
+    private static BattleEventItem actOf(TurnResultS2C result, long source) {
+        return result.getEventsList().stream()
+                .filter(e -> e.getSourceId() == source && (e.getEventType() == BATTLE_EVENT_SKILL || e.getEventType() == BATTLE_EVENT_ATTACK))
+                .findFirst().orElseThrow();
+    }
+
+    /** 30 级、600 法攻：按攻击折算也是 2×30 + 25%×600 = 210，两种毒只差要不要乘对人系数。 */
+    @Test void 按攻击折算的毒在对人战乘对人系数_固定数值的毒不乘() {
+        for (boolean attackBased : new boolean[]{true, false}) {
+            var request = request();
+            learn(request,10019,false);
+            var engine = TestBattles.start(request,withBuffPatch((id, b) -> {
+                if (id != 100190) return b;
+                var poison = b.toBuilder().setApplicationChance(1);
+                return (attackBased ? poison : poison.setValueBasis(0).setRatio(0).setPerLevel(0).setFlatValue(210)).build();
+            }));
+            defendAll(engine);
+            engine.submitOwnedAction(SELF,SELF,TestBattles.action(BATTLE_ACTION_SKILL,ENEMY,10019));
+            engine.resolveCurrentRound();
+            var poison = TestBattles.stateActor(engine.buildStateSnapshot(),ENEMY).getBuffsList().stream()
+                    .filter(b -> b.getBuffTableId() == 100190).findFirst().orElseThrow();
+            assertThat((double) poison.getSnapshotValue()).as("按攻击折算 %s",attackBased)
+                    .isCloseTo(attackBased ? 210 * BattleConstants.PVP_DAMAGE_SCALE : 210, within(1.0));
+        }
     }
 
     @Test void 复苏印在全场伤害后复活同一单位并且只消耗死者的印() {
@@ -134,8 +244,9 @@ class ConfiguredBattleCatalogTest {
                     if (event.isPresent()) amounts[run] = event.get().getValue();
                 }
             }
-            // 等级30的 A10 = 20×30。A19 快照 = 2×30+0.25×600，目标先防御，伤害向上取整。
-            assertThat(amounts).containsExactly(skill == 10010 ? 600L : 105L,skill == 10010 ? 660L : 116L);
+            // 等级30的 A10 = 20×30，宝宝在对人战放按 pet_pvp_value_pct 300% 算。A19 快照 = (2×30+0.25×600)×0.25（按攻击折算的
+            // 持续伤害也乘对人战系数），存快照时舍去小数（52.5 → 52、57.75 → 57），目标先防御，伤害向上取整。
+            assertThat(amounts).containsExactly(skill == 10010 ? 1800L : 26L,skill == 10010 ? 1980L : 29L);
         }
     }
 
@@ -246,6 +357,7 @@ class ConfiguredBattleCatalogTest {
             @Override public java.util.Optional<com.game.table.BuffTable> buff(int id) {
                 return DATA.buff(id).map(b -> patch.apply(id, b));
             }
+            @Override public java.util.Optional<com.game.proto.BattleRewardProfile> battleReward(int id) { return DATA.battleReward(id); }
             @Override public java.util.Optional<com.game.table.DungeonTable> dungeon(int id) { return DATA.dungeon(id); }
             @Override public java.util.Optional<com.game.table.MonsterTable> monster(int id) { return DATA.monster(id); }
             @Override public java.util.Optional<com.game.table.SkillTable> skill(int id) { return DATA.skill(id); }
@@ -257,6 +369,7 @@ class ConfiguredBattleCatalogTest {
             @Override public long cooldownDurationMs(int id) { return DATA.cooldownDurationMs(id); }
             @Override public double skillDamage(int id, double lvl) { return DATA.skillDamage(id, lvl); }
             @Override public double buffHealthRegeneration(int id, double lvl, double lost) { return DATA.buffHealthRegeneration(id, lvl, lost); }
+            @Override public double buffBonusDamage(int id) { return DATA.buffBonusDamage(id); }
         };
     }
 
@@ -327,7 +440,7 @@ class ConfiguredBattleCatalogTest {
             case 131011, 100380 -> b.toBuilder().setApplicationChance(1.0).build();
             default -> b;
         });
-        var req = request().setSeed(1L);
+        var req = request().setSeed(2L); // 对人战行动控制命中率最高 68%（85% × 0.8），取一个截灵落地的种子
         learn(req, 13101, false); // E05 截灵追击
         learn(req, 14101, false); // E07 连击破绽
         learn(req, 14102, false); // E08 净心护阵
@@ -520,6 +633,7 @@ class ConfiguredBattleCatalogTest {
             @Override public java.util.Optional<com.game.table.BuffTable> buff(int id) {
                 return id == immuneBuffId ? java.util.Optional.of(immuneRow) : DATA.buff(id);
             }
+            @Override public java.util.Optional<com.game.proto.BattleRewardProfile> battleReward(int id) { return DATA.battleReward(id); }
             @Override public java.util.Optional<com.game.table.DungeonTable> dungeon(int id) { return DATA.dungeon(id); }
             @Override public java.util.Optional<com.game.table.MonsterTable> monster(int id) { return DATA.monster(id); }
             @Override public java.util.Optional<com.game.table.SkillTable> skill(int id) { return DATA.skill(id); }
@@ -531,6 +645,7 @@ class ConfiguredBattleCatalogTest {
             @Override public long cooldownDurationMs(int id) { return DATA.cooldownDurationMs(id); }
             @Override public double skillDamage(int id, double lvl) { return DATA.skillDamage(id, lvl); }
             @Override public double buffHealthRegeneration(int id, double lvl, double lost) { return DATA.buffHealthRegeneration(id, lvl, lost); }
+            @Override public double buffBonusDamage(int id) { return DATA.buffBonusDamage(id); }
         };
         var pvp = request();
         learn(pvp, 10041, false);

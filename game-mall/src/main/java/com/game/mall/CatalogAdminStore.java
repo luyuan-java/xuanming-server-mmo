@@ -10,6 +10,7 @@ import java.time.Clock;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.context.annotation.DependsOn;
@@ -88,8 +89,7 @@ public class CatalogAdminStore {
             lockRevision(input.skuId(), input.expectedRevision());
             var current = read(input.skuId());
             try {
-                validate(new CatalogAdminApi.Terms(current.productId(), current.skuCode(), current.priceMinor(), current.currency(),
-                    current.published(), current.itemConfigId(), current.countPerUnit(), current.title()));
+                validate(current.terms());
             } catch (MallException invalid) {
                 throw new MallException(409, "SKU条款或发物映射异常，请先修复目录条款");
             }
@@ -105,7 +105,7 @@ public class CatalogAdminStore {
         });
     }
 
-    private CatalogAdminApi.Sku command(String actor, String requestId, String kind, Object input, long skuId,
+    private CatalogAdminApi.Sku command(String actor, String requestId, String kind, AdminApproval.Command input, long skuId,
         Supplier<CatalogAdminApi.Sku> mutation) {
         if (actor == null || !actor.matches("[a-z][a-z0-9-]{2,63}") || requestId == null
             || !requestId.matches("[A-Za-z0-9_-]{8,128}")) {
@@ -115,12 +115,15 @@ public class CatalogAdminStore {
         byte[] actorKey = actor.getBytes(StandardCharsets.US_ASCII);
         byte[] requestKey = requestId.getBytes(StandardCharsets.US_ASCII);
         String pending = "pending:" + UUID.randomUUID();
+        AdminApproval approval = input.approval();
         try {
             return Objects.requireNonNull(tx.execute(status -> {
-                // 同主键ODKU先串行化；失败事务不会留下独立的半完成请求行。
-                jdbc.update("INSERT INTO commerce_admin_command(actor,request_id,command_type,request_digest,result_json,created_ms)"
-                    + " VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE request_id=request_id",
-                    actorKey, requestKey, kind, digest, pending, clock.millis());
+                // 同主键ODKU先串行化；失败事务不会留下独立的半完成请求行。发起人、批准人随命令行落库（控制器已核过批准记录）。
+                jdbc.update("INSERT INTO commerce_admin_command(actor,request_id,command_type,request_digest,result_json,created_ms,proposer,approver)"
+                    + " VALUES(?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE request_id=request_id",
+                    actorKey, requestKey, kind, digest, pending, clock.millis(),
+                    approval == null ? null : approval.proposer().getBytes(StandardCharsets.US_ASCII),
+                    approval == null ? null : approval.approver().getBytes(StandardCharsets.US_ASCII));
                 var rows = jdbc.queryForList("SELECT command_type,request_digest,result_json FROM commerce_admin_command"
                     + " WHERE actor=? AND request_id=? FOR UPDATE", actorKey, requestKey);
                 if (rows.size() != 1) { throw new MallException(503, "管理请求原件缺失"); }
@@ -163,29 +166,46 @@ public class CatalogAdminStore {
     }
 
     private List<CatalogAdminApi.Sku> query(String clause, Object... parameters) {
-        return jdbc.query("SELECT s.*,g.item_config_id,g.count_per_unit,g.title FROM pms_sku_stock s "
+        return jdbc.query("SELECT s.*,g.item_config_id,g.count_per_unit,g.title,g.currency_type,g.currency_amount FROM pms_sku_stock s "
             + "LEFT JOIN commerce_sku_grant g ON g.sku_id=s.id " + clause,
             (row, index) -> new CatalogAdminApi.Sku(row.getLong("id"), row.getLong("catalog_revision"),
                 row.getLong("product_id"), row.getString("sku_code"), row.getLong("price_minor"), row.getString("currency"),
                 row.getInt("stock"), row.getInt("lock_stock"), row.getInt("published") == 1,
-                row.getInt("item_config_id"), row.getInt("count_per_unit"), row.getString("title")), parameters);
+                row.getInt("item_config_id"), row.getInt("count_per_unit"), row.getString("title"),
+                row.getInt("currency_type"), row.getLong("currency_amount")), parameters);
     }
 
     private void writeGrant(long id, CatalogAdminApi.Terms terms) {
-        jdbc.update("INSERT INTO commerce_sku_grant(sku_id,item_config_id,count_per_unit,title) VALUES(?,?,?,?) "
-            + "ON DUPLICATE KEY UPDATE item_config_id=VALUES(item_config_id),count_per_unit=VALUES(count_per_unit),title=VALUES(title)",
-            id, terms.itemConfigId(), terms.countPerUnit(), terms.title());
+        jdbc.update("INSERT INTO commerce_sku_grant(sku_id,item_config_id,count_per_unit,currency_type,currency_amount,title) VALUES(?,?,?,?,?,?) "
+            + "ON DUPLICATE KEY UPDATE item_config_id=VALUES(item_config_id),count_per_unit=VALUES(count_per_unit),"
+            + "currency_type=VALUES(currency_type),currency_amount=VALUES(currency_amount),title=VALUES(title)",
+            id, terms.itemConfigId(), terms.countPerUnit(), terms.currencyType(), terms.currencyAmount(), terms.title());
     }
 
     private static void validate(CatalogAdminApi.Terms terms) {
         if (terms == null || terms.productId() <= 0 || terms.skuCode() == null
             || !terms.skuCode().matches("[A-Za-z0-9_.-]{1,64}") || terms.priceMinor() < 1
             || terms.priceMinor() > MallOrderStore.MAX_AMOUNT_MINOR || terms.currency() == null
-            || !terms.currency().matches("[A-Z][A-Z0-9_]{2,15}") || terms.itemConfigId() < 1
-            || terms.countPerUnit() < 1 || terms.countPerUnit() > 4096 || terms.title() == null
-            || terms.title().isBlank() || terms.title().length() > 128) {
+            || !terms.currency().matches("[A-Z][A-Z0-9_]{2,15}") || !(itemGrant(terms) || currencyGrant(terms))
+            || terms.title() == null || terms.title().isBlank() || terms.title().length() > 128) {
             throw new MallException(400, "SKU条款非法");
         }
+    }
+
+    /** 物品发放：每份 1..4096 件，货币字段为 0。与 commerce_sku_grant 的 CHECK 同一口径。 */
+    private static boolean itemGrant(CatalogAdminApi.Terms terms) {
+        return terms.itemConfigId() >= 1 && terms.countPerUnit() >= 1 && terms.countPerUnit() <= 4096
+            && terms.currencyType() == 0 && terms.currencyAmount() == 0;
+    }
+
+    /** 已知游戏货币种类（proto/common/base/currency_type.proto）：0=银两，1=灵石，2=绑定灵石。 */
+    static final Set<Integer> ALLOWED_CURRENCY_TYPES = Set.of(0, 1, 2);
+
+    /** 货币发放（充值包）：每份 1..MAX_CURRENCY_GRANT，物品字段为 0；货币种类只允许已知游戏币种。 */
+    private static boolean currencyGrant(CatalogAdminApi.Terms terms) {
+        return terms.itemConfigId() == 0 && terms.countPerUnit() == 0
+            && ALLOWED_CURRENCY_TYPES.contains(terms.currencyType())
+            && terms.currencyAmount() >= 1 && terms.currencyAmount() <= DeliveryStore.MAX_CURRENCY_GRANT;
     }
 
     private String digest(String kind, Object input) {
@@ -219,8 +239,7 @@ public class CatalogAdminStore {
             throw new MallException(503, "管理请求响应缺少合法SKU");
         }
         try {
-            validate(new CatalogAdminApi.Terms(result.productId(), result.skuCode(), result.priceMinor(), result.currency(),
-                result.published(), result.itemConfigId(), result.countPerUnit(), result.title()));
+            validate(result.terms());
         } catch (MallException invalid) {
             throw new MallException(503, "管理请求响应条款非法");
         }

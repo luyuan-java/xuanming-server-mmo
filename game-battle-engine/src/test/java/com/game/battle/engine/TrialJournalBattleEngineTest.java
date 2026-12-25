@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Test;
 class TrialJournalBattleEngineTest {
 
     private static final ConfigTables CONFIG = ConfigTables.load(Path.of("../config-data/tables"));
-    private static final BattleData DATA = new TableBattleData(CONFIG);
+    private static final BattleData DATA = new TableBattleData(CONFIG, TestTables.rewardConfig());
 
     private static BattlePlayerSnapshot strongPlayer(long id, String name, int team, int petTableId) {
         return BattlePlayerSnapshot.newBuilder()

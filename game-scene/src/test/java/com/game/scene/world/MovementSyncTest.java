@@ -24,6 +24,7 @@ import com.game.proto.SceneInfoRequest;
 import com.game.proto.TeleportRequestC2S;
 import com.game.proto.TeleportRequestC2SResponse;
 import com.game.proto.TeleportS2C;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakePlayerRepository;
@@ -642,25 +643,14 @@ class MovementSyncTest extends MovementFixture {
         FakePlayerRepository inner = repo;
         PlayerRepository wrapped = new PlayerRepository() {
             @Override
-            public void load(long playerId, Consumer<LoadResult> onLoaded) {
-                inner.load(playerId, onLoaded);
-            }
-
-            @Override
             public void load(long playerId,long expectedEpoch,Consumer<LoadResult> onLoaded) {
                 inner.load(playerId,expectedEpoch,onLoaded);
             }
 
             @Override
-            public void saveFinal(PlayerSave save,Consumer<FinalSaveRegistration> onRegistration) {
+            public void saveFinal(PlayerSave save, SaveAudit audit, Consumer<FinalSaveRegistration> onRegistration) {
                 onSave.accept(save);
-                inner.saveFinal(save,onRegistration);
-            }
-
-            @Override
-            public void save(PlayerSave save) {
-                onSave.accept(save);
-                inner.save(save);
+                inner.saveFinal(save, audit, onRegistration);
             }
 
             @Override
@@ -669,13 +659,13 @@ class MovementSyncTest extends MovementFixture {
             }
 
             @Override
-            public void saveProgress(PlayerSave save, Consumer<ProgressResult> onDone) {
-                inner.saveProgress(save, onDone);
+            public void saveProgress(PlayerSave save, SaveAudit audit, Consumer<ProgressResult> onDone) {
+                inner.saveProgress(save, audit, onDone);
             }
 
             @Override
-            public void handOff(PlayerSave frozen, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
-                inner.handOff(frozen, mode, onDone);
+            public void handOff(PlayerSave frozen, SaveAudit audit, HandOffMode mode, Consumer<HandOffOutcome> onDone) {
+                inner.handOff(frozen, audit, mode, onDone);
             }
 
             @Override

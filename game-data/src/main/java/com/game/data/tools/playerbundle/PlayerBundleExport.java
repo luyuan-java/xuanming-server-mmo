@@ -3,6 +3,7 @@ package com.game.data.tools.playerbundle;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.game.common.GameNamespace;
 import com.game.common.NamespaceDatabaseCheck;
+import com.game.common.sql.AuthorityDataSource;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.namespace.GameNamespaceBinder;
 import java.io.IOException;
@@ -75,7 +76,16 @@ public final class PlayerBundleExport {
     static final Connections REAL = new Connections() {
         @Override
         public Connection mysql(String url) throws SQLException {
-            return com.game.common.sql.AuthorityDataSource.fromEnvironment(url,System.getenv()).getConnection();
+            // 只读，不过写闸门：停服冻结期间也要能导
+            Connection raw = DriverManager.getConnection(url);
+            try {
+                AuthorityDataSource.initialize(raw, false, List.of());
+                return raw;
+            } catch (SQLException | RuntimeException failure) {
+                try (raw) {
+                    throw failure;
+                }
+            }
         }
 
         @Override

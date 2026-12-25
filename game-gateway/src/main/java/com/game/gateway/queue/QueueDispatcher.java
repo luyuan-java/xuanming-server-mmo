@@ -11,15 +11,14 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * 排队放行循环（同 mmorpg loginqueue.Dispatcher）：只有拿到选主锁的那一个 game-gateway 放行；每轮对每个开放、队列非空的区
- * 算预算（{@link QueueCapacity}，容量 − 在线），按 {@link #CHUNK} 个一段调 {@link LoginQueue#dispatch}——弹出与放行在同一段 Lua 里，
- * 空位（预算 − 未过期占位）也在脚本里算，直到队列空或空位用完。
+ * 算预算（{@link QueueCapacity}，容量 − 在线），按 {@link #CHUNK} 个一段调 {@link LoginQueue#dispatch}——移出队列与放行在同一段 Lua 里，
+ * 空位（预算 − 未过期占位）也在脚本里算，直到队列空或空位用完；一段全是死条目（客户端早走了）时接着看下一段。
  *
  * <p>与基线不同：基线一轮里每个人都按同一份 gate 目录挑「人数最少」的那台，整批都落到同一个 gate（人数每 5 s 才发布一次，
  * 接下来几轮也一样）；这里按段挑 gate，挑的时候把这一轮已分给它的人数算进去，一轮的放行摊在各 gate 上。
@@ -33,10 +32,12 @@ public final class QueueDispatcher {
     /** 一段放行的人数：一段一次 Lua、落到同一个 gate。 */
     static final int CHUNK = 50;
 
-    /** 选主：当前线程持有（或刚拿到）锁为 true。 */
+    /** 选主。 */
     public interface Leadership {
+        /** 当前线程持有（或刚拿到）锁为 true。 */
         boolean holdOrAcquire();
 
+        /** 锁还是自己的就放掉，否则什么都不做。没当上主也会被调到：取锁报错时锁可能已经写进去了，见 {@link #stop()}。 */
         void release();
     }
 
@@ -48,7 +49,9 @@ public final class QueueDispatcher {
     private final LongConsumer onAdmit;
     private final GateInflight inflight;
     private final int maxDispatchPerTick;
-    private boolean leader;
+    private volatile boolean leader;
+    /** 停服开始（{@link #quiesce()}）：不再竞选，在途的一轮尽快收手。 */
+    private volatile boolean quiesced;
 
     /** @param onAdmit 每段放行后以放行人数调用（计数） */
     public QueueDispatcher(LoginQueue queue, QueueCapacity capacity, ZoneDirectory zones, GateSource gates,
@@ -78,11 +81,19 @@ public final class QueueDispatcher {
      * {@code scheduleWithFixedDelay} 悄悄停掉后续每一轮，而 Redisson 看门狗还在续选主锁——别的副本永远接不了手，全部区的排队停摆。
      */
     public void tick() {
+        if (quiesced) {
+            return;
+        }
         try {
-            boolean nowLeader = leadership.holdOrAcquire();
-            if (nowLeader != leader) {
-                log.info(nowLeader ? "成为排队放行的主" : "不再是排队放行的主");
-                leader = nowLeader;
+            boolean nowLeader = false;
+            try {
+                nowLeader = leadership.holdOrAcquire();
+            } finally {
+                // 锁查不到也算不是：这一轮没有放行，读数不能还停在上一轮的「是」
+                if (nowLeader != leader) {
+                    log.info(nowLeader ? "became the login queue dispatcher" : "no longer the login queue dispatcher");
+                    leader = nowLeader;
+                }
             }
             if (nowLeader) {
                 dispatchOnce();
@@ -94,20 +105,30 @@ public final class QueueDispatcher {
         }
     }
 
-    /** 停服：放掉选主锁（别的副本约一个锁 TTL 内接手；这里放掉让它立即接手）。 */
+    /** 停服第一步，任何线程都可以调：从此不再竞选，正在跑的一轮放完手上这一段就收手，好让 {@link #stop()} 尽快轮到。 */
+    public void quiesce() {
+        quiesced = true;
+    }
+
+    /**
+     * 停服第二步，在放行线程上调：放掉选主锁，别的副本立即接手（不放要等约一个锁 TTL）。不看自己是不是主——上一次取锁没收到应答时，
+     * 锁可能已经写进去了，自己却没当上主。
+     */
     public void stop() {
-        if (leader) {
-            try {
-                leadership.release();
-            } catch (RuntimeException e) {
-                log.warn("释放排队放行选主锁失败: {}", e.toString());
-            }
-            leader = false;
+        quiesced = true;
+        try {
+            leadership.release();
+        } catch (RuntimeException e) {
+            log.warn("releasing the queue dispatcher lock failed, it expires with its TTL: {}", e.toString());
         }
+        leader = false;
     }
 
     void dispatchOnce() {
         for (ZoneRow zone : zones.zones()) {
+            if (quiesced) {
+                return;
+            }
             if (zone.status() != ZoneManualStatus.OPEN) {
                 continue;
             }
@@ -147,7 +168,7 @@ public final class QueueDispatcher {
         int expired = 0;
         // 单区单拍封顶 maxDispatchPerTick（缺省 2000），避免大空位一拍瞬时洪峰打爆 gate
         long chunks = queued / CHUNK + 1;
-        for (long i = 0; i < chunks && admitted < maxDispatchPerTick; i++) {
+        for (long i = 0; i < chunks && admitted < maxDispatchPerTick && !quiesced; i++) {
             int batch = Math.min(CHUNK, maxDispatchPerTick - admitted);
             GateNodeInfo gate = eligible.stream().min(load).orElseThrow();
             LoginQueue.Dispatched d = queue.dispatch(zoneId, budget, batch, gate);
@@ -170,36 +191,8 @@ public final class QueueDispatcher {
         }
     }
 
-    /** 测试用：当前是不是主。 */
+    /** 最近一轮拿着选主锁（放行者读数用）。 */
     boolean isLeader() {
         return leader;
-    }
-
-    /** 测试用：总是主。 */
-    static Leadership always() {
-        return new Leadership() {
-            @Override
-            public boolean holdOrAcquire() {
-                return true;
-            }
-
-            @Override
-            public void release() {
-            }
-        };
-    }
-
-    /** 测试用：按给定条件当主。 */
-    static Leadership when(BooleanSupplier condition) {
-        return new Leadership() {
-            @Override
-            public boolean holdOrAcquire() {
-                return condition.getAsBoolean();
-            }
-
-            @Override
-            public void release() {
-            }
-        };
     }
 }

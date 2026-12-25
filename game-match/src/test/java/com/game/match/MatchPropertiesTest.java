@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.match.gather.FingerprintMode;
-import com.game.match.support.MatchModes;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
@@ -24,7 +23,7 @@ import org.springframework.core.io.ClassPathResource;
 class MatchPropertiesTest {
 
     private static MatchProperties defaults() {
-        return new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null);
+        return new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
     private static MatchProperties bind(Map<String, String> properties) {
@@ -45,10 +44,7 @@ class MatchPropertiesTest {
         assertThat(p.challengeTtl()).isEqualTo(Duration.ofSeconds(60));
         assertThat(p.rating().enabled()).isTrue();
         assertThat(p.rating().tolerance()).isEqualTo(new MatchProperties.Tolerance(100, 5, 100, 1000, 90));
-        assertThat(p.rating().drawRoundCap()).isEqualTo(300);
-        assertThat(p.rating().drawRoundCapByConfigId()).isEmpty();
         assertThat(p.rating().consumerGroup()).as("没配：由装配处取注入的 KafkaNames 给的 <ns>-match-rating（金样见 rating.MatchKafkaNamesGoldenTest）").isNull();
-        assertThat(p.pveTeamSizeByConfigId()).containsExactly(Map.entry(1, 5));
         assertThat(p.tableFingerprintMode()).isEqualTo(FingerprintMode.WARN);
         assertThat(p.gatherMaxInflight()).isEqualTo(256);
         assertThat(p.requeueBackoff()).isEqualTo(Duration.ofSeconds(2));
@@ -75,7 +71,6 @@ class MatchPropertiesTest {
         assertThat(fromYaml.readyTicketTtl()).isEqualTo(d.readyTicketTtl());
         assertThat(fromYaml.challengeTtl()).isEqualTo(d.challengeTtl());
         assertThat(fromYaml.rating()).isEqualTo(d.rating());
-        assertThat(fromYaml.pveTeamSizeByConfigId()).isEqualTo(d.pveTeamSizeByConfigId());
         assertThat(fromYaml.tableFingerprintMode()).isEqualTo(d.tableFingerprintMode());
         assertThat(fromYaml.gatherMaxInflight()).isEqualTo(d.gatherMaxInflight());
         assertThat(fromYaml.requeueBackoff()).isEqualTo(d.requeueBackoff());
@@ -103,11 +98,7 @@ class MatchPropertiesTest {
         properties.put("game.match.rating.tolerance.base", "50");
         properties.put("game.match.rating.tolerance.step-seconds", "10");
         properties.put("game.match.rating.tolerance.max-wait-seconds", "120");
-        properties.put("game.match.rating.draw-round-cap", "40");
-        properties.put("game.match.rating.draw-round-cap-by-config-id.1", "300");
         properties.put("game.match.rating.consumer-group", "g2");
-        properties.put("game.match.pve-team-size-by-config-id.1", "3");
-        properties.put("game.match.pve-team-size-by-config-id.2", "8");
         properties.put("game.match.table-fingerprint-mode", "enforce");
         properties.put("game.match.gather-max-inflight", "8");
         properties.put("game.match.requeue-backoff", "0s");
@@ -128,10 +119,7 @@ class MatchPropertiesTest {
         assertThat(p.challengeTtl()).isEqualTo(Duration.ofSeconds(45));
         assertThat(p.rating().enabled()).isFalse();
         assertThat(p.rating().tolerance()).as("没给的两项取缺省").isEqualTo(new MatchProperties.Tolerance(50, 10, 100, 1000, 120));
-        assertThat(p.rating().drawRoundCap()).isEqualTo(40);
-        assertThat(p.rating().drawRoundCapByConfigId()).containsExactly(Map.entry(1, 300));
         assertThat(p.rating().consumerGroup()).isEqualTo("g2");
-        assertThat(p.pveTeamSizeByConfigId()).containsExactly(Map.entry(1, 3), Map.entry(2, 8));
         assertThat(p.tableFingerprintMode()).isEqualTo(FingerprintMode.ENFORCE);
         assertThat(p.gatherMaxInflight()).isEqualTo(8);
         assertThat(p.requeueBackoff()).as("0 = 关闭退避").isEqualTo(Duration.ZERO);
@@ -161,14 +149,14 @@ class MatchPropertiesTest {
     }
 
     private static MatchProperties budget(Duration budget) {
-        return new MatchProperties(null, budget, null, null, null, null, null, null, null, null, null, null, null);
+        return new MatchProperties(null, budget, null, null, null, null, null, null, null, null, null, null);
     }
 
     @Test
     void 工作池与在途上限必须为正() {
         assertThatThrownBy(() -> new MatchProperties.Worker(0, null)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("worker.threads");
         assertThatThrownBy(() -> new MatchProperties.Worker(null, -1)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("worker.queue");
-        assertThatThrownBy(() -> new MatchProperties(null, null, null, null, null, null, null, null, null, 0, null, null, null))
+        assertThatThrownBy(() -> new MatchProperties(null, null, null, null, null, null, null, null, 0, null, null, null))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("gather-max-inflight");
     }
 
@@ -183,13 +171,13 @@ class MatchPropertiesTest {
 
     @Test
     void 排队票据的TTL必须比最长的matched_TTL长() {
-        assertThatThrownBy(() -> new MatchProperties(null, null, null, Duration.ofSeconds(96), null, null, null, null, null, null, null, null, null))
+        assertThatThrownBy(() -> new MatchProperties(null, null, null, Duration.ofSeconds(96), null, null, null, null, null, null, null, null))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("ticket-ttl");
-        assertThat(new MatchProperties(null, null, null, Duration.ofSeconds(97), null, null, null, null, null, null, null, null, null).ticketTtl())
+        assertThat(new MatchProperties(null, null, null, Duration.ofSeconds(97), null, null, null, null, null, null, null, null).ticketTtl())
                 .isEqualTo(Duration.ofSeconds(97));
-        assertThatThrownBy(() -> new MatchProperties(null, null, null, null, Duration.ZERO, null, null, null, null, null, null, null, null))
+        assertThatThrownBy(() -> new MatchProperties(null, null, null, null, Duration.ZERO, null, null, null, null, null, null, null))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("ready-ticket-ttl");
-        assertThatThrownBy(() -> new MatchProperties(null, null, null, null, null, Duration.ofNanos(1), null, null, null, null, null, null, null))
+        assertThatThrownBy(() -> new MatchProperties(null, null, null, null, null, Duration.ofNanos(1), null, null, null, null, null, null))
                 .as("不足 1 ms 的 TTL 下发给 Redis 会变成 0").isInstanceOf(IllegalArgumentException.class).hasMessageContaining("challenge-ttl");
     }
 
@@ -202,54 +190,7 @@ class MatchPropertiesTest {
     }
 
     private static MatchProperties backoff(Duration backoff) {
-        return new MatchProperties(null, null, null, null, null, null, null, null, null, null, backoff, null, null);
-    }
-
-    @Test
-    void PVE组队人数_按5收口_没配置为0_值必须大于等于1() {
-        MatchProperties p = new MatchProperties(null, null, null, null, null, null, null, Map.of(1, 5, 2, 3, 3, 10), null, null, null, null, null);
-
-        assertThat(p.pveTeamSizeFor(1)).isEqualTo(5);
-        assertThat(p.pveTeamSizeFor(2)).isEqualTo(3);
-        assertThat(p.pveTeamSizeFor(3)).as("配置值 10 按每队上限 5 收口").isEqualTo(5);
-        assertThat(p.pveTeamSizeFor(4)).as("没配置 = 该副本未开放组队").isZero();
-        assertThat(p.pveTeamSizeFor(0)).isZero();
-        assertThat(p.pveTeamSizeFor(-1)).as("≥ 2^31 的副本号不可能配置").isZero();
-        assertThat(defaults().pveTeamSizeFor(1)).isEqualTo(5);
-        assertThat(defaults().pveTeamSizeFor(2)).as("缺省只开放副本 1：表里 2、3 也有人数，但不能查表").isZero();
-        assertThatThrownBy(() -> sizes(Map.of(1, 0))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("必须 ≥ 1");
-        assertThatThrownBy(() -> sizes(Map.of(0, 5))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("正的副本 id");
-        assertThatThrownBy(() -> sizes(Map.of(-3, 5))).isInstanceOf(IllegalArgumentException.class);
-    }
-
-    private static MatchProperties sizes(Map<Integer, Integer> sizes) {
-        return new MatchProperties(null, null, null, null, null, null, null, sizes, null, null, null, null, null);
-    }
-
-    @Test
-    void 人数配置不可变_外面改原表不影响它() {
-        Map<Integer, Integer> source = new HashMap<>(Map.of(1, 5));
-        MatchProperties p = sizes(source);
-        source.put(2, 5);
-
-        assertThat(p.pveTeamSizeFor(2)).isZero();
-        assertThatThrownBy(() -> p.pveTeamSizeByConfigId().put(9, 9)).isInstanceOf(UnsupportedOperationException.class);
-    }
-
-    @Test
-    void 凑满人数_排队与凑单同一个口径() {
-        MatchProperties p = defaults();
-
-        assertThat(p.requiredPlayers(MatchModes.PVE_SOLO, 1)).isEqualTo(1);
-        assertThat(p.requiredPlayers(MatchModes.ONE_V_ONE, 0)).isEqualTo(2);
-        assertThat(p.requiredPlayers(MatchModes.ONE_V_ONE, 12345)).as("PVP 不看副本号").isEqualTo(2);
-        assertThat(p.requiredPlayers(MatchModes.FIVE_V_FIVE, 0)).isEqualTo(10);
-        assertThat(p.requiredPlayers(MatchModes.PVE_TEAM, 1)).isEqualTo(5);
-        assertThat(p.requiredPlayers(MatchModes.PVE_TEAM, 2)).as("没配置的副本").isZero();
-        assertThat(p.requiredPlayers(MatchModes.THREE_V_THREE, 0)).isZero();
-        assertThat(p.requiredPlayers(MatchModes.PVP_CHALLENGE, 0)).isZero();
-        assertThat(p.requiredPlayers(MatchModes.UNSPECIFIED, 0)).isZero();
-        assertThat(p.requiredPlayers(99, 0)).isZero();
+        return new MatchProperties(null, null, null, null, null, null, null, null, null, backoff, null, null);
     }
 
     @Test
@@ -260,23 +201,6 @@ class MatchPropertiesTest {
                 .hasMessageContaining("rating.tolerance.base");
         assertThatThrownBy(() -> new MatchProperties.Tolerance(null, null, null, null, -90)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("max-wait-seconds");
-    }
-
-    @Test
-    void 回合打满阈值_缺省300_0是关闭_覆盖值为0视为没配() {
-        MatchProperties.Rating defaults = new MatchProperties.Rating(null, null, null, null, null);
-        MatchProperties.Rating overridden = new MatchProperties.Rating(null, null, 30, Map.of(1, 300, 2, 0), null);
-        MatchProperties.Rating off = new MatchProperties.Rating(null, null, 0, Map.of(3, 50), null);
-
-        assertThat(defaults.drawRoundCapFor(0)).isEqualTo(300);
-        assertThat(defaults.drawRoundCapFor(1)).as("缺省不覆盖：对所有副本都是 300（照搬基线）").isEqualTo(300);
-        assertThat(overridden.drawRoundCapFor(1)).isEqualTo(300);
-        assertThat(overridden.drawRoundCapFor(2)).as("覆盖值 0 = 没配，回到全局值").isEqualTo(30);
-        assertThat(overridden.drawRoundCapFor(7)).isEqualTo(30);
-        assertThat(off.drawRoundCapFor(0)).as("全局 0 = 不做这条判定").isZero();
-        assertThat(off.drawRoundCapFor(3)).isEqualTo(50);
-        assertThatThrownBy(() -> new MatchProperties.Rating(null, null, -1, null, null)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new MatchProperties.Rating(null, null, null, Map.of(1, -5), null)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -327,7 +251,7 @@ class MatchPropertiesTest {
 
     @Test
     void 消费组空白视为没配_配了去首尾空白() {
-        assertThat(new MatchProperties.Rating(null, null, null, null, "  ").consumerGroup()).isNull();
-        assertThat(new MatchProperties.Rating(null, null, null, null, " g ").consumerGroup()).isEqualTo("g");
+        assertThat(new MatchProperties.Rating(null, null, "  ").consumerGroup()).isNull();
+        assertThat(new MatchProperties.Rating(null, null, " g ").consumerGroup()).isEqualTo("g");
     }
 }

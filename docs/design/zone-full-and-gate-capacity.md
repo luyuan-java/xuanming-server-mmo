@@ -16,17 +16,18 @@
 4. **本进程 20s 在途票记账与排队取票复核**：
    - 新增 `GateInflight`（20 秒滑动窗口），在 `AssignGateService` 快速通道签票成功与 `QueueDispatcher` 放行挑定时记账；挑台比较 `player_count + inflight`（水位判定仍只看上报 `player_count`）；
    - 排队轮询取走放行槽时，按实时 Gate 目录复核所选 Gate 是否仍在线且健康（未排空、未到水位），否则按当前目录重挑一台（目录读失败时照签原放行 Gate）。
+   - 2026-12-24 补齐（对齐 Go `loginqueue` 与 `retry_after.go`）：轮询间隔按名次拉长；排队令牌有效 24 h、条目空闲过期改由轮询续期；取走放行槽后 15 s 内可重取同一个槽；放行时死条目不占空位、写满不丢人；一个区的排队键同槽。细则见 `docs/design/architecture.md` §8 第 1 步。
 5. **区服满员与暂停创角全链路（保留选区）**：
    - `zone_config` 新增 `create_role_closed`（默认 `0`）与 `role_capacity`（默认 `0`，不设上限），`PUT /admin/zones/{id}` 整行覆盖不改动这两列；
    - `game-data` `ZoneAdminController` 新增 `POST /admin/zones/{id}/create-role/close`、`POST /admin/zones/{id}/create-role/open` 与 `PUT /admin/zones/{id}/role-capacity`；
    - `GET /api/server-list` 下发 `create_role_closed`，`recommended` 改为服务端计算：仅保留显示 `OPEN`、未暂停创角且非 `FULL`（负载未知保留）的运维推荐区；全不满足时自动推荐负载率最低的开放且可创角区（并列按 `sort_order` 靠前；全爆满仍选最空；负载全未知不补推）；
    - `POST /api/login` 的 `players[]` 增加 `zone_id`，供客户端在排队前预判目标区暂停创角且无角；
    - `game-login` `CreatePlayerHandler` 在进入账号建角锁之前读取目标区 `create_role_closed`（2 秒本地缓存，读失败 fail-open），命中时直接回 `LoginErrorTip.kLoginZoneCreateRoleClosed`（`2037`），不影响已有角色登录进场；
-   - `game-gateway` `RoleCapacityGuard` 每 10 秒仅轮询「`role_capacity > 0 && !create_role_closed`」的区，经 `AccountLoginService.countZoneRoles` 统计 `player` 表该区历史总建角数（走 `idx_player_zone`，删角不减），达线时 CAS 原子关闭 `create_role_closed`（带 `role_capacity = expected` 条件，只关不开，问不到不关）；导出开放区数与可创角区数指标用于告警。
+   - `game-gateway` `RoleCapacityGuard` 每 10 秒仅轮询「`role_capacity > 0 && !create_role_closed`」的区，经 `AccountLoginService.countZoneRoles` 统计 `player` 表里归属该区的角色数（走 `idx_player_zone`；合过服的区数它名下的全部原始区；注销删掉的角色不再计入，C++/Go 数的路由行不删、会继续计入），达线时 CAS 原子关闭 `create_role_closed`（带 `role_capacity = expected` 条件，只关不开，问不到不关）；导出开放区数与可创角区数指标用于告警。
 
 ## 设计分析
 
-- **零额外基础设施**：Java 版 `game-gateway` 与 `game-login` 共用同一份 `game` MySQL 与既有 `AccountLoginService`（Dubbo Triple）链路，因此无需引入 etcd 同步进程；`game-login` 直接用 2 秒 TTL 缓存点读 `zone_config.create_role_closed`（fail-open），`game-gateway` 经现有 `AccountLoginService.countZoneRoles(zoneId)` 读取 `player` 表按区计数，复用既有发现、鉴权与超时治理。
+- **零额外基础设施**：Java 版 `game-gateway` 与 `game-login` 共用同一份 `game` MySQL 与既有 `AccountLoginService`（Dubbo Triple）链路，因此无需引入 etcd 同步进程；`game-login` 直接用 2 秒 TTL 缓存点读 `zone_config.create_role_closed`（fail-open），`game-gateway` 经现有 `AccountLoginService.countZoneRoles(zoneId)` 读取 `player` 表按区计数，复用既有发现、鉴权与超时治理。问 0 号区或读库失败一律报错，不会被当成「没人」。
 - **Java 标准库与无锁/轻量并发设计**：
   - `GateInflight` 采用 `ArrayDeque<Long>` + 单调时钟 `System::nanoTime`（`O(1)` 尾部追加、头部过期淘汰），避免切片拷贝与墙钟回拨干扰；
   - `SqlZoneCreateRolePolicy` 使用 `ConcurrentHashMap<Integer, CachedEntry>` 缓存每区 2 秒布尔值，查询异常回落 `false` 并记 WARN，避免单次库抖动阻断整区建角；
@@ -51,7 +52,7 @@
 
 ## 步骤分析
 
-1. 扩展 `game-api`（`GateNodeInfo.max_connections = 11`、`AccountLoginService.countZoneRoles`）与 `game-player-store`（`PlayerStore.countByZone`），安装到本地仓库。
+1. 扩展 `game-api`（`GateNodeInfo.max_connections = 11`、`AccountLoginService.countZoneRoles`）与 `game-player-store`（`PlayerStore.countByZones`），安装到本地仓库。
 2. 升级 `game-discovery`（`GateInflight`、`GatePicker` 水位/承载/一次分档/在途负载选台）与 `game-gateway-store`（默认 45000、`create_role_closed`、`role_capacity`、单列改与 CAS 关），安装到本地仓库。
 3. 升级 `game-gate`（`maxConnections` 配置与建连硬上限/来源限速、目录发布 `max_connections`）。
 4. 升级 `game-data`（`ZoneAdminController` 默认 45000、展示新列、新增 `/create-role/close`、`/create-role/open`、`PUT /role-capacity`）。

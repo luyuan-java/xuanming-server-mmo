@@ -12,10 +12,12 @@ import com.game.robot.scenario.BattleSettleScenario;
 import com.game.robot.scenario.BattleSmokeScenario;
 import com.game.robot.scenario.ChatScenario;
 import com.game.robot.scenario.ChannelScenario;
+import com.game.robot.scenario.CraftProxyScenario;
 import com.game.robot.scenario.CrossNodeScenario;
 import com.game.robot.scenario.CrossZoneGate;
 import com.game.robot.scenario.CurrencyScenario;
 import com.game.robot.scenario.DungeonScenario;
+import com.game.robot.scenario.EvacuationScenario;
 import com.game.robot.scenario.ExpectJump;
 import com.game.robot.scenario.FeaturesScenario;
 import com.game.robot.scenario.FriendScenario;
@@ -37,6 +39,9 @@ import com.game.robot.scenario.SkillScenario;
 import com.game.robot.scenario.SmokeScenario;
 import com.game.robot.scenario.TeamScenario;
 import com.game.robot.scenario.TokenScenario;
+import com.game.robot.scenario.TournamentBracketScenario;
+import com.game.robot.scenario.TournamentRegistrationScenario;
+import com.game.robot.scenario.TournamentSeasonScenario;
 import com.game.robot.scenario.TradeScenario;
 import com.game.robot.scenario.TravelScenario;
 import java.time.Duration;
@@ -62,7 +67,7 @@ import java.util.regex.Pattern;
  *                        缺省按当前时间生成，每次都是新号
  * @param expectGmAllowed 货币场景：服务端运行模式放行 GM 指令（allow）还是拒绝（deny）
  * @param tradeAdminUrl   trade 场景：game-trade 管理端口（播种接口 {@code POST /admin/trade/seed-listing}）
- * @param tradeScope      trade 场景：期望的市场范围（须与 game-trade 的 {@code game.trade.market.scope} 一致；缺省 zone，trade-spec Q9）
+ * @param tradeScope      trade 场景：期望的市场范围（须与 game-trade 的 {@code game.trade.market.scope} 一致；缺省同它的 application.yaml：global）
  * @param battleAdminUrl  battle / battle-edge 场景：game-battle 管理端口（dev 接口 {@code POST /admin/battle/dev/*} 与指标）
  * @param matchAdminUrl   battle-smoke / battle-cross-zone / match-activity / match-5v5 场景：game-match 管理端口（dev 接口
  *                        {@code /admin/match/dev/*} 与指标）
@@ -122,6 +127,16 @@ public record RobotOptions(
         /** 跨节点换场景与归属交接（批次 5.2）；子命令写作 {@code cross-node}，需要两个 scene 节点。 */
         CROSS_NODE,
         /**
+         * 场景节点疏散（{@link EvacuationScenario}，scene-drain-spec §11.6）：运维打标记后 A、B 不断线地换到别的节点；需要两个 scene 节点与运维令牌。
+         */
+        EVACUATE,
+        /** 全区疏散、没有去处的人留在原地；子命令写作 {@code evacuate-nowhere}。 */
+        EVACUATE_NOWHERE,
+        /** 节点正常停机前先把人送走；停节点由 {@code tools/local/fault-drill.sh} 做。 */
+        EVACUATE_SHUTDOWN,
+        /** 强杀场景节点后重登落到幸存节点；强杀由 {@code tools/local/fault-drill.sh} 做。 */
+        NODE_LOSS,
+        /**
          * 镜像场景（批次 5.3，dungeon-mirror-spec §12.6）：A、B、C 三个新号；A 在默认主世界发 63 镜像 → 79 / 43 逐字段、隔离、镜像里再建 3005、
          * B 按号加入、A 断线重连回镜像、只带地图离开回频道、连发 3014、等空置回收后按号进入被拒、表外 M 3005、指标增长。
          * 附加选项 {@code --mirror-config-id / --instance-wait-ms / --expect-mirror-validation / --scene-manager-metrics-url}，
@@ -166,6 +181,17 @@ public record RobotOptions(
         PVE_TEAM_SIZE,
         /** 主动切线目录、稳定线号与成功后冷却。 */
         CHANNEL_SMOKE,
+        /**
+         * 宗师开摊、别人找他代制技能书（对应 mmorpg robot 的 {@code mode: craft-proxy-smoke}）；子命令写作 {@code craft-proxy-smoke}，
+         * 需要 dev 运行模式。结果行 {@code CRAFT_PROXY_SMOKE_OK …} / {@code CRAFT_PROXY_SMOKE_FAIL step=… reason=…}（{@link CraftProxyScenario}）。
+         */
+        CRAFT_PROXY_SMOKE,
+        /** 群仙问道赛报名与参赛等级（{@link TournamentRegistrationScenario}）；三个赛事子命令都写作 {@code tournament-…-smoke}，需要 dev 运行模式。 */
+        TOURNAMENT_REGISTRATION_SMOKE,
+        /** 群仙问道赛两支队打完一整季（{@link TournamentSeasonScenario}），6–12 分钟。 */
+        TOURNAMENT_SEASON_SMOKE,
+        /** 群仙问道赛五支队的 8 强对阵树与到期裁决（{@link TournamentBracketScenario}），6–12 分钟。 */
+        TOURNAMENT_BRACKET_SMOKE,
         /**
          * 跨 zone 传送往返（批次 5.4，zone-travel-spec §11.11）；需要 {@code GAME_ZONES=2} 的切片。从 {@code --zone} 发 226 传送到
          * {@code --visit-zone}、跟随 124、严格重登，停留后再传送回来；附加选项 {@code --dwell-ms / --travel-scene-config}
@@ -224,7 +250,7 @@ public record RobotOptions(
                         + "travel-abandon 没给 --travel-scene-config 时取第二张世界地图当目标图）"),
         TRADE_ADMIN_URL("trade-admin-url", "GAME_ROBOT_TRADE_ADMIN_URL", "http://127.0.0.1:18111",
                 "trade：game-trade 管理端口（播种接口 POST /admin/trade/seed-listing，运维令牌同 audit）"),
-        TRADE_SCOPE("trade-scope", "GAME_ROBOT_TRADE_SCOPE", "zone",
+        TRADE_SCOPE("trade-scope", "GAME_ROBOT_TRADE_SCOPE", "global",
                 "trade：期望的市场范围 zone / global（须与 game-trade 的 game.trade.market.scope 一致，换范围要重启 game-trade）"),
         MIRROR_CONFIG_ID("mirror-config-id", "GAME_ROBOT_MIRROR_CONFIG_ID", "1",
                 "mirror / dungeon 子命令（批次 5.3）。mirror：建镜像用的 Mirror 表 id（缺省 Mirror 第一行，main_scene_id = 默认主世界）"),
@@ -245,6 +271,7 @@ public record RobotOptions(
                 "movement / dungeon / battle / battle-edge：dev接口期望allow（dev/test）或deny（prod回403）；movement两种模式均需运维令牌"),
         SLOW("slow", "GAME_ROBOT_SLOW", "false",
                 "也跑慢用例——battle-edge：连上不握手 10 ± 1 s 被关；battle-settle：备战到期、离线结算等满 130 s 重投窗口；"
+                        + "rollback：真跑整区回档（把本区置维护、踢下全部在线玩家，别和别的场景同时跑）；"
                         + "写 --slow 即 true，也接受 --slow true / false"),
         TEAM_REGROUP_PROBE("team-regroup-probe", "GAME_ROBOT_TEAM_REGROUP_PROBE", "false",
                 "team：在单scene节点用dev瞬移布置位置，验证入队跟随和显式归队；须运维令牌和 --expect-dev allow"),
@@ -254,7 +281,8 @@ public record RobotOptions(
         CRASH_PHASE("crash-phase", "GAME_ROBOT_CRASH_PHASE", "arm",
                 "battle-settle 故障变体的阶段：arm（打到断点、写状态文件；battle-after-store 还要留在线上看 rescue 到账）/ verify（进程重启之后重登核对）"),
         CRASH_STATE("crash-state", "GAME_ROBOT_CRASH_STATE", "run/battle-crash-window.state",
-                "battle-settle 故障变体的状态文件：arm 在断点处原子地写出（脚本等它出现就 kill -9），verify 读它"),
+                "battle-settle 故障变体的状态文件：arm 在断点处原子地写出（脚本等它出现就 kill -9），verify 读它；"
+                        + "evacuate-shutdown / node-loss 落好位时往它写该停 / 该杀的节点号"),
         DWELL("dwell-ms", "GAME_ROBOT_TRAVEL_DWELL_MS", "35000",
                 "travel：到访客区之后的停留毫秒数（0–600000，可以是 0）；停留期间不该被踢、不该再收到 124（缺省 35 s 是为了越过 30 s 的重连租约）"),
         TRAVEL_SCENE_CONFIG("travel-scene-config", "GAME_ROBOT_TRAVEL_SCENE_CONFIG", "0",
@@ -438,6 +466,7 @@ public record RobotOptions(
             case TRADE -> TradeScenario.accountName(prefix, runTag, "a");
             case ROLLBACK -> RollbackScenario.accountName(prefix, runTag);
             case CROSS_NODE -> CrossNodeScenario.accountName(prefix, runTag, "3");
+            case EVACUATE, EVACUATE_NOWHERE, EVACUATE_SHUTDOWN, NODE_LOSS -> EvacuationScenario.accountName(prefix, runTag, 4);
             case MIRROR -> MirrorScenario.accountName(prefix, runTag, "c");
             case DUNGEON -> DungeonScenario.accountName(prefix, runTag, "b");
             case BATTLE -> BattleScenario.accountName(prefix, runTag, "a");
@@ -449,6 +478,8 @@ public record RobotOptions(
             case MATCH_5V5 -> Match5v5Scenario.accountName(prefix, runTag, Match5v5Scenario.PLAYERS - 1);
             case PVE_TEAM_SIZE -> PveTeamSizeScenario.accountName(prefix, runTag, 4);
             case CHANNEL_SMOKE -> ChannelScenario.accountName(prefix, runTag);
+            case CRAFT_PROXY_SMOKE -> CraftProxyScenario.accountName(prefix, runTag, "m");
+            case TOURNAMENT_REGISTRATION_SMOKE, TOURNAMENT_SEASON_SMOKE, TOURNAMENT_BRACKET_SMOKE -> TournamentBracketScenario.longestAccount(prefix, runTag);
             case TRAVEL, TRAVEL_ABANDON, TRAVEL_LONG -> TravelScenario.accountName(prefix, runTag, "a");
             case ORDERING_SMOKE -> OrderingScenario.accountName(prefix, runTag, "gl");
         };
@@ -468,7 +499,7 @@ public record RobotOptions(
     /** 帮助文本。 */
     public static String usage() {
         StringBuilder out = new StringBuilder();
-        out.append("用法：java -jar game-robot.jar <smoke|movement|currency|attribute|audit|guard|bag|features|skill|pet|token|reconnect|zones|queue|ratelimit|drain|friend|chat|killswitch|guild|guild-economy|trade|rollback|cross-node|mirror|dungeon|battle|battle-edge|battle-settle|battle-smoke|battle-cross-zone|match-activity|match-5v5|pve-team-size|channel-smoke|travel|travel-abandon|travel-long|ordering-smoke|team> [选项]\n");
+        out.append("用法：java -jar game-robot.jar <smoke|movement|currency|attribute|audit|guard|bag|features|skill|pet|token|reconnect|zones|queue|ratelimit|drain|friend|chat|killswitch|guild|guild-economy|trade|rollback|cross-node|evacuate|evacuate-nowhere|evacuate-shutdown|node-loss|mirror|dungeon|battle|battle-edge|battle-settle|battle-smoke|battle-cross-zone|match-activity|match-5v5|pve-team-size|channel-smoke|craft-proxy-smoke|tournament-registration-smoke|tournament-season-smoke|tournament-bracket-smoke|travel|travel-abandon|travel-long|ordering-smoke|team> [选项]\n");
         out.append("  smoke     N 个账号：登录 → 没角色就建角 → 进游戏 → 79 → ListSkills 非空 → 断开\n");
         out.append("  movement  单scene节点：行走133（66旁证）→重登朝向→管理口瞬移130→超速跳跃；需GAME_ADMIN_TOKEN或run/game-admin-token，--afk-probe可选\n");
         out.append("  currency  新号查余额（54）；GM 加 / 扣 / 封禁 / 解封（37/49/94/95）后重登核对余额，"
@@ -478,9 +509,11 @@ public record RobotOptions(
         out.append("  audit     资产流水：GM 加 / 扣（含被拒的）→ 经 game-data 运维查询核对恰好成功的几笔落库、顺序与字段；"
                 + "需要 Kafka、game-data 与运维令牌（GAME_ADMIN_TOKEN 或 run/game-admin-token）\n");
         out.append("  rollback  GM 回档（7.2b）：加钻 → 下线拍手工快照 → 再加 → 离线回档到快照、同幂等键重提 → 在线 reject 被拒 / kick 收 23 {2017} 后回档 → "
-                + "重登核对余额、安全快照与回档流水；需要 game-data 写开关（本机切片缺省打开）、game-guild 与运维令牌\n");
+                + "重登核对余额、安全快照与回档流水 → 捐献后回档被拒 / 带原因放行 → 整区维护前快照与预演（--slow 真跑整区回档）；"
+                + "需要 game-data 写开关（本机切片缺省打开）、game-guild 与运维令牌\n");
         out.append("  guard     资产防护：经 game-data 运维接口全服封禁绑钻 → GM 加绑钻被拒 27005 → 解封恢复；"
-                + "一次加钻石 100001 → scene 获取异常告警恰好 +1；需要 Redis、game-data 与运维令牌\n");
+                + "一次加钻石 100001 → scene 获取异常告警恰好 +1；直接发退役的 GM 回档号 112 / 115 / 117 → 没有应答、不断线；"
+                + "需要 Redis、game-data 与运维令牌\n");
         out.append("  bag       背包（191/192）：四个包的空包布局、非法 bag_type 回 1005、不可整理的包回 1005、整理幂等、"
                 + "背包里的货币同 54、重登原样\n");
         out.append("  features  任务 / 活动（193/194/195/190）：新号列表与不可接原因、三个未排期活动、接取拒绝码、接 12 进行中、"
@@ -509,7 +542,7 @@ public record RobotOptions(
                 + "拒绝申请与各推送 → A 换图 B 跟随（读 --table-dir 的 World 表）→ 开战拒绝码（非队长 4018、未配置的副本 4027 且视图 IDLE、"
                 + "B 持 1V1 排队票 4026[B] 后取消）→ S7 整队开战（211 回 STARTING、B 收 MATCH_STARTED、两人同一 battle_id 的 177 / 143、"
                 + "直连挂机打到 150、两人收 MATCH_ENDED）→ S8 B 单人 PVE 战斗中 A 开战 4025[B] → 解散；"
-                + "另钉 4003 / 4005 / 4006 / 4007 / 4013 / 4017、MEMBER_ONLINE、上行 213 不回包；跨区步骤（另一个新号 C 经 --visit-zone 登录、"
+                + "另钉 4003 / 4005 / 4006 / 4007 / 4013 / 4017、MEMBER_ONLINE、上行 213 不回包、队员在队里点跨区传送 3026；跨区步骤（另一个新号 C 经 --visit-zone 登录、"
                 + "归属区是 --visit-zone）按 --cross-zone 决定跑不跑，按 --team-cross-zone 走一支：deny 是 X1（C 申请 A 的队、A 邀请 C 都回 4020），"
                 + "allow 是 X2（C 跨区入队，A 换图时同区的 B 跟进、别区的 C 不跟随）；跑没跑写进报告与结果行（cross_zone=run / skip / fail）。"
                 + "整队开战（批次 6.4）需要切片带 game-match、game-battle 与 scene 的 SceneBattleService；结尾写 TEAM_SMOKE_OK … 或 TEAM_SMOKE_FAIL step=…\n");
@@ -534,6 +567,16 @@ public record RobotOptions(
                 + "B 收 A 的 21、留在原场景的 C 收 A 旧实体的 51 → 目标节点上移动（B 收 66）与 77 → 断开重连回原实例原位 → 63 换回 → "
                 + "63 不存在的 scene_id 应答 {0} 后 23 {3023} → 连发 63 第二条 3014 → 顶号旧连接 23 {2017} → "
                 + "跨节点按号加入镜像（批次 5.3）\n");
+        out.append("  evacuate  场景节点疏散（A–D 四个新号；需要 GAME_SCENE_NODES=2 起两个 scene 节点、per-node 覆盖、运维令牌）：A、B 放到要疏散的节点、"
+                + "C 在另一个节点的同一张图 → 经 game-data 打疏散标记 → A、B 不断线、没有 23，各收到一条不是自己发起的 79 换到别的节点"
+                + "（同图、新实体号、坐标不变），C 收到他们的 21 与走动的 66 → 新号 D 不落那个节点、运维接口显示 evacuated → "
+                + "撤销后它拿回频道、D 换得过去；区里已有节点在疏散就不跑、什么都不写\n");
+        out.append("  evacuate-nowhere 全区疏散（A、B 两个新号；前置同 evacuate）：最后一台不带 force 409、带 force 打上 → A 留在原地、"
+                + "没有 23、不断线、77 照常应答 → 撤销后恢复接客。期间全区没有接客的节点，不要与别的场景同时跑\n");
+        out.append("  evacuate-shutdown 节点正常停机前先送人（A–C 三个新号；前置同 evacuate）：落好位往 --crash-state 写节点号，等外部停掉那个节点，"
+                + "核对同 evacuate；由 tools/local/fault-drill.sh evacuate-shutdown 编排\n");
+        out.append("  node-loss 强杀场景节点（A–C 三个新号；前置同 evacuate）：落好位往 --crash-state 写节点号，等外部 kill -9 → A、B 收到 23 {1003} "
+                + "后被断开、C 不受影响 → 重登只点一次，40 s 内落到幸存节点的同一张图、原来的位置；由 tools/local/fault-drill.sh node-loss 编排\n");
         out.append("  mirror    镜像场景（A / B / C 三个新号，批次 5.3）：A 发 63 {mirror_config_id} 应答 {0} 先于 79、79 逐字段、坐标保留、"
                 + "源频道的 B 收 51 → 43 / 31 → 镜像存在时新登录不落进镜像 → 镜像里再建 3005 → B 按号加入（creators 仍只有 A）→ "
                 + "A 断线重连回镜像 → 只带地图离开回频道 → 连发第二条 3014 → 等空置回收（--instance-wait-ms）后按号进入被拒 → 指标 → "
@@ -542,8 +585,8 @@ public record RobotOptions(
                 + "（--scene-admin-url）的拒绝码 → 建副本 → A、B 按号进入（79 带 dungeon_config_id、落副本出生点）→ 3008 / 只带副本地图被拒 → "
                 + "管理口销毁后两人落默认主世界出生点、无 23 → 再进被拒 → 指标；--expect-dev deny 只核对管理口 403\n");
         out.append("  battle    battle 节点（A / B / C 三个新号；需要切片带 game-battle、dev 运行模式与运维令牌）：大厅发 149 回带请求 id 的信封 1003 不断连 → "
-                + "dev 建 PVE 房 → 大厅先 177 后 143 → 凭票直连、握手应答是首帧、补拉 140 → 非法行动 1005 → 合法行动 139 先于应答 → "
-                + "同票重连顶替旧连接 → 挂机打到 150 后 FIN、大厅没有 150 → 终局后旧票被拒 → PVP 两人都交才结算、超时 6 s 结算、视角裁剪 → "
+                + "dev 建 PVE 房 → 大厅先 177 后 143 → 凭票直连、握手应答是首帧、补拉 140 → 非法行动 1005 → 合法行动先应答、随后 139 → "
+                + "同票重连顶替旧连接 → 挂机打到 150 后 FIN、大厅没有 150 → 终局后旧票被拒 → PVP 两人都交才结算、收集阶段超时结算、视角裁剪 → "
                 + "补签与开局票逐字节相同、非成员 1005 → 幂等建房不重推 → 销毁只见 FIN → 强制平局 150 DRAW → 观战 161 / 158 / 166、"
                 + "165 应答后 FIN 无 166、清退 166 REMOVED → 指标增长；--expect-dev deny 只核对 dev 接口 403 与大厅拒绝\n");
         out.append("  battle-edge battle 直连面负面用例（A / B 两个新号，每条新建连接）：握手前发请求 / 发大厅握手类型 / 坏校验和 → 无回包被关；"
@@ -599,6 +642,22 @@ public record RobotOptions(
         out.append("  match-5v5 5V5 排队（10 个新号，可选；前置同 battle-smoke）：按次序逐个 157 {mode = 1} 受理 → 十人收到同一个 battle_id 的 "
                 + "177 / 143 → 评分相同按入队次序蛇形分队 0,1,1,0,0,1,1,0,0,1 → 全员直连挂机打到 150 → 评分查询每人 games + 1；"
                 + "结尾写 MATCH_5V5_OK … 或 MATCH_5V5_FAIL step=… reason=…\n");
+        out.append("  craft-proxy-smoke 宗师开摊、别人找他代制技能书（宗师 M、买家 B 两个新号；需要 dev 运行模式）：找没开摊的 M、找不存在的玩家号都回 28030 → "
+                + "M 用 GM 发的料制书到宗师档（每本熟练度 +1，约 20 秒）→ 开摊、B 的摊位列表里有他 → 肯付的上限低于报价 28039 → "
+                + "M 发 LeaveGame 下线后同一笔单仍回 28039（条款出自现读的 Redis 目录条目）→ 备料成交：署名是 M、银两正好少「制书价 + 代工费」→ "
+                + "原样重发按重放作答、不再扣钱 → M 重登收摊后再下单 28030；"
+                + "结尾写 CRAFT_PROXY_SMOKE_OK master=… buyer=… master_self_crafts=… fee=… craft_cost=… book=… buyer_gold=… 或 CRAFT_PROXY_SMOKE_FAIL step=… reason=…\n");
+        out.append("  tournament-registration-smoke 群仙问道赛报名（队长、队员与一个 1 级号，单场 3 人时 4 个新号；需要切片带 game-match 与 dev 运行模式）："
+                + "不在报名期先用 GM 推到报名期 → 1 级号建队、接受邀请都回 16079 → GM 升到参赛等级后建队、入队、排首发、锁定报名 → 总览读回；"
+                + "结尾写 TOURNAMENT_REGISTRATION_SMOKE_OK squad_id=… season=… members=… elapsed=…s 或 TOURNAMENT_REGISTRATION_SMOKE_FAIL step=… reason=…\n");
+        out.append("  tournament-season-smoke 群仙问道赛一整季，6–12 分钟（观众加两支队，单场 3 人时 7 个新号；另需 game-battle、Kafka 与奖励邮件）："
+                + "GM 推到全新赛季 → 报名、助威 → 海选打满保底场次 → 两强决赛逐局开打（队长就绪、局间到点自动开、局间提前就绪各一次；观众喝彩与说话）→ "
+                + "match 自己结算 → 领冠军 / 亚军 / 助威档、预测按冠军结算 → 下一季；"
+                + "结尾写 TOURNAMENT_SEASON_SMOKE_OK season=… champion_squad=… final_games=… auto_launched_games=… 或 TOURNAMENT_SEASON_SMOKE_FAIL step=… reason=…\n");
+        out.append("  tournament-bracket-smoke 群仙问道赛 8 强对阵树，6–12 分钟（观众加五支队，单场 3 人时 16 个新号；前提同上）："
+                + "海选打一个环、每队两场 → 核对种子、轮空与季军战 → 观众助威 1 号、预测两场 → 只有 5 号种子就绪时 GM 推进到结算 → "
+                + "名次按种子号是 1、2、3、5、4，各档奖励与两条预测都对得上 → 下一季；"
+                + "结尾写 TOURNAMENT_BRACKET_SMOKE_OK season=… champion_squad=… bracket=8 … 或 TOURNAMENT_BRACKET_SMOKE_FAIL step=… reason=…\n");
         out.append("  travel    跨 zone 传送往返（A、B 两个新号，批次 5.4；需要 GAME_ZONES=2 的切片——两个区各有 gate 与 scene 且都在区服列表里，"
                 + "另需 dev 运行模式）：区服列表里 --zone 与 --visit-zone 都是 OPEN（否则失败 step=preflight）→ A、B 经 --zone 登录，"
                 + "A 的归属区是 --zone、登录期间没有 124、GM 加金币得出发值 → 226 的同步拒绝（目标为 0 或本区 3024、表外地图 3007、在队 3026）→ "
@@ -656,7 +715,7 @@ public record RobotOptions(
         try {
             return Scenario.valueOf(arg.toUpperCase(Locale.ROOT).replace('-', '_'));
         } catch (IllegalArgumentException e) {
-            throw new UsageException("未知子命令：" + arg + "（只有 smoke / movement / currency / attribute / audit / guard / bag / features / skill / pet / token / reconnect / zones / queue / ratelimit / drain / friend / chat / killswitch / team / guild / guild-economy / trade / rollback / cross-node / mirror / dungeon / battle / battle-edge / battle-settle / battle-smoke / battle-cross-zone / match-activity / match-5v5 / pve-team-size / channel-smoke / travel / travel-abandon / travel-long / ordering-smoke）");
+            throw new UsageException("未知子命令：" + arg + "（只有 smoke / movement / currency / attribute / audit / guard / bag / features / skill / pet / token / reconnect / zones / queue / ratelimit / drain / friend / chat / killswitch / team / guild / guild-economy / trade / rollback / cross-node / evacuate / evacuate-nowhere / evacuate-shutdown / node-loss / mirror / dungeon / battle / battle-edge / battle-settle / battle-smoke / battle-cross-zone / match-activity / match-5v5 / pve-team-size / channel-smoke / craft-proxy-smoke / tournament-registration-smoke / tournament-season-smoke / tournament-bracket-smoke / travel / travel-abandon / travel-long / ordering-smoke）");
         }
     }
 
@@ -673,6 +732,18 @@ public record RobotOptions(
     /** travel 的三个子命令（共用 {@link TravelScenario} 与 {@link TravelOptions}）。 */
     static boolean isTravel(Scenario scenario) {
         return scenario == Scenario.TRAVEL || scenario == Scenario.TRAVEL_ABANDON || scenario == Scenario.TRAVEL_LONG;
+    }
+
+    /** 场景节点疏散与丢失的四个子命令（共用 {@link EvacuationScenario}）。 */
+    static boolean isEvacuation(Scenario scenario) {
+        return scenario == Scenario.EVACUATE || scenario == Scenario.EVACUATE_NOWHERE || scenario == Scenario.EVACUATE_SHUTDOWN
+                || scenario == Scenario.NODE_LOSS;
+    }
+
+    /** 群仙问道赛的三个子命令。 */
+    static boolean isTournament(Scenario scenario) {
+        return scenario == Scenario.TOURNAMENT_REGISTRATION_SMOKE || scenario == Scenario.TOURNAMENT_SEASON_SMOKE
+                || scenario == Scenario.TOURNAMENT_BRACKET_SMOKE;
     }
 
     /** 带可选跨区步骤的子命令；require 不能退化为单区通过。 */

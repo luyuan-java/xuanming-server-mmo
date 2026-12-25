@@ -1,0 +1,163 @@
+# 登录侧告警：区服入口与排队（game-gateway），通行证核对、账号注销、离线托管归位、排空换 gate（game-login），合服映射（game-login / game-friend）。
+# 与主仓 login-alerts、gateway-zone-health-alerts、gateway-zone-policy-alerts 同义的规则阈值相同。主仓判 etcd 里停写的 gate、没写健康汇总的区、
+# 没发布出去的区服策略，这几条 Java 没有对应的状态：gate 停写 15 秒后就不在目录里，网关与 login 直接读区服表。
+# 指标名、类型与标签取值由 game-robot 的 AlertRuleMetricsTest 逐条对照代码里的注册处。
+# 安装：kubectl apply -n observability -f deploy/k8s/login-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: login-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    # 每个 game-gateway 看到的都是全部区，读数相同，取 max 只出一条。
+    - name: game-gateway-zones.rules
+      interval: 30s
+      rules:
+        - alert: GameQueueDispatcherNotExactlyOne
+          # 排队关着时没有这条序列，规则不响。for 盖住换主：持锁副本被强杀时锁最多再留 30 秒
+          expr: |
+            sum by (namespace) (game_gateway_queue_dispatcher_leader) != 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "登录排队有 {{ $value | printf \"%.0f\" }} 个放行者，应当恰好 1 个"
+            description: "0 个：没有 game-gateway 拿得到放行锁，排着的玩家一个都放不进来，后来的人也只能接着排。先查 Redis 能不能写，再看 game-gateway 日志里放行循环的报错。2 个以上：各副本连的 Redis 或 game.namespace 不一致，各按自己看到的空位放人，会多放。"
+        - alert: GameLoginQueueFull
+          expr: |
+            sum by (namespace) (increase(game_gateway_queue_full_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "登录排队已满，新玩家进不了队"
+            description: "过去 5 分钟约 {{ $value | printf \"%.0f\" }} 次请求因队列到了 game.gateway.queue.max-queue-length 没有入队：玩家只拿到 30–40 秒后重试的提示，没有排位；已经在排的人不受影响。区号看 game-gateway 日志「登录排队已满，拒绝入队」。确实人多就给该区加 gate、调高 zone_config.capacity；要调大队列上限，先核对 Redis 的内存余量。"
+        - alert: GameZoneWithoutGate
+          expr: |
+            max by (namespace) (game_gateway_zone_gate_problems{problem="no_gate"}) > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $value }} 个开放的区一台能连的 gate 都没有"
+            description: "区服列表把这些区显示成维护中，玩家进不来。区号看 game-gateway 日志「gate problems of open zones changed」里的 NO_GATE。查该区的 game-gate 是否在跑、注册的客户端地址对不对。确实要关这个区，就把区服状态改成维护或关闭。"
+        - alert: GameZoneNoEligibleGate
+          expr: |
+            max by (namespace) (game_gateway_zone_gate_problems{problem="none_eligible"}) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value }} 个开放的区没有完全合格的 gate，新玩家只能分到排空中或快满的 gate"
+            description: "这些区的 gate 要么被标了排空，要么人数到了 max-connections 的 90%。票照签，但到了硬上限会被 gate 拒绝，排空中的 gate 随后还要把人改派走。区号看 game-gateway 日志「gate problems of open zones changed」里的 NONE_ELIGIBLE。全被标了排空，多半是误标或缩容选多了；都到水位就加 gate 副本。"
+        - alert: GameZoneCapacityAboveGates
+          expr: |
+            max by (namespace) (game_gateway_zone_gate_problems{problem="capacity_above_gates"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value }} 个开放的区，gate 装不下 zone_config.capacity 写的人数"
+            description: "在接客的 gate 到 max-connections 的 90% 一共能接的人数比区服目录的容量小，排队会按 gate 的数提前拦人。不断线、不多放，是容量规划与实际不符：gate 副本太少，或有 gate 挂了、在排空。区号看 game-gateway 日志「gate problems of open zones changed」里的 CAPACITY_ABOVE_GATES。加 gate 副本，或把 zone_config.capacity 调到 gate 承载以内。"
+        - alert: GameZoneHealthProbeStale
+          # 按副本判：一个副本读不到，只有它回的列表退化，而且上面三条在它这里不再更新
+          expr: |
+            max by (namespace, instance) (game_gateway_zone_health_snapshot_age_seconds) > 60
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 超过 1 分钟没有成功探测过区服"
+            description: "它回的区服列表不带负载档，区服故障也不会自动显示维护。看这个副本的日志「区服健康探测连续失败」：要么读不到区服表，要么读不到 Redis 里的 gate / scene 目录。"
+        - alert: GameNoZoneAcceptsNewCharacters
+          # 全服维护时没有开放的区，前半个条件不成立，不响
+          expr: |
+            max by (namespace) (game_gateway_zones_open) > 0 and max by (namespace) (game_gateway_zones_accepting_new_players) == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $value }} 个区开放，但没有一个能创建新角色"
+            description: "开放的区全部暂停了创建角色（手工关的，或角色数到了 zone_config.role_capacity 被自动关上），新玩家选哪个区都建不了角，老玩家不受影响。自动关上的看 game-gateway 日志「区服注册角色数达到软上限」。处置：开放预备好的新区；或经 game-data 调高上限（PUT /admin/zones/{id}/role-capacity）再重开创角（POST /admin/zones/{id}/create-role/open）。"
+        - alert: GameRoleCapacityCheckFailing
+          expr: |
+            sum by (namespace) (increase(game_gateway_role_capacity_check_total{outcome="error"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "网关持续问不到区里的角色数"
+            description: "设了角色上限的区到了上限也不会自动暂停创角（问不到时刻意不关）。看 game-gateway 日志「角色上限守卫」：game-gateway 到 game-login 的调用，或 game-login 数角色时读库出错。期间要控制导量，先手工关闭创角。"
+    - name: game-login-accounts.rules
+      interval: 30s
+      rules:
+        - alert: GamePassportCheckFailing
+          # 按占比判：偶发超时不报；通行证或管理凭据出问题时几乎每次都是 error。没人登录、刷新时分母为 0，不响
+          expr: |
+            sum by (namespace) (rate(game_login_passport_session_check_total{result="error"}[10m]))
+            / sum by (namespace) (rate(game_login_passport_session_check_total[10m])) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "game-login 核对不了官方通行证，改密、封禁踢不掉游戏登录"
+            description: "一半以上的核对没能问到通行证，登录与刷新照常放行：玩家登录不受影响，但在通行证里改密、被封、被删的账号，游戏令牌还在续期。查通行证的内网地址、管理凭据是否与通行证后台一致、通行证是否在线；game-login 日志搜「[passport]」。"
+        - alert: GamePassportMassRevocation
+          expr: |
+            sum by (namespace) (increase(game_login_passport_session_check_total{result="user_gone"}[10m])) > 20
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "game-login 在成批吊销「通行证里查不到」的账号并踢下线"
+            description: "10 分钟内 {{ $value | printf \"%.0f\" }} 次判「通行证里没有这名用户」，整号吊销并踢下线。除了通行证后台成批删用户，最可能是通行证地址指到了另一套也接受我们凭据的通行证（例如从别的环境拷了库）：那边谁都查不到，玩家每刷新一次就被踢一个。立刻核对地址指向本环境的通行证；被误吊销的玩家重新登录即可。"
+        - alert: GameAccountDeletionOverdue
+          expr: |
+            max by (namespace) (game_login_account_deletion_overdue) > 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value }} 个账号的注销冷静期满超过 24 小时还没删完"
+            description: "对玩家承诺的注销没有兑现。game-login 日志搜「[account-deletion]」：有角色还不能删（在交易、在别处持有），或某一步一直出错。"
+        - alert: GameAccountDeletionPurgeStuck
+          expr: |
+            max by (namespace) (game_login_account_deletion_oldest_removal_age_seconds) > 3600
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "有角色已删、各服务里他的数据超过 1 小时还没清完"
+            description: "game-login 每 30 秒请各服务清一遍，清完才结案。日志搜「[account-deletion] participant purge failed」看是哪个服务：不可达，还是一直清不完。"
+        - alert: GameHostedRoleNotReturning
+          # 一名角色 300 秒查一次，窗口取两拍；scene 重启途中的一次不响
+          expr: |
+            sum by (namespace, result) (increase(game_login_hosted_homings_total{result=~"no_scene|error"}[10m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "离线托管的角色掉出世界后一直放不回去（{{ $labels.result }}）"
+            description: "买了挂机月卡的玩家下线后本应留在世界里。no_scene：所在区没有可用的场景节点，或目标节点不收；error：读库、scene-manager 或目标节点的调用出错。game-login 日志搜「hosted homing」，带角色号与区号。"
+        - alert: GameGateMigrationSignFailing
+          # 按占比判：个别失败 gate 10 秒后会重试
+          expr: |
+            sum by (namespace) (rate(game_login_gate_migration_signs_total{result=~"no_secret|no_identity|no_target|failed"}[5m]))
+            / sum by (namespace) (rate(game_login_gate_migration_signs_total{result!="disabled"}[5m])) > 0.5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "排空中的 gate 拿不到换 gate 的票，在线玩家迁不走"
+            description: "迁不走的玩家要等到 gate 下线时断线重连。看 game_login_gate_migration_signs_total 的 result：no_secret = game-login 没配 GAME_GATE_TOKEN_SECRET；no_identity = gate 报上来的身份不全；no_target = 本区没有别的合格 gate，先加副本再排空；failed = 读不到 gate 目录或排空标记。"
+        - alert: GameMergedZoneMapNotRefreshing
+          expr: |
+            sum by (namespace, job, instance) (increase(game_merged_zone_refreshes_total{result="error"}[3m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.job }} 的 {{ $labels.instance }} 读不到合服映射，在用旧的一份"
+            description: "这段时间里新合的区在它眼里还是原来的区。查它到数据库的连接，以及 zone_merged_into 有没有写坏（成环、0 区）。不要重启它：启动时读不到这张表就起不来，现在至少还有旧映射可用。"

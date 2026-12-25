@@ -3,9 +3,9 @@ package com.game.gateway.queue;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -19,8 +19,13 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class QueueTokens {
 
+    /**
+     * 令牌的绝对有效期（同 Go queueTokenMaxAge）：令牌只回答「这张票还能不能用」，条目空闲多久算过期由 Redis 侧的 TTL 管——
+     * 拿条目的空闲有效期（1 h）当令牌有效期，老老实实轮询超过 1 h 的人会被打回队尾。
+     */
+    public static final Duration MAX_AGE = Duration.ofHours(24);
+
     private static final String VERSION = "v1";
-    private static final Pattern QUEUE_ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
     private static final int MAX_TOKEN_CHARS = 256;
 
     private final SecretKeySpec key;
@@ -36,10 +41,6 @@ public final class QueueTokens {
 
     /** 验过的令牌内容。 */
     public record Claims(String queueId, int zoneId, long expireEpochSec) {
-    }
-
-    public static String newQueueId() {
-        return UUID.randomUUID().toString();
     }
 
     public String sign(String queueId, int zoneId, long expireEpochSec) {
@@ -72,7 +73,7 @@ public final class QueueTokens {
             return Optional.empty();
         }
         String[] parts = new String(body, StandardCharsets.US_ASCII).split(Pattern.quote("."), -1);
-        if (parts.length != 4 || !VERSION.equals(parts[0]) || !QUEUE_ID.matcher(parts[1]).matches()) {
+        if (parts.length != 4 || !VERSION.equals(parts[0])) {
             return Optional.empty();
         }
         try {

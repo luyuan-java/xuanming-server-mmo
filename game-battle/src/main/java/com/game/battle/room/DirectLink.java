@@ -15,8 +15,8 @@ import java.util.Objects;
  * <p>写出顺序（实现方保证，评审逐条核对）：
  * <ul>
  *   <li>{@link #send}：立刻 {@code writeAndFlush}，同一条连接上的帧按调用顺序上线；</li>
- *   <li>R2：直连面在处理器（{@code BattleRoomService.submit / setAuto / ...}）<b>返回之后</b>才写这次请求的应答，所以处理器里推出的
- *       139 / 150 / 166 先于应答；</li>
+ *   <li>R2：直连面在处理器（{@code BattleRoomService} 的上行方法）<b>返回之后</b>才写这次请求的应答，所以处理器里推出的帧
+ *       （投降表决与它促成的 150 / 166、变阵与亮牌）先于应答；回合结果 139 / 158 由回合计时器推，总在促成它的那条应答之后；</li>
  *   <li>R3：{@link #closeGracefully} 之后，本次请求的应答（若有）仍会写出，然后才是 FIN；</li>
  *   <li>R7：{@link #closeNow} 立即关，不再发任何帧。</li>
  * </ul>

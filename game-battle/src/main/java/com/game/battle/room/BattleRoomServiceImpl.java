@@ -82,8 +82,8 @@ import org.slf4j.LoggerFactory;
  * 内部无锁。计时器回调捕获房间对象，执行时比较对象身份（{@code rooms.find(id) == room && !room.closed}，§11 N14），
  * Destroy 之后同 id 重建时旧回调打不到新房间。
  *
- * <p><b>R8</b>：{@link #resolveRound} 可能当场收尾并删房，调用方必须在调用之前填完应答、之后不再碰房间（它返回 {@link RoundOutcome}，
- * 不返回房间）。出站端口与大厅回落的异常一律吞掉并打 ERROR：外部缺陷不能把房间的收尾流程打断在半路。
+ * <p><b>R8</b>：{@link #resolveRound} 可能当场收尾并删房，所以只由回合计时器调，请求处理里从不直接结算（{@link #scheduleNextRound}）。
+ * 出站端口与大厅回落的异常一律吞掉并打 ERROR：外部缺陷不能把房间的收尾流程打断在半路。
  */
 public final class BattleRoomServiceImpl implements BattleRoomService {
 
@@ -99,15 +99,6 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     static final int SPECTATE_FULL = MatchErrorTip.match_error.kMatchSpectateFull_VALUE;
     static final int PLAYER_NOT_FOUND_IN_SESSION = common_error.kPlayerNotFoundInSession_VALUE;
 
-    /** 一回合结算之后房间的去向（R8）。 */
-    enum RoundOutcome {
-        /** 未分胜负，房间还在，下一回合已装填。 */
-        ONGOING,
-        /** 已分胜负，房间已收尾并从表里移除。 */
-        FINISHED,
-        PENDING_RESULT
-    }
-
     private final RoomDependencies deps;
     private final BattleScheduler scheduler;
     private final BattleClock clock;
@@ -121,8 +112,12 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     private CompletableFuture<ShutdownReport> shutdown;
     private Cancellable shutdownTimeout=Cancellable.NONE;
     private boolean outcomeCommitsStopped;
+    /** 终局滞留的房间数（指标抓取线程也读）。 */
+    private final AtomicInteger stuckOutcomeRooms = new AtomicInteger();
+    private Cancellable stuckOutcomeReport = Cancellable.NONE;
     private volatile boolean autoHumanLikePveAiEnabled = true;
     private com.game.battle.ai.PveLlmDirector pveLlmDirector;
+    private java.util.function.LongConsumer beforeCreateBattleReply = battleId -> { };
 
     public BattleRoomServiceImpl(RoomDependencies deps) {
         this.deps = Objects.requireNonNull(deps, "deps");
@@ -144,6 +139,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                 roomCount.decrementAndGet();
             }
         });
+        metrics.bindStuckOutcomeRooms(stuckOutcomeRooms::get);
     }
 
     /** 构造时给的依赖（装配与测试核对用）。 */
@@ -157,11 +153,17 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     }
 
     @Override
+    public void setBeforeCreateBattleReply(java.util.function.LongConsumer action) {
+        this.beforeCreateBattleReply = Objects.requireNonNull(action, "action");
+    }
+
+    @Override
     public void setPveLlmDirector(com.game.battle.ai.PveLlmDirector director) {
         if (this.pveLlmDirector != null && this.pveLlmDirector != director) {
             this.pveLlmDirector.stop();
         }
         this.pveLlmDirector = director;
+        metrics.bindPveLlmDirector(director);
     }
 
     // ===================================================================================== 控制面
@@ -172,7 +174,6 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                 .setSpectatorOperationId(request.getSpectatorOperationId()).setTargetInstanceId(observerOperations.instance()).build();
     }
     @Override public boolean containsBattle(long battleId){scheduler.assertInLoop();return rooms.find(battleId)!=null;}
-    @Override public boolean resultCommitPending(long battleId){scheduler.assertInLoop();var room=rooms.find(battleId);return room!=null&&room.pendingCompletion!=null;}
 
     @Override
     public CreateBattleResponse createBattle(CreateBattleRequest request, RoomOrigin origin) {
@@ -222,6 +223,9 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             log.error("[battle] ignored invalid team battle script battle_id={} detail={}",
                     Long.toUnsignedString(battleId), rejection);
         }
+        for (String warning : engine.garrisonWarnings()) {
+            log.warn("[battle] stale guild garrison snapshot battle_id={} detail={}", Long.toUnsignedString(battleId), warning);
+        }
         // 6 整场期限：deadline_ms ≤ now（不只是没填）一律取兜底；必须在签票之前落到房间上
         long now = clock.epochMillis();
         long deadlineMs = request.getDeadlineMs();
@@ -241,6 +245,9 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             if (snapshot.getMinorPlayDeadlineMs() != 0L) {
                 room.minorPlayLimits.put(snapshot.getPlayerId(),
                         new BattleRoom.MinorPlayLimit(snapshot.getMinorPlayDeadlineMs()));
+            }
+            if (snapshot.getAfkHostingUntilMs() != 0L) {
+                room.afkHostingUntilMs.put(snapshot.getPlayerId(), snapshot.getAfkHostingUntilMs());
             }
         }
         // 7 fail-closed 预签：插表、装计时器、推送、发确认之前给全体参战者签好；任一人签不出整局拒绝，零副作用
@@ -273,21 +280,17 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             // 论剑 V3 战前 15 秒明牌变阵期：延迟录制回放起点与第 1 回合计时至亮牌开打后。
             armPrepTimer(room);
         } else {
-            armRoundTimer(room);
+            beginFirstRound(room);
             maybeRequestSlowBrainAdvice(room);
         }
         BattleStateS2C start = fullState(room);
         if (request.getRecordReplay() && !inPrepPhase) {
-            room.replay = new BattleReplayRecorder(request, deps.tableFingerprint(), BattleViews.forObserver(start));
+            room.replay = new BattleReplayRecorder(request, deps.tableFingerprint(), engine.replayActorBuilds(),
+                    BattleViews.forObserver(start));
         }
         for (Map.Entry<Long, BattleRouting> entry : room.routingByPlayer.entrySet()) {
             long playerId = entry.getKey();
-            ViewerState view = BattleViews.forParticipant(start, playerId, engine.selfItems(playerId),
-                    engine.surrenderVoteForViewer(playerId),
-                    engine.prepStateForViewer(playerId, room.prepDeadlineMs),
-                    engine.teamPingsForViewer(playerId),
-                    engine.standbyPetsForViewer(playerId),
-                    engine.summonPetRemaining(playerId));
+            ViewerState view = participantView(room, start, playerId);
             // 177 先于 143（R5、O1）：同一批交给出口，经 gate 时是一条 GatePush{message_batch}
             outbound.pushLobby(battleId, playerId, room.directOf(playerId), List.of(
                     outbound.announcement(Notify.BATTLE_ASSIGNED, assignments.get(playerId)),
@@ -302,13 +305,15 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                 Long.toUnsignedString(battleId), request.getPlayersCount(), Integer.toUnsignedString(request.getBattleConfigId()),
                 request.getMatchMode(), Long.toUnsignedString(deadlineMs), origin, request.getActivityContext().getKindValue(),
                 request.getActivityContext().getActivityId());
+        beforeCreateBattleReply.accept(battleId);
         return response.setAdoptedOutcomeProtocolVersion(room.originalCreate.getOutcomeProtocolVersion())
                 .setTargetInstanceId(deps.identity().instanceId()).build();
     }
 
     /**
      * 建房第 1–2 步的纯判定（{@code room.cpp:499-521}）：{@code battle_id == 0} 或没有玩家；任一快照的 {@code routing.gate_instance_id}
-     * 或 {@code scene_instance_id} 为空（出站防僵尸过滤会被关掉，打完也送不回结果）。通过返回 null，否则返回日志用的原因。
+     * 或 {@code scene_instance_id} 为空（出站防僵尸过滤会被关掉，打完也送不回结果）。开战时离线托管的人没有大厅连接，gate 路由
+     * 本来就是空的，只要求 scene 路由。通过返回 null，否则返回日志用的原因。
      */
     static String invalidReason(CreateBattleRequest request) {
         if(request.getOutcomeProtocolVersion()>1||request.getOutcomeProtocolVersion()==1
@@ -324,7 +329,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             }
             humanCount++;
             BattleRouting routing = snapshot.getRouting();
-            if (routing.getGateInstanceId().isEmpty() || routing.getSceneInstanceId().isEmpty()) {
+            if ((routing.getGateInstanceId().isEmpty() && !snapshot.getOfflineHosted()) || routing.getSceneInstanceId().isEmpty()) {
                 return "路由信息不完整: player_id=" + Long.toUnsignedString(snapshot.getPlayerId()) + " gate_instance_id="
                         + routing.getGateInstanceId() + " scene_instance_id=" + routing.getSceneInstanceId();
             }
@@ -338,10 +343,16 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     @Override
     public void destroyBattle(DestroyBattleRequest request) {
         scheduler.assertInLoop();
-        if (resultCommitPending(request.getBattleId())) return;
         BattleRoom room = rooms.find(request.getBattleId());
         if (room == null) {
             log.info("DestroyBattle 幂等命中 battle_id={} reason={}", Long.toUnsignedString(request.getBattleId()), request.getReason());
+            return;
+        }
+        if (!room.originalCreate.getPlacementOperationId().isEmpty()) {
+            // 全球匹配建的房间只由 match 的持久决定收尾（基线 battle_room_manager.cpp HandleDestroyBattle）。没有原操作的只剩本地凑单与 dev：
+            // 它们没有持久决定可等，GatherPipeline 把成功应答当作「房间已不在」去解冻玩家，所以照旧回滚
+            log.info("DestroyBattle ignored: room still exists and only a match decision can end it battle_id={} reason={}",
+                    Long.toUnsignedString(room.battleId), request.getReason());
             return;
         }
         // 补偿 / 回滚：不结算、不发结果事件、不通知 scene（已 FIGHTING 的玩家冻结到期限，由 scene reaper 解除，Q5）
@@ -396,14 +407,20 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                     eBattleOutcome.BATTLE_OUTCOME_ONGOING,Disconnect.SHUTDOWN);
             closeDirectConnections(room,Disconnect.SHUTDOWN);
             if(room.pendingCompletion!=null&&room.originalCreate.getOutcomeProtocolVersion()==1){
-                if(!budget.isZero())attemptResultCommit(room,room.pendingCompletion);
+                if(!budget.isZero()&&!room.pendingCompletion.stuck)attemptResultCommit(room,room.pendingCompletion);
             }else{
                 eraseRoom(room,RoomEnd.ABORTED);
             }
         }
-        if(budget.isZero()||pendingSqlOutcomes().isEmpty())finishShutdown();
+        if(budget.isZero()||outcomesFlushed())finishShutdown();
         else shutdownTimeout=scheduler.after(budget.toMillis(),this::finishShutdown);
         return shutdown;
+    }
+
+    /** 停机不等滞留的房间（C++ {@code NeedsShutdownOutcomeFlush}）：它们照样列进停机报告，由 match 裁决。 */
+    private boolean outcomesFlushed() {
+        return rooms.sum(room -> room.pendingCompletion != null && !room.pendingCompletion.stuck
+                && room.originalCreate.getOutcomeProtocolVersion() == 1 ? 1 : 0) == 0;
     }
 
     private List<UnconfirmedOutcome> pendingSqlOutcomes(){
@@ -685,7 +702,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
      *
      * <p>按场串行（{@link BattleRoom#spectateTail}）：上一帧有结局（失败也算）才发这一帧，所以同一场的帧到达 gate 的顺序就是这里的调用顺序。逻辑线程不等：上一帧还没结局时，
      * 这一帧在它的 Redisson 回调线程上发出。回调链只捕获帧与端口、不捕获房间，房间收尾之后还没发完的帧（含 END）照常发完。
-     * Redis 故障时积压有上界：单帧的结局最长约 2 × {@code worstCaseCommandMillis}（8.4 s），回合不短于 2 s、整场不超过期限，一场至多积压约 150 帧。
+     * Redis 故障时积压有上界：单帧的结局最长约 2 × {@code worstCaseCommandMillis}（8.4 s），整场不超过期限，积压的帧数不超过这一场的回合数。
      */
     private void publishSpectateFrame(BattleRoom room, com.game.proto.contracts.kafka.eSpectateFrameKind kind, int round, MessageContent frame) {
         room.lastSpectateRound = round;
@@ -898,8 +915,26 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             if (room.isObserver(playerId)) {
                 // 观众断线：宽限内重连照常观战，到期仍未重连就回收座位
                 armObserverGrace(room, playerId, RoomConstants.OBSERVER_RECONNECT_GRACE_MS, ObserverReclaim.RECONNECT_TIMEOUT);
+            } else if (room.isParticipant(playerId)) {
+                hostDisconnectedPlayer(room, playerId);
             }
         }
+    }
+
+    /** 参战者直连断开且挂机月卡未到期时转为自动。不替他保存自动指令：那是玩家自己点「自动」时才做的选择。 */
+    private void hostDisconnectedPlayer(BattleRoom room, long playerId) {
+        Long untilMs = room.afkHostingUntilMs.get(playerId);
+        if (untilMs == null || Long.compareUnsigned(clock.epochMillis(), untilMs) >= 0
+                || room.pendingCompletion != null) {
+            return;
+        }
+        // 已阵亡 / 已逃 / 变阵期 / 已是托管：引擎内自有判定，置不上就跳过
+        if (room.engine.setActorAuto(playerId, true) != SUCCESS) {
+            return;
+        }
+        log.info("Battle player disconnected with an active AFK pass; switched to auto battle_id={} player_id={}",
+                Long.toUnsignedString(room.battleId), Long.toUnsignedString(playerId));
+        scheduleNextRound(room);
     }
 
     @Override
@@ -936,14 +971,11 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             }
             return response.setErrorMessage(tip(validation != 0 ? validation : INVALID_PARAMETER)).build();
         }
-        boolean allReady = room.engine.submitOwnedAction(playerId, actorId, request.getAction());
-        // R8：应答在结算之前填完；结算可能当场删房
-        SubmitBattleActionResponse built = response.build();
-        if (allReady) {
-            // 全员就绪当场结算（全自动房间里挂机玩家的合法提交也会，B2 照搬）
-            resolveRound(room, RoundTrigger.ALL_READY);
+        // 上一回合还在演就交来的指令照收；指令齐了也要等到收集阶段开始才开打，不切断别人正在看的动画
+        if (room.engine.submitOwnedAction(playerId, actorId, request.getAction())) {
+            scheduleNextRound(room);
         }
-        return built;
+        return response.build();
     }
 
     @Override
@@ -959,16 +991,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             room.engine.markPlayerEntered(playerId);
         }
         BattleStateS2C full = fullState(room);
-        ViewerState view = room.isParticipant(playerId)
-                ? BattleViews.forParticipant(full, playerId, room.engine.selfItems(playerId),
-                        room.engine.surrenderVoteForViewer(playerId),
-                        room.pendingCompletion == null
-                                ? room.engine.prepStateForViewer(playerId, room.prepDeadlineMs)
-                                : null,
-                        room.engine.teamPingsForViewer(playerId),
-                        room.engine.standbyPetsForViewer(playerId),
-                        room.engine.summonPetRemaining(playerId))
-                : observerView(room, full);
+        ViewerState view = room.isParticipant(playerId) ? participantView(room, full, playerId) : observerView(room, full);
         return view.state();
     }
 
@@ -990,19 +1013,20 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             return response.setErrorMessage(tip(INVALID_PARAMETER)).build();
         }
         if(room.pendingCompletion!=null)return response.setErrorMessage(tip(SERVICE_UNAVAILABLE)).build();
-        // 置位前采样就绪态，判断本次置位是否造成「未就绪 → 全员就绪」的翻转
-        boolean wasAllReady = room.engine.allPlayersReady();
         int result = room.engine.setActorAuto(playerId, request.getEnabled());
         if (result != SUCCESS) {
-            // Java 引擎成功码是 1000（engine-spec D2）；0 不是 tip，兜底成 1005
+            // 成功码是 1000（与基线一致）；0 不是 tip，兜底成 1005
             return response.setErrorMessage(tip(result != 0 ? result : INVALID_PARAMETER)).build();
         }
-        SetAutoBattleResponse built = response.build();
-        // 只在翻转时立即结算：已全员就绪的房间重复开启不加速；关闭永不触发结算
-        if (request.getEnabled() && !wasAllReady && room.engine.allPlayersReady()) {
-            resolveRound(room, RoundTrigger.AUTO_FLIP);
+        if (request.getEnabled()) {
+            room.engine.saveAutoCommands(playerId, request.getCarriedCommandsList());
         }
-        return built;
+        // 开关自动只影响「指令齐了没有」，三个时刻不变，反复开关拖不了时间
+        scheduleNextRound(room);
+        return response.setActionWindowStartMs(room.actionWindowStartMs)
+                .setActionDeadlineMs(room.actionDeadlineMs)
+                .addAllAutoCommands(room.engine.autoCommands(playerId))
+                .build();
     }
 
     @Override
@@ -1044,8 +1068,8 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         // 在推进投降终局前冻结可见态，避免 Match SQL 确认 COMPLETE 前对外泄露终局 outcome。
         BattleStateS2C visibleBefore = fullState(room);
         TurnBattleEngine.SurrenderVoteResult voteResult = room.engine.submitSurrenderVote(playerId, request.getAgree());
-        if (voteResult.errorTip() != 0) {
-            return response.setErrorMessage(tip(voteResult.errorTip())).build();
+        if (voteResult.errorTip() != SUCCESS) {
+            return response.setErrorMessage(tip(voteResult.errorTip() != 0 ? voteResult.errorTip() : INVALID_PARAMETER)).build();
         }
         response.setVoteState(voteResult.voteState());
         SurrenderBattleResponse built = response.build();
@@ -1104,8 +1128,8 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                 request.getUpdateBannedSkills(), request.getBannedSkillIdsList(),
                 request.getUpdateProtectedSkill(), request.getProtectedSkillId(),
                 request.getUpdateClonedSkills(), request.getClonedSkillIdsList());
-        if (res.errorTip() != 0) {
-            return response.setErrorMessage(tip(res.errorTip())).build();
+        if (res.errorTip() != SUCCESS) {
+            return response.setErrorMessage(tip(res.errorTip() != 0 ? res.errorTip() : INVALID_PARAMETER)).build();
         }
         BattlePrepState selfPrep = res.prepState().toBuilder()
                 .setDeadlineMs(room.prepDeadlineMs)
@@ -1155,8 +1179,8 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         room.engine.markPlayerEntered(playerId);
         TurnBattleEngine.BattlePingResult res = room.engine.submitBattlePing(
                 playerId, request.getTargetActorId(), request.getKind());
-        if (res.errorTip() != 0) {
-            return response.setErrorMessage(tip(res.errorTip())).build();
+        if (res.errorTip() != SUCCESS) {
+            return response.setErrorMessage(tip(res.errorTip() != 0 ? res.errorTip() : INVALID_PARAMETER)).build();
         }
         SendBattlePingResponse built = response.setPing(res.ping()).build();
         OptionalInt actorTeam = room.engine.teamIndexOfPlayer(playerId);
@@ -1201,7 +1225,6 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     /** 装填战前明牌变阵（及每队 3 禁招）倒计时；到期自动锁阵亮牌开打。 */
     private void armPrepTimer(BattleRoom room) {
         long timeoutMs = room.engine.prepTimeoutMs();
-        room.actionDeadlineMs = 0L;
         room.prepDeadlineMs = clock.epochMillis() + timeoutMs;
         room.prepTimer = scheduler.after(timeoutMs, () -> {
             if (isCurrent(room)) {
@@ -1221,16 +1244,14 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         if (!room.engine.finalizePrepPhase()) {
             return;
         }
-        armRoundTimer(room);
+        beginFirstRound(room);
         BattleStateS2C start = fullState(room);
         if (room.originalCreate.getRecordReplay() && room.replay == null) {
             room.replay = new BattleReplayRecorder(room.originalCreate, deps.tableFingerprint(),
-                    BattleViews.forObserver(start));
+                    room.engine.replayActorBuilds(), BattleViews.forObserver(start));
         }
         for (long playerId : room.routingByPlayer.keySet()) {
-            ViewerState view = BattleViews.forParticipant(start, playerId, room.engine.selfItems(playerId),
-                    room.engine.surrenderVoteForViewer(playerId), null, room.engine.teamPingsForViewer(playerId),
-                    room.engine.standbyPetsForViewer(playerId), room.engine.summonPetRemaining(playerId));
+            ViewerState view = participantView(room, start, playerId);
             outbound.pushLobby(room.battleId, playerId, room.directOf(playerId),
                     List.of(outbound.announcement(Notify.BATTLE_START, view.toBattleStart(room.battleId))));
         }
@@ -1247,45 +1268,62 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                 Long.toUnsignedString(room.battleId), Long.toUnsignedString(room.actionDeadlineMs));
     }
 
+    /** 第 1 回合前没有战斗，直接开始收集指令；一开局就没人要下指令（全是离线托管或 AI）时先停 3 秒，免得刚建好房就打完。 */
+    private void beginFirstRound(BattleRoom room) {
+        beginNextRound(room, 0L, room.engine.allPlayersReady() ? BattleConstants.ROUND_END_MS : 0L);
+    }
+
+    /** 定下一回合的三个时刻（{@code fightMs} 演上一回合的战斗，{@code roundEndMs} 停给玩家看），并安排下一次开打。 */
+    private void beginNextRound(BattleRoom room, long fightMs, long roundEndMs) {
+        room.roundEndStartMs = clock.epochMillis() + fightMs;
+        room.actionWindowStartMs = room.roundEndStartMs + roundEndMs;
+        room.actionDeadlineMs = room.actionWindowStartMs + (room.engine.isBossTrialBattle()
+                ? BattleConstants.BOSS_TRIAL_ACTION_TIMEOUT_MS : BattleConstants.ACTION_TIMEOUT_MS);
+        scheduleNextRound(room);
+    }
+
     /**
-     * 装填回合窗口：全员就绪（含空真）取 max(2000, 上一回合出手单位数 × 250) ms，首领试炼取 18000 ms，其余取 6000 ms；
-     * 之后切换挂机不改变本回合的窗口。
+     * 定时只有一条规则：指令齐了，在收集阶段开始的那一刻开打（已经开始就马上）；没齐，在截止时开打。
+     * 交指令、开关自动、掉线托管之后都只重新套一次它，三个时刻不变。总是经计时器开打，不在调用方的栈里结算。
      */
-    private void armRoundTimer(BattleRoom room) {
-        long manualWindowMs = room.engine.isBossTrialBattle()
-                ? BattleConstants.BOSS_TRIAL_ACTION_TIMEOUT_MS
-                : BattleConstants.ROUND_DURATION_MS;
-        long windowMs = room.engine.allPlayersReady()
-                ? BattleConstants.autoRoundIntervalMsFor(room.engine.lastActionOrder().size())
-                : manualWindowMs;
-        room.actionDeadlineMs = clock.epochMillis() + windowMs;
-        room.roundTimer = scheduler.after(windowMs, () -> {
+    private void scheduleNextRound(BattleRoom room) {
+        long startAtMs = room.engine.allPlayersReady() ? room.actionWindowStartMs : room.actionDeadlineMs;
+        room.roundTimer.cancel();
+        room.roundTimer = scheduler.after(startAtMs - clock.epochMillis(), () -> {
             if (isCurrent(room)) {
-                resolveRound(room, RoundTrigger.TIMER);
+                resolveRound(room);
             }
         });
     }
 
+    /** 引擎无时钟：出站状态里的三个时刻与发出时刻由节点回填（变阵期三个时刻都是 0）。 */
+    private void fillRoundTimes(BattleRoom room, BattleStateS2C.Builder state) {
+        state.setRoundEndStartMs(room.roundEndStartMs)
+                .setActionWindowStartMs(room.actionWindowStartMs)
+                .setActionDeadlineMs(room.actionDeadlineMs)
+                .setServerTimeMs(clock.epochMillis());
+    }
+
     /**
-     * 结算当前回合（{@code ResolveRound}，{@code room.cpp:1039-1080}）：先取消旧窗口（提前结算时它还挂着）→ 引擎结算 → 未分胜负先装填
-     * 下一回合再回填新截止（已分胜负回填 0）→ 透传出手序 → 广播 139 / 158 → 已分胜负则收尾并删房。
+     * 结算当前回合（{@code ResolveRound}，{@code room.cpp:1039-1080}），只由回合计时器调：引擎结算 → 未分胜负先定下一回合再回填时刻
+     * → 透传出手序 → 广播 139 / 158 → 已分胜负则收尾并删房。
      */
-    RoundOutcome resolveRound(BattleRoom room, RoundTrigger trigger) {
-        if(room.pendingCompletion!=null)return RoundOutcome.PENDING_RESULT;
+    void resolveRound(BattleRoom room) {
+        if (room.pendingCompletion != null) {
+            return;
+        }
         long started = System.nanoTime();
         BattleStateS2C visibleBefore=fullState(room);
-        room.roundTimer.cancel();
-        metrics.round(trigger);
+        metrics.round(room.engine.allPlayersReady() ? RoundTrigger.ALL_READY : RoundTrigger.TIMEOUT);
         TurnResultS2C.Builder result = room.engine.resolveCurrentRound().toBuilder();
         eBattleOutcome outcome = room.engine.outcome();
         boolean ongoing = outcome == eBattleOutcome.BATTLE_OUTCOME_ONGOING;
         if (ongoing) {
-            armRoundTimer(room);
+            beginNextRound(room, room.engine.lastActedCount() * BattleConstants.FIGHT_MS_PER_ACT, BattleConstants.ROUND_END_MS);
             maybeRequestSlowBrainAdvice(room);
-            result.getStateBuilder().setActionDeadlineMs(room.actionDeadlineMs);
-        } else {
-            result.getStateBuilder().setActionDeadlineMs(0);
+            fillRoundTimes(room, result.getStateBuilder());
         }
+        // 分出胜负的那一回合不填时刻：客户端按动作原速播完直接结算
         result.setBattleId(room.battleId);
         result.getStateBuilder().setBattleId(room.battleId);
         result.clearActionOrder().addAllActionOrder(room.engine.lastActionOrder());
@@ -1295,7 +1333,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         }
         if(!ongoing&&room.requiresResultConfirmation){
             beginResultCommit(room,outcome,eSpectateEndReason.SPECTATE_END_BATTLE_FINISHED,builtResult,visibleBefore,RoomEnd.FINISHED);
-            metrics.roundResolve(System.nanoTime()-started);return RoundOutcome.PENDING_RESULT;
+            metrics.roundResolve(System.nanoTime()-started);return;
         }
         broadcastTurnResult(room, builtResult);
         if (!ongoing) {
@@ -1303,7 +1341,6 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             eraseRoom(room, RoomEnd.FINISHED);
         }
         metrics.roundResolve(System.nanoTime() - started);
-        return ongoing ? RoundOutcome.ONGOING : RoundOutcome.FINISHED;
     }
 
     /** 若节点启用了异步 LLM 慢脑导演且房间满足频控条件，则在逻辑线程发起非阻塞战术建议。 */
@@ -1381,9 +1418,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     private void broadcastTurnResult(BattleRoom room, TurnResultS2C result) {
         BattleStateS2C full = result.getState();
         for (long playerId : room.routingByPlayer.keySet()) {
-            ViewerState view = BattleViews.forParticipant(full, playerId, room.engine.selfItems(playerId),
-                    room.engine.surrenderVoteForViewer(playerId), null, room.engine.teamPingsForViewer(playerId),
-                    room.engine.standbyPetsForViewer(playerId), room.engine.summonPetRemaining(playerId));
+            ViewerState view = participantView(room, full, playerId);
             outbound.pushBattleFrame(room.battleId, playerId, room.directOf(playerId), Notify.TURN_RESULT,
                     outbound.frame(Notify.TURN_RESULT, view.toTurnResult(result)));
         }
@@ -1412,7 +1447,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
     private void beginResultCommit(BattleRoom room,eBattleOutcome outcome,eSpectateEndReason reason,
                                    TurnResultS2C finalTurn,BattleStateS2C visibleBefore,RoomEnd endReason){
         if(room.pendingCompletion!=null)return;
-        room.cancelTimers();room.actionDeadlineMs=0;
+        room.cancelTimers();
         long finishedAtMs = clock.epochMillis();
         List<BattleSettlementData> settlements=new ArrayList<>();
         for(long player:room.routingByPlayer.keySet())settlements.add(room.engine.buildSettlement(player).toBuilder()
@@ -1425,9 +1460,65 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         BattleResultEvent event = eventBuilder.build();
         BattleReplayEnvelope replay = room.replay == null ? null
                 : room.replay.freeze(outcome, event.getTotalRounds(), finishedAtMs).orElse(null);
-        var pending=new BattleRoom.PendingCompletion(event,replay,finalTurn,visibleBefore.toBuilder().setActionDeadlineMs(0).build(),reason,endReason);
+        // 等终局提交期间不会再开打：补拉到的快照不带任何时刻
+        var pending=new BattleRoom.PendingCompletion(event,replay,finalTurn,visibleBefore.toBuilder().clearRoundEndStartMs()
+                .clearActionWindowStartMs().clearActionDeadlineMs().clearServerTimeMs().build(),reason,endReason);
         room.pendingCompletion=pending;
+        if(pending.original.size()>com.game.battle.port.BattleResultSink.MAX_SOURCE_BYTES){
+            // 永远提交不了：一次都不投，直接算滞留
+            metrics.settlementSourceInvalid();
+            log.error("Battle settlement source exceeds the shared size limit, the outcome stays unknown battle_id={} bytes={} limit={}",
+                    Long.toUnsignedString(room.battleId),pending.original.size(),com.game.battle.port.BattleResultSink.MAX_SOURCE_BYTES);
+            markOutcomeStuck(room,pending);
+            return;
+        }
+        pending.phaseTimer=scheduler.after(RoomConstants.OUTCOME_FAST_REPLAY_SPAN_MS,()->markOutcomeStuck(room,pending));
         attemptResultCommit(room,pending);
+    }
+
+    /** 快速重投跨度用尽（C++ {@code PumpSqlOutcomes} 的「越界」）：计入滞留、转慢速重投，再过慢速跨度仍没有决定就放弃。 */
+    private void markOutcomeStuck(BattleRoom room, BattleRoom.PendingCompletion pending) {
+        if (!isCurrent(room) || room.pendingCompletion != pending) {
+            return;
+        }
+        pending.stuck = true;
+        stuckOutcomeRooms.incrementAndGet();
+        log.error("Battle outcome is stuck without a decision battle_id={} failures={}",
+                Long.toUnsignedString(room.battleId), pending.failures);
+        pending.phaseTimer = scheduler.after(RoomConstants.OUTCOME_SLOW_REPLAY_SPAN_MS, () -> abandonOutcome(room, pending));
+        if (stuckOutcomeReport == Cancellable.NONE) {
+            stuckOutcomeReport = scheduler.every(RoomConstants.STUCK_OUTCOME_REPORT_INTERVAL_MS, this::reportStuckOutcomes);
+        }
+    }
+
+    /** 本地删房不是 ABORT：不发布任何终局，match 凭持久原件裁决；在途回包回来时房间已不在，直接丢弃。 */
+    private void abandonOutcome(BattleRoom room, BattleRoom.PendingCompletion pending) {
+        if (!isCurrent(room) || room.pendingCompletion != pending) {
+            return;
+        }
+        log.error("Battle outcome abandoned without a decision, room erased locally and match decides from its persisted original "
+                + "battle_id={} failures={}", Long.toUnsignedString(room.battleId), pending.failures);
+        closeDirectConnections(room, Disconnect.BATTLE_CLOSED);
+        eraseRoom(room, RoomEnd.OUTCOME_ABANDONED);
+    }
+
+    /** 转滞留那一行 ERROR 过了值班的查询窗口就再没有信号，所以有滞留房间期间周期性列出局号。 */
+    private void reportStuckOutcomes() {
+        if (stuckOutcomeRooms.get() == 0) {
+            stuckOutcomeReport.cancel();
+            stuckOutcomeReport = Cancellable.NONE;
+            return;
+        }
+        List<String> battleIds = new ArrayList<>();
+        for (long battleId : rooms.ids()) {
+            BattleRoom room = rooms.find(battleId);
+            if (battleIds.size() < RoomConstants.STUCK_OUTCOME_REPORT_MAX_IDS
+                    && room.pendingCompletion != null && room.pendingCompletion.stuck) {
+                battleIds.add(Long.toUnsignedString(battleId));
+            }
+        }
+        log.error("Battle rooms stuck without an outcome decision, this node cannot drain until they are cleared stuck={} node_rooms={} "
+                + "battle_ids={}", stuckOutcomeRooms.get(), rooms.size(), battleIds);
     }
 
     private void attemptResultCommit(BattleRoom room,BattleRoom.PendingCompletion pending){
@@ -1435,9 +1526,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         pending.inFlight=true;
         CompletableFuture<Void> acknowledged;
         try{
-            if(pending.original.size()>com.game.battle.port.BattleResultSink.MAX_SOURCE_BYTES)
-                acknowledged=CompletableFuture.failedFuture(new IllegalArgumentException("完成来源超过共同字节上限"));
-            else if(room.originalCreate.getOutcomeProtocolVersion()==1)
+            if(room.originalCreate.getOutcomeProtocolVersion()==1)
                 acknowledged=deps.results().commitOutcome(room.originalCreate,pending.event,pending.original,pending.replay).thenCompose(decision->switch(decision){
                     case BATTLE_OUTCOME_DECISION_COMPLETE -> CompletableFuture.completedFuture(null);
                     case BATTLE_OUTCOME_DECISION_ABORT -> CompletableFuture.failedFuture(new com.game.battle.port.BattleResultSink.OutcomeAborted());
@@ -1470,14 +1559,16 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
                     outbound.frame(Notify.SPECTATE_END,SpectateEndS2C.newBuilder().setBattleId(room.battleId).setOutcome(eBattleOutcome.BATTLE_OUTCOME_ONGOING)
                             .setReason(eSpectateEndReason.SPECTATE_END_BATTLE_ABORTED).build()));
             closeDirectConnections(room,Disconnect.BATTLE_CLOSED);eraseRoom(room,pending.endReason);
-            if(shutdown!=null&&pendingSqlOutcomes().isEmpty())finishShutdown();return;
+            if(shutdown!=null&&outcomesFlushed())finishShutdown();return;
         }
         if(error!=null){
-            int delaySeconds=Math.min(30,1<<Math.min(pending.failures,5));
-            if(pending.failures<Integer.MAX_VALUE)pending.failures++;
-            log.error("对局结果未取得持久确认，保留原房间与原事件，{}秒后重投 failures={}",delaySeconds,pending.failures);
+            // 只在第一次失败时记日志：之后转滞留、放弃各有一行 ERROR，滞留期间另有周期汇总
+            if(pending.failures++==0)log.warn("Battle outcome not confirmed yet, replaying the same payload battle_id={} error={}",
+                    Long.toUnsignedString(room.battleId),String.valueOf(actual));
+            long delayMs=shutdown!=null?RoomConstants.OUTCOME_SHUTDOWN_RETRY_MS
+                    :pending.stuck?RoomConstants.OUTCOME_SLOW_RETRY_MS:RoomConstants.OUTCOME_RETRY_MS;
             var selfReference=new WeakReference<>(this);var roomReference=new WeakReference<>(room);
-            pending.retryTimer=scheduler.after(delaySeconds*1000L,()->{
+            pending.retryTimer=scheduler.after(delayMs,()->{
                 var self=selfReference.get();var target=roomReference.get();
                 if(self!=null&&target!=null)self.attemptResultCommit(target,pending);
             });return;
@@ -1500,7 +1591,7 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
             log.info("停服原终局已获SQL COMPLETE battle_id={}，个人奖励由权威Inbox继续投递",Long.toUnsignedString(room.battleId));
         }
         eraseRoom(room,pending.endReason);
-        if(shutdown!=null&&pendingSqlOutcomes().isEmpty())finishShutdown();
+        if(shutdown!=null&&outcomesFlushed())finishShutdown();
     }
 
     /**
@@ -1682,13 +1773,17 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         }
     }
 
-    /** 置 closed 后经唯一删除口移除（恰好一次 onRemoved），计房间结局。 */
+    /** 撤掉计时器、置 closed 后经唯一删除口移除（恰好一次 onRemoved），计房间结局。 */
     private void eraseRoom(BattleRoom room, RoomEnd reason) {
+        room.cancelTimers();
         room.cancelSpectateKeepalive();
         for(long observer:List.copyOf(room.observerOperations.keySet()))cancelObserverOperation(room,observer);
         room.closed = true;
         if (rooms.find(room.battleId) == room && rooms.erase(room.battleId)) {
             metrics.roomEnd(reason);
+            if (room.pendingCompletion != null && room.pendingCompletion.stuck) {
+                stuckOutcomeRooms.decrementAndGet();
+            }
         }
     }
 
@@ -1697,13 +1792,12 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         return deps.identity().instanceId();
     }
 
-    /** 全知快照 + battle_id + 当前回合截止（未裁剪：只能交给 {@link BattleViews}）。 */
-    private static BattleStateS2C fullState(BattleRoom room) {
+    /** 全知快照 + battle_id + 各时刻（未裁剪：只能交给 {@link BattleViews}）。 */
+    private BattleStateS2C fullState(BattleRoom room) {
         if(room.pendingCompletion!=null)return room.pendingCompletion.visibleBefore;
-        return room.engine.buildStateSnapshot().toBuilder()
-                .setBattleId(room.battleId)
-                .setActionDeadlineMs(room.actionDeadlineMs)
-                .build();
+        BattleStateS2C.Builder state = room.engine.buildStateSnapshot().toBuilder().setBattleId(room.battleId);
+        fillRoundTimes(room, state);
+        return state.build();
     }
 
     /** 161 观战快照（全员冷却清空、无道具、action_deadline_ms = 房间值、变阵期仅带倒计时、观众数 = 有活直连的观众数）。 */
@@ -1711,6 +1805,16 @@ public final class BattleRoomServiceImpl implements BattleRoomService {
         ViewerState view = observerView(room, fullState(room));
         outbound.pushBattleFrame(room.battleId, observerId, room.directOf(observerId), Notify.SPECTATE_STATE,
                 outbound.frame(Notify.SPECTATE_STATE, view.toSpectateState(liveObserverCount(room))));
+    }
+
+    /** 参战者视角，建房 143、亮牌 143、每回合 139、补拉 140 四处共用（对齐 C++ {@code RedactStateForViewer} + {@code FillSelfItems}）。 */
+    private static ViewerState participantView(BattleRoom room, BattleStateS2C full, long playerId) {
+        TurnBattleEngine engine = room.engine;
+        BattlePrepState prep = room.pendingCompletion == null ? engine.prepStateForViewer(playerId, room.prepDeadlineMs) : null;
+        return BattleViews.forParticipant(full, playerId, engine.selfItems(playerId), engine.autoCommands(playerId),
+                engine.surrenderVoteForViewer(playerId), prep,
+                engine.teamPingsForViewer(playerId), engine.standbyPetsForViewer(playerId), engine.summonPetRemaining(playerId),
+                state -> engine.fillSkillCastStateForViewer(state, playerId));
     }
 
     private static ViewerState observerView(BattleRoom room, BattleStateS2C full) {

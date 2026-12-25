@@ -122,14 +122,7 @@ public final class ChannelTypes {
             boolean needsFinalize,
             boolean test,
             String accountRef,
-            String anomaly) {
-
-        public Payment withAnomaly(String newAnomaly) {
-            return new Payment(transactionId, outTradeNo, orderId, amountMinor, currency, paidAt, productId,
-                    storePriced, storeAmountMinor, storeCurrency, channelToken, channelOrderId, needsFinalize,
-                    test, accountRef, newAnomaly);
-        }
-    }
+            String anomaly) {}
 
     public enum TradeState {
         NOT_PAID,
@@ -270,5 +263,10 @@ public final class ChannelTypes {
         public String op() { return op; }
         public int status() { return status; }
         public String code() { return code; }
+
+        /** 渠道明确不认这笔购买，重试也不会变。换访问令牌被拒说的是我们自己的凭据，不能拿来给购买下结论。 */
+        public boolean rejectsPurchase() {
+            return (status == 400 || status == 404 || status == 410) && !"token".equals(op);
+        }
     }
 }

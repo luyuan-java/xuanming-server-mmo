@@ -152,7 +152,6 @@ class MatchSkeletonContextTest {
     static final String ADMIN_TOKEN = "tok-for-process-context-test";
     static final int RPC_PORT = freePort();
     static final LeaseOnlyRedis REDIS = new LeaseOnlyRedis();
-    private static final String BUSY_TEXT = "服务器繁忙,请稍后再试";
 
     private static IsolatedDubboModule clientModel;
     private static ClientMessageService client;
@@ -327,7 +326,7 @@ class MatchSkeletonContextTest {
         JoinQueueResponse response = JoinQueueResponse.parseFrom(join.getBody());
         assertThat(response.getErrorCode()).isEqualTo(16004);
         assertThat(response.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(response.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(response.getQueueTicket()).isEmpty();
         for (ClientReply reply : List.of(cancel, status)) {
             assertThat(reply.getTipId()).isEqualTo(1003);
@@ -348,7 +347,7 @@ class MatchSkeletonContextTest {
         assertThat(reply.getTipId()).as("in-band 错误不走信封").isZero();
         RequestBattleTicketResponse response = RequestBattleTicketResponse.parseFrom(reply.getBody());
         assertThat(response.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(response.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
         assertThat(response.hasAssignment()).isFalse();
         assertThat(reply.getDirectivesList()).isEmpty();
     }
@@ -376,13 +375,13 @@ class MatchSkeletonContextTest {
         WatchBattleResponse busy = WatchBattleResponse.parseFrom(watched.getBody());
         assertThat(busy.getBattleId()).isZero();
         assertThat(busy.getErrorMessage().getId()).as("读票据与观战标记失败 → §3.1 第 2 行").isEqualTo(16004);
-        assertThat(busy.getErrorMessage().getParametersList()).containsExactly(BUSY_TEXT);
+        assertThat(busy.getErrorMessage().getParametersList()).isEmpty();
 
         assertThat(anonymous.getTipId()).isZero();
         WatchBattleResponse noIdentity = WatchBattleResponse.parseFrom(anonymous.getBody());
         assertThat(noIdentity.getBattleId()).isZero();
         assertThat(noIdentity.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(noIdentity.getErrorMessage().getParametersList()).as("§3.1 第 1 行").containsExactly("缺少玩家身份");
+        assertThat(noIdentity.getErrorMessage().getParametersList()).as("§3.1 第 1 行").isEmpty();
 
         assertThat(listed.getTipId()).as("164 没有 in-band 错误字段：读索引失败回信封").isEqualTo(1003);
         assertThat(listed.getBody().isEmpty()).isTrue();
@@ -412,7 +411,7 @@ class MatchSkeletonContextTest {
         assertThat(reply.getTipId()).as("in-band：不是信封").isZero();
         ChallengePlayerResponse body = ChallengePlayerResponse.parseFrom(reply.getBody());
         assertThat(body.getErrorMessage().getId()).isEqualTo(16004);
-        assertThat(body.getErrorMessage().getParametersList()).containsExactly("缺少玩家身份");
+        assertThat(body.getErrorMessage().getParametersList()).isEmpty();
     }
 
     @Test
@@ -480,7 +479,7 @@ class MatchSkeletonContextTest {
         assertThat(context.getBeansOfType(PlacementClients.class)).hasSize(1);
         assertThat(context.getBean(NodeClientSweeper.class).isRunning()).isTrue();
         assertThat(properties.requestBudget()).isEqualTo(Duration.ofMillis(4500));
-        assertThat(properties.pveTeamSizeFor(1)).isEqualTo(5);
+        assertThat(context.getBean(com.game.match.ranked.PlayModeCatalog.class).maxTeamSize(com.game.match.support.MatchModes.PVE_TEAM, 1)).isEqualTo(5);
 
         // 没有任何占位：每个跨包接口恰好一个 bean，且是生产实现
         assertThat(context.getBeansOfType(TicketStore.class).values()).singleElement().isInstanceOf(RedissonTicketStore.class);
@@ -507,6 +506,7 @@ class MatchSkeletonContextTest {
         long winner = 880_001;
         long loser = 880_002;
         assertThat(reader.loadCentiOrDefault(winner)).as("表已建好、是空的：新号 1500").isEqualTo(150_000);
+        context.getBean(RatingTestDatabase.class).update("INSERT INTO player(player_id) VALUES(?),(?)", winner, loser); // 只给还在的角色入账
         RatingStore.Result applied = context.getBean(RatingStore.class).apply(BattleResultEvent.newBuilder().setBattleId(770_001)
                 .setMatchMode(MatchModes.ONE_V_ONE).setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN)
                 .addTeams(BattleResultTeam.newBuilder().setTeamIndex(0).addPlayerIds(winner))

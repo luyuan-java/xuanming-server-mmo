@@ -48,32 +48,75 @@
 
 ---
 
+## 修订对照（2026-12-25，先读这一节）
+
+本稿写于 2026-10-05，那时这一批还没有代码。实现时重新核对了基线（C++ `1b3848507`）与 Java 现状，下表是与原稿不同的地方。
+§2、§3 补了重新核对的结论，§5 与 §7 已按落地的样子重写；**其余章节保留原文，与本表冲突时以本表为准**。
+怎么操作看 [docs/ops/release-and-deploy.md](../ops/release-and-deploy.md)，集群与外接依赖看 [docs/ops/kubernetes.md](../ops/kubernetes.md)。
+代码与清单都已写完，**还没有编译、没有跑过、没有上过集群**。
+
+| # | 原稿 | 现在 | 为什么改 | 涉及 |
+|---|---|---|---|---|
+| R1 | 12 个进程，6.4 后 13 个 | 20 个常驻服务。清单不手写：打可执行 jar 的模块减去 game-robot、game-ops | 之后陆续加了邮件、排行、收件箱、内容审核、商城、支付、后台等 | 全文 |
+| R2 | MySQL，全部进程共用账号 `game_app`；启动时建表；没有迁移 Job | TiDB；chart 的前置 Job 用 `--migrate` 升级结构，进程启动只核对、对不上就拒启；每个写库副本一个账号，启动时要一份一次性授权；另有三个只给部署任务用的控制账号 | 写库围栏：旧进程不能再写已经被接管的数据 | §5.3、§7.2、§7.5、H9、Q21 |
+| R3 | 秘密矩阵写在 §7.2 的表里 | 唯一清单是代码 `ServiceSecret`（game-common），进程自检、秘密注入、部署前检查都读它；加了秘密没登记，`ServiceSecretUsageTest` 失败 | 三处各抄一份必然走样 | §5.8、§5.11、§7.2 |
+| R4 | 日志采集用 Vector | Grafana Alloy v1.10.0 | 基线已经在 K8s 上用 Alloy 采日志、做链路尾采样，配置跑过；一个采集器管两件事。star（3.6K）低于 Vector（22.7K）是有意偏离 | §0.1 #14、§5.12、§6、A11、H12、H28、H33、K16、Q39–Q41、§11.3 |
+| R5 | 结构化日志写进 12 个 `application.yaml`；「代码不用 MDC」 | `ServiceLauncher` 统一给缺省值，镜像里 `GAME_LOG_FORMAT=logstash`；`trace_id`、`span_id`、`player_id` 是 JSON 顶层字段，进 Loki 时只作结构化元数据，不作标签 | 20 份同样的配置没有必要；链路追踪接入后有了 MDC | §5.12、§5.14 J13 |
+| R6 | 兜底日志用 `game-ops obs export-fallback` 导出、`AuditFallbackReplay --format jsonl` 回灌 | 用 `logcli` 导出，`game-ops deploy audit-replay` 分批交给 game-data 的 `POST /admin/audit/replay`；格式按行识别。那个命令行工具已删 | 写库要一次性授权，集群里的命令行工具拿不到，根本跑不起来 | §5.12、§5.14 J10、Q44、C9 |
+| R7 | 抓取靠注解加一份重标规则样例 | `PodMonitor`，配 kube-prometheus-stack；它的 Helm release 必须就叫 `kube-prometheus-stack`，规则与抓取配置都要带标签 `release: kube-prometheus-stack` | 现成的发现方式，不用自己维护重标规则 | §5.13 |
+| R8 | 规则放 `deploy/observability/prometheus/rules/`，带 promtool 行为单测、`obs check`、每进程 `MetricsCatalogTest`、`runbook_url` | 规则放 `deploy/k8s/*-alerts.yaml`（与基线同处），采集链路自己的两条在 `deploy/observability/prometheus/`。`AlertRuleMetricsTest`、`DashboardMetricsTest` 核对引用的指标、标签与 Helm 标签都存在，`observability.yml` 核对语法。没有 promtool 行为单测 | 规则跟着指标由各业务批次一起改，放在一处；静态核对挡住了「指标名写错永远不响」这一类 | §4.8、§5.13、K17、Q49 |
+| R9 | 6 个看板（6.x 后 7 个），另有 compose 观测栈 | 7 个看板，只装进集群；没有 compose 观测栈，`integration.yml` 也没有观测冒烟 | 本机看文件日志就够；采集配置在 `observability.yml` 里用各组件自己的命令校验 | §4.7、§5.12、§11.3 |
+| R10 | `ProductionGate` 在 `com.game.common.ops`，每个进程自己声明一个早于 `SmartLifecycle` 的 bean；另有 `StartupBanner` | 全部服务经 `ServiceLauncher.run` 启动，自检在 `ApplicationContextInitializer` 里做，早于任何 bean；启动版本行也在这里打 | 20 处各写一遍会漏，bean 的先后又靠约定 | §5.11、§5.14 J8 |
+| R11 | scene 是 Deployment，`maxSurge: 100%` 一次换完 | StatefulSet + `OnDelete`，用 `game-ops deploy scene-roll` 一台一台排空再换 | 写库账号按 Pod 序号分配，要固定的 Pod 名 | §0.1 #7、§5.2、§5.9、H35、K7、Q11 |
+| R12 | battle 是 `OnDelete`，用 `battle-roll` 与运维排空接口（J6） | 滚动更新；收到停机信号后自己停接新对局、打完手上的再退，宽限 360 秒 | 进程已经会计划内排空，不必再加一个接口 | §5.2、§5.9、§5.14 J6、H5、H37、K20、Q17 |
+| R13 | game-data 单副本、`Recreate` | 缺省 2 副本，滚动更新 | 审计消费与定时任务都能多副本跑 | §5.2、H15、Q25 |
+| R14 | `game-ops` 有 `deploy images`、`gate-scale` / `battle-scale`、`battle-roll`、`obs *`，要用 `gh` | 去掉这些。加了 `zone-apply`、`scene-roll`、`clear-mark`、`audit-replay`、`secrets --rotate-gate-identity`、`preflight --rendered`。镜像清单 `digests-*.json` 直接就是一份 values 文件；chart 结构由 `tools/k8s-chart-check.py` 查 | 扩缩容改区文件再 `zone-apply` 就行，会先排空；其余见各行 | §5.8、§5.9、§5.11 |
+| R15 | 关区带 `--announce`、`--grace`，之后人工 `SREM game:world:zones`；预告开区到点自动开 | 公告先用登录公告发；关区依次停 gate、停 scene、收回写库账号、卸载、经运维接口摘掉区登记。`--open-at` 只显示「即将开放」，到点要再跑一次 `zone-open` | 没有全服公告的运维接口；手工改 Redis 容易漏，漏了告警一直响 | §5.9、K18、K19、Q26 |
+| R16 | 没规定 gate 与 scene 谁先换 | 升级先 gate 后 scene，回滚先 scene 后 gate | scene 会给 gate 下指令，旧 gate 遇到不认识的会断开玩家（architecture.md） | §5.9 |
+| R17 | gateway 的种子区用 `GAME_GATEWAY_SEED_ZONES_ENABLED` 关 | 没有这个开关：生产模式下 gateway 不播种 | 忘了关，每次启动都会多出一个「开着」的 1 区 | §5.9、§5.14 J12、Q27 |
+| R18 | 发布要求同一提交的 CI 与 Integration 已经成功，不重跑；两份制品；manifest 含配表摘要、迁移号等；出 chart 包；契约差异写进说明 | 发布运行里把 CI 与 Integration 完整跑一遍（可复用 workflow），再查与上一个发布版本的兼容性；一份制品；manifest 只留部署要核对的几项；不出 chart 包，部署用同一提交的检出；镜像按配置摘要认，推送可重跑 | 少一道「去查另一次运行」的判断；没有人读的字段不写 | §5.10、K14、Q34、Q56 |
+| R19 | 换共享密钥没说要停服 | 要停服；gate 会话身份有新旧并存期，分三步不停服 | 签发方与验证方滚完之前互相不认 | §7.2、H16 |
+| R20 | 整区回档 | 不做。整体恢复用数据库备份，单个玩家用快照回档 | 一个区的玩家与别的区有交易、帮会往来，只退一个区会对不上账 | §0.4、§1、§2 相关行 |
+| R21 | `ci.yml` 加 `obs-static`；集群验证用 k3s | 单独的 `observability.yml`；集群验证用 kind（`k8s.yml`，归集群编排那一批） | 只在相关文件变动时跑 | §0.1 #17、§6、§11.3 |
+| R22 | 一个服务一个名字：`tri://game-login:20881` | 每个副本一个固定 IP 的 Service，调用方列出全部副本的地址 | Dubbo 只解析一次域名，一个名字也只建一条长连接：滚动一次就全挤到一台，新扩的副本分不到请求 | §0.1 #5、§5.3、H14、K4、Q4、Q25 |
+| R23 | 无会话的服务是 Deployment，不上 HPA | 20 个全是 StatefulSet；16 个无会话的挂 HPA（CPU 70%，至少 2 个），gate、scene、battle 人工扩缩 | 写库账号、客户端地址、每副本地址都按 Pod 序号走；有会话的缩容前要先排空，HPA 不会做 | §5.4、Q19、Q25 |
+| R24 | gate / battle 就绪看 `gateServing` / `battleServing`，存活看 `nodeLease`，发号租约丢了也重启 | 没有这三个判据。租约丢了由进程自己把存活状态置为 `BROKEN`；只发号的服务，租约没被别人占走就自己续回来；逻辑线程卡死看 `logicLoop` | 接不接新玩家由 Redis 节点目录决定，就绪再判一次不起作用；Redis 断一会儿不该让十来个服务一起重启 | §0.1 #8、§5.6、H21、Q15、V8 |
+| R25 | gate 与 battle 的 PDB 都是 0，可以改成 1 | gate 固定是 0，其余都是 1 | battle 被驱逐与滚动走同一条路，都会等对局打完 | §0.1 #6、§5.4、H4、Q12 |
+| R26 | 同一套部署的 Pod 互相全部放开 | 按「谁调谁」逐个端口放行 | 全部放开的话，任何一个服务被攻破就能连到全部内部端口 | §5.7、Q20 |
+| R27 | 秘密都在 `game-secrets` 一个 Secret 里 | 数据库控制账号、每个服务的槽位口令各有自己的 Secret | 常驻进程不该引用得到建表与授权账号的口令 | §0.1 #10、§7.2 |
+| R28 | `k8s.yml` 三个任务：静态、每日端到端、两副本 | 两个：`charts` 每次推送都跑；`cluster` 手动触发，客户端地址只跑 `podIP` 模式，机器人在集群里另一个 namespace 跑 | 后者要约 16GB 内存、最长跑两小时；改了清单之后由 Gemini 或负责人触发 | §11.3 C3–C8、§11.4、H17、H26、Q8、Q55、Q57 |
+| R29 | 外接托管 MySQL；infra chart 是 MySQL 加单节点 Kafka | 外接 TiDB；infra chart 是 TiDB 加三节点 Kafka | 库的锁行为只按 TiDB 核过；战斗结果的主题要 3 副本、至少 2 个同步 | §0.1 #4、§5.1、K5、Q5 |
+
+---
+
 ## 0 概览与范围
 
 ### 0.1 结论速览
 
 | # | 问题 | 结论 |
 |---|---|---|
-| 1 | Java 版上不上 K8s（盘点开放问题 7，`java-infra.md:389`；7.1 Q10 留给本批） | **上 K8s，不上 Agones**。正确性靠 CI 里一次性 k3s 集群上的真部署 + robot 证明；compose 整栈（7.1）继续作为单机演示形态 |
+| 1 | Java 版上不上 K8s（盘点开放问题 7，`java-infra.md:389`；7.1 Q10 留给本批） | **已改，见修订对照 R21（集群验证用 kind）。**原稿：**上 K8s，不上 Agones**。正确性靠 CI 里一次性 k3s 集群上的真部署 + robot 证明；compose 整栈（7.1）继续作为单机演示形态 |
 | 2 | 清单怎么生成 | **Helm**（30.3K，同类最高）：一个 library chart + 三个 chart，只管声明式部分。命令式步骤（区服目录、排空、等待、门禁）放 Java 运维 CLI 模块 **`game-ops`**，它只调 `helm` / `kubectl` 和 game-data 的运维接口。5583 行的 PowerShell 生成器不移植 |
 | 3 | 哪些东西按 zone 部署 | **只有 game-gate、game-scene**。login、gateway、scene-manager、社交五服、data、battle、match 都全局一份（`zone-travel-spec.md:821-834`）。一个 zone = 一个 Helm release `game-zone-<id>`。多 zone 以 5.4 的 X16 为前置 |
-| 4 | namespace | 一个环境一个应用 namespace（缺省 `game-java`），放全局服务和全部 zone；依赖放 `<k8s-ns>-infra`，只给 dev / CI / 演示用，生产外接托管的 MySQL / Redis / Kafka |
-| 5 | 服务发现 | **K8s Service DNS + Dubbo 直连 URL**（`tri://game-login:20881`，与 compose 同名）；K8s 上不部署 Nacos。按节点的调用（gate→scene 链路、资产通道、match→battle 控制面）照旧从 Redis 节点目录取 Pod IP |
-| 6 | gate / battle 对外入口 | StatefulSet + 每序号一个 Service（`publishNotReadyAddresses: true`）+ PDB `maxUnavailable: 0`，与基线 external 同形。通告地址由 Java 进程按 Pod 序号自己算（四种暴露模式，§5.5）。**同一 zone 的每个 gate 必须有独立的客户端地址** |
-| 7 | scene | 单池 Deployment，不建 Service。滚动 `maxSurge: 100% / maxUnavailable: 0`，每个玩家至多被疏散一次（基线每次 scene 发版都断开玩家，B19）。PDB `maxUnavailable: 1`。宽限期由模板按 5.5 的 C2 公式求下限，不低于 60 s |
-| 8 | 探针 | 全部打 actuator 分组端点，管理端口绑 0.0.0.0。**gate / battle 的 readiness 不叠加「排空中 / 准入关闭」**（否则每序号 Service 会把持票重连挡在门外，§1.6.3），只表示「已开始服务、未开始停机」；scene readiness 叠加「身份有效、不在疏散、有 ACTIVE 频道」。liveness 叠加「节点号租约永久丢失」与 scene / battle「逻辑线程卡死 30 s」 |
+| 4 | namespace | 一个环境一个应用 namespace（缺省 `game-java`），放全局服务和全部 zone；依赖放 `<k8s-ns>-infra`，只给 dev / CI / 演示用，生产外接托管的 TiDB / Redis / Kafka（原稿是 MySQL，见修订对照 R29） |
+| 5 | 服务发现 | **已改，见修订对照 R22。**原稿：**K8s Service DNS + Dubbo 直连 URL**（`tri://game-login:20881`，与 compose 同名）；K8s 上不部署 Nacos。按节点的调用（gate→scene 链路、资产通道、match→battle 控制面）照旧从 Redis 节点目录取 Pod IP |
+| 6 | gate / battle 对外入口 | StatefulSet + 每序号一个 Service（`publishNotReadyAddresses: true`）+ PDB `maxUnavailable: 0`（battle 已改成 1，见修订对照 R25），与基线 external 同形。通告地址由 chart 与容器入口脚本按 Pod 序号算（2026-12-25 改，§5.14 J1、J2；四种暴露模式，§5.5）。**同一 zone 的每个 gate 必须有独立的客户端地址** |
+| 7 | scene | **已改，见修订对照 R11。**原稿：单池 Deployment，不建 Service。滚动 `maxSurge: 100% / maxUnavailable: 0`，每个玩家至多被疏散一次（基线每次 scene 发版都断开玩家，B19）。PDB `maxUnavailable: 1`。宽限期由模板按 5.5 的 C2 公式求下限，不低于 60 s |
+| 8 | 探针 | 全部打 actuator 分组端点，管理端口绑 0.0.0.0。**gate / battle 的 readiness 不叠加「排空中 / 准入关闭」**（否则每序号 Service 会把持票重连挡在门外，§1.6.3），只表示「已开始服务、未开始停机」；scene readiness 叠加「身份有效、不在疏散、有 ACTIVE 频道」。liveness 叠加「节点号租约永久丢失」与 scene / battle「逻辑线程卡死 30 s」（判据后来怎么落的见修订对照 R24） |
 | 9 | Pod 模板硬约束 | 每个 Pod 写 **`enableServiceLinks: false`**（K8s 注入的 `<SVC>_PORT=tcp://…` 落在我们自己的 `GAME_` 前缀里，§0.6 #22）、`automountServiceAccountToken: false`、只读根文件系统、非 root、memory limit 必填 |
-| 10 | 秘密 | 只进 Secret，按进程最小授权用 `secretKeyRef` 注入，缺键时 Pod 卡在 `CreateContainerConfigError`；值不进 Helm values、不进 ConfigMap，由 `game-ops deploy secrets` 从不入库的 env 文件经 stdin 建 |
+| 10 | 秘密 | 只进 Secret（现在分成几个，见修订对照 R27），按进程最小授权用 `secretKeyRef` 注入，缺键时 Pod 卡在 `CreateContainerConfigError`；值不进 Helm values、不进 ConfigMap，由 `game-ops deploy secrets` 从不入库的 env 文件经 stdin 建 |
 | 11 | 配置 | 镜像里的 `application.yaml` 是唯一配置源；K8s 只用环境变量覆盖占位符（7.1 §6.4 的规则），不挂配置文件遮蔽镜像（基线 node-config 的做法） |
-| 12 | 版本号与制品 | `vX.Y.Z[-pre]`，规则同基线。Maven `project.version` 不动，发布号经 build-info 的 `build.release`（**缺省 `unreleased`，不能是空串**）、OCI `version` label 与 `/app/BUILD_INFO` 注入；镜像 tag `vX.Y.Z-<sha12>`。用户手动触发的 `release.yml` 产出 manifest、发布说明、sha256sums、images.tar；**用户**另行触发 `release-push.yml` 推 `ghcr.io/luyuan-java/<模块>`，按 digest 部署。CI 和 AI 都不打 git tag |
+| 12 | 版本号与制品 | **已改，见修订对照 R18。**原稿：`vX.Y.Z[-pre]`，规则同基线。Maven `project.version` 不动，发布号经 build-info 的 `build.release`（**缺省 `unreleased`，不能是空串**）、OCI `version` label 与 `/app/BUILD_INFO` 注入；镜像 tag `vX.Y.Z-<sha12>`。用户手动触发的 `release.yml` 产出 manifest、发布说明、sha256sums、images.tar；**用户**另行触发 `release-push.yml` 推 `ghcr.io/luyuan-java/<模块>`，按 digest 部署。CI 和 AI 都不打 git tag |
 | 13 | 门禁 | 两层。① 进程启动自检 `ProductionGate`（在任何端口打开之前）：prod 运行模式下秘密缺失 / 过短 / 占位串 / 跨信任域复用、开发口令登录开着、GM 远程开着、DEBUG 日志、危险 actuator 端点、MySQL 用 root，任一项拒启。② 部署前 `game-ops deploy preflight`：tag 不可变、Secret 齐全、values 自洽、NodePort 段、制品与 digest 一致。退出码 0 / 1 / 2 都真能走到 |
-| 14 | 日志 | Spring Boot 自带的结构化日志（`logstash` 格式，字段同基线 gateway）；容器里缺省 JSON，本机仍是文本。采集用 **Vector**（22.7K，同类最高）DaemonSet 读 stdout。存储用 **Loki**（对 §2 的偏离，**需用户确认**，Q40）：缺省保留 7 天，`game.audit.*` 审计流 30 天。打开 JSON 日志必须同批修好审计兜底回灌（J10） |
-| 15 | 告警 | 纯 Prometheus 规则文件 + `promtool test rules`；不做日志告警；zone 维度来自抓取目标标签，`job` 必须等于进程自带的 `application` 标签（有守卫与告警）。基线 21 条：11 条改写或合并、10 条不适用。Java 告警 88 条，A1–A64 随本批落地，其余随指标所属批次（§4.6） |
-| 16 | 看板 | 6 个文件化看板（6.x 落地后加 1 个），数据源用模板变量，`allowUiUpdates: false`；静态守卫保证规则和看板引用的每个指标名都真实存在 |
-| 17 | 验证 | 本机：单测与本机切片（§11.2）。CI：新 workflow `k8s.yml`（k3s 真部署 + robot + 运维演练 + 反例）、`ci.yml` 加 `obs-static`、`integration.yml` 整栈加观测冒烟、`release.yml` / `release-push.yml` 由用户试跑（§11.3） |
+| 14 | 日志 | **已改，见修订对照 R4–R6。**原稿：Spring Boot 自带的结构化日志（`logstash` 格式，字段同基线 gateway）；容器里缺省 JSON，本机仍是文本。采集用 **Vector**（22.7K，同类最高）DaemonSet 读 stdout。存储用 **Loki**（对 §2 的偏离，**需用户确认**，Q40）：缺省保留 7 天，`game.audit.*` 审计流 30 天。打开 JSON 日志必须同批修好审计兜底回灌（J10） |
+| 15 | 告警 | **已改，见修订对照 R7、R8。**原稿：纯 Prometheus 规则文件 + `promtool test rules`；不做日志告警；zone 维度来自抓取目标标签，`job` 必须等于进程自带的 `application` 标签（有守卫与告警）。基线 21 条：11 条改写或合并、10 条不适用。Java 告警 88 条，A1–A64 随本批落地，其余随指标所属批次（§4.6） |
+| 16 | 看板 | **已改，见修订对照 R9。**原稿：6 个文件化看板（6.x 落地后加 1 个），数据源用模板变量，`allowUiUpdates: false`；静态守卫保证规则和看板引用的每个指标名都真实存在 |
+| 17 | 验证 | **已改，见修订对照 R21 与 §11 开头。**原稿：本机：单测与本机切片（§11.2）。CI：新 workflow `k8s.yml`（k3s 真部署 + robot + 运维演练 + 反例）、`ci.yml` 加 `obs-static`、`integration.yml` 整栈加观测冒烟、`release.yml` / `release-push.yml` 由用户试跑（§11.3） |
 | 18 | 分批 | **7.6a**（不碰集群，7.1b 之后）：门禁、日志与回灌修复、指标与规则、看板、`game-ops` 的 release / obs / preflight 纯逻辑、发布 workflow。**7.6b**（要集群；6.2、5.5 之后，双 zone 另等 5.4 的 X16）：Helm、通告地址序号化、battle 运维排空、`game-ops deploy`、`k8s.yml` |
 
 ### 0.2 7.6 交付什么
+
+> **2026-12-25**：实际交付见 §5.15 与修订对照，下面是当时的计划。
 
 1. **K8s 编排**：`deploy/helm/**`（game-lib / game-infra / game-platform / game-zone，加 values 与 zones）、NetworkPolicy、PDB、探针、宽限期。
 2. **运维 CLI 模块 `game-ops`**：`release`（check / manifest / verify / digests）、`deploy`（secrets / preflight / images / platform-up / zone-open / zone-close / status / gate-roll /
@@ -86,6 +129,8 @@
 8. **文档与对账**：tech-stack、architecture §6 / §11、`docs/ops/{k8s-runbook,release,alerts}.md`、PARITY 新增四行并修订若干行、盘点注记、AGENTS §4 提案（交用户过目）。
 
 ### 0.3 与 7.1 的边界
+
+> **2026-12-25**：没有 `observability.yaml`、`obs-static` 与整栈里的观测冒烟（修订对照 R9、R21）；数据库账号见 R2。
 
 | 项 | 7.1 已定或交付 | 7.6 做什么 | 7.6 对 7.1 决定的调整 |
 |---|---|---|---|
@@ -128,6 +173,8 @@
 基线 PowerShell 脚本的运行结论（如 §2.10 的 G1）全部来自读代码，推断处都单独标出。按 AGENTS §4「没有运行证据不得声称通过」，提交说明要写「K8s / compose / 观测栈未在本机运行，结论以 CI run `<id>` 为准」。
 
 ### 0.6 编辑复核：分稿之间的分歧与对上一版的更正
+
+> **2026-12-25**：后来又改了的：第 5 条（R10）、第 12 条（R6）、第 16、17 条（R15，终态参数是 `--closed`）、第 15 条的副本数（R13、R23）、第 20 条（R18）、第 30 条（宽限期按 §5.4 的公式算，由守卫核对）。
 
 | # | 分歧或原说法 | 核对结果与取舍 |
 |---|---|---|
@@ -336,6 +383,12 @@ external 形态下客户端连的是每序号 Service（`lib:864-913`），Pod N
 
 ## 2 发布制品与门禁（基线）
 
+> **2026-12-25 复核（C++ `1b3848507`）**，本节行号仍以 `26ceb70ca` 为准，之后的变化：
+> - 预检新增 `release.persist_schema.sealed`（存档字段台账要封存到最大世代，由生成器复核；dev 档只提醒）与 `ratelimit.queue.retry.min`（≥ 500 ms）；`debug.cpp.loglevel` 的下界改成 2；`secret.redis.db` 已去掉。
+> - §2.8 逐条复核：G5 已修（`k8s_deploy.ps1` 的 `Assert-ImmutableReleaseImages` 把 Go、Java、金丝雀与回收任务的镜像一起查），G1–G4、G6、G7 还在。`release.yml` 只多了 `windows-contract-tests` 任务。
+> - 排空脚本用退出码 3 表示「还有标记没清掉」；Java 版归到 1，错误信息里给出清理命令。
+> - 台账封存在 Java 版的对应物是 `deploy/ci/compat-check.sh`：发版时与上一个发布 tag 比，已登记的世代一个字节都不许改。
+
 ### 2.1 版本号与镜像 tag
 
 | 项 | 基线规则 | 出处 |
@@ -430,8 +483,8 @@ external 形态下客户端连的是每序号 Service（`lib:864-913`），Pod N
 
 | # | 问题 | 证据 | 结论来源 |
 |---|---|---|---|
-| G1 | **`secret.gate.login` 在任何档位恒 FAIL，preflight 在提交状态的仓库上永远到不了 exit 0**。login.yaml 已把 gate 密钥迁到 `Secrets.GateToken.Value`（`go/login/etc/login.yaml:261-267`），顶层 `# GateTokenSecret: ""` 是注释行（`:298`），平面化解析把整行丢掉（`release_common.ps1:28-46`、`:85-91`），`Get-YamlScalar` 返回「键不存在」，`Test-SecretValue` 按 fail-safe 判 FAIL（`release_preflight.ps1:131`）。佐证：preflight 的契约测试刻意「只断 release.* 检查项，不断总退出码」（`release_common_version.tests.ps1:150-152`）。后果：staging / prod 部署只能加 `-SkipPreflight`，检查单要求的「必须 exit 0」做不到 | 读代码推断（本机无 pwsh 7） |
-| G2 | **仓库里提交的开发密钥能过检查**：`local-dev-gate-token-secret-0123456789abcdef`（44 字符）出现在 `scene_manager_service.yaml:128`、`base_deploy_config.yaml:110`，不在黑名单里，`secret.gate.scenemgr` / `secret.gate.cpp` 判 PASS。教训：黑名单要覆盖仓库自己的开发值，或者开发值根本不进仓库 | 读代码推断 |
+| G1 | **`secret.gate.login` 在任何档位恒 FAIL，preflight 在提交状态的仓库上永远到不了 exit 0** | login.yaml 已把 gate 密钥迁到 `Secrets.GateToken.Value`（`go/login/etc/login.yaml:261-267`），顶层 `# GateTokenSecret: ""` 是注释行（`:298`），平面化解析把整行丢掉（`release_common.ps1:28-46`、`:85-91`），`Get-YamlScalar` 返回「键不存在」，`Test-SecretValue` 按 fail-safe 判 FAIL（`release_preflight.ps1:131`）。佐证：preflight 的契约测试刻意「只断 release.* 检查项，不断总退出码」（`release_common_version.tests.ps1:150-152`）。后果：staging / prod 部署只能加 `-SkipPreflight`，检查单要求的「必须 exit 0」做不到 | 读代码推断（本机无 pwsh 7） |
+| G2 | **仓库里提交的开发密钥能过检查** | `local-dev-gate-token-secret-0123456789abcdef`（44 字符）出现在 `scene_manager_service.yaml:128`、`base_deploy_config.yaml:110`，不在黑名单里，`secret.gate.scenemgr` / `secret.gate.cpp` 判 PASS。教训：黑名单要覆盖仓库自己的开发值，或者开发值根本不进仓库 | 读代码推断 |
 | G3 | 退出码 2 只在注释里，脚本自身出错与 FAIL 分不开 | §2.6 | 已核实 |
 | G4 | 门禁检查的是**错误的数据源**：生产秘密在部署时经环境变量注入（`k8s_deploy.ps1:410-420` 注释），preflight 却读仓库 yaml | — | 已核实 |
 | G5 | 自动调用只检查 C++ 镜像 tag（只传 `$NodeImage`，`k8s_deploy.ps1:399-400`），Go / Java 不经可变性检查 | — | 已核实 |
@@ -441,6 +494,10 @@ external 形态下客户端连的是每序号 Service（`lib:864-913`），Pod N
 ---
 
 ## 3 日志采集（基线）
+
+> **2026-12-25 复核（C++ `1b3848507`）**：§3.3 那句「Go / Java 在 K8s 上没有日志采集」已经过时。现在 `deploy/k8s/manifests/infra/pod-log-collector.yaml` 是一个 Alloy DaemonSet，读 `/var/log/pods`，
+> 同时收 OTLP（4317 / 4318），由 `trace-gateway` 做尾采样（出错的、1 秒以上的全留，其余留 10%）；`loki-ha.yaml` 是 3 副本加外部对象存储、保留 168 小时；`tempo.yaml` 单副本、7 天。告警清单 `deploy/k8s/*-alerts.yaml` 有 43 份。
+> Java 版的 `deploy/observability/` 就是照这一套改的，标签、结构化元数据与尾采样口径相同；不同的是审计日志留 30 天，另有七个看板。
 
 ### 3.1 本机观测台 `mm:deploy/docker-compose.observability.yml`
 
@@ -463,7 +520,7 @@ external 形态下客户端连的是每序号 Service（`lib:864-913`），Pod N
   （`deploy/k8s/owner-epoch-alerts.yaml:13-16`；`docs/design/guild-phase2/08-save-owner-fence.md:179`）。
 - K8s：Loki 单副本 + 10Gi PVC、Recreate、limit 1Gi，改 ConfigMap 要手动 `rollout restart`（`manifests/infra/loki.yaml:1-10`、`:26-43`）。C++ 业务日志不进 stdout，用 Alloy 原生 sidecar 读共享 `node-logs` 卷
   （requests 20m / 64Mi、limit 256Mi、非 root、只读根，`k8s_deploy.ps1:1941-2026`）；配置哈希进 Pod 模板注解，改日志配置等于滚动 C++ 节点；业务容器清理循环只留最近 8 个文件，`emptyDir.sizeLimit` 2Gi（`:271-283`）。
-- **Go / Java 在 K8s 上没有日志采集**：「还没有这个 DaemonSet，k8s 上的 Go / Java 日志只在 `kubectl logs` 里」（`docs/ops/grafana-loki-local-logs.md:530`）。
+- **Go / Java 在 K8s 上没有日志采集**（2026-12-25：已过时，见本节开头）：「还没有这个 DaemonSet，k8s 上的 Go / Java 日志只在 `kubectl logs` 里」（`docs/ops/grafana-loki-local-logs.md:530`）。
 
 ### 3.4 各进程的日志格式
 
@@ -578,6 +635,18 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 
 ### 4.6 Java 告警清单（逐条）
 
+> **2026-12-25**：落地的规则在 `deploy/k8s/*-alerts.yaml`（按业务区分文件）与 `deploy/observability/prometheus/log-pipeline-alerts.yaml`，名字与阈值以那里为准，下表是当时的设计。
+> A8（时钟）改由节点层的告警负责（§5.14 J9），A11 改看 Alloy 自己的指标（`GameLogsNotDelivered`、`GameLogsDropped`）。
+> - **换了名字**：A29 → `ScenePlayerWriteLost`；A34 → `AuditOutbox*` 四条（流水改走库内待发表）；A41 → `SceneOwnershipReconcileReadFailed`；A59、A60 → `DataAuditConsumerStopped`、`KafkaConsumerGroupStalled`（12-25 改由进程内探针报，原名 `KafkaConsumerGroupLagStalled` 靠没人部署的 exporter）；
+>   A70 → `SceneOwnershipNodeIdTakenOver`；A71 → `SceneOwnershipOwnHolderUnknown`；A73 → `SceneManagerNodeStuck`（`for` 用 1 分钟：`stuck` 状态最多停 100 秒，等 5 分钟永远不响）；
+>   A74–A76 → `GameSceneRelocationDeferred`、`GameSceneRelocationStorageGateClosed`、`GameSceneLinkIdleCloses`；A80–A83 → `GameMatchRatingConsumerPaused`、`GameMatchTableFingerprintMismatch`、`MatchPaused`、`MatchNoBattleNode`；
+>   A85–A88 → `GameDataOps*`、`GameDataRollback*` 六条。
+> - **不做**：A72，预算超时只出现在停服和节点号被占两条路上，进程紧接着就退出，计数等不到下一次抓取；看场景日志。A79 里 `not_durable`、`exhausted`、`expired`、`pending_corrupt` 数的是
+>   Redis 兼容结算通道，正式房间全走 SQL 终局，不会经过它；`frozen{fighting}` 由 `SceneBattleFreezeHoldCapReached` 看；`recovery{retry}` 与 `deferred_currency` 会因单个玩家背包满或钱包到顶一直计，
+>   没有阈值能分开，积压由收件箱的告警看。其余两项落成 `SceneBattleLedgerEvicted`、`SceneBattleDropLost`。A84 没有单独的规则。
+> - **表里没有、后来加的**：支付、收件箱、登录与注销、内容审核、归属租约、连接、连接池与死锁、帮会待入账、保留期清理、读数停更（`GameGaugeReadingStale`）等，照主仓 `deploy/k8s/*-alerts.yaml` 补齐；`payment-alerts.yaml` 里未成年人超限一条主仓没有。
+> - **主仓有、Java 不设的**：etcd、节点注册、玩家定位、节点命令主题、配表包热更四类（Java 没有这些部件）；Redis 与 MySQL 服务端自身的状态（生产用托管实例，由云监控报；进程这头看连接池、慢获取与各服务的失败计数）。
+
 **约定**：
 - 「批次」列：`7.6` = 指标已在代码里（含已提交的 5.2），本批落规则；其余 = 指标由该批引入，规则与 promtool 用例**随该批一起落**（Q49）。7.6 落地 A1–A64。
 - 「未校准」= 没有可照搬的基线数字或基线也没校准过，先按保守值上线，7.4 压测后回填（Q48）。
@@ -603,7 +672,7 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 | A15 | GameLoginLatencyP99High | `histogram_quantile(0.99, sum by (le)(rate(game_login_requests_seconds_bucket{method="Login"}[5m]))) > 0.5` | 5m | warning | 7.6 | B.1 p99 >500 ms（基线 for 1m，放宽降噪） |
 | A16 | GameLoginOverloaded | `sum(rate(game_login_requests_seconds_count{result="overloaded"}[5m])) > 0` | 5m | warning | 7.6 | 工作队列满，玩家收 1003 |
 | A17 | GameLoginInternalErrors | `sum(rate(game_login_requests_seconds_count{result="internal_error"}[5m])) / (sum(rate(game_login_requests_seconds_count[5m])) > 0) > 0.01` | 10m | warning | 7.6 | — |
-| A18 | GameOwnerClaimTimeouts | `sum(rate(game_login_owner_claims_seconds_count{outcome="timeout"}[5m])) > 0.05` | 10m | warning | 7.6 | 玩家收 2005 |
+| A18 | GameOwnerClaimTimeouts | `sum(rate(game_login_owner_claims_seconds_count{outcome="timeout"}[5m])) > 0.05` | 10m | warning | 7.6 | 玩家收 2005（2026-12-24 起只剩「没问到归属在谁手里预算就用完」；归属一直不释放看 `outcome="pending"`，玩家等满 35 s 收 23 {3023}） |
 | A19 | GameOwnerClaimErrors | `sum(increase(game_login_owner_claims_seconds_count{outcome="error"}[10m])) > 0` | 0m | warning | 7.6 | `ClaimOutcome.ERROR` 已预注册 |
 | A20 | GameAbandonedEnterReleaseFailed | `sum(increase(game_login_abandoned_enters_total{result="failed"}[10m])) > 0` | 0m | warning | 7.6 | ≈ 基线 #16 |
 | A21 | GameGateHandshakeRejects | `sum by (zone)(rate(game_gate_handshakes_total{result=~"bad_signature\|expired\|wrong_zone"}[5m])) / (sum by (zone)(rate(game_gate_handshakes_total[5m])) > 0) > 0.2` | 10m | warning | 7.6 | 密钥轮换不同步、时钟漂移（`GateMetrics.HandshakeResult`） |
@@ -619,7 +688,7 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 | A31 | GamePeriodicSaveDeferred | `sum by (zone, instance)(rate(game_scene_periodic_saves_total{result="deferred"}[10m])) > 0` | 15m | warning | 7.6 | 存储积压（`SceneMetrics.PeriodicSave.DEFERRED`） |
 | A32 | GameSceneStorageBacklog | `max by (zone, instance)(executor_queued_tasks{job="game-scene", name="scene-storage"} / (executor_queued_tasks{job="game-scene", name="scene-storage"} + executor_queue_remaining_tasks{job="game-scene", name="scene-storage"})) > 0.5` | 5m | warning | 7.6 | 存储池半满，再满就 REJECTED（写丢失）；指标 `SceneMetrics.java:547-552` |
 | A33 | GameSceneLinkBackpressure | `sum by (zone, instance)(rate(game_scene_link_backpressure_pauses_total[5m])) > 0.1` | 10m | warning | 7.6 | 盘点点名「gate 链路背压」（`java-infra.md:363`）；**未校准** |
-| A34 | GameSceneAuditUndelivered | `sum by (zone, kind, result)(increase(game_scene_audit_records_total{result!="acked"}[10m])) > 0` | 0m | warning | 7.6 | 记录进了兜底日志，要回灌（§5.12） |
+| A34 | GameSceneAuditUndelivered | **已被取代**（2026-12-25）：流水随存档写进发件箱，scene 不再有这个指标。改由 `audit-and-overwrite-alerts.yaml` 的 `AuditOutboxBacklogAgeWarning` / `Critical` / `ForwarderPaused` / `BadRowOrSceneDrop` 四条看 | — | — | — | [审计发件箱](../design/player-audit-outbox.md) |
 | A35 | GameGainBlockSyncStale | `max by (zone, instance)(game_scene_gain_block_sync_age_seconds) > 60` | 2m | warning | 7.6 | 同步周期 10 s（`game-scene application.yaml:99`） |
 | A36 | GameGainAnomalyDetected | `sum by (zone)(increase(game_scene_gain_anomalies_total[10m])) > 0 or sum by (zone)(game_scene_gain_anomalies_total unless game_scene_gain_anomalies_total offset 10m) > 0` | 0m | warning | 7.6 | 动态标签、按需注册，用「新序列」写法补第一次（§4.8 第 3 条）；玩家号在 `game.audit.anomaly` 日志 |
 | A37 | GameSceneAssetOpErrors | `sum by (zone)(rate(game_scene_asset_ops_total{outcome=~"error\|overloaded"}[5m])) > 0` | 10m | warning | 7.6 | 调用方会重投，持续出现才告 |
@@ -638,8 +707,9 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 | A50 | GameFriendQuotaFailOpen | `sum(increase(game_friend_request_quota_total{outcome="error"}[10m])) > 0` | 0m | warning | 7.6 | architecture §11 写「fail-open 的唯一信号，须配告警」 |
 | A51 | GameFriendCountUnderflow | `sum(increase(game_friend_count_underflows_total[1h])) > 0` | 0m | warning | 7.6 | 不变量被破坏 |
 | A52 | GameGuildTxDeadlocks | `sum(increase(game_guild_tx_deadlocks_total[10m])) > 0` | 0m | warning | 7.6 | `92-handoff.md:967`；计数含重试，**未校准** |
-| A53 | GameGuildAssetOpStuck | `max by (stream)(game_guild_assetop_pending_oldest_age_seconds) > 86400` | 0m | warning | 7.6 | 基线建议阈值 |
-| A54 | GameGuildAssetOpUnknown | `sum(increase(game_guild_assetop_unknown_total[10m])) > 0` | 0m | warning | 7.6 | 同上 |
+| A53 | GameGuildAssetOpStuck | `max by (stream)(game_guild_assetop_pending_oldest_age_seconds{class="online_retry"}) > 3600` | 10m | warning | 7.6 | 2026-12-25 改：同基线 `AssetOpOnlineRetryStuck`；原来不分类、> 86400，有离线玩家时一直响 |
+| A53b | GameGuildAssetOpNeedsReview | `max by (stream)(game_guild_assetop_pending_rows{class="alert"}) > 0` | 30m | warning | 7.6 | 2026-12-25 加：同基线 `AssetOpAlertClassRows` |
+| A54 | GameGuildAssetOpUnknown | `sum(increase(game_guild_assetop_unknown_total[10m])) > 0` | 0m | warning | 7.6 | 基线建议阈值 |
 | A55 | GameGuildAssetOpPartial | `sum(increase(game_guild_assetop_partial_total[1h])) > 0` | 0m | warning | 7.6 | 部分发放，要人工补偿 |
 | A56 | GameGuildCacheInvalidationFailing | `sum(increase(game_guild_cache_invalidation_failures_total[1h])) > 0` | 30m | warning | 7.6 | 「持续上升」 |
 | A57 | GameGuildAssetOrphans | `sum(increase(game_guild_asset_orphans_total[1h])) > 0` | 30m | warning | 7.6 | 同上 |
@@ -669,6 +739,9 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 
 ### 4.7 Java 看板
 
+> **2026-12-25 已落地**：七个看板都在 `deploy/observability/grafana/dashboards/`，以带 `grafana_dashboard: "1"` 标签的 ConfigMap 装进集群，没有 compose 版。与下文不同：多一个 `$namespace` 变量；
+> `game-services` 还有邮件附件、收件箱、内容审核、支付到账与排行发奖。商城没有自己的指标，看支付推给它的结局。
+
 全部放 `deploy/observability/grafana/dashboards/`，数据源用模板变量 `DS_PROMETHEUS` / `DS_LOKI`（能导入外部 Grafana；基线日志看板把 uid 写死，这点不照抄）；变量 `$zone = label_values(up{job="game-scene"}, zone)`、
 `$instance`；K8s 下以带 `grafana_dashboard: "1"` 标签的 ConfigMap 提供（同基线 `scene-manager-dashboard.json:2` 的约定），compose 走 provisioning；`allowUiUpdates: false`。
 
@@ -683,6 +756,8 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 | `game-battle-match` | — | 6.2–6.4 落地后加 |
 
 ### 4.8 规则工程纪律（对应基线 §4.4 的教训）
+
+> **2026-12-25**：第 1、2、5 条没有这样做（修订对照 R8）：指标、标签是否存在由 `AlertRuleMetricsTest` 与 `DashboardMetricsTest` 静态核对，规则没有行为单测。第 3 条仍是写规则的要求；第 4 条只剩「规则随指标同批提交」。
 
 1. **每条规则都有 promtool 单测**：`deploy/observability/prometheus/tests/*.test.yaml` 至少一个「刚过阈值触发」和一个「刚不到不触发」的用例；CI 守卫：规则里的 alertname 集合 = 用例覆盖的集合。示例：
 
@@ -717,422 +792,398 @@ Java 指标名有意与基线不同（PARITY「低基数运行指标」行），
 
 ## 5 Java 设计
 
-### 5.1 拓扑：进程归属对照与不移植项
+### 5.1 拓扑：进程归属对照与不移植项（2026-12-25 按落地重写）
 
-| 基线 | 基线范围 | Java | Java 范围 | 说明 |
-|---|---|---|---|---|
-| C++ gate | zone | game-gate | zone | StatefulSet |
-| C++ scene（单池 / world / instance） | zone | game-scene | zone | 单池 Deployment；不移植用途分池（`dungeon-mirror-spec.md:922`） |
-| Go login | zone | game-login | **全局** | 依赖 X16（`zone-travel-spec.md:828`、`:1020`） |
-| Go scene-manager | zone | game-scene-manager | **全局** | 按 zone 竞选领导者（`WorldChannelControlPlane`、`RedisKeys.worldZones`） |
-| Java gateway | zone | game-gateway | **全局**，一个 Ingress | 区服目录在库里；修 B13 |
-| Go db（db_task 消费者） | zone | — | — | scene 直接写 MySQL，写入带 owner_epoch 围栏 |
-| Go player-locator | zone | — | — | 在线目录与位置记录在 Redis（game-discovery） |
-| Go data-service | zone | game-data | 全局 | 单副本 + Recreate（`data-ops-spec.md:143`） |
-| Go match / chat / friend / trade | 全局 | game-match（6.4）/ game-chat / game-friend / game-trade | 全局 | — |
-| guild、team（基线 K8s 不部署，B11） | — | game-guild / game-team | 全局，**要部署** | 玩家可见功能 |
-| Go client-rpc-router | 全局 | — | — | gate 按服务语义经 Dubbo 直接路由（architecture §1） |
-| C++ battle 池 | 全局 | game-battle（6.2） | 全局 | StatefulSet |
-| Kafka / Redis / MySQL | infra | 同 | infra（只 dev / CI / 演示） | 镜像与 `deploy/compose/infra.yaml` 同一 digest，CI 守卫逐字比对文件 |
+可部署的服务有 20 个：根 `pom.xml` 里打可执行 jar 的模块减去 game-robot 与 game-ops。**只有 gate 与 scene 按区部署**，其余 18 个全环境一份。
+加一个进程就在 `deploy/helm/game-lib/templates/_services.tpl` 加一段，漏了 `tools/k8s-chart-check.py` 会报错。
+
+与原稿结论不同的五处：
+
+| 原稿 | 现在 | 为什么 |
+|---|---|---|
+| game-data 单副本，先停后起 | 2 副本起，逐台滚动 | 它的后台任务都能多副本同时跑，见下面「后台任务怎么分工」 |
+| 不做迁移 Job，进程启动时建表 | 发布前跑一个库步骤 Job，成功了才换 Pod（§5.4） | 服务自己的库账号没有建表权限；步骤失败时一个 Pod 都还没换 |
+| scene 是 Deployment，多起一倍再换 | StatefulSet，一台一台疏散后再换 | 写库账号按 Pod 序号分配，一个序号同时只能有一个 Pod |
+| 表里没有 inbox、mail、rank、content-guard、mall、payment、gm-admin | 全部要部署 | 原稿之后加的服务 |
+| infra 是 MySQL 加单节点 Kafka | TiDB 加三节点 Kafka | 库的锁行为只按 TiDB 核过；战斗结果的主题要 3 副本、至少 2 个同步 |
+
+| 基线 | 基线范围 | Java | Java 范围 |
+|---|---|---|---|
+| C++ gate、scene | 区 | game-gate、game-scene（scene 不按用途分池，`dungeon-mirror-spec.md:922`） | 区 |
+| C++ battle | 全局 | game-battle | 全局 |
+| Go login、scene-manager、data-service，Java gateway | 区 | game-login、game-scene-manager、game-data、game-gateway | **全局** |
+| Go friend、chat、guild、trade、mail、rank、payment、content-guard，Java mall、gm-admin | 全局 | 同名的 `game-*` | 全局 |
+| Go match | 全局 | game-match；其中的组队单独成 game-team | 全局 |
+| Go player-inbox | 全局 | game-inbox | 全局 |
+| Go db、player-locator | 区 | 没有：scene 直接写库，在线目录与位置在 Redis | — |
+| Go client-rpc-router | 全局 | 没有：gate 按服务直接路由 | — |
+
+**后台任务怎么分工**。没有哪个服务必须单副本，缩到 1 也只是少一份备用：
+
+| 做法 | 用在哪 | 一个副本没了 |
+|---|---|---|
+| 按 64 片分，成员表在 Redis。分片只为少做重复活，防重靠行锁、版本号或行上的租约 | friend、guild、mail、match、team、trade 的定时任务，inbox 清正文，data 转发审计发件箱 | 15 秒后别的副本接过它的片 |
+| 按行认领，行上写租约到期时刻 | login 执行注销与上报防沉迷、chat 平台复核、rank、payment | 租约到期后别的副本认领 |
+| 逐行加锁 | mall 发货与退款、match 换赛季 | 下一轮由别的副本做 |
+| 选一个主 | gateway 放行排队、scene-manager 规划频道（每区一把锁）、inbox 其余的维护 | 锁到期后换主，约 30 秒 |
+| Kafka 消费组 | data 审计入库、match 对局结果、guild 历练结果 | 消费组重新分配分区 |
+| 库的命名锁，拿不到就跳过这一轮 | data 清理过期数据 | 连接断开，锁自动放掉 |
+| 全局同时只跑一个，带心跳 | data 的运维作业（回档、改档） | 心跳断了由别的副本判为中断，由人重做 |
 
 **不移植**（都不是客户端可见）：
 
-| 基线项 | 理由 |
+| 基线项 | 为什么不要 |
 |---|---|
-| etcd | Java 的节点号、租约、目录都在 Redis（architecture §6）；ContractSync 也排除 `proto/etcd` |
-| kafka-topic-init | broker 关自动建 topic，审计 topic 由生产方与消费方按规格自建并核对（`AuditTopicInitializer`；`deploy-ci-spec.md:301-303`） |
-| redis-match-cluster | Java match 用单实例 Redis + 一个 hash tag（`match-spec.md:994`、`:1261`） |
-| 每 zone 一个库、migrate Job | Java 只有一个库 `game`，行按 zone_id 区分；建表在进程启动时做，pbmysql 整轮持 `GET_LOCK`（architecture §7），并发风险见 H9 |
-| mysqldump CronJob | infra 只给 dev / CI / 演示；生产用带 PITR 的托管 MySQL（Q22） |
-| C++ 日志 sidecar | Java 只写 stdout，节点级采集 |
-| Agones（Fleet、FleetAutoscaler、SDK RBAC、计数） | 5.1 D14（`scene-channels-spec.md:1077`）、6.2 N4（`battle-node-spec.md:1464`）；agones 7.1K 不满足 §2。scene 与 battle 是常驻进程，有自己的租约、目录和准入 |
-| gate-entry 单一 Service | 令牌绑 gate（握手有 `wrong_gate`），同基线 D90 |
-| `centre`、Go gateway 清单、auth 条目 | 基线遗留物（B18） |
-| 仓库外制品根、fetch / import / retention 脚本（约 1.3K 行 PowerShell） | 分发走 registry + 短期 Actions 制品；没有隔离网络的目标机（Q33） |
-| 整区回档里的 `FLUSHDB` | Java 各 zone 共用一个 Redis 键空间（`game:` 前缀），`FLUSHDB` 会清掉所有区，还会让 `game:node-id-epoch:*` 回退（`tools.md:444`）；按区清理归 7.2b / 7.3 的工具 |
+| etcd | 节点号、租约、目录都在 Redis（architecture §6） |
+| kafka-topic-init | broker 关自动建主题，生产方与消费方启动时按规格自建并核对（`AuditTopicInitializer`） |
+| redis-cluster、redis-match-cluster | Java 只连一个 Redis 地址，不支持 Cluster |
+| 每区一个库 | 只有一个库，行按 `zone_id` 区分；开区不用动库 |
+| mysqldump CronJob | infra 不给生产用；生产用 TiDB 自己的备份与时间点恢复 |
+| C++ 日志 sidecar | 只写标准输出，每个节点一个采集器（§5.12） |
+| Agones | 不满足 §6 的选型门槛。它做的几件事都有替代：分配 → scene-manager 的频道计划、battle 的准入闸；排空 → gate 的排空标记、scene 疏散、battle 收到停机信号后等对局打完；卡死检测 → 逻辑线程的存活探针（§5.6）；自动扩缩 → 有会话的三个服务人工扩缩（§5.4） |
+| gate-entry 单一 Service | 令牌绑定具体的 gate，每个 gate 要有自己的地址（§5.5） |
+| `centre`、Go gateway 清单、auth 条目 | 基线的遗留物（B18） |
+| 仓库外制品根与 fetch / import / retention 脚本 | 镜像走镜像仓库（§5.10） |
+| 全局服务与 battle 的金丝雀副本（`-CanaryServices`、`-CanaryBattleReplicas`） | 暂时没有：运行时还没接完（battle 不写自己的轨道，match 选战斗服时不看成员的轨道），单有清单用不起来。按区试新版本可以用：区文件里写 `MMORPG_RELEASE_TRACK: canary`，见[手册](../ops/kubernetes.md)第 4 节。game-data 只有全服的后台工作，以后也不出金丝雀副本 |
+| 整区回档（清该区库、`FLUSHDB`） | 各区共用一个库、一套 Redis 键，只能整体恢复到同一刻：[数据库整体恢复手册](../ops/database-restore-runbook.md)。只退某些玩家用后台的快照回档 |
 
-**Agones 能力在 Java 里的替代**：分配许可 → scene-manager 的频道计划与软预占（5.1）、battle 准入闸（6.2）；排空标签 → gate 排空标记（3.5）、scene 停服前疏散（5.5）、battle 运维排空（J6）；
-loop 心跳停发 health → `logicLoop` liveness（J5）；FleetAutoscaler → 不做（Q19），频道数由 scene-manager 管。
-
-### 5.2 namespace、chart 与 release
+### 5.2 namespace、chart 与 release（2026-12-25 按落地重写）
 
 ```
-<k8s-ns>-infra   （缺省 game-java-infra；只给 dev / CI / 演示）
-  release game-infra     chart deploy/helm/game-infra      mysql / redis / kafka（StatefulSet + PVC）
-<k8s-ns>         （缺省 game-java；一个环境一个）
-  release game-platform  chart deploy/helm/game-platform   game-gateway game-login game-scene-manager game-friend game-chat game-team game-guild
-                                                       game-trade game-data game-battle [game-match]，NetworkPolicy、PDB、可选 Ingress / PodMonitor / 规则包装
-  release game-zone-<id> chart deploy/helm/game-zone       game-gate-z<id>（StatefulSet + headless + 每序号 Service + PDB）、game-scene-z<id>（Deployment + PDB）
+<k8s-ns>          缺省 game-java，一个环境一个
+  release game-platform     18 个全局服务、全部网络策略、库步骤 Job、两个定时任务
+  release game-zone-<区号>   这个区的 gate 与 scene、本区的库步骤 Job 与收回写者的定时任务
+<k8s-ns>-infra    缺省 game-java-infra
+  release game-infra        TiDB、Redis、三节点 Kafka，只给开发与 CI
+observability     日志、指标、链路，在 deploy/observability，不是 chart
 
 deploy/helm/
-  game-lib/       type: library。Java 进程 Pod 模板契约（§5.4），所有 Java 工作负载只能经它生成
-  game-infra/ game-platform/ game-zone/   各带 values.schema.json
-  values/       ci.yaml、prod.example.yaml（不含任何秘密）
-  zones/        zone-<id>.yaml（文件名里的 id 必须等于文件内 zoneId，game-ops 校验）
+  game-lib/       library chart。_services.tpl 写 20 个服务不随环境变的事实（端口、调用谁、读哪些秘密、停机多久），其余模板都从它生成
+  game-platform/  game-zone/  game-infra/
+  values/         ci.yaml、prod.example.yaml，不含秘密
+  zones/          zone-<区号>.yaml，一个区一份，文件名与里面的 zoneId 必须一致
+  check.sh        两道检查，k8s.yml 与本机用同一份
 ```
 
-- **一个环境 = 一个应用 namespace = 一套 Redis / MySQL 库 / Kafka**。节点号租约与防护代次的键里没有环境段（`tools.md:416`），基线靠 `ClusterId` 区分（`k8s_deploy.ps1:13-22`），Java 靠物理隔离（Q54）。
-  **（2026-10-12 补记）** 上面的理由已成历史：部署命名空间（architecture.md §6.2）让 Java 的租约与代次键有了环境段（`<部署命名空间>:node-id:…`、`…:node-id-epoch:…`），
-  Redis 键、Kafka topic / 消费组、MySQL 库名都按它分开。新口径：
-  - **一个环境 = 一个 K8s 应用 namespace = 一个部署命名空间**（`GAME_NAMESPACE`，一个环境的全部 Pod 与运维工具同值）。中间件既可以各环境一套（物理隔离），
-    也可以多个部署命名空间共用一套（名字隔离）。
-  - **怎么选**：共用只是名字隔离、**不是安全边界**——Redis 没有按租户的用户、Kafka 没有 SASL ACL，一个环境的进程能读写另一个环境的键与 topic，ID（`player_id`、
-    雪花号）也只在部署命名空间内唯一。dev / CI / 演示可以共用；**生产缺省各一套**，要共用必须先落地 Redis username（`~<部署命名空间>:*` 一类的 ACL）与 Kafka SASL
-    （PREFIXED `<部署命名空间>-` 的 Topic / Group ACL、按 SASL principal 的配额），并且各环境的密钥不同（Q54）。
-  - **可观测性随之带部署维度**：指标名不带命名空间，部署之间靠 K8s namespace 区分——§5.13 的重标加 `namespace ← __meta_kubernetes_namespace`，告警的 `by (…)`
-    与 Alertmanager 的 `group_by` 带上它；Loki 本来就有 `namespace` 标签（§5.12）；NetworkPolicy 本来就按 K8s namespace 生效（§5.7）。同一个 K8s namespace 里
-    放两个部署命名空间不支持：Pod 互通只剩 HMAC、告警按 zone 合并（例如 A25 会被另一套的健康 scene 掩盖）。
-  - Nacos 不在 K8s 上部署（§5.3：Service DNS + Dubbo 直连），K8s 形态不涉及 Nacos namespace。
-- **全局服务和各 zone 同一个 namespace**：按 zone 部署的只有 gate / scene；Secret 只存一份、Service 用短名（与 compose 同名，环境变量两边一致）、NetworkPolicy 简单。
-- **infra 单独一个 namespace**：误删应用 namespace 不会带走 PVC；NetworkPolicy 只放行来自应用 namespace 的流量。
-- **每个 zone 一个 release**：开关一个 zone 不碰别的 zone；`helm history` / `helm rollback` 按 zone 粒度。配置全部入库（values + zones 文件），从根上消灭基线「参数不粘滞」（B17）。
-- **标签**：`app.kubernetes.io/{name,instance,part-of=game-java,version}`；zone 级资源另加 `game/zone: "<id>"`（Prometheus 里是 `__meta_kubernetes_pod_label_game_zone`）。
-  （2026-10-12 补记）没有承载部署命名空间的 Pod 标签：`instance` 已被「每个 zone 一个 release」占用，部署维度取 K8s namespace（上一条补记），不另加 `game/namespace`；
-  所以一个 K8s 应用 namespace 只放一个部署命名空间。
+- **values 叠放的次序**：环境文件 → 镜像清单 `digests-vX.Y.Z.json` → 区文件（只有 game-zone 收），后面的盖前面的。chart 自带的 `values.yaml` 只有注释、没有缺省值；缺必填项、写错键名，渲染当场失败（`values.schema.json`）。
+- **一个环境 = 一个 K8s 应用 namespace = 一个部署命名空间**（2026-10-12 补记的结论）。部署命名空间是 `GAME_NAMESPACE`，values 里叫 `gameNamespace`；库名、Redis 键、Kafka 主题与消费组都带它（architecture.md §6.2）。
+  - 同一个 K8s namespace 里放两套不支持：两边的 Pod 会互通；指标名不带命名空间，告警与日志全靠 `namespace` 标签区分，也会混在一起。
+  - 中间件可以几个环境共用一套，但那只是名字隔离，**不是安全边界**：Redis 没有按部署的账号，Kafka 没有 ACL，`player_id` 也只在一套部署里唯一。开发、CI、演示可以共用，生产各用各的（Q54）。
+- **全局服务与各区放同一个 namespace**：Secret 只存一份，Service 用短名，与 compose 一致。
+- **infra 单独一个 namespace**：删掉应用的 namespace 不会带走数据盘。
+- **一个区一个 release**：开关一个区不碰别的区，升级与回滚也按区来。先升 game-platform，再升各区。
+- **标签**：`app.kubernetes.io/{name,part-of=game-java,instance,managed-by}`，按区的再加 `game/zone`。抓指标、采日志都靠它们认服务和区，不要改名。
 
-### 5.3 服务发现
+### 5.3 服务发现（2026-12-25 按落地重写）
 
-- 每个 Dubbo 调用方用直连 URL 指向 Service 名：`tri://game-login:20881`、`tri://game-scene-manager:20882`、`tri://game-friend:20883` … `tri://game-match:20888`，就是 7.1 §6.4 那组 `GAME_*_URL` 占位符。
-- 只做直连的提供方（login、scene-manager、社交五服、match）**不设 `GAME_ADVERTISE_HOST`**：保持缺省 127.0.0.1 时 Dubbo 把它当无效绑定、监听 0.0.0.0（`deploy-ci-spec.md:442-447`），Service 与 port-forward 都能连；入站由 NetworkPolicy 收口。
-- 按节点直连的不经 Service：scene 的 `GAME_ADVERTISE_HOST=$(POD_IP)`（链路 / 资产通道地址写进目录；资产通道因此只绑 Pod IP，H1），battle 的目录 `rpc_host=$(POD_IP)`。
-- **不部署 Nacos**：game-scene 的 `scene-manager-url` 本来只支持直连（7.1 Q7，`game-scene application.yaml:107-111`）；少一个有状态组件；kube-proxy 已提供 L4 均衡与故障转移；Dubbo 每次调用都有 HMAC 鉴权。
-- **代价**：Triple 跑在 HTTP/2 长连接上，只能按连接均衡，Dubbo 层的优雅下线通知也收不到（H14）。tech-stack 补一句「K8s 部署不用 Nacos，Service DNS 即发现；Nacos 只留给非 K8s 的多机部署」。
+不装注册中心。调用方拿到的是被调服务**每个副本各一个**的固定地址，用 `;` 连起来：`tri://game-login-0:20881;tri://game-login-1:20881;…`。每个地址背后是一个只选那一个 Pod 的 ClusterIP Service。
 
-### 5.4 工作负载规格
+不用「一个服务一个名字」，因为：
 
-**Pod 模板契约**（`game-lib` 统一生成；以 game-gate-z1 为例，细节以落码为准）：
+1. Dubbo 只在建连接对象时解析一次域名，之后一直连那个 IP。直接解析到 Pod IP 的话，Pod 一换就再也连不上，所以地址背后要有一个不变的 IP。
+2. 一个名字只建一条长连接（Triple 跑在 HTTP/2 上）。滚动一次之后，全部调用方会挤到先起来的那个 Pod，新扩出来的副本分不到请求（原稿的 H14）。
+3. 列出多个地址时，Dubbo 只挑连得上的，不会把失败的调用再发一遍（`retries=0`），所以不会重复执行。
 
-```yaml
-metadata:
-  labels: {app.kubernetes.io/name: game-gate, app.kubernetes.io/part-of: game-java, game/zone: "1"}
-  annotations:
-    prometheus.io/scrape: "true"
-    prometheus.io/port: "18103"                 # 由 values 的 managementPort 生成，与探针、env 同源（§0.6 #24）
-    prometheus.io/path: /actuator/prometheus
-    game/secrets-revision: "<Secret 的 resourceVersion>"   # 只放版本号，不放任何由秘密内容算出的值
-spec:
-  enableServiceLinks: false                     # §0.6 #22：K8s 链接变量会落进 GAME_ 前缀
-  automountServiceAccountToken: false
-  terminationGracePeriodSeconds: 40             # gate；其余见下表，scene 由模板按 C2 求下限
-  securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
-  containers:
-    - name: game-gate
-      image: ghcr.io/luyuan-java/game-gate@sha256:<digest>      # game-ops deploy images 从发布 manifest + digest 文件生成
-      imagePullPolicy: IfNotPresent
-      securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-      env:
-        - {name: GAME_RUN_MODE, value: prod}
-        - {name: GAME_MANAGEMENT_ADDRESS, value: 0.0.0.0}
-        - {name: GAME_ZONE_ID, value: "1"}                      # J3 新占位符
-        - {name: GAME_LOG_FORMAT, value: logstash}
-        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
-        - {name: GAME_POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
-        - {name: JDK_JAVA_OPTIONS, value: "-XX:MaxRAMPercentage=60 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:ActiveProcessorCount=2"}
-        - {name: GAME_DUBBO_SECRET, valueFrom: {secretKeyRef: {name: game-secrets, key: GAME_DUBBO_SECRET}}}     # 必需键不写 optional
-        - {name: GAME_GM_ADMIN_SECRET, valueFrom: {secretKeyRef: {name: game-secrets, key: GAME_GM_ADMIN_SECRET, optional: true}}}
-      ports: [{name: client, containerPort: 11000}, {name: mgmt, containerPort: 18103}]
-      startupProbe:   {httpGet: {path: /actuator/health/liveness,  port: mgmt}, periodSeconds: 5, failureThreshold: 36}
-      livenessProbe:  {httpGet: {path: /actuator/health/liveness,  port: mgmt}, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3}
-      readinessProbe: {httpGet: {path: /actuator/health/readiness, port: mgmt}, periodSeconds: 5, failureThreshold: 3}
-      resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 1Gi}}   # memory limit 用 required，缺了渲染失败
-      volumeMounts: [{name: tmp, mountPath: /tmp}, {name: home, mountPath: /home/game}]
-  volumes: [{name: tmp, emptyDir: {}}, {name: home, emptyDir: {}}]
-```
+约定：
 
-**共同约定**：
-- **镜像**：生产用 `ghcr.io/luyuan-java/<模块>@sha256:…`；也接受不可变 tag；CI 用本地导入的 `game-java/<模块>:<sha12>`。
-- **探针**（依赖 7.1b 打开 `management.endpoint.health.probes.enabled`）：startup 打 liveness 分组，5 s × 36 = 180 s，覆盖表加载与 Dubbo 导出（不照搬基线的 300 s，§0.6 #21）；
-  分组只含 `livenessState` / `readinessState` 加本进程的领域指示器（§5.6），**不含 db / redis**（理由同基线 `java-svc/gateway.yaml:63-68`）。
-- **管理端口** `GAME_MANAGEMENT_ADDRESS=0.0.0.0`（§0.3）。模板不设 `SERVER_PORT`（§0.6 #24）。
-- **资源**：memory request = limit，模板对 limit 用 `required`（H2）；CPU 只写 request。`JDK_JAVA_OPTIONS` 由模板拼 `-XX:ActiveProcessorCount=<max(2, ceil(CPU request))>`（不写 CPU limit 时 JVM 会按节点核数开线程池）。
-- **调度**：`topologySpreadConstraints` maxSkew 1、`kubernetes.io/hostname`、`ScheduleAnyway`（相当于基线 preferred 反亲和，单节点 CI 也能调度）；`priorityClassName` 留值、缺省空（Q23）。
-- **只读根文件系统**：镜像 `/app` 归 root，运行时可写的只有 `/tmp` 与 `/home/game`（Tomcat 工作目录、Netty native 库、hsperfdata、Dubbo 文件缓存，`deploy-ci-spec.md:568-574`）；没有进程写文件日志。
-- **停机**：有 ClusterIP 流量的提供方（gateway、Dubbo 提供方）加 `preStop: exec sleep 5`；宽限期 = preStop + `timeout-per-shutdown-phase` + 10 s（§0.6 #30）。scene / gate / battle / data 不加 preStop。
+- 开了自动扩缩的服务按 `maxReplicas` 把地址列满，还没起的副本连不上、自动跳过，扩容不用动调用方。固定副本数的服务按 `replicas` 列，改副本数会带着调用方滚一次。
+- 断线后每 5 秒重连一次（`DubboReconnectParameters`；漏配由 `DubboReferenceReconnectTest` 拦）。滚动因此设 `minReadySeconds: 15`：新 Pod 就绪后等三轮重连，再停下一台。
+- 少数调用点由代码自己拆主机和端口，只能给一个地址，用服务同名的普通 Service：scene → friend / mail / match / inbox / content-guard，match → content-guard / friend / chat / mail / rank。
+- 要找到「某一个节点」的调用不经 Service，用登记在 Redis 节点目录里的 Pod IP：gate → scene 的链路、各服务 → scene 的内部 RPC、match → battle 的控制面。
+- 只做直连的提供方**不要设** `GAME_ADVERTISE_HOST`：保持缺省的 127.0.0.1 时 Dubbo 监听 0.0.0.0（`deploy-ci-spec.md:442-447`），设了反而只绑那一个地址。
+- **不要删掉重建这些 Service**：ClusterIP 一变，已经起来的调用方连的还是旧地址，只能重启。
+- 不装 Nacos：少一个有状态组件，scene 的 scene-manager 地址本来也只支持直连；每次调用另有 HMAC 鉴权。Nacos 只留给不在 K8s 上的多机部署。
 
-| 工作负载 | release / kind | 副本 CI / 生产起点 | 更新策略 | 端口与 Service | PDB | 宽限 / preStop | 内存 生产 / CI |
-|---|---|---|---|---|---|---|---|
-| game-gateway | platform / Deployment | 1 / 2 | RollingUpdate maxSurge 1、maxUnavailable 0 | 18081 → `game-gateway`（ClusterIP；可选 Ingress，只路由 `/api`）；管理 18105 | maxUnavailable 1 | 25 s / 5 s | 768Mi / 512Mi |
-| game-login | platform / Deployment | 1 / 2 | 同上 | 20881 → `game-login`；18101 | maxUnavailable 1 | 35 s / 5 s | 768Mi / 512Mi |
-| game-scene-manager | platform / Deployment | 1 / 2 | 同上 | 20882 → `game-scene-manager`；18102 | maxUnavailable 1 | 35 s / 5 s | 768Mi / 512Mi |
-| game-friend / chat / team / guild / trade | platform / Deployment | 各 1 / 各 2 | 同上 | 20883–20887 → 同名 Service；18107–18111 | maxUnavailable 1 | 35 s / 5 s | 768Mi / 512Mi |
-| game-data | platform / Deployment | 1 / 1 | **Recreate**（`data-ops-spec.md:143`） | 18106 → `game-data`（ClusterIP，运维经 port-forward） | 无 | 30 s / 无 | 1Gi / 640Mi |
-| game-battle（6.2） | platform / StatefulSet，Parallel | 1 / 2 | **OnDelete**（battle-roll） | 12000 → 每序号 Service `game-battle-<i>`（`publishNotReadyAddresses`）；21200 走 Pod IP；18112 | **maxUnavailable 0** | 30 s / 无 | 1Gi / 512Mi |
-| game-match（6.4） | platform / Deployment | 1 / 2 | RollingUpdate | 20888 → `game-match`；18113（`match-spec.md:916`） | maxUnavailable 1 | 35 s / 5 s | 768Mi / 512Mi |
-| game-gate-z<id> | zone / StatefulSet，Parallel | z1 2、z2 1 / 2 | **OnDelete**（gate-roll） | 11000 → headless + 每序号 Service `game-gate-z<id>-<i>`（`publishNotReadyAddresses`）；18103 | **maxUnavailable 0**（Q12） | 40 s / 无 | 1Gi / 512Mi |
-| game-scene-z<id> | zone / Deployment | z1 2、z2 1 / 2 | **maxSurge 100%、maxUnavailable 0**，minReadySeconds 10，progressDeadlineSeconds 600 | 链路 21000 / 资产通道 21100 走 Pod IP；18104；**不建 Service** | **maxUnavailable 1** | **≥ 60 s，按公式算**（J7） | 2Gi / 768Mi |
-| mysql | infra / StatefulSet + PVC | 1 / —（生产托管） | RollingUpdate | 3306 → `mysql` | minAvailable 1 | 60 s | — / 768Mi |
-| redis | infra / StatefulSet + PVC | 1 / — | 同上 | 6379 → `redis` | minAvailable 1 | 30 s | — / 256Mi |
-| kafka | infra / StatefulSet + PVC，`fsGroup` | 1 / — | 同上 | 9092 → `kafka`（通告 headless FQDN） | minAvailable 1 | 60 s | — / 1Gi |
+### 5.4 工作负载规格（2026-12-25 按落地重写）
 
-**infra 的补充约定**（只 dev / CI / 演示）：
-- MySQL readiness 用 `mysqladmin ping --protocol=tcp`（socket 在 initdb 期间会谎报，`deploy-ci-spec.md:325-326`）；`MYSQL_DATABASE` = 本环境的部署命名空间（values 必填的 `gameNamespace`，见 §7.1；库名 = 部署命名空间；game-team 冷启动的坑，`:993`）；initdb 脚本用 Secret 里的口令建 `game_app` 并只授 §7.5 的权限——**口令同源**（修 B2 / B3），CI 就用它跑，权限不够会当场暴露。
-- Redis：`--appendonly yes --appendfsync everysec`、`maxmemory-policy noeviction`（里面是锁、租约、组队等权威数据），CI 也设 `--requirepass`，**每个 Java 进程都注入 `GAME_REDIS_PASSWORD`**（修 B4 那一类：preflight 逐进程核对拿到了口令）；readiness `redis-cli ping`，PONG 或 NOAUTH 都算（照基线 `redis.yaml:108-135`）。
-- Kafka：KRaft 单节点，关自动建 topic，副本因子 1，挂 PVC（`fsGroup` 取镜像运行用户 gid，CI 首轮核对，H8）；只改 replicas 不会带来冗余；探针里把 `KAFKA_HEAP_OPTS` 压小（基线 README `:1004-1008`）。
-- 镜像 digest 与 `deploy/compose/infra.yaml` 逐字相同，CI 守卫比对文件（§0.6 #25）。infra Pod 同样 `enableServiceLinks: false`。
+端口、副本数、CPU、内存、宽限期只写在 `deploy/helm/game-lib/templates/_services.tpl`，由 `tools/k8s-chart-check.py` 核它与代码一致，这里不再抄一份。
 
-### 5.5 客户端入口（取值客户端可见，形状不变）
+**20 个服务全部是 StatefulSet**（`podManagementPolicy: Parallel`，一起起、不排队）。三处都要固定的 Pod 名：写库账号按序号分配，gate 与 battle 的客户端地址按序号算，调用方按副本列地址（§5.3）。
 
-gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
-
-| 模式 | 通告主机 | 通告端口 | Service | 适用 |
-|---|---|---|---|---|
-| `podIP` | `$(POD_IP)` | 11000 / 12000 | 只有 headless | CI、集群内 robot（单节点 k3s 的宿主能路由到 Pod 网段）；**不得用于对外** |
-| `hostIP` | Downward API `status.hostIP` | `portBase + 序号` | 每序号 NodePort，`externalTrafficPolicy: Local` | CI、节点 IP 可直达的裸金属：通告的就是 Pod 所在节点，Local 一定命中并保留客户端 IP |
-| `publicHost` | 固定 `publicHost`（外部 L4 / IP，可带 `{ordinal}` / `{zone}`） | `portBase + 序号` | 每序号 NodePort，**`Cluster`** | 一个外部 L4 转发整段 NodePort：不一定打到 Pod 所在节点，所以不能用 Local |
-| `loadBalancer` | 带 `{ordinal}` 的主机模板，如 `gate-{ordinal}.z{zone}.example.com` | `clientPort` | 每序号 LoadBalancer，Local | 托管云；DNS 由运维提供；成本见 H23 |
-
-- **每序号 Service 一律 `publishNotReadyAddresses: true`**：endpoint 不随 readiness 摘除，排空、关准入、停机前段的持票重连都能进来（§1.6.3、§5.6）。按 EndpointSlice 控制器的规则，这类 Service 下正在终止的 Pod 也留在 endpoint 里（推断，CI C5 核实），gate 自己在停机时拒绝新握手。
-- **硬约束**：同一 zone 的每个 gate 必须有自己的客户端地址。令牌绑 gate 节点号，共用地址会让握手回 `wrong_gate`；5.4 的「gate 目录同地址只留最新」还会把共用地址的 gate 合并掉（`zone-travel-spec.md:119`、`:606`）。
-  schema 强制：副本 > 1 时 `loadBalancer` 的主机必须含 `{ordinal}`；NodePort 两种模式按序号错开端口。事后由 A22 兜底。
-- **NodePort 段**：每个 zone 一段 `[portBase, portBase + portBlock)`（`portBlock` 缺省 10，副本数不得超过它），battle 一段；全部在 30000–32767 且互不重叠，`game-ops deploy preflight` 读集群里已装的 release
-  与本次 values 一起校验，再做 `--dry-run=server` 预演（照搬基线 `:2507-2533`、D88）。
-- **组合禁令**：`publicHost` + `Local` 渲染失败（外部 L4 打不到时直接丢流量）；`hostIP` + `Cluster` 只 WARN（丢客户端真实 IP，限流按 IP 失真）。
-- **Java 侧**（J1、J2）：按 `GAME_POD_NAME` 末尾的 `-<n>` 解析序号（不依赖 `apps.kubernetes.io/pod-index`）；`advertise-port-base` 有值时通告端口 = base + 序号，与 `advertise-port` 互斥，同配即拒启；
-  通告主机支持 `{ordinal}` / `{zone}`；需要序号却解析不出时拒启（fail-closed）。**不在 shell 里拼启动命令**：镜像是 exec 形式，java 必须是 PID 1 直接收 SIGTERM（7.1 §3.3）。
-- **battle**：票据给客户端的地址用已有的 `GAME_BATTLE_CLIENT_ADVERTISE_HOST` / `GAME_BATTLE_ADVERTISE_PORT`（`game-battle application.yaml:62-65`），目录 `rpc_host` 仍是 `game.advertise-host` = Pod IP。
-  battle 地址要对所有 zone 的客户端可达（`spectate-spec.md:347`）。
-- **gateway**：Service 缺省 ClusterIP，可选 NodePort / LB；可选标准 `networking.k8s.io/v1` Ingress，只路由 `/api`，**不设缺省 `ingressClassName`**（基线缺省 nginx，`k8s_deploy.ps1:216`；
-  ingress-nginx 社区版已宣布退役）。生成 Ingress 时 `gateway.trustedProxies` 必填（schema 强制），映射到 `game.gateway.rate-limit.trusted-proxies`（`game-gateway application.yaml:102`），否则全体玩家共用一个限流桶
-  （同基线 D91）；Java 已显式关掉 `forward-headers-strategy`（`:9`）。
-
-### 5.6 探针与可用性语义
-
-| 进程 | readiness 额外判据 | liveness 额外判据 | 理由 |
+| 服务 | 换版本 | 副本数 | PDB `maxUnavailable` |
 |---|---|---|---|
-| gate | `gateServing`：客户端端口已监听且已发布进目录；租约丢失或停机开始后 DOWN。**排空标记不影响** | `nodeLease`：节点号租约 `isLost()` | 租约丢失时 gate 停接客、关全部会话（`GateNode.java:272`），只剩重启能恢复。不用 `isValid()`：Redis 一抖动会把所有 gate 同时置 NotReady，正是基线 `gateway.yaml:63-68` 警告的共享依赖问题 |
-| battle | `battleServing`：直连端口已监听、目录已发布（准入离开 NOT_STARTED）；停机开始后 DOWN。**运维排空 / 准入 CLOSED 不影响** | `logicLoop`；`nodeLease`：租约丢失**且**房间归零（现在只打一行「可安全重启」，`BattleNode.java:287`、`:308`） | 票据在房间存活期内可反复重连（`battle-node-spec.md:197`）；准入闸单向（`AdmissionPhase.java:3`），关准入后在打的局还要重连 |
-| scene | `sceneServing`：身份 VALID（5.5 之前用租约 `isValid()`）、不在疏散、ACTIVE 频道 ≥ 1 | `logicLoop`：逻辑线程每 1 s 跑一次心跳任务，30 s 没跑就 DOWN | scene 没有 Service，readiness 只影响滚动节奏与 PDB；5.5 要求挂起 / 疏散时 DOWN（`scene-drain-spec.md:110`、`:679`）。TAKEN 时 5.5 疏散后自行退出（`:639`） |
-| login、team、guild、trade、scene-manager、data、match | — | `nodeLease`：持有的发号租约 `isLost()` | 代码注释写明租约丢失「需要重启本进程」（`LoginConfiguration.java:212-221`、`TeamConfiguration.java:111-119`）；无效期间只拒发号，不进 readiness |
-| gateway、chat、friend | — | — | — |
+| 16 个无会话的服务 | 逐台滚动 | HPA：CPU 超过 request 的 70% 就加；下限 `replicas`（缺省 2），上限 `maxReplicas` | 1 |
+| gm-admin | 逐台滚动 | 固定 2 | 1 |
+| battle | 逐台滚动。每台先停接新对局，等手上的打完，至多 300 秒 | 人工 | 1 |
+| scene | `OnDelete`：`game-ops deploy scene-roll` 先把人疏散走，再逐台删 Pod | 人工 | 1 |
+| gate | `OnDelete`：`game-ops deploy gate-roll` 先排空，再逐台删 Pod | 人工 | 0 |
 
-- 因为 gate / battle 的每序号 Service 设了 `publishNotReadyAddresses: true`，它们的 readiness 只影响：game-ops 的「新 Pod 就绪」等待、PDB 计算、`kubectl rollout status`。
-- 接法：每个判据是普通 `HealthIndicator` bean，经 `management.endpoint.health.group.{readiness,liveness}.include=<State>,<指示器>` 接入；scene-manager 的 `worldChannels`（`WorldChannelsHealthIndicator`）只给 `/actuator/health` 与告警（H3）。
-- **liveness 阈值**：`logicLoop` 30 s + 探针 3 × 10 s，卡死后约 60 s 被重启。卡死的 scene 本来就存不了盘、服务不了人；损失与 kill -9 相同（周期存盘之后的增量），归属租约 30 s 后过期（Q14）。
-- **Redis 长时间不可用**（> 租约 TTL 15 s）会让持租约进程的 liveness 依次 DOWN、重启、在 Redis 回来前 CrashLoopBackOff：它们本来就要重启才能恢复（H21、Q15）。
+- **有会话的三个不挂 HPA**：缩掉一台之前要先把上面的人挪走，HPA 不会做这一步。扩缩步骤见 [kubernetes.md](../ops/kubernetes.md)。
+- **gate 的 PDB 是 0**：被驱逐就是断开玩家。代价是 `kubectl drain` 与节点自动缩容会卡住，维护节点前要先 `gate-roll`（H4）。scene 被驱逐时自己先疏散，battle 会等对局打完，所以是 1。
+- **scene 逐台换的代价**：一次发版里，同一名玩家可能被搬不止一次。原稿「先起一倍再换」每人最多搬一次，但同一个序号不能同时有两个 Pod。
+- **自动缩容放慢**：连续 10 分钟都用不上才缩，每 2 分钟最多一台。缩一台，所有调用方各断一条连接，它的写者槽位也要收回一次。
 
-### 5.7 网络策略与安全上下文
+**宽限期** = 进程自己停机最多要多久，由守卫按代码里的停机预算算，写小了报错：
 
-**NetworkPolicy**（K8s 内置 API，生效与否取决于 CNI；k3s 自带控制器）：
+> Spring 单阶段上限 + Dubbo 10 秒 +（无会话的）`preStop` 5 秒，或（有会话的）Netty 6 秒加本模块的同步收尾；battle 再加等对局的 300 秒
 
-| namespace | 规则 |
+**Pod 模板**（全部由 `game-lib` 生成）：
+
+- 探针打管理端口：启动探针最多等 `startupSeconds`（生产 180 秒，只要盖住冷启动：Java 的新实例占新的节点号，不等旧租约过期，§0.6 #21）；存活每 10 秒一次，就绪每 5 秒一次，都是连续 3 次失败才算。判据见 §5.6。
+- 内存上限必填，堆占 60%；CPU 只写 request。写 CPU 上限会让 scene 的帧尾延迟变长（CFS 节流），所以改用 `-XX:ActiveProcessorCount` 告诉 JVM 按几个核开线程。
+- 非 root、只读根文件系统（可写的只有 `/tmp` 与 `/home/game`）、去掉全部 capability、`seccompProfile: RuntimeDefault`，能过 Pod Security 的 `restricted`。
+- `enableServiceLinks: false`：否则 K8s 会把同 namespace 的 Service 注入成 `GAME_*_PORT=tcp://…`，正好撞上我们自己的变量名（§0.6 #22）。
+- 常驻容器里只有 match 拿得到集群令牌，用来列出还在的 battle Pod，权限只有 `pods` 的 `list`。
+- 同一个服务的副本尽量摊到不同节点、不同可用区，摊不开也照常调度。
+- java 是 1 号进程，直接收停机信号。
+
+**库步骤**：每次安装或升级 chart 之前跑一个 Job（Helm 的 `pre-install` / `pre-upgrade` 钩子）。
+
+| chart | 依次做什么 |
 |---|---|
-| 应用 ns | 缺省拒绝全部入站，再放行：① `part-of=game-java` 的 Pod 之间全部端口（Dubbo 2088x、链路 21000、资产通道 21100、battle 控制面 21200；每次调用另有 HMAC）；② gate 11000、battle 12000 来自任意来源；③ gateway 18081 来自 Ingress controller 所在 namespace（选择器可配；Service 为 NodePort / LB 时放开）；④ 管理端口 181xx 来自监控 namespace（选择器可配），另可配 `probeSourceCIDRs` 给 kubelet 探针（多数 CNI 不拦宿主到 Pod，CI 实测） |
-| infra ns | 只放行来自应用 ns 的流量 |
-| 出站 | 不限制（DNS、托管依赖、GHCR 拉取都要；YAGNI） |
+| game-platform | 先核环境文件里的两个摘要填了、TiDB 单行上限够 32 MiB（§7.6），空库才建归属权威与玩家表（`prepare-database`）→ 各服务 `--migrate` → 建好槽位账号、按表授权（`grant-tables`） |
+| game-zone | scene 的 `--migrate` → `grant-tables` |
 
-这同时堵住盘点隐患②「Dubbo 端口对整个集群开放」（`java-infra.md:342`）。port-forward 走 kubelet 进 Pod 网络回环，不受 NetworkPolicy 影响。
-（2026-10-12 补记）规则 ① 的 `podSelector` 不带 `namespaceSelector`，只匹配本 K8s namespace 里的 Pod：两个部署命名空间分属两个 K8s namespace 时互不相通（§5.2 补记）。
-同一个 K8s namespace 里放两套部署不支持——那样 ① 会让两套互通，只剩 HMAC 一道防线。
+- 用钩子而不是单独一个 Job：钩子失败，这次升级就失败，一个 Pod 都还没换（[Chart Hooks](https://helm.sh/docs/topics/charts_hooks/)）。基线用独立 Job，因为它直接 `kubectl apply`，没有钩子。
+- 迁移只增不减，应用回滚时库不用退。
 
-**securityContext**（Java 容器）：见 §5.4 模板。infra 容器沿用各镜像缺省，不强制只读根。
+**写库授权**：
 
-### 5.8 运维 CLI 模块 `game-ops`
+- 每个写库的 Pod 启动时，先由 init 容器按自己的序号登记，领一份只能用一次的授权，上一代的写权限同时作废。账号名是 `<前缀>_<服务>_<序号>`，至多 32 个字符。
+- 授权用过就失效，所以容器在原地重启会起不来（退出码 78），定时任务 `game-sql-pod-reaper` 每分钟把这样的 Pod 删掉重建。
+- 缩掉的副本，它最后那一代写者由 `game-sql-slot-retirer` 每 5 分钟收回一次。
+- `writerSlots` 是给每个服务预备多少个账号，也就是副本数的上限，**只能加大**。`replicas` 或 `maxReplicas` 超过它，渲染就失败。
 
-- **形态**：Maven 模块 `game-ops`，包 `com.game.ops`，普通 `main`（`com.game.ops.OpsMain`），像 game-robot 一样用 spring-boot-maven-plugin `repackage` 打可执行 jar；不是服务、不出镜像、不进 compose / chart；7.1 的模块漂移守卫把它与 game-robot 一起排除。
-- **依赖**：game-common（`ProductionGate`、`RunMode`，门禁只有一份实现）；Jackson 与 SnakeYAML（版本由 Spring Boot BOM 管理）；JDK `HttpClient`、`ProcessBuilder`；7.5 落地后加 `game-contract-check`（库依赖）。不引入 Kubernetes Java 客户端（4.0K / 3.7K）。
-- **外部命令**：只调 `helm`、`kubectl`、`docker`、`git`、`gh`，一律 argv 形式，不经 shell；**秘密永不进 argv**，只经 stdin 或读文件；从不打印秘密、不碰 kubeconfig 凭据。
-- **运维 HTTP**：自己拉起 `kubectl port-forward`（随机本地端口）到 game-data 18106、gate 18103、battle 18112、scene 18104，用 `GAME_ADMIN_TOKEN` 与 `X-Game-Operator`（`AdminAuthFilter.java:27-28`）。
-- **通用约定**：写操作前一次过完门禁；`--dry-run` 只打印将执行的命令；任一步失败即停，打印当前状态与人工补救命令；退出码 0 成功 / 1 判定失败 / 2 用法或工具自身错误。
-- **可测性**：外部命令经 `CommandRunner` 接口，单测用假实现断言命令序列（金样），覆盖「拒绝路径在任何写之前退出」。
+**infra chart** 只给开发与 CI：PD、TiKV、TiDB、Redis 各一个，Kafka 三个 broker，没有备份，也没有网络策略。镜像 digest 与 `deploy/compose/infra.yaml` 逐字相同，由守卫核对。生产外接，要求见 [kubernetes.md](../ops/kubernetes.md)。
+
+### 5.5 客户端入口（取值客户端可见，形状不变；2026-12-25 按落地重写）
+
+gate 与 battle 的每个副本都要有自己的客户端地址：令牌绑定具体的 gate，连到别的一台会被拒（`wrong_gate`）；几个 gate 共用一个地址时，节点目录也只留最新的一个（`zone-travel-spec.md:119`）。
+地址怎么给由 `clientAccess.mode` 决定：
+
+| 模式 | 玩家拿到的主机 | 端口 | 每个副本的 Service | 什么时候用 |
+|---|---|---|---|---|
+| `podIP` | Pod IP | 11000 / 12000 | 不建 | CI 与集群内的机器人，外面连不上 |
+| `hostIP` | Pod 所在节点的地址 | `nodePortBase` + 序号 | NodePort，`Local` | 玩家能直接连到节点登记的地址（`kubectl get nodes -o wide` 的 INTERNAL-IP） |
+| `publicHost` | 固定的 `clientHost` | `nodePortBase` + 序号 | NodePort，`Cluster` | 前面有一个四层负载均衡，把整段端口转给任意节点 |
+| `loadBalancer` | `clientHost`，里面带 `{ordinal}` | 11000 / 12000 | LoadBalancer，`Local` | 云上；域名由运维解析到各个负载均衡 |
+
+- `clientHost` 与 `nodePortBase` 写在 `services.game-gate`、`services.game-battle` 下，`clientHost` 里可以用 `{zone}` 与 `{ordinal}`。云厂商要的参数写在 `clientAccess.annotations` 与 `clientAccess.loadBalancerClass`；
+  注解里的 `{host}` 换成这个副本的客户端地址，给 external-dns 自动写域名用。
+- **地址要比副本先备好**：新副本一起来就会被分到人（gateway 总挑人最少的那台 gate），而负载均衡和域名要几分钟才通。`clientAddresses` 决定建几个地址，至少等于副本数；加副本前先调大它，
+  缩 battle 时后调小它，免得还在打的玩家断线。步骤见 [kubernetes.md](../ops/kubernetes.md) §7。
+- `externalTrafficPolicy` 跟着模式走，不给选：`Local` 保住玩家的真实 IP，限流按它算；`publicHost` 的流量不一定落在 Pod 所在的节点，只能用 `Cluster`，代价是看不到真实 IP：来源变成节点的内网地址，而内网来源一律不限流，按来源限流就不起作用了。
+- 这些 Service 都开 `publishNotReadyAddresses`：正在排空或停机的那台已经不就绪，但手里还有票据的玩家要能连回来（§1.6.3）。
+- **渲染时拦**：端口越出 30000–32767、该写 `clientHost` 没写、`loadBalancer` 多副本却没带 `{ordinal}`。各区与 battle 的端口段不能重叠，由不带 `--zones` 的 `game-ops deploy preflight` 把全部区一起渲染出来查。
+- 地址由容器的入口脚本按 Pod 名末尾的序号算好，再 `exec java`（§5.14 J1、J2）。
+- battle 的地址要让所有区的玩家都连得到；match → battle 的控制面另走 Pod IP。
+- **小游戏（WebSocket）**：`clientAccess.webSocketBaseUrl` 写 `wss://…` 之后，节点登记的是 `<基址>/<IPv4>/<端口>`，由边缘代理按路径转到对应的节点；代理不在仓库里。
+  通告的主机必须是 IPv4，不是就拒绝启动。所以要用 `hostIP`，或者 `publicHost` 且 `clientHost` 直接写 IPv4；`loadBalancer` 配域名不行。
+- 关区会删掉这个区的负载均衡，重新开区后地址会变，DNS 要跟着改。
+- **HTTP 入口**：只有 gateway（`/api`）与 payment（`/notify`）能配 Ingress，只转发这一段路径，管理接口不会露出去；不设缺省的 `ingressClassName`（H26）。
+  gateway 前面有代理时必须写可信代理的网段（`GAME_GATEWAY_RATELIMIT_TRUSTEDPROXIES`），不写的话全体玩家共用一个限流额度，`preflight` 会拦。
+
+### 5.6 探针与可用性语义（2026-12-25 按落地重写）
+
+探针都打 actuator 的健康分组。分组里**不放**数据库、Redis、Kafka：它们抖一下，所有副本会同时不就绪或一起重启，故障反而更大。
+
+**就绪**：不就绪时不分流量，滚动也停下来等。
+
+| 服务 | 除了「已启动、没在停机」还看什么 |
+|---|---|
+| scene | `sceneIdentity`：节点号租约有效、至少有一个频道在接人、没在疏散或维护 |
+| content-guard | `contentGuard`：要求词库时，词库已经载入 |
+| 其余 | 没有 |
+
+- gate 与 battle 没有原稿的 `gateServing`、`battleServing`：接不接新玩家由 Redis 里的节点目录决定（15 秒不续就消失，另有排空标记与准入闸），就绪再判一次不起作用。排空时也照样就绪，理由见 §1.6.3。
+- match 的租约、scene-manager 的频道规划只进总健康 `/actuator/health`，给人看，不影响流量（H3）。
+- chart 打开了健康详情（`show-details: always`），在 Pod 里 `curl` 管理端口就能看到是哪一项、为什么；管理端口不对外，放行给谁见 §5.7。
+
+**存活**：失败约 30 秒后由 kubelet 重启容器。
+
+| 什么情况 | 哪些服务 | 为什么要重启 |
+|---|---|---|
+| 节点号租约丢了 | gate 立刻；battle 等手上的房间都打完 | 号可能已经给了别人，进程自己换不了号 |
+| 发号租约被别人占走 | login、friend、guild、team、trade、match、scene-manager | 同上。只是过期、还没人占的，进程自己续回来，不重启 |
+| 逻辑线程 30 秒没跑完一拍（`logicLoop`） | scene、battle | 线程卡死后进程还在、端口也通，只有这个判据看得出来（Q14） |
+
+- 前两种由进程自己把存活状态置为 `BROKEN`，写法在 `NodeIdLease.acquireRecoverable` 与 `ServiceLauncher`；没有单独的 `nodeLease` 指示器。
+- scene 丢了节点号不靠探针：它自己疏散、存盘、退出。data 丢了发号租约会重新申领。
+- **Redis 断开超过 15 秒**：gate 断开全部玩家并重启；battle 打完手上的再重启；只发号的服务停发号，Redis 恢复后自己好（H21）。
+  反复起不来会进 `CrashLoopBackOff`，间隔最长 5 分钟；Redis 恢复后删掉 Pod 可以立刻重试。
+
+### 5.7 网络策略与安全上下文（2026-12-25 按落地重写）
+
+应用 namespace 缺省拒绝所有入站，再按 `_services.tpl` 里「谁调谁」逐个端口放行。策略全部在 game-platform 里，各区的 gate、scene 也归它管。
+
+| 入站 | 放行给谁 |
+|---|---|
+| 内部 RPC、内部 HTTP、scene 链路、battle 控制面 | 只有表里写了要调它的那几个服务，只开那一个端口 |
+| gate 11000、battle 12000 | 任意来源 |
+| gateway 与 payment 的 HTTP 端口 | 任意来源：Ingress 装在哪个 namespace 各环境不同 |
+| 管理端口 | `monitoringNamespace`（生产是 `observability`）。data、trade、inbox 的运维接口就开在管理端口上，这三个另外放行给 gm-admin |
+
+- 出站不限制：DNS、外接依赖、各平台的接口都要出去。
+- 原稿让同一套部署的 Pod 互相全部放开，没有采用：任何一个服务被攻破，就能连到全部内部端口。
+- kubelet 的探针与 `kubectl port-forward` 不受网络策略约束，不用另外放行节点网段。
+- 两个环境在两个 K8s namespace 里，内部端口互相连不上：策略只认本 namespace 的 Pod（2026-10-12 补记的结论）。
+- 策略生不生效看 CNI。`check.sh cluster` 会从别的 namespace 连内部端口，连得上就算失败。
+- infra chart 不带策略。安全上下文见 §5.4「Pod 模板」。
+
+### 5.8 运维 CLI 模块 `game-ops`（2026-12-25 按落地重写）
+
+- **形态**：Maven 模块，包 `com.game.ops`，入口 `OpsMain`，打成可执行 jar。不是服务：不出镜像、不进 compose 与 chart，各处的服务清单守卫都把它和 game-robot 排除。
+- **依赖**：game-common（`ProductionGate`、`ServiceSecret`）、game-discovery（`ServiceLauncher` 的服务名与配置缺省）、Spring Boot 的配置加载、Jackson。不引入 Kubernetes Java 客户端（4.0K / 3.7K）。
+- **外部命令**：只调 `helm`、`kubectl`、`docker`、`git`，参数逐个传、不经 shell；秘密只经 stdin 或文件，不进参数、不打印。
+- **运维接口**：自己拉起 `kubectl port-forward`（随机本地端口），连 game-data 的管理端口，以及正在替换的那台 gate / scene 的 `GET /gm/identity`。`GAME_ADMIN_TOKEN` 从集群的 Secret 读，不要求抄到本机。
+- **约定**：集群与 namespace 必须写明；写操作先打印再执行，`--dry-run` 只打印；任一步失败就停，错误信息写明停在哪、接下来做什么；每条命令都能从头重跑。退出码 0 做完，1 条件不满足或做到一半，2 用法或环境不对。
+- **可测性**：外部命令经 `CommandRunner`，等待经 `Waiter`。单测用 `FakeCluster`（模拟 Helm release、StatefulSet、Pod、Secret 与 game-data 的运维接口）跑完整流程，断言最终状态与写操作的先后。
 
 | 命令 | 作用 |
 |---|---|
-| `release check --version vX.Y.Z` | 版本号、CHANGELOG 段、工作树干净、tag 不存在或指向 HEAD、同一提交的 CI 与 Integration 已成功（`gh api`，§5.10） |
-| `release manifest` / `release verify` / `release digests` | 写 manifest、发布说明、sha256sums；校验目录与 images.tar；推送后记 digest |
-| `deploy secrets --env-file <f> --profile <p>` | 按 §7.2 矩阵校验并经 stdin 建 / 更新 Secret |
-| `deploy preflight --profile <p> [--release-manifest m] [--digests d] [--zone-values …]` | §5.11 第二层全部检查，不写集群 |
-| `deploy images --release-manifest m --digests d --out values-images.yaml` | 每个模块写成 `ref@sha256:…` |
-| `deploy platform-up [--with-infra]`、`deploy zone-open`、`deploy zone-close`、`deploy status` | §5.9 |
-| `deploy gate-roll` / `gate-scale` / `battle-roll` / `battle-scale` / `rollback` | §5.9 |
-| `obs check` | 规则与看板引用的指标名对照各模块指标目录（§4.8 第 2 条） |
-| `obs export-fallback --loki <url> --since … --until … --out <f.jsonl>` | 按固定、互不重叠的时间窗从 Loki 导出审计兜底行（J10） |
+| `release check` / `build` / `pack` / `verify` / `push` | 发布流水线的各步，§5.10 |
+| `release services` | 列出要发布的模块（打可执行 jar 的模块减去两个工具） |
+| `deploy secrets [--env-file …]` | 渲染 chart，把引用到的每个 Secret 键补齐并校验，全部合格才写。已有的值不动；有服务必须要的共享密钥与槽位口令自动生成，平台发的点名要。没有谁必须要的不生成，那个入口就关着（GM 签名停机、收件箱运维、通行证回调等；`GAME_ADMIN_TOKEN` 本工具自己要用，照常生成）；写成空值（`KEY=`）= 从集群里删掉，关上的入口不留凭据 |
+| `deploy secrets --rotate-gate-identity add\|switch\|finish` | 换 gate 会话身份密钥，三步，中间新旧都认 |
+| `deploy preflight [--rendered <文件> --profile …]` | §5.11 第二层，只读；带 `--rendered` 时不需要集群，CI 用它查生产样例 |
+| `deploy platform-up`、`zone-open`、`zone-apply`、`zone-close`、`scene-roll`、`gate-roll`、`rollback`、`status` | §5.9 |
+| `deploy clear-mark` | 撤掉「不再进人」的标记，让那台机器重新进人 |
+| `deploy audit-replay --file …` | 把审计兜底日志分批交给 game-data 写回（§5.14 J10） |
 
-### 5.9 运维流程
+### 5.9 运维流程（2026-12-25 按落地重写）
 
-| 流程 | 步骤（任一步失败即停） |
+写集群之前都先过 §5.11 第二层检查。中途失败时区停在维护状态或标记留在原地，玩家不会进到半成品里；重跑同一条命令接着做。
+
+| 流程 | 步骤 |
 |---|---|
-| **platform-up** | `deploy secrets` → 可选 `helm upgrade --install game-infra … --wait` → preflight → `helm upgrade --install game-platform … --wait`（`--set secretsRevision=<Secret resourceVersion>`）→ 等全局服务 readiness → 打印各 Pod `/actuator/info` 的 `build.commit` / `build.release`。gateway 的 seed-zones 关掉（J12） |
-| **zone-open --zone Z --name N [--capacity C] [--status open\|preview --open-time T]** | ① 前置：game-platform 就绪；目录里这个 zone 不存在或是 CLOSED / MAINTENANCE；X16 已落地（多 zone 时）。② 目录：不存在就 `POST /admin/zones` 并**显式**带 `manualStatus=1`（null 会按 OPEN 写，`ZoneAdminController.java:58`），存在就 `POST /admin/zones/Z/maintenance`（`:121`）；玩家此时拿到 503 `zone_maintenance`。③ `helm upgrade --install game-zone-Z deploy/helm/game-zone -f deploy/helm/zones/zone-Z.yaml --wait --timeout 10m`。④ 等每个 scene Pod Ready（含「有 ACTIVE 频道」）、每个 gate Pod Ready、`GET /admin/gates/Z` 列出全部 gate。⑤ 可选：白名单账号跑 robot 冒烟。⑥ `POST /admin/zones/Z/open`（`:131`），或 PUT 成 PREVIEW 带开放时刻（503 `zone_not_open`） |
-| **zone-close --zone Z [--announce msg] [--grace dur] [--final maintenance\|closed]** | ① 目录置 MAINTENANCE（约 1 s 生效，排队中的轮询同样被拦）。② 可选公告并等 `--grace`（让玩家自己下线；不用逐 gate 排空，§0.6 #16）。③ **先停 gate**：gate StatefulSet 缩到 0（gate SIGTERM 停接客、关会话，scene 随会话断开逐个写回并记重连租约），等该 zone 各 scene 的 `game_scene_players` 合计归零（上限 60 s）。顺序同 `stop-slice.sh`「先 gate 后 scene」，免得 scene 停机时还要疏散（`scene-drain-spec.md:869-870`）。④ `helm uninstall game-zone-Z --wait`。⑤ `SREM game:world:zones Z`（`RedisKeys.worldZones` 注释要求人工做；否则 A42 一直响）。⑥ `--final closed` 时 GET 后 PUT 成 CLOSED（503 `zone_closed`），缺省留在 MAINTENANCE。**不删任何玩家数据，不清其他 Redis 键，从不调 DELETE**（Q26） |
-| **status [--zone Z]** | `kubectl get sts,deploy,pod,svc,pdb -l game/zone=Z`、目录状态、各 gate 的节点号与在线数（`GET /admin/gates/Z`）、各 scene 频道数、`/actuator/info` 版本、`updateRevision ≠ currentRevision` 的 OnDelete 工作负载 |
-| **gate-roll --zone Z [--ordinal i] [--force-last]** | 对 `controller-revision-hash` ≠ `updateRevision` 的 gate Pod 按序号倒序逐台：① port-forward 取 `GET /gm/identity`（区、节点号、实例）。② `GET /admin/gates/Z` 核对身份在目录里。③ `POST /admin/gates/drain {zone_id, node_id, ttl_sec}`；本区最后一个接客的 gate 回 409 `last_gate`，不带 `--force-last` 就停（`GateDrainAdminController.java:112-144`）。④ 轮询到 drained（`below_threshold` / `deadline`，gateway 判定循环每 5 s，deadline 缺省 25 min，`game-gateway application.yaml:88-91`）；中途身份变了就撤回标记并中止。⑤ `kubectl delete pod`（不是驱逐，不受 PDB 0 限制）。⑥ 等新 Pod Ready、目录里出现新实例。⑦ `DELETE /admin/gates/drain/Z/<旧节点号>`（`:157`）。排空期间被排空的 gate 仍 Ready、仍在 endpoint 里，持票重连照常进来（§5.6）。这就是 PARITY gate 排空行的「Java 待做：K8s 滚动替换编排」 |
-| **gate-scale --zone Z --replicas N** | 扩容直接改副本；缩容先按 gate-roll 的①–④排空最高的几个序号，再改副本，删掉多余的每序号 Service（同基线 `:2535-2554`） |
-| **battle-roll [--ordinal i]** / **battle-scale** | ① `POST /admin/battle/drain`（J6：关准入、目录 `accepting=false`；readiness 不变，单向）。② 轮询 `game_battle_rooms` 归零，上限整场期限 300 s（`battle-node-spec.md:195`）+ 60 s；超时就停下并报告，`--force` 才删（会作废在打的局）。③ 删 Pod，等 Ready |
-| **scene 滚动**（`helm upgrade game-zone-Z`） | 先起全部新 Pod（maxSurge 100%），新 Pod 拿到频道、readiness UP 后旧 Pod 一起收 SIGTERM；旧 Pod 按 5.5 把玩家疏散到新节点（缺省开，预算 15 s），剩下的写回。每个玩家至多被迁一次（缓解 5.5 R10，`scene-drain-spec.md:1106`；疏散目标只选 ACTIVE 且不在疏散的节点）。资源紧的集群可把 maxSurge 改 1（每台一次，最坏连续迁 N−1 次） |
-| **全局服务滚动**（`helm upgrade game-platform`） | Deployment 逐个 surge；battle 是 OnDelete，`helm upgrade --wait` 之后必须接 battle-roll（H5）；game-data 是 Recreate，审计消费短暂暂停（H15） |
-| **rollback --release R --revision N** | `helm rollback R N --wait`。镜像按 digest / 不可变 tag 引用，回滚真的换镜像（避开基线 `latest` + `IfNotPresent` 的坑，`tools.md:420`）。gate / battle 回滚后接 gate-roll / battle-roll。库结构只扩不缩：回滚前核对 manifest 的 `db_migration_head`，跨结构变更的回滚要人工评估 |
+| **platform-up** | `helm upgrade --install game-platform … --wait`，带上 Secret 的版本号，换过秘密的工作负载会跟着滚。chart 的前置 Job 先升级库结构 |
+| **zone-open** `--zone --name [--capacity] [--open-at]` | ① 全局服务要已经装好。② 目录里没有这个区就登记，**显式**写成维护状态（不写会按开放处理）；有就先置为维护。③ `helm upgrade --install game-zone-<Z>`。④ 等全部 gate 与 scene 就绪并进了节点目录（至多 10 分钟）。⑤ 开放；带 `--open-at` 时改成预告，到点再跑一次才开 |
+| **zone-apply** `--zone` | 给开着的区换配置或版本：副本变少时先把多出来的几台排空，再 `helm upgrade`；gate 与 scene 是 `OnDelete`，不会自己重启，结束时打印接着换哪几台 |
+| **zone-close** `--zone [--message] [--closed]` | ① 置为维护，可带维护说明。② gate 缩到 0，玩家断线，等 scene 上的人写回存档（至多 90 秒）。③ scene 缩到 0。④ 当场跑一轮写库槽位收尾，确认每个都已结束：平时靠定时任务做，卸载会把它一起删掉。⑤ `helm uninstall --cascade foreground --wait`。⑥ 等节点目录清空，经 `DELETE /admin/scenes/zones/<Z>` 摘掉区登记。⑦ `--closed` 时置为已关闭，缺省留在维护。不删任何玩家数据 |
+| **gate-roll / scene-roll** `--zone [--ordinal] [--force-last]` | 对还在旧修订上的 Pod 从大序号开始，一次一台：① 取它的身份（区、节点号、实例）并在目录里核对。② 打「不再进人」标记，一小时自动失效；本区最后一台能进人的会被拒绝，除非 `--force-last`。③ 等排空，至多 30 分钟；中途身份变了就撤标记并停下。④ 再核对一次身份，删 Pod。⑤ 等旧进程离开目录、清标记、新的接上（至多 5 分钟）。没起来的 Pod 直接换；上次中断留下的标记先清掉 |
+| **rollback** `--revision [--zone]` | `helm rollback … --wait`。只换程序：库结构只增不减，秘密不跟着退。区回滚后还要逐台替换 |
+| **status** | 只读：没就绪的、没换完的、还在用旧秘密的工作负载，每个区的状态、节点与在线数、遗留标记 |
 
-### 5.10 发布流水线
+- **整套升级的顺序**：`secrets` → `platform-up` → 逐个区 `zone-apply` → `gate-roll` → `scene-roll`。**回滚反过来**：逐个区 `rollback` → `scene-roll` → `gate-roll`，最后全局服务。
+  理由是收消息的一方要先认得新消息：scene 会给 gate 下指令，旧 gate 遇到不认识的就断开玩家。某个版本要换顺序时写进 `CHANGELOG.md`。
+- battle 不用单独的命令：滚动更新时每台收到停机信号后自己停接新对局、打完手上的再退（宽限 360 秒）。
+
+### 5.10 发布流水线（2026-12-25 按落地重写）
 
 **发布身份**：
-1. 版本号 `vX.Y.Z[-pre]`，规则同基线 §2.1，在 `game-ops` 的 `com.game.ops.release.ReleaseRules` 里定义一次（`Pattern.matches` 整串匹配、数字段 `[0-9]`、拒空白、小写 v、无前导 0），workflow 只调它。
-2. **Maven `project.version` 不动**（Q29）：根 pom 加属性 `<game.build.release>unreleased</game.build.release>`，作为 build-info 的 additionalProperty `release` 输出（**缺省非空**，§0.6 #9）；
-   `/actuator/info` 显示 `build.release / commit / contract`；镜像构建参数 `GAME_BUILD_VERSION=vX.Y.Z` 进 OCI `version` label 与 `/app/BUILD_INFO`（7.1 Dockerfile 已有这两个出口）。`StartupBanner` 与 `release` 校验把 `unreleased` 当快照。
-3. 镜像 tag：快照 `<sha12>`（7.1，只在 CI 本地用，不推）；发布 `vX.Y.Z-<sha12>`，≤128；黑名单同基线；永不打 `latest`。
-4. **启动版本行**（J8）：每个进程打一行 `service starting service=game-gate release=v1.2.3 commit=<40> contract=<40> run_mode=prod`，对标 Go 的 `buildinfo.go:71-72`；`StartupBanner` 读 classpath 的 `META-INF/build-info.properties`。
-5. **CHANGELOG.md**：中文，Keep a Changelog 1.1.0；段落规则逐条照抄基线 §2.5；每个功能批次在 `[Unreleased]` 下写「对部署和运维的影响」与需要的库迁移 `Mn`（Q30）。
-6. **四处一致**：git tag（用户打）= workflow 输入 = CHANGELOG 段 = 镜像自报版本（OCI label、BUILD_INFO、`build.release`）。
+1. 版本号 `vX.Y.Z[-pre]`，规则同基线 §2.1，在 `ReleaseRules` 里定义一次，workflow 只调它。
+2. Maven `project.version` 不动。根 pom 有属性 `<game.build.release>unreleased</game.build.release>`，写进 build-info；发布时由 `-Dgame.build.release` 传入。启动时每个进程打一行
+   `service starting service=… release=… commit=… contract=… run_mode=…`。
+3. 镜像 tag：发布 `vX.Y.Z-<sha12>`，另打一个只在本机用的 `<sha12>` 给整栈冒烟，所以冒烟跑的就是要发布的那一批。永不打 `latest`。
+4. `CHANGELOG.md`：中文，Keep a Changelog 1.1.0；这个版本的段落恰好一段且有正文。每条写「改了什么，对部署与运维有什么影响」。
+5. 三处一致：CHANGELOG 段、镜像标签与 jar 里的版本、git tag。tag 由负责人打，流水线和 AI 都不打。
 
-**`.github/workflows/release.yml`**（`workflow_dispatch`，输入 `version`；`permissions: contents: read, actions: read`；全仓一个 concurrency group、不取消；`ubuntu-24.04`；action 按 SHA 钉死；输入经环境变量进脚本，同 7.1 §4.2）：
-1. 检出（`fetch-depth: 0`、`persist-credentials: false`）→ setup-java 21 → 环境自检（docker、compose ≥ 2.20、磁盘）。
-2. `./mvnw -B -ntp -pl game-ops -am -DskipTests package`，然后 `game-ops release check --version "$VERSION"`：版本号；CHANGELOG 恰好一段且非空；`git status --porcelain=v1 --untracked-files=all` 为空；
-   `refs/tags/$VERSION` 不存在或指向 HEAD；**同一提交的 `CI` 与 `Integration` workflow 都已成功**。放在最前面，避免白跑长构建。
-3. `./mvnw -B -ntp -DskipTests package -Dgame.build.commit=$GITHUB_SHA -Dgame.build.contract=<SOURCE> -Dgame.build.release=$VERSION`。单测不重跑（Q34）。
-4. 用 7.1 的 Dockerfile 构建全部进程镜像（`GAME_IMAGE_NAMESPACE=ghcr.io/luyuan-java`、tag `vX.Y.Z-<sha12>`）；镜像断言：revision = 40 位 SHA、version = vX.Y.Z、`com.game.contract.mmorpg-commit` = SOURCE、User = `10001:10001`、BUILD_INFO 正确；构建后再查一次工作树没变。
-5. **用这批镜像跑整栈冒烟**（`deploy/ci/stack-smoke.sh`，与 integration.yml 共用：robot 第一期 + 停机断言）。被测的镜像就是要发布的镜像。
-6. `docker save` 全部镜像进**一个** `images.tar`（层去重）；`game-ops release manifest` 写 `release-manifest.json`、`RELEASE_NOTES.md`、`sha256sums.txt`（LF、序数排序、不覆盖已存在文件，规则同 `artifacts_lib.ps1:176-259`）；
-   `game-ops release verify` 自检 sha256sums 一致、tar 内 `manifest.json` 的 RepoTags 恰好覆盖全部模块（补基线「批量 save 丢镜像」的检查）。`helm package` 三个 chart（version = X.Y.Z，appVersion = vX.Y.Z）一起放进制品。
-7. 上传两个制品：`game-release-vX.Y.Z`（manifest、notes、sha256sums、chart 包，保留 90 天，同基线）与 `game-release-vX.Y.Z-images`（images.tar，保留 7 天；它也是离线包，Q33）。
-8. Step Summary 打印两条人工命令：`git tag vX.Y.Z <sha> && git push origin vX.Y.Z`，以及「触发 release-push.yml，填 run_id」。**不打 tag、不建 GitHub Release（会产生 tag）、不部署**（AGENTS §5，同基线 `release.yml:12-17`）。
+**`.github/workflows/release.yml`**（手动，输入 `version`，全仓串行、不取消，只读权限）：
+1. **版本号与兼容性**：`release check`（版本号、CHANGELOG、检出干净、tag 不存在或就在这个提交上），再用 `deploy/ci/compat-check.sh` 与上一个发布 tag 比两道：存档字段台账只许追加、客户端协议没有没放行的破坏性改动。
+2. **构建与单测**、**集成测试**：把 `ci.yml` 与 `integration.yml` 当可复用 workflow 完整跑一遍。
+3. **镜像与制品**：打全部 jar → `release build` 出镜像（jar 里的版本号与提交不对就拒绝）→ 用这批镜像跑整栈冒烟（`GAME_STACK_PREBUILT=1`）→ `release pack` 导出 `images.tar`，写 `release-manifest.json`、`RELEASE_NOTES.md`、`sha256sums.txt`，
+   核对归档里恰好是全部模块、每个镜像的标签与提交都对 → 上传 `java-release-<版本>`（30 天；它也就是离线包）。
+4. 运行摘要写明接下来的三步：推送、打 tag、部署。
 
-**`.github/workflows/release-push.yml`**（用户看过制品后手动触发，输入 `version`、`run_id`；只有它拿 `packages: write`）：
-1. 下载该 run 的两个制品 → `game-ops release verify` → `docker load` → 每个镜像 ID 等于 manifest 里的 `image_id`（照 `import_images.ps1:17-23`）。
-2. 对每个 ref 先 `docker manifest inspect`：**远端已存在就拒绝**（GHCR 不支持不可变 tag，只能由流程保证）。
-3. `docker login ghcr.io`（`GITHUB_TOKEN` 经 stdin，用 runner 自带 CLI，不引入第三方 action）→ 逐个 push → `docker buildx imagetools inspect` 读回 digest（只认同 repo；同 repo 多个 digest 拒绝，规则同 `release_common.ps1:496-562`）。
-4. `game-ops release digests` 写 `digests-vX.Y.Z.json` 上传为制品（manifest 本身不可变，digest 另存，同基线 checklist；部署前 preflight H 节要求 digest 覆盖全部镜像，修 G6）。
+**`.github/workflows/release-push.yml`**（负责人看过制品后手动触发，输入 `version`、`run_id`；全仓只有它有 `packages: write`）：
+1. `run_id` 必须是一次成功的 Release 运行，检出它的那个提交，下载制品，`release verify`。
+2. `release push` 逐个推送：远端已有同名 tag 时比对镜像配置摘要，一致就跳过，不一致就拒绝；推完读回仓库里的摘要。中断可以重跑。
+3. 写出 `digests-<版本>.json`（每个模块 `仓库/模块@sha256:…`，加发布版本与提交），它就是部署时的一份 values 文件；制品 `java-digests-<版本>` 留 90 天，操作人要另存。
 
-**发布说明**：CHANGELOG 该段原文；需要的库迁移；「契约变更」一节由 7.5 的 `ContractGate` 以上一个发布 tag 的契约面为旧、当前为新算出（game-ops 以库依赖调用，只取报告，不沿用它的退出码）；7.5 未落地时写「未生成」。
+**manifest 字段**：`version`、`commit`、`contractCommit`、`schema`（库结构最新的迁移号）、`images[{module, ref, imageId}]`。只留推送与部署要核对的几项。
 
-**manifest 字段**：`version`、`commit`（40 位）、`contract_commit`、`created_at`（提交时间，可复现）、`java` / `spring_boot` 版本、`tables{manifest_sha256, json_sha256, file_count}`（`json_sha256` 算法同基线：顶层 `*.json` 序数排序）、
-`battle_fingerprint`（6.1 战斗配表指纹）、`db_migration_head`（`docs/design/db-migrations.md` 最新的 `Mn`）、`chart_version`、`images[{module, ref, image_id, labels}]`、`changelog`、`workflow{run_id, url}`。
+**不做**：jar 与 chart 包进制品（镜像里已有 jar，chart 从同一提交的检出取）；签名、SBOM、扫描、多架构（Q35）；自动打 tag、自动部署。
 
-**不做**：仓库外制品根；jar 进制品（约 1 GB、镜像里已有）；签名 / SBOM / 扫描 / 多架构（Q35）。
+### 5.11 发布门禁（两层，2026-12-25 按落地重写）
 
-### 5.11 发布门禁（两层）
+**第一层：进程启动自检 `ProductionGate`**（game-common `com.game.common.startup`）。纯函数，写法是「取配置 → 列出不合格项」。
+全部服务经 `ServiceLauncher.run` 启动，自检挂在 `ApplicationContextInitializer`，早于任何 bean，也就早于任何端口。运行模式缺省与不认识的值都按 prod。
+prod 下只要有一项「拒启」不合格就抛异常退出，消息只写键名与原因、不写取值；dev / test 只提醒。
 
-**第一层：运行期 `ProductionGate`（game-common `com.game.common.ops`，纯函数，写法照 `BattleSecretPolicy`）**
-
-- 每个进程在自己的配置类里显式声明一个**早于任何 `SmartLifecycle`** 的 bean 调用它（Tomcat 管理端口、Netty、Dubbo 都在 lifecycle 阶段开端口；`ApplicationRunner` 太晚，§0.6 #5）；12 个调用点（6.4 后 13 个），不用自动装配。
-- 所有进程都读 `game.run-mode: ${GAME_RUN_MODE:prod}`（现在只有 gate、scene、trade、battle 读，grep；J8 补齐其余 8 个）；不认识的值按 prod 并 WARN（`RunMode.isRecognized`）。
-- prod 下有 FAIL 就抛 `IllegalStateException` 拒启，日志只写变量名不写值，最后打一行 `[ProductionGate] mode=… pass=N warn=N fail=N`；dev / test 只 WARN（缺失类仍按现有代码拒启，如 `DubboCallAuth.java:56-57`）。
-- 每个进程只检查它看得到的秘密（矩阵 §7.2）；长度按 UTF-8 字节、去 ASCII 首尾空白（口径同 `BattleSecretPolicy`）；占位串黑名单沿用基线 11 个（不区分大小写、去空白后比较），另拒单一字符重复与 Java 的开发缺省值。
-
-| 检查 | 进程 | prod | 说明 |
-|---|---|---|---|
-| HMAC 类秘密存在、≥32 字节、非占位：`GAME_DUBBO_SECRET`、`GAME_GATE_TOKEN_SECRET`、`GAME_NODE_LINK_SECRET`、`GAME_BATTLE_TOKEN_SECRET`、`GAME_ASSET_OP_SECRET_GUILD` / `_TRADE` | 各自 | FAIL | 现在 Dubbo / 链路密钥只查非空（`DubboCallAuth.java:56`、`NodeLinkAuth.java:46`） |
-| 可选秘密设了就要 ≥32：`GAME_ADMIN_TOKEN`、`GAME_GM_ADMIN_SECRET` | data、trade、battle；gate、scene | FAIL | 不设时接口一律 503 / 拒绝，保持现状 |
-| 口令 ≥12、非占位：`GAME_MYSQL_PASSWORD`；`GAME_REDIS_PASSWORD`（prod 必填） | 连库 / 连 Redis 的进程 | FAIL | 同基线 B 节；Redis 口令逐进程查，堵 B4 那一类 |
-| `GAME_MYSQL_USER` 未设或为 `root` | 连库进程 | FAIL | 缺省是 root（如 `game-scene application.yaml:28`）；最小权限账号见 §7.5 |
-| 秘密两两不同（进程可见的集合） | 全部 | FAIL | 把 `BattleSecretPolicy` 的同类判定推广到所有信任域（6.2 Q11，`battle-node-spec.md:1524`）；复用才是真风险，「几处一致」对占位串免疫 |
-| `game.login.mode` 必须是 `prod` | login | FAIL | yaml 改成 `${GAME_LOGIN_MODE:dev}`（现写死 dev，`:84`），对应基线 `debug.login.devpassword`（§0.6 #31） |
-| `GAME_GM_ALLOW_REMOTE` ≠ true | gate、scene | FAIL | — |
-| `logging.level.{root, com.game, org.apache.ibatis, org.apache.dubbo}` 不是 DEBUG / TRACE | 全部 | FAIL | 对应基线 `debug.jpa.showsql` / `debug.cpp.loglevel`：MyBatis 在 DEBUG 下打 SQL 与参数 |
-| actuator exposure ⊆ {health, info, prometheus} | 全部 | FAIL | 对应基线 `debug.actuator.exposure`；危险端点另加 `heapdump`、`threaddump`、`env`、`loggers`、`configprops`、`beans`、`shutdown` |
-| gateway 限流 rps ≥1、burst ≥ rps | gateway | FAIL（任何模式，启动校验） | 落码时核对现有属性类，没有就补 |
-| `GAME_GATEWAY_RATE_LIMIT_ENABLED=false` | gateway | WARN | — |
-
-**第二层：部署期 `game-ops deploy preflight`**（`--profile dev|staging|prod`；dev 下秘密类降为 WARN，同基线；读集群里的 Secret 只在内存比较，H10）
-
-| 基线节 | Java 判据 | 级别 |
+| 检查 | 服务 | prod |
 |---|---|---|
-| A gate 密钥跨 5 文件一致 | **不适用**：所有进程读同一个 Secret 键，部署侧只有一个来源。改查强度、两两不同（含 battle ≠ gate） | FAIL |
-| B 口令 | Secret 存在；每个启用进程按矩阵要的键都在（逐进程核对「确实拿到了」，K8s 稿对 B4 的教训）；强度同第一层；prod 下 `GAME_MYSQL_USER ≠ root`、`GAME_REDIS_PASSWORD` 必填 | FAIL |
-| C tag | values 里每个镜像是 `@sha256:` 或匹配 `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?-[0-9a-f]{12}$` / `^[0-9a-f]{12}$`；不在黑名单；prod 不许 `-dirty`；**全部模块**同一版本（修 G5）；`values.schema.json` 在 `helm lint/install` 时再拦一次 | FAIL |
-| D Kafka broker 下界 | prod：`GAME_KAFKA_BOOTSTRAP_SERVERS` ≥3 个地址且 `GAME_AUDIT_REPLICATION_FACTOR` ≥3 | prod FAIL、staging WARN（Q38） |
-| D 分区数一致 | **不适用**：进程启动时按规格核对 topic（`AuditTopicInitializer`） | — |
-| E 租约下界 | **不适用**：Java 的租约是代码常量（`PlayerLocationDirectory` 30 s）并有启动校验（`scene-drain-spec.md:1015-1025` C1–C7） | — |
-| F 限流 | prod：`gateway.rateLimit.enabled` 必须显式写（schema 要求）；配了 Ingress 时 `trustedProxies` 非空 | FAIL |
-| G 调试开关 | prod：`runMode: prod`（同时关 GM 指令与 trade 播种）、`loginMode: prod`、不设 `GAME_GM_ALLOW_REMOTE`、日志级别与 exposure 同第一层 | FAIL |
-| H 制品与版本 | 给了 `--release-manifest` 时：manifest 版本 = 镜像 tag 版本；`--digests` 覆盖全部镜像且 digest 一致（修 G6）；全部镜像同一 revision；契约 commit 一致。部署后 `status` 再核对 `/actuator/info` 的 `build.release` | FAIL |
-| 新增 | 渲染结果里每个 Pod 都有 `enableServiceLinks: false`；NodePort 段不重叠、在 30000–32767、副本 ≤ portBlock；暴露模式组合合法；每序号 Service 带 `publishNotReadyAddresses`；scene 宽限期 ≥ C2 下限；gate / battle PDB 与更新策略一致；data 保留期在 prod 为 0 时 WARN（Q51）；`GAME_LOGIN_DEV_PASSWORD` 出现在 prod env 文件里 WARN | FAIL / WARN |
+| 登记在 `ServiceSecret` 的秘密：该有的没有；还是样例值、含占位符或空白；太短（共享密钥 32 字节、口令 12 字节）；只有一种字符 | 各自用到的 | 拒启 |
+| 两个信任域用了同一个值（平台发的凭据之间除外） | 全部 | 拒启 |
+| gate 会话身份：密钥不是合法的 Ed25519；gate 的私钥与公钥对不上；验证方没有公钥（原来没配公钥就静默不验） | gate 与 10 个收客户端消息的服务 | 拒启 |
+| 数据库账号为空或是 `root` | 连库的 | 拒启 |
+| `game.login.mode` 不是 `prod` | login | 拒启 |
+| `GAME_GM_ALLOW_REMOTE` 打开 | 全部 | 拒启 |
+| 内容审核没开 | chat、guild、login、match、scene、trade | 拒启 |
+| 防沉迷没开 | login | 拒启 |
+| 没要求必须有词库 | content-guard | 拒启 |
+| 任何 `logging.level` 是 DEBUG / TRACE | 全部 | 拒启 |
+| actuator 暴露了 health、info、prometheus 以外的端点 | 全部 | 拒启 |
+| gateway 限流关着；`MMORPG_CLOCK_CHECK_MODE=warn`（时钟不准也放行）；运行模式不认识 | gateway；全部 | 提醒 |
 
-退出码：0 = 无 FAIL；1 = 有 FAIL；2 = 用法错误或工具自身错误（**显式实现**，修 G3）。
+各服务自己的生产约束（必须是 TiDB、双人审批、支付渠道、审计 topic 副本数等）仍在各自的配置类里拒启。
 
-### 5.12 日志
+**第二层：部署前检查 `game-ops deploy preflight`**，只看随环境变化的东西，不写集群。每个服务用渲染出来的容器环境变量加它自己的 `application.yaml` 过一遍第一层的同一份代码，再查单个进程看不见的：
 
-- **格式**（J13）：12 个进程 yaml 都加
+| 检查 | 级别 |
+|---|---|
+| 没有把整个 Secret 注入进容器；引用的每个 Secret 键都存在（缺了 Pod 起不来，而且只有 describe 才看得见）；每个写库工作负载的槽位口令数等于 `writerSlots` | FAIL |
+| 镜像等于发布清单里的摘要；没给清单时必须是摘要或不可变 tag，且全部镜像同一个 tag | FAIL |
+| 运行模式必须是 prod（`--profile dev` 除外）；`GAME_LOGIN_DEV_PASSWORD` 出现在生产配置里 | FAIL；WARN |
+| 一方必须有、另一方「不配就关着」的秘密，两边都要给，否则两边都能起来但调用全被拒 | FAIL |
+| 部署命名空间、运行模式、Redis / 数据库 / Kafka 地址、审计与战斗结果 topic 的代次，在全部服务里相同 | FAIL |
+| 自己建 topic 的服务（data、battle、match）：broker 至少 3 个、副本数至少 3 | prod FAIL，staging WARN |
+| 前面有 Ingress 时必须配可信代理网段，否则全部玩家共用一个限流额度 | FAIL |
+| NodePort 不重复、在 30000–32767 | FAIL |
+| 流水或快照的保留期写了 0（永久） | WARN |
 
-  ```yaml
-  logging:
-    structured:
-      format:
-        console: ${GAME_LOG_FORMAT:}            # 空值 = 文本（实测 2）；本机切片与 run/logs 不变
-      json:
-        add:
-          service: ${spring.application.name}
-          # 只有 gate / scene 加 zone: ${game.zone-id}（J3 之后带占位符）；login / gateway 也有 zone-id，但它们是全局进程，不加
-        stacktrace:
-          max-length: 8192                    # 低于 Loki 单行上限；落码时定
-  ```
+chart 自身的结构（探针、`enableServiceLinks: false`、停机宽限、网络策略、端口对得上代码等）由 `tools/k8s-chart-check.py` 查，每次推送都跑，不留到部署时。
 
-  Dockerfile 加 `ENV GAME_LOG_FORMAT=logstash`，容器里缺省 JSON。选 `logstash` 不选 `ecs` / `gelf`：字段 `@timestamp / level / logger_name / thread_name / message / stack_trace` 与基线 gateway 同口径，
-  基线的 Alloy 规则与值班 LogQL 都按这组字段写。代码不用 MDC（全仓 grep），JSON 顶层不会出现 player_id，玩家号只在消息正文里（AGENTS §5）。
-- **采集**：Vector（Q39）。K8s 用 `kubernetes_logs` DaemonSet，按 `app.kubernetes.io/part-of=game-java` 过滤，读 `/var/log/pods`，只读 hostPath，RBAC 只给 list / watch pods；compose 用 `docker_logs` source
-  （只读挂 docker.sock，只用于 CI 与单机，H28）。VRL：`parse_json` 失败就回落 Spring 文本正则（照基线 `config.alloy:443-467`），文本格式的堆栈续行按行头合并；Loki sink 打开**磁盘缓冲**（H12）。
-- **Loki 标签只用低基数字段**：`env`、`namespace`（K8s）、`service`（JSON 字段，缺省取 Pod 标签 `app.kubernetes.io/name` 或 compose 服务名）、`zone`（Pod 标签 `game/zone`；全局进程填 `global`）、
-  `level`（小写）、`stream_class`（`logger_name` 以 `game.audit.` 开头为 `audit`，否则 `app`）。pod、logger、thread 留在行内（`| json` 查询）——pod 不作标签，因为每次滚动都换 pod 名、制造新流。CI 查 `/loki/api/v1/labels` 必须是白名单子集。
-  （2026-10-12 补记）`namespace`（K8s）就是部署维度（§5.2 补记）：同一个 Loki 收多套部署时按它区分；`player_id`、雪花号只在部署命名空间内唯一，跨部署检索必须带它。
-- **存储**：Loki 3.5.x（tag + digest 钉死），`retention_period: 168h`；`retention_stream: [{selector: '{stream_class="audit"}', priority: 1, period: 720h}]`，与审计 topic 30 天对齐（`data-ops-spec.md:194`）；
-  compactor retention 与 `delete_request_store` 都要配（基线 `loki.yaml:68-73`）；不配 ruler。
-- **审计兜底在 JSON 日志与 K8s 上的可回灌性**（J10，同批阻断项）：`game.audit.fallback` 是 Kafka 没确认的流水唯一的回灌来源（`AuditFallbackLog.java:29-30`：WARN 级、`extra=` 在行尾）。现状的两处断点：
-  ① `FallbackLines` 的正则 `… extra=(.*)` 取到行末（`FallbackLines.java:36-41`），JSON 行会把 `","logger_name":…}` 吃进 `extra`，`message` 里的引号与反斜杠也被转义了，结果是静默写错 `extra` 或判 Malformed；
-  ② 去重键是「文件 SHA-256 + 行号」（`FallbackReplayer.java:28`、`:129`），只适合已轮转、不再写入的文件。容器日志由 kubelet 轮转（10Mi×5），K8s 上唯一的持久副本在 Loki。修法：
-  - `FallbackLines.parse` 识别以 `{` 开头的行：用 Jackson 取 `logger_name` 与 `message`，logger 是 `game.audit.fallback` 才把反转义后的 `message` 交给原正则；文本行解析不变。这样 `kubectl logs` 的转储也能直接回灌。
-  - `AuditFallbackReplay` 加 `--format jsonl`：输入是 `game-ops obs export-fallback` 按固定、互不重叠的时间窗从 Loki 导出的 `{stream_class="audit"} | json | logger_name="game.audit.fallback"` 行（每行带 pod、`@timestamp`、`thread_name`、`message`）；
-    去重键改为「pod + `@timestamp` + `thread_name` + message」的 SHA-256。推荐沿用 `audit_replay_line` 表：`file_sha256` 列存行摘要、`line_no` 存 0，不改表结构（落码时确认）。同一行被重复导出不会让 `tx_id = 0` 的行重复入库。
-  - Kafka 不可用时兜底行是 WARN 级，`logback_events_total{level="warn"}` 会随之上升，属预期；A7 只看 ERROR，不受影响。
-- **Grafana**：不开匿名；admin 口令 `${GAME_GRAFANA_ADMIN_PASSWORD:?}`；compose 只发布到 127.0.0.1（同 7.1 D3）；数据源 Prometheus（uid `prometheus`）与 Loki（uid `loki`）；看板目录 `game-java`、`allowUiUpdates: false`。
-- **不做日志告警**：凡值得告警的事件都有计数器（`game_scene_audit_records_total`、`game_data_kafka_records_total`、`game_scene_gain_anomalies_total`），通用的「ERROR 突增」用 Actuator 自带的 `logback_events_total`（A7）。
+### 5.12 日志（2026-12-25 按落地重写）
 
-### 5.13 指标抓取与告警架构
+- **格式**：`ServiceLauncher` 给 20 个服务统一的缺省值，镜像里 `GAME_LOG_FORMAT=logstash`，一行一个 JSON；本机仍是文本。字段与基线 gateway 相同（`@timestamp`、`level`、`logger_name`、`thread_name`、`message`、`stack_trace`），
+  另加 `service` 与 `pod`；有链路时带 `trace_id`、`span_id`，处理某个玩家时带 `player_id`。堆栈最长 8192 个字符。
+- **采集**：每个节点一个 Alloy（`deploy/observability/alloy/node.alloy`），读 `/var/log/pods` 里带 `part-of=game-java` 标签的容器。init 容器与 Job 也收：迁移或登记写者失败时，原因只在它们的输出里。
+- **Loki 标签只有五个**：`namespace`、`service`、`zone`（全局服务填 `global`）、`level`、`stream_class`。Pod、容器、logger、`trace_id`、`player_id` 放结构化元数据：取值太多，做标签会不停地开新流。
+- `namespace` 是 K8s namespace，不是部署命名空间。`player_id` 只在一套部署里唯一，跨部署查时必须带上它（2026-10-12 补记的结论）。
+- **保留**：一般日志 7 天。`game.audit.*` 归到 `stream_class="audit"`，留 30 天，与审计主题一样长，因为兜底流水要靠它回灌。
+- **不丢**：Loki 停着时采集一直重试，日志留在节点上等。真丢了由 `GameLogsDropped`、`GameLogsNotDelivered` 告警。
+- **兜底流水回灌**：步骤见 [发布与部署手册](../ops/release-and-deploy.md) §11，实现见 §5.14 J10。
+- **不做日志告警**：值得告警的事都有计数器；通用的「ERROR 突增」用 Actuator 自带的 `logback_events_total`（A7）。
 
-- **抓取**：每个 Java Pod 打 `prometheus.io/*` 注解（基线 Go 服务同约定，`manifests/go-svc/chat.yaml:52`）；chart 可选生成 PodMonitor（不作为依赖）。重标规则（`deploy/observability/prometheus/scrape-k8s.example.yaml`）：
-  `job` ← `app.kubernetes.io/name`（**必须等于进程的 `spring.application.name`**，即公共标签 `application`，由 A12 与 CI 守卫）、`zone` ← `__meta_kubernetes_pod_label_game_zone`（全局进程没有）、`instance` ← Pod 名。
-  compose 用静态目标 `game-<模块>:<管理端口>`，给出相同的 job 与 zone。抓取 15 s，规则评估 30 s（同基线 `interval: 30s`）。
-  （2026-10-12 补记）重标再加 `namespace` ← `__meta_kubernetes_namespace`（一个 K8s 应用 namespace 对应一个部署命名空间，§5.2 补记）；compose 的静态目标给同名标签、
-  取同一个取值域：`namespace=<对应的 K8s 应用 namespace 名>`（compose 整栈即它的项目名，缺省 `game-java`），**不填部署命名空间**（`game` / `t1` 是另一个取值域，
-  混填会让看板、promtool 规则测试与 Loki 关联在两种环境里对不上；architecture.md §6.2「可观测性与 ID」）。
-  全部告警规则的 `by (…)` 带上 `namespace`（如 A25「zone 有 gate 却没有活 scene」按 `by (namespace, zone)`，否则会被另一套部署的健康 scene 掩盖），
-  规则的单元测试（promtool）同样带这个标签。
-- **口径**：进程里仍不加 zone / 实例标签（architecture §11）；zone 是**部署层**的抓取目标标签，基数等于目标数。architecture §11 补这一句（Q46）。
-- **规则载体**：纯 Prometheus `groups:` 文件 `deploy/observability/prometheus/rules/game-*.rules.yaml` 是唯一来源；K8s 的 PrometheusRule 或 ConfigMap 包装由 game-platform chart 从同一份文件生成（可选，缺省关）。
-- **路由**：仓库只交付规则（`severity`、`runbook_url`）与 `docs/ops/alerts.md`；接收端由环境提供（Q42）。建议：critical → 呼人、warning → 频道、info → 丢弃；`group_by: [alertname, zone, job]`；A1 / A2 抑制同 instance 的其他告警；
-  开区、整 zone 维护前 silence（同基线 `scene-node-role-split.md:206-216`；game-ops 开关区时打印 silence 命令）。
-  （2026-10-12 补记）`group_by` 改成 `[alertname, namespace, zone, job]`：两个部署命名空间进同一个 Prometheus / Alertmanager 时，不带 `namespace` 会把两套的同号 zone 合成一条。
-- **CI 验证**不需要 Alertmanager：Prometheus 自己求值，`ALERTS{alertstate=…}` 就能看到 pending / firing（C9）。
+### 5.13 指标抓取与告警架构（2026-12-25 按落地重写）
 
-### 5.14 Java 代码改动（随 7.6；全部不是客户端可见）
+- **抓取**：`PodMonitor game` 选 `part-of=game-java` 的 Pod、端口名 `mgmt`、路径 `/actuator/prometheus`，15 秒一次；规则 30 秒评估一次。
+- **目标标签**：`job` = `app.kubernetes.io/name`，必须等于进程的 `spring.application.name`；`zone` = `game/zone`，全局服务没有；`instance` = Pod 名；`namespace` = K8s namespace，不填部署命名空间。
+  进程自己不打 zone 与实例标签（architecture.md §11，Q46）。
+- **告警聚合都带 `namespace`**（2026-10-12 补记的结论）：两套部署的 Pod 同名、区号也相同，不带它就会合成一条，一套健康的 scene 会盖住另一套的故障。Alertmanager 的 `group_by` 同理，建议 `[alertname, namespace, zone, job]`。
+- **规则**放 `deploy/k8s/*-alerts.yaml`（PrometheusRule），采集链路自己的放 `deploy/observability/prometheus/`。引用的指标名、标签与 Helm 标签由 `AlertRuleMetricsTest`、`DashboardMetricsTest` 核对，语法由 `observability.yml` 核对。
+- **接收端不在仓库里**，写在 kube-prometheus-stack 的 values 里（发布与部署手册 §10）。建议 critical 呼人、warning 进频道、info 丢弃。
+- compose 没有观测栈（修订对照 R9）。自己起一个 Prometheus 去抓时，静态目标也要给同样的 `job`、`zone`、`namespace`。
 
-| id | 内容 | 模块 | 批次 |
-|---|---|---|---|
-| J1 | `PodOrdinal.parse(GAME_POD_NAME)`（取最后一个 `-` 之后的十进制数，需要而取不到时拒启）；gate `game.gate.advertise-port-base`（与 `advertise-port` 互斥）；通告主机支持 `{ordinal}` / `{zone}` | game-common、game-gate | 7.6b |
-| J2 | battle 的 `advertise-port-base` 与主机模板（`client-advertise-host` 拆分已在 6.2，§0.6 #10） | game-battle | 7.6b |
-| J3 | 新占位符（缺省值等于现值）：`${GAME_ZONE_ID:1}`（gate `:40`、scene `:65`）、`${GAME_LOG_FORMAT:}`、`${GAME_REDIS_PASSWORD:}`、`${GAME_LOGIN_MODE:dev}`、`${GAME_AUDIT_REPLICATION_FACTOR:1}`、`${GAME_GATEWAY_GATE_DRAIN_DEADLINE:25m}`、`${GAME_GATEWAY_TRUSTED_PROXIES:}`（逗号分隔，空串 → 空列表，V11 实测）、scene 的疏散预算 / 停服写回 / 审计发完三个时限（J7）。7.1b 已规划的通告地址 / 链路绑定 / Dubbo URL 占位符不重复 | 各 yaml | 7.6a |
-| J4 | readiness 指示器 `gateServing`、`battleServing`、`sceneServing`（§5.6；gate / battle **不含**排空与准入） | game-gate、game-battle、game-scene | 7.6a（scene 身份部分随 5.5） |
-| J5 | liveness 指示器 `nodeLease`（game-discovery 提供，收集本进程持有的 `NodeIdLease`）与 `logicLoop`（scene、battle） | game-discovery、game-scene、game-battle | 7.6a |
-| J6 | battle 运维排空：管理端口 `POST /admin/battle/drain`（运维令牌 + 操作人，任何运行模式可用，与 dev 接口区分）→ 逻辑线程上 `admission.close()`、目录继续发布但 `accepting=false`；新开战回 `NOT_ALLOCATABLE`（match 已有换节点处理），在打的局照常打完（6.2 Q15 当时推荐「有需要在 7.6 加」，`battle-node-spec.md:1536`）。**不改 readiness** | game-battle | 7.6b |
-| J7 | scene 宽限期只有一处真相：chart values 的 `evacuationBudget` / `shutdownSaveTimeout` / `auditFlushTimeout` 以环境变量传进程；模板按 C2 求下限（三者之和 + 10 s，取整且 ≥ 60 s），`terminationGracePeriodSeconds` 低于它就 `fail`；game-scene 启动打出的「外部强杀期限须 ≥ N s」做同一份计算（`scene-drain-spec.md:1021`），CI 比对两者 | game-scene、chart | 7.6a / 7.6b |
-| J8 | `ProductionGate` + `StartupBanner`；全部进程读 `game.run-mode`；12 个显式调用点（早于 `SmartLifecycle`） | game-common、各进程 | 7.6a |
-| J9 | game-discovery 新增 `game.redis.clock.offset`（秒，本机墙钟 − Redis `TIME`，扣 RTT/2，每 30 s）；告警依赖的固定标签组合补预注册；各进程 `MetricsCatalogTest` | game-discovery、各进程 | 7.6a |
-| J10 | 审计兜底回灌：`FallbackLines` 识别 JSON 行；`AuditFallbackReplay --format jsonl` 与内容去重键；`game-ops obs export-fallback`（§5.12）。**必须与 J13 同一次提交** | game-data、game-ops | 7.6a |
-| J11 | 根 pom `<game.build.release>unreleased</game.build.release>` 与 build-info `release` 项 | 根 pom | 7.6a |
-| J12 | gateway `game.gateway.seed-zones-enabled: ${GAME_GATEWAY_SEED_ZONES_ENABLED:true}`；K8s 设 false，区服一律经 game-ops 写。不用「环境变量覆盖成空列表」：Spring 列表跨来源不合并、用环境变量置空很难（`zone-travel-spec.md` §5.13）；把 status 改成 MAINTENANCE 仍会插入一个可能没部署的 zone 1 | game-gateway | 7.6a |
-| J13 | 12 个 yaml 的结构化日志配置；Dockerfile `ENV GAME_LOG_FORMAT=logstash` | 各 yaml、`deploy/docker/Dockerfile` | 7.6a |
-| J14 | 新模块 `game-ops`（§5.8）；根 pom 登记；7.1 漂移守卫排除 | game-ops | 7.6a（release / obs / preflight 纯逻辑）、7.6b（deploy 子命令） |
-| J15 | 更正 `game-scene application.yaml:21` 那句「停服写回要在这个上限之内完成」的注释（5.5 G16 已指出不成立），与 J7 同提交（若 5.5 先做则不重复） | game-scene | 7.6a |
+### 5.14 Java 代码改动（2026-12-25 按落地重写；都不是客户端可见）
 
-### 5.15 文件清单与分批
+| id | 原计划 | 现状 |
+|---|---|---|
+| J1、J2 | gate 与 battle 按 Pod 序号自己算通告地址 | **不用 Java 代码**：chart 换掉主机名里的 `{zone}`，容器入口脚本按 Pod 序号换 `{ordinal}`、算 NodePort（`_network.tpl`、`_workload.tpl`） |
+| J3 | 给一批配置加占位符 | **大多不需要**：Spring Boot 的环境变量本来就能盖住同名配置键（`game.zone-id` ← `GAME_ZONE_ID`）。只有口令、运行模式、登录模式这类要写明缺省的才用占位符 |
+| J4 | 各节点的就绪指示器 | 做了：scene（身份有效）、content-guard（词库）。match 的租约与 scene-manager 的频道规划只进总健康，不影响流量；gate 与 battle 不叠加「排空中」，理由见 §5.6 |
+| J5 | 存活指示器：节点号租约、逻辑线程 | 做了：进程判定自己只能换新的时（节点号被占走、租约丢失）发布 `LivenessState.BROKEN`，`ServiceLauncher` 保证启动途中的判定不被 Spring Boot 盖掉；scene 与 battle 的逻辑线程 30 秒没跑完一拍也算 |
+| J6 | battle 的运维排空接口 | **不做**，见修订对照 R12 |
+| J7 | scene 停机宽限只有一处真相 | 时限写在各服务的 `application.yaml`；`tools/k8s-chart-check.py` 按它们算出下限，chart 的 `terminationGracePeriodSeconds` 低于下限就报错 |
+| J8 | 生产自检与启动版本行 | 做了：`ServiceLauncher.run`（§5.11） |
+| J9 | 时钟偏差指标 `game.redis.clock.offset` | **改成启动检查**：`ClockCheck` 与 API server 对时，差 30 秒以上拒启，口径与 Go / C++ 相同。运行中的偏差由 `deploy/k8s/clock-alerts.yaml` 两条看（同主仓；自带的 `NodeClockSkewDetected` 看不见手工改错的时钟），进程里不再加指标 |
+| J10 | 兜底日志能从 JSON 与 Loki 导出回灌 | 做了，方式不同：`FallbackLines` 按行识别 JSON 与文本；JSON 行按内容去重，文本行按「提交内容摘要 + 行号」去重；写库由 game-data 的 `POST /admin/audit/replay` 做，`game-ops deploy audit-replay` 分批提交（修订对照 R6） |
+| J11 | build-info 写发布号 | 做了：根 pom 的 `game.build.release`，缺省 `unreleased` |
+| J12 | gateway 不在 K8s 上播种区服 | 做了：生产模式下不播种，没有开关（修订对照 R17） |
+| J13 | 结构化日志 | 做了：`ServiceLauncher` 给缺省值，镜像 `ENV GAME_LOG_FORMAT=logstash`（修订对照 R5） |
+| J14 | 新模块 `game-ops` | 做了（§5.8） |
+| J15 | 更正 scene 停服时限的注释 | 做了 |
 
-**7.6a**（7.1b 提交之后即可做，不碰集群）：
-- J3、J4（gate / battle 部分）、J5、J7（进程侧）、J8–J13、J15；`game-ops` 的 release、obs 与 preflight 纯逻辑；`CHANGELOG.md`；
-- `deploy/observability/**`：`prometheus/{prometheus.compose.yaml, scrape-k8s.example.yaml, rules/, tests/}`、`loki/loki.yaml`、`vector/{vector-compose.yaml, vector-k8s.yaml, tests/}`、`grafana/{provisioning/, dashboards/}`；
-- `deploy/compose/observability.yaml`（`docker compose -f stack.yaml -f observability.yaml`）；`deploy/ci/stack-smoke.sh`；
-- `.github/workflows/{release.yml, release-push.yml}`；`ci.yml` 加 `obs-static`；`integration.yml` 的 stack 加观测冒烟；
-- 文档：`docs/ops/{release.md, alerts.md}`，tech-stack、architecture §11。
+另外补的几处，原稿没有：
+- game-data：`GET /admin/gates/{zone}` 多返回别的 gate 还能接多少人（`peer_headroom`），排空时据此判断会不会无处可去；`DELETE /admin/scenes/zones/{zone}` 摘掉已关闭的区；错误应答带可读的原因代码。
+- scene-manager 会让出已经关掉的区的调度权；原来一直占着，关过的区永远有一个人在管。
 
-**7.6b**（7.6a、6.2、5.5 提交之后；双 zone 用例另等 5.4 的 X16）：
-- `deploy/helm/**`；J1、J2、J4（scene 身份部分）、J6、J7（chart 侧）；`game-ops deploy` 全部子命令；`.github/workflows/k8s.yml`；
-- 文档：`docs/ops/k8s-runbook.md`，architecture §6「K8s 部署 profile」（拓扑、发现、地址、探针、宽限期、可用性语义）。
+### 5.15 文件清单（2026-12-25 按落地重写）
 
-### 5.16 登记与同步
+- `game-ops/**`；`CHANGELOG.md`；`.github/workflows/{release,release-push}.yml`；`.github/game-ops-problem-matcher.json`。
+- `game-common` 的 `com.game.common.startup.{ServiceSecret,ProductionGate}`，`game-discovery` 的 `com.game.discovery.startup.ServiceLauncher`。
+- `deploy/observability/**`：`alloy/`、`loki/`、`tempo/`、`prometheus/`（抓取与采集链路自己的告警）、`grafana/`（两个数据源、七个看板）、`kustomization.yaml`；`.github/workflows/observability.yml`；
+  `game-robot` 的 `DashboardMetricsTest` 与 `AlertRuleMetricsTest`。
+- 集群编排那一批：`deploy/helm/**`、`tools/k8s-chart-check.py`、`.github/workflows/k8s.yml`。
+- 文档：`docs/ops/release-and-deploy.md`（命令怎么用）、`docs/ops/kubernetes.md`（集群与外接依赖）。原计划的 `k8s-runbook.md`、`release.md`、`alerts.md` 合进这两份。
+- 已删除：`game-data` 里旧的离线发布工具 `ReleaseArtifacts` 与 `tools/release/*`、命令行回灌工具 `AuditFallbackReplay`；没人引用的 `logback-game-trace.xml`、`deploy/k8s/alloy-loki-tempo.yaml`、`deploy/k8s/tidb-and-loki-ha.yaml` 里的 Loki 部分。
 
-- **PARITY 新增四行**（都写「mmorpg 已有，本批 Java 对齐（行为有意不同）」）：K8s 开区编排（`mm:deploy/k8s/**`、`k8s_deploy.ps1`、`k8s_gate_drain.ps1` ↔ `deploy/helm/**`、`game-ops deploy`）；
-  发布制品（`release.yml`、`publish_images.ps1` 等 ↔ `release.yml`、`release-push.yml`、`game-ops release`）；发布门禁（`release_preflight.ps1` ↔ `ProductionGate` + preflight）；日志采集、告警与看板（`deploy/observability/**`、`deploy/k8s/*-alerts.yaml` ↔ `deploy/observability/**`）。
-- **PARITY 修订**：gate 排空行的「Java 待做：K8s 滚动替换编排」→ 已完成（`gate-roll`）；「低基数运行指标」行补 zone 目标标签与 job == application；「节点客户端可达地址」行补四种暴露模式；「版本基线」表从首个发布起按 `vX.Y.Z` 登记（Q52）。
-- **roadmap**：3.5 备注同步改；7.6 行写提交号。
-- **tech-stack.md 新增**：Helm（30.3K）、k3s（34.1K，仅 CI）、Traefik（65.1K，随 k3s，仅 CI）、Prometheus（66.4K）、Grafana（77.1K）、Loki（29.0K，偏离说明）、Vector（22.7K）、GHCR；补「K8s 不用 Nacos」与「告警接收端由环境提供」。
-- **盘点注记**（盘点是快照，只加注记）：`java-infra.md:340`（「无任何 K8s 资产」）、`:389` 开放问题 7 已答；`tools.md:416`、`:452`（Deploy / Release 改为 `game-ops` 模块，ProductionGate 不放 `ApplicationRunner`）；`java-infra.md:363`（「gate 链路背压、assign-gate 失败率」已成 A33 / A13）。
-- **建议 mmorpg 同修**（不阻塞 Java，交付说明写「mmorpg 待做（可选）」）：优先 B3、B4、B5、G1（都会让 staging / prod 部署直接失败或被迫跳过门禁），其次 B1、B2、B6、B11、G2、G5、G6；另有 B7、B9、B10、B12–B15、§4.4 的 1–2、K8s 上 Go / Java 日志无采集、Loki ruler 未接线。
+### 5.16 登记与同步（2026-12-25 按落地重写）
+
+- **PARITY**：要新增与修订的行由这一批的交付说明给出，主窗口统一登记（不在这里重复）。
+- **tech-stack.md**：Helm、Prometheus（经 kube-prometheus-stack）、Grafana、Loki、Tempo、Alloy、GHCR 已登记，Alloy 与 Loki 写明偏离理由。
+- **建议 mmorpg 同修**（不阻塞 Java）：`release_preflight.ps1` 的 `secret.gate.login` 在提交状态的仓库上恒 FAIL（§2.8 G1，2026-12-25 复核仍在），staging / prod 部署只能跳过预检；
+  `docs/design/infra-reconnect-overview.md` 还写着 Java 侧用 `AuditFallbackReplay` 回灌，工具已删。其余见 §2.8。
 
 ---
 
@@ -1141,118 +1192,120 @@ gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
 | 用途 | 选用 | star | 落选（star） | 说明 |
 |---|---|---|---|---|
 | 清单模板 | Helm 3 | 30.3K | Kustomize（12.2K，随 kubectl 内置，但 §2 认的内置只有 JDK 与 Spring Boot）；jsonnet / tanka / cue / ytt（都不到 1 万）；helmfile（5.2K）；纯 Java 生成器（等于重写 Helm） | values schema、release 历史、`helm rollback`、library chart 现成 |
-| CI 用的 K8s | k3s（钉版本、核对 sha256） | 34.1K | minikube（32.2K）、kind（15.5K，基线 `mm:deploy/k8s/kind-config.yaml`） | 同类最高；自带 NetworkPolicy 控制器、Traefik、ServiceLB、local-path；单二进制；镜像经 `k3s ctr images import` 导入，不需要 registry |
+| CI 用的 K8s | **已改，见修订对照 R21，用 kind。**原稿：k3s（钉版本、核对 sha256） | 34.1K | minikube（32.2K）、kind（15.5K，基线 `mm:deploy/k8s/kind-config.yaml`） | 同类最高；自带 NetworkPolicy 控制器、Traefik、ServiceLB、local-path；单二进制；镜像经 `k3s ctr images import` 导入，不需要 registry |
 | Ingress controller（仅 CI） | Traefik（随 k3s） | 65.1K | ingress-nginx（19.5K，已宣布退役） | 生产由集群决定，chart 只出标准 Ingress |
 | GitOps / CD | 不引入 | argo-cd 24.3K | — | 没有常驻集群；部署由人经 `game-ops` 触发（YAGNI） |
 | 动态 GameServer | 不引入 | agones 7.1K | — | §5.1 |
 | 运维 CLI | 自写模块 `game-ops`（JDK + Boot BOM 管理的 Jackson / SnakeYAML） | — | Kubernetes Java 客户端（4.0K / 3.7K）；PowerShell | 只调 `helm` / `kubectl` 二进制 |
 | 秘密管理 | K8s 内置 Secret，由 game-ops 从 env 文件建 | 内置 | external-secrets（6.9K） | YAGNI；托管环境可另接 |
-| 渲染校验 | `kubectl apply --dry-run=server`（打 k3s 真 API server） | 内置 | kubeconform（3.2K） | — |
-| 指标存储与规则 | Prometheus（规则文件 + promtool） | 66.4K | prometheus-operator（10.0K，只做可选包装）、VictoriaMetrics（17.8K） | 规则以纯 rule-group YAML 为权威，可离线单测 |
+| 渲染校验 | **已改，见修订对照 R14，用 `tools/k8s-chart-check.py`。**原稿：`kubectl apply --dry-run=server`（打 k3s 真 API server） | 内置 | kubeconform（3.2K） | — |
+| 指标存储与规则 | **已改，见修订对照 R7、R8，经 kube-prometheus-stack。**原稿：Prometheus（规则文件 + promtool） | 66.4K | prometheus-operator（10.0K，只做可选包装）、VictoriaMetrics（17.8K） | 规则以纯 rule-group YAML 为权威，可离线单测 |
 | 告警接收 | 不作为仓库依赖（环境提供；建议 Alertmanager） | alertmanager 8.6K | Grafana 告警 | Q42 |
 | 看板 | Grafana | 77.1K | — | — |
-| 日志采集 | Vector | 22.7K | logstash（15.0K）、fluentd（13.6K）、elastic/beats（12.7K）、fluent-bit（8.1K）、otel-collector（7.6K）、Alloy（3.6K，基线）、Promtail（已弃用） | 同类最高；Java 只写 stdout，不要 sidecar |
+| 日志采集 | **已改，见修订对照 R4，用 Alloy。**原稿：Vector | 22.7K | logstash（15.0K）、fluentd（13.6K）、elastic/beats（12.7K）、fluent-bit（8.1K）、otel-collector（7.6K）、Alloy（3.6K，基线）、Promtail（已弃用） | 同类最高；Java 只写 stdout，不要 sidecar |
 | 日志存储 | Loki（**偏离 §2，需用户确认**） | 29.0K | Elasticsearch（78.2K）；ClickHouse（50.3K，通用 OLAP）、SigNoz（32.3K，整套观测平台）不是同类 | Q40 |
 | 结构化日志 | Spring Boot 自带 `logging.structured` | Boot 自带 | logstash-logback-encoder（2.5K） | 字段与基线 gateway 同口径 |
 | 镜像仓库 | GHCR（`ghcr.io/luyuan-java`，与 `git remote` 的 owner 一致） | — | Docker Hub | 与仓库同在 GitHub，`GITHUB_TOKEN` + `packages: write` 即可推；`org.opencontainers.image.source` 已指向本仓库（`deploy/docker/Dockerfile:57`） |
 | 发布号写入 | build-info additionalProperty | Boot 自带 | versions-maven-plugin、flatten-maven-plugin（223）、`${revision}` | Q29 |
 | 发布编排 | 自写 workflow + game-ops | — | goreleaser（16.1K）、jreleaser（1.2K） | 规则少，自写可控 |
 | 签名 / SBOM / 扫描 | 暂不做 | — | cosign（6.3K）、syft（9.6K）、trivy（38.2K，以后可先以「只报告」加） | Q35 |
-| 数据库迁移 | 不引入，照旧按 `db-migrations.md` 手工 | — | Flyway、Liquibase（都不到 2 万） | manifest 记 `db_migration_head` |
+| 数据库迁移 | **已改，见修订对照 R2，前置 Job 跑 `--migrate`。**原稿：不引入，照旧按 `db-migrations.md` 手工 | — | Flyway、Liquibase（都不到 2 万） | manifest 记 `db_migration_head` |
 
 ---
 
 ## 7 秘密与配置
 
-### 7.1 非秘密配置（K8s 环境变量）
+### 7.1 非秘密配置（K8s 环境变量；2026-12-25 按落地重写）
 
-规则同 7.1（`deploy-ci-spec.md:892-903`）：每个变量都必须在 `application.yaml` 里有同名占位符；表数据烤在镜像里（7.1 D11），不用 ConfigMap、不挂卷，K8s 上不支持 `GAME_TABLE_DIR` 换表（Q53）。
-与基线「把服务 yaml 整块搬进 ConfigMap、整目录遮蔽镜像」相比，不存在「漏一个键就静默出错」。
+镜像里的 `application.yaml` 是唯一的配置源，K8s 只用环境变量盖它，不挂配置文件。变量名写错不会报错、只是不生效，所以守卫逐个核对「这个服务的 `application.yaml` 认不认它」。
+配置表烤在镜像里，换表就是出新镜像（Q53）。
 
-| 变量 | 值 | 用在 |
-|---|---|---|
-| `GAME_RUN_MODE` | prod；CI 用 dev（要跑 GM 类 robot 场景） | 全部 |
-| `GAME_NAMESPACE`（2026-10-12 补记） | 部署命名空间（不是 K8s namespace，也不是镜像命名空间；对照表见 architecture.md §6.2），取值 `[a-z][a-z0-9]{0,27}`（1–28 个字符）；同一套托管 MySQL / Redis / Kafka 上跑多个游戏或多套环境时各取不同的值，一个 K8s 应用 namespace 对应一个值（§5.2 补记）。一个环境的全部 Pod 与运维工具（AuditFallbackReplay、assetopfix、PasswordAdmin）取同一个值（同一个 ConfigMap 键，经环境变量注入；工具与服务进程同口径绑定，`-Dgame.namespace` 两边也都认），定下后不改。K8s / Helm 没有 shell 式缺省值，Helm 的 `default` 也把空值当没设：chart 的 values 键 `gameNamespace` **必填**（模板用 `required`，缺省部署也显式写 `game`），漏设即渲染失败，不静默落进缺省部署。库名恒等于它（服务启动期核对 `DATABASE()`，§7.5）；`GAME_MYSQL_HOST` / `GAME_MYSQL_PORT` 只覆盖地址 | 全部 |
-| `GAME_MANAGEMENT_ADDRESS` | `0.0.0.0` | 全部 |
-| `GAME_MYSQL_HOST` / `GAME_MYSQL_PORT` / `GAME_MYSQL_USER` | 托管地址；dev / CI 为 `mysql.<k8s-ns>-infra` / 3306；用户 `game_app` | 9 个连库进程（data、friend、gateway、guild、login、match、scene、team、trade；2026-10-12 补记：原写 8 个，漏了批次 6.4 的 game-match，M13 与库名核对覆盖的都是这 9 个） |
-| `GAME_REDIS_ADDRESS` | 托管地址；dev / CI 为 `redis://redis.<k8s-ns>-infra:6379` | 全部 |
-| `GAME_KAFKA_BOOTSTRAP_SERVERS`、`GAME_AUDIT_REPLICATION_FACTOR` | prod ≥3 个 broker、3；dev / CI `kafka.<k8s-ns>-infra:9092`、1 | scene、data |
-| `GAME_*_URL` | Service 名（§5.3） | 各 Dubbo 调用方 |
-| `GAME_ZONE_ID` | zone 号 | gate、scene |
-| `GAME_ADVERTISE_HOST` | scene：`$(POD_IP)`；gate：按暴露模式（§5.5）；battle：`$(POD_IP)`（目录 `rpc_host`） | scene、gate、battle |
-| `GAME_BATTLE_CLIENT_ADVERTISE_HOST` / `GAME_BATTLE_ADVERTISE_PORT` | 按暴露模式 | battle |
-| `GAME_GATE_ADVERTISE_PORT_BASE` / `GAME_BATTLE_ADVERTISE_PORT_BASE` | NodePort 两种模式下的 portBase | gate、battle |
-| `GAME_SCENE_LINK_BIND_HOST` | `0.0.0.0`（7.1b 占位符；现写死 `game-scene application.yaml:81`） | scene |
-| `GAME_POD_NAME`、`POD_IP` | Downward API | gate、battle、scene |
-| `GAME_LOGIN_MODE` | prod；CI dev | login |
-| `GAME_GATEWAY_QUEUE_ENABLED`、`GAME_GATEWAY_RATE_LIMIT_ENABLED` | true | gateway |
-| `GAME_GATEWAY_TRUSTED_PROXIES` | Ingress controller Pod 网段（CI：k3s 缺省 Pod 网段） | gateway |
-| `GAME_GATEWAY_SEED_ZONES_ENABLED` | false | gateway |
-| `GAME_GATEWAY_GATE_DRAIN_DEADLINE` | 25m；CI 60s | gateway |
-| `GAME_DATA_TXLOG_RETENTION` / `GAME_DATA_SNAPSHOT_RETENTION` / `GAME_DATA_GM_SNAPSHOT_RETENTION` | prod：180d / 90d / 0s（Q51） | data |
-| scene 停机三时限（J7） | chart values 给，同时用于宽限期下限 | scene |
-| `JDK_JAVA_OPTIONS` | 模板拼（§5.4） | 全部 |
-| `GAME_LOG_FORMAT` | 镜像缺省 `logstash` | 全部 |
+**chart 自动给，环境文件里不用写**：
 
-**命名纪律**：Service 名不得与任何 `GAME_*_PORT` / `GAME_*_HOST` 占位符的前缀相撞（`game-battle-client`、`game-battle-rpc`、`game-gate-advertise`、`game-scene-asset-rpc` 禁用）；即便如此仍一律 `enableServiceLinks: false`（双保险）。
-
-### 7.2 秘密矩阵与 Secret 对象
-
-- **应用 namespace 一个 Secret `game-secrets`**，键名等于环境变量名。每个容器只用 `secretKeyRef` 引用自己要的键；必需键**不写 `optional`**，缺键时 Pod 卡在 `CreateContainerConfigError`（同基线 `k8s_deploy.ps1:4178`）；
-  只有本来就可选的 `GAME_ADMIN_TOKEN`、`GAME_GM_ADMIN_SECRET` 写 `optional: true`。
-- **infra namespace 一个 Secret `game-infra-secrets`**：MySQL root 口令、`game_app` 口令（initdb 建账号用，与应用侧同一个值，由 game-ops 同时写两个 Secret）、Redis 服务端口令。
-
-| 键 | 注入的进程（在 7.1 §6.1 矩阵上增补） |
+| 变量 | 从哪来 |
 |---|---|
-| `GAME_MYSQL_PASSWORD`（`game_app` 的口令） | login、friend、team、guild、trade、gateway、data、scene |
-| `GAME_REDIS_PASSWORD`（新增） | 全部 12 个进程（6.4 后加 match） |
-| `GAME_DUBBO_SECRET` | scene-manager、login、friend、chat、team、guild、trade、scene、gate、gateway、battle、match |
-| `GAME_GATE_TOKEN_SECRET` | gate、gateway、scene-manager（批次 5.4 起：签跨 zone 重定向票据，缺键时 Pod 卡在 `CreateContainerConfigError`，`assign` 也随之不可用；三个进程同一个值）。**不注入 battle**：「battle 密钥 ≠ gate 密钥」由 preflight 在部署侧比对（6.2 Q11，`battle-node-spec.md:1524`） |
-| `GAME_NODE_LINK_SECRET` | gate、scene |
-| `GAME_ASSET_OP_SECRET_GUILD` / `GAME_ASSET_OP_SECRET_TRADE` | guild、scene / trade、scene（后者 4.8 用到时） |
-| `GAME_BATTLE_TOKEN_SECRET` | battle |
-| `GAME_ADMIN_TOKEN`（可选） | data、trade、battle |
-| `GAME_GM_ADMIN_SECRET`（可选） | gate、scene |
-| `GAME_LOGIN_DEV_PASSWORD` | login（只 dev / CI；prod env 文件里出现时 preflight WARN） |
+| `GAME_NAMESPACE` | `gameNamespace`，必填。1–28 个字符，小写字母开头，只能有小写字母和数字。一套环境的全部进程与运维工具用同一个值，定下后不改；库名恒等于它，进程启动时核对。它不是 K8s namespace，对照表见 architecture.md §6.2 |
+| `GAME_RUN_MODE` | `runMode` |
+| `GAME_MYSQL_{HOST,PORT,SSL_MODE}`、`GAME_REDIS_ADDRESS`、`GAME_KAFKA_BOOTSTRAP_SERVERS` | `tidb`、`redis`、`kafka` |
+| 各服务的地址 | 按 `_services.tpl` 的调用关系生成（§5.3） |
+| `GAME_ZONE_ID`、`GAME_ADVERTISE_HOST`、客户端地址与端口 | 按区、按副本算（§5.5） |
+| `MMORPG_SQL_*` | 写库授权（§5.4） |
+| `GAME_MANAGEMENT_ADDRESS`、健康分组与指标端点的开关、`JDK_JAVA_OPTIONS` | 模板固定 |
 
-### 7.3 生成、校验、注入
+**生产的环境文件必须写**。缺一个，进程就拒绝启动或 `preflight` 报 FAIL；`deploy/helm/values/prod.example.yaml` 都列了：
 
-- 秘密值放在**不入库**的 env 文件（与 compose 的 `.env` 同格式），`game-ops deploy secrets --env-file <f> --profile <p>`：按 `ProductionGate` 的规则逐键校验（缺失、占位串、长度、两两不同、battle ≠ gate），
-  dev 档允许缺省时随机生成；生成 `stringData` 清单经 **stdin** 交给 `kubectl apply -f -`。值不进 argv、不进 Helm values、不落临时文件（H6）。
-- CI 每次运行用 `openssl rand -hex 32` 随机生成并 `::add-mask::`（同 7.1 §6.3），写进 `$RUNNER_TEMP` 下的 env 文件。
-- `deploy preflight` 读集群里现有的 Secret（`kubectl get secret -o json`，base64 解码只在内存里），与本次 values 一起判定（H10）。
+- login：`GAME_LOGIN_MODE=prod`、`GAME_LOGIN_COMPLIANCE_ANTI_ADDICTION_ENABLED=true`；
+- 内容审核：chat、guild、login、match、scene、trade 各自的 `GAME_<服务>_CONTENT_GUARD_ENABLED=true`，content-guard 的 `GAME_CONTENT_GUARD_REQUIRE_LEXICON=true`；
+- 全局匹配：battle、guild、match、scene 的 `GLOBAL_MATCH_ENABLED=true`；
+- gm-admin：管理员登录用的身份提供方，`GAME_GM_OIDC_{ISSUER,AUDIENCE,JWKSURL,ROLEMAPPING}`；
+- gateway 前面有代理时的 `GAME_GATEWAY_RATELIMIT_TRUSTEDPROXIES`。
 
-### 7.4 轮换
+支付各渠道、角色交易、人民币寄售、赠礼的开关缺省全关，过审前不要打开。
 
-- Pod 模板注解 `game/secrets-revision: <Secret 的 resourceVersion>`（`game-ops` 读出来经 `--set secretsRevision=…` 传给 Helm；借鉴基线 `:4303-4330`）。Secret 一变，所有 Deployment 滚动；gate / battle 是 OnDelete，要接 gate-roll / battle-roll。
-  注解里只放版本号，不放任何由秘密内容算出来的东西（低熵口令的哈希前缀也能被离线猜，H6）。
-- 共享密钥（`GAME_DUBBO_SECRET`、`GAME_GATE_TOKEN_SECRET`、`GAME_NODE_LINK_SECRET`）没有双密钥过渡，轮换只能整体重启，排进维护窗口（H16）。
+审计保留期 `GAME_DATA_TXLOG_RETENTION` / `GAME_DATA_SNAPSHOT_RETENTION` / `GAME_DATA_GM_SNAPSHOT_RETENTION` 的缺省就是生产值：180d / 14d / 0s（0 = 永久保留；主仓瘦身批次把快照由 90 天下调）。
 
-### 7.5 MySQL 账号
+**命名纪律**：Service 名不要与 `GAME_*_PORT`、`GAME_*_HOST` 这类变量的前缀相同（例如 `game-battle-rpc`、`game-gate-advertise`、`game-scene-asset-rpc`）。`enableServiceLinks: false` 已经挡住了，这是第二道（H39）。
 
-- 应用账号 **`game_app`**：`GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON game.* TO 'game_app'@'%'`，不给 DROP、不给全局权限。启动期建表（`spring.sql.init`、pbmysql 只扩不缩）需要 CREATE / ALTER / INDEX；
-  （2026-10-12 补记）库名与账号随部署命名空间：写法是 ``GRANT … ON `<部署命名空间>`.* TO '<部署命名空间>_app'@'%'``（库名恒等于部署命名空间，服务启动期核对 `DATABASE()`，
-  偏离规格的存量部署只能经应急开关 `GAME_MYSQL_EXPECT_DATABASE`）；MySQL 用户名上限 32 字符，`GameNamespace` 因此把部署命名空间限制在 1–28 个字符（启动时校验，
-  不会拖到 `CREATE USER` 才失败）。共用一个 MySQL 实例的多个部署各用自己的账号，互相看不到对方的库——这是本轮唯一现在就能做的按租户权限隔离。Redis / Kafka 的按部署账号
-  是后续项，它们依赖的配置项还不存在（`game.redis.*` 只有 password、没有 username；Kafka 客户端没有任何 SASL / SSL 配置）：Redis ACL 用户按 `~<部署命名空间>:*` 一类的
-  键模式授权；Kafka 的 **ACL** 按 PREFIXED `<部署命名空间>-` 授 Topic、Group（将来有事务时加 TransactionalId），**配额**按租户的 SASL principal（user 实体）配——
-  Kafka 配额只能按 user、(user, client-id)、client-id 的精确名或 `<default>` 配，没有前缀匹配，而 client.id 里还带节点地址等变量，按 client-id 配租户配额做不到；
-  client.id 的 `<部署命名空间>-` 前缀只用来在 broker 日志与指标里辨认租户。
-  pbmysql 的 `GET_LOCK` 不需要额外权限；它打印的修复语句（含 `DROP INDEX`）本来就不执行（`SchemaPlanner.java:326`）。
-- 库 `game`（= 部署命名空间，缺省 game）由 `MYSQL_DATABASE`（dev / CI）或 DBA（生产）预建，不再依赖 `createDatabaseIfNotExist`；带这个参数的 URL 在库已存在时是否要求库级 CREATE 权限，以 CI 实测为准（C4）。
-- 需要 DROP 的结构变更由 DBA 账号按 `db-migrations.md` 手工做。7.1 的集成测试仍用 root 建临时库，不受影响。root 只给 MySQL 容器与 initdb 用；prod 运行模式下进程用 root 一律拒启（§5.11）。
-- 巡检只读账号 `game_ro`（只有 SELECT）只在 `prod.example.yaml` 留说明，不默认启用（Q58）。
+### 7.2 秘密矩阵与 Secret 对象（2026-12-25 按落地重写）
 
-### 7.6 生产值
+| Secret | namespace | 谁建 | 里面 |
+|---|---|---|---|
+| `game-secrets` | 应用 | `game-ops deploy secrets` | 各服务的秘密，键名就是环境变量名 |
+| `game-sql-control` | 应用 | 同上 | 三个控制账号的口令，只给库步骤、登记写者与收尾任务用；常驻容器引用不到 |
+| `<服务>-sql-slots` | 应用 | 同上 | 每个写者槽位的库口令，第几个就是第几号副本；只挂给登记用的 init 容器 |
+| `game-infra-secrets` | infra | CI 或开发者手工建 | TiDB、Redis 与控制账号的口令 |
 
-| 项 | 值 | 出处 / 理由 |
+- **哪个服务要哪些秘密，唯一的清单是 game-common 的 `ServiceSecret`**：进程自检、注入、部署前检查都读它，chart 里的 `secrets` 列表由守卫与它逐条对。
+- 每个容器只引用自己要的键。必需的键不写 `optional`，缺了 Pod 停在 `CreateContainerConfigError`；带条件的写 `optional: true`，该不该有由进程自检与 `preflight` 判。
+- `GAME_GATE_TOKEN_SECRET`：gate、gateway、scene-manager 必须有。scene-manager 用它签跨 zone 重定向票据，缺了它连普通进场都分配不了。login 开着 gate 迁移时也要（替排空中的 gate 签迁移票）。**不给 battle**：battle 的令牌密钥必须与它不同，由 `preflight` 比对。
+- 维护账号（停服合服用）与修复账号（人工修复工具用）的口令不进集群。
+
+### 7.3 生成、校验、注入（2026-12-25 按落地重写）
+
+- `game-ops deploy secrets` 一条命令做完。人给的（Redis 口令、三个控制账号的口令、平台发的密钥）从仓库外的 env 文件读；服务之间的共享密钥、gate 身份的密钥对、槽位口令自动生成。重跑不换已有的值。
+- 有一个不合格，就一个都不写。规则与进程启动时的自检是同一份代码（§5.11）。
+- 值经标准输入交给 kubectl：不进命令行参数，不进 Helm values，不落临时文件（H6）。`preflight` 读出来的值只在内存里比较（H10）。
+- CI 每次随机生成并打码。
+
+### 7.4 轮换（2026-12-25 按落地重写）
+
+Pod 模板带注解 `game/secrets-revision`，值是 `game-secrets` 的 resourceVersion。只放版本号，不放任何由秘密算出来的东西：低熵口令的哈希也能被离线猜出来。
+秘密一换，下一次 `platform-up` 会滚动全部全局服务；gate 与 scene 要接着跑 `gate-roll`、`scene-roll`。
+
+gate 会话身份有新旧并存期，分三步不停服；服务之间的共享密钥没有，只能停服换（H16）。逐项步骤见 [发布与部署手册](../ops/release-and-deploy.md) §8。
+
+### 7.5 数据库账号（原「MySQL 账号」，2026-12-25 按落地重写）
+
+前缀缺省是部署命名空间，`sqlAccountPrefix` 可以改短。
+
+| 账号 | 干什么 | 权限 | 口令放哪 |
+|---|---|---|---|
+| `<前缀>_<服务>_<序号>` | 常驻进程，一个副本一个 | 业务表增删改查；归属闸门、合服映射与历史只读 | `<服务>-sql-slots` |
+| `<前缀>_sc` | 建表、迁移 | 本库全部 | `game-sql-control` |
+| `<前缀>_op` | 登记、收回写者 | 只有登记用的六张闸门表 | `game-sql-control` |
+| `<前缀>_gr` | 建槽位账号、按表授权 | 建账号；本库增删改查，可转授 | `game-sql-control` |
+| `<前缀>_maint` | 停服维护：冻结写入、合服 | 闸门表与合服映射可写，业务表只读 | 不进集群，由人保管 |
+| `<前缀>_repair` | 人工修复工具：终结卡死的资产指令、开通口令账号、退休旧的入场登记 | 全部表可读，只能写这几个工具真会写的十几张；写闸门也只读 | 不进集群，由人保管，平时锁着 |
+
+- 每张表给谁什么权限，唯一的一份在 game-data 的 `WriterTableGrants`，每次迁移之后逐表授予。不给整库授权：那会把归属闸门一起放开，写库围栏就拦不住旧进程了。
+- 常驻进程没有建表权限，也不许用 root（生产自检拒启，§5.11）。
+- 不用数据库角色：TiDB 里授予角色要 `SUPER` 或 `ROLE_ADMIN`，等于给授权账号全局权限（[Privilege Management](https://docs.pingcap.com/tidb/stable/privilege-management/)）。
+- `sc`、`op`、`gr`、`maint`、`repair` 五个账号每套数据库由人建一次，SQL 见 [kubernetes.md](../ops/kubernetes.md)。
+- 几个部署共用一套 TiDB 时各用自己的账号，看不到对方的库。Redis 与 Kafka 做不到：客户端还没有用户名与 SASL 配置，所以生产不共用（2026-10-12 补记的结论，Q54）。
+- 需要删列、删表的变更由人按 `docs/design/db-migrations.md` 手工做。
+- 巡检可以另配一个只读账号（`GAME_DATA_CONSISTENCY_{JDBC_URL,USERNAME,PASSWORD}`），缺省不启用（Q58）。
+
+### 7.6 生产值（2026-12-25 按落地重写）
+
+| 项 | 值 | 理由 |
 |---|---|---|
-| 审计保留期 | 流水 180 天、LOGIN / LOGOUT / PERIODIC 快照 90 天、GM / 安全快照永久 | `data-ops-spec.md:1101`（Q11）；满足「流水保留期 ≥ 快照保留期」（`:353-354`） |
-| 审计 topic 副本因子 | 3，broker ≥3 | 基线 D 节同口径 |
-| Redis | AOF everysec、口令、`noeviction`、持久卷或托管 | `scene-battle-spec.md:1139`；`game:node-id-epoch:*` 不得回退 |
-| MySQL | 托管、带 PITR、`game_app` | Q21、Q22 |
-| gateway | 排队与限流打开、`trustedProxies` 配齐、gate 排空 deadline 25 min | 同基线 |
-| 日志保留 | 应用流 7 天、审计流 30 天 | §5.12 |
+| 审计保留期 | 流水 180 天，快照 14 天，运维与安全快照永久 | 都是代码缺省；流水要比快照留得久（`data-ops-spec.md:353-354`） |
+| 审计与战斗结果的主题 | 3 副本，至少 2 个同步，chart 写死 | 坏一台 broker 不丢数据、不停写 |
+| Redis | 一个高可用地址、口令、AOF、`noeviction` | 里面有租约、防护代次与锁，丢了或被淘汰会发出重复的号；不支持 Cluster |
+| TiDB | 至少三台 TiKV、跨故障域，开时间点恢复 | 坏一台不停服；误操作能退回去 |
+| TiDB 单行上限 | `tidb_txn_entry_size_limit` 与 TiKV 的 `raftstore.raft-entry-max-size` 都是 32 MiB | 玩家存档一行最大 16 MiB，缺省是 6 MiB 与 8 MiB，不调的话存档长大后每次写都失败。前一项由 `prepare-database` 核，后一项由人核 |
+| gateway | 排队与限流打开，配齐可信代理 | 开服与开区时的削峰 |
+| 日志 | 一般 7 天，审计 30 天 | §5.12 |
 
 ---
 
@@ -1263,40 +1316,40 @@ gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
 | H1 | **Dubbo 绑定规则**：通告地址设成 POD_IP 时 Dubbo 只绑这个 IP（`deploy-ci-spec.md:446`），scene 的资产通道在 Pod 内 127.0.0.1 上连不上 | 探针只打管理端口；只做直连的提供方不设通告地址 |
 | H2 | 不写 memory limit 时 `MaxRAMPercentage` 按节点内存算堆 | 模板对 limit 用 `required`，CI 反例验证 |
 | H3 | `worldChannels` 是全 zone 聚合判据，放进 scene-manager 的 readiness 会让一个 zone 的问题摘掉 scene-manager、全服登录不了 | 只用于 `/actuator/health` 与告警 |
-| H4 | gate / battle 的 PDB 0 挡住 `kubectl drain` 与 cluster-autoscaler（同基线 D87） | 手册写清：维护节点前先 gate-roll / battle-roll；values 可改 1（Q12） |
-| H5 | OnDelete 下 `helm upgrade --wait` 只等现有 Pod 就绪，新模板并没生效 | game-ops 在 upgrade 后检查 `updateRevision ≠ currentRevision` 并接 gate-roll / battle-roll；`status` 显示；只跑 helm 的风险写进手册 |
+| H4 | gate / battle 的 PDB 0 挡住 `kubectl drain` 与 cluster-autoscaler（同基线 D87） | **已改，见修订对照 R25。**原稿：手册写清：维护节点前先 gate-roll / battle-roll；values 可改 1（Q12） |
+| H5 | OnDelete 下 `helm upgrade --wait` 只等现有 Pod 就绪，新模板并没生效 | **已改，见修订对照 R12、R14。**原稿：game-ops 在 upgrade 后检查 `updateRevision ≠ currentRevision` 并接 gate-roll / battle-roll；`status` 显示；只跑 helm 的风险写进手册 |
 | H6 | Helm 把渲染结果存成集群里的 Secret，`--set` 留在 shell 历史 | 秘密永不进 values；注解只放 resourceVersion |
 | H7 | Redis 数据丢失会让 `game:node-id-epoch` 回退，scene 重新接受旧 gate 的链路（architecture §6） | PVC + AOF；MySQL 与 Redis 只能一起重置（7.1 §2.8）；`helm uninstall game-infra` 不删 PVC；game-ops 不提供删 infra namespace 的命令；回档不做 `FLUSHDB`（K27） |
 | H8 | Kafka 镜像非 root 运行，PVC 属主要靠 `fsGroup`（7.1 compose 因此没给 Kafka 挂卷，`deploy-ci-spec.md:355-356`） | uid / gid 在 CI 首轮核对 |
-| H9 | 多副本同时冷启动：schema 初始化与 pbmysql 同步可能撞 MDL（基线因此改用 migrate Job，README `:488-489`） | pbmysql 整轮持 `GET_LOCK`；`CREATE TABLE IF NOT EXISTS` 幂等；CI 单独一个「2 副本冷启动」job；真出问题再加 Helm `pre-install` / `pre-upgrade` hook Job（单进程只建表模式） |
+| H9 | 多副本同时冷启动：schema 初始化与 pbmysql 同步可能撞 MDL（基线因此改用 migrate Job，README `:488-489`） | **已改，见修订对照 R2。**原稿：pbmysql 整轮持 `GET_LOCK`；`CREATE TABLE IF NOT EXISTS` 幂等；CI 单独一个「2 副本冷启动」job；真出问题再加 Helm `pre-install` / `pre-upgrade` hook Job（单进程只建表模式） |
 | H10 | preflight 要读 Secret 的值 | 只在内存比较，不落盘、不打印、不写进退出信息 |
 | H11 | **容器换成 JSON 日志后**：① 按文本 grep 日志的脚本失效；② 审计兜底回灌把 JSON 尾巴吃进 `extra`；③ 从 Loki 重复导出会让 `tx_id = 0` 的行重复入库 | ① 落码时扫一遍 `deploy/`、`.github/` 里的 grep；②③ J10，与 J13 同一提交 |
-| H12 | Loki 不可用时审计兜底行只靠 Vector 磁盘缓冲，缓冲满了照样丢 | 磁盘缓冲 + A11；按流保留要 compactor retention 与 `delete_request_store` 都配 |
-| H13 | 时钟漂移：Dubbo 与链路鉴权窗 ±60 s、GM 300 s、租约比较用墙钟 | A8（J9）；节点 NTP 由环境保证（node_exporter 不到 2 万 star，不引入） |
-| H14 | Dubbo 直连 ClusterIP：长连接要等服务端关闭才重连，滚动时有少量调用失败，gate 给客户端回 1003（客户端可见、短暂）；一个调用方的流量只落一个 Pod | preStop 5 s + Dubbo 停机等待；CI 统计滚动期间 1003 比例（C5）；负载均衡靠调用方数量摊开（Q25） |
-| H15 | game-data 单副本 + Recreate，换版本时审计消费与运维接口短暂中断 | 消息留在 Kafka（保留 30 天），scene 不受影响 |
-| H16 | 共享密钥没有双密钥过渡 | 轮换 = 全服维护窗口 |
-| H17 | CI 容量：runner 约 4 vCPU / 16 GB，要装 k3s、infra、10 个全局进程、两个 zone 的 gate / scene，scene 还要 surge | `values/ci.yaml` 压 limit（§5.4 CI 列，合计约 11 GiB，surge 时约 12.7 GiB）；2 副本验证放单独 job |
+| H12 | Loki 不可用时审计兜底行只靠 Vector 磁盘缓冲，缓冲满了照样丢 | **已改，见修订对照 R4。**原稿：磁盘缓冲 + A11；按流保留要 compactor retention 与 `delete_request_store` 都配 |
+| H13 | 时钟漂移：Dubbo 与链路鉴权窗 ±60 s、GM 300 s、租约比较用墙钟 | **已改，见修订对照 §5.14 J9。**原稿：A8（J9）；节点 NTP 由环境保证（node_exporter 不到 2 万 star，不引入） |
+| H14 | Dubbo 直连 ClusterIP：长连接要等服务端关闭才重连，滚动时有少量调用失败，gate 给客户端回 1003（客户端可见、短暂）；一个调用方的流量只落一个 Pod | **已改，见修订对照 R22。**原稿：preStop 5 s + Dubbo 停机等待；CI 统计滚动期间 1003 比例（C5）；负载均衡靠调用方数量摊开（Q25） |
+| H15 | game-data 单副本 + Recreate，换版本时审计消费与运维接口短暂中断 | **已改，见修订对照 R13。**原稿：消息留在 Kafka（保留 30 天），scene 不受影响 |
+| H16 | 共享密钥没有双密钥过渡 | **已改，见修订对照 R19。**原稿：轮换 = 全服维护窗口 |
+| H17 | CI 容量：runner 约 4 vCPU / 16 GB，要装 k3s、infra、10 个全局进程、两个 zone 的 gate / scene，scene 还要 surge | **已改，见修订对照 R28。**原稿：`values/ci.yaml` 压 limit（§5.4 CI 列，合计约 11 GiB，surge 时约 12.7 GiB）；2 副本验证放单独 job |
 | H18 | 关区时 battle 里还有该 zone 的玩家：结算按 6.3 的发件箱投给 scene，关区后投递失败、重试，直到 zone 重开或租约到期（推断） | CI 加一条用例观察；6.3 已规定结算落到下一个持有者 |
 | H19 | 区服目录与 Helm release 是两个真相来源 | 顺序由 game-ops 保证（先维护再卸载、先就绪再开放）；手工跑 helm 的风险写进手册 |
 | H20 | `publishNotReadyAddresses: true` 让 NotReady 的 gate / battle 也在 endpoint 里 | 客户端只按目录里的地址连，gate 未注册目录前不会被分配；停机中的 gate 自己拒握手；这是有意的（§5.6）。CI C5 核实终止中 Pod 的 endpoint 行为 |
-| H21 | Redis 长时间不可用（> 租约 TTL 15 s）时，持租约进程 liveness 依次 DOWN、重启，在 Redis 回来前 CrashLoopBackOff | 有意如此（Q15）；scene 用 5.5 的挂起 / 复占模式，不在此列；A1 / A3 会响 |
-| H22 | NodePort 段重叠或越界 | preflight 读已装 release 校验 + `--dry-run=server` 预演（同基线 D88） |
+| H21 | Redis 长时间不可用（> 租约 TTL 15 s）时，持租约进程 liveness 依次 DOWN、重启，在 Redis 回来前 CrashLoopBackOff | **已改，见修订对照 R24。**原稿：有意如此（Q15）；scene 用 5.5 的挂起 / 复占模式，不在此列；A1 / A3 会响 |
+| H22 | NodePort 段重叠或越界 | **已改，见 §5.5，preflight 把全部区一起渲染出来查。**原稿：preflight 读已装 release 校验 + `--dry-run=server` 预演（同基线 D88） |
 | H23 | LoadBalancer 每个 gate / battle 一个，成本随副本线性增长 | 托管云评估；自建推荐 NodePort + 外部 L4 |
-| H24 | `publicHost` + Local 丢流量；`hostIP` + Cluster 丢客户端 IP | 前者渲染失败，后者 WARN |
+| H24 | `publicHost` + Local 丢流量；`hostIP` + Cluster 丢客户端 IP | **已改，见 §5.5，由模式固定，没有这两种组合。**原稿：前者渲染失败，后者 WARN |
 | H25 | 共用对外地址 → 握手 `wrong_gate`，或被 5.4 的同地址去重合并掉 | schema 强制按序号区分；A22 兜底 |
-| H26 | chart 不设缺省 Ingress class，使用者必须显式指定 | 手册写明；CI 指定 traefik |
+| H26 | chart 不设缺省 Ingress class，使用者必须显式指定 | **已改，见修订对照 R28，CI 里没有 Ingress。**原稿：手册写明；CI 指定 traefik |
 | H27 | 运行期门禁是行为变化：没设运行模式、秘密又短、或用 root 连库的环境都会拒启 | CHANGELOG 与交付说明写清；start-slice 与 compose 缺省 dev |
-| H28 | compose 里 Vector 挂 docker.sock 等于拿到宿主 root | 只用于 CI 与单机；K8s 用 DaemonSet、只读 hostPath、最小 RBAC |
+| H28 | compose 里 Vector 挂 docker.sock 等于拿到宿主 root | **已改，见修订对照 R9，没有 compose 观测栈。**原稿：只用于 CI 与单机；K8s 用 DaemonSet、只读 hostPath、最小 RBAC |
 | H29 | 按需注册的计数器在 `increase() > 0` 里漏第一次 | §4.8 第 3 条 |
 | H30 | A7 会把三方库（Kafka、Dubbo、Redisson）的 ERROR 也算进去 | scene 已把 Kafka 压到 WARN（`game-scene application.yaml:123-126`），其他进程按压测结果调；阈值标未校准 |
 | H31 | scene-manager 的告警（A42–A48）没有 zone 维度 | runbook 写清如何从领导者日志定位 zone；玩家可见的情形由 A25 / A38 按 zone 报 |
 | H32 | GHCR 首次推送的包可见性（默认私有还是继承仓库，不确定）；推 `.github/workflows/**` 需要凭据带 workflow 权限 | 用户在 GitHub 设置里确认；Claude 不经手凭据 |
 | H33 | Docker Hub 匿名拉取限流（infra 镜像、promtool / Vector / Loki 镜像） | 全部钉 digest；遇 `toomanyrequests` 先重跑，频繁出现再考虑镜像代理 |
 | H34 | `release.yml` / `release-push.yml` 只能用户触发 | 交付说明给出要点的按钮；Claude 用匿名 REST 读结论 |
-| H35 | scene `maxSurge: 100%` 滚动时 zone 的 scene 资源翻倍 | 资源紧的集群把 maxSurge 改为 1 |
+| H35 | scene `maxSurge: 100%` 滚动时 zone 的 scene 资源翻倍 | **已改，见修订对照 R11。**原稿：资源紧的集群把 maxSurge 改为 1 |
 | H36 | 5.4 的 X16 之前，全局一个 login 会把非 zone 1 建的角色记成 zone 1 | 多 zone K8s 部署以 X16 为前置；CI 双 zone 用例等它 |
-| H37 | battle-roll 每台最多等一整局（300 s）加余量 | 维护窗口里批量做；`--force` 才作废在打的局 |
+| H37 | battle-roll 每台最多等一整局（300 s）加余量 | **已改，见修订对照 R12。**原稿：维护窗口里批量做；`--force` 才作废在打的局 |
 | H38 | 区服目录行可被直接删除（`DELETE /admin/zones/{id}`，`ZoneAdminController.java:114` 不检查区内数据，`data-tools-spec.md:961` 已记） | `game-ops` 关区只置 MAINTENANCE / CLOSED，从不调 DELETE；手册写明不要手工删 |
 | H39 | K8s Service 链接变量污染 `GAME_` / `KAFKA_` 前缀（§0.6 #22），只在 K8s 上出现，本机与 compose 都发现不了 | 全部 Pod `enableServiceLinks: false`；preflight 检查渲染结果；CI `printenv` 断言；Service 命名纪律（§7.1） |
 | H40 | `job` 与 `application` 不一致时所有按 `job` 写的告警静默失效 | A12 + CI 守卫（C9） |
@@ -1310,29 +1363,29 @@ gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
 | K1 | 编排工具 | 5.5k 行 PowerShell 生成器，替换占位后 apply | Helm（三 chart + library）+ `game-ops` 模块 | §6 选型；工具用 Java 写（AGENTS §1）；声明式与命令式分开；配置入库天然「粘滞」 | 否 |
 | K2 | 按 zone 的范围 | zone 内 9 类工作负载 | 只有 gate、scene | login / gateway / scene-manager 等不分 zone（X16）；基线每 zone 一份 gateway 只是重复了全局状态（B13） | 否 |
 | K3 | namespace | 每 zone 一个；关区 = 删 namespace | 一个环境一个应用 namespace，每 zone 一个 release | Secret 只存一份；开关 zone 不碰别的；按 zone 回滚 | 否 |
-| K4 | 发现 | etcd | K8s Service DNS + Dubbo 直连；不部署 Nacos | §5.3 | 否 |
-| K5 | infra | 集群内 7 类组件，用于真实部署 | 3 个 StatefulSet，只 dev / CI / 演示；生产托管 | 数据安全、PITR | 否 |
+| K4 | 发现 | etcd | **已改，见修订对照 R22。**原稿：K8s Service DNS + Dubbo 直连；不部署 Nacos | §5.3 | 否 |
+| K5 | infra | 集群内 7 类组件，用于真实部署 | **已改，见修订对照 R29。**原稿：3 个 StatefulSet，只 dev / CI / 演示；生产托管 | 数据安全、PITR | 否 |
 | K6 | 不建库 | 开区按 zone 建 `zone_<id>_db` | 单库 `game`，行按 zone_id 区分 | 存储方案不同（AGENTS §3） | 否 |
-| K7 | scene | 可拆两池、Deployment / Fleet、无 PDB、无 resources、缺省滚动 | 单池 Deployment；先起全部新实例；PDB 1；宽限期按公式 | 5.3 不分池；5.5 疏散保证滚动不丢人（修 B19） | **是（行为）**：发版时玩家经历疏散换节点而不是掉线，口径同 5.5 已登记；契约不变 |
+| K7 | scene | 可拆两池、Deployment / Fleet、无 PDB、无 resources、缺省滚动 | **已改，见修订对照 R11。**原稿：单池 Deployment；先起全部新实例；PDB 1；宽限期按公式 | 5.3 不分池；5.5 疏散保证滚动不丢人（修 B19） | **是（行为）**：发版时玩家经历疏散换节点而不是掉线，口径同 5.5 已登记；契约不变 |
 | K8 | gate / battle 入口 | podip / external；地址由 shell 或 SDK 给 | 四种模式，Java 按序号算端口与主机 | 无 shell 包装；保住 PID 1；可单测 | **是（只是取值）**：assign-gate 的 `gate_ip / gate_port`、124 重定向、battle 票据地址；形状不变 |
 | K9 | readiness 与 Service | C++ tcp readiness；每序号 Service 按 readiness 摘 endpoint | 每序号 Service `publishNotReadyAddresses: true`；gate / battle readiness 不叠加排空 / 准入 | §1.6.3：保证排空与关准入期间持票重连可达 | 否（防止回退成可见故障） |
 | K10 | Agones | scene / battle 可选 Fleet | 不引入 | §5.1 | 否 |
 | K11 | 分发 | 仓库外制品根 + 离线 tar + fetch / import / retention | GHCR（用户触发推送）+ 短期 Actions 制品；按 digest 部署 | 没有离线目标机；GHCR 不支持不可变 tag，只能按 digest | 否 |
 | K12 | 发布号注入 | 依赖插件写入顺序覆盖 `build.version`；Go 用 ldflags | Maven 版本不动，加 `build.release`（缺省 `unreleased`） | 不依赖插件实现细节（`java/gateway_node/pom.xml:155-160`） | 否 |
-| K13 | 发布流水线 | 只跑 pwsh 契约测试，不推、不跑 preflight | 要求同提交 CI / Integration 已绿 + 对发布镜像整栈冒烟；推送拆到单独 workflow，只它拿 `packages: write`；推送后在同一流程记 digest | 修 G6、G7；最小权限 | 否 |
-| K14 | manifest | 表摘要只算 json | 多出契约 commit、表 manifest 摘要、战斗指纹、迁移头、chart 版本 | 双版本追溯；回滚判断 | 否 |
+| K13 | 发布流水线 | 只跑 pwsh 契约测试，不推、不跑 preflight | **已改，见修订对照 R18。**原稿：要求同提交 CI / Integration 已绿 + 对发布镜像整栈冒烟；推送拆到单独 workflow，只它拿 `packages: write`；推送后在同一流程记 digest | 修 G6、G7；最小权限 | 否 |
+| K14 | manifest | 表摘要只算 json | **已改，见修订对照 R18。**原稿：多出契约 commit、表 manifest 摘要、战斗指纹、迁移头、chart 版本 | 双版本追溯；回滚判断 | 否 |
 | K15 | 门禁 | 扫仓库 yaml；「5 处一致」；退出码 2 未实现 | 进程启动自检 + 部署前检查 Secret / values / 制品；改查「两两不同」；退出码 2 显式实现 | 修 G1–G5；Java 秘密只从环境变量进（AGENTS §3）；拒启比发布前跑脚本可靠 | 否 |
-| K16 | 日志 | C++ 文件 + Alloy sidecar；K8s 上 Go / Java 无采集；一律 7 天；pod 是标签 | stdout JSON + Vector；审计流 30 天；pod 进行内 | Alloy 不到 2 万 star；兜底日志是回灌来源；pod 作标签每次滚动都造新流 | 否 |
-| K17 | 告警 | PrometheusRule CR、Go 指标名、进程打 `zone_id`、CI 不测、仓库不部署 Prometheus | 纯规则文件 + promtool + 目录守卫；zone 来自抓取目标标签；job == application 守卫；不做日志告警；compose 里部署 Prometheus 并在 CI 求值 | 可测试；不依赖 operator；守住基数约束 | 否 |
-| K18 | 开区 | 不登记区服目录、不建库 | 先维护 → 就绪 → 冒烟 → 开放或预告；gateway 不再自动播种 | 修 B8 | **是（行为）**：新区先以维护 / 预告出现在区服列表（503 `zone_maintenance` / `zone_not_open`，码同基线），就绪后才开放；契约不变 |
-| K19 | 关区 | 直接删 namespace（断线） | 先维护 → 可选公告等待 → 停 gate（断线）→ 卸载 → SREM → 留 MAINTENANCE（或 `--final closed`） | 修 B8 | **是（时序）**：先拦新登录再断线；之后 assign-gate 回 503 `zone_maintenance` / `zone_closed`，码同基线 |
-| K20 | battle 滚动 | Agones drain 标签：先关新房、打完再回收 | 运维排空接口 + battle-roll | 没有 Agones；不做就会作废在打的局 | 否（在打的局照常结算） |
+| K16 | 日志 | C++ 文件 + Alloy sidecar；K8s 上 Go / Java 无采集；一律 7 天；pod 是标签 | **已改，见修订对照 R4。**原稿：stdout JSON + Vector；审计流 30 天；pod 进行内 | Alloy 不到 2 万 star；兜底日志是回灌来源；pod 作标签每次滚动都造新流 | 否 |
+| K17 | 告警 | PrometheusRule CR、Go 指标名、进程打 `zone_id`、CI 不测、仓库不部署 Prometheus | **已改，见修订对照 R7、R8。**原稿：纯规则文件 + promtool + 目录守卫；zone 来自抓取目标标签；job == application 守卫；不做日志告警；compose 里部署 Prometheus 并在 CI 求值 | 可测试；不依赖 operator；守住基数约束 | 否 |
+| K18 | 开区 | 不登记区服目录、不建库 | **已改，见修订对照 R15、R17。**原稿：先维护 → 就绪 → 冒烟 → 开放或预告；gateway 不再自动播种 | 修 B8 | **是（行为）**：新区先以维护 / 预告出现在区服列表（503 `zone_maintenance` / `zone_not_open`，码同基线），就绪后才开放；契约不变 |
+| K19 | 关区 | 直接删 namespace（断线） | **已改，见修订对照 R15。**原稿：先维护 → 可选公告等待 → 停 gate（断线）→ 卸载 → SREM → 留 MAINTENANCE（或 `--final closed`） | 修 B8 | **是（时序）**：先拦新登录再断线；之后 assign-gate 回 503 `zone_maintenance` / `zone_closed`，码同基线 |
+| K20 | battle 滚动 | Agones drain 标签：先关新房、打完再回收 | **已改，见修订对照 R12。**原稿：运维排空接口 + battle-roll | 没有 Agones；不做就会作废在打的局 | 否（在打的局照常结算） |
 | K21 | 观测台安全 | 匿名即 Admin、admin/admin、发布到 0.0.0.0、看板 UI 可改 | 不开匿名、口令走 `:?`、只发布到 127.0.0.1、以文件为准 | AGENTS §3 | 否 |
 | K22 | 秘密 | 大多数在 ConfigMap 明文；账号口令与注入值不同源 | 全部在 Secret，按进程最小授权；infra 账号口令与应用侧同源 | 修 B1–B4 | 否 |
 | K23 | 配置 | ConfigMap 遮蔽镜像配置 | 只用 env 覆盖占位符 | 少一整类漂移 | 否 |
 | K24 | 资源与安全 | C++ BestEffort；没有 NetworkPolicy；Service 链接变量缺省开启 | memory request = limit 必写；CPU request + ActiveProcessorCount；NetworkPolicy；`enableServiceLinks: false`；只读根 | 修 B6、B14；H39 | 否 |
 | K25 | 探针 | C++ 只有 tcp readiness、无 liveness；startup 300 s | actuator 分组 + 领域 readiness + 租约 / 逻辑线程 liveness；startup 180 s | Java 看得到内部状态；Java 新实例不等旧租约 | 否 |
-| K26 | 验证 | 离线渲染为主；kind 上部分实跑 | k3s 真部署两个 zone + robot + 运维演练，CI 每日 | 本机无 Docker，CI 是唯一执行者 | 否 |
+| K26 | 验证 | 离线渲染为主；kind 上部分实跑 | **已改，见修订对照 R21。**原稿：k3s 真部署两个 zone + robot + 运维演练，CI 每日 | 本机无 Docker，CI 是唯一执行者 | 否 |
 | K27 | 数据回档 | `FLUSHDB` zone 的 Redis | 不做 `FLUSHDB`；按区清理归 7.2b / 7.3 的工具，排除 `game:node-id-epoch:*` | Java 各 zone 共用一个 Redis 键空间 | 否 |
 
 ---
@@ -1343,61 +1396,61 @@ gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
 |---|---|---|---|
 | Q1 | Java 版上不上 K8s / Agones | **上 K8s，不上 Agones** | 双版本纪律；基线有这条路径；compose 整栈留作单机演示 |
 | Q2 | Helm、Kustomize，还是纯 YAML + Java 生成器 | **Helm** | 30.3K、同类最高；渲染、schema 校验、release 历史、回滚现成 |
-| Q3 | CI 用什么集群 | **k3s**（钉版本） | 34.1K 同类最高；自带 NetworkPolicy、Traefik、ServiceLB、local-path |
-| Q4 | K8s 里的注册中心 | **Service DNS + Dubbo 直连，不部署 Nacos** | §5.3；scene 本来只支持直连 |
-| Q5 | infra 是否随 chart | **game-infra 只给 dev / CI / 演示；生产外接托管** | 托管 MySQL / Redis / Kafka 是生产常态，地址都是环境变量 |
+| Q3 | CI 用什么集群 | **已改，见修订对照 R21，用 kind。**原稿：**k3s**（钉版本） | 34.1K 同类最高；自带 NetworkPolicy、Traefik、ServiceLB、local-path |
+| Q4 | K8s 里的注册中心 | **已改，见修订对照 R22。**原稿：**Service DNS + Dubbo 直连，不部署 Nacos** | §5.3；scene 本来只支持直连 |
+| Q5 | infra 是否随 chart | **已改，见修订对照 R29，外接的是 TiDB。**原稿：**game-infra 只给 dev / CI / 演示；生产外接托管** | 托管 MySQL / Redis / Kafka 是生产常态，地址都是环境变量 |
 | Q6 | 一个 chart 还是多个 | **三个 + 一个 library** | 生命周期与 namespace 不同；zone 要能独立装卸 |
 | Q7 | namespace 怎么分 | **一个环境一个应用 namespace + 一个 infra namespace；每 zone 一个 release** | §5.2 |
-| Q8 | gate / battle 对外形态 | **StatefulSet + 每序号 Service（`publishNotReadyAddresses: true`），四种暴露模式；CI 用 hostIP（zone 1）与 podIP（zone 2）各跑一遍，publicHost / loadBalancer 只做渲染测试** | 令牌绑 gate；与基线 external 同形；保留源 IP |
+| Q8 | gate / battle 对外形态 | **已改，见修订对照 R28，CI 只跑 podIP。**原稿：**StatefulSet + 每序号 Service（`publishNotReadyAddresses: true`），四种暴露模式；CI 用 hostIP（zone 1）与 podIP（zone 2）各跑一遍，publicHost / loadBalancer 只做渲染测试** | 令牌绑 gate；与基线 external 同形；保留源 IP |
 | Q9 | gate / battle 的 readiness 语义 | **不叠加排空 / 准入；只表示「已开始服务、未开始停机」；readiness 只控制滚动节奏与 PDB** | §1.6.3：否则排空与关准入期间持票重连被挡在门外（更正上一版） |
-| Q10 | 通告地址怎么算 | **Java 进程从 `GAME_POD_NAME` 序号 + 模板计算，配置键沿用现有 advertise 系列**（J1 / J2） | 可单测；算错就拒启；保住 PID 1 |
-| Q11 | scene 用 Deployment 还是 StatefulSet；滚动怎么配 | **Deployment，`maxSurge: 100%`、`maxUnavailable: 0`**（资源紧可改 1） | 身份来自 Redis 租约，与序号无关；scene 没有对外入口；100% surge 让每个玩家至多迁一次 |
-| Q12 | gate 的 PDB 用 0 还是 1 | **缺省 0，values 可改 1** | 驱逐会不经排空断掉一整台 gate；代价是挡 drain / autoscaler（H4），同基线 D87 |
-| Q13 | 跨 zone 的 nodePort 冲突 | **`zones/zone-<id>.yaml` 显式写 `portBase`，CLI 校验不重叠，再 `--dry-run=server` 预演** | 照搬基线 `:2507-2533` |
+| Q10 | 通告地址怎么算 | **已改，见修订对照 §5.14 J1、J2。**原稿：**Java 进程从 `GAME_POD_NAME` 序号 + 模板计算，配置键沿用现有 advertise 系列**（J1 / J2） | 可单测；算错就拒启；保住 PID 1 |
+| Q11 | scene 用 Deployment 还是 StatefulSet；滚动怎么配 | **已改，见修订对照 R11。**原稿：**Deployment，`maxSurge: 100%`、`maxUnavailable: 0`**（资源紧可改 1） | 身份来自 Redis 租约，与序号无关；scene 没有对外入口；100% surge 让每个玩家至多迁一次 |
+| Q12 | gate 的 PDB 用 0 还是 1 | **已改，见修订对照 R25，gate 固定 0。**原稿：**缺省 0，values 可改 1** | 驱逐会不经排空断掉一整台 gate；代价是挡 drain / autoscaler（H4），同基线 D87 |
+| Q13 | 跨 zone 的 nodePort 冲突 | **已改，见 §5.5，键名是 `nodePortBase`。**原稿：**`zones/zone-<id>.yaml` 显式写 `portBase`，CLI 校验不重叠，再 `--dry-run=server` 预演** | 照搬基线 `:2507-2533` |
 | Q14 | scene / battle 的 liveness 加不加逻辑线程卡死判据 | **加，30 s 阈值，约 60 s 后重启** | 基线 C++ 因 tcp 看不出卡死而不加（`:1610`）；Java 看得到逻辑线程 |
-| Q15 | 节点号 / 发号租约永久丢失时 liveness 是否 DOWN | **是**（gate、battle（房间归零后）、login、team、guild、trade、scene-manager、data、match） | 代码注释写明「需要重启」；Redis 长时间不可用时的 CrashLoop 是可接受代价（H21） |
+| Q15 | 节点号 / 发号租约永久丢失时 liveness 是否 DOWN | **已改，见修订对照 R24。**原稿：**是**（gate、battle（房间归零后）、login、team、guild、trade、scene-manager、data、match） | 代码注释写明「需要重启」；Redis 长时间不可用时的 CrashLoop 是可接受代价（H21） |
 | Q16 | startupProbe 预算 | **180 s（5 s × 36）**，不照搬 300 s | Java 新实例占新号、不等旧租约（§0.6 #21）；只覆盖冷启动 |
-| Q17 | 要不要 battle 运维排空（6.2 Q15） | **要**（J6），且不改 readiness | 否则每次发版都作废在打的局，客户端可见 |
+| Q17 | 要不要 battle 运维排空（6.2 Q15） | **已改，见修订对照 R12。**原稿：**要**（J6），且不改 readiness | 否则每次发版都作废在打的局，客户端可见 |
 | Q18 | 单节点房间上限 `game.battle.max-rooms`（6.2 Q7 留给 7.6，`battle-node-spec.md:1516`） | **7.6 不加**，7.4 压测后再定 | 连接上限已兜住负载；没有数据定值 |
-| Q19 | 上不上 HPA | **7.6 不上** | gate / scene / battle 缩容必须先排空 / 疏散，HPA 绕过这一步；全局服务没有压测数据（YAGNI） |
-| Q20 | 上不上 NetworkPolicy | **上** | 修 B14；同 part-of 粗放行的维护成本低 |
-| Q21 | MySQL 账号 | **`game_app`（部署命名空间非缺省时为 `<部署命名空间>_app`，部署命名空间最长 28 个字符、启动时校验，账号名因此不超过 MySQL 的 32 字符上限；§7.5 权限）；prod 下用 root 拒启（两层）；infra initdb 用同一个 Secret 值建账号** | 7.1 §6.2 交来；最小权限；同源修 B3 |
+| Q19 | 上不上 HPA | **已改，见修订对照 R23，无会话的服务上了。**原稿：**7.6 不上** | gate / scene / battle 缩容必须先排空 / 疏散，HPA 绕过这一步；全局服务没有压测数据（YAGNI） |
+| Q20 | 上不上 NetworkPolicy | **已改，见修订对照 R26，逐个端口放行。**原稿：**上** | 修 B14；同 part-of 粗放行的维护成本低 |
+| Q21 | MySQL 账号 | **已改，见修订对照 R2。**原稿：**`game_app`（部署命名空间非缺省时为 `<部署命名空间>_app`，部署命名空间最长 28 个字符、启动时校验，账号名因此不超过 MySQL 的 32 字符上限；§7.5 权限）；prod 下用 root 拒启（两层）；infra initdb 用同一个 Secret 值建账号** | 7.1 §6.2 交来；最小权限；同源修 B3 |
 | Q22 | 备份 CronJob | **不移植** | infra 只给 dev / CI；生产托管 PITR；基线自己有 B9 |
 | Q23 | PriorityClass | **chart 留值、缺省空**；手册建议给 gate / scene / battle 配高优先级 | 集群级对象，托管集群常受限 |
 | Q24 | 资源怎么配 | **memory request = limit；CPU 只写 request + ActiveProcessorCount；初值见 §5.4，7.4 压测后改** | CPU limit 的 CFS 节流造成 scene 帧尾延迟；不写 memory limit 堆按节点算 |
-| Q25 | 哪些全局进程能多副本（K8s 稿 Q7） | **生产起点：gateway、login、scene-manager、社交五服、match 各 2；data 1（Recreate）；battle 2；CI 主 job 全 1，另有「2 副本」job 跑冷启动与社交 robot**；暴露问题的服务临时降 1 并登记 | §0.6 #15 已逐个核对定时任务的多副本设计；Triple 长连接下 ClusterIP 只起故障转移作用，不按请求均衡（H14） |
-| Q26 | 关区顺序、终态；是否清 `game:world:{z:Z}:*` 等键 | **维护 → 可选公告等待 → 先停 gate 再卸载 scene → 只 SREM `game:world:zones` → 缺省留 MAINTENANCE（`--final closed` 可选）；不清别的键、不调 DELETE** | 先 gate 后 scene 免得 scene 停机时还要疏散；MAINTENANCE 可逆，CLOSED 是产品决定；按区清键并入整区回档（`tools.md:434-444`），必须排除 `game:node-id-epoch:*` |
-| Q27 | 开区时区服目录怎么写 | **game-ops 经 game-data `/admin/zones` 写，显式带 `manualStatus=1`；K8s 上关掉 gateway 的 seed-zones**（J12） | seed-zones 只在 gateway 启动时补缺，并以 OPEN 插入；`manualStatus` 为 null 也按 OPEN |
+| Q25 | 哪些全局进程能多副本（K8s 稿 Q7） | **已改，见修订对照 R22、R23，全部能多副本，缺省都是 2。**原稿：**生产起点：gateway、login、scene-manager、社交五服、match 各 2；data 1（Recreate）；battle 2；CI 主 job 全 1，另有「2 副本」job 跑冷启动与社交 robot**；暴露问题的服务临时降 1 并登记 | §0.6 #15 已逐个核对定时任务的多副本设计；Triple 长连接下 ClusterIP 只起故障转移作用，不按请求均衡（H14） |
+| Q26 | 关区顺序、终态；是否清 `game:world:{z:Z}:*` 等键 | **已改，见修订对照 R15。**原稿：**维护 → 可选公告等待 → 先停 gate 再卸载 scene → 只 SREM `game:world:zones` → 缺省留 MAINTENANCE（`--final closed` 可选）；不清别的键、不调 DELETE** | 先 gate 后 scene 免得 scene 停机时还要疏散；MAINTENANCE 可逆，CLOSED 是产品决定；按区清键并入整区回档（`tools.md:434-444`），必须排除 `game:node-id-epoch:*` |
+| Q27 | 开区时区服目录怎么写 | **已改，见修订对照 R17。**原稿：**game-ops 经 game-data `/admin/zones` 写，显式带 `manualStatus=1`；K8s 上关掉 gateway 的 seed-zones**（J12） | seed-zones 只在 gateway 启动时补缺，并以 OPEN 插入；`manualStatus` 为 null 也按 OPEN |
 | Q28 | 发布 / 部署工具做成单文件还是模块（7.1 Q8、`tools.md:452`、盘点开放问题 6 `tools.md:597`） | **都进 `game-ops` 模块**；7.6 的子命令是普通 `main`，不起 Spring 上下文；7.3 / 7.4 的合服、巡检子命令以后在同一模块里按需起 Spring | 要 JUnit 覆盖规则与状态机；共用 `ProductionGate`；解析 YAML / JSON；以库依赖调 `ContractGate`；一个运维入口比三个好找 |
 | Q29 | 发布号要不要写进 Maven 版本 | **不写**，用 `build.release`（缺省 `unreleased`） | jar 不发布到 Maven 仓库；`versions:set` / flatten 不满足 §2；`${revision}` 让 install 出去的 pom 无法单独解析 |
 | Q30 | CHANGELOG 与首个版本 | **中文 Keep a Changelog；每段写需要的库迁移 `Mn`；7.6 完成后由用户打第一个版本 `v0.1.0`** | 基线同口径；回滚判断需要迁移头 |
 | Q31 | 推送放在哪 | **单独的 `release-push.yml`，用户看过制品后触发；远端已有同名 tag 就拒绝；平时不推快照** | 最小权限；与基线「人决定推送」一致；推的就是冒烟过的那批镜像 |
 | Q32 | 镜像路径与可见性 | **`ghcr.io/luyuan-java/<模块>`；建议公开**（仓库公开，镜像里没有秘密，表数据也是公开契约），由用户首推后在网页上确认 | 不需要 pull secret；私有时 chart 支持 `imagePullSecrets`（只需 `read:packages` 令牌，由用户在集群外建） |
-| Q33 | 离线包 | **不另做**：发布 run 的 `images.tar` 制品（保留 7 天）就是离线包；不做仓库外制品根与 fetch / import 脚本 | 没有隔离网络的目标机；YAGNI |
-| Q34 | 发布 workflow 里要不要重跑全部测试 | **不重跑单测，要求同提交 CI / Integration 已绿；用发布镜像重跑整栈冒烟** | 测源码的证据可复用，测镜像的证据不可复用 |
+| Q33 | 离线包 | **已改，见修订对照 R18，同一份制品，留 30 天。**原稿：**不另做**：发布 run 的 `images.tar` 制品（保留 7 天）就是离线包；不做仓库外制品根与 fetch / import 脚本 | 没有隔离网络的目标机；YAGNI |
+| Q34 | 发布 workflow 里要不要重跑全部测试 | **已改，见修订对照 R18。**原稿：**不重跑单测，要求同提交 CI / Integration 已绿；用发布镜像重跑整栈冒烟** | 测源码的证据可复用，测镜像的证据不可复用 |
 | Q35 | 签名 / SBOM / 扫描 / 多架构 | **推迟；只出 amd64**；以后先以「只报告」方式加 trivy（38.2K 满足 §2） | 基线也不装（`release.yml:12-17`）；不影响正确性 |
 | Q36 | prod 下秘密过短就拒启，算不算破坏性改动 | **算，而且要这样做**；dev / test 只 WARN | fail-closed；不配运行模式的部署本来就按 prod 跑（H27） |
-| Q37 | `ProductionGate` 缺省按 prod 生效：没设运行模式的集成测试会不会被拒启 | 测试统一设 `game.run-mode=test`；7.6a 先跑一遍全量 `./mvnw -B test` 摸清受影响面再提交 | 改动面一次看清 |
+| Q37 | `ProductionGate` 缺省按 prod 生效：没设运行模式的集成测试会不会被拒启 | **已改，见修订对照 R10，自检只在 `ServiceLauncher.run` 里做，起上下文的单测不受影响。**原稿：测试统一设 `game.run-mode=test`；7.6a 先跑一遍全量 `./mvnw -B test` 摸清受影响面再提交 | 改动面一次看清 |
 | Q38 | prod 要求 Kafka broker ≥3 | **prod FAIL、staging WARN**；单机演示用 staging 档 | 同基线，但不挡演示 |
-| Q39 | 日志采集器 | **Vector** | 22.7K 同类最高；读 stdout 不要 sidecar |
-| Q40 | 日志存储用 Loki（29.0K）还是 Elasticsearch（78.2K，严格按 §2 应选它） | **Loki，在 tech-stack 写偏离说明，需用户确认**。用户不同意时退一步：仓库不选存储，CI 里 Vector 写 file sink 做断言，回灌只读 JSONL | ES 堆至少 1–2 GB，而唯一的执行环境是已经跑着十几个 JVM 的 CI runner；按标签查询够用；值班查询与基线 LogQL 同构；Java 代码与存储解耦（回灌只读 JSONL） |
-| Q41 | 观测栈装在哪 | **不进游戏 chart**：仓库给规则、看板、Vector / Loki 配置和 CI 用的 compose；集群里用各自官方 chart | 生命周期与游戏服无关；多数集群已有观测栈 |
+| Q39 | 日志采集器 | **已改，见修订对照 R4，用 Alloy。**原稿：**Vector** | 22.7K 同类最高；读 stdout 不要 sidecar |
+| Q40 | 日志存储用 Loki（29.0K）还是 Elasticsearch（78.2K，严格按 §2 应选它） | **已改，见修订对照 R4，定为 Loki，与基线相同。**原稿：**Loki，在 tech-stack 写偏离说明，需用户确认**。用户不同意时退一步：仓库不选存储，CI 里 Vector 写 file sink 做断言，回灌只读 JSONL | ES 堆至少 1–2 GB，而唯一的执行环境是已经跑着十几个 JVM 的 CI runner；按标签查询够用；值班查询与基线 LogQL 同构；Java 代码与存储解耦（回灌只读 JSONL） |
+| Q41 | 观测栈装在哪 | **已改，见修订对照 R4、R9，仓库里是一份 kustomize 清单，Prometheus 与 Grafana 用官方 chart。**原稿：**不进游戏 chart**：仓库给规则、看板、Vector / Loki 配置和 CI 用的 compose；集群里用各自官方 chart | 生命周期与游戏服无关；多数集群已有观测栈 |
 | Q42 | 告警接收端 | **仓库只交付规则与路由约定，不部署也不依赖接收端；环境里建议用 Alertmanager** | alertmanager 8.6K 不满足 §2（视为 Prometheus 项目的配套组件，同组织、无 ≥2 万的替代）；CI 用 `ALERTS` 验证就够 |
 | Q43 | 日志缺省格式与保留 | **容器里 JSON（镜像 ENV），本机文本；`game.audit.*` 流 30 天，其余 7 天** | 采集要 JSON，开发要可读；与审计 topic 保留期对齐 |
-| Q44 | K8s 上审计兜底怎么回灌 | **J10：解析器认 JSON 行；从 Loki 按固定时间窗导出 JSONL，按内容去重** | 容器日志会轮转，Loki 是唯一持久副本；按文件去重防不住重复导出 |
+| Q44 | K8s 上审计兜底怎么回灌 | **已改，见修订对照 R6。**原稿：**J10：解析器认 JSON 行；从 Loki 按固定时间窗导出 JSONL，按内容去重** | 容器日志会轮转，Loki 是唯一持久副本；按文件去重防不住重复导出 |
 | Q45 | 规则按 `job` 还是按 `application` 聚合 | **按 `job`，加 job == application 守卫（A12 + CI）** | `up` 只有 `job`；只用一种写法，读规则的人不困惑 |
 | Q46 | zone 维度从哪来 | **抓取目标标签**；architecture §11 补一句「进程不打 zone，部署层的目标标签可以」 | 守住基数约束 |
 | Q47 | scene-manager 要不要按 zone 打标签 | **不加** | 守住项目已有决定；要改先改架构文档 |
 | Q48 | 没有基线数据的阈值 | **语义对得上的沿用基线数值（1800、0.05/s、0.01/s、0.5、10×），标「未校准」，7.4 压测后回填** | 基线自己也没校准过 |
-| Q49 | 新指标的告警由谁加；AGENTS 要不要写 | **引入指标的那一批同批加规则与 promtool 用例；连同「新进程模块同时登记 chart / NetworkPolicy」「K8s Pod 一律 `enableServiceLinks: false`」「K8s 与观测结论以 CI 为准」「CHANGELOG [Unreleased]」写进 AGENTS §4，交用户过目** | 防「指标有了、告警没有」；H39 只在 K8s 上出现 |
-| Q50 | 要不要时钟偏差指标 | **要**（J9）；不引入 node_exporter | 租约依赖墙钟，这是最便宜的守卫 |
-| Q51 | 生产保留期（`data-ops-spec.md:1101`） | **流水 180 天、LOGIN / LOGOUT / PERIODIC 快照 90 天、GM / 安全快照永久，写进 `values/prod.example.yaml`；prod 为 0 时 preflight WARN** | 采纳 7.2 的建议值；0 只是容量问题 |
+| Q49 | 新指标的告警由谁加；AGENTS 要不要写 | **已改，见修订对照 R8。**原稿：**引入指标的那一批同批加规则与 promtool 用例；连同「新进程模块同时登记 chart / NetworkPolicy」「K8s Pod 一律 `enableServiceLinks: false`」「K8s 与观测结论以 CI 为准」「CHANGELOG [Unreleased]」写进 AGENTS §4，交用户过目** | 防「指标有了、告警没有」；H39 只在 K8s 上出现 |
+| Q50 | 要不要时钟偏差指标 | **已改，见修订对照 §5.14 J9。**原稿：**要**（J9）；不引入 node_exporter | 租约依赖墙钟，这是最便宜的守卫 |
+| Q51 | 生产保留期（`data-ops-spec.md:1101`） | **已改，见 §7.6，快照 14 天，都是代码缺省。**原稿：**流水 180 天、LOGIN / LOGOUT / PERIODIC 快照 90 天、GM / 安全快照永久，写进 `values/prod.example.yaml`；prod 为 0 时 preflight WARN** | 采纳 7.2 的建议值；0 只是容量问题 |
 | Q52 | PARITY 版本基线怎么写 | **首个发布起按 `vX.Y.Z ↔ mmorpg commit` 登记** | 现在每行都是 0.1.0-SNAPSHOT，区分不开 |
 | Q53 | K8s 上要不要支持挂卷换表（7.1 §3.7） | **不支持**；换表 = 出新镜像 | 「镜像 = 代码 + 同一提交的表」才能追溯 |
 | Q54 | 多个环境能不能共享一个 Redis | ~~**不能**；一个环境一套 Redis / MySQL / Kafka~~ **（2026-10-12 补记，取代原裁决）dev / CI / 演示可共享（各环境取不同的部署命名空间）；生产缺省各一套，共享前先落地 Redis username 与 Kafka SASL ACL**（§5.2 补记） | 原理由「租约与代次键里没有环境段（`tools.md:416`）」已成历史：部署命名空间（architecture.md §6.2）让 Redis 键、Kafka topic / 消费组、MySQL 库名都按环境分开。共享只是名字隔离、不是安全边界（没有按租户的 Redis 用户与 Kafka ACL，ID 只在部署命名空间内唯一），所以生产仍缺省物理隔离 |
-| Q55 | k8s CI 的频率 | **静态检查每次 push；k3s 端到端每日 + `deploy/helm/**` / `deploy/observability/**` / `game-ops/**` 变动时 + 手动** | 端到端约 30–40 分钟 |
-| Q56 | 发布说明的契约差异（7.5 CQ13 设想由 `tools/Release.java` 复用 `ContractGate`） | **由 `game-ops release manifest` 以库依赖调用 `ContractGate`**，比「上一个发布 tag → 当前」 | 工具形态已改为模块（Q28）；一份实现 |
-| Q57 | 集群内压测、robot 镜像、压测编排（7.4 Q35 / Q36 交来） | **7.6 不做**：robot 在 runner 宿主上跑（经 Ingress 与 NodePort 已覆盖真实入口）；chart 留一个可选的集群内 robot Job 入口，缺省关；压测编排等 7.4 的 `summary.json` 落地后另起 | 7.1 Q6 / D18 同口径；YAGNI |
+| Q55 | k8s CI 的频率 | **已改，见修订对照 R28。**原稿：**静态检查每次 push；k3s 端到端每日 + `deploy/helm/**` / `deploy/observability/**` / `game-ops/**` 变动时 + 手动** | 端到端约 30–40 分钟 |
+| Q56 | 发布说明的契约差异（7.5 CQ13 设想由 `tools/Release.java` 复用 `ContractGate`） | **已改，见修订对照 R18。**原稿：**由 `game-ops release manifest` 以库依赖调用 `ContractGate`**，比「上一个发布 tag → 当前」 | 工具形态已改为模块（Q28）；一份实现 |
+| Q57 | 集群内压测、robot 镜像、压测编排（7.4 Q35 / Q36 交来） | **已改，见修订对照 R28，机器人在集群里跑。**原稿：**7.6 不做**：robot 在 runner 宿主上跑（经 Ingress 与 NodePort 已覆盖真实入口）；chart 留一个可选的集群内 robot Job 入口，缺省关；压测编排等 7.4 的 `summary.json` 落地后另起 | 7.1 Q6 / D18 同口径；YAGNI |
 | Q58 | 巡检要不要只读从库 / 只读账号（7.4 Q7） | **7.6 只在 `prod.example.yaml` 留 `game.data.consistency.datasource` 的位置与 `game_ro` 说明，不默认启用** | 从库与否由环境决定 |
 | Q59 | 基线的 B3 / B4 / B5 / G1 | **写成 mmorpg 待修项（建议同批修）；不阻塞 Java，Java 的 preflight 与 `ProductionGate` 把对应规则内建（口令同源、逐进程核对 Redis 口令、zones 文件解析器认行尾注释、门禁检查真实注入值）** | 这四个都会让基线 staging / prod 部署失败或被迫跳过门禁 |
 | Q60 | 本机要不要装 helm / promtool | **不装**，全部交给 CI；需要加快迭代时再请用户批准下载 | 下载需用户批准 |
@@ -1405,6 +1458,12 @@ gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
 ---
 
 ## 11 验证计划
+
+> **2026-12-25：现在这样验证**，下面的 §11.2–§11.5 是当时的计划，保留作参考（与修订对照冲突的以对照表为准）。
+> 1. 单测：`game-ops`、`game-common`、`game-discovery`、`game-data`、`game-scene-manager`、`game-gateway`、`game-robot` 等改过的模块；`game-ops` 用 `FakeCluster` 覆盖每个流程的正常、中断重跑与拒绝路径。
+> 2. 每次推送：`k8s.yml` 的静态任务（chart 守卫、渲染、生产样例过 `deploy preflight --rendered`）、`observability.yml`（采集配置、规则与看板表达式的语法）。
+> 3. 手动触发：`k8s.yml` 的 cluster 任务在一次性 kind 集群里用生产同一套命令装起来，跑机器人，再逐台替换、关区重开；`release.yml` 出一个 `v0.1.0-rc.1`，看制品与整栈冒烟。
+> 4. 没有覆盖的：告警规则的行为（表达式对了但阈值不合适）、真实对象存储上的 Loki 与 Tempo、负载均衡下的客户端地址。第一次上正式环境时逐项看。
 
 ### 11.1 已经做过的取证
 
@@ -1452,7 +1511,7 @@ gate 与 battle 都由 values 的 `exposure.mode` 决定通告地址：
 | C6 | 同上 / GM 与运维通道 | 同上 | 经 `kubectl port-forward` 调 gate 的 `GET /gm/identity` 回 200（转发进来的是回环来源）；从另一个 Pod 直接调回 403 |
 | C7 | 同上 / 反例 | 同上 | 删掉 Secret 里一个必需键后部署：对应 Pod `CreateContainerConfigError`，且 `game-ops` 在此之前就拒绝；两个 zone 的 portBase 重叠：preflight 在写之前拒绝 |
 | C8 | `k8s.yml` / `k8s-2replica`（新） | 每日、手动 | 空库冷启动：全局服务除 data 外全部 2 副本、zone 1（gate 1、scene 1），全部 Ready（H9）；robot 第一期 + friend / chat / team / guild / trade（B11 的反例：帮会、组队必须可用） |
-| C9 | `integration.yml` / stack + 观测（扩展） | 同 7.1 | stack 叠加 `observability.yaml`。robot 第一期跑完后：Prometheus `/api/v1/targets` 全部 up、`/api/v1/rules` 全部 `health=ok`；`group by (job, application)(process_start_time_seconds)` 每一对 `job == application`（A12 不响）；规则与看板引用的每个指标至少有一条序列（按需注册的白名单除外）；`game_gateway_assign_gate_total{code="0"}`、`game_gate_handshakes_total{result="ok"}`、`game_scene_audit_records_total{result="acked"}`、`game_data_kafka_records_total{outcome="inserted"}` 都 > 0；`ALERTS{alertstate="firing"}` 为空。**故障注入**：`stop game-chat` → 60 s 内 `up{job="game-chat"}==0` 且 A2 pending；`stop game-scene` 后 3 分钟内 A25 firing；停 Kafka 制造一条兜底审计 → Loki 里出现 `{stream_class="audit"}` 行，`game-ops obs export-fallback` 导出、`AuditFallbackReplay --format jsonl` 回灌后 `transaction_log` 有这一行，再回灌一次不重复。Loki：`{service="game-gate"}` 有数据且 `\| json` 能解析，`/labels` 是白名单子集；Grafana：6 个看板、2 个数据源 |
+| C9 | `integration.yml` / stack + 观测（扩展） | 同 7.1 | stack 叠加 `observability.yaml`。robot 第一期跑完后：Prometheus `/api/v1/targets` 全部 up、`/api/v1/rules` 全部 `health=ok`；`group by (job, application)(process_start_time_seconds)` 每一对 `job == application`（A12 不响）；规则与看板引用的每个指标至少有一条序列（按需注册的白名单除外）；`game_gateway_assign_gate_total{code="0"}`、`game_gate_handshakes_total{result="ok"}`、`game_data_kafka_records_total{outcome="inserted"}` 都 > 0；`ALERTS{alertstate="firing"}` 为空。**故障注入**：`stop game-chat` → 60 s 内 `up{job="game-chat"}==0` 且 A2 pending；`stop game-scene` 后 3 分钟内 A25 firing；停 Kafka → 流水留在发件箱、恢复后自动追平（2026-12-25 起，不再因此写兜底日志）；手写一条兜底行 → Loki 里出现 `{stream_class="audit"}` 行，`game-ops obs export-fallback` 导出、`AuditFallbackReplay --format jsonl` 回灌后 `transaction_log` 有这一行，再回灌一次不重复。Loki：`{service="game-gate"}` 有数据且 `\| json` 能解析，`/labels` 是白名单子集；Grafana：6 个看板、2 个数据源 |
 | C10 | `release.yml` 试跑（用户触发，`v0.1.0-rc.1`） | 手动 | `release check` 通过；镜像断言与整栈冒烟通过；制品有 manifest、notes、sha256sums、chart 包、images.tar；本机对下载的 manifest 与 sha256sums 跑 `game-ops release verify` 退出 0。**反例**：CHANGELOG 没有对应段 → 第 2 步就失败 |
 | C11 | `release-push.yml` 试跑（用户触发） | 手动 | load 后镜像 ID 都等于 manifest；digest 文件覆盖全部镜像且与 `imagetools inspect` 一致；`deploy preflight --profile prod --release-manifest --digests` 的 H 节通过；**同一版本再推一次必须被拒** |
 

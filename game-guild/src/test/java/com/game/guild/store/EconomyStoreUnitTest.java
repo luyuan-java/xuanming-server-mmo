@@ -88,12 +88,12 @@ class EconomyStoreUnitTest {
 
     private static DonationReserve goodDonation() {
         return new DonationReserve(1, 2, 3, 1, 1, 10, 1000, 5, 20_260_921, NOW + 600_000, NOW + 10_000, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
     }
 
     private static ShopReserve goodShop() {
         return new ShopReserve(1, 2, 3, 101, 1, 1, 30, 5, 20_260_921, NOW + 10_000, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
     }
 
     /** 编程错误（0 值 id / 空 payload / 0 上限 / 0 截止）在碰库之前失败（TestReserveRejectsMalformedInputBeforeTouchingStorage）。 */
@@ -103,28 +103,28 @@ class EconomyStoreUnitTest {
         Map<String, UnaryOperator<DonationReserve>> donationBreakers = Map.of(
                 "op_id 为 0", in -> new DonationReserve(0, in.playerId(), in.guildId(), in.donateId(), in.minGuildLevel(),
                         in.contributionGain(), in.fundsGain(), in.dailyLimit(), in.periodKey(), in.deadlineMs(),
-                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload(), null),
+                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload()),
                 "lease token 为 0", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), in.dailyLimit(), in.periodKey(),
-                        in.deadlineMs(), in.leaseUntilMs(), 0, in.nowMs(), in.payload(), null),
+                        in.deadlineMs(), in.leaseUntilMs(), 0, in.nowMs(), in.payload()),
                 "payload 为空", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), in.dailyLimit(), in.periodKey(),
-                        in.deadlineMs(), in.leaseUntilMs(), in.leaseToken(), in.nowMs(), ByteString.EMPTY, null),
+                        in.deadlineMs(), in.leaseUntilMs(), in.leaseToken(), in.nowMs(), ByteString.EMPTY),
                 "每日上限为 0", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), 0, in.periodKey(), in.deadlineMs(),
-                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload(), null),
+                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload()),
                 "截止为 0 即永不中止", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), in.dailyLimit(), in.periodKey(), 0,
-                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload(), null),
+                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload()),
                 "租约不晚于 now", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), in.dailyLimit(), in.periodKey(),
-                        in.deadlineMs(), in.nowMs(), in.leaseToken(), in.nowMs(), in.payload(), null),
+                        in.deadlineMs(), in.nowMs(), in.leaseToken(), in.nowMs(), in.payload()),
                 "周期键为 0", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), in.dailyLimit(), 0, in.deadlineMs(),
-                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload(), null),
+                        in.leaseUntilMs(), in.leaseToken(), in.nowMs(), in.payload()),
                 "now 为 0", in -> new DonationReserve(in.opId(), in.playerId(), in.guildId(), in.donateId(),
                         in.minGuildLevel(), in.contributionGain(), in.fundsGain(), in.dailyLimit(), in.periodKey(),
-                        in.deadlineMs(), in.leaseUntilMs(), in.leaseToken(), 0, in.payload(), null));
+                        in.deadlineMs(), in.leaseUntilMs(), in.leaseToken(), 0, in.payload()));
         assertThat(goodDonation().invalidReason()).isNull();
         donationBreakers.forEach((name, breaker) -> {
             DonationReserve bad = breaker.apply(goodDonation());
@@ -134,28 +134,28 @@ class EconomyStoreUnitTest {
 
         // 一次买的份数就超过周期限购：纯判断，不碰库直接拒（首次插入计数行时 upsert 拦不住 count > limit）
         ShopReserve over = new ShopReserve(1, 2, 3, 101, 6, 1, 180, 5, 20_260_921, NOW + 10_000, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
         assertThat(store.reserveShopOrder(over, d()).rejection()).isEqualTo(GuildReject.SHOP_LIMIT);
         // 份数按无符号比较：-1 = 4294967295 份
         ShopReserve huge = new ShopReserve(1, 2, 3, 101, -1, 1, 180, 5, 20_260_921, NOW + 10_000, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
         assertThat(store.reserveShopOrder(huge, d()).rejection()).isEqualTo(GuildReject.SHOP_LIMIT);
 
         assertThat(goodShop().invalidReason()).isNull();
         ShopReserve zeroCost = new ShopReserve(1, 2, 3, 101, 1, 1, 0, 5, 20_260_921, NOW + 10_000, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
         assertThatThrownBy(() -> store.reserveShopOrder(zeroCost, d())).as("cost 为 0 会让扣帮贡的写入自检误判")
                 .isInstanceOf(IllegalArgumentException.class);
         ShopReserve mismatched = new ShopReserve(1, 2, 3, 101, 1, 1, 30, 5, 0, NOW + 10_000, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
         assertThatThrownBy(() -> store.reserveShopOrder(mismatched, d())).as("限购份数与周期键必须同为 0 或同非 0")
                 .isInstanceOf(IllegalArgumentException.class);
         ShopReserve noLease = new ShopReserve(1, 2, 3, 101, 1, 1, 30, 0, 0, NOW, 7, NOW,
-                ByteString.copyFrom(new byte[] {0x08}), null);
+                ByteString.copyFrom(new byte[] {0x08}));
         assertThatThrownBy(() -> store.reserveShopOrder(noLease, d())).isInstanceOf(IllegalArgumentException.class);
-        ShopReserve emptyPayload = new ShopReserve(1, 2, 3, 101, 1, 1, 30, 0, 0, NOW + 1, 7, NOW, ByteString.EMPTY, null);
+        ShopReserve emptyPayload = new ShopReserve(1, 2, 3, 101, 1, 1, 30, 0, 0, NOW + 1, 7, NOW, ByteString.EMPTY);
         assertThatThrownBy(() -> store.reserveShopOrder(emptyPayload, d())).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.upgradeGuild(1, 2, 0, null, null, d())).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> store.upgradeGuild(1, 2, 0, null, d())).isInstanceOf(NullPointerException.class);
     }
 
     /** deadline_ms = 0 在本表是「永不中止」：now 为 0 的提前截止必须在发语句之前拒绝（TestAccelerateRequiresNonZeroNow）。 */
@@ -180,7 +180,7 @@ class EconomyStoreUnitTest {
                         + JdbcEconomyStore.SELECT_ACCELERATE_CANDIDATES_TAIL,
                 "Q1", JdbcEconomyStore.SEQ_ROW_EXISTS,
                 "O4", JdbcEconomyStore.SELECT_PENDING_SEQS,
-                "G11", JdbcEconomyStore.SELECT_GUILD_ZONE_LEVEL,
+                "G11", JdbcEconomyStore.SELECT_GUILD_LEVEL,
                 "C2", JdbcEconomyStore.SELECT_DONATE_USAGE,
                 "C3", JdbcEconomyStore.SELECT_SHOP_USAGE,
                 "M14", JdbcEconomyStore.SELECT_MEMBER_CONTRIBUTION,
@@ -197,8 +197,9 @@ class EconomyStoreUnitTest {
                 JdbcGuildStore.LOCK_MEMBER_ROLE}) {
             assertThat(sql).contains("guild_member FORCE INDEX (PRIMARY)");
         }
-        assertThat(JdbcEconomyStore.ACCELERATE_DONATION_DEADLINE).contains("WHERE `op_id` = ? AND");
-        assertThat(JdbcEconomyStore.LOCK_ASSET_OP).isEqualTo("SELECT `op_id` FROM guild_asset_op WHERE `op_id` = ? FOR UPDATE");
+        assertThat(JdbcEconomyStore.ACCELERATE_DONATION_DEADLINE).contains("WHERE `op_id` = ? AND `player_id` = ? AND");
+        assertThat(JdbcEconomyStore.LOCK_ASSET_OP)
+                .isEqualTo("SELECT `op_id` FROM guild_asset_op WHERE `op_id` = ? AND `player_id` = ? FOR UPDATE");
         assertThat(JdbcEconomyStore.LOCK_SEQ_ROW).endsWith("WHERE player_id = ? AND stream = ? FOR UPDATE");
         assertThat(JdbcEconomyStore.LOCK_GUILD_FOR_UPGRADE).endsWith("WHERE guild_id = ? FOR UPDATE");
         // 事务内建 seq 行必须仍是「已存在即空操作」的 INSERT IGNORE、next_seq 从 1 起（与基线 assetop.EnsureSeqRow 同义）

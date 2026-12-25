@@ -164,7 +164,7 @@ class RollbackKafkaRoundTripIntegrationTest {
         // 预演：目标时刻 = 60 s 前 → 选中的是 120 s 前那份 LOGOUT（不是更新的那份，也不是更早的 LOGIN）
         long target = now - 60_000;
         RollbackRequest.Body dryRun = new RollbackRequest.Body("players", List.of(Long.toUnsignedString(player)), null, null,
-                null, target, null, null, false, false, "预演", true);
+                null, target, null, null, false, false, "预演", true, null);
         JsonNode plan = h.json.valueToTree(h.rollbacks.handle(dryRun, "ops", null));
         assertThat(plan.at("/players/0/snapshot/snapshotId").asText()).isEqualTo(Long.toUnsignedString(base + 2));
         assertThat(plan.at("/players/0/snapshot/causeName").asText()).isEqualTo("LOGOUT");

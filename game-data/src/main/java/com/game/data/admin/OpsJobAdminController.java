@@ -6,6 +6,7 @@ import com.game.data.ops.OpsJobService;
 import com.game.data.ops.OpsRequests;
 import com.game.data.ops.pb.OpsJobKind;
 import com.game.data.ops.pb.OpsJobStatus;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -14,18 +15,23 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
  * 运维作业的查询与取消（data-ops-spec §7.4）：{@code GET /admin/ops-jobs?status=&kind=&limit=}、{@code GET /admin/ops-jobs/{id}}（含事件）、
- * {@code GET /admin/ops-jobs/{id}/players?after=&limit=}、{@code POST /admin/ops-jobs/{id}/cancel}（需要写开关；只在第一笔写之前有效）。
+ * {@code GET /admin/ops-jobs/{id}/players?after=&limit=}、{@code POST /admin/ops-jobs/{id}/cancel}（需要写开关与双人复核；回档只在第一笔写
+ * 之前有效，批量回收在两名玩家之间有效）。
  */
 @RestController
 public class OpsJobAdminController {
 
     public static final String PATH = "/admin/ops-jobs";
     static final int MAX_LIMIT = 1000;
+
+    public record CancelBody(OpsRequests.Approval approval) {
+    }
 
     private final OpsJobService jobs;
     private final DataProperties props;
@@ -61,7 +67,12 @@ public class OpsJobAdminController {
     }
 
     @PostMapping(PATH + "/{jobId}/cancel")
-    public ResponseEntity<Map<String, Object>> cancel(@PathVariable("jobId") String jobId) {
+    public ResponseEntity<Map<String, Object>> cancel(@PathVariable("jobId") String jobId,
+                                                      @RequestBody(required = false) CancelBody body,
+                                                      HttpServletRequest request) {
+        // 请求里的号是被取消的作业，不是这次取消的批准单，所以只核两人与发起人（同 Go CancelRecallBatch）
+        DualControl.require("cancel_ops_job", jobId, body == null ? null : body.approval(),
+                AdminAuthFilter.operator(request.getHeader(AdminAuthFilter.OPERATOR_HEADER)), null);
         if (!props.ops().enabled()) {
             throw new OpsException(HttpStatus.SERVICE_UNAVAILABLE, OpsException.OPS_DISABLED,
                     "改玩家数据的运维写操作未开启（game.data.ops.enabled=false）");

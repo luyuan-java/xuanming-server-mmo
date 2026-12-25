@@ -8,11 +8,12 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
- * 资产审计管线的配置（前缀 {@code game.audit}），生产方（game-scene）与消费方（game-data）同一份口径。
+ * 资产审计管线的配置（前缀 {@code game.audit}）。Kafka 相关各项只有 game-data 用：审计发件箱的转发与消费都在它那里。
  *
- * @param enabled           生产方是否经 Kafka 发流水（关掉时 scene 只写本地审计日志，消费方不受影响）
+ * @param enabled           game-scene：是否记流水与快照（关掉时只写本地审计日志）。game-data：是否转发审计发件箱；
+ *                          关掉时记录只积压不丢，消费不受影响，topic 换代时先关它、切完再开
  * @param bootstrapServers  Kafka 地址（环境变量 {@code GAME_KAFKA_BOOTSTRAP_SERVERS}）
- * @param topicGeneration   topic 代次（{@code GAME_AUDIT_TOPIC_GENERATION}，≥ 1，生产方与消费方必须一致）。
+ * @param topicGeneration   topic 代次（{@code GAME_AUDIT_TOPIC_GENERATION}，≥ 1，各副本必须一致）。
  *                          分区数改了就升代次换新 topic，绝不原地扩分区（那会让同一玩家的键换分区、打乱顺序）
  * @param replicationFactor 新建 topic 的副本数与既有 topic 的最小副本要求；不足需人工迁移
  * @param initTimeout       启动期核对 / 创建 topic 的上限
@@ -52,7 +53,7 @@ public record AuditProperties(
         this(enabled, bootstrapServers, topicGeneration, replicationFactor, initTimeout, 1);
     }
 
-    /** data 消费者始终调用；scene 只有启用 Kafka 审计时调用。运行模式由调用者显式注入。 */
+    /** game-data 装配时调用。运行模式由调用者显式注入。 */
     public void validateFor(RunMode mode) {
         if (Objects.requireNonNull(mode, "mode") == RunMode.PROD
                 && (replicationFactor < 3 || minInSyncReplicas < 2)) {

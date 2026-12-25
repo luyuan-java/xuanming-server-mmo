@@ -98,7 +98,7 @@ class AssetArrivalTiDbTest {
         Class.forName("com.mysql.cj.jdbc.Driver");
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(base,
                 System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                "asset_arrival",false,List.of(1)),(connection,principal)->{
+                "asset_arrival",false),(connection,principal)->{
             new ResourceDatabasePopulator(new ClassPathResource("db/game-player-schema.sql")).populate(connection);
             MailTables.registry().initializeFresh(connection,principal);
             TradeTables.registry().initializeFresh(connection,principal);
@@ -108,7 +108,7 @@ class AssetArrivalTiDbTest {
         pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());pool.setMaxActive(12);pool.setMaxWait(2000);
         AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),true);
         try(var c=pool.getConnection()){StrongTiDbConnectionPolicy.verify(c,true);}
-        MailTables.sync(pool);TradeTables.sync(pool,Duration.ofSeconds(15));
+        MailTables.sync(pool);TradeTables.sync(pool);
         context = new AnnotationConfigApplicationContext();
         context.registerBean(DataSource.class, () -> pool);
         context.register(SqlConfiguration.class);
@@ -159,7 +159,8 @@ class AssetArrivalTiDbTest {
             inboxExecutions.incrementAndGet();
             return productionInbox.executor(blockType.getNumber(), domain).execute(player, payload);
         }));
-        inbox = new InboxService(counted, inboxTransport, SceneClock.SYSTEM, new InboxService.Settings(true, 30), () -> 1, () -> 500);
+        inbox = new InboxService(counted, inboxTransport, SceneClock.SYSTEM, SceneMetrics.noop(), new InboxService.Settings(true, 30),
+                () -> 1, () -> 500);
         world = onLogic(() -> new SceneWorld(sceneTables,
                 SceneMessageIds.resolve(MessageIdRegistry.loadFromClasspath()), mock(ClientSink.class), repository,
                 ids::incrementAndGet, SceneClock.SYSTEM, SceneMetrics.noop(), player -> {
@@ -263,7 +264,7 @@ class AssetArrivalTiDbTest {
         proofAvailable.set(false);
         dropCommittedReply.set(true);
         try (var first = new MailDeliveryWorker(mail, delivery("mail"), businessProof())) {
-            MailAssetArrivalFixture.process(first, operation);
+            MailAssetArrivalFixture.process(first, operation, BUYER);
         }
         assertThat(mail.read(BUYER, ReadMailRequest.newBuilder().setMailId(id).build(), budget()).getMail().getClaimStateValue())
                 .as("已实际到账但独立证明不可读时仍待确认").isEqualTo(2);
@@ -274,8 +275,8 @@ class AssetArrivalTiDbTest {
         proofAvailable.set(true);
         var restarted = new MailStore(jdbc, new AuthorityIds(jdbc, "mail_id_sequence"), item -> item == 1, businessClock::get);
         try (var next = new MailDeliveryWorker(restarted, delivery("mail"), businessProof())) {
-            MailAssetArrivalFixture.process(next, operation);
-            MailAssetArrivalFixture.process(next, operation);
+            MailAssetArrivalFixture.process(next, operation, BUYER);
+            MailAssetArrivalFixture.process(next, operation, BUYER);
         }
         assertThat(restarted.read(BUYER, ReadMailRequest.newBuilder().setMailId(id).build(), budget()).getMail().getClaimStateValue()).isEqualTo(3);
         assertThat(restarted.claim(BUYER, id, budget()).getAssetOpId()).isEqualTo(operation);

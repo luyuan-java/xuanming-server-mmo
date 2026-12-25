@@ -87,7 +87,7 @@ public final class JdbcListingStore implements ListingStore {
     /** 截止时刻已过，语句没有发出（不是可重试错误）。 */
     private static final class BudgetExpired extends SQLException {
         BudgetExpired(String op) {
-            super("超过预算，不再执行 " + op);
+            super("budget exceeded, not running " + op);
         }
     }
 
@@ -125,7 +125,7 @@ public final class JdbcListingStore implements ListingStore {
     JdbcListingStore(ConnectionSource connections, int queryTimeoutCapSeconds, long writeReserveMillis, Events events,
                      DoubleSupplier jitter, Sleeper sleeper) {
         if (writeReserveMillis < 0) {
-            throw new IllegalArgumentException("写入预留不能为负: " + writeReserveMillis);
+            throw new IllegalArgumentException("the write reserve must not be negative: " + writeReserveMillis);
         }
         this.connections = connections;
         this.queryTimeoutCapSeconds = queryTimeoutCapSeconds;
@@ -138,8 +138,8 @@ public final class JdbcListingStore implements ListingStore {
     // ================================================================ 浏览 / 货架 / 详情
 
     @Override
-    public long countListings(ListingQuery query, Deadline deadline) {
-        return select("CountListings", deadline, ListingSql.countListings(query), JdbcListingStore::readCount);
+    public long countListings(ListingQuery query, long maxRows, Deadline deadline) {
+        return select("CountListings", deadline, ListingSql.countListings(query, maxRows), JdbcListingStore::readCount);
     }
 
     @Override
@@ -171,7 +171,7 @@ public final class JdbcListingStore implements ListingStore {
         try {
             update(op, bound, ListingSql.insertListing(listing));
         } catch (SQLException e) {
-            throw new DependencyException("trade " + op + " 失败 listing_id=" + Long.toUnsignedString(listing.listingId()), e);
+            throw new DependencyException("trade " + op + " failed listing_id=" + Long.toUnsignedString(listing.listingId()), e);
         }
     }
 
@@ -213,20 +213,20 @@ public final class JdbcListingStore implements ListingStore {
             } catch (SQLException e) {
                 int code = errorCode(e);
                 if (!isRetryable(e) || attempt >= TradeLimits.FAVORITE_WRITE_ATTEMPTS) {
-                    throw new DependencyException("trade " + op + " 失败（第 " + attempt + " 次尝试，错误号 " + code + "）", e);
+                    throw new DependencyException("trade " + op + " failed on attempt " + attempt + " with error " + code, e);
                 }
                 long backoff = backoffMillis();
                 if (bound.remainingMillis() <= backoff) {
-                    throw new DependencyException("trade " + op + " 撞 " + code + "，剩余预算不够退避重跑", e);
+                    throw new DependencyException("trade " + op + " hit error " + code + ", not enough budget left to back off and run again", e);
                 }
                 events.favoriteRetry();
-                log.warn("收藏写入撞 {}，{} ms 后整条重跑 player={} listing={}", code, backoff,
+                log.warn("favorite write hit error {}, running the whole statement again in {} ms player={} listing={}", code, backoff,
                         Long.toUnsignedString(playerId), Long.toUnsignedString(listingId));
                 try {
                     sleeper.sleep(backoff);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    throw new DependencyException("trade " + op + " 退避被中断", e);
+                    throw new DependencyException("trade " + op + " interrupted while backing off", e);
                 }
             }
         }
@@ -239,7 +239,7 @@ public final class JdbcListingStore implements ListingStore {
         try {
             update(op, bound, ListingSql.deleteFavorite(playerId, listingId));
         } catch (SQLException e) {
-            throw new DependencyException("trade " + op + " 失败", e);
+            throw new DependencyException("trade " + op + " failed", e);
         }
     }
 
@@ -248,7 +248,7 @@ public final class JdbcListingStore implements ListingStore {
     /** 单次调用的截止时刻 {@code min(2000 ms, 请求剩余)}；请求预算已经用完就不再开始（listing_repo.go:93-95）。 */
     private static Deadline bound(String op, Deadline deadline) {
         if (deadline.expired()) {
-            throw new DependencyException("超过请求预算，不再执行 trade " + op);
+            throw new DependencyException("request budget exceeded, not running trade " + op);
         }
         return Deadline.after(Math.min(TradeLimits.STORE_OP_TIMEOUT_MS, deadline.remainingMillis()));
     }
@@ -259,12 +259,12 @@ public final class JdbcListingStore implements ListingStore {
      */
     private Deadline writeBound(String op, Deadline deadline) {
         if (deadline.expired()) {
-            throw new DependencyException("超过请求预算，不再执行 trade " + op);
+            throw new DependencyException("request budget exceeded, not running trade " + op);
         }
         long usable = deadline.remainingMillis() - writeReserveMillis;
         if (writeReserveMillis > 0 && usable <= 0) {
-            throw new DependencyException("请求剩余不足写入预留 " + writeReserveMillis + " ms，不再执行 trade " + op
-                    + "（发出后可能再等行锁，落在 gate 放行的下一条之后）");
+            throw new DependencyException("less than the write reserve of " + writeReserveMillis + " ms is left, not running trade " + op
+                    + " (it could still be waiting for a row lock when the gate lets the next request through)");
         }
         return Deadline.after(Math.min(TradeLimits.STORE_OP_TIMEOUT_MS, Math.max(0, usable)));
     }
@@ -276,7 +276,7 @@ public final class JdbcListingStore implements ListingStore {
              ResultSet rs = ps.executeQuery()) {
             return reader.read(rs);
         } catch (SQLException e) {
-            throw new DependencyException("trade " + op + " 失败", e);
+            throw new DependencyException("trade " + op + " failed", e);
         }
     }
 
@@ -300,7 +300,7 @@ public final class JdbcListingStore implements ListingStore {
         Connection c = connections.get(remaining);
         if (bound.expired()) {
             c.close();
-            throw new BudgetExpired(op + "（等连接用完了预算）");
+            throw new BudgetExpired(op + " (spent waiting for a connection)");
         }
         return c;
     }
@@ -360,7 +360,7 @@ public final class JdbcListingStore implements ListingStore {
         return 0;
     }
 
-    /** 1213 / 1205 / 9007（基线 IsRetryableTxError，asset_op_repo.go:876-895）。 */
+    /** 1213 / 1205 / 9007（基线 IsRetryableTxError，asset_op_repo.go:876-895）：整笔已回滚，从头再跑一遍就行。 */
     static boolean isRetryable(Throwable error) {
         int code = errorCode(error);
         return code == ER_LOCK_DEADLOCK || code == ER_LOCK_WAIT_TIMEOUT || code == TIDB_WRITE_CONFLICT;
@@ -370,7 +370,7 @@ public final class JdbcListingStore implements ListingStore {
 
     private static long readCount(ResultSet rs) throws SQLException {
         if (!rs.next()) {
-            throw new SQLException("计数查询没有返回行");
+            throw new SQLException("the count query returned no row");
         }
         return rs.getLong(1);
     }
@@ -416,7 +416,7 @@ public final class JdbcListingStore implements ListingStore {
         if (value instanceof Number number) {
             return number.longValue();
         }
-        throw new SQLException("列 " + column + " 不是数字: " + value);
+        throw new SQLException("column " + column + " is not a number: " + value);
     }
 
     /** 读 {@code int unsigned} 列为 uint32 位模式。 */

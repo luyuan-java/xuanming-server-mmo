@@ -12,6 +12,8 @@ import static com.game.pbmysql.TableOption.withNullableFields;
 import static com.game.pbmysql.TableOption.withPrimaryKey;
 import static com.game.pbmysql.TableOption.withTableName;
 import static com.game.pbmysql.TableOption.withTiDBAutoIDCacheOne;
+import static com.game.pbmysql.TableOption.withTiDBHashPartitions;
+import static com.game.pbmysql.TableOption.withTiDBKeyPartitions;
 import static com.game.pbmysql.TableOption.withTiDBNonclusteredPK;
 import static com.game.pbmysql.TableOption.withTiDBPreSplitRegions;
 import static com.game.pbmysql.TableOption.withTiDBShardRowIDBits;
@@ -209,6 +211,15 @@ class CreateTableSqlTest {
                 .doesNotContain("PRIMARY KEY")
                 .contains("  `player_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'pb:6'\n)")
                 .endsWith(TAIL + " /*T! SHARD_ROW_ID_BITS=2 */ COMMENT='golang_test';");
+    }
+
+    @Test
+    void tidb_分区子句在表尾同一行_整段是TiDB注释() {
+        // 与 Go 版 schemamigrate.setHashPartitions 追加的逐字节相同；留在最后一行，H2 单测剥表尾的正则照样剥得掉
+        assertThat(sql(ScalarRow.getDefaultInstance(), withTiDBHashPartitions("id", 64)))
+                .endsWith("\n" + TAIL + " COMMENT='scalar_row' /*T! PARTITION BY HASH(`id`) PARTITIONS 64 */;");
+        assertThat(sql(StringKeyRow.getDefaultInstance(), withUniqueKey("provider,sub"), withTiDBKeyPartitions("sub", 64)))
+                .endsWith(" COMMENT='string_key_row' /*T! PARTITION BY KEY(`sub`) PARTITIONS 64 */;");
     }
 
     // ================================================================ 本模块的覆盖样本

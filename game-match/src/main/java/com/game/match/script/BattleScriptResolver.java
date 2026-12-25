@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -79,16 +80,20 @@ public final class BattleScriptResolver {
         return members.isEmpty() ? 0L : members.getFirst().playerId();
     }
 
-    /** 为一场对局解析所有参战方（含 PVE 怪物方）的冻结剧本列表。 */
+    /**
+     * 为一场对局解析所有参战方（含 PVE 怪物方）的冻结剧本列表。
+     *
+     * @param captains 整队排队的发起人；他所在的那一方用他的选用，否则取这一方第一位
+     */
     public List<BattleTeamScript> resolveForBattle(long battleId, int matchMode, int battleConfigId,
-                                                   List<BattlePlayerSnapshot> playersList) {
+                                                   List<BattlePlayerSnapshot> playersList, Set<Long> captains) {
         List<Member> team0 = new ArrayList<>();
         List<Member> team1 = new ArrayList<>();
         for (BattlePlayerSnapshot snap : playersList) {
             if (snap.getTeamIndex() == 0) {
-                team0.add(new Member(snap.getPlayerId(), false));
+                team0.add(new Member(snap.getPlayerId(), captains.contains(snap.getPlayerId())));
             } else if (snap.getTeamIndex() == 1) {
-                team1.add(new Member(snap.getPlayerId(), false));
+                team1.add(new Member(snap.getPlayerId(), captains.contains(snap.getPlayerId())));
             }
         }
         boolean pve = BattleScriptValidator.isPveMatchMode(matchMode);

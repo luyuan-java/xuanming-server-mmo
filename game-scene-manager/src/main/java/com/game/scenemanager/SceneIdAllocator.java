@@ -28,9 +28,10 @@ import org.slf4j.LoggerFactory;
  * 副本（金丝雀）就发不出实例号；挪成独立 bean 后不论是否竞选都占一个号（worker 号段 1..1023 全服共享，副本数远小于它）。启动时占不到号
  * （Redis 不可达 / 号段占满）即启动失败。
  *
- * <p>租约无效（续期滞后，{@code isValid} 为假）期间 {@link #tryNext()} 为空：规划器本拍停止全部新建，{@code createInstance} 以调用失败返回
- * （scene 推 23 {1003}，Q12）；续期恢复后自动恢复。租约<b>确认丢失</b>是终态（本进程不再发号，等人工重启）：回调全部
- * {@link #onLost 登记的监听}（控制面借此放掉全部 zone 锁、停止竞选，同基线 scene_manager_service.go:250-260 的「先 Fence 再让位」）。
+ * <p>租约无效（续期滞后或 Redis 中断，{@code isValid} 为假）期间 {@link #tryNext()} 为空：规划器本拍停止全部新建，{@code createInstance} 以调用失败返回
+ * （scene 推 23 {1003}，Q12）；Redis 恢复后续上原号，自动恢复。号被别的实例占走才算<b>确认丢失</b>，是终态：回调全部
+ * {@link #onLost 登记的监听}（控制面借此放掉全部 zone 锁、停止竞选，同基线 scene_manager_service.go:250-260 的「先 Fence 再让位」；
+ * 装配处另把存活状态置坏，由 K8s 换一个进程重新占号，对应基线让位之后的 {@code os.Exit(1)}）。
  *
  * <p>线程安全：{@code Snowflake.nextId} 是 synchronized 的，规划器线程与 Dubbo 线程可以共用；丢失回调在租约续期线程上执行。
  */
@@ -67,7 +68,7 @@ public final class SceneIdAllocator implements SceneIdSource, AutoCloseable {
         AtomicReference<SceneIdAllocator> self = new AtomicReference<>();
         NodeIdLease lease;
         try {
-            lease = NodeIdLease.acquire(redis, redisKeys, scheduler, WorldChannels.ID_LEASE_NODE_TYPE, WorldChannels.ID_LEASE_ZONE,
+            lease = NodeIdLease.acquireRecoverable(redis, redisKeys, scheduler, WorldChannels.ID_LEASE_NODE_TYPE, WorldChannels.ID_LEASE_ZONE,
                     WorldChannels.ID_LEASE_MIN_ID, WorldChannels.ID_LEASE_MAX_ID, UUID.randomUUID().toString(),
                     WorldChannels.ID_LEASE_TTL, () -> {
                         SceneIdAllocator allocator = self.get();

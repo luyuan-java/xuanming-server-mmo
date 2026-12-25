@@ -26,12 +26,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  *   <li><b>取得</b>：{@link PlayerStore#claimOwnership}（{@code owner_released = 1 OR owner_lease_until < now} 才 epoch 加一并持有）。
  *       夺权本身是原子判定，没有「先查在线、再动手」的 TOCTOU：在线、5.2 交出在途（E+1 被持有）都夺不到；
  *       与 5.2 的 {@code handOffOwnership}（要求 E 持有、未释放、租约够长）天然互斥。每次用剩余预算调 PlayerStore 自己的带时限事务，
- *       不再套外层事务，否则加入外层事务会丢失 SQL 时限。<b>夺到不等于不在战斗</b>（批次 6.3）：Java 断线即写回并释放、回合制战斗在 game-battle
+ *       不再套外层事务，否则加入外层事务会丢失 SQL 时限。<b>夺到不等于不在战斗</b>（批次 6.3）：断线保留到点就写回并释放、回合制战斗在 game-battle
  *       继续，离线玩家的战斗锁可以还在；{@code kick} 走的顶号通路也不看是否在战斗。基线的战斗闸由回档作业在夺权之后另查战斗锁
  *       （{@code com.game.data.rollback.BattleLockGate}，data-ops-spec §13.3），不在这里。</li>
  *   <li><b>在线玩家</b>：缺省拒绝（{@link Claim.Online}）；{@code kick} 时向 {@code game:owner-takeover} 发让出请求（持有 E 的 scene 带围栏写回、
  *       释放、推 23 {2017} 后断开），退避重试夺权（50 ms 起翻倍、封顶 800 ms，每次重发让出请求），{@code wait} 内夺到就持有，否则
- *       {@link Claim.Busy}。期间玩家登录撞上 Held → login 发的让出请求没人处理（game-data 不订阅）→ 3 s 后回 2005。</li>
+ *       {@link Claim.Busy}。期间玩家登录撞上 Held → login 发的让出请求没人处理（game-data 不订阅）→ 先受理、由 gate 接着等到释放（至多 35 s）。</li>
  *   <li><b>持有</b>：{@link #renew} 由 {@code data-ops-fence} 线程每 10 s 调一次（与 scene 续约同口径）；续不上的玩家记为 {@link #lost}，
  *       之后不再对他写（写事务开头还会加锁核对 epoch，迟到的一笔只会被拒）。</li>
  *   <li><b>释放</b>：先写登出墓碑（位置记录按 (epoch, 序号) 只收更新的写，我们的 epoch 更大，一定生效；被接管的 scene 不改位置记录，
@@ -163,44 +163,6 @@ public final class AdminOwnership {
             pauser.pause(delay);
             backoff = backoff.multipliedBy(2).compareTo(BACKOFF_MAX) < 0 ? backoff.multipliedBy(2) : BACKOFF_MAX;
         }
-    }
-
-    /**
-     * 历史 SQL 回退后的显式维护入口；不得以普通 claim 替代。审核上界必须独立于恢复库、覆盖所有已发纪元，
-     * 调用期间保持玩家入口、旧写者及旧发号者停用，直到全部新围栏安装完毕。缺少上界直接拒绝，绝不从回退 SQL 猜测。
-     * 只推进归属元数据，资产原字节及 saved_epoch 不变；返回后使用本门面的续约/释放生命周期。
-     *
-     * <p>阻塞 SQL，不能在外层事务、I/O 或场景线程调用。SQL 异常可能是提交应答丢失，Failed 不保证零改动；
-     * 重投见 Online 不得自行认领该纪元。本方法不自动踢人或重试发号，也不承诺恢复幂等。
-     */
-    public Claim recoverAfterRestore(long playerId, OptionalLong auditedOldEpochUpperBound, Duration timeout) {
-        metrics.opsClaim("error");return new Claim.Failed("历史恢复必须同时提供独立审核的账号归属修订上界；仅E入口已封闭");
-    }
-    public Claim recoverAfterRestore(long playerId,OptionalLong auditedOldEpochUpperBound,OptionalLong auditedOwnerRevisionUpperBound,Duration timeout){
-        if (auditedOldEpochUpperBound == null || auditedOldEpochUpperBound.isEmpty()) {
-            metrics.opsClaim("error");
-            return new Claim.Failed("缺少独立审核旧纪元上界");
-        }
-        if(auditedOwnerRevisionUpperBound==null||auditedOwnerRevisionUpperBound.isEmpty()){
-            metrics.opsClaim("error");return new Claim.Failed("缺少独立审核的账号归属修订上界");
-        }
-        ClaimResult result;
-        try {
-            result = store.recoverOwnershipAfterRestore(playerId, auditedOldEpochUpperBound.getAsLong(),auditedOwnerRevisionUpperBound.getAsLong(), timeout);
-        } catch (RuntimeException e) {
-            metrics.opsClaim("error");
-            // SQL/连接异常可能夹带连接串或驱动配置；维护入口只记异常类型，不透出异常消息。
-            log.warn("历史归属恢复失败 player={} type={}", Long.toUnsignedString(playerId), e.getClass().getSimpleName());
-            return new Claim.Failed("历史归属恢复失败");
-        }
-        if (result instanceof ClaimResult.Claimed claimed) return rememberClaim(playerId, claimed.ownerEpoch(), false);
-        if (result instanceof ClaimResult.Held online) {
-            metrics.opsClaim("online");
-            return new Claim.Online(online.ownerEpoch());
-        }
-        if (result instanceof ClaimResult.TimedOut) return timedOut(playerId, null);
-        metrics.opsClaim("not_found");
-        return new Claim.NotFound();
     }
 
     private Claim rememberClaim(long playerId, long epoch, boolean kicked) {

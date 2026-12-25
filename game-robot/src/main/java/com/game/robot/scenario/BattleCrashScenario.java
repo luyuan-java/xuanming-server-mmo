@@ -57,13 +57,13 @@ import java.util.Optional;
  *
  * <p><b>scene-after-150</b>（大厅收到 150 之后立即 kill scene、重启、重登 → 金币恰好增一次、150 至多一份）
  * <ul>
- *   <li>{@code arm}：登录、领宝宝出战（同 battle-settle 第 1 步，打赢才有 gold_gain）、记金币 → dev gather 建房、直连挂机打完 → 大厅收到 150（scene 已应用）那一刻原子地写出状态文件（断点）→
+ *   <li>{@code arm}：登录、领宝宝出战（同 battle-settle 第 1 步，打赢才有 silver_gain）、记金币 → dev gather 建房、直连挂机打完 → 大厅收到 150（scene 已应用）那一刻原子地写出状态文件（断点）→
  *       保持连接不动最多 {@link #ARM_HOLD}（本端主动断开会触发 scene 的断线写回，抢在 kill 之前把结算落盘）后退出；</li>
  *   <li>{@code verify}（scene 已重启）：重登（归属租约 30 s、频道与 gate 链路要恢复，登录带重试）→ 数这条连接上本局的 150：0 条 = kill 落在落盘之后，
- *       1 条 = 落在落盘之前、进场恢复按待结算记录重放，≥ 2 条 = 重复；金币 = 开打前 + gold_gain；闸已解除、锁已放；再重登一次仍不重发。</li>
+ *       1 条 = 落在落盘之前、进场恢复按待结算记录重放，≥ 2 条 = 重复；金币 = 开打前 + silver_gain；闸已解除、锁已放；再重登一次仍不重发。</li>
  * </ul>
- * 金币是这个变体唯一分得清「整笔丢失 / 恰好一次 / 重复」的量（0 条 150 时已落盘与整笔丢失只差金币）：这一局必须打赢且 gold_gain &gt; 0，
- * 否则 arm 停在 fight 步、不写断点（编排脚本不杀进程），verify 读到 gold_gain = 0 的状态文件也停在 state 步。
+ * 金币是这个变体唯一分得清「整笔丢失 / 恰好一次 / 重复」的量（0 条 150 时已落盘与整笔丢失只差金币）：这一局必须打赢且 silver_gain &gt; 0，
+ * 否则 arm 停在 fight 步、不写断点（编排脚本不杀进程），verify 读到 silver_gain = 0 的状态文件也停在 state 步。
  *
  * <p><b>battle-after-store</b>（结算落库之后、大厅 150 之前 kill battle → 期限 + 10 s 时 scene 的 rescue 到账，D21）。
  * 「落库之后、投递之前」在 battle 进程里只有几毫秒，从进程外杀不中；这里用一个不改服务端的办法把窗口撑开：A 先用 GM 94 封禁自己的金币获取
@@ -76,7 +76,7 @@ import java.util.Optional;
  *       等到期限 + 10 s 宽限 + reaper 间隔：大厅收到 150 的时刻不早于期限 + 10 s、与直连那份逐字段相同、金币恰好增一次、冻结已摘、
  *       scene 指标 {@code rescues{applied}} 有增长、再等 10 s 没有第二条 → 把结局写回状态文件；</li>
  *   <li>{@code verify}（battle 已重启）：状态文件里 arm 记下的结局必须是 rescued（early / missing 时 arm 已失败，停在 state 步，不让汇总行写成 OK）→
- *       重登 → 没有第二条 150、金币仍是开打前 + gold_gain、闸已解除、锁已放（再备战成功）。</li>
+ *       重登 → 没有第二条 150、金币仍是开打前 + silver_gain、闸已解除、锁已放（再备战成功）。</li>
  * </ul>
  * 结尾在观察记录里写一行 {@code BATTLE_CRASH_OK variant=… phase=… battle_id=… outcome=…} 或 {@code BATTLE_CRASH_FAIL … step=…}。
  *
@@ -93,8 +93,8 @@ public final class BattleCrashScenario {
     private static final int GOLD = 0;
     private static final int TIP_PET_IN_BATTLE = PetErrorTip.pet_error.kPetInBattle_VALUE;
 
-    /** battle-after-store 这一局的战斗期限：要长过挂机打完 PVE1 的时间，又决定了 rescue 要等多久。 */
-    static final Duration STORE_DEADLINE = Duration.ofSeconds(120);
+    /** battle-after-store 这一局的战斗期限：要长过挂机打完 PVE1 的时间（每回合「出手次数 × 1.5 s + 3 s」约 8 s，十来个回合），又决定了 rescue 要等多久。 */
+    static final Duration STORE_DEADLINE = Duration.ofSeconds(180);
     /** 战斗至少要在期限前这么久打完：后面还要核对窗口、等脚本杀进程、解封，这些都必须在期限 + 10 s 之前做完。 */
     static final Duration STORE_MARGIN = Duration.ofSeconds(15);
     /** 直连 150 之后等这么久确认大厅没有 150（首投已被延后；正常投递在几十毫秒内就到）。 */
@@ -255,15 +255,14 @@ public final class BattleCrashScenario {
             return;
         }
         // 先写断点、后做别的：从这里到 kill 的时间越短，越可能落在「已应用、还没落盘」那一段。
-        // armedAt 再拦一次「没打赢 / gold_gain = 0」（fight 步已经拦过）：那样的一局见证不了「恰好一次」，不能有断点文件
+        // armedAt 再拦一次「没打赢 / silver_gain = 0」（fight 步已经拦过）：那样的一局见证不了「恰好一次」，不能有断点文件
+        BattleEndS2C body = lobbyEnd.get().parse(BattleEndS2C.parser());
         long now = System.currentTimeMillis();
         state = BattleCrashChecks.armedAt(Variant.SCENE_AFTER_150, a.player.account(), a.id(), x, goldBefore, directEnd.getOutcome(),
-                directEnd.getSettlement().getGoldGain(), deadlineMs, now, now);
+                body.getSilverGain(), deadlineMs, now, now);
         BattleCrashChecks.write(stateFile, state);
-        report.pass("断点：大厅收到 150（scene 已应用结算），状态文件已写出", stateFile.toAbsolutePath() + "，gold_gain="
-                + directEnd.getSettlement().getGoldGain(), REF);
-        BattleEndS2C body = lobbyEnd.get().parseOrNull(BattleEndS2C.parser());
-        String mismatch = body == null ? "大厅 150 解析失败" : BattleSettleChecks.lobbyEndMismatch(body, directEnd);
+        report.pass("断点：大厅收到 150（scene 已应用结算），状态文件已写出", stateFile.toAbsolutePath() + "，silver_gain=" + body.getSilverGain(), REF);
+        String mismatch = BattleSettleChecks.lobbyEndMismatch(body, directEnd);
         report.check(mismatch == null, "大厅 150 与直连 150 逐字段相同", mismatch == null ? "一致" : mismatch, "scene-battle-spec §6.1");
         // 不主动断开：断线即写回，会抢在 kill 之前把这笔结算落盘
         long droppedAt = pollUntil(ARM_HOLD, Duration.ofMillis(100), () -> !a.connection().isOpen());
@@ -294,15 +293,15 @@ public final class BattleCrashScenario {
         outcome = replay.wire();
         report.check(replay != Replay.DUPLICATED, "scene 重启后重登：本局的 150 至多一份", ends.size() + " 条（" + describe(replay) + "）", REF);
         long goldNow = gold(a);
-        String problem = BattleCrashChecks.goldProblem(state.goldBefore(), state.goldGain(), goldNow);
-        // gold_gain > 0 已由 state 步保证：0 条 150 时「已落盘」与「整笔丢失」就靠这一条分开
-        report.check(problem == null, "金币恰好增一次（开打前 + gold_gain）", problem == null ? state.goldBefore() + " → " + goldNow + "，gold_gain="
-                + state.goldGain() : problem, REF);
+        String problem = BattleCrashChecks.goldProblem(state.goldBefore(), state.silverGain(), goldNow);
+        // silver_gain > 0 已由 state 步保证：0 条 150 时「已落盘」与「整笔丢失」就靠这一条分开
+        report.check(problem == null, "金币恰好增一次（开打前 + silver_gain）", problem == null ? state.goldBefore() + " → " + goldNow + "，silver_gain="
+                + state.silverGain() : problem, REF);
         if (!ends.isEmpty()) {
             BattleEndS2C body = ends.get(0).parseOrNull(BattleEndS2C.parser());
-            report.check(body != null && body.getSettlement().getPlayerId() == a.id() && body.getSettlement().getGoldGain() == state.goldGain(),
-                    "重放的 150 是同一份结算（player_id、gold_gain 与断点前直连那份相同）", body == null ? "解析失败"
-                            : "gold_gain=" + body.getSettlement().getGoldGain() + " outcome=" + body.getOutcome(), REF_RECOVERY);
+            report.check(body != null && body.getSettlement().getPlayerId() == a.id() && body.getSilverGain() == state.silverGain(),
+                    "重放的 150 是同一份结算（player_id、silver_gain 与断点前那份相同）", body == null ? "解析失败"
+                            : "silver_gain=" + body.getSilverGain() + " outcome=" + body.getOutcome(), REF_RECOVERY);
         }
     }
 
@@ -359,14 +358,14 @@ public final class BattleCrashScenario {
      */
     private void confirmHoldAndBreak() throws RobotException {
         long x = battleId;
-        long gain = directEnd.getSettlement().getGoldGain();
+        long gain = BattleSettleChecks.explicitSilver(directEnd.getSettlement());
         Optional<Received> early = a.connection().await(lobbyEndMark, r -> isEnd(r, x), HOLD_SETTLE);
         String battleNow = admin.scrapeMetrics();
         double stored = BattleSettleChecks.delta(battleBefore, battleNow, "game_battle_settlement_outbox_total", "event=\"stored\"");
         double deferred = BattleSettleChecks.delta(battleBefore, battleNow, "game_battle_settlement_delivery_total", "result=\"deferred\"");
         String problem = BattleCrashChecks.holdProblem(stored, deferred, early.isPresent(), gain);
         report.check(problem == null, "窗口已撑开：结算已落库、首投被 scene 延后、大厅还没有 150", problem == null ? "stored +" + (long) stored
-                + "，delivery{deferred} +" + (long) deferred + "，gold_gain=" + gain : problem, REF_HOLD);
+                + "，delivery{deferred} +" + (long) deferred + "，结算里的银两=" + gain : problem, REF_HOLD);
         if (problem != null) {
             return;
         }
@@ -427,16 +426,18 @@ public final class BattleCrashScenario {
                     case MISSING -> "等到期限 + 10 s + " + BattleSettleScenario.REAPER_SLACK.toSeconds() + " s 都没有 150：已落库的结算没有到账"
                             + a.connection().describeSince(lobbyEndMark);
                 }, REF_RESCUE);
+        long silverGain = state.silverGain();
         if (end.isPresent()) {
-            BattleEndS2C body = end.get().parseOrNull(BattleEndS2C.parser());
-            String mismatch = body == null ? "大厅 150 解析失败" : BattleSettleChecks.lobbyEndMismatch(body, directEnd);
+            BattleEndS2C body = end.get().parse(BattleEndS2C.parser());
+            String mismatch = BattleSettleChecks.lobbyEndMismatch(body, directEnd);
             report.check(mismatch == null, "rescue 推的 150 与直连 150 逐字段相同（读的是 battle 落库的那一份）", mismatch == null ? "一致" : mismatch,
                     "scene-battle-spec §6.1");
+            silverGain = body.getSilverGain();
         }
         long goldNow = gold(a);
-        String problem = BattleCrashChecks.goldProblem(goldBefore, directEnd.getSettlement().getGoldGain(), goldNow);
-        report.check(problem == null, "金币恰好增一次（开打前 + gold_gain）", problem == null ? goldBefore + " → " + goldNow + "，gold_gain="
-                + directEnd.getSettlement().getGoldGain() : problem, REF_RESCUE);
+        String problem = BattleCrashChecks.goldProblem(goldBefore, silverGain, goldNow);
+        report.check(problem == null, "金币恰好增一次（开打前 + silver_gain）", problem == null ? goldBefore + " → " + goldNow + "，silver_gain="
+                + silverGain : problem, REF_RESCUE);
         int gateTip = petGateTip(a);
         report.check(gateTip != TIP_PET_IN_BATTLE, "冻结已摘（185 不再回 26008）", "tip=" + gateTip, REF_RESCUE);
         String sceneNow = sceneBefore == null ? null : scrapeScene();
@@ -454,7 +455,7 @@ public final class BattleCrashScenario {
         long goldLater = gold(a);
         report.check(ends == (end.isPresent() ? 1 : 0) && goldLater == goldNow, "再等 10 s：没有第二条 150、金币不再变", ends + " 条 150，金币 "
                 + goldNow + " → " + goldLater, REF_RESCUE);
-        state = state.observed(endAt, landing.wire());
+        state = state.observed(endAt, landing.wire(), silverGain);
         BattleCrashChecks.write(stateFile, state);
     }
 
@@ -477,16 +478,16 @@ public final class BattleCrashScenario {
         long ends = a.connection().inbox().snapshot(0).stream().filter(r -> isEnd(r, x)).count();
         report.check(ends == 0, "重登后 10 s 内没有本局的 150（rescue 应用的那一笔已销账，不重发）", ends + " 条", REF_RECOVERY);
         long goldNow = gold(a);
-        String problem = BattleCrashChecks.goldProblem(state.goldBefore(), state.goldGain(), goldNow);
-        report.check(problem == null, "金币仍是恰好增一次（开打前 + gold_gain）", problem == null ? state.goldBefore() + " → " + goldNow
-                + "，gold_gain=" + state.goldGain() : problem, REF);
+        String problem = BattleCrashChecks.goldProblem(state.goldBefore(), state.silverGain(), goldNow);
+        report.check(problem == null, "金币仍是恰好增一次（开打前 + silver_gain）", problem == null ? state.goldBefore() + " → " + goldNow
+                + "，silver_gain=" + state.silverGain() : problem, REF);
     }
 
     // ================================================================ 两个变体共用的步骤
 
     /**
      * 登录一个新号、领宝宝并出战、记下金币；先删掉上一轮的状态文件（脚本以「文件出现」为断点信号）。
-     * 宝宝与 battle-settle 第 1 步相同（GM 187 领绛铃、183 出战）：只有打赢才有 gold_gain（引擎只在 SIDE_A_WIN 且本人存活时结金币），
+     * 宝宝与 battle-settle 第 1 步相同（GM 187 领绛铃、183 出战）：只有打赢才有 silver_gain（引擎只在 SIDE_A_WIN 且本人存活时结金币），
      * 而金币是这两个变体见证「恰好一次」的那个量，battle-after-store 还要靠它撑开窗口。
      */
     private void loginFresh() throws RobotException {
@@ -505,7 +506,7 @@ public final class BattleCrashScenario {
 
     /**
      * dev gather 建房 → 大厅 177 / 143 → 直连握手 → 162 挂机 → 直连收到 150。记下 {@link #directEnd} 与等大厅 150 的起点 {@link #lobbyEndMark}。
-     * 这一局必须打赢且 gold_gain &gt; 0（{@link BattleCrashChecks#witnessProblem}），否则这一步算失败、调用方不往下走到断点。
+     * 这一局必须打赢且结算里有银两（{@link BattleCrashChecks#witnessProblem}），否则这一步算失败、调用方不往下走到断点。
      *
      * @param beforeMargin true = 必须在期限前 {@link #STORE_MARGIN} 打完（battle-after-store）；false = 按挂机上限等
      */
@@ -540,21 +541,22 @@ public final class BattleCrashScenario {
         }
         BattleFrame endFrame = direct.awaitPush(autoMark, battleIds.battleEnd(), finish);
         directEnd = endFrame.parse(BattleEndS2C.parser());
+        long silver = BattleSettleChecks.explicitSilver(directEnd.getSettlement());
         report.check(directEnd.getBattleId() == x && directEnd.getSettlement().getPlayerId() == a.id(), "挂机打完：直连收到 150",
-                "outcome=" + directEnd.getOutcome() + " rounds=" + directEnd.getSettlement().getTotalRounds() + " gold_gain="
-                        + directEnd.getSettlement().getGoldGain() + (beforeMargin ? "，离战斗期限还有 " + (battleDeadlineMs - System.currentTimeMillis()) / 1000
+                "outcome=" + directEnd.getOutcome() + " rounds=" + directEnd.getSettlement().getTotalRounds() + " 结算里的银两="
+                        + silver + (beforeMargin ? "，离战斗期限还有 " + (battleDeadlineMs - System.currentTimeMillis()) / 1000
                         + " s" : ""), REF);
-        // 打输 / 平局 / 本人阵亡时 gold_gain = 0：金币见证不了「恰好一次」（scene-after-150 分不清整笔丢失与已落盘，battle-after-store 撑不开窗口）。
+        // 打输 / 平局 / 本人阵亡时没有银两：金币见证不了「恰好一次」（scene-after-150 分不清整笔丢失与已落盘，battle-after-store 撑不开窗口）。
         // 这里失败 → fight 步不干净 → 两个变体的 arm 都在写断点之前返回，编排脚本不会杀进程
-        String witness = BattleCrashChecks.witnessProblem(directEnd.getOutcome(), directEnd.getSettlement().getGoldGain());
-        report.check(witness == null, "这一局打赢且 gold_gain > 0：金币见证得了「恰好一次」（否则不写断点）", witness == null ? "outcome="
-                + directEnd.getOutcome() + " gold_gain=" + directEnd.getSettlement().getGoldGain() : witness, REF);
+        String witness = BattleCrashChecks.witnessProblem(directEnd.getOutcome(), silver);
+        report.check(witness == null, "这一局打赢且结算里有银两：金币见证得了「恰好一次」（否则不写断点）", witness == null ? "outcome="
+                + directEnd.getOutcome() + " 结算里的银两=" + silver : witness, REF);
     }
 
     /**
      * 读状态文件并核对它能拿来下结论：{@code version} 是本版的判定版本（旧版 robot 写的在 {@link BattleCrashChecks#read} 里就被拒，抛出、同样停在
-     * state 步）；属于这个变体、停在期望的阶段；这一局的 gold_gain &gt; 0（本版 arm 不会写出 0，防手改的文件：
-     * gold_gain = 0 时 0 条 150、金币不变既可能是已落盘也可能是整笔丢失）；battle-after-store（期望阶段 observed）另要 arm 记下的结局是 rescued
+     * state 步）；属于这个变体、停在期望的阶段；这一局的 silver_gain &gt; 0（本版 arm 不会写出 0，防手改的文件：
+     * silver_gain = 0 时 0 条 150、金币不变既可能是已落盘也可能是整笔丢失）；battle-after-store（期望阶段 observed）另要 arm 记下的结局是 rescued
      * （early / missing 时 arm 已失败，verify 自己的三步在 early 时照样会过）。任何一条不成立，调用方都停在 state 步、不去登录。
      */
     private void loadState(Variant expectedVariant, Stage expectedStage) throws RobotException {
@@ -569,8 +571,8 @@ public final class BattleCrashScenario {
             // 别的变体 / 没走完的 arm 留下的文件：下面两条对它没有意义
             return;
         }
-        String witness = BattleCrashChecks.goldWitnessProblem(state.goldGain());
-        report.check(witness == null, "状态文件里这一局的 gold_gain > 0（金币见证得了「恰好一次」）", witness == null ? "gold_gain=" + state.goldGain()
+        String witness = BattleCrashChecks.goldWitnessProblem(state.silverGain());
+        report.check(witness == null, "状态文件里这一局的 silver_gain > 0（金币见证得了「恰好一次」）", witness == null ? "silver_gain=" + state.silverGain()
                 : witness, REF);
         if (expectedStage == Stage.OBSERVED) {
             String observed = BattleCrashChecks.observedProblem(state.outcome());

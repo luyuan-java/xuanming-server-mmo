@@ -2,77 +2,68 @@ package com.game.login.handler;
 
 import com.game.api.proto.GateNodeInfo;
 import com.game.api.proto.SessionContext;
-import com.game.common.token.GateTokens;
+import com.game.common.token.GateTokenIssuer;
 import com.game.discovery.drain.GateDrainMarks;
 import com.game.discovery.gate.GateInflight;
 import com.game.discovery.gate.GatePicker;
+import com.game.discovery.gate.GateSource;
 import com.game.login.dispatch.ClientMessageHandler;
 import com.game.login.dispatch.HandlerReply;
-import com.game.proto.GateTokenPayload;
+import com.game.login.metrics.LoginMetrics;
+import com.game.login.metrics.LoginMetrics.GateMigrationSign;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.login.GateMigrationRequest;
 import com.game.proto.login.GateMigrationResponse;
 import com.game.proto.login.GateMigrationResult;
-import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
-import java.time.Duration;
-import java.time.InstantSource;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Function;
-import java.util.function.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 服务端内部 RPC {@code ClientPlayerLogin.RequestGateMigration} 处理器（对齐 {@code docs/design/gate-drain-session-migration.md}）：
+ * {@code ClientPlayerLogin.RequestGateMigration}（只有 gate 发，客户端直发由 gate 按非法包拒收）：排空中的 gate 为一条在线连接要一张去
+ * 同区另一台 gate 的票，拿到后推 124 让客户端自己换过去（C++ {@code docs/design/gate-drain-session-migration.md} §4.4，同 Go
+ * {@code signGateMigration}）。
+ *
+ * <p>请求体为空，区、gate 与玩家都取 gate 填的会话上下文。不写 Redis、不改会话：重复请求只多签一张没人用的票。判定次序：
  * <ol>
- *   <li>开关默认开启，关闭时回 {@code GATE_MIGRATION_RESULT_DISABLED}；</li>
- *   <li>直读 Redis {@link GateDrainMarks} 校验调用方 (zone, node_id, instance_id) 正在排空，读不到或不匹配拒签；</li>
- *   <li>调 {@link GatePicker#pickForMigration} 剔除自身/排空/满载且绝不回落、优先新一代构建；</li>
- *   <li>游戏中连接（{@code session.getPlayerId() != 0}）票据绑定本人，选角连接核对登录态后 {@code player_id = 0}；
- *       {@code target_zone_id = 0}（到达走本区短重连、回原场景）。</li>
+ *   <li>开关关着 → {@code DISABLED}（gate 停止本轮迁移）；没配签票密钥、会话缺 gate 身份、选角界面的连接没登录 → {@code UNSPECIFIED}
+ *       （没登录的不签：迁移不能变成一条绕过排队拿票的路）；</li>
+ *   <li>本区 gate 目录与<b>全部</b> gate 的排空标记现读，任一读不到就不签（{@code UNSPECIFIED}）：不知道谁在排空时，不能把人迁过去；</li>
+ *   <li>调用方不在本区目录里（节点号与实例都要对上），或没在排空 → {@code NOT_DRAINING}（gate 停止本轮迁移）；</li>
+ *   <li>剔除调用方、排空中与满载的，优先不在换下来的构建上的，随机二选一，<b>不回落</b>；没有合格的 → {@code NO_TARGET}（这个人稍后再试）；</li>
+ *   <li>签票：游戏中的连接绑这名玩家，选角界面的连接绑账号。</li>
  * </ol>
  */
 public final class GateMigrationHandler implements ClientMessageHandler<GateMigrationRequest> {
 
     private static final Logger log = LoggerFactory.getLogger(GateMigrationHandler.class);
 
-    public static final boolean DEFAULT_ENABLED = true;
-    public static final Duration DEFAULT_TICKET_TTL = Duration.ofSeconds(60);
-
+    /** 排空标记的现读（{@link GateDrainMarks#draining}）；读不到要抛，不能当成没人在排空。 */
     @FunctionalInterface
     public interface DrainMarkReader {
         Map<Integer, GateDrainMarks.Mark> draining(int zoneId, List<Integer> nodeIds);
     }
 
-    private final int zoneId;
     private final boolean enabled;
+    private final GateSource gates;
     private final DrainMarkReader drainMarks;
-    private final Function<Integer, List<GateNodeInfo>> gateDirectory;
-    private final GateTokens tokens;
-    private final GateInflight inflight;
-    private final InstantSource clock;
-    private final Duration ticketTtl;
-    private final Predicate<String> lobbyAccountChecker;
+    /** null = 没配 gate 令牌密钥。 */
+    private final GateTokenIssuer issuer;
+    private final GateInflight inflight = new GateInflight();
+    private final LoginMetrics metrics;
 
-    public GateMigrationHandler(int zoneId, boolean enabled, DrainMarkReader drainMarks,
-                                Function<Integer, List<GateNodeInfo>> gateDirectory,
-                                GateTokens tokens, GateInflight inflight,
-                                InstantSource clock, Duration ticketTtl,
-                                Predicate<String> lobbyAccountChecker) {
-        this.zoneId = zoneId;
+    public GateMigrationHandler(boolean enabled, GateSource gates, DrainMarkReader drainMarks, GateTokenIssuer issuer,
+                                LoginMetrics metrics) {
         this.enabled = enabled;
+        this.gates = Objects.requireNonNull(gates, "gates");
         this.drainMarks = Objects.requireNonNull(drainMarks, "drainMarks");
-        this.gateDirectory = Objects.requireNonNull(gateDirectory, "gateDirectory");
-        this.tokens = Objects.requireNonNull(tokens, "tokens");
-        this.inflight = inflight;
-        this.clock = Objects.requireNonNull(clock, "clock");
-        this.ticketTtl = ticketTtl == null ? DEFAULT_TICKET_TTL : ticketTtl;
-        this.lobbyAccountChecker = lobbyAccountChecker == null ? acc -> acc != null && !acc.isBlank() : lobbyAccountChecker;
+        this.issuer = issuer;
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
     }
 
     @Override
@@ -92,86 +83,79 @@ public final class GateMigrationHandler implements ClientMessageHandler<GateMigr
 
     @Override
     public CompletableFuture<HandlerReply> handle(SessionContext session, GateMigrationRequest request) {
-        return CompletableFuture.completedFuture(HandlerReply.of(evaluate(session)));
+        return CompletableFuture.completedFuture(HandlerReply.of(sign(session)));
     }
 
+    /** 处理器出错时 gate 按「没要到票」退避这条会话。 */
     @Override
     public Optional<Message> failureBody(TipInfoMessage tip) {
-        return Optional.of(GateMigrationResponse.newBuilder()
-                .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_UNSPECIFIED)
-                .build());
+        return Optional.of(GateMigrationResponse.getDefaultInstance());
     }
 
-    public GateMigrationResponse evaluate(SessionContext session) {
+    private GateMigrationResponse sign(SessionContext session) {
         if (!enabled) {
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_DISABLED)
-                    .build();
+            return refused(GateMigrationResult.GATE_MIGRATION_RESULT_DISABLED, GateMigrationSign.DISABLED);
         }
+        if (issuer == null) {
+            log.error("cannot sign gate migration tickets: gate token secret is not configured");
+            return unspecified(GateMigrationSign.NO_SECRET);
+        }
+        int zoneId = session.getZoneId();
         int callerNodeId = session.getGateNodeId();
         String callerInstanceId = session.getGateInstanceId();
-        if (callerNodeId == 0 || callerInstanceId == null || callerInstanceId.isBlank()) {
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_NOT_DRAINING)
-                    .build();
-        }
-        Map<Integer, GateDrainMarks.Mark> marks;
-        try {
-            marks = drainMarks.draining(zoneId, List.of(callerNodeId));
-        } catch (RuntimeException e) {
-            log.warn("gate_migration_drain_mark_read_failed zone={} node={} err={}", zoneId, callerNodeId, e.toString());
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_NOT_DRAINING)
-                    .build();
-        }
-        GateDrainMarks.Mark mark = marks == null ? null : marks.get(callerNodeId);
-        if (mark == null || !callerInstanceId.equals(mark.instanceId())) {
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_NOT_DRAINING)
-                    .build();
+        if (zoneId == 0 || callerNodeId == 0 || callerInstanceId.isBlank()) {
+            log.error("gate migration refused, incomplete gate identity zone={} gate={} instance={}", zoneId, callerNodeId,
+                    callerInstanceId);
+            return unspecified(GateMigrationSign.NO_IDENTITY);
         }
         long playerId = session.getPlayerId();
-        if (playerId == 0L && !lobbyAccountChecker.test(session.getAccount())) {
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_UNSPECIFIED)
-                    .build();
+        if (playerId == 0 && session.getAccount().isBlank()) {
+            return unspecified(GateMigrationSign.NOT_LOGGED_IN);
         }
-        List<GateNodeInfo> gates;
+
+        List<GateNodeInfo> zoneGates;
         try {
-            gates = gateDirectory.apply(zoneId);
+            List<GateNodeInfo> directory = gates.listGates(zoneId);
+            Map<Integer, GateDrainMarks.Mark> marks =
+                    drainMarks.draining(zoneId, directory.stream().map(GateNodeInfo::getNodeId).distinct().toList());
+            zoneGates = directory.stream().map(gate -> {
+                GateDrainMarks.Mark mark = marks.get(gate.getNodeId());
+                return gate.toBuilder().setDraining(mark != null && mark.appliesTo(gate.getInstanceId())).build();
+            }).toList();
         } catch (RuntimeException e) {
-            log.warn("gate_migration_directory_read_failed zone={} err={}", zoneId, e.toString());
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_NO_TARGET)
-                    .build();
+            log.error("gate migration refused, cannot read gate directory or draining marks zone={}", zoneId, e);
+            return unspecified(GateMigrationSign.FAILED);
         }
-        Optional<GateNodeInfo> targetOpt = GatePicker.pickForMigration(zoneId, callerNodeId, gates, inflight);
-        if (targetOpt.isEmpty()) {
-            return GateMigrationResponse.newBuilder()
-                    .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_NO_TARGET)
-                    .build();
+        if (zoneGates.stream().noneMatch(gate -> gate.getNodeId() == callerNodeId
+                && gate.getInstanceId().equals(callerInstanceId) && gate.getDraining())) {
+            return refused(GateMigrationResult.GATE_MIGRATION_RESULT_NOT_DRAINING, GateMigrationSign.NOT_DRAINING);
         }
-        GateNodeInfo target = targetOpt.get();
-        long nowSec = clock.instant().getEpochSecond();
-        long expSec = nowSec + ticketTtl.toSeconds();
-        // target_zone_id 恒为 0：客户端重连后走本区短重连、回原场景
-        ByteString payloadBytes = GateTokenPayload.newBuilder()
-                .setGateNodeId(target.getNodeId())
-                .setZoneId(zoneId)
-                .setExpireTimestamp(expSec)
-                .setPlayerId(playerId)
-                .setTargetZoneId(0)
-                .build()
-                .toByteString();
-        ByteString sigBytes = tokens.sign(payloadBytes);
+        Optional<GateNodeInfo> picked = GatePicker.pickForMigration(zoneId, callerNodeId, zoneGates, inflight);
+        if (picked.isEmpty()) {
+            return refused(GateMigrationResult.GATE_MIGRATION_RESULT_NO_TARGET, GateMigrationSign.NO_TARGET);
+        }
+        GateNodeInfo target = picked.get();
+        GateTokenIssuer.IssuedGateToken ticket =
+                issuer.issueMigration(target.getNodeId(), zoneId, playerId, session.getAccount());
+        inflight.record(target.getNodeId());
+        metrics.gateMigrationSigned(GateMigrationSign.OK);
         return GateMigrationResponse.newBuilder()
                 .setResult(GateMigrationResult.GATE_MIGRATION_RESULT_OK)
                 .setTargetGateIp(target.getClientHost())
                 .setTargetGatePort(target.getClientPort())
-                .setTokenPayload(payloadBytes)
-                .setTokenSignature(sigBytes)
-                .setTokenDeadline(expSec)
                 .setTargetGateWsUrl(target.getClientWsUrl())
+                .setTokenPayload(ticket.payload())
+                .setTokenSignature(ticket.signature())
+                .setTokenDeadline(ticket.deadlineEpochSec())
                 .build();
+    }
+
+    private GateMigrationResponse unspecified(GateMigrationSign outcome) {
+        return refused(GateMigrationResult.GATE_MIGRATION_RESULT_UNSPECIFIED, outcome);
+    }
+
+    private GateMigrationResponse refused(GateMigrationResult result, GateMigrationSign outcome) {
+        metrics.gateMigrationSigned(outcome);
+        return GateMigrationResponse.newBuilder().setResult(result).build();
     }
 }

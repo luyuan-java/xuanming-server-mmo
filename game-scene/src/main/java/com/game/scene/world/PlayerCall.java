@@ -55,6 +55,7 @@ public final class PlayerCall {
         }
         checkResponseType(method, response);
         replied = true;
+        world.observeTip(method.serviceName(), method.methodName(), SceneMessageIds.replyTipId(response));
         world.sendTo(player, SceneMessageIds.reply(method.messageId(), requestId, response));
     }
 

@@ -10,7 +10,10 @@ import com.game.robot.client.RobotException;
 import com.game.robot.flow.EnteredPlayer;
 import com.game.robot.flow.PlayerFlow;
 import com.game.robot.flow.Timings;
+import com.google.protobuf.Empty;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 资产防护端到端：
@@ -20,6 +23,7 @@ import java.time.Duration;
  *       绑钻本来就在名单上（运维的真实封禁）时不演练。</li>
  *   <li>获取异常检测：GM 一次加钻石 100001（超过缺省累计阈值 100000）→ scene 指标 {@code game_scene_gain_anomalies_total}
  *       恰好 +1；线外再加一次不再告警（越线只告警一次）。</li>
+ *   <li>客户端直接发退役的三个 GM 回档号：gate 不回包、不断线（回档只走 game-data 运维接口）。</li>
  * </ol>
  * 需要服务端放行 GM（dev / test）、Redis 与 game-data 在跑；运维令牌同 audit 场景。
  */
@@ -38,6 +42,9 @@ public final class GuardScenario {
     private static final String BLOCK_PATH = "/admin/gain-blocks/currency/" + BOUND_DIAMOND;
     private static final String REF_BLOCK = "PARITY「全服产出封禁」行";
     private static final String REF_ANOMALY = "PARITY「获取异常检测」行";
+    private static final String REF_ROLLBACK = "data-ops-spec §6.2";
+    /** 执行回档 / 列快照 / 查流水的客户端号，契约里只剩墓碑。 */
+    private static final List<Integer> RETIRED_GM_ROLLBACK = List.of(112, 115, 117);
 
     private final PlayerFlow flow;
     private final String account;
@@ -87,8 +94,6 @@ public final class GuardScenario {
             }
 
             phaseRef = REF_ANOMALY;
-
-            phaseRef = REF_ANOMALY;
             double before = anomalies();
             int first = add(c, DIAMOND, OVER_DEFAULT_AMOUNT);
             int second = add(c, DIAMOND, 1);
@@ -96,6 +101,9 @@ public final class GuardScenario {
             report.check(first == 0 && second == 0 && delta == 1,
                     "一次加钻石 " + OVER_DEFAULT_AMOUNT + " 越过累计阈值告警一次，线外再加不重复告警",
                     "tip=" + first + "/" + second + "，告警 +" + delta, REF_ANOMALY);
+
+            phaseRef = REF_ROLLBACK;
+            retiredRollbackMessages(report, player);
         } catch (RobotException e) {
             report.fail("流程", e.getMessage(), phaseRef);
         } finally {
@@ -104,6 +112,20 @@ public final class GuardScenario {
             }
         }
         return report;
+    }
+
+    private void retiredRollbackMessages(CheckReport report, EnteredPlayer player) throws RobotException {
+        GameConnection c = player.connection();
+        int mark = c.inbox().size();
+        List<Long> requests = new ArrayList<>();
+        for (int id : RETIRED_GM_ROLLBACK) {
+            requests.add(c.send(id, Empty.getDefaultInstance()));
+        }
+        boolean answered = c.await(mark, r -> requests.contains(r.requestId()) || RETIRED_GM_ROLLBACK.contains(r.messageId()),
+                Duration.ofSeconds(2)).isPresent();
+        flow.listSkills(player);
+        report.check(!answered && c.isOpen(), "客户端直接发 GM 回档号 " + RETIRED_GM_ROLLBACK + "：2 秒内没有应答，连接照常可用",
+                answered ? "收到了应答" : "77 照常应答", REF_ROLLBACK);
     }
 
     /** 封禁 → 被拒 → 别的币种照常 → 解封 → 恢复。生效要在通知时限内（兜底重读 10s 才生效说明通知没起作用）。 */

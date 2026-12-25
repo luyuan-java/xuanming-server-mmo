@@ -35,6 +35,8 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
+      # 发布轨道：deploy/k8s/release-track-alerts.yaml 按它比较 canary 与 stable；取值同 ReleaseTrack.fromEnv
+      release_track: ${MMORPG_RELEASE_TRACK:stable}
 
 game:
   # 按方法热关停（运维止血阀）：每秒全量读 Redis 哈希 game:killswitch；失联超过 60 s 整体放行（fail-open）

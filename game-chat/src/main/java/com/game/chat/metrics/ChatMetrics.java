@@ -1,6 +1,8 @@
 package com.game.chat.metrics;
 
+import com.game.discovery.workshard.GaugeFreshness;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.Duration;
@@ -8,6 +10,7 @@ import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * game-chat 的低基数指标。对应基线 {@code chat_send_total{channel,outcome}} / {@code chat_pull_total{channel,outcome}}
@@ -20,6 +23,7 @@ public final class ChatMetrics {
     static final String PULLS = "game.chat.pulls";
     static final String REQUESTS = "game.chat.requests";
     static final String PLATFORM_RECHECKS = "game.chat.world.platform.rechecks";
+    static final String PLATFORM_RECHECK_LAG = "game.chat.world.platform.recheck.lag.seconds";
 
     public static final String UNROUTED = "unrouted";
 
@@ -36,8 +40,6 @@ public final class ChatMetrics {
         OK,
         /** 同 request_id 重发且首发已写入：按成功回、不重复写。 */
         DUPLICATE,
-        /** 同 request_id 重发时首发还没写完：回 1008 让客户端稍后重试。 */
-        IN_FLIGHT,
         NO_SESSION,
         BAD_REQUEST,
         CHANNEL_UNAVAILABLE,
@@ -64,6 +66,8 @@ public final class ChatMetrics {
     private final Map<Channel, Map<Outcome, Counter>> pulls = new EnumMap<>(Channel.class);
     private final Map<PlatformRecheckOutcome, Counter> platformRechecks = new EnumMap<>(PlatformRecheckOutcome.class);
     private final ConcurrentHashMap<String, Timer> requests = new ConcurrentHashMap<>();
+    private final AtomicLong platformRecheckLagMs = new AtomicLong();
+    private volatile GaugeFreshness platformRecheckLagFreshness;
 
     public ChatMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -71,17 +75,32 @@ public final class ChatMetrics {
             Map<Outcome, Counter> send = new EnumMap<>(Outcome.class);
             Map<Outcome, Counter> pull = new EnumMap<>(Outcome.class);
             for (Outcome outcome : Outcome.values()) {
-                send.put(outcome, Counter.builder(SENDS).description("发言的结局")
+                send.put(outcome, Counter.builder(SENDS).description("Chat send requests by channel and outcome")
                         .tag("channel", tag(channel)).tag("outcome", tag(outcome)).register(registry));
-                pull.put(outcome, Counter.builder(PULLS).description("拉取历史的结局")
+                pull.put(outcome, Counter.builder(PULLS).description("Chat history pulls by channel and outcome")
                         .tag("channel", tag(channel)).tag("outcome", tag(outcome)).register(registry));
             }
             sends.put(channel, send);
             pulls.put(channel, pull);
         }
         for (PlatformRecheckOutcome outcome : PlatformRecheckOutcome.values()) {
-            platformRechecks.put(outcome, Counter.builder(PLATFORM_RECHECKS).description("世界频道异步平台补审结局")
+            platformRechecks.put(outcome, Counter.builder(PLATFORM_RECHECKS).description("Platform rechecks of world chat messages by outcome")
                     .tag("outcome", tag(outcome)).register(registry));
+        }
+        Gauge.builder(PLATFORM_RECHECK_LAG, platformRecheckLagMs, lag -> lag.get() / 1000.0)
+                .description("Age in seconds of the oldest world chat message still waiting for its platform recheck outcome, 0 when none is waiting")
+                .register(registry);
+    }
+
+    /** 开始轮询补审时调用一次：认领一直失败时，直接读滞后的告警要有人知道。 */
+    public void expectPlatformRecheckLag() {
+        platformRecheckLagFreshness = GaugeFreshness.expect(registry, "chat.platform_recheck_lag", Duration.ofMinutes(5));
+    }
+
+    public void worldPlatformRecheckLag(long lagMs) {
+        platformRecheckLagMs.set(lagMs);
+        if (platformRecheckLagFreshness != null) {
+            platformRecheckLagFreshness.refreshed();
         }
     }
 
@@ -106,7 +125,7 @@ public final class ChatMetrics {
         Timer timer = requests.get(key);
         if (timer == null) {
             timer = requests.computeIfAbsent(key, k -> Timer.builder(REQUESTS)
-                    .description("chat 处理客户端请求的耗时与结果")
+                    .description("Time taken by chat to handle a client request, by method and result")
                     .tag("method", method).tag("result", tag(result))
                     .serviceLevelObjectives(LATENCY_BUCKETS).register(registry));
         }

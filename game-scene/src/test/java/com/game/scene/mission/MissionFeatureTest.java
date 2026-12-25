@@ -8,6 +8,7 @@ import com.game.api.proto.ClientForward;
 import com.game.api.proto.PlayerEnter;
 import com.game.api.proto.PlayerLeave;
 import com.game.common.RunMode;
+import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ActiveMission;
 import com.game.player.store.state.BagState;
 import com.game.player.store.state.MissionState;
@@ -19,7 +20,10 @@ import com.game.proto.GetMissionListResponse;
 import com.game.proto.MessageContent;
 import com.game.proto.MissionActionRequest;
 import com.game.proto.MissionObjectiveInfo;
+import com.game.proto.PlayerActivityCategory;
+import com.game.proto.PlayerActivityEntryKind;
 import com.game.proto.PlayerActivityInfo;
+import com.game.proto.PlayerActivityRewardType;
 import com.game.proto.PlayerActivityStatus;
 import com.game.proto.PlayerMissionInfo;
 import com.game.proto.PlayerMissionStatus;
@@ -44,6 +48,7 @@ import com.game.scene.world.SceneWorld;
 import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.Vec3;
 import com.game.scene.world.WorldTestAccess;
+import com.game.table.ActivityScheduleTable;
 import com.google.protobuf.Message;
 import java.util.List;
 import java.util.Map;
@@ -187,13 +192,13 @@ class MissionFeatureTest {
             assertThat(reasons.get(id)).isEmpty();
         }
         for (int id : new int[] {1, 2, 6, 10, 11}) {
-            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo("任务所需玩法暂未开放");
+            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo(MissionFeature.REASON_NOT_OPEN);
         }
         for (int id : new int[] {3, 5}) {
-            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo("当前条件下暂不可接取");
+            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo(MissionFeature.REASON_NOT_ACCEPTABLE);
         }
         for (int id : new int[] {15, 16, 17}) {
-            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo("活动尚未排期，敬请期待");
+            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo(ActivitySchedules.REASON_UNSCHEDULED);
         }
         PlayerMissionInfo seven = row(response, 7);
         assertThat(seven.getMissionType()).isEqualTo(1);
@@ -226,9 +231,51 @@ class MissionFeatureTest {
             assertThat(info.getStartsAtMs()).isZero();
             assertThat(info.getEndsAtMs()).isZero();
             assertThat(info.getCanParticipate()).isFalse();
-            assertThat(info.getUnavailableReason()).isEqualTo("活动尚未排期，敬请期待");
-            assertThat(info.getName()).isEmpty();
+            assertThat(info.getUnavailableReason()).isEqualTo(ActivitySchedules.REASON_UNSCHEDULED);
+            assertThat(info.getName()).as("排期表的名字还空着，不下发").isEmpty();
+            assertThat(info.getDefinitionKey()).isEqualTo("activity.mission." + info.getActivityId() + ".initial");
+            assertThat(info.getConfigurationRevision()).isEqualTo(1);
+            assertThat(info.getEntryKind()).isEqualTo(PlayerActivityEntryKind.PLAYER_ACTIVITY_ENTRY_MISSION);
+            assertThat(info.getCompletionCountKnown()).isTrue();
+            assertThat(info.getCompletedCount()).isZero();
+            assertThat(info.getCompletionLimit()).isEqualTo(1);
+            assertThat(info.getCompletionPeriod()).isEqualTo(ActivityFeature.PERIOD_ONCE_PER_CHARACTER);
+            assertThat(info.getRewardsList()).singleElement().satisfies(item -> {
+                assertThat(item.getItemConfigId()).isEqualTo(1);
+                assertThat(item.getCount()).isEqualTo(4);
+            });
+            assertThat(info.getRewardTypesList())
+                    .containsExactly(PlayerActivityRewardType.PLAYER_ACTIVITY_REWARD_ITEM);
         });
+    }
+
+    @Test
+    void 活动名与说明下发排期表令牌_排期非法仍留活动号_奖励非法说明原因() throws Exception {
+        ActivityScheduleTable named = MissionFixtures.schedule(15, true, 1, Long.MAX_VALUE).toBuilder()
+                .setName("春日试炼").setDescription("打败三只妖兽").setIconKey("activity_spring")
+                .setCategory(PlayerActivityCategory.PLAYER_ACTIVITY_CATEGORY_LIMITED_VALUE).setVitalityPoints(20)
+                .setDefinitionKey("activity.mission.15.initial").setConfigurationRevision(2).build();
+        start(null, edit().schedule(named).schedule(MissionFixtures.schedule(16, true, 100, 100)).openSchedule(17)
+                .removeReward(9).mission(mission(17).setRewardId(9)).build());
+
+        GetActivityListResponse response = activities();
+
+        PlayerActivityInfo fifteen = activity(response, 15);
+        assertThat(fifteen.getName()).isEqualTo(ServerTextIds.encodeTable("ActivitySchedule", 15, "name"));
+        assertThat(fifteen.getDescription()).isEqualTo(ServerTextIds.encodeTable("ActivitySchedule", 15, "description"));
+        assertThat(fifteen.getIconKey()).isEqualTo("activity_spring");
+        assertThat(fifteen.getCategory()).isEqualTo(PlayerActivityCategory.PLAYER_ACTIVITY_CATEGORY_LIMITED);
+        assertThat(fifteen.getVitalityPoints()).isEqualTo(20);
+        assertThat(fifteen.getCanParticipate()).isTrue();
+
+        PlayerActivityInfo sixteen = activity(response, 16);
+        assertThat(sixteen).isEqualTo(PlayerActivityInfo.newBuilder().setActivityId(16).setMissionId(16)
+                .setUnavailableReason(ActivitySchedules.REASON_INVALID).build());
+
+        PlayerActivityInfo seventeen = activity(response, 17);
+        assertThat(seventeen.getStatus()).isEqualTo(PlayerActivityStatus.PLAYER_ACTIVITY_OPEN);
+        assertThat(seventeen.getCanParticipate()).isFalse();
+        assertThat(seventeen.getUnavailableReason()).isEqualTo(ActivityFeature.REASON_REWARD_INVALID);
     }
 
     @Test
@@ -253,15 +300,15 @@ class MissionFeatureTest {
         assertThat(twelve.getStatus()).isEqualTo(PlayerMissionStatus.PLAYER_MISSION_ACTIVE);
         assertThat(twelve.getCanAccept()).isFalse();
         assertThat(twelve.getCanClaim()).isFalse();
-        assertThat(twelve.getUnavailableReason()).isEqualTo("完成任务目标后领取奖励");
+        assertThat(twelve.getUnavailableReason()).isEqualTo(MissionFeature.REASON_ACTIVE);
         assertThat(twelve.getObjectivesList()).containsExactly(MissionObjectiveInfo.newBuilder()
                 .setObjectiveIndex(0).setConditionId(1).setCategory(1).setTarget(1).build());
         Map<Integer, String> reasons = reasons(response);
         for (int id : new int[] {1, 4, 6, 7, 8, 9, 10, 11}) {
-            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo("请先完成同类型任务");
+            assertThat(reasons.get(id)).as("mission %d", id).isEqualTo(MissionFeature.REASON_TYPE_OCCUPIED);
         }
-        assertThat(reasons.get(2)).isEqualTo("任务所需玩法暂未开放");
-        assertThat(reasons.get(5)).isEqualTo("当前条件下暂不可接取");
+        assertThat(reasons.get(2)).isEqualTo(MissionFeature.REASON_NOT_OPEN);
+        assertThat(reasons.get(5)).isEqualTo(MissionFeature.REASON_NOT_ACCEPTABLE);
         assertThat(response.getMissionsList()).filteredOn(PlayerMissionInfo::getCanAccept)
                 .extracting(PlayerMissionInfo::getMissionId).containsExactly(13, 14);
 
@@ -279,7 +326,7 @@ class MissionFeatureTest {
     }
 
     @Test
-    void 完成后待领可领_领奖回已完成_物品到账一条任务奖励流水_重复领12000() throws Exception {
+    void 完成后待领可领_领奖回已完成_物品到账一件一条任务奖励流水_重复领12000() throws Exception {
         start(null);
         accept(0, 12);
         service.onMonsterKilled(player(), 1, 1);
@@ -298,11 +345,11 @@ class MissionFeatureTest {
         PlayerMissionInfo done = row(response, 12);
         assertThat(done.getStatus()).isEqualTo(PlayerMissionStatus.PLAYER_MISSION_COMPLETED);
         assertThat(done.getCanClaim()).isFalse();
-        assertThat(done.getUnavailableReason()).isEqualTo("任务已完成");
+        assertThat(done.getUnavailableReason()).isEqualTo(MissionFeature.REASON_COMPLETED);
         assertThat(items()).isEqualTo(4);
-        assertThat(audit.items).filteredOn(item -> item.reason() == Reason.QUEST_REWARD).singleElement()
-                .satisfies(item -> {
-                    assertThat(item.quantity()).isEqualTo(4);
+        assertThat(audit.items).filteredOn(item -> item.reason() == Reason.QUEST_REWARD).hasSize(4)
+                .allSatisfy(item -> {
+                    assertThat(item.quantity()).isEqualTo(1);
                     assertThat(item.extra()).isEqualTo("{\"mission_id\":12}");
                 });
         assertFailure(claim(0, 12), 12000);
@@ -416,7 +463,7 @@ class MissionFeatureTest {
         assertThat(fifteen.getUnavailableReason()).isEmpty();
         assertThat(fifteen.getStartsAtMs()).isEqualTo(1);
         assertThat(fifteen.getEndsAtMs()).isEqualTo(Long.MAX_VALUE);
-        assertThat(activity(fresh, 16).getUnavailableReason()).isEqualTo("活动所需玩法或当前状态暂不满足参与条件");
+        assertThat(activity(fresh, 16).getUnavailableReason()).isEqualTo(ActivityFeature.REASON_NOT_PARTICIPATABLE);
         assertThat(row(list(), 16).getUnavailableReason()).as("开放中但接取闸 1003：任务页原因是空串（同基线）").isEmpty();
         assertThat(row(list(), 15).getCanAccept()).isTrue();
 
@@ -426,8 +473,8 @@ class MissionFeatureTest {
 
         GetActivityListResponse after = activities();
         assertThat(activity(after, 15).getCanParticipate()).isFalse();
-        assertThat(activity(after, 15).getUnavailableReason()).isEqualTo("请在任务页查看活动进度");
-        assertThat(activity(after, 17).getUnavailableReason()).isEqualTo("请在任务页查看活动进度");
+        assertThat(activity(after, 15).getUnavailableReason()).isEqualTo(ActivityFeature.REASON_SEE_MISSIONS);
+        assertThat(activity(after, 17).getUnavailableReason()).isEqualTo(ActivityFeature.REASON_SEE_MISSIONS);
         GetMissionListResponse list = list();
         assertThat(row(list, 15).getStatus()).isEqualTo(PlayerMissionStatus.PLAYER_MISSION_ACTIVE);
     }
@@ -437,8 +484,8 @@ class MissionFeatureTest {
         start(null, edit().openSchedule(16).openSchedule(17).build());
         assertThat(accept(0, 16).getErrorMessage().getId()).isZero();
 
-        assertThat(activity(activities(), 17).getUnavailableReason()).isEqualTo("请先完成同类型活动任务");
-        assertThat(row(list(), 17).getUnavailableReason()).as("任务页的类型占用先于活动分支").isEqualTo("请先完成同类型任务");
+        assertThat(activity(activities(), 17).getUnavailableReason()).isEqualTo(ActivityFeature.REASON_TYPE_OCCUPIED);
+        assertThat(row(list(), 17).getUnavailableReason()).as("任务页的类型占用先于活动分支").isEqualTo(MissionFeature.REASON_TYPE_OCCUPIED);
     }
 
     private MessageContent call(String service, String method, Message request) {

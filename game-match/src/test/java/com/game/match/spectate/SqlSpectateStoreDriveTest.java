@@ -7,12 +7,14 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.game.api.BattleNodeService;
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.LoopLiveness;
 import com.game.match.global.GlobalWatchAuthority;
 import com.game.match.global.GlobalWatchAuthority.RequestCursor;
 import com.game.match.global.GlobalWatchAuthority.RequestPurge;
@@ -90,6 +92,17 @@ class SqlSpectateStoreDriveTest {
     @AfterEach
     void close() {
         store.close();
+    }
+
+    @Test
+    void 恢复循环某一轮抛出Error_记下来_下一拍照常() {
+        when(authority.pendingTail(any())).thenThrow(new AssertionError("恢复代码的 bug")).thenReturn(null);
+
+        store.start();
+
+        verify(authority, timeout(10_000).atLeast(2)).pendingTail(any());
+        assertThat(store.liveness()).extracting(LoopLiveness::loop).containsExactly("watch_recovery", "watch_request_purge");
+        assertThat(store.liveness().getFirst().panicCount()).isEqualTo(1);
     }
 
     @Test

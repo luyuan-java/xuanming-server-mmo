@@ -24,28 +24,30 @@ import org.junit.jupiter.api.Test;
 /** uint64 资源落地与事件的数值边界；通过真实药品/周期路径验证共用原语。 */
 class BattleResourceArithmeticTest {
 
+    private final BattleContext ctx = new BattleContext(new MemoryBattleData(), BattleConstants.MATCH_MODE_PVE_SOLO, 1);
+
     @Test
     void 预测不改状态_实际治疗不丢高位气血的低位() {
         long before = (1L << 53) + 1;
         BattleUnit unit = unit(before, before + 10, 0, 100);
         assertThat(unit.landedHeal(1.99)).isEqualTo(1);
         assertThat(unit.health()).isEqualTo(before);
-        assertThat(unit.applyHeal(1.99)).isEqualTo(1);
+        assertThat(ctx.applyHeal(unit, 1.99)).isEqualTo(1);
         assertThat(unit.health()).isEqualTo(before + 1);
-        assertThat(unit.applyHeal(.99)).isZero();
+        assertThat(ctx.applyHeal(unit, .99)).isZero();
         assertThat(unit.health()).isEqualTo(before + 1);
     }
 
     @Test
     void 高位治疗先截断缺口_不会溢出或超过上限() {
         BattleUnit unit = unit(-4L, -1L, 0, 100);
-        assertThat(unit.applyHeal(Double.MAX_VALUE)).isEqualTo(3);
+        assertThat(ctx.applyHeal(unit, Double.MAX_VALUE)).isEqualTo(3);
         assertThat(unit.health()).isEqualTo(-1L);
-        assertThat(unit.applyHeal(1)).isZero();
+        assertThat(ctx.applyHeal(unit, 1)).isZero();
         assertThat(unit.health()).isEqualTo(-1L);
 
         unit.setHealth(0);
-        assertThat(unit.applyHeal(Double.MAX_VALUE)).isEqualTo(-1L);
+        assertThat(ctx.applyHeal(unit, Double.MAX_VALUE)).isEqualTo(-1L);
         assertThat(unit.health()).isEqualTo(-1L);
     }
 
@@ -53,15 +55,15 @@ class BattleResourceArithmeticTest {
     void 非正非有限及死亡目标不治疗_超上限也不拉低() {
         BattleUnit unit = unit(50, 100, 0, 100);
         for (double raw : new double[]{0, -0.0, -1, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
-            assertThat(unit.applyHeal(raw)).as("raw=%s", raw).isZero();
+            assertThat(ctx.applyHeal(unit, raw)).as("raw=%s", raw).isZero();
             assertThat(unit.health()).isEqualTo(50);
         }
         unit.state().setIsDead(true);
-        assertThat(unit.applyHeal(10)).isZero();
+        assertThat(ctx.applyHeal(unit, 10)).isZero();
         assertThat(unit.health()).isEqualTo(50);
         unit.state().setIsDead(false);
         unit.setHealth(101);
-        assertThat(unit.applyHeal(10)).isZero();
+        assertThat(ctx.applyHeal(unit, 10)).isZero();
         assertThat(unit.health()).isEqualTo(101);
     }
 

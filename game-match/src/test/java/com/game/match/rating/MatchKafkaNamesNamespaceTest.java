@@ -26,7 +26,7 @@ class MatchKafkaNamesNamespaceTest {
 
     @Test
     void 消费组缺省与client_id随命名空间_两个命名空间互不影响() {
-        MatchProperties.Rating unset = new MatchProperties.Rating(null, null, null, null, null);
+        MatchProperties.Rating unset = new MatchProperties.Rating(null, null, null);
         RatingConfiguration.RatingKafkaIds ids = RatingConfiguration.kafkaIds(unset, NSTEST, "i-1");
         assertThat(ids.group()).isEqualTo("nstest-match-rating");
         assertThat(ids.clientId()).isEqualTo("nstest-match-rating-i-1");

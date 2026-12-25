@@ -1,9 +1,11 @@
 package com.game.scene.team;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.api.proto.ChannelKind;
 import com.game.api.proto.ChannelState;
+import com.game.api.proto.ExitGameReason;
 import com.game.api.proto.PlayerEnter;
 import com.game.api.proto.PlayerLeave;
 import com.game.api.proto.WorldChannel;
@@ -14,6 +16,8 @@ import com.game.proto.TeleportS2C;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.metrics.SceneMetrics.TeamFollowResult;
 import com.game.scene.metrics.SceneMetrics.TeleportReason;
+import com.game.scene.skill.SkillService;
+import com.game.scene.skill.SkillTables;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakePlayerRepository;
 import com.game.scene.testing.FakeSceneTables;
@@ -27,6 +31,7 @@ import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
 import com.game.scene.world.Vec3;
 import com.game.scene.world.WorldTestAccess;
+import com.game.table.ConfigTables;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -38,8 +43,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -70,6 +79,7 @@ class TeamFollowServiceTest {
     private final Deque<Runnable> logicQueue = new ArrayDeque<>();
     private final Executor logic = logicQueue::add;
 
+    private final ManualClock clock = new ManualClock();
     private SimpleMeterRegistry meters;
     private FakePlayerRepository repo;
     private final RecordingSink sink = new RecordingSink();
@@ -94,7 +104,7 @@ class TeamFollowServiceTest {
 
     private SceneWorld newWorld(TeamFollow follow, SceneMetrics metrics) {
         return new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo,
-                new AtomicLong(1000)::incrementAndGet, new ManualClock(), metrics, PlayerInitializer.NONE,
+                new AtomicLong(1000)::incrementAndGet, clock, metrics, PlayerInitializer.NONE,
                 PlayerSnapshots.NONE, PlayerLocations.NONE, follow);
     }
 
@@ -365,11 +375,173 @@ class TeamFollowServiceTest {
         settle();
         readLog.clear();
 
-        team(LEADER, LEADER, M1);   // 只更新权威数据，尚未送入队提示；没有后台轮询。
+        team(LEADER, LEADER, M1);   // 只更新权威数据，尚未送入队提示；定期对账也只刷新、不拉人（见下）。
         settle();
 
         assertThat(readLog).isEmpty();
         assertThat(sceneOf(M1)).isSameAs(map2);
+    }
+
+    // ---- 缓存的成员关系自己收敛（主仓 docs/design/team-system.md §F.2 末「组队读什么时候再读」）
+
+    /** 过 {@code millis} 之后走一次每秒巡检（生产由 SceneNode 的每秒任务调用）。 */
+    private void sweepAfter(long millis) {
+        clock.advanceMillis(millis);
+        world.sweepConnectionLostHolds();
+    }
+
+    @Test
+    void 没读成_按1_2_4_8_16_30秒一直重试_读成的那次补做跟随() {
+        team(LEADER, LEADER, M1);
+        enter(LEADER, map1);
+        settle();
+        failing.add(M1);
+        ScenePlayer member = enter(M1, map2);
+        settle();
+        readLog.clear();
+
+        for (int seconds : new int[] {1, 2, 4, 8, 16, 30, 30, 30}) {
+            sweepAfter(seconds * 1000L - 1);
+            assertThat(readLog).as("不满 %s 秒不读", seconds).isEmpty();
+            sweepAfter(1);
+            assertThat(readLog).as("满 %s 秒读一次", seconds).containsExactly(M1);
+            settle();
+            readLog.clear();
+        }
+        assertThat(member.scene()).isSameAs(map2);
+
+        failing.clear();
+        sweepAfter(30_000);
+        settle();
+        assertThat(member.scene()).as("没有新提示，也补上了进场时没做成的跟随").isSameAs(map1);
+    }
+
+    @Test
+    void 读成后约5分钟对账_提示丢了也收敛到权威_只改缓存不拉人() {
+        enter(LEADER, map1);
+        ScenePlayer member = enter(M1, map2);
+        settle();
+        team(LEADER, LEADER, M1);           // 入队提示丢了
+        readLog.clear();
+
+        long delayMillis = (300 + Long.remainderUnsigned(M1, 60)) * 1000;
+        sweepAfter(delayMillis - 1);
+        assertThat(readLog).doesNotContain(M1);
+        sweepAfter(1);
+        settle();
+
+        assertThat(member.teamId()).isEqualTo(TEAM);
+        assertThat(member.scene()).isSameAs(map2);
+    }
+
+    @Test
+    void 重试排着时来的提示_没读成不推后重试_读成就结清并补做跟随() {
+        team(LEADER, LEADER, M1);
+        enter(LEADER, map1);
+        settle();
+        failing.add(M1);
+        ScenePlayer member = enter(M1, map2);   // 第 1 次没读成
+        settle();
+        sweepAfter(1000);                       // 第 2 次没读成：2 秒后再读
+        settle();
+        sweepAfter(1500);
+        world.refreshTeam(M1, false);           // 提示触发的这次也没读成：不推后、不算第 3 次
+        settle();
+        readLog.clear();
+        sweepAfter(500);
+        assertThat(readLog).containsExactly(M1);
+        settle();                               // 第 3 次没读成：4 秒后再读
+        failing.clear();
+        world.refreshTeam(M1, false);           // 「仅刷新」的提示读成了：连同没做成的跟随一起结清
+        settle();
+        assertThat(member.scene()).isSameAs(map1);
+        readLog.clear();
+        sweepAfter(4000);
+        assertThat(readLog).as("已结清，原来排着的重试作废").isEmpty();
+    }
+
+    @Test
+    void 队长的成员关系一直没读成_队员也按退避重试_读成后补做跟随() {
+        enter(LEADER, map1);
+        ScenePlayer member = enter(M1, map2);
+        settle();
+        team(LEADER, LEADER, M1);
+        failing.add(LEADER);
+        world.refreshTeam(M1, true);            // 自己读成了，队长没读成：跟随没做成
+        settle();
+        readLog.clear();
+
+        for (int second = 1; second <= 31; second++) {
+            sweepAfter(1000);
+            settle();
+        }
+        assertThat(readLog.stream().filter(id -> id == M1)).as("第 1、3、7、15、31 秒").hasSize(5);
+        assertThat(member.scene()).isSameAs(map2);
+
+        failing.clear();
+        for (int second = 1; second <= 30; second++) {
+            sweepAfter(1000);
+            settle();
+        }
+        assertThat(member.scene()).isSameAs(map1);
+    }
+
+    @Test
+    void 离开本节点后_排着的重读作废() {
+        failing.add(M1);
+        ScenePlayer member = enter(M1, map1);
+        settle();
+        world.onPlayerLeave(LINK, PlayerLeave.newBuilder().setSessionId(member.session().sessionId()).setPlayerId(M1)
+                .setVoluntary(true).build());
+        readLog.clear();
+
+        sweepAfter(1000);
+
+        assertThat(readLog).isEmpty();
+    }
+
+    /** 队伍服务给留队的人只发刷新提示：队形按队长建，所以换了队长要当场重建（主仓 {@code Decision.LeaderChanged}）。 */
+    @Test
+    void 队长换人_旧队形解散_新队长不再被带着走_其他人接到新队长身后() {
+        team(LEADER, LEADER, M1, M2);
+        for (long id : List.of(LEADER, M1, M2)) {
+            world.teamFollowCoordinator().setFollowIntent(world, enter(id, map1), true);
+        }
+        settle();
+        assertThat(List.of(LEADER, M1, M2)).filteredOn(world.teamFollowCoordinator()::isDriven).containsExactly(M1, M2);
+
+        team(M1, LEADER, M1, M2);               // 名单与成员 epoch 都不变，只有队长变
+        for (long id : List.of(LEADER, M1, M2)) {
+            world.refreshTeam(id, false);
+        }
+        settle();
+
+        assertThat(List.of(LEADER, M1, M2)).filteredOn(world.teamFollowCoordinator()::isDriven).containsExactly(LEADER, M2);
+        assertThat(world.teamFollowCoordinator().activeFormationCount()).isEqualTo(1);
+    }
+
+    @Test
+    void 存储队列积压过线_组队读当场拒收_存取档照常排队() {
+        ThreadPoolExecutor storage = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            Executor teamReads = TeamFollowService.yieldingReads(storage, 1);
+            storage.execute(() -> {
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            teamReads.execute(() -> { });
+            teamReads.execute(() -> { });
+            assertThatThrownBy(() -> teamReads.execute(() -> { })).isInstanceOf(RejectedExecutionException.class);
+            storage.execute(() -> { });
+            assertThat(storage.getQueue()).hasSize(3);
+        } finally {
+            release.countDown();
+            storage.shutdownNow();
+        }
     }
 
     @Test
@@ -464,7 +636,7 @@ class TeamFollowServiceTest {
     }
 
     @Test
-    void 保留成员与队长转让提示只刷新_离队清掉提示_不产生移动() {
+    void 保留成员的提示只刷新_离队清掉提示_不产生移动() {
         ScenePlayer leader = enter(LEADER, map1);
         ScenePlayer member = enter(M1, map2);
         settle();
@@ -474,9 +646,6 @@ class TeamFollowServiceTest {
         settle();
         assertThat(member.teamId()).isEqualTo(TEAM);
         assertThat(leader.teamId()).isEqualTo(TEAM);
-        assertThat(member.scene()).isSameAs(map2);
-        team(M1, LEADER, M1);
-        world.refreshTeam(LEADER, false);
         world.refreshTeam(M1, false);
         settle();
         assertThat(leader.scene()).isSameAs(map1);
@@ -487,6 +656,43 @@ class TeamFollowServiceTest {
         assertThat(member.teamId()).isZero();
         assertThat(count(TeamFollowResult.FOLLOWED)).isZero();
         assertThat(count(TeamFollowResult.REGROUPED)).isZero();
+    }
+
+    /** 主仓 Decision.LeaderChanged：留在队里的全员各做一次跟随检查，旧队长也接到新队长那里。 */
+    @Test
+    void 队长换人后旧队长接到新队长所在的场景_新队长自己不动() {
+        ScenePlayer oldLeader = enter(LEADER, map1);
+        ScenePlayer newLeader = enter(M1, map2);
+        settle();
+        team(LEADER, LEADER, M1);
+        world.refreshTeam(LEADER, false);
+        world.refreshTeam(M1, false);
+        settle();
+        team(M1, LEADER, M1);
+        world.refreshTeam(LEADER, false);
+        world.refreshTeam(M1, false);
+        settle();
+        assertThat(oldLeader.scene()).isSameAs(map2);
+        assertThat(newLeader.scene()).isSameAs(map2);
+        assertThat(count(TeamFollowResult.FOLLOWED)).isEqualTo(1);
+    }
+
+    /** 主仓 Decision.FormationChanged：队长没换、只换了队形，留队的人同样做一次跟随检查；队形没变就只刷新。 */
+    @Test
+    void 换跟随队形后留队的人做一次跟随检查_没变就不拉人() {
+        enter(LEADER, map1);
+        ScenePlayer member = enter(M1, map2);
+        settle();
+        team(LEADER, LEADER, M1);
+        world.refreshTeam(M1, false);
+        settle();
+        assertThat(member.scene()).isSameAs(map2);
+        memberships.computeIfPresent(M1, (id, old) -> new TeamMembership(old.teamId(), old.epoch(), false,
+                old.info().toBuilder().setFollowFormation(1).build()));
+        world.refreshTeam(M1, false);
+        settle();
+        assertThat(member.scene()).isSameAs(map1);
+        assertThat(count(TeamFollowResult.FOLLOWED)).isEqualTo(1);
     }
 
     @Test
@@ -539,6 +745,53 @@ class TeamFollowServiceTest {
         assertThat(TeamFollowService.shouldRegroup(24, true)).isFalse();
         assertThat(TeamFollowService.shouldRegroup(24.000001, true)).isTrue();
         assertThat(TeamFollowService.shouldRegroup(0, false)).isTrue();
+    }
+
+    /** 正式互斥表里「加入跟随」与「战斗」互斥（主仓 team-follow-server-trail.md §3.4、§3.5）。 */
+    @Test
+    void 声明了跟随的队员还在战斗中_不接上也不瞬移到队长脚下_离开战斗后接上() {
+        java.nio.file.Path tables = java.nio.file.Path.of("../config-data/tables");
+        SkillService skills = new SkillService(SkillTables.from(ConfigTables.load(tables)), new ManualClock(),
+                SceneMetrics.noop(), Contracts.IDS);
+        world.attachSkills(skills);
+        team(LEADER, LEADER, M1);
+        ScenePlayer leader = enter(LEADER, map1);
+        ScenePlayer member = enter(M1, map1);
+        settle();
+        world.teamFollowCoordinator().setFollowIntent(world, member, true);
+        Vec3 far = leader.position().plus(new Vec3(50, 0, 0));
+        world.teleportWithinScene(member, far, null, TeleportReason.ADMIN);
+        member.skillState().addActionState(SkillService.STATE_COMBAT);
+
+        world.refreshTeam(M1, true);
+        settle();
+        assertThat(member.position()).isEqualTo(far);
+        assertThat(world.teamFollowCoordinator().isDriven(member)).isFalse();
+        assertThat(count(TeamFollowResult.REGROUPED)).isZero();
+
+        world.step(); // 没有施法、没有交手：离开「战斗」
+        world.refreshTeam(M1, true);
+        settle();
+        assertThat(world.teamFollowCoordinator().isDriven(member)).isTrue();
+        assertThat(member.skillState().actionStates()).containsExactly(SkillService.STATE_TEAM_FOLLOW);
+    }
+
+    @Test
+    void 没声明跟随的队员断线后不再瞬移到队长脚下() {
+        world.withConnectionLostHold(true);
+        team(LEADER, LEADER, M1);
+        ScenePlayer leader = enter(LEADER, map1);
+        ScenePlayer member = enter(M1, map1);
+        settle();
+        Vec3 far = leader.position().plus(new Vec3(50, 0, 0));
+        world.teleportWithinScene(member, far, null, TeleportReason.ADMIN);
+        world.onPlayerLeave(LINK, PlayerLeave.newBuilder().setSessionId(member.session().sessionId()).setPlayerId(M1)
+                .setReason(ExitGameReason.EXIT_GAME_REASON_DISCONNECTED).build());
+        assertThat(member.session()).isNull();
+        world.refreshTeam(M1, true);
+        settle();
+        assertThat(member.position()).isEqualTo(far);
+        assertThat(count(TeamFollowResult.REGROUPED)).isZero();
     }
 
     @Test

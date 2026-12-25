@@ -50,8 +50,6 @@ final class PlayerRedisKeys {
                 new Spec(keys.battleSettlements(playerId),
                         "旧待结算战斗奖励（hash 字段=battle_id；已退休，非资产权威）：BattleSettlementEvent 契约已删除，值仅按原字节保留（UTF-8 或 base64）",
                         null, null, null),
-                new Spec(keys.teamPlayer(playerId), "组队归属（hash tid=队伍号、epoch）", null, null, null),
-                new Spec(keys.teamInvite(playerId), "待处理的组队邀请（zset 成员=队伍号，分数=到期时刻）", null, null, null),
                 new Spec(keys.guildOfPlayer(playerId), "玩家所属帮会缓存（0 = 无帮会也缓存）", null, null, null),
                 new Spec(keys.matchTicket(playerId), "匹配票据（hash：排队 / 已就绪、队列键、对局号等）", null, null, null),
                 new Spec(keys.matchChallengeTarget(playerId), "待处理的切磋邀请（值=切磋号，60 s）", null, null, null),

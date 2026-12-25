@@ -32,7 +32,7 @@ class UnifiedEconomyBattleEngineTest {
     @BeforeAll
     static void loadTables() {
         tables = ConfigTables.load(Path.of("../config-data/tables"));
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
     }
 
     private static BattlePlayerSnapshot player(long id, int team, long hp, long speed, long physAtk, long magicAtk) {
@@ -111,9 +111,10 @@ class UnifiedEconomyBattleEngineTest {
         assertThat(r2Result.getEventsList())
                 .noneMatch(e -> e.getSourceId() == bossId && e.getEventType() == eBattleEventType.BATTLE_EVENT_ATTACK);
 
-        // 结算字段 26–29 冻结准确
+        // 手动回合照记，但打怪局的结算不带（C++ BuildSettlement 只在非 PVE 写）
         BattleSettlementData settlement = solo.buildSettlement(1001L);
-        assertThat(settlement.getManualActionRounds()).isEqualTo(2);
+        assertThat(solo.encounterForTest().manualActionRounds(1001L)).isEqualTo(2);
+        assertThat(settlement.getManualActionRounds()).isZero();
         assertThat(settlement.getBattleDifficulty()).isEqualTo(1);
         assertThat(settlement.getBossTrialKind()).isEqualTo(BattleConstants.BOSS_TRIAL_KIND_BREAK_REJUV);
     }
@@ -132,7 +133,7 @@ class UnifiedEconomyBattleEngineTest {
         stanceEngine.encounterForTest().tryDispelBossStance(stanceEngine.findUnitForTest(2001L), stanceBoss);
         assertThat(stanceEngine.encounterForTest().bossStanceType()).isZero();
         assertThat(stanceEngine.encounterForTest().guardStanceDispelled()).isTrue();
-        assertThat(stanceEngine.buildSettlement(2001L).getEffectiveCombatContribution()).isTrue();
+        assertThat(stanceEngine.encounterForTest().hasEffectiveContribution(2001L)).isTrue();
 
         // 105 破阵·灵障：R1 护卫附加灵障护盾；R2 玩家攻击首领时护盾先吸收并触发 SHIELD 事件
         CreateBattleRequest barrierReq = CreateBattleRequest.newBuilder()
@@ -150,7 +151,8 @@ class UnifiedEconomyBattleEngineTest {
         assertThat(r2.getEventsList()).anyMatch(e -> e.getEventType() == eBattleEventType.BATTLE_EVENT_SHIELD
                 && e.getAbsorbed() > 0L);
         assertThat(barrierEngine.encounterForTest().bossBarrierShield()).isLessThan(initialShield);
-        assertThat(barrierEngine.buildSettlement(2002L).getEffectiveCombatContribution()).isTrue();
+        assertThat(barrierEngine.encounterForTest().hasEffectiveContribution(2002L)).isTrue();
+        assertThat(barrierEngine.buildSettlement(2002L).getEffectiveCombatContribution()).as("打怪局的结算不带").isFalse();
     }
 
     @Test
@@ -200,9 +202,9 @@ class UnifiedEconomyBattleEngineTest {
         int weakDamageType = p1 == 1 ? com.game.common.combat.CombatDamageRules.MAGIC_DAMAGE
                 : com.game.common.combat.CombatDamageRules.PHYSICAL_DAMAGE;
         long boosted = engine.encounterForTest().applyDamageModifiers(
-                engine.findUnitForTest(4001L), engine.findUnitForTest(4002L), 1000L, strongDamageType, true);
+                engine.findUnitForTest(4001L), engine.findUnitForTest(4002L), 1000L, strongDamageType, true, false, true, null, false, false);
         long unboosted = engine.encounterForTest().applyDamageModifiers(
-                engine.findUnitForTest(4001L), engine.findUnitForTest(4002L), 1000L, weakDamageType, true);
+                engine.findUnitForTest(4001L), engine.findUnitForTest(4002L), 1000L, weakDamageType, true, false, true, null, false, false);
         assertThat(boosted).isEqualTo(1150L);
         assertThat(unboosted).isEqualTo(1000L);
 
@@ -214,13 +216,24 @@ class UnifiedEconomyBattleEngineTest {
         assertThat(r3.getActivePolarity()).isEqualTo(p1 == 1 ? 2 : 1);
         assertThat(r3.getNextPolaritySwitchRound()).isEqualTo(5);
 
-        // 打满 16 回合双方存活判平局
+        // 打满 16 回合双方存活判平局；4001 手动出手 4 回合，4002 只手动防御 1 回合（负平局奖励的防挂机口径）
         for (int round = 3; round <= 16 && engine.outcome() == eBattleOutcome.BATTLE_OUTCOME_ONGOING; round++) {
+            if (round <= 6) {
+                engine.submitAction(4001L, BattleAction.newBuilder()
+                        .setActionType(eBattleActionType.BATTLE_ACTION_ATTACK).setTargetId(4002L).build());
+            }
+            if (round == 3) {
+                engine.submitAction(4002L, BattleAction.newBuilder()
+                        .setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build());
+            }
             engine.resolveCurrentRound();
         }
         assertThat(engine.outcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_DRAW);
         BattleSettlementData s = engine.buildSettlement(4001L);
         assertThat(s.getTotalRounds()).isEqualTo(16);
         assertThat(s.getBossTrialKind()).isEqualTo(BattleConstants.BOSS_TRIAL_KIND_POLARITY_5V5);
+        assertThat(s.getManualActionRounds()).isEqualTo(4);
+        assertThat(s.getEffectiveCombatContribution()).isTrue();
+        assertThat(engine.buildSettlement(4002L).getManualActionRounds()).isEqualTo(1);
     }
 }

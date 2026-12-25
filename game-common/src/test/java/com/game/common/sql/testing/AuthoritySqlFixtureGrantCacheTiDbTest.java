@@ -13,7 +13,7 @@ class AuthoritySqlFixtureGrantCacheTiDbTest {
             Assumptions.assumeTrue(false,"true TiDB is not configured");
         }
         String user=System.getProperty("game.it.mysql.user","root"),password=System.getenv().getOrDefault("GAME_MYSQL_PASSWORD","");
-        var options=AuthoritySqlFixture.Options.fromEnvironment(root,user,password,"game_grant_cache",false,List.of(1));
+        var options=AuthoritySqlFixture.Options.fromEnvironment(root,user,password,"game_grant_cache",false);
         try(var lease=AuthoritySqlFixture.beginUnpublished(options)){
             lease.withSchema((c,p,d)->{
                 for(int i=0;i<12;i++)try(var statement=c.createStatement()){

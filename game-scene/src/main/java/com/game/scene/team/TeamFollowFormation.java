@@ -7,22 +7,31 @@ import java.util.List;
 import java.util.OptionalInt;
 
 /**
- * 服务器驱动的组队跟随队形纯逻辑（对齐 C++ {@code TeamFollowFormation}，{@code team_follow_formation.{h,cpp}}）。
+ * 服务器驱动的组队跟随队形纯逻辑（对齐 C++ {@code TeamFollowFormation}，{@code team_follow_formation.{h,cpp}}；
+ * 规则见 {@code docs/design/afk-follow-ws-and-clockcheck.md} §8）。只回答「队员此刻该站在哪」，不碰导航、网络与时钟。
  *
- * <p>最多容纳 4 名随从（5 人队除队长外），按 {@code (joinSeq, playerId)} 排槽位，默认槽间距 1.8m、追赶速度 7.5m/s、
- * 最大落后 24m（超限由服务器直接瞬移放进槽位）；含 250ms/转弯 15°/变速 15% 移动广播节流判定。
+ * <p>第 k 名（从 0 起）队员的目标里程 = 队长里程 −（k + 1）× 间距（五行、雁行另有各自的落后与横向展开），按
+ * {@code (joinSeq, playerId)} 排名。只进不退：队长往回走时原地站着等。跟上之后与队长同速，追赶时至多 {@value #CATCH_UP_SPEED} m/s；
+ * 落后超过 {@value #MAX_LAG} m 就直接放进槽位。
+ *
+ * <p>侧翼（雁行、五行）的槽位在路的左右两侧，方向取前后各半米的轨迹，所以拐弯时槽位一两帧就甩到弯的另一侧。人不跟着甩：
+ * 从自己站的地方朝槽位走，每帧实际挪动和沿路走同一个上限；槽位甩到了身后就原地等它过来；走不通就沿来时验过的直线退回路上，
+ * 路宽了再从路上走出去。
  */
 public final class TeamFollowFormation {
 
+    /** 队伍上限 5 人，队长之外 4 人。 */
     public static final int MAX_MEMBERS = 4;
-    /** 2026-11-19 对齐主仓定案：沿路槽位间距 3.0 m（原 1.4/1.8 m），与 50 m 视野匹配。 */
+    /** 沿路槽位间距（米）。整列 4 × 3 = 12，落在 50 m 视野里，互相看得见。 */
     public static final double DEFAULT_SPACING = 3.0;
-    public static final double CATCH_UP_SPEED = 7.5;
+    /** 追赶速度上限（米/秒）：客户端基础移速 9 的 1.2 倍，比队长快一点才追得上。 */
+    public static final double CATCH_UP_SPEED = 10.8;
+    /** 落后超过这个路程（米）就不沿路追了，也不再为他保留轨迹，能动时直接放进槽位。 */
     public static final double MAX_LAG = 24.0;
     /** 20 FPS 下 5 帧 = 250ms 周期校正广播。 */
     public static final int BROADCAST_INTERVAL_FRAMES = 5;
-    /** 拐弯角度超过 15° 立即广播。 */
-    public static final double TURN_BROADCAST_COS = Math.cos(Math.toRadians(15.0));
+    /** 拐弯超过约 20° 立即广播。 */
+    public static final double TURN_BROADCAST_COS = 0.94;
     /** 水平速率变化超过 15% 立即广播。 */
     public static final double SPEED_CHANGE_RATIO = 0.15;
 
@@ -54,8 +63,13 @@ public final class TeamFollowFormation {
     public static final class Member {
         public final long playerId;
         public final int joinSeq;
+        /** 自己站在轨迹上的里程；站到侧翼时是对应的路上那一点。 */
         public double cursorOdo;
-        public double lateralOffset;
+        /**
+         * 离开队长走过的路时人实际站的点；{@code null} = 就站在 {@link #cursorOdo} 处（长蛇、窄道里）。
+         * 从 cursorOdo 处直着走到这一点走得通，所以随时能沿这条线退回路上。
+         */
+        public Vec3 offTrailPosition;
         public boolean suspended;
         public boolean needsPlacement;
 
@@ -66,10 +80,15 @@ public final class TeamFollowFormation {
         }
     }
 
-    public record Step(long playerId, Vec3 position, Vec3 trailPosition, double moved, boolean placed, boolean suspended) {
-        public Step(long playerId, Vec3 position, double moved, boolean placed, boolean suspended) {
-            this(playerId, position, position, moved, placed, suspended);
-        }
+    /**
+     * 一名队员这一帧的结果。
+     *
+     * @param position  这一帧之后应在的位置
+     * @param moved     这一帧的水平移动距离；0 = 站着
+     * @param placed    直接放进槽位（按瞬移处理，不当成走路）
+     * @param suspended 暂停中，原地站着
+     */
+    public record Step(long playerId, Vec3 position, double moved, boolean placed, boolean suspended) {
     }
 
     public record BroadcastState(boolean moving, double vx, double vy) {
@@ -163,13 +182,6 @@ public final class TeamFollowFormation {
         return members.removeIf(m -> m.playerId == playerId);
     }
 
-    public void setSuspended(long playerId, boolean suspended) {
-        Member m = find(playerId);
-        if (m != null) {
-            m.suspended = suspended;
-        }
-    }
-
     public double slotLag(int rank) {
         return switch (style) {
             case ECHELON -> (rank / 2 + 1) * spacing;
@@ -205,12 +217,8 @@ public final class TeamFollowFormation {
     }
 
     /** 按 1.0x -> 0.5x -> 0.0x 导航校验安全横向展开，贴墙/窄道自动收拢回队长安全轨迹点。 */
-    public Vec3 resolveSlotPoint(double odo, double desiredLateral, TeamFollowTrail.WalkableCheck walkable,
-                                 double[] appliedLateralOut) {
+    public Vec3 resolveSlotPoint(double odo, double desiredLateral, TeamFollowTrail.WalkableCheck walkable) {
         Vec3 base = trail.pointAt(odo);
-        if (appliedLateralOut != null && appliedLateralOut.length > 0) {
-            appliedLateralOut[0] = 0.0;
-        }
         if (Math.abs(desiredLateral) < 1e-4 || (trail.headOdo() - trail.tailOdo()) < TeamFollowTrail.MIN_STEP) {
             return base;
         }
@@ -229,9 +237,6 @@ public final class TeamFollowFormation {
             double offset = desiredLateral * scale;
             Vec3 candidate = new Vec3(base.x() + rx * offset, base.y() + ry * offset, base.z());
             if (walkable == null || walkable.walkable(base, candidate)) {
-                if (appliedLateralOut != null && appliedLateralOut.length > 0) {
-                    appliedLateralOut[0] = offset;
-                }
                 return candidate;
             }
         }
@@ -239,7 +244,21 @@ public final class TeamFollowFormation {
     }
 
     public Vec3 slotPosition(int rank, TeamFollowTrail.WalkableCheck walkable) {
-        return resolveSlotPoint(slotOdo(rank), targetLateral(rank), walkable, null);
+        return resolveSlotPoint(slotOdo(rank), targetLateral(rank), walkable);
+    }
+
+    /** 把 {@code member} 直接放进第 {@code rank} 名的槽位，返回槽位点；调用方按瞬移处理。 */
+    public Vec3 placeInSlot(Member member, int rank, TeamFollowTrail.WalkableCheck walkable) {
+        Vec3 position = slotPosition(rank, walkable);
+        standAt(member, slotOdo(rank), position);
+        member.needsPlacement = false;
+        return position;
+    }
+
+    /** 记下队员对应的里程和实际站的点；就站在路上时 {@link Member#offTrailPosition} 留空。 */
+    private void standAt(Member member, double odo, Vec3 position) {
+        member.cursorOdo = odo;
+        member.offTrailPosition = position.equals(trail.pointAt(odo)) ? null : position;
     }
 
     public double protectOdo() {
@@ -279,7 +298,6 @@ public final class TeamFollowFormation {
         double headAdvance = Math.max(0.0, trail.headOdo() - headBefore);
         double maxStep = Math.max(headAdvance, CATCH_UP_SPEED * Math.max(0.0, deltaSeconds));
 
-        double[] appliedOut = new double[1];
         List<Step> out = new ArrayList<>(members.size());
         for (int rank = 0; rank < members.size(); rank++) {
             Member m = members.get(rank);
@@ -288,47 +306,63 @@ public final class TeamFollowFormation {
                 if (!m.needsPlacement && slot - m.cursorOdo > MAX_LAG) {
                     m.needsPlacement = true;
                 }
-                Vec3 p = trail.pointAt(m.cursorOdo);
-                out.add(new Step(m.playerId, p, p, 0.0, false, true));
+                out.add(new Step(m.playerId, trail.pointAt(m.cursorOdo), 0.0, false, true));
                 continue;
             }
             if (m.needsPlacement || slot - m.cursorOdo > MAX_LAG) {
-                m.cursorOdo = slot;
-                m.needsPlacement = false;
-                Vec3 trailPos = trail.pointAt(slot);
-                Vec3 resolved = resolveSlotPoint(slot, targetLateral(rank), walkable, appliedOut);
-                m.lateralOffset = appliedOut[0];
-                out.add(new Step(m.playerId, resolved, trailPos, 0.0, true, false));
+                out.add(new Step(m.playerId, placeInSlot(m, rank, walkable), 0.0, true, false));
                 continue;
             }
-            double next = m.cursorOdo < slot ? Math.min(slot, m.cursorOdo + maxStep) : m.cursorOdo;
-            double odoAdvance = next - m.cursorOdo;
-            m.cursorOdo = next;
-            Vec3 trailPos = trail.pointAt(next);
-
-            Vec3 safeTargetPoint = resolveSlotPoint(next, targetLateral(rank), walkable, appliedOut);
-            double safeTargetLateral = appliedOut[0];
-            double lateralDiff = safeTargetLateral - m.lateralOffset;
-            double desiredNextLateral = Math.abs(lateralDiff) <= maxStep
-                    ? safeTargetLateral
-                    : m.lateralOffset + Math.copySign(maxStep, lateralDiff);
-            Vec3 resolved = resolveSlotPoint(next, desiredNextLateral, walkable, appliedOut);
-            double appliedLateral = appliedOut[0];
-            if (Math.abs(appliedLateral - desiredNextLateral) > 1e-4
-                    && Math.abs(desiredNextLateral - safeTargetLateral) > 1e-4) {
-                resolved = safeTargetPoint;
-                appliedLateral = safeTargetLateral;
-            }
-            double lateralMoved = Math.abs(appliedLateral - m.lateralOffset);
-            m.lateralOffset = appliedLateral;
-            double moved = (odoAdvance > 0.0 || lateralMoved > 1e-4) ? Math.hypot(odoAdvance, lateralMoved) : 0.0;
-            out.add(new Step(m.playerId, resolved, trailPos, moved, false, false));
+            out.add(walkMember(m, rank, maxStep, walkable));
         }
         trail.pruneBefore(keepOdo());
         return out;
     }
 
-    /** 广播节流判定（起步/停步、250ms 周期、15° 拐弯、15% 速率变化）。 */
+    /** 一名能动的队员走一步，水平挪动不超过 {@code maxStep}。 */
+    private Step walkMember(Member m, int rank, double maxStep, TeamFollowTrail.WalkableCheck walkable) {
+        // 只进不退：在槽位上或比槽位靠前（队长往回走了）时原地等
+        double slot = slotOdo(rank);
+        double next = m.cursorOdo < slot ? Math.min(slot, m.cursorOdo + maxStep) : m.cursorOdo;
+        Vec3 trailNow = trail.pointAt(m.cursorOdo);
+        Vec3 trailNext = trail.pointAt(next);
+        Vec3 slotPoint = resolveSlotPoint(next, targetLateral(rank), walkable);
+        if (m.offTrailPosition == null && slotPoint.equals(trailNext)) {
+            // 人在路上，槽位也在路上（长蛇、窄道里）：沿路走，移动距离按里程算
+            double advanced = next - m.cursorOdo;
+            m.cursorOdo = next;
+            return new Step(m.playerId, trailNext, advanced, false, false);
+        }
+
+        Vec3 from = m.offTrailPosition != null ? m.offTrailPosition : trailNow;
+        // 队长拐弯会把弯内侧的槽位甩到队员身后：原地等它过来，不倒着走。里程没推进时（队长停了）不等，直接走到位
+        boolean slotBehind = (slotPoint.x() - from.x()) * (trailNext.x() - trailNow.x())
+                + (slotPoint.y() - from.y()) * (trailNext.y() - trailNow.y()) < 0.0;
+        Vec3 to = slotBehind ? from : stepToward(from, slotPoint, maxStep);
+
+        // 两条线都要走得通：这一步本身，以及从路上到新位置那条线（下一步退回路上要靠它；到槽位点的已经验过）
+        if ((to.equals(from) || walkable.walkable(from, to))
+                && (to.equals(slotPoint) || walkable.walkable(trailNext, to))) {
+            standAt(m, next, to);
+        } else if (m.offTrailPosition == null) {
+            to = trailNext; // 本来就在路上：继续沿路走
+            m.cursorOdo = next;
+        } else {
+            to = stepToward(from, trailNow, maxStep); // 沿验过的那条线退回路上，里程先不动
+            standAt(m, m.cursorOdo, to);
+        }
+        double moved = from.horizontalDistance(to);
+        return new Step(m.playerId, to, moved > 1e-4 ? moved : 0.0, false, false);
+    }
+
+    /** 从 {@code from} 朝 {@code to} 走一步，水平距离不超过 {@code maxStep}；够得着就到 {@code to}。 */
+    private static Vec3 stepToward(Vec3 from, Vec3 to, double maxStep) {
+        double distance = from.horizontalDistance(to);
+        return distance <= maxStep ? to
+                : from.plusScaled(new Vec3(to.x() - from.x(), to.y() - from.y(), to.z() - from.z()), maxStep / distance);
+    }
+
+    /** 广播节流判定（起步 / 停步、250ms 周期、拐弯、速率变化）：旁人按最后一条广播外推，只在外推会出错时才发。 */
     public static boolean shouldBroadcast(BroadcastState last, BroadcastState now, long framesSinceLast) {
         if (last.moving() != now.moving()) {
             return true;

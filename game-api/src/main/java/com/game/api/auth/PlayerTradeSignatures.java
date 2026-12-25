@@ -24,7 +24,8 @@ public final class PlayerTradeSignatures {
             .setSignature(mac(request(command, now, nonce))).build();
     }
     public boolean verify(PlayerTradeCommand command, PlayerTradeAuth auth, long now) {
-        return command != null && command.getOperationValue() > 0 && command.getOperationValue() <= 5
+        return command != null && command.getOperationValue() > 0
+            && command.getOperation() != PlayerTradeCommand.Operation.UNRECOGNIZED
             && auth != null && "trade".equals(auth.getCaller()) && auth.getNonce().matches("[0-9a-f]{32}")
             && auth.getTimestampMs() > 0 && auth.getTimestampMs() >= now - 60_000
             && auth.getTimestampMs() <= now + 60_000

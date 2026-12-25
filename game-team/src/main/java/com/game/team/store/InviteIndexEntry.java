@@ -1,11 +1,11 @@
 package com.game.team.store;
 
 /**
- * 被邀请人反查 ZSET {@code game:{team}:invite:<pid>} 里的一项（基线 store.go:408-414）。
+ * 被邀请人反查索引里的一项（基线 store.go InviteEntry）。
  *
- * @param teamId     队伍（ZSET 成员，无符号）
- * @param expireAtMs 邀请截止（score 按 float64 解析后截成整数，无符号）
- * @param score      Redis 返回的 score 原字符串（ISO-8859-1 解码，字节不变），只用于 {@link TeamStore#pruneInvite} 的 CAS 比较
+ * @param teamId     队伍（无符号）
+ * @param expireAtMs 邀请截止（毫秒，无符号）
+ * @param score      {@code expireAtMs} 的十进制串，只用于 {@link TeamStore#pruneInvite} 的比较
  */
 public record InviteIndexEntry(long teamId, long expireAtMs, String score) {
 }

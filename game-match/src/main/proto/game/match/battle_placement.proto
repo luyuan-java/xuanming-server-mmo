@@ -46,4 +46,8 @@ message BattlePlacement {
   bool spectate_chat_enabled = 15;
   // 参战真人玩家 ID 列表（与 player_names 同序），供观战交流室权威区分参战方与局外观众。
   repeated uint64 player_ids = 16;
+  // 群仙问道赛的正式局：开局后自动标成赛事局，排在观战列表最前。热身局不算。
+  bool spectate_featured = 17;
+  // 战斗节点在金丝雀发布轨道上：只有金丝雀会话能观战。
+  bool canary = 18;
 }

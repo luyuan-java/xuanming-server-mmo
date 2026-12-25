@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 class AuditDurabilityTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(1);
     private static final AuditTopics TOPICS = new AuditTopics(new KafkaNames(GameNamespace.of("auditcheck")));
-    private static final List<TopicSpec> SPECS = TOPICS.all(2, 2);
+    private static final List<TopicSpec> SPECS = AuditTopics.durable(TOPICS.all(2), 2);
 
     private static final class Broker implements TopicAdmin {
         final Map<String, Integer> partitions = new HashMap<>();

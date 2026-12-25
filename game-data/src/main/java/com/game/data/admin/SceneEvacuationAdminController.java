@@ -11,6 +11,7 @@ import com.game.discovery.NodeDirectory;
 import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.drain.SceneEvacuationMarks;
+import com.game.discovery.world.RedissonWorldChannelStore;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Duration;
 import java.util.Comparator;
@@ -46,19 +47,21 @@ public class SceneEvacuationAdminController {
     private static final Logger log = LoggerFactory.getLogger(SceneEvacuationAdminController.class);
     private final Supplier<NodeDirectory<SceneNodeInfo>> directory;
     private final Supplier<SceneEvacuationMarks> marks;
+    private final Supplier<RedissonWorldChannelStore> world;
     private final long minTtlSeconds;
 
     @Autowired
     public SceneEvacuationAdminController(ObjectProvider<RedissonClient> redis, RedisKeys keys,
             @Value("${game.data.scene-evacuate.min-ttl:30m}") Duration minTtl) {
         this(() -> new NodeDirectory<>(redis.getObject(), keys, NodeTypes.SCENE, SceneNodeInfo.parser()),
-                () -> new SceneEvacuationMarks(redis.getObject(), keys), minTtl);
+                () -> new SceneEvacuationMarks(redis.getObject(), keys), () -> new RedissonWorldChannelStore(redis.getObject(), keys), minTtl);
     }
 
     SceneEvacuationAdminController(Supplier<NodeDirectory<SceneNodeInfo>> directory,
-            Supplier<SceneEvacuationMarks> marks, Duration minTtl) {
+            Supplier<SceneEvacuationMarks> marks, Supplier<RedissonWorldChannelStore> world, Duration minTtl) {
         this.directory = memoize(directory);
         this.marks = memoize(marks);
+        this.world = memoize(world);
         this.minTtlSeconds = minTtl.toSeconds();
         if (minTtlSeconds < 1 || minTtlSeconds > MAX_TTL_SECONDS) {
             throw new IllegalArgumentException("game.data.scene-evacuate.min-ttl 须在 1 s – 86400 s");
@@ -166,6 +169,21 @@ public class SceneEvacuationAdminController {
         redis(() -> { marks.get().clear(zoneId, nodeId); return null; });
         audit.warn("scene evacuation cancel zone_id={} node_id={} operator={}", zoneNumber, nodeId,
                 ZoneAdminController.operator(request));
+        return ResponseEntity.noContent().build();
+    }
+
+    /** 关区收尾：场景管理不再调度这个区。还有 scene 活着时拒绝；重新开区时 scene 启动会自己登记回来。 */
+    @DeleteMapping(PATH + "/zones/{zoneId}")
+    public ResponseEntity<Void> unregisterZone(@PathVariable("zoneId") long zoneNumber, HttpServletRequest request) {
+        int zoneId = ZoneAdminController.requiredZone(zoneNumber);
+        redis(() -> {
+            if (!directory.get().list(zoneId).isEmpty()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "zone_has_scenes：本区还有存活的 scene，先停掉");
+            }
+            world.get().unregisterZone(zoneId);
+            return null;
+        });
+        audit.warn("scene zone unregister zone_id={} operator={}", zoneNumber, ZoneAdminController.operator(request));
         return ResponseEntity.noContent().build();
     }
 

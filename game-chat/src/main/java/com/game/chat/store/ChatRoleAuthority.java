@@ -4,6 +4,7 @@ import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
 import com.game.common.player.PlayerSessionAuthority;
 import com.game.discovery.sql.AuthorityJdbc;
+import java.sql.SQLException;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -93,6 +94,11 @@ public final class ChatRoleAuthority implements AutoCloseable {
             result.completeExceptionally(full);
         }
         return result;
+    }
+
+    /** 在调用线程上跑一个服务端内部事务（平台补审的后台线程用）：不进工作池，不占玩家请求的线程。 */
+    public <T> T transact(Deadline deadline, AuthorityJdbc.Work<T> action) throws SQLException {
+        return sql.tx(deadline, action);
     }
 
     @Override public void close() {

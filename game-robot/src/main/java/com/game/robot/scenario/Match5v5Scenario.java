@@ -41,7 +41,7 @@ public final class Match5v5Scenario {
     static final String MARKER = "MATCH_5V5";
     /** 5V5 凑满一局的人数。 */
     public static final int PLAYERS = 10;
-    static final int PVP_CONFIG = 0;
+    static final int QUEUE_CONFIG = BattleSmokeScenario.QUEUE_CONFIG;
 
     private final RobotClient client;
     private final PlayerFlow flow;
@@ -132,7 +132,7 @@ public final class Match5v5Scenario {
         List<Integer> marks = new ArrayList<>();
         for (Bot bot : bots) {
             marks.add(bot.mark());
-            JoinQueueResponse joined = MatchSupport.join(bot, ids, MatchMode.MATCH_MODE_5V5, PVP_CONFIG);
+            JoinQueueResponse joined = MatchSupport.join(bot, ids, MatchMode.MATCH_MODE_5V5, QUEUE_CONFIG);
             String problem = BattleSmokeChecks.joinAcceptedProblem(joined);
             if (problem != null) {
                 report.fail("第 2 步 " + bot.name + " 发 157 {mode = 1, config = 0} 受理", problem, "match-spec §2.2");

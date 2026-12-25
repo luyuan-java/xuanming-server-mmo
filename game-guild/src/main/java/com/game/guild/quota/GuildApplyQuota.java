@@ -100,7 +100,7 @@ public final class GuildApplyQuota {
         long now = System.nanoTime();
         long last = lastWarningNanos.get();
         if ((last == 0 || now - last >= TimeUnit.MINUTES.toNanos(1)) && lastWarningNanos.compareAndSet(last, now)) {
-            log.warn("[guild] 申请尝试配额不可用，本次放行；SQL 权限和数量上限仍须复核");
+            log.warn("[guild] application quota is unavailable, letting this one through; SQL still checks permissions and limits");
         }
         return true;
     }

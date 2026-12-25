@@ -28,7 +28,7 @@ public final class MatchMaintenanceController {
     public synchronized byte[] settled(@RequestParam String operationId,@RequestBody byte[] original)throws Exception{
         var expected=IssuerClosure.parseFrom(original);verify(expected);
         if(!Arrays.equals(revival,expected.getPermanentRevivalFenceId().toByteArray()))throw new IllegalStateException("永久revival原件不符");
-        if(!lifecycle.maintenanceStopAndReport(operationId,Duration.ofSeconds(60)))throw new IllegalStateException("Match仍有未决原件或relay未join");
+        if(!lifecycle.maintenanceStopAndReport(operationId,Duration.ofSeconds(60)))throw new IllegalStateException("match still has work in flight");
         return report(expected);
     }
     @PostMapping(value="/prepare-source",consumes="application/x-protobuf",produces="application/x-protobuf")

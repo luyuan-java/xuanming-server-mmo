@@ -530,6 +530,19 @@ class GatewayHttpApiTest {
         assertThat(resp.get("refresh_token").asText()).isEqualTo("r2");
     }
 
+    @Test
+    void 退出登录_请求与应答的键() throws Exception {
+        when(accountLogin.logout("r1")).thenReturn(CompletableFuture.completedFuture(true));
+        JsonNode done = callAsync(post("/api/logout").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"refresh_token\":\"r1\"}"));
+        assertThat(keys(done)).containsExactly("code");
+        assertThat(done.get("code").intValue()).isZero();
+        org.mockito.Mockito.verify(accountLogin).logout("r1");
+
+        JsonNode empty = callAsync(post("/api/logout").contentType(MediaType.APPLICATION_JSON).content("{}"));
+        assertThat(empty.get("code").intValue()).isEqualTo(401);
+    }
+
     // ---------------------------------------------------------------- 开服限流
 
     @Test

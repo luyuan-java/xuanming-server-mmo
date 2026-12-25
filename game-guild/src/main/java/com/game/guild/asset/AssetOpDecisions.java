@@ -177,11 +177,23 @@ public final class AssetOpDecisions {
         return nowMs + (long) scaled;
     }
 
+    /**
+     * 这次重试要不要进离线停放档（OfflineParking.Parks，decide.go）。普通退避封顶 60 秒，离线半年的玩家一行就要白领几十万次。只认「没发出去，
+     * 且玩家确实不在任何节点上」：他下次上线一定经过进场，落地唤醒兜得住；scene 自己回的 NOT_HERE、重连租约、节点没注册都很快恢复，不停放。
+     *
+     * @param attempts     此前已投递次数（uint32 位模式）
+     * @param afterAttempts 达到这么多次才停放；0 = 关闭
+     */
+    public static boolean shouldPark(AssetOpResult res, int attempts, int afterAttempts) {
+        return afterAttempts > 0 && res.local() && res.absent() && res.outcome() == AssetOutcome.ASSET_OUTCOME_NOT_HERE
+                && Integer.compareUnsigned(attempts, afterAttempts) >= 0;
+    }
+
     // ================================================================ 重排前的粘性
 
     /**
      * 让 outbox 行上的 last_reason 对「曾见部分发放」保持粘性（carryPartialReason，reconcile.go:613-633）：行上已有 27007 而本次 reason
-     * 不是 27007 时强制写 27007。传输失败不覆盖 last_reason（E12），但本地 NOT_HERE、坏流号的重排带的 reason 都是 0，玩家下线一次
+     * 不是 27007 时强制写 27007。传输失败、本地 NOT_HERE、坏流号的重排带的 reason 都是 0，玩家下线一次
      * 就能把 27007 抹平；之后 scene 若不再回 partial，这一行会被当成 APPLIED 终结并做<b>全额</b>对侧账。
      * 只作用于重排；终结那一侧的 {@link #finalStatus} 直接读 {@code op.lastReason()}。
      */
@@ -207,13 +219,13 @@ public final class AssetOpDecisions {
      * 本次终结要不要退次数 / 退限购（counterRefund，asset_store.go:762-777）。<b>判定只此一处</b>：终结的 seq 行守卫（死锁复核 C6）与
      * 退款本身都按它走，两边条件一分叉就会出现「退了款却没先锁 seq 行」。
      * <ul>
-     *   <li>只有 REJECTED / ABORTED 退；APPLIED / APPLIED_PARTIAL 不退；period_key == 0（不限购的商品，当初没占计数行）不退；</li>
+     *   <li>只有 {@link AssetOpStatus#refundsCounterparty} 的终态退；period_key == 0（不限购的商品，当初没占计数行）不退；</li>
      *   <li>DONATE 退今日次数 1 次；SHOP 退限购 ref_count 份（0 份不退）；其余 kind（活动发奖、未知）不退。</li>
      * </ul>
      */
     public static Optional<CounterRefund> counterRefund(GuildAssetOpKind kind, int refCount, int periodKey,
                                                         AssetOpStatus status) {
-        if ((status != AssetOpStatus.REJECTED && status != AssetOpStatus.ABORTED) || periodKey == 0) {
+        if (!status.refundsCounterparty() || periodKey == 0) {
             return Optional.empty();
         }
         return switch (kind) {
@@ -237,23 +249,8 @@ public final class AssetOpDecisions {
         return random.nextLong() | 1L;
     }
 
-    /** L746：资产待办超 180 天仍未决时按放弃终结（客户端视图映射为 ABORTED，并退还帮会限购/捐献计数）。 */
-    public static final long ABANDON_PENDING_AFTER_MS = 180L * 86_400_000L;
-
     /** 结局是否是 scene 的终结结局（APPLIED / REJECTED；isSceneTerminal，caller.go:232-235），不看 durable。 */
     public static boolean isSceneTerminal(AssetOutcome outcome) {
         return outcome == AssetOutcome.ASSET_OUTCOME_APPLIED || outcome == AssetOutcome.ASSET_OUTCOME_REJECTED;
-    }
-
-    /** L746：判断 PENDING 待办是否已超过 180 天放弃窗口（无符号时间戳比较；createdMs == 0 不判超窗）。 */
-    public static boolean isAbandonedByAge(long createdMs, long nowMs) {
-        return createdMs != 0L
-                && Long.compareUnsigned(nowMs, createdMs) >= 0
-                && Long.compareUnsigned(nowMs - createdMs, ABANDON_PENDING_AFTER_MS) >= 0;
-    }
-
-    /** 超 180 天放弃终结落库的统一终态（映射到既有 ABORTED，对侧账退还帮会限购/捐献计数）。 */
-    public static AssetOpStatus abandonedStatus() {
-        return AssetOpStatus.ABORTED;
     }
 }

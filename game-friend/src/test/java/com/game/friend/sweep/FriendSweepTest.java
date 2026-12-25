@@ -44,19 +44,20 @@ class FriendSweepTest {
 
     @Test
     void 前一段失败不影响后一段_失败段不刷Gauge_参数原样传下去() {
-        when(store.sweepTerminalRequests(any(), anyInt(), anyInt(), anyLong(), any()))
+        when(store.sweepTerminalRequests(any(), anyInt(), anyInt(), anyLong(), any(), any()))
                 .thenReturn(result(0, 0, new SQLException("down")));
         when(store.sweepIdleCapacityRows(any(), anyInt(), anyInt(), anyLong(), any())).thenReturn(result(3, 2, null));
         sweep("delete").runRound();
         assertThat(pending).isEmpty();
         assertThat(idle).containsEntry("delete", 3L);
-        verify(store).sweepTerminalRequests(eq("delete"), eq(7), eq(1000), eq(123_456L), any(BooleanSupplier.class));
+        verify(store).sweepTerminalRequests(eq("delete"), eq(7), eq(1000), eq(123_456L), any(BooleanSupplier.class),
+                eq(SweepStore.EVERY_REQUEST_SHARD));
         verify(store).sweepIdleCapacityRows(eq("delete"), eq(7), eq(1000), eq(123_456L), any(BooleanSupplier.class));
     }
 
     @Test
     void 后一段失败被兜住_合法模式成功时刷Gauge含0() {
-        when(store.sweepTerminalRequests(any(), anyInt(), anyInt(), anyLong(), any())).thenReturn(result(0, 0, null));
+        when(store.sweepTerminalRequests(any(), anyInt(), anyInt(), anyLong(), any(), any())).thenReturn(result(0, 0, null));
         when(store.sweepIdleCapacityRows(any(), anyInt(), anyInt(), anyLong(), any()))
                 .thenReturn(result(5, 1, new SQLException("down")));
         sweep("report_only").runRound();
@@ -66,7 +67,7 @@ class FriendSweepTest {
 
     @Test
     void 未知模式两个Gauge都不刷() {
-        when(store.sweepTerminalRequests(any(), anyInt(), anyInt(), anyLong(), any())).thenReturn(result(4, 0, null));
+        when(store.sweepTerminalRequests(any(), anyInt(), anyInt(), anyLong(), any(), any())).thenReturn(result(4, 0, null));
         when(store.sweepIdleCapacityRows(any(), anyInt(), anyInt(), anyLong(), any())).thenReturn(result(4, 0, null));
         sweep("bogus").runRound();
         assertThat(pending).isEmpty();

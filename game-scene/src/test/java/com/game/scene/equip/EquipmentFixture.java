@@ -40,6 +40,7 @@ final class EquipmentFixture {
                 .setName("测试剑").setAffixPool(1).setAffixRule(1)
                 .addBaseAttr(Itembase_attr.newBuilder().setBaseAttrId(1).setBaseAttrValue(40)).build();
         tables = new EquipmentTables(List.of(weapon, weapon.toBuilder().setId(2).build(),
+                        weapon.toBuilder().setId(3).setEquipProfile(4).setAffixPool(0).setAffixRule(0).build(),
                         ItemTable.newBuilder().setId(10).setMaxStackSize(999).setName("强化石").build(),
                         ItemTable.newBuilder().setId(11).setMaxStackSize(999).setName("宝石").build()),
                 List.of(EquipAttributeTable.newBuilder().setId(1).setName("伤害").setEffect(4).build(),
@@ -58,6 +59,7 @@ final class EquipmentFixture {
                         EquipSlotTable.newBuilder().setId(1).setEquipKind(1).setName("武器二").build()));
         rules = new EquipmentRules(tables, bound -> { rolls++; return Math.min(bound - 1, randomValue); });
         var bagTables = TestBagTables.of(Map.of(1, new ItemCatalog.ItemSpec(1, 1, 1), 2, new ItemCatalog.ItemSpec(2, 1, 1),
+                3, new ItemCatalog.ItemSpec(3, 1, 1),
                 10, new ItemCatalog.ItemSpec(10, 999, 0), 11, new ItemCatalog.ItemSpec(11, 999, 0)), Map.of(1, List.of(0, 1)), rules);
         bags = new BagService(bagTables, count -> {
             long[] minted = new long[count]; for (int i = 0; i < count; i++) minted[i] = guids.incrementAndGet(); return minted;

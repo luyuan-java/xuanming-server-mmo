@@ -130,22 +130,6 @@ public final class PlayerRealtimeBuffs {
         return created;
     }
 
-    /** 显式清理已过期的活跃 Buff 及其子 Buff（不用于存盘导出，仅用于运行时按需清理）。 */
-    public void purgeExpired(long nowMs) {
-        Set<Long> expiredParents = new HashSet<>();
-        Iterator<ActiveBuff> it = active.iterator();
-        while (it.hasNext()) {
-            ActiveBuff b = it.next();
-            if (isExpired(b.expireAtMs, nowMs)) {
-                expiredParents.add(b.buffId);
-                it.remove();
-            }
-        }
-        if (!expiredParents.isEmpty()) {
-            active.removeIf(b -> b.subBuff && expiredParents.contains(b.parentBuffId));
-        }
-    }
-
     /**
      * 进场加载规整：按加载当刻的配表恢复存档中的保留 Buff。
      * 不重跑免疫、驱散、叠层准入判断；按无施法者（{@code casterId = 0}）恢复，并重挂父项的子 Buff。

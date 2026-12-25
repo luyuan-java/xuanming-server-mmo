@@ -5,6 +5,7 @@ import com.game.discovery.sql.AuthorityDataSourcePolicy;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
 
 import com.alibaba.druid.pool.DruidDataSource;
 import com.game.api.proto.ClientCall;
@@ -18,6 +19,8 @@ import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.presence.PlayerPushes;
+import com.game.discovery.zone.MergedZoneCache;
+import com.game.guild.activity.GuildActivityService;
 import com.game.guild.asset.GuildAssetRuntime;
 import com.game.guild.cache.ApplyPushCooldown;
 import com.game.guild.cache.GuildCache;
@@ -26,6 +29,7 @@ import com.game.guild.dispatch.GuildDispatcher;
 import com.game.guild.dispatch.GuildMethods;
 import com.game.guild.dispatch.GuildWorkerPool;
 import com.game.guild.id.GuildIds;
+import com.game.guild.jianghu.GuildJianghuGrudgeService;
 import com.game.guild.metrics.GuildMetrics;
 import com.game.guild.push.GuildPushes;
 import com.game.guild.rank.GuildRanks;
@@ -41,7 +45,7 @@ import com.game.guild.service.GuildViews;
 import com.game.guild.store.EconomyStore;
 import com.game.guild.store.GuildStore;
 import com.game.guild.store.GuildTx;
-import com.game.pbmysql.PbMysql;
+import com.game.guild.war.GuildWarService;
 import com.game.proto.guild.ApplyJoinGuildRequest;
 import com.game.proto.guild.ApplyJoinGuildResponse;
 import com.game.proto.guild.CreateGuildRequest;
@@ -90,7 +94,7 @@ import org.redisson.config.Config;
 
 /**
  * 真 MySQL + 真 Redis 的端到端：按 {@link GuildConfiguration} 的装配顺序（直接调用它的 bean 方法，不起 Spring / Dubbo）搭出整个帮会服务，
- * 经 {@link GuildDispatcher} 跑一遍建帮 → 申请 → 待审 → 通过 → 任命 → 转让 → 踢人 → 解散，以及 8 / 1006 / 14012 的准入（guild-spec §3、§11.3、§11.4）。
+ * 经 {@link GuildDispatcher} 跑一遍建帮 → 申请 → 待审 → 通过 → 任命 → 转让 → 踢人 → 解散，以及 8 / 14012 的准入（guild-spec §3、§11.3、§11.4）。
  * 玩家号取 ≥ 2^63 的随机区间（无符号全流程）。
  *
  * <p>缺省跳过：要同时给 {@code -Dgame.it.mysql=jdbc:mysql://127.0.0.1:3306}（口令取 GAME_MYSQL_PASSWORD）与 {@code -Dgame.it.redis=redis://127.0.0.1:6379}。
@@ -123,6 +127,7 @@ class GuildEndToEndIntegrationTest {
     private SimpleMeterRegistry meters;
     private ScheduledExecutorService leaseScheduler;
     private ScheduledExecutorService background;
+    private MergedZoneCache mergedZones;
     private NodeIdLease lease;
     private GuildWorkerPool pool;
     private GuildDispatcher dispatcher;
@@ -133,10 +138,10 @@ class GuildEndToEndIntegrationTest {
     @BeforeEach
     void setUp() throws Exception {
         fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
-                MYSQL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_guild_e2e", true, List.of(ZONE)), (conn, principal) -> {
-            var registry = com.game.guild.store.GuildTables.registry();
-            registry.register(com.game.guild.activity.pb.ActivityProgressRow.getDefaultInstance());
-            registry.initializeFresh(conn, principal);
+                MYSQL.replaceAll("/$", "") + "/", USER, PASSWORD, "game_guild_e2e", true), (conn, principal) -> {
+            for (var registry : GuildSchema.registries()) {
+                registry.initializeFresh(conn, principal);
+            }
             try (Statement st = conn.createStatement()) {
             st.execute("CREATE TABLE player (player_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, name VARCHAR(64) NOT NULL,"
                     + " level INT UNSIGNED NOT NULL DEFAULT 1, class_id INT UNSIGNED NOT NULL DEFAULT 0,"
@@ -170,28 +175,29 @@ class GuildEndToEndIntegrationTest {
         meters = new SimpleMeterRegistry();
         GuildMetrics metrics = wiring.guildMetrics(meters);
         ConfigTables tables = wiring.guildConfigTables(tableDir());
-        PbMysql synced = wiring.guildTables(dataSource, tables);
         GuildTx tx = wiring.guildTx(dataSource, props, metrics);
-        GuildConfiguration.SchemaReady ready = wiring.guildSchemaReady(tx, synced, REDIS_KEYS.namespace());
+        GuildConfiguration.SchemaReady ready = wiring.guildSchemaReady(dataSource, tx, tables, REDIS_KEYS.namespace());
         assertThat(ready.serverVersion()).isNotBlank();
+        mergedZones = wiring.mergedZoneCache(dataSource, meters);
         GuildStore store = wiring.guildStore(tx, ready);
         leaseScheduler = wiring.guildLeaseScheduler();
-        lease = wiring.guildIdLease(redis, REDIS_KEYS, leaseScheduler, ready);
+        lease = wiring.guildIdLease(redis, REDIS_KEYS, leaseScheduler, ready, event -> { });
         GuildIds ids = wiring.guildIds(lease);
         background = wiring.guildBackgroundScheduler();
         GuildCache.CacheRedis cacheRedis = wiring.guildCacheRedis(redis);
         GuildCacheInvalidator invalidator = wiring.guildCacheInvalidator(cacheRedis, REDIS_KEYS, props, background, metrics);
         GuildCache cache = wiring.guildCache(cacheRedis, REDIS_KEYS, props, store, invalidator, metrics);
-        GuildRanks ranks = wiring.guildRanks(redis, REDIS_KEYS, background, metrics, store, lease, CHANNEL_OFF,dataSource);
+        GuildRanks ranks = wiring.guildRanks(redis, REDIS_KEYS, background, metrics, store, lease, CHANNEL_OFF, mergedZones);
         ApplyPushCooldown cooldown = wiring.guildApplyPushCooldown(redis, REDIS_KEYS);
         PlayerPresenceDirectory presence = wiring.playerPresenceDirectory(redis, REDIS_KEYS);
         PlayerPushes playerPushes = wiring.playerPushes(redis, REDIS_KEYS, presence);
         PlayerProfiles profiles = wiring.playerProfiles(dataSource, props);
-        GuildPushes pushes = wiring.guildPushes(playerPushes, metrics, props, REGISTRY);
+        GuildPushes pushes = wiring.guildPushes(playerPushes, wiring.playerSyncDigestWriter(redis, REDIS_KEYS, meters), metrics,
+                props, REGISTRY);
         GuildTableLookup lookup = wiring.guildTableLookup(tables);
-        GuildAccess access = wiring.guildAccess(cache, profiles, invalidator, metrics,dataSource);
-        GuildViews views = wiring.guildViews(presence, profiles, metrics, props, lookup, store);
-        GuildService guilds = wiring.guildService(store, cache, access, views, ranks, pushes, ids, lookup);
+        GuildAccess access = wiring.guildAccess(cache, invalidator, metrics, dataSource, mergedZones);
+        GuildViews views = wiring.guildViews(presence, profiles, metrics, props, lookup, store, mergedZones);
+        GuildService guilds = new GuildService(store, cache, access, views, ranks, pushes, ids::nextId, lookup, System::currentTimeMillis);
         GuildManageService manage = wiring.guildManageService(store, cache, access, views, pushes, cooldown, lookup,
                 wiring.guildApplyQuota(redis, REDIS_KEYS, props, meters));
         GuildRankService rankService = wiring.guildRankService(ranks, cache, access, views);
@@ -200,7 +206,8 @@ class GuildEndToEndIntegrationTest {
         EconomyStore economyStore = wiring.economyStore(tx, ready);
         GuildEconomyService economy = wiring.guildEconomyService(economyStore, cache, access, views,
                 wiring.economyTables(tables), pushes, metrics, ids, CHANNEL_OFF, props, pool);
-        dispatcher = wiring.guildDispatcher(REGISTRY, guilds, manage, rankService, economy, pool, metrics, props);
+        dispatcher = new GuildDispatcher(REGISTRY, guilds, manage, rankService, economy, mock(GuildActivityService.class), mock(GuildWarService.class),
+                mock(GuildJianghuGrudgeService.class), pool, metrics, props.requestBudget().toMillis());
     }
 
     private static void insertPlayer(PreparedStatement ps, long id, String name, int zone) throws Exception {
@@ -224,6 +231,9 @@ class GuildEndToEndIntegrationTest {
         }
         if (background != null) {
             background.shutdownNow();
+        }
+        if (mergedZones != null) {
+            mergedZones.close();
         }
         if (lease != null) {
             int node = lease.nodeId();
@@ -250,6 +260,8 @@ class GuildEndToEndIntegrationTest {
             keys.add(REDIS_KEYS.guildRankAll());
             keys.add(REDIS_KEYS.guildRankZone(ZONE));
             keys.add(REDIS_KEYS.guildRankZones());
+            keys.add(REDIS_KEYS.guildRankVersions());
+            keys.add(REDIS_KEYS.guildRankTombstones());
             redis.getKeys().delete(keys.toArray(String[]::new));
             redis.shutdown();
         }
@@ -374,12 +386,10 @@ class GuildEndToEndIntegrationTest {
         assertThat(call(a, GuildMethods.GET_PLAYER_GUILD, null, GetPlayerGuildResponse.parser()).getErrorMessage())
                 .isEqualTo(GuildTip.NOT_IN_ANY_GUILD.proto());
 
-        // 上行 8 → 信封 1003；4.5 的捐献在通道关闭时 → in-band 14026；4.6 的号 → in-band 1006
+        // 上行 8 → 信封 1003；捐献在资产通道关闭时 → in-band 14026
         assertThat(send(b, GuildMethods.UPDATE_GUILD_SCORE, null).getTipId()).isEqualTo(GuildTips.SERVICE_UNAVAILABLE);
         assertThat(call(b, GuildMethods.DONATE_TO_GUILD, null, DonateToGuildResponse.parser()).getErrorMessage())
                 .isEqualTo(GuildTip.ASSET_CHANNEL_DISABLED.proto());
-        assertThat(call(b, GuildMethods.GET_GUILD_ACTIVITIES, null, com.game.proto.guild.GetGuildActivitiesResponse.parser())
-                .getErrorMessage()).isEqualTo(GuildTip.FEATURE_UNAVAILABLE.proto());
 
         // 解散：清榜，之后查不到名次、也不在任何帮
         assertThat(call(b, GuildMethods.DISBAND_GUILD, null, DisbandGuildResponse.parser()).hasErrorMessage()).isFalse();
@@ -398,13 +408,14 @@ class GuildEndToEndIntegrationTest {
         long g = created.getGuild().getGuildId();
         guildIds.add(g);
         // 榜键被清掉（模拟 Redis 丢数据），再按装配跑一次重建
-        redis.getKeys().delete(REDIS_KEYS.guildRankAll(), REDIS_KEYS.guildRankZone(ZONE), REDIS_KEYS.guildRankZones());
+        redis.getKeys().delete(REDIS_KEYS.guildRankAll(), REDIS_KEYS.guildRankZone(ZONE), REDIS_KEYS.guildRankZones(),
+                REDIS_KEYS.guildRankVersions());
         GuildConfiguration wiring = new GuildConfiguration();
         GuildProperties props = new GuildProperties(null, null, null, null, null, null, null, null);
         GuildMetrics metrics = wiring.guildMetrics(new SimpleMeterRegistry());
         GuildTx tx = wiring.guildTx(dataSource, props, metrics);
         GuildStore store = wiring.guildStore(tx, new GuildConfiguration.SchemaReady("test"));
-        wiring.guildRanks(redis, REDIS_KEYS, background, metrics, store, lease, CHANNEL_OFF,dataSource);
+        wiring.guildRanks(redis, REDIS_KEYS, background, metrics, store, lease, CHANNEL_OFF, mergedZones);
         assertThat(redis.getScoredSortedSet(REDIS_KEYS.guildRankZone(ZONE), org.redisson.client.codec.StringCodec.INSTANCE)
                 .contains(Long.toUnsignedString(g))).isTrue();
         GetGuildRankByGuildResponse byGuild = call(a, GuildMethods.GET_GUILD_RANK_BY_GUILD,

@@ -5,318 +5,459 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.api.proto.ExitGameReason;
 import com.game.api.proto.PlayerEnter;
 import com.game.api.proto.PlayerLeave;
+import com.game.discovery.presence.HostedRoles;
 import com.game.discovery.proto.TeamInfo;
 import com.game.discovery.team.TeamMembership;
 import com.game.scene.metrics.SceneMetrics;
+import com.game.scene.team.TeamFollow;
 import com.game.scene.team.TeamFollowService;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakePlayerRepository;
 import com.game.scene.testing.FakeSceneTables;
 import com.game.scene.testing.FakeSwitchTargets;
 import com.game.scene.testing.ManualClock;
+import com.game.scene.testing.RecordingHostedPlacements;
+import com.game.scene.testing.RecordingLocations;
 import com.game.scene.testing.RecordingSink;
+import com.game.scene.world.HostedPlacements.PlaceResult;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
- * 批次 4T-2B 场景侧对账覆盖：
- * 1) ExitGameReason 断线保留 + 关键存盘 + 登录身份判据（同登录重复进场不摘保留、同号更高代次接回）+ 异步月卡探针/解析；
- * 2) 跨节点组队跟随（同 zone 静默交接不推错、跨 zone 拒绝、离线托管走托管落点、普通 25s 保留不换图、队长离开等待 90s 唤醒）；
- * 3) 离线托管随排空/疏散搬迁 + 源端 5s/20s 有界重试 + 目标端 5s/20s/60s 权威核对重试 + 退出中托管落点不取消退出；
- * 4) 托管在场心跳（20s/60s）与归位信息 + OwnerTakeover keep_held=true 不打扰存活实体。
+ * 断线保留与离线托管在场景世界里的去留（{@code docs/design/afk-follow-ws-and-clockcheck.md} §1、§7）：
+ * 离场原因与同一次登录的判据；托管中的归位记录；跨节点跟随；搬去别的节点的三种结局；目标节点收下他。
  */
 class Batch4T2BSceneParityTest {
 
+    private static final long LINK = 1;
+    private static final int NODE = 10;
+    private static final int OTHER_NODE = 20;
+    /** 别的节点上的场景（本节点没有）。 */
+    private static final long OTHER_SCENE = 8888;
+    private static final long LEADER = 2001;
+    private static final long MEMBER = 2002;
+    private static final long OWNER_REVISION = 9;
+
+    private final ManualClock clock = new ManualClock();
+    private final RecordingSink sink = new RecordingSink();
+    private final FakePlayerRepository repo = new FakePlayerRepository();
+    private final FakeSwitchTargets targets = new FakeSwitchTargets();
+    private final RecordingLocations locations = new RecordingLocations();
+    private final RecordingHostedPlacements hosted = new RecordingHostedPlacements();
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    private final SceneMetrics metrics = new SceneMetrics(meters);
+    /** 队长的位置记录；空 = 不在线。 */
+    private Optional<TeamFollowService.LeaderLocation> leaderAt =
+            Optional.of(new TeamFollowService.LeaderLocation(1, OTHER_SCENE, 1));
+
+    private SceneWorld world;
+    private Scene scene;
+
+    // ================================================================== 断线保留
+
     @Test
-    void 离场原因_关键存盘_登录身份判据与异步月卡探针解析() {
-        assertThat(ConnectionLostHold.parseAfkPass(null)).isZero();
-        assertThat(ConnectionLostHold.parseAfkPass("")).isZero();
-        assertThat(ConnectionLostHold.parseAfkPass("-5")).isZero();
-        assertThat(ConnectionLostHold.parseAfkPass("abc")).isZero();
-        assertThat(ConnectionLostHold.parseAfkPass("1800001000")).isEqualTo(1_800_001_000L);
+    void 断线进保留并立刻存盘_租约到点直接退出_重连先请他让出再带下一代进来_托管到此为止() {
+        start(TeamFollow.NONE);
+        enter(1001, 101, 1, 1);
+        leave(1001, 101, ExitGameReason.EXIT_GAME_REASON_LEASE_EXPIRED);
+        assertThat(world.playerById(1001)).isNull();
 
-        ManualClock clock = new ManualClock();
-        clock.advanceMillis(1_800_000_000_000L);
-        long nowSec = clock.epochMillis() / 1000L;
-        RecordingSink sink = new RecordingSink();
-        FakePlayerRepository repo = new FakePlayerRepository();
-        AtomicReference<CompletableFuture<OptionalLong>> probeReply = new AtomicReference<>();
-        SceneWorld world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo,
-                new AtomicLong(100)::incrementAndGet, clock, new SceneMetrics(new SimpleMeterRegistry()),
-                p -> {}, PlayerSnapshots.NONE)
-                .withConnectionLostHold(true)
-                .withAfkPassProbe(playerId -> {
-                    CompletableFuture<OptionalLong> f = new CompletableFuture<>();
-                    probeReply.set(f);
-                    return f;
-                });
-        Scene scene = world.createScene(1);
-
-        // 1. LOGOUT / LEASE_EXPIRED 跳过保留直接退出
-        enter(world, repo, 1001L, 1L, 101, scene.sceneId(), 1L, 10L);
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(101).setPlayerId(1001L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_LEASE_EXPIRED).build());
-        assertThat(world.playerById(1001L)).isNull();
-
-        // 2. DISCONNECTED 进入保留 + 触发关键存盘 + 异步探针回传有效月卡 -> 启动离线托管
-        enter(world, repo, 1002L, 1L, 102, scene.sceneId(), 2L, 50L);
-        world.playerById(1002L).setLevel(12); // 脏状态以验证进入保留触发存盘
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(102).setPlayerId(1002L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_DISCONNECTED).build());
-        assertThat(world.playerById(1002L)).isNotNull();
-        assertThat(repo.pendingProgress()).as("进入断线保留必须发起一次关键进度存盘").isEqualTo(1);
+        ScenePlayer player = enter(1002, 102, 51, 50);
+        player.setLevel(12); // 有改动，进保留那一刻要存一次
+        player.setAfkPassExpiresAt(nowSec() + 600);
+        leave(1002, 102, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        assertThat(repo.pendingProgress()).isEqualTo(1);
         repo.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
-        probeReply.get().complete(OptionalLong.of(nowSec + 600L));
-        assertThat(world.playerById(1002L).connectionLostHold().hostingStarted()).isTrue();
+        assertThat(player.connectionLostHold().hostingStarted()).isTrue();
+        assertThat(player.offlineHosted(clock.epochMillis())).isTrue();
 
-        // 3. 同一 (session=102, login_gen=50) 重复进场：不摘保留、不重发入场通知
         sink.clear();
-        world.onPlayerEnter(1L, PlayerEnter.newBuilder().setSessionId(102).setPlayerId(1002L)
-                .setSceneId(scene.sceneId()).setOwnerEpoch(2L).setLoginGeneration(50L).build());
-        assertThat(world.playerById(1002L).connectionLostHold()).as("同登录重复进场不得摘除保留").isNotNull();
-        assertThat(sink.results()).isEmpty();
-
-        // 4. 相同 session=102 但 login_gen=51 更大（如 gate 重启后会话号从头复用）-> 视为新登录，无损接回
-        world.onPlayerEnter(1L, PlayerEnter.newBuilder().setSessionId(102).setPlayerId(1002L)
-                .setSceneId(scene.sceneId()).setOwnerEpoch(2L).setLoginGeneration(51L).build());
-        assertThat(world.playerById(1002L).connectionLostHold()).isNull();
-        assertThat(world.playerById(1002L).loginGeneration()).isEqualTo(51L);
+        world.onTakeoverRequested(1002, 51);
+        assertThat(hosted.writes(1002)).as("重连即结束托管").endsWith("end");
+        repo.claim(1002, 52);
+        reenter(1002, 102, 52, 51);
+        repo.completeAll();
+        ScenePlayer back = world.playerById(1002);
+        assertThat(back.connectionLostHold()).isNull();
+        assertThat(back.loginGeneration()).isEqualTo(51);
+        assertThat(back.level()).isEqualTo(12);
         assertThat(sink.results()).hasSize(1);
     }
 
     @Test
-    void 跨节点跟随_离线托管走托管落点_普通25s保留不换图_跨zone不跟_队长离场等待唤醒() {
-        ManualClock clock = new ManualClock();
-        clock.advanceMillis(1_800_000_000_000L);
-        long nowSec = clock.epochMillis() / 1000L;
-        RecordingSink sink = new RecordingSink();
-        FakePlayerRepository repo = new FakePlayerRepository();
-        FakeSwitchTargets targets = new FakeSwitchTargets();
+    void 没有月卡满25秒退出_有月卡一直留到到期前5秒_到期当场删归位记录() {
+        start(TeamFollow.NONE);
+        enter(1001, 101, 1, 1);
+        ScenePlayer passHolder = enter(1002, 102, 1, 1);
+        passHolder.setAfkPassExpiresAt(nowSec() + 600);
+        leave(1001, 101, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        leave(1002, 102, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        assertThat(hosted.writes(1001)).as("普通断线保留没有归位记录").isEmpty();
 
-        AtomicReference<Optional<TeamFollowService.LeaderLocation>> leaderLoc =
-                new AtomicReference<>(Optional.of(new TeamFollowService.LeaderLocation(1, 20, 8888L, 1)));
-        TeamInfo team = TeamInfo.newBuilder().setTeamId(77L).setLeaderId(2001L)
-                .addMembers(2001L).addMembers(2002L).addMembers(2003L).addMembers(2004L).build();
-        TeamFollowService followSvc = new TeamFollowService(
-                pid -> CompletableFuture.completedFuture(new TeamMembership(77L, 1L, false, team)),
-                Runnable::run, new SceneMetrics(new SimpleMeterRegistry()))
-                .withCrossNodeFollow(1, leaderId -> CompletableFuture.completedFuture(leaderLoc.get()));
+        clock.advanceSeconds(24);
+        assertThat(world.sweepConnectionLostHolds()).isZero();
+        clock.advanceSeconds(1);
+        assertThat(world.sweepConnectionLostHolds()).isEqualTo(1);
+        assertThat(world.playerById(1001)).isNull();
 
-        List<HostedPlacementController.PlacementRequest> hostedDispatches = new ArrayList<>();
-        HostedPlacementController hostedCtrl = new HostedPlacementController(
-                req -> {
-                    hostedDispatches.add(req);
-                    return CompletableFuture.completedFuture(HostedPlacementController.DispatchOutcome.ACCEPTED);
-                },
-                null, null, HostedPlacementController.HomingSink.NONE);
-
-        CrossNodeSwitch crossNode = new CrossNodeSwitch(10, targets, p -> {}, Duration.ofSeconds(3), Duration.ofSeconds(30),
-                PlayerChannels.NONE, EvacuationPolicy.DEFAULT);
-        SceneWorld world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo,
-                new AtomicLong(200)::incrementAndGet, clock, new SceneMetrics(new SimpleMeterRegistry()),
-                p -> {}, PlayerSnapshots.NONE, PlayerLocations.NONE, followSvc, crossNode)
-                .withConnectionLostHold(true)
-                .withHostedPlacement(hostedCtrl, 1, "scene-10");
-        Scene scene = world.createScene(1);
-
-        // 1. 在线队员 2002：队长在同 zone 另一节点 20 -> 发起跨节点交接；若交接未提交原地解冻，静默不推客户端错误码
-        enter(world, repo, 2002L, 1L, 202, scene.sceneId(), 1L, 100L);
-        assertThat(repo.pendingHandOffs()).isEqualTo(1);
-        sink.clear();
-        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.LeaseTooShort());
-        assertThat(sink.to(1L, 202)).as("服务端发起的跨节点跟随失败不得推客户端错提示").isEmpty();
-
-        // 2. 跨 zone (zone=2 != 1) 队长：绝不发起跨节点跟随
-        leaderLoc.set(Optional.of(new TeamFollowService.LeaderLocation(2, 20, 8888L, 1)));
-        followSvc.onRefresh(world, world.playerById(2002L), true);
-        assertThat(repo.pendingHandOffs()).isZero();
-
-        // 3. 回到同 zone：离线普通 25s 保留队员 2003（无月卡）绝不换图；离线已确认挂机托管队员 2004 走托管落点搬迁
-        leaderLoc.set(Optional.of(new TeamFollowService.LeaderLocation(1, 20, 8888L, 1)));
-        enter(world, repo, 2003L, 1L, 203, scene.sceneId(), 1L, 101L);
-        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.LeaseTooShort()); // 清理刚进场时的在线跟随
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(203).setPlayerId(2003L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_DISCONNECTED).build());
-        while (repo.pendingProgress() > 0) repo.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
-        followSvc.onRefresh(world, world.playerById(2003L), true);
-        assertThat(repo.pendingHandOffs()).as("普通 25s 断线保留不得跨场景跟随").isZero();
-
-        enter(world, repo, 2004L, 1L, 204, scene.sceneId(), 1L, 102L);
-        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.LeaseTooShort());
-        world.playerById(2004L).setAfkPassExpiresAt(nowSec + 600L);
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(204).setPlayerId(2004L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_DISCONNECTED).build());
-        while (repo.pendingProgress() > 0) repo.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
-        assertThat(repo.pendingHandOffs()).isEqualTo(1);
-        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.HandedOff(2L));
-        assertThat(hostedDispatches).singleElement().satisfies(req -> {
-            assertThat(req.playerId()).isEqualTo(2004L);
-            assertThat(req.targetNodeId()).isEqualTo(20);
-            assertThat(req.targetSceneId()).isEqualTo(8888L);
-            assertThat(req.ownerEpoch()).isEqualTo(2L);
-            assertThat(req.loginGeneration()).isEqualTo(102L);
-        });
-        assertThat(sink.transfers()).isEmpty();
-        assertThat(sink.kicks()).isEmpty();
-
-        // 4. 托管落点在目标节点重建实体：无客户端推送、自动重建断线保留与月卡托管
-        repo.put(new PlayerData(2004L, 2L, 1, 1, "00_default", 10, 1, new Vec3(10, 10, 0),
-                null, "托管队员", 0L, nowSec + 600L, 0L));
-        sink.clear();
-        world.onPlayerEnter(0L, PlayerEnter.newBuilder()
-                .setSessionId(204).setPlayerId(2004L).setSceneId(scene.sceneId()).setOwnerEpoch(2L)
-                .setLoginGeneration(102L).setHostedPlacement(true).build());
-        repo.completeAll();
-        ScenePlayer reentered = world.playerById(2004L);
-        assertThat(reentered).isNotNull();
-        assertThat(reentered.session()).isNull();
-        assertThat(reentered.connectionLostHold()).isNotNull();
-        assertThat(reentered.connectionLostHold().hostingStarted()).isTrue();
-        assertThat(sink.results()).isEmpty();
-
-        // 5. 队长离开节点解散队形 -> 原随从进入 90s 等待队列并在队长去留明确时立即被唤醒重查
-        leaderLoc.set(Optional.empty());
-        enter(world, repo, 2001L, 1L, 201, scene.sceneId(), 1L, 105L);
-        ScenePlayer leader = world.playerById(2001L);
-        ScenePlayer f2002 = world.playerById(2002L);
-        world.applyTeamMembership(leader, 77L, 2L, true);
-        world.applyTeamMembership(f2002, 77L, 2L, false);
-        world.teamFollowCoordinator().setFollowIntent(world, f2002, true);
-        assertThat(world.teamFollowCoordinator().tryAttach(world, f2002, leader, true)).isTrue();
-        leaderLoc.set(Optional.of(new TeamFollowService.LeaderLocation(1, 20, 8888L, 1)));
-        // 队长离开节点 -> 立即唤醒原随从 2002 重跑跟随检查并发起跨节点交接
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(201).setPlayerId(2001L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_LOGOUT).build());
-        assertThat(repo.pendingHandOffs()).as("队长离场后原随从应被立即唤醒并跨节点跟随").isEqualTo(1);
+        clock.advanceSeconds(600 - 25 - 6);
+        assertThat(world.sweepConnectionLostHolds()).as("离到期还有 6 秒").isZero();
+        clock.advanceSeconds(1);
+        assertThat(world.sweepConnectionLostHolds()).as("离到期还有 5 秒").isEqualTo(1);
+        assertThat(world.playerById(1002)).isNull();
+        assertThat(hosted.writes(1002)).endsWith("end");
+        assertThat(hostedRoles("started")).isEqualTo(1);
+        assertThat(hostedRoles("expired")).isEqualTo(1);
     }
 
     @Test
-    void 排空搬迁托管角色_源端与目标端有界重试_心跳归位与keepHeld不打扰活实体() {
-        ManualClock clock = new ManualClock();
-        clock.advanceMillis(1_800_000_000_000L);
-        long nowSec = clock.epochMillis() / 1000L;
-        RecordingSink sink = new RecordingSink();
-        FakePlayerRepository repo = new FakePlayerRepository();
-        FakeSwitchTargets targets = new FakeSwitchTargets();
+    void 可玩时段到点_托管中也退出_到点之后断线的不进保留() {
+        start(TeamFollow.NONE);
+        ScenePlayer player = enter(1002, 102, 1, 1);
+        player.setAfkPassExpiresAt(nowSec() + 600);
+        player.setMinorPlayDeadlineMs(clock.epochMillis() + 30_000);
+        leave(1002, 102, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        clock.advanceSeconds(29);
+        assertThat(world.sweepConnectionLostHolds()).isZero();
+        clock.advanceSeconds(1);
+        assertThat(world.sweepConnectionLostHolds()).isEqualTo(1);
+        assertThat(world.playerById(1002)).isNull();
 
-        AtomicInteger sourceDispatchCount = new AtomicInteger();
-        AtomicBoolean sourceFail = new AtomicBoolean(true);
-        AtomicReference<Optional<HostedPlacementController.AuthoritativePlacement>> authPlacement = new AtomicReference<>();
-        AtomicInteger targetCreateAttempts = new AtomicInteger();
-        AtomicBoolean targetCreateSucceeds = new AtomicBoolean(false);
-        List<String> heartbeats = new ArrayList<>();
-        List<String> homings = new ArrayList<>();
-
-        HostedPlacementController ctrl = new HostedPlacementController(
-                req -> {
-                    sourceDispatchCount.incrementAndGet();
-                    return CompletableFuture.completedFuture(sourceFail.get()
-                            ? HostedPlacementController.DispatchOutcome.RETRYABLE_PRE_WRITE
-                            : HostedPlacementController.DispatchOutcome.ACCEPTED);
-                },
-                pid -> authPlacement.get(),
-                req -> {
-                    targetCreateAttempts.incrementAndGet();
-                    return targetCreateSucceeds.get();
-                },
-                new HostedPlacementController.HomingSink() {
-                    @Override public void renewPresence(long playerId, String holderNode, long ttlSeconds) {
-                        heartbeats.add(playerId + "@" + holderNode + ":" + ttlSeconds);
-                    }
-                    @Override public void writeHoming(long playerId, int zoneId, long ownerRevision,
-                                                      int lostSessionId, long loginGeneration, long expiresAtSec, long ttlSeconds) {
-                        homings.add(playerId + ":z" + zoneId + ":s" + lostSessionId + ":g" + loginGeneration);
-                    }
-                    @Override public void clearPresence(long playerId) { }
-                });
-
-        CrossNodeSwitch crossNode = new CrossNodeSwitch(10, targets, p -> {}, Duration.ofSeconds(3), Duration.ofSeconds(30),
-                PlayerChannels.NONE, EvacuationPolicy.DEFAULT);
-        SceneWorld world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo,
-                new AtomicLong(300)::incrementAndGet, clock, new SceneMetrics(new SimpleMeterRegistry()),
-                p -> {}, PlayerSnapshots.NONE, PlayerLocations.NONE, com.game.scene.team.TeamFollow.NONE, crossNode)
-                .withConnectionLostHold(true)
-                .withHostedPlacement(ctrl, 3, "scene-10");
-        Scene scene = world.createScene(1);
-
-        // 1. 托管角色 3001 进入断线托管 -> 立即写心跳与归位元数据；keep_held=true 探测绝不打扰存活实体
-        enter(world, repo, 3001L, 1L, 301, scene.sceneId(), 1L, 500L);
-        world.playerById(3001L).setAfkPassExpiresAt(nowSec + 600L);
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(301).setPlayerId(3001L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_DISCONNECTED).build());
-        repo.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
-        assertThat(heartbeats).contains("3001@scene-10:60");
-        assertThat(homings).contains("3001:z3:s301:g500");
-
-        world.onTakeoverRequested(3001L, 1L, true);
-        assertThat(world.playerById(3001L)).as("keep_held=true 命中存活实体绝不能移除或踢线").isNotNull();
-        assertThat(sink.kicks()).isEmpty();
-
-        // 20s 周期续心跳
-        clock.advanceMillis(20_000L);
-        world.sweepConnectionLostHolds();
-        assertThat(heartbeats.size()).isGreaterThanOrEqualTo(2);
-
-        // 2. 普通 25s 未确认保留角色 3002 + 托管角色 3001 在节点计划排空时分流：
-        // 3002 直接存盘退出；3001 走托管落点搬走、绝不踢线，失败时按 5s / 20s 源端有界重试
-        enter(world, repo, 3002L, 1L, 302, scene.sceneId(), 1L, 501L);
-        world.onPlayerLeave(1L, PlayerLeave.newBuilder().setSessionId(302).setPlayerId(3002L)
-                .setReason(ExitGameReason.EXIT_GAME_REASON_DISCONNECTED).build());
-        while (repo.pendingProgress() > 0) repo.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
-
-        world.beginNodeEvacuation(NodeEvacuation.Cause.SHUTDOWN, Duration.ofSeconds(20));
-        assertThat(world.playerById(3002L)).as("普通断线保留随排空直接存盘退出").isNull();
-        assertThat(targets.pendingCount()).isEqualTo(1);
-        targets.take().chosen(20, 9001L, 1);
-        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.HandedOff(2L));
-        assertThat(sourceDispatchCount.get()).isEqualTo(1);
-        assertThat(ctrl.pendingSourceRetries()).isEqualTo(1);
-        assertThat(sink.kicks()).isEmpty();
-
-        // 5s 第 1 次重试仍失败，20s 第 2 次重试成功
-        clock.advanceMillis(5_000L);
-        ctrl.tick(clock.nanoTime(), "scene-10");
-        assertThat(sourceDispatchCount.get()).isEqualTo(2);
-        sourceFail.set(false);
-        clock.advanceMillis(20_000L);
-        ctrl.tick(clock.nanoTime(), "scene-10");
-        assertThat(sourceDispatchCount.get()).isEqualTo(3);
-        assertThat(ctrl.pendingSourceRetries()).isZero();
-
-        // 3. 目标端有界重试（5s / 20s / 60s，每次先核对权威落点，任一项变化即停）
-        HostedPlacementController.PlacementRequest targetReq = new HostedPlacementController.PlacementRequest(
-                4001L, 10, scene.sceneId(), 1, 5L, 700L, 401, 1L, 0L, "acc");
-        authPlacement.set(Optional.of(new HostedPlacementController.AuthoritativePlacement(
-                10, scene.sceneId(), 401, 700L, 5L)));
-        ctrl.scheduleTargetRetry(10, targetReq, clock.nanoTime());
-        clock.advanceMillis(5_000L);
-        ctrl.tick(clock.nanoTime(), "scene-10");
-        assertThat(targetCreateAttempts.get()).isEqualTo(1);
-        // 权威落点换了归属代次 -> 20s 到达时立即结清停止、不再尝试建人
-        authPlacement.set(Optional.of(new HostedPlacementController.AuthoritativePlacement(
-                10, scene.sceneId(), 401, 700L, 6L)));
-        clock.advanceMillis(20_000L);
-        ctrl.tick(clock.nanoTime(), "scene-10");
-        assertThat(targetCreateAttempts.get()).isEqualTo(1);
-        assertThat(ctrl.pendingTargetRetries()).isZero();
+        ScenePlayer late = enter(1003, 103, 1, 1);
+        late.setMinorPlayDeadlineMs(clock.epochMillis());
+        leave(1003, 103, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        assertThat(world.playerById(1003)).isNull();
     }
 
-    private static void enter(SceneWorld world, FakePlayerRepository repo, long playerId, long linkId,
-                              int sessionId, long sceneId, long epoch, long loginGen) {
-        repo.put(new PlayerData(playerId, epoch, 1, 1, "00_default", 10, 1, new Vec3(10, 10, 0)));
-        world.onPlayerEnter(linkId, PlayerEnter.newBuilder()
-                .setSessionId(sessionId).setPlayerId(playerId).setSceneId(sceneId)
-                .setOwnerEpoch(epoch).setLoginGeneration(loginGen).build());
+    // ================================================================== 归位记录
+
+    @Test
+    void 托管一开始就写心跳与归位信息_每20秒重写_被新的登录接管时删掉() {
+        start(TeamFollow.NONE);
+        ScenePlayer player = enter(1002, 102, 7, 5);
+        WorldTestAccess.bindOwnerRevision(player, OWNER_REVISION);
+        long pass = nowSec() + 600;
+        player.setAfkPassExpiresAt(pass);
+        player.setMinorPlayDeadlineMs(clock.epochMillis() + 900_000);
+        leave(1002, 102, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+
+        assertThat(hosted.writes(1002)).containsExactly("presence", "homing");
+        assertThat(hosted.homing(1002)).isEqualTo(new HostedRoles.Homing(1, 7, OWNER_REVISION, 102, 5, pass,
+                player.minorPlayDeadlineMs()));
+
+        clock.advanceSeconds(19);
+        world.sweepConnectionLostHolds();
+        assertThat(hosted.writes(1002)).hasSize(2);
+        clock.advanceSeconds(1);
+        world.sweepConnectionLostHolds();
+        assertThat(hosted.writes(1002)).containsExactly("presence", "homing", "presence", "homing");
+
+        world.onTakeoverRequested(1002, 6);
+        assertThat(world.playerById(1002)).as("迟到的接管请求碰不到更新的一代").isSameAs(player);
+        world.onTakeoverRequested(1002, 7);
+        assertThat(world.playerById(1002)).isNull();
+        assertThat(hosted.writes(1002)).endsWith("end");
+    }
+
+    @Test
+    void 停服与失去归属时留着归位记录_等归位对账把他放回世界() {
+        start(TeamFollow.NONE);
+        hostedRole(1002, 102, 1);
+        world.shutdown();
+        assertThat(world.playerById(1002)).isNull();
+        assertThat(hosted.writes(1002)).doesNotContain("end");
+        assertThat(hosted.homing(1002)).isNotNull();
+    }
+
+    // ================================================================== 跨节点跟随
+
+    @Test
+    void 在线队员跟去队长所在的节点_由scene_manager选目标_没成不提示_跨zone不跟() {
+        startWithTeam();
+        ScenePlayer member = enter(MEMBER, 202, 1, 1);
+        var select = targets.take();
+        assertThat(select.playerId()).isEqualTo(MEMBER);
+        assertThat(select.wantSceneId()).isEqualTo(OTHER_SCENE);
+        assertThat(select.wantSceneConfigId()).isEqualTo(1);
+        assertThat(select.clientChannelPick()).as("不占玩家的手动换线冷却").isFalse();
+
+        sink.clear();
+        select.complete(new RemoteSwitchTargets.Selection.Refused(3006));
+        assertThat(sink.to(LINK, 202)).as("目标满员也不提示").isEmpty();
+        assertThat(member.switching()).isNull();
+
+        world.recheckTeamFollow(member);
+        targets.take().chosen(OTHER_NODE, OTHER_SCENE, 1);
+        sink.clear();
+        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.LeaseTooShort());
+        assertThat(sink.to(LINK, 202)).as("交出没提交也不提示").isEmpty();
+
+        leaderAt = Optional.of(new TeamFollowService.LeaderLocation(2, OTHER_SCENE, 1));
+        world.recheckTeamFollow(member);
+        assertThat(targets.pendingCount()).as("队长在别的 zone").isZero();
+        leaderAt = Optional.empty();
+        world.recheckTeamFollow(member);
+        assertThat(targets.pendingCount()).as("队长不在线").isZero();
+    }
+
+    @Test
+    void 普通断线保留的队员不跟_离线托管的跟过去_目标节点收下后接着托管() {
+        startWithTeam();
+        leaderAt = Optional.empty();
+        enter(2003, 203, 1, 1);
+        leaderAt = Optional.of(new TeamFollowService.LeaderLocation(1, OTHER_SCENE, 1));
+        leave(2003, 203, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        world.recheckTeamFollow(world.playerById(2003));
+        assertThat(targets.pendingCount()).as("没有月卡的 25 秒保留").isZero();
+
+        leaderAt = Optional.empty();
+        ScenePlayer member = enter(MEMBER, 202, 1, 1);
+        WorldTestAccess.bindOwnerRevision(member, OWNER_REVISION);
+        long pass = nowSec() + 600;
+        member.setAfkPassExpiresAt(pass);
+        leaderAt = Optional.of(new TeamFollowService.LeaderLocation(1, OTHER_SCENE, 1));
+        leave(MEMBER, 202, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        saveAll();
+        targets.take().chosen(OTHER_NODE, OTHER_SCENE, 1);
+        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.HandedOff(2));
+
+        assertThat(world.playerById(MEMBER)).as("交出一提交就离开本节点").isNull();
+        assertThat(sink.transfers()).as("没有 gate 可以改绑").isEmpty();
+        var placement = hosted.takePlacement();
+        assertThat(placement.targetNodeId()).isEqualTo(OTHER_NODE);
+        assertThat(placement.enter()).isEqualTo(PlayerEnter.newBuilder().setPlayerId(MEMBER).setSessionId(202)
+                .setSceneId(OTHER_SCENE).setOwnerEpoch(2).setTransfer(true).setAccount("account")
+                .setOwnerRevision(OWNER_REVISION).setLoginGeneration(1).setHostedPlacement(true).build());
+        assertThat(hosted.homing(MEMBER).ownerEpoch()).as("归位信息跟着换到新的一代").isEqualTo(2);
+        placement.complete(PlaceResult.ACCEPTED);
+        assertThat(repo.releases()).as("归属交给目标节点了").noneMatch(release -> release.playerId() == MEMBER);
+        assertThat(hostedRoles("moved")).isEqualTo(1);
+
+        // 目标节点：没有会话，直接重建托管；同一代的重复落点不再载入
+        Batch4T2BSceneParityTest target = new Batch4T2BSceneParityTest();
+        target.start(TeamFollow.NONE);
+        target.repo.put(data(MEMBER, 2, pass));
+        PlayerEnter landing = placement.enter().toBuilder().setSceneId(target.scene.sceneId()).build();
+        target.world.onPlayerEnter(0L, landing);
+        target.repo.completeAll();
+        ScenePlayer landed = target.world.playerById(MEMBER);
+        assertThat(landed.session()).isNull();
+        assertThat(landed.offlineHosted(target.clock.epochMillis())).isTrue();
+        assertThat(target.sink.events()).as("没有客户端").isEmpty();
+        assertThat(target.hosted.writes(MEMBER)).contains("presence");
+        target.world.onPlayerEnter(0L, landing);
+        assertThat(target.repo.pendingLoads()).isZero();
+        assertThat(target.world.playerById(MEMBER)).isSameAs(landed);
+    }
+
+    @Test
+    void 队长离开节点_原来跟着他的队员下一帧改去他的新位置() {
+        startWithTeam();
+        leaderAt = Optional.empty();
+        ScenePlayer leader = enter(LEADER, 201, 1, 1);
+        ScenePlayer member = enter(MEMBER, 202, 1, 1);
+        world.teamFollowCoordinator().setFollowIntent(world, member, true);
+        assertThat(world.teamFollowCoordinator().tryAttach(world, member, leader, true)).isTrue();
+
+        leaderAt = Optional.of(new TeamFollowService.LeaderLocation(1, OTHER_SCENE, 1));
+        leave(LEADER, 201, ExitGameReason.EXIT_GAME_REASON_LOGOUT);
+        assertThat(world.teamFollowCoordinator().isDriven(member)).isFalse();
+        assertThat(targets.pendingCount()).isZero();
+        world.step();
+        assertThat(targets.pendingCount()).isEqualTo(1);
+        assertThat(targets.take().playerId()).isEqualTo(MEMBER);
+        world.step();
+        assertThat(targets.pendingCount()).as("只再查一次").isZero();
+    }
+
+    @Test
+    void 队长还在选目标时照常带队_冻结了才解散_没交成就重新接上_等满90秒不再等() {
+        startWithTeam();
+        leaderAt = Optional.empty();
+        ScenePlayer leader = enter(LEADER, 201, 1, 1);
+        ScenePlayer member = enter(MEMBER, 202, 1, 1);
+        world.teamFollowCoordinator().setFollowIntent(world, member, true);
+        world.recheckTeamFollow(member);
+        WorldTestAccess.startResolving(leader);
+        world.step();
+        assertThat(world.teamFollowCoordinator().isDriven(member)).as("多半没成，或者就在本节点").isTrue();
+
+        WorldTestAccess.startFreezing(leader);
+        world.step();
+        assertThat(world.teamFollowCoordinator().isDriven(member)).isFalse();
+        WorldTestAccess.clearSwitch(leader);
+        world.step();
+        assertThat(world.teamFollowCoordinator().isDriven(member)).as("原地解冻").isTrue();
+        assertThat(followEvents("recheck", "leader_settled")).isEqualTo(1);
+
+        WorldTestAccess.startFreezing(leader);
+        world.step();
+        clock.advanceSeconds(90);
+        world.step();
+        WorldTestAccess.clearSwitch(leader);
+        world.step();
+        assertThat(world.teamFollowCoordinator().isDriven(member)).isFalse();
+        assertThat(followEvents("await_leader_expired", "none")).isEqualTo(1);
+        assertThat(followEvents("dissolved", "leader_gone")).isEqualTo(2);
+    }
+
+    /** 交出一提交队长就不在本节点了，新节点载完档才写下他的新位置：这之间读到的还是旧记录。 */
+    @Test
+    void 队长的位置记录还指着本节点_隔一秒再读_读到新位置就跟过去() {
+        startWithTeam();
+        leaderAt = Optional.of(new TeamFollowService.LeaderLocation(1, scene.sceneId(), 1));
+        enter(MEMBER, 202, 1, 1);
+        assertThat(targets.pendingCount()).isZero();
+
+        leaderAt = Optional.of(new TeamFollowService.LeaderLocation(1, OTHER_SCENE, 1));
+        world.sweepConnectionLostHolds();
+        assertThat(targets.pendingCount()).as("还没到重读的时候").isZero();
+        clock.advanceSeconds(1);
+        world.sweepConnectionLostHolds();
+        assertThat(targets.pendingCount()).isEqualTo(1);
+        assertThat(targets.take().playerId()).isEqualTo(MEMBER);
+    }
+
+    // ================================================================== 排空
+
+    @Test
+    void 节点排空_普通保留的存盘退出_托管的搬走_目标回话之前不算排空() {
+        start(TeamFollow.NONE);
+        enter(1001, 101, 1, 1);
+        leave(1001, 101, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+        hostedRole(1002, 102, 1);
+        saveAll();
+
+        world.beginNodeEvacuation(NodeEvacuation.Cause.SHUTDOWN, Duration.ofSeconds(20));
+        assertThat(world.playerById(1001)).isNull();
+        assertThat(sink.kicks()).isEmpty();
+        targets.take().chosen(OTHER_NODE, OTHER_SCENE, 1);
+        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.HandedOff(2));
+        assertThat(world.playerById(1002)).isNull();
+        assertThat(world.nodeEvacuated()).as("落点请求还没回话").isFalse();
+        hosted.takePlacement().complete(PlaceResult.ACCEPTED);
+        assertThat(world.nodeEvacuated()).isTrue();
+        assertThat(sink.kicks()).isEmpty();
+        assertThat(hosted.writes(1002)).as("还该被托管").doesNotContain("end");
+    }
+
+    @Test
+    void 目标节点没收下_释放新的一代并请归位对账早点来看() {
+        moveHostedRole().complete(PlaceResult.NOT_TAKEN);
+        assertThat(repo.releases()).contains(new FakePlayerRepository.Release(1002, 2));
+        assertThat(hosted.writes(1002)).endsWith("recheck");
+        assertThat(hosted.homing(1002).ownerEpoch()).isEqualTo(2);
+        assertThat(locations.writes()).last().satisfies(write -> {
+            assertThat(write.action()).isEqualTo("disconnected");
+            assertThat(write.playerId()).isEqualTo(1002);
+        });
+        assertThat(hostedRoles("move_refused")).isEqualTo(1);
+    }
+
+    @Test
+    void 目标节点没回话_不能释放新的一代_只请归位对账早点来看() {
+        moveHostedRole().complete(PlaceResult.UNKNOWN);
+        assertThat(repo.releases()).as("目标可能已经在用这一代").noneMatch(release -> release.ownerEpoch() == 2);
+        assertThat(hosted.writes(1002)).endsWith("recheck");
+        assertThat(hostedRoles("move_unknown")).isEqualTo(1);
+    }
+
+    @Test
+    void 目标节点收下后载不出来_释放并请归位对账早点来看_归位对账自己发的落点不用再请() {
+        start(TeamFollow.NONE);
+        PlayerEnter landing = PlayerEnter.newBuilder().setPlayerId(1002).setSessionId(102).setSceneId(scene.sceneId())
+                .setOwnerEpoch(2).setLoginGeneration(1).setHostedPlacement(true).setTransfer(true).build();
+        world.onPlayerEnter(0L, landing);
         repo.completeAll();
+        assertThat(world.playerById(1002)).isNull();
+        assertThat(repo.releases()).contains(new FakePlayerRepository.Release(1002, 2));
+        assertThat(hosted.writes(1002)).containsExactly("recheck");
+        assertThat(sink.results()).isEmpty();
+
+        hosted.clearWrites();
+        world.onPlayerEnter(0L, landing.toBuilder().setOwnerEpoch(3).setTransfer(false).build());
+        repo.completeAll();
+        assertThat(repo.releases()).contains(new FakePlayerRepository.Release(1002, 3));
+        assertThat(hosted.writes(1002)).as("它自己排着下一次").isEmpty();
+    }
+
+    // ================================================================== 小工具
+
+    private void startWithTeam() {
+        TeamInfo team = TeamInfo.newBuilder().setTeamId(77).setLeaderId(LEADER)
+                .addMembers(LEADER).addMembers(MEMBER).addMembers(2003).build();
+        start(new TeamFollowService(playerId -> CompletableFuture.completedFuture(new TeamMembership(77, 1, false, team)),
+                Runnable::run, metrics).withCrossNodeFollow(1, leaderId -> CompletableFuture.completedFuture(leaderAt)));
+    }
+
+    private void start(TeamFollow follow) {
+        world = new SceneWorld(new FakeSceneTables(), Contracts.IDS, sink, repo, new AtomicLong(100)::incrementAndGet, clock,
+                metrics, PlayerInitializer.NONE, PlayerSnapshots.NONE, locations, follow,
+                new CrossNodeSwitch(NODE, targets, renewed -> { }, Duration.ofSeconds(3), Duration.ofSeconds(30),
+                        PlayerChannels.NONE, EvacuationPolicy.DEFAULT))
+                .withConnectionLostHold(true)
+                .withHostedPlacements(hosted);
+        scene = world.createScene(1);
+    }
+
+    private ScenePlayer enter(long playerId, int sessionId, long epoch, long loginGeneration) {
+        repo.put(data(playerId, epoch, 0));
+        reenter(playerId, sessionId, epoch, loginGeneration);
+        repo.completeAll();
+        return world.playerById(playerId);
+    }
+
+    private void reenter(long playerId, int sessionId, long epoch, long loginGeneration) {
+        world.onPlayerEnter(LINK, PlayerEnter.newBuilder().setSessionId(sessionId).setPlayerId(playerId)
+                .setSceneId(scene.sceneId()).setOwnerEpoch(epoch).setLoginGeneration(loginGeneration).build());
+    }
+
+    private static PlayerData data(long playerId, long epoch, long passExpiresAt) {
+        return new PlayerData(playerId, epoch, 1, 1, "00_default", 10, 1, new Vec3(10, 10, 0), null, "", 0L, passExpiresAt, 0L);
+    }
+
+    private void leave(long playerId, int sessionId, ExitGameReason reason) {
+        world.onPlayerLeave(LINK, PlayerLeave.newBuilder().setSessionId(sessionId).setPlayerId(playerId).setReason(reason).build());
+    }
+
+    /** 进场后断线、月卡有效：离线托管中，准入原件齐全。 */
+    private void hostedRole(long playerId, int sessionId, long epoch) {
+        ScenePlayer player = enter(playerId, sessionId, epoch, 1);
+        WorldTestAccess.bindOwnerRevision(player, OWNER_REVISION);
+        player.setAfkPassExpiresAt(nowSec() + 600);
+        leave(playerId, sessionId, ExitGameReason.EXIT_GAME_REASON_DISCONNECTED);
+    }
+
+    /** 托管中的 1002 随节点排空交出到新的一代 2，返回挂起的落点请求。 */
+    private RecordingHostedPlacements.Placement moveHostedRole() {
+        start(TeamFollow.NONE);
+        hostedRole(1002, 102, 1);
+        saveAll();
+        world.beginNodeEvacuation(NodeEvacuation.Cause.SHUTDOWN, Duration.ofSeconds(20));
+        targets.take().chosen(OTHER_NODE, OTHER_SCENE, 1);
+        repo.takeHandOff().complete(new PlayerRepository.HandOffOutcome.HandedOff(2));
+        return hosted.takePlacement();
+    }
+
+    private void saveAll() {
+        while (repo.pendingProgress() > 0) {
+            repo.takeProgress().complete(PlayerRepository.ProgressResult.SAVED);
+        }
+    }
+
+    private long nowSec() {
+        return Math.floorDiv(clock.epochMillis(), 1000L);
+    }
+
+    private double followEvents(String event, String reason) {
+        return meters.get("game.scene.team.follow.events").tag("event", event).tag("reason", reason).counter().count();
+    }
+
+    private double hostedRoles(String event) {
+        return meters.get("game.scene.hosted.roles").tag("event", event).counter().count();
     }
 }

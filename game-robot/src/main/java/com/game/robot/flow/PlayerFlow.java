@@ -21,6 +21,7 @@ import com.game.robot.client.RedirectTarget;
 import com.game.robot.client.RobotClient;
 import com.game.robot.client.RobotException;
 import com.game.table.LoginErrorTip;
+import com.game.table.SceneErrorTip;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -51,8 +52,9 @@ public final class PlayerFlow {
     public static final String STEP_REDIRECT = "等124";
 
     /**
-     * 进游戏撞上「上一个写者还没释放归属」时 login 回 2005（architecture.md §7 第 2 步：等不到让出即回它）。
-     * 断线后立即重连正是这种情形，客户端只能等一会儿再发；最多试这么多次、每次隔 {@link #ENTER_RETRY_DELAY}。
+     * 同一角色的另一次进游戏还在途（断线后立即重连时，上一条连接的进场链可能还没收尾）时 login 回 2005，客户端只能等一会儿再发；
+     * 最多试这么多次、每次隔 {@link #ENTER_RETRY_DELAY}。归属还没被上一个写者释放不在此列：服务端先受理、替客户端等，
+     * 表现是 79 晚到，等不到则推 23 {3023}（architecture.md §7 第 2 步）。
      */
     private static final int ENTER_IN_PROGRESS = LoginErrorTip.login_error.kLoginInProgress_VALUE;
     private static final int ENTER_MAX_ATTEMPTS = 4;
@@ -258,17 +260,30 @@ public final class PlayerFlow {
     /**
      * 等 79（可以早于 26 到达，所以从 {@code fromIndex}——登录之前的位置——找起）或 124（批次 5.4：登录期重定向下 26 成功、
      * 不会再有 79，干等到超时只看得到「没有收到 79」）。先到的那一条算数。79 的内容由 {@link #sceneInfoOf} 校验。
+     * 受理之后没进成时来的是 23 {3023}（进场异步失败、等不到归属），当场失败。
      */
     private Received awaitEnterSceneOrRedirect(GameConnection connection, int fromIndex, long enterStartNanos) throws RobotException {
         int enterScene = client.ids().notifyEnterScene();
         int redirect = client.redirectToGateId();
         Duration remaining = Duration.ofNanos(Math.max(0, enterStartNanos + enterSceneTimeout.toNanos() - System.nanoTime()));
-        Optional<Received> first = connection.await(fromIndex, r -> r.messageId() == enterScene || r.messageId() == redirect, remaining);
+        Optional<Received> first = connection.await(fromIndex,
+                r -> r.messageId() == enterScene || r.messageId() == redirect || isEnterSceneFailed(r), remaining);
         if (first.isEmpty()) {
             throw new RobotException("发出进游戏后 " + enterSceneTimeout.toMillis() + " ms 内没有收到 79 NotifyEnterScene"
                     + connection.describeSince(fromIndex));
         }
+        if (isEnterSceneFailed(first.get())) {
+            throw new RobotException("进游戏（26）受理之后没进成，来的是进场失败的 23" + connection.describeSince(fromIndex));
+        }
         return first.get();
+    }
+
+    private boolean isEnterSceneFailed(Received r) {
+        if (r.messageId() != client.ids().sendTip()) {
+            return false;
+        }
+        TipInfoMessage tip = r.parseOrNull(TipInfoMessage.parser());
+        return tip != null && tip.getId() == SceneErrorTip.scene_error.kEnterSceneFailed_VALUE;
     }
 
     /**

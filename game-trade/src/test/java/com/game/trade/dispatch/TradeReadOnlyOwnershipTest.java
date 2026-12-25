@@ -47,21 +47,20 @@ class TradeReadOnlyOwnershipTest {
 
         CommerceStore store = mock(CommerceStore.class);
         TradeCommerceRow oldOwnerOrder = TradeCommerceRow.newBuilder()
-                .setCommerceId(5001L).setKind(3).setStatus(CommerceRules.WAITING).setSellerPlayerId(1001L)
+                .setCommerceId(5001L).setKind(3).setStatus(CommerceRules.WAITING).setSellerPlayerId(1001L).setCreatedMs(700)
                 .setWorkflowProto(TradeCommerceWorkflow.newBuilder()
                         .setStage("open")
                         .setSellerIdentity(TradeRoleIdentity.newBuilder().setAccount("acc-old").setOwnerRevision(1L))
                         .build().toByteString())
                 .build();
         TradeCommerceRow newOwnerOrder = TradeCommerceRow.newBuilder()
-                .setCommerceId(5002L).setKind(3).setStatus(CommerceRules.WAITING).setSellerPlayerId(1001L)
+                .setCommerceId(5002L).setKind(3).setStatus(CommerceRules.WAITING).setSellerPlayerId(1001L).setCreatedMs(800)
                 .setWorkflowProto(TradeCommerceWorkflow.newBuilder()
                         .setStage("open")
                         .setSellerIdentity(TradeRoleIdentity.newBuilder().setAccount("acc-new").setOwnerRevision(2L))
                         .build().toByteString())
                 .build();
-        when(store.list(org.mockito.ArgumentMatchers.anyString(), any(), any(), any(), any()))
-                .thenReturn(List.of(oldOwnerOrder, newOwnerOrder));
+        when(store.history(1001L, 600L, 4001L, 20)).thenReturn(List.of(newOwnerOrder, oldOwnerOrder));
 
         CommerceEngine engine = new CommerceEngine(store, () -> 1L,
                 new CommerceRules.Policy(Set.of(10), Set.of(), Set.of(1), false, List.of()), () -> 1_700_000_000_000L);
@@ -106,10 +105,11 @@ class TradeReadOnlyOwnershipTest {
         int listOrdersId = registry.requireId(TradeMethods.SERVICE, "ListCommerceOrders");
         ClientReply newOrdersReply = dispatcher.dispatch(ClientCall.newBuilder()
                 .setSession(newOwnerSession).setMessageId(listOrdersId)
-                .setBody(ListCommerceOrdersRequest.newBuilder().setLimit(20).build().toByteString())
+                .setBody(ListCommerceOrdersRequest.newBuilder().setCursor("600:4001").setLimit(20).build().toByteString())
                 .build()).join();
         assertThat(newOrdersReply.getTipId()).isZero();
         ListCommerceOrdersResponse orders = ListCommerceOrdersResponse.parseFrom(newOrdersReply.getBody());
         assertThat(orders.getOrdersList()).extracting(o -> o.getOrderId()).containsExactly("5002");
+        assertThat(orders.getNextCursor()).as("游标跟着扫过的最后一行走，滤掉的也算，不然翻不过去").isEqualTo("700:5001");
     }
 }

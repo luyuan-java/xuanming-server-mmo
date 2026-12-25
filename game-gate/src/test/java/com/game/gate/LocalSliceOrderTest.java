@@ -22,8 +22,8 @@ import org.springframework.core.io.ClassPathResource;
 /**
  * 本机切片脚本（{@code tools/local/start-slice.sh} / {@code stop-slice.sh}）里与 gate 的后端有关的次序（批次 6.4 接 game-match 时补的钉子）。
  *
- * <p>硬约束来自 {@link BackendReconnectTest}：gate 对后端的静态直连引用在建引用时没连上，下一次重连排在 60 s 之后——所以切片里<b>每个后端都必须
- * 先于 gate 启动</b>，否则脚本报「全部就绪」之后的头一分钟里那个后端的消息一律信封 1003。以前的后端都是这样排的，没有人钉过；game-match
+ * <p>约束来自 {@link BackendReconnectTest}：gate 对后端的静态直连引用在建引用时没连上，要等下一次重连（统一 5 s）——所以切片里<b>每个后端都
+ * 先于 gate 启动</b>，否则脚本报「全部就绪」之后的头几秒里那个后端的消息一律信封 1003。以前的后端都是这样排的，没有人钉过；game-match
  * 按规格草案本该排在最后（game-battle 之后），那就晚于 gate 了，所以这里把这条约束写成测试。game-team 同理（整队开战调 game-match）。
  *
  * <p>只做文本层面的核对，不执行脚本（脚本要整套依赖与全部 jar 才跑得起来）。脚本与故障变体脚本之间的一致性由 game-robot 的
@@ -79,7 +79,7 @@ class LocalSliceOrderTest {
             String module = "game-" + group;
             int at = startOrder.indexOf(module);
             assertThat(at).as("%s 在启动清单里", module).isNotNegative();
-            assertThat(at).as("%s 必须先于 game-gate 启动：gate 的直连引用建引用时没连上，60 s 后才重连（BackendReconnectTest）", module)
+            assertThat(at).as("%s 必须先于 game-gate 启动：gate 的直连引用建引用时没连上，要等下一次重连（BackendReconnectTest）", module)
                     .isLessThan(gate);
 
             String url = gateYaml.getProperty("game.dubbo." + group + "-url");

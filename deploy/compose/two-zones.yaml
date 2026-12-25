@@ -1,0 +1,36 @@
+# 双区覆盖文件（docs/porting/spectate-spec.md Q22）：在整栈上多起区 2 的一个场景节点与一个 gate，其余进程两个区共用（按会话或位置记录取区号）。
+#   docker compose -f deploy/compose/stack.yaml -f deploy/compose/two-zones.yaml up -d --wait --wait-timeout 720
+#   docker compose -f deploy/compose/stack.yaml -f deploy/compose/two-zones.yaml --profile tools run --rm --no-deps game-robot \
+#     battle-cross-zone --zone 1 --visit-zone 2 --gateway http://game-gateway:18081 \
+#     --match-admin-url http://game-match:18113 --battle-admin-url http://game-battle:18112
+# 不放进 stack.yaml：没有 gate 的 OPEN 区会让按区选 gate 的场景失败，gateway 的播种参数也不能按 profile 换。
+# 要 docker compose ≥ 2.24.4（!override）。
+services:
+  game-gateway:
+    environment:
+      # 两个区一起给：Spring 的列表不跨来源合并，只写 [1] 会丢掉 application.yaml 里的一区。区名用转义写，不受容器区域设置影响（一区、二区）
+      SPRING_APPLICATION_JSON: >-
+        {"game":{"gateway":{"seed-zones":[
+        {"zone-id":1,"name":"\u4e00\u533a","status":"OPEN","recommended":true,"sort-order":1},
+        {"zone-id":2,"name":"\u4e8c\u533a","status":"OPEN","recommended":false,"sort-order":2}]}}}
+
+  game-scene-z2:
+    extends: {file: stack.yaml, service: game-scene}
+    environment:
+      GAME_ZONEID: "2"
+      GAME_ADVERTISE_HOST: "game-scene-z2"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18104/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-scene-z2/21000' && timeout 2 bash -c 'exec 3<>/dev/tcp/game-scene-z2/21100'"]
+
+  game-gate-z2:
+    extends: {file: stack.yaml, service: game-gate}
+    environment:
+      GAME_ZONEID: "2"
+      GAME_ADVERTISE_HOST: "${GAME_GATE_Z2_ADVERTISE_HOST:-game-gate-z2}"
+      # 容器内外同一个端口：目录里给客户端的地址，在 compose 网络里与宿主上都连得到
+      GAME_GATE_CLIENTPORT: "11010"
+    depends_on:
+      game-scene-z2: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18103/actuator/health/readiness > /dev/null && timeout 2 bash -c 'exec 3<>/dev/tcp/game-gate-z2/11010'"]
+    ports: !override ["127.0.0.1:11010:11010"]

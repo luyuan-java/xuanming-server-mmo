@@ -1,5 +1,6 @@
 package com.game.payment.store;
 
+import com.game.common.workshard.WorkShard;
 import com.game.payment.store.PaymentRecords.CursorClaim;
 import com.game.payment.store.PaymentRecords.InsertOutcome;
 import com.game.payment.store.PaymentRecords.IntentRecord;
@@ -25,6 +26,8 @@ import javax.sql.DataSource;
  * <p>普通推进均为单语句自动提交条件 {@code UPDATE}（自然键幂等 + 租约 CAS）；
  * 未成年人额度预占、迟到复核与原子落账运行在 {@code READ COMMITTED} 事务下，严格按
  * {@code payment_spend} → {@code payment_intent FOR UPDATE} → {@code payment_txn FOR UPDATE} 锁序执行。
+ *
+ * <p>{@code work_shard} 只在插入时写（主键低位取余）、只给到点扫描用，不进记录模型。
  */
 public final class JdbcPaymentStore implements PaymentStore {
 
@@ -34,7 +37,7 @@ public final class JdbcPaymentStore implements PaymentStore {
                     + "sku_id,payer_id,spender_hi,spender_lo,paid_ms,minor_age";
 
     private static final String INSERT_INTENT_SQL = "INSERT INTO payment_intent (" + INTENT_COLUMNS
-            + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+            + ",work_shard) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 
     private static final String TXN_COLUMNS =
             "channel,txn_hi,txn_lo,transaction_id,order_hi,order_lo,out_trade_no,player_id,"
@@ -45,27 +48,24 @@ public final class JdbcPaymentStore implements PaymentStore {
                     + "store_amount_minor,store_currency,finalize_state,finalize_next_ms,product_id";
 
     private static final String INSERT_TXN_SQL = "INSERT INTO payment_txn (" + TXN_COLUMNS
-            + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+            + ",work_shard) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+
+    /** 到点扫描的语句时限：取满一批就停，正常几毫秒；连接的套接字超时是 4 秒，必须比它先到。 */
+    private static final int DUE_SCAN_TIMEOUT_SECONDS = 2;
+
+    /** 「最老未完成」指标的语句时限。它与到点扫描分开跑（见 {@code PaymentWorkers}），读不出来也不挡推进。 */
+    private static final int OLDEST_PENDING_TIMEOUT_SECONDS = 3;
+
+    /**
+     * 「最老未完成」指标至多读的行数。未完成的行超过它时，看的是片号靠前的这么多行：那时已经积压一万笔以上，
+     * 告警要的是「等了多久」的量级，不值得为精确值把整个积压读一遍。
+     */
+    private static final int OLDEST_PENDING_SAMPLE = 10_000;
 
     private final DataSource dataSource;
 
     public JdbcPaymentStore(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
-    }
-
-    /** 启动核对 4 张权威表均已存在（不自动建表，由运维/迁移脚本显式安装）。 */
-    public void verifySchema() {
-        String[] tables = {"payment_intent", "payment_spend", "payment_txn", "payment_channel_cursor"};
-        try (Connection c = dataSource.getConnection()) {
-            for (String t : tables) {
-                try (PreparedStatement ps = c.prepareStatement("SELECT 1 FROM " + t + " WHERE 1 = 0");
-                     ResultSet rs = ps.executeQuery()) {
-                    rs.next();
-                }
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("payment schema verification failed: ensure db/payment-authority.sql is installed", e);
-        }
     }
 
     @Override
@@ -166,23 +166,8 @@ public final class JdbcPaymentStore implements PaymentStore {
 
     @Override
     public List<IntentRecord> dueIntents(long nowMs, int limit) {
-        String sql = "SELECT " + INTENT_COLUMNS + " FROM payment_intent WHERE state=? AND next_check_ms<=? "
-                + "ORDER BY next_check_ms LIMIT ?";
-        try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setInt(1, PaymentRecords.INTENT_CREATED);
-            ps.setLong(2, nowMs);
-            ps.setInt(3, limit);
-            List<IntentRecord> out = new ArrayList<>();
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    out.add(readIntent(rs));
-                }
-            }
-            return out;
-        } catch (SQLException e) {
-            throw new PaymentStorageException("dueIntents failed", e);
-        }
+        return dueRows(INTENT_COLUMNS, "payment_intent", "state", PaymentRecords.INTENT_CREATED, "next_check_ms",
+                nowMs, limit, JdbcPaymentStore::readIntent);
     }
 
     @Override
@@ -458,22 +443,18 @@ public final class JdbcPaymentStore implements PaymentStore {
 
     @Override
     public long oldestMallPendingMs() {
-        return queryLong("SELECT COALESCE(MIN(created_ms), 0) FROM payment_txn WHERE mall_due=1", ps -> {});
+        return oldestPending("mall_due", 1);
     }
 
     @Override
     public long oldestFinalizePendingMs() {
-        return queryLong("SELECT COALESCE(MIN(created_ms), 0) FROM payment_txn WHERE finalize_state=?",
-                ps -> ps.setInt(1, PaymentRecords.FINALIZE_PENDING));
+        return oldestPending("finalize_state", PaymentRecords.FINALIZE_PENDING);
     }
 
     @Override
     public List<TxnRecord> dueMallTxns(long nowMs, int limit) {
-        return queryTxns("SELECT " + TXN_COLUMNS + " FROM payment_txn WHERE mall_due=1 AND next_attempt_ms<=? "
-                + "ORDER BY next_attempt_ms LIMIT ?", ps -> {
-            ps.setLong(1, nowMs);
-            ps.setInt(2, limit);
-        });
+        return dueRows(TXN_COLUMNS, "payment_txn", "mall_due", 1, "next_attempt_ms",
+                nowMs, limit, JdbcPaymentStore::readTxn);
     }
 
     @Override
@@ -569,12 +550,8 @@ public final class JdbcPaymentStore implements PaymentStore {
 
     @Override
     public List<TxnRecord> dueFinalize(long nowMs, int limit) {
-        return queryTxns("SELECT " + TXN_COLUMNS + " FROM payment_txn WHERE finalize_state=? AND finalize_next_ms<=? "
-                + "ORDER BY finalize_next_ms LIMIT ?", ps -> {
-            ps.setInt(1, PaymentRecords.FINALIZE_PENDING);
-            ps.setLong(2, nowMs);
-            ps.setInt(3, limit);
-        });
+        return dueRows(TXN_COLUMNS, "payment_txn", "finalize_state", PaymentRecords.FINALIZE_PENDING,
+                "finalize_next_ms", nowMs, limit, JdbcPaymentStore::readTxn);
     }
 
     @Override
@@ -793,31 +770,64 @@ public final class JdbcPaymentStore implements PaymentStore {
         }
     }
 
-    private long queryLong(String sql, Binder binder) {
+    @FunctionalInterface
+    private interface RowReader<T> {
+        T read(ResultSet rs) throws SQLException;
+    }
+
+    /**
+     * 取到点该处理的行，至多 {@code limit} 行：从随机一片起按索引顺序（片号 → 状态 → 到点时刻）取，取满就停；
+     * 片内先到点的先取，不给全部片排总序（理由见 {@link WorkShard#shardColumnRing(String)}）。
+     */
+    private <T> List<T> dueRows(String columns, String table, String stateColumn, int state, String dueColumn,
+                                long nowMs, int limit, RowReader<T> reader) {
+        List<T> due = new ArrayList<>();
+        try (Connection c = dataSource.getConnection()) {
+            for (WorkShard.SqlFilter shards : WorkShard.shardColumnRing("work_shard")) {
+                if (due.size() >= limit) {
+                    break;
+                }
+                try (PreparedStatement ps = c.prepareStatement("SELECT " + columns + " FROM " + table
+                        + " WHERE " + shards.sql() + " AND "
+                        + stateColumn + "=? AND " + dueColumn + "<=? ORDER BY work_shard," + stateColumn + ","
+                        + dueColumn + " LIMIT ?")) {
+                    ps.setQueryTimeout(DUE_SCAN_TIMEOUT_SECONDS);
+                    int i = 0;
+                    for (Object arg : shards.argsThen(state, nowMs, limit - due.size())) {
+                        ps.setObject(++i, arg);
+                    }
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            due.add(reader.read(rs));
+                        }
+                    }
+                }
+            }
+            return due;
+        } catch (SQLException e) {
+            throw new PaymentStorageException("due scan on " + table + " failed", e);
+        }
+    }
+
+    /** 未完成的付款里最早一笔的入库时刻，没有时为 0；读的行数有上限（{@link #OLDEST_PENDING_SAMPLE}）。 */
+    private long oldestPending(String stateColumn, int state) {
+        WorkShard.SqlFilter everyShard = WorkShard.allShardsColumnFilter("work_shard");
         try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement(sql)) {
-            binder.bind(ps);
+             PreparedStatement ps = c.prepareStatement("SELECT COALESCE(MIN(created_ms), 0) FROM ("
+                     + "SELECT created_ms FROM payment_txn WHERE " + everyShard.sql() + " AND " + stateColumn
+                     + "=? LIMIT ?) AS pending")) {
+            ps.setQueryTimeout(OLDEST_PENDING_TIMEOUT_SECONDS);
+            int i = 0;
+            for (Object arg : everyShard.args()) {
+                ps.setObject(++i, arg);
+            }
+            ps.setInt(++i, state);
+            ps.setInt(++i, OLDEST_PENDING_SAMPLE);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : 0L;
             }
         } catch (SQLException e) {
-            throw new PaymentStorageException("sql queryLong failed", e);
-        }
-    }
-
-    private List<TxnRecord> queryTxns(String sql, Binder binder) {
-        try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement(sql)) {
-            binder.bind(ps);
-            List<TxnRecord> out = new ArrayList<>();
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    out.add(readTxn(rs));
-                }
-            }
-            return out;
-        } catch (SQLException e) {
-            throw new PaymentStorageException("sql queryTxns failed", e);
+            throw new PaymentStorageException("oldest pending read on " + stateColumn + " failed", e);
         }
     }
 
@@ -844,6 +854,7 @@ public final class JdbcPaymentStore implements PaymentStore {
         ps.setLong(20, r.spenderLo());
         ps.setLong(21, r.paidMs());
         ps.setInt(22, r.minorAge());
+        ps.setInt(23, WorkShard.shardOf(r.orderLo()));
     }
 
     private static IntentRecord readIntent(ResultSet rs) throws SQLException {
@@ -892,6 +903,7 @@ public final class JdbcPaymentStore implements PaymentStore {
         ps.setInt(34, r.finalizeState());
         ps.setLong(35, r.finalizeNextMs());
         ps.setString(36, nullToEmpty(r.productId()));
+        ps.setInt(37, WorkShard.shardOf(r.txnLo()));
     }
 
     private static TxnRecord readTxn(ResultSet rs) throws SQLException {

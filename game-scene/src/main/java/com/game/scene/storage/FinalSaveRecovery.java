@@ -1,8 +1,11 @@
 package com.game.scene.storage;
 
+import com.game.common.release.ReleaseTrack;
+import com.game.common.workshard.WorkShard;
 import com.game.player.store.PlayerStore;
 import com.game.player.store.PlayerStore.FinalSaveReceipt;
 import com.game.player.store.PlayerStore.FinalSaveStatus;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.world.PlayerRepository;
 import com.game.scene.world.PlayerRepository.FinalSaveRegistration;
 import com.game.scene.world.PlayerSave;
@@ -15,6 +18,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,7 +27,13 @@ import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** 最终快照接管与SQL待办补偿。没有本机WAL，也不维护另一份资产账。 */
+/**
+ * 最终快照接管与SQL待办补偿。没有本机WAL，也不维护另一份资产账。
+ *
+ * <p>待办按片（{@link WorkShard#shardOf}）看：每轮看一片轮转的，接手已经不在的节点留下的；本节点还有登记了没到账的，再看其中一名玩家的那一片。
+ * 全部节点看同一个队头的话，谁都在应用同几行，加节点也不会更快。
+ * <p>金丝雀区的节点只应用本节点登记的：替别的节点接手、清过期收据是全服的后台工作，只归稳定轨道（{@link ReleaseTrack}）。
+ */
 public final class FinalSaveRecovery implements AutoCloseable {
     private static final Logger log=LoggerFactory.getLogger(FinalSaveRecovery.class);
     private static final Duration SQL_BUDGET=Duration.ofSeconds(2);
@@ -33,45 +43,53 @@ public final class FinalSaveRecovery implements AutoCloseable {
     private final Executor logic;
     private final String sourceInstance;
     private final LongSupplier nowMs;
+    private final boolean takesOver;
     private final ConcurrentHashMap<Key,Job> unregistered=new ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentLinkedQueue<Key> turns=new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final ConcurrentHashMap<Key,FinalSaveReceipt> awaitingApplied=new ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentLinkedQueue<Key> probeTurns=new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /** 扫到的待办键，一个应用完接下一个；只有扫描任务往里加，而且只在取空之后。 */
+    private final java.util.concurrent.ConcurrentLinkedQueue<Key> due=new java.util.concurrent.ConcurrentLinkedQueue<>();
     /** 只有一个应用任务可读取大blob；扫描本身只读有界键列表。 */
     private final AtomicBoolean applying=new AtomicBoolean();
     private final AtomicBoolean probing=new AtomicBoolean();
     private final AtomicBoolean scanning=new AtomicBoolean();
     private final AtomicInteger pendingResults=new AtomicInteger();
     private final AtomicInteger failedResults=new AtomicInteger();
-    private volatile long nextCleanup;
+    /** 轮转到哪一片；只有扫描任务读写（{@link #scanning} 守着）。各节点从随机一片起，不挤在一起。 */
+    private int turnShard=ThreadLocalRandom.current().nextInt(WorkShard.SHARDS);
     private volatile boolean closed;
     private ScheduledFuture<?> scheduled;
     private volatile Consumer<FinalSaveReceipt> onApplied=ignored->{};
     private record Key(long player,long epoch) { }
     private static final class Job {
         final PlayerSave snapshot;
+        final SaveAudit audit;
         final List<Consumer<FinalSaveRegistration>> waiters=new ArrayList<>();
         final AtomicBoolean running=new AtomicBoolean();
         volatile long nextAttempt;
         int attempts;
         volatile FinalSaveRegistration terminal;
-        Job(PlayerSave snapshot){this.snapshot=snapshot;}
+        Job(PlayerSave snapshot,SaveAudit audit){this.snapshot=snapshot;this.audit=audit;}
     }
 
     public FinalSaveRecovery(PlayerStore store,Executor storage,Executor logic,String sourceInstance,LongSupplier nowMs) {
+        this(store,storage,logic,sourceInstance,nowMs,ReleaseTrack.fromEnv());
+    }
+    FinalSaveRecovery(PlayerStore store,Executor storage,Executor logic,String sourceInstance,LongSupplier nowMs,ReleaseTrack track) {
         this.store=Objects.requireNonNull(store);this.storage=Objects.requireNonNull(storage);
         this.logic=Objects.requireNonNull(logic);this.sourceInstance=Objects.requireNonNull(sourceInstance);
-        this.nowMs=Objects.requireNonNull(nowMs);
+        this.nowMs=Objects.requireNonNull(nowMs);this.takesOver=track.runsGlobalBackgroundWork();
     }
     public synchronized void start(ScheduledExecutorService scheduler) {
         if(closed || scheduled!=null) throw new IllegalStateException("最终补偿生命周期不能重复启动");
         scheduled=scheduler.scheduleWithFixedDelay(this::sweep,0,500,TimeUnit.MILLISECONDS);
     }
-    public synchronized void submit(PlayerSave snapshot,Consumer<FinalSaveRegistration> onRegistration) {
+    public synchronized void submit(PlayerSave snapshot,SaveAudit audit,Consumer<FinalSaveRegistration> onRegistration) {
         Objects.requireNonNull(snapshot);Objects.requireNonNull(onRegistration);
         if(closed){deliver(onRegistration,new FinalSaveRegistration.Unconfirmed());return;}
         Key key=new Key(snapshot.playerId(),snapshot.ownerEpoch());
-        Job candidate=new Job(snapshot);Job job=unregistered.putIfAbsent(key,candidate);
+        Job candidate=new Job(snapshot,audit);Job job=unregistered.putIfAbsent(key,candidate);
         if(job==null) {job=candidate;turns.add(key);}
         synchronized(job) {
             if(!job.snapshot.equals(snapshot)) {deliver(onRegistration,new FinalSaveRegistration.Conflict());return;}
@@ -94,7 +112,7 @@ public final class FinalSaveRecovery implements AutoCloseable {
                     // protobuf消息不可变，序列化不经builder/重排；不为每个未登记玩家常驻第二份16MiB数组。
                     byte[] bytes=job.snapshot.state().toByteArray();
                     FinalSaveReceipt receipt=store.registerFinalSave(StoragePlayerRepository.toRow(job.snapshot),
-                            bytes,sourceInstance,SQL_BUDGET);
+                            bytes,job.audit.entries(job.snapshot),sourceInstance,SQL_BUDGET);
                     switch(receipt.status()) {
                         case ACCEPTED,APPLIED -> {
                             if(receipt.playerId()!=key.player() || receipt.ownerEpoch()!=key.epoch()
@@ -124,7 +142,7 @@ public final class FinalSaveRecovery implements AutoCloseable {
     private void retry(Job job) {
         int attempts=job.attempts=Math.min(20,job.attempts+1);
         long backoff=Math.min(30_000L,200L<<Math.min(attempts-1,7));
-        long jitter=java.util.concurrent.ThreadLocalRandom.current().nextLong(Math.max(1,backoff/5));
+        long jitter=ThreadLocalRandom.current().nextLong(Math.max(1,backoff/5));
         job.nextAttempt=nowMs.getAsLong()+backoff+jitter;
     }
     private void finish(Key key,Job job,FinalSaveRegistration result) {
@@ -175,22 +193,31 @@ public final class FinalSaveRecovery implements AutoCloseable {
             storage.execute(()->{
                 try {
                     if(closed) return;
-                    for(var key:store.dueFinalSaves(nowMs.getAsLong(),SCAN_BATCH)) {
-                        if(closed) break;
-                        apply(new Key(key.playerId(),key.ownerEpoch()));
-                    }
                     long now=nowMs.getAsLong();
-                    if(now>=nextCleanup) {
-                        nextCleanup=now+60_000;
-                        store.cleanRetiredFinalSaves(now-TimeUnit.DAYS.toMillis(7),16,SQL_BUDGET);
+                    turnShard=(turnShard+1)%WorkShard.SHARDS;
+                    // 上一批还没应用完就不再扫：在途的那行仍是PENDING，再扫进来会绕过它失败后写下的退避。
+                    if(due.isEmpty() && !applying.get()) {
+                        Key own=probeTurns.peek();
+                        if(own!=null && awaitingApplied.containsKey(own)) collectDue(WorkShard.shardOf(own.player()),now);
+                        if(takesOver) collectDue(turnShard,now);
                     }
+                    if(takesOver) store.cleanRetiredFinalSaves(turnShard,now,SCAN_BATCH,SQL_BUDGET);
                 } catch(RuntimeException failure){log.warn("最终SQL待办扫描失败，保留原待办",failure);}
-                finally{scanning.set(false);if(!closed)probeApplied();}
+                finally{scanning.set(false);applyNext();}
             });
         } catch(RejectedExecutionException full){scanning.set(false);}
     }
-    private void apply(Key key) {
+    private void collectDue(int shard,long now) {
+        for(var row:store.dueFinalSaves(shard,now,SCAN_BATCH)) {
+            Key key=new Key(row.playerId(),row.ownerEpoch());
+            if((takesOver || awaitingApplied.containsKey(key)) && !due.contains(key))due.add(key);
+        }
+    }
+    /** 应用下一个待办；每个各是一个池任务，不长占线程。全部应用完再去探本节点登记、被别的节点应用掉的那些。 */
+    private void applyNext() {
         if(closed || !applying.compareAndSet(false,true)) return;
+        Key key=due.poll();
+        if(key==null){applying.set(false);probeApplied();return;}
         try {
             storage.execute(()->{
                 try {
@@ -202,7 +229,7 @@ public final class FinalSaveRecovery implements AutoCloseable {
                     // 无论是否瞬时都保留SQL payload；永久错误停放/告警，不能按次数删除。
                     log.error("最终SQL应用未确认，持久待办保留 epoch={}",key.epoch(),failure);
                     postpone(key,"sql_unconfirmed");
-                } finally{applying.set(false);}
+                } finally{applying.set(false);applyNext();}
             });
         } catch(RejectedExecutionException full){applying.set(false);}
     }
@@ -228,7 +255,7 @@ public final class FinalSaveRecovery implements AutoCloseable {
     }
     private void postpone(Key key,String result) {
         try{store.postponeFinalSave(key.player(),key.epoch(),nowMs.getAsLong()+5_000
-                +java.util.concurrent.ThreadLocalRandom.current().nextLong(1_000),result,SQL_BUDGET);}
+                +ThreadLocalRandom.current().nextLong(1_000),result,SQL_BUDGET);}
         catch(RuntimeException failure){log.warn("最终待办退避元数据未写入，原payload不删除",failure);}
     }
     public int unregisteredCount(){return unregistered.size();}

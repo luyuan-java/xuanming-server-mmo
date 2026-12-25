@@ -2,12 +2,14 @@ package com.game.scene.equip;
 
 import static com.game.scene.world.SceneMessageIds.tip;
 
+import com.game.audit.PaidTo;
 import com.game.localization.ServerTextIds;
 import com.game.player.store.state.ClientRequestRecordState;
 import com.game.player.store.state.EquipmentFixedAffixState;
 import com.game.player.store.state.EquipmentGemState;
 import com.game.player.store.state.EquipmentMaterialRewardLedgerState;
 import com.game.player.store.state.EquipmentState;
+import com.game.player.store.state.MailOutboxEntryState;
 import com.game.player.store.state.PlayerState;
 import com.game.proto.BagItemInfo;
 import com.game.proto.BattleSettlementData;
@@ -16,6 +18,7 @@ import com.game.proto.ClaimEquipmentMaterialRewardResponse;
 import com.game.proto.CommitEquipmentCraftRequest;
 import com.game.proto.CommitEquipmentCraftResponse;
 import com.game.proto.CraftMasteryInfo;
+import com.game.proto.CraftProxyStallInfo;
 import com.game.proto.EquipAffixQualityInfo;
 import com.game.proto.EquipmentCraftChoice;
 import com.game.proto.EquipmentCraftMaterial;
@@ -24,6 +27,7 @@ import com.game.proto.EquipmentCraftRecipe;
 import com.game.proto.EquipmentMaterialRewardSnapshot;
 import com.game.proto.GetEquipmentCraftRulesResponse;
 import com.game.proto.GetEquipmentMaterialRewardResponse;
+import com.game.proto.PolishStepTrace;
 import com.game.proto.PreviewEquipmentCraftRequest;
 import com.game.proto.PreviewEquipmentCraftResponse;
 import com.game.proto.eBattleOutcome;
@@ -33,6 +37,7 @@ import com.game.scene.audit.AssetAudit;
 import com.game.scene.bag.BagFeature;
 import com.game.scene.bag.BagService;
 import com.game.scene.craft.CraftProxyStallDirectory;
+import com.game.scene.craft.ProxyOrderReads;
 import com.game.scene.currency.CurrencyService;
 import com.game.scene.mail.PlayerMailOutboxService;
 import com.game.scene.metrics.SceneMetrics;
@@ -164,15 +169,43 @@ public final class EquipmentCraftService {
         long baseGoldCost;
         long proxyFeeGold;
         long proxyMasterPlayerId;
+        /** 署名者（本人或代打宗师）此刻佩戴的雅号。 */
+        int signerTitleId;
         String proxyMasterName = "";
+        boolean teamFreeProxyApplied;
         int effectiveMasteryTier = EquipCraftQualityRules.MASTERY_APPRENTICE;
         int targetAffixIndex = -1;
         boolean polishExempt;
         boolean rerollQualityOnReforge;
         boolean tradableOnly;
-        boolean allowBindForBaseFee;
         boolean willBindItem;
         boolean bindConfirmBlocked;
+        /** 连磨磨到这一档就停；0 = 单次打磨。 */
+        int polishTargetTier;
+        /** 这一单最多打磨几手：保底余量、可用的砂与付得起的银两三者取最小，至少 1 手。 */
+        int maxPolishAttempts = 1;
+
+        /** 手续费买来的东西解封之后还在（升档）：装备又解得开时，绑定着也只收流通银两。 */
+        boolean strictBaseGold;
+
+        /** 系统手续费能不能先扣绑银（同 C++ {@code AllowsBindGoldForBaseFee}）。 */
+        boolean baseFeeMayUseBindGold() {
+            return originalBound && !strictBaseGold;
+        }
+
+        /** 只收流通银两的部分：代打费，以及不能用绑银付的系统手续费（防绑银洗进可交易物）。 */
+        long strictGold(int attempts) {
+            return attempts * (proxyFeeGold + (baseFeeMayUseBindGold() ? 0L : baseGoldCost));
+        }
+
+        /** 先扣绑银、不足再补流通银两的部分。 */
+        long preferBindGold(int attempts) {
+            return baseFeeMayUseBindGold() ? attempts * baseGoldCost : 0L;
+        }
+
+        long totalGold(int attempts) {
+            return attempts * (baseGoldCost + proxyFeeGold);
+        }
     }
 
     private final EquipmentRules rules;
@@ -187,11 +220,6 @@ public final class EquipmentCraftService {
     private CraftProxyStallDirectory proxyDirectory;
     private PlayerMailOutboxService mailOutbox;
     private IntUnaryOperator qualityRoll;
-
-    public EquipmentCraftService(EquipmentRules rules, BagService bags, AttributeService attributes,
-                                 SceneMetrics metrics, SceneClock clock) {
-        this(rules, bags, null, attributes, metrics, clock);
-    }
 
     public EquipmentCraftService(EquipmentRules rules, BagService bags, CurrencyService currency,
                                  AttributeService attributes, SceneMetrics metrics, SceneClock clock) {
@@ -236,15 +264,6 @@ public final class EquipmentCraftService {
                 .build();
     }
 
-    public static String playerDisplayName(ScenePlayer player) {
-        String name = player.name();
-        if (name != null && !name.isEmpty()) {
-            return name;
-        }
-        return ServerTextIds.encode(ServerTextIds.SERVER_MASTER_FALLBACK_NAME_FMT,
-                Long.toUnsignedString(player.playerId()));
-    }
-
     /** 404 获取打造配方、固定词条目录、5 档品相公示表、权威指纹、forge_revision 与铸器熟练度。 */
     public GetEquipmentCraftRulesResponse getRules(ScenePlayer player) {
         if (!player.clientRequestLedger().isValid()) {
@@ -261,12 +280,8 @@ public final class EquipmentCraftService {
     }
 
     /** 405 预览打造、首次装条、重铸换条或品相打磨。 */
-    public PreviewEquipmentCraftResponse preview(ScenePlayer player, PreviewEquipmentCraftRequest request) {
-        return preview(player, request, null);
-    }
-
     public PreviewEquipmentCraftResponse preview(ScenePlayer player, PreviewEquipmentCraftRequest request,
-                                                 SceneWorld world) {
+                                                 SceneWorld world, ProxyOrderReads reads) {
         if (!player.clientRequestLedger().isValid()) {
             return PreviewEquipmentCraftResponse.newBuilder().setErrorMessage(tip(SERVICE_UNAVAILABLE)).build();
         }
@@ -277,11 +292,14 @@ public final class EquipmentCraftService {
             return PreviewEquipmentCraftResponse.newBuilder().setErrorMessage(tip(rulesError)).build();
         }
         int[] errorOut = new int[1];
-        Prepared prepared = prepareChoice(player, request.getChoice(), world, errorOut);
+        Prepared prepared = prepareChoice(player, request.getChoice(), world, reads, errorOut);
         if (prepared == null) {
             return PreviewEquipmentCraftResponse.newBuilder().setErrorMessage(tip(errorOut[0])).build();
         }
         EquipmentState previewEquipment = prepared.resultEquipment;
+        if (prepared.itemId != 0L && prepared.resultBound && !prepared.originalBound) {
+            previewEquipment = previewEquipment.toBuilder().setBoundFromTradable(true).build();
+        }
         if (request.getChoice().getOperation() == EquipmentCraftChoice.Operation.POLISH_AFFIX
                 && prepared.targetAffixIndex >= 0) {
             EquipmentFixedAffixState cur = previewEquipment.getFixedAffixes(prepared.targetAffixIndex);
@@ -303,16 +321,24 @@ public final class EquipmentCraftService {
                         prepared.resultBound, previewEquipment))
                 .setGoldCost(prepared.baseGoldCost)
                 .setProxyFeeGold(prepared.proxyFeeGold)
+                .setTeamFreeProxyApplied(prepared.teamFreeProxyApplied)
                 .setWillBindItem(prepared.willBindItem)
+                .setMaxPolishAttempts(prepared.maxPolishAttempts)
                 .setAvailable(unavailable == OK);
+        if (request.getChoice().getOperation() == EquipmentCraftChoice.Operation.POLISH_AFFIX) {
+            preview.setMaxPolishSandCost(prepared.maxPolishAttempts * EquipCraftQualityRules.POLISH_SAND_COUNT)
+                    .setMaxPolishGoldCost(prepared.totalGold(prepared.maxPolishAttempts));
+        }
         if (prepared.materialId != 0 && prepared.materialCount != 0) {
             preview.setMaterial(buildMaterial(player, prepared.materialId, prepared.materialCount, prepared.tradableOnly));
         }
         if (prepared.extraMaterialId != 0 && prepared.extraMaterialCount != 0) {
             preview.setExtraMaterial(buildMaterial(player, prepared.extraMaterialId, prepared.extraMaterialCount, prepared.tradableOnly));
         }
-        if (!prepared.proxyMasterName.isEmpty()) {
-            preview.setProxyMasterName(prepared.proxyMasterName);
+        if (prepared.proxyMasterPlayerId != 0L) {
+            preview.setProxyMasterPlayerId(prepared.proxyMasterPlayerId)
+                    .setProxyMasterTitleId(prepared.signerTitleId)
+                    .setProxyMasterName(prepared.proxyMasterName);
         }
         if (unavailable != OK) {
             preview.setUnavailableTip(unavailable);
@@ -324,12 +350,8 @@ public final class EquipmentCraftService {
     }
 
     /** 406 原子提交打造、首次装条、重铸换条或品相打磨（幂等重放优先于水位/冻结/战斗闸）。 */
-    public CommitResult commit(ScenePlayer player, CommitEquipmentCraftRequest request, BagFeature bagView) {
-        return commit(player, request, bagView, null);
-    }
-
     public CommitResult commit(ScenePlayer player, CommitEquipmentCraftRequest request, BagFeature bagView,
-                               SceneWorld world) {
+                               SceneWorld world, ProxyOrderReads reads) {
         long reqId = request.getClientRequestId();
         PlayerClientRequestLedger ledger = player.clientRequestLedger();
         if (!ledger.isValid()) {
@@ -341,10 +363,7 @@ public final class EquipmentCraftService {
         ByteString fingerprint = PlayerClientRequestLedger.fingerprint(request.toBuilder().clearClientRequestId().build());
         var check = ledger.check(reqId, PlayerClientRequestLedger.KIND_EQUIPMENT_CRAFT, fingerprint);
         if (check.verdict() == Verdict.REPLAY) {
-            ClientRequestRecordState first = check.record();
-            return new CommitResult(appliedCraft(player, reqId, first.getEquipmentItemId(), first.getForgeRevision(),
-                    first.getEquipmentQualityTier(), first.getEquipmentPolishPityCount(),
-                    first.getEquipmentGuaranteedByPity(), true, bagView), false);
+            return new CommitResult(appliedCraft(player, check.record(), true, List.of(), bagView), false);
         }
         if (check.verdict() == Verdict.MISMATCH) {
             return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(), INVALID_PARAMETER, true), false);
@@ -359,9 +378,14 @@ public final class EquipmentCraftService {
             return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(), INVALID_PARAMETER, true), false);
         }
         int[] errorOut = new int[1];
-        Prepared prepared = prepareChoice(player, request.getChoice(), world, errorOut);
+        Prepared prepared = prepareChoice(player, request.getChoice(), world, reads, errorOut);
         if (prepared == null) {
             return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(), errorOut[0], true), false);
+        }
+        // 买家只同意付到预览里看到的代打费：此刻更贵（宗师调了价、已经不同队）就不成交，更便宜照实际收。
+        if (Long.compareUnsigned(prepared.proxyFeeGold, request.getMaxProxyFeeGold()) > 0) {
+            return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(),
+                    equip_error.kEquipProxyFeeChanged_VALUE, true), false);
         }
         int unavailable = checkAvailability(player, prepared, true);
         if (unavailable != OK) {
@@ -374,6 +398,7 @@ public final class EquipmentCraftService {
         int resultQualityTier = 0;
         int resultPolishPityCount = 0;
         boolean guaranteedByPity = false;
+        List<PolishStepTrace> polishSteps = new ArrayList<>();
         if ((op == EquipmentCraftChoice.Operation.INSTALL_AFFIX || prepared.rerollQualityOnReforge)
                 && prepared.targetAffixIndex >= 0) {
             int tier = prepared.polishExempt
@@ -383,54 +408,63 @@ public final class EquipmentCraftService {
                     .setQualityTier(tier)
                     .setPolishPityCount(0);
             resultQualityTier = tier;
-            resultPolishPityCount = 0;
-            guaranteedByPity = false;
         } else if (op == EquipmentCraftChoice.Operation.REFORGE_AFFIX && prepared.targetAffixIndex >= 0) {
             EquipmentFixedAffixState target = nextEquip.getFixedAffixes(prepared.targetAffixIndex);
             resultQualityTier = EquipCraftQualityRules.effectiveQualityTier(target.getQualityTier(), prepared.polishExempt);
             resultPolishPityCount = target.getPolishPityCount();
         } else if (op == EquipmentCraftChoice.Operation.POLISH_AFFIX && prepared.targetAffixIndex >= 0) {
             EquipmentFixedAffixState.Builder target = nextEquip.getFixedAffixesBuilder(prepared.targetAffixIndex);
-            int currentTier = EquipCraftQualityRules.effectiveQualityTier(target.getQualityTier(), false);
-            int rolledTier = rollQualityForMastery(prepared.effectiveMasteryTier);
-            EquipCraftQualityRules.PolishResult polished = EquipCraftQualityRules.resolvePolish(
-                    currentTier, target.getPolishPityCount(), rolledTier, request.getChoice().getUseGuaranteeCharm());
-            target.setQualityTier(polished.newTier()).setPolishPityCount(polished.newPityCount());
-            resultQualityTier = polished.newTier();
-            resultPolishPityCount = polished.newPityCount();
-            guaranteedByPity = polished.guaranteedByPity();
+            resultQualityTier = EquipCraftQualityRules.effectiveQualityTier(target.getQualityTier(), false);
+            resultPolishPityCount = target.getPolishPityCount();
+            do {
+                int rolledTier = rollQualityForMastery(prepared.effectiveMasteryTier);
+                EquipCraftQualityRules.PolishResult polished = EquipCraftQualityRules.resolvePolish(
+                        resultQualityTier, resultPolishPityCount, rolledTier, request.getChoice().getUseGuaranteeCharm());
+                polishSteps.add(PolishStepTrace.newBuilder()
+                        .setAttemptIndex(polishSteps.size() + 1)
+                        .setRolledTier(rolledTier)
+                        .setTierBefore(resultQualityTier)
+                        .setTierAfter(polished.newTier())
+                        .setGuaranteedByPity(polished.guaranteedByPity())
+                        .build());
+                resultQualityTier = polished.newTier();
+                resultPolishPityCount = polished.newPityCount();
+                guaranteedByPity |= polished.guaranteedByPity();
+            } while (polishSteps.size() < prepared.maxPolishAttempts
+                    && resultQualityTier < EquipCraftQualityRules.MAX_QUALITY_TIER
+                    && resultQualityTier < prepared.polishTargetTier);
+            target.setQualityTier(resultQualityTier).setPolishPityCount(resultPolishPityCount);
+            // 砂、银两与代打费都只按实际打磨的手数收。
+            prepared.consumed.put(EquipCraftQualityRules.POLISH_SAND_CONFIG_ID,
+                    (long) polishSteps.size() * EquipCraftQualityRules.POLISH_SAND_COUNT);
         }
+        int attempts = Math.max(1, polishSteps.size());
 
         // 宗师（本人或主城原子代打宗师）产出极品非豁免词条时永久刻上宗师署名（0 战力加成）。
         if ((op == EquipmentCraftChoice.Operation.INSTALL_AFFIX || op == EquipmentCraftChoice.Operation.POLISH_AFFIX)
                 && !prepared.polishExempt
                 && resultQualityTier == EquipCraftQualityRules.MAX_QUALITY_TIER
                 && prepared.effectiveMasteryTier == EquipCraftQualityRules.MASTERY_MASTER) {
-            long signerId = prepared.proxyMasterPlayerId != 0L ? prepared.proxyMasterPlayerId : player.playerId();
-            String signerName = prepared.proxyMasterPlayerId != 0L ? prepared.proxyMasterName : playerDisplayName(player);
-            nextEquip.setCrafterPlayerId(signerId).setCrafterName(signerName);
+            nextEquip.setCrafterPlayerId(prepared.proxyMasterPlayerId != 0L ? prepared.proxyMasterPlayerId : player.playerId())
+                    .setCrafterTitleId(prepared.signerTitleId)
+                    .setCrafterName(prepared.proxyMasterPlayerId != 0L ? prepared.proxyMasterName : player.name());
         }
 
-        long proxyNetGold = 0L;
-        if (prepared.proxyMasterPlayerId != 0L) {
-            var stall = resolveValidProxyForgeStall(player, prepared.proxyMasterPlayerId, prepared.proxyFeeGold);
-            if (stall == null) {
-                return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(),
-                        equip_error.kEquipProxyMasterUnavailable_VALUE, true), false);
-            }
-            proxyNetGold = EquipCraftQualityRules.proxyNetGold(prepared.proxyFeeGold);
-            if (proxyNetGold > 0L && (mailOutbox == null || !mailOutbox.canAccept(player))) {
-                return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(),
-                        equip_error.kEquipProxyMasterUnavailable_VALUE, true), false);
+        long proxyNetGold = EquipCraftQualityRules.proxyNetGold(attempts * prepared.proxyFeeGold);
+        MailOutboxEntryState proxyPayout = null;
+        if (proxyNetGold > 0L) {
+            proxyPayout = mailOutbox == null ? null
+                    : mailOutbox.prepareProxyFee(player, prepared.proxyMasterPlayerId, proxyNetGold, reqId);
+            if (proxyPayout == null) {
+                return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(), SERVICE_UNAVAILABLE, false), false);
             }
         }
 
-        boolean allowBindForBaseFee = prepared.allowBindForBaseFee;
-        long strictGold = prepared.proxyFeeGold + (allowBindForBaseFee ? 0L : prepared.baseGoldCost);
-        long preferBindGold = allowBindForBaseFee ? prepared.baseGoldCost : 0L;
+        long strictGold = prepared.strictGold(attempts);
+        long preferBindGold = prepared.preferBindGold(attempts);
         CurrencyService.PreparedDeduction payment = null;
         if (strictGold > 0L || preferBindGold > 0L) {
-            if (currency == null || strictGold < 0L || preferBindGold < 0L) {
+            if (currency == null) {
                 return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(),
                         equip_error.kEquipCraftGoldNotEnough_VALUE, true), false);
             }
@@ -460,8 +494,7 @@ public final class EquipmentCraftService {
         if (op == EquipmentCraftChoice.Operation.CREATE_ITEM) {
             Bag.AddResult created = bags.prepareEquipmentGrant(player, candidate, Map.of(prepared.configId, 1L), consumedBound);
             if (!created.ok() || created.written().isEmpty() || created.written().getFirst().guids().isEmpty()) {
-                int tipId = created.tip() == Bag.NO_SPACE ? equip_error.kEquipBagFull_VALUE
-                        : (created.tip() != OK ? created.tip() : equip_error.kEquipInternalError_VALUE);
+                int tipId = created.tip() != OK ? created.tip() : equip_error.kEquipInternalError_VALUE;
                 return new CommitResult(rejectCraft(reqId, ledger.forgeRevision(), tipId, true), false);
             }
             gained = created.written();
@@ -481,10 +514,8 @@ public final class EquipmentCraftService {
                 target.setConfigId(prepared.configId);
             } else if (op == EquipmentCraftChoice.Operation.UNSEAL_TO_TRADABLE) {
                 target.setBound(false);
-            } else if (op == EquipmentCraftChoice.Operation.INHERIT_ENHANCE) {
-                target.setBound(true);
-            } else if (consumedBound && !target.bound()) {
-                target.setBound(true);
+            } else if (op == EquipmentCraftChoice.Operation.INHERIT_ENHANCE || consumedBound) {
+                target.bindExisting();
             }
             wornChanged = prepared.holder == BagType.EQUIPMENT;
         }
@@ -494,60 +525,48 @@ public final class EquipmentCraftService {
                 || op == EquipmentCraftChoice.Operation.UPGRADE_TIER)
                 ? AssetAudit.Reason.EQUIP_POLISH_REFORGE
                 : AssetAudit.Reason.CRAFT_PROXY_FEE;
-        AssetAudit.Reason itemReason = (op == EquipmentCraftChoice.Operation.POLISH_AFFIX
-                || op == EquipmentCraftChoice.Operation.REFORGE_AFFIX
-                || op == EquipmentCraftChoice.Operation.UPGRADE_TIER)
-                ? AssetAudit.Reason.EQUIP_POLISH_REFORGE
-                : AssetAudit.Reason.EQUIP_CRAFT;
 
         long newRevision = ledger.forgeRevision() + 1L;
         if (payment != null) {
-            payment.commit(candidate, goldReason, reqId, "{\"operation\":\"equipment_craft\"}");
+            payment.commit(candidate, goldReason, reqId, proxyPayout == null ? "{\"operation\":\"equipment_craft\"}"
+                    : PaidTo.extra("equipment_craft", prepared.proxyMasterPlayerId, proxyNetGold));
         } else {
             player.bags().commitPrepared(candidate);
         }
-        if (prepared.proxyMasterPlayerId != 0L && proxyNetGold > 0L && mailOutbox != null) {
+        if (proxyPayout != null) {
             // 95% 净银两写入买家同事务 PlayerState.mail_outbox，落盘确认后经 game-mail -> asset_op 异步入账。
-            mailOutbox.enqueueProxyFee(player, prepared.proxyMasterPlayerId, proxyNetGold, reqId, playerDisplayName(player));
+            player.mailOutbox().append(proxyPayout);
         }
         boolean supremeProduced = (op == EquipmentCraftChoice.Operation.INSTALL_AFFIX
                 || op == EquipmentCraftChoice.Operation.POLISH_AFFIX)
                 && !prepared.polishExempt
                 && resultQualityTier == EquipCraftQualityRules.MAX_QUALITY_TIER;
         ScenePlayer creditedProxyMaster = null;
-        if (prepared.proxyMasterPlayerId != 0L && proxyDirectory != null) {
-            ScenePlayer onlineMaster = world == null ? null : world.playerById(prepared.proxyMasterPlayerId);
+        if (prepared.proxyMasterPlayerId != 0L) {
             creditedProxyMaster = proxyDirectory.recordOrderReputation(
                     prepared.proxyMasterPlayerId,
                     supremeProduced ? 1 : 0,
                     0,
                     proxyNetGold,
-                    playerDisplayName(player),
-                    onlineMaster);
+                    player.name(),
+                    world.playerById(prepared.proxyMasterPlayerId));
         }
-        // 本人打造/装条/打磨自然涨 1 点铸器熟练度并累计本人极品次数（无体力、无日清、只增不减；代打、重铸、解封、继承与无损升档不涨）。
+        // 本人打造/装条/打磨按实际手数涨铸器熟练度并累计本人极品次数（无体力、无日清、只增不减；代打、重铸、解封、继承与无损升档不涨）。
         if (prepared.proxyMasterPlayerId == 0L
                 && op != EquipmentCraftChoice.Operation.REFORGE_AFFIX
                 && op != EquipmentCraftChoice.Operation.UNSEAL_TO_TRADABLE
                 && op != EquipmentCraftChoice.Operation.INHERIT_ENHANCE
                 && op != EquipmentCraftChoice.Operation.UPGRADE_TIER) {
             var curCraft = player.craft().state();
-            var nextCraft = curCraft.toBuilder();
-            boolean craftChanged = false;
-            if (curCraft.getForgeMasteryExp() != -1) {
-                nextCraft.setForgeMasteryExp(curCraft.getForgeMasteryExp() + 1);
-                craftChanged = true;
-            }
+            var nextCraft = curCraft.toBuilder().setForgeMasteryExp((int) Math.min(
+                    Integer.toUnsignedLong(curCraft.getForgeMasteryExp()) + attempts, 0xFFFF_FFFFL));
             if (supremeProduced && curCraft.getSupremeForgedCount() != -1) {
                 nextCraft.setSupremeForgedCount(curCraft.getSupremeForgedCount() + 1);
-                craftChanged = true;
             }
-            if (craftChanged) {
-                player.craft().replace(nextCraft.build());
-            }
+            player.craft().replace(nextCraft.build());
         }
         ledger.setForgeRevision(newRevision);
-        ledger.remember(ClientRequestRecordState.newBuilder()
+        ClientRequestRecordState.Builder receipt = ClientRequestRecordState.newBuilder()
                 .setKey(reqId)
                 .setKind(PlayerClientRequestLedger.KIND_EQUIPMENT_CRAFT)
                 .setFingerprint(fingerprint)
@@ -555,13 +574,17 @@ public final class EquipmentCraftService {
                 .setForgeRevision(newRevision)
                 .setEquipmentQualityTier(resultQualityTier)
                 .setEquipmentPolishPityCount(resultPolishPityCount)
-                .setEquipmentGuaranteedByPity(guaranteedByPity));
-        bags.auditEquipment(player, removed, gained, itemReason, resultItemId, "{\"operation\":\"equipment_craft\"}");
+                .setEquipmentGuaranteedByPity(guaranteedByPity)
+                .setEquipmentPolishAttemptsUsed(polishSteps.size())
+                .setEquipmentActualGoldSpent(prepared.totalGold(attempts));
+        ledger.remember(receipt);
+        // 与 C++ ExchangeInventoryExact 同口径：材料记销毁、成品记入包，关联号与金币那条一样是请求号
+        bags.auditEquipment(player, removed, List.of(), AssetAudit.Reason.ITEM_DESTROY, reqId, "{\"operation\":\"equipment_craft\"}");
+        bags.auditEquipment(player, List.of(), gained, AssetAudit.Reason.ITEM_AWARD, reqId, "{\"operation\":\"equipment_craft\"}");
         if (wornChanged) {
             attributes.equipmentChanged(player);
         }
-        return new CommitResult(appliedCraft(player, reqId, resultItemId, newRevision,
-                resultQualityTier, resultPolishPityCount, guaranteedByPity, false, bagView),
+        return new CommitResult(appliedCraft(player, receipt.build(), false, polishSteps, bagView),
                 wornChanged, true, creditedProxyMaster);
     }
 
@@ -582,12 +605,6 @@ public final class EquipmentCraftService {
     }
 
     /** 408 幂等自选领取装备打造材料（3001）与强化石（3002）。 */
-    public ClaimEquipmentMaterialRewardResponse claimMaterialReward(ScenePlayer player,
-                                                                    ClaimEquipmentMaterialRewardRequest request,
-                                                                    BagFeature bagView, long nowMs) {
-        return claimMaterialReward(player, request, bagView, nowMs, null);
-    }
-
     public ClaimEquipmentMaterialRewardResponse claimMaterialReward(ScenePlayer player,
                                                                     ClaimEquipmentMaterialRewardRequest request,
                                                                     BagFeature bagView, long nowMs,
@@ -683,16 +700,14 @@ public final class EquipmentCraftService {
         if (!tradableGrants.isEmpty()) {
             Bag.AddResult addedTradable = bags.prepareEquipmentGrant(player, candidate, tradableGrants, false);
             if (!addedTradable.ok()) {
-                int tipId = addedTradable.tip() == Bag.NO_SPACE ? equip_error.kEquipBagFull_VALUE : addedTradable.tip();
-                return rejectMaterial(reqId, currentRev, tipId, true);
+                return rejectMaterial(reqId, currentRev, addedTradable.tip(), true);
             }
             allWritten.addAll(addedTradable.written());
         }
         if (!boundGrants.isEmpty()) {
             Bag.AddResult addedBound = bags.prepareEquipmentGrant(player, candidate, boundGrants, true);
             if (!addedBound.ok()) {
-                int tipId = addedBound.tip() == Bag.NO_SPACE ? equip_error.kEquipBagFull_VALUE : addedBound.tip();
-                return rejectMaterial(reqId, currentRev, tipId, true);
+                return rejectMaterial(reqId, currentRev, addedBound.tip(), true);
             }
             allWritten.addAll(addedBound.written());
         }
@@ -915,46 +930,29 @@ public final class EquipmentCraftService {
         return OK;
     }
 
-    private com.game.proto.CraftProxyStallInfo resolveValidProxyForgeStall(ScenePlayer buyer, long proxyMasterId,
-                                                                           Long expectedFeeGold) {
-        if (proxyMasterId == 0L || proxyMasterId == buyer.playerId() || currency == null || proxyDirectory == null) {
-            return null;
-        }
-        var stall = proxyDirectory.find(proxyMasterId);
-        if (stall == null
-                || stall.getForgeMasteryTier() < EquipCraftQualityRules.MASTERY_MASTER
-                || !EquipCraftQualityRules.validProxyFee(stall.getProxyForgeFeeGold())) {
-            return null;
-        }
-        if (expectedFeeGold != null && stall.getProxyForgeFeeGold() != expectedFeeGold) {
-            return null;
-        }
-        long netFee = EquipCraftQualityRules.proxyNetGold(stall.getProxyForgeFeeGold());
-        if (netFee > 0L && currency.isGloballyBlocked(Wallet.GOLD)) {
-            return null;
-        }
-        return stall;
-    }
-
-    private int resolveProxyMaster(ScenePlayer buyer, long proxyMasterId, SceneWorld world, Prepared prepared) {
+    /** 定下这一手按谁的手艺做、收多少代打费；点名宗师时只认这条请求现读到的条款（C++ {@code ResolveProxyMaster}）。 */
+    private int resolveProxyMaster(ScenePlayer buyer, long proxyMasterId, SceneWorld world, ProxyOrderReads reads, Prepared prepared) {
         if (proxyMasterId == 0L) {
             prepared.effectiveMasteryTier = EquipCraftQualityRules.masteryTierForExp(buyer.craft().forgeMasteryExp());
+            prepared.signerTitleId = EquipCraftQualityRules.activeCraftTitleId(buyer.craft().state());
             return OK;
         }
-        var stall = resolveValidProxyForgeStall(buyer, proxyMasterId, null);
-        if (stall == null) {
+        CraftProxyStallInfo stall = proxyDirectory == null ? null
+                : proxyDirectory.resolve(buyer.playerId(), proxyMasterId, world.playerById(proxyMasterId), reads);
+        if (stall == null || stall.getForgeMasteryTier() < EquipCraftQualityRules.MASTERY_MASTER
+                || !EquipCraftQualityRules.validProxyFee(stall.getProxyForgeFeeGold())) {
             return equip_error.kEquipProxyMasterUnavailable_VALUE;
         }
-        long netFee = EquipCraftQualityRules.proxyNetGold(stall.getProxyForgeFeeGold());
-        if (netFee > 0L && (mailOutbox == null || !mailOutbox.canAccept(buyer))) {
+        boolean teamFree = stall.getTeamFreeProxy() && reads.isTeammate(proxyMasterId);
+        long fee = teamFree ? 0L : stall.getProxyForgeFeeGold();
+        if (EquipCraftQualityRules.proxyNetGold(fee) > 0L && (currency == null || currency.isGloballyBlocked(Wallet.GOLD))) {
             return equip_error.kEquipProxyMasterUnavailable_VALUE;
         }
         prepared.proxyMasterPlayerId = proxyMasterId;
-        prepared.proxyFeeGold = stall.getProxyForgeFeeGold();
-        prepared.proxyMasterName = stall.getMasterName().isEmpty()
-                ? ServerTextIds.encode(ServerTextIds.SERVER_MASTER_FALLBACK_NAME_FMT,
-                        Long.toUnsignedString(proxyMasterId))
-                : stall.getMasterName();
+        prepared.proxyFeeGold = fee;
+        prepared.teamFreeProxyApplied = teamFree;
+        prepared.signerTitleId = stall.getEquippedCraftTitleId();
+        prepared.proxyMasterName = stall.getMasterName();
         prepared.effectiveMasteryTier = EquipCraftQualityRules.MASTERY_MASTER;
         return OK;
     }
@@ -1028,9 +1026,15 @@ public final class EquipmentCraftService {
         return null;
     }
 
-    private Prepared prepareChoice(ScenePlayer player, EquipmentCraftChoice choice, SceneWorld world, int[] errorOut) {
+    private Prepared prepareChoice(ScenePlayer player, EquipmentCraftChoice choice, SceneWorld world, ProxyOrderReads reads,
+                                   int[] errorOut) {
         if (!choice.getUnknownFields().asMap().isEmpty()) {
             errorOut[0] = FEATURE_UNAVAILABLE;
+            return null;
+        }
+        if (choice.getOperation() != EquipmentCraftChoice.Operation.POLISH_AFFIX
+                && (choice.getTargetQualityTier() != 0 || choice.getMaxPolishAttempts() != 0)) {
+            errorOut[0] = INVALID_PARAMETER;
             return null;
         }
         EquipmentTables tables = rules.tables();
@@ -1048,7 +1052,7 @@ public final class EquipmentCraftService {
                 errorOut[0] = INVALID_PARAMETER;
                 return null;
             }
-            int proxyErr = resolveProxyMaster(player, choice.getProxyMasterPlayerId(), world, prepared);
+            int proxyErr = resolveProxyMaster(player, choice.getProxyMasterPlayerId(), world, reads, prepared);
             if (proxyErr != OK) {
                 errorOut[0] = proxyErr;
                 return null;
@@ -1085,7 +1089,7 @@ public final class EquipmentCraftService {
                 return null;
             }
             EquipmentState current = found.equipment();
-            if (!current.getUnknownFields().asMap().isEmpty()) {
+            if (found.carriesNewerVersionFields() || !current.getUnknownFields().asMap().isEmpty()) {
                 errorOut[0] = FEATURE_UNAVAILABLE;
                 return null;
             }
@@ -1099,7 +1103,7 @@ public final class EquipmentCraftService {
                     return null;
                 }
             }
-            int proxyErr = resolveProxyMaster(player, choice.getProxyMasterPlayerId(), world, prepared);
+            int proxyErr = resolveProxyMaster(player, choice.getProxyMasterPlayerId(), world, reads, prepared);
             if (proxyErr != OK) {
                 errorOut[0] = proxyErr;
                 return null;
@@ -1145,7 +1149,7 @@ public final class EquipmentCraftService {
                 return null;
             }
             EquipmentState current = found.equipment();
-            if (!current.getUnknownFields().asMap().isEmpty()) {
+            if (found.carriesNewerVersionFields() || !current.getUnknownFields().asMap().isEmpty()) {
                 errorOut[0] = FEATURE_UNAVAILABLE;
                 return null;
             }
@@ -1197,7 +1201,6 @@ public final class EquipmentCraftService {
             prepared.baseGoldCost = EquipCraftQualityRules.REFORGE_GOLD_COST;
             prepared.consumed.merge(prepared.materialId, Integer.toUnsignedLong(prepared.materialCount), Long::sum);
             planBoundPolicy(inventory, choice, false, prepared);
-            prepared.allowBindForBaseFee = prepared.resultBound;
             return prepared;
         }
 
@@ -1219,7 +1222,7 @@ public final class EquipmentCraftService {
                 return null;
             }
             EquipmentState current = found.equipment();
-            if (!current.getUnknownFields().asMap().isEmpty()) {
+            if (found.carriesNewerVersionFields() || !current.getUnknownFields().asMap().isEmpty()) {
                 errorOut[0] = FEATURE_UNAVAILABLE;
                 return null;
             }
@@ -1259,7 +1262,16 @@ public final class EquipmentCraftService {
                 errorOut[0] = equip_error.kEquipPolishPityChanged_VALUE;
                 return null;
             }
-            int proxyErr = resolveProxyMaster(player, choice.getProxyMasterPlayerId(), world, prepared);
+            int targetTier = choice.getTargetQualityTier();
+            int maxAttempts = choice.getMaxPolishAttempts();
+            boolean batch = targetTier != 0 || Integer.compareUnsigned(maxAttempts, 1) > 0;
+            if (Integer.compareUnsigned(maxAttempts, EquipCraftQualityRules.MAX_BATCH_POLISH_ATTEMPTS) > 0
+                    || (targetTier != 0 && (targetTier <= currentTier || targetTier > EquipCraftQualityRules.MAX_QUALITY_TIER))
+                    || (batch && choice.getUseGuaranteeCharm())) {
+                errorOut[0] = INVALID_PARAMETER;
+                return null;
+            }
+            int proxyErr = resolveProxyMaster(player, choice.getProxyMasterPlayerId(), world, reads, prepared);
             if (proxyErr != OK) {
                 errorOut[0] = proxyErr;
                 return null;
@@ -1280,7 +1292,19 @@ public final class EquipmentCraftService {
                 prepared.consumed.merge(prepared.extraMaterialId, 1L, Long::sum);
             }
             planBoundPolicy(inventory, choice, false, prepared);
-            prepared.allowBindForBaseFee = prepared.resultBound;
+            if (batch) {
+                prepared.polishTargetTier = targetTier != 0 ? targetTier : EquipCraftQualityRules.MAX_QUALITY_TIER;
+                int pity = curAffixState.getPolishPityCount();
+                int pityLeft = Integer.compareUnsigned(pity, EquipCraftQualityRules.POLISH_PITY_LIMIT) < 0
+                        ? EquipCraftQualityRules.POLISH_PITY_LIMIT - pity : 1;
+                long sand = prepared.tradableOnly ? inventory.plainTradableQuantity(prepared.materialId)
+                        : inventory.plainQuantity(prepared.materialId);
+                long limit = Math.min(sand / EquipCraftQualityRules.POLISH_SAND_COUNT, Math.min(pityLeft,
+                        maxAttempts != 0 ? maxAttempts : EquipCraftQualityRules.MAX_BATCH_POLISH_ATTEMPTS));
+                while (prepared.maxPolishAttempts < limit && canAfford(player, prepared, prepared.maxPolishAttempts + 1)) {
+                    prepared.maxPolishAttempts++;
+                }
+            }
             return prepared;
         }
 
@@ -1304,16 +1328,17 @@ public final class EquipmentCraftService {
             }
             ItemTable row = tables.item(found.configId());
             EquipmentState current = found.equipment();
-            // 禁止解封 equip_profile == 3 的试炼志免费绑定法宝（无强化/词条可剥离，解封即零损洗白）。
-            if (row == null || row.getEquipKind() == 0 || row.getEquipProfile() == 3 || found.size() != 1 || current == null) {
+            if (row == null || row.getEquipKind() == 0 || found.size() != 1 || current == null) {
                 errorOut[0] = INVALID_PARAMETER;
                 return null;
             }
-            if (!current.getUnknownFields().asMap().isEmpty()) {
+            if (found.carriesNewerVersionFields() || !current.getUnknownFields().asMap().isEmpty()) {
                 errorOut[0] = FEATURE_UNAVAILABLE;
                 return null;
             }
-            if (!found.bound()) {
+            // 只解得开原本可交易、后来才转绑的。一出生就绑定的（绑定材料打造、奖励与礼包、试炼志法宝）解开，
+            // 等于把绑定料洗成可交易（章程 equipment-economy-charter.md §2.4）。
+            if (!found.bound() || !current.getBoundFromTradable()) {
                 errorOut[0] = INVALID_PARAMETER;
                 return null;
             }
@@ -1330,6 +1355,8 @@ public final class EquipmentCraftService {
                     .clearFixedAffixes()
                     .clearCrafterName()
                     .setCrafterPlayerId(0L)
+                    .setCrafterTitleId(0)
+                    .clearBoundFromTradable()
                     .build();
             prepared.configId = found.configId();
             prepared.itemId = found.guid();
@@ -1382,8 +1409,8 @@ public final class EquipmentCraftService {
                 errorOut[0] = INVALID_PARAMETER;
                 return null;
             }
-            if (!targetEquip.getUnknownFields().asMap().isEmpty()
-                    || !sourceEquip.getUnknownFields().asMap().isEmpty()) {
+            if (found.carriesNewerVersionFields() || !targetEquip.getUnknownFields().asMap().isEmpty()
+                    || sourceItem.carriesNewerVersionFields() || !sourceEquip.getUnknownFields().asMap().isEmpty()) {
                 errorOut[0] = FEATURE_UNAVAILABLE;
                 return null;
             }
@@ -1440,7 +1467,7 @@ public final class EquipmentCraftService {
                 errorOut[0] = INVALID_PARAMETER;
                 return null;
             }
-            if (!currentEquip.getUnknownFields().asMap().isEmpty()) {
+            if (found.carriesNewerVersionFields() || !currentEquip.getUnknownFields().asMap().isEmpty()) {
                 errorOut[0] = FEATURE_UNAVAILABLE;
                 return null;
             }
@@ -1452,6 +1479,7 @@ public final class EquipmentCraftService {
             prepared.holder = holderOut[0];
             prepared.baseGoldCost = EquipCraftQualityRules.upgradeTierGoldCost(
                     sourceRow.getEquipProfile(), sourceRow.getEquipLevel(), targetRow.getEquipLevel());
+            prepared.strictBaseGold = currentEquip.getBoundFromTradable();
             prepared.materialId = 0;
             prepared.materialCount = 0;
             prepared.tradableOnly = false;
@@ -1461,6 +1489,10 @@ public final class EquipmentCraftService {
 
         errorOut[0] = INVALID_PARAMETER;
         return null;
+    }
+
+    private static boolean canAfford(ScenePlayer player, Prepared prepared, int attempts) {
+        return player.wallet().canAffordSplitGold(prepared.strictGold(attempts), prepared.preferBindGold(attempts));
     }
 
     private int checkAvailability(ScenePlayer player, Prepared prepared, boolean countMetric) {
@@ -1498,15 +1530,8 @@ public final class EquipmentCraftService {
         if (prepared.bindConfirmBlocked) {
             return equip_error.kEquipBindConfirmRequired_VALUE;
         }
-        // UPGRADE_TIER 即使目标当前已绑定也严禁扣绑银（升档后的高阶 configId 不会被 UNSEAL_TO_TRADABLE 清空，防绑银洗白）。
-        boolean allowBindForBaseFee = prepared.allowBindForBaseFee;
-        long strictGold = prepared.proxyFeeGold + (allowBindForBaseFee ? 0L : prepared.baseGoldCost);
-        long preferBindGold = allowBindForBaseFee ? prepared.baseGoldCost : 0L;
-        if (strictGold > 0L || preferBindGold > 0L) {
-            if (strictGold < 0L || preferBindGold < 0L
-                    || !player.wallet().canAffordSplitGold(strictGold, preferBindGold)) {
-                return equip_error.kEquipCraftGoldNotEnough_VALUE;
-            }
+        if (!canAfford(player, prepared, 1)) {
+            return equip_error.kEquipCraftGoldNotEnough_VALUE;
         }
         if (prepared.itemId == 0L) {
             if (bags.isItemGainBlocked(player, prepared.configId)) {
@@ -1521,7 +1546,7 @@ public final class EquipmentCraftService {
                 }
             }
             if (probeInv.freeCells() <= 0) {
-                return equip_error.kEquipBagFull_VALUE;
+                return Bag.NO_SPACE;
             }
         }
         return OK;
@@ -1641,22 +1666,24 @@ public final class EquipmentCraftService {
         return OK;
     }
 
-    private CommitEquipmentCraftResponse appliedCraft(ScenePlayer player, long reqId, long itemId,
-                                                      long resultRevision, int resultQualityTier,
-                                                      int resultPolishPityCount, boolean guaranteedByPity,
-                                                      boolean replayed, BagFeature bagView) {
+    /** 首次成交与重发都照回执作答；逐手明细（{@code polishSteps}）不进回执，只有首次应答带。 */
+    private CommitEquipmentCraftResponse appliedCraft(ScenePlayer player, ClientRequestRecordState receipt, boolean replayed,
+                                                      List<PolishStepTrace> polishSteps, BagFeature bagView) {
         return CommitEquipmentCraftResponse.newBuilder()
                 .setErrorMessage(tip(OK))
-                .setClientRequestId(reqId)
+                .setClientRequestId(receipt.getKey())
                 .setOutcome(CommitEquipmentCraftResponse.Outcome.APPLIED)
-                .setDurable(isForgeDurable(player, resultRevision))
+                .setDurable(isForgeDurable(player, receipt.getForgeRevision()))
                 .setReplayed(replayed)
-                .setItemId(itemId)
-                .setResultForgeRevision(resultRevision)
+                .setItemId(receipt.getEquipmentItemId())
+                .setResultForgeRevision(receipt.getForgeRevision())
                 .setCurrentForgeRevision(player.clientRequestLedger().forgeRevision())
-                .setResultQualityTier(resultQualityTier)
-                .setResultPolishPityCount(resultPolishPityCount)
-                .setGuaranteedByPity(guaranteedByPity)
+                .setResultQualityTier(receipt.getEquipmentQualityTier())
+                .setResultPolishPityCount(receipt.getEquipmentPolishPityCount())
+                .setGuaranteedByPity(receipt.getEquipmentGuaranteedByPity())
+                .setPolishAttemptsUsed(receipt.getEquipmentPolishAttemptsUsed())
+                .addAllPolishSteps(polishSteps)
+                .setActualGoldSpent(receipt.getEquipmentActualGoldSpent())
                 .setForgeMastery(buildForgeMastery(player))
                 .setBag(bagView.snapshot(player, BagType.INVENTORY))
                 .setEquipment(bagView.snapshot(player, BagType.EQUIPMENT))

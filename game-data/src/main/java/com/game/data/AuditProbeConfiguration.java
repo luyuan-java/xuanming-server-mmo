@@ -2,18 +2,16 @@ package com.game.data;
 
 import com.game.audit.AuditProperties;
 import com.game.audit.AuditTopics;
+import com.game.audit.lag.ConsumerGroupProbe;
+import com.game.audit.lag.GroupOffsetSnapshot.Target;
+import com.game.audit.lag.KafkaGroupOffsetReader;
 import com.game.common.KafkaNames;
-import com.game.data.consume.AuditGroupProbe;
-import com.game.data.consume.AuditOffsetSnapshot.ConsumerName;
-import com.game.data.consume.AuditOffsetSnapshot.Target;
 import com.game.data.consume.AuditProbeProperties;
-import com.game.data.consume.KafkaGroupOffsetReader;
+import com.game.data.recall.IngestCompleteness;
+import com.game.player.store.PlayerMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.util.List;
-import java.util.Properties;
-import org.apache.kafka.clients.admin.Admin;
-import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -23,22 +21,29 @@ import org.springframework.context.annotation.Configuration;
 @EnableConfigurationProperties(AuditProbeProperties.class)
 public class AuditProbeConfiguration {
     @Bean
-    public AuditGroupProbe auditGroupProbe(DataNode data, AuditProperties audit, KafkaNames names,
+    public ConsumerGroupProbe auditGroupProbe(DataNode data, AuditProperties audit, KafkaNames names,
                                            AuditProbeProperties properties, Clock clock, MeterRegistry meters) {
-        var topics = new AuditTopics(names);
         int generation = audit.topicGeneration();
-        List<Target> targets = List.of(
-                new Target(ConsumerName.TRANSACTION_LOG, topics.transactionLog(generation).name(), generation,
-                        data.transactionLogGroup(), AuditTopics.TRANSACTION_LOG_PARTITIONS),
-                new Target(ConsumerName.PLAYER_SNAPSHOT, topics.playerSnapshot(generation).name(), generation,
+        List<Target> targets = List.of(transactionLog(data, audit, names),
+                new Target("player_snapshot", new AuditTopics(names).playerSnapshot(generation).name(), generation,
                         data.playerSnapshotGroup(), AuditTopics.PLAYER_SNAPSHOT_PARTITIONS));
-        return new AuditGroupProbe(targets, properties, () -> {
-            Properties kafka = new Properties();
-            kafka.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, audit.bootstrapServers());
-            kafka.put(AdminClientConfig.CLIENT_ID_CONFIG, names.dataAuditProbeClientId());
-            kafka.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, Long.toString(properties.timeout().toMillis()));
-            kafka.put(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, Long.toString(properties.timeout().toMillis()));
-            return new KafkaGroupOffsetReader(Admin.create(kafka));
-        }, clock, meters);
+        return new ConsumerGroupProbe("data-audit-group-probe", targets,
+                new ConsumerGroupProbe.Timing(properties.interval(), properties.timeout(), properties.staleAfter()),
+                KafkaGroupOffsetReader.supplier(audit.bootstrapServers(), names.dataAuditProbeClientId(), properties.timeout()), clock, meters);
+    }
+
+    /** 落库完整性闸（批量回收执行前、回档查付给别人的钱之前）：每次现查流水消费组，不用探针的缓存。 */
+    @Bean
+    public IngestCompleteness ingestCompleteness(PlayerMapper outbox, DataNode data, AuditProperties audit, KafkaNames names,
+                                                 AuditProbeProperties properties, DataProperties props, Clock clock) {
+        return new IngestCompleteness(outbox,
+                KafkaGroupOffsetReader.supplier(audit.bootstrapServers(), names.dataAuditProbeClientId() + "-ingest", properties.timeout()),
+                transactionLog(data, audit, names), properties.timeout(), props.recall().ingestSlack(), clock);
+    }
+
+    private static Target transactionLog(DataNode data, AuditProperties audit, KafkaNames names) {
+        int generation = audit.topicGeneration();
+        return new Target("transaction_log", new AuditTopics(names).transactionLog(generation).name(), generation,
+                data.transactionLogGroup(), AuditTopics.TRANSACTION_LOG_PARTITIONS);
     }
 }

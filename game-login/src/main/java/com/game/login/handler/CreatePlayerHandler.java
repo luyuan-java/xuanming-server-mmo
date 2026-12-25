@@ -1,7 +1,7 @@
 package com.game.login.handler;
 
 import com.game.api.proto.SessionContext;
-import com.game.discovery.zone.ZoneMergeFence;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.login.character.CharacterAppearances;
 import com.game.login.character.CharacterRules;
 import com.game.login.character.PlayerIdGenerator;
@@ -19,17 +19,20 @@ import com.game.proto.content_guard.CheckTextResponse;
 import com.game.proto.content_guard.TextVerdict;
 import com.game.proto.login.CreatePlayerRequest;
 import com.game.proto.login.CreatePlayerResponse;
+import com.game.table.CommonErrorTip;
 import com.game.table.LoginErrorTip;
 import com.google.protobuf.Message;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,19 +43,20 @@ import org.slf4j.LoggerFactory;
  * <ol>
  *   <li>无会话 → 2018；会话未登录，或已经进了游戏（mmorpg 进游戏后清登录会话）→ 2028；</li>
  *   <li>同账号建角在途（本进程内）→ 2005；</li>
- *   <li>角色数 ≥ 上限（默认 5）→ 2001（快照快速拒绝新建；权威判定在第 9 步的数据库事务里）；</li>
- *   <li>class_id：0 取 Class 表第一行；不存在 → 2015。gender：0 取 1；&gt; 2 → 2015。appearance_id 不在白名单 → 2015。
+ *   <li>读账号的角色列表失败 → 2029；角色数 ≥ 上限（默认 5）→ 2001（快照快速拒绝新建；权威判定在第 9 步的数据库事务里）；</li>
+ *   <li>class_id：0 取 Class 表第一行；不存在 → 1005。gender：0 取 1；&gt; 2 → 1005。appearance_id 不在白名单 → 1005
+ *       （客户端传错参数不算服务端故障，所以不用登录段的故障码）。
  *       退役外观只有精确匹配本账号已建角色时返回原列表，满额时也允许只读重试；</li>
  *   <li>RoleNameRule 读不出或不合法 → 2060；</li>
  *   <li>名字：敏感 → 2034；不合法 → 2032（parameters = [min, max]）；为空 → 服务端生成候选名（max_generate_attempts 个）；</li>
  *   <li>归属区（{@link #homeZoneRefused}）：新角色的归属区 = <b>会话所在的 zone</b>（gate 填的 {@code SessionContext.zone_id}），
- *       为 0 → 2060；合服围栏检查点 F1 判这个 zone，命中或读不到 → 2060。拒绝时不发号、不进事务；</li>
+ *       为 0 → 2060，不发号、不进事务；</li>
  *   <li>发号（雪花，租约无效——丢失或续期滞后——即失败）→ 失败 2060；发号之前请求预算已用完同样回 2060，
  *       不发号、不进事务（见下文「请求预算」）；</li>
  *   <li>{@link PlayerStore#createPlayerWithinCap}：事务里锁账号行、重数角色（已满 → 2001）、逐个候选名插入。
  *       玩家给的名字被占：若占用者就是本账号下职业 / 性别 / 外观都相同的角色，视为上次建角应答丢失的重试，
  *       直接回当前列表（已有的那一行原样返回，归属区不变）；否则 2033。生成名全部撞名 → 2060。
- *       账号行不存在（数据不一致）→ 2060；事务没赶在请求预算截止前完成（已回滚）→ 2060。</li>
+ *       账号行不存在（数据不一致）、事务没赶在请求预算截止前完成（已回滚）、事务失败（库故障、新 id 撞上已有角色）→ 2060。</li>
  * </ol>
  * 每账号上限由第 9 步的数据库行锁保证，多个 login 实例并发建角也突破不了；本进程的在途闸门只用于快速回 2005。
  * 成功应答不设置 {@code error_message}；失败应答的 {@code players} 为空。
@@ -69,7 +73,8 @@ import org.slf4j.LoggerFactory;
  * <p><b>归属区为什么取会话的 zone</b>：Java 的 login 不分 zone（一个 login 服务全部 zone，玩家号租约全服一份），
  * 进程自己的 {@code game.zone-id} 说明不了玩家是从哪个区进来的；会话 zone 是 gate 填的它自己的 zone，
  * 结果等价基线「每个 zone 一个 login、取 Node.ZoneId」（createplayerlogic.go 的 registerHomeZone）。
- * 归属区与角色行同一条 INSERT 写入，之后只有合服作业在围栏之下改它；传送与登录都不改。
+ * 归属区与角色行同一条 INSERT 写入，之后谁都不改：合服只写「源区 → 目标区」的映射，读的时候才解析成最终区（{@link MergedZoneResolver}）。
+ * 从已经合走的源区 gate 建角因此照常进行，落库的仍是源区。
  */
 public final class CreatePlayerHandler implements ClientMessageHandler<CreatePlayerRequest> {
 
@@ -91,7 +96,6 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
     private final CharacterRules rules;
     private final PlayerIdGenerator playerIds;
     private final IntSupplier randomByte;
-    private final ZoneMergeFence fence;
     private final int maxPlayersPerAccount;
     private final LoginMetrics metrics;
     private final Function<SessionContext, Integer> deviceRenewal;
@@ -100,90 +104,44 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
     private final InFlightKeys<String> accountsInFlight;
     private final TextGuard textGuard;
     private final ZoneCreateRolePolicy createRolePolicy;
+    private final Supplier<MergedZoneResolver> mergedZones;
 
     /**
      * @param randomByte           生成名用的随机字节源（生产为 SecureRandom），见 {@link PlayerNames#generate}
-     * @param fence                合服围栏的读侧（检查点 F1，判会话 zone；批次 7.3 之前是恒放行的 {@link ZoneMergeFence#OPEN}），
-     *                             在 login 工作线程上同步调用
      * @param maxPlayersPerAccount 每账号角色上限
      * @param metrics              新建成功的角色计数
+     * @param deviceRenewal        建角前续期会话的设备数登记（{@code AccountLogin::renewDevice}）：回拒绝码（2024 / 2023 / 会话已结束 2018）即拒绝，null 放行
+     * @param mergedZones          回包角色列表里的区按它解析成合服之后的最终区；落库的归属区仍是会话的 zone
      */
     public CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                               IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                               LoginMetrics metrics) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, session -> null);
-    }
-
-    /**
-     * @param deviceRenewal 建角前续期会话的设备数登记（{@code AccountLogin::renewDevice}）：回拒绝码（2024 / 2023 / 会话已结束 2018）即拒绝，null 放行
-     */
-    public CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                               IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                               LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal, new InFlightKeys<>());
-    }
-
-    public CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                               IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                               LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
-                               InFlightKeys<String> accountsInFlight) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal,
-                accountsInFlight, null, ZoneCreateRolePolicy.OPEN);
-    }
-
-    public CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                               IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                               LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
-                               InFlightKeys<String> accountsInFlight, TextGuard textGuard) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal,
-                accountsInFlight, textGuard, ZoneCreateRolePolicy.OPEN);
-    }
-
-    public CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                               IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
+                               IntSupplier randomByte, int maxPlayersPerAccount,
                                LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
                                InFlightKeys<String> accountsInFlight, TextGuard textGuard,
-                               ZoneCreateRolePolicy createRolePolicy) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal, System::nanoTime,
-                DEFAULT_CREATE_BUDGET, accountsInFlight, textGuard, createRolePolicy);
+                               ZoneCreateRolePolicy createRolePolicy, Supplier<MergedZoneResolver> mergedZones) {
+        this(store, rules, playerIds, randomByte, maxPlayersPerAccount, metrics, deviceRenewal, System::nanoTime,
+                DEFAULT_CREATE_BUDGET, accountsInFlight, textGuard, createRolePolicy, mergedZones);
+    }
+
+    /** 单测用：没合过服，不送检，不关创角。 */
+    CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
+                        IntSupplier randomByte, int maxPlayersPerAccount,
+                        LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
+                        LongSupplier nanoClock, Duration createBudget) {
+        this(store, rules, playerIds, randomByte, maxPlayersPerAccount, metrics, deviceRenewal, nanoClock,
+                createBudget, new InFlightKeys<>(), null, ZoneCreateRolePolicy.OPEN, () -> MergedZoneResolver.of(Map.of()));
     }
 
     /**
-     * 同上；请求预算与单调时钟可注入（测试用）。
+     * 请求预算与单调时钟可注入（测试用）。
      *
      * @param nanoClock    单调时钟（纳秒），只用于请求预算的截止判断
      * @param createBudget 请求预算，必须为正且小于 gate 调 login 的 Dubbo 超时
      */
     CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                        IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                        LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
-                        LongSupplier nanoClock, Duration createBudget) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal, nanoClock,
-                createBudget, new InFlightKeys<>(), null, ZoneCreateRolePolicy.OPEN);
-    }
-
-    CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                        IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                        LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
-                        LongSupplier nanoClock, Duration createBudget, InFlightKeys<String> accountsInFlight) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal, nanoClock,
-                createBudget, accountsInFlight, null, ZoneCreateRolePolicy.OPEN);
-    }
-
-    CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                        IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
+                        IntSupplier randomByte, int maxPlayersPerAccount,
                         LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
                         LongSupplier nanoClock, Duration createBudget, InFlightKeys<String> accountsInFlight,
-                        TextGuard textGuard) {
-        this(store, rules, playerIds, randomByte, fence, maxPlayersPerAccount, metrics, deviceRenewal, nanoClock,
-                createBudget, accountsInFlight, textGuard, ZoneCreateRolePolicy.OPEN);
-    }
-
-    CreatePlayerHandler(PlayerStore store, CharacterRules rules, PlayerIdGenerator playerIds,
-                        IntSupplier randomByte, ZoneMergeFence fence, int maxPlayersPerAccount,
-                        LoginMetrics metrics, Function<SessionContext, Integer> deviceRenewal,
-                        LongSupplier nanoClock, Duration createBudget, InFlightKeys<String> accountsInFlight,
-                        TextGuard textGuard, ZoneCreateRolePolicy createRolePolicy) {
+                        TextGuard textGuard, ZoneCreateRolePolicy createRolePolicy, Supplier<MergedZoneResolver> mergedZones) {
         if (createBudget.isNegative() || createBudget.isZero()) {
             throw new IllegalArgumentException("建角的请求预算必须为正: " + createBudget);
         }
@@ -194,12 +152,12 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
         this.rules = rules;
         this.playerIds = playerIds;
         this.randomByte = randomByte;
-        this.fence = Objects.requireNonNull(fence, "fence");
         this.maxPlayersPerAccount = maxPlayersPerAccount;
         this.metrics = metrics;
         this.accountsInFlight = Objects.requireNonNull(accountsInFlight, "accountsInFlight");
         this.textGuard = textGuard;
         this.createRolePolicy = createRolePolicy == null ? ZoneCreateRolePolicy.OPEN : createRolePolicy;
+        this.mergedZones = Objects.requireNonNull(mergedZones, "mergedZones");
     }
 
     @Override
@@ -269,7 +227,13 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
     private CreatePlayerResponse create(SessionContext session, String account, CreatePlayerRequest request,
                                         long createDeadline) {
         // 快照预检只用于快速拒绝（不持锁、不发号）；权威判定（含注销冷静期拦截）在 createPlayerWithinCap 事务内完成。
-        List<PlayerRow> snapshot = store.listPlayers(account);
+        List<PlayerRow> snapshot;
+        try {
+            snapshot = store.listPlayers(account);
+        } catch (RuntimeException e) {
+            log.error("create player rejected: account directory unavailable account={}", account, e);
+            return error(LoginErrorTip.login_error.kLoginAccountDataLoadFailed_VALUE);
+        }
         String appearanceId = request.getAppearanceId();
         boolean retiredAppearance = CharacterAppearances.isRetired(appearanceId);
         if (!retiredAppearance && snapshot.size() >= maxPlayersPerAccount) {
@@ -285,15 +249,15 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
                 classId = rules.defaultClassId();
             } else if (!rules.classExists(classId)) {
                 log.info("建角拒绝：职业不存在 account={} class_id={}", account, Integer.toUnsignedLong(classId));
-                return error(LoginErrorTip.login_error.kLoginUnknownError_VALUE);
+                return error(CommonErrorTip.common_error.kInvalidParameter_VALUE);
             }
             if (Integer.compareUnsigned(gender, 2) > 0) {
                 log.info("建角拒绝：性别非法 account={} gender={}", account, Integer.toUnsignedLong(gender));
-                return error(LoginErrorTip.login_error.kLoginUnknownError_VALUE);
+                return error(CommonErrorTip.common_error.kInvalidParameter_VALUE);
             }
             if (!CharacterAppearances.isAllowed(appearanceId) && !retiredAppearance) {
                 log.info("建角拒绝：外观不在白名单 account={} appearance_len={}", account, appearanceId.length());
-                return error(LoginErrorTip.login_error.kLoginUnknownError_VALUE);
+                return error(CommonErrorTip.common_error.kInvalidParameter_VALUE);
             }
             nameRules = rules.roleNameRules();
         } catch (IllegalStateException e) {
@@ -308,7 +272,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
                     && isLostResponseRetry(snapshot, name.display(), classId, gender, appearanceId)) {
                 return success(snapshot);
             }
-            return error(LoginErrorTip.login_error.kLoginUnknownError_VALUE);
+            return error(CommonErrorTip.common_error.kInvalidParameter_VALUE);
         }
         switch (name.verdict()) {
             case SENSITIVE -> {
@@ -384,7 +348,15 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
         // 事务的时限 = 剩余预算：截止在事务里到点就回滚、不提交（TIMED_OUT）。发号到这里只有纯内存操作，剩余预算按常理仍为正；
         // 真的已到点也交给事务判（进事务即回滚、一条语句都不发），不另开分支。
         Duration remaining = Duration.ofNanos(Math.max(1, createDeadline - nanoClock.getAsLong()));
-        PlayerStore.CreateOutcome outcome = store.createPlayerWithinCap(row, maxPlayersPerAccount, candidates, remaining);
+        PlayerStore.CreateOutcome outcome;
+        try {
+            outcome = store.createPlayerWithinCap(row, maxPlayersPerAccount, candidates, remaining);
+        } catch (RuntimeException e) {
+            // 提交结局不明时角色可能已经建成：客户端拿同样的参数重试，会按丢应答重试返回它（见 nameTaken）。
+            log.error("create player transaction failed account={} player_id={}", account,
+                    Long.toUnsignedString(playerId), e);
+            return error(LoginErrorTip.login_error.kLoginCreatePlayerBusy_VALUE);
+        }
         return switch (outcome.status()) {
             case CREATED -> {
                 metrics.playerCreated();
@@ -447,12 +419,9 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
     }
 
     /**
-     * 归属区检查点，排在全部纯校验之后、发号之前：新角色的归属区取会话所在的 zone，这个 zone 不能用就整体拒绝建角（调用方回 2060）。
-     * <ul>
-     *   <li>会话 zone 为 0：gate 恒填自己的 zone，0 只可能来自缺陷或伪造的内部调用。归属路径 fail-closed——
-     *       不回落进程配置的 zone（那正是「在区 2 建的角被记成区 1」的来源），也不问围栏（围栏对 0 一律放行）；</li>
-     *   <li>合服围栏检查点 F1：该 zone 正在合服，或围栏读不到（按封锁处理）。批次 7.3 之前围栏恒放行。</li>
-     * </ul>
+     * 归属区检查点，排在全部纯校验之后、发号之前：新角色的归属区取会话所在的 zone，为 0 就整体拒绝建角（调用方回 2060）。
+     * gate 恒填自己的 zone，0 只可能来自缺陷或伪造的内部调用。归属路径 fail-closed——不回落进程配置的 zone
+     * （那正是「在区 2 建的角被记成区 1」的来源）。
      * 与基线的次序差别：基线的归属登记排在发号与名字登记之后（createplayerlogic.go 的 6d，登记失败时号已烧掉、名字再释放）；
      * Java 的归属区与角色行同一条 INSERT，没有要补偿的中间态，所以提前到发号之前——拒绝时不烧号、不进事务。
      * 客户端所见同为 14 {2060}；只在这个检查点拒绝时有一处可见差别：「名字被占」与「丢应答重试」在基线先于归属登记得出结论
@@ -461,26 +430,12 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
      * @return true = 拒绝建角
      */
     private boolean homeZoneRefused(SessionContext session, String account) {
-        int zone = session.getZoneId();
-        if (zone == 0) {
-            log.error("建角拒绝：会话没有 zone（gate 应填自己的 zone），不回落进程配置 account={} gate={} session={}",
-                    account, Integer.toUnsignedLong(session.getGateNodeId()), session.getSessionId());
-            return true;
+        if (session.getZoneId() != 0) {
+            return false;
         }
-        try {
-            if (fence.inProgress(zone)) {
-                log.warn("建角拒绝：zone 正在合服 account={} zone={}", account, Integer.toUnsignedLong(zone));
-                return true;
-            }
-        } catch (Exception e) {
-            log.error("建角拒绝：合服围栏读不到，按封锁处理 account={} zone={}", account, Integer.toUnsignedLong(zone), e);
-            if (e instanceof InterruptedException) {
-                // 工作线程被中断（关停）：照样按封锁拒绝，中断标记留给线程池。
-                Thread.currentThread().interrupt();
-            }
-            return true;
-        }
-        return false;
+        log.error("建角拒绝：会话没有 zone（gate 应填自己的 zone），不回落进程配置 account={} gate={} session={}",
+                account, Integer.toUnsignedLong(session.getGateNodeId()), session.getSessionId());
+        return true;
     }
 
     private static PlayerRow newRow(long playerId, String account, int homeZoneId, int classId, int gender,
@@ -495,7 +450,7 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
         return row;
     }
 
-    private static CreatePlayerResponse created(String account, PlayerRow row, List<PlayerRow> existing) {
+    private CreatePlayerResponse created(String account, PlayerRow row, List<PlayerRow> existing) {
         log.info("建角成功 account={} player_id={} name={} class_id={} gender={} zone={}",
                 account, row.getPlayerId(), row.getName(), row.getClassId(), row.getGender(),
                 Integer.toUnsignedLong(row.getZoneId()));
@@ -504,8 +459,8 @@ public final class CreatePlayerHandler implements ClientMessageHandler<CreatePla
         return success(all);
     }
 
-    private static CreatePlayerResponse success(List<PlayerRow> players) {
-        return CreatePlayerResponse.newBuilder().addAllPlayers(PlayerViews.wrapAll(players)).build();
+    private CreatePlayerResponse success(List<PlayerRow> players) {
+        return CreatePlayerResponse.newBuilder().addAllPlayers(PlayerViews.wrapAll(players, mergedZones.get())).build();
     }
 
     @Override

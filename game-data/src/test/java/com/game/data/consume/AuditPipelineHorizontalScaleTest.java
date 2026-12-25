@@ -1,7 +1,6 @@
 package com.game.data.consume;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.data.metrics.DataMetrics;
 import com.game.data.store.BucketedRetentionPurger;
@@ -21,17 +20,14 @@ import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
 
-/** 覆盖主仓缺口清单第 15 条：审计只许原地加分区、多分区受限并发落库（上限=poolSize-1）、16 桶无符号分桶与双副本分桶互斥清理。 */
+/** 覆盖主仓缺口清单第 15 条：审计只许原地加分区、多分区受限并发落库、16 桶无符号分桶与双副本分桶互斥清理。 */
 class AuditPipelineHorizontalScaleTest {
 
     @Test
-    void policyEnforcesGrowOnlyPartitionsUnsignedShardAndPoolMinusOneConcurrency() {
-        AuditTopicScalingPolicy.validatePartitionChange(6, 6);
-        AuditTopicScalingPolicy.validatePartitionChange(6, 16);
-        assertThatThrownBy(() -> AuditTopicScalingPolicy.validatePartitionChange(16, 6))
-                .isInstanceOf(IllegalArgumentException.class);
+    void policyUsesUnsignedShardAndLeavesConnectionsForOthers() {
         assertThat(AuditTopicScalingPolicy.maxDbConcurrency(1)).isEqualTo(1);
-        assertThat(AuditTopicScalingPolicy.maxDbConcurrency(8)).isEqualTo(7);
+        assertThat(AuditTopicScalingPolicy.maxDbConcurrency(8)).isEqualTo(1);
+        assertThat(AuditTopicScalingPolicy.maxDbConcurrency(16)).as("application.yaml 的池大小").isEqualTo(4);
 
         assertThat(AuditTopicScalingPolicy.shardOf(0L)).isEqualTo(0);
         assertThat(AuditTopicScalingPolicy.shardOf(17L)).isEqualTo(1);
@@ -40,7 +36,15 @@ class AuditPipelineHorizontalScaleTest {
     }
 
     @Test
-    void consumerLoopFlushesPartitionsInParallelBoundedByPoolMinusOneWithoutDuplicates() throws Exception {
+    void 清理锁名带库名且不超过64个字符() {
+        assertThat(BucketedRetentionPurger.ShardLock.scopedName(BucketedRetentionPurger.lockKey("transaction_log", 15), "game"))
+                .isEqualTo("audit_purge:transaction_log:15:game");
+        assertThat(BucketedRetentionPurger.ShardLock.scopedName(BucketedRetentionPurger.lockKey("player_snapshot_gm", 15), "d".repeat(64)))
+                .hasSize(64).startsWith("audit_purge:player_snapshot_gm:15:d");
+    }
+
+    @Test
+    void consumerLoopFlushesPartitionsInParallelWithinTheBoundWithoutDuplicates() throws Exception {
         String topic = "game-transaction-log-g1";
         TopicPartition p0 = new TopicPartition(topic, 0);
         TopicPartition p1 = new TopicPartition(topic, 1);
@@ -55,8 +59,8 @@ class AuditPipelineHorizontalScaleTest {
             }
         };
         consumer.schedulePollTask(() -> {
-            consumer.rebalance(List.of(p0, p1, p2));
             consumer.updateBeginningOffsets(Map.of(p0, 0L, p1, 0L, p2, 0L));
+            consumer.rebalance(List.of(p0, p1, p2));
             consumer.addRecord(new ConsumerRecord<>(topic, 0, 0L, "k0", new byte[]{1}));
             consumer.addRecord(new ConsumerRecord<>(topic, 1, 0L, "k1", new byte[]{2}));
             consumer.addRecord(new ConsumerRecord<>(topic, 2, 0L, "k2", new byte[]{3}));
@@ -69,8 +73,7 @@ class AuditPipelineHorizontalScaleTest {
 
         DataMetrics metrics = new DataMetrics(new SimpleMeterRegistry());
         metrics.registerConsumer("txlog");
-        int concurrency = AuditTopicScalingPolicy.maxDbConcurrency(3); // 3 - 1 = 2
-        assertThat(concurrency).isEqualTo(2);
+        int concurrency = 2;
 
         ConsumerLoop<Integer> loop = new ConsumerLoop<>(
                 "txlog",
@@ -154,10 +157,30 @@ class AuditPipelineHorizontalScaleTest {
         try (var pool = Executors.newFixedThreadPool(2)) {
             var fa = pool.submit(() -> replicaA.purgeAllShards("transaction_log", 1000L, 100, () -> true, null, deleter));
             var fb = pool.submit(() -> replicaB.purgeAllShards("transaction_log", 1000L, 100, () -> true, null, deleter));
-            long total = fa.get(5, TimeUnit.SECONDS) + fb.get(5, TimeUnit.SECONDS);
+            long total = fa.get(5, TimeUnit.SECONDS).deleted() + fb.get(5, TimeUnit.SECONDS).deleted();
             assertThat(overlapViolations.get()).isZero();
             assertThat(purgedShards).hasSize(16);
             assertThat(total).isEqualTo(16L * 5L);
         }
+    }
+
+    @Test
+    void 一个桶取锁或删除出错只计数_别的桶照清() {
+        BucketedRetentionPurger purger = new BucketedRetentionPurger((lockName, body) -> {
+            if (lockName.endsWith(":4")) {
+                throw new IllegalStateException("lock query failed");
+            }
+            body.run();
+            return true;
+        }, 0);
+
+        var round = purger.purgeAllShards("transaction_log", 1000L, 100, () -> true, null, (shard, before, limit) -> {
+            if (shard == 9) {
+                throw new IllegalStateException("delete failed");
+            }
+            return 1;
+        });
+
+        assertThat(round).isEqualTo(new BucketedRetentionPurger.Round(14, 2));
     }
 }

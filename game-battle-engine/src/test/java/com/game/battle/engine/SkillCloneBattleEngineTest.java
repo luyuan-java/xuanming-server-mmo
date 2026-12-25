@@ -30,7 +30,7 @@ final class SkillCloneBattleEngineTest {
     @BeforeAll
     static void loadTables() {
         tables = ConfigTables.load(Path.of("../config-data/tables"));
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
     }
 
     private static BattlePlayerSnapshot makeClonePlayer(long playerId, int team, long patk, long matk,
@@ -58,6 +58,12 @@ final class SkillCloneBattleEngineTest {
         List<Integer> generalPool = data.cloneEligibleSkillIds(0, BattleConstants.CLONE_POOL_MASK_GENERAL);
         assertThat(generalPool.size()).isGreaterThanOrEqualTo(50);
         assertThat(generalPool).doesNotContain(BattleConstants.SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID, 10041);
+        assertThat(generalPool).as("配表误把限次、耗血或灵宠专属的技能标进池也不收").allSatisfy(id -> {
+            SkillTable row = tables.skill().find(id).orElseThrow();
+            assertThat(row.getCasterMask() & 1).isEqualTo(1);
+            assertThat(row.getMaxBattleUses()).isZero();
+            assertThat(row.getHealthCostMode()).isZero();
+        });
 
         int s1 = generalPool.get(0);
         int s2 = generalPool.get(1);
@@ -96,13 +102,13 @@ final class SkillCloneBattleEngineTest {
         // 双方投票：s1/s2/s3/s4 各得 2 票胜出，s5 仅 0 票落选
         var r1 = engine.updateBattlePrep(7001L, 0, 0L, true, false, List.of(), false, 0,
                 true, List.of(s1, s2, s3, s4));
-        assertThat(r1.errorTip()).isZero();
+        assertThat(r1.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(r1.prepState().getCloneCandidateSkillIdsList()).contains(s1, s5);
         assertThat(r1.prepState().getTeamStatesCount()).isEqualTo(1); // 敌方严格盲选隐藏
 
         var r2 = engine.updateBattlePrep(7002L, 0, 0L, true, false, List.of(), false, 0,
                 true, List.of(s4, s3, s2, s1));
-        assertThat(r2.errorTip()).isZero();
+        assertThat(r2.errorTip()).isEqualTo(ActionChecks.SUCCESS);
         assertThat(engine.allPrepPlayersReady()).isTrue();
         assertThat(engine.finalizePrepPhase()).isTrue();
 
@@ -113,6 +119,11 @@ final class SkillCloneBattleEngineTest {
         for (var actor : after.getActorsList()) {
             assertThat(actor.getSkillTableIdsList()).contains(s1, s2, s3, s4, BattleConstants.SKILL_CLONE_BASE_MANA_RESTORE_SKILL_ID);
         }
+        assertThat(engine.replayActorBuilds()).hasSize(2).allSatisfy(build -> {
+            assertThat(build.getFormationId()).as("克隆局清空阵法，战报不能还写入场时的").isZero();
+            assertThat(build.getSkillTableIdsList()).contains(s1, s2, s3, s4);
+            assertThat(build.getUsedFreePreset()).isTrue();
+        });
     }
 
     @Test
@@ -138,9 +149,7 @@ final class SkillCloneBattleEngineTest {
 
         TurnBattleEngine engine = ((BattleStart.Started) TurnBattleEngine.start(req, data)).engine();
         engine.updateBattlePrep(7101L, 0, 0L, false, false, List.of(), false, 0, true, List.of(a1, a2));
-        BattleStateS2C.Builder viewerB = engine.buildStateSnapshot().toBuilder();
-        engine.fillPrepStateForViewer(viewerB, 7102L, 0L);
-        BattlePrepState prepB = viewerB.getPrepState();
+        BattlePrepState prepB = engine.prepStateForViewer(7102L, 0L);
         assertThat(prepB.getTeamStatesList()).hasSize(1);
         assertThat(prepB.getTeamStates(0).getPlayerId()).isEqualTo(7102L);
         assertThat(prepB.getTeamStates(0).getNominatedCloneSkillIdsList()).isEmpty();
@@ -219,7 +228,7 @@ final class SkillCloneBattleEngineTest {
         // 1. 携带灵宠拒绝
         BattlePlayerSnapshot withPet = makeClonePlayer(7301L, 0, 400, 400, 0, true).toBuilder()
                 .addPets(BattlePetSnapshot.newBuilder()
-                        .setPetId(9001L).setOwnerPlayerId(7301L).setPetTableId(1).setLevel(30)
+                        .setPetId(9001L).setOwnerPlayerId(7301L).setPetTableId(6).setLevel(30)
                         .setCompetitiveTemporary(true))
                 .build();
         CreateBattleRequest reqWithPet = CreateBattleRequest.newBuilder()

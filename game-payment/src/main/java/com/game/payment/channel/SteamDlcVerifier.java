@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.ChannelException;
 import com.game.payment.channel.ChannelTypes.Payment;
 import com.game.payment.channel.ChannelTypes.Revocation;
@@ -12,7 +13,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
@@ -32,6 +32,9 @@ import java.util.Map;
  *       海外 iOS/Android 允许官方商店 IAP/赠礼并禁用 Steam DLC；
  *       全渠道永久禁止任何外链切支付/个人收款码，未知渠道一律 fail-closed 全关闭。</li>
  * </ol>
+ *
+ * <p>两版都还没有生产调用方：要先有海外 / Steam 开发者账号。接线时发放的幂等键必须是交易号（同一 Steam 账号换角色只能领一次），
+ * 撤回与重新购买要带只增的修订号（mmorpg {@code docs/design/fair-monetization-v2-asset-seams.md} §3）。
  */
 public final class SteamDlcVerifier {
 
@@ -47,7 +50,7 @@ public final class SteamDlcVerifier {
     public static final String DIST_STEAM_PC = "steam_pc";
 
     private static final String DEFAULT_BASE_URL = "https://partner.steam-api.com";
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
+    private static final long REQUEST_BUDGET_MILLIS = 5_000L;
     private static final ObjectMapper JSON = new ObjectMapper();
 
     /** 单个透明 DLC 的固定绑定发放清单（纯外观/便利，0 数值加成）。 */
@@ -211,9 +214,8 @@ public final class SteamDlcVerifier {
         URI uri = URI.create(baseUrl + "/ISteamUser/CheckAppOwnership/v3/?" + query);
         HttpRequest req = HttpRequest.newBuilder(uri)
                 .GET()
-                .timeout(REQUEST_TIMEOUT)
                 .build();
-        ChannelCrypto.HttpResult resp = ChannelCrypto.send(httpClient, req);
+        ChannelCrypto.HttpResult resp = ChannelCrypto.send(httpClient, req, Deadline.after(REQUEST_BUDGET_MILLIS));
         if (resp.status() != 200) {
             throw new ChannelException(NAME_STEAM_DLC, "CheckAppOwnership", resp.status(), Integer.toString(resp.status()));
         }

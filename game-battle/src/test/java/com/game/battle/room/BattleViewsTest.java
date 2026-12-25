@@ -2,7 +2,9 @@ package com.game.battle.room;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.proto.BattleAction;
 import com.game.proto.BattleActorState;
+import com.game.proto.BattleAutoCommand;
 import com.game.proto.BattleBuffEntry;
 import com.game.proto.BattleItemEntry;
 import com.game.proto.BattlePrepPetOption;
@@ -27,6 +29,9 @@ class BattleViewsTest {
                 .setOwnerPlayerId(owner)
                 .setCombat(CombatAttributes.newBuilder().setCounterRate(75).setResistAllAilment(80))
                 .putSkillCooldownRounds(cooldownSkill, 2)
+                .addRuntimeSkills(cooldownSkill)
+                .putSkillRanks(cooldownSkill, 7)
+                .putSkillBlockReasons(cooldownSkill, com.game.proto.eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_COOLDOWN)
                 .addBuffs(BattleBuffEntry.newBuilder().setBuffId(actorId).setBuffTableId(201).setRemainRounds(2))
                 .build();
     }
@@ -36,6 +41,7 @@ class BattleViewsTest {
         return BattleStateS2C.newBuilder()
                 .setBattleId(9)
                 .setRoundIndex(3)
+                .setActionWindowStartMs(100)
                 .setActionDeadlineMs(123)
                 .addActors(actor(A, 0, 101))
                 .addActors(actor(PET_OF_A, A, 102))
@@ -50,12 +56,16 @@ class BattleViewsTest {
         return state.getActorsList().stream().filter(a -> a.getActorId() == actorId).findFirst().orElseThrow();
     }
 
+    private static ViewerState participant(BattleStateS2C full, long viewer, List<BattleItemEntry> items) {
+        return BattleViews.forParticipant(full, viewer, items, List.of(), null, null, List.of(), List.of(), 0, state -> { });
+    }
+
     @Test
     void 参战者只保留本人与本人宝宝的冷却_buff原样保留() {
         BattleStateS2C original = full();
         List<BattleItemEntry> items = List.of(BattleItemEntry.newBuilder().setItemTableId(301).setCount(2).build());
 
-        BattleStateS2C view = BattleViews.forParticipant(original, A, items).state();
+        BattleStateS2C view = participant(original, A, items).state();
 
         assertThat(find(view, A).getSkillCooldownRoundsMap()).containsEntry(101, 2);
         assertThat(find(view, PET_OF_A).getSkillCooldownRoundsMap()).containsEntry(102, 2);
@@ -68,6 +78,7 @@ class BattleViewsTest {
         }
         assertThat(view.getSelfItemsList()).as("先清空再只填本人的").containsExactlyElementsOf(items);
         assertThat(view.getBattleId()).isEqualTo(9);
+        assertThat(view.getActionWindowStartMs()).isEqualTo(100);
         assertThat(view.getActionDeadlineMs()).isEqualTo(123);
     }
 
@@ -92,11 +103,60 @@ class BattleViewsTest {
 
     @Test
     void viewer为0时按观众处理() {
-        BattleStateS2C view = BattleViews.forParticipant(full(), 0,
+        BattleStateS2C view = participant(full(), 0,
                 List.of(BattleItemEntry.newBuilder().setItemTableId(301).setCount(2).build())).state();
 
         assertThat(view.getActorsList()).allSatisfy(actor -> assertThat(actor.getSkillCooldownRoundsMap()).isEmpty());
         assertThat(view.getSelfItemsList()).isEmpty();
+    }
+
+    // 对齐 C++ RedactStateForViewer：被动清单与技能等级会暴露配装，逐技能禁用原因会暴露蓝量与封印
+    @Test
+    void 被动清单与技能等级只留本人与本人宝宝_禁用原因先全清再由引擎只给本人回填() {
+        java.util.concurrent.atomic.AtomicInteger fills = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.Consumer<BattleStateS2C.Builder> fill = state -> {
+            fills.incrementAndGet();
+            assertThat(state.getActorsList()).as("回填之前全员已清").allMatch(actor -> actor.getSkillBlockReasonsCount() == 0);
+            state.getActorsBuilder(0).putSkillBlockReasons(101, com.game.proto.eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_MANA);
+        };
+
+        BattleStateS2C self = BattleViews.forParticipant(full(), A, List.of(), List.of(), null, null, List.of(), List.of(), 0, fill).state();
+        BattleStateS2C observer = BattleViews.forObserver(full()).state();
+        BattleStateS2C nobody = BattleViews.forParticipant(full(), 0, List.of(), List.of(), null, null, List.of(), List.of(), 0, fill).state();
+
+        for (long own : new long[] {A, PET_OF_A}) {
+            assertThat(find(self, own).getRuntimeSkillsCount()).isEqualTo(1);
+            assertThat(find(self, own).getSkillRanksCount()).isEqualTo(1);
+        }
+        for (long foreign : new long[] {B, PET_OF_B, MONSTER}) {
+            assertThat(find(self, foreign).getRuntimeSkillsCount()).isZero();
+            assertThat(find(self, foreign).getSkillRanksCount()).isZero();
+            assertThat(find(self, foreign).getSkillBlockReasonsCount()).isZero();
+        }
+        assertThat(find(self, A).getSkillBlockReasonsMap())
+                .containsOnly(java.util.Map.entry(101, com.game.proto.eBattleSkillBlockReason.BATTLE_SKILL_BLOCK_MANA));
+        assertThat(List.of(observer, nobody)).allSatisfy(view -> assertThat(view.getActorsList()).allSatisfy(actor -> {
+            assertThat(actor.getRuntimeSkillsCount()).isZero();
+            assertThat(actor.getSkillRanksCount()).isZero();
+            assertThat(actor.getSkillBlockReasonsCount()).isZero();
+        }));
+        assertThat(fills).as("没有本人的视角不回填").hasValue(1);
+    }
+
+    /** 自动指令等于「下一手出什么」：混进全知快照也先清掉，只填引擎给本人的那份。 */
+    @Test
+    void 自动指令只给本人_对手与观众一律清空() {
+        BattleAutoCommand leaked = BattleAutoCommand.newBuilder().setAction(BattleAction.newBuilder().setTargetId(B)).build();
+        BattleAutoCommand own = BattleAutoCommand.newBuilder().setAction(BattleAction.newBuilder().setTargetId(MONSTER)).build();
+        BattleStateS2C polluted = full().toBuilder().addSelfAutoCommands(leaked).build();
+
+        BattleStateS2C self = BattleViews.forParticipant(polluted, A, List.of(), List.of(own), null, null, List.of(), List.of(), 0, state -> { }).state();
+        BattleStateS2C nobody = BattleViews.forParticipant(polluted, 0, List.of(), List.of(own), null, null, List.of(), List.of(), 0, state -> { }).state();
+
+        assertThat(self.getSelfAutoCommandsList()).containsExactly(own);
+        assertThat(participant(polluted, B, List.of()).state().getSelfAutoCommandsList()).isEmpty();
+        assertThat(nobody.getSelfAutoCommandsList()).isEmpty();
+        assertThat(BattleViews.forObserver(polluted).state().getSelfAutoCommandsList()).isEmpty();
     }
 
     @Test
@@ -104,7 +164,7 @@ class BattleViewsTest {
         BattleStateS2C original = full();
         BattleStateS2C copy = original.toBuilder().build();
 
-        BattleViews.forParticipant(original, B, List.of());
+        participant(original, B, List.of());
         BattleViews.forObserver(original);
 
         assertThat(original).isEqualTo(copy);
@@ -121,7 +181,7 @@ class BattleViewsTest {
                 .addActionOrder(B)
                 .build();
 
-        TurnResultS2C personal = BattleViews.forParticipant(result.getState(), B, List.of()).toTurnResult(result);
+        TurnResultS2C personal = participant(result.getState(), B, List.of()).toTurnResult(result);
 
         assertThat(personal.getActionOrderList()).containsExactly(A, B);
         assertThat(personal.getRoundIndex()).isEqualTo(2);
@@ -140,10 +200,10 @@ class BattleViewsTest {
                 .addSelfStandbyPets(opt)
                 .build();
 
-        BattleStateS2C selfView = BattleViews.forParticipant(polluted, A, List.of(), null, null, List.of(),
-                List.of(opt), 1).state();
-        BattleStateS2C enemyView = BattleViews.forParticipant(polluted, B, List.of(), null, null, List.of(),
-                List.of(), 0).state();
+        BattleStateS2C selfView = BattleViews.forParticipant(polluted, A, List.of(), List.of(), null, null, List.of(),
+                List.of(opt), 1, state -> { }).state();
+        BattleStateS2C enemyView = BattleViews.forParticipant(polluted, B, List.of(), List.of(), null, null, List.of(),
+                List.of(), 0, state -> { }).state();
         BattleStateS2C obsView = BattleViews.forObserver(polluted).state();
 
         assertThat(selfView.getSummonPetUnlockRound()).isEqualTo(2);

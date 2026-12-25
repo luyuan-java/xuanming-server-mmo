@@ -1,0 +1,106 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+spec:
+  selector: {app.kubernetes.io/name: loki}
+  ports:
+    - {name: http, port: 3100, targetPort: http}
+---
+# 三个副本靠它互相找到。没就绪的也要能找到：就绪要等环里凑够副本，不发布就会互相等
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki-memberlist
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app.kubernetes.io/name: loki}
+  ports:
+    - {name: memberlist, port: 7946, targetPort: memberlist}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: loki
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: loki}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: loki
+spec:
+  serviceName: loki-memberlist
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app.kubernetes.io/name: loki}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: loki
+        app.kubernetes.io/part-of: game-observability
+    spec:
+      automountServiceAccountToken: false
+      # 预写日志收完尾才退，被强杀的话重启要重放
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: loki}
+      containers:
+        - name: loki
+          image: grafana/loki:3.5.8@sha256:00981fd9455db8589c3aa6d06744af3138c4b2c32fdec62101e92c7a704b2642
+          args: [-config.file=/etc/loki/config.yaml, -config.expand-env=true, -target=all]
+          envFrom:
+            - secretRef: {name: observability-s3}
+          ports:
+            - {name: http, containerPort: 3100}
+            - {name: grpc, containerPort: 9095}
+            - {name: memberlist, containerPort: 7946}
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/loki, readOnly: true}
+            - {name: data, mountPath: /loki}
+      volumes:
+        - name: config
+          configMap: {name: loki}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}
+---
+# 日志与链路里有玩家号、审计流水，Loki 与 Tempo 自己不验身份：只许同命名空间的采集器、Grafana 与 Prometheus 连
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: log-storage
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/name, operator: In, values: [loki, tempo, trace-gateway]}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {}}]

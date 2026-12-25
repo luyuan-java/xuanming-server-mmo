@@ -5,6 +5,7 @@ import com.game.audit.proto.TransactionReason;
 import com.game.data.ops.OpsException;
 import com.game.data.query.AuditViews;
 import com.game.data.query.TransactionLogQueryService;
+import com.game.data.query.TransferReasons;
 import com.game.data.store.PersistedPlayer;
 import com.game.data.store.PersistedPlayerMapper;
 import com.game.data.store.PlayerSnapshotEntry;
@@ -56,11 +57,6 @@ public final class SnapshotDiffService {
     static final int MAX_EVIDENCE_ITEMS = 200;
     /** 每个实例 / 币种至多看这么多条之后的流水。 */
     static final int EVIDENCE_ROWS = 20;
-    /** 转移类原因（交易、邮件、拍卖、帮会捐献 / 商店 / 活动奖励，data-ops-spec §3.6 第 6 项）。 */
-    static final List<Integer> TRANSFER_REASONS = List.of(TransactionReason.TX_TRADE_VALUE,
-            TransactionReason.TX_MAIL_ATTACHMENT_VALUE, TransactionReason.TX_AUCTION_SELL_VALUE,
-            TransactionReason.TX_AUCTION_BUY_VALUE, TransactionReason.TX_GUILD_DONATE_VALUE,
-            TransactionReason.TX_GUILD_SHOP_VALUE, TransactionReason.TX_GUILD_ACTIVITY_REWARD_VALUE);
 
     private final PersistedPlayerMapper players;
     private final PlayerSnapshotMapper snapshots;
@@ -134,7 +130,7 @@ public final class SnapshotDiffService {
      * 转移证据的下界：早于它的流水可能已被保留期清理（{@code DataNode.purgeExpired} 按 {@code now − 保留期} 删）。
      * 保留期为 0（永久）时为 0——任何快照的证据都完整。
      */
-    static long evidenceFloorMs(long nowMs, Duration transactionLogRetention) {
+    public static long evidenceFloorMs(long nowMs, Duration transactionLogRetention) {
         return transactionLogRetention.isZero() ? 0 : nowMs - transactionLogRetention.toMillis();
     }
 
@@ -222,16 +218,18 @@ public final class SnapshotDiffService {
         return out;
     }
 
-    /** 快照之后该玩家该币种的转移类流水（扣减方或获得方），至多 {@link #EVIDENCE_ROWS} 条。 */
+    /** 快照之后该玩家该币种的转移流水（扣减方或获得方）：转移类原因的，与场景本地扣、付给别人的；各至多 {@link #EVIDENCE_ROWS} 条。 */
     private List<TransactionLogEntry> currencyTransfers(long playerId, int currencyType, long sinceMs) {
         TransactionLogQuery base = TransactionLogQuery.builder()
                 .kind(AssetKind.ASSET_CURRENCY_VALUE)
                 .currencyType(currencyType)
-                .reasons(TRANSFER_REASONS)
                 .window(sinceMs, Long.MAX_VALUE)
                 .fetch(EVIDENCE_ROWS)
                 .build();
-        return txlog.byPlayer(base, playerId);
+        List<TransactionLogEntry> out = new ArrayList<>(
+                txlog.byPlayer(base.toBuilder().reasons(TransferReasons.ALL).build(), playerId));
+        out.addAll(txlog.scan(base.toBuilder().fromPlayer(playerId).paidToOthers(true).build(), EVIDENCE_ROWS - 1));
+        return out;
     }
 
     private static List<Map<String, Object>> debtDiff(CurrencyState s, CurrencyState c) {
@@ -365,7 +363,7 @@ public final class SnapshotDiffService {
                 continue;
             }
             txIds.add(Long.toUnsignedString(e.getTxId()));
-            if (e.getToPlayer() != 0 && e.getToPlayer() != playerId) {
+            if (TransferReasons.handedOver(e)) {
                 kind = TRANSFERRED;
             } else if (!TRANSFERRED.equals(kind)) {
                 kind = e.getReason() == TransactionReason.TX_ITEM_DESTROY_VALUE && e.getItemQuantity() == 0
@@ -495,6 +493,7 @@ public final class SnapshotDiffService {
             return m;
         }).toList());
         out.put("rowsTruncated", r.rowsTruncated());
+        out.put("inbox", r.inbox().stream().map(LedgerDiff.InboxRow::view).toList());
         out.put("unprovable", r.unprovable().stream().map(u -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("stream", u.stream());

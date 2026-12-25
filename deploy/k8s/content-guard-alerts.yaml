@@ -1,0 +1,72 @@
+# 内容安全服务的告警（对照主仓 deploy/k8s/content-guard-alerts.yaml，设计 docs/design/content-guard.md）。
+# 建角、改名、帮会名、聊天都要过它：全部副本没有词库时这些入口都回可重试的错误；词库加载失败时旧词库继续用，但新加的词不生效，不报就没人知道。
+# 本机与开发环境不要求词库（GAME_CONTENT_GUARD_REQUIRE_LEXICON=false），版本长期为 0 是正常的，不要装这份。
+# 主仓的加载失败规则是「15 分钟 3 次」，那边靠推送、失败不会自己重复；Java 每 3 秒轮询一次，改成按「持续」判。
+# 安装：kubectl apply -n observability -f deploy/k8s/content-guard-alerts.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: content-guard-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: game-content-guard.rules
+      interval: 30s
+      rules:
+        - alert: ContentGuardNoLexiconAnywhere
+          expr: |
+            max by (namespace) (game_content_guard_lexicon_version) == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "game-content-guard 没有任何副本加载到词库"
+            description: "要求词库的环境里它们都不就绪：自定义名字建角、改名、帮会名、聊天全部回可重试的错误。先在 content-guard 的容器里跑 LexiconAdmin show 看有没有发布过；没有就发布一份，有就看日志「[lexicon] load failed」的 reason。"
+        - alert: ContentGuardReplicaWithoutLexicon
+          expr: |
+            max by (namespace, instance) (game_content_guard_lexicon_version) == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 没有加载到词库"
+            description: "它不就绪、不接流量，负载压在其余副本上。看它的日志「[lexicon] load failed」：redis = 连不上 Redis，corrupt = 指针与正文对不上，apply = 这个版本的程序用不了线上的词库。"
+        - alert: ContentGuardLexiconLoadFailing
+          # apply 失败 5 分钟才重试一次，窗口要比它长；for 比窗口长，单次失败不响
+          expr: |
+            sum by (namespace, instance, reason) (increase(game_content_guard_lexicon_load_failures_total[6m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} 持续加载不了词库（{{ $labels.reason }}）"
+            description: "已加载的词库继续生效，但新发布的版本换不上去，运营刚加的词不会拦。redis：查它到 Redis 的连接；corrupt：发布中断或有人手改了键，用 LexiconAdmin 重新 publish 或 rollback；apply：词表内容用不了，按日志改好再发布。"
+        - alert: ContentGuardLexiconVersionSkew
+          expr: |
+            max by (namespace) (game_content_guard_lexicon_version) != min by (namespace) (game_content_guard_lexicon_version)
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "game-content-guard 的副本用着不同版本的词库"
+            description: "正常发布后几秒内全部副本会换上同一版。一直不一致说明有副本没跟上，同一段文字打到不同副本结果不同。找出 game_content_guard_lexicon_version 最小的那个副本，看它的加载失败计数与日志。"
+        - alert: ContentGuardRefusingChecks
+          expr: |
+            sum by (namespace) (rate(game_content_guard_checks_seconds_count{verdict="unavailable"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "game-content-guard 在回「不可用」，调用方按拒绝处理"
+            description: "玩家起不了名字、发不出聊天。两种原因：请求打到了没有词库的副本（同 ContentGuardNoLexiconAnywhere）；或接了外部平台审核，而名字类场景等不到微信 / 抖音的答复（ContentGuardPlatformFailing 会一起响）。"
+        - alert: ContentGuardPlatformFailing
+          expr: |
+            sum by (namespace, provider) (rate(game_content_guard_platform_reviews_total{outcome="unavailable"}[10m]))
+            > 0.05 * sum by (namespace, provider) (rate(game_content_guard_platform_reviews_total{outcome!="deferred"}[10m]))
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "调 {{ $labels.provider }} 的审核接口失败超过 5%"
+            description: "名字、帮会名、公告等不到平台答复就拒绝；世界频道按本地词库的结果先发出，等于这段时间没有经过平台审核。看日志「[content_guard/wechat]」「[content_guard/douyin]」：取凭据失败多半是 AppSecret 换过或抄错，连接超时先查出站 443。5% 是起步值，接上实网后按平时的失败率调。"

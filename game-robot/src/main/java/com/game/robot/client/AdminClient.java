@@ -68,7 +68,7 @@ public final class AdminClient {
         return send("DELETE", pathAndQuery);
     }
 
-    /** PUT 一个 JSON 请求体（热关停规则）。 */
+    /** PUT 一个 JSON 请求体（热关停规则、区服整行替换）。 */
     public JsonNode put(String path, String jsonBody) throws RobotException {
         return send("PUT", path, HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
     }
@@ -84,10 +84,15 @@ public final class AdminClient {
 
     /** 200 返回应答 JSON；204 返回 null；其余状态抛出。 */
     private JsonNode send(String method, String pathAndQuery, HttpRequest.BodyPublisher body) throws RobotException {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(dataUrl + pathAndQuery)).timeout(timeout)
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(dataUrl + pathAndQuery)).timeout(timeout)
                 .header("X-Game-Admin-Token", token).header("X-Game-Operator", OPERATOR)
                 .header("Content-Type", "application/json")
-                .method(method, body).build();
+                .method(method, body);
+        if ("PUT".equals(method)) {
+            // 区服整行替换必须带版本头；机器人独占本机环境，任意版本都算匹配
+            builder.header("If-Match", "*");
+        }
+        HttpRequest request = builder.build();
         try {
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 204) {

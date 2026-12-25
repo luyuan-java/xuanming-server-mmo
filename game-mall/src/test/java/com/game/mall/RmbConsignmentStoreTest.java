@@ -71,6 +71,7 @@ class RmbConsignmentStoreTest {
             assertEquals(order, f.orders.getConsignment(new RmbConsignmentApi.OrderQuery("buyer", order.orderId())));
             rejects(404, () -> f.orders.getConsignment(new RmbConsignmentApi.OrderQuery("new-character-owner", order.orderId())));
             assertEquals(List.of(order), f.orders.listConsignments(new RmbConsignmentApi.OrderPage("buyer", "", 20)));
+            assertTrue(f.orders.listConsignments(new RmbConsignmentApi.OrderPage("buyer", order.orderId(), 20)).isEmpty(), "从这一单往后翻不再出现它自己");
             assertEquals(1, f.db.count("oms_order")); assertEquals(0, f.db.count("pms_sku_stock"));
             assertEquals(0, f.db.count("commerce_order_grant"));
             var changedRules = new RmbConsignmentStore(f.db.jdbc, f.db.manager, f.clock,
@@ -287,22 +288,20 @@ class RmbConsignmentStoreTest {
         }
     }
 
-    @Test void V4升级显式补V5_保留官方订单冻结与预占_规则和金额边界拒绝() throws Exception {
+    @Test void 交易侧的托管引用带trade前缀_登记到退回回执同一口径() {
         try (var f = new Fixture()) {
-            f.db.sku(1, 5, 125);
-            var original = f.orders.create("1", new MallApi.CreateOrder("migration-official-order", 1, 2, "fixture-account", "1"));
-            for (String table : List.of("commerce_official_owner", "commerce_mock_payout", "commerce_consignment_return", "commerce_withdrawal_receipt", "commerce_withdrawal_allocation", "commerce_withdrawal", "commerce_seller_income", "commerce_seller_guard", "commerce_consignment_order", "commerce_consignment")) {
-                f.db.schemaJdbc.execute("DROP TABLE " + table);
-            }
-            assertThrows(Exception.class, () -> new MallSchemaVerifier(f.db.source, f.db.props).verify());
-            f.db.migrate("db/migration/V5__rmb_consignment.sql");
-            new MallSchemaVerifier(f.db.source, f.db.props).verify();
-            assertEquals(original, f.orders.paymentOrderView(original.orderId()));
-            rejects(503, () -> f.orders.get("1",new MallApi.OwnedOrder(original.orderId(),"fixture-account","1")));
-            assertEquals(0,f.db.count("commerce_official_owner"),"不能为V4历史订单猜测回填原账号和修订");
-            assertEquals(5, f.db.value("pms_sku_stock", "stock")); assertEquals(2, f.db.value("pms_sku_stock", "lock_stock"));
-            assertEquals(0, f.db.count("commerce_seller_income"));
+            f.rmb.register(new RmbConsignmentApi.Escrow("9301", "11", "seller", 1, "ITEMS", null, "trade:9301", "a".repeat(64), 101, "交易托管"));
+            f.rmb.cancel(new RmbConsignmentApi.Cancel("9301", "seller"));
+            var intent = f.rmb.returns(new DeliveryApi.Poll(20, "")).entries().getFirst().intent();
+            assertEquals("trade:9301", intent.escrowReference());
+            rejects(400, () -> f.rmb.returned(new RmbConsignmentApi.ReturnReceipt("9301", "other:9301", "a".repeat(64), "c".repeat(64))));
+            f.rmb.returned(new RmbConsignmentApi.ReturnReceipt("9301", intent.escrowReference(), intent.escrowProof(), "c".repeat(64)));
+            assertTrue(f.rmb.returns(new DeliveryApi.Poll(20, "")).entries().isEmpty());
+            assertEquals("RETURNED", f.rmb.get(new RmbConsignmentApi.Get("9301")).state());
         }
+    }
+
+    @Test void 规则和金额边界拒绝() {
         assertThrows(IllegalArgumentException.class, () -> new RmbConsignmentProperties(0L, 1L, 0L, 500, Set.of(2)));
         assertEquals(MallOrderStore.MAX_AMOUNT_MINOR, RmbConsignmentStore.fee(MallOrderStore.MAX_AMOUNT_MINOR, 10_000));
         assertEquals(1, RmbConsignmentStore.fee(1, 1));
@@ -498,14 +497,15 @@ class RmbConsignmentStoreTest {
         try (var f = new Fixture()) {
             var order = f.earned("9201", 1000); // gross=1000, fee=50, net=950
             f.clock.add(1_000L);
+            var admin = new ManualAdminStore(f.db.jdbc, f.db.manager, new com.fasterxml.jackson.databind.ObjectMapper(), f.clock);
 
-            var frozen = f.rmb.resolveIncomeDispute("ops-admin", new RmbConsignmentApi.ResolveIncomeDispute(
+            var frozen = admin.resolveIncomeDispute("ops-admin", new ManualAdminApi.ResolveIncomeDispute(
                     "dispute-freeze-001", order.orderId(), "FREEZE_DISPUTE", 600L, "CASE-001", "买家申诉冻结"));
             assertEquals("DISPUTE_FROZEN:600", frozen.resultingState());
             // 相同 (actor, requestId) 幂等重放，不重复冻结；不同条款冲突 409
-            assertEquals(frozen, f.rmb.resolveIncomeDispute("ops-admin", new RmbConsignmentApi.ResolveIncomeDispute(
+            assertEquals(frozen, admin.resolveIncomeDispute("ops-admin", new ManualAdminApi.ResolveIncomeDispute(
                     "dispute-freeze-001", order.orderId(), "FREEZE_DISPUTE", 600L, "CASE-001", "买家申诉冻结")));
-            rejects(409, () -> f.rmb.resolveIncomeDispute("ops-admin", new RmbConsignmentApi.ResolveIncomeDispute(
+            rejects(409, () -> admin.resolveIncomeDispute("ops-admin", new ManualAdminApi.ResolveIncomeDispute(
                     "dispute-freeze-001", order.orderId(), "FREEZE_DISPUTE", 601L, "CASE-001", "改金额冲突")));
 
             var incFrozen = f.rmb.incomes(new RmbConsignmentApi.IncomePage("seller", "", 20)).incomes().getFirst();
@@ -517,7 +517,11 @@ class RmbConsignmentStoreTest {
             assertEquals(350L, f.rmb.withdraw(new RmbConsignmentApi.Withdraw("seller", "dispute-ok-001", 350L)).amountFen());
 
             // 全部释放争议冻结后清空 disputeCaseId，剩余 600 恢复可提现
-            var released = f.rmb.resolveIncomeDispute("ops-admin", new RmbConsignmentApi.ResolveIncomeDispute(
+            // 在途提现已预留的钱冻不住：可冻额只剩 0，再冻 1 分也拒绝，不能假装冻住。
+            rejects(409, () -> admin.resolveIncomeDispute("ops-admin", new ManualAdminApi.ResolveIncomeDispute(
+                    "dispute-freeze-002", order.orderId(), "FREEZE_DISPUTE", 1L, "CASE-002", "超出可冻额")));
+
+            var released = admin.resolveIncomeDispute("ops-admin", new ManualAdminApi.ResolveIncomeDispute(
                     "dispute-release-001", order.orderId(), "RELEASE_DISPUTE", 600L, "CASE-001", "核实无误解冻"));
             assertEquals("DISPUTE_RELEASED", released.resultingState());
             var incReleased = f.rmb.incomes(new RmbConsignmentApi.IncomePage("seller", "", 20)).incomes().getFirst();

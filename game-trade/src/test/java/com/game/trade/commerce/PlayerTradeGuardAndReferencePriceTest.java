@@ -14,7 +14,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
@@ -72,6 +71,7 @@ class PlayerTradeGuardAndReferencePriceTest {
 
         // 允许：低价耗材 + 当日剩余额度内的银两
         var res = guard.evaluate(
+                null,
                 101L,
                 202L,
                 TradeAssetSelection.newBuilder().putItems(501, 5).setCurrencyType(GOLD).setCurrencyAmount(3_000L).build(),
@@ -119,6 +119,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> guard.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().setCurrencyType(GOLD).setCurrencyAmount(3_001L).build(),
@@ -129,6 +130,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> guard.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().addItemUuids(90_001L).build(),
@@ -137,6 +139,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> guard.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().setPetId(777L).build(),
@@ -145,6 +148,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> guard.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().putItems(3001, 20).build(),
@@ -178,6 +182,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> shortFriend.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().putItems(3001, 10).build(),
@@ -192,6 +197,7 @@ class PlayerTradeGuardAndReferencePriceTest {
                 prices,
                 null);
         var fair = longFriend.evaluate(
+                null,
                 101L,
                 202L,
                 TradeAssetSelection.newBuilder().putItems(3001, 10).build(),
@@ -202,6 +208,7 @@ class PlayerTradeGuardAndReferencePriceTest {
 
         // 3) 满 7 天熟人 + 严重偏离（1 银两换 10000 银两材料）：触发 48 小时冷静保护锁
         var deviated = longFriend.evaluate(
+                null,
                 101L,
                 202L,
                 TradeAssetSelection.newBuilder().putItems(3001, 10).build(),
@@ -228,6 +235,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> strictAcquaintance.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().putItems(3001, 10).build(),
@@ -275,6 +283,7 @@ class PlayerTradeGuardAndReferencePriceTest {
                 null,
                 tracker);
         guard.evaluate(
+                null,
                 101L,
                 202L,
                 TradeAssetSelection.newBuilder().setCurrencyType(GOLD).setCurrencyAmount(2_500L).build(),
@@ -283,6 +292,7 @@ class PlayerTradeGuardAndReferencePriceTest {
         assertRefusal(
                 CommerceRules.NOT_TRADABLE,
                 () -> guard.evaluate(
+                        null,
                         101L,
                         202L,
                         TradeAssetSelection.newBuilder().setCurrencyType(GOLD).setCurrencyAmount(2_501L).build(),
@@ -382,15 +392,24 @@ class PlayerTradeGuardAndReferencePriceTest {
 
     @Test
     void 配置启动校验拦截非法当面交易模式与超界卖家信用窗口() {
-        var market = List.of(new CommerceProperties.Market(3001, GOLD, "玄铁"));
+        var market = List.of(new CommerceProperties.Market(3001, GOLD));
         assertThatThrownBy(() -> new CommerceProperties(
                 true, Set.of(3001), Set.of(), Set.of(GOLD), false, market,
                 new CommerceProperties.PlayerTrade("unknown_mode", Set.of(), 0L, GOLD, 0L, 50, 0L, false),
                 null)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new CommerceProperties(
                 true, Set.of(3001), Set.of(), Set.of(GOLD), false, market,
-                new CommerceProperties.PlayerTrade(PlayerTradeGuard.MODE_ACQUAINTANCE_LOCKED, Set.of(), 0L, GOLD, 0L, 100, 0L, false),
+                new CommerceProperties.PlayerTrade(PlayerTradeGuard.MODE_ACQUAINTANCE_LOCKED, Set.of(), 0L, GOLD, 0L, 50, 0L, false),
+                null)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("item lock");
+        assertThatThrownBy(() -> new CommerceProperties(
+                true, Set.of(3001), Set.of(), Set.of(GOLD), false, market,
+                new CommerceProperties.PlayerTrade(PlayerTradeGuard.MODE_STRICT_CONSUMABLES, Set.of(), 0L, GOLD, 0L, 100, 0L, false),
                 null)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CommerceProperties(true, Set.of(), Set.of(), Set.of(GOLD, 2), false, List.of()))
+                .as("绑定币禁售").isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CommerceProperties(false, Set.of(), Set.of(), Set.of(), false, List.of(), null, null,
+                new CommerceProperties.WantedSkillBook(true, "")))
+                .as("写面没开时求书榜开不了").isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new CommerceProperties(
                 true, Set.of(3001), Set.of(), Set.of(GOLD), false, market,
                 null,

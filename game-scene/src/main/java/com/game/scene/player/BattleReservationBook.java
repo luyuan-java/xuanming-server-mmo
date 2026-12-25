@@ -15,6 +15,9 @@ import java.util.TreeMap;
  * 战斗道具预留账本（PARITY 2026-11-10 + 2026-11-12）：
  * 挂在 {@code ScenePlayer} 上并与背包同在 {@code PlayerState.battle_reservations = 29} 单事务围栏提交，
  * 防止续冻达到上限解冻后玩家把本局带进战斗的消耗品通过交易/捐献/邮件/强化/穿戴转走，导致晚到结算按持有夹紧（药白喝）。
+ *
+ * <p>在途改名占住的改名卡也在这里一起算（C++ 两种占用同在 {@code PlayerItemHoldComp}）：各出包入口只问一个数。它不写进本账本的存档，
+ * 由 {@code PlayerState.rename} 推出来（{@link #holdForRename}）。
  */
 public final class BattleReservationBook {
 
@@ -25,6 +28,8 @@ public final class BattleReservationBook {
     }
 
     private final Map<Long, Entry> byBattle = new TreeMap<>(Long::compareUnsigned);
+    /** 在途改名占住的改名卡；没有在途改名时为空。 */
+    private Map<Integer, Long> renameHold = Map.of();
     private com.google.protobuf.UnknownFieldSet unknownFields = com.google.protobuf.UnknownFieldSet.getDefaultInstance();
 
     private BattleReservationBook() {
@@ -57,8 +62,14 @@ public final class BattleReservationBook {
         return book;
     }
 
+    /** 没有战斗预留（不看改名卡：它不随本账本落盘）。 */
     public boolean isEmpty() {
         return byBattle.isEmpty();
+    }
+
+    /** 占住（或在 {@code count} 为 0 时放开）在途改名的改名卡；只由 {@code ScenePlayer.setRename} 调用。 */
+    public void holdForRename(int cardItemId, long count) {
+        renameHold = cardItemId == 0 || count <= 0L ? Map.of() : Map.of(cardItemId, count);
     }
 
     public boolean has(long battleId) {
@@ -100,30 +111,14 @@ public final class BattleReservationBook {
         return true;
     }
 
-    /** 直接登记一份已算好净量的预留（单测与 PrepareBattle 已扣净后使用）。 */
-    public void putVerified(long battleId, long freezeDeadlineMs, Map<Integer, Long> items) {
-        if (battleId == 0L || items == null || items.isEmpty()) {
-            return;
-        }
-        Map<Integer, Long> clean = new TreeMap<>(Integer::compareUnsigned);
-        for (Map.Entry<Integer, Long> e : items.entrySet()) {
-            if (e.getKey() != 0 && e.getValue() != null && e.getValue() > 0L) {
-                clean.put(e.getKey(), e.getValue());
-            }
-        }
-        if (!clean.isEmpty()) {
-            byBattle.put(battleId, new Entry(battleId, freezeDeadlineMs, clean));
-        }
-    }
-
     /** 释放指定战斗的预留（结算应用、取消备战或终局核实 ABORT/无原件时调用）。 */
     public boolean release(long battleId) {
         return byBattle.remove(battleId) != null;
     }
 
-    /** 全部战斗合计占住的该物品配置号数量。 */
+    /** 全部战斗与在途改名合计占住的该物品配置号数量。 */
     public long totalReserved(int configId) {
-        long sum = 0L;
+        long sum = renameHold.getOrDefault(configId, 0L);
         for (Entry e : byBattle.values()) {
             long c = e.items().getOrDefault(configId, 0L);
             if (c > 0L) {
@@ -133,9 +128,9 @@ public final class BattleReservationBook {
         return sum;
     }
 
-    /** 除 {@code selfBattleId} 外其余战斗合计占住的该物品配置号数量（备战快照与结算扣药用）。 */
+    /** 除 {@code selfBattleId} 外其余战斗与在途改名合计占住的该物品配置号数量（备战快照与结算扣药用）。 */
     public long reservedByOtherBattles(long selfBattleId, int configId) {
-        long sum = 0L;
+        long sum = renameHold.getOrDefault(configId, 0L);
         for (Entry e : byBattle.values()) {
             if (e.battleId() == selfBattleId) {
                 continue;
@@ -153,10 +148,11 @@ public final class BattleReservationBook {
      * 仅人物背包，按 {@code config_id} 无符号升序，数量夹紧至背包内该配置号持有总量；0 不列出。
      */
     public List<BagHeldItemInfo> heldItemsClamped(Bag inventory) {
-        if (byBattle.isEmpty() || inventory == null) {
+        if (byBattle.isEmpty() && renameHold.isEmpty() || inventory == null) {
             return List.of();
         }
         Map<Integer, Long> totals = new TreeMap<>(Integer::compareUnsigned);
+        totals.putAll(renameHold);
         for (Entry e : byBattle.values()) {
             for (Map.Entry<Integer, Long> item : e.items().entrySet()) {
                 totals.merge(item.getKey(), item.getValue(), (a, b) -> a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b);

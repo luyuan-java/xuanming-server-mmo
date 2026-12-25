@@ -10,7 +10,11 @@ import static org.mockito.Mockito.when;
 
 import com.game.api.ClientMessageService;
 import com.game.common.killswitch.KillSwitch;
+import com.game.contract.generated.ContractRouteEntry;
+import com.game.contract.generated.ContractRouteTable;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.apache.dubbo.rpc.AppResponse;
@@ -96,6 +100,22 @@ class KillSwitchProviderFilterTest {
         when(foreign.invoke(any())).thenReturn(ok);
         assertThat(filter.invoke(foreign, call("run"))).isSameAs(ok);
         assertThat(blocked).isEmpty();
+    }
+
+    /** 名单按全名匹配：写错一个字等于没保护，而且运行时看不出来。 */
+    @Test
+    void 受保护方法名单里的每个名字都真实存在() throws ClassNotFoundException {
+        List<String> clientMethods = ContractRouteTable.clientRoutes().stream().map(ContractRouteEntry::fullMethod).toList();
+        for (String full : KillSwitch.DEFAULT_PROTECTED_METHODS) {
+            int slash = full.indexOf('/', 1);
+            String service = full.substring(1, slash);
+            if (service.startsWith(KillSwitchProviderFilter.BUSINESS_PACKAGE_PREFIX)) {
+                assertThat(Arrays.stream(Class.forName(service).getMethods()).map(Method::getName)).as(full)
+                        .contains(full.substring(slash + 1));
+            } else {
+                assertThat(clientMethods).contains(full);
+            }
+        }
     }
 
     @Test

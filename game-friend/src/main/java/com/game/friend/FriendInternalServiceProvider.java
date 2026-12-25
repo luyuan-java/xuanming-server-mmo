@@ -24,6 +24,9 @@ import org.apache.dubbo.config.annotation.DubboService;
 @DubboService(group = DubboGroups.FRIEND)
 public class FriendInternalServiceProvider implements FriendInternalService {
 
+    /** 清理一批的预算：调用方每次等 3 秒，留出排队与回包。 */
+    private static final long PURGE_BUDGET_MILLIS = 2_500;
+
     private final FriendService friendService;
     private final Executor executor;
     private final long budgetMillis;
@@ -62,6 +65,17 @@ public class FriendInternalServiceProvider implements FriendInternalService {
             future.complete(unavailable("friend worker pool overloaded"));
         }
         return future;
+    }
+
+    /** 清不下去（SQL 出错、超时、池满、角色还在）一律以异常完成：回 false 会被调用方当成「有进展」一直重调。 */
+    @Override
+    public CompletableFuture<Boolean> purgeRemovedRole(long playerId) {
+        Deadline deadline = Deadline.within(Math.min(budgetMillis, PURGE_BUDGET_MILLIS), CallerDeadline.fromRpcContext());
+        try {
+            return CompletableFuture.supplyAsync(() -> friendService.purgeRemovedRole(playerId, deadline), executor);
+        } catch (RejectedExecutionException full) {
+            return CompletableFuture.failedFuture(full);
+        }
     }
 
     private static BatchCheckSocialRelationsResponse unavailable(String reason) {

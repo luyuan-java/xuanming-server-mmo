@@ -1,152 +1,239 @@
 package com.game.login.hosted;
 
+import com.game.api.SceneDirectoryService;
+import com.game.api.SceneHostedPlacementService;
+import com.game.api.proto.AssignSceneRequest;
+import com.game.api.proto.AssignSceneResponse;
+import com.game.api.proto.HostedPlacementRequest;
+import com.game.api.proto.PlayerEnter;
+import com.game.api.proto.SceneNodeInfo;
+import com.game.api.rpc.NodeRpcClients;
+import com.game.common.release.ReleaseTrack;
+import com.game.common.zone.MergedZoneResolver;
+import com.game.discovery.NodeDirectory;
+import com.game.discovery.presence.HostedRoles;
+import com.game.discovery.presence.HostedRoles.Homing;
+import com.game.login.character.CharacterAppearances;
+import com.game.login.metrics.LoginMetrics;
+import com.game.login.metrics.LoginMetrics.HostedHoming;
+import com.game.player.store.PlayerRow;
+import com.game.player.store.PlayerStore;
+import com.game.player.store.PlayerStore.ClaimResult;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.SmartLifecycle;
 
 /**
- * 离线托管归位对账器（对齐主仓 {@code docs/design/player-connection-lost-hold.md} §4.5）：
+ * 离线托管归位（主仓 {@code docs/design/player-connection-lost-hold.md} §4.5）：开了挂机月卡的角色断线后由 scene 节点托管，
+ * 节点崩溃、排空改派没成、落点没建出来都会让他掉出世界。这里按期望状态对账——归位信息还在、却没有节点在续心跳，就替他在所在区要一个落点。
+ *
+ * <p>与主仓的两处不同，结果一样：
  * <ul>
- *   <li>会话服务给断线托管角色续租时顺带对账：读 {@code player:hosted_presence:{id}} 在场心跳与 {@code player:hosted_homing:{id}} 归位信息；</li>
- *   <li>角色不在任何节点托管时，先把归位信息 TTL 对齐到当前挂机月卡到期时刻（月卡续费不会让归位断掉）；</li>
- *   <li>若心跳缺失、归位信息匹配本条会话与登录代次、且挂机月卡剩余 ≥ 60 秒，向<b>角色所在 zone</b> 的落点服务申请一次托管落点（使用归位信息里的 {@code owner_revision}）；</li>
- *   <li>落点撞上旧持有节点未交出时走 {@code keep_held = true} 探测，绝不打扰存活实体；若归属修订已失效（交易/删号/过户）则删除归位信息，不再归位。</li>
+ *   <li>主仓由会话服务给断线会话续租时顺带对账；Java 不保存断线会话，由每个 login 副本定时取到点的角色，节拍同为一名角色 300 秒一次
+ *       （{@link HostedRoles#CHECK_INTERVAL}）；</li>
+ *   <li>主仓靠 {@code keep_held} 探测来不打扰仍持有角色的节点；Java 直接夺权，持有者的归属租约还活着就夺不到。</li>
  * </ul>
+ *
+ * <p>归位信息记着写它时的归属代。库里已经不是这一代，说明玩家之后又登录过（可能已经正常退出），这条作废，不能把他放回去。
+ *
+ * <p>落点请求没有回音时不释放夺到的归属：目标节点可能已经在用。没用上的话租约 30 秒后到期，下一轮再来。
  */
-public final class HostedHomingReconciler {
+public final class HostedHomingReconciler implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(HostedHomingReconciler.class);
 
-    /** 触发归位要求挂机月卡至少剩余 60 秒。 */
-    public static final long MIN_REMAINING_AFK_PASS_SECONDS = 60L;
+    /** 单次远程调用与夺权事务各自的上限。 */
+    public static final Duration CALL_TIMEOUT = Duration.ofSeconds(3);
+    /** 月卡剩下不到这么多就不归位了：scene 会提前结束托管，角色刚落地就要退出（主仓 {@code hostedResumeMinPassRemaining}）。 */
+    static final Duration MIN_PASS_REMAINING = Duration.ofSeconds(60);
+    static final int BATCH = 512;
+    private static final Duration TICK = Duration.ofSeconds(5);
 
-    /** 归位元数据：持久化在 {@code player:hosted_homing:{playerId}}，TTL 对齐月卡到期。 */
-    public record HomingRecord(int zoneId, long ownerRevision, int sessionId, long loginGeneration, long expiresAtSec) {
-        public String encode() {
-            return Integer.toUnsignedString(zoneId) + "|"
-                    + Long.toUnsignedString(ownerRevision) + "|"
-                    + Integer.toUnsignedString(sessionId) + "|"
-                    + Long.toUnsignedString(loginGeneration) + "|"
-                    + Long.toUnsignedString(expiresAtSec);
-        }
+    private final HostedRoles hostedRoles;
+    private final PlayerStore store;
+    private final SceneDirectoryService scenes;
+    private final NodeDirectory<SceneNodeInfo> nodes;
+    private final NodeRpcClients<SceneHostedPlacementService> clients;
+    private final LoginMetrics metrics;
+    private final Supplier<MergedZoneResolver> mergedZones;
+    private final LongSupplier clockMs;
+    private volatile ScheduledExecutorService scheduler;
 
-        public static Optional<HomingRecord> decode(String raw) {
-            if (raw == null || raw.isBlank()) {
-                return Optional.empty();
-            }
-            String[] parts = raw.trim().split("\\|");
-            if (parts.length != 5) {
-                return Optional.empty();
-            }
-            try {
-                int zoneId = Integer.parseUnsignedInt(parts[0]);
-                long ownerRev = Long.parseUnsignedLong(parts[1]);
-                int sessionId = Integer.parseUnsignedInt(parts[2]);
-                long loginGen = Long.parseUnsignedLong(parts[3]);
-                long expiresAtSec = Long.parseUnsignedLong(parts[4]);
-                if (zoneId == 0 || ownerRev == 0 || loginGen == 0) {
-                    return Optional.empty();
-                }
-                return Optional.of(new HomingRecord(zoneId, ownerRev, sessionId, loginGen, expiresAtSec));
-            } catch (NumberFormatException ignored) {
-                return Optional.empty();
-            }
-        }
-    }
-
-    public enum PlacementOutcome {
-        PLACED,
-        /** 持有节点仍有活实体，keep_held 保活不打扰。 */
-        KEPT_HELD,
-        /** 归属修订已失效（交易/封存/换号），必须删除归位信息。 */
-        OWNER_REVISION_INVALID,
-        RETRYABLE_ERROR
-    }
-
-    public enum ReconcileResult {
-        NO_HOMING,
-        ALREADY_HOSTED,
-        PASS_INSUFFICIENT,
-        SESSION_MISMATCH,
-        HOMING_PLACED,
-        HOMING_KEPT_HELD,
-        HOMING_INVALIDATED,
-        HOMING_RETRYABLE_ERROR
-    }
-
-    /** 归位相关 Redis 读写端口（同槽键 {@code player:hosted_presence / hosted_homing / afk_pass}）。 */
-    public interface Store {
-        boolean hasHostedPresence(long playerId);
-
-        Optional<HomingRecord> readHoming(long playerId);
-
-        long readAfkPassExpiresAtSec(long playerId);
-
-        /** 对齐归位元数据的 TTL 到当前挂机月卡到期时刻。 */
-        void alignHomingTtl(long playerId, HomingRecord updated, long ttlSeconds);
-
-        void deleteHoming(long playerId);
-    }
-
-    /** 按角色所在 zone 路由的托管落点客户端（绝不发给登录服本 zone）。 */
-    @FunctionalInterface
-    public interface PlacementClient {
-        PlacementOutcome requestHostedPlacement(int targetZoneId, long playerId, long ownerRevision,
-                                                int sessionId, long loginGeneration);
-    }
-
-    private final Store store;
-    private final PlacementClient placementClient;
-
-    public HostedHomingReconciler(Store store, PlacementClient placementClient) {
+    public HostedHomingReconciler(HostedRoles hostedRoles, PlayerStore store, SceneDirectoryService scenes,
+                                  NodeDirectory<SceneNodeInfo> nodes,
+                                  NodeRpcClients<SceneHostedPlacementService> clients, LoginMetrics metrics,
+                                  Supplier<MergedZoneResolver> mergedZones, LongSupplier clockMs) {
+        this.hostedRoles = Objects.requireNonNull(hostedRoles, "hostedRoles");
         this.store = Objects.requireNonNull(store, "store");
-        this.placementClient = Objects.requireNonNull(placementClient, "placementClient");
+        this.scenes = Objects.requireNonNull(scenes, "scenes");
+        this.nodes = Objects.requireNonNull(nodes, "nodes");
+        this.clients = Objects.requireNonNull(clients, "clients");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
+        this.mergedZones = Objects.requireNonNull(mergedZones, "mergedZones");
+        this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
     }
 
-    public ReconcileResult reconcileOnRenew(long playerId, int sessionId, long loginGeneration, long nowUnixSec) {
-        if (playerId == 0 || loginGeneration == 0) {
-            return ReconcileResult.NO_HOMING;
-        }
-        Optional<HomingRecord> maybeHoming = store.readHoming(playerId);
-        if (maybeHoming.isEmpty()) {
-            return ReconcileResult.NO_HOMING;
-        }
-        HomingRecord homing = maybeHoming.get();
-        if (store.hasHostedPresence(playerId)) {
-            return ReconcileResult.ALREADY_HOSTED;
-        }
-        long passExpiresAtSec = store.readAfkPassExpiresAtSec(playerId);
-        long remainingSec = passExpiresAtSec - nowUnixSec;
-        if (remainingSec < MIN_REMAINING_AFK_PASS_SECONDS) {
-            return ReconcileResult.PASS_INSUFFICIENT;
-        }
-        // 2026-11-13 补：角色当前不在任何节点托管时，按最新月卡到期对齐归位元数据 TTL，避免月卡续费后归位提前过期
-        if (passExpiresAtSec > homing.expiresAtSec()) {
-            HomingRecord aligned = new HomingRecord(
-                    homing.zoneId(), homing.ownerRevision(), homing.sessionId(), homing.loginGeneration(), passExpiresAtSec);
-            store.alignHomingTtl(playerId, aligned, remainingSec);
-            homing = aligned;
-        }
-        if (homing.sessionId() != sessionId || homing.loginGeneration() != loginGeneration) {
-            return ReconcileResult.SESSION_MISMATCH;
-        }
-        PlacementOutcome outcome = placementClient.requestHostedPlacement(
-                homing.zoneId(), playerId, homing.ownerRevision(), sessionId, loginGeneration);
-        return switch (outcome) {
-            case PLACED -> {
-                log.info("hosted homing placed player_id={} target_zone={} owner_rev={}",
-                        Long.toUnsignedString(playerId), Integer.toUnsignedString(homing.zoneId()), homing.ownerRevision());
-                yield ReconcileResult.HOMING_PLACED;
+    /**
+     * 取走到点该查的，逐名归位；一批取满就接着取。
+     *
+     * <p>shortcut: 每个副本一条线程逐名处理，一名约几十毫秒，一个周期几千名；一个节点托管的人数到了这个量级再改成并行。
+     */
+    void runOnce() {
+        HostedRoles.Batch batch;
+        do {
+            batch = hostedRoles.takeLost(clockMs.getAsLong(), BATCH);
+            for (HostedRoles.Lost lost : batch.lost()) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                metrics.hostedHoming(bringBack(lost.playerId(), lost.homing()));
             }
-            case KEPT_HELD -> ReconcileResult.HOMING_KEPT_HELD;
-            case OWNER_REVISION_INVALID -> {
-                store.deleteHoming(playerId);
-                log.info("hosted homing invalidated and cleared player_id={} target_zone={} owner_rev={}",
-                        Long.toUnsignedString(playerId), Integer.toUnsignedString(homing.zoneId()), homing.ownerRevision());
-                yield ReconcileResult.HOMING_INVALIDATED;
+        } while (batch.checked() == BATCH);
+        clients.evictIdle(NodeRpcClients.DEFAULT_IDLE_TIMEOUT);
+    }
+
+    private HostedHoming bringBack(long playerId, Homing homing) {
+        try {
+            HostedHoming result = tryBringBack(playerId, homing);
+            log.info("hosted homing player_id={} zone={} owner_epoch={} result={}", Long.toUnsignedString(playerId),
+                    Integer.toUnsignedString(homing.zoneId()), homing.ownerEpoch(), result);
+            return result;
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
             }
-            case RETRYABLE_ERROR -> ReconcileResult.HOMING_RETRYABLE_ERROR;
+            log.warn("hosted homing failed, will retry next round player_id={} zone={}", Long.toUnsignedString(playerId),
+                    Integer.toUnsignedString(homing.zoneId()), e);
+            return HostedHoming.ERROR;
+        }
+    }
+
+    private HostedHoming tryBringBack(long playerId, Homing homing) throws Exception {
+        Optional<PlayerRow> found = store.findPlayer(playerId);
+        if (found.isEmpty() || !stillWanted(found.get(), homing)) {
+            return outdated(playerId);
+        }
+        PlayerRow row = found.get();
+        // 他所在的区可能已经并进别的区、场景节点都撤了
+        int zoneId = mergedZones.get().resolveFinalZone(homing.zoneId());
+        // 存档里的坐标属于存档里的地图，所以要这张图；它没有公开频道（副本）时由 scene-manager 回落默认主世界
+        AssignSceneResponse target = await(scenes.assign(AssignSceneRequest.newBuilder().setZoneId(zoneId)
+                .setPlayerId(playerId).setPreferredSceneConfigId(row.getSceneConfigId()).build()));
+        if (target.getTipId() != 0) {
+            return HostedHoming.NO_SCENE;
+        }
+        Optional<SceneNodeInfo> node = await(nodes.findAsync(zoneId, target.getSceneNodeId()));
+        if (node.isEmpty() || node.get().getRpcPort() == 0) {
+            return HostedHoming.NO_SCENE;
+        }
+        return switch (store.claimOwnership(playerId, row.getAccount(), homing.ownerRevision(), CALL_TIMEOUT)) {
+            case ClaimResult.Claimed(long epoch) ->
+                    placeClaimed(node.get(), playerId, row.getAccount(), homing, target.getSceneId(), epoch);
+            case ClaimResult.Held held -> HostedHoming.HELD;
+            case ClaimResult.NotFound gone -> outdated(playerId);
+            case ClaimResult.TimedOut late -> HostedHoming.ERROR;
         };
+    }
+
+    private HostedHoming placeClaimed(SceneNodeInfo node, long playerId, String account, Homing homing, long sceneId, long epoch)
+            throws Exception {
+        if (epoch != homing.ownerEpoch() + 1) {
+            // 读角色与夺权之间他登录过又退出了
+            store.releaseOwnership(playerId, epoch);
+            return outdated(playerId);
+        }
+        // 归位信息跟着推到新的一代：目标节点接手之后、写出自己的那份之前就没了的话，下一轮还认得他
+        hostedRoles.writeHomingAsync(playerId, homing.withOwnerEpoch(epoch), clockMs.getAsLong()).whenComplete((done, e) -> {
+            if (e != null) {
+                log.warn("hosted homing record not advanced player_id={} owner_epoch={}: {}",
+                        Long.toUnsignedString(playerId), epoch, e.toString());
+            }
+        });
+        HostedPlacementRequest request = HostedPlacementRequest.newBuilder()
+                .setTargetInstanceId(node.getInstanceId())
+                .setEnter(PlayerEnter.newBuilder()
+                        .setSessionId(homing.sessionId())
+                        .setPlayerId(playerId)
+                        .setSceneId(sceneId)
+                        .setOwnerEpoch(epoch)
+                        .setAccount(account)
+                        .setOwnerRevision(homing.ownerRevision())
+                        .setLoginGeneration(homing.loginGeneration())
+                        .setMinorPlayDeadlineMs(homing.minorPlayDeadlineMs())
+                        .setHostedPlacement(true))
+                .build();
+        boolean accepted = await(clients.call(
+                new NodeRpcClients.Target(node.getRpcHost(), node.getRpcPort(), node.getInstanceId()), CALL_TIMEOUT,
+                service -> service.place(request))).getAccepted();
+        if (!accepted) {
+            store.releaseOwnership(playerId, epoch);
+            return HostedHoming.NO_SCENE;
+        }
+        return HostedHoming.PLACED;
+    }
+
+    private boolean stillWanted(PlayerRow row, Homing homing) {
+        long now = clockMs.getAsLong();
+        return row.getOwnerEpoch() == homing.ownerEpoch()
+                && row.getOwnerRevision() == homing.ownerRevision()
+                && row.getTradeListingId() == 0
+                && !CharacterAppearances.isRemoved(row.getAppearanceId())
+                && homing.passExpiresAtSec() * 1000 - now >= MIN_PASS_REMAINING.toMillis()
+                && (homing.minorPlayDeadlineMs() == 0 || now < homing.minorPlayDeadlineMs())
+                && store.readAccountLifecycle(row.getAccount(), false).filter(a -> a.deletingOrPending()).isEmpty();
+    }
+
+    private HostedHoming outdated(long playerId) {
+        hostedRoles.forget(playerId);
+        return HostedHoming.OUTDATED;
+    }
+
+    private static <T> T await(CompletionStage<T> stage) throws Exception {
+        return stage.toCompletableFuture().get(CALL_TIMEOUT.toMillis() + 500, TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public void start() {
+        start(ReleaseTrack.fromEnv());
+    }
+
+    /** 归位对账是全服的后台工作，金丝雀副本不做。 */
+    synchronized void start(ReleaseTrack track) {
+        if (scheduler != null || !track.runsGlobalBackgroundWork()) {
+            return;
+        }
+        scheduler = Executors.newSingleThreadScheduledExecutor(
+                Thread.ofPlatform().name("login-hosted-homing").daemon(true).factory());
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                runOnce();
+            } catch (Throwable t) {
+                // 抛出去会让定时任务不再执行
+                log.error("hosted homing round failed", t);
+            }
+        }, TICK.toMillis(), TICK.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /** 停在半路也不要紧：夺到没用上的归属 30 秒后到期，下一轮由别的副本再来。 */
+    @Override
+    public synchronized void stop() {
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
+        }
+    }
+
+    @Override
+    public boolean isRunning() {
+        return scheduler != null;
     }
 }

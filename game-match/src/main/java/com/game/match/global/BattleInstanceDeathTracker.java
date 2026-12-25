@@ -1,9 +1,11 @@
 package com.game.match.global;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 /**
  * 战斗实例失活取证与按实例复核器（对齐主仓 {@code docs/design/battle-instance-loss-early-abort.md §4}）：
@@ -43,6 +45,9 @@ public final class BattleInstanceDeathTracker {
     private record InstanceEvidence(long firstObservedAtMs, long lastConfirmedAtMs, boolean confirmed, EvidenceKind lastKind) {
     }
 
+    /** 最多同时盯多少局：整台战斗服失联时其余的局由截止巡检收尾。 */
+    static final int MAX_SUSPECTS = 16_384;
+
     private final long confirmIntervalMs;
     private final Map<String, InstanceEvidence> evidenceByInstance = new ConcurrentHashMap<>();
     private final Map<Long, String> suspectBattleToInstance = new ConcurrentHashMap<>();
@@ -64,7 +69,7 @@ public final class BattleInstanceDeathTracker {
 
     /** 补签问不到原实例时把对局标为可疑（仅登记，不立即判死）。 */
     public void markSuspect(long battleId, String instanceId) {
-        if (battleId == 0 || instanceId == null || instanceId.isEmpty()) {
+        if (battleId == 0 || instanceId == null || instanceId.isEmpty() || suspectBattleToInstance.size() >= MAX_SUSPECTS) {
             return;
         }
         suspectBattleToInstance.putIfAbsent(battleId, instanceId);
@@ -115,6 +120,12 @@ public final class BattleInstanceDeathTracker {
         }
         InstanceEvidence e = evidenceByInstance.get(instanceId);
         return e != null && e.confirmed();
+    }
+
+    /** 可疑的局按实例归拢：同一实例问一次就够。 */
+    public Map<String, List<Long>> suspectsByInstance() {
+        return suspectBattleToInstance.entrySet().stream()
+                .collect(Collectors.groupingBy(Map.Entry::getValue, Collectors.mapping(Map.Entry::getKey, Collectors.toList())));
     }
 
     public Set<Long> suspectBattleIds() {

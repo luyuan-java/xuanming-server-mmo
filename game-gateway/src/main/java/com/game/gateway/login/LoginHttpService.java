@@ -40,8 +40,9 @@ import org.slf4j.LoggerFactory;
  *   <li>区不在区服目录里 → 500 {@code unknown_zone}（基线按区路由 login，找不到该区的 login 同样是 5xx 一类）；
  *       区服目录读不到时跳过这项核对（基线不查区服表；登录不放人进游戏，进场仍经 assign-gate 的 fail-closed 准入）；</li>
  *   <li>开服限流（{@link RateLimiter}，区号核对之后、调 login 之前）：排队 → 100 {@code QUEUEING}；拒绝 → 429；
- *       冷却身份 = 账号，三方认证没有账号时用 auth_token（只进哈希）。refresh 不限流（同基线：游戏内正常续期不能被挡）；</li>
- *   <li>refresh 为空 → 401 {@code empty_refresh_token}，不调 login；不重试（重试会拿已作废的 refresh 再打一次）。</li>
+ *       冷却身份 = 账号，三方认证没有账号时用 auth_token（只进哈希）。refresh 与 logout 只过共享 IP 令牌桶，
+ *       不判分波、区桶与冷却：游戏内正常续期不能被挡；</li>
+ *   <li>refresh / logout 没带 refresh token → 401 {@code empty_refresh_token}，不调 login；网关不替客户端重试。</li>
  * </ul>
  * 不记口令 / 令牌。线程安全；查区服目录（1 s 缓存，过期时读一次 MySQL）与限流（Redis，限流打开时）在调用线程上阻塞，其余返回 future。
  */
@@ -148,6 +149,23 @@ public final class LoginHttpService {
                         ? HttpRefreshTokenResponse.error(HttpLoginResponse.CODE_INTERNAL,
                                 failureMessage("refresh", failure))
                         : toHttp(response)));
+    }
+
+    /** 退出登录：令牌本来就无效也回 0——客户端要的是「它不能再用」，这已经成立。 */
+    public CompletableFuture<HttpLogoutResponse> logout(HttpLogoutRequest request, String clientIp) {
+        if (request.refreshToken() == null || request.refreshToken().isBlank()) {
+            return done(recordLogout(HttpLoginResponse.CODE_AUTH_REJECTED, EMPTY_REFRESH_TOKEN));
+        }
+        if (limiter != null) {
+            RateLimitDecision decision = limiter.checkIpOnly(clientIp);
+            if (decision.kind() == RateLimitDecision.Kind.DENY) {
+                return done(recordLogout(HttpLoginResponse.CODE_RATE_LIMITED, decision.reason()));
+            }
+        }
+        return call(() -> login.logout(request.refreshToken()))
+                .handle((revoked, failure) -> failure == null
+                        ? recordLogout(HttpLoginResponse.CODE_OK, null)
+                        : recordLogout(HttpLoginResponse.CODE_INTERNAL, failureMessage("logout", failure)));
     }
 
     /** {@code POST /api/real-name}：不记姓名与身份证号，映射 0 / 401 / 422 / 429 / 500。 */
@@ -410,6 +428,11 @@ public final class LoginHttpService {
     private HttpRefreshTokenResponse recordRefresh(HttpRefreshTokenResponse response) {
         metrics.refresh(response.code());
         return response;
+    }
+
+    private HttpLogoutResponse recordLogout(int code, String message) {
+        metrics.logout(code);
+        return new HttpLogoutResponse(code, message);
     }
 
     private HttpRealNameResponse recordRealName(HttpRealNameResponse response) {

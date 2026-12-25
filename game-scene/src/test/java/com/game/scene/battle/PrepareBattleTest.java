@@ -844,7 +844,7 @@ class PrepareBattleTest {
         assertThat(player.inBattle()).isFalse();
         assertThat(player.velocity().isOrigin()).isTrue();
         assertThat(logs.list).filteredOn(e -> e.getLevel() == Level.ERROR).singleElement()
-                .satisfies(e -> assertThat(e.getFormattedMessage()).contains("gate 实例未知").contains("player=1001").contains("battle_id=7"));
+                .satisfies(e -> assertThat(e.getFormattedMessage()).contains("gate instance of the session is unknown").contains("player=1001").contains("battle_id=7"));
     }
 
     /** 普通断线保留（未确认挂机月卡托管）没有活客户端：他自己不在，回 1006；重连之后照常。 */

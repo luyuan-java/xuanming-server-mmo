@@ -1,0 +1,139 @@
+# 出一个发布版本（docs/porting/ops-release-spec.md §5.10）：全部门禁 → 镜像 → 用这批镜像跑整栈冒烟 → 清单、校验和、发布说明。
+#
+# 只产出制品，挂在本次运行上：不推镜像、不打 git tag、不部署、不使用任何 repository secret。
+# 推送由负责人看过制品之后运行 release-push.yml；tag 由负责人自己打。CI 与 AI 都不打 tag。
+# 只能手动触发：出版本是人的决定。共同约定（runner、权限、action 钉 SHA、失败转 annotation）见 ci.yml 文件头。
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "vX.Y.Z 或 vX.Y.Z-rc.1；CHANGELOG.md 里必须已有非空的 ## [X.Y.Z] 段"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # 同一时刻只出一个版本，也不取消进行中的：两次运行用同一个版本号会得到两份同名不同内容的制品
+  group: release
+  cancel-in-progress: false
+
+env:
+  # 输入一律经环境变量进脚本，不在 run 里展开表达式（防脚本注入）
+  VERSION: ${{ inputs.version }}
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  check:
+    name: 版本号与兼容性
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0                   # 要看这个版本号的 tag 有没有被别的提交占用，还要取上一个发布版本
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          problem-matcher: false
+      - name: 注册问题匹配器
+        run: |
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/maven-problem-matcher.json"
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/game-ops-problem-matcher.json"
+      - name: 版本号、CHANGELOG 与 tag
+        # 放在两个多小时的门禁之前：写错版本号或忘了改 CHANGELOG，几分钟内就能知道
+        run: |
+          ./mvnw -B -ntp -DskipTests -pl game-ops -am package
+          java -jar game-ops/target/game-ops-*.jar release check --version "$VERSION"
+      - name: 对上一个发布版本的兼容性
+        run: |
+          if previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null); then
+            bash deploy/ci/compat-check.sh "$previous"
+          else
+            echo "No earlier release tag; nothing to compare with"
+          fi
+
+  ci:
+    name: 构建与单测
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  integration:
+    name: 集成测试
+    needs: check
+    uses: ./.github/workflows/integration.yml
+
+  release:
+    name: 镜像与制品
+    needs: [ci, integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: 腾出磁盘空间
+        # 二十来个镜像、它们的归档再加整栈的中间件要十几 GB；预装的 Android SDK、.NET、GHC 用不到
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          problem-matcher: false
+      - name: 注册问题匹配器
+        run: |
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/maven-problem-matcher.json"
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/game-ops-problem-matcher.json"
+      - name: 冒烟用的随机秘密与构建来源
+        run: bash deploy/ci/stack-secrets.sh
+      - name: 构建全部 jar
+        run: >-
+          ./mvnw -B -ntp -DskipTests package
+          -Dgame.build.release="$VERSION"
+          -Dgame.build.commit="$GAME_BUILD_COMMIT"
+          -Dgame.build.contract="$GAME_BUILD_CONTRACT"
+      - name: 出镜像
+        run: java -jar game-ops/target/game-ops-*.jar release build --version "$VERSION" --registry "$REGISTRY"
+      - name: 用这批镜像跑整栈冒烟
+        run: GAME_STACK_PREBUILT=1 GAME_IMAGE_NAMESPACE="$REGISTRY" bash deploy/ci/stack-smoke.sh
+      - name: 打包并核对
+        run: |
+          mv ci-logs "$RUNNER_TEMP/ci-logs"  # 冒烟日志留在检出目录里，就不算干净检出了
+          java -jar game-ops/target/game-ops-*.jar release pack --version "$VERSION" --registry "$REGISTRY" --dir "$RUNNER_TEMP/release"
+      - name: 上传制品
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: java-release-${{ inputs.version }}
+          path: ${{ runner.temp }}/release/
+          retention-days: 30
+          if-no-files-found: error
+      - name: 上传冒烟证据
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: java-release-smoke
+          path: |
+            ci-logs/
+            ${{ runner.temp }}/ci-logs/
+          retention-days: 30
+          if-no-files-found: warn
+      - name: 接下来做什么
+        run: |
+          {
+            echo "制品 \`java-release-$VERSION\` 保留 30 天。镜像还没有推送，tag 也没有打，接下来由负责人做："
+            echo
+            echo "1. 运行 **Release push**：version 填 \`$VERSION\`，run_id 填 \`$GITHUB_RUN_ID\`。"
+            echo "2. 打 tag：\`git tag -a $VERSION -m $VERSION $GITHUB_SHA\`，再 \`git push origin $VERSION\`。"
+            echo "3. 按 docs/ops/release-and-deploy.md 部署。"
+            echo
+            cat "$RUNNER_TEMP/release/RELEASE_NOTES.md"
+          } >> "$GITHUB_STEP_SUMMARY"

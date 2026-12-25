@@ -3,6 +3,7 @@ package com.game.gateway;
 import com.game.api.AccountLoginService;
 import com.game.api.proto.GateNodeInfo;
 import com.game.api.proto.SceneNodeInfo;
+import com.game.common.RunMode;
 import com.game.common.token.GateTokenIssuer;
 import com.game.common.token.GateTokens;
 import com.game.discovery.NodeDirectory;
@@ -41,6 +42,7 @@ import io.micrometer.core.instrument.binder.MeterBinder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -81,10 +83,16 @@ public class GatewayConfiguration {
         return new ZoneDirectory(store::zones, System::nanoTime);
     }
 
-    /** 启动播种：配置里的区服库里没有才插入（同基线 schema.sql 播种默认区），已有的不动。 */
+    /**
+     * 启动播种：配置里的区服库里没有才插入（同基线 schema.sql 播种默认区），已有的不动。
+     * 生产不播种：区服只由 {@code game-ops deploy zone-open} 登记，播种会冒出一个没部署却显示开放的区。
+     */
     @Bean
-    public ApplicationRunner zoneSeeder(GatewayProperties properties, GatewayStore store) {
+    public ApplicationRunner zoneSeeder(GatewayProperties properties, GatewayStore store, Environment environment) {
         return args -> {
+            if (RunMode.parse(environment.getProperty("game.run-mode")) == RunMode.PROD) {
+                return;
+            }
             for (SeedZone zone : properties.seedZones()) {
                 if (store.seedZone(zone.toRow())) {
                     log.info("播种区服 zone_id={} name={} status={}", zone.zoneId(), zone.name(), zone.status());
@@ -242,12 +250,17 @@ public class GatewayConfiguration {
             return QueueDispatcherRunner.idle();
         }
         Counter admits = Counter.builder("game.gateway.queue.admits").description("排队放行的人数").register(meterRegistry);
-        return new QueueDispatcherRunner(redis, redisKeys, properties.queue().dispatchInterval(),
+        QueueDispatcherRunner runner = new QueueDispatcherRunner(redis, redisKeys, properties.queue().dispatchInterval(),
                 leadership -> new QueueDispatcher(queue, capacity, zones, gates, leadership, admits::increment,
                         gateInflight, properties.queue().maxDispatchPerTick()));
+        // 各副本相加应当恰好为 1（告警 GameQueueDispatcherNotExactlyOne）；排队关着时没有这条序列，告警不响
+        Gauge.builder("game.gateway.queue.dispatcher.leader", runner, r -> r.isLeader() ? 1 : 0)
+                .description("1 while this replica holds the login queue dispatcher lock and admits players, 0 on standby replicas")
+                .register(meterRegistry);
+        return runner;
     }
 
-    /** 开放区数 / 可建角区数指标（与区服列表同源，供「无区可建角」告警使用）。 */
+    /** 开放区数 / 可建角区数（与区服列表同源）与区服探测的读数，供 deploy/k8s/login-alerts.yaml 使用。 */
     @Bean
     public MeterBinder newPlayerCapacityMetrics(ZoneDirectory zones, ZoneHealthProbe probe) {
         return registry -> {
@@ -256,6 +269,14 @@ public class GatewayConfiguration {
             Gauge.builder("game.gateway.zones.accepting.new.players",
                             () -> ServerListController.capacityCounts(zones, probe).acceptingNewPlayerZones())
                     .description("区服列表显示 OPEN 且未暂停创角的区数").register(registry);
+            Gauge.builder("game.gateway.zone.health.snapshot.age", probe, ZoneHealthProbe::snapshotAgeSeconds)
+                    .description("Time since the zone health probe last succeeded on this replica")
+                    .baseUnit("seconds").register(registry);
+            for (ZoneHealthProbe.GateProblem problem : ZoneHealthProbe.GateProblem.values()) {
+                Gauge.builder("game.gateway.zone.gate.problems", probe, p -> p.openZonesWith(problem))
+                        .description("Open zones with this problem on the gate side, as of the last successful probe")
+                        .tag("problem", problem.name().toLowerCase(Locale.ROOT)).register(registry);
+            }
         };
     }
 

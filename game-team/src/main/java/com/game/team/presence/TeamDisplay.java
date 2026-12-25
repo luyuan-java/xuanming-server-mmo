@@ -86,14 +86,14 @@ public final class TeamDisplay implements DisplayLoader {
         try {
             brief = profiles.apply(ids, deadline);
         } catch (RuntimeException e) {
-            log.error("[team] 读展示资料失败，{} 人的昵称 / 等级 / 职业填零值: {}", ids.size(), e.toString());
+            log.error("[team] reading profiles failed, name / level / class left empty for {} players: {}", ids.size(), e.toString());
             brief = Map.of();
         }
         Map<Long, PlayerPresence> onlineNow;
         try {
             onlineNow = deadline.await(online, "宽松批量读在线目录");
         } catch (RuntimeException e) {
-            log.warn("[team] 读在线目录失败，{} 人按离线显示: {}", ids.size(), e.toString());
+            log.warn("[team] reading presence failed, {} players shown offline: {}", ids.size(), e.toString());
             onlineNow = Map.of();
         }
         Map<Long, Boolean> lockedNow = awaitBattleLocks(locked, ids.size(), deadline);
@@ -119,7 +119,7 @@ public final class TeamDisplay implements DisplayLoader {
                 return result;
             }
         } catch (RuntimeException e) {
-            log.warn("[team] 读离线托管在场标记失败，{} 人的 is_hosted 按 false 显示: {}", count, e.toString());
+            log.warn("[team] reading hosted marks failed, is_hosted shown false for {} players: {}", count, e.toString());
         }
         return Map.of();
     }
@@ -135,12 +135,12 @@ public final class TeamDisplay implements DisplayLoader {
             if (result != null) {
                 return result;
             }
-            problem = "结果为空";
+            problem = "null result";
         } catch (RuntimeException e) {
             // Deadline.await 把原始原因挂在 cause 上（超时 = TimeoutException），一并打出来，否则只看得到「失败」两个字
             problem = e.getCause() == null ? e.toString() : e.getMessage() + " <- " + e.getCause();
         }
-        log.warn("[team] 读战斗锁失败，{} 人的 in_battle 按 false 显示: {}", count, problem);
+        log.warn("[team] reading battle locks failed, in_battle shown false for {} players: {}", count, problem);
         return Map.of();
     }
 }

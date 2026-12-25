@@ -111,6 +111,24 @@ class KillSwitchTest {
     }
 
     @Test
+    void 占号用的实例号_先登记后装开关或先装后登记_单实例规则都认() {
+        String before = "33333333-3333-3333-3333-333333333333";
+        String after = "44444444-4444-4444-4444-444444444444";
+        KillSwitch.registerProcessInstance(before);
+        KillSwitch ks = new KillSwitch(-1, System::nanoTime);
+        KillSwitch.installGlobal(ks);
+        try {
+            KillSwitch.registerProcessInstance(after);
+            ks.setRules(Map.of("instance/" + before + "/a.S/M", DENY, "instance/" + after + "/a.S/N", DENY));
+            assertThat(ks.blocked("/a.S/M")).contains(DENY);
+            assertThat(ks.blocked("/a.S/N")).contains(DENY);
+            assertThat(ks.blocked("/a.S/Other")).isEmpty();
+        } finally {
+            KillSwitch.installGlobal(null);
+        }
+    }
+
+    @Test
     void 节点范围优先级_同层相反规则取关停_受保护方法只认精确_只计本进程适用规则() {
         KillSwitch ks = new KillSwitch(-1, System::nanoTime);
         ks.addNodeType("SceneNodeService");

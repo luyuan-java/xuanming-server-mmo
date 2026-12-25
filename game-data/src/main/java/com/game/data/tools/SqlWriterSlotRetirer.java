@@ -73,13 +73,9 @@ public final class SqlWriterSlotRetirer {
             int registeredElsewhere,
             int failed) {
 
+        /** 没有未决也没有失败；金丝雀删除之后，当场这一轮是 true 才允许删它的收尾定时任务。 */
         public boolean allSettled() {
             return pending == 0 && failed == 0;
-        }
-
-        /** 金丝雀删除后，只有当场这一轮收尾确认 {@code pending == 0 && failed == 0} 才允许删除其收尾定时任务。 */
-        public boolean canDeleteCanaryCronJob() {
-            return allSettled();
         }
     }
 

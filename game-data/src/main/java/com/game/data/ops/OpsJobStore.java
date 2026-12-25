@@ -1,5 +1,6 @@
 package com.game.data.ops;
 
+import com.game.data.ops.pb.AuditReplayLineRow;
 import com.game.data.ops.pb.OpsActiveRow;
 import com.game.data.ops.pb.OpsJobEventRow;
 import com.game.data.ops.pb.OpsJobKind;
@@ -8,12 +9,14 @@ import com.game.data.ops.pb.OpsJobRow;
 import com.game.data.ops.pb.OpsJobStatus;
 import com.game.data.ops.pb.RecallSourceRow;
 import com.game.pbmysql.PbMysql;
+import com.google.protobuf.Message;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -239,6 +242,11 @@ public final class OpsJobStore {
                 PbMysql.uint64(afterPlayer)));
     }
 
+    /** 这些玩家在历次作业里的全部明细。 */
+    public List<OpsJobPlayerRow> playerHistory(Collection<Long> playerIds) {
+        return findByIds("ops_job_player 按玩家查", OpsJobPlayerRow.class, "player_id", playerIds);
+    }
+
     /** 计划中的明细（{@code outcome = PLANNED}）。 */
     public static final String PLANNED = "PLANNED";
     /** 单飞槽号（恒 1）。 */
@@ -255,37 +263,59 @@ public final class OpsJobStore {
         });
     }
 
-    /** 写入一条已回收的源流水（主键 tx_id 防止重复回收）。 */
-    public void insertRecallSource(RecallSourceRow row) {
-        withConnection("recall_source 插入", c -> {
-            db.insert(c, row);
-            return null;
-        });
+    /** 一个作业里还没定结局的明细统一记成 {@code outcome}（提前停下时没轮到的玩家）。 */
+    public void finishRemainingPlayers(long jobId, String outcome, long writtenMs) {
+        update("ops_job_player 收尾", "UPDATE `ops_job_player` SET `outcome` = ?, `written_ms` = ? "
+                + "WHERE `job_id` = ? AND `outcome` = ?", outcome, writtenMs, PbMysql.uint64(jobId), PLANNED);
     }
 
-    /** 这些源流水里已经被回收过的（{@code recall_source} 主键命中）。 */
+    /** 记下这些源流水已被这次回收用掉。主键 tx_id 撞上 = 别的回收先用了，抛 {@code DuplicateKeyException}，调用方整笔回滚。 */
+    public void insertRecallSources(List<RecallSourceRow> rows) {
+        for (int from = 0; from < rows.size(); from += IN_CHUNK) {
+            List<RecallSourceRow> chunk = rows.subList(from, Math.min(from + IN_CHUNK, rows.size()));
+            List<Object> args = new ArrayList<>(chunk.size() * 8);
+            for (RecallSourceRow r : chunk) {
+                args.addAll(List.of(PbMysql.uint64(r.getTxId()), PbMysql.uint64(r.getJobId()), PbMysql.uint64(r.getPlayerId()),
+                        Integer.toUnsignedLong(r.getKind()), PbMysql.uint64(r.getAssetId()), PbMysql.uint64(r.getMatchedQty()),
+                        PbMysql.uint64(r.getRecoveredQty()), r.getAtMs()));
+            }
+            update("recall_source 插入", "INSERT INTO `recall_source` (`tx_id`, `job_id`, `player_id`, `kind`, `asset_id`, "
+                    + "`matched_qty`, `recovered_qty`, `at_ms`) VALUES "
+                    + String.join(", ", Collections.nCopies(chunk.size(), "(?, ?, ?, ?, ?, ?, ?, ?)")), args.toArray());
+        }
+    }
+
+    /** 这些源流水里已经被回收用掉的（{@code recall_source} 主键命中）。 */
     public Set<Long> recalledAmong(Collection<Long> txIds) {
         Set<Long> out = new HashSet<>();
-        List<Object> batch = new ArrayList<>(IN_CHUNK);
-        for (long txId : txIds) {
-            batch.add(PbMysql.uint64(txId));
-            if (batch.size() == IN_CHUNK) {
-                out.addAll(recalledBatch(batch));
-                batch.clear();
-            }
-        }
-        if (!batch.isEmpty()) {
-            out.addAll(recalledBatch(batch));
-        }
+        findByIds("recall_source 查已回收", RecallSourceRow.class, "tx_id", txIds).forEach(row -> out.add(row.getTxId()));
         return out;
     }
 
-    private Set<Long> recalledBatch(List<Object> txIds) {
-        List<RecallSourceRow> rows = withConnection("recall_source 查已回收",
-                c -> db.findAllByKvIn(c, RecallSourceRow.class, "tx_id", List.copyOf(txIds)));
+    /**
+     * 这些流水里靠兜底日志回灌才入库的：当时没随存档落库，那笔变更可能从没提交过。
+     */
+    // shortcut: audit_replay_line 的 tx_id 没有索引，每批扫一遍全表；这张表只有人工回灌才写，到百万行再加索引
+    public Set<Long> replayedAmong(Collection<Long> txIds) {
         Set<Long> out = new HashSet<>();
-        for (RecallSourceRow row : rows) {
-            out.add(row.getTxId());
+        findByIds("audit_replay_line 查回灌", AuditReplayLineRow.class, "tx_id", txIds).stream()
+                .filter(row -> "inserted".equals(row.getOutcome())).forEach(row -> out.add(row.getTxId()));
+        return out;
+    }
+
+    /** 从 {@code sinceMs} 起，这名玩家被批量回收用掉的源流水，时间升序至多 {@code limit} 行。 */
+    public List<RecallSourceRow> recallsSince(long playerId, long sinceMs, int limit) {
+        return withConnection("recall_source 按玩家查", c -> db.findAll(c, RecallSourceRow.class,
+                "`player_id` = ? AND `at_ms` >= ? ORDER BY `at_ms`, `tx_id` LIMIT " + limit, PbMysql.uint64(playerId), sinceMs));
+    }
+
+    private <T extends Message> List<T> findByIds(String task, Class<T> type, String column, Collection<Long> ids) {
+        List<Object> values = new ArrayList<>(ids.size());
+        ids.forEach(id -> values.add(PbMysql.uint64(id)));
+        List<T> out = new ArrayList<>();
+        for (int from = 0; from < values.size(); from += IN_CHUNK) {
+            List<Object> chunk = values.subList(from, Math.min(from + IN_CHUNK, values.size()));
+            out.addAll(withConnection(task, c -> db.findAllByKvIn(c, type, column, chunk)));
         }
         return out;
     }

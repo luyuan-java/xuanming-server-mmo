@@ -1,6 +1,7 @@
 package com.game.robot.scenario;
 
 import com.game.contract.MessageIdRegistry;
+import com.game.localization.ServerTextIds;
 import com.game.proto.GetActivityListRequest;
 import com.game.proto.GetActivityListResponse;
 import com.game.proto.GetBagRequest;
@@ -81,12 +82,12 @@ public final class FeaturesScenario {
             reasons.put(id, "");
         }
         for (int id : new int[] {1, 2, 6, 10, 11}) {
-            reasons.put(id, "任务所需玩法暂未开放");
+            reasons.put(id, ServerTextIds.encode(ServerTextIds.SERVER_MISSION_FEATURE_NOT_OPEN));
         }
-        reasons.put(3, "当前条件下暂不可接取");
-        reasons.put(5, "当前条件下暂不可接取");
+        reasons.put(3, ServerTextIds.encode(ServerTextIds.SERVER_MISSION_CANNOT_ACCEPT));
+        reasons.put(5, ServerTextIds.encode(ServerTextIds.SERVER_MISSION_CANNOT_ACCEPT));
         for (int id : new int[] {15, 16, 17}) {
-            reasons.put(id, "活动尚未排期，敬请期待");
+            reasons.put(id, ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_UNSCHEDULED));
         }
         return reasons;
     }
@@ -122,12 +123,14 @@ public final class FeaturesScenario {
                     .setCategory(1).setTarget(1).build();
             report.check(accepted.getErrorMessage().getId() == 0 && accepted.getStatePersistent() && twelve != null
                             && twelve.getStatus() == PlayerMissionStatus.PLAYER_MISSION_ACTIVE && !twelve.getCanAccept()
-                            && !twelve.getCanClaim() && twelve.getUnavailableReason().equals("完成任务目标后领取奖励")
+                            && !twelve.getCanClaim() && twelve.getUnavailableReason().equals(
+                                    ServerTextIds.encode(ServerTextIds.SERVER_MISSION_COMPLETE_TO_CLAIM))
                             && twelve.getObjectivesList().equals(List.of(objective)),
                     "194 接 12：进行中、目标 {0, 条件 1, 击杀, 0/1}", "tip=" + accepted.getErrorMessage().getId()
                             + " row=" + (twelve == null ? "null" : twelve.toString().replace('\n', ' ')), REF);
             PlayerMissionInfo four = find(accepted, 4);
-            report.check(four != null && !four.getCanAccept() && four.getUnavailableReason().equals("请先完成同类型任务"),
+            report.check(four != null && !four.getCanAccept() && four.getUnavailableReason().equals(
+                            ServerTextIds.encode(ServerTextIds.SERVER_MISSION_SAME_TYPE_ACTIVE)),
                     "接 12 后同类型的 4 显示「请先完成同类型任务」",
                     "row=" + (four == null ? "null" : four.getUnavailableReason()), REF);
             expectRejected(report, accept(c, 0, 12), 5004, "194 重复接 12");
@@ -186,7 +189,8 @@ public final class FeaturesScenario {
                 info.getStatus() == PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED && info.getStartsAtMs() == 0
                         && info.getEndsAtMs() == 0 && !info.getCanParticipate() && info.getRewardId() == 1
                         && info.getMissionId() == info.getActivityId()
-                        && info.getUnavailableReason().equals("活动尚未排期，敬请期待"));
+                        && info.getUnavailableReason().equals(
+                                ServerTextIds.encode(ServerTextIds.SERVER_ACTIVITY_UNSCHEDULED)));
         report.check(activities.getErrorMessage().getId() == 0 && ids.equals(List.of(15, 16, 17)) && unscheduled
                         && activities.getServerTimeMs() > 0,
                 "190 新号：15 / 16 / 17 都未排期、不带窗口、不可参与、带服务器时间",

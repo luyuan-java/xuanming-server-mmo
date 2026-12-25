@@ -1,5 +1,8 @@
 # 数据运维（批次 7.2）移植统一规格：流水 / 快照落库、GM 快照差异、回档、批量回收、scene 侧 GM 102–117
 
+> **2026-12-24 订正（归属还被持有时进游戏）**：正文里「夺权撞 Held、等不到回 2005、客户端稍后重试」的说法都已作废：login 现在先受理，由 gate 隔 1–2 s 重发接着等，
+> 至多 35 s，进去就是 79 晚到，等不到推 23 {3023}；2005 只剩「同一角色的另一次进游戏在途」与「没问到归属在谁手里预算就用完」。以 `docs/design/architecture.md` §4.1「等归属的进游戏」、§7 第 2 步为准。
+>
 > **基线**：mmorpg `26ceb70ca`（`D:\work\mmorpg` 稀疏克隆，与 `contract/SOURCE.properties` 的 `mmorpg.commit` 相同）。本稿用到的目录全部已检出、没有缺失：
 > `go/data_service/**`、`go/db/**`、`go/shared/kafkautil/**`、`cpp/libs/modules/{transaction_log,snapshot,audit,currency}/**`、`cpp/libs/services/scene/player/system/`、
 > `cpp/nodes/{scene,gate}/`、`cpp/tests/`、`proto/**`、`docs/design/**`、`.github/workflows/**`。
@@ -49,7 +52,7 @@
 | gm-snapshot-diff（`:216-226`） | `snapshot_logic.go`、`recall_logic.go` CreateEventSnapshot | **对真实玩家无效**（读的不是权威数据）；无鉴权 | 缺 | 手工快照、详情、结构化差异（7.2a）；整区维护前快照（7.2b） |
 | gm-rollback（`:228-238`） | `rollback_logic.go`、`guild_divergence.go`、`servicecontext.go` | **一律回 16**（栅栏没接线） | 缺；且 4.5 承诺「帮会闸接入前不得提供回档入口」（`guild-economy-spec.md:1155`） | 单人 / 多人 / 整区 / 全服回档，三道资产分歧检查（7.2b） |
 | gm-batch-recall（`:240-250`） | `recall_logic.go` BatchRecallItems | 只有 dry-run 能用；金币回收不了；无鉴权 | 缺 | dry-run（7.2a）、真正执行（7.2c） |
-| gm-rollback-rpcs（`inventory/modules.md:194-204`） | `player_rollback_handler.cpp`（12 条 `TODO(P1-B)` 桩） | 设计上不可达 | 已对齐（等价）：gate 拒、scene 无桩 | 回归测试钉住（7.2a）；欠款 / 追溯 / 精确回收的语义放到运维面（追溯 7.2a，其余 7.2c） |
+| gm-rollback-rpcs（`inventory/modules.md:194-204`） | `player_rollback_handler.cpp`（12 条 `TODO(P1-B)` 桩） | 设计上不可达 | 已对齐（等价）：gate 拒、scene 无桩 | 回归测试钉住（7.2a）；追溯放到运维面（7.2a）；欠款改走玩家收件箱（§6.3），精确回收不做（§6.4） |
 
 ### 0.2 结论（一页纸）
 
@@ -74,9 +77,9 @@
 
 | 子批 | 内容 | 前置 |
 |---|---|---|
-| **7.2a** 只读与无栅栏 | 流水查询扩展 + 3 条索引 + 物品追溯（104）；快照新列与新原因值；game-data 占 `SCENE_GUID` 租约；手工快照（96 / 103 / 105）；快照详情 / 列表扩展（97 / 115）；结构化差异（98 / 116）；回收 dry-run（108 的基线可用面）；快照保留期按原因分；兜底日志回灌工具；运维作业表（pbmysql）；102–117 回归测试 | 无，可先于 5.2 落地 |
+| **7.2a** 只读与无栅栏 | 流水查询扩展 + 3 条索引 + 物品追溯（104）；快照新列与新原因值；game-data 占 `SCENE_GUID` 租约；手工快照（96 / 103 / 105）；快照详情 / 列表扩展（97 / 115）；结构化差异（98 / 116）；回收 dry-run（108 的基线可用面）；快照保留期按原因分；兜底日志回灌（`POST /admin/audit/replay`）；运维作业表（pbmysql）；102–117 回归测试 | 无，可先于 5.2 落地 |
 | **7.2b** 栅栏与回档 | 作业框架（异步、单飞、心跳、清扫、幂等）；`AdminOwnership`（夺权 / 踢线 / 续约 / 位置墓碑 / 释放）；回档（99 / 100 / 101 / 112）；帮会检查（game-data 引入 Dubbo 消费端）；账本差集；整区维护前快照；`idx_player_zone` 迁移 | 5.2 落地（依赖 `selectOwnerForUpdate`、交出与夺权的互斥）；7.2a |
-| **7.2c** 离线编辑 | `PersistedStateEditor`；回收执行（`recall_source` 去重、落库完整性闸）；回档的回收逆转检查；欠款（102 / 106 / 107 / 109 / 113）；精确回收（110） | 7.2b |
+| **7.2c** 批量回收的执行（2026-12-25 写完，记录见 §13.5） | `com.game.data.recall`：试跑摘要冻结计划、落库完整性闸、逐人一个事务扣减、`recall_source` 去重；回档的回收逆转检查；甲级命令两人复核；摘孤儿角色。欠款（102 / 106 / 107 / 109 / 113）2026-10-15 改走玩家收件箱（§6.3），精确回收（110）不做（§6.4） | 7.2b |
 
 每个子批各自提交、推送、登记 PARITY（AGENTS.md §5）。
 
@@ -188,6 +191,9 @@ topic 保留 30 天；库内**没有**清理。设计稿曾打算「保留 N 天
 
 ### 2.1 现状（批次 2.3a / 2.3b 已完成，`architecture.md:185-222`）
 
+> 这一节是 7.2 动手之前的样子，各行不再逐条改。2026-12-25 起流水与快照先随存档在同一个事务里提交到发件箱、再由 game-data 转发到 Kafka，
+> 生产方、兜底日志与消费故障处理的现状以[审计发件箱](../design/player-audit-outbox.md)为准。
+
 | 项 | Java（已有） | 与基线的差异 |
 |---|---|---|
 | 流水格式 | `game.audit.TransactionLogRecord`（`txlog.proto(java):50-75`），时间**毫秒**；与基线同义的原因沿用数值，Java 独有的从 1001 起（`:14-41`）；多一个 `kind`（`:44-48`，币种 0 是金币，单看币种分不出货币 / 物品） | 不共享基线的 proto 与 topic |
@@ -245,6 +251,9 @@ topic 保留 30 天；库内**没有**清理。设计稿曾打算「保留 N 天
 - `tx_id=0` 的行（unverified / no_id / queue_full）回灌时必须发新号：工具以 CLI 形式运行（同 `PasswordAdmin` 的 PropertiesLauncher 写法），自己占一个 `SCENE_GUID` worker。
   **同一文件重复回灌会重复入库**，所以工具在表 `audit_replay_line`（主键 `file_sha256, line_no`，pbmysql）里登记每一行，已登记的跳过。
 - 快照的兜底行只有元数据（`AuditFallbackLog.java:18-26`），**不能回灌**，这是有意的。
+- **2026-12-25 修订**：CLI（`AuditFallbackReplay`）已删，改成运维接口 `POST /admin/audit/replay`（`AuditReplayAdminController`，核心仍是 `FallbackReplayer`），
+  由 `game-ops deploy audit-replay` 分批送日志。原因：写库要一次性的写者授权，只在 K8s 上登记过的 Pod 启动时发一份，命令行拿不到；服务自己有账号、有号源，
+  运维手里也不再需要库账号。容器日志一行一条 JSON，按这条日志自己的摘要认行（`line_no = 0`），导出的时间窗重叠也不会重复入库；文本日志仍按（内容摘要，行号）。
 
 ---
 
@@ -363,7 +372,7 @@ ALTER TABLE player_snapshot
 - **启动校验，不满足就拒绝启动**：流水保留期为 0，或者「快照保留期 ≠ 0 且流水保留期 ≥ 快照保留期」。理由：回档窗口内要能用流水解释差异（转移证据），
   回收窗口也受流水保留期限制。
 - 被保留期删掉的快照如果正被某个作业钉住（§4.4），该玩家结果记 `snapshot_gone`、不写。
-- **容量**：每次上线产生两份快照，每份 ≈ `player_state` 字节数 + 约 100 B 元数据；缺省永久保留时库会无限增长，生产必须显式设保留期（Q11）。
+- **容量**：每次上线产生两份快照，每份 ≈ `player_state` 字节数 + 约 100 B 元数据。上下线快照缺省留 14 天、流水缺省留 180 天（主仓 `player-data-capacity-and-slimming-audit.md` §7.4）。
 
 ---
 
@@ -396,11 +405,11 @@ ALTER TABLE player_snapshot
 
 不发明新协议：game-data 只是归属协议里的又一个写者（`architecture.md:649-667`）。
 
-2026-10-21 事务接缝补充：普通 `releaseOwnership` 要在同库事务里先持路由锁、再核原纪元和最终存盘，再释放。`AdminOwnership.release` 与 `releaseMany` 使用构造时提供的同源事务模板包裹该调用；不能依赖调用方恰好拿到 Spring 代理。带截止的 `claimOwnership` 和历史恢复仍由 `PlayerStore` 自己建立事务，不能套进释放模板。直接构造 `PlayerStore` 的 SQL 夹具也须按普通写接口合同显式包事务；不删除生产路由锁或把释放失败视作成功。
+2026-10-21 事务接缝补充：普通 `releaseOwnership` 要在同库事务里先持路由锁、再核原纪元和最终存盘，再释放。`AdminOwnership.release` 与 `releaseMany` 使用构造时提供的同源事务模板包裹该调用；不能依赖调用方恰好拿到 Spring 代理。带截止的 `claimOwnership` 仍由 `PlayerStore` 自己建立事务，不能套进释放模板。直接构造 `PlayerStore` 的 SQL 夹具也须按普通写接口合同显式包事务；不删除生产路由锁或把释放失败视作成功。
 
 | 步骤 | 做法 | 为什么成立 |
 |---|---|---|
-| 取得 | `PlayerStore.claimOwnership(p)`，在 game-data 自己的事务模板里调（夺权与读回 epoch 同一事务，不依赖 `@Transactional` 代理）；SQL 条件 `owner_released = 1 OR owner_lease_until < now`（5.2 工作区 `PlayerMapper.java:53-58`） | 夺权本身是原子判定，没有「先查在线、再动手」的 TOCTOU。在线、交出在途（5.2 持有 E+1）都夺不到，基线的冻结闸（`player_rollback_handler.cpp:57-67`）自动满足。**基线的战斗闸（`:68-80`）不由夺权覆盖**：本稿初版以「回合制战斗必在线、所以夺不到」为前提，批次 6.3 落地后不成立——Java 断线即写回并释放、战斗在 game-battle 继续，`ifOnline=reject` 也能夺到「战斗锁仍在」的离线玩家；`kick` 走的顶号通路不看是否在战斗，在线战斗中的玩家同样会被踢下线。裁决（2026-10-05，批次 6.3，已落地）：夺权成功之后另查战斗锁（`BattleLockGate`），锁在的玩家不写、明细 `in_battle`；读不到锁的同样不写（fail-closed），明细是单独的 `battle_lock_unknown`（§13.3） |
+| 取得 | `PlayerStore.claimOwnership(p)`，在 game-data 自己的事务模板里调（夺权与读回 epoch 同一事务，不依赖 `@Transactional` 代理）；SQL 条件 `owner_released = 1 OR owner_lease_until < now`（5.2 工作区 `PlayerMapper.java:53-58`） | 夺权本身是原子判定，没有「先查在线、再动手」的 TOCTOU。在线、交出在途（5.2 持有 E+1）都夺不到，基线的冻结闸（`player_rollback_handler.cpp:57-67`）自动满足。**基线的战斗闸（`:68-80`）不由夺权覆盖**：本稿初版以「回合制战斗必在线、所以夺不到」为前提，批次 6.3 落地后不成立——断线后（2026-11-27 起先保留 25 秒）写回并释放、战斗在 game-battle 继续，`ifOnline=reject` 也能夺到「战斗锁仍在」的离线玩家；`kick` 走的顶号通路不看是否在战斗，在线战斗中的玩家同样会被踢下线。裁决（2026-10-05，批次 6.3，已落地）：夺权成功之后另查战斗锁（`BattleLockGate`），锁在的玩家不写、明细 `in_battle`；读不到锁的同样不写（fail-closed），明细是单独的 `battle_lock_unknown`（§13.3） |
 | 在线玩家 | `ifOnline=reject`（缺省）：`Held` → 结果 `player_online`。`ifOnline=kick`：向 `game:owner-takeover` 发 `OwnerTakeover{p, E}`，持有 E 的 scene 带围栏写回、释放、推 23 `{2017}` 后断开（`SceneWorld.onTakeoverRequested`，5.2 工作区 `:1460`）；game-data 退避重试夺权（50 ms 起翻倍、封顶 800 ms，每次重发让出请求），`claim-wait`（缺省 35 s）内夺到就持有，否则记 `player_busy`。**分两轮**（`RollbackJob`）：第一轮对全部目标不踢地夺一次（离线的直接夺到），把在线的一起发让出请求；第二轮逐个带等待夺，**全轮共用一个截止时刻**（让出请求发出时起算一个 `claim-wait`），截止之后每人只再试一次（照样重发让出请求）。两轮循环里逐人之间查作业时限与取消标志（取消标志在库里，节流为至多每 1 s 读一次） | 走现成顶号通路，不新增 scene 接口、不改链路协议。35 s > 租约 30 s：覆盖 5.2 交出提交后、目标节点进场前 E+1 无人持有、让出请求落空的最坏情况（`scene-handoff-spec.md:956-957`）。超过仍夺不到，说明有活着的写者在续约。两轮 + 共用截止：scene 并行写回释放，总等待约为一次写回而不是人数 × 写回；持有者不响应让出时也不会变成「在线人数 × claim-wait」，第一轮已夺到的离线玩家不被长时间扣着（期间登录回 2005） |
 | 期间的登录 | login 撞上 Held → 发让出请求（game-data 不订阅这个频道）→ 3 s 后回 **2005**（`EnterGameHandler.java:275`、`:309-318`） | 唯一的客户端可见面（白名单账号同样） |
 | 持有 | 单线程 `data-ops-fence` 每 10 s 批量 `renewOwnerLeases`；续不上的玩家记 `fence_lost`，之后不再对他写，释放时也不写墓碑、不调释放（归属已不在我们手里） | 与 scene 续约同口径（`architecture.md:658-660`）；写入带围栏，迟到的一笔只会被拒 |
@@ -437,8 +446,9 @@ ALTER TABLE player_snapshot
 ```
 
 - `scope=players`：`players` 1–100 个、去重、不含 0；`snapshotId` 与 `targetTimeMs` **二选一**，`snapshotId` 只允许单个玩家，且快照必须属于该玩家（否则 404 `snapshot_not_found`）。
-- `scope=zones`：`zones` 非空与 `allZones=true` 二选一（后者取区服目录全部行、升序，目录为空 → 404 `zone_not_found`；执行时点名的区不在目录里同样 404）；只能按 `targetTimeMs`；
-  每个 zone 的 `zone_config.manual_status` 必须是 MAINTENANCE 或 CLOSED（`game-gateway-schema.sql:8`），否则 409 `zone_open`；`ifOnline` 强制为 kick
+- `scope=zones`：`zones` 非空与 `allZones=true` 二选一（后者取区服目录全部行加上已经合走的区、升序，目录为空 → 404 `zone_not_found`；执行时点名的区不在目录里同样 404）；只能按 `targetTimeMs`；
+  每个 zone 的 `zone_config.manual_status` 必须是 MAINTENANCE 或 CLOSED（`game-gateway-schema.sql:8`），否则 409 `zone_open`；合走的区连同它的最终区一起看（人在那边玩），
+  它自己那一行已从目录里删掉的只看最终区（2026-12-25，`com.game.data.ops.ZoneScope`，整区维护前快照的 `allZones` 同一份）；`ifOnline` 强制为 kick
   （Q7；显式传 `reject` 回 400）；玩家总数超过 `max-players-per-job` 回 422 `plan_too_large`（§4.9）。
 - `targetTimeMs` ≤ 现在 − `min-target-age`（缺省 5 min）：快照经 Kafka 落库有延迟。
 - **不给 `sections` = FULL；给了空列表 → 400**（防误回全量；与 D5、T-R2 同一口径）。非空时按 §4.5 的组合规则校验，不合法回 400（修 H4）。
@@ -465,7 +475,10 @@ ALTER TABLE player_snapshot
 **FULL**：
 - player 行的等级、`scene_config_id`、坐标取快照值。
 - `player_state` **整份换成快照内容**，包括新版本写下、本版本不认识的字段。快照之后新增的段被清掉（修 H5：整份替换，不是逐字段 SET）。
-- **例外**：`currency.blocked_types`（GM 封禁获取的币种）保留当前值。它是处罚状态，不是资产，回档不应解除处罚（D6）。
+- **例外**，三样保留当前值（D6）：
+  - `currency.blocked_types`、`item_gain_block`（GM 封禁获取的币种与物品）：处罚状态，不是资产，回档不解除处罚。
+  - `inbox_ledger`（玩家收件箱账本）：收件箱里已终结的条目不会再投，账本退回去只会让存档落后于收件箱，同一条被当成没处理过。
+    代价是快照之后收件箱发的东西随资产退掉、账本不退，不会自动补发；条数写在明细 `inboxDecidedAfterSnapshot`，要不要补由运维定。
 
 **SECTIONS**（以当前状态为底，只把选中的段换成快照里的，快照没有这段就清掉；当前状态里不认识的字段保留——但选了 `assets` 时见表后的 `unknown_sections` 规则）：
 
@@ -474,7 +487,7 @@ ALTER TABLE player_snapshot
 | `level` | player.level | 自由；属性点按新等级在进场时收敛（`PARITY.md:64`） |
 | `position` | player.scene_config_id + 坐标 | 自由（常用于卡位救援） |
 | `facing` / `attribute` / `vitals` | 对应段 | 自由 |
-| `assets` | **按描述符计算**：`PlayerState` 里除 facing / attribute / mission / vitals 以外的全部字段（`RollbackSection.ASSET_FIELDS`）。现在是 currency（不含 blocked_types，含 debts）+ bag + pets + asset_ledger + battle_ledger（= 9，批次 6.3 的战斗结算账本）；以后新加的段缺省归资产组，非资产的新段要显式排除并给自己的段名 | **不可拆分**：资产通道账本记录的是货币与物品的结局，必须与资产同记录、同一次写（`player_state.proto:32-34`）。只恢复货币、保留当前账本，已应用 seq 对应的扣款会消失；只恢复账本，帮会会重投、重复记账。所以不开放 `currency` / `bag` / `pets` 单独的段名，写了回 400 并提示用 `assets` |
+| `assets` | **按描述符计算**：`PlayerState` 里除 facing / attribute / mission / vitals 与从不回退的 `inbox_ledger` / `item_gain_block`（`RollbackSection.KEPT_FIELDS`）以外的全部字段（`RollbackSection.ASSET_FIELDS`），例如 currency（不含 blocked_types，含 debts）、bag、pets、asset_ledger、battle_ledger；以后新加的段缺省归资产组，非资产的新段要显式排除并给自己的段名 | **不可拆分**：资产通道账本记录的是货币与物品的结局，必须与资产同记录、同一次写（`player_state.proto:32-34`）。只恢复货币、保留当前账本，已应用 seq 对应的扣款会消失；只恢复账本，帮会会重投、重复记账。所以不开放 `currency` / `bag` / `pets` 单独的段名，写了回 400 并提示用 `assets` |
 | `mission` | mission 段 | **必须与 `assets` 同选**：单独恢复任务会让快照之后已领过的奖励（在资产里）可以再领一次，即复制资产；反过来「只回资产」最多让玩家少拿奖励，可补偿 |
 
 欠款随 `assets` 恢复：已抵扣额与余额是一体的，只回其一会对不上账。
@@ -506,16 +519,17 @@ ALTER TABLE player_snapshot
 - 立即可得，不用等沉降；对交易流（3 / 4）同样有效，4.8 交易写侧落地后自动覆盖（基线没有交易闸，H13）。
 - 它是帮会检查的**保守超集**：快照之后已应用、但帮会还没终结的指令其实是安全的（账本随资产回退后会被重投、相对快照恰好一次），也会被列出；带原因放行即可。
   反过来，帮会检查兜住 seq 已滑出窗口的部分与帮会侧的事实（对齐基线语义），所以两者都要过。
-- 不可证明的玩家同时意味着回档后该流的下一个 seq 可能超出 1024 位窗口，scene 会回 UNKNOWN、帮会侧转人工（`architecture.md:337`）。dry-run 应答的 `ledger` 视图给 `clean`、分歧行数 `rows` 与逐流的不可证明原因
-  `unprovable[{stream, reason}]`（原因文本里带水位差，例如「当前水位越过快照窗口上沿（差 N）」）；**结构化的逐流水位回退量字段没有做**，整区 dry-run 也不算账本差集
-  （§4.3）——留给 7.2c。执行时的 CHECK 事件与作业摘要给分歧行数、不可证明人数与样本（至多 20 条 `(player, stream, epoch, seq)`）。
+- 不可证明的玩家同时意味着回档后该流的下一个 seq 可能超出 256 位窗口，scene 会回 UNKNOWN、帮会侧转人工（`architecture.md:337`）。dry-run 应答的 `ledger` 视图给 `clean`、分歧行数 `rows` 与逐流的不可证明原因
+  `unprovable[{stream, reason}]`（原因文本里带水位差，例如「当前水位越过快照窗口上沿（差 N）」）；结构化的逐流水位回退量没有单独出字段（原因文本里已经有差值），整区 dry-run 也不算账本差集
+  （§4.3）。执行时的 CHECK 事件与作业摘要给分歧行数、不可证明人数与样本（至多 20 条 `(player, stream, epoch, seq)`）。
 
-**4.6.3 回收逆转检查**（Java 独有，D8；7.2c 起生效）：目标玩家在快照时刻之后有 TX_BATCH_RECALL(19) / TX_CLAWBACK(17) 扣减流水（`idx_txlog_from` + 原因过滤），
-说明回档会把已回收的资产还回去 → 缺省拒绝，记 `recall_reversal`；`acceptRecallReversal=true` 时放行，每一条写进 ACCEPTED 事件。
-**7.2b 已接线**（`RollbackJob`：逐人查快照 `time_ms` 之后原因 17 / 19、扣减方是他的流水），但这两个原因的写入方随 7.2c，所以 7.2c 之前恒为干净。
+**4.6.3 回收逆转检查**（Java 独有，D8）：回档会把快照之后收走的东西还回去、把挂上的欠款抹掉，而源流水已经用掉、不会再收第二次。所以逐人查 `recall_source`：
+从快照时刻前推 `clock-skew-margin`（缺省 300 s）起，有被批量回收用掉的源流水 → 缺省拒绝，结果码 `recall_reversal`；`acceptRecallReversal=true` 放行，
+每一条写进 ACCEPTED 事件并打一行 ERROR。CHECK 事件与作业摘要给总数 `recallReversalCount` 与至多 100 条 `recallReversal[{playerId, txId, recallJobId}]`（每人至多列 20 条）。
+2026-12-25 前查的是快照之后的 `TX_BATCH_RECALL` / `TX_CLAWBACK` 扣减流水，照不全：一件都没收到的人没有扣减流水，源流水却已经用掉，只挂了欠款的也一样。
 
 **三道检查内联在 `RollbackJob.run` 里，不抽 `AssetDivergenceChecker` 接口**（lead 2026-10-05 裁决，§13.1 第 11 条）：三道的输入、时机与裁决各不相同
-（账本差集立即、帮会要沉降与写后复查、回收逆转查流水），抽成同一个接口没有第二个使用方。4.8 交易托管落地时若需要新的检查，再按那时的形状决定。
+（账本差集立即、帮会要沉降与写后复查、回收逆转查 `recall_source`），抽成同一个接口没有第二个使用方。4.8 交易托管落地时若需要新的检查，再按那时的形状决定。
 
 **裁决**：帮会检查 `check_failed` → 作业 FAILED，放行无效；有帮会分歧 / 账本分歧 / 不可证明 → 缺省 REJECTED，`acceptDivergence=true`（reason 必填）放行；
 有回收逆转 → 缺省 REJECTED，`acceptRecallReversal=true` 放行。放行先提交 ACCEPTED 事件（写不进零写入，作业 FAILED `snapshot_db_error`），再逐行写 ERROR 日志，两者都在第一笔写之前。
@@ -608,7 +622,7 @@ COMMIT;
   dry-run 同样先数人再计划；作业体里计划之后再核一次（并发增长的兜底，超了作业 REJECTED `plan_too_large`）。
 - **dry-run**：不校验维护态，只列出各区当前状态与逐人选中的快照（§4.3）。
 - RESULT 一个事件。摘要的 `plan` 给总目标数、已计划数、按结局的未计划计数（`no_snapshot` / `created_after_target` 等）与快照所在区和归属区不同的玩家；`outcomes` 给逐结局计数。
-  **逐 zone 计数没有做**（基线逐 zone 写 RESULT 行，是它审计表的形状所致）——留给 7.2c。
+  **没有逐 zone 计数**（基线逐 zone 写 RESULT 行，是它审计表的形状所致）：逐人结局在 `ops_job_player`，要按区数就和 `player.zone_id` 连着查。
 
 ### 4.10 回档流水（D11）
 
@@ -657,71 +671,114 @@ COMMIT;
 
 ### 5.2 Java 匹配规则与查询
 
+> 2026-12-25 重写：执行面落地（`com.game.data.recall`），未编译、未跑测试。与旧稿不同的地方在 §13.5 列出。
+
 `POST /admin/recalls`：
 
 ```json
 { "players": ["..."], "kind": "currency|item", "currencyType": 0, "itemConfigId": 0,
   "sinceMs": 0, "untilMs": 0, "reasons": [9], "ifOnline": "reject|kick",
-  "shortfall": "report|debt", "reason": "...", "dryRun": true }
+  "shortfall": "report|debt", "reason": "...", "dryRun": true,
+  "planDigest": "试跑返回的摘要", "approval": { "approvalId": "...", "proposer": "...", "approver": "...", "approvedAtMs": 0 } }
 ```
 
-- **筛选**：`kind=currency` 时 `currencyType` 必填、**允许 0（金币）**；`kind=item` 时 `itemConfigId` 必填（≠ 0）；`reasons` 可选；时间窗必填、半开 `[since, until)`，
+- **筛选**：`kind=currency` 时 `currencyType` 必填、**允许 0（金币）**；`kind=item` 时 `itemConfigId` 必填（≠ 0、配表里有）；`reasons` 可选；时间窗必填、半开 `[since, until)`，
   `sinceMs` 不得早于「现在 − 流水保留期」（已清掉的流水会让集合不完整）。`players` 为空（全服）时窗口不超过 `max-window`（缺省 7 天）。`players` 至多 1000 个、去重。
 - **只匹配获得行**：`to_player <> 0`，物品行，或货币行且 `currency_delta > 0`。基线把扣减行也选进来、数量记 0（H12）；Java 扣减行不算候选（D14）。
-- **去重**：同一 `tx_id` 只计一次（指定玩家的逐人查询结果按 tx_id 合并）。
+- **去重**：同一 `tx_id` 只计一次。流水随存档同事务提交（[审计发件箱](../design/player-audit-outbox.md)），库里有这一行就等于这笔获得真的发生过，
+  不需要像 Go 那样再拿玩家数据去证实。**例外**：由兜底日志回灌进来的行（`audit_replay_line.outcome='inserted'`）当时没有随存档提交，证实不了，
+  不自动收，单列在 `needsReview` 里给人看。
 - **排除已回收的**：`recall_source` 里已有的 tx_id 不再计入（§5.6）。
-- **查询形状**：指定玩家时逐人走 `idx_txlog_to (to_player, time_ms)`；全服时走新索引
-  `idx_txlog_item (kind, item_config_id, time_ms)` / `idx_txlog_currency (kind, currency_type, time_ms)`；`reason` 在已缩小的范围内过滤，不建索引。
+- **排除被回档撤销的**：快照之后、回档写回之前的获得已经不在存档里，流水却还在，照着收就是扣两次。匹配时按 `ops_job_player` 里连资产一起还原过的回档逐行判：
+  从现在往回走，遇到一次回档就跳到它所用快照的时刻，被跳过的那段获得都不收；写回时刻落在被跳过那段里的回档自己也作废（用 PRE_ROLLBACK 快照撤销一次回档就是这样），
+  那时的获得照收。预览里标 `undoneByRollback`。回档还原出来的数量（`TX_ROLLBACK_RESTORE`）不是新获得，不进候选：当初的获得行还在，两行都收会多扣。
+- **查询形状**：指定玩家时逐人走 `idx_txlog_to (to_player, shard, time_ms)`；全服时走
+  `idx_txlog_item (kind, item_config_id, shard, time_ms)` / `idx_txlog_currency (kind, currency_type, shard, time_ms)`
+  （2026-12-25 起按时间排的索引在时间前都有分桶号，查询按 16 个桶各取一段再归并）；`reason` 在已缩小的范围内过滤，不建索引。
   排序 `(time_ms, tx_id)` 升序，游标扫描。
-- **已知限制**：入包流水每个配置一条、`item_uuid` 记「写到的第一个实例」（可能是并入的既有堆），所以**按实例回收不精确**，回收按「配置 + 数量」做。
+- **物品流水的实例号**：不可叠加的每件一条流水、各记自己的 uuid（2026-12-25 前一批多件只记第一件）；可叠加的一个配置一条，`item_uuid` 是写到的第一堆。
+  所以不可叠加的按实例收，可叠加的按「配置 + 数量」收。
 
 ### 5.3 完整性：截断与落库完整性
 
 - **截断**：游标扫到 `max-rows + 1`（缺省 10000）就判截断 → 422 `result_truncated`，零变更，作业事件照写（dry-run 也写，同基线 `:137-160`）。不做热表 `COUNT(*)`。
-- **落库完整性闸**（Java 独有，D14；7.2c）：流水在生产端是尽力而为的（未确认的进兜底日志、不重发），「库里没有」不等于「没发生」。执行前用 kafka-clients 的 Admin API
-  对流水 topic 每个分区比较「消费组 `game-data-transaction-log` 已提交位点」与「`listOffsets(OffsetSpec.forTimestamp(untilMs + ingest-slack))` 给出的位点」
-  （没有该时刻之后的记录就比 end offset）；全部 ≥ 才算完整，否则 409 `ingest_lagging`。dry-run 只报告 `ingestComplete`。
-  - Kafka 记录时间戳是生产者发送时刻，必然 ≥ 资产变动的 `time_ms`，所以要加 `ingest-slack`（缺省 60 s）并要求 `now ≥ untilMs + ingest-slack`。
-  - 查的是**整个消费组**；现有 `game_data_consumer_lag` 只反映本实例分到的分区，多实例时不完整。
-  - 兜底日志里没回灌的行仍不在库里，应答照实声明（`fallbackCaveat`）。
+- **落库完整性闸**（`IngestCompleteness`，Java 独有，D14）：窗口里的流水都进了 `transaction_log` 才能照着收，还在路上的会漏。三段依次核对，任何一段不过就是
+  409 `ingest_lagging`，`ingestReason` 说是哪一段；读不到按不完整算。dry-run 只报告、不拦。
 
-### 5.4 dry-run（7.2a，同步）
+  | 段 | 判据 | 不过时的 `ingestReason` |
+  |---|---|---|
+  | 随存档提交 | 现在 ≥ `untilMs + ingest-slack`（缺省 6 分钟，要长于场景 5 分钟的存盘周期） | `window_open` |
+  | 出了发件箱 | 64 片里都没有那一刻之前的流水行（Kafka 确认之后才删行） | `outbox_pending` |
+  | 落了库 | 先记下各分区此刻的末端，再等消费组的已提交位点都到那里（整个消费组，不是本实例） | `consumer_lagging` / `consumer_unreadable` |
 
-逐行返回玩家、tx_id、uuid、配置号或币种、数量、原因；按玩家汇总应回收量，并按现档估算可回收量与缺口；带 `truncated`、`ingestComplete`。只读，不需要 `ops.enabled`。
+- **照不到的**：存盘拖得比 slack 还久的流水会晚到，之后对同一窗口再收一次就能补上（收过的按 tx_id 去重）；进了死信的流水不在库里，靠死信告警发现。
+- `game.audit.enabled=false` 时转发停着，这道闸一直关着：不能在流水不完整时回收。
 
-### 5.5 执行（7.2c，作业）
+### 5.4 试跑（`dryRun=true`，同步）
 
-同一道栅栏（§4.2）。每个玩家一个事务：
+逐行返回玩家、tx_id、uuid、配置号或币种、数量、原因，并标出 `alreadyRecalled`（收过的）、`undoneByRollback`（被回档撤销的）、`needsReview`（要人核对的），这三种都不收；
+按玩家汇总应回收量，并用**与执行同一份扣减规则**按已落盘的存档算可收量与缺口；带 `truncated`、`ingestComplete` 与 **`planDigest`**。只读，不需要写开关，也不需要批准记录。
 
-1. `selectOwnerForUpdate` 确认 (E', 未释放)。
-2. 安全快照 `PRE_GM_EDIT`（1002）。
-3. `PersistedStateEditor` 扣减（只删不增）：
-   - 货币：扣 `min(余额, 应收)`。
-   - 物品：按配置号扣应收总量；先扣流水里记的 uuid，再按背包 **3 临时格 → 0 人物背包 → 1 仓库 → 2 装备栏**（`player_state.proto:23`）、同包内按入包序号新到旧扣同配置的其它实例（Q10）。
-     只减 `stack_size` 或**删除实例**，从不写出 `stack_size = 0`（scene 加载时会丢弃并 WARN，`PlayerBags.java:109-113`）、不移动格子。
-4. `saveStateAndRelease(E')`：回收不需要写后复查，写完即释放（缩短锁人时间）；提交前先写位置墓碑。
-5. 写 TX_BATCH_RECALL(19) 流水：扣减方 `from_player`，前后余额自洽，`correlation_id = job_id`，`extra` 只放源条数（明细在 `recall_source`，`extra` 有 1024 字符上限）。
-6. 每条源流水插一行 `recall_source`（主键源 tx_id），`recovered_qty` 按源流水先后分摊。
-7. 明细 `PLANNED → RECALLED`。
+`planDigest` 覆盖筛选条件、每一条要收的行（玩家、tx_id、uuid、数量）和每一条待核实的行。执行时重新匹配一遍再比，差一行就不动手：
+看过的是哪份计划，执行的就是哪份。
 
-在线玩家（`ifOnline=reject`）结果 `player_online`、不执行；应答计数照实给出，绝不虚报（对应基线修掉的「对运营说谎」）。回收只删不还，不需要帮会检查。
+### 5.5 执行（作业）
 
-### 5.6 去重与回收逆转
+**受理**（请求线程，次序固定）：
 
-- `recall_source` 以源 `tx_id` 为主键、与改档同事务插入：同一条源流水至多被回收一次（I6），跨作业、跨操作员都成立。用新幂等键重提，已回收的行记 `already_recalled`，零变更。
-- 回档的回收逆转检查见 §4.6.3。
+1. 批准记录（§7.6）→ 403 `approval_rejected`；
+2. 写开关 → 503 `ops_disabled`；原因、`Idempotency-Key`、`planDigest` 必填 → 400；
+3. 同键同请求的重放 → 原样回上次的作业号；
+4. 落库完整性闸 → 409 `ingest_lagging`。**先等落齐再匹配**：反过来的话，匹配之后才入库的那几行不在计划里，也没有人会知道；
+5. 重新匹配，摘要不同 → 409 `plan_digest_mismatch`；
+6. 没有可收的 → 422 `empty_recall_plan`（`errorCode` 37，同 C++/Go：空计划不当成功）；人数超过 `max-players-per-job` → 422 `plan_too_large`；
+7. 占单飞槽、冻结计划、写 STARTED。**和回档共用一个槽，两者不会同时跑**（409 `ops_busy`）。
 
-### 5.7 缺口
+**逐人执行**（`RecallJob`，每批 50 人）：夺归属（在线的按 `ifOnline`：`reject` 记 `player_online`，`kick` 请下线再夺，全批共用一个 `claim-wait`）→ 查战斗锁 →
+逐人一个事务 → 释放。一批占住归属的人在这一批做完之前登不进来，所以批不能大。
 
-- `shortfall=report`（缺省）：只记录在明细与应答里。
-- `shortfall=debt`：给货币缺口挂补缴欠款（`currency.debts`，规则同 §6.3 Attach）；scene 已会用之后的收入抵扣（`architecture.md:357-358`）。这会唤醒两版都休眠的补缴机制（Q2）。
-  物品缺口不挂欠款，如实报告。
+一个玩家的事务（`RecallWriter`），全部成立才提交：
+
+1. `selectOwnerForUpdate` 确认归属还是我们的、未释放；
+2. 复核这几条源流水还没被用掉（`recall_source`）、也没被回档撤销；计划定下之后变了就记 `plan_changed`，这个人不动；
+3. 按 §5.7 的规则从现档算出扣减；
+4. 插 `PRE_GM_EDIT` 安全快照（内容 = 被改之前的存档）；
+5. `saveStateHeld` 带围栏覆盖写；
+6. 写 `TX_BATCH_RECALL`(19) 流水：每个动到的币种、每个动到的实例一行，扣减方 = 玩家，关联号 = 作业号；
+7. 每条源流水插一行 `recall_source`；
+8. 明细 PLANNED → 结局。
+
+某个人夺不到、在战斗、存档读不懂，记下原因、跳过他，其余照常；**没处理的人源流水没有用掉，下次还能收**。连续 3 人写失败就停（多半是库出了故障）。
+取消、超时与停服在两名玩家之间生效，已经收完的不撤销。最终统计从明细表读回，不用内存里的计数：提交确认丢失的那笔以库里的结局为准。
+作业结果不虚报：全部处理完且没有缺口才是 SUCCEEDED；处理了一部分、或处理了但没收够是 PARTIAL + `recall_incomplete`（对应 C++/Go 的 36；提前停下的，结果码是停下的原因）；
+一个都没处理时，写库失败或超时是 FAILED，被取消是 CANCELLED，其余是 REJECTED + 第一个没处理的人的原因。
+
+回收只删不还，不需要帮会检查。
+
+### 5.6 去重、与回档互斥
+
+- `recall_source` 以源 `tx_id` 为主键、与改档同事务插入：同一条源流水至多被用掉一次（I6），跨作业、跨操作员都成立。**处理过的玩家即使一件都没收到，他的源流水也算用掉**
+  （同 Go）：差额已经如实报告或挂成欠款，再收一次会变成重复追讨。
+- 同一时刻只有一个作业（单飞槽），所以回收与回档不会并发改同一个人。
+- 先回收后回档：回档会把收走的东西还回去，而源流水已经用掉、不会再收第二次。回档前的「回收逆转」检查读 `recall_source`（快照时刻前推 5 分钟起），有就默认拒绝，见 §4.6.3。
+- 先回档后回收：被回档撤销的获得不再收（§5.2），操作员不用自己避开回档覆盖的时间段。
+
+### 5.7 扣减次序与缺口
+
+- **货币**：扣 `min(余额, 应收)`。
+- **可叠加物品**：按 **0 行囊 → 1 仓库 → 3 临时格 → 2 装备栏**，同一个包里先收绑定的、再按格子号，收到够为止（同 C++ `RecallBagOrder`、`ItemStore::DrainStacks`）。
+- **不可叠加物品**：只收流水点名的那件，不在了就是缺口，不拿别的顶替。
+- **动不了的两种情形，这个人这一次一点不动**：差额可能在本版本读不懂的数据里（`version_skew`，等版本追平）；差额可能在战斗预留的道具里（`in_battle`，等那一局结算）。
+- **缺口**：`shortfall=report`（缺省）只记录在明细与应答里；`shortfall=debt` 给货币缺口挂补缴欠款（`currency.debts`），以后这种币的收入先还它。
+  已有欠款就并进去，过期的旧欠款先作废，回收挂的不过期。物品缺口不挂欠款，如实报告。
 
 ---
 
 ## 6 scene 侧 GM 指令 102–117
 
 ### 6.1 号表 96–117 → Java 对应
+
+> 现在的 mmorpg 已经删掉 `player_rollback.proto` 与 scene 那 12 条桩，102–117 的号留作墓碑（契约 `message_id.txt` 里是 `reserved:SceneRollbackClientPlayer…`）。下表按当时的基线列。
 
 全部「客户端不可发」：所在服务都没标 `OptionIsClientProtocolService`。
 
@@ -731,18 +788,18 @@ COMMIT;
 | 97（:98） | DataService.ListPlayerSnapshots（`:36`） | 同上 | `GET /admin/player-snapshots`（扩展） | 7.2a |
 | 98（:99） | DataService.GetPlayerSnapshotDiff（`:37`） | 同上 | `GET /admin/players/{id}/snapshot-diff` | 7.2a |
 | 99 / 100 / 101（:100–:102） | DataService.RollbackPlayer / Zone / All（`:38-40`） | 要令牌；恒回 16 | `POST /admin/rollbacks`（players / zones / allZones） | 7.2b |
-| 102（:103） | SceneRollbackClientPlayer.GmAttachDebt（`player_rollback.proto:211`） | scene 空桩 | `POST /admin/players/{id}/debts/{type}/attach` | 7.2c |
+| 102（:103） | SceneRollbackClientPlayer.GmAttachDebt（`player_rollback.proto:211`） | scene 空桩 | 玩家收件箱（§6.3，入箱未开）；批量回收的缺口可以挂欠款（§5.7） | — |
 | 103（:104） | …GmCreateSnapshot（`:218`） | 空桩 | 同 96 | 7.2a |
 | 104（:105） | …GmTraceItem（`:229`） | 空桩 | `GET /admin/items/{uuid}/trace` | 7.2a |
 | 105（:106） | DataService.CreateEventSnapshot（`data_service.proto:45`） | 无鉴权、**无调用方** | 并入 96（事件写 `note`，D20） | 7.2a |
-| 106（:107） | …GmWaiveDebt（`:212`） | 空桩 | `DELETE /admin/players/{id}/debts/{type}` | 7.2c |
-| 107（:108） | …GmQueryDebt（`:215`） | 空桩 | `GET /admin/players/{id}/debts` | 7.2c |
-| 108（:109） | DataService.BatchRecallItems（`data_service.proto:43`） | 只有 dry-run 可用 | `POST /admin/recalls` | 7.2a / 7.2c |
-| 109（:110） | …GmFreezeDebt（`:214`） | 空桩 | `PUT /admin/players/{id}/debts/{type}/frozen` | 7.2c |
-| 110（:111） | …GmClawbackItem（`:230`） | 空桩 | `POST /admin/items/{uuid}/clawback` | 7.2c |
+| 106（:107） | …GmWaiveDebt（`:212`） | 空桩 | 同 102，随收件箱一起定（§6.3） | — |
+| 107（:108） | …GmQueryDebt（`:215`） | 空桩 | 没有单独的接口：快照详情的 `currency.debts`，或差异接口的 `debts` | 7.2a |
+| 108（:109） | DataService.BatchRecallItems（`data_service.proto:43`） | 只有 dry-run 可用 | `POST /admin/recalls`（§5） | 7.2a / 7.2c |
+| 109（:110） | …GmFreezeDebt（`:214`） | 空桩 | 同 102，随收件箱一起定（§6.3） | — |
+| 110（:111） | …GmClawbackItem（`:230`） | 空桩 | 不做（§6.4） | — |
 | 111（:112） | LoginAdmin.RemovePlayersFromAccounts | 只服务于已删除的孤儿清理（`rollback_logic.go:1034-1035`），无调用方 | 不移植 | — |
 | 112（:113） | …GmExecuteRollback（`:223`） | 空桩 | `POST /admin/rollbacks`（带 `sections`；逐 uuid 补偿式见 Q14） | 7.2b |
-| 113（:114） | …GmAdjustDebt（`:213`） | 空桩 | `POST /admin/players/{id}/debts/{type}/adjust` | 7.2c |
+| 113（:114） | …GmAdjustDebt（`:213`） | 空桩 | 同 102，随收件箱一起定（§6.3） | — |
 | 114（:115） | DataService.QueryTransactionLog（`data_service.proto:44`） | 无鉴权 | `GET /admin/transaction-log`（扩展，§6.5） | 7.2a |
 | 115（:116） | …GmListSnapshots（`:219`） | 空桩 | 同 97 | 7.2a |
 | 116（:117） | …GmPreviewRollback（`:222`） | 空桩 | 差异接口，或回档 `dryRun=true` | 7.2a / 7.2b |
@@ -769,11 +826,14 @@ COMMIT;
 - **7.2 只补回归测试**（§12.1 T-G1、T-S1）：`SceneRollbackClientPlayer` / `DataService` / `LoginAdmin` 的每个方法都不可路由；伪造的 `ClientForward` 带 112 被丢弃；
   在 scene 注册 112 启动即抛。以后若有人在 mmorpg 给这些服务加客户端协议标记，变化会在两版同步时被看见。
 
-### 6.3 欠款 102 / 106 / 107 / 109 / 113（7.2c）
+### 6.3 欠款 102 / 106 / 107 / 109 / 113（改走玩家收件箱）
 
-- **路径**：`GET /admin/players/{id}/debts`（读已落盘，不夺权）；`POST …/debts/{type}/attach`、`POST …/adjust`、`PUT …/frozen`、`DELETE …/debts/{type}`（作业，离线编辑，
-  可 `ifOnline=kick`）。写入走 §4.8 同形事务：安全快照 `PRE_GM_EDIT`、`saveStateAndRelease`；**不写流水**（余额没变）。
-- **规则逐条照搬 C++ 原语**（`currency_system.h:72-97`；纯规则类放 game-player-store `com.game.player.store.edit.DebtRules`，scene 的 `Wallet` 只做抵扣，不重复实现）：
+> **2026-10-15 改定（mmorpg `docs/design/player-inbox-service.md` D13，两版同口径）：挂欠款走玩家收件箱，不走离线编辑。** 不夺归属、不踢在线玩家：
+> 运维经 `game-inbox` 的 `POST /admin/inbox/players/{id}/sanctions` 入箱 `GM_ATTACH_CURRENCY_DEBT`，scene 拉到后在逻辑线程上执行、随存档一起提交，重投按账本判重。
+> 类型、载荷校验已在；**入箱现在两版都不开**：`game.inbox.enqueue-types` 列进它就拒绝启动，因为合并旧欠款的语义（后一单会覆盖前一单的到期时间与原因）与撤销路径都还没定。
+> 初稿的「离线编辑」路径与作业形态作废，已从本节删掉，只留规则表当将来写执行器时的依据。现在会挂新欠款的只有批量回收（§5.7，`RecallDeduction`，按 Attach 一行的规则）。
+
+- **规则逐条照搬 C++ 原语**（`currency_system.h:72-97`；scene 的 `Wallet` 只做抵扣）：
 
   | 原语 | 出处 | 规则 |
   |---|---|---|
@@ -786,13 +846,13 @@ COMMIT;
   （`player_rollback.proto:20`），`AttachDebt` 参数却是 int64，≥ 2^63 会变负数被拒——H11，D21）；到期时刻用 Unix 秒（`player_state.proto:145`）；
   operator 取请求头，reason 必填。欠款不下发给客户端（`PARITY.md:84` ③），只体现为「之后的收入被抵扣」。
 
-### 6.4 物品追溯 104（7.2a）与精确回收 110（7.2c）
+### 6.4 物品追溯 104（7.2a）；精确回收 110 不做
 
-- **追溯** `GET /admin/items/{uuid}/trace`：按 `(item_uuid, time_ms)` 升序列出所有跳（`idx_txlog_uuid`），语义同基线 `QueryByItemUUID`（`transaction_log_store.go:217-246`）。
+- **追溯** `GET /admin/items/{uuid}/trace`：按时间升序列出所有跳（`idx_txlog_uuid`），语义同基线 `QueryByItemUUID`（`transaction_log_store.go:217-246`）。
   末跳给提示 `hint`：`HELD_BY`（末跳是获得）/ `DESTROYED` / `MERGED`（整理时合并掉的空实例记 TX_ITEM_DESTROY、数量 0，`txlog.proto(java):23`）。
-  **只是提示**：Java 没有全局物品索引，不做全表扫找当前持有者（D17）；入包流水只记第一个实例 uuid（`AssetAudit.java:84`），追溯是尽力而为。
-- **精确回收** `POST /admin/items/{uuid}/clawback {player, reason, ifOnline}`：必须显式给出持有者 `player`，不依据追溯结果推断；离线编辑，在四个背包里找到该实例整个移除，
-  记 TX_CLAWBACK(17)（扣减方）；找不到回 404 `item_not_held`（可能已被合并，提示改用按配置回收）。`refundBuyer` 不支持（Java 还没有交易写侧，4.8）。
+  **只是提示**：Java 没有全局物品索引，不做全表扫找当前持有者（D17）；可叠加的物品一个配置一条流水、只记写到的第一堆，追溯是尽力而为（不可叠加的 2026-12-25 起每件一条）。
+- **精确回收不做**（初稿设想过 `POST /admin/items/{uuid}/clawback`）：C++/Go 已经没有 `GmClawbackItem` 这个方法，也没有任何代码写 `TX_CLAWBACK`(17)；
+  不可叠加的物品走批量回收时本来就只收流水点名的那一件（§5.7），给一名玩家、一个配置号和一段窄的时间窗就能对准它。
 
 ### 6.5 流水查询扩展（114 / 117）
 
@@ -826,20 +886,22 @@ COMMIT;
 - `com.game.data.ops`（类名按 7.2b 的实际实现；初稿列的 `OpsJobSweeper` / `IdempotencyKeys` 没有单列成类）：`OpsJobStore`（pbmysql）、`OpsJobService`
   （受理、幂等重放 `replay`、查询、取消）、`OpsJobRunner`（`data-ops` 执行、心跳 `beat`、清扫 `sweep`、RESULT；嵌套 `JobBody` / `JobResult` / `JobAbortedException`）、
   `JobContext`（事件、检查点、可中断等待、时限、取消标志）、`OpsRequests`（幂等键、reason、无符号号码、请求指纹）、`OpsException`、`OpsTables`、
-  `OpsIds`（`SCENE_GUID` 租约 + 雪花）。
+  `OpsIds`（`SCENE_GUID` 租约 + 雪花）；`OrphanPlayerDetacher`（摘孤儿角色，§7.6）。
 - `com.game.data.ops.fence`：`AdminOwnership`（夺权 / 让出 / 续约 / 墓碑 / 释放），只调 `PlayerStore`、位置墓碑与让出发布器两个函数式接缝；
   `RedisTakeoverRequests`（让出请求发布方）；`StrictClock`（严格递增毫秒，§7.5）。
 - `com.game.data.rollback`（初稿列的 `RollbackExecutor` 实际拆成 `RollbackJob` + `RollbackWriter`）：`RollbackRequest`（§4.3 校验与规范化）、`RollbackSection`（段名规则）、
   `RollbackService`（受理与 dry-run）、`RollbackPlanner`（选源与分类）、`RollbackJob`（§4.7 作业体，三道资产分歧检查内联在这里）、`RestoreBuilder`（§4.5 恢复内容，纯函数）、
   `RollbackWriter`（§4.8 单人写事务）、`GuildDivergenceGate`（帮会检查，接缝是其嵌套接口 `Client`）、`DubboGuildInternalClient`。**没有 `AssetDivergenceChecker` 接口**
   （lead 2026-10-05 裁决不建，§4.6.3、§4.12）。
-- `com.game.data.recall`：`RecallPlanner`、`RecallExecutor`、`IngestCompleteness`。
-- `com.game.data.admin`：新控制器 `RollbackAdminController`、`RecallAdminController`、`OpsJobAdminController`、`PlayerOpsAdminController`（差异 / 欠款）、`ItemAdminController`。
-- `com.game.data.tools.AuditFallbackReplay`：兜底日志回灌 CLI（§2.4）。
+- `com.game.data.recall`：`RecallService`（受理与试跑）、`RecallPlanner`（匹配、冻结计划、试跑应答）、`IngestCompleteness`（落库完整性闸）、`RecallJob`（作业体）、
+  `RecallWriter`（单人写事务）、`RecallDeduction`（扣减与挂欠款的规则，纯函数，试跑与执行同一份）。
+- `com.game.data.relay`：`AuditOutboxRelay`、`KafkaAuditPublisher`（审计发件箱转发到 Kafka，见[审计发件箱](../design/player-audit-outbox.md)）。
+- `com.game.data.admin`：新控制器 `RollbackAdminController`、`RecallAdminController`、`OpsJobAdminController`、`PlayerOpsAdminController`（差异 / 摘孤儿角色）、`ItemAdminController`；甲级命令的两人复核在 `DualControl`（§7.6）。
+- `com.game.data.admin.AuditReplayAdminController` 与 `com.game.data.tools.FallbackReplayer`：兜底日志回灌（§2.4；2026-12-25 前是 CLI `AuditFallbackReplay`）。
 
 **game-player-store**：
-- `com.game.player.store.edit.PersistedStateEditor`（只删不增：扣货币、删实例 / 减堆叠）与 `DebtRules`（7.2c）。`LedgerDiff` **没有**放进这里的 `asset` 包，
-  仍在 game-data 的 `com.game.data.snapshot`（7.2a 起；只复用本模块的 `AssetLedgerRules` / `PersistedAssetLedger`）。
+- 初稿设想的离线改档类（`edit.PersistedStateEditor`、`DebtRules`）没有建：只有批量回收会离线改档，规则在 game-data 的 `RecallDeduction`。`LedgerDiff` 也**没有**放进这里的
+  `asset` 包，仍在 game-data 的 `com.game.data.snapshot`（7.2a 起；只复用本模块的 `AssetLedgerRules` / `PersistedAssetLedger`）。
 - **不新增写 SQL**：夺权、带围栏写、释放、续约、加锁读全用现成方法（`selectOwnerForUpdate` 随 5.2）。只读的「player 行 + player_state 原字节 + updated_at」读取放在 game-data
   自己的 `PersistedPlayerMapper`（`find` / `findBrief` / `listInZone` / `countInZones`），不动 game-player-store 的 Mapper。7.2b 对本模块只改了建表脚本（`idx_player_zone`）。
 
@@ -871,12 +933,12 @@ tech-stack 已登记的选型（Dubbo 41.6K、protobuf；`tech-stack.md:13`、`:
 | `game.data.rollback.guild.check-budget` | 120 s，≤ 1 h | 同基线 `config.go:110`、`:129` |
 | `game.data.rollback.guild.call-timeout` | 10 s | 单次 Dubbo 调用的上限（再受剩余预算约束） |
 | `game.data.recall.max-rows` | 10000 | 同基线 `recall_logic.go:48` |
-| `game.data.recall.ingest-slack` | 60 s | §5.3 |
+| `game.data.recall.ingest-slack` | 6 min | 窗口结束后至少再过多久才能执行；要长于 scene 的存盘周期（`game.scene.save-interval`，缺省 300 s）。环境变量 `GAME_DATA_RECALL_INGEST_SLACK`，本机切片 5 s。§5.3 |
 | `game.data.retention.gm-snapshot` | 0 | GM / 安全快照保留期（§3.7） |
 | `game.dubbo.guild-url` | `tri://127.0.0.1:20886`（环境变量 `GAME_DUBBO_GUILD_URL`） | 帮会检查直连的 game-guild。为空 = 没有装配 = 帮会检查一律 `check_failed`（回档执行不了）；只支持直连，nacos 发现未接。game-data 只有一份 `application.yaml`，没有 nacos profile |
 
 环境变量（`application.yaml`）：`GAME_DATA_OPS_ENABLED`、`GAME_DATA_OPS_CLAIM_WAIT`、`GAME_DATA_OPS_MIN_TARGET_AGE`、`GAME_DATA_ROLLBACK_SETTLE`、`GAME_DATA_ROLLBACK_RECHECK_DELAY`、
-`GAME_DUBBO_GUILD_URL`、`GAME_DATA_GM_SNAPSHOT_RETENTION`；其余键没有对应的环境变量，用 Spring 的常规方式覆盖。
+`GAME_DUBBO_GUILD_URL`、`GAME_DATA_GM_SNAPSHOT_RETENTION`、`GAME_DATA_RECALL_INGEST_SLACK`；其余键没有对应的环境变量，用 Spring 的常规方式覆盖。
 
 ### 7.3 表与迁移
 
@@ -904,16 +966,16 @@ ALTER TABLE player_snapshot
 
 | 表 | 主键 / 唯一键 | 主要列 | 何时写 |
 |---|---|---|---|
-| `ops_job` | `job_id`；唯一 `idem_key` | `kind`（SNAPSHOT / ZONE_SNAPSHOT / ROLLBACK / RECALL / DEBT / CLAWBACK）、`status`、`request_json`、`request_hash`、`operator`、`reason`、`result_code`、`players_planned / affected / failed`、`divergence_rows`、`unprovable_players`、`accepted_divergence`、`accepted_recall_reversal`、`runner`、`created_ms / started_ms / finished_ms`、`summary_json`、`cancel_requested`（7.2b 加，字段号 22，pbmysql 启动补列，db-migrations M9） | 受理时插入；之后一律**按列、带状态条件**更新（`QUEUED → RUNNING`、写结局列、置取消标志），不整行覆盖（§7.4） |
+| `ops_job` | `job_id`；唯一 `idem_key` | `kind`（SNAPSHOT / ZONE_SNAPSHOT / ROLLBACK / RECALL）、`status`、`request_json`、`request_hash`、`operator`、`reason`、`result_code`、`players_planned / affected / failed`、`divergence_rows`、`unprovable_players`、`accepted_divergence`、`accepted_recall_reversal`、`runner`、`created_ms / started_ms / finished_ms`、`summary_json`、`cancel_requested`（7.2b 加，字段号 22，pbmysql 启动补列，db-migrations M9） | 受理时插入；之后一律**按列、带状态条件**更新（`QUEUED → RUNNING`、写结局列、置取消标志），不整行覆盖（§7.4） |
 | `ops_active` | `slot`（恒 1） | `job_id`、`runner`、`heartbeat_ms` | 受理时插入（重键 = 有作业在跑 → 409 `ops_busy`）；终态时删除 |
-| `ops_job_player` | (`job_id`, `player_id`) | `planned_snapshot_id`、`planned_snapshot_ms`、`claimed_epoch`、`pre_snapshot_id`、`outcome`、`detail_json`、`written_ms` | 计划时插 PLANNED；**在写玩家数据的同一事务里**改终态 |
+| `ops_job_player` | (`job_id`, `player_id`) | `planned_snapshot_id`、`planned_snapshot_ms`、`claimed_epoch`、`pre_snapshot_id`、`outcome`、`detail_json`、`written_ms`、`restores_assets`；索引 (`player_id`) | 计划时插 PLANNED；**在写玩家数据的同一事务里**改终态 |
 | `ops_job_event` | (`job_id`, `seq`) | `type`（STARTED / PLANNED / CLAIMED / CHECK / ACCEPTED / WRITE / RECHECK / RESULT / INTERRUPTED）、`payload_json`（≤ 64 KB）、`at_ms` | 只追加；STARTED / ACCEPTED / RESULT 对应基线 `rollback_audit_log` 的同名行 |
 | `recall_source` | `tx_id`（被回收的源流水） | `job_id`、`player_id`、`kind`、`asset_id`、`matched_qty`、`recovered_qty`、`at_ms` | 回收改档的同一事务 |
-| `audit_replay_line` | (`file_sha256`, `line_no`) | `tx_id`、`at_ms` | 回灌工具（§2.4） |
+| `audit_replay_line` | (`file_sha256`, `line_no`) | `tx_id`、`outcome`（inserted / duplicate）、`at_ms` | 兜底日志回灌（§2.4）；`inserted` 的流水批量回收不自动收（§5.2） |
 
 单飞用独立的 `ops_active` 行，而不是一稿提议的 MySQL `GET_LOCK`（要在专用连接上持有整个作业、H2 没有、多副本下连接断开就丢）或「可空唯一列」（pbmysql 的列不存 NULL）。
 
-**`game.audit` 枚举**（只增不改）：`TransactionReason += TX_ROLLBACK_RESTORE=16, TX_CLAWBACK=17, TX_BATCH_RECALL=19`（沿用 mmorpg 数值）；`SnapshotCause` 见 §3.2。
+**`game.audit` 枚举**（只增不改）：`TransactionReason += TX_ROLLBACK_RESTORE=16, TX_CLAWBACK=17, TX_BATCH_RECALL=19`（沿用 mmorpg 数值；17 只占号，两版都没有写入方）；`SnapshotCause` 见 §3.2。
 改了枚举要 `clean install`（AGENTS.md §4：残留生成类会掩盖错误）。
 
 ### 7.4 作业框架
@@ -938,19 +1000,19 @@ ALTER TABLE player_snapshot
 - **RESULT**：与终态作业行同一个事务，在执行线程上写，失败重试至多 30 s；仍写不进 → ERROR 日志、停心跳、**不让出单飞槽**，由清扫器改 INTERRUPTED。
   RESULT 之后才调作业体的 `afterResult`（释放归属），最后让出单飞槽。
 - **取消**（`POST /admin/ops-jobs/{id}/cancel`）：标志落在 `ops_job.cancel_requested`（多副本时请求可能落在别的副本上，执行线程读库）；幂等——标志已置上、作业未终结时
-  重复取消仍回 `cancelRequested=true`；只在第一笔写之前生效（§4.7）。写一行 `game.audit.ops`（`[OpsJob] CANCEL`），操作人由 `game.audit.admin` 记。
+  重复取消仍回 `cancelRequested=true`；回档只在第一笔写之前生效（§4.7），批量回收在两名玩家之间生效、已经收完的不撤销（§5.5）。写一行 `game.audit.ops`（`[OpsJob] CANCEL`），操作人由 `game.audit.admin` 记。
 - **停服**（生命周期阶段：Web 服务器 > `OpsJobRunner` > `OpsIds`，大的先停）：Web 服务器先停（不再受理）→ 执行器停清扫、等在跑的作业至多 5 s，不打断执行线程
   （打断会让一笔写档事务半途失败）→ 最后交还发号租约。没做完的作业在进程退出、心跳停止后由清扫器（别的副本，或本实例重启后）改成 INTERRUPTED。
   这个次序 2026-10-06 回到代码核实过（`OpsJobRunner.getPhase` = `OpsIds.PHASE + 1`，Web 服务器的阶段更大）：正文是对的，原先 `OpsJobRunner` 里的注释写反了、已改，`OpsLifecycleOrderTest` 钉住。
 - **不自动续跑**：重提会把已回档的玩家再写一遍同一份快照（结果相同，但会抹掉两次之间的新进度），所以必须由人看明细决定、用新键重提。
 - **玩家粒度幂等**：明细 PLANNED → 终态是条件更新、与写档同事务、必须恰好 1 行；夺权 / 释放 / 墓碑都带 epoch，重复执行无害。
-- **单人短操作**（欠款、精确回收）也是作业（统一审计、统一单飞），通常几秒完成；手工快照不夺权，同步执行，只写一条终态作业行。
+- **不走作业的两样**：手工快照不夺权，同步执行，只写一条终态作业行；摘孤儿角色同步一个事务做完，留痕在 `game.audit.ops`。
 - **查询**：`GET /admin/ops-jobs?status=&kind=&limit=`、`GET /admin/ops-jobs/{id}`（含事件）、`GET /admin/ops-jobs/{id}/players?after=&limit=`。
 
 ### 7.5 线程、事务与连接
 
 - **线程**：Tomcat 请求线程（受理、同步只读查询、dry-run）；`data-ops`（作业，阻塞 JDBC / Redis 可以，它不是 Netty I/O 或场景逻辑线程，AGENTS.md §3）；
-  `data-ops-fence`（续约 + 心跳）；`data-ops-sweeper`（清扫）；`data-ops-ids`（发号租约的申领、重试与续期，7.2a 起）。都是单线程、守护线程。
+  `data-ops-fence`（续约 + 心跳）；`data-ops-sweeper`（清扫）；`data-ops-ids`（发号租约的申领、重试与续期，7.2a 起）；`data-audit-relay`（审计发件箱转发，2026-12-25 起）。都是单线程、守护线程。
   回档前的战斗锁读（批次 6.3）由调用线程限时等：作业在 `data-ops` 上、dry-run 在 Tomcat 请求线程上（最多占一个请求线程 `battle-lock-wait`），Redisson 的回调线程只完成 future。
 - **事务混用**：一个写事务里同时有 MyBatis（`PlayerStore`、快照 / 流水 Mapper）和 pbmysql（`ops_job_player`、`recall_source`）。pbmysql 的方法都接收调用方的 `Connection`
   （`architecture.md:635-637`），用 `DataSourceUtils.getConnection(dataSource)` 取 Spring 事务绑定的同一个连接，MyBatis-Spring 走的也是它。
@@ -962,7 +1024,7 @@ ALTER TABLE player_snapshot
 - **自动装配**（按实现）：`PlayerStoreAutoConfiguration` **仍被 `DataApplication` 排除**（`guild-economy-spec.md:1156` 的坑）；`DataConfiguration` 的 `@MapperScan` 除本服务的
   `com.game.data.store` 外补上 `PlayerMapper`，两者共用同一个 `SqlSessionFactory` 与数据源（同事务的前提），并自己定义 `PlayerStore` bean（`StrictClock`）。
   `mapUnderscoreToCamelCase` 打开（与 game-player-store 同口径）。`game-player-schema.sql` 仍只由 game-login 执行。
-- **连接池**：Druid `max-active` 现为 4（`application.yaml:19-22`），两条消费线程 + 保留期清理 + 运维查询 + 作业事务会挤，调到 8。
+- **连接池**：Druid `max-active` 16（2026-12-25 前是 8）：流水与快照消费按分区并发落库、各至多占 4 条，其余 8 条留给保留期清理、发件箱转发、运维查询与作业。
 
 ### 7.6 HTTP 接口总表（全部在 `/admin/**` 下，过滤器统一鉴权）
 
@@ -977,13 +1039,20 @@ ALTER TABLE player_snapshot
 | POST | `/admin/zone-snapshots` | 作业 | 否 | 7.2b |
 | POST | `/admin/rollbacks` | 作业（dry-run 同步） | 是（dry-run 否） | 7.2b |
 | GET / POST | `/admin/ops-jobs[/{id}[/players\|/cancel]]` | 同步 | cancel 是 | 7.2b |
-| POST | `/admin/recalls`（执行） | 作业 | 是 | 7.2c |
-| GET / POST / PUT / DELETE | `/admin/players/{id}/debts[...]` | 读同步、写作业 | 写是 | 7.2c |
-| POST | `/admin/items/{uuid}/clawback` | 作业 | 是 | 7.2c |
+| POST | `/admin/recalls`（`dryRun=false`） | 作业 | 是 | 7.2c |
+| POST | `/admin/players/{id}/detach-orphan` | 同步 | 是 | 7.2c |
+| POST | `/admin/audit/replay` | 同步（`text/plain`，`dry_run` 缺省真） | 否（只补流水） | 7.2a |
+| GET | `/admin/audit/consumer-probes` | 同步 | 否 | 2026-12-25 |
+
+**两人复核**（主仓 `docs/design/admin-identity-and-dual-control.md` §5.5，2026-12-25 起，两版同口径）：回档、批量回收、取消作业、摘孤儿角色这四条会改玩家数据或撤不回，
+请求体必须带 `approval {approvalId, proposer, approver, approvedAtMs}`，不合格 403 `approval_rejected`。核对排在口令之后、读库与幂等重放之前；试跑不用带，带了照样核（只是单号不用等于幂等键）。
+- 四项都要填；发起人必须就是 `X-Game-Operator`，批准人是另一个人；批准单号是十进制正整数（校验规则在 game-common `DualControlValidator`，全仓一份）。
+- 回档与回收的 `Idempotency-Key` 必须就是批准单号：一张批准单只执行一次。取消与摘除没有幂等键，重复调用无害。
+- 没有放行开关，本机联调也照带。从管理台（game-gm-admin 的运维命令）走，批准记录由管理台填；直接调接口的自己带。
 
 `AdminAuthFilter.opOf`（`:77-95`）按前缀补固定值：`rollbacks`、`recalls`、`ops_jobs`、`players`、`items`、`zone_snapshots`；`/admin/player-snapshots/{id}` 归 `player_snapshots`。
-任意路径不能变成标签值。所有写接口 `reason` 必填（≤ 256 字符，不含控制字符）；**例外**：`POST /admin/ops-jobs/{id}/cancel` 不带请求体、不要 `reason` 与幂等键
-（操作人进 `game.audit.admin`，取消本身进 `game.audit.ops`），回 202。`/admin/zone-snapshots` 要 `reason` 与幂等键，但不要写开关。回档 `dryRun=true` 不要幂等键与写开关（`reason` 仍必填）。
+任意路径不能变成标签值。所有写接口 `reason` 必填（≤ 256 字符，不含控制字符）；**例外**：`POST /admin/ops-jobs/{id}/cancel` 的请求体只有批准记录、不要 `reason` 与幂等键
+（操作人进 `game.audit.admin`，取消本身进 `game.audit.ops`），回 202。摘孤儿角色要 `reason`、不要幂等键，只删「归属已释放、而且没有存档行」的角色，还有人持有、有存档、名下还有没结案业务的一律 409 `player_not_orphan`；建角时归属行与存档行一起提交，所以只有库被人动过才会有这种角色。删法与注销删角同一条，见 §13.5。`/admin/zone-snapshots` 要 `reason` 与幂等键，但不要写开关。回档 `dryRun=true` 不要幂等键与写开关（`reason` 仍必填）。
 
 ### 7.7 结果码
 
@@ -1002,7 +1071,12 @@ HTTP 状态 + 应答体 `code` 字符串（取基线常量名去掉前缀，便�
 | `zone_open` / `zone_not_quiescent` | — | 409 / 作业 REJECTED |
 | `zone_empty` | 15 | 作业 SUCCEEDED（无事可做） |
 | `result_truncated` / `plan_too_large` | 17 / — | 422 |
-| `ingest_lagging` | — | 409 |
+| `approval_rejected` | — | 403（两人复核不合格，§7.6） |
+| `ingest_lagging` | — | 409（流水还没落齐，`ingestReason` 说是哪一段，§5.3） |
+| `plan_digest_mismatch` | — | 409（和试跑时看到的计划不一样，重新试跑） |
+| `empty_recall_plan` | 37 | 422（没有可收的） |
+| `recall_incomplete` | 36 | 作业 PARTIAL（有人没处理，或没收够） |
+| `player_not_orphan` | — | 409（摘孤儿角色被拒） |
 | `rollback_guild_divergence` / `ledger_divergence` / `recall_reversal` | 27 / — / — | 作业 REJECTED，附样本 |
 | `rollback_guild_check_failed` | 28 | 作业 FAILED（放行无效） |
 | `rollback_guild_diverged_after_write` | 29 | 作业 DIVERGED_AFTER_WRITE |
@@ -1014,9 +1088,8 @@ HTTP 状态 + 应答体 `code` 字符串（取基线常量名去掉前缀，便�
 | `not_submitted` | — | 作业 FAILED（受理后交给执行器时正在停服，没有执行） |
 | `ok` / `partial` | — | 作业 SUCCEEDED / PARTIAL 的缺省结果码 |
 | `zone_not_found` / `job_not_found` | — | 404 |
-| `not_implemented` | 16 | 回档不使用（Java 真正执行）；批量回收执行在 7.2c 之前回 501 |
 
-**逐玩家结局**（`ops_job_player.outcome`，也是 `game_data_ops_players_total` 的 `outcome` 标签；指标里 `RESTORED` 记作小写 `restored`）：
+**逐玩家结局**（`ops_job_player.outcome`，也是 `game_data_ops_players_total` 的 `outcome` 标签；指标里 `RESTORED` 记作小写 `restored`）。回档：
 
 | 结局 | 何时 |
 |---|---|
@@ -1035,12 +1108,24 @@ HTTP 状态 + 应答体 `code` 字符串（取基线常量名去掉前缀，便�
 | `not_executed` | 写阶段停下之后没轮到的人（连续 3 人写失败、号源失效、作业超时） |
 | `rejected` / `cancelled` | 作业在第一笔写之前被拒 / 被取消时，还没定结局的人 |
 
+批量回收沿用 `player_not_found`、`player_online`、`player_busy`、`in_battle`（多一种来由：差额可能在战斗预留的道具里）、`battle_lock_unknown`、`state_invalid`（现档解析失败）、
+`fence_lost`、`id_unavailable`、`failed`、`not_executed`、`cancelled`，另有：
+
+| 结局 | 何时 |
+|---|---|
+| `recalled` / `shortfall` | 收够了（挂成欠款的算收够）/ 没收够。两种都算处理过，源流水用掉 |
+| `version_skew` | 差额可能在本版本读不懂的数据里，这次一点没动 |
+| `plan_changed` | 计划定下之后，这几条源流水被别的作业收过，或被回档撤销了 |
+
+除 `recalled` / `shortfall` 以外都没动这个人、源流水也没有用掉，下次还能收。
+
 告警口径同基线（`go/data_service/data_service.go:184-199`）：`check_failed` 与 `diverged_after_write` 算故障；`divergence`、`player_online` 是规则拒绝，不算故障。
 战斗锁的两个结局照此分：`in_battle` 是规则拒绝，`battle_lock_unknown` 算故障（Redis 不可达或超时）。
 
 ### 7.8 本机脚本与 robot 配套
 
-- `tools/local/start-slice.sh`：game-data 设 `GAME_DATA_OPS_ENABLED=true`、`GAME_DUBBO_SECRET`、`game.dubbo.guild-url`、调小 `min-target-age`（例如 5 s）与 `settle`（例如 3 s，仅本机）。
+- `tools/local/start-slice.sh`：game-data 设 `GAME_DATA_OPS_ENABLED=true`、`GAME_DUBBO_SECRET`、`game.dubbo.guild-url`、调小 `min-target-age`（例如 5 s）、`settle`（例如 3 s，仅本机）与
+  回收的 `ingest-slack`（5 s：robot 发完钻石立刻下线存盘，不用等满 scene 的 5 分钟周期；`lib/slice-restart.sh` 同样设）。
 - robot 沿用 `AuditScenario` 访问运维接口的写法（HTTP + 令牌 + 操作人），新增场景见 §12.6。
 
 ### 7.9 文档与 PARITY 登记清单
@@ -1072,22 +1157,21 @@ HTTP 状态 + 应答体 `code` 字符串（取基线常量名去掉前缀，便�
 标签取值都是代码里的固定集合。**注册时机按实现**：只有两个 Gauge（`jobs_running`、`fence_held`）在装配时预注册（空闲报 0），其余 Counter / Timer 是某个标签组合
 **首次用到时才注册**（不是初稿写的「启动时预注册」），所以没发生过的结局在抓取结果里不存在，告警表达式要按「缺失 = 0」写。下表的取值按 7.2b 的代码列出。
 **例外（批次 6.3 起）**：`game_data_ops_players_total{kind="rollback"}` 的 18 个 `outcome` 在装配时全部预建为 0（`RollbackService` 构造时经
-`DataMetrics.registerOpsPlayers` 登记 `RollbackJob.PLAYER_OUTCOMES`）——战斗锁的两个结局要能直接写 `rate(...) > 0` 的告警，「从没发生」与「指标不存在」得分得开；
+`DataMetrics.registerOpsPlayers` 登记 `RollbackJob.PLAYER_OUTCOMES`；`kind="recall"` 同样预建 `RecallJob.PLAYER_OUTCOMES`）——战斗锁的两个结局要能直接写 `rate(...) > 0` 的告警，「从没发生」与「指标不存在」得分得开；
 `DataMetricsPrometheusTest` 钉住导出的取值恰好是这个固定集合，新加结局必须加进 `PLAYER_OUTCOMES`。
 
 | 指标 | 类型 | 标签 | 基线对应（`metrics.go`） |
 |---|---|---|---|
-| `game_data_ops_jobs_total` | Counter | `kind`=作业种类名小写（7.2b：rollback / zone_snapshot；清扫时读不到作业行记 unknown）、`outcome`=succeeded / partial / rejected / failed / diverged_after_write / cancelled / interrupted | `data_service_rollback_total{scope,outcome}`（`:71-76`） |
+| `game_data_ops_jobs_total` | Counter | `kind`=作业种类名小写（rollback / zone_snapshot / recall；清扫时读不到作业行记 unknown）、`outcome`=succeeded / partial / rejected / failed / diverged_after_write / cancelled / interrupted | `data_service_rollback_total{scope,outcome}`（`:71-76`） |
 | `game_data_ops_job_seconds` | Timer | `kind` | — |
 | `game_data_ops_jobs_running` | Gauge | — | — |
-| `game_data_ops_players_total` | Counter | `kind`=rollback（整区维护前快照不逐人记）、`outcome` = §7.7 的逐玩家结局：restored / player_online / player_busy / player_not_found / snapshot_not_found / no_snapshot / created_after_target / snapshot_gone / state_invalid / unknown_sections / fence_lost / id_unavailable / failed / not_executed / rejected / cancelled，加上批次 6.3 的 in_battle / battle_lock_unknown（§13.3），共 18 个，装配时预建；recalled / edited 随 7.2c。初稿写的 online / busy / created_after 实际带前后缀，如左 | `rollback_players_affected_total`（`:79-84`） |
+| `game_data_ops_players_total` | Counter | `kind`=rollback / recall（整区维护前快照不逐人记）、`outcome` = §7.7 的逐玩家结局。回档：restored / player_online / player_busy / player_not_found / snapshot_not_found / no_snapshot / created_after_target / snapshot_gone / state_invalid / unknown_sections / fence_lost / id_unavailable / failed / not_executed / rejected / cancelled，加上批次 6.3 的 in_battle / battle_lock_unknown（§13.3），共 18 个，装配时预建；回收的 15 个见 §7.7，同样预建。初稿写的 online / busy / created_after 实际带前后缀，如左 | `rollback_players_affected_total`（`:79-84`） |
 | `game_data_ops_claims_total` | Counter | `outcome`=claimed / kicked / online（在线、没有踢）/ timeout / not_found / error | — |
 | `game_data_ops_fence_held` | Gauge | — | 空闲时应为 0 |
 | `game_data_ops_fence_lost_total` | Counter | — | — |
 | `game_data_rollback_divergence_check_total` | Counter | `source`=guild / ledger / recall。`result`：guild = clean / divergence / unprovable / check_failed / post_write_clean / post_write_diverged / post_write_failed；ledger = clean / divergence / unprovable；recall = clean / divergence。初稿的 truncated / retention 没有单独取值（超 10000 行并入 check_failed，保留期钳位后的玩家记 unprovable） | `rollback_guild_check_total`（`:163-170`、`:191-256`） |
 | `game_data_rollback_divergence_rows_total` | Counter | `source`=guild / ledger，`accepted`（7.2b 只在放行时累加，所以只有 `accepted="true"`） | `rollback_guild_divergence_rows`（`:172-178`） |
 | `game_data_rollback_guild_check_seconds` | Timer | — | `rollback_guild_check_seconds`（`:180-186`） |
-| `game_data_recall_rows_total` | Counter（7.2c，尚未定义） | `kind`=currency / item，`outcome`=recovered / partial / shortfall / already_recalled | — |
 | `game_data_snapshot_admin_total` | Counter | `cause`（固定集合）、`result` | — |
 | `game_data_location_tombstones_total` | Counter | `result`=ok / stale / error | — |
 | `game_data_retention_deleted_total` | Counter（已有） | `table` 增加 `player_snapshot_gm` | — |
@@ -1147,7 +1231,7 @@ mmorpg 待做候选：**M1**（H1–H3、H15）回档改以 scene 权威数据�
 11. **dry-run 结果当执行依据**：计划与执行之间余额会变；执行以作业内的实时读为准，应答以执行结果为准。
 12. **game-data 多副本各自跑作业**：单飞在库里（`ops_active`），不在进程里。
 13. **5.2 未落地就上 7.2b**：`selectOwnerForUpdate` 与交出互斥都依赖 5.2。
-14. **Druid 连接池 4**：作业事务与消费者争抢（§7.5）。
+14. **Druid 连接池太小**（当时 4）：作业事务与消费者争抢；现在 16（§7.5）。
 
 ### 9.3 边界速查
 
@@ -1174,7 +1258,7 @@ mmorpg 待做候选：**M1**（H1–H3、H15）回档改以 scene 权威数据�
 | 整区里一人夺不到，或夺到之后有人在战 / 读不到锁 | 全部释放，REJECTED `zone_not_quiescent`，零写入（在战人数在摘要 `battleLock` 里单列） |
 | 回收候选 > 10000 | 422，零变更，记事件 |
 | 回收时落库未追平 | 409 `ingest_lagging`（dry-run 只报告） |
-| 同一源流水二次回收 | `already_recalled`，零变更 |
+| 同一源流水二次回收 | 不进计划（试跑标 `alreadyRecalled`）；全都收过就是 422 `empty_recall_plan`，零变更 |
 | 回收余额不足 | 扣到 0；缺口按 `shortfall` 报告或挂欠款 |
 | 客户端发 96–117 | gate 计非法包、不回包、不断开（阈值内） |
 
@@ -1215,18 +1299,18 @@ mmorpg 待做候选：**M1**（H1–H3、H15）回档改以 scene 权威数据�
 | D3 | 先 STARTED 后夺权（在线被拒也留痕）；归属持到 RESULT 之后 | 审计更完整 | 否 | 否 |
 | D4 | 安全快照 + 覆盖写 + 流水 + 明细同一事务 | 基线两步之间失败会半写 | 否 | 可选 |
 | D5 | FULL 整份替换；SECTIONS 固定段名，`assets` 不可拆、`mission` 依附 `assets`、空 SECTIONS 回 400 | 不变量 I3；修 H4 / H5；防复制 | 否 | 是（M2） |
-| D6 | GM 封禁币种不随回档恢复 | 处罚状态不是资产 | 否 | 可选 |
+| D6 | GM 封禁的币种与物品、收件箱账本不随回档恢复 | 前两样是处罚状态，不是资产；账本退回去会落后于收件箱（§4.5） | 否 | 可选 |
 | D7 | 在线缺省拒绝，可显式 kick（顶号通路 23 `{2017}`）；整区要求区服非 OPEN、一律 kick、任一夺不到整单拒绝 | 不新增 scene 接口；整区全有或全无 | 是：被踢 | 否 |
 | D8 | 资产分歧检查三道：帮会（对齐基线）+ 账本差集（不等待、覆盖交易流）+ 回收逆转 | 修 H13；回收与回档互不抵消 | 否 | 是（M6，可选） |
 | D9 | since 用毫秒、不取整到秒；快照计划时钉住、执行不重选（替代 R5）；差异给转移证据但不自动裁剪 | 精度；计划与执行一致 | 否 | 否 |
 | D10 | 整区目标按归属区 `player.zone_id`；孤儿按 `created_at` 分两类，只报告 | Java 有权威列 | 否 | 否 |
-| D11 | 回档 / 回收 / 精确回收写流水 16 / 19 / 17，与改写同事务 | 余额链首尾相接 | 否 | 可选 |
+| D11 | 回档 / 回收写流水 16 / 19，与改写同事务 | 余额链首尾相接 | 否 | 可选 |
 | D12 | 运维面全部令牌 + 操作人；`reason` 一律必填；写操作另加 `ops.enabled` 开关与 `Idempotency-Key` | 修 H7 | 否 | 是（M4） |
 | D13 | 长操作是异步作业（202 + jobId），全集群单飞 | 30 s 沉降 + 10 s 复查，HTTP 同步不现实 | 否 | 否 |
-| D14 | 回收真正执行；只认获得方行；金币可回收；跨作业去重；截断用 limit+1；执行前查整个消费组的落库完整性 | 修 H6 / H12；R-E | 否 | 是（M3） |
+| D14 | 回收真正执行；只认获得方行；金币可回收；跨作业去重；截断用 limit+1；执行前查落库完整性（存盘周期、发件箱、消费组三段）；执行必须带试跑的摘要；被回档撤销的获得不收 | 修 H6 / H12；R-E | 否 | 是（M3） |
 | D15 | 流水查询用游标、不回总数、升序；快照列表 limit ≤ 1000 | 修 H14 | 否 | 可选 |
 | D16 | 快照保留期按原因分，约束流水保留 ≥ 快照保留 | 防止撤销依据被清 | 否 | 否（基线无清理） |
-| D17 | 102–117 不进 scene，走运维面；欠款 / 精确回收离线编辑；追溯不给权威持有者 | §6.2 | 否 | 否 |
+| D17 | 102–117 不进 scene，走运维面；欠款走玩家收件箱、精确回收不做；追溯不给权威持有者 | §6.2–§6.4 | 否 | 否 |
 | D18 | 时间一律毫秒 | 沿用 Java 流水 / 快照口径 | 否 | 否 |
 | D19 | GM 快照与差异的「当前」= 已落盘状态，`time_ms` = 内容时刻；应答标注落库时刻 | 不新增 scene 接口；时刻语义安全 | 否 | 否 |
 | D20 | 事件快照不单列，并入 GM_MANUAL + note | 基线无调用方、枚举外值（H9） | 否 | 否 |
@@ -1238,16 +1322,16 @@ mmorpg 待做候选：**M1**（H1–H3、H15）回档改以 scene 权威数据�
 
 | 编号 | 问题 | 推荐 |
 |---|---|---|
-| Q1 | 批量回收是否真正执行（基线只有 dry-run） | **执行**（7.2c），离线编辑、去重、完整性闸；PARITY 记「mmorpg 待做」。保守备选是与基线一致回 501 |
-| Q2 | 回收的货币缺口是否挂欠款（会唤醒两版都休眠的补缴机制，`PARITY.md:84`） | 提供 `shortfall=debt` 选项，**缺省 report**；与 Q3 同批（7.2c） |
-| Q3 | 欠款 GM 指令（102 / 106 / 107 / 109 / 113）是否放进 7.2 | **放 7.2c**，只支持离线（可 kick）。`PARITY.md:84` 与 `player_state.proto:131-133` 都写明「随 7.2」；mmorpg 记待做 |
+| Q1 | 批量回收是否真正执行（基线只有 dry-run） | **执行**（7.2c，2026-12-25 写完，§5、§13.5）。C++/Go 版后来也做了执行面，两版的扣减次序与判定一致 |
+| Q2 | 回收的货币缺口是否挂欠款（会唤醒两版都休眠的补缴机制，`PARITY.md:84`） | 提供 `shortfall=debt` 选项（只对货币），**缺省 report**；已随回收执行落地 |
+| Q3 | 欠款 GM 指令（102 / 106 / 107 / 109 / 113）是否放进 7.2 | **2026-10-15 改定：挂欠款走玩家收件箱（§6.3，D13）**；下面是原推荐，已不采用。**放 7.2c**，只支持离线（可 kick）。`PARITY.md:84` 与 `player_state.proto:131-133` 都写明「随 7.2」；mmorpg 记待做 |
 | Q4 | 在线玩家怎么办 | **缺省拒绝，显式 `ifOnline=kick`** 走顶号通路；在线不踢的编辑（需要 scene 新增内部管理接口、按 `game:location` 路由）另列一批 |
 | Q5 | 踢线用哪个 tip | 7.2 **沿用 2017**（不改契约）；若要「被运维踢下线」的专用 tip，先在 mmorpg 加、两版同批同步，记为 mmorpg 待做候选 |
 | Q6 | 有了账本差集，沉降 30 s / 复查 10 s 要不要缩短 | **缺省与基线一致、做成配置项**；7.2 落地后按 Java `AssetOpLoop` 参数（每 2 s 认领、10 s 租约、退避上限 60 s，`architecture.md:491`）重算上界再定 |
 | Q7 | 整区 / 全服回档是否要求区服先进维护态 | **要求**（非 OPEN，否则 409）；一律 kick；任一目标夺不到整单拒绝 |
 | Q8 | 周期快照（基线 PERIODIC 无调用方，Java「周期存盘不拍」） | **7.2 不做**，`PERIODIC=3` 预留；连续在线多日的玩家回档点只能落到上线时那份 LOGIN，在 PARITY 写明限制。5.2 落地后可加 scene 选项「每 N 小时在线存盘成功后拍一份」，缺省关 |
 | Q9 | 整区目标需要 `idx_player_zone`（game-player-store，5.2 正在改该模块） | **7.2b 随迁移加索引**（5.2 落地后），不做全表扫 |
-| Q10 | 物品回收的扣减顺序、是否扣装备栏 | 先扣流水记的 uuid，再 **3 临时格 → 0 人物背包 → 1 仓库 → 2 装备栏**，包内新到旧；**允许扣装备栏**（非法所得不因穿上身而豁免） |
+| Q10 | 物品回收的扣减顺序、是否扣装备栏 | **照 C++ `RecallBagOrder`**：可叠加的 0 行囊 → 1 仓库 → 3 临时格 → 2 装备栏，包内先收绑定的、再按格子号；不可叠加的只收流水点名的那件（§5.7）。初稿推荐的「先扣流水记的 uuid，再 3 → 0 → 1 → 2」不采用。**允许扣装备栏**（非法所得不因穿上身而豁免） |
 | Q11 | 生产环境保留期缺省值 | **代码缺省保持 0（同基线）**；部署批次（7.6）给生产值，建议流水 180 天、LOGIN / LOGOUT 快照 90 天、GM / 安全快照永久，并受 §3.7 的启动约束 |
 | Q12 | `SCENE_GUID` 被 game-data 共用后名字不准 | **不改名**（改名 = 换键空间、只能停服切换），只改注释 |
 | Q13 | 6.3 战斗 / 4.8 交易落地前，回档要不要额外查「在途战斗 / 托管」 | 初版答「不需要：夺权天然排除在线战斗；4.8 / 6.3 落地时各自实现 `AssetDivergenceChecker`」，**已被 lead 2026-10-05 的裁决取代**（批次 6.3 落地后「战斗中必在线」不成立）：① **在途战斗要查**——夺权成功之后、账本差集之前批量查战斗锁（`BattleLockReader.existsAll`），锁在的玩家明细 `in_battle`，对应基线回档对战斗中玩家回 1005；读不到的 fail-closed、明细 `battle_lock_unknown`；已随批次 6.3 落地（§13.3）。② **不建 `AssetDivergenceChecker` 接口**，三道检查内联在 `RollbackJob`；战斗结算不需要单独的分歧检查器——`battle_ledger` 随资产组整段回退，未销账的局回档后由待结算记录重投、相对快照恰好一次（`scene-battle-spec.md` S-11；§4.12）。③ 4.8 交易托管由账本差集自动覆盖，额外检查由 4.8 的规格另定 |
@@ -1288,9 +1372,9 @@ GitHub Actions 可用（`luyuan-java/xuanming-server-mmo`，公开），但仓�
 | T-R4 | since：钳到 1、余量边界 [5 s, 1 h]、溢出 | `TestGuildSinceMs`（`:1087`） |
 | T-R5 | `GuildInternalService` 应答：0 / ERROR / UNAVAILABLE / future 异常 → `check_failed`；RETENTION_REJECTED 钳位重查；游标不前进、块外玩家 → `check_failed` | guildcheck 14 个用例 |
 | T-Z1 | 整区：区服 OPEN → 409；任一目标夺不到 → 全部释放、零写入；单人失败继续；孤儿两类；没有快照也报出当前玩家；空区 → `zone_empty`；超上限 → 422 | `TestRollbackZone_NoSnapshotsStillReportsCurrentPlayers`（`:180`） |
-| T-C1 | 回收：截断 → 零变更 + 事件；指定玩家时查询失败不可跳过；审计失败上报；金币可作目标；扣减行不算候选；去重；`recall_source` 二次回收 → `already_recalled`；完整性闸（替身 Admin：位点落后拒、追平放行、无后续记录比 end offset） | `:361-458` |
-| T-C2 | `PersistedStateEditor`：余额夹到 0、包顺序、减堆叠 / 删实例、从不写 0 堆叠、未知字段原样保留；game-scene 加一条跨模块用例：编辑后的 `BagState` 交 `PlayerBags.restore(...)` 加载无异常 | — |
-| T-E1 | 欠款规则逐条移植 C++：溢出、钳到 paid、`Long.MIN_VALUE`、调整时不存在则新建、冻结不存在的欠款不做事、`created_at` 只设一次、uint64 数额 | `currency_system.cpp:304-506` |
+| T-C1 | 回收：截断 → 零变更 + 事件；指定玩家时查询失败不可跳过；审计失败上报；金币可作目标；扣减行不算候选；去重；`recall_source` 二次回收 → 422 `empty_recall_plan`；完整性闸（替身 Admin：位点落后拒、追平放行）。落在 `RecallPlannerSqlTest`、`RecallJobSqlTest`、`IngestCompletenessTest` | `:361-458` |
+| T-C2 | 扣减规则（`RecallDeductionTest`）：余额夹到 0、包顺序、减堆叠 / 删实例、从不写 0 堆叠、读不懂的数据一点不动、挂欠款 | — |
+| T-E1 | （随收件箱执行器一起做，§6.3；回收挂欠款的部分在 `RecallDeductionTest`）欠款规则逐条移植 C++：溢出、钳到 paid、`Long.MIN_VALUE`、调整时不存在则新建、冻结不存在的欠款不做事、`created_at` 只设一次、uint64 数额 | `currency_system.cpp:304-506` |
 | T-J1 | 作业框架：幂等键同参 / 异参 / 缺失；单飞 409；心跳过期 → INTERRUPTED 且原线程自停；取消只在第一笔写之前有效；`opOf` 新路径映射；MockMvc 鉴权（沿用 `AdminEndpointSecurityTest`） | — |
 
 ### 12.2 H2 SQL（扩展 `AuditStoreSqlTest`，缺省就跑）
@@ -1317,7 +1401,7 @@ H2 管不到：≥ 2^63 的无符号值、索引是否命中、pbmysql 表（依
 ### 12.5 Kafka IT（`-Dgame.it.kafka=127.0.0.1:9092`；本机 broker 删 topic 会停机，IT 用唯一 topic 名）
 
 - 扩展 `KafkaAuditPipelineTest`：新原因值经 Kafka 往返落库；scene 发出的 LOGOUT 快照落库后被回档计划选中，回档后 `player_state` 字节与快照一致（除 blocked_types）。
-- 完整性闸：排空后按 `forTimestamp` 判定为完整；暂停消费者后判定为不完整。
+- 完整性闸：排空后判定为完整；暂停消费者后判定为不完整（按「记下各分区末端、等已提交位点到那里」判，§5.3）。
 - 重复投递同一快照号，库里只有一行。
 
 ### 12.6 端到端 robot（本机切片 + 三个后端进程；`with-backends.sh` + `tools/local/start-slice.sh`）
@@ -1330,12 +1414,12 @@ H2 管不到：≥ 2^63 的无符号值、索引是否命中、pbmysql 表（依
 5. 以 `preSnapshotId` 撤销 → 1500。
 
 （上面是计划。落地的 `RollbackScenario` 用钻石、先以手工快照按号回档，2026-10-06 再补上按号撤销、按时刻选 LOGOUT 快照、持有期间 2005 与差异接口核对，共 19 项；
-与计划的出入和运行结论见 §12.9、§13.4。）
+与计划的出入和运行结论见 §12.9、§13.4。2026-12-25 再补上帮会联动、批量回收、整区维护前快照、整区回档的预演与「没进维护就 409」共 10 项，
+真跑整区回档的 2 项放在 `--slow` 后面：它会把本区置维护并踢下全部在线玩家。这 12 项还没跑过。）
 
-**`recall` 场景**（dry-run 7.2a，执行 7.2c）：
-1. GM 37 加 300 钻石（TX_GM_GRANT=9）与金币；dry-run 能选中两种（含金币）；窗口过大时 `result_truncated`、零变更（小 `max-rows` 配置）。
-2. kick 执行 → 余额少 300，流水 TX_BATCH_RECALL；新幂等键再执行 → `already_recalled`、零变更。
-3. 先花掉一部分再回收 → `shortfall` 记录；`shortfall=debt` 时之后 GM 加币可见 TX_DEFERRED_CLAWBACK。
+**批量回收**：不单开场景，是 `rollback` 场景的第 9 步（4 项）：发 400 钻石、下线 → 等流水落齐后试跑，选中的只有那一笔 → 带摘要执行，重登少 400 →
+再收一次 422 `empty_recall_plan` → 回档到收之前的安全快照，REJECTED `recall_reversal`。截断、金币、先花掉一部分、挂欠款由单测覆盖
+（`RecallPlannerSqlTest`、`RecallJobSqlTest`、`RecallDeductionTest`），没有端到端。
 
 **帮会联动**（复用 `guild-economy` 的准备步骤，game-guild 在跑）：快照之后捐献一次 → 回档 REJECTED、附 1 条样本、零变更；带 `acceptDivergence` + reason → 成功、有 ACCEPTED 事件。
 
@@ -1381,7 +1465,8 @@ Java 用 T-G1 钉住，基线有 `client_message_processor.cpp:874-886` 的白�
 - [ ] robot 相对 §12.6 的缺口（2026-10-05 登记：没有走按 `targetTimeMs` 选 LOGOUT 快照、没有核对持有期间登录回 2005、没有「回档后差异接口无差异」、没有按 `preSnapshotId` 撤销、
       没有帮会联动，整区回档与 `/admin/zone-snapshots` 不在场景里；§13.2 的评审修复之后没有重跑本机切片）。**2026-10-06**：场景的检查项由 10 项扩到 19 项，补上了前四条
       （差异接口无差异、按 `preSnapshotId` 撤销、scene 发的 LOGOUT 快照经 Kafka 落库后按时刻回档、持有期间进游戏回 2005）；帮会联动、整区回档与 `/admin/zone-snapshots` 仍不在场景里。
-      扩充之后的场景已在活切片上跑过（单、双 scene 各一遍，19 项全部通过，见 §13.4 的「最终验证」）；帮会联动与整区两项仍是缺口，所以这一条保持不勾。
+      扩充之后的场景已在活切片上跑过（单、双 scene 各一遍，19 项全部通过，见 §13.4 的「最终验证」）。**2026-12-25**：帮会联动、批量回收与整区两项已写进场景（29 项，`--slow` 再加 2 项），
+      还没在活切片上跑过，跑通之后勾上这一条。
 - [x] 单测缺口（2026-10-05 登记时没有用例，**2026-10-06 已补**）：`ZoneSnapshotService` 的受理校验与作业体（`ZoneSnapshotSqlTest`、`ZoneSnapshotNoteTest`）；I2「安全快照 + 覆盖写 +
       流水 + 明细同生共死」的失败注入（T-A2，`RollbackWriterSqlTest`）；T-A1 的 ACCEPTED 写失败（`RollbackJobSqlTest`）与 RESULT 写失败（`OpsJobFrameworkSqlTest`）；T-R1 的
       `snapshot_gone`（`RollbackJobSqlTest`、`RollbackWriterSqlTest`）；`post_write_unverified`、连续 3 人失败即停、写阶段超时、回收逆转与 `acceptRecallReversal`、写阶段 `fence_lost`、
@@ -1458,7 +1543,7 @@ lead 2026-10-05 裁决：**一律以实现为准，回写正文**（规格是 7.
 8. kick 分两轮：第一轮全部不踢地夺（离线的直接夺到），在线的一起发让出请求，第二轮再逐个带等待夺——总等待约为一次写回而不是人数 × 写回；
    整区两轮都夺完才裁决，`zone_not_quiescent` 带前 100 个玩家号与总数。——已回写 §4.2、§4.7、§4.9（含 13.2 第 6 条的共用截止时刻）。
 9. 取消标志放在 `ops_job.cancel_requested`（多副本时取消请求可能落在别的副本上）；取消接口不带请求体、不要求 reason（操作人进审计日志）。——已回写 §7.3、§7.4、§7.6。
-10. 回收逆转检查（§4.6.3）已接好（查快照之后 17 / 19 的扣减流水），7.2c 之前恒为干净。——已回写 §4.6.3。
+10. 回收逆转检查（§4.6.3）已接好（查快照之后 17 / 19 的扣减流水），7.2c 之前恒为干净。——已回写 §4.6.3；2026-12-25 改为查 `recall_source`。
 11. SECTIONS 的 `assets` 组按描述符计算：`PlayerState` 里除 facing / attribute / mission / vitals 以外的全部字段（含以后新加的段；`battle_ledger = 9` 已随 6.3 落地），
     新段缺省归资产组（账本类字段必须与资产同写）；FULL 本来就整份替换。——已回写 §4.5。
     **`AssetDivergenceChecker` 接口没有建**（初稿 §7.1 把它列为 `com.game.data.rollback` 的接口，§4.12 / Q13 要求 6.3 落地时实现一个战斗结算的 checker）：
@@ -1474,9 +1559,9 @@ lead 2026-10-05 裁决：**一律以实现为准，回写正文**（规格是 7.
 15. 指标 `outcome` 的取值与初稿不同：逐玩家结局原样作标签，是 `player_online` / `player_busy` / `created_after_target`（不是 online / busy / created_after），并多出
     `player_not_found` / `snapshot_not_found` / `unknown_sections` / `id_unavailable` / `rejected` / `cancelled`；`claims_total` 多一个 `online`；
     `divergence_check_total` 没有 truncated / retention；`divergence_rows_total` 只在放行时累加。——已回写 §7.7、§8.2。
-16. 整区回档的 RESULT / 摘要**没有逐 zone 计数**（`plan` 只有总数、已计划数、按结局的未计划计数与区不一致名单，`outcomes` 是逐结局计数）。——§4.9 改为「未做，留给 7.2c」。
+16. 整区回档的 RESULT / 摘要**没有逐 zone 计数**（`plan` 只有总数、已计划数、按结局的未计划计数与区不一致名单，`outcomes` 是逐结局计数）。——§4.9 改为「未做」。
 17. dry-run 的 `ledger` 视图**没有结构化的逐流水位回退量**（只有 `clean` / `rows` / `unprovable[{stream, reason}]`，部分原因文本里带水位差）；整区 dry-run 不算账本差集。
-    ——§4.6.2 改为「未做，留给 7.2c」，§4.3 按实现描述。
+    ——§4.6.2 改为「未做」，§4.3 按实现描述。
 
 **测试证据**（缺省 H2；`-Dgame.it.mysql` 时同一套 SQL 用例连真 MySQL）
 - 新增 `RollbackRequestTest`、`RestoreBuilderTest`（T-R2）、`GuildDivergenceGateTest`（T-R4 / T-R5）、`OwnershipFenceSqlTest`（T-F1 / T-F2 / T-F3：
@@ -1550,7 +1635,7 @@ lead 2026-10-05 裁决：**一律以实现为准，回写正文**（规格是 7.
 
 **为什么要补**。本稿初版（§4.2、§4.12、Q13）以「回合制战斗中的玩家必在线，所以夺权夺不到，基线的战斗闸自动满足」为前提。批次 6.3 落地后这个前提不成立：
 
-- Java 断线即写回、释放、移除实例，战斗在 game-battle 继续，结算可以在玩家离线时到达（`scene-battle-spec.md` §0.1、§7.15）。所以 `ifOnline=reject` 的回档
+- Java 断线后（2026-11-27 起先保留 25 秒）写回、释放、移除实例，战斗在 game-battle 继续，结算可以在玩家离线时到达（`scene-battle-spec.md` §0.1、§7.15）。所以 `ifOnline=reject` 的回档
   也能夺到「战斗锁仍在」的离线玩家。
 - `ifOnline=kick` 走的顶号通路（`SceneWorld.onTakeoverRequested`）不看是否在战斗，在线战斗中的玩家同样被写回、释放、踢下线，随后被夺到；整区回档一律 kick。
 - 6.3 的规格本来就把这件事留给 7.2：`scene-battle-spec.md` §0.3（6.3 给 7.2 只提供 `BattleLockReader`，对方负责「GM 回档 1005」）、§7.13 第 5 条
@@ -1596,13 +1681,13 @@ lead 2026-10-05 裁决：**一律以实现为准，回写正文**（规格是 7.
 - **指标与配置**：两个新结局进 `RollbackJob.PLAYER_OUTCOMES`（共 18 个值，装配时预建，§8.2）；新配置键 `game.data.ops.battle-lock-wait`（§7.2，yaml 已写）。没有新增指标名。
 - **顺带改的**：`AdminOwnership` 类注释里「回合制战斗（必在线）都夺不到」已改成「夺到不等于不在战斗」；`DataConfiguration` 里 `adminOwnership` / `gainBlockStore`
   两处「Redis 第一次用到时才连」的注释按事实改写（§13.1 第 13 条括号里的「代码侧另行订正」已办）。
-- **运维提示**：被 `in_battle` 挡下后等锁放掉再重提。锁的 TTL = 战斗期限 + 60 s，结算应用之后至少保持 180 s、落盘销账时放掉；离线玩家的锁过期后可以回档，
+- **运维提示**：被 `in_battle` 挡下后等锁放掉再重提。锁在开战后最晚活到战斗期限 + 18 分钟（续冻上限 + 60 s，scene-battle-spec §7.9），结算应用之后至少保持 180 s、落盘销账时放掉；离线玩家的锁过期后可以回档，
   待结算记录在他下次进场时应用到回档后的状态上（S-11）。被 kick 的玩家即使随后因战斗锁没被回档，也已经被踢下线（kick 的既有语义，上面设计第 4 点）。
 - **残余**：
   - `BattleLockReader.existsAll` 走 Redisson 的普通读路由，是咨询性的读；这道闸却是安全门。现在是单机 Redis，没有影响；**上主从 / 集群之前**必须给它一个读主库的批量入口，
     或把 Redisson 的 `readMode` 设成 MASTER，否则复制延迟下读到从库的「没有锁」会放行一次本该拒绝的回档（`scene-battle-spec.md` §10.5、`architecture.md` §6）。
   - 夺权结束到查锁之间没有再查作业时限与取消标志，查锁最多多占一个 `battle-lock-wait`；之后的检查点不变。
-  - 预建只覆盖 `kind=rollback`；7.2c 新增作业种类时要各自登记自己的结局集合，回收 / 精确回收 / 欠款的写操作也要过同一道闸（`BattleLockGate` 与 `releaseMany` 可直接复用）。
+  - 预建只覆盖 `kind=rollback`；新增作业种类时要各自登记自己的结局集合、过同一道闸（批量回收 2026-12-25 已照做，直接用 `BattleLockGate` 与 `releaseMany`）。
   - `DataConfiguration` 整体在 Spring 容器里的装配没有用例（既有缺口，要库与 Kafka）；`battleLockGate` 这一颗有单独的装配用例。robot 没有「在战玩家回档被拒」的场景。
 
 **用例**（类名与覆盖面；条数以最终验证为准）
@@ -1655,7 +1740,7 @@ lead 2026-10-05 裁决：**一律以实现为准，回写正文**（规格是 7.
 运维持有期间进游戏先回 2005。帮会联动、整区回档与 `/admin/zone-snapshots` 仍不在场景里（§12.9）。
 
 **没修、只登记的**：RESULT 每重试一次多占一个事件序号（序号不连续，不影响顺序）；`RollbackJobBranchesSqlTest` 有 3 例依赖「2 s 作业时限 + 2.4 s 睡眠」的墙钟，机器极端繁忙时理论上可能误报；
-回收逆转检查里 TX_BATCH_RECALL(19) 这一原因、获得方方向的行不算逆转、超过 100 条时的截断没有专门用例（17 / 19 的写入方随 7.2c）。
+回收逆转检查里 TX_BATCH_RECALL(19) 这一原因、获得方方向的行不算逆转、超过 100 条时的截断没有专门用例（2026-12-25 起不再查流水，改查 `recall_source`，这一条随之作废）。
 
 **模块级证据**（同上的命令前缀，2026-10-06）：补齐之后缺省 H2 的整模块 `Tests run: 304, Failures: 0, Errors: 0, Skipped: 24`（`d72b-8.log`），
 加 `-Dgame.it.mysql` / `-Dgame.it.redis` / `-Dgame.it.kafka` 的整模块 `Tests run: 304, Failures: 0, Errors: 0, Skipped: 0`（`d72b-9.log`）。之后 `DataMysqlIntegrationTest`（当时名 `XmDataMysqlIntegrationTest`）
@@ -1670,3 +1755,54 @@ lead 2026-10-05 裁决：**一律以实现为准，回写正文**（规格是 7.
 - **robot `rollback`**（19 项，含 2026-10-06 追加的差异接口无差异、按 `preSnapshotId` 撤销、LOGOUT 快照经 Kafka 落库后按时刻回档、运维持有期间进游戏回 2005）：
   本机单 scene 切片与双 scene 切片（`GAME_SCENE_NODES=2`）上各跑一遍，19 项全部通过。`audit`（3 项）、`guard`（5 项）同次通过。
 - 帮会联动、整区回档与 `/admin/zone-snapshots` 仍不在 robot 场景里（由 `RollbackJobSqlTest` / `ZoneRollbackSqlTest` / `ZoneSnapshotSqlTest` 覆盖）。
+
+### 13.5 批次 7.2c（2026-12-25）：批量回收的执行、两人复核、摘孤儿角色
+
+**未编译、未跑测试**（按分工由 Gemini 跑）；静态检查只看引用有没有断。设计见 §5 与 §4.6.3，这里只记落点、与初稿的出入、写的时候查出来的缺陷。
+
+**代码**
+
+- `com.game.data.recall`：`RecallService`、`RecallPlanner`、`IngestCompleteness`、`RecallJob`、`RecallWriter`、`RecallDeduction`（分工见 §7.1）。沿用回档的作业框架、
+  `AdminOwnership`、`BattleLockGate` 与单飞槽，没有另起一套。原来只会回 501 的 `RecallExecutor` 删除。
+- `com.game.data.admin.DualControl`：四条甲级命令的两人复核，规则复用 game-common 的 `DualControlValidator`。
+- `com.game.data.ops.OrphanPlayerDetacher`：摘孤儿角色。删除走 `PlayerStore.removeRoleForDeletion`，与注销删角是同一条：先过写闸门，
+  寄售冻结、没落地的最终存档、跨服务没结案的业务都挡住；删掉的同一个事务写一行 `account_role_removal`，他在帮会、好友、邮件等处的数据
+  由 game-login 的注销执行器照名单清（`real-name-deletion-and-role-fence.md`「谁来清，清不完怎么办」）。
+- 表：`ops_job_player` 加 `restores_assets` 与索引 `(player_id)`（pbmysql 启动时自动补）；`recall_source` 7.2a 就建好了，这次才开始写。
+  `OpsJobKind` 删掉从没写过的 `OPS_JOB_DEBT`、`OPS_JOB_CLAWBACK`。
+
+**与初稿的出入**
+
+| 初稿 | 现在 | 为什么 |
+|---|---|---|
+| 离线编辑类 `PersistedStateEditor` + `DebtRules`，放 game-player-store | 纯函数 `RecallDeduction`，放 game-data | 离线改档只剩回收一个用处；试跑与执行要用同一份规则 |
+| 先扣流水记的 uuid，再 3 → 0 → 1 → 2、包内新到旧 | 可叠加的 0 → 1 → 3 → 2、先绑定再按格子；不可叠加的只收点名的那件 | 与 C++ `RecallBagOrder` 一致，两版收同一笔得到同一个结果 |
+| 写完当场释放（`saveStateAndRelease`） | `saveStateHeld`，一批 50 人做完再一起释放 | 与回档同一条路，位置墓碑一批一起发；批小，占不了多久 |
+| 完整性只看消费位点 | 存盘周期、发件箱、消费位点三段（§5.3） | 流水改走发件箱之后，光看 Kafka 看不到还没转发的 |
+| 二次回收回 `already_recalled` | 不进计划，全收过就是 422 `empty_recall_plan` | 同 C++/Go：空计划不当成功 |
+| 回收逆转查 17 / 19 的扣减流水 | 查 `recall_source` | 一件都没收到的人没有扣减流水（§4.6.3） |
+| 整表一起定义的欠款五个接口、精确回收 | 不做（§6.3、§6.4） | 挂欠款归玩家收件箱；精确回收权威已经删掉 |
+
+**写的时候查出来并修掉的缺陷**
+
+1. **回档之后再回收会扣两次**：回档把一段时间的获得整段撤掉，流水却还在，照流水收就等于再扣一遍。计划时按回档明细逐行排除，写事务里再复核一次（§5.2）。
+   为此 `ops_job_player` 要记「这次回档动没动资产」，只还原外观或位置的回档不影响回收。
+2. **回档还原行被当成新获得**：`TX_ROLLBACK_RESTORE` 的增量也是正数，当初那笔获得与还原行会一起进计划。还原行一律不算候选。
+3. **不可叠加物品一批多件只记第一件**：后面几件收不到。scene 改成每件一条流水（`BagService.recordGained`）。
+4. **摘孤儿角色没受写开关控制**：它删数据，却在 `game.data.ops.enabled=false` 时照样执行，也不要求填原因。现在两样都要。
+   它还只删 `player` 一行：不过写闸门、不看有没有没结案的业务，他在别的服务里的数据也没人清。现在与注销删角走同一条。
+5. **合服之后整区作业漏看最终区**：源区下线后标成维护，它的人却在最终区里玩，整区回档照样放行；源区那一行再从区服目录里删掉，
+   全服回档与全服快照就漏掉还记在它名下的角色。现在停没停连最终区一起看，全服把已经合走的区也算上（`ZoneScope`）。
+6. **管理台把 422 当成「结果未知」**：game-data 用 422 表示拒绝（空计划、超上限），管理台会让人重试一条已经确定没执行的命令。422 归进明确拒绝。
+
+**自己想到、规格原来没有的**
+
+- 执行必须带试跑的 `planDigest`，匹配结果变了一行都不动手。看过的是哪份计划，执行的就是哪份。
+- 先等流水落齐、再匹配（不是匹配完再查落齐），否则匹配之后才入库的行没人知道。
+- 兜底日志回灌进来的流水不自动收，单列给人核对：它们没有随存档提交，证实不了那笔获得真的到了玩家手里。
+
+**用例**（都没跑过）：`RecallPlannerSqlTest`、`RecallJobSqlTest`、`RecallDeductionTest`、`IngestCompletenessTest`、`OrphanPlayerDetacherSqlTest`、`OpsAdminControllersTest`、
+`RollbackAdminControllerTest`、`RollbackJobSqlTest`、`RollbackJobBranchesSqlTest`；robot `rollback` 第 9 步。
+
+**照不到的**：存盘拖得比 `ingest-slack` 还久的流水会晚到，对同一窗口再收一次能补上；进了死信的流水不在库里，靠死信告警发现；
+物品缺口只如实报告，不挂欠款（C++/Go 同样没有「欠一件物品」的概念）。

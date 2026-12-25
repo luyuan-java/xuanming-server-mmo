@@ -2,7 +2,9 @@
 # 环境变量（秘密只从这里注入，不进仓库）：
 #   GAME_NODE_LINK_SECRET gate → scene 节点链路握手密钥（必填，须与 game-gate 一致；缺失即启动失败）
 #   GAME_DUBBO_SECRET    Dubbo 调用方鉴权密钥（必填：资产通道的 Dubbo 提供方要验调用方 MAC；须与 game-guild 等一致；缺失即启动失败）
-#   MMORPG_INTERNAL_SECRET_SCENE Inbox完整请求体的scene角色密钥（必填，至少32字节；与game-inbox保持一致）
+#   MMORPG_INTERNAL_SECRET_SCENE scene 调内部服务的请求签名密钥（必填，至少 32 字节；与 game-inbox、game-match 保持一致：收件箱、向 match 查对局终局）
+#   MAIL_PRODUCER_SECRET_BATTLE 场景发件箱（代工费、掉落溢出、赠礼通知信）寄信的生产方密钥（至少 32 字节；与 game-mail 保持一致；
+#                      没配时 dev 只告警、信留在发件箱里，生产拒绝启动）
 #   GAME_ASSET_OP_SECRET_GUILD / GAME_ASSET_OP_SECRET_TRADE
 #                      资产通道请求体签名的调用方密钥（去首尾空白后 ≥ 32 字节；须与 game-guild / 交易注入同一个值；
 #                      没配的调用方的资产请求一律验签失败，启动时报一次 ERROR）
@@ -25,7 +27,7 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     # connect / socket 超时与会话锁等待（L738：8s < socketTimeout 10s，等锁由库端 1205 中止而非客户端先断连接）：
     # 数据库卡死时存储线程不会被无限挂住，写回在重试预算内失败并记 ERROR，停服也不会卡在等写回上。
-    url: "jdbc:mysql://127.0.0.1:3306/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=10000&sessionVariables=innodb_lock_wait_timeout=8,lock_wait_timeout=8"
     username: ${GAME_MYSQL_USER:root}
     password: ${GAME_MYSQL_PASSWORD:}
     druid:
@@ -36,7 +38,7 @@ spring:
       max-wait: 3000
   sql:
     init:
-      # 表结构只由 game-login 初始化（game-player-store 的约定），场景节点只读写
+      # 表由发布步骤先建好（docs/design/db-migrations.md），常驻进程不建表，所以不给脚本位置
       mode: never
 
 # 管理端点：http://127.0.0.1:18104/actuator/health 与 /actuator/prometheus；另有 GM 签名停机 /gm/identity、/gm/graceful-shutdown
@@ -61,6 +63,9 @@ management:
       group:
         readiness:
           include: readinessState,sceneIdentity
+        # logicLoop：逻辑线程 30 秒没跑完一拍就当卡死，由 K8s 重启
+        liveness:
+          include: livenessState,logicLoop
   endpoints:
     web:
       exposure:
@@ -68,14 +73,18 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
+      # 发布轨道：deploy/k8s/release-track-alerts.yaml 按它比较 canary 与 stable；取值同 ReleaseTrack.fromEnv
+      release_track: ${MMORPG_RELEASE_TRACK:stable}
 
 game:
+  # 按方法热关停（运维止血阀）：每秒全量读 Redis 哈希 game:killswitch；失联超过 60 s 整体放行（fail-open）。
+  # 内部接口由提供方过滤器判，客户端方法在派发前按本节点的类型与实例判（gate 只按 gate 自己的身份判）。
+  killswitch:
+    enabled: true
   zone-id: 1
-  # 资产审计（流水发往 Kafka，game-data 消费落库）。topic 代次必须与 game-data 一致；enabled: false 时只写本地审计日志
+  # 资产审计：流水与快照随存档同一事务写进审计发件箱，由 game-data 转发落库；enabled: false 时只写本地审计日志
   audit:
     enabled: ${GAME_AUDIT_ENABLED:true}
-    bootstrap-servers: ${GAME_KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:9092}
-    topic-generation: ${GAME_AUDIT_TOPIC_GENERATION:1}
   # 运行模式：只有 dev / test 放行 GM 类客户端指令（Gm* / Debug* / Test*），其余一律按 prod 拒绝（与 gate 同一个环境变量）
   run-mode: ${GAME_RUN_MODE:prod}
   advertise-host: 127.0.0.1
@@ -83,7 +92,18 @@ game:
   redis:
     address: redis://127.0.0.1:6379
     database: 12
+  dubbo:
+    # 场景主动调用的服务（都是直连）。mail-url：场景发件箱寄信；friend-url：好友赠礼扣款前核关系；match-url：瑞兽迎春开战、战斗冻结到期查终局
+    mail-url: tri://127.0.0.1:20916
+    friend-url: tri://127.0.0.1:20883
+    match-url: tri://127.0.0.1:20888
   scene:
+    # 与 game-match / game-battle 同一个开关。开着时战斗冻结到期先向 match 查 SQL 终局，再决定放人还是续等；
+    # 关着时没有 SQL 终局可查，只看 Redis 待结算记录。生产必须开（没开拒绝启动）。
+    global-match:
+      enabled: ${GLOBAL_MATCH_ENABLED:false}
+    # 角色与宝宝改名先过 game-content-guard。关着时 dev / test 不审核，生产模式拒绝启动（ProductionGate）。
+    content-guard-enabled: ${GAME_SCENE_CONTENT_GUARD_ENABLED:false}
     # 先保持链路/归属续约疏散，预算到期再最终写回；单节点或无目标时直接写回。
     evacuation:
       max-in-flight: 32
@@ -91,11 +111,15 @@ game:
       retry-maximum: 30s
       budget: 15s
       evacuate-before-shutdown: true
-    # git 跟踪消费能力；上游 enqueue-types 仍为空。false 可维护停用，运输不可达时保留 PENDING，不伪造持久确认。
+    # git 跟踪消费能力。game-inbox 的 enqueue-types 缺省放开战斗结算与好友赠礼，线上任一 scene 关掉消费它就拒绝入箱（写前门禁）。
+    # false 只用于维护停用；运输不可达时条目留在 PENDING，不伪造持久确认。
     inbox:
       consumer-enabled: true
       periodic-fetch-minutes: 30
       url: tri://127.0.0.1:20918
+    # 本区是否开放好友赠礼（真实灵石），按区服的发行合规口径决定，缺省关。只管新单：关掉以后，已经扣过灵石的单照常投递、到账、退款、撤回。
+    gift:
+      send-enabled: ${GAME_SCENE_GIFT_SEND_ENABLED:false}
     # 链路握手有共享密钥鉴权（GAME_NODE_LINK_SECRET），但链路不加密、窗口内握手可重放：默认只绑本机；
     # 多机部署改内网地址，仍要靠网络隔离保证只有 gate 能连
     link-bind-host: 127.0.0.1
@@ -165,8 +189,3 @@ game:
       window: 600s
       max-count: 50
       max-amount: 100000
-
-logging:
-  level:
-    # Kafka 客户端（资产流水生产者）在 INFO 级别会整段打印配置，压到 WARN
-    org.apache.kafka: WARN

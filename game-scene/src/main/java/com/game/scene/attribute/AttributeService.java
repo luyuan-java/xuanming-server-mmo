@@ -8,6 +8,7 @@ import com.game.proto.AttributeSchemeInfo;
 import com.game.proto.DerivedAttributeInfo;
 import com.game.scene.attribute.AttributeRules.AllocError;
 import com.game.scene.attribute.AttributeRules.PoolRule;
+import com.game.scene.attribute.AttributeRules.PoolState;
 import com.game.scene.attribute.AttributeRules.Validation;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.currency.CurrencyService;
@@ -16,7 +17,6 @@ import com.game.scene.metrics.SceneMetrics.BattleGate;
 import com.game.scene.player.PlayerAttributes;
 import com.game.scene.player.PlayerAttributes.Derived;
 import com.game.scene.player.PlayerAttributes.Scheme;
-import com.game.scene.player.NameRules;
 import com.game.scene.player.PlayerLevels;
 import com.game.scene.player.PlayerRevive;
 import com.game.scene.player.Wallet;
@@ -81,7 +81,6 @@ public final class AttributeService {
      *   <li>{@code LEVEL_CHANGED}（升级 / 降级）：上限抬高按绝对增量补当前值，降级只夹；</li>
      *   <li>其它：按比例保持（{@link AttributeRules#rescaleCurrent}），切方案 / 洗点 / 重新加点都不能当回血手段。</li>
      * </ul>
-     * {@code LOAD} 与 {@code LEVEL_CHANGED} 还会先做「已分配 &gt; 总量」的收敛。
      */
     enum RecalcReason { LOAD, LEVEL_CHANGED, ALLOCATE, SCHEME_SWITCH, RESET, EQUIPMENT, SKILL }
 
@@ -91,9 +90,6 @@ public final class AttributeService {
 
     /** 开新方案结果：成功时带新方案 id 与是否幂等重放标记。 */
     public record SchemeCreation(int tipId, int schemeId, boolean replayed) {
-        public SchemeCreation(int tipId, int schemeId) {
-            this(tipId, schemeId, false);
-        }
     }
 
     /** 一体化战法·加点方案快照中某套方案的四维加点摘要。 */
@@ -170,19 +166,13 @@ public final class AttributeService {
     // ------------------------------------------------------------------ 加载
 
     /**
-     * 玩家实例建好后调用一次（进场与接管都会走到）：清掉表里已不存在的维度（改表后老存档自愈、点数返还）、
-     * 按当前等级收敛超量分配、算出二级属性；当前气血 / 法力按新上限往下夹（存档值，登录时旧上限视为 0，同基线 RescaleCurrent），
+     * 玩家实例建好后调用一次（进场与接管都会走到）：算出二级属性；已分配点原样带着，不清不返还（{@link AttributeRules#evaluatePool}）。
+     * 当前气血 / 法力按新上限往下夹（存档值，登录时旧上限视为 0，同基线 RescaleCurrent），
      * 阵亡或没有记录（新号 / 满血时不写）的按上限回满（基线 ApplyClassInitialAttributesOrRevive + TopUpToDerivedMax）。
      */
     public void initializeOnLoad(ScenePlayer player) {
         PlayerAttributes attributes = player.attributes();
-        for (Scheme scheme : attributes.schemes()) {
-            for (Integer dimensionId : List.copyOf(scheme.allocatedView().keySet())) {
-                if (!tables.dimensionExists(dimensionId)) {
-                    scheme.setAllocated(dimensionId, 0);
-                }
-            }
-        }
+        warnAllocationsNotEffective(player);
         recalculate(player, RecalcReason.LOAD);
         Derived derived = attributes.derived();
         PlayerRevive.Result vitals = PlayerRevive.reviveIfDead(attributes.health(), attributes.mana(),
@@ -191,14 +181,34 @@ public final class AttributeService {
         attributes.setMana(vitals.mana());
     }
 
+    /** 加载不改写加点，改表缩点、降级、版本回滚在线上看得见的痕迹只有这两条告警；只在加载时打，免得每次写操作重复刷。 */
+    private void warnAllocationsNotEffective(ScenePlayer player) {
+        int level = level(player);
+        String playerId = Long.toUnsignedString(player.playerId());
+        for (Scheme scheme : player.attributes().schemes()) {
+            for (AttributePoolTable pool : tables.playerPools()) {
+                PoolState state = poolState(scheme, pool, level);
+                if (!state.effective()) {
+                    log.warn("[PlayerAttribute] metric=allocation_not_effective kind=pool player_id={} scheme={} pool={} state={} "
+                                    + "dimension_cap={}; stored allocation carried as-is, pool counts as 0",
+                            playerId, scheme.id(), pool.getId(), state, pool.getDimensionCap());
+                }
+            }
+            List<Integer> unknown = scheme.allocatedView().keySet().stream()
+                    .filter(dimensionId -> tables.playerPoolIdOf(dimensionId) == 0).toList();
+            if (!unknown.isEmpty()) {
+                log.warn("[PlayerAttribute] metric=allocation_not_effective kind=unknown_dimension player_id={} scheme={} "
+                                + "dimensions={}; carried as-is, never effective, counted as spent",
+                        playerId, scheme.id(), unknown);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ 重算
 
     void recalculate(ScenePlayer player, RecalcReason reason) {
         PlayerAttributes attributes = player.attributes();
         int level = level(player);
-        if (reason == RecalcReason.LOAD || reason == RecalcReason.LEVEL_CHANGED) {
-            convergeOverAllocation(player, attributes, level);
-        }
         Scheme scheme = attributes.activeScheme();
         ClassTable classRow = tables.classRow(player.classId());
 
@@ -219,7 +229,7 @@ public final class AttributeService {
                 acc.addLinear(dimension, natural);
             }
             acc.addLinear(dimension, equipmentBonus.primary(dimension.getId()));
-            long allocated = scheme != null ? scheme.allocated(dimension.getId()) : 0;
+            long allocated = effectiveAllocated(scheme, dimension, level);
             if (allocated == 0) {
                 continue;
             }
@@ -280,26 +290,6 @@ public final class AttributeService {
         }
         attributes.setHealth(health);
         attributes.setMana(mana);
-    }
-
-    /**
-     * 已分配 &gt; 总量的收敛：等级下降（GM / 回档 / 上限下调后读存档压回）或改表缩点后，某方案某池的已分配可能超过总量。
-     * 整池清零返还（不按比例裁剪：结果不可预期），所有方案都检查，只管角色池。
-     */
-    private void convergeOverAllocation(ScenePlayer player, PlayerAttributes attributes, int level) {
-        for (AttributePoolTable pool : tables.playerPools()) {
-            long total = AttributeRules.totalPoints(AttributeTables.toRule(pool), level, 0);
-            for (Scheme scheme : attributes.schemes()) {
-                if (usedPoints(scheme, pool.getId()) <= total) {
-                    continue;
-                }
-                for (AttributeDimensionTable dimension : tables.dimensionsOf(pool.getId())) {
-                    scheme.setAllocated(dimension.getId(), 0);
-                }
-                log.warn("已分配超总量，整池清零返还 player={} pool={} scheme={} total={}",
-                        player.playerId(), pool.getId(), scheme.id(), total);
-            }
-        }
     }
 
     /**
@@ -391,22 +381,20 @@ public final class AttributeService {
         if (pool == null) {
             return null;
         }
-        int level = level(player);
-        long total = AttributeRules.totalPoints(AttributeTables.toRule(pool), level, 0);
         Scheme scheme = player.attributes().scheme(schemeId);
-        long used = scheme != null ? usedPoints(scheme, pool.getId()) : 0;
+        PoolState state = poolState(scheme, pool, level(player));
         Map<Integer, Integer> alloc = new LinkedHashMap<>();
         for (AttributeDimensionTable dim : tables.dimensionsOf(pool.getId())) {
             long pts = scheme != null ? scheme.allocated(dim.getId()) : 0L;
             alloc.put(dim.getId(), (int) Math.min(pts, AttributeRules.UINT32_MAX));
         }
-        long remaining = total > used ? total - used : 0L;
-        return new SchemeAllocationSummary(alloc, (int) remaining, (int) total);
+        return new SchemeAllocationSummary(alloc, (int) state.remaining(), (int) state.total());
     }
 
     public long playerPoolResetCostGold(ScenePlayer player) {
         AttributePoolTable pool = primaryPlayerPool();
-        return pool == null ? 0L : resetCost(pool, level(player));
+        int level = level(player);
+        return pool == null ? 0L : resetCost(pool, level, poolState(player.attributes().activeScheme(), pool, level));
     }
 
     public long switchCooldownUntil(ScenePlayer player) {
@@ -445,42 +433,42 @@ public final class AttributeService {
             }
         }
         int level = level(player);
-        long total = AttributeRules.totalPoints(AttributeTables.toRule(pool), level, 0);
+        PoolState state = poolState(existing, pool, level);
         Map<Integer, Long> finalTarget = new LinkedHashMap<>();
         long newUsed = 0L;
-        long oldUsed = 0L;
         boolean decreased = false;
+        boolean changed = false;
         for (Map.Entry<Integer, Long> e : current.entrySet()) {
             int dimId = e.getKey();
             long curVal = e.getValue();
-            oldUsed += curVal;
             long want = target.containsKey(dimId) ? Integer.toUnsignedLong(target.get(dimId)) : 0L;
             newUsed += want;
-            if (want < curVal) {
-                decreased = true;
-            }
+            decreased |= want < curVal;
+            changed |= want != curVal;
             finalTarget.put(dimId, want);
         }
         if (!AttributeRules.isUnlocked(AttributeTables.toRule(pool), level) && newUsed > 0) {
             return new PreparedSchemeAllocation(
                     com.game.table.SkillErrorTip.skill_error.kSkillLoadoutAttributeInvalid_VALUE, 0, 0L, false, Map.of());
         }
-        if (newUsed > total) {
+        if (newUsed + state.foreignUsed() > state.total()) {
             return new PreparedSchemeAllocation(
                     com.game.table.SkillErrorTip.skill_error.kSkillLoadoutAttributeInvalid_VALUE, 0, 0L, false, Map.of());
         }
+        // 不生效的池改动任何一项都算洗点重配（免费），不能当成「在原加点上只增不减」
+        boolean needsReset = decreased || (!state.effective() && changed);
         long resetGold = 0L;
-        if (decreased) {
+        if (needsReset) {
             if (!resetIfNeeded) {
                 return new PreparedSchemeAllocation(
                         com.game.table.SkillErrorTip.skill_error.kSkillLoadoutAttributeResetRequired_VALUE, 0, 0L, false, Map.of());
             }
-            resetGold = oldUsed > 0 ? resetCost(pool, level) : 0L;
+            resetGold = state.knownUsed() > 0 ? resetCost(pool, level, state) : 0L;
             if (resetGold > 0 && !player.wallet().canAffordGoldWithBind(resetGold)) {
                 return new PreparedSchemeAllocation(GOLD_NOT_ENOUGH, 0, 0L, false, Map.of());
             }
         }
-        return new PreparedSchemeAllocation(0, pool.getId(), resetGold, decreased, finalTarget);
+        return new PreparedSchemeAllocation(0, pool.getId(), resetGold, needsReset, finalTarget);
     }
 
     public UnifiedCommitResult commitSchemeAllocationAndSwitch(ScenePlayer player, int schemeId, String schemeName,
@@ -538,7 +526,8 @@ public final class AttributeService {
         var expDisplay = com.game.scene.progression.BattleProgressionRules.computeLevelExpDisplay(
                 level, player.progression().totalExp(), progressionTables.levelExpRows());
         AttributePanelInfo.Builder panel = AttributePanelInfo.newBuilder()
-                .setSupportEffects(com.game.scene.skill.CharacterSupport.build(player))
+                .setSupportEffects(com.game.scene.skill.CharacterSupport.build(player, activeSeason.getAsInt()))
+                .setEquipmentEffects(attributes.equipment().effects())
                 .setLevel(level)
                 .setTotalExp(expDisplay.totalExp())
                 .setCurrentLevelExp(expDisplay.currentLevelExp())
@@ -552,26 +541,26 @@ public final class AttributeService {
             panel.setSwitchCooldownUntil(attributes.lastSwitchTime() + cooldown);
         }
         for (AttributePoolTable pool : tables.playerPools()) {
-            PoolRule rule = AttributeTables.toRule(pool);
-            long total = AttributeRules.totalPoints(rule, level, 0);
-            long used = scheme != null ? usedPoints(scheme, pool.getId()) : 0;
+            PoolState state = poolState(scheme, pool, level);
             panel.addPools(AttributePoolInfo.newBuilder()
                     .setPoolId(pool.getId())
-                    .setTotal((int) total)
-                    .setRemaining((int) (total > used ? total - used : 0))
+                    .setTotal((int) state.total())
+                    .setRemaining((int) state.remaining())
                     .setDimensionCap(pool.getDimensionCap())
-                    .setUnlocked(AttributeRules.isUnlocked(rule, level))
+                    .setUnlocked(AttributeRules.isUnlocked(AttributeTables.toRule(pool), level))
                     .setUnlockLevel(pool.getUnlockLevel())
-                    .setResetCostGold(resetCost(pool, level)));
+                    .setResetCostGold(resetCost(pool, level, state)));
         }
         for (AttributeDimensionTable dimension : tables.playerDimensions()) {
+            // 已分配照发存储值（池不生效时玩家也看得到自己的加点还在），value 只算生效的那部分
             long allocated = scheme != null ? scheme.allocated(dimension.getId()) : 0;
             AttributeDimensionInfo.Builder info = AttributeDimensionInfo.newBuilder()
                     .setDimensionId(dimension.getId())
                     .setPoolId(dimension.getPoolId())
                     .setAllocated((int) allocated)
                     .setBonus((int) Math.min(0xffff_ffffL, attributes.equipment().primary(dimension.getId())))
-                    .setValue(com.game.scene.equip.EquipmentRules.add(Integer.toUnsignedLong(dimension.getBasePerLevel()) * level + allocated,
+                    .setValue(com.game.scene.equip.EquipmentRules.add(
+                            Integer.toUnsignedLong(dimension.getBasePerLevel()) * level + effectiveAllocated(scheme, dimension, level),
                             attributes.equipment().primary(dimension.getId())))
                     .setSort(dimension.getSort());
             AttributePoolTable pool = tables.poolOf(dimension);
@@ -599,7 +588,8 @@ public final class AttributeService {
         Map<Integer, com.game.table.EquipAttributeTable> combatRows = new java.util.HashMap<>();
         equipment.tables().attributes().stream().filter(a -> a.getEffect() == 5 && com.game.scene.equip.EquipmentRules.accepted(a))
                 .forEach(a -> combatRows.merge(a.getEffectParam(), a, (left, right) -> displayOrder.compare(left, right) <= 0 ? left : right));
-        combatRows.values().stream().filter(a -> !a.getName().isEmpty())
+        var effects = attributes.equipment().effects();
+        combatRows.values().stream()
                 .sorted(java.util.Comparator.comparing(com.game.table.EquipAttributeTable::getSort, Integer::compareUnsigned)
                         .thenComparingInt(com.game.table.EquipAttributeTable::getEffectParam)).forEach(a -> {
                     int id = a.getEffectParam();
@@ -607,8 +597,17 @@ public final class AttributeService {
                     long value = (long) attributes.combat().getField(field);
                     long base = classRow == null ? 0 : (id == 1 || id == 2) ? classRow.getInitCritchance()
                             : (id == 14 || id == 15) ? classRow.getInitResistance() : 0;
-                    long total = com.game.scene.equip.EquipmentRules.add(value, base < 0 ? Long.MAX_VALUE : base);
-                    panel.addCombat(com.game.proto.CombatAttributeInfo.newBuilder().setCombatId(id)
+                    // 这一行是整数百分点；固定词条的万分比折进来，细数在 equipment_effects 里全量下发。
+                    int fixedBps = switch (id) {
+                        case 1 -> effects.getPhysicalCritBps();
+                        case 2 -> effects.getMagicCritBps();
+                        case 14 -> effects.getMagicResistBps();
+                        case 15 -> effects.getPhysicalResistBps();
+                        default -> 0;
+                    };
+                    long total = com.game.scene.equip.EquipmentRules.add(
+                            com.game.scene.equip.EquipmentRules.add(value, base < 0 ? Long.MAX_VALUE : base), fixedBps / 100);
+                    panel.addCombat(com.game.proto.CombatAttributeInfo.newBuilder().setCombatId(id).setAttributeId(a.getId())
                             .setValue(a.getPercent() != 0 ? Math.min(100, total) : total)
                             .setPercent(a.getPercent() != 0).setSort(a.getSort()));
                 });
@@ -643,7 +642,7 @@ public final class AttributeService {
         Map<Integer, Long> sortedTarget = new TreeMap<>(Integer::compareUnsigned);
         target.forEach((dimension, points) -> sortedTarget.put(dimension, Integer.toUnsignedLong(points)));
         int level = level(player);
-        long remaining = remaining(scheme, pool, level);
+        long remaining = poolState(scheme, pool, level).remaining();
         Validation validation = AttributeRules.validateAllocation(AttributeTables.toRule(pool), level, current,
                 sortedTarget, remaining);
         if (validation.error() != AllocError.OK) {
@@ -656,7 +655,10 @@ public final class AttributeService {
         return 0;
     }
 
-    /** 洗点：清空当前方案里该池全部分配，点数返还；按表扣金币（先扣费成功再清点，扣费失败什么都不动）。 */
+    /**
+     * 洗点：清空当前方案里该池本版本认识的维度，点数返还；按表扣金币（先扣费成功再清点，扣费失败什么都不动），池不生效时免费。
+     * 不认识的键不归这个池，原样留着；只剩这种键时回「无可洗」，不能收了钱却什么都没清。
+     */
     public int reset(ScenePlayer player, int poolId) {
         int writable = checkWritable(player);
         if (writable != 0) {
@@ -670,13 +672,19 @@ public final class AttributeService {
         if (scheme == null) {
             return SCHEME_NOT_FOUND;
         }
-        if (usedPoints(scheme, poolId) == 0) {
+        int level = level(player);
+        PoolState state = poolState(scheme, pool, level);
+        if (state.knownUsed() == 0) {
             return NOTHING_TO_CHANGE;
         }
-        long cost = resetCost(pool, level(player));
+        long cost = resetCost(pool, level, state);
         int paid = payGold(player, cost, AssetAudit.Reason.ATTRIBUTE_RESET);
         if (paid != 0) {
             return paid;
+        }
+        if (!state.effective()) {
+            log.warn("[PlayerAttribute] metric=allocation_reset_free_ineffective player_id={} pool={} scheme={} state={} dimension_cap={}",
+                    Long.toUnsignedString(player.playerId()), poolId, scheme.id(), state, pool.getDimensionCap());
         }
         for (AttributeDimensionTable dimension : tables.dimensionsOf(poolId)) {
             scheme.setAllocated(dimension.getId(), 0);
@@ -722,7 +730,7 @@ public final class AttributeService {
             order.add(dimensionId);
             weights.add(i < plan.getWeightCount() ? Integer.toUnsignedLong(plan.getWeight(i)) : 1L);
         }
-        long remaining = remaining(scheme, pool, level);
+        long remaining = poolState(scheme, pool, level).remaining();
         if (remaining == 0) {
             return new AutoAllocation(NOTHING_TO_CHANGE, Map.of());
         }
@@ -849,6 +857,10 @@ public final class AttributeService {
             return INVALID_PARAMETER;
         }
         int old = player.level();
+        if (old < 0 || old > PlayerLevels.MAX_LEVEL) {
+            log.warn("[PlayerAttribute] GM level set overwrites a carried stored level above the cap: player_id={} stored_level={} cap={} new_level={}",
+                    Long.toUnsignedString(player.playerId()), Integer.toUnsignedString(old), PlayerLevels.MAX_LEVEL, level);
+        }
         player.setLevel(level);
         log.info("GM 设等级 player={} {} -> {}", player.playerId(), old, level);
         recalculate(player, RecalcReason.LEVEL_CHANGED);
@@ -920,28 +932,31 @@ public final class AttributeService {
         return change.ok() ? 0 : change.tipId();
     }
 
-    /** 当前等级下重置本池的金币：低于免费等级免费（0 = 不设免费等级）。 */
-    private static long resetCost(AttributePoolTable pool, int level) {
+    /**
+     * 当前等级下重置本池的金币：低于免费等级免费（0 = 不设免费等级）。池不生效时也免费：不生效来自改表缩点、降级或混版本，
+     * 不是玩家的操作，不能让玩家为一份没有生效的加点付费。
+     */
+    private static long resetCost(AttributePoolTable pool, int level, PoolState state) {
         long freeBelow = Integer.toUnsignedLong(pool.getResetFreeBelowLevel());
-        if (freeBelow > 0 && level < freeBelow) {
+        if (!state.effective() || (freeBelow > 0 && level < freeBelow)) {
             return 0;
         }
         return pool.getResetCostGold();
     }
 
-    private long remaining(Scheme scheme, AttributePoolTable pool, int level) {
-        long total = AttributeRules.totalPoints(AttributeTables.toRule(pool), level, 0);
-        long used = usedPoints(scheme, pool.getId());
-        return total > used ? total - used : 0;
+    /** @param scheme 为 null（当前方案指向不存在的方案）按没有加点算 */
+    private PoolState poolState(Scheme scheme, AttributePoolTable pool, int level) {
+        return AttributeRules.evaluatePool(AttributeTables.toRule(pool), level,
+                scheme == null ? Map.of() : scheme.allocatedView(), tables::playerPoolIdOf);
     }
 
-    /** 方案里某池已用点数（超 uint32 饱和）。 */
-    private long usedPoints(Scheme scheme, int poolId) {
-        long used = 0;
-        for (AttributeDimensionTable dimension : tables.dimensionsOf(poolId)) {
-            used += scheme.allocated(dimension.getId());
+    /** 维度的生效加点：所属池生效时取存储值，否则为 0。 */
+    private long effectiveAllocated(Scheme scheme, AttributeDimensionTable dimension, int level) {
+        if (scheme == null) {
+            return 0;
         }
-        return Math.min(used, AttributeRules.UINT32_MAX);
+        AttributePoolTable pool = tables.playerPool(dimension.getPoolId());
+        return pool != null && poolState(scheme, pool, level).effective() ? scheme.allocated(dimension.getId()) : 0;
     }
 
     private static int level(ScenePlayer player) {
@@ -975,8 +990,8 @@ public final class AttributeService {
         };
     }
 
-    /** 方案名：规则同宝宝名（{@link NameRules}），码点数上限取表。 */
+    /** 方案名：和战法、装备方案名同一份规则（含底线词表与尖括号），码点数上限取表。 */
     boolean isSchemeNameValid(String name) {
-        return NameRules.isValidDisplayName(name, tables.schemeNameMaxLen());
+        return com.game.scene.skill.SkillLoadoutRules.validateSchemeName(name, tables.schemeNameMaxLen());
     }
 }

@@ -10,8 +10,7 @@ import com.game.proto.TipInfoMessage;
  * 同一个码在不同发生点带不同原因串，所以这里按「发生点」列常量，不按码列。
  *
  * <p>码一律取自 {@link GuildTips}（其值来自导表生成的 {@code GuildErrorTip.guild_error} / {@code CommonErrorTip.common_error}），
- * 不手写数字。只有两条是 Java 自有的（基线没有对应发生点）：{@link #OVERLOADED}（工作队列过载，已拍板 in-band 14021）与
- * {@link #FEATURE_UNAVAILABLE}（D13：4.5 / 4.6 的号在 4.4 期间回 in-band 1006）。
+ * 不手写数字。只有 {@link #OVERLOADED}（工作队列过载，已拍板 in-band 14021）是 Java 自有的，基线没有对应发生点。
  */
 public enum GuildTip {
 
@@ -57,7 +56,7 @@ public enum GuildTip {
     ROLE_NOT_ASSIGNABLE(GuildTips.NO_PERMISSION, "role not assignable"),
     /** GetGuildRankByGuild 查不到名次（guild_logic.go:654-656）。 */
     NOT_RANKED(GuildTips.NOT_RANKED, "guild not ranked"),
-    /** 建帮发号失败（guild_logic.go:328-340）。4.4 / 4.5 里唯一的 in-band 故障码（{@link GuildTips#FAULTS}；另一个 14041 属 4.6，还没有发生点）。 */
+    /** 建帮发号失败（guild_logic.go:328-340）：in-band 故障码之一（{@link GuildTips#FAULTS}）。 */
     ID_GENERATOR_UNAVAILABLE(GuildTips.ID_GEN_UNAVAILABLE, "id generator unavailable"),
     /**
      * 4.5：资产指令 op_id 发号失败（发号器未接线 / 出错 / 返回 0，economy_logic.go:386-401；guild-economy-spec §2.2、E6）。
@@ -72,13 +71,6 @@ public enum GuildTip {
     ANNOUNCEMENT_TOO_LONG(GuildTips.ANNOUNCEMENT_TOO_LONG, "announcement too long"),
     /** 归属区为 0 / 查不到（guild_logic.go:160-164；Java D3：player 行缺失或 zone_id = 0）。 */
     HOME_ZONE_UNKNOWN(GuildTips.HOME_ZONE_UNKNOWN, "home zone unknown"),
-
-    // ---- 14013 kGuildZoneMerging（D4：4.4 的闸门恒放行，事务外两条暂不出现） ----
-
-    /** 事务外闸门读失败（fail-closed；guild_logic.go:310-313 mergeFenceTip）。 */
-    MERGE_FENCE_UNREADABLE(GuildTips.ZONE_MERGING, "merge fence unreadable"),
-    /** 事务外闸门命中（guild_logic.go:315-317 mergeFenceTip）、事务内闸门 ErrZoneMerging（guild_manage_logic.go:312-316）。 */
-    ZONE_MERGING(GuildTips.ZONE_MERGING, "zone merging"),
 
     // ---- 14014 / 14015 ----
 
@@ -173,11 +165,10 @@ public enum GuildTip {
     EMBLEM_NOT_UNLOCKED(GuildTips.EMBLEM_NOT_UNLOCKED, "guild emblem not unlocked"),
     EMBLEM_PRICE_CHANGED(GuildTips.EMBLEM_PRICE_CHANGED, "guild emblem price mismatch"),
     NOT_LEADER_EMBLEM(GuildTips.NOT_LEADER, "only leader can manage guild emblem"),
+    EMBLEM_UNLOCK_PENDING(GuildTips.ASSET_PENDING, "guild emblem unlock already pending"),
 
     // ---- 通用段 ----
 
-    /** Java 自有（D13）：4.5 / 4.6 的经济、活动 10 个号在 4.4 期间回 in-band 1006，写进各自应答的 error_message。 */
-    FEATURE_UNAVAILABLE(GuildTips.FEATURE_UNAVAILABLE, "guild feature unavailable"),
     /** 捐献 / 兑换的 client_request_id 复用了却换了参数或方法（基线 economy_logic.go clientRequestMismatch）：不写、不带视图。 */
     CLIENT_REQUEST_CONFLICT(GuildTips.INVALID_PARAMETER, "client_request_id reused with different parameters"),
     /**

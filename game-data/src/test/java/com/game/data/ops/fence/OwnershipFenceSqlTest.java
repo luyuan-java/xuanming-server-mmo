@@ -2,7 +2,6 @@ package com.game.data.ops.fence;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyCollection;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
@@ -24,7 +23,6 @@ import com.google.protobuf.UnknownFieldSet;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.List;
-import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -156,11 +154,6 @@ class OwnershipFenceSqlTest {
         assertBlockedClaimRollsBack(() -> ownership.claim(P, false, Duration.ofMillis(100), OwnershipFenceSqlTest::noPause));
     }
 
-    @Test
-    void 历史恢复的SQL行锁拖过预算后回滚_不登记持有也不改资产() throws Exception {
-        assertBlockedClaimRollsBack(() -> ownership.recoverAfterRestore(P, OptionalLong.of(8), OptionalLong.of(1), Duration.ofMillis(100)));
-    }
-
     private void assertBlockedClaimRollsBack(Supplier<Claim> action) throws Exception {
         player(5, true, 0);
         byte[] assets = PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(918)).build().toByteArray();
@@ -174,7 +167,7 @@ class OwnershipFenceSqlTest {
         doAnswer(invocation -> {
             claiming.countDown();
             return invocation.callRealMethod();
-        }).when(store).lockRoutes(anyCollection(), anyList());
+        }).when(store).lockRoutes(anyCollection());
         ownership = new AdminOwnership(store, db.tx(), (p, e) -> calls.add("takeover:" + p + ":" + e),
                 (p, e) -> CompletableFuture.completedFuture(true), new DataMetrics(new SimpleMeterRegistry()));
         try (var executor = Executors.newFixedThreadPool(2)) {
@@ -245,116 +238,6 @@ class OwnershipFenceSqlTest {
         ownership.release(P);
         assertThat(store.claimOwnership(P, Duration.ofSeconds(2))).isEqualTo(new ClaimResult.Claimed(2));
         assertThat(store.loadState(P)).isEqualTo(historical);
-    }
-
-    @Test
-    void SQL归属PITR回退到零_独立审核旧纪元上界禁止复用仍存活实例的epoch() {
-        // SQL 恢复到旧备份；epoch 1 的旧实例及其上界证据独立于该备份保留，不能从回退 SQL 猜出上界。
-        player(0, true, 0);
-        long auditedOldUpperBound = 1;
-        PlayerRow zombie = new PlayerRow();
-        zombie.setPlayerId(P);
-        zombie.setOwnerEpoch(auditedOldUpperBound);
-        byte[] assets = PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(918)).build().toByteArray();
-        db.putState(P, assets, 0, 1234);
-
-        Claim recovered = ownership.recoverAfterRestore(P, OptionalLong.of(auditedOldUpperBound), OptionalLong.of(1), Duration.ofSeconds(2));
-        assertThat(recovered).isEqualTo(new Claim.Claimed(2, false));
-        assertThat(owner().ownerEpoch()).isGreaterThan(auditedOldUpperBound);
-        Boolean heldSaved = db.tx().execute(s -> store.saveStateHeld(zombie, PlayerState.getDefaultInstance()));
-        Boolean releasedSaved = db.tx().execute(s -> store.saveStateAndRelease(zombie, PlayerState.getDefaultInstance()));
-        assertThat(heldSaved).isFalse();
-        assertThat(releasedSaved).isFalse();
-        Boolean staleRelease = db.tx().execute(status -> store.releaseOwnership(P, auditedOldUpperBound));
-        assertThat(staleRelease).isFalse();
-        assertThat(store.renewOwnerLeases(List.of(new OwnerLease(P, auditedOldUpperBound))))
-                .containsExactly(new OwnerLease(P, auditedOldUpperBound));
-        assertThat(store.handOffOwnership(zombie, PlayerState.getDefaultInstance(),
-                System.currentTimeMillis() + 30_000, System.currentTimeMillis(), Duration.ofSeconds(2)))
-                .isInstanceOf(HandOffResult.Fenced.class);
-        assertThat(db.jdbc().queryForObject("SELECT data FROM player_state WHERE player_id=?", byte[].class, P))
-                .containsExactly(assets);
-        assertThat(db.jdbc().queryForObject("SELECT saved_epoch FROM player_state WHERE player_id=?", Long.class, P)).isZero();
-        ownership.release(P);
-    }
-
-    @Test
-    void 历史恢复缺少或非法审核上界拒绝_已知零上界有效且SQL当前值仍须递增() {
-        player(5, true, 0);
-        byte[] assets = PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(918)).build().toByteArray();
-        db.putState(P, assets, 3, 1234);
-        OwnerState before = owner();
-        for (OptionalLong floor : new OptionalLong[]{null, OptionalLong.empty(), OptionalLong.of(-1), OptionalLong.of(Long.MAX_VALUE)}) {
-            assertThat(ownership.recoverAfterRestore(P, floor, OptionalLong.of(1), Duration.ofSeconds(2))).isInstanceOf(Claim.Failed.class);
-            assertThat(owner()).isEqualTo(before);
-            assertThat(ownership.heldCount()).isZero();
-            assertStateBytes(assets, 3);
-        }
-        assertThat(ownership.recoverAfterRestore(42, OptionalLong.of(0), OptionalLong.of(1), Duration.ofSeconds(2))).isEqualTo(new Claim.NotFound());
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(0), OptionalLong.of(1), Duration.ofSeconds(2))).isEqualTo(new Claim.Claimed(6, false));
-        assertThat(ownership.epochOf(P)).hasValue(6);
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(0), OptionalLong.of(1), Duration.ofSeconds(2))).isEqualTo(new Claim.Online(6));
-        assertStateBytes(assets, 3);
-        ownership.release(P);
-    }
-
-    @Test
-    void 历史恢复正long上界拒绝溢出_可安全抵达最大值且资产不变() {
-        player(Long.MAX_VALUE, true, 0);
-        byte[] assets = PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(918)).build().toByteArray();
-        db.putState(P, assets, 3, 1234);
-        OwnerState before = owner();
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(1), OptionalLong.of(1), Duration.ofSeconds(2))).isInstanceOf(Claim.Failed.class);
-        assertThat(owner()).isEqualTo(before);
-        assertThat(ownership.heldCount()).isZero();
-        assertStateBytes(assets, 3);
-
-        db.jdbc().update("UPDATE player SET owner_epoch=0 WHERE player_id=?", P);
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(Long.MAX_VALUE - 1), OptionalLong.of(1), Duration.ofSeconds(2)))
-                .isEqualTo(new Claim.Claimed(Long.MAX_VALUE, false));
-        assertThat(owner().ownerEpoch()).isEqualTo(Long.MAX_VALUE);
-        assertStateBytes(assets, 3);
-        ownership.release(P);
-    }
-
-    @Test
-    void 历史恢复租约等于当前时刻仍持有_严格过期或已释放才可推进() {
-        long now = 1_000_000;
-        // 不用 StrictClock，精确验证 == now 的协议边界，避免真实墙钟经过导致测试偶然过期。
-        store = new PlayerStore(db.playerMapper, () -> now, db.transactionManager);
-        ownership = new AdminOwnership(store, db.tx(), (p, e) -> calls.add("takeover:" + p + ":" + e),
-                (p, e) -> CompletableFuture.completedFuture(true), new DataMetrics(new SimpleMeterRegistry()));
-        player(5, false, now);
-        byte[] assets = PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(918)).build().toByteArray();
-        db.putState(P, assets, 3, 1234);
-        OwnerState before = owner();
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(9), OptionalLong.of(1), Duration.ofSeconds(2))).isEqualTo(new Claim.Online(5));
-        assertThat(owner()).isEqualTo(before);
-        assertThat(ownership.heldCount()).isZero();
-        assertStateBytes(assets, 3);
-
-        db.jdbc().update("UPDATE player SET owner_lease_until=? WHERE player_id=?", now - 1, P);
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(9), OptionalLong.of(1), Duration.ofSeconds(2))).isEqualTo(new Claim.Claimed(10, false));
-        assertStateBytes(assets, 3);
-        ownership.release(P);
-        db.jdbc().update("UPDATE player SET owner_lease_until=? WHERE player_id=?", now + 60_000, P);
-        assertThat(ownership.recoverAfterRestore(P, OptionalLong.of(9), OptionalLong.of(1), Duration.ofSeconds(2))).isEqualTo(new Claim.Claimed(11, false));
-        assertStateBytes(assets, 3);
-        assertThat(calls).isEmpty();
-        ownership.release(P);
-    }
-
-    @Test
-    void 历史恢复禁止外层事务吞掉预算_归属和资产零变化() {
-        player(5, true, 0);
-        byte[] assets = PlayerState.newBuilder().setCurrency(CurrencyState.newBuilder().addBalances(918)).build().toByteArray();
-        db.putState(P, assets, 3, 1234);
-        OwnerState before = owner();
-        Claim refused = db.tx().execute(s -> ownership.recoverAfterRestore(P, OptionalLong.of(9), OptionalLong.of(1), Duration.ofSeconds(2)));
-        assertThat(refused).isInstanceOf(Claim.Failed.class);
-        assertThat(owner()).isEqualTo(before);
-        assertThat(ownership.heldCount()).isZero();
-        assertStateBytes(assets, 3);
     }
 
     private void assertStateBytes(byte[] expected, long savedEpoch) {
@@ -480,7 +363,7 @@ class OwnershipFenceSqlTest {
 
     /**
      * T-F2（审计 OPS-13）：运维持有期间玩家登录——login 进游戏调 {@code claimOwnership}，撞上 Held(运维的 epoch)，它发的让出请求
-     * {@code OwnerTakeover{E'}} 没有任何 scene 持有（game-data 不订阅频道），所以 3 s 后回 2005。这里用 login 自己的 PlayerStore 直接验判定。
+     * {@code OwnerTakeover{E'}} 没有任何 scene 持有（game-data 不订阅频道），所以先受理、由 gate 接着等到释放。这里用 login 自己的 PlayerStore 直接验判定。
      */
     @Test
     void 运维持有期间_login的夺权得到Held带运维的epoch_归属原样_续约后依旧_释放后才夺到_反过来运维看到的是在线() {

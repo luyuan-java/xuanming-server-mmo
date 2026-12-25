@@ -1,5 +1,162 @@
 # 双版本对账本（PARITY）
 
+## 2026-12-24 问道式两段独立计时：攻击演出时间与指令收集时间彻底分离（`player_battle.proto` 新增字段）
+
+起因：此前攻击演出与下一回合倒计时共用同一个计时器，全自动多单位演出会吞掉倒计时且演出期间点自动会掐断动画。现改为「攻击演出阶段 `[now, action_window_start_ms)` + 指令收集阶段 `[action_window_start_ms, action_deadline_ms)`」两段独立计时。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 协议：`BattleStateS2C.action_window_start_ms = 52`、`SetAutoBattleResponse.action_deadline_ms = 2` 与 `action_window_start_ms = 3` | 已做（12-24，工作区，未提交）：`proto/battle/player_battle.proto` | 已增量同步到 `game-proto/src/main/proto/proto/battle/player_battle.proto` 并 `clean install` 重建（未改 `SOURCE.properties`） | 已对齐（待 C++ 提交后全量 `ContractSync` 收口） |
+| 常量与演出时长估算：`kAutoCommandWindowMs = 3000`、`TurnBattleEngine::EstimateTurnPlaybackMs`（与 TurnPlan 1.0x 拍表逐条同构）及 `BuildStateSnapshot` 清零 `action_window_start_ms` | 已做（12-24）：`turn_battle_constants.h`、`turn_battle_engine.{h,cpp}` | 已对齐：`BattleConstants.AUTO_COMMAND_WINDOW_MS = 3000`、`TurnBattleEngine.estimateTurnPlaybackMs`、`buildStateSnapshot` 清零；补 `TurnBattleRoundTest.攻击演出时长估算与TurnPlan拍表同构` 与 `TurnBattleInvariantTest` 断言 | 已对齐 |
+| 回放录制剥离实时字段：`action_window_start_ms` 与 `action_deadline_ms` 一并清零 | 已做（12-24）：`battle_replay_recorder.cpp` `ClearLiveOnlyFields` | 已对齐：`BattleReplayRecorder.stripLive` 增加 `clearActionWindowStartMs()`；`BattleReplayRecorderTest` / `BattleReplayRoomTest` 补零值断言（确定性字节 SHA-256 不变） | 已对齐 |
+| 房间两段独立计时：`ArmRoundTimer(playbackMs)`、`RearmCommandWindow`、`SetAutoBattle`（演出期内点自动不抢跑结算、改排演出结束后 3s 缓冲；取消自动保留 `action_window_start_ms` 重装完整手动窗口并回填响应）、`HostDisconnectedPlayer` 走 `RearmCommandWindow`、全部快照/终局路径同步回填/清零 | 已做（12-24）：`battle_room_manager.{h,cpp}` | 已对齐：`BattleRoom.actionWindowStartMs`、`BattleRoomServiceImpl`（`armRoundTimer`、`rearmCommandWindow`、`setAuto`、`hostDisconnectedPlayer`、`armPrepTimer`、`resolveRound`、`beginResultCommit`、`fullState`）；更新 `RoundTimerTest`、`DirectAttachTest`、`ClientActionsTest`、`CreateBattleTest`、`BattleTacticalPrepRoomTest`、`BattleViewsTest`、`BattleNodeEndToEndTest` | 逻辑已对齐（差异：Java 普通手动窗口仍沿用既有 `BattleConstants.ROUND_DURATION_MS = 6s`，首领试炼 `18s`） |
+
+## 2026-12-24 挂机月卡离线托管参战与取消自动重装手动窗口（`battle_data.proto` 新增字段 37/38）
+
+起因：挂机月卡离线托管参战需要开局即自动并计入有效参战、战斗中途断线按到期时刻转托管；全自动房间取消自动后原回合计时器仍按挂机间隔触发，玩家来不及手动出手。设计见 C++ 仓 `docs/design/afk-offline-hosted-battle.md`。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 协议：`BattlePlayerSnapshot` 新增 `offline_hosted = 37` 与 `afk_hosting_until_ms = 38` | 已做（12-24，工作区，未提交）：`proto/battle/battle_data.proto` | 已同步字段 37/38 到 `game-proto/src/main/proto/proto/battle/battle_data.proto` 并重新生成（因两仓工作区均有其他未提交改动且 C++ 未提交，未跑全量 `ContractSync`，未改 `SOURCE.properties`） | 已对齐（待 C++ 提交后全量 `ContractSync` 收口） |
+| 取消自动重装手动窗口：`SetAutoBattle(enabled=false)` 把房间从「全员就绪」翻回「未就绪」时取消回合 timer 并按手动窗口重装；已未就绪再取消不重装；开启自动翻转立即结算不变 | 已做（12-24）：`battle_room_manager.cpp` `HandleSetAutoBattle`（普通 `kActionTimeoutMs = 25s` / 首领试炼 `kBossTrialActionTimeoutMs = 18s`） | 已对齐逻辑：`BattleRoomServiceImpl.setAuto` 调用 `room.roundTimer.cancel(); armRoundTimer(room);`；更新 `RoundTimerTest` 既有 2 项旧断言并覆盖重装与幂等 | 逻辑已对齐（差异：Java 普通手动窗口沿用既有 `BattleConstants.ROUND_DURATION_MS = 6s`，首领试炼 `18s`） |
+| 开局离线托管快照：`offline_hosted = true` 开局真人及有技能灵宠保持 `is_auto = true`，计入 `enteredPlayers` 与 `explicitAutoPlayers`（参战判定与在线一致），不进 `aiControlledPlayers`（重连可取消、照常个人结算） | 已做（12-24）：`turn_battle_engine.cpp` | 已做：`TurnBattleEngine.java`（工作区已有实现，已补 `TurnBattleInitTest.offlineHostedSnapshotStartsAutoAndCountsAsParticipation` 校验开局托管、带技能灵宠保持自动、参战事实与可取消） | 已对齐 |
+| 中途断线转托管：建房记录非 0 `afk_hosting_until_ms`；参战者直连断开（非观众）且 `now < until`、房间未进入终局时调引擎置自动；若由未就绪翻为全员就绪则取消回合 timer 并按挂机间隔重装（不在断连回调里同步结算） | 已做（12-24）：`battle_room_manager.cpp` `DetachDirectConnection`、`HostDisconnectedPlayer` | 已对齐：`BattleRoom.afkHostingUntilMs`、`BattleRoomServiceImpl.createBattle` / `detachDirect` / `hostDisconnectedPlayer`；补 `DirectAttachTest.参战者断线时挂机月卡有效才转自动_全员就绪按挂机间隔重装且不同步结算` | 已对齐 |
+| 场景 `PrepareBattle` 填 `offline_hosted` | 已做（12-24）：`player_battle.cpp:1873` | 已对齐：`PlayerBattleService.prepare` 对 `ConnectionLostHold.isHosting` 放行并填 `offline_hosted = true`（普通 25s 断线保留仍回 `1006`）；`SceneNode.battleRouting` / `BattleFixture.routing` 回落到 `lostSession`；`PrepareBattleTest` 拆为普通保留 1006 与离线托管放行两例 | 已对齐 |
+| `match` 离线托管预检、成局盖章与 PVP 开关 | 已做（12-24）：`go/match/internal/{playercontract,team,logic,config}` | 已对齐：`MatchProperties.offlineHostedPvp`（默认 `false`）、`PlayerStatusReader.afkPassExpiryMs` / `RedisPlayerStatusReader.parseAfkPassExpiryMs`、`OfflineHostedRules`、`DefaultMemberPrecheck`（非发起人 + 月卡未到期 + `ONLINE` 位置记录；发起人必须在线）、`MatchTeamServiceImpl`、`ActivityBattleService`、`GatherPipeline`、`GlobalMatchService`（成局不放行清 `offline_hosted` 与 `afk_hosting_until_ms`，放行盖到期毫秒）；补 `OfflineHostedRulesTest`、`MemberPrecheckTest` 新例 | 已对齐（差异：Java 以 `presence` 缺失 + `afkPassExpiryMs > now` + 位置记录 `ONLINE` 判托管，等价 Go 的 `DISCONNECTING` 会话 + 月卡） |
+
+## 2026-12-22 战斗直接伤害并成一条结算路径，补齐漏接的规则与幻境奇策口径（零协议改动，配表不变）
+
+起因：C++ 引擎里伤害有两套结算，新旧两条技能路径又各写一遍规则，后加的只接一边。原因、口径、做法与没采用的方案见 C++ 仓 `docs/design/turn-based-battle-server.md` §25。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 直接伤害只走一套结算，职业治疗同样；简化分支删除 | 已做（12-22，工作区，未编译）：`ResolveConfiguredDamage`、`ResolveConfiguredHeal` | 未做：`TurnBattleEngine`、`ClassSkillExecution`、`EncounterMechanics.dealBossStrike` 仍按 `configured.activeFor` / `hasEffects` 分叉到 `applyLegacyDamage` | TODO |
+| 伤害先过护盾，最后才按当前气血封顶 | 已做（同上） | 一直是这样（`BattleUnit.applyDamage`、`applyLegacyDamage`） | 一致 |
+| 伤害事件带 `absorbed`；贡献与试炼直伤按「掉血 + 护盾吸收」算 | 已做（同上） | 简化分支只看掉血，事件不带 `absorbed` | TODO，随第一行 |
+| 战意渐盛对普攻、旧技能、职业技能、配置化技能、持续伤害都乘 | 已做（同上） | 职业技能的简化分支和旧式中毒、灼烧没乘；其余已乘 | TODO |
+| 普攻首段没打掉气血，不再判连击、反击、反震 | 已做（同上） | 简化分支一律继续判 | TODO |
+| 有效战斗贡献在真正生效时记：护盾挡下伤害记给套盾的人；持续伤害、恢复跳出数值才记；驱散真驱掉才记；唤灵不记 | 已做（同上） | 护盾只记攻击方；持续伤害挂上就记；驱散没驱掉也记；唤灵也记 | TODO |
+| 控制命中给施法者记有效贡献；誓约禁控、切磋禁控在施加效果时判，追击被动与子效果带出的控制也拦得住 | 已做（同上） | 已是这样（`ConfiguredEffects.java`） | 一致 |
+| 幻境奇策 601、612、622、623、631、641、642 与 3 水共鸣按设计原文结算，口径见 §25.3 | 已做（同上） | 幻境奇策 601～643 与五行共鸣的战斗效果还没做（见「2026-11-27 五行幻境 V2」） | TODO，做奇策时照新口径 |
+
+## 2026-12-21 战斗之外返回 tip 码的函数成功也一律回 kSuccess（零协议改动，客户端看到的不变）
+
+起因：12-18 战斗引擎统一成功码之后，C++ 仓按同一判据扫全部 `cpp/libs`、`cpp/nodes`，还剩场景技能可写闸与 gate 换角闸用 0 表示成功 / 放行。改法与「放行回 kSuccess、不改成 optional」的理由见 C++ 仓 `docs/PROGRESS.md` 同日条目。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 技能可写闸（战斗中、冻结、交接、退出时不改技能）可写回 `kSuccess`，调用方与 `kSuccess` 比较；目录的 `upgrade_block_tip_id` 照旧 0 = 不阻挡 | 已做（12-21，工作区，未编译）：`player_skill.cpp` `CheckSkillWritable` 与 4 个调用方；人物修习、流派方案与宝宝修习的应答收尾也改按 `kSuccess` 判 | 未做：`ClassSkillService.checkWritable` 可写回 0，4 个调用方（第 296、343、434、496 行）按 `busy != 0` 判；`SkillCraftService.checkWritable` 回私有 `OK = 0`，5 个调用方（第 282、348、585、690、756 行）按 `busy != OK` 判。`OK` 还用在成功应答的 `tip(OK)` 上，改成功码时成功应答保持现在的样子，别把 1000 写进 `error_message`。`ClassSkillService.busy` 给目录用，0 = 不阻挡，不改 | TODO |
+| gate EnterGame 换角闸放行回 `kSuccess`，路由 lane 发出钩子同约定 | 已做（12-21，工作区，未编译）：`login_admission.h`、`client_entry_admission.cpp`、`client_request_lane.cpp` | 换角判定在 `game-login` `EnterGameHandler` 里直接回错误，没有「0 = 放行」的判定函数 | 不用改 |
+| 静态守卫 `tools/scripts/tests/test_cpp_tip_success_code.py`（由 `test_cpp_battle_tip_success_code.py` 更名）从只扫战斗扩到 `cpp/libs`、`cpp/nodes` 全部；12-22 加查调用方（连同用例）与应答收尾，不许再与 0 比较；再加查配置表的 tip 格子，不许原样返回 | 已做 | 不涉及 | — |
+| 配置表的 tip 格子没填（0）按坏表回 1002；互斥行填 1000 = 放行，动作要真的执行（12-22） | 已做（工作区，未编译）：技能权限、行为互斥、战斗状态互斥三处，两张互斥表共用 `StateMutexMatrix::SetTableRule` | 一直是这样：`SkillTables.compileMatrixRow`、`SkillRules.checkSkillPermission` | 不用改 |
+| 跨服旅行 `StartTravelHandoff`、`RequestZoneTravel` 已受理回 `kSuccess`，删掉另起名字的 `kTravelAccepted = 0`（12-22） | 已做（工作区，未编译） | `SceneWorld` 用枚举 `ACCEPTED` 表示已受理，拼应答时才换成 id 0，没有混用 | 不用改 |
+| gate 错误信封不带成功码：发出钩子误回 0 时请求不转发，但信封里的 0 客户端会当成功；`SendEnvelope` 把误传的 0 或 `kSuccess` 换成 `kServiceUnavailable` 并记 ERROR（12-25） | 已做（工作区，未编译）：`client_request_lane.cpp` `RejectionEnvelopeTip`，用例在 `routing_identity_test` | `ClientDispatcher.envelopeError`、`failRequest` 的调用方全传具名常量，没有算出来的码 | 不用改 |
+
+## 2026-12-19 场景节点回给玩家的 tip 码按 Tip.xlsx 的 fault 列定性：故障码打 `rpc_inband_fault` 并计数（零协议改动，客户端看到的不变）
+
+起因：Go 服务回的 in-band 故障码由 `serverbase.UnaryInterceptor` 打日志、计数，C++ 场景节点回给玩家的故障码（如 1003）既不计数也没有统一日志。设计见 C++ 仓 `docs/design/tip-code-axis.md` §2.13。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 故障表只从 `Tip.xlsx` 的 fault 列生成，场景侧不手写码集合 | 已做（未导表、未编译）：导表器新增 C++ 产物 `tip/tip_faults.h`（`kFaultTipIds` + `IsFaultTip`），与 `faults.go`、`TipFaults.java` 出自同一份 rows | 现成：`game-table` 已有同源的 `TipFaults`（`ContractSync` 受管），场景直接用它，不另写 | 不用另做产物 |
+| 玩家请求的应答：派发入口在 handler 执行之后、序列化之前读非 Empty 应答的 `error_message.id`（handler、退出闸、GM 闸写的码都读）；是故障码就打 ERROR `rpc_inband_fault method=<服务短名/方法> code=<码>`，`rpc_inband_fault_total{method, code}` 加一；业务拒绝和码 0 不打、不计；`player_id` 不进标签 | 已做（未编译）：`scene_handler.cpp` 的 `ProcessClientPlayerMessage` 调 `PlayerTipSystem::ObserveReplyTip` | 未做。已核（2026-12-19，搜 `game-scene/src/main`）：不引用 `TipFaults`，没有 `rpc_inband_fault` 日志与计数 | TODO |
+| 主动推送的 tip（`SceneClientPlayerCommon/SendTipToClient`）同样定性，方法标签记推送方法本身 | 已做（未编译）：`PlayerTipSystem::SendToPlayer` | 未做：推送走 `SceneWorld.pushTip` | TODO |
+| 热关停回的 1003 不做定性（运维主动关停，不是服务端出错；已由 `killswitch_blocked_total` 计；Go 的热关停在拦截器外层，同样不进 `rpc_inband_fault`） | 已做 | Java 补的时候照这个口径，不要把热关停计成故障 | TODO（随上一行） |
+
+## 2026-12-21 找宗师代工下单时现读目录里他的摊位，不按本节点 5 秒一刷的缓存成交（零协议改动，Redis 布局不变）
+
+起因：一单的价钱由「是不是同队」和「宗师的摊位条款」两样决定。前者 12-18 起为每条请求现读；后者仍取本节点每 5 秒整表刷一次的目录缓存，宗师改价、关「同队免费」、收摊之后的 5 秒里，别的节点照旧条款成交。设计见 C++ 仓 `docs/design/craft-proxy-offline-and-support-enhance.md` §8。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 宗师不在本节点时，成交只认为这条请求现读的目录条目（一次 `HGET`）；读不到（没连上、结果未知、超过 300 毫秒）就回「宗师暂不可用」，不回退到缓存。宗师在本节点时认实体此刻的摊位 | 已做（12-21，工作区，未编译）：`proxy_stall_for_request.h`、`player_craft.cpp` 的 `ReadProxyStallForRequest` / `ResolveSharedProxyStall` | 未做。已核实下单取的是本地快照：`CraftProxyStallDirectory.find` 直接读内存里的 `stalls`（`SkillCraftService`、`EquipmentCraftService` 都经它）。要补：下单前对点名的宗师现读一次目录，读不到就拒 | TODO |
+| 入口对三种代工请求（装备代打预览、提交，技能书代制）先读组队权威、再读摊位、再执行；摊位放在最后读，条款离成交只隔一次应答在路上的时间 | 已做（未编译）：`scene_handler.cpp` 的 `HoldForReadsBeforeDispatch`，`player_team_roster_gate.h` 的 `ProxyMasterNamedBy` | 未做 | TODO |
+| 目录缓存只用来出摊位列表；现读的结果顺手写回缓存（买家被拒后刷新列表看到的就是新条款） | 已做（未编译） | 未做 | TODO |
+| 宗师改条款不等目录确认就回包（当场生效，发布记着重发）：保持不变。理由是设计上的——故障期间按旧条款成交的单没有受损的一方（代工不消耗宗师任何东西），拒绝或拖住改动只会让更多的单按旧条款成交。见设计稿 §8.3、§8.4 第 5 条 | 保持 | Java 同口径；给宗师加接单上限、体力之类之前要回头看这一条 | — |
+| 冒烟场景 `craft-proxy-smoke`：宗师开摊 → 正式下线 → 买家按目录里的条款成交 → 原样重发按重放作答 → 收摊后被拒。宗师必须等到 LeaveGame 的回包再断开，否则 scene 按断线保留把角色留 25 秒、实体照常可写，场景全绿却测不到目录那一支 | 已做（未编译、未运行）：`robot/craft_proxy_smoke_scenario.go`，已进一键冒烟门禁的运行清单 | 未做。Java 版补上「下单前现读」之后，拿这条场景对着 Java 服跑作验收（机器人走的是客户端契约）；Java 版的 GM 发物、正式下线与断线保留的行为都还没核 | TODO |
+
+## 2026-12-19 代打摊位目录的写入要确认、没确认的每个刷新周期重发、在线宗师每次刷新按实体对账（零协议改动，Redis 布局不变）
+
+起因：宗师改手工费、开关「同队免费」、收摊之后往共享目录的写入是发了就不管，丢一次，别的节点就一直按旧条款成交，没有时限。设计见 C++ 仓 `docs/design/craft-proxy-offline-and-support-enhance.md` 第 7 节。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 每次写目录先记下「这名宗师在目录里该是什么」，底层确认写下才摘掉；确认只认最新那次发布 | 已做（未编译）：`player_craft.cpp` 的 `PublishStallUntilConfirmed`、`SendUnconfirmedStallPublish` | 未做。已核（2026-12-19 读 `CraftProxyStallDirectory.syncPlayer`）：`putAsync` / `removeAsync` 完成后不管成败都只调 `finishLocalMutation`，失败不重发 | TODO |
+| 没确认的发布每个刷新周期重发，宗师已离开本节点也照发，直到确认 | 已做（未编译）：`ResendUnconfirmedStallPublishes`，排在这一拍的整表读之前 | 未做 | TODO |
+| 每次整表读回，本节点在线且可写的宗师按实体对账：对不上照实体再发布，实体没开摊而目录里还挂着就删；冻结、交接、退出中的不参与 | 已做（未编译）：`ReconcileLocalStallsWithDirectory` | 未做。已核：`applyRemoteSnapshot` 只避开本地还在途的改动（`localMutationSeq`），不和在线宗师的状态比 | TODO |
+| 冒烟门禁 `team_smoke` 新增 S5b（队员在队伍里点跨区传送，同步回「组队中不能传送」） | 已做（未运行）：`robot/team_smoke_scenario.go` | 226 的在队检查本来就每次现读；Java 版机器人有没有对应步骤未核 | Java 待核 |
+
+## 2026-12-18 按队伍放行或定价的请求先读组队权威再判、找宗师代打下单带愿付上限（改客户端可见协议：两个请求各加一个字段，新增一个提示码）
+
+起因：C++ 版这几处原先按 scene 缓存的队伍号判。缓存会过时；比两个人的队伍号还要求两人在同一个场景节点上，多节点部署时同队免费不生效；提交请求不带价格，宗师调价或离队后买家会付没同意过的钱。设计见 C++ 仓 `docs/design/team-system.md` §F.2 末「按成员关系放行或定价：先读权威再派发」。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 跨区传送（226）在不在队伍里：每次现读组队权威，读不到回 3027，不按缓存放行 | 已做（未编译）：入口先读再派发，`RequestZoneTravel` 只认为这条请求现读的名单；读的时限 1500 毫秒 | 本来就是：`TravelTeamChecks` 每次现读，时限 2 秒，读不到回 3027 | 已对齐（时限各按各的入口预算） |
+| 同队免费代打 / 代制：同不同队只看买家一侧现读的队伍名单里有没有宗师，宗师不必在本节点、不必在线；读不到权威时不免费、按标价收 | 已做（未编译）：`TeamRosterForRequest`；`player_craft.cpp`、`player_equipment_v1.cpp` | 未做。已核（2026-12-18，`game-scene/src/main` 不分大小写搜 `teamFreeProxy`、`viewerGetsFreeProxy`、`teamFreeProxyApplied` 均无命中）：`SkillCraftService`、`EquipmentCraftService` 没有同队免费这条规则，摊位的 `team_free_proxy` 开关也没接。补的时候直接按「现读买家名单」做，不要先做成比缓存的队伍号 | TODO |
+| 摊位列表 `viewer_gets_free_proxy`、装备预览 `team_free_proxy_applied` 按现读的名单标；读不到权威时不标 | 已做（未编译）：`ListCraftProxyStalls`、点名了宗师的 `PreviewEquipmentCraft` 在入口先读 | 未做（同上） | TODO |
+| 愿付上限：`CommitEquipmentCraftRequest.max_proxy_fee_gold = 5`、`CraftSkillBookRequest.max_proxy_fee_gold = 7`，客户端填看到的报价。提交时宗师的收费比它高回 `kEquipProxyFeeChanged`（28039）、什么都不扣；比它低照实际收 | 已做（未编译）；提示码由 `tools/scripts/craft_proxy_fee_changed_tip_xlsx_patch.py` 写进 `Tip.xlsx`，客户端已带上这个字段 | 未做：同步协议和提示码后，两个提交入口在算出代打费之后、扣费之前比一次。不补的话新客户端照常能用，只是 Java 版买家没有这层保护 | TODO |
+
+## 2026-12-18 战斗引擎返回 tip 码的函数成功一律回 kSuccess（零协议改动）
+
+起因：C++ 引擎两种成功码并存（`ValidateAction` 回 1000，另外四个回 0），12-10 新写的投降用例按错了成功码。客户端看到的应答不变：成功照旧不带 `error_message`。改法见 C++ 仓 `docs/PROGRESS.md` 同日「战斗引擎 tip 码函数成功一律返回 kSuccess」。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| `SetActorAuto`、`SubmitSurrenderVote`、`UpdateBattlePrep`、`SubmitBattlePing` 成功由 0 改回 `kSuccess`（1000）；战斗节点调用方与用例一律与 `kSuccess` 比较；守卫 `tools/scripts/tests/test_cpp_tip_success_code.py`（12-21 由 `test_cpp_battle_tip_success_code.py` 更名、扩到全仓）挡住再回 0 | 已做（12-18，工作区，未编译） | `setActorAuto` 早已回 1000。未做：`TurnBattleEngine.java` 第 1508、1523 行（`submitSurrenderVote`）、2004、2098 行（`updateBattlePrep`）、2521 行（`submitBattlePing`）成功仍回 0，改回 `ActionChecks.SUCCESS`；`BattleRoomServiceImpl.java` 第 1047、1107、1158 行按 `errorTip() != 0` 判，改与 `SUCCESS` 比较；`PrepSkillBanBattleEngineTest`、`RankedBattleEngineTest` 按 0 断言成功的同改。C++ 已统一，`docs/porting/battle-engine-spec.md` 的 D2「基线成功返回 0」不再是差异，按现状改写（行号为 12-18 所见） | Java TODO |
+
+## 2026-12-18 帮战守旗阵按成员真实养成登记（场景控制面新增一个 RPC；客户端可见协议只改注释）
+
+设计、查到的问题与逐项做法见 C++ 仓 `docs/planning/guild-play-v2-implementation-plan.md` 末节「守旗阵按成员真实养成登记」。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 守旗登记由场景抓拍本人当前养成：新 RPC `SceneNodeGrpc/CaptureGarrisonSnapshot`（只读；满血满蓝，不带路由、参战 buff、道具、捕捉格、配表指纹；`ai_controlled`、1 队），帮会服在事务之外调用，校验玩家号与 64 KiB 上限；原先存的是写死公式的 60 级模板 | 已做（12-18，工作区，未编译） | 未核：Java 的守旗登记存什么 | TODO |
+| `RegisterGuildWarGarrisonRequest.action`：1 只能登记本人；2 本人下阵，或帮主 / 长老撤下他人；3 帮主 / 长老置顶（只在已占用的槽号间轮换）；其它取值回 `kGuildNoPermission`。冷却按本人上一次登记判，与有没有槽位无关 | 已做 | 未做 | TODO |
+| 守旗阵的全部写者先锁帮会行（守旗阵为空时两人同时登记曾互相覆盖）；踢人、退帮在同一事务删他的槽位；攻旗开局读守旗阵失败不开局（`kGuildWarServiceBusy`），不退回灵脉守卫 | 已做 | 未做 | TODO |
+| 组局：守方的赛季号与周词缀取进攻方这一刻的备战快照，跨季的赛季印不带，清路由、道具、捕捉格、参战 buff、配表指纹；守方按槽位顺序进 1 队、置顶成员是剧本选用者 | 已做 | 未做 | TODO |
+| 引擎只对托管快照放宽：装备效果不合法就不带装备上阵；灵宠已在真人快照或排在前面的守方里就不上场；灵宠数据不合法就跳过；守方灵宠一直托管。真人快照照旧严格拒绝 | 已做 | 未做（`game-battle-engine`） | TODO |
+| 帮战找玩家所在分线的地图清单取灵脉表（安全区主城 + 三座灵脉图），不写死图号（原先写死 1/6/3/4，换图后野外直打在灵脉上被当成普通野外） | 已做 | 未核 | TODO |
+
+## 2026-12-18 备战拒收不在场或正在离开的成员、整队有人被判出局时整队退出匹配、托管收获简报在登录时封口（Java 待做）
+
+设计与分析见 C++ 仓 `docs/design/turn-based-battle-server.md` §23.5、`docs/design/global-match-hierarchical-pools.md`「肇事者在整队里」、`docs/design/player-connection-lost-hold.md` §4.1「结束」；起因是复用实体之前先认领的第三轮复核（`docs/design/player-save-direct-commit.md` §9 第 13 条「第三轮复核」）。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 备战拒收：断线保留与离线托管中（会话号 `kInvalidSessionId`）、断线之后正在退出的成员回 1006，match 判他（或他所在的整队）出局；服务器在搬他回 1004；有活会话但 gate 实例未知回 1003；都在冻结之前 | 已做，`7a42bd5f6` 入库；新单测在 `bag_test`，CI 不跑这个套件 | 未做：`PlayerBattleService.prepare` 组路由时只看 `routing.of(player)`（第 403 行，缺路由回 `SESSION_NOT_FOUND` 1011，是故障码），不看断线保留、正在退出。按 C++ 口径补判，码对齐（行号为 12-18 所见） | TODO |
+| 被判出局的成员在整队里：整队当场退出匹配（整队单关成 5、全部票置 4），只推一条 `MATCH_QUEUE_CANCELED` 并点名（`kTeamMemberNotReady`）；收尾之前有成员的票被别的路径结束时同样整队撤出，不再卡住 | 已做，`7a42bd5f6` 入库；连 TiDB 的两例没跑过 | 未核：`game-match` 的 `Compensation.requeueSurvivors` 只删肇事者的票、其余人照常回队首。整队成员是否随他退出，对照 C++ 仓 `docs/design/team-backfill-matching.md` §2 第 6 条核实后对齐 | TODO |
+| 托管收获简报在登录时封口：`EnterScene` 第 0.6 步（采纳代次之后）封，不看有没有保留可接；托管落点、断开那次登录迟到的路由不封 | 已做，`7a42bd5f6` 入库 | 未做：`AfkPassService.onHostingEnded` 只在 `SceneWorld.resumeConnectionLostHold`（第 4549 行）与保留到期退出（第 4602 行）调用，登录时没有保留可接就不封 | TODO |
+| 复用实体之前先认领的第三轮复核：登记先换、写权后定；旧传送、改派票据、换图与备战、内容被拒的退出存盘、被丢弃实体压着的存盘 | 已做：12-11 的改动 `3ede93711` 入库；12-18 两处（被丢弃实体压着的存盘作废、重新登录期间备战回故障码）未入库、未编译 | 不适用：Java 不复用实体做认领，没有等认领的窗口 | 不适用 |
+
+## 2026-12-18 go/match 与帮会、交易服不再下发中文展示文字：只发码、行 ID 或空名（改客户端可见协议）
+
+规则、协议字段清单与 Java 侧要改的类见 C++ 仓 `docs/design/localization-ui-text-system.md` 第八节（8.1 盘点表、8.3 字段、8.11 Java 清单）。
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| 赛季名、残局称谓、名局录标签只发码：`RankedSeasonInfo.season_name`、`TournamentSeasonView.season_name`、两张赛季存档记录的 `season_name`、`TacticalPuzzleProfileView.honor_title`、`TournamentHighlightEntry.tag_label` 删（`reserved`）；`DeriveHonor` 只返回档位，`ClassifyHighlightTag` 返回 `(标签码, 优先级)` | 已做，`17b25fe83`、`81189e208` 入库 | 未做：`RankedStore`（`setSeasonName` 3 处）、`TournamentStore`（「第 N 赛季·群仙问道赛」）、`TacticalPuzzleSpecValidator`（`HonorInfo` 的称谓）、`TournamentRules.classifyHighlightTag` | TODO |
+| 内置目录只发行 ID：`RankedPresetView.name / role_tag / desc`、`TournamentRewardTierView.desc` 删 | 已做 | 未做：同步协议后写这几个字段的地方编译不过，删掉 | TODO |
+| 领奖邮件标题正文改发 `@@i18n:tbl:TournamentReward:<档位>:mail_title / mail_body` 令牌；表里任一格为空，目录构建失败、拒绝启动；删掉中文缺省文案与长度校验 | 已做，`7a42bd5f6` 入库 | 未做 | TODO |
+| 查不到名字时发空串，客户端显示本地化占位：观战交流、喝彩的发言人，江湖战书与恩怨录的名字；恩怨录收到空名时保留已记下的名字；缺名不播世界公告 | 已做，`3ede93711` 入库；客户端占位 12-18 补齐 | 未做：`SpectateChatService:334`、`TournamentSpectateCheerHub:143`、`JianghuDuelService:116`、`JianghuDuelStore:172`、`MatchFeatureConfiguration:759/762` 的兜底文字改空串（行号为 12-18 所见） | TODO |
+| 观战喝彩的人气、冷却、近期队列搬进 match 私有 Redis，各副本共用；冷却 `SET NX PX` 由 Redis 判；发送后回整份快照 | 已做，`7a42bd5f6` 入库 | 未做：`TournamentSpectateCheerHub` 仍是进程内存，多副本时人气分裂、冷却可绕过 | TODO |
+| 本局参战者不能发喝彩（只拦发不拦拉）；观战房间事实（参战名单、开关、截止时刻）每副本缓存 2 秒，同一场同一时刻只回源一次 | 已做（12-18，未编译、未运行） | 未做 | TODO |
+| 帮会与交易服（12-11～12-12）：帮战兜底名改空串，大事记补帮会号、玩家号与名单（`GuildWarRecentLogView` 14–19），约战捷报改下发 `last_finished_feud`，`GuildWarLeylineView.name`、`GuildWarLiveTargetView.level / pet_name` 删，无主灵脉守方改成守卫副本模板（Dungeon 401–403）里的怪物；`GuildDonateOptionView.name`、`GuildShopGoodsView.name`、`GuildActivityView.name`、`GuildWarMilestoneView.reward_preview`、`WantedSkillBookOrderView.skill_name / scroll_name`、`TradeMarketView.title`、`OfficialSkuView.title` 删，商城 SKU 改发 `grant_*` 发放内容 | 已做，`81189e208`、`3ede93711` 入库 | 未做：`GuildWarService:1716` 的「道友<ID>」兜底，以及写上述已删字段的地方 | TODO |
+
+## 2026-12-11 tip 码清理：缺文案的 61 个码补文案或退役，几处产生方改发准确的码（12-18 补 login 两处；改客户端可见 tip 表）
+
+| 范围 | C++ / Go 权威版 | Java 版 | 状态 |
+|---|---|---|---|
+| `Tip.xlsx`：30 个码退役（27 个没有产生方，3 个换码），新增 2060 `LoginCreatePlayerBusy`、2061 `LoginAccountDeletionBusy`、3029 `SceneChannelUnavailable`、3030 `SceneChannelSwitchCooldown`；12-18 再加 2062 `LoginLegacyGateLoginDisabled`、2063 `LoginGateTicketAccountMismatch` | 已做：C++ 仓 `docs/design/tip-code-axis.md` §2.11。12-11 那批随 `3ede93711` 入库；12-18 的两个码在工作区，待导表 | 12-11 那批已随 `47715501` 同步契约，建角、注销、背包放不下已改发新码。12-18 的两个码等 C++ 仓导表、提交后再跑 `ContractSync` | 部分 TODO |
+| 建角参数非法（职业不存在、性别越界、外观不合法或已退役）回 1005 `kInvalidParameter`，不再回标了 fault 的 2015 | 已做 | 未做：`CreatePlayerHandler.java` 第 288、292、296、311 行仍回 `kLoginUnknownError`，`CreatePlayerHandlerTest` 对应断言同改 | Java TODO |
+| gate 票据发给了别的账号：回 2063 `kLoginGateTicketAccountMismatch`（不标 fault），不再回 2015 | 已做（12-18，待导表） | 未做：`AccountLogin.java` 第 158 行；`TicketAccountAndReconnectTest` 第 63 行断言同改 | Java TODO |
+| `LegacyGateLoginEnabled` 关掉以后，gate 上的口令 / 第三方凭据首认证回 2062 `kLoginLegacyGateLoginDisabled`（不标 fault） | 已做（12-18，待导表） | 不涉及：Java 的 login 没有这条旧路径，网关的同名开关管的是匿名分配 gate | — |
+| 读账号目录失败（不是「账号不存在」）在登录、建角、进游戏三处统一回 2029 `kLoginAccountDataLoadFailed` | 已做 | 未核：Java 源码没有引用 2029，三处读目录失败各回什么要核 | Java TODO |
+| 切线被 scene_manager 拒绝：22（线不可用）→ 3029、23（线满）→ 3006、24（切线冷却）→ 3030，其余 3023 | 已做：C++ `PlayerLifecycleSystem::SceneChangeRejectionTip`，设计见 C++ 仓 `docs/design/world-channel-switch.md` §3.3 | 未做：Java 场景节点（`SceneWorld`、`ClientRequestHandler`）一律回 3023；`SceneAssigner.java` 第 48–49 行的注释已过时 | Java TODO |
+| match 入队回包同时带 `error_code` 与 tip（填同一个码）：故障定性与排空证明改为 tip 优先，match 挂上故障拦截器，补上入队写库结局未知时不 Hold 的缺口（设计见 C++ 仓 `docs/design/tip-code-axis.md` §2.12） | 已做（12-18，Go） | 未核：Java 的 match 入队失败（尤其写库结局未知）是否计成服务端故障、停机排空时是否按结局未知处理 | Java TODO |
+| 2015 `kLoginUnknownError` 退役 | C++ 仓的 C++ / Go 与 Python 版都已不再发 | 上面两条 Java TODO 做完以后，四个版本都不发，按 C++ 仓 `tip-code-axis.md` §4「退役或改名一个码」退役 | 待 Java |
+| Java 文档里的退役码名 | — | `docs/porting/dungeon-mirror-spec.md`、`docs/porting/inventory/modules.md`、`docs/porting/scene-channels-spec.md`、`docs/porting/zone-merge-spec.md`、`docs/reference/mmorpg-client-contract-features.md`、`docs/reference/mmorpg-client-contract-login.md` 还写着已退役的码名（2020、2022、3022、6006 等），按现行码名改 | Java TODO |
+
 ## 2026-12-11 服务端不再下发配置表文字：只发行 ID，客户端按 ID 查表（改客户端可见协议）
 
 | 范围 | C++ / Go 权威版 | Java 版 | 状态 |
@@ -9,6 +166,10 @@
 | 宗师署名拆成 `crafter_title_id` + 纯玩家名 + `crafter_player_id`，有没有署名只看玩家 ID；打造预览补 `proxy_master_player_id`、`proxy_master_title_id` | 已做，未编译（含 `go/trade` 求购单判定） | 未做：`EquipCraftQualityRules` 的拼接与兜底令牌删掉；求购单判定同改 | TODO |
 | 灵宠名只发玩家起的名，没起过为空；起名拦 `@@i18n:` 前缀；改名免费只比已存的自定义名 | 已做，未编译 | 未做 | TODO |
 | `Skill` 表删 `category` 列（字段号 30 保留） | 已做，待导表 | 随导表同步；代码若读 `getCategory()` 改用 `ability_kind` 与 `passive` 推 | TODO |
+| 2026-12-13 续：`SeasonWeeklyAffixView` 删 `name`、`description`、`strategy_tip`（客户端按 `affix_id` 显示，与战斗内共用一份文案）；`SupportSkillPreview` 删 `scope`（能由 `effect_kind` 推出） | 已做，12-15 入库（C++ 仓 `7a42bd5f6`，生成物 `8d07bd0b1`） | 未做：同步协议后 `SeasonService` 周词缀的 `setName` / `setDescription` / `setStrategyTip` 与 `game-battle-engine` `SupportEffectRules` 的 `setScope` 会编译不过，删掉即可 | TODO |
+| 试炼志显示服务端给的不可用原因（战斗中、整本停用），只改客户端 | 已做 | `TrialJournalService` 本来就发 `action_unavailable_reason`、`unavailable_reason` 令牌，无需改动 | 已对齐 |
+
+> 2026-12-18 更新：上表 C++ / Go 一侧都已入库（`81189e208`、`7a42bd5f6`），主分支 CI「C++ 构建门禁」已编过 gate、scene；battle 节点与 C++ 单测仍没有运行记录。
 
 ## 2026-12-11 直连 Go 服务的 gRPC 选点不再只认 READY、号段领段每种一个在途槽、scene 的组队成员关系靠重试与定期对账收敛（零协议改动）
 
@@ -928,7 +1089,7 @@
 | 请求字段规模与负数校验（任一 repeated / map 字段元素数 > 20，或任一有符号整数为负 → 静默丢弃、不回包） | `cpp/libs/engine/core/utils/proto/proto_field_checker.cpp`、`cpp/nodes/scene/handler/rpc/scene_handler.cpp` `ProcessClientPlayerMessage`、`network_constants.h`（`kProtoFieldCheckerThreshold`=20） | `26ceb70ca` | game-scene | 0.1.0-SNAPSHOT | 已对齐（客户端入口） | Java：`RequestFieldCheck`，在 scene 分发入口解析之后、GM 闸之前对所有 scene 客户端请求执行；只递归进非 repeated 子消息、只认 int32 / sint32 / sfixed32 / int64 / sint64 / sfixed64（uint* / fixed* 高位置位不算负数），均同基线。单测 `RequestFieldCheckTest`（用基线同步来的测试消息 `MyProtoMessage` / `ProtoFieldCheckerTestPB`）。基线节点路由入口 `InvokePlayerService` 的同一校验回 kArraySizeTooLargeInMessage / kNegativeValueInMessage，Java 没有该入口，不适用（2026-10-16 补：基线该入口已于 RpcChannel 批 7 从 proto 删除，见「RpcChannel 批 7」行） |
 | 属性加点：面板 167、加点 168 / 洗点 172 / 自动加点 173、方案新建 174 / 切换 171 / 改名 169、GM 设等级 175（先推 170 面板）、二级属性重算 | `cpp/libs/services/scene/player/system/{player_attribute.cpp,attribute_allocation_rules.h}`、`cpp/nodes/scene/handler/rpc/player/player_attribute_handler.cpp`、`cpp/nodes/scene/handler/event/player_event_handler.cpp`（PlayerUpgradeEvent） | `26ceb70ca` | game-scene、game-player-store | 0.1.0-SNAPSHOT | 已对齐（部分；mmorpg `73b852f3` 有修正，Java 待跟） | Java：`AttributeFeature` / `AttributeService` / 纯规则 `AttributeRules`（单测逐条移植基线 `attribute_allocation_rules_test.cpp`，含满投比例、集中投资、每点至少 +1）、`AttributeTables`（真实配表单测：新号 550/840/50/40/276/60，破军 30 级全投力量物伤 1901）。拒绝码与判定顺序、方案默认名「方案一」、自动命名、切换冷却（墙钟 Unix 秒）、免费 / 收费规则、只增不减、64 位累加、按维度号升序判第一处违规、超量分配整池清零、改表删维度自愈、当前方案悬空不修、气血 / 法力跟随规则（升级补增量、其余按比例）、175 等级不变也照常走、成功应答带全量面板 / 拒绝不带均同基线。方案存 `player_state.attribute`（只存非 0、从没动过不写、玩法数据内不认识的字段原样带回）。2026-10-03 本机 robot `attribute` 端到端 11 项全过（对照基线 robot attribute_smoke 全部步骤，含跨 60 秒冷却与重登恢复），`GAME_RUN_MODE=prod` 下 `attribute --expect-gm deny` 全过。**有意差异 / 暂缺**：① （2026-10-03 已消除）当前气血 / 法力随 2.7 持久化，见「死亡 / 复活」行；② 写前置的「交接冻结 1005 / 回合制战斗在途 25011」两道闸：交接冻结 2026-10-05 随 5.2 接入（跨节点换图冻结中 `checkWritable` 回 1005；173 自动加点在分发入口回 1005，见「跨节点换图与归属交接」行 D9），回合制战斗在途 25011 已于 2026-10-06 随批次 6.3 接入（`AttributeService.checkWritable`：冻结 1005 → 战斗在途 25011，168 / 172 / 174 / 171 / 169 / 175 六个写方法；173 自动加点只给建议、战斗中不闸，同基线；结算回写气血不经过这道闸；`InBattleGateMatrixTest` 钉住，见「scene 侧战斗冻结与在途闸」行）；③ （2026-10-03 已消除）等级变化的连带同基线：推 170 → 宝宝重算并推 184（没有宝宝也推空列表，见「宝宝」行）→ 任务等级条件事实（见「任务」行）→ 回应答；④ 额外点 `bonus_points` / 外部加成 `bonus_values` 不存（基线也没有写入方）；⑤ 洗点 / 开方案的金币流水分开记原因 `ATTRIBUTE_RESET` / `ATTRIBUTE_SCHEME_CREATE`（基线记通用消费 TX_CURRENCY_DEDUCT）；⑥ `BaseAttributesComp.speed / armor` 直写不做（Java 版还没有读它们的回合制战斗 / 实时伤害）。**mmorpg `73b852f3` 有修正，Java 待跟**（2026-10-13 登记，批次 2.11，前置 0.4）：基线 `10cca6b66`（装备属性系统，未编译）起面板 `AttributeDimensionInfo.bonus` 填外部加成点数 = 落库的 `bonus_values` + 装备的一级属性点，一级属性维度的 value 也算进装备点（装备那部分每点固定系数、每次重算从装备栏现算、不落库、不写回 `bonus_values`）——④ 仍然成立（基线 `bonus_points` / `bonus_values` 仍没有写入方，见基线 `player_attribute.cpp` 185–186、667 行的注释），新增的面板 `bonus` 与 value 里的装备加成随 2.11 做；`AttributePanelInfo.combat` 填 15 项战斗类属性；穿脱触发的重算（`RecalcReason::kEquipmentChanged`）按比例保持当前气血 / 法力；`BaseAttributesComp.speed` 的镜像含装备速度（会改变回合制出手序）。见「装备属性系统」行 |
 | 角色等级（上限 85、读存档压回、GM 设等级） | `cpp/libs/services/scene/player/system/player_level_rules.h`、`player_database_loader.cpp`（读存档压回） | `26ceb70ca` | game-scene | 0.1.0-SNAPSHOT | 已对齐（部分） | Java：`PlayerLevels`（1..85 可写；读存档超上限压回 85 并 WARN，0 原样、参与计算按 1；等级列 INT UNSIGNED 由存储层按 long 读，超出 int 的值饱和后同样压回 85，不会让整行加载失败——同基线 uint32 口径），`SceneWorld` 进场时压回，随后属性系统收敛返还多出的点。经验系统两版都没有（基线战斗结算的 exp_gain 只打日志）。等级变化的连带见「属性加点」行 |
-| 行为互斥表 ActorActionState（放技能前查状态互斥 / 打断） | `cpp/libs/services/scene/actor/action_state/system/actor_action_state.cpp`、`combat/skill/system/skill.cpp` CheckState | `26ceb70ca` | game-scene | 0.1.0-SNAPSHOT | 已对齐 | 2026-10-03（批次 2.6）随放技能检查链接入：`SkillRules.tryPerformAction`（行缺失 1001；按状态号升序查冲突，互斥格提示 1000 放行、0 按配置错回 1002（基线把 0 当错误码原样回、线上与成功分不出，**差异**）；打断格删状态；最后加上「战斗」状态，永不移除、不持久化，同基线）、`validateCombatStates`（战斗状态表，模式编号与行为表相反；第一个互斥格就返回）、`checkSkillPermission`（SkillPermission 按技能类型的原样位序号取格，越界 1002）。战斗状态集合只由实时 buff（沉默）写入，基线生产代码从不给玩家挂实时 buff，两版恒空（批次 2.7 核对，不移植，见「实时 buff 框架与效果」行）。当前表数据下对 84 没有可观察的效果：UseSkill 行全是「允许」，ActorActionCombatState 互斥格的 tip 是 1000（= 成功）；33 打断与它无关。**mmorpg 待做（风险）**：Combat 状态加上后没有移除路径（只有打断能删、表里没有打断格），打断事件处理器为空，JoinFollow 行有 tip 为 0 的互斥格（0 在基线按错误码处理）。Java 移植时注意 tip 1000 要当放行 |
+| 行为互斥表 ActorActionState（放技能前查状态互斥 / 打断） | `cpp/libs/services/scene/actor/action_state/system/actor_action_state.cpp`、`combat/skill/system/skill.cpp` CheckState | `26ceb70ca` | game-scene | 0.1.0-SNAPSHOT | 已对齐（部分） | 2026-10-03（批次 2.6）随放技能检查链接入：`SkillRules.tryPerformAction`（行缺失 1001；按状态号升序查冲突，互斥格提示 1000 放行、0 按配置错回 1002（基线 2026-12-22 起相同，之前把 0 原样回、客户端当成功）；打断格删状态；最后加上「战斗」状态，不持久化，同基线）、`validateCombatStates`（战斗状态表，模式编号与行为表相反；第一个互斥格就返回）、`checkSkillPermission`（SkillPermission 按技能类型的原样位序号取格，越界 1002）。战斗状态集合只由实时 buff（沉默）写入，基线生产代码从不给玩家挂实时 buff，两版恒空（批次 2.7 核对，不移植，见「实时 buff 框架与效果」行）。当前表数据下对 84 没有可观察的效果：UseSkill 行全是「允许」，ActorActionCombatState 互斥格的 tip 是 1000（= 成功）；33 打断与它无关。**Java 待做**：「战斗」状态只加不减。基线 2026-12-22 起脱战且没有施法在途就离开（`SkillSystem::LeaveFinishedCombat`，规则见 C++ 仓 `docs/design/scene-actor-state-sync-and-client-hfsm-boundary.md` §2.1）；Java 每个场景步同样看一次：`CombatEngagementTracker` 里没有交手、`state.cast()` 结算后为空的，去掉这个状态并推给主角，退出原因用「移除」。原先登记的另外两处风险基线也已处理：打断处理器由 `cpp/nodes/scene/main.cpp` 的退出钩子补上，JoinFollow 行的互斥格现在填 7004。Java 移植时注意 tip 1000 要当放行。**Java 待做（2026-12-22 又两处）**：① `SceneWorld.unfreezeInPlace` 原地解冻后调一次 `SkillService.syncSelfStateFlagsIfChanged`，否则冻结期间变了的状态一直不推（规则见同一份设计 §2.2）；② `TeamFollowCoordinator.tryAttach` 先按 `ACTOR_ACTION_JOIN_FOLLOW` 查互斥，「战斗」中不接上；`TeamFollowService` 同场景接不上时，声明了跟随的留在原地，不瞬移到队长脚下（规则见 C++ 仓 `docs/design/team-follow-server-trail.md` §3.4、§3.5） |
 | 运行时属性重算位（移速 / 战斗状态标志 → 66 combat_state_flags） | `cpp/libs/services/scene/actor/attribute/system/actor_attribute_calculator.cpp` | `26ceb70ca` | game-scene | 0.1.0-SNAPSHOT | 两版都未生效（不移植） | 2026-10-03（批次 2.7）核对后登记，不移植：基线 kHealth / kEnergy 是空实现（66 也没有气血字段），移速写进的 MoveSpeedComp 没有读者，combat_state_flags 只由沉默 buff 驱动而表里没有沉默 buff——当前数据下客户端看不到任何效果 |
 | 资产流水（每次资产变动一条审计记录，经 Kafka 异步落库，供客服查询 / 回档追溯） | `cpp/libs/modules/transaction_log/transaction_log_system.{h,cpp}`、`cpp/libs/modules/audit/audit_topic.h`、`go/data_service/internal/kafka/txlog_consumer.go`、`proto/common/rollback/transaction_log.proto` | `26ceb70ca` | game-audit、game-scene、game-data | 0.1.0-SNAPSHOT | 已对齐（部分） | Java：货币变动经 `CurrencyService` → `KafkaAssetAudit` → `AuditPipeline`（专用 `scene-audit` 线程、幂等生产者）发 `game-transaction-log-g<N>`（6 分区、保留 30 天、不限大小），game-data 的 `ConsumerLoop` 一个事务落 `transaction_log`、落库成功才提交位点；运维查询 `GET /admin/transaction-log`（令牌 + 操作人）。见 architecture.md §4.5。2026-10-03 本机 Kafka 4.3.1 + MySQL 8.4 端到端：robot `audit` 全过（恰好 3 笔成功的 GM 加 / 扣落库、顺序与字段对，被拒的 3 笔没有；scene 侧全部被 Kafka 确认）。**有意差异**：① Java 自有格式 `game.audit.TransactionLogRecord` 与 topic（两版各有存储，不共享 mmorpg 的 TransactionLogEntry / `transaction_log_topic_g<N>`）；原因数值与 mmorpg 相同的沿用，Java 独有的从 1001 起——属性洗点 / 开方案（`TX_ATTRIBUTE_RESET` = 1001 / `TX_ATTRIBUTE_SCHEME_CREATE` = 1002）、宝宝洗点 / 改名（`TX_PET_RESET` = 1003 / `TX_PET_RENAME` = 1004）的金币分开记原因（基线都记通用 TX_CURRENCY_DEDUCT）；时间是毫秒（基线秒）；多一个 `kind`（币种 0 是金币，单看币种分不出货币 / 物品）；② 流水号是全服号段租约上的雪花（时间有序；基线是不保证时间序的号段）；③ 没被 Kafka 确认的每条（队列满 / 发不出号 / 未核对 / 发送或投递失败 / 停服没发完）完整写兜底日志 `game.audit.fallback` 并计数（基线发号失败整条丢弃、发送失败只记 ERROR）；④ 生产方启动时也核对 topic 分区数、核对通过前不发（基线生产方不查，broker 自动建出 1 分区会静默失配）；不用基线的标记 topic（代次在名字里、两端直接核对分区数）；⑤ 落库用 `ON DUPLICATE KEY UPDATE`（基线 INSERT IGNORE，严格模式下会把数据错误降成警告）；无符号列（BIGINT / INT UNSIGNED）按无符号绑定与读取（2026-10-03 随 2.9：补缴抵扣链的中间余额、调用方给的关联号都可能 ≥ 2^63，按有符号绑定会被严格模式拒成毒丸）；可恢复故障暂停消费退避重试、数据错误逐行隔离写毒丸日志；⑥ 有保留期清理（缺省 0 = 永久，同基线不清理）；运维查询要令牌且带 zone_id（基线无鉴权、不带 zone）；有消费积压指标。物品流水 2026-10-03 随背包批次接入（入包每个配置一条、淘汰与整理退役每个实例一条，TX_SYSTEM_GRANT=8 / TX_ITEM_DESTROY=13 沿用 mmorpg 数值；extra 超 1024 字符换成截断标记）。资产通道的流水 2026-10-03 随 2.9 接入：按请求的流水原因记（TX_TRADE = 1 / TX_MAIL_ATTACHMENT = 2 / TX_AUCTION_SELL = 3 / TX_AUCTION_BUY = 4 / TX_GUILD_DONATE = 24 / TX_GUILD_SHOP = 25 / TX_GUILD_ACTIVITY_REWARD = 26，沿用 mmorpg 数值）、带调用方单号做关联号；补缴抵扣 TX_DEFERRED_CLAWBACK = 18 与它跟随的收入共用关联号（两条的前后余额首尾相接，基线的补缴流水没有前后余额，见「补缴欠款」行）。2026-10-05（批次 7.2a，docs/porting/data-ops-spec.md）：运维查询扩展成筛选查询（对应基线 114 DataService.QueryTransactionLog / 117 GmQueryTransactionLog）——`player` 改为可选，新增 `kind`、`currencyType`（0 = 金币有效）、`itemConfigId`、`itemUuid`、`reasons`（多值）、半开毫秒窗口、`limit ≤ 1000`、键集游标 `after=<timeMs>:<txId>`（下一页游标放在应答头 `X-Game-Next-Cursor`，应答体仍是数组，robot `audit` 按数组读）；不给玩家时必须带 uuid、`kind + itemConfigId` 或 `kind + currencyType` 之一，否则窗口不超过 `game.data.ops.max-window`（7 d）；`transaction_log` 加三条索引 `idx_txlog_item` / `idx_txlog_currency` / `idx_txlog_uuid`（存量库迁移见 db-migrations M8）；原因枚举追加 TX_ROLLBACK_RESTORE = 16 / TX_CLAWBACK = 17 / TX_BATCH_RECALL = 19（沿用 mmorpg 数值，写入方随 7.2b / 7.2c）。2026-10-05（批次 7.2b）：TX_ROLLBACK_RESTORE = 16 已有写入方——game-data 回档写事务里的直写（`TransactionLogMapper.insertDirectAll`，普通 INSERT、撞主键即回滚，号取自 `SCENE_GUID` 池，关联号 = 作业号，见「GM 回档」行）；17 / 19 仍随 7.2c。兜底日志回灌工具 `com.game.data.tools.AuditFallbackReplay`（用 PropertiesLauncher 运行，同 PasswordAdmin）：`tx_id ≠ 0` 的行用原号回灌、按主键 ODKU 幂等；`tx_id = 0` 的行在 `SCENE_GUID` 全服池占一个 worker 发新号；每行登记到 `audit_replay_line`（主键是文件 sha256 + 行号），同一文件重跑会跳过已登记的行；快照兜底行只有元数据，不回灌。物品追溯（104）与回收 dry-run（108）见各自的行。测试：game-data 111 个（H2，加上真 MySQL / Redis / Kafka 集成测试，0 跳过）；本机起真 jar（临时库）把回灌工具跑了两遍，第二遍两行都跳过。有意差异 D15：游标翻页、不回总数、升序（基线每次 `COUNT(*)` + OFFSET、倒序）。2026-10-06（批次 6.3）战斗的流水已接：结算的金币记 `TX_BATTLE_REWARD = 1005`（Java 独有的原因，关联号 = battle_id；基线记通用 TX_CURRENCY_ADD、关联号 0——scene-battle-spec D23），掉落入包记 `TX_ITEM_AWARD = 20`（沿用 mmorpg 数值，关联号 = battle_id、带 extra），战斗消耗的道具每个被抽的实例记一条 `TX_ITEM_DESTROY = 13`（关联号 = battle_id）；见「回合制战斗结算链路」行。（任务奖励 TX_QUEST_REWARD = 7 已随 2.5 接入，extra 带任务号；兜底日志回灌工具 2026-10-05 已做，见上。）**mmorpg 待做（可选）**：生产方启动时核对分区数、落库改 ODKU、查询鉴权、保留期清理；流水查询改游标，币种 0 也能筛（data-ops-spec H6 / H14） |
 | 玩家快照（登录 / 登出各一份整份玩家数据，经 Kafka 落库，回档与客服排查的素材） | `cpp/libs/modules/snapshot/snapshot_system.{h,cpp}`（`player_lifecycle.cpp` SNAPSHOT_LOGIN / SNAPSHOT_LOGOUT）、`go/data_service/internal/kafka/snapshot_consumer.go`、`internal/store/snapshot_store.go`、`proto/common/rollback/player_snapshot.proto` | `26ceb70ca` | game-audit、game-scene、game-data | 0.1.0-SNAPSHOT | 已对齐（部分） | Java：`SceneWorld` 进场成功拍 LOGIN（内存状态）、离场 / 停服写回拍 LOGOUT（与写回同一份 `PlayerSave`；失去归属不写回也不拍），`KafkaPlayerSnapshots` → `AuditPipeline` 在审计线程上组装 `game.audit.PlayerSnapshotRecord`、发 `game-player-snapshot-g<N>`（3 分区、键 = 玩家号）；game-data 第二条 `ConsumerLoop` 落 `player_snapshot`（主键快照号幂等）；运维查询 `GET /admin/player-snapshots`（元数据 + 玩法数据字节数）。见 architecture.md §4.5。2026-10-03 本机 Kafka 4.3.1 + MySQL 8.4 端到端：robot `audit` 全过（LOGIN → LOGOUT → LOGIN 依次落库，下线与再上线两份等级 / 场景 / 玩法数据字节数一致）；真 broker 缺省配置下约 1MB 的快照往返通过。**有意差异**：① Java 自有格式与 topic（基线 `PlayerSnapshotEntry` 存两个 `player_database` blob + schema_version；Java 存 player 行的可变字段 + `player_state` 原样字节，格式版本靠 protobuf 未知字段兼容）；② 快照号与流水号同一个全服雪花（基线 snapshot 号段）；③ 序列化后超过 `game.scene.snapshot-max-bytes`（缺省 1000000）就丢弃并计数（基线不设上限，超 broker 上限时发送失败）；没被确认的元数据写兜底日志（基线只记 ERROR）；④ 去重键就是主键快照号、ODKU 幂等（基线：自增主键 + 存储型生成列 `snapshot_guid_nz` 上的唯一键 `uk_snapshot_guid_nz`，`INSERT … ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)` 按 guid 去重；唯一键缺失（未迁移 / DDL 回滚 / TiDB）时退回 `INSERT … SELECT … WHERE NOT EXISTS`）；不做基线的 source / operator 列（Java 表只存 scene 快照，GM 快照随回档批次另定；2026-10-05 起 game-data 直写的运维快照记 `operator` / `note` 两列，来源看 operator 是否为空，仍不加 source 列）；⑤ 有保留期清理（缺省 0 = 永久，同基线）。2026-10-05（批次 7.2a，data-ops-spec）：原因枚举追加 PERIODIC = 3 / PRE_TRADE = 4 / PRE_MAINTENANCE = 5 / GM_MANUAL = 6（数值同基线 SnapshotTrigger），以及 Java 独有的 PRE_ROLLBACK = 1001 / PRE_GM_EDIT = 1002（基线把回档前快照放在 data_service 另一个枚举的 3，与 PERIODIC 同列撞值）；消费端遇到不认识的原因按数值原样落库。新增读路径（基线 scene 快照 source=1 没有任何读路径，H3）：列表加 `cause=`（可多值）与 `order=asc\|desc`，每行带 operator / note / causeName；详情与差异见「GM 快照与差异」行。保留期按原因分（有意差异 D16）：`game.data.retention.player-snapshot` 只清 LOGIN / LOGOUT / PERIODIC；新键 `gm-snapshot`（`GAME_DATA_GM_SNAPSHOT_RETENTION`，缺省 0 = 永久）清 5 / 6 / 1001 / 1002；PRE_TRADE 和不认识的原因从不清。删行要求 `time_ms` 与 `ingested_at` 都早于截止时刻，所以久不上线的玩家刚补拍的快照不会被立刻删掉。启动校验：流水保留期为 0，或者「上下线快照保留期不为 0 且流水保留期不短于它」，否则拒绝启动。**Java 待做**：回档（7.2b；GM 快照与差异 2026-10-05 已做）；整区维护前快照（7.2b）；周期快照（基线 trigger 枚举有 PERIODIC 但没有调用方；7.2 不做，PERIODIC = 3 已预留，data-ops-spec Q8）。2026-10-05（批次 7.2b）更新：回档已做，PRE_ROLLBACK = 1001 有了写入方（回档写事务里的安全快照，内容 = 被覆盖之前的已落盘状态，见「GM 回档」行）；整区维护前快照 `POST /admin/zone-snapshots` 已做（PRE_MAINTENANCE，见「GM 快照与差异」行的更新）；Java 待做只剩周期快照。**mmorpg 待做（可选）**：快照大小上限、`total_bytes` 记的是第一次序列化长度（比实际小几个字节） |
@@ -2811,6 +2972,7 @@ Java 独立服通过 `tools/ContractSync.java` 从 C++ 当前权威源同步了�
 12. **同节点重新登记在栅栏阶段被拒时取代更早世代的持有（同上）**：主仓 2026-12-07 落码，未编译、未复核。同一节点上已有实体时再入场，SQL 登记已确认更新世代、栅栏 CAS 阶段却被拒，原来旧实体原样留着（入场资格已不认它、栅栏原件已被撤销轮换，交接与释放标记都写不出）；现在本节点的更早实体按新退出原因 `admission_superseded` 退出（强制存盘、可写释放标记），在途的更早载入建不出实体。登记阶段被拒（结果未知）照旧留着旧实体。主仓设计同一文档 §16。Java 版若没有「SQL 登记 + 栅栏 CAS」两段入场则不适用，有的话照此对齐。待做。
 13. **选主与分布式锁的收尾（分区推演窗口 12-07，独立复核顺带查出，不属数据覆盖，只伤活性）**：主仓 2026-12-07 落码，未编译、未复核。取锁的 SETNX 结局不明（报错、超时、取消恰落在在途，或回「已存在」之后的属主核对报错）时，先按属主校验删掉这次自己可能写下的值，释放不跟已取消的请求上下文走；选主器的 `Stop` 落在一次竞选途中时，拿到锁也不上任，放锁后退出；登录账号锁的释放不跟请求上下文走。主仓设计 `docs/design/cross-zone-scene-travel.md` §11.8「竞选途中被叫停时放锁」与 `docs/design/infra-reconnect-overview.md` §4.1 R8 的 12-07 补记。Java 版选主与各类 Redis 锁（登录、建角、玩家锁、排队出队选主）获取失败时是否清理、停服让位是否有同样的竞态、释放是否跟着已取消的请求走，待核对。待做。
 14. **第 5 轮独立复核之后的改动（主仓 2026-12-07 落码，未编译、未运行）**：主仓 r2 文档 §3.13 末「独立复核（2026-12-07）」与 §5.0。官方订单（`r2-mall#2`、`r2-mall#3`、新编号 `r2-mall#4`）：等退款的官方合同 `official_refund` 不再停靠复查，改记 Cancelled 终局；付款有效、买家不持有、各腿都有结局的官方合同结 `official_refund`，四个入口同一判据；扣回回执新增 `REFUND_PENDING`（只限偶数修订号），商城在回执事务里建退款待办；商城官方订单人工单只留 `RETRY_DELIVERY`、`RETRY_REVERSAL`、`MARK_REVERSED`（主仓 `jubaozhai-market.md` §15.7.2～§15.7.4）。帮徽买断扣款到账时帮会已解散（`r2-guild#3`）：不再记 orphan 等人工补，同一事务记欠款、自动原额退回（事务发件箱），加告警（主仓 `fair-monetization-v2-asset-seams.md` §1.4、§1.5）。选角目录外观投影（`r2-ds#3`）：登录侧按删除名单挡人之前先按存档投影、重读目录；投影先不加锁比，只有不同才开写事务；写过之后失败回 `Aborted`、调用方升级重放；确定性失败不重试，重试日志节流（主仓 `role-appearance-directory-projection.md` §3.5、§6.4）。充值 SKU 不拒收待退款回执：充值包发不出去照常转退款（主仓 `payment-recharge.md` §8.2 第 9 条定为不做）。
+15. **交接核实没有结果时谁来重做、中止后还发不发布、找让位连接提前停（主仓 `r2-lc#8`、`r2-lc#9` 与入场准入，2026-12-22 落码，未编译、未运行）**：主仓把「取证 / 恢复没有结果」从重挂 30 秒看门狗改成由 1 秒冻结扫描按同一候选重做；撤销候选一经固定，迟到的存盘不再发布标记；gate 与 battle 在未验签池里找让位的连接时，碰到第一条太年轻的就停。主仓设计 `docs/design/cross-zone-scene-travel.md` 两节「2026-12-22 …」与 `docs/design/gate-connection-admission-control.md`。**Java 版核对过，三处都不用改**：交出是一笔 MySQL 事务，结局不明时 `StoragePlayerRepository.probe` 按退避（至多 1 秒一次）一直读到截止；没有单独的「发布标记」一步；`ConnectionAdmissionController.findOldestEvictableLocked` 本来就碰到太年轻的即停。
 
 ### 2026-12-07 生产 TiDB 档的存档库数只能是 64（Java 待做）
 
@@ -2850,14 +3012,14 @@ Java 待做：`RegionalSaveDbRouter` 接进运行时和部署入口时，生产 
 问题：一局 COMPLETE 之后，参与者的匹配票停在 3、整队开战停在 4，要等本人的 Battle 结算在收件箱 APPLIED 之后才释放。注销冷静期与执行期玩家进不了游戏，结算永远执行不了：票、整队与收件箱的 Battle 条目一直挡删角，Battle 域运维又不许作废，注销永远完不成；整队关不了，队友也一直被挡。
 
 主仓的改法（Java 照此对齐）：
-1. 删角挂起判定（删角令牌，含申请时的试探）放行「已完赛、只等结算」：票 state 3 且这一局有 COMPLETE 终局；整队 launch 与成员行都是 4 且这一局有 COMPLETE；收件箱 Battle 结算域里还在 PENDING 的条目（与好友赠礼域同一份判据，也是收尾作废的范围）。NULL、未知状态、进行中的战斗照旧挡；过户照旧挡。
+1. 删角挂起判定（删角令牌，含申请时的试探）放行「已完赛、只等结算」：票 state 3 且这一局有 COMPLETE 终局；收件箱 Battle 结算域里还在 PENDING 的条目（与好友赠礼域同一份判据，也是收尾作废的范围）。NULL、未知状态、进行中的战斗照旧挡；过户照旧挡。（2026-12-13 修订：这里原来还放行「整队 launch 与成员行都是 4 且这一局有 COMPLETE」，主仓已删——建房成功就关整队单，见文末 2026-12-13 一条。）
 2. 墓碑之后各自收尾、不互相等：收件箱把这些条目改 VOIDED、`finalized_by=ROLE_REMOVAL`（不退给任何人）；match 把他的票 3 → 4（行保留）。
 3. match 个人结算发件箱：收件箱答 VOIDED，或答 `kPlayerInboxRoleRemoved`（只在从没入箱的行上合法，已入箱的行得到它按收据不符重投），销成 `dispatch_state=3`、不再投，计数 `outcome=role_removed`。收件箱在墓碑之后对 Battle 原件按永久收据答 seq 与状态（核玩家、原修订号与内容；原账号已去标识），没有收据回 `kPlayerInboxRoleRemoved`、不建条目。
-4. 整队关单锁全员原件时认删角成员的墓碑（只此一处），票照旧要到 4（由他的收尾释放）才关。
+4. （2026-12-13 主仓已删，Java 不用做）整队关单锁全员原件时认删角成员的墓碑：主仓当时整队要等全员的票到 4 才关单，所以开了这个口子；现在建房成功就关单，没有这一步。
 
-Java 待核：匹配票、整队开战、收件箱 Battle 条目（若有）与删角挂起判定是否有同样的「只等结算」挂起，有就照此对齐。待做。
+Java 待核：匹配票、收件箱 Battle 条目（若有）与删角挂起判定是否有同样的「只等结算」挂起，有就照此对齐。待做。（2026-12-18 补：整队开战不用核，Java 的整队单本来就在建房时关，见文末 2026-12-13 一条；匹配票确有同样的挂起，`RolePendingFence` 见到 `match_global_ticket.state<>4` 就挡删角。）
 
-补充（同日，r5-asset 支线会话复核上面这批改动时查出并当场修）：5. 过户（非删角令牌）的挂起判定还要算「在途的个人结算」：match 个人结算发件行 `match_battle_settlement_source` 的 `dispatch_state=1`（还没入箱，或已入箱、发件箱还没确认 APPLIED）挡过户，删角放行（墓碑之后发件箱销成 3）；0 旧归档、2 已确认、3 随角色作废不挡，NULL 与未知状态两边都挡。原因：ABORT 的作废结算在 ABORT 里就把票放回 4，票挡不住这一段；过户之后原件核原主永远核不过，这一行永远投不出去、也销不了账。主仓给这张表加了 `(player_id,dispatch_state,battle_id)` 索引，并列入 match 启动核对的必需索引（`CheckCandidateIndexes`）。Java 待做。
+补充（同日，r5-asset 支线会话复核上面这批改动时查出并当场修）：5. 过户（非删角令牌）的挂起判定还要算「在途的个人结算」：match 个人结算发件行 `match_battle_settlement_source` 的 `dispatch_state=1`（还没入箱，或已入箱、发件箱还没确认 APPLIED）挡过户，删角放行（墓碑之后发件箱销成 3）；0 旧归档、2 已确认、3 随角色作废不挡，NULL 与未知状态两边都挡。原因：ABORT 的作废结算在 ABORT 里就把票放回 4，票挡不住这一段；过户之后原件核原主永远核不过，这一行永远投不出去、也销不了账。主仓给这张表加了 `(player_id,dispatch_state,battle_id)` 索引，并列入 match 启动核对的必需索引（`CheckCandidateIndexes`）。Java 待做。（2026-12-18 补：主仓的过户冻结遇到这一项会当场按玩家向收件箱确认，已执行的销账、再判一遍，不等发件箱；Java 做这一条时一并照此做，原因见文末 2026-12-13 一条。）
 
 ### 2026-12-07 入站会话接管：同一 gate 重连时 scene 关掉它的旧入站连接（Java 待做）
 
@@ -2989,7 +3151,7 @@ Java 待做（接 12-10「上线后改不了的参数总表、三处金样」一
 ### 2026-12-11 群仙问道赛参赛等级在服务端校验；残局草稿与试炼约战帖的新 id 挪到事务外发号（Java 待做）
 
 - **C++/Go 版**（未编译、未运行，待 Gemini）：
-  - 建队、接受邀请前查已落盘的角色等级，低于 `TournamentRule.min_level` 回新码 `MatchTournamentLevelTooLow`（`Tip.xlsx` 的 `//match_error` 段末，导表发号）；查不到等级就拒绝（fail-closed）；`min_level` ≤ 1 不查；拒绝邀请、邀请本身都不查。见 C++ 仓 `docs/planning/season-team-tournament-v1.md` 第八节。
+  - 建队、接受邀请前查已落盘的角色等级，低于 `TournamentRule.min_level` 回新码 `MatchTournamentLevelTooLow`（`Tip.xlsx` 的 `//match_error` 段末，导表发号）；查不到等级就拒绝（fail-closed；12-22 修订：应答里没有这名玩家也算查不到，回服务内部错误，见本文末尾 2026-12-22 参赛等级一节）；`min_level` ≤ 1 不查；拒绝邀请、邀请本身都不查。见 C++ 仓 `docs/planning/season-team-tournament-v1.md` 第八节。
   - `SaveTacticalPuzzleDraft` 新建草稿、`CreateTrialChallengeCard` 新建约战帖：原来在持锁的 SQL 事务里调发号，号段用完时会 RPC 到 data_service；改成事务前发好号再传进存储层，被拒或幂等复用时这个号作废。见 C++ 仓 `docs/planning/tactical-puzzle-workshop-v1.md` 接口第 3 条、`docs/planning/trial-journal-v3-wild-bosses-vows-replay-share.md` `CreateTrialChallengeCard` 第 5 条。
   - 客户端：`TournamentClient.DescribeTip` 对新码显示「角色达到 N 级才能参加群仙问道赛」（N 取总览里本季的 `min_level`），文案 `GAME_TOURNAMENT_0258` / `0259`。客户端两版共用，Java 版不用另改。
   - 冒烟：robot 新场景 `tournament-registration-smoke`、`tactical-puzzle-smoke`，`battle_smoke` 加单人 PvE 收益断言。场景打的是客户端契约，Java 版起服后可以直接拿来跑。
@@ -3096,3 +3258,591 @@ Java 待做（接 12-10「上线后改不了的参数总表、三处金样」一
     - 常驻启动时执行 `PbMysql#syncAll` 或 `ensureSchema()` 的完整清单：data、friend、guild（`GuildTables`、`ActivityTables`，加 `GuildWarStore`、`GuildJianghuGrudgeService` 的 `ensureSchema()`）、inbox、mail、match、rank、team、trade。各模块的调用点见 TODO 清单。
   - 服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变。
 - TODO 清单：C++ 仓 `docs/notes/todo_zh.md` 第 299 条（同日补全模块清单，加上收件箱一项）。
+
+### 2026-12-13 整队建房成功就关单；上一局的票在每个要空票的入口当场释放（Java 第一条不用做，第二条待做）
+
+- **C++/Go 版**（12-13 落码，12-15 入库；CI 的编译与不连库单测通过，真库用例与冒烟待 Gemini）：
+  - 整队开战的原件建房成功就关单（`team_launch` 3 → 5，成员行同步），不再停在「已建房」等全员结算。
+    - 原因：一名打到一半退出、不再上线的队友，结算一直执行不了，会让已经结清的队友一直进不了任何战斗入口。
+    - 12-07「注销不等已完赛、只等结算的一局」里的整队例外与「关单认墓碑」随之删除（那一条的第 1、4 点已就地标注）。
+  - 结算已执行、票还没放（state 3）的玩家，走到任何要空票的入口时，当场向收件箱核一次、放票。
+    - 入口：整队开战预检、点名成局（切磋、生死状、残局、赛事、单人试炼、整队直接开战）、帮会历练占用、观战、过户冻结。
+    - 原来只有入队、查排队状态、活动与帮战预检和后台巡检会放，其余入口见到没放的票就按「战斗中」拒绝，要等巡检转到。
+    - 放票判据没变：只认本人原归属下的 APPLIED 收据加 COMPLETE 终局，在本人护栏锁内改票。
+    - 放票是抢先做的一步，不是判定：整份名单共用半秒、最多用掉调用方剩余时间的一半；放不成不算入口失败，入口照旧按没放的票回占用。
+    - 12-18 同日：入队、查排队状态、活动与帮战预检四处旧入口也收成同一写法，放票出错不再回给调用方（原来入队与查状态回 gRPC 错误，两处预检回 INTERNAL）。
+    - 12-18 同日：过户被在途的个人结算挡住时（中止那一局的作废结算：票已放回，只剩发件行等确认），冻结当场按玩家向收件箱确认，已执行的销账。原因：发件箱的等待页按到期先后取，不再上线的玩家留下的行越积越多，新行排在它们后面，等的时间随运营时间只增不减。
+    - 12-18 同日：入队、单人试炼与残局开局遇到票或别的入场占用还没放，回「战斗中 / 已在排队」，不回内部错误（点名成局提交点的冲突带上占用原因，入口据此选提示）。提示码都是已有的，客户端契约不变。Java 待核：这几个入口遇到占用时回的提示是否也落到内部错误，是就照此改。
+  - 设计与分析见 C++ 仓 `docs/design/cross-zone-matchmaking.md` 文末「2026-12-13：建房成功就关整队单，上一局的票当场释放」。
+- **Java 对照**（2026-12-18 读代码核对，未运行）：
+  - 第一条不用做：`SqlTeamAuthority` 在成局到 4 / 5 时就把 `team_launch` 置终态、`active=0`，成员行置 2；`MatchEntryAuthority.launchOccupied` 把这种行当空闲。
+  - 第二条待做：
+    - `GlobalMatchService.releaseIfEnded` 只在入队、查排队状态和后台轮询三处调用。
+    - `MatchEntryAuthority.occupied` / `requireFree` / `requireFreeForTrial` 与 `RolePendingFence` 见到 `match_global_ticket.state<>4` 就算占用，结清的玩家在整队开战、历练、观战、过户等入口要等后台轮询。
+    - 改法：这些入口在占用判定之前，先对名单上票是 3 的人调一次 `releaseIfEnded`；放票判据不变，仍在本人 P 锁内核永久 APPLIED 收据。限时、失败不影响入口结论这两点与主仓一致（`releaseIfEnded` 放票失败时回 false，本来就不抛给调用方）。入口只走「已有终局 → `store.releaseReady`」这一支；没有终局时查询 battle 节点、ABSENT 就销毁的那一支留给后台轮询，不要搬到入口上。
+  - 服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变（`team_authority.proto` 只改了内部表字段的注释）。
+- TODO 清单：C++ 仓 `docs/notes/todo_zh.md` 文末「上一局的票在每个要空票的入口当场释放：Java 版对齐」。
+
+### 2026-12-18 进场等待第二轮、清理并发与写入器批超时、同机撤销崩溃节点的旧登记（Java 待做）
+
+- **C++/Go 版**：
+  - login（已进主仓 `3ede93711`，CI 通过）：进场链撞上可重试的拒绝时在服务端限时等待，同一个请求原样重发。可重试的是「上一条会话还在清理」与 scene_manager 的 15、17、18、19。两处共用一份 25 秒预算（从开始提交会话起算）；等待时不占进场链池的名额（池容量临时加一），每个副本同时停着的链上限 1200；login 停机时立刻叫醒、按最后一次拒绝收尾；每次重做前复查会话栅栏。见 C++ 仓 `docs/design/location-release-binding.md` §19.9。
+  - scene_manager（同上）：持有进程已不在册、只差再入屏障时，`LeaveScene` 的重试提示给的是屏障还剩多久（2~30 秒）。
+  - player_locator（已进主仓 `7a42bd5f6`，CI 通过）：Kafka 写入器显式 `BatchTimeout: 10ms`。缺省 1 秒，每条清理白等一秒，清理窗口 1.1 秒里的 1 秒就是它。清理一批至多 32 条并发，叫醒一次取完排着队的。chat、friend、match 结果中继的写入器同样补上，加了守卫测试。12-22 补（未提交、未运行）：一次取出来的叫醒要全部处理完，不受一批的认领名额限制，否则排在后面的玩家要等常规轮转。
+  - C++ 节点（未编译，12-22 重做）：同一台机器上的 C++ 节点撤销死进程留下的登记。证据要两条同时成立：etcd 说它的租约超过 3 拍（3 秒）没有续过；它登记的 TCP 端口在本机没有人监听。每个节点在选端口之前、起来之后每 5 秒，各查一遍本机 IP 下的全部端口占位。单台场景服崩溃后，玩家的锁定从约 200 秒降到约 30 秒，有没有人重新拉起都一样；重新拉起的 scene、gate、battle 自己也从最多等 180 秒才拿得回端口降到几秒。前两版（按发现快照找同类节点；在端口占位里写「发布过」的标记）各有管不到的情形，都已换掉。见 C++ 仓 `docs/design/cross-zone-scene-travel.md` §11.9。
+- **Java 待做**：
+  - 登录链：Java 版进场遇到「上一条会话还在清理」或场景管理的可重试拒绝时，是不是直接回失败让客户端重进。是的话按同一思路在服务端限时等待、同一个请求重发、两处共用一份预算；等待不占工作线程池名额，停机时叫醒收尾。
+  - 消息客户端：核对同步发送的批等待（Kafka 客户端的 `linger.ms` 或等价项）缺省值，确认没有每条白等。
+  - 清理：Java 若有逐条串行的断线清理，按同一思路有上限地并发。
+  - 节点注册：Java 版节点崩溃、同机重启后，旧注册是不是要等 TTL 才消失，新进程的端口或节点号会不会被它占着。是的话按同一思路撤销：先问注册中心它多久没续约了，停了再看它的端口在本机是不是没人监听；两条都成立才撤（只看一条会冤枉卡住的或刚启动的进程）。启动时做一次，起来之后定时做，崩溃后没人重启时也能清掉。每种节点都要过一遍，战斗服也要覆盖。
+    - **Java 要先解决一处 C++ 版没有的依赖**：场景服的资产流水号拿节点号租约当雪花的 worker（`SceneGuids`、`LeaseGatedSnowflake`）。节点号至少隔一段租约才会再发出去，这段间隔同时挡着主机之间的时钟偏差；提前撤销会把它缩到几秒，新进程落在时钟更慢的主机上就可能发出旧进程发过的号。要么只撤注册与端口、不撤发号用的那份租约，要么接手 worker 时把发号起点抬过旧进程的高水位。
+  - 都是服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+
+### 2026-12-18 迁移建完表之后整库核聚簇（Java 待做）
+
+- C++/Go 版：聚簇属性建表后改不了，钉会话只保证新建的表是对的，已经建好的表原来没人核全（存档库主表不是聚簇时迁移只告警、不拦发布）。现在每个逻辑库的迁移在建完表之后整库核一遍（`authoritysql.RequireEveryTableClustered`）：TiDB 上读 `information_schema.tables`，库里只要有一张表的 `TIDB_PK_TYPE` 不是 `CLUSTERED`（没有主键的表也算）迁移就失败、列出表名；MySQL 档不核。调用点三处：共享迁移入口的最后一步、`data_service -migrate`、`writer_authority -command prepare-schema` 建完业务表之后。见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.6「守卫」第 8 条。
+- Java 版：未做。Java 侧每个建表入口（迁移工具，或者还在启动时建表的 trade、guild、match，按 Java 侧实际）在 TiDB 档建完表之后做同一道整库核对，不按表清单；不通过就以非 0 退出或拒启，不能只打告警。属于服务端内部实现，不涉及客户端契约。
+
+### 2026-12-18 匹配库热表分区、到期恢复按截止排期、迁移遇需人工项即停（Java 待做）
+
+- **C++/Go 版**（12-13 的部分已入库，12-18 的部分已落盘未编译；没连过真 TiDB）：
+  - 匹配库每场战斗都写的九张表（票、成局、终局、结算源、入队意图、直入意图、整队单、整队收据、队伍）在 TiDB 上按分工用的那一列 ID 哈希分 64 区，分区数等于后台分工片数，分区号等于片号；表属性 `merge_option=allow`。后台扫描在 `FROM` 后写 `PARTITION (p…)`，只读本副本负责的分区；前台语句必须带分区列。原因：这些表有「状态 + 时间」打头的索引，写入永远落在索引末尾的一个 Region，预切和加节点都治不了。
+  - 另七张主键与索引都以打散 ID 打头的表预切 16 段并禁止合并。
+  - 整队的语句同时带上队长（整队单按发起者分区；没关的整队单发起人必是现队长）。
+  - 到期终局恢复：开打成功时把成局行的下次访问时刻排到「截止 + 60 秒」，不再留着两分钟就过期的租约值；到期巡检与运维清单只读排期已到的行；人工放弃先判截止、再判租约。
+  - 迁移入口：业务表有需人工项（列类型、主键布局、分区布局与声明不符）就停在那一步，不再接着建闸门表、护栏表和预切。
+  - 设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7，`docs/design/xuanming-port-decisions-20260910.md`「D-14 修订(2026-12-18)」。
+- **Java 版**：未做。属于服务端内部实现，不涉及客户端契约。Java 侧按自己的建表方式做同样的事：
+  1. match / team 模块这九张表在 TiDB 档按同一列、同样 64 个分区建表（分区数与 Java 侧后台分工的片数一致），设同样的表属性；七张表预切。
+  2. 后台按片扫描只读自己的分区；按 `team_id` 查整队单的语句带上队长。
+  3. 成局开打成功时把恢复排期写成截止加宽限；到期巡检加排期上界。
+  4. 建表入口遇到布局与声明不符时停下并以「需人工」结束，不继续后面的步骤。
+  5. 两版不共库，分区布局不要求逐字相同，但各自上线后都改不了，要在上线前定。
+
+### 2026-12-18 收件箱与匹配：表上缺声明的普通索引即拒启（Java 待做）
+
+- **C++/Go 版现状**：走 `schemamigrate` 的八个 Go 服务口径相同。表上缺 proto 声明的普通索引时，常驻启动拒启，迁移入口以 4 退出，报错列出缺的是哪张表的哪条索引。player_inbox 与 match 是 2026-12-18 补齐的，原先只按列核一小份关键索引。设计见 Go 仓 `docs/design/xuanming-port-decisions-20260910.md`「D-14 补充(2026-12-18)」。
+- **Java 版待做**：inbox 与 match 模块在表结构就位之后，核对实体声明的索引都在库里，缺了就拒启并点名。Java 版各模块目前仍在常驻启动时建表或同步表结构，这条核对放在同步之后。
+- **不需要对齐的**：Go 仓同日删除的三份历史手工建表文件（`mysql_database_table.sql`）是 Go 仓自己的陈旧副本，Java 版没有对应物。
+
+### 2026-12-18 独立复核 12-07 一批跨服务资产改动：赠礼换主后按收据答、「已过期」门槛、帮战结算周进度行先锁（Java 待做）
+
+- **C++/Go 版**（12-18 已落盘，未编译、未运行）：12-07 在次高档模型上写的一批改动（好友赠礼与收件箱退款、帮会资产终结提示与帮徽退款、帮战结算与播报、Battle 结算挡注销与过户）按当前代码独立复核了一遍，查出四处、当场修掉，其余确认成立。设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §5、`docs/planning/guild-play-v2-implementation-plan.md`「灵脉易主与追杀令播报」§10、`docs/design/account-deletion.md` §6.2 漏洞分析末条。
+  1. 收件箱：赠礼域（到账、退款）的入箱判重，角色换主之后照旧按收据答 DUPLICATE 或冲突，不回「原主核不过」。只放宽赠礼域，只认修订号更早的收据，只答不写。
+  2. 好友赠礼结局映射（两版都还没接线）：收件箱回「玩家不存在」映射成结局未知并打 ERROR，不退款。
+  3. 送礼方采信「已过期」的门槛：签发满 7 天加 1 小时才退款（收件箱签发窗是 7 天，多出的 1 小时盖住两边的钟差），原来是 24 小时。
+  4. 帮战结算：两方帮的本周进度行一律先锁（没加战功也没赢的一方也锁、不写），按帮会号升序取；功臣榜的整行写回只在行已锁住之后做。原来没锁的那一方会用旧值盖掉并发结算加的帮会战功、并发领分红加的分红池。
+- **Java 版**：未做。都是服务端内部实现，不涉及客户端契约。
+  1. inbox 模块入箱判重同样处理：赠礼域见到修订号更早的收据按收据答。
+  2. 赠礼接线时照 C++ 仓设计文档 §2.3 的结局映射表写，上面第 2、3 点一并带上。
+  3. `game-guild` 帮战结算：先核对 Java 的结算事务有没有「不加锁读周进度行、整行写回」的路径；有就改成先按帮会号升序锁两方帮的行。
+- **复核确认成立、Java 不用新增动作的**：帮徽退款恰好一次、帮战三种指令的终结提示、解散与破旗占灵脉的串行、过户挡在途的个人结算（Java 本来就是待做，见 12-07「注销不等已完赛、只等结算的一局」的补充第 5 点）。
+
+### 2026-12-19 邮件、帮会、交易库六张表按玩家哈希分区；资产指令表主键带上玩家号；删三条没有读者的索引（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行；改了 proto 的表选项，要先重新生成协议；没连过真 TiDB）：
+  - 照 12-18 那一条匹配库的做法，把同样形状的索引（首列取值少、后面跟时间，写入永远落在索引末尾的一个 Region）在其余库逐表定了结论。
+  - 分区的六张，都在 TiDB 上按 `player_id` 哈希分 64 区，分区数等于后台分工片数，分区号等于片号，表属性 `merge_option=allow`：邮件 `mail_asset_op`、`mail_state`；帮会 `guild_asset_op`、`guild_client_request`、`guild_daily_counter`；交易 `trade_asset_op`。
+  - 三张资产指令表的主键从 `op_id` 改成 `(op_id, player_id)`（分区列必须在主键和每条唯一键里）。按主键的语句都带两列；「一个 `op_id` 只有一行」从此靠发号器的 id 全局唯一，幂等与序号仍由唯一键 `(player_id, stream, stream_epoch, seq)` 保证。只带 `op_id` 的人工与运维入口先查这行属于哪个玩家，读到两行就报错停下。
+  - 资产指令共享接口的到期列表、放弃候选回「指令号 + 玩家号」，领取收这一对。
+  - 后台扫描（重投、终态清理、请求收据与每日计数清理、交易收据确认）在 `FROM` 后写 `PARTITION (p…)`，只读本副本负责的分区；交易收据确认的分工列从指令号改成玩家号。
+  - 有意读多个分区的语句逐条登记原因，由一条结构性单测守着：新写的语句不带 `player_id` 就红。
+  - 删三条没有读者的索引：`mail_state` 的 `(claim_state, updated_ms)`、`guild_trial_lobby` 的 `(state, updated_ms, lobby_id)`、`guild_trial_launch` 的 `(state, updated_ms)`。
+  - 判断不分区的：`friend_request`、`trade_commerce`、`mail_message`、帮会三张欠发表与历练几张、`gm_recall_op`、支付两张、`rank_mail_reward`。逐表理由在设计文档里。
+  - 设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「其余库同样形状的索引」，`docs/design/assetop-redelivery-sharding-20261110.md` §15，`docs/design/launch-irreversible-parameters.md` 1.13。
+- **Java 版**：未做。属于服务端内部实现，不涉及客户端契约。Java 侧按自己的建表方式做同样的事：
+  1. mail / guild / trade 模块这六张表在 TiDB 档按玩家号哈希分区，分区数与 Java 侧后台分工的片数一致，设同样的表属性。
+  2. 三张资产指令表的主键带上玩家号；逐条核对按主键读写的语句都带玩家号；只带指令号的入口先定位玩家。
+  3. 后台按片扫描只读自己的分区；不带玩家号、要读全部分区的语句逐条写明原因。
+  4. 核对 Java 侧有没有同样没有读者的「状态 + 更新时间」索引，有就删。
+  5. 其余表按 C++ 仓设计文档里的四条判据（索引形状、写入由什么驱动、有没有合适的分区列、现在不做的代价）自己过一遍，结论写进 Java 仓的文档。
+  6. 两版不共库，分区布局不要求逐字相同，但主键和分区数各自上线后都改不了，要在上线前定。
+
+### 2026-12-19 补充：只读自己分区的后台扫描要核对分工列就是分区列（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行）：上一条的后台扫描在 `FROM` 后列分区之前，先核对「拼归属条件用的列就是这张表的分区列」，不是就读整张表。片号按分工列算、分区号按分区列算，两者不一致时列分区会漏掉本副本该处理的行，而且只在 TiDB 档漏，MySQL 档的用例看不出来。设计见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「其余库同样形状的索引」的漏洞分析表。
+- **Java 版**：未做。做上一条第 3 项时一并做：列分区的代码从分区声明取分区列，和分工列不一致就不列分区；配一条单测。
+
+### 2026-12-19 群仙问道赛开局的生命周期：没打成的退回、整池配对、切阶段等对局落定、到期裁决看比分与上游（Java 待做）
+
+- **C++/Go 版**（未编译、未运行，待 Gemini）：
+  - 开局：对局转就绪时写进 `updated_ms` 的就绪时刻（同时是行版本，每写一次严格变大）作直接开局意图键的 `request_low`。绑定开打挪进成局事务，对局已不是这次就绪就按过期关掉意图。
+  - 没打成有三条退回的路：ABORT 与发房前失败，由成局侧在同一事务里退回对局，并删掉没打完的小局行；建房前失败，由发起方按就绪时刻释放；就绪超过 30 秒还没绑定的，由驱动释放。海选、热身、淘汰赛首局前、局间各自的退回规则见设计文档。
+  - BO3 局间缺席：过了下一局开局时刻 30 秒，仍只有一方凑不齐能开战的阵容，那一方这一局判负；两方都凑不齐不判，到截止按胜场裁决。
+  - 到期裁决依次比系列赛胜场、只有一方就绪、种子；上一轮对局还在打时不裁；季军战两个槽位都空就关场，不定胜者。
+  - 海选与热身整池配对（双方都能开战、有共同机房），驱动每 5 秒兜底；离线队的等待单被撤；阵容里有人不能开战时回 `kTeamMemberNotReady`。
+  - 切淘汰赛与结算都在推进事务里等已就绪或在打的对局落定，GM 与定时推进同一道检查；迟到的结果只认仍在打同一个 battle_id 的对局。
+  - 挂单、热身登记、淘汰赛备战都在锁住本队以后重读赛季阶段。
+  - 淘汰赛已就绪时再按开始不改阵容；禁灵脉只在等待时可改。
+  - 回放的各局 battle_id 列表，没开打的局留 0 占位，下标就是局序减一（客户端契约）。
+  - 赛程对局表加两条按队找对局的索引：`(season_id, squad_a_id, squad_b_id)`、`(season_id, squad_b_id, squad_a_id)`。
+  - 客户端（两版共用）：报名期人数够出战的队也续探测，人数不够的队员界面没开时每分钟重拉总览；禁灵脉按钮只在等待时可点。Java 版不用做。
+  - 见 C++ 仓 `docs/planning/season-team-tournament-v1.md` 9.10、`docs/design/smoke-only-defect-gates.md` §7 B「第四轮补齐」。
+- **Java 待做**：
+  - 逐条核对 Java 版 `TournamentStore` 的开局：每次重开的意图键是否不同；绑定是否与成局在同一事务；ABORT、建房失败、发起方中途退出三种情形下对局能不能退回。照同样的退回规则做。
+  - 局间缺席判负、到期裁决（比分优先、上游没落定不裁、空季军战）照同样口径做。
+  - 配对改成整池配，加离线撤单与「有队员暂时无法开战」的回码。
+  - 切阶段等对局落定；迟到的结果只认仍在打的同一个 battle_id；锁本队以后重读阶段。
+  - 各局 battle_id 列表留 0 占位（客户端契约）；两条按队找对局的索引。
+  - 锦标赛冒烟场景打的是客户端契约，Java 版有了 GM 之后可以直接拿来跑。
+
+### 2026-12-19 Agones 部署下单台场景服崩溃后，scene_manager 拿 GameServer 列表作证据提前撤销它的注册（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行，待 Gemini）：Agones 部署里 scene 是 GameServer，崩溃后换新 Pod、新 IP，旧注册要等租约过期（180 秒）才消失，再加 20 秒再入屏障，玩家约 200 秒进不去。现在由本 zone 的 scene_manager 领导者每 10 秒列一次本 zone 的 GameServer（标签 `mmorpg.io/zone-id=<zone id>`）：列表完整（请求成功、没有续页、不为空、每一台都有 PodIP）才当证据；一条注册先在完整列表里出现过，之后在两次相隔不少于 30 秒的完整列表里都对不上任何一台的 PodIP，才向 etcd 线性一致地读回它、确认还是同一条（键、创建修订号、实例号、IP），再按读到的租约号撤销。之后走原有的「节点消失 → 20 秒屏障 → 接管」。不在任时清掉观察。开关 `Agones.RevokeGoneGameServerRegistrations` 与是否接管容量无关，部署脚本在 Agones 编排时一律打开，不接管容量时只给 scene-manager 列 GameServer 的权限。锁定降到约 65~75 秒。设计、安全论证和没采用的做法见 C++ 仓 `docs/design/cross-zone-scene-travel.md` §11.10。
+- **同批顺带修的（C++/Go 版）**：按 zone 选 GameServer 原来用 `mmorpg.io/zone=<zone id>`，而部署模板上这个标签是 zone 名字，一台都选不中，改成 `mmorpg.io/zone-id`；列 GameServer 时带续页令牌回来按失败处理；高密度的 RBAC 补 `gameservers` 的 `update`（对 GameServer 本身 Update，CRD 没有 status 子资源）。
+- **Java 版**：未做。先核对 Java 版 scene_manager 有没有 Agones 编排（分配、对账、按 zone 选 GameServer 用的是哪个标签）；有的话：
+  - 照同样的证据与复核做撤销：只认完整列表，先见过才撤，两次相隔不少于 30 秒，撤销前读回核对同一条，按读到的租约号撤销，只在领导者上做。
+  - 核对按 zone 选 GameServer 的标签键是 `mmorpg.io/zone-id`，列表分页没取完按失败处理，访问 Agones 的权限覆盖实际调用的动词。
+  - 一并核对 Java 版场景服失租后的行为：安全论证依赖「误撤一个活进程时，它下一次续约发现租约没了，保留原身份在 1~2 秒内重新注册，远短于 20 秒屏障」。Java 版若不是这样（例如失租就退出或换新身份），先补齐再开撤销。
+  - 同样配一条告警：某个 zone 约 15 分钟一份完整列表都没有（请求失败、为空、有一台缺 PodIP）就报 warning，按原因分开报，偶尔一轮判不了不报。这条路在权限、标签、命名空间配错时静默不工作，C++/Go 版 12-19 查出的标签键与 RBAC 两处问题正是这一类（C++/Go 版告警 `SceneManagerAgonesGameServerEvidenceUnusable`，2026-12-21 补，口径见同一节「观测」）。
+  - 列 GameServer 要一致读：不带 resourceVersion，不读 informer 或 `resourceVersion="0"` 的缓存。缓存可以任意落后，几台 API Server 落后得不一样，上一份里列出过的 GameServer 可能在下一份里不见，活进程会被当成已不在。观察只放在领导者内存里、不持久化，丢了只会撤得慢、不会撤错（2026-12-22 补记，见同一节「水平扩展与领导权」与「没有采用的做法」）。
+
+### 2026-12-19 补改 12-18 复核里记为「看过不改」的两处：追杀令本金退还限定单币种、灵石扣了但徽记没置上时不推「帮徽已更换」（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行，待 Gemini；设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §5.4）：
+  - 场景服资产通道：帮会入账流上两种免获取封禁的退款（帮徽买断退款 `TX_GUILD_EMBLEM_REFUND`、追杀令本金退还 `TX_GUILD_BOUNTY_REFUND`）都校验「恰好一条货币、不带物品与宝宝」，不符记终局拒绝。原先只校验帮徽退款。
+  - 帮会服：帮徽买断扣到了账但徽记没置上（帮会已解散，或徽记编号无效）时，终结事务把这个结论带给提交后的提示；提示层据此不向全帮推「帮徽已更换」，也不推「没扣成」。原先靠重读帮会去猜，编号无效时全帮会收到一条不属实的提示。
+- **Java 版**：未做。
+  - 场景服资产通道照同一条规则校验两种退款的包形状；帮会服构造追杀令本金退还的包只装银两（金额为 0 不发指令）。
+  - 帮徽买断终结之后的提示：是否置上由终结事务的结果决定，不由提示层事后重读帮会推断。下单人在退款到账时收「到账」提示。
+- 不涉及客户端契约（没有新增协议值、tip 或文案）。
+
+### 2026-12-19 群仙问道赛开局链路补修两处：GM 推进后淘汰赛就绪超时照样释放、草稿队退队关掉本队热身单（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行，待 Gemini；设计见 C++ 仓 `docs/design/smoke-only-defect-gates.md` §7 B「第四轮补齐」D19、D20）：
+  - 排对阵树时，对阵树行的 `updated_ms`（行版本兼就绪时刻）取库时钟，不取 GM 推进拨到将来的时钟；赛程字段（开局时刻、截止）照旧按拨过的时钟。否则就绪超时释放永远等不到，那场对局卡在就绪，结算一直等它。
+  - 草稿队有人退队（含被踢），同一事务里关掉本队的热身等待单；已就绪或在打的那一局照常打完。
+- **Java 版**：未做。Java 版若有开发期推进赛季的入口，排对阵树时行版本同样取库时钟；退队、踢人时同样作废本队的热身等待单。
+- 不涉及客户端契约（没有新增协议值、tip 或文案）。
+
+### 2026-12-19 群仙问道赛助威与预测补修三处：读行出错先判错、淘汰赛开打即停收助威、预测锁整个系列赛（Java 待做）
+
+- C++/Go 版：`go/match/internal/authority/tournament.go` 的 `CheerTournamentSquad`、`tournamentKnockoutStartedTx`、`PredictTournamentMatch`；设计见 C++ 仓 `docs/design/smoke-only-defect-gates.md` §7 B「第四轮补齐」D21–D23，玩法定案见 `docs/planning/season-team-tournament-v1.md` §9.10。
+- Java 版待做：
+  - 助威先判数据库错误再用查出的战队行；
+  - 淘汰赛期对阵树里有一局就绪、在打、打完、判负或在局间，助威回 `kMatchTournamentStageClosed`（轮空不算开打，报名、海选期照收）；
+  - 神机竞猜在比分不是 0:0 时回 `kMatchTournamentPredictionClosed`（BO3 下一局就绪时状态也是 READY）。
+- 客户端两版共用（`TournamentUiModel.CheerOpen`、`CanPredictMatch`），不用 Java 版做。
+
+### 2026-12-21 分不了区的表改用片号列打头的索引；参考价、收据确认各补一条索引；迁移核索引的列（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行；改了 proto 的表选项和两张表的字段，要先重新生成协议；没连过真 TiDB）：
+  - 接 12-19「六张表按玩家哈希分区」一条。那一条判成「分不了区」的两张表（好友申请表、交易合同表），后台扫描用的「状态 + 更新时间」索引仍然是全服写入挤在末尾的形状。负责人定不留到以后，12-21 改了。
+  - 做法：表里存一列片号 `work_shard`（好友申请取发起方玩家号对 64 取模，合同取合同号对 64 取模；建行时写，之后不变），后台索引从 `(状态, 更新时间)` 改成 `(片号, 状态, 更新时间)`。后台扫描的条件写成 `片号 IN (本副本负责的片号…)`，它是索引的边界。全部片都归本副本时也要把 64 个片号逐个列出，省掉条件的话索引用不上。
+  - 交易合同表另外三处：
+    - `(kind, status, expires_ms)` 换成 `(kind, status, commerce_id)`。唯一的读者（寄售与拍卖的浏览）按合同号翻页，原索引每页都要读完在售再排序。
+    - 新增列 `fill_settled_ms`：只有结案的撮合成交（kind=4、side=0、status=11）写结案时刻，其余恒为 0；新增索引 `(item_config_id, currency_type, fill_settled_ms, commerce_id)`。参考价改走它。原来没有按物品的索引，每查一次读遍 7 天窗口内全服结案合同。这一列和 `status` 在同一条语句里写，离开结案状态时清回 0。
+    - 转人工列表也带上全部片号走新的后台索引。
+  - 交易指令表新增本地索引 `(receipt_ack_pending, op_id, player_id)`：收据确认只读待确认的行，原来每轮从游标沿主键读到表尾。
+  - 帮会历练大厅表删掉没有读者的 `(guild_id, state, lobby_id)`。
+  - 迁移工具多核一项：库里同名索引（和唯一键）的列与声明的不一样就拒绝启动。以前只比索引名，而索引名是位置序号，原位换索引之后旧库照常通过。
+  - 片数只能加不能减：存下来的片号超出范围就没有副本认领。
+  - 设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「分不了区的表:片号列打头的索引」（含为什么不热的推算、和分区的对比、否决的做法）；`docs/design/jubaozhai-market.md` §15.10；`docs/design/xuanming-port-decisions-20260910.md`「D-14 再补充(2026-12-21)」；`docs/design/launch-irreversible-parameters.md` 1.13。
+- **Java 版**：未做。属于服务端内部实现，不涉及客户端契约（没有新增协议值、tip 或文案）。Java 侧按自己的建表方式做同样的事：
+  1. 好友申请表、交易合同表各加一列片号，后台扫描的索引以它打头；清理、到期扫描、转人工列表的条件写成片号列的 `IN`，全部片时逐个列出。片数与 Java 侧后台分工的片数一致，上线后只能加不能减。
+  2. 合同浏览的索引把截止时刻换成合同号；先核对 Java 侧这条索引有没有别的读者。
+  3. 参考价：核对 Java 侧怎么读成交。若也是按时间窗口扫合同表、没有按物品的索引，加同样的「结案时刻」列（非结案成交恒为 0）和按物品的索引，在写状态的同一条语句里写。
+  4. 收据确认：核对 Java 侧候选读有没有待确认标记的索引，没有就加。
+  5. 核对 Java 侧帮会历练大厅表有没有同样没有读者的索引，有就删。
+  6. Java 侧的建表或迁移若也只按名字认索引，补上按列核对。
+  7. 两版不共库，索引布局不要求逐字相同。
+
+### 2026-12-21 好友赠礼生产接线：scene 签名直投收件箱、friend 核对好友（送礼分两段）、发行渠道合规闸；拒付撤回写明缺口（Java 待做）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行）：设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §6。
+  1. 收件箱新开 `PlayerInbox.EnqueueCosmeticGiftCredit`：scene 用与拉取 / 确认同一把密钥签名直投，生产方 SCENE，请求号 = 礼单号，签发时刻取送礼方记录里的。回执由收件箱以 `inbox` 身份签名、带请求摘要，scene 只认验得过的回执。收件箱做不出结论回 Unavailable、不带回执。`EnqueueTypes` 同时开 `COSMETIC_GIFT_CREDIT` 与 `COSMETIC_GIFT_REFUND`。
+  2. 入账答复照 §2.3「结局映射」翻译（表在 §6.3）：tip 0 已收下；29015 角色已删除、29006 签发已过期是终局拒绝（后者另按 7 天加 1 小时复核才退）；29007 满了是未知；29002、29008、29000 与其他 tip 是未知并告警；调用失败、回执验不过是未知。
+  3. 送礼分两段：先回 `SendCosmeticGiftResponse.pending = true`、一分不扣；问 friend 的 `BatchCheckSocialRelations`（7 天互为好友、双方无拉黑），答复回来重跑请求账本与预检再扣，结果用新推送 `NotifyCosmeticGiftSendResult`（`CosmeticGiftSendResultNotify`）发给客户端。每名玩家同时一次在途，30 秒没答复放行下一次。「对方已拥有」不再在送礼前查，由受赠方执行器判、拒收后收件箱退款。
+  4. 合规闸：`SendCosmeticGiftRequest.client_channel`（新枚举 `CosmeticGiftClientChannel`，值与客户端 `ClientDistributionChannel` 相同）。只有海外 iOS、海外 Android、Steam PC 放行；无版号小游戏与未声明渠道回 `kFeatureUnavailable`（1006），排在一切之前。
+  5. 撤回（渠道拒付）没有接：从被撤销的付款找不到礼单。缺的台账、生产方与执行器遗留见 §6.6；开放赠礼的渠道开始真钱收款之前必须接上。送礼扣款流水的关联号改成礼单号（原来是客户端请求号）。
+- **客户端契约变化**（两版共享，Java 必须对齐）：`SendCosmeticGiftRequest.client_channel = 7`、`SendCosmeticGiftResponse.pending = 8`、推送 `SceneAppearanceClientPlayer.NotifyCosmeticGiftSendResult`。客户端收到 `pending` 会等推送，10 秒没等到用同一请求号重发，所以 Java 版对同一请求号的重发必须回原结果或再回 `pending`，不能再扣一次。
+- **Java 版**：未做。
+  1. scene 模块送礼入口按上面第 3、4 点改：渠道闸、两段式、在途表、推送；好友核对接 Java 的好友服务。
+  2. inbox 模块开同样的入账入口与回执签名，答复按第 2 点翻译。
+  3. 送礼扣款流水的关联号用礼单号。
+  4. 撤回与 C++/Go 版一样待定，按 §6.6 的归属与阶段做。
+
+### 2026-12-21 群仙问道赛按 DAU 1 亿复审：切阶段与结算分批、计数分片、两种闸、预测不锁对局行；复读补修四处（Java 待做）
+
+- C++/Go 版：`go/match/internal/authority/tournament_scale.go`（新）、`tournament.go`、`tournament_launch.go`、`table_placement.go`，`go/match/internal/tournament/rules.go`、`catalog.go`；设计见 C++ 仓 `docs/design/smoke-only-defect-gates.md` §7 B「锦标赛按 DAU 1 亿复审」与「第四轮补齐」D24–D27，玩法见 `docs/planning/season-team-tournament-v1.md` §9.11。
+- 客户端契约没变（客户端可见的 proto、tip 码都没改），但玩家看得见的行为变了，Java 版要对齐：
+  - 海选没打满保底场次的队不上积分榜；报名期与海选期积分榜最多列到第 10000 名；
+  - 神机问道榜只列前 50，我的名次在 50 以外回 0；同积分同命中，最后一次命中的那场先打完的在前；
+  - 结算开工以后，助威、预测回 `kMatchTournamentStageClosed`；已结算的预测改投回 `kMatchTournamentPredictionClosed`；
+  - 淘汰赛期还没定名次的已报名队按已出局显示，不能备战、不能被助威；
+  - 报名截止时自动转已报名的队，报名时刻记海选开始时刻。
+- Java 版待做：
+  - 切海选、切淘汰赛、结算分批推进，赛季记进度（已排到第几名、结算到哪一步、游标玩家 ID）；
+  - 助威数、预测两边人数、已报名队数用分片计数（按玩家 ID 取模），与明细同事务；总览、积分榜读计数加短缓存；
+  - 配对闸、观赛闸代替锁全部已报名队；
+  - 预测不锁对局行，单场结算挪到驱动分批；竞猜者表与榜单键；
+  - 积分榜名次序键与配置校验（海选最多场次 × 每场最多积分 ≤ 255）；
+  - D24–D27：应邀锁序（本队 → 本人成员行 → 邀请）、退队读目标成员不吞库错、名局录决赛轮按对阵树规模、名册回填返回错误并打日志。
+
+### 2026-12-21 群仙问道赛：赛季视图的 `cheer_window_open`（Java 待做）
+
+- 客户端可见 proto `TournamentSeasonView` 加 `cheer_window_open = 34`：本季现在收不收免费助威。总览与积分榜应答里由服务端填，与 `CheerTournamentSquad` 的拦截调同一个判定（报名、海选期收；淘汰赛期结算没开工且对阵树没有一局就绪、在打、打完、判负或局间时收；其余不收，历届赛季一律不收）。客户端已只认这个字段，Java 版不填就一直显示不能助威。C++/Go 版见 `docs/design/smoke-only-defect-gates.md` 第 7 节 B「第四轮补齐」D28。
+- 总开关关着时也答「不收」（D29）：判定先看赛事总开关，关着时与助威入口一样不收（入口回「赛事未开放」）。同批客户端的两处（截止后说明行换成新文案 `UI_TOURNAMENT_0317`；去助威时重拉积分榜，被拒后连积分榜一起刷新，D30、D31）两版共用，Java 版不用做；新文案在共用的 `UiText_Ui.xlsx` 里。
+
+### 2026-12-21 好友赠礼渠道拒付撤回链：收件箱赠礼台账、运维接口 `RevokeCosmeticGifts`、撤回循环、scene 回落广播与说明信（Java 待做）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行；在 Opus 5.5 上写，12-22 已由最高档模型复核，改动见文末「2026-12-22 好友赠礼独立复核」）：设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §7，运维见 `docs/ops/player-inbox-runbook.md` §5.5。
+  1. 收件箱库新表 `player_inbox_gift_ledger`（按送礼方分片），到账入箱的同一事务写一行；不付费的礼不记。
+  2. 运维接口 `PlayerInboxAdmin.RevokeCosmeticGifts`：按送礼方、签发时间范围（可再限定礼单号）选礼单，至多 200 张；演练只读，发起带双人复核批准记录、按计划摘要锁行发起，同一请求号重放不改行。gm-admin 命令目录加 `inbox/RevokeCosmeticGifts`。
+  3. 撤回循环：到账 APPLIED 才投撤回（生产方 `INBOX_GIFT_REVOKE = 5`，请求号 = 礼单号）；被拒收或作废的不撤；收据缺失、结局未知、同号冲突转人工并告警。`COSMETIC_GIFT_REVOKE` 从 GM 处置域挪到赠礼域。
+  4. scene 执行器：正穿着被撤的角色形象时换成别的已拥有形象，没有就换成第一个开放的初始形象，切换序号加一；不在试用中就广播。往受赠方的待寄邮件里加一封说明信（来源 3，只有标题正文），与撤回同一次存盘。
+  5. `EnqueueTypes` 有入账就必须有退款和撤回，否则拒启。
+- **客户端契约变化**（两版共享）：`ServerText.xlsx` 新增 201010（邮件标题「赠礼收回通知」）、201011（正文，带礼单号）。客户端可见的 proto 没改。
+- **Java 版**：未做。
+  1. inbox 模块：台账表与同事务写入、撤回运维接口（演练、批准、摘要、重放）、撤回循环与两张决策表、指标与告警。
+  2. scene 模块撤回执行器：回落、切换序号、广播、说明信。
+  3. 待寄邮件：来源 3 只许不带附件。
+  4. gm-admin 命令目录。
+
+### 2026-12-22 其余末尾热点索引改片号打头；支付积压时推不动的缺陷；开信箱只读自己该看的邮件（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行；改了 proto 的表选项和字段，要先重新生成协议；没连过真 TiDB）。接 12-21「分不了区的表改用片号列打头的索引」一条：
+  - **支付的缺陷**：推进商城的循环先算「最老未完成」指标、再扫到点的付款，两条共用一个 2 秒期限；指标要读全部未完成的行。商城故障久了积压几十万笔，指标就把期限用完，到点扫描跟着超时，一笔都推不动，商城恢复了积压也消不下去。改成指标单独一个循环、各用各的期限、读的行数封顶。
+  - **支付的到点扫描**：索引前面加片号列；从随机一片开始、按索引顺序取满就停。积压时不多读，各副本天然错开，加副本就加处理速度。代价是没有全局先后，只有片内先后，支付不需要。
+  - **开信箱**：原来的可见条件把全服每个帮的邮件和从不清理的历次活动邮件都读进来再过滤。改成先按四段索引收集候选（我的有效个人邮件、有效的系统与本帮邮件、名单里有我的有效活动、我正在领取的），再用原来那个可见条件核一遍；可见规则仍只有一处。活动名单表加邮件号、到期时刻两列和按玩家的索引。
+  - 同样加片号列的还有：帮会历练的对局表与开局原件表、追杀令、邮件（过期清理）。邮件清理的候选读去掉排序。
+  - 删掉没有读者的索引：入帮申请的到期时刻、归属切换流水的创建时刻（TiDB 上改用 TTL 保留 90 天）。
+  - 静态守卫 `tools/scripts/check_hot_tail_indexes.py`：「取值少的列 + 时间」形状的键必须分区、加片号列，或者登记说得出上界的理由。
+  - 设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「其余几张照此办理(2026-12-22)」，`docs/design/mail-system.md` 文末 2026-12-22 一节，`docs/design/payment-recharge.md` §22.2。
+- **Java 版**：未做。属于服务端内部实现，不涉及客户端契约（没有新增协议值、tip 或文案）。Java 侧按自己的方式：
+  1. 先核对有没有同样的缺陷：后台循环里，监控指标的查询和业务扫描有没有共用期限、指标读不读全部未完成的行。有就拆开。这一条不等别的。
+  2. 核对邮件列表的读：可见条件里有没有「收件人为 0」这种把全服共享邮件整段读进来的写法。有就先按索引收集候选、再用同一个条件核；配一条用例拿「不带候选」的结果对答案。
+  3. 帮会历练、追杀令、邮件、支付里「状态 + 时间」的后台索引，前面加片号列；不需要全局先后的扫描从随机一片开始取。
+  4. 没有读者的时间类索引删掉。
+  5. 建表脚本若也有这种形状的索引，补一条同样的静态检查。
+
+### 2026-12-22 补充：分片条件交出去的实参列表不能被调用方就地改（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行）：`workshard.Filter.Args()` 返回裁掉多余容量的切片。原来直接交出内部切片，只负责一部分片时两次 `append` 会互相盖掉接上去的实参，绑定的参数错了却不报错，而且只在多副本时出现；当时全仓没有踩到的调用。设计见 C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「片号列打头的索引」做法第 5 条。
+- **Java 版**：未做。做上一条第 3 项的片号条件时一并做：条件对象交出的实参列表用不可变列表（`List.copyOf`），调用方拼自己的参数列表时另建；配一条单测。
+
+### 2026-12-22 补改：帮徽买断扣了灵石但徽记没解锁时，回包和提示都说真话（Java 待做，涉及客户端契约）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行，待 Gemini；设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §5.5）：
+  - 情形：扣款途中帮会解散了（或徽记编号无效），灵石扣到了账，徽记没有解锁，系统自动原额退回。原先当场终结的回包只带「已应用」，客户端显示「已解锁」；后台终结的，下单人在退款到账之前没有任何提示。
+  - 终结事务在记待退款行的同一次提交里，把没解锁的原因写进买断指令行的 `reason_tip_id`。首次回包与重放都照这一列回。
+  - 客户端契约两处：`UnlockGuildEmblemResponse` 里状态是已应用而 `reason_tip_id` 非 0，表示灵石已扣、徽记没能解锁、正在原额退回；新增推送种类 `GUILD_CHANGE_KIND_EMBLEM_UNLOCK_REFUNDING = 21`，只推下单人，只在他手上没有回包时推。
+- **Java 版**：未做。帮会服照同样的两处契约实现；原因要和指令一起保留到清理为止，不能靠待退款行判断（它转成退款指令之后就删了）。协议与文案用同一份客户端可见定义，不另开种类号。
+
+### 2026-12-22 好友赠礼区服发行开关、客户端可见位与赠礼价（Java 待做，涉及客户端契约）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行，待 Gemini；设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §6.11、§6.12）：
+  - 每个区一个布尔值，缺省关，场景服启动时读。关着时新的送礼一律回 `kFeatureUnavailable`（1006）：不问好友、不扣灵石。这道闸排在查账之后，已经成交的同一请求重发仍回成交（当天早些时候排在查账之前，已改）。发行渠道那道闸照旧，两道都开才放行。
+  - 只挡新的送礼：已经扣了灵石的投递、入账、退款、撤回不看这个开关。按玩家当时所在场景服的区判。
+  - 部署侧从区服清单按区取值，漏配就是关，写成字符串会被拒绝；不做成命令行参数。
+  - 自己现在买不到的，也不能送。外观的赠礼价 = 百宝阁单卖解锁卡的灵石现价 × 解锁要的张数，只认不限购、不限等级、不搭售的在售行；手记典藏按那一期的售价、售卖期，只收真实灵石。代码里不写价。
+- **客户端契约**（两版共享，Java 必须对齐）：
+  - `PlayerAppearanceInfo.cosmetic_gift_send_enabled = 36`。客户端只在它为真时显示赠礼入口，所以 Java 版不填就等于全区关闭。
+  - 五个赠礼价，0 = 现在不能送，客户端照着显示、下单原样回传：`PlayerAppearanceInfo.character_gift_price_diamond = 37`；`ShowcaseCosmeticEntry` 15、`PetCosmeticEntry` 16、`SkillVfxCosmeticEntry` 18 的 `gift_price_diamond`；`TravelPassSnapshot.premium_gift_price_diamond = 35`。不填就没有赠礼按钮。
+- **Java 版**：未做。
+  1. 场景服按区配置加同样的布尔值，缺省 `false`；填进角色形象快照。送礼请求先查请求账本，再判这道闸，然后才问好友。
+  2. 赠礼价和能不能送由一个函数算，快照与送礼判定都用它；好友校验回来之后重算一遍再扣。
+  3. 用例：关着时每个渠道都拒、不扣灵石；关之前已付款的单照样投递与退款，同一请求重发回成交；百宝阁改价、下架、只剩限购行时赠礼跟着变；手记过了售卖期不能送。
+
+### 2026-12-22 好友赠礼独立复核：撤回重放只认第一次的计划、拒收要告警、停用标的一律退款（Java 待做）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行，待 Gemini；设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §7.12）：
+  1. 发起撤回时锁住这名送礼方的全部台账行。一个请求号发起过之后，计划恒是它第一次发起的那几张：重放一行不改、回成功；拿它去撤别的礼单回冲突；一张可撤的都没有回参数错误。
+  2. 退款或撤回条目被场景服拒收（终局，不会重投）时，收件箱计数并报 critical；到账被拒收是正常业务，不计。
+  3. 受赠方角色这一次核不过（寄售、过户、删角中）时，入账接口回 `ABORTED`，不回 `UNAVAILABLE`：前者表示没有写过、原样重试，不影响停机排空的判定。
+  4. 送出之后才停用的排面装饰，和另外四种标的一样拒收并退款。
+  5. 口径：撤回手记典藏只关掉那一期的典藏解锁，已领走的奖励不追回。
+- **客户端契约**：没有变化。
+- **Java 版**：未做。做 12-21「好友赠礼渠道拒付撤回链」那一条时按这五点实现，不用另起一轮；用例至少覆盖第 1 点的三种情形（发起之后又送出新礼单再重放、同号撤别的礼单、同号两次并发发起）。
+
+### 2026-12-22 群仙问道赛第四次复读：写入先锁护栏、邀请核对与上限、注销交接、配对不饿死、判平比气血百分比、观战读写不随观众数放大（Java 待做，涉及客户端契约）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行，待 Gemini；设计、缺陷表与否决的做法见 C++ 仓 `docs/design/smoke-only-defect-gates.md` 第 7 节 B「锦标赛第四次复读」，喝彩的细节见 `docs/design/localization-ui-text-system.md` §8.5）。
+- **客户端契约**（两版共享）：
+  - `BattleSettlementData.max_health = 58`、`BattlePetSettlementData.max_health = 5`：战斗服结算时填气血上限。
+  - 借用三个已有提示码，没有新码：邀请的人不在了回 `kTeamPlayerNotFound`；对方待应答的邀请满 20 张回 `kTeamInviteLimit`；阵容里有人不能开战回 `kTeamMemberNotReady`。
+  - 其余没有协议变化。客户端已经改好，两版共用，Java 版不用做客户端。
+- **Java 版要做的**（逐条先核对现状，已经对的划掉）：
+  1. 锦标赛每个玩家写入口，事务第一步锁本人的角色护栏行，墓碑在就拒；配一条扫源码或架构测试（ArchUnit）守着新加的入口。
+  2. 邀请按玩家 ID 升序锁两人的护栏行；对方不在就拒；锁内数对方没过期的待应答邀请，满 20 拒，同一队重邀不占新名额。
+  3. 注销收尾：草稿队按退队处理（腾名额、交队长、最后一人就解散并放出队名）；已报名的队名单不动，队长交给还没注销的队友（12-25 改，原来写的是「还有名字的队友」，见「注销清理分批做」第 7 条）。对局行上的 MVP 名字最后清，战果读 MVP 名字时锁成员行。
+  4. 锁序统一：护栏 → 赛季 → 闸 → 战队 → 对局 → 明细 → 计数分片；切淘汰赛的扫尾和注销收尾容易反着锁。
+  5. 配对候选不能「按对局号取前 100」：给一支队配从它自己的号往后绕一圈，整池配从随机的号开始，互相点名的另外按队号补读；谁做主场按挂单时刻定。
+  6. 推进赛季一拍有总预算（C++/Go 版 4 秒），每种活至少做一批；逐行改的换成一条语句改一批。
+  7. 计数展示缓存过期时只放一个请求回源，其余先用旧值。
+  8. 观战喝彩：每副本每场攒 100 毫秒、一段 Lua 写完再应答；冷却键按玩家分槽；喝彩与观战交流的近况按副本缓存 1 秒；「是不是锦标赛」读进房间事实缓存，不逐条查库。
+  9. 淘汰赛判平按人物与宝宝各自的剩余气血百分比相加，不比点数。
+  10. 没有对阵树（达标队不足 2 支）的赛季，淘汰赛期不收助威。
+  11. 库查不成要报错，不当成「没有」：战报能否公开回放、战前禁选同票时谁是队长。
+- **怎么验**：两个锦标赛冒烟场景打的是客户端契约，Java 版有了 GM 推进以后可以直接拿来跑；整季冒烟新加的 `S10-spectate` 一步覆盖第 8 条。
+
+### 2026-12-22 读量要有上界；锁不存在的行等于没锁；注销清单补齐；卖家信用接上来源与违约登记（Java 待做）
+
+- **C++/Go 版**（已落盘，未编译、未运行；改了匹配、交易和 `common/base` 的 proto，交易与 `common/base` 的要先重新生成；没连过真 TiDB）：
+  - **读量封顶（十处）**：读的行数跟着积压、历史或在线人数涨，而这个读在玩家请求里，或者和正事共用一个循环，积压一多它先超时，把正事一起拖停。逐处封顶、分开循环或换索引。最大的一处是排位换季，整段重做：每一步分批、断点落库；排位只在「停招 → 在途的局打完 → 开新季」这一段关着，名次和荣誉在新赛季开了以后后台发。
+  - **锁不存在的行等于没锁（十一处）**：读已提交下，`SELECT … FOR UPDATE` 查不到行时什么都没锁，「先锁着查、没有就插」两笔同时到时谁也没挡住谁，后写的盖掉先写的，没有报错。
+  - **注销漏删（三处）**：卖家信用与评价、第三方登录标识 open_id、群仙问道赛各表与论剑榜首的名字。
+  - **卖家信用的来源与违约登记**：「异地换机清 0」「同一地址、同一设备的评价不计分」「核实违约扣分」原来都没有数据来源，当天从网关、交易服务、后台到客户端接完。「换没换地方」改成按网段比。
+  - 两条规则和注销清单都做成静态守卫：`tools/scripts/check_sql_read_bounds_and_row_locks.py`、`tools/scripts/check_account_deletion_inventory.py`。
+  - 设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「读量要有上界(2026-12-22)」「锁不存在的行等于没锁(2026-12-22)」，`docs/design/ranked-play-production-architecture.md` §2.1、§2.5，`docs/design/jubaozhai-market.md` §15.11～§15.13，`docs/design/account-deletion.md` §6.2。
+- **Java 版**：未做。客户端契约只多一处：`ClientTokenVerifyRequest` 加了 `device_id = 3`（客户端验票时报设备标识），不认得它的网关照常登录；其余是服务端内部实现。12-22 只读代码看过下面几处，其余要逐处核：
+  1. **换季有同样的问题**。`game-match` 的 `RankedStore` 收尾时把整季达标的人全读进内存排名次（「可安全在事务外读取全量达标名单并排序」那一段），参赛的人一多就超时，排位一直关着。照新做法改：先成批算出能直接排序的名次键写进索引，再顺着索引一批批发；新赛季先开，名次和荣誉后台补。
+  2. **名局流派有同样的问题**。每局结算都 `FOR UPDATE` 锁 `match_ranked_featured_build` 里最热门的那几行。改成结算事务只留本局增量，后台成批合并。
+  3. **卖家信用的并发已经是对的**：`SellerCreditService` 在一个事务里先 `INSERT IGNORE` 建行、再 `FOR UPDATE` 重读，不用改。**缺的是注销清理**：`AccountDeletionService` 和各参与者里没有清 `trade_seller_credit`、给他写过的 `trade_seller_review` 抹掉账号、IP、设备与评语。补上，并且让墓碑之后的评价、合同结案不能再把档案写回来。
+  4. **先查再插逐处过一遍**（连接同样是读已提交，这条规则同样成立）：帮会宣战「有没有在打的约战」、生死状「同一个目标同时只有一张战书」、锦标赛应邀与配对闸、排位停招与正在提交的成局。三种可靠写法：先插再锁；先锁一行一定存在的；只插不改、撞主键重来。
+  5. **按玩家的读不随历史增长**：我的交易翻页、过户前的在途检查、当天流出额；盘口深度与参考价加几秒的本地缓存，同时到的请求共用一次回源，成交仍只认事务里的盘口。
+  6. **监控指标的查询要封顶，不和业务扫描共用线程与期限**（接同日「其余末尾热点索引」一条第 1 项）：资产指令的最老未决、匹配三类积压、收件箱巡检。
+  7. **注销清单**：open_id 随账号删除；带玩家账号、名字、IP、设备号的表逐张归类，配一条同样的检查。
+  8. **卖家信用没有来源，违约没有地方登记**：`SellerCreditAdminController` 的两个内部接口和 C++/Go 版原来的一样，没有任何调用方。照新做法接：
+     - `game-gate` 的会话里已经有客户端地址（`ClientSession.clientIp`）。验票通过时算出公网来源地址和设备摘要，随业务请求带给 `game-trade`；看不到公网地址时留空。
+     - 进游戏查自己信用时登记（只对已有档案的角色），挂货前登记。按网段比（IPv4 前 24 位、IPv6 前 48 位），只有常用设备能带进新网段；现在的 `recordSellerEnvironment` 是拿完整地址和最近一次的比，照原样接上会把在家换设备的人清 0。
+     - 违约登记走后台双人复核，一张合同最多一条，不改合同行：结案合同的更新时刻就是成交时刻，评价窗口从它起算。
+     - **同步协议时会编不过**：C++/Go 版删了 `RecordSellerEnvironment`、`RecordSellerViolation` 的请求与应答消息，`trade_seller_credit`、`trade_seller_violation` 也换了列，`SellerCreditAdminController`、`SellerCreditService` 与 `EconomyCreditEndpointsTest` 要一起改。
+
+### 2026-12-22 好友赠礼通知信：收到礼物、灵石退回、礼物收回各一封；没有附件的个人邮件不算奖励（Java 待做，涉及客户端显示）
+
+- **C++/Go 版**（已落盘，未生成、未编译、未运行，待 Gemini；设计见 C++ 仓 `docs/design/fair-monetization-v2-asset-seams.md` §7.13）：
+  1. 三封没有附件的个人邮件：到账成功寄给受赠方；灵石退回寄给送礼方；撤回成功寄给受赠方。到账被拒收时，受赠方什么都没变，不寄。
+  2. 信和它说的那笔改动同一次存盘提交，提交之后才寄，按请求号判重。请求号暂时取不到时整笔暂缓；信寄不了不挡到账、退款和撤回。
+  3. 待寄队列里通知至多占一半，挤不掉带附件的信。
+- **客户端契约**（两版共享）：协议字段没有变化。
+  - 标题和正文发本地化令牌，两版用同一套编号与参数次序：
+    - 收到礼物：标题 201012，正文 201013（送礼方名字，礼物名，礼单号）。送礼方没有名字时填他的玩家号。
+    - 灵石退回：标题 201014，正文 201015（对方已经拥有）或 201016（没能送达），参数都是（灵石数，礼单号）。
+    - 礼物收回：标题 201010，正文 201011（礼物名，礼单号）。
+  - 礼物名是配置表引用 `@@i18n:tbl:<表名>:<行号>:name`，嵌在正文的参数里；五种礼物对应 `CharacterAppearance`、`PetCosmetic`、`SkillVfxCosmetic`、`TravelPassSeason`、`CosmeticShowcase`。
+  - 客户端把没有附件的个人邮件归到「系统」，寄件人写「系统来信」。Java 版照常发个人邮件、附件留空就行。
+- **Java 版**：未做。和 12-21 的「好友赠礼生产接线」「好友赠礼渠道拒付撤回链」两条一起做。用例至少覆盖：五种礼物的到账信、已经拥有时不寄给受赠方、两种退款正文、信寄不了时照样到账和退款。
+
+### 2026-12-22 注销清理分批做；没清完的名单要落库（Java 待做，服务端内部）
+
+- **C++/Go 版**（已落盘，未编译、未运行；设计见 C++ 仓 `docs/design/account-deletion.md` §6.1）：原来每个服务一轮一个事务，2 秒做不完整个回滚，数据多的角色永远清不完。现在一批一个事务，清理函数回「还有没有剩」，提交之后接着下一批。剩下的行就是进度，不另存。逐行清的一批最多 200 条语句，一条语句清多行的一批最多 500 行；同时动两处的改动总在同一批里。作者删自己的残局也分批，没删完先退回草稿。
+- **Java 版**：未做。12-22 只读代码看到：
+  1. **没清完的名单会丢，先修这一条**。`AccountDeletionService.pendingPurges` 只在进程内存里，而角色行这时已经删了。帮会或匹配这一轮没清成，之后进程重启、或者下一轮由别的副本领到这个账号，就没人记得还有角色没清完，账号照样走到「注销完成」，他在帮会和匹配里的个人数据永远留着。C++/Go 版在删角色之前先写一行 `account_role_removal`，全部清完才删这一行，后台按它重做。这张表的 proto Java 仓里已经有了，代码没有用。
+  2. **匹配的清理是一个大事务**。`MatchInternalServiceImpl.purgeRemovedRoleInTx` 从战报列表到论剑、残局、恩怨录一次清完，战报和宿敌还是逐行一条语句。它没有期限，调用方等 3 秒就放弃，库里那个事务会照跑完，所以不会永远清不完；代价是长时间占着锁，下一轮重试又开一个排在它后面。照新做法分批。
+  3. **作者删自己的残局**（`TacticalPuzzleStore.deletePuzzle`）同样一个事务删到底，热门残局有上万条闯关记录，照新做法分批。
+  4. **活动进度从不清旧期，整帮解散要逐行删完，要改**（12-22 复核更正，原先写的是「帮会的清理不用改」）。帮会的清理（`JdbcGuildStore.purgeDeletedPlayer`）大多是固定十几条整删语句，不用分批；但帮主注销而帮里只剩他时要整帮解散，和前台解散一样走 `EconomyTxHooks.deleteGuildActivityProgress`，一行进度一条语句。这张表只增不减（最多每天 3 行），开了几年的帮会要上千条，会超过解散的 2.5 秒预算（`TX_BUDGET_DISBAND_MS`）：整个事务回滚，下一次还是一样多，帮会解散不掉。C++/Go 版改成平时就清：写出新一期的那笔事务顺手删同一帮、同一活动里期键更小、8 天（`GuildLimits.MIN_COUNTER_CLEANUP_AGE_MS`）没人写过的旧期，一次最多 10 行，解散照旧逐行删。Java 照做时：表上没有 `updated_ms`，先补这一列，每次写都更新；清理放在 `GuildActivityStore.saveProgress` 新插出一行的时候（点灯 / 团圆和历练结算都走它）。不能只按日期删，也不能短于 8 天；Java 的历练结算同样只收 8 天减 1 小时以内的结果，所以 8 天可以照用。理由见 C++ 仓 `docs/design/guild-phase2/92-handoff.md` §12.2 的 2026-12-22 修正。
+  5. **每帮待审申请的校验上限从 500 收到 200**（`GuildTableRules.MAX_PENDING_PER_GUILD`；`GuildTableRulesTest` 里拒绝的 501、放行的 500 改成 201、200）。解散要在一个事务里逐行删完本帮的申请，C++/Go 版把上限收到清理的一批以内。两版读同一份 `GuildRule`，允许的范围要一样。现在配的是 50，没改之前也不影响运行。
+  6. **问道赛逐季清的那一步也要分批**（12-25 补；C++/Go 版同日改，未编译、未运行）。`TournamentPurge.purgeTx` 的助威、竞猜、竞猜者已经是一条语句带全部赛季，不用改。但他参加过的赛季全在一批里逐季清，每季五六条语句，代码里的 `shortcut` 注释只算到打满五年。赛季只增不删，每季都参加的角色再过几年就超过一批的期限，从此清不完。照 Go 版改：
+     - 一条语句挑出成员行上名字还在的赛季，从旧到新一批 33 季，清过就提交。
+     - 当前这一季在最后一批里不看名字再做一遍：入队时没查到名字的挑不中，队伍照样要交接。
+     - 总决赛 MVP 的名字抄自对局行（`TournamentResults`）。成员行清过、对局行还没清时决赛正好落定，旧名字会回到赛季行。所以最后一批先按玩家编号把所有赛季行上的 `final_mvp_player_name` 清一遍，再清对局行上的。
+     - 用例：在队的赛季超过一批，一次调用清得完；没有名字的当前季照样交出队长；清过的那一季又写进旧的 MVP 名字，最后也清得掉。
+     - 原因与否决的做法见 C++ 仓 `docs/design/account-deletion.md` §6.1 末尾。`docs/design/season-team-tournament.md` 里「打满五年不到两百条」那一句跟着改。
+  7. **赛季中途注销的人，结算不再给他发奖；队长交给没注销的队友**（12-25 补；C++/Go 版同日改，未编译、未运行）。12-25 只读代码看过，Java 版三处都和 C++ 改之前一样：
+     - `TournamentSeasons.memberAwards` 按成员行发名次奖。注销的人成员行还在，结算又给他写一行奖励，没有人能领，也没有人再删。每批取出成员以后，用一条语句到 `player` 表看这些人还在不在，不在的跳过。只读就够：角色行先删、再收尾，结算和收尾又都先锁这一季的赛季行，谁先提交后面的都看得见。
+     - `cheerAwards`、`predictorAwards` 取那一批行时没有加锁。收尾删了还没提交时照样读到，等它提交以后又写进一条奖励。取行时加 `FOR UPDATE`。
+     - `TournamentPurge.handOver` 拿名字空不空当作注销了没有。队友都没有名字时，可能把队长交给已经注销的人。改成看 `player` 表里还有没有他；队友都注销了就不动。
+     - 用例：两队六人、一人中途注销，结算只写五条奖励；助威的人的收尾删完还没提交，结算要等它，之后不给他发；排在前面的队友已注销、还在的那名没有名字，队长交给还在的人。
+     - 原因与否决的做法见 C++ 仓 `docs/design/account-deletion.md` §6.2「赛季中途注销的人，结算不再给他发奖」。
+  8. **迟到的战果：人已经注销，入账不再给他写任何东西**（12-25 补；C++/Go 版同日改，未编译、未运行）。结果消费停过很久，或者消费位点被往回拨，入账就会落到他注销以后。12-25 只读代码看过，Java 版三处都不看人还在不在：
+     - `RatingStore.applyOnce` 给每个参战者补评分行。论剑接着在同一个事务里（`RankedStore.recordBattleResultInTx`）写赛季、奖励、单局结算、宿敌和问道名局汇总，带着他的名字。
+     - `JdbcJianghuDuelStore.applyBattleResult` 给双方队长建恩怨行、写对方的名字；`JianghuDuelService.applyBattleResult` 照样往世界频道播报。
+     - 改法：入账事务里先按玩家编号从小到大锁 `player` 表的行（`TournamentSql.roleLocked` 就是这一句），再写去重行。没有行就是已经注销。角色行先删、再收尾，所以锁到了就一定排在收尾前面，中间没有空子。
+     - 注销的人什么行都不写，也不进投榜批次。对手照常加减分、记胜负和雪耻，只是不写他的名字，算分时他按默认分。去重行照写。生死状有一方注销了就不播报。
+     - 问道名局在 Java 是入账时直接写汇总行，没有 Go 那份等后台合并的增量，所以 Go 给合并补的两步不用做。
+     - 下生死战书和应战也要拦。`JdbcJianghuDuelStore` 的 `createInvite`、`mutateInvite` 提交时不看人还在不在，还用 `lockCaptain` 给双方队长各插一行空的当日计数来当锁；请求卡到他注销清完以后才提交，就又给他写出行来。改法：
+       - 下战书先不加锁看一眼冷却和对方手上有没有挂着的，约不了当场拒绝，免得一群人都去排他的 `player` 行，把他自己的操作也堵住。
+       - 再按玩家编号从小到大锁双方队长的 `player` 行，有一方没有行就拒绝，什么行都不写；锁住以后把冷却和有没有挂着的再查一次，以这次为准。
+       - 应战先普通读出战书上的双方队长，按同样的次序锁完，再锁战书。
+       - `lockCaptain` 去掉，「同时只挂一张」、冷却、每日次数都靠这两行排队。读发起方当天的次数要加 `FOR UPDATE`：开局以后退还次数的那条 `UPDATE` 不锁 `player` 行。
+     - 论剑入账的宿敌行不要逐对锁、逐对写（`RankedStore.readRivalryRowForUpdate`，再逐行 `insert` 或 `updateByPk`）：5 对 5 要 100 条语句，加上开头的锁以后，10 个人的 `player` 行这段时间都锁着，他们排队、组队都要等。改成一条语句读完、在内存里算好、再一条语句写完；成局读宿敌（`appendRivalryEncounter`）也一样。读的时候不用再加锁，但理由和 Go 版不一样（12-25 复核更正，原来写的是「改这些行的事务都要先锁其中一人的 `player` 行」）：两笔入账有共同的人，会在他的 `player` 行上排队；删角收尾的时候他的 `player` 行已经删了，锁不住（读已提交下锁不存在的行等于没锁），收尾和入账不排队。收尾只清名字、删他自己的行，不动对手的胜负，所以账不会算错。名字要守一条：**对手已经注销的，一律写空名，不能拿读出来的旧名字填回去**。收尾可能刚把那个名字清掉，写回去就再也没人清。Go 版可以沿用旧名字，是因为它的墓碑行还在，两边锁的是同一行。C++/Go 版 12-25 第二人复核时改的。
+     - 用例：一方注销以后论剑、1V1、生死状才入账，他的各张表都没有新行，对手的行上没有他的名字，重复投递仍判重复；他的角色行正在删、还没提交，入账和应战都要等它，之后不给他写行；双方里有一个已经注销，下战书被拒，战书表和冷却表都没有新行；正常下战书不给对方插计数行；两个人同时约同一个人，只成一张。
+     - 原因、锁多久、否决的做法见 C++ 仓 `docs/design/account-deletion.md` §6.2「迟到的战果」和它的续篇。
+- **用例至少覆盖**：清理失败之后换一个新的 `AccountDeletionService` 实例接着跑，仍然会把剩下的清完；行数超过一批时一次调用清得完；只提交第一批就停下，战报的引用数、宿敌两侧的行都对得上；活动进度开新一期时旧期被清掉、档期还没结束的不清、迟到的历练结算不会多发资金。
+
+### 2026-12-22 场景进程没了玩家自动回来、清理通知失败 10 秒重试、etcd 成员坏了自动换走（Java 待做）
+
+- **C++/Go 版**（未提交、未编译、未运行，待 Gemini）：
+  - gate：场景节点的登记消失 3 秒后，还没有新去处的会话推 1003、关连接；客户端自动重连，login 替玩家等再入屏障。设计见 C++ 仓 `docs/design/scene-node-loss-player-recovery.md`。
+  - 客户端（两版共用，已改）：20 秒重连期限只管「连上一个新 gate」，之后按登录、进场各自的超时；重连期间游戏内一直有提示条。
+  - C++ 节点租约从 180 秒改回 60 秒；续约或普通请求 10 秒没有成功应答就换一条 etcd 连接（`docs/design/grpc-muduo-transport.md` §13.10）。
+  - Go 服务的 etcd 客户端每 30 秒同步一次成员列表（`etcdwatch.WithFailover`，`docs/design/infra-reconnect-overview.md` §1.6）。
+  - player_locator：清理到期会话时通知失败，10 秒后重试；原来 30~46 秒，超过 login 的 25 秒（`docs/design/location-release-binding.md` §19.10）。
+- **Java 待做**：
+  1. **补 3 秒宽限**。网关现在在场景链路断开时直接关掉绑在上面的会话（`ClientDispatcher`），没有宽限：场景服计划停机时先搬人、再注销，改派路由晚到一点，玩家就会多断一次。宽限里收到新路由的会话要留下。
+  2. **待核**：断线租约到期清理时，通知 gate 或 scene_manager 失败，多久重试？要短于 login 替玩家等的时间。
+  3. **待核**：etcd 客户端只配一个入口地址时，连着的成员失去 leader 或磁盘卡住，会不会换到别的成员？不会就照 Go 版同步成员列表，或照 C++ 版超时重拨。
+  4. 不用做：节点租约已经是 15 秒；客户端改动两版共用。
+- 服务端内部实现，不涉及客户端契约：帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+- **用例至少覆盖**：宽限内收到新路由的会话不关；宽限到了还没有去处的关掉、并先推 1003；期间断开、会话号被复用的不误关。
+
+### 2026-12-22 参赛等级读不到要说读不到；赛季视图下发三个玩法开关；限流表六行改到现号（Java 待做，涉及客户端契约与配置表数据）
+
+来由：C++ 版把 12-18 冒烟日志里没有规则认领的错误逐条查了一遍，顺带复审锦标赛和限流表。设计、证据、否决的做法见 C++ 仓 `docs/design/smoke-only-defect-gates.md`「第六轮」。C++/Go 版与客户端都已改，未编译、未运行，待 Gemini。
+
+- **Java 待做**：
+  1. **参赛等级**。`TournamentStore` 里只有把 `min_level` 下发给客户端，建队、应邀都没有校验（12-11 那一条登记的，还没做）。补的时候照这个口径：读已落盘的等级；读不到，或者读回来没有这名玩家，都回服务内部错误，不要当成 0 级；从没存过盘的新角色才是 0 级，回等级不足。原因：一个存档库一时不可用时，满级玩家会看到「等级不足」，而等级不足是正常拒绝，不会有人发现。
+  2. **赛季视图填三个开关**：`TournamentSeasonView` 的 `warmup_spar_enabled = 35`、`prediction_enabled = 36`、`leyline_ban_enabled = 37`，照抄 `TournamentRule` 的同名列（`toSeasonView`，就在 `setEnabled` 旁边）。Java 版已经会在关着时拒绝请求，但不下发的话，共享客户端看到的是 false，会把热身、竞猜、禁灵脉三个按钮全部藏掉。**先同步协议再上线共用的新客户端。**
+  3. **重新同步限流表**。`MessageLimiter` 有六行按数字消息号指到了别的消息上（读邮件、翻排行榜等），两版读同一份数据，Java 网关一样限错。C++ 版重新导表之后跑 `ContractSync`，`config-data/tables/messagelimiter.pb` 应为 148 条。新加的 `message_name` 列只给人看，不进产物。
+  4. **给聊天接上档案读取器**。`JdbcChatStore` 的世界频道等级门槛和新号私聊限制都写好了，但 `ProfileReader` 只有测试里有实现，生产装配没有传，两条规则现在都不生效。接的时候：等级没读到要能和 0 级分开（`PlayerProfile.level` 改成可空），世界频道遇到「没读到」回服务不可用，不回等级不足；私聊的新号限制只看建号时刻，不受等级影响；没带等级的档案不能让世界频道拿缓存当 0 级用。C++ 版 12-22 就是在这里把「没读到」当成了 0 级，见 C++ 仓 `docs/design/rename-and-content-safety.md` §7.6。
+- **核对过，不用做**：
+  - 写请求慢（C++/Go 版的连接把一条语句拆成三次发）：Connector/J 默认就在本地拼参数，本仓的连接串没有改这个默认值。以后不要为了「预编译更快」打开 `useServerPrepStmts`。
+  - 离场清理卡在目录里没有的角色：位置由场景服自己按归属代次和序号删，不查角色目录，记录还带有效期。
+  - 没人排队时撮合空转：`QueueMatcher` 只遍历登记过的队列，空队列会从登记集合里剔除；每条队列各有自己的截止时间，一条慢不影响别的。
+- **用例至少覆盖**：等级读取失败、应答里缺这名玩家，都回服务内部错误而不是等级不足；0 级新角色回等级不足；聊天等级没读到时世界频道回服务不可用、私聊照常；三个开关各关一次，视图里对应的那一个为 false，另外两个不变。
+
+### 2026-12-22 在售上限、违约撤销、误清补回；按人读历史表只读没终结的；两列 `OR` 拆开查；只增不减的表要有保留期；世界频道补审会漏（Java 待做）
+
+- **C++/Go 版**（已落盘，未生成协议、未编译、未运行）：接同日「读量要有上界」一条，把那一条里留着的和顺着查出来的全部做完。设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7 的四个小节（「按人读历史表,只读没终结的」起），`docs/design/jubaozhai-market.md` §15.14，`docs/design/rename-and-content-safety.md` §7.3，`docs/design/mail-system.md` 2026-12-22 一节。
+- **Java 版**：未做，也没有逐处看过 Java 的代码。客户端契约只多一个字段：`SellerCreditView.listing_limit = 18`，只在查自己的店铺时给，看别人的填 0（给了会透露他有没有轻享卡）。不填的话，客户端就不显示「同时在售上限」和怎么申诉，别的不受影响。
+  1. **在售上限跟着信用档走**。高信誉（成交至少 20、分至少 85、好评率至少 95%）的集市栏位多 5 单；受限档，或者「换过主人、被清过 0」之后还没攒够成交的，寄售、集市卖单、拍卖、人民币寄售合起来最多 5 单，轻享卡也不加。头一次开店的不受限。核对要和建单同一个事务，先锁卖家的护栏行。
+  2. **违约撤销与误清补回**，都走后台双人复核、不改合同。撤销：凭证行留着，标上依据，同一张合同不能再登记。补回：清 0 时要留底（成交、好评、中评、常用设备与网段，多次清 0 累加），没有留底就补不了，所以这一项要和「异地换机清 0」一起接。
+  3. **角色过户先分批抹掉前任写过的评价，再结案**。同一笔事务里抹，前任买得多就永远结不了案。
+  4. **在途检查只看成员行自己的状态**：入场占用、删角、过户前「有没有没结束的整队开战、历练」。前提是成员行和整队行每次都在同一个事务里改，先核这一条再改读法。
+  5. **两个列写成一条 `OR` 的拆成两边各查**：帮战近期战报、约战、生死状战书列表、锦标赛按队找对局。两边都要有索引。
+  6. **帮战宿敌一对帮会一行，换周重置**；近期战报两边各取前 30 再合；连胜榜按索引倒着读。MySQL 与 TiDB 的 `ON DUPLICATE KEY UPDATE` 从左到右赋值，判断换周用的那一列要最后写。
+  7. **论剑宿敌榜按存好的一列排序**，不要现算「胜 + 负」；存档快照按人读的索引带上来源和时刻。
+  8. **一键清空已读用两条语句**，不要逐封锁、逐封改。
+  9. **保留期**：历练整组、帮战对局、生死状入账闸门结束 101 天后清，每周战功换周时删往周的。去重行清掉之前，消费入口必须先拒收更旧的结果，两头用同一个常量；死信保留期和 C++ 版不同的话，要重新算这个天数。
+  10. **世界频道的平台补审**：不要用固定时间窗找待办，也不要让等重试的占名额；一批同时送检；积压要有指标和告警。
+- **用例至少覆盖**：受限卖家跨四种入口共用 5 单、同时建单不越过；违约登记、撤销、再登记被拒；清 0 两次后补回两次的合计；过户后新主人的评价还在；往周的结算晚到不盖掉新一周；101 天内的去重行不删、更旧的结果被拒收。
+
+### 2026-12-22 遇死锁整笔重做、提交成功才回成功；换季关票与热身赛的锁序；应战核名单在同一个事务里读；排位单局摘要要清（Java 待做，服务端内部）
+
+- **C++/Go 版**（已落盘，未编译、未运行）：复核同日「读量要有上界」与「在售上限…保留期」两条时另查出九处，当天改完。设计：C++ 仓 `docs/design/horizontal-scale-logical-db.md` §8.7「一条语句改一批行」与「事务开着的时候不再要第二条连接」，`docs/design/infra-reconnect-overview.md` §1.3、§1.11；其余各处见 C++ 仓 `docs/PROGRESS.md` 同日条目的表。
+- **Java 版**：未做，也没有看过 Java 的代码，下面逐处核。客户端契约没有变化。
+  1. **死锁、等锁超时、写冲突要整笔重做**。库已经整笔回滚，重做是安全的；只认这几种错误，提交时出的错不重做（可能已经写进去了）。重做的那段要能从头再来，提交成功之前不发消息、不回结果。每次回滚按原因计数，死锁单独告警：重做会把锁序问题盖住，不计数就没人知道。用 Spring 的声明式事务时，重做要包在事务外面，不能写在事务里面。
+  2. **提交成功以后才回成功**。组队操作的幂等回执和业务写在同一个事务里，回给客户端的结果要等提交成功才取。声明式事务在方法返回之后才提交，别在方法里就把应答发出去。
+  3. **一条语句改一批行，会和逐行锁的事务死锁**：换季关排队票改成先读主键、再一张票一条语句地关，张数随在线人数涨，要按玩家号分片给全部副本，只关入队时刻早于赛季结束的；换季先确认没有没了结的局，再确认旧季的票关完，次序不能反（发房前失败的局会把票退回队里）；热身赛的配对和结果不锁两支战队（热身不改战队行）；海选、淘汰赛照原来的锁序。
+  4. **事务开着的时候，不再向连接池要第二条连接**：生死状应战核对双方名单，用同一个事务里的读；读失败按错误回，不能当成「没有队伍」，否则战书会被误作废。`REQUIRES_NEW`、在事务里调另一个自己取连接的仓库，都属于这一种。
+  5. **撮合每轮预检「哪些池有人」要封顶**；没读全时不能拿来过滤，否则有人排队的池会被跳过。
+  6. **解散帮会摘榜**：不要扫全部帮会去找有哪些区；自己那组区的榜先摘。
+  7. **排位单局结算摘要要清**：客户端只查刚打完的那一局。写新行的那笔事务顺手删本人 30 天前的，一次有上限；本人最近那一局一直留着。
+  8. **生死状入账不要拿对局编号顶替结束时刻**：没有结束时刻的结果，终局提交就该拒收。
+- **用例至少覆盖**：第一次回死锁、第二次成功，业务只生效一次；提交结局未知时不重做；提交失败时客户端收到的不是成功，同一请求号再来能查到真实结果；应战时读名单失败，战书还在；连接池只有两条连接时应战不卡住；31 天前的摘要被删、29 天前的和别人的都在。
+
+### 2026-12-24 核对 Python 版战斗时查出 C++ 的七处：Java 还差两处（服务端内部，客户端契约不变）
+
+- **C++/Go 版**（工作区，未编译、未跑单测；物法易势一处 12-23 已入库）：问题、原因、改法和用例见 C++ 仓 `docs/design/turn-based-battle-server.md` §25.6。
+- **Java 版**（按 12-24 深夜的工作区代码核对）：
+
+  | 处 | Java 现状 | 状态 |
+  |---|---|---|
+  | 物法易势存 1 / 2，不拿伤害类型当「势」 | 本来就对 | 已一致 |
+  | 队伍阵法只认 1 号位 | `TurnBattleEngine.start` 的 `teamFormationFrozen` | 已一致（工作区） |
+  | 临阵唤上来的宝宝跟主人此刻的自动状态 | `summoned.setAuto(actor.isAuto())` | 已一致（工作区） |
+  | 战报「看配装」按局内单位填 | `TurnBattleEngine.replayActorBuilds` | 已一致（工作区） |
+  | 首领试炼、护卫救援、切磋不动场外血蓝，备战与结算同一个判据 | `BattleSettlementService.leavesFieldVitalsAlone` | 已一致（工作区） |
+  | 游历手记点数 | `TravelPassService` 对所有对人局都要求 `participated`，而 Java 只在正式排位和免费预设局填它，帮战和普通对人局一直是 0 点；帮战胜局给 30 点，应为 20 | TODO |
+  | 离线托管的人参战 | 场景与战斗节点已放行空的大厅路由；匹配侧 `OfflineHostedRules.stamp` 在本场不许托管时只清标记，战斗节点会拒绝整局建房 | TODO：在落开局原件之前按不在线让他出局 |
+
+- **用例至少覆盖**：娱乐场和帮战的 `participated` 为 false 时，胜 30 / 20、平负 15；正式排位没有有效参与，赢了也是 0；本场不许托管时托管中的人出局、其余人回队，在线的人照常开打。
+
+### 2026-12-25 收件箱：拉取不随玩家的历史变慢；存档回退在拉取时当场查，定时对账删掉（Java 待做，服务端内部）
+
+- **C++/Go 版**（已落盘，未生成协议、未编译、未运行）：设计见 C++ 仓 `docs/design/player-inbox-service.md` §4.2（索引）、§7.8（拉取步骤）、§9.3（存档回退），处置见 `docs/ops/player-inbox-runbook.md` §10，旧库重建索引见 §12；通用规则在 `docs/design/horizontal-scale-logical-db.md` §8.7「按人读历史表」。
+- **Java 版**：未做，下面按 12-25 工作区的代码核对过。客户端契约没有变化。本文前面几处写着收件箱定时对账「Java 已对齐」，以本条为准。
+  1. **读没终结的条目要钉住带状态的索引**。终态条目永久保留，所以按玩家读条目时不能翻他的历史。
+     - 协议同步后，`idx_player_inbox_item_1` 从 `(shard, player_id, state)` 变成 `(shard, player_id, state, domain, seq)`，`stack-tables.sql` 跟着变；旧开发库重建这条索引，或者清库。
+     - 语句里加 `FORCE INDEX (idx_player_inbox_item_1)`。只加宽不够：主键也以同一名玩家打头、也给得出 `seq` 次序，数据库可能改走主键，从他的第一条历史翻起。
+     - 要加的地方：`InboxStore.fetchLocked`、`InboxStore.requireOpenOwners`（每次拉取、确认、入箱都跑）、`InboxRolePurge` 找没终结的条目、`InboxAdminStore` 的概况聚合、封禁单查询、带状态的翻页。
+  2. **存档回退改在拉取时当场查**，和现有的 `cursorAhead` 正好相反。围栏判 FIRST / ADVANCE，而且抬过之后的 `next_seq` 大于请求里的水位加 1 时，在同一个事务里读一次：
+     - 条件是 `seq` 大于水位、`finalized_by = CONSUMER`，按 `seq` 升序最多取 32 个，走主键。读到就是他加载的存档比收件箱旧。
+     - 读到时计数 `game.inbox.cursor.behind` 加 1，打一行英文 ERROR（玩家、域、水位、`owner_epoch`、场景节点号、条目号）。只报警：条目照常投递，终态不翻转、不重投。
+     - 事务重试时不要清空已经查到的条目号。提交结果未知时，重试会判 MATCH、不再查，清空就漏报了。报警要排在判断事务有没有出错之前。
+  3. **删掉定时对账**：`ReconcileRound`、`InboxMaintenance` 里领导者版和分片版两条对账循环、只给它用的 `ledgerReaders` 线程池、`reconcile-interval` 与 `reconcile-window` 两个配置、`game.inbox.reconcile.*` 指标、`InboxReconcileShardingTest`。
+     - 理由：它每小时扫一遍近期终结的行，扫不过来就截断，发现得也晚；同一件事在玩家拉取时一眼就能看出来，还跟着副本数一起扩。
+     - 保留按玩家的 `InboxAdminStore.reconcilePlayer` 和它的翻页测试，运维处置时用。
+     - 64 片的归属留给「清空到期载荷」那条循环。`LoopLiveness("inbox", "reconcile")` 现在只挂在对账循环上，改挂到清空载荷的循环，名字一起改。
+  4. **指标**：`game.inbox.fetch` 去掉 `path` 标签（`fast` 只剩 `owner_epoch = 0` 这一种拒绝，看 `fence` 标签就够了）；`game.inbox.fetch.scanned.rows` 删掉，它是用来看历史行数会不会拖慢拉取的，这个问题没有了。`EPOCH_AHEAD` 现在到不了：比较用的归属行是同一个事务里锁住的，请求的 epoch 又先和它核过；C++/Go 版已经删掉判定和计数，协议里的枚举值与 tip 码不动。
+  5. **告警**：Java 的 `deploy/k8s` 里还没有收件箱的规则文件，和新计数一起补。最要紧三条：存档落后于收件箱、收件箱库落后于存档（`game.inbox.cursor.ahead`），都是 critical；有分片没人负责清空载荷，warning。分组和阈值照 C++ 仓 `deploy/k8s/player-inbox-alerts.yaml`。
+- **用例至少覆盖**：新归属头一次拉取、水位之上有消费方确认过的条目，报一次，条目照常投递；同一归属再拉不报；运维作废的不算；存档整份没了，从第一条起都列出来；事务重试后还在；两条钉住索引的读看执行计划，扫描范围收到 `state` 上。
+
+### 2026-12-25 告警读的数停更了也要报（Java 待做，服务端内部）
+
+- **起因**：不少告警直接读「积压多少、最老一笔等了多久」这类数，数由后台循环隔一阵查一次库算出来。循环停了、没有副本当选、或者一直查库失败，数就停在 0 或旧值上，告警再也不响。C++ 仓查出 18 个这样漏着，当天改完；做法、取舍和读数一览见 C++ 仓 `docs/design/alert-reading-freshness.md`。下面按 12-25 的 Java 工作区核对过。
+- **已经有的**：循环停没停，由 `LoopLiveness` 和通用告警 `GameLoopStalled` 管；匹配的两条过期局告警有了；场景管理的规则已经按 namespace 判。
+- **还漏着的**：`LoopLiveness` 把查库失败的一轮也算跑完，没当选的副本空转也算跑完，所以「一直算不出来」没人知道。读失败时这些数都保留上次的值，进程刚起来时是 0：
+  - 已有告警在读：匹配终局发件箱最老年龄、两个过期局数，世界频道补审积压，帮会和邮件的资产最老未决年龄，审计发件箱最老年龄。
+  - 指标有了、告警还没有：帮会四个欠账数、支付两个最老未决时长、收件箱扫描的七个数。补告警时一起接。
+- **待做**：
+  1. 在 `game-common` 加一个和 Go 的 `gaugefresh` 一样的小类，两步：起循环时登记「多久没算出来就算过期」，每次算成功记一次时刻。配一条通用告警，按读数名取各副本里最新的时刻来比。收件箱自己的 `game.inbox.gauge.scan.last.success.epoch.seconds` 并进来，不用每个服务各写一条。
+  2. 进程起来时报 0，不报当前时刻；卸任、停机不清零；第一次刷新要在规则的 15 分钟之内，否则每次发版都误报。
+  3. 加一个单测：每条告警直接读的 gauge 都要登记「停更了谁会知道」，没登记就红。可以照 C++ 仓 `tools/scripts/tests/alert_reading_freshness_test.py` 写。
+  4. 登录排队没人放行要有告警：`QueueDispatcherRunner` 现在只报放行人数，锁一直没人拿到时看不出来。每个副本报一个「我是不是放行者」，同一个部署加起来不等于 1、持续 2 分钟就报。
+- 帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+
+### 2026-12-25 断线重连、停机顺序、依赖重启、登出清理、登记地址（服务端内部，Java 待核对）
+
+- **C++/Go 版**（已改，未编译、未运行，待 Gemini）：起因是一次依赖停了两个多小时的真实停机。分析、取值依据、没采用的方案见 C++ 仓 `docs/design/infra-reconnect-overview.md` §4.2（R21～R26）与 `docs/design/location-release-binding.md` §21。
+  - 断线重连最多隔 5 秒，不用 gRPC 缺省的 120 秒；读不到服务名单、或者读到空名单时，已有的连接照用。
+  - 服务地址和节点登记写在同一笔事务、同一个 60 秒租约里，端口接得了客才写。
+  - 停机：先注销，等 1 秒，再关准入、停 RPC，然后收尾后台任务和连接池。调用方看到实例消失只是不再选它，在途的请求等到结果。
+  - 登录服的进场链遇到 scene_manager、player_locator 正在重启，等连上了再发，不把失败交给玩家。
+  - 登出时「删会话」和「登记清理任务」在同一段 Redis 脚本里完成。
+  - 登记地址收成一个函数，拒绝 `0.0.0.0` 这类连不到的地址。
+- **Java 待核对**（先读代码，已经对的在这里记一句「已一致」）：
+  1. **停机顺序**：各服务是不是先从注册中心摘掉、等在途调用做完、最后才关。`MatchLifecycle` 停机第 1 步（停凑单）排在撤 Dubbo 导出之前，要看这段时间进来的请求怎么回。
+  2. **依赖重启**：玩家点「进入游戏」时 scene-manager 正在重启、注册中心里暂时没有提供者，是替他等几秒还是当场失败。`EnterFailure` 只覆盖到场景节点的链路。
+  3. **登出清理**：登出途中进程崩溃，会话没了、位置还在（`PlayerLocationDirectory`），谁来清、多久清。
+  4. **登记地址**：`game.advertise-host` 缺省 `127.0.0.1`。容器部署漏配 `GAME_ADVERTISE_HOST` 时登记的就是它，别的机器会连到自己，没有任何报错。非本机部署时拒绝登记回环地址和 `0.0.0.0`。
+- **不用做**：重连间隔。Dubbo 固定 5 秒（`DubboReconnectParameters`），gate 到 scene 0.5～8 秒（`SceneLinkManager`）。
+- 帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+- **用例至少覆盖**：停机期间打过来的请求没有一个因为关门失败；scene-manager 停 5 秒再起来，期间点进入游戏的人不用再点一次；登出途中杀掉进程，位置在有限时间内被清掉。
+
+### 2026-12-25 灵脉分红到点自动入账、帮战面板与捷报（C++ 仓已改，Java 待做）
+
+设计、14 条问题和漏洞分析在主仓 `docs/planning/guild-play-v2-implementation-plan.md`「灵脉分红改成后台入账」一节。Java 按 12-25 凌晨的工作区核对，同样的问题都在，只有两条已经对。
+
+- **待做**（`game-guild` 的 `war` 包）：
+  1. **分红由后台产出**，约每分钟一轮，每个实例都跑：锁主人帮会行 → 点锁灵脉行、核对主人 → 时钟往前推整小时 → 锁本周进度行、按周上限截断 → 加份数，帮会资金每份 +600。`GuildWarStore.claimDividend` 现在是领取时才顺带产出，面板只看已产出的份数，所以永远「可领 0 份」；帮会资金那 600 也没有加。
+  2. **领取只管领**：不再锁灵脉行和周进度行；个人态锁住之后核对已领份数和周键，变了就让玩家稍后再试。
+  3. **易主**：改主人之前先给原主人结清；占领时 `last_dividend_at_ms` 取「现在」和原值中较晚的一个。`GuildWarStore` 约 1395 行那条更新没动它。
+  4. **封顶之后时钟照样走**。灵脉行的 `dividend_week_key`、`weekly_dividend_count` 删掉，本周产出只记在周进度行。
+  5. **总览**补 `my_stance.my_bounty_payouts_today`、`public_bounty_used_today`、`next_weekly_reset_ms`。切姿态的回包（`stanceView` 只填 6 项）、领分红的回包（缺已领和已产出）和总览用同一份视图：客户端是整块替换的。
+  6. **「踢馆中」**只认占领之后响的警报（`GuildWarService` 约 551 行）。
+  7. **一键开战**没有活人可打时，金脉是自家的就换一座，三座都是自家的才拒绝（`planQuick` → `planSiege`）。
+  8. **连胜捷报**：`GuildWarService` 约 1766 行提交之后另读连胜数。改成结算事务带出「谁涨到了几」；报什么照 Go 的 `war.StreakAlert`：终结了有悬赏的 5 连胜以上，报被终结的场数和赏银；否则自己刚涨到 5 或 8，报自己的场数；都不是就不播。
+  9. **合服**：Java 的合服作业（`game-data` 的 `ZoneMergeStore`）只改写 `player`、`guild`、`trade_listing` 三张表。帮战的 `guild_war_player_state.zone_id`、`guild_war_bounty.zone_id` 没人改，源区来的人不上名单、源区发的追杀令接不了；源区的 `guild_war_leyline` 还挂着主人，分红改成后台产出之后会一直发下去。二选一：作业里把这三张表一起处理（个人态和追杀令改写区号，灵脉结清后收回），或者照主仓读时解析。
+     另外，上面「不停服合服」那一行写着已对齐，但 `MergedZoneResolver` 除了自己的单测没有任何调用方，请按实际做法更正那一行。
+  10. **先打完的一局后结算**：保护期和免战冷却只往后延，不直接覆盖。
+  11. **解散时了结约战**：`GuildWarStore.cleanupDisbandTx` 只收回灵脉和守旗阵。没打完的约战还算进行中，对手最长 2 小时 10 分钟发不了、也接不了新战书。在同一事务里点锁本帮没结束的约战：没应的置过期；正在打的置收官、对手赢、`ends_at_ms` 改成现在，提交后播 `FEUD_ENDED`；已经到点、在等最后几局结果的不动。注销收尾那条路径同样了结，只是不播。
+  12. **收官横幅漏播**：`GuildWarStore.issueFeud` 开头对两帮各调一次 `getActiveOrPendingFeud`，把顺手收官的那一场丢掉了。挪到 `GuildWarService.issueGuildWarFeud` 里做，拿到 `justFinished` 就播，和总览同一条路。
+  13. **约战只约同区的帮**：`issueGuildWarFeud` 只查对方帮会在不在，别区的帮也约得上，约了却碰不上面。按最终区比，不同区回 `WAR_FEUD_INVALID_TARGET`。
+  14. **决胜煞气**（这一条改了客户端可见协议，先跑 `ContractSync`）：`GuildWarRule.frenzy_start_round` 没有人读，`BattleConstants.GUILD_WAR_ESCALATION_START_ROUND` 写死 12。
+      - `GuildWarService` 开战建 `GuildWarBattleContext` 时填 `frenzy_start_round`（13 号字段）；同一消息的 `week_key`、`started_at_ms` 已删（`reserved 7, 12`），有写入就去掉。
+      - `BattleContext.escalationStartRound()` 帮战改读这个值：0 或大于本局回合上限返回 0（不启用）；删掉写死的常量。
+      - 战斗状态填 `escalation_step_pct`（53 号字段）：帮战 15，其余对人局 10。客户端角标按它算，不填就显示 +0%。
+      - 起算回合随开局请求冻结，战斗节点不读帮战表；理由见主仓上面那份文档文末「决胜煞气」一节。
+- **已经一致**：上周晚到的对局不往回翻周键（`lockStateTx`）；发不出指令号时领分红直接拒绝（`mintOrRefuse`）；应战走统一的事务入口（`respondFeud` 用 `inTx`）。
+- 除第 14 条的 53 号字段，帧格式、客户端可见 proto、tip 码、配置表数据都没变。
+- **用例至少覆盖**：帮战起算回合填 9，第 9 回合就有 1 层，填 0 整局没有；守满两小时跑两轮，只给 2 份和 1,200 资金；换主人时原主人的份数还在、新主人从 0 起；停 40 小时补 24 份封顶，下一周第一个小时只有 1 份；上周晚到的对局不动本周的数；约战打到一半一方解散，对手赢、马上能再发战书。
+
+### 2026-12-24 帮战参战名单规则、踢馆警报，以及两处「没读到当成没有」（C++ 仓已改，Java 待做）
+
+起因：主仓真跑了一天，从日志里查出十条语句根本发不出去，顺着又查出策划写明的帮战参战规则一直没有代码执行。规则、取舍和漏洞分析在主仓 `docs/planning/guild-play-v2-implementation-plan.md`「参战名单规则」一节，经过在 `docs/design/smoke-only-defect-gates.md` 第七轮。下面按 12-25 凌晨的 Java 工作区核对过。
+
+- **待做：参战规则**（`game-guild` 的 `war` 包）：
+  1. **等级门槛**：`GuildWarRuleTable.min_level`（15 级）没有人读，`GuildTips.WAR_LEVEL_TOO_LOW` 没有人发。双方和一起上的队友都要查；等级读不到就不开局，回「服务繁忙」。
+  2. **隔空点人**：`planPlayer(launch, target, false)` 只要对方在帮、没免战、没保护就能开。应该只认挂牌迎战的，或者带着战意站在本区灵脉图上的。`planBounty` 同理：不在同一条分线上时，也要对方处在这个状态。
+  3. **同区**：目标的帮要和发起人的帮同区，合服后按最终区比。
+  4. **带队开战**：双方现在都只上一个人，总览的 `party_size` 写死 1。规则是发起人组着队就必须是队长、整队一起上；防守方带上和目标在一块的同帮队友；哪些队友会拦、哪些不拉也不拦，逐条照主仓那一节。主仓为此在 `MatchInternal` 加了只读的 `ReadPlayerTeams`（服务端内部协议），Java 按自己的内部接口做。
+  5. **首人与递减**：结果里的名单按角色号从小到大排，首人要按开战时冻结的次序认；收益递减看这一局里交手次数最多的那一对，踢馆看攻方里上场最多的那个人。
+  6. **追杀令**（`postGuildWarBounty`）：目标要在近 24 小时内打赢过本帮、到等级门槛、同区；发的人要么输的那一局在场，要么是长老以上；好友、同一个账号下的角色不行。好友关系读不到就不让发。
+  7. **免战**（`setGuildWarStance`）：在主城立刻能切回；在城外正在打的时候不能切。
+  8. **踢馆警报**：`launch` 末尾每开一局都发，也不看守方是不是占领帮；`last_siege_alert_ms` 没有任何语句写它，所以「踢馆中」从来不亮。改成一条带条件的更新去抢：占领帮没变、离上一次满 60 秒才更新得到，更新到的那个实例才发，并带上旗势百分比。
+- **待做：没读到当成没有**：
+  1. `game-payment` 的 `GoogleChannel.refund`：查购买状态失败被 `catch (ChannelException ignored)` 吞掉，照样发起退款，已经退过的单会被判成退款失败。只有 Google 明确不认这个令牌（400、404、410）才继续发起，其余往上抛、稍后重试。
+  2. `game-match` 的 `MatchFeatureConfiguration.pureGuildOf`：查库失败返回 `GuildSummary.NONE`。帮会是冻结在战书里的，这一场就永远算不到两帮头上。改成往上抛，请求回「服务繁忙」。
+- **已经一致**：灵脉在哪张图只有一份清单（`GuildWarRules.leylineByScene`）；附近的人和总览都是成批读，读的时候不改写已有的灵脉行；问道赛的区号取自会话，不会读失败；没有「发语句之前先校验」这一层，十条语句的问题不存在。
+- 帧格式、客户端可见 proto、tip 码、配置表数据都没变。`party_size = 0` 表示没读到，客户端显示「?」。
+- **用例至少覆盖**：没挂牌、也不在灵脉图上的人，从面板点不动；队里挂着一个不在一块的没入帮小号，照样点得动；五个人点一个人，普通野外拒绝、灵脉图上放行；同一座灵脉一分钟内开两局，警报只响一次；好友服停掉时追杀令发不出；查购买状态超时的退款单留着重试，不判失败。
+
+### 2026-12-25 技能克隆公共场打完没有经验和银两（C++ 仓已改，Java 待做，服务端内部）
+
+- **原来**：`MATCH_MODE_SKILL_CLONE = 13` 在 `isPvpProgressionMode` 里，结算按 13 去查 `BattleProgressionReward`，表里没有这个模式的行，`findModeReward` 返回 null，整局经验、银两都是 0，也没有日志。Java 和 C++ 一样。
+- **待做**：
+  1. 同步表：`BattleProgressionReward` 多了第 21、22 行（13 号模式，胜 1300 / 1000，达标平负 800 / 500，与物法易势相同）。
+  2. `BattleProgressionTables.validate()` 加一条：对人模式（`isPvpProgressionMode` 那七个）要有胜、达标平负两行，单人首领、组队首领、帮战攻旗、五行幻境（99）要有胜局一行；缺一行就拒绝启动。C++ 对应 `ValidateProgressionTables` 与 `battle_progression_rules.h` 里的两份模式清单。
+  3. 同一个方法的注释写着「与 C++ 逐项一致」，但少查了 `outcome_tier` 只能是 1 或 2，一起补上。
+  - 先同步表再上校验，顺序反了场景起不来。
+- **已经一致**：五行幻境胜局的战果不写材料份数，`BattleSettlementService` 给的就是 `BattleCreditDelta.NONE`；C++ 这次才改对。
+- 帧格式、客户端可见 proto、tip 码都没变；配置表数据多两行。
+
+### 2026-12-25 新赛季头一局，高分段的论剑没有禁招、也不能观摩（C++ 仓已改，Java 待做，服务端内部）
+
+- **原来**：`RankedStore.buildRankedContext` 按 `readPlayerSeason` 的分判禁招门槛（`skill_ban_min_rating_centi`）和公开观摩（`tier_qingfeng_centi`），没有本季战绩行就当成 `INITIAL_RATING_CENTI`（1500）。评分是跨季沿用的，新赛季头一局人人都没有这一行，1700 分的局也没有禁招、不公开观摩，`peak_rating_centi` 写成 1500。Go、Python 原来一样错。
+- **待做**：最低分、最高分改用各人入队时的评分快照，也就是撮合用的那一份；没有带快照就用现成的 `readCarryOverRating(c, pid)`。本季战绩行只用来读连胜。
+- **用例至少覆盖**：两人都没有本季战绩行，评分 1650 / 1600，禁招位 3、可观摩、最高分 1650；1650 / 1599.99 没有禁招但可观摩；1519.99 / 1510 两样都没有。
+- 帧格式、客户端可见 proto、tip 码、配置表数据都没变。

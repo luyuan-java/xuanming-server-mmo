@@ -26,7 +26,6 @@ import com.game.proto.match.WatchBattleResponse;
 import com.game.proto.BattleRouting;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -70,8 +69,6 @@ import org.redisson.api.RedissonClient;
 @EnabledIfSystemProperty(named = "game.it.redis", matches = ".+")
 class SpectateFlowRedisIntegrationTest {
 
-    private static final String QUEUED = "匹配中无法观战";
-    private static final String NOT_FOUND = "该战斗不存在或已结束";
 
     private static RedissonClient redis;
 
@@ -84,7 +81,6 @@ class SpectateFlowRedisIntegrationTest {
     /** 随机选场依次用到的 r；用完之后恒为 0（= 未过期成员里分数最低的那个）。 */
     private final Deque<Double> randoms = new ArrayDeque<>();
     private WatchBattleService watches;
-    private WatchableListService lists;
     private SpectateGatherHooks hooks;
 
     @BeforeAll
@@ -103,7 +99,6 @@ class SpectateFlowRedisIntegrationTest {
     void setUp() {
         fx = new SpectateRedisFixture(redis);
         watches = service(players);
-        lists = new WatchableListService(fx.store, metrics);
         hooks = new SpectateGatherHooks(fx.store, observers, metrics);
     }
 
@@ -169,25 +164,22 @@ class SpectateFlowRedisIntegrationTest {
         assertThat(response.getBattleId()).isEqualTo(battleId);
     }
 
-    private static void assertRejected(WatchBattleResponse response, int code, String text) {
+    private static void assertRejected(WatchBattleResponse response, int code) {
         assertThat(response.getBattleId()).isZero();
         assertThat(response.getErrorMessage().getId()).isEqualTo(code);
-        assertThat(response.getErrorMessage().getParametersList()).hasSize(1);
-        assertThat(response.getErrorMessage().getParameters(0).getBytes(StandardCharsets.UTF_8)).isEqualTo(text.getBytes(StandardCharsets.UTF_8));
+        assertThat(response.getErrorMessage().getParametersList()).isEmpty();
     }
 
-    /** 标记必须能还原完整原件，且带 360 s 以内的 TTL。 */
+    /** 标记必须能还原完整原件，且带 3780 s 以内的 TTL。 */
     private long markedBattle(long playerId) {
         Optional<String> raw = fx.markOf(playerId);
         assertThat(raw).as("player %s 有观战标记", id(playerId)).isPresent();
-        Optional<SpectateRules.Mark> mark = SpectateRules.decodeMark(raw.get());
-        assertThat(mark).as("标记值可解析: %s", raw.get()).isPresent();
-        assertThat(LocalObserverOperation.decode(raw.get())).get().satisfies(original -> {
-            assertThat(original.playerId()).isEqualTo(playerId);
-            assertThat(original.mark()).isEqualTo(raw.get());
-        });
-        assertThat(fx.markTtlMs(playerId)).as("标记的 TTL").isBetween(300_000L, 360_000L);
-        return mark.get().battleId();
+        Optional<LocalObserverOperation> original = LocalObserverOperation.decode(raw.get());
+        assertThat(original).as("标记值可解析: %s", raw.get()).isPresent();
+        assertThat(original.get().playerId()).isEqualTo(playerId);
+        assertThat(original.get().mark()).isEqualTo(raw.get());
+        assertThat(fx.markTtlMs(playerId)).as("标记的 TTL").isBetween(3_700_000L, 3_780_000L);
+        return original.get().battleId();
     }
 
     /** 非 0 的计数器：标签值 → 计数。 */
@@ -218,7 +210,8 @@ class SpectateFlowRedisIntegrationTest {
     }
 
     private List<BattleWatchSummary> listed(int limit) {
-        WatchableListService.Result result = lists.list(limit, d());
+        // 每次新建一个：这里看的是存储此刻的样子，不看一秒的缓存
+        WatchableListService.Result result = new WatchableListService(fx.store, metrics).list(limit, com.game.common.release.ReleaseTrack.STABLE);
         assertThat(result).isInstanceOf(WatchableListService.Result.Listed.class);
         ListWatchableBattlesResponse response = ((WatchableListService.Result.Listed) result).response();
         return response.getBattlesList();
@@ -354,7 +347,7 @@ class SpectateFlowRedisIntegrationTest {
         long browser = viewer(2);
         observers.onAdd(ended, new Outcome.Replied(MatchTips.BATTLE_ROOM_NOT_FOUND));
 
-        assertRejected(watch(viewer, ended), MatchTips.BATTLE_NOT_WATCHABLE, NOT_FOUND);
+        assertRejected(watch(viewer, ended), MatchTips.BATTLE_NOT_WATCHABLE);
 
         // 163 回包时剔除已经做完（不是异步的）：别的玩家紧接着拉列表就看不到这一场（robot battle-smoke 的 S10 靠这一点）
         assertThat(fx.index()).containsOnlyKeys(SpectateRules.member(alive));
@@ -379,7 +372,7 @@ class SpectateFlowRedisIntegrationTest {
         long viewer = viewer(1);
         observers.onAdd(creating, new Outcome.Replied(MatchTips.BATTLE_ROOM_NOT_FOUND));
 
-        assertRejected(watch(viewer, creating), MatchTips.BATTLE_NOT_WATCHABLE, NOT_FOUND);
+        assertRejected(watch(viewer, creating), MatchTips.BATTLE_NOT_WATCHABLE);
 
         assertThat(fx.placementOf(creating)).as("在建房窗口内（Redis 时间距 created_at_ms 不到 22.2 s）且未公开：不剔除").contains(placement(creating, now, 1));
         assertThat(fx.index()).isEmpty();
@@ -397,7 +390,7 @@ class SpectateFlowRedisIntegrationTest {
             }
         };
 
-        assertRejected(watch(viewer, retried), MatchTips.BATTLE_NOT_WATCHABLE, NOT_FOUND);
+        assertRejected(watch(viewer, retried), MatchTips.BATTLE_NOT_WATCHABLE);
 
         assertThat(fx.placementOf(retried)).as("落点已是 attempt 2：旧 attempt 的剔除不动它").contains(rewritten);
         assertThat(indexEvictions()).as("存储回报没摘到，不计数").isEmpty();
@@ -417,7 +410,7 @@ class SpectateFlowRedisIntegrationTest {
         // ① 入口就有票（真票据存储建的 queued 票）：16014，不碰 battle，不写标记
         long queued = viewer(1);
         fx.tickets.store.enqueue(queued, "t-entry", queue, 1, 150_000, 21_600_000, d());
-        assertRejected(watch(queued, x), MatchTips.SPECTATE_WHILE_QUEUED, QUEUED);
+        assertRejected(watch(queued, x), MatchTips.SPECTATE_WHILE_QUEUED);
         assertThat(observers.calls).isEmpty();
         assertThat(fx.markOf(queued)).isEmpty();
 
@@ -440,14 +433,14 @@ class SpectateFlowRedisIntegrationTest {
                 return players.location(playerId, deadline);
             }
         };
-        assertRejected(service(enqueuesDuringPresence).watch(session(racing), x, d()), MatchTips.SPECTATE_WHILE_QUEUED, QUEUED);
+        assertRejected(service(enqueuesDuringPresence).watch(session(racing), x, d()), MatchTips.SPECTATE_WHILE_QUEUED);
         assertThat(observers.calls).as("抢标记时发现有票：不调 AddObserver").isEmpty();
         assertThat(fx.markOf(racing)).as("没有写下标记").isEmpty();
 
         // ③ 观众已登记之后票才建出来（即时开局的并发 gather）：复查经真的票据只读口读到 → 异步自我清退、按值删标记 → 16014
         long late = viewer(3);
         observers.beforeAdd = call -> fx.tickets.store.enqueue(late, "t-late", queue, 1, 150_000, 21_600_000, d());
-        assertRejected(watch(late, x), MatchTips.SPECTATE_WHILE_QUEUED, QUEUED);
+        assertRejected(watch(late, x), MatchTips.SPECTATE_WHILE_QUEUED);
         assertThat(observers.calls).extracting(Call::kind).containsExactly(Kind.ADD, Kind.REMOVE_ASYNC);
         assertThat(observers.removes()).singleElement().satisfies(remove -> {
             assertThat(remove.placement()).isEqualTo(placement);
@@ -501,7 +494,7 @@ class SpectateFlowRedisIntegrationTest {
     // ================================================================ 开局钩子的各种标记
 
     @Test
-    void 开局清退_旧格式按原串删_完整原件即使落点已不在仍按原端点取消_公开只认最终的attempt() {
+    void 开局清退_脏值按原串删_完整原件即使落点已不在仍按原端点取消_公开只认最终的attempt() {
         long now = fx.nowMs();
         long x = fx.battle(1);
         long gone = fx.battle(2);
@@ -512,12 +505,12 @@ class SpectateFlowRedisIntegrationTest {
         long clean = fx.pid(4);
         BattleRouting routing = BattleRouting.newBuilder().setGateNodeId(1).setGateInstanceId("gate-test").setSessionId(7).build();
         fx.putMark(watching, LocalObserverOperation.create(placement, watching, routing, "甲",
-                java.util.UUID.randomUUID().toString(), now).mark());
+                java.util.UUID.randomUUID().toString(), now, 0L).mark());
         // 基线那种只有 battle_id 的旧值：解析不了，按读到的原串删
         fx.putMark(dirty, id(x));
         // 索引里已没有落点，但标记里的原地址仍是取消目标。
         fx.putMark(leftover, LocalObserverOperation.create(placement(gone, now - 5_000, 1), leftover, routing, "乙",
-                java.util.UUID.randomUUID().toString(), now).mark());
+                java.util.UUID.randomUUID().toString(), now, 0L).mark());
 
         hooks.beforePrepare(List.of(clean, dirty, leftover, watching));
 

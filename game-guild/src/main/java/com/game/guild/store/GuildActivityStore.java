@@ -5,15 +5,19 @@ import static com.game.discovery.sql.AuthorityJdbc.u64;
 import com.game.api.proto.AssetBundle;
 import com.game.common.deadline.Deadline;
 import com.game.common.time.GameDay;
+import com.game.common.workshard.WorkShard;
 import com.game.discovery.sql.AuthorityJdbc;
 import com.game.guild.activity.ActivityRules;
+import com.game.guild.activity.ActivityRules.Progress;
 import com.game.guild.activity.GuildTrialCancellation;
 import com.game.api.proto.SessionContext;
+import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildTips;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
 import com.game.proto.BattleActivityContext;
+import com.game.proto.TipInfoMessage;
 import com.game.proto.TransactionType;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.eBattleActivityKind;
@@ -21,9 +25,11 @@ import com.game.proto.guild.*;
 import com.game.proto.match.*;
 import com.game.table.*;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** 活动SQL唯一权威。G/M→Q→O/C→进度→战斗/奖励；不修改匹配占用或玩家资产。 */
@@ -48,43 +54,41 @@ public final class GuildActivityStore {
             this.parameters = List.of(parameters);
         }
     }
-    public record Member(long guild, int level, int zone, long joined) {}
+    public record Member(long guild, int level, long joined) {}
     public record Launch(long lobby, long guild, long token, StartActivityBattleRequest request) {}
     public record Battle(long id, long guild, byte[] context, long created) {}
-    private record Progress(int count, boolean reached, boolean funded) {}
+    /** 一间刚收掉的大厅：调用方给名单上的人各推一次。 */
+    public record EndedLobby(long guild, List<Long> roster) {}
+    /** 隔离表里的一条战报原件。 */
+    public record Quarantined(String topic, int partition, long offset, byte[] payload) {}
+    /** 一次参与的结果。{@code reachedNow} = 本档期这一次才达到阈值；{@code fundsGranted} = 这一次发了帮会资金。 */
+    public record Participated(GuildActivityView view, boolean reachedNow, boolean fundsGranted) {}
+    /** 一局历练的入账结果。{@code participants} 是全部参战的人，{@code rewarded} 是其中记了帮贡的。 */
+    public record Settled(List<Long> participants, List<Long> rewarded, boolean fundsGranted) {}
+    /** 大厅、对局、待发奖励的后台扫描不按片分工（认领靠逐行条件更新）：每次列出全部片号，少了它索引首列没有等值、整条用不上。 */
+    private static final WorkShard.SqlFilter EVERY_SHARD = WorkShard.allShardsColumnFilter("work_shard");
+    private static final WorkShard.SqlFilter EVERY_LAUNCH_SHARD = WorkShard.allShardsColumnFilter("t.work_shard");
+    private static final int EXPIRY_BATCH = 32;
+    /** 认领之后多久可以再试：处理到一半崩溃的、一直失败的都排到后面，不挡别的。 */
+    private static final long CLAIM_RETRY_MS = 30_000L;
     private final AuthorityJdbc sql;
     private final AuthorityJdbc baseSql;
     private final SessionContext actor;
     private final ConfigTables tables;
     private final LongSupplier ids;
-    private final GuildStore.ZoneFence fence;
     public GuildActivityStore(AuthorityJdbc sql, ConfigTables tables, LongSupplier ids) {
-        this(sql, tables, ids, GuildStore.ZoneFence.OPEN);
+        this(sql, tables, ids, null);
     }
-    public GuildActivityStore(AuthorityJdbc sql, ConfigTables tables, LongSupplier ids, GuildStore.ZoneFence fence) {
-        this(sql,tables,ids,fence,null);
-    }
-    private GuildActivityStore(AuthorityJdbc baseSql, ConfigTables tables, LongSupplier ids, GuildStore.ZoneFence fence, SessionContext actor) {
+    private GuildActivityStore(AuthorityJdbc baseSql, ConfigTables tables, LongSupplier ids, SessionContext actor) {
         this.baseSql = baseSql;
         this.actor = actor;
         this.sql = actor == null ? baseSql : baseSql.forActor(actor.getPlayerId(),actor.getAccount(),actor.getOwnerRevision());
         this.tables = tables;
         this.ids = ids;
-        this.fence = fence;
     }
     public GuildActivityStore forActor(com.game.api.proto.SessionContext actor) {
         TrialLaunchAuthority.identity(actor,actor.getPlayerId());
-        return new GuildActivityStore(baseSql,tables,ids,fence,actor);
-    }
-    private void fence(int zone) {
-        try {
-            if (fence.merging(zone))
-                throw new Rejected(GuildTips.ZONE_MERGING);
-        } catch (Rejected rejected) {
-            throw rejected;
-        } catch (Exception unreadable) {
-            throw new Rejected(GuildTips.ZONE_MERGING);
-        }
+        return new GuildActivityStore(baseSql,tables,ids,actor);
     }
     private long id() {
         try {
@@ -119,23 +123,21 @@ public final class GuildActivityStore {
         });
     }
     private Member lockMember(AuthorityJdbc.Session s, long guild, long player) throws SQLException {
-        int[] g =
-                s.one("SELECT level,zone_id FROM guild WHERE guild_id=? FOR UPDATE", r -> new int[] {r.getInt(1), r.getInt(2)}, u64(guild));
-        if (g == null)
+        Integer level = s.one("SELECT level FROM guild WHERE guild_id=? FOR UPDATE", r -> r.getInt(1), u64(guild));
+        if (level == null)
             throw new Rejected(GuildTips.NOT_IN_GUILD);
-        fence(g[1]);
         Long join = s.one("SELECT join_time_ms FROM guild_member FORCE INDEX(PRIMARY) WHERE guild_id=? AND player_id=? FOR UPDATE",
                 r -> u64(r, 1), u64(guild), u64(player));
         if (join == null)
             throw new Rejected(GuildTips.NOT_IN_GUILD);
-        return new Member(guild, g[0], g[1], join);
+        return new Member(guild, level, join);
     }
     public Member member(long player, Deadline d) throws SQLException {
         Member m = sql.read(d,
                 s
-                -> s.one("SELECT m.guild_id,g.level,g.zone_id,m.join_time_ms FROM guild_member m JOIN guild g ON g.guild_id=m.guild_id "
+                -> s.one("SELECT m.guild_id,g.level,m.join_time_ms FROM guild_member m JOIN guild g ON g.guild_id=m.guild_id "
                                 + "WHERE m.player_id=?",
-                        r -> new Member(u64(r, 1), r.getInt(2), r.getInt(3), u64(r, 4)), u64(player)));
+                        r -> new Member(u64(r, 1), r.getInt(2), u64(r, 3)), u64(player)));
         if (m == null)
             throw new Rejected(GuildTips.NOT_IN_GUILD);
         return m;
@@ -161,13 +163,20 @@ public final class GuildActivityStore {
         Progress p = s.one("SELECT progress,threshold_reached,funds_granted FROM guild_activity_progress WHERE guild_id=? AND "
                         + "activity_id=? AND period_key=?",
                 r -> new Progress(r.getInt(1), r.getBoolean(2), r.getBoolean(3)), u64(guild), row.getId(), period);
-        return p == null ? new Progress(0, false, false) : p;
+        return p == null ? Progress.EMPTY : p;
     }
-    private void saveProgress(AuthorityJdbc.Session s, long guild, GuildActivityTable row, int period, Progress p) throws SQLException {
-        s.update("INSERT INTO guild_activity_progress(guild_id,activity_id,period_key,progress,threshold_reached,funds_granted) "
-                        + "VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
-                        + "progress=VALUES(progress),threshold_reached=VALUES(threshold_reached),funds_granted=VALUES(funds_granted)",
-                u64(guild), row.getId(), period, p.count, p.reached, p.funded);
+    private void saveProgress(AuthorityJdbc.Session s, long guild, GuildActivityTable row, int period, Progress p, long now) throws SQLException {
+        int changed = s.update("INSERT INTO guild_activity_progress(guild_id,activity_id,period_key,progress,threshold_reached,funds_granted,updated_ms) "
+                        + "VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE progress=VALUES(progress),"
+                        + "threshold_reached=VALUES(threshold_reached),funds_granted=VALUES(funds_granted),updated_ms=VALUES(updated_ms)",
+                u64(guild), row.getId(), period, p.count(), p.latched(), p.fundsGranted(), now);
+        if (changed != 1)
+            return;
+        // 影响 1 行 = 新周期的第一笔，由它删旧周期；晚到的战果会记进上一周期，刚写过的留着
+        for (int old : s.list("SELECT period_key FROM guild_activity_progress WHERE guild_id=? AND activity_id=? AND period_key<? "
+                                 + "AND updated_ms<? ORDER BY period_key LIMIT 10",
+                     r -> r.getInt(1), u64(guild), row.getId(), period, now - GuildLimits.MIN_COUNTER_CLEANUP_AGE_MS))
+            s.update("DELETE FROM guild_activity_progress WHERE guild_id=? AND activity_id=? AND period_key=?", u64(guild), row.getId(), old);
     }
     private GuildJdbc jdbc(AuthorityJdbc.Session s, Deadline d) throws SQLException {
         return new GuildJdbc(s.connection(), d, 3);
@@ -190,12 +199,14 @@ public final class GuildActivityStore {
                 throw new SQLException("活动帮贡溢出或成员丢失");
         }
         AssetBundle bundle = ActivityRules.buildRewardBundle(row.getRewardId(), key -> tables.reward().find(key).orElse(null));
-        if (bundle.getItemsCount() > 0)
+        if (bundle.getItemsCount() > 0) {
+            long reward = id();
             s.update("INSERT INTO "
                             + "guild_activity_reward_owed(reward_id,player_id,guild_id,activity_id,period_key,payload,status,op_id,created_"
-                              + "ms) "
-                            + "VALUES(?,?,?,?,?,?,0,0,?)",
-                    u64(id()), u64(player), u64(guild), row.getId(), day, bundle.toByteArray(), now);
+                              + "ms,work_shard) "
+                            + "VALUES(?,?,?,?,?,?,0,0,?,?)",
+                    u64(reward), u64(player), u64(guild), row.getId(), day, bundle.toByteArray(), now, WorkShard.shardOf(reward));
+        }
     }
     private void funds(AuthorityJdbc.Session s, long guild, long amount) throws SQLException {
         if (amount != 0
@@ -204,26 +215,33 @@ public final class GuildActivityStore {
                         != 1)
             throw new SQLException("活动资金溢出或帮会丢失");
     }
-    public GuildActivityView participate(long player, long expectedGuild, int type, int activity, int observedOnline, long now, Deadline d)
+    public Participated participate(long player, long expectedGuild, int type, int activity, int observedOnline, long now, Deadline d)
             throws SQLException {
         GuildActivityTable row = row(type, activity, now);
         return memberTx(player, d, (s, m) -> {
             if (m.guild != expectedGuild)
                 throw new Rejected(GuildTips.NOT_IN_GUILD);
             eligible(m, row, now);
+            // 先占今天的次数再看人数：今天在别的帮领过、又换了帮的人，看到的是「已领取」而不是「人数不够」
+            credit(s, d, m.guild, player, row, GameDay.dayKey(now), now);
             int period = ActivityRules.guildPeriodKey(row, now);
             Progress p = progress(s, m.guild, row, period);
-            int threshold =
-                    type == 2 ? ActivityRules.reunionThreshold(row, tables.guildRule().find(1).orElseThrow()) : row.getGuildThreshold();
-            if (type == 2 && !p.reached && observedOnline < threshold)
-                throw new Rejected(GuildTips.ACTIVITY_THRESHOLD_NOT_REACHED, Integer.toString(observedOnline), Integer.toString(threshold));
-            credit(s, d, m.guild, player, row, GameDay.dayKey(now), now);
-            int count = type == 1 ? Math.addExact(p.count, 1) : p.count;
-            boolean reached = p.reached || type == 2 || count >= threshold, grant = reached && !p.funded && row.getGuildFunds() != 0;
-            if (grant)
+            ActivityRules.GuildOutcome outcome;
+            if (type == ActivityRules.TYPE_LANTERN) {
+                p = new Progress(Math.addExact(p.count(), 1), p.latched(), p.fundsGranted());
+                outcome = ActivityRules.lanternOutcome(row, p);
+            } else {
+                int threshold = ActivityRules.reunionThreshold(row, tables.guildRule().find(1).orElseThrow());
+                outcome = ActivityRules.reunionOutcome(row, p, ActivityRules.reunionObserved(observedOnline, threshold))
+                        .orElseThrow(() -> new Rejected(GuildTips.ACTIVITY_THRESHOLD_NOT_REACHED, Integer.toString(observedOnline),
+                                Integer.toString(threshold)));
+            }
+            if (outcome.grantFunds())
                 funds(s, m.guild, row.getGuildFunds());
-            saveProgress(s, m.guild, row, period, new Progress(count, reached, p.funded || grant));
-            return viewsIn(s, player, now).stream().filter(v -> v.getActivityId() == activity).findFirst().orElseThrow();
+            saveProgress(s, m.guild, row, period, new Progress(p.count(), p.latched() || outcome.reachedNow(),
+                    p.fundsGranted() || outcome.grantFunds()), now);
+            var view = viewsIn(s, player, now).stream().filter(v -> v.getActivityId() == activity).findFirst().orElseThrow();
+            return new Participated(view, outcome.reachedNow(), outcome.grantFunds());
         });
     }
     private GuildTrialLobbyView decode(byte[] bytes) throws SQLException {
@@ -237,6 +255,7 @@ public final class GuildActivityStore {
         return s.one("SELECT view_proto FROM guild_trial_lobby WHERE lobby_id=?" + (lock ? " FOR UPDATE" : ""),
                 r -> decode(r.getBytes(1)), u64(id));
     }
+    /** @param next 下一次该处理它的时刻：等人 = 邀请到期，待开战 = 重投，已结束 = 过了保留期可删，战斗中 = 0（没有） */
     private void saveLobby(AuthorityJdbc.Session s, GuildTrialLobbyView view, long next, byte[] request) throws SQLException {
         s.update("UPDATE guild_trial_lobby SET state=?,view_proto=?,next_attempt_ms=?,request_proto=?,battle_id=? WHERE lobby_id=?",
                 view.getStateValue(), view.toByteArray(), next, request, u64(view.getBattleId()), u64(view.getLobbyId()));
@@ -248,7 +267,7 @@ public final class GuildActivityStore {
     }
     /** 已持原身份P/G锁并写入SQL终局后关闭同一展示投影；TTL不能赋予释放资格。 */
     private void closeTerminalLobby(AuthorityJdbc.Session s, GuildTrialLaunchOriginal original, long battle,
-                                    GuildTrialCancellation.Verified cancellation) throws SQLException {
+                                    GuildTrialCancellation.Verified cancellation, long now) throws SQLException {
         var terminal = TrialLaunchAuthority.load(s, original.getRequestId(), true);
         if (terminal == null || terminal.getState() != 3 || terminal.getBattleId() != battle
                 || !TrialLaunchAuthority.original(terminal).equals(original))
@@ -284,8 +303,11 @@ public final class GuildActivityStore {
                     || (Long) projection[4] != view.getBattleId() || view.getBattleId() != 0 && view.getBattleId() != battle)
                 throw new SQLException("历练终局大厅投影与永久原件冲突");
             var closed = view.toBuilder().setStateValue(4).setBattleId(battle);
-            if (cancellation != null) closed.setEndTipId(cancelledLobbyEndTip(battle));
-            saveLobby(s, closed.build(), 0, start.toByteArray());
+            if (cancellation != null) {
+                var tip = cancelledLobbyEndTip(battle, terminal.getRealtimeEndTip());
+                closed.setEndTipId(tip.getId()).clearEndParameters().addAllEndParameters(tip.getParametersList());
+            }
+            saveLobby(s, closed.build(), now + GuildLimits.SETTLED_ROW_RETENTION_MS, start.toByteArray());
         }
         // 房间投影可清理；仅退休仍指向原request的slot，绝不覆盖此后建立的新房间。
         for (var identity : original.getRosterList()) {
@@ -298,20 +320,38 @@ public final class GuildActivityStore {
         }
     }
 
-    /** 取消终局大厅提示码：已建对局被 match 作废回 14042，未开成局回 14041（对齐 Go trial_launch_repo.go）。 */
-    static int cancelledLobbyEndTip(long battleId) {
-        return battleId != 0 ? GuildTips.TRIAL_BATTLE_ABORTED : GuildTips.TRIAL_SERVICE_BUSY;
+    /** 取消后大厅显示的结束原因：开过的局是「对局作废」；没开成的用 match 拒绝时记下的原因（谁离线了），没记就是「服务繁忙」。 */
+    static TipInfoMessage cancelledLobbyEndTip(long battleId, ByteString rejectTip) {
+        if (battleId != 0)
+            return TipInfoMessage.newBuilder().setId(GuildTips.TRIAL_BATTLE_ABORTED).build();
+        try {
+            if (!rejectTip.isEmpty())
+                return TipInfoMessage.parseFrom(rejectTip);
+        } catch (InvalidProtocolBufferException unreadable) {
+            // 只影响显示，不挡释放
+        }
+        return TipInfoMessage.newBuilder().setId(GuildTips.TRIAL_SERVICE_BUSY).build();
     }
 
-    private GuildTrialLobbyView end(AuthorityJdbc.Session s, GuildTrialLobbyView view, int tip, String... parameters) throws SQLException {
+    /** match 明确拒绝开局的原因，名单上所有人看到同一句；结局未知、对端内部故障没有可说的，回 null。 */
+    static TipInfoMessage rejectTip(StartActivityBattleResponse response) {
+        String reason = response == null ? null : switch (response.getReject()) {
+            case ACTIVITY_BATTLE_REJECT_INVALID_ARGUMENT -> "invalid";
+            case ACTIVITY_BATTLE_REJECT_MEMBER_OFFLINE -> "offline";
+            case ACTIVITY_BATTLE_REJECT_MEMBER_IN_BATTLE -> "in_battle";
+            case ACTIVITY_BATTLE_REJECT_MEMBER_NOT_READY -> "not_ready";
+            default -> null;
+        };
+        return reason == null ? null : TipInfoMessage.newBuilder().setId(GuildTips.TRIAL_TEAM_INVALID)
+                .addParameters(reason).addParameters(Long.toUnsignedString(response.getOffenderPlayerId())).build();
+    }
+
+    private GuildTrialLobbyView end(AuthorityJdbc.Session s, GuildTrialLobbyView view, long now, int tip, String... parameters) throws SQLException {
         var ended =
                 view.toBuilder().setStateValue(4).setEndTipId(tip).clearEndParameters().addAllEndParameters(List.of(parameters)).build();
-        saveLobby(s, ended, 0, new byte[0]);
+        saveLobby(s, ended, now + GuildLimits.SETTLED_ROW_RETENTION_MS, new byte[0]);
         release(s, view);
         return ended;
-    }
-    public GuildTrialLobbyView start(long player, StartGuildTrialRequest request, long now, Deadline d) throws SQLException {
-        return start(player, member(player, d).guild, request, now, d);
     }
     public GuildTrialLobbyView start(long player, long expectedGuild, StartGuildTrialRequest request, long now, Deadline d)
             throws SQLException {
@@ -346,7 +386,7 @@ public final class GuildActivityStore {
                             r -> new long[] {u64(r, 1), Integer.toUnsignedLong(r.getInt(2))}, u64(slot[0]));
                     if (old != null && old.getStateValue() <= 2) {
                         if (old.getStateValue() == 1 && old.getExpireAtMs() <= now)
-                            end(s, old, GuildTips.TRIAL_INVITE_EXPIRED);
+                            end(s, old, now, GuildTips.TRIAL_INVITE_EXPIRED);
                         else if (oldScope != null && oldScope[0] == m.guild && oldScope[1] == Integer.toUnsignedLong(row.getId())
                                 && p == player && old.getInitiatorPlayerId() == player && old.getMemberPlayerIdsList().equals(roster)
                                 && old.getStateValue() == 1) {
@@ -375,9 +415,9 @@ public final class GuildActivityStore {
             s.update("INSERT INTO "
                             + "guild_trial_lobby(lobby_id,guild_id,activity_id,state,view_proto,request_proto,next_attempt_ms,lease_token,"
                               + "lease_"
-                            + "until_ms,created_ms,battle_id) VALUES(?,?,?,1,?,?,0,0,0,?,0)",
+                            + "until_ms,created_ms,battle_id,work_shard) VALUES(?,?,?,1,?,?,?,0,0,?,0,?)",
                     u64(lobbyId), u64(m.guild), row.getId(), view.toByteArray(),
-                    TrialLaunchAuthority.consentBytes(lobbyId,List.of(consent)), now);
+                    TrialLaunchAuthority.consentBytes(lobbyId,List.of(consent)), view.getExpireAtMs(), now, WorkShard.shardOf(lobbyId));
             for (long p : sorted)
                 s.update("UPDATE guild_activity_slot SET lobby_id=?,expires_ms=?,cooldown_ms=IF(player_id=?, ?,cooldown_ms) WHERE "
                                 + "player_id=?",
@@ -419,9 +459,9 @@ public final class GuildActivityStore {
                 throw new Rejected(GuildTips.TRIAL_INVITE_EXPIRED);
             }
             if (view.getExpireAtMs() <= now)
-                return end(s, view, GuildTips.TRIAL_INVITE_EXPIRED);
+                return end(s, view, now, GuildTips.TRIAL_INVITE_EXPIRED);
             if (!request.getAccept())
-                return end(s, view, GuildTips.TRIAL_INVITE_DECLINED, Long.toUnsignedString(player));
+                return end(s, view, now, GuildTips.TRIAL_INVITE_DECLINED, Long.toUnsignedString(player));
             row(3, row.getId(), now);
             byte[] pending = s.one("SELECT request_proto FROM guild_trial_lobby WHERE lobby_id=?", r -> r.getBytes(1),u64(view.getLobbyId()));
             var consents = TrialLaunchAuthority.consents(pending,view.getLobbyId());
@@ -433,7 +473,7 @@ public final class GuildActivityStore {
                 next.addAcceptedPlayerIds(player);
             if (next.getAcceptedPlayerIdsCount() == next.getMemberPlayerIdsCount()) {
                 if (used(s, view.getInitiatorPlayerId(), row.getId(), GameDay.dayKey(now)) >= row.getDailyLimit())
-                    return end(s, view, GuildTips.ACTIVITY_ALREADY_CLAIMED);
+                    return end(s, view, now, GuildTips.ACTIVITY_ALREADY_CLAIMED);
                 var context = BattleActivityContext.newBuilder()
                                       .setKind(eBattleActivityKind.BATTLE_ACTIVITY_KIND_GUILD_TRIAL)
                                       .setGuildId(m.guild)
@@ -457,17 +497,92 @@ public final class GuildActivityStore {
                     s.update("UPDATE guild_activity_slot SET expires_ms=? WHERE player_id=? AND lobby_id=?", Long.MAX_VALUE, u64(p),
                             u64(view.getLobbyId()));
             } else
-                saveLobby(s, next.build(), 0, TrialLaunchAuthority.consentBytes(view.getLobbyId(),consents.values()));
+                saveLobby(s, next.build(), view.getExpireAtMs(), TrialLaunchAuthority.consentBytes(view.getLobbyId(),consents.values()));
             return next.build();
         });
+    }
+    @FunctionalInterface
+    private interface LobbyWork {
+        void apply(long lobbyId) throws SQLException;
+    }
+    /** 逐间处理到点的大厅：先认领（推后下次时刻）再动手，多副本不重复做；一间失败不挡后面的，全部跑完再报错。 */
+    private void forEachDueLobby(int state, long now, int limit, Deadline d, LobbyWork work) throws SQLException {
+        var due = baseSql.read(d,
+                s
+                -> s.list("SELECT lobby_id,next_attempt_ms FROM guild_trial_lobby WHERE " + EVERY_SHARD.sql()
+                                + " AND state=? AND next_attempt_ms BETWEEN 1 AND ? ORDER BY next_attempt_ms,lobby_id LIMIT ?",
+                        r -> new long[] {u64(r, 1), u64(r, 2)}, EVERY_SHARD.argsThen(state, now, limit)));
+        var failures = new ArrayList<Exception>();
+        for (var row : due) {
+            try {
+                if (baseSql.tx(d, s -> s.update("UPDATE guild_trial_lobby SET next_attempt_ms=? WHERE lobby_id=? AND state=? AND next_attempt_ms=?",
+                            now + CLAIM_RETRY_MS, u64(row[0]), state, row[1])) == 1)
+                    work.apply(row[0]);
+            } catch (SQLException | RuntimeException error) {
+                failures.add(error);
+            }
+        }
+        if (!failures.isEmpty()) {
+            var failure = new SQLException(failures.size() + " guild trial lobbies failed in this sweep", failures.getFirst());
+            failures.stream().skip(1).forEach(failure::addSuppressed);
+            throw failure;
+        }
+    }
+    /** 收掉过了应答时限还没齐人的邀请：不收的话大厅一直停在「等人」，名单上的人既排不了队也整不了队。每收掉一间回调一次。 */
+    public void expireDueLobbies(long now, Deadline d, Consumer<EndedLobby> closed) throws SQLException {
+        forEachDueLobby(1, now, EXPIRY_BATCH, d, lobbyId -> {
+            var ended = expireLobby(lobbyId, now, d);
+            if (ended != null)
+                closed.accept(ended);
+        });
+    }
+    private EndedLobby expireLobby(long lobbyId, long now, Deadline d) throws SQLException {
+        var invited = baseSql.read(d, s -> lobby(s, lobbyId, false));
+        if (invited == null)
+            return null;
+        return baseSql.tx(d, s -> {
+            // 锁序同 respond：全员角色、帮会、大厅；角色已删、帮会已散也照收
+            for (long player : TrialLaunchAuthority.ordered(invited.getMemberPlayerIdsList()))
+                s.one("SELECT player_id FROM player WHERE player_id=? FOR UPDATE", r -> u64(r, 1), u64(player));
+            Long guild = s.one("SELECT guild_id FROM guild_trial_lobby WHERE lobby_id=?", r -> u64(r, 1), u64(lobbyId));
+            if (guild == null)
+                return null;
+            s.one("SELECT guild_id FROM guild WHERE guild_id=? FOR UPDATE", r -> u64(r, 1), u64(guild));
+            var view = lobby(s, lobbyId, true);
+            if (view == null || view.getStateValue() != 1 || view.getExpireAtMs() > now)
+                return null;
+            end(s, view, now, GuildTips.TRIAL_INVITE_EXPIRED);
+            return new EndedLobby(guild, view.getMemberPlayerIdsList());
+        });
+    }
+    /** 删掉过了保留期的已结束历练（大厅、开战原件与名单投影、对局）；对局行兼作结算去重，保留期比战果重放窗口长。 */
+    public void purgeEndedTrials(long now, int limit, Deadline d) throws SQLException {
+        forEachDueLobby(4, now, limit, d, lobbyId -> baseSql.tx(d, s -> {
+            var launch = TrialLaunchAuthority.load(s, lobbyId, true);
+            if (launch != null && launch.getState() != 3)
+                throw new SQLException("ended guild trial still has an unfinished launch");
+            var view = lobby(s, lobbyId, true);
+            if (view == null || view.getStateValue() != 4)
+                return null;
+            if (launch != null) {
+                s.update("DELETE FROM guild_trial_launch_role WHERE request_id=?", u64(lobbyId));
+                s.update("DELETE FROM guild_trial_battle WHERE battle_id=?", u64(launch.getBattleId()));
+                s.update("DELETE FROM guild_trial_launch WHERE request_id=?", u64(lobbyId));
+            }
+            s.update("DELETE FROM guild_trial_lobby WHERE lobby_id=?", u64(lobbyId));
+            // 占位指着不存在的大厅会被当成占用，一并清零
+            for (long player : TrialLaunchAuthority.ordered(view.getMemberPlayerIdsList()))
+                s.update("UPDATE guild_activity_slot SET lobby_id=0,expires_ms=0 WHERE player_id=? AND lobby_id=?", u64(player), u64(lobbyId));
+            return null;
+        }));
     }
     public List<GuildActivityView> views(long player, long now, Deadline d) throws SQLException {
         return sql.snapshot(d, s -> viewsIn(s, player, now));
     }
     private List<GuildActivityView> viewsIn(AuthorityJdbc.Session s, long player, long now) throws SQLException {
-        Member m = s.one("SELECT m.guild_id,g.level,g.zone_id,m.join_time_ms FROM guild_member m JOIN guild g ON g.guild_id=m.guild_id "
+        Member m = s.one("SELECT m.guild_id,g.level,m.join_time_ms FROM guild_member m JOIN guild g ON g.guild_id=m.guild_id "
                         + "WHERE m.player_id=?",
-                r -> new Member(u64(r, 1), r.getInt(2), r.getInt(3), u64(r, 4)), u64(player));
+                r -> new Member(u64(r, 1), r.getInt(2), u64(r, 3)), u64(player));
         if (m == null)
             throw new Rejected(GuildTips.NOT_IN_GUILD);
         var out = new ArrayList<GuildActivityView>();
@@ -475,7 +590,7 @@ public final class GuildActivityStore {
             Progress p = progress(s, m.guild, row, ActivityRules.guildPeriodKey(row, now));
             int used = used(s, player, row.getId(), GameDay.dayKey(now));
             var input = new ActivityRules.ViewInput(now, tables.guildRule().find(1).orElseThrow(), m.level, m.joined, used,
-                    new ActivityRules.Progress(p.count, p.reached ? now : 0, p.funded), 0, 0, 0, 0, 0, null, false);
+                    p, 0, 0, 0, 0, 0, null, false);
             var view = ActivityRules.buildView(row, input, key -> tables.reward().find(key).orElse(null)).toBuilder();
             view.setMyPendingRewardCount(
                     (int) s.count("SELECT COUNT(*) FROM guild_activity_reward_owed WHERE player_id=? AND activity_id=? AND status=0",
@@ -516,10 +631,6 @@ public final class GuildActivityStore {
         }
         return out;
     }
-    public List<Long> members(long guild, Deadline d) throws SQLException {
-        return sql.read(
-                d, s -> s.list("SELECT player_id FROM guild_member WHERE guild_id=? ORDER BY player_id", r -> u64(r, 1), u64(guild)));
-    }
     public List<Long> qualifiedMembers(long guild, long now, Deadline d) throws SQLException {
         int hours = tables.guildRule().find(1).orElseThrow().getActivityJoinMinHours();
         return sql
@@ -536,9 +647,10 @@ public final class GuildActivityStore {
         return baseSql.read(d,
                 s
                 -> s.list("SELECT t.request_id FROM guild_trial_launch t LEFT JOIN guild_trial_lobby l ON l.lobby_id=t.request_id "
-                                + "WHERE t.state=1 AND (l.lobby_id IS NULL OR (l.state=2 AND l.next_attempt_ms<=? AND l.lease_until_ms<=?)) ORDER BY "
+                                + "WHERE " + EVERY_LAUNCH_SHARD.sql()
+                                + " AND t.state=1 AND (l.lobby_id IS NULL OR (l.state=2 AND l.next_attempt_ms<=? AND l.lease_until_ms<=?)) ORDER BY "
                                 + "t.updated_ms,t.request_id LIMIT 32",
-                        r -> u64(r, 1), now, now));
+                        r -> u64(r, 1), EVERY_LAUNCH_SHARD.argsThen(now, now)));
     }
     public Launch leaseLaunch(long lobby, long now, Deadline d) throws SQLException {
         var record = baseSql.read(d,s -> TrialLaunchAuthority.load(s,lobby,false));
@@ -555,9 +667,9 @@ public final class GuildActivityStore {
                     .addAllMemberPlayerIds(TrialLaunchAuthority.start(original).getMemberPlayerIdsList())
                     .addAllAcceptedPlayerIds(TrialLaunchAuthority.start(original).getMemberPlayerIdsList()).setStateValue(2)
                     .setExpireAtMs(original.getCreatedMs()).build();
-            s.update("INSERT IGNORE INTO guild_trial_lobby(lobby_id,guild_id,activity_id,state,view_proto,request_proto,next_attempt_ms,lease_token,lease_until_ms,created_ms,battle_id) VALUES(?,?,?,2,?,?,0,0,0,?,0)",
+            s.update("INSERT IGNORE INTO guild_trial_lobby(lobby_id,guild_id,activity_id,state,view_proto,request_proto,next_attempt_ms,lease_token,lease_until_ms,created_ms,battle_id,work_shard) VALUES(?,?,?,2,?,?,0,0,0,?,0,?)",
                     u64(lobby),u64(original.getGuildId()),original.getActivityId(),restored.toByteArray(),
-                    TrialLaunchAuthority.start(original).toByteArray(),u64(original.getCreatedMs()));
+                    TrialLaunchAuthority.start(original).toByteArray(),u64(original.getCreatedMs()),WorkShard.shardOf(lobby));
             if (s.update("UPDATE guild_trial_lobby SET lease_token=?,lease_until_ms=? WHERE lobby_id=? AND state=2 AND next_attempt_ms<=? "
                                 + "AND lease_until_ms<=?",
                         u64(token), now + 10000, u64(lobby), now, now)
@@ -579,11 +691,12 @@ public final class GuildActivityStore {
     private GuildTrialLaunchOriginal launchOriginal(long request, Deadline d) throws SQLException {
         return baseSql.read(d,s -> TrialLaunchAuthority.original(TrialLaunchAuthority.load(s,request,false)));
     }
-    private void bindBattle(AuthorityJdbc.Session s, GuildTrialLaunchOriginal original, long battle, long now) throws SQLException {
+    /** @return 大厅是不是这一次才变成「战斗中」 */
+    private boolean bindBattle(AuthorityJdbc.Session s, GuildTrialLaunchOriginal original, long battle, long now) throws SQLException {
         if (battle == 0) throw new SQLException("历练成功缺battle_id");
         byte[] context = TrialLaunchAuthority.start(original).getActivityContext().toByteArray();
-        s.update("INSERT IGNORE INTO guild_trial_battle(battle_id,guild_id,activity_id,context_proto,state,created_ms,result_hash,result_proto) VALUES(?,?,?,?,1,?,?,?)",
-                u64(battle),u64(original.getGuildId()),original.getActivityId(),context,now,new byte[0],new byte[0]);
+        s.update("INSERT IGNORE INTO guild_trial_battle(battle_id,guild_id,activity_id,context_proto,state,created_ms,result_hash,result_proto,work_shard) VALUES(?,?,?,?,1,?,?,?,?)",
+                u64(battle),u64(original.getGuildId()),original.getActivityId(),context,now,new byte[0],new byte[0],WorkShard.shardOf(battle));
         byte[] stored = s.one("SELECT context_proto FROM guild_trial_battle WHERE battle_id=? FOR UPDATE",r -> r.getBytes(1),u64(battle));
         if (!Arrays.equals(stored,context)) throw new SQLException("历练对局上下文冲突");
         TrialLaunchAuthority.update(s,original,battle,false,new byte[0],now);
@@ -592,6 +705,7 @@ public final class GuildActivityStore {
             saveLobby(s,view.toBuilder().setStateValue(3).setBattleId(battle).build(),0,TrialLaunchAuthority.start(original).toByteArray());
             release(s,view);
         }
+        return view != null && view.getStateValue() != 3;
     }
     public void completeLaunch(Launch launch, StartActivityBattleResponse response, long now, Deadline d) throws SQLException {
         var original = launchOriginal(launch.lobby,d);
@@ -607,34 +721,37 @@ public final class GuildActivityStore {
                 // 普通拒答和未签formation_state都不证明安全；保留PREPARED/ACTIVE等签名Cancel。
                 s.update("UPDATE guild_trial_lobby SET next_attempt_ms=?,lease_until_ms=0 WHERE lobby_id=?",now+1000,u64(launch.lobby));
                 s.update("UPDATE guild_trial_launch SET updated_ms=? WHERE request_id=?",now,u64(launch.lobby));
+                var reason = rejectTip(response);
+                if (reason != null)
+                    s.update("UPDATE guild_trial_launch SET realtime_end_tip=? WHERE request_id=?",TrialLaunchAuthority.bytes(reason),u64(launch.lobby));
                 return null;
             }
             bindBattle(s,original,response.getBattleId(),now);
             return null;
         });
     }
-    public void completeCancellation(Launch launch, GuildTrialCancellation.Verified proof, long now, Deadline d) throws SQLException {
+    /** @return 大厅给人看的状态是不是这一次变的（关掉了，或补上了已开的对局）；重放回 false */
+    public boolean completeCancellation(Launch launch, GuildTrialCancellation.Verified proof, long now, Deadline d) throws SQLException {
         var original = launchOriginal(launch.lobby,d);
         if (proof == null || !proof.original().equals(TrialLaunchAuthority.start(original)) || !launch.request.equals(proof.original()))
             throw new SecurityException("历练取消证明未绑定永久原请求");
-        baseSql.tx(d,s -> {
+        return baseSql.tx(d,s -> {
             TrialLaunchAuthority.lockOwners(s,original);
             s.one("SELECT guild_id FROM guild WHERE guild_id=? FOR UPDATE",r -> u64(r,1),u64(original.getGuildId()));
             var record = TrialLaunchAuthority.load(s,launch.lobby,true);
             if (record == null || !original.equals(TrialLaunchAuthority.original(record))) throw new SQLException("历练取消原件冲突");
-            if (record.getState() == 3) return null;
+            if (record.getState() == 3) return false;
             var reply = proof.response();
             if (!proof.terminal()) {
                 if (reply.getFormationState() == 5)
                     throw new SQLException("历练取消回执与COMPLETE终局冲突，等待原战报结算");
-                if (reply.getBattleId() != 0) bindBattle(s,original,reply.getBattleId(),now);
-                return null;
+                return reply.getBattleId() != 0 && bindBattle(s,original,reply.getBattleId(),now);
             }
             TrialLaunchAuthority.update(s,original,reply.getBattleId(),true,reply.toByteArray(),now);
             if (reply.getBattleId() != 0)
                 s.update("UPDATE guild_trial_battle SET state=4 WHERE battle_id=? AND state IN(1,3)",u64(reply.getBattleId()));
-            closeTerminalLobby(s, original, reply.getBattleId(), proof);
-            return null;
+            closeTerminalLobby(s, original, reply.getBattleId(), proof, now);
+            return true;
         });
     }
     public void deferLaunch(long request, long now, Deadline d) throws SQLException {
@@ -657,13 +774,29 @@ public final class GuildActivityStore {
     public List<Battle> unsettled(Deadline d, long now) throws SQLException {
         return sql.read(d,
                 s
-                -> s.list("SELECT battle_id,guild_id,context_proto,created_ms FROM guild_trial_battle WHERE state IN(1,3) AND "
-                                + "next_inspect_ms<=? ORDER BY next_inspect_ms,battle_id LIMIT 100",
-                        r -> new Battle(u64(r, 1), u64(r, 2), r.getBytes(3), u64(r, 4)), now));
+                -> s.list("SELECT battle_id,guild_id,context_proto,created_ms FROM guild_trial_battle WHERE " + EVERY_SHARD.sql()
+                                + " AND state IN(1,3) AND next_inspect_ms<=? ORDER BY next_inspect_ms,battle_id LIMIT 100",
+                        r -> new Battle(u64(r, 1), u64(r, 2), r.getBytes(3), u64(r, 4)), EVERY_SHARD.argsThen(now)));
     }
-    public void settle(BattleResultEvent event, long now, Deadline d) throws SQLException {
+    /** match 归档的这一局终局战报（同库）；还没有终局或对局被作废回 null，读不出来一律报错，不能当成「没有」。 */
+    public BattleResultEvent completedResult(long battle, Deadline d) throws SQLException {
+        byte[] original = baseSql.read(d,
+                s -> s.one("SELECT original FROM match_battle_completion WHERE battle_id=? AND terminal_decision=1", r -> r.getBytes(1), u64(battle)));
+        if (original == null)
+            return null;
+        try {
+            var event = BattleResultEvent.parseFrom(original);
+            if (event.getBattleId() != battle)
+                throw new SQLException("completion record of guild trial battle " + Long.toUnsignedString(battle) + " holds another battle or is empty");
+            return event;
+        } catch (InvalidProtocolBufferException corrupt) {
+            throw new SQLException("completion record of guild trial battle " + Long.toUnsignedString(battle) + " is corrupt", corrupt);
+        }
+    }
+    /** 历练结算入账；已经结过的重放回空。 */
+    public Optional<Settled> settle(BattleResultEvent event, long now, Deadline d) throws SQLException {
         if (event.getActivityContext().getKindValue() != 1)
-            return;
+            return Optional.empty();
         var context = event.getActivityContext();
         var original = terminalOriginal(event, d);
         Set<Long> team = terminalRoster(TrialLaunchAuthority.start(original), event);
@@ -682,13 +815,11 @@ public final class GuildActivityStore {
             if ((Integer)settled[2] == 4) throw new InvalidResult("历练已永久隔离，重复结果只保留审计，不重新发奖");
             if (!Arrays.equals((byte[])settled[0], context.toByteArray()) || !Arrays.equals((byte[])settled[1], digest))
                 throw new InvalidResult("已结算历练的重复结果变更");
-            return;
+            return Optional.empty();
         }
-        baseSql.tx(d, s -> {
+        return Optional.ofNullable(baseSql.tx(d, s -> {
             TrialLaunchAuthority.lockOwners(s,original);
             Long guild = s.one("SELECT guild_id FROM guild WHERE guild_id=? FOR UPDATE", r -> u64(r, 1), u64(context.getGuildId()));
-            if (guild != null)
-                fence(s.one("SELECT zone_id FROM guild WHERE guild_id=?", r -> r.getInt(1), u64(guild)));
             var launch = TrialLaunchAuthority.load(s,original.getRequestId(),true);
             if (launch == null || !TrialLaunchAuthority.original(launch).equals(original) || launch.getBattleId() != event.getBattleId())
                 throw new SQLException("历练战报缺少原开战对局绑定");
@@ -715,6 +846,8 @@ public final class GuildActivityStore {
                 throw new InvalidResult("历练战报超过安全计数保留窗口，需人工处理");
             // RPC未知时后台重投原request_id取回同battleID，确认后才允许结果关联。
 
+            var rewarded = new ArrayList<Long>();
+            boolean fundsGranted = false;
             var row = tables.guildActivity().find(context.getActivityId()).orElse(null);
             if (guild != null && row != null && row.getType() == 3 && event.getOutcomeValue() == 1) {
                 var players = new ArrayList<>(team);
@@ -743,28 +876,29 @@ public final class GuildActivityStore {
                     t.one("SELECT player_id FROM guild_player_op_seq WHERE player_id=? AND stream=2 FOR UPDATE",
                             r -> GuildJdbc.u64(r, 1), player);
                 }
-                boolean rewarded = false;
                 for (long player : qualified) {
                     if (used(s, player, row.getId(), context.getPeriodKey()) >= row.getDailyLimit())
                         continue;
                     credit(s, d, guild, player, row, context.getPeriodKey(), now);
-                    rewarded = true;
+                    rewarded.add(player);
                 }
                 var p = progress(s, guild, row, context.getGuildPeriodKey());
-                if (rewarded && row.getGuildFunds() != 0 && p.count < row.getGuildThreshold()) {
+                if (!rewarded.isEmpty() && ActivityRules.trialFundsCounted(row, p.count())) {
+                    fundsGranted = true;
                     funds(s, guild, row.getGuildFunds());
-                    saveProgress(s, guild, row, context.getGuildPeriodKey(), new Progress(p.count + 1, false, false));
+                    saveProgress(s, guild, row, context.getGuildPeriodKey(), new Progress(p.count() + 1, false, false), now);
                 }
             }
             s.update("INSERT INTO "
-                            + "guild_trial_battle(battle_id,guild_id,activity_id,context_proto,state,created_ms,result_hash,result_proto) "
-                            + "VALUES(?,?,?,?,2,?,?,?) ON DUPLICATE KEY UPDATE "
+                            + "guild_trial_battle(battle_id,guild_id,activity_id,context_proto,state,created_ms,result_hash,result_proto,work_shard) "
+                            + "VALUES(?,?,?,?,2,?,?,?,?) ON DUPLICATE KEY UPDATE "
                             + "state=2,result_hash=VALUES(result_hash),result_proto=VALUES(result_proto)",
-                    u64(event.getBattleId()), u64(context.getGuildId()), context.getActivityId(), context.toByteArray(), now, digest, raw);
+                    u64(event.getBattleId()), u64(context.getGuildId()), context.getActivityId(), context.toByteArray(), now, digest, raw,
+                    WorkShard.shardOf(event.getBattleId()));
             TrialLaunchAuthority.update(s,original,event.getBattleId(),true,new byte[0],now);
-            closeTerminalLobby(s, original, event.getBattleId(), null);
-            return null;
-        });
+            closeTerminalLobby(s, original, event.getBattleId(), null, now);
+            return new Settled(TrialLaunchAuthority.ordered(team), List.copyOf(rewarded), fundsGranted);
+        }));
     }
     private GuildTrialLaunchOriginal terminalOriginal(BattleResultEvent event, Deadline d) throws SQLException {
         if (event.getBattleId() == 0 || event.getFinishedAtMs() == 0 || event.getOutcomeValue() < 1 || event.getOutcomeValue() > 3
@@ -808,9 +942,9 @@ public final class GuildActivityStore {
     public int enqueueRewards(long now, Deadline d) throws SQLException {
         var due = sql.read(d,
                 s
-                -> s.list("SELECT reward_id,player_id FROM guild_activity_reward_owed WHERE status=0 AND next_attempt_ms<=? ORDER BY "
-                                + "next_attempt_ms,reward_id LIMIT 100",
-                        r -> new long[] {u64(r, 1), u64(r, 2)}, now));
+                -> s.list("SELECT reward_id,player_id FROM guild_activity_reward_owed WHERE " + EVERY_SHARD.sql()
+                                + " AND status=0 AND next_attempt_ms<=? ORDER BY next_attempt_ms,reward_id LIMIT 100",
+                        r -> new long[] {u64(r, 1), u64(r, 2)}, EVERY_SHARD.argsThen(now)));
         int count = 0;
         for (var row : due) {
             if (d.expired())
@@ -855,7 +989,7 @@ public final class GuildActivityStore {
                                  .setTxType(TransactionType.TX_GUILD_ACTIVITY_REWARD_VALUE)
                                  .build();
                 t.update(AssetOpColumns.INSERT, AssetOpColumns.insertArgs(op));
-                s.update("UPDATE guild_activity_reward_owed SET status=1,op_id=? WHERE reward_id=? AND status=0", u64(row[0]), u64(row[0]));
+                s.update("DELETE FROM guild_activity_reward_owed WHERE reward_id=? AND status=0", u64(row[0]));
                 return true;
             });
             if (queued)
@@ -883,6 +1017,23 @@ public final class GuildActivityStore {
                     partition, u64(offset), payload, topic, now);
             return null;
         });
+    }
+    /** 运维点名重新处理的隔离原件。这张表平时近空，不为它建索引。 */
+    public List<Quarantined> replayRequested(int limit, Deadline d) throws SQLException {
+        return sql.read(d, s -> s.list("SELECT topic,partition_id,offset_id,payload FROM guild_activity_result_poison WHERE replay_requested_ms>0 "
+                        + "ORDER BY topic,partition_id,offset_id LIMIT ?",
+                r -> new Quarantined(r.getString(1), r.getInt(2), u64(r, 3), r.getBytes(4)), limit));
+    }
+    /** 重新处理过一遍：结成就删掉原件，没结成撤掉点名，等查明原因再点。 */
+    public void finishReplay(Quarantined original, boolean settled, Deadline d) throws SQLException {
+        String change = settled ? "DELETE FROM guild_activity_result_poison" : "UPDATE guild_activity_result_poison SET replay_requested_ms=0";
+        sql.tx(d, s -> s.update(change + " WHERE topic=? AND partition_id=? AND offset_id=?",
+                original.topic(), original.partition(), u64(original.offset())));
+    }
+    /** 与结算去重行同一个保留期：再久的原件重新处理也会被重放窗口拒掉。 */
+    public void purgeQuarantined(long now, int limit, Deadline d) throws SQLException {
+        sql.tx(d, s -> s.update("DELETE FROM guild_activity_result_poison WHERE created_ms<? LIMIT ?",
+                now - GuildLimits.SETTLED_ROW_RETENTION_MS, limit));
     }
     public void poisonBattle(long battle, String topic, int partition, long offset, byte[] payload, long now, Deadline d) throws SQLException {
         BattleResultEvent event;
@@ -921,7 +1072,7 @@ public final class GuildActivityStore {
             if (launch.getState() != 3) {
                 TrialLaunchAuthority.update(s,original,battle,true,new byte[0],now);
                 s.update("UPDATE guild_trial_battle SET state=4 WHERE battle_id=? AND state IN(1,3)",u64(battle));
-                closeTerminalLobby(s, original, battle, null);
+                closeTerminalLobby(s, original, battle, null, now);
             }
             return null;
         });

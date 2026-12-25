@@ -39,7 +39,7 @@ class LobbyAnnouncementTest {
         h.create(h.pvp(10002, A, B));
         FakeLink a = h.connect(10002, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
 
-        h.scheduler.advance(6000);
+        h.scheduler.advance(com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
 
         assertThat(a.messageIds()).containsExactly(139);
         assertThat(pushes("battle_frame", "direct", "NotifyTurnResult")).isEqualTo(1);
@@ -53,7 +53,7 @@ class LobbyAnnouncementTest {
         FakeLink a = h.connect(10003, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
         a.live = false;
 
-        h.scheduler.advance(6000);
+        h.scheduler.advance(com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
 
         assertThat(a.frames).isEmpty();
         assertThat(pushes("battle_frame", "dropped", "NotifyTurnResult")).isEqualTo(2);

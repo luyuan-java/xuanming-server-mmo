@@ -1,11 +1,14 @@
 package com.game.match.global;
 
+import com.game.common.release.ReleaseTrack;
 import com.game.common.sql.testing.AuthoritySqlFixture;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
 
 import static org.junit.jupiter.api.Assertions.*;
 import com.alibaba.druid.pool.DruidDataSource;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.match.global.pb.*;
+import com.game.match.ranked.PlayModeCatalog;
 import com.game.proto.match.*;
 import java.sql.*;
 import java.util.*;
@@ -25,12 +28,8 @@ class GlobalMatchStoreIntegrationTest {
         jdbcRoot=com.game.match.rating.RatingTestDatabase.tidbRoot(System.getenv("MATCH_IT_TIDB"));
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(jdbcRoot,
                 com.game.match.rating.RatingTestDatabase.MYSQL_USER,com.game.match.rating.RatingTestDatabase.MYSQL_PASSWORD,
-                "jmatch",false,List.of(1,2)),(c,principal)->{
-            // 普通构造器还会登记完整匹配单位；必须在授予NORMAL前用schema主体发布这两张表。
-            var matchSchema = GlobalMatchStore.registry();
-            matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRow.getDefaultInstance());
-            matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRegionRow.getDefaultInstance());
-            matchSchema.initializeFresh(c,principal);
+                "jmatch",false),(c,principal)->{
+            GlobalMatchStore.registry().initializeFresh(c,principal);
             com.game.match.rating.MatchRatingTables.registry().initializeFresh(c,principal);
             try(var q=c.createStatement()){
             q.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,account VARCHAR(255) NOT NULL,owner_revision BIGINT UNSIGNED NOT NULL,trade_listing_id BIGINT UNSIGNED NOT NULL DEFAULT 0,zone_id INT UNSIGNED NOT NULL DEFAULT 1)");
@@ -134,15 +133,15 @@ class GlobalMatchStoreIntegrationTest {
     }
     private GlobalFormationRow formation(long id){return GlobalFormationRow.newBuilder().setBattleId(id).setOperationId("operation-"+id).setRegion(1)
             .setNodeId(1).setInstanceId("instance").setHost("127.0.0.1").setPort(21200).setMode(3).setConfigId(1).build();}
-    @Test void immutableIntentAndAbortCannotBecomeReady()throws Exception{
+    @Test void 建房原件只收第一份_存下之后不能再按没建房收尾()throws Exception{
         var a=join(1);var b=join(2);store.claim(List.of(a,b),formation(100),false);var f=store.acquireWork(100);
         assertFalse(store.cancel(1,a.getTicket()));assertEquals(2,store.ticket(1).getState());
-        byte[] originalCreate=com.game.proto.CreateBattleRequest.newBuilder().setBattleId(100).setSeed(1).build().toByteArray();
-        byte[] changedCreate=com.game.proto.CreateBattleRequest.newBuilder().setBattleId(100).setSeed(2).build().toByteArray();
-        assertArrayEquals(originalCreate,store.saveIntent(f,originalCreate).getCreateRequest().toByteArray());
-        assertArrayEquals(originalCreate,store.saveIntent(f,changedCreate).getCreateRequest().toByteArray());
+        var saved=VoidSettlementAndEarlyAbortTest.saveIntent(store,f);
+        assertThrows(RuntimeException.class,()->VoidSettlementAndEarlyAbortTest.saveIntent(store,f));
+        assertEquals(saved.getCreateRequest(),store.formation(100).getCreateRequest());
         store.unknown(f);assertEquals(3,store.formation(100).getState());assertEquals(2,store.ticket(1).getState());
-        store.finish(f,false);assertThrows(RuntimeException.class,()->store.finish(f,true));assertEquals(5,store.formation(100).getState());assertEquals(4,store.ticket(1).getState());
+        assertThrows(RuntimeException.class,()->store.finish(f,false));assertThrows(RuntimeException.class,()->store.finish(f,true));
+        assertEquals(3,store.formation(100).getState());assertEquals(2,store.ticket(1).getState());
     }
     @Test void cancelVersusClaimHasOneWinnerAndNoHalfGroup()throws Exception{
         var a=join(1);var b=join(2);var barrier=new CyclicBarrier(2);
@@ -209,13 +208,6 @@ class GlobalMatchStoreIntegrationTest {
         assertThrows(RuntimeException.class,()->store.reserveDirect(key,com.google.protobuf.ByteString.copyFromUtf8("other-request"),List.of(a,b),formation(512)));
         store.finish(store.acquireWork(510),false);assertEquals(5,store.reserveDirect(key,payload,List.of(a,b),formation(513)).getState());assertNull(store.formation(511));
     }
-    @Test void declinedChallengeCannotBeAcceptedLaterAndLeavesNoHalfGroup()throws Exception{
-        var a=join(31);var b=join(32);store.cancel(31,a.getTicket());store.cancel(32,b.getTicket());
-        var key=GlobalDirectIntentRow.newBuilder().setKind(3).setOwnerId(32).setRequestLow(901).setOwnerAccount(actor(32).getAccount()).setOwnerRevision(1).build();
-        assertTrue(store.declineDirect(key,com.google.protobuf.ByteString.copyFromUtf8("declined")));
-        assertThrows(RuntimeException.class,()->store.reserveDirect(key,com.google.protobuf.ByteString.copyFromUtf8("accepted"),List.of(a,b),formation(601)));
-        assertEquals(4,store.ticket(31).getState());assertEquals(4,store.ticket(32).getState());assertNull(store.formation(601));
-    }
     @Test void 活动取消先提交原件墓碑_迟到Start和重启重放均不能开局()throws Exception {
         var a=join(91);var b=join(92);store.cancel(91,a.getTicket());store.cancel(92,b.getTicket());
         var key=GlobalDirectIntentRow.newBuilder().setKind(2).setOwnerId(7).setRequestLow(9001).build();
@@ -254,7 +246,7 @@ class GlobalMatchStoreIntegrationTest {
         var stale=work.toBuilder().setRetryMs(1).build();var recovered=other.acquireWork(701);assertEquals(3,recovered.getState());
         assertThrows(RuntimeException.class,()->store.checkWork(stale));
         assertThrows(RuntimeException.class,()->store.prepared(stale,GlobalPreparedEndpoint.newBuilder().setPlayerId(72).build()));
-        assertThrows(RuntimeException.class,()->store.saveIntent(stale,new byte[]{1}));
+        assertThrows(RuntimeException.class,()->VoidSettlementAndEarlyAbortTest.saveIntent(store,stale));
         assertThrows(RuntimeException.class,()->store.unknown(stale));assertThrows(RuntimeException.class,()->store.finish(stale,true));
         other.finish(recovered,false);assertEquals(4,store.ticket(71).getState());
     }
@@ -265,69 +257,81 @@ class GlobalMatchStoreIntegrationTest {
         var endpoint=GlobalPreparedEndpoint.newBuilder().setPlayerId(711).setZoneId(1).setNodeId(9).setHost("original-scene").setPort(21100).setInstanceId("scene-instance").build();
         store.prepared(crashed,endpoint);execute("UPDATE match_global_formation SET retry_ms=1 WHERE battle_id=710");
         var recovered=store.acquireWork(710);
-        assertThrows(RuntimeException.class,()->store.finishUncreated(crashed));
-        byte[] delayed=com.game.proto.CreateBattleRequest.newBuilder().setBattleId(710).setSeed(1).build().toByteArray();
-        assertThrows(RuntimeException.class,()->store.saveIntent(crashed,delayed));
-        var closed=store.finishUncreated(recovered);assertEquals(5,closed.getState());assertEquals(List.of(endpoint),closed.getPreparedList());
+        assertThrows(RuntimeException.class,()->store.finishUncreated(crashed,0));
+        assertThrows(RuntimeException.class,()->VoidSettlementAndEarlyAbortTest.saveIntent(store,crashed));
+        var closed=store.finishUncreated(recovered,0);assertEquals(5,closed.getState());assertEquals(List.of(endpoint),closed.getPreparedList());
         assertNull(store.terminal(710));
         for(var original:List.of(a,b)){
             var actual=store.ticket(original.getPlayerId());assertEquals(1,actual.getState());assertEquals(0,actual.getFormationId());
             assertEquals(original.getTicket(),actual.getTicket());assertEquals(original.getEnqueuedMs(),actual.getEnqueuedMs());
         }
-        assertEquals(closed,store.finishUncreated(recovered));assertNull(store.terminal(710));
-        assertThrows(RuntimeException.class,()->store.saveIntent(recovered,delayed));
-        assertThrows(RuntimeException.class,()->store.finishUncreated(recovered.toBuilder().setOperationId("wrong-operation").build()));
+        assertEquals(closed,store.finishUncreated(recovered,0));assertNull(store.terminal(710));
+        assertThrows(RuntimeException.class,()->VoidSettlementAndEarlyAbortTest.saveIntent(store,recovered));
+        assertThrows(RuntimeException.class,()->store.finishUncreated(recovered.toBuilder().setOperationId("wrong-operation").build(),0));
     }
 
     @Test void uncreatedExitRejectsPersistedCreateCompletionAndChangedOwnerBeforeAnyTicketEffect()throws Exception{
         var a=join(721);var b=join(722);store.claim(List.of(a,b),formation(720),false);var work=store.acquireWork(720);
-        store.saveIntent(work,com.game.proto.CreateBattleRequest.newBuilder().setBattleId(720).setSeed(2).build().toByteArray());
-        assertThrows(RuntimeException.class,()->store.finishUncreated(work));assertEquals(2,store.ticket(721).getState());assertEquals(2,store.formation(720).getState());
+        VoidSettlementAndEarlyAbortTest.saveIntent(store,work);
+        assertThrows(RuntimeException.class,()->store.finishUncreated(work,0));assertEquals(2,store.ticket(721).getState());assertEquals(2,store.formation(720).getState());
         var c=join(731);var d=join(732);store.claim(List.of(c,d),formation(730),false);var noCreate=store.acquireWork(730);
         var pb=new com.game.pbmysql.PbMysql();pb.register(com.game.match.completion.pb.BattleCompletionRow.getDefaultInstance());
         try(var connection=data.getConnection()){pb.insert(connection,com.game.match.completion.pb.BattleCompletionRow.newBuilder().setBattleId(730).setOutcomeProtocolVersion(1).build());}
-        assertThrows(RuntimeException.class,()->store.finishUncreated(noCreate));assertEquals(2,store.ticket(731).getState());assertEquals(1,store.formation(730).getState());
+        assertThrows(RuntimeException.class,()->store.finishUncreated(noCreate,0));assertEquals(2,store.ticket(731).getState());assertEquals(1,store.formation(730).getState());
         var e=join(741);var f=join(742);store.claim(List.of(e,f),formation(740),false);var ownerWork=store.acquireWork(740);
         execute("UPDATE player SET owner_revision=2 WHERE player_id=741");
-        assertThrows(RuntimeException.class,()->store.finishUncreated(ownerWork));assertEquals(2,store.ticket(742).getState());assertEquals(1,store.formation(740).getState());
+        assertThrows(RuntimeException.class,()->store.finishUncreated(ownerWork,0));assertEquals(2,store.ticket(742).getState());assertEquals(1,store.formation(740).getState());
     }
 
     @Test void persistCreateVersusUncreatedExitHasOneWinnerAndNoHalfGroup()throws Exception{
         var a=join(751);var b=join(752);store.claim(List.of(a,b),formation(750),false);var work=store.acquireWork(750);
-        var original=com.game.proto.CreateBattleRequest.newBuilder().setBattleId(750).setSeed(3).build().toByteArray();
         var barrier=new CyclicBarrier(2);
         try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
-            var create=pool.submit(()->{barrier.await();try{store.saveIntent(work,original);return true;}catch(RuntimeException refused){return false;}});
-            var exit=pool.submit(()->{barrier.await();try{store.finishUncreated(work);return true;}catch(RuntimeException refused){return false;}});
+            var create=pool.submit(()->{barrier.await();try{VoidSettlementAndEarlyAbortTest.saveIntent(store,work);return true;}catch(RuntimeException refused){return false;}});
+            var exit=pool.submit(()->{barrier.await();try{store.finishUncreated(work,0);return true;}catch(RuntimeException refused){return false;}});
             boolean created=create.get(),closed=exit.get();assertNotEquals(created,closed);
             assertEquals(created?2:5,store.formation(750).getState());assertEquals(created?2:4,store.ticket(751).getState());
-            assertEquals(store.ticket(751).getState(),store.ticket(752).getState());assertNull(store.terminal(750));
+            assertEquals(store.ticket(751).getState(),store.ticket(752).getState());assertEquals(created,store.terminal(750)!=null);
         }
     }
-    @Test void acceptAndDeclineRaceHasOnlyOneDecisionAndNoHalfGroup()throws Exception{
-        var a=join(81);var b=join(82);store.cancel(81,a.getTicket());store.cancel(82,b.getTicket());
-        var key=GlobalDirectIntentRow.newBuilder().setKind(3).setOwnerId(82).setRequestLow(801).setOwnerAccount(actor(82).getAccount()).setOwnerRevision(1).build();var barrier=new CyclicBarrier(2);
-        try(var pool=Executors.newFixedThreadPool(2)){
-            var yes=pool.submit(()->{barrier.await();try{store.reserveDirect(key,com.google.protobuf.ByteString.copyFromUtf8("accept"),List.of(a,b),formation(801));return true;}catch(RuntimeException lost){return false;}});
-            var no=pool.submit(()->{barrier.await();try{return store.declineDirect(key,com.google.protobuf.ByteString.copyFromUtf8("decline"));}catch(RuntimeException lost){return false;}});
-            boolean accepted=yes.get(10,TimeUnit.SECONDS);assertNotEquals(accepted,no.get(10,TimeUnit.SECONDS));
-            assertEquals(store.ticket(81).getState(),store.ticket(82).getState());assertEquals(accepted?2:4,store.ticket(81).getState());
-        }
+    private static final PlayModeCatalog.Pool DUELS=new PlayModeCatalog.Pool(3,1,2),PARTIES=new PlayModeCatalog.Pool(5,1,5);
+    /** @param region 0 = 整条队列 */
+    private List<GlobalQueueUnitRow> page(PlayModeCatalog.Pool pool,int region,GlobalQueueUnitRow after,int limit){
+        var role=region==0?PoolSegmentPlanner.Role.POOL:PoolSegmentPlanner.Role.REGION;
+        return store.slice(new PoolSegmentPlanner.Segment(pool,role,region,1,0),new PoolSegmentPlanner.Window(0,0),after,limit,budget());
     }
-    @Test void 本区伙伴在旧256页之外仍可找到_其它lane不挤占资格()throws Exception {
-        var anchor=join(1001);
-        for(long player=1002;player<1263;player++)join(player,2,Map.of(1,25));
-        var peer=join(2001);
-        assertEquals(32,store.candidates(0,0).size());
-        assertEquals(List.of(peer.getPlayerId()),store.peers(anchor,1,false,store.now()).stream().map(GlobalTicketRow::getPlayerId).toList());
-        assertTrue(store.cancel(2001,peer.getTicket()));assertTrue(store.peers(anchor,1,false,store.now()).isEmpty());
+    private static List<Long> players(List<GlobalQueueUnitRow> units){return units.stream().flatMap(unit->unit.getOriginalTicketsList().stream()).map(GlobalTicketRow::getPlayerId).toList();}
+    @Test void 一段按入队先后分页_别的模板与别的首选机房不混进来_跨机房段只读等够的()throws Exception {
+        assertEquals(Optional.of(Set.of()),store.occupiedPools(budget()),"没人排队：一段都不用读");
+        var anchor=join(1001);join(1002,2,Map.of(1,25));join(1003,1,Map.of(2,25));join(2001);
+        assertEquals(Optional.of(Set.of(DUELS,new PlayModeCatalog.Pool(3,2,2))),store.occupiedPools(budget()));
+        var first=page(DUELS,1,null,1);assertEquals(List.of(1001L),players(first));
+        assertEquals(List.of(2001L),players(page(DUELS,1,first.getLast(),512)));
+        assertEquals(List.of(1001L,1003L,2001L),players(page(DUELS,0,null,512)));
+        var old=store.slice(new PoolSegmentPlanner.Segment(DUELS,PoolSegmentPlanner.Role.CROSS,0,1,0),new PoolSegmentPlanner.Window(0,anchor.getEnqueuedMs()),null,512,budget());
+        assertTrue(players(old).contains(1001L));assertFalse(players(old).contains(2001L));
+        // 两个子池合起来正好是整段，互不重叠
+        List<Long> split=new ArrayList<>();
+        for(int sub=0;sub<2;sub++)split.addAll(players(store.slice(new PoolSegmentPlanner.Segment(DUELS,PoolSegmentPlanner.Role.SUB,1,2,sub),new PoolSegmentPlanner.Window(0,0),null,512,budget())));
+        assertEquals(List.of(1001L,2001L),split.stream().sorted().toList());
+        assertTrue(store.cancel(2001,store.ticket(2001).getTicket()));assertEquals(List.of(1001L),players(page(DUELS,1,null,512)));
     }
-    @Test void 每名跨区伙伴均须独立等满_新票不能被老锚点带过()throws Exception {
-        var anchor=join(2101,1,Map.of(1,20,2,100));var peer=join(2102,1,Map.of(1,100,2,20));long stamp=store.now();
-        assertTrue(store.peers(anchor,1,false,stamp).isEmpty());assertTrue(store.peers(anchor,1,true,stamp).isEmpty());
-        assertEquals(List.of(peer.getPlayerId()),store.peers(anchor,1,true,stamp+31_000).stream().map(GlobalTicketRow::getPlayerId).toList());
+    @Test void 跨机房成局须全员各自等够_新票不能被老票带过()throws Exception {
+        var anchor=join(2101,1,Map.of(1,20,2,100));var peer=join(2102,1,Map.of(1,100,2,20));
+        assertThrows(RuntimeException.class,()->store.claim(List.of(anchor,peer),formation(2100),false));
+        execute("UPDATE match_global_ticket SET enqueued_ms=enqueued_ms-31000 WHERE player_id=2101");
         assertThrows(RuntimeException.class,()->store.claim(List.of(anchor,peer),formation(2100),false));
         assertEquals(1,store.ticket(2101).getState());assertNull(store.formation(2100));
+        execute("UPDATE match_global_ticket SET enqueued_ms=enqueued_ms-31000 WHERE player_id=2102");
+        assertEquals(2,store.claim(List.of(anchor,peer),formation(2100),false).getMembersCount());
+    }
+    @Test void 提交点按锁住的原票复核评分极差()throws Exception {
+        var a=join(2151);var b=join(2152);
+        execute("UPDATE match_global_ticket SET rating_centi=rating_centi+20000 WHERE player_id=2152");
+        assertThrows(RuntimeException.class,()->store.claim(List.of(a,b),formation(2150),false),"刚入队只接受差 100 分");
+        assertNull(store.formation(2150));
+        execute("UPDATE match_global_ticket SET enqueued_ms=enqueued_ms-10000 WHERE player_id=2151");
+        assertEquals(2,store.claim(List.of(a,b),formation(2150),false).getMembersCount(),"等得最久的人已经放宽到 300 分");
     }
     @Test void 选中后续测变化使整组成局重试_不能沿用旧首选区()throws Exception {
         var a=join(2201);var b=join(2202);
@@ -338,7 +342,8 @@ class GlobalMatchStoreIntegrationTest {
                 .setSampleCount(3).setRttMs(region.getValue()).setMeasuredAtMs(stamp).setExpiresAtMs(stamp+110_000).build().toByteString());
         store.commitProfile(2202,updated.build(),stamp+110_000);
         assertThrows(RuntimeException.class,()->store.claim(List.of(a,b),formation(2200),false));
-        assertTrue(store.peers(a,1,false,store.now()).isEmpty());assertEquals(1,store.ticket(2201).getState());assertNull(store.formation(2200));
+        assertEquals(List.of(2201L),players(page(DUELS,1,null,512)),"首选机房换了就不在原来那一段");
+        assertEquals(1,store.ticket(2201).getState());assertNull(store.formation(2200));
     }
     @Test void 原归属撤销墓碑在过户及ABA后均不可读取覆盖或复活()throws Exception {
         seedPlayer(2301);String request=UUID.randomUUID().toString();assertFalse(store.cancel(actor(2301),"",request));
@@ -367,9 +372,9 @@ class GlobalMatchStoreIntegrationTest {
         assertNotNull(intent);assertEquals(6,intent.getState());assertEquals(0L,intent.getBattleId());
 
         // 2. 整队排队维护时若任一成员原票已为 state=4 且未成局，关闭整队释放其余成员
-        var stuck=party(2360,2361,2362);queued(stuck);
+        var stuck=party(2360,2361,2362);var unit=queued(stuck);
         try(var c=fixture.schemaConnection();var q=c.createStatement()){q.executeUpdate("UPDATE match_global_ticket SET state=4,formation_id=0 WHERE player_id=2362");}
-        store.repairRegions();
+        assertEquals(1,store.closeDeadUnits(List.of(unit.getUnitId()),budget()));
         assertEquals(4,store.ticket(2361).getState());
         assertEquals(4,store.ticket(2362).getState());
         assertEquals(5,store.teamIntent(stuck.key(),stuck.original().getRequest().toByteString()).getState());
@@ -379,14 +384,15 @@ class GlobalMatchStoreIntegrationTest {
         assertThrows(RuntimeException.class,()->new GlobalMatchStore(data,new GlobalMatchProperties(true,true,30,180,120,"other-fixture-only-probe-key-00000")));
         assertDoesNotThrow(()->new GlobalMatchStore(data,new GlobalMatchProperties(true,true,30,180,120,GlobalRegionPolicyTest.CONFIG.probeSecret())));
     }
-    @Test void 机房投影可重建且过期排队明确终止_不留下永久阻售占位()throws Exception {
+    @Test void 测速没续上的散票由撮合轮终止_续着的不动_不留下永久阻售占位()throws Exception {
         var a=join(2601);var b=join(2602);
-        try(var c=fixture.schemaConnection();var q=c.createStatement()){q.executeUpdate("DELETE FROM match_global_ticket_region");}
-        assertTrue(store.peers(a,1,false,store.now()).isEmpty());assertTrue(store.repairRegions());
-        assertEquals(List.of(b.getPlayerId()),store.peers(a,1,false,store.now()).stream().map(GlobalTicketRow::getPlayerId).toList());
-        try(var c=fixture.schemaConnection();var q=c.createStatement()){q.executeUpdate("UPDATE match_global_ticket SET expires_ms=1 WHERE player_id=2602");}
-        assertTrue(store.repairRegions());assertEquals(4,store.ticket(2602).getState());assertTrue(store.peers(a,1,false,store.now()).isEmpty());
+        execute("UPDATE match_global_ticket SET expires_ms=1 WHERE player_id=2602");
+        assertEquals(1,store.expireTickets(List.of(a,b),budget()));
+        assertEquals(1,store.ticket(2601).getState());assertEquals(4,store.ticket(2602).getState());
         assertEquals(4,store.ticket(2699).getState());
+    }
+    private static GlobalMatchStore.ChallengeRefusedException refused(org.junit.jupiter.api.function.Executable call){
+        var refused=GlobalMatchStore.ChallengeRefusedException.in(assertThrows(RuntimeException.class,call));assertNotNull(refused);return refused;
     }
     @Test void SQL邀请重推复用原件_原身份失效或相反决定都不能改原结果()throws Exception {
         var a=join(2401);var b=join(2402);store.cancel(2401,a.getTicket());store.cancel(2402,b.getTicket());
@@ -399,8 +405,11 @@ class GlobalMatchStoreIntegrationTest {
         assertEquals(decision,store.decideChallenge(actor(2402),2400,accepted,true,List.of(),null));
         var pending=GlobalDirectIntentRow.newBuilder().setKind(3).setOwnerId(2402).setRequestLow(2400).setOwnerAccount(actor(2402).getAccount()).setOwnerRevision(1).build();
         assertEquals(2404,store.completeDirect(pending).getBattleId());assertEquals(2,store.invitation(actor(2402),2400).getState());
-        assertThrows(RuntimeException.class,()->store.decideChallenge(actor(2402),2400,decision(2400,2402,false),false,List.of(),null));
-        assertThrows(RuntimeException.class,()->store.invitation(actor(2402).toBuilder().setOwnerRevision(2).build(),2400));
+        // 客户端看到哪个码由类型决定：不是目标是一种，不存在 / 决定过 / 归属已变是另一种，其余才是「结局不明」
+        assertFalse(refused(()->store.decideChallenge(actor(2402),2400,decision(2400,2402,false),false,List.of(),null)).notTarget());
+        assertFalse(refused(()->store.invitation(actor(2402).toBuilder().setOwnerRevision(2).build(),2400)).notTarget());
+        assertFalse(refused(()->store.invitation(actor(2402),2499)).notTarget());
+        assertTrue(refused(()->store.invitation(actor(2401),2400)).notTarget());
         assertEquals(2,store.ticket(2401).getState());assertEquals(2,store.ticket(2402).getState());
     }
     @Test void SQL邀请接受与拒绝争原双方锁_只有一个决定且无半组成局()throws Exception {
@@ -416,7 +425,7 @@ class GlobalMatchStoreIntegrationTest {
         }
     }
     @Test void ratingAndOutboxCommitTogetherAndStopIsTrueBarrier()throws Exception{
-        com.game.match.rating.MatchRatingTables.sync(data,java.time.Duration.ofSeconds(30));
+        com.game.pbmysql.SchemaMigration.verify("game-match",data,List.of(com.game.match.rating.MatchRatingTables.registry()));
         var meters=new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         try(var outbox=new RatingRankOutbox(data,new GlobalRankProperties("127.0.0.1",20917,"fixture-only-rank-producer-key-0000"))){
             var metrics=new com.game.match.metrics.MatchMetrics(meters,new com.game.match.metrics.MetricLabels(id->false));
@@ -429,14 +438,14 @@ class GlobalMatchStoreIntegrationTest {
             assertEquals(151_600,ratings.findOrFresh(1).ratingCenti());
             assertEquals(com.game.match.rating.RatingStore.Outcome.DUPLICATE,ratings.apply(event).outcome());
             assertThrows(RuntimeException.class,()->ratings.apply(event.toBuilder().setBattleConfigId(7).build()));
-            assertEquals(1,outbox.stopSource());
-            // 2026-11-10 全服匹配第四批：来源停写后不阻塞消费——评分照记、入账标记照写，不写 outbox、不推游标，计数+1，重放仍回 DUPLICATE
-            var afterStop = event.toBuilder().setBattleId(901).build();
+            try(var c=data.getConnection();var s=c.createStatement()){assertEquals(1,s.executeUpdate("UPDATE match_global_rank_source SET stopped=1 WHERE source_epoch=1"));}
+            // 来源停写后同一片（对局号模 64）的下一局不阻塞消费——评分照记、入账标记照写，不写 outbox、不推游标，计数+1，重放仍回 DUPLICATE
+            var afterStop = event.toBuilder().setBattleId(964).build();
             assertEquals(com.game.match.rating.RatingStore.Outcome.APPLIED,ratings.apply(afterStop).outcome());
             assertTrue(ratings.findOrFresh(1).ratingCenti() > 151_600);
             try(var c=data.getConnection();var s=c.createStatement();var r=s.executeQuery("SELECT COUNT(*) FROM match_global_rank_outbox")){assertTrue(r.next());assertEquals(1,r.getInt(1));}
             try(var c=data.getConnection();var s=c.createStatement();var r=s.executeQuery("SELECT produced_cursor FROM match_global_rank_source WHERE source_epoch=1")){assertTrue(r.next());assertEquals(1,r.getLong(1));}
-            try(var c=data.getConnection();var s=c.createStatement();var r=s.executeQuery("SELECT COUNT(*) FROM match_rating_applied WHERE battle_id=901")){assertTrue(r.next());assertEquals(1,r.getInt(1));}
+            try(var c=data.getConnection();var s=c.createStatement();var r=s.executeQuery("SELECT COUNT(*) FROM match_rating_applied WHERE battle_id=964")){assertTrue(r.next());assertEquals(1,r.getInt(1));}
             assertEquals(1.0,meters.get("game.match.rating.unpublished").tag("mode","MATCH_MODE_1V1").counter().count());
             assertEquals(com.game.match.rating.RatingStore.Outcome.DUPLICATE,ratings.apply(afterStop).outcome());
         }finally{meters.close();}
@@ -463,12 +472,17 @@ class GlobalMatchStoreIntegrationTest {
         builtWith(3403,now-1000,com.game.proto.eSpectateVisibility.SPECTATE_VISIBILITY_UNSPECIFIED);
         var sql=watches();
         // 较新的两局都不公开：列表从更早的公开局补，不因私密局占位而回空
-        assertEquals(List.of("3401"),sql.list(2,budget()).members().stream().map(com.game.match.spectate.SpectateStore.Scored::member).toList());
+        assertEquals(List.of("3401"),sql.list(2,ReleaseTrack.STABLE,budget()).members().stream().map(com.game.match.spectate.SpectateStore.Scored::member).toList());
         for(double random:new double[]{0.0,0.5,0.99}){
-            var picked=sql.pick(random,budget());
+            var picked=sql.pick(random,ReleaseTrack.STABLE,budget());
             assertInstanceOf(com.game.match.spectate.SpectateStore.Pick.Member.class,picked,"SQL 只在公开局里挑");
             assertEquals("3401",((com.game.match.spectate.SpectateStore.Pick.Member)picked).member());
         }
+        execute("UPDATE match_global_formation SET canary=1 WHERE battle_id=3401");
+        assertTrue(sql.list(2,ReleaseTrack.STABLE,budget()).members().isEmpty(),"稳定会话看不到金丝雀战斗服上的对局");
+        assertInstanceOf(com.game.match.spectate.SpectateStore.Pick.None.class,sql.pick(0.0,ReleaseTrack.STABLE,budget()));
+        assertEquals(1,sql.list(2,ReleaseTrack.CANARY,budget()).members().size());
+        assertTrue(((com.game.match.spectate.SpectateStore.Record.Found)sql.formation(3401,budget()).record()).placement().getCanary());
         var hidden=((com.game.match.spectate.SpectateStore.Record.Found)sql.formation(3402,budget()).record()).placement();
         assertEquals(com.game.proto.eSpectateVisibility.SPECTATE_VISIBILITY_PRIVATE_VALUE,hidden.getSpectateVisibility());
         seedPlayer(940);var request=watchRequest(3402);String mark="3402:"+request.getRequestId();
@@ -679,16 +693,16 @@ class GlobalMatchStoreIntegrationTest {
     @Test void 成局COMPLETE终局落定后不可观战且无证明关闭算FORMATION_ENDED()throws Exception {
         var w=admittedWatch(3451,3452);var sql=w.sql();
         assertTrue(sql.formation(3452,budget()).published());
-        assertTrue(sql.list(20,budget()).members().stream().anyMatch(m->m.member().equals("3452")));
+        assertTrue(sql.list(20,ReleaseTrack.STABLE,budget()).members().stream().anyMatch(m->m.member().equals("3452")));
         assertEquals(1,sql.watchableCount(budget()));
 
         // COMPLETE 时 match_global_formation.state 仍为 4，仅 match_battle_completion.terminal_decision 置为 1
         execute("INSERT INTO match_battle_completion(battle_id,terminal_decision) VALUES(3452,1) ON DUPLICATE KEY UPDATE terminal_decision=1");
 
         assertFalse(sql.formation(3452,budget()).published(),"COMPLETE 后按 id 读成局返回不在");
-        assertTrue(sql.list(20,budget()).members().stream().noneMatch(m->m.member().equals("3452")),"COMPLETE 后不再出现在可观战列表");
+        assertTrue(sql.list(20,ReleaseTrack.STABLE,budget()).members().stream().noneMatch(m->m.member().equals("3452")),"COMPLETE 后不再出现在可观战列表");
         assertEquals(0,sql.watchableCount(budget()),"COMPLETE 后不再计入可观战总数");
-        assertTrue(sql.pick(0.0,budget()) instanceof com.game.match.spectate.SpectateStore.Pick.None,"COMPLETE 后随机选场跳过");
+        assertTrue(sql.pick(0.0,ReleaseTrack.STABLE,budget()) instanceof com.game.match.spectate.SpectateStore.Pick.None,"COMPLETE 后随机选场跳过");
 
         // 已取消的原件即使拿不到 Remove 证明，也能凭 COMPLETE 关闭为 FORMATION_ENDED
         var work=sql.lease(sql.cancel(null,3451,w.mark(),budget()),budget());
@@ -703,7 +717,8 @@ class GlobalMatchStoreIntegrationTest {
         }
         assertNotNull(indexName,"fresh-schema 必须建出 (created_ms,player_id,request_id) 索引");
         execute("ALTER TABLE match_global_watch_request DROP INDEX `"+indexName+"`");
-        assertThrows(SQLException.class,()->new GlobalMatchStore(data,new GlobalMatchProperties(true,true,30,180,120,GlobalRegionPolicyTest.CONFIG.probeSecret())));
+        var refused=assertThrows(IllegalStateException.class,()->com.game.pbmysql.SchemaMigration.verify("game-match",data,List.of(GlobalMatchStore.registry())));
+        assertTrue(refused.getMessage().contains("table match_global_watch_request is missing keys"),refused.getMessage());
     }
     @Test void 请求历史保留期_当前观战原件不删_关闭之后才删()throws Exception {
         var w=admittedWatch(3511,3512);var sql=w.sql();
@@ -777,14 +792,14 @@ class GlobalMatchStoreIntegrationTest {
         }
         var key=GlobalMatchStore.directUuidKey(1,players[0],request).toBuilder().setOwnerAccount(actor(players[0]).getAccount()).setOwnerRevision(1).build();return new Party(launch,List.copyOf(members),key);
     }
-    private GlobalQueueUnitRow queued(Party party){assertEquals(2,store.enqueueTeam(party.key(),party.original().toByteString(),party.members()).getState());return store.unitCandidates(0,"").stream().filter(u->u.getTeamId()==party.original().getTeamId()).findFirst().orElseThrow();}
+    private GlobalQueueUnitRow queued(Party party){assertEquals(2,store.enqueueTeam(party.key(),party.original().toByteString(),party.members()).getState());return page(PARTIES,0,null,512).stream().filter(u->u.getTeamId()==party.original().getTeamId()).findFirst().orElseThrow();}
     @Test void 两支完整小队三加二装满_失败只沿原F5整队重排不换UUID()throws Exception {
         var three=party(4001,4101,4102,4103);var two=party(4002,4201,4202);var a=queued(three);var b=queued(two);
-        var peers=store.unitPeers(a,1,false,store.now(),budget());assertEquals(List.of(b.getUnitId()),peers.stream().map(GlobalQueueUnitRow::getUnitId).toList());
-        var packed=GlobalQueueUnits.pack(a,peers);assertEquals(2,packed.size());var members=packed.stream().flatMap(u->u.getOriginalTicketsList().stream()).toList();
+        assertEquals(List.of(a,b),page(PARTIES,1,null,512));
+        var members=java.util.stream.Stream.of(a,b).flatMap(u->u.getOriginalTicketsList().stream()).toList();
         var formed=store.claim(members,formation(4300).toBuilder().setMode(5).setRequeueOnFailure(true).build(),false);assertEquals(5,formed.getMembersCount());
         assertFalse(store.cancelUnit(actor(4102),a.getUnitId()));var work=store.acquireWork(4300);store.finish(work,false);assertEquals(5,store.formation(4300).getState());
-        var again=store.unitCandidates(0,"");assertEquals(2,again.size());for(var unit:again){assertEquals(1,unit.getState());assertEquals(0,unit.getBattleId());assertEquals(0,store.direct(unit.getTeamId()==4001?three.key():two.key()).getBattleId());
+        var again=page(PARTIES,0,null,512);assertEquals(2,again.size());for(var unit:again){assertEquals(1,unit.getState());assertEquals(0,unit.getBattleId());assertEquals(0,store.direct(unit.getTeamId()==4001?three.key():two.key()).getBattleId());
             var before=unit.getTeamId()==4001?a:b;assertEquals(before.getEnqueuedMs(),unit.getEnqueuedMs());assertEquals(before.getOriginalTicketsList().stream().map(GlobalTicketRow::getTicket).toList(),unit.getOriginalTicketsList().stream().map(GlobalTicketRow::getTicket).toList());
             for(var row:unit.getOriginalTicketsList()){assertEquals(1,row.getState());assertEquals(0,row.getFormationId());assertTrue(row.getNotBeforeMs()>row.getEnqueuedMs());}}
     }
@@ -795,18 +810,24 @@ class GlobalMatchStoreIntegrationTest {
         var early=party(4500,4501,4502);store.cancel(actor(4502),"",early.original().getRequest().getRequestId());assertEquals(5,store.enqueueTeam(early.key(),early.original().toByteString(),early.members()).getState());
         assertEquals(5,store.teamIntent(early.key(),early.original().getRequest().toByteString()).getState());assertTrue(store.direct(early.key()).getCancelled());
     }
-    @Test void 禁止跨home时先SQL资格过滤再LIMIT_提交拒伪造混合home()throws Exception {
+    @Test void 跨区成局须双方都放宽到装得下全员_合过服的两个区算同一个区()throws Exception {
         var left=party(4600,4601,4602,4603);var right=partyAtHome(4700,2,4701,4702);
-        var a=queued(left);var b=queued(right);assertEquals(1,a.getHomeZone());assertEquals(2,b.getHomeZone());assertTrue(store.unitPeers(a,1,false,store.now(),budget()).isEmpty());
-        var all=new ArrayList<>(a.getOriginalTicketsList());all.addAll(b.getOriginalTicketsList());assertThrows(RuntimeException.class,()->store.claim(all,formation(4800).toBuilder().setMode(5).build(),false));assertNull(store.formation(4800));
+        var a=queued(left);var b=queued(right);assertEquals(1,a.getHomeZone());assertEquals(2,b.getHomeZone());
+        var all=java.util.stream.Stream.of(a,b).flatMap(u->u.getOriginalTicketsList().stream()).toList();var mixed=formation(4800).toBuilder().setMode(5).build();
+        var scope=new MatchScope(List.of(),10_000,20_000);
+        store.withScope(scope,()->MergedZoneResolver.of(Map.of()));
+        assertThrows(RuntimeException.class,()->store.claim(all,mixed,false));assertNull(store.formation(4800));
         assertEquals(1,store.ticket(4601).getState());assertEquals(1,store.ticket(4701).getState());
+        store.withScope(scope,()->MergedZoneResolver.of(Map.of(2,1)));
+        assertEquals(5,store.claim(all,mixed,false).getMembersCount());
     }
 
     @Test void 单人成员探测失效整队退出_不留下其余成员永久占用()throws Exception {
-        var group=party(4900,4901,4902);queued(group);var healthy=queued(party(4910,4911,4912,4913));
+        var group=party(4900,4901,4902);var unit=queued(group);var healthy=queued(party(4910,4911,4912,4913));
         var profile=GlobalProbeProfile.parseFrom(store.profile(4901).getPayload());store.commitProfile(4901,profile,1);
-        store.repairRegions();assertEquals(4,store.ticket(4901).getState());assertEquals(4,store.ticket(4902).getState());assertTrue(store.direct(group.key()).getCancelled());
-        assertTrue(store.unitCandidates(0,"").stream().anyMatch(unit->unit.getUnitId().equals(healthy.getUnitId())));
+        assertEquals(1,store.closeDeadUnits(List.of(unit.getUnitId(),healthy.getUnitId()),budget()));
+        assertEquals(4,store.ticket(4901).getState());assertEquals(4,store.ticket(4902).getState());assertTrue(store.direct(group.key()).getCancelled());
+        assertEquals(List.of(healthy),page(PARTIES,0,null,512));
     }
     @Test void 成局提交不能只取一支队的部分成员()throws Exception {
         var a=queued(party(4920,4921,4922,4923));var b=queued(party(4930,4931,4932));
@@ -874,14 +895,13 @@ class GlobalMatchStoreIntegrationTest {
         assertThrows(com.game.common.deadline.Deadline.DependencyException.class,()->store.prepareTeam(group.key(),group.original().toByteString(),group.members(),GlobalFormationRow.getDefaultInstance(),expired));
         assertNull(store.direct(group.key()),"截止已过：不写首次准入意图");
         assertThrows(com.game.common.deadline.Deadline.DependencyException.class,()->store.enqueueTeam(group.key(),group.original().toByteString(),group.members(),expired));
-        assertTrue(store.unitCandidates(0,"").stream().noneMatch(u->u.getTeamId()==5400),"截止已过：不排队");
+        assertTrue(page(PARTIES,0,null,512).stream().noneMatch(u->u.getTeamId()==5400),"截止已过：不排队");
         assertEquals(2,store.enqueueTeam(group.key(),group.original().toByteString(),group.members(),budget()).getState());
     }
-    @Test void 排队后home改变不能由修复任务覆盖原单位()throws Exception {
+    @Test void 排队后home改变_清扫不改写原单位()throws Exception {
         var group=party(5300,5301,5302);var unit=queued(group);
         try(var c=fixture.schemaConnection();var q=c.createStatement()){q.executeUpdate("UPDATE player SET zone_id=2 WHERE player_id=5301");}
-        assertThrows(RuntimeException.class,store::repairRegions);
-        var raw=store.unitCandidates(0,"").stream().filter(row->row.getUnitId().equals(unit.getUnitId())).findFirst().orElseThrow();assertEquals(unit,raw);
+        assertEquals(0,store.closeDeadUnits(List.of(unit.getUnitId()),budget()));assertEquals(List.of(unit),page(PARTIES,0,null,512));
         assertEquals(1,store.ticket(5301).getZoneId());
     }
 

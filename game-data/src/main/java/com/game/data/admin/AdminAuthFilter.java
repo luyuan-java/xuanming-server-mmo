@@ -41,7 +41,8 @@ public final class AdminAuthFilter extends OncePerRequestFilter {
             AuditQueryController.TRANSACTION_LOG_PATH, "transaction_log",
             AuditQueryController.PLAYER_SNAPSHOTS_PATH, "player_snapshots",
             KillSwitchAdminController.PATH, "killswitch",
-            AuditProbeAdminController.PATH, "audit_consumer_probes");
+            AuditProbeAdminController.PATH, "audit_consumer_probes",
+            AuditReplayAdminController.PATH, "audit_replay");
 
     public static final String MACHINE_OPERATOR = "table-bundle";
 
@@ -101,8 +102,7 @@ public final class AdminAuthFilter extends OncePerRequestFilter {
                     operator == null ? "<invalid>" : operator, request.getMethod(), printable(path),
                     printable(request.getQueryString()),
                     request.getRemoteAddr(), status);
-            String route = request.getPathInfo() == null ? request.getServletPath() : request.getPathInfo();
-            metrics.adminRequest(under(route, MallAdminController.PATH) ? "mall_catalog" : opOf(path), Integer.toString(status));
+            metrics.adminRequest(opOf(path), Integer.toString(status));
         }
     }
 
@@ -112,7 +112,6 @@ public final class AdminAuthFilter extends OncePerRequestFilter {
      */
     static String opOf(String path) {
         if (under(path, com.game.data.consistency.ConsistencyController.PATH)) { return "consistency"; }
-        if (under(path, MallAdminController.PATH)) { return "mall_catalog"; }
         String known = KNOWN_OPS.get(path);
         if (known != null) {
             return known;

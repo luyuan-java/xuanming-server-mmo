@@ -72,20 +72,18 @@ public final class PlayerTradeGuard {
             return new Policy("", Set.of(), 0L, CurrencyType.CURRENCY_TYPE_GOLD_VALUE, 0L, 0, 0L, false);
         }
 
-        /** 启动与装配期配置校验：模式只接受空、方案 A 或方案 B，偏离阈值必须小于 100。 */
+        /** 启动期校验，与 Go {@code Config.Validate} 同口径。方案 B 还开不了：scene 没有「交割后 48 小时不可转」这种物品状态，冷静锁落不了地。 */
         public void validate() {
             if (mode.isEmpty()) {
                 return;
             }
-            if (!MODE_STRICT_CONSUMABLES.equals(mode) && !MODE_ACQUAINTANCE_LOCKED.equals(mode)) {
-                throw new IllegalArgumentException(
-                        "game.trade.commerce.player-trade.mode(" + mode
-                                + ") 必须为空、strict_consumables 或 acquaintance_locked");
+            if (!MODE_STRICT_CONSUMABLES.equals(mode)) {
+                throw new IllegalArgumentException("game.trade.commerce.player-trade.mode (" + mode
+                        + ") must be empty or strict_consumables: acquaintance_locked still lacks the post-trade item lock");
             }
             if (maxReferenceDeviationPct < 0 || maxReferenceDeviationPct >= 100) {
-                throw new IllegalArgumentException(
-                        "game.trade.commerce.player-trade.max-reference-deviation-pct("
-                                + maxReferenceDeviationPct + ") 必须在 [0, 99] 内");
+                throw new IllegalArgumentException("game.trade.commerce.player-trade.max-reference-deviation-pct ("
+                        + maxReferenceDeviationPct + ") must be within [0, 99]");
             }
         }
     }
@@ -125,17 +123,8 @@ public final class PlayerTradeGuard {
 
     /**
      * 校验当面交易是否符合已启用的防骗策略；Mode 为空时不介入，启用方案 A/B 或遇到未知模式时严格 fail-closed。
+     * 当日限额用建单事务的连接 {@code txConnection} 查，两笔同时建单不会一起越过上限。
      */
-    public EvaluationResult evaluate(
-            long sellerId,
-            long buyerId,
-            TradeAssetSelection sellerAssets,
-            TradeAssetSelection buyerAssets,
-            long nowMs) throws SQLException {
-        return evaluate(null, sellerId, buyerId, sellerAssets, buyerAssets, nowMs);
-    }
-
-    /** 同 {@link #evaluate(long, long, TradeAssetSelection, TradeAssetSelection, long)}，可在已有 SQL 事务内复用连接校验当日限额。 */
     public EvaluationResult evaluate(
             Connection txConnection,
             long sellerId,
@@ -327,11 +316,11 @@ public final class PlayerTradeGuard {
     public static final class SqlDailyTracker implements DailyPlayerTradeTracker {
         private static final String SELLER_QUERY =
                 "SELECT workflow_proto FROM trade_commerce "
-                        + "WHERE seller_player_id=? AND kind=2 AND status IN (1,3,4,5,10,11) AND created_ms>=? "
+                        + "WHERE seller_player_id=? AND kind=2 AND status IN (1,3,4,5,10,11) AND seller_history_ms>=? "
                         + "ORDER BY commerce_id DESC LIMIT ?";
         private static final String BUYER_QUERY =
                 "SELECT workflow_proto FROM trade_commerce "
-                        + "WHERE buyer_player_id=? AND kind=2 AND status IN (1,3,4,5,10,11) AND created_ms>=? "
+                        + "WHERE buyer_player_id=? AND kind=2 AND status IN (1,3,4,5,10,11) AND buyer_history_ms>=? "
                         + "ORDER BY commerce_id DESC LIMIT ?";
 
         private final DataSource source;

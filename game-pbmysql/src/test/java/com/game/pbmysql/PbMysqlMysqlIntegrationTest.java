@@ -95,7 +95,7 @@ class PbMysqlMysqlIntegrationTest {
 
     private static AuthoritySqlFixture.UnpublishedSchemaLease beginUnpublished() throws Exception {
         return AuthoritySqlFixture.beginUnpublishedWithPlayerBaseSchema(AuthoritySqlFixture.Options.fromEnvironment(
-                BASE_URL, USER, PASSWORD, "game_pbmysql", true, List.of(1)));
+                BASE_URL, USER, PASSWORD, "game_pbmysql", true));
     }
 
     private static Connection connect() throws SQLException {

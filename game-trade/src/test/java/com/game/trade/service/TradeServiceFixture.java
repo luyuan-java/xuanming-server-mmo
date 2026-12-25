@@ -4,6 +4,7 @@ import com.game.common.RunMode;
 import com.game.common.deadline.Deadline;
 import com.game.common.deadline.Deadline.DependencyException;
 import com.game.common.player.HomeZones;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.trade.BrowseListingsRequest;
 import com.game.proto.trade.ListingCategory;
 import com.game.proto.trade.ListingSection;
@@ -74,6 +75,8 @@ public final class TradeServiceFixture {
     public final AtomicInteger idCalls = new AtomicInteger();
     public RuntimeException idFailure;
     public long clockMs = NOW_MS;
+    /** 当前的合服映射（源区 → 目标区）；缺省没合过服。 */
+    public MergedZoneResolver mergedZones = MergedZoneResolver.of(Map.of());
 
     public TradeServiceFixture() {
         homes.zones.put(PLAYER_A, ZONE_A);
@@ -86,7 +89,7 @@ public final class TradeServiceFixture {
     }
 
     public JubaozhaiService service(MarketScope scope) {
-        return new JubaozhaiService(store, homes, metrics, market(scope), () -> clockMs);
+        return new JubaozhaiService(store, homes, () -> mergedZones, metrics, market(scope), () -> clockMs);
     }
 
     public SeedListingService seeds(RunMode mode) {

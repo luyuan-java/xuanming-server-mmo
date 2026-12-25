@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * 拿已落盘的消费账本（{@code player_state.inbox_ledger}）当证据的纯判定：VoidItem 强制模式的「从未执行」证明（设计 §7.9，PARITY 第 ① 条）
- * 与两个对账入口共用的环内空洞谓词（设计 §9.3，PARITY 第 ⑥ 条）。规则同 mmorpg {@code decide.go} 的 {@code proveNeverExecuted} /
+ * 与按玩家对账用的环内空洞谓词（设计 §9.3，PARITY 第 ⑥ 条）。规则同 mmorpg {@code decide.go} 的 {@code proveNeverExecuted} /
  * {@code finalizedLedgerGap} / {@code reconcileDiff}。账本结构校验用 game-player-store 的 {@link InboxLedgerRules#validate}（证据口径另查
  * request_id ≠ 0）。所有 seq / request_id 都是 uint64，放在 long 里按无符号比较。线程安全（纯函数）。
  */
@@ -114,19 +114,7 @@ public final class LedgerProofs {
     }
 
     /**
-     * 对账要核对的一条终态行（谓词用到的列，外加翻页游标要的 updated_ms）。
-     */
-    public record FinalizedRef(long playerId, int domain, long seq, int state, long requestId, int msgType, int outcomeReason,
-                               int finalizedBy, long updatedMs) {
-
-        public static FinalizedRef of(player_inbox_item_row row) {
-            return new FinalizedRef(row.getPlayerId(), row.getDomain(), row.getSeq(), row.getState(), row.getRequestId(), row.getMsgType(),
-                    row.getOutcomeReason(), row.getFinalizedBy(), row.getUpdatedMs());
-        }
-    }
-
-    /**
-     * 两个对账入口（{@code ReconcilePlayer} 与定时对账）共用的谓词：一条收件箱行的结局在已落盘账本里有没有对应。账本须先过
+     * {@code ReconcilePlayer} 用的谓词：一条收件箱行的结局在已落盘账本里有没有对应。只看行的判定列，不读载荷。账本须先过
      * {@link InboxLedgerRules#validate}（环按 seq 严格升序、≤ 32 条）。按顺序：
      * <ol>
      *   <li>不是消费方终结的终态行（PENDING、finalized_by = ADMIN：管理员作废、强制终结）→ 不比（强制终结的行按构造恰好是「环里同 seq 是另一条」）；</li>
@@ -140,27 +128,27 @@ public final class LedgerProofs {
      *
      * @param cursor 账本里该域的游标；null = 没有该域（水位 0、环空）
      */
-    public static LedgerGap finalizedGap(FinalizedRef ref, InboxDomainCursorState cursor) {
-        if (ref.finalizedBy() != PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_CONSUMER_VALUE || !InboxRules.terminal(ref.state())) {
+    public static LedgerGap finalizedGap(player_inbox_item_row row, InboxDomainCursorState cursor) {
+        if (row.getFinalizedBy() != PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_CONSUMER_VALUE || !InboxRules.terminal(row.getState())) {
             return LedgerGap.NONE;
         }
         long decidedThrough = cursor == null ? 0 : cursor.getDecidedThroughSeq();
-        if (Long.compareUnsigned(ref.seq(), decidedThrough) > 0) {
+        if (Long.compareUnsigned(row.getSeq(), decidedThrough) > 0) {
             return LedgerGap.BEYOND_WATERMARK;
         }
-        if (ref.state() == PlayerInboxItemState.PLAYER_INBOX_ITEM_SETTLED_UNKNOWN_VALUE) {
+        if (row.getState() == PlayerInboxItemState.PLAYER_INBOX_ITEM_SETTLED_UNKNOWN_VALUE) {
             return LedgerGap.NONE;
         }
         List<InboxDecisionState> recent = cursor == null ? List.of() : cursor.getRecentList();
-        if (recent.size() >= InboxLedgerRules.RECENT_CAPACITY && Long.compareUnsigned(ref.seq(), recent.get(0).getSeq()) < 0) {
+        if (recent.size() >= InboxLedgerRules.RECENT_CAPACITY && Long.compareUnsigned(row.getSeq(), recent.get(0).getSeq()) < 0) {
             return LedgerGap.NONE;
         }
         for (InboxDecisionState decision : recent) {
-            if (decision.getSeq() != ref.seq()) {
+            if (decision.getSeq() != row.getSeq()) {
                 continue;
             }
-            if (decision.getRequestId() != ref.requestId() || decision.getMsgType() != ref.msgType()
-                    || !InboxRules.sameOutcome(ref.state(), ref.outcomeReason(), decision.getOutcome(), decision.getReason())) {
+            if (decision.getRequestId() != row.getRequestId() || decision.getMsgType() != row.getMsgType()
+                    || !InboxRules.sameOutcome(row.getState(), row.getOutcomeReason(), decision.getOutcome(), decision.getReason())) {
                 return LedgerGap.RING_MISMATCH;
             }
             return LedgerGap.NONE;
@@ -179,7 +167,7 @@ public final class LedgerProofs {
                     ? PlayerInboxReconcileDiffKind.PLAYER_INBOX_RECONCILE_PENDING_BUT_DECIDED
                     : PlayerInboxReconcileDiffKind.PLAYER_INBOX_RECONCILE_DIFF_UNSPECIFIED;
         }
-        return finalizedGap(FinalizedRef.of(row), cursor) != LedgerGap.NONE
+        return finalizedGap(row, cursor) != LedgerGap.NONE
                 ? PlayerInboxReconcileDiffKind.PLAYER_INBOX_RECONCILE_FINAL_NOT_IN_LEDGER
                 : PlayerInboxReconcileDiffKind.PLAYER_INBOX_RECONCILE_DIFF_UNSPECIFIED;
     }

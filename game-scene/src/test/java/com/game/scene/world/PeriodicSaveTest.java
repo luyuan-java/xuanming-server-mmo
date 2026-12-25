@@ -52,7 +52,7 @@ class PeriodicSaveTest {
 
     /** 老号：存档就在场景 1 的 SAVED_AT（进场原地落下，内存状态与库里一致）。 */
     private ScenePlayer enterUnchanged(int sessionId, long playerId) {
-        repo.put(new PlayerData(playerId, 1, 2, 0, "", 5, 1, SAVED_AT, FACING_EAST));
+        repo.put(new PlayerData(playerId, 1, 3, 0, "", 5, 1, SAVED_AT, FACING_EAST));
         return enter(sessionId, playerId);
     }
 
@@ -90,7 +90,7 @@ class PeriodicSaveTest {
     @Test
     void 旧存档缺少技能书时补种子并只写一次() {
         PlayerState stored = FACING_EAST.toBuilder().clearSkills().build();
-        repo.put(new PlayerData(1000, 1, 2, 0, "", 5, 1, SAVED_AT, stored));
+        repo.put(new PlayerData(1000, 1, 3, 0, "", 5, 1, SAVED_AT, stored));
         ScenePlayer player = enter(11, 1000);
         assertThat(player.persistedState()).isEqualTo(stored);
         assertThat(player.persistentState()).isEqualTo(FACING_EAST);
@@ -164,7 +164,7 @@ class PeriodicSaveTest {
         UnknownFieldSet future = UnknownFieldSet.newBuilder()
                 .addField(99, UnknownFieldSet.Field.newBuilder().addVarint(7).build()).build();
         PlayerState stored = FACING_EAST.toBuilder().setUnknownFields(future).build();
-        repo.put(new PlayerData(1000, 1, 2, 0, "", 5, 1, SAVED_AT, stored));
+        repo.put(new PlayerData(1000, 1, 3, 0, "", 5, 1, SAVED_AT, stored));
         ScenePlayer player = enter(11, 1000);
 
         assertThat(player.persistentState()).isEqualTo(stored);
@@ -180,7 +180,7 @@ class PeriodicSaveTest {
                 CurrencyState.newBuilder().addBalances(5).addBalances(0).addBalances(0).addBalances(0).setUnknownFields(debts).build(),
                 CurrencyState.newBuilder().addBalances(0).addBalances(0).addBalances(0).addBalances(0).setUnknownFields(debts).build())) {
             PlayerState stored = FACING_EAST.toBuilder().setCurrency(currency).build();
-            repo.put(new PlayerData(id, 1, 2, 0, "", 5, 1, SAVED_AT, stored));
+            repo.put(new PlayerData(id, 1, 3, 0, "", 5, 1, SAVED_AT, stored));
             ScenePlayer player = enter((int) id, id);
 
             assertThat(player.persistentState()).isEqualTo(stored);

@@ -27,6 +27,15 @@ public final class BagService {
     public static final int REFUSED = CommonErrorTip.common_error.kInvalidParameter_VALUE;
     /** 物品产出封禁（全服或个人 GM 封禁，PARITY 2026-11-06 统一改为 27005 {@code kAssetBlocked}）。 */
     public static final int ITEM_BLOCKED = com.game.table.AssetErrorTip.asset_error.kAssetBlocked_VALUE;
+    private static final int INVALID_BUNDLE = com.game.table.AssetErrorTip.asset_error.kAssetInvalidBundle_VALUE;
+    /** 要扣的单位押在一局未结算的战斗里：结算或作废之后自己消失。 */
+    public static final int HELD_FOR_BATTLE = com.game.table.AssetErrorTip.asset_error.kAssetInBattle_VALUE;
+    /** 版本错位：要扣的单位带着本版本不认识的字段，等玩家落到认识它们的节点再办。 */
+    public static final int VERSION_SKEW = CommonErrorTip.common_error.kFeatureUnavailable_VALUE;
+
+    /** 跨包拿走资产的包序：背包 → 仓库 → 临时格 → 装备栏，穿在身上的最后才动（基线 RecallBagOrder；Java 没有动态包）。 */
+    private static final java.util.List<BagType> CLAWBACK_ORDER = java.util.List.of(
+            BagType.INVENTORY, BagType.WAREHOUSE, BagType.TEMPORARY, BagType.EQUIPMENT);
 
     private final BagTables tables;
     private final ItemGuids guids;
@@ -52,7 +61,8 @@ public final class BagService {
         return this;
     }
 
-    private void notifySpaceFreed(ScenePlayer player) {
+    /** 人物背包空出一格之后叫一次；本类之外把实例搬出背包的（穿上身、换整套）由它们自己在成功之后叫。 */
+    public void notifySpaceFreed(ScenePlayer player) {
         try {
             onInventorySpaceFreed.accept(player);
         } catch (RuntimeException failure) {
@@ -66,19 +76,12 @@ public final class BagService {
         return tables;
     }
 
-    /** 装备取石只准备候选入包，沿用封禁、铸号与容量规则；此处不写玩家、不发审计。 */
-    public Bag.AddResult prepareEquipmentReturn(ScenePlayer player, com.game.scene.player.PlayerBags candidate, int config) {
-        if (!writable(player)) return new Bag.AddResult(REFUSED, java.util.List.of(), java.util.List.of());
-        if (isItemGainBlocked(player, config)) return new Bag.AddResult(ITEM_BLOCKED, java.util.List.of(), java.util.List.of());
-        return candidate.bag(BagType.INVENTORY).add(Map.of(config, 1L), tables, guids);
-    }
-
     /** 装备打造 / 材料自选候选入包，沿用封禁、铸号与容量规则；此处不写玩家、不发审计。 */
     public Bag.AddResult prepareEquipmentGrant(ScenePlayer player, com.game.scene.player.PlayerBags candidate, Map<Integer, Long> counts) {
         return prepareEquipmentGrant(player, candidate, counts, false);
     }
 
-    /** 装备打造 / 材料自选 / 试炼志发奖候选入包，支持按 {@code bound} 隔离入绑定堆或可交易堆。 */
+    /** 装备打造 / 取石 / 材料自选 / 试炼志发奖候选入包，支持按 {@code bound} 隔离入绑定堆或可交易堆。 */
     public Bag.AddResult prepareEquipmentGrant(ScenePlayer player, com.game.scene.player.PlayerBags candidate,
                                                Map<Integer, Long> counts, boolean bound) {
         if (!writable(player)) return new Bag.AddResult(REFUSED, java.util.List.of(), java.util.List.of());
@@ -88,16 +91,19 @@ public final class BagService {
         return candidate.bag(BagType.INVENTORY).add(counts, bound, tables, guids);
     }
 
-    /** 完整候选已提交后的材料/宝石流水；旁路失败不能把成功的资产变更误报成可重试。 */
+    /** 完整候选已提交后的材料/宝石流水与腾位通知；旁路失败不能把成功的资产变更误报成可重试。 */
     public void auditEquipment(ScenePlayer player, java.util.List<Bag.Drawn> removed, java.util.List<Bag.Written> gained,
                                AssetAudit.Reason reason, long equipmentId, String extra) {
         for (var row : removed) try {
             audit.itemDestroyed(player.playerId(), row.guid(), row.configId(), row.count(), reason, equipmentId, extra);
         } catch (RuntimeException failure) { transferAuditFailure(equipmentId, failure); }
         for (var row : gained) try {
-            audit.itemGained(player.playerId(), row.guids().getFirst(), row.configId(), row.count(), reason, equipmentId, extra);
+            recordGained(player, row, reason, equipmentId, extra);
             anomalies.itemGained(player, row.configId(), row.count());
         } catch (RuntimeException failure) { transferAuditFailure(equipmentId, failure); }
+        if (!removed.isEmpty()) {
+            notifySpaceFreed(player);
+        }
     }
 
     /** 多种叠加物和完整唯一实例一起规划；失败不改变玩家，成功后由资产通道在同一逻辑线程提交。 */
@@ -108,6 +114,7 @@ public final class BagService {
         private final java.util.List<Bag.Drawn> removed;
         private final java.util.List<Bag.Written> gained;
         private final int tip;
+        private final boolean removesWorn;
         private boolean committed;
 
         private PreparedTransfer(ScenePlayer player, com.game.scene.player.PlayerBags candidate,
@@ -115,8 +122,12 @@ public final class BagService {
                                  java.util.List<Bag.Drawn> removed, java.util.List<Bag.Written> gained, int tip) {
             this.player = player; this.candidate = candidate; this.instances = java.util.List.copyOf(instances);
             this.removed = java.util.List.copyOf(removed); this.gained = java.util.List.copyOf(gained); this.tip = tip;
+            this.removesWorn = this.removed.stream()
+                    .anyMatch(item -> player.bags().bag(BagType.EQUIPMENT).item(item.guid()) != null);
         }
         public int tip() { return tip; }
+        /** 拿走的东西里有穿在身上的：提交之后要重算属性、推面板。 */
+        public boolean removesWorn() { return removesWorn; }
         public java.util.List<com.game.player.store.state.BagItemState> instances() { return instances; }
         public void commit(AssetAudit.Reason reason, long correlationId) {
             commit(reason,reason,correlationId);
@@ -134,7 +145,7 @@ public final class BagService {
             }
             for (var item : gained) {
                 try {
-                    audit.itemGained(player.playerId(), item.guids().getFirst(), item.configId(), item.count(), gainedReason, correlationId, "");
+                    recordGained(player, item, gainedReason, correlationId, "");
                     if (gainedReason == null || gainedReason.countsAsGain()) {
                         anomalies.itemGained(player, item.configId(), item.count());
                     }
@@ -155,24 +166,38 @@ public final class BagService {
         var instances = new java.util.ArrayList<com.game.player.store.state.BagItemState>();
         java.util.Set<Long> unique = new java.util.HashSet<>();
         if (!writable(player)) return failedTransfer(player, REFUSED);
+        // 任何版本都不会成功的先判完；只差带新版本字段的单位、只差押在战斗里的记下来最后答（同基线 ApplyDebit），
+        // 免得同包里的坏条目被一直重投
+        boolean versionSkew = false;
+        boolean held = false;
         for (var entry : counts.entrySet()) {
-            var spec = tables.item(entry.getKey());
+            int config = entry.getKey();
+            long need = entry.getValue();
+            var spec = tables.item(config);
+            if (spec == null || !spec.stackable() || need <= 0
+                    || bag.items().stream().anyMatch(item -> item.configId() == config && item.equipment() != null)) {
+                return failedTransfer(player, INVALID_BUNDLE);
+            }
+            long plain = bag.plainQuantity(config);
+            if (plain < need) {
+                if (bag.total(config) < need) return failedTransfer(player, INVALID_BUNDLE);
+                versionSkew = true;
+                continue;
+            }
             // 交易/寄售资产通道只允许扣纯可交易堆，严禁扣减 bound=true 仅自用物品。
-            if (spec == null || !spec.stackable() || entry.getValue() <= 0 || bag.plainTradableQuantity(entry.getKey()) < entry.getValue()
-                    || bag.items().stream().anyMatch(item -> item.configId() == entry.getKey() && item.equipment() != null)) {
-                return failedTransfer(player, com.game.table.AssetErrorTip.asset_error.kAssetInvalidBundle_VALUE);
-            }
-            long reserved = player.battleReservations().totalReserved(entry.getKey());
-            if (reserved > 0L && bag.total(entry.getKey()) - reserved < entry.getValue()) {
-                return failedTransfer(player, com.game.table.AssetErrorTip.asset_error.kAssetInBattle_VALUE);
-            }
+            if (bag.plainTradableQuantity(config) < need) return failedTransfer(player, INVALID_BUNDLE);
+            held |= plain - player.battleReservations().totalReserved(config) < need;
         }
         Map<Integer, Long> instanceCountsByConfig = new java.util.HashMap<>();
         for (long guid : guidsToTake) {
             var item = bag.item(guid);
-            var spec = item == null ? null : tables.item(item.configId());
-            if (!unique.add(guid) || item == null || item.bound() || item.size() != 1 || spec == null || spec.maxStackSize() != 1) {
-                return failedTransfer(player, com.game.table.AssetErrorTip.asset_error.kAssetInvalidBundle_VALUE);
+            if (!unique.add(guid) || item == null || item.bound() || item.size() != 1) return failedTransfer(player, INVALID_BUNDLE);
+            var spec = tables.item(item.configId());
+            if (spec == null) {
+                // 物品表行只增不删，查不到只可能是更新版本或还没热更到本节点的行
+                versionSkew = true;
+            } else if (spec.maxStackSize() != 1) {
+                return failedTransfer(player, INVALID_BUNDLE);
             }
             instanceCountsByConfig.merge(item.configId(), 1L, Long::sum);
             var raw = snapshot.getItemsList().stream().filter(stored -> stored.getItemUuid() == guid).findFirst().orElseThrow();
@@ -180,11 +205,10 @@ public final class BagService {
         }
         for (var entry : instanceCountsByConfig.entrySet()) {
             long reserved = player.battleReservations().totalReserved(entry.getKey());
-            if (reserved > 0L && bag.total(entry.getKey()) - reserved < entry.getValue()) {
-                return failedTransfer(player, com.game.table.AssetErrorTip.asset_error.kAssetInBattle_VALUE);
-            }
+            held |= reserved > 0L && bag.total(entry.getKey()) - reserved < entry.getValue();
         }
-        for (var entry : new TreeMap<>(counts).entrySet()) removed.addAll(bag.drainClamped(entry.getKey(), entry.getValue(), true));
+        if (versionSkew || held) return failedTransfer(player, versionSkew ? VERSION_SKEW : HELD_FOR_BATTLE);
+        for (var entry : new TreeMap<>(counts).entrySet()) removed.addAll(bag.drainPlainExact(entry.getKey(), entry.getValue(), true).drawn());
         for (var instance : instances) {
             bag.takeInstance(instance.getItemUuid());
             removed.add(new Bag.Drawn(instance.getItemUuid(), instance.getConfigId(), 1));
@@ -192,7 +216,82 @@ public final class BagService {
         return new PreparedTransfer(player, candidate, instances, removed, java.util.List.of(), 0);
     }
 
-    /** 角色本人消费可叠加消耗品（支持绑定仅自用券与可交易堆，用于易容卡、灵宠幻化符、技能特效卷等自用解锁）。 */
+    /**
+     * 付款撤销扣回（{@code TX_PAYMENT_REVERSAL}）：按配置号与数量跨全部包（{@link #CLAWBACK_ORDER}）拿回，绑定的、不可叠加的、穿在身上的都算，
+     * 免得把刚充值得来的东西存进仓库或穿上身就扣不到。真不够是终局拒绝（转人工，不透支）；只差带新版本字段的单位回 {@link #VERSION_SKEW}，
+     * 只差押在战斗里的回 {@link #HELD_FOR_BATTLE}。同基线 asset_op_system.cpp ApplyDebit 的 isPaymentReversal 分支。
+     *
+     * @param counts 配置号 → 数量；配置号都查得到表行（资产通道先挡掉版本错位）
+     */
+    public PreparedTransfer preparePaymentReversal(ScenePlayer player, Map<Integer, Long> counts) {
+        if (!writable(player)) return failedTransfer(player, REFUSED);
+        var candidate = com.game.scene.player.PlayerBags.restore(player.bags().toState());
+        candidate.normalize(tables);
+        var removed = new java.util.ArrayList<Bag.Drawn>();
+        boolean versionSkew = false;
+        boolean held = false;
+        for (var entry : new TreeMap<>(counts).entrySet()) {
+            var taken = takeAcrossBags(player, candidate, entry.getKey(), entry.getValue(), guid -> true);
+            if (taken.stream().mapToLong(Bag.Drawn::count).sum() < entry.getValue()) {
+                switch (shortageReason(player, entry.getKey())) {
+                    case VERSION_SKEW -> versionSkew = true;
+                    case HELD_FOR_BATTLE -> held = true;
+                    default -> {
+                        return failedTransfer(player, INVALID_BUNDLE);
+                    }
+                }
+            }
+            removed.addAll(taken);
+        }
+        if (versionSkew || held) return failedTransfer(player, versionSkew ? VERSION_SKEW : HELD_FOR_BATTLE);
+        return new PreparedTransfer(player, candidate, java.util.List.of(), removed, java.util.List.of(), 0);
+    }
+
+    /**
+     * 从候选背包里按 {@link #CLAWBACK_ORDER} 拿走某配置至多 {@code want} 个：可叠加的普通物按数量抽（绑定堆优先），不可叠加物与装备逐件拿
+     * （guid 无符号升序）。押在战斗里的数量留在人物背包不动，带新版本字段的单位不碰。
+     *
+     * @param pickable 逐件拿时哪些实例可以拿
+     */
+    private java.util.List<Bag.Drawn> takeAcrossBags(ScenePlayer player, com.game.scene.player.PlayerBags candidate, int config,
+                                                     long want, java.util.function.LongPredicate pickable) {
+        var spec = tables.item(config);
+        boolean byQuantity = spec.stackable() && spec.equipKind() == 0;
+        var taken = new java.util.ArrayList<Bag.Drawn>();
+        long remaining = want;
+        for (BagType type : CLAWBACK_ORDER) {
+            Bag bag = candidate.bag(type);
+            var instances = byQuantity ? java.util.List.<Long>of() : bag.items().stream()
+                    .filter(item -> item.configId() == config && item.size() == 1 && !item.carriesNewerVersionFields())
+                    .map(com.game.scene.player.BagItem::guid).sorted(Long::compareUnsigned).toList();
+            long available = byQuantity ? bag.plainQuantity(config) : instances.size();
+            if (type == BagType.INVENTORY) {
+                available = Math.max(0L, available - player.battleReservations().totalReserved(config));
+            }
+            long take = Math.min(available, remaining);
+            if (byQuantity) {
+                taken.addAll(bag.drainPlainExact(config, take));
+                remaining -= take;
+                continue;
+            }
+            for (long guid : instances.stream().filter(pickable::test).limit(take).toList()) {
+                bag.takeInstance(guid);
+                taken.add(new Bag.Drawn(guid, config, 1));
+                remaining--;
+            }
+        }
+        return taken;
+    }
+
+    /** 跨包拿不够时差在哪：带新版本字段（或放在更新版本才有的包里）的单位、押在战斗里的单位，都没有就是真不够（0）。 */
+    private static int shortageReason(ScenePlayer player, int config) {
+        boolean newer = player.bags().toState().getItemsList().stream().anyMatch(item -> item.getConfigId() == config
+                && (!item.getUnknownFields().asMap().isEmpty() || BagType.ofCode(item.getBagType()) == null));
+        if (newer) return VERSION_SKEW;
+        return player.battleReservations().totalReserved(config) > 0L ? HELD_FOR_BATTLE : 0;
+    }
+
+    /** 角色本人消费可叠加消耗品（支持绑定仅自用券与可交易堆，用于易容卡、灵宠幻化符、技能特效卷等自用解锁）；押在战斗里的不算。 */
     public PreparedTransfer prepareSelfConsume(ScenePlayer player, Map<Integer, Long> counts) {
         if (!writable(player)) return failedTransfer(player, REFUSED);
         var snapshot = player.bags().toState();
@@ -202,18 +301,14 @@ public final class BagService {
         var removed = new java.util.ArrayList<Bag.Drawn>();
         for (var entry : counts.entrySet()) {
             var spec = tables.item(entry.getKey());
-            if (spec == null || !spec.stackable() || entry.getValue() <= 0 || bag.total(entry.getKey()) < entry.getValue()
+            if (spec == null || !spec.stackable() || entry.getValue() <= 0
+                    || bag.plainQuantity(entry.getKey()) - player.battleReservations().totalReserved(entry.getKey()) < entry.getValue()
                     || bag.items().stream().anyMatch(item -> item.configId() == entry.getKey() && item.equipment() != null)) {
-                return failedTransfer(player, com.game.table.AssetErrorTip.asset_error.kAssetInvalidBundle_VALUE);
+                return failedTransfer(player, INVALID_BUNDLE);
             }
         }
-        for (var entry : new TreeMap<>(counts).entrySet()) removed.addAll(bag.drainClamped(entry.getKey(), entry.getValue()));
+        for (var entry : new TreeMap<>(counts).entrySet()) removed.addAll(bag.drainPlainExact(entry.getKey(), entry.getValue()));
         return new PreparedTransfer(player, candidate, java.util.List.of(), removed, java.util.List.of(), 0);
-    }
-
-    public PreparedTransfer prepareCredit(ScenePlayer player, Map<Integer, Long> counts,
-                                           java.util.List<com.game.player.store.state.BagItemState> instances) {
-        return prepareCredit(player, counts, instances, null);
     }
 
     /** 规划资产通道入包；交易退回本人托管资产（{@code !reason.countsAsGain()}）不受全服与单人获取封禁约束。 */
@@ -265,7 +360,7 @@ public final class BagService {
         }
         // 不把未来版本实例当普通数量扣减；无关opaque实例仍由原候选逐字保留。
         for(var item:snapshot.getItemsList())if(consumed.containsKey(item.getConfigId())
-                &&(item.hasEquipment()||!item.getUnknownFields().asMap().isEmpty()||item.getItemUuid()==0||item.getItemUuid()==-1L||item.getStackSize()==0))
+                &&(item.hasEquipment()||item.hasSealedSkillBook()||!item.getUnknownFields().asMap().isEmpty()||item.getItemUuid()==0||item.getItemUuid()==-1L||item.getStackSize()==0))
             return failedTransfer(player,Bag.INVALID_PARAM);
         var candidate=com.game.scene.player.PlayerBags.restore(snapshot);candidate.normalize(tables);
         var inventory=candidate.bag(BagType.INVENTORY);
@@ -340,12 +435,28 @@ public final class BagService {
     }
 
     /**
-     * 批量入包（基线 BagService::AddItems(map)）：闸 → 容器整批原子写入 → 每个配置一条入包流水 + 异常检测，每个被淘汰的实例一条销毁流水。
+     * 入包流水。不可叠加物一件一条：{@code item_uuid} 是回收与追溯的键，只记第一件的话其余几件无从点名，批量回收也动不了它们；
+     * 可叠加物的实例号会随并堆变，记一条总量（同基线 bag_service.cpp LogItemsCreated）。
+     */
+    private void recordGained(ScenePlayer player, Bag.Written written, AssetAudit.Reason reason, long correlationId, String extra) {
+        var spec = tables.item(written.configId());
+        if (spec != null && !spec.stackable() && written.guids().size() == written.count()) {
+            for (long guid : written.guids()) {
+                audit.itemGained(player.playerId(), guid, written.configId(), 1, reason, correlationId, extra);
+            }
+            return;
+        }
+        audit.itemGained(player.playerId(), written.guids().getFirst(), written.configId(), written.count(), reason,
+                correlationId, extra);
+    }
+
+    /**
+     * 批量入包（基线 BagService::AddItems(map)）：闸 → 容器整批原子写入 → 入包流水（{@link #recordGained}）+ 异常检测，每个被淘汰的实例一条销毁流水。
      *
      * @param counts        配置号 → 数量
      * @param correlationId 流水关联号（0 = 无）
      * @param extra         流水附加信息 JSON（空 = 无）
-     * @return 0 成功；1005 被封禁 / 冻结；其余见 {@link Bag#add}（批量满包是 6006）
+     * @return 0 成功；1005 被封禁 / 冻结；其余见 {@link Bag#add}（批量满包是 {@link Bag#NO_SPACE}）
      */
     public Bag.AddResult addItems(ScenePlayer player, BagType type, Map<Integer, Long> counts, AssetAudit.Reason reason,
                                   long correlationId, String extra) {
@@ -375,8 +486,7 @@ public final class BagService {
                     AssetAudit.Reason.ITEM_DESTROY, 0, "");
         }
         for (Bag.Written written : result.written()) {
-            audit.itemGained(player.playerId(), written.guids().get(0), written.configId(), written.count(), reason,
-                    correlationId, extra);
+            recordGained(player, written, reason, correlationId, extra);
             if (countsAsGain) {
                 anomalies.itemGained(player, written.configId(), written.count());
             }
@@ -522,7 +632,10 @@ public final class BagService {
     public record ExpandWarehouseOutcome(int tip, boolean replayed, int newCapacity, long spentDiamond, boolean changed) {
     }
 
-    /** 600 仓库永久扩容（+20 格，最高 300 格，60 真实灵石，绝不扣绑石，带 client_request_id 幂等）。 */
+    /**
+     * 600 仓库永久扩容（+20 格，最高 300 格，60 真实灵石，绝不扣绑石，带 client_request_id 幂等）。冻结或战斗中回 6017，重放不受这道闸影响。
+     * {@code newCapacity} 为 0 = 没走到报价这一步（请求非法、忙）；其余结局都带当前或扩容后的格数。
+     */
     public ExpandWarehouseOutcome expandWarehouseCapacity(ScenePlayer player,
                                                           com.game.scene.currency.CurrencyService currency,
                                                           com.game.proto.ExpandBagCapacityRequest request) {
@@ -545,12 +658,12 @@ public final class BagService {
             return new ExpandWarehouseOutcome(0, true, check.record().getBagExpandNewCapacity(),
                     check.record().getBagExpandSpentDiamond(), false);
         }
-        if (!writable(player) || currency == null) {
-            return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
-        }
-        if (player.inBattle()) {
-            battleGateRejected();
-            return new ExpandWarehouseOutcome(REFUSED, false, 0, 0L, false);
+        if (!writable(player) || player.inBattle()) {
+            if (player.inBattle()) {
+                battleGateRejected();
+            }
+            return new ExpandWarehouseOutcome(com.game.table.BagErrorTip.bag_error.kBagTemporaryRetrieveBusy_VALUE,
+                    false, 0, 0L, false);
         }
         Bag warehouse = player.bags().bag(BagType.WAREHOUSE);
         int curCap = Math.max(WAREHOUSE_DEFAULT_CAPACITY, warehouse.capacity());

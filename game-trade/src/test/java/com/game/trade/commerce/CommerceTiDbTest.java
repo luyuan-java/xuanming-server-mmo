@@ -3,10 +3,12 @@ package com.game.trade.commerce;
 import com.game.common.sql.testing.AuthoritySqlFixture;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
 
+import static com.game.trade.commerce.TradeH2.ops;
 import static org.assertj.core.api.Assertions.*;
 
 import com.alibaba.druid.pool.DruidDataSource;
 import com.game.common.deadline.Deadline;
+import com.game.common.workshard.WorkShard;
 import com.game.discovery.sql.StrongTiDbConnectionPolicy;
 import com.game.proto.trade.*;
 import com.game.trade.store.TradeTables;
@@ -37,7 +39,7 @@ class CommerceTiDbTest {
             throw new IllegalArgumentException("仅允许本机game.it.tidb.port指定端口TiDB随机库");
         fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(url,
                 System.getProperty("game.it.mysql.user","root"),System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),
-                "trade_commerce",false,List.of(1)),(c,principal)->{
+                "trade_commerce",false),(c,principal)->{
             TradeTables.registry().initializeFresh(c,principal);
             try(var statement=c.createStatement()){
             statement.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,owner_revision BIGINT UNSIGNED NOT NULL,trade_listing_id BIGINT UNSIGNED NOT NULL,account VARCHAR(64) NOT NULL,zone_id INT UNSIGNED NOT NULL DEFAULT 1)");
@@ -48,7 +50,7 @@ class CommerceTiDbTest {
         pool=new DruidDataSource();pool.setUrl(fixture.jdbcUrl("?connectTimeout=3000&socketTimeout=30000"));
         pool.setUsername(fixture.normalUser());pool.setPassword(fixture.normalPassword());pool.setMaxActive(12);pool.setMaxWait(3000);
         AuthorityDataSourcePolicy.protectDruid(pool,fixture.writerBoot(),true);
-        TradeTables.sync(pool,java.time.Duration.ofSeconds(30));
+        TradeTables.sync(pool);
         fixtureStore=new CommerceStore(fixture.schemaDataSource());
         AtomicLong ids = new AtomicLong(1000);
         var policy = new CommerceRules.Policy(Set.of(10), Set.of(), Set.of(1), false,
@@ -100,7 +102,7 @@ class CommerceTiDbTest {
                 assertThat(call.get(15, TimeUnit.SECONDS)).isEqualTo(originalId);
         }
         e.advance(e.store.get(originalId), budget());
-        var debit = e.store.ops("player_id=21 AND stream=3").getFirst();
+        var debit = ops(e.store, "player_id=21 AND stream=3").getFirst();
         assertThat(debit.getDeadlineMs()).isEqualTo(lot.getExpiresMs());
         complete(2);
         e.advance(e.store.get(originalId), budget());
@@ -128,7 +130,7 @@ class CommerceTiDbTest {
                 denied -> assertThat(denied.tip())
                               .isEqualTo(com.game.table.TradeErrorTip.trade_error.kTradeAuctionEnded_VALUE));
         assertThat(e.store.list("kind=?", CommerceRules.BID_KIND)).hasSize(1);
-        assertThat(e.store.ops("player_id=21 AND stream=3")).singleElement().satisfies(current -> {
+        assertThat(ops(e.store, "player_id=21 AND stream=3")).singleElement().satisfies(current -> {
             assertThat(current.getOpId()).isEqualTo(debit.getOpId());
             assertThat(current.getStreamEpoch()).isEqualTo(debit.getStreamEpoch());
             assertThat(current.getSeq()).isEqualTo(debit.getSeq());
@@ -149,16 +151,16 @@ class CommerceTiDbTest {
         long now = System.currentTimeMillis();
         assertThat(e.store.defer(row, now + 60000, budget())).isTrue();
         assertThat(e.store.get(row.getCommerceId()).getVersion()).isEqualTo(row.getVersion());
-        assertThat(e.store.due(now, 100)).extracting(com.game.trade.store.pb.TradeCommerceRow::getCommerceId)
+        assertThat(e.store.due(now, 100, WorkShard.allShardsColumnFilter("work_shard"))).extracting(com.game.trade.store.pb.TradeCommerceRow::getCommerceId)
             .doesNotContain(row.getCommerceId());
         e.advance(e.store.get(row.getCommerceId()), budget());
         assertThat(e.store.defer(row, now + 60000, budget())).isFalse();
         assertThat(e.store.quarantine(row, budget())).isFalse();
         var current = e.store.get(row.getCommerceId());
-        var originalOps = e.store.ops("ref_id=? ORDER BY op_id", row.getCommerceId());
+        var originalOps = ops(e.store, "ref_id=? ORDER BY op_id", row.getCommerceId());
         e.advance(row, budget());
         assertThat(e.store.get(row.getCommerceId())).isEqualTo(current);
-        assertThat(e.store.ops("ref_id=? ORDER BY op_id", row.getCommerceId())).isEqualTo(originalOps);
+        assertThat(ops(e.store, "ref_id=? ORDER BY op_id", row.getCommerceId())).isEqualTo(originalOps);
         var badBytes = com.google.protobuf.ByteString.copyFrom(new byte[] {(byte) 255});
         fixtureStore.transaction(budget(), c -> {
             e.store.save(c, current.toBuilder().setWorkflowProto(badBytes));
@@ -168,9 +170,9 @@ class CommerceTiDbTest {
         var quarantined = e.store.get(row.getCommerceId());
         assertThat(quarantined.getStatus()).isEqualTo(CommerceRules.MANUAL);
         assertThat(quarantined.getWorkflowProto()).isEqualTo(badBytes);
-        assertThat(e.store.due(System.currentTimeMillis(), 100))
+        assertThat(e.store.due(System.currentTimeMillis(), 100, WorkShard.allShardsColumnFilter("work_shard")))
             .extracting(com.game.trade.store.pb.TradeCommerceRow::getCommerceId).doesNotContain(row.getCommerceId());
-        assertThat(e.store.ops("ref_id=?", row.getCommerceId())).singleElement()
+        assertThat(ops(e.store, "ref_id=?", row.getCommerceId())).singleElement()
             .satisfies(op -> assertThat(op.getBusinessConsumed()).isFalse());
     }
 
@@ -187,7 +189,7 @@ class CommerceTiDbTest {
         });
         e.advance(e.store.get(row.getCommerceId()), budget());
         assertThat(e.store.get(row.getCommerceId()).getStatus()).isEqualTo(CommerceRules.CANCELLED);
-        assertThat(e.store.ops("stream=4")).isEmpty();
+        assertThat(ops(e.store, "stream=4")).isEmpty();
 
         var w = TradeCommerceWorkflow.newBuilder().setStage("escrow")
                     .setSellerAssets(TradeAssetSelection.newBuilder().addItemUuids(77));
@@ -201,14 +203,16 @@ class CommerceTiDbTest {
                 instanceRow.getCommerceId());
             return null;
         });
+        // 直接改库没人唤醒合同，它还排在半分钟之后
+        e.store.wake(instanceRow.getCommerceId(), System.currentTimeMillis(), budget());
         try (var runtime = new CommerceRuntime(e,
                  org.mockito.Mockito.mock(com.game.discovery.asset.ReliableAssetDelivery.class),
                  org.mockito.Mockito.mock(com.game.player.store.asset.PersistedAssetLedgerReader.class))) {
             runtime.tick(budget());
         }
         assertThat(e.store.get(instanceRow.getCommerceId()).getStatus()).isEqualTo(CommerceRules.MANUAL);
-        assertThat(e.store.ops("stream=4")).isEmpty();
-        assertThat(e.store.ops("ref_id=?", instanceRow.getCommerceId())).singleElement()
+        assertThat(ops(e.store, "stream=4")).isEmpty();
+        assertThat(ops(e.store, "ref_id=?", instanceRow.getCommerceId())).singleElement()
             .satisfies(op -> assertThat(op.getBusinessConsumed()).isFalse());
     }
     @Test
@@ -256,11 +260,11 @@ class CommerceTiDbTest {
         complete(2);
         restarted.advance(restarted.store.get(row.getCommerceId()), budget());
         assertThat(restarted.store.get(row.getCommerceId()).getStatus()).isEqualTo(4);
-        assertThat(restarted.store.ops("stream=4")).hasSize(2);
+        assertThat(ops(restarted.store, "stream=4")).hasSize(2);
         complete(2);
         restarted.advance(restarted.store.get(row.getCommerceId()), budget());
         assertThat(restarted.store.get(row.getCommerceId()).getStatus()).isEqualTo(11);
-        assertThat(restarted.store.ops("stream=4")).hasSize(2);
+        assertThat(ops(restarted.store, "stream=4")).hasSize(2);
     }
     @Test
     void partial只进人工_不继续交付或全量补偿() throws Exception {
@@ -277,7 +281,7 @@ class CommerceTiDbTest {
         complete(5);
         e.advance(e.store.get(row.getCommerceId()), budget());
         assertThat(e.store.get(row.getCommerceId()).getStatus()).isEqualTo(10);
-        assertThat(e.store.ops("stream=4")).isEmpty();
+        assertThat(ops(e.store, "stream=4")).isEmpty();
     }
 
     @Test
@@ -303,17 +307,17 @@ class CommerceTiDbTest {
         assertThat(e.store.get(row.getCommerceId()).getBuyerPlayerId()).isZero();
         assertThat(before.getBuyerIdentity().getAccount()).isEqualTo("fixture-account-22");
         assertThat(before.getBuyerIdentity().getOwnerRevision()).isEqualTo(1);
-        var refusedDebit = e.store.ops("player_id=22 AND stream=3").getFirst();
+        var refusedDebit = ops(e.store, "player_id=22 AND stream=3").getFirst();
         assertThatThrownBy(() -> e.mutate(22, row.getCommerceId(), "buy", budget(), "buy-retry-001"))
             .isInstanceOfSatisfying(
                 CommerceRules.Refusal.class, denied -> assertThat(denied.tip()).isEqualTo(CommerceRules.CONFLICT));
         e.advance(e.store.get(row.getCommerceId()), budget());
         assertThat(CommerceEngine.workflow(e.store.get(row.getCommerceId())).build()).isEqualTo(before);
-        assertThat(e.store.ops("player_id=22 AND stream=3")).hasSize(1);
+        assertThat(ops(e.store, "player_id=22 AND stream=3")).hasSize(1);
         e.mutate(22, row.getCommerceId(), "buy", budget(), "buy-retry-002");
         e.advance(e.store.get(row.getCommerceId()), budget());
-        assertThat(e.store.ops("player_id=22 AND stream=3")).hasSize(2);
-        assertThat(e.store.ops("op_id=?", refusedDebit.getOpId())).containsExactly(refusedDebit);
+        assertThat(ops(e.store, "player_id=22 AND stream=3")).hasSize(2);
+        assertThat(ops(e.store, "op_id=?", refusedDebit.getOpId())).containsExactly(refusedDebit);
     }
 
     long openMarket(long player, int side, long price, int quantity) throws Exception {
@@ -353,7 +357,7 @@ class CommerceTiDbTest {
         var current = e.forActor(session.toBuilder().setOwnerRevision(3).build()).consignment(11,input,budget());
         assertThat(current.getCommerceId()).isNotEqualTo(original.getCommerceId());
         assertThat(CommerceEngine.workflow(current).getSellerIdentity().getOwnerRevision()).isEqualTo(3);
-        assertThat(e.store.list("1=1")).hasSize(2); assertThat(e.store.ops("1=1")).isEmpty();
+        assertThat(e.store.list("1=1")).hasSize(2); assertThat(ops(e.store, "1=1")).isEmpty();
     }
 
     @Test
@@ -401,7 +405,7 @@ class CommerceTiDbTest {
                 var workflow=CommerceEngine.workflow(original);assertThat(workflow.getStage()).isEqualTo("official_refund");
                 assertThat(workflow.getBuyerIdentity().getAccount()).isEqualTo(originalAccount);
                 assertThat(workflow.getBuyerIdentity().getOwnerRevision()).isEqualTo(1);
-                assertThat(workflow.getLegsCount()).isZero();assertThat(e.store.ops("ref_id=?",original.getCommerceId())).isEmpty();
+                assertThat(workflow.getLegsCount()).isZero();assertThat(ops(e.store, "ref_id=?",original.getCommerceId())).isEmpty();
                 // 另一副本只重放原合同与退款回执，不用当前账号重建新意图。
                 new OfficialMallClient(properties,e,json).tick(budget());
                 assertThat(receipts).hasSize(2).allMatch(value -> value.path("state").asText().equals("REFUND_PENDING")
@@ -421,7 +425,7 @@ class CommerceTiDbTest {
                 .setBundle(com.game.proto.AssetBundle.newBuilder().addItems(com.game.proto.ItemGrant.newBuilder().setConfigId(10).setCount(1))));
         var row=com.game.trade.store.pb.TradeCommerceRow.newBuilder().setCommerceId(listingId).setRequestKey("rmb-original-owner-fixture")
             .setRequestDigest(com.google.protobuf.ByteString.copyFromUtf8("fixture-digest")).setKind(6).setSellerPlayerId(11)
-            .setStatus(2).setVersion(1).setWorkflowProto(workflow.build().toByteString()).build();
+            .setStatus(CommerceRules.WAITING).setVersion(1).setWorkflowProto(workflow.build().toByteString()).build();
         // 只注入已完成的SQL原扣款，真实seq/epoch由原enqueue产生；不冒充Scene扣款验收。
         e.store.ensureSeqs(budget(), 11);
         fixtureStore.transaction(budget(), c -> {
@@ -433,7 +437,7 @@ class CommerceTiDbTest {
             CommerceStore.insert(c,"trade_commerce",row);
             CommerceStore.execute(c,"UPDATE player SET account='new-buyer-owner',owner_revision=2 WHERE player_id=22");return null;
         });
-        var originalDebit=e.store.ops("op_id=?",originalDebitId).getFirst();
+        var originalDebit=ops(e.store, "op_id=?",originalDebitId).getFirst();
         assertThat(originalDebit.getStatus()).isEqualTo(2);assertThat(originalDebit.getDurable()).isTrue();
         assertThat(originalDebit.getSeq()).isNotZero();assertThat(originalDebit.getStreamEpoch()).isNotZero();
         var intent=json.createObjectNode().put("orderId",UUID.randomUUID().toString()).put("buyerPlayerId","22")
@@ -460,17 +464,17 @@ class CommerceTiDbTest {
             service.poll(budget());var bound=e.store.get(listingId);
             assertThat(CommerceEngine.workflow(bound).getStage()).isEqualTo("rmb_refund");
             assertThat(CommerceEngine.workflow(bound).getRmb().getBuyerOwnerRevision()).isEqualTo(1);
-            assertThat(e.store.ops("ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
-            assertThat(e.store.ops("op_id=?",originalDebitId)).containsExactly(originalDebit);
+            assertThat(ops(e.store, "ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
+            assertThat(ops(e.store, "op_id=?",originalDebitId)).containsExactly(originalDebit);
             service.advance(bound,budget());assertThat(receipts).hasSize(1);
             assertThat(receipts.getFirst().path("state").asText()).isEqualTo("REFUND_PENDING");
-            assertThat(e.store.ops("ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
-            assertThat(e.store.ops("op_id=?",originalDebitId)).containsExactly(originalDebit);
+            assertThat(ops(e.store, "ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
+            assertThat(ops(e.store, "op_id=?",originalDebitId)).containsExactly(originalDebit);
             // 维护注入错误归属，原返还不能发给新主；保留rmb_return等待人工/恢复。
             fixtureStore.transaction(budget(), c -> {CommerceStore.execute(c,"UPDATE player SET account='new-seller-owner',owner_revision=2 WHERE player_id=11");return null;});
             assertThatThrownBy(() -> service.advance(e.store.get(listingId),budget())).isInstanceOf(CommerceEngine.OwnerChangedContract.class);
-            assertThat(e.store.ops("ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
-            assertThat(e.store.ops("op_id=?",originalDebitId)).containsExactly(originalDebit);
+            assertThat(ops(e.store, "ref_id=? AND op_id<>?",listingId,originalDebitId)).isEmpty();
+            assertThat(ops(e.store, "op_id=?",originalDebitId)).containsExactly(originalDebit);
             assertThat(CommerceEngine.workflow(e.store.get(listingId)).getStage()).isEqualTo("rmb_return");
             // 坏终局没有原操作ID时必须隔离原件，不能悄悄生成另一笔扣款。
             var malformedWorkflow=workflow.build().toBuilder().setStage("rmb_refund");
@@ -478,11 +482,11 @@ class CommerceTiDbTest {
             var malformed=row.toBuilder().setCommerceId(7002).setRequestKey("rmb-missing-original-op-fixture")
                 .setWorkflowProto(malformedWorkflow.build().toByteString()).build();
             fixtureStore.transaction(budget(),c->{CommerceStore.insert(c,"trade_commerce",malformed);return null;});
-            var beforeMalformedOps=e.store.ops("1=1 ORDER BY op_id");
+            var beforeMalformedOps=ops(e.store, "1=1 ORDER BY op_id");
             assertThatThrownBy(()->e.advance(malformed,budget())).isInstanceOf(CommerceEngine.CorruptContract.class)
                 .hasMessageContaining("原操作ID");
             assertThat(e.store.get(malformed.getCommerceId())).isEqualTo(malformed);
-            assertThat(e.store.ops("1=1 ORDER BY op_id")).isEqualTo(beforeMalformedOps);
+            assertThat(ops(e.store, "1=1 ORDER BY op_id")).isEqualTo(beforeMalformedOps);
         } finally {server.stop(0);}
     }
 
@@ -497,7 +501,7 @@ class CommerceTiDbTest {
         var child = e.store.list("parent_id=?", buy).getFirst();
         assertThat(child.getUpdatedMs()).isEqualTo(scheduleNow);
         assertThat(child.getCreatedMs()).isGreaterThan(scheduleNow);
-        assertThat(e.store.due(scheduleNow, 100))
+        assertThat(e.store.due(scheduleNow, 100, WorkShard.allShardsColumnFilter("work_shard")))
             .extracting(com.game.trade.store.pb.TradeCommerceRow::getCommerceId).contains(child.getCommerceId());
     }
 
@@ -544,5 +548,37 @@ class CommerceTiDbTest {
         for (var row : children) e.advance(e.store.get(row.getCommerceId()), budget());
         e.advance(e.store.get(second), budget());
         assertThat(e.store.get(second).getStatus()).isEqualTo(7);
+    }
+    /** 信用档案的互斥只有卖家角色行这一把锁；H2 夹具上事务全串行，证明不了它。 */
+    @Test
+    void 同一卖家并发登记8笔违约与8笔好评_一笔不丢_重放不重复() throws Exception {
+        long now = System.currentTimeMillis();
+        var seller = new SellerCreditService.Seller(11, "fixture-account-11", 1);
+        var ruling = new SellerCreditService.Ruling(now, "alice", "fraud", "bob", "900");
+        var credits = new SellerCreditService(e.store, new SellerCreditService.SqlRoleOwnershipLookup(pool),
+            SellerCreditService.Policy.defaults(), () -> now, () -> { });
+        try (var workers = Executors.newFixedThreadPool(8)) {
+            var calls = new ArrayList<Future<?>>();
+            for (int n = 0; n < 8; n++) {
+                long contract = 1 + n, buyer = 21 + n;
+                calls.add(workers.submit(() -> credits.recordViolation(contract, seller, ruling, true, budget())));
+                calls.add(workers.submit(() -> credits.submitReview(praise(seller, buyer, now), now, budget())));
+            }
+            for (var call : calls)
+                call.get(30, TimeUnit.SECONDS);
+        }
+        assertThat(credits.getProfile(11).getViolationCount()).isEqualTo(8);
+        assertThat(credits.getProfile(11).getPositiveReviews()).isEqualTo(8);
+
+        assertThat(credits.recordViolation(1, seller,
+            new SellerCreditService.Ruling(now + 1, "alice", "fraud", "bob", "900"), true, budget()).replayed().atMs()).isEqualTo(now);
+        assertThat(credits.submitReview(praise(seller, 21, now), now, budget()).replayed()).isTrue();
+        assertThat(credits.getProfile(11).getViolationCount()).isEqualTo(8);
+        assertThat(credits.getProfile(11).getPositiveReviews()).isEqualTo(8);
+    }
+    private static SellerCreditService.ReviewRequest praise(SellerCreditService.Seller seller, long buyer, long now) {
+        return new SellerCreditService.ReviewRequest(
+            new SellerCreditService.CompletedTradeFact("commerce:" + buyer, seller, buyer, "fixture-account-" + buyer, 50_000, now),
+            "192.0.2." + buyer, "dev-" + buyer, SellerCreditService.Rating.POSITIVE, "");
     }
 }

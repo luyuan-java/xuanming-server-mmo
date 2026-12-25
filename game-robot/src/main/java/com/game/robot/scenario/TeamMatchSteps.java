@@ -56,12 +56,10 @@ final class TeamMatchSteps implements AutoCloseable {
 
     static final String SERVICE = "ClientPlayerTeam";
     static final String REF = "match-spec §15.5「team 升级」、§7.3；team-spec §5";
-    /** 整队开战用的副本：Dungeon 1（game-match 缺省的组队人数表只有 {@code {1: 5}}，同基线的 battle_config_id）。 */
+    /** 整队开战用的副本：Dungeon 1（玩法表里开放，同基线的 battle_config_id）。 */
     static final int BATTLE_CONFIG_ID = 1;
-    /** 没配组队人数的副本：211 回 4027。 */
+    /** 玩法表里没有组队入口的副本：211 回 4027。 */
     static final int BATTLE_CONFIG_NOT_OPEN = 2;
-    /** B 排 1V1 用的队列（不带副本）。 */
-    static final int PVP_CONFIG = 0;
 
     static final int TIP_NOT_LEADER = TeamErrorTip.team_error.kTeamNotLeader_VALUE;
     static final int TIP_MEMBER_IN_BATTLE = TeamErrorTip.team_error.kTeamMemberInBattle_VALUE;
@@ -157,7 +155,7 @@ final class TeamMatchSteps implements AutoCloseable {
         report.check(tipOf(notOpen) == TIP_DUNGEON_NOT_OPEN && idleViewOf(notOpen, tid),
                 "A 发 211(" + BATTLE_CONFIG_NOT_OPEN + ")（没配组队人数的副本）→ 4027，带视图且 match_state = IDLE", TeamScenario.describe(notOpen), REF);
 
-        JoinQueueResponse queued = joinOriginal(b, newJoin(b, MatchMode.MATCH_MODE_1V1, PVP_CONFIG, plan));
+        JoinQueueResponse queued = joinOriginal(b, newJoin(b, MatchMode.MATCH_MODE_1V1, BattleSmokeScenario.QUEUE_CONFIG, plan));
         String ticketProblem = BattleSmokeChecks.joinAcceptedProblem(queued);
         must(ticketProblem == null, "B 排 1V1 受理（持有一张排队票）", ticketProblem == null ? BattleSmokeChecks.describe(queued) : ticketProblem);
         RobotException failure = null;
@@ -242,7 +240,7 @@ final class TeamMatchSteps implements AutoCloseable {
         JoinAttempts solo = joinRetrying(b, newJoin(b, MatchMode.MATCH_MODE_PVE_SOLO, BATTLE_CONFIG_ID, profiles.prepare(b)));
         must(solo.accepted(), "S8 B 单人 PVE 排队受理（上一场结算落地前的 16000 按过渡态重试）", solo.describe());
         Started bSolo = MatchSupport.awaitBattle(b.name(), b.connection(), solo.mark(), 0, battleIds, tempo.battleStartTimeout());
-        // 开战即直连：下面的拒绝断言在过渡态下会重试十几秒，远超一回合 6 s；晚连的话超时结算的回合全被丢弃，单人 PVE 甚至可能先打完。
+        // 开战即直连：下面的拒绝断言在过渡态下会重试十几秒；晚连的话超时结算的回合全被丢弃，单人 PVE 甚至可能先打完。
         // 不开自动：B 一直持有战斗锁（scene 备战时就落了锁，先于建房）
         Direct bDirect = connect(b.name(), bSolo.assigned());
         TeamResponse rejected = startUntilMemberInBattle(a, tid, b.id());

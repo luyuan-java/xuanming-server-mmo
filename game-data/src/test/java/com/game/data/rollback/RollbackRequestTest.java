@@ -17,7 +17,7 @@ class RollbackRequestTest {
     private static RollbackRequest.Body body(String scope, List<String> players, List<Long> zones, Boolean all,
                                              String snapshot, Long target, List<String> sections, String ifOnline) {
         return new RollbackRequest.Body(scope, players, zones, all, snapshot, target, sections, ifOnline, null, null,
-                "客诉", null);
+                "客诉", null, null);
     }
 
     private static void bad(RollbackRequest.Body body, String fragment) {
@@ -55,7 +55,7 @@ class RollbackRequestTest {
         bad(body("players", List.of("1"), null, null, "9", null, null, "maybe"), "ifOnline");
         bad(body("players", java.util.stream.LongStream.rangeClosed(1, 101).mapToObj(Long::toString).toList(), null, null,
                 null, NOW - 600_000L, null, null), "1–100");
-        bad(new RollbackRequest.Body("players", List.of("1"), null, null, "9", null, null, null, null, null, " ", null),
+        bad(new RollbackRequest.Body("players", List.of("1"), null, null, "9", null, null, null, null, null, " ", null, null),
                 "reason");
     }
 

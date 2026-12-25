@@ -136,14 +136,6 @@ public final class PaymentRecords {
                     createdMs, updatedMs, factRevision, factObservedMs, mallRevision, 0, channelToken, channelOrderId,
                     storeAmountMinor, storeCurrency, FINALIZE_NONE, 0L, productId);
         }
-
-        public TxnRecord withRefundId(String newRefundId) {
-            return new TxnRecord(channel, txnHi, txnLo, transactionId, orderHi, orderLo, outTradeNo, playerId,
-                    paidAmountMinor, paidCurrency, paidMs, mallState, mallRefundReason, mallAttempts, nextAttemptMs,
-                    mallLastError, refundState, outRefundNo, newRefundId, refundMs, refundAttempts, refundNextMs,
-                    refundLastError, createdMs, updatedMs, factRevision, factObservedMs, mallRevision, mallDue,
-                    channelToken, channelOrderId, storeAmountMinor, storeCurrency, finalizeState, finalizeNextMs, productId);
-        }
     }
 
     /** 幂等插入结论。 */

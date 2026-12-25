@@ -2,6 +2,7 @@ package com.game.payment.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.game.common.deadline.Deadline;
 import com.game.payment.channel.ChannelTypes.AckKind;
 import com.game.payment.channel.ChannelTypes.AckResponse;
 import com.game.payment.channel.ChannelTypes.ChannelException;
@@ -30,7 +31,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -95,7 +95,7 @@ public final class AlipayChannel implements PaymentChannel {
     @Override public boolean needsProduct() { return false; }
 
     @Override
-    public Prepared prepare(Order order, Ref cached) throws ChannelException {
+    public Prepared prepare(Order order, Ref cached, Deadline deadline) throws ChannelException {
         if (!supports(order.currency())) {
             throw new ChannelException(ChannelException.Kind.OTHER, "alipay only takes CNY");
         }
@@ -113,8 +113,8 @@ public final class AlipayChannel implements PaymentChannel {
     }
 
     @Override
-    public QueryResult query(QueryRequest req) throws ChannelException {
-        JsonNode ans = callGateway("alipay.trade.query", Map.of("out_trade_no", req.outTradeNo()));
+    public QueryResult query(QueryRequest req, Deadline deadline) throws ChannelException {
+        JsonNode ans = callGateway("alipay.trade.query", Map.of("out_trade_no", req.outTradeNo()), deadline);
         String code = ans.path("code").asText("");
         String subCode = ans.path("sub_code").asText("");
         if ("40004".equals(code) && "ACQ.TRADE_NOT_EXIST".equals(subCode)) {
@@ -146,8 +146,8 @@ public final class AlipayChannel implements PaymentChannel {
     }
 
     @Override
-    public void close(String outTradeNo) throws ChannelException {
-        JsonNode ans = callGateway("alipay.trade.close", Map.of("out_trade_no", outTradeNo));
+    public void close(String outTradeNo, Deadline deadline) throws ChannelException {
+        JsonNode ans = callGateway("alipay.trade.close", Map.of("out_trade_no", outTradeNo), deadline);
         String code = ans.path("code").asText("");
         String subCode = ans.path("sub_code").asText("");
         if ("10000".equals(code)
@@ -158,12 +158,12 @@ public final class AlipayChannel implements PaymentChannel {
     }
 
     @Override
-    public RefundResult refund(RefundRequest req) throws ChannelException {
+    public RefundResult refund(RefundRequest req, Deadline deadline) throws ChannelException {
         Map<String, Object> qBiz = new LinkedHashMap<>();
         qBiz.put("out_trade_no", req.outTradeNo());
         qBiz.put("out_request_no", req.outRefundNo());
         qBiz.put("query_options", List.of("gmt_refund_pay"));
-        JsonNode q = callGateway("alipay.trade.fastpay.refund.query", qBiz);
+        JsonNode q = callGateway("alipay.trade.fastpay.refund.query", qBiz, deadline);
         String qCode = q.path("code").asText("");
         if (!"10000".equals(qCode)) {
             throw new ChannelException(name(), "refund_query", 200, qCode + "/" + q.path("sub_code").asText(""));
@@ -189,7 +189,7 @@ public final class AlipayChannel implements PaymentChannel {
         rBiz.put("refund_amount", ChannelCrypto.formatYuan(req.amountMinor()));
         rBiz.put("out_request_no", req.outRefundNo());
         rBiz.put("refund_reason", req.reason() == null ? "" : req.reason());
-        JsonNode ans = callGateway("alipay.trade.refund", rBiz);
+        JsonNode ans = callGateway("alipay.trade.refund", rBiz, deadline);
         String code = ans.path("code").asText("");
         String subCode = ans.path("sub_code").asText("");
         if ("10000".equals(code) && "Y".equals(ans.path("fund_change").asText(""))) {
@@ -264,16 +264,15 @@ public final class AlipayChannel implements PaymentChannel {
 
     // ---- 网关调用与原始应答节点验签 ----
 
-    private JsonNode callGateway(String method, Object biz) throws ChannelException {
+    private JsonNode callGateway(String method, Object biz, Deadline deadline) throws ChannelException {
         Map<String, String> params = commonParams(method, writeJson(biz));
         signParams(params);
         String body = encodeParams(params);
         HttpRequest req = HttpRequest.newBuilder(URI.create(gateway))
-                .timeout(Duration.ofSeconds(6))
                 .header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                 .build();
-        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req);
+        ChannelCrypto.HttpResult res = ChannelCrypto.send(http, req, deadline);
         if (res.status() != 200) {
             throw new ChannelException(name(), method, res.status(), "");
         }

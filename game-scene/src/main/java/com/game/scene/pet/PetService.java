@@ -29,7 +29,7 @@ import com.game.proto.SwitchPetEntryPresetResponse;
 import com.game.proto.PetListInfo;
 import com.game.scene.attribute.AttributeRules;
 import com.game.scene.attribute.AttributeRules.AllocError;
-import com.game.scene.attribute.AttributeRules.PoolRule;
+import com.game.scene.attribute.AttributeRules.PoolState;
 import com.game.scene.attribute.AttributeRules.Validation;
 import com.game.scene.audit.AssetAudit;
 import com.game.scene.currency.CurrencyService;
@@ -41,6 +41,7 @@ import com.game.scene.pet.PetRules.Derived;
 import com.game.scene.pet.PetRules.DimensionInput;
 import com.game.scene.player.ItemGuids;
 import com.game.scene.player.NameRules;
+import com.game.scene.player.PlayerLevels;
 import com.game.scene.player.PlayerPets;
 import com.game.scene.player.PlayerPets.Pet;
 import com.game.scene.player.Wallet;
@@ -72,6 +73,9 @@ public final class PetService {
 
     /** 资产通道接收完整宝宝时沿用同一携带量规则。 */
     public long transferCapacity() { return tables.maxPets(); }
+
+    /** 本节点的宝宝表里有这个种类。表行只增不删，查不到只可能是更新版本或还没热更过来的行。 */
+    public boolean isKnownSpecies(int petTableId) { return tables.pet(petTableId) != null; }
 
     /** true = 该宝宝种类允许单宠交易/寄售/托管转移（transfer_policy == 0）。 */
     public boolean isTransferableSpecies(int petTableId) {
@@ -201,7 +205,10 @@ public final class PetService {
 
     // ------------------------------------------------------------------ 加载与重算
 
-    /** 进场景前：纠正悬空的出战号、清掉表里已不属于宝宝池的维度、同步等级并按新上限处理当前值。 */
+    /**
+     * 进场景前：纠正悬空的出战号、同步等级并按新上限处理当前值。已分配点原样带着，本版本解释不了的键不清
+     * （{@link AttributeRules#evaluatePool}）。
+     */
     public void initializeOnLoad(ScenePlayer player) {
         PlayerPets pets = player.pets();
         for (Pet pet : pets.pets()) if (pet.cultivationTier() == 0) {
@@ -213,15 +220,6 @@ public final class PetService {
             pets.setActivePetId(0);
         }
         pets.pruneSquadPresets();
-        if (tables.pool() != null) {
-            for (Pet pet : pets.pets()) {
-                for (Integer dimensionId : List.copyOf(pet.allocatedView().keySet())) {
-                    if (dimension(dimensionId) == null) {
-                        pet.setAllocated(dimensionId, 0);
-                    }
-                }
-            }
-        }
         recalculateAll(player, RecalcReason.LOAD);
     }
 
@@ -242,12 +240,35 @@ public final class PetService {
         for (Pet pet : pets.pets()) {
             recalculateOne(player, pet, reason, null);
         }
-        Pet active = pets.find(pets.activePetId());
-        if (active != null && ownerLevel(player) < active.level()) pets.setActivePetId(0);
+        // 只在等级真的变化时取消出战：加载时两边的生效等级可能只是这个版本的解读（存储等级超上限），据此改写会随存盘落库；
+        // 召唤与战斗快照本来就按同一对生效等级拦着，留着的出战号带不进战斗。
+        if (reason == RecalcReason.LEVEL_CHANGED) {
+            Pet active = pets.find(pets.activePetId());
+            if (active != null && ownerLevel(player) < effectiveLevel(active)) {
+                pets.setActivePetId(0);
+            }
+        }
+    }
+
+    /** 加载不改写加点，不生效的加点与不认识的键在线上看得见的痕迹只有这两条告警。 */
+    private void warnAllocationNotEffective(ScenePlayer player, Pet pet) {
+        PoolState state = poolState(pet);
+        if (!state.effective()) {
+            log.warn("[PlayerPet] metric=allocation_not_effective kind=pool player_id={} pet_id={} state={} dimension_cap={}; "
+                            + "stored allocation carried as-is, pool counts as 0",
+                    Long.toUnsignedString(player.playerId()), Long.toUnsignedString(pet.petId()), state,
+                    tables.poolRule().dimensionCap());
+        }
+        List<Integer> unknown = pet.allocatedView().keySet().stream().filter(id -> petPoolIdOf(id) == 0).toList();
+        if (!unknown.isEmpty()) {
+            log.warn("[PlayerPet] metric=allocation_not_effective kind=unknown_dimension player_id={} pet_id={} dimensions={}; "
+                            + "carried as-is, never effective, counted as spent",
+                    Long.toUnsignedString(player.playerId()), Long.toUnsignedString(pet.petId()), unknown);
+        }
     }
 
     /**
-     * 单只重算：同步等级、收敛超额分配（整池清零返还）、按新上限处理当前气血法力。
+     * 单只重算：同步等级、按新上限处理当前气血法力。不改写、不返还已分配点。
      *
      * @param previous 加点 / 洗点时调用方在改动之前取的旧二级属性（改完再算旧值就等于新值了）；加载 / 升级传 null，按旧等级现算
      */
@@ -262,11 +283,8 @@ public final class PetService {
         long newLevel = Math.max(pet.level(), PetRules.effectiveLevel(ownerLevel(player), Integer.toUnsignedLong(row.getLevelCap())));
         Derived oldDerived = previous != null ? previous : derived(pet, row);
         pet.setLevel(newLevel);
-        long total = AttributeRules.totalPoints(tables.poolRule(), newLevel, 0);
-        if (usedPoints(pet) > total) {
-            pet.clearAllocated();
-            log.warn("宝宝已分配超总量，清零返还 player={} pet_id={} total={}", player.playerId(),
-                    Long.toUnsignedString(pet.petId()), total);
+        if (reason == RecalcReason.LOAD) {
+            warnAllocationNotEffective(player, pet);
         }
         Derived newDerived = derived(pet, row);
         long health = pet.health();
@@ -452,6 +470,7 @@ public final class PetService {
     public static final int MAX_PAID_SQUAD_PRESET_SLOTS = 5;
     public static final long SQUAD_PRESET_SLOT_PRICE_DIAMOND = 60L;
     public static final int MAX_PETS_PER_SQUAD_PRESET = 3;
+    static final int MAX_SQUAD_PRESET_TAG = 3;
 
     public int unlockedSquadSlots(ScenePlayer player) {
         int raw = player.pets().unlockedSquadPresetSlots();
@@ -463,9 +482,17 @@ public final class PetService {
         int base = unlockedSquadSlots(player);
         long nowSec = clock.epochMillis() / 1000L;
         if (Long.compareUnsigned(player.afkPassExpiresAt(), nowSec) > 0) {
-            return base + 1;
+            return Math.min(MAX_PAID_SQUAD_PRESET_SLOTS, base + 1);
         }
         return base;
+    }
+
+    private static boolean isSquadSlotId(int slotId) {
+        return slotId >= 1 && slotId <= MAX_PAID_SQUAD_PRESET_SLOTS;
+    }
+
+    private static boolean isSquadTag(int tag) {
+        return tag >= 0 && tag <= MAX_SQUAD_PRESET_TAG;
     }
 
     private void fillSquadPresets(ScenePlayer player, PetListInfo.Builder list) {
@@ -476,68 +503,61 @@ public final class PetService {
                 .setMaxSquadPresetSlots(MAX_PAID_SQUAD_PRESET_SLOTS)
                 .setNextSquadSlotPriceDiamond(unlocked < MAX_PAID_SQUAD_PRESET_SLOTS
                         ? SQUAD_PRESET_SLOT_PRICE_DIAMOND : 0L);
-        java.util.Set<Long> alive = new java.util.HashSet<>();
-        for (Pet pet : player.pets().pets()) {
-            alive.add(pet.petId());
-        }
         for (var preset : player.pets().squadPresets().values()) {
+            if (!isSquadSlotId(preset.getSlotId())) {
+                continue;
+            }
             var out = com.game.proto.PetSquadPresetInfo.newBuilder()
                     .setSlotId(preset.getSlotId())
-                    .setTag(preset.getTag());
-            java.util.Set<Long> seen = new java.util.HashSet<>();
-            for (long pid : preset.getPetIdsList()) {
-                if (alive.contains(pid) && seen.add(pid) && out.getPetIdsCount() < MAX_PETS_PER_SQUAD_PRESET) {
-                    out.addPetIds(pid);
+                    .setTag(isSquadTag(preset.getTag()) ? preset.getTag() : 0);
+            for (long petId : preset.getPetIdsList()) {
+                if (player.pets().find(petId) != null) {
+                    out.addPetIds(petId);
                 }
             }
             list.addSquadPresets(out);
         }
     }
 
-    /** 601 保存灵宠编队快捷预设（2 套免费 + 月卡期 +1 + 真实灵石解锁至 5 套；校验并去重在库宠物）。 */
+    private static com.game.proto.SavePetSquadPresetResponse squadPresetRejected(int tipId) {
+        return com.game.proto.SavePetSquadPresetResponse.newBuilder()
+                .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(tipId)).build();
+    }
+
+    /**
+     * 601 保存灵宠编队快捷预设（2 套免费 + 月卡期 +1 + 真实灵石解锁，最多 5 套）。战斗中与冻结中都回 1005（同基线）；
+     * 要求首位出战而召唤被拒时，预设照样留着，应答带召唤的拒绝码。
+     */
     public com.game.proto.SavePetSquadPresetResponse saveSquadPreset(ScenePlayer player,
                                                                      com.game.proto.SavePetSquadPresetRequest request) {
-        int writable = checkWritable(player);
-        if (writable != OK) {
-            return com.game.proto.SavePetSquadPresetResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(writable)).build();
+        if (checkWritable(player) != OK) {
+            return squadPresetRejected(INVALID_PARAMETER);
         }
         int slotId = request.getSlotId();
-        int effective = effectiveSquadSlots(player);
-        if (slotId == 0 || slotId > MAX_PAID_SQUAD_PRESET_SLOTS + 1 || request.getTag() > 3) {
-            return com.game.proto.SavePetSquadPresetResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build();
+        if (!isSquadSlotId(slotId) || !isSquadTag(request.getTag())) {
+            return squadPresetRejected(INVALID_PARAMETER);
         }
-        if (slotId > effective) {
-            return com.game.proto.SavePetSquadPresetResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
-                            PetErrorTip.pet_error.kPetSquadSlotLocked_VALUE)).build();
+        if (slotId > effectiveSquadSlots(player)) {
+            return squadPresetRejected(PetErrorTip.pet_error.kPetSquadSlotLocked_VALUE);
         }
-        List<Long> cleaned = new ArrayList<>();
+        List<Long> petIds = request.getPetIdsList();
+        if (petIds.size() > MAX_PETS_PER_SQUAD_PRESET) {
+            return squadPresetRejected(INVALID_PARAMETER);
+        }
         java.util.Set<Long> seen = new java.util.HashSet<>();
-        for (long pid : request.getPetIdsList()) {
-            if (player.pets().find(pid) == null) {
-                return com.game.proto.SavePetSquadPresetResponse.newBuilder()
-                        .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(NOT_FOUND)).build();
+        for (long petId : petIds) {
+            if (player.pets().find(petId) == null) {
+                return squadPresetRejected(NOT_FOUND);
             }
-            if (seen.add(pid)) {
-                cleaned.add(pid);
-                if (cleaned.size() > MAX_PETS_PER_SQUAD_PRESET) {
-                    return com.game.proto.SavePetSquadPresetResponse.newBuilder()
-                            .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build();
-                }
+            if (!seen.add(petId)) {
+                return squadPresetRejected(INVALID_PARAMETER);
             }
         }
-        player.pets().pruneSquadPresets();
-        player.pets().putSquadPreset(slotId, request.getTag(), cleaned);
-        if (request.getSummonFirst() && !cleaned.isEmpty()) {
-            Pet first = player.pets().find(cleaned.getFirst());
-            if (first != null) {
-                PetTable row = tables.pet(first.petTableId());
-                if (row != null && ownerLevel(player) >= Math.max(
-                        Integer.toUnsignedLong(row.getUnlockLevel()), first.level())) {
-                    player.pets().setActivePetId(first.petId());
-                }
+        player.pets().putSquadPreset(slotId, request.getTag(), petIds);
+        if (request.getSummonFirst() && !petIds.isEmpty() && player.pets().activePetId() != petIds.getFirst()) {
+            int summoned = summon(player, petIds.getFirst());
+            if (summoned != OK) {
+                return squadPresetRejected(summoned);
             }
         }
         return com.game.proto.SavePetSquadPresetResponse.newBuilder()
@@ -547,6 +567,15 @@ public final class PetService {
     }
 
     public record UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse response, boolean changed) {
+    }
+
+    /** 状态对不上或钱不够的拒绝带上权威槽数与灵石余额，客户端据此刷新后再确认（同基线）。 */
+    private UnlockSquadSlotOutcome squadSlotRejected(ScenePlayer player, int unlockedSlots, int tipId) {
+        return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
+                .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(tipId))
+                .setUnlockedSlots(unlockedSlots)
+                .setDiamondBalance(player.wallet().balance(Wallet.DIAMOND))
+                .build(), false);
     }
 
     /** 602 永久解锁下一套灵宠编队快捷预设槽位（3..5 套，每套 60 真实灵石，绝不扣绑石，带幂等账本）。 */
@@ -580,33 +609,22 @@ public final class PetService {
                     .setPets(buildList(player))
                     .build(), false);
         }
-        int writable = checkWritable(player);
-        if (writable != OK) {
+        if (checkWritable(player) != OK) {
             return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(writable)).build(), false);
+                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(INVALID_PARAMETER)).build(), false);
         }
         int curUnlocked = unlockedSquadSlots(player);
         if (curUnlocked >= MAX_PAID_SQUAD_PRESET_SLOTS) {
-            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
-                            PetErrorTip.pet_error.kPetSquadMaxSlotsReached_VALUE)).build(), false);
+            return squadSlotRejected(player, curUnlocked, PetErrorTip.pet_error.kPetSquadMaxSlotsReached_VALUE);
         }
         if (request.getExpectedUnlockedSlots() != curUnlocked
                 || request.getExpectedPriceDiamond() != SQUAD_PRESET_SLOT_PRICE_DIAMOND) {
-            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
-                            PetErrorTip.pet_error.kPetSquadPriceChanged_VALUE)).build(), false);
-        }
-        if (player.wallet().balance(Wallet.DIAMOND) < SQUAD_PRESET_SLOT_PRICE_DIAMOND) {
-            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(
-                            com.game.table.AssetErrorTip.asset_error.kAssetCurrencyInsufficient_VALUE)).build(), false);
+            return squadSlotRejected(player, curUnlocked, PetErrorTip.pet_error.kPetSquadPriceChanged_VALUE);
         }
         Wallet.Change deducted = currency.deduct(player, Wallet.DIAMOND, SQUAD_PRESET_SLOT_PRICE_DIAMOND,
                 AssetAudit.Reason.PET_SQUAD_SLOT_UNLOCK, reqId);
         if (!deducted.ok()) {
-            return new UnlockSquadSlotOutcome(com.game.proto.UnlockPetSquadPresetSlotResponse.newBuilder()
-                    .setErrorMessage(com.game.scene.world.SceneMessageIds.tip(deducted.tipId())).build(), false);
+            return squadSlotRejected(player, curUnlocked, deducted.tipId());
         }
         int nextUnlocked = curUnlocked + 1;
         player.pets().setUnlockedSquadPresetSlots(nextUnlocked);
@@ -647,10 +665,11 @@ public final class PetService {
     }
 
     private PetInfo info(ScenePlayer player, PlayerPets pets, Pet pet, AttributePoolTable pool) {
+        long level = effectiveLevel(pet);
         PetInfo.Builder info = PetInfo.newBuilder()
                 .setPetId(pet.petId())
                 .setPetTableId(pet.petTableId())
-                .setLevel((int) pet.level())
+                .setLevel((int) level)
                 .setIsActive(pets.activePetId() == pet.petId())
                 .setPoolId(pool.getId());
         PetTable row = tables.pet(pet.petTableId());
@@ -660,7 +679,7 @@ public final class PetService {
         if (tier != null) info.setCultivationArtKey(tier.getArtKey());
         if (PetEntries.enabled(tables)) info.setEntries(PetEntries.info(tables, pet));
         fillTierAscension(player, pet, row, info);
-        info.setName(!pet.name().isEmpty() ? pet.name() : (row != null ? row.getName() : ""));
+        info.setName(pet.name());   // 只发玩家起的名；没起过为空，物种名由客户端按 pet_table_id 查表
         if (row != null) {
             info.setQuality(row.getQuality()).setModelId(row.getModelId());
             info.addAllSkillTableIds(tables.skills.petSkills(pet, row).keySet());
@@ -673,11 +692,10 @@ public final class PetService {
                 info.setCosmeticArtKey(cosmetic.getVisualArtKey());
             }
         }
-        long total = AttributeRules.totalPoints(tables.poolRule(), pet.level(), 0);
-        long used = usedPoints(pet);
-        info.setTotalPoints((int) total)
-                .setRemainingPoints((int) (total > used ? total - used : 0))
-                .setResetCostGold(resetCost(pet, pool));
+        PoolState state = poolState(pet);
+        info.setTotalPoints((int) state.total())
+                .setRemainingPoints((int) state.remaining())
+                .setResetCostGold(resetCost(pet, pool, state));
         List<DimensionInput> inputs = inputs(pet);
         info.setGrowth((int) PetRules.growthPermyriad(inputs));
         for (int i = 0; i < inputs.size(); i++) {
@@ -686,8 +704,8 @@ public final class PetService {
             info.addDimensions(PetDimensionInfo.newBuilder()
                     .setDimensionId(dimension.getId())
                     .setPoolId(dimension.getPoolId())
-                    .setAllocated((int) input.allocated())
-                    .setValue(PetRules.dimensionValue(input, pet.level()))
+                    .setAllocated((int) pet.allocated(dimension.getId()))   // 照发存储值；value 只算生效的那部分
+                    .setValue(PetRules.dimensionValue(input, level))
                     .setCap(pool.getDimensionCap())
                     .setSort(dimension.getSort())
                     .setAptitude((int) input.aptitude()));
@@ -728,7 +746,7 @@ public final class PetService {
         if (currentRow == null || nextRow == null) {
             return;
         }
-        int effectiveLevel = species != null ? ClassSkillCatalog.petLevel(pet, species) : (int) Math.max(1, pet.level());
+        int effectiveLevel = (int) effectiveLevel(pet);
         int costItemId = currentRow.getAscendCostItemId();
         long ownedMaterial = costItemId != 0
                 ? player.bags().bag(BagType.INVENTORY).total(costItemId) : 0L;
@@ -779,7 +797,7 @@ public final class PetService {
         if (row == null) {
             return TABLE_ROW_MISSING;
         }
-        if (ownerLevel(player) < Integer.toUnsignedLong(row.getUnlockLevel()) || ownerLevel(player) < pet.level()) {
+        if (ownerLevel(player) < Integer.toUnsignedLong(row.getUnlockLevel()) || ownerLevel(player) < effectiveLevel(pet)) {
             return OWNER_LEVEL_NOT_ENOUGH;
         }
         pets.setActivePetId(petId);
@@ -826,8 +844,8 @@ public final class PetService {
         }
         TreeMap<Integer, Long> ordered = new TreeMap<>(Integer::compareUnsigned);
         ordered.putAll(target);
-        Validation validation = AttributeRules.validateAllocation(tables.poolRule(), pet.level(), current, ordered,
-                remaining(pet));
+        Validation validation = AttributeRules.validateAllocation(tables.poolRule(), effectiveLevel(pet), current, ordered,
+                poolState(pet).remaining());
         if (validation.error() != AllocError.OK) {
             return allocError(validation.error());
         }
@@ -839,7 +857,10 @@ public final class PetService {
         return OK;
     }
 
-    /** 洗点：清空全部分配、点数返还；先扣金币（按宝宝等级，低于免费等级免费），扣失败什么都不动。 */
+    /**
+     * 洗点：清空本版本认识的维度、点数返还；先扣金币（按宝宝等级，低于免费等级或加点不生效时免费），扣失败什么都不动。
+     * 不认识的键原样留着，只剩它们时回「无可洗」。
+     */
     public int reset(ScenePlayer player, long petId) {
         int writable = checkWritable(player);
         if (writable != OK) {
@@ -857,21 +878,45 @@ public final class PetService {
         if (row == null) {
             return TABLE_ROW_MISSING;
         }
-        if (usedPoints(pet) == 0) {
+        PoolState state = poolState(pet);
+        if (state.knownUsed() == 0) {
             return NOTHING_TO_CHANGE;
         }
-        int paid = payGold(player, resetCost(pet, pool), AssetAudit.Reason.PET_RESET);
+        int paid = payGold(player, resetCost(pet, pool, state), AssetAudit.Reason.PET_RESET);
         if (paid != OK) {
             return paid;
         }
+        if (!state.effective()) {
+            log.warn("[PlayerPet] metric=allocation_reset_free_ineffective player_id={} pet_id={} state={} dimension_cap={}",
+                    Long.toUnsignedString(player.playerId()), Long.toUnsignedString(petId), state, pool.getDimensionCap());
+        }
         Derived before = derived(pet, row);
-        pet.clearAllocated();
+        for (AttributeDimensionTable dimension : tables.dimensions()) {
+            pet.setAllocated(dimension.getId(), 0);
+        }
         recalculateOne(player, pet, RecalcReason.RESET, before);
         log.info("宝宝洗点 player={} pet_id={}", player.playerId(), Long.toUnsignedString(petId));
         return OK;
     }
 
-    /** 自动加点：按宝宝池的通用方案算建议「目标已分配」，只算不落（不过写闸，同基线）。 */
+    /**
+     * 这个种类的自动加点方案：按 {@code Pet.auto_plan_id} 取（法系种类配法系方案，不然推荐加点的宝宝法攻为 0），没配用宝宝池的通用方案；
+     * 配了却不是宝宝池的行是坏表，记错误并退回通用方案（同基线）。
+     */
+    private AttributeAutoPlanTable autoPlanFor(int petTableId) {
+        PetTable species = tables.pet(petTableId);
+        if (species != null && species.getAutoPlanId() != 0) {
+            AttributeAutoPlanTable plan = tables.poolPlan(species.getAutoPlanId());
+            if (plan != null) {
+                return plan;
+            }
+            log.error("[PlayerPet] Species auto plan is not a pet pool plan; using the generic plan: pet_table_id={} auto_plan_id={}",
+                    Integer.toUnsignedString(petTableId), Integer.toUnsignedString(species.getAutoPlanId()));
+        }
+        return tables.autoPlan();
+    }
+
+    /** 自动加点：按种类的方案算建议「目标已分配」，只算不落（不过写闸，同基线）。 */
     public Suggestion autoAllocate(ScenePlayer player, long petId) {
         if (tables.pool() == null) {
             return new Suggestion(INVALID_TABLE_DATA, Map.of());
@@ -880,7 +925,7 @@ public final class PetService {
         if (pet == null) {
             return new Suggestion(NOT_FOUND, Map.of());
         }
-        AttributeAutoPlanTable plan = tables.autoPlan();
+        AttributeAutoPlanTable plan = autoPlanFor(pet.petTableId());
         if (plan == null || plan.getDimensionCount() == 0) {
             return new Suggestion(NO_AUTO_PLAN, Map.of());
         }
@@ -898,7 +943,7 @@ public final class PetService {
             order.add(dimensionId);
             weights.add(i < plan.getWeightCount() ? Integer.toUnsignedLong(plan.getWeight(i)) : 1L);
         }
-        long remaining = remaining(pet);
+        long remaining = poolState(pet).remaining();
         if (remaining == 0) {
             return new Suggestion(NOTHING_TO_CHANGE, Map.of());
         }
@@ -919,12 +964,8 @@ public final class PetService {
         if (pet == null) {
             return NOT_FOUND;
         }
-        String currentName = pet.name();
-        if (currentName.isEmpty()) {
-            PetTable row = tables.pet(pet.petTableId());
-            currentName = row != null ? row.getName() : "";
-        }
-        if (currentName.equals(name)) {
+        // 只比已存的自定义名：物种名随客户端语种显示，服务端不拿某一种语言的表文字当基准。
+        if (pet.name().equals(name)) {
             return NOTHING_TO_CHANGE;
         }
         long cost = tables.renameCostGold();
@@ -1266,7 +1307,7 @@ public final class PetService {
         var snapshot = BattlePetSnapshot.newBuilder()
                 .setPetId(pet.petId())
                 .setOwnerPlayerId(player.playerId())
-                .setPetName(!pet.name().isEmpty() ? pet.name() : row.getName())
+                .setPetName(pet.name())   // 只带玩家起的名，战斗端为空时按 pet_table_id 发 Pet 表令牌
                 .setPetTableId(pet.petTableId())
                 .setLevel(effectiveLevel)
                 .setBaseAttributes(BaseAttributesComp.newBuilder().setHealth(health).setMana(mana).setSpeed(derived.speed()))
@@ -1355,51 +1396,46 @@ public final class PetService {
     }
 
     private static long ownerLevel(ScenePlayer player) {
-        long level = Integer.toUnsignedLong(player.level());
-        return level > 0 ? level : 1;
+        return PlayerLevels.effective(player.level());
     }
 
-    private AttributeDimensionTable dimension(int dimensionId) {
-        for (AttributeDimensionTable dimension : tables.dimensions()) {
-            if (dimension.getId() == dimensionId) {
-                return dimension;
-            }
-        }
-        return null;
+    /**
+     * 宝宝的生效等级：存储等级按本版本种类上限封顶，存储值不改（宝宝等级只升不降，调高上限后回滚、交易带入时会超出）。
+     * 只有成长的只升不降比较读存储值。种类查不到时没有上限可依，按存储值。
+     */
+    private long effectiveLevel(Pet pet) {
+        PetTable row = tables.pet(pet.petTableId());
+        return row != null ? ClassSkillCatalog.petLevel(pet, row) : Math.max(1, pet.level());
     }
 
-    /** 已用点数（饱和到 uint32）。 */
-    private static long usedPoints(Pet pet) {
-        long used = 0;
-        for (long points : pet.allocatedView().values()) {
-            used += points;
-        }
-        return Math.min(used, AttributeRules.UINT32_MAX);
+    private int petPoolIdOf(int dimensionId) {
+        return tables.dimensions().stream().anyMatch(dimension -> dimension.getId() == dimensionId)
+                ? tables.poolRule().poolId() : 0;
     }
 
-    private long remaining(Pet pet) {
-        long total = AttributeRules.totalPoints(tables.poolRule(), pet.level(), 0);
-        long used = usedPoints(pet);
-        return total > used ? total - used : 0;
+    private PoolState poolState(Pet pet) {
+        return AttributeRules.evaluatePool(tables.poolRule(), effectiveLevel(pet), pet.allocatedView(), this::petPoolIdOf);
     }
 
-    /** 洗点金币：宝宝等级低于免费等级免费（0 = 不设免费等级）。 */
-    private static long resetCost(Pet pet, AttributePoolTable pool) {
+    /** 洗点金币：宝宝等级低于免费等级免费（0 = 不设免费等级）；加点不生效时也免费（那不是玩家的操作造成的）。 */
+    private long resetCost(Pet pet, AttributePoolTable pool, PoolState state) {
         long freeBelow = Integer.toUnsignedLong(pool.getResetFreeBelowLevel());
-        if (freeBelow > 0 && pet.level() < freeBelow) {
+        if (!state.effective() || (freeBelow > 0 && effectiveLevel(pet) < freeBelow)) {
             return 0;
         }
         return pool.getResetCostGold();
     }
 
+    /** 表行 + 实例 → 纯规则输入，宝宝生效加点的唯一出处：加点不生效时已分配一律按 0，不认识的键不进输入。 */
     private List<DimensionInput> inputs(Pet pet) {
+        boolean effective = poolState(pet).effective();
         List<DimensionInput> inputs = new ArrayList<>(tables.dimensions().size());
         for (AttributeDimensionTable dimension : tables.dimensions()) {
             long aptitude = pet.hasAptitude(dimension.getId()) ? pet.aptitude(dimension.getId()) : PetRules.APTITUDE_BASE;
             inputs.add(new DimensionInput(dimension.getId(), new Coefficients(
                     Integer.toUnsignedLong(dimension.getBasePerLevel()), dimension.getMaxHealth(), dimension.getMaxMana(),
                     dimension.getPhysicalAttack(), dimension.getMagicAttack(), dimension.getSpeed(), dimension.getDefense()),
-                    pet.allocated(dimension.getId()), aptitude));
+                    effective ? pet.allocated(dimension.getId()) : 0, aptitude));
         }
         return inputs;
     }

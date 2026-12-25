@@ -166,7 +166,7 @@ class MovementBroadcastTest extends MovementFixture {
     }
 
     @Test
-    void T7_带待发接管只销毁没有后续133() {
+    void T7_带待发接管_旁人当场看到他停下_没回来才销毁() {
         ScenePlayer a = enterNew(11, 1001);
         enterNew(12, 1002);
         moveStart(11, 1001, SPAWN, FACING, new Vec3(1, 0, 0), 2);
@@ -174,7 +174,24 @@ class MovementBroadcastTest extends MovementFixture {
         sink.clear();
         world.onTakeoverRequested(1001, 1);
         steps(2);
-        assertThat(sink.messageIdsTo(LINK, 12)).containsExactly(51);
+        WorldTestAccess.assertStoppedMove(sink.to(LINK, 12), a);
+        clock.advanceSeconds(5);
+        world.sweepConnectionLostHolds();
+        assertThat(sink.messageIdsTo(LINK, 12)).containsExactly(133, 51);
+    }
+
+    /** 停步已经裁决、133 还没到兑现的那一帧：旁人的客户端还在按原速度往前推，也要补这一条。 */
+    @Test
+    void T7_停步还没发出就被接管_旁人照样收到停下的位置() {
+        ScenePlayer a = enterNew(11, 1001);
+        enterNew(12, 1002);
+        moveStart(11, 1001, SPAWN, FACING, new Vec3(1, 0, 0), 1);
+        world.step();
+        moveStop(11, 1001, a.position(), FACING, 2);
+        assertThat(a.isMoving()).isFalse();
+        sink.clear();
+        world.onTakeoverRequested(1001, 1);
+        WorldTestAccess.assertStoppedMove(sink.to(LINK, 12), a);
     }
 
     @Test

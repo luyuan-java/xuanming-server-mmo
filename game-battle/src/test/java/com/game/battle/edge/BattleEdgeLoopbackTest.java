@@ -84,7 +84,7 @@ class BattleEdgeLoopbackTest {
     }
 
     @Test
-    void 真连接_提交使全员就绪后依次收到139_150_应答然后FIN() throws Exception {
+    void 真连接_处理器里推帧并收尾_依次收到推送_应答然后FIN() throws Exception {
         rooms.add(BATTLE, PLAYER, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);
         rooms.onSubmit = (pid, req) -> {
             DirectLink link = rooms.link(pid);

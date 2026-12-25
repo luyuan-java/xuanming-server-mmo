@@ -131,11 +131,15 @@ public final class ActivityRules {
         return threshold != 0 && Integer.compareUnsigned(online, threshold) >= 0;
     }
 
-    public record Progress(int count, long thresholdReachedMs, boolean fundsGranted) {
-        public static final Progress EMPTY = new Progress(0, 0, false);
-        public boolean latched() {
-            return thresholdReachedMs != 0;
-        }
+    /**
+     * 本帮这一期的进度。
+     *
+     * @param count        灯会 = 点灯人次；历练 = 今天计过资金的胜场；团圆不用，恒 0
+     * @param latched      这一期达到过阈值，之后不再倒退：团圆不用再凑人，灯会不再重复「首次达成」
+     * @param fundsGranted 这一期的帮会资金已经发过
+     */
+    public record Progress(int count, boolean latched, boolean fundsGranted) {
+        public static final Progress EMPTY = new Progress(0, false, false);
     }
 
     public record GuildOutcome(boolean reachedNow, boolean grantFunds) {}

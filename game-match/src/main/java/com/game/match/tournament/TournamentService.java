@@ -2,12 +2,19 @@ package com.game.match.tournament;
 
 import com.game.api.proto.SessionContext;
 import com.game.common.deadline.Deadline;
+import com.game.common.player.PlayerProfiles;
 import com.game.match.dispatch.MatchMethodHandler;
 import com.game.match.dispatch.MatchMethods;
+import com.game.match.spectate.SpectateExecutor;
+import com.game.match.spectate.SpectateRooms;
+import com.game.match.tournament.TournamentStore.ClaimableReward;
+import com.game.match.tournament.TournamentStore.DomainException;
+import com.game.match.tournament.TournamentStore.LaunchSpec;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.content_guard.CheckTextResponse;
 import com.game.proto.content_guard.TextScene;
 import com.game.proto.content_guard.TextVerdict;
+import com.game.proto.mail.MailAttachments;
 import com.game.proto.match.BanTournamentLeylineRequest;
 import com.game.proto.match.BanTournamentLeylineResponse;
 import com.game.proto.match.CheerTournamentSquadRequest;
@@ -44,53 +51,64 @@ import com.game.proto.match.StartTournamentMatchRequest;
 import com.game.proto.match.StartTournamentMatchResponse;
 import com.game.proto.match.StartTournamentWarmupRequest;
 import com.game.proto.match.StartTournamentWarmupResponse;
-import com.game.proto.match.TournamentInviteView;
+import com.game.proto.match.TournamentMatchPhase;
 import com.game.proto.match.TournamentMatchState;
 import com.game.proto.match.TournamentMatchView;
 import com.game.proto.match.TournamentPlayerRewardView;
 import com.game.proto.match.TournamentSeasonView;
 import com.game.proto.match.TournamentSquadView;
-import com.game.proto.match.TournamentStage;
 import com.game.proto.match.UpdateTournamentLineupRequest;
 import com.game.proto.match.UpdateTournamentLineupResponse;
 import com.game.proto.match.UpdateTournamentSquadEmblemRequest;
 import com.game.proto.match.UpdateTournamentSquadEmblemResponse;
 import com.game.table.CommonErrorTip;
+import com.game.table.MailErrorTip;
 import com.game.table.MatchErrorTip;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.MessageLite;
+import com.google.protobuf.Parser;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** 全服赛季战队锦标赛《群仙问道赛》V1 客户端 11 条协议服务（465..475，与 Go 版 TournamentLogic 逐条对齐）。 */
+/**
+ * 群仙问道赛的 20 条客户端协议（判定次序与 Go 版 {@code tournamentlogic.go} 逐条对齐）。身份只取会话。规则不允许的回它自己的提示码；
+ * 读写出错一律记日志并回「服务器繁忙」，不当成「没有」（{@link #rpc}）。
+ */
 public final class TournamentService {
 
     private static final Logger log = LoggerFactory.getLogger(TournamentService.class);
     private static final int ERR_INTERNAL = MatchErrorTip.match_error.kMatchInternal_VALUE;
+    private static final TipInfoMessage OK = tip(0);
+    /** 查本人的名字与等级至多等多久。 */
+    private static final long PROFILE_BUDGET_MS = 1_000;
+    /** 同时在途的喝彩发送上限；一条在途约 100 毫秒，超过就按过载应答。 */
+    private static final int MAX_INFLIGHT_CHEERS = 2_048;
 
+    /** 为双方已就绪的对局建房。@return 战斗号；没开成抛异常 */
     @FunctionalInterface
     public interface MatchLauncher {
-        /** 为双方已就绪的锦标赛对局建立战斗房间，返回 battle_id（0 表示当前未立即可开或未接线）。 */
-        long launch(TournamentStore.LaunchSpec spec);
+        long launch(LaunchSpec spec) throws Exception;
     }
 
-    /** 战队名 UGC 内容安全送检策略（Strategy 模式）：生产接 game-content-guard，null 表示未启用。 */
+    /** 自由文本的内容审核；审核不可用抛异常。 */
     @FunctionalInterface
     public interface TextGuard {
         CheckTextResponse check(TextScene scene, long playerId, String text);
     }
 
-    /** 赛季奖励个人邮件投递策略（Strategy 模式）：生产接 game-mail MailAdminService（sender_kind=6），事务外幂等投递，返回 mail_id。 */
+    /** 发奖励邮件，以奖励号为幂等键。@return 邮件号；没确认建好就抛异常，被邮件服拒收抛 {@link MailRejectedException} */
     @FunctionalInterface
     public interface RewardMailSender {
-        long send(long playerId, TournamentStore.ClaimableReward reward, String title, String body) throws Exception;
+        long send(long playerId, ClaimableReward reward, MailAttachments attachments) throws Exception;
     }
 
-    /** 邮件服务业务拒绝异常（用于向客户端透传 kMailRecipientBoxFull 等明确提示码，其余错误照旧回内部错）。 */
     public static final class MailRejectedException extends RuntimeException {
         private final int tipId;
 
@@ -105,654 +123,374 @@ public final class TournamentService {
     }
 
     private final TournamentStore store;
-    private final LongSupplier idGenerator;
+    private final LongSupplier ids;
     private final MatchLauncher launcher;
     private final TextGuard textGuard;
     private final RewardMailSender mailSender;
-    private final boolean gmCommandsAllowed;
-    private final TournamentSpectateCheerHub cheerHub = new TournamentSpectateCheerHub();
+    private final PlayerProfiles profiles;
+    private final SpectateRooms rooms;
+    private final TournamentSpectateCheerHub cheers;
+    private final boolean gmAllowed;
+    /** 发喝彩要等自己那一批写完，不占公用的 16 条工作线程。 */
+    private final SpectateExecutor cheerSenders = new SpectateExecutor(MAX_INFLIGHT_CHEERS);
 
-    public TournamentService(TournamentStore store, LongSupplier idGenerator, MatchLauncher launcher) {
-        this(store, idGenerator, launcher, null, null, false);
-    }
-
-    public TournamentService(TournamentStore store, LongSupplier idGenerator, MatchLauncher launcher,
-                             TextGuard textGuard, RewardMailSender mailSender) {
-        this(store, idGenerator, launcher, textGuard, mailSender, false);
-    }
-
-    public TournamentService(TournamentStore store, LongSupplier idGenerator, MatchLauncher launcher,
-                             TextGuard textGuard, RewardMailSender mailSender, boolean gmCommandsAllowed) {
-        this.store = Objects.requireNonNull(store, "store");
-        this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator");
+    /**
+     * @param ids        永久号发号器，0 表示没发出来
+     * @param textGuard  队名审核；null 只许出现在没启用审核的开发环境
+     * @param mailSender null 表示没接邮件：带附件的奖励保持可领取
+     * @param gmAllowed  只有开发与测试运行模式为真
+     */
+    public TournamentService(TournamentStore store, LongSupplier ids, MatchLauncher launcher, TextGuard textGuard, RewardMailSender mailSender,
+                             PlayerProfiles profiles, SpectateRooms rooms, TournamentSpectateCheerHub cheers, boolean gmAllowed) {
+        this.store = store;
+        this.ids = ids;
         this.launcher = launcher;
         this.textGuard = textGuard;
         this.mailSender = mailSender;
-        this.gmCommandsAllowed = gmCommandsAllowed;
+        this.profiles = profiles;
+        this.rooms = rooms;
+        this.cheers = cheers;
+        this.gmAllowed = gmAllowed;
     }
 
-    /** 开发期 GM：推进锦标赛赛季阶段（对齐 Go tournament_gm_logic.go；prod 模式拒收并回 kFeatureUnavailable）。 */
-    public GmAdvanceTournamentStageResponse gmAdvanceStage(long playerId, GmAdvanceTournamentStageRequest req) {
-        if (!gmCommandsAllowed) {
-            log.error("[tournament] GmAdvanceTournamentStage refused player={}: GM client RPCs are closed in prod",
-                    Long.toUnsignedString(playerId));
-            return GmAdvanceTournamentStageResponse.newBuilder()
-                    .setErrorMessage(tip(CommonErrorTip.common_error.kFeatureUnavailable_VALUE)).build();
+    // ---- 建队、邀请、进出 ----
+
+    private CreateTournamentSquadResponse createSquad(SessionContext session, CreateTournamentSquadRequest req, Deadline deadline) throws SQLException {
+        long playerId = player(session);
+        String playerName = requireLevel(playerId);
+        requireCleanName(playerId, req.getSquadName());
+        TournamentSquadView squad = store.createSquad(playerId, playerName, session.getZoneId(), req.getSquadName(), req.getEmblemId(), nextId());
+        return CreateTournamentSquadResponse.newBuilder().setErrorMessage(OK).setSquad(squad).build();
+    }
+
+    private RespondTournamentInviteResponse respondInvite(SessionContext session, RespondTournamentInviteRequest req, Deadline deadline) throws SQLException {
+        long playerId = player(session);
+        // 拒绝邀请不入队，不看等级，也用不着名字
+        String playerName = req.getAccept() ? requireLevel(playerId) : "";
+        TournamentSquadView squad = store.respondInvite(playerId, playerName, session.getZoneId(), req.getSquadId(), req.getAccept());
+        RespondTournamentInviteResponse.Builder reply = RespondTournamentInviteResponse.newBuilder().setErrorMessage(OK);
+        return squad == null ? reply.build() : reply.setSquad(squad).build();
+    }
+
+    private LeaveTournamentSquadResponse leaveSquad(SessionContext session, LeaveTournamentSquadRequest req, Deadline deadline) throws SQLException {
+        TournamentStore.LeaveOutcome left = store.leaveSquad(player(session), req.getTargetPlayerId());
+        LeaveTournamentSquadResponse.Builder reply = LeaveTournamentSquadResponse.newBuilder().setErrorMessage(OK).setSquadDisbanded(left.disbanded());
+        return left.squad() == null ? reply.build() : reply.setSquad(left.squad()).build();
+    }
+
+    /** 进战队的两处入口（建队、接受邀请）的等级门槛，按落盘的角色等级判；读不到就拒，不当成够级。返回角色名。 */
+    private String requireLevel(long playerId) {
+        PlayerProfiles.Profile me = profiles.loadStrict(List.of(playerId), Deadline.after(PROFILE_BUDGET_MS)).get(playerId);
+        if (me == null) {
+            throw TournamentStore.reject(ERR_INTERNAL);
         }
-        if (playerId == 0L) {
-            return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+        int minLevel = store.tables().rule().getMinLevel();
+        if (minLevel > 1 && Integer.compareUnsigned(me.level(), minLevel) < 0) {
+            throw TournamentStore.reject(MatchErrorTip.match_error.kMatchTournamentLevelTooLow_VALUE);
+        }
+        return me.name();
+    }
+
+    /** 队名先过内容审核，在事务外。审核不可用不是名字的问题，按服务器故障回，让玩家稍后再试。 */
+    private void requireCleanName(long playerId, String squadName) {
+        if (textGuard == null) {
+            return;
+        }
+        TextVerdict verdict = textGuard.check(TextScene.TEXT_SCENE_GUILD_NAME, playerId, squadName).getVerdict();
+        if (verdict == TextVerdict.TEXT_VERDICT_UNSPECIFIED) {
+            throw new IllegalStateException("content guard returned no verdict");
+        }
+        if (verdict != TextVerdict.TEXT_VERDICT_PASS) {
+            throw TournamentStore.reject(MatchErrorTip.match_error.kMatchTournamentSquadNameInvalid_VALUE);
+        }
+    }
+
+    /** 本人的展示名；查不到是空串，客户端显示占位。 */
+    private String publicName(long playerId) {
+        PlayerProfiles.Profile me = profiles.load(List.of(playerId), Deadline.after(PROFILE_BUDGET_MS)).get(playerId);
+        return me == null ? "" : me.name();
+    }
+
+    // ---- 开打 ----
+
+    private record Started(int tipId, TournamentMatchView match, long battleId) {
+    }
+
+    private StartTournamentMatchResponse startMatch(SessionContext session, StartTournamentMatchRequest req, Deadline deadline) throws SQLException {
+        long captainId = player(session);
+        // 海选可能新建等待单，号在事务外取好
+        long newMatchId = req.getMatchId() == 0L ? nextId() : 0L;
+        TournamentStore.PrepareMatchOutcome prepared = store.prepareMatch(captainId, req.getMatchId(), req.getLineupPlayerIdsList(), newMatchId);
+        Started started = start(prepared.match(), prepared.launch());
+        return StartTournamentMatchResponse.newBuilder().setErrorMessage(tip(started.tipId())).setMatch(started.match()).setBattleId(started.battleId()).build();
+    }
+
+    private StartTournamentWarmupResponse startWarmup(SessionContext session, StartTournamentWarmupRequest req, Deadline deadline) throws SQLException {
+        TournamentMatchView entry = store.prepareWarmup(player(session), req.getTargetSquadId(), req.getLeylineElementValue(),
+                req.getLineupPlayerIdsList(), nextId());
+        Started started = start(entry, null);
+        return StartTournamentWarmupResponse.newBuilder().setErrorMessage(tip(started.tipId())).setMatch(started.match()).setBattleId(started.battleId()).build();
+    }
+
+    /** @param ready 已就绪的开局规格；null 时先为刚登记的等待单当场配一次，还没有就继续等 */
+    private Started start(TournamentMatchView prepared, LaunchSpec ready) {
+        LaunchSpec spec = ready != null ? ready : pairNow(prepared);
+        if (spec == null) {
+            return new Started(0, prepared, 0L);
+        }
+        long battleId = launch(spec);
+        return battleId == 0L ? new Started(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE, prepared, 0L)
+                : new Started(0, spec.launched(battleId), battleId);
+    }
+
+    /** 没配上或出错都只是继续等：驱动每一拍还会整池配一次。 */
+    private LaunchSpec pairNow(TournamentMatchView entry) {
+        if (entry.getState() != TournamentMatchState.TOURNAMENT_MATCH_STATE_WAITING_OPPONENT
+                || entry.getPhase() == TournamentMatchPhase.TOURNAMENT_MATCH_PHASE_KNOCKOUT) {
+            return null;
+        }
+        List<LaunchSpec> paired = new ArrayList<>();
+        try {
+            store.pair(entry.getPhaseValue(), entry.getSquadAId(), paired);
+        } catch (SQLException | RuntimeException e) {
+            log.error("[tournament] pair entry failed squad={} phase={}", Long.toUnsignedString(entry.getSquadAId()), entry.getPhase(), e);
+        }
+        return paired.isEmpty() ? null : paired.getFirst(); // 只给本队配，至多一对
+    }
+
+    /** 为一次就绪开局，没开成就放掉这次就绪、返回 0。玩家按下开始与后台驱动共用。 */
+    public long launch(LaunchSpec spec) {
+        try {
+            return launcher.launch(spec);
+        } catch (Exception e) {
+            log.error("[tournament] launch failed match={} game={}", Long.toUnsignedString(spec.matchId()), spec.gameIndex(), e);
         }
         try {
-            GetTournamentOverviewResponse before = store.loadOverview(playerId, false);
-            TournamentSeasonView season = before.getCurrentSeason();
-            long stageEndMs = stageEndMs(season);
-            if (season.getSeasonId() != req.getSeasonId() || season.getStage() != req.getExpectedStage() || stageEndMs == 0L) {
-                return GmAdvanceTournamentStageResponse.newBuilder()
-                        .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentStageClosed_VALUE))
-                        .setSeason(season).build();
-            }
-            if (season.getStage() == TournamentStage.TOURNAMENT_STAGE_KNOCKOUT
-                    && store.countLiveKnockoutGames(season.getSeasonId()) > 0) {
-                return GmAdvanceTournamentStageResponse.newBuilder()
-                        .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE))
-                        .setSeason(season).build();
-            }
-            store.advanceSeason(stageEndMs, idGenerator);
-            TournamentSeasonView next = store.loadOverview(playerId, false).getCurrentSeason();
-            if (next.getSeasonId() == season.getSeasonId() && next.getStage() == season.getStage()) {
-                log.error("[tournament] GmAdvanceTournamentStage did not move season={} stage={} at now={}",
-                        season.getSeasonId(), season.getStage(), stageEndMs);
-                return GmAdvanceTournamentStageResponse.newBuilder()
-                        .setErrorMessage(tip(ERR_INTERNAL)).setSeason(next).build();
-            }
-            log.info("[tournament] GmAdvanceTournamentStage player={} season={} {} -> season={} {}",
-                    Long.toUnsignedString(playerId), season.getSeasonId(), season.getStage(),
-                    next.getSeasonId(), next.getStage());
-            return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(0)).setSeason(next).build();
-        } catch (SQLException e) {
-            log.error("[tournament] GmAdvanceTournamentStage failed player={}", Long.toUnsignedString(playerId), e);
-            return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+            store.release(spec);
+        } catch (SQLException | RuntimeException e) {
+            log.error("[tournament] release after a failed launch failed, the driver frees it once it is stale match={}",
+                    Long.toUnsignedString(spec.matchId()), e);
         }
+        return 0L;
     }
 
-    private static long stageEndMs(TournamentSeasonView season) {
-        return switch (season.getStage()) {
-            case TOURNAMENT_STAGE_REGISTRATION -> season.getQualifierStartMs();
-            case TOURNAMENT_STAGE_QUALIFIER -> season.getKnockoutStartMs();
-            case TOURNAMENT_STAGE_KNOCKOUT -> season.getSettleStartMs();
-            case TOURNAMENT_STAGE_SETTLED -> season.getEndMs();
-            default -> 0L;
-        };
+    private BanTournamentLeylineResponse banLeyline(SessionContext session, BanTournamentLeylineRequest req, Deadline deadline) throws SQLException {
+        long captainId = player(session);
+        if (req.getMatchId() == 0L || !TournamentRules.isValidLeylineElement(req.getLeylineElement())) {
+            throw TournamentStore.reject(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE);
+        }
+        return BanTournamentLeylineResponse.newBuilder().setErrorMessage(OK)
+                .setMatch(store.banLeyline(captainId, req.getMatchId(), req.getLeylineElementValue())).build();
     }
 
-    public GetTournamentOverviewResponse getOverview(long playerId, GetTournamentOverviewRequest req) {
-        if (playerId == 0L) {
-            return GetTournamentOverviewResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            return store.loadOverview(playerId, req.getIncludeHistory()).toBuilder().setErrorMessage(tip(0)).build();
-        } catch (TournamentStore.DomainException e) {
-            return GetTournamentOverviewResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] getOverview failed player={}", Long.toUnsignedString(playerId), e);
-            return GetTournamentOverviewResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
+    // ---- 助威、预测、领奖 ----
+
+    private CheerTournamentSquadResponse cheerSquad(SessionContext session, CheerTournamentSquadRequest req, Deadline deadline) throws SQLException {
+        int count = store.cheerSquad(player(session), req.getSquadId());
+        return CheerTournamentSquadResponse.newBuilder().setErrorMessage(OK).setSquadId(req.getSquadId()).setSquadCheerCount(count).build();
     }
 
-    public CreateTournamentSquadResponse createSquad(long playerId, int zoneId, CreateTournamentSquadRequest req) {
-        if (playerId == 0L) {
-            return CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+    private PredictTournamentMatchResponse predictMatch(SessionContext session, PredictTournamentMatchRequest req, Deadline deadline) throws SQLException {
+        long playerId = player(session);
+        TournamentStore.PredictOutcome counts = store.predictMatch(playerId, publicName(playerId), req.getMatchId(), req.getPredictedSquadId());
+        return PredictTournamentMatchResponse.newBuilder().setErrorMessage(OK).setMatchId(req.getMatchId()).setPredictedSquadId(req.getPredictedSquadId())
+                .setPredictCountA(counts.countA()).setPredictCountB(counts.countB()).build();
+    }
+
+    /** 逐条领取，一条失败不挡其余：成功的照常落已领取，应答带回已领取的部分与第一条失败的提示。 */
+    private ClaimTournamentRewardResponse claimReward(SessionContext session, ClaimTournamentRewardRequest req, Deadline deadline) throws SQLException {
+        long playerId = player(session);
+        List<ClaimableReward> pending = store.claimableRewards(playerId, req.getSeasonId());
+        if (pending.isEmpty()) {
+            throw TournamentStore.reject(MatchErrorTip.match_error.kMatchTournamentRewardUnavailable_VALUE);
         }
-        // UGC 队名先在 SQL 事务外经内容安全审核（与 Go 版 TournamentLogic 对齐）。
-        if (textGuard != null) {
+        ClaimTournamentRewardResponse.Builder reply = ClaimTournamentRewardResponse.newBuilder();
+        int failedTip = 0;
+        for (ClaimableReward reward : pending) {
+            int failure = ERR_INTERNAL;
             try {
-                CheckTextResponse checked = textGuard.check(TextScene.TEXT_SCENE_GUILD_NAME, playerId, req.getSquadName());
-                if (checked == null || checked.getVerdict() != TextVerdict.TEXT_VERDICT_PASS) {
-                    return CreateTournamentSquadResponse.newBuilder()
-                            .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentSquadNameInvalid_VALUE))
-                            .build();
+                reply.addClaimedRewards(claimOne(playerId, reward));
+                continue;
+            } catch (MailRejectedException e) {
+                // 收件箱满是玩家自己能处理的，原样回邮件服的提示；别的拒收都是服务端的问题
+                if (e.tipId() == MailErrorTip.mail_error.kMailRecipientBoxFull_VALUE) {
+                    failure = e.tipId();
+                    log.info("[tournament] recipient mailbox is full, the reward stays claimable reward={}", Long.toUnsignedString(reward.rewardId()));
+                } else {
+                    log.error("[tournament] reward mail rejected, the reward stays claimable reward={} tip={}", Long.toUnsignedString(reward.rewardId()), e.tipId());
                 }
-            } catch (RuntimeException e) {
-                log.error("[tournament] createSquad content guard failed player={}: {}", Long.toUnsignedString(playerId), e.getMessage());
-                return CreateTournamentSquadResponse.newBuilder()
-                        .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentSquadNameInvalid_VALUE))
-                        .build();
-            }
-        }
-        long squadId = idGenerator.getAsLong();
-        if (squadId == 0L) {
-            return CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentSquadView sq = store.createSquad(playerId, "", zoneId, req.getSquadName(), req.getEmblemId(), squadId);
-            return CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip(0)).setSquad(sq).build();
-        } catch (TournamentStore.DomainException e) {
-            return CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] createSquad failed player={}", Long.toUnsignedString(playerId), e);
-            return CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public InviteTournamentMemberResponse inviteMember(long playerId, InviteTournamentMemberRequest req) {
-        if (playerId == 0L) {
-            return InviteTournamentMemberResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentInviteView inv = store.inviteMember(playerId, req.getTargetPlayerId(), "");
-            return InviteTournamentMemberResponse.newBuilder().setErrorMessage(tip(0)).setInvite(inv).build();
-        } catch (TournamentStore.DomainException e) {
-            return InviteTournamentMemberResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] inviteMember failed player={}", Long.toUnsignedString(playerId), e);
-            return InviteTournamentMemberResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public RespondTournamentInviteResponse respondInvite(long playerId, int zoneId, RespondTournamentInviteRequest req) {
-        if (playerId == 0L) {
-            return RespondTournamentInviteResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentSquadView sq = store.respondInvite(playerId, "", zoneId, req.getSquadId(), req.getAccept());
-            RespondTournamentInviteResponse.Builder b = RespondTournamentInviteResponse.newBuilder().setErrorMessage(tip(0));
-            if (sq != null) {
-                b.setSquad(sq);
-            }
-            return b.build();
-        } catch (TournamentStore.DomainException e) {
-            return RespondTournamentInviteResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] respondInvite failed player={}", Long.toUnsignedString(playerId), e);
-            return RespondTournamentInviteResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public LeaveTournamentSquadResponse leaveSquad(long playerId, LeaveTournamentSquadRequest req) {
-        if (playerId == 0L) {
-            return LeaveTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentStore.LeaveOutcome res = store.leaveSquad(playerId, req.getTargetPlayerId());
-            LeaveTournamentSquadResponse.Builder b = LeaveTournamentSquadResponse.newBuilder()
-                    .setErrorMessage(tip(0))
-                    .setSquadDisbanded(res.disbanded());
-            if (res.squad() != null) {
-                b.setSquad(res.squad());
-            }
-            return b.build();
-        } catch (TournamentStore.DomainException e) {
-            return LeaveTournamentSquadResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] leaveSquad failed player={}", Long.toUnsignedString(playerId), e);
-            return LeaveTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public UpdateTournamentLineupResponse updateLineup(long playerId, UpdateTournamentLineupRequest req) {
-        if (playerId == 0L) {
-            return UpdateTournamentLineupResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentSquadView sq = store.updateLineup(playerId, req.getStarterPlayerIdsList());
-            return UpdateTournamentLineupResponse.newBuilder().setErrorMessage(tip(0)).setSquad(sq).build();
-        } catch (TournamentStore.DomainException e) {
-            return UpdateTournamentLineupResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] updateLineup failed player={}", Long.toUnsignedString(playerId), e);
-            return UpdateTournamentLineupResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public RegisterTournamentSquadResponse registerSquad(long playerId) {
-        if (playerId == 0L) {
-            return RegisterTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentSquadView sq = store.registerSquad(playerId);
-            return RegisterTournamentSquadResponse.newBuilder().setErrorMessage(tip(0)).setSquad(sq).build();
-        } catch (TournamentStore.DomainException e) {
-            return RegisterTournamentSquadResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] registerSquad failed player={}", Long.toUnsignedString(playerId), e);
-            return RegisterTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public ListTournamentStandingsResponse listStandings(long playerId, ListTournamentStandingsRequest req) {
-        try {
-            return store.listStandings(req.getSeasonId(), playerId, req.getPage(), req.getPageSize())
-                    .toBuilder().setErrorMessage(tip(0)).build();
-        } catch (TournamentStore.DomainException e) {
-            return ListTournamentStandingsResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] listStandings failed season={}", req.getSeasonId(), e);
-            return ListTournamentStandingsResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    /** 为就绪或局间换阵自动开打的对局统一建房并回填 battle_id（失败则原子回滚就绪态）。 */
-    public long launchSpec(TournamentStore.LaunchSpec spec) throws SQLException {
-        if (spec == null || launcher == null) {
-            return 0L;
-        }
-        long battleId = launcher.launch(spec);
-        if (battleId == 0L) {
-            try {
-                store.bindMatchBattle(spec.matchId(), 0L, false);
-            } catch (SQLException rollbackErr) {
-                log.warn("[tournament] rollback ready state failed match={}: {}",
-                        Long.toUnsignedString(spec.matchId()), rollbackErr.getMessage());
-            }
-            return 0L;
-        }
-        store.bindMatchBattle(spec.matchId(), battleId, spec.featured());
-        return battleId;
-    }
-
-    public StartTournamentMatchResponse startMatch(long playerId, StartTournamentMatchRequest req) {
-        if (playerId == 0L) {
-            return StartTournamentMatchResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        long newMatchId = req.getMatchId() == 0L ? idGenerator.getAsLong() : 0L;
-        try {
-            TournamentStore.PrepareMatchOutcome outcome = store.prepareMatch(
-                    playerId, req.getMatchId(), req.getLineupPlayerIdsList(), newMatchId);
-            if (outcome.launch() == null) {
-                return StartTournamentMatchResponse.newBuilder()
-                        .setErrorMessage(tip(0))
-                        .setMatch(outcome.match())
-                        .build();
-            }
-            if (launcher != null) {
-                long battleId = launchSpec(outcome.launch());
-                if (battleId == 0L) {
-                    return StartTournamentMatchResponse.newBuilder()
-                            .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE))
-                            .setMatch(outcome.match())
-                            .build();
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
                 }
-                return StartTournamentMatchResponse.newBuilder()
-                        .setErrorMessage(tip(0))
-                        .setMatch(outcome.match().toBuilder()
-                                .setBattleId(battleId)
-                                .setState(TournamentMatchState.TOURNAMENT_MATCH_STATE_IN_BATTLE)
-                                .setFeaturedSpectate(outcome.launch().featured())
-                                .build())
-                        .setBattleId(battleId)
-                        .build();
+                log.error("[tournament] reward claim failed, the reward stays claimable reward={}", Long.toUnsignedString(reward.rewardId()), e);
             }
-            return StartTournamentMatchResponse.newBuilder()
-                    .setErrorMessage(tip(0))
-                    .setMatch(outcome.match())
-                    .build();
-        } catch (TournamentStore.DomainException e) {
-            return StartTournamentMatchResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] startMatch failed player={}", Long.toUnsignedString(playerId), e);
-            return StartTournamentMatchResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+            failedTip = failedTip == 0 ? failure : failedTip;
         }
+        return reply.setErrorMessage(tip(failedTip)).build();
     }
 
-    public CheerTournamentSquadResponse cheerSquad(long playerId, CheerTournamentSquadRequest req) {
-        if (playerId == 0L) {
-            return CheerTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+    /** 只有确认邮件已建才落已领取：超时、断连、被拒一律不落，玩家重领即补，邮件服按奖励号判重。不带附件的荣誉奖励直接落。 */
+    private TournamentPlayerRewardView claimOne(long playerId, ClaimableReward reward) throws Exception {
+        MailAttachments attachments = MailAttachments.parseFrom(reward.attachments());
+        long mailId = 0L;
+        if (attachments.getCurrenciesCount() + attachments.getItemsCount() > 0) {
+            if (mailSender == null) {
+                throw new IllegalStateException("reward mail delivery is not configured");
+            }
+            mailId = mailSender.send(playerId, reward, attachments);
         }
-        try {
-            int count = store.cheerSquad(playerId, req.getSquadId());
-            return CheerTournamentSquadResponse.newBuilder()
-                    .setErrorMessage(tip(0))
-                    .setSquadId(req.getSquadId())
-                    .setSquadCheerCount(count)
-                    .build();
-        } catch (TournamentStore.DomainException e) {
-            return CheerTournamentSquadResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] cheerSquad failed player={}", Long.toUnsignedString(playerId), e);
-            return CheerTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
+        return store.markRewardClaimed(reward.seasonId(), playerId, reward.tierKind(), mailId);
     }
 
-    public ClaimTournamentRewardResponse claimReward(long playerId, ClaimTournamentRewardRequest req) {
-        if (playerId == 0L) {
-            return ClaimTournamentRewardResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            // 事务外逐条以 reward_id 为幂等键发个人邮件，成功拿到 mail_id 后再落账 CLAIMED（与 Go 批 W 逐条对齐）：
-            // 有附件而发件通道未装配一律 fail-closed 保留 CLAIMABLE（绝不空领吞奖励）；文案取结算时冻结在行里的值；单条失败不挡其余。
-            List<TournamentStore.ClaimableReward> pending = store.claimableRewards(playerId, req.getSeasonId());
-            if (pending.isEmpty()) {
-                return ClaimTournamentRewardResponse.newBuilder()
-                        .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentRewardUnavailable_VALUE))
-                        .build();
-            }
-            List<TournamentPlayerRewardView> claimed = new java.util.ArrayList<>(pending.size());
-            int failedTip = 0;
-            for (TournamentStore.ClaimableReward r : pending) {
-                com.game.proto.mail.MailAttachments atts;
-                try {
-                    atts = r.attachments().length > 0
-                            ? com.game.proto.mail.MailAttachments.parseFrom(r.attachments())
-                            : com.game.proto.mail.MailAttachments.getDefaultInstance();
-                } catch (InvalidProtocolBufferException parseErr) {
-                    log.error("[tournament] corrupt attachments player={} reward={}: {}",
-                            Long.toUnsignedString(playerId), Long.toUnsignedString(r.rewardId()), parseErr.getMessage());
-                    if (failedTip == 0) failedTip = ERR_INTERNAL;
-                    continue;
-                }
-                boolean hasAttachments = atts.getCurrenciesCount() + atts.getItemsCount() > 0;
-                long mailId = 0L;
-                if (hasAttachments) {
-                    if (mailSender == null) {
-                        log.error("[tournament] mail delivery not configured; reward stays CLAIMABLE player={} reward={}",
-                                Long.toUnsignedString(playerId), Long.toUnsignedString(r.rewardId()));
-                        if (failedTip == 0) failedTip = ERR_INTERNAL;
-                        continue;
-                    }
-                    String title = (r.mailTitle() != null && !r.mailTitle().isEmpty())
-                            ? r.mailTitle() : TournamentTables.DEFAULT_MAIL_TITLE;
-                    String body = (r.mailBody() != null && !r.mailBody().isEmpty())
-                            ? r.mailBody() : TournamentTables.DEFAULT_MAIL_BODY;
-                    try {
-                        mailId = mailSender.send(playerId, r, title, body);
-                    } catch (MailRejectedException mailRejected) {
-                        int rejectedTip = mailRejected.tipId();
-                        log.warn("[tournament] reward mail rejected player={} reward={} tip={}",
-                                Long.toUnsignedString(playerId), Long.toUnsignedString(r.rewardId()), rejectedTip);
-                        if (failedTip == 0) {
-                            failedTip = rejectedTip == com.game.table.MailErrorTip.mail_error.kMailRecipientBoxFull_VALUE
-                                    ? rejectedTip : ERR_INTERNAL;
-                        }
-                        continue;
-                    } catch (Exception mailErr) {
-                        log.error("[tournament] send reward mail failed player={} reward={}: {}",
-                                Long.toUnsignedString(playerId), Long.toUnsignedString(r.rewardId()), mailErr.getMessage());
-                        if (failedTip == 0) failedTip = ERR_INTERNAL;
-                        continue;
-                    }
-                    if (mailId == 0L) {
-                        log.error("[tournament] send reward mail returned empty mail_id player={} reward={}",
-                                Long.toUnsignedString(playerId), Long.toUnsignedString(r.rewardId()));
-                        if (failedTip == 0) failedTip = ERR_INTERNAL;
-                        continue;
-                    }
-                }
-                try {
-                    claimed.add(store.markRewardClaimed(r.seasonId(), playerId, r.tierKind(), mailId));
-                } catch (TournamentStore.DomainException domErr) {
-                    if (failedTip == 0) failedTip = domErr.tipId();
-                } catch (SQLException sqlErr) {
-                    log.error("[tournament] markRewardClaimed failed player={} reward={} mail={}: {}",
-                            Long.toUnsignedString(playerId), Long.toUnsignedString(r.rewardId()),
-                            Long.toUnsignedString(mailId), sqlErr.getMessage());
-                    if (failedTip == 0) failedTip = ERR_INTERNAL;
-                }
-            }
-            return ClaimTournamentRewardResponse.newBuilder()
-                    .setErrorMessage(tip(failedTip))
-                    .addAllClaimedRewards(claimed)
-                    .build();
-        } catch (TournamentStore.DomainException e) {
-            return ClaimTournamentRewardResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] claimReward failed player={}", Long.toUnsignedString(playerId), e);
-            return ClaimTournamentRewardResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
+    // ---- 观战喝彩 ----
 
-    public SendTournamentSpectateCheerResponse sendSpectateCheer(long playerId, SendTournamentSpectateCheerRequest req) {
-        if (playerId == 0L) {
-            return SendTournamentSpectateCheerResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+    private SendTournamentSpectateCheerResponse sendSpectateCheer(SessionContext session, SendTournamentSpectateCheerRequest req, Deadline deadline) {
+        long playerId = player(session);
+        long battleId = req.getBattleId();
+        SpectateRooms.Room room = battleId == 0L || !TournamentRules.isValidSpectateCheerPhrase(req.getPhraseId())
+                || !TournamentRules.isValidSpectateCheerSide(req.getSide()) ? null : rooms.load(battleId);
+        // 场上的人不能给这一场喝彩：人气条是观众的声音。只拦发、不拦拉，人气数与预设短语本来就向全体观众公开
+        if (room == null || !room.tournament() || room.participants().contains(playerId)) {
+            throw TournamentStore.reject(MatchErrorTip.match_error.kMatchTournamentSpectateCheerInvalid_VALUE);
         }
-        if (req.getBattleId() == 0L
-                || !TournamentRules.isValidSpectateCheerPhrase(req.getPhraseId())
-                || !TournamentRules.isValidSpectateCheerSide(req.getSide())
-                || !store.isTournamentBattle(req.getBattleId())) {
-            return SendTournamentSpectateCheerResponse.newBuilder()
-                    .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentSpectateCheerInvalid_VALUE))
-                    .build();
-        }
-        long now = store.nowMs();
-        TournamentSpectateCheerHub.SendOutcome outcome = cheerHub.send(
-                req.getBattleId(), playerId, "", req.getPhraseId(), req.getSide(), now);
-        if (outcome.invalidArg()) {
-            return SendTournamentSpectateCheerResponse.newBuilder()
-                    .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentSpectateCheerInvalid_VALUE))
-                    .build();
-        }
-        TournamentSpectateCheerHub.Snapshot snap = outcome.snapshot();
-        if (outcome.cooldownHit()) {
-            return SendTournamentSpectateCheerResponse.newBuilder()
-                    .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentSpectateCheerCooldown_VALUE))
-                    .setBattleId(snap.battleId())
-                    .setCountA(snap.countA())
-                    .setCountB(snap.countB())
-                    .setCooldownUntilMs(snap.cooldownUntilMs())
-                    .setServerTimeMs(snap.serverTimeMs())
-                    .build();
-        }
+        long nowMs = store.nowMs();
+        TournamentSpectateCheerHub.SendOutcome sent = cheers.send(battleId, playerId, req.getPhraseId(), req.getSide(), nowMs, deadline);
+        boolean cooling = sent.room() == null;
+        TournamentSpectateCheerHub.Room feed = cooling ? cheers.feed(battleId) : sent.room();
         return SendTournamentSpectateCheerResponse.newBuilder()
-                .setErrorMessage(tip(0))
-                .setBattleId(snap.battleId())
-                .setCountA(snap.countA())
-                .setCountB(snap.countB())
-                .setCooldownUntilMs(snap.cooldownUntilMs())
-                .addAllRecentCheers(snap.recentCheers())
-                .setServerTimeMs(snap.serverTimeMs())
-                .build();
+                .setErrorMessage(cooling ? tip(MatchErrorTip.match_error.kMatchTournamentSpectateCheerCooldown_VALUE) : OK)
+                .setBattleId(battleId).setCountA(feed.countA()).setCountB(feed.countB()).setCooldownUntilMs(sent.cooldownUntilMs())
+                .addAllRecentCheers(feed.after(0L)).setServerTimeMs(nowMs).build();
     }
 
-    public GetTournamentSpectateCheerResponse getSpectateCheer(long playerId, GetTournamentSpectateCheerRequest req) {
-        if (req.getBattleId() == 0L || !store.isTournamentBattle(req.getBattleId())) {
-            return GetTournamentSpectateCheerResponse.newBuilder()
-                    .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentSpectateCheerInvalid_VALUE))
-                    .build();
+    private GetTournamentSpectateCheerResponse getSpectateCheer(SessionContext session, GetTournamentSpectateCheerRequest req, Deadline deadline) {
+        long battleId = req.getBattleId();
+        if (battleId == 0L) {
+            throw TournamentStore.reject(MatchErrorTip.match_error.kMatchTournamentSpectateCheerInvalid_VALUE);
         }
-        long now = store.nowMs();
-        TournamentSpectateCheerHub.Snapshot snap = cheerHub.snapshot(req.getBattleId(), playerId, req.getAfterSeq(), now);
-        return GetTournamentSpectateCheerResponse.newBuilder()
-                .setErrorMessage(tip(0))
-                .setBattleId(snap.battleId())
-                .setCountA(snap.countA())
-                .setCountB(snap.countB())
-                .setCooldownUntilMs(snap.cooldownUntilMs())
-                .addAllRecentCheers(snap.recentCheers())
-                .setServerTimeMs(snap.serverTimeMs())
-                .build();
+        TournamentSpectateCheerHub.Room feed = cheers.feed(battleId);
+        // 本人的冷却只在刚进场时读：之后每次发送的应答都带着它，客户端自己倒数；还没人喝过彩，就没有人在冷却
+        long cooldownUntilMs = session.getPlayerId() != 0L && req.getAfterSeq() == 0L && !feed.recent().isEmpty()
+                ? cheers.cooldown(battleId, session.getPlayerId()) : 0L;
+        return GetTournamentSpectateCheerResponse.newBuilder().setErrorMessage(OK)
+                .setBattleId(battleId).setCountA(feed.countA()).setCountB(feed.countB()).setCooldownUntilMs(cooldownUntilMs)
+                .addAllRecentCheers(feed.after(req.getAfterSeq())).setServerTimeMs(store.nowMs()).build();
     }
 
-    public UpdateTournamentSquadEmblemResponse updateSquadEmblem(long playerId, UpdateTournamentSquadEmblemRequest req) {
-        if (playerId == 0L) {
-            return UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+    // ---- 开发期 GM ----
+
+    /**
+     * 把赛季时钟拨到当前阶段的结束时刻推进一步，走的是定时推进同一个入口。调用方看到的赛季与阶段和现状一致才推，不一致回现状：
+     * 重发不会连推两步，定时推进先走了一步也不会被跳过。
+     */
+    private GmAdvanceTournamentStageResponse gmAdvanceStage(SessionContext session, GmAdvanceTournamentStageRequest req, Deadline deadline) throws SQLException {
+        if (!gmAllowed) {
+            log.error("[tournament] GmAdvanceTournamentStage refused player={}: GM client RPCs are open only in the dev or test run mode",
+                    Long.toUnsignedString(session.getPlayerId()));
+            throw TournamentStore.reject(CommonErrorTip.common_error.kFeatureUnavailable_VALUE);
+        }
+        long playerId = player(session);
+        TournamentSeasonView season = store.currentSeason();
+        long stageEndMs = TournamentViews.stageEndMs(season);
+        if (season.getSeasonId() != req.getSeasonId() || season.getStage() != req.getExpectedStage() || stageEndMs == 0L) {
+            return gmReply(MatchErrorTip.match_error.kMatchTournamentStageClosed_VALUE, season);
         }
         try {
-            TournamentSquadView sq = store.updateSquadEmblem(playerId, req.getEmblemId());
-            return UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(tip(0)).setSquad(sq).build();
-        } catch (TournamentStore.DomainException e) {
-            return UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] updateSquadEmblem failed player={}", Long.toUnsignedString(playerId), e);
-            return UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
+            store.advanceSeason(stageEndMs, ids);
+        } catch (TournamentSeasons.GamesInFlightException e) {
+            return gmReply(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE, season);
+        } catch (SQLException | RuntimeException e) {
+            log.error("[tournament] GmAdvanceTournamentStage advance failed player={} season={} stage={}",
+                    Long.toUnsignedString(playerId), season.getSeasonId(), season.getStage(), e);
+            return gmReply(ERR_INTERNAL, season);
         }
+        TournamentSeasonView next = store.currentSeason();
+        if (next.getSeasonId() == season.getSeasonId() && next.getStage() == season.getStage()) {
+            // 时钟已拨到阶段结束却没走动：推进条件与这里对不上了，别让调用方以为推进了
+            log.error("[tournament] GmAdvanceTournamentStage did not move season={} stage={} at now={}", season.getSeasonId(), season.getStage(), stageEndMs);
+            return gmReply(ERR_INTERNAL, next);
+        }
+        log.info("[tournament] GmAdvanceTournamentStage player={} season={} {} -> season={} {}", Long.toUnsignedString(playerId),
+                season.getSeasonId(), season.getStage(), next.getSeasonId(), next.getStage());
+        return gmReply(0, next);
     }
 
-    public StartTournamentWarmupResponse startWarmup(long playerId, StartTournamentWarmupRequest req) {
-        if (playerId == 0L) {
-            return StartTournamentWarmupResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        long newMatchId = idGenerator.getAsLong();
-        try {
-            TournamentStore.PrepareMatchOutcome outcome = store.prepareWarmup(
-                    playerId, req.getTargetSquadId(), req.getLeylineElement(), req.getLineupPlayerIdsList(), newMatchId);
-            if (outcome.launch() == null) {
-                return StartTournamentWarmupResponse.newBuilder()
-                        .setErrorMessage(tip(0))
-                        .setMatch(outcome.match())
-                        .build();
-            }
-            if (launcher != null) {
-                long battleId = launchSpec(outcome.launch());
-                if (battleId == 0L) {
-                    return StartTournamentWarmupResponse.newBuilder()
-                            .setErrorMessage(tip(MatchErrorTip.match_error.kMatchTournamentMatchNotReady_VALUE))
-                            .setMatch(outcome.match())
-                            .build();
-                }
-                return StartTournamentWarmupResponse.newBuilder()
-                        .setErrorMessage(tip(0))
-                        .setMatch(outcome.match().toBuilder()
-                                .setBattleId(battleId)
-                                .setState(TournamentMatchState.TOURNAMENT_MATCH_STATE_IN_BATTLE)
-                                .build())
-                        .setBattleId(battleId)
-                        .build();
-            }
-            return StartTournamentWarmupResponse.newBuilder()
-                    .setErrorMessage(tip(0))
-                    .setMatch(outcome.match())
-                    .build();
-        } catch (TournamentStore.DomainException e) {
-            return StartTournamentWarmupResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] startWarmup failed player={}", Long.toUnsignedString(playerId), e);
-            return StartTournamentWarmupResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
+    private static GmAdvanceTournamentStageResponse gmReply(int tipId, TournamentSeasonView season) {
+        return GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(tipId)).setSeason(season).build();
     }
 
-    public PredictTournamentMatchResponse predictMatch(long playerId, PredictTournamentMatchRequest req) {
-        if (playerId == 0L) {
-            return PredictTournamentMatchResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentStore.PredictOutcome out = store.predictMatch(playerId, "", req.getMatchId(), req.getPredictedSquadId());
-            return PredictTournamentMatchResponse.newBuilder()
-                    .setErrorMessage(tip(0))
-                    .setMatchId(req.getMatchId())
-                    .setPredictedSquadId(req.getPredictedSquadId())
-                    .setPredictCountA(out.countA())
-                    .setPredictCountB(out.countB())
-                    .build();
-        } catch (TournamentStore.DomainException e) {
-            return PredictTournamentMatchResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] predictMatch failed player={} match={}",
-                    Long.toUnsignedString(playerId), Long.toUnsignedString(req.getMatchId()), e);
-            return PredictTournamentMatchResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
+    // ---- 协议表 ----
 
-    public GetTournamentPredictionBoardResponse getPredictionBoard(long playerId, GetTournamentPredictionBoardRequest req) {
-        try {
-            return store.loadPredictionBoard(req.getSeasonId(), playerId).toBuilder().setErrorMessage(tip(0)).build();
-        } catch (TournamentStore.DomainException e) {
-            return GetTournamentPredictionBoardResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] getPredictionBoard failed season={}", req.getSeasonId(), e);
-            return GetTournamentPredictionBoardResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public BanTournamentLeylineResponse banLeyline(long playerId, BanTournamentLeylineRequest req) {
-        if (playerId == 0L) {
-            return BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-        try {
-            TournamentMatchView match = store.banLeyline(playerId, req.getMatchId(), req.getLeylineElement());
-            return BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip(0)).setMatch(match).build();
-        } catch (TournamentStore.DomainException e) {
-            return BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] banLeyline failed player={} match={}",
-                    Long.toUnsignedString(playerId), Long.toUnsignedString(req.getMatchId()), e);
-            return BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
-    public GetTournamentHighlightsResponse getHighlights(GetTournamentHighlightsRequest req) {
-        try {
-            return store.loadHighlights(req.getSeasonId()).toBuilder().setErrorMessage(tip(0)).build();
-        } catch (TournamentStore.DomainException e) {
-            return GetTournamentHighlightsResponse.newBuilder().setErrorMessage(tip(e.tipId())).build();
-        } catch (SQLException e) {
-            log.error("[tournament] getHighlights failed season={}", req.getSeasonId(), e);
-            return GetTournamentHighlightsResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build();
-        }
-    }
-
+    /** 次序与 {@code MatchFeatureConfiguration} 按下标登记的 bean 对应，只在末尾追加。 */
     public List<MatchMethodHandler> clientHandlers() {
         return List.of(
-                handler(MatchMethods.GET_TOURNAMENT_OVERVIEW,
-                        (s, b) -> getOverview(pid(s), GetTournamentOverviewRequest.parseFrom(b)),
-                        () -> GetTournamentOverviewResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.CREATE_TOURNAMENT_SQUAD,
-                        (s, b) -> createSquad(pid(s), zone(s), CreateTournamentSquadRequest.parseFrom(b)),
-                        () -> CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.INVITE_TOURNAMENT_MEMBER,
-                        (s, b) -> inviteMember(pid(s), InviteTournamentMemberRequest.parseFrom(b)),
-                        () -> InviteTournamentMemberResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.RESPOND_TOURNAMENT_INVITE,
-                        (s, b) -> respondInvite(pid(s), zone(s), RespondTournamentInviteRequest.parseFrom(b)),
-                        () -> RespondTournamentInviteResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.LEAVE_TOURNAMENT_SQUAD,
-                        (s, b) -> leaveSquad(pid(s), LeaveTournamentSquadRequest.parseFrom(b)),
-                        () -> LeaveTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.UPDATE_TOURNAMENT_LINEUP,
-                        (s, b) -> updateLineup(pid(s), UpdateTournamentLineupRequest.parseFrom(b)),
-                        () -> UpdateTournamentLineupResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.REGISTER_TOURNAMENT_SQUAD,
-                        (s, b) -> {
-                            RegisterTournamentSquadRequest.parseFrom(b);
-                            return registerSquad(pid(s));
-                        },
-                        () -> RegisterTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.LIST_TOURNAMENT_STANDINGS,
-                        (s, b) -> listStandings(pid(s), ListTournamentStandingsRequest.parseFrom(b)),
-                        () -> ListTournamentStandingsResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.START_TOURNAMENT_MATCH,
-                        (s, b) -> startMatch(pid(s), StartTournamentMatchRequest.parseFrom(b)),
-                        () -> StartTournamentMatchResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.CHEER_TOURNAMENT_SQUAD,
-                        (s, b) -> cheerSquad(pid(s), CheerTournamentSquadRequest.parseFrom(b)),
-                        () -> CheerTournamentSquadResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.CLAIM_TOURNAMENT_REWARD,
-                        (s, b) -> claimReward(pid(s), ClaimTournamentRewardRequest.parseFrom(b)),
-                        () -> ClaimTournamentRewardResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.SEND_TOURNAMENT_SPECTATE_CHEER,
-                        (s, b) -> sendSpectateCheer(pid(s), SendTournamentSpectateCheerRequest.parseFrom(b)),
-                        () -> SendTournamentSpectateCheerResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.GET_TOURNAMENT_SPECTATE_CHEER,
-                        (s, b) -> getSpectateCheer(pid(s), GetTournamentSpectateCheerRequest.parseFrom(b)),
-                        () -> GetTournamentSpectateCheerResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.UPDATE_TOURNAMENT_SQUAD_EMBLEM,
-                        (s, b) -> updateSquadEmblem(pid(s), UpdateTournamentSquadEmblemRequest.parseFrom(b)),
-                        () -> UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.START_TOURNAMENT_WARMUP,
-                        (s, b) -> startWarmup(pid(s), StartTournamentWarmupRequest.parseFrom(b)),
-                        () -> StartTournamentWarmupResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.PREDICT_TOURNAMENT_MATCH,
-                        (s, b) -> predictMatch(pid(s), PredictTournamentMatchRequest.parseFrom(b)),
-                        () -> PredictTournamentMatchResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.GET_TOURNAMENT_PREDICTION_BOARD,
-                        (s, b) -> getPredictionBoard(pid(s), GetTournamentPredictionBoardRequest.parseFrom(b)),
-                        () -> GetTournamentPredictionBoardResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.BAN_TOURNAMENT_LEYLINE,
-                        (s, b) -> banLeyline(pid(s), BanTournamentLeylineRequest.parseFrom(b)),
-                        () -> BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.GET_TOURNAMENT_HIGHLIGHTS,
-                        (s, b) -> getHighlights(GetTournamentHighlightsRequest.parseFrom(b)),
-                        () -> GetTournamentHighlightsResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build()),
-                handler(MatchMethods.GM_ADVANCE_TOURNAMENT_STAGE,
-                        (s, b) -> gmAdvanceStage(pid(s), GmAdvanceTournamentStageRequest.parseFrom(b)),
-                        () -> GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip(ERR_INTERNAL)).build())
-        );
+                rpc(MatchMethods.GET_TOURNAMENT_OVERVIEW, GetTournamentOverviewRequest.parser(),
+                        tip -> GetTournamentOverviewResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> store.loadOverview(player(s), req.getIncludeHistory()).toBuilder().setErrorMessage(OK).build()),
+                rpc(MatchMethods.CREATE_TOURNAMENT_SQUAD, CreateTournamentSquadRequest.parser(),
+                        tip -> CreateTournamentSquadResponse.newBuilder().setErrorMessage(tip).build(), this::createSquad),
+                rpc(MatchMethods.INVITE_TOURNAMENT_MEMBER, InviteTournamentMemberRequest.parser(),
+                        tip -> InviteTournamentMemberResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> InviteTournamentMemberResponse.newBuilder().setErrorMessage(OK)
+                                .setInvite(store.inviteMember(player(s), req.getTargetPlayerId(), publicName(player(s)))).build()),
+                rpc(MatchMethods.RESPOND_TOURNAMENT_INVITE, RespondTournamentInviteRequest.parser(),
+                        tip -> RespondTournamentInviteResponse.newBuilder().setErrorMessage(tip).build(), this::respondInvite),
+                rpc(MatchMethods.LEAVE_TOURNAMENT_SQUAD, LeaveTournamentSquadRequest.parser(),
+                        tip -> LeaveTournamentSquadResponse.newBuilder().setErrorMessage(tip).build(), this::leaveSquad),
+                rpc(MatchMethods.UPDATE_TOURNAMENT_LINEUP, UpdateTournamentLineupRequest.parser(),
+                        tip -> UpdateTournamentLineupResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> UpdateTournamentLineupResponse.newBuilder().setErrorMessage(OK)
+                                .setSquad(store.updateLineup(player(s), req.getStarterPlayerIdsList())).build()),
+                rpc(MatchMethods.REGISTER_TOURNAMENT_SQUAD, RegisterTournamentSquadRequest.parser(),
+                        tip -> RegisterTournamentSquadResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> RegisterTournamentSquadResponse.newBuilder().setErrorMessage(OK).setSquad(store.registerSquad(player(s))).build()),
+                rpc(MatchMethods.LIST_TOURNAMENT_STANDINGS, ListTournamentStandingsRequest.parser(),
+                        tip -> ListTournamentStandingsResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> store.listStandings(req.getSeasonId(), s.getPlayerId(), req.getPage(), req.getPageSize())
+                                .toBuilder().setErrorMessage(OK).build()),
+                rpc(MatchMethods.START_TOURNAMENT_MATCH, StartTournamentMatchRequest.parser(),
+                        tip -> StartTournamentMatchResponse.newBuilder().setErrorMessage(tip).build(), this::startMatch),
+                rpc(MatchMethods.CHEER_TOURNAMENT_SQUAD, CheerTournamentSquadRequest.parser(),
+                        tip -> CheerTournamentSquadResponse.newBuilder().setErrorMessage(tip).build(), this::cheerSquad),
+                rpc(MatchMethods.CLAIM_TOURNAMENT_REWARD, ClaimTournamentRewardRequest.parser(),
+                        tip -> ClaimTournamentRewardResponse.newBuilder().setErrorMessage(tip).build(), this::claimReward),
+                rpc(MatchMethods.SEND_TOURNAMENT_SPECTATE_CHEER, SendTournamentSpectateCheerRequest.parser(),
+                        tip -> SendTournamentSpectateCheerResponse.newBuilder().setErrorMessage(tip).build(), this::sendSpectateCheer, cheerSenders),
+                rpc(MatchMethods.GET_TOURNAMENT_SPECTATE_CHEER, GetTournamentSpectateCheerRequest.parser(),
+                        tip -> GetTournamentSpectateCheerResponse.newBuilder().setErrorMessage(tip).build(), this::getSpectateCheer),
+                rpc(MatchMethods.UPDATE_TOURNAMENT_SQUAD_EMBLEM, UpdateTournamentSquadEmblemRequest.parser(),
+                        tip -> UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> UpdateTournamentSquadEmblemResponse.newBuilder().setErrorMessage(OK)
+                                .setSquad(store.updateSquadEmblem(player(s), req.getEmblemId())).build()),
+                rpc(MatchMethods.START_TOURNAMENT_WARMUP, StartTournamentWarmupRequest.parser(),
+                        tip -> StartTournamentWarmupResponse.newBuilder().setErrorMessage(tip).build(), this::startWarmup),
+                rpc(MatchMethods.PREDICT_TOURNAMENT_MATCH, PredictTournamentMatchRequest.parser(),
+                        tip -> PredictTournamentMatchResponse.newBuilder().setErrorMessage(tip).build(), this::predictMatch),
+                rpc(MatchMethods.GET_TOURNAMENT_PREDICTION_BOARD, GetTournamentPredictionBoardRequest.parser(),
+                        tip -> GetTournamentPredictionBoardResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> store.loadPredictionBoard(req.getSeasonId(), s.getPlayerId()).toBuilder().setErrorMessage(OK).build()),
+                rpc(MatchMethods.BAN_TOURNAMENT_LEYLINE, BanTournamentLeylineRequest.parser(),
+                        tip -> BanTournamentLeylineResponse.newBuilder().setErrorMessage(tip).build(), this::banLeyline),
+                rpc(MatchMethods.GET_TOURNAMENT_HIGHLIGHTS, GetTournamentHighlightsRequest.parser(),
+                        tip -> GetTournamentHighlightsResponse.newBuilder().setErrorMessage(tip).build(),
+                        (s, req, d) -> store.loadHighlights(req.getSeasonId()).toBuilder().setErrorMessage(OK).build()),
+                rpc(MatchMethods.GM_ADVANCE_TOURNAMENT_STAGE, GmAdvanceTournamentStageRequest.parser(),
+                        tip -> GmAdvanceTournamentStageResponse.newBuilder().setErrorMessage(tip).build(), this::gmAdvanceStage));
     }
 
+    /** 一条协议的正常路径；规则不允许抛 {@link DomainException}，别的异常都是故障。 */
     @FunctionalInterface
-    private interface BodyHandler {
-        com.google.protobuf.Message handle(SessionContext s, ByteString b) throws InvalidProtocolBufferException;
+    private interface Call<Q> {
+        MessageLite answer(SessionContext session, Q request, Deadline deadline) throws SQLException;
     }
 
-    private static MatchMethodHandler handler(String method, BodyHandler fn, java.util.function.Supplier<com.google.protobuf.Message> overload) {
+    private static <Q> MatchMethodHandler rpc(String method, Parser<Q> request, Function<TipInfoMessage, MessageLite> refused, Call<Q> call) {
+        return rpc(method, request, refused, call, null);
+    }
+
+    /** @param refused 只带提示码的应答；{@code executor} 为 null 用公用的工作线程 */
+    private static <Q> MatchMethodHandler rpc(String method, Parser<Q> request, Function<TipInfoMessage, MessageLite> refused, Call<Q> call, Executor executor) {
         return new MatchMethodHandler() {
             @Override
             public String method() {
@@ -760,23 +498,48 @@ public final class TournamentService {
             }
 
             @Override
-            public Reply handle(SessionContext s, ByteString b, Deadline d) throws InvalidProtocolBufferException {
-                return Reply.body(fn.handle(s, b));
+            public Executor executor() {
+                return executor;
+            }
+
+            @Override
+            public Reply handle(SessionContext session, ByteString body, Deadline deadline) throws InvalidProtocolBufferException {
+                Q parsed = request.parseFrom(body);
+                int tipId = ERR_INTERNAL;
+                try {
+                    return Reply.body(call.answer(session, parsed, deadline));
+                } catch (DomainException e) {
+                    tipId = e.tipId();
+                    if (tipId == ERR_INTERNAL) {
+                        log.error("[tournament] {} refused by an internal check player={}", method, Long.toUnsignedString(session.getPlayerId()));
+                    }
+                } catch (SQLException | RuntimeException e) {
+                    log.error("[tournament] {} failed player={}", method, Long.toUnsignedString(session.getPlayerId()), e);
+                }
+                return Reply.body(refused.apply(tip(tipId)));
             }
 
             @Override
             public Reply onOverload() {
-                return Reply.body(overload.get());
+                return Reply.body(refused.apply(tip(ERR_INTERNAL)));
             }
         };
     }
 
-    private static long pid(SessionContext s) {
-        return s == null ? 0L : s.getPlayerId();
+    /** 本人；会话还没进游戏就拒。 */
+    private static long player(SessionContext session) {
+        if (session.getPlayerId() == 0L) {
+            throw TournamentStore.reject(ERR_INTERNAL);
+        }
+        return session.getPlayerId();
     }
 
-    private static int zone(SessionContext s) {
-        return s == null ? 0 : s.getZoneId();
+    private long nextId() {
+        long id = ids.getAsLong();
+        if (id == 0L) {
+            throw new IllegalStateException("permanent id allocation failed");
+        }
+        return id;
     }
 
     private static TipInfoMessage tip(int id) {

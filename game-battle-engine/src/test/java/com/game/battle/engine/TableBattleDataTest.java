@@ -55,7 +55,7 @@ class TableBattleDataTest {
     @BeforeAll
     static void loadRealTables() {
         tables = ConfigTables.load(TABLES);
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
     }
 
     // ---- 移植 tdp_test.cpp ----
@@ -251,7 +251,7 @@ class TableBattleDataTest {
         rewriteFirstRow(dir, SkillRows.SHEET, SkillRows.DATA_FILE, SkillTable.parser(),
                 row -> ((SkillTable) row).toBuilder().setDamage("random()*level").build());
         ConfigTables withRandom = ConfigTables.load(dir); // 表达式本身合法，加载通过
-        assertThatThrownBy(() -> new TableBattleData(withRandom))
+        assertThatThrownBy(() -> new TableBattleData(withRandom, TestTables.rewardConfig()))
                 .isInstanceOf(TableLoadException.class)
                 .hasMessageContaining("Skill")
                 .hasMessageContaining("damage")
@@ -264,17 +264,20 @@ class TableBattleDataTest {
         rewriteFirstRow(dir, BuffRows.SHEET, BuffRows.DATA_FILE, BuffTable.parser(),
                 row -> ((BuffTable) row).toBuilder().setHealthRegeneration("RANDOM ( ) * level").build());
         ConfigTables withRandom = ConfigTables.load(dir);
-        assertThatThrownBy(() -> new TableBattleData(withRandom))
+        assertThatThrownBy(() -> new TableBattleData(withRandom, TestTables.rewardConfig()))
                 .isInstanceOf(TableLoadException.class)
                 .hasMessageContaining("health_regeneration");
     }
 
     @Test
-    void 引擎不读的bonus_damage列不检查random() throws IOException {
+    void buff附伤公式调用random时构造即拒绝() throws IOException {
         Path dir = copyTables();
         rewriteFirstRow(dir, BuffRows.SHEET, BuffRows.DATA_FILE, BuffTable.parser(),
                 row -> ((BuffTable) row).toBuilder().setBonusDamage("random()").build());
-        new TableBattleData(ConfigTables.load(dir));
+        ConfigTables withRandom = ConfigTables.load(dir);
+        assertThatThrownBy(() -> new TableBattleData(withRandom, TestTables.rewardConfig()))
+                .isInstanceOf(TableLoadException.class)
+                .hasMessageContaining("bonus_damage");
     }
 
     @Test

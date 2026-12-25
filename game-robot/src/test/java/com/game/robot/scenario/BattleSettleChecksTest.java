@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.tuple;
 import com.game.proto.BagInfo;
 import com.game.proto.BagItemInfo;
 import com.game.proto.BaseAttributesComp;
+import com.game.proto.BattleCurrencyGain;
 import com.game.proto.BattleEndS2C;
 import com.game.proto.BattleItemEntry;
 import com.game.proto.BattleMonsterDefeat;
@@ -178,6 +179,50 @@ class BattleSettleChecksTest {
                 .contains("outcome");
         assertThat(BattleSettleChecks.lobbyEndMismatch(direct.toBuilder().setSettlement(settlement.toBuilder().setGoldGain(1)).build(), direct))
                 .contains("settlement");
+    }
+
+    // ------------------------------------------------------------------ 结算的收益
+
+    private static BattleCurrencyGain currency(int type, long amount) {
+        return BattleCurrencyGain.newBuilder().setCurrencyType(type).setAmount(amount).build();
+    }
+
+    @Test
+    void 结算里明写的银两_集合非空只认集合_为空才看旧字段() {
+        assertThat(BattleSettleChecks.explicitSilver(BattleSettlementData.newBuilder().setGoldGain(22).build())).isEqualTo(22);
+        assertThat(BattleSettleChecks.explicitSilver(BattleSettlementData.newBuilder().setGoldGain(22).addCurrencyGains(currency(1, 10))
+                .addCurrencyGains(currency(0, 100)).build())).as("两处不叠加").isEqualTo(100);
+        assertThat(BattleSettleChecks.explicitSilver(BattleSettlementData.newBuilder().setGoldGain(22).addCurrencyGains(currency(1, 10)).build()))
+                .as("集合里没有银两就是没有").isZero();
+    }
+
+    @Test
+    void 期望钱包_银两按实际入账的数_其余币种按条目原样() {
+        BattleSettlementData settlement = BattleSettlementData.newBuilder().addCurrencyGains(currency(0, 100)).addCurrencyGains(currency(1, 10))
+                .addCurrencyGains(currency(2, 20)).build();
+
+        assertThat(BattleSettleChecks.expectedCurrencies(List.of(500L, 1L, 2L, 3L), settlement, 600)).containsExactly(1100L, 11L, 22L, 3L);
+        assertThat(BattleSettleChecks.expectedCurrencies(List.of(500L, 1L, 2L, 3L), BattleSettlementData.getDefaultInstance(), 0))
+                .containsExactly(500L, 1L, 2L, 3L);
+    }
+
+    @Test
+    void 单人局收益_同基线battleSmokeSoloRewardError的各种情形() {
+        BattleEndS2C win = BattleEndS2C.newBuilder().setBattleId(7).setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN).setLevelBefore(3)
+                .setLevelAfter(4).setExpGain(1000).setTotalExpAfter(1500).setSilverGain(600).build();
+        BattleEndS2C lose = BattleEndS2C.newBuilder().setBattleId(7).setOutcome(eBattleOutcome.BATTLE_OUTCOME_SIDE_B_WIN).build();
+
+        assertThat(BattleSettleChecks.soloRewardProblem(win)).isNull();
+        assertThat(BattleSettleChecks.soloRewardProblem(win.toBuilder().setSilverGain(0).setBattleSilverDiminished(true).build()))
+                .as("银两封顶带标记").isNull();
+        assertThat(BattleSettleChecks.soloRewardProblem(win.toBuilder().setLevelBefore(85).setLevelAfter(85).build())).as("满级照加经验").isNull();
+        assertThat(BattleSettleChecks.soloRewardProblem(lose)).isNull();
+
+        assertThat(BattleSettleChecks.soloRewardProblem(win.toBuilder().setExpGain(0).build())).contains("exp_gain=0");
+        assertThat(BattleSettleChecks.soloRewardProblem(win.toBuilder().setTotalExpAfter(10).build())).contains("total_exp_after=10");
+        assertThat(BattleSettleChecks.soloRewardProblem(win.toBuilder().setLevelAfter(2).build())).contains("level_after=2");
+        assertThat(BattleSettleChecks.soloRewardProblem(win.toBuilder().setSilverGain(0).build())).contains("silver_gain=0");
+        assertThat(BattleSettleChecks.soloRewardProblem(lose.toBuilder().setExpGain(1000).build())).contains("没有打赢");
     }
 
     // ------------------------------------------------------------------ 第 13 步：逐闸的指标

@@ -18,6 +18,8 @@ import com.game.proto.BaseAttributesComp;
 import com.game.proto.BattleAction;
 import com.game.proto.BattleItemEntry;
 import com.game.proto.BattlePlayerSnapshot;
+import com.game.proto.BattleReplay;
+import com.game.proto.BattleReplayEnvelope;
 import com.game.proto.BattleRouting;
 import com.game.proto.BattleSettlementData;
 import com.game.proto.CreateBattleRequest;
@@ -30,10 +32,12 @@ import com.game.proto.eSpectateVisibility;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Parser;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.OptionalInt;
+import java.util.zip.GZIPInputStream;
 
 /**
  * 房间服务的组件测试装配（battle-node-spec §13.2）：真引擎 + {@link FakeBattleData}、{@link ManualBattleScheduler}（虚拟时间 + 同步墙钟）、
@@ -62,6 +66,15 @@ final class RoomHarness {
     static final int PVP_1V1 = 3;
     static final int PVE_SOLO = 4;
     static final int PVE_TEAM = 5;
+
+    /** 按客户端的读法解开战报（服务端只写不读），顺带核对外壳写的原始长度。 */
+    static BattleReplay decodeReplay(BattleReplayEnvelope envelope) throws IOException {
+        try (GZIPInputStream in = new GZIPInputStream(envelope.getPayload().newInput())) {
+            byte[] raw = in.readAllBytes();
+            assertThat(raw).hasSize(envelope.getRawBytes());
+            return BattleReplay.parseFrom(raw);
+        }
+    }
 
     /** 出站记录的种类。 */
     enum Kind { LOBBY, FRAME, CLOSE, KILL, CONFIRM, SETTLEMENT, RESULT, ACTIVITY_RESULT }
@@ -249,6 +262,11 @@ final class RoomHarness {
         CreateBattleResponse response = service().createBattle(request.build(), RoomOrigin.MATCH);
         assertThat(response.hasErrorMessage()).as("建房应当成功: %s", response).isFalse();
         return response;
+    }
+
+    /** 指令已经齐了：让计时器开打；上一回合还在演就先推进到收集阶段开始。结算一律走计时器，不在提交的调用栈里发生。 */
+    void startReadyRound(long battleId) {
+        scheduler.advanceTo(Math.max(now(), service().room(battleId).actionWindowStartMs));
     }
 
     static BattleAction action(eBattleActionType type, long target) {

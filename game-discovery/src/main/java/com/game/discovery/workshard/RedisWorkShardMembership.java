@@ -1,5 +1,6 @@
 package com.game.discovery.workshard;
 
+import com.game.common.release.ReleaseTrack;
 import com.game.common.workshard.WorkShard;
 import com.game.discovery.RedisKeys;
 import java.util.Collection;
@@ -19,8 +20,8 @@ import org.slf4j.LoggerFactory;
  * 基于 Redis ZSET 的 64 片 HRW 后台分工活跃成员跟踪器。
  *
  * <p>stable 副本每 5 秒续期一次（TTL 15 秒）并刷新本地 {@link WorkShard.Membership}；
- * canary 副本（{@code track="canary"}）不入成员表，避免未承载常规后台工作的灰度实例占片；
- * Redis 暂时抖动超过 30 秒时 {@link WorkShard.Membership} 自动回落到全片保活。
+ * 金丝雀副本（{@link ReleaseTrack#ENV_NAME}）不入成员表、也一片都不做，Redis 读不到时同样不做；
+ * Redis 暂时抖动超过 30 秒时 stable 副本的 {@link WorkShard.Membership} 自动回落到全片保活。
  */
 public final class RedisWorkShardMembership implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(RedisWorkShardMembership.class);
@@ -37,19 +38,22 @@ public final class RedisWorkShardMembership implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public RedisWorkShardMembership(RedissonClient redis, RedisKeys keys, String service, int zoneId,
-            String instanceId, String track) {
-        this(redis, keys, service, zoneId, instanceId, track, System::currentTimeMillis);
+            String instanceId) {
+        this(redis, keys, service, zoneId, instanceId, ReleaseTrack.fromEnv(), System::currentTimeMillis);
     }
 
     RedisWorkShardMembership(RedissonClient redis, RedisKeys keys, String service, int zoneId,
-            String instanceId, String track, LongSupplier clockMs) {
+            String instanceId, ReleaseTrack track, LongSupplier clockMs) {
         this.redis = Objects.requireNonNull(redis, "redis");
         this.key = Objects.requireNonNull(keys, "keys").workShardMembers(service, zoneId);
         this.instanceId = instanceId == null ? "" : instanceId.strip();
-        this.registerSelf = !this.instanceId.isEmpty() && !"canary".equalsIgnoreCase(track == null ? "" : track.strip());
+        this.registerSelf = !this.instanceId.isEmpty() && track.runsGlobalBackgroundWork();
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.membership = new WorkShard.Membership(WorkShard.DEFAULT_STALE_AFTER_MS, this.clockMs);
         this.membership.setSelf(this.instanceId);
+        if (!track.runsGlobalBackgroundWork()) {
+            this.membership.ownNothing();
+        }
         this.scheduler = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofPlatform().daemon(true).name("workshard-" + service + "-" + zoneId).factory());
     }

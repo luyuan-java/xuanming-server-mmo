@@ -39,7 +39,7 @@ class BossTrialV2BattleEngineTest {
     @BeforeAll
     static void loadTables() {
         tables = ConfigTables.load(Path.of("../config-data/tables"));
-        data = new TableBattleData(tables);
+        data = new TableBattleData(tables, TestTables.rewardConfig());
 
         for (SkillTable s : tables.skill().all()) {
             if (s.getBattleModel() != 1 || s.getAbilityKind() != 1 || (s.getCasterMask() & 1) == 0) {
@@ -176,6 +176,40 @@ class BossTrialV2BattleEngineTest {
         assertThat(v1R2.getState().getBossExposedPct()).isZero();
     }
 
+    /** 本回合战斗按出手次数留时间：一次重劈点名两人，客户端是一下一下播的，要算两次。 */
+    @Test
+    void 三人局重劈点名两人_出手次数等于战斗阶段播出的组数() {
+        CreateBattleRequest.Builder req = CreateBattleRequest.newBuilder()
+                .setBattleId(9803L)
+                .setBattleConfigId(101)
+                .setMatchMode(MatchMode.MATCH_MODE_PVE_TEAM_VALUE)
+                .setSeed(1003L);
+        for (long id = 3001L; id <= 3003L; id++) {
+            req.addPlayers(player(id, 80_000L, 900L, 200L, 200L));
+        }
+        TurnBattleEngine eng = ((BattleStart.Started) TurnBattleEngine.start(req.build(), data)).engine();
+        BattleAction defend = BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build();
+        for (long id = 3001L; id <= 3003L; id++) {
+            eng.submitAction(id, defend);
+        }
+        eng.resolveCurrentRound(); // R1 预告，R2 兑现
+        long bossId = findMonsterId(eng.buildStateSnapshot(), 101, true);
+        assertThat(eng.buildStateSnapshot().getTelegraphsList())
+                .filteredOn(t -> t.getIntentKind() == BattleConstants.TELEGRAPH_KIND_SLOW_CLEAVE)
+                .singleElement().satisfies(t -> assertThat(t.getTargetActorIdsList()).hasSize(2));
+
+        for (long id = 3001L; id <= 3003L; id++) {
+            eng.submitAction(id, defend);
+        }
+        TurnResultS2C r2 = eng.resolveCurrentRound();
+        List<BattleEventItem> fight = r2.getEventsList().subList(0, r2.getRoundEndEventBegin());
+        assertThat(fight).filteredOn(e -> e.getEventType() == eBattleEventType.BATTLE_EVENT_ATTACK && e.getSourceId() == bossId)
+                .hasSize(2).extracting(BattleEventItem::getGroupId).doesNotHaveDuplicates();
+        // 0 组是开打前的回合初事件，不是谁的出手
+        assertThat((long) eng.lastActedCount())
+                .isEqualTo(fight.stream().map(BattleEventItem::getGroupId).filter(group -> group != 0).distinct().count());
+    }
+
     @Test
     void 回春早杀触发6反噬破绽与困难断脉气馁压制净化() {
         // 1. 普通回春 101：R2 发出回春预告后立即击杀回春护卫 -> 触发 6% 断疗反噬 + 破绽 35%
@@ -184,7 +218,7 @@ class BossTrialV2BattleEngineTest {
                 .setBattleConfigId(101)
                 .setMatchMode(MatchMode.MATCH_MODE_PVE_SOLO_VALUE)
                 .setSeed(2001L)
-                .addPlayers(player(1011L, 80_000L, 950L, 25_000L, 200L))
+                .addPlayers(player(1011L, 80_000L, 950L, 60_000L, 200L)) // 60 级入场的护卫气血是表值的 4.73 倍，要一刀打死
                 .build();
         TurnBattleEngine eng = ((BattleStart.Started) TurnBattleEngine.start(req, data)).engine();
         eng.submitAction(1011L, BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_DEFEND).build());
@@ -303,7 +337,8 @@ class BossTrialV2BattleEngineTest {
         assertThat(soloMonsters).hasSize(3);
         long baseRejuvHp = tables.monster().find(102).orElseThrow().getHealth();
         BattleActorState rejuvState = soloMonsters.stream().filter(m -> m.getMonsterTableId() == 102).findFirst().orElseThrow();
-        assertThat(rejuvState.getMaxHealth()).isEqualTo((baseRejuvHp * 75L) / 100L);
+        // 先压缩到 75%，再按入场等级（60 级 473%）与困难档（×135%）放大，合成一个万分比只取整一次
+        assertThat(rejuvState.getMaxHealth()).isEqualTo(baseRejuvHp * 75L / 100L * (473L * 135L) / 10_000L);
 
         // 确定退出：玩家选择逃跑必定成功，人宠原子离场
         soloEng.submitAction(3001L, BattleAction.newBuilder().setActionType(eBattleActionType.BATTLE_ACTION_FLEE).build());
@@ -431,7 +466,7 @@ class BossTrialV2BattleEngineTest {
                 .setMatchMode(MatchMode.MATCH_MODE_PVE_SOLO_VALUE)
                 .setSeed(6001L)
                 .setTrialContext(TrialBattleContext.newBuilder().setJournalEntryId(201).setTrialRuleVersion(1).build())
-                .addPlayers(player(5101L, 120_000L, 950L, 6000L, 200L))
+                .addPlayers(player(5101L, 120_000L, 950L, 20_000L, 200L)) // 灵障 = 首领气血（入场等级缩放后）的 12%，约 8800
                 .build();
         TurnBattleEngine barrierEng = ((BattleStart.Started) TurnBattleEngine.start(barrierReq, data)).engine();
         long barrierBossId = findMonsterId(barrierEng.buildStateSnapshot(), 104, true);

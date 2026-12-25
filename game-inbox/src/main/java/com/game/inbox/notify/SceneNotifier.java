@@ -70,11 +70,11 @@ public final class SceneNotifier implements Notifier {
             detail = outcome.detail();
         } catch (TimeoutException e) {
             result = NotifyResult.ERROR;
-            detail = "超时 " + timeout.toMillis() + " ms";
+            detail = "timed out after " + timeout.toMillis() + " ms";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             result = NotifyResult.ERROR;
-            detail = "被中断";
+            detail = "interrupted";
         } catch (ExecutionException | RuntimeException e) {
             result = NotifyResult.ERROR;
             detail = String.valueOf(e.getCause() != null ? e.getCause() : e);
@@ -82,7 +82,7 @@ public final class SceneNotifier implements Notifier {
         metrics.notifyResult(result);
         if (detail != null) {
             // player_id 只进日志，不进指标
-            log.warn("[PlayerInbox] 在线提醒没送到 player={} domain={} result={} settled={}：{}", Long.toUnsignedString(playerId),
+            log.warn("[PlayerInbox] online notify not delivered player={} domain={} result={} settled={}: {}", Long.toUnsignedString(playerId),
                     domain.getNumber(), result.label(), result.settled(), detail);
         }
         return result;
@@ -105,7 +105,7 @@ public final class SceneNotifier implements Notifier {
                 return Outcome.of(NotifyResult.AWAITING_PLACEMENT);
             }
             case ERROR -> {
-                return new Outcome(NotifyResult.ERROR, holder.detail() == null ? "位置记录状态未知" : holder.detail());
+                return new Outcome(NotifyResult.ERROR, holder.detail() == null ? "player location status is unknown" : holder.detail());
             }
             case ONLINE -> {
                 // 往下查目录
@@ -113,10 +113,10 @@ public final class SceneNotifier implements Notifier {
         }
         PlayerLocation location = holder.location();
         if (location == null || location.getZoneId() == 0) {
-            return new Outcome(NotifyResult.ERROR, "在线位置记录缺值或没写 zone");
+            return new Outcome(NotifyResult.ERROR, "online location record is missing or has no zone");
         }
         if (location.getSceneNodeId() == 0) {
-            return new Outcome(NotifyResult.NO_NODE, "位置记录没写节点号；交给落地拉取");
+            return new Outcome(NotifyResult.NO_NODE, "location record has no node id, left to the fetch on landing");
         }
         Optional<SceneNodeInfo> entry = nodes.findAsync(location.getZoneId(), location.getSceneNodeId())
                 .get(remaining(deadline), TimeUnit.NANOSECONDS);
@@ -125,13 +125,13 @@ public final class SceneNotifier implements Notifier {
         }
         SceneNodeInfo info = entry.get();
         if (info.getZoneId() != location.getZoneId() || info.getNodeId() != location.getSceneNodeId()) {
-            return new Outcome(NotifyResult.ERROR, "scene 节点目录条目与键不符");
+            return new Outcome(NotifyResult.ERROR, "scene directory entry does not match its key");
         }
         if (info.getRpcPort() == 0 || info.getRpcHost().isBlank() || Integer.compareUnsigned(info.getRpcPort(), 65535) > 0) {
-            return new Outcome(NotifyResult.NO_NODE, "节点目录条目不提供 RPC 端口（旧版本节点）；交给落地拉取");
+            return new Outcome(NotifyResult.NO_NODE, "scene directory entry has no RPC port (older node), left to the fetch on landing");
         }
         if (info.getInstanceId().isBlank()) {
-            return new Outcome(NotifyResult.EMPTY_UUID, "节点目录条目没有实例 id，不发（防僵尸契约）");
+            return new Outcome(NotifyResult.EMPTY_UUID, "scene directory entry has no instance id, not sent");
         }
         SceneInboxNotify request = SceneInboxNotify.newBuilder()
                 .setTargetInstanceId(info.getInstanceId())
@@ -143,9 +143,9 @@ public final class SceneNotifier implements Notifier {
                 request, left).get(remaining(deadline), TimeUnit.NANOSECONDS);
         return switch (reply == null ? com.game.api.proto.SceneInboxNotifyStatus.SCENE_INBOX_NOTIFY_UNSPECIFIED : reply.getStatus()) {
             case SCENE_INBOX_NOTIFY_ACCEPTED -> Outcome.of(NotifyResult.SENT);
-            case SCENE_INBOX_NOTIFY_NOT_HERE -> new Outcome(NotifyResult.NODE_MISSING, "目标节点回 NOT_HERE（节点号已换实例）");
-            case SCENE_INBOX_NOTIFY_OVERLOADED -> new Outcome(NotifyResult.ERROR, "目标节点在途已满");
-            default -> new Outcome(NotifyResult.ERROR, "目标节点回了不认识的状态");
+            case SCENE_INBOX_NOTIFY_NOT_HERE -> new Outcome(NotifyResult.NODE_MISSING, "target node answered NOT_HERE, its node id now belongs to another instance");
+            case SCENE_INBOX_NOTIFY_OVERLOADED -> new Outcome(NotifyResult.ERROR, "target node is overloaded");
+            default -> new Outcome(NotifyResult.ERROR, "target node answered an unknown status");
         };
     }
 

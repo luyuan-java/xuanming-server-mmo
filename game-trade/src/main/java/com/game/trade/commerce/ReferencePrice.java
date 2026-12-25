@@ -1,5 +1,6 @@
 package com.game.trade.commerce;
 
+import com.game.common.deadline.Deadline;
 import com.game.proto.trade.TradeAssetSelection;
 import com.game.proto.trade.TradeCommerceWorkflow;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -154,15 +155,37 @@ public final class ReferencePrice {
     }
 
     /**
-     * 直接复读 {@code trade_commerce} 中已结案的市场撮合子单（{@code kind=4, side=0, status=11}）计算中位参考价，
-     * 复用单一成交事实源，不额外引入缓存假行情。
+     * 同一件物品、同一个币种十秒内只算一次。一次最多读五千笔成交，摆摊界面每打开一次都现算的话，热门物品会把库拖慢。
+     */
+    public static final class CachedReader implements Reader {
+        private static final long TTL_MS = 10_000;
+
+        private record Key(int itemConfigId, int currencyType) {}
+
+        private final Reader source;
+        private final QuoteCache<Key, View> cache = new QuoteCache<>(TTL_MS);
+
+        public CachedReader(Reader source) {
+            this.source = Objects.requireNonNull(source, "source");
+        }
+
+        @Override
+        public View referencePrice(int itemConfigId, int currencyType, long nowMs) throws SQLException {
+            return cache.get(new Key(itemConfigId, currencyType),
+                    () -> source.referencePrice(itemConfigId, currencyType, nowMs), Deadline.after(QuoteCache.LOAD_MS));
+        }
+    }
+
+    /**
+     * 从 {@code trade_commerce} 里已结案的市场撮合子单（{@code kind=4, side=0, status=11}）现算中位参考价。
+     * 按成交结案时刻取：{@code updated_ms} 是调度键，会被别的写入改动，也没有能按它取某件物品的索引。
      */
     public static final class SqlReader implements Reader {
         private static final String QUERY =
-                "SELECT unit_price,quantity,updated_ms,workflow_proto FROM trade_commerce "
+                "SELECT unit_price,quantity,fill_settled_ms,workflow_proto FROM trade_commerce "
                         + "WHERE kind=4 AND side=0 AND status=? AND item_config_id=? AND currency_type=? "
-                        + "AND updated_ms>=? AND updated_ms<=? "
-                        + "ORDER BY updated_ms DESC,commerce_id DESC LIMIT ?";
+                        + "AND fill_settled_ms>=? AND fill_settled_ms<=? "
+                        + "ORDER BY fill_settled_ms DESC,commerce_id DESC LIMIT ?";
 
         private final DataSource source;
         private final long windowMs;
@@ -180,11 +203,12 @@ public final class ReferencePrice {
 
         @Override
         public View referencePrice(int itemConfigId, int currencyType, long nowMs) throws SQLException {
-            long floorMs = Long.compareUnsigned(nowMs, windowMs) > 0 ? nowMs - windowMs : 0L;
+            // 0 = 还没结案的成交，不进样本
+            long floorMs = Long.compareUnsigned(nowMs, windowMs) > 0 ? nowMs - windowMs : 1L;
             var samples = new java.util.ArrayList<MarketFillSample>(64);
             try (Connection c = source.getConnection();
                     var stmt = c.prepareStatement(QUERY)) {
-                stmt.setQueryTimeout(2);
+                stmt.setQueryTimeout((int) (QuoteCache.LOAD_MS / 1000));
                 stmt.setInt(1, CommerceRules.SETTLED);
                 stmt.setInt(2, itemConfigId);
                 stmt.setInt(3, currencyType);
@@ -195,7 +219,7 @@ public final class ReferencePrice {
                     while (rs.next()) {
                         long unitPrice = Long.parseUnsignedLong(rs.getString(1));
                         int qty = Integer.parseUnsignedInt(rs.getString(2));
-                        long updatedMs = Long.parseUnsignedLong(rs.getString(3));
+                        long settledMs = Long.parseUnsignedLong(rs.getString(3));
                         byte[] raw = rs.getBytes(4);
                         String sellerAcct = "";
                         String buyerAcct = "";
@@ -209,7 +233,7 @@ public final class ReferencePrice {
                             }
                         }
                         samples.add(new MarketFillSample(
-                                itemConfigId, currencyType, unitPrice, qty, sellerAcct, buyerAcct, updatedMs));
+                                itemConfigId, currencyType, unitPrice, qty, sellerAcct, buyerAcct, settledMs));
                     }
                 }
             }

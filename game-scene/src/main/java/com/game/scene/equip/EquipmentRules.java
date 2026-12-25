@@ -17,6 +17,8 @@ public final class EquipmentRules {
         this.tables = Objects.requireNonNull(tables); this.random = Objects.requireNonNull(random);
     }
     public EquipmentTables tables() { return tables; }
+    /** 本版本认识的装备类型：0 旧装备、1 基础、2 首饰、3 法宝；再往上是更新版本才有的，不许动。 */
+    public static boolean knownProfile(int equipProfile) { return Integer.compareUnsigned(equipProfile, 4) < 0; }
     private long below(long bound) {
         long value = random.applyAsLong(bound);
         return value < 0 || value >= bound ? bound - 1 : value;
@@ -43,10 +45,10 @@ public final class EquipmentRules {
 
     public EquipmentState newInstance(int configId) {
         var item = tables.item(configId);
-        if (item == null || item.getEquipKind() == 0 || item.getMaxStackSize() != 1) return null;
+        if (item == null || item.getEquipKind() == 0 || item.getMaxStackSize() != 1 || !knownProfile(item.getEquipProfile())) return null;
         var result = EquipmentState.newBuilder();
         var rule = tables.rule(item.getAffixRule());
-        if (rule == null || item.getAffixRule() == 0 || item.getAffixPool() == 0) return result.build();
+        if (rule == null || item.getEquipProfile() != 0 || item.getAffixRule() == 0 || item.getAffixPool() == 0) return result.build();
         Map<Integer, Candidate> byId = new LinkedHashMap<>();
         for (var entry : tables.pool(item.getAffixPool())) {
             var cap = tables.cap(entry.getAttrId(), item.getEquipLevel());
@@ -82,7 +84,6 @@ public final class EquipmentRules {
     public static final int V1_MAX_ENHANCE_LEVEL = 15;
     public static final int V1_ENHANCE_BONUS_PER_LEVEL = 200;
     public static final int V1_HIGH_ENHANCE_BONUS_PER_LEVEL = 100;
-    public static final int V1_TOP_ENHANCE_BONUS_PERMYRIAD = 2500;
     /** 控辅强化公平受益份额（万分比，对齐 C++ equip_attribute_rules.h）：奶盾 50%、控场命中 25%、速度永不缩放。 */
     public static final int V1_SUPPORT_ENHANCE_SHARE_PERMYRIAD = 5000;
     public static final int V1_CONTROL_ENHANCE_SHARE_PERMYRIAD = 2500;
@@ -126,7 +127,6 @@ public final class EquipmentRules {
                 && row.getSuccessRate() > 0 && row.getSuccessRate() < 10_000
                 && row.getPityLimit() > 0;
     }
-    public long bonus(int level) { return bonus(0, level); }
     public long bonus(int profileId, int level) {
         var row = tables.enhance(profileId, level);
         return row != null && (profileId == 0 || isEnhanceRowAvailable(row))
@@ -183,10 +183,6 @@ public final class EquipmentRules {
         return (int) Math.min(Integer.MAX_VALUE, scale(Integer.toUnsignedLong(valueBps), affixBonus));
     }
 
-    public static int maxV1FixedAffixEffectiveCap(int effect, int baseCapBps) {
-        return scaleV1FixedAffixByEnhance(1, effect, baseCapBps, V1_TOP_ENHANCE_BONUS_PERMYRIAD);
-    }
-
     public long v1ItemEnhanceBonusPermyriad(BagItem item) {
         if (item == null || item.equipment() == null) return 0L;
         var row = tables.item(item.configId());
@@ -196,7 +192,7 @@ public final class EquipmentRules {
 
     public List<AttributeValue> values(BagItem item) {
         var row = tables.item(item.configId());
-        if (row == null || row.getEquipKind() == 0) return List.of();
+        if (row == null || row.getEquipKind() == 0 || !knownProfile(row.getEquipProfile())) return List.of();
         List<AttributeValue> out = new ArrayList<>();
         int profile = row.getEquipProfile();
         long itemBonus = bonus(profile, level(item));

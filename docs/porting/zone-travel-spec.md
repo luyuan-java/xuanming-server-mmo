@@ -1,5 +1,11 @@
 # 跨 zone 传送（226）与重定向（124）、归属区路由（批次 5.4）移植统一规格：从 mmorpg 基线到 Java 版
 
+> **2026-12-24 订正（归属还被持有时进游戏）**：正文里「夺权撞 Held、等不到回 2005、客户端稍后重试」的说法都已作废：login 现在先受理，由 gate 隔 1–2 s 重发接着等，
+> 至多 35 s，进去就是 79 晚到，等不到推 23 {3023}；2005 只剩「同一角色的另一次进游戏在途」与「没问到归属在谁手里预算就用完」。以 `docs/design/architecture.md` §4.1「等归属的进游戏」、§7 第 2 步为准。
+>
+> **2026-12-25 订正（合服围栏）**：正文里的合服围栏 `ZoneMergeFence` 与检查点 F1 / F2 / F4、指标结果 `fenced` 已经整个删除，C++/Go 版同样删了；合服改成不停服、只写映射，见 `docs/design/live-zone-merge.md`。
+> scene-manager 因此不再连数据库。
+>
 > **基线**：mmorpg `26ceb70ca`（与 `contract/SOURCE.properties` 的 `mmorpg.commit` 相同）。**Java 侧**：HEAD `aa8b5b5`；工作区里批次 5.2（跨节点换图与归属交接）
 > 与 6.2（battle 节点）正在实现、尚未提交，恰好改着本批要动的文件（`ClientDispatcher`、`SceneWorld`、`ClientRequestHandler`、`PlayerStore`、`PlayerMapper`、
 > `node_link.proto`、`scene_directory.proto`、`start-slice.sh` 等）。**本稿引用的 Java 行号一律按工作树**（标「工作树」的会随实现漂移），引用时同时写类名 / 方法名。
@@ -436,7 +442,7 @@ handoff 标记 SET 是「不可回头点」：SET 发出之前一律可以解冻
 | 帮会合服闸 | `MergeFence` | 写 RPC | 14013 | 7.3 前恒放行 |
 
 **不是归属区的 zone**（不要混用）：`game:location` 的 zone（所在 zone，GO-5 用）；`game:presence` 的 zone（gate 的 zone，推送寻址，`architecture.md:134-148`）；
-`SessionContext.zone_id`（入口 zone）；审计流水 / 快照的 zone（所在进程 zone，同基线 `transaction_log_system.cpp:68`；Java `KafkaAssetAudit.java:37`）。
+`SessionContext.zone_id`（入口 zone）；审计流水 / 快照的 zone（所在进程 zone，同基线 `transaction_log_system.cpp:68`；Java `OutboxAssetAudit`）。
 **存盘不按归属区路由**：单库，基线 CZ-2 / CZ-3 / 不变量 2「回家不回档」（`travel.md:31`、`:79-85`）在 Java 按构造成立，scene 不需要为存盘持有归属区（`RoutePlayerEvent.home_zone_id` 无对应物）。
 
 ### 3.4 传送时什么变、什么不变
@@ -449,7 +455,7 @@ handoff 标记 SET 是「不可回头点」：SET 发出之前一律可以解冻
 | `game:presence` | A 的 gate 解绑时比较后删除 → B 的 gate 进场成功后登记 | 同 | `architecture.md:136-143` |
 | 会话 / 设备窗口 | A 的会话在客户端关旧连接后结束（login 只注销设备，`LoginClientMessageService.java:79-86`）；B 上是新会话 | 同 | — |
 | 帮会 / 交易 / 组队 / 好友的归属判定 | 不变（读 A） | 不变 | CZ-6（`travel.md:35`） |
-| 世界聊天 | Java 世界频道全服一条（`RedisKeys.chatWorldLog`），不受影响 | — | 基线按物理 zone，聊天批次的已有差异，本批不动 |
+| 世界聊天 | 世界频道全服一条（库表 `chat_send_authority`，流键不含区号），不受影响 | — | — |
 
 基线 travel_smoke T4「停留 35 s 不被误伤」（`travel_smoke_scenario.go:293-340`）守的是 home 区 30 s 断线租约到期后的收口；Java 没有会话登记的租约收口（`PARITY.md:91` ②），
 位置记录按 (epoch, 序号) 只收更新的写，按构造不会误伤，robot 仍保留这一步当回归护栏（§11.11）。
@@ -673,7 +679,7 @@ scene-manager 新增必填密钥 `GAME_GATE_TOKEN_SECRET`，缺失即拒绝启�
 | 2 | `scene_config_id ≠ 0` 且不是 World 表地图（表空不拦） | 3007 |
 | 3 | 战斗在途（6.3 钩子，现恒否） | 3025 |
 | 4 | `switching ≠ null`：TRAVEL 任一阶段或 5.2 FREEZING → **13000**；5.2 RESOLVING（63 / 5.3 镜像取号在途）→ **3014**（5.2 `switchInFlight` 的过期作废照旧，工作树 `SceneWorld.java:863-875`） | 13000 / 3014 |
-| 5 | 置 `PlayerSwitch{reason = TRAVEL, phase = PRECHECK, toZone, wantConf, deferred = call.defer(), deadline = now + team-check-timeout + 1 s 宽限}`，`TeamMembershipReader.readAsync(pid)`（`game-discovery/.../team/TeamMembershipReader.java:69`，其 javadoc `:14` 已写明「跨 zone 传送的在队即拒也用它」）**套 `orTimeout(game.scene.travel.team-check-timeout)`**（缺省 2 s；读者本身没有超时，只靠 Redisson 单命令最坏约 4.2 s，`architecture.md:607-609`），完成后投递回逻辑线程 | （延迟） |
+| 5 | 置 `PlayerSwitch{reason = TRAVEL, phase = PRECHECK, toZone, wantConf, deferred = call.defer(), deadline = now + team-check-timeout + 1 s 宽限}`，`TeamMembershipReader.readAsync(pid)`（一次 SQL 快照，在存储线程上跑）**套 `orTimeout(game.scene.travel.team-check-timeout)`**（缺省 2 s；读者本身没有超时），完成后投递回逻辑线程 | （延迟） |
 
 **组队读回到逻辑线程**：先核对 `playersById.get(id) == player ∧ switching == 这次`，不符就丢弃（会话已走，不必回应答）。
 - `teamId ≠ 0` → 清槽、回 **3026**；读失败 / 数据损坏 / 超时 → 清槽、回 **3027**（fail-closed，X4）。
@@ -736,7 +742,7 @@ scene-manager 新增必填密钥 `GAME_GATE_TOKEN_SECRET`，缺失即拒绝启�
 ```
 client    gate G1(z1)                源 scene S(z1)                 scene-manager             MySQL            Redis            gate G2(z2) / login / 目标 scene T(z2)
 226{2,c} ▶ forward ──CF──▶ 3024/3007/3025/在途 → PRECHECK；defer
-                            组队读 ──────────────────────────────────────────────────────────────▶ game:{team}:player
+                            组队读 ───────────────────────────────────────────▶ 组队表快照
                             ◀── 不在队 → 回 {0}；RESOLVING
  ◀ 226{0} ◀──── ToClient
                             selectTravelTarget ─Dubbo─▶ 计划 (z2,c)？挑 z2 gate（去重 / 剔排空）；签票据
@@ -912,7 +918,7 @@ client    gate G1(z1)                源 scene S(z1)                 scene-manag
 | game-gateway | 共用 | 18081 | `seed-zones` 必须 **[0] 与 [1] 一起**在命令行给（Spring 列表跨来源不合并）：`--game.gateway.seed-zones[0].zone-id=1 …[0].name=一区 …[0].status=OPEN … --game.gateway.seed-zones[1].zone-id=2 --game.gateway.seed-zones[1].name=二区 --game.gateway.seed-zones[1].status=OPEN --game.gateway.seed-zones[1].sort-order=2` |
 | game-gate | 1 | 11000 / — / — / 18103 | 不变 |
 | game-gate-z2 | 2 | 11010 / — / — / 18123 | `--game.zone-id=2 --game.gate.client-port=11010 --server.port=18123`；节点号也会是 1（按 zone 租约），用来测 MZ7 |
-| game-scene（+ 可选 game-scene-2） | 1 | 21000 / 21100 / 18104（21001 / 21101 / 18114） | 不变（5.2 的 `GAME_SCENE_NODES`，`:72-103`） |
+| game-scene（+ 可选 game-scene-2、game-scene-3） | 1 | 21000 / 21100 / 18104（21001 / 21101 / 18114，21002 / 21102 / 18124） | 不变（5.2 的 `GAME_SCENE_NODES`，`:72-103`） |
 | game-scene-z2 | 2 | 21010 / 21110 / 18115 | `--game.zone-id=2 --game.scene.link-port=21010 --game.scene.asset-rpc-port=21110 --server.port=18115 --game.scene.scene-manager-url=…`；等 zone 2 的 `game_scene_channels{state="active"} ≥ 1` |
 | friend / chat / team / guild / trade / data / battle / **match** | 共用 | 不变 | 不分 zone。game-match（6.4；Dubbo 20888 / 管理 18113）全服一份：两个区的 gate 都用缺省的 `game.dubbo.match-url` 指向同一个 game-match（spectate-spec §4.10） |
 
@@ -1275,7 +1281,7 @@ client    gate G1(z1)                源 scene S(z1)                 scene-manag
 > **2026-10-11：未运行。** 5.4 的生产代码已在 main，但本机（Windows）没有 Redis / MySQL / Kafka，双 zone 切片没有起过，下表**一条都没有跑**；PARITY 因此登记「Java 进行中」，跑完后补运行结论再改「已对齐」。
 > 下表的期望按实现核对过一遍，没有改动；与单测的对应关系见文末实现记录「证据」。
 > 关于「进不进 CI」：本节的用例（含故障注入）仍是手工 / IT、不进 CI。spectate-spec Q22 说的是另一件事——等 7.1b 的整栈 compose 就位后，把 robot 的 `battle-cross-zone`（以及 5.4 同意时的 `travel`）放进两 zone 覆盖文件里跑；
-> 6.5 没有做这一项（`deploy/compose/` 里还没有整栈文件），前置清单留给 7.1b。两处说法不冲突：进 CI 的只是 robot 的正常路径场景，本表不进。
+> 覆盖文件 `deploy/compose/two-zones.yaml` 2026-12-25 已落地，CI 只合成核对，还没有真起两个区跑这两个场景。两处说法不冲突：进 CI 的只是 robot 的正常路径场景，本表不进。
 
 | 编号 | 用例 | 期望 |
 |---|---|---|

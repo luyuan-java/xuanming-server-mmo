@@ -42,7 +42,7 @@ public class TeamDubboConfiguration {
     /** 整队开战的票据域端口：把 {@link MatchTeamService} 的应答翻译成 team 自己的词汇（team 段 tip 只归 game-team）。 */
     @Bean
     public TeamBattlePort teamBattlePort(MatchTeamService matchTeamService, @Value("${game.dubbo.match-url:}") String matchUrl) {
-        log.info("整队开战端口：game-match {}", matchUrl.isBlank() ? "经注册中心发现" : "直连 " + matchUrl);
+        log.info("Team match port: game-match {}", matchUrl.isBlank() ? "from the registry" : "at " + matchUrl);
         return new MatchTeamBattle(matchTeamService);
     }
 }

@@ -3,8 +3,10 @@
 #
 # 秘密只从环境变量注入，不写进本文件：
 #   GAME_DUBBO_SECRET    Dubbo 调用方鉴权密钥（必填，与 game-gate / game-team / game-battle / game-scene 一致；缺失即拒绝启动）
+#   MMORPG_INTERNAL_SECRET_SCENE  game-scene 查对局 SQL 终局的请求签名密钥（与 game-scene 一致）；没配时场景查终局一律被拒、战斗冻结只能等到续冻上限
 #   GAME_ADMIN_TOKEN     运维令牌（dev / test 管理口 /admin/match/dev/* 的 X-Game-Admin-Token）；不设则 /admin/** 一律 503
-#   GAME_MYSQL_PASSWORD  MySQL 密码（本机无密码的 root 可不设）
+#   MMORPG_MATCH_MANUAL_RESOLUTION_SECRET  人工处置滞留成局的请求签名密钥（与 game-gm-admin 一致）；与下面的 manual-resolution.environment 都配了才开
+#   MMORPG_SQL_USERNAME / MMORPG_SQL_PASSWORD  库账号，两个都必填（口令可以是空串）
 #
 # 数据：排队与票据、切磋记录、战斗落点记录、观战标记与可观战索引在 Redis（全部 game:{match}:* 一个 hash tag）；评分在 MySQL 库 <ns> 的两张表
 # （match_rating / match_rating_applied，经 game-pbmysql 建表）；对局结果从 Kafka topic game-battle-result-g<代次> 消费（game-battle 生产）。
@@ -24,7 +26,7 @@ spring:
   datasource:
     # 会话级 READ COMMITTED；STRICT_TRANS_TABLES；innodb_lock_wait_timeout=1（评分入账一局一笔事务，撞锁等待超时或死锁就整笔重跑，
     # 等更久只会拖住消费线程，match-spec §5.2；同帮会的取值）；useAffectedRows 与其他服务一致；socketTimeout 4 s。
-    url: "jdbc:mysql://127.0.0.1:3306/${game.namespace:game}?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',sql_mode='STRICT_TRANS_TABLES',innodb_lock_wait_timeout=1"
     username: ${MMORPG_SQL_USERNAME}
     password: ${MMORPG_SQL_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -43,7 +45,7 @@ spring:
 # 默认只绑本机，不要暴露到公网（dev 口在 prod 也注册、只回 403，令牌仍是第一道闸）。
 # /actuator/health 回 503（DOWN）的一种情况是发号租约真正丢失（健康组件 matchLease；同时 game_match_lease_lost = 1、日志里有一条 ERROR）：
 # 这时排队 157 与发起切磋 152 回 16004、凑单暂停、一切要发号的开局入口都拒，取消 / 查状态 / 补签照常——不会自愈，必须重启本进程
-# （有编排层的环境靠健康检查自动重启；本机切片要手工重启）。Redis 抖动造成的续期滞后不算 DOWN，恢复后自动恢复。
+# （K8s 靠存活探针 /actuator/health/liveness 自动重启；本机切片要手工重启）。Redis 抖动或中断造成的续期滞后不算 DOWN，恢复后自动恢复。
 server:
   port: ${SERVER_PORT:18113}
   address: ${GAME_MANAGEMENT_ADDRESS:127.0.0.1}
@@ -77,6 +79,16 @@ game:
     address: redis://127.0.0.1:6379
     database: 12
   match:
+    # 残局标题、赛事队名等玩家文字先过 game-content-guard。关着时 dev / test 不审核，生产模式拒绝启动（ProductionGate）。
+    content-guard-enabled: ${GAME_MATCH_CONTENT_GUARD_ENABLED:false}
+    # 好友服与聊天服的客户端。生死状下战书、开战前都要问拉黑关系：好友服没开就一律回「繁忙」，不当成没有拉黑放行。聊天服没开只是不发全服公告。
+    friend-enabled: ${GAME_MATCH_FRIEND_ENABLED:false}
+    chat-enabled: ${GAME_MATCH_CHAT_ENABLED:false}
+    # 人工处置滞留成局（docs/ops/match-stranded-formation-runbook.md）：environment 是本部署的环境名，操作人要照工单逐字填对。留空 = 入口关着。
+    # allow-unapproved 让作废不带双人复核记录，只给本机开发用，生产模式开着它拒绝启动。
+    manual-resolution:
+      environment: ${GAME_MATCH_MANUAL_RESOLUTION_ENVIRONMENT:}
+      allow-unapproved: ${GAME_MATCH_MANUAL_RESOLUTION_ALLOW_UNAPPROVED:false}
     rank-publisher:
       host: ${GAME_RANK_RPC_HOST:127.0.0.1}
       port: ${GAME_RANK_RPC_PORT:20917}
@@ -84,17 +96,35 @@ game:
     global:
       enabled: ${GLOBAL_MATCH_ENABLED:false}
       require-ti-db: true
-      wait-seconds: 30
+      wait-seconds: 30              # 跨机房之前每个人至少要等多久
       hard-latency-ms: 180
       profile-ttl-seconds: 120
+      # 逐级放宽：先只与本区的人成局，等满 scope-group-seconds 可以到同大区（ZoneGroup 表），等满 scope-global-seconds 可以到全服；双方都等满才算。
+      # 以上与这两项都进策略指纹，全部副本必须一致，改它们要停服一起换。
+      scope-group-seconds: 10
+      scope-global-seconds: 20
+      # 以下只影响本副本一轮读多少、同时开多少局，可以滚动改。
+      pool-page-size: 512
+      gather-slots: 256
+      # 某一条队列在单个机房里由一个副本撮合不过来（压测证明）时才拆：sub-pools 列 {mode, config-id, count}，count 1–64；
+      # 等满 sub-pool-merge-seconds 的人回到整个机房一起撮合，它须小于 wait-seconds。
+      sub-pool-merge-seconds: 5
+      sub-pools: []
       probe-secret: ${MATCH_PROBE_SECRET:}
+      # 战斗服所在的 K8s 命名空间：宿主机整台没了时，靠它查地址上还有没有 Pod，才能不等硬上限就作废那一局。授权由 deploy/helm 的 chart 一起给。
+      # 不在集群里跑就留空；在集群里留空，启动时打一条 ERROR。
+      battle-pod-namespace: ${GAME_MATCH_BATTLE_POD_NAMESPACE:}
+    # 个人结算入收件箱：首投与等待执行各自每轮取的行数（1–128）、两轮之间的间隔。首投积压告警响了先加这里或副本。
+    outcome-outbox:
+      batch: ${GAME_MATCH_OUTCOME_OUTBOX_BATCH:8}
+      interval-ms: ${GAME_MATCH_OUTCOME_OUTBOX_INTERVAL_MS:500}
     # 工作池：客户端请求、MatchTeamService 的前三个方法、MatchInternalService 都在它上面阻塞等 Redis / MySQL；满了按各方法的「过载」应答回。
     worker:
       threads: 16
       queue: 1024
     # 整请求预算：受理时刻起算（含排队）。须在 [500ms, 4500ms] 内（gate 调 match 的 Dubbo 超时是 5 s）。
     # 163 观战也用它，而它的两道门槛是代码常量（判的是走到那一步时的剩余预算）：调到 2200ms 及以下，带着旧观战标记的换场 / 随机观战
-    # 恒回 16004（旧标记最长留 360 s）；调到 1000ms 及以下，凡是走到登记的 163 都回 16004。这样的配置不拒启，启动时打一条 WARN
+    # 恒回 16004（旧标记最长留 3780 s）；调到 1000ms 及以下，凡是走到登记的 163 都回 16004。这样的配置不拒启，启动时打一条 WARN
     # （各留 100ms 余量：低于 2300ms / 1100ms 就告警）——没有特别的理由不要调小。
     request-budget: 4500ms
     matcher:
@@ -113,14 +143,9 @@ game:
         step-delta: 100
         max: 1000
         max-wait-seconds: 90
-      # 「回合打满按平局」的阈值（0 = 关闭）；可按副本覆盖：draw-round-cap-by-config-id: {1: 300}。缺省不覆盖（照搬基线，match-spec §5.5）。
-      draw-round-cap: 300
       # 对局结果的消费组（consumer-group）缺省不配：由代码按部署命名空间给出 <ns>-match-rating（缺省命名空间下即 game-match-rating，
       # 出处 KafkaNames#matchRatingGroup）。显式配置时原样使用（只去首尾空白），不强制带 <ns>- 前缀（启动日志打 WARN）。
-    # PVE 组队各副本（DungeonTable id）的凑满人数：键必须在 Dungeon 表里、值 ≥ 1，用时按 5 收口；没列出的副本 = 未开放组队。
-    # 不能改成查表（表里 id 2 / 3 也有人数，会把它们从「未开放」变成可排队，客户端可见）。
-    pve-team-size-by-config-id:
-      1: 5
+    # 哪个模式配哪个模板开放、允许几个人，看配置表 PlayMode（两版同一份），这里不配。
     # 战斗配表指纹闸：off / warn / enforce；写错拒启。
     table-fingerprint-mode: warn
     # 同时在途的 gather 上限：超限的开局回 overloaded、无副作用。
@@ -130,7 +155,7 @@ game:
     # 观战（批次 6.5，docs/porting/spectate-spec.md §5.2）。163 的预算沿用上面的 request-budget（调小到 2300ms 以下换场就开始回 16004，
     # 见那一条的注释）；其余时限是代码常量（MatchBudgets）。
     spectate:
-      # 清扫可观战索引 game:{match}:watchable 的间隔（> 0，否则拒启）：摘掉分数早于「Redis 时间 − 360 s」的成员，并采样 game_match_watchable_battles。
+      # 清扫可观战索引 game:{match}:watchable 的间隔（> 0，否则拒启）：摘掉分数早于「Redis 时间 − 3780 s」的成员，并采样 game_match_watchable_battles。
       sweep-interval: 10s
       # 同时在途的 163 上限（≥ 1，否则拒启）：163 每个请求一条虚拟线程、同步等 battle 的 RPC；超限当场回 in-band 16004。
       max-inflight: 128

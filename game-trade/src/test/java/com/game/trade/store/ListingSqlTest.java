@@ -42,9 +42,13 @@ class ListingSqlTest {
 
     @Test
     void 寄售中含LOCKED加分区加子类() {
-        assertFilter(ListingQuery.of(ON_SALE, WEAPON, NOW).withSubcategory(2).withMarketZone(7),
-                ON_SALE_WINDOW + " AND `market_zone` = ? AND `category` = ? AND `subcategory` = ?",
+        assertFilter(ListingQuery.of(ON_SALE, WEAPON, NOW).withSubcategory(2).withMarketZones(List.of(7)),
+                ON_SALE_WINDOW + " AND `market_zone` IN (?) AND `category` = ? AND `subcategory` = ?",
                 LISTED, LOCKED, NOW, NOW, 7L, WEAPON, 2L);
+        // 合过服的分区：合进来的原始区一起查，按给的次序绑定
+        assertFilter(ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZones(List.of(5, 7, 0xFFFF_FFFF)),
+                ON_SALE_WINDOW + " AND `market_zone` IN (?,?,?) AND `category` = ?",
+                LISTED, LOCKED, NOW, NOW, 5L, 7L, 4294967295L, WEAPON);
     }
 
     @Test
@@ -72,8 +76,9 @@ class ListingSqlTest {
     /** 全部条件同时出现时的拼接顺序：页签 → 分区 → 类目 → 子类 → 搜索 → 收藏。 */
     @Test
     void 全部条件的拼接顺序() {
-        assertFilter(ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZone(3).withSubcategory(1).withSearch("%9%", 9).withFavoritesOf(5),
-                ON_SALE_WINDOW + " AND `market_zone` = ? AND `category` = ? AND `subcategory` = ?"
+        assertFilter(ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZones(List.of(3)).withSubcategory(1).withSearch("%9%", 9)
+                        .withFavoritesOf(5),
+                ON_SALE_WINDOW + " AND `market_zone` IN (?) AND `category` = ? AND `subcategory` = ?"
                         + " AND (`listing_id` = ? OR `title` LIKE ? ESCAPE '!')"
                         + " AND EXISTS (SELECT 1 FROM trade_favorite f WHERE f.`player_id` = ? AND f.`listing_id` = trade_listing.`listing_id`)",
                 LISTED, LOCKED, NOW, NOW, 3L, WEAPON, 1L, 9L, "%9%", 5L);
@@ -92,7 +97,7 @@ class ListingSqlTest {
     void 无符号参数的绑定形式() {
         long hugeId = 0x8000_0000_0000_0001L;
         long hugeNow = -1L;
-        Filter f = ListingSql.filter(new ListingQuery(0xFFFF_FFFF, NOTICE, WEAPON, 0x8000_0000, "%x%", hugeId, hugeId, 0, hugeNow));
+        Filter f = ListingSql.filter(new ListingQuery(List.of(0xFFFF_FFFF), NOTICE, WEAPON, 0x8000_0000, "%x%", hugeId, hugeId, 0, hugeNow));
         assertThat(f.args()).containsExactly(LISTED, new BigInteger("18446744073709551615"), 4294967295L, WEAPON, 2147483648L,
                 new BigInteger("9223372036854775809"), "%x%", new BigInteger("9223372036854775809"));
     }
@@ -104,7 +109,7 @@ class ListingSqlTest {
         assertThatThrownBy(() -> ListingSql.filter(ListingQuery.of(3, WEAPON, NOW))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> ListingSql.filter(ListingQuery.of(ON_SALE, 0, NOW)))
                 .as("缺类目必须报错").isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> ListingSql.countListings(ListingQuery.of(-1, WEAPON, NOW))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ListingSql.countListings(ListingQuery.of(-1, WEAPON, NOW), 2000)).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void assertFilter(ListingQuery q, String wantSql, Object... wantArgs) {
@@ -126,7 +131,8 @@ class ListingSqlTest {
 
     @Test
     void 排序映射() {
-        assertThat(ListingSql.orderBy(ListingSort.LISTING_SORT_DEFAULT_VALUE, ON_SALE)).isEqualTo("`listing_id` DESC");
+        assertThat(ListingSql.orderBy(ListingSort.LISTING_SORT_DEFAULT_VALUE, ON_SALE)).as("新上架在前：listing_id 是打散过的，不代表先后")
+                .isEqualTo("`created_ms` DESC, `listing_id` DESC");
         assertThat(ListingSql.orderBy(ListingSort.LISTING_SORT_PRICE_ASC_VALUE, ON_SALE)).isEqualTo("`price_fen` ASC, `listing_id` ASC");
         assertThat(ListingSql.orderBy(ListingSort.LISTING_SORT_PRICE_DESC_VALUE, ON_SALE)).isEqualTo("`price_fen` DESC, `listing_id` DESC");
         assertThat(ListingSql.orderBy(ListingSort.LISTING_SORT_LEVEL_DESC_VALUE, ON_SALE)).isEqualTo("`level` DESC, `listing_id` DESC");
@@ -195,15 +201,15 @@ class ListingSqlTest {
 
     @Test
     void 浏览两条语句() {
-        ListingQuery q = ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZone(1).withSort(ListingSort.LISTING_SORT_PRICE_ASC_VALUE);
-        Stmt count = ListingSql.countListings(q);
-        assertThat(count.sql()).isEqualTo("SELECT COUNT(*) FROM trade_listing" + ON_SALE_WINDOW
-                + " AND `market_zone` = ? AND `category` = ?");
-        assertThat(count.args()).containsExactly(LISTED, LOCKED, NOW, NOW, 1L, WEAPON);
+        ListingQuery q = ListingQuery.of(ON_SALE, WEAPON, NOW).withMarketZones(List.of(1)).withSort(ListingSort.LISTING_SORT_PRICE_ASC_VALUE);
+        Stmt count = ListingSql.countListings(q, 2000);
+        assertThat(count.sql()).as("只数到翻得到的条数").isEqualTo("SELECT COUNT(*) FROM (SELECT 1 FROM trade_listing" + ON_SALE_WINDOW
+                + " AND `market_zone` IN (?) AND `category` = ? LIMIT ?) AS reachable");
+        assertThat(count.args()).containsExactly(LISTED, LOCKED, NOW, NOW, 1L, WEAPON, 2000L);
 
         Stmt page = ListingSql.queryListings(q, 40, 20);
         assertThat(page.sql()).isEqualTo("SELECT " + ListingSql.SUMMARY_COLUMNS + " FROM trade_listing" + ON_SALE_WINDOW
-                + " AND `market_zone` = ? AND `category` = ? ORDER BY `price_fen` ASC, `listing_id` ASC LIMIT ? OFFSET ?");
+                + " AND `market_zone` IN (?) AND `category` = ? ORDER BY `price_fen` ASC, `listing_id` ASC LIMIT ? OFFSET ?");
         assertThat(page.args()).containsExactly(LISTED, LOCKED, NOW, NOW, 1L, WEAPON, 20L, 40L);
         assertThat(page.sql()).doesNotContain("`description`");
     }
@@ -213,7 +219,7 @@ class ListingSqlTest {
         assertStmt(ListingSql.countSellerListings(9), "SELECT COUNT(*) FROM trade_listing WHERE `seller_player_id` = ?", 9L);
         assertStmt(ListingSql.querySellerListings(9, 20, 4),
                 "SELECT " + ListingSql.SUMMARY_COLUMNS + " FROM trade_listing WHERE `seller_player_id` = ?"
-                        + " ORDER BY `listing_id` DESC LIMIT ? OFFSET ?",
+                        + " ORDER BY `created_ms` DESC, `listing_id` DESC LIMIT ? OFFSET ?",
                 9L, 4L, 20L);
     }
 

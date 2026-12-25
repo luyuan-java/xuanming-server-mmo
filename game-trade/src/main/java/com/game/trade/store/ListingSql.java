@@ -35,17 +35,21 @@ final class ListingSql {
     static final int SUMMARY_COLUMN_COUNT = 18;
     static final int DETAIL_COLUMN_COUNT = 19;
 
-    /** L1 CountListings（listing_repo.go:106）：后接 {@link #filter} 的 WHERE。 */
-    static final String COUNT_LISTINGS = "SELECT COUNT(*) FROM trade_listing";
+    /**
+     * L1 CountListings（listing_repo.go:103-118）：中间夹 {@link #filter} 的 WHERE，后接 {@link #COUNT_LISTINGS_TAIL}。每翻一页都要数一次，
+     * 内层的 LIMIT 让它数到翻得到的条数为止；不封顶的话读量跟着全服在售商品数走，翻不到的那部分客户端又用不上。
+     */
+    static final String COUNT_LISTINGS = "SELECT COUNT(*) FROM (SELECT 1 FROM trade_listing";
+    static final String COUNT_LISTINGS_TAIL = " LIMIT ?) AS reachable";
     /** L2 QueryListings（listing_repo.go:122-123）：后接 WHERE、{@code " ORDER BY " + 排序片段}、{@link #LIMIT_OFFSET}。 */
     static final String QUERY_LISTINGS = "SELECT " + SUMMARY_COLUMNS + " FROM trade_listing";
     static final String ORDER_BY = " ORDER BY ";
     static final String LIMIT_OFFSET = " LIMIT ? OFFSET ?";
     /** L3 CountSellerListings（listing_repo.go:135）：走 (seller_player_id, listing_id) 索引。 */
     static final String COUNT_SELLER_LISTINGS = "SELECT COUNT(*) FROM trade_listing WHERE `seller_player_id` = ?";
-    /** L4 QuerySellerListings（listing_repo.go:143-144）：货架任意状态，新上架在前。 */
+    /** L4 QuerySellerListings（listing_repo.go:147-151）：货架任意状态，新上架在前。listing_id 是打散过的，不代表先后，先按上架时刻排。 */
     static final String QUERY_SELLER_LISTINGS = "SELECT " + SUMMARY_COLUMNS + " FROM trade_listing WHERE `seller_player_id` = ?"
-            + " ORDER BY `listing_id` DESC LIMIT ? OFFSET ?";
+            + " ORDER BY `created_ms` DESC, `listing_id` DESC LIMIT ? OFFSET ?";
     /** L5 GetListing（listing_repo.go:176）。 */
     static final String GET_LISTING = "SELECT " + DETAIL_COLUMNS + " FROM trade_listing WHERE `listing_id` = ?";
     /**
@@ -98,7 +102,7 @@ final class ListingSql {
      *   <li>页签：公示 = {@code status = LISTED AND notice_end_ms > now}；寄售 = {@code status IN (LISTED, LOCKED) AND notice_end_ms <= now
      *       AND sale_end_ms > now}；其余页签拒绝（防御：缺页签不能退化成不带状态条件的全表查询）；</li>
      *   <li>类目为 0 拒绝；</li>
-     *   <li>分区非 0 → {@code market_zone = ?}；</li>
+     *   <li>分区组非空 → {@code market_zone IN (?,…)}；</li>
      *   <li>{@code category = ?}；</li>
      *   <li>子类非 0 → {@code subcategory = ?}；</li>
      *   <li>搜索：有编号 → {@code (listing_id = ? OR title LIKE ? ESCAPE '!')}，没编号 → {@code title LIKE ? ESCAPE '!'}；</li>
@@ -129,9 +133,11 @@ final class ListingSql {
         if (q.category() == ListingCategory.LISTING_CATEGORY_UNSPECIFIED_VALUE) {
             throw new IllegalArgumentException("trade: listing query requires a category");
         }
-        if (q.marketZone() != 0) {
-            conds.add("`market_zone` = ?");
-            args.add(u32(q.marketZone()));
+        if (!q.marketZones().isEmpty()) {
+            conds.add("`market_zone` IN (" + String.join(",", Collections.nCopies(q.marketZones().size(), "?")) + ")");
+            for (int zone : q.marketZones()) {
+                args.add(u32(zone));
+            }
         }
         conds.add("`category` = ?");
         args.add(q.category());
@@ -158,13 +164,14 @@ final class ListingSql {
 
     /**
      * listingOrderBy（listing_repo.go:403-424）：ORDER BY 片段的固定映射，只能从这里取，绝不拼用户输入。每种排序都以 listing_id 作最终决胜列，
-     * 保证翻页不重不漏（jubaozhai.proto:46）。REMAINING_ASC 按页签选列：公示列表按公示结束、寄售列表按寄售结束。
+     * 保证翻页不重不漏（jubaozhai.proto:46）。DEFAULT 是新上架在前：listing_id 是打散过的，不代表先后，所以按上架时刻排。
+     * REMAINING_ASC 按页签选列：公示列表按公示结束、寄售列表按寄售结束。
      *
      * @throws IllegalArgumentException 未知排序（不能回落到任意 ORDER BY）
      */
     static String orderBy(int sort, int tab) {
         return switch (sort) {
-            case ListingSort.LISTING_SORT_DEFAULT_VALUE -> "`listing_id` DESC";
+            case ListingSort.LISTING_SORT_DEFAULT_VALUE -> "`created_ms` DESC, `listing_id` DESC";
             case ListingSort.LISTING_SORT_PRICE_ASC_VALUE -> "`price_fen` ASC, `listing_id` ASC";
             case ListingSort.LISTING_SORT_PRICE_DESC_VALUE -> "`price_fen` DESC, `listing_id` DESC";
             case ListingSort.LISTING_SORT_LEVEL_DESC_VALUE -> "`level` DESC, `listing_id` DESC";
@@ -177,10 +184,12 @@ final class ListingSql {
 
     // ================================================================ 每条语句
 
-    /** L1。 */
-    static Stmt countListings(ListingQuery q) {
+    /** L1：参数 = 过滤参数…, maxRows。 */
+    static Stmt countListings(ListingQuery q, long maxRows) {
         Filter f = filter(q);
-        return new Stmt(COUNT_LISTINGS + f.where(), f.args());
+        List<Object> args = new ArrayList<>(f.args());
+        args.add(u64(maxRows));
+        return new Stmt(COUNT_LISTINGS + f.where() + COUNT_LISTINGS_TAIL, args);
     }
 
     /** L2：参数 = 过滤参数…, limit, offset（listing_repo.go:125）。 */

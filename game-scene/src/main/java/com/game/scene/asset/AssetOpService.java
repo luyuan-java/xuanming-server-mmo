@@ -53,6 +53,9 @@ import org.slf4j.LoggerFactory;
  * （durable 看最近一次落库快照，冻结中不补存——交出就是这个玩家唯一的写，提交后由目标节点据实回报）。
  * 回合制战斗在途（备战或战斗中，{@link ScenePlayer#inBattle()}）：未见 seq 的扣 / 发回 RETRY 27002、不记账（第 7 步，scene-battle-spec §7.13，
  * 同基线）；判在冻结（第 5 步，两者都在时回 27003）与中止占位（第 6 步，战斗中照常记）之后。
+ * 版本错位（第 8b 步）：请求里有本节点不认识的字段、币种、物品或宝宝种类 → RETRY 1006、不记账——表行只增不删，查不到只可能是更新的版本或
+ * 还没热更过来的行；记成终局会让对侧白白退款或中止。判在全部确定性坏包校验之后，坏包在哪个版本上都照记 REJECTED。
+ * 付款撤销扣回（TX_PAYMENT_REVERSAL）按配置号跨全部包拿回、绑定货币与绑定物品也扣，见 {@link BagService#preparePaymentReversal}。
  * 与基线的差异：退出存盘在途在 Java 版不存在（离场当场移除实例，
  * 之后的请求是 NOT_HERE）；Java 的批量入包整批原子，不会「写了一半」，所以物品段不会产生部分发放；货币净入账溢出在任何改动之前预检、
  * 记 REJECTED 27004（基线 uint64 无检查）。
@@ -74,9 +77,12 @@ public final class AssetOpService {
 
     /** 已见未 durable 的重查，两次触发存盘之间的最小间隔（基线 kAssetOpResaveMinIntervalMs）。 */
     static final long RESAVE_MIN_INTERVAL_MS = 500;
-    /** 发放包上限：货币 4 条、物品 16 条（同基线）。 */
-    static final int MAX_CREDIT_CURRENCIES = 4;
-    static final int MAX_CREDIT_ITEMS = 16;
+    /** 一个包的上限（扣出与发放相同，同基线）：货币 4 条、按数量的物品 16 条、完整实例 8 件。 */
+    private static final int MAX_BUNDLE_CURRENCIES = 4;
+    private static final int MAX_BUNDLE_ITEMS = 16;
+    private static final int MAX_BUNDLE_INSTANCES = 8;
+    /** 按数量的物品件数上限：扣出按每条算，发放按整包合计算（同基线；发放时每件不可叠加物要铸一个号）。 */
+    private static final int MAX_BUNDLE_ITEM_COUNT = 4096;
 
     // 三个入口是 game-api 的 AssetRpc（wireName 同时是签名规范串第 3 行，调用方签名与这边验签共用那一个枚举）。
 
@@ -92,7 +98,8 @@ public final class AssetOpService {
                             62, AssetAudit.Reason.GUILD_EMBLEM_UNLOCK)),
             AssetStream.ASSET_STREAM_GUILD_CREDIT, new StreamRule(Direction.CREDIT,
                     Map.of(25, AssetAudit.Reason.GUILD_SHOP, 26, AssetAudit.Reason.GUILD_ACTIVITY_REWARD,
-                            42, AssetAudit.Reason.GUILD_WAR_REWARD, 43, AssetAudit.Reason.GUILD_BOUNTY_PAYOUT)),
+                            42, AssetAudit.Reason.GUILD_WAR_REWARD, 43, AssetAudit.Reason.GUILD_BOUNTY_PAYOUT,
+                            63, AssetAudit.Reason.GUILD_BOUNTY_REFUND, 64, AssetAudit.Reason.GUILD_EMBLEM_REFUND)),
             AssetStream.ASSET_STREAM_TRADE_DEBIT, new StreamRule(Direction.DEBIT,
                     Map.of(3, AssetAudit.Reason.AUCTION_SELL, 31, AssetAudit.Reason.PAYMENT_REVERSAL)),
             AssetStream.ASSET_STREAM_TRADE_CREDIT, new StreamRule(Direction.CREDIT,
@@ -109,8 +116,10 @@ public final class AssetOpService {
     private final SceneClock clock;
     private final SceneMetrics metrics;
     private final java.util.function.LongSupplier petCapacity;
+    private java.util.function.IntPredicate petKnown = tableId -> true;
     private java.util.function.IntPredicate petTransferable = tableId -> true;
     private java.util.function.Predicate<com.game.scene.player.PlayerPets> hasNormalPetSlot;
+    private java.util.function.Consumer<ScenePlayer> onWornRemoved = player -> { };
 
     /** 不出指标（测试用）。 */
     public AssetOpService(SceneWorld world, CurrencyService currency, BagService bags, AssetOpAuth auth,
@@ -135,11 +144,19 @@ public final class AssetOpService {
         this.hasNormalPetSlot = pets -> pets.size() < petCapacity.getAsLong();
     }
 
-    /** 绑定宝宝转移守卫与普通携带位口径（禁止单宠转移绑定的专属神兽，且交易不占用专属赠送位）。 */
-    public AssetOpService withPetRules(java.util.function.IntPredicate petTransferable,
+    /** 绑定宝宝种类查表、转移守卫与普通携带位口径（禁止单宠转移绑定的专属神兽，且交易不占用专属赠送位）。 */
+    public AssetOpService withPetRules(java.util.function.IntPredicate petKnown,
+                                       java.util.function.IntPredicate petTransferable,
                                        java.util.function.Predicate<com.game.scene.player.PlayerPets> hasNormalPetSlot) {
+        this.petKnown = java.util.Objects.requireNonNull(petKnown, "petKnown");
         this.petTransferable = java.util.Objects.requireNonNull(petTransferable, "petTransferable");
         this.hasNormalPetSlot = java.util.Objects.requireNonNull(hasNormalPetSlot, "hasNormalPetSlot");
+        return this;
+    }
+
+    /** 扣回拿走了穿在身上的装备之后调用：重算属性、推面板（同基线 ApplyDebit 的 wornRemoved）。 */
+    public AssetOpService withOnWornRemoved(java.util.function.Consumer<ScenePlayer> hook) {
+        this.onWornRemoved = java.util.Objects.requireNonNull(hook, "hook");
         return this;
     }
 
@@ -265,17 +282,29 @@ public final class AssetOpService {
             return answer(AssetOutcome.ASSET_OUTCOME_RETRY, IN_BATTLE);
         }
         // 8. 包内容（确定性失败 → 记 REJECTED，免得调用方无限重投同一个坏包）
-        String why = rpc == AssetRpc.DEBIT ? validateDebit(request.getBundle()) : validateCredit(request.getBundle());
+        AssetAudit.Reason reason = rule.allowedTx().get(request.getTxType());
+        boolean reversal = reason == AssetAudit.Reason.PAYMENT_REVERSAL;
+        String why = rpc == AssetRpc.DEBIT ? validateDebit(request.getBundle(), reversal) : validateCredit(request.getBundle());
         boolean trade = request.getStream() == AssetStream.ASSET_STREAM_TRADE_DEBIT
                 || request.getStream() == AssetStream.ASSET_STREAM_TRADE_CREDIT;
-        if (!trade && (hasInstanceFields(request.getBundle()) || rpc == AssetRpc.DEBIT && request.getBundle().getItemsCount() > 0)) {
-            why = "当前调用方无权转移实例";
+        if (!trade && hasInstanceFields(request.getBundle())) {
+            why = "caller may not transfer instances";
         }
-        // 双银两与绑钻物理隔离：交易流与帮会扣款流严禁流转绑定灵石/绑定银两
-        if (why == null && (trade || request.getStream() == AssetStream.ASSET_STREAM_GUILD_DEBIT)) {
+        if (why == null && request.getStream() == AssetStream.ASSET_STREAM_GUILD_DEBIT
+                && (request.getBundle().getCurrenciesCount() != 1 || request.getBundle().getItemsCount() != 0)) {
+            why = "guild debit takes exactly one currency";
+        }
+        // 帮会流上两种不判获取封禁的退款，退的都是当初经 GUILD_DEBIT 扣走的那一种货币，不许夹带别的
+        if (why == null && (reason == AssetAudit.Reason.GUILD_BOUNTY_REFUND || reason == AssetAudit.Reason.GUILD_EMBLEM_REFUND)
+                && (request.getBundle().getCurrenciesCount() != 1 || request.getBundle().getItemsCount() != 0)) {
+            why = "帮会退款只许恰好一条货币";
+        }
+        // 双银两与绑钻物理隔离：扣不出来就进不了流转。发放方向不拦——官方商品可以发绑定灵石，流水上与玩家成交分不开；
+        // 付款撤销扣回不是流转，当初发的是绑定的也要拿回来
+        if (why == null && rpc == AssetRpc.DEBIT && !reversal) {
             for (AssetCurrency c : request.getBundle().getCurrenciesList()) {
                 if (c.getCurrencyType() == Wallet.BOUND_DIAMOND || c.getCurrencyType() == Wallet.BOUND_GOLD) {
-                    why = "交易或帮会扣款流禁止使用绑定货币";
+                    why = "bound currency may not leave the player";
                     break;
                 }
             }
@@ -285,7 +314,14 @@ public final class AssetOpService {
                     Long.toUnsignedString(request.getPlayerId()), Long.toUnsignedString(request.getSeq()), why);
             return rejectAndRecord(player, request, INVALID_BUNDLE, nowMs);
         }
-        AssetAudit.Reason reason = rule.allowedTx().get(request.getTxType());
+        // 8b. 版本错位：不记账、不改资产、不存盘，等玩家落到认识它的节点再办；应用段从此可以假定每个配置号都查得到行
+        String skew = versionSkew(request);
+        if (skew != null) {
+            log.warn("[AssetOp] metric=persist_version_skew where=asset_request rpc={} player={} stream={} seq={} cause={}; answering RETRY",
+                    rpc.wireName(), Long.toUnsignedString(request.getPlayerId()), stream,
+                    Long.toUnsignedString(request.getSeq()), skew);
+            return answer(AssetOutcome.ASSET_OUTCOME_RETRY, BagService.VERSION_SKEW);
+        }
         return rpc == AssetRpc.DEBIT ? applyDebit(player, request, reason, nowMs)
                 : applyCredit(player, request, reason, nowMs);
     }
@@ -297,9 +333,45 @@ public final class AssetOpService {
 
     // ------------------------------------------------------------------ 包内容校验
 
-    private static boolean currencyValid(AssetCurrency c) {
-        // 数额 ∈ [1, Long.MAX_VALUE]（uint64 放在 long 里，超过 Long.MAX_VALUE 即为负）
-        return Integer.compareUnsigned(c.getCurrencyType(), Wallet.TYPE_COUNT) < 0 && c.getAmount() >= 1;
+    /** 货币条目：数额 ∈ [1, Long.MAX_VALUE]（uint64 放在 long 里，超过即为负）、类型不重复。类型认不认识是第 8b 步的事。null = 合法。 */
+    private static String validateCurrencies(AssetBundle bundle) {
+        Set<Integer> types = new HashSet<>();
+        for (AssetCurrency c : bundle.getCurrenciesList()) {
+            if (c.getAmount() < 1) {
+                return "currency amount out of range";
+            }
+            if (!types.add(c.getCurrencyType())) {
+                return "duplicate currency type";
+            }
+        }
+        return null;
+    }
+
+    /** 请求里本节点解释不了的东西（第 8b 步）；null = 都认识。 */
+    private String versionSkew(AssetOpRequest request) {
+        if (com.game.scene.player.NewerVersionFields.carriedBy(request)) {
+            return "request carries fields unknown to this version";
+        }
+        AssetBundle bundle = request.getBundle();
+        for (AssetCurrency c : bundle.getCurrenciesList()) {
+            if (Integer.compareUnsigned(c.getCurrencyType(), Wallet.TYPE_COUNT) >= 0) {
+                return "currency_type=" + Integer.toUnsignedString(c.getCurrencyType()) + " unknown to this version";
+            }
+        }
+        for (AssetItem item : bundle.getItemsList()) {
+            if (bags.tables().item(item.getConfigId()) == null) {
+                return "Item config_id=" + Integer.toUnsignedString(item.getConfigId()) + " not on this node";
+            }
+        }
+        for (var instance : bundle.getItemInstancesList()) {
+            if (bags.tables().item(instance.getConfigId()) == null) {
+                return "Item config_id=" + Integer.toUnsignedString(instance.getConfigId()) + " not on this node";
+            }
+        }
+        if (bundle.hasPetInstance() && !petKnown.test(bundle.getPetInstance().getPetTableId())) {
+            return "Pet pet_table_id=" + Integer.toUnsignedString(bundle.getPetInstance().getPetTableId()) + " not on this node";
+        }
+        return null;
     }
 
     private static boolean hasInstanceFields(AssetBundle bundle) {
@@ -307,56 +379,78 @@ public final class AssetOpService {
                 || bundle.getItemInstancesCount() > 0 || bundle.hasPetInstance();
     }
 
-    /** 扣款包：恰好 1 条货币、0 件物品；按实例扣（交易二期）尚未支持，记账拒绝。返回 null = 合法。 */
-    static String validateDebit(AssetBundle bundle) {
-        if (bundle.getItemInstancesCount() > 0 || bundle.hasPetInstance()) return "扣出不能由调用方提供实例快照";
-        if (bundle.getCurrenciesCount() > 1 || bundle.getItemsCount() > 16 || bundle.getItemUuidsCount() > 8
-                || bundle.getCurrenciesCount() + bundle.getItemsCount() + bundle.getItemUuidsCount() == 0 && bundle.getPetId() == 0) return "扣出包为空或超上限";
-        if (bundle.getCurrenciesCount() == 1 && !currencyValid(bundle.getCurrencies(0))) return "debit 货币类型或数额越界";
-        var configs = new java.util.HashSet<Integer>();
-        for (var item : bundle.getItemsList()) if (item.getCount() == 0 || !configs.add(item.getConfigId())) return "扣出数量非法或配置重复";
-        var ids = new java.util.HashSet<Long>();
-        for (long id : bundle.getItemUuidsList()) if (id == 0 || !ids.add(id)) return "扣出实例身份非法或重复";
+    /**
+     * 扣出包：非空、不超上限、各项不重复、每条数量 1..{@link #MAX_BUNDLE_ITEM_COUNT}。按数量只收可叠加的非装备——强化、镶嵌、随机属性都在实例上，
+     * 按数量扣出再按数量发给对侧会无声丢失，装备只按实例转移。表里查不到的配置号留给第 8b 步。返回 null = 合法。
+     *
+     * @param anyItemByConfig 付款撤销扣回：与官方发放同口径，按配置号与数量扣，不可叠加物与装备也收
+     */
+    private String validateDebit(AssetBundle bundle, boolean anyItemByConfig) {
+        if (bundle.getItemInstancesCount() > 0 || bundle.hasPetInstance()) {
+            return "debit carries credit-only instances";
+        }
+        if (bundle.getCurrenciesCount() > MAX_BUNDLE_CURRENCIES || bundle.getItemsCount() > MAX_BUNDLE_ITEMS
+                || bundle.getItemUuidsCount() > MAX_BUNDLE_INSTANCES) {
+            return "debit entry limit exceeded";
+        }
+        if (bundle.getCurrenciesCount() + bundle.getItemsCount() + bundle.getItemUuidsCount() == 0 && bundle.getPetId() == 0) {
+            return "debit bundle is empty";
+        }
+        String currencyError = validateCurrencies(bundle);
+        if (currencyError != null) {
+            return currencyError;
+        }
+        Set<Integer> configs = new HashSet<>();
+        for (AssetItem item : bundle.getItemsList()) {
+            if (item.getConfigId() == 0 || item.getCount() == 0
+                    || Integer.compareUnsigned(item.getCount(), MAX_BUNDLE_ITEM_COUNT) > 0 || !configs.add(item.getConfigId())) {
+                return "quantity debit requires distinct non-zero configs with a count in [1, 4096]";
+            }
+            var spec = bags.tables().item(item.getConfigId());
+            if (!anyItemByConfig && spec != null && (!spec.stackable() || spec.equipKind() != 0)) {
+                return "quantity debit takes stackable non-equipment only";
+            }
+        }
+        Set<Long> ids = new HashSet<>();
+        for (long id : bundle.getItemUuidsList()) {
+            if (id == 0 || !ids.add(id)) {
+                return "debit instance id is 0 or duplicated";
+            }
+        }
         return null;
     }
 
-    /** 发放包：非空、货币 ≤ 4、物品 ≤ 16、无重复、物品在表里、数量 ≥ 1。返回 null = 合法。 */
-    String validateCredit(AssetBundle bundle) {
+    /** 发放包：非空、不超上限、各项不重复、每条数量 ≥ 1 且合计 ≤ {@link #MAX_BUNDLE_ITEM_COUNT}。表里查不到的配置号留给第 8b 步。返回 null = 合法。 */
+    private String validateCredit(AssetBundle bundle) {
         String instanceError = validateInstances(bundle);
         if (instanceError != null) return instanceError;
         if (bundle.getCurrenciesCount() + bundle.getItemsCount() + bundle.getItemInstancesCount() < 1 && !bundle.hasPetInstance()) {
             return "credit 包为空";
         }
-        if (bundle.getCurrenciesCount() > MAX_CREDIT_CURRENCIES || bundle.getItemsCount() > MAX_CREDIT_ITEMS) {
-            return "credit 条目超上限（货币 4 / 物品 16）";
+        if (bundle.getCurrenciesCount() > MAX_BUNDLE_CURRENCIES || bundle.getItemsCount() > MAX_BUNDLE_ITEMS) {
+            return "credit entry limit exceeded";
         }
-        Set<Integer> types = new HashSet<>();
-        for (AssetCurrency c : bundle.getCurrenciesList()) {
-            if (!currencyValid(c)) {
-                return "credit 货币类型或数额越界";
-            }
-            if (!types.add(c.getCurrencyType())) {
-                return "credit 同一货币类型重复";
-            }
+        String currencyError = validateCurrencies(bundle);
+        if (currencyError != null) {
+            return currencyError;
         }
         Set<Integer> configs = new HashSet<>();
+        long total = 0;
         for (AssetItem item : bundle.getItemsList()) {
-            if (item.getCount() == 0) {
-                return "credit 物品数量为 0";
+            total += Integer.toUnsignedLong(item.getCount());
+            if (item.getCount() == 0 || total > MAX_BUNDLE_ITEM_COUNT) {
+                return "credit item count is 0 or the total exceeds 4096";
             }
-            if (!configs.add(item.getConfigId())) {
-                return "credit 同一物品 config_id 重复";
-            }
-            if (bags.tables().item(item.getConfigId()) == null) {
-                return "credit 物品 config_id 不存在于物品表";
+            if (item.getConfigId() == 0 || !configs.add(item.getConfigId())) {
+                return "credit item config_id is 0 or duplicated";
             }
         }
         return null;
     }
 
-    private static String validateInstances(AssetBundle bundle) {
+    private String validateInstances(AssetBundle bundle) {
         // 扣出选择字段不属于入账命令；正式交易信用包只带完整原件。旧调用方若仍带选择字段，则逐项交叉校验。
-        if (bundle.getItemInstancesCount() > 8 || bundle.getItemUuidsCount() != 0
+        if (bundle.getItemInstancesCount() > MAX_BUNDLE_INSTANCES || bundle.getItemUuidsCount() != 0
                 && bundle.getItemUuidsCount() != bundle.getItemInstancesCount()) return "完整实例与身份数量不符";
         var complete = com.game.api.proto.AssetSnapshot.newBuilder().addAllItems(bundle.getItemInstancesList());
         if (bundle.hasPetInstance()) complete.setPet(bundle.getPetInstance());
@@ -364,6 +458,9 @@ public final class AssetOpService {
         var ids = new java.util.HashSet<Long>();
         for (int i = 0; i < bundle.getItemInstancesCount(); i++) {
             var item = bundle.getItemInstances(i);
+            // 表行在才判堆叠上限（实例只收不可叠加物）；查不到的留给第 8b 步
+            var spec = bags.tables().item(item.getConfigId());
+            if (item.getConfigId() == 0 || spec != null && spec.maxStackSize() != 1) return "instance config is 0 or stackable";
             if (item.getItemUuid() == 0 || bundle.getItemUuidsCount() != 0 && item.getItemUuid() != bundle.getItemUuids(i)
                     || !ids.add(item.getItemUuid())
                     || item.getStackSize() != 1 || item.getInstanceProto().isEmpty() || item.getInstanceProto().size() > 16 * 1024) return "完整物品实例非法";
@@ -374,7 +471,7 @@ public final class AssetOpService {
         }
         if (bundle.hasPetInstance()) {
             var pet = bundle.getPetInstance();
-            if (pet.getPetId() == 0 || bundle.getPetId() != 0 && pet.getPetId() != bundle.getPetId() || pet.getInstanceProto().isEmpty()
+            if (pet.getPetId() == 0 || pet.getPetTableId() == 0 || bundle.getPetId() != 0 && pet.getPetId() != bundle.getPetId() || pet.getInstanceProto().isEmpty()
                     || pet.getInstanceProto().size() > 16 * 1024) return "完整宝宝实例非法";
             try {
                 var raw = com.game.player.store.state.PetEntry.parseFrom(pet.getInstanceProto());
@@ -418,11 +515,17 @@ public final class AssetOpService {
     private AssetOpResponse applyTradeDebit(ScenePlayer player, AssetOpRequest request, AssetAudit.Reason reason, long nowMs) {
         if (request.getCorrelationId() == 0) return rejectAndRecord(player, request, INVALID_BUNDLE, nowMs);
         var bundle = request.getBundle();
+        for (var c : bundle.getCurrenciesList()) {
+            if (player.wallet().balance(c.getCurrencyType()) < c.getAmount()) return rejectAndRecord(player, request, CURRENCY_INSUFFICIENT, nowMs);
+        }
         var counts = new java.util.TreeMap<Integer, Long>(Integer::compareUnsigned);
         for (var item : bundle.getItemsList()) counts.put(item.getConfigId(), Integer.toUnsignedLong(item.getCount()));
-        var prepared = bags.prepareDebit(player, counts, bundle.getItemUuidsList());
-        if (prepared.tip() == IN_BATTLE) return answer(AssetOutcome.ASSET_OUTCOME_RETRY, IN_BATTLE);
-        if (prepared.tip() != 0) return rejectAndRecord(player, request, prepared.tip(), nowMs);
+        boolean acrossBags = reason == AssetAudit.Reason.PAYMENT_REVERSAL && !counts.isEmpty() && bundle.getItemUuidsCount() == 0;
+        var prepared = acrossBags ? bags.preparePaymentReversal(player, counts)
+                : bags.prepareDebit(player, counts, bundle.getItemUuidsList());
+        // 押在战斗里、带新版本字段都是会自己消失的条件：等宝宝那一段确定性校验也跑完再回 RETRY，同包里的坏条目照记终局（同基线 ApplyDebit）
+        boolean itemsMustWait = prepared.tip() == BagService.HELD_FOR_BATTLE || prepared.tip() == BagService.VERSION_SKEW;
+        if (prepared.tip() != 0 && !itemsMustWait) return rejectAndRecord(player, request, prepared.tip(), nowMs);
         var snapshot = com.game.api.proto.AssetSnapshot.newBuilder();
         for (var item : prepared.instances()) {
             if (item.getSerializedSize() > 16 * 1024) return rejectAndRecord(player, request, INVALID_BUNDLE, nowMs);
@@ -442,24 +545,22 @@ public final class AssetOpService {
                     .setName(pet.getName()).setLevel(pet.getLevel()).setInstanceProto(pet.toByteString()));
             pets.takeTransferred(pet.getPetId());
         }
-        if (bundle.getCurrenciesCount() > 0) {
-            var amount = bundle.getCurrencies(0);
-            if (player.wallet().balance(amount.getCurrencyType()) < amount.getAmount()) return rejectAndRecord(player, request, CURRENCY_INSUFFICIENT, nowMs);
-            snapshot.setCurrency(amount);
-        }
+        if (itemsMustWait) return answer(AssetOutcome.ASSET_OUTCOME_RETRY, prepared.tip());
+        if (bundle.getCurrenciesCount() == 1) snapshot.setCurrency(bundle.getCurrencies(0));
         var receipt = com.game.player.store.state.AssetOpReceiptState.newBuilder().setSeq(request.getSeq())
                 .setRequestDigest(com.game.api.asset.AssetOpSignatures.requestDigest(request)).setSnapshotProto(snapshot.build().toByteString())
                 .setCorrelationId(request.getCorrelationId()).build();
         if (!player.assetLedger().canKeepReceipt(request.getStreamValue(), request.getStreamEpoch(), receipt)) {
-            return answer(AssetOutcome.ASSET_OUTCOME_RETRY, BLOCKED);
+            return answer(AssetOutcome.ASSET_OUTCOME_RETRY, BAG_FULL);
         }
-        if (bundle.getCurrenciesCount() > 0) {
-            var amount = bundle.getCurrencies(0);
-            var change = currency.deduct(player, amount.getCurrencyType(), amount.getAmount(), reason, request.getCorrelationId());
-            if (!change.ok()) return answer(AssetOutcome.ASSET_OUTCOME_RETRY, change.tipId());
+        for (var c : bundle.getCurrenciesList()) {
+            var change = currency.deduct(player, c.getCurrencyType(), c.getAmount(), reason, request.getCorrelationId());
+            // 冻结、余额都在同一线程上刚判过，类型互不相同：扣不动只能是不变量坏了
+            if (!change.ok()) throw new IllegalStateException("prechecked trade debit failed tip=" + change.tipId());
         }
         player.pets().commitPrepared(pets);
         prepared.commit(reason, request.getCorrelationId());
+        if (prepared.removesWorn()) onWornRemoved.accept(player);
         if (!record(player, request, RecordKind.APPLIED, 0)) throw new IllegalStateException("托管效果已应用但记账失败");
         player.assetLedger().keepReceipt(request.getStreamValue(), request.getStreamEpoch(), receipt);
         return applied(player, request, false, nowMs).toBuilder().setSnapshot(snapshot).build();
@@ -493,7 +594,7 @@ public final class AssetOpService {
                 return rejectAndRecord(player, request, INVALID_BUNDLE, nowMs);
             }
         }
-        // (a) 货币预检：封禁与溢出都必须在任何改动之前判掉（退回本人托管资产 TX_AUCTION_RETURN 不判获取封禁）
+        // (a) 货币预检：封禁与溢出都必须在任何改动之前判掉（退回本人的资产不判获取封禁，见 Reason.countsAsGain）
         for (AssetCurrency c : bundle.getCurrenciesList()) {
             int tip = currency.checkAdd(player, c.getCurrencyType(), c.getAmount(), reason, nowSeconds);
             if (tip == Wallet.FROZEN) {

@@ -24,12 +24,12 @@ class MatchKafkaNamesGoldenTest {
 
     @Test
     void 消费组与client_id与金样相同() throws Exception {
-        RatingConfiguration.RatingKafkaIds ids = RatingConfiguration.kafkaIds(new MatchProperties.Rating(null, null, null, null, null), KAFKA_NAMES, "i-1");
+        RatingConfiguration.RatingKafkaIds ids = RatingConfiguration.kafkaIds(new MatchProperties.Rating(null, null, null), KAFKA_NAMES, "i-1");
         assertThat(ids.group()).isEqualTo("game-match-rating");
         assertThat(ids.clientId()).isEqualTo("game-match-rating-i-1");
         assertThat(ids.adminClientId()).isEqualTo("game-match-admin");
 
-        assertThat(group(new MatchProperties.Rating(null, null, null, null, " "))).isEqualTo("game-match-rating");
+        assertThat(group(new MatchProperties.Rating(null, null, " "))).isEqualTo("game-match-rating");
         MatchProperties bound = new Binder(new MapConfigurationPropertySource(Map.of("game.match.rating.enabled", "true")))
                 .bind("game.match", MatchProperties.class).get();
         assertThat(group(bound.rating())).isEqualTo("game-match-rating");

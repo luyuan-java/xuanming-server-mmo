@@ -17,7 +17,6 @@ import com.game.pbmysql.PbMysql;
 import java.net.URI;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -258,7 +257,7 @@ class RecommendDatabaseTest {
                 schema.register(FriendCapacityRow.getDefaultInstance()); schema.register(FriendBlockRow.getDefaultInstance());
                 fixture = AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(
                         server + "/", user, password, "game_friend_rec",
-                        target.dialect == RecommendSql.Dialect.MYSQL, List.of(1)), (c, principal) -> {
+                        target.dialect == RecommendSql.Dialect.MYSQL), (c, principal) -> {
                     schema.initializeFresh(c, principal);
                     try (var st = c.createStatement()) {
                         st.setQueryTimeout(5);

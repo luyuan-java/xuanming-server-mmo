@@ -92,7 +92,7 @@ public final class BattleSnapshots {
                 .setAppearanceId(player.effectiveAppearanceId(java.time.Instant.now().getEpochSecond()))
                 .setGender(player.gender())
                 .setClassId(player.classId())
-                .setLevel(Math.max(player.level(), 1))
+                .setLevel(com.game.scene.player.PlayerLevels.effective(player.level()))
                 .setBaseAttributes(base)
                 .setMaxHealth(derived.maxHealth() > 0 ? derived.maxHealth() : Math.max(health, 1))
                 .setMaxMana(derived.maxMana() > 0 ? derived.maxMana() : Math.max(mana, 1))
@@ -107,30 +107,7 @@ public final class BattleSnapshots {
         if (activeSeasonId != 0) {
             snapshot.setActiveSeasonId(activeSeasonId);
         }
-        player.appearance().equippedSkillVfxView().forEach((skillId, cosmeticId) -> {
-            if (skillId == 0 || cosmeticId <= 0) {
-                return;
-            }
-            var vfx = tables.skillVfxCosmetic(cosmeticId);
-            if (vfx != null && vfx.getSkillTableId() == skillId
-                    && player.appearance().isSkillVfxOwned(cosmeticId - 1)) {
-                snapshot.putEquippedSkillVfx(skillId, cosmeticId);
-            }
-        });
-        int formSkinId = player.appearance().equippedShowcaseCosmetic(1);
-        if (formSkinId > 0) {
-            var sc = tables.showcaseCosmetic(formSkinId);
-            if (sc != null && sc.getSlotKind() == 1 && player.appearance().isShowcaseCosmeticOwned(formSkinId - 1)) {
-                snapshot.setFormationSkinId(formSkinId);
-            }
-        }
-        int entranceSkinId = player.appearance().equippedShowcaseCosmetic(2);
-        if (entranceSkinId > 0) {
-            var sc = tables.showcaseCosmetic(entranceSkinId);
-            if (sc != null && sc.getSlotKind() == 2 && player.appearance().isShowcaseCosmeticOwned(entranceSkinId - 1)) {
-                snapshot.setEntranceVictorySkinId(entranceSkinId);
-            }
-        }
+        fillCosmetics(player, tables, snapshot);
         // 无装备战斗属性时保持旧快照的缺省 presence；消费者按 0 处理。
         if (!attributes.combat().equals(com.game.proto.CombatAttributes.getDefaultInstance())) {
             snapshot.setCombat(attributes.combat());
@@ -225,5 +202,33 @@ public final class BattleSnapshots {
                     .setCasterId(casterId));
         }
         return snapshot.build();
+    }
+
+    /** 战斗里可见的外观（零数值）：技能特效、脚底阵纹、入场与胜利横幅。只带已拥有且未下架的，真实快照与竞技快照共用（C++ {@code FillBattleSkillVfx}）。 */
+    static void fillCosmetics(ScenePlayer player, SceneBattleTables tables, BattlePlayerSnapshot.Builder snapshot) {
+        player.appearance().equippedSkillVfxView().forEach((skillId, cosmeticId) -> {
+            if (skillId == 0 || cosmeticId <= 0) {
+                return;
+            }
+            var vfx = tables.skillVfxCosmetic(cosmeticId);
+            if (vfx != null && vfx.getSkillTableId() == skillId
+                    && player.appearance().isSkillVfxOwned(cosmeticId - 1)) {
+                snapshot.putEquippedSkillVfx(skillId, cosmeticId);
+            }
+        });
+        int formSkinId = player.appearance().equippedShowcaseCosmetic(1);
+        if (formSkinId > 0) {
+            var sc = tables.showcaseCosmetic(formSkinId);
+            if (sc != null && sc.getSlotKind() == 1 && player.appearance().isShowcaseCosmeticOwned(formSkinId - 1)) {
+                snapshot.setFormationSkinId(formSkinId);
+            }
+        }
+        int entranceSkinId = player.appearance().equippedShowcaseCosmetic(2);
+        if (entranceSkinId > 0) {
+            var sc = tables.showcaseCosmetic(entranceSkinId);
+            if (sc != null && sc.getSlotKind() == 2 && player.appearance().isShowcaseCosmeticOwned(entranceSkinId - 1)) {
+                snapshot.setEntranceVictorySkinId(entranceSkinId);
+            }
+        }
     }
 }

@@ -104,7 +104,8 @@ class MatchPushExecutorTest {
             return pushes.push(playerId, content);
         };
         FakeGatherLauncher gather = new FakeGatherLauncher().hold();
-        ChallengeService service = new ChallengeService(players, new InMemoryChallengeStore(new ManualRedisClock()),
+        ChallengeService service = new ChallengeService(new com.game.match.testing.PlayModes().open(com.game.match.support.MatchModes.PVP_CHALLENGE, 0).catalog(),
+                players, new InMemoryChallengeStore(new ManualRedisClock()),
                 new MatchIds(new Snowflake(5), () -> true, () -> false), pusher, gather,
                 new MatchMetrics(new SimpleMeterRegistry(), new MetricLabels(id -> false)), executor, 60_000, 156, 154);
         SessionContext a = SessionContext.newBuilder().setPlayerId(A).setAccount("acc-a").build();

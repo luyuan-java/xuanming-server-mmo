@@ -10,6 +10,7 @@ import com.game.guild.asset.AssetOp;
 import com.game.guild.asset.AssetOpDecisions;
 import com.game.guild.asset.AssetOpProcessor;
 import com.game.guild.asset.DeliveryOrigin;
+import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.cache.GuildCache;
 import com.game.guild.cache.pb.GuildSnapshot;
 import com.game.guild.metrics.GuildMetrics;
@@ -36,6 +37,7 @@ import com.game.guild.store.GuildData;
 import com.game.guild.store.TxOutcome;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
+import com.game.proto.SyncDomain;
 import com.game.proto.TransactionType;
 import com.game.proto.common.base.CurrencyType;
 import com.game.proto.guild.BuyGuildShopGoodsRequest;
@@ -83,8 +85,7 @@ import org.slf4j.LoggerFactory;
  * <p>四条贯穿全文件的纪律（economy_logic.go:3-16）：
  * <ol>
  *   <li><b>身份只认会话，帮会只认复核过的映射</b>（{@link #economyCaller}）：快照里没有本人时以 MySQL 复核；事务回「不是成员 / 帮会不存在」时
- *       经 {@link GuildAccess#replyFor} 自愈映射。经济 RPC <b>不查</b>归属区（入帮事务已保证「是成员 ⇒ 归属区一致」，合服窗口由事务内闸门兜底）；</li>
- *   <li><b>合服闸门在事务里</b>：zone 一律取事务内读到的 guild.zone_id（Java 4.4 恒放行，检查点保留）；</li>
+ *       经 {@link GuildAccess#replyFor} 自愈映射。经济 RPC <b>不查</b>归属区（入帮事务已保证「是成员 ⇒ 归属区一致」）；</li>
  *   <li><b>PENDING 不是错误</b>：scene 暂时不可达时指令留在 outbox 由重投循环接手，玩家看到的是视图里的「结算中」，不是 error_message
  *       （客户端遇到任何非 0 tip 都会中断后续刷新）；</li>
  *   <li><b>业务拒绝回 tip，故障抛异常</b>（派发器回信封 1003）。</li>
@@ -217,11 +218,10 @@ public final class GuildEconomyService {
     /** 拒绝的指标结果（economyTip 的经济哨兵 + resultOfMapped，economy_logic.go:318-362）。 */
     static EconomyResult resultOf(GuildReject reject) {
         return switch (reject) {
-            case ZONE_MERGING -> EconomyResult.FENCE;
             case LEVEL_TOO_LOW, MAX_LEVEL -> EconomyResult.LEVEL;
             case DONATE_LIMIT, SHOP_LIMIT -> EconomyResult.LIMIT;
             case CONTRIBUTION_INSUFFICIENT, FUNDS_INSUFFICIENT -> EconomyResult.INSUFFICIENT;
-            case TOO_MANY_PENDING -> EconomyResult.PENDING_GUARD;
+            case TOO_MANY_PENDING, EMBLEM_UNLOCK_PENDING -> EconomyResult.PENDING_GUARD;
             case WRITE_CONFLICT -> EconomyResult.BUSY_RETRY;
             case GUILD_GONE, ZONE_MISMATCH, NOT_MEMBER -> EconomyResult.NOT_MEMBER;
             case RANK_TOO_LOW -> EconomyResult.RANK;
@@ -232,7 +232,7 @@ public final class GuildEconomyService {
 
     // ================================================================ GetGuildDonateOptions（120）
 
-    /** 捐献页（getGuildDonateOptions，economy_logic.go:1052-1122；不查闸门）。 */
+    /** 捐献页（getGuildDonateOptions，economy_logic.go:1052-1122）。 */
     public GetGuildDonateOptionsResponse getGuildDonateOptions(long me, GetGuildDonateOptionsRequest request, Deadline deadline) {
         return counted(EconomyRpc.GET_DONATE_OPTIONS, () -> donateOptions(me, deadline));
     }
@@ -485,7 +485,7 @@ public final class GuildEconomyService {
         long deadlineMs = start + deadlineAfter.getAsLong();
         TxOutcome<Reserved> outcome = store.reserveDonation(new EconomyStore.DonationReserve(opId, me, g.guildId(), row.getId(),
                 row.getMinGuildLevel(), row.getContributionGain(), row.getFundsGain(), row.getDailyLimit(), GameDay.weekKey(start),
-                deadlineMs, start + insertLeaseMs, token, start, payload, access.txFence(), clientRequestId), deadline);
+                deadlineMs, start + insertLeaseMs, token, start, payload, clientRequestId), deadline);
         if (outcome.rejection() == GuildReject.CLIENT_REQUEST_REPLAYED) {
             return Attempt.replayRaced();
         }
@@ -494,13 +494,15 @@ public final class GuildEconomyService {
             return Attempt.rejected(donateTip(reply.response()), reply.result());
         }
         Reserved reserved = ok.value();
+        // 捐献页的待结算与今日次数变了。终结时还会再递增一次，这一次不能省：scene 不可达时那一次可能在他下线之后才发生
+        pushes.bumpDigest(List.of(me), SyncDomain.SYNC_DOMAIN_GUILD_ECONOMY);
         // 同步投递用的是内存里的截止（离帮提前截止改的是库里的值且不抢租约，已在进行的同步投递照常发 Debit，§2.3）
         AssetOp op = new AssetOp(opId, me, AssetStream.ASSET_STREAM_GUILD_DEBIT_VALUE, reserved.seq(), reserved.streamEpoch(), opId,
                 TransactionType.TX_GUILD_DONATE_VALUE, bundle, 0, deadlineMs, token, 0);
         Supplier<DonateToGuildResponse> fallback = () -> donateResponse(opId, row, start,
                 new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_PENDING, 0), null);
         return Attempt.written(onWorker(EconomyRpc.DONATE, deliverNow(op, AssetKind.DONATE, deadline), () -> {
-            OrderView view = settledView(opId, deadline);
+            OrderView view = settledView(opId, me, deadline);
             // APPLIED 时资金与帮贡已入账、缓存已失效，重读才看得到新数字
             DonateToGuildResponse resp = donateResponse(opId, row, start, view, freshGuildInfo(g.guildId(), me, deadline));
             return new Answer<>(resp, EconomyViews.resultOfOrder(view.status()));
@@ -533,7 +535,7 @@ public final class GuildEconomyService {
     // ================================================================ UpgradeGuild（76）
 
     /**
-     * 升级（upgradeGuild，economy_logic.go:821-858；不经资产通道，通道关闭时照常）：职位、闸门、expected_level、花费全部在事务里按锁住的帮会行判定。
+     * 升级（upgradeGuild，economy_logic.go:821-858；不经资产通道，通道关闭时照常）：职位、expected_level、花费全部在事务里按锁住的帮会行判定。
      * 业务失败也带最新 GuildInfo（资金不足时客户端顺带刷新资金显示），只有「不在帮 / 帮会不存在」不带；成功：真的升了才推 LEVEL_UP（全帮除操作者），
      * expected_level 过期（已被别人升过）回成功 + 最新 GuildInfo、不扣钱、不推。
      */
@@ -548,8 +550,7 @@ public final class GuildEconomyService {
                     EconomyResult.NOT_MEMBER);
         }
         long guildId = p.guild().guildId();
-        TxOutcome<Upgraded> outcome = store.upgradeGuild(guildId, me, expectedLevel, tables::upgradeLevel, access.txFence(),
-                deadline);
+        TxOutcome<Upgraded> outcome = store.upgradeGuild(guildId, me, expectedLevel, tables::upgradeLevel, deadline);
         if (!(outcome instanceof TxOutcome.Ok<Upgraded> ok)) {
             Answer<GuildTip> reply = rejectReply(me, guildId, outcome.rejection(), deadline);
             UpgradeGuildResponse.Builder resp = UpgradeGuildResponse.newBuilder().setErrorMessage(reply.response().proto());
@@ -567,6 +568,9 @@ public final class GuildEconomyService {
         EconomyResult result = EconomyResult.UNCHANGED;
         if (upgraded.changed()) {
             result = EconomyResult.OK;
+            // 捐献档位、商品和活动的等级门槛也跟着变
+            pushes.bumpDigest(upgraded.memberIds(), SyncDomain.SYNC_DOMAIN_GUILD, SyncDomain.SYNC_DOMAIN_GUILD_ECONOMY,
+                    SyncDomain.SYNC_DOMAIN_GUILD_ACTIVITY);
             pushes.levelUp(guildId, me, upgraded.pushRecipients());
         }
         UpgradeGuildResponse.Builder resp = UpgradeGuildResponse.newBuilder();
@@ -579,7 +583,7 @@ public final class GuildEconomyService {
 
     // ================================================================ GetGuildShop（228）
 
-    /** 商店页（getGuildShop，economy_logic.go:1131-1207；不查闸门）。 */
+    /** 商店页（getGuildShop，economy_logic.go:1131-1207）。 */
     public GetGuildShopResponse getGuildShop(long me, GetGuildShopRequest request, Deadline deadline) {
         return counted(EconomyRpc.GET_SHOP, () -> shop(me, deadline));
     }
@@ -731,7 +735,7 @@ public final class GuildEconomyService {
         }
         TxOutcome<ShopReserved> outcome = store.reserveShopOrder(new EconomyStore.ShopReserve(opId, me, g.guildId(), row.getId(),
                 count, row.getRequiredGuildLevel(), cost, row.getLimitCount(), periodKey.getAsInt(), start + insertLeaseMs, token,
-                start, bundle.toByteString(), access.txFence(), clientRequestId), deadline);
+                start, bundle.toByteString(), clientRequestId), deadline);
         if (outcome.rejection() == GuildReject.CLIENT_REQUEST_REPLAYED) {
             return Attempt.replayRaced();
         }
@@ -742,12 +746,13 @@ public final class GuildEconomyService {
         ShopReserved reserved = ok.value();
         // 帮贡在成员快照里：提交后失效 guild(G)（economy_repo.go:751-752）
         access.invalidate(reserved.invalidation(), deadline);
+        pushes.bumpDigest(List.of(me), SyncDomain.SYNC_DOMAIN_GUILD_ECONOMY, SyncDomain.SYNC_DOMAIN_GUILD);
         // 兑换永不中止（R7）：物品属于玩家，背包满就等腾出空间后自动到账
         AssetOp op = new AssetOp(opId, me, AssetStream.ASSET_STREAM_GUILD_CREDIT_VALUE, reserved.seq(), reserved.streamEpoch(),
                 opId, TransactionType.TX_GUILD_SHOP_VALUE, bundle, 0, 0, token, 0);
         int finalCount = count;
         return Attempt.written(onWorker(EconomyRpc.BUY_SHOP_GOODS, deliverNow(op, AssetKind.SHOP, deadline), () -> {
-            OrderView view = settledView(opId, deadline);
+            OrderView view = settledView(opId, me, deadline);
             BuyGuildShopGoodsResponse.Builder resp = buyResponse(opId, row.getId(), finalCount, cost, start, view,
                     reserved.balanceAfter());
             switch (view.status()) {
@@ -783,29 +788,23 @@ public final class GuildEconomyService {
 
     // ================================================================ UnlockGuildEmblem（598）& EquipGuildEmblem（599）
 
-    /** B3 帮会定制帮徽解锁：仅帮主个人真实灵石（CURRENCY_TYPE_DIAMOND=1）买断，0 数值加成，绝不动帮会资金。 */
+    /**
+     * B3 帮会定制帮徽解锁：仅帮主个人真实灵石（CURRENCY_TYPE_DIAMOND=1）买断，0 数值加成，绝不动帮会资金（guild_emblem_logic.go）。
+     * 必须带幂等键：扣的是真实灵石，没有键就分不清重发与第二次下单。「帮徽变了」的全帮提示不在这里发，挂在指令终结之后
+     * （{@link EconomyAssetEffects}）：当场到账与后台补到账共用那一处。
+     */
     public CompletableFuture<UnlockGuildEmblemResponse> unlockGuildEmblem(long me, UnlockGuildEmblemRequest request,
                                                                           Deadline deadline) {
         if (request.getClientRequestId() == 0L) {
             return done(EconomyRpc.UNLOCK_EMBLEM, unlockEmblemTip(GuildTip.CLIENT_REQUEST_CONFLICT),
                     EconomyResult.OTHER_REJECT);
         }
-        int emblemId = request.getEmblemId();
-        long price = GuildLimits.emblemPriceDiamond(emblemId);
-        if (price == 0L) {
-            return done(EconomyRpc.UNLOCK_EMBLEM, unlockEmblemTip(GuildTip.EMBLEM_INVALID), EconomyResult.OTHER_REJECT);
-        }
-        if (request.getExpectedPriceDiamond() != 0L && request.getExpectedPriceDiamond() != price) {
-            return done(EconomyRpc.UNLOCK_EMBLEM, unlockEmblemTip(GuildTip.EMBLEM_PRICE_CHANGED),
-                    EconomyResult.OTHER_REJECT);
-        }
         return withClientRequest(EconomyRpc.UNLOCK_EMBLEM, request.getClientRequestId(),
-                () -> replayEmblemUnlock(me, request, price, deadline),
-                () -> unlockEmblemOnce(me, request, price, deadline));
+                () -> replayEmblemUnlock(me, request, deadline),
+                () -> unlockEmblemOnce(me, request, deadline));
     }
 
-    private Answer<UnlockGuildEmblemResponse> replayEmblemUnlock(long me, UnlockGuildEmblemRequest request, long price,
-                                                                 Deadline deadline) {
+    private Answer<UnlockGuildEmblemResponse> replayEmblemUnlock(long me, UnlockGuildEmblemRequest request, Deadline deadline) {
         Optional<EconomyStore.ClientRequestHit> hit = clientRequestHit(me, request.getClientRequestId(), deadline);
         if (hit.isEmpty()) {
             return null;
@@ -817,28 +816,42 @@ public final class GuildEconomyService {
         }
         GuildAssetOpRow row = hit.get().op().orElseThrow();
         OrderView view = EconomyViews.orderViewOf(row.getStatus(), row.getLastReason(), row.getReasonTipId());
-        UnlockGuildEmblemResponse resp = unlockEmblemResponse(row.getOpId(), request.getEmblemId(), price, view, true,
-                freshGuildInfo(row.getGuildId(), me, deadline));
+        UnlockGuildEmblemResponse resp = unlockEmblemResponse(row.getOpId(), row.getRefId(),
+                GuildLimits.emblemPriceDiamond(row.getRefId()), view, true, freshGuildInfo(row.getGuildId(), me, deadline));
         return new Answer<>(resp, EconomyResult.REPLAYED);
     }
 
-    private Attempt<UnlockGuildEmblemResponse> unlockEmblemOnce(long me, UnlockGuildEmblemRequest request, long price,
-                                                                Deadline deadline) {
+    private Attempt<UnlockGuildEmblemResponse> unlockEmblemOnce(long me, UnlockGuildEmblemRequest request, Deadline deadline) {
         long start = clockMs.getAsLong();
         Prelude p = economyCaller(me, deadline);
         if (p.tip() != null) {
             return Attempt.rejected(unlockEmblemTip(p.tip()), EconomyResult.NOT_MEMBER);
         }
-        GuildData g = p.guild();
-        if (g.leaderId() != me) {
-            return Attempt.rejected(unlockEmblemTip(GuildTip.NOT_LEADER_EMBLEM), EconomyResult.RANK);
-        }
         if (channel == null) {
             return Attempt.rejected(unlockEmblemTip(GuildTip.ASSET_CHANNEL_DISABLED), EconomyResult.DISABLED);
         }
         int emblemId = request.getEmblemId();
-        if ((g.unlockedEmblemBits() & (1L << emblemId)) != 0L) {
-            return Attempt.rejected(unlockEmblemTip(GuildTip.EMBLEM_ALREADY_UNLOCKED), EconomyResult.OTHER_REJECT);
+        long price = GuildLimits.emblemPriceDiamond(emblemId);
+        if (price == 0L) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.EMBLEM_INVALID), EconomyResult.NOT_FOUND);
+        }
+        // 报价必须与现价一致，没带报价（0）也算不一致：回现价让玩家重新确认
+        if (request.getExpectedPriceDiamond() != price) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.EMBLEM_PRICE_CHANGED).toBuilder().setEmblemId(emblemId)
+                    .setCostDiamond(price).build(), EconomyResult.OTHER_REJECT);
+        }
+        GuildData g = p.guild();
+        if (g.leaderId() != me) {
+            return Attempt.rejected(unlockEmblemTip(GuildTip.NOT_LEADER_EMBLEM), EconomyResult.RANK);
+        }
+        if ((g.unlockedEmblemBits() & (1L << (emblemId - 1))) != 0L) {
+            UnlockGuildEmblemResponse.Builder owned = unlockEmblemTip(GuildTip.EMBLEM_ALREADY_UNLOCKED).toBuilder()
+                    .setEmblemId(emblemId);
+            GuildInfo guild = freshGuildInfo(g.guildId(), me, deadline);
+            if (guild != null) {
+                owned.setGuild(guild);
+            }
+            return Attempt.rejected(owned.build(), EconomyResult.OTHER_REJECT);
         }
         OptionalLong deadlineAfter = tables.assetOpDeadlineMs();
         if (deadlineAfter.isEmpty()) {
@@ -853,14 +866,24 @@ public final class GuildEconomyService {
         }
         long deadlineMs = start + deadlineAfter.getAsLong();
         TxOutcome<Reserved> outcome = store.reserveEmblemUnlock(new EmblemUnlockReserve(opId, me, g.guildId(), emblemId,
-                price, deadlineMs, start + insertLeaseMs, token, start, bundle.toByteString(), access.txFence(),
+                price, deadlineMs, start + insertLeaseMs, token, start, bundle.toByteString(),
                 request.getClientRequestId()), deadline);
         if (outcome.rejection() == GuildReject.CLIENT_REQUEST_REPLAYED) {
             return Attempt.replayRaced();
         }
         if (!(outcome instanceof TxOutcome.Ok<Reserved> ok)) {
-            Answer<GuildTip> reply = rejectReply(me, g.guildId(), outcome.rejection(), deadline);
-            return Attempt.rejected(unlockEmblemTip(reply.response()), reply.result());
+            return switch (outcome.rejection()) {
+                case RANK_TOO_LOW -> Attempt.rejected(unlockEmblemTip(GuildTip.NOT_LEADER_EMBLEM), EconomyResult.RANK);
+                case EMBLEM_ALREADY_UNLOCKED -> Attempt.rejected(unlockEmblemTip(GuildTip.EMBLEM_ALREADY_UNLOCKED).toBuilder()
+                        .setEmblemId(emblemId).build(), EconomyResult.OTHER_REJECT);
+                // 已有一笔在途：等它有结局（到账即已解锁，没扣成才能重新买），不扣第二笔
+                case EMBLEM_UNLOCK_PENDING -> Attempt.rejected(unlockEmblemTip(GuildTip.EMBLEM_UNLOCK_PENDING).toBuilder()
+                        .setEmblemId(emblemId).setCostDiamond(price).build(), EconomyResult.PENDING_GUARD);
+                default -> {
+                    Answer<GuildTip> reply = rejectReply(me, g.guildId(), outcome.rejection(), deadline);
+                    yield Attempt.rejected(unlockEmblemTip(reply.response()), reply.result());
+                }
+            };
         }
         Reserved reserved = ok.value();
         AssetOp op = new AssetOp(opId, me, AssetStream.ASSET_STREAM_GUILD_DEBIT_VALUE, reserved.seq(), reserved.streamEpoch(),
@@ -868,7 +891,7 @@ public final class GuildEconomyService {
         Supplier<UnlockGuildEmblemResponse> fallback = () -> unlockEmblemResponse(opId, emblemId, price,
                 new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_PENDING, 0), false, null);
         return Attempt.written(onWorker(EconomyRpc.UNLOCK_EMBLEM, deliverNow(op, AssetKind.EMBLEM_UNLOCK, deadline), () -> {
-            OrderView view = settledView(opId, deadline);
+            OrderView view = settledView(opId, me, deadline);
             UnlockGuildEmblemResponse resp = unlockEmblemResponse(opId, emblemId, price, view, false,
                     freshGuildInfo(g.guildId(), me, deadline));
             return new Answer<>(resp, EconomyViews.resultOfOrder(view.status()));
@@ -914,11 +937,12 @@ public final class GuildEconomyService {
                     EconomyResult.NOT_MEMBER);
         }
         GuildData g = p.guild();
-        if (g.leaderId() != me) {
+        // 是不是帮主以事务内为准，不按快照预判：刚接任的帮主不该被一份旧快照挡住
+        TxOutcome<EmblemEquipped> outcome = store.equipGuildEmblem(g.guildId(), me, emblemId, deadline);
+        if (outcome.rejection() == GuildReject.RANK_TOO_LOW) {
             return new Answer<>(EquipGuildEmblemResponse.newBuilder().setErrorMessage(GuildTip.NOT_LEADER_EMBLEM.proto()).build(),
                     EconomyResult.RANK);
         }
-        TxOutcome<EmblemEquipped> outcome = store.equipGuildEmblem(g.guildId(), me, emblemId, access.txFence(), deadline);
         if (!(outcome instanceof TxOutcome.Ok<EmblemEquipped> ok)) {
             Answer<GuildTip> reply = rejectReply(me, g.guildId(), outcome.rejection(), deadline);
             return new Answer<>(EquipGuildEmblemResponse.newBuilder().setErrorMessage(reply.response().proto()).build(),
@@ -926,7 +950,8 @@ public final class GuildEconomyService {
         }
         EmblemEquipped equipped = ok.value();
         access.invalidate(equipped.invalidation(), deadline);
-        pushes.emblemChanged(g.guildId(), me, equipped.pushRecipients());
+        pushes.bumpDigest(equipped.memberIds(), SyncDomain.SYNC_DOMAIN_GUILD);
+        pushes.emblemChanged(g.guildId(), me, 0, equipped.pushRecipients());
         EquipGuildEmblemResponse.Builder resp = EquipGuildEmblemResponse.newBuilder();
         GuildInfo info = freshGuildInfo(g.guildId(), me, deadline);
         if (info != null) {
@@ -1013,10 +1038,10 @@ public final class GuildEconomyService {
      * 同步投递之后回读指令状态给回包定视图（settledView，economy_logic.go:525-545）：读失败或行不存在都<b>按 PENDING 展示</b>并记 ERROR——
      * 行已提交、带着租约，最坏也会被循环接手；把一次回读失败报成 RPC 失败，玩家会以为没扣钱而再点一次。
      */
-    private OrderView settledView(long opId, Deadline deadline) {
+    private OrderView settledView(long opId, long me, Deadline deadline) {
         Optional<OpState> state;
         try {
-            state = store.opState(opId, deadline);
+            state = store.opState(new OpKey(opId, me), deadline);
         } catch (RuntimeException e) {
             log.error("[GuildEconomy] read op state failed, showing pending op_id={}: {}", Long.toUnsignedString(opId), e.toString());
             return new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_PENDING, 0);

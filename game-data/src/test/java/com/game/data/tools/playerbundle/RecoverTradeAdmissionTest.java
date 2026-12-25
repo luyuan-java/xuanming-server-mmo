@@ -47,8 +47,8 @@ class RecoverTradeAdmissionTest {
         return env("game");
     }
     private static Map<String,String> env(String database) {
-        return Map.of("GAME_TRADE_RECOVERY_JDBC","jdbc:mysql://127.0.0.1:24000/"+database,"GAME_MYSQL_USER","fixture",
-                "GAME_MYSQL_PASSWORD","must-not-appear-in-output","GAME_NAMESPACE","game");
+        return Map.of("GAME_TRADE_RECOVERY_JDBC","jdbc:mysql://127.0.0.1:24000/"+database,"MMORPG_SQL_REPAIR_USER","fixture",
+                "MMORPG_SQL_REPAIR_PASSWORD","must-not-appear-in-output","MMORPG_SQL_REPAIR_PRINCIPAL","fixture@%","GAME_NAMESPACE","game");
     }
     private int run(List<String> args,Map<String,String> env,RecoverTradeAdmission.Connections connection) {
         return RecoverTradeAdmission.run(args,env,Map.of(),new PrintStream(out),new PrintStream(err),connection,()->1_000_000L);
@@ -69,7 +69,7 @@ class RecoverTradeAdmissionTest {
 
     @Test void URL凭据参数与输出覆盖在打开SQL前拒绝_不输出秘密(@TempDir Path dir) throws Exception {
         var opens=new AtomicInteger();var connections=new RecoverTradeAdmission.Connections() {
-            public DataSource open(String url,String user,String password) { opens.incrementAndGet();throw new AssertionError("不应连接"); }
+            public DataSource open(String url,Map<String,String> env) { opens.incrementAndGet();throw new AssertionError("不应连接"); }
         };
         var remote=new java.util.HashMap<>(env());remote.put("GAME_TRADE_RECOVERY_JDBC","jdbc:mysql://secret:password@10.2.3.4/game");
         assertEquals(1,run(plan(dir.resolve("p"),"game"),remote,connections));
@@ -122,7 +122,7 @@ class RecoverTradeAdmissionTest {
     }
     private static RecoverTradeAdmission.Connections connection(DataSqlFixture f,String instance,AtomicInteger closed) {
         return new RecoverTradeAdmission.Connections() {
-            public DataSource open(String url,String user,String password) { return f.dataSource; }
+            public DataSource open(String url,Map<String,String> env) { return f.dataSource; }
             public String identity(java.sql.Connection ignored) { return instance; }
             public void verify(java.sql.Connection c) throws Exception {
                 if(DataSqlFixture.mysql())com.game.discovery.sql.StrongTiDbConnectionPolicy.verify(c,true);
@@ -223,7 +223,7 @@ class RecoverTradeAdmissionTest {
         }
         try(var f=createFixture()) {
             setup(f);var reads=new AtomicInteger();var c=new RecoverTradeAdmission.Connections() {
-                public DataSource open(String url,String user,String password){return f.dataSource;}
+                public DataSource open(String url,Map<String,String> env){return f.dataSource;}
                 public String identity(java.sql.Connection ignored){return reads.incrementAndGet()==1?INSTANCE:"different-instance";}
                 public void verify(java.sql.Connection ignored){}
                 public void close(DataSource ignored){}

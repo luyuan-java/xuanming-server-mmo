@@ -1,7 +1,6 @@
 package com.game.mall;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -126,7 +125,7 @@ public class RmbConsignmentStore {
     }
 
     // 下面的订单钩子只能在MallOrderStore当前OMS事务内调用，固定buyer guard→listing→新订单锁序。
-    Frozen reserve(RmbConsignmentApi.Buy input, String orderId) {
+    Frozen reserve(RmbConsignmentApi.Buy input, String orderId, long createdMs) {
         if (input == null) { throw invalid(); }
         player(input.listingId()); player(input.buyerPlayerId()); account(input.buyerAccount()); request(input.requestId());
         CommerceIdentity.revision(input.buyerOwnerRevision());
@@ -143,8 +142,8 @@ public class RmbConsignmentStore {
                 orderId, input.listingId()) != 1) { throw new MallException(409, "寄售状态已变化"); }
         var view = value.view();
         jdbc.update("INSERT INTO commerce_consignment_order(order_sn,listing_id,buyer_account,buyer_owner_revision,request_id,seller_account,escrow_reference,"
-            + "escrow_proof,fee_bps,cooling_ms) VALUES(?,?,?,?,?,?,?,?,?,?)", orderId, input.listingId(), bytes(input.buyerAccount()), bytes(input.buyerOwnerRevision()), bytes(input.requestId()),
-            bytes(value.sellerAccount()), value.escrowReference(), value.escrowProof(), view.feeBps(), view.coolingMs());
+            + "escrow_proof,fee_bps,cooling_ms,created_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)", orderId, input.listingId(), bytes(input.buyerAccount()), bytes(input.buyerOwnerRevision()), bytes(input.requestId()),
+            bytes(value.sellerAccount()), value.escrowReference(), value.escrowProof(), view.feeBps(), view.coolingMs(), createdMs);
         return new Frozen(view.listingId(), value.sellerAccount(), input.buyerAccount(), input.buyerOwnerRevision(), value.escrowReference(),
             value.escrowProof(), view.priceFen(), view.feeBps(), view.coolingMs(), view.title());
     }
@@ -206,32 +205,19 @@ public class RmbConsignmentStore {
 
     public RmbConsignmentApi.Deliveries deliveries(DeliveryApi.Poll input) {
         if (input == null || input.limit() < 1 || input.limit() > 100) { throw invalid(); }
-        PendingScanCursor cursor = PendingScanCursor.parse(input.cursor());
-        if (cursor == null) {
-            var upper = jdbc.query("SELECT d.created_ms,d.order_sn FROM commerce_delivery_intent d "
-                + "JOIN commerce_consignment_order c ON c.order_sn=d.order_sn WHERE d.status='PENDING' "
-                + "ORDER BY d.created_ms DESC,d.order_sn DESC LIMIT 1",
-                (row, index) -> new PendingScanCursor(0, "", row.getLong(1), row.getString(2)));
-            if (upper.isEmpty()) { return new RmbConsignmentApi.Deliveries(List.of()); }
-            cursor = upper.getFirst();
-        }
-        record Pending(RmbConsignmentApi.Delivery intent, long createdMs) {}
         var rows = jdbc.query("SELECT d.*,c.buyer_account,c.buyer_owner_revision,c.listing_id,c.escrow_reference,c.escrow_proof,o.pay_amount "
             + "FROM commerce_delivery_intent d JOIN commerce_consignment_order c ON c.order_sn=d.order_sn "
-            + "JOIN oms_order o ON o.order_sn=d.order_sn WHERE d.status='PENDING' "
-            + "AND (d.created_ms>? OR (d.created_ms=? AND d.order_sn>?)) "
-            + "AND (d.created_ms<? OR (d.created_ms=? AND d.order_sn<=?)) ORDER BY d.created_ms,d.order_sn LIMIT ?",
-            (row, index) -> new Pending(new RmbConsignmentApi.Delivery(row.getString("order_sn"), row.getString("buyer_id"),
+            + "JOIN oms_order o ON o.order_sn=d.order_sn WHERE d.status='PENDING' AND d.order_sn>? ORDER BY d.order_sn LIMIT ?",
+            (row, index) -> new RmbConsignmentApi.Delivery(row.getString("order_sn"), row.getString("buyer_id"),
                 CommerceIdentity.storedAccount(row.getBytes("buyer_account")), CommerceIdentity.storedRevision(row.getBytes("buyer_owner_revision")),
                 row.getString("listing_id"), row.getString("escrow_reference"),
-                row.getString("escrow_proof"), row.getLong("pay_amount")), row.getLong("created_ms")),
-            cursor.afterMs(), cursor.afterMs(), cursor.afterId(), cursor.upperMs(), cursor.upperMs(), cursor.upperId(), input.limit() + 1);
+                row.getString("escrow_proof"), row.getLong("pay_amount")),
+            DeliveryStore.afterOrder(input), input.limit() + 1);
         var result = new java.util.ArrayList<RmbConsignmentApi.DeliveryEntry>();
         int count = Math.min(rows.size(), input.limit());
         for (int i = 0; i < count; i++) {
-            var row = rows.get(i);
-            result.add(new RmbConsignmentApi.DeliveryEntry(row.intent(), rows.size() <= input.limit() && i == count - 1
-                ? "" : cursor.after(row.createdMs(), row.intent().orderId())));
+            result.add(new RmbConsignmentApi.DeliveryEntry(rows.get(i), rows.size() <= input.limit() && i == count - 1
+                ? "" : rows.get(i).orderId()));
         }
         return new RmbConsignmentApi.Deliveries(List.copyOf(result));
     }
@@ -269,7 +255,7 @@ public class RmbConsignmentStore {
     }
     public void returned(RmbConsignmentApi.ReturnReceipt input) {
         if (input == null) { throw invalid(); }
-        player(input.listingId()); player(input.escrowReference()); proof(input.escrowProof()); proof(input.returnProof());
+        player(input.listingId()); escrowReference(input.escrowReference()); proof(input.escrowProof()); proof(input.returnProof());
         tx.executeWithoutResult(status -> {
             var original = requireListing(input.listingId());
             if (!original.escrowReference().equals(input.escrowReference()) || !original.escrowProof().equals(input.escrowProof())) {
@@ -417,126 +403,6 @@ public class RmbConsignmentStore {
         return jdbc.query("SELECT * FROM commerce_consignment WHERE listing_id=?" + (lock ? " FOR UPDATE" : ""),
             (row, index) -> stored(row), id);
     }
-    private static final Set<String> DISPUTE_ACTIONS = Set.of("FREEZE_DISPUTE", "RELEASE_DISPUTE");
-    private static final String CASE_ID_PATTERN = "[A-Za-z0-9_-]{3,64}";
-
-    /**
-     * 逐单争议冻结 / 释放卖家收入；与 {@link #withdraw} 共用 {@code commerce_seller_guard} 账号锁，
-     * 按 {@code commerce_admin_command -> oms_order -> commerce_seller_guard -> commerce_seller_income} 固定锁序防竞态双花。
-     */
-    public RmbConsignmentApi.IncomeDisputeResolution resolveIncomeDispute(
-            String actor, RmbConsignmentApi.ResolveIncomeDispute in) {
-        if (actor == null || !actor.matches("[a-z][a-z0-9-]{2,63}")
-                || in == null || in.requestId() == null || !in.requestId().matches("[A-Za-z0-9_-]{8,128}")
-                || in.orderId() == null || !in.orderId().matches(PaymentPolicy.ORDER)
-                || in.action() == null || !DISPUTE_ACTIONS.contains(in.action())
-                || in.amountFen() < 1 || in.amountFen() > MallOrderStore.MAX_AMOUNT_MINOR
-                || in.caseId() == null || !in.caseId().matches(CASE_ID_PATTERN)
-                || in.reason() == null || in.reason().isBlank() || in.reason().length() > 256) {
-            throw new MallException(400, "卖家收入争议处置参数非法");
-        }
-        String reason = in.reason().trim();
-        String reqDigest = adminDigest("income_dispute", in);
-        byte[] actorKey = actor.getBytes(StandardCharsets.US_ASCII);
-        byte[] requestKey = in.requestId().getBytes(StandardCharsets.US_ASCII);
-        String pending = "pending:" + UUID.randomUUID();
-        return Objects.requireNonNull(tx.execute(status -> {
-            jdbc.update("INSERT INTO commerce_admin_command(actor,request_id,command_type,request_digest,result_json,created_ms)"
-                    + " VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE request_id=request_id",
-                    actorKey, requestKey, "income_dispute", reqDigest, pending, clock.millis());
-            var cmdRows = jdbc.queryForList("SELECT command_type,request_digest,result_json FROM commerce_admin_command"
-                    + " WHERE actor=? AND request_id=? FOR UPDATE", actorKey, requestKey);
-            if (cmdRows.size() != 1) { throw new MallException(503, "管理请求原件缺失"); }
-            var storedCmd = cmdRows.getFirst();
-            if (!"income_dispute".equals(storedCmd.get("command_type")) || !reqDigest.equals(storedCmd.get("request_digest"))) {
-                throw new MallException(409, "管理请求号已用于不同条款");
-            }
-            if (!pending.equals(storedCmd.get("result_json"))) {
-                return decodeDisputeResolution(String.valueOf(storedCmd.get("result_json")));
-            }
-            var orderRows = jdbc.queryForList("SELECT status,sku_id FROM oms_order WHERE order_sn=? FOR UPDATE", in.orderId());
-            if (orderRows.size() != 1) { throw new MallException(404, "订单不存在"); }
-            if (((Number) orderRows.getFirst().get("sku_id")).longValue() != 0) {
-                throw new MallException(409, "争议冻结仅适用于人民币寄售订单");
-            }
-            var sellerAccounts = jdbc.query("SELECT account FROM commerce_seller_income WHERE order_sn=?",
-                    (row, n) -> row.getBytes(1), in.orderId());
-            if (sellerAccounts.size() != 1) { throw new MallException(404, "卖家收入记录不存在"); }
-            lockSeller(text(sellerAccounts.getFirst()));
-            var incomeRows = jdbc.queryForList(
-                    "SELECT net_fen,reserved_fen,paid_fen,forfeited_fen,dispute_frozen_fen,dispute_case_id "
-                            + "FROM commerce_seller_income WHERE order_sn=? FOR UPDATE",
-                    in.orderId());
-            if (incomeRows.size() != 1) { throw new MallException(503, "卖家收入记录缺失"); }
-            var inc = incomeRows.getFirst();
-            long net = ((Number) inc.get("net_fen")).longValue();
-            long reserved = ((Number) inc.get("reserved_fen")).longValue();
-            long paid = ((Number) inc.get("paid_fen")).longValue();
-            long forfeited = ((Number) inc.get("forfeited_fen")).longValue();
-            long disputeFrozen = ((Number) inc.get("dispute_frozen_fen")).longValue();
-            long now = clock.millis();
-            String resultingState;
-            switch (in.action()) {
-                case "FREEZE_DISPUTE" -> {
-                    long availableToFreeze = net - reserved - paid - forfeited - disputeFrozen;
-                    if (availableToFreeze < in.amountFen()) {
-                        throw new MallException(409, "可冻结卖家收入不足，资金可能已预留或已出款");
-                    }
-                    if (jdbc.update("UPDATE commerce_seller_income SET dispute_frozen_fen=dispute_frozen_fen+?,dispute_case_id=? "
-                                    + "WHERE order_sn=? AND net_fen-reserved_fen-paid_fen-forfeited_fen-dispute_frozen_fen>=?",
-                            in.amountFen(), in.caseId(), in.orderId(), in.amountFen()) != 1) {
-                        throw new MallException(409, "卖家收入并发变化");
-                    }
-                    resultingState = "DISPUTE_FROZEN:" + (disputeFrozen + in.amountFen());
-                }
-                case "RELEASE_DISPUTE" -> {
-                    if (disputeFrozen < in.amountFen()) {
-                        throw new MallException(409, "争议释放金额超过当前冻结额");
-                    }
-                    long remainingFrozen = disputeFrozen - in.amountFen();
-                    String nextCase = remainingFrozen == 0 ? null : in.caseId();
-                    if (jdbc.update("UPDATE commerce_seller_income SET dispute_frozen_fen=dispute_frozen_fen-?,dispute_case_id=? "
-                                    + "WHERE order_sn=? AND dispute_frozen_fen>=?",
-                            in.amountFen(), nextCase, in.orderId(), in.amountFen()) != 1) {
-                        throw new MallException(409, "卖家收入并发变化");
-                    }
-                    resultingState = remainingFrozen == 0 ? "DISPUTE_RELEASED" : "DISPUTE_FROZEN:" + remainingFrozen;
-                }
-                default -> throw new MallException(400, "不支持的收入争议动作");
-            }
-            var result = new RmbConsignmentApi.IncomeDisputeResolution(
-                    "INCOME_DISPUTE", in.orderId(), in.action(), resultingState, reason, now);
-            if (jdbc.update("UPDATE commerce_admin_command SET result_json=? WHERE actor=? AND request_id=? AND result_json=?",
-                    encodeDisputeResolution(result), actorKey, requestKey, pending) != 1) {
-                throw new MallException(503, "管理命令响应记录失败");
-            }
-            return result;
-        }));
-    }
-
-    private String adminDigest(String kind, Object input) {
-        try {
-            byte[] body = (kind + "\n" + json.writeValueAsString(input)).getBytes(StandardCharsets.UTF_8);
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
-        } catch (JsonProcessingException | NoSuchAlgorithmException error) {
-            throw new IllegalStateException("管理请求摘要不可用", error);
-        }
-    }
-
-    private String encodeDisputeResolution(RmbConsignmentApi.IncomeDisputeResolution result) {
-        try { return json.writeValueAsString(result); }
-        catch (JsonProcessingException error) { throw new IllegalStateException("管理响应无法编码", error); }
-    }
-
-    private RmbConsignmentApi.IncomeDisputeResolution decodeDisputeResolution(String raw) {
-        try {
-            return json.readerFor(RmbConsignmentApi.IncomeDisputeResolution.class)
-                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(raw);
-        } catch (JsonProcessingException corrupt) {
-            throw new MallException(503, "管理请求响应原件损坏");
-        }
-    }
-
     private Stored stored(ResultSet row) throws SQLException {
         String state = row.getString("state");
         long notice = row.getLong("notice_end_ms"), end = row.getLong("sale_end_ms"), now = clock.millis();

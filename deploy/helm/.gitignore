@@ -1,0 +1,3 @@
+# helm dependency update 的产物：game-lib 打成的包与锁文件
+charts/
+Chart.lock

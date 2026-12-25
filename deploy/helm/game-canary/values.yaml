@@ -1,0 +1,2 @@
+# 环境相关的值不写在这里：一个环境一份文件，在 deploy/helm/values/，game-platform、game-canary 与 game-zone 共用同一份。
+# 必填哪些、每项能写什么见 values.schema.json，例子见 deploy/helm/values/prod.example.yaml。

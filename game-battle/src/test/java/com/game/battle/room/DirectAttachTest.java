@@ -60,7 +60,7 @@ class DirectAttachTest {
 
         h.service().detachDirect(7002, A, old);
         assertThat(h.service().room(7002).directOf(A)).isSameAs(fresh);
-        h.scheduler.advance(6000);
+        h.scheduler.advance(com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
         assertThat(fresh.messageIds()).containsExactly(139);
         assertThat(old.frames).isEmpty();
 
@@ -93,6 +93,7 @@ class DirectAttachTest {
         SpectateStateS2C first = c.parsed(161, SpectateStateS2C.parser()).get(0);
         assertThat(first.getObserverCount()).as("D 已登记但还没建直连，不算在场").isEqualTo(1);
         assertThat(first.getState().getBattleId()).isEqualTo(7004);
+        assertThat(first.getState().getActionWindowStartMs()).isEqualTo(h.service().room(7004).actionWindowStartMs);
         assertThat(first.getState().getActionDeadlineMs()).isEqualTo(h.service().room(7004).actionDeadlineMs);
         assertThat(first.getState().getActorsList()).allSatisfy(x -> assertThat(x.getSkillCooldownRoundsMap()).isEmpty());
         assertThat(first.getState().getSelfItemsList()).isEmpty();
@@ -121,5 +122,47 @@ class DirectAttachTest {
         h.service().detachDirect(7005, A, a);
 
         assertThat(h.service().roomCount()).isZero();
+    }
+
+    // 对齐 C++ DisconnectedPlayerWithAfkPassSwitchesToAuto
+    @Test
+    void 参战者断线时挂机月卡有效才转自动_指令齐了随后开打_不替他保存自动指令() {
+        var create = h.pvp(7006, A, B);
+        create.getPlayersBuilder(0).setAfkHostingUntilMs(h.now() + 3_600_000L);
+        create.getPlayersBuilder(1).setAfkHostingUntilMs(h.now() - 1_000L);
+        h.create(create);
+        FakeLink a = h.connect(7006, A, PARTICIPANT);
+        FakeLink b = h.connect(7006, B, PARTICIPANT);
+
+        h.service().detachDirect(7006, B, b);
+        assertThat(actorAuto(7006, B)).as("月卡已到期：不托管").isFalse();
+
+        // A 下过一条手动指令：要是把托管当成他自己点「自动」，这条就会被存下来
+        assertThat(h.service().submit(A, com.game.proto.SubmitBattleActionRequest.newBuilder().setBattleId(7006)
+                .setAction(RoomHarness.action(com.game.proto.eBattleActionType.BATTLE_ACTION_ATTACK, B)).build()).hasErrorMessage()).isFalse();
+        h.scheduler.advance(com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
+        BattleRoom room = h.service().room(7006);
+        h.scheduler.advanceTo(room.actionWindowStartMs);
+        assertThat(h.service().setAuto(B, com.game.proto.SetAutoBattleRequest.newBuilder()
+                .setBattleId(7006).setEnabled(true).build()).hasErrorMessage()).isFalse();
+        long deadline = room.actionDeadlineMs;
+        h.clearLog();
+
+        h.service().detachDirect(7006, A, a);
+        assertThat(actorAuto(7006, A)).as("月卡有效：断线即托管").isTrue();
+        assertThat(h.trace()).as("不在断连回调里同步结算").isEmpty();
+        assertThat(room.actionDeadlineMs).as("托管不改本回合的时刻").isEqualTo(deadline);
+        assertThat(room.engine.autoCommands(A)).as("自动指令只在玩家自己开自动时保存").isEmpty();
+
+        h.scheduler.advance(0);
+        assertThat(h.counter("game.battle.rounds", "trigger", "all_ready")).as("已在收集阶段且没人要下令：立刻开打").isEqualTo(1);
+        assertThat(room.engine.currentRoundIndex()).isEqualTo(3);
+    }
+
+    private boolean actorAuto(long battleId, long actorId) {
+        return h.service().room(battleId).engine.buildStateSnapshot().getActorsList().stream()
+                .filter(actor -> actor.getActorId() == actorId)
+                .findFirst().orElseThrow()
+                .getIsAuto();
     }
 }

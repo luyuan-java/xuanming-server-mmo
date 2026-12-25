@@ -3,18 +3,23 @@ package com.game.team.match;
 import com.game.api.MatchTeamService;
 import com.game.api.match.MatchBudgets;
 import com.game.api.match.MatchRpcAttachments;
+import com.game.api.proto.SessionContext;
 import com.game.api.proto.TeamGatherReply;
 import com.game.api.proto.TeamGatherRequest;
 import com.game.api.proto.TeamMatchCheckReply;
 import com.game.api.proto.TeamMatchCheckRequest;
-import com.game.api.proto.TeamTicketsRelease;
+import com.game.api.proto.TeamMatchIntentQuery;
 import com.game.api.proto.TeamTicketsReply;
 import com.game.api.proto.TeamTicketsRequest;
 import com.game.common.deadline.Deadline;
 import com.game.common.deadline.Deadline.DependencyException;
+import com.game.proto.team.StartTeamMatchRequest;
+import com.game.proto.team.TeamMatchIntent;
 import com.game.team.rules.TeamTips;
+import com.google.protobuf.ByteString;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -42,33 +47,6 @@ import org.slf4j.LoggerFactory;
  * {@code RpcContext} 上、调完即清。无可变状态，线程安全。
  */
 public final class MatchTeamBattle implements TeamBattlePort {
-    public enum IntentMode { SQL_AUTHORITY, LEGACY_COMPATIBILITY }
-    private final IntentMode intentMode;
-    @Override public boolean durableIntents(){return intentMode==IntentMode.SQL_AUTHORITY;}
-    @Override public com.game.proto.team.TeamMatchIntent queryIntent(com.game.api.proto.SessionContext caller,String request,com.google.protobuf.ByteString payload,Deadline deadline){
-        requireOriginal(caller);
-        var query=com.game.api.proto.TeamMatchIntentQuery.newBuilder().setPlayerId(caller.getPlayerId()).setRequestId(request).setClientRequest(payload)
-                .setOwnerAccount(caller.getAccount()).setOwnerRevision(caller.getOwnerRevision()).build();
-        return call("queryTeamMatchIntent",deadline,()->match.queryTeamMatchIntent(query));
-    }
-    @Override public Tickets createDurableTickets(int config,long team,List<Long> roster,Map<Long,Integer> zones,Map<Long,String> tickets,
-            com.game.api.proto.SessionContext caller,com.game.proto.team.StartTeamMatchRequest original,Deadline deadline){
-        return createDurableTickets(config,team,roster,zones,tickets,caller,original,com.google.protobuf.ByteString.EMPTY,deadline);
-    }
-    @Override public Tickets createDurableTickets(int config,long team,List<Long> roster,Map<Long,Integer> zones,Map<Long,String> tickets,
-            com.game.api.proto.SessionContext caller,com.game.proto.team.StartTeamMatchRequest original,com.google.protobuf.ByteString launchOriginal,Deadline deadline){
-        requireOriginal(caller);
-        var request=TeamTicketsRequest.newBuilder().setBattleConfigId(config).setTeamId(team).addAllRoster(roster).putAllZones(zones).putAllTicketIds(tickets)
-                .setRequestId(original.getRequestId()).setInitiatorPlayerId(caller.getPlayerId()).setClientRequest(original.toByteString())
-                .setOwnerAccount(caller.getAccount()).setOwnerRevision(caller.getOwnerRevision()).setLaunchOriginal(launchOriginal).build();
-        try{var reply=call("createTeamTickets",deadline,()->match.createTeamTickets(request));return switch(reply.getStatus()){
-            case TEAM_TICKETS_CREATED -> new Tickets.Created();case TEAM_TICKETS_QUEUED -> new Tickets.Queued();default -> new Tickets.Unknown("原开局意图尚未确认");};}
-        catch(RuntimeException e){return new Tickets.Unknown("原开局意图尚未确认");}
-    }
-    private static void requireOriginal(com.game.api.proto.SessionContext caller) {
-        if(caller==null||caller.getPlayerId()==0||caller.getAccount().isEmpty()||caller.getOwnerRevision()<=0)
-            throw new IllegalArgumentException("缺少队伍开局原会话身份或修订越界");
-    }
 
     private static final Logger log = LoggerFactory.getLogger(MatchTeamBattle.class);
 
@@ -88,27 +66,19 @@ public final class MatchTeamBattle implements TeamBattlePort {
     private final MatchTeamService match;
 
     /** @param match game-match 的整队开战接口（Dubbo 引用：group match、retries = 0） */
-    public MatchTeamBattle(MatchTeamService match) { this(match,IntentMode.SQL_AUTHORITY); }
-    /** 旧 Redis 兼容模型须显式选择；生产装配始终使用默认 SQL 权威。 */
-    public MatchTeamBattle(MatchTeamService match,IntentMode intentMode) {
-        this.match = java.util.Objects.requireNonNull(match);
-        this.intentMode=java.util.Objects.requireNonNull(intentMode);
+    public MatchTeamBattle(MatchTeamService match) {
+        this.match = Objects.requireNonNull(match);
     }
 
     @Override
-    public Check checkTeamMatch(int battleConfigId, List<Long> roster, Deadline deadline) {
-        return checkTeamMatch(battleConfigId, roster, 0, deadline);
-    }
-
-    @Override
-    public Check checkTeamMatch(int battleConfigId, List<Long> roster, int targetTeamSize, Deadline deadline) {
-        TeamMatchCheckRequest request = TeamMatchCheckRequest.newBuilder().setBattleConfigId(battleConfigId)
+    public Check checkTeamMatch(int matchMode, int battleConfigId, List<Long> roster, int targetTeamSize, Deadline deadline) {
+        TeamMatchCheckRequest request = TeamMatchCheckRequest.newBuilder().setMatchMode(matchMode).setBattleConfigId(battleConfigId)
                 .addAllRoster(roster).setTargetTeamSize(targetTeamSize).build();
         TeamMatchCheckReply reply;
         try {
             reply = call("checkTeamMatch", deadline, () -> match.checkTeamMatch(request));
         } catch (RuntimeException e) {
-            log.error("[team] 整队开战预检调 game-match 失败（按 4030）config={}: {}", Integer.toUnsignedString(battleConfigId),
+            log.error("[team] match precheck call failed, answering 4030 config={}: {}", Integer.toUnsignedString(battleConfigId),
                     e.toString());
             return Check.rejected(TeamTips.INTERNAL, 0);
         }
@@ -116,14 +86,14 @@ public final class MatchTeamBattle implements TeamBattlePort {
             case TEAM_MATCH_CHECK_OK -> {
                 int ttl = reply.getLockTtlSeconds();
                 if (ttl < 1 || ttl > MAX_LOCK_TTL_SECONDS) {
-                    log.error("[team] game-match 给的开战锁时长不在 [1, {}] 秒内（两边版本不一？按 4030）: {}", MAX_LOCK_TTL_SECONDS,
-                            Integer.toUnsignedString(ttl));
+                    log.error("[team] game-match returned a match lock outside [1, {}] seconds (version mismatch?), answering 4030: {}",
+                            MAX_LOCK_TTL_SECONDS, Integer.toUnsignedString(ttl));
                     yield Check.rejected(TeamTips.INTERNAL, 0);
                 }
                 if (!reply.getZonesMap().keySet().containsAll(roster)) {
-                    // 通过的应答必须带齐每个人的 zone（建票时原样带回）：缺了就是不可信的应答，不拿 0 顶替
-                    log.error("[team] game-match 的预检通过应答没有带齐每名成员的 zone（按 4030）: roster={} zones={}", roster.size(),
-                            reply.getZonesCount());
+                    // 通过的应答必须带齐每个人的 zone：缺了就是不可信的应答，不拿 0 顶替
+                    log.error("[team] match precheck passed without a zone for every member, answering 4030: roster={} zones={}",
+                            roster.size(), reply.getZonesCount());
                     yield Check.rejected(TeamTips.INTERNAL, 0);
                 }
                 yield Check.passed(reply.getZonesMap(), ttl);
@@ -134,48 +104,51 @@ public final class MatchTeamBattle implements TeamBattlePort {
             case TEAM_MATCH_CHECK_MEMBER_IN_BATTLE -> Check.rejected(TeamTips.MEMBER_IN_BATTLE, reply.getOffender());
             case TEAM_MATCH_CHECK_MEMBER_NOT_READY -> Check.rejected(TeamTips.MEMBER_NOT_READY, reply.getOffender());
             case TEAM_MATCH_CHECK_INTERNAL -> {
-                log.error("[team] 整队开战预检：game-match 回内部故障 config={}", Integer.toUnsignedString(battleConfigId));
+                log.error("[team] match precheck: game-match reported an internal failure config={}",
+                        Integer.toUnsignedString(battleConfigId));
                 yield Check.rejected(TeamTips.INTERNAL, 0);
             }
             case TEAM_MATCH_CHECK_UNSPECIFIED, UNRECOGNIZED -> {
-                log.error("[team] 整队开战预检：game-match 的应答没有可用的 result（{}），按传输失败处理", reply.getResultValue());
+                log.error("[team] match precheck: unusable result {} from game-match, handled as a transport failure",
+                        reply.getResultValue());
                 yield Check.rejected(TeamTips.INTERNAL, 0);
             }
         };
     }
 
     @Override
-    public Tickets createTeamTickets(int battleConfigId, long teamId, List<Long> roster, Map<Long, Integer> zones,
-                                     Map<Long, String> ticketIds, Deadline deadline) {
-        TeamTicketsRequest request = TeamTicketsRequest.newBuilder().setBattleConfigId(battleConfigId).setTeamId(teamId)
-                .addAllRoster(roster).putAllZones(zones).putAllTicketIds(ticketIds).build();
+    public Tickets createDurableTickets(int battleConfigId, long teamId, List<Long> roster, Map<Long, Integer> zones,
+                                        Map<Long, String> ticketIds, SessionContext caller, StartTeamMatchRequest request,
+                                        ByteString launchOriginal, Deadline deadline) {
         TeamTicketsReply reply;
         try {
-            reply = call("createTeamTickets", deadline, () -> match.createTeamTickets(request));
+            requireOriginal(caller);
+            TeamTicketsRequest rpc = TeamTicketsRequest.newBuilder().setBattleConfigId(battleConfigId).setTeamId(teamId).addAllRoster(roster)
+                    .putAllZones(zones).putAllTicketIds(ticketIds).setRequestId(request.getRequestId())
+                    .setInitiatorPlayerId(caller.getPlayerId()).setClientRequest(request.toByteString())
+                    .setOwnerAccount(caller.getAccount()).setOwnerRevision(caller.getOwnerRevision()).setLaunchOriginal(launchOriginal).build();
+            reply = call("createTeamTickets", deadline, () -> match.createTeamTickets(rpc));
         } catch (RuntimeException e) {
             return new Tickets.Unknown(e.toString());
         }
         return switch (reply.getStatus()) {
             case TEAM_TICKETS_CREATED -> new Tickets.Created();
             case TEAM_TICKETS_QUEUED -> new Tickets.Queued();
-            case TEAM_TICKETS_FAILED -> reply.getFailedPlayerId() != 0
-                    ? new Tickets.Failed(reply.getFailedPlayerId())
-                    : new Tickets.Unknown("game-match 回 FAILED 但没有 failed_player_id");
-            case TEAM_TICKETS_EXPIRED -> new Tickets.Unknown("game-match：请求到达时预算已过期");
-            case TEAM_TICKETS_UNSPECIFIED, UNRECOGNIZED ->
-                    new Tickets.Unknown("game-match 的应答没有可用的 status（" + reply.getStatusValue() + "）");
+            default -> new Tickets.Unknown("game-match status " + reply.getStatusValue());
         };
     }
 
     @Override
-    public boolean releaseTeamTickets(Map<Long, String> ticketIds, Deadline deadline) {
-        TeamTicketsRelease request = TeamTicketsRelease.newBuilder().putAllTicketIds(ticketIds).build();
-        try {
-            call("releaseTeamTickets", deadline, () -> match.releaseTeamTickets(request));
-            return true;
-        } catch (RuntimeException e) {
-            log.warn("[team] 退票调 game-match 失败（票据按 matched TTL 自然过期）: {}", e.toString());
-            return false;
+    public TeamMatchIntent queryIntent(SessionContext caller, String requestId, ByteString payload, Deadline deadline) {
+        requireOriginal(caller);
+        TeamMatchIntentQuery query = TeamMatchIntentQuery.newBuilder().setPlayerId(caller.getPlayerId()).setRequestId(requestId)
+                .setClientRequest(payload).setOwnerAccount(caller.getAccount()).setOwnerRevision(caller.getOwnerRevision()).build();
+        return call("queryTeamMatchIntent", deadline, () -> match.queryTeamMatchIntent(query));
+    }
+
+    private static void requireOriginal(SessionContext caller) {
+        if (caller == null || caller.getPlayerId() == 0 || caller.getAccount().isEmpty() || caller.getOwnerRevision() <= 0) {
+            throw new IllegalArgumentException("team match call has no owner session");
         }
     }
 
@@ -193,7 +166,7 @@ public final class MatchTeamBattle implements TeamBattlePort {
         }
         return future.orTimeout(timeoutMs + GATHER_GUARD_MS, TimeUnit.MILLISECONDS).thenApply(reply -> {
             if (reply == null) {
-                throw new IllegalStateException("runTeamGather 返回了空应答");
+                throw new IllegalStateException("runTeamGather returned an empty reply");
             }
             return new Gather(reply.getOk(), reply.getOutcome(), reply.getBattleId());
         });
@@ -202,7 +175,7 @@ public final class MatchTeamBattle implements TeamBattlePort {
     /**
      * 发一次调用并等到应答：每跳超时 = min({@link #HOP_TIMEOUT_MS}, 剩余请求预算)，带给 game-match 的预算附件<b>就是这个每跳超时</b>。
      *
-     * <p>为什么不把整请求的剩余预算带下去：本端在这一跳最多只等「每跳超时」，过了这个点应答没人收（建票会被判结果不明并回滚）。
+     * <p>为什么不把整请求的剩余预算带下去：本端在这一跳最多只等「每跳超时」，过了这个点应答没人收（建票会被判结果不明）。
      * 附件比它大（请求预算缺省 3500 ms、每跳封顶 3 s，差出最多约 500 ms），game-match 的本地截止就晚于本端真正放弃的时刻，
      * 在工作队列里等过了 3 s 的建票仍会照常写票——正是预算附件要堵的「迟到的建票」窗口。
      *
@@ -211,7 +184,7 @@ public final class MatchTeamBattle implements TeamBattlePort {
     private static <R> R call(String what, Deadline deadline, Supplier<CompletableFuture<R>> invocation) {
         long remaining = deadline.remainingMillis();
         if (remaining <= 0) {
-            throw new DependencyException(what + "：请求预算已用完，没有发出");
+            throw new DependencyException(what + ": request budget used up, not sent");
         }
         long hop = Math.min(HOP_TIMEOUT_MS, remaining);
         CompletableFuture<R> future = MatchRpcAttachments.callWithBudget(hop, hop, invocation);
@@ -219,10 +192,10 @@ public final class MatchTeamBattle implements TeamBattlePort {
         try {
             reply = deadline.await(future, what);
         } catch (CancellationException e) {
-            throw new DependencyException(what + " 被取消", e);
+            throw new DependencyException(what + " was cancelled", e);
         }
         if (reply == null) {
-            throw new DependencyException(what + " 返回了空应答");
+            throw new DependencyException(what + " returned an empty reply");
         }
         return reply;
     }

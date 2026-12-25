@@ -66,7 +66,7 @@ import java.util.Set;
  * 前置：{@code GAME_ZONES=2} 的切片（两个区各有 gate 与 scene，都在 gateway 的区服列表里）、game-match、game-battle、Kafka、dev 运行模式、运维令牌。
  * 1V1 的 1 号配置队列是全服共享的：切片上同时有别的客户端在排它时会被凑走。
  *
- * <p>节奏与 battle-smoke 相同（{@link MatchSupport#REQUEST_SPACING}、开战 30 s、终局 120 s、观众票与 161 各 15 s）。前一步不成立时后面的
+ * <p>节奏与 battle-smoke 相同（{@link MatchSupport#REQUEST_SPACING}、开战 30 s、终局 300 s、观众票与 161 各 15 s）。前一步不成立时后面的
  * 步骤没有意义，所以除了纯核对之外都是「不通过即中止」；收尾（含失败路径）给 A、B 各发一条 148("")，免得把排队票留在全服共享的队列里
  * 凑走下一遍的 A。结果行里的步骤号是小写（{@link StepTrack} 只认小写）。
  */
@@ -313,8 +313,8 @@ public final class BattleCrossZoneScenario {
         if (observer != null) {
             // 可见性闸（mmorpg battle-spectate-tiered-fanout.md §10 第 6 条）：1V1 是计分局，不可观战，回的与「不存在」逐字节相同
             WatchBattleResponse watched = SpectateSteps.watch(observer, ids, battle);
-            checkNull(SpectateSteps.rejectedProblem(watched, SpectateSteps.TIP_NOT_WATCHABLE, SpectateSteps.TEXT_NOT_FOUND),
-                    "Z5 区 " + zoneB + " 的 C 对计分局 1V1 发 163 → {16018, " + SpectateSteps.TEXT_NOT_FOUND + "}（可见性闸生效）",
+            checkNull(SpectateSteps.rejectedProblem(watched, SpectateSteps.TIP_NOT_WATCHABLE),
+                    "Z5 区 " + zoneB + " 的 C 对计分局 1V1 发 163 → 16018（可见性闸生效）",
                     SpectateSteps.describe(watched), REF + " Z5");
         }
 

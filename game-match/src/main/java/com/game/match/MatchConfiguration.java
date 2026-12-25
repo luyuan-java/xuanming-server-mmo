@@ -29,6 +29,7 @@ import com.game.match.lifecycle.InflightWatches;
 import com.game.match.lifecycle.MatchLeaseHealthIndicator;
 import com.game.match.lifecycle.MatchLifecycle;
 import com.game.match.lifecycle.MatchStartupChecks;
+import com.game.match.ranked.PlayModeCatalog;
 import com.game.match.lifecycle.MatcherControl;
 import com.game.match.lifecycle.ResultConsumerControl;
 import com.game.match.lifecycle.SweeperControl;
@@ -56,7 +57,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -101,7 +105,7 @@ import org.springframework.core.env.Environment;
  *   <li>运行模式（{@link #matchRunMode}；不认识的值按 prod 并告警，不拒启）；{@code game.match.*} 的绑定与自身校验（{@link MatchProperties}，
  *       含指纹模式的枚举绑定）；</li>
  *   <li>{@code GAME_DUBBO_SECRET}（{@link #dubboCallAuth}）。{@code GAME_MYSQL_PASSWORD} 允许为空，与其它模块一致，不单独拒启；</li>
- *   <li>配置表（{@link #matchConfigTables}）；PVE 组队人数表的副本 id 都在 Dungeon 表里；</li>
+ *   <li>配置表（{@link #matchConfigTables}）与玩法入口白名单（{@link #playModeCatalog}：任何一行不合法都拒启）；</li>
  *   <li>预算断言：Redis 单条命令最坏耗时 ≤ 6100 ms、各跳超时不超上限、matched TTL 表仍是基线值（第 3、4 步在 {@link #matchStartupChecks}）；</li>
  *   <li>发号租约（{@link #matchIdLease}）；</li>
  *   <li>评分两张表的建表（评分包的 bean）；其余单例；</li>
@@ -150,7 +154,7 @@ public class MatchConfiguration {
         return RunMode.parse(value);
     }
 
-    /** 配置表快照（加载失败拒启）：PVE 组队人数的副本 id 校验、指标的 config 标签净化读 Dungeon 表。 */
+    /** 配置表快照（加载失败拒启）：玩法入口白名单、指标的 config 标签净化等都读它。 */
     @Bean
     public ConfigTables matchConfigTables(@Value("${game.table-dir:config-data/tables}") String tableDir, DubboCallAuth dubboCallAuth) {
         Path dir = Path.of(tableDir);
@@ -159,17 +163,21 @@ public class MatchConfiguration {
         return tables;
     }
 
+    /** 第 3 步：玩法入口白名单与模板时长。表里任何一行不合法都在这里抛，启动即失败。 */
+    @Bean
+    public PlayModeCatalog playModeCatalog(ConfigTables matchConfigTables) {
+        return PlayModeCatalog.from(matchConfigTables);
+    }
+
     /**
-     * 第 3、4 步：PVE 组队人数表的副本 id 都在 Dungeon 表里；预算断言（Redis 单条命令最坏耗时、各跳超时、matched TTL 表）。不过即拒启。
+     * 第 4 步：预算断言（Redis 单条命令最坏耗时、各跳超时、matched TTL 表），不过即拒启。白名单参数只为钉住次序：它也要先查完。
      * 返回的凭据给后面的步骤当参数，钉住「先查完再申领租约」。
      */
     @Bean
-    public MatchStartupChecks.Passed matchStartupChecks(MatchProperties props, ConfigTables matchConfigTables, RedisProperties redisProperties) {
-        MatchStartupChecks.Passed passed = MatchStartupChecks.verify(props.pveTeamSizeByConfigId(), matchConfigTables.dungeon()::contains,
-                redisProperties.worstCaseCommandMillis());
-        log.info("启动门禁通过：PVE 组队人数表 {}（副本 id 都在 Dungeon 表里） Redis 单条命令最坏≈{} ms（≤ {} ms） 指纹模式={}",
-                props.pveTeamSizeByConfigId(), passed.redisWorstCaseMillis(), MatchBudgets.PLACEMENT_WRITE_WORST_MS,
-                props.tableFingerprintMode());
+    public MatchStartupChecks.Passed matchStartupChecks(MatchProperties props, PlayModeCatalog playModeCatalog, RedisProperties redisProperties) {
+        MatchStartupChecks.Passed passed = MatchStartupChecks.verify(redisProperties.worstCaseCommandMillis());
+        log.info("match startup checks passed: worst redis command ~{} ms (limit {} ms) table_fingerprint_mode={}",
+                passed.redisWorstCaseMillis(), MatchBudgets.PLACEMENT_WRITE_WORST_MS, props.tableFingerprintMode());
         return passed;
     }
 
@@ -197,19 +205,22 @@ public class MatchConfiguration {
 
     /**
      * 第 5 步：雪花 worker 租约（{@code NodeTypes.MATCH}，作用域 0）。申领失败（号段全被占、Redis 不可达）抛异常 → 拒启。
-     * 续期滞后（超过 2/3 TTL）期间停止发号、恢复后自动恢复；<b>真正丢失不会自愈</b>（lead 裁决 2）：回调里记 ERROR、置 {@code game_match_lease_lost = 1}；
-     * 之后派发器拒收 157 / 152（{@code MatchDispatcher}），整队 / 活动 / PVE_SOLO 这些要发号的入口本来就按 {@link MatchIds#leaseValid()} 拒，
-     * 凑单暂停，健康检查 DOWN（{@link #matchLeaseHealthIndicator}）。{@code matchStartupChecks} 参数只为钉住次序：门禁没过不去占号。
+     * 续期滞后（超过 2/3 TTL）与 Redis 中断期间停止发号，恢复后续上原号、自动恢复。号被别的实例占走才是<b>真正丢失，不会自愈</b>（lead 裁决 2）：
+     * 回调里记 ERROR、置 {@code game_match_lease_lost = 1}，存活探针随即失败，由 K8s 换一个进程重新占号；在那之前派发器拒收 157 / 152
+     * （{@code MatchDispatcher}），整队 / 活动 / PVE_SOLO 这些要发号的入口本来就按 {@link MatchIds#leaseValid()} 拒，凑单暂停，健康检查 DOWN
+     * （{@link #matchLeaseHealthIndicator}）。{@code matchStartupChecks} 参数只为钉住次序：门禁没过不去占号。
      */
     @Bean(destroyMethod = "close")
     public NodeIdLease matchIdLease(RedissonClient redis, RedisKeys redisKeys,
                                     @Qualifier("matchLeaseScheduler") ScheduledExecutorService matchLeaseScheduler,
-                                    MatchInstance matchInstance, MatchMetrics matchMetrics, MatchStartupChecks.Passed matchStartupChecks) {
-        return NodeIdLease.acquire(redis, redisKeys, matchLeaseScheduler, NodeTypes.MATCH, ID_LEASE_SCOPE, 0, Snowflake.MAX_WORKER,
-                matchInstance.id(), LEASE_TTL, () -> {
+                                    MatchInstance matchInstance, MatchMetrics matchMetrics, MatchStartupChecks.Passed matchStartupChecks,
+                                    ApplicationEventPublisher events) {
+        return NodeIdLease.acquireRecoverable(redis, redisKeys, matchLeaseScheduler, NodeTypes.MATCH, ID_LEASE_SCOPE, 0,
+                Snowflake.MAX_WORKER, matchInstance.id(), LEASE_TTL, () -> {
                     matchMetrics.leaseLost(true);
-                    log.error("match 发号租约丢失：停止发 battle_id / challenge_id，排队与一切开局入口一律拒绝（取消排队、查状态、补签不受影响）；"
-                            + "不会自愈，需要重启本进程");
+                    log.error("match id worker taken by another instance: queueing and every battle entry refused until this process is "
+                            + "restarted (cancel, status and ticket reissue still work)");
+                    AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);
                 });
     }
 
@@ -236,7 +247,7 @@ public class MatchConfiguration {
     @Bean
     public MatchLifecycle matchLifecycle(MatcherControl matcherControl, ResultConsumerControl resultConsumerControl,
                                          GatherLauncher gatherLauncher, MatchWorkerPool matchWorkerPool,
-                                         InflightWatches inflightWatches, SweeperControl sweeperControl,
+                                         InflightWatches inflightWatches, com.game.match.reissue.ReissueHandler reissues, SweeperControl sweeperControl,
                                          @Value("${game.match.global.enabled:false}") boolean globalEnabled,
                                          org.springframework.beans.factory.ObjectProvider<com.game.match.global.GlobalMatchService> global,
                                          org.springframework.beans.factory.ObjectProvider<com.game.match.rating.BattleCompletionReplay> replay,
@@ -245,8 +256,13 @@ public class MatchConfiguration {
                                          org.springframework.beans.factory.ObjectProvider<com.game.match.spectate.SqlSpectateStore> spectate,
                                          @org.springframework.beans.factory.annotation.Qualifier("matchMaintenanceConsumerFrontier") com.game.match.rating.BattleResultConsumer.ReadinessControl consumerFrontier,
                                          @org.springframework.beans.factory.annotation.Qualifier("matchMaintenanceConsumerStopped") java.util.function.BooleanSupplier consumerStopped) {
+        // 补签 179 和观战 163 一样要等战斗节点应答：停机时合用一份等待
+        InflightWatches battleCalls = timeout -> {
+            long until = System.nanoTime() + timeout.toNanos();
+            return inflightWatches.awaitIdle(timeout) && reissues.awaitIdle(Duration.ofNanos(Math.max(0, until - System.nanoTime())));
+        };
         MatchLifecycle lifecycle = new MatchLifecycle(matcherControl, resultConsumerControl, gatherLauncher, matchWorkerPool::close,
-                MatchLifecycle.GATHER_DRAIN_TIMEOUT, inflightWatches, Duration.ofMillis(MatchBudgets.SPECTATE_DRAIN_TIMEOUT_MS), sweeperControl);
+                MatchLifecycle.GATHER_DRAIN_TIMEOUT, battleCalls, Duration.ofMillis(MatchBudgets.SPECTATE_DRAIN_TIMEOUT_MS), sweeperControl);
         if (!globalEnabled) {
             // 本机兼容模式仍排空既有后台件；不能漏掉意外装入的全局SQL写者并签出不完整维护证明。
             if (boot.prepareOnly() || global.getIfAvailable() != null || replay.getIfAvailable() != null
@@ -325,10 +341,10 @@ public class MatchConfiguration {
     // ================================================================ 出站口
 
     /**
-     * gather 用的两个直连客户端缓存空闲多久清掉一个地址：一条落点记录的寿命（360 s）。远大于任何一跳的超时（最长是建房的 5 s），
+     * gather 用的两个直连客户端缓存空闲多久清掉一个地址。远大于任何一跳的超时（最长是建房的 5 s），
      * 空闲的地址上不会有在途调用；误清的代价只是下次多建一次引用。
      */
-    static final Duration NODE_CLIENT_IDLE = Duration.ofSeconds(MatchBudgets.PLACEMENT_TTL_SECONDS);
+    static final Duration NODE_CLIENT_IDLE = Duration.ofMinutes(6);
     /** 清扫直连客户端缓存的间隔。 */
     static final Duration NODE_CLIENT_SWEEP_INTERVAL = Duration.ofSeconds(60);
 
@@ -378,8 +394,10 @@ public class MatchConfiguration {
     }
 
     @Bean
-    public PlayerStatusReader playerStatusReader(BattleLockReader locks, PlayerPresenceDirectory presence, PlayerLocationDirectory locations) {
-        return new RedisPlayerStatusReader(locks, presence, locations);
+    public PlayerStatusReader playerStatusReader(BattleLockReader locks, PlayerPresenceDirectory presence, PlayerLocationDirectory locations,
+                                                 RedissonClient redis, RedisKeys keys) {
+        return new RedisPlayerStatusReader(locks, presence, locations,
+                playerId -> redis.<String>getBucket(keys.playerAfkPass(playerId), org.redisson.client.codec.StringCodec.INSTANCE).getAsync());
     }
 
     @Bean

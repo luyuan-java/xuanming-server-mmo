@@ -1,0 +1,5 @@
+apiVersion: v2
+name: game-lib
+description: Service facts and shared templates for the game charts
+type: library
+version: 0.1.0

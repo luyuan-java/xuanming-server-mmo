@@ -3,6 +3,7 @@ package com.game.inbox.rules;
 import com.game.proto.player_inbox.PlayerInboxAckResult;
 import com.game.proto.player_inbox.PlayerInboxDecisionReport;
 import com.game.proto.player_inbox.PlayerInboxDirective;
+import com.game.proto.player_inbox.PlayerInboxFenceVerdict;
 import com.game.proto.player_inbox.PlayerInboxItem;
 import com.game.proto.player_inbox.PlayerInboxItemState;
 import com.game.proto.player_inbox.PlayerInboxMessageType;
@@ -44,6 +45,8 @@ public final class InboxRules {
     public static final int LIST_MAX_LIMIT = 200;
     /** 同一条目被投递达到这么多次时记 ERROR（疑似毒消息，运维考虑 VoidItem(QUARANTINED)）。 */
     public static final int DELIVERY_WARN_THRESHOLD = 5;
+    /** 存档落后于收件箱时最多列出这么多个条目号，够定位丢的是哪一段；全部清单用按玩家对账查。 */
+    public static final int CURSOR_BEHIND_SEQ_LIMIT = 32;
 
     /** seq 的时间下界 = 当前毫秒左移 12 位（每毫秒 4096 个号，远大于 max_pending）。 */
     static final int SEQ_CLOCK_SHIFT = 12;
@@ -66,7 +69,7 @@ public final class InboxRules {
             sha.update(payload);
             return sha.digest();
         } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("JDK 没有 SHA-256", e);
+            throw new IllegalStateException("SHA-256 is not available", e);
         }
     }
 
@@ -93,7 +96,7 @@ public final class InboxRules {
      */
     public static long nextSeq(long nextSeq, long nowMs) {
         if (nowMs <= 0 || nowMs >= MAX_SEQ_CLOCK_MS) {
-            throw new IllegalStateException("时钟不可用于 seq 分配 now_ms=" + nowMs);
+            throw new IllegalStateException("clock is not usable for seq allocation now_ms=" + nowMs);
         }
         long floor = nowMs << SEQ_CLOCK_SHIFT;
         long seq = Long.compareUnsigned(nextSeq, floor) > 0 ? nextSeq : floor;
@@ -108,6 +111,16 @@ public final class InboxRules {
     /** CursorAhead 时把 next_seq 抬到水位 + 1（只升不降）；不领先时原样返回。 */
     public static long raiseNextSeq(long nextSeq, long consumerDecidedThrough) {
         return cursorAhead(nextSeq, consumerDecidedThrough) ? consumerDecidedThrough + 1 : nextSeq;
+    }
+
+    /**
+     * 这次拉取要不要核对 CursorBehind：消费方加载的存档比收件箱旧（回档、存档丢数据），正好与 CursorAhead 相反。只有换归属后头一次拉取
+     * （FIRST / ADVANCE）、并且水位之上还分配过号时才值得读一次库；同一归属续拉、水位之上没有条目时都不读。
+     *
+     * @param nextSeq 抬过之后的 next_seq（{@link #raiseNextSeq}）
+     */
+    public static boolean checksCursorBehind(PlayerInboxFenceVerdict verdict, long nextSeq, long consumerDecidedThrough) {
+        return FenceRules.writes(verdict) && Long.compareUnsigned(nextSeq, consumerDecidedThrough + 1) > 0;
     }
 
     /**

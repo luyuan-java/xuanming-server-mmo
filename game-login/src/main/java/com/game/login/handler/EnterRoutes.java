@@ -74,7 +74,7 @@ final class EnterRoutes {
     }
 
     /**
-     * 在入口 zone 落地：合服围栏检查点 F2 → 按 {@code assign} 分配 → 夺权。
+     * 在入口 zone 落地：按 {@code assign} 分配 → 夺权。
      *
      * @param route  指标标签（{@code game.login.enter.routes{route}}）
      * @param assign 请 scene-manager 分配的请求（zone = G）
@@ -88,7 +88,7 @@ final class EnterRoutes {
 
     /**
      * 登录期重定向（GO-5）：角色此刻在别的 zone 的节点上（在线或断线重连租约内），这条连接又没被钉住——请 scene-manager 在
-     * {@code toZoneId} 选一台 gate、签重定向票据，把连接送过去；不夺权、不分配、不查合服围栏（F3：只送连接）。
+     * {@code toZoneId} 选一台 gate、签重定向票据，把连接送过去；不夺权、不分配（只送连接）。
      *
      * @param toZoneId 位置记录所在的 zone（非 0、≠ G）
      * @param fallback 签票没成（调用失败 / 超时 / 拒绝 / 应答残缺）时的落地请求：本 zone 首登（X11）

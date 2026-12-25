@@ -19,7 +19,9 @@ public enum AssetOpStatus {
     /** 中止占位成功：Abort 打在 scene 从未见过的 seq 上（REJECTED 且 reason = 0），对应的业务占用要退还。 */
     ABORTED("aborted"),
     /** scene 只应用了一部分：只终结、不做对侧账，转人工补偿。 */
-    APPLIED_PARTIAL("applied_partial");
+    APPLIED_PARTIAL("applied_partial"),
+    /** 自动放弃：未决超过 180 天且证实 scene 从没见过这个 seq（{@link AssetOpAbandon}）。只由放弃轮写，对侧账同 REJECTED。 */
+    ABANDONED("abandoned");
 
     private final String label;
 
@@ -32,9 +34,17 @@ public enum AssetOpStatus {
         return label;
     }
 
-    /** 是否是四个终态之一（终结路径只接受这四个；PENDING 写进去等于没终结）。 */
+    /** 是否是终态（PENDING 写进去等于没终结）。 */
     public boolean terminal() {
         return this != PENDING;
+    }
+
+    /**
+     * scene 从未应用、要把预留退回去的终态（refundsCounterparty，asset_store.go:1048）。<b>只此一处</b>：退次数 / 退限购、
+     * 兑换退帮贡要锁的成员行、退帮贡都按它判，不会出现「退了限购却没退帮贡」的分叉。
+     */
+    public boolean refundsCounterparty() {
+        return this == REJECTED || this == ABORTED || this == ABANDONED;
     }
 
     /**
@@ -51,15 +61,7 @@ public enum AssetOpStatus {
             case REJECTED -> GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_REJECTED;
             case ABORTED -> GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED;
             case APPLIED_PARTIAL -> GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL;
-        };
-    }
-
-    /** 库值是否是四个终态之一（isTerminalRecord，asset_store.go:311-322）。 */
-    public static boolean isTerminalRecord(GuildAssetOpStatus status) {
-        return switch (status) {
-            case GUILD_ASSET_OP_STATUS_APPLIED, GUILD_ASSET_OP_STATUS_REJECTED, GUILD_ASSET_OP_STATUS_ABORTED,
-                 GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL -> true;
-            default -> false;
+            case ABANDONED -> GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED;
         };
     }
 }

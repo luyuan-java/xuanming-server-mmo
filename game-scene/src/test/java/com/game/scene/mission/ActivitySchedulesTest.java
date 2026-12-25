@@ -33,7 +33,7 @@ class ActivitySchedulesTest {
     void 没有排期行_未排期_不带窗口_活动号与奖励照填() {
         Info info = ActivitySchedules.build(activity(null), START);
         assertThat(info).isEqualTo(new Info(0, 15, 15, 7, PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED, 0, 0,
-                "活动尚未排期，敬请期待"));
+                ActivitySchedules.REASON_UNSCHEDULED));
         assertThat(ActivitySchedules.checkOpen(activity(null), START)).isEqualTo(1006);
     }
 
@@ -41,7 +41,7 @@ class ActivitySchedulesTest {
     void 停用的行_未排期_不露出旧窗口() {
         assertThat(ActivitySchedules.build(activity(schedule(15, false, START, END)), START + 1))
                 .isEqualTo(new Info(0, 15, 15, 7, PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED, 0, 0,
-                        "活动尚未排期，敬请期待"));
+                        ActivitySchedules.REASON_UNSCHEDULED));
         assertThat(ActivitySchedules.build(activity(schedule(15, false, 0, 0)), U64_MAX).status())
                 .isEqualTo(PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED);
     }
@@ -51,7 +51,7 @@ class ActivitySchedulesTest {
         MissionDef def = activity(schedule(15, true, START, END));
         for (long now : new long[] {0, START - 1}) {
             assertThat(ActivitySchedules.build(def, now)).isEqualTo(new Info(0, 15, 15, 7,
-                    PlayerActivityStatus.PLAYER_ACTIVITY_UPCOMING, START, END, "活动尚未开始"));
+                    PlayerActivityStatus.PLAYER_ACTIVITY_UPCOMING, START, END, ActivitySchedules.REASON_UPCOMING));
             assertThat(ActivitySchedules.checkOpen(def, now)).isEqualTo(1006);
         }
         for (long now : new long[] {START, END - 1}) {
@@ -61,7 +61,7 @@ class ActivitySchedulesTest {
         }
         for (long now : new long[] {END, U64_MAX}) {
             assertThat(ActivitySchedules.build(def, now)).isEqualTo(new Info(0, 15, 15, 7,
-                    PlayerActivityStatus.PLAYER_ACTIVITY_ENDED, START, END, "活动已结束"));
+                    PlayerActivityStatus.PLAYER_ACTIVITY_ENDED, START, END, ActivitySchedules.REASON_ENDED));
         }
     }
 
@@ -79,22 +79,37 @@ class ActivitySchedulesTest {
     @Test
     void 非法窗口_启用或停用都清零回1002() {
         Info rejected = new Info(1002, 0, 0, 0, PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED, 0, 0,
-                "活动配置异常，暂不可参与");
+                ActivitySchedules.REASON_INVALID);
         assertThat(ActivitySchedules.build(activity(schedule(15, true, 0, 0)), START)).isEqualTo(rejected);
         for (boolean enabled : new boolean[] {true, false}) {
             for (long[] window : new long[][] {{0, 100}, {100, 0}, {100, 100}, {101, 100}}) {
                 ActivityScheduleTable row = schedule(15, enabled, window[0], window[1]);
-                assertThat(ActivitySchedules.windowInvalid(row)).isTrue();
+                assertThat(ActivitySchedules.scheduleInvalid(row)).isTrue();
                 assertThat(ActivitySchedules.build(activity(row), START)).isEqualTo(rejected);
                 assertThat(ActivitySchedules.checkOpen(activity(row), START)).isEqualTo(1002);
             }
         }
     }
 
+    /** 给活跃度的行必须有内容身份：先开放再吞掉唯一一次完成贡献，不如接取前就拦。 */
+    @Test
+    void 分类越界或给活跃度却没有内容身份_清零回1002() {
+        ActivityScheduleTable valid = schedule(15, true, START, END).toBuilder().setCategory(4).setVitalityPoints(10)
+                .setDefinitionKey("activity.mission.15.initial").setConfigurationRevision(1).build();
+        assertThat(ActivitySchedules.checkOpen(activity(valid), START)).isZero();
+        for (ActivityScheduleTable row : new ActivityScheduleTable[] {
+                valid.toBuilder().setCategory(5).build(),
+                valid.toBuilder().clearDefinitionKey().build(),
+                valid.toBuilder().clearConfigurationRevision().build()}) {
+            assertThat(ActivitySchedules.build(activity(row), START).tip()).isEqualTo(1002);
+            assertThat(ActivitySchedules.checkOpen(activity(row), START)).isEqualTo(1002);
+        }
+    }
+
     @Test
     void 不是活动类型或排期号不符_清零回1002() {
         Info rejected = new Info(1002, 0, 0, 0, PlayerActivityStatus.PLAYER_ACTIVITY_UNSCHEDULED, 0, 0,
-                "活动配置异常，暂不可参与");
+                ActivitySchedules.REASON_INVALID);
         assertThat(ActivitySchedules.build(MissionFixtures.shippedTables().mission(1), START)).isEqualTo(rejected);
         MissionDef def = activity(schedule(15, true, START, END));
         MissionDef mismatched = new MissionDef(def.id(), def.type(), def.subType(), def.conditionOrder(),

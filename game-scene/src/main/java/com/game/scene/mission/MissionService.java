@@ -8,6 +8,7 @@ import com.game.scene.mission.MissionTables.RewardDef;
 import com.game.scene.mission.MissionTables.Slot;
 import com.game.scene.player.Bag;
 import com.game.scene.player.BagType;
+import com.game.scene.player.PlayerLevels;
 import com.game.scene.player.PlayerMissions;
 import com.game.scene.world.SceneClock;
 import com.game.scene.world.ScenePlayer;
@@ -169,7 +170,7 @@ public final class MissionService {
     }
 
     /**
-     * 领奖闸（基线 CheckClaim，只读；不查背包空间，满包在领取时回 6006）。先后：scope → 不可领（已完成 12000，否则 5002）
+     * 领奖闸（基线 CheckClaim，只读；不查背包空间，满包在领取时回 6014）。先后：scope → 不可领（已完成 12000，否则 5002）
      * → 待领却未完成 1002 → 表行缺失或无奖励 1002 → 奖励配置 1002。
      */
     public int checkClaim(ScenePlayer player, int scope, int missionId) {
@@ -288,7 +289,7 @@ public final class MissionService {
         void acceptChecked(MissionDef def) {
             int id = def.id();
             missions.accept(id, def.slots().size(), nowMs, def.type(), def.subType(), def.categories());
-            int level = player.level();
+            int level = PlayerLevels.effective(player.level());
             facts.add(new MissionFact(MissionTables.CATEGORY_LEVEL, List.of(level), Integer.toUnsignedLong(level), id));
             TreeSet<Integer> completed = new TreeSet<>(Integer::compareUnsigned);
             for (Slot slot : def.slots()) {

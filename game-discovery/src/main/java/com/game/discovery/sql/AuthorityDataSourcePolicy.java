@@ -2,19 +2,23 @@ package com.game.discovery.sql;
 
 import com.game.common.RunMode;
 import com.game.common.sql.*;
+import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.binder.MeterBinder;
 import java.lang.reflect.*;
 import java.sql.*;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.*;
 import org.springframework.beans.factory.support.*;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.Environment;
@@ -59,6 +63,16 @@ public class AuthorityDataSourcePolicy {
             WriterAuthority.setGateObserver(micrometerGateObserver(registry));
         }
         return new Object();
+    }
+    /** Druid 池的占用与排队；只用 Hikari 的进程（商城）没有 Druid，由 Spring Boot 自带的 hikaricp_* 覆盖。 */
+    @Bean @ConditionalOnClass(name="com.alibaba.druid.pool.DruidDataSource")
+    MeterBinder druidPoolMetrics(ConfigurableListableBeanFactory beans){return new DruidPoolMetrics(beans);}
+    /** 被整笔回滚、可以重做的事务数（同主仓 {@code match_tx_rolled_back_total}）；四种原因一开始就有 0，第一次发生时 increase 才看得见。 */
+    @Bean public MeterBinder rolledBackTransactionMetrics(){
+        return registry->AuthorityJdbc.ROLLED_BACK.forEach((cause,count)->FunctionCounter.builder("game.sql.tx.rolled.back",count,LongAdder::sum)
+                .description("Transactions rolled back and safe to rerun, by cause: 1213 deadlock, 1205 lock wait timeout, 9007 write conflict, "
+                        +"aborted when the connection was lost before the commit")
+                .tag("cause",cause).register(registry));
     }
     @Bean @org.springframework.context.annotation.Lazy
     WriterAuthority normalWriterBoot()throws java.io.IOException{return WriterAuthority.consumeEnvironment();}

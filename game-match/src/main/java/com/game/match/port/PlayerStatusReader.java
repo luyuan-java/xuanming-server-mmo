@@ -45,4 +45,11 @@ public interface PlayerStatusReader {
      * 对 LOGGED_OUT / MISSING 是删票出局。
      */
     HolderRead location(long playerId, Deadline d);
+
+    /**
+     * 读取挂机月卡到期时刻（Unix 毫秒；0 = 没有月卡或值非法）。Redis 出错或超时抛 {@link Deadline.DependencyException}。
+     */
+    default long afkPassExpiryMs(long playerId, Deadline d) {
+        return 0L;
+    }
 }

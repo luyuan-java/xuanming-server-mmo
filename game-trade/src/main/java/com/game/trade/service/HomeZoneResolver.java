@@ -49,7 +49,7 @@ final class HomeZoneResolver {
     Resolution resolve(long playerId, Deadline deadline, String method, TradeTip unknownTip) {
         if (playerId == 0) {
             metrics.homeZoneLookup(LookupResult.UNMAPPED);
-            log.info("[trade] {}: player_id 为 0，按没有 home_zone 处理", method);
+            log.info("[trade] {}: player_id is 0, treated as having no home_zone", method);
             return new Resolution(0, unknownTip);
         }
         int zone;
@@ -57,12 +57,12 @@ final class HomeZoneResolver {
             zone = lookup.homeZoneOf(playerId, deadline);
         } catch (RuntimeException e) {
             metrics.homeZoneLookup(LookupResult.ERROR);
-            log.error("[trade] {}: 查询 home_zone 失败 player={}", method, Long.toUnsignedString(playerId), e);
+            log.error("[trade] {}: failed to query home_zone player={}", method, Long.toUnsignedString(playerId), e);
             return new Resolution(0, TradeTip.HOME_ZONE_FAULT);
         }
         if (zone == 0) {
             metrics.homeZoneLookup(LookupResult.UNMAPPED);
-            log.info("[trade] {}: player={} 没有 home_zone（player 行缺失或 zone_id 为 0）", method, Long.toUnsignedString(playerId));
+            log.info("[trade] {}: player={} has no home_zone (player row missing or zone_id 0)", method, Long.toUnsignedString(playerId));
             return new Resolution(0, unknownTip);
         }
         metrics.homeZoneLookup(LookupResult.OK);

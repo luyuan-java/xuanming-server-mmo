@@ -179,6 +179,7 @@ class ChannelPlanApplyTest {
         assertThat(world.sceneById(local.sceneId())).as("人改派走后销毁").isNull();
         assertThat(world.playerById(1001).scene().sceneId()).isEqualTo(A);
         assertThat(world.sceneEntries()).containsExactly(entry(A, 1, false).toBuilder().setPlayerCount(1).build());
+        assertThat(counter("game.scene.channel.plan.applies", "orphan_drained")).as("孤儿排空要计数，告警靠它").isEqualTo(1);
     }
 
     @Test

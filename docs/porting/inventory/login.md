@@ -19,7 +19,7 @@ go/login 负责账号认证、建角和进出游戏。认证方式有开发口�
 - client messages: 48 ClientPlayerLoginLogin (C2S/应答 LoginResponse)
 - tables: none
 - depends on: login-dev-password-auth; login-session-state; login-device-limit; login-access-refresh-token; home-zone-mapping
-- behavior: 步骤：认证 → Redis 锁 account_lock:login:{account}（TTL 20s，只试一次不等待，失败回 2005）→ 若 LegacyGateLoginEnabled=false 回 2015 → 会话 id 为 0 回 2018 → 写 login_session:{sid}=account（失败 2023）→ 设备数检查（2024）→ GetOrInitUserAccount（Lua 一次完成 GET / PERSIST / 不存在则写空账号）→ 签 token（auth_type=access_token 时不签；签发失败不致命，字段留空）→ 回角色列表。角色列表按建角顺序，每项是 AccountSimplePlayer{player_id, class_id, gender, zone_id, name, appearance_id}；zone_id 按 player:zone 映射刷新，缺名/缺外观的从注册表或 PlayerAllData 回源补齐，补齐结果不回写账号。新账号回空列表不报错。成功时应答体里不能出现 error_message。同一连接可以再次 Login，新账号覆盖旧账号。
+- behavior: 步骤：认证 → Redis 锁 account_lock:login:{account}（TTL 20s，只试一次不等待，失败回 2005）→ 若 LegacyGateLoginEnabled=false 回 2062 → 会话 id 为 0 回 2018 → 写 login_session:{sid}=account（失败 2023）→ 设备数检查（2024）→ GetOrInitUserAccount（Lua 一次完成 GET / PERSIST / 不存在则写空账号）→ 签 token（auth_type=access_token 时不签；签发失败不致命，字段留空）→ 回角色列表。角色列表按建角顺序，每项是 AccountSimplePlayer{player_id, class_id, gender, zone_id, name, appearance_id}；zone_id 按 player:zone 映射刷新，缺名/缺外观的从注册表或 PlayerAllData 回源补齐，补齐结果不回写账号。新账号回空列表不报错。成功时应答体里不能出现 error_message。同一连接可以再次 Login，新账号覆盖旧账号。
 - internal: 账号角色目录只存在 Redis account:{account}（protobuf UserAccounts），没有 MySQL 副本。分布式锁是 UUID 值 + Lua 安全释放。旧路径调用量有指标 login_auth_path_total{path,auth_type}。Java 必须做到：跨实例防同账号并发 Login（回 2005）；或者明确确认不需要。
 - java: partial — game-login/src/main/java/com/game/login/handler/LoginHandler.java（InFlightKeys 只防本进程并发；store.ensureAccount + listPlayers 从 MySQL 读；回 BindAccount 会话指令；不签 token）
 - size: M
@@ -91,7 +91,7 @@ go/login 负责账号认证、建角和进出游戏。认证方式有开发口�
 - client messages: HTTP POST /api/login; 之后 TCP 48 Login{auth_type:"access_token"}
 - tables: none
 - depends on: login-access-refresh-token; login-core
-- behavior: gateway 不带 SessionDetails 直接调 login.Login：校验凭据、取或建账号、签 token、回角色列表。这条路径不检查设备数，也不写 login_session。HTTP 请求为 snake_case {zone_id, account, password?, auth_type?, auth_token?, device_id?}；应答为 {code, message, retry_after_ms, queue_pos, access_token, refresh_token, access_token_expire, refresh_token_expire}。code：0 成功，100 排队，101 排队超时，401 认证被拒（login 的任何业务错误都映射成 401），429 限流。迁移开关 LegacyGateLoginEnabled=false 时，旧 TCP Login 回 2015。
+- behavior: gateway 不带 SessionDetails 直接调 login.Login：校验凭据、取或建账号、签 token、回角色列表。这条路径不检查设备数，也不写 login_session。HTTP 请求为 snake_case {zone_id, account, password?, auth_type?, auth_token?, device_id?}；应答为 {code, message, retry_after_ms, queue_pos, access_token, refresh_token, access_token_expire, refresh_token_expire}。code：0 成功，100 排队，101 排队超时，401 认证被拒（login 的任何业务错误都映射成 401），429 限流。迁移开关 LegacyGateLoginEnabled=false 时，旧 TCP Login 回 2062（12-18 前是 2015）。
 - internal: 有弃用期指标与告警节流。
 - java: missing — game-gateway 只有 /api/assign-gate 与区服列表，没有 /api/login
 - size: M
@@ -103,7 +103,7 @@ go/login 负责账号认证、建角和进出游戏。认证方式有开发口�
 - client messages: 14 ClientPlayerLoginCreatePlayer (C2S/应答 CreatePlayerResponse)
 - tables: Class; RoleNameRule
 - depends on: login-session-state; role-name-rules; player-id-generation; home-zone-mapping
-- behavior: 会话 id 为 0 回 2018，无 login_session 回 2028，账号建角锁 account_lock:create:{account} 抢不到回 2005，账号 blob 读不到回 2000、解析失败回 2022、Redis 错回 2021。角色数达到 MaxPlayersPerAccount（5）回 2001。class_id=0 取 Class 表第一行；class 不存在、gender>2、appearance_id 不在白名单（"" 加 15 个固定 id）都回 2015。gender=0 视为 1。RoleNameRule 读不出回 2020。名字预检排在发号之前：敏感词 2034，不合规 2032（parameters=[min,max]），空名由服务端生成。发号失败回 2020。玩家给的名字被占回 2033；但如果占用者就是本账号里 class/gender/appearance 都相同的角色，判定为「上次建角成功只是应答丢了」，直接回当前全量列表。生成名重试用尽回 2020。成功回账号全部角色，新角色在末尾，不带 error_message。
+- behavior: 会话 id 为 0 回 2018，无 login_session 回 2028，账号建角锁 account_lock:create:{account} 抢不到回 2005，账号 blob 读不到、解析失败或 Redis 错都回 2029。角色数达到 MaxPlayersPerAccount（5）回 2001。class_id=0 取 Class 表第一行；class 不存在、gender>2、appearance_id 不在白名单（"" 加 15 个固定 id）都回 1005。gender=0 视为 1。RoleNameRule 读不出回 2060。名字预检排在发号之前：敏感词 2034，不合规 2032（parameters=[min,max]），空名由服务端生成。发号失败回 2060。玩家给的名字被占回 2033；但如果占用者就是本账号里 class/gender/appearance 都相同的角色，判定为「上次建角成功只是应答丢了」，直接回当前全量列表。生成名重试用尽回 2060。成功回账号全部角色，新角色在末尾，不带 error_message。
 - internal: Go 的顺序固定为：发号 → data_service 名字登记（预算 3s；结果未知时同名重试一次，仍未知则立即释放并延迟再释放一次）→ 登记 player:zone（fail-closed）→ 以建角锁令牌为围栏写账号 blob（锁丢失时回读确认，否则回 2005 或 2023）→ 写 player_to_account:{id} 反向索引（失败不致命）。
 - java: done — game-login/src/main/java/com/game/login/handler/CreatePlayerHandler.java；game-player-store PlayerStore.createPlayerWithinCap（事务内 SELECT ... FOR UPDATE 锁账号行后计数，再逐个候选名插入，名字唯一索引 uk_player_name_key）
 - size: L
@@ -139,7 +139,7 @@ go/login 负责账号认证、建角和进出游戏。认证方式有开发口�
 - client messages: 26 ClientPlayerLoginEnterGame (C2S/应答 EnterGameResponse); 23 SceneClientPlayerCommonSendTipToClient（S2C 推送 {3023}）; 79 NotifyEnterScene（由 scene 推送）
 - tables: none
 - depends on: login-session-state; session-registry; player-data-preload; replace-login; short-reconnect-lease; enter-game-cross-zone
-- behavior: 同步阶段：会话 id 为 0 回 2018；重定向票据持有者与请求 player_id 不符回 2011；无 login_session 回 2028；玩家锁 player_locker:{id}（TTL 120s，每 TTL/3 心跳续期）抢不到回 2005；Redis 出错回 2021；账号 blob 读不到回 2000，解析失败回 2022；角色不属于本账号回 2011（但若反向索引 player_to_account 证明归属，就把角色补回账号再继续）；预热线程池满回 2005。成功应答为 {player_id=请求值}，不带 error_message，post_merge_notice_ts=0、force_rename=false，表示「已受理」而非「已进场」。异步链之后任何失败（预热失败、GetSession 或写会话失败、BindSession 失败、EnterScene 被拒）都经 gate 推 23 {3023}；会话上没有 gate 地址时不推，客户端靠 60s 进场超时兜底。成功后清掉 login_session。
+- behavior: 同步阶段：会话 id 为 0 回 2018；重定向票据持有者与请求 player_id 不符回 2011；无 login_session 回 2028；玩家锁 player_locker:{id}（TTL 120s，每 TTL/3 心跳续期）抢不到回 2005；Redis 出错回 2021；账号 blob 读不到或解析失败都回 2029；角色不属于本账号回 2011（但若反向索引 player_to_account 证明归属，就把角色补回账号再继续）；预热线程池满回 2005。成功应答为 {player_id=请求值}，不带 error_message，post_merge_notice_ts=0、force_rename=false，表示「已受理」而非「已进场」。异步链之后任何失败（预热失败、GetSession 或写会话失败、BindSession 失败、EnterScene 被拒）都经 gate 推 23 {3023}；会话上没有 gate 地址时不推，客户端靠 60s 进场超时兜底。成功后清掉 login_session。
 - internal: 异步链：Kafka DB 预热 → player_locator.GetSession → 决策（首登 / 短线重连 / 顶号）→ 身份补齐 → 写会话（版本 +1）→ 经 Kafka 发 BindSessionEvent 给 gate（带 enter_gs_type）→ scene_manager.EnterScene → 写 login_idempotent 键。整条链预算 5min；丢锁时取消整条链。
 - java: done — game-login/src/main/java/com/game/login/handler/EnterGameHandler.java（先向 scene-manager 要落点再夺取 owner_epoch，持有者 3s 不让出回 2005）；game-gate ClientDispatcher.failEnter 推 23 {3023}
 - size: L
@@ -232,12 +232,12 @@ go/login 负责账号认证、建角和进出游戏。认证方式有开发口�
 
 ### home-zone-mapping — 角色归属区（player:zone）登记与角色列表刷新（合服支撑）
 - mmorpg: go/login/internal/logic/pkg/homezone/homezone.go; go/login/internal/svc/home_zone.go; go/login/internal/logic/clientplayerlogin/createplayerlogic.go (registerHomeZone); go/login/internal/logic/clientplayerlogin/loginlogic.go (buildRoleList); go/shared/placement/placement.go
-- client messages: 48（角色的 zone_id）; 14（登记失败回 2020）
+- client messages: 48（角色的 zone_id）; 14（登记失败回 2060）
 - tables: none
 - depends on: create-player
-- behavior: 建角时调 data_service.RegisterPlayerZone（超时 3s），失败则整体拒绝建角并回 2020，同时释放已登记的名字。可按 Placement.PinOnCreate / NewPlayerStorageId 一并写 storage_id。Login 的角色列表用 BatchGetPlayerHomeZone（超时 500ms）覆盖各角色的 zone_id：查询失败或映射缺失时保留建角时的 zone，结果不回写账号（映射是唯一真源）。开关 RefreshRoleListDisabled 可关掉刷新。
+- behavior: 建角时调 data_service.RegisterPlayerZone（超时 3s），失败则整体拒绝建角并回 2060，同时释放已登记的名字。可按 Placement.PinOnCreate / NewPlayerStorageId 一并写 storage_id。Login 的角色列表用 BatchGetPlayerHomeZone（超时 500ms）覆盖各角色的 zone_id：查询失败或映射缺失时保留建角时的 zone，结果不回写账号（映射是唯一真源）。开关 RefreshRoleListDisabled 可关掉刷新。
 - internal: player:zone:{id} 与 player:placement:{id} 位于映射用的 Redis，无 TTL；合服工具只改映射。
-- java: partial（2026-10-08 X16 / 2026-10-11 批次 5.4）— 本条原写「missing」说重了（zone-travel-spec §8.4 勘误 2）：`player.zone_id` 就是映射，与角色行同一条 INSERT 写入，角色列表直接读它（就是基线刷新之后的结果，不需要 RefreshRoleZones）；真实缺口是建角取 login 进程的 zone，X16 已改为取会话 zone（为 0 回 2020），合服围栏检查点 F1 在发号之前（恒放行，7.3 换实现）。不做落点记录 storage_id（单库）与回填工具（列 NOT NULL）。见 PARITY「归属区映射」行（Java 进行中：双 zone 切片验证待做）。
+- java: partial（2026-10-08 X16 / 2026-10-11 批次 5.4）— 本条原写「missing」说重了（zone-travel-spec §8.4 勘误 2）：`player.zone_id` 就是映射，与角色行同一条 INSERT 写入，角色列表直接读它（就是基线刷新之后的结果，不需要 RefreshRoleZones）；真实缺口是建角取 login 进程的 zone，X16 已改为取会话 zone（为 0 回 2060），合服围栏检查点 F1 在发号之前（恒放行，7.3 换实现）。不做落点记录 storage_id（单库）与回填工具（列 NOT NULL）。见 PARITY「归属区映射」行（Java 进行中：双 zone 切片验证待做）。
 - size: M
 - robot: none
 - hazards: 

@@ -103,7 +103,7 @@ public final class OnlineStatuses {
         } catch (DependencyException e) {
             boolean timeout = e.getCause() instanceof TimeoutException;
             metrics.onlineLookup(timeout ? Outcome.TIMEOUT : Outcome.ERROR);
-            log.warn("[guild] 读在线状态{}，{} 人按离线显示: {}", timeout ? "超时" : "失败", list.size(),
+            log.warn("[guild] reading presence {}, {} players are shown as offline: {}", timeout ? "timed out" : "failed", list.size(),
                     e.getCause() == null ? e.getMessage() : e.getCause().toString());
             return Set.of();
         }

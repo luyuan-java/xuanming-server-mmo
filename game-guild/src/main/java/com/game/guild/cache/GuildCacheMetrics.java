@@ -3,7 +3,7 @@ package com.game.guild.cache;
 /**
  * 缓存层向外报告结果的监听接口（服务装配时由 {@code GuildMetrics} 绑定到 Micrometer；单测可换成记录器）。
  *
- * <p>对应 guild-spec §8.2：{@code game_guild_cache_total{cache, result}}（Java 增项，同 friend 的 {@code game_friend_cache_total}）与
+ * <p>对应 guild-spec §8.2：{@code game_guild_cache_total{cache, result}}（Java 增项）与
  * {@code game_guild_cache_invalidation_failures_total{op}}（基线 {@code guild_cache_invalidate_failed_total{op}}）。
  * 标签全部来自下面的固定枚举（低基数，绝不带 guild_id / player_id），绑定方应在启动时把全部组合预建为 0。
  *

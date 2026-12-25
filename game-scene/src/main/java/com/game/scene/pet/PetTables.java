@@ -38,6 +38,7 @@ public final class PetTables {
     private final AttributePoolTable pool;
     private final List<AttributeDimensionTable> dimensions;
     private final AttributeAutoPlanTable autoPlan;
+    private final Map<Integer, AttributeAutoPlanTable> poolPlans;
     private final List<PetEntryTable> entries;
     private final List<PetTierTable> tiers;
     private final Map<Integer, PetCosmeticTable> petCosmetics;
@@ -52,11 +53,13 @@ public final class PetTables {
 
     PetTables(Map<Integer, PetTable> pets, PetRuleTable rule, AttributePoolTable pool,
               List<AttributeDimensionTable> dimensions, AttributeAutoPlanTable autoPlan) {
-        this(pets, rule, pool, dimensions, autoPlan, List.of(), List.of(), Map.of(),
-                ClassSkillCatalog.generic(pets.values().stream().flatMap(p -> p.getSkillList().stream()).toList()));
+        this(pets, rule, pool, dimensions, autoPlan, Map.of(), List.of(), List.of(), Map.of(),
+                new ClassSkillCatalog(pets.values().stream().flatMap(p -> p.getSkillList().stream()).filter(id -> id != 0)
+                        .map(id -> com.game.table.SkillTable.newBuilder().setId(id).build()).toList(), List.of()));
     }
     private PetTables(Map<Integer, PetTable> pets, PetRuleTable rule, AttributePoolTable pool,
                       List<AttributeDimensionTable> dimensions, AttributeAutoPlanTable autoPlan,
+                      Map<Integer, AttributeAutoPlanTable> poolPlans,
                       List<PetEntryTable> entries, List<PetTierTable> tiers,
                       Map<Integer, PetCosmeticTable> petCosmetics, ClassSkillCatalog skills) {
         this.skills = skills;
@@ -67,6 +70,7 @@ public final class PetTables {
         this.pool = pool;
         this.dimensions = List.copyOf(dimensions);
         this.autoPlan = autoPlan;
+        this.poolPlans = Map.copyOf(poolPlans);
     }
 
     public static PetTables from(ConfigTables tables) {
@@ -90,10 +94,16 @@ public final class PetTables {
         }
         List<AttributeDimensionTable> dimensions = new ArrayList<>();
         AttributeAutoPlanTable plan = null;
+        Map<Integer, AttributeAutoPlanTable> poolPlans = new HashMap<>();
         if (pool != null) {
             dimensions.addAll(tables.attributeDimension().findAllByPoolId(pool.getId()));
             dimensions.sort(Comparator.comparingLong(row -> Integer.toUnsignedLong(row.getId())));
-            // 宝宝没有职业：只用 class_id = 0 的通用方案里属于宝宝池的第一条
+            for (AttributeAutoPlanTable row : tables.attributeAutoPlan().all()) {
+                if (row.getPoolId() == pool.getId()) {
+                    poolPlans.put(row.getId(), row);
+                }
+            }
+            // 通用方案：class_id = 0 里属于宝宝池的第一条（宝宝没有职业）
             for (AttributeAutoPlanTable row : tables.attributeAutoPlan().findAllByClassId(0)) {
                 if (row.getPoolId() == pool.getId()) {
                     plan = row;
@@ -101,7 +111,7 @@ public final class PetTables {
                 }
             }
         }
-        return new PetTables(pets, rules.isEmpty() ? null : rules.get(0), pool, dimensions, plan,
+        return new PetTables(pets, rules.isEmpty() ? null : rules.get(0), pool, dimensions, plan, poolPlans,
                 tables.petEntry().all(), tables.petTier().all(), cosmetics, ClassSkillCatalog.from(tables));
     }
 
@@ -133,9 +143,14 @@ public final class PetTables {
         return dimensions;
     }
 
-    /** 宝宝池的自动加点方案（class_id = 0）；没有为 null。 */
+    /** 宝宝池的通用自动加点方案（class_id = 0，种类没指定方案时用）；没有为 null。 */
     AttributeAutoPlanTable autoPlan() {
         return autoPlan;
+    }
+
+    /** 宝宝池里的指定方案（{@code Pet.auto_plan_id}）；没有这一行或不属于宝宝池为 null。 */
+    AttributeAutoPlanTable poolPlan(int planId) {
+        return poolPlans.get(planId);
     }
 
     long maxPets() {

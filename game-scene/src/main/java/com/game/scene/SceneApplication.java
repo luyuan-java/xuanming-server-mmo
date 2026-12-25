@@ -1,7 +1,7 @@
 package com.game.scene;
 
 import com.game.common.startup.ClockCheck;
-import org.springframework.boot.SpringApplication;
+import com.game.discovery.startup.ServiceLauncher;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 /**
@@ -21,6 +21,6 @@ public class SceneApplication {
     public static void main(String[] args) {
         System.setProperty(DUBBO_SHUTDOWN_HOOK_IGNORE, "true");
         ClockCheck.mustPass("game-scene");
-        SpringApplication.run(SceneApplication.class, args);
+        ServiceLauncher.run(SceneApplication.class, args);
     }
 }

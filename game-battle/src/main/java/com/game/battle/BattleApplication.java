@@ -1,7 +1,7 @@
 package com.game.battle;
 
 import com.game.common.startup.ClockCheck;
-import org.springframework.boot.SpringApplication;
+import com.game.discovery.startup.ServiceLauncher;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
@@ -39,7 +39,7 @@ public class BattleApplication {
     public static void main(String[] args) {
         ignoreDubboShutdownHook();
         ClockCheck.mustPass("game-battle");
-        SpringApplication.run(BattleApplication.class, args);
+        ServiceLauncher.run(BattleApplication.class, args);
     }
 
     /** 见 {@link #DUBBO_SHUTDOWN_HOOK_IGNORE}；{@link #main} 第一步调用（测试也调它，核对开关真的生效）。 */

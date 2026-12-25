@@ -20,7 +20,7 @@ import org.redisson.client.codec.Codec;
  *
  * <ul>
  *   <li>占号（{@code SET NX}）→ 成功；领防护代次（{@code INCR}）→ 1；</li>
- *   <li>续期 / 释放脚本（同步 {@code eval}）→ 1（租约一直有效）；{@link #loseLease()} 之后续期回 0（下一次续期时租约被判丢失）。</li>
+ *   <li>续期 / 释放脚本（同步 {@code eval}）→ 1（租约一直有效）；{@link #loseLease()} 之后续期回 -1（号归了别的实例，下一次续期时租约被判丢失）。</li>
  * </ul>
  * 其余调用回 Mockito 的缺省值（null / 0）：装配阶段走不到；业务读写请用各自的内存替身，不要经这个对象。
  *
@@ -60,7 +60,7 @@ public final class LeaseOnlyRedis {
                 if (lua instanceof String text && text.contains("'del'")) {
                     releases.incrementAndGet();
                 }
-                return lost.get() ? 0L : 1L;
+                return lost.get() ? -1L : 1L;
             }
             return null;
         });
@@ -82,7 +82,7 @@ public final class LeaseOnlyRedis {
         return releases.get();
     }
 
-    /** 之后的续期都回「号已不属于本实例」：下一次续期（TTL 的 1/3 之后）租约被判丢失。 */
+    /** 之后的续期都回「号归别的实例持有」：下一次续期（TTL 的 1/3 之后）租约被判丢失。 */
     public LeaseOnlyRedis loseLease() {
         lost.set(true);
         return this;

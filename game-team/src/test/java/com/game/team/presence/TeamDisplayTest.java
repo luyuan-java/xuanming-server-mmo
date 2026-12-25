@@ -237,7 +237,7 @@ class TeamDisplayTest {
                 Map.entry(A, new MemberDisplay(true, false, 31, 2, "甲", "ap", 1)),
                 Map.entry(B, new MemberDisplay(true, false, 0, 0, "", "", 0)));
         assertThat(warnings()).singleElement().satisfies(line -> assertThat(line)
-                .startsWith("WARN ").contains("战斗锁").contains("2 人").contains("in_battle 按 false")
+                .startsWith("WARN ").contains("reading battle locks failed").contains("in_battle shown false for 2 players")
                 .contains("IllegalStateException: redis down"));
     }
 
@@ -256,7 +256,7 @@ class TeamDisplayTest {
                 Map.entry(A, new MemberDisplay(false, false, 31, 2, "甲", "ap", 1)),
                 Map.entry(B, new MemberDisplay(true, false, 0, 0, "", "", 0)));
         assertThat(warnings()).singleElement().satisfies(line -> assertThat(line)
-                .startsWith("WARN ").contains("战斗锁").contains("Redisson is shutdown"));
+                .startsWith("WARN ").contains("reading battle locks failed").contains("Redisson is shutdown"));
     }
 
     @Test
@@ -264,14 +264,14 @@ class TeamDisplayTest {
         TeamDisplay nullStage = new TeamDisplay((ids, d) -> Map.of(), ids -> CompletableFuture.completedFuture(online(A)), ids -> null);
         assertThat(nullStage.load(List.of(A), Deadline.after(1000)))
                 .containsExactly(Map.entry(A, new MemberDisplay(true, false, 0, 0, "", "", 0)));
-        assertThat(warnings()).singleElement().satisfies(line -> assertThat(line).startsWith("WARN ").contains("战斗锁"));
+        assertThat(warnings()).singleElement().satisfies(line -> assertThat(line).startsWith("WARN ").contains("reading battle locks failed"));
 
         logs.list.clear();
         TeamDisplay nullResult = new TeamDisplay((ids, d) -> Map.of(), ids -> CompletableFuture.completedFuture(online(A)),
                 ids -> CompletableFuture.completedFuture(null));
         assertThat(nullResult.load(List.of(A), Deadline.after(1000)))
                 .containsExactly(Map.entry(A, new MemberDisplay(true, false, 0, 0, "", "", 0)));
-        assertThat(warnings()).singleElement().satisfies(line -> assertThat(line).startsWith("WARN ").contains("战斗锁").contains("结果为空"));
+        assertThat(warnings()).singleElement().satisfies(line -> assertThat(line).startsWith("WARN ").contains("reading battle locks failed").contains("null result"));
     }
 
     @Test
@@ -291,7 +291,7 @@ class TeamDisplayTest {
                 Map.entry(B, MemberDisplay.NONE));
         assertThat(tookMs).as("限时等待：等满预算（80 ms）就返回，不会一直挂着").isBetween(80L, 3000L);
         assertThat(warnings()).singleElement().satisfies(line -> assertThat(line)
-                .startsWith("WARN ").contains("战斗锁").contains("超过请求预算").contains("TimeoutException"));
+                .startsWith("WARN ").contains("reading battle locks failed").contains("超过请求预算").contains("TimeoutException"));
 
         // 放弃之后才回来的结果不影响已经返回的视图
         never.complete(Map.of(A, true));
@@ -309,7 +309,7 @@ class TeamDisplayTest {
                 Map.entry(A, new MemberDisplay(false, true, 0, 0, "", "", 0)),
                 Map.entry(B, MemberDisplay.NONE));
         assertThat(warnings()).as("只有在线读超时那一行，战斗锁读没有失败").singleElement()
-                .satisfies(line -> assertThat(line).contains("在线目录").doesNotContain("战斗锁"));
+                .satisfies(line -> assertThat(line).contains("reading presence failed").doesNotContain("battle locks"));
     }
 
     @Test
@@ -341,7 +341,7 @@ class TeamDisplayTest {
             assertThat(tookMs).as("被中断就立刻放弃，不把剩下的 5 s 预算等完").isLessThan(1000L);
             assertThat(Thread.currentThread().isInterrupted()).as("中断标志留给线程池，不能被吞掉").isTrue();
             assertThat(warnings()).singleElement().satisfies(line -> assertThat(line)
-                    .startsWith("WARN ").contains("战斗锁").contains("2 人").contains("in_battle 按 false")
+                    .startsWith("WARN ").contains("reading battle locks failed").contains("in_battle shown false for 2 players")
                     .contains("被中断").contains("InterruptedException"));
         } finally {
             // 清掉标志，免得带到后面的用例（SAME_THREAD 模式下尤其）
@@ -392,8 +392,8 @@ class TeamDisplayTest {
             assertThat(tookMs).as("两路都立刻放弃，没有哪一路把剩下的约 10 s 预算等完").isLessThan(3000L);
             assertThat(loaded.interrupted()).as("中断标志留给线程池，不能被吞掉").isTrue();
             assertThat(warnings()).as("在线读、战斗锁读各一行，次序与等待次序一致").hasSize(2);
-            assertThat(warnings().get(0)).startsWith("WARN ").contains("在线目录").contains("被中断").doesNotContain("战斗锁");
-            assertThat(warnings().get(1)).startsWith("WARN ").contains("战斗锁").contains("被中断").contains("InterruptedException");
+            assertThat(warnings().get(0)).startsWith("WARN ").contains("reading presence failed").contains("被中断").doesNotContain("battle locks");
+            assertThat(warnings().get(1)).startsWith("WARN ").contains("reading battle locks failed").contains("被中断").contains("InterruptedException");
         } finally {
             pool.shutdownNow();
         }

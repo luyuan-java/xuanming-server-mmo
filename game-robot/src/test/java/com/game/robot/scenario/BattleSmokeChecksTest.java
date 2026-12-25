@@ -15,7 +15,6 @@ import com.game.proto.match.GetQueueStatusResponse;
 import com.game.proto.match.JoinQueueResponse;
 import com.game.proto.match.QueueState;
 import com.game.robot.client.MatchAdminClient.Rating;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -192,37 +191,29 @@ class BattleSmokeChecksTest {
     }
 
     @Test
-    void 拒绝的157_error_code与tip同值_parameters恰好一项且逐字节_票号对上() {
-        JoinQueueResponse inBattle = JoinQueueResponse.newBuilder().setErrorCode(16000)
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16000).addParameters("战斗尚未结束,无法排队")).build();
-        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle, BattleSmokeChecks.TIP_IN_BATTLE, BattleSmokeChecks.TEXT_IN_BATTLE, "")).isNull();
+    void 拒绝的157_error_code与tip同值_不带文字_票号对上() {
+        JoinQueueResponse inBattle = JoinQueueResponse.newBuilder().setErrorCode(16000).setErrorMessage(TipInfoMessage.newBuilder().setId(16000)).build();
+        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle, BattleSmokeChecks.TIP_IN_BATTLE, "")).isNull();
 
-        // 全角逗号：看着一样，字节不同
-        JoinQueueResponse fullWidth = inBattle.toBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(16000).addParameters("战斗尚未结束，无法排队"))
-                .build();
-        assertThat(BattleSmokeChecks.joinRejectProblem(fullWidth, 16000, BattleSmokeChecks.TEXT_IN_BATTLE, "")).contains("逐字节");
         // error_code 与 error_message.id 不同值
-        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle.toBuilder().setErrorCode(1).build(), 16000, BattleSmokeChecks.TEXT_IN_BATTLE, ""))
+        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle.toBuilder().setErrorCode(1).build(), 16000, ""))
                 .contains("error_code=1（期望 16000）", "不同值");
-        // 多了一项 / 没有 parameters
+        // 又带上了文字
         assertThat(BattleSmokeChecks.joinRejectProblem(inBattle.toBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(16000)
-                .addParameters("战斗尚未结束,无法排队").addParameters("x")).build(), 16000, BattleSmokeChecks.TEXT_IN_BATTLE, "")).contains("恰好一项");
-        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle.toBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(16000)).build(), 16000,
-                BattleSmokeChecks.TEXT_IN_BATTLE, "")).contains("恰好一项");
+                .addParameters("战斗尚未结束")).build(), 16000, "")).contains("只发码");
         // 不该带票号的带了
-        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle.toBuilder().setQueueTicket("t").build(), 16000, BattleSmokeChecks.TEXT_IN_BATTLE, ""))
-                .contains("queue_ticket=「t」");
+        assertThat(BattleSmokeChecks.joinRejectProblem(inBattle.toBuilder().setQueueTicket("t").build(), 16000, "")).contains("queue_ticket=「t」");
 
         // 16001 带现有票号
         JoinQueueResponse queued = JoinQueueResponse.newBuilder().setErrorCode(16001).setQueueTicket("T")
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16001).addParameters("已在匹配队列中")).build();
-        assertThat(BattleSmokeChecks.joinRejectProblem(queued, BattleSmokeChecks.TIP_ALREADY_QUEUED, BattleSmokeChecks.TEXT_ALREADY_QUEUED, "T")).isNull();
-        assertThat(BattleSmokeChecks.joinRejectProblem(queued, 16001, BattleSmokeChecks.TEXT_ALREADY_QUEUED, "other")).contains("期望「other」");
-        assertThat(BattleSmokeChecks.joinRejectProblem(queued, 16000, BattleSmokeChecks.TEXT_IN_BATTLE, "T")).contains("期望 16000");
+                .setErrorMessage(TipInfoMessage.newBuilder().setId(16001)).build();
+        assertThat(BattleSmokeChecks.joinRejectProblem(queued, BattleSmokeChecks.TIP_ALREADY_QUEUED, "T")).isNull();
+        assertThat(BattleSmokeChecks.joinRejectProblem(queued, 16001, "other")).contains("期望「other」");
+        assertThat(BattleSmokeChecks.joinRejectProblem(queued, 16000, "T")).contains("期望 16000");
     }
 
     @Test
-    void tip的码取自导表枚举_文案的逗号是半角() {
+    void tip的码取自导表枚举() {
         assertThat(List.of(BattleSmokeChecks.TIP_IN_BATTLE, BattleSmokeChecks.TIP_ALREADY_QUEUED, BattleSmokeChecks.TIP_MODE_NOT_OPEN,
                 BattleSmokeChecks.TIP_TEAM_SIZE_NOT_CONFIGURED)).containsExactly(16000, 16001, 16002, 16003);
         assertThat(List.of(BattleSmokeChecks.TIP_CHALLENGE_SELF, BattleSmokeChecks.TIP_CHALLENGE_TARGET_OFFLINE,
@@ -230,25 +221,15 @@ class BattleSmokeChecksTest {
                 BattleSmokeChecks.TIP_CHALLENGE_EXPIRED, BattleSmokeChecks.TIP_CHALLENGE_NOT_TARGET))
                 .containsExactly(16007, 16008, 16009, 16010, 16011, 16012, 16013);
         assertThat(BattleSmokeChecks.TIP_INVALID_PARAMETER).isEqualTo(1005);
-        for (String text : List.of(BattleSmokeChecks.TEXT_IN_BATTLE, BattleSmokeChecks.TEXT_CHALLENGE_SELF_BUSY)) {
-            assertThat(text).contains(",").doesNotContain("，");
-        }
-        // 逐字节：UTF-8 下「战斗尚未结束,无法排队」= 6 个汉字 + 1 个 ASCII 逗号 + 4 个汉字
-        assertThat(BattleSmokeChecks.TEXT_IN_BATTLE.getBytes(StandardCharsets.UTF_8)).hasSize(6 * 3 + 1 + 4 * 3);
     }
 
     @Test
-    void 单条tip的核对_码与文案_battle透传的码只核对id() {
-        TipInfoMessage gone = TipInfoMessage.newBuilder().setId(1005).addParameters("该战斗不存在或已结束").build();
-        assertThat(BattleSmokeChecks.tipProblem(gone, 1005, BattleSmokeChecks.TEXT_BATTLE_GONE)).isNull();
-        assertThat(BattleSmokeChecks.tipProblem(gone, 1005, null)).isNull();
-        assertThat(BattleSmokeChecks.tipProblem(TipInfoMessage.newBuilder().setId(1005).build(), 1005, null)).isNull();
-        assertThat(BattleSmokeChecks.tipProblem(TipInfoMessage.newBuilder().setId(1005).build(), 1005, BattleSmokeChecks.TEXT_BATTLE_GONE))
-                .contains("恰好一项");
-        assertThat(BattleSmokeChecks.tipProblem(TipInfoMessage.newBuilder().setId(1003).addParameters("战斗服务暂不可用").build(), 1005, null))
-                .contains("tip=1003（期望 1005）", "战斗服务暂不可用");
-        assertThat(BattleSmokeChecks.tipProblem(TipInfoMessage.getDefaultInstance(), 16008, BattleSmokeChecks.TEXT_CHALLENGE_TARGET_OFFLINE))
-                .contains("tip=0（期望 16008）");
+    void 单条tip的核对_码对上且不带文字() {
+        TipInfoMessage gone = TipInfoMessage.newBuilder().setId(1005).build();
+        assertThat(BattleSmokeChecks.tipProblem(gone, 1005)).isNull();
+        assertThat(BattleSmokeChecks.tipProblem(gone.toBuilder().addParameters("该战斗不存在或已结束").build(), 1005)).contains("只发码");
+        assertThat(BattleSmokeChecks.tipProblem(TipInfoMessage.newBuilder().setId(1003).build(), 1005)).contains("tip=1003（期望 1005）");
+        assertThat(BattleSmokeChecks.tipProblem(TipInfoMessage.getDefaultInstance(), 16008)).contains("tip=0（期望 16008）");
     }
 
     @Test
@@ -419,22 +400,6 @@ class BattleSmokeChecksTest {
     // ---------------------------------------------------------------- 观战段（批次 6.5）
 
     @Test
-    void S6的配置号_900000加runTag按36进制读的低16位_缺省的时间戳标签与16位长标签都落在范围内() {
-        assertThat(BattleSmokeChecks.soloQueueConfig("0")).isEqualTo(900_000);
-        assertThat(BattleSmokeChecks.soloQueueConfig("z")).as("z = 35").isEqualTo(900_035);
-        assertThat(BattleSmokeChecks.soloQueueConfig("10")).as("36 进制的 10 = 36").isEqualTo(900_036);
-        // 低 16 位：36^4 = 1679616 = 0x19A100 → 0xA100 = 41216
-        assertThat(BattleSmokeChecks.soloQueueConfig("10000")).isEqualTo(900_000 + 0xA100);
-        // 缺省 run-tag 是当前毫秒的 36 进制串
-        long now = 1_760_000_000_000L;
-        assertThat(BattleSmokeChecks.soloQueueConfig(Long.toString(now, 36))).isEqualTo(900_000 + (int) (now & 0xFFFF));
-        // 16 位的标签超出 long：照样只取低 16 位，不溢出、不为负
-        assertThat(BattleSmokeChecks.soloQueueConfig("z".repeat(16))).isBetween(900_000, 900_000 + 0xFFFF);
-        assertThat(BattleSmokeChecks.soloQueueConfig("x1")).as("不同的标签给出不同的队列").isNotEqualTo(BattleSmokeChecks.soloQueueConfig("x2"));
-        assertThat(BattleSmokeChecks.SOLO_QUEUE_CONFIG_BASE + 0xFFFF).as("与 battle-smoke 的 0、跨区场景的 1、PVE 的副本号都不相交").isGreaterThan(900_000);
-    }
-
-    @Test
     void 角色名取自143里本人的actor_不在名单里为空() {
         BattleStateS2C state = BattleStateS2C.newBuilder()
                 .addActors(BattleActorState.newBuilder().setActorId(BIG).setName("侠客一"))
@@ -474,31 +439,26 @@ class BattleSmokeChecksTest {
     }
 
     @Test
-    void S12后半的163判读_只有16015算过_16014不再是过渡态_文案不对或别的应答都判错() {
-        com.game.proto.match.WatchBattleResponse inBattle = watchTip(16015, "战斗尚未结束,无法观战");
+    void S12后半的163判读_只有16015算过_16014不再是过渡态_带文字或别的应答都判错() {
+        com.game.proto.match.WatchBattleResponse inBattle = watchTip(16015);
         assertThat(BattleSmokeChecks.inBattleWatchProblem(inBattle)).isNull();
         // ready 残留已经在切磋开局之前等掉了：局里再见到 16014 就是失败，并写明为什么不该见到它
-        assertThat(BattleSmokeChecks.inBattleWatchProblem(watchTip(16014, "匹配中无法观战")))
+        assertThat(BattleSmokeChecks.inBattleWatchProblem(watchTip(16014)))
                 .contains("tip=16014（期望 16015）", "回的是 16014：A 还持着票", "切磋不建票");
-        // 全角逗号、缺文案、别的码、居然成功了：都判错，但不是「还持着票」那一种
+        // 又带上了文字、别的码、居然成功了：都判错，但不是「还持着票」那一种
         for (com.game.proto.match.WatchBattleResponse wrong : List.of(
-                watchTip(16015, "战斗尚未结束，无法观战"),
-                com.game.proto.match.WatchBattleResponse.newBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(16015)).build(),
-                watchTip(16004, "服务器繁忙,请稍后再试"),
-                watchTip(16017, "当前没有可观战的战斗"),
+                com.game.proto.match.WatchBattleResponse.newBuilder()
+                        .setErrorMessage(TipInfoMessage.newBuilder().setId(16015).addParameters("战斗尚未结束")).build(),
+                watchTip(16004), watchTip(16017),
                 com.game.proto.match.WatchBattleResponse.newBuilder().setBattleId(BIG).build())) {
             assertThat(BattleSmokeChecks.inBattleWatchProblem(wrong)).as("%s", wrong).isNotNull().doesNotContain("还持着票");
         }
-        assertThat(BattleSmokeChecks.inBattleWatchProblem(watchTip(16015, "战斗尚未结束，无法观战"))).contains("逐字节");
         // 带着 battle_id 的拒绝也不算
         assertThat(BattleSmokeChecks.inBattleWatchProblem(inBattle.toBuilder().setBattleId(1).build())).contains("battle_id 应为 0");
-        // 16014 的文案不对：按普通的错码报，不附「还持着票」的说明（那句话只对逐字节相同的 16014 说）
-        assertThat(BattleSmokeChecks.inBattleWatchProblem(com.game.proto.match.WatchBattleResponse.newBuilder()
-                .setErrorMessage(TipInfoMessage.newBuilder().setId(16014)).build())).contains("tip=16014").doesNotContain("还持着票");
     }
 
-    private static com.game.proto.match.WatchBattleResponse watchTip(int code, String text) {
-        return com.game.proto.match.WatchBattleResponse.newBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(code).addParameters(text)).build();
+    private static com.game.proto.match.WatchBattleResponse watchTip(int code) {
+        return com.game.proto.match.WatchBattleResponse.newBuilder().setErrorMessage(TipInfoMessage.newBuilder().setId(code)).build();
     }
 
     @Test

@@ -1,5 +1,12 @@
 # 帮会核心（guild，批次 4.4）移植统一规格：从 mmorpg 基线到 Java 版
 
+> **2026-12-25 订正（合服闸门）**：正文里的合服闸门（`MergeFence`、`mergeFenceTip`、事务内的 `economyFence`、D4）已经整个删除，C++/Go 版同样删了；合服改成不停服、只写映射
+> （`docs/design/live-zone-merge.md`）。写 RPC 的前置现在是「会话 → 归属区 → 业务前置 → 事务」；14013 留在码表里，不再发。
+>
+> **2026-12-25 订正（占位号）**：正文写的是批次 4.4 当时的样子——28 个消息号，经济与活动的号先回 in-band 1006（D13）。现在 `GuildService` 有 45 个方法，
+> 除 8 / 220 / 494 回信封 1003 之外都有处理器，1006 的占位分支与 `GuildTip.FEATURE_UNAVAILABLE` 已经删除。经济见 `docs/porting/guild-economy-spec.md`，
+> 帮战、历练与恢复见 `docs/design/guild-settlement-and-recovery.md`。
+>
 > **基线**：mmorpg `26ceb70ca`，与 `contract/SOURCE.properties:4` 的 `mmorpg.commit` 相同。Java 侧以 `8a4726f` 为准。
 > 写作时工作区里有一批未提交的改动（组队 game-team、`Deadline` / `PlayerProfiles` 迁到 game-common、热关停等），涉及
 > `MessageRoutes.java`、`GateConfiguration.java`、`RedisKeys.java`、`NodeTypes.java`、`DubboGroups.java`、`start-slice.sh` 等文件。
@@ -267,6 +274,7 @@ int64 → `bigint NOT NULL DEFAULT 0`、string → `MEDIUMTEXT`（可空）、**
 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT ''`（`game-pbmysql/.../TableSchema.java:63-75`、`:220-236`）。每张表：主键带
 `/*T![clustered_index] NONCLUSTERED */`，表尾 `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci /*T! SHARD_ROW_ID_BITS=4 PRE_SPLIT_REGIONS=4 */
 COMMENT='<表名>'`，列注释 `pb:N`；普通索引名 `idx_<表>_<序号>`、唯一键名 `uk_<表>`（`TableSchema.java:307-314`；`CreateTableSqlTest.java:51`）。
+（2026-12-25 修订：主键一律聚簇，`NONCLUSTERED`、`SHARD_ROW_ID_BITS`、`PRE_SPLIT_REGIONS` 三样已经全部去掉。永久号发出前就打散了，聚簇写得开，按主键读还少一次回表。下面各段建表语句里的这几处是落地前的样子，现状以 `guild_tables.proto` 为准，热表怎么分区与预切见 `docs/design/db-migrations.md`「TiDB 上怎么铺开」。）
 
 **guild**（`GuildRecord`，`guild_db.proto:19-40`）。DDL 被 `CreateTableSqlTest.java:310-328` 逐字钉住：
 
@@ -1305,22 +1313,27 @@ DELIVERY_DONE 只推本人，要一个单收件人入口（`PlayerPushes.pushToP
   （`docs/porting/inventory/guild.md:392`）。Java 的 member 必须是**无符号十进制串**，否则同分顺序与查找都对不上。
 - 分数以 float64 存，超过 2^53 丢精度（`guild_repo.go:608`、`:853`、`:885`）。
 
-### 5.9 Java 落地（D16）
+### 5.9 Java 落地（D16；2026-12-25 重写，取代「临时键 + 换榜」的旧方案）
 
-- **键**（同一 hash tag `{rank}`，Cluster 下 RENAME / 多键 Lua 同槽）：`game:guild:{rank}:all`、`game:guild:{rank}:zone:<z>`、区索引 `game:guild:{rank}:zones`
-  （SET，代替 `SCAN guild_rank:zone:*`）、维护锁 `game:guild:{rank}:lock`、临时键 `game:guild:{rank}:tmp:<token>:all|zone:<z>`。
-- **维护锁保留**（基线语义，§5.2）：`SET NX PX`，令牌比较后删除。差异两处：① 请求路径（建帮入榜、解散清榜）等锁的上限取 `min(剩余预算 − 预留, 5 s)`，
-  拿不到就记日志放弃（与基线「失败只记日志」同结局），不让它吃掉回包装配的预算；② TTL 改短（建议 30 s）并由重建过程按 10 s 续期（比较后 PEXPIRE），
-  持锁实例崩溃后最多卡 30 s，而不是 5 min（§9.1 第 6 条）。
-  > 分区稿曾建议「维护锁只给重建用，单帮 ZADD / ZREM 不取锁」。核对后不采纳：重建读完 MySQL 后、换榜前发生的增量写会被换榜覆盖（丢更新、复活已解散帮），
-  > 基线正是靠这把锁避免的。若将来要去掉增量路径的锁，必须同时引入「重建期间增量写记脏、换榜后按 MySQL 复读脏集」的协议。
-- **单帮入榜 / 改分**：一段 Lua 同时 `ZADD all`、`ZADD zone:<z>`（z > 0）、`SADD zones <z>`。
-- **清榜**：持锁时先 `SMEMBERS zones`，再一段 Lua（KEYS = all + 全部区榜键）逐个 `ZREM`。持锁期间不会有新区榜键出现，两步之间无竞态。
-- **重建**（启动期，拒启语义同基线）：取锁 → G10 → 临时键批量 ZADD（**每个临时键带 PEXPIRE 10 min**，进程中途死亡不泄漏，修 §9.1 第 7 条）→
-  `SMEMBERS zones` 得旧区 → 一段 Lua 原子换榜：`DEL all`、`DEL 旧区榜`、`RENAME tmp → 正式`、`DEL zones`、`SADD zones 新区`、对正式键 `PERSIST`。
-- **读**：27 照基线 `ZCARD` + `ZREVRANGE WITHSCORES`（可合成一段只读 Lua，结果相同）；52 建议一段 Lua 同时取 `ZREVRANK` 与 `ZSCORE`
-  （基线两步之间条目被删会让 ZSCORE 回 nil 被当成故障，§9.1 第 8 条；合并后该竞态答 14007）。
-- 全服榜 `all` 照样维护（与基线同形），但 Java 4.4 没有读它的入口（D12）。
+> §5.2–5.5 记的是基线旧版。基线现在同样是「按版本条件写、不拿锁」（`guild_repo.go` 的 `publishRank`、`reconcileRanks`、`FoldMergedZoneRanks`、墓碑），
+> Java 与它同一套语义，差异只有键的摆法，列在本节末尾。
+
+- **键**（同一 hash tag `{rank}`，多键 Lua 在 Cluster 下同槽）：全服榜 `game:guild:{rank}:all`、区榜 `game:guild:{rank}:zone:<最终区>`、
+  区索引 `…:zones`（SET，代替 `SCAN guild_rank:zone:*`）、版本 `…:ver`（HASH，帮会号 → `score_version`）、墓碑 `…:tomb`（ZSET，24 h）、
+  维护锁 `…:lock`。没有临时键。
+- **玩家看到的就是 Redis 榜**：27 一段只读 Lua 取 `ZCARD` + `ZREVRANGE WITHSCORES`，52 一段 Lua 同时取 `ZREVRANK` 与 `ZSCORE`（中途被删答 14007，不算故障）。
+  2026-10-21 曾改成每次翻页都从 SQL 排全表，唯一的理由是当时的停服合服会改写 `guild.zone_id`、Redis 里可能是旧区；合服改成只写映射之后这个理由没有了，
+  而每翻一页都给整张 guild 表排序撑不住，所以改回来。
+- **写分、建帮入榜**（`writeVersioned`）：一段 Lua，墓碑还在就拒绝；版本比已记的旧就拒绝；否则写全服榜、最终区的区榜、区索引与版本。请求路径不拿锁。
+- **解散**（`disbandTombstone`）：立 24 h 墓碑、删版本、从全服榜和全部区榜摘掉；摘空的区榜同时退出区索引。墓碑挡住解散之后才到的写。
+- **启动重建**（`rebuild`，失败拒启）：快照逐行按版本合并，不整键替换，所以盖不掉别的副本刚写的新分；各榜上不在快照里、或快照说不归这个区的条目，
+  按批回库复核：已解散的立墓碑，放错区的先写进该去的区、再按读到的版本从原处摘。
+- **合服折叠**（`foldMergedZones`）：合服只写映射、不改帮会行，旧条目还留在被合走的区的键上。后台清扫每一轮（10 s）看一眼每个源区的旧榜，
+  有东西才抢维护锁搬；搬法与重建复核是同一段代码。撤销合服之后重启一次 game-guild，重建按当时的映射把条目放回原来的区（`docs/design/live-zone-merge.md` §5）。
+- **维护锁**只让重建、折叠与各副本之间互斥，免得几个副本搬同一批；TTL 30 s、每 10 s 续期。正确性靠版本与墓碑，锁中途丢了也不会写坏。
+- **与基线的差异**：基线每个区一个 Cluster 槽，重建时按 SQL 里的区清单找榜；Java 全部排行键同槽，靠区索引找榜，版本与墓碑全服共用一份。
+  基线没有全服榜；Java 还维护着，只有内部调用（zone = 0）读它。基线折叠时照搬旧键上的分数，Java 回库按现值写。基线逐条发，Java 每批 256 条一起发。
+- **规模**：重建与区榜数成正比，每批 256 条一次回库加一次 Redis 往返。帮会数到十万级、启动重建超过几十秒时，再按区分槽（同基线）。
 
 ---
 
@@ -1474,7 +1487,7 @@ DELIVERY_DONE 只推本人，要一个单收件人入口（`PlayerPushes.pushToP
   | `GuildMemberRow`（M） | `table_name="guild_member"`、`primary_key="guild_id,player_id"`、`unique_key="player_id"`（→ `uk_guild_member`） | `uint64 guild_id=1; uint64 player_id=2; uint32 role=3; uint64 join_time_ms=4; uint64 last_active_ms=5; uint64 contribution_total=6; uint64 contribution_balance=7;` |
   | `GuildApplicationRow`（A） | `table_name="guild_application"`、`primary_key="guild_id,player_id"`、`index="player_id;expire_ms"` | `uint64 guild_id=1; uint64 player_id=2; uint64 apply_ms=3; uint64 expire_ms=4;` |
 
-  每张表都带 `tidb_nonclustered_pk=true`、`tidb_shard_row_id_bits=4`、`tidb_pre_split_regions=4`（选项名见 `game-pbmysql/src/main/proto/proto2mysql/proto2mysql_option.proto:41-70`）。
+  原计划每张表都带 `tidb_nonclustered_pk=true`、`tidb_shard_row_id_bits=4`、`tidb_pre_split_regions=4`；2026-12-25 起全部去掉，见 §1.2 的修订。
   `name_norm` 不声明 `max_length`，保持缺省 191（与 Go DDL 逐字相同）。
 - **建表**：`PbMysql.register(...)` 后在自动提交连接上 `syncAll`（只扩不缩，整轮持咨询锁，结构漂移启动失败，`game-friend/.../FriendConfiguration.java:64-85`；`architecture.md` §7）。
   与基线不同：pbmysql 会**补建**缺失的普通索引，Go 会拒启（`guild.go:569-589`），登记为 D2 的一部分。
@@ -1518,7 +1531,8 @@ DELIVERY_DONE 只推本人，要一个单收件人入口（`PlayerPushes.pushToP
 
 ### 7.8 缓存（`GuildCache`）
 
-照 friend 的版本化缓存（`FriendCache.java:25-140`；`architecture.md:371-375`），三处与基线不同（D10）：
+照 friend 的版本化缓存（`FriendCache.java:25-140`；`architecture.md:371-375`。好友那份 2026-12-25 已删，列表改成直接读库、缓存没有读者了；
+本文提到它的地方只说明当初照的是哪一份），三处与基线不同（D10）：
 1. **代次** = 失效时写「调用方 UUID + Redis 服务器 TIME」（带 2×TTL），读者遇到代次缺失自己 `SET NX` 一个，回填把「代次缺失」当成不符——没有永久计数键，
    不怕淘汰或 Redisson 重发造成 ABA（修 §9.1 第 3 条）。
 2. **按键单飞**：同一键同一时刻只有一个回源者，等待者在自己的剩余预算内限时等、等到后重新读（修 §9.1 第 1 条的全局互斥）。
@@ -1542,7 +1556,7 @@ DELIVERY_DONE 只推本人，要一个单收件人入口（`PlayerPushes.pushToP
 ### 7.10 归属区、名字、在线、推送
 
 - **归属区**（D3）：`player.zone_id`（`game-player-store/src/main/resources/db/game-player-schema.sql`），由建角的 login 按自己的 `game.zone-id` 写入。
-  用共享 `PlayerHomeZones.homeZones`，生产查询由 `PlayerRouteAuthority.readCurrentHomes` 在同一事务内封装 CURRENT slot 门禁、meta 原件校验、有效 zone 的 64 片围栏与无符号 P 锁重核（见 [zone-merge-spec.md §2.4](zone-merge-spec.md)）；稳定缺行或 `zone_id == 0` → 缺项，由调用方回 14012。
+  用共享 `PlayerHomeZones.homeZones`，生产查询由 `PlayerRouteAuthority.readCurrentHomes` 在一个短事务里核全局写闸、用一条普通读查出玩家行、再按合服映射解析成最终区（2026-12-25 起不锁行）；稳定缺行或 `zone_id == 0` → 缺项，由调用方回 14012。
   SQL NULL、负值或超 uint32 属损坏；CURRENT、meta / zone 围栏、预算或 SQL 失败仍抛 `DependencyException`（信封 1003），不把依赖故障转成业务缺项。原写 `lock` / `extraZones` 继续严格拒绝 zero。
   审批仍先按审批人结果判 14012、再判闸门、再按申请人缺项判 14018；同次查询 SQL 失败直接是故障。建帮 E2E 的 14012 断言保持。
 - **名字**（D5）、**在线**（D6）、**推送**（D7）：见 §4.5–§4.7。
@@ -1587,7 +1601,7 @@ label **绝不**放 player_id / guild_id（`guild_manage_repo.go:356-357`；`pus
 | `guild_tx_budget_exceeded_total{op}` | counter | 跑满子预算 | `:369-375` |
 | `guild_tx_lock_wait_timeout_total{op}` | counter | 1205 | `:377-383` |
 | `guild_cache_invalidate_failed_total{op}` | counter | 后台重试用尽 | `:385-391` |
-| op 固定集合 | `create, set_role, kick, transfer, leave, apply, cancel, review, disband, announcement, verify_mapping, score`；B5 / B6 预留 `upgrade, asset_finalize, activity, trial_settle, donate, shop`；外加 `insert_guard` | | `:394-426` |
+| op 固定集合 | `create, set_role, kick, transfer, leave, apply, cancel, review, disband, announcement, verify_mapping, score`；B5 / B6 预留 `upgrade, asset_finalize, activity, trial_settle, donate, shop`；外加 `insert_guard`、注销收尾 `role_purge` | | `:394-426` |
 | `guild_push_total{kind, outcome}` | counter，按**收件人**计；outcome = ok / offline / error / session_error；kind 是 13 个固定小写串，未知归 `other` | | `push.go:47-56`、`:232-269`；单测 `guild_manage_logic_test.go:594` |
 | `guild_player_name_lookup_failed_total` | counter，无 label，按批计；请求 ctx 已结束的不计 | | `player_name_resolver.go:56-75` |
 | serverbase | `rpc_inband_fault_total{method,source,code}`、`rpc_inband_reject_total{method,source}`、`rpc_inband_unknown_code_total{method,source}`、`rpc_duration_seconds{method,status}` | 帮会段只有 14008 计 fault | `guild.yaml:166-171`；`inband_observability_test.go:61`、`:107` |
@@ -1759,7 +1773,7 @@ label **绝不**放 player_id / guild_id（`guild_manage_repo.go:356-357`；`pus
 | D13 | 4.4 期间经济 5 个号、活动 5 个号回 **in-band 1006**（写进各自应答的 `error_message`） | 先例 scene `ClientRequestHandler.java:237-255`；客户端进捐献 / 商店页会自动拉 120 / 228，in-band 只显示通用文案、不隔离；活动 tip 码 Java 没有。4.5 / 4.6 只换处理器 | 是（临时，按批次登记 PARITY） | 否 |
 | D14 | 帮名规范化按 Go 语义实现（`GoSpaces.trim`、码点计数、`isISOControl`、NFKC、逐码点 `Character.toLowerCase`），不复用 `PlayerStore.nameKey` | 不这样做，两版对「重名」的判定不一致（§2.4） | 否（实现正确即无差异） | 否 |
 | D15 | 排行一页一次多键 GET 快照，不再逐条 `GetGuild` | 基线 N+1（inventory 开放问题 9(a)）；条目内容不变 | 否 | 否 |
-| D16 | 排行：键统一 hash tag `{rank}`、区索引 SET 代替 SCAN；单帮写 / 清榜 / 换榜各一段 Lua；维护锁保留但 TTL 30 s + 续期、请求路径等锁受 Deadline 约束；重建临时键带 TTL；52 的 ZREVRANK + ZSCORE 合成一段 Lua | 修 §9.1 第 6、7、8 条；Cluster 下 RENAME 要同槽。同分排序语义不变 | 极少：52 在条目恰被删的竞态里答 14007 而非故障 | 否 |
+| D16 | 排行：键统一 hash tag `{rank}`、区索引 SET 代替 SCAN；写分 / 解散 / 按版本摘除各一段条件 Lua，请求路径不拿锁；维护锁只给重建与合服折叠，TTL 30 s + 续期；52 的 ZREVRANK + ZSCORE 合成一段 Lua（§5.9） | 修 §9.1 第 6、7、8 条。同分排序语义不变 | 极少：52 在条目恰被删的竞态里答 14007 而非故障 | 否 |
 | D17 | 热关停在 gate 按方法检查（Redis `game:killswitch`），客户端看到的仍是信封 1003；规则键与基线 etcd 键同名 | `architecture.md:406-424` | 否 | 否 |
 | D18 | robot 用 run-tag 新账号，不用固定的 9201–9213；跨区第 4 步只在配了第二个 zone 时跑 | Java robot 惯例（`game-robot/.../RobotOptions.java:71`）；本机切片单 zone；同 team D16 | 否 | 否 |
 
@@ -1772,7 +1786,7 @@ label **绝不**放 player_id / guild_id（`guild_manage_repo.go:356-357`；`pus
 - **N5：SetAnnouncement 对别区 / 不是成员的帮也回 14001**（堵住 §9.1 第 15 条的存在性探针）。客户端可见，需要先改 mmorpg。
 - **N6：更新 `last_active_ms`**。两版都不更新，保持。
 - **N7：请求体解析失败回 1014（login 惯例）**。不采纳：基线客户端所见就是信封 1003，同 friend D11。
-- **N8：增量排行写不取维护锁**。需要「重建期间增量写记脏、换榜后按 MySQL 复读脏集」的协议，首批不做（§5.9）。
+- **N8：增量排行写不取维护锁**。已做：`score_version` 与解散墓碑让写与重建怎么交错都对，不需要记脏集（§5.9）。
 - **N9：对不存在的 guild_id 做负缓存**。基线没有；负缓存要在建帮时额外失效，收益只在恶意刷不存在的 id 时出现，首批不做。
 
 ### 10.3 待用户拍板 / 开放问题
@@ -1835,8 +1849,8 @@ label **绝不**放 player_id / guild_id（`guild_manage_repo.go:356-357`；`pus
 ### 11.4 真 Redis（`-Dgame.it.redis=redis://127.0.0.1:6379`）
 
 - 版本化缓存：写者提交并失效之后，持旧快照的回填被拒；代次缺失时回填落空；按键单飞（同键只回源一次、不同键互不阻塞）；回填失败不让读失败；映射 0 也缓存。
-- 排行：建帮以 0 分进全服榜、区榜与区索引；分页边界；解散后从所有区榜移除（`rank_zone_integration_test.go:120-182`）；重建原子替换并清掉幽灵条目；
-  临时键带 TTL；维护锁续期与过期接管；52 的单段 Lua。
+- 排行：建帮以 0 分进全服榜、区榜与区索引；分页边界；解散后从所有区榜移除（`rank_zone_integration_test.go:120-182`）；旧版本与解散后迟到的写进不来；重建按版本合并、
+  清掉幽灵条目、不覆盖别的副本刚写的新分；合服折叠与撤销后重建；维护锁续期与过期接管；52 的单段 Lua。
 - 申请推送冷却：60 s 内只放行一次（`guild_manage_repo_test.go:570`）。
 - 在线读：读失败按离线、独立超时按离线。
 

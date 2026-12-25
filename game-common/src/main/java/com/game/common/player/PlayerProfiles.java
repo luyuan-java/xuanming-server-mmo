@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntUnaryOperator;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,7 +33,7 @@ public final class PlayerProfiles {
     /** 补资料的每批人数（基线 friend_profiles.go 按 64 人一批读缓存与 data_service）。 */
     public static final int BATCH = 64;
 
-    /** 一个玩家的展示资料。数值字段是 uint32 的位模式（列是 INT UNSIGNED）。 */
+    /** 一个玩家的展示资料。数值字段是 uint32 的位模式（列是 INT UNSIGNED）；{@code zoneId} 经构造参数 {@code finalZone} 换过。 */
     public record Profile(long playerId, String name, int level, int classId, int gender, String appearanceId, int zoneId) {
     }
 
@@ -47,15 +48,23 @@ public final class PlayerProfiles {
 
     private final ConnectionSource connections;
     private final int queryTimeoutCapSeconds;
+    private final IntUnaryOperator finalZone;
 
     /** 取连接不受预算约束（只用池子自己的 max-wait）；能按次限等的池子用 {@link #PlayerProfiles(ConnectionSource, int)}。 */
     public PlayerProfiles(DataSource dataSource, int queryTimeoutCapSeconds) {
         this(maxWait -> dataSource.getConnection(), queryTimeoutCapSeconds);
     }
 
+    /** 不看 {@link Profile#zoneId} 的服务用：那一项是没有按合服解析的原始区。 */
     public PlayerProfiles(ConnectionSource connections, int queryTimeoutCapSeconds) {
+        this(connections, queryTimeoutCapSeconds, IntUnaryOperator.identity());
+    }
+
+    /** @param finalZone 原始区 → 合服之后的最终区（{@link com.game.common.zone.MergedZoneResolver#resolveFinalZone}） */
+    public PlayerProfiles(ConnectionSource connections, int queryTimeoutCapSeconds, IntUnaryOperator finalZone) {
         this.connections = connections;
         this.queryTimeoutCapSeconds = queryTimeoutCapSeconds;
+        this.finalZone = finalZone;
     }
 
     /** 批量读资料；某批失败或预算用完时返回已读到的部分（记 ERROR），永不抛。 */
@@ -128,7 +137,7 @@ public final class PlayerProfiles {
         }
     }
 
-    private static void query(Connection c, String sql, int timeoutSeconds, List<Long> batch, Map<Long, Profile> out)
+    private void query(Connection c, String sql, int timeoutSeconds, List<Long> batch, Map<Long, Profile> out)
             throws SQLException {
         try (PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setQueryTimeout(timeoutSeconds);
@@ -140,7 +149,7 @@ public final class PlayerProfiles {
                 while (rs.next()) {
                     long id = unsigned64(rs.getObject(1));
                     out.put(id, new Profile(id, rs.getString(2), (int) rs.getLong(3), (int) rs.getLong(4),
-                            (int) rs.getLong(5), rs.getString(6), (int) rs.getLong(7)));
+                            (int) rs.getLong(5), rs.getString(6), finalZone.applyAsInt((int) rs.getLong(7))));
                 }
             }
         }

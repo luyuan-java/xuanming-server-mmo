@@ -39,7 +39,7 @@ class OpsIdsTest {
 
         long id = ids.tryNext().orElseThrow();
         assertThat(id).isPositive();
-        assertThat((id >>> Snowflake.SEQUENCE_BITS) & Snowflake.MAX_WORKER).as("雪花里的 worker 段").isEqualTo(37);
+        assertThat(Snowflake.workerOf(id)).as("雪花里的 worker 段").isEqualTo(37);
         Set<Long> seen = new HashSet<>();
         for (int i = 0; i < 1000; i++) {
             assertThat(seen.add(ids.tryNext().orElseThrow())).isTrue();
@@ -87,7 +87,7 @@ class OpsIdsTest {
         OptionalLong during = ids.tryNext();
         await().atMost(Duration.ofSeconds(5)).until(() -> ids.workerId().isPresent());
         assertThat(ids.workerId().getAsInt()).as("换了一份新租约").isEqualTo(2);
-        assertThat(during.isEmpty() || ((during.getAsLong() >>> Snowflake.SEQUENCE_BITS) & Snowflake.MAX_WORKER) == 2)
+        assertThat(during.isEmpty() || Snowflake.workerOf(during.getAsLong()) == 2)
                 .as("丢失之后绝不再用旧 worker 发号").isTrue();
 
         ids.stop();

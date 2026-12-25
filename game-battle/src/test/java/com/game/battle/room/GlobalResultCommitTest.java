@@ -30,6 +30,8 @@ class GlobalResultCommitTest {
     private final List<CreateBattleRequest> sqlCreates = new ArrayList<>();
     private final List<BattleResultEvent> sqlEvents = new ArrayList<>();
     private final List<com.google.protobuf.ByteString> sqlOriginals = new ArrayList<>();
+    /** 打开后每次提交当场失败（match 不可达）。 */
+    private boolean sqlUnreachable;
 
     GlobalResultCommitTest() {
         h.results = new BattleResultSink() {
@@ -48,7 +50,9 @@ class GlobalResultCommitTest {
             public CompletableFuture<BattleOutcomeDecision> commitOutcome(CreateBattleRequest create, BattleResultEvent event,
                                                                           com.google.protobuf.ByteString original) {
                 sqlCreates.add(create); sqlEvents.add(event); sqlOriginals.add(original);
-                var decision = new CompletableFuture<BattleOutcomeDecision>(); sqlDecisions.add(decision); return decision;
+                var decision = new CompletableFuture<BattleOutcomeDecision>(); sqlDecisions.add(decision);
+                if (sqlUnreachable) decision.completeExceptionally(new IllegalStateException("match unreachable"));
+                return decision;
             }
         };
     }
@@ -60,6 +64,7 @@ class GlobalResultCommitTest {
         h.log.clear();
         h.service().submit(A, SubmitBattleActionRequest.newBuilder().setBattleId(42001)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, MONSTER)).build());
+        h.startReadyRound(42001);
 
         assertThat(h.service().room(42001)).as("broker 未确认不能删除已经算出胜负的房间").isNotNull();
         assertThat(h.log).as("终局帧和结算必须等待同一原结果的耐久确认").isEmpty();
@@ -83,6 +88,7 @@ class GlobalResultCommitTest {
         h.create(request);h.connect(battleId,A,eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT);h.log.clear();
         h.service().submit(A,SubmitBattleActionRequest.newBuilder().setBattleId(battleId)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE,MONSTER)).build());
+        h.startReadyRound(battleId);
     }
     @Test void 失败重投原字节且补拉不泄露尚未确认胜负(){
         finishPending(42002,true);
@@ -90,7 +96,7 @@ class GlobalResultCommitTest {
                 .isEqualTo(eBattleOutcome.BATTLE_OUTCOME_ONGOING);
         byte[] original=events.get(0).toByteArray();
         acknowledgements.get(0).completeExceptionally(new IllegalStateException("broker结局未知"));h.scheduler.runPending();
-        h.scheduler.advance(999);assertThat(events).hasSize(1);assertThat(h.log).isEmpty();
+        h.scheduler.advance(RoomConstants.OUTCOME_RETRY_MS-1);assertThat(events).hasSize(1);assertThat(h.log).isEmpty();
         h.scheduler.advance(1);assertThat(events).hasSize(2);assertThat(events.get(1).toByteArray()).isEqualTo(original);
         assertThat(originals.get(1)).isSameAs(originals.get(0));
         acknowledgements.get(1).complete(null);h.scheduler.runPending();
@@ -119,6 +125,7 @@ class GlobalResultCommitTest {
     private void resolveV1(long battleId) {
         h.service().submit(A, SubmitBattleActionRequest.newBuilder().setBattleId(battleId)
                 .setAction(RoomHarness.skill(FakeBattleData.SKILL_NUKE, MONSTER)).build());
+        h.startReadyRound(battleId);
     }
 
     @Test void 停服立即补交非在途原件_COMPLETE后排空且原字节不变(){
@@ -198,7 +205,7 @@ class GlobalResultCommitTest {
         h.create(v1(42102));
         var direct = h.connect(42102, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT); h.log.clear(); resolveV1(42102);
         sqlDecisions.getFirst().completeExceptionally(new IllegalStateException("SQL结局未知")); h.scheduler.runPending();
-        h.scheduler.advance(1000);
+        h.scheduler.advance(RoomConstants.OUTCOME_RETRY_MS);
         assertThat(sqlCreates).hasSize(2); assertThat(sqlCreates.get(1)).isSameAs(sqlCreates.getFirst());
         assertThat(sqlOriginals.get(1)).isSameAs(sqlOriginals.getFirst());
         assertThat(sqlEvents.get(1)).isSameAs(sqlEvents.getFirst());
@@ -206,6 +213,77 @@ class GlobalResultCommitTest {
         sqlDecisions.get(1).complete(BattleOutcomeDecision.BATTLE_OUTCOME_DECISION_ABORT); h.scheduler.runPending();
         assertThat(h.service().room(42102)).isNull();
         assertThat(direct.messageIds()).doesNotContain(139, 150); assertThat(h.settlementsOut()).isEmpty(); assertThat(events).isEmpty();
+    }
+
+    private double stuckRooms() {
+        return h.registry.get("game.battle.sql.outcome.stuck.rooms").gauge().value();
+    }
+
+    @Test void 重投节奏的常量关系() {
+        assertThat(RoomConstants.OUTCOME_RETRY_MS).as("越界之后只能更慢").isLessThan(RoomConstants.OUTCOME_SLOW_RETRY_MS);
+        assertThat(RoomConstants.OUTCOME_SLOW_RETRY_MS).as("放弃之前至少还要慢速重投一轮").isLessThan(RoomConstants.OUTCOME_SLOW_REPLAY_SPAN_MS);
+        assertThat(RoomConstants.OUTCOME_FAST_REPLAY_SPAN_MS).as("C++ kSqlOutcomeFastReplaySpan").isEqualTo(6 * 3_600_000L);
+        assertThat(RoomConstants.OUTCOME_SLOW_REPLAY_SPAN_MS).as("C++ kSqlOutcomeSlowReplaySpan").isEqualTo(24 * 3_600_000L);
+    }
+
+    @Test void 一直没有决定_六小时后转每分钟一次并计入滞留_再过一天本地删房不发布终局() {
+        sqlUnreachable = true;
+        h.create(v1(42301)); h.connect(42301, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT); h.log.clear(); resolveV1(42301);
+
+        h.scheduler.advance(RoomConstants.OUTCOME_FAST_REPLAY_SPAN_MS - 1);
+        assertThat(sqlDecisions).as("首投 + 每 5 秒一次").hasSize((int) (RoomConstants.OUTCOME_FAST_REPLAY_SPAN_MS / RoomConstants.OUTCOME_RETRY_MS));
+        assertThat(stuckRooms()).isZero();
+
+        h.scheduler.advance(1);
+        assertThat(stuckRooms()).isEqualTo(1);
+        int atStuck = sqlDecisions.size();
+        h.scheduler.advance(RoomConstants.OUTCOME_SLOW_RETRY_MS - 1);
+        assertThat(sqlDecisions).as("滞留之后每分钟一次").hasSize(atStuck);
+        h.scheduler.advance(1);
+        assertThat(sqlDecisions).hasSize(atStuck + 1);
+
+        h.scheduler.advance(RoomConstants.OUTCOME_SLOW_REPLAY_SPAN_MS - RoomConstants.OUTCOME_SLOW_RETRY_MS - 1);
+        assertThat(h.service().room(42301)).isNotNull();
+        h.scheduler.advance(1);
+        assertThat(h.service().room(42301)).isNull();
+        assertThat(stuckRooms()).isZero();
+        assertThat(h.counter("game.battle.room.ends", "reason", "outcome_abandoned")).isEqualTo(1);
+        assertThat(h.outs(RoomHarness.Kind.FRAME)).as("不发布任何终局").isEmpty();
+        assertThat(h.settlementsOut()).isEmpty(); assertThat(events).isEmpty();
+        int atAbandon = sqlDecisions.size();
+        h.scheduler.advance(RoomConstants.OUTCOME_SLOW_RETRY_MS * 2);
+        assertThat(sqlDecisions).as("删房之后不再重投").hasSize(atAbandon);
+    }
+
+    @Test void 滞留之后拿到决定照常收尾() {
+        sqlUnreachable = true;
+        h.create(v1(42302)); var direct = h.connect(42302, A, eBattleTicketRole.BATTLE_TICKET_ROLE_PARTICIPANT); h.log.clear(); resolveV1(42302);
+        h.scheduler.advance(RoomConstants.OUTCOME_FAST_REPLAY_SPAN_MS);
+        assertThat(stuckRooms()).isEqualTo(1);
+
+        sqlUnreachable = false;
+        h.scheduler.advance(RoomConstants.OUTCOME_SLOW_RETRY_MS);
+        sqlDecisions.getLast().complete(BattleOutcomeDecision.BATTLE_OUTCOME_DECISION_COMPLETE); h.scheduler.runPending();
+        assertThat(h.service().room(42302)).isNull();
+        assertThat(direct.messageIds()).contains(139);
+        assertThat(stuckRooms()).isZero();
+    }
+
+    @Test void 原件超限一次都不投_直接计入滞留_停机不等它() {
+        var oversized = com.google.protobuf.UnknownFieldSet.newBuilder().addField(1000, com.google.protobuf.UnknownFieldSet.Field.newBuilder()
+                .addLengthDelimited(com.google.protobuf.ByteString.copyFrom(new byte[BattleResultSink.MAX_SOURCE_BYTES])).build()).build();
+        h.create(v1(42303).setActivityContext(BattleActivityContext.newBuilder()
+                .setKind(eBattleActivityKind.BATTLE_ACTIVITY_KIND_GUILD_TRIAL).setGuildId(11).setActivityId(3).setUnknownFields(oversized)));
+        resolveV1(42303);
+
+        assertThat(sqlDecisions).isEmpty();
+        assertThat(stuckRooms()).isEqualTo(1);
+        assertThat(h.counter("game.battle.settlement.source.failures", "kind", "invalid")).isEqualTo(1);
+
+        var drained = h.service().beginShutdown("停服", java.time.Duration.ofSeconds(3));
+        assertThat(drained).isDone();
+        assertThat(drained.join().unconfirmed()).extracting(BattleRoomService.UnconfirmedOutcome::battleId).containsExactly(42303L);
+        assertThat(sqlDecisions).isEmpty();
     }
 
     @Test void v1待提交Destroy和停机不提前泄露终局_迟到COMPLETE不回旧个人出口() {

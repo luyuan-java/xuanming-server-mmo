@@ -9,6 +9,8 @@ option (proto2mysql.db) = true;
 message BattleCompletionRow {
   option (proto2mysql.table_name) = "match_battle_completion";
   option (proto2mysql.primary_key) = "battle_id";
+  // 第一条取待发布的结果，不翻历史完赛行；第二条取落定满保留期、原件还没清空的行。
+  option (proto2mysql.index) = "terminal_decision,result_published,battle_id;terminal_decision,result_published,retry_ms,battle_id";
   uint64 battle_id = 1;
   uint32 format_version = 2;
   bytes original = 3;
@@ -25,10 +27,10 @@ message BattleCompletionRow {
   uint32 preflight_supported_version = 13;
   string preflight_instance_id = 14;
   uint32 adopted_outcome_protocol_version = 15;
-  bool result_published = 16;
-  uint64 retry_ms = 17;
+  bool result_published = 16; // 作废的没有结果可投，落定时直接写成真。
+  uint64 retry_ms = 17; // 终局落定的时刻；原件过了保留期、清空或决定留下之后归 0（MatchRetentionPurge）。
   uint64 issued_at_ms = 18;
-  // 0仅前置围栏、1真实Kafka来源、2Battle Commit RPC；RPC不能伪造Kafka位点。
+  // 0仅前置围栏、1真实Kafka来源、2Battle Commit RPC；RPC不能伪造Kafka位点。3～7 = match 写的作废，取值同契约 MatchBattleCompletionSourceKind。
   uint32 source_kind = 19;
   // 未见Create/PRESENT回执与真实同UUID adopted=0必须分开；观察一旦写入不能改口。
   bool adopted_outcome_observed = 20;
@@ -38,8 +40,8 @@ message BattleCompletionRow {
 message BattlePlayerCompletionRow {
   option (proto2mysql.table_name) = "match_battle_player_completion";
   option (proto2mysql.primary_key) = "battle_id,player_id";
-  // 仅追加索引；retry_ms为到期时间，首投/永久seq查询各有独立扫描份额。
-  option (proto2mysql.index) = "applied,retry_ms,battle_id,player_id;applied,inbox_seq,retry_ms,battle_id,player_id";
+  // 仅追加索引；retry_ms为到期时间，首投/永久seq查询各有独立扫描份额。最后一条给角色护栏按玩家查在途结算（RolePendingFence），别的索引都不以player_id打头。
+  option (proto2mysql.index) = "applied,retry_ms,battle_id,player_id;applied,inbox_seq,retry_ms,battle_id,player_id;player_id,applied,battle_id";
   uint64 battle_id = 1;
   uint64 player_id = 2;
   bytes original = 3;
@@ -48,6 +50,8 @@ message BattlePlayerCompletionRow {
   uint64 owner_revision = 6;
   uint64 issued_at_ms = 7;
   uint64 inbox_seq = 8;
+  // 已销账：收件箱确认本人执行过，或角色已删除、这份结算随角色作废（role_removed）。销账时清空 original，只留摘要。
   bool applied = 9;
   uint64 retry_ms = 10;
+  bool role_removed = 11;
 }

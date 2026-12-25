@@ -4,7 +4,7 @@ package com.game.team.store;
  * 决定 {@link TeamStore#mutate} 操作哪一个队伍（基线 store.go:75-108，team-spec §1.7.1）。整个 mutate（含重试）只绑定这一个 tid，绝不换队。
  *
  * @param mode     绑定方式
- * @param playerId 调用者（S_READ 读它的索引；规则层的 caller）
+ * @param playerId 调用者（读它的索引；规则层的 caller）
  * @param teamId   要操作的队伍（无符号）
  */
 public record Bind(Mode mode, long playerId, long teamId) {
@@ -15,7 +15,7 @@ public record Bind(Mode mode, long playerId, long teamId) {
         CALLER,
         /** RespondInvite（请求里的 team_id）/ ApplyJoinTeam（前置读到的目标所在队）：调用者自己的 tid 只交给规则判断。 */
         TARGET,
-        /** 建队：expectedVer = "new"，记录必须不存在；已存在回 Rejected(4030)（发号器故障）。 */
+        /** 建队：这个队伍号必须从没用过；用过（含已解散的墓碑）回 Rejected(4029)。 */
         CREATE
     }
 

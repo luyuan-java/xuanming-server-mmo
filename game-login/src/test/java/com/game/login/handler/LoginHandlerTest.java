@@ -1,7 +1,6 @@
 package com.game.login.handler;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -9,6 +8,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.game.api.proto.SessionContext;
@@ -16,6 +16,7 @@ import com.game.api.proto.SessionDirective;
 import com.game.login.auth.DevPasswordRule;
 import com.game.login.auth.LoginAuthenticator;
 import com.game.login.account.AccountLogin;
+import com.game.login.dispatch.ClientMessageHandler;
 import com.game.login.dispatch.HandlerReply;
 import com.game.login.testing.InMemoryLoginDevices;
 import com.game.login.testing.InMemoryLoginTokens;
@@ -25,8 +26,11 @@ import com.game.player.store.PlayerStore;
 import com.game.proto.AccountSimplePlayer;
 import com.game.proto.login.LoginRequest;
 import com.game.proto.login.LoginResponse;
+import com.game.table.CommonErrorTip;
 import com.game.table.LoginErrorTip;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -43,7 +47,7 @@ class LoginHandlerTest {
     private final InMemoryLoginTokens tokens = new InMemoryLoginTokens();
     private final InMemoryLoginDevices devices = new InMemoryLoginDevices(3);
     private final LoginHandler handler = new LoginHandler(new AccountLogin(
-            LoginAuthenticator.withDevPassword(new DevPasswordRule(SECRET, List.of("robot_", "dev_")), tokens), store,
+            new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("robot_", "dev_")), tokens, Map.of()), store,
             tokens, devices));
 
     static SessionContext session(int sessionId) {
@@ -71,6 +75,12 @@ class LoginHandlerTest {
         return LoginResponse.parseFrom(reply.body().get().toByteString());
     }
 
+    private void assertDirectoryFailed(HandlerReply reply) throws Exception {
+        assertThat(response(reply).getErrorMessage().getId())
+                .isEqualTo(LoginErrorTip.login_error.kLoginAccountDataLoadFailed_VALUE);
+        assertThat(reply.directives()).isEmpty();
+    }
+
     @Test
     void 签令牌失败只记异常类型_不泄露新令牌(CapturedOutput output) throws Exception {
         String marker = "synthetic-issued-credential-marker";
@@ -79,7 +89,7 @@ class LoginHandlerTest {
                 .thenThrow(new IllegalStateException("Redis key=" + marker));
         when(store.listPlayers("robot_0001")).thenReturn(List.of());
         LoginHandler failingIssuer = new LoginHandler(new AccountLogin(
-                LoginAuthenticator.withDevPassword(new DevPasswordRule(SECRET, List.of("robot_")), broken),
+                new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("robot_")), broken, Map.of()),
                 store, broken, devices));
         LoginResponse result = response(failingIssuer.handle(SESSION, passwordLogin("robot_0001")).join());
         assertThat(result.hasErrorMessage()).isFalse();
@@ -166,10 +176,12 @@ class LoginHandlerTest {
     }
 
     @Test
-    void 存储故障抛出由分发器处理_在途闸门仍释放() throws Exception {
+    void 读或建账号失败回2029_不绑定_在途闸门仍释放() throws Exception {
         doThrow(new IllegalStateException("db down")).when(store).ensureAccount("robot_0001");
-        assertThatThrownBy(() -> handler.handle(SESSION, passwordLogin("robot_0001")))
-                .isInstanceOf(IllegalStateException.class);
+        assertDirectoryFailed(handler.handle(SESSION, passwordLogin("robot_0001")).join());
+        when(store.readAccountLifecycle("robot_0001", false)).thenThrow(new IllegalStateException("db down"))
+                .thenReturn(Optional.empty());
+        assertDirectoryFailed(handler.handle(SESSION, passwordLogin("robot_0001")).join());
 
         doNothing().when(store).ensureAccount("robot_0001");
         when(store.listPlayers("robot_0001")).thenReturn(List.of());
@@ -256,14 +268,13 @@ class LoginHandlerTest {
     }
 
     @Test
-    void 同账号重登时取建账号失败_不撤销原有登记() {
+    void 同账号重登时取建账号失败_不撤销原有登记() throws Exception {
         when(store.listPlayers("robot_0001")).thenReturn(List.of());
         handler.handle(session(1), passwordLogin("robot_0001")).join();
         doThrow(new IllegalStateException("db down")).when(store).ensureAccount("robot_0001");
         SessionContext bound = session(1).toBuilder().setAccount("robot_0001").build();
 
-        assertThatThrownBy(() -> handler.handle(bound, passwordLogin("robot_0001")))
-                .isInstanceOf(IllegalStateException.class);
+        assertDirectoryFailed(handler.handle(bound, passwordLogin("robot_0001")).join());
         assertThat(devices.of("robot_0001")).hasSize(1);
     }
 
@@ -297,11 +308,39 @@ class LoginHandlerTest {
     }
 
     @Test
-    void 取建账号失败时注销刚登记的设备() {
+    void 取建账号失败时注销刚登记的设备() throws Exception {
         doThrow(new IllegalStateException("db down")).when(store).ensureAccount("robot_0001");
-        assertThatThrownBy(() -> handler.handle(SESSION, passwordLogin("robot_0001")))
-                .isInstanceOf(IllegalStateException.class);
+        assertDirectoryFailed(handler.handle(SESSION, passwordLogin("robot_0001")).join());
         assertThat(devices.of("robot_0001")).isEmpty();
+    }
+
+    /** 截止一过 gate 就放行同一会话的下一条请求：这一条不再写任何东西，刚登记的设备撤销（mmorpg client-request-ordering.md §6.1）。 */
+    @Test
+    void 过了请求截止_不登记设备不签令牌不绑定_回1003() throws Exception {
+        long[] nanos = {1_000_000_000L};
+        long budget = LoginHandler.DEFAULT_LOGIN_BUDGET.toNanos();
+        LoginHandler budgeted = new LoginHandler(new AccountLogin(
+                new LoginAuthenticator(new DevPasswordRule(SECRET, List.of("robot_")), tokens, Map.of()), store, tokens, devices),
+                () -> nanos[0]);
+
+        HandlerReply queuedTooLong = budgeted.handle(SESSION, passwordLogin("robot_0001"), budget,
+                ClientMessageHandler.NO_CALLER_DEADLINE).join();
+        HandlerReply callerGone = budgeted.handle(SESSION, passwordLogin("robot_0001"), 0, 0).join();
+        for (HandlerReply late : List.of(queuedTooLong, callerGone)) {
+            assertThat(response(late).getErrorMessage().getId()).isEqualTo(CommonErrorTip.common_error.kServiceUnavailable_VALUE);
+        }
+        verifyNoInteractions(store);
+
+        when(store.listPlayers("robot_0001")).thenAnswer(invocation -> {
+            nanos[0] += budget;
+            return List.of();
+        });
+        HandlerReply slowDatabase = budgeted.handle(SESSION, passwordLogin("robot_0001")).join();
+        assertThat(response(slowDatabase).getErrorMessage().getId()).isEqualTo(CommonErrorTip.common_error.kServiceUnavailable_VALUE);
+        assertThat(slowDatabase.directives()).isEmpty();
+        assertThat(devices.of("robot_0001")).isEmpty();
+        assertThat(devices.boundTo).isEmpty();
+        assertThat(tokens.issued).isZero();
     }
 
     // ------------------------------------------------------------------ 关闭墓碑：gate 注销会话之后才落到的迟到调用

@@ -3,7 +3,6 @@ package com.game.match.rating;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import com.game.match.MatchProperties;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MetricLabels;
 import com.game.match.rating.RatingStore.Outcome;
@@ -22,6 +21,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntUnaryOperator;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,7 +40,7 @@ abstract class RatingStoreCases {
     static final int DRAW = eBattleOutcome.BATTLE_OUTCOME_DRAW_VALUE;
     static final String INSERT_APPLIED = "INSERT INTO match_rating_applied";
     static final String ENSURE_ROW = "INSERT INTO match_rating (";
-    static final String LOCK_ROW = "SELECT rating_centi, games FROM match_rating";
+    static final String LOCK_ROW = "SELECT rating_centi, score_changed_ms, games FROM match_rating";
     static final String UPDATE_ROW = "UPDATE match_rating SET";
     static final String SET_DELTA = "UPDATE match_rating_applied";
     static final long NOW = 1_800_000_000_000L;
@@ -67,7 +67,7 @@ abstract class RatingStoreCases {
         metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
         clock = new AtomicLong(NOW);
         sleeps = new ArrayList<>();
-        store = store(new MatchProperties.Rating(null, null, 30, Map.of(7, 300), null));
+        store = store(configId -> configId == 7 ? 300 : 30);
     }
 
     @AfterEach
@@ -75,8 +75,8 @@ abstract class RatingStoreCases {
         closeDatabase(db);
     }
 
-    protected RatingStore store(MatchProperties.Rating rating) {
-        return new RatingStore(RatingStore.connections(ds), rating::drawRoundCapFor, metrics, clock::get, sleeps::add);
+    protected RatingStore store(IntUnaryOperator roundLimitFor) {
+        return new RatingStore(RatingStore.connections(ds), roundLimitFor, metrics, clock::get, sleeps::add);
     }
 
     static BattleResultEvent.Builder event(long battleId, int mode, int outcome, List<Long> teamA, List<Long> teamB) {
@@ -164,10 +164,10 @@ abstract class RatingStoreCases {
         }
         assertThat(ds.calls).extracting(call -> kind(call.sql())).containsExactly(
                 "SELECT generation,writable,fence_shards FROM route_meta WHERE id=1",
-                "插标记", "补行", "补行", "加锁读", "加锁读", "写分", "写分", "回填增量");
+                "插标记", "补行", "加锁读", "补行", "加锁读", "写分", "写分", "回填增量");
         assertThat(ds.params(ENSURE_ROW, 1)).as("补行按玩家号升序，与名单顺序无关").containsExactly(12001L, 12002L);
         assertThat(ds.params(LOCK_ROW, 1)).as("加锁同样升序").containsExactly(12001L, 12002L);
-        assertThat(ds.params(UPDATE_ROW, 3)).containsExactly(12001L, 12002L);
+        assertThat(ds.params(UPDATE_ROW, 4)).containsExactly(12001L, 12002L);
         assertThat(db.ratingCenti(12002)).as("名单在前的是 A 队").hasValue(151_600);
         assertThat(db.ratingCenti(12001)).hasValue(148_400);
     }
@@ -328,7 +328,7 @@ abstract class RatingStoreCases {
     // ================================================================ 回合打满
 
     @Test
-    void 回合打满的胜负局按平局入账_并计一次改判_未打满与被覆盖的副本照胜负() {
+    void 回合打满的胜负局按平局入账_并计一次改判_未打满与上限更高的副本照胜负() {
         db.putRating(15001, 160_000, 0);
         db.putRating(15002, 140_000, 0);
 
@@ -351,7 +351,7 @@ abstract class RatingStoreCases {
         db.putRating(15002, 140_000, 0);
         Result overridden = apply(event(9703, MatchModes.ONE_V_ONE, B_WIN, List.of(15001L), List.of(15002L)).setTotalRounds(30).setBattleConfigId(7));
 
-        assertThat(overridden.roundCapDraw()).as("副本 7 的阈值是 300").isFalse();
+        assertThat(overridden.roundCapDraw()).as("副本 7 的回合上限是 300").isFalse();
         assertThat(db.ratingCenti(15001)).hasValue(157_569);
         assertThat(roundCapDraws("MATCH_MODE_1V1")).as("只有第一局是改判").isEqualTo(1);
     }
@@ -366,16 +366,6 @@ abstract class RatingStoreCases {
         assertThat(db.ratingCenti(1)).as("两个同分的人打成平局：不变").hasValue(150_000);
         assertThat(db.games(1)).isEqualTo(1);
         assertThat(roundCapDraws("MATCH_MODE_5V5")).isEqualTo(1);
-    }
-
-    @Test
-    void 阈值配成0_关闭回合打满的判定() {
-        store = store(new MatchProperties.Rating(null, null, 0, Map.of(), null));
-
-        Result result = apply(event(9721, MatchModes.ONE_V_ONE, B_WIN, List.of(1L), List.of(2L)).setTotalRounds(30));
-
-        assertThat(result).isEqualTo(new Result(Outcome.APPLIED, null, -1_600, false));
-        assertThat(roundCapDraws("MATCH_MODE_1V1")).isZero();
     }
 
     // ================================================================ 重复的玩家号（坏数据）

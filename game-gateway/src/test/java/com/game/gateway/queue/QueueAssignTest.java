@@ -44,6 +44,8 @@ class QueueAssignTest {
     private static final GateNodeInfo GATE = GateNodeInfo.newBuilder().setZoneId(1).setNodeId(4).setInstanceId("g4")
             .setClientHost("10.0.0.4").setClientPort(11004).setPlayerCount(10).build();
 
+    private static final String QUEUE_ID = "a-0123456789abcdef0123456789abcdef";
+
     private final AtomicReference<List<ZoneRow>> table = new AtomicReference<>(
             List.of(new ZoneRow(1, "一区", 0, 100, "", null, true, 1, 0, 0)));
     private final ZoneDirectory zones = new ZoneDirectory(table::get, System::nanoTime);
@@ -63,7 +65,7 @@ class QueueAssignTest {
 
     {
         when(gates.listGates(1)).thenReturn(List.of(GATE));
-        when(queue.entryTtl()).thenReturn(Duration.ofHours(1));
+        when(queue.admitTtl()).thenReturn(Duration.ofSeconds(60));
     }
 
     @Test
@@ -90,15 +92,15 @@ class QueueAssignTest {
     @Test
     void 有人在排或占位失败_入队回100_队列满回100ratelimit并计数() {
         when(queue.queueLength(1)).thenReturn(3L);
-        when(queue.enqueue(1, "alice")).thenReturn(new LoginQueue.Enqueued(QueueTokens.newQueueId(), 3, 4));
+        when(queue.enqueue(1, "alice")).thenReturn(new LoginQueue.Enqueued(QUEUE_ID, 3, 4));
         AssignGateResponse resp = service.assign(1, "", "1.1.1.1", null, "tok-alice");
         assertThat(resp.code()).isEqualTo(100);
         assertThat(resp.queueSource()).isEqualTo("login");
         assertThat(resp.queueRank()).isEqualTo(3);
         assertThat(resp.queueTotal()).isEqualTo(4);
         assertThat(resp.retryAfterMs()).isEqualTo(2000);
-        assertThat(tokens.verify(resp.queueToken(), CLOCK.millis() / 1000)).get()
-                .extracting(QueueTokens.Claims::zoneId).isEqualTo(1);
+        assertThat(tokens.verify(resp.queueToken(), CLOCK.millis() / 1000)).as("令牌有效期 24 h，不随条目的空闲有效期")
+                .contains(new QueueTokens.Claims(QUEUE_ID, 1, CLOCK.millis() / 1000 + 24 * 3600));
         verify(queue, never()).tryReserveFastPath(anyInt(), anyLong(), anyString());
 
         // 队列达到上限：不入队，回 100 queue_source=ratelimit 与 30~40s 重试提示，并递增 queue.full 计数
@@ -109,6 +111,28 @@ class QueueAssignTest {
         assertThat(full.queueToken()).isNull();
         assertThat(full.retryAfterMs()).isEqualTo(35_000L);
         assertThat(meters.counter("game.gateway.queue.full").count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void 轮询间隔按名次拉长_不超过30秒与放行有效期的一半_不短于配置值() {
+        String token = tokens.sign(QUEUE_ID, 1, CLOCK.millis() / 1000 + 60);
+        assertThat(retryAfterMs(token, 1_999)).isEqualTo(2_000);
+        assertThat(retryAfterMs(token, 3_999)).isEqualTo(4_000);
+        assertThat(retryAfterMs(token, 999_999)).isEqualTo(30_000);
+        when(queue.admitTtl()).thenReturn(Duration.ofSeconds(20));
+        assertThat(retryAfterMs(token, 999_999)).as("轮到之后还得剩一半时间来取").isEqualTo(10_000);
+        when(queue.admitTtl()).thenReturn(Duration.ofSeconds(1));
+        assertThat(retryAfterMs(token, 999_999)).isEqualTo(2_000);
+
+        when(queue.queueLength(1)).thenReturn(4_000L);
+        when(queue.enqueue(1, "alice")).thenReturn(new LoginQueue.Enqueued(QUEUE_ID, 3_999, 4_000));
+        when(queue.admitTtl()).thenReturn(Duration.ofSeconds(60));
+        assertThat(service.assign(1, null, "1.1.1.1", null, "tok-alice").retryAfterMs()).as("入队应答同一套规则").isEqualTo(4_000);
+    }
+
+    private long retryAfterMs(String token, long rank) {
+        when(queue.lookup(1, QUEUE_ID)).thenReturn(new LoginQueue.Waiting(rank, 1_000_000));
+        return service.queueStatus(1, token).retryAfterMs();
     }
 
     @Test
@@ -132,7 +156,7 @@ class QueueAssignTest {
 
     @Test
     void 带令牌轮询_还在排回100同一令牌_放行签绑定账号的gate令牌_过期410() throws Exception {
-        String id = QueueTokens.newQueueId();
+        String id = QUEUE_ID;
         String token = tokens.sign(id, 1, CLOCK.millis() / 1000 + 60);
         when(queue.lookup(1, id)).thenReturn(new LoginQueue.Waiting(2, 5));
         AssignGateResponse waiting = service.assign(1, token);
@@ -159,7 +183,7 @@ class QueueAssignTest {
         assertThat(service.queueStatus(0, "garbage").error()).isEqualTo("queue_token_expired");
         table.set(List.of(new ZoneRow(1, "一区", 0, 100, "", null, true, 1, 0, 0),
                 new ZoneRow(2, "二区", 0, 100, "", null, false, 2, 0, 0)));
-        String token = tokens.sign(QueueTokens.newQueueId(), 1, CLOCK.millis() / 1000 + 60);
+        String token = tokens.sign(QUEUE_ID, 1, CLOCK.millis() / 1000 + 60);
         assertThat(new AssignGateService(new ZoneDirectory(table::get, System::nanoTime), gates,
                 new GateTokenIssuer(GateTokens.ofUtf8("s"), CLOCK, new SecureRandom()),
                 new AssignGateService.Queueing(queue, new QueueCapacity(1.5), tokens, 2000), CLOCK)
@@ -175,7 +199,7 @@ class QueueAssignTest {
         AssignGateService s = new AssignGateService(maintenance, gates,
                 new GateTokenIssuer(GateTokens.ofUtf8("s"), CLOCK, new SecureRandom()),
                 new AssignGateService.Queueing(queue, new QueueCapacity(1.5), tokens, 2000), CLOCK);
-        String token = tokens.sign(QueueTokens.newQueueId(), 1, CLOCK.millis() / 1000 + 60);
+        String token = tokens.sign(QUEUE_ID, 1, CLOCK.millis() / 1000 + 60);
         assertThat(s.queueStatus(1, token).error()).isEqualTo("zone_maintenance");
         assertThat(s.queueStatus(0, token).error()).isEqualTo("zone_maintenance");
         verifyNoInteractions(queue);
@@ -185,7 +209,7 @@ class QueueAssignTest {
     void 排队存储出错_500_queue_unavailable_不签令牌() {
         when(queue.queueLength(1)).thenThrow(new IllegalStateException("Redis 不可达"));
         assertThat(service.assign(1, null, "1.1.1.1", null, "tok-alice").error()).isEqualTo("queue_unavailable");
-        String id = QueueTokens.newQueueId();
+        String id = QUEUE_ID;
         when(queue.lookup(eq(1), eq(id))).thenThrow(new IllegalStateException("Redis 不可达"));
         assertThat(service.queueStatus(1, tokens.sign(id, 1, CLOCK.millis() / 1000 + 60)).error())
                 .isEqualTo("queue_unavailable");
@@ -207,7 +231,7 @@ class QueueAssignTest {
         AssignGateService limited = new AssignGateService(zones, gates, issuer,
                 new AssignGateService.Queueing(queue, new QueueCapacity(1.5), tokens, 2000), limiter, CLOCK,
                 new GateInflight(), auth, true, metrics::recordAuth);
-        String id = QueueTokens.newQueueId();
+        String id = QUEUE_ID;
         when(queue.lookup(1, id)).thenReturn(new LoginQueue.Waiting(0, 1));
 
         assertThat(limited.assign(1, tokens.sign(id, 1, CLOCK.millis() / 1000 + 60), "1.1.1.1", "a").code()).isEqualTo(100);

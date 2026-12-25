@@ -10,6 +10,7 @@ import com.game.api.PlayerInboxService;
 import com.game.discovery.serviceauth.ServiceCallSignatures;
 import com.game.match.completion.pb.BattleCompletionRow;
 import com.game.match.completion.pb.BattlePlayerCompletionRow;
+import com.game.match.global.DeadlineAbort;
 import com.game.match.global.GlobalMatchProperties;
 import com.game.match.global.GlobalMatchStore;
 import com.game.match.global.pb.GlobalFormationRow;
@@ -19,6 +20,7 @@ import com.game.proto.*;
 import com.game.proto.contracts.kafka.BattleResultEvent;
 import com.game.proto.match.*;
 import com.game.proto.player_inbox.*;
+import com.game.match.rating.BattleCompletionStore.InboxReceipt;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
 import java.nio.ByteBuffer;
@@ -70,13 +72,13 @@ class BattleTerminalRecoveryTest {
             replay.round();
             assertEquals(List.of(original), published); assertEquals(2, inbox.enqueued.size());
             assertTrue(f.store.pendingResults(0).isEmpty());
-            assertEquals(2, f.store.pendingPlayers(0, 0).size());
-            assertTrue(f.store.pendingPlayers(0, 0).stream().allMatch(row -> row.getInboxSeq() != 0 && !row.getApplied()));
+            assertEquals(2, RatingTestDatabase.pendingPlayers(f.data).size());
+            assertTrue(RatingTestDatabase.pendingPlayers(f.data).stream().allMatch(row -> row.getInboxSeq() != 0 && !row.getApplied()));
             inbox.applied = true;f.makeDue();
             replay.round(); // 当前页结束，游标回头；不依赖进程内持久游标。
             replay.round();
             assertEquals(2, inbox.lookedUp.size()); assertEquals(2, inbox.enqueued.size());
-            assertTrue(f.store.pendingPlayers(0, 0).isEmpty()); assertEquals(1, published.size());
+            assertTrue(RatingTestDatabase.pendingPlayers(f.data).isEmpty()); assertEquals(1, published.size());
             for (int i = 0; i < 2; i++) assertEquals(clearAuth(inbox.enqueued.get(i)), clearAuth(inbox.lookedUp.get(i)));
         }
     }
@@ -85,7 +87,7 @@ class BattleTerminalRecoveryTest {
         var f = new Memory(); f.seed(803); var inbox = new Inbox(); inbox.unavailable = 1;
         try (var replay = new BattleCompletionReplay(f.store, noDeadlines(), inbox, (event, raw) -> CompletableFuture.completedFuture(null), SECRET, () -> 1_000_000, deliveryMetrics)) {
             replay.round();
-            var rows = f.store.pendingPlayers(0, 0);
+            var rows = RatingTestDatabase.pendingPlayers(f.data);
             assertEquals(0, rows.stream().filter(row -> row.getPlayerId() == 1).findFirst().orElseThrow().getInboxSeq());
             assertTrue(rows.stream().filter(row -> row.getPlayerId() == 2).findFirst().orElseThrow().getInboxSeq() > 0);
         }
@@ -93,21 +95,20 @@ class BattleTerminalRecoveryTest {
         try (var restarted = new BattleCompletionReplay(f.store, noDeadlines(), inbox, (event, raw) -> CompletableFuture.completedFuture(null), SECRET, () -> 1_000_001, deliveryMetrics)) {
             restarted.round();
             assertEquals(1, inbox.lookedUp.size());
-            assertTrue(f.store.pendingPlayers(0, 0).isEmpty());
+            assertTrue(RatingTestDatabase.pendingPlayers(f.data).isEmpty());
             var first = inbox.enqueued.getFirst(); var retried = inbox.enqueued.getLast();
             assertEquals(clearAuth(first), clearAuth(retried));
         }
     }
 
-    @Test void 首投和等待APPLIED各保留八个份额_固定上界后再回头()throws Exception {
+    @Test void 首投和等待APPLIED各保留八个份额_投过的推后不重投也不挡后面的()throws Exception {
         try(var f=new Memory(true)){for(int i=0;i<10;i++)f.seed(1000+i);
         try(var c=f.schemaConnection();var s=c.createStatement()){s.executeUpdate("UPDATE match_battle_player_completion SET inbox_seq=10+player_id WHERE battle_id>=1005");}
         var inbox=new Inbox();
         try(var replay=new BattleCompletionReplay(f.store,noDeadlines(),inbox,(event,raw)->CompletableFuture.completedFuture(null),SECRET,()->1_000_000,deliveryMetrics)){
             replay.round();assertEquals(8,inbox.enqueued.size());assertEquals(8,inbox.lookedUp.size());
-            // 连续新首投不挤占等待APPLIED的份额，也不扩大已固定的旧轮上界。
-            f.seed(1010);replay.round();assertEquals(10,inbox.enqueued.size());assertEquals(10,inbox.lookedUp.size());
-            replay.round();assertEquals(10,inbox.enqueued.size());
+            // 新首投不挤占等待APPLIED的份额；投过的已推后，这一轮只剩没投过的
+            f.seed(1010);replay.round();assertEquals(12,inbox.enqueued.size());assertEquals(10,inbox.lookedUp.size());
             replay.round();assertEquals(12,inbox.enqueued.size());assertEquals(10,inbox.lookedUp.size());
             assertTrue(inbox.enqueued.stream().allMatch(r->r.getBattleId()<1005||r.getBattleId()==1010));
             assertTrue(inbox.lookedUp.stream().allMatch(r->r.getBattleId()>=1005&&r.getBattleId()<1010));
@@ -116,12 +117,13 @@ class BattleTerminalRecoveryTest {
     }
 
     @Test void 同一原件投递代次仅一CAS领取_到期前零RPC_永久seq后只Lookup()throws Exception {
-        try(var f=new Memory(true)){f.seed(1020);var original=f.store.pendingPlayers(0,0).getFirst();
+        try(var f=new Memory(true)){f.seed(1020);var original=RatingTestDatabase.pendingPlayers(f.data).getFirst();
         assertTrue(f.store.claimInboxAttempt(original));assertFalse(f.store.claimInboxAttempt(original));
-        var claimed=f.store.pendingPlayers(0,0).getFirst();assertTrue(claimed.getRetryMs()>0);
+        var claimed=RatingTestDatabase.pendingPlayers(f.data).getFirst();assertTrue(claimed.getRetryMs()>0);
         assertFalse(f.store.claimInboxAttempt(claimed));
-        f.store.inboxReceipt(original,10+original.getPlayerId(),false);
-        var known=f.store.pendingPlayers(0,0).getFirst();assertEquals(claimed.getRetryMs(),known.getRetryMs());
+        f.store.inboxReceipt(original,10+original.getPlayerId(),InboxReceipt.PENDING);
+        var known=RatingTestDatabase.pendingPlayers(f.data).getFirst();
+        assertEquals(1_000_000+300_000,known.getRetryMs(),"签发很久还没执行的，五分钟查一次");
         assertEquals(original.getOriginal(),known.getOriginal());assertEquals(original.getOwnerAccount(),known.getOwnerAccount());
         assertFalse(f.store.claimInboxAttempt(original));
         try(var c=f.schemaConnection();var s=c.createStatement()){s.executeUpdate("UPDATE match_battle_player_completion SET applied=1 WHERE player_id=2");}
@@ -129,7 +131,7 @@ class BattleTerminalRecoveryTest {
         try(var replay=new BattleCompletionReplay(f.store,noDeadlines(),inbox,(event,raw)->CompletableFuture.completedFuture(null),SECRET,()->1_000_000,deliveryMetrics)){
             replay.round();assertTrue(inbox.enqueued.isEmpty());assertTrue(inbox.lookedUp.isEmpty());
             f.makeDue();replay.round();assertTrue(inbox.enqueued.isEmpty());assertEquals(1,inbox.lookedUp.size());
-            assertEquals(known.getInboxSeq(),10+inbox.lookedUp.getFirst().getPlayerId());assertTrue(f.store.pendingPlayers(0,0).isEmpty());
+            assertEquals(known.getInboxSeq(),10+inbox.lookedUp.getFirst().getPlayerId());assertTrue(RatingTestDatabase.pendingPlayers(f.data).isEmpty());
         }
         }
     }
@@ -142,6 +144,16 @@ class BattleTerminalRecoveryTest {
             assertDoesNotThrow(() -> replay.verifyReceipt(PlayerInboxService.BATTLE_ENQUEUE_METHOD, request, valid, valid.getSeq()));
             assertThrows(SecurityException.class, () -> replay.verifyReceipt(PlayerInboxService.BATTLE_LOOKUP_METHOD, request, valid, valid.getSeq()));
             assertThrows(SecurityException.class, () -> replay.verifyReceipt(PlayerInboxService.BATTLE_ENQUEUE_METHOD, request, valid, valid.getSeq() + 1));
+            var voided = ServiceCallSignatures.sign(PlayerInboxService.BATTLE_LOOKUP_METHOD + "/reply",
+                    valid.toBuilder().clearAuth().setState(PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED).build(), "inbox", SECRET, 1_000_000);
+            assertEquals(InboxReceipt.ROLE_REMOVED, replay.verifyReceipt(PlayerInboxService.BATTLE_LOOKUP_METHOD, request, voided, valid.getSeq()));
+            var removed = ServiceCallSignatures.sign(PlayerInboxService.BATTLE_ENQUEUE_METHOD + "/reply",
+                    valid.toBuilder().clearAuth().setSeq(0).setState(PlayerInboxItemState.PLAYER_INBOX_ITEM_UNSPECIFIED)
+                            .setErrorMessage(TipInfoMessage.newBuilder().setId(com.game.table.PlayerInboxErrorTip.player_inbox_error.kPlayerInboxRoleRemoved_VALUE)).build(),
+                    "inbox", SECRET, 1_000_000);
+            assertEquals(InboxReceipt.ROLE_REMOVED, replay.verifyReceipt(PlayerInboxService.BATTLE_ENQUEUE_METHOD, request, removed, 0));
+            assertThrows(SecurityException.class, () -> replay.verifyReceipt(PlayerInboxService.BATTLE_ENQUEUE_METHOD, request, removed, valid.getSeq()),
+                    "收据永久保留，已入箱的行不可能得到「从没收过」");
             var unknown = valid.toBuilder().clearAuth().setState(PlayerInboxItemState.PLAYER_INBOX_ITEM_UNSPECIFIED).build();
             var signed = ServiceCallSignatures.sign(PlayerInboxService.BATTLE_ENQUEUE_METHOD + "/reply", unknown, "inbox", SECRET, 1_000_000);
             assertThrows(SecurityException.class, () -> replay.verifyReceipt(PlayerInboxService.BATTLE_ENQUEUE_METHOD, request, signed, 0));
@@ -153,11 +165,13 @@ class BattleTerminalRecoveryTest {
         String method=com.game.match.activity.MatchInternalServiceImpl.CANCEL_METHOD;
         var request=ServiceCallSignatures.sign(method,CancelActivityBattleRequest.newBuilder()
                 .setOriginal(StartActivityBattleRequest.newBuilder().setRequestId(1)).build(),"guild",SECRET,System.currentTimeMillis());
-        for(int shape=0;shape<3;shape++) {
+        for(int shape=0;shape<4;shape++) { // 3 = 建过房、作废满 30 天，原件已清空
             var service=org.mockito.Mockito.mock(com.game.match.activity.ActivityBattleService.class);
             var store=org.mockito.Mockito.mock(GlobalMatchStore.class);
             var formation=GlobalFormationRow.newBuilder().setBattleId(905).setState(5);
-            if(shape>0)formation.setCreateRequest(CreateBattleRequest.newBuilder().setBattleId(905).build().toByteString());
+            if(shape==1||shape==2)formation.setCreateRequest(CreateBattleRequest.newBuilder().setBattleId(905).build().toByteString());
+            org.mockito.Mockito.when(store.terminalState(org.mockito.ArgumentMatchers.eq(905L),org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new GlobalMatchStore.TerminalState(shape==3?2:0,shape==3));
             org.mockito.Mockito.when(store.formation(905)).thenReturn(formation.build());
             org.mockito.Mockito.when(store.resolveTerminalAfterDeadline(905)).thenReturn(shape==2?2:0);
             org.mockito.Mockito.when(service.cancel(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any()))
@@ -171,27 +185,60 @@ class BattleTerminalRecoveryTest {
             if(shape==1)assertThrows(CompletionException.class,()->provider.cancelActivityBattle(request).join());
             else {
                 var response=provider.cancelActivityBattle(request).join();assertEquals(5,response.getFormationState());
-                assertEquals(shape==2?2:0,response.getTerminalDecisionValue());
+                assertEquals(shape>=2?2:0,response.getTerminalDecisionValue());
             }
             if(shape==0)org.mockito.Mockito.verify(store,org.mockito.Mockito.never()).resolveTerminalAfterDeadline(905);
         }
     }
 
-    @Test void 正式截止轮询有界推进游标_旧协议和失败首项不阻塞后页() throws Exception {
+    @Test void 角色已删除的个人来源销账并清空原件_同局别人照常投递_不要求玩家行还在() throws Exception {
+        var f = new Memory(); f.seed(806); var inbox = new Inbox(); inbox.removed = 1;
+        try (var c = f.schemaConnection(); var s = c.createStatement()) { s.executeUpdate("DELETE FROM player WHERE player_id=1"); }
+        try (var replay = new BattleCompletionReplay(f.store, noDeadlines(), inbox, (event, raw) -> CompletableFuture.completedFuture(null), SECRET, () -> 1_000_000, deliveryMetrics)) {
+            replay.round();
+            assertEquals(List.of(2L), RatingTestDatabase.pendingPlayers(f.data).stream().map(BattlePlayerCompletionRow::getPlayerId).toList());
+            f.makeDue(); replay.round();
+            assertEquals(1, inbox.enqueued.stream().filter(request -> request.getPlayerId() == 1).count(), "销账之后不再投");
+        }
+        try (var c = f.schemaConnection()) {
+            var row = BattleCompletionStore.registry().findOneByPk(c, BattlePlayerCompletionRow.newBuilder().setBattleId(806).setPlayerId(1).build()).orElseThrow();
+            assertTrue(row.getApplied()); assertTrue(row.getRoleRemoved()); assertTrue(row.getOriginal().isEmpty()); assertFalse(row.getOriginalDigest().isEmpty());
+        }
+    }
+
+    @Test void 停机只等手上这一轮收尾_没投完的来源留给下次启动接着投() throws Exception {
+        var f = new Memory(); f.seed(807); var inbox = new Inbox(); inbox.unavailable = 1;
+        try (var replay = new BattleCompletionReplay(f.store, noDeadlines(), inbox, (event, raw) -> CompletableFuture.completedFuture(null), SECRET, () -> 1_000_000, deliveryMetrics)) {
+            replay.round();
+            assertTrue(replay.stopAndReport(TimeUnit.SECONDS.toNanos(5)));
+            f.makeDue(); replay.round();
+            assertEquals(2, inbox.enqueued.size(), "停下之后不再投");
+        }
+        assertEquals(2, RatingTestDatabase.pendingPlayers(f.data).size());
+    }
+
+    @Test void 等待退避从五秒翻倍封顶五分钟() {
+        assertEquals(5_000, BattleCompletionStore.pendingDelayMs(1_000, 1_000));
+        assertEquals(5_000, BattleCompletionStore.pendingDelayMs(1_000, 5_999));
+        assertEquals(10_000, BattleCompletionStore.pendingDelayMs(1_000, 6_000));
+        assertEquals(20_000, BattleCompletionStore.pendingDelayMs(1_000, 16_000));
+        assertEquals(300_000, BattleCompletionStore.pendingDelayMs(1_000, 100_000_000));
+    }
+
+    @Test void 到期恢复一拍翻完各页_失败首项不阻塞后页_取不到证据按判不了裁决() throws Exception {
         var f=new Memory();var formations=noDeadlines();
         var first=java.util.stream.LongStream.rangeClosed(1,16).boxed().toList();
         org.mockito.Mockito.when(formations.terminalDeadlineCandidates(0,0)).thenReturn(new GlobalMatchStore.TerminalDeadlineBatch(17,first));
         org.mockito.Mockito.when(formations.terminalDeadlineCandidates(16,17)).thenReturn(new GlobalMatchStore.TerminalDeadlineBatch(17,List.of(17L)));
-        org.mockito.Mockito.when(formations.resolveTerminalAfterDeadline(1)).thenThrow(new SecurityException("真实adopted0仍未知"));
-        org.mockito.Mockito.when(formations.resolveTerminalAfterDeadline(2)).thenReturn(0);
-        org.mockito.Mockito.when(formations.resolveTerminalAfterDeadline(17)).thenReturn(2);
+        org.mockito.Mockito.when(formations.deadlineEvidence(first)).thenReturn(Map.of(2L,DeadlineAbort.Evidence.NO_ROOM));
+        org.mockito.Mockito.when(formations.recoverTerminalAfterDeadline(org.mockito.ArgumentMatchers.eq(1L),org.mockito.ArgumentMatchers.any()))
+                .thenThrow(new SecurityException("真实adopted0仍未知"));
         try(var replay=new BattleCompletionReplay(f.store,formations,new Inbox(),(event,raw)->CompletableFuture.completedFuture(null),SECRET,()->1_000_000,deliveryMetrics)) {
-            replay.round();
-            org.mockito.Mockito.verify(formations,org.mockito.Mockito.never()).resolveTerminalAfterDeadline(17);
-            replay.round();
-            org.mockito.Mockito.verify(formations).resolveTerminalAfterDeadline(17);
-            replay.round();replay.round();
-            org.mockito.Mockito.verify(formations,org.mockito.Mockito.times(2)).resolveTerminalAfterDeadline(1);
+            replay.recoverDeadlines();
+            org.mockito.Mockito.verify(formations).recoverTerminalAfterDeadline(2,DeadlineAbort.Evidence.NO_ROOM);
+            org.mockito.Mockito.verify(formations).recoverTerminalAfterDeadline(17,DeadlineAbort.Evidence.UNDETERMINED);
+            replay.recoverDeadlines();
+            org.mockito.Mockito.verify(formations,org.mockito.Mockito.times(2)).recoverTerminalAfterDeadline(1,DeadlineAbort.Evidence.UNDETERMINED);
         }
     }
 
@@ -204,7 +251,7 @@ class BattleTerminalRecoveryTest {
     private static BattleSettlementInboxRequest clearAuth(BattleSettlementInboxRequest value) { return value.toBuilder().clearAuth().build(); }
     private static final class Inbox implements PlayerInboxService {
         final List<BattleSettlementInboxRequest> enqueued = new ArrayList<>(), lookedUp = new ArrayList<>();
-        long unavailable; boolean applied;
+        long unavailable, removed; boolean applied;
         public CompletableFuture<BattleSettlementInboxResponse> enqueueBattleSettlement(BattleSettlementInboxRequest request) {
             enqueued.add(request); return answer(BATTLE_ENQUEUE_METHOD, request);
         }
@@ -220,10 +267,13 @@ class BattleTerminalRecoveryTest {
                 var digest = MessageDigest.getInstance("SHA-256");
                 digest.update(ByteBuffer.allocate(12).putInt(PlayerInboxMessageType.PLAYER_INBOX_MSG_BATTLE_SETTLEMENT_VALUE).putLong(request.getIssuedAtMs()).array());
                 var response = BattleSettlementInboxResponse.newBuilder().setPlayerId(request.getPlayerId()).setBattleId(request.getBattleId())
-                        .setSeq(10 + request.getPlayerId()).setContentSha256(ByteString.copyFrom(digest.digest(request.getSettlementPayload().toByteArray())))
-                        .setRequestDigest(ServiceCallSignatures.digest(request)).setState(applied ? PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED
-                                : PlayerInboxItemState.PLAYER_INBOX_ITEM_PENDING).build();
-                return ServiceCallSignatures.sign(method + "/reply", response, "inbox", SECRET, 1_000_000);
+                        .setContentSha256(ByteString.copyFrom(digest.digest(request.getSettlementPayload().toByteArray())))
+                        .setRequestDigest(ServiceCallSignatures.digest(request));
+                if (removed == request.getPlayerId())
+                    response.setErrorMessage(TipInfoMessage.newBuilder().setId(com.game.table.PlayerInboxErrorTip.player_inbox_error.kPlayerInboxRoleRemoved_VALUE));
+                else response.setSeq(10 + request.getPlayerId()).setState(applied ? PlayerInboxItemState.PLAYER_INBOX_ITEM_APPLIED
+                        : PlayerInboxItemState.PLAYER_INBOX_ITEM_PENDING);
+                return ServiceCallSignatures.sign(method + "/reply", response.build(), "inbox", SECRET, 1_000_000);
             } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
         }
         public CompletableFuture<FetchPlayerInboxResponse> fetchItems(FetchPlayerInboxRequest request) { return CompletableFuture.failedFuture(new AssertionError("不使用Scene入口")); }
@@ -245,7 +295,7 @@ class BattleTerminalRecoveryTest {
                     if(endpoint==null||endpoint.isBlank())throw new IllegalStateException("A3真库require=1但缺MATCH_IT_TIDB，不得降级H2");
                     // 复用本文件正式TiDB夹具：随机自有schema、强会话、生产DDL和原清理合同。
                     ownedTiDb=new RealTiDb();ownedTiDb.open();data=ownedTiDb.data;
-                    BattleCompletionStore.sync(data);
+                    com.game.pbmysql.SchemaMigration.verify("game-match",data,List.of(BattleCompletionStore.registry()));
                 } else {
                     data=RatingTestDatabase.h2DataSource("terminal-" + UUID.randomUUID());
                     try (var c = RatingTestDatabase.h2SchemaDataSource(data).getConnection(); var sql = c.createStatement()) {
@@ -293,12 +343,8 @@ class BattleTerminalRecoveryTest {
         @BeforeEach void open() throws Exception {
             root = RatingTestDatabase.tidbRoot(System.getenv("MATCH_IT_TIDB"));
             fixture=AuthoritySqlFixture.prepare(AuthoritySqlFixture.Options.fromEnvironment(root,RatingTestDatabase.MYSQL_USER,
-                    RatingTestDatabase.MYSQL_PASSWORD,"jterminal",false,List.of(1,2)),(c,principal)->{
-                // 普通构造器还会登记完整匹配单位；必须在授予NORMAL前用schema主体发布这两张表。
-                var matchSchema = GlobalMatchStore.registry();
-                matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRow.getDefaultInstance());
-                matchSchema.register(com.game.match.global.pb.GlobalQueueUnitRegionRow.getDefaultInstance());
-                matchSchema.initializeFresh(c,principal);
+                    RatingTestDatabase.MYSQL_PASSWORD,"jterminal",false),(c,principal)->{
+                GlobalMatchStore.registry().initializeFresh(c,principal);
                 // GlobalMatchStore.registry已包含两张完成来源表，不重复fresh建表。
                 try(var s=c.createStatement()) {
                 s.execute("CREATE TABLE player(player_id BIGINT UNSIGNED PRIMARY KEY,account VARCHAR(255) NOT NULL,owner_revision BIGINT UNSIGNED NOT NULL,trade_listing_id BIGINT UNSIGNED NOT NULL DEFAULT 0,zone_id INT UNSIGNED NOT NULL DEFAULT 1)");
@@ -327,6 +373,8 @@ class BattleTerminalRecoveryTest {
                 }
             }
             store = new GlobalMatchStore(data, new GlobalMatchProperties(true, true, 30, 180, 120, SECRET));
+            // 原节点答「房间没建」：过了截止加宽限就作废，不必等硬上限
+            store.bindDeadlineProbe(formation -> DeadlineAbort.Evidence.NO_ROOM);
         }
         @AfterEach void close() throws Exception {
             if (data != null) data.close();
@@ -374,10 +422,10 @@ class BattleTerminalRecoveryTest {
             assertThrows(RuntimeException.class, () -> store.finish(f, false));
             var ticket = store.ticket(1);
             assertThrows(RuntimeException.class, () -> store.releaseReady(1, ticket.getTicket(), 901));
-            var completion = new BattleCompletionStore(data); var personal = completion.pendingPlayers(0, 0).getFirst();
-            completion.inboxReceipt(personal, 77, false);
+            var completion = new BattleCompletionStore(data); var personal = RatingTestDatabase.pendingPlayers(data).getFirst();
+            completion.inboxReceipt(personal, 77, InboxReceipt.PENDING);
             assertThrows(RuntimeException.class, () -> store.releaseReady(1, ticket.getTicket(), 901));
-            completion.inboxReceipt(personal, 77, true); store.releaseReady(1, ticket.getTicket(), 901);
+            completion.inboxReceipt(personal, 77, InboxReceipt.APPLIED); store.releaseReady(1, ticket.getTicket(), 901);
             assertEquals(4, store.ticket(1).getState());
             sql("UPDATE player SET account='next-owner',owner_revision=2 WHERE player_id=1");
             assertEquals(terminal, store.commitOutcome(request)); store.finish(f, true);
@@ -394,7 +442,7 @@ class BattleTerminalRecoveryTest {
             assertEquals(0,store.resolveTerminalAfterDeadline(940));
             assertEquals(1,store.commitOutcome(outcome(original)).getTerminalDecision());
             assertEquals(1,store.resolveTerminalAfterDeadline(940));
-            assertEquals(2,new BattleCompletionStore(data).pendingPlayers(0,0).size());
+            assertEquals(2,RatingTestDatabase.pendingPlayers(data).size());
         }
         @Test void 截止ABORT与COMPLETE竞争同formation_全员来源零份或两份不可半提交() throws Exception {
             var f = prepare(902);
@@ -409,12 +457,13 @@ class BattleTerminalRecoveryTest {
                 var abort = workers.submit(() -> { start.await(); return store.resolveTerminalAfterDeadline(902); });
                 int a = complete.get(10, TimeUnit.SECONDS), b = abort.get(10, TimeUnit.SECONDS);
                 assertEquals(a, b); assertTrue(a == 1 || a == 2);
-                var personalRows = new BattleCompletionStore(data).pendingPlayers(0, 0);
+                var personalRows = RatingTestDatabase.pendingPlayers(data);
                 assertEquals(2, personalRows.size());
                 for (var row : personalRows) {
                     var parsed = com.game.proto.BattleSettlementData.parseFrom(row.getOriginal());
                     assertEquals(a == 1 ? com.game.proto.eBattleOutcome.BATTLE_OUTCOME_SIDE_A_WIN : com.game.proto.eBattleOutcome.BATTLE_OUTCOME_VOID, parsed.getOutcome());
-                    if (a == 2) assertTrue(com.game.match.global.VoidSettlements.isValid(parsed));
+                    if (a == 2) assertEquals(com.game.match.global.VoidSettlements.build(902, row.getPlayerId(), parsed.getPlayerTeamIndex(),
+                            parsed.getFinishedAtMs(), parsed.getMatchMode(), parsed.getBattleConfigId()), parsed);
                 }
                 assertEquals(a, store.resolveTerminalAfterDeadline(902));
                 if(a==2){assertDoesNotThrow(()->store.finish(expired,false));assertThrows(RuntimeException.class,()->store.finish(expired,true));}
@@ -432,14 +481,14 @@ class BattleTerminalRecoveryTest {
             var complete=prepare(919);store.commitOutcome(outcome(complete));
             var completion=new BattleCompletionStore(data);
             try(var replay=new BattleCompletionReplay(completion,store,new Inbox(),(event,raw)->CompletableFuture.completedFuture(null),SECRET,()->1_000_000,deliveryMetrics)) {
-                replay.round();
+                replay.recoverDeadlines();
                 for(var f:originals) {
                     assertEquals(2,store.terminal(f.getBattleId()).getTerminalDecision());
                     assertEquals(5,store.formation(f.getBattleId()).getState());
                     for(var member:f.getMembersList())assertEquals(4,store.ticket(member.getPlayerId()).getState());
                 }
                 assertEquals(1,store.terminal(919).getTerminalDecision());assertEquals(3,store.ticket(1).getState());
-                assertEquals(7,completion.pendingPlayers(0,0).size());
+                assertEquals(7,RatingTestDatabase.pendingPlayers(data).size());
             }
         }
         @Test void 两恢复副本并发巡检_旧协议及实际adopted0保持UNKNOWN_未到截止不变() throws Exception {
@@ -450,13 +499,15 @@ class BattleTerminalRecoveryTest {
             assertThrows(RuntimeException.class,()->store.adopted(observed,0,observed.getInstanceId()));expire(observed);
             var future=prepare(923,30,3,2);
             var completion=new BattleCompletionStore(data);
+            var other=new GlobalMatchStore(data,new GlobalMatchProperties(true,true,30,180,120,SECRET));
+            other.bindDeadlineProbe(formation->DeadlineAbort.Evidence.NO_ROOM);
             try(var first=new BattleCompletionReplay(completion,store,new Inbox(),(event,raw)->CompletableFuture.completedFuture(null),SECRET,()->1_000_000,deliveryMetrics);
-                var second=new BattleCompletionReplay(completion,new GlobalMatchStore(data,new GlobalMatchProperties(true,true,30,180,120,SECRET)),
+                var second=new BattleCompletionReplay(completion,other,
                         new Inbox(),(event,raw)->CompletableFuture.completedFuture(null),SECRET,()->1_000_000,deliveryMetrics);
                 var workers=Executors.newFixedThreadPool(2)) {
                 var start=new CyclicBarrier(2);
-                var a=workers.submit(()->{start.await();first.round();return null;});
-                var b=workers.submit(()->{start.await();second.round();return null;});
+                var a=workers.submit(()->{start.await();first.recoverDeadlines();return null;});
+                var b=workers.submit(()->{start.await();second.recoverDeadlines();return null;});
                 a.get(20,TimeUnit.SECONDS);b.get(20,TimeUnit.SECONDS);
                 assertEquals(2,store.terminal(due.getBattleId()).getTerminalDecision());
                 for(var member:due.getMembersList())assertEquals(4,store.ticket(member.getPlayerId()).getState());
@@ -464,7 +515,7 @@ class BattleTerminalRecoveryTest {
                     assertEquals(0,store.terminal(f.getBattleId()).getTerminalDecision());
                     for(var member:f.getMembersList())assertEquals(2,store.ticket(member.getPlayerId()).getState());
                 }
-                assertTrue(completion.pendingPlayers(0,0).isEmpty());
+                assertTrue(RatingTestDatabase.pendingPlayers(data).isEmpty());
             }
         }
 
@@ -473,23 +524,22 @@ class BattleTerminalRecoveryTest {
             var event = BattleResultEvent.parseFrom(request.getRawResultPayload());
             var broken = event.toBuilder().setSettlements(1, event.getSettlements(1).toBuilder().setPlayerTeamIndex(0)).build();
             assertThrows(RuntimeException.class, () -> store.commitOutcome(request.toBuilder().setRawResultPayload(broken.toByteString()).build()));
-            assertEquals(0, store.terminal(903).getTerminalDecision()); assertTrue(new BattleCompletionStore(data).pendingPlayers(0, 0).isEmpty());
+            assertEquals(0, store.terminal(903).getTerminalDecision()); assertTrue(RatingTestDatabase.pendingPlayers(data).isEmpty());
             var shrunk=event.toBuilder().removeTeams(1).removeSettlements(1).build();
             assertEquals(1,BattleCompletionStore.validateTerminal(shrunk.toByteString()).size(),"缩小结果本身自洽，但不代表原Create全员");
             assertThrows(RuntimeException.class,()->store.commitOutcome(request.toBuilder().setRawResultPayload(shrunk.toByteString()).build()));
             assertEquals(0,store.terminal(903).getTerminalDecision());
-            assertTrue(new BattleCompletionStore(data).pendingPlayers(0,0).isEmpty());
+            assertTrue(RatingTestDatabase.pendingPlayers(data).isEmpty());
             assertEquals(2,store.ticket(1).getState());assertEquals(2,store.ticket(2).getState());
             assertThrows(RuntimeException.class,()->store.finish(f,false),"运行期ABORTED不能代SQL ABORT清票或重排");
             assertEquals(0,store.terminal(903).getTerminalDecision());
             assertEquals(2,store.ticket(1).getState());assertEquals(2,store.ticket(2).getState());
-            assertThrows(RuntimeException.class, () -> store.saveIntent(f, CreateBattleRequest.newBuilder().setOutcomeProtocolVersion(1).build().toByteArray()));
             assertThrows(RuntimeException.class, () -> store.adopted(f, 0, f.getInstanceId()));
             assertEquals(0, store.terminal(903).getAdoptedOutcomeProtocolVersion());
             assertTrue(store.terminal(903).getAdoptedOutcomeObserved());
             assertThrows(RuntimeException.class, () -> store.adopted(f, 1, f.getInstanceId()));
             assertThrows(RuntimeException.class, () -> store.commitOutcome(request));
-            assertThrows(RuntimeException.class, () -> store.resolveTerminalAfterDeadline(903));
+            assertEquals(0, store.resolveTerminalAfterDeadline(903), "自动路径裁决不了，不写也不冒充有终局");
             assertThrows(RuntimeException.class, () -> store.finish(f, false));
             assertEquals(0, store.terminal(903).getTerminalDecision());
         }
@@ -506,12 +556,14 @@ class BattleTerminalRecoveryTest {
                 try (var c = fixture.schemaConnection()) { db.updateByPk(c, f.toBuilder().setCreateRequest(changed.toByteString()).build()); }
                 assertThrows(RuntimeException.class, () -> store.commitOutcome(request));
                 assertEquals(0, store.terminal(904).getTerminalDecision());
-                assertTrue(new BattleCompletionStore(data).pendingPlayers(0, 0).isEmpty());
+                assertTrue(RatingTestDatabase.pendingPlayers(data).isEmpty());
             }
             try (var c = fixture.schemaConnection()) { db.updateByPk(c, f); }
-            var beforeBirth = BattleResultEvent.parseFrom(request.getRawResultPayload()).toBuilder().setFinishedAtMs(original.getCreatedAtMs() - 1).build();
-            assertThrows(RuntimeException.class, () -> store.commitOutcome(request.toBuilder().setRawResultPayload(beforeBirth.toByteString()).build()));
-            assertEquals(1, store.commitOutcome(request).getTerminalDecision());
+            var unfinished = BattleResultEvent.parseFrom(request.getRawResultPayload()).toBuilder().setFinishedAtMs(0).build();
+            assertThrows(RuntimeException.class, () -> store.commitOutcome(request.toBuilder().setRawResultPayload(unfinished.toByteString()).build()));
+            var skewed = unfinished.toBuilder().setFinishedAtMs(original.getCreatedAtMs() - 5_000).build();
+            assertEquals(1, store.commitOutcome(request.toBuilder().setRawResultPayload(skewed.toByteString()).build()).getTerminalDecision(),
+                    "完赛时刻是 battle 的钟，差几秒不能把打完的一局作废");
         }
     }
 }

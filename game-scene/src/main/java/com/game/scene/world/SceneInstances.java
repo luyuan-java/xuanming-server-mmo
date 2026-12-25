@@ -85,10 +85,4 @@ public record SceneInstances(int localNodeId, InstanceIds ids, Duration mirrorId
         Duration timeout = kind == SceneKind.MIRROR && !mirrorIdleTimeout.isZero() ? mirrorIdleTimeout : idleTimeout;
         return timeout.toNanos();
     }
-
-    /** 同样的参数换一个取号实现（测试用）。 */
-    public SceneInstances withIds(int nodeId, InstanceIds instanceIds) {
-        return new SceneInstances(nodeId, instanceIds, mirrorIdleTimeout, idleTimeout, reclaimGrace, maxPerNode,
-                maxPerCreator, resolveTimeout, directoryChanged);
-    }
 }

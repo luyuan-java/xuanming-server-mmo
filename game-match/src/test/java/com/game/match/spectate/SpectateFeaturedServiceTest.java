@@ -1,14 +1,12 @@
 package com.game.match.spectate;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.game.common.RunMode;
 import com.game.common.deadline.Deadline;
 import com.game.common.token.SpectateTickets;
 import com.game.match.MatchProperties;
@@ -26,7 +24,7 @@ import com.game.proto.match.SpectateFeaturedReject;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 
-/** 赛事局标记（mmorpg battle-spectate-tiered-fanout.md §15.6）与观战中继的启动门禁。 */
+/** 赛事局标记（mmorpg battle-spectate-tiered-fanout.md §15.6）与观战中继的开关。 */
 class SpectateFeaturedServiceTest {
 
     private static final long X = 7_000_000_077L;
@@ -118,35 +116,21 @@ class SpectateFeaturedServiceTest {
         assertThat(set(true).getReject()).isEqualTo(SpectateFeaturedReject.SPECTATE_FEATURED_REJECT_INTERNAL);
     }
 
-    // ================================================================ 启动门禁（SpectateRelayConfiguration）
+    // ================================================================ 中继开关（SpectateRelayConfiguration）
 
     private static MatchProperties.Spectate config(boolean enabled, String secret) {
         return new MatchProperties.Spectate(null, null, enabled, secret, null);
     }
 
-    private SpectateRelay relayOf(MatchProperties.Spectate config, RunMode mode, String gateSecret) {
-        return SpectateRelayConfiguration.relayOf(config, mode, gateSecret, null, tiers, dialer, instances);
+    private SpectateRelay relayOf(MatchProperties.Spectate config) {
+        return SpectateRelayConfiguration.relayOf(config, tiers, dialer, instances);
     }
 
     @Test
-    void 开关关闭_不要密钥_prod也照常起() {
-        assertThat(relayOf(config(false, ""), RunMode.PROD, null).enabled()).isFalse();
-    }
-
-    @Test
-    void 开关打开_prod下空的太短的与gate相同的密钥都拒启() {
-        String good = "x".repeat(32);
-
-        assertThat(relayOf(config(true, good), RunMode.PROD, "gate-secret").enabled()).isTrue();
-        assertThatIllegalStateException().isThrownBy(() -> relayOf(config(true, ""), RunMode.PROD, null));
-        assertThatIllegalStateException().isThrownBy(() -> relayOf(config(true, "short"), RunMode.PROD, null));
-        assertThatIllegalStateException().isThrownBy(() -> relayOf(config(true, good), RunMode.PROD, good));
-    }
-
-    @Test
-    void 开关打开_dev下空密钥按关闭处理_太短只告警() {
-        assertThat(relayOf(config(true, ""), RunMode.DEV, null).enabled()).isFalse();
-        assertThat(relayOf(config(true, "short"), RunMode.TEST, null).enabled()).isTrue();
+    void 中继只在开关打开且配了密钥时可用() {
+        assertThat(relayOf(config(true, "x".repeat(32))).enabled()).isTrue();
+        assertThat(relayOf(config(false, "x".repeat(32))).enabled()).isFalse();
+        assertThat(relayOf(config(true, " ")).enabled()).as("没密钥按关闭处理，生产由 ProductionGate 拒启").isFalse();
     }
 
     @Test

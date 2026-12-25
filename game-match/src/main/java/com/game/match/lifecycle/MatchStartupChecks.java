@@ -3,14 +3,11 @@ package com.game.match.lifecycle;
 import com.game.api.match.MatchBudgets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.function.IntPredicate;
 import java.util.function.IntUnaryOperator;
 
 /**
  * 启动门禁里要「对照别处」才能判的几项（match-spec §9.8 第 3、4 步；只看 {@code game.match.*} 自身的校验在 {@code MatchProperties} 的构造器里）：
  * <ol>
- *   <li><b>PVE 组队人数表的副本 id 必须在 Dungeon 表里</b>（M21）：写错的 id 不会报任何错，只是那个副本永远「未开放组队」，而运维以为开了。</li>
  *   <li><b>预算断言</b>（§9.6 末、§10.3）：matched 票据 TTL（42 / 48 / 54 / 60 / 66 / 96 s，客户端在 match 崩溃时可见，也是下发给 scene 的备战期限）
  *       是按「备战 / 取消 3 s、建房 5 s、销毁 3 s、清退观众 3 s、落点记录写入最坏 6.1 s」推出来的。Redis 的超时与重试是部署配置
  *       （{@code game.redis.*}），单条命令的最坏耗时一旦超过 6.1 s，落点写入就可能把 gather 拖出 TTL 预算；各跳超时是代码常量，这里再核一遍
@@ -33,9 +30,8 @@ public final class MatchStartupChecks {
      * 「门禁已过」的凭据：{@code MatchConfiguration} 把它声明成 bean，后面的步骤（申领发号租约等）以它为参数，Spring 就一定先查完再往下走。
      *
      * @param redisWorstCaseMillis 核对时用的 Redis 单条命令最坏耗时（启动日志用）
-     * @param pveTeamConfigs       通过核对的 PVE 组队副本个数
      */
-    public record Passed(long redisWorstCaseMillis, int pveTeamConfigs) {
+    public record Passed(long redisWorstCaseMillis) {
     }
 
     /**
@@ -59,31 +55,17 @@ public final class MatchStartupChecks {
     /**
      * 全部都查，有任何违规就抛。
      *
-     * @param pveTeamSizes         {@code game.match.pve-team-size-by-config-id}（值 ≥ 1 已由 {@code MatchProperties} 校验）
-     * @param dungeonExists        Dungeon 表里有没有这个 id
      * @param redisWorstCaseMillis {@code RedisProperties.worstCaseCommandMillis()}
      * @return 通过的凭据
      * @throws IllegalStateException 有违规：拒绝启动，消息里列出全部违规
      */
-    public static Passed verify(Map<Integer, Integer> pveTeamSizes, IntPredicate dungeonExists, long redisWorstCaseMillis) {
-        List<String> violations = new ArrayList<>(teamSizeViolations(pveTeamSizes, dungeonExists));
-        violations.addAll(budgetViolations(redisWorstCaseMillis, Hops.current()));
+    public static Passed verify(long redisWorstCaseMillis) {
+        List<String> violations = new ArrayList<>(budgetViolations(redisWorstCaseMillis, Hops.current()));
         violations.addAll(ttlTableViolations(MatchBudgets::matchedTicketTtlSeconds, MatchBudgets::teamMatchLockSeconds));
         if (!violations.isEmpty()) {
             throw new IllegalStateException("game-match 启动门禁未通过，拒绝启动：" + String.join("；", violations));
         }
-        return new Passed(redisWorstCaseMillis, pveTeamSizes.size());
-    }
-
-    /** PVE 组队人数表里不在 Dungeon 表中的副本 id（每个一条违规，按 id 升序）。 */
-    public static List<String> teamSizeViolations(Map<Integer, Integer> pveTeamSizes, IntPredicate dungeonExists) {
-        List<String> violations = new ArrayList<>();
-        pveTeamSizes.keySet().stream().sorted().forEach(configId -> {
-            if (!dungeonExists.test(configId)) {
-                violations.add("game.match.pve-team-size-by-config-id 的副本 id " + configId + " 不在 Dungeon 表里（写错的 id 只会让那个副本一直「未开放组队」）");
-            }
-        });
-        return violations;
+        return new Passed(redisWorstCaseMillis);
     }
 
     /**

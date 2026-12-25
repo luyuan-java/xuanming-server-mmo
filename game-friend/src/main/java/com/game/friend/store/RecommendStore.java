@@ -82,7 +82,7 @@ public final class RecommendStore implements RecommendSource {
     }
 
     /**
-     * 随机兜底：先取 friend 表 player_id 的真实 MIN / MAX（雪花号集中在高位，直接随机一个 uint64 几乎必然落在最大号之后），
+     * 随机兜底：先取 friend 表 player_id 的真实 MIN / MAX（号落在 [0, 2^63)，直接随机一个 uint64 有一半落在最大号之后），
      * 在 [min, max] 里随机一个 pivot，再在 pivot 起的窗口里按升序取前 {@code limit} 个合格者。空表（NULL）或 max == 0 → 空，不是错误。
      */
     @Override

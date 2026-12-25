@@ -28,7 +28,7 @@
 >   `WorldChannelControlPlane` / `WorldChannelPlanner` / `WorldChannelCoordinator` / `WorldAutoscaler` / `WorldRebalancePlanner` / `DirectoryView` / `MirrorSources` /
 >   `PlanInput` / `PlanResult` / `NodeAvailability` 在 `.../scenemanager/world/`；`world_channel.proto`、`node_directory.proto`、`scene_directory.proto` 在 `game-api/src/main/proto/game/api/`；
 >   `NodeDirectory`、`NodeTypes` 在 `game-discovery/src/main/java/com/game/discovery/`；`Snowflake` 在 `game-common/src/main/java/com/game/common/id/`。
-> - tip 数值取自 `game-table/src/main/proto/tip/`：`scene_error_tip.proto`（3000 `:12`、3004 `:20`、3005 `:22`、3006 `:24`、3008 `:28`、3014 `:40`、3022 `:56`、3023 `:58`）、
+> - tip 数值取自 `game-table/src/main/proto/tip/`：`scene_error_tip.proto`（3000 `:12`、3004 `:18`、3005 `:20`、3006 `:22`、3008 `:26`、3014 `:28`、3023 `:30`）、
 >   `common_error_tip.proto`（1003 `:18`）。消息号取自 `game-proto/src/main/resources/contract/message_id.txt`（**号 N 在第 N+1 行**）。
 > - 带「推导」字样的结论没有对应的测试或用例覆盖，是把多处代码路径串起来得出的。
 >
@@ -54,7 +54,7 @@
   - **缺省配置下镜像必与源场景同节点**：只有源节点判死、跨 zone、或打开了负载上限（缺省 0 = 关）才回落别的节点（`createscenelogic.go:491-527`；`config.go:154-159`）。
   - 两个「什么都不发」的黑洞：SM **业务**失败的应答不回显 `creator_ids`，C++ 只打日志（`sm_reply.cpp:84-90`、`:184-185`）；应答到达时创建者换图在途就静默跳过
     （`sm_reply.cpp:136-146`）。两种情况下客户端在 `{0}` 之后永远等不到 79 或 23。
-  - `creators` 只写不读：任何知道 scene_id 的同 zone 玩家都能进别人的镜像；`kCheckEnterSceneCreator(3022)` 只出现在一份没编进 `game.sln` 的过时单测里
+  - `creators` 只写不读：任何知道 scene_id 的同 zone 玩家都能进别人的镜像；原来的 `kCheckEnterSceneCreator(3022)`（2026-12-11 已从码表退役）只出现在一份没编进 `game.sln` 的过时单测里
     （`cpp/tests/scene_test/scene_test.cpp:925-944`）。
 - **副本（Dungeon 表）在基线只是字段**：SM 的 `CreateSceneRequest` 没有 dungeon 字段（`sm.proto:34-55`），SM 发给节点时也不填（`scene_node_client.go:108-113`），
   全仓除两处原样拷贝外没有写者（`scene_node_service.cpp:44`、`scene_handler.cpp:903`）。**79 里的 `dungeon_config_id` 在生产中恒为 0**；scene 侧不刷怪、不计时、
@@ -469,7 +469,7 @@ Java 没有按需实例，也没有回收。可复用的部件：`drainStep` 每
 | 3005 | kEnterSceneParamError | 三个号全 0；镜像分支的一切同步失败 | 无 |
 | 3008 | kEnterSceneYouInCurrentScene | 指定的 scene_id 就是当前场景（镜像分支不会出） | 无 |
 | 3014 | kEnterSceneChangingScene | 换图 / 交接在途；Java 另含「建镜像在途」 | 无 |
-| 3022 | kCheckEnterSceneCreator | **两版运行期都不产生**（死码） | 无 |
+| 3022（已退役） | 原 kCheckEnterSceneCreator | **两版运行期都不产生**，2026-12-11 退役，号不再复用 | 无 |
 | 3023 | kEnterSceneFailed | 战斗在途（同步）；异步拒绝（23）；显式进入排空中 / 已回收的实例 | 无 |
 | 1003 | kServiceUnavailable | CreateScene / 取号调用失败（23）；基线普通分支没有 SM（同步） | 「服务不可用」（`:6`） |
 
@@ -975,7 +975,7 @@ scene 侧不新增 Redis 或 MySQL I/O；Netty I/O 线程与逻辑线程上没�
 | B2 | 镜像创建期间不登记在途：连发会建出多个镜像；应答晚到时若玩家已换图完成（不在途），会被**拽进**这个镜像（推导） | `player_scene.cpp:196`（发后不管）对照 `sm_reply.cpp:136-146`（只判在途）、`:159-171` |
 | B3 | 应答到达时创建者换图在途就静默跳过，客户端卡住 | `sm_reply.cpp:136-146` |
 | B4 | Mirror 表运行期不读：未知 `mirror_config_id` 照收；`scene_id` / `main_scene_id` 两列无效 | §1.4 |
-| B5 | `creators` 写而不读，3022 是死码；`CheckEnterSceneWithCreators` 引用了已不存在的 `SceneCommon`，所在工程 `game_server_load_balance.vcxproj` 不在 `game.sln` 里 | `scene_test.cpp:925-944`；`cpp/tests/scene_test/game_server_load_balance.vcxproj:22` |
+| B5 | `creators` 写而不读，3022 是死码（2026-12-11 已退役）；`CheckEnterSceneWithCreators` 引用了已不存在的 `SceneCommon`，所在工程 `game_server_load_balance.vcxproj` 不在 `game.sln` 里 | `scene_test.cpp:925-944`；`cpp/tests/scene_test/game_server_load_balance.vcxproj:22` |
 | B6 | 强制销毁（级联 / 缩容 / 迁移）有人的镜像：SM 已原子删光键、只发一次 `DestroyScene`；节点只排空、保留实体 → 空实体泄漏到进程重启（推导） | `instance_lifecycle.go:239-257`、`:299-305`；`scene_node_service.cpp:91-115` |
 | B7 | 被改派玩家落点后扣旧实例计数，把已删的键重建成无 TTL 的孤儿 `instance:{id}:player_count`（推导） | `enterscenelogic.go:726-730`；`instance_lifecycle.go:365-370` |
 | B8 | 孤儿频道清理 DEL `scene:{id}:mirrors` 但不级联销毁镜像，与另外几条销毁路径不一致 | `orphan_cleanup.go:190` |
@@ -1064,7 +1064,7 @@ scene 侧不新增 Redis 或 MySQL I/O；Netty I/O 线程与逻辑线程上没�
 - **N4 SM 显式 `DestroyScene` RPC 与源克隆镜像**（`mirror_config_id == 0`）：基线都没有生产调用方。
 - **N5 Agones**：同 5.1 D14。
 - **N6 校验 `Mirror.main_scene_id == 源 conf`**：比 D7 更严；现有数据下镜像 1 只能在图 1、镜像 2 只能在图 2 用（Q1）。
-- **N7 `creators` 准入（3022）**：基线不做（B5），需两版同改。
+- **N7 `creators` 准入**：基线不做（B5），需两版同改；要做时回 3007（按「不存在」回，不透露它在），3022 已退役。
 - **N8 副本玩法**（`time_limit` 计时踢出、`max_team_size` 准入、刷怪）：基线 scene 侧没有，PVE 在 battle 节点。
 - **N9 镜像改用 `Mirror.scene_id` 作地图**（BaseScene 20 / 21）：客户端所见会变（79 的配置号），需两版同改。
 - **N10 scene 节点用自己的全服租约（`NodeTypes.SCENE_GUID`）给实例发号**：省一次往返，但与 `SCENE_MANAGER` 的 worker 号段独立申领，同毫秒同 worker 同序号会撞号

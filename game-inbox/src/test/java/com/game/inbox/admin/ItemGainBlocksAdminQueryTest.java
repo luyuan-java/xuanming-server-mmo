@@ -13,6 +13,7 @@ import com.game.inbox.registry.InboxRegistry;
 import com.game.inbox.rules.InboxTips;
 import com.game.inbox.service.GmSanctions;
 import com.game.inbox.store.InboxAdminStore;
+import com.game.inbox.store.InboxGiftStore;
 import com.game.inbox.store.LedgerReader;
 import com.game.proto.player_inbox.GmItemGainPayload;
 import com.game.proto.player_inbox.PlayerInboxDomain;
@@ -81,7 +82,7 @@ class ItemGainBlocksAdminQueryTest {
                 InboxMetrics.noop(), () -> 100_000L);
         InboxProperties props = mock(InboxProperties.class);
         when(props.requestBudget()).thenReturn(Duration.ofSeconds(5));
-        InboxAdminController controller = new InboxAdminController(mock(GmSanctions.class), store, props);
+        InboxAdminController controller = new InboxAdminController(mock(GmSanctions.class), store, mock(InboxGiftStore.class), props);
 
         // 1. 存档可读 + 收件箱有 2 条 PENDING
         activeReader[0] = new LedgerReader() {

@@ -280,11 +280,6 @@ public final class RedissonWorldChannelStore implements WorldChannelStore {
                 WorldPlanCodec.ascii(Long.toUnsignedString(playerId)));
     }
 
-    @Override
-    public boolean releaseReservation(int zoneId, long sceneId, long playerId) {
-        return redis.getScoredSortedSet(redisKeys.worldReservations(zoneId, sceneId), StringCodec.INSTANCE)
-                .remove(Long.toUnsignedString(playerId));
-    }
 
     @Override
     public List<Long> countReservations(int zoneId, List<Long> sceneIds) {
@@ -302,6 +297,11 @@ public final class RedissonWorldChannelStore implements WorldChannelStore {
     @Override
     public void registerZone(int zoneId) {
         redis.getSet(redisKeys.worldZones(), StringCodec.INSTANCE).add(Integer.toUnsignedString(zoneId));
+    }
+
+    /** 关区之后把它移出 zone 集合（运维用）。只在没有存活的 scene 时调：scene 只在启动后登记一次，移掉就不会自己回来。 */
+    public void unregisterZone(int zoneId) {
+        redis.getSet(redisKeys.worldZones(), StringCodec.INSTANCE).remove(Integer.toUnsignedString(zoneId));
     }
 
     @Override

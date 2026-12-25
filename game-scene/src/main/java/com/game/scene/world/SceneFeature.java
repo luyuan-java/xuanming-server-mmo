@@ -34,7 +34,17 @@ public interface SceneFeature {
          *                               或声明了 {@link FreezePolicy#DROP} / {@link BattlePolicy#DROP} / {@link BattlePolicy#STOP_ONLY}
          *                               （只给场景核心的移动上行）
          */
+        default <Q extends Message> void on(String service, String method, Class<Q> requestType, FreezePolicy freeze,
+                                            BattlePolicy battle, PlayerRequestHandler<Q> handler) {
+            on(service, method, requestType, freeze, battle, null, handler);
+        }
+
+        /**
+         * 同上，另外声明派发之前要先现读权威数据（{@link ReadFirst}，null = 不读）；{@code handler} 只处理不用读的那些请求。
+         *
+         * @throws IllegalStateException 同上
+         */
         <Q extends Message> void on(String service, String method, Class<Q> requestType, FreezePolicy freeze,
-                                    BattlePolicy battle, PlayerRequestHandler<Q> handler);
+                                    BattlePolicy battle, ReadFirst<Q> readFirst, PlayerRequestHandler<Q> handler);
     }
 }

@@ -7,6 +7,7 @@ import com.game.scene.metrics.SceneBattleMetrics.AckResult;
 import com.game.scene.metrics.SceneBattleMetrics.AckTrigger;
 import com.game.scene.metrics.SceneBattleMetrics.Cancel;
 import com.game.scene.metrics.SceneBattleMetrics.Confirm;
+import com.game.scene.metrics.SceneBattleMetrics.FreezeEvent;
 import com.game.scene.metrics.SceneBattleMetrics.HintTrigger;
 import com.game.scene.metrics.SceneBattleMetrics.ItemKind;
 import com.game.scene.metrics.SceneBattleMetrics.Phase;
@@ -47,16 +48,18 @@ class SceneBattleMetricsTest {
     private static final List<String> REBUILD_REASONS = List.of("login", "late_confirm", "carried");
     private static final List<String> REBUILD_RESULTS = List.of("rebuilt", "reverted", "ledger_hit", "skipped_corrupt", "skipped_pending",
             "miss", "error");
-    private static final List<String> RPC_METHODS = List.of("prepare", "cancel", "confirm", "settlement");
+    private static final List<String> RPC_METHODS = List.of("prepare", "cancel", "confirm", "settlement", "garrison_snapshot",
+            "duel_eligibility");
     private static final List<String> RPC_RESULTS = List.of("handled", "not_here", "deferred", "overloaded", "error");
     private static final List<String> SETTLEMENT_PATHS = List.of("online", "by_lock", "login", "rescue");
     private static final List<String> SETTLEMENT_RESULTS = List.of("applied", "already_applied", "discarded_invalid", "discarded_mismatch",
             "discarded_void", "deferred_frozen", "deferred_currency", "deferred_recovering", "deferred_lock_read", "deferred_ledger",
-            "not_here");
+            "deferred_bag_full", "not_here");
     private static final List<String> ACK_TRIGGERS = List.of("apply", "persisted", "reaper", "login", "discard");
     private static final List<String> ACK_RESULTS = List.of("released", "not_ours", "deferred", "error");
     private static final List<String> UNTAGGED = List.of("game_scene_battle_ledger_evictions_total", "game_scene_battle_pending_corrupt_total",
-            "game_scene_battle_exp_ignored_total");
+            "game_scene_battle_exp_ignored_total",
+            "game_scene_battle_duel_fee_consumed_total", "game_scene_battle_terminal_query_unknown_total");
     private static final List<String> FROZEN_STATES = List.of("preparing", "fighting");
 
     private static Map<String, Map.Entry<String, List<String>>> singleTag() {
@@ -68,6 +71,8 @@ class SceneBattleMetricsTest {
         out.put("game_scene_battle_confirms_total", Map.entry("result", List.of("upgraded", "idempotent", "reextended", "mismatch", "rebuilt",
                 "frozen_extended", "offline_extended", "offline_miss", "ledger_hit", "invalid", "error")));
         out.put("game_scene_battle_freeze_expired_total", Map.entry("phase", List.of("preparing", "fighting")));
+        out.put("game_scene_battle_freeze_events_total", Map.entry("event", List.of("held_complete", "held_pending", "held_unknown",
+                "cap_reached", "query_lost", "item_hold_overdue", "duel_fee_overdue")));
         out.put("game_scene_battle_rescues_total", Map.entry("result", List.of("applied", "already_applied", "deferred", "miss", "error",
                 "gave_up")));
         out.put("game_scene_battle_reconnect_hints_total", Map.entry("trigger", List.of("confirm", "late_confirm", "login", "carried")));
@@ -170,10 +175,10 @@ class SceneBattleMetricsTest {
             values.add(label.group(2));
         }
 
-        assertThat(keys).containsExactlyInAnyOrder("result", "reason", "phase", "trigger", "state", "method", "path", "kind");
+        assertThat(keys).containsExactlyInAnyOrder("result", "reason", "phase", "trigger", "state", "method", "path", "kind", "event");
         assertThat(values).as("取值是枚举名的小写（没有数字 = 没有玩家号 / 战斗号 / 会话 / 节点号）").allMatch(v -> v.matches("[a-z_]+"));
         assertThat(scrape()).as("时间序列总数是常数，不随玩家 / 战斗数增长").hasSize(specSeries(true).size());
-        assertThat(specSeries(true)).hasSize(11 + 9 + 11 + 2 + 6 + 4 + 3 + 7 + 21 + 20 + 44 + 20 + 3 + 2);
+        assertThat(specSeries(true)).hasSize(11 + 9 + 11 + 2 + 7 + 6 + 4 + 3 + 7 + 21 + 30 + 44 + 20 + 5 + 2);
     }
 
     /** 每个枚举取值各发射一次：每条计数器恰好是 1（没有两个取值落到同一条、没有哪条没有发射入口），之后序列集合不变。 */
@@ -195,6 +200,9 @@ class SceneBattleMetricsTest {
         }
         for (Phase v : Phase.values()) {
             metrics.freezeExpired(v);
+        }
+        for (FreezeEvent v : FreezeEvent.values()) {
+            metrics.freezeEvent(v);
         }
         for (Rescue v : Rescue.values()) {
             metrics.rescue(v);
@@ -226,6 +234,8 @@ class SceneBattleMetricsTest {
         metrics.ledgerEvicted();
         metrics.pendingCorrupt();
         metrics.expIgnored();
+        metrics.duelFeeConsumed();
+        metrics.terminalQueryUnknown();
 
         Map<String, Double> samples = scrape();
 

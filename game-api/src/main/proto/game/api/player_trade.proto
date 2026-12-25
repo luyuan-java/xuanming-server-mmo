@@ -4,7 +4,8 @@ package game.api;
 option java_package = "com.game.api.proto";
 option java_multiple_files = true;
 message PlayerTradeCommand {
-  enum Operation { UNSPECIFIED = 0; PROFILE = 1; BEGIN = 2; CONFIRM = 3; CANCEL = 4; TRANSFER = 5; }
+  // ROLE_SLOT 只看 buyer_account，应答 state 填 FULL / FREE；只供付款前和交付前先挡一下，算数的判定在 TRANSFER。
+  enum Operation { UNSPECIFIED = 0; PROFILE = 1; BEGIN = 2; CONFIRM = 3; CANCEL = 4; TRANSFER = 5; ROLE_SLOT = 6; }
   Operation operation = 1;
   uint64 listing_id = 2;
   uint64 tx_id = 3;

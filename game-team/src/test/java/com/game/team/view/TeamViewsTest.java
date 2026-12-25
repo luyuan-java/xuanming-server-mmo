@@ -2,6 +2,7 @@ package com.game.team.view;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.game.common.zone.MergedZoneResolver;
 import com.game.proto.team.TeamApplicationView;
 import com.game.proto.team.TeamChangeReason;
 import com.game.proto.team.TeamIncomingInviteView;
@@ -33,6 +34,7 @@ class TeamViewsTest {
     private static final long C = 5;                  // 有符号比较时 C > A，无符号时 C < A
     private static final long D = Long.MIN_VALUE + 9;
     private static final long E = Long.MIN_VALUE + 10;
+    private static final MergedZoneResolver NO_MERGES = MergedZoneResolver.of(Map.of());
 
     private static TeamRecord record() {
         return TeamRecord.newBuilder()
@@ -64,12 +66,12 @@ class TeamViewsTest {
     void 空视图只有容量_epoch与服务器时间() {
         TeamView v = TeamViews.emptyTeamView(-3L, NOW);
         assertThat(v).isEqualTo(TeamView.newBuilder().setCapacity(5).setMembershipEpoch(-3L).setServerTimeMs(NOW).build());
-        assertThat(TeamViews.teamViewFor(A, null, 9, 4, NOW, Map.of())).isEqualTo(TeamViews.emptyTeamView(4, NOW));
+        assertThat(TeamViews.teamViewFor(A, null, 9, 4, NOW, Map.of(), NO_MERGES)).isEqualTo(TeamViews.emptyTeamView(4, NOW));
     }
 
     @Test
     void 队长视图_成员按join_seq_申请与邀请只给队长且按时间再按id无符号排序() {
-        TeamView v = TeamViews.teamViewFor(A, record(), 12, 34, NOW, display());
+        TeamView v = TeamViews.teamViewFor(A, record(), 12, 34, NOW, display(), NO_MERGES);
         assertThat(v.getTeamId()).isEqualTo(TID);
         assertThat(v.getLeaderId()).isEqualTo(A);
         assertThat(v.getCapacity()).isEqualTo(5);
@@ -113,7 +115,7 @@ class TeamViewsTest {
         dc.put(B, new MemberDisplay(false, true, 20, 3, "乙", "", 2));
         dc.put(C, new MemberDisplay(true, true, 5, 1, "丙", "", 1));
 
-        TeamView v = TeamViews.teamViewFor(A, record(), 12, 34, NOW, dc);
+        TeamView v = TeamViews.teamViewFor(A, record(), 12, 34, NOW, dc, NO_MERGES);
 
         assertThat(v.getMembersList()).extracting(TeamMemberView::getPlayerId).containsExactly(A, B);
         assertThat(v.getMembersList()).extracting(TeamMemberView::getInBattle).containsExactly(false, true);
@@ -122,35 +124,35 @@ class TeamViewsTest {
         assertThat(v.getApplicationsList()).extracting(x -> x.getPlayer().getInBattle()).as("D 不在展示缓存里").containsExactly(true, false);
         assertThat(v.getPendingInvitesList()).extracting(x -> x.getInvitee().getPlayerId()).containsExactly(C, E);
         assertThat(v.getPendingInvitesList()).extracting(x -> x.getInvitee().getInBattle()).containsExactly(true, false);
-        assertThat(TeamViews.incomingInviteView(record(), C, NOW, dc).getInviter().getInBattle()).as("邀请人 B").isTrue();
+        assertThat(TeamViews.incomingInviteView(record(), C, NOW, dc, NO_MERGES).getInviter().getInBattle()).as("邀请人 B").isTrue();
         assertThat(TeamViews.memberView(B, 3, 2, A, null).getInBattle()).as("没有展示缓存").isFalse();
     }
 
     @Test
     void 非队长看不到申请与邀请_只看到计数() {
-        TeamView v = TeamViews.teamViewFor(B, record(), 12, 35, NOW, display());
+        TeamView v = TeamViews.teamViewFor(B, record(), 12, 35, NOW, display(), NO_MERGES);
         assertThat(v.getApplicationsList()).isEmpty();
         assertThat(v.getPendingInvitesList()).isEmpty();
         assertThat(v.getApplicationCount()).isEqualTo(2);
         assertThat(v.getMembershipEpoch()).isEqualTo(35);
         // viewer = 0 也不给
-        assertThat(TeamViews.teamViewFor(0, record().toBuilder().setLeaderId(0).build(), 1, 1, NOW, Map.of())
+        assertThat(TeamViews.teamViewFor(0, record().toBuilder().setLeaderId(0).build(), 1, 1, NOW, Map.of(), NO_MERGES)
                 .getApplicationsList()).isEmpty();
     }
 
     @Test
     void 开战锁有效时为STARTING_过期或now等于截止为IDLE() {
         TeamRecord locked = record().toBuilder().setMatchLockToken("t").setMatchLockExpireAtMs(NOW + 1).build();
-        assertThat(TeamViews.teamViewFor(A, locked, 1, 1, NOW, Map.of()).getMatchState())
+        assertThat(TeamViews.teamViewFor(A, locked, 1, 1, NOW, Map.of(), NO_MERGES).getMatchState())
                 .isEqualTo(TeamMatchState.TEAM_MATCH_STATE_STARTING);
         TeamRecord expired = locked.toBuilder().setMatchLockExpireAtMs(NOW).build();
-        assertThat(TeamViews.teamViewFor(A, expired, 1, 1, NOW, Map.of()).getMatchState())
+        assertThat(TeamViews.teamViewFor(A, expired, 1, 1, NOW, Map.of(), NO_MERGES).getMatchState())
                 .isEqualTo(TeamMatchState.TEAM_MATCH_STATE_IDLE);
     }
 
     @Test
     void 收到的邀请_邀请人已离队时zone与join_seq为0_没有未过期邀请时为null() {
-        TeamIncomingInviteView in = TeamViews.incomingInviteView(record(), C, NOW, display());
+        TeamIncomingInviteView in = TeamViews.incomingInviteView(record(), C, NOW, display(), NO_MERGES);
         assertThat(in.getTeamId()).isEqualTo(TID);
         assertThat(in.getLeaderId()).isEqualTo(A);
         assertThat(in.getMemberCount()).isEqualTo(2);
@@ -161,15 +163,28 @@ class TeamViewsTest {
         assertThat(in.getInviter().getName()).isEqualTo("乙");
 
         TeamRecord inviterLeft = record().toBuilder().removeMembers(0).build(); // B 离队
-        TeamIncomingInviteView orphan = TeamViews.incomingInviteView(inviterLeft, C, NOW, Map.of());
+        TeamIncomingInviteView orphan = TeamViews.incomingInviteView(inviterLeft, C, NOW, Map.of(), NO_MERGES);
         assertThat(orphan.getInviter().getPlayerId()).isEqualTo(B);
         assertThat(orphan.getInviter().getZoneId()).isZero();
         assertThat(orphan.getInviter().getJoinSeq()).isZero();
         assertThat(orphan.getMemberCount()).isEqualTo(1);
 
-        assertThat(TeamViews.incomingInviteView(record(), D, NOW, Map.of())).isNull();
-        assertThat(TeamViews.incomingInviteView(record(), C, NOW + 50, Map.of())).as("expire == now 已过期").isNull();
-        assertThat(TeamViews.incomingInviteView(null, C, NOW, Map.of())).isNull();
+        assertThat(TeamViews.incomingInviteView(record(), D, NOW, Map.of(), NO_MERGES)).isNull();
+        assertThat(TeamViews.incomingInviteView(record(), C, NOW + 50, Map.of(), NO_MERGES)).as("expire == now 已过期").isNull();
+        assertThat(TeamViews.incomingInviteView(null, C, NOW, Map.of(), NO_MERGES)).isNull();
+    }
+
+    @Test
+    void 合过服的区给客户端看最终区_记录里的原始区不变() {
+        MergedZoneResolver merged = MergedZoneResolver.of(Map.of(3, 9, 5, 9, 7, 9));
+        TeamView v = TeamViews.teamViewFor(A, record(), 12, 34, NOW, display(), merged);
+        assertThat(v.getZoneId()).isEqualTo(9);
+        assertThat(v.getMembersList()).extracting(TeamMemberView::getZoneId).containsExactly(9, 9);
+        assertThat(v.getApplicationsList()).extracting(a -> a.getPlayer().getZoneId()).as("C 的 5 区合走了，D 的 4 区没有").containsExactly(9, 4);
+        assertThat(v.getPendingInvitesList()).extracting(i -> i.getInvitee().getZoneId()).as("C 的 7 区合走了，E 的 6 区没有").containsExactly(9, 6);
+        TeamIncomingInviteView in = TeamViews.incomingInviteView(record(), C, NOW, display(), merged);
+        assertThat(in.getZoneId()).isEqualTo(9);
+        assertThat(in.getInviter().getZoneId()).isEqualTo(9);
     }
 
     @Test
@@ -182,15 +197,15 @@ class TeamViewsTest {
     @Test
     void 快照视图_只在无队或索引指向这次读到的存在记录时可同源构建() {
         Snapshot none = new Snapshot(A, 0, 99, 0, 0, null, -2, NOW);
-        assertThat(TeamViews.viewFromSnapshot(none, Map.of())).contains(TeamViews.emptyTeamView(99, NOW));
+        assertThat(TeamViews.viewFromSnapshot(none, Map.of(), NO_MERGES)).contains(TeamViews.emptyTeamView(99, NOW));
         Snapshot mine = new Snapshot(A, TID, 7, TID, 3, record(), 100, NOW);
-        TeamView v = TeamViews.viewFromSnapshot(mine, display()).orElseThrow();
+        TeamView v = TeamViews.viewFromSnapshot(mine, display(), NO_MERGES).orElseThrow();
         assertThat(v.getVersion()).isEqualTo(3);
         assertThat(v.getMembershipEpoch()).isEqualTo(7);
         assertThat(v.getApplicationsCount()).isEqualTo(2);
         Snapshot foreign = new Snapshot(A, TID + 1, 7, TID, 3, record(), 100, NOW);
         assertThat(TeamViews.snapshotViewable(foreign)).isFalse();
-        assertThat(TeamViews.viewFromSnapshot(foreign, Map.of())).isEmpty();
+        assertThat(TeamViews.viewFromSnapshot(foreign, Map.of(), NO_MERGES)).isEmpty();
         Snapshot missing = new Snapshot(A, TID, 7, TID, 0, null, -2, NOW);
         assertThat(TeamViews.snapshotViewable(missing)).isFalse();
         assertThat(TeamViews.snapshotViewable(null)).isFalse();
@@ -206,9 +221,9 @@ class TeamViewsTest {
         idx.put(C, new IndexEntry(0, 12));
         idx.put(D, new IndexEntry(TID + 5, 13));
         CommitResult c = new CommitResult(TID, 8, d, idx, NOW);
-        assertThat(TeamViews.viewFromCommit(c, B, Map.of()).orElseThrow().getMembershipEpoch()).isEqualTo(11);
-        assertThat(TeamViews.viewFromCommit(c, B, Map.of()).orElseThrow().getVersion()).isEqualTo(8);
-        assertThat(TeamViews.viewFromCommit(c, C, Map.of())).contains(TeamViews.emptyTeamView(12, NOW));
+        assertThat(TeamViews.viewFromCommit(c, B, Map.of(), NO_MERGES).orElseThrow().getMembershipEpoch()).isEqualTo(11);
+        assertThat(TeamViews.viewFromCommit(c, B, Map.of(), NO_MERGES).orElseThrow().getVersion()).isEqualTo(8);
+        assertThat(TeamViews.viewFromCommit(c, C, Map.of(), NO_MERGES)).contains(TeamViews.emptyTeamView(12, NOW));
         assertThat(TeamViews.commitViewable(c, D)).isFalse();
         assertThat(TeamViews.commitViewable(c, E)).as("不在 J/K/L").isFalse();
         CommitResult disbanded = new CommitResult(TID, 9, new Decision(0, 0, true, null, List.of(), List.of(), List.of(A),
@@ -221,8 +236,8 @@ class TeamViewsTest {
     void 成员读视图_只给索引tid等于本队的成员() {
         Map<Long, IndexEntry> idx = Map.of(A, new IndexEntry(TID, 21), B, new IndexEntry(0, 0));
         MembersSnapshot m = new MembersSnapshot(TID, 4, record(), NOW, idx);
-        assertThat(TeamViews.viewFromMembers(m, A, Map.of()).orElseThrow().getMembershipEpoch()).isEqualTo(21);
-        assertThat(TeamViews.viewFromMembers(m, B, Map.of())).isEmpty();
-        assertThat(TeamViews.viewFromMembers(new MembersSnapshot(TID, 0, null, NOW, Map.of()), A, Map.of())).isEmpty();
+        assertThat(TeamViews.viewFromMembers(m, A, Map.of(), NO_MERGES).orElseThrow().getMembershipEpoch()).isEqualTo(21);
+        assertThat(TeamViews.viewFromMembers(m, B, Map.of(), NO_MERGES)).isEmpty();
+        assertThat(TeamViews.viewFromMembers(new MembersSnapshot(TID, 0, null, NOW, Map.of()), A, Map.of(), NO_MERGES)).isEmpty();
     }
 }

@@ -8,10 +8,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
 /**
- * 按落点记录直拨 battle 节点，并把结局分类（match-spec §4.3 第 4–6 行；spectate-spec §4.8）。179 补签与 6.5 的观众 RPC 共用这一条规则，
- * 所以从补签里抽成接口：
+ * 按落点直拨 battle 节点，并把结局分类（match-spec §4.3 第 4–6 行；spectate-spec §4.8）。观众 RPC（加 / 移除 / 查观众、中继推流）都走它：
  * <ol>
- *   <li>按<b>记录里的</b>地址（{@code rpc_host} / {@code rpc_port}）取直连客户端发起调用——不按目录找：
+ *   <li>按<b>成局时记下的</b>地址（{@code rpc_host} / {@code rpc_port}）取直连客户端发起调用——不按目录找：
  *       battle 丢了租约仍活着时不在目录里，但直拨能到；节点重启后占了同一个地址时，调用落到新进程，由新进程回「房间不存在」。
  *       记录里的实例号（{@code battle_instance_id}）只用于下面与目录比对，不参与取客户端（battle 的请求不带实例号）。</li>
  *   <li>调通了 → {@link Dial.Replied}，应答原样交给调用方（battle 的裁决由调用方透传 / 解读）。</li>
@@ -23,14 +22,8 @@ import java.util.function.Function;
  *       <b>超时永远不判死</b>——丢了租约的 battle 恰好是「可能很慢」的进程，而「这局没了」会让客户端永久放弃本局。分不清就归到不判死的那一边。</li>
  * </ol>
  *
- * <p><b>契约</b>：阻塞，至多约 {@code timeout}（外加请求没送达之后的一次目录读；探测算在 {@code timeout} 之内）；在工作线程 / 虚拟线程上调。<b>永不抛异常</b>（{@code call} 抛出的异常按
- * {@link Kind#OTHER} 处理）。不重试。线程安全。
- *
- * <p><b>两个重载的分工</b>：不带硬截止的 {@link #dial(BattlePlacement, Duration, Function)} 给 179 补签用——它的最坏耗时是
- * 「{@code timeout} + 约 250 ms 的本地余量 + 一次至多 1 s 的目录读」，对 179 可以接受。带硬截止的
- * {@link #dial(BattlePlacement, Duration, Deadline, Function)} 给 6.5 的观众 RPC 用（163 的每一跳、开局清退的每人 3 s）：
- * 那两处的时限出现在不等式里（163 必须先于 gate 的 5 s 给出 in-band 应答；清退每人不得超过 matched TTL 公式里的 3 s），
- * 不能再被本地余量与目录读撑过去。
+ * <p><b>契约</b>：阻塞，返回时刻不晚于 {@code hardStop}（加毫秒级的调度抖动）；在工作线程 / 虚拟线程上调。<b>永不抛异常</b>（{@code call}
+ * 抛出的异常按 {@link Kind#OTHER} 处理）。不重试。线程安全。
  */
 public interface PlacementDialer {
 
@@ -54,30 +47,21 @@ public interface PlacementDialer {
         record Replied<R>(R reply) implements Dial<R> {
         }
 
-        /** 这一局确实没了：直拨的请求没有送达、目录里同号节点已换实例、原地址明确连不上。179 据此回 1005；观众 RPC 视同「房间不存在」。 */
+        /** 这一局确实没了：直拨的请求没有送达、目录里同号节点已换实例、原地址明确连不上。观众 RPC 视同「房间不存在」。 */
         record RoomGone<R>() implements Dial<R> {
         }
 
-        /** 没调通，也不能证明房间没了：179 回 1003「战斗服务暂不可用」，客户端退避后再试。{@code detail} 只进日志。 */
+        /** 没调通，也不能证明房间没了。{@code detail} 只进日志。 */
         record Unavailable<R>(Kind kind, String detail) implements Dial<R> {
         }
     }
 
     /**
-     * 直拨落点记录指向的 battle 节点并发起一次调用（<b>不带硬截止</b>：179 补签用，行为自 6.4 起不变）。
-     *
-     * @param placement 落点记录（地址与实例取自它）
-     * @param timeout   这一次调用的上限（179 用 {@code MatchBudgets.ISSUE_TICKET_TIMEOUT_MS}；调用方可以按剩余预算收短）
-     * @param call      在直连客户端上发起调用（例：{@code node -> node.issueBattleTicket(request)}）
-     */
-    <R> Dial<R> dial(BattlePlacement placement, Duration timeout, Function<BattleNodeService, CompletableFuture<R>> call);
-
-    /**
-     * 同上，但<b>整次直拨不越过 {@code hardStop}</b>（lead 裁决 3；spectate-spec §4.8）——交给出站口的超时、本地等待、请求没送达之后的
-     * 目录读、判死前的探测，都夹在它之内。判定规则与不带截止的重载完全相同，只多这几条：
+     * 直拨落点指向的 battle 节点并发起一次调用，<b>整次直拨不越过 {@code hardStop}</b>——交给出站口的超时、本地等待、请求没送达之后的
+     * 目录读、判死前的探测，都夹在它之内：
      * <ul>
      *   <li>进来时 {@code hardStop} 已过：<b>不发调用</b>，直接 {@link Dial.Unavailable}({@link Kind#NOT_DELIVERED})（请求确定没有发出）。</li>
-     *   <li>交给出站口的超时是 {@code min(timeout, hardStop 的剩余)}；本地至多等到 {@code hardStop}（不再另加本地余量越过它）。
+     *   <li>交给出站口的超时是 {@code min(timeout, hardStop 的剩余)}；本地至多等到 {@code hardStop}。
      *       等到 {@code hardStop} 还没有结果 → {@link Dial.Unavailable}({@link Kind#TIMEOUT})：请求可能已经送达并生效。</li>
      *   <li>请求确定没有送达、但 {@code hardStop} 已到（来不及读目录），或目录读 / 探测被 {@code hardStop} 截断而没有结论
      *       → {@link Dial.Unavailable}({@link Kind#NOT_DELIVERED})。</li>
@@ -89,8 +73,8 @@ public interface PlacementDialer {
      * 销毁不等 I/O，按读 Dubbo 3.3.6 的实现是毫秒级，与上面的抖动同量级（已知遗留：没有实测，也没有把销毁挪到锁外）。
      * 到点不判死不受它影响（判死仍要三条证据）。
      *
-     * @param placement 落点记录（地址与实例取自它）
-     * @param timeout   这一次调用的上限（{@code MatchBudgets.ADD_OBSERVER_TIMEOUT_MS} / {@code REMOVE_OBSERVER_TIMEOUT_MS}）；≤ 0 时不发包、按超时收场（同不带截止的重载）
+     * @param placement 落点（地址与实例取自它）
+     * @param timeout   这一次调用的上限（{@code MatchBudgets.ADD_OBSERVER_TIMEOUT_MS} / {@code REMOVE_OBSERVER_TIMEOUT_MS}）；≤ 0 时不发包、按超时收场
      * @param hardStop  整次直拨的硬截止（非 null）：163 传「请求截止 − 预留」，开局清退传每人的 3 s 截止
      * @param call      在直连客户端上发起调用（例：{@code node -> node.addObserver(request)}）
      */

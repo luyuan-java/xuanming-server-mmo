@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.EnumMap;
 import java.util.Locale;
@@ -21,8 +22,13 @@ public final class DataMetrics {
     static final String CONSUMER_UP = "game.data.kafka.consumer.up";
     static final String RECORDS = "game.data.kafka.records";
     static final String CONSUMER_LAG = "game.data.kafka.consumer.lag";
+    static final String CONSUMER_HELD_PARTITIONS = "game.data.kafka.consumer.held.partitions";
+    static final String DEAD_LETTER_ERRORS = "game.data.kafka.dead.letter.errors";
     static final String DB_INSERT = "game.data.db.insert";
     static final String RETENTION_DELETED = "game.data.retention.deleted";
+    static final String RETENTION_FAILURES = "game.data.retention.failures";
+    static final String RETENTION_KEEP = "game.data.retention.keep.seconds";
+    static final String RETENTION_PURGED_UNTIL = "game.data.retention.purged.until.unixtime";
     static final String ADMIN_REQUESTS = "game.data.admin.requests";
     static final String SNAPSHOT_ADMIN = "game.data.snapshot.admin";
 
@@ -32,19 +38,29 @@ public final class DataMetrics {
         INSERTED,
         /** 已存在（重放），什么都没改。 */
         DUPLICATE,
-        /** 载荷解不出来：跳过（位点照常提交）。 */
+        /** 载荷解不出来：写死信后跳过。 */
         DECODE_ERROR,
-        /** 字段非法（号为 0、种类未指定）：跳过。 */
+        /** 字段非法（号为 0、种类未指定）：写死信后跳过。 */
         INVALID,
-        /** 数据库拒绝这一行（数据错误）：写毒丸日志后跳过。 */
+        /** 数据库拒绝这一行（数据错误）：写死信与毒丸日志后跳过。 */
         REJECTED
     }
+
+    /** 落库耗时的直方图桶（同 Go {@code kafka_consumer_flush_seconds}）：告警按 p99 > 2 秒判库慢，2 秒两侧都要有桶。 */
+    private static final Duration[] INSERT_BUCKETS = {
+            Duration.ofMillis(5), Duration.ofMillis(10), Duration.ofMillis(25), Duration.ofMillis(50),
+            Duration.ofMillis(100), Duration.ofMillis(250), Duration.ofMillis(500), Duration.ofSeconds(1),
+            Duration.ofMillis(2500), Duration.ofSeconds(5), Duration.ofSeconds(10), Duration.ofSeconds(30)};
 
     private final MeterRegistry registry;
     private final Map<String, Map<Outcome, Counter>> records = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> up = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> lag = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> held = new ConcurrentHashMap<>();
     private final Map<String, Counter> dbErrors = new ConcurrentHashMap<>();
+    private final Map<String, Counter> deadLetterErrors = new ConcurrentHashMap<>();
+    private final Map<String, Counter> retentionFailures = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> retentionPurgedUntil = new ConcurrentHashMap<>();
 
     public DataMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -71,8 +87,17 @@ public final class DataMetrics {
                 .description("分配到的分区上还没落库的记录数之和（每次拉取后更新；落库重试暂停期间每轮退避后也刷新）")
                 .tag("consumer", consumer)
                 .register(registry);
+        AtomicInteger heldValue = held.computeIfAbsent(consumer, c -> new AtomicInteger());
+        Gauge.builder(CONSUMER_HELD_PARTITIONS, heldValue, AtomicInteger::get)
+                .description("Partitions this instance stopped pulling because the committed offset is outside the log")
+                .tag("consumer", consumer)
+                .register(registry);
         dbErrors.put(consumer, Counter.builder(DB_INSERT + ".errors")
                 .description("落库失败的尝试（可恢复故障会退避重试，不提交位点）")
+                .tag("consumer", consumer)
+                .register(registry));
+        deadLetterErrors.put(consumer, Counter.builder(DEAD_LETTER_ERRORS)
+                .description("Failed attempts to write a dead letter; the consumer keeps the offset uncommitted and retries")
                 .tag("consumer", consumer)
                 .register(registry));
     }
@@ -91,18 +116,59 @@ public final class DataMetrics {
         lag.get(consumer).set(value);
     }
 
+    public void heldPartitions(String consumer, int count) {
+        held.get(consumer).set(count);
+    }
+
     public void dbError(String consumer) {
         dbErrors.get(consumer).increment();
     }
 
+    public void deadLetterError(String consumer) {
+        deadLetterErrors.get(consumer).increment();
+    }
+
     public void insertTime(String consumer, long nanos) {
         Timer.builder(DB_INSERT).description("一次拉取的记录在一个事务里落库的耗时").tag("consumer", consumer)
+                .serviceLevelObjectives(INSERT_BUCKETS)
                 .register(registry).record(nanos, TimeUnit.NANOSECONDS);
+    }
+
+    /** 登记一张要清理的表（启动清理循环前调用一次）：失败计数先报 0，第一次失败才看得出增量。 */
+    public void registerRetention(String table, Duration keep) {
+        retentionFailures.put(table, Counter.builder(RETENTION_FAILURES)
+                .description("Purge buckets that failed (lock or delete error); expired rows stay until the next round")
+                .tag("table", table)
+                .register(registry));
+        Gauge.builder(RETENTION_KEEP, () -> keep.toSeconds())
+                .description("Configured retention of the table")
+                .tag("table", table)
+                .register(registry);
     }
 
     public void retentionDeleted(String table, long rows) {
         Counter.builder(RETENTION_DELETED).description("保留期清理删掉的行").tag("table", table).register(registry)
                 .increment(rows);
+    }
+
+    public void retentionFailed(String table, int shards) {
+        retentionFailures.get(table).increment(shards);
+    }
+
+    /**
+     * 一轮清理之后这张表清到了哪一刻。报时刻不报年龄（同 Go {@code audit_retention_oldest_unixtime}）：清理循环停了或一直读不到时，
+     * 告警用 {@code time()} 减出来的年龄照样变大；报年龄的话会定在最后一次的值上，永远不响。
+     */
+    public void retentionPurgedUntil(String table, long unixMillis) {
+        long seconds = Math.floorDiv(unixMillis, 1000L);
+        retentionPurgedUntil.computeIfAbsent(table, t -> {
+            AtomicLong value = new AtomicLong(seconds);
+            Gauge.builder(RETENTION_PURGED_UNTIL, value, AtomicLong::get)
+                    .description("No expired row older than this moment is left after the last purge round (unix seconds)")
+                    .tag("table", t)
+                    .register(registry);
+            return value;
+        }).set(seconds);
     }
 
     public void adminRequest(String op, String result) {
@@ -207,7 +273,7 @@ public final class DataMetrics {
         }
     }
 
-    /** 资产分歧检查：source = guild / ledger / recall；result 见 data-ops-spec §8.2。 */
+    /** 资产分歧检查：source = guild / ledger / payment / recall；result 见 data-ops-spec §8.2。 */
     public void divergenceCheck(String source, String result) {
         Counter.builder(DIVERGENCE_CHECK).description("回档的资产分歧检查").tag("source", source).tag("result", result)
                 .register(registry).increment();

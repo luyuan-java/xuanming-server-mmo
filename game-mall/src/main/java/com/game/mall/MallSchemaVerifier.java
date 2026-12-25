@@ -23,12 +23,15 @@ final class MallSchemaVerifier {
             Map.entry("commerce_schema_version", "version,storage_contract"),
             Map.entry("commerce_buyer_guard", "buyer_id"),
             Map.entry("pms_sku_stock", "id,product_id,sku_code,price_minor,currency,stock,lock_stock,published,catalog_revision"),
-            Map.entry("commerce_admin_command", "actor,request_id,command_type,request_digest,result_json,created_ms"),
-            Map.entry("oms_order", "id,order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,payment_time_ms"),
+            Map.entry("commerce_admin_command", "actor,request_id,command_type,request_digest,result_json,created_ms,proposer,approver"),
+            Map.entry("oms_order", "order_sn,buyer_id,request_id,sku_id,quantity,pay_amount,currency,status,create_time_ms,payment_deadline_ms,payment_time_ms,work_shard"),
             Map.entry("oms_order_item", "order_sn,product_id,product_sku_id,product_sku_code,product_quantity,product_price_minor"),
             Map.entry("commerce_official_owner", "order_sn,buyer_account,buyer_owner_revision"),
             Map.entry("commerce_payment_receipt", "channel,transaction_id,order_sn,amount_minor,currency,revision,fact"),
             Map.entry("commerce_abnormal_payment", "channel,transaction_id,order_sn,reason,created_ms"),
+            Map.entry("commerce_sku_grant", "sku_id,item_config_id,count_per_unit,currency_type,currency_amount,title"),
+            Map.entry("commerce_order_grant", "order_sn,item_config_id,count_per_unit,currency_type,currency_amount,title"),
+            Map.entry("commerce_delivery_receipt", "order_sn,trade_order_id,state,proof"),
             Map.entry("commerce_delivery_intent", "order_sn,buyer_id,sku_id,quantity,status,created_ms"),
             Map.entry("commerce_refund_intent", "channel,transaction_id,order_sn,source,status,close_reason"),
             Map.entry("commerce_refund_receipt", "channel,payment_transaction_id,transaction_id,order_sn,amount_minor,currency"),
@@ -36,7 +39,7 @@ final class MallSchemaVerifier {
             Map.entry("commerce_reversal_receipt", "order_sn,revision,trade_order_id,state,proof"),
             Map.entry("commerce_mock_transaction", "kind,order_sn,request_id,transaction_id,payment_transaction_id,amount_minor,currency,created_ms,applied"),
             Map.entry("commerce_consignment", "listing_id,seller_player_id,seller_account,market_zone,asset_kind,asset_currency_type,escrow_reference,escrow_proof,request_digest,title,price_fen,fee_bps,cooling_ms,notice_end_ms,sale_end_ms,state,current_order_sn,designated_buyer_account,created_ms"),
-            Map.entry("commerce_consignment_order", "order_sn,listing_id,buyer_account,buyer_owner_revision,request_id,seller_account,escrow_reference,escrow_proof,fee_bps,cooling_ms"),
+            Map.entry("commerce_consignment_order", "order_sn,listing_id,buyer_account,buyer_owner_revision,request_id,seller_account,escrow_reference,escrow_proof,fee_bps,cooling_ms,created_ms"),
             Map.entry("commerce_consignment_return", "listing_id,return_proof"),
             Map.entry("commerce_seller_guard", "account"),
             Map.entry("commerce_seller_income", "order_sn,account,gross_fen,fee_fen,net_fen,reserved_fen,paid_fen,forfeited_fen,dispute_frozen_fen,dispute_case_id,available_ms"),
@@ -44,7 +47,13 @@ final class MallSchemaVerifier {
             Map.entry("commerce_withdrawal_allocation", "withdrawal_id,order_sn,amount_fen"),
             Map.entry("commerce_withdrawal_receipt", "withdrawal_id,channel,transaction_id,amount_fen,successful"),
             Map.entry("commerce_mock_payout", "withdrawal_id,request_id,transaction_id,amount_fen,successful,created_ms,applied"),
-            Map.entry("commerce_request_nonce", "caller_role,nonce,expires_ms"));
+            Map.entry("commerce_request_nonce", "caller_role,nonce,work_shard,expires_ms"));
+    /**
+     * 存储印记，与 V1__official_sku.sql 末行一致。v4：托管引用 VARCHAR(32)、寄售定向买家、卖家收入逐单争议冻结。
+     * v6：发放物加货币两列（充值包）、管理命令行加发起人 / 批准人、扣回待办的状态加 REFUND_PENDING、未付款订单加过期清理索引。
+     * v7：订单以订单号为主键（去掉自增 id），到期扫描的索引由片号列打头，交付与扣回待办按订单号翻页。
+     */
+    static final String STORAGE_CONTRACT = "mall-game-official-sku-v7-scattered-writes";
     private final DataSource source;
     private final MallProperties properties;
 
@@ -55,7 +64,6 @@ final class MallSchemaVerifier {
 
     public void verify() throws SQLException {
         try (Connection connection = source.getConnection()) {
-            for(String table:List.of("commerce_sku_grant","commerce_order_grant","commerce_delivery_receipt","commerce_refund_intent","commerce_refund_receipt"))try(var s=connection.createStatement();var rows=s.executeQuery("SELECT * FROM "+table+" WHERE 1=0")){rows.getMetaData();}
             // 会话、存储版本与结构必须在同一条实际持有的连接上核验。
             JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
             jdbc.setQueryTimeout(5);
@@ -89,7 +97,7 @@ final class MallSchemaVerifier {
             List<Version> versions = jdbc.query("SELECT version,storage_contract FROM commerce_schema_version",
                     (row, index) -> new Version(row.getInt(1), row.getString(2)));
             if (versions.size() != 1 || versions.getFirst().number() != 1
-                    || !versions.getFirst().contract().equals("mall-game-official-sku-v4-dispute-and-tiered-notice")) {
+                    || !STORAGE_CONTRACT.equals(versions.getFirst().contract())) {
                 throw new IllegalStateException("商城存储版本不兼容，必须执行显式版本迁移");
             }
             for (var table : COLUMNS.entrySet()) {
@@ -99,7 +107,7 @@ final class MallSchemaVerifier {
                         ResultSetMetaData metadata = rows.getMetaData();
                         for (int i = 1; i <= metadata.getColumnCount(); i++) {
                             String column = metadata.getColumnName(i).toLowerCase(Locale.ROOT);
-                            if (Set.of("actor", "account", "buyer_account", "buyer_owner_revision", "seller_account", "designated_buyer_account", "request_id", "channel", "transaction_id", "payment_transaction_id", "nonce").contains(column) && metadata.getColumnType(i) != Types.VARBINARY) {
+                            if (Set.of("actor", "proposer", "approver", "account", "buyer_account", "buyer_owner_revision", "seller_account", "designated_buyer_account", "request_id", "channel", "transaction_id", "payment_transaction_id", "nonce").contains(column) && metadata.getColumnType(i) != Types.VARBINARY) {
                                 throw new IllegalStateException("商城不透明标识必须使用VARBINARY：" + table.getKey() + "." + column);
                             }
                             if (column.equals("escrow_reference") && metadata.getPrecision(i) < 32) {
@@ -107,7 +115,12 @@ final class MallSchemaVerifier {
                             }
                             if (column.equals("buyer_owner_revision") && metadata.getPrecision(i) != 20)
                                 throw new IllegalStateException("订单归属修订必须为规范uint64的VARBINARY(20)");
-                            if (Set.of("price_minor", "pay_amount", "amount_minor", "product_price_minor", "price_fen", "gross_fen", "fee_fen", "net_fen", "reserved_fen", "paid_fen", "forfeited_fen", "dispute_frozen_fen", "amount_fen").contains(column) && metadata.getColumnType(i) != Types.BIGINT) {
+                            // 异常付款（重复付款、金额或币种不符）记成 order_sn 为 NULL 的付款回执；列若是 NOT NULL，这些钱会在运行时写不进来。
+                            if (table.getKey().equals("commerce_payment_receipt") && column.equals("order_sn")
+                                    && metadata.isNullable(i) != ResultSetMetaData.columnNullable) {
+                                throw new IllegalStateException("commerce_payment_receipt.order_sn must be nullable, abnormal payments are stored without an order");
+                            }
+                            if (Set.of("price_minor", "pay_amount", "amount_minor", "product_price_minor", "price_fen", "gross_fen", "fee_fen", "net_fen", "reserved_fen", "paid_fen", "forfeited_fen", "dispute_frozen_fen", "amount_fen", "currency_amount").contains(column) && metadata.getColumnType(i) != Types.BIGINT) {
                                 throw new IllegalStateException("商城金额必须为最小单位BIGINT：" + table.getKey() + "." + column);
                             }
                         }
@@ -130,7 +143,6 @@ final class MallSchemaVerifier {
             unique(connection, "commerce_reversal_intent", List.of("order_sn"));
             unique(connection, "commerce_reversal_receipt", List.of("order_sn", "revision"));
             unique(connection, "commerce_delivery_intent", List.of("order_sn"));
-            if(indexes(connection,"commerce_delivery_intent",false).values().stream().noneMatch(cols->cols.size()>=3&&cols.subList(0,3).equals(List.of("status","created_ms","order_sn"))))throw new IllegalStateException("商城交付待办缺可恢复扫描索引");
             unique(connection, "commerce_request_nonce", List.of("caller_role", "nonce"));
             unique(connection, "commerce_admin_command", List.of("actor", "request_id"));
             unique(connection, "commerce_mock_transaction", List.of("kind", "order_sn"));
@@ -158,9 +170,13 @@ final class MallSchemaVerifier {
             prefixIndex(connection, "commerce_mock_payout", List.of("applied", "withdrawal_id"));
             prefixIndex(connection, "commerce_mock_transaction", List.of("kind", "applied", "order_sn"));
             prefixIndex(connection, "commerce_refund_intent", List.of("status", "order_sn", "channel", "transaction_id"));
-            prefixIndex(connection, "commerce_reversal_intent", List.of("status", "updated_ms", "order_sn"));
-            prefixIndex(connection, "commerce_request_nonce", List.of("expires_ms"));
+            prefixIndex(connection, "commerce_delivery_intent", List.of("status", "order_sn"));
+            prefixIndex(connection, "commerce_reversal_intent", List.of("status", "order_sn"));
+            prefixIndex(connection, "commerce_request_nonce", List.of("work_shard", "expires_ms"));
+            prefixIndex(connection, "commerce_consignment_order", List.of("buyer_account", "created_ms", "order_sn"));
             prefixIndex(connection, "oms_order", List.of("buyer_id", "status"));
+            prefixIndex(connection, "oms_order", List.of("buyer_id", "create_time_ms", "order_sn"));
+            prefixIndex(connection, "oms_order", List.of("work_shard", "status", "payment_deadline_ms"));
         }
     }
 

@@ -16,16 +16,6 @@ public final class GainWindow {
     private boolean saturated;
     private boolean alerting;
 
-    /**
-     * 剪枝再记这一次（{@link #prune} + {@link #append}）。
-     *
-     * @param amount 获取量（正数）
-     */
-    public void record(long nowNanos, long amount, long windowNanos) {
-        prune(nowNanos, windowNanos);
-        append(nowNanos, amount);
-    }
-
     /** 剪掉窗口外的事件（早于 {@code nowNanos - windowNanos}，边界上的保留，同基线）。 */
     public void prune(long nowNanos, long windowNanos) {
         boolean pruned = false;

@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * 真 MySQL 测试的公共夹具（缺省跳过：{@code -Dgame.it.mysql=jdbc:mysql://127.0.0.1:3306}，口令取环境变量 GAME_MYSQL_PASSWORD）。
  *
- * <p>每个测试类建一个一次性库 {@code game_guild_it_<随机>}（全部表（含 4.5 资产三表）经 {@link GuildTables#sync} 建，与生产同一条路径），结束时删掉；
+ * <p>每个测试类建一个一次性库 {@code game_guild_it_<随机>}（全部表（含 4.5 资产三表）按 {@link GuildTables#registry} 建，再走一遍与生产相同的只读核对），结束时删掉；
  * 绝不碰 game。连接串与生产同口径：会话级 READ COMMITTED、{@code innodb_lock_wait_timeout=1}、{@code useAffectedRows=true}
  * （不这样开池就等于在验一个与线上不同的数据库会话，基线 guild_repo_zone_test.go:42-46 同理）。每个用例前清空全部表并按启动顺序
  * 重建哨兵行（{@link GuildStartupChecks#ensureGlobalInsertGuard}）。4.5 起是 public：asset 包的真库用例也用它（经济夹具见 {@link EconomyFixtures}）。
@@ -70,7 +70,7 @@ public final class GuildMysqlFixture implements AutoCloseable {
 
     public static GuildMysqlFixture create() throws SQLException {
         try{
-            var options=AuthoritySqlFixture.Options.fromEnvironment(BASE_URL,USER,PASSWORD,"game_guild",!Boolean.getBoolean("game.it.require-tidb"),List.of(7));
+            var options=AuthoritySqlFixture.Options.fromEnvironment(BASE_URL,USER,PASSWORD,"game_guild",!Boolean.getBoolean("game.it.require-tidb"));
             var authority=AuthoritySqlFixture.prepare(options,(connection,principal)->{
                 var tables = GuildTables.registry();
                 tables.register(com.game.guild.activity.pb.ActivityProgressRow.getDefaultInstance());
@@ -81,7 +81,7 @@ public final class GuildMysqlFixture implements AutoCloseable {
             try{ds.setUrl(authority.jdbcUrl(PARAMS));ds.setUsername(authority.normalUser());ds.setPassword(authority.normalPassword());ds.setMaxActive(96);ds.setMaxWait(10_000);ds.setDefaultTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
                 StrongTiDbConnectionPolicy.forGuild("guild-fixture",!options.allowMySql()).postProcessBeforeInitialization(ds,"guild-fixture");
                 AuthorityDataSourcePolicy.protectDruid(ds,authority.writerBoot(),!options.allowMySql());
-                GuildTables.sync(ds,java.time.Duration.ofMinutes(1));return new GuildMysqlFixture(authority.database(),ds,authority);
+                com.game.pbmysql.SchemaMigration.verify("game-guild",ds,List.of(GuildTables.registry()));return new GuildMysqlFixture(authority.database(),ds,authority);
             }catch(Exception failure){ds.close();try{authority.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
         }catch(SQLException failure){throw failure;}catch(Exception failure){throw new SQLException("隔离公会SQL夹具初始化失败",failure);}
     }

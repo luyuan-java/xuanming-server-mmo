@@ -46,8 +46,8 @@ public final class EconomyViews {
 
     /**
      * 库内状态 → 客户端视图状态（orderViewOf，economy_logic.go:460-480）：<b>显式 switch</b>，两个枚举数值恰好相同也不直接转型
-     * （库枚举将来加值时客户端枚举未必跟着加；proto 注释说「按值直接转换」，以代码为准）。PENDING → (PENDING, last_reason)；四个终态 →
-     * (对应值, reason_tip_id)；其它 → (UNSPECIFIED, 0)，调用方记 ERROR。
+     * （库枚举将来加值时客户端枚举未必跟着加；proto 注释说「按值直接转换」，以代码为准）。PENDING → (PENDING, last_reason)；终态 →
+     * (对应值, reason_tip_id)，其中自动放弃（ABANDONED）只在库里有，客户端看到的是 ABORTED；其它 → (UNSPECIFIED, 0)，调用方记 ERROR。
      */
     public static OrderView orderViewOf(GuildAssetOpStatus status, int lastReason, int reasonTipId) {
         if (status == null) {
@@ -58,19 +58,21 @@ public final class EconomyViews {
             case GUILD_ASSET_OP_STATUS_APPLIED -> new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED, reasonTipId);
             case GUILD_ASSET_OP_STATUS_REJECTED ->
                     new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_REJECTED, reasonTipId);
-            case GUILD_ASSET_OP_STATUS_ABORTED -> new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_ABORTED, reasonTipId);
+            case GUILD_ASSET_OP_STATUS_ABORTED, GUILD_ASSET_OP_STATUS_ABANDONED ->
+                    new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_ABORTED, reasonTipId);
             case GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL ->
                     new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_APPLIED_PARTIAL, reasonTipId);
             default -> new OrderView(GuildAssetOrderStatus.GUILD_ASSET_ORDER_STATUS_UNSPECIFIED, 0);
         };
     }
 
-    /** 进入「最近结果」的四种终态（isTerminalOpStatus，economy_logic.go:482-493）。 */
+    /** 进入「最近结果」的终态（isTerminalOpStatus，economy_logic.go:482-493）。 */
     public static boolean isTerminal(GuildAssetOpStatus status) {
         return status == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED
                 || status == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_REJECTED
                 || status == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABORTED
-                || status == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL;
+                || status == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_APPLIED_PARTIAL
+                || status == GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_ABANDONED;
     }
 
     /** 写 RPC 成功路径按视图状态计指标（resultOfOrder，economy_logic.go:495-511）：未知值 error。 */

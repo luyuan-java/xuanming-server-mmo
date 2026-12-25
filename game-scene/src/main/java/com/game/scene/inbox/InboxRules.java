@@ -48,12 +48,12 @@ public final class InboxRules {
     public static final long STUCK_WARN_SLACK_MS = 2 * 60_000L;
     /** 不会自愈的延后（账本损坏）每连续失败这么多次再打一次 WARN（退避封顶后至多 8 × 60 s）。 */
     public static final int STUCK_WARN_EVERY_FAILURES = 8;
-    /** 整个节点的停用（注册表自检失败、消费开关关着）按时间补打：每 5 分钟一次。 */
-    public static final long NODE_STUCK_RELOG_INTERVAL_MS = 5 * 60_000L;
+    /** 不会自己恢复的停用（注册表自检失败、消费开关关着、某名玩家的某个域被停用）按时间补打：每 5 分钟一次。 */
+    public static final long HALT_RELOG_INTERVAL_MS = 5 * 60_000L;
 
     static {
         if (STUCK_WARN_EVERY_FAILURES * BACKOFF_MAX_MS + STUCK_WARN_SLACK_MS > SCENE_LOG_ALERT_WINDOW_MS
-                || NODE_STUCK_RELOG_INTERVAL_MS + STUCK_WARN_SLACK_MS > SCENE_LOG_ALERT_WINDOW_MS) {
+                || HALT_RELOG_INTERVAL_MS + STUCK_WARN_SLACK_MS > SCENE_LOG_ALERT_WINDOW_MS) {
             throw new IllegalStateException("卡住时两条 WARN 的最长间隔必须落在 scene 日志告警窗口之内");
         }
     }

@@ -12,7 +12,7 @@ import java.util.function.BooleanSupplier;
  * 内存版令牌（测试用）：令牌按序号生成；可设为「存储故障」让每个操作都抛异常。
  * refresh 按重放宽限窗口为 0 的语义建模（严格一次性：只有家族的 head 能轮换，已轮换的旧 refresh 一律无效）；
  * 不建模宽限重放与重用吊销，那两组语义由 {@code RedisLoginTokensIntegrationTest} 覆盖。
- * access 只看自己与家族是否在（同 Redis 版，不看 head）；内存版不吊销，家族一直在。
+ * access 只看自己与家族是否在（同 Redis 版，不看 head）。
  * 截止与 Redis 版同一个位置：认出旧 refresh 之后、作废与签发之前看一次，已过就什么都不动、抛
  * {@link LoginTokens.RotationAbandoned}。
  */
@@ -72,6 +72,13 @@ public final class InMemoryLoginTokens implements LoginTokens {
         }
         refresh.remove(refreshToken);
         return Optional.of(issueFamily(data.account(), data.authType(), data.deviceId(), data.familyId()));
+    }
+
+    @Override
+    public synchronized boolean revokeFamilyOf(String refreshToken) {
+        check();
+        TokenData data = refresh.get(refreshToken);
+        return data != null && familyAccounts.remove(data.familyId()) != null;
     }
 
     @Override

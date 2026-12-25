@@ -17,7 +17,7 @@ class DataKafkaNamesGoldenTest {
     /** 只看名字：DataNode 的构造器不碰别的依赖，其余参数给 null。 */
     static DataNode node(KafkaNames names, Map<String, String> settings) {
         DataProperties props = new Binder(new MapConfigurationPropertySource(settings)).bindOrCreate("game.data", DataProperties.class);
-        return new DataNode(null, props, names, null, null, null, null, null, null);
+        return new DataNode(null, props, names, null, null, null, null, null, null, null, 1, null);
     }
 
     @Test

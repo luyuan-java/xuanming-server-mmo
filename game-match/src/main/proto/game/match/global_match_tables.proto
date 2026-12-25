@@ -2,6 +2,7 @@
 syntax = "proto3";
 package game.match.global;
 import "proto2mysql/proto2mysql_option.proto";
+import "game/match/battle_completion_tables.proto";
 option java_package = "com.game.match.global.pb";
 option java_multiple_files = true;
 option (proto2mysql.db) = true;
@@ -12,6 +13,8 @@ message GlobalProbeProfile {
   repeated bytes receipt_payloads = 3;
   string owner_account = 4;
   uint64 owner_revision = 5;
+  // 领测速计划时会话在金丝雀发布轨道上；提交回执沿用计划里的值。
+  bool canary = 6;
 }
 message GlobalProfileRow {
   option (proto2mysql.table_name) = "match_global_profile";
@@ -23,7 +26,7 @@ message GlobalProfileRow {
 message GlobalTicketRow {
   option (proto2mysql.table_name) = "match_global_ticket";
   option (proto2mysql.primary_key) = "player_id";
-  option (proto2mysql.index) = "state,mode,config_id,team_size,enqueued_ms;formation_id;state,enqueued_ms,player_id";
+  option (proto2mysql.index) = "state,mode,config_id,team_size,enqueued_ms;state,enqueued_ms,player_id;state,mode,config_id,team_size,preferred_region,enqueued_ms,player_id";
   uint64 player_id = 1;
   string ticket = 2;
   string request_id = 3;
@@ -49,7 +52,7 @@ message GlobalTicketRow {
 message GlobalQueueUnitRow {
   option (proto2mysql.table_name) = "match_global_queue_unit";
   option (proto2mysql.primary_key) = "unit_id";
-  option (proto2mysql.index) = "state,enqueued_ms,unit_id;team_id";
+  option (proto2mysql.index) = "state,enqueued_ms,unit_id;state,mode,config_id,target_size,enqueued_ms,unit_id;state,mode,config_id,target_size,preferred_region,enqueued_ms,unit_id";
   string unit_id = 1;
   uint32 state = 2; // 1排队、2已成组、3已建房、4终止；终止原件永久保留。
   uint32 mode = 3;
@@ -66,41 +69,9 @@ message GlobalQueueUnitRow {
   uint64 battle_id = 14;
   bytes profile_digest = 15;
   uint32 home_zone = 16; // 真实player.zone_id全员相同才非零，绝非当前位置副本。
-}
-message GlobalQueueUnitRegionRow {
-  option (proto2mysql.table_name) = "match_global_queue_unit_region";
-  option (proto2mysql.primary_key) = "unit_id,region";
-  option (proto2mysql.index) = "region,mode,config_id,target_size,member_count,home_zone,preferred_region,enqueued_ms,unit_id;region,mode,config_id,target_size,member_count,home_zone,enqueued_ms,unit_id;region,mode,config_id,target_size,member_count,preferred_region,enqueued_ms,unit_id;region,mode,config_id,target_size,member_count,enqueued_ms,unit_id;expires_ms";
-  string unit_id = 1;
-  uint32 region = 2;
-  uint32 mode = 3;
-  uint32 config_id = 4;
-  uint32 target_size = 5;
-  uint32 member_count = 6;
-  uint32 preferred_region = 7;
-  uint64 enqueued_ms = 8;
-  uint64 not_before_ms = 9;
-  uint64 expires_ms = 10;
-  uint32 max_rtt_ms = 11;
-  bytes profile_digest = 12;
-  uint32 home_zone = 13;
-}
-// 可从原票回执重建。所有参与授权的查询必须JOIN原票校验，不能单独信任投影。
-message GlobalTicketRegionRow {
-  option (proto2mysql.table_name) = "match_global_ticket_region";
-  option (proto2mysql.primary_key) = "player_id,physical_region";
-  option (proto2mysql.index) = "physical_region,mode,config_id,team_size,preferred_region,enqueued_ms,player_id;physical_region,mode,config_id,team_size,enqueued_ms,player_id;expires_ms";
-  uint64 player_id = 1;
-  uint32 physical_region = 2;
-  string ticket = 3;
-  uint32 mode = 4;
-  uint32 config_id = 5;
-  uint32 team_size = 6;
-  uint32 preferred_region = 7;
-  uint64 enqueued_ms = 8;
-  int64 rating_centi = 9;
-  uint32 rtt_ms = 10;
-  uint64 expires_ms = 11;
+  // 没打成就退出（state=4）的原因，取值见 GlobalQueueUnits 的 END_*；队伍侧据它推「整队退出匹配」。0 = 打过、还没退出，或名单变动随队伍提交一起撤。
+  uint32 end_reason = 17;
+  uint64 ended_by = 18; // 因谁退出：主动撤队的人、或被判出局的成员；0 = 说不上是谁（测量过期）。
 }
 message GlobalPolicyRow {
   option (proto2mysql.table_name) = "match_global_policy";
@@ -177,13 +148,14 @@ message GlobalChallengeRow {
 message GlobalMember {
   uint64 player_id = 1;
   string ticket = 2;
-  uint32 team_index = 3; // 显式阵营号（帮战攻守方 0/1；非显式模式保持 0 由 TeamAssignment 决定）。
+  uint32 team_index = 3; // 显式阵营号（帮战攻守方、论剑与技能克隆两侧、生死状双方 0/1；其余模式保持 0 由 TeamAssignment 决定）。
+  bool captain = 4; // 整队排队的发起人：这一方的战斗剧本按他的选用解析，没有就取这一方第一位。
 }
 // 独立于当前票据保留请求历史。旧请求及先撤销后迟到的 Join 永远不能复活。
 message GlobalJoinIntentRow {
   option (proto2mysql.table_name) = "match_global_join_intent";
   option (proto2mysql.primary_key) = "player_id,request_high,request_low";
-  option (proto2mysql.index) = "admission_prepared,admission_completed,cancelled,player_id,request_high,request_low";
+  option (proto2mysql.index) = "admission_prepared,admission_completed,cancelled,player_id,request_high,request_low;created_ms,player_id,request_high,request_low";
   uint64 player_id = 1;
   string request_id = 2;
   bytes ticket_record = 3;
@@ -199,11 +171,12 @@ message GlobalJoinIntentRow {
   string session_binding = 13;
   bool admission_completed = 14;
   bytes response_payload = 15;
+  uint64 created_ms = 16; // 首次落库时刻（库时间）。办完的满 30 天删（MatchRetentionPurge），0 的永不删。
 }
 message GlobalDirectIntentRow {
   option (proto2mysql.table_name) = "match_global_direct_intent";
   option (proto2mysql.primary_key) = "kind,owner_id,request_high,request_low";
-  option (proto2mysql.index) = "admission_prepared,admission_completed,battle_id,kind,owner_id,request_high,request_low";
+  option (proto2mysql.index) = "admission_prepared,admission_completed,battle_id,kind,owner_id,request_high,request_low;kind,created_ms,owner_id,request_high,request_low";
   uint32 kind = 1;
   uint64 owner_id = 2;
   uint64 request_high = 3;
@@ -217,6 +190,7 @@ message GlobalDirectIntentRow {
   bool admission_prepared = 11;
   GlobalDirectStartOriginal start_original = 12;
   bool admission_completed = 13;
+  uint64 created_ms = 14; // 首次落库时刻（库时间）。只有残局（kind 8）按它清；整队开战的随开战原件由组队服务删，其余种类归各自业务，可以是 0。
 }
 message GlobalDirectStartOriginal {
   GlobalFormationRow formation = 1;
@@ -263,6 +237,10 @@ message GlobalFormationRow {
   bytes ranked_context = 25;
   // 五行幻境周常爬塔开战标记（PVE_SOLO，透传给 PrepareBattleRequest）。
   bool is_wuxing_tower = 26;
+  // 天墉生死状：成局提交点冻结的 JianghuDuelBattleContext（含双方队长归属修订号；非生死状为空）。
+  bytes jianghu_duel_context = 27;
+  // 选中的战斗节点在金丝雀发布轨道上：按选点那一刻的登记记下，之后不变。稳定轨道的观众看不到这样的对局。
+  bool canary = 28;
 }
 message GlobalPreparedEndpoint {
   uint64 player_id = 1;
@@ -272,24 +250,54 @@ message GlobalPreparedEndpoint {
   uint32 port = 5;
   string instance_id = 6;
 }
+// 人工作废滞留成局的审计：与终局作废同一笔事务写入，主键保证一局只有一行；留全套处置前的原件，永久保留、不清理。
+message GlobalManualResolutionRow {
+  option (proto2mysql.table_name) = "match_manual_resolution";
+  option (proto2mysql.primary_key) = "battle_id";
+  uint64 battle_id = 1;
+  uint32 formation_class = 2; // StrandedFormationClass
+  string failed_check = 3;
+  string operator_name = 4;
+  string reason = 5;
+  uint64 resolved_ms = 6;
+  string digest_before = 7;
+  GlobalFormationRow formation_before = 8;
+  game.match.BattleCompletionRow fence_before = 9; // 没有前置围栏行时为空
+  repeated GlobalTicketRow tickets_before = 10;
+  uint64 effective_deadline_ms = 11;
+  string replica = 12;
+  string approval_id = 13; // 后台双人复核的批准号；本机不带复核时为空
+  string approver = 14;
+}
 
 // 与 RatingStore 同 Connection 提交，不另开评分/outbox 两笔事务。
+// 一个来源按对局号拆成 64 片，各片游标各自连续：不拆的话同一张榜的每一局入账都要排队改同一行。
 message GlobalRankSourceRow {
   option (proto2mysql.table_name) = "match_global_rank_source";
-  option (proto2mysql.primary_key) = "source_epoch";
+  option (proto2mysql.primary_key) = "source_epoch,shard";
   uint64 source_epoch = 1;
   uint64 produced_cursor = 2;
   uint64 committed_cursor = 3;
   uint64 board_id = 4;
   bool stopped = 5;
+  uint32 shard = 6;
 }
 message GlobalRankOutboxRow {
   option (proto2mysql.table_name) = "match_global_rank_outbox";
-  option (proto2mysql.primary_key) = "source_epoch,source_cursor";
+  option (proto2mysql.primary_key) = "source_epoch,shard,source_cursor";
   option (proto2mysql.unique_key) = "request_id";
   uint64 source_epoch = 1;
   uint64 source_cursor = 2;
   uint64 request_id = 3;
   bytes entries = 4;
   bytes payload_digest = 5;
+  uint32 shard = 6;
+}
+// 删角后待摘的评级榜成员：与评分 / 排位行的删除同事务写入，投榜循环调 RemoveRankEntry 摘除并立墓碑，确认后删行，不留历史。
+message GlobalRankRemovalRow {
+  option (proto2mysql.table_name) = "match_rank_removal";
+  option (proto2mysql.primary_key) = "source_epoch,player_id";
+  uint64 source_epoch = 1;
+  uint64 player_id = 2;
+  uint64 created_ms = 3;
 }

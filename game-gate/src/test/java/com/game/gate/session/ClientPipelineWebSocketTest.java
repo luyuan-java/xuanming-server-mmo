@@ -28,13 +28,14 @@ class ClientPipelineWebSocketTest {
 
     @Test
     void 小游戏WebSocket握手后直通验票与业务心跳_Ping不计活跃且上报指标() throws Exception {
+        FakeLogin login = new FakeLogin();
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
         GateMetrics metrics = new GateMetrics(meters);
         GateTokens tokens = GateTokens.ofUtf8("ws-gate-secret");
         SessionRegistry registry = new SessionRegistry(new SessionIdAllocator(1));
         ClientDispatcher dispatcher = new ClientDispatcher(
                 new GateIdentity(1, "inst-ws", 1), tokens, InstantSource.fixed(Instant.ofEpochSecond(NOW)),
-                MessageRoutes.fromGenerated(), 23, new FakeLogin(), new FakeLinks(), registry,
+                MessageRoutes.fromGenerated(), 23, login, new FakeLinks(), registry,
                 new GateLimits(8, 50, java.time.Duration.ZERO), metrics, PresenceRecorder.NONE);
 
         EmbeddedChannel ch = new EmbeddedChannel(new io.netty.channel.ChannelInitializer<>() {
@@ -47,6 +48,7 @@ class ClientPipelineWebSocketTest {
         // 1. 发送 RFC 6455 HTTP 升级请求
         String upgrade = "GET /ws/10.0.0.1/11000 HTTP/1.1\r\n"
                 + "Host: ws.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "X-Forwarded-For: 198.51.100.7, 203.0.113.9\r\n"
                 + "Sec-WebSocket-Key: " + WS_KEY + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
         ch.writeInbound(Unpooled.copiedBuffer(upgrade, StandardCharsets.US_ASCII));
         ByteBuf http101 = ch.readOutbound();
@@ -58,7 +60,7 @@ class ClientPipelineWebSocketTest {
         ByteString payload = GateTokenPayload.newBuilder().setGateNodeId(1).setZoneId(1).setExpireTimestamp(NOW + 300)
                 .build().toByteString();
         ByteBuf verifyBytes = ClientFrames.encode(ch.alloc(), ClientTokenVerifyRequest.newBuilder()
-                .setPayload(payload).setSignature(tokens.sign(payload)).build());
+                .setPayload(payload).setSignature(tokens.sign(payload)).setDeviceId("abc").build());
         byte[] verifyArr = new byte[verifyBytes.readableBytes()];
         verifyBytes.readBytes(verifyArr);
         verifyBytes.release();
@@ -95,6 +97,18 @@ class ClientPipelineWebSocketTest {
                         ClientHeartbeatResponse.getDefaultInstance()));
         hbBody.release();
         assertThat(hbResp.getSeq()).isEqualTo(42);
+
+        // 4. 来源环境随会话上下文交给后端：取代理头最后一段与设备摘要，设备原文不出 gate
+        ByteBuf request = ClientFrames.encode(ch.alloc(), com.game.proto.ClientRequest.newBuilder()
+                .setId(1).setMessageId(48).build());
+        byte[] requestArr = new byte[request.readableBytes()];
+        request.readBytes(requestArr);
+        request.release();
+        ch.writeInbound(Unpooled.wrappedBuffer(maskedBinaryFrame(requestArr)));
+        assertThat(login.calls).singleElement().satisfies(call -> {
+            assertThat(call.getSession().getClientIp()).isEqualTo("203.0.113.9");
+            assertThat(call.getSession().getClientDeviceDigest()).isEqualTo(ClientOrigin.deviceDigest("abc"));
+        });
         ch.finishAndReleaseAll();
     }
 

@@ -87,22 +87,23 @@ public record DataProperties(
     }
 
     /**
-     * 保留期（data-ops-spec §3.7、Q11）。代码缺省全部 0 = 永久保留（同 mmorpg：基线没有任何清理）；生产值由部署给出。
+     * 保留期（data-ops-spec §3.7、Q11；主仓 player-data-capacity-and-slimming-audit §7.4、Go {@code AuditRetentionConfig}）。缺省：上下线快照 14 天
+     * （整档，只用于客诉回看与回档，两周够用），资产流水 180 天（货币与物品的消费产出记录，追责与合规要按月往回查，不随快照下调）。
      *
      * <p><b>启动约束</b>（不满足拒绝启动）：流水保留期为 0，或者「快照保留期非 0 且流水保留期 ≥ 快照保留期」——回档窗口内要能用流水解释差异
      * （转移证据），回收窗口也受流水保留期限制。GM / 安全快照（{@code gmSnapshot}）不受这条约束：它们是撤销依据，建议永久保留。
      *
      * @param interval       清理周期
-     * @param transactionLog 资产流水保留多久；0 = 永久保留
-     * @param playerSnapshot 上下线 / 周期快照（LOGIN / LOGOUT / PERIODIC）保留多久；0 = 永久保留
+     * @param transactionLog 资产流水保留多久（缺省 180 天）；0 = 永久保留
+     * @param playerSnapshot 上下线 / 周期快照（LOGIN / LOGOUT / PERIODIC）保留多久（缺省 14 天）；0 = 永久保留
      * @param gmSnapshot     运维与安全快照（GM_MANUAL / PRE_MAINTENANCE / PRE_ROLLBACK / PRE_GM_EDIT）保留多久；0 = 永久保留（缺省）。
      *                       不在两类里的原因（PRE_TRADE、不认识的值）从不清理
      * @param batch          每条 DELETE 删多少行（分批，避免长事务与大锁）
      */
     public record Retention(
             @DefaultValue("1h") Duration interval,
-            @DefaultValue("0s") Duration transactionLog,
-            @DefaultValue("0s") Duration playerSnapshot,
+            @DefaultValue("180d") Duration transactionLog,
+            @DefaultValue("14d") Duration playerSnapshot,
             @DefaultValue("0s") Duration gmSnapshot,
             @DefaultValue("5000") int batch) {
 
@@ -201,13 +202,17 @@ public record DataProperties(
     }
 
     /**
-     * @param maxRows 一次回收（含 dry-run）至多匹配多少行源流水；超出判截断，422 {@code result_truncated}、零变更（同基线 recall_logic.go:48）
+     * @param maxRows     一次回收（含 dry-run）至多匹配多少行源流水；超出判截断，422 {@code result_truncated}、零变更（同基线 recall_logic.go:48）
+     * @param ingestSlack 窗口结束后至少再过多久才能执行。流水随存档落库，要长于 scene 的存盘周期（{@code game.scene.save-interval}，缺省 300 s）
      */
-    public record Recall(@DefaultValue("10000") int maxRows) {
+    public record Recall(@DefaultValue("10000") int maxRows, @DefaultValue("6m") Duration ingestSlack) {
 
         public Recall {
             if (maxRows < 1) {
                 throw new IllegalArgumentException("game.data.recall.max-rows 配置非法");
+            }
+            if (ingestSlack.isNegative()) {
+                throw new IllegalArgumentException("game.data.recall.ingest-slack must not be negative");
             }
         }
     }

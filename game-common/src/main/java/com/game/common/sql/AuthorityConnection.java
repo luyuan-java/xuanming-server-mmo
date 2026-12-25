@@ -17,6 +17,15 @@ import javax.sql.rowset.*;
 public final class AuthorityConnection implements InvocationHandler {
     /** 仅请求同handle的正常首锁，不带维护、注册或raw控制能力。 */
     public interface Fence { void requireNormalTransaction() throws SQLException; }
+    /** 这条连接以什么身份进库：登记过的写者（{@link WriterAuthority}）或人工修复（{@link RepairAuthority}）。只在本包里实现，别处造不出第三种。 */
+    interface Gate {
+        /** 物理连接刚连上、交出去之前。 */
+        void verifyPhysical(Connection physical)throws SQLException;
+        /** 每笔事务的第一条语句之前。 */
+        void begin(Connection physical)throws SQLException;
+        /** 事务外的纯读之前。 */
+        void verifyReadGate(Connection physical)throws SQLException;
+    }
     /** 物化资源边界可由启动配置收紧/放宽；绝不更改updateCount，超限在COMMIT前完整回滚。 */
     public record KeyLimits(int rows,long bytes,int columns,long millis){
         public KeyLimits{if(rows<1||bytes<1||columns<1||millis<1)throw new IllegalArgumentException("keys资源上限必须为正数");}
@@ -32,7 +41,7 @@ public final class AuthorityConnection implements InvocationHandler {
     private boolean hasSessionDeadline;
     private long sessionDeadlineUntil;
     private final Connection physical;
-    private final WriterAuthority authority;
+    private final Gate authority;
     private final Connection view;
     private final Set<StatementOwner> statements=Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<ValueStream> valueStreams=Collections.newSetFromMap(new IdentityHashMap<>());
@@ -40,13 +49,13 @@ public final class AuthorityConnection implements InvocationHandler {
     private boolean auto=true,readOnly,closed,ending,serverAborted;
     private volatile boolean begun;
     private volatile StatementOwner activeAuto;
-    private AuthorityConnection(Connection physical,WriterAuthority authority)throws SQLException {
+    private AuthorityConnection(Connection physical,Gate authority)throws SQLException {
         this.physical=Objects.requireNonNull(physical);this.authority=Objects.requireNonNull(authority);this.keyLimits=KeyLimits.environment();
         if(!physical.getAutoCommit())throw new SQLException("受管安装不能继承已有事务");
         view=(Connection)Proxy.newProxyInstance(AuthorityConnection.class.getClassLoader(),
                 new Class<?>[]{Connection.class,Fence.class},this);
     }
-    public static Connection wrap(Connection physical,WriterAuthority authority)throws SQLException {
+    public static Connection wrap(Connection physical,Gate authority)throws SQLException {
         authority.verifyPhysical(physical);return new AuthorityConnection(physical,authority).view;
     }
     public static void require(Connection connection)throws SQLException {
@@ -392,8 +401,9 @@ public final class AuthorityConnection implements InvocationHandler {
                 if((mutating||setting)&&owner==null)throw new SQLFeatureNotSupportedException("无业务Statement的结果集不可更新","0A000");
                 if(owner!=null&&(mutating||setting||moving)&&auto&&(!valueStreams.isEmpty()||activeAuto!=null&&activeAuto!=owner))throw new SQLException("已有另一个未完成auto operation","HY010");
                 if(owner!=null&&(mutating||setting||moving)){
-                    // HOLD_CURSORS_OVER_COMMIT可跨事务存活；每个新事务仍须先取同handle围栏。
-                    begin();if(auto)activeAuto=owner;completed=false;
+                    // 事务外往下翻行只是取已经读回来的数据，执行查询时过了读闸门就够了；改行、重读，或者在事务里（游标可以跨提交活着），都要先取围栏。
+                    if(!auto||begun||mutating||setting||name.equals("refreshRow"))begin();
+                    if(auto)activeAuto=owner;completed=false;
                 }
                 Object value;
                 try{value=call(raw,method,args);}

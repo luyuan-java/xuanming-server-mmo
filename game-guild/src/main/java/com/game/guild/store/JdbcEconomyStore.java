@@ -2,15 +2,16 @@ package com.game.guild.store;
 
 import com.game.api.proto.AssetStream;
 import com.game.common.deadline.Deadline;
+import com.game.guild.asset.GuildAssetStore.OpKey;
 import com.game.guild.rules.GuildLimits;
 import com.game.guild.rules.GuildReject;
 import com.game.guild.rules.GuildRoles;
-import com.game.guild.store.GuildStore.ZoneFence;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
 import com.game.guild.store.pb.GuildAssetOpStatus;
 import com.game.guild.store.pb.GuildDailyCounterKind;
 import com.game.proto.TransactionType;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeSet;
 
 /**
  * {@link EconomyStore} 的 MySQL 实现（语句逐字对齐 mmorpg economy_repo.go 与 assetop/seq.go 的 AllocateSeq；编号接续 guild-spec §1.9，
@@ -30,7 +32,7 @@ import java.util.Optional;
  *       M 行扣帮贡（同一行再次 UPDATE 不算新加锁）。带客户端幂等键时：M 之后先普通读 R 复核去重记录，事务最后插 R 新行
  *       （guild_client_request，排在 C 之后；同一玩家的插入者都先持他唯一的那一行 M，同一 (p, 键) 在途的插入者至多一个）；</li>
  *   <li>T-U：G FOR UPDATE → M 操作者 X；</li>
- *   <li>离帮 / 被踢 / 解散的提前截止（{@link #accelerateDonationDeadlines}，O 钩子）：候选普通读 → 按 op_id 无符号升序逐行「O2 主键点锁 →
+ *   <li>离帮 / 被踢 / 解散的提前截止（{@link #accelerateDonationDeadlines}，O 钩子）：候选普通读 → 按主键升序逐行「O2 主键点锁 →
  *       O3 带复核点改」。</li>
  * </ul>
  * 锁定语句一律完整主键等值点操作；guild_member 上的锁定 SELECT 与 UPDATE 带 {@code FORCE INDEX (PRIMARY)}（WHERE 同时钉死了
@@ -51,19 +53,20 @@ public final class JdbcEconomyStore implements EconomyStore {
     private static final int STREAM_GUILD_CREDIT = AssetStream.ASSET_STREAM_GUILD_CREDIT_VALUE;
     private static final int STATUS_PENDING = GuildAssetOpStatus.GUILD_ASSET_OP_STATUS_PENDING_VALUE;
     private static final int KIND_DONATE = GuildAssetOpKind.GUILD_ASSET_OP_KIND_DONATE_VALUE;
+    private static final int KIND_EMBLEM_UNLOCK = GuildAssetOpKind.GUILD_ASSET_OP_KIND_EMBLEM_UNLOCK_VALUE;
     private static final int COUNTER_DONATE = GuildDailyCounterKind.GUILD_DAILY_COUNTER_KIND_DONATE_VALUE;
     private static final int COUNTER_SHOP = GuildDailyCounterKind.GUILD_DAILY_COUNTER_KIND_SHOP_VALUE;
 
     // ---------------------------------------------------------------- G：guild
     /** G11：T-D / T-S 的事务内<b>普通读</b>（锁 G 会让同帮所有捐献在一把行锁上排队）。无行 → GUILD_GONE。 */
-    static final String SELECT_GUILD_ZONE_LEVEL = "SELECT zone_id, level FROM guild WHERE guild_id = ?";
+    static final String SELECT_GUILD_LEVEL = "SELECT level FROM guild WHERE guild_id = ?";
     /** G12：T-U 锁帮会行。无行 → GUILD_GONE。 */
-    static final String LOCK_GUILD_FOR_UPGRADE = "SELECT level, funds, zone_id FROM guild WHERE guild_id = ? FOR UPDATE";
+    static final String LOCK_GUILD_FOR_UPGRADE = "SELECT level, funds FROM guild WHERE guild_id = ? FOR UPDATE";
     /** G13：升一级、扣当前等级行的花费、上限取下一级行（恰好一行；条件带 level 与 funds 作提交点复核）。 */
     static final String UPGRADE_GUILD = "UPDATE guild SET level = ?, funds = funds - ?, max_members = ?"
             + " WHERE guild_id = ? AND level = ? AND funds >= ?";
     /** G16：B3 定制帮徽锁帮会行。 */
-    static final String LOCK_GUILD_FOR_EMBLEM = "SELECT leader_id, zone_id, unlocked_emblem_bits FROM guild WHERE guild_id = ? FOR UPDATE";
+    static final String LOCK_GUILD_FOR_EMBLEM = "SELECT leader_id, unlocked_emblem_bits FROM guild WHERE guild_id = ? FOR UPDATE";
     /** G17：B3 免费切换帮会已解锁帮徽。 */
     static final String UPDATE_GUILD_EMBLEM_SKIN = "UPDATE guild SET emblem_skin_id = ? WHERE guild_id = ?";
 
@@ -104,21 +107,31 @@ public final class JdbcEconomyStore implements EconomyStore {
      * 快路径（PRIMARY key → 行 key），同一 op 行上的全部悲观写者（提前截止、重排、毒行、终结、人工终结、清理）先在它上面排队；
      * 复核条件留在随后的点改 / 点删里。MySQL 下是 PRIMARY const，锁集不变。读不到 = 行已被清理。
      */
-    public static final String LOCK_ASSET_OP = "SELECT `op_id` FROM guild_asset_op WHERE `op_id` = ? FOR UPDATE";
+    public static final String LOCK_ASSET_OP = "SELECT `op_id` FROM guild_asset_op WHERE `op_id` = ? AND `player_id` = ? FOR UPDATE";
     /** O1 前缀：提前截止候选普通读（IN 按 100 分块，由调用方拼占位符；不带任何锁定子句）。 */
-    static final String SELECT_ACCELERATE_CANDIDATES_HEAD = "SELECT `op_id` FROM guild_asset_op WHERE `player_id` IN (";
+    static final String SELECT_ACCELERATE_CANDIDATES_HEAD = "SELECT `op_id`, `player_id` FROM guild_asset_op WHERE `player_id` IN (";
     /** O1 后缀：绑定 (GUILD_DEBIT, PENDING, G, DONATE, now)。 */
     static final String SELECT_ACCELERATE_CANDIDATES_TAIL = ") AND `stream` = ? AND `status` = ? AND `guild_id` = ? AND `kind` = ?"
             + " AND `deadline_ms` > ? ORDER BY `op_id`";
+    /**
+     * 本帮这枚徽记有没有在途的买断：绑定 (G, EMBLEM_UNLOCK, 徽记, PENDING)，走 (guild_id, op_id) 索引。<b>有意读全部分区</b>：
+     * 在途单绑定的是帮会，下单的帮主可能已经交接并退帮，不能按玩家收窄。
+     */
+    static final String SELECT_PENDING_EMBLEM_UNLOCK = "SELECT `op_id` FROM guild_asset_op"
+            + " WHERE `guild_id` = ? AND `kind` = ? AND `ref_id` = ? AND `status` = ? LIMIT 1";
+    /** 解散时提前截止的买断候选（普通读，不分哪枚徽记、谁下的单）：绑定 (G, EMBLEM_UNLOCK, PENDING, now)；同样有意读全部分区。 */
+    static final String SELECT_DISBAND_EMBLEM_CANDIDATES = "SELECT `op_id`, `player_id` FROM guild_asset_op"
+            + " WHERE `guild_id` = ? AND `kind` = ? AND `status` = ? AND `deadline_ms` > ? ORDER BY `op_id`";
     /**
      * O3：完整主键等值点改。{@code status = PENDING AND deadline_ms > now} 是提交点复核：候选读之后已被终结 / 已被提前（或本语句重放）
      * 影响 0 行，是 no-op 而不是错误。只改 deadline_ms / next_attempt_ms / updated_ms，<b>不抢租约</b>；LEAST 把退避中的行拉回「现在」。
      */
     static final String ACCELERATE_DONATION_DEADLINE = "UPDATE guild_asset_op"
             + " SET `deadline_ms` = ?, `next_attempt_ms` = LEAST(`next_attempt_ms`, ?), `updated_ms` = ?"
-            + " WHERE `op_id` = ? AND `status` = ? AND `deadline_ms` > ?";
+            + " WHERE `op_id` = ? AND `player_id` = ? AND `status` = ? AND `deadline_ms` > ?";
     /** O6：同步投递后回读单行状态。 */
-    static final String SELECT_OP_STATE = "SELECT `status`, `last_reason`, `reason_tip_id` FROM guild_asset_op WHERE `op_id` = ?";
+    static final String SELECT_OP_STATE = "SELECT `status`, `last_reason`, `reason_tip_id` FROM guild_asset_op"
+            + " WHERE `op_id` = ? AND `player_id` = ?";
     /** O7：待结算（idx_2 的 (player_id, stream) 前缀；按 (stream_epoch, seq) 排：纪元进唯一键之后，只按 seq 排会把两个纪元交错）。 */
     static final String SELECT_PENDING_OPS = "SELECT " + AssetOpColumns.COLUMNS + " FROM guild_asset_op"
             + " WHERE `player_id` = ? AND `stream` = ? AND `status` = ? ORDER BY `stream_epoch` ASC, `seq` ASC LIMIT ?";
@@ -154,8 +167,9 @@ public final class JdbcEconomyStore implements EconomyStore {
     /** R2：T-D / T-S 的最后一步登记 (玩家, 键) → op_id；created_ms = 预留事务的 now（= 指令行的 created_ms），清理按它判龄。 */
     static final String INSERT_CLIENT_REQUEST = "INSERT INTO guild_client_request"
             + " (`player_id`, `client_request_id`, `op_id`, `created_ms`) VALUES (?, ?, ?, ?)";
-    /** O9：按主键读一整行指令（重发时装配首次结果）。 */
-    static final String SELECT_ASSET_OP_BY_ID = "SELECT " + AssetOpColumns.COLUMNS + " FROM guild_asset_op WHERE `op_id` = ?";
+    /** O12：按完整主键读一整行指令（重发时装配首次结果、领取回读、assetopfix 读行）。 */
+    public static final String SELECT_ASSET_OP_BY_KEY = "SELECT " + AssetOpColumns.COLUMNS + " FROM guild_asset_op"
+            + " WHERE `op_id` = ? AND `player_id` = ?";
 
     /** AllocateSeq 的结果：纪元 + 流水号，两个一起才能唯一定位一笔业务。 */
     record SeqAlloc(long epoch, long seq) {
@@ -178,17 +192,13 @@ public final class JdbcEconomyStore implements EconomyStore {
         if (invalid != null) {
             throw new IllegalArgumentException("reserve donation op " + id(in.opId()) + ": " + invalid);
         }
-        ZoneFence fence = in.fence() == null ? ZoneFence.OPEN : in.fence();
         return tx.run(GuildTxOp.DONATE, deadline, t -> {
-            int[] zoneLevel = readGuildZoneLevel(t, in.guildId());
-            if (zoneLevel == null) {
+            Integer level = readGuildLevel(t, in.guildId());
+            if (level == null) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
             }
-            if (Integer.compareUnsigned(zoneLevel[1], in.minGuildLevel()) < 0) {
+            if (Integer.compareUnsigned(level, in.minGuildLevel()) < 0) {
                 return TxOutcome.reject(GuildReject.LEVEL_TOO_LOW);
-            }
-            if (JdbcGuildStore.fenceRejects(fence, zoneLevel[0], in.guildId())) {
-                return TxOutcome.reject(GuildReject.ZONE_MERGING);
             }
             // 本人成员行加锁：同一玩家的并发捐献在这里串行，也让离帮事务（删这一行）与本事务互斥——离帮先提交，这里读不到行；
             // 本事务先提交，离帮里的提前截止看得见这一行。这是提前截止候选普通读「完整」的前提（economy_repo.go:547-550）。
@@ -251,17 +261,13 @@ public final class JdbcEconomyStore implements EconomyStore {
         if (in.limitCount() != 0 && Integer.compareUnsigned(in.count(), in.limitCount()) > 0) {
             return TxOutcome.reject(GuildReject.SHOP_LIMIT);
         }
-        ZoneFence fence = in.fence() == null ? ZoneFence.OPEN : in.fence();
         return tx.run(GuildTxOp.SHOP, deadline, t -> {
-            int[] zoneLevel = readGuildZoneLevel(t, in.guildId());
-            if (zoneLevel == null) {
+            Integer level = readGuildLevel(t, in.guildId());
+            if (level == null) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
             }
-            if (Integer.compareUnsigned(zoneLevel[1], in.requiredGuildLevel()) < 0) {
+            if (Integer.compareUnsigned(level, in.requiredGuildLevel()) < 0) {
                 return TxOutcome.reject(GuildReject.LEVEL_TOO_LOW);
-            }
-            if (JdbcGuildStore.fenceRejects(fence, zoneLevel[0], in.guildId())) {
-                return TxOutcome.reject(GuildReject.ZONE_MERGING);
             }
             Long balance = t.one(LOCK_MEMBER_BALANCE, rs -> GuildJdbc.u64(rs, 1), in.guildId(), in.playerId());
             if (balance == null) {
@@ -321,18 +327,16 @@ public final class JdbcEconomyStore implements EconomyStore {
 
     @Override
     public TxOutcome<Upgraded> upgradeGuild(long guildId, long playerId, int expectedLevel, UpgradeLevels levels,
-                                            ZoneFence fence, Deadline deadline) {
+                                            Deadline deadline) {
         Objects.requireNonNull(levels, "levels");
-        ZoneFence zoneFence = fence == null ? ZoneFence.OPEN : fence;
         return tx.run(GuildTxOp.UPGRADE, deadline, t -> {
             long[] guild = t.one(LOCK_GUILD_FOR_UPGRADE,
-                    rs -> new long[] {GuildJdbc.u32(rs, 1), GuildJdbc.u64(rs, 2), GuildJdbc.u32(rs, 3)}, guildId);
+                    rs -> new long[] {GuildJdbc.u32(rs, 1), GuildJdbc.u64(rs, 2)}, guildId);
             if (guild == null) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
             }
             int level = (int) guild[0];
             long funds = guild[1];
-            int zoneId = (int) guild[2];
             Integer role = t.one(JdbcGuildStore.LOCK_MEMBER_ROLE, rs -> GuildJdbc.u32(rs, 1), guildId, playerId);
             if (role == null) {
                 return TxOutcome.reject(GuildReject.NOT_MEMBER);
@@ -340,9 +344,6 @@ public final class JdbcEconomyStore implements EconomyStore {
             // 比 Rank 不比 role 原值：role 编码不连续，role >= OFFICER 会把未知编码一起放进来（economy_repo.go:849-852）
             if (!GuildRoles.rank(role).atLeast(GuildRoles.Rank.OFFICER)) {
                 return TxOutcome.reject(GuildReject.RANK_TOO_LOW);
-            }
-            if (JdbcGuildStore.fenceRejects(zoneFence, zoneId, guildId)) {
-                return TxOutcome.reject(GuildReject.ZONE_MERGING);
             }
             if (expectedLevel != 0 && expectedLevel != level) {
                 // 调用方看到的是过期快照（典型：上次升级已提交但 COMMIT 回执丢失）：不改任何行、提交；结果带 staleView 让服务失效缓存
@@ -378,31 +379,32 @@ public final class JdbcEconomyStore implements EconomyStore {
         if (invalid != null) {
             throw new IllegalArgumentException("reserve emblem unlock op " + id(in.opId()) + ": " + invalid);
         }
-        ZoneFence fence = in.fence() == null ? ZoneFence.OPEN : in.fence();
         return tx.run(GuildTxOp.EMBLEM, deadline, t -> {
             long[] guild = t.one(LOCK_GUILD_FOR_EMBLEM,
-                    rs -> new long[] {GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), GuildJdbc.u64(rs, 3)}, in.guildId());
+                    rs -> new long[] {GuildJdbc.u64(rs, 1), GuildJdbc.u64(rs, 2)}, in.guildId());
             if (guild == null) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
             }
             long leaderId = guild[0];
-            int zoneId = (int) guild[1];
-            long unlockedBits = guild[2];
-            if (JdbcGuildStore.fenceRejects(fence, zoneId, in.guildId())) {
-                return TxOutcome.reject(GuildReject.ZONE_MERGING);
-            }
+            long unlockedBits = guild[1];
             Integer role = t.one(JdbcGuildStore.LOCK_MEMBER_ROLE, rs -> GuildJdbc.u32(rs, 1), in.guildId(), in.playerId());
             if (role == null) {
                 return TxOutcome.reject(GuildReject.NOT_MEMBER);
             }
-            if (clientRequestApplied(t, in.playerId(), in.clientRequestId())) {
-                return TxOutcome.reject(GuildReject.CLIENT_REQUEST_REPLAYED);
-            }
             if (leaderId != in.playerId() || GuildRoles.rank(role) != GuildRoles.Rank.LEADER) {
                 return TxOutcome.reject(GuildReject.RANK_TOO_LOW);
             }
-            if ((unlockedBits & (1L << in.emblemId())) != 0L) {
+            if (clientRequestApplied(t, in.playerId(), in.clientRequestId())) {
+                return TxOutcome.reject(GuildReject.CLIENT_REQUEST_REPLAYED);
+            }
+            if ((unlockedBits & (1L << (in.emblemId() - 1))) != 0L) {
                 return TxOutcome.reject(GuildReject.EMBLEM_ALREADY_UNLOCKED);
+            }
+            // 解锁位到扣款到账才置上：只看解锁位的话，换了幂等键的重复点击、扣款卡在途时重试、交接后新帮主再买都会扣第二笔真实灵石。
+            // 普通读就够：买断的 PENDING 行只由持有本帮行锁的预留插入（RC 下此刻看得见前一笔）；到账的终结在同一事务里置位并改状态。
+            // 不加锁读：加锁读经二级索引取锁，与终结路径的主键 CAS 在同一行上反序
+            if (t.exists(SELECT_PENDING_EMBLEM_UNLOCK, in.guildId(), KIND_EMBLEM_UNLOCK, in.emblemId(), STATUS_PENDING)) {
+                return TxOutcome.reject(GuildReject.EMBLEM_UNLOCK_PENDING);
             }
             ensureSeqRowTx(t, in.playerId(), STREAM_GUILD_DEBIT, in.nowMs());
             SeqAlloc alloc = allocateSeq(t, in.playerId(), STREAM_GUILD_DEBIT, in.nowMs());
@@ -441,18 +443,16 @@ public final class JdbcEconomyStore implements EconomyStore {
     }
 
     @Override
-    public TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId, ZoneFence fence,
+    public TxOutcome<EmblemEquipped> equipGuildEmblem(long guildId, long playerId, int emblemId,
                                                       Deadline deadline) {
-        ZoneFence zoneFence = fence == null ? ZoneFence.OPEN : fence;
         return tx.run(GuildTxOp.EMBLEM, deadline, t -> {
             long[] guild = t.one(LOCK_GUILD_FOR_EMBLEM,
-                    rs -> new long[] {GuildJdbc.u64(rs, 1), GuildJdbc.u32(rs, 2), GuildJdbc.u64(rs, 3)}, guildId);
+                    rs -> new long[] {GuildJdbc.u64(rs, 1), GuildJdbc.u64(rs, 2)}, guildId);
             if (guild == null) {
                 return TxOutcome.reject(GuildReject.GUILD_GONE);
             }
             long leaderId = guild[0];
-            int zoneId = (int) guild[1];
-            long unlockedBits = guild[2];
+            long unlockedBits = guild[1];
             Integer role = t.one(JdbcGuildStore.LOCK_MEMBER_ROLE, rs -> GuildJdbc.u32(rs, 1), guildId, playerId);
             if (role == null) {
                 return TxOutcome.reject(GuildReject.NOT_MEMBER);
@@ -460,10 +460,7 @@ public final class JdbcEconomyStore implements EconomyStore {
             if (leaderId != playerId || GuildRoles.rank(role) != GuildRoles.Rank.LEADER) {
                 return TxOutcome.reject(GuildReject.RANK_TOO_LOW);
             }
-            if (JdbcGuildStore.fenceRejects(zoneFence, zoneId, guildId)) {
-                return TxOutcome.reject(GuildReject.ZONE_MERGING);
-            }
-            if (emblemId != 0 && (unlockedBits & (1L << emblemId)) == 0L) {
+            if (emblemId != 0 && (unlockedBits & (1L << (emblemId - 1))) == 0L) {
                 return TxOutcome.reject(GuildReject.EMBLEM_NOT_UNLOCKED);
             }
             t.update(UPDATE_GUILD_EMBLEM_SKIN, emblemId, guildId);
@@ -503,9 +500,9 @@ public final class JdbcEconomyStore implements EconomyStore {
     }
 
     @Override
-    public Optional<OpState> opState(long opId, Deadline deadline) {
+    public Optional<OpState> opState(OpKey key, Deadline deadline) {
         return Optional.ofNullable(tx.read(readBudget(deadline), db -> db.one(SELECT_OP_STATE,
-                rs -> new OpState(statusOf(rs.getInt(1)), GuildJdbc.u32(rs, 2), GuildJdbc.u32(rs, 3)), opId)));
+                rs -> new OpState(statusOf(rs.getInt(1)), GuildJdbc.u32(rs, 2), GuildJdbc.u32(rs, 3)), key.opId(), key.playerId())));
     }
 
     @Override
@@ -535,7 +532,8 @@ public final class JdbcEconomyStore implements EconomyStore {
             if (opId == null) {
                 return null;
             }
-            return new ClientRequestHit(opId, Optional.ofNullable(db.one(SELECT_ASSET_OP_BY_ID, AssetOpColumns::scan, opId)));
+            return new ClientRequestHit(opId, Optional.ofNullable(db.one(SELECT_ASSET_OP_BY_KEY, AssetOpColumns::scan,
+                    opId, playerId)));
         }));
     }
 
@@ -548,7 +546,7 @@ public final class JdbcEconomyStore implements EconomyStore {
      * 退帮锁本人、解散锁全体）到提交——捐献预留插 PENDING DONATE 行之前必先锁同一成员行，所以候选读之后不可能再冒出新的未决捐献，
      * 候选集是完整的。
      *
-     * <p>步骤：O1 候选<b>普通读</b>（IN 按 100 分块，每块读完关游标）→ 全部批次合并、去重、按 op_id 无符号升序 → 逐行 O2 主键点锁（读不到 =
+     * <p>步骤：O1 候选<b>普通读</b>（IN 按 100 分块，每块读完关游标）→ 全部批次合并、去重、按主键升序 → 逐行 O2 主键点锁（读不到 =
      * 已被清理，跳过）→ O3 带复核点改（影响 0 行跳过，不自检）。只改 deadline / next_attempt / updated 三列、<b>不抢租约</b>；只作用于
      * DONATE（商店 / 活动的物品属于玩家，照常投递）。效果：循环领到它时 {@code now ≥ deadline} → 改发 Abort。
      *
@@ -556,10 +554,36 @@ public final class JdbcEconomyStore implements EconomyStore {
      */
     public static void accelerateDonationDeadlines(GuildJdbc t, long guildId, List<Long> playerIds, long nowMs)
             throws SQLException {
+        requireAccelerationTime(guildId, nowMs);
+        accelerateOpDeadlines(t, pendingDonations(t, guildId, playerIds, nowMs), nowMs);
+    }
+
+    /**
+     * 解散事务的提前截止（accelerateDeadlinesOnDisband，economy_repo.go:458-486）：全体成员在本帮的未决捐献，加上本帮还在途的徽记买断，
+     * 合成一个列表按主键升序走同一趟点改（一个事务里多行指令只有一个取锁方向）。
+     *
+     * <p>买断候选按帮会找、不按成员找（下单的帮主可能已交接并退帮）；候选集完整靠的是调用方从头到尾持有 guild 行锁：买断的 PENDING 行
+     * 只由持有同一把锁的预留插入，解散提交之后预留一律回「帮会不存在」。中止没赶上扣款的，由终结路径记一笔待退款。
+     */
+    public static void accelerateDeadlinesOnDisband(GuildJdbc t, long guildId, List<Long> memberIds, long nowMs)
+            throws SQLException {
+        requireAccelerationTime(guildId, nowMs);
+        TreeSet<OpKey> keys = pendingDonations(t, guildId, memberIds, nowMs);
+        keys.addAll(t.list(SELECT_DISBAND_EMBLEM_CANDIDATES, JdbcEconomyStore::readOpKey, guildId, KIND_EMBLEM_UNLOCK,
+                STATUS_PENDING, nowMs));
+        accelerateOpDeadlines(t, keys, nowMs);
+    }
+
+    private static void requireAccelerationTime(long guildId, long nowMs) {
         if (nowMs == 0) {
             throw new IllegalArgumentException("accelerate donation deadlines of guild " + id(guildId) + ": now must be > 0");
         }
-        List<Long> candidates = new ArrayList<>();
+    }
+
+    /** O1：这些玩家在本帮还能中止的未决捐献，按主键升序。 */
+    private static TreeSet<OpKey> pendingDonations(GuildJdbc t, long guildId, List<Long> playerIds, long nowMs)
+            throws SQLException {
+        TreeSet<OpKey> candidates = new TreeSet<>();
         for (int from = 0; from < playerIds.size(); from += GuildLimits.IN_LIST_CHUNK) {
             List<Long> batch = playerIds.subList(from, Math.min(playerIds.size(), from + GuildLimits.IN_LIST_CHUNK));
             Object[] args = new Object[batch.size() + 5];
@@ -571,23 +595,33 @@ public final class JdbcEconomyStore implements EconomyStore {
             args[batch.size() + 2] = guildId;
             args[batch.size() + 3] = KIND_DONATE;
             args[batch.size() + 4] = nowMs;
-            candidates.addAll(t.ids(SELECT_ACCELERATE_CANDIDATES_HEAD + JdbcGuildStore.placeholders(batch.size())
-                    + SELECT_ACCELERATE_CANDIDATES_TAIL, args));
+            candidates.addAll(t.list(SELECT_ACCELERATE_CANDIDATES_HEAD + JdbcGuildStore.placeholders(batch.size())
+                    + SELECT_ACCELERATE_CANDIDATES_TAIL, JdbcEconomyStore::readOpKey, args));
         }
-        for (long opId : JdbcGuildStore.sortedUnique(candidates)) {
+        return candidates;
+    }
+
+    /** O2 / O3：逐行把截止提前到 now，按主键升序取锁。 */
+    private static void accelerateOpDeadlines(GuildJdbc t, TreeSet<OpKey> keys, long nowMs) throws SQLException {
+        for (OpKey key : keys) {
             // 先主键点锁、再带复核条件点改（V1）。读不到 = 候选读之后已被清理（只删终态行），与点改影响 0 行同义
-            if (!t.exists(LOCK_ASSET_OP, opId)) {
+            if (!t.exists(LOCK_ASSET_OP, key.opId(), key.playerId())) {
                 continue;
             }
-            t.update(ACCELERATE_DONATION_DEADLINE, nowMs, nowMs, nowMs, opId, STATUS_PENDING, nowMs);
+            t.update(ACCELERATE_DONATION_DEADLINE, nowMs, nowMs, nowMs, key.opId(), key.playerId(), STATUS_PENDING, nowMs);
         }
+    }
+
+    /** 前两列依次是 op_id、player_id 的行。 */
+    public static OpKey readOpKey(ResultSet rs) throws SQLException {
+        return new OpKey(GuildJdbc.u64(rs, 1), GuildJdbc.u64(rs, 2));
     }
 
     // ================================================================ 事务内的共用步骤
 
-    /** G11：非锁定读 [zone_id, level]；无行 → null。 */
-    private static int[] readGuildZoneLevel(GuildJdbc t, long guildId) throws SQLException {
-        return t.one(SELECT_GUILD_ZONE_LEVEL, rs -> new int[] {GuildJdbc.u32(rs, 1), GuildJdbc.u32(rs, 2)}, guildId);
+    /** G11：非锁定读等级；无行 → null。 */
+    private static Integer readGuildLevel(GuildJdbc t, long guildId) throws SQLException {
+        return t.one(SELECT_GUILD_LEVEL, rs -> GuildJdbc.u32(rs, 1), guildId);
     }
 
     /**
@@ -638,7 +672,7 @@ public final class JdbcEconomyStore implements EconomyStore {
 
     /**
      * 在调用方的业务事务内分配下一个 seq（AllocateSeq，assetop/seq.go:172-238）：Q3 锁 seq 行（无行 → SEQ_ROW_MISSING；纪元 0 →
-     * SEQ_ROW_CORRUPT）→ O4 普通读本纪元未决 seq（≤ 17 行）→ 守卫：{@code 未决数 ≥ 16} 或 {@code next_seq − 最小未决 ≥ 512} → null
+     * SEQ_ROW_CORRUPT）→ O4 普通读本纪元未决 seq（≤ 17 行）→ 守卫：{@code 未决数 ≥ 16} 或 {@code next_seq − 最小未决 ≥ 128} → null
      * （TOO_MANY_PENDING）→ Q4 推进 → 返回 {纪元, 原 next_seq}。只数<b>本纪元</b>的未决行：旧纪元的未决行不该挡住新操作。
      *
      * <p>普通读在 RC 下正确的四条理由（seq.go:155-162）：同 (p, stream) 分配者在 Q 行上串行；PENDING 行只由持 Q 锁的分配者插入；读发生在

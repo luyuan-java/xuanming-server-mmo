@@ -4,6 +4,7 @@ import com.game.common.GameNamespace;
 import com.game.common.deadline.Deadline;
 import com.game.common.player.HomeZones;
 import com.game.common.player.PlayerProfiles.Profile;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.presence.PlayerPushes;
 import com.game.discovery.proto.PlayerPresence;
@@ -16,8 +17,8 @@ import com.game.guild.push.GuildPushes;
 import com.game.guild.rank.GuildRanks;
 import com.game.guild.rules.GuildTableRules.ApplicationRules;
 import com.game.guild.rules.GuildTableRules.LevelDisplay;
-import com.game.guild.zone.MergeFence;
 import com.game.proto.MessageContent;
+import com.game.proto.SyncDomain;
 import com.game.proto.guild.GuildChangeKind;
 import com.game.proto.guild.GuildChangedS2C;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -42,8 +43,8 @@ import java.util.function.LongSupplier;
 /**
  * 服务层单测的装配：真实的 {@link GuildService} / {@link GuildManageService} / {@link GuildRankService} / {@link GuildAccess} /
  * {@link GuildViews} / {@link GuildCache} / {@link GuildCacheInvalidator} / {@link GuildRanks} / {@link GuildPushes}，外部依赖全换成替身：
- * 存储（{@link ScriptedStore}）、缓存与排行 Redis（内存版）、归属区、闸门、在线、名字、推送通道、申请推送冷却、配表、发号器、时钟。
- * 所有替身把调用写进同一个 {@link #journal}，用例据此断言调用顺序（「归属区未知时不查闸门」「推送发生在失效之后」）。
+ * 存储（{@link ScriptedStore}）、缓存与排行 Redis（内存版）、归属区、在线、名字、推送通道、申请推送冷却、配表、发号器、时钟。
+ * 所有替身把调用写进同一个 {@link #journal}，用例据此断言调用顺序（「归属区未知时不碰存储」「推送发生在失效之后」）。
  */
 public final class GuildServiceFixture implements AutoCloseable {
 
@@ -69,11 +70,8 @@ public final class GuildServiceFixture implements AutoCloseable {
     public final Map<Long, Integer> zones = new HashMap<>();
     final List<List<Long>> zoneCalls = Collections.synchronizedList(new ArrayList<>());
     volatile RuntimeException zoneFailure;
-
-    // ---- 闸门 ----
-    volatile boolean merging;
-    volatile Exception fenceFailure;
-    final List<Integer> fenceZones = Collections.synchronizedList(new ArrayList<>());
+    /** 当前的合服映射，用例里随时换。 */
+    volatile MergedZoneResolver mergedZones = MergedZoneResolver.of(Map.of());
 
     // ---- 在线 / 名字 ----
     final Set<Long> online = Collections.synchronizedSet(new HashSet<>());
@@ -88,6 +86,12 @@ public final class GuildServiceFixture implements AutoCloseable {
     }
 
     final List<Push> pushes = Collections.synchronizedList(new ArrayList<>());
+
+    // ---- 落地摘要 ----
+    record Digest(List<Long> players, List<SyncDomain> domains) {
+    }
+
+    final List<Digest> digests = Collections.synchronizedList(new ArrayList<>());
     volatile boolean cooldownAllows = true;
     /** 推送通道同步抛异常 / 异常完成。 */
     volatile boolean pushThrows;
@@ -137,15 +141,6 @@ public final class GuildServiceFixture implements AutoCloseable {
             }
             return out;
         };
-        MergeFence fence = zoneId -> {
-            fenceZones.add(zoneId);
-            journal.add("fence " + zoneId);
-            Exception e = fenceFailure;
-            if (e != null) {
-                throw e;
-            }
-            return merging;
-        };
         GuildTableLookup tables = new GuildTableLookup() {
             @Override
             public ApplicationRules applicationRules() {
@@ -171,14 +166,17 @@ public final class GuildServiceFixture implements AutoCloseable {
         cache = new GuildCache(cacheRedis, REDIS_KEYS, Duration.ofMinutes(30),
                 (gid, d) -> store.loadGuild(gid, d).map(GuildSnapshots::toSnapshot).orElse(null),
                 store::playerGuildId, invalidator, metrics);
-        ranks = new GuildRanks(rankRedis, REDIS_KEYS, background, metrics);
-        guildPushes = new GuildPushes(this::push, metrics, NOTIFY_ID, Duration.ofSeconds(3));
-        access = new GuildAccess(cache, homeZones, fence, invalidator, metrics);
+        ranks = new GuildRanks(rankRedis, REDIS_KEYS, background, metrics, () -> mergedZones);
+        guildPushes = new GuildPushes(this::push, metrics, NOTIFY_ID, 0, Duration.ofSeconds(3), (players, domains) -> {
+            digests.add(new Digest(List.copyOf(players), domains));
+            journal.add("digest " + domains);
+        });
+        access = new GuildAccess(cache, homeZones, invalidator, metrics, () -> mergedZones);
         OnlineStatuses onlineStatuses = new OnlineStatuses(this::onlineLookup, Duration.ofMillis(800), metrics);
         PlayerNames playerNames = new PlayerNames(this::nameLookup, metrics);
-        views = new GuildViews(onlineStatuses, playerNames, tables, store::countLiveApplications, () -> NOW);
+        views = new GuildViews(onlineStatuses, playerNames, tables, store::countLiveApplications, () -> NOW, () -> mergedZones);
         guilds = new GuildService(store, cache, access, views, ranks, guildPushes, () -> guildIds.getAsLong(), tables,
-                () -> NOW);
+                () -> NOW, null, feudId -> journal.add("feud.forfeited " + feudId));
         Map<String, Long> quotaCounts = new java.util.concurrent.ConcurrentHashMap<>();
         com.game.guild.quota.GuildApplyQuota quota = new com.game.guild.quota.GuildApplyQuota(
                 key -> CompletableFuture.completedFuture(quotaCounts.merge(key, 1L, Long::sum)), REDIS_KEYS, 10, meters);

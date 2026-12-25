@@ -56,12 +56,16 @@ public final class ScriptedStore implements GuildStore {
     volatile int lastReviewZone = -1;
     volatile ApplicationRules lastRules;
     volatile OfficerCaps lastCaps;
-    volatile ZoneFence lastFence;
     volatile int lastListLimit = -1;
     final List<Long> createdGuilds = new ArrayList<>();
 
     ScriptedStore(Consumer<String> journal) {
         this.journal = journal;
+    }
+
+    @Override
+    public DeletionOutcome purgeDeletedPlayer(long playerId, long nowMs, Deadline deadline) {
+        throw new AssertionError("不该调用存储写 purgeDeletedPlayer");
     }
 
     private static <T> T script(T script, String name) {
@@ -131,9 +135,8 @@ public final class ScriptedStore implements GuildStore {
     }
 
     @Override
-    public TxOutcome<Disbanded> disbandGuild(long guildId, long actorId, long nowMs, ZoneFence fence, Deadline deadline) {
+    public TxOutcome<Disbanded> disbandGuild(long guildId, long actorId, long nowMs, Deadline deadline) {
         journal.accept("store.disband g=" + guildId + " actor=" + actorId);
-        lastFence = fence;
         return script(disband, "disbandGuild").apply(guildId);
     }
 
@@ -186,13 +189,6 @@ public final class ScriptedStore implements GuildStore {
     }
 
     @Override
-    public OptionalInt guildZoneId(long guildId, Deadline deadline) {
-        maybeFail("guildZoneId " + guildId);
-        GuildData g = guilds.get(guildId);
-        return g == null ? OptionalInt.empty() : OptionalInt.of(g.zoneId());
-    }
-
-    @Override
     public long countLiveApplications(long guildId, long nowMs, Deadline deadline) {
         journal.accept("store.countLive " + guildId);
         RuntimeException e = pendingFailure;
@@ -217,18 +213,13 @@ public final class ScriptedStore implements GuildStore {
     }
 
     @Override
-    public List<GuildScore> allGuildScores(Deadline deadline) {
+    public List<VersionedScore> allVersionedGuildScores(Deadline deadline) {
         throw new AssertionError("服务单测不重建排行");
     }
 
     @Override
-    public void scanGuildScores(Deadline deadline, java.util.function.Consumer<GuildScore> sink) {
+    public List<VersionedScore> guildScores(List<Long> guildIds, Deadline deadline) {
         throw new AssertionError("服务单测不重建排行");
-    }
-
-    @Override
-    public Optional<GuildScore> guildScore(long guildId, Deadline deadline) {
-        throw new AssertionError("服务单测不读单帮分数");
     }
 
     // ================================================================ 造数据

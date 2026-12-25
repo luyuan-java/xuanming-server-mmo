@@ -57,8 +57,11 @@ final class MatchSupport {
     static final Duration SETTLE_RETRY_INTERVAL = Duration.ofSeconds(1);
     /** 等开战（177 / 143）：凑单 + 备战 + 建房的预算（基线 {@code battleSmokeStartTimeout}）。 */
     static final Duration BATTLE_START_TIMEOUT = Duration.ofSeconds(30);
-    /** 等终局（150）：覆盖挂机打满回合上限的最坏情况（基线 {@code battleSmokeEndTimeout}）。 */
-    static final Duration BATTLE_END_TIMEOUT = Duration.ofSeconds(120);
+    /**
+     * 等终局（150）的上限。挂机每回合是「出手次数 × 1.5 s + 3 s」：1V1 约 6 s，打二十多回合会超过原先的 120 s，300 s 够打五十回合
+     * （基线 {@code battleSmokeEndTimeout} 仍是 120 s，那是每回合 2 s 时定的）。
+     */
+    static final Duration BATTLE_END_TIMEOUT = Duration.ofSeconds(300);
     /** 终局包之后等服务端 FIN 的上限（battle 1.5 s 内 FIN、1 s 强关兜底；多留余量，超了只记一条失败不中断）。 */
     static final Duration FIN_TIMEOUT = Duration.ofSeconds(5);
     /** 等 match / team 推送（156 / 154 / 213）的上限。 */
@@ -78,7 +81,7 @@ final class MatchSupport {
 
     /**
      * 场景的节奏。对真服务端一律用 {@link #STANDARD}（规格 §15.5 的取值）；单测对着本机假服务端（不限频、开局与结算几乎瞬时）时调快，
-     * 免得一条用例睡上几十秒。其余的「上限」（等终局 120 s、评分 10 s、等推送 10 s）不在这里：它们只在出错时才耗满，单测不去耗它们。
+     * 免得一条用例睡上几十秒。其余的「上限」（等终局 300 s、评分 10 s、等推送 10 s）不在这里：它们只在出错时才耗满，单测不去耗它们。
      *
      * @param requestSpacing     同一会话相邻请求的最小间隔
      * @param retryInterval      过渡态的重试间隔

@@ -6,15 +6,18 @@ import com.google.protobuf.ByteString;
 import java.sql.*;
 import java.util.*;
 
-/** PVE整队与单排共用单位，大小桶先完整资格过滤再LIMIT，最多25候选做精确装箱。 */
+/** 组队类玩法（组队副本、论剑、技能克隆）整队与单排共用的排队单位：建、续、撤、成局与终局都整单进退。怎么挑人见 {@link PoolGrouping}，这里只在提交点复核。 */
 final class GlobalQueueUnits {
     private final PbMysql db;
-    private final GlobalMatchProperties config;
-    private final boolean allowCrossZone;
-    private long repairMs,upperMs;
-    private String repairId="",upperId="";
-    private boolean scanning,repaired;
-    GlobalQueueUnits(PbMysql db,GlobalMatchProperties config,boolean allowCrossZone){this.db=db;this.config=config;this.allowCrossZone=allowCrossZone;db.register(GlobalQueueUnitRow.getDefaultInstance());db.register(GlobalQueueUnitRegionRow.getDefaultInstance());}
+    private final com.game.match.MatchProperties.Rating rating;
+    GlobalQueueUnits(PbMysql db,com.game.match.MatchProperties.Rating rating){this.db=db;this.rating=rating;}
+    /** 这种玩法的票都挂在排队单位下；其余（1V1、5V5、极化、单人副本）是散票。 */
+    static boolean used(int mode){return mode==com.game.proto.match.MatchMode.MATCH_MODE_PVE_TEAM_VALUE||com.game.common.team.TeamPolicyContract.isSidedMode(mode);}
+    /** 一张散票当成一个单位来撮合；不落库。 */
+    static GlobalQueueUnitRow solo(GlobalTicketRow ticket){
+        return GlobalQueueUnitRow.newBuilder().setUnitId(soloId(ticket)).setState(ticket.getState()).setMode(ticket.getMode()).setConfigId(ticket.getConfigId()).setTargetSize(ticket.getTeamSize())
+            .setMemberCount(1).setEnqueuedMs(ticket.getEnqueuedMs()).setNotBeforeMs(ticket.getNotBeforeMs()).setExpiresMs(ticket.getExpiresMs()).addOriginalTickets(ticket).build();
+    }
     static String soloId(GlobalTicketRow row){return "s:"+Long.toUnsignedString(row.getPlayerId())+":"+row.getTicket();}
     static String teamId(com.game.proto.team.TeamLaunchOriginal original){return "t:"+Long.toUnsignedString(original.getTeamId())+":"+original.getRequest().getRequestId();}
     GlobalQueueUnitRow find(Connection c,String id,boolean lock)throws SQLException {
@@ -27,7 +30,7 @@ final class GlobalQueueUnits {
         }return result;
     }
     private GlobalQueueUnitRow shape(Connection c,GlobalQueueUnitRow base,List<GlobalTicketRow> rows)throws Exception {
-        if(rows.isEmpty()||rows.size()>5||rows.size()!=base.getMemberCount()||rows.size()>base.getTargetSize())throw new SQLException("完整匹配单位人数无效");
+        if(rows.isEmpty()||rows.size()>5||rows.size()!=base.getMemberCount()||rows.size()>partyLimit(base))throw new SQLException("完整匹配单位人数无效");
         long expiry=Long.MAX_VALUE,notBefore=0;int preferred=rows.getFirst().getPreferredRegion(),home=rows.getFirst().getZoneId();
         var hash=java.security.MessageDigest.getInstance("SHA-256");
         for(var row:rows){
@@ -37,7 +40,6 @@ final class GlobalQueueUnits {
             expiry=Math.min(expiry,row.getExpiresMs());notBefore=Math.max(notBefore,row.getNotBeforeMs());if(row.getPreferredRegion()!=preferred)preferred=0;
             byte[] bytes=com.game.common.token.NetworkProbes.bytes(row);hash.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.length).array());hash.update(bytes);
         }
-        if(!allowCrossZone&&home==0)throw new SQLException("Team策略禁止混合home的完整匹配单位");
         return base.toBuilder().setHomeZone(home).clearOriginalTickets().addAllOriginalTickets(rows).setExpiresMs(expiry).setNotBeforeMs(notBefore).setPreferredRegion(preferred).setProfileDigest(ByteString.copyFrom(hash.digest())).build();
     }
     static int home(Connection c,long player)throws SQLException {
@@ -45,94 +47,56 @@ final class GlobalQueueUnits {
             if(!row.next())throw new SQLException("匹配单位缺少真实home");long zone=row.getLong(1);if(row.wasNull()||zone==0||zone>0xffff_ffffL)throw new SQLException("匹配单位真实home无效");return (int)zone;
         }}
     }
-    void create(Connection c,List<GlobalTicketRow> rows,ByteString launch,long stamp)throws Exception {
+    void create(Connection c,List<GlobalTicketRow> rows,ByteString launch)throws Exception {
         var first=rows.getFirst();var base=GlobalQueueUnitRow.newBuilder().setUnitId(first.getQueueUnitId()).setState(1).setMode(first.getMode()).setConfigId(first.getConfigId())
             .setTargetSize(first.getTeamSize()).setMemberCount(rows.size()).setEnqueuedMs(first.getEnqueuedMs()).setTeamId(first.getTeamId()).setLaunchOriginal(launch).build();
-        var unit=shape(c,base,rows);db.insert(c,unit);replace(c,unit,stamp);
+        db.insert(c,shape(c,base,rows));
     }
-    void refresh(Connection c,String id,long stamp)throws Exception {
+    void refresh(Connection c,String id)throws Exception {
         if(id.isEmpty())return;var unit=find(c,id,true);if(unit==null)throw new SQLException("原票缺少完整匹配单位");
         if(unit.getState()!=1)return;var rows=current(c,unit);if(rows.stream().anyMatch(row->row.getState()!=1))throw new SQLException("排队单位存在半单票据状态");
-        var updated=shape(c,unit,rows);db.updateByPk(c,updated);replace(c,updated,stamp);
+        db.updateByPk(c,shape(c,unit,rows));
     }
-    private void clear(Connection c,String id)throws SQLException {try(var q=c.prepareStatement("DELETE FROM match_global_queue_unit_region WHERE unit_id=?")){q.setQueryTimeout(3);q.setString(1,id);q.executeUpdate();}}
-    private void replace(Connection c,GlobalQueueUnitRow unit,long stamp)throws Exception {
-        clear(c,unit.getUnitId());for(var entry:projections(unit,stamp))db.insert(c,entry);
+    private static boolean sided(GlobalQueueUnitRow unit){return com.game.common.team.TeamPolicyContract.isSidedMode(unit.getMode());}
+    /** 一个单位最多几个人：对战整队必须同侧，不能超过一侧的人数。 */
+    private static int partyLimit(GlobalQueueUnitRow unit){return sided(unit)?unit.getTargetSize()/2:unit.getTargetSize();}
+    static PvpTeamMatchPlanner.Unit party(GlobalQueueUnitRow unit){
+        var tickets=unit.getOriginalTicketsList();
+        return new PvpTeamMatchPlanner.Unit(unit.getUnitId(),tickets.size(),Math.round(tickets.stream().mapToLong(GlobalTicketRow::getRatingCenti).average().orElseThrow()),
+            unit.getEnqueuedMs(),tickets.stream().map(GlobalTicketRow::getPlayerId).toList());
     }
-    private List<GlobalQueueUnitRegionRow> projections(GlobalQueueUnitRow unit,long stamp)throws Exception {
-        if(unit.getState()!=1||unit.getExpiresMs()<=stamp)return List.of();
-        Map<Integer,Integer> intersection=null;
-        for(var ticket:unit.getOriginalTicketsList()){
-            var rtts=GlobalRegionPolicy.latencies(GlobalProbeProfile.parseFrom(ticket.getProfile()),stamp,Integer.MAX_VALUE);
-            if(rtts.size()>16)throw new SQLException("单位原profile超过16机房");
-            if(intersection==null)intersection=new TreeMap<>(rtts);
-            else {var target=intersection;target.keySet().removeIf(region->!rtts.containsKey(region));target.replaceAll((region,rtt)->Math.max(rtt,rtts.get(region)));}
+    private PvpTeamMatchPlanner.ToleranceCurve curve(int mode){return waitedMs->GlobalRegionPolicy.ratingTolerance(mode,waitedMs,rating);}
+    /** 选出来的一局的成员，与各单位的原票同序；不分边的一律在 0 侧，整队的发起人记成队长。 */
+    static List<GlobalMember> members(List<GlobalQueueUnitRow> units,Map<Long,Integer> sides){
+        List<GlobalMember> members=new ArrayList<>();
+        for(var unit:units){
+            long captain=unit.getLaunchOriginal().isEmpty()?0:GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal()).getActor().getPlayerId();
+            for(var ticket:unit.getOriginalTicketsList())
+                members.add(GlobalMember.newBuilder().setPlayerId(ticket.getPlayerId()).setTeamIndex(sides.getOrDefault(ticket.getPlayerId(),0)).setCaptain(ticket.getPlayerId()==captain).build());
         }
-        if(intersection==null)return List.of();List<GlobalQueueUnitRegionRow> result=new ArrayList<>();
-        for(var region:intersection.entrySet())result.add(GlobalQueueUnitRegionRow.newBuilder().setUnitId(unit.getUnitId()).setRegion(region.getKey()).setMode(unit.getMode()).setConfigId(unit.getConfigId())
-            .setTargetSize(unit.getTargetSize()).setMemberCount(unit.getMemberCount()).setPreferredRegion(unit.getPreferredRegion()).setEnqueuedMs(unit.getEnqueuedMs())
-            .setNotBeforeMs(unit.getNotBeforeMs()).setExpiresMs(unit.getExpiresMs()).setMaxRttMs(region.getValue()).setProfileDigest(unit.getProfileDigest()).setHomeZone(unit.getHomeZone()).build());return result;
+        return members;
     }
-    record Repair(long afterMs,String afterId,long upperMs,String upperId,boolean scanning,boolean complete,List<String> expired){}
-    Repair repair(Connection c,long stamp)throws Exception {
-        long highMs=upperMs;String highId=upperId;
-        if(!scanning){var tail=db.findAll(c,GlobalQueueUnitRow.class,"state=1 ORDER BY enqueued_ms DESC,unit_id DESC LIMIT 1");highMs=tail.isEmpty()?0:tail.getFirst().getEnqueuedMs();highId=tail.isEmpty()?"":tail.getFirst().getUnitId();}
-        var rows=db.findAll(c,GlobalQueueUnitRow.class,"state=1 AND (enqueued_ms>? OR (enqueued_ms=? AND unit_id>?)) AND (enqueued_ms<? OR (enqueued_ms=? AND unit_id<=?)) ORDER BY enqueued_ms,unit_id LIMIT 32",repairMs,repairMs,repairId,highMs,highMs,highId);
-        Map<String,GlobalQueueUnitRow> locked=new HashMap<>();for(String id:rows.stream().map(GlobalQueueUnitRow::getUnitId).sorted().toList())locked.put(id,find(c,id,true));
-        List<String> expired=new ArrayList<>();long nextMs=repairMs;String nextId=repairId;
-        for(var candidate:rows){var unit=locked.get(candidate.getUnitId());nextMs=candidate.getEnqueuedMs();nextId=candidate.getUnitId();if(unit==null)throw new SQLException("单位修复原件缺失");
-            if(unit.getState()==1){
-                var memberTickets=current(c,unit);
-                boolean memberTerminated=memberTickets.stream().anyMatch(r->r.getState()==4&&r.getFormationId()==0
-                        &&r.getMode()==unit.getMode()&&r.getConfigId()==unit.getConfigId()&&r.getTeamSize()==unit.getTargetSize());
-                if((unit.getExpiresMs()<=stamp||memberTerminated)&&expired.size()<2)expired.add(unit.getUnitId());
-                if(!memberTerminated&&!shape(c,unit,memberTickets).equals(unit))throw new SQLException("单位与原票投影不一致，禁止覆盖原件");
-            }
-            var expected=projections(unit,stamp);var actual=db.findAll(c,GlobalQueueUnitRegionRow.class,"unit_id=? LIMIT 17",unit.getUnitId());
-            if(!new HashSet<>(actual).equals(new HashSet<>(expected))){clear(c,unit.getUnitId());for(var entry:expected)db.insert(c,entry);}
+    /** 有成员的原票已经终止、换成了新票或归了别的单位。 */
+    boolean broken(Connection c,GlobalQueueUnitRow unit)throws SQLException {
+        for(var original:unit.getOriginalTicketsList()){
+            var row=db.findOneByPk(c,GlobalTicketRow.newBuilder().setPlayerId(original.getPlayerId()).build());
+            if(row.isEmpty()||row.get().getState()==4||!row.get().getQueueUnitId().equals(unit.getUnitId())||!row.get().getTicket().equals(original.getTicket()))return true;
         }
-        try(var q=c.prepareStatement("DELETE FROM match_global_queue_unit_region WHERE expires_ms<=? LIMIT 64")){q.setQueryTimeout(1);q.setLong(1,stamp);q.executeUpdate();}
-        if(rows.size()<32){nextMs=0;nextId="";}
-        return new Repair(nextMs,nextId,highMs,highId,rows.size()==32,repaired||rows.size()<32,List.copyOf(expired));
+        return false;
     }
-    void committed(Repair p){repairMs=p.afterMs();repairId=p.afterId();upperMs=p.upperMs();upperId=p.upperId();scanning=p.scanning();repaired=p.complete();}
-    List<GlobalQueueUnitRow> anchors(Connection c,long afterMs,String afterId)throws SQLException {
-        return db.findAll(c,GlobalQueueUnitRow.class,"state=1 AND (enqueued_ms>? OR (enqueued_ms=? AND unit_id>?)) ORDER BY enqueued_ms,unit_id LIMIT 32",afterMs,afterMs,afterId);
+    /** 提交点复核对战的两侧：人人有边、两侧各满、整队不拆、队伍分极差不超过最长等待者的容差。 */
+    private void requireSides(List<GlobalQueueUnitRow> units,GlobalFormationRow formation,long stamp)throws SQLException {
+        Map<Long,Integer> teams=new HashMap<>();for(var member:formation.getMembersList())if(member.getTeamIndex()>1||teams.put(member.getPlayerId(),member.getTeamIndex())!=null)throw new SQLException("对战成员阵营无效");
+        for(var unit:units)if(unit.getOriginalTicketsList().stream().map(ticket->teams.get(ticket.getPlayerId())).distinct().count()!=1||!teams.containsKey(unit.getOriginalTickets(0).getPlayerId()))throw new SQLException("对战整队必须同侧");
+        int perSide=units.getFirst().getTargetSize()/2;
+        if(teams.size()!=perSide*2||teams.values().stream().filter(side->side==0).count()!=perSide)throw new SQLException("对战两侧人数不等");
+        if(!PvpTeamMatchPlanner.commitSpreadValid(units.stream().map(GlobalQueueUnits::party).toList(),stamp,PvpTeamMatchPlanner.DEFAULT_TEAM_BONUS_CENTI,curve(formation.getMode())))throw new SQLException("对战队伍分差超过容差");
     }
-    List<GlobalQueueUnitRow> peers(Connection c,GlobalQueueUnitRow anchor,int region,boolean cross,long stamp,com.game.common.deadline.Deadline deadline)throws SQLException {
-        List<GlobalQueueUnitRow> peers=new ArrayList<>();int remaining=anchor.getTargetSize()-anchor.getMemberCount();
-        for(int size=1;size<=remaining;size++){
-            if(deadline.expired())throw new SQLTimeoutException("整队候选共享预算到期");
-            c.setNetworkTimeout(Runnable::run,(int)Math.max(1,Math.min(1000,deadline.remainingMillis())));
-            String query="SELECT u.unit_id FROM match_global_queue_unit_region r JOIN match_global_queue_unit u ON u.unit_id=r.unit_id AND u.profile_digest=r.profile_digest "
-                +"AND u.mode=r.mode AND u.config_id=r.config_id AND u.target_size=r.target_size AND u.member_count=r.member_count AND u.enqueued_ms=r.enqueued_ms "
-                +"AND u.not_before_ms=r.not_before_ms AND u.expires_ms=r.expires_ms AND u.preferred_region=r.preferred_region AND u.home_zone=r.home_zone "
-                +"WHERE r.region=? AND r.mode=? AND r.config_id=? AND r.target_size=? AND r.member_count=? AND r.max_rtt_ms BETWEEN 1 AND ? "
-                +"AND u.state=1 AND r.expires_ms>? AND r.not_before_ms<=? AND u.unit_id<>? ";
-            if(cross)query+="AND r.enqueued_ms<=? ";else query+="AND r.preferred_region=? ";
-            if(!allowCrossZone){if(anchor.getHomeZone()==0)throw new SQLException("禁跨home的锚点缺真实home");query+="AND r.home_zone=? ";}
-            query+="ORDER BY r.enqueued_ms,r.unit_id LIMIT 5";
-            try(var q=c.prepareStatement(query)){q.setQueryTimeout(1);q.setLong(1,Integer.toUnsignedLong(region));q.setLong(2,Integer.toUnsignedLong(anchor.getMode()));q.setLong(3,Integer.toUnsignedLong(anchor.getConfigId()));q.setInt(4,anchor.getTargetSize());q.setInt(5,size);q.setInt(6,config.hardLatencyMs());
-                q.setLong(7,stamp);q.setLong(8,stamp);q.setString(9,anchor.getUnitId());if(cross)q.setLong(10,Math.max(0,stamp-config.waitSeconds()*1000L));else q.setInt(10,region);if(!allowCrossZone)q.setLong(11,Integer.toUnsignedLong(anchor.getHomeZone()));
-                try(var rows=q.executeQuery()){while(rows.next()){if(deadline.expired())throw new SQLTimeoutException("整队候选共享预算到期");c.setNetworkTimeout(Runnable::run,(int)Math.max(1,Math.min(1000,deadline.remainingMillis())));var unit=find(c,rows.getString(1),false);if(unit==null)throw new SQLException("候选单位在读取间消失");peers.add(unit);}}
-            }
-        }return peers;
-    }
-    static List<GlobalQueueUnitRow> pack(GlobalQueueUnitRow anchor,List<GlobalQueueUnitRow> candidates){
-        int target=anchor.getTargetSize(),left=target-anchor.getMemberCount();
-        if(target<1||target>5||left<0||candidates.size()>25)throw new IllegalArgumentException("单位精确装箱超出预算");
-        List<List<GlobalQueueUnitRow>> dp=new ArrayList<>(Collections.nCopies(left+1,null));dp.set(0,List.of());
-        for(var candidate:candidates){int count=candidate.getMemberCount();if(count<1||count>left)continue;
-            for(int size=left;size>=count;size--)if(dp.get(size)==null&&dp.get(size-count)!=null){var picked=new ArrayList<>(dp.get(size-count));picked.add(candidate);dp.set(size,List.copyOf(picked));}}
-        if(dp.get(left)==null)return List.of();var result=new ArrayList<GlobalQueueUnitRow>();result.add(anchor);result.addAll(dp.get(left));return List.copyOf(result);
-    }
-    List<GlobalTicketRow> members(List<GlobalQueueUnitRow> units){return units.stream().flatMap(u->u.getOriginalTicketsList().stream()).toList();}
     /** 调用方已完成全员route/P；先全Team，再原launch，再单位，最后才可拿票/F。 */
     void claim(Connection c,List<GlobalTicketRow> expected,GlobalFormationRow formation)throws Exception {
         var ids=expected.stream().map(GlobalTicketRow::getQueueUnitId).filter(id->!id.isEmpty()).distinct().sorted().toList();if(ids.isEmpty())return;
-        if(expected.stream().anyMatch(t->t.getQueueUnitId().isEmpty()))throw new SQLException("PVE单位不能与无单位的旧票混合成局");
+        if(expected.stream().anyMatch(t->t.getQueueUnitId().isEmpty()))throw new SQLException("排队单位不能与无单位的票混合成局");
         List<GlobalQueueUnitRow> units=new ArrayList<>();for(String id:ids){var unit=find(c,id,false);if(unit==null)throw new SQLException("原单位缺失");units.add(unit);}
-        if(!allowCrossZone){int expectedHome=home(c,expected.getFirst().getPlayerId());for(var member:expected)if(home(c,member.getPlayerId())!=expectedHome)throw new SQLException("最终补位整队home集合违反Team策略");for(var unit:units)if(unit.getHomeZone()!=expectedHome)throw new SQLException("单位home投影与全P真源不同");}
         lockTeams(c,units);
         for(var unit:units.stream().filter(u->!u.getLaunchOriginal().isEmpty()).sorted(Comparator.comparing(u->GlobalTeamLaunchAuthority.original(u.getLaunchOriginal()).getRequest().getRequestId())).toList())
             if(GlobalTeamLaunchAuthority.lock(c,GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal()),unit.getLaunchOriginal(),unit.getOriginalTicketsList())>=4)throw new SQLException("已终局队伍不能再次成局");
@@ -141,23 +105,24 @@ final class GlobalQueueUnits {
         for(var seen:units){var unit=find(c,seen.getUnitId(),true);if(unit==null||unit.getState()!=1||!unit.equals(seen)||unit.getNotBeforeMs()>stamp||unit.getExpiresMs()<=stamp)throw new SQLException("原单位已变化或过期");
             var actual=expected.stream().filter(t->t.getQueueUnitId().equals(unit.getUnitId())).toList();
             if(!actual.equals(unit.getOriginalTicketsList())||actual.size()!=unit.getMemberCount()||unit.getMode()!=formation.getMode()||unit.getConfigId()!=formation.getConfigId())throw new SQLException("禁止拆队、换序或改变原单位");
-            count+=actual.size();db.updateByPk(c,unit.toBuilder().setState(2).setBattleId(formation.getBattleId()).build());clear(c,unit.getUnitId());teamState(c,unit,3,formation.getBattleId(),stamp);
+            count+=actual.size();db.updateByPk(c,unit.toBuilder().setState(2).setBattleId(formation.getBattleId()).build());teamState(c,unit,3,formation.getBattleId(),stamp);
             if(!unit.getLaunchOriginal().isEmpty())directBattle(c,unit,formation.getBattleId());
         }
         if(count!=expected.size()||count!=units.getFirst().getTargetSize())throw new SQLException("完整单位未精确凑满目标人数");
+        if(sided(units.getFirst()))requireSides(units,formation,stamp);
     }
     private static long now(Connection c)throws SQLException {try(var q=c.createStatement();var r=q.executeQuery("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED)")){if(!r.next())throw new SQLException("缺SQL单位时钟");return r.getLong(1);}}
     static void lockTeams(Connection c,List<GlobalQueueUnitRow> units)throws SQLException {
         for(long team:units.stream().map(GlobalQueueUnitRow::getTeamId).filter(id->id!=0).distinct().sorted(Long::compareUnsigned).toList())try(var q=c.prepareStatement("SELECT team_id FROM team_authority WHERE team_id=? FOR UPDATE")){q.setQueryTimeout(3);q.setObject(1,PbMysql.uint64(team));try(var r=q.executeQuery()){if(!r.next())throw new SQLException("完整单位缺Team原件");}}
     }
     private void directBattle(Connection c,GlobalQueueUnitRow unit,long battle)throws Exception {
-        var launch=GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal());var actor=launch.getActor();var key=GlobalMatchStore.directUuidKey(1,actor.getPlayerId(),launch.getRequest().getRequestId());
+        var launch=GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal());var actor=launch.getActor();var key=GlobalMatchStore.directUuidKey(DirectIntentKinds.PLAYER_LAUNCH,actor.getPlayerId(),launch.getRequest().getRequestId());
         var original=db.findOneByPkForUpdate(c,key).orElseThrow();if(original.getBattleId()!=0||original.getCancelled()||!original.getPayload().equals(launch.getRequest().toByteString())||!original.getOwnerAccount().equals(actor.getOwnerAccount())||original.getOwnerRevision()!=actor.getOwnerRevision())throw new SQLException("整队单位direct原意图已改变");
         db.updateByPk(c,original.toBuilder().setBattleId(battle).build());
     }
     private void lockDirects(Connection c,List<GlobalQueueUnitRow> units)throws Exception {
         for(var unit:units.stream().filter(u->!u.getLaunchOriginal().isEmpty()).sorted(Comparator.comparing(GlobalQueueUnitRow::getUnitId)).toList()){
-            var launch=GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal());var key=GlobalMatchStore.directUuidKey(1,launch.getActor().getPlayerId(),launch.getRequest().getRequestId());
+            var launch=GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal());var key=GlobalMatchStore.directUuidKey(DirectIntentKinds.PLAYER_LAUNCH,launch.getActor().getPlayerId(),launch.getRequest().getRequestId());
             var original=db.findOneByPkForUpdate(c,key).orElseThrow();if(!original.getPayload().equals(launch.getRequest().toByteString())||!original.getOwnerAccount().equals(launch.getActor().getOwnerAccount())||original.getOwnerRevision()!=launch.getActor().getOwnerRevision())throw new SQLException("原整队direct载荷变化");
         }
     }
@@ -175,17 +140,20 @@ final class GlobalQueueUnits {
         try(var q=c.prepareStatement("UPDATE team_launch SET state=?,battle_id=?,updated_ms=? WHERE request_id=? AND original_proto=?")){q.setQueryTimeout(3);q.setInt(1,state);q.setObject(2,PbMysql.uint64(battle));q.setLong(3,stamp);q.setString(4,launch.getRequest().getRequestId());q.setBytes(5,unit.getLaunchOriginal().toByteArray());if(q.executeUpdate()!=1)throw new SQLException("整队单位原launch字节发生变化");}
     }
     void closed(Connection c,GlobalQueueUnitRow unit,long stamp)throws Exception {
-        db.updateByPk(c,unit.toBuilder().setState(4).build());clear(c,unit.getUnitId());teamState(c,unit,5,unit.getBattleId(),stamp);
+        db.updateByPk(c,unit.toBuilder().setState(4).build());teamState(c,unit,5,unit.getBattleId(),stamp);
     }
-    void finished(Connection c,GlobalFormationRow f,List<GlobalTicketRow> after,boolean success,long stamp)throws Exception {
+    /** culprit = 确定由自己导致这一局没打成的成员，0 = 没有；他所在的单位关单并点他的名。 */
+    void finished(Connection c,GlobalFormationRow f,List<GlobalTicketRow> after,boolean success,long stamp,long culprit)throws Exception {
         for(String id:after.stream().map(GlobalTicketRow::getQueueUnitId).filter(v->!v.isEmpty()).distinct().sorted().toList()){
             var unit=find(c,id,true);if(unit==null||unit.getState()!=2||unit.getBattleId()!=f.getBattleId())throw new SQLException("终局单位并非原formation");
             Map<Long,GlobalTicketRow> changed=new HashMap<>();after.stream().filter(t->t.getQueueUnitId().equals(id)).forEach(t->changed.put(t.getPlayerId(),t));
             var rows=unit.getOriginalTicketsList().stream().map(t->changed.get(t.getPlayerId())).toList();if(rows.stream().anyMatch(Objects::isNull)||changed.size()!=unit.getMemberCount())throw new SQLException("终局不能只处理部分单位");
             int state=success?3:rows.stream().allMatch(t->t.getState()==1)?1:4;
-            var next=shape(c,unit.toBuilder().setState(state).setBattleId(state==1?0:f.getBattleId()).build(),rows);db.updateByPk(c,next);replace(c,next,stamp);teamState(c,next,state==1?2:success?4:5,next.getBattleId(),stamp);
+            var ended=unit.toBuilder().setState(state).setBattleId(state==1?0:f.getBattleId());
+            if(state==4)ended.setEndReason(com.game.common.player.TeamQueueAuthority.END_MEMBER_NOT_READY).setEndedBy(changed.containsKey(culprit)?culprit:0);
+            var next=shape(c,ended.build(),rows);db.updateByPk(c,next);teamState(c,next,state==1?2:success?4:5,next.getBattleId(),stamp);
             if(state==1&&!unit.getLaunchOriginal().isEmpty()){
-                var launch=GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal());var key=GlobalMatchStore.directUuidKey(1,launch.getActor().getPlayerId(),launch.getRequest().getRequestId());var original=db.findOneByPkForUpdate(c,key).orElseThrow();
+                var launch=GlobalTeamLaunchAuthority.original(unit.getLaunchOriginal());var key=GlobalMatchStore.directUuidKey(DirectIntentKinds.PLAYER_LAUNCH,launch.getActor().getPlayerId(),launch.getRequest().getRequestId());var original=db.findOneByPkForUpdate(c,key).orElseThrow();
                 if(original.getBattleId()!=f.getBattleId())throw new SQLException("重排direct并非原失败formation");db.updateByPk(c,original.toBuilder().setBattleId(0).build());
             }
         }

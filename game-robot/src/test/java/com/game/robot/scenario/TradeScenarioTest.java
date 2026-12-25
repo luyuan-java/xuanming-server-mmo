@@ -43,10 +43,10 @@ class TradeScenarioTest {
     private static final Map<String, String> ENV = Map.of(RobotOptions.PASSWORD_ENV, "p");
 
     @Test
-    void trade子命令_账号带td标签_三个账号等长_缺省范围zone与播种地址() throws Exception {
+    void trade子命令_账号带td标签_三个账号等长_缺省范围global与播种地址() throws Exception {
         RobotOptions options = RobotOptions.parse(List.of("trade", "--run-tag", "x1"), ENV, 0);
         assertThat(options.scenario()).isEqualTo(RobotOptions.Scenario.TRADE);
-        assertThat(options.tradeScope()).as("Q9：缺省 zone，与 game-trade 的 application.yaml 一致").isEqualTo(MarketScope.MARKET_SCOPE_ZONE);
+        assertThat(options.tradeScope()).as("缺省与 game-trade 的 application.yaml 一致").isEqualTo(MarketScope.MARKET_SCOPE_GLOBAL);
         assertThat(options.tradeAdminUrl()).isEqualTo("http://127.0.0.1:18111");
         String a = TradeScenario.accountName(options.accountPrefix(), options.runTag(), "a");
         assertThat(a).isEqualTo("robot_java_tdx1_a");
@@ -58,16 +58,16 @@ class TradeScenarioTest {
     }
 
     @Test
-    void trade范围_global可选_环境变量可设_命令行优先_其他取值与非http地址报错() throws Exception {
-        assertThat(RobotOptions.parse(List.of("trade", "--trade-scope", "global"), ENV, 0).tradeScope())
-                .isEqualTo(MarketScope.MARKET_SCOPE_GLOBAL);
-        Map<String, String> env = Map.of(RobotOptions.PASSWORD_ENV, "p", "GAME_ROBOT_TRADE_SCOPE", "global",
+    void trade范围_zone可选_环境变量可设_命令行优先_其他取值与非http地址报错() throws Exception {
+        assertThat(RobotOptions.parse(List.of("trade", "--trade-scope", "zone"), ENV, 0).tradeScope())
+                .isEqualTo(MarketScope.MARKET_SCOPE_ZONE);
+        Map<String, String> env = Map.of(RobotOptions.PASSWORD_ENV, "p", "GAME_ROBOT_TRADE_SCOPE", "zone",
                 "GAME_ROBOT_TRADE_ADMIN_URL", "http://10.0.0.5:18111/");
         RobotOptions fromEnv = RobotOptions.parse(List.of("trade"), env, 0);
-        assertThat(fromEnv.tradeScope()).isEqualTo(MarketScope.MARKET_SCOPE_GLOBAL);
+        assertThat(fromEnv.tradeScope()).isEqualTo(MarketScope.MARKET_SCOPE_ZONE);
         assertThat(fromEnv.tradeAdminUrl()).isEqualTo("http://10.0.0.5:18111");
-        assertThat(RobotOptions.parse(List.of("trade", "--trade-scope=zone"), env, 0).tradeScope())
-                .isEqualTo(MarketScope.MARKET_SCOPE_ZONE);
+        assertThat(RobotOptions.parse(List.of("trade", "--trade-scope=global"), env, 0).tradeScope())
+                .isEqualTo(MarketScope.MARKET_SCOPE_GLOBAL);
         assertThatThrownBy(() -> RobotOptions.parse(List.of("trade", "--trade-scope", "Zone"), ENV, 0))
                 .isInstanceOf(UsageException.class).hasMessageContaining("--trade-scope");
         assertThatThrownBy(() -> RobotOptions.parse(List.of("trade", "--trade-scope", "all"), ENV, 0))

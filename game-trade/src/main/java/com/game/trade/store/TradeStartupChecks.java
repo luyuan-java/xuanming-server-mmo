@@ -24,7 +24,7 @@ import org.slf4j.LoggerFactory;
  *   <li><b>sql_mode</b> 必须含 {@code STRICT_TRANS_TABLES}（在连接层兜底「超长文本被静默截断」，§1.1）；</li>
  *   <li>{@code innodb_lock_wait_timeout}（行锁等待）不等于 {@value TradeLimits#LOCK_WAIT_TIMEOUT_SECONDS}（Q7）只告警：单条 SQL 另有 2000 ms 的查询超时兜底；</li>
  *   <li>{@code lock_wait_timeout}（元数据锁等待）在 MySQL 档不等于 {@value TradeLimits#LOCK_WAIT_TIMEOUT_SECONDS} 只告警：连接串漏了它
- *       （例如部署用 {@code SPRING_DATASOURCE_URL} 整串覆盖、没带 sessionVariables）时缺省是一年，语句排在 DDL 的元数据锁后面会一直等，
+ *       （例如部署整串覆盖了连接串、没带 sessionVariables）时缺省是一年，语句排在 DDL 的元数据锁后面会一直等，
  *       客户端读超时断开也撤不回，库端拿到锁后照样执行，成了 gate 放行同会话下一条之后的迟到写（mmorpg client-request-ordering.md §6.1）。
  *       TiDB 档不判：TiDB 把它当只接受不生效的兼容变量（pingcap/tidb {@code pkg/sessionctx/variable/noop.go}），读回的值不说明任何事。</li>
  * </ol>
@@ -67,7 +67,8 @@ public final class TradeStartupChecks {
             throw new IllegalStateException(rejection);
         }
         if (session.lockWaitTimeoutSeconds() != TradeLimits.LOCK_WAIT_TIMEOUT_SECONDS) {
-            log.warn("数据库会话 innodb_lock_wait_timeout={} s，不是约定的 {} s（spring.datasource.url 的 sessionVariables）；单条 SQL 仍有 {} ms 上限",
+            log.warn("Database session innodb_lock_wait_timeout={} s is not the agreed {} s (sessionVariables in spring.datasource.url);"
+                    + " a single statement is still capped at {} ms",
                     session.lockWaitTimeoutSeconds(), TradeLimits.LOCK_WAIT_TIMEOUT_SECONDS, TradeLimits.STORE_OP_TIMEOUT_MS);
         }
         if (metadataLockWaitOffContract(session)) {

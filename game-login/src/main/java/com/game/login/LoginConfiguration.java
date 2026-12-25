@@ -2,21 +2,35 @@ package com.game.login;
 
 import com.game.api.ContentGuardService;
 import com.game.api.DubboGroups;
+import com.game.api.FriendInternalService;
 import com.game.api.GuildInternalService;
+import com.game.api.MailAdminService;
 import com.game.api.MatchInternalService;
+import com.game.api.PlayerInboxService;
 import com.game.api.SceneDirectoryService;
+import com.game.api.SceneHostedPlacementService;
+import com.game.api.TeamInternalService;
+import com.game.api.TradeInternalService;
+import com.game.api.proto.SceneNodeInfo;
+import com.game.api.rpc.NodeRpcClients;
 import com.game.common.compliance.AntiAddictionRules;
 import com.game.common.id.Snowflake;
 import com.game.common.token.DubboCallAuth;
+import com.game.common.token.GateTokenIssuer;
+import com.game.common.token.GateTokens;
 import com.game.contract.MessageIdRegistry;
+import com.game.discovery.NodeDirectory;
 import com.game.discovery.NodeIdLease;
 import com.game.discovery.NodeTypes;
 import com.game.discovery.RedisKeys;
 import com.game.discovery.RedisProperties;
+import com.game.discovery.drain.GateDrainMarks;
+import com.game.discovery.gate.RedisGateSource;
 import com.game.discovery.location.PlayerLocationDirectory;
+import com.game.discovery.presence.HostedRoles;
 import com.game.discovery.presence.PlayerPresenceDirectory;
 import com.game.discovery.presence.PlayerPushes;
-import com.game.discovery.zone.ZoneMergeFence;
+import com.game.discovery.zone.MergedZoneCache;
 import com.game.login.account.AccountLogin;
 import com.game.login.auth.AppleRevokerClient;
 import com.game.login.auth.DevPasswordRule;
@@ -43,6 +57,7 @@ import com.game.login.character.TableCharacterRules;
 import com.game.login.compliance.AccountDeletionService;
 import com.game.login.compliance.AntiAddictionGate;
 import com.game.login.compliance.ComplianceProperties;
+import com.game.login.compliance.CraftProxyStallPurge;
 import com.game.login.compliance.NppaClient;
 import com.game.login.compliance.NppaLedger;
 import com.game.login.compliance.NppaQuota;
@@ -57,9 +72,11 @@ import com.game.login.dispatch.LoginWorkerPool;
 import com.game.login.handler.CreatePlayerHandler;
 import com.game.login.handler.DisconnectHandler;
 import com.game.login.handler.EnterGameHandler;
+import com.game.login.handler.GateMigrationHandler;
 import com.game.login.handler.LeaveGameHandler;
 import com.game.login.handler.LoginHandler;
 import com.game.login.handler.RefreshTokenHandler;
+import com.game.login.hosted.HostedHomingReconciler;
 import com.game.login.metrics.LoginMetrics;
 import com.game.login.ownership.OwnerTakeovers;
 import com.game.login.ownership.RedisOwnerTakeovers;
@@ -70,6 +87,8 @@ import com.game.login.token.RedisLoginTokens;
 import com.game.player.store.PlayerStore;
 import com.game.proto.content_guard.CheckTextRequest;
 import com.game.proto.content_guard.TextScene;
+import com.game.proto.rolefence.PurgeRemovedRoleRequest;
+import com.game.proto.rolefence.RoleFenceState;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -87,8 +106,12 @@ import org.redisson.config.ConstantDelay;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.LivenessState;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 /**
  * game-login 的装配。所有依赖显式经构造参数传入业务类；这里是唯一读配置、碰全局单例（配表）与外部系统的地方。
@@ -108,6 +131,7 @@ public class LoginConfiguration {
     static final int WORKER_MAX = Snowflake.MAX_WORKER;
     static final Duration LEASE_TTL = Duration.ofSeconds(15);
     static final Duration WORKER_DRAIN_TIMEOUT = Duration.ofSeconds(15);
+    static final String GATE_TOKEN_SECRET_ENV = "GAME_GATE_TOKEN_SECRET";
     static final Duration IN_FLIGHT_TTL = Duration.ofSeconds(15);
 
     /**
@@ -128,6 +152,31 @@ public class LoginConfiguration {
             parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
                     org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
     private MatchInternalService matchInternal;
+
+    @DubboReference(group = DubboGroups.TRADE, check = false, url = "${game.dubbo.trade-url:}", timeout = 3000, retries = 0,
+            parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                    org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
+    private TradeInternalService tradeInternal;
+
+    @DubboReference(group = DubboGroups.INBOX, check = false, url = "${game.dubbo.inbox-url:}", timeout = 3000, retries = 0,
+            parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                    org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
+    private PlayerInboxService playerInbox;
+
+    @DubboReference(group = DubboGroups.FRIEND, check = false, url = "${game.dubbo.friend-url:}", timeout = 3000, retries = 0,
+            parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                    org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
+    private FriendInternalService friendInternal;
+
+    @DubboReference(group = DubboGroups.MAIL, check = false, url = "${game.dubbo.mail-url:}", timeout = 3000, retries = 0,
+            parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                    org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
+    private MailAdminService mailAdmin;
+
+    @DubboReference(group = DubboGroups.TEAM, check = false, url = "${game.dubbo.team-url:}", timeout = 3000, retries = 0,
+            parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                    org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
+    private TeamInternalService teamInternal;
 
     @Bean
     public MessageIdRegistry messageIdRegistry() {
@@ -317,7 +366,11 @@ public class LoginConfiguration {
                     .setConnectTimeout(redisProps.connectTimeoutMs())
                     .setTimeout(redisProps.timeoutMs())
                     .setRetryAttempts(redisProps.retryAttempts())
-                    .setRetryDelay(new ConstantDelay(Duration.ofMillis(redisProps.retryDelayMs())));
+                    .setRetryDelay(new ConstantDelay(Duration.ofMillis(redisProps.retryDelayMs())))
+                    // 只有 login 工作线程在上面同步读一个键：同时在途的命令不会多过线程数，也不订阅
+                    .setConnectionPoolSize(props.workerThreads())
+                    .setConnectionMinimumIdleSize(1)
+                    .setSubscriptionConnectionPoolSize(1);
             String redisPassword = env.apply(LoginAuthProperties.SATOKEN_REDIS_PASSWORD_ENV);
             if (redisPassword != null && !redisPassword.isEmpty()) {
                 server.setPassword(redisPassword);
@@ -393,14 +446,17 @@ public class LoginConfiguration {
     }
 
     /**
-     * 雪花 worker 租约。租约无效（丢失，或续期滞后超过 2/3 TTL）期间 {@link PlayerIdGenerator} 拒绝发号，
-     * 建角回 2060（登录 / 进游戏不受影响）；续期滞后恢复后自动恢复，丢失则需重启。
+     * 雪花 worker 租约。租约无效（Redis 中断、续期滞后超过 2/3 TTL，或已丢失）期间 {@link PlayerIdGenerator} 拒绝发号，
+     * 建角回 2060（登录 / 进游戏不受影响）；Redis 恢复后续上原号，自动恢复。号被别的实例占走才算丢失，存活探针随即失败，由 K8s 换一个进程重新占号。
      */
     @Bean(destroyMethod = "close")
-    public NodeIdLease playerIdLease(RedissonClient redis, RedisKeys redisKeys, ScheduledExecutorService loginLeaseScheduler) {
-        return NodeIdLease.acquire(redis, redisKeys, loginLeaseScheduler, NodeTypes.LOGIN, PLAYER_ID_LEASE_SCOPE,
-                WORKER_MIN, WORKER_MAX, UUID.randomUUID().toString(), LEASE_TTL,
-                () -> log.error("player_id 雪花 worker 租约丢失：停止建角（新的 CreatePlayer 一律失败），需要重启本进程"));
+    public NodeIdLease playerIdLease(RedissonClient redis, RedisKeys redisKeys, ScheduledExecutorService loginLeaseScheduler,
+                                     ApplicationEventPublisher events) {
+        return NodeIdLease.acquireRecoverable(redis, redisKeys, loginLeaseScheduler, NodeTypes.LOGIN, PLAYER_ID_LEASE_SCOPE,
+                WORKER_MIN, WORKER_MAX, UUID.randomUUID().toString(), LEASE_TTL, () -> {
+                    log.error("player_id worker taken by another instance: CreatePlayer fails until this process is restarted");
+                    AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);
+                });
     }
 
     @Bean
@@ -409,23 +465,16 @@ public class LoginConfiguration {
         return new PlayerIdGenerator(new Snowflake(playerIdLease.nodeId()), playerIdLease::isValid);
     }
 
-    /** 兼容既有 6 参调用（如接线单测）。 */
-    public AccountLogin accountLogin(LoginAuthenticator authenticator, PlayerStore store, LoginTokens loginTokens,
-                                     LoginDevices loginDevices, RedissonClient redis, RedisKeys redisKeys) {
-        return new AccountLogin(authenticator, store, loginTokens, loginDevices,
-                InFlightKeys.distributed(redis, account -> redisKeys.loginInFlight("account", account), IN_FLIGHT_TTL),
-                null, true);
-    }
-
     /** 登录主流程（TCP 48 与 HTTP 登录共用，同一份跨实例账号在途闸门，挂载可选防沉迷门禁与通行证核对）。 */
     @Bean
     public AccountLogin accountLogin(LoginAuthenticator authenticator, PlayerStore store, LoginTokens loginTokens,
                                      LoginDevices loginDevices, RedissonClient redis, RedisKeys redisKeys,
                                      ObjectProvider<AntiAddictionGate> antiAddictionGate,
-                                     ObjectProvider<PassportSessionEnforcer> passportEnforcer) {
+                                     ObjectProvider<PassportSessionEnforcer> passportEnforcer,
+                                     MergedZoneCache mergedZones) {
         return new AccountLogin(authenticator, store, loginTokens, loginDevices,
                 InFlightKeys.distributed(redis, account -> redisKeys.loginInFlight("account", account), IN_FLIGHT_TTL),
-                antiAddictionGate.getIfAvailable(), true)
+                antiAddictionGate.getIfAvailable(), true, mergedZones::current)
                 .withPassportEnforcer(passportEnforcer.getIfAvailable());
     }
 
@@ -484,6 +533,8 @@ public class LoginConfiguration {
                                                          ObjectProvider<AppleRevokerClient> appleRevoker,
                                                          ObjectProvider<PassportAdminClient> passportAdmin,
                                                          ComplianceProperties compliance,
+                                                         javax.sql.DataSource source,
+                                                         RedissonClient redis, RedisKeys redisKeys,
                                                          MeterRegistry meterRegistry) {
         var del = compliance.getDeletion();
         List<java.util.function.LongPredicate> cleanups = new java.util.ArrayList<>();
@@ -493,6 +544,23 @@ public class LoginConfiguration {
         if (matchInternal != null) {
             cleanups.add(pid -> Boolean.TRUE.equals(matchInternal.purgeRemovedRole(pid).join()));
         }
+        if (tradeInternal != null) {
+            cleanups.add(pid -> Boolean.TRUE.equals(tradeInternal.purgeRemovedRole(pid).join()));
+        }
+        if (playerInbox != null) {
+            cleanups.add(pid -> !playerInbox.purgeRemovedRole(PurgeRemovedRoleRequest.newBuilder()
+                    .setState(RoleFenceState.newBuilder().setPlayerId(pid)).build()).join().getRetry());
+        }
+        if (friendInternal != null) {
+            cleanups.add(pid -> Boolean.TRUE.equals(friendInternal.purgeRemovedRole(pid).join()));
+        }
+        if (mailAdmin != null) {
+            cleanups.add(pid -> Boolean.TRUE.equals(mailAdmin.purgeRemovedRole(pid).join()));
+        }
+        if (teamInternal != null) {
+            cleanups.add(pid -> Boolean.TRUE.equals(teamInternal.purgeRemovedRole(pid).join()));
+        }
+        cleanups.add(new CraftProxyStallPurge(source, redis, redisKeys));
         PassportAdminClient admin = passportAdmin.getIfAvailable();
         return new AccountDeletionService(store, loginTokens, ownerTakeovers, RoleDeletionPrecheck.SQL_FULL,
                 del.getCoolingOff(), appleRevoker.getIfAvailable(), del.isExecutorEnabled(), meterRegistry)
@@ -561,13 +629,15 @@ public class LoginConfiguration {
                 .withPassportEnforcer(passportEnforcer.getIfAvailable());
     }
 
-    /**
-     * 合服围栏的读侧（建角的检查点 F1、进游戏落地路径的检查点 F2）。批次 7.3 之前 Java 版没有合服，恒放行；
-     * 7.3 把这个 bean 换成读 Redis 的实现（zone-merge-spec §2.6），调用方不动。
-     */
+    /** 合服映射：角色列表、按区数角色、角色交易核对里的归属区都按它解析成最终区。 */
+    @Bean(destroyMethod = "close")
+    public MergedZoneCache mergedZoneCache(javax.sql.DataSource source, MeterRegistry meterRegistry) {
+        return new MergedZoneCache(source, meterRegistry);
+    }
+
     @Bean
-    public ZoneMergeFence zoneMergeFence(javax.sql.DataSource source,LoginWorkerPool workers) {
-        return new com.game.discovery.zone.SqlZoneMergeFence(source,workers);
+    public com.game.login.handler.ZoneCreateRolePolicy zoneCreateRolePolicy(javax.sql.DataSource source) {
+        return new com.game.login.handler.ZoneCreateRolePolicy.SqlCached(source);
     }
 
     /**
@@ -575,32 +645,19 @@ public class LoginConfiguration {
      * login 不分 zone，一个进程服务全部 zone 的 gate。
      */
     @Bean
-    public com.game.login.handler.ZoneCreateRolePolicy zoneCreateRolePolicy(javax.sql.DataSource source) {
-        return new com.game.login.handler.ZoneCreateRolePolicy.SqlCached(source);
-    }
-
-    /** 兼容既有 9 参调用（如接线单测）。 */
     public CreatePlayerHandler createPlayerHandler(PlayerStore store, CharacterRules characterRules,
                                                    PlayerIdGenerator playerIds, LoginProperties props,
                                                    LoginMetrics loginMetrics, AccountLogin accountLogin,
-                                                   ZoneMergeFence zoneMergeFence, RedissonClient redis,
-                                                   RedisKeys redisKeys) {
-        return createPlayerHandler(store, characterRules, playerIds, props, loginMetrics, accountLogin,
-                zoneMergeFence, redis, redisKeys, (CreatePlayerHandler.TextGuard) null,
-                com.game.login.handler.ZoneCreateRolePolicy.OPEN);
-    }
-
-    @Bean
-    public CreatePlayerHandler createPlayerHandler(PlayerStore store, CharacterRules characterRules,
-                                                   PlayerIdGenerator playerIds, LoginProperties props,
-                                                   LoginMetrics loginMetrics, AccountLogin accountLogin,
-                                                   ZoneMergeFence zoneMergeFence, RedissonClient redis,
-                                                   RedisKeys redisKeys,
+                                                   RedissonClient redis, RedisKeys redisKeys,
                                                    ObjectProvider<CreatePlayerHandler.TextGuard> textGuard,
-                                                   ObjectProvider<com.game.login.handler.ZoneCreateRolePolicy> createRolePolicy) {
-        return createPlayerHandler(store, characterRules, playerIds, props, loginMetrics, accountLogin,
-                zoneMergeFence, redis, redisKeys, resolveTextGuard(textGuard.getIfAvailable(), props),
-                createRolePolicy.getIfAvailable(() -> com.game.login.handler.ZoneCreateRolePolicy.OPEN));
+                                                   ObjectProvider<com.game.login.handler.ZoneCreateRolePolicy> createRolePolicy,
+                                                   MergedZoneCache mergedZones) {
+        SecureRandom random = new SecureRandom();
+        return new CreatePlayerHandler(store, characterRules, playerIds, () -> random.nextInt(256),
+                props.maxPlayersPerAccount(), loginMetrics, accountLogin::renewDevice,
+                InFlightKeys.distributed(redis, account -> redisKeys.loginInFlight("create", account), IN_FLIGHT_TTL),
+                resolveTextGuard(textGuard.getIfAvailable(), props),
+                createRolePolicy.getIfAvailable(() -> com.game.login.handler.ZoneCreateRolePolicy.OPEN), mergedZones::current);
     }
 
     static CreatePlayerHandler.TextGuard resolveTextGuard(CreatePlayerHandler.TextGuard configured, LoginProperties props) {
@@ -613,25 +670,14 @@ public class LoginConfiguration {
         };
     }
 
-    private CreatePlayerHandler createPlayerHandler(PlayerStore store, CharacterRules characterRules,
-                                                    PlayerIdGenerator playerIds, LoginProperties props,
-                                                    LoginMetrics loginMetrics, AccountLogin accountLogin,
-                                                    ZoneMergeFence zoneMergeFence, RedissonClient redis,
-                                                    RedisKeys redisKeys, CreatePlayerHandler.TextGuard textGuard,
-                                                    com.game.login.handler.ZoneCreateRolePolicy createRolePolicy) {
-        SecureRandom random = new SecureRandom();
-        return new CreatePlayerHandler(store, characterRules, playerIds, () -> random.nextInt(256),
-                zoneMergeFence, props.maxPlayersPerAccount(), loginMetrics, accountLogin::renewDevice,
-                InFlightKeys.distributed(redis, account -> redisKeys.loginInFlight("create", account), IN_FLIGHT_TTL),
-                textGuard, createRolePolicy);
-    }
-
     /** 显式开启 game.login.content-guard-enabled=true 时接入内容安全 Dubbo 服务。 */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(name = "game.login.content-guard-enabled", havingValue = "true")
     static class ContentGuardClientConfiguration {
 
-        @org.apache.dubbo.config.annotation.DubboReference(group = DubboGroups.CONTENT_GUARD, url = "${game.dubbo.content-guard-url:}", check = false, timeout = 1500, retries = 0)
+        @org.apache.dubbo.config.annotation.DubboReference(group = DubboGroups.CONTENT_GUARD, url = "${game.dubbo.content-guard-url:}", check = false, timeout = 1500, retries = 0,
+                parameters = {org.apache.dubbo.remoting.Constants.HEARTBEAT_KEY, com.game.api.rpc.DubboReconnectParameters.HEARTBEAT_MS,
+                        org.apache.dubbo.remoting.Constants.LEAST_RECONNECT_DURATION_KEY, com.game.api.rpc.DubboReconnectParameters.LEAST_RECONNECT_MS})
         private ContentGuardService contentGuardService;
 
         @Bean
@@ -661,44 +707,44 @@ public class LoginConfiguration {
     }
 
     /**
-     * 进游戏。去向按位置记录与连接握手时的票据定（批次 5.4：持票者校验、票据钉 zone、登录期重定向 GO-5）；
-     * 落地路径上问合服围栏（检查点 F2，判角色的归属区）。{@code game.zone-id} 只在会话没带 zone 时兜底。
+     * 进游戏。去向按位置记录与连接握手时的票据定（批次 5.4：持票者校验、票据钉 zone、登录期重定向 GO-5）。
+     * {@code game.zone-id} 只在会话没带 zone 时兜底。
      * 整条链（含登录期重定向没成时的回落）按 {@code game.login.enter-game-budget} 收紧，赶在 gate 调 login 的超时之前应答。
      */
-    /** 兼容既有 10 参调用（如接线单测）。 */
-    public EnterGameHandler enterGameHandler(PlayerStore store, OwnerTakeovers ownerTakeovers, RedissonClient redis,
-                                             RedisKeys redisKeys, LoginWorkerPool loginWorkerPool, LoginProperties props,
-                                             LoginMetrics loginMetrics, AccountLogin accountLogin,
-                                             ZoneMergeFence zoneMergeFence, int zoneId) {
-        return enterGameHandler(store, ownerTakeovers, redis, redisKeys, loginWorkerPool, props, loginMetrics,
-                accountLogin, zoneMergeFence, (AntiAddictionGate) null, zoneId);
-    }
-
     @Bean
     public EnterGameHandler enterGameHandler(PlayerStore store, OwnerTakeovers ownerTakeovers, RedissonClient redis,
                                              RedisKeys redisKeys, LoginWorkerPool loginWorkerPool, LoginProperties props,
                                              LoginMetrics loginMetrics, AccountLogin accountLogin,
-                                             ZoneMergeFence zoneMergeFence, ObjectProvider<AntiAddictionGate> antiAddictionGate,
+                                             ObjectProvider<AntiAddictionGate> antiAddictionGate,
                                              @Value("${game.zone-id:1}") int zoneId) {
-        return enterGameHandler(store, ownerTakeovers, redis, redisKeys, loginWorkerPool, props, loginMetrics,
-                accountLogin, zoneMergeFence, antiAddictionGate.getIfAvailable(), zoneId);
-    }
-
-    private EnterGameHandler enterGameHandler(PlayerStore store, OwnerTakeovers ownerTakeovers, RedissonClient redis,
-                                              RedisKeys redisKeys, LoginWorkerPool loginWorkerPool, LoginProperties props,
-                                              LoginMetrics loginMetrics, AccountLogin accountLogin,
-                                              ZoneMergeFence zoneMergeFence, AntiAddictionGate antiAddictionGate,
-                                              int zoneId) {
         Duration enterLockTtl = props.enterGameBudget().plusSeconds(10);
         if (enterLockTtl.compareTo(IN_FLIGHT_TTL) < 0) {
             enterLockTtl = IN_FLIGHT_TTL;
         }
         return new EnterGameHandler(store, sceneDirectory, ownerTakeovers, loginWorkerPool, zoneId,
                 props.sceneAssignTimeout(), props.ownerClaimWait(), loginMetrics, accountLogin::renewDevice,
-                new PlayerLocationDirectory(redis, redisKeys)::find, zoneMergeFence, props.enterGameBudget(),
+                new PlayerLocationDirectory(redis, redisKeys)::find, props.enterGameBudget(),
                 InFlightKeys.distributed(redis, playerId -> redisKeys.loginInFlight("enter", Long.toUnsignedString(playerId)),
                         enterLockTtl))
-                .withAntiAddictionGate(antiAddictionGate);
+                .withAntiAddictionGate(antiAddictionGate.getIfAvailable());
+    }
+
+    /** 直连 scene 节点的托管落点入口；引用按节点建，久不用由归位对账回收。 */
+    @Bean(destroyMethod = "close")
+    public NodeRpcClients<SceneHostedPlacementService> hostedPlacementClients() {
+        return new NodeRpcClients<>("game-login-scene", SceneHostedPlacementService.class, DubboGroups.SCENE_HOSTED,
+                HostedHomingReconciler.CALL_TIMEOUT, "login-hosted-connect");
+    }
+
+    /** 离线托管归位：把没有节点负责的托管角色放回他所在的区。 */
+    @Bean
+    public HostedHomingReconciler hostedHomingReconciler(RedissonClient redis, RedisKeys redisKeys, PlayerStore store,
+                                                         LoginMetrics loginMetrics,
+                                                         NodeRpcClients<SceneHostedPlacementService> hostedPlacementClients,
+                                                         MergedZoneCache mergedZones) {
+        return new HostedHomingReconciler(new HostedRoles(redis, redisKeys), store, sceneDirectory,
+                new NodeDirectory<>(redis, redisKeys, NodeTypes.SCENE, SceneNodeInfo.parser()), hostedPlacementClients,
+                loginMetrics, mergedZones::current, System::currentTimeMillis);
     }
 
     /**
@@ -708,6 +754,26 @@ public class LoginConfiguration {
     @Bean
     public DubboCallAuth dubboCallAuth() {
         return DubboCallAuth.requireFromEnvValue(System.getenv(DubboCallAuth.SECRET_ENV));
+    }
+
+    /**
+     * 替排空中的 gate 签迁移票。密钥与 game-gateway、game-scene-manager、game-gate 同一把、同一种取法（原值按 UTF-8，不去空白）；
+     * 没配时照常启动、只是一张都不签（同 Go）：这只影响计划内换 gate，不该挡住登录。
+     */
+    @Bean
+    public GateMigrationHandler gateMigrationHandler(RedissonClient redis, RedisKeys redisKeys, LoginMetrics loginMetrics,
+                                                     Environment environment,
+                                                     @Value("${game.login.gate-migration-enabled:true}") boolean enabled) {
+        String secret = environment.getProperty(GATE_TOKEN_SECRET_ENV);
+        boolean hasSecret = secret != null && !secret.isBlank();
+        if (enabled && !hasSecret) {
+            log.error("{} is not set: this login will not sign gate migration tickets, draining gates keep their players",
+                    GATE_TOKEN_SECRET_ENV);
+        }
+        return new GateMigrationHandler(enabled, new RedisGateSource(redis, redisKeys),
+                new GateDrainMarks(redis, redisKeys)::draining,
+                hasSecret ? new GateTokenIssuer(GateTokens.ofUtf8(secret), Clock.systemUTC(), new SecureRandom()) : null,
+                loginMetrics);
     }
 
     @Bean

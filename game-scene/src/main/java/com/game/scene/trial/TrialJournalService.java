@@ -185,7 +185,6 @@ public final class TrialJournalService {
         int vowMask = facts.getChallengeVowMask();
         if ((entry.getSourceKind() == 1 || entry.getSourceKind() == 2)
                 && TrialJournalRules.isPlayerVictory(settlement.getOutcome(), settlement.getPlayerTeamIndex())) {
-            long achievedAtMs = settlement.getFinishedAtMs() != 0L ? settlement.getFinishedAtMs() : nowMs;
             int totalRounds = settlement.getTotalRounds();
             if (TrialJournalRules.isSoloTrial(facts)) {
                 TrialJournalEntryRecordState existing = findEntryRecord(candidate, entry.getId(), facts.getTrialRuleVersion());
@@ -198,7 +197,6 @@ public final class TrialJournalService {
                             .setSeasonSealId(facts.getUsedSeasonSealId());
                     TrialJournalSoloRecordState.Builder solo = TrialJournalSoloRecordState.newBuilder()
                             .setBestRounds(totalRounds)
-                            .setAchievedAtMs(achievedAtMs)
                             .setLoadout(loadout)
                             .setBattleId(settlement.getBattleId());
                     if (existing != null && existing.hasSoloBest()) {
@@ -216,7 +214,6 @@ public final class TrialJournalService {
                     TrialJournalCoopRecordState.Builder coop = TrialJournalCoopRecordState.newBuilder()
                             .setBestRounds(totalRounds)
                             .setPartySize(facts.getInitialHumanCount())
-                            .setAchievedAtMs(achievedAtMs)
                             .setPetTableId(facts.getUsedPetTableId())
                             .setBattleId(settlement.getBattleId());
                     int maxNames = Math.min(facts.getTeammateNamesCount(), TrialJournalRules.MAX_COOP_TEAMMATES);

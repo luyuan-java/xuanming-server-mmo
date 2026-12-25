@@ -1,5 +1,6 @@
 package com.game.match.spectate;
 
+import com.game.common.release.ReleaseTrack;
 import com.game.match.proto.BattlePlacement;
 import com.game.proto.BattleActivityContext;
 import com.game.proto.CreateBattleRequest;
@@ -109,6 +110,11 @@ public final class SpectateVisibilityPolicy {
     /** 只认 PUBLIC：{@code UNSPECIFIED}（漏填 / 老发送方）、PRIVATE 与认不出的值一律不可观战（fail-closed）。 */
     public static boolean isPublic(eSpectateVisibility visibility) {
         return visibility == eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC;
+    }
+
+    /** 发布轨道：稳定会话不看金丝雀战斗服上的对局，否则会被连到金丝雀节点；金丝雀会话两边都能看。 */
+    public static boolean sameTrack(ReleaseTrack viewer, BattlePlacement placement) {
+        return viewer.isCanary() || !placement.getCanary();
     }
 
     /** 落点记录里冻结的可见性（{@code BattlePlacement.spectate_visibility} 存的是枚举数值，口径同 {@link #isPublic(eSpectateVisibility)}）。 */

@@ -6,11 +6,11 @@ import com.game.common.sql.testing.AuthoritySqlFixture;
 import com.game.discovery.sql.AuthorityDataSourcePolicy;
 import com.game.player.store.*;
 import com.game.player.store.state.PlayerState;
+import com.game.scene.audit.SaveAudit;
 import com.game.scene.world.PlayerSave;
 import com.game.scene.world.Vec3;
 import java.sql.Connection;
 import java.time.Duration;
-import java.util.List;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
@@ -29,7 +29,7 @@ class SceneMaintenanceDrainTiDbTest {
         String source=UUID.randomUUID().toString();
         var options=AuthoritySqlFixture.Options.fromEnvironment(root,
                 System.getProperty("game.it.mysql.user","root"),
-                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jscenedrain",false,List.of(1));
+                System.getenv().getOrDefault("GAME_MYSQL_PASSWORD",""),"jscenedrain",false);
         // prepare在schema回调期间维持UNKNOWN；种子提交未明时保留本实例原件，不由close误清理。
         try(var fixture=AuthoritySqlFixture.prepareWithPlayerSchema(options,(connection,principal)->{
                 seedOnlinePlayer(connection,player,source);
@@ -40,7 +40,7 @@ class SceneMaintenanceDrainTiDbTest {
             var store=new PlayerStore(playerMapper(pool),System::currentTimeMillis,new DataSourceTransactionManager(pool));
             var row=store.findPlayer(player).orElseThrow();var state=store.loadState(player);
             var recovery=new FinalSaveRecovery(store,Runnable::run,Runnable::run,source,System::currentTimeMillis);
-            recovery.submit(new PlayerSave(player,row.getOwnerEpoch(),Math.toIntExact(row.getLevel()),row.getSceneConfigId(),new Vec3(row.getPosX(),row.getPosY(),row.getPosZ()),state),ignored->{});
+            recovery.submit(new PlayerSave(player,row.getOwnerEpoch(),Math.toIntExact(row.getLevel()),row.getSceneConfigId(),new Vec3(row.getPosX(),row.getPosY(),row.getPosZ()),state),SaveAudit.NONE,ignored->{});
             assertEquals(0,recovery.awaitRegistered(0));assertTrue(recovery.awaitApplied(0)>0);assertFalse(recovery.stopIfApplied());
             assertEquals(PlayerStore.FinalSaveStatus.ACCEPTED,store.probeFinalSave(player,row.getOwnerEpoch(),Duration.ofSeconds(3)).status());
             recovery.sweep();assertEquals(PlayerStore.FinalSaveStatus.APPLIED,store.probeFinalSave(player,row.getOwnerEpoch(),Duration.ofSeconds(3)).status());

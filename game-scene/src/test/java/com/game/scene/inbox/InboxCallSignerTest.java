@@ -50,4 +50,29 @@ class InboxCallSignerTest {
         assertThatThrownBy(() -> signer.sign(unsigned.toBuilder().setPlayerId(8).build())).isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> new InboxCallSigner("short", () -> 1000)).isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void 赠礼入账回执_答的是这一单且是收件箱签的才采信() {
+        String method = InboxCallContract.ENQUEUE_COSMETIC_GIFT_CREDIT;
+        var signed = signer.sign(CosmeticGiftCreditInboxRequest.newBuilder().setRecipientPlayerId(7).setIssuedAtMs(900)
+                .setCreditPayload(CosmeticGiftCreditPayload.newBuilder().setGiftId(41).build().toByteString()).build());
+        assertThat(verifier.verify(method, signed)).isEqualTo(InboxCallContract.CALLER);
+
+        var reply = CosmeticGiftCreditInboxResponse.newBuilder().setGiftId(41).setRequestDigest(ServiceCallSignatures.digest(signed)).build();
+        var receipt = ServiceCallSignatures.sign(method + "/reply", reply, InboxCallContract.REPLIER, SECRET, 1000);
+        assertThat(signer.verified(signed, receipt)).isSameAs(receipt);
+
+        // 改过内容、没签、拿请求方的身份签，都不作数
+        assertThatThrownBy(() -> signer.verified(signed, receipt.toBuilder().setGiftId(42).build()))
+                .isInstanceOf(SecurityException.class).hasMessage("receipt_not_verified");
+        assertThatThrownBy(() -> signer.verified(signed, reply))
+                .isInstanceOf(SecurityException.class).hasMessage("receipt_not_verified");
+        assertThatThrownBy(() -> signer.verified(signed,
+                ServiceCallSignatures.sign(method + "/reply", reply, InboxCallContract.CALLER, SECRET, 1000)))
+                .isInstanceOf(SecurityException.class).hasMessage("receipt_not_verified");
+        // 签名是真的，答的却是另一单
+        var otherRequest = signed.toBuilder().setRecipientPlayerId(8).build();
+        assertThatThrownBy(() -> signer.verified(otherRequest, receipt))
+                .isInstanceOf(SecurityException.class).hasMessage("receipt_digest_mismatch");
+    }
 }

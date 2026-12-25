@@ -1,5 +1,6 @@
 package com.game.scene.equip;
 
+import com.game.localization.ServerTextIds;
 import com.game.proto.EquipmentArtifactSource;
 import com.game.proto.EquipmentEffects;
 import com.game.proto.SupportEffectSource;
@@ -54,7 +55,10 @@ final class FixedEquipmentEffects {
                 if (affix.getEffect() == 5 || affix.getEffect() == 6) {
                     result.addSupportSources(SupportEffectSource.newBuilder().setKind(1).setEffectKind(affix.getEffect() - 4)
                             .setItemId(item.guid()).setAffixId(affix.getId()).setRawBonusBps(scaledValue)
-                            .setSourceCapBps(affix.getSourceCap()).setName(template.getName() + " · " + affix.getName()));
+                            .setSourceCapBps(affix.getSourceCap())
+                            .setName(ServerTextIds.encode(ServerTextIds.SERVER_SUPPORT_SOURCE_EQUIP_AFFIX_FMT,
+                                    ServerTextIds.encodeTable("Item", template.getId(), "name"),
+                                    ServerTextIds.encodeTable("EquipV1Affix", affix.getId(), "name"))));
                 }
             }
             if (profile == 3) {
@@ -105,7 +109,7 @@ final class FixedEquipmentEffects {
             int used = Math.min(remaining[kind], (int) source.getRawBonusBps());
             source.setEffectiveBonusBps(used);
             remaining[kind] -= used;
-            if (used < source.getRawBonusBps()) source.setReason("装备同类来源上限已截取");
+            if (used < source.getRawBonusBps()) source.setReason(ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_SUPPORT_CAP_TRUNCATED));
         }
         return result.build();
     }

@@ -2,8 +2,15 @@ package com.game.match.spectate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.game.common.deadline.Deadline;
+import com.game.common.release.ReleaseTrack;
 import com.game.match.metrics.MatchMetrics;
 import com.game.match.metrics.MetricLabels;
 import com.game.match.proto.BattlePlacement;
@@ -18,6 +25,8 @@ import com.game.proto.match.MatchMode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -32,7 +41,7 @@ import org.junit.jupiter.api.Test;
 class WatchableListServiceTest {
 
     private static final long T0 = ManualRedisClock.DEFAULT_START_MS;
-    private static final long STALE_MS = 360_000;
+    private static final long STALE_MS = 3_780_000;
     private static final int ONE_V_ONE = MatchMode.MATCH_MODE_1V1_VALUE;
 
     private final List<String> events = new CopyOnWriteArrayList<>();
@@ -41,7 +50,9 @@ class WatchableListServiceTest {
     private final InMemorySpectateStore store = new InMemorySpectateStore(clock, new InMemoryTicketStore(clock), placements, events);
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final MatchMetrics metrics = new MatchMetrics(meters, new MetricLabels(id -> false));
-    private final WatchableListService service = new WatchableListService(store, metrics);
+    /** 每次调用都过了一个缓存周期：除了专门钉缓存的那几条，用例看的都是回源。 */
+    private final AtomicLong pageClock = new AtomicLong();
+    private final WatchableListService service = new WatchableListService(store, metrics, () -> pageClock.addAndGet(WatchableListService.PAGE_TTL_MS));
 
     private static Deadline d() {
         return Deadline.after(2_000);
@@ -62,9 +73,7 @@ class WatchableListServiceTest {
     }
 
     private ListWatchableBattlesResponse list(int limit) {
-        WatchableListService.Result result = service.list(limit, d());
-        assertThat(result).isInstanceOf(WatchableListService.Result.Listed.class);
-        return ((WatchableListService.Result.Listed) result).response();
+        return page(service.list(limit, ReleaseTrack.STABLE));
     }
 
     private static List<Long> ids(ListWatchableBattlesResponse response) {
@@ -128,7 +137,7 @@ class WatchableListServiceTest {
     @Test
     void 分数过期的成员连同落点一起剔除_落点损坏的只跳过不剔除并计异常() {
         register(880230, T0, "好场");
-        register(880231, T0 - STALE_MS - 1, "过期场"); // 落点还在，但分数已出 360 s 的窗口
+        register(880231, T0 - STALE_MS - 1, "过期场"); // 落点还在，但分数已出 3780 s 的窗口
         register(880232, T0 - 500, "坏场");
         placements.corrupt(880232); // 基线的「空壳记录」在 Java 的对应物：落点在但读不成一条好记录
 
@@ -287,7 +296,7 @@ class WatchableListServiceTest {
         register(880320, T0, "好场");
         store.faults.failNext("list");
 
-        WatchableListService.Result result = service.list(0, d());
+        WatchableListService.Result result = service.list(0, ReleaseTrack.STABLE);
 
         assertThat(result).as("空列表在客户端等同于「当前没有可观战的战斗」：基础设施故障不能伪装成它")
                 .isEqualTo(new WatchableListService.Result.IndexUnavailable());
@@ -299,16 +308,6 @@ class WatchableListServiceTest {
     }
 
     @Test
-    void 请求截止已过_读索引即失败_同样回索引不可用() {
-        register(880321, T0, "好场");
-
-        WatchableListService.Result result = service.list(0, Deadline.after(0));
-
-        assertThat(result).isInstanceOf(WatchableListService.Result.IndexUnavailable.class);
-        assertThat(listed("error")).isEqualTo(1.0);
-    }
-
-    @Test
     void 批读落点整批失败_这一页每条都按读记录出错_回变短的列表而不是索引不可用_都不剔除_计record_read_failed() {
         register(880330, T0, "好场一");
         register(880331, T0 - 1, "好场二");
@@ -317,7 +316,7 @@ class WatchableListServiceTest {
         register(880333, T0 - STALE_MS - 9, "过期场");
         store.faults.failNext("readPlacements");
 
-        WatchableListService.Result result = service.list(0, d());
+        WatchableListService.Result result = service.list(0, ReleaseTrack.STABLE);
 
         assertThat(result).isInstanceOf(WatchableListService.Result.Listed.class);
         ListWatchableBattlesResponse response = ((WatchableListService.Result.Listed) result).response();
@@ -336,12 +335,12 @@ class WatchableListServiceTest {
     }
 
     @Test
-    void 存储违约抛出别的异常_原样交给派发器_出口仍只计一次error() {
+    void 存储违约抛出别的异常_交给派发器_出口仍只计一次error() {
         register(880340, T0, "好场");
         IllegalStateException bug = new IllegalStateException("存储的 bug");
         store.faults.failNext("list", bug);
 
-        assertThatThrownBy(() -> service.list(0, d())).isSameAs(bug);
+        assertThatThrownBy(() -> service.list(0, ReleaseTrack.STABLE)).hasCause(bug);
 
         assertThat(listed("error")).isEqualTo(1.0);
         assertThat(listed("ok")).isZero();
@@ -395,13 +394,86 @@ class WatchableListServiceTest {
         list(0);
         list(1);
         store.faults.failNext("list");
-        service.list(0, d());
+        service.list(0, ReleaseTrack.STABLE);
         store.faults.failNext("readPlacements");
-        service.list(0, d());
+        service.list(0, ReleaseTrack.STABLE);
 
         assertThat(listed("ok")).isEqualTo(3.0);
         assertThat(listed("error")).isEqualTo(1.0);
         assertThat(listed("overloaded")).as("过载由处理器记").isZero();
+    }
+
+    // ================================================================ 一秒的缓存
+
+    @Test
+    void 同一秒里谁来看都是同一页_只回源一次_剔除也只发一次_过了一秒才再读() {
+        AtomicLong now = new AtomicLong();
+        WatchableListService cached = new WatchableListService(store, metrics, now::get);
+        register(880380, T0 - 2, "一");
+        store.putWatchable(880381, T0 - 1); // 孤儿
+        store.hang("evictAsync");
+
+        assertThat(ids(page(cached.list(0, ReleaseTrack.STABLE)))).containsExactly(880380L);
+        register(880382, T0, "二");
+        now.set(WatchableListService.PAGE_TTL_MS - 1);
+        assertThat(ids(page(cached.list(20, ReleaseTrack.STABLE)))).as("0 与 20 是同一页").containsExactly(880380L);
+
+        assertThat(store.calls).containsExactly("list(20)", "readPlacements([880381, 880380])", "evictAsync([Missing[battleId=880381]])");
+        assertThat(ids(page(cached.list(1, ReleaseTrack.STABLE)))).as("条数不同是另一页").containsExactly(880382L);
+        now.set(WatchableListService.PAGE_TTL_MS);
+        assertThat(ids(page(cached.list(0, ReleaseTrack.STABLE)))).containsExactly(880382L, 880380L);
+        assertThat(listed("ok")).as("出口按请求计，不按回源计").isEqualTo(4.0);
+    }
+
+    @Test
+    void 读索引失败不缓存_同一秒里下一个请求马上重读() {
+        WatchableListService cached = new WatchableListService(store, metrics, () -> 0L);
+        register(880390, T0, "好场");
+        store.faults.failNext("list");
+
+        assertThat(cached.list(0, ReleaseTrack.STABLE)).isEqualTo(new WatchableListService.Result.IndexUnavailable());
+        assertThat(ids(page(cached.list(0, ReleaseTrack.STABLE)))).containsExactly(880390L);
+    }
+
+    // ================================================================ 高段排位（Go listwatchablebattleslogic.go 的 rankedBudget）
+
+    @Test
+    void 高段排位按巅峰分取前几名_至多半页且不少于十席_其余留给普通局() {
+        List<Long> ranked = LongStream.range(0, 30).mapToObj(i -> 881_129 - i).toList();
+        ranked.forEach(battleId -> placements.put(placement(battleId, T0 - 60_000, "论剑").toBuilder().setMode(MatchMode.MATCH_MODE_PVP_TEAM_VALUE)
+                .setRankedTeamSize(3).setRankedPeakRatingCenti(200_000 + battleId).build()));
+        for (int i = 0; i < 50; i++) {
+            register(881_200 + i, T0 - i, "普通局");
+        }
+        RankedSpectateIndex index = rankedIndex(ranked);
+
+        assertThat(ids(page(service.withRankedIndex(index).list(20, ReleaseTrack.STABLE)))).as("半页是 10 席").hasSize(20)
+                .startsWith(881_129L, 881_128L, 881_127L).contains(881_120L, 881_200L, 881_209L).doesNotContain(881_119L, 881_210L);
+        assertThat(ids(page(service.list(50, ReleaseTrack.STABLE)))).as("半页是 25 席").hasSize(50).contains(881_105L, 881_224L).doesNotContain(881_104L, 881_225L);
+        assertThat(ids(page(service.list(12, ReleaseTrack.STABLE)))).as("不少于 10 席").hasSize(12).contains(881_120L, 881_201L).doesNotContain(881_119L, 881_202L);
+        assertThat(ids(page(service.list(4, ReleaseTrack.STABLE)))).as("页比 10 席还小就全给排位").containsExactly(881_129L, 881_128L, 881_127L, 881_126L);
+    }
+
+    @Test
+    void 排位索引里混进来的不是正式排位_从那把索引摘掉_照样可以作为普通局列出() {
+        register(881_300, T0, "普通局");
+        RankedSpectateIndex index = rankedIndex(List.of(881_300L));
+
+        assertThat(ids(page(service.withRankedIndex(index).list(0, ReleaseTrack.STABLE)))).containsExactly(881_300L);
+        verify(index).remove(881_300L);
+        assertThat(store.calls).as("同一页里一场只读一次落点").containsExactly("list(20)", "readPlacements([881300])");
+        assertThat(store.watchable()).as("只摘排位索引，可观战索引不动").containsExactly("881300");
+    }
+
+    private static RankedSpectateIndex rankedIndex(List<Long> battleIds) {
+        RankedSpectateIndex index = mock(RankedSpectateIndex.class);
+        when(index.activeBattles(anyInt(), anyLong(), any())).thenAnswer(call -> battleIds.stream().limit(call.getArgument(0, Integer.class)).toList());
+        return index;
+    }
+
+    private static ListWatchableBattlesResponse page(WatchableListService.Result result) {
+        assertThat(result).isInstanceOf(WatchableListService.Result.Listed.class);
+        return ((WatchableListService.Result.Listed) result).response();
     }
 
     // ================================================================ 赛事局（mmorpg battle-spectate-tiered-fanout.md §15.6）
@@ -416,7 +488,7 @@ class WatchableListServiceTest {
         }
         tiers.setFeatured(880601L, true, d());
 
-        WatchableListService.Result result = withFeatured.list(0, d());
+        WatchableListService.Result result = withFeatured.list(0, ReleaseTrack.STABLE);
 
         var battles = ((WatchableListService.Result.Listed) result).response().getBattlesList();
         assertThat(battles).extracting(com.game.proto.match.BattleWatchSummary::getBattleId).as("索引次序是新的在前，赛事局插到最前").containsExactly(880601L, 880603L, 880602L);
@@ -434,7 +506,7 @@ class WatchableListServiceTest {
         tiers.setFeatured(880622L, true, d());
         tiers.setFeatured(880621L, true, d());
 
-        WatchableListService.Result result = withFeatured.list(3, d());
+        WatchableListService.Result result = withFeatured.list(3, ReleaseTrack.STABLE);
 
         var battles = ((WatchableListService.Result.Listed) result).response().getBattlesList();
         assertThat(battles).extracting(com.game.proto.match.BattleWatchSummary::getBattleId).as("两场赛事局都不在最新的三场里").containsExactly(880621L, 880622L, 880625L);
@@ -448,7 +520,7 @@ class WatchableListServiceTest {
         store.putWatchable(880631L, T0);
         tiers.setFeatured(880631L, true, d());
 
-        WatchableListService.Result result = new WatchableListService(store, metrics).withFeatured(tiers).list(0, d());
+        WatchableListService.Result result = new WatchableListService(store, metrics).withFeatured(tiers).list(0, ReleaseTrack.STABLE);
 
         assertThat(((WatchableListService.Result.Listed) result).response().getBattlesList())
                 .extracting(com.game.proto.match.BattleWatchSummary::getBattleId).containsExactly(880631L);
@@ -459,7 +531,7 @@ class WatchableListServiceTest {
         com.game.match.testing.InMemorySpectateTierStore tiers = new com.game.match.testing.InMemorySpectateTierStore();
         tiers.setFeatured(880641L, true, d());
 
-        WatchableListService.Result result = new WatchableListService(store, metrics).withFeatured(tiers).list(0, d());
+        WatchableListService.Result result = new WatchableListService(store, metrics).withFeatured(tiers).list(0, ReleaseTrack.STABLE);
 
         assertThat(((WatchableListService.Result.Listed) result).response().getBattlesList()).isEmpty();
         assertThat(tiers.featured(880641L)).isFalse();
@@ -472,7 +544,7 @@ class WatchableListServiceTest {
         store.putWatchable(880611L, T0);
         tiers.failing = true;
 
-        WatchableListService.Result result = new WatchableListService(store, metrics).withFeatured(tiers).list(0, d());
+        WatchableListService.Result result = new WatchableListService(store, metrics).withFeatured(tiers).list(0, ReleaseTrack.STABLE);
 
         assertThat(((WatchableListService.Result.Listed) result).response().getBattlesList())
                 .extracting(com.game.proto.match.BattleWatchSummary::getBattleId).containsExactly(880611L);

@@ -34,7 +34,15 @@ public final class AuthoritySql {
         List<Token> tokens = scan(sql);
         if (tokens.isEmpty()) throw denied("空SQL");
         if (word(tokens,0,"SET")) { deadline(tokens); return Kind.DEADLINE; }
+        // SHOW 只放行一种：读一张表的建表原文。启动核对要看 TiDB 的保留期属性，JDBC 元数据里没有
+        if (word(tokens,0,"SHOW")) {
+            if (tokens.size()!=4 || !word(tokens,1,"CREATE") || !word(tokens,2,"TABLE")) throw denied("only SHOW CREATE TABLE of one table is allowed");
+            identifier(tokens,3); return Kind.READ;
+        }
         int command = 0;
+        // 查询可以整个包在括号里：(SELECT … LIMIT ?) UNION ALL (SELECT … LIMIT ?)；左括号后面只认 SELECT，语句族没有放宽
+        while (command<tokens.size() && tokens.get(command).kind()==TokenKind.PUNCTUATION && tokens.get(command).text().equals("(")) command++;
+        if (command>0 && !word(tokens,command,"SELECT")) throw denied("only a query may start with a parenthesis");
         if (word(tokens,0,"WITH")) {
             int depth = 0; command = -1;
             for (int i=1;i<tokens.size();i++) {

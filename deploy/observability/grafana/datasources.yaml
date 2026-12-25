@@ -1,0 +1,40 @@
+# Loki 与 Tempo 两个数据源，由 kube-prometheus-stack 的 Grafana 按标签自动装进去；Prometheus 数据源（uid prometheus）它自己带。
+# 日志上的 trace_id 点一下跳到 Tempo，Tempo 里的 trace 点一下跳回日志。「$$」是 $ 的转义。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: game-datasources
+  labels: {grafana_datasource: "1"}
+data:
+  game-datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://loki:3100
+        jsonData:
+          maxLines: 2000
+          timeout: 60
+          derivedFields:
+            - name: trace_id
+              matcherType: label
+              matcherRegex: trace_id
+              datasourceUid: tempo
+              url: "$${__value.raw}"
+              urlDisplayLabel: "在 Tempo 里看这条 trace"
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        access: proxy
+        url: http://tempo:3200
+        jsonData:
+          tracesToLogsV2:
+            datasourceUid: loki
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            customQuery: true
+            query: '{service=~".+"} | trace_id="$${__trace.traceId}"'
+          nodeGraph:
+            enabled: true

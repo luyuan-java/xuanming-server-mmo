@@ -3,17 +3,17 @@ package com.game.team.store;
 import com.game.team.proto.TeamRecord;
 
 /**
- * 一次 S_READ 的结果：玩家索引与某队记录出自同一次原子读（基线 store.go:110-121；视图同源的前提，team-spec §4.1）。
+ * 一次读的结果：玩家索引与某队记录出自同一个数据库快照（基线 store.go；视图同源的前提，team-spec §4.1）。
  * 所有 id、epoch、ver、时间都是无符号 64 位。
  *
  * @param playerId         读的是谁的索引
  * @param playerTeamId     玩家索引当前 tid；0 = 无队（含索引缺失）
- * @param playerEpoch      玩家索引的 epoch；索引缺失时为 {@code nowMs}（不回退，见 {@link TeamScript#READ}）
+ * @param playerEpoch      玩家索引的 epoch；从没进过队为 0
  * @param teamId           本次读的队伍
- * @param version          记录的 ver；0 = 记录不存在
- * @param record           记录；不存在为 null
- * @param recordTtlSeconds 记录剩余 TTL（秒）：-2 不存在 / -1 没有 TTL
- * @param nowMs            Redis TIME（毫秒）：规则层的 now
+ * @param version          记录的 ver；0 = 从没有过这支队伍（解散后留着墓碑，ver 不归零）
+ * @param record           记录；不存在或已解散为 null
+ * @param recordTtlSeconds 离闲置解散还剩多少秒（向上取整，0 = 已到期）；-2 = 没有这支队伍
+ * @param nowMs            数据库时钟（毫秒）：规则层的 now
  */
 public record Snapshot(long playerId, long playerTeamId, long playerEpoch, long teamId, long version, TeamRecord record,
                        long recordTtlSeconds, long nowMs) {

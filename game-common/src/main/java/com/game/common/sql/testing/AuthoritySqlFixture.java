@@ -8,7 +8,6 @@ import com.google.protobuf.*;
 import javax.sql.DataSource;
 import java.io.*;
 import java.nio.*;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.*;
@@ -17,11 +16,11 @@ import java.util.*;
 
 /** 只由隔离测试显式调用，无Spring bean和普通服务默认入口；沿用正式DDL、proto与注册摘要。 */
 public final class AuthoritySqlFixture implements AutoCloseable {
-    public record Options(String root,String adminUser,String adminPassword,String prefix,boolean allowMySql,Path receipts,byte[] physical,String primitive,byte[] qualification,List<Integer> zones){
-        public Options{physical=physical.clone();qualification=qualification.clone();zones=List.copyOf(zones);}
+    public record Options(String root,String adminUser,String adminPassword,String prefix,boolean allowMySql,Path receipts,byte[] physical,String primitive,byte[] qualification){
+        public Options{physical=physical.clone();qualification=qualification.clone();}
         @Override public byte[] physical(){return physical.clone();}@Override public byte[] qualification(){return qualification.clone();}
-        public static Options fromEnvironment(String root,String user,String password,String prefix,boolean allowMySql,List<Integer> zones)throws SQLException{
-            try{return new Options(root,user,password,prefix,allowMySql,Path.of(required("MMORPG_SQL_FIXTURE_RECEIPT_DIR")),HexFormat.of().parseHex(required("MMORPG_SQL_FIXTURE_PHYSICAL_AUTHORITY_SHA256")),required("MMORPG_SQL_FIXTURE_LOCK_PRIMITIVE"),HexFormat.of().parseHex(required("MMORPG_SQL_FIXTURE_LOCK_QUALIFICATION_SHA256")),zones);}
+        public static Options fromEnvironment(String root,String user,String password,String prefix,boolean allowMySql)throws SQLException{
+            try{return new Options(root,user,password,prefix,allowMySql,Path.of(required("MMORPG_SQL_FIXTURE_RECEIPT_DIR")),HexFormat.of().parseHex(required("MMORPG_SQL_FIXTURE_PHYSICAL_AUTHORITY_SHA256")),required("MMORPG_SQL_FIXTURE_LOCK_PRIMITIVE"),HexFormat.of().parseHex(required("MMORPG_SQL_FIXTURE_LOCK_QUALIFICATION_SHA256")));}
             catch(RuntimeException invalid){throw new SQLException("fixture缺真实物理/I3资格和私有原件目录");}
         }
         private static String required(String key){String v=System.getenv(key);if(v==null||v.isBlank())throw new IllegalArgumentException(key);return v;}
@@ -64,7 +63,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
             throw failure;
         }
     }
-    private static final List<String> FIXED_PLAYER_SCHEMA_TABLES=List.of("account","account_role_tradable_quota","account_deletion_receipt","account_channel_identity","player","player_trade_freeze","player_trade_drain","player_trade_transfer","player_state","player_final_save","player_trade_admission_recovery","player_name_hold","player_audit_outbox");
+    private static final List<String> FIXED_PLAYER_SCHEMA_TABLES=List.of("account","account_role_tradable_quota","account_deletion_receipt","account_channel_identity","account_role_removal","player","player_trade_freeze","player_trade_drain","player_trade_transfer","player_state","player_final_save","player_trade_admission_recovery","player_name_hold","player_audit_outbox");
     private static final int FIXED_PLAYER_BASE_SCHEMA_INDEX=FIXED_PLAYER_SCHEMA_TABLES.indexOf("player");
     /** 只从固定正式表源取player HOME真源；不加载account，避免覆盖Pb样本自己的同名表契约。 */
     public static UnpublishedSchemaLease beginUnpublishedWithPlayerBaseSchema(Options options)throws Exception{
@@ -247,7 +246,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
                             }
                         }
                         fixture.unknown=true;
-                        RouteAuthorityInitializer.initialize(admin,UUID.randomUUID().toString(),fixture.options.zones(),currentUser(admin));
+                        RouteAuthorityInitializer.initialize(admin,UUID.randomUUID().toString(),currentUser(admin));
                         fixture.unknown=false;fixture.register(admin);
                     }
                     phase=Phase.PUBLISHED;return fixture;
@@ -538,49 +537,6 @@ public final class AuthoritySqlFixture implements AutoCloseable {
             registerInternal(admin);
         }
     }
-    /** 仅供本fixture的SQL-seam种子在真实旧run显式release后再登记；不是普通PUBLISHED注册入口。 */
-    private void releaseSeededSqlSeamAndRegister(Connection admin,byte[] priorRun)throws Exception{
-        if(unknown||closed||!owned||boot==null)throw new SQLException("SQL seam释放再登记不可用");
-        if(unpublishedOwner!=null&&(unpublishedOwner.phase!=UnpublishedSchemaLease.Phase.PUBLISHED
-                ||unpublishedOwner.schema!=null||unpublishedOwner.schemaUserCreated||unpublishedOwner.activeWork!=null))
-            throw new SQLException("SQL seam释放再登记要求已发布且Schema阶段已完全撤销");
-        if(!admin.getAutoCommit())throw new SQLException("SQL seam释放再登记不能继承事务");
-        String old=uuidText(priorRun);
-        if(!sqlSeamFreezes.containsKey(old))throw new SQLException("不能释放非本fixture控制种子");
-        if(!MessageDigest.isEqual(WriterAuthority.readPrivateControlFile(ownerFile,65536),ownerBytes()))
-            throw new SQLException("SQL seam释放再登记私有owner不同");
-        try(var q=admin.prepareStatement("SELECT owner_nonce,physical_sha FROM __sql_fixture_owner WHERE id=1")){
-            q.setQueryTimeout(5);
-            try(var rows=q.executeQuery()){
-                if(!rows.next()||!MessageDigest.isEqual(nonce,rows.getBytes(1))
-                        ||!MessageDigest.isEqual(options.physical(),rows.getBytes(2))||rows.next())
-                    throw new SQLException("SQL seam释放再登记数据库owner不同");
-            }
-        }
-        try(var q=admin.prepareStatement("SELECT writable,freeze_run_id FROM route_meta WHERE id=1")){
-            q.setQueryTimeout(5);
-            try(var rows=q.executeQuery()){
-                if(!rows.next()||rows.getInt(1)!=0||!Arrays.equals(priorRun,rows.getBytes(2))||rows.next())
-                    throw new SQLException("SQL seam释放再登记不是同一冻结旧run");
-            }
-        }
-        try(var q=admin.prepareStatement("SELECT state FROM zone_merge_run WHERE run_id=?")){
-            q.setString(1,old);q.setQueryTimeout(5);
-            try(var rows=q.executeQuery()){
-                if(!rows.next()||rows.getInt(1)!=6||rows.next())throw new SQLException("前一域run尚未显式release");
-            }
-        }
-        // 所有owner/phase/priorRun/state前置已完成，才进入原解冻和真实再登记顺序。
-        try{
-            unknown=true;
-            update(admin,"UPDATE route_meta SET writable=1,writer_epoch=writer_epoch+1,freeze_run_id=? WHERE id=1 AND writable=0 AND freeze_run_id=?",new byte[0],priorRun);
-            unknown=false;registerInternal(admin);
-        }catch(Exception|Error failure){
-            if(unpublishedOwner!=null)unpublishedOwner.failUnknown(failure);
-            else{unknown=true;if(boot!=null)boot.seal();}
-            throw failure;
-        }
-    }
     private static final long OWNER_DDL_TIMEOUT_NANOS=60_000_000_000L;
     /** 仅owner的具名DDL临时使用60秒；短读取和普通admin/NORMAL连接保留原期限。 */
     private static <T>T executeOwnerDdl(Connection connection,Statement statement,java.util.concurrent.Callable<T> command)throws Exception{
@@ -734,7 +690,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
         }
     }
 
-    private static final Set<String> CONTROL=Set.of("route_meta","zone_merged_into","zone_merge_fence","writer_registry","writer_slot","writer_lifecycle_receipt","sql_writer_drain_run","sql_writer_freeze_ticket","sql_writer_maintenance_receipt","__sql_fixture_owner");
+    private static final Set<String> CONTROL=Set.of("route_meta","zone_merged_into","writer_registry","writer_slot","writer_lifecycle_receipt","sql_writer_drain_run","sql_writer_freeze_ticket","sql_writer_maintenance_receipt","__sql_fixture_owner");
     private final Options options;private final String database,user,password;private final byte[] nonce;private final Path ownerFile;private final boolean tidbServer;private boolean owned,userCreated,unknown,closed;private WriterAuthority boot;
     private record NormalAccount(String user,String password,String principal){}
     private final List<NormalAccount> normalAccounts=new ArrayList<>();
@@ -779,7 +735,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
                 for(String sql:playerSchema)try(var statement=admin.createStatement()){statement.setQueryTimeout(5);fixture.unknown=true;executeOwnerDdl(admin,statement,()->statement.execute(sql));fixture.unknown=false;}
                 fixture.unknown=true;createInitialSchema(admin,schema,principal);fixture.unknown=false;
             }
-            fixture.unknown=true;RouteAuthorityInitializer.initialize(admin,UUID.randomUUID().toString(),options.zones(),principal);fixture.unknown=false;fixture.register(admin);return fixture;
+            fixture.unknown=true;RouteAuthorityInitializer.initialize(admin,UUID.randomUUID().toString(),principal);fixture.unknown=false;fixture.register(admin);return fixture;
         }catch(Exception failure){if(!fixture.unknown)try{fixture.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
     }
     /** prepare的旧SchemaBuilder也只给单条CREATE/ALTER TABLE使用既有DDL期限。 */
@@ -870,7 +826,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
         if(normalized.startsWith("\uFEFF"))throw new SQLException("固定player DDL不接受UTF8 BOM");
         normalized=normalized.replace("\r\n","\n");
         if(normalized.indexOf('\r')>=0)throw new SQLException("固定player DDL含裸CR");
-        if(!HexFormat.of().formatHex(sha(normalized.getBytes(StandardCharsets.UTF_8))).equalsIgnoreCase("C565C07C6FA0D28834B5D00F0084BBEAE30F1F12114C4DC3A99868A0AD285B00"))throw new SQLException("本批正式player DDL规范化SHA不符");
+        if(!HexFormat.of().formatHex(sha(normalized.getBytes(StandardCharsets.UTF_8))).equalsIgnoreCase("C990F93938037B7A209FC7F7C9FC9CADD6EDF64D0643891BE71E5DAB028610CD"))throw new SQLException("本批正式player DDL规范化SHA不符");
         // 仅CRLF转LF后的摘要和格式先验完成后才进入构造器；不重读或接受任意路径。
         return parseFixedPlayerSchema(normalized);
     }
@@ -904,7 +860,7 @@ public final class AuthoritySqlFixture implements AutoCloseable {
         return List.copyOf(statements);
     }
     public String database(){return database;}public synchronized String normalUser(){return activeNormalAccount==null?user:activeNormalAccount.user();}
-    /** 只用于新池的显式装配；旧池仍绑定旧boot，不随SQL-seam再登记换绑。 */ public synchronized String normalPassword(){return activeNormalAccount==null?password:activeNormalAccount.password();}
+    /** 只用于新池的显式装配；旧池仍绑定旧boot。 */ public synchronized String normalPassword(){return activeNormalAccount==null?password:activeNormalAccount.password();}
     public String jdbcUrl(String parameters){if(!parameters.isEmpty()&&!parameters.startsWith("?"))throw new IllegalArgumentException("参数形状非法");return options.root().replaceAll("/$","")+"/"+database+parameters;}
     public synchronized WriterAuthority writerBoot(){if(boot==null||closed)throw new IllegalStateException("fixture主体未就绪或已关闭");return boot;}
     public synchronized DataSource normalDataSource(String parameters)throws SQLException{return new AuthorityDataSource(jdbcUrl(parameters),fixtureConnectionProperties(normalUser(),normalPassword()),writerBoot(),!options.allowMySql(),List.of());}
@@ -977,55 +933,6 @@ public final class AuthoritySqlFixture implements AutoCloseable {
         }catch(Exception|Error failure){nextBoot.seal();unknown=true;throw failure;}
         boot=nextBoot;activeNormalAccount=account;
     }
-    private final Map<String,DynamicMessage> sqlSeamFreezes=new HashMap<>();
-    /** 仅释放本fixture已显式结束的SQL-seam种子并登记新boot；不证明P0-P9，也不换绑旧NORMAL池。 */
-    public synchronized void releaseNormalFrozenSqlSeam(String operation)throws Exception{
-        UUID uuid=UUID.fromString(operation);if(!uuid.toString().equals(operation)||uuid.equals(new UUID(0,0)))throw new IllegalArgumentException("SQL seam需要非零run");
-        if(unknown||closed||!owned||boot==null)throw new SQLException("SQL seam释放夹具不可用");
-        byte[] run=ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits()).array();
-        boolean released=false;
-        try(var admin=admin(database)){releaseSeededSqlSeamAndRegister(admin,run);released=true;}
-        catch(Exception|Error failure){
-            if(released){if(unpublishedOwner!=null)unpublishedOwner.failUnknown(failure);else{unknown=true;if(boot!=null)boot.seal();}}
-            throw failure;
-        }
-    }
-    /** 仅SQL域回归种子：不执行或证明Kafka/Redis/P0-P9；所有写只在本fixture双归属随机schema。 */
-    public synchronized void seedNormalFrozenSqlSeam(String operation)throws Exception{
-        UUID uuid=UUID.fromString(operation);if(!uuid.toString().equals(operation)||uuid.equals(new UUID(0,0)))throw new IllegalArgumentException("SQL seam需要非零run");
-        byte[] run=ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits()).array();
-        if(unknown||closed||!owned||boot==null)throw new SQLException("SQL seam夹具不可用");
-        if(!MessageDigest.isEqual(WriterAuthority.readPrivateControlFile(ownerFile,65536),ownerBytes()))throw new SQLException("SQL seam私有owner不同");
-        try(var admin=admin(database)){
-            try(var q=admin.prepareStatement("SELECT owner_nonce,physical_sha FROM __sql_fixture_owner WHERE id=1");var r=q.executeQuery()){if(!r.next()||!MessageDigest.isEqual(nonce,r.getBytes(1))||!MessageDigest.isEqual(options.physical(),r.getBytes(2))||r.next())throw new SQLException("SQL seam数据库owner不同");}
-            byte[] priorRun;int writable;try(var s=admin.createStatement();var r=s.executeQuery("SELECT writable,freeze_run_id FROM route_meta WHERE id=1")){if(!r.next())throw new SQLException("缺fixture meta");writable=r.getInt(1);priorRun=r.getBytes(2);}
-            if(Arrays.equals(priorRun,run)){if(writable!=0||!sqlSeamFreezes.containsKey(operation))throw new SQLException("不能接管外部run");return;}
-            if(priorRun.length!=0)releaseSeededSqlSeamAndRegister(admin,priorRun);
-            byte[] key=boot.writerKey();admin.setAutoCommit(false);boolean committing=false;
-            try{
-                try(var q=admin.prepareStatement("SELECT slot,state FROM writer_slot WHERE writer_key=? ORDER BY slot FOR UPDATE")){q.setBytes(1,key);q.setQueryTimeout(5);try(var r=q.executeQuery()){int slot=0;while(r.next()){if(r.getInt(1)!=slot++||r.getInt(2)!=1)throw new SQLException("SQL seam原writer不是完整ACTIVE");}if(slot!=64)throw new SQLException("SQL seam缺slot");}}
-                long epoch,revision;String generation;try(var q=admin.prepareStatement("SELECT generation,writer_epoch,catalog_revision,writable,freeze_run_id FROM route_meta WHERE id=1 FOR UPDATE");var r=q.executeQuery()){if(!r.next()||r.getInt(4)!=1||r.getBytes(5).length!=0)throw new SQLException("SQL seam当前meta不符");generation=r.getString(1);epoch=r.getLong(2);revision=r.getLong(3);}
-                byte[] original;try(var q=admin.prepareStatement("SELECT request_proto FROM writer_lifecycle_receipt WHERE kind=1 AND request_digest=?")){q.setBytes(1,boot.registrationDigest());try(var r=q.executeQuery()){if(!r.next())throw new SQLException("SQL seam缺正式REGISTER");original=r.getBytes(1);if(r.next())throw new SQLException("REGISTER不唯一");}}
-                var retire=DynamicMessage.parseFrom(requestDescriptor(),original).toBuilder();byte[] retireId=random(16);set(retire,"request_id",ByteString.copyFrom(retireId));enumeration(retire,"kind","RETIRE");set(retire,"expected_epoch",epoch);set(retire,"expected_catalog_revision",revision);set(retire,"maintenance_run_id",ByteString.copyFrom(run));byte[] retireBytes=canonical(retire.build()),retireDigest=sha(retireBytes);long stamp;
-                try(var s=admin.createStatement();var r=s.executeQuery("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED)")){if(!r.next())throw new SQLException("缺SQL时刻");stamp=r.getLong(1);}
-                try(var q=admin.prepareStatement("DELETE FROM writer_slot WHERE writer_key=? AND generation=? AND writer_epoch=? AND state=1")){q.setBytes(1,key);q.setString(2,generation);q.setLong(3,epoch);if(q.executeUpdate()!=64)throw new SQLException("SQL seam退役删片数量不符");}
-                update(admin,"UPDATE writer_registry SET state=2,retirement_request_id=?,retirement_digest=?,retired_ms=? WHERE writer_key=? AND state=1",retireId,retireDigest,stamp,key);
-                update(admin,"INSERT INTO writer_lifecycle_receipt(request_id,kind,generation,request_digest,request_proto,previous_epoch,resulting_epoch,catalog_revision) VALUES(?,2,?,?,?,?,?,?)",retireId,generation,retireDigest,retireBytes,epoch,epoch,revision+1);
-                var type=descriptor("SqlWriterMaintenanceReceipt");var plan=DynamicMessage.newBuilder(type.findNestedTypeByName("Plan"));set(plan,"physical_cluster_identity",ByteString.copyFrom(options.physical()));set(plan,"authority_schema",database);set(plan,"protected_schemas",List.of(database));set(plan,"active_writer_keys",List.of(ByteString.copyFrom(key)));set(plan,"before_epoch",epoch);set(plan,"catalog_revision",revision);set(plan,"run_id",ByteString.copyFrom(run));byte[] planBytes=canonical(plan.build()),manifest=sha(planBytes);
-                var evidence=DynamicMessage.newBuilder(type.findNestedTypeByName("Evidence"));set(evidence,"operation_id",ByteString.copyFrom(run));set(evidence,"manifest_digest",ByteString.copyFrom(manifest));
-                byte[] freezeId=random(16),ticketId=random(16);var binding=DynamicMessage.newBuilder(type.findNestedTypeByName("TicketEvidence"));set(binding,"ticket_id",ByteString.copyFrom(ticketId));set(binding,"authority_operation_id",ByteString.copyFrom(run));set(binding,"bound_request_id",ByteString.copyFrom(freezeId));set(evidence,"ticket",binding.build());
-                var frozen=DynamicMessage.newBuilder(type);set(frozen,"request_id",ByteString.copyFrom(freezeId));set(frozen,"run_id",ByteString.copyFrom(run));set(frozen,"generation",generation);set(frozen,"before_epoch",epoch);set(frozen,"catalog_revision",revision+1);enumeration(frozen,"phase","FROZEN");set(frozen,"plan_proto",ByteString.copyFrom(planBytes));enumeration(frozen,"kind","FREEZE");enumeration(frozen,"run_phase","SQL_FROZEN");set(frozen,"attempt_revision",1L);set(frozen,"evidence",evidence.build());
-                // 没有假冒application/非SQL观察：这是显式最小SQL-seam输入，完整控制验收不消费此种子。
-                byte[] requestDigest=sha(canonical(frozen.build()));set(frozen,"request_digest",ByteString.copyFrom(requestDigest));set(frozen,"after_epoch",epoch+1);set(frozen,"committed_ms",stamp);byte[] receiptDigest=sha(canonical(frozen.build()));set(frozen,"receipt_digest",ByteString.copyFrom(receiptDigest));var receipt=frozen.build();
-                update(admin,"INSERT INTO sql_writer_maintenance_receipt(request_id,request_digest,run_id,generation,before_epoch,after_epoch,catalog_revision,phase,plan_proto,committed_ms,kind,run_phase,attempt_revision,prior_receipt_id,prior_receipt_digest,evidence,receipt_digest) VALUES(?,?,?,?,?,?,?,1,?,?,1,7,1,?,?,?,?)",freezeId,requestDigest,run,generation,epoch,epoch+1,revision+1,planBytes,stamp,new byte[0],new byte[0],canonical(evidence.build()),receiptDigest);
-                update(admin,"INSERT INTO sql_writer_drain_run(operation_id,request_digest,generation,attempt_revision,manifest_proto,manifest_digest,phase,latest_receipt_digest,frozen_request_id,updated_ms,latest_receipt_id) VALUES(?,?,?,1,?,?,7,?,?,?,?)",run,sha(planBytes),generation,planBytes,manifest,receiptDigest,freezeId,stamp,freezeId);
-                update(admin,"INSERT INTO sql_writer_freeze_ticket(ticket_id,operation_id,attempt_revision,generation,manifest_digest,non_sql_receipt_digest,freeze_request_id,freeze_request_digest,not_before_ms,expires_ms,state,consumed_receipt_digest,revocation_digest,updated_ms,authorization_kind,grant_receipt_id,grant_receipt_digest) VALUES(?,?,1,?,?,?,?,?,?,?,2,?,?,?,1,?,?)",ticketId,run,generation,manifest,new byte[0],freezeId,requestDigest,stamp-1,stamp+60000,receiptDigest,new byte[0],stamp,new byte[0],new byte[0]);
-                update(admin,"UPDATE route_meta SET writable=0,writer_epoch=?,catalog_revision=?,freeze_run_id=? WHERE id=1 AND writable=1 AND writer_epoch=? AND catalog_revision=?",epoch+1,revision+1,run,epoch,revision);
-                committing=true;unknown=true;admin.commit();unknown=false;admin.setAutoCommit(true);boot.seal();sqlSeamFreezes.put(operation,receipt);
-            }catch(Exception failure){if(committing){unknown=true;throw new SQLException("SQL seam提交未明，保留原件","08007");}try{admin.rollback();admin.setAutoCommit(true);}catch(SQLException cleanup){unknown=true;failure.addSuppressed(cleanup);}throw failure;}
-        }
-    }
-    private static String uuidText(byte[] bytes)throws SQLException{if(bytes.length!=16)throw new SQLException("run长度非法");var value=ByteBuffer.wrap(bytes);return new UUID(value.getLong(),value.getLong()).toString();}
     private static Descriptors.Descriptor requestDescriptor()throws Exception{return descriptor("SqlWriterLifecycleReceipt").findNestedTypeByName("Request");}
     private static Descriptors.Descriptor descriptor(String type)throws Exception{
         try(var input=AuthoritySqlFixture.class.getResourceAsStream("/META-INF/sql-authority/route-authority.desc")){

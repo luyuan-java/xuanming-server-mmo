@@ -1,7 +1,9 @@
 package com.game.match.script;
 
+import com.game.common.player.PlayerRouteAuthority;
 import com.game.match.feature.pb.MatchBattleScriptLoadoutRow;
 import com.game.match.feature.pb.MatchBattleScriptRow;
+import com.game.match.support.MatchTx;
 import com.game.pbmysql.PbMysql;
 import com.game.proto.BattleScript;
 import com.game.proto.eBattleScriptOrigin;
@@ -51,6 +53,8 @@ public final class BattleScriptStore implements BattleScriptResolver.PlayerScrip
 
     public record PurgeResult(ReviewCursor next, long deleted) {
     }
+
+    private static final int LOCK_TIMEOUT_SEC = 3;
 
     private final DataSource dataSource;
     private final LongSupplier clockMs;
@@ -113,195 +117,166 @@ public final class BattleScriptStore implements BattleScriptResolver.PlayerScrip
 
     public SubmitResult submitScript(long playerId, long scriptId, long newScriptId, int expectedRevision,
                                      byte[] content, int maxScripts) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                long now = clockMs.getAsLong();
-                if (scriptId == 0L) {
-                    int count;
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "SELECT COUNT(*) FROM match_battle_script WHERE owner_player_id=?")) {
-                        ps.setObject(1, PbMysql.uint64(playerId));
-                        try (ResultSet rs = ps.executeQuery()) {
-                            rs.next();
-                            count = rs.getInt(1);
-                        }
+        return MatchTx.run(dataSource, c -> {
+            // 上限是先数后插，还没插的行锁不住：先锁本人角色行排队，不然两笔并发会一起越过上限
+            PlayerRouteAuthority.lock(c, List.of(playerId), LOCK_TIMEOUT_SEC);
+            long now = clockMs.getAsLong();
+            if (scriptId == 0L) {
+                int count;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT COUNT(*) FROM match_battle_script WHERE owner_player_id=?")) {
+                    ps.setObject(1, PbMysql.uint64(playerId));
+                    try (ResultSet rs = ps.executeQuery()) {
+                        rs.next();
+                        count = rs.getInt(1);
                     }
-                    if (count >= maxScripts) {
-                        c.rollback();
-                        return new SubmitResult(Status.LIMIT_REACHED, null);
-                    }
-                    if (newScriptId == 0L) {
-                        throw new IllegalArgumentException("new script id is required");
-                    }
-                    MatchBattleScriptRow row = MatchBattleScriptRow.newBuilder()
-                            .setScriptId(newScriptId)
-                            .setOwnerPlayerId(playerId)
-                            .setRevision(1)
-                            .setContent(ByteString.copyFrom(content))
-                            .setReviewState(REVIEW_PENDING)
-                            .setApprovedRevision(0)
-                            .setApprovedContent(ByteString.EMPTY)
-                            .setRejectReason("")
-                            .setSubmittedMs(now)
-                            .setReviewedMs(0L)
-                            .build();
-                    try (PreparedStatement ins = c.prepareStatement(
-                            "INSERT INTO match_battle_script(" + SCRIPT_COLS + ") VALUES(?,?,?,?,?,?,?,?,?,?)")) {
-                        ins.setObject(1, PbMysql.uint64(row.getScriptId()));
-                        ins.setObject(2, PbMysql.uint64(row.getOwnerPlayerId()));
-                        ins.setInt(3, row.getRevision());
-                        ins.setBytes(4, content);
-                        ins.setInt(5, REVIEW_PENDING);
-                        ins.setInt(6, 0);
-                        ins.setBytes(7, new byte[0]);
-                        ins.setString(8, "");
-                        ins.setObject(9, PbMysql.uint64(now));
-                        ins.setObject(10, PbMysql.uint64(0L));
-                        ins.executeUpdate();
-                    }
-                    c.commit();
-                    return new SubmitResult(Status.OK, row);
                 }
-
-                MatchBattleScriptRow current = lockScript(c, scriptId);
-                if (current == null || current.getOwnerPlayerId() != playerId) {
-                    c.rollback();
-                    return new SubmitResult(Status.NOT_FOUND, null);
+                if (count >= maxScripts) {
+                    return new SubmitResult(Status.LIMIT_REACHED, null);
                 }
-                if (current.getRevision() != expectedRevision) {
-                    c.rollback();
-                    return new SubmitResult(Status.REVISION_CONFLICT, null);
+                if (newScriptId == 0L) {
+                    throw new IllegalArgumentException("new script id is required");
                 }
-                int nextRev = current.getRevision() + 1;
-                MatchBattleScriptRow updated = current.toBuilder()
-                        .setRevision(nextRev)
+                MatchBattleScriptRow row = MatchBattleScriptRow.newBuilder()
+                        .setScriptId(newScriptId)
+                        .setOwnerPlayerId(playerId)
+                        .setRevision(1)
                         .setContent(ByteString.copyFrom(content))
                         .setReviewState(REVIEW_PENDING)
+                        .setApprovedRevision(0)
+                        .setApprovedContent(ByteString.EMPTY)
                         .setRejectReason("")
                         .setSubmittedMs(now)
+                        .setReviewedMs(0L)
                         .build();
-                try (PreparedStatement upd = c.prepareStatement(
-                        "UPDATE match_battle_script SET revision=?,content=?,review_state=?,reject_reason='',submitted_ms=? WHERE script_id=?")) {
-                    upd.setInt(1, nextRev);
-                    upd.setBytes(2, content);
-                    upd.setInt(3, REVIEW_PENDING);
-                    upd.setObject(4, PbMysql.uint64(now));
-                    upd.setObject(5, PbMysql.uint64(scriptId));
-                    upd.executeUpdate();
+                try (PreparedStatement ins = c.prepareStatement(
+                        "INSERT INTO match_battle_script(" + SCRIPT_COLS + ") VALUES(?,?,?,?,?,?,?,?,?,?)")) {
+                    ins.setObject(1, PbMysql.uint64(row.getScriptId()));
+                    ins.setObject(2, PbMysql.uint64(row.getOwnerPlayerId()));
+                    ins.setInt(3, row.getRevision());
+                    ins.setBytes(4, content);
+                    ins.setInt(5, REVIEW_PENDING);
+                    ins.setInt(6, 0);
+                    ins.setBytes(7, new byte[0]);
+                    ins.setString(8, "");
+                    ins.setObject(9, PbMysql.uint64(now));
+                    ins.setObject(10, PbMysql.uint64(0L));
+                    ins.executeUpdate();
                 }
-                c.commit();
-                return new SubmitResult(Status.OK, updated);
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
+                return new SubmitResult(Status.OK, row);
             }
-        }
+
+            MatchBattleScriptRow current = lockScript(c, scriptId);
+            if (current == null || current.getOwnerPlayerId() != playerId) {
+                return new SubmitResult(Status.NOT_FOUND, null);
+            }
+            if (current.getRevision() != expectedRevision) {
+                return new SubmitResult(Status.REVISION_CONFLICT, null);
+            }
+            int nextRev = current.getRevision() + 1;
+            MatchBattleScriptRow updated = current.toBuilder()
+                    .setRevision(nextRev)
+                    .setContent(ByteString.copyFrom(content))
+                    .setReviewState(REVIEW_PENDING)
+                    .setRejectReason("")
+                    .setSubmittedMs(now)
+                    .build();
+            try (PreparedStatement upd = c.prepareStatement(
+                    "UPDATE match_battle_script SET revision=?,content=?,review_state=?,reject_reason='',submitted_ms=? WHERE script_id=?")) {
+                upd.setInt(1, nextRev);
+                upd.setBytes(2, content);
+                upd.setInt(3, REVIEW_PENDING);
+                upd.setObject(4, PbMysql.uint64(now));
+                upd.setObject(5, PbMysql.uint64(scriptId));
+                upd.executeUpdate();
+            }
+            return new SubmitResult(Status.OK, updated);
+        });
     }
 
     public Status deleteScript(long playerId, long scriptId, int expectedRevision) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                MatchBattleScriptRow current = lockScript(c, scriptId);
-                if (current == null || current.getOwnerPlayerId() != playerId) {
-                    c.rollback();
-                    return Status.NOT_FOUND;
-                }
-                if (current.getRevision() != expectedRevision) {
-                    c.rollback();
-                    return Status.REVISION_CONFLICT;
-                }
-                try (PreparedStatement del = c.prepareStatement("DELETE FROM match_battle_script WHERE script_id=?")) {
-                    del.setObject(1, PbMysql.uint64(scriptId));
-                    del.executeUpdate();
-                }
-                try (PreparedStatement delLoadout = c.prepareStatement(
-                        "DELETE FROM match_battle_script_loadout WHERE player_id=? AND player_script_id=?")) {
-                    delLoadout.setObject(1, PbMysql.uint64(playerId));
-                    delLoadout.setObject(2, PbMysql.uint64(scriptId));
-                    delLoadout.executeUpdate();
-                }
-                c.commit();
-                return Status.OK;
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
+        return MatchTx.run(dataSource, c -> {
+            MatchBattleScriptRow current = lockScript(c, scriptId);
+            if (current == null || current.getOwnerPlayerId() != playerId) {
+                return Status.NOT_FOUND;
             }
-        }
+            if (current.getRevision() != expectedRevision) {
+                return Status.REVISION_CONFLICT;
+            }
+            try (PreparedStatement del = c.prepareStatement("DELETE FROM match_battle_script WHERE script_id=?")) {
+                del.setObject(1, PbMysql.uint64(scriptId));
+                del.executeUpdate();
+            }
+            try (PreparedStatement delLoadout = c.prepareStatement(
+                    "DELETE FROM match_battle_script_loadout WHERE player_id=? AND player_script_id=?")) {
+                delLoadout.setObject(1, PbMysql.uint64(playerId));
+                delLoadout.setObject(2, PbMysql.uint64(scriptId));
+                delLoadout.executeUpdate();
+            }
+            return Status.OK;
+        });
     }
 
     public LoadoutResult setLoadout(long playerId, int matchMode, int battleConfigId, eBattleScriptOrigin origin,
                                     int officialScriptId, long playerScriptId, int maxEntries) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                if (origin == eBattleScriptOrigin.BATTLE_SCRIPT_ORIGIN_UNSPECIFIED) {
-                    try (PreparedStatement del = c.prepareStatement(
-                            "DELETE FROM match_battle_script_loadout WHERE player_id=? AND match_mode=? AND battle_config_id=?")) {
-                        del.setObject(1, PbMysql.uint64(playerId));
-                        del.setLong(2, Integer.toUnsignedLong(matchMode));
-                        del.setLong(3, Integer.toUnsignedLong(battleConfigId));
-                        del.executeUpdate();
+        return MatchTx.run(dataSource, c -> {
+            // 上限是先数后插：先锁本人角色行排队（同 submitScript）
+            PlayerRouteAuthority.lock(c, List.of(playerId), LOCK_TIMEOUT_SEC);
+            if (origin == eBattleScriptOrigin.BATTLE_SCRIPT_ORIGIN_UNSPECIFIED) {
+                try (PreparedStatement del = c.prepareStatement(
+                        "DELETE FROM match_battle_script_loadout WHERE player_id=? AND match_mode=? AND battle_config_id=?")) {
+                    del.setObject(1, PbMysql.uint64(playerId));
+                    del.setLong(2, Integer.toUnsignedLong(matchMode));
+                    del.setLong(3, Integer.toUnsignedLong(battleConfigId));
+                    del.executeUpdate();
+                }
+            } else {
+                if (origin == eBattleScriptOrigin.BATTLE_SCRIPT_ORIGIN_PLAYER) {
+                    MatchBattleScriptRow script = lockScript(c, playerScriptId);
+                    if (script == null || script.getOwnerPlayerId() != playerId) {
+                        return new LoadoutResult(Status.NOT_FOUND, List.of());
                     }
-                } else {
-                    if (origin == eBattleScriptOrigin.BATTLE_SCRIPT_ORIGIN_PLAYER) {
-                        MatchBattleScriptRow script = lockScript(c, playerScriptId);
-                        if (script == null || script.getOwnerPlayerId() != playerId) {
-                            c.rollback();
-                            return new LoadoutResult(Status.NOT_FOUND, List.of());
-                        }
-                        if (script.getApprovedRevision() == 0) {
-                            c.rollback();
-                            return new LoadoutResult(Status.NOT_APPROVED, List.of());
-                        }
-                    }
-                    int others;
-                    try (PreparedStatement cnt = c.prepareStatement(
-                            "SELECT COUNT(*) FROM match_battle_script_loadout WHERE player_id=? AND NOT (match_mode=? AND battle_config_id=?)")) {
-                        cnt.setObject(1, PbMysql.uint64(playerId));
-                        cnt.setLong(2, Integer.toUnsignedLong(matchMode));
-                        cnt.setLong(3, Integer.toUnsignedLong(battleConfigId));
-                        try (ResultSet rs = cnt.executeQuery()) {
-                            rs.next();
-                            others = rs.getInt(1);
-                        }
-                    }
-                    if (others >= maxEntries) {
-                        c.rollback();
-                        return new LoadoutResult(Status.LOADOUT_FULL, List.of());
-                    }
-                    long now = clockMs.getAsLong();
-                    try (PreparedStatement del = c.prepareStatement(
-                            "DELETE FROM match_battle_script_loadout WHERE player_id=? AND match_mode=? AND battle_config_id=?")) {
-                        del.setObject(1, PbMysql.uint64(playerId));
-                        del.setLong(2, Integer.toUnsignedLong(matchMode));
-                        del.setLong(3, Integer.toUnsignedLong(battleConfigId));
-                        del.executeUpdate();
-                    }
-                    try (PreparedStatement ins = c.prepareStatement(
-                            "INSERT INTO match_battle_script_loadout(" + LOADOUT_COLS + ") VALUES(?,?,?,?,?,?,?)")) {
-                        ins.setObject(1, PbMysql.uint64(playerId));
-                        ins.setLong(2, Integer.toUnsignedLong(matchMode));
-                        ins.setLong(3, Integer.toUnsignedLong(battleConfigId));
-                        ins.setLong(4, Integer.toUnsignedLong(origin.getNumber()));
-                        ins.setLong(5, Integer.toUnsignedLong(officialScriptId));
-                        ins.setObject(6, PbMysql.uint64(playerScriptId));
-                        ins.setObject(7, PbMysql.uint64(now));
-                        ins.executeUpdate();
+                    if (script.getApprovedRevision() == 0) {
+                        return new LoadoutResult(Status.NOT_APPROVED, List.of());
                     }
                 }
-                List<MatchBattleScriptLoadoutRow> all = queryLoadout(c, playerId);
-                c.commit();
-                return new LoadoutResult(Status.OK, all);
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
+                int others;
+                try (PreparedStatement cnt = c.prepareStatement(
+                        "SELECT COUNT(*) FROM match_battle_script_loadout WHERE player_id=? AND NOT (match_mode=? AND battle_config_id=?)")) {
+                    cnt.setObject(1, PbMysql.uint64(playerId));
+                    cnt.setLong(2, Integer.toUnsignedLong(matchMode));
+                    cnt.setLong(3, Integer.toUnsignedLong(battleConfigId));
+                    try (ResultSet rs = cnt.executeQuery()) {
+                        rs.next();
+                        others = rs.getInt(1);
+                    }
+                }
+                if (others >= maxEntries) {
+                    return new LoadoutResult(Status.LOADOUT_FULL, List.of());
+                }
+                long now = clockMs.getAsLong();
+                try (PreparedStatement del = c.prepareStatement(
+                        "DELETE FROM match_battle_script_loadout WHERE player_id=? AND match_mode=? AND battle_config_id=?")) {
+                    del.setObject(1, PbMysql.uint64(playerId));
+                    del.setLong(2, Integer.toUnsignedLong(matchMode));
+                    del.setLong(3, Integer.toUnsignedLong(battleConfigId));
+                    del.executeUpdate();
+                }
+                try (PreparedStatement ins = c.prepareStatement(
+                        "INSERT INTO match_battle_script_loadout(" + LOADOUT_COLS + ") VALUES(?,?,?,?,?,?,?)")) {
+                    ins.setObject(1, PbMysql.uint64(playerId));
+                    ins.setLong(2, Integer.toUnsignedLong(matchMode));
+                    ins.setLong(3, Integer.toUnsignedLong(battleConfigId));
+                    ins.setLong(4, Integer.toUnsignedLong(origin.getNumber()));
+                    ins.setLong(5, Integer.toUnsignedLong(officialScriptId));
+                    ins.setObject(6, PbMysql.uint64(playerScriptId));
+                    ins.setObject(7, PbMysql.uint64(now));
+                    ins.executeUpdate();
+                }
             }
-        }
+            List<MatchBattleScriptLoadoutRow> all = queryLoadout(c, playerId);
+            return new LoadoutResult(Status.OK, all);
+        });
     }
 
     public List<MatchBattleScriptRow> listPending(int limit) throws SQLException {
@@ -316,63 +291,53 @@ public final class BattleScriptStore implements BattleScriptResolver.PlayerScrip
 
     public Status reviewScript(long scriptId, int revision, boolean approve, String reviewer, String reason,
                                Consumer<byte[]> validatorOnApprove) throws SQLException {
-        try (Connection c = dataSource.getConnection()) {
-            c.setAutoCommit(false);
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            try {
-                MatchBattleScriptRow current = lockScript(c, scriptId);
-                if (current == null || current.getRevision() != revision || current.getReviewState() != REVIEW_PENDING) {
-                    c.rollback();
-                    return Status.REVIEW_STALE;
-                }
-                if (approve && validatorOnApprove != null) {
-                    try {
-                        validatorOnApprove.accept(current.getContent().toByteArray());
-                    } catch (RuntimeException invalid) {
-                        c.rollback();
-                        return Status.REVIEW_INVALID;
-                    }
-                }
-                long now = clockMs.getAsLong();
-                if (approve) {
-                    try (PreparedStatement upd = c.prepareStatement(
-                            "UPDATE match_battle_script SET review_state=?,approved_revision=?,approved_content=?,reject_reason='',reviewed_ms=? WHERE script_id=?")) {
-                        upd.setInt(1, REVIEW_APPROVED);
-                        upd.setInt(2, current.getRevision());
-                        upd.setBytes(3, current.getContent().toByteArray());
-                        upd.setObject(4, PbMysql.uint64(now));
-                        upd.setObject(5, PbMysql.uint64(scriptId));
-                        upd.executeUpdate();
-                    }
-                } else {
-                    try (PreparedStatement upd = c.prepareStatement(
-                            "UPDATE match_battle_script SET review_state=?,reject_reason=?,reviewed_ms=? WHERE script_id=?")) {
-                        upd.setInt(1, REVIEW_REJECTED);
-                        upd.setString(2, reason);
-                        upd.setObject(3, PbMysql.uint64(now));
-                        upd.setObject(4, PbMysql.uint64(scriptId));
-                        upd.executeUpdate();
-                    }
-                }
-                try (PreparedStatement ins = c.prepareStatement(
-                        "INSERT INTO match_battle_script_review(script_id,revision,owner_player_id,approved,reviewer,reason,reviewed_ms,content) VALUES(?,?,?,?,?,?,?,?)")) {
-                    ins.setObject(1, PbMysql.uint64(current.getScriptId()));
-                    ins.setInt(2, current.getRevision());
-                    ins.setObject(3, PbMysql.uint64(current.getOwnerPlayerId()));
-                    ins.setBoolean(4, approve);
-                    ins.setString(5, reviewer);
-                    ins.setString(6, reason);
-                    ins.setObject(7, PbMysql.uint64(now));
-                    ins.setBytes(8, current.getContent().toByteArray());
-                    ins.executeUpdate();
-                }
-                c.commit();
-                return Status.OK;
-            } catch (Exception e) {
-                rollbackQuietly(c, e);
-                throw e;
+        return MatchTx.run(dataSource, c -> {
+            MatchBattleScriptRow current = lockScript(c, scriptId);
+            if (current == null || current.getRevision() != revision || current.getReviewState() != REVIEW_PENDING) {
+                return Status.REVIEW_STALE;
             }
-        }
+            if (approve && validatorOnApprove != null) {
+                try {
+                    validatorOnApprove.accept(current.getContent().toByteArray());
+                } catch (RuntimeException invalid) {
+                    return Status.REVIEW_INVALID;
+                }
+            }
+            long now = clockMs.getAsLong();
+            if (approve) {
+                try (PreparedStatement upd = c.prepareStatement(
+                        "UPDATE match_battle_script SET review_state=?,approved_revision=?,approved_content=?,reject_reason='',reviewed_ms=? WHERE script_id=?")) {
+                    upd.setInt(1, REVIEW_APPROVED);
+                    upd.setInt(2, current.getRevision());
+                    upd.setBytes(3, current.getContent().toByteArray());
+                    upd.setObject(4, PbMysql.uint64(now));
+                    upd.setObject(5, PbMysql.uint64(scriptId));
+                    upd.executeUpdate();
+                }
+            } else {
+                try (PreparedStatement upd = c.prepareStatement(
+                        "UPDATE match_battle_script SET review_state=?,reject_reason=?,reviewed_ms=? WHERE script_id=?")) {
+                    upd.setInt(1, REVIEW_REJECTED);
+                    upd.setString(2, reason);
+                    upd.setObject(3, PbMysql.uint64(now));
+                    upd.setObject(4, PbMysql.uint64(scriptId));
+                    upd.executeUpdate();
+                }
+            }
+            try (PreparedStatement ins = c.prepareStatement(
+                    "INSERT INTO match_battle_script_review(script_id,revision,owner_player_id,approved,reviewer,reason,reviewed_ms,content) VALUES(?,?,?,?,?,?,?,?)")) {
+                ins.setObject(1, PbMysql.uint64(current.getScriptId()));
+                ins.setInt(2, current.getRevision());
+                ins.setObject(3, PbMysql.uint64(current.getOwnerPlayerId()));
+                ins.setBoolean(4, approve);
+                ins.setString(5, reviewer);
+                ins.setString(6, reason);
+                ins.setObject(7, PbMysql.uint64(now));
+                ins.setBytes(8, current.getContent().toByteArray());
+                ins.executeUpdate();
+            }
+            return Status.OK;
+        });
     }
 
     /** 按 (reviewed_ms, script_id, revision) 游标分批清理过期审核流水（幂等）。 */
@@ -440,13 +405,10 @@ public final class BattleScriptStore implements BattleScriptResolver.PlayerScrip
     }
 
     /**
-     * 账号注销删角同事务清理该玩家的战斗剧本与选用（对齐 Go {@code purgeBattleScriptsTx}）：
-     * 删除 {@code match_battle_script_loadout} 与 {@code match_battle_script}，刻意保留 {@code match_battle_script_review} 审核留痕（180 天审计保留）。
+     * 删角收尾：删他写的战斗剧本和他的选用。每人的剧本数有上限，一批删得完；别人没有指向它们的引用。
+     * 剧本先普通读出号、再按主键逐行删，与审核对剧本行的点锁串行。审核流水 {@code match_battle_script_review} 是留痕，留 180 天。
      */
-    public static int purgePlayerScripts(Connection c, long playerId) throws SQLException {
-        if (playerId == 0L) {
-            return 0;
-        }
+    public static void purgePlayerScripts(Connection c, long playerId) throws SQLException {
         List<Long> scriptIds = new ArrayList<>();
         try (PreparedStatement ps = c.prepareStatement(
                 "SELECT script_id FROM match_battle_script WHERE owner_player_id=? ORDER BY script_id")) {
@@ -456,27 +418,17 @@ public final class BattleScriptStore implements BattleScriptResolver.PlayerScrip
                     scriptIds.add(Long.parseUnsignedLong(rs.getString(1)));
                 }
             }
-        } catch (SQLException e) {
-            if ("42S02".equals(e.getSQLState()) || "42102".equals(e.getSQLState())) {
-                return 0;
-            }
-            throw e;
         }
-        try (PreparedStatement delLoadout = c.prepareStatement(
-                "DELETE FROM match_battle_script_loadout WHERE player_id=?")) {
-            delLoadout.setObject(1, PbMysql.uint64(playerId));
-            delLoadout.executeUpdate();
-        }
-        int deleted = 0;
-        try (PreparedStatement delScript = c.prepareStatement(
-                "DELETE FROM match_battle_script WHERE script_id=? AND owner_player_id=?")) {
-            for (long sid : scriptIds) {
-                delScript.setObject(1, PbMysql.uint64(sid));
-                delScript.setObject(2, PbMysql.uint64(playerId));
-                deleted += delScript.executeUpdate();
+        try (PreparedStatement loadout = c.prepareStatement("DELETE FROM match_battle_script_loadout WHERE player_id=?");
+             PreparedStatement script = c.prepareStatement("DELETE FROM match_battle_script WHERE script_id=? AND owner_player_id=?")) {
+            loadout.setObject(1, PbMysql.uint64(playerId));
+            loadout.executeUpdate();
+            for (long scriptId : scriptIds) {
+                script.setObject(1, PbMysql.uint64(scriptId));
+                script.setObject(2, PbMysql.uint64(playerId));
+                script.executeUpdate();
             }
         }
-        return deleted;
     }
 
     private static MatchBattleScriptRow lockScript(Connection c, long scriptId) throws SQLException {
@@ -532,13 +484,5 @@ public final class BattleScriptStore implements BattleScriptResolver.PlayerScrip
             }
         }
         return out;
-    }
-
-    private static void rollbackQuietly(Connection c, Exception primary) {
-        try {
-            c.rollback();
-        } catch (SQLException rollback) {
-            primary.addSuppressed(rollback);
-        }
     }
 }

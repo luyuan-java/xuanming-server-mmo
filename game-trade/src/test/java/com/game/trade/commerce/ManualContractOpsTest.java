@@ -4,8 +4,6 @@ import static com.game.trade.commerce.CommerceRules.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -13,6 +11,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.game.common.RunMode;
 import com.game.common.deadline.Deadline;
 import com.game.proto.AssetBundle;
 import com.game.proto.AssetItemInstance;
@@ -35,22 +34,19 @@ import com.game.trade.admin.ManualContractAdminController;
 import com.game.trade.admin.TradeAdminAuthFilter;
 import com.game.trade.metrics.TradeMetrics;
 import com.game.trade.store.pb.TradeCommerceRow;
-import com.google.protobuf.ByteString;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import jakarta.servlet.FilterChain;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
-/** 覆盖 2026-11-12 交易转人工四类残余处置（redirect / partial / void-auction / partial-fill market）、二次 refund 防护与管理端口。 */
+/** 交易转人工的处置：redirect / partial / void-auction / partial-fill market、二次 refund 防护、官方订单的 refund 与 close-as-is、三个改卖家信用的动作与管理端口。 */
 class ManualContractOpsTest {
 
     private static TradeCommerceQuarantine quarantine(String stage, int status, String reason) {
@@ -186,6 +182,12 @@ class ManualContractOpsTest {
         assertThatThrownBy(() -> ManualContractPlanner.planManualAction(
                 row, wf, new ManualContractPlanner.Context(onlyOne, List.of(), null, null, null, null, null, null)))
                 .isInstanceOf(ManualContractPlanner.NotAllowedException.class).hasMessageContaining("一起给出缺口");
+        // 已经到过一部分的合同不能整单退回，那会把到账的那部分白送出去
+        var refund = new ManualContractPlanner.Request(
+                100L, 2L, ManualContractPlanner.Action.REFUND, "ops-alice", "TICKET-2", List.of(), "", 0L, 0L, 0L, "", "");
+        assertThatThrownBy(() -> ManualContractPlanner.planManualAction(
+                row, wf, new ManualContractPlanner.Context(refund, List.of(), null, null, null, null, null, null)))
+                .isInstanceOf(ManualContractPlanner.NotAllowedException.class).hasMessageContaining("不能整单退回");
     }
 
     @Test
@@ -285,7 +287,7 @@ class ManualContractOpsTest {
         Connection conn = mockConnForBarrier(5_000L, "a", 1L);
         when(store.transaction(any(), any())).thenAnswer(inv -> ((CommerceStore.Transaction<?>) inv.getArgument(1)).run(conn));
         when(store.lock(conn, 700L)).thenReturn(parent);
-        when(store.list(eq(conn), anyString(), eq(700L), eq(700L))).thenReturn(List.of(manualChild));
+        when(store.list(eq(conn), anyString(), eq(700L), any(), any())).thenReturn(List.of(manualChild));
 
         TradeCommerceRow out = engine.advance(parent, Deadline.after(5_000));
         assertThat(out.getStatus()).isEqualTo(CANCEL_PENDING);
@@ -297,11 +299,11 @@ class ManualContractOpsTest {
         CommerceStore store = mock(CommerceStore.class);
         ManualContractService.RoleFactReader roles = mock(ManualContractService.RoleFactReader.class);
         long now = 1_700_000_000_000L;
-        ManualContractService svc = new ManualContractService(store, roles, () -> now, "prod-cn-east");
+        ManualContractService svc = new ManualContractService(store, roles, null, () -> now, "prod-cn-east");
 
         String secret = "0123456789abcdef0123456789abcdef-manual-secret";
-        ManualContractAdminController disabled = new ManualContractAdminController(svc, false, "prod-cn-east", secret, false, () -> now);
-        ManualContractAdminController enabled = new ManualContractAdminController(svc, true, "prod-cn-east", secret, false, () -> now);
+        ManualContractAdminController disabled = new ManualContractAdminController(svc, false, "prod-cn-east", secret, false, RunMode.PROD, null, () -> now);
+        ManualContractAdminController enabled = new ManualContractAdminController(svc, true, "prod-cn-east", secret, false, RunMode.PROD, null, () -> now);
 
         TradeAdminAuthFilter filter = new TradeAdminAuthFilter("admin-tok-1234567890", new TradeMetrics(new SimpleMeterRegistry()));
         MockHttpServletRequest req = new MockHttpServletRequest("POST", ManualContractAdminController.RESOLVE_PATH);
@@ -374,7 +376,8 @@ class ManualContractOpsTest {
         });
         ResolveManualContractResponse noAppResp = ResolveManualContractResponse.parseFrom((byte[]) resHolder[0].getBody());
         assertThat(noAppResp.getVerdict()).isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_REFUSED);
-        assertThat(noAppResp.getRefusal()).contains("双人复核");
+        assertThat(noAppResp.getRefusal()).isEqualTo("dual_control_approval_required");
+        assertThat(noAppResp.getAuditLine()).contains("commerce_id=100", "verdict=MANUAL_CONTRACT_VERDICT_REFUSED", "executed=false");
 
         // 4. 重复 approval_id 幂等直接返回原留痕，不再写库；且审计行中自由文本加双引号转义
         TradeCommerceWorkflow alreadyWf = TradeCommerceWorkflow.newBuilder()
@@ -396,6 +399,241 @@ class ManualContractOpsTest {
         assertThat(replayResp.getAlreadyExecuted()).isTrue();
         assertThat(replayResp.getAuditLine()).contains("reason=\"ticket \\\"escape\\\" test\"");
         verify(store, never()).transaction(any(), any());
+    }
+
+    @Test
+    void 批准记录带了就得合格_免批准只在非生产能开且每次计数_提交结果不明不说成没写() throws Exception {
+        long now = 1_700_000_000_000L;
+        CommerceStore store = mock(CommerceStore.class);
+        var service = new ManualContractService(store, mock(ManualContractService.RoleFactReader.class), null, () -> now, "test");
+        var meters = new SimpleMeterRegistry();
+        String secret = "0123456789abcdef0123456789abcdef-manual-secret";
+        assertThatThrownBy(() -> new ManualContractAdminController(service, true, "test", secret, true, RunMode.PROD, meters, () -> now))
+                .isInstanceOf(IllegalStateException.class);
+        var local = new ManualContractAdminController(service, true, "test", secret, true, RunMode.DEV, meters, () -> now);
+
+        var unapproved = ResolveManualContractRequest.newBuilder().setCommerceId(100L).setMode(ManualContractMode.MANUAL_CONTRACT_MODE_EXECUTE)
+                .setAction("resume").setExpectVersion(2L).setExpectTarget("test").setOperator("ops-alice").setReason("ticket 7").build();
+        assertThat(ResolveManualContractResponse.parseFrom(post(local, secret, unapproved, now).getBody()).getVerdict())
+                .as("本机放开之后照常处置，这里只是合同不存在").isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_NOT_FOUND);
+        assertThat(meters.get("game.admin.unapproved.accepted").tag("service", "trade").counter().count()).isEqualTo(1);
+
+        var approval = AdminApproval.newBuilder().setApprovalId("7").setProposer("ops-alice").setApprover("ops-bob").setApprovedAtMs(now);
+        var selfApproved = unapproved.toBuilder().setMode(ManualContractMode.MANUAL_CONTRACT_MODE_DRY_RUN)
+                .setApproval(approval.clone().setApprover("ops-alice")).build();
+        assertThat(ResolveManualContractResponse.parseFrom(post(local, secret, selfApproved, now).getBody()).getRefusal())
+                .as("试算带了不合格的批准记录也拒").startsWith("dual_control_approval_invalid");
+        assertThat(meters.get("game.admin.unapproved.accepted").tag("service", "trade").counter().count()).isEqualTo(1);
+
+        when(store.get(100L)).thenReturn(TradeCommerceRow.newBuilder().setCommerceId(100L).setKind(3).setStatus(MANUAL).setVersion(2L).build());
+        when(store.transaction(any(), any())).thenThrow(
+                new CommerceStore.CommitOutcomeUnknownException(new java.sql.SQLException("connection lost")));
+        assertThat(post(local, secret, unapproved.toBuilder().setApproval(approval).build(), now).getStatusCode().value()).isEqualTo(503);
+    }
+
+    /** 过运维令牌与专用签名，把一条处置请求发给管理端口。 */
+    private static org.springframework.http.ResponseEntity<byte[]> post(ManualContractAdminController controller, String secret,
+            ResolveManualContractRequest unsigned, long now) throws Exception {
+        String signature = ManualContractAdminController.signHex(secret.getBytes(StandardCharsets.UTF_8),
+                "trade.TradeAdmin/ResolveManualContract", ManualContractAdminController.ALLOWED_CALLER, now, unsigned);
+        var request = new MockHttpServletRequest("POST", ManualContractAdminController.RESOLVE_PATH);
+        request.setServletPath(ManualContractAdminController.RESOLVE_PATH);
+        request.addHeader(TradeAdminAuthFilter.TOKEN_HEADER, "admin-tok-1234567890");
+        request.addHeader(TradeAdminAuthFilter.OPERATOR_HEADER, "ops-alice");
+        request.setContent(unsigned.toBuilder().setAuth(ServiceCallAuth.newBuilder().setCaller(ManualContractAdminController.ALLOWED_CALLER)
+                .setTimestampMs(now).setSignatureHex(signature)).build().toByteArray());
+        var answer = new java.util.concurrent.atomic.AtomicReference<org.springframework.http.ResponseEntity<byte[]>>();
+        new TradeAdminAuthFilter("admin-tok-1234567890", new TradeMetrics(new SimpleMeterRegistry())).doFilter(request, new MockHttpServletResponse(),
+                (r, s) -> answer.set(controller.resolveManual((jakarta.servlet.http.HttpServletRequest) r)));
+        return answer.get();
+    }
+
+    @Test
+    void 官方合同refund只在付款有效且买家确实没持有时放行_只改阶段不加腿() {
+        assertThatThrownBy(() -> official(ManualContractPlanner.Action.REFUND, true, grant(11, 3))).hasMessageContaining("撤销");
+        assertThatThrownBy(() -> official(ManualContractPlanner.Action.REFUND, false, grant(11, OUTCOME_PARTIAL))).hasMessageContaining("部分到账");
+        assertThatThrownBy(() -> official(ManualContractPlanner.Action.REFUND, false, grant(11, 0))).hasMessageContaining("没有结局");
+        assertThatThrownBy(() -> official(ManualContractPlanner.Action.REFUND, false, grant(11, 2))).hasMessageContaining("已经到账");
+
+        assertThat(official(ManualContractPlanner.Action.REFUND, false, grant(11, 3)))
+                .isEqualTo(new Closed(STAGE_OFFICIAL_REFUND, CANCELLED, List.of(), 1));
+    }
+
+    @Test
+    void 官方合同就地结案只看事实_持有与付款有效各两种_没发出的腿标成被取代() {
+        var action = ManualContractPlanner.Action.CLOSE_AS_IS;
+        var reverse = TradeCommerceLeg.newBuilder().setRole(OFFICIAL_REVERSE_PREFIX + "1").setPlayerId(8001).setStream(3);
+
+        assertThat(official(action, false, grant(11, 2))).isEqualTo(new Closed("done", SETTLED, List.of(), 1));
+        assertThat(official(action, true, grant(11, 2), reverse.clone().setOpId(12).setOutcome(3).build()))
+                .as("付款已撤销，发出去的扣不回来").isEqualTo(new Closed(STAGE_OFFICIAL_WRITTEN_OFF, CANCELLED, List.of(), 2));
+        assertThat(official(action, false, grant(11, 3))).isEqualTo(new Closed(STAGE_OFFICIAL_REFUND, CANCELLED, List.of(), 1));
+        assertThat(official(action, true, grant(11, 2), reverse.clone().setOpId(12).setOutcome(2).build()))
+                .isEqualTo(new Closed(STAGE_OFFICIAL_REVERSED, CANCELLED, List.of(), 2));
+        assertThat(official(action, true, grant(11, 2), reverse.build())).as("扣回腿还没发出：按没扣算，以后也不发")
+                .isEqualTo(new Closed(STAGE_OFFICIAL_WRITTEN_OFF, CANCELLED, List.of(OFFICIAL_REVERSE_PREFIX + "1"), 2));
+        assertThatThrownBy(() -> official(action, true, grant(11, 2), reverse.clone().setOpId(12).build())).hasMessageContaining("没有结局");
+
+        var consignment = TradeCommerceRow.newBuilder().setCommerceId(100L).setKind(3).setStatus(MANUAL).setVersion(2);
+        assertThatThrownBy(() -> ManualContractPlanner.planManualAction(consignment, officialManual(false),
+                context(action, List.of()))).hasMessageContaining("只用于官方订单");
+    }
+
+    @Test
+    void 参与方已换主_官方合同只许退款与就地结案_其余合同先改绑() {
+        var changed = List.of(new ManualContractPlanner.PartyRoleChange(ManualContractPlanner.PARTY_BUYER, 8001L, "deleted"));
+        for (var action : List.of(ManualContractPlanner.Action.REFUND, ManualContractPlanner.Action.CLOSE_AS_IS)) {
+            assertThat(official(action, changed, false, grant(11, 3)).stage()).isEqualTo(STAGE_OFFICIAL_REFUND);
+        }
+        for (var action : List.of(ManualContractPlanner.Action.RESUME, ManualContractPlanner.Action.REISSUE)) {
+            assertThatThrownBy(() -> official(action, changed, false, grant(11, 3))).hasMessageContaining("官方合同不改绑");
+        }
+        var consignment = TradeCommerceRow.newBuilder().setCommerceId(100L).setKind(3).setStatus(MANUAL).setVersion(2);
+        assertThatThrownBy(() -> ManualContractPlanner.planManualAction(consignment, officialManual(false),
+                context(ManualContractPlanner.Action.REFUND, changed))).hasMessageContaining("redirect");
+    }
+
+    @Test
+    void 改信用的动作走同一入口_留痕写在凭证上_合同一个字段不改_版本变了仍认得出重放() throws Exception {
+        try (var db = new TradeH2()) {
+            db.player(7001, "acct-seller", 2);
+            var contract = settledSale(100L, 3, 0);
+            db.insert("trade_commerce", contract);
+            var service = creditOps(db);
+            var violation = creditAction("seller-violation", 100L, 2L, "AP-1", ManualContractMode.MANUAL_CONTRACT_MODE_EXECUTE);
+
+            var tried = service.resolve(violation.toBuilder().setMode(ManualContractMode.MANUAL_CONTRACT_MODE_DRY_RUN).build(), Deadline.after(5_000));
+            assertThat(tried.getVerdict()).isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_OK);
+            assertThat(tried.getPlan().getCreditChange()).startsWith("score=");
+            assertThat(db.count("SELECT COUNT(*) FROM trade_seller_violation")).as("试算不写").isZero();
+
+            var done = service.resolve(violation, Deadline.after(5_000));
+            assertThat(done.getVerdict()).isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_OK);
+            assertThat(done.getAlreadyExecuted()).isFalse();
+            assertThat(done.getPlan().getFromPlayerId()).isEqualTo(7001L);
+            assertThat(done.getStage()).isEqualTo("done");
+            assertThat(db.count("SELECT COUNT(*) FROM trade_seller_violation")).isEqualTo(1);
+            assertThat(db.count("SELECT violation_count FROM trade_seller_credit WHERE seller_player_id=7001")).isEqualTo(1);
+            assertThat(db.row(TradeCommerceRow.getDefaultInstance(), "trade_commerce", "commerce_id=100")).isEqualTo(contract);
+
+            db.update("UPDATE trade_commerce SET version=3 WHERE commerce_id=100");
+            assertThat(service.resolve(violation, Deadline.after(5_000)).getAlreadyExecuted()).isTrue();
+            assertThat(service.resolve(creditAction("seller-violation-revoke", 100L, 2L, "AP-2", ManualContractMode.MANUAL_CONTRACT_MODE_EXECUTE),
+                    Deadline.after(5_000)).getVerdict()).isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_VERSION_CHANGED);
+            assertThat(service.resolve(creditAction("seller-violation-revoke", 100L, 3L, "AP-2", ManualContractMode.MANUAL_CONTRACT_MODE_EXECUTE),
+                    Deadline.after(5_000)).getVerdict()).isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_OK);
+            assertThat(db.count("SELECT violation_count FROM trade_seller_credit WHERE seller_player_id=7001")).isZero();
+        }
+    }
+
+    @Test
+    void 补回误清的信用要带回看到的清0次数_没启用信用或卖家已删一律拒绝() throws Exception {
+        try (var db = new TradeH2()) {
+            db.player(7001, "acct-seller", 2);
+            db.insert("trade_commerce", settledSale(100L, 3, 0));
+            var service = creditOps(db);
+            var credits = credits(db);
+            var seller = new SellerCreditService.Seller(7001, "acct-seller", 2);
+            credits.recordEnvironment(new SellerCreditService.EnvironmentEvent(seller, "203.0.113.1", "dev-home", NOW - 5_000, false), Deadline.after(5_000));
+            assertThat(credits.recordEnvironment(new SellerCreditService.EnvironmentEvent(seller, "198.51.100.77", "dev-away", NOW - 1_000, false),
+                    Deadline.after(5_000))).isTrue();
+            var restore = creditAction("seller-credit-restore", 100L, 2L, "AP-1", ManualContractMode.MANUAL_CONTRACT_MODE_EXECUTE);
+
+            assertThat(service.resolve(restore, Deadline.after(5_000)).getRefusal()).contains("env_reset_count");
+            assertThat(service.resolve(restore.toBuilder().setLinkedVersion(2).build(), Deadline.after(5_000)).getVerdict())
+                    .as("带回来的次数对不上：看过之后又清了一次").isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_VERSION_CHANGED);
+            assertThat(service.resolve(restore.toBuilder().setLinkedVersion(1).build(), Deadline.after(5_000)).getVerdict())
+                    .isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_OK);
+            assertThat(credits.getProfile(7001).getEnvCreditCleared()).isFalse();
+
+            var violation = creditAction("seller-violation", 100L, 2L, "AP-2", ManualContractMode.MANUAL_CONTRACT_MODE_EXECUTE);
+            assertThat(new ManualContractService(db.store, new ManualContractService.SqlRoleFactReader(db.source), null, () -> NOW, "test")
+                    .resolve(violation, Deadline.after(5_000)).getRefusal()).contains("没有启用卖家信用");
+            db.update("DELETE FROM player WHERE player_id=7001");
+            assertThat(service.resolve(violation, Deadline.after(5_000)).getRefusal()).contains("已删除");
+            assertThat(db.count("SELECT COUNT(*) FROM trade_seller_violation")).isZero();
+        }
+    }
+
+    @Test
+    void 只有认得出卖家的合同能改信用() throws Exception {
+        try (var db = new TradeH2()) {
+            db.player(7001, "acct-seller", 2);
+            var service = creditOps(db);
+            long id = 100;
+            for (var sale : List.of(settledSale(id++, 3, 0), settledSale(id++, 4, 0), settledSale(id++, 4, 2), settledSale(id++, 5, 0),
+                    settledSale(id++, 6, 0), settledSale(id++, WantedSkillBook.KIND, 0))) {
+                assertThat(tryViolation(db, service, sale)).as("kind=%s side=%s", sale.getKind(), sale.getSide())
+                        .isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_OK);
+            }
+            for (var other : List.of(settledSale(id++, 1, 0), settledSale(id++, 2, 0), settledSale(id++, 4, 1), settledSale(id++, BID_KIND, 0),
+                    settledSale(id++, WantedSkillBook.KIND, 0).toBuilder().setSellerPlayerId(0).build(),
+                    settledSale(id++, 3, 0).toBuilder().setWorkflowProto(TradeCommerceWorkflow.newBuilder().setStage("done").build().toByteString()).build())) {
+                assertThat(tryViolation(db, service, other)).as("kind=%s side=%s", other.getKind(), other.getSide())
+                        .isEqualTo(ManualContractVerdict.MANUAL_CONTRACT_VERDICT_REFUSED);
+            }
+        }
+    }
+
+    private static final long NOW = 1_760_000_000_000L;
+
+    /** 官方合同处置之后的样子：阶段、状态、被取代的腿名、腿的总数（不许多出来）。 */
+    private record Closed(String stage, int status, List<String> superseded, int legs) {}
+
+    private static Closed official(ManualContractPlanner.Action action, boolean paymentRevoked, TradeCommerceLeg... legs) {
+        return official(action, List.of(), paymentRevoked, legs);
+    }
+
+    private static Closed official(ManualContractPlanner.Action action, List<ManualContractPlanner.PartyRoleChange> changes,
+            boolean paymentRevoked, TradeCommerceLeg... legs) {
+        var row = TradeCommerceRow.newBuilder().setCommerceId(100L).setKind(1).setStatus(MANUAL).setBuyerPlayerId(8001L).setVersion(2);
+        var w = officialManual(paymentRevoked, legs);
+        var plan = ManualContractPlanner.planManualAction(row, w, context(action, changes));
+        assertThat(plan.newLegs).isEmpty();
+        return new Closed(w.getStage(), row.getStatus(), plan.supersededLegs, w.getLegsCount());
+    }
+
+    private static ManualContractPlanner.Context context(ManualContractPlanner.Action action, List<ManualContractPlanner.PartyRoleChange> changes) {
+        return new ManualContractPlanner.Context(baseReq(action), changes, null, null, null, null, null, null);
+    }
+
+    private static TradeCommerceWorkflow.Builder officialManual(boolean paymentRevoked, TradeCommerceLeg... legs) {
+        return TradeCommerceWorkflow.newBuilder().setStage("manual").setPaymentRevision(paymentRevoked ? 1 : 0).setPaymentRevoked(paymentRevoked)
+                .setQuarantine(quarantine(STAGE_OFFICIAL_DELIVER, DELIVERING, MANUAL_REASON_PAYMENT_REVERSAL)).addAllLegs(List.of(legs));
+    }
+
+    private static TradeCommerceLeg grant(long opId, int outcome) {
+        return TradeCommerceLeg.newBuilder().setRole(OFFICIAL_CREDIT_ROLE).setPlayerId(8001L).setStream(4).setOpId(opId).setOutcome(outcome).build();
+    }
+
+    private static TradeCommerceRow settledSale(long id, int kind, int side) {
+        return CommerceStore.withDerivedColumns(TradeCommerceRow.newBuilder()
+                .setCommerceId(id).setRequestKey("req-" + id).setKind(kind).setSide(side).setStatus(SETTLED)
+                .setSellerPlayerId(7001L).setBuyerPlayerId(8001L).setUnitPrice(500).setCreatedMs(NOW - 60_000).setUpdatedMs(NOW - 60_000).setVersion(2)
+                .setWorkflowProto(TradeCommerceWorkflow.newBuilder().setStage("done")
+                        .setSellerIdentity(TradeRoleIdentity.newBuilder().setAccount("acct-seller").setOwnerRevision(2)).build().toByteString()))
+                .build();
+    }
+
+    private static SellerCreditService credits(TradeH2 db) {
+        return new SellerCreditService(db.store, new SellerCreditService.SqlRoleOwnershipLookup(db.source),
+                SellerCreditService.Policy.defaults(), () -> NOW, () -> { });
+    }
+
+    private static ManualContractService creditOps(TradeH2 db) {
+        return new ManualContractService(db.store, new ManualContractService.SqlRoleFactReader(db.source), credits(db), () -> NOW, "test");
+    }
+
+    private static ResolveManualContractRequest creditAction(String action, long commerceId, long version, String approvalId, ManualContractMode mode) {
+        return ResolveManualContractRequest.newBuilder().setCommerceId(commerceId).setMode(mode).setAction(action).setExpectVersion(version)
+                .setExpectTarget("test").setOperator("ops-alice").setReason("ticket 7")
+                .setApproval(AdminApproval.newBuilder().setApprovalId(approvalId).setProposer("ops-alice").setApprover("ops-bob")).build();
+    }
+
+    private static ManualContractVerdict tryViolation(TradeH2 db, ManualContractService service, TradeCommerceRow contract) throws Exception {
+        db.insert("trade_commerce", contract);
+        return service.resolve(creditAction("seller-violation", contract.getCommerceId(), 2L, "AP-1", ManualContractMode.MANUAL_CONTRACT_MODE_DRY_RUN),
+                Deadline.after(5_000)).getVerdict();
     }
 
     private static Connection mockConnForBarrier(long sqlNow, String acc, long rev) throws Exception {

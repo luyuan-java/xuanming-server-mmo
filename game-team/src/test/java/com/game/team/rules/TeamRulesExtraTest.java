@@ -109,15 +109,13 @@ class TeamRulesExtraTest {
     }
 
     @Test
-    void 时间与人数按无符号比较() {
+    void 时间按无符号比较() {
         // expire_at = 2^64-1 永不过期；锁截止 2^63 时 now = 2^63-1 仍有效
         TeamRecord rec = withApplication(newRecord(1), 3, ZONE, NOW, MAX_U64);
         assertThat(TeamRules.pruneExpired(rec, NOW).getApplicationsList()).hasSize(1);
         TeamRecord locked = rec.toBuilder().setMatchLockToken("t").setMatchLockExpireAtMs(HALF).build();
         assertThat(TeamRules.matchLockActive(locked, Long.MAX_VALUE)).isTrue();
         assertThat(TeamRules.matchLockActive(locked, HALF)).isFalse();
-        // required 是 uint32：2^32-1 不会被当成 -1
-        assertThat(TeamRules.checkMatchTeamSize(newRecord(1, 2, 3), -1)).isZero();
     }
 
     // ================================================================ finish 的 Reason / Actor 优先级（rules.go:761-770）
@@ -168,6 +166,42 @@ class TeamRulesExtraTest {
         assertThat(d.actor()).isZero();
         assertThat(d.rejectedApplicant()).isZero();
         assertThat(d.invitedPlayer()).isZero();
+    }
+
+    // ---- 落地摘要要用的两个标注（基线 syncdigest_test.go 规则层三条）
+
+    @Test
+    void 纯过期清理带expiryOnly标注_被清掉的邀请记为过期() {
+        Decision d = apply(Op.refresh(1),
+                withApplication(withInvite(newRecord(1, 2), 9, ZONE, NOW - 1, NOW), 8, ZONE, NOW - 2, NOW - 1));
+        assertThat(d.changed()).isTrue();
+        assertThat(d.expiryOnly()).isTrue();
+        assertThat(d.invitesRemoved()).containsExactly(9L);
+        assertThat(d.invitesExpired()).containsExactly(9L);
+    }
+
+    @Test
+    void 操作顺带清过期项_不算纯过期_撤销的未过期邀请不记为过期() {
+        TeamRecord rec = withInvite(withInvite(newRecord(1, 2), 9, ZONE, NOW - 1, NOW), 10, ZONE, NOW - 1000, NOW + 1000);
+        Decision disband = apply(Op.disband(1), rec);
+        assertThat(disband.expiryOnly()).isFalse();
+        assertThat(disband.invitesRemoved()).containsExactlyInAnyOrder(9L, 10L);
+        assertThat(disband.invitesExpired()).containsExactly(9L);
+        assertThat(disband.revokedInvitees()).containsExactly(10L);
+
+        Decision invite = apply(Op.invite(1, 11, ZONE), withInvite(newRecord(1, 2), 9, ZONE, NOW - 1, NOW));
+        assertThat(invite.expiryOnly()).isFalse();
+        assertThat(invite.invitesExpired()).containsExactly(9L);
+        assertThat(invite.invitedPlayer()).isEqualTo(11L);
+    }
+
+    @Test
+    void 惰性转让队长是真实变化_不算纯过期() {
+        Map<Long, SessionState> sessions = Map.of(1L, SessionState.ABSENT, 2L, SessionState.ONLINE);
+        Decision d = TeamRules.apply(Op.refresh(2), withApplication(newRecord(1, 2), 8, ZONE, NOW - 2, NOW - 1), NOW, sessions,
+                RuleConfig.DEFAULT);
+        assertThat(d.leaderOfflineTransferred()).isTrue();
+        assertThat(d.expiryOnly()).isFalse();
     }
 
     @Test
@@ -348,13 +382,6 @@ class TeamRulesExtraTest {
                 if (d.disbanded()) {
                     disbanded++;
                 }
-            }
-
-            if (rec != null && r.nextInt(4) == 0) {
-                List<Long> victims = List.of(pick(r), pick(r));
-                Decision repair = TeamRules.repairRemoveMembers(rec, victims, NOW, sessions);
-                assertThat(repair.joined()).isEmpty();
-                assertContract(rec, repair, "修复 " + victims + " " + ctx);
             }
         }
         assertThat(committed).as("扫描要真的覆盖到提交路径").isGreaterThan(2_000);

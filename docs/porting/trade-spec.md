@@ -1,5 +1,8 @@
 # 聚宝斋只读面（trade，批次 4.7）移植统一规格：从 mmorpg 基线到 Java 版
 
+> **先看哪一节**（2026-12-25）：交易全部功能的现行做法看 [§12](#12-2026-12-25-现行做法)，转人工合同与卡死指令的处置看 [处置手册](../ops/trade-contract-runbook.md)。
+> §0–§9 是只读面动工之前写的移植规格，行号、「建议」「待定」「不做」都是当时的；写侧后来全部做完了。正文里已经不成立的地方就地标了「2026-12-25 修订」。§10、§11 是中途两批的记录。
+>
 > **基线**：mmorpg `26ceb70ca`，与 `contract/SOURCE.properties:4` 的 `mmorpg.commit` 相同。Java 侧以当前工作区为准（HEAD `49af941`，外加未提交的
 > game-guild 及其接线改动）。`MessageRoutes.java`、`GateConfiguration.java`、`DubboGroups.java`、`NodeTypes.java`、`start-slice.sh`、`stop-slice.sh`、
 > 根 `pom.xml`、`RobotOptions.java`、`RobotMain.java` 与 game-guild 下的文件都在未提交改动里，行号提交后可能小幅漂移，所以引用时同时写出类名 / 方法名。
@@ -186,7 +189,7 @@
 - **业务结果一律 in-band**：拒绝与故障都 `return &Resp{ErrorMessage: {id}}, nil`（`jubaozhai_logic.go:3-6`）；故障只有 1003，并打 ERROR 日志，`player_id` 只进日志不进指标
   （`storeFault`，`:354-358`）。唯一回 gRPC 错误的是 SeedListing 在非 dev/test 下的 PermissionDenied（`:6`；`admin_logic.go:55-60`）。
 - **身份只取会话**：`session.ClientPlayerID(ctx)`（`session.go:54-63`）；请求体里刻意没有 `player_id`（`jubaozhai.proto:13`）。
-- **P1 不接合服闸、不读 SharedRedis、不移动任何资产**（`jubaozhai_logic.go:16`）。
+- **P1 不接合服闸、不读 SharedRedis、不移动任何资产**（`jubaozhai_logic.go:16`）。（2026-12-25 修订：合服只写映射，闸已经删除，读的时候按映射解析，见 §12.8；写侧会移动资产，见 §12.4。）
 
 ### 0.8 会话、拦截器与信封层：基线 vs Java
 
@@ -239,14 +242,15 @@ grpc-go 生成的 handler 先解码请求再调拦截器（生成代码在稀疏
 ### 1.2 `trade_listing`（`TradeListingRecord`，`trade_table.proto:28-57`）
 
 表选项（`:29-36`）：表名 `trade_listing`，主键 `listing_id`；三条普通索引 `market_zone,status,category,subcategory,price_fen` / `status,category,subcategory,price_fen` /
-`seller_player_id,listing_id`（「本区浏览 / 全服浏览 / 卖家货架」，`:31-32`）；TiDB：NONCLUSTERED、`SHARD_ROW_ID_BITS=4`、`PRE_SPLIT_REGIONS=4`。
+`seller_player_id,listing_id`（「本区浏览 / 全服浏览 / 卖家货架」，`:31-32`）。
+（2026-12-25 修订：主键一律聚簇，`NONCLUSTERED`、`SHARD_ROW_ID_BITS`、`PRE_SPLIT_REGIONS` 三样已经全部去掉。永久号发出前就打散了，聚簇写得开，按主键读还少一次回表。本节与 §5.5 建表语句、表选项里的这几处是落地前的样子，现状以 `trade_tables.proto` 为准，热表怎么分区与预切见 `docs/design/db-migrations.md`「TiDB 上怎么铺开」。）
 
 | # | 列 | proto 类型 | 列类型（pbmysql 规则） | 语义（`trade_table.proto` 行） | SeedListing 写入值（`admin_logic.go:95-117`） |
 |---|---|---|---|---|---|
 | 1 | listing_id | uint64 | bigint unsigned | 主键，基线号段发（biz_tag `trade_listing`，:38） | `ListingIDs.Next`；0 / 出错 / 没接线按故障（`:80-93`） |
 | 2 | seller_player_id | uint64 | bigint unsigned | 卖家 | 请求值 |
 | 3 | seller_account | string | MEDIUMTEXT | P3 判「同账号不能自买」用（:40） | `""`（`:100`） |
-| 4 | market_zone | uint32 | int unsigned | 逻辑市场分区 = 上架时卖家 home_zone；合服时改写（:41） | 卖家 home_zone |
+| 4 | market_zone | uint32 | int unsigned | 逻辑市场分区 = 上架时卖家 home_zone（:41）。2026-12-25 修订：合服不改写这一列，读的时候解析到最终区（§12.8） | 卖家 home_zone |
 | 5 | seller_zone_at_listing | uint32 | int unsigned | 上架时 home_zone 原值；合服不改，审计用（:42） | 卖家 home_zone |
 | 6 | category | enum ListingCategory | int（有符号） | 类目 | 请求值 |
 | 7 | subcategory | uint32 | int unsigned | 0 = 无子类（:44） | 请求值 |
@@ -346,10 +350,10 @@ CREATE TABLE IF NOT EXISTS `trade_favorite` (
 
 | 编号 | 方法 | SQL（逐字） | 参数 |
 |---|---|---|---|
-| L1 | CountListings（`:97-110`） | `SELECT COUNT(*) FROM trade_listing` + where（§1.7） | 过滤参数 |
+| L1 | CountListings（`:103-118`） | `SELECT COUNT(*) FROM (SELECT 1 FROM trade_listing` + where（§1.7） + `" LIMIT ?) AS reachable"`。2026-12-25 修订：只数到翻得到的条数，原来每翻一页都把命中的全部数一遍 | 过滤参数…, 页码上限 × 页长 |
 | L2 | QueryListings（`:112-127`） | `SELECT <摘要列> FROM trade_listing` + where + `" ORDER BY "` + 排序片段 + `" LIMIT ? OFFSET ?"` | 过滤参数…, limit, offset |
 | L3 | CountSellerListings（`:129-139`） | ``SELECT COUNT(*) FROM trade_listing WHERE `seller_player_id` = ?`` | seller |
-| L4 | QuerySellerListings（`:141-146`） | ``SELECT <摘要列> FROM trade_listing WHERE `seller_player_id` = ? ORDER BY `listing_id` DESC LIMIT ? OFFSET ?`` | seller, limit, offset |
+| L4 | QuerySellerListings（`:147-151`） | ``SELECT <摘要列> FROM trade_listing WHERE `seller_player_id` = ? ORDER BY `created_ms` DESC, `listing_id` DESC LIMIT ? OFFSET ?``（2026-12-25 修订，原来只按编号排） | seller, limit, offset |
 | L5 | GetListing（`:171-185`） | ``SELECT <详情列> FROM trade_listing WHERE `listing_id` = ?`` | id；`ErrNoRows` → `ErrListingNotFound` |
 | L6 | InsertListing（`:187-204`） | `INSERT INTO trade_listing (<详情列>) VALUES (?×19)` | 按列序；**主键冲突按故障**，刻意不用 IGNORE / ODKU（`:187-188`） |
 | F1 | FavoriteIDs（`:206-238`） | ``SELECT `listing_id` FROM trade_favorite WHERE `player_id` = ? AND `listing_id` IN (?,…)`` | player, ids…；ids 为空不查库（`:209-211`） |
@@ -366,7 +370,7 @@ CREATE TABLE IF NOT EXISTS `trade_favorite` (
    - 寄售：`` `status` IN (?, ?) `` AND `` `notice_end_ms` <= ? `` AND `` `sale_end_ms` > ? ``，参数 LISTED(2)、LOCKED(3)、now、now；
    - 其他页签值返回错误（防御性，`listing_repo_test.go:79-86`）。
 2. category 为 0 返回错误（`:372-374`）。
-3. `MarketZone ≠ 0` → `` `market_zone` = ? ``（`:376-379`）。
+3. 有分区条件 → `` `market_zone` IN (?,…) ``：最终区加上合进来的全部原始区（2026-12-25 修订，原来是 `` `market_zone` = ? ``；没合过服时只有一个，见 §12.8）。
 4. `` `category` = ? ``（`:380-381`）。
 5. `Subcategory ≠ 0` → `` `subcategory` = ? ``（`:382-385`）。
 6. 搜索（`:386-394`）：有编号 → ``(`listing_id` = ? OR `title` LIKE ? ESCAPE '!')``（参数 id、pattern）；没编号 → ``…`title` LIKE ? ESCAPE '!'``（参数 pattern）。
@@ -377,7 +381,7 @@ CREATE TABLE IF NOT EXISTS `trade_favorite` (
 
 | sort | ORDER BY |
 |---|---|
-| 0 DEFAULT | `` `listing_id` DESC `` |
+| 0 DEFAULT | `` `created_ms` DESC, `listing_id` DESC ``（2026-12-25 修订：编号发出前打散过，大小不代表先后） |
 | 1 PRICE_ASC | `` `price_fen` ASC, `listing_id` ASC `` |
 | 2 PRICE_DESC | `` `price_fen` DESC, `listing_id` DESC `` |
 | 3 LEVEL_DESC | `` `level` DESC, `listing_id` DESC `` |
@@ -387,9 +391,9 @@ CREATE TABLE IF NOT EXISTS `trade_favorite` (
 
 | 查询 | 预期索引 | 命中前缀 | 其余条件 |
 |---|---|---|---|
-| zone 范围浏览；global 且 `zone_filter ≠ 0` | `idx_trade_listing_0` | `market_zone =`、`status =` 或 `IN (2,3)`、`category =`、可选 `subcategory =` | 时间窗、LIKE、收藏 EXISTS 回表后过滤；ORDER BY 一般要 filesort（`listing_id DESC` 不在索引里；寄售页 status 是两段 IN，按价格排也排不了） |
+| zone 范围浏览；global 且 `zone_filter ≠ 0` | `idx_trade_listing_0` | `market_zone =`、`status =` 或 `IN (2,3)`、`category =`、可选 `subcategory =` | 时间窗、LIKE、收藏 EXISTS 回表后过滤；ORDER BY 一般要 filesort（上架时刻、编号都不在索引里；寄售页 status 是两段 IN，按价格排也排不了） |
 | global 且 `zone_filter = 0` | `idx_trade_listing_1` | 同上，少 market_zone | 同上 |
-| 货架 COUNT 与分页 | `idx_trade_listing_2` | `seller_player_id =`，按 `listing_id DESC` 走索引序 | 无 |
+| 货架 COUNT 与分页 | `idx_trade_listing_2` | `seller_player_id =` | 按上架时刻排要 filesort（2026-12-25 修订；一名卖家的商品不多） |
 | 收藏 F1–F5、「只看收藏」的 EXISTS | `trade_favorite` 主键 | `(player_id, listing_id)` 或前缀 `player_id` | 无 |
 | `idx_trade_favorite_0 (listing_id)` | P1 没有读者，留给按商品反查收藏者 | — | — |
 
@@ -414,7 +418,7 @@ CREATE TABLE IF NOT EXISTS `trade_favorite` (
 ### 1.10 4.7 不建的表
 
 P2 资产通道的 `trade_player_op_seq` 与 `trade_asset_op`（`trade_table.proto:72-174`；登记在 `tables.go:25-29`）只读面不需要，也没有生产者（§4.3）。
-Java 4.7 不声明它们；`trade_tables.proto` 留追加区（§4.7）。
+Java 4.7 不声明它们；`trade_tables.proto` 留追加区（§4.7）。（2026-12-25 修订：两张表都建了，另外还有合同、信用、评价、违约各表，布局见 §12.10。）
 
 ### 1.11 Redis
 
@@ -449,7 +453,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 ### 2.4 详情 / 收藏的可见性 `VisibleToBuyer` 与卖家豁免
 
 - **非卖家**（`phase.go:40-60`）：`status ∈ {LISTED, LOCKED}` **且** `now < sale_end_ms` **且** 范围条件：GLOBAL 恒成立；ZONE 要求 `callerHomeZone ≠ 0` 且
-  `market_zone == callerHomeZone`；scope 为 UNSPECIFIED 时恒不可见（fail-closed，`phase_test.go:57`、`:63`）。公示中的商品对买家可见（只是不可买，`phase_test.go:55`）。
+  `market_zone == callerHomeZone`（2026-12-25 修订：两边都先按合服映射解析到最终区再比）；scope 为 UNSPECIFIED 时恒不可见（fail-closed，`phase_test.go:57`、`:63`）。公示中的商品对买家可见（只是不可买，`phase_test.go:55`）。
 - **卖家豁免**：`seller_player_id == caller` 直接可见，不看状态、时间、分区，也**不查归属区**（`jubaozhai_logic.go:334-336`）。
 - 不可见的商品一律表现为 20000「不存在」，不泄露别区有哪些商品（`jubaozhai_logic.go:347-350`；`constants.go:28-29`）。
 - 判定顺序（`loadVisibleListing`，`jubaozhai_logic.go:324-352`）：先 `GetListing`（不存在 → 20000；失败 → 1003）→ 卖家豁免 → ZONE 下查归属区（未映射 → 20001；失败 → 1003）
@@ -471,7 +475,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 
 ### 2.6 市场范围与归属区
 
-- **ZONE**：浏览的分区 = 调用者归属区，**`zone_filter` 一律忽略**（`jubaozhai_logic.go:131-137`；`jubaozhai_logic_test.go:407-421`）；详情 / 收藏要求 `market_zone == 调用者归属区`。
+- **ZONE**：浏览的分区 = 调用者归属区，**`zone_filter` 一律忽略**（`jubaozhai_logic.go:131-137`；`jubaozhai_logic_test.go:407-421`）；详情 / 收藏要求 `market_zone == 调用者归属区`（2026-12-25 修订：按最终区比，浏览查最终区下的全部原始区）。
 - **GLOBAL**：浏览的分区 = `zone_filter`，0 = 全部区，不查归属区（`:138-139`；`jubaozhai_logic_test.go:423-437`）；详情 / 收藏不看分区、不查归属区。
 - **哪些地方查归属区**：浏览（只在 ZONE，`:130-137`）；详情与加收藏（只在 ZONE、只对非卖家、在 `GetListing` 命中之后，`:338-346`）；SeedListing（总是查卖家，`admin_logic.go:71-78`）。
   **货架与取消收藏从不查**。
@@ -479,7 +483,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
   RPC 报错（**含 NotFound**）→ 故障（`home_zone_test.go:47`）；client 为 nil → 故障（`:46-48`；`home_zone_test.go:82`）；`player_id = 0` 过滤后为空 → 不发 RPC、按未映射（`:66-75`；
   `home_zone_test.go:71`）。每次查询计 `trade_home_zone_lookup_total{result=ok|unmapped|error}`（`:46-61`）。
 - **逻辑层翻译**（`resolveHomeZone`，`jubaozhai_logic.go:360-377`）：lookup 接口本身为 nil（没接线）→ ERROR、1003（这条不计数）；查询报错 → ERROR、1003；查到 0 → INFO、20001。
-- **market_zone 的来源**：上架时卖家的 home_zone，服务端写入、不接受客户端传值（`trade_admin.proto:22`；设计稿 :75）。合服时由 `tools/merge_zone` 按清单逐条主键点更新（§4.1）。
+- **market_zone 的来源**：上架时卖家的 home_zone，服务端写入、不接受客户端传值（`trade_admin.proto:22`；设计稿 :75）。2026-12-25 修订：合服不再改写它（原来由 `tools/merge_zone` 逐条更新），见 §12.8。
 - **Java**：归属区 = `game.player.zone_id`（`game-player-store/src/main/resources/db/game-player-schema.sql:11-32`，`zone_id` 在 :14），由建角的 login 按自己的 `game.zone-id` 写入；
   缺行或 0 → 20001，读失败 / 预算用完 → **in-band 1003**（注意不是 guild 那种信封：trade 基线这里本来就是 in-band，`jubaozhai_logic.go:360-377`）。见 §5.6、T3。
 
@@ -509,7 +513,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 | 100000 | 500 / 20 | 100 | 100 / **5000** / 1980 | `:476`；`phase_test.go:99` |
 | 100000 | 500 / 20 | 0（不封顶） | 500 / 5000 / 9980 | `phase_test.go:100` |
 
-- **`page_count` 不受 `MaxPage` 封顶**：客户端可能看到 5000 页，但最多翻到第 100 页（N1）。
+- **2026-12-25 修订：`page_count` 不会超过 `MaxPage`**。`PageWindow` 自己没变（上表是它单独算的结果），但传给它的 total 只数到「`MaxPage` × 页长」（L1），所以客户端看到的页都翻得到，`total_count` 也封在这个数。原来会显示 5000 页、只能翻到第 100 页（N1）。
 - **COUNT 与 SELECT 是两条各自提交的语句，没有共同快照**：两者之间有并发写入时这一页可能偏短；基线接受（N2）。
 - 空结果照样执行 L2（`jubaozhai_logic_test.go:475` 断言 `lastLimit`），空页不查收藏（`jubaozhai_logic.go:379-389`；`jubaozhai_logic_test.go:587-595`）。
 
@@ -551,7 +555,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 7. 定分区（`:130-144`）：ZONE → `resolveHomeZone`（20001 / 1003），`MarketZone = 归属区`；GLOBAL → `MarketZone = zone_filter`；其他 → ERROR、1003。
 8. 搜索非空：pattern 与编号（`:145-151`）。
 9. `favorites_only` → `FavoritesOf = caller`（`:152-154`）。
-10. L1 → 失败回 1003（`:156-159`）。
+10. L1（数到 `MaxPage × pageSize` 为止）→ 失败回 1003（`:156-159`）。
 11. `PageWindow(total, page, pageSize, MaxPage)`（`:160`）。
 12. L2（`offset, pageSize`）→ 失败回 1003（`:161-164`）。
 13. `favoriteSet` → 失败回 1003（`:165-168`）。
@@ -582,7 +586,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 ### 3.5 GetMyShelf（200）（`jubaozhai_logic.go:181-220`）
 
 1. 套预算。2. 会话 → 1005（`:190-193`）。3. `ClampPageSize`、取 `nowMs`（`:194-196`）。4. L3 → 失败 1003（`:198-201`）。5. `PageWindow`，同样受 `MaxPage` 封顶（`:202`）。
-6. L4（`listing_id DESC`）→ 失败 1003（`:203-206`）。7. `favoriteSet` → 失败 1003（`:207-210`）。
+6. L4（新上架在前）→ 失败 1003（`:203-206`）。7. `favoriteSet` → 失败 1003（`:207-210`）。
 8. 应答 `{listings, total_count, page, page_size, page_count, server_now_ms}`（`:212-219`），**没有** `market_scope`（`jubaozhai.proto:144-152`）。
 
 特点：不查归属区、不受市场范围约束、包含任意状态（已结束显示 ENDED）、`is_mine` 恒为 true（`jubaozhai_logic_test.go:829-856`）；故障 in-band（`:858-871`）。
@@ -616,12 +620,13 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 
 ## 4 写侧边界（哪一批做、4.7 怎样造数据做端到端）
 
+> 2026-12-25 修订：本节是只读面动工之前对写侧的摸底，写侧后来全部做完，现行做法看 §12。
+
 ### 4.1 基线里谁写这两张表
 
 - **`trade_listing` 的唯一插入**是 L6，唯一调用方是 `SeedListing`（`admin_logic.go:118`）。P1 **没有下架、过期回退或任何改状态的写路径**；种子商品逐轮累积
   （`trade_smoke_scenario.go:872-876`；`etc/trade_smoke.yaml:37`）。
-- **合服工具**按清单逐条主键点更新 `market_zone`：`UPDATE trade_listing SET market_zone = dst WHERE listing_id = ? AND market_zone = src`（`trade_step.go:11-18`、`:178-195`）；
-  `seller_zone_at_listing` 与收藏表不动（`:19-20`）。注释原话「P1 的 trade 服对 trade_listing 只有 INSERT」（`:17`）。Java 不做合服（`roadmap.md` 7.3）。
+- **合服不写商品表**（2026-12-25 修订）：两版都改成只写合服映射，读的时候解析（§12.8）。原来是合服工具按清单逐条改写 `market_zone`。
 - **`trade_favorite` 只由 SetFavorite 写**（F4 / F5）。
 - 集成测试直接调 `InsertListing`（`listing_repo_integration_test.go:136-139`）。
 - **P2 不写商品表**：`EnqueueEscrowDebit` 只写 `trade_player_op_seq` 与 `trade_asset_op`（`pipeline.go:203-309`）。
@@ -650,7 +655,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
   （`docs/porting/inventory/social.md:341-351`）。
 - **状态机**：商品见设计稿 :86-101，订单 :103-115；公示期满不改状态，**寄售期满的回退要 P3 的扫描任务**（:101）。
 - **表**（设计稿 :227-246）：`trade_order`、`trade_seller_ledger`、`trade_payment_event`、`trade_audit_log`；商品表增加 `kind / active_order_id / snapshot` 与 `(status, sale_end_ms)` 等索引（:231、:235）。
-- **其他**：Item / Pet 表加 `tradable / market_category / market_subcategory`（:335）；合服围栏必须在 P3 正式上架前接上（`trade_step.go:29-34`）；P4 角色交易、P5 真实支付、P6 竞价（:327-343）。
+- **其他**：Item / Pet 表加 `tradable / market_category / market_subcategory`（:335）；合服围栏必须在 P3 正式上架前接上（`trade_step.go:29-34`；2026-12-25：合服改成只写映射，围栏两版都已删除，不用接）；P4 角色交易、P5 真实支付、P6 竞价（:327-343）。
 - Java 现在只需保持「竞价回 20003」（`social.md:341-351`）。
 
 ### 4.5 Java 侧的依赖链
@@ -662,7 +667,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 | 调用方库（签名器、Caller、Loop、Decide） | 4.5 先放 game-guild，**交易接入资产通道时再抽成共享件** | `guild-economy-spec.md:984`、`:1221`（EN5）、`:1230`（Q4）；`roadmap.md:36` |
 | 背包 / 宠物交易原语 | 背包 2.4 已在；宠物交易原语「随聚宝斋资产托管，未排批次」 | `PARITY.md:81` |
 | 账号角色持久化（基线 P0-b） | Java 天然满足：`player.account` 在 MySQL | `game-player-schema.sql:11-32` |
-| 合服围栏 | Java 不做合服（7.3）；可照 guild D4 留恒放行接口 | `guild-spec.md:1716` |
+| 合服围栏 | 不用接（2026-12-25）：合服只写映射，围栏两版都已删除 | `guild-spec.md:1716` |
 | **P3 客户端契约**（消息号、tip、配表列） | **mmorpg 还没定** | §4.4 |
 
 ### 4.6 批次归属建议
@@ -726,7 +731,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 ### 4.10 Java robot `TradeScenario`
 
 - **接线**：`RobotOptions.Scenario` 加 `TRADE`（`game-robot/.../RobotOptions.java:62-63`）；`RobotMain` 照 GUILD 分支接线（`RobotMain.java:132` 一带）；新增选项
-  `--trade-admin-url`（`GAME_ROBOT_TRADE_ADMIN_URL`，缺省 `http://127.0.0.1:18111`）与 `--trade-scope`（`GAME_ROBOT_TRADE_SCOPE`，`zone|global`，缺省 `zone`，与 game-trade 的
+  `--trade-admin-url`（`GAME_ROBOT_TRADE_ADMIN_URL`，缺省 `http://127.0.0.1:18111`）与 `--trade-scope`（`GAME_ROBOT_TRADE_SCOPE`，`zone|global`，缺省 `global`，与 game-trade 的
   `application.yaml` 一致；见 Q9）。输出用 `CheckReport`，引用 PARITY「聚宝斋只读面」行。
 - **账号**：`prefix + "td" + runTag + "_a|_b|_c"`，不用 9401–9403（同 guild D18，`guild-spec.md:1730`）。本机切片单 zone，`_c` 与 A 同区（相当于基线 `cross_zone = false`）。
 - **单区下的范围断言**：zone 范围 → B 传 `zone_filter = 当前区 + 1` 仍看到 A（过滤被忽略）；global 范围 → 同样的过滤让 A 消失、`zone_filter = 当前区` 仍看到 A。
@@ -845,7 +850,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
   或拿到 0 → 播种回 1003（`GuildIds.java:29-39` 同形）。
 - **启动时申领失败**：建议同 guild / team（Spring bean，失败即拒启）；与基线「首段领不到只告警」不同（Q5）。
 - **客户端可见的唯一差异**：编号变长。按 2026-01-01 的纪元（`Snowflake.java:17`），现在约 18 位十进制；客户端按 `ulong` 解析、按字符串显示（`JubaozhaiClient.cs:288-289`、`:343`），
-  按编号搜索照常可用（T4）。`ORDER BY listing_id DESC` 仍大致等于「新上架在前」（基线多副本各领号段，同样只是近似）。robot 用 `MaxInt64` 当「不存在」的编号仍然安全。
+  按编号搜索照常可用（T4）。编号发出前打散过，不能当先后用，「新上架在前」按上架时刻排（2026-12-25 修订）。robot 用 `MaxInt64` 当「不存在」的编号仍然安全。
 
 ### 5.8 播种接口（§4.8 方案 A）
 
@@ -892,7 +897,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 
 | 项 | 缺省 | 校验 / 出处 |
 |---|---|---|
-| `market.scope` | **代码无缺省**；`application.yaml` 显式写 `${GAME_TRADE_MARKET_SCOPE:zone}`（同 `trade.yaml:96` 显式写 zone） | 不是 `zone` / `global` 即拒启（`config.go:191-193`、`:305-307`） |
+| `market.scope` | **代码无缺省**；`application.yaml` 显式写 `${GAME_TRADE_MARKET_SCOPE:global}`（2026-12-25 修订：原来是 zone。两版开着交易写侧都必须用 global，否则拒启；Go 的 `trade.yaml` 仍写 zone，它的写侧缺省关着，打开时要一起改） | 不是 `zone` / `global` 即拒启（`config.go:191-193`、`:305-307`） |
 | `market.default-page-size` / `max-page-size` / `max-page` / `max-favorites-per-player` | 20 / 20 / 100 / 100 | 都 > 0，缺省页长 ≤ 上限（`config.go:194-201`、`:308-325`；`trade.yaml:97-100`） |
 | `request-budget` | 3500ms | ∈ [500, 3500] ms |
 | `query-timeout` | 3s | 语句超时上限（同 friend `application.yaml:72`） |
@@ -939,7 +944,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 
 ### 7.1 基线自身的隐患（移植时照搬，要偏离必须登记 PARITY）
 
-1. **`page_count` 不按 `MaxPage` 封顶**：客户端可能显示 5000 页，只能翻到 100（`phase.go:81-101`；`phase_test.go:99`）。客户端会把页码钳回（`JubaozhaiModels.cs:331`），没有错乱。
+1. **`page_count` 不按 `MaxPage` 封顶**：2026-12-25 两版都已改，数到翻得到的条数为止（§2.7）。
 2. **过期收藏占名额且列不出来**：收藏全过期的玩家卡在 20002（§2.7）。P1 线上没有真实商品，只在 dev 能撞到。
 3. **COUNT 与当页查询不在同一快照**：翻页偶尔偏短（§2.7）。
 4. **收藏是软上限**（`jubaozhai_logic.go:260-268`）。
@@ -1032,7 +1037,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 | T7 | 工作队列满、排队超预算 → in-band 1003（不带原因串） | friend 先例；与基线预算到期的 in-band 1003 同形、不隔离 | 只在过载时 | 否 |
 | **T8** | **gate 对后端调用失败 / 超时 / 没有提供方，回带请求号的信封 1003**（`envelopeError`，`ClientDispatcher.java:861-868`），替代推 23 {1003}（`:389-393`）。**范围待定（Q1）** | 这是基线路由服的形状（`forwardlogic.go:147-154`、`:170-183`）；聚宝斋客户端按设计只在超时时隔离（`JubaozhaiClient.cs:16-18`；设计稿 :289），trade 是可选服务。不改的话 game-trade 一不在，客户端就等 15 s 然后隔离 | **是**（让 Java 回到基线行为） | 否（只改 Java gate） |
 | T9 | 热关停在 gate 按方法检查（Redis `game:killswitch`），规则键与基线 etcd 键同名 | `architecture.md:407-426` | 否 | 否 |
-| T10 | robot 用 run-tag 新账号；跨区步骤只在配了第二个 zone 时跑，单区用 `zone_filter` 断言补；`--trade-scope` 有缺省 `zone`（基线 `expect_scope` 必填）；两种范围各重启一次 | 同 guild D18、team D16 | 否 | 否 |
+| T10 | robot 用 run-tag 新账号；跨区步骤只在配了第二个 zone 时跑，单区用 `zone_filter` 断言补；`--trade-scope` 有缺省 `global`（基线 `expect_scope` 必填；2026-12-25 修订，原来是 zone）；两种范围各重启一次 | 同 guild D18、team D16 | 否 | 否 |
 | T11 | 指标名按 Java 风格（§6.2） | `architecture.md` §11 | 否 | 否 |
 | T12 | 播种开关读 `RunMode`（认 development / local / testing 等别名），基线只认字面 dev / test | `RunMode.java:36-38`；全仓统一的运行模式判据 | 否 | 否 |
 | T13 | 发号租约在启动时申领、失败拒启（基线首段领不到只告警、读路径照常） | 同 guild / team；Redis 是 Java 所有进程的必备依赖（Q5） | 否 | 否 |
@@ -1041,14 +1046,14 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 
 ### 8.2 列出但不建议采纳（或需两版同改）
 
-- **N1**：`page_count` 按 MaxPage 封顶（`phase.go:81-101`）。客户端可见，需两版同改；收益小。
+- **N1**：`page_count` 按 MaxPage 封顶。2026-12-25 已做，两版一致（§2.7）。
 - **N2**：COUNT 与当页查询放进同一快照。基线是两条独立语句，偶发偏短可以接受。
 - **N3**：收藏改成硬上限。基线有意做软上限（`jubaozhai_logic.go:260-268`）。
 - **N4**：卖家不能收藏自己的商品。基线允许，不改。
 - **N5**：tip 带 parameters。基线不带，客户端也不读。
 - **N6**：播种时把 `seller_account` 填成 `player.account`。Java 零成本能做到，但基线写空串，P3 再定。
 - **N7**：过期收藏不计入上限（或在 20002 时顺手清掉过期收藏）。改的是客户端可见的上限判定，要先改 mmorpg（Q8）。
-- **N8**：现在就移植 trade 侧 P2。见 §4.6，不采纳。
+- **N8**：现在就移植 trade 侧 P2。当时不采纳（§4.6），后来随写侧一起做完了（§12.4）。
 
 ### 8.3 开放问题（待用户拍板）
 
@@ -1062,7 +1067,7 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 6. **Q6 归属区查询件**：`HomeZones` / `PlayerTableHomeZones` 上移到 game-common 给 guild 与 trade 共用（**推荐**），还是 game-trade 复制一份？
 7. **Q7 锁等待上限**：`innodb_lock_wait_timeout` 取 2（对齐单次 SQL 上限，**推荐**）、3（同 friend）还是 1（同 guild）？trade 只有收藏写入会等锁。
 8. **Q8 过期收藏卡死 20002**：保持基线（**推荐**，P1 线上没有真实商品）还是向 mmorpg 提议两版同改（N7）？
-9. **Q9 robot 的范围选项**：`--trade-scope` 给缺省 `zone`（与 `application.yaml` 一致，**推荐**）还是照基线必填？
+9. **Q9 robot 的范围选项**：`--trade-scope` 给缺省（与 `application.yaml` 一致，**推荐**）还是照基线必填？已按推荐做，2026-12-25 起两处都是 `global`。
 
 ---
 
@@ -1134,11 +1139,11 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 
 本节覆盖前文批次4.7只读范围之后的实际代码。Java版本 `0.1.0-SNAPSHOT`；C++/Go设计事实源见其 `docs/design/jubaozhai-market.md` §15。客户端共享合同由主仓正式生成并由 ContractSync 同步，不能改生成产物。
 
-- `CommerceClientService` 注册全部24个交易客户端方法，`CommerceConfiguration` 装配强TiDB连接策略、Scene定位、可靠资产worker和SQL账本读取。每个新物理连接固定悲观事务、leader/strict读、无历史快照、无stale/低分辨率TSO；跨区域共用单SQL合同与市场，默认不接收任何未配白名单资产。
+- `CommerceClientService` 注册全部交易客户端方法（当时 24 个，2026-12-25 是 42 个，见 §12.1），`CommerceConfiguration` 装配强TiDB连接策略、Scene定位、可靠资产worker和SQL账本读取。每个新物理连接固定悲观事务、leader/strict读、无历史快照、无stale/低分辨率TSO；跨区域共用单SQL合同与市场，默认不接收任何未配白名单资产。
 - P2P是卖方托管→买方确认与托管→卖方最后确认；原始资产选择不可变，摘要来自受信目录与SQL已确认原件。确认15分钟超时和取消使用原件退回。完整装备和宝宝逐GUID校验后转为credit，清掉debit专用选择字段并保留完整protobuf字节。混合材料合计上限4096；partial只进人工，禁止对侧交付或全量补偿。
 - 固定寄售购买把请求ID持久绑定该合同的扣款腿。扣拒后的同请求重放不另扣，显式新请求可重试；同一商品最多32次扣款尝试。材料订单簿每材料只有一种结算币种，按价/时间/ID优先、maker价成交、退差价；部分撤单必须等已成交子合同全部终局。竞拍依赖真实冻结出价并在SQL锁内复核结束时间。
 - `game-mall` 只复用钉版mall的PMS/OMS和库存锁，新增受信SKU游戏发物映射、下单冻结映射、持久发货和退款意图及幂等回执。gateway/payment/delivery角色使用独立HMAC密钥；玩家客户端不能证明已付款。正式支付后意图可重复领取，trade依官方UUID只建一个交付合同；资产SQL证明后才回DELIVERED；终局拒绝进入退款、partial进入人工。迟到支付也保留支付事实并退款，取消后不再发游戏物品。
-- 官方订单UUID在创建、查询、取消和历史列表始终一致；列表游标先`mall:<UUID>`再游戏数字合同，游戏页排除官方内部合同。商城迁移V2仅用于旧v1升级，fresh V1已含新增表；旧未冻结SKU映射的订单不得猜补。
+- 官方订单UUID在创建、查询、取消和历史列表始终一致；列表游标先`mall:<UUID>`再游戏数字合同，游戏页排除官方内部合同。商城只有 V1 一份建表脚本，没有升级脚本（2026-12-25：未上线，印记对不上就清库重装）；没有冻结 SKU 映射的订单不得猜补。
 - Gate新增MAIL/RANK引用和分域路由，直接连20916/20917，可由注册中心覆盖。仅允许邮件客户端5个方法和榜2个方法；通知只允许下行，管理接口仍走服务鉴权。
 
 实际验证：主仓 `build/commerce-finish-java-20261016/commerce-regression-v5.log` 的16模块反应堆成功，交易25、Mall18（含7项真TiDB）、scene39、Gate24项通过，0跳过。后补边界回归先红后绿，`commerce-boundaries-green.log` 交易27项通过（4项真TiDB），其源码快照在source-v5中仅同步了最终game-trade源码。`commerce-regression-v3.log` 的PlayerStoreSqlTest42项真TiDB通过，验证完整原实例与资产收据同事务、fresh reader恢复、旧owner epoch拒写以及ACK删除落库。
@@ -1153,6 +1158,180 @@ SQL 与 `Phase` 在边界上一致。**浏览没有卖家豁免**：卖家自己
 - gate由登录EnterScene指令保存原owner_revision，与原账号一起传给后端。普通交易、竞价和guild客户端入口显式绑定SessionContext，不用ThreadLocal；事务在任何业务锁之前锁player并核原账号/修订/未冻结。涉及多player按无符号ID升序。建帮/审批新增成员同player锁拒冻结，之后G→S→M→A；退帮/踢人/解散不在G后追加目标player锁。native冻结持player后核真正成员与未终局交易，不用远端预检代替提交校验。
 - 新人民币合同kind6复用trade_commerce和原可靠资产腿。完整客户端Create原件与可信account/revision/zone进入摘要；角色走实际冻结排空和原请求过户，物品/宝宝/金币走真实扣出快照，失败返还原seller身份。默认只开金币，钻石可配置、绑定货币拒绝。注册HTTP未知时必须重放原注册再撤单，禁止把未知当未上架先退资产。
 - 官方OMS原账号/修订持久映射、查询/取消/列表新POST体及人民币buyer修订已从主Mall冻结源镜像。已付款意图在第一条资产操作之前同player锁复核原身份，换主或ABA且尚无op只走原单退款。Mall持久接管退款后，游戏资产合同可终止并保留原退款workflow/proof；不将资金状态假称已退款。缺历史原件不猜补。后台恢复也从持久身份复核，缺原件隔离等待处置。
-- 官方与人民币交付扫描使用固定上界游标；实际尝试项即前移，未知原单继续保留，页尾绕回。扫描预算先于离线资产重试分配。新增源码回归覆盖前20单离线后的后页、原身份换主/ABA、原卖家返还、零/高半区修订、取消先赢和真实成员互锁。SQL夹具注入的资产终局只证明交易状态机，不代表真实scene到账或双区进程验收。
+- 官方与人民币交付扫描按订单号升序翻页，游标就是上一次实际处理到的订单号（2026-12-25 改；原来按建立时刻加本轮固定上界翻，那条索引让全服每一笔付款都写在「待处理」段的末尾。订单号是随机 UUID，新单均匀插在整段里，不用上界也总能翻完一轮）；实际尝试项即前移，未知原单继续保留，页尾绕回。扫描预算先于离线资产重试分配。新增源码回归覆盖前20单离线后的后页、原身份换主/ABA、原卖家返还、零/高半区修订、取消先赢和真实成员互锁。SQL夹具注入的资产终局只证明交易状态机，不代表真实scene到账或双区进程验收。
 
 本批未执行生成、Maven、H2、TiDB、Redis或双区验收；由主控在资源门禁后统一运行。Trial迟到奖励原件与Mail/Friend接缝由并行专属批次收口，本节不将其尚未运行的工作记为通过。
+
+## 12 2026-12-25 现行做法
+
+本节写交易在 Java 版里现在是怎么做的。规则数值、判定次序、提示码、合同状态与 C++/Go 版一致，不同的地方集中在 12.14。写成时没有编译、没有跑过测试。
+
+相关文档：转人工合同与卡死扣发的处置看 [处置手册](../ops/trade-contract-runbook.md)，支付看 [payment.md](../design/payment.md)，过户与注销前的检查看 [real-name-deletion-and-role-fence.md](../design/real-name-deletion-and-role-fence.md)，合服读侧的共用做法看 [live-zone-merge.md](../design/live-zone-merge.md)。
+
+### 12.1 进程、开关与密钥
+
+- `game-trade`：客户端请求与后台推进，Dubbo 20887，管理端口 18111。客户端方法 42 个：聚宝斋 4、合同类 23、人民币寄售 11、信用与参考价 4（`TradeMethods`）。
+- `game-mall`：官方商城的商品、库存、订单，人民币寄售的订单与资金意图，端口 18120。只收带签名的服务请求，玩家够不着。
+- 两边都不认「客户端说已付款」。付款事实由 `game-payment` 推给商城，商城生成交付意图，交易取走意图发货，再把结局报回商城。
+
+| 开关 | 缺省 | 打开时还要 |
+|---|---|---|
+| `GAME_TRADE_COMMERCE_ENABLED`：合同写侧 | 关 | TiDB；市场范围必须是 `global`，否则拒启；`GAME_ASSET_OP_SECRET_TRADE` |
+| `GAME_TRADE_MALL_ENABLED`：官方商城 | 关 | `GAME_MALL_GATEWAY_SECRET`、`GAME_MALL_DELIVERY_SECRET` |
+| `GAME_TRADE_RMB_ENABLED`：人民币寄售 | 关 | `GAME_PLAYER_TRADE_SECRET`。涉及真钱，生产示例也写着关 |
+| `GAME_TRADE_WANTED_SKILL_BOOK_ENABLED`：悬赏求书 | 关 | 读得到技能与卷轴两张配置表。关掉以后不能新发、不能揭榜，已有的单照常推进、照常可撤 |
+| `GAME_TRADE_MANUAL_RESOLUTION_ENABLED`：转人工处置入口 | 关 | `GAME_TRADE_MANUAL_SECRET` 与环境名 |
+| `GAME_TRADE_CONTENT_GUARD_ENABLED`：标题与评价送审 | 关 | 生产关着拒启 |
+
+放行哪些物品、宝宝、币种进合同，由 `game.trade.commerce` 的名单决定，缺省都是空的，等于什么都不能交易。
+
+### 12.2 来源网络与设备从哪来
+
+卖家信用要认得出「换了人」，靠的是每次会话的来源网络与设备。两样都由 gate 在验票通过时算一次，跟着会话走，客户端报的内容不能直接影响结论。
+
+- **网络**：连接的对端本来就是公网地址，就用它，不看代理头。对端是内网地址（前面有代理）才取 `X-Forwarded-For` 的最后一段，也就是离 gate 最近的那台代理写的。只认字面地址，不查域名；IPv4 留完整地址，IPv6 只留前 64 位；最后还不是公网地址，就当没有。
+- **设备**：客户端报的标识只取 SHA-256 的前 16 字节，原文不出 gate、不进日志、不落库。
+- 没有来源就不登记，也不会据此清信用。
+
+代码：`game-gate/.../ClientOrigin`、`ClientDispatcher.recordOrigin`、`game-net/.../WebSocketMuxHandler`，规则与 C++ `client_origin.h` 逐条一致。入口改动会怎样影响它，见处置手册第 6 节。
+
+### 12.3 卖家信用
+
+- **分数**：0–100，新店 60 分、三星。好评 +2，差评 −6，核实的违约 −25。成交随合同结案在同一笔事务里记。
+- **档位**：有违约或低于 40 分是「受限」；成交不满 5 笔，或刚换过主人、刚被清 0 而成交不满 10 笔，是「新店」；成交满 20 笔、85 分以上、好评率 95% 以上是「可信」；其余是普通。
+- **挂单数**：受限的、刚换主人的、刚被清 0 的卖家，寄售、拍品、人民币寄售、集市卖单合起来最多 5 单。集市栏位平时 10 个，有仙途轻享卡 20 个，可信卖家再多 5 个。
+- **换了人就清 0**：没见过的设备出现在没去过的网段，成交与好评清 0 并留底，差评与违约保留。常用设备最多记 8 台，网段最多 32 个（IPv4 前 24 位、IPv6 前 48 位）。登记发生在挂货前和进游戏查自己信用时；挂货前登记不上就不建单，否则换了人的店能带着旧信用继续挂。
+- **评价**：结案后 7 天内可评，一单一条。下面几种只留记录、不计分：买卖双方同一网络或同一设备，金额太小的好评，同一对买卖双方 7 天内已经计过一次，清 0 之后 7 天内的好评。
+- **换主人**：角色过户时整份档案换成新主人的初始档案，上一任写过的评价先分批抹掉账号、地址、设备与评语。违约凭证跟着合同留下，不扣到现任头上。
+- 登记违约、撤销、补回误清，只能走处置入口，每份合同最多登记一次违约。
+
+改信用的事务都先锁卖家的角色行，与建单、过户同一个次序，不会互相死锁。
+
+### 12.4 合同怎么推进
+
+一份合同是 `trade_commerce` 的一行加一段流程数据。每一步只做一件事：把「该扣谁、该发谁」写成资产指令，或根据指令的结局走到下一步。指令怎么送到场景服见 12.5。
+
+`CommerceRuntime` 用一条线程每秒推一轮，一轮最多 10 秒：先领寄售与商城的意图，再推到期的合同，最后请场景服释放收据。合同按 `commerce_id` 分 64 片，几个副本各推自己的；灰度副本不参加。
+
+一份合同这次没推成，按原因处理：
+
+| 类别 | 意思 | 怎么办 |
+|---|---|---|
+| `conflict` | 读完以后别人改过 | 下一秒重来 |
+| `retry` | 库、发号、商城暂时不通 | 约 10 秒后 |
+| `too_many_pending` | 这名玩家还有太多扣发没结局 | 约 1 分钟后 |
+| `role_conflict` | 参与的角色正挂着角色寄售 | 约 5 分钟后 |
+| `owner_changed` | 参与的角色换了主人或已经删掉 | 转人工 |
+| `corrupt` | 数据对不上 | 转人工 |
+
+- **慢合同不能饿死后面的。** 单份最多用剩余时间的一半、最多 5 秒；剩下的不够 200 毫秒就不开新的，这一轮截短并计数。
+- **撮合失败不算这张单的错。** 单独计数，下一秒再撮，不推迟它。
+- **坏对手单当场移走。** 撮合时发现对面那张单的数据坏了，只把它转人工、移出盘口，吃单接着撮下一张。
+- **拍品不能成交，出价就退。** 拍品缺失、解不开、换了主人，或已经撤单，冻结的出价直接退回。
+- **只扣到或只发到一部分。** 先把另一方还没结局的扣款截止，再转人工。那条腿上不写结局，免得后面的步骤当成已经结清。
+- **还没扣到的托管可以撤。** 撤单登记以后，扣到了就退回，没扣到就作废。
+
+锁的次序全程一致：角色行（按编号升序）→ 市场或拍品的守卫行 → 合同行 → 信用行、指令行。对手的角色已经删掉，建单回「对方不存在」；自己的角色换了主人或正被寄售冻结，回「订单状态冲突」。
+
+### 12.5 资产指令：怎么保证不丢、不重
+
+扣和发都先在库里写一条指令（`trade_asset_op`），带着这名玩家的序号，再投给他所在的场景服。`TradeAssetOpLoop` 有自己的线程，场景服连不上不会拖住合同。
+
+- **谁说了算**：只有玩家已经落盘的账本能终结一条指令。场景服的答复只决定下一步要不要去读账本、没有结论时隔多久再来。
+- **重投**：每秒一轮，最多 100 条、8 条并行，按原序号重发，场景服认得出是同一条。退避最长 1 分钟。
+- **玩家不在线**：投满 5 次、查明确实离线，改成约半小时一次。
+- **玩家一上线就补投**：场景服在玩家进场完成后发一条 Redis 消息，交易收到就把他名下的全投一遍。消息丢了只是慢，不会错。
+- **放弃**：半年都没扣到、又能证明场景服从没见过，托管扣款自动放弃，合同按没扣到处理。只对扣款这样做，发放永远不放弃。
+- **清理**：终结满 30 天的行每 10 分钟清一次。每名玩家的序号表永远不删，否则新指令会撞上旧序号。
+- **场景服一直答不出结局**：循环不会替它下结论，告警叫人，按处置手册第 5 节终结。
+
+### 12.6 各种合同
+
+| 种类 | 要点 |
+|---|---|
+| 官方商城 | 商城下单、付款以后，交易按订单号只建一份交付合同；发到了回报已交付，没到账补发或转人工。付款之后被撤销的，走「扣回」把发出去的收回来 |
+| 当面交易 | 卖方托管 → 买方托管 → 卖方最后确认，15 分钟没走完就原样退回。缺省只放行白名单耗材，银两每人每天最多转出 1 万，这个上限在建单的同一笔事务里数，两笔同时建也越不过去 |
+| 寄售 | 固定价格，可以指定买家。同一件最多接受 32 次扣款尝试 |
+| 集市 | 每种材料一种结算币，价格优先、同价按先来后到，按挂着的那张单的价成交，差价退回 |
+| 竞拍 | 出价先冻结，被超过就退；到点按最高价成交 |
+| 悬赏求书 | 买家先托管 100–50000 银两再挂榜，每人最多 3 单。卖家交一本封卷道籍，按扣出来的实物核对，不符原样退；相符先给书、到账再给钱，5% 销毁 |
+| 人民币寄售 | 见下 |
+
+人民币寄售缺省关。角色寄售先冻结角色，其他资产先扣进托管，15 分钟内没扣到就撤掉；都到位了才向商城登记上架，上架之前只有卖家自己看得到。买家付款前先查一次他的账号还有没有空位，满了直接拒绝，查不出结果时放行。付款以后发现买家满位、买卖双方是同一个账号、买家付款时已经换了主人，都不发货，走退款：先撤掉角色冻结，撤成了才退。撤冻结和过户抢同一行锁，两者只会成一个，所以不会「退了钱、角色又过户了」。
+
+### 12.7 读的上界与缓存
+
+每个客户端请求都有上界，不随历史数据变多而变慢。
+
+| 读 | 上界 | 缓存 |
+|---|---|---|
+| 盘口深度 | 每侧最优 2000 张单，最多 50 档 | 2 秒 |
+| 近 7 日参考价 | 最近 5000 笔成交 | 10 秒 |
+| 我的交易 | 按「建立时刻、合同号」往后翻，买、卖两侧各走各的索引 | — |
+| 聚宝斋总数 | 只数到翻得到的条数 | — |
+| 聚宝斋一页 | 20 条，最多 100 页 | — |
+
+两份缓存同一个键同一时刻只有一个请求去读库，其余的等它的结果（`QuoteCache`）。整个请求最多 3.5 秒。
+
+### 12.8 先后次序与合服
+
+- **编号不代表先后。** 所有永久编号发出前都打散过，按编号排出来是乱的。要按先后排的地方一律用时间列，编号只用来分出同一时刻的两条。
+- **合服不改交易的数据。** 商品与合同记的是当时的原始区，合服只写一条映射。`MergedZoneCache` 每 5 秒重读一次，启动时读不到就起不来。一次请求从头到尾只用一份映射。
+  - 浏览按区查时，带上合进来的全部原始区。
+  - 判断看不看得见，两边都先换算到最终区再比。
+  - 回给客户端的区号是最终区。
+  - 撤销合服只删映射，商品自然回到原来的区。
+
+### 12.9 只发编号，不发中文
+
+物品名、技能名、集市名由客户端按编号查自己的表，交易只发编号，提示走提示码。玩家自己写的标题、评语、角色名照发，前两样先过内容审核。悬赏榜上的发榜人名字在发榜时写进合同。
+
+运维看的日志、指标说明、异常文字用英文。
+
+### 12.10 表与重建
+
+`trade_tables.proto` 里 9 张表，索引用途写在每张表的注释里。
+
+| 表 | 主键 | 说明 |
+|---|---|---|
+| `trade_listing`、`trade_favorite` | 商品号；玩家号加商品号 | 聚宝斋只读面 |
+| `trade_commerce` | 合同号 | 到期扫描的索引以片号打头，全服的写不会挤在同一处 |
+| `trade_commerce_guard` | 守卫号 | 让同一个市场、同一件拍品的撮合排队 |
+| `trade_player_op_seq` | 玩家号加流号 | 每名玩家的指令序号，永远不删 |
+| `trade_asset_op` | 指令号加玩家号 | 按玩家号哈希分 64 区；终结满 30 天清掉 |
+| `trade_seller_credit`、`trade_seller_review`、`trade_seller_violation` | 卖家号；订单号；合同号 | 店铺信用 |
+
+2026-12 改过主键、分区、索引与列，旧库对不上，要清了重建。读多个分区的语句都登记在 `TradePartitionedStatementsTest`，新写一条没登记的就失败。
+
+`game-mall` 的表由 `V1__official_sku.sql` 一份脚本建，开头写着版本印记，对不上就拒启；改表直接改这份脚本。TiDB 要先打开 `tidb_enable_check_constraint`，否则表里的 CHECK 不生效。
+
+### 12.11 写事务撞车与提交结果不明
+
+- 撞上死锁、等锁超时、写冲突时整笔事务没有生效，至多重做一遍，次数记进 `game.sql.tx.rolled.back`。
+- 提交那一下断线，不知道成没成。这种不重做，向上报「提交结果不明」：客户端请求靠请求号重放，后台推进靠版本号，处置入口靠批准号，各自认得出上一次有没有做成。
+
+### 12.12 转人工
+
+合同转人工时保留转之前的阶段与原因，扣下的东西留在原处。只有这几种原因：数据损坏、坏对手单、只到账一部分、最后的发放没到账、寄售退回没到账、付款撤销后扣不回来、角色换了主人。处置动作、入口与步骤见处置手册。
+
+### 12.13 自己想到的改进
+
+负责人没有提过、C++/Go 版也没有的几处：
+
+1. **对手单缺一条扣款记录，也当成它自己坏了。** Go 会让吃单一直报错，坏单一直挡在盘口上。
+2. **场景服说有结局、存档里一直看不到。** 头一次半秒后再看，之后照常退避。Go 一直每半秒看一次，没有上限。
+3. **人工判「扣过了」时把扣下来的原件一起写回。** Go 不写，合同随后会因为没有原件可以转交，再转一次人工。
+4. **聚宝斋一次请求只取一份合服映射。** 映射在请求中途刷新，也不会出现同一页前后不一致。
+5. **处置入口把「提交结果不明」和「没写成」分开报。** 前者要求用原申请重试；混在一起，操作的人会以为什么都没发生。
+
+### 12.14 与 C++/Go 版不同的地方
+
+| 地方 | Java | C++/Go | 为什么 |
+|---|---|---|---|
+| 库 | 交易与角色在同一个库，直接锁角色行 | 各服务一个库，角色归属经目录库与投票 | Java 版单库 |
+| 推进节奏 | 每秒一轮，整轮 10 秒 | 每 2 秒一轮，整轮 3 秒 | 单库往返短 |
+| 求书单退书没到账 | `reissue` 能补发 | 代码没收，它的手册写着能补 | 按手册做 |
+| 资产指令日对账 | 没有 | 有 | 清理与放弃都凭账本证据，没有人要求对账 |
+| 处置命令行 `commercefix` | 没有，只有运营后台 | 有 | 后台已经带双人复核与演练 |
+| 市场范围缺省 | `global` | `zone`，打开写侧时要改 | 写侧只允许全服市场 |
+| 看店铺信用、人民币寄售指定买家时，那名角色不存在 | 回「对方不存在」（`kTradeCounterpartyUnknown`） | 回 1003 服务故障 | 普通寄售两版都回「对方不存在」，填错编号不是服务出了故障 |

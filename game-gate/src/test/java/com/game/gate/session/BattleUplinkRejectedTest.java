@@ -35,7 +35,7 @@ import org.junit.jupiter.api.Test;
 /**
  * 战斗上行在大厅连接上当场被拒的钉住测试（批次 6.2 建，6.3 按 D12 补齐；inventory combat.md gate-battle-uplink-reject；
  * battle-node-spec §3.7、§13.7；scene-battle-spec §2.5、§7.19、§13.6）：大厅连接上发 {@code BattleClientPlayer} 的任何号
- * （140 / 149 / 162 / 165 与各 Notify 号，共 12 个）都当场回带请求 id 的信封 1003（2026-10-15 起，原为 23 {1003}；mmorpg client-request-ordering.md O6），不计非法包、不断连、不转发——战斗上行只走 game-battle
+ * （各上行号与 Notify 号）都当场回带请求 id 的信封 1003（2026-10-15 起，原为 23 {1003}；mmorpg client-request-ordering.md O6），不计非法包、不断连、不转发——战斗上行只走 game-battle
  * 直连（身份只来自票据）。「当场」指基线的位置（{@code client_message_processor.cpp:937-950}）：体积 / 限频 / GM 闸之后、
  * 按域分派之前，所以不受热关停影响、不排在在途的 login 调用之后、待处理队列满了也不因它断连。
  *
@@ -50,7 +50,7 @@ class BattleUplinkRejectedTest {
     private static final int ZONE = 1;
     private static final int TIP_MSG = 23;
     private static final String UNSUPPORTED = MessageRoutes.BACKEND_UNSUPPORTED;
-    /** 非法包阈值取最小：12 个号要是有一个计了非法包，连接就会被断开。 */
+    /** 非法包阈值取最小：战斗号要是有一个计了非法包，连接就会被断开。 */
     private static final int STRICT = 1;
     private static final KillSwitch.Rule DENY = new KillSwitch.Rule(true, "止血", 0);
 
@@ -121,7 +121,7 @@ class BattleUplinkRejectedTest {
     }
 
     @Test
-    void 战斗上行拒绝的12条时间序列_装配时预建为0_拒绝时就地加一_不新增序列() {
+    void 战斗上行拒绝的时间序列_装配时预建为0_拒绝时就地加一_不新增序列() {
         EmbeddedChannel ch = verified(16, STRICT, Map.of());
 
         Collection<Counter> prebuilt = meters.find("game.gate.client.requests").counters();
@@ -143,7 +143,7 @@ class BattleUplinkRejectedTest {
     }
 
     @Test
-    void login调用在途时_12个战斗号都当场回_不进待处理队列_不等login完成() {
+    void login调用在途时_战斗号都当场回_不进待处理队列_不等login完成() {
         EmbeddedChannel ch = verified(16, STRICT, Map.of());
         int login48 = ids.requireId("ClientPlayerLogin", "Login");
         int listSkills = ids.requireId("SceneSkillClientPlayer", "ListSkills");
@@ -179,7 +179,7 @@ class BattleUplinkRejectedTest {
     }
 
     @Test
-    void 待处理队列已满时_12个战斗号照常当场回_不断连_队列不变_下一条普通请求才溢出() {
+    void 待处理队列已满时_战斗号照常当场回_不断连_队列不变_下一条普通请求才溢出() {
         EmbeddedChannel ch = verified(2, STRICT, Map.of());
         // Login 在途，CreatePlayer / EnterGame 排队：队列到上限 2
         ch.writeInbound(request(1, ids.requireId("ClientPlayerLogin", "Login"), "a"));
@@ -263,7 +263,7 @@ class BattleUplinkRejectedTest {
     }
 
     @Test
-    void 战斗域即使被人配了后端_12个号也到不了后端() {
+    void 战斗域即使被人配了后端_战斗号也到不了后端() {
         // §7.19：6.4 把 MatchService 接入 gate 之后 BattleClientPlayer 仍被拒。这里把夹具做到最坏：战斗路由实际所在的域
         // （unsupported）和想得到的域名都配上后端——直连闸排在后端分派之前，一条也转不出去。
         FakeLogin rogue = new FakeLogin();

@@ -152,6 +152,16 @@ public final class WorldChannelCoordinator {
                 return;
             }
         }
+        // 关掉或退役的区：放掉它的领导锁、不再计入指标，否则「领导的区数」虚高，会盖住别的区没人领导的告警
+        zones.forEach((zoneId, state) -> {
+            if (!zoneIds.contains(zoneId)) {
+                if (state.lock.isHeld()) {
+                    state.lock.release();
+                }
+                metrics.clearZone(zoneId);
+                zones.remove(zoneId);
+            }
+        });
         for (int zoneId : zoneIds) {
             if (stopped) {
                 break;
@@ -177,9 +187,13 @@ public final class WorldChannelCoordinator {
         metrics.leaderZones(ledZones().size());
     }
 
-    /** 发号租约确认丢失（租约线程回调）：放掉全部 zone 锁、停止竞选，等人工重启（对应基线 scene_manager_service.go:250-260，Java 不自杀）。 */
+    /**
+     * 发号租约确认丢失（租约线程回调）：放掉全部 zone 锁、停止竞选，交给别的副本（对应基线 scene_manager_service.go:250-260）。本进程由存活探针换掉
+     * （{@code SceneManagerConfiguration.sceneIdAllocator}）。
+     */
     public void onIdLeaseLost() {
-        log.error("scene_id 发号租约丢失：放掉全部频道计划领导锁、停止竞选（数据面分配照常），需要重启本进程");
+        log.error("scene_id worker taken by another instance: released every channel plan lock and stopped campaigning "
+                + "(data plane assignment still works) until this process is restarted");
         releaseAll();
     }
 

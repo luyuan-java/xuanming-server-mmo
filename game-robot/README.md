@@ -32,12 +32,12 @@
 
    ```bash
    export GAME_MYSQL_PASSWORD=... GAME_GATE_TOKEN_SECRET=... GAME_LOGIN_DEV_PASSWORD=... GAME_NODE_LINK_SECRET=... GAME_DUBBO_SECRET=...
-   tools/local/start-slice.sh                      # 单 zone、单 scene：13 个进程
-   GAME_SCENE_NODES=2 tools/local/start-slice.sh     # 区 1 再起一个 scene 节点 game-scene-2（cross-node 等场景用）
-   GAME_ZONES=2 tools/local/start-slice.sh           # 再起区 2 的 game-scene-z2 与 game-gate-z2，共 15 个进程（battle-cross-zone、travel 与各场景的跨区步骤用）
+   tools/local/start-slice.sh                      # 单 zone、单 scene：20 个进程
+   GAME_SCENE_NODES=2 tools/local/start-slice.sh     # 区 1 再起一个 scene 节点 game-scene-2（cross-node 等场景用）；=3 再加 game-scene-3（evacuate、node-loss 用）
+   GAME_ZONES=2 tools/local/start-slice.sh           # 再起区 2 的 game-scene-z2 与 game-gate-z2，共 22 个进程（battle-cross-zone、travel 与各场景的跨区步骤用）
    ```
 
-   `GAME_ZONES`（1 / 2，缺省 1；只有 `start-slice.sh` 读，可与 `GAME_SCENE_NODES=2` 同用）= 2 时，在 `SERVICES` 的十三项之外再起区 2 的两个实例：
+   `GAME_ZONES`（1 / 2，缺省 1；只有 `start-slice.sh` 读，可与 `GAME_SCENE_NODES` 同用）= 2 时，在 `SERVICES` 的清单之外再起区 2 的两个实例：
    `game-scene-z2`（节点链路 21010、资产通道 21110、管理端口 18115）与 `game-gate-z2`（客户端 11010、管理端口 18123），其余进程两个区共用。
    区 2 的 scene / gate 节点号也是 1 号（节点号按区分配，与区 1 同号是有意的）。区 2 在区服列表里的状态由脚本跟着 `GAME_ZONES` 改——=2 时置为 OPEN（库里还没有就建出来），
    =1 时置为维护——脚本等 `GET /api/server-list` 反映出来才报「全部就绪（场景节点 N 个、区 M 个）」。所以回到单 zone 切片后区 2 显示 MAINTENANCE 是预期的；手工改过的区 2 状态下次启动会被覆盖。
@@ -93,7 +93,7 @@ team / guild / reconnect 的跨区步骤（`--cross-zone`、`--team-cross-zone`�
 **smoke**（N 个账号并发，间隔 50ms）：assign-gate → TCP → 首帧握手 → Login(48) → 没角色就 CreatePlayer(14) → EnterGame(26) →
 15s 内收到带 `scene_info`（配置号、场景号非 0）的 79 → ListSkills(77) 非空 → 关 TCP。
 登录阶段按 `error_message` **是否存在**判失败（robot 契约 §3.4 第 3 条）；26 回的 `player_id` 必须等于请求；
-进游戏撞上 2005（归属还没释放）等 1s 重试，最多 4 次。逐账号打印各步耗时。
+进游戏撞上 2005（同一角色的另一次进游戏还在途）等 1s 重试，最多 4 次；归属还没释放时服务端先受理、替客户端等，表现为 79 晚到。逐账号打印各步耗时。
 
 **movement**（两个新账号，单scene节点；批次2.10，`movement-broadcast-spec.md` §11.6）：
 
@@ -132,11 +132,30 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar cross-node
 2. A 发 63 `{scene_id = S_B}`：应答 `{0}` 且先于 79；79 是 S_B，自己的 21 换了新实体号、同图保留坐标（D10），收到含 B 的 47；
    B 收到 A 的 21；C 收到 A 旧实体的 51；A 没收到 23。
 3. A 在 S_B 上走两步，B 收到 A 的 66；A 发 77 有应答（源节点已移除实例，能答的只有目标节点）。
-4. A 断开（B 收到 A 的 51）后立即重连，回到 S_B 原实例、原位置。
+4. A 断开后立即重连，回到 S_B 原实例、原位置，实体号不变；B 没收到 A 的 51 和 21。
 5. A 发 63 换回 S_A，断言同第 2 步（C 收 21、B 收 51）。
 6. A 发 63 `{scene_id = 不存在}`：应答 `{0}` 后收到 23 `{3023}`，没有 79，A 留在原地、77 照常应答。
 7. A 连发两条 63 `{S_B}`：第一条 `{0}`、第二条 3014，最终恰好一条 79。
 8. 顶号：从另一条连接进 A，旧连接收到 23 `{2017}`（gate 必须已把会话的归属代次换成交出后的那一代），新连接回到 S_B 原实例。
+
+**evacuate / evacuate-nowhere / evacuate-shutdown / node-loss**（场景节点疏散与丢失，scene-drain-spec §11.6；新账号 `前缀 + ev + 标签 + _1 … _4`）。
+前提：同 cross-node，另要 game-data 与运维令牌（`GAME_ADMIN_TOKEN` 或 `run/game-admin-token`）。谁在哪个节点上按 `GET /admin/scenes/{区}` 的频道表认。
+区里已经有节点在疏散（或留着旧标记）时整个不跑、什么都不写；自己打的标记在结束时（含中途失败、Ctrl-C）撤掉。
+
+```bash
+GAME_SCENE_NODES=2 tools/local/start-slice.sh
+java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar evacuate
+java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar evacuate-nowhere   # 期间全区没有接客的节点，不要与别的场景同时跑
+tools/local/fault-drill.sh evacuate-shutdown                                 # 要停 / 要杀节点的两个由脚本编排，见下面「故障演练」
+tools/local/fault-drill.sh node-loss
+```
+
+- `evacuate`：A、B 放到节点号最大的节点，C 放到第二大的、同一张图 → 打疏散标记 → A、B 在 10 s 内各收到一条不是自己发起的 79：同图、别的节点、新实体号、坐标不变，
+  没有 23、没有断线，C 收到他们的 21 → A 走两步 C 收到 66，43 / 54 正常应答、63 指向当前场景回 3008 → 新号 D 不落那个节点、运维接口显示 `evacuated=true` →
+  撤销后它拿回这张图的频道，D 换得过去。
+- `evacuate-nowhere`：A 所在的节点最后疏散，不带 `force` 回 409、带 `force` 打上 → 8 s 内没有 79、没有 23、不断线，77 照常应答 → 全部撤销后有频道接客、新号照常进场。
+- `evacuate-shutdown`：落好位往 `--crash-state` 写 `{"node_id":N}`，至多等 3 分钟外部把那个节点正常停掉；A、B 看到的同 `evacuate`。
+- `node-loss`：同样写状态文件，等外部强杀；A、B 收到 23 `{1003}` 后被断开、C 不受影响；重登只点一次，40 s 内落到还在的节点的同一张图、原来的位置。
 
 **battle-settle**（批次 6.3 scene 侧战斗冻结与结算应用，scene-battle-spec §13.8；两个新账号 `前缀 + bs + 标签 + _a / _b`：A 参战、B 同场景观察）。
 它不经匹配：备战与建房经 game-battle 的 dev 接口 `POST /admin/battle/dev/gather` 走 scene 的真实备战（场景要「只备战不建房」和可控的建房时机；
@@ -147,7 +166,7 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar cross-node
 ```bash
 java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-settle
 java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-settle --slow
-# 双 scene 切片（GAME_SCENE_NODES=2 tools/local/start-slice.sh）：两个节点的管理端口都给上
+# 多 scene 切片（GAME_SCENE_NODES=2 tools/local/start-slice.sh）：在跑的节点的管理端口都给上（第三个是 18124）
 java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-settle --scene-metrics-url http://127.0.0.1:18104,http://127.0.0.1:18114
 ```
 
@@ -171,7 +190,7 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-settle --scene-
 5. 取消：闸立即解除、再取消幂等、再备战成功后取消；`--slow` 另跑备战到期（reaper 只摘冻结，锁留到备战 TTL）。
 6. 完整一局：dev gather 建房 → 大厅 177 后 143 → 直连握手 → 断开大厅重登收到 144 且 63 仍 3023 → 补签重连直连 → 162 挂机打完 → 直连 150；
    大厅随后 184（有宝宝条目时）先于 150，大厅 150 与直连那份逐字段相同。
-7. 结算效果：金币增量 = gold_gain、背包按掉落 / 消耗变化、气血、宝宝气血、任务 12 可领并领取、重复领取被拒；闸解除，锁已放（2 s 内再备战成功）。
+7. 结算效果：各币种增量 = 结算条目（银两按大厅 150 的 silver_gain，且赢了必有经验与银两）、背包按掉落 / 消耗变化、气血、宝宝气血、任务 12 可领并领取、重复领取被拒；闸解除，锁已放（2 s 内再备战成功）。
 8. 重登不重发：金币、背包、任务原样，10 s 内没有第二条 150。
 9. 离线结算：开局挂机后立即断开大厅与直连，等房间打完（`--slow` 再等过重投窗口）→ 登录收到 150、金币只增一次。
 10. 确认后销毁：FIGHTING 拒绝取消、销毁后没有 150、63 一直 3023，直到期限 + 10 s 宽限后 reaper 判废。
@@ -195,6 +214,7 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-settle --scene-
 ```bash
 tools/local/battle-crash-window.sh scene-after-150      # 大厅收到 150 之后立即 kill -9 game-scene → 重启 → 重登核对
 tools/local/battle-crash-window.sh battle-after-store   # 结算落库之后、大厅 150 之前 kill -9 game-battle → 等 scene 的 rescue → 重启 → 重登核对
+tools/local/battle-crash-window.sh scene-after-150 --with-scene-manager   # 同一断点把 game-scene-manager 也 kill -9，重启时先起它
 tools/local/battle-crash-window.sh <变体> --dry-run     # 只检查前置、打印将要做的事；不跑 robot、不杀进程
 tools/local/battle-crash-window.sh <变体> --no-restart  # 杀掉之后不重启、不跑 verify（之后要自己把切片整片重启）
 tools/local/battle-crash-window.sh <变体> -- --run-tag t1   # 「--」之后的参数原样传给 robot 的两次调用
@@ -206,13 +226,15 @@ tools/local/battle-crash-window.sh <变体> -- --run-tag t1   # 「--」之后�
 - 在启动切片的同一个 shell 里执行，或导出同一组环境变量：重启出来的进程读的是脚本的环境。切片脚本生成的四个秘密从 `run/` 下的文件读回。
 - 已执行 `./mvnw -DskipTests install`。game-robot 的旧包会被拒绝：帮助里要认 `--crash-window`，帮助里报的判定版本 `[crash-window-rev=N]`
   要等于脚本的 `ROBOT_CRASH_REVISION`，jar 不能比 game-robot 的源码 / pom 旧。
-- `scene-after-150` 只支持单 scene 切片（`GAME_SCENE_NODES=1`）；`battle-after-store` 两种切片都行，第二个 scene 节点在跑时脚本把两个
+- `scene-after-150` 只支持单 scene 切片（`GAME_SCENE_NODES=1`）；`battle-after-store` 哪种切片都行，不止一个 scene 节点在跑时脚本把它们的
   管理端口都传给 `--scene-metrics-url`。
+- 要重启的写库进程（`scene-after-150` 的 game-scene、`--with-scene-manager` 的 game-scene-manager）的启动授权没用过：每次启动要一份新的，
+  先换好 `$MMORPG_SQL_BOOT_CATALOG_DIR/<实例名>.env`；用过了的在动手之前就拒绝。
 - 双 zone 切片（`GAME_ZONES=2`）上两个变体照常能做，但只在区 1 上做：robot 必须登录区 1（缺省）；「--」之后给了 `--zone`、或设了 `GAME_ROBOT_ZONE` 而取值不是 1 的，同样在动手之前拒绝。
   区 2 的两个实例（`game-scene-z2`、`game-gate-z2`）脚本不杀、不重启、不检查。
 
 脚本的退出码：`0` 两个阶段都通过；`1` 有检查失败或流程中断；`2` 用法错误或前置不满足。robot 的输出在
-`run/logs/battle-crash-window-{arm,verify}.log`，被杀进程的日志另存为 `run/logs/<实例名>.before-kill.log`。robot 没到断点就退出、
+`run/logs/battle-crash-window-{arm,verify}.log`，被杀进程的日志归档到 `run/logs/archive/<脚本启动时刻>/<实例名>.log`。robot 没到断点就退出、
 或等断点超时（300 s）时，脚本不杀任何进程。
 
 robot 每个阶段结尾写一行 `BATTLE_CRASH_OK variant=… phase=… battle_id=… outcome=…` 或 `BATTLE_CRASH_FAIL variant=… phase=… step=…`。
@@ -228,7 +250,44 @@ robot 每个阶段结尾写一行 `BATTLE_CRASH_OK variant=… phase=… battle_
 `scene-after-150` 落在哪一种由时序决定，脚本只保证尽快杀；两种都要求金币恰好增一次，重登后收到 ≥ 2 条本局的 150 判失败（重复应用）。
 `battle-after-store` 的「落库之后、投递之前」在 battle 进程里只有几毫秒，从进程外杀不中：robot 先用 GM 94 封禁自己的金币获取，让首投被 scene
 延后（零副作用），把「已落库、未应用」的状态撑到 battle 被杀，然后用 95 解封，等 reaper 在期限 + 10 s 时应用。
-两个变体都拿金币当「恰好一次」的见证：这一局必须打赢且 gold_gain > 0，否则 arm 停在 `fight` 步、不写状态文件，脚本不杀任何进程。
+两个变体都拿金币当「恰好一次」的见证：这一局必须打赢且结算里有银两，否则 arm 停在 `fight` 步、不写状态文件，脚本不杀任何进程。
+
+**故障演练**（`tools/local/fault-drill.sh`；前三项对应 mmorpg `tools/scripts/fault_drill_*.ps1`）：强杀或正常停一个服务再补起，看玩家能不能接着玩。
+前三项的客户端用 mmorpg 仓的 Go 机器人（`robot/` 的 `mode: fault-drill`，客户端契约两版相同，脚本自己编译）；后两项用本模块的同名子命令。在仓库根目录、启动切片的同一个 shell 里执行：
+
+```bash
+tools/local/fault-drill.sh scene-restart       # 强杀玩家所在的场景节点；切片用 GAME_SCENE_NODES=2 起
+tools/local/fault-drill.sh gate-orphan-lease   # 强杀 gate
+tools/local/fault-drill.sh battle-crash        # 建房前 / 中 / 后 × 是否同时重启 match，六格；--points、--match-restart 只跑其中几格
+tools/local/fault-drill.sh node-loss           # 强杀一个场景节点、先不补起；切片至少两个场景节点
+tools/local/fault-drill.sh evacuate-shutdown   # 正常停一个场景节点（Windows 上用签名停机，别处 SIGTERM）；切片至少两个场景节点
+```
+
+| 演练 | 要看到的 | 走不到就不算（退出码 2） |
+|---|---|---|
+| `scene-restart` | gate 断开留在线上的连接；玩家重登只发一次 EnterGame 就进场，没有「进场失败」提示，login 没有拒绝行 | login 没有替玩家等过归属：被杀节点 30 秒的租约已经到期 |
+| `gate-orphan-lease` | 场景服把玩家放进断线保留；玩家经补起的 gate 一次进场 | login 没有等过：场景服 25 秒的保留窗口已过，自己先让出了 |
+| `battle-crash` | 被击中的那一局因 `INSTANCE_GONE` 作废（补起就绪后 75 秒内；建房中又重启 match 的再加 120 秒工作租约），玩家 60 秒内重新开出一局并打完，开过的局没有冻着的 | — |
+| `node-loss` | 节点上的 A、B 收到 23 {1003} 后被断开，别的节点上的 C 不受影响；A、B 重登只点一次，40 秒内落到还在的节点的同一张图、原来的位置 | — |
+| `evacuate-shutdown` | A、B 不断线、没有 23，各收到一条不是自己发起的 79 换到别的节点，接着走动 C 看得见；进程随后自己退出 | — |
+
+退出码 0 通过、1 不符合期望或环境没备好、2 没走到要演练的路径。最后一行 `FAULT_DRILL_PASS|FAIL|INCONCLUSIVE …`，日志与机器人的阶段文件在 `run/fault-drill/<演练>-<时刻>/`。
+前置（Go、mmorpg 仓的位置、强杀写库进程前要备好的启动授权）与和 mmorpg 不同的地方写在脚本文件头；判定在 `tools/local/lib/fault-drill-verdicts.sh`，
+只吃日志文本，用例 `tools/local/tests/fault-drill-verdicts.sh`（`SliceScriptsTest` 带起来，不起服）。
+
+**压测对比**（`tools/local/stress-report.sh`；对应 mmorpg `stress_snap.ps1` + `stress_summarize.ps1`，指标名换成 Java 的）：抓各进程的 `/actuator/prometheus`，
+把改动前后两次压测排成「改前 / 改后」两列。没有这张表，不要说性能变好了。压力用 mmorpg 仓的 Go 机器人给（客户端契约两版相同，本模块不另写压测机器人）：
+
+```bash
+GAME_GATEWAY_RATE_LIMIT_ENABLED=false tools/local/start-slice.sh   # 网关按 IP 限流，一台机器起几百个号会被挡住
+# mmorpg 仓 robot/ 目录：把 etc/robot.stress-200.yaml 复制一份、gateway_addr 改成 http://127.0.0.1:18081，go run . -c <那一份>；Ctrl-C 结束
+tools/local/stress-report.sh snap run/stress/before                # 人都进来、压力稳定后抓一次；中间隔几分钟再抓；结束前抓最后一次
+tools/local/stress-report.sh snap run/stress/after                 # 改完重起切片，同一份配置、同样时长再来一遍
+tools/local/stress-report.sh compare run/stress/before run/stress/after
+```
+
+每秒、均值、p99 都是一次压测里最后一次快照减第一次，中途重启过的进程算不出来（退出码 2）；`n/a` 是没有这条序列，不是 0。
+Go 机器人的 `stress` 档只放技能和换场景，不走动，压不到视野与移动广播。
 
 **battle-smoke**（批次 6.4 匹配端到端 + 批次 6.5 观战段，match-spec §15.5、spectate-spec §10.7；对应基线 `robot/battle_smoke_scenario.go`——匹配段是它的 A 侧，
 观战段是它的 B 侧——另加排队语义、补签、1V1 评分、切磋，以及重看、观众补签、观战中排队、开局清退）。匹配段三个新账号 `前缀 + bm + 标签 + _a / _b / _c`（A / B / C），
@@ -254,7 +313,7 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-smoke --match-a
 - S0（`s0-login`、`s0-list`、`s0-preclean`）：SC 发 164 `{limit = 0}` → 条数 ≤ 20、`created_at_ms` 不增、都没过期（创建不到 360 s；对 robot 本机时钟两头各留 5 s）。
   随后**预清理**（只记观察、不参与判定）：已结束的战斗会在列表里留到创建满 360 s，前几遍留下的残留场会让 S8 的随机观战一再扑空——每轮发一条 164 `{limit = 50}` 加一条 163(0)（每次扑空都会懒剔除残留场），
   直到列表空了为止，至多 30 轮；挑中别人的活战斗就 165 退出并停止清理。
-- S1（`s1-queued-watch`）：SA 发 157 `{mode = 4 PVE_SOLO, config = 1}` → 战斗 X → 直连、**不开自动**（屏障：X 靠 6 s 的回合超时活着，直到 S9 放行）；SA 自己发 163(X) → `{16014, 匹配中无法观战}`（持票，票据检查先于战斗锁）。
+- S1（`s1-queued-watch`）：SA 发 157 `{mode = 4 PVE_SOLO, config = 1}` → 战斗 X → 直连、**不开自动**（屏障：X 靠 25 s 的回合超时活着，直到 S9 放行）；SA 自己发 163(X) → `{16014, 匹配中无法观战}`（持票，票据检查先于战斗锁）。
 - S2（`s2-list`）：SC 发 164 `{limit = 50}`，X 在列表里（开局公告先于登记进索引，不在时每 1 s 重试、上限 5 s）：`mode = 4`、`battle_config_id = 1`、`player_names` = [SA 的角色名]、`created_at_ms` 落在发 157 到收到 177 之间（±5 s）；再发 `{limit = 1}` → 至多一条。
 - S3（`s3-watch`）：SB 发 163(X) → 应答 `battle_id = X`、没有 `error_message`；大厅收到 177 `{role = 2}`，期限同 SA 的票、签名是 64 位小写 hex；直连上握手应答之后**紧跟** 161 `{observer_count = 1}`（冷却全空、没有 `self_items`）。
 - S4（`s4-rewatch`）：SB 再发 163(X)（重看同一场）→ 成功；重推的 177 经**直连**到达（有活直连时大厅公告直写），与第一条逐字节相同，随后再一条 161；大厅上 1 s 内没有新的 177，直连上没有 166、连接没有被关。
@@ -268,13 +327,13 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-smoke --match-a
   之后 SD、SB 都开自动打完各自的局。四个号下线之前再等这两局的**大厅 150**（结算落到 scene 才推；上限是最后一条直连 150 之后 25 s，等不到只记观察）——否则参战者在结算应用之前离场，game-battle 要对着离线玩家重投约两分钟才放弃。
 - S12 在匹配段第 9 步里，分两半：`s12-ready-residue`——**切磋开局之前**每 1 s 发一条 153，把 A 上一局 1V1 的 ready 票（开局成功后留 60 s；它在时 163 一律回 16014）等掉，直到 NOT_QUEUED；
   过了「第 8 步收到 177 的时刻 + 62 s」仍是 READY、或是 QUEUED / MATCHED 记一条失败后继续。`s12-in-battle`——切磋局里（A、B 开自动之前）A **只发一次** 163(0)，必须是 `{16015, 战斗尚未结束,无法观战}`，再见 16014 直接失败。
-  不在切磋局里等 ready 票过期：切磋双方带着上一局 1V1 的结算血量进场，不开自动的切磋局可以只有 1 回合（6 s）。
+  不在切磋局里等 ready 票过期：切磋双方带着上一局 1V1 的结算血量进场，不开自动的切磋局可以只有 1 回合（25 s）。
 - S13（`s13-metrics`，场景末尾）：game-match 指标本轮的增量——`game_match_watch_battle_total` 的 `outcome="ok"` ≥ 4（S3、S4、S8、S11）、`not_found` ≥ 2（S7、S10）、`queued` ≥ 2（S1、S6）、`in_battle` ≥ 1（S12）；
   `game_match_spectate_evictions_total{reason="enter_gather",result="removed"}` ≥ 1。
 
-**屏障期的时间预算**：从 SA 收到 X 的 177 起，S1–S8 合计预算 30 s（正常约 6 s）。新号单人 PVE（Dungeon 1）最少打 7 回合，不开自动的 X 至少活 7 × 6 s = 42 s，预算比它短一个回合以上，脚本慢了先报的是超预算而不是「X 提前结束」。
+**屏障期的时间预算**：从 SA 收到 X 的 177 起，S1–S8 合计预算 30 s（正常约 6 s）。新号单人 PVE（Dungeon 1）最少打 7 回合，不开自动的 X 至少活 7 × 25 s = 175 s，预算比它短一个回合以上，脚本慢了先报的是超预算而不是「X 提前结束」。
 第一次超出记一条 `step=s<n>-budget` 的失败，之后照常往下跑；S2–S9 每步开始前看 SA 的直连，X 已经出了 150 或连接已关 → `step=s<n>-x-ended-early` 并中止观战段（匹配段照常跑）。
-等观众票 177 与 161 各 15 s，等收尾 166 120 s。不在 robot 里验的：16016（只在真并发下出现）、16017 的「全服没有可观战战斗」、16019，由 game-match 的组件测试覆盖。
+等观众票 177 与 161 各 15 s，等收尾 166 300 s（一局的最长时长）。不在 robot 里验的：16016（只在真并发下出现）、16017 的「全服没有可观战战斗」、16019，由 game-match 的组件测试覆盖。
 
 匹配段：
 
@@ -303,7 +362,7 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-smoke --match-a
 
 节奏与注意（match-activity、match-5v5 与 team 的开战段同样适用）：
 
-- gate 对 match 的十个号都按缺省每秒 3 条限频，同一会话相邻请求隔 400 ms；过渡态（157 的 16000、152 的 16010 / 16009、211 的 4025 / 4026）每 1 s 重试、上限 20 s；等开战 30 s、等终局 120 s。
+- gate 对 match 的十个号都按缺省每秒 3 条限频，同一会话相邻请求隔 400 ms；过渡态（157 的 16000、152 的 16010 / 16009、211 的 4025 / 4026）每 1 s 重试、上限 20 s；等开战 30 s、等终局 300 s（一局的最长时长）。
   一次全失败的 battle-smoke 可能要几分钟才出结果。观战段让一遍正常的 battle-smoke 多出约 2–4 分钟（X 要靠回合超时活过 S1–S8、S11 另打两局单人 PVE、S12 前半可能等 ready 票过期至多几十秒），外层脚本对单个场景设了时限的要放宽。
 - 各阶段独立：前一阶段中断时记失败并继续后面的阶段；收尾时给还连着的排队者各发一条 148(`""`)，免得中断的那一步把 6 小时的排队票留在队列里。
 - 1V1 / 5V5 的 config 0 队列全服共享：切片上同时有别的排队者时，第 3 / 8 步或 match-5v5 会失败。battle-smoke 里只有第 6 步（新号的第一局 PVE）断言 SIDE_A_WIN，数值表调整后可能要放宽；
@@ -354,7 +413,7 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar battle-cross-zone --zo
 - 区 2 的 scene / gate 节点号与区 1 一样是 1 号——这正是场景要验的形态：只按节点号寻址的代码会把区 2 玩家的公告、确认、结算送到区 1 的同号节点（被实例过滤丢掉），表现为等不到 177 / 大厅 150。
   失败时先看 `run/logs/game-gate-z2.log`、`game-scene-z2.log`、`game-battle.log`、`game-match.log` 的 ERROR。
 - 角色的归属区：批次 5.4 起建角取会话 zone（X16），从区 2 进来的新号归属区是 2；1V1 不读归属区，本场景对「角色列表里的 zone_id」不断言（travel 与各场景的跨区步骤断言它）。
-- 节奏与时限同 battle-smoke（相邻请求隔 400 ms、等开战 30 s、等终局 120 s、等观众票与 161 各 15 s）；场景的单元测试同样跑在 `FakeMatchWorld`（补了第二个区）上，不是服务端行为的证明。
+- 节奏与时限同 battle-smoke（相邻请求隔 400 ms、等开战 30 s、等终局 300 s、等观众票与 161 各 15 s）；场景的单元测试同样跑在 `FakeMatchWorld`（补了第二个区）上，不是服务端行为的证明。
 
 **travel / travel-abandon / travel-long**（批次 5.4 跨 zone 传送 226 与重定向 124，zone-travel-spec §11.11；对应基线 `robot/travel_smoke_scenario.go`，
 另加 GO-5 重连、持票者绑定 2011、他区票据被拒、连发 226 按 `id` 配对、拿到 124 不跟随与断线久等。账号 `前缀 + tv + 标签 + _a / _b`，每轮新号、首登即在 `--zone` 建角，
@@ -521,12 +580,54 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar team
 结尾写 `TEAM_SMOKE_OK team_id=… zone=… player_a=… player_b=… player_d=… battle_id=… cross_zone=…` 或 `TEAM_SMOKE_FAIL step=… reason=…`
 （`cross_zone` 之前同基线 Go robot 的结果行；`cross_zone=run|skip|fail` 是批次 5.4 加的，说明跨区步骤 X1 / X2 跑没跑，见上面的「跨区步骤」）。
 
+**craft-proxy-smoke**（找宗师代制技能书，对应 Go robot `mode: craft-proxy-smoke`，流程见 `docs/design/craft-proxy-orders.md`；两个新账号
+`前缀 + cp + 标签 + _m / _b`）。需要 dev 运行模式（GM 发残页与银两），约 30 秒：
+
+```bash
+java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar craft-proxy-smoke
+```
+
+1. `1-login`：宗师号 M、买家号 B 登录；从服务端回的卷宗目录里挑第一本能随机拓印的常规卷宗（价钱都读目录，不写死）。
+2. `2-no-stall` / `2-unknown-master`：找没开摊的 M、找不存在的玩家号 → 28030。
+3. `3-master` / `4-open` / `5-list`：M 自己制书到宗师档（每本熟练度正好 +1）→ 开摊，制书费 60 → B 的列表里有他。
+4. `6-online-fee-cap`：M 在线，B 最多只肯付 59 → 28039（条款取自 M 的实体）。
+5. `7-master-leave` / `7-offline-fee-cap`：M 发 17、**等到回包**再断开，B 重发直到 28039：M 已不在 scene，这个答复只能来自这条请求现读到的 Redis 目录条目。
+   直接断开不行（断线保留期间实体照常可写，走的是实体那一支）；20 秒内一直是 28030 = 实体没离场完，或目录里没有他的条目。
+6. `8-trade` / `9-replay`：B 肯付 60 → 成交，书上署的是 M、银两正好少「制书价 + 60」；同一条请求原样重发 → `replayed`、银两不再变。
+7. `10-close` / `10-closed-stall`：M 重登（角色号不变）收摊 → B 再下单 28030。中途失败也会尽量把摊位收掉，免得留在开发区的列表里。
+
+**tournament-registration-smoke / tournament-season-smoke / tournament-bracket-smoke**（群仙问道赛，对应 Go robot 的三个同名 `mode`，玩法见 mmorpg
+`docs/planning/season-team-tournament-v1.md` §9、服务端设计见 `docs/design/season-team-tournament.md`；每次都用一组新账号 `前缀 + tr / ts / tb + 标签 + _序号`，观众或队长是 0 号）：
+
+```bash
+java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar tournament-registration-smoke   # 约 1 分钟，单场 3 人时 4 个号
+java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar tournament-season-smoke         # 6–12 分钟，7 个号
+java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar tournament-bracket-smoke        # 6–12 分钟，16 个号
+```
+
+共用前提：game-gate、game-scene、game-match 都在 dev / test 运行模式（GM 升级与 GM 推进赛季只在那里放行）。后两个场景真打，还要 game-battle、Kafka
+与 game-mail，game-match 里 `game.match.mail.enabled=true`（领奖把附件发成邮件，没打开时在领奖那一步失败）；整季场景另用观战助威的 Redis。
+人数、等级、场次都读服务端规则，不写死。赛季是全服的：**同一套环境一次只跑一个赛事场景**，跑的时候别人也别动赛季；每跑一次留下一组账号和一两个打完的赛季。
+
+- **报名**（`t1`–`t10`）：不在报名期就用 GM 推到报名期 → 1 级号建队、接受邀请都回 16079 → 队员升到参赛等级（等 scene 存盘，match 看存过盘的等级）→
+  建队、入队、排首发、锁定报名 → 队长的总览里是这支已报名的战队，1 级号不在任何队里。
+- **整季**（`s1`–`s14`）：推到一个全新赛季，两支队报名，观众助威 → 海选打满保底场次 → 两强决赛逐局打：第 1 局两队队长就绪、第 2 局谁都不点等局间换阵到点自动开、
+  第 3 局局间提前就绪；第 1 局打完之前观众喝彩（冷却里的第二次 16058）并说一句话 → 决赛开打后不再收助威 → **赛季由 match 的定时推进自己结算** →
+  冠军 / 亚军 / 助威三档领奖、预测按冠军结算 → GM 推到下一季报名期。
+- **对阵树**（`b1`–`b13`）：五支队海选打一个环（每队两场）→ 8 强对阵：前三号种子轮空、八进四 4 号对 5 号、季军战预建 → 观众预测两场，只有 5 号种子就绪 →
+  GM 推到结算，各轮同一批到期裁决 → 名次按种子号是 1、2、3、5、4，五档奖励各归各队，观众领助威档与竞猜纪念礼。
+
+结果行 `TOURNAMENT_REGISTRATION_SMOKE_OK squad_id=… season=… members=… elapsed=…s`、
+`TOURNAMENT_SEASON_SMOKE_OK season=… champion_squad=… qualifier_battles=… final_games=… auto_launched_games=… rewards_claimed=… next_season=… elapsed=…s`、
+`TOURNAMENT_BRACKET_SMOKE_OK season=… champion_squad=… qualifier_battles=5 bracket=8 rewards_claimed=… next_season=… elapsed=…s`，失败是
+`TOURNAMENT_…_SMOKE_FAIL step=… reason=…`。推进赛季时报「本季还有对局已就绪或在打」，是上一轮中途失败留下的对局：等它打完或到期限作废再跑。
+
 **rollback**（批次 7.2b GM 回档，data-ops-spec §12.6；一个新账号 `前缀 + rb + 标签`）。经 game-data 的运维接口（`--data-url`，缺省
 `http://127.0.0.1:18106`；带运维令牌、操作人与幂等键）回档。前提：dev / test 运行模式（GM 加币）、game-data 打开写开关
 （`GAME_DATA_OPS_ENABLED=true`，本机切片缺省打开，并把沉降与目标时刻下限调小）、game-guild 在跑（帮会检查）、Kafka 审计链路在跑
 （第 6 步的 LOGOUT 快照）、运维令牌。
 
-检查项现为 19 条（以 `RollbackScenario` 为准）：
+检查项现为 29 条，加 `--slow` 再多 2 条（以 `RollbackScenario` 为准）：
 
 1. 加钻石 1000 → LeaveGame → 拍手工快照 S（GM_MANUAL）：归属已释放、内容是已落盘状态。
 2. 再加 500 → 下线 → 离线回档到 S（`ifOnline=reject`）：作业 SUCCEEDED、明细 RESTORED 带安全快照号；同一个幂等键重提回同一个作业；
@@ -537,9 +638,21 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar team
 5. 撤销：下线后以 kick 回档的 `preSnapshotId` 再回档一次 → 作业 SUCCEEDED 且差异接口没有资产差异；重登钻石回到 1300。
 6. 按时刻选源：LeaveGame → scene 发的 LOGOUT 快照经 Kafka 落库（内容 1300）→ 再加 250、下线 → 以那份快照的内容时刻作 `targetTimeMs` 预演，
    选中的就是它。
-7. 运维持有归属期间进游戏：上一步的作业出现 CLAIMED 事件之后立刻进游戏，这条连接上第一条 EnterGame 应答是 2005；随后作业 SUCCEEDED、
+7. 运维持有归属期间进游戏：上一步的作业出现 CLAIMED 事件之后立刻进游戏，先回受理，作业收尾释放之后才收到 79（比受理应答晚至少 1 s）；随后作业 SUCCEEDED、
    写回的就是那份 LOGOUT 快照，差异接口没有资产差异，钻石 = 1300。
 
-没有覆盖的：帮会联动（快照之后捐献 → 回档被拒 / 带原因放行）、整区回档与 `/admin/zone-snapshots`。第 5–7 步与第 2 步的差异核对是
+8. 帮会联动：建帮、GM 加银两、下线拍快照 → 再进场捐献一次并等入账 → 回档到那份快照：作业 REJECTED `rollback_guild_divergence`、银两没动；
+   请求带 `acceptDivergence=true` 再来一次：作业 SUCCEEDED、有 ACCEPTED 事件；重登银两回到捐献之前，帮会资金不退。最后解散帮会。
+9. 批量回收：再发 400 钻石、下线 → 等流水落齐后试跑 `POST /admin/recalls`，选中的只有刚发的那笔 → 带试跑摘要执行：作业 SUCCEEDED、明细 RECALLED，
+   重登钻石少了那 400 → 同一笔再收一次回 422 `empty_recall_plan` → 回档到收之前的安全快照：作业 REJECTED `recall_reversal`。
+   要 `GAME_DATA_RECALL_INGEST_SLACK` 调小（本机切片 5 s，生产缺省 6 分钟）。
+10. 整区维护前快照：`POST /admin/zone-snapshots` 作业 SUCCEEDED，本人那份 PRE_MAINTENANCE 与已落盘状态没有资产差异、备注以 `job:<作业号>` 结尾；
+   以作业收尾时刻预演整区回档，列出计划人数与区服状态；区服没进维护时真跑回 409 `zone_open`。
+11. （只在 `--slow` 时跑）整区回档：再加钻石 200 → 下线 → 本区置维护 → 回到第 10 步那批快照 → 重新开放 → 重登钻石不含那 200。
+
+第 11 步会把本区置维护、踢下全部在线玩家并逐个重写存档，别和别的场景同时跑；结束（含失败、Ctrl-C）时把区服重新开放。本区已经不是开放态时第 10、11 步
+直接记失败、不动它。
+
+第 8–11 步是 2026-12-25 追加的，还没跑过。第 5–7 步与第 2 步的差异核对是
 2026-10-06 追加的，当天在本机单 scene 与双 scene 切片上各跑过一遍、19 项全部通过（记录在 docs/porting/data-ops-spec.md §13.4 的
-「最终验证」）。
+「最终验证」）。第 7 步 2026-12-24 由「第一条应答是 2005」改成现在的写法（登录服先受理、替客户端等归属），改后还没跑过。

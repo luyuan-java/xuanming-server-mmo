@@ -3,6 +3,7 @@ package com.game.scene.world;
 import com.game.contract.MessageIdRegistry;
 import com.game.proto.MessageContent;
 import com.game.proto.TipInfoMessage;
+import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.Message;
 
 /**
@@ -102,5 +103,18 @@ public record SceneMessageIds(
      */
     public static TipInfoMessage tip(int tipId) {
         return TipInfoMessage.newBuilder().setId(tipId).build();
+    }
+
+    /** 应答里的 {@code TipInfoMessage error_message} 字段；这种应答没有这个字段时为 null。 */
+    static FieldDescriptor tipField(Message response) {
+        FieldDescriptor field = response.getDescriptorForType().findFieldByName("error_message");
+        return field != null && !field.isRepeated() && field.getJavaType() == FieldDescriptor.JavaType.MESSAGE
+                && field.getMessageType() == TipInfoMessage.getDescriptor() ? field : null;
+    }
+
+    /** 应答里 {@code error_message} 的码；没有这个字段或没填为 0。 */
+    static int replyTipId(Message response) {
+        FieldDescriptor field = tipField(response);
+        return field == null ? 0 : ((TipInfoMessage) response.getField(field)).getId();
     }
 }

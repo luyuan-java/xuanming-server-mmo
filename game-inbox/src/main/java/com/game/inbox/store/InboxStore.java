@@ -27,8 +27,12 @@ import com.game.inbox.rules.InboxRules;
 import com.game.common.inbox.InboxShards;
 import com.game.inbox.rules.InboxTips;
 import com.game.proto.TipInfoMessage;
+import com.game.proto.common.base.AdminApproval;
 import com.game.proto.player_inbox.AckPlayerInboxRequest;
 import com.game.proto.player_inbox.AckPlayerInboxResponse;
+import com.game.proto.player_inbox.CosmeticGiftCreditInboxRequest;
+import com.game.proto.player_inbox.CosmeticGiftCreditInboxResponse;
+import com.game.proto.player_inbox.CosmeticGiftCreditPayload;
 import com.game.proto.player_inbox.FetchPlayerInboxRequest;
 import com.game.proto.player_inbox.FetchPlayerInboxResponse;
 import com.game.proto.player_inbox.PlayerInboxAckItem;
@@ -46,6 +50,7 @@ import com.game.proto.player_inbox.PlayerInboxProducerKind;
 import com.game.proto.player_inbox.PlayerInboxVoidReason;
 import com.game.proto.player_inbox.player_inbox_item_row;
 import com.game.proto.player_inbox.player_inbox_stream;
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -66,8 +71,8 @@ import org.slf4j.LoggerFactory;
  * <p><b>并发与锁</b>（设计 §10）：
  * <ul>
  *   <li>所有事务都是 READ COMMITTED，经 {@link AuthorityJdbc#tx}（1213 / 1205 / 9007 有界重试，提交阶段的失败不重做）；
- *       事务体可能被重跑，必须可重跑——一律把结果作为返回值，不往外层变量里写；</li>
- *   <li>锁顺序固定：路由meta→完整zone围栏→角色P→流行（主键 FOR UPDATE）→ 条目行（只按主键，seq 升序）→ 审计行插入。条目行一律先普通读、再按主键条件写，不做二级索引上的加锁读；</li>
+ *       事务体可能被重跑，必须可重跑——一律把结果作为返回值，不往外层变量里写（唯一的例外是 {@link #fetch} 里查到的丢失条目号，理由写在那里）；</li>
+ *   <li>锁顺序固定：核路由meta→角色P→流行（主键 FOR UPDATE）→ 条目行（只按主键，seq 升序）→ 审计行插入。条目行一律先普通读、再按主键条件写，不做二级索引上的加锁读；</li>
  *   <li>每个事务只碰一个 (player, domain)；同一条流内天然串行，不同流之间不存在环；</li>
  *   <li>写前门禁与在线提醒在事务外；消费方原准入、当前owner/E及强制证明在同P内复核，不以外部预读替代提交校验。</li>
  * </ul>
@@ -96,10 +101,13 @@ public final class InboxStore {
     }
 
     /**
-     * 审计行里「谁、为什么」的部分（评审 L9：「做了什么」——msg_type / request_id / issued_at_ms / content_sha256 / payload——一律从同一事务里的
-     * 条目行复制，不收调用方的值）。
+     * 审计行里「谁、为什么、谁批的」的部分（评审 L9：「做了什么」——msg_type / request_id / issued_at_ms / content_sha256 / payload——一律从同一事务
+     * 里的条目行复制，不收调用方的值）。
+     *
+     * @param approval 双人复核批准记录，运维入口已核过；批准号与批准人进审计行
      */
-    public record Audit(PlayerInboxAuditAction action, String operator, String peerAddr, String reason, PlayerInboxVoidReason voidReason) {
+    public record Audit(PlayerInboxAuditAction action, String operator, String peerAddr, String reason, PlayerInboxVoidReason voidReason,
+                        AdminApproval approval) {
     }
 
     /** 入箱结局：tip = 0 时 created = true 是新建，false 是 DUPLICATE（同键同摘要，返回原 seq 与当前状态）。 */
@@ -184,6 +192,15 @@ public final class InboxStore {
     /** 专用Match边界，不借GM签发窗；签名仍有五分钟传输窗，业务issuedAt永久固定。 */
     public com.game.proto.player_inbox.BattleSettlementInboxResponse battleSettlement(Deadline budget,
             com.game.proto.player_inbox.BattleSettlementInboxRequest request, boolean enqueue) throws SQLException {
+        try {
+            return battleForLiveRole(budget, request, enqueue);
+        } catch (InboxSql.RoleAbsent removed) {
+            return battleForRemovedRole(budget, request);
+        }
+    }
+
+    private com.game.proto.player_inbox.BattleSettlementInboxResponse battleForLiveRole(Deadline budget,
+            com.game.proto.player_inbox.BattleSettlementInboxRequest request, boolean enqueue) throws SQLException {
         var type = PlayerInboxMessageType.PLAYER_INBOX_MSG_BATTLE_SETTLEMENT;
         var producer = PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_MATCH;
         var domain = PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_BATTLE_SETTLEMENT;
@@ -240,10 +257,63 @@ public final class InboxStore {
         });
     }
 
+    /**
+     * 角色已删除：只认永久收据，不再写。对得上就照答（删角收尾把没终结的改成 VOIDED，Match 据此销账）；没有收据 → RoleRemoved，再投也进不来；
+     * 对不上是永久原件冲突，与活角色同一口径。原账号可能已被收尾清空，所以空也算对上。
+     */
+    private com.game.proto.player_inbox.BattleSettlementInboxResponse battleForRemovedRole(Deadline budget,
+            com.game.proto.player_inbox.BattleSettlementInboxRequest request) throws SQLException {
+        var type = PlayerInboxMessageType.PLAYER_INBOX_MSG_BATTLE_SETTLEMENT;
+        byte[] digest = InboxRules.contentSha256(type, request.getIssuedAtMs(), request.getSettlementPayload().toByteArray());
+        var response = com.game.proto.player_inbox.BattleSettlementInboxResponse.newBuilder()
+                .setPlayerId(request.getPlayerId()).setBattleId(request.getBattleId())
+                .setRequestDigest(ServiceCallSignatures.digest(request)).setContentSha256(com.google.protobuf.ByteString.copyFrom(digest));
+        player_inbox_item_row receipt = jdbc.read(budget, s -> readItemByRequest(s, InboxShards.rowShard(request.getPlayerId()),
+                request.getPlayerId(), PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_MATCH, request.getBattleId()));
+        if (receipt == null) {
+            return response.setErrorMessage(tip(InboxTips.ROLE_REMOVED)).build();
+        }
+        if (receipt.getMsgType() != type.getNumber()
+                || receipt.getOwnerRevision() != request.getExpectedOwnerRevision()
+                || !receipt.getOwnerAccount().isEmpty() && !receipt.getOwnerAccount().equals(request.getExpectedOwnerAccount())
+                || receipt.getIssuedAtMs() != request.getIssuedAtMs() || !InboxRules.sameContent(receipt.getContentSha256(), digest)) {
+            throw new SecurityException("battle receipt does not match the request");
+        }
+        return response.setSeq(receipt.getSeq()).setStateValue(receipt.getState()).build();
+    }
+
+    /**
+     * 好友赠礼到账直投（mmorpg {@code EnqueueCosmeticGiftCredit}）：请求号 = 载荷里的礼单号，收件箱存的就是送礼方 scene 给的那份字节。
+     * 业务结论在 error_message；库故障、角色暂时核不过、读不到消费端状态都抛出——没有回执，送礼方按结局未知重投，不退款。
+     */
+    public CosmeticGiftCreditInboxResponse enqueueCosmeticGiftCredit(Deadline budget, CosmeticGiftCreditInboxRequest request)
+            throws SQLException {
+        CosmeticGiftCreditInboxResponse.Builder response =
+                CosmeticGiftCreditInboxResponse.newBuilder().setRecipientPlayerId(request.getRecipientPlayerId());
+        long giftId;
+        try {
+            giftId = CosmeticGiftCreditPayload.parseFrom(request.getCreditPayload()).getGiftId();
+        } catch (InvalidProtocolBufferException broken) {
+            giftId = 0;
+        }
+        if (giftId == 0) {
+            return response.setErrorMessage(tip(InboxTips.PAYLOAD_INVALID)).build();
+        }
+        EnqueueResult result = enqueue(budget, new EnqueueParams(request.getRecipientPlayerId(),
+                PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT, PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_SCENE, giftId,
+                request.getIssuedAtMs(), request.getCreditPayload().toByteArray(), "scene", "", null));
+        if (result.tip() == InboxTips.STORE_UNAVAILABLE) {
+            throw new SQLException("scene directory is unreadable, the gift credit has no outcome this time");
+        }
+        return response.setErrorMessage(tip(result.tip())).setGiftId(giftId).setSeq(result.seq()).setCreated(result.created())
+                .setState(result.state()).build();
+    }
+
     private EnqueueResult doEnqueue(Deadline budget, EnqueueParams p) throws SQLException {
-        // 1. 注册表与字段校验（与时间无关）
+        // 1. 注册表与字段校验（与时间无关）。战斗结算只能走 battleSettlement：它要带原归属与永久来源签名
         if (p.playerId() == 0 || p.requestId() == 0 || p.issuedAtMs() == 0 || !validProducer(p.producer())
-                || p.producer() != PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_GM || p.payload() == null) {
+                || p.producer() == PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_MATCH
+                || p.type() == PlayerInboxMessageType.PLAYER_INBOX_MSG_BATTLE_SETTLEMENT || p.payload() == null) {
             return EnqueueResult.reject(InboxTips.INVALID_PARAMETER);
         }
         InboxRegistry.Validation validation = registry.validatePayload(p.type(), allowed, p.payload());
@@ -272,7 +342,7 @@ public final class InboxStore {
         }
         // 永久原收据优先于当前目录存在性；删除后的旧UUID也不能变成一次新业务。
         if (players.ownerEpoch(budget, p.playerId()).isEmpty()) {
-            return EnqueueResult.reject(InboxTips.PLAYER_NOT_FOUND);
+            return resultForAbsentRole(budget, shard, p, digest);
         }
 
         // 5. 签发窗
@@ -285,22 +355,22 @@ public final class InboxStore {
         ConsumerGate.Result gated = gate.check();
         metrics.consumerGate(gated.verdict().label());
         if (gated.verdict() != ConsumerGate.Verdict.OPEN) {
-            log.error("[PlayerInbox] metric=inbox_consumer_gate result={} player={} request_id={} type={}：{}",
+            log.error("[PlayerInbox] metric=inbox_consumer_gate result={} player={} request_id={} type={}: {}",
                     gated.verdict().label(), Long.toUnsignedString(p.playerId()), Long.toUnsignedString(p.requestId()),
                     InboxLabels.type(p.type()), gated.detail());
             return EnqueueResult.reject(gated.verdict() == ConsumerGate.Verdict.CLOSED ? InboxTips.DISABLED : InboxTips.STORE_UNAVAILABLE);
         }
 
-        // 7. 补建流行
-        ensureStream(budget, shard, p.playerId(), domain, now);
-
-        // 8. 主事务
+        // 7. 补建流行；8. 主事务
         EnqueueResult result;
         try {
+            ensureStream(budget, shard, p.playerId(), domain, now);
             result = jdbc.tx(budget, s -> {
                 InboxSql.Owner owner = InboxSql.lockPlayer(s, budget, p.playerId());
                 return enqueueLocked(s, shard, domain, spec, digest, p, owner);
             });
+        } catch (InboxSql.RoleAbsent removed) {
+            return resultForAbsentRole(budget, shard, p, digest);
         } catch (UniqueRace race) {
             player_inbox_item_row raced = jdbc.read(budget, s -> readItemByRequest(s, shard, p.playerId(), p.producer(), p.requestId()));
             if (raced == null) {
@@ -318,11 +388,11 @@ public final class InboxStore {
                     clearNotifyDue(Deadline.after(InboxMaintenanceStore.STATEMENT_BUDGET.toMillis()), jdbc, p.playerId(), domain,
                             result.seq() + 1);
                 } catch (SQLException e) {
-                    log.warn("[PlayerInbox] 提醒已落定但清 notify_due 失败（补发循环会再提醒一次，无害）player={} domain={}: {}",
+                    log.warn("[PlayerInbox] notify settled but clearing notify_due failed, the resend loop may notify once more player={} domain={}: {}",
                             Long.toUnsignedString(p.playerId()), domain.getNumber(), e.toString());
                 }
             } else {
-                log.info("[PlayerInbox] 入箱后的提醒没落定 player={} domain={} seq={} result={}；留给补发循环", Long.toUnsignedString(p.playerId()),
+                log.info("[PlayerInbox] notify not settled, left to the resend loop player={} domain={} seq={} result={}", Long.toUnsignedString(p.playerId()),
                         domain.getNumber(), Long.toUnsignedString(result.seq()), notified.label());
             }
         }
@@ -363,7 +433,7 @@ public final class InboxStore {
         // 7.5 notify_due_ms = now：提交后那次提醒成功才以 next_seq 为令牌清零，否则留给补发循环
         requireOne(s.update("UPDATE " + STREAM_TABLE + " SET `next_seq` = ?, `open_count` = ?, `notify_due_ms` = ?, `updated_ms` = ? WHERE "
                         + STREAM_PK, u64(seq + 1), u32(stream.getOpenCount() + 1), u64(now), u64(now), shard, u64(p.playerId()),
-                u32(domain.getNumber())), "推进流行");
+                u32(domain.getNumber())), "advance stream");
         // 7.6 同事务审计
         if (p.audit() != null) {
             player_inbox_item_row item = readItem(s, shard, p.playerId(), domain.getNumber(), seq);
@@ -372,7 +442,23 @@ public final class InboxStore {
             }
             insertAudit(s, item, p.audit(), now);
         }
+        if (p.type() == PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_CREDIT) {
+            InboxGiftStore.recordLedger(s, p, now);
+        }
         return new EnqueueResult(0, seq, true, PlayerInboxItemState.PLAYER_INBOX_ITEM_PENDING);
+    }
+
+    /**
+     * 玩家行不在：看到它不在之后再读一次收据就是终局（之后没有写得进来的事务）。有收据按判重规则答；没有的话，GM 多半是输错了玩家号，
+     * 内部生产方的玩家号都来自真实角色，只可能是删了 → RoleRemoved，生产方据此终结。
+     */
+    private EnqueueResult resultForAbsentRole(Deadline budget, int shard, EnqueueParams p, byte[] digest) throws SQLException {
+        player_inbox_item_row receipt = jdbc.read(budget, s -> readItemByRequest(s, shard, p.playerId(), p.producer(), p.requestId()));
+        if (receipt != null) {
+            return resultForExisting(receipt, digest);
+        }
+        return EnqueueResult.reject(p.producer() == PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_GM ? InboxTips.PLAYER_NOT_FOUND
+                : InboxTips.ROLE_REMOVED);
     }
 
     private static EnqueueResult resultForExisting(player_inbox_item_row row, byte[] digest) throws SQLException {
@@ -413,6 +499,8 @@ public final class InboxStore {
             return "out_of_window";
         } else if (tip == InboxTips.PLAYER_NOT_FOUND) {
             return "player_not_found";
+        } else if (tip == InboxTips.ROLE_REMOVED) {
+            return "role_removed";
         } else if (tip == InboxTips.STORE_UNAVAILABLE) {
             return "error";
         }
@@ -438,9 +526,11 @@ public final class InboxStore {
      * 按 seq 升序拉 PENDING 条目并推进围栏：
      * <ol start="0">
      *   <li>核scene完整请求签名，事务先持路由/P，重核SQL完整原准入与所有未终局条目原owner；空流和无流同样核验；</li>
-     *   <li>流行 FOR UPDATE，判围栏；STALE / EPOCH_REQUIRED / EPOCH_AHEAD 不写直接返回；</li>
-     *   <li>CursorAhead：consumer_decided_through ≥ next_seq → 告警并 next_seq = 水位 + 1，照常投递；</li>
-     *   <li>普通读 PENDING 行：主键范围扫描、seq 升序、LIMIT max + 1；</li>
+     *   <li>流行 FOR UPDATE，判围栏；STALE / EPOCH_REQUIRED 不写直接返回；</li>
+     *   <li>CursorAhead（收件箱库被恢复过）：consumer_decided_through ≥ next_seq → 告警并 next_seq = 水位 + 1，照常投递；</li>
+     *   <li>CursorBehind（存档落后于收件箱）：换归属后头一次拉取，水位之上却有消费方早就确认过的条目 → 告警。这些条目已是终局，不翻转也不重投，
+     *       由人工按玩家对账后补；</li>
+     *   <li>普通读 PENDING 行：钉住带状态的索引、seq 升序、LIMIT max + 1；</li>
      *   <li>每一行按主键条件写 delivery_count + 1、last_delivered_epoch、last_delivered_ms（条件 state = PENDING）；</li>
      *   <li>FIRST / ADVANCE 写回 fence_epoch（与抬过的 next_seq 一起）；提交。</li>
      * </ol>
@@ -462,7 +552,7 @@ public final class InboxStore {
         if (reqEpoch == 0) {
             PlayerInboxFenceVerdict verdict = PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_EPOCH_REQUIRED;
             reportFenceReject(budget, "Fetch", verdict, playerId, domain, reqEpoch, 0, req.getSceneNodeId(), peer);
-            metrics.fetch(domainLabel, FenceRules.label(verdict), "fast");
+            metrics.fetch(domainLabel, FenceRules.label(verdict));
             return resp.setFence(verdict).setErrorMessage(tip(InboxTips.EPOCH_REQUIRED)).build();
         }
         if (!req.hasAdmission() || req.getAdmission().getPlayerId() != playerId || req.getAdmission().getOwnerEpoch() != reqEpoch)
@@ -470,36 +560,53 @@ public final class InboxStore {
         long decidedThrough = req.getConsumerDecidedThrough();
         int shard = InboxShards.rowShard(playerId);
         int maxItems = InboxRules.clampItems(req.getMaxItems(), InboxRules.FETCH_DEFAULT_ITEMS, InboxRules.FETCH_MAX_ITEMS);
-        FetchLocked locked = jdbc.tx(budget, s -> {
-            InboxSql.Owner owner = InboxSql.lockPlayer(s, budget, playerId);
-            SceneAdmissionAuthority.require(s.connection(), req.getAdmission(), budget);
-            requireOpenOwners(s, shard, playerId, owner);
-            return fetchLocked(s, shard, playerId, domain, reqEpoch, owner.epoch(), decidedThrough, maxItems);
-        });
+        // 不随事务重跑清空：终结不会反悔，查到一次就作数。提交结局未知时场景会重发，那一次判 MATCH、不再查，这里不报就漏了
+        List<Long> lostSeqs = new ArrayList<>(0);
+        FetchLocked locked;
+        try {
+            locked = jdbc.tx(budget, s -> {
+                InboxSql.Owner owner = InboxSql.lockPlayer(s, budget, playerId);
+                SceneAdmissionAuthority.require(s.connection(), req.getAdmission(), budget);
+                requireOpenOwners(s, shard, playerId, owner);
+                return fetchLocked(s, shard, playerId, domain, reqEpoch, decidedThrough, maxItems, lostSeqs);
+            });
+        } finally {
+            if (!lostSeqs.isEmpty()) {
+                metrics.cursorBehind();
+                log.error("[PlayerInbox] CursorBehind player={} domain={} consumer_decided_through={} owner_epoch={} scene_node_id={} acked_seqs={}:"
+                                + " the save this owner loaded lost outcomes the inbox already finalized (save restored to an earlier point, or data"
+                                + " lost); these items are final and are never delivered again, reconcile this player and re-issue by hand, see"
+                                + " docs/design/reliable-player-inbox-20261014.md", Long.toUnsignedString(playerId), domain.getNumber(),
+                        Long.toUnsignedString(decidedThrough), Long.toUnsignedString(reqEpoch), Integer.toUnsignedString(req.getSceneNodeId()),
+                        lostSeqs.stream().map(Long::toUnsignedString).toList());
+            }
+        }
         resp.setFence(locked.verdict());
+        metrics.fetch(domainLabel, FenceRules.label(locked.verdict()));
         if (locked.verdict() == PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM) return resp.build();
         if (!FenceRules.allows(locked.verdict())) {
             resp.setErrorMessage(tip(FenceRules.rejectTip(locked.verdict())));
             reportFenceReject(budget, "Fetch", locked.verdict(), playerId, domain, reqEpoch, locked.lockedFence(), req.getSceneNodeId(), peer);
-            metrics.fetch(domainLabel, FenceRules.label(locked.verdict()), "locked");
             return resp.build();
         }
         resp.addAllItems(locked.items()).setHasMore(locked.hasMore());
-        metrics.fetch(domainLabel, FenceRules.label(locked.verdict()), "locked");
-        // 终态永久保留后不能为指标COUNT全历史；只记录本次有限查询实际读回的候选数。
-        metrics.fetchScannedRows(locked.items().size()+(locked.hasMore()?1:0));
         if (locked.cursorAhead()) {
             metrics.cursorAhead();
-            log.error("[PlayerInbox] CursorAhead player={} domain={} consumer_decided_through={} 已把 next_seq 抬到 {}："
-                            + "收件箱库被按备份恢复过；水位以下恢复回来的旧行由 IB-9 的回放核对处理", Long.toUnsignedString(playerId),
-                    domain.getNumber(), Long.toUnsignedString(decidedThrough), Long.toUnsignedString(locked.raisedTo()));
+            log.error("[PlayerInbox] CursorAhead player={} domain={} consumer_decided_through={} raised next_seq to {}: the inbox database was"
+                            + " restored from a backup; old rows below the watermark are settled by the consumer's replay check",
+                    Long.toUnsignedString(playerId), domain.getNumber(), Long.toUnsignedString(decidedThrough),
+                    Long.toUnsignedString(locked.raisedTo()));
         }
         for (PlayerInboxItem item : locked.items()) {
             if (Integer.compareUnsigned(item.getDeliveryCount(), InboxRules.DELIVERY_WARN_THRESHOLD) >= 0) {
-                log.error("[PlayerInbox] 条目已投递 {} 次仍没确认 player={} domain={} seq={} msg_type={} scene_node_id={} peer={}："
-                                + "疑似毒消息，考虑 VoidItem(QUARANTINED)", Integer.toUnsignedString(item.getDeliveryCount()),
-                        Long.toUnsignedString(playerId), domain.getNumber(), Long.toUnsignedString(item.getSeq()), item.getMsgTypeValue(),
-                        Integer.toUnsignedString(req.getSceneNodeId()), peer);
+                log.error("[PlayerInbox] item delivered {} times without an ack player={} domain={} seq={} msg_type={} scene_node_id={} peer={}: {}",
+                        Integer.toUnsignedString(item.getDeliveryCount()), Long.toUnsignedString(playerId), domain.getNumber(),
+                        Long.toUnsignedString(item.getSeq()), item.getMsgTypeValue(), Integer.toUnsignedString(req.getSceneNodeId()), peer,
+                        switch (domain) {
+                            case PLAYER_INBOX_DOMAIN_SCENE_BATTLE_SETTLEMENT -> "battle settlement is stuck; this domain cannot be voided and only APPLIED settles it, check the scene side and never edit the rows";
+                            case PLAYER_INBOX_DOMAIN_SCENE_COSMETIC_GIFT -> "cosmetic gift is stuck; this domain cannot be voided and credit, refund and revoke all need a real outcome, check the scene side and never edit the rows";
+                            default -> "likely a poison message, consider VoidItem(QUARANTINED)";
+                        });
             }
         }
         return resp.build();
@@ -513,23 +620,27 @@ public final class InboxStore {
         }
     }
 
-    private FetchLocked fetchLocked(Session s, int shard, long playerId, PlayerInboxDomain domain, long reqEpoch, long r,
-                                    long decidedThrough, int maxItems) throws SQLException {
+    private FetchLocked fetchLocked(Session s, int shard, long playerId, PlayerInboxDomain domain, long reqEpoch, long decidedThrough,
+                                    int maxItems, List<Long> lostSeqs) throws SQLException {
         player_inbox_stream stream = lockStream(s, shard, playerId, domain);
         if (stream == null) {
             return FetchLocked.rejected(PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM, 0);
         }
         long lockedFence = stream.getFenceEpoch();
-        PlayerInboxFenceVerdict verdict = FenceRules.decide(reqEpoch, lockedFence, r);
+        PlayerInboxFenceVerdict verdict = FenceRules.decide(reqEpoch, lockedFence);
         if (!FenceRules.allows(verdict)) {
             return FetchLocked.rejected(verdict, lockedFence);
         }
         long now = nowMs.getAsLong();
         boolean cursorAhead = InboxRules.cursorAhead(stream.getNextSeq(), decidedThrough);
         long nextSeq = InboxRules.raiseNextSeq(stream.getNextSeq(), decidedThrough);
-        List<player_inbox_item_row> pending = s.list("SELECT " + ITEM_COLUMNS + " FROM " + ITEM_TABLE
-                        + " WHERE `shard` = ? AND `player_id` = ? AND `domain` = ? AND `state` = ? ORDER BY `seq` ASC LIMIT ?",
-                InboxSql::item, shard, u64(playerId), u32(domain.getNumber()), PENDING, maxItems + 1);
+        if (InboxRules.checksCursorBehind(verdict, nextSeq, decidedThrough)) {
+            List<Long> acked = ackedSeqsAbove(s, shard, playerId, domain, decidedThrough);
+            lostSeqs.clear();
+            lostSeqs.addAll(acked);
+        }
+        List<player_inbox_item_row> pending = s.list(InboxSql.PENDING_ITEMS_SQL, InboxSql::item, shard, u64(playerId),
+                u32(domain.getNumber()), PENDING, maxItems + 1);
         boolean hasMore = pending.size() > maxItems;
         if (hasMore) {
             pending = pending.subList(0, maxItems);
@@ -538,21 +649,33 @@ public final class InboxStore {
         for (player_inbox_item_row row : pending) {
             requireOne(s.update("UPDATE " + ITEM_TABLE + " SET `delivery_count` = `delivery_count` + 1, `last_delivered_epoch` = ?,"
                             + " `last_delivered_ms` = ?, `updated_ms` = ? WHERE " + ITEM_PK + " AND `state` = ?", u64(reqEpoch), u64(now), u64(now),
-                    shard, u64(playerId), u32(domain.getNumber()), u64(row.getSeq()), PENDING), "标记投递");
+                    shard, u64(playerId), u32(domain.getNumber()), u64(row.getSeq()), PENDING), "mark delivered");
             items.add(InboxRules.deliveredItem(row));
         }
         if (FenceRules.writes(verdict) || cursorAhead) {
             long fence = FenceRules.writes(verdict) ? reqEpoch : lockedFence;
             requireOne(s.update("UPDATE " + STREAM_TABLE + " SET `fence_epoch` = ?, `next_seq` = ?, `updated_ms` = ? WHERE " + STREAM_PK,
-                    u64(fence), u64(nextSeq), u64(now), shard, u64(playerId), u32(domain.getNumber())), "写围栏");
+                    u64(fence), u64(nextSeq), u64(now), shard, u64(playerId), u32(domain.getNumber())), "write fence");
         }
         return new FetchLocked(verdict, lockedFence, items, hasMore, cursorAhead, nextSeq);
+    }
+
+    /**
+     * 水位之上已由消费方确认终结的条目号，升序，至多 {@link InboxRules#CURSOR_BEHIND_SEQ_LIMIT} 个；存档没回退过时是空的。只读水位之上的一段主键：
+     * 平时那里只有还没执行的条目（不超过该域的未决上限）和运维作废的条目，与这名玩家的历史长短无关。
+     */
+    private static List<Long> ackedSeqsAbove(Session s, int shard, long playerId, PlayerInboxDomain domain, long decidedThrough)
+            throws SQLException {
+        return s.list("SELECT `seq` FROM " + ITEM_TABLE + " WHERE `shard` = ? AND `player_id` = ? AND `domain` = ? AND `seq` > ?"
+                        + " AND `finalized_by` = ? ORDER BY `seq` ASC LIMIT ?", row -> InboxSql.u64(row, "seq"), shard, u64(playerId),
+                u32(domain.getNumber()), u64(decidedThrough), PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_CONSUMER_VALUE,
+                InboxRules.CURSOR_BEHIND_SEQ_LIMIT);
     }
 
     // ================================================================ Ack（设计 §7.7、§7.8）
 
     /**
-     * 登记消费方<b>已落盘</b>的结局：锁流行、判围栏（同样的 R 规则），然后按 seq 升序逐条判定（{@link InboxRules#decideAck}），终结时用主键条件写；
+     * 登记消费方<b>已落盘</b>的结局：锁流行、判围栏（规则同拉取），然后按 seq 升序逐条判定（{@link InboxRules#decideAck}），终结时用主键条件写；
      * 最后写回 open_count、需要时写回 fence_epoch。没有流就不可能有投递过的条目：逐条回 UNKNOWN_SEQ（协议异常，消费方停用并告警）。
      */
     public AckPlayerInboxResponse ack(Deadline budget, AckPlayerInboxRequest req, String peer) throws SQLException {
@@ -580,12 +703,11 @@ public final class InboxStore {
             InboxSql.Owner owner = InboxSql.lockPlayer(s, budget, playerId);
             SceneAdmissionAuthority.require(s.connection(), req.getAdmission(), budget);
             requireOpenOwners(s, shard, playerId, owner);
-            return ackLocked(s, shard, playerId, domain, req, reqEpoch, owner.epoch());
+            return ackLocked(s, shard, playerId, domain, req, reqEpoch);
         });
         resp.setFence(locked.verdict());
-        if (locked.verdict() == PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM)
-            return resp.addAllResults(locked.results()).build();
-        if (!FenceRules.allows(locked.verdict())) {
+        // 没有流也往下走：逐条的 UNKNOWN_SEQ 要计数、要报错，否则收件箱库丢了流没人知道
+        if (locked.verdict() != PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM && !FenceRules.allows(locked.verdict())) {
             resp.setErrorMessage(tip(FenceRules.rejectTip(locked.verdict())));
             reportFenceReject(budget, "Ack", locked.verdict(), playerId, domain, reqEpoch, locked.lockedFence(), req.getSceneNodeId(), peer);
             metrics.ack(domainLabel, FenceRules.label(locked.verdict()));
@@ -593,28 +715,37 @@ public final class InboxStore {
         }
         resp.addAllResults(locked.results());
         reportAckResults(playerId, domain, req, locked.results(), peer);
+        for (player_inbox_item_row gift : locked.rejectedGifts()) {
+            String type = InboxLabels.type(PlayerInboxMessageType.forNumber(gift.getMsgType()));
+            metrics.giftItemRejectedByScene(type);
+            log.error("[PlayerInbox] scene rejected a gift item type={} player={} seq={} gift={}; nothing will make up for it, handle it by hand", type,
+                    Long.toUnsignedString(playerId), Long.toUnsignedString(gift.getSeq()), Long.toUnsignedString(gift.getRequestId()));
+        }
         return resp.build();
     }
 
-    private record AckLocked(PlayerInboxFenceVerdict verdict, long lockedFence, List<PlayerInboxAckItem> results) {
+    /** @param rejectedGifts 这次被终结成 REJECTED 的赠礼退款 / 撤回（到账被拒收是正常业务，退款义务已同事务落库，不在此列） */
+    private record AckLocked(PlayerInboxFenceVerdict verdict, long lockedFence, List<PlayerInboxAckItem> results,
+                             List<player_inbox_item_row> rejectedGifts) {
     }
 
-    private AckLocked ackLocked(Session s, int shard, long playerId, PlayerInboxDomain domain, AckPlayerInboxRequest req, long reqEpoch,
-                                long r) throws SQLException {
+    private AckLocked ackLocked(Session s, int shard, long playerId, PlayerInboxDomain domain, AckPlayerInboxRequest req, long reqEpoch)
+            throws SQLException {
         player_inbox_stream stream = lockStream(s, shard, playerId, domain);
         if (stream == null) {
             List<PlayerInboxAckItem> absent = req.getDecisionsList().stream().map(report -> PlayerInboxAckItem.newBuilder()
                     .setSeq(report.getSeq()).setResult(com.game.proto.player_inbox.PlayerInboxAckResult.PLAYER_INBOX_ACK_UNKNOWN_SEQ).build()).toList();
-            return new AckLocked(PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM, 0, absent);
+            return new AckLocked(PlayerInboxFenceVerdict.PLAYER_INBOX_FENCE_NO_STREAM, 0, absent, List.of());
         }
         long lockedFence = stream.getFenceEpoch();
-        PlayerInboxFenceVerdict verdict = FenceRules.decide(reqEpoch, lockedFence, r);
+        PlayerInboxFenceVerdict verdict = FenceRules.decide(reqEpoch, lockedFence);
         if (!FenceRules.allows(verdict)) {
-            return new AckLocked(verdict, lockedFence, List.of());
+            return new AckLocked(verdict, lockedFence, List.of(), List.of());
         }
         Map<Long, player_inbox_item_row> rows = readItemsBySeq(s, shard, playerId, domain, req.getDecisionsList());
         long now = nowMs.getAsLong();
         int finalized = 0;
+        List<player_inbox_item_row> rejectedGifts = new ArrayList<>();
         List<PlayerInboxAckItem> results = new ArrayList<>(req.getDecisionsCount());
         for (PlayerInboxDecisionReport report : req.getDecisionsList()) {
             var original = rows.get(report.getSeq());
@@ -633,22 +764,33 @@ public final class InboxStore {
                 requireOne(s.update("UPDATE " + ITEM_TABLE + " SET `state` = ?, `finalized_by` = ?, `decided_epoch` = ?, `outcome_reason` = ?,"
                                 + " `updated_ms` = ? WHERE " + ITEM_PK + " AND `state` = ?", decision.state().getNumber(),
                         PlayerInboxFinalizer.PLAYER_INBOX_FINALIZER_CONSUMER_VALUE, u64(reqEpoch), u32(InboxRules.ackOutcomeReason(report)),
-                        u64(now), shard, u64(playerId), u32(domain.getNumber()), u64(report.getSeq()), PENDING), "终结条目");
+                        u64(now), shard, u64(playerId), u32(domain.getNumber()), u64(report.getSeq()), PENDING), "finalize item");
                 finalized++;
+                // 礼没落到受赠方身上才退；SETTLED_UNKNOWN 说不清有没有授予，不退
+                if (decision.state() == PlayerInboxItemState.PLAYER_INBOX_ITEM_REJECTED
+                        || decision.state() == PlayerInboxItemState.PLAYER_INBOX_ITEM_VOIDED) {
+                    InboxGiftStore.recordRefundOwed(s, original,
+                            InboxGiftStore.refundReason(decision.state(), InboxRules.ackOutcomeReason(report)), now);
+                }
+                if (decision.state() == PlayerInboxItemState.PLAYER_INBOX_ITEM_REJECTED
+                        && (original.getMsgType() == PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_REFUND_VALUE
+                        || original.getMsgType() == PlayerInboxMessageType.PLAYER_INBOX_MSG_COSMETIC_GIFT_REVOKE_VALUE)) {
+                    rejectedGifts.add(original);
+                }
             }
             results.add(PlayerInboxAckItem.newBuilder().setSeq(report.getSeq()).setResult(decision.result()).setState(decision.state()).build());
         }
         if (finalized > 0 || FenceRules.writes(verdict)) {
             int open = InboxRules.subtractOpenCount(stream.getOpenCount(), finalized);
             if (Integer.compareUnsigned(finalized, stream.getOpenCount()) > 0) {
-                log.error("[PlayerInbox] open_count 下溢 player={} domain={} open_count={} finalized={}；钳到 0", Long.toUnsignedString(playerId),
+                log.error("[PlayerInbox] open_count underflow, clamping to 0 player={} domain={} open_count={} finalized={}", Long.toUnsignedString(playerId),
                         domain.getNumber(), Integer.toUnsignedString(stream.getOpenCount()), finalized);
             }
             long fence = FenceRules.writes(verdict) ? reqEpoch : lockedFence;
             requireOne(s.update("UPDATE " + STREAM_TABLE + " SET `open_count` = ?, `fence_epoch` = ?, `updated_ms` = ? WHERE " + STREAM_PK,
-                    u32(open), u64(fence), u64(now), shard, u64(playerId), u32(domain.getNumber())), "确认后更新流行");
+                    u32(open), u64(fence), u64(now), shard, u64(playerId), u32(domain.getNumber())), "update stream after ack");
         }
-        return new AckLocked(verdict, lockedFence, results);
+        return new AckLocked(verdict, lockedFence, results, rejectedGifts);
     }
 
     /** 逐条结果的指标；协议异常与 SETTLED_UNKNOWN 记 ERROR（带发送方身份 peer / scene_node_id，评审 L10）。 */
@@ -661,13 +803,14 @@ public final class InboxStore {
             String label = InboxRules.ackMetricLabel(result.getResult(), result.getState());
             metrics.ack(domainLabel, label);
             if (label.equals("finalized_settled_unknown")) {
-                log.error("[PlayerInbox] 条目以 SETTLED_UNKNOWN 收尾 player={} domain={} seq={} request_id={} epoch={} peer={} scene_node_id={}："
-                                + "消费方水位已过它、原结局已挤出最近结局环；按对账核对", Long.toUnsignedString(playerId), domain.getNumber(),
+                log.error("[PlayerInbox] item settled as SETTLED_UNKNOWN player={} domain={} seq={} request_id={} epoch={} peer={} scene_node_id={}:"
+                                + " the consumer watermark passed it but its outcome left the recent ring, reconcile this player",
+                        Long.toUnsignedString(playerId), domain.getNumber(),
                         Long.toUnsignedString(result.getSeq()), Long.toUnsignedString(report.getRequestId()),
                         Long.toUnsignedString(req.getOwnerEpoch()), peer, Integer.toUnsignedString(req.getSceneNodeId()));
             } else if (InboxRules.ackAnomaly(result.getResult())) {
-                log.error("[PlayerInbox] Ack 协议异常 result={} player={} domain={} seq={} reported_outcome={} reported_request_id={} row_state={}"
-                                + " epoch={} peer={} scene_node_id={}：行不变；消费方会停用这个域", InboxLabels.ackResult(result.getResult()),
+                log.error("[PlayerInbox] ack protocol anomaly result={} player={} domain={} seq={} reported_outcome={} reported_request_id={} row_state={}"
+                                + " epoch={} peer={} scene_node_id={}: row unchanged, the consumer halts this domain", InboxLabels.ackResult(result.getResult()),
                         Long.toUnsignedString(playerId), domain.getNumber(), Long.toUnsignedString(result.getSeq()), report.getOutcomeValue(),
                         Long.toUnsignedString(report.getRequestId()), result.getStateValue(), Long.toUnsignedString(req.getOwnerEpoch()), peer,
                         Integer.toUnsignedString(req.getSceneNodeId()));
@@ -677,14 +820,9 @@ public final class InboxStore {
 
     // ================================================================ 围栏辅助
 
-    /** 事务外读一次 R（玩家表的 owner_epoch）；玩家不存在按 0（任何非 0 的请求都会判 EPOCH_AHEAD，fail-closed）。读失败抛。 */
-    private long epochBound(Deadline budget, long playerId) throws SQLException {
-        OptionalLong epoch = players.ownerEpoch(budget, playerId);
-        return epoch.orElse(0);
-    }
-
     /**
-     * 围栏拒绝的日志与指标。STALE 返回前再读一次 R 做分类：R ≤ req 记 fence_regressed（critical），否则 zombie；分类读失败只记 unclassified。
+     * 围栏拒绝的日志与指标。STALE 返回前再读一次 R（玩家表的 owner_epoch）做分类：R ≤ req 记 fence_regressed（critical），否则 zombie；
+     * 读不到只记 unclassified，不改变 STALE 本身。
      */
     private void reportFenceReject(Deadline budget, String rpc, PlayerInboxFenceVerdict verdict, long playerId, PlayerInboxDomain domain,
                                    long req, long fence, int sceneNodeId, String peer) {
@@ -694,24 +832,24 @@ public final class InboxStore {
             case PLAYER_INBOX_FENCE_STALE -> {
                 FenceRules.StaleKind kind = FenceRules.StaleKind.UNCLASSIFIED;
                 try {
-                    kind = FenceRules.classifyStale(req, epochBound(budget, playerId));
+                    OptionalLong current = players.ownerEpoch(budget, playerId);
+                    if (current.isPresent()) {
+                        kind = FenceRules.classifyStale(req, current.getAsLong());
+                    }
                 } catch (SQLException | RuntimeException e) {
-                    log.debug("[PlayerInbox] STALE 分类读 R 失败: {}", e.toString());
+                    log.debug("[PlayerInbox] reading owner_epoch to classify STALE failed: {}", e.toString());
                 }
                 if (kind == FenceRules.StaleKind.FENCE_REGRESSED) {
                     metrics.fenceRegressed();
-                    log.error("[PlayerInbox] {} STALE 分类为 fence_regressed {}：玩家表的 owner_epoch 倒退了（库回档 / 人工改库）；"
-                            + "先定真源、把 owner_epoch 抬过收件箱的 max_fence_epoch，不要归零围栏", rpc, who);
+                    log.error("[PlayerInbox] {} STALE classified fence_regressed {}: owner_epoch in the player table went backwards (database restored"
+                            + " or edited by hand); find the source of truth and raise owner_epoch above the inbox max_fence_epoch, never reset"
+                            + " the fence", rpc, who);
                 } else {
                     log.info("[PlayerInbox] {} STALE ({}) {}", rpc, kind.label(), who);
                 }
             }
-            case PLAYER_INBOX_FENCE_EPOCH_AHEAD -> {
-                metrics.epochAhead();
-                log.error("[PlayerInbox] {} EPOCH_AHEAD {}：请求的 epoch 超过玩家表的 owner_epoch（缺陷或伪造）；没有改任何状态", rpc, who);
-            }
             case PLAYER_INBOX_FENCE_EPOCH_REQUIRED ->
-                    log.error("[PlayerInbox] {} EPOCH_REQUIRED {}：owner_epoch = 0 一律拒绝（fail-closed）", rpc, who);
+                    log.error("[PlayerInbox] {} EPOCH_REQUIRED {}: owner_epoch=0 rejected (fail-closed)", rpc, who);
             default -> {
             }
         }
@@ -745,12 +883,11 @@ public final class InboxStore {
     private void requireOpenOwners(Session s, int shard, long playerId, InboxSql.Owner owner) throws SQLException {
         int maximum = 0;
         for (PlayerInboxDomain registered : registry.domains()) maximum = Math.addExact(maximum, registry.domain(registered).orElseThrow().getMaxPending());
-        List<player_inbox_item_row> open = s.list("SELECT " + ITEM_COLUMNS + " FROM " + ITEM_TABLE
-                + " WHERE `shard`=? AND `player_id`=? AND (`state` IS NULL OR `state` NOT IN " + InboxSql.TERMINAL_STATES + ") LIMIT ?",
-                InboxSql::item, shard, u64(playerId), Math.addExact(maximum, 1));
-        if (open.size() > maximum) throw new SQLException("收件箱未终局行超过注册域上限，拒绝继续");
+        List<player_inbox_item_row> open = s.list(InboxSql.OPEN_ITEM_OWNERS_SQL, InboxSql::itemOwner, shard, u64(playerId),
+                Math.addExact(maximum, 1));
+        if (open.size() > maximum) throw new SQLException("open inbox items exceed the limits of all registered domains");
         for (player_inbox_item_row row : open) {
-            if (registry.domain(PlayerInboxDomain.forNumber(row.getDomain())).isEmpty()) throw new SQLException("收件箱待办域未登记，拒绝继续");
+            if (registry.domain(PlayerInboxDomain.forNumber(row.getDomain())).isEmpty()) throw new SQLException("open inbox item belongs to an unregistered domain");
             InboxSql.requireOriginalOwner(row, owner);
         }
     }
@@ -780,12 +917,13 @@ public final class InboxStore {
      * 调用方只给「谁、为什么」与 void_reason（评审 L9）；shard 按 player_id 重算。零字节载荷写空串而不是 NULL。
      */
     static void insertAudit(Session s, player_inbox_item_row item, Audit audit, long createdMs) throws SQLException {
-        s.update("INSERT IGNORE INTO " + InboxSql.AUDIT_TABLE + " (" + InboxSql.AUDIT_COLUMNS + ") VALUES (" + InboxSql.placeholders(15) + ")",
+        s.update("INSERT IGNORE INTO " + InboxSql.AUDIT_TABLE + " (" + InboxSql.AUDIT_COLUMNS + ") VALUES (" + InboxSql.placeholders(17) + ")",
                 InboxShards.rowShard(item.getPlayerId()), u64(item.getPlayerId()), u32(item.getDomain()), u64(item.getSeq()),
                 audit.action().getNumber(), nullToEmpty(audit.operator()), nullToEmpty(audit.peerAddr()), nullToEmpty(audit.reason()),
                 u64(createdMs), u32(item.getMsgType()), u64(item.getRequestId()), u64(item.getIssuedAtMs()),
                 item.getContentSha256().toByteArray(), item.getPayload().toByteArray(),
-                audit.voidReason() == null ? 0 : audit.voidReason().getNumber());
+                audit.voidReason() == null ? 0 : audit.voidReason().getNumber(), audit.approval().getApprovalId(),
+                audit.approval().getApprover());
     }
 
     /** 按 next_seq CAS 清 notify_due_ms（落定的提醒）：这期间又有新的入箱 → next_seq 变了，CAS 失败，留给补发循环（最多多发一次）。 */
@@ -802,7 +940,7 @@ public final class InboxStore {
     /** 所有条件写都在流行锁下：命中数不对只可能是缺陷或数据已矛盾，抛出让整个事务回滚（fail-closed）。 */
     static void requireOne(int affected, String what) throws SQLException {
         if (affected != 1) {
-            throw new SQLException(what + " 命中 " + affected + " 行，应为 1（流行锁下状态被改了？）");
+            throw new SQLException(what + " affected " + affected + " rows, want 1 (state changed under the stream lock?)");
         }
     }
 

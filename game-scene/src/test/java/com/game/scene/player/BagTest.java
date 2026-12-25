@@ -67,7 +67,7 @@ class BagTest {
     }
 
     @Test
-    void 不可叠加的多件一次切成多个实例_满了整批拒绝6006_零写入() {
+    void 不可叠加的多件一次切成多个实例_满了整批拒绝_零写入() {
         Bag bag = new Bag(BagType.INVENTORY, 10);
         assertThat(add(bag, 1, 10).written().get(0).guids()).hasSize(10);
         assertThat(bag.itemCount()).isEqualTo(10);

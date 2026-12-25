@@ -281,8 +281,8 @@ public final class FestivalBeastService {
                 PetTable petRow = tables.pet(unclaimedAny.getRewardPetTableId());
                 if (FestivalBeastRules.isValidRewardPetRow(petRow)) {
                     resp.setRewardPetModelId(petRow.getModelId())
-                            .setRewardPetName(petRow.getName())
-                            .setBossName(petRow.getName())
+                            .setRewardPetName(ServerTextIds.encodeTable("Pet", petRow.getId(), "name"))
+                            .setBossName(ServerTextIds.encodeTable("Pet", petRow.getId(), "name"))
                             .setActivityName(ServerTextIds.encode(ServerTextIds.SERVER_FESTIVAL_BEAST_NAME));
                     boolean writable = !player.frozen();
                     boolean inBattle = player.inBattle();
@@ -318,8 +318,8 @@ public final class FestivalBeastService {
         resp.setPhase(phase)
                 .setActivityInstanceId(row.getId())
                 .setConfigRevision(row.getConfigRevision())
-                .setActivityName(row.getActivityName())
-                .setBossName(row.getBossName())
+                .setActivityName(ServerTextIds.encodeTable("FestivalBeastActivity", row.getId(), "activity_name"))
+                .setBossName(ServerTextIds.encodeTable("FestivalBeastActivity", row.getId(), "boss_name"))
                 .setBannerAssetKey(row.getBannerAssetKey())
                 .setIconKey(row.getIconKey())
                 .setEffectiveStartAtMs(row.getEffectiveStartAtMs())
@@ -355,7 +355,7 @@ public final class FestivalBeastService {
         PetTable petRow = tables.pet(effectiveRewardPetId);
         if (petRow != null) {
             resp.setRewardPetModelId(petRow.getModelId())
-                    .setRewardPetName(petRow.getName());
+                    .setRewardPetName(ServerTextIds.encodeTable("Pet", petRow.getId(), "name"));
         }
         if (elig != null) {
             resp.setHasPermanentEligibility(true)
@@ -816,14 +816,12 @@ public final class FestivalBeastService {
                         .setActivityInstanceId(fb.getActivityInstanceId())
                         .setRewardIdentity(fb.getRewardIdentity())
                         .setWins(winsAfter)
-                        .setRequiredWins(fb.getRequiredWins())
-                        .setLastWinAtMs(nowMs));
+                        .setRequiredWins(fb.getRequiredWins()));
                 changed = true;
             } else if (winsAfter > winsBefore) {
                 FestivalBeastPeriodProgressState.Builder p = candidate.getPeriodProgressBuilder(periodIdx);
                 p.setWins(winsAfter)
                         .setRequiredWins(fb.getRequiredWins())
-                        .setLastWinAtMs(nowMs)
                         .setRewardIdentity(fb.getRewardIdentity());
                 changed = true;
             }
@@ -834,8 +832,7 @@ public final class FestivalBeastService {
                         .setRewardDefinitionVersion(fb.getRewardDefinitionVersion())
                         .setRewardPetTableId(fb.getRewardPetTableId())
                         .setSourceActivityInstanceId(fb.getActivityInstanceId())
-                        .setEarnedAtMs(nowMs)
-                        .setEarnedBattleId(settlement.getBattleId()));
+                        .setEarnedAtMs(nowMs));
                 newlyEligible = true;
                 changed = true;
             }
@@ -941,7 +938,7 @@ public final class FestivalBeastService {
                 .setFirstHeavyRound(row.getFirstHeavyRound())
                 .setTelegraphLeadRounds(row.getTelegraphLeadRounds())
                 .setHeavyDamagePercent(row.getHeavyDamagePercent())
-                .setBossName(row.getBossName())
+                .setBossName(ServerTextIds.encodeTable("FestivalBeastActivity", row.getId(), "boss_name"))
                 .setBossHealth(tier.getBossHealth())
                 .setBossPhysicalAttack(tier.getBossPhysicalAttack())
                 .setBossDefense(tier.getBossDefense())

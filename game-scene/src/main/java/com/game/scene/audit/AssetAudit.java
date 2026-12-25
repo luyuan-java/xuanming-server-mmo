@@ -5,8 +5,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 资产流水（审计）出口：每次资产变动成功后调用（场景逻辑线程上，不得阻塞）。
- * 生产实现是 {@link KafkaAssetAudit}：经审计管线（{@link AuditPipeline}）发往 Kafka，game-data 落库（architecture.md §4.5）；
- * {@link #log()} 只在关闭管线（{@code game.audit.enabled=false}）时用，写专用日志 {@value #LOGGER}。
+ * 生产实现是 {@link OutboxAssetAudit}：随玩家存档在同一事务写进审计发件箱，game-data 转发并落库（architecture.md §4.5）；
+ * {@link #log()} 只在关闭审计（{@code game.audit.enabled=false}）时用，写专用日志 {@value #LOGGER}。
  * 语义同基线：尽力而为，只是审计，不影响玩法结果。
  */
 public interface AssetAudit {
@@ -52,7 +52,7 @@ public interface AssetAudit {
         GUILD_BOUNTY_ESCROW,
         /** 帮会全天帮战 V2：帮战奖励 / 战功箱 / 灵脉分红发放。 */
         GUILD_WAR_REWARD,
-        /** 帮会全天帮战 V2：追杀赏金 / 反杀赏金 / 过期退还发放。 */
+        /** 帮会全天帮战 V2：追杀赏金 / 反杀赏金发放（本金退还见 {@link #GUILD_BOUNTY_REFUND}）。 */
         GUILD_BOUNTY_PAYOUT,
         /** 聚宝斋卖出扣款（交易二期）。 */
         AUCTION_SELL,
@@ -74,16 +74,18 @@ public interface AssetAudit {
         EQUIP_INLAY,
         /** 取下宝石返还到人物背包。 */
         EQUIP_GEM_REMOVE,
-        /** 挂机月卡开通 / 续费扣款。 */
+        /** 挂机月卡开通 / 续费扣款（TX_AFK_PASS_BUY = 32）。 */
         AFK_PASS_BUY,
         /** 神秘商人购买。 */
         MYSTERY_MERCHANT_BUY,
-        /** 装备打造与固定词条安装。 */
-        EQUIP_CRAFT,
-        /** 单槽赛季印追赶扣款。 */
+        /** 单槽赛季印追赶扣款（TX_SEASON_SEAL_CATCHUP = 35）。 */
         SEASON_SEAL_CATCHUP,
         /** 渠道撤单/拒付后的官方商城发放扣回（TX_PAYMENT_REVERSAL = 31）。 */
         PAYMENT_REVERSAL,
+        /** 角色改名成功扣掉的改名卡（TX_ROLE_RENAME = 33），关联号 = 改名流水号。 */
+        ROLE_RENAME,
+        /** 角色形象、灵宠外观、技能特效、名片装饰用卡买断时销毁的卡（TX_APPEARANCE_SWITCH = 34）。 */
+        APPEARANCE_SWITCH,
         /** 五行试炼志里程碑发奖（TX_TRIAL_JOURNAL_MILESTONE = 36）。 */
         TRIAL_JOURNAL_MILESTONE,
         /** 五行试炼志拓印兑换仅自用法宝（TX_TRIAL_ARTIFACT_REDEEM = 37）。 */
@@ -114,8 +116,6 @@ public interface AssetAudit {
         AFK_PASS_BONUS_GRANT,
         /** 主城全城同乐庆典消耗道具（TX_SOCIAL_CELEBRATION_CAST = 54）。 */
         SOCIAL_CELEBRATION_CAST,
-        /** 主城全城同乐庆典领取绑定银两（TX_SOCIAL_CELEBRATION_CLAIM = 55）。 */
-        SOCIAL_CELEBRATION_CLAIM,
         /** 好友纯外观/手记赠礼扣真实灵石（TX_COSMETIC_GIFT_SEND = 56）。 */
         COSMETIC_GIFT_SEND,
         /** 好友外观赠礼并发已拥有原路退还（TX_COSMETIC_GIFT_REFUND = 57）。 */
@@ -129,15 +129,22 @@ public interface AssetAudit {
         /** 战报配装收藏夹永久扩容扣真实灵石（TX_BUILD_BOOKMARK_EXPAND = 61）。 */
         BUILD_BOOKMARK_EXPAND,
         /** 帮主个人真实灵石买断本帮定制帮徽（TX_GUILD_EMBLEM_UNLOCK = 62）。 */
-        GUILD_EMBLEM_UNLOCK;
+        GUILD_EMBLEM_UNLOCK,
+        /** 追杀令本金退还发布人：到期原路退回、撕单退发布人的那一半（TX_GUILD_BOUNTY_REFUND = 63）。 */
+        GUILD_BOUNTY_REFUND,
+        /** 帮徽买断扣款到账时帮会已解散 / 徽记无效，原额退回下单人（TX_GUILD_EMBLEM_REFUND = 64）。 */
+        GUILD_EMBLEM_REFUND;
 
         /**
          * 本次入账是否属于「新增获得」（受全服与单玩家获取封禁约束）。
-         * 交易退回本人托管资产（{@link #AUCTION_RETURN}）与生死状战书预扣退还（{@link #JIANGHU_DUEL_REFUND}）
-         * 是同一所有者的资产回流，不算新增获得，不受获取封禁拦截（对齐 C++ {@code GainBlockService::CountsAsGain}）。
+         * 下面几种都是退回本人付出或托管过的资产，不算新增获得，不受获取封禁拦截（对齐 C++ {@code GainBlockService::CountsAsGain}）。
          */
         public boolean countsAsGain() {
-            return this != AUCTION_RETURN && this != JIANGHU_DUEL_REFUND;
+            return switch (this) {
+                case AUCTION_RETURN, JIANGHU_DUEL_REFUND, COSMETIC_GIFT_REFUND, GUILD_BOUNTY_REFUND,
+                     GUILD_EMBLEM_REFUND -> false;
+                default -> true;
+            };
         }
     }
 

@@ -1,6 +1,7 @@
 package com.game.guild.asset;
 
 import com.game.common.deadline.Deadline;
+import com.game.guild.asset.AssetOpMetrics.PendingClass;
 import com.game.guild.store.Invalidation;
 import com.game.guild.store.pb.GuildAssetOpKind;
 import com.game.guild.store.pb.GuildAssetOpRow;
@@ -8,13 +9,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 
 /**
  * 帮会资产指令账本的后台 Store（基线 asset_store.go 的 GuildAssetStore = assetop.Store + ManualResolver + PendingAgeReader，外加
  * asset_op_divergence_repo.go；guild-economy-spec §2.6–§2.8、§2.11–§2.13、§7.1「资产 Store」）。它回答四件事：哪些行到期了
  * （{@link #listDue}）、这一行归我处理（{@link #claim}）、这一轮没结论改天再来（{@link #reschedule}）、结论定了一次性落库并做对侧账
- * （{@link #finalizeOp} / {@link #resolveManually}）。另有最老未决年龄、assetopfix 的两个读、清理与回档检查的只读查询。
+ * （{@link #finalizeOp} / {@link #resolveManuallyIfQuiet}）。另有未决行按类的读数、assetopfix 的两个读、清理与回档检查的只读查询。
  *
  * <p><b>纪律</b>：
  * <ul>
@@ -23,7 +23,7 @@ import java.util.OptionalLong;
  *       <b>领取保留自动提交、不许包进事务</b>（asset_store.go:54-59）；</li>
  *   <li>终结与人工终结都同写 {@code next_attempt_ms = now}：终态行的 next_attempt_ms 就是终结时刻，清理判龄与回档检查都依赖它
  *       （漏写 = 回档检查漏行，fail-open）；</li>
- *   <li>结算一律记给发起时绑定的帮会（op.guild_id，D2），不看玩家此刻在哪个帮；没有退款指令；</li>
+ *   <li>结算一律记给发起时绑定的帮会（op.guild_id，D2），不看玩家此刻在哪个帮；唯一会退钱的是帮徽买断扣到账却没处置（{@link Orphan#refundQueued}）；</li>
  *   <li>副作用（orphan 计数、日志、缓存失效、终结回调）只在提交之后发（事务可能被重跑）。</li>
  * </ul>
  * 时刻一律由调用方给（循环 / CLI 的时钟），Store 不读墙钟（清理的 now 同样由调用方给）。截止时刻：各方法取
@@ -34,6 +34,18 @@ import java.util.OptionalLong;
  * {@link IllegalArgumentException}。租约丢失、CAS 落空、毒行都不是故障，以结果返回。
  */
 public interface GuildAssetStore {
+
+    /**
+     * 一行指令的完整主键 (op_id, player_id)：表在 TiDB 上按 player_id 分区，少了玩家号就要把 64 个分区各查一遍。
+     * 自然序 = 一个事务里给多行取锁的唯一次序（两列都按无符号比）。
+     */
+    record OpKey(long opId, long playerId) implements Comparable<OpKey> {
+        @Override
+        public int compareTo(OpKey other) {
+            int byOp = Long.compareUnsigned(opId, other.opId);
+            return byOp != 0 ? byOp : Long.compareUnsigned(playerId, other.playerId);
+        }
+    }
 
     // ================================================================ 领取
 
@@ -77,7 +89,7 @@ public interface GuildAssetStore {
 
     // ================================================================ 终结
 
-    /** 对侧账无处可记的三种情形（orphan 指标的两个 label 都取自这里的固定集合，不带任何 id）。 */
+    /** 对侧账无处可记的情形（orphan 指标的两个 label 都取自这里的固定集合，不带任何 id）。 */
     enum Orphan {
         /** 捐献扣款成功，但绑定的帮会已解散：资金与帮贡都记不上。 */
         DONATE_GUILD_GONE("donate", "guild_gone"),
@@ -85,8 +97,12 @@ public interface GuildAssetStore {
         DONATE_MEMBER_GONE("donate", "member_gone"),
         /** 兑换被永久拒绝，但兑换者已不是该帮成员：帮贡退不回去（限购照退）。 */
         SHOP_REFUND_MEMBER_GONE("shop", "refund_member_gone"),
-        /** 定制帮徽扣款成功，但绑定的帮会已解散：无法写入 unlocked_emblem_bits。 */
-        EMBLEM_GUILD_GONE("emblem_unlock", "guild_gone");
+        /** 帮徽买断扣到账，但绑定的帮会已解散：徽记没处置，同一事务记待退款行，原额自动退回。 */
+        EMBLEM_GUILD_GONE("emblem_unlock", "guild_gone"),
+        /** 帮徽买断扣到账，但指令行的徽记编号无效（行被改坏，或编号上限在途中被调小）：同上。 */
+        EMBLEM_UNKNOWN("emblem_unlock", "emblem_unknown"),
+        /** 帮徽买断的原额退款没送到（被拒 / 放弃）：欠玩家的灵石只剩人工补发。 */
+        EMBLEM_REFUND_NOT_DELIVERED("emblem_refund", "not_delivered");
 
         private final String kind;
         private final String what;
@@ -96,14 +112,19 @@ public interface GuildAssetStore {
             this.what = what;
         }
 
-        /** {@code kind} label：donate / shop。 */
+        /** {@code kind} label。 */
         public String kind() {
             return kind;
         }
 
-        /** {@code what} label：guild_gone / member_gone / refund_member_gone。 */
+        /** {@code what} label。 */
         public String what() {
             return what;
+        }
+
+        /** 灵石已扣而徽记没处置：终结的同一事务已记待退款行（{@link com.game.guild.store.EmblemRefundOwedStore}），不需要人工。 */
+        public boolean refundQueued() {
+            return this == EMBLEM_GUILD_GONE || this == EMBLEM_UNKNOWN;
         }
     }
 
@@ -121,10 +142,11 @@ public interface GuildAssetStore {
     /**
      * 一次<b>本次</b>终结的摘要（FinalizedOp，asset_store.go:331-336），供提交后的推送使用。
      *
-     * @param origin 谁触发的（E9）：推送只在 {@link DeliveryOrigin#LOOP} 时发
+     * @param origin       谁触发的（E9）：同步投递的结果玩家已在回包里看到，推送据此决定要不要再告诉本人
+     * @param refundQueued 帮徽买断扣到账却没处置、已记待退款（{@link Orphan#refundQueued}）；取自本次事务的结论，推送不必重读帮会去猜
      */
     record FinalizedOp(long opId, long playerId, long guildId, GuildAssetOpKind kind, AssetOpStatus status,
-                       DeliveryOrigin origin) {
+                       DeliveryOrigin origin, boolean refundQueued) {
     }
 
     /**
@@ -223,13 +245,13 @@ public interface GuildAssetStore {
 
     /**
      * 到期行（ListDue，asset_store.go:365-423）：两段非加锁读，只回主键。第一段只取新行（attempts &lt; 3）并占满 limit；只有它不够时才发
-     * 第二段取老行、只补缺口（X-03 防饿死：退避封顶的老行永远「早就到期」，一条 SQL 会让它们吃光名额）。两段按 op_id 去重，第一段排前。
+     * 第二段取老行、只补缺口（X-03 防饿死：退避封顶的老行永远「早就到期」，一条 SQL 会让它们吃光名额）。两段按主键去重，第一段排前。
      * 总条数 ≤ limit；limit ≤ 0 返回空。
      */
-    List<Long> listDue(long nowMs, int limit, Deadline deadline);
+    List<OpKey> listDue(long nowMs, int limit, Deadline deadline);
 
     /** 按 64 片 HRW 分片拉取到期行（{@code MOD(player_id,64) IN(...)} 放在 LIMIT 之前）。 */
-    default List<Long> listDue(long nowMs, int limit, Deadline deadline, com.game.common.workshard.WorkShard.SqlFilter filter) {
+    default List<OpKey> listDue(long nowMs, int limit, Deadline deadline, com.game.common.workshard.WorkShard.SqlFilter filter) {
         if (filter != null && filter.isNone()) {
             return List.of();
         }
@@ -244,60 +266,77 @@ public interface GuildAssetStore {
      * @param poisonUntilMs 毒行推迟到的绝对时刻（循环按 poison-delay 算好的；Store 不另写毒行延迟常量）
      * @param token         本次领取的令牌（非 0）
      */
-    ClaimResult claim(long opId, long nowMs, long leaseUntilMs, long poisonUntilMs, long token, Deadline deadline);
+    ClaimResult claim(OpKey key, long nowMs, long leaseUntilMs, long poisonUntilMs, long token, Deadline deadline);
 
     /**
-     * 重排：带令牌的 CAS（Reschedule，asset_store.go:520-565；O2 + O14）：attempts + 1、next_attempt_ms、清租约，并写下本次 scene 答复的
-     * durable / last_outcome / last_reason。部分发放码的粘性由调用方在传入前做（{@link AssetOpDecisions#carryPartialReason}），这里照写。
-     * 本地合成的 NOT_HERE 也是答复，走这里。
+     * 重排：带令牌的 CAS（Reschedule，asset_store.go:520-565；O2 + O14）：attempts + 1、next_attempt_ms、清租约，并写下本次的
+     * durable / last_outcome / last_reason。没拿到答复时写什么、部分发放码的粘性，都由循环在传入前定好，这里照写。
      */
     RescheduleResult reschedule(AssetOp op, long nextAttemptMs, AssetOpResult answer, long nowMs, Deadline settle);
-
-    /**
-     * 重排，但<b>没有</b> scene 答复（E12：传输失败、坏流号）：只推进 attempts、next_attempt_ms、清租约，<b>不</b>覆盖 last_outcome /
-     * last_reason / durable——让 assetopfix 的前置「last_outcome = UNKNOWN 且 attempts ≥ 10」可信（基线作者在 assetopfix/main.go:62-67
-     * 明确想要这一修法），27007 粘性也自然保留。
-     */
-    RescheduleResult rescheduleWithoutAnswer(AssetOp op, long nextAttemptMs, long nowMs, Deadline settle);
 
     /**
      * 终结（Finalize，asset_store.go:574-591、:657-742）：事务外读不可变列 → 事务内按锁序锁对侧账的行（G / M / Q 守卫）→ O2 点锁 → CAS
      * （{@code status = PENDING}，同写 durable = 1、last_outcome / last_reason、reason_tip_id（只在 REJECTED 时写 scene 原因）、
      * next_attempt_ms = updated_ms = now）→ 影响 1 行才做对侧账。提交后：orphan、未知 kind 日志、失效缓存、{@link Listener#finalized}。
      *
-     * @param status 必须是四个终态之一（否则 {@link IllegalArgumentException}，不碰库）
+     * @param status 必须是终态，且不能是 ABANDONED（那只由 {@link #abandon} 写）；否则 {@link IllegalArgumentException}，不碰库
      */
-    FinalizeResult finalizeOp(long opId, AssetOpStatus status, AssetOpResult result, long nowMs, DeliveryOrigin origin,
+    FinalizeResult finalizeOp(OpKey key, AssetOpStatus status, AssetOpResult result, long nowMs, DeliveryOrigin origin,
                               Deadline settle);
 
     /**
-     * 人工终结（ResolveManually，asset_store.go:593-634）：与 {@link #finalizeOp} 共用同一把 {@code status = PENDING} 的 CAS 与同一份对侧账
+     * 人工终结（ResolveManuallyIfQuiet，asset_store.go）：与 {@link #finalizeOp} 共用同一把 {@code status = PENDING} 的 CAS 与同一份对侧账
      * （人工与循环同时下手只有一个赢家）；写 resolved_by / resolve_reason，同写 next_attempt_ms = now；<b>不置 durable、不改 last_outcome</b>
      * （保留最后一次 scene 真实答复作证据）。碰库之前再校验一次 {@link ManualResolution#validate}（不合法 → {@link IllegalArgumentException}）。
-     * 终结回调的 origin 是 {@link DeliveryOrigin#MANUAL}（不推送）。
+     * 终结回调的 origin 是 {@link DeliveryOrigin#MANUAL}（不推送）。人工入口只有 op_id：先查出它属于哪个玩家，查到两个玩家按故障停下。
+     *
+     * @param witness 读证据时行上的 {@code lease_until_ms / last_send_ms / attempts}：之后有人领过、发过或重排过这一行就落空，证据作废
      */
-    FinalizeResult resolveManually(ManualResolution resolution, long nowMs, Deadline deadline);
+    FinalizeResult resolveManuallyIfQuiet(ManualResolution resolution, QuietWitness witness, long nowMs, Deadline deadline);
+
+    // ---- 离线停放与自动放弃（landing-recovery-sync-digest.md §5、§6） ----
+
+    /** 一名玩家的未决行主键，按创建先后，至多 {@code 2 × MAX_PENDING} 条（帮会用两条流）。落地唤醒用。 */
+    List<OpKey> listPendingByPlayer(long playerId, Deadline deadline);
 
     /**
-     * 带三列安静见证（{@code lease_until_ms / last_send_ms / attempts}）的人工终结 CAS（对齐主仓 {@code ResolveManuallyIfQuiet}）：
-     * 读证据之后只要行被领过、发过或重排过就落空，避免与在途投递抢结局。
+     * 放弃候选：{@code status = PENDING 且 created_ms < createdBeforeMs 且 op_id > afterOpId}，按 op_id 升序。非加锁读、只给候选，
+     * 能不能放弃由调用方领到租约之后逐条核对（{@link AssetOpAbandon}）。只列本副本负责的片，与 {@link #listDue} 同一张分工表。
      */
-    default FinalizeResult resolveManuallyIfQuiet(ManualResolution resolution, QuietWitness witness, long nowMs,
-                                                  Deadline deadline) {
-        return resolveManually(resolution, nowMs, deadline);
+    List<OpKey> listAbandonCandidates(long createdBeforeMs, long afterOpId, int limit, Deadline deadline,
+                                      com.game.common.workshard.WorkShard.SqlFilter owned);
+
+    /**
+     * 放弃：与 {@link #finalizeOp} 同一个事务骨架与对侧账，CAS 多带租约令牌——判定期间被别的副本接管就落空（它可能已经发出请求）。
+     * 不置 durable、不改 last_outcome / last_reason（保留最后一次真实答复作证据）。
+     *
+     * @param op 本次领到的行（令牌非 0）
+     */
+    FinalizeResult abandon(AssetOp op, long nowMs, Deadline deadline);
+
+    /**
+     * 判定「这一轮不放弃」之后归还租约：只清 lease_until_ms，不动 attempts / next_attempt_ms / last_send_ms。不还的话，下一次领取会把这段租约
+     * 折进 last_send_ms，这一行要多等一个安全间隔。
+     *
+     * @return false = 租约已被接管或行已终结
+     */
+    boolean releaseLease(AssetOp op, long nowMs, Deadline deadline);
+
+    /** 一条流里同一类未决行的行数与最老一行的 created_ms。 */
+    record PendingGroup(int stream, PendingClass pendingClass, long rows, long oldestCreatedMs) {
     }
 
-    /** 某条流最老未决行的 created_ms（O18；喂 {@code pending_oldest_age_seconds{stream}}）；空 = 没有未决行。 */
-    OptionalLong oldestPendingCreatedMs(int stream, Deadline deadline);
+    /** 未决行按流与「为什么还没终结」归类（O18）；没有行的组合不回。 */
+    List<PendingGroup> pendingByClass(Deadline deadline);
 
-    /** 按主键读一整行（assetopfix）；空 = 行不存在。 */
+    /** 只凭 op_id 读一整行（assetopfix；先查出它属于哪个玩家）；空 = 行不存在。 */
     Optional<GuildAssetOpRow> getOp(long opId, Deadline deadline);
 
     /** 创建时刻早于 createdBeforeMs 的未决行，按 (created_ms, op_id) 升序，至多 limit 条（O19，assetopfix list）；limit ≤ 0 返回空。 */
     List<GuildAssetOpRow> listStuck(long createdBeforeMs, int limit, Deadline deadline);
 
     /**
-     * 跑一轮清理（CleanupOnce，asset_store.go:1009-1040）：终态行（APPLIED / REJECTED / ABORTED，next_attempt_ms &lt; now − 保留期；
+     * 跑一轮清理（CleanupOnce，asset_store.go:1009-1040）：终态行（APPLIED / REJECTED / ABORTED / ABANDONED，next_attempt_ms &lt; now − 保留期；
      * <b>PENDING 与 APPLIED_PARTIAL 永不删</b>）、过期日键计数行、过期周键计数行三类各自分批（每批候选 ≤ 500、批间 100 ms、至多 20 批，
      * 候选不足 500 即停），每行一个 RC 短事务「点锁 → 带复核点删」（1 次尝试、2 s 上限）。计数截止时刻 = now − max(保留期, 8 天)。
      * 客户端幂等键的去重记录（guild_client_request）按 created_ms 与终态行同一个截止删，并排在终态行之前：指令按终结时刻判龄、终结不早于创建，

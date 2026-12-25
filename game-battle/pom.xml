@@ -48,7 +48,7 @@
             <artifactId>game-net</artifactId>
         </dependency>
         <dependency>
-            <!-- 票据签名 / 验签与密钥门禁（com.game.common.token.BattleTickets / BattleSecretPolicy）、运行模式 -->
+            <!-- 票据签名 / 验签（com.game.common.token.BattleTickets）、启动自检（ProductionGate）、运行模式 -->
             <groupId>com.game</groupId>
             <artifactId>game-common</artifactId>
         </dependency>
@@ -91,6 +91,11 @@
         <dependency>
             <groupId>com.google.protobuf</groupId>
             <artifactId>protobuf-java</artifactId>
+        </dependency>
+        <dependency>
+            <!-- PVE 奖励配置是契约 proto 的 JSON（JsonFormat）：protobuf 本身的一部分，版本由根 BOM 管理 -->
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java-util</artifactId>
         </dependency>
 
         <!-- 可观测性与 dev 管理接口（architecture.md §11；battle-node-spec §7.12）：业务端口是 Netty 直连面与 Dubbo；

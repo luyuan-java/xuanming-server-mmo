@@ -1,5 +1,6 @@
 package com.game.guild.rules;
 
+import com.game.player.store.asset.AssetLedgerRules;
 import java.util.List;
 
 /**
@@ -79,6 +80,13 @@ public final class GuildLimits {
     /** 业务 SQL 的 IN 列表分块大小（guild_manage_repo.go:955、:1206）。 */
     public static final int IN_LIST_CHUNK = 100;
 
+    // ---- 删角色后的收尾：一批一个事务，清满一批就提交、下一次调用接着清（基线 rolefence.PurgeBatch*） ----
+
+    /** 一批里逐行清理的语句条数。解散在一个事务里逐行删完本帮待审申请，所以每帮待审上限也不能超过它。 */
+    public static final int ROLE_PURGE_BATCH_STATEMENTS = 200;
+    /** 一条语句最多清多少行。 */
+    public static final int ROLE_PURGE_BATCH_ROWS = 500;
+
     // ---- 提交后的缓存失效（guild_manage_repo.go:509-574） ----
 
     /** 同步失效失败后，后台重试的间隔（毫秒）。全部用尽才计 {@code game_guild_cache_invalidation_failures_total}。 */
@@ -92,17 +100,11 @@ public final class GuildLimits {
     /** 维护锁 TTL（毫秒）。基线 5 min；Java 取 30 s 并由持有者续期（D16，已拍板）。 */
     public static final long RANK_LOCK_TTL_MS = 30_000L;
 
-    /** 等锁的上限（毫秒；基线 guildRankLockWait = 5 s）。请求路径另受 {@code 剩余预算 − RANK_LOCK_REQUEST_RESERVE_MS} 约束（§7.4）。 */
+    /** 启动期重建等锁的上限（毫秒；基线 guildRankLockWait = 5 s）。请求路径不拿这把锁，合服折叠抢不到就等下一轮。 */
     public static final long RANK_LOCK_MAX_WAIT_MS = 5_000L;
 
     /** 等锁的轮询间隔（毫秒；guild_repo.go:790）。 */
     public static final long RANK_LOCK_POLL_MS = 20L;
-
-    /** 请求路径等排行锁时给回包装配留的预算（毫秒；§7.4：{@code min(剩余预算 − 300 ms, 5 s)}）。 */
-    public static final long RANK_LOCK_REQUEST_RESERVE_MS = 300L;
-
-    /** 重建排行的临时键 TTL（毫秒；D16，修 §9.1 第 7 条的永久泄漏）。 */
-    public static final long RANK_REBUILD_TMP_TTL_MS = 600_000L;
 
     // ---- 依赖查询 ----
 
@@ -114,12 +116,12 @@ public final class GuildLimits {
     // ================================================================ 4.5 帮会经济与资产通道（guild-economy-spec §0.7、§7.6「代码常量」）
     // 这些都不开放配置。可配的循环参数（间隔、批量、Workers、租约、OpBudget、退避封顶、毒行推迟、保留期……）归 game.guild.asset-op.*。
 
-    // ---- 未决守卫（assetop/types.go:234-246）：scene 1024 位账本窗口正确性证明的一部分，不是可调业务数值 ----
+    // ---- 未决守卫（assetop DefaultLimits）：scene 账本窗口正确性证明的一部分，取值跟着账本窗口走，不是可调业务数值 ----
 
     /** 本纪元未决行数上限：未决行数 ≥ 它 → TOO_MANY_PENDING。也是待结算列表的条数上限（economy_logic.go:661-663）。 */
-    public static final int ASSET_OP_MAX_PENDING = 16;
+    public static final int ASSET_OP_MAX_PENDING = AssetLedgerRules.MAX_PENDING;
     /** 跨度上限：{@code next_seq − 最小未决 seq ≥ 它} → TOO_MANY_PENDING。 */
-    public static final long ASSET_OP_MAX_SPAN = 512L;
+    public static final long ASSET_OP_MAX_SPAN = AssetLedgerRules.MAX_SPAN;
 
     // ---- 商店 ----
 
@@ -181,6 +183,13 @@ public final class GuildLimits {
     /** 周键（6 位 YYYYWW）的下界；日键与周键数值域不相交，各走一段 BETWEEN。 */
     public static final int WEEK_KEY_FLOOR = 100_000;
 
+    // ---- 结算幂等行的保留（internal/data/settled_retention.go）：两个数必须一起看，行删得比重放窗早就会重复发奖 ----
+
+    /** 结束时刻早于「现在 − 它」的战斗结果不再结算，入口直接跳过。 */
+    public static final long RESULT_REPLAY_WINDOW_MS = 100L * 24 * 3_600_000L;
+    /** 结算过的对局行保留这么久再删：比重放窗多一天。 */
+    public static final long SETTLED_ROW_RETENTION_MS = RESULT_REPLAY_WINDOW_MS + 24L * 3_600_000L;
+
     // ---- 资产通道调用方与重投循环（assetop/caller.go:23-32；reconcile.go:28-74、:278） ----
 
     /** 单次资产 RPC 的超时上限（实际取它与剩余预算的较小者）。 */
@@ -199,8 +208,17 @@ public final class GuildLimits {
     public static final int ASSET_FRESH_ATTEMPT_LIMIT = 3;
     /** 最老未决行年龄的刷新间隔。 */
     public static final long ASSET_PENDING_AGE_INTERVAL_MS = 30_000L;
+    /** 最老未决行年龄一次至多看多少行未决（基线 PendingAgeScanRows）；未决行超过这个数时指标是下界。 */
+    public static final int ASSET_PENDING_AGE_SCAN_ROWS = 10_000;
     /** 离线读已落盘账本的单次上限（E8）。 */
     public static final long ASSET_LEDGER_READ_TIMEOUT_MS = 300L;
+    /** 本副本同时在跑的落地唤醒数，满了直接丢（assetopwake.DefaultConcurrency）。 */
+    public static final int ASSET_WAKE_CONCURRENCY = 4;
+    /** 一次落地唤醒的总预算（assetopwake.DefaultWakeTimeout）；op-budget 配大时取它的两倍，保证至少做完两行。 */
+    public static final long ASSET_WAKE_BUDGET_MS = 10_000L;
+    /** 自动放弃一轮看多少行、隔多久一轮（AbandonBatch / AbandonIntervalMs 的缺省值）。 */
+    public static final int ASSET_ABANDON_BATCH = 200;
+    public static final long ASSET_ABANDON_INTERVAL_MS = 3_600_000L;
 
     // ---- 人工终结（asset_store.go:612-615；assetopfix/main.go:53-71） ----
 

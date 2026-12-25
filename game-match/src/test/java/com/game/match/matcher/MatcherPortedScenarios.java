@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.game.common.deadline.Deadline;
 import com.game.match.MatchProperties;
 import com.game.match.gather.GatherPlan;
+import com.game.match.testing.PlayModes;
 import com.game.match.ticket.QueueRef;
 import com.game.match.ticket.Ticket;
 import com.game.match.ticket.TicketRef;
@@ -235,14 +236,14 @@ abstract class MatcherPortedScenarios {
     void PVE组队不看评分_分差再大也按等待序立即成组_镜像照样维护() {
         QueueRef queue = newQueue(MODE_PVE_TEAM);
         long[] p = newPlayers(3);
-        MatchProperties props = MatcherRig.props(Map.of(queue.configId(), 3), null);
         join(p[0], queue, 300_000);
         join(p[1], queue, 100_000);
         join(p[2], queue, 200_000);
         assertThat(rankScores(queue)).containsEntry(str(p[0]), 300_000L);
         assertMirrorConsistent(queue);
 
-        assertThat(rig.matcher(store(), props).matchQueueOnce(queue)).isTrue();
+        assertThat(rig.matcher(store(), rig.players, MatcherRig.defaults(), new PlayModes().pveTeam(queue.configId(), 3).catalog())
+                .matchQueueOnce(queue)).isTrue();
 
         assertThat(plans()).hasSize(1);
         assertThat(plans().get(0).members()).containsExactly(p[0], p[1], p[2]);
@@ -343,7 +344,7 @@ abstract class MatcherPortedScenarios {
     void 曲线上限调小_兜底秒数调短_分差超过上限的两人只等到兜底秒数() {
         QueueRef queue = newQueue(MODE_1V1);
         long[] p = newPlayers(2);
-        MatchProperties props = MatcherRig.props(null, new MatchProperties.Tolerance(null, null, null, 300, 20));
+        MatchProperties props = MatcherRig.props(new MatchProperties.Tolerance(null, null, null, 300, 20));
         QueueMatcher matcher = rig.matcher(store(), props);
         join(p[0], queue, 150_000);
         join(p[1], queue, 185_000);

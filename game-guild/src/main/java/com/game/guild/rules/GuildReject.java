@@ -40,8 +40,6 @@ public enum GuildReject {
     APPLICATION_LIMIT("player pending application limit reached"),
     /** 目标帮会待审申请数已达 GuildRule.max_pending_applications_per_guild。 */
     QUEUE_FULL("guild pending application queue full"),
-    /** 事务内合服闸门拒绝，或闸门状态读不出来（fail-closed）。 */
-    ZONE_MERGING("guild zone is merging or merge fence unreadable"),
     /** 死锁重跑用尽 / 1205 / 子预算用完而请求还活着 / COMMIT 结果不明（guild_manage_repo.go:82-86）。 */
     WRITE_CONFLICT("guild write conflict (deadlock retries exhausted or lock wait timeout)"),
     /** guild.leader_id 与 role=3 的成员行对不上（双存储已被破坏）：故障。 */
@@ -64,8 +62,8 @@ public enum GuildReject {
     /** 锁内读到的帮会资金不够升到下一级。 */
     FUNDS_INSUFFICIENT("guild funds insufficient"),
     /**
-     * 未决守卫拒绝（assetop ErrTooManyPending，types.go:234-246）：本纪元未决行数 ≥ 16 或跨度 ≥ 512。是 scene 1024 位账本窗口正确性证明的
-     * 一部分，不是故障：回 14026、记 INFO（economy_logic.go:337-340）。
+     * 未决守卫拒绝（assetop ErrTooManyPending）：本纪元未决行数 ≥ 16 或跨度 ≥ 128（{@link GuildLimits#ASSET_OP_MAX_SPAN}）。是 scene
+     * 账本窗口正确性证明的一部分，不是故障：回 14026、记 INFO（economy_logic.go:337-340）。
      */
     TOO_MANY_PENDING("assetop: too many pending ops for player stream"),
     /**
@@ -83,7 +81,9 @@ public enum GuildReject {
     /** 帮会定制徽记已永久解锁。 */
     EMBLEM_ALREADY_UNLOCKED("guild emblem already unlocked"),
     /** 帮会定制徽记尚未解锁。 */
-    EMBLEM_NOT_UNLOCKED("guild emblem not unlocked");
+    EMBLEM_NOT_UNLOCKED("guild emblem not unlocked"),
+    /** 这枚徽记已有一笔买断在途：再下一单两笔都会扣到真实灵石，解锁位却只置一次。 */
+    EMBLEM_UNLOCK_PENDING("guild emblem unlock already pending");
 
     private final String sentinel;
 

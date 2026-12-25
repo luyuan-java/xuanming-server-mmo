@@ -27,12 +27,8 @@ enum OpsJobKind {
   OPS_JOB_ZONE_SNAPSHOT = 2;
   // 回档（7.2b）
   OPS_JOB_ROLLBACK = 3;
-  // 批量回收（dry-run 截断时也留一行审计，同基线 recall_logic.go:137-160；执行随 7.2c）
+  // 批量回收（dry-run 截断时也留一行审计，同基线 recall_logic.go:137-160）
   OPS_JOB_RECALL = 4;
-  // 欠款（7.2c）
-  OPS_JOB_DEBT = 5;
-  // 精确回收（7.2c）
-  OPS_JOB_CLAWBACK = 6;
 }
 
 // 作业状态（ops_job.status）：QUEUED → RUNNING → 其余终态。
@@ -113,6 +109,7 @@ message OpsActiveRow {
 message OpsJobPlayerRow {
   option (proto2mysql.table_name) = "ops_job_player";
   option (proto2mysql.primary_key) = "job_id,player_id";
+  option (proto2mysql.index) = "player_id";
 
   uint64 job_id = 1;
   uint64 player_id = 2;
@@ -123,6 +120,8 @@ message OpsJobPlayerRow {
   string outcome = 7;
   string detail_json = 8;
   int64 written_ms = 9;
+  // 这次回档连资产一起还原（整份，或选了 assets）。planned_snapshot_ms 之后、written_ms 之前的获得都被它撤销了，批量回收据此不再扣第二次。
+  bool restores_assets = 10;
 }
 
 // 作业事件（只追加）。
@@ -153,13 +152,14 @@ message RecallSourceRow {
   int64 at_ms = 8;
 }
 
-// 兜底日志回灌登记（AuditFallbackReplay）：同一文件的同一行至多回灌一次（tx_id = 0 的行回灌时发新号，不登记就会重复入库）。
+// 兜底日志回灌登记（FallbackReplayer）：同一条日志至多回灌一次（tx_id = 0 的行回灌时发新号，不登记就会重复入库）。
+// 文本行按 (文件摘要, 行号) 认；容器里的 JSON 行按 (这条日志自己的摘要, 0) 认，同一行从不同的导出里再来一遍也认得。
 message AuditReplayLineRow {
   option (proto2mysql.table_name) = "audit_replay_line";
   option (proto2mysql.primary_key) = "file_sha256,line_no";
 
   string file_sha256 = 1 [(proto2mysql.max_length) = 64];
-  uint32 line_no = 2;                   // 从 1 起
+  uint32 line_no = 2;                   // 从 1 起；JSON 行为 0
   uint64 tx_id = 3;                     // 入库用的流水号（原号或新发的号）
   int64 at_ms = 4;
   string outcome = 5;                   // inserted（新入库）/ duplicate（库里已有这个号）

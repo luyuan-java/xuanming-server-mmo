@@ -60,7 +60,7 @@ class GlobalTeamLaunchDeadlineTest {
 
     private GlobalMatchService service() {
         return new GlobalMatchService(store, GlobalRegionPolicyTest.CONFIG,
-                new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null, null),
+                new MatchProperties(null, null, null, null, null, null, null, null, null, null, null, null),
                 null, null, null, null, null, null, null, null);
     }
 

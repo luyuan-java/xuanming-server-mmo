@@ -64,7 +64,7 @@ class FightingOutcomeWindowTest {
         assertThat(WINDOW).as("窗口 = Match 终局宽限 + 投递余量，两者同源常量").isEqualTo(MatchBudgets.TERMINAL_OUTCOME_GRACE_MS
                 + BattleFreeze.INBOX_DELIVERY_MARGIN_MS);
         assertThat(freeze.effectiveDeadlineMs()).isEqualTo(freeze.deadlineMs() + WINDOW);
-        assertThat(f.locks.lockTtlSec(PLAYER)).as("锁覆盖 期限 + 窗口 + 60 s").isEqualTo(BattleFixture.FIGHTING_LOCK_TTL_SEC);
+        assertThat(f.locks.lockTtlSec(PLAYER)).as("锁覆盖 期限 + 窗口 + 续冻上限 + 60 s").isEqualTo(BattleFixture.FIGHTING_LOCK_TTL_SEC);
         assertThat(f.locks.lock(PLAYER)).as("锁里的 d 仍是原始战斗期限")
                 .containsEntry(BattleRedis.FIELD_DEADLINE, Long.toUnsignedString(freeze.deadlineMs()));
 
@@ -138,8 +138,8 @@ class FightingOutcomeWindowTest {
         assertThat(rebuilt.phase()).isEqualTo(Phase.FIGHTING);
         assertThat(rebuilt.deadlineMs()).as("重建用锁里的原始期限").isEqualTo(deadline);
         assertThat(rebuilt.effectiveDeadlineMs()).isEqualTo(deadline + WINDOW);
-        assertThat(f.locks.lockTtlSec(PLAYER)).as("复核续出的 TTL = 有效期限剩余 + 60 s")
-                .isEqualTo((WINDOW - 90_000) / 1000 + BattleRedis.LOCK_EXTRA_TTL_SEC);
+        assertThat(f.locks.lockTtlSec(PLAYER)).as("复核续出的 TTL = 续冻上限剩余 + 60 s")
+                .isEqualTo((WINDOW + BattleFreeze.MAX_FIGHTING_EXTEND_MS - 90_000) / 1000 + BattleRedis.LOCK_EXTRA_TTL_SEC);
 
         f.reap();
         assertThat(back.battle().freeze()).as("还在窗口内：同一判据，不判废").isSameAs(rebuilt);

@@ -94,7 +94,7 @@ class WorldMapOverviewTest {
                 10, dir(10, channel(100001, 1, 50, SceneChannelState.SCENE_CHANNEL_STATE_SMOOTH))
         );
         long nowMs = (2 * 3600L + 600L) * 1000L; // roundIndex=2 -> candidates[2]=4 灵潮激活中
-        WorldMapOverview overview = WorldMapOverviewBuilder.build(1, WorldChannelProperties.WorldMapPlay.defaults(), dirs, nowMs);
+        WorldMapOverview overview = WorldMapOverviewBuilder.build(1, WorldChannelProperties.WorldMapPlay.defaults(), dirs, nowMs, 0);
         assertThat(overview.getZoneId()).isEqualTo(1);
         assertThat(overview.getTide().getActive()).isTrue();
         assertThat(overview.getTide().getSceneConfigId()).isEqualTo(4);

@@ -74,7 +74,7 @@ class ConsistencySqlPlansTest {
             assertThat(result.status()).isEqualTo(Status.BLOCK);
         }
     }
-    @Test void closedAndMaintenanceZonesAreKnownWhileRetiredReferenceIsInvalid()throws Exception{
+    @Test void closedMaintenanceAndMergedAwayZonesAreAllValidHomes()throws Exception{
         try(var db=memory()) {
             execute(db,"CREATE TABLE guild(guild_id BIGINT PRIMARY KEY,zone_id INT)",
                     "CREATE TABLE zone_config(zone_id INT PRIMARY KEY,manual_status INT)",
@@ -82,8 +82,8 @@ class ConsistencySqlPlansTest {
                     "INSERT INTO zone_config VALUES(1,3),(2,4)","INSERT INTO zone_merged_into VALUES(2,1)",
                     "INSERT INTO guild VALUES(0,1),(1,2),(2,0),(3,99)");
             var result=service(db).run(request("zone.guild")).results().getFirst();
-            assertThat(result.scannedCount()).isEqualTo(4);assertThat(result.confirmedBad()).isEqualTo(3);
-            assertThat(result.reasons()).contains("retired_zone_reference","zone_zero","zone_missing");
+            assertThat(result.scannedCount()).isEqualTo(4);assertThat(result.confirmedBad()).isEqualTo(2);
+            assertThat(result.reasons()).containsExactlyInAnyOrder("zone_zero","zone_missing");
         }
     }
     @Test void matchQueryKeepsMissingCompletionAndDoesNotFetchCreateBody(){

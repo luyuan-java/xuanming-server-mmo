@@ -198,10 +198,9 @@ class GuildCacheTest {
     }
 
     @Test
-    void 同一实体的数据键与代次键共用hash标签_好友代次键形状不变() {
+    void 同一实体的数据键与代次键共用hash标签() {
         assertThat(REDIS_KEYS.cacheGeneration(REDIS_KEYS.guildSnapshot(G))).isEqualTo("game:guild:{g:9223372036854775815}:snap:gen");
         assertThat(REDIS_KEYS.cacheGeneration(REDIS_KEYS.guildOfPlayer(5))).isEqualTo("game:guild:{p:5}:gid:gen");
-        assertThat(REDIS_KEYS.friendCacheGeneration(REDIS_KEYS.friendList(42))).isEqualTo("game:friend:{42}:list:gen");
         assertThat(REDIS_KEYS.guildApplyPush(G, 5)).isEqualTo("game:guild:{g:9223372036854775815}:apply-push:5");
     }
 

@@ -85,7 +85,7 @@ class ChannelSwitchWorldTest {
     }
 
     @Test
-    void 本节点显式选线先走manager_成功后才写冷却_写在途3014_完成后预检3023() {
+    void 本节点显式选线先走manager_成功后才写冷却_写在途3014_完成后预检冷却3030() {
         Scene second = f.world.createScene(1);
         f.enterScene(11, 1001, second.sceneId(), 1, 1);
         assertThat(f.sink.messageIdsTo(LINK, 11)).containsExactly(63);
@@ -106,11 +106,23 @@ class ChannelSwitchWorldTest {
         write.done().run();
         assertThat(player.switchPhase()).isEqualTo(SwitchPhase.NONE);
         f.sink.clear(); f.enterScene(11, 1001, f.scene1.sceneId(), 1, 3);
-        f.targets.take().complete(new Selection.Refused(1008));
+        f.targets.take().complete(new Selection.Refused(3030));
         assertThat(f.enterSceneReplies(11)).containsExactly(0);
-        assertThat(f.pushedTips(11)).containsExactly(3023);
+        assertThat(f.pushedTips(11)).containsExactly(3030);
         assertThat(f.sink.messageIdsTo(LINK, 11)).doesNotContain(79);
         assertThat(channels.writes).isEmpty();
+    }
+
+    /** 主仓 SceneChangeRejectionTip：线不可用 / 满 / 冷却各有自己的码，其余拒绝（没有场景、参数错、将来的新码）统一 3023。 */
+    @Test
+    void 选线被拒的原因原样推给玩家_其余拒绝统一3023() {
+        for (int[] refusedAndPushed : new int[][] {{3029, 3029}, {3006, 3006}, {3030, 3030}, {3000, 3023}, {3005, 3023}, {1008, 3023}}) {
+            f.sink.clear();
+            f.enterScene(11, 1001, f.scene2.sceneId(), 1, refusedAndPushed[0]);
+            f.targets.take().complete(new Selection.Refused(refusedAndPushed[0]));
+            assertThat(f.pushedTips(11)).as("scene-manager 回 %s", refusedAndPushed[0]).containsExactly(refusedAndPushed[1]);
+            assertThat(player.scene()).isSameAs(f.scene1);
+        }
     }
 
     @Test
@@ -173,9 +185,9 @@ class ChannelSwitchWorldTest {
         f.enterScene(21, 1001, f.scene1.sceneId(), 1, 3);
         var select = f.targets.take();
         assertThat(select.clientChannelPick()).isTrue();
-        select.complete(new Selection.Refused(1008));
+        select.complete(new Selection.Refused(3030));
         assertThat(f.enterSceneReplies(21)).containsExactly(0);
-        assertThat(f.pushedTips(21)).containsExactly(3023);
+        assertThat(f.pushedTips(21)).containsExactly(3030);
         assertThat(f.sink.messageIdsTo(LINK, 21)).doesNotContain(79);
         assertThat(channels.writes).isEmpty();
     }

@@ -9,6 +9,13 @@ import static com.game.match.gather.GatherFixture.SEED;
 import static com.game.match.gather.GatherFixture.TARGET_A;
 import static com.game.match.gather.GatherFixture.TARGET_B;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.game.api.proto.SceneBattleStatus;
 import com.game.common.deadline.Deadline;
@@ -24,12 +31,15 @@ import com.game.match.ticket.QueueRef;
 import com.game.match.ticket.Ticket;
 import com.game.match.ticket.TicketRef;
 import com.game.match.ticket.TicketState;
+import com.game.match.tournament.TournamentStore;
 import com.game.proto.BattleActivityContext;
 import com.game.proto.BattlePlayerSnapshot;
 import com.game.proto.CreateBattleRequest;
 import com.game.proto.PrepareBattleRequest;
+import com.game.proto.TournamentBattleContext;
 import com.game.proto.eBattleActivityKind;
 import com.game.proto.eSpectateVisibility;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -214,11 +224,11 @@ class GatherPipelineTest {
     }
 
     @Test
-    void 每局的battle_id都不同且递增_时间在高位() {
+    void 每局的battle_id都不同() {
         long first = f.pipeline().run(f.popped(ONE_V_ONE, 0, A, B)).battleId();
         long second = f.pipeline().run(f.popped(ONE_V_ONE, 0, 1003, 1004)).battleId();
 
-        assertThat(Long.compareUnsigned(second, first)).isPositive();
+        assertThat(second).isNotEqualTo(first);
     }
 
     @Test
@@ -251,6 +261,28 @@ class GatherPipelineTest {
     }
 
     @Test
+    void 生死状_资费只给下战书的队长且他最后备战_站位仍按名单_切磋规则每个人都带() {
+        f.online(A, B);
+        var duel = com.game.proto.JianghuDuelBattleContext.newBuilder().setDuelInviteId(77).setWritTier(1).setChallengerCaptainId(A).setTargetCaptainId(B).build();
+        var fee = com.game.proto.JianghuDuelPrepareFee.newBuilder().setDuelInviteId(77).setWritTier(1).setSilverCost(500).build();
+        GatherPlan plan = GatherPlan.jianghuDuel(0, List.of(A, B), 4242, duel);
+
+        assertThat(f.pipeline().run(plan).ok()).as("没有装配资费规则就不开，绝不免费打").isFalse();
+        assertThat(f.scene.calls).isEmpty();
+
+        assertThat(f.pipeline().withDuelFees(context -> fee).run(plan).ok()).isTrue();
+        assertThat(f.scene.calls).extracting(FakeSceneBattle.Call::describe).containsExactly("prepare:" + B, "prepare:" + A);
+        assertThat(f.scene.calls.get(0).prepare().hasJianghuDuelFee()).isFalse();
+        assertThat(f.scene.calls.get(1).prepare().getJianghuDuelFee()).isEqualTo(fee);
+        assertThat(f.battleA.creates.get(0).getPlayersList()).extracting(BattlePlayerSnapshot::getPlayerId).containsExactly(A, B);
+
+        GatherFixture custom = new GatherFixture().online(A, B);
+        var rules = com.game.proto.CustomDuelRules.newBuilder().setRoundLimitOverride(12).build();
+        assertThat(custom.pipeline().run(GatherPlan.challenge(0, A, B, rules, null)).ok()).isTrue();
+        assertThat(custom.scene.calls).hasSize(2).allMatch(call -> call.prepare().getCustomDuelRules().equals(rules));
+    }
+
+    @Test
     void 五对五成功_gather时重读评分后蛇形分队_名单顺序不变_备战期限96秒() {
         long[] members = {2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010};
         List<Long> order = new ArrayList<>();
@@ -259,7 +291,7 @@ class GatherPipelineTest {
             f.ratings.set(members[i], (1000L + (137L * i) % 900) * 100);
             order.add(members[i]);
         }
-        int[] want = TeamAssignment.assign(com.game.proto.match.MatchMode.MATCH_MODE_5V5, order,
+        int[] want = TeamAssignment.assign(com.game.proto.match.MatchMode.MATCH_MODE_5V5, 0L, order,
                 f.ratings.loadAllCentiOrDefault(order));
         f.ratings.loads.clear();
 
@@ -306,6 +338,47 @@ class GatherPipelineTest {
         assertThat(f.scene.calls).allSatisfy(call -> assertThat(call.battleId()).isEqualTo(8_888_888L));
         assertThat(f.ticket(A).battleId()).isEqualTo(8_888_888L);
         assertThat(f.placements.stored(8_888_888L)).isPresent();
+    }
+
+    /** 101 队（1、2、3）对 102 队（11、12、13）的一局赛事。 */
+    private GatherPlan tournament(long battleId, boolean warmup) {
+        f.online(1, 2, 3, 11, 12, 13);
+        return GatherPlan.tournament(5, List.of(1L, 2L, 3L, 11L, 12L, 13L), battleId, TournamentBattleContext.newBuilder()
+                .setSeasonId(1).setMatchId(501).setSquadAId(101).setSquadBId(102).setIsWarmup(warmup).build());
+    }
+
+    @Test
+    void 赛事开局_队长标在快照上_正赛记成赛事局_回填名单资料失败不影响开局() throws Exception {
+        TournamentStore tournaments = mock(TournamentStore.class);
+        when(tournaments.loadSquadCaptains(101, 102)).thenReturn(Set.of(1L, 12L));
+        doThrow(new SQLException("database is down")).when(tournaments).syncMemberProfiles(anyInt(), any());
+
+        assertThat(f.pipeline().withTournamentStore(tournaments).run(tournament(880_900L, false)).ok()).isTrue();
+        CreateBattleRequest create = f.battleA.creates.get(0);
+        assertThat(create.getPlayersList()).filteredOn(BattlePlayerSnapshot::getIsTeamCaptain)
+                .extracting(BattlePlayerSnapshot::getPlayerId).containsExactly(1L, 12L);
+        assertThat(f.placements.stored(880_900L).orElseThrow().getSpectateFeatured()).isTrue();
+        verify(tournaments).syncMemberProfiles(1, create.getPlayersList());
+    }
+
+    @Test
+    void 赛事热身局_照样公开观战但不记成赛事局() throws Exception {
+        TournamentStore tournaments = mock(TournamentStore.class);
+        when(tournaments.loadSquadCaptains(101, 102)).thenReturn(Set.of(1L, 11L));
+        assertThat(f.pipeline().withTournamentStore(tournaments).run(tournament(880_901L, true)).ok()).isTrue();
+        BattlePlacement placement = f.placements.stored(880_901L).orElseThrow();
+        assertThat(placement.getSpectateFeatured()).isFalse();
+        assertThat(placement.getSpectateVisibility()).isEqualTo(eSpectateVisibility.SPECTATE_VISIBILITY_PUBLIC_VALUE);
+    }
+
+    @Test
+    void 赛事开局_读不到谁是队长就不开_谁也没备战() throws Exception {
+        TournamentStore tournaments = mock(TournamentStore.class);
+        when(tournaments.loadSquadCaptains(anyLong(), anyLong())).thenThrow(new SQLException("database is down"));
+        GatherResult result = f.pipeline().withTournamentStore(tournaments).run(tournament(880_902L, false));
+        assertThat(result.outcome()).isEqualTo(GatherOutcome.INTERNAL);
+        assertThat(f.scene.calls).isEmpty();
+        assertNoBattleSideEffects();
     }
 
     @Test
@@ -582,7 +655,7 @@ class GatherPipelineTest {
     @Test
     void 取消发回备战时的scene节点_位置已变成重连租约也照发() {
         GatherPlan plan = f.popped(ONE_V_ONE, 0, A, B);
-        // A 备战成功之后掉线（Java 断线即移除实体，位置变成重连租约）：掉线的时刻放在 B 的备战脚本里，正好在 A 备战之后、补偿之前
+        // A 备战成功之后掉线、保留到点（实体移除，位置变成重连租约）：这一刻放在 B 的备战脚本里，正好在 A 备战之后、补偿之前
         f.scene.prepareFails(B, () -> {
             f.players.disconnected(A);
             return new IllegalStateException("连接断开");

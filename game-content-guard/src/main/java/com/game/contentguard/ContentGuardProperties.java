@@ -12,15 +12,11 @@ import org.springframework.validation.annotation.Validated;
 public record ContentGuardProperties(
         boolean requireLexicon,
         @Min(64) @Max(65_536) int maxTextBytes,
-        String lexiconFile,
         @Valid PlatformProperties platform) {
 
     public ContentGuardProperties {
         if (maxTextBytes == 0) {
             maxTextBytes = 4096;
-        }
-        if (lexiconFile == null) {
-            lexiconFile = "";
         }
         if (platform == null) {
             platform = new PlatformProperties(1500, 250, 2500, 150, "", "", "", "", "", "");

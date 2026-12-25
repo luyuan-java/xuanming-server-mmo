@@ -3,7 +3,6 @@ package com.game.common.combatai;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * 轻量可训练副本怪物效用打分器（纯 JDK 21，与 C++ {@code combat_ai::LinearUtilityModel} / Go {@code combatai} 逐位对齐）。
@@ -19,13 +18,8 @@ public final class MonsterUtilityAi {
     private MonsterUtilityAi() {
     }
 
-    @FunctionalInterface
-    public interface Scorer {
-        long score(int[] features);
-    }
-
     /** 线上线性打分模型。 */
-    public static final class LinearModel implements Scorer {
+    public static final class LinearModel {
         private final int[] weights;
         private final int bias;
 
@@ -42,7 +36,6 @@ public final class MonsterUtilityAi {
             return bias;
         }
 
-        @Override
         public long score(int[] features) {
             long sum = (long) bias * UTILITY_SCALE;
             int n = Math.min(weights.length, features.length);
@@ -51,100 +44,6 @@ public final class MonsterUtilityAi {
             }
             return sum;
         }
-    }
-
-    /** 进阶 2 层量化 MLP 模型（全 int64 + ReLU）。 */
-    public static final class QuantizedMlpModel implements Scorer {
-        private final int[][] w1;
-        private final int[] b1;
-        private final int[] w2;
-        private final int b2;
-
-        public QuantizedMlpModel(int[][] w1, int[] b1, int[] w2, int b2) {
-            Objects.requireNonNull(w1, "w1");
-            this.w1 = new int[w1.length][];
-            for (int i = 0; i < w1.length; i++) {
-                this.w1[i] = w1[i].clone();
-            }
-            this.b1 = Objects.requireNonNull(b1, "b1").clone();
-            this.w2 = Objects.requireNonNull(w2, "w2").clone();
-            this.b2 = b2;
-        }
-
-        @Override
-        public long score(int[] features) {
-            long out = (long) b2 * UTILITY_SCALE;
-            int hiddenCount = Math.min(w1.length, Math.min(b1.length, w2.length));
-            for (int h = 0; h < hiddenCount; h++) {
-                long hidden = (long) b1[h] * UTILITY_SCALE;
-                int[] row = w1[h];
-                int n = Math.min(row.length, features.length);
-                for (int i = 0; i < n; i++) {
-                    hidden += (long) row[i] * (long) features[i];
-                }
-                if (hidden > 0L) {
-                    long activated = hidden / UTILITY_SCALE;
-                    out += (long) w2[h] * activated;
-                }
-            }
-            return out;
-        }
-    }
-
-    /** 单个合法候选行动（actionId / formationSlot 按 uint32、targetId 按 uint64 无符号比较）。 */
-    public record ActionCandidate(int actionId, long targetId, int formationSlot, int[] features) {
-        public ActionCandidate {
-            features = Objects.requireNonNull(features, "features").clone();
-        }
-
-        @Override
-        public int[] features() {
-            return features.clone();
-        }
-
-        int[] rawFeatures() {
-            return features;
-        }
-    }
-
-    public record Selection(int index, long score) {
-    }
-
-    /**
-     * 确定性挑选最高分候选：分数降序 → 阵位升序（uint32）→ targetId 升序（uint64）→ actionId 升序（uint32），
-     * 不消耗任何随机数。
-     */
-    public static Optional<Selection> selectBestCandidate(List<ActionCandidate> candidates, Scorer model) {
-        if (candidates == null || candidates.isEmpty() || model == null) {
-            return Optional.empty();
-        }
-        int bestIdx = 0;
-        long bestScore = model.score(candidates.get(0).rawFeatures());
-
-        for (int i = 1; i < candidates.size(); i++) {
-            ActionCandidate cur = candidates.get(i);
-            long score = model.score(cur.rawFeatures());
-            ActionCandidate best = candidates.get(bestIdx);
-            boolean better = score > bestScore;
-            if (!better && score == bestScore) {
-                int slotCmp = Integer.compareUnsigned(cur.formationSlot(), best.formationSlot());
-                if (slotCmp < 0) {
-                    better = true;
-                } else if (slotCmp == 0) {
-                    int targetCmp = Long.compareUnsigned(cur.targetId(), best.targetId());
-                    if (targetCmp < 0) {
-                        better = true;
-                    } else if (targetCmp == 0 && Integer.compareUnsigned(cur.actionId(), best.actionId()) < 0) {
-                        better = true;
-                    }
-                }
-            }
-            if (better) {
-                bestIdx = i;
-                bestScore = score;
-            }
-        }
-        return Optional.of(new Selection(bestIdx, bestScore));
     }
 
     /** 一条成对偏好样本：chosen 比 rejected 更优。 */

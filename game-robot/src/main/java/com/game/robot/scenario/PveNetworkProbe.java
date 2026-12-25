@@ -22,10 +22,21 @@ final class PveNetworkProbe {
             NetworkProbeComplete.getDescriptor().getFullName(), NetworkProbeComplete.getDefaultInstance());
     private PveNetworkProbe() {}
 
+    /** 必须有探测原件的场景用：服务端不要求探测也算失败。 */
     static String prepare(MatchSupport.Caller bot, MessageIdRegistry registry, Duration timeout) throws RobotException {
+        String planId = probe(bot, registry, timeout);
+        if (planId == null)
+            throw new RobotException("全球网络探测未开放，不能退回无原件排队");
+        return planId;
+    }
+
+    /** 探测一轮并提交，返回计划号；服务端不要求探测（match 是单机模式）时返回 null。 */
+    static String probe(MatchSupport.Caller bot, MessageIdRegistry registry, Duration timeout) throws RobotException {
         var plan = bot.call(registry.requireId("MatchService", "GetNetworkProbePlan"), GetNetworkProbePlanRequest.getDefaultInstance(),
                 GetNetworkProbePlanResponse.parser());
-        if (plan.getErrorMessage().getId() != 0 || !plan.getRequired() || plan.getPlanId().isEmpty()
+        if (plan.getErrorMessage().getId() == 0 && !plan.getRequired())
+            return null;
+        if (plan.getErrorMessage().getId() != 0 || plan.getPlanId().isEmpty()
                 || plan.getTargetsCount() == 0 || plan.getTargetsCount() > 16)
             throw new RobotException("全球网络探测未开放或没有有效目标，不能退回无原件排队：tip=" + plan.getErrorMessage().getId());
         var commit = CommitNetworkProbeRequest.newBuilder().setPlanId(plan.getPlanId());

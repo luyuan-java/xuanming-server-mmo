@@ -44,7 +44,7 @@ import java.util.Optional;
  *   <li><b>跨节点换图</b>：A 发 63 {scene_id = S_B}：应答 {0}（先于 79）→ 79（S_B）、自己的 21（新实体号、同图保留坐标）、含 B 的 47；
  *       B 收到 A 的 21；C 收到 A 旧实体的 51；A 全程没收到 23。</li>
  *   <li><b>在目标节点上玩</b>：A 走两步，B 收到 A 的 66；A 发 77 有应答（源节点已移除实例，能应答的只有目标节点）。</li>
- *   <li><b>断开重连</b>：A 断开（B 收到 A 的 51）后立即重连，回到 S_B 原实例、断开前走到的点。</li>
+ *   <li><b>断开重连</b>：A 断开后立即重连，回到 S_B 原实例、断开前走到的点，实体号不变；B 没收到 A 的 51 和 21。</li>
  *   <li><b>换回</b>：A 发 63 回 S_A，同第 2 步（C 收到 A 的 21、B 收到 A 的 51）。</li>
  *   <li><b>目标不存在</b>：A 发 63 {scene_id = 不存在}：应答 {0} 后收到 23 {3023}；A 留在原地，没有 79，77 照常应答。</li>
  *   <li><b>连发</b>：先空出 gate 对 63 的限频窗口（缺省每秒 3 条），A 连发两条 63 {S_B}：第一条 {0}、第二条 3014（换场景在途），
@@ -64,7 +64,7 @@ public final class CrossNodeScenario {
     private static final String REF_SUCCESS = "scene-handoff-spec §3.2 成功行、§5.6；PARITY「跨节点换图与归属交接」行";
     private static final String REF_POSITION = "scene-handoff-spec §3.4、D10（交出进场同图保留坐标）";
     private static final String REF_TARGET = "scene-handoff-spec §5.7（改绑后上行转发到目标节点）、§5.8";
-    private static final String REF_RECONNECT = "scene-handoff-spec §10.7 M3、§5.10；PARITY「短线重连与落点」行";
+    private static final String REF_RECONNECT = "scene-handoff-spec §10.7 M3、§5.10；architecture §7 第 2 步；PARITY「短线重连与落点」行";
     private static final String REF_MISSING = "scene-handoff-spec §5.5（选目标拒绝推 23 {3023}）、§0.6";
     private static final String REF_IN_FLIGHT = "scene-handoff-spec §5.9、§5.11（两次 63 连发）；scene 契约 §4.3";
     private static final String REF_TAKEOVER = "scene-handoff-spec §10.8 第 8 步、§5.11；PARITY「短线重连与落点」行";
@@ -354,21 +354,20 @@ public final class CrossNodeScenario {
 
     // ------------------------------------------------------------------ 4. 断开重连
 
-    /** A 断开（B 收到 A 的 51：目标节点持有并移除了 A）→ 立即重连 → 回到 S_B 原实例、原位置。 */
+    /** A 断开后立即重连 → 回到 S_B 原实例、原位置、原来的实体号；旁边的 B 看不出他断过线。 */
     private Bot reconnect(Bot a, Bot b) throws RobotException {
         int markB = b.connection().inbox().size();
-        long oldEntity = a.entity();
         a.connection().close();
-        Optional<Received> destroyed = b.connection().await(markB, r -> destroys(ids, r, oldEntity), requestTimeout);
-        report.check(destroyed.isPresent(), "断开重连：A 断开后 B 收到 A 的 51（目标节点持有并移除了 A）",
-                destroyed.isPresent() ? "entity=" + oldEntity
-                        : requestTimeout.toMillis() + " ms 内没收到 entity=" + oldEntity + " 的 51", REF_RECONNECT);
-
         Bot back = login(a.account(), "A");
         report.check(sameScene(back.scene(), a.scene()), "断开重连：回到 S_B 原实例",
                 "79 " + describe(back.scene()) + "，期望 " + describe(a.scene()), REF_RECONNECT);
         report.check(back.at().approx(a.at(), LOCATION_EPS), "断开重连：回到断开前走到的点",
                 "自己的 21 位置 " + back.at() + "，期望 " + a.at(), REF_RECONNECT);
+        sleep(QUIET_WINDOW);
+        boolean flickered = b.connection().inbox().snapshot(markB).stream()
+                .anyMatch(r -> destroys(ids, r, a.entity()) || findActor(ids, r, a.playerId()) != null);
+        report.check(back.entity() == a.entity() && !flickered, "断开重连：实体号不变，B 没收到 A 的 51 和 21",
+                "实体号 " + a.entity() + " → " + back.entity() + "，B " + (flickered ? "收到了" : "没收到"), REF_RECONNECT);
         return back;
     }
 

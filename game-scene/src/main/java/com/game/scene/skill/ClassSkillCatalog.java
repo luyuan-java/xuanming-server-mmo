@@ -13,9 +13,18 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-/** 不可变技能配置视图；持久值与当前版本的生效投影分开。 */
+/**
+ * 不可变技能配置视图；持久值与当前版本的生效投影分开。
+ *
+ * <p>旧占位技能（{@code class_id = 0} 且 {@code battle_model = 0}，1～14 号）对角色一律不生效，不论什么职业、存档里写着几重
+ * （C++ {@code docs/design/class-skills.md} §3.3）；存着的条目原样携带。宝宝仍认自己种类带的旧占位技能，见 {@link #petSkills}。
+ */
 public final class ClassSkillCatalog {
+    private static final Logger log = LoggerFactory.getLogger(ClassSkillCatalog.class);
+
     private final Map<Integer, SkillTable> skills;
     private final Map<Integer, BuffTable> buffs;
     private final Map<Integer, PetTable> species;
@@ -42,10 +51,11 @@ public final class ClassSkillCatalog {
         return new ClassSkillCatalog(tables.skill().all(), tables.buff().all(), tables.pet().all());
     }
 
-    /** 只提供旧通用技能的表适配；正式装配一律从完整 ConfigTables 创建。 */
+    /** 没有完整配表时的替身：每个号造一条任何职业都能学、上限一重的主动技能。正式装配一律从完整 ConfigTables 创建。 */
     public static ClassSkillCatalog generic(Collection<Integer> ids) {
         return new ClassSkillCatalog(ids.stream().filter(id -> id != 0)
-                .map(id -> SkillTable.newBuilder().setId(id).build()).toList(), List.of());
+                .map(id -> SkillTable.newBuilder().setId(id).setBattleModel(1).setCasterMask(1).setAbilityKind(1)
+                        .setMaxRank(1).build()).toList(), List.of());
     }
 
     public SkillTable row(int id) { return id == 0 ? null : skills.get(id); }
@@ -59,7 +69,6 @@ public final class ClassSkillCatalog {
                 .sorted((a,b) -> Integer.compareUnsigned(a.getId(), b.getId())).toList();
     }
     public List<SkillTable> petRows() { return petRows; }
-    public static boolean ranked(SkillTable row) { return row.getBattleModel() == 1 || row.getClassId() != 0; }
     public static boolean passive(SkillTable row) {
         return row.getBattleModel() == 1 ? row.getAbilityKind() != 1 : !row.getPassiveStat().isEmpty();
     }
@@ -105,10 +114,7 @@ public final class ClassSkillCatalog {
     }
 
     public boolean usable(int classId, int level, PlayerSkills owned, int id) {
-        SkillTable row = row(id);
-        if (row == null || row.getSeasonId() != 0 || !owned.contains(id)) return false;
-        if (row.getBattleModel() != 0 || ranked(row)) return effectiveRank(classId, level, owned, id) != 0;
-        return skills.values().stream().noneMatch(skill -> classId != 0 && skill.getClassId() == classId);
+        return effectiveRank(classId, level, owned, id) != 0;
     }
 
     public List<Integer> usableIds(int classId, int level, PlayerSkills owned) {
@@ -116,17 +122,25 @@ public final class ClassSkillCatalog {
                 .filter(id -> usable(classId, level, owned, id)).toList();
     }
 
+    /** 补初始技能，一律一重，已学的不碰。种子配成别的职业、旧占位技能或解锁等级配高了都是表错：不发，只记一条。 */
     public void grantSeeds(int classId, int level, PlayerSkills owned, List<Integer> seeds) {
         for (int id : seeds) {
+            if (id == 0 || owned.rank(id) != 0) continue;
             SkillTable row = row(id);
-            if (row == null || row.getSeasonId() != 0) continue;
-            if (row.getBattleModel() == 0 && !ranked(row)) {
-                if (!owned.contains(id)) owned.setRank(id, 0);
-            } else if (characterCanLearn(row, classId) && owned.rank(id) == 0
-                    && ClassSkillRules.effectiveRank(1, PlayerLevels.effective(level),
-                            row.getUnlockLevel(), row.getMaxRank()) != 0) {
-                owned.setRank(id, 1);
+            if (row == null) {
+                log.warn("Class seed skill missing from Skill table: class_id={} skill_table_id={}",
+                        Integer.toUnsignedString(classId), Integer.toUnsignedString(id));
+                continue;
             }
+            if (row.getSeasonId() != 0 || !characterCanLearn(row, classId)
+                    || ClassSkillRules.effectiveRank(1, PlayerLevels.effective(level),
+                            row.getUnlockLevel(), row.getMaxRank()) == 0) {
+                log.warn("Class seed skill cannot be learned: class_id={} skill_table_id={} skill_class={} unlock_level={} level={}",
+                        Integer.toUnsignedString(classId), Integer.toUnsignedString(id),
+                        Integer.toUnsignedString(row.getClassId()), Integer.toUnsignedString(row.getUnlockLevel()), level);
+                continue;
+            }
+            owned.setRank(id, 1);
         }
     }
 
@@ -138,10 +152,6 @@ public final class ClassSkillCatalog {
             if (buff.getDuration() > 0) return BattleRules.roundsFromSeconds(buff.getDuration());
         }
         return 0;
-    }
-
-    public double passive(int classId, int level, PlayerSkills owned, ClassSkillRules.PassiveStat stat) {
-        return passive(classId, level, owned, stat, 0);
     }
 
     public double passive(int classId, int level, PlayerSkills owned, ClassSkillRules.PassiveStat stat, int activeSeasonId) {

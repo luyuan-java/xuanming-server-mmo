@@ -22,7 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * GM 处置入箱（mmorpg {@code logic/gm_sanction_logic.go}，设计 §6.1）。v1 唯一的生产方。鉴权由运维接口的过滤器完成。顺序：
+ * GM 处置入箱（mmorpg {@code logic/gm_sanction_logic.go}，设计 §6.1）。鉴权由运维接口的过滤器完成，双人复核批准记录由运维接口核过。顺序：
  * <ol>
  *   <li>字段校验：player_id / request_id / issued_at_ms 非 0，action 必选，operator（≤ 64B）与 reason（≤ 256B）必填；</li>
  *   <li>从 oneof 得到 msg_type 与载荷；attach_debt 先用服务端认定的 operator <b>覆盖</b> gm_operator，再对最终载荷做大小与解码校验
@@ -71,6 +71,14 @@ public final class GmSanctions {
                 // 副本：gm_operator 用服务端认定的 operator 覆盖，不改调用方的请求对象
                 payload = GmCurrencyDebtPayload.newBuilder(in.getAttachDebt()).setGmOperator(in.getOperator()).build();
             }
+            case BLOCK_ITEM_GAIN -> {
+                type = PlayerInboxMessageType.PLAYER_INBOX_MSG_GM_BLOCK_ITEM_GAIN;
+                payload = in.getBlockItemGain();
+            }
+            case UNBLOCK_ITEM_GAIN -> {
+                type = PlayerInboxMessageType.PLAYER_INBOX_MSG_GM_UNBLOCK_ITEM_GAIN;
+                payload = in.getUnblockItemGain();
+            }
             default -> {
                 return reject(InboxTips.INVALID_PARAMETER);
             }
@@ -86,14 +94,15 @@ public final class GmSanctions {
             // 条目的 note 存处置理由：ListItems / LookupByRequest 不必再翻审计表就能看到「为什么」
             result = store.enqueue(budget, new InboxStore.EnqueueParams(in.getPlayerId(), type, PlayerInboxProducerKind.PLAYER_INBOX_PRODUCER_GM,
                     in.getRequestId(), in.getIssuedAtMs(), bytes, in.getOperator(), in.getReason(),
-                    new InboxStore.Audit(PlayerInboxAuditAction.PLAYER_INBOX_AUDIT_SANCTION, in.getOperator(), peer, in.getReason(), null)));
+                    new InboxStore.Audit(PlayerInboxAuditAction.PLAYER_INBOX_AUDIT_SANCTION, in.getOperator(), peer, in.getReason(), null,
+                            in.getApproval())));
         } catch (SQLException | RuntimeException e) {
-            log.error("[PlayerInbox] GmSanctionPlayer 失败 player={} request_id={} type={} operator={} peer={}", Long.toUnsignedString(in.getPlayerId()),
+            log.error("[PlayerInbox] GmSanctionPlayer failed player={} request_id={} type={} operator={} peer={}", Long.toUnsignedString(in.getPlayerId()),
                     Long.toUnsignedString(in.getRequestId()), InboxLabels.type(type), in.getOperator(), peer, e);
             return reject(InboxTips.STORE_UNAVAILABLE);
         }
         if (result.tip() != 0) {
-            log.info("[PlayerInbox] GmSanctionPlayer 拒绝 tip={} player={} request_id={} type={} operator={} peer={}", result.tip(),
+            log.info("[PlayerInbox] GmSanctionPlayer refused tip={} player={} request_id={} type={} operator={} peer={}", result.tip(),
                     Long.toUnsignedString(in.getPlayerId()), Long.toUnsignedString(in.getRequestId()), InboxLabels.type(type), in.getOperator(), peer);
             return reject(result.tip());
         }

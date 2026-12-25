@@ -1,5 +1,6 @@
 package com.game.payment.mall;
 
+import com.game.common.deadline.Deadline;
 import java.util.List;
 
 /**
@@ -69,7 +70,8 @@ public interface MallClient {
         return "CANCELLED_LATE".equals(reason) || "DELIVERY_REJECTED".equals(reason);
     }
 
-    OrderView orderView(String orderId) throws MallClientException;
+    /** @param deadline 客户端请求路径上调用，时限由调用方给；其余方法只在后台调用，用配置的单次时限 */
+    OrderView orderView(String orderId, Deadline deadline) throws MallClientException;
 
     PaymentOutcome recordPayment(PaymentReport payment) throws MallClientException;
 

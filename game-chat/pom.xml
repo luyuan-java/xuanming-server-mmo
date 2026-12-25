@@ -62,6 +62,21 @@
             <groupId>com.game</groupId>
             <artifactId>game-discovery</artifactId>
         </dependency>
+        <dependency>
+            <groupId>com.game</groupId>
+            <artifactId>game-pbmysql</artifactId>
+        </dependency>
+        <!-- 只用存档的 proto（PlayerState）：发言时读佩戴中的聊天气泡与分享卡底纹。不要它的 MyBatis 与自动装配，见 ChatApplication -->
+        <dependency>
+            <groupId>com.game</groupId>
+            <artifactId>game-player-store</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.mybatis.spring.boot</groupId>
+                    <artifactId>mybatis-spring-boot-starter</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
         <!-- 可观测性（architecture.md §11）：业务入口是 Dubbo；这里的 Tomcat 只挂 actuator 管理端点（health / prometheus） -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

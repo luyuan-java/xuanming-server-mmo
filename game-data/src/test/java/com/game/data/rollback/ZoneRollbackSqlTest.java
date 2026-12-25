@@ -13,6 +13,7 @@ import com.game.player.store.state.PlayerState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
@@ -35,7 +36,7 @@ class ZoneRollbackSqlTest {
 
     private static RollbackRequest.Body zones(List<Long> zones, boolean all, long target) {
         return new RollbackRequest.Body("zones", null, zones, all, null, target, null, null, false, false, "合服前回滚",
-                false);
+                false, null);
     }
 
     private PlayerState persisted(long player) throws Exception {
@@ -53,6 +54,26 @@ class ZoneRollbackSqlTest {
                     assertThat(e.code()).isEqualTo("zone_open");
                 });
         assertThat(h.db.count("ops_job")).isZero();
+    }
+
+    @Test
+    void 合走的区停着不算停_最终区还开着就409_最终区也停了才受理() throws Exception {
+        h = new RollbackHarness(Map.of());
+        h.zone(1, ZoneManualStatus.MAINTENANCE.code());
+        h.zone(2, ZoneManualStatus.OPEN.code());
+        h.zone(4, ZoneManualStatus.CLOSED.code());
+        h.db.jdbc().update("INSERT INTO zone_merged_into (zone_id, target_zone, run_id, revision) VALUES (1, 2, 'run', 1), (3, 4, 'run', 2)");
+        long target = System.currentTimeMillis() - 1000;
+        assertThatThrownBy(() -> h.submit(zones(List.of(1L), false, target), "k1"))
+                .isInstanceOfSatisfying(OpsException.class, e -> {
+                    assertThat(e.code()).isEqualTo("zone_open");
+                    assertThat(e.details()).containsEntry("openZones", Set.of(2L));
+                });
+        assertThat(h.db.count("ops_job")).isZero();
+
+        // 区 3 已从目录里删掉，它的人都在区 4
+        assertThat(h.await(h.submit(zones(List.of(3L), false, target), "k2")).getStatus())
+                .isEqualTo(OpsJobStatus.OPS_JOB_SUCCEEDED);
     }
 
     @Test
@@ -154,7 +175,7 @@ class ZoneRollbackSqlTest {
         h.player(11, 1, null, 0, 0, false);
         h.player(12, 1, null, 0, 0, false);
         RollbackRequest.Body dry = new RollbackRequest.Body("zones", null, null, true, null, now - 1000, null, null, false,
-                false, "预演", true);
+                false, "预演", true, null);
         assertThatThrownBy(() -> h.rollbacks.handle(dry, "ops", null))
                 .isInstanceOfSatisfying(OpsException.class, e -> {
                     assertThat(e.status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
@@ -216,7 +237,7 @@ class ZoneRollbackSqlTest {
 
     private static RollbackRequest.Body zonesAccepting(long target) {
         return new RollbackRequest.Body("zones", null, List.of(1L), false, null, target, null, null, true, false,
-                "合服前回滚（已核对帮会侧）", false);
+                "合服前回滚（已核对帮会侧）", false, null);
     }
 
     /** 这些玩家都被夺到过（epoch 2 → 3）并已释放，什么也没被写。 */

@@ -131,10 +131,9 @@ class RedisKeysMatchTest {
     }
 
     @Test
-    void match键不与战斗锁或组队键同槽_跨tag的键不得进同一段脚本() {
-        // 战斗锁按玩家分 tag（6.3 拥有）、组队是 {team}：它们与 match 键不同槽，所以 match 的脚本里不读锁（锁检查在 Java 侧、靠复查兜底）。
+    void match键不与战斗锁同槽_跨tag的键不得进同一段脚本() {
+        // 战斗锁按玩家分 tag（6.3 拥有）：与 match 键不同槽，所以 match 的脚本里不读锁（锁检查在 Java 侧、靠复查兜底）。
         assertThat(slotOf(REDIS_KEYS.battleLock(1))).isNotEqualTo(slotOf(REDIS_KEYS.matchTicket(1)));
-        assertThat(slotOf(REDIS_KEYS.teamPlayer(1))).isNotEqualTo(slotOf(REDIS_KEYS.matchTicket(1)));
     }
 
     /**
@@ -155,6 +154,18 @@ class RedisKeysMatchTest {
         assertThat(slotOf(REDIS_KEYS.matchWatching(player))).as("战斗锁不在 match 的槽里").isNotEqualTo(slotOf(REDIS_KEYS.battleLock(player)));
         assertThat(REDIS_KEYS.matchWatching(player)).isNotEqualTo(REDIS_KEYS.matchTicket(player));
         assertThat(REDIS_KEYS.matchWatchable()).as("索引是一把固定的键，不带任何 id").isEqualTo("game:{match}:watchable");
+    }
+
+    /** gate 排空标记、场景疏散标记的脚本一次要碰同区别的节点的标记、节点号租约与退役原件（{@code GateDrainMarks}、{@code SceneEvacuationMarks}）。 */
+    @Test
+    void 同一个zone的排空_疏散标记和节点号租约_退役原件同槽_别的zone不同槽() {
+        int slot = slotOf(REDIS_KEYS.worldRetirement(1));
+        for (int node : new int[] {1, 2, 1023}) {
+            assertThat(List.of(REDIS_KEYS.gateDraining(1, node), REDIS_KEYS.gateDrained(1, node), REDIS_KEYS.sceneEvacuating(1, node),
+                    REDIS_KEYS.nodeId(NodeTypes.SCENE, 1, node)))
+                    .allSatisfy(key -> assertThat(slotOf(key)).as(key).isEqualTo(slot));
+        }
+        assertThat(slotOf(REDIS_KEYS.gateDraining(2, 1))).isNotEqualTo(slot);
     }
 
     /** Redis Cluster 的键槽：有 {@code {…}} 且花括号里非空时只对花括号里的内容算 CRC16，否则对整个键算。 */

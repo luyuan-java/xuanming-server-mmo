@@ -48,7 +48,7 @@
 - 导出包含该玩家的游戏数据与账号名。**口令哈希不出库**：SQL 只取 `password_hash IS NULL` 的判断，包里只有 `hasPasswordHash`。登录令牌族键（键名里就是令牌明文）一律不读。
 - 导出文件不覆盖已有文件、**不许写进 git 工作区**（工具检查上级目录有没有 `.git`），POSIX 系统上以 0600 创建（Windows 上继承目录 ACL，所以放到只有自己能读的受控目录）。按工单留存，结案删除，不要提交、不要上传。
 - 只读保证：库只在一个**可重复读事务**里发固定 SELECT（行、玩法数据与流水计数出自同一个一致性快照），结束回滚。MySQL 额外启用 JDBC 只读；TiDB 按当前连接的实际 `SELECT VERSION()` 识别后不设置 JDBC 只读，因为 8.5 默认拒绝该语法（1235），开启 noop 也不会提供只读保护。TiDB 沿用仓库 `AuthorityJdbc.snapshot` 的固定 SELECT 模式，不设置 noop 开关，不捕获 SQL 异常降级；需要数据库强制的只读权限时使用只读账号。Redis 每把键一条只读 Lua（`TYPE` / `PTTL` / `GET` / `HGETALL` / `ZRANGE`），不 `SCAN`、不写。
-  仓库还没有只读数据库账号，线上用的是业务账号——这是遗留风险，建议运维先建只读账号再用。
+  库账号用人工修复那个（`<前缀>_repair`，全部表可读；[kubernetes.md](../ops/kubernetes.md) 9.1 节），或者另建一个只读账号。不要用服务的运行账号。停服维护把写入冻结之后照样能导。
 - 连接串（含账号口令）只从环境变量读；报错只打 SQLState / 错误码，不打 URL。导出与导入用**不同的环境变量名**，shell 里残留的线上连接串不会被导入工具拿去写。
 
 ## 3. 导出（只读）
@@ -92,7 +92,7 @@ java -cp game-data/target/game-data-0.1.0-SNAPSHOT.jar \
 
 ### 3.3 导出哪些 Redis 键
 
-全部经 `RedisKeys` 生成（`PlayerRedisKeys.specs`）：位置记录 `location`（hash，`v` 解成 `PlayerLocation`）、在线目录 `presence`（`PlayerPresence`）、战斗锁、待结算战斗奖励（每个字段解成 `BattleSettlementEvent`）、组队归属与邀请、所属帮会缓存、匹配票据、切磋邀请、观战标记。
+全部经 `RedisKeys` 生成（`PlayerRedisKeys.specs`）：位置记录 `location`（hash，`v` 解成 `PlayerLocation`）、在线目录 `presence`（`PlayerPresence`）、战斗锁、待结算战斗奖励（每个字段解成 `BattleSettlementEvent`）、所属帮会缓存、匹配票据、切磋邀请、观战标记。
 每把键一条原子读（类型、TTL、值同一时刻）；**键与键之间不是同一时刻**——这些键的 hash tag 各不相同，集群部署下跨槽的多键命令会被拒绝。
 
 不导出的：登录令牌族（键名即令牌明文）、按账号的设备表、要 `SCAN` 才找得到的战斗已销账墓碑 `battle:{pid}:settled:<battle_id>`、共享集合里的成员（世界频道预约、匹配队列与评分镜像）、好友列表缓存（MySQL 的缓存，看库即可）。
@@ -103,7 +103,8 @@ java -cp game-data/target/game-data-0.1.0-SNAPSHOT.jar \
 
 ```bash
 export GAME_NAMESPACE=game
-export GAME_BUNDLE_IMPORT_JDBC_URL='jdbc:mysql://127.0.0.1:3306/game?user=root&password='
+export GAME_BUNDLE_IMPORT_JDBC_URL='jdbc:mysql://127.0.0.1:4000/game'      # 本机 TiDB；连接串里不许带账号口令
+export MMORPG_SQL_REPAIR_USER=root MMORPG_SQL_REPAIR_PASSWORD= MMORPG_SQL_REPAIR_PRINCIPAL='root@%'   # 本机随便一个能写的账号
 # 先预览（缺省，不连任何外部系统、不写）
 java -cp game-data/target/game-data-0.1.0-SNAPSHOT.jar \
      -Dloader.main=com.game.data.tools.playerbundle.PlayerBundleImport \
@@ -133,7 +134,7 @@ java ...（同上）... --file <包> --local-account dev_tester --execute [--rep
 
 ### 4.3 三段写入与中途失败（fail-closed、可重跑）
 
-1. **占位并写入**（一个事务）：加锁复核 → 补账号 → 写玩家行为 (E, 未释放, 租约 = BIGINT 最大值) → 写或删玩法数据。这个租约永不过期，从此 login 的夺权（「已释放或租约过期」才成功）拿不到归属、回 2005：玩家进不来，不会以半成品被加载。失败整笔回滚，可直接重跑。
+1. **占位并写入**（一个事务）：加锁复核 → 补账号 → 写玩家行为 (E, 未释放, 租约 = BIGINT 最大值) → 写或删玩法数据。这个租约永不过期，从此 login 的夺权（「已释放或租约过期」才成功）拿不到归属：进游戏受理之后等满 35 s 收到 23 {3023}，玩家进不来，不会以半成品被加载。失败整笔回滚，可直接重跑。
 2. **清本地 Redis 残留键**。失败时玩家停在占位，修好 Redis 后带 `--replace` 重跑。
 3. **发布**：`UPDATE … SET owner_released = 1 WHERE epoch = E AND 未释放 AND 租约 = 哨兵值`，只有占位仍是自己的才生效；之后玩家可以登录。没生效（占位被别的导入或人工改动）时报错，查明后重跑。
 
@@ -150,11 +151,11 @@ java ...（同上）... --file <包> --local-account dev_tester --execute [--rep
 
 - **Redis `run_id` 随重启变化**：导出之后线上 Redis 重启过，「目标就是导出来源」就认不出来。挡在前面的是闸门一（本机地址）；即使漏过，导入对 Redis 只删这名玩家的三把键。
 - **TiDB 身份**取的是 PD 实例地址：两套集群恰好用同一组内部地址时会被误判为同一实例——那是拒绝方向的误判（fail-closed）。读 `CLUSTER_INFO` 可能需要 `PROCESS` 权限；取不到时导出会提示、包里没有库身份，导入一律拒绝。
-- 线上业务账号直接用于导出（没有只读账号），只靠工具只发 SELECT 保证不写。
+- 用修复账号导出时，这个账号写得了十几张表，不写只靠工具自己只发 SELECT；要求更严就另建一个只读账号。
 
 ## 6. 设计取舍
 
-- **放在 game-data**：它已经依赖 game-player-store（`PlayerState`）、game-audit（流水 / 快照的原因枚举）、game-discovery（`RedisKeys`、`PlayerLocation` / `PlayerPresence`），并有同类离线工具 `AuditFallbackReplay` 的打包与启动方式；不新建模块。
+- **放在 game-data**：它已经依赖 game-player-store（`PlayerState`）、game-audit（流水 / 快照的原因枚举）、game-discovery（`RedisKeys`、`PlayerLocation` / `PlayerPresence`），离线工具的打包与启动方式也现成；不新建模块。
 - **直接用 JDBC 而不是 `PlayerStore`**：导出要的是「库里原样是什么」，包括正常写路径不会产生的异常值；导入要写的是归属三列的特定组合（占位哨兵），`PlayerStore` 的方法都是业务语义（夺权、写回、释放），不该为排障工具开口子。SQL 只有这两个类里的几条固定语句。
 - **占位哨兵而不是「先写 Redis 屏障」**：Java 的加载链路只认 `player` 行的归属列，所以 fail-closed 的开关就放在这里——永不过期的租约同时起到「挡住登录」和「标记这是导入中断」两个作用，不需要额外的表或键。
 - **epoch 重铸而不是照搬**：照搬线上 epoch 可能小于本地旧写者的 epoch，旧写者的迟到写会盖掉导入的数据。

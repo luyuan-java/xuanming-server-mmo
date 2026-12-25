@@ -140,16 +140,16 @@ class ActivityRulesTest {
         assertThat(reunionObserved(0, 0)).isFalse();
         assertThat(reunionOutcome(reunion, Progress.EMPTY, false)).isEmpty();
         assertThat(reunionOutcome(reunion, Progress.EMPTY, true)).contains(new GuildOutcome(true, true));
-        assertThat(reunionOutcome(reunion, new Progress(0, NOW, true), false)).contains(new GuildOutcome(false, false));
+        assertThat(reunionOutcome(reunion, new Progress(0, true, true), false)).contains(new GuildOutcome(false, false));
     }
 
     @Test
     void 灯会首次达成及改表补资金与历练日上限() {
         GuildActivityTable lantern = row(TYPE_LANTERN);
-        assertThat(lanternOutcome(lantern, new Progress(2, 0, false))).isEqualTo(new GuildOutcome(false, false));
-        assertThat(lanternOutcome(lantern, new Progress(3, 0, false))).isEqualTo(new GuildOutcome(true, true));
-        assertThat(lanternOutcome(lantern, new Progress(4, NOW, true))).isEqualTo(new GuildOutcome(false, false));
-        assertThat(lanternOutcome(lantern, new Progress(4, NOW, false))).isEqualTo(new GuildOutcome(false, true));
+        assertThat(lanternOutcome(lantern, new Progress(2, false, false))).isEqualTo(new GuildOutcome(false, false));
+        assertThat(lanternOutcome(lantern, new Progress(3, false, false))).isEqualTo(new GuildOutcome(true, true));
+        assertThat(lanternOutcome(lantern, new Progress(4, true, true))).isEqualTo(new GuildOutcome(false, false));
+        assertThat(lanternOutcome(lantern, new Progress(4, true, false))).isEqualTo(new GuildOutcome(false, true));
         assertThat(trialFundsCounted(row(TYPE_TRIAL), 2)).isTrue();
         assertThat(trialFundsCounted(row(TYPE_TRIAL), 3)).isFalse();
         assertThat(trialFundsCounted(row(TYPE_TRIAL).toBuilder().setGuildFunds(0).build(), 0)).isFalse();
@@ -196,7 +196,7 @@ class ActivityRulesTest {
 
     @Test
     void 视图使用服务端时刻周期和锁存并隐藏不可用历练房间() {
-        ViewInput input = new ViewInput(NOW, rule(), 1, NOW - 2 * HOUR, 0, new Progress(0, NOW, true), 1, 99, 2, 27001, 27002,
+        ViewInput input = new ViewInput(NOW, rule(), 1, NOW - 2 * HOUR, 0, new Progress(0, true, true), 1, 99, 2, 27001, 27002,
                 GuildTrialLobbyView.newBuilder().setLobbyId(88).build(), false);
         var reunion = buildView(row(TYPE_REUNION), input, REWARDS);
         assertThat(reunion.getServerTimeMs()).isEqualTo(NOW);

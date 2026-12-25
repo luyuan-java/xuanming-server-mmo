@@ -8,6 +8,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.game.common.GameNamespace;
+import com.game.common.RunMode;
 import com.game.discovery.RedisKeys;
 import com.game.player.store.PlayerStore;
 import java.time.Duration;
@@ -67,7 +68,7 @@ class NppaLedgerBackstopAndGuardTest {
     void realNamePiOfPlayer只放行gamePayment远程调用_其他服务拒绝() {
         PlayerStore store = mock(PlayerStore.class);
         when(store.findRealNamePiByPlayerId(77L)).thenReturn("pi_val");
-        LoginAdminRpcService service = new LoginAdminRpcService(store, null, null, Runnable::run);
+        LoginAdminRpcService service = new LoginAdminRpcService(store, null, null, Runnable::run, null, false, RunMode.PROD);
 
         try {
             // 缺失与空字符串 remote.application 必须 fail-closed 拒绝

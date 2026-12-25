@@ -80,7 +80,10 @@ message GuildMemberRecord {
 message GuildApplicationRecord {
   option(OptionTableName) = "guild_application";
   option(OptionPrimaryKey) = "guild_id,player_id";
-  option(OptionIndex) = "player_id;expire_ms";  // idx_guild_application_0 = 本人申请;idx_guild_application_1 = 过期清理
+  // idx_guild_application_0 = 本人申请。2026-12-22 删掉第二条 (expire_ms):没有语句单按到期时刻读,过期申请是按帮、按申请人顺手清的
+  // (主键前缀和 idx_0);留着只是每次申请、续期往全表唯一的末尾多写一条,还得防着优化器把清理语句规划到它上面去锁别帮的行
+  // (docs/design/horizontal-scale-logical-db.md §8.7「片号列打头的索引」)。
+  option(OptionIndex) = "player_id";
 
   uint64 guild_id = 1;
   uint64 player_id = 2;        // 申请人
@@ -155,7 +158,10 @@ message GuildPlayerOpSeqRecord {              // 锁序位置 5
 
 message GuildAssetOpRecord {                  // 锁序位置 6
   option(OptionTableName) = "guild_asset_op";
-  option(OptionPrimaryKey) = "op_id";
+  // 主键是 (op_id, player_id) 而不是 op_id(2026-12-18):表在 TiDB 上按 player_id 哈希分区(docs/design/horizontal-scale-logical-db.md §8.7),
+  // 分区列必须在主键和唯一键里。库只保证这一对不重复,「一个 op_id 只有一行」靠发号器发的 id 全局唯一(AGENTS.md §7 不变量 1)。
+  // 按主键的语句都写 op_id = ? AND player_id = ?,只读一个分区。
+  option(OptionPrimaryKey) = "op_id,player_id";
   option(OptionUniqueKey) = "player_id,stream,stream_epoch,seq";  // 生成 uk_guild_asset_op;同一序号只可能有一条指令
   // idx_guild_asset_op_0 = 到期领取 / 终态清理 / 回档前检查(B5d);列是 (status, next_attempt_ms, op_id, player_id)
   //   (2026-11-11,缺口清单第 25 条):op_id 让 ORDER BY next_attempt_ms, op_id 直接走索引顺序(加这一列时 TiDB 上主键还是非聚簇,
@@ -186,7 +192,7 @@ message GuildAssetOpRecord {                  // 锁序位置 6
   uint32 period_key = 15;        // 占用的计数行周期键(gameday.DayKey / WeekKey);0 = 未占计数行,退回时跳过
   uint64 contribution_delta = 16;  // 捐献:应得帮贡;商店:已扣帮贡(永久拒绝时退回)
   uint64 funds_delta = 17;       // 捐献:应记帮会资金
-  uint32 reason_tip_id = 18;     // 终态原因,只在终结时写一次(APPLIED / ABORTED 写 0)
+  uint32 reason_tip_id = 18;     // 终态原因,只在终结事务里写(APPLIED / ABORTED 写 0;徽记买断扣到账却没能解锁时,APPLIED 写没解锁的原因)
   uint64 created_ms = 19;
   uint64 updated_ms = 20;
   uint64 lease_until_ms = 21;    // 领取租约截止;0 = 未被领取
@@ -283,12 +289,16 @@ enum GuildTrialSettleResult {
 // 剩下的 SETTLED / EXPIRED 行此后不可变,作历史保留(v1 不清理)。
 //
 // idx_guild_trial_battle_0 (guild_id, state):解散按"本帮 + STARTED"取候选(在途对局数有上界,与帮会历史长短无关);
-// idx_guild_trial_battle_1 (state, created_ms):巡检扫超时的 STARTED 行。
+// idx_guild_trial_battle_1 (work_shard, state, created_ms):巡检扫超时的 STARTED 行。
+//   2026-12-22 之前是 (state, created_ms):登记写在 STARTED 那一段的末尾,结算、判过期再把它移到另一段的末尾附近
+//   (created_ms 是刚才的时刻),全服每一局的写入挤在这几个末尾上。前面加片号 work_shard,末尾变成 64 × 状态数个。
+//   巡检不按片分工,每次把 64 个片号都列出来(少了首列的等值,这条索引用不上);
+//   docs/design/horizontal-scale-logical-db.md §8.7「片号列打头的索引」。
 // 06 §6.5 原写 idx_0 = (guild_id):解散改为只删在途行后补上 state 列,候选读才是索引内的范围读,不必回表过滤全部历史行。
 message GuildTrialBattleRecord {              // 锁序位置 9
   option(OptionTableName) = "guild_trial_battle";
   option(OptionPrimaryKey) = "battle_id";
-  option(OptionIndex) = "guild_id,state;state,created_ms";
+  option(OptionIndex) = "guild_id,state;work_shard,state,created_ms";
 
   uint64 battle_id = 1;                // match 从发号器领的永久 ID(biz_tag=battle,不能解析);与 BattleResultEvent.battle_id、SharedRedis 结果键同值
   uint64 guild_id = 2;                 // 发起帮会;插入后不变(本表的守卫行就按它取)
@@ -302,6 +312,9 @@ message GuildTrialBattleRecord {              // 锁序位置 9
   uint64 created_ms = 10;              // 登记时刻;结算时补登记的行取对局结束时刻
   uint64 settled_ms = 11;              // 进入 SETTLED / EXPIRED 的时刻;STARTED 为 0
   uint64 launch_request_id = 12;       // 开战前已提交的原请求；不能在结算时从当前归属补造
+  // 巡检索引的片号:battle_id % 64(workshard.ShardOf),插入时写,之后不变。只写不读,不进行扫描的列清单。
+  // 片数只能加不能减(docs/design/launch-irreversible-parameters.md 1.13)。
+  uint32 work_shard = 13;
   // 追加区:从 13 起。
 }
 
@@ -333,7 +346,11 @@ message GuildTrialLobbyConsents {
 message GuildTrialLobbyRecord {
   option(OptionTableName) = "guild_trial_lobby";
   option(OptionPrimaryKey) = "lobby_id";
-  option(OptionIndex) = "guild_id,state,lobby_id;state,updated_ms,lobby_id;state,lobby_id";
+  // 2026-12-19 删掉 (state, updated_ms, lobby_id):全仓没有语句读它(巡检按 (state, lobby_id) 翻页),而大厅每次变动都把 updated_ms 写成当前时刻,
+  // 这条索引的写入全落在各状态那一段的末尾(docs/design/horizontal-scale-logical-db.md §8.7「删掉没有读者的索引」)。
+  // 2026-12-21 再删 (guild_id, state, lobby_id):同样没有语句读它(对大厅的读只有主键和下面这一条),留着只是每次建大厅、改状态多写一条索引项。
+  // 以后真要按帮会列大厅,加一条普通索引是在线操作。
+  option(OptionIndex) = "state,lobby_id";
   uint64 lobby_id = 1;
   uint64 guild_id = 2;
   uint32 activity_id = 3;
@@ -372,7 +389,8 @@ message GuildTrialLaunchOriginal {
 message GuildTrialLaunchRecord {
   option(OptionTableName) = "guild_trial_launch";
   option(OptionPrimaryKey) = "request_id";
-  option(OptionIndex) = "state,updated_ms;battle_id;state,next_check_ms";
+  // 2026-12-19 删掉 (state, updated_ms):全仓没有语句读它(到期巡检走 (state, next_check_ms);2026-12-22 起这条索引前面加了片号列,理由同 guild_trial_battle 的 idx_1),写入全落在各状态那一段的末尾(同上 §8.7)。
+  option(OptionIndex) = "battle_id;work_shard,state,next_check_ms";
   uint64 request_id = 1;
   uint64 battle_id = 2;
   uint32 state = 3;                    // 1=PREPARED，2=STARTED，3=TERMINAL
@@ -388,6 +406,8 @@ message GuildTrialLaunchRecord {
   // 如「某人离线」)。只用于恢复器作废释放时写回大厅,让名单上所有人看到与发起人同一个具体原因;不参与任何释放判定。
   // 空 = 没有记录(Start 结局未知、开局后作废),释放时写默认原因。只写一次,只对还没登记对局的 state1 原件写。
   bytes realtime_end_tip = 11;
+  // 到期索引的片号:request_id % 64(workshard.ShardOf),Prepare 插入时写,之后不变。只写不读。片数只能加不能减。
+  uint32 work_shard = 12;
 }
 
 // 原件的可索引投影；与launch同事务写入/终结，防止角色过户漏过尚未发奖的对局。
@@ -488,7 +508,7 @@ message GuildWarLeylineRecord {
   option(OptionIndex) = "owner_guild_id";
 
   uint32 zone_id = 1;
-  uint32 leyline_id = 2;             // 1=八仙岛(scene 2) / 2=碧渊水宫(scene 5) / 3=月汐湾(scene 3)
+  uint32 leyline_id = 2;             // 1..3;所在地图以 go/guild/internal/war/rules.go 的 AllLeylines 为准
   uint64 owner_guild_id = 3;         // 0 = 无主(原生灵脉守卫镇守)
   uint32 banner_hp = 4;              // 0..1000
   uint64 shield_until_ms = 5;        // 易主整备护盾截止时刻
@@ -514,7 +534,7 @@ message GuildWarGarrisonRecord {
   string appearance_id = 6;
   string pet_name = 7;
   uint32 pet_table_id = 8;
-  bytes snapshot_payload = 9;        // 序列化 BattlePlayerSnapshot(开局强制置 ai_controlled=true)
+  bytes snapshot_payload = 9;        // 序列化 BattlePlayerSnapshot:登记时 scene 抓拍的本人养成(CaptureGarrisonSnapshot),开局时 match 只换环境字段
   uint64 updated_ms = 10;
 }
 
@@ -538,10 +558,12 @@ message GuildWarWeeklyProgressRecord {
 }
 
 // 锁序位置 16:玩家帮战个人态(和平免战、挂牌迎战、连胜、周领奖位图防换帮重领)。
+// 两条索引各给战况总览的一份名单排好序,每次只读上榜的那几行(war_repo.go ListOpenChallengePlayers、ListStreakLeaders)。
+// 2026-12-22 之前只有 (zone_id,open_challenge):每打开一次战况总览,都要把本区每个玩家的这一行读出来挑连胜、再排序。
 message GuildWarPlayerStateRecord {
   option(OptionTableName) = "guild_war_player_state";
   option(OptionPrimaryKey) = "player_id";
-  option(OptionIndex) = "zone_id,open_challenge";
+  option(OptionIndex) = "zone_id,open_challenge,updated_ms;zone_id,streak_count,updated_ms";
 
   uint64 player_id = 1;
   uint32 zone_id = 2;
@@ -563,14 +585,15 @@ message GuildWarPlayerStateRecord {
 }
 
 // 锁序位置 17:江湖追杀令托管与生命周期。
-// 第 4 个索引 (status,expires_at_ms) 给到期收尾按到期时刻翻页扫 ACTIVE 行(war_repo.go ListDueBounties;
+// 第 4 个索引 (work_shard,status,expires_at_ms) 给到期收尾按到期时刻翻页扫 ACTIVE 行(war_repo.go ListDueBounties;
 // 前三个索引都不以 status 开头,跨区扫不动),也给终态旧行的保留期清理按到期时刻取候选(PurgeTerminalBounties,r2-gw#7)。
+// 2026-12-22 之前没有打头的片号:全服的发单、生效、结单都写在每个状态那一段的末尾(理由同 guild_trial_battle 的 idx_1)。
 // 第 5 个索引 (escrow_op_id) 给预扣指令终结按指令号找追杀令(asset_store.go 的 BOUNTY_ESCROW 分支),否则每次终结都全表扫(r2-gw#7)。
 // schemamigrate 不给已存在的表补建索引,本地库要重建这张表。
 message GuildWarBountyRecord {
   option(OptionTableName) = "guild_war_bounty";
   option(OptionPrimaryKey) = "bounty_id";
-  option(OptionIndex) = "target_player_id,status;issuer_guild_id,status;zone_id,status,expires_at_ms;status,expires_at_ms;escrow_op_id";
+  option(OptionIndex) = "target_player_id,status;issuer_guild_id,status;zone_id,status,expires_at_ms;work_shard,status,expires_at_ms;escrow_op_id";
 
   uint64 bounty_id = 1;              // 发号器永久 ID
   uint32 zone_id = 2;
@@ -590,6 +613,7 @@ message GuildWarBountyRecord {
   uint64 expires_at_ms = 16;
   uint64 resolved_at_ms = 17;
   uint64 escrow_guild_funds = 18;    // 公费档发单时实扣的帮会资金(银两档为 0):到期全退、撕单退一半给发单帮;按实扣额退,不按退款时的配表
+  uint32 work_shard = 19;            // 到期索引的片号:bounty_id % 64(workshard.ShardOf),发单时写,之后不变。只写不读。片数只能加不能减
 }
 
 // 锁序位置 18:帮战终局幂等闸门、大事记与本人结算回查。
@@ -633,14 +657,18 @@ message GuildWarBattleRecord {
   uint64 jackpot_merit = 27;         // 额外奖励里的战功(同 jackpot_contribution 口径)
 }
 
-// 锁序位置 19:两帮本周宿敌计数(每周交手 >= 5 次或互挂追杀自动结为宿敌,+20% 帮贡与战功)。
+// 锁序位置 19:两帮的宿敌计数(一周交手 >= 5 次或互挂追杀自动结为宿敌,+20% 帮贡与战功)。一对帮会一行,只记最近交手那一周:
+// 换了周,第一次写把计数从头来过(war_repo.go markRivalryTx)。往周的计数没有读者,所以不按周留行。
+// 2026-12-22 之前主键带 week_key:每周每对帮会新增一行、从不清理;按帮会查又没有索引,每开一次战况总览就扫一遍整张表。
+// 两条索引给「本帮这一周交过手的帮」:帮会号可能在 low 也可能在 high,两边各查一次(ListRivals)。
 message GuildWarRivalryRecord {
   option(OptionTableName) = "guild_war_rivalry";
-  option(OptionPrimaryKey) = "guild_id_low,guild_id_high,week_key";
+  option(OptionPrimaryKey) = "guild_id_low,guild_id_high";
+  option(OptionIndex) = "guild_id_low,week_key;guild_id_high,week_key";
 
   uint64 guild_id_low = 1;
   uint64 guild_id_high = 2;
-  uint32 week_key = 3;
+  uint32 week_key = 3;               // 下面两列是哪一周的(ISO 周键)
   uint32 clash_count = 4;
   uint32 bounty_marked = 5;          // 1 = 互挂过追杀令直接成宿敌
   uint64 updated_ms = 6;
@@ -681,10 +709,12 @@ message GuildJianghuGrudgeRecord {
 }
 
 // 锁序位置 22:帮会全天帮战 V2.5 宿敌约战战书(2 小时全帮约战 + 实时比分 + 24h 冷却)。
+// 两条索引给「本帮发的」「发给本帮的」战书:没结束的那一封、最近一场打完的、冷却窗里发的(war_repo.go)。2026-12-22 之前两条都不带 status,
+// 要把本帮历来的战书读一遍再挑;另有一条 (zone_id,status,ends_at_ms) 没有读者,一并删了。
 message GuildWarFeudRecord {
   option(OptionTableName) = "guild_war_feud";
   option(OptionPrimaryKey) = "feud_id";
-  option(OptionIndex) = "zone_id,status,ends_at_ms;issuer_guild_id,created_at_ms;target_guild_id,created_at_ms";
+  option(OptionIndex) = "issuer_guild_id,status,created_at_ms;target_guild_id,status,created_at_ms";
 
   uint64 feud_id = 1;
   uint32 zone_id = 2;

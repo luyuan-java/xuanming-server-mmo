@@ -45,7 +45,7 @@ import java.util.Set;
  * 观战的客户端件（批次 6.5，spectate-spec §10.7 / §10.8），battle-smoke 的观战段与 battle-cross-zone 的 Z5 共用：
  * <ul>
  *   <li>163 WatchBattle / 164 ListWatchableBattles 的请求，与应答的纯判据（成功只带 {@code battle_id}、拒绝是
- *       {@code {battle_id = 0, error_message{id, [文案]}}}、列表按 {@code created_at_ms} 降序且都没过期）；</li>
+ *       {@code {battle_id = 0, error_message{id}}}、列表按 {@code created_at_ms} 降序且都没过期）；</li>
  *   <li>观众的票：163 成功后 battle 经大厅推 177 {@code {role = OBSERVER(2)}}（新观众此刻没有直连，一定走大厅）；</li>
  *   <li>观众直连：握手应答是第一帧，<b>紧跟</b> 161（全员冷却清空、没有 {@code self_items}），之后每回合一条 158，收尾 166 再 FIN；</li>
  *   <li>165 主动退出：应答 → FIN，<b>不推</b> 166。</li>
@@ -53,8 +53,7 @@ import java.util.Set;
  * 判据都是纯函数（输入已解析的应答 / 帧序列，输出问题描述，没问题返回 null），由 {@code SpectateStepsTest} 覆盖；带网络的几个方法只负责收发与等待，
  * 全部等待都有上限。只在场景线程上使用。
  *
- * <p><b>文案是客户端契约</b>：{@code parameters[0]} 逐字节照搬 spectate-spec §3.2（逗号是半角）；{@code MatchUpstreamTest} 读 game-match 的
- * {@code MatchTip} 把两边钉成一样。
+ * <p>拒绝应答只带 tip 码、不带文字。
  */
 final class SpectateSteps {
 
@@ -65,37 +64,27 @@ final class SpectateSteps {
     static final int TIP_IN_BATTLE = MatchErrorTip.match_error.kMatchSpectateWhileInBattle_VALUE;
     static final int TIP_ALREADY_WATCHING = MatchErrorTip.match_error.kMatchAlreadyWatching_VALUE;
     static final int TIP_NO_BATTLE = MatchErrorTip.match_error.kMatchNoWatchableBattle_VALUE;
-    /** 16018 有两种文案：{@link #TEXT_NOT_FOUND} 与 {@link #TEXT_NOT_WATCHABLE}。 */
+    /** 16018：不存在、已结束，或当前不可观战。 */
     static final int TIP_NOT_WATCHABLE = MatchErrorTip.match_error.kMatchBattleNotWatchable_VALUE;
     static final int TIP_OFFLINE = MatchErrorTip.match_error.kMatchSpectateOffline_VALUE;
     static final int TIP_FULL = MatchErrorTip.match_error.kMatchSpectateFull_VALUE;
     static final int TIP_TICKET_INVALID = MatchErrorTip.match_error.kMatchSpectateTicketInvalid_VALUE;
 
-    // ---- parameters[0]（逐字节；半角逗号） ----
-    static final String TEXT_QUEUED = "匹配中无法观战";
-    static final String TEXT_IN_BATTLE = "战斗尚未结束,无法观战";
-    static final String TEXT_ALREADY_WATCHING = "已在观战另一场战斗";
-    static final String TEXT_NO_BATTLE = "当前没有可观战的战斗";
-    static final String TEXT_NOT_FOUND = "该战斗不存在或已结束";
-    static final String TEXT_NOT_WATCHABLE = "该战斗当前无法观战";
-    static final String TEXT_OFFLINE = "会话不在线,无法观战";
-    static final String TEXT_FULL = "观战人数已满";
-
     /** 164 的条数：{@code limit = 0} → 20，超过 50 → 50（spectate-spec §3.3）。 */
     static final int LIST_DEFAULT = 20;
     static final int LIST_MAX = 50;
-    /** 可观战索引的过期分界：服务端按 Redis {@code TIME − 360 s} 判（已结束不足这么久的战斗仍在列表里，BW7）。 */
-    static final long STALE_MS = 360_000;
+    /** 可观战索引的过期分界：服务端按 Redis {@code TIME − 3780 s} 判（散场时没摘掉的战斗最长留这么久，BW7）。 */
+    static final long STALE_MS = 3_780_000;
     /** robot 墙钟与 Redis 时间的差：列表的时间窗两头各留这么多（spectate-spec §10.7 S0、评审 F4）。 */
     static final long LIST_CLOCK_SLACK_MS = 5_000;
     /**
-     * 没有全员就绪时一回合的时长（battle 的回合超时，{@code BattleConstants.ROUND_DURATION_MS}；{@code MatchUpstreamTest} 对着源码钉住）：
+     * 指令没齐时一回合的收集时间（{@code BattleConstants.ACTION_TIMEOUT_MS}，前面另有上一回合的战斗与 3 s 停顿；{@code MatchUpstreamTest} 对着源码钉住）：
      * 屏障期的战斗 X 不开自动，就是按它一回合一回合往前走的。
      */
-    static final long ROUND_TIMEOUT_MS = 6_000;
+    static final long ROUND_TIMEOUT_MS = 25_000;
     /**
      * 单人 PVE（Dungeon 1）最少打几回合——Java 本机切片 2026-10-08 实测 21 场是 7–10 回合（规格引用的基线记录 13–21 回合与它对不上）。
-     * 开不开自动出手内容相同（都走默认行动），所以不开自动的战斗 X 至少活 {@code 7 × 6 s = 42 s}；屏障期的预算
+     * 开不开自动出手内容相同（都走默认行动），所以不开自动的战斗 X 至少活 {@code 7 × 25 s = 175 s}；屏障期的预算
      * （{@link Timing#liveBudget}）必须比它短一个回合以上，否则脚本真慢的时候先报出来的是「X 提前结束」而不是「超预算」。
      */
     static final int SOLO_PVE_MIN_ROUNDS = 7;
@@ -108,12 +97,12 @@ final class SpectateSteps {
      *
      * @param ticketTimeout     163 成功后等观众票 177 的上限（15 s，同基线 {@code battleSmokeSpectateTimeout}）
      * @param firstFrameTimeout 握手后等 161 的上限（15 s）
-     * @param endTimeout        等收尾 166 的上限（120 s，覆盖挂机打满回合上限）
+     * @param endTimeout        等收尾 166 的上限（同 {@link MatchSupport#BATTLE_END_TIMEOUT}）
      * @param stopTimeout       发 165 后等「应答 → FIN」的上限
      * @param publishRetry      battle-smoke S2：开局公告（177 / 143）先于「登记进可观战索引」，列表里还没有这一场时重试的上限（5 s）
      * @param randomRetry       battle-smoke S8：随机观战遇 16017 的重试上限（10 s；每次失败都会懒剔除已结束的残留场）
      * @param evictTimeout      battle-smoke S11：观众去排队后等 166 REMOVED 的上限（10 s）
-     * @param liveBudget        battle-smoke：S1 收到 177 到 S8 结束的合计预算（30 s；战斗 X 靠 6 s 回合超时活着，最少 7 回合 = 42 s
+     * @param liveBudget        battle-smoke：S1 收到 177 到 S8 结束的合计预算（30 s；战斗 X 靠 25 s 回合超时活着，最少 7 回合 = 175 s
      *                          （{@link SpectateSteps#SOLO_PVE_MIN_ROUNDS}），预算比它短一个回合以上才报得出「脚本太慢」；正常用时约 6 s）
      * @param readyResidue      battle-smoke S12：从上一局收到 177 起、ready 票据（60 s）必然过期的时长（62 s）
      * @param settleWait        battle-smoke：观战段的号下线之前，等 S11 刚打完的局结算落到 scene（大厅 150）的上限，从直连 150 到达起算
@@ -124,7 +113,7 @@ final class SpectateSteps {
                   Duration randomRetry, Duration evictTimeout, Duration liveBudget, Duration readyResidue, Duration settleWait,
                   int precleanRounds) {
 
-        static final Timing STANDARD = new Timing(Duration.ofSeconds(15), Duration.ofSeconds(15), Duration.ofSeconds(120), Duration.ofSeconds(5),
+        static final Timing STANDARD = new Timing(Duration.ofSeconds(15), Duration.ofSeconds(15), MatchSupport.BATTLE_END_TIMEOUT, Duration.ofSeconds(5),
                 Duration.ofSeconds(5), Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofSeconds(62),
                 Duration.ofSeconds(25), 30);
     }
@@ -173,13 +162,13 @@ final class SpectateSteps {
     }
 
     /**
-     * 163 的拒绝应答：{@code battle_id = 0}，{@code error_message.id == code}，{@code parameters} 恰好一项且逐字节等于 {@code text}。
+     * 163 的拒绝应答：{@code battle_id = 0}，{@code error_message.id == code}，不带文字。
      *
      * @return null = 没问题
      */
-    static String rejectedProblem(WatchBattleResponse response, int code, String text) {
+    static String rejectedProblem(WatchBattleResponse response, int code) {
         List<String> problems = new ArrayList<>();
-        String tip = BattleSmokeChecks.tipProblem(response.getErrorMessage(), code, text);
+        String tip = BattleSmokeChecks.tipProblem(response.getErrorMessage(), code);
         if (tip != null) {
             problems.add(tip);
         }
@@ -189,9 +178,9 @@ final class SpectateSteps {
         return problems.isEmpty() ? null : String.join("；", problems);
     }
 
-    /** 这条应答是不是恰好这个拒绝（码与文案都对上）。 */
-    static boolean isRejection(WatchBattleResponse response, int code, String text) {
-        return rejectedProblem(response, code, text) == null;
+    /** 这条应答是不是恰好这个拒绝（码对上且不带文字）。 */
+    static boolean isRejection(WatchBattleResponse response, int code) {
+        return rejectedProblem(response, code) == null;
     }
 
     static String describe(WatchBattleResponse response) {
@@ -211,7 +200,7 @@ final class SpectateSteps {
 
     /**
      * 164 应答的形状（spectate-spec §3.3、§10.7 S0）：条数不超过收口后的 {@code limit}（服务端不补齐，可以更少）；{@code created_at_ms} 不增
-     * （降序）；每条的 battle_id 非 0 且不重复；{@code created_at_ms} 都在 {@code [now − 360 s − 5 s, now + 5 s]} 之内——过期的场次不该出现，
+     * （降序）；每条的 battle_id 非 0 且不重复；{@code created_at_ms} 都在 {@code [now − 3780 s − 5 s, now + 5 s]} 之内——过期的场次不该出现，
      * 分界在服务端按 Redis 时间判，robot 的墙钟与它有毫秒到秒级的差，所以两头各留 5 s。
      *
      * @param nowMs 收到应答时 robot 的墙钟毫秒

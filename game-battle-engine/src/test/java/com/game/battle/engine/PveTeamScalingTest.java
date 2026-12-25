@@ -75,10 +75,4 @@ class PveTeamScalingTest {
         empty.setDungeonMonstersPerPlayer(DUNGEON_CONFIG, 2);
         assertThat(monsters(players(3), empty)).extracting(BattleActorState::getMonsterTableId).containsExactly(0, 0, 0);
     }
-
-    @ParameterizedTest
-    @CsvSource({"0,2000", "8,2000", "10,2500", "15,3750", "20,5000"})
-    void 自动回合演出窗口按上一回合出手数放宽(int actors, long expectedMs) {
-        assertThat(BattleConstants.autoRoundIntervalMsFor(actors)).isEqualTo(expectedMs);
-    }
 }

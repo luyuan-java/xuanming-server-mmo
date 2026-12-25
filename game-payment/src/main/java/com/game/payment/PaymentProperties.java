@@ -30,7 +30,6 @@ public class PaymentProperties {
             "desktop", Set.of("devpay"));
 
     private boolean workersEnabled = true;
-    private boolean verifySchema = true;
     private String notifyBaseUrl = "";
     private String minorSpendingGate = GATE_NONE;
     private MallProps mall = new MallProps();
@@ -95,9 +94,18 @@ public class PaymentProperties {
             }
         }
         Set<Long> seenSkus = new HashSet<>();
+        Set<String> seenChannelProducts = new HashSet<>();
         for (ProductProps prod : products) {
             if (prod.getSkuId() <= 0 || !seenSkus.add(prod.getSkuId())) {
                 throw new IllegalStateException("zero or duplicate sku-id in game.payment.products: " + prod.getSkuId());
+            }
+            // 一个商店商品号只能对应一个 SKU，否则按商品号核对付款时分不清买的是哪个
+            for (String channelProduct : List.of(ChannelTypes.NAME_APPLE + ":" + prod.getApple(),
+                    ChannelTypes.NAME_GOOGLE + ":" + prod.getGoogle(),
+                    ChannelTypes.NAME_WECHAT_MINIGAME + ":" + prod.getWechatMinigame())) {
+                if (!channelProduct.endsWith(":") && !seenChannelProducts.add(channelProduct)) {
+                    throw new IllegalStateException("product id is mapped to two skus in game.payment.products: " + channelProduct);
+                }
             }
         }
     }
@@ -146,8 +154,6 @@ public class PaymentProperties {
 
     public boolean isWorkersEnabled() { return workersEnabled; }
     public void setWorkersEnabled(boolean workersEnabled) { this.workersEnabled = workersEnabled; }
-    public boolean isVerifySchema() { return verifySchema; }
-    public void setVerifySchema(boolean verifySchema) { this.verifySchema = verifySchema; }
     public String getNotifyBaseUrl() { return notifyBaseUrl; }
     public void setNotifyBaseUrl(String notifyBaseUrl) { this.notifyBaseUrl = notifyBaseUrl; }
     public String getMinorSpendingGate() { return minorSpendingGate; }

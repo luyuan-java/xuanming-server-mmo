@@ -7,6 +7,6 @@ package com.game.login.token;
 public final class TokenStoreException extends RuntimeException {
 
     public TokenStoreException(String operation, RuntimeException cause) {
-        super("令牌存储" + operation + "失败: " + cause.getClass().getSimpleName());
+        super("token store " + operation + " failed: " + cause.getClass().getSimpleName());
     }
 }

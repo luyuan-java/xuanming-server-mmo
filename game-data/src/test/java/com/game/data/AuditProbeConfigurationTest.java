@@ -3,10 +3,10 @@ package com.game.data;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.game.audit.AuditProperties;
+import com.game.audit.lag.GroupProbeState;
 import com.game.common.GameNamespace;
 import com.game.common.KafkaNames;
 import com.game.data.consume.AuditProbeProperties;
-import com.game.data.consume.AuditProbeState;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
@@ -20,7 +20,7 @@ class AuditProbeConfigurationTest {
         KafkaNames names = new KafkaNames(GameNamespace.of("nstest"));
         var props = new Binder(new MapConfigurationPropertySource(Map.of("game.data.transaction-log.group", "explicit-group")))
                 .bindOrCreate("game.data", DataProperties.class);
-        DataNode data = new DataNode(null, props, names, null, null, null, null, null, null);
+        DataNode data = new DataNode(null, props, names, null, null, null, null, null, null, null, 1, null);
         var audit = new AuditProperties(true, "not-a-reachable-host.invalid:9092", 9, (short) 1, Duration.ofSeconds(1));
         var meters = new SimpleMeterRegistry();
         try {
@@ -28,7 +28,7 @@ class AuditProbeConfigurationTest {
                     new AuditProbeProperties(Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofSeconds(90)),
                     Clock.systemUTC(), meters);
             assertThat(probe.isRunning()).isFalse();
-            assertThat(probe.views()).allSatisfy(view -> assertThat(view.status()).isEqualTo(AuditProbeState.Status.UNKNOWN));
+            assertThat(probe.views()).allSatisfy(view -> assertThat(view.status()).isEqualTo(GroupProbeState.Status.UNKNOWN));
             assertThat(probe.views().get(0).target().topic()).isEqualTo("nstest-transaction-log-g9");
             assertThat(probe.views().get(0).target().group()).isEqualTo("explicit-group");
             assertThat(probe.views().get(0).target().partitionCount()).isEqualTo(6);

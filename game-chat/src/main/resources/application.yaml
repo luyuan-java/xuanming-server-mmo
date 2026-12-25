@@ -12,10 +12,10 @@ spring:
     keep-alive: true
   lifecycle:
     timeout-per-shutdown-phase: 20s
-  # 与玩家归属/路由在同一SQL域；先显式安装db/chat-authority.sql及既有player/route迁移。
+  # 与玩家归属/路由在同一SQL域；聊天自己的表由发布步骤 --migrate 建（db/chat-authority.sql），player/route 由 fresh-schema 建。
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
-    url: "jdbc:mysql://127.0.0.1:3306/${game.namespace:game}?useUnicode=true&characterEncoding=UTF-8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED'"
+    url: "jdbc:mysql://${GAME_MYSQL_HOST:127.0.0.1}:${GAME_MYSQL_PORT:4000}/${game.namespace:game}?sslMode=${GAME_MYSQL_SSL_MODE:DISABLED}&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=UTF-8&connectTimeout=3000&socketTimeout=4000&useAffectedRows=true&sessionVariables=transaction_isolation='READ-COMMITTED',innodb_lock_wait_timeout=1"
     username: ${GAME_MYSQL_USERNAME:root}
     password: ${GAME_MYSQL_PASSWORD:}
     druid:
@@ -48,9 +48,9 @@ management:
       application: ${spring.application.name}
 
 game:
-  # 可选Redis热关停默认关闭，避免SQL聊天被Redis启动可用性绑定；需要时由部署显式开启。
+  # 按方法热关停（运维止血阀）：每秒全量读 Redis 哈希 game:killswitch；失联超过 60 s 整体放行（fail-open）
   killswitch:
-    enabled: false
+    enabled: true
   advertise-host: 127.0.0.1
   redis:
     address: redis://127.0.0.1:6379
@@ -58,6 +58,8 @@ game:
   dubbo:
     content-guard-url: tri://127.0.0.1:20919
   chat:
+    # 聊天内容先过 game-content-guard。关着时 dev / test 不审核，生产模式拒绝启动（ProductionGate）。
+    content-guard-enabled: ${GAME_CHAT_CONTENT_GUARD_ENABLED:false}
     require-tidb: true
     # 缺省值同 mmorpg go/chat（etc/chat.yaml）。
     max-content-bytes: 512
@@ -66,9 +68,16 @@ game:
     history-ttl: 7d
     history-default-limit: 20
     history-max-limit: 50
-    request-id-ttl: 60s
     request-budget: 3500ms
     world-channel-cooldown-ms: 5000
+    world-min-level: 5
+    # 世界频道同一段内容在窗口里：好几个人发（归一化后 10 字以上才算）或一个人反复发，达到上限就拒。
+    duplicate-spam-window-ms: 60000
+    duplicate-spam-max-senders: 2
+    duplicate-spam-max-per-sender: 2
+    # 建号不满 24 小时的，每天最多私聊 10 个不同的人。
+    new-account-age-hours: 24
+    new-account-daily-private-limit: 10
     world-history-cache-ms: 500
 
 dubbo:

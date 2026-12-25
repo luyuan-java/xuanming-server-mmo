@@ -12,6 +12,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.BytesValue;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -40,6 +41,10 @@ class PresenceIntegrationTest {
     private static RedissonClient redis;
     private static PlayerPresenceDirectory directory;
     private static PlayerPushes pushes;
+
+    private static Optional<PlayerPresence> find(long playerId) {
+        return Optional.ofNullable(directory.findAll(List.of(playerId)).get(playerId));
+    }
 
     @BeforeAll
     static void connect() {
@@ -72,7 +77,7 @@ class PresenceIntegrationTest {
         PlayerPresence p = entry(BASE, 1, "gate-a", 11);
         await(directory.putAsync(p));
 
-        assertThat(directory.find(BASE)).contains(p);
+        assertThat(find(BASE)).contains(p);
         assertThat(await(directory.findAsync(BASE))).contains(p);
         long ttl = redis.getBucket(REDIS_KEYS.presence(BASE)).remainTimeToLive();
         assertThat(ttl).isPositive().isLessThanOrEqualTo(PlayerPresenceDirectory.TTL.toMillis());
@@ -86,9 +91,9 @@ class PresenceIntegrationTest {
         await(directory.putAsync(relogged));
 
         assertThat(await(directory.removeAsync(old))).as("值已是别的会话").isFalse();
-        assertThat(directory.find(BASE + 1)).contains(relogged);
+        assertThat(find(BASE + 1)).contains(relogged);
         assertThat(await(directory.removeAsync(relogged))).isTrue();
-        assertThat(directory.find(BASE + 1)).isEmpty();
+        assertThat(find(BASE + 1)).isEmpty();
     }
 
     @Test
@@ -104,8 +109,8 @@ class PresenceIntegrationTest {
         assertThat(await(directory.refreshAsync(List.of(mine, lost, overwritten)))).as("补回 1 条").isEqualTo(1);
 
         assertThat(redis.getBucket(REDIS_KEYS.presence(BASE + 2)).remainTimeToLive()).isGreaterThan(5_000);
-        assertThat(directory.find(BASE + 3)).contains(lost);
-        assertThat(directory.find(BASE + 4)).as("玩家已在别处，不抢回").contains(other);
+        assertThat(find(BASE + 3)).contains(lost);
+        assertThat(find(BASE + 4)).as("玩家已在别处，不抢回").contains(other);
     }
 
     @Test
@@ -116,7 +121,7 @@ class PresenceIntegrationTest {
         redis.getBucket(REDIS_KEYS.presence(BASE + 2)).delete();
 
         assertThat(await(directory.refreshAsync(List.of(p)))).as("NOSCRIPT 后自动重新加载并补回").isEqualTo(1);
-        assertThat(directory.find(BASE + 2)).contains(p);
+        assertThat(find(BASE + 2)).contains(p);
         assertThat(await(directory.removeAsync(p))).isTrue();
     }
 

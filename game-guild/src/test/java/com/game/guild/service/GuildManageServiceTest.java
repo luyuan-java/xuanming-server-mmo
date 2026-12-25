@@ -9,9 +9,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.game.common.GameNamespace;
 import com.game.common.deadline.Deadline.DependencyException;
+import com.game.common.zone.MergedZoneResolver;
 import com.game.discovery.RedisKeys;
 import com.game.guild.rules.GuildReject;
 import com.game.guild.rules.GuildTip;
+import com.game.guild.service.GuildServiceFixture.Digest;
 import com.game.guild.store.GuildData;
 import com.game.guild.store.GuildStore.ApplicantRow;
 import com.game.guild.store.GuildStore.Applied;
@@ -21,6 +23,7 @@ import com.game.guild.store.GuildStore.Reviewed;
 import com.game.guild.store.GuildStore.RoleChanged;
 import com.game.guild.store.GuildStore.Transferred;
 import com.game.guild.store.TxOutcome;
+import com.game.proto.SyncDomain;
 import com.game.proto.TipInfoMessage;
 import com.game.proto.guild.ApplyJoinGuildRequest;
 import com.game.proto.guild.CancelGuildApplicationRequest;
@@ -38,6 +41,7 @@ import com.game.proto.guild.SetGuildMemberRoleResponse;
 import com.game.proto.guild.TransferGuildLeaderRequest;
 import com.game.proto.guild.TransferGuildLeaderResponse;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,6 +60,14 @@ class GuildManageServiceTest {
     private static final long G = 10;
 
     private final GuildServiceFixture f = new GuildServiceFixture();
+
+    private static Digest guildPage(Long... players) {
+        return new Digest(List.of(players), List.of(SyncDomain.SYNC_DOMAIN_GUILD));
+    }
+
+    private static Digest applicationList(long player) {
+        return new Digest(List.of(player), List.of(SyncDomain.SYNC_DOMAIN_GUILD_APPLICATION));
+    }
 
     @BeforeEach
     void inZone() {
@@ -146,7 +158,10 @@ class GuildManageServiceTest {
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(T);
         assertThat(push.recipients()).containsExactly(T, 8L);
-        assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G))).isBetween(0, f.indexOf("push"));
+        assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G))).isBetween(0, f.indexOf("digest"));
+        assertThat(f.indexOf("digest")).isLessThan(f.indexOf("push"));
+        assertThat(f.digests).as("摘要含操作者本人").singleElement()
+                .satisfies(d -> assertThat(d.players()).containsExactlyInAnyOrder(ME, T, 8L));
         // 长老上限按帮会等级现查配表
         assertThat(f.store.lastCaps.maxOfficers(1)).hasValue(GuildServiceFixture.MAX_OFFICERS);
     }
@@ -161,6 +176,7 @@ class GuildManageServiceTest {
                 SetGuildMemberRoleRequest.newBuilder().setTargetPlayerId(T).setRole(1).build(), d());
         assertThat(r.hasGuild()).isTrue();
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).isEmpty();
         assertThat(f.called("invalidate " + REDIS_KEYS.guildSnapshot(G))).isFalse();
     }
 
@@ -194,6 +210,8 @@ class GuildManageServiceTest {
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(T);
         assertThat(push.recipients()).containsExactly(5L, 8L, T);
+        assertThat(f.digests).as("摘要含操作者与被踢的人").singleElement()
+                .satisfies(d -> assertThat(d.players()).containsExactlyInAnyOrder(5L, ME, 8L, T));
         int pushAt = f.indexOf("push");
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G))).isBetween(0, pushAt);
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildOfPlayer(T))).isBetween(0, pushAt);
@@ -234,6 +252,8 @@ class GuildManageServiceTest {
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(T);
         assertThat(push.recipients()).containsExactly(T, 8L);
+        assertThat(f.digests).singleElement()
+                .satisfies(d -> assertThat(d.players()).containsExactlyInAnyOrder(ME, T, 8L));
     }
 
     @Test
@@ -300,6 +320,7 @@ class GuildManageServiceTest {
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(ME);
         assertThat(push.recipients()).containsExactly(5L, 6L);
+        assertThat(f.digests).containsExactly(applicationList(ME), guildPage(5L, 6L));
         assertThat(f.cooldownCalls).containsExactly(G + ":" + ME);
         // 申请不失效任何缓存
         assertThat(f.called("invalidate")).isFalse();
@@ -311,11 +332,14 @@ class GuildManageServiceTest {
         f.store.apply = g -> TxOutcome.ok(new Applied(true, List.of(5L)));
         f.manage.applyJoinGuild(ME, ApplyJoinGuildRequest.newBuilder().setGuildId(G).build(), d());
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).as("推送被冷却挡下，审批人的待审数照样变了").containsExactly(applicationList(ME), guildPage(5L));
         f.cooldownAllows = true;
         f.cooldownCalls.clear();
+        f.digests.clear();
         f.store.apply = g -> TxOutcome.ok(new Applied(false, List.of()));
         f.manage.applyJoinGuild(ME, ApplyJoinGuildRequest.newBuilder().setGuildId(G).build(), d());
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).as("刷新有效期只改申请人自己的列表").containsExactly(applicationList(ME));
         assertThat(f.cooldownCalls).isEmpty(); // 刷新不占冷却键
     }
 
@@ -363,20 +387,35 @@ class GuildManageServiceTest {
         assertThat(f.manage.cancelGuildApplication(ME, CancelGuildApplicationRequest.newBuilder().setGuildId(G).build(), d())
                 .getErrorMessage()).isEqualTo(GuildTip.APPLICATION_NOT_FOUND.proto());
         assertThat(f.pushes).isEmpty();
+        assertThat(f.digests).as("帮会已经没了，只剩申请人自己的列表；没撤成的两次什么都不递增").containsExactly(applicationList(ME));
         assertThat(f.called("invalidate")).isFalse();
+    }
+
+    @Test
+    void 撤回成功_审批人的帮会页摘要递增_读帮失败不影响结果() {
+        f.store.put(withRole(guild(G, ZONE, 5, 6, 7), 6, 1));
+        f.store.cancel = g -> TxOutcome.ok(null);
+        CancelGuildApplicationRequest request = CancelGuildApplicationRequest.newBuilder().setGuildId(G).build();
+        assertThat(f.manage.cancelGuildApplication(ME, request, d()).hasErrorMessage()).isFalse();
+        assertThat(f.digests).containsExactly(applicationList(ME), guildPage(5L, 6L));
+
+        f.digests.clear();
+        f.store.cancel = g -> TxOutcome.ok(null);
+        CancelGuildApplicationRequest other = CancelGuildApplicationRequest.newBuilder().setGuildId(G + 1).build();
+        f.store.readFailure = new IllegalStateException("db down");
+        assertThat(f.manage.cancelGuildApplication(ME, other, d()).hasErrorMessage()).isFalse();
+        assertThat(f.digests).containsExactly(applicationList(ME));
     }
 
     // ================================================================ ListMyGuildApplications（§3.13）
 
     @Test
-    void 本人申请列表_查归属区不查闸门_已入帮回空表() {
-        f.merging = true;
+    void 本人申请列表_已入帮回空表() {
         f.store.put(guild(11, ZONE, 5, ME));
         ListMyGuildApplicationsResponse r = f.manage.listMyGuildApplications(ME,
                 ListMyGuildApplicationsRequest.getDefaultInstance(), d());
         assertThat(r.hasErrorMessage()).isFalse();
         assertThat(r.getApplicationsList()).isEmpty();
-        assertThat(f.fenceZones).isEmpty();
         assertThat(f.called("store.listMy")).isFalse();
     }
 
@@ -402,6 +441,15 @@ class GuildManageServiceTest {
     }
 
     @Test
+    void 本人申请列表_合服合进来的帮会算本区() {
+        f.store.put(guild(12, ZONE + 1, 7));
+        f.store.myApplications = List.of(new ApplicationRow(12, 200, 800));
+        f.mergedZones = MergedZoneResolver.of(Map.of(ZONE + 1, ZONE));
+        assertThat(f.manage.listMyGuildApplications(ME, ListMyGuildApplicationsRequest.getDefaultInstance(), d()).getApplicationsList())
+                .extracting(v -> v.getGuildId()).containsExactly(12L);
+    }
+
+    @Test
     void 本人申请列表_任一行读帮会出错就整体故障() {
         f.store.myApplications = List.of(new ApplicationRow(11, 300, 900));
         f.cacheRedis.failReads = true;
@@ -412,14 +460,12 @@ class GuildManageServiceTest {
     // ================================================================ ListGuildApplications（§3.14）
 
     @Test
-    void 待审名单_不查归属区与闸门_成员14016_不是成员14002并自愈() {
+    void 待审名单_不查归属区_成员14016_不是成员14002并自愈() {
         f.zones.clear();
-        f.merging = true;
         f.store.put(guild(G, ZONE, 5, ME));
         assertThat(f.manage.listGuildApplications(ME, ListGuildApplicationsRequest.getDefaultInstance(), d())
                 .getErrorMessage()).isEqualTo(GuildTip.OFFICER_RANK_REQUIRED.proto());
         assertThat(f.zoneCalls).isEmpty();
-        assertThat(f.fenceZones).isEmpty();
         // 缓存说在 G，MySQL 的成员行已经没有他
         f.store.guilds.put(G, guild(G, ZONE, 5));
         f.store.playerGuild.remove(ME);
@@ -470,24 +516,19 @@ class GuildManageServiceTest {
     }
 
     @Test
-    void 审批人归属区未知先于闸门先于申请人归属区() {
+    void 审批人归属区未知先于申请人归属区未知() {
         f.zones.clear();
-        f.zones.put(T, ZONE);
-        f.merging = true;
         assertThat(f.manage.reviewGuildApplication(ME,
                 ReviewGuildApplicationRequest.newBuilder().setApplicantPlayerId(T).setApprove(true).build(), d())
                 .getErrorMessage()).isEqualTo(GuildTip.HOME_ZONE_UNKNOWN.proto());
-        assertThat(f.fenceZones).isEmpty();
-        // 审批人有区、合服中：14013 先于申请人缺区的 14018
         f.zones.put(ME, ZONE);
-        f.zones.remove(T);
         assertThat(f.manage.reviewGuildApplication(ME,
                 ReviewGuildApplicationRequest.newBuilder().setApplicantPlayerId(T).setApprove(true).build(), d())
-                .getErrorMessage()).isEqualTo(GuildTip.ZONE_MERGING.proto());
+                .getErrorMessage()).isEqualTo(GuildTip.APPLICANT_HOME_ZONE_UNKNOWN.proto());
     }
 
     @Test
-    void 审批拒绝_不查申请人归属区_仍查审批人的区与闸门_只推申请人() {
+    void 审批拒绝_不查申请人归属区_仍查审批人的区_只推申请人() {
         GuildData g = withRole(guild(G, ZONE, 5, ME), ME, 1);
         f.store.put(g);
         f.store.review = (applicant, approve) -> TxOutcome.ok(new Reviewed(g, false, ME, applicant));
@@ -495,13 +536,13 @@ class GuildManageServiceTest {
                 ReviewGuildApplicationRequest.newBuilder().setApplicantPlayerId(T).setApprove(false).build(), d());
         assertThat(r.getGuild().getGuildId()).isEqualTo(G);
         assertThat(f.zoneCalls).containsExactly(List.of(ME));
-        assertThat(f.fenceZones).containsExactly(ZONE);
         assertThat(f.store.lastReviewZone).isZero();
         GuildServiceFixture.Push push = f.onlyPush();
         assertThat(push.change().getKind()).isEqualTo(GuildChangeKind.GUILD_CHANGE_KIND_APPLICATION_REJECTED);
         assertThat(push.change().getActorPlayerId()).isEqualTo(ME);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(T);
         assertThat(push.recipients()).containsExactly(T);
+        assertThat(f.digests).as("拒绝只动了审批人的待审数").containsExactly(applicationList(T), guildPage(5L, ME));
         assertThat(f.called("invalidate")).isFalse(); // 拒绝只动了申请行
     }
 
@@ -519,6 +560,8 @@ class GuildManageServiceTest {
         assertThat(push.change().getKind()).isEqualTo(GuildChangeKind.GUILD_CHANGE_KIND_MEMBER_JOINED);
         assertThat(push.change().getTargetPlayerId()).isEqualTo(T);
         assertThat(push.recipients()).containsExactly(5L, T);
+        assertThat(f.digests).first().isEqualTo(applicationList(T));
+        assertThat(f.digests).last().satisfies(d -> assertThat(d.players()).containsExactlyInAnyOrder(5L, T, ME));
         int pushAt = f.indexOf("push");
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildSnapshot(G))).isBetween(0, pushAt);
         assertThat(f.indexOf("invalidate " + REDIS_KEYS.guildOfPlayer(T))).isBetween(0, pushAt);

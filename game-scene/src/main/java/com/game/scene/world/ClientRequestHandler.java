@@ -6,6 +6,7 @@ import static com.game.scene.world.SceneMessageIds.tip;
 
 import com.game.api.proto.ClientForward;
 import com.game.common.RunMode;
+import com.game.common.killswitch.KillSwitch;
 import com.game.contract.MessageIdRegistry;
 import com.game.contract.MessageMethod;
 import com.game.proto.EnterSceneC2SRequest;
@@ -20,7 +21,6 @@ import com.game.proto.PlayerSkillComp;
 import com.game.proto.PlayerSkillListComp;
 import com.game.proto.SceneInfoComp;
 import com.game.proto.SceneInfoRequest;
-import com.game.proto.TipInfoMessage;
 import com.game.proto.TravelToZoneRequest;
 import com.game.scene.metrics.SceneMetrics;
 import com.game.scene.metrics.SceneMetrics.BattleGate;
@@ -66,6 +66,9 @@ import org.slf4j.LoggerFactory;
  *       {@code error_message{1005}}（缺省，没声明的方法都是它），其余照常进处理器（GATED 由服务闸回基线码）。
  *       基线没有中心闸、各系统自己查冻结；Java 收拢到这里、缺省拒绝，漏掉的闸由交出时的快照比对兜底检测。
  *       选目标中（RESOLVING）不冻结，不经这道闸。</li>
+ *   <li><b>热关停</b>（{@link KillSwitch}，architecture.md §4.15）：排在冻结闸与战斗闸之后，按本节点的类型与实例判，
+ *       命中回应答内 {@code error_message{1003}}，应答是 {@code Empty} 的不回；</li>
+ *   <li><b>先读再派发</b>（{@link ReadFirst}）：结果取决于权威数据的方法，过完上面的闸先去读，读有了结果再从查会话起把闸重过一遍；</li>
  * </ul>
  * 处理器按功能注册（{@link SceneFeature}）；本类自己注册场景核心的移动、技能列表（77）、换场景、场景信息、跨 zone 传送（226）
  * （放技能 84 在 {@code SkillFeature}）。
@@ -84,8 +87,12 @@ public final class ClientRequestHandler {
     private static final int ENTER_FAILED = SceneErrorTip.scene_error.kEnterSceneFailed_VALUE;
     private static final int ENTER_CHANGING_SCENE = SceneErrorTip.scene_error.kEnterSceneChangingScene_VALUE;
 
-    private record Registered(Class<? extends Message> requestType, FreezePolicy freeze, BattlePolicy battle,
-                              PlayerRequestHandler<Message> handler) {
+    /**
+     * @param rpcPath   热关停规则匹配用的方法全路径 {@code /proto 包.服务名/方法名}
+     * @param readFirst 派发之前的现读；null = 不用读
+     */
+    private record Registered(Class<? extends Message> requestType, String rpcPath, FreezePolicy freeze, BattlePolicy battle,
+                              ReadFirst<Message> readFirst, PlayerRequestHandler<Message> handler) {
     }
 
     private final SceneWorld world;
@@ -121,8 +128,8 @@ public final class ClientRequestHandler {
         registerCore();
         SceneFeature.Registrar registrar = new SceneFeature.Registrar() {
             @Override
-            public <Q extends Message> void on(String service, String method, Class<Q> requestType,
-                                               FreezePolicy freeze, BattlePolicy battle, PlayerRequestHandler<Q> handler) {
+            public <Q extends Message> void on(String service, String method, Class<Q> requestType, FreezePolicy freeze,
+                                               BattlePolicy battle, ReadFirst<Q> readFirst, PlayerRequestHandler<Q> handler) {
                 if (freeze == FreezePolicy.DROP) {
                     // DROP 在分发处按「移动」计数，只给场景核心的移动上行；玩法功能要么拒（REJECT）要么经服务闸（GATED）
                     throw new IllegalStateException(service + "." + method + " 声明了 DROP：冻结中静默丢只给移动上行");
@@ -130,7 +137,7 @@ public final class ClientRequestHandler {
                 if (battle == BattlePolicy.DROP || battle == BattlePolicy.STOP_ONLY) {
                     throw new IllegalStateException(service + "." + method + " 声明了战斗策略 " + battle + "：只给场景核心的移动上行");
                 }
-                register(registry.requireId(service, method), requestType, freeze, battle, handler);
+                register(registry.requireId(service, method), requestType, freeze, battle, readFirst, handler);
             }
         };
         for (SceneFeature feature : features) {
@@ -210,9 +217,14 @@ public final class ClientRequestHandler {
                 .build());
     }
 
-    @SuppressWarnings("unchecked")
     private <Q extends Message> void register(int messageId, Class<Q> requestType, FreezePolicy freeze, BattlePolicy battle,
                                               PlayerRequestHandler<Q> handler) {
+        register(messageId, requestType, freeze, battle, null, handler);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <Q extends Message> void register(int messageId, Class<Q> requestType, FreezePolicy freeze, BattlePolicy battle,
+                                              ReadFirst<Q> readFirst, PlayerRequestHandler<Q> handler) {
         MessageMethod method = registry.byId(messageId)
                 .orElseThrow(() -> new IllegalStateException("契约里没有消息号 " + messageId));
         if (!method.playerService() || !method.clientService()) {
@@ -235,8 +247,9 @@ public final class ClientRequestHandler {
         if ((battle == BattlePolicy.DROP || battle == BattlePolicy.STOP_ONLY) && !(method.responsePrototype() instanceof Empty)) {
             throw new IllegalStateException(method.key() + " 有应答，战斗策略不能是 " + battle);
         }
-        if (handlers.putIfAbsent(messageId,
-                new Registered(requestType, freeze, battle, (PlayerRequestHandler<Message>) handler)) != null) {
+        String rpcPath = "/" + method.method().getService().getFullName() + "/" + method.methodName();
+        if (handlers.putIfAbsent(messageId, new Registered(requestType, rpcPath, freeze, battle,
+                (ReadFirst<Message>) (ReadFirst<?>) readFirst, (PlayerRequestHandler<Message>) handler)) != null) {
             throw new IllegalStateException(method.key() + " 注册了两次");
         }
     }
@@ -256,6 +269,14 @@ public final class ClientRequestHandler {
     }
 
     public void onClientForward(long linkId, ClientForward forward) {
+        dispatch(linkId, forward, null);
+    }
+
+    /**
+     * @param afterRead 声明了 {@link ReadFirst} 的方法走两遍：第一遍为 null，过完全部闸后改为去读；读有了结果再从头走一遍，
+     *                  这时它是带着读到的内容去处理的处理器，不再读第二次
+     */
+    private void dispatch(long linkId, ClientForward forward, PlayerRequestHandler<Message> afterRead) {
         SessionKey key = new SessionKey(linkId, forward.getSessionId());
         Optional<MessageMethod> foundEarly = registry.byId(forward.getMessageId());
         // 旧场景消息闸（S13）：若 gate 标明该消息在换场景前收到且不在换节点白名单内，严禁在新场景执行（请求回 1003、单向丢弃）。
@@ -342,10 +363,25 @@ public final class ClientRequestHandler {
             // 两种冻结互斥（scene-battle-spec §7.13）：交出冻结按 FreezePolicy，否则战斗在途按 BattlePolicy
             return;
         }
+        Optional<KillSwitch> killSwitch = KillSwitch.global();
+        if (killSwitch.isPresent() && killSwitch.get().blocked(registered.rpcPath()).isPresent()) {
+            // gate 只按 gate 自己的身份判过一遍，点名场景类型或本节点实例的规则在这里生效
+            log.debug("client method blocked by kill switch method={} player={}", method.key(), player.playerId());
+            killSwitch.get().recordBlocked(method.serviceName() + "." + method.methodName());
+            if (hasResponse) {
+                // 不经 replyError：运维主动关的不算服务端故障（rpc_inband_fault）
+                world.sendTo(player, errorContent(method, requestId, SERVICE_UNAVAILABLE));
+            }
+            return;
+        }
         PlayerCall call = new PlayerCall(world, player, method, requestId);
         boolean threw = false;
         try {
-            registered.handler().handle(call, request);
+            if (afterRead == null && registered.readFirst() != null
+                    && registered.readFirst().start(player, request, handler -> dispatch(linkId, forward, handler))) {
+                return;
+            }
+            (afterRead != null ? afterRead : registered.handler()).handle(call, request);
         } catch (RuntimeException e) {
             // 处理器的编程错误：留 ERROR 待修；逻辑线程继续服务其他玩家，下面照常补应答
             threw = true;
@@ -440,10 +476,6 @@ public final class ClientRequestHandler {
     }
 
     /**
-     * 77：{@code skill_list} 必须存在（没有技能也要是空列表，robot 靠它发就绪信号）；{@code error_message} 存在且 id=0。
-     */
-
-    /**
      * 63：按基线顺序校验（契约文档 §4.3；player_scene_handler.cpp:37-171），先回应答（无错 = 已受理、不代表已到达），再换场景：
      * 战斗在途 3023（scene-battle-spec §7.13）→ 换图在途（选目标中 / 镜像取号中 / 冻结中）<b>3014</b> → 三个号全 0 回 3005
      * → 镜像分支（{@code mirror_config_id ≠ 0 且 scene_id = 0}，批次 5.3）→ scene_id 就是当前场景回 3008
@@ -454,7 +486,7 @@ public final class ClientRequestHandler {
      *       任一不满足回 3005、不发 79；否则先回 {@code {0}}，再进 RESOLVING 向 scene-manager 取实例号（{@link SceneWorld#beginMirrorCreate}），
      *       号回来后在本节点建镜像并换入：旁人 51 → 本人 79（镜像 info）/ 21 / 47，同图保留坐标。之后的失败以 23 推送：取号调用失败 {3028}、
      *       scene-manager 拒绝 / 玩家已不在源场景等 {3023}（D5、D6）；在途期间再发 63 回 3014（D4）；</li>
-     *   <li>显式世界线：包含本节点目标在内统一请 manager 预检，拒绝以 23 {3023} 推送；成功后才写共享冷却（5.6）。
+     *   <li>显式世界线：包含本节点目标在内统一请 manager 预检，拒绝以 23 推送：线不可用 3029、满员 3006、冷却中 3030、其余 3023；成功后才写共享冷却（5.6）。
      *       只带地图与按号进本地镜像 / 副本仍同步换场景；只带当前地图时在本节点同图频道里挑最空的（含自己、并列留原地，D17），
      *       挑回原频道 = 受理、不发 79；</li>
      *   <li>远端（批次 5.2，scene-handoff-spec §5.5）：先回 {@code {0}}，再经 scene-manager 选目标、冻结、交出、由 gate 改绑到目标节点
@@ -527,7 +559,7 @@ public final class ClientRequestHandler {
      *   <li>应答类型不是 {@code Empty}：单向消息成功本就不回包，这里不能因为丢弃多出一个包。</li>
      * </ul>
      * 回执是信封错误 {@code MessageContent{message_id = 请求号, id = 请求 id, error_message{1003}}}、不带应答体，与 C++ gate 在 scene 早退时
-     * 补回的、Java gate 转发失败回的（{@code ClientDispatcher.forwardToScene}）同形。按转发帧自己的 (链路, 会话) 原路送回
+     * 补回的、Java gate 转发失败回的（{@code SceneRequestLane}）同形。按转发帧自己的 (链路, 会话) 原路送回
      * （{@link SceneWorld#sendToSession}），不按 player_id 另找会话：只回给发出这条请求的那个 gate 会话，player_id 不符时也一样。
      * 丢弃点都在调处理器之前，处理器没有机会回包或转成延迟应答，所以不会与别的应答重复。
      */
@@ -563,15 +595,15 @@ public final class ClientRequestHandler {
      * 否则放在信封的 {@code MessageContent.error_message}。
      */
     private void replyError(ScenePlayer player, MessageMethod method, long requestId, int tipId) {
+        world.observeTip(method.serviceName(), method.methodName(), tipId);
         world.sendTo(player, errorContent(method, requestId, tipId));
     }
 
     /** {@link #replyError} 下发的那条应答信封。 */
     private static MessageContent errorContent(MessageMethod method, long requestId, int tipId) {
         Message prototype = method.responsePrototype();
-        FieldDescriptor field = prototype.getDescriptorForType().findFieldByName("error_message");
-        if (field != null && field.getJavaType() == FieldDescriptor.JavaType.MESSAGE
-                && field.getMessageType().getFullName().equals(TipInfoMessage.getDescriptor().getFullName())) {
+        FieldDescriptor field = SceneMessageIds.tipField(prototype);
+        if (field != null) {
             Message response = prototype.toBuilder().setField(field, tip(tipId)).build();
             return reply(method.messageId(), requestId, response);
         }

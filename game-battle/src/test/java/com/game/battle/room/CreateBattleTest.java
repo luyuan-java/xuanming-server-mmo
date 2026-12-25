@@ -23,10 +23,15 @@ import com.game.proto.eBattleOutcome;
 import com.game.proto.eBattleTicketRole;
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 /** CreateBattle 的判定顺序与插表后的副作用顺序（基线 {@code room.cpp:486-632}；battle-node-spec §4.3、§13.2）。 */
+@ExtendWith(OutputCaptureExtension.class)
 class CreateBattleTest {
 
     private final RoomHarness h = new RoomHarness();
@@ -59,7 +64,7 @@ class CreateBattleTest {
     }
 
     @Test
-    void 开局包_回合1_截止为now加6秒_本人道具_他人冷却为空() throws Exception {
+    void 开局包_回合1_截止为now加手动窗口_本人道具_他人冷却为空() throws Exception {
         h.create(h.pvp(1002, A, B));
 
         List<MessageContent> frames = h.lobbyFrames(A);
@@ -84,7 +89,9 @@ class CreateBattleTest {
         assertThat(start.getState().getBattleId()).isEqualTo(1002);
         assertThat(start.getState().getRoundIndex()).isEqualTo(1);
         assertThat(start.getState().getOutcome()).isEqualTo(eBattleOutcome.BATTLE_OUTCOME_ONGOING);
-        assertThat(start.getState().getActionDeadlineMs()).as("第一回合恒为 6 s").isEqualTo(h.now() + 6000);
+        assertThat(start.getState().getActionWindowStartMs()).as("首回合无上一回合演出").isEqualTo(h.now());
+        assertThat(start.getState().getActionDeadlineMs()).as("第一回合恒为完整手动窗口")
+                .isEqualTo(h.now() + com.game.battle.engine.BattleConstants.ACTION_TIMEOUT_MS);
         assertThat(start.getState().getPendingActorIdsList()).containsExactly(A, B);
         assertThat(start.getState().getSelfItemsList()).singleElement()
                 .satisfies(item -> assertThat(item.getItemTableId()).isEqualTo(FakeBattleData.ITEM_POTION));
@@ -112,6 +119,36 @@ class CreateBattleTest {
     }
 
     @Test
+    void 故障点动作只在新建成功的末尾执行_幂等命中与拒绝都不到() {
+        List<Long> fired = new ArrayList<>();
+        h.service().setBeforeCreateBattleReply(battleId -> {
+            assertThat(h.trace()).as("开局公告与确认已交给出站口").containsExactly("lobby:5001:177,143", "confirm:5001");
+            fired.add(battleId);
+        });
+
+        createRaw(h.pve(0, A));
+        assertThat(fired).isEmpty();
+        h.create(h.pve(1020, A));
+        createRaw(h.pve(1020, A));
+
+        assertThat(fired).containsExactly(1020L);
+    }
+
+    @Test
+    void 守旗阵托管快照对不上的部分逐条告警_照常开局(CapturedOutput output) {
+        CreateBattleRequest.Builder request = h.pvp(1021, A, B);
+        request.getPlayersBuilder(0).addPetsBuilder().setPetId(88).setOwnerPlayerId(A).setLevel(30)
+                .setMaxHealth(1000).getBaseAttributesBuilder().setHealth(1000);
+        request.getPlayersBuilder(1).setAiControlled(true).addPetsBuilder().setPetId(88).setOwnerPlayerId(B).setLevel(30)
+                .setMaxHealth(1000).getBaseAttributesBuilder().setHealth(1000);
+
+        h.create(request);
+
+        assertThat(output.getOut()).contains("[battle] stale guild garrison snapshot battle_id=1021 "
+                + "detail=garrison snapshot pet skipped: player_id=5002 pet_id=88");
+    }
+
+    @Test
     void battle_id为0或没有玩家回1005() {
         CreateBattleResponse zeroId = createRaw(h.pve(0, A));
         CreateBattleResponse noPlayers = createRaw(h.pve(1004, A).clearPlayers());
@@ -136,6 +173,25 @@ class CreateBattleTest {
         assertThat(createRaw(noScene).getErrorMessage().getId()).isEqualTo(1005);
         assertNoSideEffects();
         assertThat(h.counter("game.battle.fingerprint.mismatch", "mode", "enforce")).as("没走到指纹闸").isZero();
+    }
+
+    // 基线 OnlyAnOfflineHostedPlayerMayLackAGateRoute（battle_observer_contract_test.cpp）；不是托管的人缺 gate 路由见上一条
+    @Test
+    void 开战时离线托管的人可以没有gate路由_scene路由照样不能缺() {
+        BattleRouting noGate = RoomHarness.routing(A).toBuilder()
+                .clearSessionId().clearGateNodeId().clearGateInstanceId().build();
+        CreateBattleRequest.Builder request = h.pvp(1022, A, B);
+        request.getPlayersBuilder(0).setOfflineHosted(true).setRouting(noGate.toBuilder().clearSceneInstanceId());
+        assertThat(createRaw(request).getErrorMessage().getId()).as("托管的人也要靠 scene 路由收确认与结算").isEqualTo(1005);
+        assertNoSideEffects();
+
+        request.getPlayersBuilder(0).setRouting(noGate);
+        h.create(request);
+
+        assertThat(h.service().room(1022).engine.buildStateSnapshot().getActorsList())
+                .filteredOn(actor -> actor.getActorId() == A || actor.getActorId() == B)
+                .extracting(BattleActorState::getIsAuto)
+                .containsExactly(true, false);
     }
 
     @Test

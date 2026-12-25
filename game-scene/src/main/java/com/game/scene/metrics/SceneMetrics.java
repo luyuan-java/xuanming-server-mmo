@@ -2,6 +2,11 @@ package com.game.scene.metrics;
 
 import com.game.api.asset.AssetRpc;
 import com.game.api.proto.NodeLinkFrame;
+import com.game.common.workshard.LoopLiveness;
+import com.game.discovery.workshard.LoopLivenessMeters;
+import com.game.proto.TeamFollowStopReason;
+import com.game.scene.inbox.PlayerInboxRuntime.DeferReason;
+import com.game.scene.inbox.PlayerInboxRuntime.HaltReason;
 import io.micrometer.core.instrument.Clock;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -19,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.DoubleSupplier;
@@ -57,6 +63,9 @@ public final class SceneMetrics {
     /** 周期存盘单次回调慢回调阈值（10 ms，对齐 mmorpg save_timing_stats.h 初值）。 */
     public static final long PERIODIC_SAVE_SLOW_THRESHOLD_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
     static final String AOI_CHANGES = "game.scene.aoi.changes";
+    static final String AOI_LOAD_STEP_UTILIZATION = "game.scene.aoi.load.step.utilization.percent";
+    static final String AOI_LOAD_PRESSURE = "game.scene.aoi.load.pressure.percent";
+    static final String AOI_LOAD_TRIMMED = "game.scene.aoi.load.trimmed.entries";
     static final String STORAGE_WRITES = "game.scene.storage.writes";
     static final String GATE_LINKS = "game.scene.gate.links";
     static final String LINK_FRAMES = "game.scene.link.frames";
@@ -64,8 +73,15 @@ public final class SceneMetrics {
     static final String LINK_PAUSES = "game.scene.link.backpressure.pauses";
     /** 存储线程池的 Micrometer 标准线程池指标（{@code executor_*}）的 {@code name} 标签。 */
     static final String STORAGE_EXECUTOR_NAME = "scene-storage";
-    static final String AUDIT_RECORDS = "game.scene.audit.records";
-    static final String AUDIT_EXECUTOR_NAME = "scene-audit";
+    static final String AUDIT_OUTBOX_DROPPED = "game.scene.audit.outbox.dropped";
+    static final String INBOX_CONSUMER_ENABLED = "game.scene.inbox.consumer.enabled";
+    static final String INBOX_REGISTRY_BROKEN = "game.scene.inbox.registry.broken";
+    static final String INBOX_HALTED_PLAYER_DOMAINS = "game.scene.inbox.halted.player.domains";
+    static final String INBOX_LEDGER_INVALID_PLAYERS = "game.scene.inbox.ledger.invalid.players";
+    static final String INBOX_EVENTS = "game.scene.inbox.events";
+    static final String INBOX_DEFERRAL_STARTS = "game.scene.inbox.deferral.starts";
+    static final String INBOX_LEAVE_ACK = "game.scene.inbox.leave.ack";
+    static final String MAIL_OUTBOX_STUCK = "game.scene.mail.outbox.stuck";
     static final String GAIN_BLOCK_ENTRIES = "game.scene.gain.block.entries";
     static final String GAIN_BLOCK_SYNC_AGE = "game.scene.gain.block.sync.age";
     static final String GAIN_BLOCK_SYNC_FAILURES = "game.scene.gain.block.sync.failures";
@@ -74,6 +90,9 @@ public final class SceneMetrics {
     static final String SKILL_RELEASES = "game.scene.skill.releases";
     static final String SKILL_INTERRUPTS = "game.scene.skill.interrupts";
     static final String TEAM_FOLLOW = "game.scene.team.follow";
+    static final String TEAM_FOLLOW_EVENTS = "game.scene.team.follow.events";
+    static final String TEAM_FOLLOW_ATTACHED = "game.scene.team.follow.attached";
+    static final String HOSTED_ROLES = "game.scene.hosted.roles";
     static final String ASSET_OPS = "game.scene.asset.ops";
     static final String ASSET_OPS_INFLIGHT = "game.scene.asset.ops.inflight";
     /** 资产通道回写线程池（把 Dubbo 应答切出逻辑线程）的 {@code executor_*} 指标 {@code name} 标签。 */
@@ -100,6 +119,8 @@ public final class SceneMetrics {
     static final String MIRROR_REQUESTS = "game.scene.mirror.requests";
     static final String MIRROR_RESOLVES = "game.scene.mirror.resolves";
     static final String ADMIN_REQUESTS = "game.scene.admin.requests";
+    /** 不带 {@code game.scene} 前缀：与 Go 的 serverbase、C++ 场景节点同名（导出 {@code rpc_inband_fault_total}），一条查询覆盖三边。 */
+    static final String INBAND_FAULTS = "rpc.inband.fault";
     /** 管理口指标的 op 标签（只取已知接口，任意路径都不得变成标签值）。 */
     public static final String ADMIN_OP_INSTANCE_CREATE = "instance_create";
     public static final String ADMIN_OP_INSTANCE_DESTROY = "instance_destroy";
@@ -155,21 +176,16 @@ public final class SceneMetrics {
         OK,
         /** 技能不存在或未拥有（1001）。 */
         UNKNOWN_SKILL,
-        /** 目标不合法（7001）。 */
+        /** 目标不合法（没有目标或查无此人 7001；别的玩家 7002）。 */
         INVALID_TARGET,
         /** 冷却中（7003）。 */
         COOLDOWN,
         /** 施法 / 引导 / 后摇中且新技能不能打断（7000）。 */
         UNINTERRUPTIBLE,
-        /** 行为互斥表 / 战斗状态 / 技能许可表拒绝（表里的提示码）。 */
+        /** 行为互斥表 / 战斗状态 / 技能许可表拒绝（表里的提示码），以及交接冻结中、被动与回合制技能不能实时施放（7004）。 */
         STATE_REJECTED,
-        /**
-         * 施法者在回合制战斗中（7004，scene-battle-spec §7.13）。按两个不同的回码拆成 {@code caster_in_battle} / {@code target_in_battle}
-         * 两个取值（同规格 §9；没有 {@code in_battle} 这个取值，审计 OPS-14）。
-         */
-        CASTER_IN_BATTLE,
-        /** 目标在回合制战斗中（7002；与「不是玩家」的 7001 分开）。见 {@link #CASTER_IN_BATTLE} 的口径说明。 */
-        TARGET_IN_BATTLE
+        /** 施法者在回合制战斗中（7004，scene-battle-spec §7.13；没有 {@code in_battle} 这个取值，审计 OPS-14）。 */
+        CASTER_IN_BATTLE
     }
 
     /** 周期存盘对一个到期玩家的处理（{@code game.scene.periodic.saves{result}}），每人每次到期恰好计一次。 */
@@ -213,7 +229,7 @@ public final class SceneMetrics {
     public enum TeamFollowResult {
         /** 换到了本节点上队长所在的场景实例。 */
         FOLLOWED,
-        /** 已与队长同场景、水平距离不超过 8 m 且双向可见，无需归队。 */
+        /** 已与队长同场景、不归队瞬移：已接上、够近且双向可见，或声明了跟随却暂时接不上（例如还在「战斗」）而留在原地。 */
         SAME_SCENE,
         /** 同场景归队成功（130 原因 5）。 */
         REGROUPED,
@@ -245,6 +261,56 @@ public final class SceneMetrics {
         IN_BATTLE,
         /** 自己的战斗锁存在（或读锁失败，按在途）：不跟随（基线 team.cpp:378-402）。 */
         BATTLE_LOCK
+    }
+
+    /**
+     * 组队跟随队形里发生的事（{@code game.scene.team.follow.events{event, reason}}，主仓 {@code scene_team_follow_events_total}）。
+     * 停止驱动与解散队形的原因取自 {@link TeamFollowStopReason}，不在这里列；一次跟随检查停在哪一步看 {@link TeamFollowResult}。
+     */
+    public enum TeamFollowEvent {
+        /** 没接上：队形已满。 */
+        SKIPPED_FORMATION_FULL("skipped", "formation_full"),
+        /** 托管中的角色想跟却没接上，每 15 秒再查一次。 */
+        RECHECK_HOSTING_HEARTBEAT("recheck", "hosting_heartbeat"),
+        /** 离开本节点的队长去留有了结论，原来跟着他的人再查一次。 */
+        RECHECK_LEADER_SETTLED("recheck", "leader_settled"),
+        INTENT_CLIENT_FOLLOW("intent", "client_follow"),
+        INTENT_CLIENT_LEAVE("intent", "client_leave"),
+        INTENT_OFFLINE_HOSTING("intent", "offline_hosting"),
+        /** 落后太多，直接放进槽位。 */
+        PLACED_FELL_BEHIND("placed", "fell_behind"),
+        /** 队长不是走过去的（瞬移、被拉回远处）：轨迹从新位置重来，全体重新落位。 */
+        RESTARTED("restarted", "none"),
+        /** 队长一直没走成也没回来，不再等他。 */
+        AWAIT_LEADER_EXPIRED("await_leader_expired", "none");
+
+        private final String event;
+        private final String reason;
+
+        TeamFollowEvent(String event, String reason) {
+            this.event = event;
+            this.reason = reason;
+        }
+    }
+
+    /** 队员接到队长身后时怎么落位（{@code game.scene.team.follow.attached{placement}}）：原地接上 / 走到队尾 / 直接放进槽位。 */
+    public enum TeamFollowPlacement { SNAP, WALK, TELEPORT }
+
+    /**
+     * 离线托管角色在本节点上的去留（{@code game.scene.hosted.roles{event}}，主仓 {@code scene_afk_hosting_events_total}）。
+     * 搬走没成的由 login 的归位对账接着管。
+     */
+    public enum HostedRoleEvent {
+        /** 断线时月卡有效，或从别处搬来：在本节点开始托管。 */
+        STARTED,
+        /** 月卡到期或到了可玩时段的截止时刻，退出。 */
+        EXPIRED,
+        /** 搬走：目标节点收下了。 */
+        MOVED,
+        /** 搬走：目标确定没收下，归属已释放。 */
+        MOVE_REFUSED,
+        /** 搬走：没等到目标回话，归属留给租约到期。 */
+        MOVE_UNKNOWN
     }
 
     /** 存储写的种类（{@code game.scene.storage.writes{op}}）。每种只登记它可能出现的结局（不建恒为 0 的组合）。 */
@@ -304,38 +370,50 @@ public final class SceneMetrics {
         SUPERSEDED
     }
 
-    /** 审计记录的种类（{@code game.scene.audit.records{kind}}）。 */
-    public enum AuditKind {
-        /** 资产流水。 */
-        TRANSACTION,
-        /** 玩家快照。 */
-        SNAPSHOT
+    /**
+     * 一条审计记录没能排进发件箱队列、或排进了又被挤掉的原因（{@code game.scene.audit.outbox.dropped{reason}}）。
+     * 资产改动照常生效，流水另写兜底日志 {@code game.audit.fallback}。
+     */
+    public enum AuditDrop {
+        /** 流水没有恰好指名一名玩家，跟不了任何一笔存档。 */
+        NO_SINGLE_PLAYER,
+        /** 单条流水或整档快照超过发件箱一行的上限。 */
+        ENTRY_TOO_LARGE,
+        /** 这名玩家排着的记录到了上限，丢最旧的：他的存档很久没有提交了。 */
+        PLAYER_BUFFER_CAP,
+        /** 发不出全局唯一号（号段租约失效或时钟回拨）。 */
+        NO_ID
     }
 
-    /**
-     * 审计记录的结局（{@code game.scene.audit.records{result}}），每条恰好计一次。除 ACKED 外都已把记录完整写进
-     * 兜底日志 {@code game.audit.fallback}（快照只记元数据）。
-     */
-    public enum AuditResult {
-        /** Kafka 已确认。 */
-        ACKED,
-        /**
-         * 投递失败：Kafka 回调报错——包括 send 时等元数据 / 缓冲超过 max.block.ms（KafkaProducer 对这类错误不抛、直接回调）、
-         * 投递超时、broker 拒绝、停服时没发完。Kafka 不可达时主要计在这里。
-         */
-        DELIVERY_FAILED,
-        /** send 调用本身抛异常：生产者进入致命状态 / 已关闭、线程被中断等（致命状态会丢弃生产者，下次核对重建）。 */
-        SEND_ERROR,
-        /** 审计线程队列满。 */
-        QUEUE_FULL,
-        /** 发不出全局唯一号（号段租约失效或时钟回拨）。 */
-        NO_ID,
-        /** topic 还没核对通过（broker 不可达或分区契约不符）：不发，免得自动建出错的分区数。 */
-        UNVERIFIED,
-        /** 超过大小上限（快照）。 */
-        OVERSIZE,
-        /** 停服时还排在审计线程队列里、来不及发。 */
-        SHUTDOWN_DROPPED
+    /** 收件箱消费端的异常事件（{@code game.scene.inbox.events{event}}），与同名的 {@code metric=inbox_*} 日志一一对应。 */
+    public enum InboxEvent {
+        /** 本二进制不认识的类型或指令：停在这一条、停用该域。 */
+        UNKNOWN_TYPE,
+        /** 重复投递与账本里同一 seq 的记录对不上：什么都不确认、停用该域。 */
+        REPLAY_MISMATCH,
+        /** 确认的回包有一条结果异常，或整次回参数错：停用该域。 */
+        ACK_ANOMALY,
+        /** 同一局战斗结算换了新 seq 再投：只记已应用，不再执行。 */
+        BATTLE_DUPLICATE_REQUEST,
+        /** 拉取时收件箱判本节点已不是归属方：固定退避后重拉。 */
+        STALE_OWNER
+    }
+
+    /** 玩家离开本节点时补发确认的结局（{@code game.scene.inbox.leave.ack{result}}）；没确认成的条目等他下次落地再确认。 */
+    public enum InboxLeaveAck {
+        SENT, NOT_SENT, NOT_DURABLE, FETCH_INFLIGHT, ACK_INFLIGHT, DELIVERED_UNDECIDED
+    }
+
+    /** 待寄邮件寄不出去、重试也不会自己好的原因（{@code game.scene.mail.outbox.stuck{reason}}），每次失败的尝试都计。 */
+    public enum MailOutboxStuck {
+        /** 没接上邮件服务：{@code game.dubbo.mail-url} 或 {@code MAIL_PRODUCER_SECRET_BATTLE} 没配。 */
+        NO_SENDER,
+        /** 本地签名失败，没有发出去。 */
+        SIGN_FAILED,
+        /** 邮件服务不认这个发件方：两边密钥不同，或时钟差超过签名窗口。 */
+        SIGNATURE_REJECTED,
+        /** 附件无效、请求冲突或参数错。 */
+        MAIL_REJECTED
     }
 
     /**
@@ -362,7 +440,9 @@ public final class SceneMetrics {
     public enum ChannelPlanApply {
         APPLIED,
         REJECTED,
-        SKIPPED_LEASE
+        SKIPPED_LEASE,
+        /** 计划里已经没有、因而转为排空的一个本地频道（每个频道计一次；deploy/k8s/scene-ownership-alerts.yaml 引用）。 */
+        ORPHAN_DRAINED
     }
 
     /**
@@ -534,7 +614,8 @@ public final class SceneMetrics {
      * 码与 63 的 3023 不同，所以单列一个取值；裁决 J4）。装备扩展增加 equipment，六个写入口每次拒绝只计一次。
      */
     public enum BattleGate {
-        ENTER_SCENE, SKILL, ATTRIBUTE, PET, BAG_SORT, ASSET, MOVE, DEFAULT, ZONE_TRAVEL, EQUIPMENT, MYSTERY_MERCHANT, SEASON, TRIAL_JOURNAL, SPIRIT_SHOP, REWARDED_AD, TRAVEL_PASS
+        ENTER_SCENE, SKILL, ATTRIBUTE, PET, BAG_SORT, ASSET, MOVE, DEFAULT, ZONE_TRAVEL, EQUIPMENT, MYSTERY_MERCHANT, SEASON, TRIAL_JOURNAL, SPIRIT_SHOP, REWARDED_AD, TRAVEL_PASS,
+        JIANGHU
     }
 
     /** 目标节点上交出进场（{@code PlayerEnter.transfer = true}）的结果（{@code game.scene.transfer.enters{result}}）。 */
@@ -659,14 +740,30 @@ public final class SceneMetrics {
     private final Timer periodicSaveCallback;
     private final Counter periodicSaveSlow;
     private final Map<TeamFollowResult, Counter> teamFollows;
+    private final Map<TeamFollowEvent, Counter> teamFollowEvents;
+    private final Map<TeamFollowStopReason, Counter> teamFollowDetached;
+    private final Map<TeamFollowStopReason, Counter> teamFollowDissolved;
+    private final Map<TeamFollowPlacement, Counter> teamFollowAttached;
+    private final Map<HostedRoleEvent, Counter> hostedRoles;
     private final Counter aoiEntered;
     private final Counter aoiLeft;
+    /** AOI 压力监测的读数（逻辑线程每秒推一次，抓取线程读）。 */
+    private final AtomicInteger aoiStepUtilization = new AtomicInteger();
+    private final AtomicInteger aoiPressure = new AtomicInteger();
+    private final Counter aoiTrimmed;
     private final Map<StorageOp, Map<WriteResult, Timer>> storageWrites;
     private final Map<NodeLinkFrame.BodyCase, Counter> framesIn;
     private final Map<NodeLinkFrame.BodyCase, Counter> framesOut;
     private final Map<LinkDrop, Counter> linkDrops;
     private final Counter linkPauses;
-    private final Map<AuditKind, Map<AuditResult, Counter>> auditRecords;
+    private final Map<AuditDrop, Counter> auditDrops;
+    /** 收件箱停用中的「玩家 × 域」数与账本校验不过的在线玩家数（逻辑线程每秒推一次绝对值，抓取线程读）。 */
+    private final Map<HaltReason, AtomicInteger> inboxHaltedPlayerDomains = new EnumMap<>(HaltReason.class);
+    private final AtomicInteger inboxLedgerInvalidPlayers = new AtomicInteger();
+    private final Map<InboxEvent, Counter> inboxEvents;
+    private final Map<DeferReason, Counter> inboxDeferralStarts;
+    private final Map<InboxLeaveAck, Counter> inboxLeaveAcks;
+    private final Map<MailOutboxStuck, Counter> mailOutboxStuck;
     private final Map<AssetRpc, Map<AssetOpResult, Counter>> assetOps;
     private final Map<ChannelPlanApply, Counter> channelPlanApplies;
     private final Counter channelPlanPollFailures;
@@ -729,8 +826,27 @@ public final class SceneMetrics {
                 .register(registry);
         this.periodicSaves = counters(PeriodicSave.class, PERIODIC_SAVES, "result", "周期存盘对到期玩家的处理（写 / 未变跳过 / 在途跳过 / 存储积压推迟）");
         this.teamFollows = counters(TeamFollowResult.class, TEAM_FOLLOW, "result", "组队跟随检查（进场 / 换场景后读成员关系）的结局");
+        this.teamFollowEvents = new EnumMap<>(TeamFollowEvent.class);
+        for (TeamFollowEvent event : TeamFollowEvent.values()) {
+            teamFollowEvents.put(event, teamFollowEventCounter(event.event, event.reason));
+        }
+        this.teamFollowDetached = teamFollowStopCounters("detached");
+        this.teamFollowDissolved = teamFollowStopCounters("dissolved");
+        this.teamFollowAttached = counters(TeamFollowPlacement.class, TEAM_FOLLOW_ATTACHED, "placement",
+                "Members attached behind their leader: snap (already on the trail), walk (walked to the tail), teleport (put into the slot)");
+        this.hostedRoles = counters(HostedRoleEvent.class, HOSTED_ROLES, "event",
+                "Offline hosted characters on this node: hosting started, expired, moved to another node, move refused, move outcome unknown");
         this.aoiEntered = aoiCounter("enter");
         this.aoiLeft = aoiCounter("leave");
+        Gauge.builder(AOI_LOAD_STEP_UTILIZATION, aoiStepUtilization, AtomicInteger::get)
+                .description("Smoothed simulation step time as a percentage of the fixed step on this scene node")
+                .register(registry);
+        Gauge.builder(AOI_LOAD_PRESSURE, aoiPressure, AtomicInteger::get)
+                .description("AOI pressure applied to interest capacity: 0 means none, 100 means capacity at its floor")
+                .register(registry);
+        this.aoiTrimmed = Counter.builder(AOI_LOAD_TRIMMED)
+                .description("Interest entries trimmed because AOI capacity shrank under pressure")
+                .register(registry);
         this.storageWrites = new EnumMap<>(StorageOp.class);
         for (StorageOp op : StorageOp.values()) {
             EnumMap<WriteResult, Timer> byResult = new EnumMap<>(WriteResult.class);
@@ -750,18 +866,26 @@ public final class SceneMetrics {
         this.linkPauses = Counter.builder(LINK_PAUSES)
                 .description("逻辑线程积压到上限、暂停读取 gate 链路的次数（背压）")
                 .register(registry);
-        this.auditRecords = new EnumMap<>(AuditKind.class);
-        for (AuditKind kind : AuditKind.values()) {
-            EnumMap<AuditResult, Counter> byResult = new EnumMap<>(AuditResult.class);
-            for (AuditResult result : AuditResult.values()) {
-                byResult.put(result, Counter.builder(AUDIT_RECORDS)
-                        .description("审计记录（资产流水 / 玩家快照）发往 Kafka 的结局；非 acked 的已写兜底日志")
-                        .tag("kind", tagValue(kind))
-                        .tag("result", tagValue(result))
-                        .register(registry));
-            }
-            auditRecords.put(kind, byResult);
+        this.auditDrops = counters(AuditDrop.class, AUDIT_OUTBOX_DROPPED, "reason",
+                "Audit records (asset transactions, player snapshots) that never reached the save transaction");
+        for (HaltReason reason : EnumSet.complementOf(EnumSet.of(HaltReason.NONE))) {
+            AtomicInteger count = new AtomicInteger();
+            inboxHaltedPlayerDomains.put(reason, count);
+            Gauge.builder(INBOX_HALTED_PLAYER_DOMAINS, count, AtomicInteger::get)
+                    .description("Player inbox domains halted on this node right now (players times domains)")
+                    .tag("reason", reason.label())
+                    .register(registry);
         }
+        Gauge.builder(INBOX_LEDGER_INVALID_PLAYERS, inboxLedgerInvalidPlayers, AtomicInteger::get)
+                .description("Players on this node whose inbox ledger failed validation at load")
+                .register(registry);
+        this.inboxEvents = counters(InboxEvent.class, INBOX_EVENTS, "event", "Abnormal events in the scene inbox consumer");
+        this.inboxDeferralStarts = counters(DeferReason.class, INBOX_DEFERRAL_STARTS, "reason",
+                "Times an inbox domain started waiting for this reason (repeats of the same reason are not counted)");
+        this.inboxLeaveAcks = counters(InboxLeaveAck.class, INBOX_LEAVE_ACK, "result",
+                "Outcome of the last acknowledgement sent when a player leaves this node");
+        this.mailOutboxStuck = counters(MailOutboxStuck.class, MAIL_OUTBOX_STUCK, "reason",
+                "Outgoing player mail attempts that failed in a way retrying will not fix");
         // 资产通道：rpc × outcome 全部预注册（3 × 7 条，有界），抓取时没有调用过的组合也是 0
         this.assetOps = new EnumMap<>(AssetRpc.class);
         for (AssetRpc rpc : AssetRpc.values()) {
@@ -894,6 +1018,11 @@ public final class SceneMetrics {
                 .register(registry);
     }
 
+    /** 逻辑线程的心跳（{@code game_loop_last_completed_epoch_seconds{service="scene",loop="logic"}}）。 */
+    public LoopLiveness watchLogicLoop(ScheduledExecutorService logic) {
+        return LoopLivenessMeters.watchLogicLoop(registry, "scene", logic);
+    }
+
     public void bindNodeIdentity(IntSupplier identity, IntSupplier evacuating) {
         Gauge.builder("game.scene.node.identity", () -> identity.getAsInt())
                 .description("节点身份：0有效，1挂起，2被占用").register(registry);
@@ -930,11 +1059,6 @@ public final class SceneMetrics {
         new ExecutorServiceMetrics(executor, STORAGE_EXECUTOR_NAME, Tags.empty()).bindTo(registry);
     }
 
-    /** 审计线程池（{@code executor.*{name="scene-audit"}}）：排队长度即发往 Kafka 的积压。 */
-    public void bindAuditExecutor(ExecutorService executor) {
-        new ExecutorServiceMetrics(executor, AUDIT_EXECUTOR_NAME, Tags.empty()).bindTo(registry);
-    }
-
     /**
      * 全服产出封禁名单的同步状态：名单条目数（{@code game.scene.gain.block.entries}）与距上次成功同步的秒数
      * （{@code game.scene.gain.block.sync.age}，同步一直失败时持续增长——名单可能已过时，要告警）。回调在抓取线程上调用，
@@ -959,6 +1083,16 @@ public final class SceneMetrics {
     /** 一次获取被全服产出封禁拒绝（{@code game.scene.gain.blocked{category}}，category 取固定集合）。 */
     public void gainBlocked(String category) {
         Counter.builder(GAIN_BLOCKED).description("被全服产出封禁拒绝的获取").tag("category", category)
+                .register(registry).increment();
+    }
+
+    /**
+     * 回给玩家的一个 tip 码是服务端内部故障（{@code rpc_inband_fault_total{method, code}}，与 {@code rpc_inband_fault} 日志一一对应）。
+     * 取值有界：method 是契约里的客户端方法「服务短名/方法」，code 是 Tip.xlsx 标了 fault 的码。
+     */
+    public void inbandFault(String method, int code) {
+        Counter.builder(INBAND_FAULTS).description("Tip codes sent to players that Tip.xlsx marks as server faults")
+                .tag("method", method).tag("code", Integer.toString(code))
                 .register(registry).increment();
     }
 
@@ -1190,6 +1324,30 @@ public final class SceneMetrics {
         teamFollows.get(result).increment();
     }
 
+    public void teamFollowEvent(TeamFollowEvent event) {
+        teamFollowEvents.get(event).increment();
+    }
+
+    /** 一名队员停止被服务器带着走。 */
+    public void teamFollowDetached(TeamFollowStopReason reason) {
+        teamFollowDetached.get(reason).increment();
+    }
+
+    /** 一支跟随队形解散。 */
+    public void teamFollowDissolved(TeamFollowStopReason reason) {
+        teamFollowDissolved.get(reason).increment();
+    }
+
+    /** 一名队员接到了队长身后。 */
+    public void teamFollowAttached(TeamFollowPlacement placement) {
+        teamFollowAttached.get(placement).increment();
+    }
+
+    /** 离线托管角色的一次去留（逻辑线程）。 */
+    public void hostedRole(HostedRoleEvent event) {
+        hostedRoles.get(event).increment();
+    }
+
     /**
      * 观察者被告知某实体进入视野的次数（{@code game.scene.aoi.changes{change=enter}}）：进场时给进场者的 47 条目、
      * 给看得见进场者的人的 21，以及帧内 47 的条目，一对（观察者, 目标）计一次。瞬移本人只计新增差集，旁人计重建。
@@ -1208,6 +1366,13 @@ public final class SceneMetrics {
         if (pairs > 0) {
             aoiLeft.increment(pairs);
         }
+    }
+
+    /** 服务器压力给 AOI 定的容量（每秒一次）：模拟步利用率、压力两个百分数，以及这次因容量收缩裁掉的条目数。 */
+    public void aoiLoad(int stepUtilizationPercent, int pressurePercent, int trimmedEntries) {
+        aoiStepUtilization.set(stepUtilizationPercent);
+        aoiPressure.set(pressurePercent);
+        aoiTrimmed.increment(trimmedEntries);
     }
 
     // ================================================================ 存储
@@ -1257,9 +1422,47 @@ public final class SceneMetrics {
         linkDrops.get(reason).increment();
     }
 
-    /** 一条审计记录的结局（任意线程，含 Kafka 生产者的回调线程）。 */
-    public void auditRecord(AuditKind kind, AuditResult result) {
-        auditRecords.get(kind).get(result).increment();
+    /** 丢掉一条审计记录。 */
+    public void auditDropped(AuditDrop reason) {
+        auditDrops.get(reason).increment();
+    }
+
+    // ================================================================ 收件箱消费与待寄邮件
+
+    /** 本节点的收件箱消费状态（装配时一次，进程内不变）：配置开关开着没有、消费注册表自检过没过。 */
+    public void bindInboxConsumer(boolean switchedOn, boolean registryBroken) {
+        Gauge.builder(INBOX_CONSUMER_ENABLED, () -> switchedOn ? 1 : 0)
+                .description("Whether game.scene.inbox.consumer-enabled is on for this node")
+                .register(registry);
+        Gauge.builder(INBOX_REGISTRY_BROKEN, () -> registryBroken ? 1 : 0)
+                .description("Whether the inbox consumer registry failed its self-check, which stops inbox consumption on this node")
+                .register(registry);
+    }
+
+    /** 停用中的「玩家 × 域」数，按原因；表里没有的原因归零。 */
+    public void inboxHaltedPlayerDomains(Map<HaltReason, Integer> counts) {
+        inboxHaltedPlayerDomains.forEach((reason, gauge) -> gauge.set(counts.getOrDefault(reason, 0)));
+    }
+
+    public void inboxLedgerInvalidPlayers(int count) {
+        inboxLedgerInvalidPlayers.set(count);
+    }
+
+    public void inboxEvent(InboxEvent event) {
+        inboxEvents.get(event).increment();
+    }
+
+    /** 某个域的延后原因变成了 {@code reason}。 */
+    public void inboxDeferralStarted(DeferReason reason) {
+        inboxDeferralStarts.get(reason).increment();
+    }
+
+    public void inboxLeaveAck(InboxLeaveAck result) {
+        inboxLeaveAcks.get(result).increment();
+    }
+
+    public void mailOutboxStuck(MailOutboxStuck reason) {
+        mailOutboxStuck.get(reason).increment();
     }
 
     // ================================================================ 资产通道（跨进程）
@@ -1300,6 +1503,22 @@ public final class SceneMetrics {
                 .description("视野变化通知（观察者被告知某实体进入 / 离开视野），一对（观察者, 目标）计一次")
                 .tag("change", change)
                 .register(registry);
+    }
+
+    private Counter teamFollowEventCounter(String event, String reason) {
+        return Counter.builder(TEAM_FOLLOW_EVENTS)
+                .description("Team follow events, one per metric=team_follow_* log line; detached and dissolved carry the stop reason sent to clients")
+                .tag("event", event).tag("reason", reason).register(registry);
+    }
+
+    private Map<TeamFollowStopReason, Counter> teamFollowStopCounters(String event) {
+        EnumMap<TeamFollowStopReason, Counter> map = new EnumMap<>(TeamFollowStopReason.class);
+        for (TeamFollowStopReason reason : TeamFollowStopReason.values()) {
+            if (reason != TeamFollowStopReason.UNRECOGNIZED) {
+                map.put(reason, teamFollowEventCounter(event, tagValue(reason).substring("team_follow_stop_reason_".length())));
+            }
+        }
+        return map;
     }
 
     private <E extends Enum<E>> Map<E, Counter> counters(Class<E> type, String name, String tag, String description) {

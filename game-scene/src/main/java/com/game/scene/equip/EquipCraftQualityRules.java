@@ -1,6 +1,7 @@
 package com.game.scene.equip;
 
 import com.game.localization.ServerTextIds;
+import com.game.player.store.state.PlayerCraftState;
 
 /**
  * 装备 5 档词条品相、只升不降第 8 次硬保底打磨、轻量化 3 阶手艺熟练度与主城原子代打纯规则
@@ -24,12 +25,16 @@ public final class EquipCraftQualityRules {
     public static final int UNSEAL_TALISMAN_CONFIG_ID = 3409;
     /** 流派副套继承符：无损继承强化等级至同部位副套（目标转绑定）。 */
     public static final int INHERIT_TALISMAN_CONFIG_ID = 3410;
+    /** 封卷道籍：没绑定的常规技能书封进去才能进背包、交易、寄售、应募求购。 */
+    public static final int SEALED_SKILL_BOOK_CONFIG_ID = 3414;
     /** 天工淬灵符：+11~+15 官方 7:3 永久绑定淬炼主材。 */
     public static final int REFINE_TALISMAN_CONFIG_ID = 3421;
 
     public static final int MIN_QUALITY_TIER = 1;
     public static final int MAX_QUALITY_TIER = 5;
     public static final int POLISH_PITY_LIMIT = 8;
+    /** 一次连磨最多的手数：第 8 手必出极品，再多没有意义。 */
+    public static final int MAX_BATCH_POLISH_ATTEMPTS = POLISH_PITY_LIMIT;
     /** G02 速度词条豁免品相随机，固定满值。 */
     public static final int SPEED_AFFIX_EFFECT = 4;
     public static final int QUALITY_WEIGHT_TOTAL_BPS = 10_000;
@@ -74,6 +79,12 @@ public final class EquipCraftQualityRules {
     public static final int SCROLL_BONUS_FRAGMENTS_COUNT = 2;
     /** 永久技能稀世占比硬红线 <= 10%。 */
     public static final int MAX_RARE_SKILL_RATIO_BPS = 1000;
+    /** 卷宗收集里程碑：小成 = 解锁过半（向上取整），圆满 = 全部解锁；奖励都是绑定残页。 */
+    public static final int SCROLL_MILESTONE_HALF_TIER = 1;
+    public static final int SCROLL_MILESTONE_FULL_TIER = 2;
+    public static final int SCROLL_MILESTONE_HALF_REWARD_FRAGMENTS = 20;
+    public static final int SCROLL_MILESTONE_FULL_REWARD_FRAGMENTS = 40;
+    public static final int MAX_BATCH_DISMANTLE_COUNT = 20;
 
     // ── V2 名匠口碑、6 档零属性雅号与西市 24h 极品热榜 Top 3 ──
     public static final int MAX_MASTER_SHOWCASE_TAG = 4;
@@ -109,16 +120,6 @@ public final class EquipCraftQualityRules {
             case 3 -> 90;
             case 4 -> 95;
             default -> 100;
-        };
-    }
-
-    public static String defaultQualityName(int tier) {
-        return switch (tier) {
-            case 1 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_COMMON);
-            case 2 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_FINE);
-            case 3 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_SUPERIOR);
-            case 4 -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_RARE);
-            default -> ServerTextIds.encode(ServerTextIds.SERVER_EQUIP_QUALITY_SUPREME);
         };
     }
 
@@ -197,6 +198,11 @@ public final class EquipCraftQualityRules {
         };
     }
 
+    /** 里程碑在已领位图里的位号（字节内低位在前，与 {@link java.util.BitSet} 同布局）。 */
+    public static int scrollMilestoneBitIndex(int scrollId, int milestoneTier) {
+        return (scrollId - 1) * 2 + (milestoneTier - 1);
+    }
+
     public static boolean validProxyFee(long grossFee) {
         return Long.compareUnsigned(grossFee, PROXY_FEE_MIN_GOLD) >= 0
                 && Long.compareUnsigned(grossFee, PROXY_FEE_MAX_GOLD) <= 0;
@@ -214,18 +220,6 @@ public final class EquipCraftQualityRules {
         return Long.compareUnsigned(grossFee, tax) > 0 ? grossFee - tax : 0L;
     }
 
-    public static String craftTitleName(int titleId) {
-        return switch (titleId) {
-            case 1 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_FORGE_MASTER);
-            case 2 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_BAILIAN_MASTER);
-            case 3 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_TIANGONG_SMITH);
-            case 4 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_SCROLL_MASTER);
-            case 5 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_WANJUAN_SAGE);
-            case 6 -> ServerTextIds.encode(ServerTextIds.SERVER_CRAFT_TITLE_DUAL_TIANGONG);
-            default -> "";
-        };
-    }
-
     public static boolean isCraftTitleUnlocked(int titleId, int forgeExp, int scrollExp,
                                                int supremeForgedCount, int rareBooksCraftedCount,
                                                int proxyOrdersCompleted) {
@@ -241,6 +235,13 @@ public final class EquipCraftQualityRules {
             case 6 -> forgeMaster && scrollMaster;
             default -> false;
         };
+    }
+
+    /** 此刻佩戴的雅号；没佩戴、或佩戴的那个条件已不满足为 0。雅号的字由客户端按这个 ID 出。 */
+    public static int activeCraftTitleId(PlayerCraftState craft) {
+        int id = craft.getEquippedCraftTitleId();
+        return isCraftTitleUnlocked(id, craft.getForgeMasteryExp(), craft.getScrollMasteryExp(), craft.getSupremeForgedCount(),
+                craft.getRareBooksCraftedCount(), craft.getProxyOrdersCompleted()) ? id : 0;
     }
 
     public static java.util.List<Integer> unlockedCraftTitleIds(int forgeExp, int scrollExp,

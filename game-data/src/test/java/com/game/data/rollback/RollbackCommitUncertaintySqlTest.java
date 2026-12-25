@@ -51,7 +51,7 @@ class RollbackCommitUncertaintySqlTest {
                 };
             });
             var request = new RollbackRequest.Body("players", List.of(Long.toString(player)), null, null,
-                    Long.toString(snapshot), null, null, null, false, false, "提交确认丢失回归", false);
+                    Long.toString(snapshot), null, null, null, false, false, "提交确认丢失回归", false, null);
             var job = h.await(h.submit(request, "commit-unknown"));
 
             assertThat(h.guildCalls).hasSize(2);

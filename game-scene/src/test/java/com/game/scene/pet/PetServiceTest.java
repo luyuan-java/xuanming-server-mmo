@@ -8,6 +8,7 @@ import com.game.player.store.state.PlayerState;
 import com.game.proto.PetDimensionInfo;
 import com.game.proto.PetInfo;
 import com.game.proto.PetListInfo;
+import com.game.proto.SavePetSquadPresetRequest;
 import com.game.scene.audit.AssetAudit.Reason;
 import com.game.scene.currency.CurrencyService;
 import com.game.scene.player.PlayerPets;
@@ -20,6 +21,7 @@ import com.game.scene.world.WorldTestAccess;
 import com.game.table.ConfigTables;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -149,7 +151,7 @@ class PetServiceTest {
 
         PetInfo pet = info(petId);
         assertThat(pet.getPetTableId()).isEqualTo(PetService.STARTER_PET_TABLE_ID);
-        assertThat(pet.getName()).isEqualTo("绛铃");
+        assertThat(pet.getName()).as("没起过名：客户端按种类号显示本地化的种类名").isEmpty();
         assertThat(pet.getLevel()).isEqualTo(1);
         assertThat(pet.getIsActive()).isFalse();
         assertThat(pet.getPoolId()).isEqualTo(4);
@@ -201,7 +203,7 @@ class PetServiceTest {
         assertThat(pet.getPetTableId()).isEqualTo(petTableId);
         assertThat(pet.getModelId()).isEqualTo(1000 + petTableId);
         assertThat(pet.getIsActive()).isTrue();
-        assertThat(pet.getName()).isEqualTo(tables.pet(petTableId).getName());
+        assertThat(pet.getName()).isEmpty();
         assertThat(service.buildBattleSnapshot(player)).singleElement().satisfies(snapshot -> {
             assertThat(snapshot.getPetId()).isEqualTo(petId);
             assertThat(snapshot.getOwnerPlayerId()).isEqualTo(PLAYER);
@@ -244,14 +246,27 @@ class PetServiceTest {
         PetService.Suggestion suggestion = service.autoAllocate(player, petId);
 
         assertThat(suggestion.tip()).isZero();
-        assertThat(suggestion.suggested()).containsExactly(Map.entry(401, 2L), Map.entry(402, 0L), Map.entry(403, 3L),
-                Map.entry(404, 0L));
+        assertThat(suggestion.suggested()).as("绛铃的方案是 5 号宝宝法系：灵力为主").containsExactly(Map.entry(401, 2L),
+                Map.entry(402, 3L), Map.entry(403, 0L), Map.entry(404, 0L));
         assertThat(info(petId).getRemainingPoints()).as("只算不落").isEqualTo(5);
         assertThat(service.autoAllocate(player, 777).tip()).isEqualTo(26000);
 
         setLevel(30);
         assertThat(service.autoAllocate(player, petId).suggested()).containsExactly(Map.entry(401, 50L),
-                Map.entry(402, 0L), Map.entry(403, 75L), Map.entry(404, 25L));
+                Map.entry(402, 75L), Map.entry(403, 0L), Map.entry(404, 25L));
+    }
+
+    /** 种类没指定方案、或指定的不是宝宝池的行（1 号是人物方案）：都用 4 号通用方案（力量为主）。 */
+    @Test
+    void 种类没指定加点方案或指错池_用通用方案() {
+        long petId = grant(PetService.STARTER_PET_TABLE_ID);
+        for (int planId : List.of(0, 1)) {
+            var species = tables.pet(PetService.STARTER_PET_TABLE_ID).toBuilder().setAutoPlanId(planId).build();
+            var generic = new PetService(new PetTables(Map.of(PetService.STARTER_PET_TABLE_ID, species), null, tables.pool(),
+                    tables.dimensions(), tables.autoPlan()), new CurrencyService(audit), count -> null, clock, LOWEST);
+            assertThat(generic.autoAllocate(player, petId).suggested()).containsExactly(Map.entry(401, 2L),
+                    Map.entry(402, 0L), Map.entry(403, 3L), Map.entry(404, 0L));
+        }
     }
 
     @Test
@@ -318,9 +333,9 @@ class PetServiceTest {
         long petId = grant(PetService.STARTER_PET_TABLE_ID);
         assertThat(service.rename(player, 777, "   ")).isEqualTo(26007);
         assertThat(service.rename(player, petId, "一二三四五六七八九")).as("超 8 个码点").isEqualTo(26007);
-        assertThat(service.rename(player, petId, "绛铃")).as("与种类名相同").isEqualTo(26015);
         assertThat(service.rename(player, 777, "小白")).isEqualTo(26000);
         assertThat(service.rename(player, petId, "小白")).isEqualTo(26013);
+        assertThat(service.rename(player, petId, "绛铃")).as("没起过名时起成种类名也是改名，照样要金币").isEqualTo(26013);
         player.wallet().add(Wallet.GOLD, 200);
         assertThat(service.rename(player, petId, "小白")).isZero();
         assertThat(info(petId).getName()).isEqualTo("小白");
@@ -377,8 +392,134 @@ class PetServiceTest {
         assertThat(player.pets().find(petId).allocated(403)).isEqualTo(150);
     }
 
+    /** 进场一只指定存档的绛铃（号 5，出战中），返回服务加载后的实例。 */
+    private Pet load(int ownerLevel, int petLevel, Map<Integer, Integer> allocated) {
+        player = WorldTestAccess.player(PLAYER, ownerLevel, PlayerState.newBuilder().setPets(PetState.newBuilder()
+                .addPets(PetEntry.newBuilder().setPetId(5).setPetTableId(PetService.STARTER_PET_TABLE_ID).setLevel(petLevel)
+                        .setHealth(300).setMana(200).putAllAllocated(allocated)
+                        .putAptitude(401, 8000).putAptitude(402, 10000).putAptitude(403, 7000).putAptitude(404, 11000))
+                .setActivePetId(5)).build());
+        service.initializeOnLoad(player);
+        return player.pets().find(5);
+    }
+
+    private PetDimensionInfo strength() {
+        return info(5).getDimensionsList().stream().filter(d -> d.getDimensionId() == 403).findFirst().orElseThrow();
+    }
+
     @Test
-    void 加载_纠正悬空的出战号_清掉不属于宝宝池的维度_按旧等级换算当前值() {
+    void 超额的加点留着但不生效_点数够了原样恢复() {
+        load(30, 30, Map.of());
+        PetInfo clean = info(5);
+        long naturalStrength = strength().getValue();
+
+        Pet pet = load(30, 30, Map.of(403, 151));
+
+        PetInfo over = info(5);
+        assertThat(over.getRemainingPoints()).isZero();
+        assertThat(over.getResetCostGold()).isZero();
+        assertThat(over.getDerived()).as("150 点的池装不下 151：整池按 0 算").isEqualTo(clean.getDerived());
+        assertThat(strength().getAllocated()).as("列表照发存储的加点").isEqualTo(151);
+        assertThat(strength().getValue()).isEqualTo(naturalStrength);
+        assertThat(service.allocate(player, 5, Map.of(401, 1L))).isEqualTo(26009);
+
+        setLevel(31);
+        assertThat(pet.allocatedView()).isEqualTo(Map.of(403, 151L));
+        assertThat(info(5).getRemainingPoints()).isEqualTo(4);
+        assertThat(info(5).getDerived().getPhysicalAttack()).isGreaterThan(clean.getDerived().getPhysicalAttack());
+    }
+
+    @Test
+    void 不生效时洗点免费_二级属性与当前气血不变() {
+        load(30, 30, Map.of(403, 151));
+        PetInfo before = info(5);
+
+        assertThat(service.reset(player, 5)).isZero();
+
+        assertThat(info(5).getDerived()).isEqualTo(before.getDerived());
+        assertThat(info(5).getRemainingPoints()).isEqualTo(150);
+        assertThat(info(5).getResetCostGold()).isEqualTo(300);
+        assertThat(audit.currencies).isEmpty();
+    }
+
+    @Test
+    void 不认识的维度计入已用_不能挪到别处_洗点只清认识的_只剩它时回26015不扣费() {
+        Pet pet = load(30, 30, Map.of(403, 50, 999, 30));
+        player.wallet().add(Wallet.GOLD, 1000);
+
+        assertThat(info(5).getRemainingPoints()).isEqualTo(70);
+        assertThat(service.allocate(player, 5, Map.of(401, 71L))).isEqualTo(26009);
+        assertThat(service.autoAllocate(player, 5).suggested().values().stream().mapToLong(Long::longValue).sum())
+                .as("50 + 剩下的 70").isEqualTo(120);
+        assertThat(service.allocate(player, 5, Map.of(401, 70L))).isZero();
+
+        assertThat(service.reset(player, 5)).isZero();
+        assertThat(pet.allocatedView()).isEqualTo(Map.of(999, 30L));
+        assertThat(info(5).getRemainingPoints()).isEqualTo(120);
+        assertThat(service.reset(player, 5)).isEqualTo(26015);
+        assertThat(player.wallet().balance(Wallet.GOLD)).as("只收了第一次的 300").isEqualTo(700);
+    }
+
+    /** 调高种类上限后回滚：存储等级原样留着，玩法按本版本上限算。 */
+    @Test
+    void 存储等级超过种类上限_按上限生效_存储值不动() {
+        var species = tables.pet(PetService.STARTER_PET_TABLE_ID).toBuilder().setLevelCap(20).build();
+        service = new PetService(new PetTables(Map.of(PetService.STARTER_PET_TABLE_ID, species), null, tables.pool(),
+                tables.dimensions(), tables.autoPlan()), new CurrencyService(audit), count -> null, clock, LOWEST);
+
+        Pet pet = load(20, 30, Map.of(403, 100));
+
+        assertThat(pet.level()).isEqualTo(30);
+        PetInfo info = info(5);
+        assertThat(info.getLevel()).isEqualTo(20);
+        assertThat(info.getTotalPoints()).isEqualTo(100);
+        assertThat(info.getRemainingPoints()).isZero();
+        assertThat(info.getResetCostGold()).as("20 级低于 30 级的收费门槛").isZero();
+        assertThat(service.buildBattleSnapshot(player)).singleElement().satisfies(s -> assertThat(s.getLevel()).isEqualTo(20));
+        assertThat(service.recall(player)).isZero();
+        assertThat(service.summon(player, 5)).as("主人 20 级带得动按 20 级生效的宝宝").isZero();
+    }
+
+    @Test
+    void 主人等级低于出战宝宝_加载不改出战号但带不进战斗_等级变化时才取消() {
+        load(10, 30, Map.of());
+        assertThat(player.pets().activePetId()).isEqualTo(5);
+        assertThat(service.buildBattleSnapshot(player)).isEmpty();
+
+        setLevel(11);
+        assertThat(player.pets().activePetId()).isZero();
+    }
+
+    @Test
+    void 编队预设_越界槽位标签与重复宝宝拒绝_首位召唤被拒时预设照样留着() {
+        long fox = grant(PetService.STARTER_PET_TABLE_ID);
+        long highLevelPet = grant(16);
+
+        assertThat(saveSquad(-1, 0, false, fox)).as("0xFFFFFFFF 读成负数，不能绕过上限").isEqualTo(1005);
+        assertThat(saveSquad(6, 0, false, fox)).isEqualTo(1005);
+        assertThat(saveSquad(1, -1, false, fox)).isEqualTo(1005);
+        assertThat(saveSquad(1, 4, false, fox)).isEqualTo(1005);
+        assertThat(saveSquad(1, 0, false, fox, fox)).isEqualTo(1005);
+        assertThat(saveSquad(1, 0, false, fox, highLevelPet, 777, 778)).as("超过 3 只先于找宝宝").isEqualTo(1005);
+        assertThat(saveSquad(1, 0, false, 0)).isEqualTo(26000);
+        assertThat(player.pets().squadPresets()).isEmpty();
+
+        assertThat(saveSquad(1, 2, true, fox)).isZero();
+        assertThat(player.pets().activePetId()).isEqualTo(fox);
+        assertThat(saveSquad(1, 2, true, fox)).as("首位已经出战，不再召唤").isZero();
+        assertThat(saveSquad(2, 1, true, highLevelPet)).as("月弦师要主人 10 级").isEqualTo(26003);
+        assertThat(player.pets().squadPresets().get(2).getPetIdsList()).containsExactly(highLevelPet);
+        assertThat(player.pets().activePetId()).isEqualTo(fox);
+    }
+
+    private int saveSquad(int slotId, int tag, boolean summonFirst, long... petIds) {
+        return service.saveSquadPreset(player, SavePetSquadPresetRequest.newBuilder().setSlotId(slotId).setTag(tag)
+                .setSummonFirst(summonFirst).addAllPetIds(Arrays.stream(petIds).boxed().toList()).build())
+                .getErrorMessage().getId();
+    }
+
+    @Test
+    void 加载_纠正悬空的出战号_不属于宝宝池的维度原样留着只计入已用_按旧等级换算当前值() {
         PetState saved = PetState.newBuilder()
                 .addPets(PetEntry.newBuilder().setPetId(5).setPetTableId(PetService.STARTER_PET_TABLE_ID).setLevel(1).setHealth(500).setMana(830)
                         .putAllocated(401, 2).putAllocated(103, 7)
@@ -392,9 +533,10 @@ class PetServiceTest {
         PlayerPets pets = player.pets();
         assertThat(pets.activePetId()).isZero();
         Pet pet = pets.find(5);
-        assertThat(pet.allocatedView()).containsExactly(Map.entry(401, 2L));
+        assertThat(pet.allocatedView()).isEqualTo(Map.of(103, 7L, 401, 2L));
         assertThat(pet.level()).isEqualTo(30);
         PetInfo info = info(5);
+        assertThat(info.getRemainingPoints()).as("150 − 2 − 7").isEqualTo(141);
         assertThat(info.getDerived().getHealth()).as("满血按比例换算到新上限仍是满").isEqualTo(info.getDerived().getMaxHealth());
     }
 

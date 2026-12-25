@@ -1,8 +1,10 @@
 package com.game.data;
 
 import com.game.common.startup.ClockCheck;
+import com.game.discovery.namespace.GameNamespaceBinder;
+import com.game.discovery.startup.ServiceLauncher;
+import com.game.pbmysql.SchemaMigration;
 import com.game.player.store.PlayerStoreAutoConfiguration;
-import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 /**
@@ -16,7 +18,9 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 public class DataApplication {
 
     public static void main(String[] args) {
+        SchemaMigration.exitIfRequested("game-data", args, () -> GameNamespaceBinder.bind(System.getProperties(), System.getenv()).namespace(),
+                DataConfiguration::tables, DataConfiguration.AUDIT_TABLES);
         ClockCheck.mustPass("game-data");
-        SpringApplication.run(DataApplication.class, args);
+        ServiceLauncher.run(DataApplication.class, args);
     }
 }

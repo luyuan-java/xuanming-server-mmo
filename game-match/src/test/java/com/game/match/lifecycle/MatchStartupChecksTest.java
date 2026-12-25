@@ -7,38 +7,15 @@ import com.game.api.match.MatchBudgets;
 import com.game.discovery.RedisProperties;
 import com.game.match.lifecycle.MatchStartupChecks.Hops;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
 
 /**
- * 启动门禁里对照配置表与预算的几项（match-spec §9.8 第 3、4 步，§9.6 末「启动断言」）：PVE 组队人数表的副本 id 必须在 Dungeon 表里；
+ * 启动门禁里的预算断言（match-spec §9.8 第 4 步，§9.6 末「启动断言」）：
  * Redis 单条命令最坏耗时 ≤ 6100 ms、各跳超时 ≤ 3 / 5 / 3 / 3 s；matched TTL 表仍是基线的 42 / 48 / 54 / 60 / 66 / 96。
  */
 class MatchStartupChecksTest {
 
-    private static final Set<Integer> DUNGEONS = Set.of(1, 2, 3);
     private static final Hops CURRENT = Hops.current();
-
-    // ================================================================ PVE 组队人数表
-
-    @Test
-    void 人数表的副本id都在Dungeon表里_通过() {
-        assertThat(MatchStartupChecks.teamSizeViolations(Map.of(1, 5, 3, 10), DUNGEONS::contains)).isEmpty();
-        assertThat(MatchStartupChecks.teamSizeViolations(Map.of(), DUNGEONS::contains)).as("一个都不开放也合法").isEmpty();
-    }
-
-    @Test
-    void 人数表里有Dungeon表没有的id_逐个列出_按id升序() {
-        Map<Integer, Integer> sizes = new TreeMap<>(Map.of(1, 5, 999, 5, 42, 3));
-
-        List<String> violations = MatchStartupChecks.teamSizeViolations(sizes, DUNGEONS::contains);
-
-        assertThat(violations).hasSize(2);
-        assertThat(violations.get(0)).contains("副本 id 42 ").contains("不在 Dungeon 表里");
-        assertThat(violations.get(1)).contains("副本 id 999 ");
-    }
 
     // ================================================================ 预算断言
 
@@ -129,17 +106,16 @@ class MatchStartupChecksTest {
 
     @Test
     void 全部通过_返回凭据() {
-        MatchStartupChecks.Passed passed = MatchStartupChecks.verify(Map.of(1, 5), DUNGEONS::contains, 4200);
+        MatchStartupChecks.Passed passed = MatchStartupChecks.verify(4200);
 
-        assertThat(passed).isEqualTo(new MatchStartupChecks.Passed(4200, 1));
+        assertThat(passed).isEqualTo(new MatchStartupChecks.Passed(4200));
     }
 
     @Test
     void 有违规_抛异常拒绝启动_消息里列全() {
-        assertThatThrownBy(() -> MatchStartupChecks.verify(new TreeMap<>(Map.of(1, 5, 77, 5)), DUNGEONS::contains, 9000))
+        assertThatThrownBy(() -> MatchStartupChecks.verify(9000))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageStartingWith("game-match 启动门禁未通过，拒绝启动：")
-                .hasMessageContaining("副本 id 77 ")
                 .hasMessageContaining("9000 ms");
     }
 }
