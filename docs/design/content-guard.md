@@ -19,7 +19,7 @@
 - **采用的设计模式与原因**：
   1. **策略模式（Strategy）**：`PlatformAdapter` 接口抽象外部平台审核（`WeChatAdapter`、`DouyinAdapter`），`PlatformReviewer` 按渠道分发，新增平台（如商业第三方内容审核）满足开闭原则（OCP），无需修改本地引擎与核心服务。
   2. **不可变快照（Immutable Snapshot）**：`WordMatcher` 与 `Snapshot` 编译后完全只读，热更新在同步线程里编译完成后一次性替换，零锁竞争、无半份词库可见性问题。
-- **零新第三方依赖**：NFKD 用 JDK `java.text.Normalizer`，外部审核 HTTP 用 JDK 21 内置 `java.net.http.HttpClient`，JSON 用 Spring 自带 Jackson，身份 TTL 缓存用既有 Guava `Cache`（51.9K Star），指标用 Micrometer。
+- **零新第三方依赖**：NFKD 用 JDK `java.text.Normalizer`，外部审核 HTTP 用 JDK 21 内置 `java.net.http.HttpClient`，JSON 用 Spring 自带 Jackson，身份缓存用 JDK `ConcurrentHashMap` 加到期时刻（`PlatformReviewer`），指标用 Micrometer。
 
 ## 3. 设计分析
 

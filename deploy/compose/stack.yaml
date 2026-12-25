@@ -312,6 +312,7 @@ services:
       GAME_DUBBO_SECRET: "${GAME_DUBBO_SECRET:?缺少 GAME_DUBBO_SECRET}"
       MAIL_PRODUCER_SECRET_ADMIN: "${MAIL_PRODUCER_SECRET_ADMIN:?缺少 MAIL_PRODUCER_SECRET_ADMIN}"
       MAIL_PRODUCER_SECRET_BATTLE: "${MAIL_PRODUCER_SECRET_BATTLE:?缺少 MAIL_PRODUCER_SECRET_BATTLE}"
+      MAIL_PRODUCER_SECRET_MATCH: "${MAIL_PRODUCER_SECRET_MATCH:?缺少 MAIL_PRODUCER_SECRET_MATCH}"
       MAIL_PRODUCER_SECRET_RANK: "${MAIL_PRODUCER_SECRET_RANK:?缺少 MAIL_PRODUCER_SECRET_RANK}"
       GAME_ASSET_OP_SECRET_MAIL: "${GAME_ASSET_OP_SECRET_MAIL:?缺少 GAME_ASSET_OP_SECRET_MAIL}"
     depends_on:
@@ -374,6 +375,9 @@ services:
       GAME_MATCH_FRIEND_ENABLED: "true"
       GAME_DUBBO_CHATURL: "tri://game-chat:20884"
       GAME_MATCH_CHAT_ENABLED: "true"
+      GAME_MATCH_MAILURL: "tri://game-mail:20916"
+      GAME_MATCH_MAIL_ENABLED: "true"
+      MAIL_PRODUCER_SECRET_MATCH: "${MAIL_PRODUCER_SECRET_MATCH:?缺少 MAIL_PRODUCER_SECRET_MATCH}"
       MMORPG_MATCH_INTERNAL_SECRET_GUILD: "${MMORPG_MATCH_INTERNAL_SECRET_GUILD:?缺少 MMORPG_MATCH_INTERNAL_SECRET_GUILD}"
       MMORPG_INTERNAL_SECRET_SCENE: "${MMORPG_INTERNAL_SECRET_SCENE:?缺少 MMORPG_INTERNAL_SECRET_SCENE}"
       GLOBAL_MATCH_ENABLED: "false"
@@ -384,6 +388,7 @@ services:
       game-rank: {condition: service_healthy}
       game-friend: {condition: service_healthy}
       game-chat: {condition: service_healthy}
+      game-mail: {condition: service_healthy}
       game-content-guard: {condition: service_healthy}
     healthcheck:
       <<: *health

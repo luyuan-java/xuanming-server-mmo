@@ -606,7 +606,8 @@ java -jar game-robot/target/game-robot-0.1.0-SNAPSHOT.jar tournament-bracket-smo
 ```
 
 共用前提：game-gate、game-scene、game-match 都在 dev / test 运行模式（GM 升级与 GM 推进赛季只在那里放行）。后两个场景真打，还要 game-battle、Kafka
-与 game-mail，game-match 里 `game.match.mail.enabled=true`（领奖把附件发成邮件，没打开时在领奖那一步失败）；整季场景另用观战助威的 Redis。
+与 game-mail，game-match 里 `game.match.mail.enabled=true`（领奖把附件发成邮件，没打开时在领奖那一步失败；本机切片、compose 整栈和 chart 都已打开）；
+整季场景另用观战助威的 Redis。
 人数、等级、场次都读服务端规则，不写死。赛季是全服的：**同一套环境一次只跑一个赛事场景**，跑的时候别人也别动赛季；每跑一次留下一组账号和一两个打完的赛季。
 
 - **报名**（`t1`–`t10`）：不在报名期就用 GM 推到报名期 → 1 级号建队、接受邀请都回 16079 → 队员升到参赛等级（等 scene 存盘，match 看存过盘的等级）→

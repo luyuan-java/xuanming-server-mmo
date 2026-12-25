@@ -65,6 +65,8 @@ public final class ProductionGate {
             new Switch("trade", "game.trade.content-guard-enabled", true, false, UNCHECKED_TEXT),
             new Switch("content-guard", "game.content-guard.require-lexicon", true, false, "text would be checked without a word list"),
             new Switch("login", "game.login.compliance.anti-addiction.enabled", true, false, "minors would not be limited"),
+            // 赛事奖励里的物品与货币只经邮件发，没有别的出路
+            new Switch("match", "game.match.mail.enabled", true, false, "tournament rewards that carry items or currency could never be claimed"),
             // 生产的局都由数据库里的终局裁决，四个服务要一起开
             new Switch("battle", "game.battle.global-match.enabled", true, false, GLOBAL_MATCH),
             new Switch("match", "game.match.global.enabled", true, false, GLOBAL_MATCH),

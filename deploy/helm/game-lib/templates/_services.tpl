@@ -10,6 +10,7 @@ tools/k8s-chart-check.py 直接解析这两段 YAML，与各模块的 applicatio
   nodePorts       按 Pod IP 直连的端口（地址在 Redis 节点目录里）；进程用 GAME_ADVERTISE_HOST 登记 Pod IP
   podNamespaceVar 进程要查本 namespace 里还有哪些 Pod：变量收 namespace，主容器多挂一份令牌，另给 pods 的 list 权限
   zonal           按区部署（game-zone），其余全环境一份（game-platform）
+  memory          容器内存上限，也是 request。堆与堆外各分多少由 _workload.tpl 的 javaOptions 算
   uses            database / redis / kafka。database 还意味着：启动前登记写者槽位、发布前跑 --migrate
   peers           变量 → 被调服务，值是它全部副本的地址，用 ; 隔开。只能用在 @DubboReference(url=…) 或 ReferenceConfig.setUrl 直接收的变量上。
                   game-gate 列的就是能起试验副本的服务（见 _release.tpl 的 canaryModules）
@@ -23,7 +24,7 @@ replicas: 2
 maxReplicas: 6
 autoscale: true
 cpu: 500m
-memory: 768Mi
+memory: 1Gi
 terminationGracePeriodSeconds: 45
 uses: [database, redis]
 {{- end -}}
@@ -71,7 +72,7 @@ game-gate:
   clientPortVar: GAME_GATE_ADVERTISE_PORT
   autoscale: false
   cpu: 1000m
-  memory: 1Gi
+  memory: 1536Mi
   terminationGracePeriodSeconds: 60
   uses: [redis]
   peers:
@@ -144,7 +145,6 @@ game-data:
   managementPort: 18106
   httpPort: 18106
   maxReplicas: 4
-  memory: 1Gi
   terminationGracePeriodSeconds: 70
   uses: [database, redis, kafka]
   env:
@@ -230,7 +230,7 @@ game-battle:
   nodePorts: {rpc: 21200}
   autoscale: false
   cpu: 1000m
-  memory: 1Gi
+  memory: 1536Mi
   terminationGracePeriodSeconds: 360
   uses: [redis, kafka]
   env:
@@ -256,6 +256,7 @@ game-match:
     KAFKA_TOPIC_REPLICATION_FACTOR: "3"
     GAME_MATCH_FRIEND_ENABLED: "true"
     GAME_MATCH_CHAT_ENABLED: "true"
+    GAME_MATCH_MAIL_ENABLED: "true"
   peers:
     GAME_DUBBO_INBOXURL: game-inbox
   singlePeers:
@@ -382,7 +383,7 @@ game-gm-admin:
   httpPort: 18128
   autoscale: false
   cpu: 250m
-  memory: 512Mi
+  memory: 768Mi
   env:
     GAME_GM_BIND_ADDRESS: 0.0.0.0
     GAME_GM_ALLOW_INSECURE_INTERNAL_GATEWAY: "true"

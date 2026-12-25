@@ -1101,6 +1101,7 @@ prod 下只要有一项「拒启」不合格就抛异常退出，消息只写键
 | 内容审核没开 | chat、guild、login、match、scene、trade | 拒启 |
 | 防沉迷没开 | login | 拒启 |
 | 没要求必须有词库 | content-guard | 拒启 |
+| 奖励邮件没开（`game.match.mail.enabled`）：赛事奖励里的物品与货币只经邮件发，关着就永远领不出来 | match | 拒启 |
 | 任何 `logging.level` 是 DEBUG / TRACE | 全部 | 拒启 |
 | actuator 暴露了 health、info、prometheus 以外的端点 | 全部 | 拒启 |
 | gateway 限流关着；`MMORPG_CLOCK_CHECK_MODE=warn`（时钟不准也放行）；运行模式不认识 | gateway；全部 | 提醒 |

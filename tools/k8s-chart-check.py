@@ -457,6 +457,13 @@ def check_pod(name, template, objects):
             check(set(re.findall(r"--[\w-]+", call[2])) == options, f"{where}: wrong options for {call[1]}, it takes {sorted(options)}")
 
 
+def memory_fits(options, limit):
+    """堆与堆外都写了上限，而且给 JVM 其余部分至少留 256 MiB。"""
+    caps = re.findall(r"-(?:Xmx|XX:MaxDirectMemorySize=)(\d+)m\b", options)
+    mebibytes = int(limit[:-2]) * {"Mi": 1, "Gi": 1024}[limit[-2:]]
+    return len(caps) == 2 and sum(map(int, caps)) + 256 <= mebibytes
+
+
 def check_service_container(name, template, ports_by_service, services):
     """常驻服务的主容器：变量都有人读，写着本机地址的配置都被盖掉，被调服务的地址真存在。"""
     module = template["metadata"]["labels"]["app.kubernetes.io/name"]
@@ -466,6 +473,7 @@ def check_service_container(name, template, ports_by_service, services):
     exported = set(re.findall(r"[A-Z][A-Z0-9_]+", " ".join(re.findall(r"^\s*export ([A-Z][^=\n]*)", script, re.M))))
     values = {variable["name"]: variable.get("value", "") for variable in container["env"]}
     from_secrets = {variable["name"] for variable in container["env"] if "secretKeyRef" in variable.get("valueFrom", {})}
+    check(memory_fits(values["JDK_JAVA_OPTIONS"], container["resources"]["limits"]["memory"]), f"{name}: heap and direct memory do not fit into the memory limit")
     # 秘密已经逐个对过 ServiceSecret；它们有的在代码里是按前缀拼出来读的
     for variable in (exported | set(values)) - from_secrets - default_variables(environment_files()):
         used_by_chart = re.search(r"\$[({]?" + variable + r"\b", script + " " + " ".join(values.values()))

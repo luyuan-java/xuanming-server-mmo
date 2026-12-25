@@ -735,6 +735,7 @@ mmorpg：`go/match/internal/team`（与匹配同进程）+ C++ scene `player_tea
   结束后在有界执行器 `team-match-end`（`game.team.match-end-threads` 4、`match-end-queue-capacity` 1024）上清锁，全员收 MATCH_ENDED / MATCH_FAILED / MATCH_QUEUE_CANCELED。
   前几个方法在 `team-worker` 上阻塞，每跳超时 = min(3 s, 剩余请求预算)，同一个值经附件 `game-budget-ms` 下传；应答枚举首值 `UNSPECIFIED`，与传输失败同样处理。
   4025 只由 game-match 的预检读战斗锁给出，game-team 不另读（另读会改变「谁先被报出来」）。
+  - **论剑赛季在结算就当场拒绝**：加锁的事务里读最新一季，不在进行中或已过截止回 16034，锁与原件都不写；否则成局要等新赛季，队伍会一直锁着。一季都还没有时放行（第一季由第一局成局时建）。
   - **清锁只认匹配落库的终局**：清锁事务里核对 `match_global_direct_intent` / `match_global_formation` / `match_global_queue_unit`，没有终局就一个字不写。锁没有自然过期。
     建票没得到确认、gather 的应答丢了、进程半路退出都是同一种处理：同步请求回 4030，锁与原件留着，**不退票**；由客户端同号重试，或后台 `TeamLaunchRecovery`（每秒一轮，按 64 片分工，重放还没办完的原件）接着办。
   - **同号重放**：匹配还没认下的再建一次票（同一批票号）；已成局或在排队的只回现状并带上意图；有终局的清锁、回结果；没成局就关掉的回 4029 带意图；原件属于角色过户前主人的回参数无效带意图（state 6）。
@@ -2273,7 +2274,7 @@ scene-manager `SceneDirectoryProvider`（跨 zone 选路的两个计时器在 `t
 | team | `game_team_scene_refreshes_total` | Counter | `outcome`=ok / no_location / error | 队伍变动后通知玩家所在场景重读归属的结局；error 含节点找不到与调用失败，只让场景里的队伍排序提示晚到下次换场景 |
 | team | `game_team_cross_zone_allowed` | Gauge | — | 是否允许跨区组队（多实例取值不一致时用它观察） |
 | team | `game_team_maintenance_failures_total` | Counter | `task`=idle_disband / action_purge / launch_purge | 后台清扫失败的轮数：闲置解散 / 请求回执清理 / 开战原件清理；下一轮照常重试 |
-| team | `executor_*{name="team-worker"}`、`{name="team-push"}`、`{name="team-match-end"}` | Micrometer 标准线程池指标 | — | 请求工作池 / 推送执行器 / 整队开战加锁之后的收尾池（批次 6.4；队列满时放弃这次收尾、记 ERROR，开战锁靠自然过期） |
+| team | `executor_*{name="team-worker"}`、`{name="team-push"}`、`{name="team-match-end"}` | Micrometer 标准线程池指标 | — | 请求工作池 / 推送执行器 / 整队开战加锁之后的收尾池（批次 6.4；队列满时放弃这次收尾、记 ERROR，开战锁留给 `TeamLaunchRecovery` 清） |
 | guild | `game_guild_requests_seconds` | Timer | `method`=GuildService 的方法名 / unrouted，`result`=ok / business_error / fault（in-band 14008 / 14045 / 历练或帮战服务繁忙，见 `GuildTips.FAULTS`）/ internal_error（信封 1003）/ overloaded / bad_request / unauthenticated / forbidden / unsupported（只有 unrouted 会有） | 每个客户端请求的耗时与结果（基线 serverbase 的 rpc_inband_* 与 rpc_duration_seconds） |
 | guild | `game_guild_pushes_total` | Counter | `kind`=13 个变更种类的小写串 / other，`outcome`=ok / offline / error / session_error | 推送 220 按收件人计 |
 | guild | `game_guild_tx_deadlocks_total`、`game_guild_tx_budget_exceeded_total`、`game_guild_tx_lock_wait_timeouts_total` | Counter | `op`=固定集合（create / set_role / kick / transfer / leave / apply / cancel / review / disband / announcement / verify_mapping / score / insert_guard / role_purge 及 4.5 / 4.6 预留） | 事务死锁重跑 / 子预算用完 / 1205 |

@@ -156,7 +156,7 @@ public class MatchFeatureConfiguration {
     @Bean
     public BattleScriptCatalog battleScriptCatalog(BattleScriptValidator.Tables tables) {
         BattleScriptCatalog catalog = BattleScriptCatalog.loadOfficial(tables);
-        log.info("官方战斗剧本已加载: scripts={}", catalog.officialScripts().size());
+        log.info("official battle scripts loaded scripts={}", catalog.officialScripts().size());
         return catalog;
     }
 
@@ -356,7 +356,7 @@ public class MatchFeatureConfiguration {
             @Value("${game.match.mail-producer-secret:${MAIL_PRODUCER_SECRET_MATCH:}}") String secret) {
         String trimmedSecret = secret == null ? "" : secret.strip();
         if (trimmedSecret.getBytes(StandardCharsets.UTF_8).length < 32) {
-            throw new IllegalArgumentException("启用 game.match.mail.enabled 时必须配置 ≥32 字节的 MAIL_PRODUCER_SECRET_MATCH");
+            throw new IllegalArgumentException("MAIL_PRODUCER_SECRET_MATCH must hold at least 32 bytes when game.match.mail.enabled is true");
         }
         NodeRpcClients.Target target = parseTriTarget("game.match.mail-url", url);
         Duration timeout = Duration.ofMillis(2000);
@@ -460,7 +460,7 @@ public class MatchFeatureConfiguration {
     private static NodeRpcClients.Target parseTriTarget(String propName, String url) {
         URI uri = URI.create(url == null ? "" : url.trim());
         if (!"tri".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() < 1) {
-            throw new IllegalArgumentException(propName + " 必须是 tri://host:port: " + url);
+            throw new IllegalArgumentException(propName + " must look like tri://host:port: " + url);
         }
         return new NodeRpcClients.Target(uri.getHost(), uri.getPort(), "");
     }

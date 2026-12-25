@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.game.audit.AuditTopicInitializer.Mode;
 import com.game.common.GameNamespace;
 import com.game.common.KafkaNames;
+import com.game.common.RunMode;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -86,7 +87,27 @@ class BattleResultTopicsTest {
     private static final BattleResultTopics BATTLE_RESULT_TOPICS = new BattleResultTopics(KAFKA_NAMES);
     private static final AuditTopics AUDIT_TOPICS = new AuditTopics(KAFKA_NAMES);
 
-    @Test void 全球结果日志拒绝RF1配置且不创建(){
+    @Test
+    void 副本要求按运行模式定_开发的单broker放行_生产的主人与消费方都要三副本() {
+        FakeAdmin single = new FakeAdmin();
+        BATTLE_RESULT_TOPICS.own(RunMode.DEV, single, 1, (short) 1, TIMEOUT);
+        assertThat(single.replicationFactors).containsExactly((short) 1);
+        BATTLE_RESULT_TOPICS.verify(RunMode.TEST, single, 1, TIMEOUT);
+
+        int alters = single.alters.size();
+        assertThatThrownBy(() -> BATTLE_RESULT_TOPICS.own(RunMode.PROD, single, 1, (short) 1, TIMEOUT)).as("生产没配到三副本")
+                .isInstanceOf(AuditTopicContractException.class);
+        assertThatThrownBy(() -> BATTLE_RESULT_TOPICS.own(RunMode.PROD, single, 1, (short) 3, TIMEOUT)).as("配了三副本，实际只有一份")
+                .isInstanceOf(AuditTopicContractException.class);
+        assertThatThrownBy(() -> BATTLE_RESULT_TOPICS.verify(RunMode.PROD, single, 1, TIMEOUT)).isInstanceOf(AuditTopicContractException.class);
+        assertThat(single.alters).as("拒绝时不去改现有的 topic").hasSize(alters);
+
+        FakeAdmin cluster = new FakeAdmin();
+        BATTLE_RESULT_TOPICS.own(RunMode.DEV, cluster, 1, (short) 3, TIMEOUT);
+        assertThat(cluster.configs.get(BATTLE_RESULT_TOPICS.name(1))).as("开发环境显式配了三副本，就按严格的来").containsEntry("min.insync.replicas", "2");
+    }
+
+    @Test void 要求三副本而配置不到时拒绝且不创建(){
         var admin=new FakeAdmin();
         assertThatThrownBy(()->BATTLE_RESULT_TOPICS.ensureDurable(admin,1,Mode.OWN,(short)1,TIMEOUT))
                 .isInstanceOf(AuditTopicContractException.class);
@@ -95,10 +116,10 @@ class BattleResultTopicsTest {
     @Test void 既有RF1拒绝且不擅自迁移副本或改写旧配置(){
         var admin=new FakeAdmin();String topic=BATTLE_RESULT_TOPICS.name(1);admin.partitions.put(topic,3);admin.replicas.put(topic,1);
         assertThatThrownBy(()->BATTLE_RESULT_TOPICS.ensureDurable(admin,1,Mode.OWN,(short)3,TIMEOUT))
-                .isInstanceOf(AuditTopicContractException.class).hasMessageContaining("实际副本不足");
+                .isInstanceOf(AuditTopicContractException.class).hasMessageContaining("fewer replicas than required");
         assertThat(admin.created).isEmpty();assertThat(admin.alters).isEmpty();
     }
-    @Test void 全球结果主人创建显式RF3和逐topic耐久配置(){
+    @Test void 主人创建显式RF3和逐topic耐久配置(){
         var admin=new FakeAdmin();BATTLE_RESULT_TOPICS.ensureDurable(admin,1,Mode.OWN,(short)3,TIMEOUT);
         assertThat(admin.replicationFactors).containsExactly((short)3);
         assertThat(admin.configs.get(BATTLE_RESULT_TOPICS.name(1))).containsEntry("min.insync.replicas","2")

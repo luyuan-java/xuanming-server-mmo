@@ -209,7 +209,7 @@ export {{ $svc.clientPortVar }}="$((CLIENT_NODE_PORT_BASE + ordinal))"
 # 不就绪时能看到是哪一项、为什么；管理端口只放行给监控
 - {name: MANAGEMENT_ENDPOINT_HEALTH_SHOWDETAILS, value: always}
 - {name: MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE, value: "health,prometheus,info"}
-- {name: JDK_JAVA_OPTIONS, value: {{ get $svc.env "JDK_JAVA_OPTIONS" | default (include "game-lib.javaOptions" $svc) | quote }}}
+- {name: JDK_JAVA_OPTIONS, value: {{ include "game-lib.javaOptions" $svc | quote }}}
 {{- with $svc.podNamespaceVar }}
 - {name: {{ . }}, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
 {{- end }}
@@ -270,13 +270,24 @@ export {{ $svc.clientPortVar }}="$((CLIENT_NODE_PORT_BASE + ordinal))"
 {{- end }}
 {{- end -}}
 
-{{- /* 只写 CPU request 不写 limit 时 JVM 看到的是整台机器的核数，会按它开线程池；这里按 request 告诉它，最少 2。 */ -}}
+{{- /*
+堆与堆外内存都给死上限，加起来放得进容器。不给的话堆外能涨到与堆一样大，超出容器上限时系统杀的是整个进程，gate 上的人全部掉线。
+堆外占八分之一；gate 与 battle 占三分之一，因为每条客户端连接的发送缓冲都在堆外。320 MiB 留给类元数据、编译出的代码、线程栈和 GC，
+这部分不随容器变大。剩下的都给堆。
+只写 CPU request 不写 limit 时 JVM 看到的是整台机器的核数，会按它开线程池；这里按 request 告诉它，最少 2。
+环境文件里的 JDK_JAVA_OPTIONS 只换掉内存以外的参数。
+*/ -}}
 {{- define "game-lib.javaOptions" -}}
+{{- $limit := trimSuffix "Mi" .memory | int -}}
+{{- if hasSuffix "Gi" .memory -}}{{- $limit = mul 1024 (trimSuffix "Gi" .memory | int) -}}{{- end -}}
+{{- $direct := div $limit (ternary 3 8 (hasKey . "clientPort")) -}}
+{{- $heap := sub (sub $limit $direct) 320 -}}
+{{- if lt (int $heap) 128 -}}{{- fail (printf "memory %s leaves the JVM a heap of %d MiB, it needs 128" .memory (int $heap)) -}}{{- end -}}
 {{- $cores := 0 -}}
 {{- if hasSuffix "m" .cpu -}}
 {{- $cores = div (add (trimSuffix "m" .cpu | int) 999) 1000 -}}
 {{- else -}}
 {{- $cores = int .cpu -}}
 {{- end -}}
--XX:MaxRAMPercentage=60 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:ActiveProcessorCount={{ max 2 $cores }}
+-Xmx{{ $heap }}m -XX:MaxDirectMemorySize={{ $direct }}m {{ get .env "JDK_JAVA_OPTIONS" | default (printf "-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -XX:ActiveProcessorCount=%d" (max 2 $cores)) }}
 {{- end -}}

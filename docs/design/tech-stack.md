@@ -20,7 +20,7 @@ star 数为 2026-09-29 GitHub API 实测（CI、本地编排、依赖镜像、�
 | 连接池 | Druid（druid-spring-boot-3-starter 1.2.28） | 28.2K | HikariCP (21.2K) | 同类取 star 最高 |
 | 限流 / 熔断 | Sentinel | 23.1K | resilience4j (10.8K) | 进程内限流 / 熔断，后续批次（gateway 的开服限流见下一行） |
 | 开服限流（gateway 多副本共享的令牌桶） | Redis Lua 令牌桶（经 Redisson `RScript`，不加依赖） | — | Bucket4j（2.6K，基线用它 + Redis）、Sentinel 集群流控 | Bucket4j 不到 2 万 star；Sentinel 的集群流控要另起 token server，按 IP 的热点参数限流是进程内统计，多副本下不是一个桶。一段 Lua 原子地「按流逝时间补充、取一个」就是分布式令牌桶（与 Bucket4j 的贪心补充同算法），冷却用 `SET NX PX`。见 PARITY「开服限流」行 |
-| 通用工具 / 本地缓存 | Guava 33.4.0-jre | 51.9K | Caffeine (17.9K) | |
+| 通用工具 / 本地缓存 | JDK 自带的集合与并发容器 | — | Guava (51.9K)、Caffeine (17.9K) | 还没有哪处非外部库不可。2026-12-25 查实：这一行原来写的 Guava 从没进过任何一个 pom，代码里也没有用到，写 `com.google.common` 编译不过；真要用，先在根 BOM 里声明再改这一行 |
 | 注册中心之外的节点在线目录 | Redis（Redisson `RMapCache`，条目带 TTL） | — | — | 见 architecture.md §6 |
 | 序列化（协议） | Protobuf 4.35.1 | 72.1K | — | 与 mmorpg 的 protoc 35.1 同代，生成代码对运行时有强校验 |
 | JSON | Jackson（Spring 自带） | — | fastjson 1.x (25.6K) | **偏离说明**：fastjson 1.x 已停止维护且有 autotype 远程代码执行漏洞史；按 AGENTS.md 取舍顺序「安全 > 其他」，改用 Spring 自带的 Jackson。例外：把 protobuf 消息转成 JSON 用 protobuf 自带的 `protobuf-java-util`（`JsonFormat`，与 protobuf-java 同一项目、同一版本，根 BOM 管理），目前只用在 game-data 快照详情里把 `player_state` 给运维看（批次 7.2a） |
@@ -50,7 +50,7 @@ star 数为 2026-09-29 GitHub API 实测（CI、本地编排、依赖镜像、�
 | 导航寻路与服务器坐标 | JDK `PriorityQueue`、不可变网格与独立查询工作区 | 保留既有 UE double/uint64 ABI；未证明兼容前不换成另一种 MSET 读取器。 |
 | 存档字段演进 | 现有 protobuf descriptor API、JDK NIO/SHA-256、JUnit | 使用真实生成类导出两代台账，普通 Maven 测试执行门禁；不引入源码解析器。 |
 
-2026-11-06 从官方 GitHub API 重新核验：Spring Boot 81,738、Guava 51,923、Dubbo 41,572、Netty 35,072、Redisson 24,422 stars。均未归档，继续沿用现有依赖；没有借本批工作升级版本。候选 recast4j 293 stars，且其 float 参数不能直接替代本项目 UE double 格式，本次不引入。来源、时间与尚未移植的真实差距见 [本轮依赖与差距核对](../porting/java-native-library-audit-20261106.md)。
+2026-11-06 从官方 GitHub API 重新核验：Spring Boot 81,738、Guava 51,923（没有实际引入，见上表）、Dubbo 41,572、Netty 35,072、Redisson 24,422 stars。均未归档，继续沿用现有依赖；没有借本批工作升级版本。候选 recast4j 293 stars，且其 float 参数不能直接替代本项目 UE double 格式，本次不引入。来源、时间与尚未移植的真实差距见 [本轮依赖与差距核对](../porting/java-native-library-audit-20261106.md)。
 
 ## 2026-11-06 消费停滞监控候选
 

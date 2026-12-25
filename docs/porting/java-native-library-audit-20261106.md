@@ -19,7 +19,7 @@ GitHub star 在 2026-11-06 通过官方仓库 API 读取如下；只是当日采
 | 仓库 | stars | 最近 push（UTC） | 本次用途 |
 |---|---:|---|---|
 | [spring-projects/spring-boot](https://github.com/spring-projects/spring-boot) | 81,738 | 2026-11-06 | 继续使用现有 Boot BOM/装配 |
-| [google/guava](https://github.com/google/guava) | 51,923 | 2026-11-05 | 已有依赖；JDK 能完成的功能先用 JDK |
+| [google/guava](https://github.com/google/guava) | 51,923 | 2026-11-05 | 没有引入（2026-12-25 查实，原写「已有依赖」有误）；JDK 能完成的功能先用 JDK |
 | [apache/dubbo](https://github.com/apache/dubbo) | 41,572 | 2026-11-03 | 继续现有 Triple 业务 RPC |
 | [netty/netty](https://github.com/netty/netty) | 35,072 | 2026-11-06 | 继续现有网络层 |
 | [redisson/redisson](https://github.com/redisson/redisson) | 24,422 | 2026-11-04 | 继续现有 Redis 适配 |

@@ -38,6 +38,7 @@ class ProductionGateTest {
         config.put("game.content-guard.require-lexicon", "true");
         config.put("game.gateway.rate-limit.enabled", "true");
         config.put("game.match.spectate.relay-enabled", "true");
+        config.put("game.match.mail.enabled", "true");
         config.put("game.team.voice.enabled", "true");
         config.put("management.endpoints.web.exposure.include", "health,prometheus");
         for (String service : List.of("chat", "guild", "login", "match", "scene", "trade")) {
@@ -99,8 +100,8 @@ class ProductionGateTest {
             "match, game.match.content-guard-enabled", "scene, game.scene.content-guard-enabled", "trade, game.trade.content-guard-enabled",
             "login, game.login.compliance.anti-addiction.enabled", "content-guard, game.content-guard.require-lexicon",
             "battle, game.battle.global-match.enabled", "match, game.match.global.enabled", "scene, game.scene.global-match.enabled",
-            "match, game.match.global.require-ti-db", "friend, game.friend.require-tidb"})
-    void 过审开关_全球匹配与强读_没写或写成false都拒启(String service, String key) {
+            "match, game.match.global.require-ti-db", "friend, game.friend.require-tidb", "match, game.match.mail.enabled"})
+    void 必须开着的开关_没写或写成false都拒启(String service, String key) {
         Map<String, String> off = good();
         off.put(key, "false");
         Map<String, String> absent = good();

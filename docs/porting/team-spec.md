@@ -159,7 +159,7 @@
 - **Java 写法**：`com.game.table.TeamErrorTip.team_error.kTeamXxx_VALUE`（生成类已存在于 `game-table/target/classes/com/game/table/TeamErrorTip$team_error.class`）。
 - **故障分类**：team 段**只有 4030 是故障**（fault=1）。
   - 基线来源：`go/shared/generated/tip/faults.go:56`；`errors_test.go:83-90` `TestInternalIsTheOnlyFault`；`team-system.md:741`。
-  - Java 没有 Tip 表的 fault 列（`config-data/tables/` 里只有 `tip_text.json`），所以 Java 只能写死「team 段故障 = {4030}」，并用测试钉住。
+  - Java 认导表生成的 `com.game.table.tip.TipFaults`（来自 `Tip.xlsx` 的 fault 列），`TeamTips.isFault` 只是转调，不另抄一份码表；测试钉住 team 段里只有 4030。（2026-12-25 修订：写作时还没有这份生成表，曾经写死 {4030}。）
 - **写法纪律**：
   - Go 侧一律写 `uint32(table.TeamError_kTeamX)`，不许手写数字（`errors_test.go:92` `TestNoHandWrittenTipCodes`）。
   - 码值唯一，且都落在 team 段内（`errors_test.go:58`、`:71`）。
@@ -1504,6 +1504,8 @@ Java 现状：
 
 - `TeamStore.commitMatchLock` 在一个事务里写三样：队伍记录里的锁（token、名单、`launch_request_id`）、开战原件 `team_launch`（原请求、发起人账号与归属版本、名单顺序、固定票号、各人原始区、锁时长）、每人的占用 `team_launch_role`。
   版本钉在本轮读到的那一版：变了就不写，整轮重来（重新读、重排名单、重新预检），最多 3 轮（`MATCH_START_ROUNDS`），耗尽回 4029 + 自由读。提交报错时结果未知 → 回 4030，**不去清锁**：真提交了的话原件在库里，同号重试或后台恢复会接着办。
+- **论剑赛季在结算就不加锁**（对照 Go `sql_launch.go`）：整队论剑在同一个事务里读最新一季，不在进行中或已过截止就回 16034「结算中」，锁、原件、占用一样都不写。放过去的话成局要等新赛季，队伍会一直锁着。
+  一季都还没有时放行：第一季由匹配在第一局成局时建。判断放在加锁的事务里而不是预检里，中间没有「刚查完就换季」的空档。
 - 建票（加锁之后）只有两种结局：得到确认（已建成 / 已进排队池）→ 回加锁那次提交的视图；没得到确认（调不通、`EXPIRED`、`UNSPECIFIED`、不认识的值）→ 回 4030，锁与原件留着，**不退票、不推失败**。
 - 同一请求号再来一次（客户端重试，或 `TeamLaunchRecovery` 每秒一轮的重放）沿原件接着办：匹配还没认下的再建一次票；已成局或在排队的只回现状并带意图；有终局的清锁、回结果；没成局就关掉的回 4029 带意图；
   原件属于角色过户前主人的回参数无效带意图（`state = 6`）；请求内容与原件不同的回参数无效。
@@ -1821,7 +1823,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 | `executor_*{name="team-worker"}`、`{name="team-push"}` | 线程池 | — | — |
 
 - 自愈随 Redis 实现删除，`team_heal_total` 没有对应（主仓也已去掉）。
-- Java 拿不到 Tip 表的 fault 列，所以 internal_error 的判据写死为 tip==4030，并用测试钉住。
+- internal_error 的判据是导表生成的 `TipFaults`（2026-12-25 修订，原来写死 tip==4030）。整队开战会原样带出匹配段的码（16034 等），也按同一张表分业务拒绝与故障，两段都不认识的才记 `unknown_code`。
 
 ---
 
@@ -1925,7 +1927,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
 5. **指标名统一**：`game_team_match_total` 与 `game_team_matches_total` 统一为后者。scene 刷新信号不移植（分区二曾建议记 `no_consumer`），见 D7。
 6. 分区一说「被邀请人上限可被绕过一次、最多 11 条」，核对属实，补上了上界的论证（§8.1 第 1 条）。
 7. **补充三条分区稿都没有的隐患**：Mutate 出错时丢失修复推送（§8.1 第 8 条）；建队结果未知时回 4030（第 9 条）；`findAllStrictAsync` 不能逐成员给结果（§8.2 第 5 条）。
-8. **补充**：game-team 需要 `GAME_DUBBO_SECRET`（§6.1）；Java 没有 Tip fault 列（§0.3）；4.3 不开放组队人数配置（§5.4）。
+8. **补充**：game-team 需要 `GAME_DUBBO_SECRET`（§6.1）；写作时 Java 没有 Tip fault 列（现在有生成表，见 §0.3 的修订）；4.3 不开放组队人数配置（§5.4）。
 
 **对 `docs/porting/inventory/scene-manager-match.md`**
 1. `:316` 写「解散 / 满员时被邀请人收 INVITE_REVOKED」：只有解散会发。
@@ -1999,7 +2001,7 @@ label 只允许固定枚举，禁止 player_id 和 team_id。
   - id 排序用无符号比较；
   - `finish` 的 Reason 优先级；
   - `Left ⊇ 旧 \ 新`（若采纳 D25）；
-  - tip 段与 fault 集合 = {4030} 的钉子（对应 `errors_test.go`）。
+  - tip 段的钉子，以及生成的 `TipFaults` 里 team 段只有 4030（对应 `errors_test.go`）。
 
 ### 10.2 存储（写作时的计划：真 Redis 跑脚本。2026-12-25 起没有脚本可测，现在是 H2 上的服务层用例加真 TiDB 的 `TeamSqlAuthorityTiDbTest`）
 

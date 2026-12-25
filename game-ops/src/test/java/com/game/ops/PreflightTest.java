@@ -30,6 +30,7 @@ class PreflightTest {
                 "GAME_KAFKA_BOOTSTRAP_SERVERS", "k0:9092,k1:9092,k2:9092",
                 "KAFKA_TOPIC_REPLICATION_FACTOR", "3",
                 "GLOBAL_MATCH_ENABLED", "true",
+                "GAME_MATCH_MAIL_ENABLED", "true",
                 "GAME_GATEWAY_RATE_LIMIT_ENABLED", "true"));
         // 去掉短横的写法：chart 与样例 values 里就是这么写的
         environment.putAll(Map.of(

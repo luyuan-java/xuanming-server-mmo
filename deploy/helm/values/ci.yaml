@@ -16,7 +16,7 @@ serviceDefaults:
   replicas: 1
   autoscale: false
   cpu: 50m
-  memory: 640Mi
+  memory: 768Mi
   memoryRequest: 300Mi
   env:
     # kind 节点的 nofile 由宿主的 containerd 决定，测试集群只告警
@@ -24,18 +24,21 @@ serviceDefaults:
     # 20 多个 JVM 一起冷启动时建连很慢，同 deploy/compose/stack.yaml
     SPRING_DATASOURCE_DRUID_MAX_WAIT: "10000"
     # 整套挤在一台 16GB 的机器上：串行 GC、只用 C1，每个进程省下约 100MB，启动也快
-    JDK_JAVA_OPTIONS: "-XX:MaxRAMPercentage=60 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError"
+    JDK_JAVA_OPTIONS: "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError"
 services:
   # 两个副本，用来验证逐台滚动期间登录不中断
   game-login:
     replicas: 2
     env: {GAME_LOGIN_MODE: dev, GAME_LOGIN_CONTENT_GUARD_ENABLED: "true"}
   game-battle:
+    memory: 1Gi
     env: {GLOBAL_MATCH_ENABLED: "true"}
   game-chat:
     env: {GAME_CHAT_CONTENT_GUARD_ENABLED: "true"}
   game-data:
     env: {GAME_DATA_OPS_ENABLED: "true"}
+  game-gate:
+    memory: 1Gi
   game-guild:
     env: {GLOBAL_MATCH_ENABLED: "true", GAME_GUILD_CONTENT_GUARD_ENABLED: "true"}
   game-match:

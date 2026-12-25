@@ -84,6 +84,10 @@ game:
     # 好友服与聊天服的客户端。生死状下战书、开战前都要问拉黑关系：好友服没开就一律回「繁忙」，不当成没有拉黑放行。聊天服没开只是不发全服公告。
     friend-enabled: ${GAME_MATCH_FRIEND_ENABLED:false}
     chat-enabled: ${GAME_MATCH_CHAT_ENABLED:false}
+    # 赛事奖励里的物品与货币只经邮件发（game-mail）。关着时这些奖励一直停在可领取，所以生产模式关着它拒绝启动（ProductionGate）；
+    # 开着就必须有发信密钥 MAIL_PRODUCER_SECRET_MATCH：与 game-mail 同一个值，至少 32 字节，没有则拒绝启动。
+    mail:
+      enabled: ${GAME_MATCH_MAIL_ENABLED:false}
     # 人工处置滞留成局（docs/ops/match-stranded-formation-runbook.md）：environment 是本部署的环境名，操作人要照工单逐字填对。留空 = 入口关着。
     # allow-unapproved 让作废不带双人复核记录，只给本机开发用，生产模式开着它拒绝启动。
     manual-resolution:
