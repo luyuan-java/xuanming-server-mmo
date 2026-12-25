@@ -18,55 +18,13 @@ import java.util.Optional;
 
 /** 与客户端共用的保守矩形栅格。服务器 (x,y,z) = Unity (z,x,y)。 */
 public final class CurrentMapNavigation implements SceneNavigation {
-    private static final String YUEXI_REVISION = "yuexi-hd8x-20261128-v001";
-    static final String YUEXI_FOLDER = "village/" + YUEXI_REVISION;
-    static final String QINGLAN_FOLDER = "qinglan-town/qinglan-20261127-v002";
-    static final String CANGLAN_FOLDER = "canglan-harbor/canglan-harbor-20261128-v001";
-    static final String WATERWHEEL_FOLDER = "waterwheel-courtyard/waterwheel-hd8-20261128";
     static final String SUMMIT_SNOW_FOLDER = "summit-snow/pc18000-summit-hd8-20261128";
-    static final String XUANYUAN_TOMB_F1_FOLDER = "xuanyuan-tomb-f1/xuanyuan-tomb-f1-hd4x-20261202-v001";
-    static final String MAP19002_FOLDER = "map19002/pc19002-hd8-20261128";
-    static final String MAP08100_FOLDER = "map08100/pc08100-hd4x-20261202";
-    static final String MAP10100_FOLDER = "map10100/pc10100-hd8-20261128";
-    static final String XUANYUAN_TOMB_F2_FOLDER = "xuanyuan-tomb-f2/xuanyuan-tomb-f2-hd4x-20261202-v002";
-    static final String HEFENG_WATER_PAVILION_FOLDER = "hefeng-water-pavilion/hefeng-water-pavilion-20261128-v002";
-    static final String TINGZHU_VILLAGE_FOLDER = "tingzhu-village/tingzhu-village-20261128-v001";
     static final String YUNYIN_ESTATE_FOLDER = "yunyin-estate/yunyin-estate-20261128-v001";
-    static final String PALACE_GALLERY_FOLDER = "palace-gallery/palace-gallery-hd4-20261202-v001";
-    static final String XUANYUAN_TOMB_F3_FOLDER = "xuanyuan-tomb-f3/xuanyuan-tomb-f3-hd4x-20261202-v004";
-    static final String BEIHAI_BEACH_FOLDER = "beihai-beach/beihai-beach-hd4x-20261202-v001";
-    static final String WUMING_TOWN_FOLDER = "wuming-town/wuming-town-1to1-20261204";
-    static final String TAOLIU_FOREST_FOLDER = "taoliu-forest/taoliu-forest-hd4x-20261202";
-    static final String MAP01007_FOLDER = "map01007/pc01007-hd8x-2048-20261202";
-    static final String MAP08000_FOLDER = "map08000/pc08000-taiji-hd4x-20261202";
-    static final String MAP08200_FOLDER = "map08200/pc08200-hd4x-20261202";
     static final String MAP09000_FOLDER = "map09000/pc09000-shoreline-v006-runtime2048-20261204";
-    static final String MAP15000_FOLDER = "map15000/pc15000-spring-393-7680x9192-20261202";
-    static final String MAP19000_FOLDER = "map19000/pc19000-hd4x-20261202-v001";
-    static final String MAP23007_FOLDER = "map23007/pc23007-hd4x-v003-495-492";
     static final String MAIN_GUIYUAN_FOLDER = "main/rebuild-20261204-hd4x-pure-q";
-    static final String TAIXUAN_TEMPLE_FOLDER = "taixuan-temple/taixuan-temple-dual-20261127-v001";
-    static final String MAP02000_FOLDER = "map02000/map09-02000-1to1-20261204";
-    static final String MAP04000_FOLDER = "map04000/pc04000-hd4x-20261202-v001";
-    static final String MAP06000_FOLDER = "map06000/pc06000-lindi-hd4x-nearfix-20261205";
-    static final String MAP24000_FOLDER = "map24000/festival24000hd4xnf1s499m496";
-    static final String MAP60000_FOLDER = "map60000/pc60000-double-halls-hd4x-close-detail-20261204";
-    static final String MAP23000_FOLDER = "map23000/pc23000-hd-20261202-v003";
-    static final String MAP11000_FOLDER = "map11000/map03-festivals-v001";
-    static final String WULONG_CAVERN_FOLDER = "wulong-cavern/map20-wulong-hd-20261202-v003";
-    static final String MAP01000_FOLDER = "map01000/pc01000-lowland-near-detail-v2-20261204";
-    static final String MAP50001_FOLDER = "map50001/pc50001-spring-hd4x-20261204-v004";
-    static final String FENGHUANG_MOUNTAIN_FOLDER = "fenghuang-mountain/map04-fenghuang-hd8000-20261128";
     static final String MAP40140_FOLDER = "map40140/pc40140-hd4x-20261202";
     static final String MAP14_COURTYARD_FOLDER = "map14-courtyard/pc08000-map14-courtyard-hd-v001";
-    static final String DIEYUN_PASS_FOLDER = "dieyun-pass/dieyun-pass-hd4x-20261203";
-    static final String CHITAO_MARKET_FOLDER = "chitao-market/chitao-market-hd4x-20261204";
-    static final String MAP03000_FOLDER = "map03000/pc03000-festivals-hd8-20261205-v001";
-    static final String MAP07000_FOLDER = "map07000/pc07000-hd4x-20261202";
-    static final String MAP07001_FOLDER = "map07001/pc07001-festivals-20261123-v001";
-    static final String MAP41081_FOLDER = "map41081/pc41081-festivals-20261123-v001";
     static final String WATERFALL_TOWN_FOLDER = "waterfall-town/pc01000-map01-native-20261204";
-    static final String WINDMOON_GARDEN_FOLDER = "windmoon-garden/pc07000-spring-255-20261203-v001";
     private static final int RESOLUTION = 150;
     private static final double CELL_SIZE = 2;
     private static final double BACKOFF = 0.05;
@@ -80,21 +38,6 @@ public final class CurrentMapNavigation implements SceneNavigation {
 
     CurrentMapNavigation(byte[] mask, Vec3 spawn) {
         this(mask, spawn, RESOLUTION, RESOLUTION, CELL_SIZE, 50, 0, 50, 0, 350, 300);
-    }
-
-    /** 场景 3 只有引用正式版本化资源路径时才切换到月汐湾矩形栅格（单连通域校验）。 */
-    static CurrentMapNavigation loadYuexi(Path root) {
-        CurrentMapNavigation map = loadVersionedCurrentMap(root, YUEXI_FOLDER, 3);
-        for (int row = 0; row < map.rows; row++) {
-            for (int col = 0; col < map.columns; col++) {
-                if (!map.cell(col, row)) continue;
-                int label = map.connectedDomains[row * map.columns + col];
-                if (label != 1) {
-                    throw new IllegalArgumentException("月汐湾导航含有效范围外或与出生点断开的可走格: " + root.resolve(YUEXI_FOLDER));
-                }
-            }
-        }
-        return map;
     }
 
     /** 通用 schemaVersion=2 版本化主世界导航包（如场景 5 碧渊水宫）；校验 sceneId / key / revision 与位图 SHA256。 */
@@ -129,11 +72,6 @@ public final class CurrentMapNavigation implements SceneNavigation {
         } catch (IOException e) {
             throw new UncheckedIOException("读取新版主世界导航失败: " + folder, e);
         }
-    }
-
-    private static boolean rectangleEquals(JsonNode rect, double x, double z, double width, double height) {
-        return coordinate(rect, "x") == x && coordinate(rect, "y") == z
-                && coordinate(rect, "width") == width && coordinate(rect, "height") == height;
     }
 
     /** 矩形栅格使用世界原点定位；有效区域可截断末行、末列，不能扩张到整格。 */
@@ -288,8 +226,18 @@ public final class CurrentMapNavigation implements SceneNavigation {
     public Vec3 velocity(Vec3 velocity) { return new Vec3(velocity.x(), velocity.y(), 0); }
 
     @Override
+    public Move traceReported(Vec3 from, Vec3 reported) {
+        return isWalkable(from) ? trace(from, reported) : new Move(spawn, true);
+    }
+
+    @Override
+    public List<Vec3> findPath(Vec3 from, Vec3 to) {
+        return sameConnectedDomain(from, to) ? findApproachPath(from, to) : List.of();
+    }
+
+    @Override
     public Move trace(Vec3 from, Vec3 to) {
-        if (!isWalkable(from)) return new Move(spawn, true);
+        if (!isWalkable(from)) return new Move(from, true);
         if (!MovementRules.insideWorld(to)) return new Move(new Vec3(from.x(), from.y(), 0), true);
         double u = (from.y() - originX) / cellSize;
         double v = (from.x() - originZ) / cellSize;

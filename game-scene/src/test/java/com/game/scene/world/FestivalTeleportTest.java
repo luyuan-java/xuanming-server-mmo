@@ -33,17 +33,17 @@ class FestivalTeleportTest {
     }
 
     @Test
-    void 听涛渔寨23007可归队到可走点但阻挡海域与不可走区域() {
+    void 古庙庭院30可归队到可走点但阻挡建筑与不可走区域() {
         Path root = CurrentMapNavigationTest.navigationRoot();
-        CurrentMapNavigation map23007 = CurrentMapNavigation.loadVersionedCurrentMap(
-                root, CurrentMapNavigation.MAP23007_FOLDER, 23007);
-        Vec3 blocked = new Vec3(44.375, 130.625, 0);
-        Fixture hamlet = enter(23007, map23007);
-        assertThat(hamlet.world.teleportWithinScene(hamlet.player, blocked, null, ADMIN)).isEqualTo(INVALID_TARGET);
-        assertThat(hamlet.sink.to(1, 11)).isEmpty();
-        Vec3 plaza = new Vec3(116.875, 72.5, 0.05);
-        assertThat(hamlet.world.teleportWithinScene(hamlet.player, plaza, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
-        assertThat(hamlet.player.position()).isEqualTo(new Vec3(plaza.x(), plaza.y(), 0));
+        CurrentMapNavigation map30 = CurrentMapNavigation.loadVersionedCurrentMap(
+                root, CurrentMapNavigation.MAP14_COURTYARD_FOLDER, 30);
+        Vec3 blocked = new Vec3(88.75, 73.25, 0);
+        Fixture courtyard = enter(30, map30);
+        assertThat(courtyard.world.teleportWithinScene(courtyard.player, blocked, null, ADMIN)).isEqualTo(INVALID_TARGET);
+        assertThat(courtyard.sink.to(1, 11)).isEmpty();
+        Vec3 terrace = new Vec3(73.0, 85.0, 0.05);
+        assertThat(courtyard.world.teleportWithinScene(courtyard.player, terrace, null, TEAM_REGROUP)).isEqualTo(TELEPORTED);
+        assertThat(courtyard.player.position()).isEqualTo(new Vec3(terrace.x(), terrace.y(), 0));
     }
 
     private record Fixture(SceneWorld world, ScenePlayer player, RecordingSink sink) { }
@@ -57,7 +57,6 @@ class FestivalTeleportTest {
             }
             @Override public SceneNavigation navigation(int id) { return navigation; }
             @Override public List<Integer> initialSkills() { return legacy.initialSkills(); }
-            @Override public boolean skillExists(int id) { return legacy.skillExists(id); }
             @Override public boolean mirrorExists(int id) { return legacy.mirrorExists(id); }
             @Override public OptionalInt dungeonSceneConfigId(int id) { return legacy.dungeonSceneConfigId(id); }
         };

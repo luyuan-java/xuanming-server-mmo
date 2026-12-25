@@ -16,17 +16,23 @@ import com.game.proto.BattleRouting;
 import com.game.proto.BattleSettlementData;
 import com.game.api.battle.LegacyBattleSettlementCodec;
 import com.game.proto.CancelBattlePrepareRequest;
+import com.game.proto.CaptureGarrisonSnapshotRequest;
+import com.game.proto.CaptureGarrisonSnapshotResponse;
+import com.game.proto.CheckJianghuDuelEligibilityRequest;
+import com.game.proto.CheckJianghuDuelEligibilityResponse;
 import com.game.proto.PrepareBattleRequest;
 import com.game.proto.PrepareBattleResponse;
 import com.game.scene.battle.BattleFreeze.Phase;
 import com.game.scene.battle.BattleSettlementService.Outcome;
 import com.game.scene.battle.BattleSettlementService.Result;
 import com.game.scene.battle.PlayerBattle.Recovery;
+import com.game.scene.jianghu.JianghuService;
 import com.game.scene.metrics.SceneBattleMetrics;
 import com.game.scene.metrics.SceneBattleMetrics.AckResult;
 import com.game.scene.metrics.SceneBattleMetrics.AckTrigger;
 import com.game.scene.metrics.SceneBattleMetrics.Cancel;
 import com.game.scene.metrics.SceneBattleMetrics.Confirm;
+import com.game.scene.metrics.SceneBattleMetrics.FreezeEvent;
 import com.game.scene.metrics.SceneBattleMetrics.HintTrigger;
 import com.game.scene.metrics.SceneBattleMetrics.Prepare;
 import com.game.scene.metrics.SceneBattleMetrics.RebuildReason;
@@ -42,13 +48,16 @@ import com.game.scene.world.ScenePlayer;
 import com.game.scene.world.SceneWorld;
 import com.game.table.CommonErrorTip;
 import com.google.protobuf.InvalidProtocolBufferException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -84,7 +93,6 @@ public final class PlayerBattleService implements BattleHooks {
     static final int ENTITY_NULL = CommonErrorTip.common_error.kEntityIsNull_VALUE;
     static final int INVALID_PARAMETER = CommonErrorTip.common_error.kInvalidParameter_VALUE;
     static final int FEATURE_UNAVAILABLE = CommonErrorTip.common_error.kFeatureUnavailable_VALUE;
-    static final int SESSION_NOT_FOUND = CommonErrorTip.common_error.kSessionNotFound_VALUE;
 
     /**
      * 备战请求里的期限（{@code deadline_ms} / {@code prepare_deadline_ms}）最多比现在晚这么久：7 天，取待结算记录的保留期
@@ -127,15 +135,41 @@ public final class PlayerBattleService implements BattleHooks {
         BattleRouting of(ScenePlayer player);
     }
 
-    /** 战斗终局 SQL 复核结果（批 X：待退银两与道具预留共用同一次 SQL 终局复核，仅 ABORTED / NOT_FOUND 才退还）。 */
+    /** 一局的 SQL 终局（判定表同基线 {@code battle_freeze_hold_rules.h}）。没问到不在此列：查询以异常完成或给 null。 */
     public enum BattleTerminalVerdict {
-        PENDING, COMPLETE, ABORTED, NOT_FOUND
+        /** 还没有终局决定，但有可裁决的原件：COMPLETE 仍可能先落库。 */
+        PENDING,
+        /** 已 COMPLETE：个人结算迟早投到。 */
+        COMPLETE,
+        /** 已 ABORT：不会再有结算。 */
+        ABORTED,
+        /** 没有终局决定，也没有可裁决的原件：永远不会有结算。 */
+        NOT_FOUND;
+
+        /** 不会再有结算：可以解冻、放掉道具预留、退还预扣的银两。 */
+        boolean noSettlementWillCome() {
+            return this == ABORTED || this == NOT_FOUND;
+        }
     }
 
-    /** 向 match 发起单局 SQL 终局复核（异步返回，回调切回场景逻辑线程执行）。 */
+    /** 向 match 只读查一局的 SQL 终局；异步返回，单次期限 {@link #TERMINAL_QUERY_TIMEOUT}。 */
     @FunctionalInterface
     public interface BattleTerminalReviewer {
         CompletableFuture<BattleTerminalVerdict> queryTerminalVerdict(long battleId);
+    }
+
+    /** 查 SQL 终局的单次调用期限（基线 {@code kTerminalQueryDeadlineMs}）。 */
+    public static final Duration TERMINAL_QUERY_TIMEOUT = Duration.ofSeconds(6);
+    /** 查询在途超过一拍加一次调用期限还没回就当作丢了：丢一次回调不能把玩家一直冻在这一局。 */
+    private static final long TERMINAL_QUERY_LOST_AFTER_NANOS = BattleRedis.REAPER_INTERVAL.plus(TERMINAL_QUERY_TIMEOUT).toNanos();
+    /** 预留 / 待退银两超期未收尾的 ERROR 间隔。 */
+    private static final long OVERDUE_LOG_EVERY_MS = Duration.ofMinutes(10).toMillis();
+
+    private record TerminalQueryKey(long playerId, long battleId) {
+    }
+
+    /** @param sentAtNanos 单调钟，只用来判这次查询是不是丢了 */
+    private record TerminalQueryInFlight(long queryId, long sentAtNanos) {
     }
 
     private final BattleLocks locks;
@@ -154,9 +188,11 @@ public final class PlayerBattleService implements BattleHooks {
     private com.game.scene.trial.TrialJournalService trialJournalService;
     private com.game.scene.festivalbeast.FestivalBeastService festivalBeastService;
     private com.game.scene.season.SeasonService seasonService;
-    private com.game.scene.jianghu.JianghuService jianghuService;
+    private JianghuService jianghuService;
     private BattleTerminalReviewer terminalReviewer;
-    private final Set<Long> feeReviewInFlight = new HashSet<>();
+    /** 在途的终局查询：同一名玩家的同一局至多一条，冻结到期与预留 / 待退银两复核共用。 */
+    private final Map<TerminalQueryKey, TerminalQueryInFlight> terminalQueries = new HashMap<>();
+    private long terminalQuerySeq;
     private com.game.scene.attribute.AttributeService attributeService;
     private int notifyAttributePanelChanged;
     private int notifyPetListChanged;
@@ -179,7 +215,7 @@ public final class PlayerBattleService implements BattleHooks {
         return this;
     }
 
-    public PlayerBattleService withJianghuService(com.game.scene.jianghu.JianghuService service) {
+    public PlayerBattleService withJianghuService(JianghuService service) {
         this.jianghuService = service;
         return this;
     }
@@ -268,6 +304,12 @@ public final class PlayerBattleService implements BattleHooks {
         if (player == null) {
             return prepareRejected(ENTITY_NULL, Prepare.NOT_HERE);
         }
+        int leavingTip = leavingTip(player);
+        if (leavingTip != OK) {
+            log.warn("battle prepare rejected: player is leaving this node player={} battle_id={} tip={}", Long.toUnsignedString(playerId),
+                    Long.toUnsignedString(battleId), leavingTip);
+            return prepareRejected(leavingTip, Prepare.NOT_HERE);
+        }
         if (world.switchInFlight(player)) {
             // FREEZING 对应基线 PlayerFrozenComp；RESOLVING 是 D4（与 5.2 互斥）。经世界的「在途」判定而不是直接看 switchPhase：
             // 过了期限的 RESOLVING 槽（结果回调丢了）在这里就地作废，不会一直把备战挡成 1006（D4 只允许 ≤ 4 s 的竞态，审计 GAT-14）
@@ -307,7 +349,6 @@ public final class PlayerBattleService implements BattleHooks {
         }
         int bossTrialKind = dungeonRow != null ? dungeonRow.getBossTrialKind() : 0;
         boolean isBossTrial = com.game.battle.engine.BattleConstants.isBossTrialKind(bossTrialKind);
-        boolean isGuardRescue = bossTrialKind == 5;
         boolean isNpcIsolatedEncounter = com.game.battle.engine.BattleConstants.isNpcIsolatedEncounterKind(bossTrialKind);
         if (isNpcIsolatedEncounter && dungeonRow != null) {
             if (dungeonRow.getSceneId() != 0
@@ -329,7 +370,7 @@ public final class PlayerBattleService implements BattleHooks {
                 return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
             }
         }
-        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（观海长堤9000 / 瀑布镇34 / 听涛渔寨23007），防原地跨图偷开。
+        // 卷四·三境明雷野外首领试炼（boss_trial_kind 12..14）：玩家必须身处对应野外图（观海长堤9000 / 瀑布镇34 / 古庙庭院30），防原地跨图偷开。
         if (com.game.battle.engine.BattleConstants.isWildBossTrialKind(bossTrialKind)
                 && dungeonRow != null && dungeonRow.getSceneId() > 1) {
             int currentSceneConfigId = player.scene() != null ? player.scene().configId() : 0;
@@ -342,17 +383,35 @@ public final class PlayerBattleService implements BattleHooks {
                 return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
             }
         }
-        boolean isFestivalBeast = bossTrialKind == com.game.scene.festivalbeast.FestivalBeastRules.BOSS_TRIAL_KIND_FESTIVAL_BEAST
-                || (request.hasActivityContext()
-                && request.getActivityContext().getKind() == com.game.proto.eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST);
-        if (isFestivalBeast) {
-            if (useFreePreset
-                    || bossTrialKind != com.game.scene.festivalbeast.FestivalBeastRules.BOSS_TRIAL_KIND_FESTIVAL_BEAST
-                    || !request.hasActivityContext()
-                    || request.getActivityContext().getKind() != com.game.proto.eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST
-                    || !request.getActivityContext().hasFestivalBeast()) {
+        boolean isFestivalBeast = request.hasActivityContext()
+                && request.getActivityContext().getKind() == com.game.proto.eBattleActivityKind.BATTLE_ACTIVITY_KIND_FESTIVAL_BEAST
+                && request.getActivityContext().hasFestivalBeast();
+        // 五行幻境：仅允许单人打怪局、非瑞兽，并按存档里在途的这一轮核对关卡与副本。
+        boolean isWuxingTower = request.getIsWuxingTower();
+        com.game.proto.WuxingTowerBattleContext towerContext = null;
+        if (isWuxingTower) {
+            if (request.getMatchMode() != com.game.battle.engine.BattleConstants.MATCH_MODE_PVE_SOLO
+                    || isFestivalBeast || seasonService == null) {
                 return prepareRejected(INVALID_PARAMETER, Prepare.INVALID);
             }
+            com.game.proto.WuxingTowerBattleContext.Builder towerBuilder = com.game.proto.WuxingTowerBattleContext.newBuilder();
+            int towerTip = seasonService.prepareWuxingTowerContext(player, request.getBattleConfigId(), towerBuilder);
+            if (towerTip != OK) {
+                log.warn("备战被拒：五行幻境轮次或层数副本校验未通过 player={} battle_id={} battle_config_id={} tip={}",
+                        Long.toUnsignedString(playerId), Long.toUnsignedString(battleId),
+                        Integer.toUnsignedString(request.getBattleConfigId()), towerTip);
+                return prepareRejected(towerTip, Prepare.INVALID);
+            }
+            towerContext = towerBuilder.build();
+        }
+        // 瑞兽迎春准入硬隔离：瑞兽副本必须带合法的瑞兽上下文，带了上下文的也必须是瑞兽副本，防普通开局入口绕过。
+        if ((bossTrialKind == com.game.scene.festivalbeast.FestivalBeastRules.BOSS_TRIAL_KIND_FESTIVAL_BEAST) != isFestivalBeast) {
+            log.warn("battle prepare rejected: festival beast context mismatch player={} battle_id={} battle_config_id={}",
+                    Long.toUnsignedString(playerId), Long.toUnsignedString(battleId),
+                    Integer.toUnsignedString(request.getBattleConfigId()));
+            return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
+        }
+        if (isFestivalBeast) {
             if (festivalBeastService == null) {
                 return prepareRejected(SERVICE_UNAVAILABLE, Prepare.INVALID);
             }
@@ -374,98 +433,81 @@ public final class PlayerBattleService implements BattleHooks {
                     Integer.toUnsignedString(request.getBattleConfigId()));
             return prepareRejected(FEATURE_UNAVAILABLE, Prepare.INVALID);
         }
-        // 五行幻境周常爬塔（V1 10 层）：仅允许 PVE_SOLO、非瑞兽、非免费预设，并权威校验当前轮次与层数副本。
-        boolean isWuxingTower = request.getIsWuxingTower();
-        com.game.proto.WuxingTowerBattleContext towerContext = null;
-        if (isWuxingTower) {
-            if (request.getMatchMode() != com.game.battle.engine.BattleConstants.MATCH_MODE_PVE_SOLO
-                    || isFestivalBeast || useFreePreset || seasonService == null) {
-                return prepareRejected(INVALID_PARAMETER, Prepare.INVALID);
-            }
-            com.game.proto.WuxingTowerBattleContext.Builder towerBuilder = com.game.proto.WuxingTowerBattleContext.newBuilder();
-            int towerTip = seasonService.prepareWuxingTowerContext(player, clock.epochMillis(),
-                    request.getBattleConfigId(), towerBuilder);
-            if (towerTip != OK) {
-                log.warn("备战被拒：五行幻境轮次或层数副本校验未通过 player={} battle_id={} battle_config_id={} tip={}",
-                        Long.toUnsignedString(playerId), Long.toUnsignedString(battleId),
-                        Integer.toUnsignedString(request.getBattleConfigId()), towerTip);
-                return prepareRejected(towerTip, Prepare.INVALID);
-            }
-            towerContext = towerBuilder.build();
-        }
-        // 免费预设娱乐场、正式人宠会武、帮会全天帮战 V2、首领试炼、瑞兽迎春、五行幻境与归元城演武/残局/奇谈均以局内满血蓝无耗材快照入场，不受场外残血或 0 血阻断。
+        // 免费预设娱乐场、正式人宠会武、首领试炼、切磋、天墉生死状、帮战、瑞兽迎春、五行幻境与归元城演武/残局/奇谈均以局内满血蓝无耗材快照入场，不受场外残血或 0 血阻断。
         boolean isGuildWar = com.game.battle.engine.BattleConstants.isGuildWarMatchMode(request.getMatchMode());
-        boolean isolateBattleTempState = useFreePreset || isFormalRanked || isGuildWar || isBossTrial
-                || isGuardRescue || isFestivalBeast || isNpcIsolatedEncounter || isWuxingTower;
+        boolean isJianghuDuel = request.getMatchMode() == com.game.battle.engine.BattleConstants.MATCH_MODE_JIANGHU_DUEL;
+        boolean isolateBattleTempState = useFreePreset || isFormalRanked || isGuildWar || isJianghuDuel
+                || BattleSettlementService.leavesFieldVitalsAlone(request.getMatchMode(), bossTrialKind)
+                || isFestivalBeast || isNpcIsolatedEncounter || isWuxingTower;
         if (!isolateBattleTempState && player.attributes().health() == 0) {
             return prepareRejected(FEATURE_UNAVAILABLE, Prepare.DEAD);
         }
-        BattleRouting route = routing.of(player);
-        if (route == null) {
-            // Java 实例一定绑着会话链路，这里只做防御（基线组快照失败 1011）
-            log.error("备战组快照失败：会话链路不在登记表里 player={} battle_id={}", Long.toUnsignedString(playerId),
+        boolean offlineHosted = player.offlineHosted(clock.epochMillis());
+        if (player.session() == null && !offlineHosted) {
+            // 普通断线保留（未确认挂机月卡托管）：没有活客户端 = 他自己不在，回业务码（主仓 turn-based-battle-server.md §23.5）
+            log.warn("battle prepare rejected: no live client session player={} battle_id={}", Long.toUnsignedString(playerId),
                     Long.toUnsignedString(battleId));
-            return prepareRejected(SESSION_NOT_FOUND, Prepare.NOT_HERE);
+            return prepareRejected(FEATURE_UNAVAILABLE, Prepare.NOT_HERE);
+        }
+        BattleRouting route = routing.of(player);
+        if (route == null || !offlineHosted && route.getGateInstanceId().isEmpty()) {
+            // 会话还活着、不知道它在哪个 gate 进程上：本节点一时接不住，回故障码，谁也不怪。离线托管中的人本来就没有大厅连接，
+            // gate 路由三项留空照常备战，battle 只对 offline_hosted 的快照放行空路由
+            log.error("battle prepare rejected: gate instance of the session is unknown player={} battle_id={}", Long.toUnsignedString(playerId),
+                    Long.toUnsignedString(battleId));
+            return prepareRejected(SERVICE_UNAVAILABLE, Prepare.NOT_HERE);
         }
         BattlePlayerSnapshot snapshot;
-        if (useFreePreset) {
-            com.game.proto.RankedPresetSelection playerPresets = null;
-            for (var m : request.getRankedContext().getMembersList()) {
-                if (m.getPlayerId() == playerId && m.hasPresets()) {
-                    playerPresets = m.getPresets();
-                    break;
+        // 幻境公平试炼：同论剑免费预设一样只用官方 3×3 配装，本人的装备、技能、宝宝数值一概不进这一局
+        boolean towerFairPreset = towerContext != null && towerContext.getUseFreePreset();
+        if (useFreePreset || towerFairPreset) {
+            com.game.proto.RankedMatchContext rankedContext = request.getRankedContext();
+            if (towerFairPreset) {
+                // 配装是这一轮开局时存进本人存档的那两套，规则版本与指纹就取本地这份
+                RankedPresetRules.Tables ranked = tables.ranked();
+                if (ranked == null || !ranked.isValid()) {
+                    return prepareRejected(CommonErrorTip.common_error.kInvalidTableData_VALUE, Prepare.INVALID);
                 }
+                rankedContext = com.game.proto.RankedMatchContext.newBuilder()
+                        .setUseFreePreset(true)
+                        .setTeamSize(1)
+                        .setRuleVersion(ranked.rule().getRuleVersion())
+                        .setConfigFingerprint(ranked.configFingerprint())
+                        .addMembers(com.game.proto.RankedMemberLoadout.newBuilder()
+                                .setPlayerId(playerId)
+                                .setPresets(seasonService.wuxingRealmFairPresets(player)))
+                        .build();
             }
             boolean isSkillClone = request.getMatchMode() == com.game.battle.engine.BattleConstants.MATCH_MODE_SKILL_CLONE
                     || com.game.battle.engine.BattleConstants.isSkillCloneBossTrialKind(bossTrialKind)
-                    || (request.hasRankedContext()
-                            && request.getRankedContext().getSkillCloneRule() != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE);
+                    || request.getRankedContext().getSkillCloneRule() != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE
+                    || request.getCustomDuelRules().getSkillCloneRule() != com.game.proto.SkillCloneRuleKind.SKILL_CLONE_NONE;
+            // 打怪（首领试炼、五行幻境、战术推演、护卫救援）不按人数限预设；对人局没填每侧人数时按 1 人算
+            boolean isPveMatch = request.getMatchMode() == com.game.battle.engine.BattleConstants.MATCH_MODE_PVE_SOLO
+                    || request.getMatchMode() == com.game.battle.engine.BattleConstants.MATCH_MODE_PVE_TEAM;
             var rankedSnap = RankedPresetRules.buildCompetitiveSnapshot(
-                    player, tables, request.getRankedContext(),
-                    playerPresets,
+                    player, tables, rankedContext,
+                    isPveMatch ? 0 : Math.max(1, rankedContext.getTeamSize()),
                     route, clock.epochMillis() / 1000L,
                     bossTrialKind == com.game.battle.engine.BattleConstants.BOSS_TRIAL_KIND_TACTICAL_PUZZLE || isSkillClone);
-            if (rankedSnap.isEmpty()) {
-                log.warn("备战被拒：免费预设娱乐场规则指纹或预设校验失败 player={} battle_id={} rule_version={}",
-                        Long.toUnsignedString(playerId), Long.toUnsignedString(battleId),
-                        request.getRankedContext().getRuleVersion());
-                return prepareRejected(INVALID_PARAMETER, Prepare.INVALID);
+            if (rankedSnap.tip() != OK) {
+                return prepareRejected(rankedSnap.tip(), Prepare.INVALID);
             }
             int formationId = isSkillClone ? 0 : (seasonService != null
                     ? seasonService.equippedFormationId(player)
                     : player.season().equippedFormationId());
-            snapshot = formationId != 0
-                    ? rankedSnap.get().toBuilder().setFormationId(formationId).build()
-                    : rankedSnap.get();
-        } else {
-            BattlePlayerSnapshot.Builder snapBuilder = BattleSnapshots.build(player, tables, pets.buildBattleSnapshot(player), route,
-                            world == null ? 0 : world.activeSeasonId(), clock.epochMillis(), battleId).toBuilder()
-                    .setPetCaptureSlots(pets.availableCaptureSlots(player));
-            int formationId = seasonService != null
-                    ? seasonService.equippedFormationId(player)
-                    : player.season().equippedFormationId();
-            if (formationId != 0) {
-                snapBuilder.setFormationId(formationId);
+            BattlePlayerSnapshot.Builder presetSnapshot = rankedSnap.snapshot().toBuilder().setFormationId(formationId);
+            if (towerContext != null) {
+                presetSnapshot.setTowerContext(towerContext);
             }
+            snapshot = presetSnapshot.build();
+        } else {
+            BattlePlayerSnapshot.Builder snapBuilder = currentSnapshot(player, route, battleId);
             if (towerContext != null) {
                 snapBuilder.setTowerContext(towerContext);
             }
-            if (seasonService != null) {
-                int weeklyAffix = seasonService.activeWeeklyAffixId(clock.epochMillis());
-                if (weeklyAffix != 0) {
-                    snapBuilder.setSeasonWeeklyAffixId(weeklyAffix);
-                }
-            }
             if (isolateBattleTempState) {
-                snapBuilder.getBaseAttributesBuilder()
-                        .setHealth(snapBuilder.getMaxHealth())
-                        .setMana(snapBuilder.getMaxMana());
-                for (var petSnap : snapBuilder.getPetsBuilderList()) {
-                    petSnap.getBaseAttributesBuilder()
-                            .setHealth(petSnap.getMaxHealth())
-                            .setMana(petSnap.getMaxMana());
-                }
-                snapBuilder.clearItems().setPetCaptureSlots(0);
+                isolateFromFieldState(snapBuilder);
             }
             // 论剑 V3 战前 15 秒明牌变阵：仅正式自养论剑与赛季锦标赛打包备选灵宠（至多 5 只）与当季全部赛季印。
             if (isFormalRanked
@@ -480,19 +522,34 @@ public final class PlayerBattleService implements BattleHooks {
             }
             snapshot = snapBuilder.build();
         }
+        // 挂机月卡离线托管参战（afk-offline-hosted-battle.md）：放不放行只由 match 判，这里按托管状态如实标记；
         // 未成年人防沉迷截止时刻（real-name-anti-addiction.md §5.4）：透传进参战快照供 battle 封顶票据并到点断直连。
-        final BattlePlayerSnapshot preparedSnapshot = player.minorPlayDeadlineMs() > 0L
-                ? snapshot.toBuilder().setMinorPlayDeadlineMs(player.minorPlayDeadlineMs()).build()
-                : snapshot;
+        BattlePlayerSnapshot preparedSnapshot = snapshot;
+        if (offlineHosted || player.minorPlayDeadlineMs() > 0L) {
+            BattlePlayerSnapshot.Builder snapOut = snapshot.toBuilder();
+            if (offlineHosted) {
+                snapOut.setOfflineHosted(true);
+            }
+            if (player.minorPlayDeadlineMs() > 0L) {
+                snapOut.setMinorPlayDeadlineMs(player.minorPlayDeadlineMs());
+            }
+            preparedSnapshot = snapOut.build();
+        }
+        final BattlePlayerSnapshot finalPreparedSnapshot = preparedSnapshot;
         // 快照构建后，在冻结提交点再次校验原工作代次截止。
         if(Long.compareUnsigned(prepareDeadline,clock.epochMillis())<=0)return prepareRejected(INVALID_PARAMETER,Prepare.INVALID);
-        // 批 X：生死状普通战书/金帖备战资费预检（别的局待退银两未结清时拒绝新备战且不动标记）
-        final com.game.proto.JianghuDuelPrepareFee jianghuFee = request.hasJianghuDuelFee() ? request.getJianghuDuelFee() : null;
-        if (jianghuFee != null && jianghuFee.getWritTier() != 0 && jianghuService != null) {
-            int feeTip = jianghuService.validatePrepareFee(player, battleId, jianghuFee);
-            if (feeTip != OK) {
-                return prepareRejected(feeTip, Prepare.INVALID);
+        // 生死状战书资费预检（只读）：付不起、价目对不上、别的局预扣的银两还没结清，都在挂冻结之前拒掉
+        final JianghuService.PrepareFee jianghuFee;
+        if (isJianghuDuel && request.hasJianghuDuelFee()) {
+            if (jianghuService == null) {
+                return prepareRejected(SERVICE_UNAVAILABLE, Prepare.INVALID);
             }
+            jianghuFee = jianghuService.validatePrepareFee(player, battleId, request.getJianghuDuelFee());
+            if (jianghuFee.tip() != OK) {
+                return prepareRejected(jianghuFee.tip(), Prepare.INVALID);
+            }
+        } else {
+            jianghuFee = JianghuService.PrepareFee.NONE;
         }
         BattleFreeze freeze = new BattleFreeze(battleId, request.getBattleNodeId(), Phase.PREPARING, deadline, prepareDeadline, true);
         freeze.setLockPending(true);
@@ -506,7 +563,7 @@ public final class PlayerBattleService implements BattleHooks {
         long freezeId = freeze.freezeId();
         onLogic(locks.prepareLock(playerId, battleId, request.getBattleNodeId(), deadline, prepareDeadline, ttl), (held, error) -> {
             try {
-                onPrepareLocked(playerId, playerInstanceId, ownerEpoch, battleId, freezeId, preparedSnapshot, jianghuFee, held, error, reply);
+                onPrepareLocked(playerId, playerInstanceId, ownerEpoch, battleId, freezeId, finalPreparedSnapshot, jianghuFee, held, error, reply);
             } catch (RuntimeException e) {
                 abandonPrepare(playerId, playerInstanceId, ownerEpoch, battleId, freezeId);
                 throw e;
@@ -545,6 +602,51 @@ public final class PlayerBattleService implements BattleHooks {
         }
     }
 
+    /**
+     * 正在离开本节点的玩家该回的码（主仓 turn-based-battle-server.md §23.5）：他自己走了回业务码，match 判他出局；
+     * 服务器在搬他回故障码，谁也不怪；没在离开回 {@link #OK}。
+     */
+    private int leavingTip(ScenePlayer player) {
+        return switch (world.departure(player)) {
+            case STAYING -> OK;
+            case CLIENT_GONE -> FEATURE_UNAVAILABLE;
+            case SERVER_MOVING -> ENTITY_NULL;
+        };
+    }
+
+    /** 他此刻的完整快照（基线 {@code BuildBattleSnapshot}）：真实血蓝，扣掉别的局预留后的道具，参战 buff，路由与配表指纹都在。 */
+    private BattlePlayerSnapshot.Builder currentSnapshot(ScenePlayer player, BattleRouting route, long battleId) {
+        BattlePlayerSnapshot.Builder snapshot = BattleSnapshots.build(player, tables, pets.buildBattleSnapshot(player), route,
+                        world.activeSeasonId(), clock.epochMillis(), battleId).toBuilder()
+                .setPetCaptureSlots(pets.availableCaptureSlots(player));
+        int formationId = seasonService != null
+                ? seasonService.equippedFormationId(player)
+                : player.season().equippedFormationId();
+        if (formationId != 0) {
+            snapshot.setFormationId(formationId);
+        }
+        if (seasonService != null) {
+            int weeklyAffix = seasonService.activeWeeklyAffixId(clock.epochMillis());
+            if (weeklyAffix != 0) {
+                snapshot.setSeasonWeeklyAffixId(weeklyAffix);
+            }
+        }
+        return snapshot;
+    }
+
+    /** 与场外状态隔离（基线 {@code IsolateSnapshotFromFieldState}）：本人与出战宝宝满血满蓝，不带道具与捕捉格。 */
+    private static void isolateFromFieldState(BattlePlayerSnapshot.Builder snapshot) {
+        snapshot.getBaseAttributesBuilder()
+                .setHealth(snapshot.getMaxHealth())
+                .setMana(snapshot.getMaxMana());
+        for (var pet : snapshot.getPetsBuilderList()) {
+            pet.getBaseAttributesBuilder()
+                    .setHealth(pet.getMaxHealth())
+                    .setMana(pet.getMaxMana());
+        }
+        snapshot.clearItems().setPetCaptureSlots(0);
+    }
+
     /** 恢复已就绪、账本完好、账本里没有未落盘的条目（D4；已落盘未销账的不挡，§7.5 第 1.5 步）。 */
     private static boolean readyForNextBattle(ScenePlayer player, long wantedBattleId) {
         if (player.battle().recovery() != Recovery.READY) {
@@ -566,8 +668,7 @@ public final class PlayerBattleService implements BattleHooks {
     }
 
     private void onPrepareLocked(long playerId, long playerInstanceId, long ownerEpoch, long battleId, long freezeId,
-                                 BattlePlayerSnapshot snapshot,
-                                 com.game.proto.JianghuDuelPrepareFee jianghuFee, String held, Throwable error,
+                                 BattlePlayerSnapshot snapshot, JianghuService.PrepareFee jianghuFee, String held, Throwable error,
                                  CompletableFuture<PrepareBattleResponse> reply) {
         ScenePlayer player = world.playerById(playerId);
         BattleFreeze freeze = player == null ? null : player.battle().freeze();
@@ -613,34 +714,12 @@ public final class PlayerBattleService implements BattleHooks {
             reply.complete(prepareResponse(FEATURE_UNAVAILABLE));
             return;
         }
-        if (jianghuFee != null && jianghuFee.getWritTier() != 0 && jianghuService != null) {
-            int commitTip = jianghuService.commitPrepareFee(player, battleId, jianghuFee, freeze.effectiveDeadlineMs());
-            if (commitTip != OK) {
-                clearFreeze(player, LockAction.DELETE_PREPARING);
-                metrics.prepare(Prepare.INVALID);
-                reply.complete(prepareResponse(commitTip));
-                return;
-            }
-            world.requestSave(player);
-        }
-        // 战斗道具预留（PARITY 2026-11-10）：按快照道具建立预留，建不起来整笔拒绝备战不留冻结；建起来尽快落盘。
-        if (snapshot.getItemsCount() > 0) {
-            java.util.Map<Integer, Long> reserveItems = new java.util.TreeMap<>(Integer::compareUnsigned);
-            for (com.game.proto.BattleItemEntry item : snapshot.getItemsList()) {
-                if (item.getItemTableId() != 0 && item.getCount() > 0) {
-                    reserveItems.merge(item.getItemTableId(), item.getCount(), Long::sum);
-                }
-            }
-            if (!reserveItems.isEmpty()) {
-                if (!player.battleReservations().reserve(battleId, freeze.effectiveDeadlineMs(),
-                        reserveItems, player.bags().bag(com.game.scene.player.BagType.INVENTORY))) {
-                    clearFreeze(player, LockAction.DELETE_PREPARING);
-                    metrics.prepare(Prepare.INVALID);
-                    reply.complete(prepareResponse(FEATURE_UNAVAILABLE));
-                    return;
-                }
-                world.requestSave(player);
-            }
+        int holdTip = holdItemsAndChargeFee(player, freeze, snapshot, jianghuFee);
+        if (holdTip != OK) {
+            clearFreeze(player, LockAction.DELETE_PREPARING);
+            metrics.prepare(Prepare.INVALID);
+            reply.complete(prepareResponse(holdTip));
+            return;
         }
         metrics.prepare(Prepare.OK);
         log.info("备战冻结 player={} battle_id={} node={} deadline={} prepare_deadline={}", Long.toUnsignedString(playerId),
@@ -649,7 +728,60 @@ public final class PlayerBattleService implements BattleHooks {
         reply.complete(PrepareBattleResponse.newBuilder()
                 .setSnapshot(snapshot)
                 .setTableFingerprint(tables.fingerprint())
+                .setJianghuSilverFeeCharged(jianghuFee.silverToDeduct() > 0)
                 .build());
+    }
+
+    /**
+     * 占住这一局带进战斗的道具（发起方的金帖也只占住、正常结算才扣），再预扣普通战书的银两。返回非 0 = 没办成、什么都没留下。
+     * 两样共用一个复核时刻（FIGHTING 的到期时刻）：冻结不在而它们还在时，reaper 过了这个时刻对这一局只查一次 SQL 终局、同时收尾两样。
+     */
+    private int holdItemsAndChargeFee(ScenePlayer player, BattleFreeze freeze, BattlePlayerSnapshot snapshot,
+                                      JianghuService.PrepareFee jianghuFee) {
+        long battleId = freeze.battleId();
+        long reviewAfterMs = BattleFreeze.fightingReleaseAtMs(freeze.deadlineMs());
+        Map<Integer, Long> heldItems = new TreeMap<>(Integer::compareUnsigned);
+        for (com.game.proto.BattleItemEntry item : snapshot.getItemsList()) {
+            heldItems.merge(item.getItemTableId(), item.getCount(), Long::sum);
+        }
+        if (jianghuFee.goldWritItemId() != 0) {
+            heldItems.merge(jianghuFee.goldWritItemId(), 1L, Long::sum);
+        }
+        // 同号已有预留 = 过期的重复备战；占不够 = 写锁在途期间被拿走了
+        if (!heldItems.isEmpty() && (player.battleReservations().has(battleId) || !player.battleReservations().reserve(battleId,
+                reviewAfterMs, heldItems, player.bags().bag(com.game.scene.player.BagType.INVENTORY)))) {
+            return FEATURE_UNAVAILABLE;
+        }
+        if (jianghuFee.silverToDeduct() > 0) {
+            int debitTip = jianghuService.commitPrepareSilverFee(player, battleId, jianghuFee.silverToDeduct(), reviewAfterMs);
+            if (debitTip != OK) {
+                if (!heldItems.isEmpty()) {
+                    player.battleReservations().release(battleId);
+                }
+                return debitTip;
+            }
+        }
+        if (!heldItems.isEmpty() || jianghuFee.silverToDeduct() > 0) {
+            // 都是存档资产：立即存盘，本节点随后崩溃时重登后它们已在盘上
+            world.requestKeyProgressSave(player);
+        }
+        return OK;
+    }
+
+    /** 释放这一局的道具预留；只在「不会再有结算从预留里扣」时调用。 */
+    private void releaseItemHold(ScenePlayer player, long battleId, String reason) {
+        if (player.battleReservations().release(battleId)) {
+            log.info("battle item hold released player={} battle_id={} reason={}", Long.toUnsignedString(player.playerId()),
+                    Long.toUnsignedString(battleId), reason);
+            world.requestKeyProgressSave(player);
+        }
+    }
+
+    /** 退还这一局预扣的战书银两（只动这一局的标记，幂等）；退不成时标记留着，由 reaper 的终局复核接着退。 */
+    private void refundDuelFee(ScenePlayer player, long battleId, String reason) {
+        if (jianghuService != null && jianghuService.refundPendingSilverFee(player, battleId, reason)) {
+            world.requestKeyProgressSave(player);
+        }
     }
 
     private CompletableFuture<PrepareBattleResponse> prepareRejected(int tipId, Prepare result) {
@@ -659,6 +791,53 @@ public final class PlayerBattleService implements BattleHooks {
 
     private static PrepareBattleResponse prepareResponse(int tipId) {
         return PrepareBattleResponse.newBuilder().setErrorMessage(tip(tipId)).build();
+    }
+
+    // ================================================================== 守旗阵抓拍
+
+    /**
+     * 帮战守旗阵抓拍（基线 {@code PlayerBattleSystem::CaptureGarrisonSnapshot}；逻辑线程）。只读：不挂冻结、不占道具、不动实体上的血蓝与 buff，
+     * 所以战斗中、换图途中照样给。快照只留养成；路由与配表指纹只对此刻的真人局有意义，存下来的旧指纹会让配表更新之后的每一局攻旗都被拒开。
+     */
+    public CaptureGarrisonSnapshotResponse captureGarrisonSnapshot(CaptureGarrisonSnapshotRequest request) {
+        long playerId = request.getPlayerId();
+        if (playerId == 0) {
+            return garrisonRefused(playerId, INVALID_PARAMETER, "player id is 0");
+        }
+        ScenePlayer player = world.playerById(playerId);
+        if (player == null) {
+            return garrisonRefused(playerId, ENTITY_NULL, "not on this node");
+        }
+        int leavingTip = leavingTip(player);
+        if (leavingTip != OK) {
+            return garrisonRefused(playerId, leavingTip, "leaving this node");
+        }
+        if (player.session() == null) {
+            return garrisonRefused(playerId, FEATURE_UNAVAILABLE, "no live client session");
+        }
+        BattleRouting route = routing.of(player);
+        if (route == null || route.getGateInstanceId().isEmpty()) {
+            return garrisonRefused(playerId, SERVICE_UNAVAILABLE, "gate instance of the session is unknown");
+        }
+        BattlePlayerSnapshot.Builder snapshot = currentSnapshot(player, route, 0L);
+        isolateFromFieldState(snapshot);
+        snapshot.clearBuffs().clearRouting().clearTableFingerprint().setAiControlled(true).setTeamIndex(1);
+        CaptureGarrisonSnapshotResponse response = CaptureGarrisonSnapshotResponse.newBuilder().setSnapshot(snapshot).build();
+        log.info("garrison snapshot captured player={} level={} pets={} bytes={}", Long.toUnsignedString(playerId), snapshot.getLevel(),
+                snapshot.getPetsCount(), response.getSnapshot().getSerializedSize());
+        return response;
+    }
+
+    private static CaptureGarrisonSnapshotResponse garrisonRefused(long playerId, int tipId, String reason) {
+        log.warn("garrison snapshot refused: {} player={} tip={}", reason, Long.toUnsignedString(playerId), tipId);
+        return CaptureGarrisonSnapshotResponse.newBuilder().setErrorMessage(tip(tipId)).build();
+    }
+
+    /** 江湖战书发出前的资格复核（逻辑线程，只读）。 */
+    public CheckJianghuDuelEligibilityResponse checkJianghuDuelEligibility(CheckJianghuDuelEligibilityRequest request) {
+        return jianghuService == null
+                ? CheckJianghuDuelEligibilityResponse.newBuilder().setErrorMessage(tip(SERVICE_UNAVAILABLE)).build()
+                : jianghuService.checkEligibility(world, request);
     }
 
     // ================================================================== 取消（§7.6）
@@ -704,8 +883,9 @@ public final class PlayerBattleService implements BattleHooks {
         }
         BattleFreeze freeze = player.battle().freeze();
         if (freeze == null) {
-            // 在线、没有冻结：忽略，不碰锁（B2）
+            // 在线、没有冻结：不碰锁（B2）。备战冻结可能已先被 reaper 回收，这一局预扣的战书银两照退；道具预留由终局复核收尾
             metrics.cancel(Cancel.IDEMPOTENT);
+            refundDuelFee(player, battleId, "prepare_cancelled");
             return CompletableFuture.completedFuture(null);
         }
         if (freeze.battleId() != battleId) {
@@ -728,13 +908,9 @@ public final class PlayerBattleService implements BattleHooks {
         if (festivalBeastService != null) {
             festivalBeastService.onBattlePrepareCancelledOrVoid(world, player, battleId);
         }
-        // 批 X：scene 不再读已废弃的 skip_jianghu_silver_refund，取消备战一律走单通道先入账再清标记
-        if (jianghuService != null && jianghuService.refundPendingSilverFee(player, battleId)) {
-            world.requestSave(player);
-        }
-        if (player.battleReservations().release(battleId)) {
-            world.requestSave(player);
-        }
+        // 取消 = 这一局不会开打、也不会有结算。退银两只走 scene 这一条通道，不看已废弃的 skip_jianghu_silver_refund
+        refundDuelFee(player, battleId, "prepare_cancelled");
+        releaseItemHold(player, battleId, "prepare_cancelled");
         // 只删备战锁：这条删除若被排到紧随其后的确认之后，锁已标 F、迟到确认已重建 FIGHTING，不能再删（审计 FRZ-7）
         return clearFreeze(player, LockAction.DELETE_PREPARING);
     }
@@ -752,9 +928,9 @@ public final class PlayerBattleService implements BattleHooks {
             return;
         }
         ScenePlayer player = world.playerById(playerId);
-        // FIGHTING 锁按「期限 + 终局宽限 + 收件箱投递余量」续（BattleFreeze#fightingReleaseAtMs）：离线 / 交出期间只续锁的这几条路径同样要覆盖窗口，
-        // 窗口内重登才能按锁重建冻结。锁里的 d 仍写原始战斗期限
-        long ttl = deadline == 0 ? 0 : BattleRedis.lockTtlSec(BattleFreeze.fightingReleaseAtMs(deadline), clock.epochMillis());
+        // FIGHTING 锁从确认那一刻起就按续冻上限续（BattleFreeze#fightingHoldDeadlineMs）：离线 / 交出期间只续锁的这几条路径同样要覆盖到上限，
+        // 期间重登才能按锁重建冻结。锁里的 d 仍写原始战斗期限
+        long ttl = deadline == 0 ? 0 : BattleRedis.lockTtlSec(BattleFreeze.fightingHoldDeadlineMs(deadline), clock.epochMillis());
         if (player == null) {
             if (deadline == 0) {
                 metrics.confirm(Confirm.OFFLINE_MISS);
@@ -813,7 +989,7 @@ public final class PlayerBattleService implements BattleHooks {
     }
 
     /**
-     * FIGHTING 的条件续期（标 F、写正式期限、续 TTL）；成功置 {@code lockExtended}。TTL 按冻结的有效期限（期限 + 终局宽限 + 收件箱投递余量）算，
+     * FIGHTING 的条件续期（标 F、写正式期限、续 TTL）；成功置 {@code lockExtended}。TTL 按续冻上限（{@link BattleFreeze#lockDeadlineMs}）算，
      * {@code d} 写原始战斗期限。
      */
     private void extendFighting(ScenePlayer player, BattleFreeze freeze) {
@@ -823,7 +999,7 @@ public final class PlayerBattleService implements BattleHooks {
         long battleId = freeze.battleId();
         long freezeId = freeze.freezeId();
         long deadline = freeze.deadlineMs();
-        onLogic(locks.confirm(playerId, battleId, deadline, BattleRedis.lockTtlSec(freeze.effectiveDeadlineMs(), clock.epochMillis())),
+        onLogic(locks.confirm(playerId, battleId, deadline, BattleRedis.lockTtlSec(freeze.lockDeadlineMs(), clock.epochMillis())),
                 (fields, error) -> {
                     if (error != null) {
                         metrics.confirm(Confirm.ERROR);
@@ -937,7 +1113,7 @@ public final class PlayerBattleService implements BattleHooks {
             if (old != null && !old.lockPending()) {
                 // 第 0 步：同 epoch 沿用旧实例——复制成新对象（复位运行态标记）；写锁在途的不沿用（§7.8 第 0 步）。
                 // 「144 不必再推」这份认识跟着会话走：会话没变照抄旧值（之后的确认升级不多推一条，同基线按会话号比较），会话变了才清掉
-                BattleFreeze copy = old.carriedCopy(carried.session().equals(player.session()));
+                BattleFreeze copy = old.carriedCopy(Objects.equals(carried.session(), player.session()));
                 player.battle().setFreeze(copy);
                 metrics.rebuild(RebuildReason.CARRIED, RebuildResult.REBUILT);
                 // 推不推只看沿用过来的 preparedHere，不再另判会话（PREPARING 永不推，B5，等确认升级时推）：
@@ -964,6 +1140,7 @@ public final class PlayerBattleService implements BattleHooks {
     public void onUnfrozenInPlace(SceneWorld w, ScenePlayer player) {
         startRecovery(player);
     }
+
 
     /**
      * 第 1 步：恢复读（ENTER_READ），回来后在逻辑线程上处理。每次调用开新一代：更早发出、还没回来的那次读作废（回调按代际号丢弃），
@@ -1034,7 +1211,7 @@ public final class PlayerBattleService implements BattleHooks {
      */
     private boolean recoverFrom(ScenePlayer player, EnterRead read) {
         long playerId = player.playerId();
-        // 第 2 步：待结算记录按 battle_id 无符号升序逐个应用；坏字段只删该字段；遇延后即停（不能越过它应用更新的局）
+        // 第 2 步：待结算记录按结束时刻升序逐个应用；坏字段只删该字段；遇延后即停（不能越过它应用更新的局）
         Set<Long> recordIds = new HashSet<>();
         Set<Long> corruptIds = new HashSet<>();
         List<BattleSettlementData> valid = new ArrayList<>();
@@ -1057,7 +1234,9 @@ public final class PlayerBattleService implements BattleHooks {
             }
             valid.add(settlement);
         }
-        valid.sort(Comparator.comparing(BattleSettlementData::getBattleId, Long::compareUnsigned));
+        // battle_id 是打散过的号，大小不代表先后；同一玩家两局至少隔一整局，battle 节点之间的时钟差翻不了这个次序。按号只为同时刻时次序确定
+        valid.sort(Comparator.comparing(BattleSettlementData::getFinishedAtMs, Long::compareUnsigned)
+                .thenComparing(BattleSettlementData::getBattleId, Long::compareUnsigned));
         boolean deferred = false;
         // 本轮已经走过「应用并收尾」的局（APPLIED / ALREADY_APPLIED 都已销账或已压存盘；DEFERRED 的不销账）
         Set<Long> handled = new HashSet<>();
@@ -1132,7 +1311,7 @@ public final class PlayerBattleService implements BattleHooks {
         BattleFreeze freeze = BattleFreeze.fromLock(battleId, lock, ttlSec, now);
         boolean fighting = freeze.phase() == Phase.FIGHTING;
         attachFreeze(player, freeze);
-        long touchTtl = BattleRedis.lockTtlSec(freeze.effectiveDeadlineMs(), now);
+        long touchTtl = BattleRedis.lockTtlSec(freeze.lockDeadlineMs(), now);
         onLogic(locks.touch(playerId, battleId, touchTtl, fighting ? BattleRedis.STATE_FIGHTING : BattleRedis.STATE_PREPARING,
                 freeze.deadlineMs(), freeze.prepareDeadlineMs()), (hit, error) -> {
             if (world.playerById(playerId) != player || player.battle().freeze() != freeze) {
@@ -1166,7 +1345,7 @@ public final class PlayerBattleService implements BattleHooks {
 
     // ================================================================== reaper（§7.9）
 
-    /** 每 reaper 间隔一次（逻辑线程）：备战 / 战斗到期、FIGHTING 判废前 rescue、账本排空、恢复重试；顺带推冻结人数。 */
+    /** 每 reaper 间隔一次（逻辑线程）：备战 / 战斗到期、账本排空、恢复重试、没收尾的道具预留与待退银两复核；顺带推冻结人数。 */
     public void reap() {
         long now = clock.epochMillis();
         int preparing = 0;
@@ -1206,8 +1385,8 @@ public final class PlayerBattleService implements BattleHooks {
                             writeOff(player, battleId, AckTrigger.REAPER);
                         }
                     }
-                    reviewPendingSilverFeeIfDue(player, now);
-                    reviewUnfrozenBattleReservations(player, now);
+                    // 排在冻结处置之后：这一拍刚按上限解开的局，同一拍就接手
+                    reviewHoldsAndFee(player, now);
                 }
                 // PENDING：恢复读在途，账本由它回来后的第 4 步销
             } catch (RuntimeException e) {
@@ -1218,182 +1397,201 @@ public final class PlayerBattleService implements BattleHooks {
     }
 
     /**
-     * 复核冻结已不在的战斗道具预留（PARITY 2026-11-10 第 5 条）：
-     * 到了冻结到期时刻且玩家可改时查 SQL 终局，只认 ABORT / 无可裁决原件（{@link SqlTerminalVerdict#SAFE_TO_RELEASE}）释放；
-     * 其余保留且不设次数上限；超过「到期 + 15 分钟」周期性打 ERROR 告警。
+     * 只读查一局的 SQL 终局。同一名玩家的同一局同时至多一条在途，冻结到期与预留 / 待退银两复核共用；回答在逻辑线程上恰好交给发起的那一方一次
+     * （null = 没问到）。
+     *
+     * @return false = 这一拍没有可等的查询（没发出去，或上一次迟迟没回、已按丢失摘掉登记），调用方按「没问到」处理、下一拍再问；
+     *         上一次还在途也回 true，什么都不用做
      */
-    private void reviewUnfrozenBattleReservations(ScenePlayer player, long now) {
-        TerminalOutcomeReader reader = this.terminalOutcomeReader;
-        if (reader == null || player.frozen() || player.battleReservations().isEmpty()) {
-            return;
+    private boolean queryTerminal(long playerId, long battleId, Consumer<BattleTerminalVerdict> onAnswer) {
+        TerminalQueryKey key = new TerminalQueryKey(playerId, battleId);
+        long nowNanos = clock.nanoTime();
+        TerminalQueryInFlight previous = terminalQueries.get(key);
+        if (previous != null) {
+            if (nowNanos - previous.sentAtNanos() <= TERMINAL_QUERY_LOST_AFTER_NANOS) {
+                return true;
+            }
+            terminalQueries.remove(key);
+            metrics.freezeEvent(FreezeEvent.QUERY_LOST);
+            log.error("battle terminal query never completed, treated as unknown player={} battle_id={}", Long.toUnsignedString(playerId),
+                    Long.toUnsignedString(battleId));
+            return false;
         }
-        BattleFreeze activeFreeze = player.battle().freeze();
-        long activeBattleId = activeFreeze == null ? 0L : activeFreeze.battleId();
-        boolean releasedAny = false;
-        for (com.game.scene.player.BattleReservationBook.Entry entry : player.battleReservations().entries()) {
-            if (entry.battleId() == activeBattleId) {
-                continue;
-            }
-            if (now <= entry.freezeDeadlineMs()) {
-                continue;
-            }
-            SqlTerminalVerdict verdict;
-            try {
-                verdict = reader.queryTerminal(player.playerId(), entry.battleId());
-            } catch (RuntimeException e) {
-                verdict = SqlTerminalVerdict.QUERY_ERROR;
-            }
-            if (verdict == SqlTerminalVerdict.SAFE_TO_RELEASE) {
-                if (player.battleReservations().release(entry.battleId())) {
-                    releasedAny = true;
-                    log.info("battle_reservation_released_by_review player={} battle_id={}",
-                            Long.toUnsignedString(player.playerId()), Long.toUnsignedString(entry.battleId()));
-                }
-            } else if (now > entry.freezeDeadlineMs() + BattleFreeze.MAX_FIGHTING_EXTEND_MS) {
-                log.error("battle_reservation_overdue_unfrozen player={} battle_id={} deadline={} verdict={}",
-                        Long.toUnsignedString(player.playerId()), Long.toUnsignedString(entry.battleId()),
-                        entry.freezeDeadlineMs(), verdict);
-            }
+        TerminalQueryInFlight query = new TerminalQueryInFlight(++terminalQuerySeq, nowNanos);
+        terminalQueries.put(key, query);
+        CompletableFuture<BattleTerminalVerdict> answer;
+        try {
+            answer = terminalReviewer.queryTerminalVerdict(battleId);
+        } catch (RuntimeException e) {
+            terminalQueries.remove(key, query);
+            log.warn("battle terminal query not sent player={} battle_id={}", Long.toUnsignedString(playerId),
+                    Long.toUnsignedString(battleId), e);
+            return false;
         }
-        if (releasedAny) {
-            world.requestSave(player);
-        }
+        onLogic(answer, (verdict, error) -> {
+            // 只摘自己那条登记：判丢失之后可能已经发了新的一次
+            terminalQueries.remove(key, query);
+            if (error != null) {
+                metrics.terminalQueryUnknown();
+                log.warn("battle terminal query failed player={} battle_id={}: {}", Long.toUnsignedString(playerId),
+                        Long.toUnsignedString(battleId), error.toString());
+            }
+            onAnswer.accept(error != null ? null : verdict);
+        });
+        return true;
     }
 
     /**
-     * 批 X：对过期的待退生死状普通战书银两发起 SQL 终局复核（与道具预留同口径）：
-     * 仅在 SQL 终局为 ABORTED 或无原件（NOT_FOUND）时退还；COMPLETE 且已在本实体应用时清掉标记兜底；PENDING 或出错保留标记下拍再问。
+     * 冻结已经不在、道具预留或预扣的战书银两还在的旧局（续冻到上限、备战到期、重登时锁已过期、离线时被取消、取消没送到在线实例），过了复核时刻按
+     * SQL 终局收尾。同一局的两样合成一次查询，一个回答同时收尾：在途查询按局去重，分开问的话后问的那样永远拿不到回答。
+     * 这一局的冻结还挂着时归冻结到期那条路（{@link #reviewExpiredFighting}）。
      */
-    private void reviewPendingSilverFeeIfDue(ScenePlayer player, long now) {
-        if (jianghuService == null || terminalReviewer == null || player.frozen()) {
+    private void reviewHoldsAndFee(ScenePlayer player, long now) {
+        long feeBattleId = player.jianghu().getPendingSilverFeeBattleId();
+        if (terminalReviewer == null || player.frozen() || player.battleReservations().isEmpty() && feeBattleId == 0) {
             return;
         }
-        com.game.proto.PlayerJianghuComp comp = jianghuService.stateOf(player.playerId());
-        long pendingBattleId = comp.getPendingSilverFeeBattleId();
-        if (pendingBattleId == 0L) {
-            return;
+        Map<Long, Long> reviewAfterByBattle = new HashMap<>();
+        for (com.game.scene.player.BattleReservationBook.Entry entry : player.battleReservations().entries()) {
+            reviewAfterByBattle.put(entry.battleId(), entry.freezeDeadlineMs());
+        }
+        if (feeBattleId != 0) {
+            reviewAfterByBattle.merge(feeBattleId, player.jianghu().getPendingSilverFeeReviewAfterMs(), Math::min);
         }
         BattleFreeze freeze = player.battle().freeze();
-        if (freeze != null && freeze.battleId() == pendingBattleId) {
-            return;
+        if (freeze != null) {
+            reviewAfterByBattle.remove(freeze.battleId());
         }
-        if (Long.compareUnsigned(now, comp.getPendingSilverFeeReviewAfterMs()) < 0) {
-            return;
-        }
-        long playerId = player.playerId();
-        if (!feeReviewInFlight.add(playerId)) {
-            return;
-        }
-        onLogic(terminalReviewer.queryTerminalVerdict(pendingBattleId), (verdict, error) -> {
-            feeReviewInFlight.remove(playerId);
-            if (error != null || verdict == null || verdict == BattleTerminalVerdict.PENDING) {
-                return;
-            }
-            if (world.playerById(playerId) != player || player.frozen()) {
-                return;
-            }
-            BattleFreeze curFreeze = player.battle().freeze();
-            if (curFreeze != null && curFreeze.battleId() == pendingBattleId) {
-                return;
-            }
-            if (verdict == BattleTerminalVerdict.ABORTED || verdict == BattleTerminalVerdict.NOT_FOUND) {
-                if (jianghuService.refundPendingSilverFee(player, pendingBattleId)) {
-                    world.requestSave(player);
-                }
-            } else if (verdict == BattleTerminalVerdict.COMPLETE) {
-                boolean locallyApplied = (player.battleLedger().invalidReason() == null
-                        && player.battleLedger().has(pendingBattleId))
-                        || player.battle().writtenOff(pendingBattleId);
-                if (locallyApplied && jianghuService.consumePendingSilverFee(player, pendingBattleId)) {
-                    world.requestSave(player);
-                }
+        reviewAfterByBattle.forEach((battleId, reviewAfterMs) -> {
+            if (reviewAfterMs < now) {
+                reviewHoldAndFee(player, battleId, reviewAfterMs, now);
             }
         });
     }
 
-    /** r2-v1#1：FIGHTING 到期前查询 Match 权威 SQL 终局的只读探针（返回本局终局状态与是否存在可裁决原件）。 */
-    public enum SqlTerminalVerdict {
-        /** 终局已 COMPLETE 且尚未在本实体应用，或有可裁决原件仍无终局：续冻一拍。 */
-        HOLD_AND_EXTEND,
-        /** 终局已 ABORT 或无任何可裁决原件：可安全解冻。 */
-        SAFE_TO_RELEASE,
-        /** 查询失败：按保守策略在 15 分钟上限内续冻，不提前解冻。 */
-        QUERY_ERROR
+    private void reviewHoldAndFee(ScenePlayer player, long battleId, long reviewAfterMs, long now) {
+        long playerId = player.playerId();
+        boolean holdsFee = player.jianghu().getPendingSilverFeeBattleId() == battleId;
+        // 玩家这时能正常游戏，只是带进这一局的道具动不了、预扣的银两也没退：没有上限，越过续冻上限之后每 10 分钟告警一次
+        long overdueMs = now - BattleFreeze.MAX_FIGHTING_EXTEND_MS - reviewAfterMs;
+        if (overdueMs > 0 && overdueMs % OVERDUE_LOG_EVERY_MS < BattleRedis.REAPER_INTERVAL.toMillis()) {
+            if (player.battleReservations().has(battleId)) {
+                metrics.freezeEvent(FreezeEvent.ITEM_HOLD_OVERDUE);
+                log.error("battle items still held, no settlement applied here player={} battle_id={} review_after_ms={}",
+                        Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), reviewAfterMs);
+            }
+            if (holdsFee) {
+                metrics.freezeEvent(FreezeEvent.DUEL_FEE_OVERDUE);
+                log.error("jianghu duel silver fee still pending, battle terminal not settled here player={} battle_id={} review_after_ms={}",
+                        Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), reviewAfterMs);
+            }
+        }
+        if (settlementAppliedHere(player, battleId)) {
+            // 结算应用时本该同帧释放，已应用就没有要从预留里扣的了。待退银两不能照办：作废结算的退款可能没入成账，要等终局回答
+            releaseItemHold(player, battleId, "applied_here");
+        }
+        if (player.battleReservations().has(battleId) || holdsFee) {
+            queryTerminal(playerId, battleId, verdict -> onHoldAndFeeVerdict(playerId, battleId, verdict));
+        }
     }
 
-    @FunctionalInterface
-    public interface TerminalOutcomeReader {
-        SqlTerminalVerdict queryTerminal(long playerId, long battleId);
-    }
-
-    private volatile TerminalOutcomeReader terminalOutcomeReader;
-
-    public PlayerBattleService withTerminalOutcomeReader(TerminalOutcomeReader reader) {
-        this.terminalOutcomeReader = reader;
-        return this;
+    private void onHoldAndFeeVerdict(long playerId, long battleId, BattleTerminalVerdict verdict) {
+        ScenePlayer player = world.playerById(playerId);
+        if (player == null || player.frozen() || verdict == null) {
+            // 预留与待退标记都在他的存档里：下一拍、或下次加载之后再复核
+            return;
+        }
+        BattleFreeze freeze = player.battle().freeze();
+        if (freeze != null && freeze.battleId() == battleId) {
+            // 回答在途期间这一局的冻结又挂上了（迟到的确认 / 按锁重建）：归冻结那条路
+            return;
+        }
+        if (verdict.noSettlementWillCome()) {
+            releaseItemHold(player, battleId, verdict.name());
+            refundDuelFee(player, battleId, verdict.name());
+        } else if (verdict == BattleTerminalVerdict.COMPLETE && settlementAppliedHere(player, battleId)
+                && jianghuService != null && jianghuService.consumePendingSilverFee(player, battleId)) {
+            // 结算应用过而标记还在只可能是缺陷：按已消耗清掉、不退，计数叫人核对
+            metrics.duelFeeConsumed();
+            world.requestKeyProgressSave(player);
+        }
     }
 
     /**
-     * FIGHTING 的到期处理（r2-v1#1）：到期后先查权威 SQL 终局再决定解冻或续冻：
+     * FIGHTING 到期：先问这一局的 SQL 终局（基线 {@code ResolveExpiredFightingFreeze}）。
      * <ul>
-     *   <li>已在本实体应用 → 立即解冻；</li>
-     *   <li>COMPLETE 未应用、查询失败、或有可裁决原件仍无终局 → 续冻一拍并续锁（上限有效期限 + 15 分钟）；</li>
-     *   <li>ABORT 或无任何可裁决原件 → 解冻；</li>
-     *   <li>到达 +15 分钟上限 → 打 ERROR 告警后解冻。</li>
+     *   <li>结算已在本实例应用过 → 解冻，不必问；</li>
+     *   <li>越过续冻上限 → 告警并解冻，也不再问。道具预留与待退银两留着：结算仍可能晚到，到了从预留里扣，否则由 {@link #reviewHoldsAndFee} 收尾；</li>
+     *   <li>其余看回答（{@link #onExpiredFightingVerdict}）。</li>
      * </ul>
      */
+    private void reviewExpiredFighting(ScenePlayer player, BattleFreeze freeze, long now) {
+        long playerId = player.playerId();
+        long battleId = freeze.battleId();
+        if (settlementAppliedHere(player, battleId)) {
+            releaseExpiredFighting(player, freeze);
+            releaseItemHold(player, battleId, "applied_here");
+            return;
+        }
+        if (now > BattleFreeze.fightingHoldDeadlineMs(freeze.deadlineMs())) {
+            terminalQueries.remove(new TerminalQueryKey(playerId, battleId));
+            metrics.freezeEvent(FreezeEvent.CAP_REACHED);
+            log.error("battle freeze held up to the cap without a settlement, releasing the freeze only player={} battle_id={} deadline_ms={}",
+                    Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), freeze.deadlineMs());
+            releaseExpiredFighting(player, freeze);
+            return;
+        }
+        if (!queryTerminal(playerId, battleId, verdict -> onExpiredFightingVerdict(playerId, battleId, verdict))) {
+            onExpiredFightingVerdict(playerId, battleId, null);
+        }
+    }
+
+    /** 不会再有结算 → 解冻，连同道具预留、预扣的银两一起收尾；结算可能还会来（含没问到）→ 续冻一拍、把锁续到上限。 */
+    private void onExpiredFightingVerdict(long playerId, long battleId, BattleTerminalVerdict verdict) {
+        ScenePlayer player = world.playerById(playerId);
+        BattleFreeze freeze = player == null ? null : player.battle().freeze();
+        if (freeze == null || freeze.battleId() != battleId || freeze.phase() == Phase.PREPARING) {
+            // 查询在途期间他离开了本节点、结算到了，或已在下一局
+            return;
+        }
+        if (verdict != null && verdict.noSettlementWillCome()) {
+            log.warn("battle freeze expired and no settlement will arrive, releasing player={} battle_id={} terminal={}",
+                    Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), verdict);
+            releaseExpiredFighting(player, freeze);
+            releaseItemHold(player, battleId, verdict.name());
+            refundDuelFee(player, battleId, verdict.name());
+            return;
+        }
+        metrics.freezeEvent(verdict == null ? FreezeEvent.HELD_UNKNOWN
+                : verdict == BattleTerminalVerdict.COMPLETE ? FreezeEvent.HELD_COMPLETE : FreezeEvent.HELD_PENDING);
+        log.warn("battle freeze expired but a settlement may still arrive, held for another tick player={} battle_id={} terminal={}",
+                Long.toUnsignedString(playerId), Long.toUnsignedString(battleId), verdict == null ? "unknown" : verdict);
+        // 确认时锁已经写到同一个上限，这里补的是那次续期没落地、或按锁重建时 TTL 偏短；脚本只延长不缩短
+        onLogic(locks.hold(playerId, battleId, BattleRedis.lockTtlSec(freeze.lockDeadlineMs(), clock.epochMillis())),
+                (ignored, error) -> logScriptError("extend battle lock while held", playerId, battleId, error));
+    }
+
+    private void releaseExpiredFighting(ScenePlayer player, BattleFreeze freeze) {
+        clearFreeze(player, LockAction.DELETE_IF_MATCH);
+        if (festivalBeastService != null) {
+            festivalBeastService.onBattlePrepareCancelledOrVoid(world, player, freeze.battleId());
+        }
+        metrics.freezeExpired(SceneBattleMetrics.Phase.FIGHTING);
+    }
+
+    /** FIGHTING 的到期处理。没接 match 终局复核的装配（测试、单机）退回只看 Redis 待结算记录的旧规则：判废前先读一次本局记录（D21）。 */
     private void reapFighting(ScenePlayer player, BattleFreeze freeze, long now) {
         long deadline = freeze.effectiveDeadlineMs();
-        TerminalOutcomeReader reader = this.terminalOutcomeReader;
-        if (reader != null && now > deadline) {
-            if ((player.battleLedger().invalidReason() == null && player.battleLedger().has(freeze.battleId()))
-                    || inboxPersistedApplied(player, freeze.battleId())) {
-                clearFreeze(player, LockAction.DELETE_IF_MATCH);
-                return;
-            }
-            if (now > deadline + BattleFreeze.MAX_FIGHTING_EXTEND_MS) {
-                clearFreeze(player, LockAction.DELETE_IF_MATCH);
-                if (festivalBeastService != null) {
-                    festivalBeastService.onBattlePrepareCancelledOrVoid(world, player, freeze.battleId());
-                }
-                metrics.rescue(Rescue.GAVE_UP);
-                metrics.freezeExpired(SceneBattleMetrics.Phase.FIGHTING);
-                log.error("FIGHTING 续冻达到 15 分钟上限仍未收到结算，告警并解冻 player={} battle_id={} deadline={}",
-                        Long.toUnsignedString(player.playerId()), Long.toUnsignedString(freeze.battleId()), freeze.deadlineMs());
-                return;
-            }
-            SqlTerminalVerdict verdict;
-            try {
-                verdict = reader.queryTerminal(player.playerId(), freeze.battleId());
-            } catch (RuntimeException e) {
-                verdict = SqlTerminalVerdict.QUERY_ERROR;
-            }
-            if (verdict == SqlTerminalVerdict.SAFE_TO_RELEASE) {
-                clearFreeze(player, LockAction.DELETE_IF_MATCH);
-                if (player.battleReservations().release(freeze.battleId())) {
-                    world.requestSave(player);
-                }
-                if (festivalBeastService != null) {
-                    festivalBeastService.onBattlePrepareCancelledOrVoid(world, player, freeze.battleId());
-                }
-                metrics.freezeExpired(SceneBattleMetrics.Phase.FIGHTING);
-                return;
-            }
-            // HOLD_AND_EXTEND / QUERY_ERROR：续冻并续锁，等待权威终局到达
-            long extendTtlSec = BattleRedis.lockTtlSec(deadline + BattleFreeze.MAX_FIGHTING_EXTEND_MS, now);
-            if (extendTtlSec > 0) {
-                locks.hold(player.playerId(), freeze.battleId(), extendTtlSec);
+        if (terminalReviewer != null) {
+            if (now > deadline) {
+                reviewExpiredFighting(player, freeze, now);
             }
             return;
         }
         if (now > deadline + BattleRedis.LOCK_EXTRA_TTL_SEC * 1000) {
-            // 有效期限 + 60 s 仍读不到本局记录（锁也已过期）：不读、直接判废
-            clearFreeze(player, LockAction.DELETE_IF_MATCH);
-            if (festivalBeastService != null) {
-                festivalBeastService.onBattlePrepareCancelledOrVoid(world, player, freeze.battleId());
-            }
+            // 有效期限 + 60 s 仍读不到本局记录：不读、直接判废
+            releaseExpiredFighting(player, freeze);
             metrics.rescue(Rescue.GAVE_UP);
-            metrics.freezeExpired(SceneBattleMetrics.Phase.FIGHTING);
             log.warn("战斗期限 + 终局宽限 + 投递余量 + 60 s 仍未结算，判废 player={} battle_id={} deadline={}",
                     Long.toUnsignedString(player.playerId()), Long.toUnsignedString(freeze.battleId()), freeze.deadlineMs());
             return;
@@ -1451,12 +1649,8 @@ public final class PlayerBattleService implements BattleHooks {
         if (player.battle().freeze() != freeze) {
             return;
         }
-        clearFreeze(player, LockAction.DELETE_IF_MATCH);
-        if (festivalBeastService != null) {
-            festivalBeastService.onBattlePrepareCancelledOrVoid(world, player, freeze.battleId());
-        }
+        releaseExpiredFighting(player, freeze);
         metrics.rescue(reason);
-        metrics.freezeExpired(SceneBattleMetrics.Phase.FIGHTING);
         log.info("战斗有效期限（期限 + 终局宽限 + 投递余量）+ 宽限已过、没有可应用的本局记录（{}），判废 player={} battle_id={}", reason,
                 Long.toUnsignedString(player.playerId()), Long.toUnsignedString(freeze.battleId()));
     }
@@ -1769,9 +1963,20 @@ public final class PlayerBattleService implements BattleHooks {
         }
         return endPush.build();
     }
-    private static boolean inboxPersistedApplied(ScenePlayer player,long battleId) {
-        var state=player.persistedState();if(state==null||!state.hasInboxLedger())return false;
-        for(var cursor:state.getInboxLedger().getCursorsList())
+    /** 这一局的结算是否已在本实例应用过（含还没落盘的）。收件箱只认 APPLIED：REJECTED / SKIPPED 在战斗结算域里都不是终局。 */
+    private static boolean settlementAppliedHere(ScenePlayer player, long battleId) {
+        BattleLedger ledger = player.battleLedger();
+        return ledger.invalidReason() == null && ledger.has(battleId) || player.battle().writtenOff(battleId)
+                || inboxApplied(player.inboxLedger().toState(), battleId);
+    }
+
+    private static boolean inboxPersistedApplied(ScenePlayer player, long battleId) {
+        var state = player.persistedState();
+        return state != null && inboxApplied(state.getInboxLedger(), battleId);
+    }
+
+    private static boolean inboxApplied(com.game.player.store.state.InboxLedgerState ledger, long battleId) {
+        for(var cursor:ledger.getCursorsList())
             if(cursor.getDomain()==com.game.proto.player_inbox.PlayerInboxDomain.PLAYER_INBOX_DOMAIN_SCENE_BATTLE_SETTLEMENT_VALUE)
                 for(var row:cursor.getRecentList())if(row.getRequestId()==battleId
                         &&row.getMsgType()==com.game.proto.player_inbox.PlayerInboxMessageType.PLAYER_INBOX_MSG_BATTLE_SETTLEMENT_VALUE
@@ -1929,10 +2134,11 @@ public final class PlayerBattleService implements BattleHooks {
 
     /**
      * 这个冻结对象的 144 还没推过就推一次、并记下已推（{@code preparedHere}）。PREPARING 永不推（房间还没建，补签会被判 BattleGone，B5）。
-     * 推 144 的全部路径（确认升级、迟到确认、进场重建的复核、沿用旧实例）都经这里，同一个冻结对象上恰好一次（§13.2「推且只推一次」）。
+     * 推 144 的全部路径（确认升级、迟到确认、进场重建的复核、沿用旧实例）都经这里，同一个冻结对象上对同一条会话恰好一次
+     * （§13.2「推且只推一次」）。没有活会话（离线托管 / 断线保留）时不推也不记已推：他重连后由新实例的进场恢复推。
      */
     private void pushReconnectOnce(ScenePlayer player, BattleFreeze freeze, HintTrigger trigger) {
-        if (freeze.phase() != Phase.FIGHTING || freeze.preparedHere()) {
+        if (freeze.phase() != Phase.FIGHTING || freeze.preparedHere() || player.session() == null) {
             return;
         }
         freeze.setPreparedHere(true);
@@ -1950,7 +2156,7 @@ public final class PlayerBattleService implements BattleHooks {
      * 判定指定 UTC 秒时刻某野外图是否处于灵潮珍兽激活窗口（与 Go world_map_overview.go / C++ PlayerBattleSystem 同口径）。
      */
     static boolean isWorldTideActiveOnScene(long nowUnixSec, int sceneConfigId) {
-        // shortcut: uses default tide schedule [9000,23007,34]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
+        // shortcut: uses default tide schedule [9000,30,34]/3600s/2400s, read WorldMapOverview snapshot if ops customizes tide schedule
         if (sceneConfigId <= 0 || nowUnixSec < 0) {
             return false;
         }
@@ -1960,7 +2166,7 @@ public final class PlayerBattleService implements BattleHooks {
         }
         long roundIndex = nowUnixSec / 3600L;
         int mod = (int) (roundIndex % 3L);
-        int tideScene = mod == 0 ? 9000 : (mod == 1 ? 23007 : 34);
+        int tideScene = mod == 0 ? 9000 : (mod == 1 ? 30 : 34);
         return tideScene == sceneConfigId;
     }
 

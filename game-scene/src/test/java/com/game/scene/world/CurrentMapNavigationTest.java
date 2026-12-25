@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -19,11 +20,6 @@ class CurrentMapNavigationTest {
 
     static Path navigationRoot() {
         return configRoot().resolve("navmesh/current_maps");
-    }
-
-    static boolean yuexiDataPresent() {
-        return System.getProperty("game.currentMapsTestConfigDir") != null
-                || Files.isRegularFile(navigationRoot().resolve(CurrentMapNavigation.YUEXI_FOLDER).resolve("source.json"));
     }
 
     @Test
@@ -51,17 +47,6 @@ class CurrentMapNavigationTest {
         assertThat(map09000.isWalkable(map09000.spawn())).isTrue();
         assertThat(map09000.isWalkable(new Vec3(288.0, 269.0, 0))).isTrue();
         assertThat(map09000.isWalkable(new Vec3(272.0, 83.00000000000001, 0))).isFalse();
-
-        CurrentMapNavigation map19000 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP19000_FOLDER, 19000);
-        assertThat(map19000.isWalkable(map19000.spawn())).isTrue();
-        assertThat(map19000.isWalkable(new Vec3(122.25, 76.75, 0))).isFalse();
-
-        CurrentMapNavigation map23007 = CurrentMapNavigation.loadVersionedCurrentMap(
-                navigationRoot(), CurrentMapNavigation.MAP23007_FOLDER, 23007);
-        assertThat(map23007.isWalkable(map23007.spawn())).isTrue();
-        assertThat(map23007.isWalkable(new Vec3(116.875, 72.5, 0))).isTrue();
-        assertThat(map23007.isWalkable(new Vec3(44.375, 130.625, 0))).isFalse();
 
         CurrentMapNavigation map40140 = CurrentMapNavigation.loadVersionedCurrentMap(
                 navigationRoot(), CurrentMapNavigation.MAP40140_FOLDER, 40140);
@@ -103,31 +88,43 @@ class CurrentMapNavigationTest {
     }
 
     @Test
-    void 平面地图归零高度_非法旧位置回出生_离开边界被夹住() {
+    void 平面地图归零高度_离开边界被夹住_起点不可走时外推原地不动上报才回出生点() {
         CurrentMapNavigation navigation = new CurrentMapNavigation(fullMask(), new Vec3(1, 51, 0));
         assertThat(navigation.trace(new Vec3(21, 69, 3), new Vec3(25, 73, 9)).position())
                 .isEqualTo(new Vec3(25, 73, 0));
         assertThat(navigation.velocity(new Vec3(3, 4, 5))).isEqualTo(new Vec3(3, 4, 0));
-        assertThat(navigation.trace(new Vec3(999, 100, 0), new Vec3(25, 73, 0)).position())
-                .isEqualTo(navigation.spawn());
+        Vec3 offMap = new Vec3(999, 100, 0), reported = new Vec3(25, 73, 0);
+        assertThat(navigation.trace(offMap, reported)).isEqualTo(new SceneNavigation.Move(offMap, true));
+        assertThat(navigation.traceReported(offMap, reported))
+                .isEqualTo(new SceneNavigation.Move(navigation.spawn(), true));
         SceneNavigation.Move result = navigation.trace(new Vec3(299, 349, 0), new Vec3(310, 360, 0));
         assertThat(result.blocked()).isTrue();
         assertThat(navigation.isWalkable(result.position())).isTrue();
     }
 
     @Test
-    void 合同缺失或遮罩被改动就拒绝加载(@TempDir Path root) throws Exception {
+    void 合同缺失_遮罩被改动_可走格数对不上都拒绝加载(@TempDir Path root) throws Exception {
         assertThatThrownBy(() -> CurrentMapNavigation.loadVersionedCurrentMap(
-                root, CurrentMapNavigation.MAP23007_FOLDER, 23007)).isInstanceOf(RuntimeException.class);
-        Path target = Files.createDirectories(root.resolve(CurrentMapNavigation.MAP23007_FOLDER));
-        Files.copy(navigationRoot().resolve(CurrentMapNavigation.MAP23007_FOLDER).resolve("source.json"),
+                root, CurrentMapNavigation.MAP14_COURTYARD_FOLDER, 30)).isInstanceOf(RuntimeException.class);
+        Path target = Files.createDirectories(root.resolve(CurrentMapNavigation.MAP14_COURTYARD_FOLDER));
+        Files.copy(navigationRoot().resolve(CurrentMapNavigation.MAP14_COURTYARD_FOLDER).resolve("source.json"),
                 target.resolve("source.json"));
-        byte[] bytes = Files.readAllBytes(navigationRoot().resolve(CurrentMapNavigation.MAP23007_FOLDER).resolve("walkmask.txt"));
+        byte[] bytes = Files.readAllBytes(navigationRoot().resolve(CurrentMapNavigation.MAP14_COURTYARD_FOLDER).resolve("walkmask.txt"));
         bytes[0] = bytes[0] == 'A' ? (byte) 'B' : (byte) 'A';
         Files.write(target.resolve("walkmask.txt"), bytes);
         assertThatThrownBy(() -> CurrentMapNavigation.loadVersionedCurrentMap(
-                root, CurrentMapNavigation.MAP23007_FOLDER, 23007))
+                root, CurrentMapNavigation.MAP14_COURTYARD_FOLDER, 30))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("SHA256");
+
+        Files.copy(navigationRoot().resolve(CurrentMapNavigation.MAP14_COURTYARD_FOLDER).resolve("walkmask.txt"),
+                target.resolve("walkmask.txt"), StandardCopyOption.REPLACE_EXISTING);
+        String source = Files.readString(target.resolve("source.json"));
+        String miscounted = source.replaceFirst("\"walkableCellCount\": (\\d+)", "\"walkableCellCount\": 1$1");
+        assertThat(miscounted).isNotEqualTo(source);
+        Files.writeString(target.resolve("source.json"), miscounted);
+        assertThatThrownBy(() -> CurrentMapNavigation.loadVersionedCurrentMap(
+                root, CurrentMapNavigation.MAP14_COURTYARD_FOLDER, 30))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("可走格计数");
     }
 
     @Test
@@ -156,6 +153,8 @@ class CurrentMapNavigationTest {
             assertThat(navigation.trace(path.get(i - 1), path.get(i)).blocked()).isFalse();
         }
 
+        assertThat(navigation.findPath(start, islandTarget)).as("孤岛走不过去就没有路").isEmpty();
+        assertThat(navigation.findPath(start, end)).isEqualTo(navigation.findApproachPath(start, end)).isNotEmpty();
         assertThat(navigation.findApproachPath(end, islandTarget)).containsExactly(end);
         assertThat(navigation.findApproachPath(start, new Vec3(Double.NaN, 0, 0))).isEmpty();
     }

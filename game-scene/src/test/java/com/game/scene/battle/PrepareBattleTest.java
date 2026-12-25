@@ -10,6 +10,7 @@ import com.game.api.proto.PlayerEnter;
 import com.game.api.proto.PlayerLeave;
 import com.game.api.proto.SceneBattleReply;
 import com.game.api.proto.SettlementDisposition;
+import com.game.battle.engine.BattleConstants;
 import com.game.discovery.battle.BattleRedis;
 import com.game.player.store.state.BattleLedgerEntry;
 import com.game.player.store.state.BattleLedgerState;
@@ -17,11 +18,17 @@ import com.game.player.store.state.PlayerState;
 import com.game.proto.ActorBaseAttributesS2C;
 import com.game.proto.AllocateAttributePointsRequest;
 import com.game.proto.AllocateAttributePointsResponse;
+import com.game.proto.BattlePlayerSnapshot;
+import com.game.proto.BattleRouting;
+import com.game.proto.CustomDuelRules;
 import com.game.proto.MessageContent;
 import com.game.proto.PrepareBattleRequest;
 import com.game.proto.PrepareBattleResponse;
+import com.game.proto.match.MatchMode;
+import com.game.scene.audit.AssetAudit.Reason;
 import com.game.scene.battle.BattleFreeze.Phase;
 import com.game.scene.battle.PlayerBattle.Recovery;
+import com.game.scene.player.BagType;
 import com.game.scene.team.TeamFollow;
 import com.game.scene.testing.Contracts;
 import com.game.scene.testing.FakeBattleLocks.Call;
@@ -49,7 +56,8 @@ import org.slf4j.LoggerFactory;
 /**
  * 备战 {@code prepareBattle}（scene-battle-spec §7.5；§13.2 PrepareBattleTest 一行逐条）：
  * <ul>
- *   <li>逐条拒绝码及其次序（1005 → 1004 → 1006 换图在途 → 1006 已有冻结 → 1006 恢复未就绪 / 账本未落盘 / 账本损坏 → 1006 0 血 → 1011），
+ *   <li>逐条拒绝码及其次序（1005 → 1004 → 1006 换图在途 → 1006 已有冻结 → 1006 恢复未就绪 / 账本未落盘 / 账本损坏 → 1006 0 血 →
+ *       1006 没有活会话 → 1003 会话所在的 gate 实例未知；正在离开本节点的在 1004 之后先判），
  *       拒绝时零冻结、零 Redis 调用；</li>
  *   <li>成功：挂冻结即生效（客户端的 168 立刻 25011）、锁写完才回应答、锁字段与 TTL、停步（旁观者当场收到零速133，下一个同步帧仍收到66）；</li>
  *   <li>写锁结局的各分支：被占、脚本重放、Redis 失败、写锁期间离场 / 收到取消 / 同 epoch 重进 / 备战到期；</li>
@@ -68,7 +76,6 @@ class PrepareBattleTest {
     private static final int ENTITY_NULL = 1004;
     private static final int FEATURE_UNAVAILABLE = 1006;
     private static final int SERVICE_UNAVAILABLE = 1003;
-    private static final int SESSION_NOT_FOUND = 1011;
     private static final int ATTRIBUTE_IN_BATTLE = 25011;
 
     private final BattleFixture f = new BattleFixture();
@@ -319,6 +326,39 @@ class PrepareBattleTest {
         assertThat(player.inBattle()).isFalse();
         assertThat(f.locks.calls()).isEmpty();
         assertThat(f.prepares("dead")).isEqualTo(1);
+    }
+
+    /** 切磋一律满血满蓝入场，不看带没带自定义规则；生死状同样。场外 0 血不拦、不带药、没有捕捉位。其余对人局 0 血照旧拒绝。 */
+    @Test
+    void 切磋与生死状满血满蓝入场_场外0血不拦_其余对人局照旧拒() {
+        ScenePlayer player = f.enter(SESSION, PLAYER);
+        assertThat(f.bags.addItems(player, BagType.INVENTORY, Map.of(10, 5L), Reason.GM_GRANT, 0, "").ok()).isTrue();
+        player.attributes().setHealth(0);
+        player.attributes().setMana(0);
+        long battleId = BATTLE;
+        PrepareBattleRequest challenge = f.prepareRequest(PLAYER, battleId).toBuilder()
+                .setMatchMode(MatchMode.MATCH_MODE_PVP_CHALLENGE_VALUE).build();
+        for (PrepareBattleRequest request : List.of(challenge,
+                challenge.toBuilder().setCustomDuelRules(CustomDuelRules.getDefaultInstance()).build(),
+                challenge.toBuilder().setMatchMode(BattleConstants.MATCH_MODE_JIANGHU_DUEL).build())) {
+            CompletableFuture<PrepareBattleResponse> reply = f.battle.prepare(request.toBuilder().setBattleId(battleId).build());
+            f.drain();
+            PrepareBattleResponse response = BattleFixture.done(reply);
+            assertThat(BattleFixture.tipOf(response)).isZero();
+            BattlePlayerSnapshot snapshot = response.getSnapshot();
+            assertThat(snapshot.getMaxHealth()).isPositive();
+            assertThat(snapshot.getBaseAttributes().getHealth()).isEqualTo(snapshot.getMaxHealth());
+            assertThat(snapshot.getBaseAttributes().getMana()).isEqualTo(snapshot.getMaxMana());
+            assertThat(snapshot.getItemsList()).isEmpty();
+            assertThat(snapshot.getPetCaptureSlots()).isZero();
+            assertThat(player.battleReservations().isEmpty()).as("没带进去就不占").isTrue();
+            assertThat(player.attributes().health()).as("场外的血不动").isZero();
+            f.cancel(PLAYER, battleId);
+            f.drain();
+            battleId++;
+        }
+        assertRejected(f.prepareRequest(PLAYER, battleId).toBuilder().setMatchMode(MatchMode.MATCH_MODE_1V1_VALUE).build(),
+                FEATURE_UNAVAILABLE, "dead");
     }
 
     @Test
@@ -595,7 +635,7 @@ class PrepareBattleTest {
 
     /**
      * 全部拒绝条件同时成立，再从前往后逐个放开：每次回的都是此刻最靠前的那一条。1006 有四种来历，靠计数取值区分先后：
-     * 参数 1005 → 换图在途 switching（FREEZING、RESOLVING）→ 已有冻结 in_battle → 恢复未就绪 not_ready → 0 血 dead → 组快照取不到路由 1011。
+     * 参数 1005 → 换图在途 switching（FREEZING、RESOLVING）→ 已有冻结 in_battle → 恢复未就绪 not_ready → 0 血 dead → 组快照取不到路由 1003。
      * 每次拒绝都零痕迹：冻结对象不变、没有任何 Redis 调用。
      */
     @Test
@@ -629,7 +669,7 @@ class PrepareBattleTest {
         BattleFixture.setRecovery(player, Recovery.READY);
         assertRejected(request, FEATURE_UNAVAILABLE, "dead");
         player.attributes().setHealth(1);
-        assertRejected(request, SESSION_NOT_FOUND, "not_here");
+        assertRejected(request, SERVICE_UNAVAILABLE, "not_here");
         assertThat(player.inBattle()).isFalse();
         assertThat(f.locks.calls()).as("一路被拒，一次 Redis 都没碰").isEmpty();
         f.routingAvailable = true;
@@ -793,18 +833,89 @@ class PrepareBattleTest {
         assertThat(BattleFixture.tipOf(f.prepared(PLAYER, 8))).isZero();
     }
 
-    /** 组快照的防御分支（基线 1011 kSessionNotFound）：会话链路不在登记表里。判定都过了才走到这里，所以仍是零冻结、零 Redis 调用。 */
+    /** 有活会话、不知道它在哪个 gate 进程上：本节点一时接不住，回故障码，match 谁也不怪（主仓 turn-based-battle-server.md §23.5）。 */
     @Test
-    void 会话链路取不到_回1011_零冻结零Redis调用_记ERROR() {
+    void 会话所在的gate实例未知_回1003_零冻结零Redis调用_记ERROR() {
         ScenePlayer player = f.enter(SESSION, PLAYER);
         f.routingAvailable = false;
 
-        assertRejected(f.prepareRequest(PLAYER, BATTLE), SESSION_NOT_FOUND, "not_here");
+        assertRejected(f.prepareRequest(PLAYER, BATTLE), SERVICE_UNAVAILABLE, "not_here");
 
         assertThat(player.inBattle()).isFalse();
         assertThat(player.velocity().isOrigin()).isTrue();
         assertThat(logs.list).filteredOn(e -> e.getLevel() == Level.ERROR).singleElement()
-                .satisfies(e -> assertThat(e.getFormattedMessage()).contains("组快照失败").contains("player=1001").contains("battle_id=7"));
+                .satisfies(e -> assertThat(e.getFormattedMessage()).contains("gate 实例未知").contains("player=1001").contains("battle_id=7"));
+    }
+
+    /** 普通断线保留（未确认挂机月卡托管）没有活客户端：他自己不在，回 1006；重连之后照常。 */
+    @Test
+    void 普通断线保留中_回1006_零冻结零Redis调用_重连后放行() {
+        ScenePlayer player = f.enter(SESSION, PLAYER);
+        f.world.withConnectionLostHold(true);
+        f.world.onPlayerLeave(BattleFixture.LINK, PlayerLeave.newBuilder().setSessionId(SESSION).setPlayerId(PLAYER).build());
+        assertThat(player.session()).isNull();
+        assertThat(player.connectionLostHold()).isNotNull();
+        assertThat(player.connectionLostHold().hostingStarted()).isFalse();
+
+        assertRejected(f.prepareRequest(PLAYER, BATTLE), FEATURE_UNAVAILABLE, "not_here");
+        assertThat(player.inBattle()).isFalse();
+        assertThat(f.locks.calls()).isEmpty();
+
+        f.world.onTakeoverRequested(PLAYER, 1);
+        f.repo.claim(PLAYER, 2);
+        f.reenter(SESSION + 1, PLAYER, 2, f.scene1);
+        f.drain();
+        assertThat(BattleFixture.tipOf(f.prepared(PLAYER, BATTLE))).isZero();
+    }
+
+    /**
+     * 挂机月卡离线托管中的队员没有大厅会话，但要跟着在线队长参战：放行备战，会话与网关三个字段留空、标上 offline_hosted，场景路由照填。
+     * 月卡到期就不再算托管，回到断线口径。
+     */
+    @Test
+    void 离线托管中_放行备战并标记offline_hosted_网关路由留空_月卡到期就拒() {
+        ScenePlayer player = f.enter(SESSION, PLAYER);
+        long passExpiresAtSec = Math.floorDiv(f.clock.epochMillis(), 1000L) + 3600L;
+        player.setAfkPassExpiresAt(passExpiresAtSec);
+        f.world.withConnectionLostHold(true);
+        f.world.onPlayerLeave(BattleFixture.LINK, PlayerLeave.newBuilder().setSessionId(SESSION).setPlayerId(PLAYER).build());
+        assertThat(player.session()).isNull();
+        assertThat(player.connectionLostHold()).isNotNull();
+        assertThat(player.connectionLostHold().hostingStarted()).isTrue();
+
+        PrepareBattleResponse response = f.prepared(PLAYER, BATTLE);
+        assertThat(BattleFixture.tipOf(response)).isZero();
+        assertThat(response.getSnapshot().getOfflineHosted()).isTrue();
+        BattleRouting routing = response.getSnapshot().getRouting();
+        assertThat(routing.getSessionId()).isZero();
+        assertThat(routing.getGateNodeId()).isZero();
+        assertThat(routing.getGateInstanceId()).isEmpty();
+        assertThat(routing.getSceneInstanceId()).isEqualTo(BattleFixture.SCENE_INSTANCE);
+
+        f.cancel(PLAYER, BATTLE);
+        f.drain();
+        f.clock.setEpochMillis(passExpiresAtSec * 1000L);
+        assertRejected(f.prepareRequest(PLAYER, 8), FEATURE_UNAVAILABLE, "not_here");
+        assertThat(player.inBattle()).isFalse();
+    }
+
+    /** 正在离开本节点：客户端已经走了（交出冻结中断线）回 1006；服务器在搬他（排空改派）、他正从别处重新进游戏（冻结中被请求让出）回 1004。 */
+    @Test
+    void 正在离开本节点_客户端已走回1006_服务器在搬或被接管回1004() {
+        ScenePlayer player = f.enter(SESSION, PLAYER);
+        WorldTestAccess.startEvacuating(player);
+        assertRejected(f.prepareRequest(PLAYER, BATTLE), ENTITY_NULL, "not_here");
+        WorldTestAccess.clearSwitch(player);
+
+        WorldTestAccess.startFreezing(player);
+        assertRejected(f.prepareRequest(PLAYER, BATTLE), FEATURE_UNAVAILABLE, "switching");
+        f.world.onTakeoverRequested(PLAYER, player.ownerEpoch());
+        assertRejected(f.prepareRequest(PLAYER, BATTLE), ENTITY_NULL, "not_here");
+        f.world.onPlayerLeave(BattleFixture.LINK, PlayerLeave.newBuilder().setSessionId(SESSION).setPlayerId(PLAYER).build());
+        assertThat(f.world.playerById(PLAYER)).as("冻结中离开只记下，实例等交出结局").isSameAs(player);
+        assertRejected(f.prepareRequest(PLAYER, BATTLE), FEATURE_UNAVAILABLE, "not_here");
+        assertThat(player.inBattle()).isFalse();
+        assertThat(f.locks.calls()).isEmpty();
     }
 
     // ------------------------------------------------------------------ 成功之后各闸立刻生效、旁观者看到停步
@@ -1296,11 +1407,11 @@ class PrepareBattleTest {
 
     @Test
     void 野外灵潮珍兽潮必须同时满足对应野外图与灵潮激活窗口() {
-        // 校验确定性灵潮窗口（[9000, 23007, 34] 每小时轮转，前 40 分钟激活，后 20 分钟休潮）。
+        // 校验确定性灵潮窗口（[9000, 30, 34] 每小时轮转，前 40 分钟激活，后 20 分钟休潮）。
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(0L, 9000)).isTrue();
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(2399L, 9000)).isTrue();
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(2400L, 9000)).isFalse();
-        assertThat(PlayerBattleService.isWorldTideActiveOnScene(3600L, 23007)).isTrue();
+        assertThat(PlayerBattleService.isWorldTideActiveOnScene(3600L, 30)).isTrue();
         assertThat(PlayerBattleService.isWorldTideActiveOnScene(7200L, 34)).isTrue();
 
         // 对齐 ManualClock 到观海长堤(9000)灵潮激活窗口起点（roundIndex % 3 == 0, offset = 0）。
